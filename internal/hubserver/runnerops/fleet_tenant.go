@@ -193,20 +193,17 @@ func (s *Service) ReadHostedFleetSnapshotTenant(ctx context.Context, credential 
 				return problem.ProjectID != "" && !visible[tracker.ProjectID(problem.ProjectID)]
 			})
 			if runner.ConnectionHealth == "online" {
-				runner.UpdateTargetVersion = record.Update.TargetVersion
-				runner.UpdateTargetHeld = record.Update.TargetHeld
-				if runner.Lifecycle != nil && record.Update.TargetVersion != "" {
-					lifecycle := *runner.Lifecycle
-					lifecycle.TargetVersion = record.Update.TargetVersion
-					runner.Lifecycle = &lifecycle
-				}
 				runner.Health = "online"
 				if len(runner.Problems) > 0 {
 					runner.Health = "needs_attention"
 				}
 			}
 
-			view := hostedFleetRunnerView(runner, machine.Version, visible, now)
+			version := machine.Version
+			if runner.Lifecycle != nil {
+				version = runner.Lifecycle.Version
+			}
+			view := hostedFleetRunnerView(runner, version, visible, now)
 			view.HasHeartbeat = identity.LastHeartbeatAt.After(identity.CreatedAt)
 			view.ClaimRefusalReason = runnerupdate.ClaimRefusal(runnerupdate.MinimumVersion(s.deps.Version), machine.Version)
 			view.Revision = identity.Revision
