@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -13,7 +14,6 @@ import (
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/procgroup"
-	runpkg "github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/store"
 )
 
@@ -550,7 +550,7 @@ func (m *heartbeatManager) finish(target heartbeatTarget, result heartbeatResult
 		}
 	}
 	if retry {
-		delay = runpkg.JitteredFailureRetryDelay(delay)
+		delay -= rand.N(delay/8 + 1)
 	} else {
 		current.failures = 0
 	}
