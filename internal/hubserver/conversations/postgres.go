@@ -672,6 +672,33 @@ type replayEntryKeyAuthority struct {
 	expiresAt time.Time
 }
 
+func (s *Server) authorizeConversationSnapshot(ctx context.Context, reader tenantstore.Reader, scope hubauth.Input, id string, cursor int64) (conversationstore.Conversation, error) {
+	if err := s.authorizeAccessScope(ctx, reader, scope, false); err != nil {
+		return conversationstore.Conversation{}, err
+	}
+	record, err := reader.Conversation(ctx, scope.Project, id)
+	if err != nil {
+		return conversationstore.Conversation{}, err
+	}
+	current := ConversationRecordFromStore(record)
+	if current.ReadAudience != "" {
+		audience, err := ConversationReadAudienceRecord(ctx, reader, scope.Organization, scope.Credential)
+		if err != nil || audience != current.ReadAudience {
+			return conversationstore.Conversation{}, hubapi.NotFound()
+		}
+	}
+	if current.Visibility == conversation.VisibilityPrivate && current.OwnerPrincipalID != scope.Credential.ID {
+		return conversationstore.Conversation{}, hubapi.NotFound()
+	}
+	if err := AuthorizeConversationLinkedItemPG(ctx, reader, scope, current); err != nil {
+		return conversationstore.Conversation{}, err
+	}
+	if cursor < record.Compaction.ThroughSequence {
+		return conversationstore.Conversation{}, ErrConversationCursorExpired
+	}
+	return record, nil
+}
+
 func (s *Server) replayPGConversationEvents(ctx context.Context, scope hubauth.Input, stream *ConversationStream, id string, cursor, through int64, authority *replayEntryKeyAuthority) (int64, error) {
 	config := s.config()
 	repository, ok := config.TenantRepository.(tenantstore.SnapshotRepository)
@@ -691,29 +718,10 @@ replayPage:
 		var page conversationstore.EventPage
 		refs := map[string]attachment.ArchiveReference{}
 		err := repository.ReadTenantSnapshot(ctx, scope.Organization, corestore.Serving, func(reader tenantstore.Reader) error {
-			if err := s.authorizeAccessScope(ctx, reader, scope, false); err != nil {
+			if _, err := s.authorizeConversationSnapshot(ctx, reader, scope, id, cursor); err != nil {
 				return err
 			}
-			record, err := reader.Conversation(ctx, scope.Project, id)
-			if err != nil {
-				return err
-			}
-			current := ConversationRecordFromStore(record)
-			if current.ReadAudience != "" {
-				audience, err := ConversationReadAudienceRecord(ctx, reader, scope.Organization, scope.Credential)
-				if err != nil || audience != current.ReadAudience {
-					return hubapi.NotFound()
-				}
-			}
-			if current.Visibility == conversation.VisibilityPrivate && current.OwnerPrincipalID != scope.Credential.ID {
-				return hubapi.NotFound()
-			}
-			if err := AuthorizeConversationLinkedItemPG(ctx, reader, scope, current); err != nil {
-				return err
-			}
-			if cursor < record.Compaction.ThroughSequence {
-				return ErrConversationCursorExpired
-			}
+			var err error
 			page, err = reader.ConversationEvents(ctx, id, cursor, conversationEventPage)
 			if err != nil {
 				return err
@@ -816,10 +824,24 @@ replayPage:
 				return cursor, nil
 			}
 			if authority != nil && !config.Now().Before(authority.expiresAt) {
-				if cursor == pageStart {
+				if cursor != pageStart {
+					continue replayPage
+				}
+				authority.expiresAt = config.Now().Add(ConversationAuthorizeInterval)
+				refreshed, err := authority.refresh(ctx)
+				if err != nil {
+					return cursor, err
+				}
+				scope = refreshed
+				if err := repository.ReadTenantSnapshot(ctx, scope.Organization, corestore.Serving, func(reader tenantstore.Reader) error {
+					_, err := s.authorizeConversationSnapshot(ctx, reader, scope, id, cursor)
+					return err
+				}); err != nil {
+					return cursor, TranslateConversationError(err)
+				}
+				if !config.Now().Before(authority.expiresAt) {
 					return cursor, context.DeadlineExceeded
 				}
-				continue replayPage
 			}
 			if err := stream.Event(stored.Event); err != nil {
 				return cursor, err

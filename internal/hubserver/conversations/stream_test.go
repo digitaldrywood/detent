@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -34,8 +35,9 @@ func (r stubReplayRepository) ReadTenantSnapshot(ctx context.Context, _ tracker.
 
 type stubReplayReader struct {
 	tenantstore.Reader
-	record conversationstore.Conversation
-	events []conversationstore.Event
+	record   conversationstore.Conversation
+	events   []conversationstore.Event
+	onEvents func()
 }
 
 func (r stubReplayReader) Conversation(context.Context, tracker.ProjectID, string) (conversationstore.Conversation, error) {
@@ -43,6 +45,9 @@ func (r stubReplayReader) Conversation(context.Context, tracker.ProjectID, strin
 }
 
 func (r stubReplayReader) ConversationEvents(_ context.Context, _ string, after int64, limit int) (conversationstore.EventPage, error) {
+	if r.onEvents != nil {
+		r.onEvents()
+	}
 	items := make([]conversationstore.Event, 0, limit)
 	for _, stored := range r.events {
 		if stored.Seq <= after {
@@ -59,15 +64,24 @@ func (r stubReplayReader) ConversationEvents(_ context.Context, _ string, after 
 type countingStreamWriter struct {
 	*httptest.ResponseRecorder
 	onFrame func(seq int64)
-	frames  int64
+	frames  []int64
 }
 
 func (w *countingStreamWriter) Write(data []byte) (int, error) {
 	n, err := w.ResponseRecorder.Write(data)
-	if strings.Contains(string(data), "\n\n") {
-		w.frames++
+	text := string(data)
+	if strings.Contains(text, "\n\n") {
+		var seq int64
+		if afterID, ok := strings.CutPrefix(text, "id: "); ok {
+			if raw, _, ok := strings.Cut(afterID, "\n"); ok {
+				if parsed, parseErr := strconv.ParseInt(raw, 10, 64); parseErr == nil {
+					seq = parsed
+				}
+			}
+		}
+		w.frames = append(w.frames, seq)
 		if w.onFrame != nil {
-			w.onFrame(w.frames)
+			w.onFrame(int64(len(w.frames)))
 		}
 	}
 	return n, err
@@ -81,6 +95,7 @@ func TestReplayPGConversationEventsBoundsAuthorityRefresh(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
 		total         int64
+		prepareStall  bool
 		stallAfter    int64
 		refreshErr    error
 		wantErr       error
@@ -125,6 +140,22 @@ func TestReplayPGConversationEventsBoundsAuthorityRefresh(t *testing.T) {
 			wantCursor:    conversationEventPage / 2,
 			wantRefreshes: 1,
 		},
+		{
+			name:          "slow_prepare_valid",
+			total:         3,
+			prepareStall:  true,
+			wantCursor:    3,
+			wantRefreshes: 1,
+		},
+		{
+			name:          "slow_prepare_revoked",
+			total:         3,
+			prepareStall:  true,
+			refreshErr:    operatortool.ErrAccessDenied,
+			wantErr:       operatortool.ErrAccessDenied,
+			wantCursor:    0,
+			wantRefreshes: 1,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			now := base
@@ -139,6 +170,7 @@ func TestReplayPGConversationEventsBoundsAuthorityRefresh(t *testing.T) {
 					},
 				}
 			}
+			prepareStalled := false
 			reader := stubReplayReader{
 				record: conversationstore.Conversation{
 					ID:               conversationID,
@@ -148,6 +180,12 @@ func TestReplayPGConversationEventsBoundsAuthorityRefresh(t *testing.T) {
 					OwnerPrincipalID: ownerID,
 				},
 				events: events,
+				onEvents: func() {
+					if tc.prepareStall && !prepareStalled {
+						prepareStalled = true
+						now = now.Add(ConversationAuthorizeInterval)
+					}
+				},
 			}
 			server := NewServer(Deps{
 				Config: func() Config {
@@ -199,8 +237,13 @@ func TestReplayPGConversationEventsBoundsAuthorityRefresh(t *testing.T) {
 			if refreshes != tc.wantRefreshes {
 				t.Fatalf("authority refreshes = %d, want %d", refreshes, tc.wantRefreshes)
 			}
-			if writer.frames != tc.wantCursor {
-				t.Fatalf("delivered frames = %d, want %d", writer.frames, tc.wantCursor)
+			if int64(len(writer.frames)) != tc.wantCursor {
+				t.Fatalf("delivered frames = %d, want %d", len(writer.frames), tc.wantCursor)
+			}
+			for i, seq := range writer.frames {
+				if want := int64(i + 1); seq != want {
+					t.Fatalf("frame %d seq = %d, want %d", i, seq, want)
+				}
 			}
 		})
 	}
