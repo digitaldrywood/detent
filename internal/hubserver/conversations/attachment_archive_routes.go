@@ -30,8 +30,7 @@ func (s AttachmentArchiveHTTP) CheckAttachmentArchive(c echo.Context) error {
 	if input.Reference != nil || input.Fence != nil || hubscope.NativeRequestScope(c).Credential.Scope == hubapi.APIScopeWorker {
 		return s.writeAttachmentArchive(c, input.Reference, input.Fence, false)
 	}
-	ctx, cancel := context.WithTimeout(c.Request().Context(), hubapi.ReadTimeout)
-	defer cancel()
+	ctx := c.Request().Context()
 	scope := hubscope.NativeRequestScope(c)
 	row, _, err := s.deps.ReadWorkItem(ctx, scope, c.Param("item"))
 	if err != nil {
@@ -75,8 +74,7 @@ func (s AttachmentArchiveHTTP) writeAttachmentArchive(c echo.Context, ref *attac
 		}
 		record = attachmentstore.ArchiveRecord{OrganizationID: scope.Organization, ProjectID: scope.Project, ID: "att_" + artifact.Digest([]byte(organization + "\n" + identity))[:32], Uploader: scope.Credential.ID, CreatedAt: s.deps.Now(), Reference: *ref}
 	}
-	ctx, cancel := context.WithTimeout(c.Request().Context(), hubapi.ReadTimeout)
-	defer cancel()
+	ctx := c.Request().Context()
 	scope.Action = operatortool.UploadAttachment
 	checkFence := func(ctx context.Context, w tenantstore.Writer, row corestore.WorkItem) error {
 		if fence == nil {
@@ -159,8 +157,7 @@ func (s AttachmentArchiveHTTP) persistArchive(ctx context.Context, w tenantstore
 }
 
 func (s AttachmentArchiveHTTP) ReadAttachmentArchive(c echo.Context) error {
-	ctx, cancel := context.WithTimeout(c.Request().Context(), hubapi.ReadTimeout)
-	defer cancel()
+	ctx := c.Request().Context()
 	scope := hubscope.NativeRequestScope(c)
 	if !artifact.ValidHash(c.Param("digest"), 64) {
 		return s.deps.APIError(c, hubapi.NativeNotFound())
