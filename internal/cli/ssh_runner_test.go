@@ -631,6 +631,10 @@ func testSSHWorkerLifecycle(t *testing.T, useSSH, native bool, tier string, prod
 		probe = &sshNativeProbe{producerFailure: failingReview}
 		request.Execution = probe
 	}
+	if failingReview {
+		request.Mode = runnerpkg.RunModeImplement
+		request.Routine = nil
+	}
 	result, err := run.Run(ctx, request)
 	if failingReview {
 		if probe == nil {
