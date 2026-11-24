@@ -1432,7 +1432,7 @@ func Run(t *testing.T, scenarios []Scenario, factories Constructors, checks Chec
 					directory := filepath.Dir(path)
 					head, err := exec.CommandContext(t.Context(), "git", "-C", directory, "rev-parse", "HEAD").Output()
 					if err != nil || strings.TrimSpace(string(head)) != change.HeadSHA || directory == provider.workspace {
-						t.Fatalf("resumed workspace lost fresh immutable source: path=%s head=%s error=%v", directory, head, err)
+						t.Fatalf("resumed workspace lost fresh immutable source: path=%s head=%q want=%s error=%v", directory, strings.TrimSpace(string(head)), change.HeadSHA, err)
 					}
 					nativeChangeGit(t, directory, "diff", "--exit-code", change.HeadSHA, "--", "CHANGE.md")
 				}

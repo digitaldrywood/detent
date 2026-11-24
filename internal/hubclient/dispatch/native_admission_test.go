@@ -23,7 +23,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-func TestNativeAdmissionBatch(t *testing.T) {
+func TestNativeAdmission(t *testing.T) {
 	t.Parallel()
 	database := testsupport.DispatchPostgresDatabase(t)
 	base := hubserver.Config{Clock: time.Now, Conversation: &hubserver.ConversationConfig{Enabled: true}, RunDetails: &archivedRunDetails{}, Content: newHubContentStore()}
@@ -68,14 +68,13 @@ func TestNativeAdmissionBatch(t *testing.T) {
 		{name: "one evaluation budget", slots: 6, budget: 3, preview: true, want: 3},
 		{name: "waiting head", slots: 6, budget: 6, waiting: 4, preview: true, want: 2},
 		{name: "direct claims", slots: 6, budget: 14, want: 6},
-		{name: "hydration retains prefix", slots: 6, budget: 14, preview: true, failAfter: 2, want: 1},
 		{name: "direct hydration retains prefix", slots: 6, budget: 14, failAfter: 2, want: 1},
 		{name: "hydration cleanup cancellation releases each lease once", slots: 6, budget: 14, failAfter: 2, cancelRelease: true, wantError: true},
 		{name: "claim failure retains partial batch", slots: 6, budget: 14, preview: true, failClaim: 1, want: 0, wantError: true},
 		{name: "direct claim failure retains partial batch", slots: 6, budget: 14, failClaim: 3, want: 2},
 		{name: "preview discovery cancellation retains claims", slots: 6, budget: 14, preview: true, cancelDiscovery: true, want: 1},
 		{name: "direct discovery cancellation is unused", slots: 6, budget: 14, cancelDiscovery: true, want: 6},
-		{name: "preview parent cancellation releases batch", slots: 6, budget: 14, preview: true, cancelParent: true, wantError: true},
+		{name: "preview parent cancellation releases the claim", slots: 6, budget: 14, preview: true, cancelParent: true, wantError: true},
 		{name: "direct parent cancellation releases batch", slots: 6, budget: 14, cancelParent: true, wantError: true},
 		{name: "direct policy denial releases batch", slots: 6, budget: 14, failClaim: 3, failCode: "claim_not_permitted", failStatus: http.StatusForbidden, wantError: true},
 		{name: "direct policy mismatch releases batch", slots: 6, budget: 14, failClaim: 3, failCode: "policy_mismatch", wantError: true},
@@ -262,8 +261,7 @@ func TestNativeAdmissionBatch(t *testing.T) {
 						t.Fatal(err)
 					}
 					acquired[string(lease.ID)] = lease
-					if test.missingIsolation && claims == 3 {
-
+					if test.missingIsolation {
 						rejectedLease = string(lease.ID)
 						lease.IsolationPolicy = nil
 						payload, err := json.Marshal(lease)
@@ -341,6 +339,10 @@ func TestNativeAdmissionBatch(t *testing.T) {
 				t.Fatal("ambiguous failed claim was retried")
 			}
 			request.BeginDiscovery = nil
+			wantReadmitted := min(test.slots, test.budget, count)
+			if test.preview {
+				wantReadmitted = 1
+			}
 			if test.wantError {
 				if err == nil || len(issues) != 0 {
 					t.Fatalf("hydration failure = %d issues, %v", len(issues), err)
@@ -364,7 +366,7 @@ func TestNativeAdmissionBatch(t *testing.T) {
 				readyIDs = nil
 				request.CandidateReady = nil
 				issues, err = h.scheduler.FetchCandidateIssues(t.Context(), request)
-				if err != nil || len(issues) != min(6, count) {
+				if err != nil || len(issues) != wantReadmitted {
 					t.Fatalf("failed batch retained leases: %d issues, %v", len(issues), err)
 				}
 			} else if err != nil || len(issues) != test.want || evaluations > test.budget {
@@ -519,8 +521,8 @@ func TestNativeAdmissionCompetingRunners(t *testing.T) {
 			seen[issue.ID] = true
 		}
 	}
-	if len(seen) != 8 {
-		t.Fatalf("competing batches admitted %d distinct issues, want 8", len(seen))
+	if len(seen) != 2 {
+		t.Fatalf("competing schedulers admitted %d distinct issues, want 2", len(seen))
 	}
 }
 

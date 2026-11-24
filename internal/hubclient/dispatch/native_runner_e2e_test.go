@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"math"
 	"net/http"
@@ -103,7 +102,7 @@ func TestNativeRunnerE2EGateCreatesBranchDiffStatAndPostgresTokens(t *testing.T)
 				USDPerOutputToken:      0.01,
 			},
 		},
-		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Logger: slog.New(slog.NewTextHandler(t.Output(), nil)),
 	})
 	if err != nil {
 		t.Fatalf("runner.NewRunner() error = %v", err)
@@ -114,14 +113,14 @@ func TestNativeRunnerE2EGateCreatesBranchDiffStatAndPostgresTokens(t *testing.T)
 		Policy:                 hub.descriptor,
 		PollInterval:           time.Hour,
 		MaxConcurrentAgents:    1,
-		ActiveStates:           []string{"Todo", "In Progress"},
+		ActiveStates:           []string{"Todo", "In Progress", "Rework"},
 		TerminalStates:         []string{"Done", "Cancelled"},
 		ContinuationRetryDelay: time.Hour,
 	}, orchestrator.Dependencies{
 		Connector:  hub.connector,
 		Scheduling: hub.scheduler,
 		Runner:     runnerBackend,
-		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Logger:     slog.New(slog.NewTextHandler(t.Output(), nil)),
 	})
 	if err != nil {
 		t.Fatalf("orchestrator.New() error = %v", err)
@@ -145,11 +144,13 @@ func TestNativeRunnerE2EGateCreatesBranchDiffStatAndPostgresTokens(t *testing.T)
 	stop()
 
 	if retry, ok := state.Retry[issue.ID]; !ok || retry.Attempt != 1 {
-		t.Fatalf("dirty uncommitted result retry = %+v, present = %t", retry, ok)
+		t.Fatalf("dirty uncommitted result retry: attempt = %d, present = %t, error = %v", retry.Attempt, ok, retry.Error)
+	} else if retry.Issue.State != "Rework" {
+		t.Fatalf("dirty uncommitted result retry: state = %q, want Rework", retry.Issue.State)
 	}
 	diffStat := state.DiffStats[issue.ID]
 	if diffStat.FilesChanged != 1 || diffStat.AddedLines != 1 || diffStat.RemovedLines != 0 || diffStat.Status != "changed" {
-		t.Fatalf("DiffStats = %#v, want one added file", diffStat)
+		t.Fatalf("DiffStats = %#v, want one added file; retry=%v", diffStat, state.Retry[issue.ID].Error)
 	}
 
 	entries, err := os.ReadDir(workspacesRoot)

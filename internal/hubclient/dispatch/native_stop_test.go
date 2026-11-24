@@ -39,6 +39,9 @@ func (w *stoppedFinalizationWorkspace) RunReviewCommand(ctx context.Context, inf
 	w.started <- info
 	select {
 	case <-w.resume:
+		if err := ctx.Err(); err != nil {
+			return gate.CommandResult{}, err
+		}
 		return w.LocalGit.RunReviewCommand(ctx, info, issue, command)
 	case <-ctx.Done():
 		return gate.CommandResult{}, ctx.Err()
