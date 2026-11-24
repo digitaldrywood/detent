@@ -110,6 +110,18 @@ func (e *nativePublicationFixtureExecution) SetPublicationSource(source func(con
 	})
 }
 
+type publicationFaultWorkspace struct {
+	*workspace.LocalGit
+	mutate func(context.Context, string) error
+}
+
+func (w publicationFaultWorkspace) PrepareGitHubPublication(ctx context.Context, info workspace.Info, issue workspace.Issue, opts workspace.LandOptions) (workspace.GitHubPublication, error) {
+	if err := w.mutate(ctx, info.Path); err != nil {
+		return workspace.GitHubPublication{}, fmt.Errorf("inject publication fault: %w", err)
+	}
+	return w.LocalGit.PrepareGitHubPublication(ctx, info, issue, opts)
+}
+
 // TestNativeRunnerOpensChangeAndLeavesDispatch runs the production runner with
 // a fake agent in a real git worktree against a real hub. A run that commits
 // opens a Change Request carrying the stored attempt diff and the item moves
@@ -1626,17 +1638,6 @@ func Run(t *testing.T, scenarios []Scenario, factories Constructors, checks Chec
 				if test.PublicationFault == "post_push_read" {
 					nativeChangeGit(t, remote, "update-ref", "-d", "refs/heads/"+oldPublicationBranch)
 				}
-				if test.PublicationFault == "dirty_source" {
-					if err := os.WriteFile(filepath.Join(provider.workspace, "UNFINISHED.md"), []byte("preserve unfinished source"), 0o600); err != nil {
-						t.Fatal(err)
-					}
-				}
-				if test.PublicationFault == "changed_head" {
-					nativeChangeGit(t, provider.workspace, "commit", "--allow-empty", "-m", "new local source")
-				}
-				if test.PublicationFault == "branch" {
-					nativeChangeGit(t, provider.workspace, "branch", "-m", "renamed-publication")
-				}
 				if test.PublicationFault == "missing_remote" {
 					nativeChangeGit(t, remote, "update-ref", "-d", "refs/heads/"+oldPublicationBranch)
 				}
@@ -1799,7 +1800,37 @@ func Run(t *testing.T, scenarios []Scenario, factories Constructors, checks Chec
 						t.Fatal(err)
 					}
 				}
+				var mutateCheckout func(context.Context, string) error
+				switch test.PublicationFault {
+				case "dirty_source":
+					mutateCheckout = func(_ context.Context, path string) error {
+						return os.WriteFile(filepath.Join(path, "UNFINISHED.md"), []byte("preserve unfinished source"), 0o600)
+					}
+				case "changed_head":
+					mutateCheckout = func(ctx context.Context, path string) error {
+						return exec.CommandContext(ctx, "git", "-C", path, "commit", "--allow-empty", "-m", "new local source").Run()
+					}
+				case "branch":
+					mutateCheckout = func(ctx context.Context, path string) error {
+						return exec.CommandContext(ctx, "git", "-C", path, "branch", "-m", "renamed-publication").Run()
+					}
+				}
+				var faultApplied atomic.Bool
+				if mutateCheckout != nil {
+					dependencies.Workspace = publicationFaultWorkspace{LocalGit: backend.(*workspace.LocalGit), mutate: func(ctx context.Context, path string) error {
+						err := mutateCheckout(ctx, path)
+						faultApplied.Store(err == nil)
+						return err
+					}}
+					agent, err = runner.NewRunner(dependencies)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
 				result, err = agent.Run(t.Context(), runner.RunRequest{Execution: &nativePublicationFixtureExecution{ownedExecution: owner, forge: forge, losePush: &losePush, retainedHead: retainedHead, publicationFault: publicationFault}, ProjectID: "local", Issue: candidate, Mode: runner.RunModeImplement})
+				if mutateCheckout != nil && !faultApplied.Load() {
+					t.Fatalf("publication fault did not reach the recovered checkout: %v", err)
+				}
 				result.NativeChange = owner.NativeChange()
 				if test.PublicationFault == "initial_read" || test.PublicationFault == "post_push_read" {
 					if !refReadFailed.Load() {
@@ -2102,7 +2133,10 @@ func Run(t *testing.T, scenarios []Scenario, factories Constructors, checks Chec
 					t.Fatalf("late conflict did not retain an unfinished disposition: %+v", attempt.Disposition)
 				}
 				previousLease := execution.Recovery().Lease
-				if err := h.scheduler.ReleaseClaim(t.Context(), issue.ID, "completed"); err != nil {
+				if err := h.scheduler.ReleaseClaim(t.Context(), issue.ID, "interrupted"); err != nil {
+					t.Fatal(err)
+				}
+				if err := h.native.Release(t.Context(), previousLease, "released"); err != nil {
 					t.Fatal(err)
 				}
 				candidates := h.candidatesIn(t, "Rework")
