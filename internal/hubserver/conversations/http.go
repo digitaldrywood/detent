@@ -22,6 +22,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/conversationstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubauth"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/operatortool"
@@ -272,7 +273,15 @@ func (h *HTTP) StreamEvents(c echo.Context) error {
 	}
 	ctx = hubapi.ConnectionContext(ctx)
 	stream := NewConversationStream(c)
-	stream.Now = h.server().config().Now
+	var refreshReplay func(context.Context) (hubauth.Input, error)
+	if scope.Credential.EntryKey != nil {
+		refreshReplay = func(ctx context.Context) (hubauth.Input, error) {
+			if err := h.deps.RefreshStream(ctx, c, &scope); err != nil {
+				return hubauth.Input{}, err
+			}
+			return ScopeInput(scope), nil
+		}
+	}
 	if after > record.EventSeq {
 		return stream.Closed(ConversationClosedCursorExpired)
 	}
@@ -288,15 +297,8 @@ func (h *HTTP) StreamEvents(c echo.Context) error {
 		if _, bounded := ctx.Deadline(); !bounded {
 			poll, cancelPoll = context.WithTimeout(ctx, h.deps.RequestBudget)
 		}
-		if scope.Credential.EntryKey != nil {
-			stream.Authorize = func() error {
-				_, err := h.ReauthorizeStream(poll, c, &scope, record.ID)
-				return err
-			}
-		}
 		// The re-read proves the stream may continue: a settled conversation
 		// keeps streaming, only a revoked audience closes it.
-		stream.NextAuthorization = stream.Now().Add(h.deps.StreamAuthorize())
 		authorized, err := h.ReauthorizeStream(poll, c, &scope, record.ID)
 		if err != nil {
 			cancelPoll()
@@ -305,7 +307,7 @@ func (h *HTTP) StreamEvents(c echo.Context) error {
 			return stream.Closed(reason)
 		}
 
-		cursor, err = h.server().ReplayPGConversationEvents(poll, ScopeInput(scope), stream, record.ID, cursor, authorized.EventSeq)
+		cursor, err = h.server().replayPGConversationEvents(poll, ScopeInput(scope), stream, record.ID, cursor, authorized.EventSeq, refreshReplay)
 		cancelPoll()
 
 		if err != nil {
