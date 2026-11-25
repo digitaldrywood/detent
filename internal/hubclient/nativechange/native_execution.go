@@ -732,6 +732,9 @@ func (e *nativeExecution) prepareFinish(ctx context.Context, outcome string) err
 		}
 		if diffErr != nil {
 			err := e.executionError(ctx, diffErr)
+			if effectErr := api.MutationEffectError(ctx); effectErr != nil {
+				return errors.Join(err, effectErr)
+			}
 			if errors.Is(err, runner.ErrExecutionAuthorityUnavailable) || api.NativePublicationUnavailable(err) {
 				return err
 			}

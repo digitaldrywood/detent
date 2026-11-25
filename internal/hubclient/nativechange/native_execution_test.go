@@ -2295,8 +2295,9 @@ func TestCompletedAttemptSurvivesHubOutage(t *testing.T) {
 	for _, test := range []struct {
 		status    int
 		published bool
-	}{{502, false}, {503, false}, {0, false}, {502, true}, {503, true}, {0, true}} {
-		t.Run(fmt.Sprintf("%d/published=%t", test.status, test.published), func(t *testing.T) {
+		expires   bool
+	}{{502, false, false}, {503, false, false}, {0, false, false}, {502, true, false}, {503, true, false}, {0, true, false}, {503, true, true}} {
+		t.Run(fmt.Sprintf("%d/published=%t/expires=%t", test.status, test.published, test.expires), func(t *testing.T) {
 			status := test.status
 			start := time.Now()
 			descriptor := clientTestPolicy()
@@ -2372,6 +2373,16 @@ func TestCompletedAttemptSurvivesHubOutage(t *testing.T) {
 				t.Fatal("retry extended outage bound")
 			}
 			offline = false
+			if test.expires {
+				fixtureSetNow(scheduler, claim.deadline)
+				if err := execution.Finish(t.Context(), "succeeded"); !errors.Is(err, runner.ErrExecutionAuthorityUnavailable) {
+					t.Fatalf("expired completion returned %v", err)
+				}
+				if finished.Type != "" || execution.data.Outcome != "" || execution.publication == nil {
+					t.Fatal("expired completion wrote a terminal outcome or discarded the publication receipt")
+				}
+				return
+			}
 			if err := scheduler.Heartbeat(t.Context()); err != nil {
 				t.Fatal(err)
 			}
