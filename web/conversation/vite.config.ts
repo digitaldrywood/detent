@@ -436,16 +436,6 @@ export default defineConfig({
       // them; this bundle is a plain SPA, so they are noise.
       onwarn(warning, warn) {
         if (warning.code === "MODULE_LEVEL_DIRECTIVE") return;
-        if (warning.code === "SOURCEMAP_ERROR") {
-          warn({
-            ...warning,
-            message: warning.message.replace(
-              "Error when using sourcemap for reporting an error: ",
-              "Sourcemap warning while reporting a diagnostic: ",
-            ),
-          });
-          return;
-        }
         warn(warning);
       },
       output: {
