@@ -9,6 +9,12 @@ import (
 	"testing"
 )
 
+const startupMigrationHealthFixture = `
+startup_migration_health() {
+ printf '{"status":"unavailable","commit":"%s","migrations_running":true,"schema_facts_complete":false,"schema_version":%s,"schema_fingerprint":"%s","hub_schema_applicable":true,"registry_schema_version":0,"registry_schema_applicable":false,"auth_schema_version":0,"auth_schema_applicable":false,"platform_schema_version":1,"platform_schema_fingerprint":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","platform_schema_applicable":true}' "${2:-abcdef123}" "$1" "${3:-}"
+}
+`
+
 func TestDeployHealthProgressWindows(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
@@ -18,11 +24,16 @@ func TestDeployHealthProgressWindows(t *testing.T) {
 		{"unavailable health", "return 1", "failed", 3},
 		{"invalid health", "echo broken", "failed", 3},
 		{"wrong commit", "sample starting false 1 wrong", "failed", 3},
+		{"wrong commit with incomplete migration facts", "startup_migration_health 0 wrong", "failed", 3},
+		{"malformed migration fingerprint", "startup_migration_health 0 abcdef123 invalid", "failed", 3},
+		{"zero applicable version cannot declare readiness", "sample ok false 0", "failed", 3},
 		{"stalled migration", "sample starting true 1", "failed", 9},
+		{"startup migration becomes observable and stalls", "if (( tick < 2 )); then return 1; fi; startup_migration_health 0", "failed", 11},
 		{"migration stalls after progress", "if (( tick < 4 )); then sample starting true $((tick / 2 + 1)); else sample starting true 3; fi", "failed", 13},
 		{"non-migration stall", "sample starting false 1", "failed", 3},
 		{"health becomes available", "if (( tick < 2 )); then return 1; fi; if (( tick < 4 )); then sample starting false 1; else sample ok false 1; fi", "healthy", 4},
 		{"advancing hub migrations", "if (( tick < 12 )); then sample starting true $((tick / 2 + 1)); else sample ok false 7; fi", "healthy", 12},
+		{"advancing hub migrations before fingerprint is known", "if (( tick < 12 )); then startup_migration_health $((tick / 2)); else sample ok false 7; fi", "healthy", 12},
 		{"advancing registry migrations", "sample_registry=$((tick / 2 + 1)); if (( tick < 12 )); then sample starting true 1; else sample ok false 1; fi", "healthy", 12},
 		{"advancing auth migrations", "sample_auth=$((tick / 2 + 1)); if (( tick < 12 )); then sample starting true 1; else sample ok false 1; fi", "healthy", 12},
 		{"advancing platform migrations", "sample_platform=$((tick / 2 + 1)); if (( tick < 12 )); then sample starting true 1; else sample ok false 1; fi", "healthy", 12},
@@ -45,6 +56,7 @@ sleep() { tick=$((tick + 1)); if (( tick > 20 )); then echo unbounded >&2; exit 
 sample() {
  printf '{"status":"%s","migrations_running":%s,"schema_version":%s,"registry_schema_version":%s,"auth_schema_version":%s,"platform_schema_version":%s,"commit":"%s","schema_fingerprint":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","registry_schema_fingerprint":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","auth_schema_fingerprint":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","platform_schema_fingerprint":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","hub_schema_applicable":true,"registry_schema_applicable":true,"auth_schema_applicable":true,"platform_schema_applicable":true,"schema_facts_complete":true}' "$1" "$2" "$3" "${sample_registry:-1}" "${sample_auth:-1}" "${sample_platform:-1}" "${4:-abcdef123}"
 }
+` + startupMigrationHealthFixture + `
 read_health() { ` + test.samples + `; }
 if wait_healthy 3 9; then echo healthy; else echo failed; fi
 printf 'steps=%s\n' "$tick"
@@ -70,10 +82,14 @@ func TestDeployNoProgressRollback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, test := range []struct{ name, previousSchema, health, want string }{
-		{"compatible previous release", "1", "return 1", "RESTORED"},
-		{"incompatible previous release", "2", "return 1", "recovery required"},
-		{"unknown schema", "1", "echo broken", "recovery required"},
+	for _, test := range []struct {
+		name, previousSchema, health, want string
+		window                             int
+	}{
+		{"compatible previous release", "1", "return 1", "RESTORED", 120},
+		{"incompatible previous release", "2", "return 1", "recovery required", 120},
+		{"unknown schema", "1", "echo broken", "recovery required", 120},
+		{"incomplete migration facts cannot authorize rollback", "1", "startup_migration_health 0", "recovery required", 3600},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -88,7 +104,8 @@ sudo() {
  else return 1; fi
 }
 health_wait_now() { echo "$tick"; }
-sleep() { tick=$((tick + 60)); if (( tick > 300 )); then echo unbounded; exit 90; fi; }
+sleep() { tick=$((tick + 120)); if (( tick > 3600 )); then echo unbounded; exit 90; fi; }
+` + startupMigrationHealthFixture + `
 read_health() {
  if [ "$release" = candidate ]; then ` + test.health + `; else
  echo '{"status":"ok","migrations_running":false,"schema_version":1,"registry_schema_version":1,"auth_schema_version":1,"platform_schema_version":1,"commit":"123456789","schema_fingerprint":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","registry_schema_fingerprint":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","auth_schema_fingerprint":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","platform_schema_fingerprint":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","hub_schema_applicable":true,"registry_schema_applicable":true,"auth_schema_applicable":true,"platform_schema_applicable":true,"schema_facts_complete":true}'
@@ -109,8 +126,8 @@ restart_unit() { return 0; }
 			command := exec.CommandContext(t.Context(), "bash", "-euo", "pipefail", "-c", code, "test", path)
 			command.Env = []string{"PATH=" + os.Getenv("PATH")}
 			output, err := command.CombinedOutput()
-			if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 1 || !strings.Contains(string(output), test.want) || !strings.Contains(string(output), "no progress for 120 seconds") {
-				t.Fatalf("deploy = %v: %s; want failed deploy and %s", err, output, test.want)
+			if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 1 || !strings.Contains(string(output), test.want) || !strings.Contains(string(output), fmt.Sprintf("no progress for %d seconds", test.window)) {
+				t.Fatalf("deploy = %v: %s; want failed deploy after %d seconds with %s", err, output, test.window, test.want)
 			}
 			if test.want != "RESTORED" && strings.Contains(string(output), "RESTORED") {
 				t.Fatalf("unsafe rollback: %s", output)
