@@ -43,7 +43,7 @@ func NewRecoveredExecution(host executioncontract.ExecutionHost, ctx context.Con
 		lastDiff: state.RestoredDiff(view.Lease), storedSeq: state.StoredSeq, pendingCheckpointDiff: state.PendingCheckpointDiff,
 		deferredCheckpoint: state.DeferredCheckpoint,
 		worktreeState:      state.WorktreeState, worktreeHead: state.WorktreeHead,
-		sourceRequired: state.SourceRequired, retainedSource: state.RetainedSource,
+		phaseSource: state.PhaseSource, sourceRequired: state.SourceRequired, retainedSource: state.RetainedSource,
 		recoveredSource: state.RecoveredSource, mergeResolution: state.MergeResolution,
 		repository: state.Repository, conversationContinuation: state.ConversationContinuation,
 		preparedOutcome: state.PreparedOutcome,

@@ -707,6 +707,11 @@ func (e *nativeExecution) prepareFinish(ctx context.Context, outcome string) err
 	// again is safe, because it reuses the item's change.
 	finish := e.data.Sequence + 1
 	if outcome == "succeeded" {
+		if !e.settled && e.ownsChangeCompletion() {
+			if _, _, ownsClaim := e.claimSnapshot(); !ownsClaim {
+				return runner.ErrExecutionAuthorityUnavailable
+			}
+		}
 		if err := api.MutationEffectError(ctx); err != nil {
 			return err
 		}
