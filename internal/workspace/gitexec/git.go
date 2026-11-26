@@ -558,6 +558,13 @@ func (w *boundedLimitWriter) snapshot() (string, bool) {
 // WithinLimit streams one git invocation through a byte cap on stdout and
 // caps captured stderr so an untrusted remote cannot exhaust runner memory.
 func WithinLimit(ctx context.Context, workspacePath string, env []string, maxBytes int, args ...string) (string, bool, error) {
+	if len(env) > 0 {
+		env = append(os.Environ(), env...)
+	}
+	return withinLimitEnvironment(ctx, workspacePath, env, maxBytes, args...)
+}
+
+func withinLimitEnvironment(ctx context.Context, workspacePath string, env []string, maxBytes int, args ...string) (string, bool, error) {
 	cmdCtx, cancelCmd := context.WithCancel(ctx)
 	defer cancelCmd()
 
@@ -565,9 +572,7 @@ func WithinLimit(ctx context.Context, workspacePath string, env []string, maxByt
 	cmd := exec.CommandContext(cmdCtx, "git")
 	cmd.Args = gitArgs
 	cmd.WaitDelay = WaitDelay
-	if len(env) > 0 {
-		cmd.Env = append(os.Environ(), env...)
-	}
+	cmd.Env = env
 
 	stdout := &boundedLimitWriter{
 		limit:      maxBytes,
