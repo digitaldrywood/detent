@@ -73,7 +73,7 @@ func TestNativePlannerAutomaticHandoff(t *testing.T) {
 		{name: "workspace hook failure before provider", failure: "workspace"},
 		{name: "provider failure settles before lease retirement", failure: "provider"},
 		{name: "refused start retains fenced accounting", failure: "refused"},
-		{name: "owned cleanup failure after a finished turn keeps finished work", failure: "cleanup"},
+		{name: "unconfirmed cleanup preserves completed edits without publishing", failure: "cleanup"},
 		{name: "completed provider with exited process preserves staged finalization", failure: "exited"},
 		{name: "historical manual checkpoint resumes implementation", failure: "recovery"},
 		{name: "planning-enabled Todo resumes after a historical code checkpoint", failure: "recovery", planRecoveryRole: runner.RoleCode},
@@ -656,6 +656,21 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 		}
 	}
 	changes := h.changes(t, issue.ID)
+	if failure == "cleanup" {
+		current, err := h.admin.Recovery(t.Context(), tracker.NativeWorkItemID(issue.ID))
+		if err != nil || len(current.Attempts) != 1 || len(changes) != 0 || provider.calls.Load() != 1 {
+			t.Fatalf("unconfirmed cleanup lost the attempt or published source: attempts=%v changes=%v calls=%d error=%v", current.Attempts, changes, provider.calls.Load(), err)
+		}
+		failure := current.Attempts[0].TerminalFailure
+		if failure == nil || failure.Attribution != "instance" || !strings.Contains(failure.Error, "owned child cleanup deadline") {
+			t.Fatalf("unconfirmed cleanup lost the instance failure: %+v", failure)
+		}
+		staged, err := exec.CommandContext(t.Context(), "git", "-C", provider.workspace, "diff", "--cached", "--name-only").Output()
+		if err != nil || strings.TrimSpace(string(staged)) != "CHANGE.md" {
+			t.Fatalf("unconfirmed cleanup discarded staged edits: %q, %v", staged, err)
+		}
+		return
+	}
 	if failure == "workspace" {
 		current, err := h.admin.Recovery(t.Context(), tracker.NativeWorkItemID(issue.ID))
 		if err != nil || len(current.Attempts) != 1 || provider.calls.Load() != 0 || len(changes) != 0 {
