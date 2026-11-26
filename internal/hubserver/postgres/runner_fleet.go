@@ -168,6 +168,10 @@ func (s *session) CreateRunnerUpdateRequest(ctx context.Context, record runnerst
 	return s.runnerRecords().CreateRunnerUpdateRequest(ctx, record)
 }
 
+func (s *session) EnsureAutomaticRunnerOffer(ctx context.Context, record runnerstore.UpdateRequestRecord, policy runnerstore.AutomaticOfferPolicy) (string, error) {
+	return s.runnerRecords().EnsureAutomaticRunnerOffer(ctx, record, policy)
+}
+
 func (s *session) SetRunnerUpdateDesired(ctx context.Context, runnerID string, expectedRevision int64, requestID string) error {
 	return s.runnerRecords().SetRunnerUpdateDesired(ctx, runnerID, expectedRevision, requestID)
 }
