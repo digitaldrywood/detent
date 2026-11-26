@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/digitaldrywood/detent/internal/procgroup"
@@ -228,24 +227,6 @@ func sameTreeAsCurrentFirstParent(ctx context.Context, git GitRunner, base strin
 }
 
 func History(ctx context.Context, git GitRunner, base, head string, paths []string) error {
-	return history(ctx, git, base, head, func(path string) bool {
-		return slices.Contains(paths, path)
-	}, nil)
-}
-
-const (
-	phaseBlobLimit    = 32 << 20
-	phaseBlobOverhead = 1 << 10
-)
-
-func PhaseHistory(ctx context.Context, git GitRunner, base, head string) error {
-	remaining := int64(tracker.MaxChangeDiffBytes)
-	return history(ctx, git, base, head, func(path string) bool {
-		return !strings.HasPrefix(strings.ToLower(path), ".detent/")
-	}, &remaining)
-}
-
-func history(ctx context.Context, git GitRunner, base, head string, allowed func(string) bool, remaining *int64) error {
 	if _, err := git(ctx, "merge-base", "--is-ancestor", base, head); err != nil {
 		return fmt.Errorf("%w: checkpoint base changed", ErrUnsafe)
 	}
@@ -275,7 +256,7 @@ func history(ctx context.Context, git GitRunner, base, head string, allowed func
 			if path == "" {
 				continue
 			}
-			if !PathAllowed(path) || !allowed(path) {
+			if !PathAllowed(path) || !slices.Contains(paths, path) {
 				return fmt.Errorf("%w: commit contains an unapproved path %q", ErrUnsafe, path)
 			}
 			if !strings.HasPrefix(header, ":") {
@@ -295,7 +276,7 @@ func history(ctx context.Context, git GitRunner, base, head string, allowed func
 			if _, ok := scanned[newOID]; ok {
 				continue
 			}
-			if err := scanBlob(ctx, git, newOID, remaining); err != nil {
+			if err := scanBlob(ctx, git, newOID); err != nil {
 				return err
 			}
 			scanned[newOID] = struct{}{}
@@ -330,49 +311,22 @@ func Blob(ctx context.Context, git GitRunner, prefix, path string) error {
 	} else if fields[1] != "blob" {
 		return fmt.Errorf("%w: selected history must contain regular files", ErrUnsafe)
 	}
-	return scanBlob(ctx, git, oid, nil)
+	return scanBlob(ctx, git, oid)
 }
 
-func scanBlob(ctx context.Context, git GitRunner, oid string, remaining *int64) error {
-	var (
-		blob string
-		err  error
-	)
-	if remaining == nil {
-		blob, err = git(ctx, "cat-file", "blob", oid)
-	} else {
-		blob, err = readPhaseBlob(ctx, git, oid, remaining)
-	}
+func scanBlob(ctx context.Context, git GitRunner, oid string) error {
+	blob, err := git(ctx, "cat-file", "blob", oid)
 	if err != nil {
 		return err
 	}
-	if containsSecret(blob) {
+	return screenCredentials(blob)
+}
+
+func screenCredentials(content string) error {
+	if containsSecret(content) {
 		return fmt.Errorf("%w: possible credential in selected content", ErrUnsafe)
 	}
 	return nil
-}
-
-func readPhaseBlob(ctx context.Context, git GitRunner, object string, remaining *int64) (string, error) {
-	if !gitexec.ValidHead(object) {
-		return "", fmt.Errorf("%w: invalid phase source blob identity", ErrUnsafe)
-	}
-	output, err := git(ctx, "cat-file", "-s", object)
-	if err != nil {
-		return "", fmt.Errorf("read phase source blob size: %w", err)
-	}
-	size, err := strconv.ParseInt(strings.TrimSpace(output), 10, 64)
-	if err != nil || size < 0 {
-		return "", fmt.Errorf("%w: invalid phase source blob size", ErrUnsafe)
-	}
-	if size > phaseBlobLimit {
-		return "", fmt.Errorf("%w: phase source blob exceeds the scan limit", ErrUnsafe)
-	}
-	cost := size + phaseBlobOverhead
-	if cost > *remaining {
-		return "", fmt.Errorf("%w: phase source exceeds the aggregate scan limit", ErrUnsafe)
-	}
-	*remaining -= cost
-	return git(ctx, "cat-file", "blob", object)
 }
 
 func containsSecret(content string) bool {
@@ -401,7 +355,6 @@ func containsPEMPrivateKey(content string) bool {
 	normalized = encodedBase64EqualPattern.ReplaceAllString(normalized, "=")
 	return pemPrivateKeyPattern.MatchString(normalized)
 }
-
 func syntheticRedactionFixture(match string) bool {
 	switch fmt.Sprintf("%x", sha256.Sum256([]byte(match))) {
 	case "76f476d0bf47418551fdd8ae355d42706b642301bb4172204a1ad4de12c4b840",
