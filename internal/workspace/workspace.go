@@ -22,17 +22,17 @@ import (
 	"sync"
 	"time"
 
-	"github.com/digitaldrywood/detent/internal/workspace/hookproc"
-	"github.com/digitaldrywood/detent/internal/workspace/internal/model"
-	"github.com/digitaldrywood/detent/internal/workspace/internal/workpath"
-
 	"github.com/google/uuid"
 
 	commandshell "github.com/digitaldrywood/detent/internal/shell"
 	"github.com/digitaldrywood/detent/internal/toolcache"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
+	"github.com/digitaldrywood/detent/internal/workspace/hookproc"
+	"github.com/digitaldrywood/detent/internal/workspace/internal/model"
+	"github.com/digitaldrywood/detent/internal/workspace/internal/workpath"
 	"github.com/digitaldrywood/detent/internal/workspace/phasegit"
+	"github.com/digitaldrywood/detent/internal/workspace/rebase"
 )
 
 const (
@@ -1991,7 +1991,7 @@ func detachWorktreeHead(ctx context.Context, path string) error {
 	// Quit operations rather than aborting them: quarantine must retain the
 	// working files and conflicted index, but rebase metadata holds the branch
 	// even when HEAD is detached.
-	rebasing, err := rebaseInProgress(ctx, path)
+	rebasing, err := rebase.InProgress(ctx, path)
 	if err != nil {
 		return fmt.Errorf("inspect quarantined worktree rebase: %w", err)
 	}
