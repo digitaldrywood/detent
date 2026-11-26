@@ -10,6 +10,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/workspace/changesource"
 	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
 	"github.com/digitaldrywood/detent/internal/workspace/phasegit"
+	"github.com/digitaldrywood/detent/internal/workspace/rebase"
 )
 
 var ErrItemPhaseSource = errors.New("item phase source requires recovery")
@@ -25,7 +26,7 @@ func (l *LocalGit) PushItemPhase(ctx context.Context, info Info, issue Issue, au
 	}
 	defer releaseWorktree()
 	ctx = withHeldWorktreeOperation(ctx, info.Path)
-	paused, pausedErr := rebaseInProgress(ctx, info.Path)
+	paused, pausedErr := rebase.InProgress(ctx, info.Path)
 	if pausedErr != nil {
 		return "", "", "", pausedErr
 	}
