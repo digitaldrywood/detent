@@ -182,7 +182,7 @@ func (s *Service) ReadHostedFleetSnapshotTenant(ctx context.Context, credential 
 		providerViews := TenantFleetProviderViews(records, leases, now)
 		for _, record := range records {
 			identity, machine := record.Identity, record.Machine
-			runner := RunnerFromFleetRecord(record, now, urgent)
+			runner := s.runnerFromFleetRecord(record, now, urgent)
 			if selectedProject != "" && !runner.AllowsProject(selectedProject) {
 				continue
 			}
@@ -326,8 +326,8 @@ func (s *Service) ReadHostedFleetSnapshotTenant(ctx context.Context, credential 
 	return result, reservations, nil
 }
 
-func RunnerFromFleetRecord(record runnerstore.FleetRecord, now time.Time, urgent runnerstore.UrgentUpdate) runnerauth.Runner {
-	return runnerfleet.FromRecord(record, now, urgent)
+func (s *Service) runnerFromFleetRecord(record runnerstore.FleetRecord, now time.Time, urgent runnerstore.UrgentUpdate) runnerauth.Runner {
+	return runnerfleet.FromRecord(record, now, urgent, s.deps.Version)
 }
 
 type tenantFleetAccount struct{ provider, shared, runner, alias string }
