@@ -419,11 +419,7 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 			return RunResult{}, failedStep("publication", err)
 		}
 		if mode == RunModeImplement && req.NativeLandingRework == nil && req.phaseContinuation != nil {
-			recovery := req.Execution.Recovery()
-			legacyPublishedSource = requiresPublishedChangeRecovery(recovery, req.phaseContinuation)
-			if plan := req.phaseContinuation.Plan; !legacyPublishedSource && (plan == nil || plan.Accepted) {
-				legacyPublishedSource = nativeReviewResumeAttempt(recovery, command) != nil
-			}
+			legacyPublishedSource = requiresPublishedChangeRecovery(req.Execution.Recovery(), req.phaseContinuation, command)
 		}
 		req.phaseReceipts = req.phaseContinuation != nil && !legacyPublishedSource && (mode == RunModeImplement || req.RetainItemWorkspace)
 		if req.phaseReceipts || legacyPublishedSource {

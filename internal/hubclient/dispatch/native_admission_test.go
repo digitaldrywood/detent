@@ -68,14 +68,14 @@ func TestNativeAdmissionBatch(t *testing.T) {
 		{name: "one evaluation budget", slots: 6, budget: 3, preview: true, want: 3},
 		{name: "waiting head", slots: 6, budget: 6, waiting: 4, preview: true, want: 2},
 		{name: "direct claims", slots: 6, budget: 14, want: 6},
-		{name: "hydration retains prefix", slots: 6, budget: 14, preview: true, failAfter: 2, want: 1},
+		{name: "preview hydration failure releases claim", slots: 6, budget: 14, preview: true, failAfter: 1, wantError: true},
 		{name: "direct hydration retains prefix", slots: 6, budget: 14, failAfter: 2, want: 1},
 		{name: "hydration cleanup cancellation releases each lease once", slots: 6, budget: 14, failAfter: 2, cancelRelease: true, wantError: true},
 		{name: "claim failure retains partial batch", slots: 6, budget: 14, preview: true, failClaim: 1, want: 0, wantError: true},
 		{name: "direct claim failure retains partial batch", slots: 6, budget: 14, failClaim: 3, want: 2},
 		{name: "preview discovery cancellation retains claims", slots: 6, budget: 14, preview: true, cancelDiscovery: true, want: 1},
 		{name: "direct discovery cancellation is unused", slots: 6, budget: 14, cancelDiscovery: true, want: 6},
-		{name: "preview parent cancellation releases batch", slots: 6, budget: 14, preview: true, cancelParent: true, wantError: true},
+		{name: "preview parent cancellation releases claim", slots: 6, budget: 14, preview: true, cancelParent: true, wantError: true},
 		{name: "direct parent cancellation releases batch", slots: 6, budget: 14, cancelParent: true, wantError: true},
 		{name: "direct policy denial releases batch", slots: 6, budget: 14, failClaim: 3, failCode: "claim_not_permitted", failStatus: http.StatusForbidden, wantError: true},
 		{name: "direct policy mismatch releases batch", slots: 6, budget: 14, failClaim: 3, failCode: "policy_mismatch", wantError: true},
@@ -262,7 +262,7 @@ func TestNativeAdmissionBatch(t *testing.T) {
 						t.Fatal(err)
 					}
 					acquired[string(lease.ID)] = lease
-					if test.missingIsolation && claims == 3 {
+					if test.missingIsolation {
 
 						rejectedLease = string(lease.ID)
 						lease.IsolationPolicy = nil
@@ -363,6 +363,7 @@ func TestNativeAdmissionBatch(t *testing.T) {
 				h.failChanges.next = transport
 				readyIDs = nil
 				request.CandidateReady = nil
+				h.scheduler.providerReports = nil
 				issues, err = h.scheduler.FetchCandidateIssues(t.Context(), request)
 				if err != nil || len(issues) != min(6, count) {
 					t.Fatalf("failed batch retained leases: %d issues, %v", len(issues), err)
@@ -424,8 +425,8 @@ func TestNativeAdmissionBatch(t *testing.T) {
 					t.Fatalf("batch lost distinct fenced claims: %+v", lease)
 				}
 				seen[issue.ID], sessions[lease.SessionID] = true, true
-				if test.preview && !test.wantError && issue.ID != readyIDs[i] {
-					t.Fatalf("queue order = %s at %d, want %s", issue.ID, i, readyIDs[i])
+				if test.preview && !test.wantError && (i >= len(readyIDs) || issue.ID != readyIDs[i]) {
+					t.Fatalf("admitted issue %s at %d was out of evaluation order %v", issue.ID, i, readyIDs)
 				}
 				if _, err := h.scheduler.AdoptClaim(t.Context(), issue, time.Now()); err != nil {
 					t.Fatal(err)
@@ -519,8 +520,8 @@ func TestNativeAdmissionCompetingRunners(t *testing.T) {
 			seen[issue.ID] = true
 		}
 	}
-	if len(seen) != 8 {
-		t.Fatalf("competing batches admitted %d distinct issues, want 8", len(seen))
+	if len(seen) != 2 {
+		t.Fatalf("competing runners admitted %d distinct issues, want 2", len(seen))
 	}
 }
 
