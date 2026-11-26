@@ -194,7 +194,7 @@ func (l *LocalGit) recoveryStateWithBase(ctx context.Context, normalized Info, i
 	if err != nil {
 		return RecoveryState{}, err
 	}
-	rebasePaused, err := rebaseInProgress(ctx, normalized.Path)
+	rebasePaused, err := gitexec.RebaseInProgress(ctx, normalized.Path)
 	if err != nil {
 		return RecoveryState{}, err
 	}
