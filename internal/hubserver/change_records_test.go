@@ -1256,8 +1256,8 @@ func testChangeVersionRecordPublication(t *testing.T, running bool, repository t
 			t.Fatal(err)
 		}
 		activeLease := tracker.NativeLease{ID: tracker.LeaseID(lease.LeaseID), WorkItemID: item.WorkItemID, FencingToken: tracker.FencingToken(lease.FencingToken), PolicyID: descriptor.ID}
-		activeClaim := executioncontract.ExecutionClaim{Source: connector, Lease: activeLease, Deadline: time.Now().Add(time.Hour)}
-		execution, err := nativechange.NewRecoveredExecution(reviewExecutionHost{client: client, claim: activeClaim}, ctx, activeClaim, checkpoint.State{Data: observation.Data, Diff: &tracker.AttemptDiffRequest{BaseSHA: version.BaseSHA, HeadSHA: version.HeadSHA}, PreparedFinalization: &tracker.NativeFinalization{Changed: true, ChangeID: change.ID, VersionID: version.ID, BaseSHA: version.BaseSHA, HeadSHA: version.HeadSHA}})
+		claim := executioncontract.ExecutionClaim{Source: connector, Lease: activeLease, Deadline: lease.ExpiresAt}
+		execution, err := nativechange.NewRecoveredExecution(reviewExecutionHost{client: client, claim: claim}, ctx, claim, checkpoint.State{Data: observation.Data, Diff: &tracker.AttemptDiffRequest{BaseSHA: version.BaseSHA, HeadSHA: version.HeadSHA}, PreparedFinalization: &tracker.NativeFinalization{Changed: true, ChangeID: change.ID, VersionID: version.ID, BaseSHA: version.BaseSHA, HeadSHA: version.HeadSHA}})
 		if err != nil {
 			t.Fatal(err)
 		}
