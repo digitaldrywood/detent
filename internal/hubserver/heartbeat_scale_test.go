@@ -843,7 +843,7 @@ func TestReleasedExecutionPollingPaginatesPendingCleanup(t *testing.T) {
 				previous := runnerFromRoutingRecord(record, now, urgent)
 				expectedRouting, expectedRevision = previous.Routing, previous.Revision
 				var direct runnerauth.RoutingSnapshot
-				if err := readRunnerResponseRouting(t.Context(), reader, record.Record.Identity, &direct); err != nil {
+				if err := runnerfleet.ReadRunnerResponseRouting(t.Context(), reader, record.Record.Identity, &direct, ""); err != nil {
 					return err
 				}
 				if direct.Revision != expectedRevision || !reflect.DeepEqual(direct.Routing, expectedRouting) || direct.RepositoryListRequest != repositoryRequest.RequestID {
