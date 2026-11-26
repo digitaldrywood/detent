@@ -2634,8 +2634,9 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 		if reviewRecovery != nil || turnRecovery != nil {
 			sessionErr = r.finishSession(ctx, sessionID, sessionStarted, req.WorkAttemptID, req.Issue, startedAt, r.now(), result, sessionModel, backendConfig.Kind, 0, AgentTurnResult{}, 0)
 		}
-		var repair *sourceRepair
-		if !errors.As(err, &repair) || sessionErr != nil {
+		repair, needsRepair := errors.AsType[*sourceRepair](err)
+		_, multipleFailures := err.(interface{ Unwrap() []error })
+		if !needsRepair || multipleFailures || sessionErr != nil {
 			return result, errors.Join(err, sessionErr)
 		}
 		if err := errors.Join(executionCancellation(req), context.Cause(ctx), req.Execution.Validate(ctx)); err != nil {
