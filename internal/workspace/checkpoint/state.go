@@ -319,10 +319,10 @@ func scanBlob(ctx context.Context, git GitRunner, oid string) error {
 	if err != nil {
 		return err
 	}
-	return screenCredentials(blob)
+	return ScreenCredentials(blob)
 }
 
-func screenCredentials(content string) error {
+func ScreenCredentials(content string) error {
 	if containsSecret(content) {
 		return fmt.Errorf("%w: possible credential in selected content", ErrUnsafe)
 	}
