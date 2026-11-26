@@ -68,7 +68,8 @@ var diagnosticFailure = regexp.MustCompile(`(?m)^[\t ]*(?:` +
 
 var diagnosticSummary = regexp.MustCompile(`^[\t ]*(?:--- FAIL|FAIL\t|panic:|fatal error:|test timed out|[^\s:]+:[0-9]+:[0-9]+:)`)
 
-var goTestFailure = regexp.MustCompile(`^[\t ]*(?:--- FAIL:|FAIL(?:[\t ]|$)|panic:|fatal error:|WARNING: DATA RACE|test timed out)|^[\t ]+[^\s:]+\.go:[0-9]+:`)
+var goTestFailure = regexp.MustCompile(`^[\t ]*(?:--- FAIL:|FAIL(?:[\t ]|$)|panic:|fatal error:|WARNING: DATA RACE|test timed out)`)
+var goTestAssertion = regexp.MustCompile(`^[\t ]+[^\s:]+\.go:[0-9]+:`)
 
 func Diagnostic(value string, maxBytes int) (string, bool) {
 	value = ansi.Strip(strings.ToValidUTF8(value, "�"))
@@ -80,6 +81,7 @@ func Diagnostic(value string, maxBytes int) (string, bool) {
 	selected := make([]bool, len(lines))
 	goFailure := make([]bool, len(lines))
 	timeout, running := false, false
+	inFailedTest := false
 	previouslyDropped := 0
 	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
@@ -97,8 +99,14 @@ func Diagnostic(value string, maxBytes int) (string, bool) {
 			running = true
 			timeout = false
 		}
+		if strings.HasPrefix(trimmed, "--- FAIL:") {
+			inFailedTest = true
+		} else if trimmed == "" || trimmed[0] == line[0] {
+			inFailedTest = false
+		}
 		sourcemapFallback := strings.HasSuffix(trimmed, "): Error when using sourcemap for reporting an error: Can't resolve original location of error.")
-		isGoFailure := running || goTestFailure.MatchString(line)
+		assertion := inFailedTest && goTestAssertion.MatchString(line)
+		isGoFailure := running || assertion || goTestFailure.MatchString(line)
 		if isGoFailure || !sourcemapFallback && (diagnosticSummary.MatchString(line) || diagnosticFailure.MatchString(line)) {
 			if !strings.HasSuffix(line, "\n") {
 				lines[i] += "\n"
