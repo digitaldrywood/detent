@@ -662,7 +662,7 @@ func gitDiffStopError(killErr error, waitErr error) error {
 	if killErr == nil || errors.Is(killErr, os.ErrProcessDone) || waitErr == nil {
 		return nil
 	}
-	return fmt.Errorf("git diff stop after limit: %w", killErr)
+	return fmt.Errorf("stop git after output limit: %w", killErr)
 }
 
 func RebaseInProgress(ctx context.Context, workspacePath string) (bool, error) {
