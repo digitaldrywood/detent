@@ -95,7 +95,7 @@ func (a *sourceRepairAgent) RunTurnWithTools(ctx context.Context, request runner
 			body = fmt.Sprintf(`{"action":"continue","next_phase":"implement","reason":"Fixture evaluated the timed-out round %d."}`, a.roundVerdicts)
 		case strings.Contains(request.Prompt, "\nPhase: merge\n"):
 			body = `{"action":"done","reason":"The reviewed source landed."}`
-		case a.validator == "pass" && (!a.gateRepair || index != 0) && (!a.auditRework || index != 0) && a.sourceVerdict != "rework":
+		case a.validator == "pass" && (index != 0 || !a.gateRepair && !a.auditRework) && a.sourceVerdict != "rework":
 			body = `{"action":"continue","next_phase":"merge","reason":"The independent checks passed for the current source."}`
 		}
 		return runner.AgentTurnResult{}, update(runner.AgentUpdate{Type: runner.AgentUpdateMessageDelta, Delta: body})
