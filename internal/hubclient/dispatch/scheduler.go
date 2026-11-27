@@ -356,8 +356,6 @@ func (s *Scheduler) RenewClaimHeartbeat(ctx context.Context, issueID string, now
 const defaultReleaseClaimTimeout = 30 * time.Second
 
 func (s *Scheduler) ReleaseClaim(ctx context.Context, issueID string, reason string) error {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultReleaseClaimTimeout)
-	defer cancel()
 	issueID = strings.TrimSpace(issueID)
 	s.mu.Lock()
 	native, isNative := s.nativeClaims[issueID]
@@ -368,6 +366,13 @@ func (s *Scheduler) ReleaseClaim(ctx context.Context, issueID string, reason str
 	s.mu.Unlock()
 	if !ok || !isNative {
 		return runner.ErrExecutionAuthorityUnavailable
+	}
+	if native.execution == nil || native.deadline.IsZero() {
+		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, defaultReleaseClaimTimeout)
+			defer cancel()
+		}
 	}
 	var err error
 	definitiveFailure := false
