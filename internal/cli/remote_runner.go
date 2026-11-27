@@ -50,7 +50,12 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig) error {
 			logger.Warn("close released scratch scans", "error", err)
 		}
 	}()
-	support := workspacerunner.DefaultSupport()
+	workspaceSupport := cfg.remoteWorkspaceSupport
+	if workspaceSupport == nil {
+		workspaceSupport = workspacerunner.DefaultSupport
+	}
+	support := workspaceSupport()
+	support.Terminal = support.Terminal && support.TerminalIsolation() == workspacesession.IsolationSandbox
 	capabilities := workspaceLaneCapabilities(ctx, cfg.Global, support)
 	var serving atomic.Int64
 	var workspaceCapabilities func() workspacesession.Capabilities
