@@ -2018,6 +2018,18 @@ func TestNativeCheckpointWithoutReadableDiff(t *testing.T) {
 				if err := execution.Checkpoint(t.Context(), checkpoint); err != nil {
 					t.Fatalf("%s recovery checkpoint blocked on unavailable diagnostic diff: %v", state, err)
 				}
+				if !test.beforeStart {
+					recorded := execution.data.Handoff
+					if offline {
+						if execution.pending == nil || execution.pending.Type != "run.checkpointed" {
+							t.Fatal("outage discarded the pending checkpoint")
+						}
+						recorded = execution.pending.Data.Handoff
+					}
+					if recorded == nil || recorded.HeadSHA != checkpoint.HeadSHA || recorded.WorktreeState != state {
+						t.Fatalf("recovery checkpoint = %+v, want %s at %s", recorded, state, checkpoint.HeadSHA)
+					}
+				}
 				if state != "dirty" {
 					if err := execution.captureDiff(t.Context()); err == nil || !strings.Contains(err.Error(), "final attempt diff is unavailable") {
 						t.Fatalf("final %s diff capture accepted an unavailable diff: %v", state, err)
