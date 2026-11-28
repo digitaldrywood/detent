@@ -11,10 +11,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/digitaldrywood/detent/internal/procgroup"
 )
 
 const ProgramArgument = "__detent_go_cache"
@@ -43,24 +46,32 @@ type cacheProgram struct {
 	cache   *os.Root
 	scratch *os.Root
 	pins    *os.Root
+	pinDir  string
 	link    func(string, string) error
 	rename  func(string, string) error
 }
 
 func RunProgramFromEnvironment(input io.Reader, output io.Writer) error {
-	return runProgram(os.Getenv("GOCACHE"), os.Getenv("DETENT_WORKER_SCRATCH"), buildOwnsPins(), input, output)
+	return runProgram(os.Getenv("GOCACHE"), os.Getenv("DETENT_WORKER_SCRATCH"), currentBuildPinOwner(), input, output)
 }
 
 func RunProgram(root string, scratch string, input io.Reader, output io.Writer) error {
-	return runProgram(root, scratch, false, input, output)
+	return runProgram(root, scratch, buildPinOwner{}, input, output)
 }
 
-func runProgram(root, scratch string, buildOwned bool, input io.Reader, output io.Writer) (err error) {
-	program, err := openCacheProgram(root, scratch, buildOwned)
+func runProgram(root, scratch string, owner buildPinOwner, input io.Reader, output io.Writer) (err error) {
+	program, err := openCacheProgram(root, scratch, owner)
 	if err != nil {
 		return err
 	}
-	defer func() { err = errors.Join(err, program.close()) }()
+	defer func() {
+		if owner.GroupID > 0 && owner.exited() {
+			if members, observeErr := procgroup.LiveGroupMembers(owner.GroupID); observeErr == nil && owner.released(members, buildPinOwner{}) {
+				err = errors.Join(err, program.scratch.RemoveAll(program.pinDir))
+			}
+		}
+		err = errors.Join(err, program.close())
+	}()
 	encoder := json.NewEncoder(output)
 	if err := encoder.Encode(cacheResponse{KnownCommands: []string{"get", "put", "close"}}); err != nil {
 		return fmt.Errorf("write cache capabilities: %w", err)
@@ -91,8 +102,8 @@ func runProgram(root, scratch string, buildOwned bool, input io.Reader, output i
 				return fmt.Errorf("store cache output: %w", err)
 			}
 		case "close":
-			if buildOwned {
-				if err := program.scratch.RemoveAll(filepath.Base(program.pins.Name())); err != nil {
+			if owner.PID > 0 {
+				if err := program.scratch.RemoveAll(program.pinDir); err != nil {
 					return fmt.Errorf("retire completed build pins: %w", err)
 				}
 			}
@@ -110,10 +121,10 @@ func runProgram(root, scratch string, buildOwned bool, input io.Reader, output i
 }
 
 func newCacheProgram(root string, scratch string) (*cacheProgram, error) {
-	return openCacheProgram(root, scratch, false)
+	return openCacheProgram(root, scratch, buildPinOwner{})
 }
 
-func openCacheProgram(root, scratch string, buildOwned bool) (*cacheProgram, error) {
+func openCacheProgram(root, scratch string, owner buildPinOwner) (*cacheProgram, error) {
 	if !filepath.IsAbs(root) || !filepath.IsAbs(scratch) {
 		return nil, errors.New("cache program requires absolute cache and scratch paths")
 	}
@@ -125,19 +136,31 @@ func openCacheProgram(root, scratch string, buildOwned bool) (*cacheProgram, err
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("open consumer scratch: %w", err), cache.Close())
 	}
-	pins, err := openConsumerPins(dir, buildOwned)
+	pins, name, err := openConsumerPins(dir, owner)
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("open consumer cache pins: %w", err), dir.Close(), cache.Close())
 	}
-	return &cacheProgram{cache: cache, scratch: dir, pins: pins, link: os.Link, rename: cache.Rename}, nil
+	return &cacheProgram{cache: cache, scratch: dir, pins: pins, pinDir: name, link: os.Link, rename: cache.Rename}, nil
 }
 
-func openConsumerPins(dir *os.Root, buildOwned bool) (*os.Root, error) {
+func openConsumerPins(dir *os.Root, owner buildPinOwner) (*os.Root, string, error) {
 	name := "go-cache-pins"
-	if buildOwned {
-		name += "-" + rand.Text()
+	if owner.PID > 0 {
+		builds, err := ensurePinDir(dir, buildPinDirectory, false)
+		if err != nil {
+			return nil, "", err
+		}
+		if err := errors.Join(retireAbandonedBuildPins(builds, owner), builds.Close()); err != nil {
+			slog.Warn("retire abandoned Go build pins", "error", err)
+		}
+		name = filepath.Join(buildPinDirectory, owner.directory())
 	}
-	if err := dir.Mkdir(name, 0o700); err != nil && (buildOwned || !errors.Is(err, os.ErrExist)) {
+	pins, err := ensurePinDir(dir, name, owner.PID > 0)
+	return pins, name, err
+}
+
+func ensurePinDir(dir *os.Root, name string, unique bool) (*os.Root, error) {
+	if err := dir.Mkdir(name, 0o700); err != nil && (unique || !errors.Is(err, os.ErrExist)) {
 		return nil, err
 	}
 	info, err := dir.Lstat(name)

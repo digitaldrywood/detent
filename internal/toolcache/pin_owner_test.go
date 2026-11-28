@@ -1,0 +1,192 @@
+//go:build darwin || linux
+
+package toolcache
+
+import (
+	"bufio"
+	"bytes"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/digitaldrywood/detent/internal/procgroup"
+)
+
+func TestInterruptedBuildPinsReleaseWithLastConsumer(t *testing.T) {
+	for _, copyMode := range []bool{false, true} {
+		t.Run(fmt.Sprintf("copy=%t", copyMode), func(t *testing.T) {
+			root, scratch := t.TempDir(), t.TempDir()
+			cache, err := NewManaged(t.Context(), root, filepath.Join(root, "owner"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			current, err := procgroup.InspectPID(os.Getpid())
+			if err != nil {
+				t.Fatal(err)
+			}
+			reconnect := func() {
+				t.Helper()
+				program, err := openCacheProgram(root, scratch, buildPinOwner{Identity: current, caller: os.Getppid()})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := errors.Join(program.scratch.RemoveAll(program.pinDir), program.close()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for range 3 {
+				build, stopBuild, readBuild := startPinReader(t, 0)
+				_, stopReader, read := startPinReader(t, build.GroupID)
+				program, err := openCacheProgram(root, scratch, buildPinOwner{Identity: build, caller: os.Getpid()})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if copyMode {
+					program.link = func(string, string) error { return syscall.EXDEV }
+				}
+				body := []byte("interrupted build export")
+				output := sha256.Sum256(body)
+				request := cacheRequest{ActionID: output[:], OutputID: output[:], BodySize: int64(len(body))}
+				var encoded bytes.Buffer
+				if err := json.NewEncoder(&encoded).Encode(body); err != nil {
+					t.Fatal(err)
+				}
+				pin, err := program.put(request, bufio.NewReader(&encoded))
+				if err != nil {
+					t.Fatal(err)
+				}
+				cachePath := filepath.Join(root, cacheName(output[:], "d"))
+				cached, err := os.Stat(cachePath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				pinned, err := os.Stat(pin.DiskPath)
+				if err != nil || os.SameFile(cached, pinned) == copyMode {
+					t.Fatalf("incorrect cache pin storage: %v", err)
+				}
+				at := time.Now().Add(-4 * time.Hour)
+				if err := os.Chtimes(cachePath, at, at); err != nil {
+					t.Fatal(err)
+				}
+				if err := program.close(); err != nil {
+					t.Fatal(err)
+				}
+				if got := readBuild(pin.DiskPath); got != string(body) {
+					t.Fatalf("build consumer read %q after producer exit", got)
+				}
+				stopBuild(true)
+				reconnect()
+				if got := read(pin.DiskPath); got != string(body) {
+					t.Fatalf("surviving consumer read %q", got)
+				}
+				stopReader(false)
+				reconnect()
+				if _, err := os.Stat(filepath.Dir(pin.DiskPath)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("interrupted build pins remained after release: %v", err)
+				}
+				policy := Policy{MaxBytes: 1}.WithReclaimBytes(int64(len(body)))
+				report, err := cache.Maintain(t.Context(), policy, time.Now())
+				if err != nil || report.SizeEvictedBytes != int64(len(body)) {
+					t.Fatalf("pressure trim after interruption: %#v %v", report, err)
+				}
+				if _, err := os.Stat(cachePath); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("released cache output retained: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func startPinReader(t *testing.T, group int) (procgroup.Identity, func(bool), func(string) string) {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestBuildPinReaderHelper$")
+	procgroup.SetEnvironment(cmd, procgroup.Environment{Variables: map[string]string{
+		"DETENT_TEST_BUILD_PIN_READER": "yes", "GOCOVERDIR": t.TempDir(),
+	}})
+	procgroup.Configure(t.Context(), cmd)
+	cmd.SysProcAttr.Pgid = group
+	input, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	output, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waited := false
+	t.Cleanup(func() {
+		if !waited {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+	})
+	ready := bufio.NewReader(output)
+	if line, err := ready.ReadString('\n'); err != nil || line != "ready\n" {
+		t.Fatalf("pin reader did not start: %q %v", line, err)
+	}
+	identity, err := procgroup.Inspect(cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := func(interrupt bool) {
+		t.Helper()
+		if interrupt {
+			if err := cmd.Process.Kill(); err != nil {
+				t.Fatal(err)
+			}
+		} else if err := input.Close(); err != nil {
+			t.Fatal(err)
+		}
+		err := cmd.Wait()
+		waited = true
+		if (err != nil) != interrupt {
+			t.Fatalf("pin reader exit: %v", err)
+		}
+	}
+	read := func(path string) string {
+		t.Helper()
+		if _, err := fmt.Fprintln(input, path); err != nil {
+			t.Fatal(err)
+		}
+		line, err := ready.ReadString('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSuffix(line, "\n")
+	}
+	return identity, stop, read
+}
+
+func TestBuildPinReaderHelper(t *testing.T) {
+	if os.Getenv("DETENT_TEST_BUILD_PIN_READER") != "yes" {
+		return
+	}
+	if _, err := io.WriteString(os.Stdout, "ready\n"); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewScanner(os.Stdin)
+	for reader.Scan() {
+		data, err := os.ReadFile(reader.Text())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fmt.Fprintln(os.Stdout, string(data)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := reader.Err(); err != nil {
+		t.Fatal(err)
+	}
+}

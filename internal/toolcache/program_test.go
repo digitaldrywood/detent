@@ -176,7 +176,11 @@ func TestCacheProgramProtocol(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if err := runProgram(root, scratch, test.buildOwned, &input, &result); err != nil {
+			var owner buildPinOwner
+			if test.buildOwned {
+				owner = buildPinOwner{Identity: procgroup.Identity{PID: os.Getpid(), StartedAt: time.Now()}, caller: os.Getppid()}
+			}
+			if err := runProgram(root, scratch, owner, &input, &result); err != nil {
 				t.Fatal(err)
 			}
 			decoder := json.NewDecoder(&result)
