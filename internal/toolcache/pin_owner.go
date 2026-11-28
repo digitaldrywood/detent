@@ -18,9 +18,10 @@ const buildPinDirectory = "go-build-pins"
 
 type buildPinOwner struct {
 	procgroup.Identity
-	caller   int
-	exports  bool
-	producer procgroup.Identity
+	caller        int
+	callerStarted time.Time
+	exports       bool
+	producer      procgroup.Identity
 }
 
 func currentBuildPinOwner() buildPinOwner {
@@ -74,7 +75,12 @@ func exportPinOwner(pid int) buildPinOwner {
 		identity, parent, args = ancestor, next, parentArgs
 	}
 	if alive, err := procgroup.Alive(identity); err == nil && alive {
-		return buildPinOwner{Identity: identity, caller: parent, exports: true}
+		owner := buildPinOwner{Identity: identity, caller: parent, exports: true}
+		anchor, err := procgroup.InspectPID(parent)
+		if err == nil && parent > 1 && anchor.GroupID == identity.GroupID && !anchor.StartedAt.After(identity.StartedAt) {
+			owner.callerStarted = anchor.StartedAt
+		}
+		return owner
 	}
 	return buildPinOwner{}
 }
@@ -94,13 +100,15 @@ func (owner buildPinOwner) directory() string {
 	suffix := "export"
 	if !owner.exports {
 		suffix = rand.Text()
+	} else if !owner.callerStarted.IsZero() {
+		suffix += "-" + strconv.FormatInt(owner.callerStarted.UnixNano(), 10)
 	}
 	return fmt.Sprintf("%d-%d-%d-%d-%s", owner.PID, owner.GroupID, owner.StartedAt.UnixNano(), owner.caller, suffix)
 }
 
 func parseBuildPinOwner(name string) (buildPinOwner, bool) {
 	parts := strings.Split(name, "-")
-	if len(parts) != 5 || parts[4] != "export" && len(parts[4]) != 26 {
+	if len(parts) != 5 && len(parts) != 6 || parts[4] != "export" && len(parts[4]) != 26 {
 		return buildPinOwner{}, false
 	}
 	pid, pidErr := strconv.Atoi(parts[0])
@@ -110,7 +118,15 @@ func parseBuildPinOwner(name string) (buildPinOwner, bool) {
 	if pidErr != nil || groupErr != nil || startErr != nil || callerErr != nil || pid <= 1 || group <= 0 || start <= 0 || caller <= 0 {
 		return buildPinOwner{}, false
 	}
-	return buildPinOwner{Identity: procgroup.Identity{PID: pid, GroupID: group, StartedAt: time.Unix(0, start)}, caller: caller, exports: parts[4] == "export"}, true
+	owner := buildPinOwner{Identity: procgroup.Identity{PID: pid, GroupID: group, StartedAt: time.Unix(0, start)}, caller: caller, exports: parts[4] == "export"}
+	if len(parts) == 6 {
+		callerStart, err := strconv.ParseInt(parts[5], 10, 64)
+		if err != nil || !owner.exports || caller <= 1 || callerStart <= 0 || callerStart > start {
+			return buildPinOwner{}, false
+		}
+		owner.callerStarted = time.Unix(0, callerStart)
+	}
+	return owner, true
 }
 
 func (owner buildPinOwner) exited() bool {
@@ -127,14 +143,26 @@ func (owner buildPinOwner) exited() bool {
 
 func (owner buildPinOwner) released(members []procgroup.GroupMember, current buildPinOwner) bool {
 	var callerBeforeBuild bool
+	var verifiedCaller bool
 	for _, member := range members {
-		if member.PID == owner.caller && member.StartedAt.Before(owner.StartedAt) {
-			callerBeforeBuild = true
+		if member.PID == owner.caller {
+			callerBeforeBuild = member.StartedAt.Before(owner.StartedAt)
+			verifiedCaller = !owner.callerStarted.IsZero() && member.StartedAt.Equal(owner.callerStarted)
 			break
+		}
+	}
+	var byPID map[int]procgroup.GroupMember
+	if verifiedCaller {
+		byPID = make(map[int]procgroup.GroupMember, len(members))
+		for _, member := range members {
+			byPID[member.PID] = member
 		}
 	}
 	for _, member := range members {
 		if member.PID == os.Getpid() || member.StartedAt.Before(owner.StartedAt) {
+			continue
+		}
+		if verifiedCaller && owner.isSiblingBranch(member, byPID) {
 			continue
 		}
 		if callerBeforeBuild && member.PID == current.PID && member.StartedAt.Equal(current.StartedAt) &&
@@ -148,6 +176,23 @@ func (owner buildPinOwner) released(members []procgroup.GroupMember, current bui
 		return false
 	}
 	return true
+}
+
+func (owner buildPinOwner) isSiblingBranch(member procgroup.GroupMember, byPID map[int]procgroup.GroupMember) bool {
+	for range 32 {
+		if member.PID == owner.PID {
+			return false
+		}
+		if member.ParentPID == owner.caller {
+			return true
+		}
+		parent, ok := byPID[member.ParentPID]
+		if !ok || parent.StartedAt.After(member.StartedAt) {
+			return false
+		}
+		member = parent
+	}
+	return false
 }
 
 func retireAbandonedBuildPins(scratch *os.Root, current buildPinOwner) error {

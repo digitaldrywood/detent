@@ -4,6 +4,7 @@ package toolcache
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -19,6 +20,34 @@ import (
 )
 
 func TestGoListPinsReleaseWithCaller(t *testing.T) {
+	const fixture = "DETENT_TEST_GO_LIST_GROUP"
+	if os.Getenv(fixture) == "" {
+		args := []string{"-test.v", "-test.run=^TestGoListPinsReleaseWithCaller$"}
+		if deadline, ok := t.Deadline(); ok {
+			args = append(args, "-test.timeout="+time.Until(deadline).String())
+		}
+		cmd := exec.CommandContext(t.Context(), os.Args[0], args...)
+		procgroup.SetEnvironment(cmd, procgroup.Environment{Variables: map[string]string{
+			fixture: "1", "GOCOVERDIR": t.TempDir(),
+		}})
+		procgroup.Configure(t.Context(), cmd)
+		var output bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &output, &output
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		group := procgroup.GroupID(cmd)
+		t.Cleanup(func() {
+			if err := procgroup.Cleanup(group); err != nil {
+				t.Error(err)
+			}
+		})
+		if err := cmd.Wait(); err != nil {
+			t.Fatalf("shared group export fixture: %v\n%s", err, &output)
+		}
+		return
+	}
+	group := os.Getpid()
 	for _, interrupted := range []bool{false, true} {
 		t.Run(fmt.Sprintf("interrupted=%t", interrupted), func(t *testing.T) {
 			root, scratch, module := t.TempDir(), t.TempDir(), t.TempDir()
@@ -39,12 +68,24 @@ func TestGoListPinsReleaseWithCaller(t *testing.T) {
 			writePackage(1)
 			environment := ManagedEnvironment(cache.WithContext(t.Context()))
 			environment["GOENV"], environment["GOWORK"], environment["GOFLAGS"], environment["GOTOOLCHAIN"] = "off", "off", "", "local"
-			released, stopReleased, readReleased := startGoListCaller(t, module, scratch, environment)
+			released, stopReleased, readReleased := startGoListCaller(t, module, scratch, group, environment)
 			writePackage(2)
-			live, stopLive, readLive := startGoListCaller(t, module, scratch, environment)
+			live, stopLive, readLive := startGoListCaller(t, module, scratch, group, environment)
 			readReleased()
 			readLive()
 			stopReleased(interrupted)
+			testenv.WaitUntil(t, t.Context(), func() error {
+				members, err := procgroup.LiveGroupMembers(group)
+				if err != nil {
+					return err
+				}
+				for _, member := range members {
+					if member.PID != group && member.ParentPID != group {
+						return fmt.Errorf("export helper still running in the fixture group: pid=%d", member.PID)
+					}
+				}
+				return nil
+			})
 
 			current, err := procgroup.InspectPID(os.Getpid())
 			if err != nil {
@@ -86,7 +127,7 @@ func TestGoListPinsReleaseWithCaller(t *testing.T) {
 	}
 }
 
-func startGoListCaller(t *testing.T, module, scratch string, environment map[string]string) (string, func(bool), func()) {
+func startGoListCaller(t *testing.T, module, scratch string, group int, environment map[string]string) (string, func(bool), func()) {
 	t.Helper()
 	cmd := exec.CommandContext(t.Context(), "/bin/sh", "-ec", `
 exported=$(go list -export -f '{{.Export}}' .)
@@ -100,6 +141,8 @@ done
 	procgroup.SetEnvironment(cmd, procgroup.Environment{Variables: map[string]string{"GOCOVERDIR": t.TempDir()}})
 	procgroup.SetTempDir(cmd, scratch)
 	procgroup.Configure(t.Context(), cmd)
+	cmd.SysProcAttr.Pgid = group
+	cmd.Cancel = func() error { return cmd.Process.Kill() }
 	input, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -112,11 +155,10 @@ done
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	group := procgroup.GroupID(cmd)
 	waited := false
 	t.Cleanup(func() {
 		if !waited {
-			_ = procgroup.Cleanup(group)
+			_ = cmd.Process.Kill()
 			_ = cmd.Wait()
 		}
 	})
@@ -139,16 +181,6 @@ done
 		if (err != nil) != interrupted {
 			t.Fatalf("go list caller exit: %v", err)
 		}
-		testenv.WaitUntil(t, t.Context(), func() error {
-			members, err := procgroup.LiveGroupMembers(group)
-			if err != nil {
-				return err
-			}
-			if len(members) != 0 {
-				return fmt.Errorf("%d processes remain in the released caller group", len(members))
-			}
-			return nil
-		})
 	}
 	read := func() {
 		t.Helper()

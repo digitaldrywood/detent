@@ -161,6 +161,36 @@ func putBuildPin(t *testing.T, program *cacheProgram, body []byte) (cacheRespons
 	return pin, filepath.Join(program.cache.Name(), cacheName(output[:], "d"))
 }
 
+func TestReleasedExportKeepsUnattributedReaders(t *testing.T) {
+	start := time.Unix(100, 0)
+	pid := os.Getpid() + 100
+	member := func(id, parent int, after time.Duration) procgroup.GroupMember {
+		return procgroup.GroupMember{Identity: procgroup.Identity{PID: id, StartedAt: start.Add(after)}, ParentPID: parent}
+	}
+	owner := buildPinOwner{Identity: member(pid+1, pid, time.Second).Identity, caller: pid, callerStarted: start, exports: true}
+	caller := member(pid, 1, 0)
+	sibling := member(pid+2, pid, 2*time.Second)
+	for _, test := range []struct {
+		name    string
+		parent  int
+		anchor  time.Duration
+		release bool
+	}{
+		{name: "unrelated sibling descendant", parent: sibling.PID, release: true},
+		{name: "reader reparented outside the caller", parent: 1},
+		{name: "incomplete ancestry", parent: pid + 10},
+		{name: "reused caller PID", parent: sibling.PID, anchor: time.Second},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			snapshot := []procgroup.GroupMember{caller, sibling, member(pid+3, test.parent, 3*time.Second)}
+			snapshot[0].StartedAt = start.Add(test.anchor)
+			if got := owner.released(snapshot, buildPinOwner{}); got != test.release {
+				t.Fatalf("released=%t, want %t", got, test.release)
+			}
+		})
+	}
+}
+
 func startPinReader(t *testing.T, group int) (procgroup.Identity, func(bool), func(string) string) {
 	t.Helper()
 	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestBuildPinReaderHelper$")
