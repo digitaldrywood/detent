@@ -240,7 +240,14 @@ if any(
 PY
 )
 if [ "$needs_assets" = "yes" ]; then
-    make -j1 assets generate-docs TEST_PROCS="$procs"
+    make -j1 assets generate-docs TEST_PROCS="$procs" 2>&1 |
+        awk '/Error when using sourcemap for reporting an error: Can\047t resolve original location of error\.$/ {
+            if (++warnings > 1) next
+        }
+        { print }
+        END {
+            if (warnings > 1) printf "Sourcemap warnings: %d (first shown above)\n", warnings
+        }'
 fi
 go build -p "$procs" ./...
 
