@@ -90,6 +90,7 @@ func TestHeadlessRunnerAppliesHubConfigurationCommands(t *testing.T) {
 	cfg.Global.MaxConcurrentAgents = 1
 	cfg.Client.URL, cfg.Client.IdentityFile, cfg.Client.OrganizationID = server.URL, identityPath, "org_example"
 	cfg.Client.Capacity, cfg.Client.HeartbeatIntervalSeconds = 1, 1
+	cfg.Client.ProviderCapacityFile = filepath.Join(root, "unavailable-provider-reports.json")
 	if err := globalconfig.Write(configPath, cfg, globalconfig.WithProjectPathLiterals()); err != nil {
 		t.Fatal(err)
 	}
