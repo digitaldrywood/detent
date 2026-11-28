@@ -34,6 +34,8 @@ import (
 
 type ApplyHeartbeatConfiguration func(context.Context, tenantstore.Writer, runnerstore.Identity, *runnerauth.RoutingSnapshot) error
 
+var ErrNoHeartbeatConfiguration = errors.New("no project configuration heartbeat to apply")
+
 type CleanupCursorKey struct {
 	Organization tracker.OrganizationID
 	Project      tracker.ProjectID
@@ -49,7 +51,6 @@ type HeartbeatDeps struct {
 	NotifyDispatch              func(tracker.OrganizationID)
 	CheckAdmission              func(ctx context.Context, writer billingstore.Writer, now time.Time, counted int64, metrics ...string) error
 	ApplyUsage                  func(ctx context.Context, writer billingstore.Writer, now time.Time, receiptID string, completion, heartbeat bool) error
-	RequestTimeout              func(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc)
 	ReadPage                    func(ctx context.Context, scope hubscope.NativeScope, path string, params url.Values) (int, workpage.Cursor, []byte, error)
 	ReadGitHubTask              func(ctx context.Context, scope hubscope.NativeScope) (*tracker.GitHubBatchTask, error)
 	ReleasePublished            func(ctx context.Context, version, platform, architecture string) bool
@@ -63,7 +64,7 @@ type HeartbeatDeps struct {
 	AttemptRunMatches           func(snapshot hubrecords.TenantAttemptSnapshot, run tracker.NativeRunData) bool
 	Logger                      *slog.Logger
 	Version                     string
-	StartSpriteLifecycle        func(hubscope.NativeScope, string)
+	StartSpriteLifecycle        func(context.Context, hubscope.NativeScope, string)
 	Plans                       func() *hostedplans.HostedPlansConfig
 	ReadCapabilitiesDigest      func(echo.Context) (string, bool, error)
 	PrepareConfiguration        func(context.Context, hubapi.APICredential, tracker.ProjectID, *runnerauth.ProjectConfiguration) (ApplyHeartbeatConfiguration, error)
@@ -160,8 +161,7 @@ func (d HeartbeatDeps) HeartbeatNativeMachineTenant(c echo.Context, request Nati
 	}
 	hostSummaries := runneradvice.PrepareHostMetrics(request.HostMetrics)
 
-	ctx, cancel := d.RequestTimeout(c.Request().Context(), hubapi.ReadTimeout)
-	defer cancel()
+	ctx := c.Request().Context()
 	if request.SpriteName != "" {
 		if err := d.Repository.ReadTenant(ctx, credential.Runner.OrganizationID, corestore.Serving, func(r tenantstore.Reader) error {
 			machine, err := r.Machine(ctx, string(credential.Runner.MachineID))
@@ -177,7 +177,7 @@ func (d HeartbeatDeps) HeartbeatNativeMachineTenant(c echo.Context, request Nati
 		}
 	}
 	configuration, err := d.PrepareConfiguration(ctx, credential, projectID, request.ProjectConfiguration)
-	if err != nil {
+	if err != nil && !errors.Is(err, ErrNoHeartbeatConfiguration) {
 		if !errors.Is(err, d.ErrConfigurationUnavailable) {
 			return d.HTTPError(c, err)
 		}
@@ -413,7 +413,7 @@ func (d HeartbeatDeps) HeartbeatNativeMachineTenant(c echo.Context, request Nati
 		d.NotifyDispatch(credential.Runner.OrganizationID)
 	}
 	if d.StartSpriteLifecycle != nil {
-		d.StartSpriteLifecycle(hubscope.NativeScope{Organization: credential.Runner.OrganizationID, Project: projectID}, "")
+		d.StartSpriteLifecycle(ctx, hubscope.NativeScope{Organization: credential.Runner.OrganizationID, Project: projectID}, "")
 	}
 	assigned := false
 	cleanupKey := CleanupCursorKey{Organization: credential.Runner.OrganizationID, Project: projectID, Runner: credential.Runner.RunnerID}

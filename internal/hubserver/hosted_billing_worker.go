@@ -51,7 +51,9 @@ func (w *hostedBillingWorker) run(ctx context.Context) {
 	defer ticker.Stop()
 	for {
 		w.mu.Lock()
-		err := w.reconcile(ctx)
+		tickCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+		err := w.reconcile(tickCtx)
+		cancel()
 		w.mu.Unlock()
 		if err != nil && ctx.Err() == nil {
 			w.service.config.Logger.WarnContext(ctx, "hosted billing reconciliation unavailable; retaining bounded local access", billingErrorAttrs(err)...)
@@ -65,8 +67,6 @@ func (w *hostedBillingWorker) run(ctx context.Context) {
 }
 
 func (w *hostedBillingWorker) reconcile(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
-	defer cancel()
 	s := w.service
 	if err := hubapi.FromFeatureError(s.database.plansService().RefreshRuntime(ctx)); err != nil {
 		return err
@@ -133,7 +133,9 @@ func (w *hostedBillingWorker) reconcileSubscription(ctx context.Context, through
 	if err != nil {
 		return err
 	}
-	snapshot, err := cfg.Provider.Reconcile(ctx, binding)
+	providerCtx, cancel := context.WithTimeout(ctx, billing.ProviderCallTimeout)
+	snapshot, err := cfg.Provider.Reconcile(providerCtx, binding)
+	cancel()
 	if err != nil {
 		return err
 	}

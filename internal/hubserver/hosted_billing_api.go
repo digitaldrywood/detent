@@ -80,12 +80,10 @@ func (s *Service) hostedBillingCheckout(c echo.Context) error {
 }
 
 func (s *Service) prepareHostedCheckout(ctx context.Context, actor, price string) (hostedCheckout, error) {
-	readCtx, cancelRead := context.WithTimeout(ctx, hubapi.ReadTimeout)
-	defer cancelRead()
 	var checkout hostedCheckout
 
-	err := hubapi.FromFeatureError(s.database.plansService().ReadBillingTenant(readCtx, func(reader tenantstore.Reader) error {
-		account, err := reader.BillingAccount(readCtx)
+	err := hubapi.FromFeatureError(s.database.plansService().ReadBillingTenant(ctx, func(reader tenantstore.Reader) error {
+		account, err := reader.BillingAccount(ctx)
 		if err != nil {
 			return err
 		}
@@ -231,7 +229,9 @@ func (s *Service) ensureHostedCustomerRecord(ctx context.Context, actor string, 
 	if existing.AccountID != cfg.AccountID || existing.Mode != cfg.CreditMode() || existing.IdempotencyKey != key {
 		return billing.Binding{}, errors.New("a pending billing customer belongs to a different account or mode")
 	}
-	customer, err := provider.EnsureCustomer(ctx, billing.CustomerRequest{AccountID: cfg.AccountID, OrganizationID: organization, IdempotencyKey: key})
+	providerCtx, cancel := context.WithTimeout(ctx, billing.ProviderCallTimeout)
+	customer, err := provider.EnsureCustomer(providerCtx, billing.CustomerRequest{AccountID: cfg.AccountID, OrganizationID: organization, IdempotencyKey: key})
+	cancel()
 	if errors.Is(err, billing.ErrCustomerConflict) {
 		existing.State, existing.UpdatedAt = "conflict", s.config.Clock().UTC()
 		if updateErr := hubapi.FromFeatureError(d.plansService().WriteBillingTenant(ctx, func(writer tenantstore.Writer) error { return writer.SetBillingCustomerIntent(ctx, existing) })); updateErr != nil {

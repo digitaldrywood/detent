@@ -8,16 +8,188 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/rpc"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/attachment"
 )
+
+func TestHostedContentUsesCallerDeadline(t *testing.T) {
+	binding := Binding{Issuer: "entry", Organization: "org_example", Generation: 1}
+	plain := []byte("archive contents")
+	ref, compressed, err := attachment.PrepareArchive(binding.Organization, 1, bytes.NewReader(plain))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const budget = 3 * time.Second
+	const requestBudget = 30 * time.Second
+	reads := []struct {
+		name     string
+		duration time.Duration
+		want     []byte
+		read     func(context.Context, *Client) ([]byte, error)
+	}{
+		{"Content", 20 * time.Second, compressed, func(ctx context.Context, c *Client) ([]byte, error) {
+			return c.Content(ctx, ContentRequest{Organization: binding.Organization, Reference: ref})
+		}},
+		{"ReadArchive", 20 * time.Second, compressed, func(ctx context.Context, c *Client) ([]byte, error) {
+			response, err := c.ReadArchive(ctx, ref, false)
+			return response.Data, err
+		}},
+		{"ReadContent", 4 * time.Second, plain, func(ctx context.Context, c *Client) ([]byte, error) {
+			return c.ReadContent(ctx, binding.Organization, ref)
+		}},
+		{"ReadDetail", 4 * time.Second, plain, func(ctx context.Context, c *Client) ([]byte, error) {
+			return c.ReadDetail(ctx, binding.Organization, ref)
+		}},
+		{"ReadCanonicalDetail", 4 * time.Second, plain, func(ctx context.Context, c *Client) ([]byte, error) {
+			return c.ReadCanonicalDetail(ctx, binding.Organization, "prj_example", ref.Key)
+		}},
+		{"ReadDetails", 4 * time.Second, plain, func(ctx context.Context, c *Client) ([]byte, error) {
+			rows, err := c.ReadDetails(ctx, binding.Organization, []attachment.ArchiveReference{ref})
+			if err != nil {
+				return nil, err
+			}
+			return rows[0].Bytes()
+		}},
+	}
+	for _, read := range reads {
+		for _, tc := range []struct {
+			name                           string
+			caller, cancelAt, finish, work time.Duration
+			wantErr                        error
+		}{
+			{name: "long read", caller: 30 * time.Second, finish: read.duration},
+			{name: "parent caps the supplied deadline", caller: time.Hour, finish: read.duration},
+			{name: "parent deadline interrupts storage", caller: time.Hour, finish: requestBudget, work: time.Minute, wantErr: context.DeadlineExceeded},
+			{name: "in-flight cancellation", caller: 30 * time.Second, cancelAt: time.Second, finish: time.Second, wantErr: context.Canceled},
+			{name: "short caller deadline", caller: 2 * time.Second, finish: 2 * time.Second, wantErr: context.DeadlineExceeded},
+			{name: "negotiated fallback", finish: budget, wantErr: context.DeadlineExceeded},
+		} {
+			t.Run(read.name+"/"+tc.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					serverCtx, stopServer := context.WithCancel(t.Context())
+					defer stopServer()
+					ctx, cancel := context.WithCancel(t.Context())
+					defer cancel()
+					started := time.Now()
+					if tc.caller > 0 {
+						var stopDeadline context.CancelFunc
+						ctx, stopDeadline = context.WithTimeout(ctx, tc.caller)
+						defer stopDeadline()
+					}
+					received := make(chan time.Time, 1)
+					stopped := make(chan error, 1)
+					waitForRead := func(ctx context.Context) error {
+						deadline, _ := ctx.Deadline()
+						received <- deadline
+						if tc.cancelAt > 0 {
+							timer := time.AfterFunc(tc.cancelAt, cancel)
+							defer timer.Stop()
+						}
+						timer := time.NewTimer(max(read.duration, tc.work))
+						defer timer.Stop()
+						select {
+						case <-ctx.Done():
+							stopped <- ctx.Err()
+							if tc.cancelAt == 0 && tc.work == 0 {
+								<-serverCtx.Done()
+							}
+							return ctx.Err()
+						case <-timer.C:
+							return nil
+						}
+					}
+					store := deadlineObjectStore{read: func(ctx context.Context) ([]byte, error) {
+						return plain, waitForRead(ctx)
+					}}
+					authority := newAuthorityServer(serverCtx, binding, budget, nil, []Archives{{
+						Contents: store, Details: store,
+						Content: func(ctx context.Context, _ ContentRequest) ([]byte, error) {
+							return compressed, waitForRead(ctx)
+						},
+						Reader: func(ctx context.Context, _ attachment.ArchiveReference, _ bool) (ArchiveResponse, error) {
+							return ArchiveResponse{Data: compressed}, waitForRead(ctx)
+						},
+					}})
+					server := rpc.NewServer()
+					if err := server.RegisterName("Authority", authority); err != nil {
+						t.Fatal(err)
+					}
+					serverConn, clientConn := net.Pipe()
+					serverDone := make(chan struct{})
+					go func() {
+						defer close(serverDone)
+						serveAuthority(serverCtx, server, serverConn, requestBudget)
+					}()
+					client := &Client{client: rpc.NewClient(clientConn), budget: budget, organization: binding.Organization}
+					defer func() {
+						stopServer()
+						if err := client.Close(); err != nil {
+							t.Error(err)
+						}
+						<-serverDone
+					}()
+					data, err := read.read(ctx, client)
+					if !errors.Is(err, tc.wantErr) || tc.wantErr == nil && !bytes.Equal(data, read.want) {
+						t.Errorf("read returned %d bytes and %v, want error %v", len(data), err, tc.wantErr)
+					}
+					if elapsed := time.Since(started); elapsed != tc.finish {
+						t.Errorf("read took %v, want %v", elapsed, tc.finish)
+					}
+					if tc.cancelAt > 0 || tc.work > 0 {
+						synctest.Wait()
+						select {
+						case err := <-stopped:
+							if !errors.Is(err, tc.wantErr) || time.Since(started) != tc.finish {
+								t.Errorf("storage stopped at %v with %v, want %v at %v", time.Since(started), err, tc.wantErr, tc.finish)
+							}
+						default:
+							t.Error("the running storage read did not stop")
+						}
+					}
+					select {
+					case got := <-received:
+						want := min(tc.caller, requestBudget)
+						if want == 0 {
+							want = budget
+						}
+						if !got.Equal(started.Add(want)) {
+							t.Errorf("authority deadline = %v, want %v", got, started.Add(want))
+						}
+					default:
+						t.Error("read did not reach the authority")
+					}
+				})
+			})
+		}
+	}
+}
+
+type deadlineObjectStore struct {
+	attachment.ArchiveContentStore
+	attachment.DetailStore
+	read func(context.Context) ([]byte, error)
+}
+
+func (s deadlineObjectStore) ReadContent(ctx context.Context, _ string, _ attachment.ArchiveReference) ([]byte, error) {
+	return s.read(ctx)
+}
+
+func (s deadlineObjectStore) ReadDetail(ctx context.Context, _ string, _ attachment.ArchiveReference) ([]byte, error) {
+	return s.read(ctx)
+}
+
+func (s deadlineObjectStore) ReadCanonicalDetail(ctx context.Context, _, _, _ string) ([]byte, error) {
+	return s.read(ctx)
+}
 
 type contentObjectStore struct {
 	attachment.ArchiveStorage
@@ -122,7 +294,7 @@ func TestContentFailureReasonAndLog(t *testing.T) {
 						return storage.Open(ctx, ref.Key)
 					}
 				}
-				parent, err := Start(t.Context(), binding, time.Second, nil, Archives{
+				parent, err := Start(t.Context(), binding, time.Second, DefaultTenantRequestBudget, nil, Archives{
 					Details:  store,
 					Contents: attachment.ArchiveContents{Storage: store},
 					Content: func(ctx context.Context, request ContentRequest) ([]byte, error) {

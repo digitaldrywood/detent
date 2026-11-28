@@ -44,7 +44,9 @@ func (s *Service) Event(ctx context.Context, id, kind string) error {
 	if !ok {
 		return errors.New("AI credit purchases are unavailable")
 	}
-	payment, err := provider.CreditEvent(ctx, binding, id)
+	providerCtx, cancel := context.WithTimeout(ctx, billing.ProviderCallTimeout)
+	payment, err := provider.CreditEvent(providerCtx, binding, id)
+	cancel()
 	if err != nil {
 		return err
 	}
@@ -122,7 +124,9 @@ func (s *Service) autoFund(ctx context.Context, cfg *Funding) error {
 	if !ok {
 		return errors.New("AI credit purchases are unavailable")
 	}
-	payment, chargeErr := provider.CreditCharge(ctx, billing.CreditRequest{CheckoutRequest: billing.CheckoutRequest{Binding: binding, PriceID: purchase.PriceID, IdempotencyKey: purchase.Key}, USDCents: purchase.USDCents}, purchase.PaymentMethod)
+	providerCtx, cancel := context.WithTimeout(ctx, billing.ProviderCallTimeout)
+	payment, chargeErr := provider.CreditCharge(providerCtx, billing.CreditRequest{CheckoutRequest: billing.CheckoutRequest{Binding: binding, PriceID: purchase.PriceID, IdempotencyKey: purchase.Key}, USDCents: purchase.USDCents}, purchase.PaymentMethod)
+	cancel()
 	if chargeErr != nil && !errors.Is(chargeErr, billing.ErrPaymentFailed) {
 		return chargeErr
 	}

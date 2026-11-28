@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/rpc"
 	"os"
+	"sync/atomic"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/attachment"
@@ -12,8 +13,9 @@ import (
 )
 
 const BootstrapEnvironment = "DETENT_INTERNAL_ENTRY_AUTHORITY"
-const BootstrapVersion = "v1:3:5"
-const contentTimeout = 15 * time.Second
+const RequestBudgetEnvironment = "DETENT_INTERNAL_ENTRY_REQUEST_BUDGET"
+const BootstrapVersion = "v1:3:6"
+const DefaultTenantRequestBudget = 30 * time.Second
 
 var ErrUnavailable = errors.New("entry authority unavailable")
 
@@ -34,9 +36,12 @@ type Origin struct {
 type Resolver func(context.Context, Origin) (cloudassert.Claims, error)
 
 type Request struct {
+	ReadControl
 	Origin   Origin
 	Deadline time.Time
 }
+
+func (r Request) readDeadline() time.Time { return r.Deadline }
 
 type Handshake struct {
 	Binding Binding
@@ -84,15 +89,15 @@ type authorityServer struct {
 	icons               attachment.IconStore
 	binding             Binding
 	budget              time.Duration
-	resolve             func(Request) (cloudassert.Claims, error)
+	resolve             Resolver
 	contents            attachment.ArchiveContentStore
 	storeDetail         func(DetailRequest) (attachment.ArchiveReference, error)
-	readCanonicalDetail func(DetailRequest) ([]byte, error)
-	readDetail          func(DetailRequest) ([]byte, error)
-	readDetails         func(DetailBatchRequest) ([]attachment.DetailReadResult, error)
+	readCanonicalDetail func(context.Context, DetailRequest) ([]byte, error)
+	readDetail          func(context.Context, DetailRequest) ([]byte, error)
+	readDetails         func(context.Context, DetailBatchRequest) ([]attachment.DetailReadResult, error)
 	contentContext      func(time.Time) (context.Context, context.CancelFunc)
-	archive             func(ArchiveRequest) (ArchiveResponse, error)
-	content             func(ContentRequest) ([]byte, error)
+	archive             func(context.Context, ArchiveRequest) (ArchiveResponse, error)
+	content             func(context.Context, ContentRequest) ([]byte, error)
 }
 
 func (s *authorityServer) Handshake(binding Binding, result *Handshake) error {
@@ -104,10 +109,18 @@ func (s *authorityServer) Handshake(binding Binding, result *Handshake) error {
 }
 
 func (s *authorityServer) Resolve(request Request, result *cloudassert.Claims) error {
-	if request.Origin.Issuer != s.binding.Issuer || request.Origin.Generation != s.binding.Generation || request.Deadline.IsZero() {
+	ctx, cancel := request.start()
+	defer cancel()
+	if s.resolve == nil || request.Origin.Issuer != s.binding.Issuer || request.Origin.Generation != s.binding.Generation || request.Deadline.IsZero() {
 		return cloudassert.ErrInvalid
 	}
-	claims, err := s.resolve(request)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	claims, err := s.resolve(ctx, request.Origin)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err != nil {
 		for _, kind := range []error{cloudassert.ErrInvalid, context.DeadlineExceeded, context.Canceled} {
 			if errors.Is(err, kind) {
@@ -127,7 +140,7 @@ type Parent struct {
 	done   chan struct{}
 }
 
-func Start(ctx context.Context, binding Binding, budget time.Duration, resolve Resolver, archives ...Archives) (*Parent, error) {
+func Start(ctx context.Context, binding Binding, budget, requestBudget time.Duration, resolve Resolver, archives ...Archives) (*Parent, error) {
 	parentRead, childWrite, err := os.Pipe()
 	if err != nil {
 		return nil, err
@@ -139,14 +152,20 @@ func Start(ctx context.Context, binding Binding, budget time.Duration, resolve R
 	ctx, cancel := context.WithCancel(ctx)
 	p := &Parent{Files: []*os.File{childRead, childWrite}, stream: channel{reader: parentRead, writer: parentWrite, budget: budget}, cancel: cancel, done: make(chan struct{})}
 	server := rpc.NewServer()
-	current := func(request Request) (cloudassert.Claims, error) {
-		lookup, stop := context.WithTimeout(ctx, budget)
-		defer stop()
-		lookup, end := context.WithDeadline(lookup, request.Deadline)
-		defer end()
-		return resolve(lookup, request.Origin)
+	authority := newAuthorityServer(ctx, binding, budget, resolve, archives)
+	if err := server.RegisterName("Authority", authority); err != nil {
+		close(p.done)
+		return nil, errors.Join(err, p.Close())
 	}
-	authority := &authorityServer{binding: binding, budget: budget, resolve: current, contentContext: func(deadline time.Time) (context.Context, context.CancelFunc) {
+	go func() {
+		defer close(p.done)
+		serveAuthority(ctx, server, p.stream, requestBudget)
+	}()
+	return p, nil
+}
+
+func newAuthorityServer(ctx context.Context, binding Binding, budget time.Duration, resolve Resolver, archives []Archives) *authorityServer {
+	authority := &authorityServer{binding: binding, budget: budget, resolve: resolve, contentContext: func(deadline time.Time) (context.Context, context.CancelFunc) {
 		lookup, cancel := context.WithTimeout(ctx, budget)
 		lookup, end := context.WithDeadline(lookup, deadline)
 		return lookup, func() { end(); cancel() }
@@ -154,11 +173,7 @@ func Start(ctx context.Context, binding Binding, budget time.Duration, resolve R
 	if len(archives) == 1 {
 		authority.contents = archives[0].Contents
 		if archives[0].Content != nil {
-			authority.content = func(request ContentRequest) ([]byte, error) {
-				lookup, cancel := context.WithDeadline(ctx, request.Deadline)
-				defer cancel()
-				lookup, stop := context.WithTimeout(lookup, contentTimeout)
-				defer stop()
+			authority.content = func(lookup context.Context, request ContentRequest) ([]byte, error) {
 				if err := lookup.Err(); err != nil {
 					return nil, err
 				}
@@ -166,11 +181,10 @@ func Start(ctx context.Context, binding Binding, budget time.Duration, resolve R
 			}
 		}
 		if archives[0].Reader != nil {
-			authority.archive = func(request ArchiveRequest) (ArchiveResponse, error) {
-				lookup, stop := context.WithTimeout(ctx, budget)
-				defer stop()
-				lookup, end := context.WithDeadline(lookup, request.Deadline)
-				defer end()
+			authority.archive = func(lookup context.Context, request ArchiveRequest) (ArchiveResponse, error) {
+				if err := lookup.Err(); err != nil {
+					return ArchiveResponse{}, err
+				}
 				return archives[0].Reader(lookup, request.Reference, request.Presign)
 			}
 		}
@@ -181,19 +195,11 @@ func Start(ctx context.Context, binding Binding, budget time.Duration, resolve R
 	if len(archives) == 1 && archives[0].Details != nil {
 		details := archives[0].Details
 		if recovery, ok := details.(attachment.CanonicalDetailStore); ok {
-			authority.readCanonicalDetail = func(request DetailRequest) ([]byte, error) {
-				lookup, stop := context.WithTimeout(ctx, budget)
-				defer stop()
-				lookup, end := context.WithDeadline(lookup, request.Deadline)
-				defer end()
+			authority.readCanonicalDetail = func(lookup context.Context, request DetailRequest) ([]byte, error) {
 				return recovery.ReadCanonicalDetail(lookup, request.Organization, request.Project, request.Key)
 			}
 		}
-		authority.readDetails = func(request DetailBatchRequest) ([]attachment.DetailReadResult, error) {
-			lookup, stop := context.WithTimeout(ctx, budget)
-			defer stop()
-			lookup, end := context.WithDeadline(lookup, request.Deadline)
-			defer end()
+		authority.readDetails = func(lookup context.Context, request DetailBatchRequest) ([]attachment.DetailReadResult, error) {
 			if batch, ok := details.(attachment.DetailBatchStore); ok {
 				return batch.ReadDetails(lookup, request.Organization, request.References)
 			}
@@ -207,23 +213,11 @@ func Start(ctx context.Context, binding Binding, budget time.Duration, resolve R
 			defer end()
 			return details.StoreDetail(lookup, request.Organization, request.Data)
 		}
-		authority.readDetail = func(request DetailRequest) ([]byte, error) {
-			lookup, stop := context.WithTimeout(ctx, budget)
-			defer stop()
-			lookup, end := context.WithDeadline(lookup, request.Deadline)
-			defer end()
+		authority.readDetail = func(lookup context.Context, request DetailRequest) ([]byte, error) {
 			return details.ReadDetail(lookup, request.Organization, request.Reference)
 		}
 	}
-	if err := server.RegisterName("Authority", authority); err != nil {
-		close(p.done)
-		return nil, errors.Join(err, p.Close())
-	}
-	go func() {
-		defer close(p.done)
-		server.ServeConn(p.stream)
-	}()
-	return p, nil
+	return authority
 }
 
 func (p *Parent) Close() error {
@@ -237,6 +231,7 @@ type Client struct {
 	organization string
 	client       *rpc.Client
 	budget       time.Duration
+	readID       atomic.Uint64
 }
 
 func Open(ctx context.Context, marker string, binding Binding, budget time.Duration) (*Client, error) {
@@ -260,13 +255,36 @@ func Open(ctx context.Context, marker string, binding Binding, budget time.Durat
 func callAuthority[T any](ctx context.Context, c *Client, method string, args any) (T, error) {
 	ctx, cancel := context.WithTimeout(ctx, c.budget)
 	defer cancel()
+	return callAuthorityContext[T](ctx, c.client, method, args)
+}
+
+func callAuthorityContext[T any](ctx context.Context, client *rpc.Client, method string, args any) (T, error) {
+	return callAuthorityRPC[T](ctx, client, method, args, 0)
+}
+
+func callAuthorityRPC[T any](ctx context.Context, client *rpc.Client, method string, args any, readID uint64) (T, error) {
 	var zero T
 	if err := ctx.Err(); err != nil {
 		return zero, err
 	}
 	reply := new(T)
 	done := make(chan *rpc.Call, 1)
-	go c.client.Go("Authority."+method, args, reply, done)
+	go func() {
+		if readID == 0 {
+			client.Go("Authority."+method, args, reply, done)
+			return
+		}
+		response := make(chan *rpc.Call, 1)
+		client.Go("Authority."+method, args, reply, response)
+		select {
+		case result := <-response:
+			done <- result
+		case <-ctx.Done():
+			if errors.Is(ctx.Err(), context.Canceled) {
+				client.Go("Authority.CancelRead", CancelReadRequest{ReadID: readID}, new(bool), make(chan *rpc.Call, 1))
+			}
+		}
+	}()
 	select {
 	case <-ctx.Done():
 		return zero, ctx.Err()
@@ -287,10 +305,11 @@ func callAuthority[T any](ctx context.Context, c *Client, method string, args an
 }
 
 func (c *Client) Resolve(ctx context.Context, origin Origin) (cloudassert.Claims, error) {
-	ctx, cancel := context.WithTimeout(ctx, c.budget)
+	ctx, cancel := c.readContext(ctx)
 	defer cancel()
 	deadline, _ := ctx.Deadline()
-	return callAuthority[cloudassert.Claims](ctx, c, "Resolve", Request{Origin: origin, Deadline: deadline})
+	id := c.readID.Add(1)
+	return callAuthorityRPC[cloudassert.Claims](ctx, c.client, "Resolve", Request{ReadControl: ReadControl{ReadID: id}, Origin: origin, Deadline: deadline}, id)
 }
 
 func (c *Client) Close() error {
@@ -300,7 +319,15 @@ func (c *Client) Close() error {
 	return nil
 }
 
+func (c *Client) readContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if _, ok := ctx.Deadline(); ok {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, c.budget)
+}
+
 type ContentRequest struct {
+	ReadControl
 	Organization string
 	Content      []byte
 	Data         []byte
@@ -308,6 +335,8 @@ type ContentRequest struct {
 	Reference    attachment.ArchiveReference
 	Deadline     time.Time
 }
+
+func (r ContentRequest) readDeadline() time.Time { return r.Deadline }
 
 func (s *authorityServer) PublishContent(request ContentRequest, ref *attachment.ArchiveReference) error {
 	if s.contents == nil || request.Organization != s.binding.Organization || request.Deadline.IsZero() || len(request.Content) > attachment.MaxArchiveBytes {
@@ -326,12 +355,12 @@ func (s *authorityServer) PublishContent(request ContentRequest, ref *attachment
 	return nil
 }
 func (s *authorityServer) ReadContent(request ContentRequest, content *[]byte) error {
+	ctx, cancel := request.start()
+	defer cancel()
 	started := time.Now()
 	if s.contents == nil || request.Organization != s.binding.Organization || request.Deadline.IsZero() || request.Reference.Validate(s.binding.Organization) != nil {
 		return cloudassert.ErrInvalid
 	}
-	ctx, cancel := s.contentContext(request.Deadline)
-	defer cancel()
 	if err := ctx.Err(); err != nil {
 		return contentFailure(request, started, "archive content unavailable", err)
 	}
@@ -349,21 +378,24 @@ func (c *Client) PublishContent(ctx context.Context, organization string, conten
 	return callAuthority[attachment.ArchiveReference](ctx, c, "PublishContent", ContentRequest{Organization: organization, Content: content, Deadline: deadline})
 }
 func (c *Client) ReadContent(ctx context.Context, organization string, ref attachment.ArchiveReference) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, c.budget)
+	ctx, cancel := c.readContext(ctx)
 	defer cancel()
 	deadline, _ := ctx.Deadline()
-	data, err := callAuthority[[]byte](ctx, c, "ReadContent", ContentRequest{Organization: organization, Reference: ref, Deadline: deadline})
+	id := c.readID.Add(1)
+	data, err := callAuthorityRPC[[]byte](ctx, c.client, "ReadContent", ContentRequest{ReadControl: ReadControl{ReadID: id}, Organization: organization, Reference: ref, Deadline: deadline}, id)
 	return data, contentClientError(err)
 }
 
 type ContentHandler func(context.Context, ContentRequest) ([]byte, error)
 
 func (s *authorityServer) Content(request ContentRequest, result *[]byte) error {
+	ctx, cancel := request.start()
+	defer cancel()
 	started := time.Now()
 	if s.content == nil || request.Organization != s.binding.Organization || request.Deadline.IsZero() || len(request.Data) > attachment.MaxArchiveBytes || request.Reference.Validate(s.binding.Organization) != nil {
 		return cloudassert.ErrInvalid
 	}
-	data, err := s.content(request)
+	data, err := s.content(ctx, request)
 	if err != nil {
 		return contentFailure(request, started, "immutable content unavailable", err)
 	}
@@ -372,15 +404,19 @@ func (s *authorityServer) Content(request ContentRequest, result *[]byte) error 
 }
 
 func (c *Client) Content(ctx context.Context, request ContentRequest) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, contentTimeout)
+	ctx, cancel := c.readContext(ctx)
 	defer cancel()
 	request.Deadline, _ = ctx.Deadline()
-	client := &Client{client: c.client, budget: contentTimeout}
-	data, err := callAuthority[[]byte](ctx, client, "Content", request)
+	request.ReadID = 0
+	if !request.Write {
+		request.ReadID = c.readID.Add(1)
+	}
+	data, err := callAuthorityRPC[[]byte](ctx, c.client, "Content", request, request.ReadID)
 	return data, contentClientError(err)
 }
 
 type DetailRequest struct {
+	ReadControl
 	Project      string
 	Key          string
 	Organization string
@@ -388,6 +424,8 @@ type DetailRequest struct {
 	Data         []byte
 	Deadline     time.Time
 }
+
+func (r DetailRequest) readDeadline() time.Time { return r.Deadline }
 
 func (s *authorityServer) StoreDetail(request DetailRequest, result *attachment.ArchiveReference) error {
 	if s.storeDetail == nil || request.Organization != s.binding.Organization || len(request.Data) == 0 || len(request.Data) > attachment.MaxArchiveBytes || request.Deadline.IsZero() {
@@ -402,11 +440,16 @@ func (s *authorityServer) StoreDetail(request DetailRequest, result *attachment.
 }
 
 func (s *authorityServer) ReadDetail(request DetailRequest, result *[]byte) error {
+	ctx, cancel := request.start()
+	defer cancel()
 	started := time.Now()
 	if s.readDetail == nil || request.Organization != s.binding.Organization || request.Reference.Validate(s.binding.Organization) != nil || request.Deadline.IsZero() {
 		return attachment.ErrInvalid
 	}
-	data, err := s.readDetail(request)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	data, err := s.readDetail(ctx, request)
 	if err != nil {
 		return contentFailure(ContentRequest{Organization: request.Organization, Reference: request.Reference}, started, "run detail unavailable", err)
 	}
@@ -430,18 +473,27 @@ func (c *Client) ReadDetail(ctx context.Context, organization string, ref attach
 	if organization != c.organization || ref.Validate(organization) != nil {
 		return nil, attachment.ErrInvalid
 	}
-	ctx, cancel := context.WithTimeout(ctx, c.budget)
+	ctx, cancel := c.readContext(ctx)
 	defer cancel()
 	deadline, _ := ctx.Deadline()
-	data, err := callAuthority[[]byte](ctx, c, "ReadDetail", DetailRequest{Organization: organization, Reference: ref, Deadline: deadline})
+	id := c.readID.Add(1)
+	data, err := callAuthorityRPC[[]byte](ctx, c.client, "ReadDetail", DetailRequest{ReadControl: ReadControl{ReadID: id}, Organization: organization, Reference: ref, Deadline: deadline}, id)
 	return data, contentClientError(err)
 }
 
 func (s *authorityServer) ReadCanonicalDetail(request DetailRequest, result *[]byte) error {
+	ctx, cancel := request.start()
+	defer cancel()
 	if s.readCanonicalDetail == nil || request.Organization != s.binding.Organization || request.Deadline.IsZero() || attachment.ValidateCanonicalDetailKey(request.Organization, request.Project, request.Key) != nil {
 		return attachment.ErrInvalid
 	}
-	data, err := s.readCanonicalDetail(request)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	data, err := s.readCanonicalDetail(ctx, request)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if err != nil {
 		return artifactDetailError()
 	}
@@ -453,9 +505,10 @@ func (c *Client) ReadCanonicalDetail(ctx context.Context, organization, project,
 	if organization != c.organization || attachment.ValidateCanonicalDetailKey(organization, project, key) != nil {
 		return nil, attachment.ErrInvalid
 	}
-	ctx, cancel := context.WithTimeout(ctx, c.budget)
+	ctx, cancel := c.readContext(ctx)
 	defer cancel()
 	deadline, _ := ctx.Deadline()
-	data, err := callAuthority[[]byte](ctx, c, "ReadCanonicalDetail", DetailRequest{Organization: organization, Project: project, Key: key, Deadline: deadline})
+	id := c.readID.Add(1)
+	data, err := callAuthorityRPC[[]byte](ctx, c.client, "ReadCanonicalDetail", DetailRequest{ReadControl: ReadControl{ReadID: id}, Organization: organization, Project: project, Key: key, Deadline: deadline}, id)
 	return data, contentClientError(err)
 }

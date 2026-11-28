@@ -26,19 +26,25 @@ var conversationReconcileInterval = 30 * time.Second
 type WorkerRouter struct {
 	server  *Server
 	service *ConversationService
-	stop    chan struct{}
-	once    sync.Once
+	done    <-chan struct{}
+	stop    context.CancelFunc
 	wg      sync.WaitGroup
 }
 
 func NewWorkerRouter(service *ConversationService) *WorkerRouter {
-	return &WorkerRouter{server: service.Server, service: service, stop: make(chan struct{})}
+	router, _ := newWorkerRouter(service)
+	return router
+}
+
+func newWorkerRouter(service *ConversationService) (*WorkerRouter, context.Context) {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &WorkerRouter{server: service.Server, service: service, done: ctx.Done(), stop: cancel}, ctx
 }
 
 func NewControlRouter(service *ConversationService) ConversationControlRouter {
-	router := NewWorkerRouter(service)
+	router, ctx := newWorkerRouter(service)
 	router.wg.Add(1)
-	go router.reconcileLoop()
+	go router.reconcileLoop(ctx)
 	return router
 }
 
@@ -49,20 +55,23 @@ func (r *WorkerRouter) Wake(conversationID string) {
 
 // Stop ends the reconcile loop and every in-flight long poll.
 func (r *WorkerRouter) Stop() {
-	r.once.Do(func() { close(r.stop) })
+	r.stop()
 	r.wg.Wait()
 }
 
-func (r *WorkerRouter) reconcileLoop() {
+func (r *WorkerRouter) reconcileLoop(ctx context.Context) {
 	defer r.wg.Done()
 	ticker := time.NewTicker(conversationReconcileInterval)
 	defer ticker.Stop()
 	for {
 		select {
-		case <-r.stop:
+		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if err := r.service.ReconcileExecutions(context.Background()); err != nil {
+			tick, cancel := context.WithTimeout(ctx, conversationReconcileInterval)
+			err := r.service.ReconcileExecutions(tick)
+			cancel()
+			if err != nil && ctx.Err() == nil {
 				r.service.Logger.Warn("conversation execution reconcile failed", "error", err)
 			}
 		}

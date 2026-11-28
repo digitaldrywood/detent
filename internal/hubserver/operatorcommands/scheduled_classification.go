@@ -109,8 +109,7 @@ func (s ScheduledCIDeps) Classify(c echo.Context) error {
 	if err := input.Validate(); err != nil {
 		return s.Error(c, hubapi.NativePublicInvalid("Invalid or oversized CI classification evidence"))
 	}
-	ctx, cancel := context.WithTimeout(c.Request().Context(), time.Minute)
-	defer cancel()
+	ctx := c.Request().Context()
 	repository, err := ScheduledRepository(ctx, s.Repository, scope)
 	if err != nil {
 		return s.Error(c, err)
@@ -126,10 +125,13 @@ func (s ScheduledCIDeps) Classify(c echo.Context) error {
 		}
 		return c.JSON(http.StatusOK, result)
 	}
-	result, err = (progresscheck.AI{Backend: s.Text}).ClassifyCI(ctx, input)
+	aiCtx, cancel := context.WithTimeout(ctx, time.Minute)
+	result, err = (progresscheck.AI{Backend: s.Text}).ClassifyCI(aiCtx, input)
+	aiContextErr := aiCtx.Err()
+	cancel()
 	if err != nil {
-		if ctx.Err() != nil {
-			return s.Error(c, ctx.Err())
+		if aiContextErr != nil {
+			return s.Error(c, aiContextErr)
 		}
 		result = progresscheck.CIDecision{Outcome: progresscheck.CIUnknown, Reason: "AI classification unavailable or invalid; diagnose the retained job evidence through the source repair path."}
 	}

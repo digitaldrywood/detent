@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net"
 	"net/rpc"
 	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/attachment"
@@ -52,7 +54,7 @@ func TestIconAuthorityChannel(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			binding := Binding{Issuer: "entry", Organization: "org_example", Generation: 2}
 			store := iconChannelStore{calls: make(chan IconRequest, 1)}
-			parent, err := Start(t.Context(), binding, time.Second, nil, Archives{Icons: store})
+			parent, err := Start(t.Context(), binding, time.Second, DefaultTenantRequestBudget, nil, Archives{Icons: store})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -102,7 +104,7 @@ func TestArchiveAuthorityChannel(t *testing.T) {
 				t.Fatal(err)
 			}
 			var reads atomic.Int32
-			parent, err := Start(t.Context(), binding, time.Second, nil, Archives{Contents: &authorityContents{content: map[string][]byte{}}, Reader: func(_ context.Context, got attachment.ArchiveReference, presign bool) (ArchiveResponse, error) {
+			parent, err := Start(t.Context(), binding, time.Second, DefaultTenantRequestBudget, nil, Archives{Contents: &authorityContents{content: map[string][]byte{}}, Reader: func(_ context.Context, got attachment.ArchiveReference, presign bool) (ArchiveResponse, error) {
 				reads.Add(1)
 				if got != ref {
 					t.Error("archive reference changed in transit")
@@ -231,7 +233,7 @@ func TestCurrentAuthorityChannel(t *testing.T) {
 			}
 			entered := make(chan struct{}, 1)
 			details := &channelDetailStore{fail: scenario == "detail owner unavailable"}
-			parent, err := Start(t.Context(), binding, time.Second, func(ctx context.Context, origin Origin) (cloudassert.Claims, error) {
+			parent, err := Start(t.Context(), binding, time.Second, DefaultTenantRequestBudget, func(ctx context.Context, origin Origin) (cloudassert.Claims, error) {
 				if scenario == "shutdown pending lookup" {
 					entered <- struct{}{}
 					<-ctx.Done()
@@ -402,6 +404,97 @@ func TestCurrentAuthorityChannel(t *testing.T) {
 	}
 }
 
+func TestResolveCallerDeadline(t *testing.T) {
+	const transportBudget = 3 * time.Second
+	const parentBudget = 30 * time.Second
+	binding := Binding{Issuer: "entry", Organization: "org_example", Generation: 2}
+	origin := Origin{Issuer: binding.Issuer, Generation: binding.Generation, Subject: "example"}
+	for _, tc := range []struct {
+		name                            string
+		caller, work, deadline, elapsed time.Duration
+		cancel                          bool
+		wantErr                         error
+	}{
+		{name: "lookup outlasts transport budget", caller: parentBudget, work: 4 * time.Second, deadline: parentBudget, elapsed: 4 * time.Second},
+		{name: "caller cancels running resolver", caller: parentBudget, work: 4 * time.Second, deadline: parentBudget, elapsed: time.Second, cancel: true, wantErr: context.Canceled},
+		{name: "parent limits lookup", caller: time.Minute, work: time.Minute, deadline: parentBudget, elapsed: parentBudget, wantErr: context.DeadlineExceeded},
+		{name: "shorter caller deadline", caller: 2 * time.Second, work: 4 * time.Second, deadline: 2 * time.Second, elapsed: 2 * time.Second, wantErr: context.DeadlineExceeded},
+		{name: "fallback without caller deadline", work: 4 * time.Second, deadline: transportBudget, elapsed: transportBudget, wantErr: context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				started := time.Now()
+				ctx := t.Context()
+				if tc.caller > 0 {
+					var stop context.CancelFunc
+					ctx, stop = context.WithTimeout(ctx, tc.caller)
+					defer stop()
+				}
+				ctx, cancel := context.WithCancel(ctx)
+				defer cancel()
+				type observation struct {
+					deadline, finished time.Time
+					err                error
+				}
+				resolved := make(chan observation, 1)
+				resolve := func(ctx context.Context, got Origin) (cloudassert.Claims, error) {
+					if got != origin {
+						t.Error("resolver received a different origin")
+					}
+					deadline, _ := ctx.Deadline()
+					if tc.cancel {
+						timer := time.AfterFunc(time.Second, cancel)
+						defer timer.Stop()
+					}
+					timer := time.NewTimer(tc.work)
+					defer timer.Stop()
+					select {
+					case <-ctx.Done():
+					case <-timer.C:
+					}
+					err := ctx.Err()
+					resolved <- observation{deadline: deadline, finished: time.Now(), err: err}
+					return cloudassert.Claims{Subject: got.Subject}, err
+				}
+				server := rpc.NewServer()
+				if err := server.RegisterName("Authority", newAuthorityServer(t.Context(), binding, transportBudget, resolve, nil)); err != nil {
+					t.Fatal(err)
+				}
+				serverConn, clientConn := net.Pipe()
+				serverDone := make(chan struct{})
+				go func() {
+					defer close(serverDone)
+					serveAuthority(t.Context(), server, serverConn, parentBudget)
+				}()
+				client := &Client{client: rpc.NewClient(clientConn), budget: transportBudget, organization: binding.Organization}
+				defer func() {
+					if err := client.Close(); err != nil {
+						t.Error(err)
+					}
+					<-serverDone
+				}()
+
+				claims, err := client.Resolve(ctx, origin)
+				if !errors.Is(err, tc.wantErr) || (claims.Subject == origin.Subject) != (tc.wantErr == nil) {
+					t.Errorf("Resolve returned subject %q and error %v, want error %v", claims.Subject, err, tc.wantErr)
+				}
+				if elapsed := time.Since(started); elapsed != tc.elapsed {
+					t.Errorf("client returned at %v, want %v", elapsed, tc.elapsed)
+				}
+				synctest.Wait()
+				select {
+				case got := <-resolved:
+					if !got.deadline.Equal(started.Add(tc.deadline)) || !got.finished.Equal(started.Add(tc.elapsed)) || !errors.Is(got.err, tc.wantErr) {
+						t.Errorf("resolver deadline %v, finished at %v with %v, want %v, %v and %v", got.deadline.Sub(started), got.finished.Sub(started), got.err, tc.deadline, tc.elapsed, tc.wantErr)
+					}
+				default:
+					t.Error("active resolver did not stop")
+				}
+			})
+		})
+	}
+}
+
 type authorityContents struct{ content map[string][]byte }
 
 func (s *authorityContents) PublishContent(ctx context.Context, org string, content []byte) (attachment.ArchiveReference, error) {
@@ -451,7 +544,7 @@ func TestResolvePreservesErrorClass(t *testing.T) {
 	for _, cause := range []error{cloudassert.ErrInvalid, context.DeadlineExceeded, context.Canceled, errors.New("database unavailable")} {
 		t.Run(cause.Error(), func(t *testing.T) {
 			binding := Binding{Issuer: "entry", Organization: "org_example", Generation: 1}
-			parent, err := Start(t.Context(), binding, time.Second, func(context.Context, Origin) (cloudassert.Claims, error) { return cloudassert.Claims{}, cause })
+			parent, err := Start(t.Context(), binding, time.Second, DefaultTenantRequestBudget, func(context.Context, Origin) (cloudassert.Claims, error) { return cloudassert.Claims{}, cause })
 			if err != nil {
 				t.Fatal(err)
 			}

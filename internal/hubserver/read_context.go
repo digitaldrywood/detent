@@ -3,7 +3,36 @@ package hubserver
 import (
 	"context"
 	"errors"
+	"time"
+
+	"github.com/labstack/echo/v4"
+
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/tracker"
 )
+
+func (s *Service) requestDeadline(next echo.HandlerFunc) echo.HandlerFunc {
+	return func(c echo.Context) error {
+		budget := s.config.RequestBudget
+		switch c.Path() {
+		case hubapi.NativeBase + "/claims/wait", hubapi.NativeBase + "/conversations/:conversation/controls":
+			budget = max(budget, tracker.NativeLongPollRequestBudget)
+		}
+		request := c.Request()
+		ctx, cancel := s.requestContext(request.Context(), budget)
+		defer cancel()
+		c.SetRequest(request.WithContext(ctx))
+		return next(c)
+	}
+}
+
+func (s *Service) requestContext(parent context.Context, budget time.Duration) (context.Context, context.CancelFunc) {
+	if _, ok := parent.Deadline(); ok {
+		return parent, func() {}
+	}
+	ctx, cancel := s.requestTimeout(parent, budget)
+	return hubapi.WithRequestParent(ctx, parent), cancel
+}
 
 func (d *database) readTimeoutAttributes(err error) []any {
 	if d == nil || d.postgres == nil || !errors.Is(err, context.DeadlineExceeded) {

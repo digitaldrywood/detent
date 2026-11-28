@@ -37,11 +37,6 @@ func (s *Service) previewProviderCandidates(c echo.Context) error {
 		return s.nativeAPIError(c, hubapi.NativePublicInvalid("Landing capacity must be non-negative"))
 	}
 	ctx := c.Request().Context()
-	if request.CheckCapacity {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, hubapi.ReadTimeout)
-		defer cancel()
-	}
 	page, err := s.previewProviderCandidatesTenant(ctx, hubscope.NativeRequestScope(c), request, s.config.Clock().UTC())
 	if err != nil {
 		return s.nativeAPIError(c, err)
