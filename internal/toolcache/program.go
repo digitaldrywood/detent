@@ -40,7 +40,10 @@ type cacheResponse struct {
 	DiskPath      string   `json:",omitempty"`
 }
 
-const maxCacheOutputSize = (1<<63 - 1) / 4
+const (
+	maxCacheOutputSize = (1<<63 - 1) / 4
+	maxCacheHitSize    = 128 << 20
+)
 
 type cacheProgram struct {
 	cache   *os.Root
@@ -194,7 +197,7 @@ func (p *cacheProgram) get(action []byte) cacheResponse {
 	}
 	var storedAction, output []byte
 	var size, stamp int64
-	if n, err := fmt.Sscanf(string(data), "v1 %x %x %d %d\n", &storedAction, &output, &size, &stamp); err != nil || n != 4 || !bytes.Equal(action, storedAction) || len(output) != sha256.Size || size < 0 || size > maxCacheOutputSize {
+	if n, err := fmt.Sscanf(string(data), "v1 %x %x %d %d\n", &storedAction, &output, &size, &stamp); err != nil || n != 4 || !bytes.Equal(action, storedAction) || len(output) != sha256.Size || size < 0 || size > maxCacheHitSize {
 		return miss
 	}
 	path, err := p.pin(cacheName(output, "d"), size, output, nil)

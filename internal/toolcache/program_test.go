@@ -349,6 +349,47 @@ func TestCacheProgramGoBuild(t *testing.T) {
 	}
 }
 
+func TestCacheProgramOversizedCacheHitMissesBeforePinning(t *testing.T) {
+	root, scratch := t.TempDir(), t.TempDir()
+	program, err := newCacheProgram(root, scratch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := program.close(); err != nil {
+			t.Error(err)
+		}
+	})
+	action := sha256.Sum256([]byte("oversized action"))
+	output := sha256.Sum256([]byte("invalid sparse output"))
+	const size = (128 << 20) + 1
+	index := cacheName(action[:], "a")
+	archive := cacheName(output[:], "d")
+	for _, name := range []string{index, archive} {
+		if err := program.cache.MkdirAll(filepath.Dir(name), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	record := fmt.Sprintf("v1 %x %x %20d %20d\n", action, output, size, time.Now().UnixNano())
+	if err := program.cache.WriteFile(index, []byte(record), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	file, err := program.cache.OpenFile(archive, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(file.Truncate(size), file.Close()); err != nil {
+		t.Fatal(err)
+	}
+	program.link = func(string, string) error {
+		t.Fatal("oversized cache hit reached pinning and verification")
+		return errors.New("unreachable")
+	}
+	if response := program.get(action[:]); !response.Miss || response.DiskPath != "" {
+		t.Fatalf("oversized cache hit returned %#v", response)
+	}
+}
+
 func TestCacheProgramPinSurvivesLinkFailureAndEviction(t *testing.T) {
 	for _, tt := range []struct {
 		name    string
