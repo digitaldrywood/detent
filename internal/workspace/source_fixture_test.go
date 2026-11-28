@@ -1,6 +1,8 @@
 package workspace
 
 import (
+	"os/exec"
+	"strings"
 	"testing"
 
 	"github.com/digitaldrywood/detent/internal/workspace/internal/gitfixture"
@@ -34,7 +36,13 @@ func runGit(t *testing.T, path string, args ...string) string {
 }
 func runCommand(t *testing.T, path, name string, args ...string) string {
 	t.Helper()
-	return gitfixture.Command(t, path, name, args...)
+	cmd := exec.CommandContext(t.Context(), name, args...)
+	cmd.Dir = path
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%s %s failed: %v\n%s", name, strings.Join(args, " "), err, output)
+	}
+	return string(output)
 }
 func readFile(t *testing.T, path string) string { t.Helper(); return gitfixture.ReadFile(t, path) }
 func checkpointWrite(t *testing.T, root, path, content string) {

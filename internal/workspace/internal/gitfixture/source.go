@@ -2,10 +2,10 @@ package gitfixture
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -13,6 +13,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/toolcache"
+	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
 )
 
 var (
@@ -87,10 +88,8 @@ func buildSourceRepoSeed(ctx context.Context, dir string) error {
 		{"add", "README.md"},
 		{"commit", "-m", "initial"},
 	} {
-		cmd := exec.CommandContext(ctx, "git", args...)
-		cmd.Dir = dir
-		if output, err := cmd.CombinedOutput(); err != nil {
-			return fmt.Errorf("git %v: %w\n%s", args, err, output)
+		if _, err := runGit(ctx, dir, args...); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -156,25 +155,29 @@ func BareRemote(t *testing.T) string {
 
 	root := testenv.TempDir(t)
 	dir := filepath.Join(root, "origin.git")
-	Command(t, root, "git", "init", "--bare", "-b", "main", dir)
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	Git(t, dir, "init", "--bare", "-b", "main")
 	return dir
 }
 
 func Git(t *testing.T, dir string, args ...string) string {
 	t.Helper()
-	return Command(t, dir, "git", args...)
+	output, err := runGit(t.Context(), dir, args...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return output
 }
 
-func Command(t *testing.T, dir string, name string, args ...string) string {
-	t.Helper()
-
-	cmd := exec.CommandContext(t.Context(), name, args...)
-	cmd.Dir = dir
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("%s %s failed: %v\n%s", name, strings.Join(args, " "), err, output)
+func runGit(ctx context.Context, dir string, args ...string) (string, error) {
+	output, err := gitexec.WithEnvCapture(ctx, dir, nil, false, args...)
+	var failure *gitexec.CommandError
+	if errors.As(err, &failure) {
+		return "", fmt.Errorf("%w\n%s", err, failure.Output)
 	}
-	return string(output)
+	return output, err
 }
 
 func ReadFile(t *testing.T, path string) string {
