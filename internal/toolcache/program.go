@@ -37,23 +37,26 @@ type cacheResponse struct {
 	DiskPath      string   `json:",omitempty"`
 }
 
+const maxCacheOutputSize = (1<<63 - 1) / 4
+
 type cacheProgram struct {
-	cache  *os.Root
-	pins   *os.Root
-	link   func(string, string) error
-	rename func(string, string) error
+	cache   *os.Root
+	scratch *os.Root
+	pins    *os.Root
+	link    func(string, string) error
+	rename  func(string, string) error
 }
 
 func RunProgramFromEnvironment(input io.Reader, output io.Writer) error {
-	return runProgram(os.Getenv("GOCACHE"), os.Getenv("DETENT_WORKER_SCRATCH"), currentPinOwner(), input, output)
+	return runProgram(os.Getenv("GOCACHE"), os.Getenv("DETENT_WORKER_SCRATCH"), buildOwnsPins(), input, output)
 }
 
 func RunProgram(root string, scratch string, input io.Reader, output io.Writer) error {
-	return runProgram(root, scratch, "", input, output)
+	return runProgram(root, scratch, false, input, output)
 }
 
-func runProgram(root, scratch, owner string, input io.Reader, output io.Writer) (err error) {
-	program, err := openCacheProgram(root, scratch, owner)
+func runProgram(root, scratch string, buildOwned bool, input io.Reader, output io.Writer) (err error) {
+	program, err := openCacheProgram(root, scratch, buildOwned)
 	if err != nil {
 		return err
 	}
@@ -88,6 +91,11 @@ func runProgram(root, scratch, owner string, input io.Reader, output io.Writer) 
 				return fmt.Errorf("store cache output: %w", err)
 			}
 		case "close":
+			if buildOwned {
+				if err := program.scratch.RemoveAll(filepath.Base(program.pins.Name())); err != nil {
+					return fmt.Errorf("retire completed build pins: %w", err)
+				}
+			}
 		default:
 			return errors.New("unsupported cache command")
 		}
@@ -102,10 +110,10 @@ func runProgram(root, scratch, owner string, input io.Reader, output io.Writer) 
 }
 
 func newCacheProgram(root string, scratch string) (*cacheProgram, error) {
-	return openCacheProgram(root, scratch, "")
+	return openCacheProgram(root, scratch, false)
 }
 
-func openCacheProgram(root, scratch, owner string) (*cacheProgram, error) {
+func openCacheProgram(root, scratch string, buildOwned bool) (*cacheProgram, error) {
 	if !filepath.IsAbs(root) || !filepath.IsAbs(scratch) {
 		return nil, errors.New("cache program requires absolute cache and scratch paths")
 	}
@@ -113,26 +121,23 @@ func openCacheProgram(root, scratch, owner string) (*cacheProgram, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open managed cache: %w", err)
 	}
-	var pins *os.Root
-	if owner != "" {
-		pins, err = openProcessPins(cache, owner)
-	} else {
-		pins, err = openConsumerPins(scratch)
-	}
-	if err != nil {
-		return nil, errors.Join(fmt.Errorf("open consumer cache pins: %w", err), cache.Close())
-	}
-	return &cacheProgram{cache: cache, pins: pins, link: os.Link, rename: cache.Rename}, nil
-}
-
-func openConsumerPins(scratch string) (pins *os.Root, err error) {
 	dir, err := os.OpenRoot(scratch)
 	if err != nil {
-		return nil, err
+		return nil, errors.Join(fmt.Errorf("open consumer scratch: %w", err), cache.Close())
 	}
-	defer func() { err = errors.Join(err, dir.Close()) }()
-	const name = "go-cache-pins"
-	if err := dir.Mkdir(name, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+	pins, err := openConsumerPins(dir, buildOwned)
+	if err != nil {
+		return nil, errors.Join(fmt.Errorf("open consumer cache pins: %w", err), dir.Close(), cache.Close())
+	}
+	return &cacheProgram{cache: cache, scratch: dir, pins: pins, link: os.Link, rename: cache.Rename}, nil
+}
+
+func openConsumerPins(dir *os.Root, buildOwned bool) (*os.Root, error) {
+	name := "go-cache-pins"
+	if buildOwned {
+		name += "-" + rand.Text()
+	}
+	if err := dir.Mkdir(name, 0o700); err != nil && (buildOwned || !errors.Is(err, os.ErrExist)) {
 		return nil, err
 	}
 	info, err := dir.Lstat(name)
@@ -146,7 +151,7 @@ func openConsumerPins(scratch string) (pins *os.Root, err error) {
 }
 
 func (p *cacheProgram) close() error {
-	return errors.Join(p.pins.Close(), p.cache.Close())
+	return errors.Join(p.pins.Close(), p.scratch.Close(), p.cache.Close())
 }
 
 func cacheName(id []byte, kind string) string {
@@ -166,10 +171,10 @@ func (p *cacheProgram) get(action []byte) cacheResponse {
 	}
 	var storedAction, output []byte
 	var size, stamp int64
-	if n, err := fmt.Sscanf(string(data), "v1 %x %x %d %d\n", &storedAction, &output, &size, &stamp); err != nil || n != 4 || !bytes.Equal(action, storedAction) || len(output) != sha256.Size || size < 0 {
+	if n, err := fmt.Sscanf(string(data), "v1 %x %x %d %d\n", &storedAction, &output, &size, &stamp); err != nil || n != 4 || !bytes.Equal(action, storedAction) || len(output) != sha256.Size || size < 0 || size > maxCacheOutputSize {
 		return miss
 	}
-	path, err := p.pin(cacheName(output, "d"), size, nil)
+	path, err := p.pin(cacheName(output, "d"), size, output, nil)
 	if err != nil {
 		return miss
 	}
@@ -182,10 +187,10 @@ func (p *cacheProgram) get(action []byte) cacheResponse {
 	return cacheResponse{OutputID: output, Size: size, DiskPath: path}
 }
 
-func (p *cacheProgram) pin(name string, size int64, file *os.File) (path string, err error) {
+func (p *cacheProgram) pin(name string, size int64, output []byte, file *os.File) (path string, err error) {
 	base, _, _ := strings.Cut(filepath.Base(name), ".")
 	path = filepath.Join(p.pins.Name(), base)
-	if info := p.pinnedOutput(base, size); info != nil {
+	if info := p.pinnedOutput(base, size, output); info != nil {
 		return path, p.touchCachePin(base, info)
 	}
 	staged := base + "." + rand.Text()
@@ -194,16 +199,16 @@ func (p *cacheProgram) pin(name string, size int64, file *os.File) (path string,
 			err = errors.Join(err, removeErr)
 		}
 	}()
-	if err := p.stagePin(name, staged, size, file); err != nil {
+	if err := p.stagePin(name, staged, size, output, file); err != nil {
 		return "", err
 	}
 	linkErr := p.pins.Link(staged, base)
 	if linkErr != nil {
-		if info := p.pinnedOutput(base, size); info != nil {
+		if info := p.pinnedOutput(base, size, output); info != nil {
 			return path, p.touchCachePin(base, info)
 		}
 		if err := p.pins.Rename(staged, base); err != nil {
-			if info := p.pinnedOutput(base, size); info != nil {
+			if info := p.pinnedOutput(base, size, output); info != nil {
 				return path, p.touchCachePin(base, info)
 			}
 			return "", errors.Join(linkErr, err)
@@ -212,16 +217,32 @@ func (p *cacheProgram) pin(name string, size int64, file *os.File) (path string,
 	return path, nil
 }
 
-func (p *cacheProgram) pinnedOutput(name string, size int64) os.FileInfo {
+func (p *cacheProgram) pinnedOutput(name string, size int64, output []byte) os.FileInfo {
 	info, err := p.pins.Lstat(name)
 	if err != nil || !info.Mode().IsRegular() || info.Size() != size {
+		return nil
+	}
+	file, err := p.pins.Open(name)
+	if err != nil {
+		return nil
+	}
+	actual, err := file.Stat()
+	valid := err == nil && os.SameFile(info, actual) && outputMatches(file, size, output)
+	if err := file.Close(); err != nil || !valid {
 		return nil
 	}
 	return info
 }
 
-func (p *cacheProgram) stagePin(name, staged string, size int64, file *os.File) (err error) {
-	if file == nil {
+func outputMatches(file *os.File, size int64, output []byte) bool {
+	hash := sha256.New()
+	read, err := io.Copy(hash, io.LimitReader(file, size+1))
+	return err == nil && read == size && bytes.Equal(hash.Sum(nil), output)
+}
+
+func (p *cacheProgram) stagePin(name, staged string, size int64, output []byte, file *os.File) (err error) {
+	fromCache := file == nil
+	if fromCache {
 		file, err = p.cache.Open(name)
 		if err != nil {
 			return err
@@ -235,6 +256,9 @@ func (p *cacheProgram) stagePin(name, staged string, size int64, file *os.File) 
 	if err := p.link(filepath.Join(p.cache.Name(), name), filepath.Join(p.pins.Name(), staged)); err == nil {
 		linked, err := p.pins.Lstat(staged)
 		if err == nil && linked.Mode().IsRegular() && os.SameFile(info, linked) {
+			if fromCache && !outputMatches(file, size, output) {
+				return errors.New("cache output digest mismatch")
+			}
 			return p.touchCachePin(staged, linked)
 		}
 		if err := p.pins.Remove(staged); err != nil {
@@ -248,11 +272,12 @@ func (p *cacheProgram) stagePin(name, staged string, size int64, file *os.File) 
 	if err != nil {
 		return err
 	}
-	written, writeErr := io.Copy(copy, file)
+	hash := sha256.New()
+	written, writeErr := io.Copy(io.MultiWriter(copy, hash), io.LimitReader(file, size+1))
 	if err := errors.Join(writeErr, copy.Close()); err != nil {
 		return err
 	}
-	if written != size {
+	if written != size || !bytes.Equal(hash.Sum(nil), output) {
 		return errors.New("cache output copy incomplete")
 	}
 	return nil
@@ -267,7 +292,7 @@ func (p *cacheProgram) touchCachePin(name string, info os.FileInfo) error {
 }
 
 func (p *cacheProgram) put(request cacheRequest, reader *bufio.Reader) (response cacheResponse, err error) {
-	if len(request.ActionID) != sha256.Size || len(request.OutputID) != sha256.Size || request.BodySize < 0 || request.BodySize > (1<<63-1)/4 {
+	if len(request.ActionID) != sha256.Size || len(request.OutputID) != sha256.Size || request.BodySize < 0 || request.BodySize > maxCacheOutputSize {
 		return response, errors.New("invalid cache put request")
 	}
 	name := cacheName(request.OutputID, "d")
@@ -317,7 +342,7 @@ func (p *cacheProgram) put(request cacheRequest, reader *bufio.Reader) (response
 	if written != request.BodySize || !bytes.Equal(hash.Sum(nil), request.OutputID) {
 		return response, errors.New("cache body does not match output ID and size")
 	}
-	path, err := p.pin(staged, request.BodySize, file)
+	path, err := p.pin(staged, request.BodySize, request.OutputID, file)
 	if err != nil {
 		return response, err
 	}

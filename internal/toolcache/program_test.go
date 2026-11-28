@@ -141,8 +141,17 @@ func TestCacheProgramProtocol(t *testing.T) {
 			t.Fatal("cache program advertised capabilities without owned scratch")
 		}
 	})
-	for _, closeCommand := range []bool{false, true} {
-		t.Run(fmt.Sprintf("close=%t", closeCommand), func(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		buildOwned bool
+		close      bool
+	}{
+		{name: "export on EOF"},
+		{name: "export on close", close: true},
+		{name: "interrupted build retains pins for scratch owner", buildOwned: true},
+		{name: "completed build releases pins", buildOwned: true, close: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
 			root, scratch := t.TempDir(), t.TempDir()
 			body := []byte("streamed output")
 			action, output := sha256.Sum256([]byte("action")), sha256.Sum256(body)
@@ -162,12 +171,12 @@ func TestCacheProgramProtocol(t *testing.T) {
 					}
 				}
 			}
-			if closeCommand {
+			if test.close {
 				if err := encoder.Encode(cacheRequest{ID: 4, Command: "close"}); err != nil {
 					t.Fatal(err)
 				}
 			}
-			if err := RunProgram(root, scratch, &input, &result); err != nil {
+			if err := runProgram(root, scratch, test.buildOwned, &input, &result); err != nil {
 				t.Fatal(err)
 			}
 			decoder := json.NewDecoder(&result)
@@ -180,8 +189,13 @@ func TestCacheProgramProtocol(t *testing.T) {
 					t.Fatalf("response %d: %#v", id, response)
 				}
 				if id == 2 || id == 3 {
-					if data, err := os.ReadFile(response.DiskPath); err != nil || !bytes.Equal(data, body) {
-						t.Fatalf("response %d output unavailable after close or EOF: bytes=%d err=%v", id, len(data), err)
+					data, err := os.ReadFile(response.DiskPath)
+					if test.buildOwned && test.close {
+						if !errors.Is(err, os.ErrNotExist) {
+							t.Fatalf("response %d retained pins after build close: %v", id, err)
+						}
+					} else if err != nil || !bytes.Equal(data, body) {
+						t.Fatalf("response %d output unavailable to the scratch owner: bytes=%d err=%v", id, len(data), err)
 					}
 				}
 			}
@@ -193,6 +207,9 @@ func TestCacheProgramGoBuild(t *testing.T) {
 	root, module, scratch := t.TempDir(), t.TempDir(), t.TempDir()
 	cache, err := NewManaged(t.Context(), root, filepath.Join(root, "runtime.db"))
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".detent-process-pins"), []byte("unrelated cache metadata"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	for name, data := range map[string]string{"go.mod": "module example.test/cache\ngo 1.26\n", "value.go": "package fixture\nconst Value = 42\n"} {
@@ -255,6 +272,14 @@ func TestCacheProgramGoBuild(t *testing.T) {
 			t.Fatalf("Go list export unavailable to caller after process exit: bytes=%d err=%v", len(data), err)
 		}
 		if !native {
+			owner, err := filepath.EvalSymlinks(scratch)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resolved, err := filepath.EvalSymlinks(path)
+			if err != nil || filepath.Dir(filepath.Dir(resolved)) != owner {
+				t.Fatalf("Go list export is outside consumer-owned scratch: %q, %v", path, err)
+			}
 			managedExport = path
 		}
 	}
@@ -324,10 +349,13 @@ func TestCacheProgramPinSurvivesLinkFailureAndEviction(t *testing.T) {
 		name    string
 		evict   bool
 		publish bool
+		replace string
 	}{
 		{name: "copy"},
 		{name: "copy with concurrent eviction", evict: true},
 		{name: "copy with concurrent publisher", publish: true},
+		{name: "same-size pin replacement before get", replace: "get"},
+		{name: "same-size pin replacement before put", replace: "put"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			root, scratch := t.TempDir(), t.TempDir()
@@ -359,6 +387,22 @@ func TestCacheProgramPinSurvivesLinkFailureAndEviction(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer reader.close()
+			if tt.replace != "" {
+				pin := filepath.Base(cacheName(output[:], "d"))
+				if err := reader.pins.WriteFile(pin, bytes.Repeat([]byte("x"), len(body)), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if tt.replace == "put" {
+					response, err := reader.put(request, bufio.NewReader(strings.NewReader(encoded)))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if data, err := os.ReadFile(response.DiskPath); err != nil || string(data) != body {
+						t.Fatalf("put returned a substituted pin: %q %v", data, err)
+					}
+					return
+				}
+			}
 			old := time.Now().Add(-26 * time.Hour)
 			if err := os.Chtimes(filepath.Join(root, cacheName(output[:], "d")), old, old); err != nil {
 				t.Fatal(err)

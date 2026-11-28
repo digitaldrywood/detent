@@ -2,4 +2,4 @@
 
 package toolcache
 
-func processInvocation(int) (int, []string) { return 0, nil }
+func processInvocation(int) []string { return nil }
