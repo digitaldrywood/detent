@@ -246,6 +246,21 @@ func TestRunnerClaimFactsRecoverOnlyVerifiedCurrentSource(t *testing.T) {
 						if got := nativeClaimDispatchSatisfied(plan); got != (test.want != "progress") {
 							t.Fatalf("explicit generation consumed=%t for %q", got, test.want)
 						}
+						if test.want == "" {
+							plan.LatestAttempt.VerdictNextStep, plan.LatestAttempt.VerdictDisposition = new("implement"), nil
+							if nativeClaimDispatchSatisfied(plan) {
+								t.Fatal("next_step without disposition kept explicit dispatch satisfied")
+							}
+							plan.LatestAttempt.VerdictNextStep, plan.LatestAttempt.VerdictDisposition = nil, new("landed")
+							if !nativeClaimDispatchSatisfied(plan) {
+								t.Fatal("landed disposition did not keep explicit dispatch satisfied")
+							}
+							plan.LatestAttempt.VerdictNextStep, plan.LatestAttempt.VerdictDisposition = new("implement"), new("landed")
+							if !nativeClaimDispatchSatisfied(plan) {
+								t.Fatal("landed disposition with next_step did not keep explicit dispatch satisfied")
+							}
+							plan.LatestAttempt.VerdictNextStep, plan.LatestAttempt.VerdictDisposition = nil, nil
+						}
 						plan.Item.Revision++
 						if nativeClaimDispatchSatisfied(plan) {
 							t.Fatal("historical request consumed a newer item revision")

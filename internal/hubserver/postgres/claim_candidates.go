@@ -176,9 +176,9 @@ func (s *session) PutSelectionCursor(ctx context.Context, cursor claimstore.Sele
 
 const unclassifiedSource = `EXISTS(SELECT 1 FROM (SELECT a.checkpoint_preserves_source FROM native_attempts a WHERE a.organization_id=i.organization_id AND a.issue_id=i.id AND a.checkpoint_object_key IS NOT NULL AND a.checkpoint_preserves_source IS DISTINCT FROM FALSE ORDER BY a.fencing_token DESC LIMIT 1) source WHERE source.checkpoint_preserves_source IS NULL)`
 
-const currentDispatchSatisfied = `(lower(trim(ws.name)) NOT IN ('rework','merging') AND EXISTS(SELECT 1 FROM (SELECT a.id,a.status,a.work_item_revision,a.dispatch_generation,a.claim_disposition FROM native_attempts a WHERE a.organization_id=i.organization_id AND a.issue_id=i.id ORDER BY a.fencing_token DESC LIMIT 1) latest
+const currentDispatchSatisfied = `(lower(trim(ws.name)) NOT IN ('rework','merging') AND EXISTS(SELECT 1 FROM (SELECT a.id,a.status,a.work_item_revision,a.dispatch_generation,a.claim_disposition,a.verdict_next_step,a.verdict_disposition FROM native_attempts a WHERE a.organization_id=i.organization_id AND a.issue_id=i.id ORDER BY a.fencing_token DESC LIMIT 1) latest
  WHERE latest.status='succeeded' AND latest.work_item_revision>=i.revision AND latest.dispatch_generation>=i.dispatch_generation
- AND latest.claim_disposition IS NOT NULL AND latest.claim_disposition<>'progress' AND (latest.claim_disposition<>'' OR i.dispatch_requested_at IS NOT NULL)
+ AND latest.claim_disposition IS NOT NULL AND latest.claim_disposition<>'progress' AND (latest.claim_disposition<>'' OR (i.dispatch_requested_at IS NOT NULL AND NOT (COALESCE(latest.verdict_next_step,'')<>'' AND COALESCE(latest.verdict_disposition,'')='')))
  AND NOT EXISTS(SELECT 1 FROM (SELECT ev.landing_waiting FROM collaboration_events ev WHERE ev.organization_id=i.organization_id AND ev.project_id=i.project_id AND ev.work_item_id=i.native_id AND ev.attempt_id=latest.id AND ev.run_id<>'' ORDER BY ev.attempt_id,ev.sequence DESC LIMIT 1) run WHERE run.landing_waiting)))`
 
 func (s *session) CandidatePage(ctx context.Context, query claimstore.CandidateQuery) (claimstore.CandidatePage, error) {

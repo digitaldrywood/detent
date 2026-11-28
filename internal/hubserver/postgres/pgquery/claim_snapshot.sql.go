@@ -156,6 +156,8 @@ COALESCE(a.runner_tokens_recorded,false) AS attempt_runner_tokens_recorded,
 a.cleanup_acknowledged_at AS attempt_cleanup_acknowledged_at,
 a.runtime_heartbeat_at AS attempt_runtime_heartbeat_at,
 a.runtime_summary_sequence AS attempt_runtime_summary_sequence,
+a.verdict_next_step AS attempt_verdict_next_step,
+a.verdict_disposition AS attempt_verdict_disposition,
 (ev.id IS NOT NULL)::boolean AS event_present,
 COALESCE(ev.organization_id,'') AS event_organization_id,
 COALESCE(ev.project_id,'') AS event_project_id,
@@ -459,6 +461,8 @@ type ClaimSnapshotRowsRow struct {
 	AttemptCleanupAcknowledgedAt       *time.Time
 	AttemptRuntimeHeartbeatAt          *time.Time
 	AttemptRuntimeSummarySequence      pgtype.Int8
+	AttemptVerdictNextStep             *string
+	AttemptVerdictDisposition          *string
 	EventPresent                       bool
 	EventOrganizationID                tracker.OrganizationID
 	EventProjectID                     tracker.ProjectID
@@ -726,6 +730,8 @@ func (q *Queries) ClaimSnapshotRows(ctx context.Context, arg ClaimSnapshotRowsPa
 			&i.AttemptCleanupAcknowledgedAt,
 			&i.AttemptRuntimeHeartbeatAt,
 			&i.AttemptRuntimeSummarySequence,
+			&i.AttemptVerdictNextStep,
+			&i.AttemptVerdictDisposition,
 			&i.EventPresent,
 			&i.EventOrganizationID,
 			&i.EventProjectID,
