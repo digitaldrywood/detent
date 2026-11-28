@@ -4,7 +4,6 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -19,7 +18,9 @@ const buildPinDirectory = "go-build-pins"
 
 type buildPinOwner struct {
 	procgroup.Identity
-	caller int
+	caller   int
+	exports  bool
+	producer procgroup.Identity
 }
 
 func currentBuildPinOwner() buildPinOwner {
@@ -38,32 +39,78 @@ func currentBuildPinOwner() buildPinOwner {
 	} else if strings.HasPrefix(args[0], "-C=") && len(args) > 1 {
 		args = args[1:]
 	}
+	if alive, err := procgroup.Alive(process); err != nil || !alive || os.Getppid() != pid {
+		return buildPinOwner{}
+	}
 	switch args[0] {
 	case "build", "test", "run", "install", "vet":
-		if alive, err := procgroup.Alive(process); err == nil && alive && os.Getppid() == pid {
-			return buildPinOwner{Identity: process, caller: caller}
-		}
+		return buildPinOwner{Identity: process, caller: caller}
+	case "list":
+		owner := exportPinOwner(caller)
+		owner.producer = process
+		return owner
 	}
 	return buildPinOwner{}
 }
 
+func exportPinOwner(pid int) buildPinOwner {
+	identity, err := procgroup.InspectPID(pid)
+	if err != nil || pid <= 1 {
+		return buildPinOwner{}
+	}
+	parent, args := processInvocation(pid)
+	for depth := 0; shellInvocation(args) && parent > 1; depth++ {
+		if depth == 8 {
+			return buildPinOwner{}
+		}
+		ancestor, err := procgroup.InspectPID(parent)
+		if err != nil || ancestor.GroupID != identity.GroupID || ancestor.StartedAt.After(identity.StartedAt) {
+			break
+		}
+		next, parentArgs := processInvocation(parent)
+		if !shellInvocation(parentArgs) {
+			break
+		}
+		identity, parent, args = ancestor, next, parentArgs
+	}
+	if alive, err := procgroup.Alive(identity); err == nil && alive {
+		return buildPinOwner{Identity: identity, caller: parent, exports: true}
+	}
+	return buildPinOwner{}
+}
+
+func shellInvocation(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	switch strings.TrimPrefix(filepath.Base(args[0]), "-") {
+	case "sh", "bash", "dash", "zsh", "ksh", "fish":
+		return true
+	}
+	return false
+}
+
 func (owner buildPinOwner) directory() string {
-	return fmt.Sprintf("%d-%d-%d-%d-%s", owner.PID, owner.GroupID, owner.StartedAt.UnixNano(), owner.caller, rand.Text())
+	suffix := "export"
+	if !owner.exports {
+		suffix = rand.Text()
+	}
+	return fmt.Sprintf("%d-%d-%d-%d-%s", owner.PID, owner.GroupID, owner.StartedAt.UnixNano(), owner.caller, suffix)
 }
 
 func parseBuildPinOwner(name string) (buildPinOwner, bool) {
 	parts := strings.Split(name, "-")
-	if len(parts) != 5 || len(parts[4]) != 26 {
+	if len(parts) != 5 || parts[4] != "export" && len(parts[4]) != 26 {
 		return buildPinOwner{}, false
 	}
 	pid, pidErr := strconv.Atoi(parts[0])
 	group, groupErr := strconv.Atoi(parts[1])
 	start, startErr := strconv.ParseInt(parts[2], 10, 64)
 	caller, callerErr := strconv.Atoi(parts[3])
-	if pidErr != nil || groupErr != nil || startErr != nil || callerErr != nil || pid <= 1 || group <= 1 || start <= 0 || caller <= 0 {
+	if pidErr != nil || groupErr != nil || startErr != nil || callerErr != nil || pid <= 1 || group <= 0 || start <= 0 || caller <= 0 {
 		return buildPinOwner{}, false
 	}
-	return buildPinOwner{Identity: procgroup.Identity{PID: pid, GroupID: group, StartedAt: time.Unix(0, start)}, caller: caller}, true
+	return buildPinOwner{Identity: procgroup.Identity{PID: pid, GroupID: group, StartedAt: time.Unix(0, start)}, caller: caller, exports: parts[4] == "export"}, true
 }
 
 func (owner buildPinOwner) exited() bool {
@@ -94,55 +141,51 @@ func (owner buildPinOwner) released(members []procgroup.GroupMember, current bui
 			member.ParentPID == owner.caller && member.ParentPID == current.caller {
 			continue
 		}
+		if callerBeforeBuild && current.caller == owner.caller && member.PID == current.producer.PID &&
+			member.StartedAt.Equal(current.producer.StartedAt) && member.ParentPID == current.PID {
+			continue
+		}
 		return false
 	}
 	return true
 }
 
-func retireAbandonedBuildPins(scratch *os.Root, current buildPinOwner) (resultErr error) {
-	dir, err := scratch.Open(".")
-	if err != nil {
-		return err
-	}
-	defer func() { resultErr = errors.Join(resultErr, dir.Close()) }()
-	for {
-		entries, err := dir.ReadDir(128)
-		if err != nil && !errors.Is(err, io.EOF) {
-			return errors.Join(resultErr, err)
-		}
-		resultErr = errors.Join(resultErr, retireBuildPinBatch(scratch, current, entries))
-		if errors.Is(err, io.EOF) {
-			return resultErr
-		}
-	}
+func retireAbandonedBuildPins(scratch *os.Root, current buildPinOwner) error {
+	return scanBuildPinBatch(scratch, func(names []string) error {
+		return retireBuildPinBatch(scratch, current, names, procgroup.LiveGroupSnapshot)
+	})
 }
 
-func retireBuildPinBatch(scratch *os.Root, current buildPinOwner, entries []os.DirEntry) (resultErr error) {
-	type observedGroup struct {
-		members []procgroup.GroupMember
-		err     error
-	}
-	groups := make(map[int]observedGroup)
+func retireBuildPinBatch(scratch *os.Root, current buildPinOwner, names []string, snapshot func(map[int]struct{}) (map[int][]procgroup.GroupMember, error)) (resultErr error) {
+	groups := make(map[int]struct{})
 	type claim struct {
 		name  string
 		owner buildPinOwner
 	}
 	var abandoned []claim
-	for _, entry := range entries {
-		owner, ok := parseBuildPinOwner(entry.Name())
-		if ok && entry.IsDir() && owner.exited() {
-			abandoned = append(abandoned, claim{name: entry.Name(), owner: owner})
+	for _, name := range names {
+		owner, ok := parseBuildPinOwner(name)
+		if ok && owner.exited() {
+			abandoned = append(abandoned, claim{name: name, owner: owner})
+			groups[owner.GroupID] = struct{}{}
 		}
 	}
+	if len(abandoned) == 0 {
+		return nil
+	}
+	observed, err := snapshot(groups)
+	if err != nil {
+		return err
+	}
+	budget := pinUnlinkBudget
 	for _, entry := range abandoned {
-		group, observed := groups[entry.owner.GroupID]
-		if !observed {
-			members, err := procgroup.LiveGroupMembers(entry.owner.GroupID)
-			group = observedGroup{members: members, err: err}
-			groups[entry.owner.GroupID] = group
+		if budget == 0 {
+			break
 		}
-		if group.err == nil && entry.owner.released(group.members, current) {
-			resultErr = errors.Join(resultErr, scratch.RemoveAll(entry.name))
+		if entry.owner.released(observed[entry.owner.GroupID], current) {
+			used, err := removeReleasedBuildPins(scratch, entry.name, budget)
+			budget -= used
+			resultErr = errors.Join(resultErr, err)
 		}
 	}
 	return resultErr

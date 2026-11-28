@@ -111,14 +111,22 @@ func TestInterruptedBuildPinsReleaseWithLastConsumer(t *testing.T) {
 					t.Fatalf("interrupted build pins remained after release: %v", err)
 				}
 				entries, err := os.ReadDir(builds)
-				if err != nil || len(entries) != retainedCount {
-					t.Fatalf("reconnect left %d pin directories, want %d live-owned directories: %v", len(entries), retainedCount, err)
+				if err != nil {
+					t.Fatal(err)
 				}
+				var retained int
 				for _, entry := range entries {
+					if !entry.IsDir() || entry.Name() == ".scan-state" {
+						continue
+					}
 					owner, ok := parseBuildPinOwner(entry.Name())
 					if !ok || owner.PID != held.PID || !owner.StartedAt.Equal(held.StartedAt) {
-						t.Fatal("reconnect retained a released build's pin directory")
+						t.Fatalf("reconnect retained %q among %d pin entries", entry.Name(), len(entries))
 					}
+					retained++
+				}
+				if retained != retainedCount {
+					t.Fatalf("reconnect left %d pin directories, want %d live-owned directories", retained, retainedCount)
 				}
 				policy := Policy{MaxBytes: 1}.WithReclaimBytes(int64(len(body)))
 				report, err := cache.Maintain(t.Context(), policy, time.Now())

@@ -102,7 +102,7 @@ func runProgram(root, scratch string, owner buildPinOwner, input io.Reader, outp
 				return fmt.Errorf("store cache output: %w", err)
 			}
 		case "close":
-			if owner.PID > 0 {
+			if owner.PID > 0 && !owner.exports {
 				if err := program.scratch.RemoveAll(program.pinDir); err != nil {
 					return fmt.Errorf("retire completed build pins: %w", err)
 				}
@@ -155,7 +155,7 @@ func openConsumerPins(dir *os.Root, owner buildPinOwner) (*os.Root, string, erro
 		}
 		name = filepath.Join(buildPinDirectory, owner.directory())
 	}
-	pins, err := ensurePinDir(dir, name, owner.PID > 0)
+	pins, err := ensurePinDir(dir, name, owner.PID > 0 && !owner.exports)
 	return pins, name, err
 }
 

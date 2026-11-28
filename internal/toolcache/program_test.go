@@ -281,7 +281,8 @@ func TestCacheProgramGoBuild(t *testing.T) {
 				t.Fatal(err)
 			}
 			resolved, err := filepath.EvalSymlinks(path)
-			if err != nil || filepath.Dir(filepath.Dir(resolved)) != owner {
+			relative, relErr := filepath.Rel(owner, resolved)
+			if err != nil || relErr != nil || relative == "." || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
 				t.Fatalf("Go list export is outside consumer-owned scratch: %q, %v", path, err)
 			}
 			managedExport = path
