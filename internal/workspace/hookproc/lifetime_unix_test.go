@@ -60,11 +60,14 @@ pg_ctl -D data -l postgres.log -o '-c listen_addresses= -c unix_socket_directori
 printf 'export FIXTURE_READY=1\n' > .envrc
 `)
 	cmd.Dir = root
-	cmd.Env = append(os.Environ(), HookOwnerKey+"="+token, "DETENT_WORKSPACE="+root)
+	procgroup.SetEnvironment(cmd, procgroup.Environment{Variables: map[string]string{
+		HookOwnerKey: token, "DETENT_WORKSPACE": root, "PGPORT": "5432",
+	}})
 	(&Owner{descriptor: lifetime}).ConfigureCommand(cmd)
 	procgroup.Configure(t.Context(), cmd)
 	if output, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("start PostgreSQL hook: %v: %s", err, output)
+		serverLog, logErr := os.ReadFile(filepath.Join(root, "postgres.log"))
+		t.Fatalf("start PostgreSQL hook: %v\n%s\nPostgreSQL startup log (read error: %v):\n%s", err, output, logErr, serverLog)
 	}
 	info, err := os.ReadFile(pidFile)
 	if err != nil {
