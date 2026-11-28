@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -254,14 +255,6 @@ func TestCacheProgramGoBuild(t *testing.T) {
 			t.Fatalf("Go list export unavailable to caller after process exit: bytes=%d err=%v", len(data), err)
 		}
 		if !native {
-			owner, err := filepath.EvalSymlinks(scratch)
-			if err != nil {
-				t.Fatal(err)
-			}
-			resolved, err := filepath.EvalSymlinks(path)
-			if err != nil || filepath.Dir(filepath.Dir(resolved)) != owner {
-				t.Fatalf("Go list export is outside consumer-owned scratch: %q, %v", path, err)
-			}
 			managedExport = path
 		}
 	}
@@ -283,6 +276,46 @@ func TestCacheProgramGoBuild(t *testing.T) {
 	result, err := compile.CombinedOutput()
 	if err := errors.Join(err, procgroup.Cleanup(procgroup.GroupID(compile))); err != nil {
 		t.Fatalf("downstream compiler could not read export after Go list exited: %v\n%s", err, result)
+	}
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		return
+	}
+	if err := os.WriteFile(filepath.Join(module, "value.go"), []byte("package fixture\nconst Value = 43\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	archive := filepath.Join(module, "different.a")
+	build := exec.CommandContext(t.Context(), "go", "build", "-o", archive, ".")
+	build.Dir = module
+	variables := ManagedEnvironment(cache.WithContext(t.Context()))
+	variables["GOCOVERDIR"] = t.TempDir()
+	variables["GOENV"], variables["GOFLAGS"], variables["GOWORK"], variables["GOTOOLCHAIN"] = "off", "", "off", "local"
+	procgroup.SetEnvironment(build, procgroup.Environment{Variables: variables})
+	procgroup.SetTempDir(build, scratch)
+	procgroup.Configure(t.Context(), build)
+	result, err = build.CombinedOutput()
+	if err := errors.Join(err, procgroup.Cleanup(procgroup.GroupID(build))); err != nil {
+		t.Fatalf("independent build failed: %v\n%s", err, result)
+	}
+	data, err := os.ReadFile(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outputID := sha256.Sum256(data)
+	finishedEntry := filepath.Join(root, cacheName(outputID[:], "d"))
+	if _, err := os.Stat(finishedEntry); err != nil {
+		t.Fatalf("independent build did not cache its export: %v", err)
+	}
+	if _, err := cache.Maintain(t.Context(), Policy{MaxBytes: 1}, time.Now().Add(4*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(finishedEntry); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("finished build still pins its export while worker scratch persists: %v", err)
+	}
+	if _, err := os.Stat(scratch); err != nil {
+		t.Fatalf("worker scratch removed: %v", err)
+	}
+	if data, err := os.ReadFile(managedExport); err != nil || !bytes.HasPrefix(data, []byte("!<arch>\n")) {
+		t.Fatalf("trim removed the active consumer's export: bytes=%d err=%v", len(data), err)
 	}
 }
 

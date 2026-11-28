@@ -123,6 +123,9 @@ func trim(ctx context.Context, root string, policy Policy, now time.Time, report
 	}
 	evictionWindow := nativeSizeEvictionWindow
 	if managed {
+		if err := retireProcessPins(ctx, cache); err != nil {
+			return 0, err
+		}
 		evictionWindow = sizeEvictionWindow
 	}
 	var total int64

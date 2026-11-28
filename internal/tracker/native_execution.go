@@ -126,6 +126,7 @@ type NativeWorkerLaunch struct {
 	PID              int       `json:"pid"`
 	GroupID          int       `json:"pgid"`
 	ProcessStart     time.Time `json:"process_start"`
+	ScratchRoot      string    `json:"scratch_root,omitempty"`
 	ExecutionVersion string    `json:"execution_version"`
 	ExecutionCommit  string    `json:"execution_commit"`
 	ExecutionSHA256  string    `json:"execution_sha256"`

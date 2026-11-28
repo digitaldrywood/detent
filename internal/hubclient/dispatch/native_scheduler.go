@@ -698,8 +698,11 @@ func (s *Scheduler) reconcileReleasedExecution(ctx context.Context, source *Nati
 		}
 	}
 	if s.retireReleasedScratch != nil {
+		if launch.ScratchRoot == "" {
+			return nil
+		}
 		owner := workspace.AttemptWorkspace{Organization: string(identity.OrganizationID), Project: string(reference.ProjectID), Attempt: attempt.AttemptID}
-		retired, err := s.retireReleasedScratch(ctx, owner)
+		retired, err := s.retireReleasedScratch(ctx, owner, launch.ScratchRoot)
 		if err != nil {
 			return fmt.Errorf("retire released attempt scratch: %w", err)
 		}

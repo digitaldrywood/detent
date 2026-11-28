@@ -45,11 +45,15 @@ type cacheProgram struct {
 }
 
 func RunProgramFromEnvironment(input io.Reader, output io.Writer) error {
-	return RunProgram(os.Getenv("GOCACHE"), os.Getenv("DETENT_WORKER_SCRATCH"), input, output)
+	return runProgram(os.Getenv("GOCACHE"), os.Getenv("DETENT_WORKER_SCRATCH"), currentPinOwner(), input, output)
 }
 
-func RunProgram(root string, scratch string, input io.Reader, output io.Writer) (err error) {
-	program, err := newCacheProgram(root, scratch)
+func RunProgram(root string, scratch string, input io.Reader, output io.Writer) error {
+	return runProgram(root, scratch, "", input, output)
+}
+
+func runProgram(root, scratch, owner string, input io.Reader, output io.Writer) (err error) {
+	program, err := openCacheProgram(root, scratch, owner)
 	if err != nil {
 		return err
 	}
@@ -98,6 +102,10 @@ func RunProgram(root string, scratch string, input io.Reader, output io.Writer) 
 }
 
 func newCacheProgram(root string, scratch string) (*cacheProgram, error) {
+	return openCacheProgram(root, scratch, "")
+}
+
+func openCacheProgram(root, scratch, owner string) (*cacheProgram, error) {
 	if !filepath.IsAbs(root) || !filepath.IsAbs(scratch) {
 		return nil, errors.New("cache program requires absolute cache and scratch paths")
 	}
@@ -105,7 +113,12 @@ func newCacheProgram(root string, scratch string) (*cacheProgram, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open managed cache: %w", err)
 	}
-	pins, err := openConsumerPins(scratch)
+	var pins *os.Root
+	if owner != "" {
+		pins, err = openProcessPins(cache, owner)
+	} else {
+		pins, err = openConsumerPins(scratch)
+	}
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("open consumer cache pins: %w", err), cache.Close())
 	}

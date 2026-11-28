@@ -55,28 +55,7 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig) error {
 		releasedStopped: func(ctx context.Context, item tracker.NativeWorkItemID, attempt tracker.NativeAttempt) (bool, error) {
 			return remoteReleasedStopped(ctx, item, attempt)
 		},
-		retireReleasedScratch: func(ctx context.Context, owner workspace.AttemptWorkspace) (bool, error) {
-			if manager == nil {
-				return false, nil
-			}
-			root := ""
-			for name, native := range selected.Current().Client.NativeProjects {
-				if native != owner.Project {
-					continue
-				}
-				runtimeProject, ok := manager.Registry().Get(project.ID(name))
-				if !ok {
-					continue
-				}
-				candidate := runtimeProject.Workflow().Config.Workspace.Root
-				if root != "" && root != candidate {
-					return false, errors.New("released attempt has multiple configured workspace roots")
-				}
-				root = candidate
-			}
-			if root == "" {
-				return false, nil
-			}
+		retireReleasedScratch: func(ctx context.Context, owner workspace.AttemptWorkspace, root string) (bool, error) {
 			return owner.RetireReleasedScratch(ctx, root)
 		},
 	})

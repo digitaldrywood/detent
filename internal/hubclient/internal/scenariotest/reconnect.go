@@ -122,9 +122,10 @@ func RunNativeRunnerReconnectsRetainedAttempt(t *testing.T, factories Constructo
 			}
 			var providersStopped atomic.Bool
 			var survivingDescendant atomic.Bool
-			var scratchRoot string
+			var scratchRoot, configuredRoot string
 			if test.exportPins {
 				scratchRoot = t.TempDir()
+				configuredRoot = scratchRoot
 			}
 			newScheduler := func() *Scheduler {
 				t.Helper()
@@ -161,14 +162,17 @@ func RunNativeRunnerReconnectsRetainedAttempt(t *testing.T, factories Constructo
 					}
 					if test.exportPins {
 						config.HubProcessReceipts = true
-						config.RetireReleasedScratch = func(ctx context.Context, owner workspace.AttemptWorkspace) (bool, error) {
+						config.RetireReleasedScratch = func(ctx context.Context, owner workspace.AttemptWorkspace, launchRoot string) (bool, error) {
+							if launchRoot != scratchRoot || configuredRoot == scratchRoot {
+								return false, errors.New("reconciliation did not receive the launch root after reconfiguration")
+							}
 							ctx = workspace.WithProcessSource(ctx, func(context.Context, string) ([]int, error) {
 								if survivingDescendant.Load() {
 									return []int{os.Getpid() + 1}, nil
 								}
 								return nil, nil
 							})
-							return owner.RetireReleasedScratch(ctx, scratchRoot)
+							return owner.RetireReleasedScratch(ctx, launchRoot)
 						}
 					}
 					scheduler, err = newTestScheduler(client, config)
@@ -266,6 +270,9 @@ func RunNativeRunnerReconnectsRetainedAttempt(t *testing.T, factories Constructo
 						worker.StartedAt = worker.StartedAt.Add(-time.Hour)
 					}
 					launch = &tracker.NativeWorkerLaunch{PID: worker.PID, GroupID: worker.GroupID, ProcessStart: worker.StartedAt, PolicyID: h.descriptor.ID, ExecutionVersion: "test", ControlVersion: "test", ExecutionCommit: strings.Repeat("a", 40), ExecutionSHA256: strings.Repeat("b", 64), Protocol: 6, SelectedAt: time.Now()}
+					if test.exportPins {
+						launch.ScratchRoot = configuredRoot
+					}
 				}
 			}
 			observation := tracker.NativeRuntimeObservation{WorkerLaunch: launch, LocalAttemptID: 41, Generation: 1, HeartbeatAt: time.Now(), Phase: "implementation"}
@@ -423,6 +430,9 @@ func RunNativeRunnerReconnectsRetainedAttempt(t *testing.T, factories Constructo
 					}
 				}
 				stopWriter()
+				if test.exportPins {
+					configuredRoot = t.TempDir()
+				}
 				h.scheduler = newScheduler()
 				if err := h.scheduler.Heartbeat(t.Context()); err != nil {
 					t.Fatal(err)

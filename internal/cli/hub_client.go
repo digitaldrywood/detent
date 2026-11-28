@@ -35,7 +35,7 @@ type hubSchedulingOptions struct {
 	workspaceSupport          func() workspacerunner.Support
 	processStore              releasedExecutionProcessStore
 	releasedStopped           func(context.Context, tracker.NativeWorkItemID, tracker.NativeAttempt) (bool, error)
-	retireReleasedScratch     func(context.Context, workspace.AttemptWorkspace) (bool, error)
+	retireReleasedScratch     func(context.Context, workspace.AttemptWorkspace, string) (bool, error)
 	providerUsage             *runner.ProviderUsage
 	applyProjects             func(context.Context, globalconfig.Config) error
 	setupStore                store.ProjectRunnerSetupStore

@@ -64,6 +64,9 @@ func (a AttemptWorkspace) PrepareScratch(root string) (string, error) {
 }
 
 func (a AttemptWorkspace) RetireReleasedScratch(ctx context.Context, root string) (bool, error) {
+	if !filepath.IsAbs(root) {
+		return false, errors.New("released execution scratch requires an absolute root")
+	}
 	root, err := canonicalExistingPath(root)
 	if errors.Is(err, os.ErrNotExist) {
 		return true, nil

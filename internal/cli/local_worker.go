@@ -319,7 +319,7 @@ func (r *sshRunner) runLocalWorkerLaunch(ctx context.Context, request runnerpkg.
 	launch := &tracker.NativeWorkerLaunch{ExecutionVersion: ownedArtifact.Status.LatestVersion, ExecutionCommit: ownedArtifact.Status.LatestCommit,
 		ExecutionSHA256: ownedArtifact.Status.BinarySHA256, ControlVersion: ownedArtifact.Status.CurrentVersion,
 		PolicyID: boot.Policy.ID, PolicyRevision: boot.Policy.SourceRevision, Protocol: runnerpkg.SSHProtocolVersion, SelectedAt: selectedAt,
-		PID: identity.PID, GroupID: identity.GroupID, ProcessStart: identity.StartedAt}
+		PID: identity.PID, GroupID: identity.GroupID, ProcessStart: identity.StartedAt, ScratchRoot: scratchRoot}
 	observation := tracker.NativeRuntimeObservation{WorkerLaunch: launch, LocalAttemptID: request.WorkAttemptID, Generation: request.Generation, Phase: phase, HeartbeatAt: time.Now().UTC()}
 	if fenced {
 		startKey, err := procstart.Identity(identity.PID)

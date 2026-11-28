@@ -31,7 +31,7 @@ type SchedulerConfig struct {
 	ExecutionFactory      ExecutionFactory
 	CompletionRestorer    CompletionRestorer
 	ReleasedStopped       func(context.Context, tracker.NativeWorkItemID, tracker.NativeAttempt) (bool, error)
-	RetireReleasedScratch func(context.Context, workspace.AttemptWorkspace) (bool, error)
+	RetireReleasedScratch func(context.Context, workspace.AttemptWorkspace, string) (bool, error)
 	AvailableCapacity     func(context.Context, int) int
 
 	StorageConstraint func(context.Context) string
@@ -69,7 +69,7 @@ type Scheduler struct {
 	controlMu             sync.RWMutex
 	controlPaused         atomic.Bool
 	releasedStopped       func(context.Context, tracker.NativeWorkItemID, tracker.NativeAttempt) (bool, error)
-	retireReleasedScratch func(context.Context, workspace.AttemptWorkspace) (bool, error)
+	retireReleasedScratch func(context.Context, workspace.AttemptWorkspace, string) (bool, error)
 	availableCapacity     func(context.Context, int) int
 
 	storageConstraint func(context.Context) string
