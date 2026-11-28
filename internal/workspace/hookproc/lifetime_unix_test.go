@@ -61,7 +61,7 @@ printf 'export FIXTURE_READY=1\n' > .envrc
 `)
 	cmd.Dir = root
 	procgroup.SetEnvironment(cmd, procgroup.Environment{Variables: map[string]string{
-		HookOwnerKey: token, "DETENT_WORKSPACE": root, "PGPORT": "5432",
+		HookOwnerKey: token, "DETENT_WORKSPACE": root, "PGPORT": "5432", "LC_ALL": "C",
 	}})
 	(&Owner{descriptor: lifetime}).ConfigureCommand(cmd)
 	procgroup.Configure(t.Context(), cmd)
