@@ -167,6 +167,7 @@ type Running struct {
 	Compute                     *compute.Usage
 	TokenUSD                    float64
 	progress                    *workerProgress
+	mergeControl                bool
 	Policy                      policy.Descriptor
 	ClaimPolicy                 policy.Descriptor
 	Issue                       connector.Issue
