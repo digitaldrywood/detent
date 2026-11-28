@@ -75,8 +75,6 @@ func (s *Service) checkoutBilling(ctx context.Context, authorize billingAuthoriz
 			return result, err
 		}
 	}
-	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
-	defer cancel()
 	binding, err := s.ensureHostedCustomer(ctx, credential.Hosted.Subject)
 	if errors.Is(err, billing.ErrCustomerConflict) {
 		return billingDestination{}, billingFailure(http.StatusConflict, "Billing needs operator repair before a purchase")
@@ -99,7 +97,9 @@ func (s *Service) checkoutBilling(ctx context.Context, authorize billingAuthoriz
 		return billingDestination{}, billingFailure(http.StatusConflict, "A different checkout is pending")
 	}
 	if checkout.Session.URL == "" {
-		session, err := cfg.Provider.Checkout(ctx, billing.CheckoutRequest{Binding: binding, PriceID: checkout.PriceID, IdempotencyKey: checkout.Key, ExpiresAt: checkout.ExpiresAt, ReturnURL: s.hostedBillingReturn(true)})
+		providerCtx, cancel := context.WithTimeout(ctx, billing.ProviderCallTimeout)
+		session, err := cfg.Provider.Checkout(providerCtx, billing.CheckoutRequest{Binding: binding, PriceID: checkout.PriceID, IdempotencyKey: checkout.Key, ExpiresAt: checkout.ExpiresAt, ReturnURL: s.hostedBillingReturn(true)})
+		cancel()
 		if err != nil {
 			var stripeErr *billing.StripeError
 			if errors.As(err, &stripeErr) && stripeErr.StatusCode >= 400 && stripeErr.StatusCode < 500 && stripeErr.Method == http.MethodPost && stripeErr.Path == "checkout/sessions" {
@@ -135,8 +135,6 @@ func (s *Service) portalBilling(ctx context.Context, authorize billingAuthorizat
 	if err != nil {
 		return billingDestination{}, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
-	defer cancel()
 	binding, err := hubapi.FeatureResult(s.database.plansService().BillingBinding(ctx, cfg))
 	if errors.Is(err, hostedplans.ErrBillingUnbound) {
 		return billingDestination{}, billingFailure(http.StatusConflict, "There is no subscription to manage")
@@ -165,7 +163,9 @@ func (s *Service) portalBilling(ctx context.Context, authorize billingAuthorizat
 	if err := s.recordBillingAction(ctx, credential.Hosted.Subject, "portal_requested"); err != nil {
 		return billingDestination{}, err
 	}
-	session, err := cfg.Provider.Portal(ctx, binding, cfg.PortalConfigurationID, s.hostedBillingReturn(true))
+	providerCtx, cancel := context.WithTimeout(ctx, billing.ProviderCallTimeout)
+	session, err := cfg.Provider.Portal(providerCtx, binding, cfg.PortalConfigurationID, s.hostedBillingReturn(true))
+	cancel()
 	if err != nil {
 		return billingDestination{}, errors.Join(billingFailure(http.StatusServiceUnavailable, "Billing portal is temporarily unavailable"), fmt.Errorf("create billing portal: %w", err))
 	}
