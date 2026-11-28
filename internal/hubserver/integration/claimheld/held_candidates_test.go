@@ -185,3 +185,60 @@ func TestHeldItemReactivatedBySupersedingAttempt(t *testing.T) {
 		}
 	}
 }
+
+func TestContinueVerdictRemainsClaimableAfterDispatchRequest(t *testing.T) {
+	t.Parallel()
+	f := newHeldFixture(t)
+	db := f.Hub.Admin
+	completeAttempt := func(issue tracker.NativeIssue, outcome, nextStep, disposition string) {
+		t.Helper()
+		resp := f.claimAs(t, f.runner, issue.WorkItemID, "run-"+string(issue.WorkItemID), "in progress")
+		hubfixture.RequireStatus(t, resp, http.StatusOK)
+		var lease tracker.NativeLease
+		hubfixture.Decode(t, resp, &lease)
+		path := f.Base + "/work-items/" + string(issue.WorkItemID) + "/events"
+		event := hubfixture.StartedEvent(lease)
+		event.IdempotencyKey = "start-" + string(issue.WorkItemID)
+		hubfixture.RequireStatus(t, f.Hub.Request(t, http.MethodPost, path, f.runner.Redemption.Credential, event), http.StatusOK)
+		event.Type, event.IdempotencyKey, event.Data.Sequence, event.Data.Outcome = "run.finished", "finish-"+string(issue.WorkItemID), 2, "succeeded"
+		event.Data.Disposition = &tracker.NativeDisposition{Status: "complete"}
+		hubfixture.RequireStatus(t, f.Hub.Request(t, http.MethodPost, path, f.runner.Redemption.Credential, event), http.StatusOK)
+		hubfixture.RequireStatus(t, f.Hub.Request(t, http.MethodPost, f.Base+"/leases/"+string(lease.ID)+"/release", f.runner.Redemption.Credential, tracker.NativeLeaseMutation{FencingToken: lease.FencingToken, Reason: "completed"}), http.StatusNoContent)
+		if _, err := db.ExecContext(t.Context(), `UPDATE issues SET dispatch_requested_at = now() WHERE organization_id = $1 AND project_id = $2 AND native_id = $3`, f.Organization(), f.Project.ID, issue.WorkItemID); err != nil {
+			t.Fatalf("set dispatch_requested_at: %v", err)
+		}
+		if _, err := db.ExecContext(t.Context(), `UPDATE native_attempts SET verdict_outcome = NULLIF($1,''), verdict_next_step = NULLIF($2,''), verdict_disposition = NULLIF($3,'') WHERE organization_id = $4 AND lease_id = $5`, outcome, nextStep, disposition, f.Organization(), lease.ID); err != nil {
+			t.Fatalf("set verdict fields: %v", err)
+		}
+	}
+
+	landedReroute := f.createIn(t, "Reroute landed disposition item", 0, "In Progress")
+	completeAttempt(landedReroute, "reroute", "", "landed")
+	continueItem := f.createIn(t, "Continue verdict item", 1, "In Progress")
+	completeAttempt(continueItem, "continue", "implement", "")
+	progressingItem := f.createIn(t, "Progressing next step item", 2, "In Progress")
+	completeAttempt(progressingItem, "progressing", "implement", "")
+
+	f.capacity(t)
+	resp := f.claimAs(t, f.runner, "", "scan-continue", "in progress")
+	hubfixture.RequireStatus(t, resp, http.StatusOK)
+	var first tracker.NativeLease
+	hubfixture.Decode(t, resp, &first)
+	if first.WorkItemID != continueItem.WorkItemID {
+		t.Fatalf("first scan claimed %s, want continue item %s", first.WorkItemID, continueItem.WorkItemID)
+	}
+
+	resp = f.claimAs(t, f.runner, "", "scan-progressing", "in progress")
+	hubfixture.RequireStatus(t, resp, http.StatusOK)
+	var second tracker.NativeLease
+	hubfixture.Decode(t, resp, &second)
+	if second.WorkItemID != progressingItem.WorkItemID {
+		t.Fatalf("second scan claimed %s, want progressing item %s", second.WorkItemID, progressingItem.WorkItemID)
+	}
+
+	resp = f.claimAs(t, f.runner, "", "scan-landed-excluded", "in progress")
+	hubfixture.RequireCode(t, resp, http.StatusConflict, "no_claimable_work")
+
+	resp = f.claimAs(t, f.runner, landedReroute.WorkItemID, "explicit-landed-excluded", "in progress")
+	hubfixture.RequireCode(t, resp, http.StatusConflict, "no_claimable_work")
+}

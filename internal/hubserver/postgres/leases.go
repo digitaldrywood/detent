@@ -132,7 +132,7 @@ func (s *session) Attempt(ctx context.Context, id string) (leasestore.Attempt, e
 func attemptFromPG(row pgquery.NativeAttempt) leasestore.Attempt {
 	result := leasestore.Attempt{
 		WorkerOutstanding: row.WorkerPid.Valid && row.WorkerRetiredAt == nil,
-		ClaimDisposition:  row.ClaimDisposition, LocalAttemptIDRecorded: row.LocalAttemptIDRecorded,
+		ClaimDisposition:  row.ClaimDisposition, VerdictNextStep: row.VerdictNextStep, VerdictDisposition: row.VerdictDisposition, LocalAttemptIDRecorded: row.LocalAttemptIDRecorded,
 		OrganizationID: row.OrganizationID, ID: row.ID, IssueID: row.IssueID, LeaseID: row.LeaseID,
 		FencingToken: row.FencingToken, RunID: row.RunID, Sequence: row.Sequence, Status: row.Status,
 		WorkItemRevision: row.WorkItemRevision, DispatchGeneration: row.DispatchGeneration,

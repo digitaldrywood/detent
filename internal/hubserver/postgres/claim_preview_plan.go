@@ -185,6 +185,8 @@ func (s *session) ClaimPreviewPlanRows(ctx context.Context, project tracker.Proj
 			CleanupAcknowledgedAt:  record.AttemptCleanupAcknowledgedAt,
 			RuntimeHeartbeatAt:     record.AttemptRuntimeHeartbeatAt,
 			RuntimeSummarySequence: record.AttemptRuntimeSummarySequence,
+			VerdictNextStep:        record.AttemptVerdictNextStep,
+			VerdictDisposition:     record.AttemptVerdictDisposition,
 		}
 		event := pgquery.CollaborationEvent{
 			HistoryHidden:        record.EventHistoryHidden,

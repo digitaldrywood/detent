@@ -7,6 +7,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/changerequest"
 	"github.com/digitaldrywood/detent/internal/gate"
+	"github.com/digitaldrywood/detent/internal/hubserver/claimapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
@@ -23,7 +24,7 @@ func (s *Service) nativeClaimAnsweredExclusion(ctx context.Context, scope hubsco
 	case "human_action", "permission_wait", "recorded_acceptance":
 		return &tracker.NativeAnsweredExclusion{Kind: kind, AttemptID: plan.LatestAttempt.ID}, nil
 	case "":
-		if plan.Project.Core.Profile != "native" {
+		if plan.Project.Core.Profile != "native" || claimapi.VerdictContinues(plan.LatestAttempt.VerdictNextStep, plan.LatestAttempt.VerdictDisposition) {
 			return nil, nil
 		}
 		awaiting, err := s.nativePublishedReviewAwaiting(ctx, scope, plan.Candidate.WorkItemID, plan.LatestAttempt.ID, now)
