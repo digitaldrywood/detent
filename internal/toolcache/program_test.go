@@ -131,6 +131,15 @@ func TestCacheProgramPinsUntilConsumerRelease(t *testing.T) {
 }
 
 func TestCacheProgramProtocol(t *testing.T) {
+	t.Run("missing consumer owner", func(t *testing.T) {
+		var result bytes.Buffer
+		if err := RunProgram(t.TempDir(), "", strings.NewReader(""), &result); err == nil {
+			t.Fatal("cache program started without owned scratch")
+		}
+		if result.Len() != 0 {
+			t.Fatal("cache program advertised capabilities without owned scratch")
+		}
+	})
 	for _, closeCommand := range []bool{false, true} {
 		t.Run(fmt.Sprintf("close=%t", closeCommand), func(t *testing.T) {
 			root, scratch := t.TempDir(), t.TempDir()
@@ -190,6 +199,7 @@ func TestCacheProgramGoBuild(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	var managedExport string
 	for build, native := range []bool{false, false, true, true, false} {
 		cmd := exec.CommandContext(t.Context(), "go", "build", "-x", "-o", filepath.Join(module, "output.a"), ".")
 		cmd.Dir = module
@@ -252,7 +262,27 @@ func TestCacheProgramGoBuild(t *testing.T) {
 			if err != nil || filepath.Dir(filepath.Dir(resolved)) != owner {
 				t.Fatalf("Go list export is outside consumer-owned scratch: %q, %v", path, err)
 			}
+			managedExport = path
 		}
+	}
+	consumer := t.TempDir()
+	importConfig := filepath.Join(consumer, "importcfg")
+	if err := os.WriteFile(importConfig, []byte("packagefile example.test/cache="+managedExport+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(consumer, "use.go"), []byte("package use\nimport fixture \"example.test/cache\"\nconst Value = fixture.Value\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	compile := exec.CommandContext(t.Context(), "go", "tool", "compile", "-importcfg", importConfig, "use.go")
+	compile.Dir = consumer
+	procgroup.SetEnvironment(compile, procgroup.Environment{Variables: map[string]string{
+		"GOENV": "off", "GOWORK": "off", "GOFLAGS": "", "GOTOOLCHAIN": "local", "GOCACHE": root, "GOCACHEPROG": "",
+	}})
+	procgroup.SetTempDir(compile, scratch)
+	procgroup.Configure(t.Context(), compile)
+	result, err := compile.CombinedOutput()
+	if err := errors.Join(err, procgroup.Cleanup(procgroup.GroupID(compile))); err != nil {
+		t.Fatalf("downstream compiler could not read export after Go list exited: %v\n%s", err, result)
 	}
 }
 

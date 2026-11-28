@@ -53,15 +53,54 @@ func (a AttemptWorkspace) permitsCheckout(key string) bool {
 }
 
 func (a AttemptWorkspace) PrepareScratch(root string) (string, error) {
-	key := a.Key()
-	if key == "" {
-		return "", errors.New("worker scratch requires an organization, project and attempt")
+	parent, err := a.executionScratch(root)
+	if err != nil {
+		return "", err
 	}
-	parent := filepath.Join(root, key+"-execution")
 	if err := ensurePrivateDirectories(root, parent); err != nil {
 		return "", err
 	}
 	return os.MkdirTemp(parent, "worker-")
+}
+
+func (a AttemptWorkspace) RetireReleasedScratch(ctx context.Context, root string) (bool, error) {
+	root, err := canonicalExistingPath(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	path, err := a.executionScratch(root)
+	if err != nil {
+		return false, err
+	}
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !info.IsDir() {
+		return false, errors.New("released execution scratch must be a directory")
+	}
+	pids, err := scanOwnedWorkspaceProcessIDs(ctx, path, workspaceProcessIDs)
+	if err != nil || len(pids) != 0 {
+		return false, err
+	}
+	if err := removeWorkspacePath(root, path); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (a AttemptWorkspace) executionScratch(root string) (string, error) {
+	key := a.Key()
+	if key == "" {
+		return "", errors.New("worker scratch requires an organization, project and attempt")
+	}
+	return filepath.Join(root, key+"-execution"), nil
 }
 
 type attemptWorkspaceContextKey struct{}

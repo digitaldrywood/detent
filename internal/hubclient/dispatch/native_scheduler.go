@@ -287,7 +287,6 @@ func (s *Scheduler) heartbeatNativeMachine(ctx context.Context, source *NativeCo
 	if reportErr != nil {
 		return reportErr
 	}
-	s.reconcileReleasedExecutions(ctx, source)
 	machine.HostMetrics = nil
 	s.mu.Lock()
 	s.nativeHeartbeats[project] = s.now()
@@ -300,6 +299,7 @@ func (s *Scheduler) heartbeatNativeMachine(ctx context.Context, source *NativeCo
 	s.mu.Unlock()
 	heartbeat.Unlock()
 	locked = false
+	s.reconcileReleasedExecutions(ctx, source)
 
 	if projectConfig != nil {
 		if request := s.client.ProjectConfigurationRequest(); request != nil && request.ProjectID == string(project) && request.RequestID != projectConfig.RequestID {
@@ -690,6 +690,16 @@ func (s *Scheduler) reconcileReleasedExecution(ctx context.Context, source *Nati
 			return fmt.Errorf("observe Hub provider processes: %w", err)
 		}
 		if !stopped {
+			return nil
+		}
+	}
+	if s.retireReleasedScratch != nil {
+		owner := workspace.AttemptWorkspace{Organization: string(identity.OrganizationID), Project: string(reference.ProjectID), Attempt: attempt.AttemptID}
+		retired, err := s.retireReleasedScratch(ctx, owner)
+		if err != nil {
+			return fmt.Errorf("retire released attempt scratch: %w", err)
+		}
+		if !retired {
 			return nil
 		}
 	}

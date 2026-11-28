@@ -98,7 +98,7 @@ func RunProgram(root string, scratch string, input io.Reader, output io.Writer) 
 }
 
 func newCacheProgram(root string, scratch string) (*cacheProgram, error) {
-	if !filepath.IsAbs(root) || scratch != "" && !filepath.IsAbs(scratch) {
+	if !filepath.IsAbs(root) || !filepath.IsAbs(scratch) {
 		return nil, errors.New("cache program requires absolute cache and scratch paths")
 	}
 	cache, err := os.OpenRoot(root)
@@ -113,13 +113,6 @@ func newCacheProgram(root string, scratch string) (*cacheProgram, error) {
 }
 
 func openConsumerPins(scratch string) (pins *os.Root, err error) {
-	if scratch == "" {
-		pins, err := os.MkdirTemp(os.TempDir(), "go-cache-pins-")
-		if err != nil {
-			return nil, err
-		}
-		return os.OpenRoot(pins)
-	}
 	dir, err := os.OpenRoot(scratch)
 	if err != nil {
 		return nil, err
