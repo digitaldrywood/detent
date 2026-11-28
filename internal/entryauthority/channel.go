@@ -36,9 +36,12 @@ type Origin struct {
 type Resolver func(context.Context, Origin) (cloudassert.Claims, error)
 
 type Request struct {
+	ReadControl
 	Origin   Origin
 	Deadline time.Time
 }
+
+func (r Request) readDeadline() time.Time { return r.Deadline }
 
 type Handshake struct {
 	Binding Binding
@@ -86,7 +89,7 @@ type authorityServer struct {
 	icons               attachment.IconStore
 	binding             Binding
 	budget              time.Duration
-	resolve             func(Request) (cloudassert.Claims, error)
+	resolve             Resolver
 	contents            attachment.ArchiveContentStore
 	storeDetail         func(DetailRequest) (attachment.ArchiveReference, error)
 	readCanonicalDetail func(context.Context, DetailRequest) ([]byte, error)
@@ -106,10 +109,18 @@ func (s *authorityServer) Handshake(binding Binding, result *Handshake) error {
 }
 
 func (s *authorityServer) Resolve(request Request, result *cloudassert.Claims) error {
-	if request.Origin.Issuer != s.binding.Issuer || request.Origin.Generation != s.binding.Generation || request.Deadline.IsZero() {
+	ctx, cancel := request.start()
+	defer cancel()
+	if s.resolve == nil || request.Origin.Issuer != s.binding.Issuer || request.Origin.Generation != s.binding.Generation || request.Deadline.IsZero() {
 		return cloudassert.ErrInvalid
 	}
-	claims, err := s.resolve(request)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	claims, err := s.resolve(ctx, request.Origin)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err != nil {
 		for _, kind := range []error{cloudassert.ErrInvalid, context.DeadlineExceeded, context.Canceled} {
 			if errors.Is(err, kind) {
@@ -154,14 +165,7 @@ func Start(ctx context.Context, binding Binding, budget, requestBudget time.Dura
 }
 
 func newAuthorityServer(ctx context.Context, binding Binding, budget time.Duration, resolve Resolver, archives []Archives) *authorityServer {
-	current := func(request Request) (cloudassert.Claims, error) {
-		lookup, stop := context.WithTimeout(ctx, budget)
-		defer stop()
-		lookup, end := context.WithDeadline(lookup, request.Deadline)
-		defer end()
-		return resolve(lookup, request.Origin)
-	}
-	authority := &authorityServer{binding: binding, budget: budget, resolve: current, contentContext: func(deadline time.Time) (context.Context, context.CancelFunc) {
+	authority := &authorityServer{binding: binding, budget: budget, resolve: resolve, contentContext: func(deadline time.Time) (context.Context, context.CancelFunc) {
 		lookup, cancel := context.WithTimeout(ctx, budget)
 		lookup, end := context.WithDeadline(lookup, deadline)
 		return lookup, func() { end(); cancel() }
@@ -301,10 +305,11 @@ func callAuthorityRPC[T any](ctx context.Context, client *rpc.Client, method str
 }
 
 func (c *Client) Resolve(ctx context.Context, origin Origin) (cloudassert.Claims, error) {
-	ctx, cancel := context.WithTimeout(ctx, c.budget)
+	ctx, cancel := c.readContext(ctx)
 	defer cancel()
 	deadline, _ := ctx.Deadline()
-	return callAuthority[cloudassert.Claims](ctx, c, "Resolve", Request{Origin: origin, Deadline: deadline})
+	id := c.readID.Add(1)
+	return callAuthorityRPC[cloudassert.Claims](ctx, c.client, "Resolve", Request{ReadControl: ReadControl{ReadID: id}, Origin: origin, Deadline: deadline}, id)
 }
 
 func (c *Client) Close() error {
