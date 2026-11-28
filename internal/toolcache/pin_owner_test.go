@@ -33,9 +33,30 @@ func TestInterruptedBuildPinsReleaseWithLastConsumer(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			held := buildPinOwner{Identity: current, caller: os.Getppid()}
+			heldProgram, err := openCacheProgram(root, scratch, held)
+			if err != nil {
+				t.Fatal(err)
+			}
+			heldBody := []byte("retained concurrent export")
+			heldPin, heldCachePath := putBuildPin(t, heldProgram, heldBody)
+			if err := heldProgram.close(); err != nil {
+				t.Fatal(err)
+			}
+			old := time.Now().Add(-4 * time.Hour)
+			if err := os.Chtimes(heldCachePath, old, old); err != nil {
+				t.Fatal(err)
+			}
+			builds := filepath.Join(scratch, buildPinDirectory)
+			const retainedCount = 128
+			for range retainedCount - 1 {
+				if err := os.Mkdir(filepath.Join(builds, held.directory()), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
 			reconnect := func() {
 				t.Helper()
-				program, err := openCacheProgram(root, scratch, buildPinOwner{Identity: current, caller: os.Getppid()})
+				program, err := openCacheProgram(root, scratch, held)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -43,10 +64,11 @@ func TestInterruptedBuildPinsReleaseWithLastConsumer(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			for range 3 {
+			for iteration := range 3 {
 				build, stopBuild, readBuild := startPinReader(t, 0)
 				_, stopReader, read := startPinReader(t, build.GroupID)
-				program, err := openCacheProgram(root, scratch, buildPinOwner{Identity: build, caller: os.Getpid()})
+				owner := buildPinOwner{Identity: build, caller: os.Getpid()}
+				program, err := openCacheProgram(root, scratch, owner)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -54,17 +76,7 @@ func TestInterruptedBuildPinsReleaseWithLastConsumer(t *testing.T) {
 					program.link = func(string, string) error { return syscall.EXDEV }
 				}
 				body := []byte("interrupted build export")
-				output := sha256.Sum256(body)
-				request := cacheRequest{ActionID: output[:], OutputID: output[:], BodySize: int64(len(body))}
-				var encoded bytes.Buffer
-				if err := json.NewEncoder(&encoded).Encode(body); err != nil {
-					t.Fatal(err)
-				}
-				pin, err := program.put(request, bufio.NewReader(&encoded))
-				if err != nil {
-					t.Fatal(err)
-				}
-				cachePath := filepath.Join(root, cacheName(output[:], "d"))
+				pin, cachePath := putBuildPin(t, program, body)
 				cached, err := os.Stat(cachePath)
 				if err != nil {
 					t.Fatal(err)
@@ -80,10 +92,15 @@ func TestInterruptedBuildPinsReleaseWithLastConsumer(t *testing.T) {
 				if err := program.close(); err != nil {
 					t.Fatal(err)
 				}
+				for range retainedCount {
+					if err := os.Mkdir(filepath.Join(builds, owner.directory()), 0o700); err != nil {
+						t.Fatal(err)
+					}
+				}
 				if got := readBuild(pin.DiskPath); got != string(body) {
 					t.Fatalf("build consumer read %q after producer exit", got)
 				}
-				stopBuild(true)
+				stopBuild(iteration != 0)
 				reconnect()
 				if got := read(pin.DiskPath); got != string(body) {
 					t.Fatalf("surviving consumer read %q", got)
@@ -93,6 +110,16 @@ func TestInterruptedBuildPinsReleaseWithLastConsumer(t *testing.T) {
 				if _, err := os.Stat(filepath.Dir(pin.DiskPath)); !errors.Is(err, os.ErrNotExist) {
 					t.Fatalf("interrupted build pins remained after release: %v", err)
 				}
+				entries, err := os.ReadDir(builds)
+				if err != nil || len(entries) != retainedCount {
+					t.Fatalf("reconnect left %d pin directories, want %d live-owned directories: %v", len(entries), retainedCount, err)
+				}
+				for _, entry := range entries {
+					owner, ok := parseBuildPinOwner(entry.Name())
+					if !ok || owner.PID != held.PID || !owner.StartedAt.Equal(held.StartedAt) {
+						t.Fatal("reconnect retained a released build's pin directory")
+					}
+				}
 				policy := Policy{MaxBytes: 1}.WithReclaimBytes(int64(len(body)))
 				report, err := cache.Maintain(t.Context(), policy, time.Now())
 				if err != nil || report.SizeEvictedBytes != int64(len(body)) {
@@ -101,9 +128,29 @@ func TestInterruptedBuildPinsReleaseWithLastConsumer(t *testing.T) {
 				if _, err := os.Stat(cachePath); !errors.Is(err, os.ErrNotExist) {
 					t.Fatalf("released cache output retained: %v", err)
 				}
+				for _, path := range []string{heldPin.DiskPath, heldCachePath} {
+					if data, err := os.ReadFile(path); err != nil || !bytes.Equal(data, heldBody) {
+						t.Fatalf("pressure trim disturbed a live export: %q %v", data, err)
+					}
+				}
 			}
 		})
 	}
+}
+
+func putBuildPin(t *testing.T, program *cacheProgram, body []byte) (cacheResponse, string) {
+	t.Helper()
+	output := sha256.Sum256(body)
+	request := cacheRequest{ActionID: output[:], OutputID: output[:], BodySize: int64(len(body))}
+	var encoded bytes.Buffer
+	if err := json.NewEncoder(&encoded).Encode(body); err != nil {
+		t.Fatal(err)
+	}
+	pin, err := program.put(request, bufio.NewReader(&encoded))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pin, filepath.Join(program.cache.Name(), cacheName(output[:], "d"))
 }
 
 func startPinReader(t *testing.T, group int) (procgroup.Identity, func(bool), func(string) string) {

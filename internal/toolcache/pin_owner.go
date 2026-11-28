@@ -105,6 +105,19 @@ func retireAbandonedBuildPins(scratch *os.Root, current buildPinOwner) (resultEr
 		return err
 	}
 	defer func() { resultErr = errors.Join(resultErr, dir.Close()) }()
+	for {
+		entries, err := dir.ReadDir(128)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return errors.Join(resultErr, err)
+		}
+		resultErr = errors.Join(resultErr, retireBuildPinBatch(scratch, current, entries))
+		if errors.Is(err, io.EOF) {
+			return resultErr
+		}
+	}
+}
+
+func retireBuildPinBatch(scratch *os.Root, current buildPinOwner, entries []os.DirEntry) (resultErr error) {
 	type observedGroup struct {
 		members []procgroup.GroupMember
 		err     error
@@ -113,10 +126,6 @@ func retireAbandonedBuildPins(scratch *os.Root, current buildPinOwner) (resultEr
 	type claim struct {
 		name  string
 		owner buildPinOwner
-	}
-	entries, err := dir.ReadDir(128)
-	if err != nil && !errors.Is(err, io.EOF) {
-		return err
 	}
 	var abandoned []claim
 	for _, entry := range entries {
