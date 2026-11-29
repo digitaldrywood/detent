@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -25,6 +26,63 @@ import (
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
+
+func TestRunnerProjectsWithSymlinkedWorkspaceRoot(t *testing.T) {
+	t.Parallel()
+
+	const projectID = "prj_example"
+	hub := newRegisterHub(t, map[tracker.ProjectID]string{projectID: "Example"})
+	hub.credential.Store("test")
+	hub.repositories[projectID] = "example-org/example-project"
+	client, err := hubclient.New(hubclient.Config{
+		URL:         hub.server.URL + "/organizations/org_example",
+		TokenSource: func() string { return "test" },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspace := filepath.Join(t.TempDir(), "linked-workspace")
+	if err := os.Symlink(root, workspace); err != nil {
+		t.Fatal(err)
+	}
+	cfg := globalconfig.Config{WorkspaceRoot: workspace}
+	cfg.Client.OrganizationID = "org_example"
+	identity := runnerauth.Identity{OrganizationID: "org_example", ProjectIDs: []tracker.ProjectID{projectID}}
+	storedWorkflow := filepath.Join(workspace, projectID, "WORKFLOW.md")
+	for pass, wantWorkdir := range []string{filepath.Join(workspace, projectID), filepath.Join(root, projectID)} {
+		cfg, err = runnerProjectsForIdentity(t.Context(), cfg, client, identity, false, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(cfg.Projects) != 1 || cfg.Projects[0].Workdir != wantWorkdir || cfg.Projects[0].Workflow != storedWorkflow {
+			t.Fatalf("pass %d: projects = %+v, want checkout %q with workflow %q", pass+1, cfg.Projects, wantWorkdir, storedWorkflow)
+		}
+		if pass == 0 {
+			checkout(t, wantWorkdir)
+			const origin = "https://github.com/example-org/example-project.git"
+			runDoctorWorkflowSourceGit(t, wantWorkdir, "remote", "set-url", "origin", origin)
+			runDoctorWorkflowSourceGit(t, wantWorkdir, "config", "url."+filepath.Join(root, projectID)+".insteadOf", origin)
+			runDoctorWorkflowSourceGit(t, wantWorkdir, "config", "protocol.allow", "never")
+			runDoctorWorkflowSourceGit(t, wantWorkdir, "config", "protocol.file.allow", "always")
+			workflow := "---\ntracker:\n  kind: hub_native\ncodex:\n  command: " + strconv.Quote(filepath.Join(root, "absent-codex")) + "\n---\nWork the issue.\n"
+			if err := os.WriteFile(storedWorkflow, []byte(workflow), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			runDoctorWorkflowSourceGit(t, wantWorkdir, "add", "WORKFLOW.md")
+			runDoctorWorkflowSourceGit(t, wantWorkdir, "-c", "user.name=Detent Test", "-c", "user.email=detent@example.com", "-c", "commit.gpgsign=false", "commit", "-m", "project workflow")
+		}
+		_, problems := probeRunnerIsolation(t.Context(), cfg)
+		for _, problem := range problems {
+			if problem.Code == "settings_invalid" {
+				t.Fatalf("pass %d: reported %s: %s", pass+1, problem.Code, problem.ErrorOutput)
+			}
+		}
+	}
+}
 
 func TestRunnerProjectsAssignmentRefresh(t *testing.T) {
 

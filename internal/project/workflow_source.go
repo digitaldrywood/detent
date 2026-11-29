@@ -169,12 +169,13 @@ func newWorkflowGitRefSource(cfg globalconfig.Project) (workflowGitRefSource, er
 		return workflowGitRefSource{}, errors.New("workflow_ref must be a single line")
 	}
 
-	return workflowGitRefSource{
+	source := workflowGitRefSource{
 		sourceRoot: sourceRoot,
 		ref:        ref,
 		path:       workflowPath,
-		readFile:   os.ReadFile,
-	}, nil
+	}
+	source.readFile = source.readLocalFile
+	return source, nil
 }
 
 func plainWorkflowPath(workflowPath string) (string, error) {
@@ -206,27 +207,91 @@ func workflowRefPath(sourceRoot string, workflowPath string) (string, error) {
 		return "", errors.New("workflow path must not be blank")
 	}
 
-	if filepath.IsAbs(workflowPath) {
-		sourceRoot, err := filepath.Abs(sourceRoot)
-		if err != nil {
-			return "", fmt.Errorf("resolve source root: %w", err)
-		}
-		workflowPath, err = filepath.Abs(workflowPath)
-		if err != nil {
-			return "", fmt.Errorf("resolve workflow path: %w", err)
-		}
-		rel, err := filepath.Rel(sourceRoot, workflowPath)
-		if err != nil {
-			return "", fmt.Errorf("relativize workflow path: %w", err)
-		}
-		workflowPath = rel
+	if err := validateWorkflowParentTraversal(sourceRoot); err != nil {
+		return "", fmt.Errorf("resolve source root: %w", err)
 	}
-
+	root, err := filepath.Abs(sourceRoot)
+	if err != nil {
+		return "", fmt.Errorf("resolve source root: %w", err)
+	}
+	if !filepath.IsAbs(workflowPath) {
+		if !filepath.IsLocal(workflowPath) {
+			return "", errUnsafeWorkflowPath
+		}
+		workflowPath = root + string(filepath.Separator) + workflowPath
+	}
+	if err := validateWorkflowParentTraversal(workflowPath); err != nil {
+		return "", err
+	}
 	workflowPath = filepath.Clean(workflowPath)
-	if workflowPath == "." || workflowPath == ".." || strings.HasPrefix(workflowPath, ".."+string(filepath.Separator)) {
+
+	resolvedRoot, err := resolveWorkflowFilesystemPath(root)
+	if err != nil {
+		return "", fmt.Errorf("resolve source root: %w", err)
+	}
+	resolvedWorkflow, err := resolveWorkflowFilesystemPath(workflowPath)
+	if err != nil {
+		return "", fmt.Errorf("resolve workflow path: %w", err)
+	}
+	relative, err := filepath.Rel(resolvedRoot, resolvedWorkflow)
+	if err != nil || relative == "." || !filepath.IsLocal(relative) {
 		return "", errUnsafeWorkflowPath
 	}
-	return filepath.ToSlash(workflowPath), nil
+
+	for _, checkout := range []string{root, resolvedRoot} {
+		if configured, err := filepath.Rel(checkout, workflowPath); err == nil && filepath.IsLocal(configured) {
+			return filepath.ToSlash(configured), nil
+		}
+	}
+
+	for parent := filepath.Dir(workflowPath); parent != filepath.Dir(parent); parent = filepath.Dir(parent) {
+		if resolved, err := filepath.EvalSymlinks(parent); err == nil && resolved == resolvedRoot {
+			if configured, err := filepath.Rel(parent, workflowPath); err == nil {
+				return filepath.ToSlash(configured), nil
+			}
+		}
+	}
+	return filepath.ToSlash(relative), nil
+}
+
+func validateWorkflowParentTraversal(filename string) error {
+	volume := filepath.VolumeName(filename)
+	components := "/" + filepath.ToSlash(filename[len(volume):]) + "/"
+	lastParent := strings.LastIndex(components, "/../")
+	if lastParent < 0 {
+		return nil
+	}
+	parent := filename[:len(volume)+lastParent+len("..")]
+	resolved, err := filepath.EvalSymlinks(parent)
+	if err != nil {
+		return errUnsafeWorkflowPath
+	}
+	cleaned, err := filepath.EvalSymlinks(filepath.Clean(parent))
+	if err != nil || cleaned != resolved {
+		return errUnsafeWorkflowPath
+	}
+	return nil
+}
+
+func resolveWorkflowFilesystemPath(filename string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(filename)
+	if !errors.Is(err, os.ErrNotExist) {
+		return resolved, err
+	}
+	if _, statErr := os.Lstat(filename); statErr == nil {
+		return "", errUnsafeWorkflowPath
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return "", statErr
+	}
+	parent := filepath.Dir(filename)
+	if parent == filename {
+		return "", err
+	}
+	resolvedParent, err := resolveWorkflowFilesystemPath(parent)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(resolvedParent, filepath.Base(filename)), nil
 }
 
 func (s workflowGitRefSource) load(ctx context.Context) (workflowconfig.Workflow, string, error) {
@@ -356,6 +421,35 @@ func (s workflowGitRefSource) localConfigPath() string {
 	return filepath.Join(s.sourceRoot, filepath.FromSlash(workflowconfig.LocalDefinitionPath(s.path)))
 }
 
+func (s workflowGitRefSource) readLocalFile(filename string) ([]byte, error) {
+	checkout, err := filepath.Abs(s.sourceRoot)
+	if err != nil {
+		return nil, fmt.Errorf("locate source root: %w", err)
+	}
+	resolvedRoot, err := filepath.EvalSymlinks(checkout)
+	if err != nil {
+		return nil, fmt.Errorf("resolve source root: %w", err)
+	}
+	absolute, err := filepath.Abs(filename)
+	if err != nil {
+		return nil, fmt.Errorf("locate local overlay: %w", err)
+	}
+	resolvedFile, err := resolveWorkflowFilesystemPath(absolute)
+	if err != nil {
+		return nil, fmt.Errorf("resolve local overlay: %w", err)
+	}
+	relative, err := filepath.Rel(resolvedRoot, resolvedFile)
+	if err != nil || relative == "." || !filepath.IsLocal(relative) {
+		return nil, errUnsafeWorkflowPath
+	}
+	root, err := os.OpenRoot(resolvedRoot)
+	if err != nil {
+		return nil, fmt.Errorf("open source root: %w", err)
+	}
+	raw, readErr := root.ReadFile(relative)
+	return raw, errors.Join(readErr, root.Close())
+}
+
 func (s workflowGitRefSource) revision(ctx context.Context) (string, error) {
 	if s.ref == "origin/HEAD" {
 		remote, err := runWorkflowGit(ctx, s.sourceRoot, "ls-remote", "--exit-code", "origin", "HEAD")
@@ -437,7 +531,8 @@ func (w *gitRefWorkflowWatcher) Watch(ctx context.Context) (<-chan configwatcher
 			err = workflow.Config.Validate()
 		}
 		return workflow, err
-	}, configwatcher.WithFileLogger(w.logger), configwatcher.WithFileWatchPaths(w.source.localConfigPath()))
+	}, configwatcher.WithFileLogger(w.logger), configwatcher.WithFileWatchPaths(w.source.localConfigPath()),
+		configwatcher.WithFileStampReader(w.source.readLocalFile))
 	if err != nil {
 		return nil, fmt.Errorf("create local workflow overlay watcher: %w", err)
 	}
