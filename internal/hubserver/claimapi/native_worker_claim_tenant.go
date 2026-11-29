@@ -1213,6 +1213,13 @@ func (d Deps) ClaimNativeIssueTenantWithPlan(ctx context.Context, scope hubscope
 		var selectionRequired error
 		if !workspaceItem && replay == nil {
 			if len(request.ProviderCandidates) == 0 {
+				checks, err := ReadRunnerLocalChecks(ctx, w, identity.RunnerID, scope.Project)
+				if err != nil {
+					return err
+				}
+				if checks.HasSignedOutBackend() {
+					return ProviderWait("provider_incompatible", "Runner must select a backend before claiming work")
+				}
 				reports, err := w.RunnerProviderReports(ctx, identity.RunnerID)
 				if err != nil {
 					return err
@@ -1221,7 +1228,7 @@ func (d Deps) ClaimNativeIssueTenantWithPlan(ctx context.Context, scope hubscope
 					selectionRequired = ProviderWait("provider_incompatible", "Work item needs local model selection before a provider reservation can be claimed")
 				}
 			} else {
-				reservation, err := SelectTenantProviderReservation(ctx, w, identity, request, item.NativeID, authoritativeNow)
+				reservation, err := SelectTenantProviderReservation(ctx, w, identity, scope.Project, request, item.NativeID, authoritativeNow)
 				if err != nil {
 					return err
 				}
@@ -1413,15 +1420,22 @@ func nativeClaimSelectionSourceRevision(project projectstore.Record, policy poli
 	}{project.Core.WorkflowSourceRevision, policy.PolicyID, policy.PayloadSHA256, query, settingsRevision, contentRevision, "claim_without_native_landing_priority"})
 }
 
-func SelectTenantProviderReservation(ctx context.Context, w tenantstore.Writer, identity runnerstore.Identity, request tracker.NativeClaim, item tracker.NativeWorkItemID, now time.Time) (providercapacity.Reservation, error) {
+func SelectTenantProviderReservation(ctx context.Context, w tenantstore.Writer, identity runnerstore.Identity, project tracker.ProjectID, request tracker.NativeClaim, item tracker.NativeWorkItemID, now time.Time) (providercapacity.Reservation, error) {
 	candidate := nativeClaimProviderCandidate(request, item)
 	if candidate == nil || candidate.Revision <= 0 || candidate.Requirement.Validate() != nil {
 		return providercapacity.Reservation{}, ProviderWait("provider_candidate_changed", "Work item needs a current local provider selection before it can be claimed")
 	}
-	return SelectTenantProviderRequirement(ctx, w, identity.RunnerID, candidate.Requirement, now)
+	return SelectTenantProviderRequirement(ctx, w, identity.RunnerID, project, candidate.Requirement, now)
 }
 
-func SelectTenantProviderRequirement(ctx context.Context, w tenantstore.Writer, runnerID string, requirement providercapacity.Requirement, now time.Time) (providercapacity.Reservation, error) {
+func SelectTenantProviderRequirement(ctx context.Context, w tenantstore.Writer, runnerID string, project tracker.ProjectID, requirement providercapacity.Requirement, now time.Time) (providercapacity.Reservation, error) {
+	checks, err := ReadRunnerLocalChecks(ctx, w, runnerID, project)
+	if err != nil {
+		return providercapacity.Reservation{}, err
+	}
+	if checks.BackendSignedOut(requirement.Backend) {
+		return providercapacity.Reservation{}, ProviderWait("provider_incompatible", "Runner reported that the selected backend is not signed in")
+	}
 	reports, err := w.RunnerProviderReports(ctx, runnerID)
 	if err != nil {
 		return providercapacity.Reservation{}, err
@@ -1451,6 +1465,14 @@ func SelectTenantProviderRequirement(ctx context.Context, w tenantstore.Writer, 
 		return providercapacity.Reservation{}, ProviderWait("provider_capacity", "Shared provider concurrency is fully reserved")
 	}
 	return providercapacity.Reservation{Requirement: requirement, Report: *selected, Reason: "Current provider account capacity is available"}, nil
+}
+
+func ReadRunnerLocalChecks(ctx context.Context, r tenantstore.Reader, runnerID string, project tracker.ProjectID) (runnerauth.LocalChecks, error) {
+	checks, err := r.RunnerLocalChecks(ctx, runnerID, project)
+	if errors.Is(err, corestore.ErrNotFound) {
+		return runnerauth.LocalChecks{}, nil
+	}
+	return checks, err
 }
 
 func nativeClaimProviderCandidate(request tracker.NativeClaim, item tracker.NativeWorkItemID) *tracker.NativeCapacityCandidate {

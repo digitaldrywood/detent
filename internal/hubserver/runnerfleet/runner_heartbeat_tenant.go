@@ -355,7 +355,8 @@ func (d HeartbeatDeps) HeartbeatNativeMachineTenant(c echo.Context, request Nati
 		if err != nil {
 			return err
 		}
-		mergedProblems := MergeProblems(problems, request.Problems, request.ProtocolMajor, request.SettingsRejected, receivedAt)
+		signInProblems := providerSignInProblems(problems, projectID, request.LocalChecks, runnerauth.MaxReportedProblems-len(request.Problems))
+		mergedProblems := mergeHeartbeatProblems(problems, request.Problems, signInProblems, request.ProtocolMajor, request.SettingsRejected, receivedAt)
 		if !slices.Equal(problems, mergedProblems) {
 			if err := w.ReplaceRunnerProblems(ctx, identity.RunnerID, mergedProblems); err != nil {
 				return err
@@ -372,6 +373,7 @@ func (d HeartbeatDeps) HeartbeatNativeMachineTenant(c echo.Context, request Nati
 			return record.CapacityConfig != nil && !receivedAt.Before(record.CapacityConfig.ObservedAt) && receivedAt.Before(record.CapacityConfig.ObservedAt.Add(runnerauth.HeartbeatTimeout))
 		}
 		dispatchChanged = previous.ReportedCapacity != identity.ReportedCapacity || heartbeatFresh(previous) != heartbeatFresh(identity) || capacityFresh(previous) != capacityFresh(identity) || (previous.CapacityConfig == nil) != (identity.CapacityConfig == nil)
+		dispatchChanged = dispatchChanged || !sameProviderSignInFailures(problems, signInProblems)
 		if previous.CapacityConfig != nil && identity.CapacityConfig != nil {
 			dispatchChanged = dispatchChanged || previous.CapacityConfig.LocalLimit != identity.CapacityConfig.LocalLimit || previous.CapacityConfig.ClientLimit != identity.CapacityConfig.ClientLimit || previous.CapacityConfig.RuntimeLimit != identity.CapacityConfig.RuntimeLimit
 		}

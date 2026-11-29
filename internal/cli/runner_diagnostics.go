@@ -17,9 +17,9 @@ import (
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/hubclient"
 	"github.com/digitaldrywood/detent/internal/policy"
+	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/project"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
-	commandshell "github.com/digitaldrywood/detent/internal/shell"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
@@ -89,27 +89,34 @@ func collectRunnerLocalChecks(ctx context.Context, cfg globalconfig.Config, name
 	checks.Provider = "running"
 	publish()
 	checks.Provider = "passed"
-	routes := workflow.Config.AgentRouteConfigs()
 	for _, backend := range workflow.Config.AgentBackendConfigs() {
-		if backend.Disabled || !slices.ContainsFunc(routes, func(route workflowconfig.AgentRoute) bool { return route.Backend == backend.ID }) {
+		if backend.Disabled {
 			continue
 		}
 		if !slices.Contains(checks.ProviderKinds, backend.Kind) {
 			checks.ProviderKinds = append(checks.ProviderKinds, backend.Kind)
 		}
-		if backend.Kind == workflowconfig.AgentBackendPiAgent || backend.Kind == workflowconfig.AgentBackendOpenCode {
-			// These protocols have no authentication-status contract. Keep this unknown
-			// instead of reporting credentials as failed or authenticated.
+		result := runnerauth.BackendSignIn{ID: backend.ID, Kind: backend.Kind, Status: runnerauth.BackendSignInUnknown}
+		switch backend.Kind {
+		case workflowconfig.AgentBackendCodex, workflowconfig.AgentBackendClaudeCode, workflowconfig.AgentBackendAntigravity:
+			probeCtx, cancel := context.WithTimeout(ctx, doctorCheckTimeout)
+			signedIn := auth(probeCtx, backend)
+			switch {
+			case signedIn:
+				result.Status = runnerauth.BackendSignedIn
+			case probeCtx.Err() == nil:
+				result.Status = runnerauth.BackendSignInFailed
+			}
+			cancel()
+		}
+		checks.BackendSignIn = append(checks.BackendSignIn, result)
+		switch result.Status {
+		case runnerauth.BackendSignInFailed:
+			checks.Provider = "failed"
+		case runnerauth.BackendSignInUnknown:
 			if checks.Provider == "passed" {
 				checks.Provider = "pending"
 			}
-			continue
-		}
-		probeCtx, cancel := context.WithTimeout(ctx, doctorCheckTimeout)
-		signedIn := auth(probeCtx, backend)
-		cancel()
-		if !signedIn {
-			checks.Provider = "failed"
 		}
 	}
 	if len(checks.ProviderKinds) == 0 {
@@ -127,16 +134,18 @@ func probeRunnerProviderAuth(ctx context.Context, backend workflowconfig.AgentBa
 	case workflowconfig.AgentBackendClaudeCode:
 		// Run auth status under the configured command's shell and environment.
 		// The response may contain account information; only loggedIn leaves here.
-		cmd := commandshell.Command(ctx, backend.Command+" auth status --json", backend.ClaudeCodeOptions().Shell)
+		cmd := backendProbeCommand(ctx, backend.Command, backend.ClaudeCodeOptions().Shell, []string{"auth", "status", "--json"})
 		cmd.Env = os.Environ()
-		output, err := cmd.Output()
-		if err != nil {
+		var output boundedProbeOutput
+		cmd.Stdout = &output
+		runErr, cleanupErr := procgroup.RunOwned(ctx, cmd)
+		if runErr != nil || cleanupErr != nil {
 			return false
 		}
 		var status struct {
 			LoggedIn bool `json:"loggedIn"`
 		}
-		return json.Unmarshal(output, &status) == nil && status.LoggedIn
+		return json.Unmarshal(output.data, &status) == nil && status.LoggedIn
 	case workflowconfig.AgentBackendAntigravity:
 		return backend.AntigravityOptions().Home != "" && probeBackendSignIn(ctx, backend) == nil
 	default:

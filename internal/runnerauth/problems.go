@@ -24,6 +24,13 @@ type Problem struct {
 	FirstSeen          time.Time `json:"first_seen"`
 }
 
+const ProviderSignInCheck = "provider sign-in"
+const MaxReportedProblems = 100
+
+func (p Problem) IsProviderSignInFailure() bool {
+	return p.Code == "backend_missing" && p.Check == ProviderSignInCheck
+}
+
 func WorkflowLoadProblems(projectID string, err error) []Problem {
 	if err == nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 		return nil
@@ -71,7 +78,7 @@ func NewProblem(code string) Problem {
 }
 
 func ValidateReportedProblems(problems []Problem) error {
-	if len(problems) > 100 {
+	if len(problems) > MaxReportedProblems {
 		return errors.New("too many runner problems")
 	}
 	for i, problem := range problems {

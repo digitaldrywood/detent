@@ -22,6 +22,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/policy"
+	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -35,6 +36,9 @@ func (s *Service) previewProviderCandidates(c echo.Context) error {
 	}
 	if request.LandingCapacity < 0 {
 		return s.nativeAPIError(c, hubapi.NativePublicInvalid("Landing capacity must be non-negative"))
+	}
+	if err := claimapi.ValidateProviderCandidates(request.ProviderCandidates); err != nil {
+		return s.nativeAPIError(c, err)
 	}
 	ctx := c.Request().Context()
 	page, err := s.previewProviderCandidatesTenant(ctx, hubscope.NativeRequestScope(c), request, s.config.Clock().UTC())
@@ -56,6 +60,7 @@ func (s *Service) previewProviderCandidatesTenant(ctx context.Context, scope hub
 	var openBlockers map[tracker.NativeWorkItemID]int
 	var projectPolicy policystore.Revision
 	var identity runnerstore.Identity
+	var checks runnerauth.LocalChecks
 	var capacityFull bool
 	snapshotRepository, ok := s.config.TenantRepository.(tenantstore.SnapshotRepository)
 	if !ok {
@@ -79,6 +84,12 @@ func (s *Service) previewProviderCandidatesTenant(ctx context.Context, scope hub
 		}
 		if !allowed {
 			return tracker.ErrMachineNotFound
+		}
+		if len(request.ProviderCandidates) > 0 && !slices.Contains(request.Capabilities, tracker.NativeWorkspaceCapability) {
+			checks, err = claimapi.ReadRunnerLocalChecks(ctx, r, identity.RunnerID, scope.Project)
+			if err != nil {
+				return err
+			}
 		}
 		if request.CheckCapacity {
 			capacityFull, err = nativeClaimPreviewCapacityFull(ctx, r, identity, scope.Project, now)
@@ -260,6 +271,11 @@ func (s *Service) previewProviderCandidatesTenant(ctx context.Context, scope hub
 			continue
 		}
 		if plan.LandingPending && !plan.ChangeReady {
+			continue
+		}
+		if plan.Replay == nil && slices.ContainsFunc(request.ProviderCandidates, func(candidate tracker.NativeCapacityCandidate) bool {
+			return candidate.WorkItemID == plan.Candidate.WorkItemID && int64(candidate.Revision) == plan.Item.Revision && checks.BackendSignedOut(candidate.Requirement.Backend)
+		}) {
 			continue
 		}
 		if plan.LandingRequired || request.LandingCapacity > 0 {

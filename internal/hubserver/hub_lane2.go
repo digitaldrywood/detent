@@ -28,7 +28,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/policy"
-	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/runnersession"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -635,10 +634,6 @@ func (s *Service) persistNativeClaimCursor(ctx context.Context, scope hubscope.N
 
 func claimCandidateCursor(candidate claimstore.Candidate) claimstore.CandidateCursor {
 	return claimapi.ClaimCandidateCursor(candidate)
-}
-
-func selectTenantProviderReservation(ctx context.Context, w tenantstore.Writer, identity runnerstore.Identity, request tracker.NativeClaim, item tracker.NativeWorkItemID, now time.Time) (providercapacity.Reservation, error) {
-	return claimapi.SelectTenantProviderReservation(ctx, w, identity, request, item, now)
 }
 
 func readTenantProviderReservation(ctx context.Context, r claimstore.Reader, lease tracker.LeaseID) (claimstore.ProviderReservation, bool, error) {

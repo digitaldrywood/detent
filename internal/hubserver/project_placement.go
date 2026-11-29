@@ -238,7 +238,7 @@ func placementRunnerCompatible(r hubrecords.PlacementRunner, project tracker.Pro
 		r.Paused = false
 	}
 	blockingProblem := slices.ContainsFunc(r.Problems, func(p runnerauth.Problem) bool {
-		return p.Code != "settings_invalid" || p.Check != "commit_signing"
+		return !p.IsProviderSignInFailure() && (p.Code != "settings_invalid" || p.Check != "commit_signing")
 	})
 	if r.Paused && !r.Pending || blockingProblem || len(r.Exclusions(project, requirements, false)) != 0 {
 		return false
@@ -260,7 +260,7 @@ func (c *placementCapacity) available(r hubrecords.PlacementRunner, project trac
 	var selected providercapacity.Report
 	providerFree := 0
 	for _, view := range r.ProviderCapacity {
-		if provider.Model != "" && !view.Supports(provider) {
+		if provider.Model != "" && !view.Supports(provider) || placementBackendSignedOut(r, project, view.Backend) {
 			continue
 		}
 		remaining := free
@@ -283,6 +283,12 @@ func (c *placementCapacity) available(r hubrecords.PlacementRunner, project trac
 		c.accounts = append(c.accounts, scopedProviderAccount{runnerID: r.RunnerID, Report: selected})
 	}
 	return free
+}
+
+func placementBackendSignedOut(r hubrecords.PlacementRunner, project tracker.ProjectID, backend string) bool {
+	return slices.ContainsFunc(r.Problems, func(p runnerauth.Problem) bool {
+		return p.IsProviderSignInFailure() && p.ProjectID == string(project) && p.Subject == backend
+	})
 }
 
 func (s *Service) readPlacementSnapshot(ctx context.Context, scope hubscope.NativeScope, now time.Time, overrides []tracker.NativeCapacityCandidate) (hubrecords.PlacementSnapshot, error) {
@@ -373,7 +379,9 @@ func (s *Service) readPlacementSnapshotWithCapacity(ctx context.Context, scope h
 			if !r.Sprite || r.State != "active" || r.Health == "revoked" || r.Health == "expired" || result.Requirements.Match(r.RunnerID, string(r.MachineID), r.Tags) != nil {
 				continue
 			}
-			if slices.ContainsFunc(r.ProviderCapacity, func(view providercapacity.View) bool { return view.Supports(requirement) }) {
+			if slices.ContainsFunc(r.ProviderCapacity, func(view providercapacity.View) bool {
+				return view.Supports(requirement) && !placementBackendSignedOut(r, scope.Project, view.Backend)
+			}) {
 				compatible = true
 			}
 		}
@@ -479,6 +487,9 @@ func (s *Service) readPlacementSnapshotWithCapacity(ctx context.Context, scope h
 			continue
 		}
 		for _, view := range r.ProviderCapacity {
+			if placementBackendSignedOut(r, scope.Project, view.Backend) {
+				continue
+			}
 			supported := len(result.Items) == 0
 			for _, requirement := range result.Items {
 				if view.Supports(requirement) {

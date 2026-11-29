@@ -4388,6 +4388,10 @@ type ProjectOnboardingPage struct {
 	PageStepsItemDetail                                       []string
 	PageSteps                                                 []int64
 	PageReady                                                 []bool
+	PageRunnersItemLocalChecksValueBackendSignInItemID        []string
+	PageRunnersItemLocalChecksValueBackendSignInItemKind      []string
+	PageRunnersItemLocalChecksValueBackendS605ef26c606d9b86   []string
+	PageRunnersItemLocalChecksValueBackendSignIn              []int64
 }
 
 type ProjectOnboardingPageAccess struct {
@@ -5060,27 +5064,30 @@ type RunnerLeaseAssignment struct {
 }
 
 type RunnerLocalCheck struct {
-	OrganizationID       tracker.OrganizationID
-	RunnerID             string
-	ProjectID            tracker.ProjectID
-	CommitName           string
-	CommitEmail          string
-	CommitSigning        string
-	CheckoutMessage      string
-	CheckoutFix          string
-	RunnerSetupDeclared  pgtype.Bool
-	Setup                string
-	Checkout             string
-	ConfigurationMessage string
-	ConfigurationFix     string
-	Configuration        string
-	CheckoutAt           *time.Time
-	ConfigurationAt      *time.Time
-	DoctorAt             *time.Time
-	ProviderAt           *time.Time
-	Doctor               string
-	Provider             string
-	ObservedAt           time.Time
+	OrganizationID        tracker.OrganizationID
+	RunnerID              string
+	ProjectID             tracker.ProjectID
+	CommitName            string
+	CommitEmail           string
+	CommitSigning         string
+	CheckoutMessage       string
+	CheckoutFix           string
+	RunnerSetupDeclared   pgtype.Bool
+	Setup                 string
+	Checkout              string
+	ConfigurationMessage  string
+	ConfigurationFix      string
+	Configuration         string
+	CheckoutAt            *time.Time
+	ConfigurationAt       *time.Time
+	DoctorAt              *time.Time
+	ProviderAt            *time.Time
+	Doctor                string
+	Provider              string
+	ObservedAt            time.Time
+	BackendIds            []string
+	BackendKinds          []string
+	BackendSignInStatuses []string
 }
 
 type RunnerLocalCheckProvider struct {

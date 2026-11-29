@@ -180,7 +180,7 @@ func spriteAllocationRunnerAllowedFacts(ctx context.Context, r tenantstore.Reade
 	if errors.Is(err, corestore.ErrNotFound) {
 		return false, nil
 	}
-	return err == nil && checks.WorkReady(), err
+	return err == nil && checks.DispatchReady(), err
 }
 
 func (s *Service) spriteAllocationRunnerAllowed(ctx context.Context, scope hubscope.NativeScope, runnerID string) (bool, error) {

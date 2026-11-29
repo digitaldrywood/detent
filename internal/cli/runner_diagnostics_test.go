@@ -510,3 +510,85 @@ func TestRunnerStartupIsolatesProjectPolicyFailure(t *testing.T) {
 		})
 	}
 }
+func TestRunnerLocalBackendSignIn(t *testing.T) {
+	for _, test := range []struct {
+		name, routes string
+		effective    workflowconfig.ModelSelection
+	}{
+		{
+			name: "stage and label routes",
+			routes: `  - name: design
+    backend: design
+    selector:
+      labels:
+        include: [agent:claude-design]
+`,
+		},
+		{
+			name: "effective model selection without a local route",
+			effective: workflowconfig.ResolveCloudModelSelection(workflowconfig.ModelSelection{}, workflowconfig.ModelSelection{
+				BackendKinds: &[]string{workflowconfig.AgentBackendClaudeCode},
+			}),
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root := t.TempDir()
+			checkout(t, root)
+			workflow := filepath.Join(root, "WORKFLOW.md")
+			content := `---
+tracker:
+  kind: hub_native
+agents:
+  backends:
+  - id: codex
+    kind: codex
+    command: codex app-server
+  - id: design
+    kind: claude_code
+  - id: pi
+    kind: pi_agent
+  - id: open
+    kind: opencode
+  - id: disabled
+    kind: claude_code
+    disabled: true
+  routes:
+  - name: code
+    role: code
+    backend: codex
+    default: true
+` + test.routes + "---\nWork the issue.\n"
+			if err := os.WriteFile(workflow, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg := globalconfig.Config{Projects: []globalconfig.Project{{ID: "example", Workdir: root, Workflow: workflow}}}
+			cfg.Global.Agents.ModelSelection = test.effective
+			if test.effective.Configured() {
+				_, loaded, _, err := resolveRunnerProjectPolicy(t.Context(), cfg, "example")
+				if err != nil {
+					t.Fatal(err)
+				}
+				selection := loaded.Config.EffectiveModelSelection()
+				if selection.BackendKinds == nil || !slices.Equal(*selection.BackendKinds, []string{workflowconfig.AgentBackendClaudeCode}) {
+					t.Fatalf("effective backend kinds = %v, want Claude Code", selection.BackendKinds)
+				}
+			}
+			var probed []string
+			checks := collectRunnerLocalChecks(t.Context(), cfg, "example", func(context.Context, doctorConfig) doctorReport {
+				return doctorReport{}
+			}, func(_ context.Context, backend workflowconfig.AgentBackend) bool {
+				probed = append(probed, backend.ID)
+				return backend.ID == "codex"
+			})
+			want := []runnerauth.BackendSignIn{
+				{ID: "codex", Kind: "codex", Status: runnerauth.BackendSignedIn},
+				{ID: "design", Kind: "claude_code", Status: runnerauth.BackendSignInFailed},
+				{ID: "pi", Kind: "pi_agent", Status: runnerauth.BackendSignInUnknown},
+				{ID: "open", Kind: "opencode", Status: runnerauth.BackendSignInUnknown},
+			}
+			if checks.Provider != "failed" || !slices.Equal(checks.BackendSignIn, want) || !slices.Equal(probed, []string{"codex", "design"}) {
+				t.Fatalf("checks = %+v, probes = %v", checks, probed)
+			}
+		})
+	}
+}

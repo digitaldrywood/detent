@@ -29,6 +29,9 @@ func TestLocalChecksValidation(t *testing.T) {
 		{"raw doctor output", LocalChecks{Checkout: "passed", Doctor: "secret-token", Provider: "passed"}, false},
 		{"raw provider output", LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "passed", ProviderKinds: []string{"account-secret"}}, false},
 		{"unbounded provider list", LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "passed", ProviderKinds: []string{"codex", "codex", "codex"}}, false},
+		{"unknown Pi and OpenCode", LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "pending", BackendSignIn: []BackendSignIn{{ID: "pi", Kind: "pi_agent", Status: BackendSignInUnknown}, {ID: "open", Kind: "opencode", Status: BackendSignInUnknown}}}, true},
+		{"unsupported Pi failure", LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "failed", BackendSignIn: []BackendSignIn{{ID: "pi", Kind: "pi_agent", Status: BackendSignInFailed}}}, false},
+		{"provider probe output", LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "failed", BackendSignIn: []BackendSignIn{{ID: "codex", Kind: "codex", Status: "raw provider output"}}}, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			if err := tt.checks.Validate(); (err == nil) != tt.valid {

@@ -16,7 +16,7 @@ func (s *session) ProjectRunnerChecks(ctx context.Context, project tracker.Proje
 	if project == "" || limit < 1 || limit > 10000 {
 		return nil, corestore.ErrInvalidPage
 	}
-	rows, err := s.db.Query(ctx, `SELECT runner_id,commit_name,commit_email,commit_signing,checkout_message,checkout_fix,runner_setup_declared,setup,checkout,configuration_message,configuration_fix,configuration,checkout_at,configuration_at,doctor_at,provider_at,doctor,provider,observed_at FROM runner_local_checks WHERE organization_id=$1 AND project_id=$2 ORDER BY runner_id LIMIT $3`, s.organization, project, limit+1)
+	rows, err := s.db.Query(ctx, `SELECT runner_id,commit_name,commit_email,commit_signing,checkout_message,checkout_fix,runner_setup_declared,setup,checkout,configuration_message,configuration_fix,configuration,checkout_at,configuration_at,doctor_at,provider_at,doctor,provider,observed_at,backend_ids,backend_kinds,backend_sign_in_statuses FROM runner_local_checks WHERE organization_id=$1 AND project_id=$2 ORDER BY runner_id LIMIT $3`, s.organization, project, limit+1)
 	if err != nil {
 		return nil, mapError(ctx, err)
 	}
@@ -25,10 +25,14 @@ func (s *session) ProjectRunnerChecks(ctx context.Context, project tracker.Proje
 	for rows.Next() {
 		var id string
 		var checks runnerauth.LocalChecks
+		var signIn backendSignInColumns
 		var setup pgtype.Bool
 		var checkout, configuration, doctor, provider pgtype.Timestamptz
-		if err := rows.Scan(&id, &checks.CommitName, &checks.CommitEmail, &checks.CommitSigning, &checks.CheckoutMessage, &checks.CheckoutFix, &setup, &checks.Setup, &checks.Checkout, &checks.ConfigurationMessage, &checks.ConfigurationFix, &checks.Configuration, &checkout, &configuration, &doctor, &provider, &checks.Doctor, &checks.Provider, &checks.ObservedAt); err != nil {
+		if err := rows.Scan(&id, &checks.CommitName, &checks.CommitEmail, &checks.CommitSigning, &checks.CheckoutMessage, &checks.CheckoutFix, &setup, &checks.Setup, &checks.Checkout, &checks.ConfigurationMessage, &checks.ConfigurationFix, &checks.Configuration, &checkout, &configuration, &doctor, &provider, &checks.Doctor, &checks.Provider, &checks.ObservedAt, &signIn.ids, &signIn.kinds, &signIn.statuses); err != nil {
 			return nil, mapError(ctx, err)
+		}
+		if err := signIn.decode(&checks); err != nil {
+			return nil, err
 		}
 		if setup.Valid {
 			checks.RunnerSetupDeclared = &setup.Bool

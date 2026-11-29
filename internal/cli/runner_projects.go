@@ -370,7 +370,8 @@ func (p *runnerProjects) refresh(ctx context.Context, scheduler *hubclient.Sched
 			if previous.Setup == "passed" {
 				setup = "passed"
 			}
-			p.checks[selected.ID] = runnerauth.LocalChecks{Checkout: "running", Configuration: "pending", Setup: setup, Doctor: "pending", Provider: "pending"}
+			p.checks[selected.ID] = runnerauth.LocalChecks{Checkout: "running", Configuration: "pending", Setup: setup, Doctor: "pending", Provider: "pending",
+				BackendSignIn: previous.BackendSignIn, ProviderAt: previous.ProviderAt}
 			continue
 		}
 		select {
@@ -381,13 +382,22 @@ func (p *runnerProjects) refresh(ctx context.Context, scheduler *hubclient.Sched
 				p.observed = make(map[string]time.Time)
 			}
 			p.observed[selected.ID] = time.Now()
-			p.checks[selected.ID] = run.checks
-			changed = changed || !reflect.DeepEqual(previous, run.checks)
+			checks := run.checks
+			if checks.ProviderAt.IsZero() {
+				checks.BackendSignIn = previous.BackendSignIn
+				checks.ProviderAt = previous.ProviderAt
+			}
+			p.checks[selected.ID] = checks
+			changed = changed || !reflect.DeepEqual(previous, checks)
 			p.recordSetupProblem(selected.ID, run.checks, run.err)
 		default:
 			run.mu.Lock()
 			if run.snapshot.Checkout != "" {
 				snapshot := run.snapshot
+				if snapshot.ProviderAt.IsZero() {
+					snapshot.BackendSignIn = previous.BackendSignIn
+					snapshot.ProviderAt = previous.ProviderAt
+				}
 				if previous.Setup == "passed" && snapshot.Setup == "pending" {
 					snapshot.Setup = "passed"
 				}

@@ -2,6 +2,7 @@ package runnerfleet
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/sessiontimeout"
+	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 const cachedProbeProblemWindow = 2 * time.Minute
@@ -48,12 +50,56 @@ func ApplyProblemView(r *runnerauth.Runner, spriteName string, now time.Time) {
 	}
 }
 
-func MergeProblems(previous, current []runnerauth.Problem, protocol int, rejected bool, now time.Time) []runnerauth.Problem {
+func mergeHeartbeatProblems(previous, current, signIn []runnerauth.Problem, protocol int, rejected bool, now time.Time) []runnerauth.Problem {
 	current = slices.DeleteFunc(slices.Clone(current), func(p runnerauth.Problem) bool {
-		return p.Code == "settings_rejected" || p.Code == "version_unsupported" || p.Code == "policy_mismatch"
+		return p.Code == "settings_rejected" || p.Code == "version_unsupported" || p.Code == "policy_mismatch" || p.IsProviderSignInFailure()
 	})
+	current = append(current, signIn...)
 	current = append(current, hubProblems(protocol, rejected)...)
 	return runnerauth.MergeProblems(previous, current, now)
+}
+
+func providerSignInProblems(previous []runnerauth.Problem, project tracker.ProjectID, checks *runnerauth.LocalChecks, limit int) []runnerauth.Problem {
+	var problems []runnerauth.Problem
+	if checks != nil {
+		for _, result := range checks.BackendSignIn {
+			if result.Status != runnerauth.BackendSignInFailed || len(problems) >= limit {
+				continue
+			}
+			problem := runnerauth.Problem{Code: "backend_missing", ProjectID: string(project), Subject: result.ID,
+				Check: runnerauth.ProviderSignInCheck, Message: "not signed in", FixHint: "Sign in on this runner, then wait for its next heartbeat.",
+				ReportedAt: checks.ProviderAt}
+			switch result.Kind {
+			case "codex":
+				problem.FixCommand = "codex login --device-auth"
+			case "claude_code":
+				problem.FixCommand = "claude auth login"
+			case "antigravity":
+				problem.FixCommand = "agy"
+				problem.FixHint = "Run agy with HOME set to this backend's options.home and sign in."
+			}
+			problems = append(problems, problem)
+		}
+	}
+	for _, problem := range previous {
+		if problem.IsProviderSignInFailure() && (checks == nil || problem.ProjectID != string(project)) && len(problems) < limit {
+			problems = append(problems, problem)
+		}
+	}
+	return problems
+}
+
+func sameProviderSignInFailures(previous, current []runnerauth.Problem) bool {
+	keys := func(problems []runnerauth.Problem) map[[2]string]bool {
+		result := make(map[[2]string]bool)
+		for _, problem := range problems {
+			if problem.IsProviderSignInFailure() {
+				result[[2]string{problem.ProjectID, problem.Subject}] = true
+			}
+		}
+		return result
+	}
+	return maps.Equal(keys(previous), keys(current))
 }
 
 func AppendRuntimeProblems(r *runnerauth.Runner, lease runnerstore.FleetLease) {

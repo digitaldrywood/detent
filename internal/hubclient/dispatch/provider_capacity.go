@@ -26,6 +26,7 @@ func (s *Scheduler) claimPreviewCandidates(ctx context.Context, request orchestr
 	}
 	s.mu.Lock()
 	reports := append([]providercapacity.Report(nil), s.machine.ProviderReports...)
+	checks := s.localChecks[request.ProjectID]
 	s.mu.Unlock()
 	preview := tracker.NativeCapacityPreview{NativeClaim: claim, CheckCapacity: combinedPreview}
 	boundedPreview := combinedPreview
@@ -108,6 +109,10 @@ func (s *Scheduler) claimPreviewCandidates(ctx context.Context, request orchestr
 				requirement, err := resolve(discoveryCtx, candidate, reports)
 				if err != nil {
 					waiting = errors.Join(orchestrator.ErrSchedulingUnavailable, err)
+					continue
+				}
+				if checks.BackendSignedOut(requirement.Backend) {
+					waiting = errors.Join(orchestrator.ErrSchedulingUnavailable, errors.New("selected provider backend is not signed in"))
 					continue
 				}
 				claim.ProviderCandidates = []tracker.NativeCapacityCandidate{{WorkItemID: issue.WorkItemID, Revision: issue.Revision, Requirement: requirement}}

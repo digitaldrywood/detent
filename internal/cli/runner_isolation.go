@@ -62,6 +62,9 @@ func probeRunnerIsolation(ctx context.Context, cfg globalconfig.Config) (isolati
 			continue
 		}
 		for _, backend := range workflow.Config.AgentBackendConfigs() {
+			if backend.Disabled {
+				continue
+			}
 			key := configured.ID + "/" + backend.ID
 			var unavailable error
 			report[key], _ = probeBackendTiers(ctx, backend, isolation.Policy{Tier: tier, WritableRoots: []string{configured.Workdir}, HostServices: services, AllowLocalBinding: workflow.Config.Worker.EffectiveAllowLocalBinding(), ExtraNetworkDomains: workflow.Config.Worker.ExtraNetworkDomains}, sprite, func(ctx context.Context, backend workflowconfig.AgentBackend, policy isolation.Policy) error {
@@ -70,9 +73,6 @@ func probeRunnerIsolation(ctx context.Context, cfg globalconfig.Config) (isolati
 				}
 				err := probeBackendIsolation(ctx, backend, policy)
 				if policy.Tier == isolation.NativeTrusted {
-					if err == nil {
-						err = probeBackendSignIn(ctx, backend)
-					}
 					unavailable = err
 				}
 				if err != nil && (policy.Tier == isolation.NativeTrusted || policy.Tier == tier) {
