@@ -304,6 +304,7 @@ func RunReviewRecovery(t *testing.T, factories Constructors) {
 			}
 			var finalizationFaulted atomic.Bool
 			var finalizationSession atomic.Int64
+			var committedFinalizationRevision atomic.Int64
 			var reconciledPublication atomic.Int32
 			var pendingFinalization atomic.Pointer[tracker.NativeStepReceipt]
 			var pendingAttempt atomic.Pointer[tracker.NativeRunData]
@@ -353,6 +354,18 @@ func RunReviewRecovery(t *testing.T, factories Constructors) {
 							if !test.committedFinalization {
 								return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"code":"unavailable"}`)), Request: request}, nil
 							}
+							receipt, attempt := pendingFinalization.Load(), pendingAttempt.Load()
+							if receipt == nil || receipt.Validator == nil || receipt.Validator.SessionID != mutation.SessionID || attempt == nil {
+								return nil, errors.New("finalization probe has no matching review receipt")
+							}
+							probingFinalization.Store(true)
+							_, probeErr := h.native.ReviewChange(request.Context(), tracker.NativeWorkItemID(issue.ID), receipt.Change.ChangeID, receipt.Validator.VersionID, tracker.ReviewChange{Mutation: tracker.Mutation{IdempotencyKey: attempt.AttemptID + ":early-finalization-review", LeaseID: attempt.LeaseID, FencingToken: attempt.FencingToken}, ExpectedVersionID: receipt.Validator.VersionID, Decision: "approved", Body: "Verified review result", ImplementationReview: receipt.Validator})
+							if refusal, ok := errors.AsType[*api.APIError](probeErr); !ok || refusal.Code != "stale_fencing_token" {
+								t.Errorf("Hub did not reject review of an unfinished session: %v", probeErr)
+							} else {
+								rejectedEarlyPublication.Store(true)
+							}
+							probingFinalization.Store(false)
 							response, err := transport.RoundTrip(request)
 							if err != nil {
 								return response, err
@@ -360,25 +373,14 @@ func RunReviewRecovery(t *testing.T, factories Constructors) {
 							if response.StatusCode != http.StatusOK {
 								return response, nil
 							}
-							if _, err := io.Copy(io.Discard, response.Body); err != nil {
+							var committed runnersession.Snapshot
+							if err := errors.Join(json.NewDecoder(response.Body).Decode(&committed), response.Body.Close()); err != nil {
 								return nil, err
 							}
-							if err := response.Body.Close(); err != nil {
-								return nil, err
+							if committed.ID != mutation.SessionID || committed.Revision != mutation.ExpectedRevision+1 || committed.Finalization == nil || !committed.Finalization.Input.Equal(*mutation.Finalization) || !committed.Finalization.Finished || !committed.Finalization.UsageRecorded || !committed.Finalization.PhaseRecorded {
+								return nil, errors.New("Hub did not commit the session finalization before the acknowledgment was lost")
 							}
-							receipt, attempt := pendingFinalization.Load(), pendingAttempt.Load()
-							if receipt == nil || receipt.Validator == nil || attempt == nil {
-								return nil, errors.New("finalization probe has no verified review receipt")
-							}
-							probingFinalization.Store(true)
-							_, probeErr := h.native.ReviewChange(request.Context(), tracker.NativeWorkItemID(issue.ID), receipt.Change.ChangeID, receipt.Validator.VersionID, tracker.ReviewChange{Mutation: tracker.Mutation{IdempotencyKey: attempt.AttemptID + ":early-finalization-review", LeaseID: attempt.LeaseID, FencingToken: attempt.FencingToken}, ExpectedVersionID: receipt.Validator.VersionID, Decision: "approved", Body: "Verified review result", ImplementationReview: receipt.Validator})
-							probingFinalization.Store(false)
-							if probeErr == nil || !strings.Contains(probeErr.Error(), "session finalization is incomplete") {
-								t.Errorf("Hub did not reject unreconciled publication at its session boundary: %v", probeErr)
-							} else {
-								rejectedEarlyPublication.Store(true)
-							}
-
+							committedFinalizationRevision.Store(committed.Revision)
 							return nil, errors.New("committed session finalization response unavailable")
 						}
 					} else {
@@ -406,6 +408,22 @@ func RunReviewRecovery(t *testing.T, factories Constructors) {
 								}
 							} else if snapshot.Finalization == nil || !snapshot.Finalization.Finished || !snapshot.Finalization.UsageRecorded || !snapshot.Finalization.PhaseRecorded {
 								t.Error("review publication preceded reconciled durable session finalization")
+							}
+							if test.committedFinalization {
+								revision := committedFinalizationRevision.Load()
+								if revision <= 0 || snapshot.Revision < revision || snapshot.Revision-revision >= runnersession.HistoryLimit {
+									return nil, errors.New("committed finalization revision is unavailable for verification")
+								}
+								for next := revision + 1; next <= snapshot.Revision; next++ {
+									var entry runnersession.Mutation
+									path := h.native.Scope() + "/runner-sessions/" + strconv.FormatInt(result.SessionID, 10) + "/history/" + strconv.FormatInt(next, 10)
+									if err := h.native.Transport().Request(request.Context(), http.MethodGet, path, nil, &entry); err != nil {
+										return nil, err
+									}
+									if entry.Finalization != nil {
+										t.Errorf("reconciliation duplicated finalization at session revision %d", next)
+									}
+								}
 							}
 							reconciledPublication.Add(1)
 						}
