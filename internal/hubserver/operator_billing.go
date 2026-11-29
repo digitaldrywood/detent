@@ -35,12 +35,16 @@ func (s *Service) operatorDashboardURL() string {
 	return strings.TrimRight(s.config.Hosted.PublicURL, "/")
 }
 
-func (s *Service) operatorBillingCredential(ctx context.Context, kind string, write bool) (hubapi.APICredential, error) {
+func billingRequirement(kind string, write bool) operatortool.Requirement {
 	scope := apikey.ScopeRead
 	if write {
 		scope = apikey.ScopeWrite
 	}
-	if _, err := operatortool.AuthorizeCurrent(ctx, operatortool.Requirement{Scope: scope, ResourceKind: kind}); err != nil {
+	return operatortool.Requirement{Scope: scope, ResourceKind: kind, OrganizationWide: kind == "billing" || kind == "plan"}
+}
+
+func (s *Service) operatorBillingCredential(ctx context.Context, kind string, write bool) (hubapi.APICredential, error) {
+	if _, err := operatortool.AuthorizeCurrent(ctx, billingRequirement(kind, write)); err != nil {
 		return hubapi.APICredential{}, err
 	}
 	resolve, ok := ctx.Value(operatorCredentialKey{}).(billingAuthorization)

@@ -110,6 +110,10 @@ func AdministrationScope(name string) apikey.Scope {
 
 func AdministrationRequirement(name string) Requirement {
 	requirement := Requirement{Scope: AdministrationScope(name), Action: name}
+	switch name {
+	case MembershipList, InvitationSend, InvitationEdit, InvitationResend, InvitationRevoke, MemberGrant, MemberRole, MemberRemove:
+		requirement.OrganizationWide = true
+	}
 	if strings.HasPrefix(name, "credential_") {
 		requirement.ResourceKind = "credentials"
 	}

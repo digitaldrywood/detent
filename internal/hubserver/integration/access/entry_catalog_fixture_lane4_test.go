@@ -1,15 +1,19 @@
 package access_test
 
 import (
+	"context"
 	"crypto/ed25519"
 	"database/sql"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/cloudassert"
+	"github.com/digitaldrywood/detent/internal/entryauthority"
 	"github.com/digitaldrywood/detent/internal/hubserver"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
@@ -18,8 +22,64 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/integration/hubfixture"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
+
+type entryCatalogKey struct {
+	kind, access string
+}
+
+func (k entryCatalogKey) claims(org string) func(*cloudassert.Claims) {
+	return func(c *cloudassert.Claims) {
+		id := org + "_" + k.kind + "_" + k.access
+		c.Kind, c.ProviderOrganization = cloudassert.KindKey, "provider_"+org
+		c.Subject, c.Role = org+"_owner", "owner"
+		if k.kind == "service" {
+			c.Subject, c.Role = "service:"+id, "admin"
+		}
+		c.Key = &apikey.KeyAuthority{ID: id, CredentialBinding: strings.Repeat("e", 64), Kind: k.kind, Permission: apikey.ScopeAdmin, ProjectContext: apikey.ProjectContext{Access: k.access}}
+		switch k.access {
+		case "read_all":
+			c.Key.Access, c.Key.Permission = "all", apikey.ScopeRead
+		case "read_project":
+			c.Key.Access, c.Key.Permission = "project", apikey.ScopeRead
+			c.Key.Projects = []string{"project"}
+		case "selected", "project":
+			c.Key.Projects = []string{"project"}
+		case "blocked":
+			c.Key.Access, c.Key.BlockedProjects = "all", []string{"other_project"}
+		}
+	}
+}
+
+func entryCatalogKeyResolver(org string) entryauthority.Resolver {
+	return func(_ context.Context, origin entryauthority.Origin) (cloudassert.Claims, error) {
+		for _, kind := range []string{"personal", "service"} {
+			for _, access := range []string{"all", "selected", "project", "blocked", "read_all", "read_project"} {
+				c := cloudassert.Claims{Issuer: origin.Issuer, Generation: origin.Generation, Audience: org, ExpiresAt: time.Now().Add(time.Minute)}
+				entryCatalogKey{kind, access}.claims(org)(&c)
+				if c.Key.ID == origin.KeyID && c.Key.CredentialBinding == origin.CredentialBinding && c.Subject == origin.Subject {
+					return c, nil
+				}
+			}
+		}
+		return cloudassert.Claims{}, cloudassert.ErrInvalid
+	}
+}
+
+func requireEntryCatalogRefusal(t *testing.T, response *httptest.ResponseRecorder) {
+	t.Helper()
+	if response.Code != http.StatusForbidden {
+		t.Errorf("restricted tool returned HTTP %d, want 403", response.Code)
+		return
+	}
+	var data map[string]json.RawMessage
+	hubfixture.Decode(t, response, &data)
+	if len(data) != 2 || len(data["code"]) == 0 || len(data["message"]) == 0 {
+		t.Error("refusal must contain only an error code and message")
+	}
+}
 
 type entryCatalogFixture struct {
 	admin         *sql.DB
@@ -107,4 +167,22 @@ func (f entryCatalogFixture) request(t *testing.T, org, path, body string, mutat
 	response := httptest.NewRecorder()
 	f.handlers[org].ServeHTTP(response, request)
 	return response
+}
+
+func (f entryCatalogFixture) call(t *testing.T, org, name, connection string, args json.RawMessage, claims func(*cloudassert.Claims)) *httptest.ResponseRecorder {
+	t.Helper()
+	body, err := json.Marshal(map[string]any{"name": name, "connection_id": connection, "arguments": args})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f.request(t, org, "/internal/v1/keys/call", string(body), claims)
+}
+
+func (f entryCatalogFixture) catalog(t *testing.T, org string, claims func(*cloudassert.Claims)) []operatortool.Definition {
+	t.Helper()
+	response := f.request(t, org, "/internal/v1/keys/catalog", `{}`, claims)
+	hubfixture.RequireStatus(t, response, http.StatusOK)
+	var definitions []operatortool.Definition
+	hubfixture.Decode(t, response, &definitions)
+	return definitions
 }

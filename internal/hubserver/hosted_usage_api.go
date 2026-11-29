@@ -192,9 +192,12 @@ func (s *Service) readHostedUsage(ctx context.Context, credential hubapi.APICred
 	if err != nil {
 		return usageReport{}, err
 	}
-	limits, err := s.usageLimits(ctx)
-	if err != nil {
-		return usageReport{}, err
+	var limits map[string]usageLimit
+	if !credential.EntryKey.RestrictsProjects() {
+		limits, err = s.usageLimits(ctx)
+		if err != nil {
+			return usageReport{}, err
+		}
 	}
 	capacity, err := s.usageRunnerCapacity(ctx)
 	if err != nil {
