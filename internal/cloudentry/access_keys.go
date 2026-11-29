@@ -390,15 +390,11 @@ func (s *Service) revokeAccountKey(c echo.Context) error {
 	if err != nil {
 		return keyError(c, err)
 	}
-	result, err := s.auth.store.db.ExecContext(c.Request().Context(), "UPDATE platform.access_keys SET revoked_at=COALESCE(revoked_at,$1) WHERE id=$2 AND owner_subject=$3 AND kind='personal'", formatTime(s.config.Now()), c.Param("key"), session.Subject)
+	found, err := s.auth.store.db.postgres.RevokePersonalKey(c.Request().Context(), session.Subject, c.Param("key"))
 	if err != nil {
 		return keyError(c, err)
 	}
-	count, err := result.RowsAffected()
-	if err != nil {
-		return keyError(c, err)
-	}
-	if count != 1 {
+	if !found {
 		return c.NoContent(http.StatusNotFound)
 	}
 	return c.NoContent(http.StatusNoContent)
@@ -474,15 +470,11 @@ func (s *Service) revokeServiceKey(c echo.Context) error {
 	if err != nil {
 		return keyError(c, err)
 	}
-	result, err := s.auth.store.db.ExecContext(c.Request().Context(), "UPDATE platform.access_keys SET revoked_at=COALESCE(revoked_at,$1) WHERE id=$2 AND kind='service' AND service_organization_id=$3", formatTime(s.config.Now()), c.Param("key"), org.ID)
+	found, err := s.auth.store.db.postgres.RevokeServiceKey(c.Request().Context(), tracker.OrganizationID(org.ID), c.Param("key"))
 	if err != nil {
 		return keyError(c, err)
 	}
-	count, err := result.RowsAffected()
-	if err != nil {
-		return keyError(c, err)
-	}
-	if count != 1 {
+	if !found {
 		return c.NoContent(http.StatusNotFound)
 	}
 	return c.NoContent(http.StatusNoContent)
