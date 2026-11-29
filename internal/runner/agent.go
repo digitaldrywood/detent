@@ -1788,6 +1788,10 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	_, hasPhaseExecution := req.Execution.(PhaseReceiptExecution)
+	if (req.phaseReceipts || req.phaseContinuation != nil) && !hasPhaseExecution {
+		return RunResult{}, ErrExecutionAuthorityUnavailable
+	}
 	workflow, agentRuntime, budgetChecker, dispatchEstimator, runWorkspace := r.runtimeSnapshotWithWorkspace()
 	mode := runworkspace.NormalizeRunMode(req.Mode)
 	if mode == RunModeImplement && spoolsArtifactLog(req.Execution) {
@@ -2631,8 +2635,8 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 		if reviewRecovery != nil || turnRecovery != nil {
 			sessionErr = r.finishSession(ctx, sessionID, sessionStarted, req.WorkAttemptID, req.Issue, startedAt, r.now(), result, sessionModel, backendConfig.Kind, 0, AgentTurnResult{}, 0)
 		}
-		var repair *sourceRepair
-		if !errors.As(err, &repair) || sessionErr != nil {
+		repair, needsRepair := errors.AsType[*sourceRepair](err)
+		if !needsRepair || sessionErr != nil {
 			return result, errors.Join(err, sessionErr)
 		}
 		if err := errors.Join(executionCancellation(req), context.Cause(ctx), req.Execution.Validate(ctx)); err != nil {
@@ -3178,8 +3182,8 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 			var err error
 			resume := AgentResume{ThreadID: turnResult.ThreadID, SessionID: turnResult.SessionID}
 			cleanupWorkspace, err = r.prepareExecutionCompletion(afterRunCtx, req, runWorkspace, info, workspaceIssue, resume, result.TurnStarted)
-			var repair *sourceRepair
-			if turnErr == nil && errors.As(err, &repair) && (repair.incomplete == nil || !agentResumeEmpty(resume)) {
+			repair, needsRepair := errors.AsType[*sourceRepair](err)
+			if turnErr == nil && needsRepair && (repair.incomplete == nil || !agentResumeEmpty(resume)) {
 				err = errors.Join(executionCancellation(req), context.Cause(ctx), req.Execution.Validate(ctx))
 				if err == nil && repair.incomplete != nil {
 					err = verifyAgentResume(ctx, backend, processRequest, resume)
