@@ -24,6 +24,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/cloudentry/oauth"
 	"github.com/digitaldrywood/detent/internal/cloudentry/socket"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 var strippedRequestHeaders = []string{
@@ -299,6 +300,7 @@ func (s *Service) proxy(c echo.Context) error {
 		return c.JSON(http.StatusServiceUnavailable, map[string]string{"code": "unavailable", "message": "Service is temporarily unavailable"})
 	}
 	verification := "machine"
+	var streamChanged func() bool
 	if request.Header.Get(echo.HeaderAuthorization) != "" {
 		hash, err := keyBearer(c)
 		if err != nil {
@@ -321,6 +323,11 @@ func (s *Service) proxy(c echo.Context) error {
 			return keyError(c, err)
 		}
 		if err == nil {
+			if project := conversationStreamProject(request, organization.ID); project != "" {
+				var release func()
+				streamChanged, release = s.auth.store.db.postgres.WatchKeyStream(key.ID, tracker.OrganizationID(organization.ID), project)
+				defer release()
+			}
 			claims, err = s.keyClaims(ctx, key, organization, request.Method, request.URL.RequestURI(), body)
 			if err != nil {
 				return keyError(c, err)
@@ -461,7 +468,11 @@ func (s *Service) proxy(c echo.Context) error {
 	if static {
 		c.Response().Header().Del("Cache-Control")
 	}
-	proxy.ServeHTTP(c.Response(), request)
+	var response http.ResponseWriter = c.Response()
+	if streamChanged != nil {
+		response = &keyStreamWriter{ResponseWriter: response, changed: streamChanged}
+	}
+	proxy.ServeHTTP(response, request)
 	return nil
 }
 
