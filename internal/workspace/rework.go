@@ -73,7 +73,25 @@ func reworkWorktreeDirty(ctx context.Context, path string) (bool, error) {
 }
 
 func reworkHasUnstagedChanges(ctx context.Context, path string) (bool, error) {
-	unstaged, err := runGitAt(ctx, path, "diff", "--ignore-submodules=none", "--name-only", "-z")
+	indexPath, err := gitPathFor(ctx, path, "index")
+	if err != nil {
+		return false, err
+	}
+	index, _, err := openRegularGitFile(indexPath)
+	if err != nil {
+		return false, err
+	}
+	defer index.Close()
+	scratch, err := os.CreateTemp("", "detent-rework-index-")
+	if err != nil {
+		return false, err
+	}
+	defer os.Remove(scratch.Name())
+	_, copyErr := io.Copy(scratch, index)
+	if err := errors.Join(copyErr, scratch.Close()); err != nil {
+		return false, err
+	}
+	unstaged, err := runGitAtWithEnv(ctx, path, []string{"GIT_INDEX_FILE=" + scratch.Name()}, "diff", "--ignore-submodules=none", "--name-only", "-z")
 	if err != nil || unstaged != "" {
 		return unstaged != "", err
 	}
@@ -1923,14 +1941,24 @@ func (l *LocalGit) verifyReworkBranch(ctx context.Context, info Info, issue Issu
 }
 
 func reworkConflictPaths(ctx context.Context, path string) ([]string, error) {
-	output, err := runGitAt(ctx, path, "diff", "--name-only", "--diff-filter=U", "-z")
+	output, err := runGitAt(ctx, path, "ls-files", "--unmerged", "-z")
 	if err != nil {
 		return nil, err
 	}
-	if output == "" {
-		return nil, nil
+	var paths []string
+	for entry := range strings.SplitSeq(output, "\x00") {
+		if entry == "" {
+			continue
+		}
+		_, name, ok := strings.Cut(entry, "\t")
+		if !ok || name == "" {
+			return nil, errors.New("read unmerged index: invalid entry")
+		}
+		if len(paths) == 0 || paths[len(paths)-1] != name {
+			paths = append(paths, name)
+		}
 	}
-	return strings.Split(strings.TrimSuffix(output, "\x00"), "\x00"), nil
+	return paths, nil
 }
 
 func reworkRebaseResult(ctx context.Context, path string, rebaseErr error) (MergePrepareResult, error) {

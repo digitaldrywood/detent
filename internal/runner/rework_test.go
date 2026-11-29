@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
 	"io"
 	"log/slog"
 	"os"
@@ -26,9 +25,11 @@ import (
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/runner/internal/gitfixture"
 	"github.com/digitaldrywood/detent/internal/runner/runnertest"
+	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
+	"github.com/digitaldrywood/detent/internal/workspace/checkpoint"
 )
 
 func TestReworkPreparationOutcome(t *testing.T) {
@@ -77,17 +78,18 @@ func TestReworkPreparationOutcome(t *testing.T) {
 
 type resolvingReworkAgent struct {
 	fakeCodexClient
-	preserved     bool
-	unresolved    bool
-	staged        bool
-	signer        string
-	beforeHead    string
-	reviewCalls   int
-	reviewVerdict string
-	beforeStage   func()
-	afterStage    func()
-	correctSource func(context.Context, AgentTurnRequest, int) error
-	t             *testing.T
+	preserved      bool
+	allowConflicts bool
+	unresolved     bool
+	staged         bool
+	signer         string
+	beforeHead     string
+	reviewCalls    int
+	reviewVerdict  string
+	beforeStage    func()
+	afterStage     func()
+	correctSource  func(context.Context, AgentTurnRequest, int) error
+	t              *testing.T
 }
 
 func (a *resolvingReworkAgent) RunTurn(ctx context.Context, req AgentTurnRequest, update AgentUpdateHandler) (AgentTurnResult, error) {
@@ -117,7 +119,7 @@ func (a *resolvingReworkAgent) RunTurn(ctx context.Context, req AgentTurnRequest
 			return AgentTurnResult{}, err
 		}
 		_, targetErr := os.Stat(filepath.Join(req.Workspace, "target-fix.md"))
-		if len(conflicts) != 0 || targetErr != nil {
+		if !a.allowConflicts && (len(conflicts) != 0 || targetErr != nil) {
 			return AgentTurnResult{}, update(AgentUpdate{Type: AgentUpdateMessageDelta, Delta: "\n```detent-status\nschema: 1\nstatus: blocked\nreason_code: stale_base\nblockers: []\nhuman_action: null\n```"})
 		}
 		return AgentTurnResult{ThreadID: "native-rework", TurnID: "1"}, nil
@@ -351,21 +353,59 @@ func newReworkWorkspace(t *testing.T, source, root string) *workspace.LocalGit {
 
 func publishReworkCheckpoint(t *testing.T, backend *workspace.LocalGit, info workspace.Info, issue workspace.Issue) tracker.NativeCheckpoint {
 	t.Helper()
-	head := strings.TrimSpace(runRunnerGit(t, info.Path, "rev-parse", "HEAD"))
-	base := strings.TrimSpace(runRunnerGit(t, info.Path, "merge-base", "HEAD", "origin/main"))
-	runRunnerGit(t, info.Path, "add", "-A")
-	tree := strings.TrimSpace(runRunnerGit(t, info.Path, "write-tree"))
-	runRunnerGit(t, info.Path, "reset", "-q", "HEAD")
-	commit := strings.TrimSpace(runRunnerGit(t, info.Path, "commit-tree", tree, "-p", head, "-m", "legacy checkpoint"))
-	ref := workspace.CheckpointRefName(issue)
-	runRunnerGit(t, info.Path, "push", "origin", commit+":"+ref)
 	state, err := backend.RecoveryState(t.Context(), info, issue)
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkpoint := executionCheckpoint(&state)
-	checkpoint.Storage, checkpoint.Ref, checkpoint.CommitSHA, checkpoint.BaseSHA, checkpoint.TreeSHA = "git_ref", ref, commit, base, tree
-	return checkpoint
+	saved := executionCheckpoint(&state)
+	saved.Storage, saved.Ref = "git_ref", workspace.CheckpointRefName(issue)
+	if state.RebaseInProgress {
+		saved.CommitSHA, saved.BaseSHA, saved.TreeSHA = reworkTransactionFixture(t, info)
+	} else {
+		head := strings.TrimSpace(runRunnerGit(t, info.Path, "rev-parse", "HEAD"))
+		saved.BaseSHA = strings.TrimSpace(runRunnerGit(t, info.Path, "merge-base", "HEAD", "origin/main"))
+		runRunnerGit(t, info.Path, "add", "-A")
+		saved.TreeSHA = strings.TrimSpace(runRunnerGit(t, info.Path, "write-tree"))
+		runRunnerGit(t, info.Path, "reset", "-q", "HEAD")
+		saved.CommitSHA = strings.TrimSpace(runRunnerGit(t, info.Path, "commit-tree", saved.TreeSHA, "-p", head, "-m", "legacy checkpoint"))
+	}
+	runRunnerGit(t, info.Path, "push", "origin", saved.CommitSHA+":"+saved.Ref)
+	return saved
+}
+
+func reworkTransactionFixture(t *testing.T, info workspace.Info) (commit, base, manifest string) {
+	t.Helper()
+	scratch := t.TempDir()
+	tx, err := checkpoint.CaptureTransaction(t.Context(), info.Path, info.Branch, scratch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(tx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(scratch, "transaction.json")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	manifest = strings.TrimSpace(runRunnerGit(t, info.Path, "hash-object", "-w", path))
+	git := checkpoint.RefGit(info.Path, "GIT_INDEX_FILE="+filepath.Join(scratch, "wrapper-index"))
+	run := func(args ...string) string {
+		t.Helper()
+		output, err := git(t.Context(), args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSpace(output)
+	}
+	run("read-tree", "--empty")
+	run("update-index", "--add", "--cacheinfo", "100644,"+manifest+",transaction.json")
+	for i, entry := range tx.Index {
+		run("update-index", "--add", "--cacheinfo", fmt.Sprintf("100644,%s,alternatives/%d", entry.Blob, i))
+	}
+	run("read-tree", "--prefix=worktree/", tx.Worktree)
+	commit = strings.TrimSpace(runRunnerGit(t, info.Path, "commit-tree", run("write-tree"), "-p", tx.Head, "-p", tx.Original, "-m", "legacy paused rebase"))
+	return commit, tx.Onto, manifest
 }
 
 func TestDirtyCheckpointReworkMakesProgress(t *testing.T) {
@@ -674,7 +714,7 @@ func TestNativeReworkFinalizesBeforeImmutableEvidence(t *testing.T) {
 			if test.lateConflict {
 				stageFile(info.Path, "repair.md", "preserved staged progress\n")
 			}
-			agent := &resolvingReworkAgent{preserved: test.resolvedPause, unresolved: test.unresolved, staged: test.staged, signer: signer, t: t}
+			agent := &resolvingReworkAgent{preserved: test.resolvedPause, allowConflicts: test.pausedLaterConflict, unresolved: test.unresolved, staged: test.staged, signer: signer, t: t}
 			if test.signingFail {
 				agent.signer = ""
 				agent.afterStage = func() {
@@ -1078,11 +1118,11 @@ func TestNativeReworkFinalizesBeforeImmutableEvidence(t *testing.T) {
 				if err != nil || agent.beforeHead != target {
 					t.Fatalf("provider started at %q, want current source %s: %v", agent.beforeHead, target, err)
 				}
-				published := strings.TrimSpace(runRunnerGit(t, remote, "rev-parse", saved.Ref))
-				if published == saved.CommitSHA {
-					t.Fatal("retry did not publish a new checkpoint")
+				head := strings.TrimSpace(runRunnerGit(t, agent.request.Workspace, "rev-parse", "HEAD"))
+				if execution.checkpoint == nil || execution.checkpoint.HeadSHA != head || !test.resolvedPause && head == agent.beforeHead {
+					t.Fatalf("retry did not record new source: checkpoint=%+v head=%s start=%s", execution.checkpoint, head, agent.beforeHead)
 				}
-				runRunnerGit(t, remote, "merge-base", "--is-ancestor", saved.CommitSHA, published)
+				runRunnerGit(t, agent.request.Workspace, "merge-base", "--is-ancestor", agent.beforeHead, head)
 				return
 			}
 			if test.checkpointRetry != "" {
@@ -1107,6 +1147,9 @@ func TestNativeReworkFinalizesBeforeImmutableEvidence(t *testing.T) {
 					return
 				}
 				if execution.validation == nil {
+					if preparation, ok := errors.AsType[*workspace.ReworkPreparationError](err); ok {
+						t.Errorf("underlying rework preparation error: %v", preparation.Err)
+					}
 					t.Fatalf("resolved paused replay never reached the final gate: %v, checkpoint=%+v", err, execution.checkpoint)
 				}
 				head := strings.TrimSpace(runRunnerGit(t, info.Path, "rev-parse", "HEAD"))

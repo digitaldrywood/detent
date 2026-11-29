@@ -469,9 +469,15 @@ func TestPostgresRunnerProcessRegistrationRequiresSessionAuthority(t *testing.T)
 	}
 	owned, unrelated := identities[0], identities[1]
 	start := store.SessionStart{IssueID: string(f.Leases[0].WorkItemID), StartedAt: time.Now().UTC(), Model: "example-model"}
-	trustedID, err := trusted.StartSession(ctx, start)
+	reserved := start
+	reserved.Worker = &store.WorkerProcessRegistration{CleanupRoot: workspaceRoot, CleanupPath: scratch}
+	trustedID, err := trusted.StartSession(ctx, reserved)
 	if err != nil {
 		t.Fatal(err)
+	}
+	registrations, err := trusted.ListActiveWorkerProcesses(ctx)
+	if err != nil || len(registrations) != 1 || registrations[0].SessionID != trustedID || registrations[0].PID != 0 || registrations[0].CleanupRoot != workspaceRoot || registrations[0].CleanupPath != scratch {
+		t.Fatalf("session start did not reserve scratch: %+v, %v", registrations, err)
 	}
 	if err := trusted.UpdateSessionWorkerProcess(ctx, trustedID, store.WorkerProcessRegistration{CleanupRoot: workspaceRoot, CleanupPath: scratch}); err != nil {
 		t.Fatalf("trusted reservation refused: %v", err)
