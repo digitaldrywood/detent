@@ -1338,6 +1338,17 @@ func (s *Service) runWorkItemRecordMutation(ctx context.Context, scope hubscope.
 		}
 		err = s.config.TenantRepository.WriteTenant(ctx, scope.Organization, corestore.Serving, write)
 		err = errors.Join(err, hubrecords.ReleaseWorkItemAuthority(authority))
+		if errors.Is(err, corestore.ErrCommitUncertain) {
+			replayed, found, replayErr := s.workItemRecordReceipt(ctx, scope, options.OperationID, command.IdempotencyKey, hash)
+			if replayErr != nil {
+				return nil, errors.Join(err, replayErr)
+			}
+			if found {
+				s.signalNativeDispatch(scope)
+				return s.readWorkItemRecordReceipt(ctx, scope, replayed, input, options.Item)
+			}
+			return nil, err
+		}
 		if errors.Is(err, corestore.ErrSerializationFailure) || errors.Is(err, corestore.ErrUniqueViolation) || duplicateSearch != nil && duplicateSearch.Available && errors.Is(err, searchstore.ErrIndexPending) {
 			continue
 		}

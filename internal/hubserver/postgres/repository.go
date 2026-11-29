@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/rand/v2"
 	"sync"
 	"time"
@@ -168,6 +169,9 @@ func (r *Repository) leafTransaction(ctx context.Context, organization tracker.O
 }
 
 func (r *Repository) begin(ctx context.Context, organization tracker.OrganizationID, readOnly bool, isolation pgx.TxIsoLevel, run func(*session) error) (resultErr error) {
+	if !readOnly {
+		corestore.StopReadReplay(ctx)
+	}
 	finishBegin := transactionSpan(ctx, "pg_begin")
 	tx, err := r.runtime.Begin(ctx, organization, pgtransport.Options{Isolation: isolation, ReadOnly: readOnly})
 	finishBegin()
@@ -176,7 +180,7 @@ func (r *Repository) begin(ctx context.Context, organization tracker.Organizatio
 	}
 	defer func() {
 		if cleanupErr := tx.Rollback(ctx); cleanupErr != nil {
-			resultErr = errors.Join(resultErr, mapError(ctx, cleanupErr))
+			resultErr = fmt.Errorf("%w (rollback also failed: %v)", resultErr, mapError(ctx, cleanupErr))
 		}
 	}()
 	finishCallback := transactionSpan(ctx, "pg_callback")
@@ -205,6 +209,9 @@ func (r *Repository) begin(ctx context.Context, organization tracker.Organizatio
 	finishCommit()
 	if err == nil && hasDelivery {
 		r.notifyBoardCommit()
+	}
+	if !readOnly {
+		return pgcore.MapCommitError(ctx, err)
 	}
 	return mapError(ctx, err)
 }

@@ -13,6 +13,7 @@ import (
 	"github.com/labstack/echo/v4"
 
 	"github.com/digitaldrywood/detent/internal/chat"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 )
@@ -79,10 +80,20 @@ func (s *Service) invalidAPIRequest(c echo.Context, err error) error {
 }
 
 func (s *Service) internalAPIError(c echo.Context, code string, message string, err error) error {
+	if errors.Is(err, corestore.ErrCommitUncertain) {
+		return s.nativeAPIError(c, err)
+	}
+	status := http.StatusInternalServerError
+	if errors.Is(err, corestore.ErrStorageUnavailable) {
+		if !c.Response().Committed && corestore.ReadReplayAllowed(c.Request().Context()) {
+			return err
+		}
+		status, code, message = http.StatusServiceUnavailable, "service_unavailable", "Database storage is temporarily unavailable"
+	}
 	attributes := append([]any{"error", err}, s.database.readTimeoutAttributes(err)...)
 	attributes = append(attributes, postgresErrorAttributes(err)...)
 	s.config.Logger.Error(message, attributes...)
-	return c.JSON(http.StatusInternalServerError, hubapi.APIErrorResponse{Code: code, Message: message})
+	return c.JSON(status, hubapi.APIErrorResponse{Code: code, Message: message})
 }
 
 func postgresErrorAttributes(err error) []any {

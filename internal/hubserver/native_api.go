@@ -81,6 +81,9 @@ func operatorAuthorizationCause(err error) string {
 }
 
 func (s *Service) nativeAPIError(c echo.Context, err error, attributes ...any) error {
+	if errors.Is(err, corestore.ErrStorageUnavailable) && !errors.Is(err, mutation.ErrUncertain) {
+		return s.internalAPIError(c, "native_operation_failed", "Native operation could not be completed", err)
+	}
 	err = hubapi.FromFeatureError(err)
 	var deniedAuthorization *operatortool.AuthorizationError
 	authorizationFailure := errors.As(err, &deniedAuthorization)

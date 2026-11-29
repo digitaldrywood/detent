@@ -13,6 +13,8 @@ import (
 var (
 	ErrUniqueViolation      = fmt.Errorf("resource already exists: %w", mutation.ErrConflict)
 	ErrSerializationFailure = errors.New("transaction must be retried")
+	ErrStorageUnavailable   = errors.New("database storage is temporarily unavailable")
+	ErrCommitUncertain      = fmt.Errorf("database commit outcome is uncertain: %w", mutation.ErrUncertain)
 	ErrRevisionConflict     = fmt.Errorf("resource has changed: %w", mutation.ErrConflict)
 	ErrNotFound             = errors.New("resource was not found")
 	ErrTenantMismatch       = errors.New("resource organization does not match transaction")
