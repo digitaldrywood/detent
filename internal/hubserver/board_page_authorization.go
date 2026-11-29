@@ -2,6 +2,7 @@ package hubserver
 
 import (
 	"context"
+	"maps"
 	"slices"
 
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
@@ -61,6 +62,17 @@ func (s *Service) authorizeBoardModel(ctx context.Context, reader tenantstore.Re
 	allowed, err := model.BoardAuthorizedItems(ctx, s.accessAuthority(scope, false), ids, changes, reporter)
 	if err != nil {
 		return err
+	}
+	if key := scope.Credential.EntryKey; key != nil {
+		projects := make(map[tracker.ProjectID]bool)
+		maps.DeleteFunc(allowed.Items, func(_ tracker.NativeWorkItemID, project tracker.ProjectID) bool {
+			visible, checked := projects[project]
+			if !checked {
+				visible = key.Allows(string(project))
+				projects[project] = visible
+			}
+			return !visible
+		})
 	}
 	for _, records := range [][]viewstore.BoardRecord{snapshot.Records, snapshot.WorkRecords} {
 		for index := range records {
