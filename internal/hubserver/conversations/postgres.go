@@ -667,15 +667,23 @@ func (s *Server) ReplayPGConversationEvents(ctx context.Context, scope hubauth.I
 	return s.replayPGConversationEvents(ctx, scope, stream, id, cursor, through, nil)
 }
 
-func (s *Server) replayPGConversationEvents(ctx context.Context, scope hubauth.Input, stream *ConversationStream, id string, cursor, through int64, refreshNextPage func(context.Context) (hubauth.Input, error)) (int64, error) {
-	repository, ok := s.config().TenantRepository.(tenantstore.SnapshotRepository)
+type replayEntryKeyAuthority struct {
+	refresh   func(context.Context) (hubauth.Input, error)
+	expiresAt time.Time
+}
+
+func (s *Server) replayPGConversationEvents(ctx context.Context, scope hubauth.Input, stream *ConversationStream, id string, cursor, through int64, authority *replayEntryKeyAuthority) (int64, error) {
+	config := s.config()
+	repository, ok := config.TenantRepository.(tenantstore.SnapshotRepository)
 	if !ok {
 		return cursor, conversationSnapshotUnavailable()
 	}
+replayPage:
 	for firstPage := true; cursor < through; firstPage = false {
-		if !firstPage && refreshNextPage != nil {
+		if !firstPage && authority != nil {
+			authority.expiresAt = config.Now().Add(ConversationAuthorizeInterval)
 			readCtx, cancelRead := context.WithTimeout(ctx, hubapi.ReadTimeout)
-			refreshed, err := refreshNextPage(readCtx)
+			refreshed, err := authority.refresh(readCtx)
 			cancelRead()
 			if err != nil {
 				return cursor, err
@@ -804,9 +812,16 @@ func (s *Server) replayPGConversationEvents(ctx context.Context, scope hubauth.I
 				return cursor, TranslateConversationError(err)
 			}
 		}
+		pageStart := cursor
 		for _, stored := range page.Items {
 			if stored.Seq > through {
 				return cursor, nil
+			}
+			if authority != nil && !config.Now().Before(authority.expiresAt) {
+				if cursor == pageStart {
+					return cursor, context.DeadlineExceeded
+				}
+				continue replayPage
 			}
 			if err := stream.Event(stored.Event); err != nil {
 				return cursor, err

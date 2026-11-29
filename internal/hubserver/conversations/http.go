@@ -263,23 +263,24 @@ func (h *HTTP) StreamEvents(c echo.Context) error {
 		return h.deps.Error(c, err)
 	}
 	service := h.deps.Service()
+	server := h.server()
 	ctx := c.Request().Context()
 	var record ConversationRecord
 
-	record, err = h.server().ReadPGConversation(ctx, ScopeInput(scope), c.Param("conversation"))
+	record, err = server.ReadPGConversation(ctx, ScopeInput(scope), c.Param("conversation"))
 
 	if err != nil {
 		return h.deps.Error(c, err)
 	}
 	stream := NewConversationStream(c)
-	var refreshReplay func(context.Context) (hubauth.Input, error)
+	var replayAuthority *replayEntryKeyAuthority
 	if scope.Credential.EntryKey != nil {
-		refreshReplay = func(ctx context.Context) (hubauth.Input, error) {
+		replayAuthority = &replayEntryKeyAuthority{refresh: func(ctx context.Context) (hubauth.Input, error) {
 			if err := h.deps.RefreshStream(ctx, c, &scope); err != nil {
 				return hubauth.Input{}, err
 			}
 			return ScopeInput(scope), nil
-		}
+		}}
 	}
 	if after > record.EventSeq {
 		return stream.Closed(ConversationClosedCursorExpired)
@@ -292,6 +293,9 @@ func (h *HTTP) StreamEvents(c echo.Context) error {
 	defer authorize.Stop()
 	cursor := after
 	for {
+		if replayAuthority != nil {
+			replayAuthority.expiresAt = server.Now().Add(ConversationAuthorizeInterval)
+		}
 		// The re-read proves the stream may continue: a settled conversation
 		// keeps streaming, only a revoked audience closes it.
 		authorized, err := h.ReauthorizeStream(c, &scope, record.ID)
@@ -301,7 +305,7 @@ func (h *HTTP) StreamEvents(c echo.Context) error {
 			return stream.Closed(reason)
 		}
 
-		cursor, err = h.server().replayPGConversationEvents(ctx, ScopeInput(scope), stream, record.ID, cursor, authorized.EventSeq, refreshReplay)
+		cursor, err = server.replayPGConversationEvents(ctx, ScopeInput(scope), stream, record.ID, cursor, authorized.EventSeq, replayAuthority)
 
 		if err != nil {
 			if errors.Is(err, ErrConversationCursorExpired) {
