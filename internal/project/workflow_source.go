@@ -169,12 +169,13 @@ func newWorkflowGitRefSource(cfg globalconfig.Project) (workflowGitRefSource, er
 		return workflowGitRefSource{}, errors.New("workflow_ref must be a single line")
 	}
 
-	return workflowGitRefSource{
+	source := workflowGitRefSource{
 		sourceRoot: sourceRoot,
 		ref:        ref,
 		path:       workflowPath,
-		readFile:   os.ReadFile,
-	}, nil
+	}
+	source.readFile = source.readLocalFile
+	return source, nil
 }
 
 func plainWorkflowPath(workflowPath string) (string, error) {
@@ -420,6 +421,35 @@ func (s workflowGitRefSource) localConfigPath() string {
 	return filepath.Join(s.sourceRoot, filepath.FromSlash(workflowconfig.LocalDefinitionPath(s.path)))
 }
 
+func (s workflowGitRefSource) readLocalFile(filename string) ([]byte, error) {
+	checkout, err := filepath.Abs(s.sourceRoot)
+	if err != nil {
+		return nil, fmt.Errorf("locate source root: %w", err)
+	}
+	resolvedRoot, err := filepath.EvalSymlinks(checkout)
+	if err != nil {
+		return nil, fmt.Errorf("resolve source root: %w", err)
+	}
+	absolute, err := filepath.Abs(filename)
+	if err != nil {
+		return nil, fmt.Errorf("locate local overlay: %w", err)
+	}
+	resolvedFile, err := resolveWorkflowFilesystemPath(absolute)
+	if err != nil {
+		return nil, fmt.Errorf("resolve local overlay: %w", err)
+	}
+	relative, err := filepath.Rel(resolvedRoot, resolvedFile)
+	if err != nil || relative == "." || !filepath.IsLocal(relative) {
+		return nil, errUnsafeWorkflowPath
+	}
+	root, err := os.OpenRoot(resolvedRoot)
+	if err != nil {
+		return nil, fmt.Errorf("open source root: %w", err)
+	}
+	raw, readErr := root.ReadFile(relative)
+	return raw, errors.Join(readErr, root.Close())
+}
+
 func (s workflowGitRefSource) revision(ctx context.Context) (string, error) {
 	if s.ref == "origin/HEAD" {
 		remote, err := runWorkflowGit(ctx, s.sourceRoot, "ls-remote", "--exit-code", "origin", "HEAD")
@@ -501,7 +531,8 @@ func (w *gitRefWorkflowWatcher) Watch(ctx context.Context) (<-chan configwatcher
 			err = workflow.Config.Validate()
 		}
 		return workflow, err
-	}, configwatcher.WithFileLogger(w.logger), configwatcher.WithFileWatchPaths(w.source.localConfigPath()))
+	}, configwatcher.WithFileLogger(w.logger), configwatcher.WithFileWatchPaths(w.source.localConfigPath()),
+		configwatcher.WithFileStampReader(w.source.readLocalFile))
 	if err != nil {
 		return nil, fmt.Errorf("create local workflow overlay watcher: %w", err)
 	}
