@@ -46,6 +46,7 @@ type Repository struct {
 	background chan struct{}
 	secrets    *secretCipher
 	now        func() time.Time
+	keyStreams keyStreams
 }
 
 func New(ctx context.Context, pool *pgxpool.Pool, config Config) (*Repository, error) {
