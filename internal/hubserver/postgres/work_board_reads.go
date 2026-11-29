@@ -342,7 +342,8 @@ func (s *session) boardPage(ctx context.Context, f viewstore.BoardSelection, typ
 	if f.WorkOrder && !projectedWorkOrder {
 		from += " JOIN issues i ON i.organization_id=b.organization_id AND i.project_id=b.project_id AND i.native_id=b.work_item_id"
 	}
-	rows, err := s.db.Query(ctx, candidateSQL+"SELECT "+boardColumns+","+currentLease+from+" WHERE "+where+" ORDER BY "+order+fmt.Sprintf(" LIMIT $%d", len(args)), args...)
+	statement, args := s.leaseObservationSQL(candidateSQL+"SELECT "+boardColumns+","+currentLease+from+" WHERE "+where+" ORDER BY "+order+fmt.Sprintf(" LIMIT $%d", len(args)), args...)
+	rows, err := s.db.Query(ctx, statement, args...)
 	if err != nil {
 		return nil, mapError(ctx, err)
 	}
@@ -399,6 +400,7 @@ func (s *session) BoardLanes(ctx context.Context, f viewstore.BoardSelection, _ 
 		}
 		statement = "SELECT c.state,sum(" + total + ")::bigint,sum((SELECT count(*) FROM native_board_items b WHERE b.organization_id=c.organization_id AND b.project_id=c.project_id AND b.archived=c.archived AND b.state=c.state AND " + current + "))::bigint FROM native_board_counts c WHERE " + counterWhere + " GROUP BY c.state ORDER BY c.state LIMIT 201"
 	}
+	statement, args = s.leaseObservationSQL(statement, args...)
 	rows, err := s.db.Query(ctx, statement, args...)
 	if err != nil {
 		return nil, mapError(ctx, err)
@@ -623,9 +625,10 @@ func (s *session) BoardView(ctx context.Context, selection viewstore.BoardViewSe
 	if selection.ClosedAfter != nil {
 		after, identifier = selection.ClosedAfter.ClosedAt, selection.ClosedAfter.Identifier
 	}
-	rows, err := s.db.Query(ctx, boardviewsql.Statement(selection.Reporter != ""), s.organization, selection.ProjectStrings(), selection.AllowedStrings(), selection.Reporter, selection.Archived,
+	statement, args := s.leaseObservationSQL(boardviewsql.Statement(selection.Reporter != ""), s.organization, selection.ProjectStrings(), selection.AllowedStrings(), selection.Reporter, selection.Archived,
 		selection.CredentialID, selection.PrincipalID, selection.UserID, selection.ClosedPage+1, selection.ItemStrings(), len(selection.Items) > 0,
 		selection.LanePreset, after, identifier, selection.ClosedAfter != nil, append([]string{}, selection.IncludeLanes...), append([]string{}, selection.ExcludeLanes...), selection.WindowAsOf)
+	rows, err := s.db.Query(ctx, statement, args...)
 	if err != nil {
 		return result, mapError(ctx, err)
 	}
@@ -656,6 +659,7 @@ func (s *session) boardSearchPage(ctx context.Context, f viewstore.BoardSelectio
 	if err != nil {
 		return nil, err
 	}
+	query, args = s.leaseObservationSQL(query, args...)
 	rows, err := s.db.Query(ctx, query, args...)
 	if err != nil {
 		return nil, mapError(ctx, err)

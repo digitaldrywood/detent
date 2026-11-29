@@ -2156,16 +2156,20 @@ func Run(t *testing.T, scenarios []Scenario, factories Constructors, checks Chec
 				t.Fatalf("native worker did not bind its conversation: run error=%v", err)
 			}
 			if test.WantNone {
-				var incomplete *workspace.SourceFinalizationIncomplete
-				if !errors.As(err, &incomplete) || incomplete.Status != workspace.MergePrepareStatusDirty || result.NativeChange != nil || !slices.Contains(result.DiffStats.UntrackedPaths, "SCRATCH.md") {
-					t.Fatalf("unstaged source did not produce a recoverable finalization refusal: result=%+v error=%v", result.DiffStats, err)
+				if test.Dirty {
+					var incomplete *workspace.SourceFinalizationIncomplete
+					if !errors.As(err, &incomplete) || incomplete.Status != workspace.MergePrepareStatusDirty || !slices.Contains(result.DiffStats.UntrackedPaths, "SCRATCH.md") {
+						t.Fatalf("unstaged source did not produce a recoverable finalization refusal: result=%+v error=%v", result.DiffStats, err)
+					}
+					data, readErr := os.ReadFile(filepath.Join(provider.workspace, "SCRATCH.md"))
+					if readErr != nil || string(data) != "draft\n" {
+						t.Fatalf("unstaged source was altered during finalization: %q, %v", data, readErr)
+					}
+				} else if err != nil {
+					t.Fatalf("conversation-owned source did not complete: %v", err)
 				}
-				data, readErr := os.ReadFile(filepath.Join(provider.workspace, "SCRATCH.md"))
-				if readErr != nil || string(data) != "draft\n" {
-					t.Fatalf("unstaged source was altered during finalization: %q, %v", data, readErr)
-				}
-				if state := h.state(t, issue.ID); state != test.WantState || len(h.changes(t, issue.ID)) != 0 {
-					t.Fatalf("dirty work moved to %s or opened a change", state)
+				if state := h.state(t, issue.ID); result.NativeChange != nil || state != test.WantState || len(h.changes(t, issue.ID)) != 0 {
+					t.Fatalf("work moved to %s or opened a change", state)
 				}
 				return
 			}

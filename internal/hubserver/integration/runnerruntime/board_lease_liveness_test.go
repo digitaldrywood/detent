@@ -310,7 +310,7 @@ func checkBoardWorkPlan(t *testing.T, f hubfixture.LeasedRunners) {
 			t.Fatal("work page did not record its serving statement")
 		}
 		var raw string
-		if err := f.Admin.QueryRowContext(ctx, "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "+servingSQL, f.Organization, project, false, false, 1).Scan(&raw); err != nil {
+		if err := f.Admin.QueryRowContext(ctx, "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "+servingSQL, f.Organization, project, false, false, 1, f.Hub.Config.Clock()).Scan(&raw); err != nil {
 			t.Fatal(err)
 		}
 		var plans []struct{ Plan boardWorkPlanNode }
@@ -318,9 +318,9 @@ func checkBoardWorkPlan(t *testing.T, f hubfixture.LeasedRunners) {
 			t.Fatal(err)
 		}
 		if visited := plans[0].Plan.boardRowsVisited(); visited > 64 {
-			t.Errorf("limit-one work page for %s visited %d board rows with 5,000 idle items", want, visited)
+			t.Errorf("limit-one work page for %s visited %.2f board rows with 5,000 idle items", want, visited)
 		} else {
-			t.Logf("limit-one work page for %s visited %d board rows with 5,000 idle items", want, visited)
+			t.Logf("limit-one work page for %s visited %.2f board rows with 5,000 idle items", want, visited)
 		}
 		if want == f.Leases[0].WorkItemID {
 			if _, err := f.Admin.ExecContext(ctx, "UPDATE leases SET expires_at=clock_timestamp() WHERE organization_id=$1 AND lease_id=$2", f.Organization, f.Leases[0].ID); err != nil {
@@ -332,14 +332,14 @@ func checkBoardWorkPlan(t *testing.T, f hubfixture.LeasedRunners) {
 
 type boardWorkPlanNode struct {
 	Relation string              `json:"Relation Name"`
-	Rows     int                 `json:"Actual Rows"`
-	Removed  int                 `json:"Rows Removed by Filter"`
-	Loops    int                 `json:"Actual Loops"`
+	Rows     float64             `json:"Actual Rows"`
+	Removed  float64             `json:"Rows Removed by Filter"`
+	Loops    float64             `json:"Actual Loops"`
 	Plans    []boardWorkPlanNode `json:"Plans"`
 }
 
-func (p boardWorkPlanNode) boardRowsVisited() int {
-	var visited int
+func (p boardWorkPlanNode) boardRowsVisited() float64 {
+	var visited float64
 	if p.Relation == "native_board_items" {
 		visited = (p.Rows + p.Removed) * p.Loops
 	}

@@ -142,8 +142,12 @@ func TestNativeRuntimeHeartbeatDuringQuietCommand(t *testing.T) {
 					t.Fatalf("runtime=%+v error=%v", evidence, err)
 				}
 				a := evidence.Attempt
-				if a.Runtime == nil || !a.Runtime.HeartbeatAt.Equal(heartbeat) || a.Sequence != sequence || !a.Current || a.RuntimeFreshness != "available" || !a.LeaseRenewedAt.Equal(now) {
-					t.Fatalf("runtime=%+v attempt=%+v want heartbeat=%v sequence=%d lease renewal=%v", a.Runtime, a, heartbeat, sequence, now)
+				freshness := "available"
+				if now.Sub(heartbeat) >= ttl {
+					freshness = "expired"
+				}
+				if a.Runtime == nil || !a.Runtime.HeartbeatAt.Equal(heartbeat) || a.Sequence != sequence || !a.Current || a.RuntimeFreshness != freshness || !a.LeaseRenewedAt.Equal(now) {
+					t.Fatalf("runtime=%+v attempt=%+v want heartbeat=%v sequence=%d freshness=%s lease renewal=%v", a.Runtime, a, heartbeat, sequence, freshness, now)
 				}
 				var view runnerauth.Runner
 				if err := h.admin.Transport().Request(t.Context(), http.MethodGet, "/api/v2/organizations/"+string(h.organization)+"/runners/"+file.Identity.RunnerID+"/routing", nil, &view); err != nil {

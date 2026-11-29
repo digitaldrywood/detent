@@ -1,6 +1,8 @@
 package boardviewsql
 
-const UnexpiredLease = "l.released_at IS NULL AND l.expires_at>transaction_timestamp()"
+const LeaseObservationTime = "transaction_timestamp()"
+
+const UnexpiredLease = "l.released_at IS NULL AND l.expires_at>" + LeaseObservationTime
 
 const matchingLease = `EXISTS(
  SELECT 1 FROM issues i JOIN leases l ON l.organization_id=i.organization_id AND l.issue_id=i.id

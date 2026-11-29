@@ -231,6 +231,7 @@ func (s *session) BoardModelPages(ctx context.Context, selection viewstore.Board
 			",count(*),count(*) FILTER (WHERE " + boardviewsql.RunningCard + " AND NOT " + boardviewsql.EffectiveDirtyFields("b.terminal") +
 			") FROM native_board_items b LEFT JOIN dirty d ON " + boardviewsql.DirtyItemMatch + " WHERE " +
 			boardviewsql.EffectiveDirtyFields(where) + " GROUP BY 1 ORDER BY 1 LIMIT 201"
+		laneSQL, laneArgs = s.leaseObservationSQL(laneSQL, laneArgs...)
 		batch.Queue(laneSQL, laneArgs...).Query(func(rows pgx.Rows) error {
 			defer rows.Close()
 			result.Lanes = []viewstore.BoardLane{}
@@ -247,6 +248,7 @@ func (s *session) BoardModelPages(ctx context.Context, selection viewstore.Board
 			return rows.Err()
 		})
 	}
+	query, args = s.leaseObservationSQL(query, args...)
 	batch.Queue(query, args...).Query(func(rows pgx.Rows) error {
 		defer rows.Close()
 		for rows.Next() {
