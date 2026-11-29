@@ -126,15 +126,16 @@ func (r *Repository) BlockKey(ctx context.Context, organization tracker.Organiza
 	if organization == "" || id == "" || strings.TrimSpace(string(project)) != string(project) {
 		return ErrInvalid
 	}
-	return r.transaction(ctx, corestore.Serving, func(tx pgx.Tx) error {
+	scope := keyStreamScope{key: id, organization: organization, project: project}
+	_, err := r.changeKeyStreams(ctx, scope, func(tx pgx.Tx) (bool, error) {
 		var access string
 		err := tx.QueryRow(ctx, `SELECT access_context FROM platform.access_keys WHERE id=$1 FOR UPDATE`, id).Scan(&access)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if access == "global" {
 			if _, err := tx.Exec(ctx, `INSERT INTO platform.access_key_organizations(organization_id,key_id) VALUES($1,$2) ON CONFLICT DO NOTHING`, organization, id); err != nil {
-				return err
+				return false, err
 			}
 		}
 		if project == "" {
@@ -143,18 +144,49 @@ func (r *Repository) BlockKey(ctx context.Context, organization tracker.Organiza
 			_, err = tx.Exec(ctx, `INSERT INTO platform.access_key_blocked_projects(organization_id,key_id,project_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING`, organization, id, project)
 		}
 		if err != nil {
-			return err
+			return false, err
 		}
-		_, err = tx.Exec(ctx, `INSERT INTO platform.access_key_notifications(owner_subject,key_id,organization_id,project_id,created_at) SELECT k.owner_subject,k.id,$1,$2,$3 FROM platform.access_keys k JOIN platform.access_key_organizations o ON o.key_id=k.id AND o.organization_id=$1 WHERE k.id=$4`, organization, project, r.now(), id)
-		return err
+		result, err := tx.Exec(ctx, `INSERT INTO platform.access_key_notifications(owner_subject,key_id,organization_id,project_id,created_at) SELECT k.owner_subject,k.id,$1,$2,$3 FROM platform.access_keys k JOIN platform.access_key_organizations o ON o.key_id=k.id AND o.organization_id=$1 WHERE k.id=$4`, organization, project, r.now(), id)
+		return result.RowsAffected() == 1, err
 	})
+	return err
 }
 
 func (r *Repository) RevokeKey(ctx context.Context, owner, id string) error {
-	return r.transaction(ctx, corestore.Serving, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `UPDATE platform.access_keys SET revoked_at=$1 WHERE owner_subject=$2 AND id=$3 AND revoked_at IS NULL`, r.now(), owner, id)
+	_, err := r.revokeKey(ctx, id, "", owner, "")
+	return err
+}
+
+func (r *Repository) RevokePersonalKey(ctx context.Context, owner, id string) (bool, error) {
+	return r.revokeKey(ctx, id, "personal", owner, "")
+}
+
+func (r *Repository) RevokeServiceKey(ctx context.Context, organization tracker.OrganizationID, id string) (bool, error) {
+	return r.revokeKey(ctx, id, "service", "", organization)
+}
+
+func (r *Repository) revokeKey(ctx context.Context, id, kind, owner string, organization tracker.OrganizationID) (bool, error) {
+	return r.changeKeyStreams(ctx, keyStreamScope{key: id}, func(tx pgx.Tx) (bool, error) {
+		result, err := tx.Exec(ctx, `UPDATE platform.access_keys SET revoked_at=COALESCE(revoked_at,$1) WHERE id=$2 AND
+			CASE $3::text WHEN 'service' THEN kind='service' AND service_organization_id=$5
+			WHEN 'personal' THEN kind='personal' AND owner_subject=$4 ELSE owner_subject=$4 AND revoked_at IS NULL END`, r.now(), id, kind, owner, organization)
+		return result.RowsAffected() == 1, err
+	})
+}
+
+func (r *Repository) changeKeyStreams(ctx context.Context, scope keyStreamScope, change func(pgx.Tx) (bool, error)) (bool, error) {
+	affected := false
+	finish := func() {}
+	defer func() { finish() }()
+	err := r.transaction(ctx, corestore.Serving, func(tx pgx.Tx) error {
+		var err error
+		affected, err = change(tx)
+		if err == nil && affected {
+			finish = r.keyStreams.beginChange(scope)
+		}
 		return err
 	})
+	return affected, err
 }
 
 func (r *Repository) Key(ctx context.Context, hash string) (Key, error) {
