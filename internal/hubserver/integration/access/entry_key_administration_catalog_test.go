@@ -16,7 +16,10 @@ import (
 	"github.com/digitaldrywood/detent/internal/auth"
 	"github.com/digitaldrywood/detent/internal/chat"
 	"github.com/digitaldrywood/detent/internal/cloudassert"
+	"github.com/digitaldrywood/detent/internal/conversation"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/conversationstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 	"github.com/digitaldrywood/detent/internal/hubserver/integration/hubfixture"
@@ -67,14 +70,7 @@ func TestPostgresEntryKeyAdministrationCatalog(t *testing.T) {
 			provider.Members[ownerID] = owner
 			provider.Mu.Unlock()
 			organization := tracker.OrganizationID(org)
-			if err := f.repository.WriteTenant(t.Context(), organization, corestore.Serving, func(w tenantstore.Writer) error {
-				if _, err := w.CreateProjectRecord(t.Context(), projectstore.Record{Core: corestore.Project{OrganizationID: organization, ID: "project", Name: "Example", Profile: "native"}, States: hubfixture.States()}); err != nil {
-					return err
-				}
-				return w.CreateAccessProjectGrant(t.Context(), accessstore.ProjectGrant{OrganizationID: organization, UserID: org + "_owner", ProjectID: "project", CanWrite: true})
-			}); err != nil {
-				t.Fatal(err)
-			}
+			entryCatalogSeedProjectUsage(t, f, organization, ownerID)
 			for _, kind := range []string{"personal", "service"} {
 				t.Run(kind, func(t *testing.T) {
 					memberID := org + "_member_" + kind
@@ -180,15 +176,43 @@ func TestPostgresEntryKeyAdministrationCatalog(t *testing.T) {
 						})
 					}
 					t.Run("project_usage", func(t *testing.T) {
+						for _, test := range []struct {
+							access, args, scope string
+							tokens, projects    int64
+						}{
+							{"project", `{"project_id":"project"}`, "project", 11, 0},
+							{"selected", `{}`, "readable_projects", 11, 0},
+							{"blocked", `{}`, "readable_projects", 11, 0},
+							{"all", `{"project_id":"project"}`, "project", 11, 2},
+							{"all", `{}`, "readable_projects", 48, 2},
+						} {
+							t.Run(test.access+"/"+test.scope, func(t *testing.T) {
+								claims := entryCatalogKey{kind, test.access}.claims(org)
+								if !catalogContains(f.catalog(t, org, claims), operatortool.HostedUsage) {
+									t.Error("key lost usage in the catalog")
+								}
+								response := f.call(t, org, operatortool.HostedUsage, memberID+"_"+test.access, json.RawMessage(test.args), claims)
+								hubfixture.RequireStatus(t, response, http.StatusOK)
+								var result struct {
+									Report struct {
+										Chat         struct{ Tokens int64 }
+										Limits       map[string]struct{ Used int64 }
+										MonthlyCosts struct{ Scope string } `json:"monthly_costs"`
+									}
+								}
+								hubfixture.Decode(t, response, &result)
+								if result.Report.MonthlyCosts.Scope != test.scope || result.Report.Chat.Tokens != test.tokens {
+									t.Errorf("usage scope and tokens = %q and %d, want %q and %d", result.Report.MonthlyCosts.Scope, result.Report.Chat.Tokens, test.scope, test.tokens)
+								}
+								if test.projects == 0 && len(result.Report.Limits) != 0 {
+									t.Error("restricted usage report includes organization limits")
+								}
+								if got := result.Report.Limits["projects"].Used; got != test.projects {
+									t.Errorf("projects used = %d, want %d", got, test.projects)
+								}
+							})
+						}
 						claims := entryCatalogKey{kind, "project"}.claims(org)
-						if !catalogContains(f.catalog(t, org, claims), operatortool.HostedUsage) {
-							t.Error("restricted key lost project usage in the catalog")
-						}
-						allowed := f.call(t, org, operatortool.HostedUsage, memberID+"_project", json.RawMessage(`{"project_id":"project"}`), claims)
-						hubfixture.RequireStatus(t, allowed, http.StatusOK)
-						if !strings.Contains(allowed.Body.String(), `"scope":"project"`) {
-							t.Error("usage response omitted project scope")
-						}
 						requireEntryCatalogRefusal(t, f.call(t, org, operatortool.HostedUsage, memberID+"_project", json.RawMessage(`{"project_id":"other_project"}`), claims))
 					})
 					state := entryCatalogMembershipState(t, f, provider, organization, memberID)
@@ -201,6 +225,45 @@ func TestPostgresEntryKeyAdministrationCatalog(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+func entryCatalogSeedProjectUsage(t *testing.T, f entryCatalogFixture, organization tracker.OrganizationID, ownerID string) {
+	t.Helper()
+	at := time.Now().UTC().Add(-time.Minute)
+	for _, project := range []struct {
+		id     tracker.ProjectID
+		tokens int64
+	}{
+		{"project", 11},
+		{"other_project", 37},
+	} {
+		if err := f.repository.WriteTenant(t.Context(), organization, corestore.Serving, func(w tenantstore.Writer) error {
+			ctx := t.Context()
+			if _, err := w.CreateProjectRecord(ctx, projectstore.Record{Core: corestore.Project{OrganizationID: organization, ID: project.id, Name: string(project.id), Profile: "native"}, States: hubfixture.States()}); err != nil {
+				return err
+			}
+			if err := w.CreateAccessProjectGrant(ctx, accessstore.ProjectGrant{OrganizationID: organization, UserID: ownerID, ProjectID: project.id, CanWrite: true}); err != nil {
+				return err
+			}
+			record, err := w.CreateConversation(ctx, conversationstore.Conversation{
+				OrganizationID: organization, ProjectID: project.id, OwnerPrincipalID: ownerID,
+				CreationKey: "create_" + string(project.id), CreationHash: "hash_" + string(project.id),
+				Title: "Example", Visibility: conversation.VisibilityPrivate, Status: conversation.StatusActive,
+				CreatedAt: at, UpdatedAt: at,
+			})
+			if err != nil {
+				return err
+			}
+			_, err = w.RecordConversationUsage(ctx, billingstore.ConversationUsage{
+				OrganizationID: organization, ProjectID: project.id, ConversationID: record.ID,
+				TurnID: "turn_" + string(project.id), Provider: "example", Model: "example-model",
+				OccurredAt: at, Input: project.tokens, Outcome: "delivered",
+			})
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
