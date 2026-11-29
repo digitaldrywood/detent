@@ -2,6 +2,7 @@ package searchrecords_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"strings"
 	"testing"
@@ -177,54 +178,72 @@ func TestBoardSearchBoundsHostileReporterAcrossTenants(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		settleSearch(t)
-		blocker, err := f.admin.BeginTx(ctx, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() {
-			if err := blocker.Rollback(); err != nil {
-				t.Error(err)
+		blockSearch := func(t *testing.T) *sql.Tx {
+			t.Helper()
+			settleSearch(t)
+			blocker, err := f.admin.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
 			}
-		}()
-		if _, err := blocker.ExecContext(ctx, "LOCK TABLE native_work_item_search IN ACCESS EXCLUSIVE MODE"); err != nil {
-			t.Fatal(err)
+			t.Cleanup(func() {
+				if err := blocker.Rollback(); err != nil {
+					t.Error(err)
+				}
+			})
+			if _, err := blocker.ExecContext(t.Context(), "LOCK TABLE native_work_item_search IN ACCESS EXCLUSIVE MODE"); err != nil {
+				t.Fatal(err)
+			}
+			return blocker
 		}
-		caller, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
-		defer cancel()
-		err = patient.ReadTenant(caller, "org_first", corestore.Serving, func(r tenantstore.Reader) error { _, err := r.BoardPage(caller, selection); return err })
-		if !timedOut(err) || errors.Is(err, searchstore.ErrBusy) {
-			t.Fatalf("caller deadline error=%v, want a timeout that is not a busy search", err)
-		}
-		searchCtx, cancelSearch := context.WithCancel(ctx)
-		finished := make(chan struct{})
-		var searchErr error
-		go func() {
-			defer close(finished)
-			searchErr = patient.ReadTenant(searchCtx, "org_first", corestore.Serving, func(r tenantstore.Reader) error {
-				_, err := r.BoardPage(searchCtx, selection)
+		t.Run("caller deadline", func(t *testing.T) {
+			blockSearch(t)
+			caller, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+			defer cancel()
+			err := patient.ReadTenant(caller, "org_first", corestore.Serving, func(r tenantstore.Reader) error {
+				_, err := r.BoardPage(caller, selection)
 				return err
 			})
-		}()
-		t.Cleanup(func() {
-			cancelSearch()
+			if !timedOut(err) || errors.Is(err, searchstore.ErrBusy) {
+				t.Fatalf("caller deadline error=%v, want a timeout that is not a busy search", err)
+			}
+		})
+		t.Run("administrative cancellation", func(t *testing.T) {
+			blocker := blockSearch(t)
+			searchCtx, cancelSearch := context.WithCancel(t.Context())
+			finished := make(chan struct{})
+			var searchErr error
+			go func() {
+				defer close(finished)
+				searchErr = patient.ReadTenant(searchCtx, "org_first", corestore.Serving, func(r tenantstore.Reader) error {
+					_, err := r.BoardPage(searchCtx, selection)
+					return err
+				})
+			}()
+			t.Cleanup(func() {
+				cancelSearch()
+				<-finished
+			})
+			testenv.WaitUntil(t, t.Context(), func() error {
+				select {
+				case <-finished:
+					t.Fatalf("search finished before administrative cancellation: %v", searchErr)
+				default:
+				}
+				var cancelled bool
+				if err := blocker.QueryRowContext(t.Context(), `SELECT coalesce(bool_or(pg_cancel_backend(pid)),false) FROM pg_locks WHERE database=(SELECT oid FROM pg_database WHERE datname=current_database()) AND relation='native_work_item_search'::regclass AND NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid))`).Scan(&cancelled); err != nil {
+					return err
+				}
+				if !cancelled {
+					return errors.New("search is not waiting on the table lock yet")
+				}
+				return nil
+			})
 			<-finished
-		})
-		testenv.WaitUntil(t, ctx, func() error {
-			var cancelled bool
-			if err := blocker.QueryRowContext(ctx, `SELECT coalesce(bool_or(pg_cancel_backend(pid)),false) FROM pg_locks WHERE database=(SELECT oid FROM pg_database WHERE datname=current_database()) AND relation='native_work_item_search'::regclass AND NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid))`).Scan(&cancelled); err != nil {
-				return err
+			var pgErr *pgconn.PgError
+			if !errors.As(searchErr, &pgErr) || pgErr.Code != "57014" || errors.Is(searchErr, searchstore.ErrBusy) {
+				t.Fatalf("administrative cancellation error=%v, want SQLSTATE 57014 that is not a busy search", searchErr)
 			}
-			if !cancelled {
-				return errors.New("search is not waiting on the table lock yet")
-			}
-			return nil
 		})
-		<-finished
-		var pgErr *pgconn.PgError
-		if !errors.As(searchErr, &pgErr) || pgErr.Code != "57014" || errors.Is(searchErr, searchstore.ErrBusy) {
-			t.Fatalf("administrative cancellation error=%v, want SQLSTATE 57014 that is not a busy search", searchErr)
-		}
 	})
 	t.Run("principal concurrency cap", func(t *testing.T) {
 		held, err := f.admin.BeginTx(ctx, nil)

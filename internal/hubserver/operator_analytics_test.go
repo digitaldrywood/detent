@@ -43,7 +43,7 @@ import (
 
 func TestHostedAnalyticsReads(t *testing.T) {
 	t.Parallel()
-	now := time.Now().UTC().Truncate(time.Microsecond)
+	now := time.Now().UTC().Truncate(time.Hour).Add(3 * time.Minute)
 	f := newHostedSecurityFixture(t, func(cfg *Config) {
 		cfg.Clock = func() time.Time { return now }
 		cfg.RunDetails = &memoryRunDetails{}
@@ -66,8 +66,10 @@ func TestHostedAnalyticsReads(t *testing.T) {
 	}
 	other := f
 	other.project = "prj_other"
-	issue := seedAnalyticsTestWorkItem(t, f.service, scope.Organization, scope.Project, "analytics-residence", 1, "lane residence", "Todo", now.Add(-6*time.Minute))
-	transitionAnalyticsTestWorkItem(t, f.service, scope, issue.WorkItemID, "In Progress", now.Add(-2*time.Minute))
+	actor := tracker.Actor{Kind: "human", PrincipalID: "example"}
+	productivitySeedItem(t.Context(), t, f.service.config.TenantRepository, eventstore.NewContent(f.service.runDetailStore()),
+		scope.Organization, scope.Project, "wi_analytics_residence", 1, "lane residence", "In Progress", "bug", nil, actor, now.Add(-6*time.Minute),
+		[]productivityTransition{{at: now.Add(-2 * time.Minute), from: "Todo", to: "In Progress", actor: actor}})
 	call := func(user hostedSecurityUser, name string, args map[string]any) (*httptest.ResponseRecorder, json.RawMessage) {
 		t.Helper()
 		payload := map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": name, "arguments": args, "_meta": json.RawMessage(fleetProtocolMeta)}}
@@ -139,6 +141,13 @@ func TestHostedAnalyticsReads(t *testing.T) {
 				}
 				if len(report.Projects) != want {
 					t.Fatalf("project count=%d want=%d", len(report.Projects), want)
+				}
+				wantFiled := 1
+				if grant == "github" {
+					wantFiled = 0
+				}
+				if report.Current.Filed != wantFiled {
+					t.Fatalf("filed count=%d want=%d", report.Current.Filed, wantFiled)
 				}
 				if grant == "native" && strings.Contains(string(raw), "prj_other") || grant == "github" && strings.Contains(string(raw), string(f.project)) || strings.Contains(string(raw), "prj_ungranted") {
 					t.Fatalf("organization leaked project: %s", raw)
@@ -1411,56 +1420,6 @@ func appendAnalyticsTestEvent(t *testing.T, service *Service, scope hubscope.Nat
 		t.Fatal(err)
 	}
 	return row
-}
-
-func transitionAnalyticsTestWorkItem(t *testing.T, service *Service, scope hubscope.NativeScope, item tracker.NativeWorkItemID, target string, at time.Time) {
-	t.Helper()
-	var row corestore.WorkItem
-	var version eventstore.CollaborationVersion
-	if err := service.config.TenantRepository.ReadTenant(t.Context(), scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		var err error
-		row, err = r.WorkItem(t.Context(), scope.Project, item)
-		if err != nil {
-			return err
-		}
-		version, err = r.CollaborationVersion(t.Context(), string(item), row.Revision)
-		return err
-	}); err != nil {
-		t.Fatal(err)
-	}
-	issue, err := service.hydrateCanonicalWorkItemRecord(t.Context(), row, version)
-	if err != nil {
-		t.Fatal(err)
-	}
-	from := issue.State
-	issue.State = target
-	issue.Revision++
-	issue.UpdatedAt = at
-	content := eventstore.NewContent(service.runDetailStore())
-	version, err = content.PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: scope.Organization, ProjectID: scope.Project, WorkItemID: item, RecordID: string(item), Revision: int64(issue.Revision)}, historyTestJSON(t, issue))
-	if err != nil {
-		t.Fatal(err)
-	}
-	event, err := content.PrepareEvent(t.Context(), scope.Organization, historyTestJSON(t, tracker.CollaborationEvent{ID: hubapi.NewID("event"), OrganizationID: scope.Organization, ProjectID: scope.Project, AggregateID: item, Type: "workflow.transitioned", SchemaVersion: 1, Actor: issue.Actor, RecordedAt: at, Data: tracker.CollaborationData{Revision: issue.Revision, FromState: from, ToState: target}}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := service.config.TenantRepository.WriteTenant(t.Context(), scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
-		if err := w.LockWorkItemProject(t.Context(), scope.Project); err != nil {
-			return err
-		}
-		row.WorkflowStateName = &target
-		if _, err := w.UpdateWorkItem(t.Context(), row); err != nil {
-			return err
-		}
-		if _, err := w.CreateCollaborationVersion(t.Context(), version); err != nil {
-			return err
-		}
-		_, err := w.AppendEvent(t.Context(), event)
-		return err
-	}); err != nil {
-		t.Fatal(err)
-	}
 }
 
 type analyticsReadAcquireKey struct{}
