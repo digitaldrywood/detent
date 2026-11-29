@@ -778,12 +778,16 @@ func TestRunnerAllowedOrdering(t *testing.T) {
 				}
 			}
 			if scenario.localWork {
+				var rework tracker.NativeIssue
 				for _, work := range []struct {
 					state    string
 					priority int
 				}{{"Rework", 2}, {"Todo", 0}} {
 					issue := first.create(t, work.state)
-					setSelectionFixtureState(t, first, issue.WorkItemID, work.state)
+					issue = setSelectionFixtureState(t, first, issue.WorkItemID, work.state)
+					if work.state == "Rework" {
+						rework = issue
+					}
 					if _, err := usagePostgresAdmin(t, first.service).ExecContext(t.Context(), "UPDATE queue_entries SET priority_override=$1 WHERE work_item_id=$2", work.priority, issue.WorkItemID); err != nil {
 						t.Fatal(err)
 					}
@@ -824,6 +828,7 @@ func TestRunnerAllowedOrdering(t *testing.T) {
 						}
 					}
 				}
+				issues[first.project.ID] = rework
 			}
 			claim := tracker.NativeClaim{PolicyID: descriptor.ID, MachineID: r.binding.MachineID, SessionID: "ordering", TTLSeconds: 90, ProtocolMajor: 2, Capabilities: []string{"native_issues", "scoped_collaboration"}}
 			loser, winner := first, second

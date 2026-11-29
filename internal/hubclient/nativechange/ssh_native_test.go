@@ -413,6 +413,8 @@ func TestSSHNativePublication(t *testing.T) {
 				disconnect()
 				// Frozen captures can finish centrally with no SSH connection.
 				err = e.FinalizeArtifacts(ctx, "unavailable remote checkout")
+				remote, _ = nativeSSHExecution(t, ctx, e, root)
+				setCommitDiff(remote)
 			}
 			if err != nil {
 				t.Fatal(err)

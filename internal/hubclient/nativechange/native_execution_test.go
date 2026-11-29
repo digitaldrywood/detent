@@ -2017,7 +2017,7 @@ func TestNativeCheckpointWithoutReadableDiff(t *testing.T) {
 					t.Fatal(err)
 				}
 				if err := execution.Checkpoint(t.Context(), checkpoint); err != nil {
-					t.Fatalf("%s recovery checkpoint blocked on unavailable diagnostic diff: %v", state, err)
+					t.Fatalf("repeat recovery checkpoint without a readable diff: %v", err)
 				}
 				if !test.beforeStart {
 					recorded := execution.data.Handoff
@@ -2031,9 +2031,10 @@ func TestNativeCheckpointWithoutReadableDiff(t *testing.T) {
 						t.Fatalf("recovery checkpoint = %+v, want %s at %s", recorded, state, checkpoint.HeadSHA)
 					}
 				}
-				if state != "dirty" {
-					if err := execution.captureDiff(t.Context()); err == nil || !strings.Contains(err.Error(), "final attempt diff is unavailable") {
-						t.Fatalf("final %s diff capture accepted an unavailable diff: %v", state, err)
+				if !test.recovers {
+					err := execution.captureDiff(t.Context())
+					if err == nil || !strings.Contains(err.Error(), "final attempt diff is unavailable") || execution.lastDiff != nil {
+						t.Fatalf("unavailable %s diff accepted for final capture: %v", state, err)
 					}
 				}
 				if test.recovers && (execution.lastDiff == nil || execution.lastDiff.HeadSHA != checkpoint.HeadSHA || len(execution.lastDiff.Files) != 1) {
