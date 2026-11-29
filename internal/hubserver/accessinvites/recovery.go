@@ -53,7 +53,7 @@ func (s *Service) RecoverPending(ctx context.Context, session auth.Session) (boo
 	if err != nil || invitation.State != "accepted" || invitation.AcceptedUserID != session.Identity.Subject {
 		return false, nil
 	}
-	if err := s.Accept(ctx, auth.Identity{Subject: session.Identity.Subject, Email: session.Email, EmailVerified: true, Hosted: session.Identity}, id, true); err != nil {
+	if err := s.accept(ctx, auth.Identity{Subject: session.Identity.Subject, Email: session.Email, EmailVerified: true, Hosted: session.Identity}, id, true, true); err != nil {
 		if !errors.Is(s.deps.Classify(err), operatortool.ErrAccessDenied) {
 			return false, s.deps.Classify(err)
 		}

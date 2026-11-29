@@ -20,6 +20,7 @@ type invitationOutageProvider struct {
 	lookupErr, acceptErr, reconcileErr error
 	commit                             bool
 	accepts, reconciles                int
+	firstLookup                        *auth.Invitation
 }
 
 func (p *invitationOutageProvider) Invitation(ctx context.Context, token string) (auth.Invitation, error) {
@@ -30,6 +31,11 @@ func (p *invitationOutageProvider) Invitation(ctx context.Context, token string)
 }
 
 func (p *invitationOutageProvider) InvitationByID(ctx context.Context, id string) (auth.Invitation, error) {
+	if p.firstLookup != nil {
+		invitation := *p.firstLookup
+		p.firstLookup = nil
+		return invitation, nil
+	}
 	if p.accepts > 0 {
 		p.reconciles++
 		if p.reconcileErr != nil {

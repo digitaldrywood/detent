@@ -14,6 +14,10 @@ import (
 )
 
 func (s *Service) Accept(ctx context.Context, identity auth.Identity, token string, byID bool) error {
+	return s.accept(ctx, identity, token, byID, false)
+}
+
+func (s *Service) accept(ctx context.Context, identity auth.Identity, token string, byID, recovery bool) error {
 	if identity.Hosted == nil || !identity.EmailVerified || token == "" || len(token) > 512 {
 		return auth.ErrHostedIdentity
 	}
@@ -26,6 +30,9 @@ func (s *Service) Accept(ctx context.Context, identity auth.Identity, token stri
 	}
 	if err != nil {
 		return s.deps.Classify(err)
+	}
+	if recovery && invitation.State != "accepted" {
+		return auth.ErrHostedIdentity
 	}
 	var stored accessstore.Invitation
 	err = s.read(ctx, s.deps.Organization, func(r tenantstore.Reader) error {
