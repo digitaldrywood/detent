@@ -206,27 +206,66 @@ func workflowRefPath(sourceRoot string, workflowPath string) (string, error) {
 		return "", errors.New("workflow path must not be blank")
 	}
 
-	if filepath.IsAbs(workflowPath) {
-		sourceRoot, err := filepath.Abs(sourceRoot)
-		if err != nil {
-			return "", fmt.Errorf("resolve source root: %w", err)
+	root, err := filepath.Abs(sourceRoot)
+	if err != nil {
+		return "", fmt.Errorf("resolve source root: %w", err)
+	}
+	workflowPath = filepath.Clean(workflowPath)
+	if !filepath.IsAbs(workflowPath) {
+		if !filepath.IsLocal(workflowPath) || workflowPath == "." {
+			return "", errUnsafeWorkflowPath
 		}
-		workflowPath, err = filepath.Abs(workflowPath)
-		if err != nil {
-			return "", fmt.Errorf("resolve workflow path: %w", err)
-		}
-		rel, err := filepath.Rel(sourceRoot, workflowPath)
-		if err != nil {
-			return "", fmt.Errorf("relativize workflow path: %w", err)
-		}
-		workflowPath = rel
+		workflowPath = filepath.Join(root, workflowPath)
 	}
 
-	workflowPath = filepath.Clean(workflowPath)
-	if workflowPath == "." || workflowPath == ".." || strings.HasPrefix(workflowPath, ".."+string(filepath.Separator)) {
+	resolvedRoot, err := resolveWorkflowFilesystemPath(root)
+	if err != nil {
+		return "", fmt.Errorf("resolve source root: %w", err)
+	}
+	resolvedWorkflow, err := resolveWorkflowFilesystemPath(workflowPath)
+	if err != nil {
+		return "", fmt.Errorf("resolve workflow path: %w", err)
+	}
+	relative, err := filepath.Rel(resolvedRoot, resolvedWorkflow)
+	if err != nil || relative == "." || !filepath.IsLocal(relative) {
 		return "", errUnsafeWorkflowPath
 	}
-	return filepath.ToSlash(workflowPath), nil
+
+	for _, checkout := range []string{root, resolvedRoot} {
+		if configured, err := filepath.Rel(checkout, workflowPath); err == nil && filepath.IsLocal(configured) {
+			return filepath.ToSlash(configured), nil
+		}
+	}
+
+	for parent := filepath.Dir(workflowPath); parent != filepath.Dir(parent); parent = filepath.Dir(parent) {
+		if resolved, err := filepath.EvalSymlinks(parent); err == nil && resolved == resolvedRoot {
+			if configured, err := filepath.Rel(parent, workflowPath); err == nil {
+				return filepath.ToSlash(configured), nil
+			}
+		}
+	}
+	return filepath.ToSlash(relative), nil
+}
+
+func resolveWorkflowFilesystemPath(filename string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(filename)
+	if !errors.Is(err, os.ErrNotExist) {
+		return resolved, err
+	}
+	if _, statErr := os.Lstat(filename); statErr == nil {
+		return "", errUnsafeWorkflowPath
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return "", statErr
+	}
+	parent := filepath.Dir(filename)
+	if parent == filename {
+		return "", err
+	}
+	resolvedParent, err := resolveWorkflowFilesystemPath(parent)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(resolvedParent, filepath.Base(filename)), nil
 }
 
 func (s workflowGitRefSource) load(ctx context.Context) (workflowconfig.Workflow, string, error) {
