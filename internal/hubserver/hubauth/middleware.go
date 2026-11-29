@@ -2,11 +2,13 @@ package hubauth
 
 import (
 	"context"
+	"errors"
 	"net/http"
 
 	"github.com/labstack/echo/v4"
 
 	"github.com/digitaldrywood/detent/internal/auth"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -28,7 +30,7 @@ func RequestScope(c echo.Context) hubapi.Scope {
 
 func (s *Authenticator) Native(options NativeMiddlewareOptions, roles ...TokenScope) echo.MiddlewareFunc {
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
-		return s.RequireAPI(options.API, roles...)(func(c echo.Context) error {
+		handle := func(c echo.Context) error {
 			if err := options.Authorize(c); err != nil {
 				return options.API.Error(c, err)
 			}
@@ -44,7 +46,32 @@ func (s *Authenticator) Native(options NativeMiddlewareOptions, roles ...TokenSc
 				}
 			}
 			return next(c)
+		}
+		authorized := s.RequireAPI(options.API, roles...)(func(c echo.Context) error {
+			request := c.Request()
+			ctx := request.Context()
+			credential, _ := RequestCredential(c)
+			if credential.Hosted != nil && credential.Hosted.SupportActor != "" {
+				corestore.StopReadReplay(ctx)
+			}
+			err := handle(c)
+			if errors.Is(err, corestore.ErrStorageUnavailable) && !c.Response().Committed && corestore.TakeReadReplay(ctx) {
+				c.SetRequest(request)
+				return handle(c)
+			}
+			return err
 		})
+		return func(c echo.Context) error {
+			if request := c.Request(); request.Method == http.MethodGet && request.ContentLength == 0 {
+				c.SetRequest(request.WithContext(corestore.WithReadReplay(request.Context())))
+			}
+			err := authorized(c)
+			if errors.Is(err, corestore.ErrStorageUnavailable) && !c.Response().Committed {
+				corestore.StopReadReplay(c.Request().Context())
+				return options.API.Error(c, err)
+			}
+			return err
+		}
 	}
 }
 

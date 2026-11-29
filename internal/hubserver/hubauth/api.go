@@ -8,6 +8,7 @@ import (
 	"github.com/labstack/echo/v4"
 
 	"github.com/digitaldrywood/detent/internal/apikey"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 )
@@ -15,7 +16,16 @@ import (
 func (s *Authenticator) RequireAPI(options APIOptions, allowed ...TokenScope) echo.MiddlewareFunc {
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
 		return func(c echo.Context) error {
-			credential, status, err := s.AuthenticateRequest(c.Request().Context(), c)
+			ctx := c.Request().Context()
+			credential, status, err := s.AuthenticateRequest(ctx, c)
+			if errors.Is(err, corestore.ErrStorageUnavailable) {
+				if corestore.TakeReadReplay(ctx) {
+					credential, status, err = s.AuthenticateRequest(ctx, c)
+				}
+				if errors.Is(err, corestore.ErrStorageUnavailable) {
+					return options.Error(c, err)
+				}
+			}
 			if err != nil {
 				if options.IsNotFound(err) {
 					return options.Error(c, err)

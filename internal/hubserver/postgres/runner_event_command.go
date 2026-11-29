@@ -125,5 +125,5 @@ func (r *Repository) ReadRunnerAuthority(ctx context.Context, input tenantauth.R
 	batch := new(pgx.Batch)
 	batch.Queue(`SELECT coalesce((SELECT least(r.capacity_limit,m.capacity) FROM runner_identities r JOIN api_tokens t ON t.organization_id=r.organization_id AND t.id=r.token_id JOIN machines m ON m.organization_id=r.organization_id AND m.id=r.machine_id WHERE r.organization_id=$1 AND t.token_hash=$2),0)`, input.Organization, input.CredentialHash).QueryRow(func(row pgx.Row) error { return row.Scan(&capacity) })
 	scope, err := tenantauth.New(r.runtime.pools, now).ReadTenantAuthorityBatch(ctx, input, batch)
-	return scope, capacity, err
+	return scope, capacity, mapError(ctx, err)
 }
