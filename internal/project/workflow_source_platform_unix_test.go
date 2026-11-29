@@ -41,6 +41,16 @@ func TestLoadWorkflowWithSymlinkedSourceRoot(t *testing.T) {
 	if err := os.Symlink(outside, filepath.Join(repo, "linked-outside")); err != nil {
 		t.Fatal(err)
 	}
+	nested := filepath.Join(outside, "nested")
+	if err := os.Mkdir(nested, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(nested, filepath.Join(repo, "linked-nested")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(repo, "directory"), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Rename(workflow, filepath.Join(repo, "renamed.md")); err != nil {
 		t.Fatal(err)
 	}
@@ -60,6 +70,11 @@ func TestLoadWorkflowWithSymlinkedSourceRoot(t *testing.T) {
 		{name: "relative symlink escape", root: alias, workflow: filepath.Join("linked-outside", "WORKFLOW.md"), wantErr: errUnsafeWorkflowPath},
 		{name: "missing file through symlink escape", root: alias, workflow: filepath.Join("linked-outside", "missing", "WORKFLOW.md"), wantErr: errUnsafeWorkflowPath},
 		{name: "parent traversal", root: alias, workflow: filepath.Join("..", "WORKFLOW.md"), wantErr: errUnsafeWorkflowPath},
+		{name: "parent traversal inside checkout", root: alias, workflow: "directory/../WORKFLOW.md"},
+		{name: "absolute symlink parent traversal", root: alias, workflow: alias + "/linked-nested/../WORKFLOW.md", wantErr: errUnsafeWorkflowPath},
+		{name: "relative symlink parent traversal", root: alias, workflow: "linked-nested/../WORKFLOW.md", wantErr: errUnsafeWorkflowPath},
+		{name: "missing workflow after symlink parent traversal", root: alias, workflow: "linked-nested/../docs/WORKFLOW.md", wantErr: errUnsafeWorkflowPath},
+		{name: "source root symlink parent traversal", root: alias + "/linked-nested/..", workflow: "WORKFLOW.md", wantErr: errUnsafeWorkflowPath},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			workflow, err := LoadWorkflow(globalconfig.Project{Workdir: test.root, Workflow: test.workflow, WorkflowRef: "HEAD"})

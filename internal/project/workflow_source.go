@@ -206,17 +206,23 @@ func workflowRefPath(sourceRoot string, workflowPath string) (string, error) {
 		return "", errors.New("workflow path must not be blank")
 	}
 
+	if err := validateWorkflowParentTraversal(sourceRoot); err != nil {
+		return "", fmt.Errorf("resolve source root: %w", err)
+	}
 	root, err := filepath.Abs(sourceRoot)
 	if err != nil {
 		return "", fmt.Errorf("resolve source root: %w", err)
 	}
-	workflowPath = filepath.Clean(workflowPath)
 	if !filepath.IsAbs(workflowPath) {
-		if !filepath.IsLocal(workflowPath) || workflowPath == "." {
+		if !filepath.IsLocal(workflowPath) {
 			return "", errUnsafeWorkflowPath
 		}
-		workflowPath = filepath.Join(root, workflowPath)
+		workflowPath = root + string(filepath.Separator) + workflowPath
 	}
+	if err := validateWorkflowParentTraversal(workflowPath); err != nil {
+		return "", err
+	}
+	workflowPath = filepath.Clean(workflowPath)
 
 	resolvedRoot, err := resolveWorkflowFilesystemPath(root)
 	if err != nil {
@@ -245,6 +251,25 @@ func workflowRefPath(sourceRoot string, workflowPath string) (string, error) {
 		}
 	}
 	return filepath.ToSlash(relative), nil
+}
+
+func validateWorkflowParentTraversal(filename string) error {
+	volume := filepath.VolumeName(filename)
+	components := "/" + filepath.ToSlash(filename[len(volume):]) + "/"
+	lastParent := strings.LastIndex(components, "/../")
+	if lastParent < 0 {
+		return nil
+	}
+	parent := filename[:len(volume)+lastParent+len("..")]
+	resolved, err := filepath.EvalSymlinks(parent)
+	if err != nil {
+		return errUnsafeWorkflowPath
+	}
+	cleaned, err := filepath.EvalSymlinks(filepath.Clean(parent))
+	if err != nil || cleaned != resolved {
+		return errUnsafeWorkflowPath
+	}
+	return nil
 }
 
 func resolveWorkflowFilesystemPath(filename string) (string, error) {
