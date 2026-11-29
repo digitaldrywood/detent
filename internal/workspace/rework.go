@@ -72,7 +72,7 @@ func reworkWorktreeDirty(ctx context.Context, path string) (bool, error) {
 	return status != "", err
 }
 
-func reworkHasUnstagedChanges(ctx context.Context, path string) (bool, error) {
+func reworkHasUnstagedChanges(ctx context.Context, path string) (_ bool, resultErr error) {
 	indexPath, err := gitPathFor(ctx, path, "index")
 	if err != nil {
 		return false, err
@@ -81,12 +81,12 @@ func reworkHasUnstagedChanges(ctx context.Context, path string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	defer index.Close()
+	defer func() { resultErr = errors.Join(resultErr, index.Close()) }()
 	scratch, err := os.CreateTemp("", "detent-rework-index-")
 	if err != nil {
 		return false, err
 	}
-	defer os.Remove(scratch.Name())
+	defer func() { resultErr = errors.Join(resultErr, os.Remove(scratch.Name())) }()
 	_, copyErr := io.Copy(scratch, index)
 	if err := errors.Join(copyErr, scratch.Close()); err != nil {
 		return false, err
@@ -778,7 +778,7 @@ func recordWorktreeReworkBase(ctx context.Context, path, requestedTarget, resolv
 
 func (l *LocalGit) resolveReworkFetchRepository(ctx context.Context, path, remote string, issue Issue) (string, error) {
 	if configured := strings.TrimSpace(issue.PublicationRepository); configured != "" {
-		repository := gitexec.PublicationRepository("", configured)
+		repository := gitexec.PublicationRepositoryContext(ctx, "", configured)
 		if repository == "" {
 			return "", refuse(LandRefusalProtected, "the configured project publication repository cannot be resolved")
 		}
@@ -1193,9 +1193,8 @@ func openRegularGitFile(path string) (*os.File, os.FileInfo, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	defer root.Close()
-	linfo, err := root.Lstat(name)
-	if err != nil {
+	linfo, statErr := root.Lstat(name)
+	if err := errors.Join(statErr, root.Close()); err != nil {
 		return nil, nil, err
 	}
 	if !linfo.Mode().IsRegular() {
@@ -1207,12 +1206,10 @@ func openRegularGitFile(path string) (*os.File, os.FileInfo, error) {
 	}
 	info, err := file.Stat()
 	if err != nil {
-		file.Close()
-		return nil, nil, err
+		return nil, nil, errors.Join(err, file.Close())
 	}
 	if !info.Mode().IsRegular() || !os.SameFile(linfo, info) {
-		file.Close()
-		return nil, nil, fmt.Errorf("%w: git metadata file is not regular", ErrMergeResolutionInvalid)
+		return nil, nil, errors.Join(fmt.Errorf("%w: git metadata file is not regular", ErrMergeResolutionInvalid), file.Close())
 	}
 	return file, info, nil
 }
@@ -1222,8 +1219,8 @@ func readRegularGitFile(path string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer file.Close()
-	return io.ReadAll(file)
+	data, readErr := io.ReadAll(file)
+	return data, errors.Join(readErr, file.Close())
 }
 
 func hashRegularGitFile(h io.Writer, path string, buf []byte) error {
@@ -1234,17 +1231,16 @@ func hashRegularGitFile(h io.Writer, path string, buf []byte) error {
 	if err != nil {
 		return err
 	}
-	defer file.Close()
-	_, err = io.CopyBuffer(h, file, buf)
-	return err
+	_, copyErr := io.CopyBuffer(h, file, buf)
+	return errors.Join(copyErr, file.Close())
 }
 
-func readRegularGitFirstLine(path string) (string, error) {
+func readRegularGitFirstLine(path string) (_ string, resultErr error) {
 	file, _, err := openRegularGitFile(path)
 	if err != nil {
 		return "", err
 	}
-	defer file.Close()
+	defer func() { resultErr = errors.Join(resultErr, file.Close()) }()
 	line, err := bufio.NewReader(io.LimitReader(file, 4096)).ReadString('\n')
 	if err != nil && !errors.Is(err, io.EOF) {
 		return "", err
@@ -1252,7 +1248,7 @@ func readRegularGitFirstLine(path string) (string, error) {
 	return strings.TrimRight(line, "\r\n"), nil
 }
 
-func gitIndexChecksum(ctx context.Context, path string) (string, error) {
+func gitIndexChecksum(ctx context.Context, path string) (_ string, resultErr error) {
 	indexPath, err := gitPathFor(ctx, path, "index")
 	if err != nil {
 		return "", err
@@ -1264,7 +1260,7 @@ func gitIndexChecksum(ctx context.Context, path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer file.Close()
+	defer func() { resultErr = errors.Join(resultErr, file.Close()) }()
 	h := sha256.New()
 	if _, err := io.CopyBuffer(h, file, make([]byte, 32*1024)); err != nil {
 		return "", err
@@ -1377,7 +1373,7 @@ func pausedRebaseSnapshot(ctx context.Context, path string) (rebaseSnapshot, err
 	}, nil
 }
 
-func verifyActiveApplyPatchMatchesCommit(ctx context.Context, path, patchPath, commitSHA string) error {
+func verifyActiveApplyPatchMatchesCommit(ctx context.Context, path, patchPath, commitSHA string) (resultErr error) {
 	file, _, err := openRegularGitFile(patchPath)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -1385,7 +1381,7 @@ func verifyActiveApplyPatchMatchesCommit(ctx context.Context, path, patchPath, c
 	if err != nil {
 		return err
 	}
-	defer file.Close()
+	defer func() { resultErr = errors.Join(resultErr, file.Close()) }()
 	var prefix [5]byte
 	n, rErr := file.Read(prefix[:])
 	if rErr != nil && !errors.Is(rErr, io.EOF) {
@@ -1400,12 +1396,12 @@ func verifyActiveApplyPatchMatchesCommit(ctx context.Context, path, patchPath, c
 	return verifyApplyPatchFileMatchesCommit(ctx, path, file, commitSHA, bytes.HasPrefix(prefix[:n], []byte("From ")))
 }
 
-func verifyApplyPatchMatchesCommit(ctx context.Context, path, patchPath, commitSHA string, isMail bool) error {
+func verifyApplyPatchMatchesCommit(ctx context.Context, path, patchPath, commitSHA string, isMail bool) (resultErr error) {
 	file, _, err := openRegularGitFile(patchPath)
 	if err != nil {
 		return err
 	}
-	defer file.Close()
+	defer func() { resultErr = errors.Join(resultErr, file.Close()) }()
 	return verifyApplyPatchFileMatchesCommit(ctx, path, file, commitSHA, isMail)
 }
 

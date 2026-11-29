@@ -378,7 +378,7 @@ func RunReviewRecovery(t *testing.T, factories Constructors) {
 								return nil, err
 							}
 							if committed.ID != mutation.SessionID || committed.Revision != mutation.ExpectedRevision+1 || committed.Finalization == nil || !committed.Finalization.Input.Equal(*mutation.Finalization) || !committed.Finalization.Finished || !committed.Finalization.UsageRecorded || !committed.Finalization.PhaseRecorded {
-								return nil, errors.New("Hub did not commit the session finalization before the acknowledgment was lost")
+								return nil, errors.New("session finalization did not commit before the acknowledgment was lost")
 							}
 							committedFinalizationRevision.Store(committed.Revision)
 							return nil, errors.New("committed session finalization response unavailable")
