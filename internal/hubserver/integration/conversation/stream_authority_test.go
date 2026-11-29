@@ -102,6 +102,7 @@ func TestConversationStreamRefreshesEntryKeyAuthorityPostgres(t *testing.T) {
 		name   string
 		change string
 		replay bool
+		stall  bool
 		want   string
 	}{
 		{name: "revoked", change: "revoke", want: conversations.ConversationClosedAccessRevoked},
@@ -111,6 +112,8 @@ func TestConversationStreamRefreshesEntryKeyAuthorityPostgres(t *testing.T) {
 		{name: "replay_blocked", change: "block", replay: true, want: conversations.ConversationClosedAccessRevoked},
 		{name: "replay_narrowed", change: "narrow", replay: true, want: conversations.ConversationClosedAccessRevoked},
 		{name: "replay_unavailable", change: "unavailable", replay: true, want: conversations.ConversationClosedServerError},
+		{name: "stalled_replay_revoked", change: "revoke", replay: true, stall: true, want: conversations.ConversationClosedAccessRevoked},
+		{name: "stalled_replay_blocked", change: "block", replay: true, stall: true, want: conversations.ConversationClosedAccessRevoked},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			owner, key, principal := seedStreamKey(t, platform, hub, test.name, removed, retained)
@@ -120,8 +123,12 @@ func TestConversationStreamRefreshesEntryKeyAuthorityPostgres(t *testing.T) {
 			handler := hub.Handler()
 			var boundary int64
 			if test.replay {
-				boundary = target.append(t, "Last update of page one", replayPageSize-2)
-				target.append(t, "Protected backlog from before the authority changed", 0)
+				pauseAt := replayPageSize
+				if test.stall {
+					pauseAt = replayPageSize / 2
+				}
+				boundary = target.append(t, "Last update before pause", pauseAt-2)
+				target.append(t, "Protected backlog from before the authority changed", replayPageSize-pauseAt)
 				handler, release = pauseConversationReplay(handler, target.path+"/events", boundary)
 			}
 			server := httptest.NewServer(handler)
@@ -155,8 +162,9 @@ func TestConversationStreamRefreshesEntryKeyAuthorityPostgres(t *testing.T) {
 				for seq := target.ready + 1; seq < boundary; seq++ {
 					stream.requireUpdate(t, "Earlier retained update", seq)
 				}
-				stream.requireUpdate(t, "Last update of page one", boundary)
+				stream.requireUpdate(t, "Last update before pause", boundary)
 			}
+			before := authority.reads.Load()
 			var err error
 			switch test.change {
 			case "revoke":
@@ -172,12 +180,20 @@ func TestConversationStreamRefreshesEntryKeyAuthorityPostgres(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if test.stall {
+				clock.Advance(30 * time.Second)
+			}
 			if test.replay {
 				release()
 			} else {
 				patchStreamTitle(t, hub, owner, target, "Protected live update")
 			}
 			stream.requireClosed(t, test.want)
+			if test.stall {
+				if got := authority.reads.Load() - before; got != 1 {
+					t.Fatalf("platform key reads after the page expired = %d, want 1", got)
+				}
+			}
 
 			patchStreamTitle(t, hub, owner, keep, "Retained project live update")
 			if test.change == "narrow" {
@@ -189,34 +205,46 @@ func TestConversationStreamRefreshesEntryKeyAuthorityPostgres(t *testing.T) {
 		})
 	}
 
-	t.Run("replay_across_pages_then_follow", func(t *testing.T) {
-		owner, key, principal := seedStreamKey(t, platform, hub, "resume", retained)
-		target := seedStreamConversation(t, hub.Hub, hub.Primary, retained, principal, conversation.VisibilityPrivate)
-		last := target.append(t, "Retained event beyond the replay page", 2*replayPageSize)
-		handler, release := pauseConversationReplay(hub.Handler(), target.path+"/events", last)
-		server := httptest.NewServer(handler)
-		t.Cleanup(server.Close)
-		t.Cleanup(release)
-		before := authority.reads.Load()
-		stream := openKeyEventStream(t, server, hub, target, owner, key)
-		stream.requireUpdate(t, "ready", target.ready)
-		for {
-			frame := stream.next(t)
-			if frame.kind != conversation.EventConversationUpdated {
-				t.Fatalf("replay stopped before %d: %+v", last, frame)
+	for _, test := range []struct {
+		name      string
+		stallAt   int64
+		wantReads int64
+	}{
+		{name: "replay_across_pages_then_follow", wantReads: 3},
+		{name: "stalled_replay_resumes_then_follows", stallAt: replayPageSize / 2, wantReads: 4},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			owner, key, principal := seedStreamKey(t, platform, hub, test.name, retained)
+			target := seedStreamConversation(t, hub.Hub, hub.Primary, retained, principal, conversation.VisibilityPrivate)
+			last := target.append(t, "Retained event beyond the replay page", 548)
+			handler, release := pauseConversationReplay(hub.Handler(), target.path+"/events", last)
+			resume := func() {}
+			if test.stallAt != 0 {
+				handler, resume = pauseConversationReplay(handler, target.path+"/events", test.stallAt)
 			}
-			if frame.cursor == last {
-				frame.requireTitle(t, "Retained event beyond the replay page")
-				break
+			server := httptest.NewServer(handler)
+			t.Cleanup(server.Close)
+			t.Cleanup(release)
+			t.Cleanup(resume)
+			before := authority.reads.Load()
+			stream := openKeyEventStream(t, server, hub, target, owner, key)
+			stream.requireUpdate(t, "ready", target.ready)
+			for seq := target.ready + 1; seq < last; seq++ {
+				stream.requireUpdate(t, "Earlier retained update", seq)
+				if seq == test.stallAt {
+					clock.Advance(30 * time.Second)
+					resume()
+				}
 			}
-		}
-		if got := authority.reads.Load() - before; got != 3 {
-			t.Fatalf("platform key reads for three replay pages = %d, want 3", got)
-		}
-		release()
-		patchStreamTitle(t, hub, owner, target, "Live event after replay")
-		stream.requireUpdate(t, "Live event after replay", 0)
-	})
+			stream.requireUpdate(t, "Retained event beyond the replay page", last)
+			if got := authority.reads.Load() - before; got != test.wantReads {
+				t.Fatalf("platform key reads during replay = %d, want %d", got, test.wantReads)
+			}
+			release()
+			patchStreamTitle(t, hub, owner, target, "Live event after replay")
+			stream.requireUpdate(t, "Live event after replay", 0)
+		})
+	}
 }
 
 type streamKeyAuthority struct {
