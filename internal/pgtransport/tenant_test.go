@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"go.uber.org/goleak"
 
@@ -173,6 +174,48 @@ func TestInitialReadRecoversAfterColumnTypeChange(t *testing.T) {
 		t.Fatalf("pending write persisted=%t, err=%v", persisted, err)
 	}
 
+}
+
+func TestReadAfterStorageUnavailableUsesFreshConnection(t *testing.T) {
+	admin, config := fixture(t)
+	config.MaxConns = 1
+	if _, err := admin.ExecContext(t.Context(), `
+		CREATE FUNCTION test_read_outage(failed_pid integer) RETURNS integer
+		LANGUAGE plpgsql AS $$
+		BEGIN
+			IF pg_backend_pid() = failed_pid THEN
+				RAISE EXCEPTION USING ERRCODE = '53200', MESSAGE = 'fixture read outage';
+			END IF;
+			RETURN pg_backend_pid();
+		END;
+		$$
+	`); err != nil {
+		t.Fatal(err)
+	}
+	pools := openPools(t, config, nil)
+	ctx := t.Context()
+	options := pgtransport.Options{ReadOnly: true}
+	tx := begin(t, pools, options)
+	var failedPID, retryPID int
+	if err := tx.QueryRow(ctx, "SELECT pg_backend_pid()").Scan(&failedPID); err != nil {
+		t.Fatal(err)
+	}
+	const query = "SELECT test_read_outage($1)"
+	err := tx.QueryRow(ctx, query, failedPID).Scan(&retryPID)
+	var outage *pgconn.PgError
+	if !errors.As(err, &outage) || outage.Code != "53200" || outage.Severity != "ERROR" {
+		t.Fatalf("initial read = %v, want statement-level 53200", err)
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	retry := begin(t, pools, options)
+	if err := retry.QueryRow(ctx, query, failedPID).Scan(&retryPID); err != nil || retryPID == failedPID || retryPID == 0 {
+		t.Fatalf("read retry after backend %d: pid=%d err=%v", failedPID, retryPID, err)
+	}
+	if err := retry.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestCommitRejectsAbortedTransaction(t *testing.T) {

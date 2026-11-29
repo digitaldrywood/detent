@@ -30,6 +30,15 @@ func SQLState(err error) State {
 	return ""
 }
 
+func (s State) Unavailable() bool {
+	switch s {
+	case "57P01", "57P02", "57P03", "53200", "08000", "08003", "08006", "08007":
+		return true
+	default:
+		return false
+	}
+}
+
 func Classify(err error) State {
 	if state := SQLState(err); state != "" {
 		return state

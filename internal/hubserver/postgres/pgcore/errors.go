@@ -40,23 +40,22 @@ func MapError(ctx context.Context, err error) error {
 	if errors.As(err, &mapped) {
 		return err
 	}
-	var state interface{ SQLState() string }
-	if errors.As(err, &state) {
+	if state := pgtransport.SQLState(err); state != "" {
 		var domain error
-		switch state.SQLState() {
-		case "23505":
-			domain = corestore.ErrUniqueViolation
-		case "40001", "40P01":
-			domain = corestore.ErrSerializationFailure
-		case "57P01", "57P02", "57P03", "53200", "08000", "08003", "08006", "08007":
+		switch {
+		case state.Unavailable():
 			domain = corestore.ErrStorageUnavailable
-		case "57014":
+		case state == pgtransport.Unique:
+			domain = corestore.ErrUniqueViolation
+		case state == pgtransport.Serialization || state == pgtransport.Deadlock:
+			domain = corestore.ErrSerializationFailure
+		case state == pgtransport.Cancel:
 			domain = ctx.Err()
 			if domain == nil {
 				domain = context.Canceled
 			}
 		}
-		return &storageError{cause: err, domain: domain, state: state.SQLState()}
+		return &storageError{cause: err, domain: domain, state: string(state)}
 	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		return &storageError{cause: err, domain: corestore.ErrNotFound}
