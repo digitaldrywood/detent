@@ -2216,14 +2216,24 @@ func (l *LocalGit) verifyReworkBranch(ctx context.Context, info Info, issue Issu
 }
 
 func reworkConflictPaths(ctx context.Context, path string) ([]string, error) {
-	output, err := runGitAtWithEnv(ctx, path, []string{"GIT_OPTIONAL_LOCKS=0"}, "diff", "--name-only", "--diff-filter=U", "-z")
+	output, err := runGitAtWithEnv(ctx, path, []string{"GIT_OPTIONAL_LOCKS=0"}, "ls-files", "--unmerged", "-z")
 	if err != nil {
 		return nil, err
 	}
-	if output == "" {
-		return nil, nil
+	var paths []string
+	for entry := range strings.SplitSeq(output, "\x00") {
+		if entry == "" {
+			continue
+		}
+		_, name, ok := strings.Cut(entry, "\t")
+		if !ok || name == "" {
+			return nil, errors.New("read unmerged index: invalid entry")
+		}
+		if len(paths) == 0 || paths[len(paths)-1] != name {
+			paths = append(paths, name)
+		}
 	}
-	return strings.Split(strings.TrimSuffix(output, "\x00"), "\x00"), nil
+	return paths, nil
 }
 
 func reworkRebaseResult(ctx context.Context, path string, rebaseErr error) (MergePrepareResult, error) {

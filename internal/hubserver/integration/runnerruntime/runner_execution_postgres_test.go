@@ -86,14 +86,17 @@ func (h *runnerExecutionHost) ProviderObservations() func() ([]providercapacity.
 
 type runnerLostAcknowledgment struct {
 	next http.RoundTripper
+	err  error
 	drop atomic.Bool
+	lost atomic.Int32
 }
 
 func (t *runnerLostAcknowledgment) RoundTrip(request *http.Request) (*http.Response, error) {
 	response, err := t.next.RoundTrip(request)
 	if err == nil && request.Method == http.MethodPost && strings.HasSuffix(request.URL.Path, "/events") && response.StatusCode == http.StatusOK && t.drop.Swap(false) {
 		_ = response.Body.Close()
-		return nil, errors.New("lost acknowledgment after Hub commit")
+		t.lost.Add(1)
+		return nil, t.err
 	}
 	return response, err
 }
@@ -105,7 +108,9 @@ func TestPostgresNativeExecutionRestartUsesHubReceipts(t *testing.T) {
 		t.Fatal(err)
 	}
 	for index, lease := range f.Leases {
-		fault := &runnerLostAcknowledgment{next: &http.Transport{}}
+		transport := &http.Transport{}
+		t.Cleanup(transport.CloseIdleConnections)
+		fault := &runnerLostAcknowledgment{next: transport, err: errors.New("lost acknowledgment after Hub commit")}
 		client, err := api.New(api.Config{URL: f.Server.URL, TokenSource: func() string { return f.Tokens[index] }, HTTPClient: &http.Client{Transport: fault}})
 		if err != nil {
 			t.Fatal(err)
@@ -139,19 +144,23 @@ func TestPostgresNativeExecutionRestartUsesHubReceipts(t *testing.T) {
 			t.Fatal(err)
 		}
 		observed := tracker.NativeUsage{Provider: "example", Model: "example-model", SourceID: fmt.Sprintf("session_%d", sessionID), UsageKind: "incremental", Revision: 1, From: time.Now().UTC(), Input: 10, Output: 2, Currency: "USD", BillingMode: "metered"}
+		fault.drop.Store(true)
 		if err := first.(runner.UsageExecution).RecordUsage(t.Context(), observed); err != nil {
+			t.Fatal(err)
+		}
+		runtime := first.(runner.RuntimeExecution)
+		if err := runtime.ObserveRuntime(t.Context(), tracker.NativeRuntimeObservation{Phase: "implementation", HeartbeatAt: time.Now().UTC()}); err != nil && !errors.Is(err, fault.err) {
 			t.Fatal(err)
 		}
 		observed.Input, observed.Output, observed.Revision = 15, 3, 2
+		if fault.lost.Load() != 1 {
+			t.Fatal("runtime observation did not exercise lost publication acknowledgment")
+		}
 		if err := first.(runner.UsageExecution).RecordUsage(t.Context(), observed); err != nil {
 			t.Fatal(err)
 		}
-		fault.drop.Store(true)
-		if err := first.(runner.RuntimeExecution).ObserveRuntime(t.Context(), tracker.NativeRuntimeObservation{Phase: "implementation", HeartbeatAt: time.Now().UTC()}); err != nil {
+		if err := runtime.ObserveRuntime(t.Context(), tracker.NativeRuntimeObservation{Phase: "validation", HeartbeatAt: time.Now().UTC()}); err != nil {
 			t.Fatal(err)
-		}
-		if fault.drop.Load() {
-			t.Fatal("runtime observation did not exercise lost acknowledgement")
 		}
 		retained, err := native.IssueTokenSpend(t.Context(), store.IssueIdentity{IssueID: string(lease.WorkItemID)})
 		if err != nil || retained.InputTokens != 15 || retained.OutputTokens != 3 {

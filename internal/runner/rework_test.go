@@ -16,8 +16,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
-
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/failureattribution"
@@ -27,6 +25,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/runner/internal/gitfixture"
 	"github.com/digitaldrywood/detent/internal/runner/runnertest"
+	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
@@ -80,17 +79,18 @@ func TestReworkPreparationOutcome(t *testing.T) {
 
 type resolvingReworkAgent struct {
 	fakeCodexClient
-	preserved     bool
-	unresolved    bool
-	staged        bool
-	signer        string
-	beforeHead    string
-	reviewCalls   int
-	reviewVerdict string
-	beforeStage   func()
-	afterStage    func()
-	correctSource func(context.Context, AgentTurnRequest, int) error
-	t             *testing.T
+	preserved      bool
+	allowConflicts bool
+	unresolved     bool
+	staged         bool
+	signer         string
+	beforeHead     string
+	reviewCalls    int
+	reviewVerdict  string
+	beforeStage    func()
+	afterStage     func()
+	correctSource  func(context.Context, AgentTurnRequest, int) error
+	t              *testing.T
 }
 
 func (a *resolvingReworkAgent) RunTurn(ctx context.Context, req AgentTurnRequest, update AgentUpdateHandler) (AgentTurnResult, error) {
@@ -120,7 +120,7 @@ func (a *resolvingReworkAgent) RunTurn(ctx context.Context, req AgentTurnRequest
 			return AgentTurnResult{}, err
 		}
 		_, targetErr := os.Stat(filepath.Join(req.Workspace, "target-fix.md"))
-		if len(conflicts) != 0 || targetErr != nil {
+		if !a.allowConflicts && (len(conflicts) != 0 || targetErr != nil) {
 			return AgentTurnResult{}, update(AgentUpdate{Type: AgentUpdateMessageDelta, Delta: "\n```detent-status\nschema: 1\nstatus: blocked\nreason_code: stale_base\nblockers: []\nhuman_action: null\n```"})
 		}
 		return AgentTurnResult{ThreadID: "native-rework", TurnID: "1"}, nil
@@ -720,7 +720,7 @@ func TestNativeReworkFinalizesBeforeImmutableEvidence(t *testing.T) {
 			if test.lateConflict {
 				stageFile(info.Path, "repair.md", "preserved staged progress\n")
 			}
-			agent := &resolvingReworkAgent{preserved: test.resolvedPause, unresolved: test.unresolved, staged: test.staged, signer: signer, t: t}
+			agent := &resolvingReworkAgent{preserved: test.resolvedPause, allowConflicts: test.pausedLaterConflict, unresolved: test.unresolved, staged: test.staged, signer: signer, t: t}
 			if test.signingFail {
 				agent.signer = ""
 				agent.afterStage = func() {
@@ -1155,6 +1155,9 @@ func TestNativeReworkFinalizesBeforeImmutableEvidence(t *testing.T) {
 					return
 				}
 				if execution.validation == nil {
+					if preparation, ok := errors.AsType[*workspace.ReworkPreparationError](err); ok {
+						t.Errorf("underlying rework preparation error: %v", preparation.Err)
+					}
 					t.Fatalf("resolved paused replay never reached the final gate: %v, checkpoint=%+v", err, execution.checkpoint)
 				}
 				head := strings.TrimSpace(runRunnerGit(t, info.Path, "rev-parse", "HEAD"))
