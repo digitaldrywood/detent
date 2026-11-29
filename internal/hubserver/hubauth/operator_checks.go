@@ -52,7 +52,7 @@ func (s *Authenticator) CurrentAuthority(ctx context.Context, credential Credent
 		if credential.HostedKeyScope != "" && !KeyAllows(credential.HostedKeyScope, requirement.Scope) {
 			return operatortool.ErrAccessDenied
 		}
-		if requirement.OrganizationWide && credential.Hosted == nil && credential.NativeOnly {
+		if requirement.OrganizationWide && (credential.EntryKey.RestrictsProjects() || credential.Hosted == nil && credential.NativeOnly) {
 			return operatortool.ErrAccessDenied
 		}
 		if requirement.ResourceKind == "runners" {

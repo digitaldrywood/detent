@@ -50,11 +50,7 @@ func operatorCatalog(ctx context.Context) (operatorCatalogAuthority, error) {
 }
 
 func (s *Service) catalogBillingCredential(ctx context.Context, kind string, write bool) (hubapi.APICredential, error) {
-	scope := apikey.ScopeRead
-	if write {
-		scope = apikey.ScopeWrite
-	}
-	if _, err := s.authorizeCatalog(ctx, operatortool.Requirement{Scope: scope, ResourceKind: kind}); err != nil {
+	if _, err := s.authorizeCatalog(ctx, billingRequirement(kind, write)); err != nil {
 		return hubapi.APICredential{}, err
 	}
 	catalog, err := operatorCatalog(ctx)
@@ -85,7 +81,7 @@ func (s *Service) authorizeCatalog(ctx context.Context, requirement operatortool
 		}
 		return ctx, nil
 	}
-	if credential.HostedKeyScope != "" && !hubscope.HostedKeyAllows(credential.HostedKeyScope, requirement.Scope) || requirement.OrganizationWide && credential.Hosted == nil && credential.NativeOnly {
+	if credential.HostedKeyScope != "" && !hubscope.HostedKeyAllows(credential.HostedKeyScope, requirement.Scope) || requirement.OrganizationWide && (credential.EntryKey.RestrictsProjects() || credential.Hosted == nil && credential.NativeOnly) {
 		return ctx, operatortool.ErrAccessDenied
 	}
 	if requirement.ResourceKind == "runners" {

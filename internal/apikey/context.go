@@ -52,6 +52,10 @@ func (k KeyAuthority) Allows(project string) bool {
 	return k.Valid() && k.ProjectContext.Allows(project) && !slices.Contains(k.BlockedProjects, project)
 }
 
+func (k *KeyAuthority) RestrictsProjects() bool {
+	return k != nil && (k.Access != "all" || len(k.BlockedProjects) != 0)
+}
+
 type Refusal struct {
 	Code    string `json:"code"`
 	Message string `json:"message"`

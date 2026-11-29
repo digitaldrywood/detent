@@ -2,19 +2,21 @@ package access_test
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/billing"
 	chatpkg "github.com/digitaldrywood/detent/internal/chat"
 	"github.com/digitaldrywood/detent/internal/cloudassert"
-	"github.com/digitaldrywood/detent/internal/entryauthority"
+	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 	"github.com/digitaldrywood/detent/internal/hubserver/integration/hubfixture"
@@ -96,30 +98,19 @@ func TestPostgresEntryKeyBillingCatalog(t *testing.T) {
 			Prices:      []hostedplans.HostedBillingPrice{{PriceID: "price_fixture", Label: "Example", Plan: plans.Plans[1].PlanReference}},
 			CreditPacks: []hostedplans.HostedCreditPack{{PriceID: "price_credit", Label: "AI credits", USDCents: 500}},
 		}
-		cfg.Hosted.SharedEntry.ResolveKey = func(_ context.Context, origin entryauthority.Origin) (cloudassert.Claims, error) {
-			return cloudassert.Claims{Issuer: origin.Issuer, Generation: origin.Generation, Audience: org, ProviderOrganization: "provider_" + org, Subject: origin.Subject, Role: "owner", Kind: cloudassert.KindKey, ExpiresAt: time.Now().Add(time.Minute), Key: &apikey.KeyAuthority{ID: origin.KeyID, CredentialBinding: origin.CredentialBinding, Kind: "personal", Permission: apikey.ScopeAdmin, ProjectContext: apikey.ProjectContext{Access: "all"}}}, nil
-		}
+		cfg.Hosted.SharedEntry.ResolveKey = entryCatalogKeyResolver(org)
 	})
 	for _, org := range f.organizations {
 		t.Run(org, func(t *testing.T) {
-			keyClaims := func(c *cloudassert.Claims) {
-				c.Kind = cloudassert.KindKey
-				c.ProviderOrganization = "provider_" + org
-				c.Key = &apikey.KeyAuthority{ID: org + "_owner", CredentialBinding: strings.Repeat("e", 64), Kind: "personal", Permission: apikey.ScopeAdmin, ProjectContext: apikey.ProjectContext{Access: "all"}}
-			}
-			catalog := f.request(t, org, "/internal/v1/keys/catalog", `{}`, keyClaims)
-			hubfixture.RequireStatus(t, catalog, http.StatusOK)
-			var definitions []operatortool.Definition
-			hubfixture.Decode(t, catalog, &definitions)
-			available := map[string]bool{}
-			for _, definition := range definitions {
-				available[definition.Name] = true
-			}
+			keyClaims := entryCatalogKey{"personal", "all"}.claims(org)
+			definitions := f.catalog(t, org, keyClaims)
 			provider := providers[org]
 			for _, test := range []struct {
 				name, arguments, marker string
 				write                   bool
 			}{
+				{operatortool.BillingUsage, `{}`, `"usage"`, false},
+				{operatortool.HostedPlan, `{}`, `"plan"`, false},
 				{operatortool.BillingStatus, `{}`, `"organization_id":"` + org + `"`, false},
 				{operatortool.BillingExport, `{}`, `"export_id"`, false},
 				{operatortool.BillingCheckout, fmt.Sprintf(`{"request_id":%q,"price":"price_fixture"}`, org+"_checkout"), "https://checkout.stripe.com/c/pay/test_fixture", true},
@@ -128,7 +119,38 @@ func TestPostgresEntryKeyBillingCatalog(t *testing.T) {
 				{operatortool.CreditAutoFund, fmt.Sprintf(`{"request_id":%q,"enabled":true,"threshold_cents":100,"price":"price_credit"}`, org+"_autofund"), `"threshold_cents":100`, true},
 			} {
 				t.Run(test.name, func(t *testing.T) {
-					body := fmt.Sprintf(`{"name":%q,"connection_id":%q,"arguments":%s}`, test.name, org+"_billing", test.arguments)
+					arguments := json.RawMessage(test.arguments)
+					beforeEffects := provider.effects()
+					beforeAccount := entryCatalogCreditAccount(t, f, org)
+					for _, kind := range []string{"personal", "service"} {
+						for _, access := range []string{"selected", "project", "blocked"} {
+							t.Run(kind+"/"+access, func(t *testing.T) {
+								claims := entryCatalogKey{kind, access}.claims(org)
+								definitions := f.catalog(t, org, claims)
+								if catalogContains(definitions, test.name) {
+									t.Error("organization billing tool advertised to restricted key")
+								}
+								requireEntryCatalogRefusal(t, f.call(t, org, test.name, org+"_"+kind+"_"+access, arguments, claims))
+							})
+						}
+					}
+					serviceClaims := entryCatalogKey{"service", "all"}.claims(org)
+					serviceDefinitions := f.catalog(t, org, serviceClaims)
+					serviceResponse := f.call(t, org, test.name, org+"_service_all", arguments, serviceClaims)
+					if test.name == operatortool.HostedPlan {
+						hubfixture.RequireStatus(t, serviceResponse, http.StatusOK)
+						if !catalogContains(serviceDefinitions, test.name) || !strings.Contains(serviceResponse.Body.String(), test.marker) {
+							t.Error("unrestricted service key lost organization plan access")
+						}
+					} else {
+						if catalogContains(serviceDefinitions, test.name) {
+							t.Error("owner-only tool advertised to unrestricted service key")
+						}
+						requireEntryCatalogRefusal(t, serviceResponse)
+					}
+					if !slices.Equal(beforeEffects, provider.effects()) || !reflect.DeepEqual(beforeAccount, entryCatalogCreditAccount(t, f, org)) {
+						t.Error("restricted billing calls changed provider or credit account state")
+					}
 					for _, denied := range []struct {
 						name, role string
 						permission apikey.Scope
@@ -137,7 +159,7 @@ func TestPostgresEntryKeyBillingCatalog(t *testing.T) {
 						{"admin", "admin", apikey.ScopeAdmin},
 						{"member", "member", apikey.ScopeAdmin},
 					} {
-						if denied.name == "read_key" && !test.write {
+						if denied.name == "read_key" && !test.write || denied.name == "admin" && test.name == operatortool.HostedPlan {
 							continue
 						}
 						t.Run(denied.name, func(t *testing.T) {
@@ -146,24 +168,21 @@ func TestPostgresEntryKeyBillingCatalog(t *testing.T) {
 								c.Role, c.Key.Permission = denied.role, denied.permission
 							}
 							before := provider.effects()
-							catalog := f.request(t, org, "/internal/v1/keys/catalog", `{}`, claims)
-							hubfixture.RequireStatus(t, catalog, http.StatusOK)
-							var hidden []operatortool.Definition
-							hubfixture.Decode(t, catalog, &hidden)
+							hidden := f.catalog(t, org, claims)
 							for _, definition := range hidden {
 								if definition.Name == test.name {
 									t.Fatalf("billing tool visible to %s", denied.name)
 								}
 							}
-							hubfixture.RequireStatus(t, f.request(t, org, "/internal/v1/keys/call", body, claims), http.StatusForbidden)
+							hubfixture.RequireStatus(t, f.call(t, org, test.name, org+"_"+denied.name, arguments, claims), http.StatusForbidden)
 							if after := provider.effects(); !slices.Equal(before, after) {
 								t.Fatalf("denied billing call reached provider: before=%v after=%v", before, after)
 							}
 						})
 					}
-					response := f.request(t, org, "/internal/v1/keys/call", body, keyClaims)
+					response := f.call(t, org, test.name, org+"_personal_all", arguments, keyClaims)
 					hubfixture.RequireStatus(t, response, http.StatusOK)
-					if !available[test.name] || !strings.Contains(response.Body.String(), test.marker) {
+					if !catalogContains(definitions, test.name) || !strings.Contains(response.Body.String(), test.marker) {
 						t.Fatalf("billing tool missing or unexpected result: %s", response.Body)
 					}
 					if test.write {
@@ -174,7 +193,7 @@ func TestPostgresEntryKeyBillingCatalog(t *testing.T) {
 						if result.Status != chatpkg.ActionSucceeded {
 							t.Fatalf("billing mutation did not complete: %s", response.Body)
 						}
-						replay := f.request(t, org, "/internal/v1/keys/call", body, keyClaims)
+						replay := f.call(t, org, test.name, org+"_personal_all", arguments, keyClaims)
 						hubfixture.RequireStatus(t, replay, http.StatusOK)
 						if replay.Body.String() != response.Body.String() {
 							t.Fatalf("billing replay changed: %s", replay.Body)
@@ -197,4 +216,21 @@ func TestPostgresEntryKeyBillingCatalog(t *testing.T) {
 			}
 		})
 	}
+}
+
+func entryCatalogCreditAccount(t *testing.T, f entryCatalogFixture, org string) *billingstore.CreditAccount {
+	t.Helper()
+	var account billingstore.CreditAccount
+	err := f.repository.ReadTenant(t.Context(), tracker.OrganizationID(org), corestore.Serving, func(r tenantstore.Reader) error {
+		var err error
+		account, err = r.BillingCreditAccount(t.Context(), billing.ModeTest)
+		return err
+	})
+	if errors.Is(err, corestore.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &account
 }
