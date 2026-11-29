@@ -2,9 +2,10 @@ package postgres
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
-	"math/rand/v2"
+	"math/big"
 	"sync"
 	"time"
 
@@ -123,7 +124,9 @@ func (r *Repository) internalWrite(ctx context.Context, organization tracker.Org
 			return err
 		}
 		delay := time.Duration(10<<(attempt-1)) * time.Millisecond
-		delay = delay/2 + rand.N(delay/2+1)
+		if offset, err := rand.Int(rand.Reader, big.NewInt(int64(delay/2)+1)); err == nil {
+			delay = delay/2 + time.Duration(offset.Int64())
+		}
 		wait, cancel := context.WithTimeout(ctx, delay)
 		<-wait.Done()
 		cancel()
@@ -180,7 +183,12 @@ func (r *Repository) begin(ctx context.Context, organization tracker.Organizatio
 	}
 	defer func() {
 		if cleanupErr := tx.Rollback(ctx); cleanupErr != nil {
-			resultErr = fmt.Errorf("%w (rollback also failed: %v)", resultErr, mapError(ctx, cleanupErr))
+			cleanupErr = mapError(ctx, cleanupErr)
+			if resultErr == nil {
+				resultErr = fmt.Errorf("rollback PostgreSQL transaction: %w", cleanupErr)
+			} else {
+				resultErr = fmt.Errorf("%w (rollback also failed: %s)", resultErr, cleanupErr.Error())
+			}
 		}
 	}()
 	finishCallback := transactionSpan(ctx, "pg_callback")

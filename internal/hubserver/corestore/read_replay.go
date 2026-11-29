@@ -14,13 +14,13 @@ func WithReadReplay(ctx context.Context) context.Context {
 }
 
 func ReadReplayAllowed(ctx context.Context) bool {
-	allowed, _ := ctx.Value(readReplayKey{}).(*atomic.Bool)
-	return allowed != nil && allowed.Load() && ctx.Err() == nil
+	allowed, ok := ctx.Value(readReplayKey{}).(*atomic.Bool)
+	return ok && allowed.Load() && ctx.Err() == nil
 }
 
 func TakeReadReplay(ctx context.Context) bool {
-	allowed, _ := ctx.Value(readReplayKey{}).(*atomic.Bool)
-	return allowed != nil && ctx.Err() == nil && allowed.Swap(false)
+	allowed, ok := ctx.Value(readReplayKey{}).(*atomic.Bool)
+	return ok && ctx.Err() == nil && allowed.Swap(false)
 }
 
 func StopReadReplay(ctx context.Context) {
