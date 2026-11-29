@@ -398,6 +398,12 @@ func TestPostgresEntryKeyMoveItem(t *testing.T) {
 			denied := requestFor(target, "owner", "/internal/v1/keys/call", call)
 			revoked = false
 			requireNativeStatus(t, denied, http.StatusForbidden)
+
+			const linked = "project_linked"
+			prepareReadProject(org, linked)
+			t.Run(string(org)+"/relationship scope", func(t *testing.T) {
+				checkEntryKeyBoardRelationships(t, hostedSharedFixture{hostedSecurityFixture: hostedSecurityFixture{service: target}, key: key}, project, linked)
+			})
 		}
 	})
 	t.Run("owner cancels backlog with selected principal grants", func(t *testing.T) {
