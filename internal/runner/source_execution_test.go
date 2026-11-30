@@ -406,6 +406,7 @@ func TestReplacementImplementationVerifiesCheckoutAfterHook(t *testing.T) {
 		{name: "live lease hook removed the published Change from ancestry", live: true, hook: "git update-ref HEAD ", movesHead: true},
 		{name: "current base keeps the next gate phase", resumeGate: true, live: true},
 		{name: "replacement on current base keeps the next gate phase", resumeGate: true},
+		{name: "held ordinary retry on an older base keeps the next gate phase", resumeGate: true, advanceBase: true, live: true},
 		{name: "ordinary retry on an older base keeps the next gate phase", resumeGate: true, advanceBase: true},
 		{name: "held rework retry without a commit step keeps the pushed phase", resumeGate: true, advanceBase: true, reworkLane: true, live: true},
 		{name: "replacement rework retry without a commit step keeps the pushed phase", resumeGate: true, advanceBase: true, reworkLane: true},
@@ -415,6 +416,7 @@ func TestReplacementImplementationVerifiesCheckoutAfterHook(t *testing.T) {
 		{name: "landing gate failure on base refreshes the held phase", resumeGate: true, advanceBase: true, live: true, baseGate: true, wantRework: true},
 		{name: "landing gate failure on base refreshes the replaced phase", resumeGate: true, advanceBase: true, baseGate: true, wantRework: true},
 		{name: "stale fence cannot refresh a held phase", resumeGate: true, advanceBase: true, live: true, refusal: workspace.LandRefusalBaseMoved, staleFence: true},
+		{name: "stale fence cannot refresh a restored phase", resumeGate: true, advanceBase: true, refusal: workspace.LandRefusalBaseMoved, staleFence: true},
 		{name: "unchanged with index flags", hook: "git update-index --assume-unchanged README.md && git update-index --skip-worktree README.md", wantStart: true},
 		{name: "hook changed HEAD", hook: "git switch --detach ", movesHead: true},
 		{name: "hook detached the same HEAD", hook: "git switch --detach HEAD"},
@@ -642,8 +644,11 @@ func TestReplacementImplementationVerifiesCheckoutAfterHook(t *testing.T) {
 					if !errors.Is(err, ErrExecutionAuthorityUnavailable) || agent.calls != 0 || execution.validation.Command != "" {
 						t.Fatalf("stale fence advanced phase: turns %d, gate %+v, error %v", agent.calls, execution.validation, err)
 					}
-					if held := strings.TrimSpace(runRunnerGit(t, info.Path, "rev-parse", "HEAD")); held != head {
-						t.Fatalf("stale fence changed held commit to %s, want %s", held, head)
+					if checkout := strings.TrimSpace(runRunnerGit(t, info.Path, "rev-parse", "HEAD")); checkout != head {
+						t.Fatalf("stale fence changed checkout to %s, want %s", checkout, head)
+					}
+					if pushed := strings.TrimSpace(runRunnerGit(t, remote, "rev-parse", "refs/heads/"+branch)); pushed != head {
+						t.Fatalf("stale fence changed pushed commit to %s, want %s", pushed, head)
 					}
 					return
 				}

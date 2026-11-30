@@ -139,16 +139,32 @@ func TestPostgresNativeExecutionRestartUsesHubReceipts(t *testing.T) {
 			t.Fatal(err)
 		}
 		observed := tracker.NativeUsage{Provider: "example", Model: "example-model", SourceID: fmt.Sprintf("session_%d", sessionID), UsageKind: "incremental", Revision: 1, From: time.Now().UTC(), Input: 10, Output: 2, Currency: "USD", BillingMode: "metered"}
-		fault.drop.Store(true)
-		if err := first.(runner.UsageExecution).RecordUsage(t.Context(), observed); err == nil {
-			t.Fatal("lost publication acknowledgment was treated as durable success")
+		checkpoint := tracker.NativeCheckpoint{Resume: "fresh_checkout", Availability: "available", Storage: "local_only", WorktreeState: "clean", HeadSHA: strings.Repeat("a", 40), WorkspaceDigest: strings.Repeat("b", 64), ExternalEffect: "none", EffectState: "none"}
+		checkpointWithLostAcknowledgment := func() {
+			t.Helper()
+			fault.drop.Store(true)
+			if err := first.Checkpoint(t.Context(), checkpoint); err != nil {
+				t.Fatal(err)
+			}
+			if fault.drop.Load() {
+				t.Fatal("checkpoint did not exercise acknowledgment loss after commit")
+			}
 		}
+		if err := first.(runner.UsageExecution).RecordUsage(t.Context(), observed); err != nil {
+			t.Fatal(err)
+		}
+		checkpointWithLostAcknowledgment()
 		observed.Input, observed.Output, observed.Revision = 15, 3, 2
-		fault.drop.Store(true)
-		if err := first.(runner.UsageExecution).RecordUsage(t.Context(), observed); err == nil {
-			t.Fatal("earlier flush did not exercise lost acknowledgement")
+		if err := first.(runner.UsageExecution).RecordUsage(t.Context(), observed); err != nil {
+			t.Fatal(err)
 		}
-		if err := first.(runner.RuntimeExecution).ObserveRuntime(t.Context(), tracker.NativeRuntimeObservation{Phase: "implementation", HeartbeatAt: time.Now().UTC()}); err != nil {
+		checkpoint.WorkspaceDigest = strings.Repeat("c", 64)
+		checkpointWithLostAcknowledgment()
+		buffered, err := native.IssueTokenSpend(t.Context(), store.IssueIdentity{IssueID: string(lease.WorkItemID)})
+		if err != nil || buffered.InputTokens != 10 || buffered.OutputTokens != 2 {
+			t.Fatalf("replay changed committed usage before the new checkpoint: %+v %v", buffered, err)
+		}
+		if err := first.Checkpoint(t.Context(), checkpoint); err != nil {
 			t.Fatal(err)
 		}
 		retained, err := native.IssueTokenSpend(t.Context(), store.IssueIdentity{IssueID: string(lease.WorkItemID)})
@@ -158,6 +174,10 @@ func TestPostgresNativeExecutionRestartUsesHubReceipts(t *testing.T) {
 		restartedNative, ctx := f.Client(t, index)
 		restarted := restart(restartedNative)
 		if err := restarted.(runner.UsageExecution).RecordUsage(ctx, observed); err != nil {
+			t.Fatal(err)
+		}
+		checkpoint.WorkspaceDigest = strings.Repeat("d", 64)
+		if err := restarted.Checkpoint(ctx, checkpoint); err != nil {
 			t.Fatal(err)
 		}
 		spend, err := restartedNative.IssueTokenSpend(ctx, store.IssueIdentity{IssueID: string(lease.WorkItemID)})
