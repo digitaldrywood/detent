@@ -207,7 +207,7 @@ func (l *LocalGit) integrateNativeChange(ctx context.Context, info Info, issue I
 		result.Rebased, result.Path = true, "rebase_short_validation"
 	}
 	if result.Rebased && err == nil && opts.Resolution == nil {
-		trivial, trivialErr := isTrivialLandingRebase(ctx, staging, opts.HeadSHA, base, merged)
+		trivial, trivialErr := isTrivialLandingRebase(ctx, staging, opts.HeadSHA, merged)
 		if trivialErr == nil && trivial {
 			result.Path = "rebase_push"
 		} else {
@@ -277,7 +277,7 @@ func (l *LocalGit) rebaseLanding(ctx context.Context, path, head, base, message 
 	return l.combine(ctx, path, "squash", strings.TrimSpace(rebased), base, message)
 }
 
-func isTrivialLandingRebase(ctx context.Context, path, head, base, merged string) (bool, error) {
+func isTrivialLandingRebase(ctx context.Context, path, head, merged string) (bool, error) {
 	headTree, err := runGitAt(ctx, path, "rev-parse", head+"^{tree}")
 	if err != nil {
 		return false, err
@@ -286,14 +286,7 @@ func isTrivialLandingRebase(ctx context.Context, path, head, base, merged string
 	if err != nil {
 		return false, err
 	}
-	if strings.TrimSpace(headTree) == strings.TrimSpace(mergedTree) {
-		return true, nil
-	}
-	fork, err := runGitAt(ctx, path, "merge-base", head, base)
-	if err != nil {
-		return false, err
-	}
-	return strings.TrimSpace(fork) == base, nil
+	return strings.TrimSpace(headTree) == strings.TrimSpace(mergedTree), nil
 }
 
 func shortLandingCommand(ctx context.Context, path, base, head, approvedCommand string) (string, []string, error) {
