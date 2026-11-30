@@ -36,6 +36,16 @@ type RoundEvidence struct {
 }
 
 func AssessRound(ctx context.Context, e RoundEvidence, fallback RoundAssessment, canReimplement, canAskHuman bool, generate func(context.Context, string) (string, error)) (RoundAssessment, RoundInput, error) {
+	var noProgress *NoProgressError
+	if e.ProviderError != nil && !errors.As(e.ProviderError, &noProgress) {
+		canAskHuman = false
+		if fallback.Action != RoundContinue {
+			fallback = RoundAssessment{Action: RoundContinue, NextPhase: "implement"}
+		}
+	}
+	if fallback.Action == RoundContinue && strings.TrimSpace(fallback.NextPhase) == "" {
+		fallback.NextPhase = "implement"
+	}
 	var phases []string
 	if fallback.Action == RoundContinue {
 		phases = append(phases, fallback.NextPhase)
