@@ -537,11 +537,16 @@ func TestReplacementImplementationVerifiesCheckoutAfterHook(t *testing.T) {
 					rejectedGate = &failure
 				}
 				if tc.advanceBase {
-					writeLocalProgressFile(t, source, "gate-fix.txt", "base update\n")
-					runRunnerGit(t, source, "add", "gate-fix.txt")
-					runRunnerGit(t, source, "commit", "-m", "fix gate on target")
-					runRunnerGit(t, source, "push", "origin", "main")
-					currentBase = strings.TrimSpace(runRunnerGit(t, source, "rev-parse", "HEAD"))
+					integration := filepath.Join(t.TempDir(), "integration")
+					runRunnerGit(t, source, "clone", "--no-local", "--branch", "main", remote, integration)
+					runRunnerGit(t, integration, "config", "user.name", "Test User")
+					runRunnerGit(t, integration, "config", "user.email", "test@example.com")
+					runRunnerGit(t, integration, "config", "commit.gpgsign", "false")
+					writeLocalProgressFile(t, integration, "gate-fix.txt", "base update\n")
+					runRunnerGit(t, integration, "add", "gate-fix.txt")
+					runRunnerGit(t, integration, "commit", "-m", "fix gate on target")
+					runRunnerGit(t, integration, "push", "origin", "main")
+					currentBase = strings.TrimSpace(runRunnerGit(t, integration, "rev-parse", "HEAD"))
 				}
 				if tc.baseGate && !tc.live {
 					replacementSource := filepath.Join(t.TempDir(), "source")
@@ -630,15 +635,20 @@ func TestReplacementImplementationVerifiesCheckoutAfterHook(t *testing.T) {
 				if infoErr != nil {
 					t.Fatal(infoErr)
 				}
-				selectedBase := strings.TrimSpace(runRunnerGit(t, info.Path, "merge-base", currentBase, "HEAD"))
-				switch {
-				case tc.staleFence:
-					if !errors.Is(err, ErrExecutionAuthorityUnavailable) || agent.calls != 0 || execution.validation.Command != "" || selectedBase != base {
-						t.Fatalf("stale fence advanced phase: base %s, turns %d, gate %+v, error %v", selectedBase, agent.calls, execution.validation, err)
+				if got := gitfixture.ReadFile(t, filepath.Join(info.Path, "item.txt")); got != "phase work\n" {
+					t.Fatalf("restored work = %q", got)
+				}
+				if tc.staleFence {
+					if !errors.Is(err, ErrExecutionAuthorityUnavailable) || agent.calls != 0 || execution.validation.Command != "" {
+						t.Fatalf("stale fence advanced phase: turns %d, gate %+v, error %v", agent.calls, execution.validation, err)
 					}
 					if held := strings.TrimSpace(runRunnerGit(t, info.Path, "rev-parse", "HEAD")); held != head {
 						t.Fatalf("stale fence changed held commit to %s, want %s", held, head)
 					}
+					return
+				}
+				selectedBase := strings.TrimSpace(runRunnerGit(t, info.Path, "merge-base", currentBase, "HEAD"))
+				switch {
 				case tc.baseGate:
 					receipt := execution.publication
 					if agent.calls != 1 || !result.TurnStarted || selectedBase != currentBase || !errors.Is(err, execution.gateErr) {
@@ -662,9 +672,6 @@ func TestReplacementImplementationVerifiesCheckoutAfterHook(t *testing.T) {
 					if execution.publication.HeadSHA != "" {
 						t.Fatalf("resumed gate replaced the valid implementation receipt: %+v", execution.publication)
 					}
-				}
-				if got := gitfixture.ReadFile(t, filepath.Join(info.Path, "item.txt")); got != "phase work\n" {
-					t.Fatalf("restored work = %q", got)
 				}
 				return
 			}

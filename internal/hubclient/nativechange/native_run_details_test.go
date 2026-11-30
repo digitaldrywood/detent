@@ -108,7 +108,6 @@ func TestNativeArchiveBackedUsagePublication(t *testing.T) {
 			}
 			transport := &executionTransport{next: fixtureClient(h.native.Transport()).requests.Load()}
 			fixtureClient(h.native.Transport()).requests.Store(transport)
-			transport.drop.Store(test.lostAcknowledgment)
 			paid := int64(1000)
 			entry := tracker.NativeUsage{Provider: "codex", Model: "gpt-6-astra", Input: 100, Output: 20, CostEstimate: 0.01, ReportedCostMicros: &paid, CostSource: "runner_report", Currency: "USD"}
 			usage := runner.UsageExecution(execution)
@@ -116,10 +115,17 @@ func TestNativeArchiveBackedUsagePublication(t *testing.T) {
 				if err := usage.RecordUsage(t.Context(), entry); err != nil {
 					t.Fatal(err)
 				}
-				execution.data.Runtime.HeartbeatAt = execution.runtimePublishedAt.Add(execution.scheduler.leaseTTL / 3)
-				err := execution.append(t.Context(), "run.observed", "", nil)
-				if wantFailure := test.lostAcknowledgment && update == 1; (err != nil) != wantFailure {
-					t.Fatalf("usage publication error=%v, want failure=%t", err, wantFailure)
+				checkpoint.WorkspaceDigest = strings.Repeat("d", 63) + strconv.FormatInt(update, 10)
+				wantPending := test.lostAcknowledgment && update == 1
+				transport.drop.Store(wantPending)
+				if err := execution.Checkpoint(t.Context(), checkpoint); err != nil {
+					t.Fatalf("usage prevented checkpoint publication: %v", err)
+				}
+				if transport.drop.Load() || (execution.pending != nil) != wantPending {
+					t.Fatalf("checkpoint acknowledgment was not handled as expected: pending=%v, want pending=%t", execution.pending != nil, wantPending)
+				}
+				if wantPending && execution.pending.Type != "run.checkpointed" {
+					t.Fatalf("lost acknowledgment for %s, want run.checkpointed", execution.pending.Type)
 				}
 				running, err := h.admin.RuntimeEvidence(t.Context(), tracker.NativeWorkItemID(issue.ID), execution.data.AttemptID)
 				if err != nil {
@@ -132,14 +138,9 @@ func TestNativeArchiveBackedUsagePublication(t *testing.T) {
 				if stored.Input != 100*update || stored.Output != 20*update || stored.CostEstimate <= 0 || stored.ReportedCostMicros == nil || *stored.ReportedCostMicros != paid*update {
 					t.Fatalf("usage update %d lost or duplicated spend: %+v", update, stored)
 				}
-			}
-			checkpoint.WorkspaceDigest = strings.Repeat("d", 64)
-			if err := execution.Checkpoint(t.Context(), checkpoint); err != nil {
-				t.Fatalf("usage prevented checkpoint publication: %v", err)
-			}
-			running, err := h.admin.RuntimeEvidence(t.Context(), tracker.NativeWorkItemID(issue.ID), execution.data.AttemptID)
-			if err != nil || running.Attempt == nil || running.Attempt.Checkpoint == nil || running.Attempt.Checkpoint.WorkspaceDigest != checkpoint.WorkspaceDigest {
-				t.Fatalf("checkpoint was not retained after usage: %+v, %v", running.Attempt, err)
+				if running.Attempt.Checkpoint == nil || running.Attempt.Checkpoint.WorkspaceDigest != checkpoint.WorkspaceDigest {
+					t.Fatalf("checkpoint was not retained with usage update %d: %+v", update, running.Attempt.Checkpoint)
+				}
 			}
 			if err := execution.Finish(t.Context(), "succeeded"); err != nil {
 				t.Fatalf("usage prevented completion: %v", err)
