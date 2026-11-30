@@ -498,7 +498,7 @@ func (p *Project) updateLiveConfig(ctx context.Context, cfg globalconfig.Project
 		workflow = resolved
 	}
 	if p.hubAllowLocalBinding != nil {
-		workflow.Config = workflow.Config.WithAllowLocalBinding(*p.hubAllowLocalBinding)
+		workflow.Config = workflow.Config.WithAllowLocalBinding(workflow.Config.Worker.EffectiveAllowLocalBinding() && *p.hubAllowLocalBinding)
 	}
 	if err := workflow.Config.Validate(); err != nil {
 		p.mu.Unlock()
@@ -1289,7 +1289,7 @@ func (p *Project) applyWorkflowUpdate(ctx context.Context, update configwatcher.
 		return p.workflowReloadError("repository policy reload rejected", update.Path, errors.New("the approved policy changed during application; read the current policy before retrying"))
 	}
 	if hubAllowLocalBinding != nil {
-		workflow.Config = workflow.Config.WithAllowLocalBinding(*hubAllowLocalBinding)
+		workflow.Config = workflow.Config.WithAllowLocalBinding(workflow.Config.Worker.EffectiveAllowLocalBinding() && *hubAllowLocalBinding)
 	}
 	workflowActiveHours := workflow.Config.ActiveHours.Normalize()
 	workflow.Config = workflowConfigWithProjectIdentity(projectConfig, workflow.Config)
