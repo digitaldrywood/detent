@@ -195,7 +195,30 @@ func TestManagedProjectConfiguration(t *testing.T) {
 				if result.Applied || result.Saved || result.Constraint == "" {
 					t.Fatalf("refused runtime application=%+v", result)
 				}
-				if p.Workflow().Config.Policy.ID != previous.Config.Policy.ID || p.Workflow().Config.Hooks != previous.Config.Hooks || p.Workflow().Config.Worker.EffectiveAllowLocalBinding() != previous.Config.Worker.EffectiveAllowLocalBinding() {
+				if scenario == "binding deferred" {
+					if result.EffectivePolicy == nil || result.EffectivePolicy.ID != desired.EffectivePolicy.ID || p.Workflow().Config.Policy.ID != desired.EffectivePolicy.ID {
+						t.Fatalf("binding deferred did not apply approved policy: result=%+v runtime=%q want=%q", result, p.Workflow().Config.Policy.ID, desired.EffectivePolicy.ID)
+					}
+					if p.Workflow().Config.Hooks != previous.Config.Hooks || p.Workflow().Config.Worker.EffectiveAllowLocalBinding() != previous.Config.Worker.EffectiveAllowLocalBinding() || result.AllowLocalBinding != previous.Config.Worker.EffectiveAllowLocalBinding() {
+						t.Fatalf("binding deferred changed hooks or local binding while unsettled: result=%+v binding=%v want=%v", result, p.Workflow().Config.Worker.EffectiveAllowLocalBinding(), previous.Config.Worker.EffectiveAllowLocalBinding())
+					}
+					if err := p.updateLiveConfig(ctx, p.Config()); err != nil {
+						t.Fatalf("updateLiveConfig() error = %v", err)
+					}
+					if p.Workflow().Config.Worker.EffectiveAllowLocalBinding() != previous.Config.Worker.EffectiveAllowLocalBinding() {
+						t.Fatalf("updateLiveConfig clobbered deferred local binding: got %v want %v", p.Workflow().Config.Worker.EffectiveAllowLocalBinding(), previous.Config.Worker.EffectiveAllowLocalBinding())
+					}
+					desired.UnsettledAttempts = 0
+					settled := manager.ApplyHubConfiguration(ctx, id, desired)
+					if !settled.Applied || !settled.Saved || settled.Constraint != "" || p.Workflow().Config.Worker.EffectiveAllowLocalBinding() != desired.AllowLocalBinding {
+						t.Fatalf("binding after settle=%+v binding=%v", settled, p.Workflow().Config.Worker.EffectiveAllowLocalBinding())
+					}
+					desired.AllowLocalBinding = false
+					disabled := manager.ApplyHubConfiguration(ctx, id, desired)
+					if !disabled.Applied || !disabled.Saved || disabled.Constraint != "" || p.Workflow().Config.Worker.EffectiveAllowLocalBinding() {
+						t.Fatalf("disabling local binding against policy with allow_local_binding=true failed: result=%+v binding=%v", disabled, p.Workflow().Config.Worker.EffectiveAllowLocalBinding())
+					}
+				} else if p.Workflow().Config.Policy.ID != previous.Config.Policy.ID || p.Workflow().Config.Hooks != previous.Config.Hooks || p.Workflow().Config.Worker.EffectiveAllowLocalBinding() != previous.Config.Worker.EffectiveAllowLocalBinding() {
 					t.Fatal("refused application changed effective policy or host behavior")
 				}
 				if strings.HasPrefix(scenario, "backend") && strings.HasSuffix(scenario, "drained") && (result.Paused || !result.Draining || !p.Running()) {
