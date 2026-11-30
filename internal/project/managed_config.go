@@ -533,11 +533,17 @@ func (m *Manager) ApplyHubConfiguration(ctx context.Context, id string, desired 
 	if err := desired.EffectivePolicy.Validate(); err != nil {
 		return fail("The Hub approved policy is invalid.")
 	}
-	if desired.AllowLocalBinding != p.Workflow().Config.Worker.EffectiveAllowLocalBinding() && (desired.UnsettledAttempts != 0 || view.UnsettledAttempts != 0) {
-		return fail("Active or deferred work must settle through the Hub before changing local binding.")
+	currentAllowLocalBinding := p.Workflow().Config.Worker.EffectiveAllowLocalBinding()
+	deferLocalBinding := desired.AllowLocalBinding != currentAllowLocalBinding && (desired.UnsettledAttempts != 0 || view.UnsettledAttempts != 0)
+	policyDesired := desired
+	if deferLocalBinding {
+		policyDesired.AllowLocalBinding = currentAllowLocalBinding
 	}
-	if constraint := p.applyHubPolicy(ctx, desired); constraint != "" {
+	if constraint := p.applyHubPolicy(ctx, policyDesired); constraint != "" {
 		return fail(constraint)
+	}
+	if deferLocalBinding {
+		return fail("Active or deferred work must settle through the Hub before changing local binding.")
 	}
 
 	if desired.Paused && !p.Paused() {
@@ -608,25 +614,30 @@ func (p *Project) applyHubPolicy(ctx context.Context, desired runnerauth.Project
 	defer p.configMu.Unlock()
 	p.mu.Lock()
 	previousWorker := p.cfg.GlobalWorker
+	previousHubBinding := p.hubAllowLocalBinding
 	p.cfg.GlobalWorker.AllowLocalBinding = new(desired.AllowLocalBinding)
+	p.hubAllowLocalBinding = new(desired.AllowLocalBinding)
 	p.mu.Unlock()
-	workflow, err := workflowconfig.ApplyNativePolicy(p.Workflow(), *desired.EffectivePolicy)
-	if err != nil {
+	restore := func() {
 		p.mu.Lock()
 		p.cfg.GlobalWorker = previousWorker
+		p.hubAllowLocalBinding = previousHubBinding
 		p.mu.Unlock()
+	}
+	workflow, err := workflowconfig.ApplyNativePolicy(p.Workflow(), *desired.EffectivePolicy)
+	if err != nil {
+		restore()
 		return "The Hub approved policy cannot be applied to this runtime."
 	}
 	workflow.Config.Policy = *desired.EffectivePolicy
 	if p.Workflow().Config.Policy.ID != desired.EffectivePolicy.ID || p.Workflow().Config.Worker.EffectiveAllowLocalBinding() != desired.AllowLocalBinding {
 		if err := p.applyWorkflowUpdate(ctx, configwatcher.Update{Workflow: workflow, At: time.Now().UTC()}, true); err != nil {
-			p.mu.Lock()
-			p.cfg.GlobalWorker = previousWorker
-			p.mu.Unlock()
+			restore()
 			return "The runtime could not apply the Hub approved policy."
 		}
 	}
 	if p.Workflow().Config.Policy.ID != desired.EffectivePolicy.ID {
+		restore()
 		return "The effective runtime policy does not match the Hub approved policy."
 	}
 	p.mu.Lock()

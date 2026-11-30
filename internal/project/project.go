@@ -187,19 +187,20 @@ type Project struct {
 	watcher                   WorkflowWatcherFactory
 	workflowReconcileInterval time.Duration
 
-	mu              sync.Mutex
-	configMu        sync.Mutex
-	cancel          context.CancelFunc
-	done            chan struct{}
-	runErr          error
-	runtimeErr      RuntimeError
-	started         bool
-	closed          bool
-	lifecycleEvents bool
-	workflowSource  WorkflowSourceStatus
-	hubPolicyID     string
-	observedPolicy  *policy.Descriptor
-	observedSource  string
+	mu                   sync.Mutex
+	configMu             sync.Mutex
+	cancel               context.CancelFunc
+	done                 chan struct{}
+	runErr               error
+	runtimeErr           RuntimeError
+	started              bool
+	closed               bool
+	lifecycleEvents      bool
+	workflowSource       WorkflowSourceStatus
+	hubPolicyID          string
+	hubAllowLocalBinding *bool
+	observedPolicy       *policy.Descriptor
+	observedSource       string
 }
 
 type scheduleFaultState struct {
@@ -495,6 +496,9 @@ func (p *Project) updateLiveConfig(ctx context.Context, cfg globalconfig.Project
 			return err
 		}
 		workflow = resolved
+	}
+	if p.hubAllowLocalBinding != nil {
+		workflow.Config = workflow.Config.WithAllowLocalBinding(*p.hubAllowLocalBinding)
 	}
 	if err := workflow.Config.Validate(); err != nil {
 		p.mu.Unlock()
@@ -1263,6 +1267,11 @@ func (p *Project) applyWorkflowUpdate(ctx context.Context, update configwatcher.
 	projectRunning := p.done != nil
 	scheduleConfig := p.scheduleConfig
 	scheduling := p.policyScheduling
+	var hubAllowLocalBinding *bool
+	if p.hubAllowLocalBinding != nil {
+		value := *p.hubAllowLocalBinding
+		hubAllowLocalBinding = &value
+	}
 	p.mu.Unlock()
 	workflow := normalizeWorkflow(update.Workflow)
 	workflow.Config = applyProjectAgentDefaults(workflow.Config, projectConfig)
@@ -1278,6 +1287,9 @@ func (p *Project) applyWorkflowUpdate(ctx context.Context, update configwatcher.
 	}
 	if managed && update.Workflow.Config.Policy.ID != "" && (workflow.Config.Policy.ID != update.Workflow.Config.Policy.ID || workflow.Config.Policy.SourceRevision != update.Workflow.Config.Policy.SourceRevision) {
 		return p.workflowReloadError("repository policy reload rejected", update.Path, errors.New("the approved policy changed during application; read the current policy before retrying"))
+	}
+	if hubAllowLocalBinding != nil {
+		workflow.Config = workflow.Config.WithAllowLocalBinding(*hubAllowLocalBinding)
 	}
 	workflowActiveHours := workflow.Config.ActiveHours.Normalize()
 	workflow.Config = workflowConfigWithProjectIdentity(projectConfig, workflow.Config)
