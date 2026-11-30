@@ -3,9 +3,9 @@ package runnerboot_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -15,24 +15,20 @@ import (
 	"github.com/digitaldrywood/detent/internal/cli"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/policy"
-	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 func TestHeadlessRunnerAppliesHubConfigurationCommands(t *testing.T) {
-	home := testenv.TempDir(t)
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
-	root := testenv.TempDir(t)
+	t.Setenv("HOME", t.TempDir())
+	root := t.TempDir()
 	identityPath := filepath.Join(root, "private", "identity.json")
 	desired := runnerauth.ProjectConfiguration{ProjectID: "prj_example", Authority: "hub_configuration", ConfigRevision: strings.Repeat("d", 64), Source: "cloud_workflow", EffectivePolicy: &policy.Descriptor{ID: "policy_example"}, ObservedAt: time.Now().UTC()}
 	request := runnerauth.ProjectConfigurationRequest{RequestID: "detach-example", Operation: "detach_local_project", ProjectID: "prj_example", Desired: &desired}
 	var mu sync.Mutex
 	var snapshot runnerauth.RoutingSnapshot
-	var delivered, acknowledged bool
-	acknowledgment := make(chan runnerauth.ProjectConfiguration, 1)
+	var reports []*runnerauth.ProjectConfiguration
 	var identity runnerauth.Identity
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -49,21 +45,14 @@ func TestHeadlessRunnerAppliesHubConfigurationCommands(t *testing.T) {
 			}
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 				t.Error(err)
-				w.WriteHeader(http.StatusBadRequest)
-				return
 			}
 			mu.Lock()
 			defer mu.Unlock()
+			reports = append(reports, body.ProjectConfiguration)
 			response := snapshot
-			if report := body.ProjectConfiguration; report != nil && !acknowledged {
-				if delivered && report.RequestID == request.RequestID {
-					acknowledged = true
-					acknowledgment <- *report
-				} else {
-					response.ProjectConfiguration = &desired
-					response.ProjectConfigurationRequest = &request
-					delivered = true
-				}
+			if len(reports) == 1 && body.ProjectConfiguration != nil {
+				response.ProjectConfiguration = &desired
+				response.ProjectConfigurationRequest = &request
 			}
 			_ = json.NewEncoder(w).Encode(response)
 		case strings.HasSuffix(r.URL.Path, "/update/receipt"):
@@ -101,17 +90,6 @@ func TestHeadlessRunnerAppliesHubConfigurationCommands(t *testing.T) {
 	cfg.Global.MaxConcurrentAgents = 1
 	cfg.Client.URL, cfg.Client.IdentityFile, cfg.Client.OrganizationID = server.URL, identityPath, "org_example"
 	cfg.Client.Capacity, cfg.Client.HeartbeatIntervalSeconds = 1, 1
-	cfg.Client.ProviderCapacityFile = filepath.Join(root, "provider-capacity.json")
-	reports, err := json.Marshal([]providercapacity.Report{{
-		Provider: "example", Backend: "example", AccountAlias: "runner", Models: []string{"provider_default"},
-		Availability: "unknown", ObservedAt: time.Now().UTC(),
-	}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(cfg.Client.ProviderCapacityFile, reports, 0600); err != nil {
-		t.Fatal(err)
-	}
 	if err := globalconfig.Write(configPath, cfg, globalconfig.WithProjectPathLiterals()); err != nil {
 		t.Fatal(err)
 	}
@@ -124,18 +102,32 @@ func TestHeadlessRunnerAppliesHubConfigurationCommands(t *testing.T) {
 		done <- command.ExecuteContext(ctx)
 	}()
 	t.Cleanup(func() { cancel(); <-done })
-	wait := testenv.WaitContext(t, ctx)
-	var report runnerauth.ProjectConfiguration
-	select {
-	case report = <-acknowledgment:
-	case err := <-done:
-		t.Fatalf("runner stopped before acknowledging the Hub configuration command: %v", err)
-	case <-wait.Done():
+	var stopped error
+	var exited bool
+	testenv.WaitUntil(t, ctx, func() error {
 		mu.Lock()
 		defer mu.Unlock()
-		t.Fatalf("runner did not acknowledge the Hub configuration command: delivered=%t: %v", delivered, context.Cause(wait))
+		if len(reports) >= 2 || exited {
+			return nil
+		}
+		select {
+		case stopped, exited = <-done:
+			exited = true
+			return nil
+		default:
+			return errors.New("runner has not reported after the Hub configuration command")
+		}
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	if len(reports) < 2 {
+		t.Fatalf("runner stopped before acknowledging the Hub configuration command: %v", stopped)
 	}
-	if report.RequestID != request.RequestID || report.ProjectID != desired.ProjectID || report.Authority != "hub_configuration" || report.ConfigRevision != desired.ConfigRevision || report.Source != desired.Source || !report.Applied || !report.Saved || report.RuntimeRegistered || report.Constraint != "" {
+	if reports[0] == nil {
+		t.Fatal("headless runner heartbeat carried no project configuration report; the configuration owner is not installed")
+	}
+	report := reports[1]
+	if report == nil || report.RequestID != request.RequestID || report.ProjectID != desired.ProjectID || report.Authority != "hub_configuration" || report.ConfigRevision != desired.ConfigRevision || report.Source != desired.Source || !report.Applied || !report.Saved || report.RuntimeRegistered || report.Constraint != "" {
 		t.Fatalf("headless runner acknowledgment = %+v, want the runtime project manager to apply the delivered detach", report)
 	}
 }
