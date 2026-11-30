@@ -4,6 +4,7 @@ package workspace
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -132,5 +133,75 @@ func TestLocalGitTrivialRebaseSkipsGateRerun(t *testing.T) {
 	result, err := f.backend.LandChange(t.Context(), f.info, f.issue, options)
 	if err != nil || !result.Rebased || result.Path != "rebase_push" || result.Gate.Command != "" || f.remoteMain(t) != result.MergeSHA {
 		t.Fatalf("trivial rebase outcome = %#v, %v", result, err)
+	}
+}
+
+func TestLocalGitRebaseDoesNotSkipValidationWhenMergeDropsRestoration(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	f := newLandingFixture(t)
+	for name, content := range map[string]string{
+		"go.mod":       "module native-landing.test\n\ngo 1.26\n",
+		"auth.go":      "package auth\nfunc Authorized() bool { return true }\n",
+		"auth_test.go": "package auth\nimport \"testing\"\nfunc TestAuthorized(t *testing.T) { if !Authorized() { t.Fatal(\"bypassed\") } }\n",
+	} {
+		if err := os.WriteFile(filepath.Join(f.source, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runGit(t, f.source, "add", "go.mod", "auth.go", "auth_test.go")
+	runGit(t, f.source, "commit", "-m", "add auth check")
+	runGit(t, f.source, "push", "origin", "main")
+	base := f.remoteMain(t)
+
+	runGit(t, f.info.Path, "fetch", "origin", "main")
+	runGit(t, f.info.Path, "reset", "--hard", base)
+	runGit(t, f.info.Path, "checkout", "-b", "side", base)
+	if err := os.WriteFile(filepath.Join(f.info.Path, "note.txt"), []byte("side\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, f.info.Path, "add", "note.txt")
+	runGit(t, f.info.Path, "commit", "-m", "side commit")
+	side := strings.TrimSpace(runGit(t, f.info.Path, "rev-parse", "HEAD"))
+
+	runGit(t, f.info.Path, "checkout", "-B", f.info.Branch, base)
+	if err := os.WriteFile(filepath.Join(f.info.Path, "auth.go"), []byte("package auth\nfunc Authorized() bool { return false }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, f.info.Path, "add", "auth.go")
+	runGit(t, f.info.Path, "commit", "-m", "drop auth check")
+	runGit(t, f.info.Path, "merge", "--no-commit", "--no-ff", side)
+	if err := os.WriteFile(filepath.Join(f.info.Path, "auth.go"), []byte("package auth\nfunc Authorized() bool { return true }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, f.info.Path, "add", "auth.go")
+	runGit(t, f.info.Path, "commit", "-m", "restore auth check in merge")
+	head := strings.TrimSpace(runGit(t, f.info.Path, "rev-parse", "HEAD"))
+	tree := strings.TrimSpace(runGit(t, f.info.Path, "rev-parse", "HEAD^{tree}"))
+
+	options := LandOptions{
+		LandingMode:       gate.LandingPerChange,
+		Native:            true,
+		HeadSHA:           head,
+		Method:            "rebase",
+		TargetBranch:      "main",
+		Message:           "rebased merge commit",
+		ValidationCommand: "exit 73",
+		Validation:        &gate.CommandResult{Command: "exit 73", HeadSHA: head, TreeSHA: tree, DurationNS: int64(time.Second)},
+		Repository:        RepositoryURL(t.Context(), f.info.Path),
+	}
+	result, err := f.backend.LandChange(t.Context(), f.info, f.issue, options)
+	var valErr *ValidationError
+	if !errors.As(err, &valErr) || valErr.Stage != ValidationStageLanding {
+		t.Fatalf("expected landing ValidationError when merge restoration was dropped, got result=%#v err=%v", result, err)
+	}
+	if !result.Rebased || result.Path != "rebase_short_validation" {
+		t.Fatalf("expected rebase_short_validation path, got rebased=%t path=%q", result.Rebased, result.Path)
+	}
+	if result.Gate.ExitCode == 0 || !strings.Contains(result.Gate.Output, "bypassed") {
+		t.Fatalf("expected landing gate to fail on dropped auth check, got exit=%d output=%q", result.Gate.ExitCode, result.Gate.Output)
+	}
+	if f.remoteMain(t) != base {
+		t.Fatalf("remote main advanced to %s despite failed validation", f.remoteMain(t))
 	}
 }
