@@ -237,3 +237,25 @@ func TestRoundBackoffTracksVerifiedSource(t *testing.T) {
 		}
 	})
 }
+
+func TestAssessRoundShortCircuitsVerifiedDone(t *testing.T) {
+	called := false
+	assessment, input, err := AssessRound(t.Context(), RoundEvidence{
+		Phase:      "merge",
+		Head:       "abc123",
+		Tree:       "tree123",
+		Completion: "verified landing on the current source",
+	}, RoundAssessment{Action: RoundDone}, false, false, func(context.Context, string) (string, error) {
+		called = true
+		return "", nil
+	})
+	if err != nil {
+		t.Fatalf("AssessRound() error = %v", err)
+	}
+	if called {
+		t.Fatal("AssessRound() invoked LLM generator for deterministic verified done")
+	}
+	if assessment.Action != RoundDone || input.Action != RoundDone || input.NextPhase != "" || input.HeadSHA != "abc123" || input.TreeSHA != "tree123" {
+		t.Fatalf("assessment=%+v input=%+v", assessment, input)
+	}
+}
