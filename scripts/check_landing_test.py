@@ -26,7 +26,13 @@ if name == "go" and args[:1] == ["env"]:
     sys.exit(0)
 with Path(".git/trace").open("a") as stream:
     stream.write(json.dumps({"tool": name, "args": args, "budget": os.environ.get("GOMAXPROCS"), "token": "DETENT_API_TOKEN" in os.environ, "postgres": os.environ.get("DETENT_TEST_POSTGRES"), "tmpdir": os.environ.get("TMPDIR")}) + "\n")
-if (name == "go" and args[:1] == [os.environ.get("FAIL_STAGE")]) or (name == "golangci-lint" and os.environ.get("FAIL_STAGE") == "lint"):
+fail_stage = os.environ.get("FAIL_STAGE")
+lint_target = str(Path(sys.argv[0]).with_name("golangci-lint"))
+if (
+    (name == "go" and args[:1] == [fail_stage])
+    or (name == "golangci-lint" and fail_stage == "lint")
+    or (name == "make" and fail_stage == "lint-setup" and args[1:2] == [lint_target])
+):
     sys.exit(17)
 if name == "go" and args[:1] == ["list"]:
     for directory, imports, test_imports in (
@@ -434,7 +440,7 @@ func TestGateLifetime(t *testing.T) {
                             subprocess.run(["pg_ctl", "stop", "-D", str(data), "-m", "immediate", "-w"], env=dict(os.environ, PATH=real_path), capture_output=True, check=False)
 
     def test_failures_stop_the_gate(self):
-        for stage in ("build", "list", "test", "lint"):
+        for stage in ("build", "list", "test", "lint-setup", "lint"):
             with self.subTest(stage=stage):
                 (self.root / "lib/source.go").write_text("package lib\nconst Value = 1\n")
                 if stage == "build":
@@ -444,6 +450,19 @@ func TestGateLifetime(t *testing.T) {
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(result.returncode, 1 if stage == "list" else 17)
                 self.assertEqual(any(call["tool"] == "golangci-lint" for call in self.trace()), stage == "lint")
+                if stage in ("lint-setup", "lint"):
+                    records = [
+                        json.loads(line.split(": ", 1)[1])
+                        for line in result.stdout.splitlines()
+                        if line.startswith("detent-check-evidence: ")
+                    ]
+                    lint = [record for record in records if record["scope"].startswith("lint")]
+                    expected = [("lint-setup", "prepare_linter", 17)]
+                    if stage == "lint":
+                        expected = [("lint-setup", "prepare_linter", 0), ("lint", "lint_changed_packages", 17)]
+                    self.assertEqual([(check["scope"], check["command"], check["exit_code"]) for check in lint], expected)
+                    head, tree = self.git("rev-parse", "HEAD", "HEAD^{tree}").splitlines()
+                    self.assertEqual([(check["head_sha"], check["tree_sha"]) for check in lint], [(head, tree)] * len(expected))
 
     def test_invalid_base_or_budget_runs_no_commands(self):
         for base, budget in (("missing-base", "2"), ("origin/develop", "0")):

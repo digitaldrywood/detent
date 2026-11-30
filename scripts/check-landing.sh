@@ -139,8 +139,14 @@ if [ "${#test_packages[@]}" -gt 0 ]; then
     DETENT_LANDING_PACKAGES=$(printf '%s\n' "${test_packages[@]}") check_with_evidence unit-short python3 scripts/check-landing.py tests --package-count="${#test_packages[@]}" --package-sha256="$package_digest" -p "$procs" -short -timeout=90m
 fi
 if [ "${#lint_packages[@]}" -gt 0 ]; then
-    make -j1 "$linter" TEST_PROCS="$procs"
-    check_with_evidence lint env GOMAXPROCS="$procs" "$linter" run --allow-parallel-runners --concurrency="$procs" --timeout=5m ${lint_scope[@]+"${lint_scope[@]}"} "${lint_packages[@]}"
+    prepare_linter() {
+        make -j1 "$linter" TEST_PROCS="$procs"
+    }
+    lint_changed_packages() {
+        env GOMAXPROCS="$procs" "$linter" run --allow-parallel-runners --concurrency="$procs" --timeout=5m ${lint_scope[@]+"${lint_scope[@]}"} "${lint_packages[@]}"
+    }
+    check_with_evidence lint-setup prepare_linter
+    check_with_evidence lint lint_changed_packages
 fi
 if [ "$(git rev-parse --verify 'HEAD^{commit}')" != "$head" ]; then
     printf 'Landing head changed during validation.\n' >&2
