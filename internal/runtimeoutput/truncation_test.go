@@ -166,6 +166,11 @@ func TestDiagnostic(t *testing.T) {
 				"--- FAIL: TestWriterHandoff (0.11s)\n    lifetime_test.go:180: replacement does not hold the FIFO\nFAIL\texample.org/hookproc\t1.369s\n" +
 				strings.Repeat("ok  \texample.org/passing\t0.412s\n", 8000) + "make: *** [check-landing] Error 1\n",
 				want: []string{"--- FAIL: TestWriterHandoff (0.11s)\n    lifetime_test.go:180: replacement does not hold the FIFO\n", "FAIL\texample.org/hookproc\t1.369s\n"}, chained: true},
+			{name: "compiler diagnostic survives dependent build failures", input: "example/source_test.go:12:4: undefined: missingValue\n" +
+				"    fixture_test.go:24: response did not preserve the revision\n" +
+				"--- FAIL: TestRevision (0.01s)\n" +
+				strings.Repeat("FAIL\texample.test/dependent [build failed]\n", limit),
+				want: []string{"example/source_test.go:12:4: undefined: missingValue\n", "    fixture_test.go:24: response did not preserve the revision\n", "--- FAIL: TestRevision (0.01s)\n", "failure lines dropped]\n"}, chained: true},
 			{name: "go test failures outrank earlier sourcemap warnings", input: strings.Repeat("node_modules/@tanstack/query-core/build/modern/index.js (1:0): Error when using sourcemap for reporting an error: Can't resolve original location of error.\n", limit/64) +
 				"Error: dashboard API is unreachable\n" + strings.Repeat("ok  \tgithub.com/example-org/example-project/internal/passing\t0.412s\n", 200) +
 				"--- FAIL: TestStoreRefresh (0.02s)\n" +
