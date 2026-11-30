@@ -215,50 +215,156 @@ exit "$status"
     return 1
 }
 
-landing_stage="select assets"
-needs_assets=$(python3 - "$base" "$head" <<'PY'
+landing_stage="select Go packages and assets"
+selection=$(python3 - "$base" "$head" <<'PY'
+import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 
 base, head = sys.argv[1:]
-changed = subprocess.check_output(
-    ["git", "diff", "--name-only", "--no-renames", "-z", base, head]
-).decode().split("\0")
+changed = [
+    p for p in subprocess.check_output(
+        ["git", "diff", "--name-only", "--no-renames", "-z", base, head]
+    ).decode().split("\0")
+    if p
+]
+if not changed:
+    sys.exit(0)
+
+raw = subprocess.check_output(["go", "list", "-json", "./..."]).decode()
+decoder = json.JSONDecoder()
+packages = {}
+while raw.strip():
+    raw = raw.lstrip()
+    package, end = decoder.raw_decode(raw)
+    raw = raw[end:]
+    packages[package["ImportPath"]] = package
+root = Path.cwd()
+wide = any(path in ("go.mod", "go.sum") for path in changed)
+validation_recipes = {"Makefile", "scripts/check-landing.sh"}
+module = next((name for name, package in packages.items() if Path(package["Dir"]) == root), "")
+embedded_recipes = validation_recipes.intersection(packages.get(module, {}).get("EmbedFiles", []))
+changed_recipes = embedded_recipes.intersection(changed)
+direct = set()
+lint = set()
+prefixes = {}
+for name, package in packages.items():
+    directory = Path(package["Dir"]).relative_to(root).as_posix()
+    prefix = "" if directory == "." else directory + "/"
+    prefixes[name] = prefix
+    if changed_recipes and directory == "internal/workspace/validationcmd":
+        direct.add(name)
+    for path in changed:
+        if path.startswith(prefix):
+            relative = path[len(prefix):]
+            if relative.endswith(".go") and "/" not in relative:
+                direct.add(name)
+                lint.add(name)
+            if relative.startswith("testdata/") or relative in package.get("EmbedFiles", []) + package.get("TestEmbedFiles", []) + package.get("XTestEmbedFiles", []):
+                direct.add(name)
+for path in changed:
+    if not path.endswith(".go"):
+        owner = max((name for name, prefix in prefixes.items() if path.startswith(prefix)), key=lambda name: len(prefixes[name]), default=None)
+        if owner:
+            direct.add(owner)
+
+selected = set(packages) if wide else direct
+
 asset_prefixes = (
     "web/", "static/", "internal/dashboard/", "internal/web/templates/",
-    "internal/config/", "internal/policy/", "internal/releasenotes/",
-    "tools/releasenotes/", "docs/", "cmd/detent/doc",
+    "internal/releasenotes/", "tools/releasenotes/",
 )
 asset_names = {"Makefile", "package.json", "package-lock.json", "go.mod", "go.sum"}
 asset_suffixes = (".templ", "_templ.go", ".css", ".ts", ".tsx", ".js", ".jsx")
-if os.path.isfile("web/conversation/package.json") and not (
+doc_prefixes = ("internal/config/", "internal/policy/", "docs/", "cmd/detent/doc")
+
+def all_transitive_imports(package):
+    seen = set(package.get("Imports", []))
+    seen.update(package.get("Deps", []))
+    for imp in package.get("TestImports", []) + package.get("XTestImports", []):
+        seen.add(imp)
+        if imp in packages:
+            seen.update(packages[imp].get("Deps", []))
+    return seen
+
+assets_missing = os.path.isfile("web/conversation/package.json") and not (
     os.path.isfile("static/app/conversation/index.html") and os.path.isfile("static/css/output.css")
-):
-    print("yes")
-    sys.exit(0)
-if any(
-    path and (
-        path in asset_names
-        or path.startswith(asset_prefixes)
-        or path.endswith(asset_suffixes)
-    )
+)
+static_import = (module + "/static") if module else "static"
+selected_uses_static = any(
+    name == static_import or static_import in all_transitive_imports(packages[name])
+    for name in selected
+)
+needs_assets = wide or (assets_missing and selected_uses_static) or any(
+    path in asset_names or path.startswith(asset_prefixes) or path.endswith(asset_suffixes)
     for path in changed
-):
-    print("yes")
+)
+needs_docs = wide or any(path.startswith(doc_prefixes) for path in changed)
+
+def uses_postgres(package):
+    return any(
+        "pgx" in imp or "pgtest" in imp or "postgres" in imp
+        for imp in all_transitive_imports(package)
+    )
+
+needs_postgres = wide or any(uses_postgres(packages[name]) for name in selected)
+
+if wide:
+    print("wide\t./...")
+if needs_assets:
+    print("meta\tassets")
+if needs_docs:
+    print("meta\tdocs")
+if needs_postgres:
+    print("meta\tpostgres")
+for scope, names in (("test", selected), ("lint", set(packages) if wide else lint)):
+    for name in sorted(names):
+        directory = Path(packages[name]["Dir"]).relative_to(root).as_posix()
+        print(scope + "\t" + ("." if directory == "." else "./" + directory))
 PY
 )
+test_packages=()
+lint_packages=()
+lint_scope=(--new-from-rev="$base" --whole-files)
+needs_assets="no"
+needs_docs="no"
+needs_postgres="no"
+while IFS=$'\t' read -r scope package; do
+    case "$scope" in
+        test) test_packages+=("$package") ;;
+        lint) lint_packages+=("$package") ;;
+        wide) lint_scope=() ;;
+        meta)
+            case "$package" in
+                assets) needs_assets="yes" ;;
+                docs) needs_docs="yes" ;;
+                postgres) needs_postgres="yes" ;;
+            esac
+            ;;
+    esac
+done <<< "$selection"
+make_targets=()
 if [ "$needs_assets" = "yes" ]; then
+    make_targets+=(assets)
+fi
+if [ "$needs_docs" = "yes" ]; then
+    make_targets+=(generate-docs)
+fi
+if [ "${#make_targets[@]}" -gt 0 ]; then
     landing_stage="build assets and configuration docs"
-    python3 - "$procs" <<'PY'
+    python3 - "$procs" "${make_targets[@]}" <<'PY'
 import subprocess
 import sys
 
+procs = sys.argv[1]
+targets = sys.argv[2:]
 limit = 16 * 1024
 tail = bytearray()
 truncated = False
 with subprocess.Popen(
-    ["make", "-j1", "assets", "generate-docs", f"TEST_PROCS={sys.argv[1]}"],
+    ["make", "-j1", *targets, f"TEST_PROCS={procs}"],
     stdout=subprocess.PIPE,
     stderr=subprocess.STDOUT,
 ) as build:
@@ -275,95 +381,21 @@ if status:
     sys.stdout.buffer.write(tail)
     sys.exit(status if status > 0 else 128 - status)
 PY
-    printf 'Landing assets and generated docs built successfully.\n'
+    printf 'Landing targets (%s) built successfully.\n' "${make_targets[*]}"
 fi
-landing_stage="build Go packages"
-go build -p "$procs" ./...
-
-landing_stage="select Go packages"
-selection=$(python3 - "$base" "$head" <<'PY'
-import json
-from pathlib import Path
-import subprocess
-import sys
-
-base, head = sys.argv[1:]
-changed = subprocess.check_output(
-    ["git", "diff", "--name-only", "--no-renames", "-z", base, head]
-).decode().split("\0")
-raw = subprocess.check_output(["go", "list", "-json", "./..."]).decode()
-decoder = json.JSONDecoder()
-packages = {}
-while raw.strip():
-    raw = raw.lstrip()
-    package, end = decoder.raw_decode(raw)
-    raw = raw[end:]
-    packages[package["ImportPath"]] = package
-root = Path.cwd()
-wide = any(path in ("go.mod", "go.sum") for path in changed)
-validation_recipes = {"Makefile", "scripts/check-landing.sh"}
-module = next((name for name, package in packages.items() if Path(package["Dir"]) == root), "")
-embedded_recipes = validation_recipes.intersection(packages.get(module, {}).get("EmbedFiles", []))
-changed_recipes = embedded_recipes.intersection(changed)
-direct = set()
-propagated = set()
-lint = set()
-prefixes = {}
-for name, package in packages.items():
-    directory = Path(package["Dir"]).relative_to(root).as_posix()
-    prefix = "" if directory == "." else directory + "/"
-    prefixes[name] = prefix
-    if changed_recipes and directory == "internal/workspace/validationcmd":
-        direct.add(name)
-    for path in changed:
-        if path and path.startswith(prefix):
-            relative = path[len(prefix):]
-            if relative.endswith(".go") and "/" not in relative:
-                direct.add(name)
-                lint.add(name)
-                if not relative.endswith("_test.go"):
-                    propagated.add(name)
-            if relative.startswith("testdata/") or relative in package.get("EmbedFiles", []) + package.get("TestEmbedFiles", []) + package.get("XTestEmbedFiles", []):
-                direct.add(name)
-                if prefix or relative not in changed_recipes:
-                    propagated.add(name)
-for path in changed:
-    if path and not path.endswith(".go"):
-        owner = max((name for name, prefix in prefixes.items() if path.startswith(prefix)), key=lambda name: len(prefixes[name]), default=None)
-        if owner:
-            direct.add(owner)
-dependents = {
-    name for name, package in packages.items()
-    if propagated.intersection(package.get("Imports", []) + package.get("TestImports", []) + package.get("XTestImports", []))
-}
-selected = set(packages) if wide else direct | propagated | dependents
-if wide:
-    print("wide\t./...")
-for scope, names in (("test", selected), ("lint", set(packages) if wide else lint)):
-    for name in sorted(names):
-        directory = Path(packages[name]["Dir"]).relative_to(root).as_posix()
-        print(scope + "\t" + ("." if directory == "." else "./" + directory))
-PY
-)
-test_packages=()
-lint_packages=()
-lint_scope=(--new-from-rev="$base" --whole-files)
-while IFS=$'\t' read -r scope package; do
-    case "$scope" in
-        test) test_packages+=("$package") ;;
-        lint) lint_packages+=("$package") ;;
-        wide) lint_scope=() ;;
-    esac
-done <<< "$selection"
 if [ "${#test_packages[@]}" -gt 0 ]; then
     sorted_packages=()
     while IFS= read -r package; do
         sorted_packages+=("$package")
     done < <(printf '%s\n' "${test_packages[@]}" | sort -u)
     test_packages=("${sorted_packages[@]}")
+    landing_stage="build Go packages"
+    go build -p "$procs" ./...
     printf 'Landing test packages: %s\n' "${test_packages[*]}"
-    landing_stage="start PostgreSQL test fixture"
-    start_landing_postgres
+    if [ "$needs_postgres" = "yes" ]; then
+        landing_stage="start PostgreSQL test fixture"
+        start_landing_postgres
+    fi
     landing_stage="run Go short tests"
     env -u DETENT_API_TOKEN go test -p "$procs" -short -timeout=30m "${test_packages[@]}"
 fi

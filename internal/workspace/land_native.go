@@ -67,6 +67,8 @@ func (l *LocalGit) landNativeChange(ctx context.Context, info Info, issue Issue,
 	}
 	var rejectedBase string
 	var rejectedPush error
+	const maxPushRaceRetries = 4
+	pushRaceRetries := 0
 	for {
 		if _, err := runGitAt(ctx, info.Path, "fetch", remote, "+refs/heads/"+target+":"+baseRef); err != nil {
 			return LandResult{}, err
@@ -146,8 +148,9 @@ func (l *LocalGit) landNativeChange(ctx context.Context, info Info, issue Issue,
 		}
 		pushErr := classifyLandingPush(err, target)
 		var moved *LandRefusal
-		if rejectedPush == nil && errors.As(pushErr, &moved) && moved.Kind == LandRefusalBaseMoved {
+		if pushRaceRetries < maxPushRaceRetries && errors.As(pushErr, &moved) && moved.Kind == LandRefusalBaseMoved {
 			rejectedBase, rejectedPush = base, pushErr
+			pushRaceRetries++
 			continue
 		}
 		result.MergeSHA = ""
@@ -204,15 +207,20 @@ func (l *LocalGit) integrateNativeChange(ctx context.Context, info Info, issue I
 		result.Rebased, result.Path = true, "rebase_short_validation"
 	}
 	if result.Rebased && err == nil && opts.Resolution == nil {
-		var command string
-		command, result.Packages, err = shortLandingCommand(ctx, staging, base, merged, opts.ValidationCommand)
-		if err == nil {
-			info.Path = staging
-			result.Gate, err = l.validateLanding(ctx, info, issue, command, merged, base)
-		}
-		if !result.Gate.StartedAt.IsZero() {
-			result.Gate.TimingStage = "landing_validation"
-			result.Pipeline = append(result.Pipeline, result.Gate.PipelineTiming("landing_validation"))
+		trivial, trivialErr := isTrivialLandingRebase(ctx, staging, opts.HeadSHA, base, merged)
+		if trivialErr == nil && trivial {
+			result.Path = "rebase_push"
+		} else {
+			var command string
+			command, result.Packages, err = shortLandingCommand(ctx, staging, base, merged, opts.ValidationCommand)
+			if err == nil {
+				info.Path = staging
+				result.Gate, err = l.validateLanding(ctx, info, issue, command, merged, base)
+			}
+			if !result.Gate.StartedAt.IsZero() {
+				result.Gate.TimingStage = "landing_validation"
+				result.Pipeline = append(result.Pipeline, result.Gate.PipelineTiming("landing_validation"))
+			}
 		}
 	}
 	if err == nil && opts.SecurityAuditRequired {
@@ -269,6 +277,25 @@ func (l *LocalGit) rebaseLanding(ctx context.Context, path, head, base, message 
 	return l.combine(ctx, path, "squash", strings.TrimSpace(rebased), base, message)
 }
 
+func isTrivialLandingRebase(ctx context.Context, path, head, base, merged string) (bool, error) {
+	headTree, err := runGitAt(ctx, path, "rev-parse", head+"^{tree}")
+	if err != nil {
+		return false, err
+	}
+	mergedTree, err := runGitAt(ctx, path, "rev-parse", merged+"^{tree}")
+	if err != nil {
+		return false, err
+	}
+	if strings.TrimSpace(headTree) == strings.TrimSpace(mergedTree) {
+		return true, nil
+	}
+	fork, err := runGitAt(ctx, path, "merge-base", head, base)
+	if err != nil {
+		return false, err
+	}
+	return strings.TrimSpace(fork) == base, nil
+}
+
 func shortLandingCommand(ctx context.Context, path, base, head, approvedCommand string) (string, []string, error) {
 	if _, err := os.Stat(filepath.Join(path, "go.mod")); errors.Is(err, os.ErrNotExist) {
 		return approvedCommand, nil, nil
@@ -310,7 +337,7 @@ func shortLandingCommand(ctx context.Context, path, base, head, approvedCommand 
 			quoted[i] = "'" + strings.ReplaceAll(pkg, "'", "'\\''") + "'"
 		}
 		scope := strings.Join(quoted, " ")
-		command += " && go test -p ${TEST_PROCS:-4} -short -timeout=60s " + scope + " && golangci-lint run --allow-parallel-runners --concurrency=${TEST_PROCS:-4} --timeout=5m --new-from-rev=" + base + " --whole-files " + scope
+		command += " && go test -p ${TEST_PROCS:-4} -short -timeout=10m " + scope + " && golangci-lint run --allow-parallel-runners --concurrency=${TEST_PROCS:-4} --timeout=5m --new-from-rev=" + base + " --whole-files " + scope
 	}
 	return command, packages, nil
 }

@@ -4297,8 +4297,8 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		configured := gate.Effective(workflow.Config.Gate)
 		if configured.Kind == gate.KindCommand {
 			if !slices.ContainsFunc(commands.results, func(receipt gate.CommandResult) bool {
-				return receipt.Command == configured.Run && (req.retainedReview.validation != nil &&
-					receipt.ReceiptID == req.retainedReview.validation.ReceiptID || commands.canReuse(ctx, receipt))
+				return receipt.Command == configured.Run && (req.retainedReview != nil && req.retainedReview.validation != nil &&
+					req.retainedReview.validation.ReceiptID != "" && receipt.ReceiptID == req.retainedReview.validation.ReceiptID || commands.canReuse(ctx, receipt))
 			}) {
 				if _, err := commands.execute(ctx, configured.Run, true); err != nil {
 					return gate.ValidatorResult{}, err

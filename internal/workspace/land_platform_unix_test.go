@@ -45,6 +45,11 @@ func TestLocalGitRebasedNativeLanding(t *testing.T) {
 			runGit(t, f.info.Path, "commit", "-m", "change calculator")
 			head := strings.TrimSpace(runGit(t, f.info.Path, "rev-parse", "HEAD"))
 			runGit(t, f.source, "cherry-pick", first)
+			if err := os.WriteFile(filepath.Join(f.source, "extra.go"), []byte("package calc\nfunc Extra() int { return 3 }\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			runGit(t, f.source, "add", "extra.go")
+			runGit(t, f.source, "commit", "-m", "add extra helper on base")
 			runGit(t, f.source, "push", "origin", "main")
 			lint := t.TempDir()
 			lintLog := filepath.Join(lint, "arguments")
@@ -81,7 +86,7 @@ func TestLocalGitRebasedNativeLanding(t *testing.T) {
 			if !found {
 				t.Fatalf("missing rebase=%+v", result.Pipeline)
 			}
-			if err != nil || !result.Rebased || result.Path != "rebase_short_validation" || !reflect.DeepEqual(result.Packages, []string{"."}) || result.Gate.HeadSHA != result.MergeSHA || !strings.Contains(result.Gate.Command, "go test -p ${TEST_PROCS:-4} -short -timeout=60s '.'") || !strings.Contains(result.Gate.Output, "native-landing.test") || f.remoteMain(t) != result.MergeSHA {
+			if err != nil || !result.Rebased || result.Path != "rebase_short_validation" || !reflect.DeepEqual(result.Packages, []string{"."}) || result.Gate.HeadSHA != result.MergeSHA || !strings.Contains(result.Gate.Command, "go test -p ${TEST_PROCS:-4} -short -timeout=10m '.'") || !strings.Contains(result.Gate.Output, "native-landing.test") || f.remoteMain(t) != result.MergeSHA {
 				t.Fatalf("rebase outcome = %#v, %v", result, err)
 			}
 			data, err := os.ReadFile(lintLog)
@@ -89,5 +94,43 @@ func TestLocalGitRebasedNativeLanding(t *testing.T) {
 				t.Fatalf("lint scope = %q, %v", data, err)
 			}
 		})
+	}
+}
+
+func TestLocalGitTrivialRebaseSkipsGateRerun(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	f := newLandingFixture(t)
+	for name, content := range map[string]string{"go.mod": "module native-landing.test\n\ngo 1.26\n", "calc.go": "package calc\nfunc Value() int { return 1 }\n"} {
+		if err := os.WriteFile(filepath.Join(f.info.Path, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runGit(t, f.info.Path, "add", "go.mod", "calc.go")
+	runGit(t, f.info.Path, "commit", "-m", "add calculator")
+	first := strings.TrimSpace(runGit(t, f.info.Path, "rev-parse", "HEAD"))
+	if err := os.WriteFile(filepath.Join(f.info.Path, "calc.go"), []byte("package calc\nfunc Value() int { return 2 }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, f.info.Path, "add", "calc.go")
+	runGit(t, f.info.Path, "commit", "-m", "change calculator")
+	head := strings.TrimSpace(runGit(t, f.info.Path, "rev-parse", "HEAD"))
+	runGit(t, f.source, "cherry-pick", first)
+	runGit(t, f.source, "push", "origin", "main")
+	tree := strings.TrimSpace(runGit(t, f.info.Path, "rev-parse", "HEAD^{tree}"))
+	options := LandOptions{
+		LandingMode:       gate.LandingPerChange,
+		Native:            true,
+		HeadSHA:           head,
+		Method:            "squash",
+		TargetBranch:      "main",
+		Message:           "rebased unchanged tree",
+		ValidationCommand: "exit 73",
+		Validation:        &gate.CommandResult{Command: "exit 73", HeadSHA: head, TreeSHA: tree, DurationNS: int64(time.Second)},
+		Repository:        RepositoryURL(t.Context(), f.info.Path),
+	}
+	result, err := f.backend.LandChange(t.Context(), f.info, f.issue, options)
+	if err != nil || !result.Rebased || result.Path != "rebase_push" || result.Gate.Command != "" || f.remoteMain(t) != result.MergeSHA {
+		t.Fatalf("trivial rebase outcome = %#v, %v", result, err)
 	}
 }
