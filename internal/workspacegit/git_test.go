@@ -297,7 +297,7 @@ func TestCommitLeavesDeniedPathsOutOfTheCommit(t *testing.T) {
 	requireGit(t)
 	root := newRepository(t)
 	write(t, root, ".env", "TOKEN=super-secret\n")
-	write(t, root, "secret.pem", "-----BEGIN PRIVATE KEY-----\n")
+	write(t, root, "secret.pem", "excluded by extension\n")
 	write(t, root, "docs/README.md", "# Docs\n")
 
 	committed, err := openService(t, root).Commit(t.Context(), "add docs", person, runner)
