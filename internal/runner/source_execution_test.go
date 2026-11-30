@@ -393,6 +393,7 @@ func TestReplacementImplementationVerifiesCheckoutAfterHook(t *testing.T) {
 		live        bool
 		resumeGate  bool
 		advanceBase bool
+		reworkLane  bool
 		refusal     string
 		baseGate    bool
 		wantRework  bool
@@ -405,6 +406,8 @@ func TestReplacementImplementationVerifiesCheckoutAfterHook(t *testing.T) {
 		{name: "live lease hook removed the published Change from ancestry", live: true, hook: "git update-ref HEAD ", movesHead: true},
 		{name: "current base keeps the next gate phase", resumeGate: true, live: true},
 		{name: "ordinary retry on an older base keeps the next gate phase", resumeGate: true, advanceBase: true},
+		{name: "held rework retry without a commit step keeps the pushed phase", resumeGate: true, advanceBase: true, reworkLane: true, live: true},
+		{name: "replacement rework retry without a commit step keeps the pushed phase", resumeGate: true, advanceBase: true, reworkLane: true},
 		{name: "base refusal on current source keeps the next gate phase", resumeGate: true, refusal: workspace.LandRefusalBaseMoved},
 		{name: "base moved refreshes the held phase before implementation", resumeGate: true, advanceBase: true, live: true, refusal: workspace.LandRefusalBaseMoved, wantRework: true},
 		{name: "base moved refreshes the replaced phase before implementation", resumeGate: true, advanceBase: true, refusal: workspace.LandRefusalBaseMoved, wantRework: true},
@@ -442,6 +445,9 @@ func TestReplacementImplementationVerifiesCheckoutAfterHook(t *testing.T) {
 			replacement := prior
 			replacement.Attempt = "attempt_22222222222222222222222222222222"
 			issue := connector.Issue{ID: "wi_example", Identifier: "prj_example#1", State: "In Progress"}
+			if tc.reworkLane || tc.baseGate {
+				issue.State = "Rework"
+			}
 			target := runworkspace.Issue(prior.Project, issue)
 			target.AttemptWorkspace = prior
 			seed, err := backend.Create(t.Context(), target)
@@ -571,7 +577,6 @@ func TestReplacementImplementationVerifiesCheckoutAfterHook(t *testing.T) {
 					if tc.baseGate {
 						landing.GateFailed = true
 						landing.Gate = rejectedGate
-						issue.State = "Rework"
 					} else {
 						landing.BaseSHA = currentBase
 					}
@@ -581,9 +586,13 @@ func TestReplacementImplementationVerifiesCheckoutAfterHook(t *testing.T) {
 				}
 				step := stepBinding(execution, "agent_turn", executionCheckpoint(&state), tracker.NativeChangeReference{})
 				step.CompletionBody = complete
-				commit := stepBinding(execution, "commit", step.Source, tracker.NativeChangeReference{})
-				commit.FinalizedBaseSHA = base
-				execution.recovery.Attempts[0].Steps = []tracker.NativeStepReceipt{step, commit}
+				attemptSteps := []tracker.NativeStepReceipt{step}
+				if !tc.reworkLane {
+					commit := stepBinding(execution, "commit", step.Source, tracker.NativeChangeReference{})
+					commit.FinalizedBaseSHA = base
+					attemptSteps = append(attemptSteps, commit)
+				}
+				execution.recovery.Attempts[0].Steps = attemptSteps
 			}
 			r, err := NewRunner(Dependencies{
 				Workflow: config.Workflow{Config: cfg, Prompt: "Complete the issue"}, ProjectID: prior.Project,
@@ -635,6 +644,9 @@ func TestReplacementImplementationVerifiesCheckoutAfterHook(t *testing.T) {
 				default:
 					if !errors.Is(err, execution.gateErr) || agent.calls != 0 || execution.validation.HeadSHA != head || execution.validation.TreeSHA != tree || execution.validation.ExitCode != 0 || selectedBase != base {
 						t.Fatalf("expected gate on preserved phase %s at base %s, got base %s, turns %d, gate %+v, error %v", head, base, selectedBase, agent.calls, execution.validation, err)
+					}
+					if execution.publication.HeadSHA != "" {
+						t.Fatalf("resumed gate replaced the valid implementation receipt: %+v", execution.publication)
 					}
 				}
 				if got := gitfixture.ReadFile(t, filepath.Join(info.Path, "item.txt")); got != "phase work\n" {

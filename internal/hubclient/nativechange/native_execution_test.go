@@ -37,11 +37,13 @@ func TestPreparedPublicationRequiresCurrentCompletion(t *testing.T) {
 		effect       string
 		unchanged    bool
 		unsettled    bool
+		staleFence   bool
 		sourceError  string
 		versionError string
 		wantError    bool
 	}{
 		{name: "confirmed source", head: "published-head", effect: "confirmed"},
+		{name: "replaced fence", head: "published-head", effect: "confirmed", staleFence: true, wantError: true},
 		{name: "moved final head", head: "changed-head", effect: "confirmed", wantError: true},
 		{name: "ambiguous effect", head: "published-head", effect: "ambiguous", wantError: true},
 		{name: "unchanged source omits publication claim", head: "published-head", effect: "confirmed", unchanged: true},
@@ -52,8 +54,16 @@ func TestPreparedPublicationRequiresCurrentCompletion(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			publication := &tracker.NativePRPublication{ChangeID: "change", VersionID: "version", HeadSHA: "published-head"}
 			checkpoint := &tracker.NativeCheckpoint{HeadSHA: "published-head", ExternalEffect: "pr_create", EffectState: test.effect, EffectID: publication.EffectID("pr_create"), Change: &tracker.NativeChangeReference{ChangeID: "change", VersionID: "version", HeadSHA: "published-head"}}
+			now := time.Now()
+			lease := tracker.NativeLease{ID: "lease_fixture", WorkItemID: "wi_fixture", FencingToken: 1}
+			claim := executioncontract.ExecutionClaim{Lease: lease, Deadline: now.Add(time.Minute)}
+			if test.staleFence {
+				claim.Lease.FencingToken++
+			}
+			diffRead := false
 			execution := &nativeExecution{
-				scheduler: &executionAuthority{now: time.Now},
+				scheduler: &executionAuthority{host: completionClaimHost{claim: claim}, now: func() time.Time { return now }},
+				claim:     nativeClaim{lease: lease},
 				settled:   !test.unsettled, storedSeq: 2,
 				data:          tracker.NativeRunData{Sequence: 1, Identity: &tracker.NativeExecutionIdentity{Role: runner.RoleCode}, Handoff: checkpoint},
 				change:        &runner.NativeChange{Changed: !test.unchanged, ChangeID: "change", VersionID: "version", HeadSHA: "published-head", Error: test.sourceError, VersionError: test.versionError},
@@ -61,12 +71,17 @@ func TestPreparedPublicationRequiresCurrentCompletion(t *testing.T) {
 				lastDiff:      &tracker.AttemptDiffRequest{HeadSHA: "published-head"},
 				worktreeState: "clean", worktreeHead: "published-head",
 				diffSource: func(context.Context) (tracker.AttemptDiffRequest, bool) {
+					diffRead = true
 					return tracker.AttemptDiffRequest{HeadSHA: test.head}, true
 				},
 			}
 			if !test.unsettled {
-				if err := execution.prepareFinish(t.Context(), "succeeded"); (err != nil) != test.wantError {
+				err := execution.prepareFinish(t.Context(), "succeeded")
+				if (err != nil) != test.wantError {
 					t.Fatalf("prepared publication completion error = %v, want refusal %t", err, test.wantError)
+				}
+				if test.staleFence && (!errors.Is(err, runner.ErrExecutionAuthorityUnavailable) || diffRead) {
+					t.Fatalf("replaced fence reached completion source: diff read=%t, error=%v", diffRead, err)
 				}
 			}
 			if execution.data.Outcome != "" || execution.data.Finalization != nil {
@@ -83,6 +98,15 @@ func TestPreparedPublicationRequiresCurrentCompletion(t *testing.T) {
 			}
 		})
 	}
+}
+
+type completionClaimHost struct {
+	executioncontract.ExecutionHost
+	claim executioncontract.ExecutionClaim
+}
+
+func (h completionClaimHost) ExecutionClaim(item string) (executioncontract.ExecutionClaim, bool) {
+	return h.claim, item == string(h.claim.Lease.WorkItemID)
 }
 
 func TestRecordSourceValidationInitialRuntimeUsesValidationPhase(t *testing.T) {

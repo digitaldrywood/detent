@@ -2547,6 +2547,7 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 	var restoredSourceCorrection string
 	reworkPrecheck := workspace.MergePrepareResult{}
 	if publicationRecovery || reviewRecovery != nil || turnRecovery != nil {
+		completionIssue := workspaceIssue
 		reviewSource := req.reviewSource
 		req.reviewSource = nil
 		req.finalizeNativeWork = true
@@ -2556,7 +2557,8 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 		if turnRecovery != nil {
 			result.FinalMessage = turnRecovery.CompletionBody
 			if phaseSource != nil {
-				req.retainedReview = &retainedReviewWorkspace{backend: runWorkspace, info: info, issue: workspaceIssue, message: result.FinalMessage}
+				completionIssue.NativeRework = false
+				req.retainedReview = &retainedReviewWorkspace{backend: runWorkspace, info: info, issue: completionIssue, message: result.FinalMessage}
 				req.reviewSource = reviewSource
 				result.retainedReview = req.retainedReview
 				result.WorkspaceBranch = info.Branch
@@ -2593,7 +2595,7 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 		afterRunPending = false
 		resumeCtx, resumeCancel := r.sourceFinalizationContext(ctx, req, r.nativeWorkTimeout(workflow.Config, backendConfig, 0))
 		defer resumeCancel()
-		err := r.afterExecution(resumeCtx, req, runWorkspace, info, workspaceIssue, AgentResume{}, false)
+		err := r.afterExecution(resumeCtx, req, runWorkspace, info, completionIssue, AgentResume{}, false)
 		var sessionErr error
 		if reviewRecovery != nil || turnRecovery != nil {
 			sessionErr = r.finishSession(ctx, sessionID, sessionStarted, req.WorkAttemptID, req.Issue, startedAt, r.now(), result, sessionModel, backendConfig.Kind, 0, AgentTurnResult{}, 0)
