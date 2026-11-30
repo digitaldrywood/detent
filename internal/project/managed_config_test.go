@@ -218,6 +218,40 @@ func TestManagedProjectConfiguration(t *testing.T) {
 					if !disabled.Applied || !disabled.Saved || disabled.Constraint != "" || p.Workflow().Config.Worker.EffectiveAllowLocalBinding() {
 						t.Fatalf("disabling local binding against policy with allow_local_binding=true failed: result=%+v binding=%v", disabled, p.Workflow().Config.Worker.EffectiveAllowLocalBinding())
 					}
+					desired.AllowLocalBinding = true
+					reenabled := manager.ApplyHubConfiguration(ctx, id, desired)
+					if !reenabled.Applied || !p.Workflow().Config.Worker.EffectiveAllowLocalBinding() {
+						t.Fatalf("re-enabling local binding=%+v binding=%v", reenabled, p.Workflow().Config.Worker.EffectiveAllowLocalBinding())
+					}
+					restrictedCandidate := previous
+					restrictedCandidate.Prompt = "Restricted policy instructions."
+					restrictedCandidate.SharedPrompt = restrictedCandidate.Prompt
+					restrictedCandidate.Config.Worker.AllowLocalBinding = new(false)
+					restrictedPolicy, err := workflowconfig.ResolvePolicy(restrictedCandidate)
+					if err != nil {
+						t.Fatal(err)
+					}
+					restrictedDesired := desired
+					restrictedDesired.EffectivePolicy = &restrictedPolicy
+					restrictedDesired.SelectedPolicy = &restrictedPolicy
+					restrictedDesired.AllowLocalBinding = false
+					restrictedDesired.UnsettledAttempts = 1
+					revoked := manager.ApplyHubConfiguration(ctx, id, restrictedDesired)
+					if !revoked.Applied || p.Workflow().Config.Policy.ID != restrictedPolicy.ID || p.Workflow().Config.Worker.EffectiveAllowLocalBinding() || revoked.AllowLocalBinding {
+						t.Fatalf("restricted policy must immediately revoke local binding even with unsettled attempts: result=%+v binding=%v", revoked, p.Workflow().Config.Worker.EffectiveAllowLocalBinding())
+					}
+					if err := p.updateLiveConfig(ctx, p.Config()); err != nil {
+						t.Fatalf("updateLiveConfig() after revocation error = %v", err)
+					}
+					if p.Workflow().Config.Worker.EffectiveAllowLocalBinding() {
+						t.Fatal("updateLiveConfig re-enabled local binding under restricted policy")
+					}
+					restrictedDesired.AllowLocalBinding = true
+					restrictedDesired.UnsettledAttempts = 0
+					escalated := manager.ApplyHubConfiguration(ctx, id, restrictedDesired)
+					if escalated.Applied || p.Workflow().Config.Worker.EffectiveAllowLocalBinding() || escalated.AllowLocalBinding {
+						t.Fatalf("Hub configuration must not enable local binding when restricted policy forbids it: result=%+v binding=%v", escalated, p.Workflow().Config.Worker.EffectiveAllowLocalBinding())
+					}
 				} else if p.Workflow().Config.Policy.ID != previous.Config.Policy.ID || p.Workflow().Config.Hooks != previous.Config.Hooks || p.Workflow().Config.Worker.EffectiveAllowLocalBinding() != previous.Config.Worker.EffectiveAllowLocalBinding() {
 					t.Fatal("refused application changed effective policy or host behavior")
 				}

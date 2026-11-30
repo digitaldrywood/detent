@@ -543,7 +543,14 @@ func (m *Manager) ApplyHubConfiguration(ctx context.Context, id string, desired 
 		return fail(constraint)
 	}
 	if deferLocalBinding {
-		return fail("Active or deferred work must settle through the Hub before changing local binding.")
+		if p.Workflow().Config.Worker.EffectiveAllowLocalBinding() == desired.AllowLocalBinding {
+			p.mu.Lock()
+			p.cfg.GlobalWorker.AllowLocalBinding = new(desired.AllowLocalBinding)
+			p.hubAllowLocalBinding = new(desired.AllowLocalBinding)
+			p.mu.Unlock()
+		} else {
+			return fail("Active or deferred work must settle through the Hub before changing local binding.")
+		}
 	}
 
 	if desired.Paused && !p.Paused() {
