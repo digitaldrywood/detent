@@ -1013,11 +1013,33 @@ func validatorHasBlockedSeverity(cfg ValidatorConfig, findings []Finding) bool {
 func severityFromFindingBody(body string) string {
 	upper := strings.ToUpper(body)
 	for _, severity := range []string{"P0", "P1", "P2", "P3", "P4"} {
-		if strings.Contains(upper, severity) {
+		if containsToken(upper, severity) {
 			return strings.ToLower(severity)
 		}
 	}
 	return ""
+}
+
+func containsToken(s, token string) bool {
+	for offset := 0; offset < len(s); {
+		idx := strings.Index(s[offset:], token)
+		if idx < 0 {
+			return false
+		}
+		start := offset + idx
+		end := start + len(token)
+		leftOK := start == 0 || !isASCIIAlphaNum(s[start-1])
+		rightOK := end == len(s) || !isASCIIAlphaNum(s[end])
+		if leftOK && rightOK {
+			return true
+		}
+		offset = start + 1
+	}
+	return false
+}
+
+func isASCIIAlphaNum(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
 }
 
 func normalizeValidatorVerdict(verdict string) string {
