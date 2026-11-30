@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -40,9 +41,42 @@ import (
 
 const reviewFixturePID = 4242
 
-func reapReviewFixtureProcess(_ context.Context, identity procgroup.Identity, _ time.Duration) (procgroup.TerminationOutcome, error) {
+type scopedReviewRunner struct {
+	*runner.Runner
+	setupFailed func(error)
+}
+
+func (r scopedReviewRunner) Run(ctx context.Context, req runner.RunRequest) (runner.RunResult, error) {
+	if execution, ok := req.Execution.(*ownedExecution); ok {
+		owner := execution.Lifecycle.(runner.AttemptWorkerExecution)
+		req.AttemptWorkspace = owner.AttemptWorkspace()
+		if execution.CompletionData().Sequence == 0 {
+			worker := tracker.NativeAttemptWorker{PID: reviewFixturePID, PGID: reviewFixturePID, StartedAt: time.Now().UTC().Truncate(time.Microsecond), StartKey: "fixture-worker"}
+			launch := &tracker.NativeWorkerLaunch{
+				PID: reviewFixturePID, GroupID: reviewFixturePID, ProcessStart: worker.StartedAt,
+				ExecutionVersion: "fixture", ControlVersion: "fixture", ExecutionCommit: strings.Repeat("a", 40), ExecutionSHA256: strings.Repeat("b", 64),
+				PolicyID: execution.claim.lease.PolicyID, Protocol: runner.SSHProtocolVersion, SelectedAt: worker.StartedAt,
+			}
+			registered, err := owner.RegisterAttemptWorker(ctx, worker, tracker.NativeRuntimeObservation{Phase: "implementation", WorkerLaunch: launch})
+			if err != nil {
+				r.setupFailed(err)
+				return runner.RunResult{}, err
+			}
+			if registered {
+				defer owner.AttemptWorkerExited(worker)
+			}
+		}
+	}
+	result, err := r.Runner.Run(ctx, req)
+	if ctx.Err() == nil && req.NativeReviewContinuation == nil && (result.NativeChange == nil || result.NativeChange.VersionID == "") {
+		r.setupFailed(fmt.Errorf("implementation returned without a published version: state=%s change=%+v error=%v", result.FinalState, result.NativeChange, err))
+	}
+	return result, err
+}
+
+func reapReviewFixtureProcess(ctx context.Context, identity procgroup.Identity, grace time.Duration) (procgroup.TerminationOutcome, error) {
 	if identity.PID != 0 && (identity.PID != reviewFixturePID || identity.GroupID != reviewFixturePID) {
-		return "", errors.New("unexpected process registered by the review fixture")
+		return procgroup.Terminate(ctx, identity, grace)
 	}
 	return procgroup.TerminationOutcomeAlreadyExited, nil
 }
@@ -100,7 +134,28 @@ func (a *recoveringReviewAgent) RunTurn(ctx context.Context, request runner.Agen
 		return runner.AgentTurnResult{ThreadID: "validator-thread", TurnID: "validator-turn"}, nil
 	}
 	if stage == "security" {
-		if err := update(runner.AgentUpdate{Type: runner.AgentUpdateProcessStarted, WorkerProcess: procgroup.Identity{PID: reviewFixturePID, GroupID: reviewFixturePID, StartedAt: time.Now()}}); err != nil {
+		identity := procgroup.Identity{PID: reviewFixturePID, GroupID: reviewFixturePID, StartedAt: time.Now()}
+		if workspace.AttemptWorkspaceFromContext(ctx).Key() != "" {
+			child := exec.CommandContext(ctx, "cat")
+			input, err := child.StdinPipe()
+			if err != nil {
+				return runner.AgentTurnResult{}, err
+			}
+			procgroup.Configure(ctx, child)
+			if err := procgroup.Start(child); err != nil {
+				_ = input.Close()
+				return runner.AgentTurnResult{}, err
+			}
+			defer func() {
+				_ = input.Close()
+				_ = procgroup.Wait(child)
+			}()
+			identity, err = procgroup.Inspect(child)
+			if err != nil {
+				return runner.AgentTurnResult{}, err
+			}
+		}
+		if err := update(runner.AgentUpdate{Type: runner.AgentUpdateProcessStarted, WorkerProcess: identity}); err != nil {
 			return runner.AgentTurnResult{}, err
 		}
 		output := `{"verdict":"pass","summary":"Reviewed immutable source","findings":[]}`
@@ -138,6 +193,7 @@ func (s *legacyReviewSessions) ReconcileSessionFinalization(ctx context.Context,
 func RunReviewRecovery(t *testing.T, factories Constructors) {
 	repositoryRootOnce.Do(func() { nativeChangeFixtureRoot = os.Getenv("TMPDIR") })
 	t.Parallel()
+	factories.RunnerCapacity = 16
 	for _, test := range []struct {
 		name, stage, verdict                 string
 		refusal                              string
@@ -206,8 +262,12 @@ func RunReviewRecovery(t *testing.T, factories Constructors) {
 			confirmIssueContract(t, h.admin, issue.ID)
 			source := nativeChangeSourceRepo(t)
 			remote := filepath.Join(nativeChangeTempDir(t), "origin.git")
-			h.configureCloneURL(remote)
 			nativeChangeGit(t, source, "init", "--bare", "-b", "main", remote)
+			remote, err = filepath.EvalSymlinks(remote)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.configureCloneURL(remote)
 			nativeChangeGit(t, source, "remote", "add", "origin", nativeChangeRepository)
 			nativeChangeGit(t, source, "config", "url."+remote+".insteadOf", nativeChangeRepository)
 			nativeChangeGit(t, source, "push", "-u", "origin", "main")
@@ -303,6 +363,28 @@ func RunReviewRecovery(t *testing.T, factories Constructors) {
 							if !test.committedFinalization {
 								return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"code":"unavailable"}`)), Request: request}, nil
 							}
+							receipt, attempt := pendingFinalization.Load(), pendingAttempt.Load()
+							if receipt == nil || receipt.Validator == nil || attempt == nil {
+								return nil, errors.New("finalization probe has no verified review receipt")
+							}
+							var snapshot runnersession.Snapshot
+							sessionPath := h.native.Scope() + "/runner-sessions/" + strconv.FormatInt(receipt.Validator.SessionID, 10)
+							if err := h.native.Transport().Request(request.Context(), http.MethodGet, sessionPath, nil, &snapshot); err != nil {
+								return nil, err
+							}
+							if snapshot.Finish != nil {
+								return nil, errors.New("review session finished before the atomic finalization write")
+							}
+							probingFinalization.Store(true)
+							_, probeErr := h.native.ReviewChange(request.Context(), tracker.NativeWorkItemID(issue.ID), receipt.Change.ChangeID, receipt.Validator.VersionID, tracker.ReviewChange{Mutation: tracker.Mutation{IdempotencyKey: attempt.AttemptID + ":early-finalization-review", LeaseID: attempt.LeaseID, FencingToken: attempt.FencingToken}, ExpectedVersionID: receipt.Validator.VersionID, Decision: "approved", Body: "Verified review result", ImplementationReview: receipt.Validator})
+							probingFinalization.Store(false)
+							var refusal *api.APIError
+							if !errors.As(probeErr, &refusal) || refusal.Code != "stale_fencing_token" {
+								t.Errorf("Hub did not reject publication from an unfinished review session: %v", probeErr)
+							} else {
+								rejectedEarlyPublication.Store(true)
+							}
+
 							response, err := transport.RoundTrip(request)
 							if err != nil {
 								return response, err
@@ -316,19 +398,6 @@ func RunReviewRecovery(t *testing.T, factories Constructors) {
 							if err := response.Body.Close(); err != nil {
 								return nil, err
 							}
-							receipt, attempt := pendingFinalization.Load(), pendingAttempt.Load()
-							if receipt == nil || receipt.Validator == nil || attempt == nil {
-								return nil, errors.New("finalization probe has no verified review receipt")
-							}
-							probingFinalization.Store(true)
-							_, probeErr := h.native.ReviewChange(request.Context(), tracker.NativeWorkItemID(issue.ID), receipt.Change.ChangeID, receipt.Validator.VersionID, tracker.ReviewChange{Mutation: tracker.Mutation{IdempotencyKey: attempt.AttemptID + ":early-finalization-review", LeaseID: attempt.LeaseID, FencingToken: attempt.FencingToken}, ExpectedVersionID: receipt.Validator.VersionID, Decision: "approved", Body: "Verified review result", ImplementationReview: receipt.Validator})
-							probingFinalization.Store(false)
-							if probeErr == nil || !strings.Contains(probeErr.Error(), "session finalization is incomplete") {
-								t.Errorf("Hub did not reject unreconciled publication at its session boundary: %v", probeErr)
-							} else {
-								rejectedEarlyPublication.Store(true)
-							}
-
 							return nil, errors.New("committed session finalization response unavailable")
 						}
 					} else {
@@ -530,7 +599,7 @@ func RunReviewRecovery(t *testing.T, factories Constructors) {
 			}
 			finalizationRoot, cancelFinalization := context.WithCancel(context.WithoutCancel(t.Context()))
 			t.Cleanup(cancelFinalization)
-			agent, err := runner.NewRunner(runner.Dependencies{ProcessSource: emptyProcessSource, ReapWorkerProcess: reapReviewFixtureProcess, Logger: logger, Store: sessionStore, ProjectID: "local", Workspace: backend, AgentBackend: provider, Workflow: config.Workflow{Config: config.Config{Policy: h.descriptor, Tracker: config.Tracker{Kind: config.TrackerHubNative}, Gate: gate.Config{Run: gateCommand, AutomatedReview: gate.AutomatedReviewRequired, SecurityAudit: gate.SecurityAuditConfig{Enabled: true}, Validator: gate.ValidatorConfig{Enabled: true}}}, Prompt: "Complete the issue"}, FinalizationContext: func(ctx context.Context, _ time.Duration, _ error) (context.Context, context.CancelFunc) {
+			backendRunner, err := runner.NewRunner(runner.Dependencies{ProcessSource: emptyProcessSource, ReapWorkerProcess: reapReviewFixtureProcess, Logger: logger, Store: sessionStore, ProjectID: "local", Workspace: backend, AgentBackend: provider, Workflow: config.Workflow{Config: config.Config{Policy: h.descriptor, Tracker: config.Tracker{Kind: config.TrackerHubNative}, Gate: gate.Config{Run: gateCommand, AutomatedReview: gate.AutomatedReviewRequired, SecurityAudit: gate.SecurityAuditConfig{Enabled: true}, Validator: gate.ValidatorConfig{Enabled: true}}}, Prompt: "Complete the issue"}, FinalizationContext: func(ctx context.Context, _ time.Duration, _ error) (context.Context, context.CancelFunc) {
 				finalization, cancel := context.WithCancel(testenv.WaitContext(t, ctx))
 				done := make(chan struct{})
 				stop := context.AfterFunc(finalizationRoot, func() {
@@ -547,11 +616,19 @@ func RunReviewRecovery(t *testing.T, factories Constructors) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			cfg := orchestrator.Config{Project: scheduler.ProjectCandidate{ID: "local"}, Policy: h.descriptor, PollInterval: 20 * time.Millisecond, MaxConcurrentAgents: 1, ActiveStates: []string{"Todo", "In Progress"}, ObservedStates: []string{"Blocked", "In Review", "Merging", "Rework"}, TerminalStates: []string{"Done"}, AutoPromote: orchestrator.AutoPromoteConfig{HumanReview: new(false)}}
+			wait, failSetup := context.WithCancelCause(t.Context())
+			t.Cleanup(func() { failSetup(nil) })
+			agent := scopedReviewRunner{backendRunner, func(err error) {
+				t.Errorf("review fixture could not start implementation: %v", err)
+				failSetup(err)
+			}}
+			cfg := orchestrator.Config{Project: scheduler.ProjectCandidate{ID: "local"}, Policy: h.descriptor, PollInterval: 200 * time.Millisecond, MaxConcurrentAgents: 1, ActiveStates: []string{"Todo", "In Progress"}, ObservedStates: []string{"Blocked", "In Review", "Merging", "Rework"}, TerminalStates: []string{"Done"}, AutoPromote: orchestrator.AutoPromoteConfig{HumanReview: new(false)}}
 			if test.hostHandoff || test.refusal == "source" {
 				cfg.ActiveStates = append(cfg.ActiveStates, "Rework")
 			}
 			dependencies := orchestrator.Dependencies{Connector: h.connector, Scheduling: completions, Runner: agent, Logger: logger}
+			var elapsed atomic.Int64
+			dependencies.Now = func() time.Time { return clock().Add(time.Duration(elapsed.Load())) }
 			if test.stopped {
 				cfg.PollInterval = 0
 				dependencies.Now = sync.OnceValue(clock)
@@ -594,9 +671,9 @@ func RunReviewRecovery(t *testing.T, factories Constructors) {
 				}
 				return restored
 			}
-			deadline, stop := context.WithCancel(testenv.WaitContext(t, t.Context()))
+			deadline, stop := context.WithCancel(testenv.WaitContext(t, wait))
 			defer stop()
-			ticker := time.NewTicker(20 * time.Millisecond)
+			ticker := time.NewTicker(200 * time.Millisecond)
 			defer ticker.Stop()
 			if handoff, ok := dependencies.Runner.(*scenariohooks.ReviewDispatch); ok {
 				if waitHeartbeat != nil {
@@ -608,7 +685,7 @@ func RunReviewRecovery(t *testing.T, factories Constructors) {
 					change := publishedSource()
 					capture := gitrepo.ReplacementSource(t, source, change.BaseSHA)
 					replacement := h.publishCaptured(t, current.WorkItemID, change.ChangeID, capture.Source.HeadSHA, &capture, change.VersionID, change.BaseSHA)
-					handoff.CheckReplacement(t, deadline, req, h.admin, replacement, h.scheduler, SetSchedulerNow)
+					handoff.CheckReplacement(t, deadline, req, h.admin, replacement)
 					return
 				}
 				handoff.CheckRestored(t, req, freshScheduler(), h.admin, SetSchedulerNow)
@@ -789,8 +866,13 @@ func RunReviewRecovery(t *testing.T, factories Constructors) {
 						}
 						stopOrchestrator = start(orch)
 					}
-					deferred = true
-					provider.releaseRetry()
+					if !deferred {
+						deferred = true
+						provider.releaseRetry()
+						if delay := state.Retry[issue.ID].DueAt.Sub(dependencies.Now()); delay > 0 {
+							elapsed.Add(int64(delay))
+						}
+					}
 				}
 				current, err := h.admin.Issue(deadline, current.WorkItemID)
 				if err != nil {

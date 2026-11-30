@@ -14,7 +14,7 @@ func TestRunnerCreation(t *testing.T) {
 	scenariotest.Run(t, []scenariotest.Scenario{
 		{Name: "enrolled runner executes beside intake-off local runtime", LocalIntakeOff: true, Staged: true, Land: true, WantChanged: true, WantState: "Merging", WantChanges: 1},
 		{Name: "commits", Commit: true, WantChanged: true, WantState: "In Review", WantChanges: 1},
-		{Name: "initial interactive code stays conversation owned", Interactive: true, Staged: true, WantNone: true, WantState: "In Progress"},
+		{Name: "initial interactive code stays conversation owned", Interactive: true, Staged: true, Dirty: true, WantNone: true, WantState: "In Progress"},
 		{Name: "inherited synthetic fixtures publish", SourceFixture: "synthetic", Staged: true, WantChanged: true, WantState: "In Review", WantChanges: 1},
 		{Name: "introduced credential refuses publication", SourceFixture: "introduced", Staged: true},
 		{Name: "inherited credential refuses publication", SourceFixture: "inherited", Staged: true},

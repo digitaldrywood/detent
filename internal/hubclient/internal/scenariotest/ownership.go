@@ -15,8 +15,9 @@ import (
 )
 
 type Constructors struct {
-	New       executioncontract.ExecutionFactory
-	Recovered func(executioncontract.ExecutionHost, context.Context, executioncontract.ExecutionClaim, checkpoint.State) (executioncontract.Execution, error)
+	New            executioncontract.ExecutionFactory
+	Recovered      func(executioncontract.ExecutionHost, context.Context, executioncontract.ExecutionClaim, checkpoint.State) (executioncontract.Execution, error)
+	RunnerCapacity int
 }
 type Checks struct {
 	DirtyArtifacts func(*testing.T, runner.Execution) bool

@@ -355,7 +355,8 @@ func Run(t *testing.T, scenarios []Scenario, factories Constructors, checks Chec
 				nativeChangeGit(t, source, "config", "commit.gpgsign", "true")
 				nativeChangeGit(t, source, "config", "gpg.program", filepath.Join(t.TempDir(), "unavailable-signer"))
 			}
-			backend, err := workspace.NewBackend(workspace.KindLocalGit, workspace.LocalGitOptions{ProcessSource: emptyProcessSource, Root: filepath.Join(nativeChangeTempDir(t), "workspaces"), SourceRoot: source, AutoBranch: true})
+			workspaceOptions := workspace.LocalGitOptions{ProcessSource: emptyProcessSource, Root: filepath.Join(nativeChangeTempDir(t), "workspaces"), SourceRoot: source, AutoBranch: true}
+			backend, err := workspace.NewBackend(workspace.KindLocalGit, workspaceOptions)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1660,17 +1661,6 @@ func Run(t *testing.T, scenarios []Scenario, factories Constructors, checks Chec
 				if test.PublicationFault == "post_push_read" {
 					nativeChangeGit(t, remote, "update-ref", "-d", "refs/heads/"+oldPublicationBranch)
 				}
-				if test.PublicationFault == "dirty_source" {
-					if err := os.WriteFile(filepath.Join(provider.workspace, "UNFINISHED.md"), []byte("preserve unfinished source"), 0o600); err != nil {
-						t.Fatal(err)
-					}
-				}
-				if test.PublicationFault == "changed_head" {
-					nativeChangeGit(t, provider.workspace, "commit", "--allow-empty", "-m", "new local source")
-				}
-				if test.PublicationFault == "branch" {
-					nativeChangeGit(t, provider.workspace, "branch", "-m", "renamed-publication")
-				}
 				if test.PublicationFault == "missing_remote" {
 					nativeChangeGit(t, remote, "update-ref", "-d", "refs/heads/"+oldPublicationBranch)
 				}
@@ -1706,6 +1696,21 @@ func Run(t *testing.T, scenarios []Scenario, factories Constructors, checks Chec
 					}
 				}
 				dependencies.Store = api.NewRunnerSessions(h.native)
+				recoveryOptions := workspaceOptions
+				switch test.PublicationFault {
+				case "dirty_source":
+					recoveryOptions.Hooks.BeforeRun = "printf '%s\\n' 'unfinished source' > UNFINISHED.md"
+				case "changed_head":
+					recoveryOptions.Hooks.BeforeRun = "git commit --allow-empty -m 'new local source'"
+				case "branch":
+					recoveryOptions.Hooks.BeforeRun = "git branch -m renamed-publication"
+				}
+				if recoveryOptions.Hooks.BeforeRun != "" {
+					dependencies.Workspace, err = workspace.NewBackend(workspace.KindLocalGit, recoveryOptions)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
 				agent, err = runner.NewRunner(dependencies)
 				if err != nil {
 					t.Fatal(err)
@@ -2111,8 +2116,9 @@ func Run(t *testing.T, scenarios []Scenario, factories Constructors, checks Chec
 			if test.WantNone {
 				owner := execution.(*ownedExecution)
 				snapshot := owner.CompletionSnapshot()
+				artifactsFinalized := checks.DirtyArtifacts != nil && checks.DirtyArtifacts(t, Underlying(owner))
 				if !errors.Is(err, runner.ErrNativeRecoveryRequired) || result.NativeChange != nil || snapshot.WorktreeState != "dirty" ||
-					checks.DirtyArtifacts(t, Underlying(owner)) || h.state(t, issue.ID) != test.WantState || len(h.changes(t, issue.ID)) != 0 {
+					artifactsFinalized || h.state(t, issue.ID) != test.WantState || len(h.changes(t, issue.ID)) != 0 {
 					t.Fatalf("uncommitted work escaped checkpoint recovery: state=%s error=%v", snapshot.WorktreeState, err)
 				}
 				work, readErr := os.ReadFile(filepath.Join(provider.workspace, "SCRATCH.md"))
@@ -3336,9 +3342,17 @@ func PublicationFixtureKeepsLeaseUntilHandoff(t *testing.T, factories Constructo
 		t.Fatal(err)
 	}
 	returned()
-	SetSchedulerNow(h.scheduler, time.Now().Add(2*h.scheduler.LeaseDuration()))
-	if err := fixture.Validate(guarded); err != nil {
+	claim, ok := h.scheduler.ExecutionClaim(issue.ID)
+	if !ok {
+		t.Fatal("runner return lost the publication claim")
+	}
+	SetSchedulerNow(h.scheduler, claim.Deadline.Add(-time.Second))
+	if err := h.scheduler.RenewExecution(guarded, owner.claim.lease, 0); err != nil {
 		t.Fatalf("publication guard did not retain renewable authority: %v", err)
+	}
+	SetSchedulerNow(h.scheduler, claim.Deadline)
+	if err := fixture.Validate(guarded); err != nil {
+		t.Fatalf("renewed publication guard did not survive the original deadline: %v", err)
 	}
 	if guarded.Err() != nil {
 		t.Errorf("runner return stopped the publication guard: %v", context.Cause(guarded))
