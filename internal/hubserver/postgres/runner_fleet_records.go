@@ -164,7 +164,7 @@ func (s *session) fleetProblemRecords(ctx context.Context, records []runnerstore
 		}
 		record := &records[indices[id]]
 		record.Problems = append(record.Problems, p)
-		if len(record.Problems) > maxRunnerProblemRows {
+		if len(record.Problems) > runnerstore.MaxStoredProblems {
 			return corestore.ErrInvalidPage
 		}
 	}

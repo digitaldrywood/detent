@@ -22,6 +22,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/claimapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/claimstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
@@ -1196,7 +1197,7 @@ func TestTenantClaimUsesConcurrencyNotSubscriptionQuotaState(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			selected, err = selectTenantProviderReservation(t.Context(), w, identity, request, "wi_candidate", now)
+			selected, err = claimapi.SelectTenantProviderReservation(t.Context(), w, identity, project, request, "wi_candidate", now)
 			return err
 		})
 		return selected, err

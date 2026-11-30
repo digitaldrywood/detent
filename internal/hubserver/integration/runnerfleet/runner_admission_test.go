@@ -2,10 +2,12 @@ package runnerfleet_test
 
 import (
 	"net/http"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/integration/hubfixture"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
@@ -144,6 +146,81 @@ func TestSelfHostedRunnerVersionCompatibility(t *testing.T) {
 				MachineID: r.Binding.MachineID, SessionID: "version-session", TTLSeconds: 90,
 				ProtocolMajor: test.major, Capabilities: test.capabilities}
 			hubfixture.RequireStatus(t, f.Hub.Request(t, http.MethodPost, f.Base+"/claims", r.Redemption.Credential, claim), test.want)
+		})
+	}
+}
+
+func TestClaimRequiresSelectedBackendSignIn(t *testing.T) {
+	f := hubfixture.NewDefaultNative(t, hubfixture.Config{})
+	hubfixture.ApprovePolicy(t, f.Hub, f.Base+"/policy", hubfixture.Policy())
+	issue := f.Create(t, "provider sign-in")
+	type runnerCase struct {
+		runner hubfixture.Runner
+		claim  tracker.NativeClaim
+		failed string
+	}
+	var cases []runnerCase
+	for _, failed := range []string{"codex", "design"} {
+		r := hubfixture.PrepareRunner(t, f, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat)
+		r.Enroll(t)
+		r.ReportCapacity(t)
+		hubfixture.PublishCapacity(t, f, r, hubfixture.CapacityReport(f.Hub.Now()))
+		backends := []runnerauth.BackendSignIn{
+			{ID: "codex", Kind: "codex", Status: runnerauth.BackendSignedIn},
+			{ID: "design", Kind: "claude_code", Status: runnerauth.BackendSignedIn},
+		}
+		for i := range backends {
+			if backends[i].ID == failed {
+				backends[i].Status = runnerauth.BackendSignInFailed
+			}
+		}
+		checks := runnerauth.LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "failed", BackendSignIn: backends}
+		heartbeat := f.Base + "/machines/" + string(r.Binding.MachineID) + "/heartbeat"
+		response := f.Hub.Request(t, http.MethodPost, heartbeat, r.Redemption.Credential, map[string]any{
+			"display_name": "Runner", "capacity": 1, "version": "test", "local_checks": checks, "backend_isolation": r.Redemption.BackendIsolation,
+		})
+		hubfixture.RequireStatus(t, response, http.StatusOK)
+		response = f.Hub.Request(t, http.MethodGet, r.IdentityPath()+"/routing", hubfixture.AdminToken, nil)
+		hubfixture.RequireStatus(t, response, http.StatusOK)
+		var health runnerauth.Runner
+		hubfixture.Decode(t, response, &health)
+		if health.Health != "needs_attention" || !slices.ContainsFunc(health.Problems, func(p runnerauth.Problem) bool {
+			return p.Subject == failed && p.ProjectID == string(f.Project.ID) && p.Message == "not signed in" && p.ErrorOutput == ""
+		}) {
+			t.Fatalf("runner health did not identify the signed-out backend: %+v", health)
+		}
+		cases = append(cases, runnerCase{runner: r, claim: hubfixture.ProviderClaim(r, issue, failed), failed: failed})
+	}
+	for _, tc := range cases {
+		t.Run(tc.failed, func(t *testing.T) {
+			credential := tc.runner.Redemption.Credential
+			preview := tracker.NativeCapacityPreview{NativeClaim: tc.claim}
+			preview.WorkItemID, preview.SessionID = "", ""
+			response := f.Hub.Request(t, http.MethodPost, f.Base+"/claims/preview", credential, preview)
+			hubfixture.RequireStatus(t, response, http.StatusOK)
+			var page tracker.NativeCapacityPage
+			hubfixture.Decode(t, response, &page)
+			offered := slices.ContainsFunc(page.Items, func(item tracker.NativeIssue) bool { return item.WorkItemID == issue.WorkItemID })
+			if wantOffer := tc.failed != "codex"; offered != wantOffer {
+				t.Fatalf("item offered = %t, want %t", offered, wantOffer)
+			}
+
+			response = f.Hub.Request(t, http.MethodPost, f.Base+"/claims", credential, tc.claim)
+			if tc.failed == "codex" {
+				hubfixture.RequireStatus(t, response, http.StatusConflict)
+				var refusal hubapi.APIErrorResponse
+				hubfixture.Decode(t, response, &refusal)
+				if refusal.Code != "provider_incompatible" {
+					t.Fatalf("claim refusal = %+v", refusal)
+				}
+				return
+			}
+			hubfixture.RequireStatus(t, response, http.StatusOK)
+			var lease tracker.NativeLease
+			hubfixture.Decode(t, response, &lease)
+			if lease.WorkItemID != issue.WorkItemID || lease.MachineID != tc.runner.Binding.MachineID {
+				t.Fatalf("claim matched the wrong runner or item: %+v", lease)
+			}
 		})
 	}
 }

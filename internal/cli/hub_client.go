@@ -119,8 +119,11 @@ func newHubScheduling(ctx context.Context, cfg globalconfig.Config, version stri
 		projects.logger = slog.Default()
 	}
 	var providerReports func() ([]providercapacity.Report, error)
+	account := firstNonBlankString(cfg.InstanceName, cfg.Global.Identity.Name, machineID)
 	if clientConfig.ProviderCapacityFile != "" || clientConfig.IdentityFile != "" {
-		providerReports = runnerProviderReports(ctx, projects.providerConfiguration, firstNonBlankString(cfg.InstanceName, cfg.Global.Identity.Name, machineID), time.Now, runnerProviderModels, runnerProviderBilling, usage)
+		providerReports = runnerProviderReports(ctx, projects.providerConfiguration, account, time.Now, runnerProviderModels, runnerProviderBilling, usage)
+	} else if len(nativeProjects) > 0 && len(checkouts) > 0 {
+		providerReports = runnerProviderReports(ctx, projects.providerConfiguration, account, time.Now, runnerProviderModels, nil)
 	}
 	prepareProject := projects.prepare
 	setupResults := make(map[string]string, len(checkouts))

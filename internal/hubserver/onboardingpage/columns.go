@@ -194,6 +194,9 @@ func (l *Layout) Project(values []any) (onboarding.Project, error) {
 func (f *field) decode(v reflect.Value, columns []reflect.Value, positions []int) error {
 	var value reflect.Value
 	if f.column >= 0 {
+		if f.typeOf == reflect.TypeFor[[]runnerauth.BackendSignIn]() && columns[f.column].Len() == 0 {
+			return nil
+		}
 		if positions[f.column] >= columns[f.column].Len() {
 			return errors.New("incomplete onboarding display field")
 		}

@@ -275,7 +275,12 @@ func (p *runnerProjects) refresh(ctx context.Context, scheduler *hubclient.Sched
 	}
 	p.lastRefresh = time.Now()
 	if p.cfg.Client.IdentityFile == "" {
-		return nil
+		p.syncRuntimeLocked()
+		cfg := p.cfg
+		previous := maps.Clone(p.checks)
+		p.mu.Unlock()
+		locked = false
+		return p.refreshTokenProjectChecks(ctx, scheduler, cfg, previous)
 	}
 	for _, id := range p.cfg.Client.NativeProjects {
 		native, err := p.client.Native(tracker.OrganizationID(p.cfg.Client.OrganizationID), tracker.ProjectID(id))
@@ -370,7 +375,8 @@ func (p *runnerProjects) refresh(ctx context.Context, scheduler *hubclient.Sched
 			if previous.Setup == "passed" {
 				setup = "passed"
 			}
-			p.checks[selected.ID] = runnerauth.LocalChecks{Checkout: "running", Configuration: "pending", Setup: setup, Doctor: "pending", Provider: "pending"}
+			p.checks[selected.ID] = runnerauth.LocalChecks{Checkout: "running", Configuration: "pending", Setup: setup, Doctor: "pending", Provider: "pending",
+				BackendSignIn: previous.BackendSignIn, ProviderAt: previous.ProviderAt}
 			continue
 		}
 		select {
@@ -381,13 +387,22 @@ func (p *runnerProjects) refresh(ctx context.Context, scheduler *hubclient.Sched
 				p.observed = make(map[string]time.Time)
 			}
 			p.observed[selected.ID] = time.Now()
-			p.checks[selected.ID] = run.checks
-			changed = changed || !reflect.DeepEqual(previous, run.checks)
+			checks := run.checks
+			if checks.ProviderAt.IsZero() {
+				checks.BackendSignIn = previous.BackendSignIn
+				checks.ProviderAt = previous.ProviderAt
+			}
+			p.checks[selected.ID] = checks
+			changed = changed || !reflect.DeepEqual(previous, checks)
 			p.recordSetupProblem(selected.ID, run.checks, run.err)
 		default:
 			run.mu.Lock()
 			if run.snapshot.Checkout != "" {
 				snapshot := run.snapshot
+				if snapshot.ProviderAt.IsZero() {
+					snapshot.BackendSignIn = previous.BackendSignIn
+					snapshot.ProviderAt = previous.ProviderAt
+				}
 				if previous.Setup == "passed" && snapshot.Setup == "pending" {
 					snapshot.Setup = "passed"
 				}
@@ -426,6 +441,33 @@ func (p *runnerProjects) refresh(ctx context.Context, scheduler *hubclient.Sched
 	if changed && p.apply != nil {
 		return p.apply(ctx, current)
 	}
+	return nil
+}
+
+func (p *runnerProjects) refreshTokenProjectChecks(ctx context.Context, scheduler *hubclient.Scheduler, cfg globalconfig.Config, previous map[string]runnerauth.LocalChecks) error {
+	reports := make(map[string]runnerauth.LocalChecks, len(cfg.Client.NativeProjects))
+	projects := make(map[string]tracker.ProjectID, len(cfg.Client.NativeProjects))
+	for name, id := range cfg.Client.NativeProjects {
+		projects[name] = tracker.ProjectID(id)
+		checks, observed := previous[name]
+		if observed && checks.Configuration == "passed" {
+			if _, workflow, _, err := resolveRunnerProjectPolicy(ctx, cfg, name); err == nil {
+				collectRunnerProviderChecks(ctx, workflow.Config, probeRunnerProviderAuth, &checks)
+				reports[name] = checks
+				continue
+			}
+		}
+		setup := checks.Setup
+		checks = runnerProjectLocalChecks(ctx, cfg, name)
+		checks.Setup = setup
+		reports[name] = checks
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := scheduler.SetNativeProjects(tracker.OrganizationID(cfg.Client.OrganizationID), projects, reports); err != nil {
+		return err
+	}
+	p.checks = reports
 	return nil
 }
 

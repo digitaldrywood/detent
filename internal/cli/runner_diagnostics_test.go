@@ -20,7 +20,10 @@ import (
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/hubclient"
+	"github.com/digitaldrywood/detent/internal/hubclient/api"
+	"github.com/digitaldrywood/detent/internal/hubserver/integration/hubfixture"
 	"github.com/digitaldrywood/detent/internal/isolation"
+	"github.com/digitaldrywood/detent/internal/onboarding"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/project"
@@ -507,6 +510,182 @@ func TestRunnerStartupIsolatesProjectPolicyFailure(t *testing.T) {
 			if err != nil || len(issues) != 1 || claims["failed"] != 1 {
 				t.Fatalf("claim after successful observation: %v, %v, claims=%v", issues, err, claims)
 			}
+		})
+	}
+}
+func TestRunnerLocalBackendSignIn(t *testing.T) {
+	for _, test := range []struct {
+		name, routes string
+		effective    workflowconfig.ModelSelection
+	}{
+		{
+			name: "stage and label routes",
+			routes: `  - name: design
+    backend: design
+    selector:
+      labels:
+        include: [agent:claude-design]
+`,
+		},
+		{
+			name: "effective model selection without a local route",
+			effective: workflowconfig.ResolveCloudModelSelection(workflowconfig.ModelSelection{}, workflowconfig.ModelSelection{
+				BackendKinds: &[]string{workflowconfig.AgentBackendClaudeCode},
+			}),
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root := t.TempDir()
+			checkout(t, root)
+			workflow := filepath.Join(root, "WORKFLOW.md")
+			content := `---
+tracker:
+  kind: hub_native
+agents:
+  backends:
+  - id: codex
+    kind: codex
+    command: codex app-server
+  - id: design
+    kind: claude_code
+  - id: pi
+    kind: pi_agent
+  - id: open
+    kind: opencode
+  - id: disabled
+    kind: claude_code
+    disabled: true
+  routes:
+  - name: code
+    role: code
+    backend: codex
+    default: true
+` + test.routes + "---\nWork the issue.\n"
+			if err := os.WriteFile(workflow, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg := globalconfig.Config{Projects: []globalconfig.Project{{ID: "example", Workdir: root, Workflow: workflow}}}
+			cfg.Global.Agents.ModelSelection = test.effective
+			if test.effective.Configured() {
+				_, loaded, _, err := resolveRunnerProjectPolicy(t.Context(), cfg, "example")
+				if err != nil {
+					t.Fatal(err)
+				}
+				selection := loaded.Config.EffectiveModelSelection()
+				if selection.BackendKinds == nil || !slices.Equal(*selection.BackendKinds, []string{workflowconfig.AgentBackendClaudeCode}) {
+					t.Fatalf("effective backend kinds = %v, want Claude Code", selection.BackendKinds)
+				}
+			}
+			var probed []string
+			checks := collectRunnerLocalChecks(t.Context(), cfg, "example", func(context.Context, doctorConfig) doctorReport {
+				return doctorReport{}
+			}, func(_ context.Context, backend workflowconfig.AgentBackend) bool {
+				probed = append(probed, backend.ID)
+				return backend.ID == "codex"
+			})
+			want := []runnerauth.BackendSignIn{
+				{ID: "codex", Kind: "codex", Status: runnerauth.BackendSignedIn},
+				{ID: "design", Kind: "claude_code", Status: runnerauth.BackendSignInFailed},
+				{ID: "pi", Kind: "pi_agent", Status: runnerauth.BackendSignInUnknown},
+				{ID: "open", Kind: "opencode", Status: runnerauth.BackendSignInUnknown},
+			}
+			if checks.Provider != "failed" || !slices.Equal(checks.BackendSignIn, want) || !slices.Equal(probed, []string{"codex", "design"}) {
+				t.Fatalf("checks = %+v, probes = %v", checks, probed)
+			}
+		})
+	}
+}
+
+func TestRunnerBackendSignInHeartbeatCompatibility(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping Postgres CLI hub test in -short mode")
+	}
+	ids := make([]string, 64)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("backend-%d", i)
+	}
+	const adminToken = "fixture-admin"
+	const workerCredential = adminToken + "-worker"
+	const project = "/api/v2/organizations/org_example/projects/prj_org_example"
+	binding := clihangBinding("org_example")
+	for _, test := range []struct {
+		name       string
+		ids        []string
+		overflowID string
+	}{
+		{"maximum backend count", ids, "one-more-backend"},
+		{"maximum identifier length", []string{"_design", "design café", strings.Repeat("é", 128)}, strings.Repeat("é", 128) + "x"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			hub, _ := clihangPostgresHub(t, adminToken, nil)
+			root := t.TempDir()
+			checkout(t, root)
+			workflow := filepath.Join(root, "WORKFLOW.md")
+			var content strings.Builder
+			content.WriteString("---\ntracker:\n  kind: hub_native\nagents:\n  backends:\n")
+			var want []runnerauth.BackendSignIn
+			for _, id := range test.ids {
+				fmt.Fprintf(&content, "  - id: %q\n    kind: claude_code\n", id)
+				want = append(want, runnerauth.BackendSignIn{ID: id, Kind: "claude_code", Status: runnerauth.BackendSignInFailed})
+			}
+			const workflowEnd = "---\nWork the issue.\n"
+			if err := os.WriteFile(workflow, []byte(content.String()+workflowEnd), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg := globalconfig.Config{Projects: []globalconfig.Project{{ID: "example", Workdir: root, Workflow: workflow}}}
+			checks := collectRunnerLocalChecks(t.Context(), cfg, "example",
+				func(context.Context, doctorConfig) doctorReport { return doctorReport{} },
+				func(context.Context, workflowconfig.AgentBackend) bool { return false },
+			)
+			if !slices.Equal(checks.BackendSignIn, want) {
+				t.Fatalf("backend sign-in results = %+v, want %+v", checks.BackendSignIn, want)
+			}
+			heartbeat := project + "/machines/" + string(binding.MachineID) + "/heartbeat"
+			sendHeartbeat := func(observation runnerauth.LocalChecks) *httptest.ResponseRecorder {
+				payload := api.HeartbeatPayload(hubclient.Machine{
+					DisplayName: "Example runner", Version: "1.0.0", Capacity: 2,
+					LocalChecks: &observation, BackendIsolation: isolation.Report{"codex": {isolation.NativeTrusted}},
+				}, nil, false)
+				return hubfixture.Request(t, hub.Handler(), http.MethodPost, heartbeat, workerCredential, payload)
+			}
+			hubfixture.RequireStatus(t, sendHeartbeat(checks), http.StatusOK)
+			invalid := checks
+			invalid.BackendSignIn = append(slices.Clone(checks.BackendSignIn), runnerauth.BackendSignIn{
+				ID: test.overflowID, Kind: "claude_code", Status: runnerauth.BackendSignInFailed,
+			})
+			hubfixture.RequireStatus(t, sendHeartbeat(invalid), http.StatusUnprocessableEntity)
+			response := hubfixture.Request(t, hub.Handler(), http.MethodGet, project+"/onboarding", adminToken, nil)
+			hubfixture.RequireStatus(t, response, http.StatusOK)
+			var setup onboarding.Project
+			hubfixture.Decode(t, response, &setup)
+			i := slices.IndexFunc(setup.Runners, func(runner runnerauth.Eligibility) bool {
+				return runner.Runner.RunnerID == binding.RunnerID
+			})
+			if i < 0 || setup.Runners[i].LocalChecks == nil {
+				t.Fatal("Hub did not return the runner's local checks")
+			}
+			stored := setup.Runners[i].LocalChecks
+			if !slices.Equal(stored.BackendSignIn, want) || stored.ObservedAt.IsZero() {
+				t.Fatalf("stored backend sign-in results = %+v, want %+v", stored, want)
+			}
+			fmt.Fprintf(&content, "  - id: %q\n    kind: claude_code\n", test.overflowID)
+			if err := os.WriteFile(workflow, []byte(content.String()+workflowEnd), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			rejected := collectRunnerLocalChecks(t.Context(), cfg, "example",
+				func(context.Context, doctorConfig) doctorReport {
+					t.Fatal("ran doctor for an oversized backend configuration")
+					return doctorReport{}
+				},
+				func(context.Context, workflowconfig.AgentBackend) bool {
+					t.Fatal("ran a sign-in probe for an oversized backend configuration")
+					return false
+				},
+			)
+			if rejected.Configuration != "failed" || rejected.ConfigurationMessage == "" || len(rejected.BackendSignIn) != 0 {
+				t.Fatalf("invalid backend configuration did not produce a reportable configuration failure: %+v", rejected)
+			}
+			hubfixture.RequireStatus(t, sendHeartbeat(rejected), http.StatusOK)
 		})
 	}
 }

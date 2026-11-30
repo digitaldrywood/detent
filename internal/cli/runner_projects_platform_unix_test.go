@@ -7,6 +7,8 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,11 +23,137 @@ import (
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/hubclient"
+	"github.com/digitaldrywood/detent/internal/hubserver"
+	"github.com/digitaldrywood/detent/internal/hubserver/integration/hubfixture"
 	"github.com/digitaldrywood/detent/internal/onboarding"
 	"github.com/digitaldrywood/detent/internal/project"
+	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
+
+func TestTokenRunnerReportsSignInBeforeClaim(t *testing.T) {
+	const adminToken = "fixture-admin"
+	const worker = adminToken + "-worker"
+	const base = "/api/v2/organizations/org_example/projects/prj_org_example"
+	const tokenEnv = "DETENT_TEST_SIGN_IN_WORKER_TOKEN"
+	t.Setenv(tokenEnv, worker)
+	service, _ := clihangPostgresHub(t, adminToken, nil)
+	server := httptest.NewServer(service.Handler())
+	t.Cleanup(server.Close)
+	root := t.TempDir()
+	checkout(t, root)
+	probe := filepath.Join(root, "observed")
+	login := filepath.Join(root, "signed-in")
+	script := filepath.Join(root, "provider")
+	t.Setenv("DETENT_TEST_SIGN_IN_OBSERVED", probe)
+	t.Setenv("DETENT_TEST_SIGN_IN_MARKER", login)
+	if err := os.WriteFile(login, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(script, []byte(`#!/bin/sh
+backend=$1
+shift
+case "$*" in
+  --version) echo '2.1.0' ;;
+  'auth status'|'auth status --json')
+    if [ "$*" = 'auth status --json' ]; then
+      printf '%s\n' "$backend" >> "$DETENT_TEST_SIGN_IN_OBSERVED"
+    fi
+    if [ "$backend" = code ] || [ -f "$DETENT_TEST_SIGN_IN_MARKER" ]; then
+      echo '{"loggedIn":true}'
+    else
+      echo '{"loggedIn":false}'
+    fi
+    ;;
+  *) exit 1 ;;
+esac
+`), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	workflow := filepath.Join(root, "WORKFLOW.md")
+	content := fmt.Sprintf(`---
+tracker:
+  kind: hub_native
+agents:
+  backends:
+  - id: code
+    kind: claude_code
+    command: %q
+  - id: design
+    kind: claude_code
+    command: %q
+---
+Work the issue.
+`, strconv.Quote(script)+" code", strconv.Quote(script)+" design")
+	if err := os.WriteFile(workflow, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	binding := clihangBinding("org_example")
+	cfg := globalconfig.Config{
+		Client: globalconfig.HubClient{URL: server.URL, TokenEnvironment: tokenEnv, MachineID: string(binding.MachineID),
+			OrganizationID: "org_example", NativeProjects: map[string]string{"example": "prj_org_example"}, Capacity: 2},
+		Projects: []globalconfig.Project{{ID: "example", Workdir: root, Workflow: workflow}},
+	}
+	source, err := newHubScheduling(t.Context(), cfg, "test", hubSchedulingOptions{workspaceSupport: testWorkspaceSupport})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(probe); err != nil || string(got) != "code\ndesign\n" {
+		t.Errorf("setup sign-in probe calls = %q, error = %v", got, err)
+	}
+	if err := os.Remove(login); err != nil {
+		t.Fatal(err)
+	}
+	if err := source.(*hubclient.Scheduler).Heartbeat(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	hub := &hubfixture.Hub{Service: service, Config: hubserver.Config{InitialAdminToken: []byte(adminToken)}}
+	response := hub.Request(t, http.MethodGet, base+"/onboarding", adminToken, nil)
+	hubfixture.RequireStatus(t, response, http.StatusOK)
+	var setup onboarding.Project
+	hubfixture.Decode(t, response, &setup)
+	want := []runnerauth.BackendSignIn{
+		{ID: "code", Kind: "claude_code", Status: runnerauth.BackendSignedIn},
+		{ID: "design", Kind: "claude_code", Status: runnerauth.BackendSignInFailed},
+	}
+	if len(setup.Runners) != 1 || setup.Runners[0].LocalChecks == nil || !slices.Equal(setup.Runners[0].LocalChecks.BackendSignIn, want) {
+		t.Fatalf("heartbeat did not store the refreshed sign-in results: %+v", setup.Runners)
+	}
+	response = hub.Request(t, http.MethodGet, "/api/v2/organizations/org_example/runners/"+binding.RunnerID+"/routing", worker, nil)
+	hubfixture.RequireStatus(t, response, http.StatusOK)
+	var routing runnerauth.Runner
+	hubfixture.Decode(t, response, &routing)
+	descriptor := hubfixture.Policy()
+	hubfixture.ApprovePolicy(t, hub, base+"/policy", descriptor)
+	response = hub.Request(t, http.MethodPost, base+"/work-items", adminToken, tracker.CreateIssue{
+		Mutation: tracker.Mutation{IdempotencyKey: "provider-sign-in"}, Title: "Example task", Body: hubfixture.IssueBody(), State: "Todo",
+	})
+	hubfixture.RequireStatus(t, response, http.StatusOK)
+	var issue tracker.NativeIssue
+	hubfixture.Decode(t, response, &issue)
+	for _, check := range []struct {
+		backend string
+		status  int
+	}{{"design", http.StatusConflict}, {"code", http.StatusOK}} {
+		claim := tracker.NativeClaim{
+			PolicyID: descriptor.ID, WorkItemID: issue.WorkItemID, MachineID: binding.MachineID, SessionID: check.backend, TTLSeconds: 90,
+			ProtocolMajor: 2, Capabilities: []string{"native_issues", "scoped_collaboration", tracker.NativeExecutionCapability},
+			ProviderCandidates: []tracker.NativeCapacityCandidate{{WorkItemID: issue.WorkItemID, Revision: issue.Revision,
+				Requirement: providercapacity.Requirement{Backend: check.backend, Model: "provider_default", Role: "code"}}},
+		}
+		if !slices.ContainsFunc(routing.ProviderCapacity, func(view providercapacity.View) bool {
+			return view.Supports(claim.ProviderCandidates[0].Requirement)
+		}) {
+			t.Fatalf("heartbeat did not advertise the provider requirement for %s", check.backend)
+		}
+		response := hub.Request(t, http.MethodPost, base+"/claims", worker, claim)
+		hubfixture.RequireStatus(t, response, check.status)
+		if check.status == http.StatusConflict && !strings.Contains(response.Body.String(), `"code":"provider_incompatible"`) {
+			t.Fatalf("claim refused for the wrong reason: %s", response.Body)
+		}
+	}
+}
 
 func TestRunnerProjectsWithSymlinkedWorkspaceRoot(t *testing.T) {
 	t.Parallel()

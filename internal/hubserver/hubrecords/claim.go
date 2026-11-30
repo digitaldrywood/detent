@@ -90,6 +90,7 @@ type PlacementDecision struct {
 
 type PlacementRunner struct {
 	runnerauth.Runner
+	LocalChecks             runnerauth.LocalChecks
 	Sprite, Pending, Paused bool
 	Enrollment              string
 }

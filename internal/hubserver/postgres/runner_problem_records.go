@@ -8,23 +8,21 @@ import (
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 )
 
-const maxRunnerProblemRows = 128
-
 func (s *session) RunnerProblems(ctx context.Context, runnerID string) ([]runnerauth.Problem, error) {
 	rows, err := s.db.Query(ctx, `SELECT code,project_id,subject,check_name,error_output,fix_command,message,fix_hint,reported_at,first_seen,cached_capabilities
 		FROM runner_problem_reports WHERE organization_id=$1 AND runner_id=$2
-		ORDER BY code,project_id,subject,check_name LIMIT $3`, s.organization, runnerID, maxRunnerProblemRows+1)
+		ORDER BY code,project_id,subject,check_name LIMIT $3`, s.organization, runnerID, runnerstore.MaxStoredProblems+1)
 	if err != nil {
 		return nil, mapError(ctx, err)
 	}
 	defer rows.Close()
-	problems := make([]runnerauth.Problem, 0, maxRunnerProblemRows)
+	problems := make([]runnerauth.Problem, 0, runnerstore.MaxStoredProblems)
 	for rows.Next() {
 		var problem runnerauth.Problem
 		if err := rows.Scan(&problem.Code, &problem.ProjectID, &problem.Subject, &problem.Check, &problem.ErrorOutput, &problem.FixCommand, &problem.Message, &problem.FixHint, &problem.ReportedAt, &problem.FirstSeen, &problem.CachedCapabilities); err != nil {
 			return nil, mapError(ctx, err)
 		}
-		if len(problems) == maxRunnerProblemRows {
+		if len(problems) == runnerstore.MaxStoredProblems {
 			return nil, corestore.ErrInvalidPage
 		}
 		problems = append(problems, problem)
@@ -36,7 +34,7 @@ func (s *session) RunnerProblems(ctx context.Context, runnerID string) ([]runner
 }
 
 func (s *session) ReplaceRunnerProblems(ctx context.Context, runnerID string, problems []runnerauth.Problem) error {
-	if runnerID == "" || len(problems) > maxRunnerProblemRows {
+	if runnerID == "" || len(problems) > runnerstore.MaxStoredProblems {
 		return runnerstore.ErrInvalidRecord
 	}
 	if _, err := s.RunnerIdentity(ctx, runnerID); err != nil {

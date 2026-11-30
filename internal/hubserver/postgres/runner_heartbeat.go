@@ -134,7 +134,7 @@ func (h *runnerHeartbeatSession) readHeartbeatRows(ctx context.Context, results 
 			h.hasRepositories, h.hasUpdate, h.hasUrgent = flags[0], flags[2], flags[3]
 			h.repositories = runnerstore.RepositoryList{OrganizationID: h.organization, RunnerID: h.identity.RunnerID, RequestID: values[0], Reason: values[1], Pending: flags[1], ListedAt: times[0]}
 		} else {
-			if len(h.problems) == maxRunnerProblemRows {
+			if len(h.problems) == runnerstore.MaxStoredProblems {
 				rows.Close()
 				return corestore.ErrInvalidPage
 			}

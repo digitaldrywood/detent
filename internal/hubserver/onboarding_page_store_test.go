@@ -70,8 +70,9 @@ func TestOnboardingPageFencesPublicationAndAccess(t *testing.T) {
 						Problems:         []runnerauth.Problem{{Code: "example", Message: "Example", ReportedAt: now}},
 						CapacityConfig:   &runnerauth.CapacityConfig{Revision: "example", LocalLimit: 2, Manageable: true, ObservedAt: now},
 					},
-					Exclusions:     []runnerauth.Exclusion{},
-					LocalChecks:    &runnerauth.LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "passed", RunnerSetupDeclared: &setupDeclared},
+					Exclusions: []runnerauth.Exclusion{},
+					LocalChecks: &runnerauth.LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "passed", RunnerSetupDeclared: &setupDeclared,
+						BackendSignIn: []runnerauth.BackendSignIn{{ID: "codex", Kind: "codex", Status: runnerauth.BackendSignedIn}}},
 					RepositoryList: &runnerauth.RepositoryList{RequestID: "example", Repositories: []runnerauth.Repository{{Owner: "owner", Name: "repository", Private: true}}},
 				}},
 			}

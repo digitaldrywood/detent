@@ -43,6 +43,7 @@ func TestRunnerAllowedProviderEligibility(t *testing.T) {
 		providerPage bool
 	}{
 		{"unavailable project yields to ready project", 1, false, "", "", false},
+		{"signed-out project yields to ready project", 1, false, "sign in", "", false},
 		{"ready work beyond first candidate page wins", 100, true, "", "", false},
 		{"invalid contract yields to ready project", 1, false, "missing", "", false},
 		{"invalid contract yields to next candidate", 1, true, "missing", "", false},
@@ -215,6 +216,7 @@ func TestRunnerAllowedProviderEligibility(t *testing.T) {
 			for _, f := range []nativeFixture{preferred, general} {
 				approveHubTestPolicy(t, preferred.service, f.base+"/policy", hubTestPolicy())
 			}
+			signedOutProject := scenario.contract == "sign in"
 			var providerCandidates []tracker.NativeCapacityCandidate
 			var rejected tracker.NativeIssue
 			rejectedIDs := make(map[tracker.NativeWorkItemID]bool)
@@ -231,7 +233,7 @@ func TestRunnerAllowedProviderEligibility(t *testing.T) {
 				for range hydrationAttempts {
 					recordSelectionFixtureAttempt(t, preferred, r, issue, "succeeded", nil)
 				}
-				if scenario.contract != "" {
+				if scenario.contract != "" && !signedOutProject {
 					body := ""
 					if scenario.contract == "marker" {
 						body = issue.Body + "\n<!-- detent:no-dispatch -->"
@@ -292,7 +294,7 @@ func TestRunnerAllowedProviderEligibility(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if scenario.contract == "" || scenario.providerPage {
+			if scenario.contract == "" || signedOutProject || scenario.providerPage {
 				report := capacityReport(now)
 				report.Models = append(report.Models, "gpt-6.1-sol")
 				publishCapacity(t, preferred, r, report)
@@ -302,12 +304,32 @@ func TestRunnerAllowedProviderEligibility(t *testing.T) {
 				claim.WorkItemID = ""
 				claim.ProviderCandidates = append(claim.ProviderCandidates, providerClaim(r, preferredIssue, "").ProviderCandidates[0])
 			}
-			if scenario.contract != "" {
+			if scenario.contract != "" && !signedOutProject {
 				claim.ProviderCandidates = nil
 				claim.WorkItemID = ""
 			}
 			if scenario.providerPage {
 				claim.ProviderCandidates = append(providerCandidates, providerClaim(r, preferredIssue, "").ProviderCandidates[0])
+			}
+			if signedOutProject {
+				before := claim
+				before.SessionID = "before-sign-out"
+				response := performHubAPIRequest(t, preferred.service, http.MethodPost, general.base+"/claims", r.redemption.Credential, before)
+				requireNativeStatus(t, response, http.StatusConflict)
+				if !strings.Contains(response.Body.String(), "no_claimable_work") {
+					t.Fatalf("preferred project did not take precedence: %s", response.Body.String())
+				}
+				checks := runnerauth.LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "failed",
+					BackendSignIn: []runnerauth.BackendSignIn{
+						{ID: "codex", Kind: "codex", Status: runnerauth.BackendSignInFailed},
+						{ID: "design", Kind: "claude_code", Status: runnerauth.BackendSignedIn},
+					}}
+				heartbeat := preferred.base + "/machines/" + string(r.binding.MachineID) + "/heartbeat"
+				response = performHubAPIRequest(t, preferred.service, http.MethodPost, heartbeat, r.redemption.Credential, map[string]any{
+					"display_name": "Provider runner", "capacity": 2, "version": "test",
+					"local_checks": checks, "backend_isolation": r.redemption.BackendIsolation,
+				})
+				requireNativeStatus(t, response, http.StatusOK)
 			}
 			if scenario.unavailable > claimPreparationLimit || scenario.providerPage {
 				target, want := general, generalIssue

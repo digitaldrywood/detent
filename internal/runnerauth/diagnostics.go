@@ -7,28 +7,43 @@ import (
 	"time"
 )
 
+type BackendSignIn struct {
+	ID     string `json:"id"`
+	Kind   string `json:"kind"`
+	Status string `json:"status"`
+}
+
+const (
+	BackendSignedIn      = "signed_in"
+	BackendSignInFailed  = "failed"
+	BackendSignInUnknown = "unknown"
+	MaxBackendSignIns    = 64
+	MaxBackendIDBytes    = 256
+)
+
 // LocalChecks contains only observed outcomes, never command output or credentials.
 // The Hub stamps ObservedAt when an authenticated runner reports these for a project.
 type LocalChecks struct {
-	CommitName           string    `json:"commit_name,omitempty"`
-	CommitEmail          string    `json:"commit_email,omitempty"`
-	CommitSigning        string    `json:"commit_signing,omitempty"`
-	CheckoutMessage      string    `json:"checkout_message,omitempty"`
-	CheckoutFix          string    `json:"checkout_fix,omitempty"`
-	RunnerSetupDeclared  *bool     `json:"runner_setup_declared,omitempty"`
-	Setup                string    `json:"setup,omitempty"`
-	Checkout             string    `json:"checkout"`
-	ConfigurationMessage string    `json:"configuration_message,omitempty"`
-	ConfigurationFix     string    `json:"configuration_fix,omitempty"`
-	Configuration        string    `json:"configuration,omitempty"`
-	CheckoutAt           time.Time `json:"checkout_at,omitzero"`
-	ConfigurationAt      time.Time `json:"configuration_at,omitzero"`
-	DoctorAt             time.Time `json:"doctor_at,omitzero"`
-	ProviderAt           time.Time `json:"provider_at,omitzero"`
-	Doctor               string    `json:"doctor"`
-	Provider             string    `json:"provider"`
-	ProviderKinds        []string  `json:"provider_kinds,omitempty"`
-	ObservedAt           time.Time `json:"observed_at"`
+	CommitName           string          `json:"commit_name,omitempty"`
+	CommitEmail          string          `json:"commit_email,omitempty"`
+	CommitSigning        string          `json:"commit_signing,omitempty"`
+	CheckoutMessage      string          `json:"checkout_message,omitempty"`
+	CheckoutFix          string          `json:"checkout_fix,omitempty"`
+	RunnerSetupDeclared  *bool           `json:"runner_setup_declared,omitempty"`
+	Setup                string          `json:"setup,omitempty"`
+	Checkout             string          `json:"checkout"`
+	ConfigurationMessage string          `json:"configuration_message,omitempty"`
+	ConfigurationFix     string          `json:"configuration_fix,omitempty"`
+	Configuration        string          `json:"configuration,omitempty"`
+	CheckoutAt           time.Time       `json:"checkout_at,omitzero"`
+	ConfigurationAt      time.Time       `json:"configuration_at,omitzero"`
+	DoctorAt             time.Time       `json:"doctor_at,omitzero"`
+	ProviderAt           time.Time       `json:"provider_at,omitzero"`
+	Doctor               string          `json:"doctor"`
+	Provider             string          `json:"provider"`
+	ProviderKinds        []string        `json:"provider_kinds,omitempty"`
+	BackendSignIn        []BackendSignIn `json:"backend_sign_in,omitempty"`
+	ObservedAt           time.Time       `json:"observed_at"`
 }
 
 func (c LocalChecks) Validate() error {
@@ -60,7 +75,41 @@ func (c LocalChecks) Validate() error {
 			return errors.New("local check provider is invalid")
 		}
 	}
+	if len(c.BackendSignIn) > MaxBackendSignIns {
+		return errors.New("backend sign-in report exceeds its item limit")
+	}
+	seen := make(map[string]bool, len(c.BackendSignIn))
+	for _, result := range c.BackendSignIn {
+		if len(result.ID) > MaxBackendIDBytes || strings.TrimSpace(result.ID) == "" || strings.ContainsRune(result.ID, 0) || seen[result.ID] {
+			return errors.New("invalid or duplicate sign-in backend identifier")
+		}
+		switch result.Kind {
+		case "pi_agent", "opencode":
+			if result.Status != BackendSignInUnknown {
+				return errors.New("backend has no sign-in probe")
+			}
+		case "codex", "claude_code", "antigravity":
+			if !slices.Contains([]string{BackendSignedIn, BackendSignInFailed, BackendSignInUnknown}, result.Status) {
+				return errors.New("invalid backend sign-in status")
+			}
+		default:
+			return errors.New("invalid sign-in backend kind")
+		}
+		seen[result.ID] = true
+	}
 	return nil
+}
+
+func (c LocalChecks) BackendSignedOut(id string) bool {
+	return slices.ContainsFunc(c.BackendSignIn, func(result BackendSignIn) bool {
+		return result.ID == id && result.Status == BackendSignInFailed
+	})
+}
+
+func (c LocalChecks) HasSignedOutBackend() bool {
+	return slices.ContainsFunc(c.BackendSignIn, func(result BackendSignIn) bool {
+		return result.Status == BackendSignInFailed
+	})
 }
 
 func (c LocalChecks) ProviderReady() bool {
@@ -68,7 +117,20 @@ func (c LocalChecks) ProviderReady() bool {
 }
 
 func (c LocalChecks) WorkReady() bool {
-	return (c.Configuration == "" || c.Configuration == "passed") && (c.Setup == "" || c.Setup == "passed") && c.Checkout == "passed" && (c.Doctor == "passed" || c.Doctor == "warning") && c.ProviderReady()
+	return c.setupReady() && c.ProviderReady()
+}
+
+func (c LocalChecks) DispatchReady() bool {
+	if len(c.BackendSignIn) == 0 {
+		return c.WorkReady()
+	}
+	return c.setupReady() && slices.ContainsFunc(c.BackendSignIn, func(result BackendSignIn) bool {
+		return result.Status != BackendSignInFailed
+	})
+}
+
+func (c LocalChecks) setupReady() bool {
+	return (c.Configuration == "" || c.Configuration == "passed") && (c.Setup == "" || c.Setup == "passed") && c.Checkout == "passed" && (c.Doctor == "passed" || c.Doctor == "warning")
 }
 
 func (c LocalChecks) Passed() bool {

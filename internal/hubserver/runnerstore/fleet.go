@@ -11,6 +11,8 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
+const MaxStoredProblems = 128
+
 type FleetName struct {
 	RunnerID    string
 	DisplayName string
@@ -97,6 +99,10 @@ type OnboardingReader interface {
 	FleetReader
 	ProjectRunnerChecks(context.Context, tracker.ProjectID, int) (map[string]runnerauth.LocalChecks, error)
 	RunnerRepositoryLists(context.Context, int) (map[string]runnerauth.RepositoryList, error)
+}
+
+type PlacementCheckReader interface {
+	PlacementBackendSignIn(context.Context, tracker.ProjectID, []string) (map[string]runnerauth.LocalChecks, error)
 }
 
 type SourceRecoveryDestinationReader interface {
