@@ -2,7 +2,6 @@ package runnerauth
 
 import (
 	"errors"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -19,8 +18,6 @@ const (
 	BackendSignInFailed  = "failed"
 	BackendSignInUnknown = "unknown"
 )
-
-var backendIDPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,127}$`)
 
 // LocalChecks contains only observed outcomes, never command output or credentials.
 // The Hub stamps ObservedAt when an authenticated runner reports these for a project.
@@ -76,12 +73,9 @@ func (c LocalChecks) Validate() error {
 			return errors.New("local check provider is invalid")
 		}
 	}
-	if len(c.BackendSignIn) > 32 {
-		return errors.New("too many backend sign-in results")
-	}
 	seen := make(map[string]bool, len(c.BackendSignIn))
 	for _, result := range c.BackendSignIn {
-		if !backendIDPattern.MatchString(result.ID) || seen[result.ID] {
+		if strings.TrimSpace(result.ID) == "" || strings.ContainsRune(result.ID, 0) || seen[result.ID] {
 			return errors.New("invalid or duplicate sign-in backend identifier")
 		}
 		switch result.Kind {
