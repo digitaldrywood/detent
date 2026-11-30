@@ -108,7 +108,25 @@ func retainsPhaseCheckout(recovery tracker.NativeRecovery, scope workspace.Attem
 	return scope.Attempt == activeAttemptID
 }
 
+func localUnpushedCheckpoint(recovery tracker.NativeRecovery) *tracker.NativeCheckpoint {
+	previous := recovery.SourceAttempt()
+	if previous != nil && previous.MachineID != "" && previous.MachineID == recovery.Lease.MachineID &&
+		previous.Checkpoint != nil && previous.Checkpoint.Storage == "local_only" && previous.Checkpoint.WorktreeState == "unpushed" &&
+		!previous.Checkpoint.UncertainForgeEffect() {
+		return previous.Checkpoint
+	}
+	return nil
+}
+
 func verifyItemPhaseCheckout(ctx context.Context, backend workspace.Backend, info workspace.Info, issue workspace.Issue, state *workspace.RecoveryState) error {
+	if issue.LocalCheckpoint != nil && info.RecoveredPhase.HeadSHA == "" && issue.PhaseSource == nil {
+		checkpoint := issue.LocalCheckpoint
+		if state == nil || state.HeadSHA != checkpoint.HeadSHA || state.WorkspaceFingerprint != checkpoint.WorkspaceDigest ||
+			len(state.TrackedPaths) != 0 || len(state.UntrackedPaths) != 0 {
+			return fmt.Errorf("%w: %w", ErrNativeRecoveryRequired, workspace.ErrLocalCheckpointChanged)
+		}
+		return nil
+	}
 	if info.Created {
 		head := info.RecoveredPhase.HeadSHA
 		if head == "" && issue.PhaseSource != nil {

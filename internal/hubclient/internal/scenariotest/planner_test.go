@@ -855,7 +855,14 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 				if provider.workspace != legacyWorkspacePath {
 					t.Fatal("recoverable legacy workspace was replaced")
 				}
-				if retained, err := os.ReadFile(filepath.Join(provider.workspace, "legacy-source.txt")); err != nil || string(retained) != "retained source\n" {
+				index := slices.IndexFunc(receipts, func(receipt tracker.NativePhaseReceipt) bool {
+					return receipt.Phase == "implement" && receipt.AttemptID == attempt.AttemptID
+				})
+				if index < 0 {
+					t.Fatal("implementation phase receipt is missing")
+				}
+				retained, err := exec.CommandContext(t.Context(), "git", "-C", remote, "show", receipts[index].HeadSHA+":legacy-source.txt").CombinedOutput()
+				if err != nil || string(retained) != "retained source\n" {
 					t.Fatalf("the corrective claim lost the verified legacy source: %q, %v", retained, err)
 				}
 			}

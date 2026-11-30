@@ -8096,6 +8096,7 @@ func (c *clockedCodexClient) RunTurn(ctx context.Context, req AgentTurnRequest, 
 }
 
 type fakeCodexClient struct {
+	beforeTurn     func(AgentTurnRequest) error
 	failureOutcome string
 	failureCalls   int
 	failureRequest AgentTurnRequest
@@ -8235,6 +8236,11 @@ func (c *fakeCodexClient) RunTurn(_ context.Context, req AgentTurnRequest, onUpd
 	}
 	c.calls++
 	c.request = req
+	if c.beforeTurn != nil {
+		if err := c.beforeTurn(req); err != nil {
+			return AgentTurnResult{}, err
+		}
+	}
 	for _, update := range c.updates {
 		if err := onUpdate(update); err != nil {
 			return AgentTurnResult{}, err

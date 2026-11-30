@@ -820,11 +820,17 @@ func (l *LocalGit) Create(ctx context.Context, issue Issue) (result Info, return
 			return Info{}, err
 		}
 		issue.FreshCheckout = true
+		if info.RecoveredPhase.HeadSHA != "" {
+			issue.LocalCheckpoint = nil
+		}
 	}
 
 	localHead, err := l.verifiedLocalCheckpointHead(ctx, info, issue)
 	if err != nil {
 		return Info{}, err
+	}
+	if issue.VerifyPhaseBranch && localHead != "" {
+		issue.FreshCheckout = false
 	}
 	if issue.Source != nil {
 		if err := l.importWorkspaceChangeSource(ctx, issue); err != nil {

@@ -1712,11 +1712,8 @@ func restoreRunWorkspaceCheckpoint(req RunRequest, runWorkspace workspace.Backen
 	}
 	refreshCheckpoint := previous != nil && previous.Checkpoint != nil && (previous.Checkpoint.WorktreeState == "dirty" || previous.Checkpoint.Resume == "fresh_checkout")
 	issue.Checkpoint = phaserecovery.Checkpoint(recovery, issue.Source)
-	if issue.Checkpoint == nil && issue.Source == nil && issue.AttemptWorkspace.Key() != "" &&
-		previous != nil && previous.MachineID != "" && previous.MachineID == recovery.Lease.MachineID &&
-		previous.Checkpoint != nil && previous.Checkpoint.Storage == "local_only" && previous.Checkpoint.WorktreeState == "unpushed" &&
-		!previous.Checkpoint.UncertainForgeEffect() {
-		issue.LocalCheckpoint = previous.Checkpoint
+	if issue.Checkpoint == nil && issue.Source == nil && issue.AttemptWorkspace.Key() != "" {
+		issue.LocalCheckpoint = localUnpushedCheckpoint(recovery)
 	}
 	if issue.NativeRework && refreshCheckpoint && issue.Checkpoint != nil {
 		issue.FreshCheckout = true
@@ -1857,8 +1854,13 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 		resumePhase := phaseSource != nil && continuation.NextPhase != RunModeImplement && continuation.NextPhase != RunModePlan
 		publicationRecovery = publicationRecovery && resumePhase
 		reviewedRework := req.executionRole() == RoleRework && continuation.NextPhase == RunModeMerge && !phaserecovery.LandingNeedsRework(recovery)
-		if resumePhase && !reviewedRework && !req.operatorFreshRetry() && !tracker.IsPlanPhase(phaseSource.Phase) {
-			turnRecovery = nativePhaseTurnResumeAttempt(recovery, *phaseSource)
+		if phaseSource != nil && !req.operatorFreshRetry() && !tracker.IsPlanPhase(phaseSource.Phase) {
+			if resumePhase && !reviewedRework {
+				turnRecovery = nativePhaseTurnResumeAttempt(recovery, *phaseSource)
+			} else if continuation.NextPhase == RunModeImplement && recovery.Change != nil && recovery.Change.HeadSHA == phaseSource.HeadSHA {
+				reviewRecovery, _, repairResume = nativeRunRecovery(req, mode, gate.Effective(workflow.Config.Gate).Run)
+				repairResume = reviewRecovery != nil && repairResume
+			}
 		}
 		req.ResumeState = store.AgentResumeState{}
 	} else {
@@ -1929,6 +1931,11 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 	retainedLanding := nativeLanding && req.RetainItemWorkspace
 	workspaceIssue.RetainedLanding = retainedLanding
 	var sourceErr error
+	if req.phaseReceipts && reviewRecovery != nil {
+		if err := recoverRunChangeSource(ctx, req, runWorkspace, &workspaceIssue, false, true); err != nil {
+			return RunResult{}, fmt.Errorf("%w: recover review source: %w", ErrNativeRecoveryRequired, err)
+		}
+	}
 	if !retainedLanding && !req.phaseReceipts {
 		sourceErr = recoverRunChangeSource(ctx, req, runWorkspace, &workspaceIssue, nativeLanding, reviewRecovery != nil || publicationRecovery)
 		if legacyPublishedSource {
@@ -1959,6 +1966,13 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 		}
 		workspaceIssue.RetainPhaseCheckout = retainsPhaseCheckout(recovery, req.AttemptWorkspace, req.phaseContinuation.ActiveAttemptID)
 		workspaceIssue.FreshCheckout = !workspaceIssue.RetainPhaseCheckout
+		if planPending && phaseSource == nil && recovery.Change == nil && !workspaceIssue.RetainPhaseCheckout {
+			workspaceIssue.LocalCheckpoint = localUnpushedCheckpoint(recovery)
+			if workspaceIssue.LocalCheckpoint != nil && req.AttemptWorkspace.Key() != "" {
+				workspaceIssue.RecoveryAttemptWorkspace = req.AttemptWorkspace
+				workspaceIssue.RecoveryAttemptWorkspace.Attempt = recovery.SourceAttempt().AttemptID
+			}
+		}
 	}
 	var landingTarget NativeLandingTarget
 	if nativeLanding {
@@ -2215,7 +2229,7 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 
 	attempt := req.Attempt
 	recoveryState := r.workspaceRecoveryState(runWorkspace, ctx, info, workspaceIssue, "initial")
-	if workspaceIssue.VerifyPhaseBranch && (info.RecoveredPhase.HeadSHA != "" || phaseSource != nil || workspaceIssue.PublishedChangeHeadSHA != "") {
+	if workspaceIssue.VerifyPhaseBranch && (info.RecoveredPhase.HeadSHA != "" || phaseSource != nil || workspaceIssue.PublishedChangeHeadSHA != "" || workspaceIssue.LocalCheckpoint != nil) {
 		if err := verifyItemPhaseCheckout(ctx, runWorkspace, info, workspaceIssue, recoveryState); err != nil {
 			return RunResult{}, err
 		}
@@ -2504,6 +2518,9 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 		}
 	}
 	if planPhase {
+		if req.publishedPhaseSource == nil {
+			req.publishedPhaseSource = &workspace.PhaseSource{}
+		}
 		plan, wait, admission, err := r.runPlanPhase(ctx, req, planWorkflow, agentRuntime, runWorkspace, info, workspaceIssue, budgetChecker, dispatchEstimator)
 		if admission.BudgetRefusal != nil {
 			afterRunPending = false
@@ -3174,7 +3191,9 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 		req.finalizeNativeWork = req.Execution != nil && mode == RunModeImplement && turnErr == nil && !blocked
 		if legacyPublishedSource && req.finalizeNativeWork {
 			req.phaseReceipts = true
-			req.publishedPhaseSource = &workspace.PhaseSource{}
+			if req.publishedPhaseSource == nil {
+				req.publishedPhaseSource = &workspace.PhaseSource{}
+			}
 		}
 		if req.finalizeNativeWork && cleanupErr == nil && result.FinalState == FinalStateCompleted && !req.phaseReceipts {
 			if err := r.recordAgentStep(afterRunCtx, req, runWorkspace, info, workspaceIssue, result.FinalMessage); err != nil {

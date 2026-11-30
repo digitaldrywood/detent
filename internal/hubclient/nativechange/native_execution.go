@@ -606,7 +606,7 @@ func (e *nativeExecution) prepareFinish(ctx context.Context, outcome string) err
 	// again is safe, because it reuses the item's change.
 	finish := e.data.Sequence + 1
 	if outcome == "succeeded" {
-		if !e.claimActive() {
+		if (e.releaseDelivery == nil || e.releaseDelivery.DeliveredSHA == "") && !e.claimActive() {
 			return runner.ErrExecutionAuthorityUnavailable
 		}
 		if err := api.MutationEffectError(ctx); err != nil {
@@ -865,6 +865,9 @@ func (e *nativeExecution) finishPrepared(ctx context.Context, reason string) (er
 			} else if !strings.EqualFold(expectedState, issue.State) {
 				outcome = "cancelled"
 			}
+		}
+		if finishErr == nil && outcome != "succeeded" && !e.claimActive() {
+			finishErr = runner.ErrExecutionAuthorityUnavailable
 		}
 		if finishErr == nil {
 			finishErr = e.Finish(ctx, outcome)

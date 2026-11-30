@@ -405,6 +405,7 @@ func TestReplacementImplementationVerifiesCheckoutAfterHook(t *testing.T) {
 		{name: "live lease retains staged and unstaged work", live: true, wantStart: true},
 		{name: "live lease hook removed the published Change from ancestry", live: true, hook: "git update-ref HEAD ", movesHead: true},
 		{name: "current base keeps the next gate phase", resumeGate: true, live: true},
+		{name: "replacement on current base keeps the next gate phase", resumeGate: true},
 		{name: "ordinary retry on an older base keeps the next gate phase", resumeGate: true, advanceBase: true},
 		{name: "held rework retry without a commit step keeps the pushed phase", resumeGate: true, advanceBase: true, reworkLane: true, live: true},
 		{name: "replacement rework retry without a commit step keeps the pushed phase", resumeGate: true, advanceBase: true, reworkLane: true},
@@ -564,6 +565,19 @@ func TestReplacementImplementationVerifiesCheckoutAfterHook(t *testing.T) {
 					agent.updates = append(agent.updates,
 						AgentUpdate{Type: AgentUpdateMessageDelta, Delta: complete},
 						AgentUpdate{Type: AgentUpdateTurnCompleted, Status: "completed"})
+				}
+				if tc.wantRework {
+					agent.beforeTurn = func(request AgentTurnRequest) error {
+						base, err := exec.CommandContext(t.Context(), "git", "-C", request.Workspace, "merge-base", currentBase, "HEAD").Output()
+						if got := strings.TrimSpace(string(base)); err != nil || got != currentBase {
+							return fmt.Errorf("implementation turn started on base %s, want %s: %v", got, currentBase, err)
+						}
+						work, err := os.ReadFile(filepath.Join(request.Workspace, "item.txt"))
+						if err != nil || string(work) != "phase work\n" {
+							return fmt.Errorf("implementation turn started with phase work %q: %v", work, err)
+						}
+						return nil
+					}
 				}
 				attempt := tracker.NativeAttempt{NativeRunData: tracker.NativeRunData{AttemptID: prior.Attempt, LeaseID: "old-lease", FencingToken: 1}}
 				execution.continuation.LastPushed.AttemptID = prior.Attempt
