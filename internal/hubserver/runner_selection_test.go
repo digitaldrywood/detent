@@ -44,8 +44,8 @@ func TestRunnerAllowedProviderEligibility(t *testing.T) {
 	}{
 		{"unavailable project yields to ready project", 1, false, "", "", false},
 		{"ready work beyond first candidate page wins", 100, true, "", "", false},
-		{"invalid contract yields to ready project", 1, false, "missing", "", false},
-		{"invalid contract yields to next candidate", 1, true, "missing", "", false},
+		{"dispatch marker yields to ready project", 1, false, "missing", "", false},
+		{"dispatch marker yields to next candidate", 1, true, "missing", "", false},
 		{"provider page beyond project quota", 50, true, "missing", "", true},
 		{"equal rank pending scan waits for better priority", claimPreparationLimit/2 + 1, true, "priority scan", "", false},
 		{"higher project pending scan beats lower project in progress", claimPreparationLimit/2 + 1, true, "rank quota", "", false},
@@ -55,9 +55,8 @@ func TestRunnerAllowedProviderEligibility(t *testing.T) {
 		{"rejected prefix beyond budget in one project", 125, true, "missing", "", false},
 		{"rejected prefix beyond budget across projects", 125, false, "missing", "", false},
 		{"hydration exhaustion advances to next candidate", 125, true, "hydration", "", false},
-		{"policy changes revisit rejected candidates", 125, true, "policy", "", false},
+		{"policy refresh preserves a dispatch marker until removal", 125, true, "policy", "", false},
 		{"legacy checkpoint hydration cannot exhaust a candidate", 125, true, "checkpoints", "", false},
-		{"dispatch marker yields to next candidate", 1, true, "marker", "", false},
 		{"unknown legacy landing ceiling cannot strand another project", 0, false, "", "legacy owner", false},
 		{"positive owner pin cannot prove a foreign incoming ceiling", 0, false, "", "pinned owner", false},
 		{"native-only request preserves unknown foreign capacity", 0, false, "", "native-only request", false},
@@ -232,11 +231,7 @@ func TestRunnerAllowedProviderEligibility(t *testing.T) {
 					recordSelectionFixtureAttempt(t, preferred, r, issue, "succeeded", nil)
 				}
 				if scenario.contract != "" {
-					body := ""
-					if scenario.contract == "marker" {
-						body = issue.Body + "\n<!-- detent:no-dispatch -->"
-					}
-					issue = updateSelectionFixtureBody(t, preferred, issue, body)
+					issue = updateSelectionFixtureBody(t, preferred, issue, issue.Body+"\n<!-- detent:no-dispatch -->")
 				}
 				if scenario.providerPage {
 					providerCandidates = append(providerCandidates, providerClaim(r, issue, "").ProviderCandidates[0])
@@ -351,13 +346,15 @@ func TestRunnerAllowedProviderEligibility(t *testing.T) {
 					}
 					approveHubTestPolicy(t, preferred.service, preferred.base+"/policy", descriptor)
 					claim.PolicyID = descriptor.ID
-				} else {
-					response := performHubAPIRequest(t, preferred.service, http.MethodGet, preferred.base+"/work-items/"+string(rejected.WorkItemID), preferred.token, nil)
-					requireNativeStatus(t, response, http.StatusOK)
-					var current tracker.NativeIssue
-					decodeHubResponse(t, response, &current)
-					updateSelectionFixtureBody(t, preferred, current, rejected.Body)
+					marked := claim
+					marked.WorkItemID, marked.SessionID = rejected.WorkItemID, "marked-after-policy-refresh"
+					requireNativeStatus(t, performHubAPIRequest(t, preferred.service, http.MethodPost, preferred.base+"/claims", r.redemption.Credential, marked), http.StatusConflict)
 				}
+				currentResponse := performHubAPIRequest(t, preferred.service, http.MethodGet, preferred.base+"/work-items/"+string(rejected.WorkItemID), preferred.token, nil)
+				requireNativeStatus(t, currentResponse, http.StatusOK)
+				var current tracker.NativeIssue
+				decodeHubResponse(t, currentResponse, &current)
+				updateSelectionFixtureBody(t, preferred, current, rejected.Body)
 				for attempt := range 6 {
 					claim.SessionID = fmt.Sprintf("revised-%d", attempt)
 					response := performHubAPIRequest(t, preferred.service, http.MethodPost, preferred.base+"/claims", r.redemption.Credential, claim)
@@ -367,7 +364,7 @@ func TestRunnerAllowedProviderEligibility(t *testing.T) {
 					requireNativeStatus(t, response, http.StatusOK)
 					var lease tracker.NativeLease
 					decodeHubResponse(t, response, &lease)
-					if scenario.contract == "policy" && !rejectedIDs[lease.WorkItemID] || scenario.contract != "policy" && lease.WorkItemID != rejected.WorkItemID {
+					if lease.WorkItemID != rejected.WorkItemID {
 						t.Fatalf("revised claim=%s, want %s", lease.WorkItemID, rejected.WorkItemID)
 					}
 					return
@@ -642,7 +639,7 @@ func TestRunnerAllowedOrdering(t *testing.T) {
 		{"runner rank override wins", 1, 2, 0, 1, -time.Hour, time.Hour, "override", false, "", "", false, false, false},
 		{"issue priority breaks equal ranks", 2, 1, 0, 0, -time.Hour, time.Hour, "both", false, "", "", false, false, false},
 		{"age breaks remaining ties", 2, 2, 0, 0, time.Hour, -time.Hour, "both", false, "", "", false, false, false},
-		{"reviewed landing then P2 rework then P0 todo", 3, 1, 0, 0, time.Hour, -time.Hour, "both", true, "reviewed", "", true, false, false},
+		{"P2 rework then P0 todo then reviewed native landing", 3, 1, 0, 0, time.Hour, -time.Hour, "both", true, "reviewed", "", true, false, false},
 		{"higher project todo beats lower project landing", 3, 1, 3, 1, -time.Hour, time.Hour, "both", false, "reviewed", "", false, false, false},
 		{"higher project rework beats lower project landing", 3, 1, 3, 1, -time.Hour, time.Hour, "both", false, "reviewed", "", false, false, true},
 		{"landings follow project rank", 1, 3, 1, 0, -time.Hour, time.Hour, "both", false, "reviewed", "reviewed", false, false, false},
@@ -771,12 +768,16 @@ func TestRunnerAllowedOrdering(t *testing.T) {
 					}
 				}
 			}
+			var localRework tracker.NativeWorkItemID
 			if scenario.localWork {
 				for _, work := range []struct {
 					state    string
 					priority int
 				}{{"Rework", 2}, {"Todo", 0}} {
 					issue := first.create(t, work.state)
+					if work.state == "Rework" {
+						localRework = issue.WorkItemID
+					}
 					setSelectionFixtureState(t, first, issue.WorkItemID, work.state)
 					if _, err := usagePostgresAdmin(t, first.service).ExecContext(t.Context(), "UPDATE queue_entries SET priority_override=$1 WHERE work_item_id=$2", work.priority, issue.WorkItemID); err != nil {
 						t.Fatal(err)
@@ -786,7 +787,7 @@ func TestRunnerAllowedOrdering(t *testing.T) {
 					runner bool
 					want   []string
 				}{
-					{true, []string{"ready", "Rework", "Todo"}},
+					{true, []string{"Rework", "Todo", "ready"}},
 					{false, []string{"Todo", "ready", "Rework"}},
 				} {
 					scope := hubscope.NativeScope{Organization: first.project.OrganizationID, Project: first.project.ID}
@@ -873,8 +874,12 @@ func TestRunnerAllowedOrdering(t *testing.T) {
 				requireNativeStatus(t, response, http.StatusOK)
 				var lease tracker.NativeLease
 				decodeHubResponse(t, response, &lease)
-				if lease.WorkItemID != issues[winner.project.ID].WorkItemID {
-					t.Fatalf("claimed %s, want %s", lease.WorkItemID, issues[winner.project.ID].WorkItemID)
+				want := issues[winner.project.ID].WorkItemID
+				if scenario.localWork {
+					want = localRework
+				}
+				if lease.WorkItemID != want {
+					t.Fatalf("claimed %s, want %s", lease.WorkItemID, want)
 				}
 				if min(scenario.firstRank, scenario.secondRank) == 1 && max(scenario.firstRank, scenario.secondRank) == 3 {
 					for round := range 2 {

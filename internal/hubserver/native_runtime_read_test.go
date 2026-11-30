@@ -40,7 +40,8 @@ import (
 
 func TestNativeRuntimeReadPreservesCurrentEvidence(t *testing.T) {
 	t.Parallel()
-	f := newChangeFixture(t, nil)
+	clock := &leaseTestClock{value: time.Now().UTC().Truncate(time.Microsecond)}
+	f := newChangeFixture(t, newClockedPostgresNativeService(t, Config{Clock: clock.Now}))
 	admin := usagePostgresAdmin(t, f.service)
 	connection := startupConnection(t, admin, "detent_runtime_v2", "")
 	config, err := connection.PoolConfig()
@@ -53,7 +54,7 @@ func TestNativeRuntimeReadPreservesCurrentEvidence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	repository, err := postgres.NewRepository(t.Context(), pool, postgres.PoolConfig{MaxConnections: 3, ServingConnections: 2, BackgroundConnections: 1})
+	repository, err := postgres.NewRepository(t.Context(), pool, postgres.PoolConfig{MaxConnections: 3, ServingConnections: 2, BackgroundConnections: 1}, clock.Now)
 	if err != nil {
 		pool.Close()
 		t.Fatal(err)
@@ -75,8 +76,8 @@ func TestNativeRuntimeReadPreservesCurrentEvidence(t *testing.T) {
 	path := f.path + "/versions/" + version.ID
 	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/reviews", f.token, tracker.ReviewChange{Mutation: tracker.Mutation{IdempotencyKey: "approve-current"}, Decision: "approved"}), http.StatusOK)
 	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/checks", f.token, changeTestResult(version)), http.StatusOK)
-	now := f.service.config.Clock().Add(time.Second).UTC().Truncate(time.Microsecond)
-	f.service.config.Clock = func() time.Time { return now }
+	clock.Advance(time.Second)
+	now := clock.Now()
 	registered := prepareRunner(t, f.nativeFixture, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events)
 	registered.enroll(t)
 	content := eventstore.NewContent(f.service.runDetailStore())
@@ -99,9 +100,6 @@ func TestNativeRuntimeReadPreservesCurrentEvidence(t *testing.T) {
 			lease, err := w.Claim(t.Context(), leasestore.Claim{IssueID: item.ID, ExpectedRevision: item.Revision, MachineID: string(registered.binding.MachineID), RunnerID: registered.binding.RunnerID, SessionID: id, LeaseID: hubapi.NewID("lease"), TTL: time.Hour})
 			if err != nil {
 				return err
-			}
-			if now.Before(lease.RenewedAt) {
-				now = lease.RenewedAt.Add(time.Second)
 			}
 			if err := w.BindLeasePolicy(t.Context(), policystore.LeasePolicy{OrganizationID: scope.Organization, ProjectID: scope.Project, LeaseID: tracker.LeaseID(lease.LeaseID), PolicyID: hubTestPolicy().ID, BoundAt: now}); err != nil {
 				return err
@@ -174,7 +172,8 @@ func TestNativeRuntimeReadPreservesCurrentEvidence(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	now = now.Add(4 * time.Second)
+	clock.Advance(4 * time.Second)
+	now = clock.Now()
 	repair := seedAttempt("running", &tracker.NativeRuntimeObservation{Phase: "rework", HeartbeatAt: now})
 	if err := f.service.maintainNativeRetention(t.Context(), now); err != nil {
 		t.Fatal(err)

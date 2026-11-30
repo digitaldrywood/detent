@@ -156,15 +156,15 @@ func TestMCPKeyIssueContract(t *testing.T) {
 					if err := json.Unmarshal(raw, &issue); err != nil {
 						t.Fatal(err)
 					}
-					checkClaimable := func(want bool) {
+					checkClaimable := func() {
 						t.Helper()
 						evaluation, err := nativeIssueContractEvaluationForTest(t.Context(), f.service, scope, issue.WorkItemID)
 						got, reason := evaluation.Allowed, evaluation.Reason
-						if err != nil || got != want || (reason == "") != want {
-							t.Fatalf("claimable=%v reason=%q error=%v want=%v", got, reason, err, want)
+						if err != nil || !got || reason != "" {
+							t.Fatalf("claimable=%v reason=%q error=%v", got, reason, err)
 						}
 					}
-					checkClaimable(false)
+					checkClaimable()
 					body = strings.Replace(body, "Complete the requested work.", "Complete the corrected work.", 1)
 					expectedRevision := fmt.Sprint(issue.Revision)
 					call := func(requestID string) *httptest.ResponseRecorder {
@@ -238,7 +238,7 @@ func TestMCPKeyIssueContract(t *testing.T) {
 						t.Fatal("large correction replay changed its receipt")
 					}
 					want := kind == "personal"
-					checkClaimable(want)
+					checkClaimable()
 					if want && len(issue.IssueContract.ConfirmedSections) != 3 || !want && len(issue.IssueContract.ConfirmedSections) != 0 {
 						t.Fatalf("confirmation=%+v", issue.IssueContract)
 					}
@@ -323,7 +323,7 @@ func TestMCPKeyIssueContract(t *testing.T) {
 						}
 						requireNativeStatus(t, response, http.StatusOK)
 						decodeHubResponse(t, response, &issue)
-						checkClaimable(want)
+						checkClaimable()
 						_, auditJSON = keyActorAuditForTest(t, f.service, "PATCH "+path, "")
 						if err := json.Unmarshal([]byte(auditJSON), &metadata); err != nil || metadata.ViaKey != key.ID || metadata.ActorKind != wantActor.Kind || metadata.Source != "api" {
 							t.Fatalf("CLI audit=%s error=%v", auditJSON, err)
@@ -335,7 +335,7 @@ func TestMCPKeyIssueContract(t *testing.T) {
 						if refused.Code < 400 {
 							t.Fatalf("revoked key accepted: %d %s", refused.Code, refused.Body.String())
 						}
-						checkClaimable(want)
+						checkClaimable()
 					}
 				})
 			}
