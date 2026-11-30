@@ -17,6 +17,8 @@ const (
 	BackendSignedIn      = "signed_in"
 	BackendSignInFailed  = "failed"
 	BackendSignInUnknown = "unknown"
+	MaxBackendSignIns    = 64
+	MaxBackendIDBytes    = 256
 )
 
 // LocalChecks contains only observed outcomes, never command output or credentials.
@@ -73,9 +75,12 @@ func (c LocalChecks) Validate() error {
 			return errors.New("local check provider is invalid")
 		}
 	}
+	if len(c.BackendSignIn) > MaxBackendSignIns {
+		return errors.New("backend sign-in report exceeds its item limit")
+	}
 	seen := make(map[string]bool, len(c.BackendSignIn))
 	for _, result := range c.BackendSignIn {
-		if strings.TrimSpace(result.ID) == "" || strings.ContainsRune(result.ID, 0) || seen[result.ID] {
+		if len(result.ID) > MaxBackendIDBytes || strings.TrimSpace(result.ID) == "" || strings.ContainsRune(result.ID, 0) || seen[result.ID] {
 			return errors.New("invalid or duplicate sign-in backend identifier")
 		}
 		switch result.Kind {

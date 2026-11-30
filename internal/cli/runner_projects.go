@@ -450,13 +450,16 @@ func (p *runnerProjects) refreshTokenProjectChecks(ctx context.Context, schedule
 	for name, id := range cfg.Client.NativeProjects {
 		projects[name] = tracker.ProjectID(id)
 		checks, observed := previous[name]
-		if !observed || checks.Configuration != "passed" {
-			setup := checks.Setup
-			checks = runnerProjectLocalChecks(ctx, cfg, name)
-			checks.Setup = setup
-		} else if _, workflow, _, err := resolveRunnerProjectPolicy(ctx, cfg, name); err == nil {
-			collectRunnerProviderChecks(ctx, workflow.Config, probeRunnerProviderAuth, &checks)
+		if observed && checks.Configuration == "passed" {
+			if _, workflow, _, err := resolveRunnerProjectPolicy(ctx, cfg, name); err == nil {
+				collectRunnerProviderChecks(ctx, workflow.Config, probeRunnerProviderAuth, &checks)
+				reports[name] = checks
+				continue
+			}
 		}
+		setup := checks.Setup
+		checks = runnerProjectLocalChecks(ctx, cfg, name)
+		checks.Setup = setup
 		reports[name] = checks
 	}
 	p.mu.Lock()

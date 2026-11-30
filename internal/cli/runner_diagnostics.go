@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -282,6 +283,19 @@ func resolveRunnerProjectPolicy(ctx context.Context, cfg globalconfig.Config, na
 	workflow, err := project.LoadWorkflowContext(ctx, selected)
 	if err != nil {
 		return cfg, workflow, policy.Descriptor{}, err
+	}
+	enabled := 0
+	for _, backend := range workflow.Config.AgentBackendConfigs() {
+		if backend.Disabled {
+			continue
+		}
+		if len(backend.ID) > runnerauth.MaxBackendIDBytes || strings.ContainsRune(backend.ID, 0) {
+			return cfg, workflow, policy.Descriptor{}, fmt.Errorf("enabled backend IDs must be at most %d bytes and contain no NUL characters", runnerauth.MaxBackendIDBytes)
+		}
+		enabled++
+		if enabled > runnerauth.MaxBackendSignIns {
+			return cfg, workflow, policy.Descriptor{}, fmt.Errorf("runner configuration permits at most %d enabled backends", runnerauth.MaxBackendSignIns)
+		}
 	}
 	descriptor, err := project.ResolvePolicy(selected, workflow)
 	return cfg, workflow, descriptor, err

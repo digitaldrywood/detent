@@ -600,7 +600,7 @@ func TestRunnerBackendSignInHeartbeatCompatibility(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping Postgres CLI hub test in -short mode")
 	}
-	ids := make([]string, 33)
+	ids := make([]string, 64)
 	for i := range ids {
 		ids[i] = fmt.Sprintf("backend-%d", i)
 	}
@@ -609,11 +609,12 @@ func TestRunnerBackendSignInHeartbeatCompatibility(t *testing.T) {
 	const project = "/api/v2/organizations/org_example/projects/prj_org_example"
 	binding := clihangBinding("org_example")
 	for _, test := range []struct {
-		name string
-		ids  []string
+		name       string
+		ids        []string
+		overflowID string
 	}{
-		{"33 configured backends", ids},
-		{"workflow identifiers", []string{"_design", "design café", strings.Repeat("x", 129)}},
+		{"maximum backend count", ids, "one-more-backend"},
+		{"maximum identifier length", []string{"_design", "design café", strings.Repeat("é", 128)}, strings.Repeat("é", 128) + "x"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			hub, _ := clihangPostgresHub(t, adminToken, nil)
@@ -627,8 +628,8 @@ func TestRunnerBackendSignInHeartbeatCompatibility(t *testing.T) {
 				fmt.Fprintf(&content, "  - id: %q\n    kind: claude_code\n", id)
 				want = append(want, runnerauth.BackendSignIn{ID: id, Kind: "claude_code", Status: runnerauth.BackendSignInFailed})
 			}
-			content.WriteString("---\nWork the issue.\n")
-			if err := os.WriteFile(workflow, []byte(content.String()), 0o600); err != nil {
+			const workflowEnd = "---\nWork the issue.\n"
+			if err := os.WriteFile(workflow, []byte(content.String()+workflowEnd), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			cfg := globalconfig.Config{Projects: []globalconfig.Project{{ID: "example", Workdir: root, Workflow: workflow}}}
@@ -639,12 +640,20 @@ func TestRunnerBackendSignInHeartbeatCompatibility(t *testing.T) {
 			if !slices.Equal(checks.BackendSignIn, want) {
 				t.Fatalf("backend sign-in results = %+v, want %+v", checks.BackendSignIn, want)
 			}
-			payload := api.HeartbeatPayload(hubclient.Machine{
-				DisplayName: "Example runner", Version: "1.0.0", Capacity: 2,
-				LocalChecks: &checks, BackendIsolation: isolation.Report{"codex": {isolation.NativeTrusted}},
-			}, nil, false)
 			heartbeat := project + "/machines/" + string(binding.MachineID) + "/heartbeat"
-			hubfixture.RequireStatus(t, hubfixture.Request(t, hub.Handler(), http.MethodPost, heartbeat, workerCredential, payload), http.StatusOK)
+			sendHeartbeat := func(observation runnerauth.LocalChecks) *httptest.ResponseRecorder {
+				payload := api.HeartbeatPayload(hubclient.Machine{
+					DisplayName: "Example runner", Version: "1.0.0", Capacity: 2,
+					LocalChecks: &observation, BackendIsolation: isolation.Report{"codex": {isolation.NativeTrusted}},
+				}, nil, false)
+				return hubfixture.Request(t, hub.Handler(), http.MethodPost, heartbeat, workerCredential, payload)
+			}
+			hubfixture.RequireStatus(t, sendHeartbeat(checks), http.StatusOK)
+			invalid := checks
+			invalid.BackendSignIn = append(slices.Clone(checks.BackendSignIn), runnerauth.BackendSignIn{
+				ID: test.overflowID, Kind: "claude_code", Status: runnerauth.BackendSignInFailed,
+			})
+			hubfixture.RequireStatus(t, sendHeartbeat(invalid), http.StatusUnprocessableEntity)
 			response := hubfixture.Request(t, hub.Handler(), http.MethodGet, project+"/onboarding", adminToken, nil)
 			hubfixture.RequireStatus(t, response, http.StatusOK)
 			var setup onboarding.Project
@@ -659,6 +668,24 @@ func TestRunnerBackendSignInHeartbeatCompatibility(t *testing.T) {
 			if !slices.Equal(stored.BackendSignIn, want) || stored.ObservedAt.IsZero() {
 				t.Fatalf("stored backend sign-in results = %+v, want %+v", stored, want)
 			}
+			fmt.Fprintf(&content, "  - id: %q\n    kind: claude_code\n", test.overflowID)
+			if err := os.WriteFile(workflow, []byte(content.String()+workflowEnd), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			rejected := collectRunnerLocalChecks(t.Context(), cfg, "example",
+				func(context.Context, doctorConfig) doctorReport {
+					t.Fatal("ran doctor for an oversized backend configuration")
+					return doctorReport{}
+				},
+				func(context.Context, workflowconfig.AgentBackend) bool {
+					t.Fatal("ran a sign-in probe for an oversized backend configuration")
+					return false
+				},
+			)
+			if rejected.Configuration != "failed" || rejected.ConfigurationMessage == "" || len(rejected.BackendSignIn) != 0 {
+				t.Fatalf("invalid backend configuration did not produce a reportable configuration failure: %+v", rejected)
+			}
+			hubfixture.RequireStatus(t, sendHeartbeat(rejected), http.StatusOK)
 		})
 	}
 }

@@ -64,7 +64,7 @@ type nativeClaimRankCompetitor struct {
 	plans      []hubrecords.NativeClaimPlan
 	cursor     claimstore.SelectionCursor
 	incomplete bool
-	checks     runnerauth.LocalChecks
+	signedOut  map[string]bool
 }
 
 func readNativeClaimRanking(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope) (*runnerstore.ProjectRanking, error) {
@@ -229,9 +229,17 @@ func (d Deps) nativeClaimOutranked(ctx context.Context, scope hubscope.NativeSco
 				return err
 			}
 			if len(competitor.plans) > 0 || incomplete {
-				competitor.checks, err = ReadRunnerLocalChecks(ctx, r, identity.RunnerID, ranked.ProjectID)
+				checks, err := ReadRunnerLocalChecks(ctx, r, identity.RunnerID, ranked.ProjectID)
 				if err != nil {
 					return err
+				}
+				for _, backend := range checks.BackendSignIn {
+					if backend.Status == runnerauth.BackendSignInFailed {
+						if competitor.signedOut == nil {
+							competitor.signedOut = make(map[string]bool)
+						}
+						competitor.signedOut[backend.ID] = true
+					}
 				}
 				competitors = append(competitors, competitor)
 			}
@@ -328,7 +336,7 @@ func (d Deps) nativeClaimRankCompetitorClaimable(ctx context.Context, competitor
 				}
 			}
 			index := nativeClaimRankProviderIndex(resolver, plan, request, reports, landing)
-			if index < 0 || competitor.checks.BackendSignedOut(reports[index].Backend) {
+			if index < 0 || competitor.signedOut[reports[index].Backend] {
 				continue
 			}
 			if landing {
