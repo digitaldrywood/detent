@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/codex"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/hubclient"
@@ -129,7 +130,15 @@ func collectRunnerLocalChecks(ctx context.Context, cfg globalconfig.Config, name
 func probeRunnerProviderAuth(ctx context.Context, backend workflowconfig.AgentBackend) bool {
 	switch backend.Kind {
 	case workflowconfig.AgentBackendCodex:
-		account, err := probeDoctorCodexAccount(ctx, backend, nil)
+		factory, _, err := newCodexTransportFactory(backend.Command, backend.CodexOptions().Shell, prepareCodexCommandForRuntime)
+		if err != nil {
+			return false
+		}
+		server, err := codex.NewAppServer(factory)
+		if err != nil {
+			return false
+		}
+		account, err := server.Account(ctx)
 		return err == nil && strings.TrimSpace(account.Type) != ""
 	case workflowconfig.AgentBackendClaudeCode:
 		// Run auth status under the configured command's shell and environment.

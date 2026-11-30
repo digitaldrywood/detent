@@ -18,7 +18,69 @@ import (
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/isolation"
+	"github.com/digitaldrywood/detent/internal/runnerauth"
 )
+
+func TestRunnerReportsCodexWorkerSignIn(t *testing.T) {
+	const signedIn = `{"account":{"type":"chatgpt"}}` + "\n"
+	const signedOut = `{"account":null,"requiresOpenaiAuth":true}` + "\n"
+	for _, test := range []struct {
+		name, ambient, worker, want string
+	}{
+		{"worker signed out", signedIn, signedOut, runnerauth.BackendSignInFailed},
+		{"worker signed in", signedOut, signedIn, runnerauth.BackendSignedIn},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root := t.TempDir()
+			checkout(t, root)
+			ambient := filepath.Join(root, "codex-home")
+			worker := filepath.Join(ambient, workerCodexProfileDir)
+			t.Setenv("HOME", root)
+			t.Setenv("CODEX_HOME", ambient)
+			t.Setenv("DETENT_SERVICE_MANAGER", "test")
+			if err := ensureLaunchdCodexProfile(worker); err != nil {
+				t.Fatal(err)
+			}
+			for home, account := range map[string]string{ambient: test.ambient, worker: test.worker} {
+				if err := os.WriteFile(filepath.Join(home, "auth.json"), []byte(account), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			server := filepath.Join(root, "app-server")
+			script := `#!/bin/sh
+while IFS= read -r request; do
+  case "$request" in
+    *'"method":"initialize"'*) result='{"userAgent":"fixture"}' ;;
+    *'"method":"initialized"'*) continue ;;
+    *'"method":"account/read"'*) IFS= read -r result < "$CODEX_HOME/auth.json" || exit 1 ;;
+    *) exit 2 ;;
+  esac
+  id=${request#*'"id":'}
+  id=${id%%,*}
+  id=${id%%'}'*}
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
+done
+`
+			if err := os.WriteFile(server, []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			workflow := filepath.Join(root, "WORKFLOW.md")
+			command := strconv.Quote(server) + " app-server"
+			content := "---\ntracker:\n  kind: hub_native\ncodex:\n  command: " + strconv.Quote(command) + "\n---\nWork the issue.\n"
+			if err := os.WriteFile(workflow, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg := globalconfig.Config{Projects: []globalconfig.Project{{ID: "example", Workdir: root, Workflow: workflow}}}
+			checks := collectRunnerLocalChecks(t.Context(), cfg, "example", func(context.Context, doctorConfig) doctorReport {
+				return doctorReport{}
+			}, probeRunnerProviderAuth)
+			want := runnerauth.BackendSignIn{ID: "codex", Kind: "codex", Status: test.want}
+			if len(checks.BackendSignIn) != 1 || checks.BackendSignIn[0] != want {
+				t.Fatalf("reported sign-in = %+v, want %+v", checks.BackendSignIn, want)
+			}
+		})
+	}
+}
 
 func TestProbeRunnerIsolationNativeFailures(t *testing.T) {
 
