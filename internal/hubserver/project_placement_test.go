@@ -862,21 +862,56 @@ func TestPlacementUsesBackendSignInWhenHealthProblemsFill(t *testing.T) {
 		reported[i].Subject = fmt.Sprintf("example-%d", i)
 		reported[i].Check = "commit_signing"
 	}
+	reported[len(reported)-1] = runnerauth.NewProblem("host_service_unreachable")
 	heartbeat := f.base + "/machines/" + string(r.binding.MachineID) + "/heartbeat"
-	for _, observation := range []*runnerauth.LocalChecks{&checks, nil} {
+	manyFailures := checks
+	manyFailures.BackendSignIn = slices.Clone(checks.BackendSignIn)
+	for i := range runnerstore.MaxStoredProblems - runnerauth.MaxReportedProblems {
+		manyFailures.BackendSignIn = append(manyFailures.BackendSignIn, runnerauth.BackendSignIn{
+			ID: fmt.Sprintf("backend-%d", i), Kind: "claude_code", Status: runnerauth.BackendSignInFailed,
+		})
+	}
+	for _, test := range []struct {
+		name             string
+		observation      *runnerauth.LocalChecks
+		settingsRejected bool
+		wantProblems     int
+	}{
+		{"new sign-in failure", &checks, false, len(reported) + 1},
+		{"retained sign-in failure", nil, false, len(reported) + 1},
+		{"stored problem limit", &manyFailures, true, runnerstore.MaxStoredProblems},
+	} {
 		response := performHubAPIRequest(t, f.service, http.MethodPost, heartbeat, r.redemption.Credential, map[string]any{
 			"display_name": "Example runner", "capacity": 2, "version": "test", "backend_isolation": r.redemption.BackendIsolation,
-			"local_checks": observation, "problems": reported,
+			"local_checks": test.observation, "problems": reported, "settings_rejected": test.settingsRejected,
 		})
 		requireNativeStatus(t, response, http.StatusOK)
-		runners, err = placementFixtureRunners(t, f, scope)
+		runners, err := placementFixtureRunners(t, f, scope)
 		if err != nil || len(runners) != 1 {
-			t.Fatalf("read updated placement runners: count = %d, error = %v", len(runners), err)
+			t.Fatalf("%s: read updated placement runners: count = %d, error = %v", test.name, len(runners), err)
 		}
-		if !slices.ContainsFunc(runners[0].Problems, func(p runnerauth.Problem) bool {
+		problems := runners[0].Problems
+		if len(problems) != test.wantProblems {
+			t.Errorf("%s: health problem count = %d, want %d", test.name, len(problems), test.wantProblems)
+		}
+		if !slices.ContainsFunc(problems, func(p runnerauth.Problem) bool {
 			return p.IsProviderSignInFailure() && p.Subject == "codex" && p.ProjectID == string(scope.Project)
 		}) {
-			t.Error("health lost the known sign-in failure when the runner problem list filled")
+			t.Errorf("%s: health lost the known sign-in failure", test.name)
+		}
+		if !slices.ContainsFunc(problems, func(p runnerauth.Problem) bool {
+			return p.Code == "host_service_unreachable"
+		}) {
+			t.Errorf("%s: health lost the host service failure", test.name)
+		}
+		if test.settingsRejected && !slices.ContainsFunc(problems, func(p runnerauth.Problem) bool {
+			return p.Code == "settings_rejected"
+		}) {
+			t.Errorf("%s: health lost the Hub's settings rejection", test.name)
+		}
+		requirement := providercapacity.Requirement{Backend: "design", Role: "code", Model: "test-model"}
+		if got := capacity.available(runners[0], scope.Project, policy.Requirements{}, requirement, now, false); got != 0 {
+			t.Errorf("%s: placement capacity for signed-in backend with unreachable host service = %d, want 0", test.name, got)
 		}
 	}
 }

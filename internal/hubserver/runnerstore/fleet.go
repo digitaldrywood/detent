@@ -11,6 +11,8 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
+const MaxStoredProblems = 128
+
 type FleetName struct {
 	RunnerID    string
 	DisplayName string
