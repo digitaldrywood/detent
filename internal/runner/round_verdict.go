@@ -107,7 +107,9 @@ func (r *Runner) assessRound(ctx context.Context, execution RoundVerdictExecutio
 	completion := "none"
 	var criteria []gate.CriterionEvidence
 	var findings string
+	hasChangeFailure := false
 	if change := result.NativeChange; change != nil {
+		hasChangeFailure = change.Error != "" || change.VersionError != "" || change.ImplementationReviewError != ""
 		if change.SecurityAudit != nil {
 			phase = "security_audit"
 			findings = change.SecurityAudit.Run.Summary
@@ -142,23 +144,10 @@ func (r *Runner) assessRound(ctx context.Context, execution RoundVerdictExecutio
 			fallback.NextPhase = "merge"
 		}
 	}
-	if signal, ok := phaserecovery.CompletionSignalFromMessage(result.FinalMessage); ok && signal.Invalid == nil && signal.Status == "blocked" && strings.TrimSpace(signal.HumanAction) != "" {
-		human, _ := runtimeoutput.Diagnostic(signal.HumanAction, 1024)
-		fallback = progresscheck.RoundAssessment{Action: progresscheck.RoundHumanAction, HumanAction: human}
-	}
 	providerBoundary := progresscheck.ProviderRoundOutcome(runErr, ErrTurnDurationExceeded, "")
-	if providerBoundary != "" {
-		findings = strings.TrimSpace(findings + "\nProvider round outcome: " + providerBoundary)
-		fallback = progresscheck.RoundAssessment{Action: progresscheck.RoundContinue, NextPhase: phase}
-	}
-	var noProgress *progresscheck.NoProgressError
-	canAskHuman := (runErr == nil || errors.As(runErr, &noProgress)) && result.NativeLanding == nil && runworkspace.NormalizeRunMode(req.Mode) == RunModeImplement
-	if change := result.NativeChange; change != nil && change.SecurityAudit != nil && change.SecurityAudit.Verdict == "wait" {
-		canAskHuman = false
-	}
-
 	signature := ""
-	if failure := nativeTerminalFailure(runErr, r.now(), result.TurnStartRefused); failure != nil {
+	failure := nativeTerminalFailure(runErr, r.now(), result.TurnStartRefused)
+	if failure != nil {
 		if failure.Stage == "validation" {
 			phase = "project_gate"
 		}
@@ -173,6 +162,25 @@ func (r *Runner) assessRound(ctx context.Context, execution RoundVerdictExecutio
 	} else if feedback != "" {
 		signature = policy.Digest([]byte(phase + "\n" + findings))
 	}
+	implementMode := runworkspace.NormalizeRunMode(req.Mode) == RunModeImplement
+	if runErr == nil && failure == nil && result.terminalFailure == nil && !hasChangeFailure &&
+		result.NativeLanding == nil && implementMode && phase == "implement" && feedback == "" {
+		if signal, ok := phaserecovery.CompletionSignalFromMessage(result.FinalMessage); ok && signal.Invalid == nil && signal.Status == "blocked" && strings.TrimSpace(signal.HumanAction) != "" {
+			human, _ := runtimeoutput.Diagnostic(signal.HumanAction, 1024)
+			fallback = progresscheck.RoundAssessment{Action: progresscheck.RoundHumanAction, HumanAction: human}
+		}
+	}
+	if providerBoundary != "" {
+		findings = strings.TrimSpace(findings + "\nProvider round outcome: " + providerBoundary)
+		fallback = progresscheck.RoundAssessment{Action: progresscheck.RoundContinue, NextPhase: phase}
+	}
+	var noProgress *progresscheck.NoProgressError
+	isNoProgress := errors.As(runErr, &noProgress)
+	canAskHuman := (runErr == nil || isNoProgress) &&
+		result.terminalFailure == nil && !hasChangeFailure &&
+		result.NativeLanding == nil && implementMode &&
+		phase == "implement" && (feedback == "" || isNoProgress) &&
+		fallback.Action != progresscheck.RoundDone
 	role := runtime.effectiveRunRole(RunModeImplement)
 	selection, agent, config, err := runtime.selectBackendForRole(req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), role)
 	if err != nil {

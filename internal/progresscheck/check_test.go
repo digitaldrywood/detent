@@ -259,3 +259,80 @@ func TestAssessRoundShortCircuitsVerifiedDone(t *testing.T) {
 		t.Fatalf("assessment=%+v input=%+v", assessment, input)
 	}
 }
+
+func TestAssessRoundMachineFailureNeverBlocks(t *testing.T) {
+	cases := []struct {
+		name           string
+		evidence       RoundEvidence
+		fallback       RoundAssessment
+		canAskHuman    bool
+		llmResponse    string
+		wantAction     string
+		wantNextPhase  string
+		wantPhasesLine string
+	}{
+		{
+			name: "gate failure overrides human_action fallback and rejects human_action response",
+			evidence: RoundEvidence{
+				Phase:         "project_gate",
+				Head:          "abc123",
+				Tree:          "tree123",
+				ProviderError: errors.New("exit status 2"),
+			},
+			fallback:       RoundAssessment{Action: RoundHumanAction, HumanAction: "Should we proceed?"},
+			canAskHuman:    true,
+			llmResponse:    `{"action":"human_action","next_phase":"","reason":"No continuation phase is available.","human_action":"Please fix check-landing?"}`,
+			wantAction:     RoundContinue,
+			wantNextPhase:  "implement",
+			wantPhasesLine: "Available phases: implement\nNew human question allowed: false\n",
+		},
+		{
+			name: "machine failure with empty next phase defaults to implement",
+			evidence: RoundEvidence{
+				Phase:         "project_gate",
+				Head:          "abc123",
+				Tree:          "tree123",
+				ProviderError: errors.New("exit status 2"),
+			},
+			fallback:       RoundAssessment{Action: RoundContinue, NextPhase: ""},
+			canAskHuman:    false,
+			llmResponse:    `{"action":"continue","next_phase":"implement","reason":"Retry gate fix in implement."}`,
+			wantAction:     RoundContinue,
+			wantNextPhase:  "implement",
+			wantPhasesLine: "Available phases: implement\nNew human question allowed: false\n",
+		},
+		{
+			name: "explicit human question without machine failure stays human_action",
+			evidence: RoundEvidence{
+				Phase: "implement",
+				Head:  "abc123",
+				Tree:  "tree123",
+			},
+			fallback:       RoundAssessment{Action: RoundHumanAction, HumanAction: "Which endpoint should we use?"},
+			canAskHuman:    true,
+			llmResponse:    `{"action":"human_action","next_phase":"","reason":"Needs human choice.","human_action":"Which endpoint should we use?"}`,
+			wantAction:     RoundHumanAction,
+			wantNextPhase:  "",
+			wantPhasesLine: "Available phases: \nNew human question allowed: true\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var capturedPrompt string
+			assessment, input, err := AssessRound(t.Context(), tc.evidence, tc.fallback, false, tc.canAskHuman, func(_ context.Context, prompt string) (string, error) {
+				capturedPrompt = prompt
+				return tc.llmResponse, nil
+			})
+			if err != nil {
+				t.Fatalf("AssessRound() error = %v", err)
+			}
+			if !strings.Contains(capturedPrompt, tc.wantPhasesLine) {
+				t.Fatalf("prompt missing %q:\n%s", tc.wantPhasesLine, capturedPrompt)
+			}
+			if assessment.Action != tc.wantAction || assessment.NextPhase != tc.wantNextPhase || input.Action != tc.wantAction || input.NextPhase != tc.wantNextPhase {
+				t.Fatalf("got assessment=%+v input=%+v, want action=%q next_phase=%q", assessment, input, tc.wantAction, tc.wantNextPhase)
+			}
+		})
+	}
+}
