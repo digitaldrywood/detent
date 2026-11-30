@@ -1,6 +1,7 @@
 package gate
 
 import (
+	"fmt"
 	"reflect"
 	"slices"
 	"strings"
@@ -334,6 +335,82 @@ func TestNormalizeCriterionEvidenceToleratesFormattingDrift(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestNormalizeCriterionEvidenceLinearWithRepeatedCriteriaAndEvidence(t *testing.T) {
+	const (
+		head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		tree = "tree123"
+	)
+	t.Run("repeated test evidence", func(t *testing.T) {
+		const criterion = "`ClaimState` stops renewing the lease when silent."
+		criteria := make([]string, 50_000)
+		for i := range criteria {
+			criteria[i] = criterion
+		}
+		evidence := make([]CriterionEvidence, 30_000)
+		for i := range evidence {
+			evidence[i] = CriterionEvidence{
+				Criterion: "ClaimState stops renewing the lease when silent",
+				Kind:      EvidenceTest,
+				Reference: "TestClaimStateDeadWorkerStopsLeaseRenewal",
+				Behavior:  "Asserts ClaimState returns Override -1",
+			}
+		}
+		result := ValidatorResult{CriteriaEvidence: evidence}
+		NormalizeCriterionEvidence(&result, criteria, tree)
+		if len(result.CriteriaEvidence) != len(criteria) || len(result.NotVerified) != 0 {
+			t.Fatalf("got %d entries, %d not verified; want %d verified", len(result.CriteriaEvidence), len(result.NotVerified), len(criteria))
+		}
+		if result.CriteriaEvidence[0].Kind != EvidenceTest || result.CriteriaEvidence[len(criteria)-1].Kind != EvidenceTest {
+			t.Fatalf("unexpected evidence kind: first=%+v last=%+v", result.CriteriaEvidence[0], result.CriteriaEvidence[len(criteria)-1])
+		}
+	})
+
+	t.Run("repeated receipt and attachment evidence", func(t *testing.T) {
+		const (
+			receiptCriterion    = "Command gate passes"
+			attachmentCriterion = "Screenshot matches design"
+		)
+		criteria := make([]string, 20_000)
+		for i := range criteria {
+			if i%2 == 0 {
+				criteria[i] = receiptCriterion
+			} else {
+				criteria[i] = attachmentCriterion
+			}
+		}
+		commands := make([]CommandResult, 500)
+		receiptIDs := make([]string, 500)
+		for i := range commands {
+			id := fmt.Sprintf("cmd-%d", i)
+			receiptIDs[i] = id
+			commands[i] = CommandResult{ReceiptID: id, Command: "go test ./...", ExitCode: 0, HeadSHA: head, TreeSHA: tree}
+		}
+		reads := make([]AttachmentRead, 500)
+		attachIDs := make([]string, 500)
+		for i := range reads {
+			id := fmt.Sprintf("att-%d", i)
+			attachIDs[i] = id
+			reads[i] = AttachmentRead{ReceiptID: id, AttachmentID: "a-" + id, SHA256: "deadbeef", HeadSHA: head, TreeSHA: tree}
+		}
+		result := ValidatorResult{
+			HeadSHA:         head,
+			Commands:        commands,
+			AttachmentReads: reads,
+			CriteriaEvidence: []CriterionEvidence{
+				{Criterion: receiptCriterion, Kind: EvidenceReceipt, ReceiptIDs: receiptIDs, Reference: "go test ./...", Behavior: "All tests pass"},
+				{Criterion: attachmentCriterion, Kind: EvidenceReceipt, ReceiptIDs: attachIDs, Reference: "screen.png", Behavior: "Visual check passed"},
+			},
+		}
+		NormalizeCriterionEvidence(&result, criteria, tree)
+		if len(result.CriteriaEvidence) != len(criteria) || len(result.NotVerified) != 0 {
+			t.Fatalf("got %d entries, %d not verified; want %d verified", len(result.CriteriaEvidence), len(result.NotVerified), len(criteria))
+		}
+		if result.CriteriaEvidence[0].Kind != EvidenceReceipt || result.CriteriaEvidence[1].Kind != EvidenceAttachment {
+			t.Fatalf("unexpected kinds: %s, %s", result.CriteriaEvidence[0].Kind, result.CriteriaEvidence[1].Kind)
+		}
+	})
 }
 
 func TestSeverityFromFindingBodyRequiresWordBoundaries(t *testing.T) {
