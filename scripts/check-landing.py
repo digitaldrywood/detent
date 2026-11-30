@@ -74,10 +74,27 @@ def test_events(lines, emit=print):
         except (ValueError, TypeError):
             errors.append("invalid go test JSON output")
             continue
-        if not isinstance(event, dict) or not isinstance(event.get("Package"), str):
+        if not isinstance(event, dict):
             errors.append("invalid go test JSON event")
             continue
-        package, test, action = event["Package"], event.get("Test", ""), event.get("Action")
+        action = event.get("Action")
+        if action in ("build-output", "build-fail"):
+            import_path = event.get("ImportPath")
+            if not isinstance(import_path, str) or not import_path:
+                errors.append("invalid go test build event")
+            elif action == "build-fail":
+                errors.append(f"failed go build: {import_path}")
+            else:
+                text = event.get("Output")
+                if isinstance(text, str):
+                    emit(text.rstrip("\n"))
+                else:
+                    errors.append("invalid go test build output")
+            continue
+        if not isinstance(event.get("Package"), str):
+            errors.append("invalid go test JSON event")
+            continue
+        package, test = event["Package"], event.get("Test", "")
         key = package, test
         text = event.get("Output", "")
         if text:

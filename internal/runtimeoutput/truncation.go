@@ -66,9 +66,9 @@ var diagnosticFailure = regexp.MustCompile(`(?m)^[\t ]*(?:` +
 	`(?:Type|Syntax|Reference|Range)Error:|npm (?:ERR!|error\b)|(?:pnpm )?ERR_PNPM_[A-Z_]+|ELIFECYCLE\b|` +
 	`[^\n]*(?:build|transform|compilation) failed\b|Failed to compile\b))`)
 
-var diagnosticSummary = regexp.MustCompile(`^[\t ]*(?:--- FAIL|FAIL\t|panic:|fatal error:|test timed out|[^\s:]+:[0-9]+:[0-9]+:)`)
-
 var goTestFailure = regexp.MustCompile(`^[\t ]*(?:--- FAIL:|FAIL(?:[\t ]|$)|panic:|fatal error:|WARNING: DATA RACE|test timed out)`)
+
+var goDiagnostic = regexp.MustCompile(`^[\t ]*(?:[^\s:]+:[0-9]+(?::[0-9]+)?:|go: |failed go build: |[^\s:]+: fork/exec )`)
 
 func Diagnostic(value string, maxBytes int) (string, bool) {
 	value = ansi.Strip(strings.ToValidUTF8(value, "�"))
@@ -78,7 +78,7 @@ func Diagnostic(value string, maxBytes int) (string, bool) {
 	lines := strings.SplitAfter(value, "\n")
 	var failures []int
 	selected := make([]bool, len(lines))
-	goFailure := make([]bool, len(lines))
+	primary := make([]bool, len(lines))
 	timeout, running := false, false
 	previouslyDropped := 0
 	for i, line := range lines {
@@ -97,13 +97,15 @@ func Diagnostic(value string, maxBytes int) (string, bool) {
 			running = true
 			timeout = false
 		}
-		if diagnosticSummary.MatchString(line) || diagnosticFailure.MatchString(line) || running {
+		sourceDiagnostic := goDiagnostic.MatchString(line)
+		testFailure := goTestFailure.MatchString(line)
+		if sourceDiagnostic || testFailure || diagnosticFailure.MatchString(line) || running {
 			if !strings.HasSuffix(line, "\n") {
 				lines[i] += "\n"
 			}
 			failures = append(failures, i)
 			selected[i] = true
-			goFailure[i] = running || goTestFailure.MatchString(line)
+			primary[i] = sourceDiagnostic || running || testFailure && !strings.HasSuffix(trimmed, " [build failed]")
 		}
 		if strings.Contains(line, "test timed out") {
 			timeout = true
@@ -129,7 +131,7 @@ func Diagnostic(value string, maxBytes int) (string, bool) {
 		kept := make([]bool, len(lines))
 		for _, preferred := range []bool{true, false} {
 			for _, i := range failures {
-				if goFailure[i] == preferred && len(lines[i]) <= remaining {
+				if primary[i] == preferred && len(lines[i]) <= remaining {
 					kept[i] = true
 					remaining -= len(lines[i])
 				}

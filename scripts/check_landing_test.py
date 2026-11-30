@@ -572,8 +572,11 @@ class PostgresInventoryTest(unittest.TestCase):
         owner = next(iter(required))
         test = required[owner][0]
         missing = [event for event in valid if event.get("Test") != test]
+        build_output = {"Action": "build-output", "ImportPath": "example.test/lib", "Output": "lib/source.go:2:13: undefined: missingValue\n"}
         cases = (
             ("executed", valid, 0, "passed=4"),
+            ("build output", valid + [build_output], 0, build_output["Output"].strip()),
+            ("build failure", valid + [build_output, {"Action": "build-fail", "ImportPath": "example.test/lib"}], 1, "failed go build: example.test/lib"),
             ("absent", missing, 1, "did not run and pass"),
             ("pass without run", [event for event in valid if event["Action"] != "run"], 1, "did not run and pass"),
             ("package failed after test pass", valid[:-1] + [{"Action": "fail", "Package": list(required)[-1]}], 1, "failed go test event"),

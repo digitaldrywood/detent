@@ -159,6 +159,11 @@ func TestDiagnostic(t *testing.T) {
 			{name: "failure at EOF stays a complete line", input: strings.Repeat("ok example.org/passing\n", 4000) + "test timed out after 1m0s", want: []string{"test timed out after 1m0s\n"}},
 			{name: "failure overflow", input: strings.Repeat("--- FAIL: TestExample (0.01s)\n", limit), want: []string{"failure lines dropped]\n"}},
 			{name: "oversized failure before short failure", input: "panic: " + strings.Repeat("界", limit) + "\n--- FAIL: TestShort (0.01s)\n", want: []string{"--- FAIL: TestShort (0.01s)\n", "[1 failure lines dropped]\n"}},
+			{name: "compiler diagnostic survives dependent build failures", input: "example/source_test.go:12:4: undefined: missingValue\n" +
+				"    fixture_test.go:24: response did not preserve the revision\n" +
+				"--- FAIL: TestRevision (0.01s)\n" +
+				strings.Repeat("FAIL\texample.test/dependent [build failed]\n", limit),
+				want: []string{"example/source_test.go:12:4: undefined: missingValue\n", "    fixture_test.go:24: response did not preserve the revision\n", "--- FAIL: TestRevision (0.01s)\n", "failure lines dropped]\n"}, chained: true},
 			{name: "go test failures outrank earlier sourcemap warnings", input: strings.Repeat("node_modules/@tanstack/query-core/build/modern/index.js (1:0): Error when using sourcemap for reporting an error: Can't resolve original location of error.\n", limit/64) +
 				"Error: dashboard API is unreachable\n" + strings.Repeat("ok  \tgithub.com/example-org/example-project/internal/passing\t0.412s\n", 200) +
 				"--- FAIL: TestStoreRefresh (0.02s)\n" +
