@@ -4,10 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"log/slog"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -53,9 +50,6 @@ type heartbeatTarget struct {
 	localLeaseDeadline   time.Time
 	workAttemptHeartbeat store.WorkAttemptHeartbeat
 	workerProcess        procgroup.Identity
-	workspacePath        string
-	workspaceModifiedAt  time.Time
-	workspaceAdvanced    bool
 	workerAlive          bool
 	workerChecked        bool
 	livenessError        error
@@ -77,8 +71,6 @@ type heartbeatResult struct {
 	currentClaimOwner   string
 	workerAlive         bool
 	workerChecked       bool
-	workspaceModifiedAt time.Time
-	workspaceAdvanced   bool
 	livenessError       error
 	workAttemptError    error
 	claimError          error
@@ -171,8 +163,6 @@ func (m *heartbeatManager) upsert(target heartbeatTarget) {
 		target.nextDue = current.nextDue
 		target.inFlight = current.inFlight
 		target.flightDone = current.flightDone
-		target.workspaceModifiedAt = current.workspaceModifiedAt
-		target.workspaceAdvanced = current.workspaceAdvanced
 		target.workerAlive = current.workerAlive
 		target.workerChecked = current.workerChecked
 		target.livenessError = current.livenessError
@@ -331,10 +321,8 @@ func (m *heartbeatManager) execute(ctx context.Context, target heartbeatTarget) 
 	if target.progress != nil {
 		running := target.progress.latest.Load()
 		target.workerProcess = running.WorkerProcess
-		target.workspacePath = running.WorkspacePath
 	}
 	result.workerAlive, result.workerChecked, result.livenessError = heartbeatWorkerLiveness(target.workerProcess)
-	result.workspaceModifiedAt, result.workspaceAdvanced = heartbeatWorkspaceActivity(target.workspacePath, target.workspaceModifiedAt)
 	result.heartbeat, result.workAttemptError = m.persistHeartbeat(operationCtx, target, settings)
 	result.workAttemptRenewed = result.workAttemptError == nil && settings.workAttempts != nil && result.heartbeat.AttemptID > 0
 	if settings.scheduling == nil && settings.claiming.Enabled && strings.TrimSpace(settings.claiming.LeaseField) != "" && strings.TrimSpace(target.claimOwner) != "" {
@@ -412,10 +400,6 @@ func (m *heartbeatManager) finish(target heartbeatTarget, result heartbeatResult
 	current.workerAlive = result.workerAlive
 	current.workerChecked = result.workerChecked
 	current.livenessError = result.livenessError
-	if !result.workspaceModifiedAt.IsZero() {
-		current.workspaceModifiedAt = result.workspaceModifiedAt
-	}
-	current.workspaceAdvanced = result.workspaceAdvanced
 	m.targets[target.issueID] = current
 	m.mu.Unlock()
 	if result.workAttemptError != nil && !errors.Is(result.workAttemptError, store.ErrNotFound) {
@@ -457,39 +441,6 @@ func heartbeatWorkerLiveness(identity procgroup.Identity) (bool, bool, error) {
 	}
 	alive, err := procgroup.Alive(identity)
 	return alive, true, err
-}
-
-func heartbeatWorkspaceActivity(path string, previous time.Time) (time.Time, bool) {
-	modifiedAt, err := latestHeartbeatWorkspaceModification(path)
-	if err != nil {
-		return time.Time{}, false
-	}
-	return modifiedAt, !previous.IsZero() && modifiedAt.After(previous)
-}
-
-func latestHeartbeatWorkspaceModification(path string) (time.Time, error) {
-	path = strings.TrimSpace(path)
-	if path == "" {
-		return time.Time{}, nil
-	}
-	info, err := os.Stat(path)
-	if err != nil {
-		return time.Time{}, err
-	}
-	latest := info.ModTime().UTC()
-	for _, candidate := range []string{filepath.Join(path, ".detent"), filepath.Join(path, ".detent", "tmp")} {
-		info, err := os.Stat(candidate)
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return time.Time{}, err
-		}
-		if modifiedAt := info.ModTime().UTC(); modifiedAt.After(latest) {
-			latest = modifiedAt
-		}
-	}
-	return latest, nil
 }
 
 func renewTrackerClaim(ctx context.Context, settings heartbeatSettings, target heartbeatTarget, now time.Time) (connector.Issue, string, bool, error) {
@@ -603,7 +554,6 @@ func (o *Orchestrator) trackRunningHeartbeat(state *State, running Running, clai
 		localLeaseDeadline:   claimed.LocalLeaseDeadline,
 		workAttemptHeartbeat: o.runningWorkAttemptHeartbeat(state, running, now),
 		workerProcess:        running.WorkerProcess,
-		workspacePath:        running.WorkspacePath,
 	})
 }
 

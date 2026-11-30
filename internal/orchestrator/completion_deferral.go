@@ -439,7 +439,6 @@ func (o *Orchestrator) persistDeferredCompletion(ctx context.Context, state *Sta
 			claimOwner:           firstNonBlank(state.Claimed[record.Running.Issue.ID].Owner, o.claimOwner()),
 			workAttemptHeartbeat: heartbeat,
 			workerProcess:        record.Running.WorkerProcess,
-			workspacePath:        record.Running.WorkspacePath,
 		})
 	}
 	if err := o.workAttempts.RecordWorkAttemptHeartbeat(ctx, heartbeat); err != nil {

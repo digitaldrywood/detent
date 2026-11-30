@@ -3,11 +3,84 @@ package nativechange
 import (
 	"context"
 	"errors"
+	"time"
 
 	executioncontract "github.com/digitaldrywood/detent/internal/hubclient/execution"
+	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
+
+const (
+	deadWorkerSilentWindow = 5 * time.Minute
+	deadWorkerExitGrace    = 30 * time.Second
+)
+
+var observeAttemptWorkers = procgroup.Observe
+
+func (e *nativeExecution) activeWorkerDead(now time.Time, observation *tracker.NativeRuntimeObservation) (tracker.NativeAttemptWorker, bool, error) {
+	e.workerLaunchMu.Lock()
+	var worker *tracker.NativeAttemptWorker
+	if e.worker != nil && !e.workerExited {
+		copyWorker := *e.worker
+		worker = &copyWorker
+	}
+	e.workerLaunchMu.Unlock()
+	if worker == nil {
+		return tracker.NativeAttemptWorker{}, false, nil
+	}
+	observed, err := observeAttemptWorkers([]procgroup.Identity{{
+		PID:       int(worker.PID),
+		GroupID:   int(worker.PGID),
+		StartedAt: worker.StartedAt,
+	}})
+	if err != nil || len(observed) != 1 {
+		return tracker.NativeAttemptWorker{}, false, nil
+	}
+	o := observed[0]
+	lastHeartbeat := worker.StartedAt
+	if observation != nil && !observation.HeartbeatAt.IsZero() {
+		lastHeartbeat = observation.HeartbeatAt
+	}
+	if o.Stale || !o.Alive {
+		grace := deadWorkerExitGrace
+		if e.scheduler.leaseTTL > 0 && e.scheduler.leaseTTL < grace {
+			grace = e.scheduler.leaseTTL
+		}
+		if lastHeartbeat.IsZero() || !now.Before(lastHeartbeat.Add(grace)) {
+			return *worker, true, errors.New("attempt worker process exited")
+		}
+		return tracker.NativeAttemptWorker{}, false, nil
+	}
+	if o.GroupObserved && o.ChildCount == 0 {
+		window := deadWorkerSilentWindow
+		if e.scheduler.leaseTTL > 0 && e.scheduler.leaseTTL < window {
+			window = e.scheduler.leaseTTL
+		}
+		if !lastHeartbeat.IsZero() && !now.Before(lastHeartbeat.Add(window)) {
+			return *worker, true, errors.New("attempt worker silent with no active child processes")
+		}
+	}
+	return tracker.NativeAttemptWorker{}, false, nil
+}
+
+func (e *nativeExecution) confirmActiveWorkerStillLive(worker tracker.NativeAttemptWorker) bool {
+	e.workerLaunchMu.Lock()
+	sameActive := e.worker != nil && *e.worker == worker && !e.workerExited
+	e.workerLaunchMu.Unlock()
+	if !sameActive {
+		return false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.pending != nil || e.data.Outcome != "" || e.preparedOutcome != "" {
+		return false
+	}
+	if e.data.Runtime != nil && e.data.Runtime.Phase == "completed" {
+		return false
+	}
+	return true
+}
 
 func (e *nativeExecution) ClaimState(ctx context.Context) (executioncontract.ExecutionState, error) {
 	var observation *tracker.NativeRuntimeObservation
@@ -45,6 +118,16 @@ func (e *nativeExecution) ClaimState(ctx context.Context) (executioncontract.Exe
 	// turn-end heartbeat cannot expire a live publication or review.
 	outage := !e.completionOutageDeadline.IsZero()
 	liveReview := reviewing && e.settled && e.change != nil && e.change.VersionID != "" && e.data.Outcome == ""
+	finalizing := pending || e.preparedOutcome != "" || liveReview || (localWorker && observation != nil && observation.Phase == "completed")
+	if controller && !finalizing && !outage {
+		now := e.scheduler.now()
+		e.mu.Unlock()
+		if worker, dead, reason := e.activeWorkerDead(now, observation); dead && e.confirmActiveWorkerStillLive(worker) {
+			e.cancelExecution(errors.Join(runner.ErrWorkerProcessReap, reason))
+			return executioncontract.ExecutionState{Override: -1}, nil
+		}
+		return executioncontract.ExecutionState{Override: 1}, nil
+	}
 	if (controller || liveReview || localWorker && observation != nil && observation.Phase == "completed") && !outage {
 		e.mu.Unlock()
 		return executioncontract.ExecutionState{Override: 1}, nil

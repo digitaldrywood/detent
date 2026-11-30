@@ -196,8 +196,8 @@ func TestObserveMeasuresMatchingProcessGroupAndRejectsStaleIdentity(t *testing.T
 			if !got.GroupObserved || got.Alive != tt.wantAlive || got.Stale != tt.wantStale {
 				t.Fatalf("Observe() = %#v, want alive=%t stale=%t", got, tt.wantAlive, tt.wantStale)
 			}
-			if tt.wantAlive && (got.ProcessCount < 2 || got.RSSBytes <= 0) {
-				t.Fatalf("Observe() = %#v, want group count and RSS", got)
+			if tt.wantAlive && (got.ProcessCount < 2 || got.ChildCount < 1 || got.RSSBytes <= 0) {
+				t.Fatalf("Observe() = %#v, want group count, child count, and RSS", got)
 			}
 		})
 	}
