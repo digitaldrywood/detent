@@ -62,20 +62,20 @@ type heartbeatTarget struct {
 }
 
 type heartbeatResult struct {
-	issueID             string
-	sequence            uint64
-	heartbeat           store.WorkAttemptHeartbeat
-	workAttemptRenewed  bool
-	claimRenewed        bool
-	claimIssue          connector.Issue
-	claim               Claimed
-	claimOwnerLost      bool
-	currentClaimOwner   string
-	workerAlive         bool
-	workerChecked       bool
-	livenessError       error
-	workAttemptError    error
-	claimError          error
+	issueID            string
+	sequence           uint64
+	heartbeat          store.WorkAttemptHeartbeat
+	workAttemptRenewed bool
+	claimRenewed       bool
+	claimIssue         connector.Issue
+	claim              Claimed
+	claimOwnerLost     bool
+	currentClaimOwner  string
+	workerAlive        bool
+	workerChecked      bool
+	livenessError      error
+	workAttemptError   error
+	claimError         error
 }
 
 func newHeartbeatManager(cfg Config, connectorBackend connector.Connector, workAttempts store.WorkAttemptStore, now func() time.Time, logger *slog.Logger, scheduling ...SchedulingSource) *heartbeatManager {
