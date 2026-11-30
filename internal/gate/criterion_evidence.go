@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -42,29 +43,24 @@ type CriterionEvidence struct {
 
 func normalizeCriterionKey(s string) string {
 	s = strings.TrimSpace(s)
-	for {
-		trimmed := s
-		for _, prefix := range []string{"- ", "* ", "+ "} {
-			if strings.HasPrefix(trimmed, prefix) {
-				trimmed = strings.TrimSpace(trimmed[len(prefix):])
+	for len(s) > 0 {
+		s = strings.TrimLeftFunc(s, unicode.IsSpace)
+		if len(s) >= 2 && (s[0] == '-' || s[0] == '*' || s[0] == '+') && s[1] == ' ' {
+			s = s[2:]
+			continue
+		}
+		digits := 0
+		for digits < len(s) && digits < 4 && s[digits] >= '0' && s[digits] <= '9' {
+			digits++
+		}
+		if digits > 0 && digits+1 < len(s) && (s[digits] == '.' || s[digits] == ')') {
+			r, size := utf8.DecodeRuneInString(s[digits+1:])
+			if unicode.IsSpace(r) {
+				s = s[digits+1+size:]
+				continue
 			}
 		}
-		if idx := strings.IndexAny(trimmed, ".)"); idx > 0 && idx <= 4 {
-			digits := true
-			for _, r := range trimmed[:idx] {
-				if !unicode.IsDigit(r) {
-					digits = false
-					break
-				}
-			}
-			if digits && idx+1 < len(trimmed) && unicode.IsSpace(rune(trimmed[idx+1])) {
-				trimmed = strings.TrimSpace(trimmed[idx+1:])
-			}
-		}
-		if trimmed == s {
-			break
-		}
-		s = trimmed
+		break
 	}
 	var b strings.Builder
 	b.Grow(len(s))

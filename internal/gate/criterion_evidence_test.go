@@ -285,6 +285,26 @@ func TestNormalizeCriterionEvidenceToleratesFormattingDrift(t *testing.T) {
 			wantKind: EvidenceTest,
 		},
 		{
+			name: "ordered list prefix matches",
+			entries: []CriterionEvidence{{
+				Criterion: "12) ClaimState stops renewing the lease when silent",
+				Kind:      EvidenceTest,
+				Reference: "TestClaimStateDeadWorkerStopsLeaseRenewal",
+				Behavior:  "Asserts ClaimState returns Override -1",
+			}},
+			wantKind: EvidenceTest,
+		},
+		{
+			name: "repeated bullet prefixes normalize in linear time",
+			entries: []CriterionEvidence{{
+				Criterion: strings.Repeat("- ", 512*1024) + "ClaimState stops renewing the lease when silent.",
+				Kind:      EvidenceTest,
+				Reference: "TestClaimStateDeadWorkerStopsLeaseRenewal",
+				Behavior:  "Asserts ClaimState returns Override -1",
+			}},
+			wantKind: EvidenceTest,
+		},
+		{
 			name: "identical duplicate entries match",
 			entries: []CriterionEvidence{
 				{Criterion: criteria[0], Kind: EvidenceTest, Reference: "TestA", Behavior: "Asserts A"},
