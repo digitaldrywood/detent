@@ -867,7 +867,12 @@ func (e *nativeExecution) finishPrepared(ctx context.Context, reason string) (er
 			}
 		}
 		if finishErr == nil && outcome != "succeeded" && !e.claimActive() {
-			finishErr = runner.ErrExecutionAuthorityUnavailable
+			e.mu.Lock()
+			finishErr = e.flush(ctx)
+			if finishErr == nil && e.data.Outcome == "" {
+				finishErr = runner.ErrExecutionAuthorityUnavailable
+			}
+			e.mu.Unlock()
 		}
 		if finishErr == nil {
 			finishErr = e.Finish(ctx, outcome)
@@ -895,6 +900,9 @@ func (e *nativeExecution) finishPrepared(ctx context.Context, reason string) (er
 			}
 			var attempt tracker.NativeAttempt
 			if err := e.claim.source.NativeClient().Transport().Request(ctx, http.MethodGet, e.claim.source.NativeClient().Scope()+path+"/attempts/"+e.data.AttemptID, nil, &attempt); err != nil {
+				if nativeTransportUnavailable(err) && errors.Is(finishErr, runner.ErrExecutionAuthorityUnavailable) {
+					return err
+				}
 				return errors.Join(finishErr, err)
 			}
 			identityMatches := attempt.Identity == nil && e.data.Identity == nil

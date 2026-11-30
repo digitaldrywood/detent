@@ -3317,6 +3317,17 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 		}
 
 		if turnErr != nil {
+			if errors.Is(turnErr, ErrNativeRecoveryRequired) && mode == RunModeImplement {
+				recoveryCtx, cancel := r.finalizationContext(context.WithoutCancel(ctx), r.afterRunTimeout, context.DeadlineExceeded)
+				state := r.workspaceRecoveryState(runWorkspace, recoveryCtx, info, workspaceIssue, "final")
+				cancel()
+				if state != nil {
+					result.DiffStats = runobserve.DiffStatsFromWorkspace(state.DiffStat)
+					result.DiffStats.RecoveryStateExpected = true
+					result.DiffStats.ApplyRecoveryState(state)
+					applyDeliverableState(&result.DiffStats, deliverableState)
+				}
+			}
 			finishedAt := r.now().UTC()
 			result.Tokens.RuntimeSeconds = runtimeSeconds(runStartedAt, finishedAt)
 			return result, errors.Join(

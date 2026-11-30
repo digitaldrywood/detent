@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"math"
 	"net/http"
@@ -40,9 +39,14 @@ func TestNativeRunnerE2EGateCreatesBranchDiffStatAndPostgresTokens(t *testing.T)
 	workspacesRoot := filepath.Join(t.TempDir(), "workspaces")
 	hub := newNativeChangeHubConfigured(t, "In Review", []tracker.NativeState{
 		{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress", "Done"}},
-		{Name: "In Progress", Dispatchable: true, Transitions: []string{"Todo", "Done"}},
+		{Name: "In Progress", Dispatchable: true, Transitions: []string{"Todo", "Rework", "Done"}},
+		{Name: "Rework", Dispatchable: true, Transitions: []string{"In Progress", "Done"}},
 		{Name: "Done", Terminal: true, Transitions: []string{"Todo"}},
 	}, true, false, hubserver.Config{InitialAdminToken: []byte(nativeChangeAdminToken)})
+	remote := filepath.Join(nativeChangeTempDir(t), "origin.git")
+	nativeChangeGit(t, sourceRoot, "clone", "--bare", "--", sourceRoot, remote)
+	nativeChangeGit(t, sourceRoot, "remote", "add", "origin", remote)
+	hub.configureCloneURL(remote)
 	created, err := hub.admin.CreateIssue(t.Context(), tracker.CreateIssue{Mutation: nativeMutationKey(), Title: "Record agent output", Body: "Write the requested output file." + issueContractTestSections, State: "Todo"})
 	if err != nil {
 		t.Fatal(err)
@@ -93,7 +97,7 @@ func TestNativeRunnerE2EGateCreatesBranchDiffStatAndPostgresTokens(t *testing.T)
 				USDPerOutputToken:      0.01,
 			},
 		},
-		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Logger: slog.New(slog.NewTextHandler(t.Output(), nil)),
 	})
 	if err != nil {
 		t.Fatalf("runner.NewRunner() error = %v", err)
@@ -104,14 +108,14 @@ func TestNativeRunnerE2EGateCreatesBranchDiffStatAndPostgresTokens(t *testing.T)
 		Policy:                 hub.descriptor,
 		PollInterval:           time.Hour,
 		MaxConcurrentAgents:    1,
-		ActiveStates:           []string{"Todo", "In Progress"},
+		ActiveStates:           []string{"Todo", "In Progress", "Rework"},
 		TerminalStates:         []string{"Done", "Cancelled"},
 		ContinuationRetryDelay: time.Hour,
 	}, orchestrator.Dependencies{
 		Connector:  hub.connector,
 		Scheduling: hub.scheduler,
 		Runner:     runnerBackend,
-		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Logger:     slog.New(slog.NewTextHandler(t.Output(), nil)),
 	})
 	if err != nil {
 		t.Fatalf("orchestrator.New() error = %v", err)

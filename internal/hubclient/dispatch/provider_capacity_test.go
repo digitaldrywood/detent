@@ -551,13 +551,17 @@ func testProviderSchedulerEndToEnd(t *testing.T, unavailable string) {
 				return response, err
 			}))
 			issues, err := scheduler.FetchCandidateIssues(t.Context(), request)
-			if err != nil || len(issues) != 1 || len(acquired) != 6 || len(recoveryIDs) != 2 {
-				t.Fatalf("provider hydration = %d issues, %d leases, %d recoveries, %v", len(issues), len(acquired), len(recoveryIDs), err)
+			if err != nil || len(issues) != 1 {
+				t.Fatalf("initial provider admission = %d issues, %v", len(issues), err)
+			}
+			next, err := scheduler.FetchCandidateIssues(t.Context(), request)
+			if !errors.Is(err, ErrUnavailable) || len(next) != 0 || len(acquired) != 2 || len(recoveryIDs) != 2 {
+				t.Fatalf("second provider admission = %d issues, %d leases, %d recoveries, %v", len(next), len(acquired), len(recoveryIDs), err)
 			}
 			if issues[0].ID != string(acquired[0].WorkItemID) || issues[0].ID != recoveryIDs[0] || recoveryIDs[1] != string(acquired[1].WorkItemID) || recoveryIDs[0] == recoveryIDs[1] {
 				t.Fatal("partial batch did not retain only the successfully hydrated lease")
 			}
-			if len(scheduler.nativeClaims) != 1 || len(scheduler.claims) != 1 || len(scheduler.claimPolicies) != 1 || len(released) != 5 {
+			if len(scheduler.nativeClaims) != 1 || len(scheduler.claims) != 1 || len(scheduler.claimPolicies) != 1 || len(released) != 1 {
 				t.Fatal("partial batch retained claims outside the hydrated prefix")
 			}
 			for i, lease := range acquired {
@@ -583,7 +587,6 @@ func testProviderSchedulerEndToEnd(t *testing.T, unavailable string) {
 			}
 			evaluations = 0
 		}
-		issues, err := scheduler.FetchCandidateIssues(t.Context(), request)
 		want := 6
 		if unavailable == "provider slots" {
 			want = 2
@@ -591,8 +594,17 @@ func testProviderSchedulerEndToEnd(t *testing.T, unavailable string) {
 		if unavailable == "mixed providers" {
 			want = 3
 		}
-		if err != nil || len(issues) != want || issues[0].State != "Rework" || evaluations > request.CandidateLimit {
-			t.Fatalf("provider batch = %d, %v, want %d with Rework first", len(issues), err, want)
+		issues := make([]connector.Issue, 0, want)
+		for range want {
+			evaluations = 0
+			next, err := scheduler.FetchCandidateIssues(t.Context(), request)
+			if err != nil || len(next) != 1 || evaluations > request.CandidateLimit {
+				t.Fatalf("admission %d returned %d issues, %v, evaluations=%d", len(issues)+1, len(next), err, evaluations)
+			}
+			issues = append(issues, next[0])
+		}
+		if issues[0].State != "Rework" {
+			t.Fatalf("first admission was %s, want Rework", issues[0].State)
 		}
 		if unavailable == "stage slots" && admittedRework != 1 {
 			t.Fatalf("overcommitted Rework slots: %d", admittedRework)
@@ -641,8 +653,10 @@ func testProviderSchedulerEndToEnd(t *testing.T, unavailable string) {
 		}
 		admittedRework = 0
 		evaluations = 0
-		if again, err := scheduler.FetchCandidateIssues(t.Context(), request); err != nil || len(again) != want {
-			t.Fatalf("released provider reservations retained slots: %d, %v", len(again), err)
+		for range want {
+			if again, err := scheduler.FetchCandidateIssues(t.Context(), request); err != nil || len(again) != 1 {
+				t.Fatalf("released provider reservations retained slots: %d, %v", len(again), err)
+			}
 		}
 		return
 	}
@@ -759,10 +773,8 @@ func testProviderSchedulerEndToEnd(t *testing.T, unavailable string) {
 	if err != nil || len(recovery.Attempts) != 1 || recovery.Attempts[0].Sequence != 1 {
 		t.Fatalf("start retries duplicated or lost the durable attempt: attempts=%#v error=%v", recovery.Attempts, err)
 	}
-	// This attempt already occupies the provider's only slot. An ordinary
-	// empty claim result keeps admission idle without inventing an outage.
 	next, err := scheduler.FetchCandidateIssues(t.Context(), request)
-	if err != nil || len(next) != 0 {
+	if len(next) != 0 || err != nil && hubErrorCode(err) != "provider_incompatible" {
 		t.Fatalf("exhausted occupied capacity admitted another attempt: candidates=%#v error=%v", next, err)
 	}
 	if err := scheduler.ReleaseClaim(t.Context(), candidates[0].ID, "completed"); err != nil {

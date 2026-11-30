@@ -73,7 +73,7 @@ func TestNativePlannerAutomaticHandoff(t *testing.T) {
 		{name: "workspace hook failure before provider", failure: "workspace"},
 		{name: "provider failure settles before lease retirement", failure: "provider"},
 		{name: "refused start retains fenced accounting", failure: "refused"},
-		{name: "owned cleanup failure after a finished turn keeps finished work", failure: "cleanup"},
+		{name: "owned cleanup failure preserves source for retry", failure: "cleanup"},
 		{name: "completed provider with exited process preserves staged finalization", failure: "exited"},
 		{name: "historical manual checkpoint resumes implementation", failure: "recovery"},
 		{name: "planning-enabled Todo resumes after a historical code checkpoint", failure: "recovery", planRecoveryRole: runner.RoleCode},
@@ -177,6 +177,7 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 		t.Fatal(err)
 	}
 	var legacyWorkspacePath string
+	var dirtyWorkspacePath string
 	if legacy {
 		item := tracker.NativeWorkItemID(issue.ID)
 		current, err := h.admin.Issue(t.Context(), item)
@@ -284,6 +285,7 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 			nativeChangeGit(t, info.Path, "commit", "-m", "preserved source")
 		}
 		if resumeCase == "dirty" {
+			dirtyWorkspacePath = info.Path
 			if err := os.WriteFile(filepath.Join(info.Path, "README.md"), []byte("retained dirty source\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
@@ -379,7 +381,7 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 		h.descriptor = requestedPolicy
 	}
 	plan := gate.PlanConfig{Enabled: h.descriptor.Gates.PlanEnabled, Review: h.descriptor.Gates.PlanReview}
-	provider := &nativePlanningAgent{failure: failure, humanReview: planReview == gate.PlanReviewBoth}
+	provider := &nativePlanningAgent{failure: failure, humanReview: planReview == gate.PlanReviewBoth, completeRecovery: cleanCheckpoint}
 	if legacy {
 		plan.Stop = legacyStop
 		provider.beforeImplementation = func(ctx context.Context) error {
@@ -512,7 +514,7 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 		}
 	}
 	wantStates := []string{"Human Review"}
-	if failure == "recovery" && !manualCheckpoint && !cleanCheckpoint {
+	if failure == "cleanup" || failure == "recovery" && !manualCheckpoint && !cleanCheckpoint {
 		wantStates = []string{"Todo"}
 	}
 	restart := func() {
@@ -628,6 +630,9 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 				select {
 				case run := <-observed:
 					wantReason := "session_restart_required"
+					if resumeCase == "dirty" {
+						wantReason = "local_checkpoint_changed"
+					}
 					if run.mode != refusalMode || run.state != dispatchState || run.recordedRole != planRecoveryRole || !errors.Is(run.err, runner.ErrNativeRecoveryRequired) || !strings.Contains(run.err.Error(), wantReason) {
 						t.Fatalf("planning refusal ran the wrong dispatch or failure: mode=%s state=%s recorded_role=%s error=%v", run.mode, run.state, run.recordedRole, run.err)
 					}
@@ -653,6 +658,17 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 		}
 	}
 	changes := h.changes(t, issue.ID)
+	if failure == "cleanup" {
+		receipts, err := h.admin.ItemPhaseReceipts(t.Context(), tracker.NativeWorkItemID(issue.ID))
+		if err != nil || len(receipts) != 0 || len(changes) != 0 || provider.calls.Load() != 1 {
+			t.Fatalf("cleanup failure lost its retry boundary: work_turns=%d receipts=%v changes=%v error=%v", provider.calls.Load(), receipts, changes, err)
+		}
+		content, err := exec.CommandContext(t.Context(), "git", "-C", provider.workspace, "show", ":CHANGE.md").Output()
+		if err != nil || string(content) != "changed\n" {
+			t.Fatalf("cleanup failure lost staged source: %q, %v", content, err)
+		}
+		return
+	}
 	if failure == "workspace" {
 		current, err := h.admin.Recovery(t.Context(), tracker.NativeWorkItemID(issue.ID))
 		if err != nil || len(current.Attempts) != 1 || provider.calls.Load() != 0 || len(changes) != 0 {
@@ -683,7 +699,7 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 			if len(preservedChanges) != 1 {
 				t.Fatalf("clean restart requires one preserved Change, got %d", len(preservedChanges))
 			}
-			if provider.resumeVerified.Load() != 1 || changes[0].ID != preservedChanges[0].ID || changes[0].CurrentVersion == preservedChanges[0].CurrentVersion {
+			if provider.resumed.Load() || changes[0].ID != preservedChanges[0].ID || changes[0].CurrentVersion == preservedChanges[0].CurrentVersion {
 				t.Fatalf("clean restart did not advance the existing Change: verified=%d changes=%v", provider.resumeVerified.Load(), changes)
 			}
 		}
@@ -712,6 +728,19 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 			t.Errorf("planning refusal changed preserved evidence: state=%s receipt_unchanged=%v change_unchanged=%v calls=%d changes=%d error=%v", current.Issue.State, reflect.DeepEqual(current.Attempts, preservedRecovery.Attempts), reflect.DeepEqual(current.Change, preservedRecovery.Change), provider.calls.Load(), len(changes), err)
 		}
 		assertSetupRefusalReceipt(t, current.Attempts)
+		if resumeCase == "dirty" {
+			quarantine := filepath.Join(filepath.Dir(dirtyWorkspacePath), ".detent", "quarantine")
+			stale, err := filepath.Glob(filepath.Join(quarantine, filepath.Base(dirtyWorkspacePath)+"-*", "README.md"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.ContainsFunc(append(stale, filepath.Join(dirtyWorkspacePath, "README.md")), func(path string) bool {
+				content, err := os.ReadFile(path)
+				return err == nil && string(content) == "retained dirty source\n"
+			}) {
+				t.Fatal("refused recovery lost the retained source")
+			}
+		}
 		if (resumeCase == "identity" || resumeCase == "policy") && provider.resumeVerified.Load() != 1 {
 			t.Fatalf("resume refusal did not exercise the intended boundary: case=%s verification_calls=%d", resumeCase, provider.resumeVerified.Load())
 		}
@@ -884,18 +913,6 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 			t.Fatal("replacement did not take a new fence")
 		}
 	}
-	if failure == "cleanup" {
-		receipts, err := h.admin.ItemPhaseReceipts(t.Context(), tracker.NativeWorkItemID(issue.ID))
-		if err != nil || len(receipts) == 0 || provider.calls.Load() != 1 {
-			t.Fatalf("finished work was not pushed under the original run: work_turns=%d receipts=%v error=%v", provider.calls.Load(), receipts, err)
-		}
-		receipt := receipts[0]
-		if strings.Contains(receipt.Branch, "-finalization-") {
-			t.Fatalf("finished work was pushed to a finalization branch: %s", receipt.Branch)
-		}
-		nativeChangeGit(t, remote, "merge-base", "--is-ancestor", receipt.HeadSHA, "refs/heads/"+receipt.Branch)
-		nativeChangeGit(t, remote, "cat-file", "-e", receipt.HeadSHA+":CHANGE.md")
-	}
 }
 
 type nativePlanningAgent struct {
@@ -903,6 +920,8 @@ type nativePlanningAgent struct {
 	checkProvider        func(context.Context, string) error
 	failure              string
 	humanReview          bool
+	completeRecovery     bool
+	resumed              atomic.Bool
 	calls                atomic.Int64
 	verdictCalls         atomic.Int64
 	plans                atomic.Int64
@@ -981,7 +1000,8 @@ func (a *nativePlanningAgent) RunTurn(ctx context.Context, req runner.AgentTurnR
 		}
 	}
 	a.implementations.Add(1)
-	result, err := (&committingAgent{staged: true, complete: a.failure == "cleanup" || a.failure == ""}).RunTurn(ctx, req, update)
+	a.resumed.Store(req.Resume != (runner.AgentResume{}))
+	result, err := (&committingAgent{staged: true, complete: a.completeRecovery || a.failure == "cleanup" || a.failure == ""}).RunTurn(ctx, req, update)
 	if a.failure == "provider" {
 		return result, errors.Join(err, &codex.ResponseError{Request: "turn/start", Code: -32602, Message: "input_too_large", Body: `{"error":{"code":-32602,"message":"private-prompt","data":{"code":"input_too_large","max_chars":1048576,"actual_chars":2927066,"prompt":"private-prompt","token":"private-secret","path":"/private/source","other":"private-rpc-data"}}}`})
 	}
