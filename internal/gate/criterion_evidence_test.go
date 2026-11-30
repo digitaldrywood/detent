@@ -255,3 +255,81 @@ func TestCriterionEvidencePolicy(t *testing.T) {
 		})
 	}
 }
+
+func TestNormalizeCriterionEvidenceToleratesFormattingDrift(t *testing.T) {
+	criteria := []string{"`ClaimState` stops renewing the lease when silent."}
+	cases := []struct {
+		name        string
+		entries     []CriterionEvidence
+		wantKind    string
+		wantMissing bool
+	}{
+		{
+			name: "stripped backticks and trailing period match",
+			entries: []CriterionEvidence{{
+				Criterion: "ClaimState stops renewing the lease when silent",
+				Kind:      EvidenceTest,
+				Reference: "TestClaimStateDeadWorkerStopsLeaseRenewal",
+				Behavior:  "Asserts ClaimState returns Override -1 when worker has zero children and stale heartbeat",
+			}},
+			wantKind: EvidenceTest,
+		},
+		{
+			name: "leading bullet and case difference match",
+			entries: []CriterionEvidence{{
+				Criterion: "- claimstate  stops renewing the lease when silent.",
+				Kind:      EvidenceTest,
+				Reference: "TestClaimStateDeadWorkerStopsLeaseRenewal",
+				Behavior:  "Asserts ClaimState returns Override -1",
+			}},
+			wantKind: EvidenceTest,
+		},
+		{
+			name: "identical duplicate entries match",
+			entries: []CriterionEvidence{
+				{Criterion: criteria[0], Kind: EvidenceTest, Reference: "TestA", Behavior: "Asserts A"},
+				{Criterion: criteria[0], Kind: EvidenceTest, Reference: "TestA", Behavior: "Asserts A"},
+			},
+			wantKind: EvidenceTest,
+		},
+		{
+			name: "conflicting duplicate entries stay unverified",
+			entries: []CriterionEvidence{
+				{Criterion: criteria[0], Kind: EvidenceTest, Reference: "TestA", Behavior: "Asserts A"},
+				{Criterion: criteria[0], Kind: EvidenceTest, Reference: "TestB", Behavior: "Asserts B"},
+			},
+			wantKind:    EvidenceNotVerified,
+			wantMissing: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			result := ValidatorResult{CriteriaEvidence: tc.entries}
+			NormalizeCriterionEvidence(&result, criteria, "tree123")
+			if len(result.CriteriaEvidence) != 1 || result.CriteriaEvidence[0].Kind != tc.wantKind {
+				t.Fatalf("CriteriaEvidence = %+v, want kind %q", result.CriteriaEvidence, tc.wantKind)
+			}
+			if (len(result.NotVerified) > 0) != tc.wantMissing {
+				t.Fatalf("NotVerified = %v, wantMissing=%t", result.NotVerified, tc.wantMissing)
+			}
+		})
+	}
+}
+
+func TestSeverityFromFindingBodyRequiresWordBoundaries(t *testing.T) {
+	cases := []struct {
+		body string
+		want string
+	}{
+		{body: "HTTP1 handler returns 200", want: ""},
+		{body: "STEP1 and GROUP1 passed", want: ""},
+		{body: "[P1] nil pointer dereference", want: "p1"},
+		{body: "P2: missing error wrap", want: "p2"},
+		{body: "severity p0 regression", want: "p0"},
+	}
+	for _, tc := range cases {
+		if got := severityFromFindingBody(tc.body); got != tc.want {
+			t.Errorf("severityFromFindingBody(%q) = %q, want %q", tc.body, got, tc.want)
+		}
+	}
+}

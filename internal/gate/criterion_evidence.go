@@ -3,6 +3,7 @@ package gate
 import (
 	"slices"
 	"strings"
+	"unicode"
 )
 
 const (
@@ -39,18 +40,99 @@ type CriterionEvidence struct {
 	RestatesImplementation bool     `json:"restates_implementation,omitempty"`
 }
 
+func normalizeCriterionKey(s string) string {
+	s = strings.TrimSpace(s)
+	for {
+		trimmed := s
+		for _, prefix := range []string{"- ", "* ", "+ "} {
+			if strings.HasPrefix(trimmed, prefix) {
+				trimmed = strings.TrimSpace(trimmed[len(prefix):])
+			}
+		}
+		if idx := strings.IndexAny(trimmed, ".)"); idx > 0 && idx <= 4 {
+			digits := true
+			for _, r := range trimmed[:idx] {
+				if !unicode.IsDigit(r) {
+					digits = false
+					break
+				}
+			}
+			if digits && idx+1 < len(trimmed) && unicode.IsSpace(rune(trimmed[idx+1])) {
+				trimmed = strings.TrimSpace(trimmed[idx+1:])
+			}
+		}
+		if trimmed == s {
+			break
+		}
+		s = trimmed
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	lastSpace := false
+	for _, r := range s {
+		switch r {
+		case '`', '*', '_':
+			continue
+		}
+		if unicode.IsSpace(r) {
+			if !lastSpace {
+				b.WriteByte(' ')
+				lastSpace = true
+			}
+			continue
+		}
+		b.WriteRune(unicode.ToLower(r))
+		lastSpace = false
+	}
+	return strings.TrimRight(strings.TrimSpace(b.String()), ".;:")
+}
+
+func sameCriterionEntry(a, b CriterionEvidence) bool {
+	return strings.ToLower(strings.TrimSpace(a.Kind)) == strings.ToLower(strings.TrimSpace(b.Kind)) &&
+		strings.TrimSpace(a.Reference) == strings.TrimSpace(b.Reference) &&
+		strings.TrimSpace(a.Behavior) == strings.TrimSpace(b.Behavior) &&
+		slices.Equal(a.ReceiptIDs, b.ReceiptIDs) &&
+		a.HeadSHA == b.HeadSHA &&
+		a.TreeSHA == b.TreeSHA &&
+		a.RestatesImplementation == b.RestatesImplementation &&
+		strings.ToLower(strings.TrimSpace(a.UnverifiedClass)) == strings.ToLower(strings.TrimSpace(b.UnverifiedClass))
+}
+
+func uniqueCriterionMatch(matches []CriterionEvidence) (CriterionEvidence, bool) {
+	if len(matches) == 0 {
+		return CriterionEvidence{}, false
+	}
+	first := matches[0]
+	for _, other := range matches[1:] {
+		if !sameCriterionEntry(first, other) {
+			return CriterionEvidence{}, false
+		}
+	}
+	return first, true
+}
+
 func NormalizeCriterionEvidence(result *ValidatorResult, criteria []string, tree string) {
 	entries := make(map[string][]CriterionEvidence, len(result.CriteriaEvidence))
+	normalized := make(map[string][]CriterionEvidence, len(result.CriteriaEvidence))
 	for _, entry := range result.CriteriaEvidence {
 		key := strings.TrimSpace(entry.Criterion)
 		entries[key] = append(entries[key], entry)
+		if norm := normalizeCriterionKey(key); norm != "" {
+			normalized[norm] = append(normalized[norm], entry)
+		}
 	}
 	result.CriteriaEvidence = nil
 	result.NotVerified = nil
 	for _, criterion := range criteria {
 		entry := CriterionEvidence{Criterion: criterion, Kind: EvidenceNotVerified, Reference: "Evidence not supplied"}
-		if matches := entries[criterion]; len(matches) == 1 {
-			entry = matches[0]
+		matched, ok := uniqueCriterionMatch(entries[criterion])
+		if !ok && len(entries[criterion]) == 0 {
+			if norm := normalizeCriterionKey(criterion); norm != "" {
+				matched, ok = uniqueCriterionMatch(normalized[norm])
+			}
+		}
+		if ok {
+			entry = matched
 			entry.Criterion = criterion
 			entry.Kind = strings.ToLower(strings.TrimSpace(entry.Kind))
 			entry.Reference = strings.TrimSpace(entry.Reference)
