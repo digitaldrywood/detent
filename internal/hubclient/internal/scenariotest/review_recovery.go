@@ -697,6 +697,23 @@ func RunReviewRecovery(t *testing.T, factories Constructors) {
 			}
 			deferred := false
 			var implementingBefore []string
+			var issueReadConflict atomic.Bool
+			if test.hostHandoff {
+				client := fixtureClient(h.admin.Transport())
+				transport := client.requests.Load()
+				itemPath := h.admin.Scope() + "/work-items/" + issue.ID
+				client.requests.Store(executionRoundTrip(func(request *http.Request) (*http.Response, error) {
+					if request.Method == http.MethodGet && request.URL.Path == itemPath && issueReadConflict.CompareAndSwap(false, true) {
+						return &http.Response{
+							StatusCode: http.StatusConflict,
+							Header:     make(http.Header),
+							Body:       io.NopCloser(strings.NewReader(`{"code":"revision_conflict"}`)),
+							Request:    request,
+						}, nil
+					}
+					return transport.RoundTrip(request)
+				}))
+			}
 			for {
 				state, err := orch.State(deadline)
 				if err != nil {
@@ -880,6 +897,13 @@ func RunReviewRecovery(t *testing.T, factories Constructors) {
 				}
 				current, err := h.admin.Issue(deadline, current.WorkItemID)
 				if err != nil {
+					if conflict, ok := errors.AsType[*api.APIError](err); ok && conflict.Status == http.StatusConflict && conflict.Code == "revision_conflict" {
+						select {
+						case <-ticker.C:
+							continue
+						case <-deadline.Done():
+						}
+					}
 					t.Fatalf("read recovery: deferred=%v source=%d security=%d validator=%d error=%v", deferred, provider.sourceCalls.Load(), provider.securityCalls.Load(), provider.validatorCalls.Load(), err)
 				}
 				if test.name == "healthy" && current.State == "Rework" {
@@ -947,6 +971,9 @@ func RunReviewRecovery(t *testing.T, factories Constructors) {
 						t.Fatal("reviewer continuation replaced source or accepted outdated audit evidence")
 					}
 					if test.hostHandoff {
+						if !issueReadConflict.Load() {
+							t.Fatal("handoff did not exercise the concurrent issue read")
+						}
 						if detail.Versions[0].ID != previousVersion.ID || version.HeadSHA == previousVersion.HeadSHA || version.Validation == nil || version.Validation.HeadSHA != version.HeadSHA || version.Validation.TreeSHA == "" || version.Source == nil || version.Source.HeadSHA != version.HeadSHA {
 							t.Fatal("handoff lost old source or failed to validate the new source")
 						}
