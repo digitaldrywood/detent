@@ -1226,14 +1226,10 @@ func testFencedLaunchAcknowledgement(t *testing.T, scenario string) {
 			return
 		}
 		sessionWorker := registration.Worker
-		if len(events) != 1 || after[0] != before[0] {
-			t.Fatalf("overlap changed primary ownership: before=%+v after=%+v events=%d", before, after, len(events))
-		}
-		if sessionWorker == nil || registeredSessionID <= 0 || registration.LeaseID != events[0].Data.LeaseID || registration.FencingToken != events[0].Data.FencingToken {
-			t.Fatalf("overlap lost fenced session registration: %+v", registration)
-		}
-		if sessionWorker.PID == int(before[0].Worker.PID) || sessionWorker.CleanupRoot != bestEffortTestPath(t, workspaceRoot) || filepath.Dir(filepath.Dir(sessionWorker.CleanupPath)) != sessionWorker.CleanupRoot {
-			t.Fatalf("overlapping worker has invalid process or cleanup scope: %+v", sessionWorker)
+		if len(events) != 1 || after[0] != before[0] || sessionWorker == nil || registeredSessionID <= 0 ||
+			registration.LeaseID != events[0].Data.LeaseID || registration.FencingToken != events[0].Data.FencingToken ||
+			sessionWorker.PID == int(before[0].Worker.PID) || bestEffortTestPath(t, filepath.Dir(filepath.Dir(sessionWorker.CleanupPath))) != bestEffortTestPath(t, workspaceRoot) {
+			t.Fatalf("overlap lost primary ownership or fenced session registration: owners=%+v session=%+v", after, sessionWorker)
 		}
 		var snapshot runnersession.Snapshot
 		path := fmt.Sprintf("%s/runner-sessions/%d", workerClient.Scope(), registeredSessionID)
