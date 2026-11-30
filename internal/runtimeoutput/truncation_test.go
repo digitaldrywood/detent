@@ -158,6 +158,11 @@ func TestDiagnostic(t *testing.T) {
 			{name: "separated failures", input: "--- FAIL: TestFirst (0.01s)\n" + strings.Repeat("ok example.org/passing\n", 4000) + "--- FAIL: TestSecond (0.02s)\n" + strings.Repeat("ok example.org/passing\n", 4000) + "FAIL\texample.org/second\t1s\n", want: []string{"--- FAIL: TestFirst (0.01s)\n", "--- FAIL: TestSecond (0.02s)\n", "FAIL\texample.org/second\t1s\n"}},
 			{name: "failure at EOF stays a complete line", input: strings.Repeat("ok example.org/passing\n", 4000) + "test timed out after 1m0s", want: []string{"test timed out after 1m0s\n"}},
 			{name: "failure overflow", input: strings.Repeat("--- FAIL: TestExample (0.01s)\n", limit), want: []string{"failure lines dropped]\n"}},
+			{name: "compiler and assertion diagnostics survive build failure summaries", input: strings.Repeat("FAIL\tgithub.com/example-org/example-project/internal/dependent [build failed]\n", limit) +
+				"./fixture.go:3:13: undefined: missingSymbol\n" +
+				"    admission_test.go:25: expected the previously recorded checkpoint\n" +
+				"--- FAIL: TestRecordedRecovery (0.01s)\n",
+				want: []string{"./fixture.go:3:13: undefined: missingSymbol\n", "admission_test.go:25: expected the previously recorded checkpoint\n", "--- FAIL: TestRecordedRecovery (0.01s)\n", "failure lines dropped]\n"}, chained: true},
 			{name: "oversized failure before short failure", input: "panic: " + strings.Repeat("界", limit) + "\n--- FAIL: TestShort (0.01s)\n", want: []string{"--- FAIL: TestShort (0.01s)\n", "[1 failure lines dropped]\n"}},
 			{name: "go test failures outrank earlier sourcemap warnings", input: strings.Repeat("node_modules/@tanstack/query-core/build/modern/index.js (1:0): Error when using sourcemap for reporting an error: Can't resolve original location of error.\n", limit/64) +
 				"Error: dashboard API is unreachable\n" + strings.Repeat("ok  \tgithub.com/example-org/example-project/internal/passing\t0.412s\n", 200) +

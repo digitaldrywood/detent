@@ -66,7 +66,7 @@ var diagnosticFailure = regexp.MustCompile(`(?m)^[\t ]*(?:` +
 	`(?:Type|Syntax|Reference|Range)Error:|npm (?:ERR!|error\b)|(?:pnpm )?ERR_PNPM_[A-Z_]+|ELIFECYCLE\b|` +
 	`[^\n]*(?:build|transform|compilation) failed\b|Failed to compile\b))`)
 
-var diagnosticSummary = regexp.MustCompile(`^[\t ]*(?:--- FAIL|FAIL\t|panic:|fatal error:|test timed out|[^\s:]+:[0-9]+:[0-9]+:)`)
+var sourceDiagnostic = regexp.MustCompile(`^[\t ]*[^\s:]+:[0-9]+(?::[0-9]+)?:`)
 
 var goTestFailure = regexp.MustCompile(`^[\t ]*(?:--- FAIL:|FAIL(?:[\t ]|$)|panic:|fatal error:|WARNING: DATA RACE|test timed out)`)
 
@@ -97,13 +97,15 @@ func Diagnostic(value string, maxBytes int) (string, bool) {
 			running = true
 			timeout = false
 		}
-		if diagnosticSummary.MatchString(line) || diagnosticFailure.MatchString(line) || running {
+		preferred := running || sourceDiagnostic.MatchString(line) ||
+			goTestFailure.MatchString(line) && !strings.HasSuffix(trimmed, " [build failed]")
+		if preferred || diagnosticFailure.MatchString(line) {
 			if !strings.HasSuffix(line, "\n") {
 				lines[i] += "\n"
 			}
 			failures = append(failures, i)
 			selected[i] = true
-			goFailure[i] = running || goTestFailure.MatchString(line)
+			goFailure[i] = preferred
 		}
 		if strings.Contains(line, "test timed out") {
 			timeout = true

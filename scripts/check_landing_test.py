@@ -544,6 +544,17 @@ class PostgresInventoryTest(unittest.TestCase):
         cases = (
             ("empty pass", [{"Action": "pass", "Package": "example.test/lib"}], 0, "PostgreSQL contract"),
             ("package failed", [{"Action": "fail", "Package": "example.test/lib"}], 1, "failed go test event"),
+            ("compiler output", [
+                {"Action": "build-output", "ImportPath": "example.test/lib", "Output": "# example.test/lib\n"},
+                {"Action": "pass", "Package": "example.test/lib"},
+            ], 0, "# example.test/lib"),
+            ("compiler error", [
+                {"Action": "build-output", "ImportPath": "example.test/lib", "Output": "./fixture.go:3:13: undefined: missingSymbol\n"},
+                {"Action": "build-fail", "ImportPath": "example.test/lib"},
+            ], 1, "./fixture.go:3:13: undefined: missingSymbol"),
+            ("build failed without a test event", [
+                {"Action": "build-fail", "ImportPath": "example.test/lib"},
+            ], 1, "failed go build event: example.test/lib"),
             ("missing PostgreSQL", [
                 {"Action": "output", "Package": "example.test/lib", "Test": "TestDB", "Output": "PostgreSQL fixtures require DETENT_TEST_POSTGRES=binary"},
                 {"Action": "skip", "Package": "example.test/lib", "Test": "TestDB"},
