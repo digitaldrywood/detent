@@ -135,9 +135,9 @@ func TestClaimStateDeadWorkerStopsLeaseRenewal(t *testing.T) {
 					leaseTTL: 90 * time.Minute,
 					now:      func() time.Time { return tc.now },
 				},
-				worker:          &workerCopy,
-				cancel:          cancel,
-				supervisorCause: func() error { return context.Cause(ctx) },
+				worker:     &workerCopy,
+				cancel:     cancel,
+				supervisor: ctx,
 				data: tracker.NativeRunData{
 					Runtime: &tracker.NativeRuntimeObservation{
 						Phase:       tc.phase,
