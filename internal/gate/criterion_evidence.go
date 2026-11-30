@@ -88,14 +88,14 @@ func normalizeCriterionKey(s string) string {
 }
 
 func sameCriterionEntry(a, b CriterionEvidence) bool {
-	return strings.ToLower(strings.TrimSpace(a.Kind)) == strings.ToLower(strings.TrimSpace(b.Kind)) &&
+	return strings.EqualFold(strings.TrimSpace(a.Kind), strings.TrimSpace(b.Kind)) &&
 		strings.TrimSpace(a.Reference) == strings.TrimSpace(b.Reference) &&
 		strings.TrimSpace(a.Behavior) == strings.TrimSpace(b.Behavior) &&
 		slices.Equal(a.ReceiptIDs, b.ReceiptIDs) &&
 		a.HeadSHA == b.HeadSHA &&
 		a.TreeSHA == b.TreeSHA &&
 		a.RestatesImplementation == b.RestatesImplementation &&
-		strings.ToLower(strings.TrimSpace(a.UnverifiedClass)) == strings.ToLower(strings.TrimSpace(b.UnverifiedClass))
+		strings.EqualFold(strings.TrimSpace(a.UnverifiedClass), strings.TrimSpace(b.UnverifiedClass))
 }
 
 func uniqueCriterionMatch(matches []CriterionEvidence) (CriterionEvidence, bool) {

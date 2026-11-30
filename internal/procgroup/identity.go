@@ -150,7 +150,7 @@ func StartOwned(ctx context.Context, cmd *exec.Cmd) (func() error, error) {
 	}
 	return func() error {
 		runErr, cleanupErr := WaitOwned(ctx, cmd, identity)
-		if runErr == exec.ErrWaitDelay && ctx.Err() == nil {
+		if errors.Is(runErr, exec.ErrWaitDelay) && ctx.Err() == nil {
 			runErr = nil
 		}
 		return errors.Join(runErr, cleanupErr)

@@ -452,7 +452,11 @@ func startAcknowledged(cmd *exec.Cmd, acknowledge func(Identity) error) error {
 	if err != nil {
 		return fmt.Errorf("open worker acknowledgement pipe: %w", err)
 	}
-	defer release.Close()
+	defer func() {
+		if closeErr := release.Close(); closeErr != nil && !errors.Is(closeErr, os.ErrClosed) {
+			_ = closeErr
+		}
+	}()
 	cmd.ExtraFiles = append(cmd.ExtraFiles, input)
 	script := fmt.Sprintf(`IFS= read -r permission <&%d && [ "$permission" = go ] || exit 1; exec %d<&-; exec "$@"`, fd, fd)
 	args := []string{"sh", "-c", script, "sh", cmd.Path}
@@ -475,17 +479,17 @@ func startAcknowledged(cmd *exec.Cmd, acknowledge func(Identity) error) error {
 	if err != nil {
 		launchErr := fmt.Errorf("acknowledge worker launch: %w", err)
 		closeErr := release.Close()
-		_ = Wait(cmd)
+		waitErr := Wait(cmd)
 		if closeErr != nil {
-			return launchRollbackError{launch: launchErr, cleanup: closeErr}
+			return launchRollbackError{launch: launchErr, cleanup: errors.Join(closeErr, waitErr)}
 		}
 		return launchErr
 	}
 	if _, err := release.WriteString("go\n"); err != nil {
 		cleanupErr := errors.Join(release.Close(), TerminateTree(cmd, group))
-		_ = Wait(cmd)
+		waitErr := Wait(cmd)
 		if cleanupErr != nil {
-			return launchRollbackError{launch: err, cleanup: cleanupErr}
+			return launchRollbackError{launch: err, cleanup: errors.Join(cleanupErr, waitErr)}
 		}
 		return err
 	}
