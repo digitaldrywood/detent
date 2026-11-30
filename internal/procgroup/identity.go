@@ -32,6 +32,7 @@ type Observation struct {
 	Alive        bool
 	Stale        bool
 	ProcessCount int
+	ChildCount   int
 	RSSBytes     int64
 }
 

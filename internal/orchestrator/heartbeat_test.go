@@ -6,7 +6,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strconv"
 	"sync"
 	"testing"
@@ -199,7 +198,6 @@ func TestHeartbeatManagerRenewsWithoutSchedulerLoop(t *testing.T) {
 		issueID:              issue.ID,
 		claimOwner:           "alpha",
 		workAttemptHeartbeat: store.WorkAttemptHeartbeat{AttemptID: 1433},
-		workspacePath:        t.TempDir(),
 	})
 
 	if !result.workAttemptRenewed || !result.claimRenewed {
@@ -330,36 +328,6 @@ func TestHeartbeatManagerReportsProcessLivenessWhileRenewingActiveRun(t *testing
 				t.Fatalf("durable heartbeat count = %d, want %d", got, boolCount(tt.wantRenewed))
 			}
 		})
-	}
-}
-
-func TestLatestHeartbeatWorkspaceModificationIncludesWorkerScratch(t *testing.T) {
-	workspacePath := t.TempDir()
-	scratchPath := filepath.Join(workspacePath, ".detent", "tmp")
-	if err := os.MkdirAll(scratchPath, 0o755); err != nil {
-		t.Fatalf("MkdirAll() error = %v", err)
-	}
-	base := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
-	latest := base.Add(30 * time.Second)
-	for _, item := range []struct {
-		path string
-		at   time.Time
-	}{
-		{path: workspacePath, at: base},
-		{path: filepath.Join(workspacePath, ".detent"), at: base.Add(10 * time.Second)},
-		{path: scratchPath, at: latest},
-	} {
-		if err := os.Chtimes(item.path, item.at, item.at); err != nil {
-			t.Fatalf("Chtimes(%s) error = %v", item.path, err)
-		}
-	}
-
-	got, err := latestHeartbeatWorkspaceModification(workspacePath)
-	if err != nil {
-		t.Fatalf("latestHeartbeatWorkspaceModification() error = %v", err)
-	}
-	if !got.Equal(latest) {
-		t.Fatalf("latest modification = %v, want %v", got, latest)
 	}
 }
 

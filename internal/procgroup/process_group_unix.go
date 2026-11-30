@@ -294,6 +294,7 @@ func checkTerminationIdentity(identity Identity, inspect func(int) (Identity, er
 }
 
 type observedProcess struct {
+	pid      int
 	rssBytes int64
 	zombie   bool
 }
@@ -311,7 +312,7 @@ func psCommand(args ...string) (*exec.Cmd, error) {
 }
 
 func observeProcesses(identities []Identity) ([]Observation, error) {
-	cmd, err := psCommand("-axo", "pid=,pgid=,rss=,stat=")
+	cmd, err := psCommand("-axo", "pid=,ppid=,pgid=,rss=,stat=")
 	if err != nil {
 		return nil, err
 	}
@@ -322,23 +323,29 @@ func observeProcesses(identities []Identity) ([]Observation, error) {
 
 	leaders := make(map[int]struct{})
 	byGroup := make(map[int][]observedProcess)
+	byParent := make(map[int][]int)
 	for line := range strings.Lines(string(output)) {
 		fields := strings.Fields(line)
-		if len(fields) != 4 {
+		if len(fields) != 5 {
 			continue
 		}
 		pid, pidErr := strconv.Atoi(fields[0])
-		groupID, groupErr := strconv.Atoi(fields[1])
-		rssKB, rssErr := strconv.ParseInt(fields[2], 10, 64)
-		if pidErr != nil || groupErr != nil || rssErr != nil {
+		ppid, ppidErr := strconv.Atoi(fields[1])
+		groupID, groupErr := strconv.Atoi(fields[2])
+		rssKB, rssErr := strconv.ParseInt(fields[3], 10, 64)
+		if pidErr != nil || ppidErr != nil || groupErr != nil || rssErr != nil {
 			continue
 		}
 		process := observedProcess{
+			pid:      pid,
 			rssBytes: max(rssKB, 0) * 1024,
-			zombie:   strings.HasPrefix(fields[3], "Z"),
+			zombie:   strings.HasPrefix(fields[4], "Z"),
 		}
 		leaders[pid] = struct{}{}
 		byGroup[groupID] = append(byGroup[groupID], process)
+		if !process.zombie && ppid > 0 && pid != ppid {
+			byParent[ppid] = append(byParent[ppid], pid)
+		}
 	}
 
 	observations := make([]Observation, 0, len(identities))
@@ -363,13 +370,21 @@ func observeProcesses(identities []Identity) ([]Observation, error) {
 		if groupID <= 0 {
 			groupID = identity.PID
 		}
+		children := make(map[int]struct{})
+		for _, childPID := range byParent[identity.PID] {
+			children[childPID] = struct{}{}
+		}
 		for _, process := range byGroup[groupID] {
 			if process.zombie {
 				continue
 			}
 			observation.ProcessCount++
 			observation.RSSBytes += process.rssBytes
+			if process.pid != identity.PID {
+				children[process.pid] = struct{}{}
+			}
 		}
+		observation.ChildCount = len(children)
 		observation.Alive = observation.ProcessCount > 0
 		observations = append(observations, observation)
 	}
