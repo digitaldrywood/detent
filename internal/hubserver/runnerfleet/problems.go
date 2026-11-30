@@ -54,6 +54,7 @@ func mergeHeartbeatProblems(previous, current, signIn []runnerauth.Problem, prot
 	current = slices.DeleteFunc(slices.Clone(current), func(p runnerauth.Problem) bool {
 		return p.Code == "settings_rejected" || p.Code == "version_unsupported" || p.Code == "policy_mismatch" || p.IsProviderSignInFailure()
 	})
+	current = current[:min(len(current), runnerauth.MaxReportedProblems-len(signIn))]
 	current = append(current, signIn...)
 	current = append(current, hubProblems(protocol, rejected)...)
 	return runnerauth.MergeProblems(previous, current, now)

@@ -355,7 +355,7 @@ func (d HeartbeatDeps) HeartbeatNativeMachineTenant(c echo.Context, request Nati
 		if err != nil {
 			return err
 		}
-		signInProblems := providerSignInProblems(problems, projectID, request.LocalChecks, runnerauth.MaxReportedProblems-len(request.Problems))
+		signInProblems := providerSignInProblems(problems, projectID, request.LocalChecks, runnerauth.MaxReportedProblems)
 		mergedProblems := mergeHeartbeatProblems(problems, request.Problems, signInProblems, request.ProtocolMajor, request.SettingsRejected, receivedAt)
 		if !slices.Equal(problems, mergedProblems) {
 			if err := w.ReplaceRunnerProblems(ctx, identity.RunnerID, mergedProblems); err != nil {

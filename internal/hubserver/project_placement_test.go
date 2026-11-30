@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,6 +27,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/policy"
+	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -821,6 +823,61 @@ func TestPlacementIgnoresExhaustedSubscriptionQuota(t *testing.T) {
 			}
 			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", r.redemption.Credential, providerClaim(r, issue, "budget")), status)
 		})
+	}
+}
+
+func TestPlacementUsesBackendSignInWhenHealthProblemsFill(t *testing.T) {
+	f := placementNativeFixture(t, Config{})
+	now := f.service.config.Clock()
+	scope := setPlacementFixture(t, f, policy.Placement{Mode: "blended"}, 3)
+	r := placementFixtureRunner(t, f, "local-runner", "local", false, 2, "test-model")
+	report := capacityReport(now)
+	report.Backend = "design"
+	publishCapacity(t, f, r, capacityReport(now), report)
+	checks := runnerauth.LocalChecks{
+		Checkout: "passed", Doctor: "passed", Provider: "failed", ObservedAt: now, ProviderAt: now,
+		BackendSignIn: []runnerauth.BackendSignIn{{ID: "codex", Kind: "codex", Status: runnerauth.BackendSignInFailed},
+			{ID: "design", Kind: "claude_code", Status: runnerauth.BackendSignedIn}},
+	}
+	placementFixtureWrite(t, f, func(w tenantstore.Writer) error {
+		return w.ReplaceRunnerLocalChecks(t.Context(), r.binding.RunnerID, f.project.ID, checks)
+	})
+	runners, err := placementFixtureRunners(t, f, scope)
+	if err != nil || len(runners) != 1 {
+		t.Fatalf("read placement runners: count = %d, error = %v", len(runners), err)
+	}
+	capacity := newPlacementCapacity()
+	for _, test := range []struct {
+		backend string
+		want    int
+	}{{"codex", 0}, {"design", 1}} {
+		requirement := providercapacity.Requirement{Backend: test.backend, Role: "code", Model: "test-model"}
+		if got := capacity.available(runners[0], scope.Project, policy.Requirements{}, requirement, now, false); got != test.want {
+			t.Errorf("placement capacity for %s = %d, want %d", test.backend, got, test.want)
+		}
+	}
+	reported := make([]runnerauth.Problem, runnerauth.MaxReportedProblems)
+	for i := range reported {
+		reported[i] = runnerauth.NewProblem("settings_invalid")
+		reported[i].Subject = fmt.Sprintf("example-%d", i)
+		reported[i].Check = "commit_signing"
+	}
+	heartbeat := f.base + "/machines/" + string(r.binding.MachineID) + "/heartbeat"
+	for _, observation := range []*runnerauth.LocalChecks{&checks, nil} {
+		response := performHubAPIRequest(t, f.service, http.MethodPost, heartbeat, r.redemption.Credential, map[string]any{
+			"display_name": "Example runner", "capacity": 2, "version": "test", "backend_isolation": r.redemption.BackendIsolation,
+			"local_checks": observation, "problems": reported,
+		})
+		requireNativeStatus(t, response, http.StatusOK)
+		runners, err = placementFixtureRunners(t, f, scope)
+		if err != nil || len(runners) != 1 {
+			t.Fatalf("read updated placement runners: count = %d, error = %v", len(runners), err)
+		}
+		if !slices.ContainsFunc(runners[0].Problems, func(p runnerauth.Problem) bool {
+			return p.IsProviderSignInFailure() && p.Subject == "codex" && p.ProjectID == string(scope.Project)
+		}) {
+			t.Error("health lost the known sign-in failure when the runner problem list filled")
+		}
 	}
 }
 

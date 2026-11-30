@@ -89,8 +89,14 @@ func collectRunnerLocalChecks(ctx context.Context, cfg globalconfig.Config, name
 	checks.DoctorAt = time.Now().UTC()
 	checks.Provider = "running"
 	publish()
+	collectRunnerProviderChecks(ctx, workflow.Config, auth, &checks)
+	return checks
+}
+
+func collectRunnerProviderChecks(ctx context.Context, cfg workflowconfig.Config, auth func(context.Context, workflowconfig.AgentBackend) bool, checks *runnerauth.LocalChecks) {
 	checks.Provider = "passed"
-	for _, backend := range workflow.Config.AgentBackendConfigs() {
+	checks.ProviderKinds, checks.BackendSignIn = nil, nil
+	for _, backend := range cfg.AgentBackendConfigs() {
 		if backend.Disabled {
 			continue
 		}
@@ -124,7 +130,6 @@ func collectRunnerLocalChecks(ctx context.Context, cfg globalconfig.Config, name
 		checks.Provider = "pending"
 	}
 	checks.ProviderAt = time.Now().UTC()
-	return checks
 }
 
 func probeRunnerProviderAuth(ctx context.Context, backend workflowconfig.AgentBackend) bool {
@@ -207,14 +212,20 @@ func reportRunnerSetup(ctx context.Context, cfg globalconfig.Config, version str
 // collectRunnerSetupReports preserves real startup observations without sending
 // a second startup heartbeat or repeating local probes at each heartbeat tick.
 func collectRunnerSetupReports(ctx context.Context, cfg globalconfig.Config, client *hubclient.Client, report ...func(string, runnerauth.LocalChecks, error)) (map[string]runnerauth.LocalChecks, error) {
-	if cfg.Client.IdentityFile == "" || cfg.Path == "" {
-		return map[string]runnerauth.LocalChecks{}, nil
+	reports := make(map[string]runnerauth.LocalChecks)
+	if cfg.Client.IdentityFile == "" {
+		for name := range cfg.Client.NativeProjects {
+			reports[name] = runnerProjectLocalChecks(ctx, cfg, name)
+		}
+		return reports, nil
+	}
+	if cfg.Path == "" {
+		return reports, nil
 	}
 	file, err := runnerauth.Load(cfg.Client.IdentityFile)
 	if err != nil {
 		return nil, err
 	}
-	reports := make(map[string]runnerauth.LocalChecks)
 	for name, id := range cfg.Client.NativeProjects {
 		native, err := client.Native(file.Identity.OrganizationID, tracker.ProjectID(id))
 		if err != nil {

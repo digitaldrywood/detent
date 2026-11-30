@@ -79,16 +79,16 @@ func (s *Scheduler) Heartbeat(ctx context.Context) error {
 	if s.controlPaused.Load() {
 		return nil
 	}
-	if s.client.Enrollment() == nil {
-		return nil
-	}
 	var result error
 	if s.refreshProjects != nil {
 		result = s.refreshProjects(ctx, s)
 	}
-	s.mu.Lock()
-	projectOwner := s.projectConfiguration
-	s.mu.Unlock()
+	var projectOwner func(context.Context, string, *runnerauth.ProjectConfigurationRequest) runnerauth.ProjectConfiguration
+	if s.client.Enrolled() {
+		s.mu.Lock()
+		projectOwner = s.projectConfiguration
+		s.mu.Unlock()
+	}
 	for _, source := range s.nativeProjectSnapshot() {
 		if err := s.heartbeatNativeMachine(ctx, source, projectOwner); err != nil {
 			result = errors.Join(result, err)
@@ -225,7 +225,7 @@ func (s *Scheduler) heartbeatNativeMachine(ctx context.Context, source *NativeCo
 		s.mu.Lock()
 		checks, ok := s.localChecks[name]
 		s.mu.Unlock()
-		if ok && s.client.Enrolled() {
+		if ok {
 			localChecks = &checks
 		}
 		if s.checkoutRepository != nil {
@@ -280,7 +280,15 @@ func (s *Scheduler) heartbeatNativeMachine(ctx context.Context, source *NativeCo
 			}
 		}
 	}
-	if err := s.sendNativeMachineHeartbeat(ctx, source, machine, s.client.Enrollment() == nil || last.IsZero()); err != nil {
+	register := s.client.Enrollment() == nil || last.IsZero()
+	if !s.client.Enrolled() && localChecks != nil {
+		supported, err := source.NativeClient().HubFeature(ctx, tracker.NativeLocalChecksCapability)
+		if err != nil {
+			return err
+		}
+		register = !supported
+	}
+	if err := s.sendNativeMachineHeartbeat(ctx, source, machine, register); err != nil {
 		return err
 	}
 

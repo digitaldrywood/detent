@@ -96,6 +96,21 @@ func readPlacementRunners(ctx context.Context, r tenantstore.Reader, scope hubsc
 		if err != nil {
 			return nil, err
 		}
+		var checks map[string]runnerauth.LocalChecks
+		if scope.Project != "" && len(page) > 0 {
+			owner, ok := r.(runnerstore.PlacementCheckReader)
+			if !ok {
+				return nil, hubapi.NativeWorkItemStorageUnavailable()
+			}
+			runners := make([]string, len(page))
+			for i, row := range page {
+				runners[i] = row.Record.Identity.RunnerID
+			}
+			checks, err = owner.PlacementBackendSignIn(ctx, scope.Project, runners)
+			if err != nil {
+				return nil, err
+			}
+		}
 		for _, record := range page {
 			if scope.Project != "" {
 				allowed, err := spriteAllocationRunnerAllowedRecord(ctx, r, scope, record)
@@ -107,7 +122,7 @@ func readPlacementRunners(ctx context.Context, r tenantstore.Reader, scope hubsc
 				}
 			}
 			runner := runnerFromRoutingRecord(record, now, urgent)
-			current := hubrecords.PlacementRunner{Runner: runner, Enrollment: record.Record.Identity.EnrollmentID, Sprite: record.Record.Machine.SpriteName == runner.Hostname && validSpritesSlug(record.Record.Machine.SpriteName)}
+			current := hubrecords.PlacementRunner{Runner: runner, LocalChecks: checks[runner.RunnerID], Enrollment: record.Record.Identity.EnrollmentID, Sprite: record.Record.Machine.SpriteName == runner.Hostname && validSpritesSlug(record.Record.Machine.SpriteName)}
 			current.Paused = current.Sprite && now.Sub(runner.LastHeartbeatAt) >= spriteRunnerIdle
 			woke := record.Record.Machine.SpriteWokenAt
 			current.Pending = current.Paused && woke != nil && !now.Before(*woke) && now.Sub(*woke) < time.Minute
@@ -260,7 +275,7 @@ func (c *placementCapacity) available(r hubrecords.PlacementRunner, project trac
 	var selected providercapacity.Report
 	providerFree := 0
 	for _, view := range r.ProviderCapacity {
-		if provider.Model != "" && !view.Supports(provider) || placementBackendSignedOut(r, project, view.Backend) {
+		if provider.Model != "" && !view.Supports(provider) || r.LocalChecks.BackendSignedOut(view.Backend) {
 			continue
 		}
 		remaining := free
@@ -283,12 +298,6 @@ func (c *placementCapacity) available(r hubrecords.PlacementRunner, project trac
 		c.accounts = append(c.accounts, scopedProviderAccount{runnerID: r.RunnerID, Report: selected})
 	}
 	return free
-}
-
-func placementBackendSignedOut(r hubrecords.PlacementRunner, project tracker.ProjectID, backend string) bool {
-	return slices.ContainsFunc(r.Problems, func(p runnerauth.Problem) bool {
-		return p.IsProviderSignInFailure() && p.ProjectID == string(project) && p.Subject == backend
-	})
 }
 
 func (s *Service) readPlacementSnapshot(ctx context.Context, scope hubscope.NativeScope, now time.Time, overrides []tracker.NativeCapacityCandidate) (hubrecords.PlacementSnapshot, error) {
@@ -380,7 +389,7 @@ func (s *Service) readPlacementSnapshotWithCapacity(ctx context.Context, scope h
 				continue
 			}
 			if slices.ContainsFunc(r.ProviderCapacity, func(view providercapacity.View) bool {
-				return view.Supports(requirement) && !placementBackendSignedOut(r, scope.Project, view.Backend)
+				return view.Supports(requirement) && !r.LocalChecks.BackendSignedOut(view.Backend)
 			}) {
 				compatible = true
 			}
@@ -487,7 +496,7 @@ func (s *Service) readPlacementSnapshotWithCapacity(ctx context.Context, scope h
 			continue
 		}
 		for _, view := range r.ProviderCapacity {
-			if placementBackendSignedOut(r, scope.Project, view.Backend) {
+			if r.LocalChecks.BackendSignedOut(view.Backend) {
 				continue
 			}
 			supported := len(result.Items) == 0

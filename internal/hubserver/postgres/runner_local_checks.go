@@ -88,6 +88,32 @@ func (s *session) ReplaceRunnerLocalChecks(ctx context.Context, runnerID string,
 	return nil
 }
 
+func (s *session) PlacementBackendSignIn(ctx context.Context, project tracker.ProjectID, runners []string) (map[string]runnerauth.LocalChecks, error) {
+	if project == "" || len(runners) == 0 || len(runners) > corestore.MaxPageSize {
+		return nil, corestore.ErrInvalidPage
+	}
+	rows, err := s.db.Query(ctx, `SELECT runner_id,backend_ids,backend_kinds,backend_sign_in_statuses FROM runner_local_checks
+		WHERE organization_id=$1 AND project_id=$2 AND runner_id=ANY($3)`, s.organization, project, runners)
+	if err != nil {
+		return nil, mapError(ctx, err)
+	}
+	defer rows.Close()
+	result := make(map[string]runnerauth.LocalChecks, len(runners))
+	for rows.Next() {
+		var runner string
+		var columns backendSignInColumns
+		if err := rows.Scan(&runner, &columns.ids, &columns.kinds, &columns.statuses); err != nil {
+			return nil, mapError(ctx, err)
+		}
+		var checks runnerauth.LocalChecks
+		if err := columns.decode(&checks); err != nil {
+			return nil, err
+		}
+		result[runner] = checks
+	}
+	return result, mapError(ctx, rows.Err())
+}
+
 func localCheckTime(value pgtype.Timestamptz) time.Time {
 	if value.Valid {
 		return value.Time

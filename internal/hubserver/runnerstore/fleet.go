@@ -99,6 +99,10 @@ type OnboardingReader interface {
 	RunnerRepositoryLists(context.Context, int) (map[string]runnerauth.RepositoryList, error)
 }
 
+type PlacementCheckReader interface {
+	PlacementBackendSignIn(context.Context, tracker.ProjectID, []string) (map[string]runnerauth.LocalChecks, error)
+}
+
 type SourceRecoveryDestinationReader interface {
 	SourceRecoveryDestination(context.Context, tracker.ProjectID, string, time.Time) (SourceRecoveryCandidate, error)
 }

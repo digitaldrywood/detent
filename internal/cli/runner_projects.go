@@ -275,7 +275,12 @@ func (p *runnerProjects) refresh(ctx context.Context, scheduler *hubclient.Sched
 	}
 	p.lastRefresh = time.Now()
 	if p.cfg.Client.IdentityFile == "" {
-		return nil
+		p.syncRuntimeLocked()
+		cfg := p.cfg
+		previous := maps.Clone(p.checks)
+		p.mu.Unlock()
+		locked = false
+		return p.refreshTokenProjectChecks(ctx, scheduler, cfg, previous)
 	}
 	for _, id := range p.cfg.Client.NativeProjects {
 		native, err := p.client.Native(tracker.OrganizationID(p.cfg.Client.OrganizationID), tracker.ProjectID(id))
@@ -436,6 +441,30 @@ func (p *runnerProjects) refresh(ctx context.Context, scheduler *hubclient.Sched
 	if changed && p.apply != nil {
 		return p.apply(ctx, current)
 	}
+	return nil
+}
+
+func (p *runnerProjects) refreshTokenProjectChecks(ctx context.Context, scheduler *hubclient.Scheduler, cfg globalconfig.Config, previous map[string]runnerauth.LocalChecks) error {
+	reports := make(map[string]runnerauth.LocalChecks, len(cfg.Client.NativeProjects))
+	projects := make(map[string]tracker.ProjectID, len(cfg.Client.NativeProjects))
+	for name, id := range cfg.Client.NativeProjects {
+		projects[name] = tracker.ProjectID(id)
+		checks, observed := previous[name]
+		if !observed || checks.Configuration != "passed" {
+			setup := checks.Setup
+			checks = runnerProjectLocalChecks(ctx, cfg, name)
+			checks.Setup = setup
+		} else if _, workflow, _, err := resolveRunnerProjectPolicy(ctx, cfg, name); err == nil {
+			collectRunnerProviderChecks(ctx, workflow.Config, probeRunnerProviderAuth, &checks)
+		}
+		reports[name] = checks
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := scheduler.SetNativeProjects(tracker.OrganizationID(cfg.Client.OrganizationID), projects, reports); err != nil {
+		return err
+	}
+	p.checks = reports
 	return nil
 }
 
