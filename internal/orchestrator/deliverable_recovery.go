@@ -371,10 +371,9 @@ func (o *Orchestrator) blockHumanOwnedWorkerFailure(
 			o.logger.Warn(eventName+" comment failed", "issue_id", issue.ID, "identifier", issue.Identifier, "error", err)
 		}
 	}
-	if err := o.abandonClaim(ctx, issue.ID); err != nil && o.logger != nil {
+	if err := o.releaseClaimWithRetry(ctx, state, issue, issue.ID, "orchestrator_release"); err != nil && o.logger != nil {
 		o.logger.Warn(eventName+" claim release failed", "issue_id", issue.ID, "identifier", issue.Identifier, "error", err)
 	}
-	delete(state.Claimed, issue.ID)
 	delete(state.Retry, issue.ID)
 	delete(state.BudgetRefusals, issue.ID)
 	delete(state.PriorAttempts, issue.ID)

@@ -325,7 +325,7 @@ func (o *Orchestrator) releaseDeferredSchedulingClaims(ctx context.Context, stat
 		if _, running := state.Running[issue.ID]; running {
 			continue
 		}
-		if err := o.scheduling.ReleaseClaim(ctx, issue.ID, "dispatch_deferred"); err != nil && o.logger != nil {
+		if err := o.releaseClaimWithRetry(ctx, state, issue, issue.ID, "dispatch_deferred"); err != nil && o.logger != nil {
 			o.logger.Warn("release deferred Hub claim failed", "issue_id", issue.ID, "error", err)
 		}
 	}
@@ -843,7 +843,7 @@ func (o *Orchestrator) dispatchIssueWithGlobalGrant(
 			"worker_host", strings.TrimSpace(workerHost),
 			"reason", dispatchIssueFailureWorkAttemptStart,
 		)
-		if abandonErr := o.abandonClaim(ctx, issue.ID); abandonErr != nil && o.logger != nil {
+		if abandonErr := o.releaseClaimWithRetry(ctx, state, issue, issue.ID, "orchestrator_release"); abandonErr != nil && o.logger != nil {
 			o.logger.Warn("abandon claim after work attempt start failed", "issue_id", issue.ID, "error", abandonErr)
 		}
 		o.logMergeWorkerFailure(issue, "work_attempt_start_failed", nil)
@@ -876,7 +876,7 @@ func (o *Orchestrator) dispatchIssueWithGlobalGrant(
 				"worker_host", strings.TrimSpace(workerHost),
 				"reason", dispatchIssueFailureStartStateTransition,
 			)
-			if abandonErr := o.abandonClaim(ctx, issue.ID); abandonErr != nil && o.logger != nil {
+			if abandonErr := o.releaseClaimWithRetry(ctx, state, issue, issue.ID, "orchestrator_release"); abandonErr != nil && o.logger != nil {
 				o.logger.Warn("abandon claim after start state transition failed", "issue_id", issue.ID, "error", abandonErr)
 			}
 			if o.logger != nil {

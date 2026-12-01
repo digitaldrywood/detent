@@ -310,7 +310,7 @@ func (o *Orchestrator) completeOperatorStopCompletion(ctx context.Context, state
 	transitionErr := o.finishOperatorStopTransition(ctx, state, running.Issue, &result)
 	releaseErr := runpkg.ErrExecutionAuthorityUnavailable
 	if o.scheduling != nil {
-		releaseErr = o.scheduling.ReleaseClaim(ctx, event.IssueID, runpkg.FinalStateOperatorStopped)
+		releaseErr = o.releaseClaimWithRetry(ctx, state, running.Issue, event.IssueID, runpkg.FinalStateOperatorStopped)
 	}
 	if releaseErr != nil && o.logger != nil {
 		o.logger.Warn("operator stop claim release failed", "issue_id", event.IssueID, "error", releaseErr)

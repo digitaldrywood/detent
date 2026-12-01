@@ -342,8 +342,10 @@ func (s *Scheduler) RenewClaimHeartbeat(ctx context.Context, issueID string, now
 	return orchestrator.Claimed{}, s.nativeClaimError(ctx, issueID, claim.lease.FencingToken, err)
 }
 
+const defaultReleaseClaimTimeout = 30 * time.Second
+
 func (s *Scheduler) ReleaseClaim(ctx context.Context, issueID string, reason string) error {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultReleaseClaimTimeout)
 	defer cancel()
 	issueID = strings.TrimSpace(issueID)
 	s.mu.Lock()

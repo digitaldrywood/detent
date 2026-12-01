@@ -220,10 +220,9 @@ func (o *Orchestrator) transitionActiveArtifactGateWaitIssuesToReview(
 			}
 			continue
 		}
-		if err := o.abandonClaim(ctx, issueID); err != nil && o.logger != nil {
+		if err := o.releaseClaimWithRetry(ctx, state, issue, issueID, "orchestrator_release"); err != nil && o.logger != nil {
 			o.logger.Warn("abandon artifact gate wait claim failed", "issue_id", issueID, "error", err)
 		}
-		delete(state.Claimed, issueID)
 		delete(state.Retry, issueID)
 		delete(state.BudgetRefusals, issueID)
 		delete(state.PriorAttempts, issueID)
@@ -321,11 +320,10 @@ func (o *Orchestrator) discardUnavailableCompletedClaim(ctx context.Context, sta
 	}
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
-	if releaseErr := o.abandonClaim(cleanupCtx, issueID); releaseErr != nil && o.logger != nil {
+	if releaseErr := o.releaseClaimWithRetry(cleanupCtx, state, state.Claimed[issueID].Issue, issueID, "orchestrator_release"); releaseErr != nil && o.logger != nil {
 		o.logger.Warn("abandon obsolete review claim failed", "issue_id", issueID, "error", releaseErr)
 	}
 	delete(state.Completed, issueID)
-	delete(state.Claimed, issueID)
 	delete(state.Retry, issueID)
 	delete(state.BudgetRefusals, issueID)
 	delete(state.PriorAttempts, issueID)
@@ -339,7 +337,7 @@ func (o *Orchestrator) finishCompletedActiveReviewTransition(
 	targetState string,
 ) {
 	issueID := strings.TrimSpace(issue.ID)
-	if err := o.abandonClaim(ctx, issueID); err != nil && o.logger != nil {
+	if err := o.releaseClaimWithRetry(ctx, state, issue, issueID, "orchestrator_release"); err != nil && o.logger != nil {
 		o.logger.Warn("abandon completed review claim failed", "issue_id", issueID, "error", err)
 	}
 	o.recordCompletedActiveReviewTransition(state, issue, completed, targetState)

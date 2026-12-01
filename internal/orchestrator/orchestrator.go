@@ -1589,9 +1589,13 @@ func (o *Orchestrator) forceQuit(ctx context.Context, state *State, now time.Tim
 }
 
 func (o *Orchestrator) abandonClaim(ctx context.Context, issueID string) error {
+	return o.abandonClaimWithReason(ctx, issueID, "orchestrator_release")
+}
+
+func (o *Orchestrator) abandonClaimWithReason(ctx context.Context, issueID string, reason string) error {
 	if o.scheduling != nil {
-		err := o.scheduling.ReleaseClaim(ctx, issueID, "orchestrator_release")
-		if err == nil || errors.Is(err, runpkg.ErrExecutionAuthorityUnavailable) || errors.Is(err, ErrSchedulingClaimLost) {
+		err := o.scheduling.ReleaseClaim(ctx, issueID, firstNonBlank(reason, "orchestrator_release"))
+		if claimReleaseSettled(err) {
 			o.heartbeats.remove(issueID)
 		}
 		return err
@@ -1612,12 +1616,99 @@ func (o *Orchestrator) abandonClaim(ctx context.Context, issueID string) error {
 	return nil
 }
 
+func claimReleaseSettled(err error) bool {
+	if err == nil || errors.Is(err, runpkg.ErrExecutionAuthorityUnavailable) || errors.Is(err, ErrSchedulingClaimLost) {
+		return true
+	}
+	var rejection interface{ CompletionRejected() }
+	return errors.As(err, &rejection)
+}
+
+func (o *Orchestrator) retainPendingClaimRelease(state *State, issue connector.Issue, issueID string, reason string) {
+	o.heartbeats.remove(issueID)
+	if state == nil || strings.TrimSpace(issueID) == "" {
+		return
+	}
+	if state.pendingClaimReleases == nil {
+		state.pendingClaimReleases = map[string]pendingClaimRelease{}
+	}
+	existing := state.pendingClaimReleases[issueID]
+	if strings.TrimSpace(issue.ID) == "" {
+		issue = existing.Issue
+	}
+	state.pendingClaimReleases[issueID] = pendingClaimRelease{
+		Issue:  cloneIssue(issue),
+		Reason: firstNonBlank(reason, existing.Reason, "orchestrator_release"),
+	}
+}
+
+func (o *Orchestrator) releaseClaimWithRetry(ctx context.Context, state *State, issue connector.Issue, issueID string, reason string) error {
+	if state != nil {
+		delete(state.Claimed, issueID)
+	}
+	err := o.abandonClaimWithReason(ctx, issueID, reason)
+	if claimReleaseSettled(err) {
+		if state != nil {
+			delete(state.pendingClaimReleases, issueID)
+		}
+		return err
+	}
+	o.retainPendingClaimRelease(state, issue, issueID, reason)
+	return err
+}
+
+func (o *Orchestrator) retryPendingClaimReleases(ctx context.Context, state *State, now time.Time) {
+	if state == nil || len(state.pendingClaimReleases) == 0 {
+		return
+	}
+	for _, issueID := range sortedKeys(state.pendingClaimReleases) {
+		if ctx.Err() != nil {
+			return
+		}
+		pending, ok := state.pendingClaimReleases[issueID]
+		if !ok {
+			continue
+		}
+		if _, claimed := state.Claimed[issueID]; claimed {
+			continue
+		}
+		if _, running := state.Running[issueID]; running {
+			continue
+		}
+		if _, deferred := state.deferredCompletions[issueID]; deferred {
+			continue
+		}
+		err := o.abandonClaimWithReason(ctx, issueID, pending.Reason)
+		if claimReleaseSettled(err) {
+			delete(state.pendingClaimReleases, issueID)
+			if o.logger != nil {
+				o.logger.Info("pending claim release settled", "issue_id", issueID, "identifier", pending.Issue.Identifier)
+			}
+			continue
+		}
+		if o.logger != nil {
+			o.logger.Warn("pending claim release retry failed", "issue_id", issueID, "identifier", pending.Issue.Identifier, "error", err)
+		}
+		recordStateEvent(state, telemetry.ActivityEvent{
+			At:      now,
+			Event:   "claim_release_retry_failed",
+			Message: "pending claim lease release retry failed for " + issueLabel(pending.Issue) + ": " + err.Error(),
+		})
+		if errors.Is(err, context.DeadlineExceeded) {
+			return
+		}
+	}
+}
+
 func (o *Orchestrator) releaseShutdownClaims(ctx context.Context, state *State) {
 	claims := make(map[string]struct{}, state.UnsettledWork())
 	for issueID := range state.Claimed {
 		claims[issueID] = struct{}{}
 	}
 	for issueID := range state.deferredCompletions {
+		claims[issueID] = struct{}{}
+	}
+	for issueID := range state.pendingClaimReleases {
 		claims[issueID] = struct{}{}
 	}
 	for issueID := range state.Running {
@@ -1638,17 +1729,20 @@ func (o *Orchestrator) releaseShutdownClaims(ctx context.Context, state *State) 
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), heartbeatOperationTimeout)
 	defer cancel()
 	for issueID := range claims {
-		if err := o.abandonClaim(ctx, issueID); err != nil {
+		reason := ""
+		if pending, ok := state.pendingClaimReleases[issueID]; ok {
+			reason = pending.Reason
+		}
+		if err := o.abandonClaimWithReason(ctx, issueID, reason); err != nil {
 			o.logger.Warn("release shutdown claim failed", "issue_id", issueID, "error", err)
 		}
 	}
 }
 
 func (o *Orchestrator) cleanupDrainedRun(ctx context.Context, state *State, issueID string) {
-	if err := o.abandonClaim(ctx, issueID); err != nil && o.logger != nil {
+	if err := o.releaseClaimWithRetry(ctx, state, state.Claimed[issueID].Issue, issueID, "orchestrator_release"); err != nil && o.logger != nil {
 		o.logger.Warn("abandon completed drain claim failed", "issue_id", issueID, "error", err)
 	}
-	delete(state.Claimed, issueID)
 	delete(state.Retry, issueID)
 	delete(state.BudgetRefusals, issueID)
 	delete(state.PriorAttempts, issueID)

@@ -282,7 +282,8 @@ func (o *Orchestrator) abandonWorkAttempt(
 			issueID = issue.ID
 		}
 	}
-	releaseClaimErr := o.abandonClaim(ctx, issueID)
+	issue, _ := o.recoveryIssue(state, receipt.Attempt)
+	releaseClaimErr := o.releaseClaimWithRetry(ctx, state, issue, issueID, "orchestrator_release")
 	o.clearLiveWorkAttemptState(state, receipt.Attempt)
 	updated, err := o.workAttemptRecoveryReceipt(ctx, request.ProjectID, request.AttemptID, now)
 	if err != nil {

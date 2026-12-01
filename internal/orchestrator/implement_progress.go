@@ -938,7 +938,7 @@ func (o *Orchestrator) finishImplementDependencyDeferral(
 			}
 		}
 	}
-	if err := o.abandonClaim(ctx, issue.ID); err != nil && o.logger != nil {
+	if err := o.releaseClaimWithRetry(ctx, state, issue, issue.ID, "orchestrator_release"); err != nil && o.logger != nil {
 		o.logger.Warn("implement dependency deferral claim release failed", "issue_id", issue.ID, "identifier", issue.Identifier, "error", err)
 	}
 	o.releaseClaim(state, issue.ID)
