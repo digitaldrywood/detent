@@ -108,6 +108,8 @@ func (s *Service) readHistoryTenant(ctx context.Context, scope hubscope.NativeSc
 	if err != nil {
 		return tracker.Page[tracker.CollaborationEvent]{}, err
 	}
+	ctx = s.tenantContentContext(ctx, scope.Organization)
+	decodeRunDetail := view != "timeline" && view != "blockers"
 	events := make([]tracker.CollaborationEvent, 0, len(records))
 	payloads := make([][]byte, 0, len(records))
 	for _, record := range records {
@@ -116,7 +118,7 @@ func (s *Service) readHistoryTenant(ctx context.Context, scope hubscope.NativeSc
 			payloads = append(payloads, nil)
 			continue
 		}
-		event, raw, err := s.readTenantCollaborationEvent(ctx, record)
+		event, raw, err := s.readTenantCollaborationEventWithDetail(ctx, record, decodeRunDetail)
 		if err != nil {
 			return tracker.Page[tracker.CollaborationEvent]{}, err
 		}
@@ -250,6 +252,10 @@ func clearTenantHistoryRelation(events []tracker.CollaborationEvent, positions [
 }
 
 func (s *Service) readTenantCollaborationEvent(ctx context.Context, record eventstore.Event) (tracker.CollaborationEvent, []byte, error) {
+	return s.readTenantCollaborationEventWithDetail(ctx, record, true)
+}
+
+func (s *Service) readTenantCollaborationEventWithDetail(ctx context.Context, record eventstore.Event, decodeRunDetail bool) (tracker.CollaborationEvent, []byte, error) {
 	store := s.runDetailStore()
 	if store == nil {
 		return tracker.CollaborationEvent{}, nil, hubapi.NativeRunEventStorageUnavailable()
@@ -258,7 +264,7 @@ func (s *Service) readTenantCollaborationEvent(ctx context.Context, record event
 	if err != nil {
 		return tracker.CollaborationEvent{}, nil, err
 	}
-	if event.Data.Run != nil {
+	if decodeRunDetail && event.Data.Run != nil {
 		var envelope struct {
 			Data struct {
 				Run json.RawMessage `json:"run"`
@@ -268,7 +274,7 @@ func (s *Service) readTenantCollaborationEvent(ctx context.Context, record event
 			return tracker.CollaborationEvent{}, nil, err
 		}
 		if len(envelope.Data.Run) > 0 {
-			if err := hubrecords.DecodeRunDetail(ctx, nil, string(envelope.Data.Run), event.Data.Run); err != nil {
+			if err := hubrecords.DecodeRunDetail(ctx, nil, string(envelope.Data.Run), event.Data.Run); err != nil && !errors.Is(err, hubrecords.ErrRunDetailStoreUnavailable) {
 				return tracker.CollaborationEvent{}, nil, err
 			}
 		}

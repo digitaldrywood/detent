@@ -9,6 +9,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubcontent"
+	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 func (s *Service) contentContext(ctx context.Context) context.Context {
@@ -25,6 +26,29 @@ func (s *Service) contentContext(ctx context.Context) context.Context {
 		return changefiles.ReadContentReference(ctx, s.config.TenantRepository, organization, key)
 	}
 	return context.WithValue(ctx, hubcontent.ChangeContentKey{}, &hubcontent.ChangeContent{Encoder: &s.archiveEncoder, Call: call, Store: store, Register: s.registerChangeContent, ReadOrganization: string(organization), ReadReference: readReference})
+}
+
+func (s *Service) tenantContentContext(ctx context.Context, organization tracker.OrganizationID) context.Context {
+	ctx = s.contentContext(ctx)
+	if organization == "" {
+		return ctx
+	}
+	current, ok := ctx.Value(hubcontent.ChangeContentKey{}).(*hubcontent.ChangeContent)
+	if !ok || current == nil || current.ReadOrganization == string(organization) {
+		return ctx
+	}
+	scoped := &hubcontent.ChangeContent{
+		Encoder:          current.Encoder,
+		Call:             current.Call,
+		Store:            current.Store,
+		Register:         current.Register,
+		ReadOrganization: string(organization),
+		ReadReference: func(ctx context.Context, key string) (attachment.ArchiveReference, error) {
+			return changefiles.ReadContentReference(ctx, s.config.TenantRepository, organization, key)
+		},
+		Query: current.Query,
+	}
+	return context.WithValue(ctx, hubcontent.ChangeContentKey{}, scoped)
 }
 
 func (s *Service) changeContentMiddleware(next echo.HandlerFunc) echo.HandlerFunc {

@@ -255,14 +255,35 @@ func TestNativeAttemptNotFoundAcrossTenants(t *testing.T) {
 					requireNativeCode(t, performHubAPIRequest(t, service, http.MethodGet, test.path, f.token, nil), http.StatusNotFound, "not_found")
 				})
 			}
-			for _, test := range []struct{ name, suffix string }{
-				{"missing event page", "/attempts"},
-				{"missing event detail", "/attempts/" + attempts[index]},
-			} {
-				t.Run(test.name, func(t *testing.T) {
-					requireNativeCode(t, performHubAPIRequest(t, service, http.MethodGet, item+test.suffix, f.token, nil), http.StatusNotFound, "not_found")
-				})
-			}
+			t.Run("missing event page", func(t *testing.T) {
+				response := performHubAPIRequest(t, service, http.MethodGet, item+"/attempts", f.token, nil)
+				if response.Code != http.StatusOK {
+					t.Fatalf("missing event page status=%d body=%s", response.Code, response.Body.String())
+				}
+				var page tracker.Page[tracker.NativeAttempt]
+				if err := json.Unmarshal(response.Body.Bytes(), &page); err != nil || len(page.Items) != 0 {
+					t.Fatalf("missing event page items=%#v err=%v", page.Items, err)
+				}
+			})
+			t.Run("missing event recorded blockers", func(t *testing.T) {
+				response := performHubAPIRequest(t, service, http.MethodGet, item+"/attempts?view=recorded_blockers", f.token, nil)
+				if response.Code != http.StatusOK {
+					t.Fatalf("missing event recorded_blockers status=%d body=%s", response.Code, response.Body.String())
+				}
+				var page tracker.Page[tracker.NativeAttempt]
+				if err := json.Unmarshal(response.Body.Bytes(), &page); err != nil || len(page.Items) != 0 {
+					t.Fatalf("missing event recorded_blockers items=%#v err=%v", page.Items, err)
+				}
+			})
+			t.Run("missing event explanation", func(t *testing.T) {
+				response := performHubAPIRequest(t, service, http.MethodGet, item+"/explanation", f.token, nil)
+				if response.Code != http.StatusOK {
+					t.Fatalf("missing event explanation status=%d body=%s", response.Code, response.Body.String())
+				}
+			})
+			t.Run("missing event detail", func(t *testing.T) {
+				requireNativeCode(t, performHubAPIRequest(t, service, http.MethodGet, item+"/attempts/"+attempts[index], f.token, nil), http.StatusNotFound, "not_found")
+			})
 		})
 	}
 }
