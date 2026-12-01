@@ -120,8 +120,9 @@ type State struct {
 	stalenessReminders       map[string]time.Time
 	TrackerUnavailable       *TrackerCondition
 	trackerEvidence          map[string]trackerAvailabilityEvidence
-	deferredCompletions      map[string]deferredCompletion
-	pendingClaimReleases     map[string]pendingClaimRelease
+	deferredCompletions       map[string]deferredCompletion
+	pendingClaimReleases      map[string]pendingClaimRelease
+	pendingClaimReleaseCursor string
 	ForgeUnavailable         map[string]ForgeCondition
 	CIUnavailable            *CICondition
 	BackendOutages           map[string]BackendOutage
@@ -546,8 +547,9 @@ func (s State) clone() State {
 		stalenessReminders:       maps.Clone(s.stalenessReminders),
 		TrackerUnavailable:       cloneTrackerCondition(s.TrackerUnavailable),
 		trackerEvidence:          maps.Clone(s.trackerEvidence),
-		deferredCompletions:      cloneDeferredCompletions(s.deferredCompletions),
-		pendingClaimReleases:     clonePendingClaimReleases(s.pendingClaimReleases),
+		deferredCompletions:       cloneDeferredCompletions(s.deferredCompletions),
+		pendingClaimReleases:      clonePendingClaimReleases(s.pendingClaimReleases),
+		pendingClaimReleaseCursor: s.pendingClaimReleaseCursor,
 		ForgeUnavailable:         maps.Clone(s.ForgeUnavailable),
 		CIUnavailable:            cloneCICondition(s.CIUnavailable),
 		BackendOutages:           maps.Clone(s.BackendOutages),

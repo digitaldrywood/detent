@@ -2,10 +2,14 @@ package dispatch
 
 import (
 	"context"
+	"errors"
+	"net/http"
 	"testing"
 	"time"
 
+	hubapi "github.com/digitaldrywood/detent/internal/hubclient/api"
 	executioncontract "github.com/digitaldrywood/detent/internal/hubclient/execution"
+	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -14,11 +18,16 @@ type releaseDeadlineExecution struct {
 	gotRemaining time.Duration
 	gotReason    string
 	retained     bool
+	cancelledErr error
 	finishErr    error
 }
 
 func (e *releaseDeadlineExecution) RetainCompletion() {
 	e.retained = true
+}
+
+func (e *releaseDeadlineExecution) Cancel(cause error) {
+	e.cancelledErr = cause
 }
 
 func (e *releaseDeadlineExecution) FinishPrepared(ctx context.Context, reason string) error {
@@ -68,5 +77,79 @@ func TestReleaseClaimDeadlineExceedsFiveSeconds(t *testing.T) {
 	}
 	if len(scheduler.claims) != 0 || len(scheduler.nativeClaims) != 0 {
 		t.Fatalf("claims not cleared after release: claims=%d nativeClaims=%d", len(scheduler.claims), len(scheduler.nativeClaims))
+	}
+}
+
+func TestDefinitiveReleaseFailureClassification(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"not found 404", &hubapi.APIError{Status: http.StatusNotFound, Code: "not_found"}, true},
+		{"forbidden 403", &hubapi.APIError{Status: http.StatusForbidden, Code: "forbidden"}, true},
+		{"unauthorized 401", &hubapi.APIError{Status: http.StatusUnauthorized, Code: "unauthorized"}, true},
+		{"gone 410", &hubapi.APIError{Status: http.StatusGone, Code: "idempotency_expired"}, true},
+		{"conflict 409", &hubapi.APIError{Status: http.StatusConflict, Code: "idempotency_conflict"}, false},
+		{"request timeout 408", &hubapi.APIError{Status: http.StatusRequestTimeout, Code: "timeout"}, false},
+		{"rate limited 429", &hubapi.APIError{Status: http.StatusTooManyRequests, Code: "rate_limited"}, false},
+		{"service unavailable 503", &hubapi.APIError{Status: http.StatusServiceUnavailable, Code: "unavailable"}, false},
+		{"deadline exceeded", context.DeadlineExceeded, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			if got := definitiveReleaseFailure(test.err); got != test.want {
+				t.Fatalf("definitiveReleaseFailure(%v) = %t, want %t", test.err, got, test.want)
+			}
+		})
+	}
+}
+
+func TestReleaseClaimReconcilesDefinitiveExecutionFailure(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name           string
+		finishErr      error
+		wantCleared    bool
+		wantCancelled  bool
+		wantAuthority  bool
+	}{
+		{
+			name:          "404 not_found cancels execution and clears local claim",
+			finishErr:     &hubapi.APIError{Status: http.StatusNotFound, Code: "not_found"},
+			wantCleared:   true,
+			wantCancelled: true,
+			wantAuthority: true,
+		},
+		{
+			name:          "409 idempotency_conflict retains execution and local claim",
+			finishErr:     &hubapi.APIError{Status: http.StatusConflict, Code: "idempotency_conflict"},
+			wantCleared:   false,
+			wantCancelled: false,
+			wantAuthority: false,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			exec := &releaseDeadlineExecution{finishErr: test.finishErr}
+			lease := tracker.NativeLease{ID: "lease_example", WorkItemID: "wi_example", FencingToken: 7}
+			scheduler := &Scheduler{
+				claims:        map[string]tracker.Lease{"wi_example": nativeTrackerLease(lease)},
+				nativeClaims:  map[string]nativeClaim{"wi_example": {lease: lease, execution: exec}},
+				claimPolicies: map[string]claimPolicy{"wi_example": {}},
+			}
+			err := scheduler.ReleaseClaim(t.Context(), "wi_example", "orchestrator_release")
+			if errors.Is(err, runner.ErrExecutionAuthorityUnavailable) != test.wantAuthority {
+				t.Fatalf("ErrExecutionAuthorityUnavailable = %t (err=%v), want %t", errors.Is(err, runner.ErrExecutionAuthorityUnavailable), err, test.wantAuthority)
+			}
+			if (exec.cancelledErr != nil) != test.wantCancelled {
+				t.Fatalf("cancelled = %v, want %t", exec.cancelledErr, test.wantCancelled)
+			}
+			cleared := len(scheduler.claims) == 0 && len(scheduler.nativeClaims) == 0 && len(scheduler.claimPolicies) == 0
+			if cleared != test.wantCleared {
+				t.Fatalf("cleared = %t (claims=%d native=%d), want %t", cleared, len(scheduler.claims), len(scheduler.nativeClaims), test.wantCleared)
+			}
+		})
 	}
 }

@@ -150,6 +150,13 @@ func (e *APIError) Error() string {
 	return fmt.Sprintf("Hub request failed with status %d (%s): %s", e.Status, e.Code, e.Message)
 }
 
+func (e *APIError) HTTPStatusCode() int {
+	if e == nil {
+		return 0
+	}
+	return e.Status
+}
+
 func (e *APIError) NativeTerminalFailure() tracker.NativeTerminalFailure {
 	if e.PermanentInvalidRequest() && e.Rejection.TerminalStage() != "" {
 		return tracker.NativeTerminalFailure{Rejection: e.Rejection}

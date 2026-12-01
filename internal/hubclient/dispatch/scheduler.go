@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/http"
 	"reflect"
 	"strings"
 	"sync"
@@ -359,18 +360,24 @@ func (s *Scheduler) ReleaseClaim(ctx context.Context, issueID string, reason str
 		return runner.ErrExecutionAuthorityUnavailable
 	}
 	var err error
+	definitiveFailure := false
 	if native.execution != nil {
 		err = native.execution.FinishPrepared(ctx, reason)
 		var rejection interface{ CompletionRejected() }
 		if err != nil && !errors.As(err, &rejection) {
-			return err
+			if !definitiveReleaseFailure(err) {
+				return err
+			}
+			definitiveFailure = true
+			native.execution.Cancel(errors.Join(runner.ErrExecutionAuthorityUnavailable, err))
 		}
 	}
 	if native.execution == nil {
 		err = native.source.NativeClient().ReleaseTerminal(ctx, native.lease, "released")
+		definitiveFailure = err != nil && !claimLost(err) && definitiveReleaseFailure(err)
 	}
 	var rejection interface{ CompletionRejected() }
-	if err != nil && !claimLost(err) && !errors.As(err, &rejection) {
+	if err != nil && !claimLost(err) && !definitiveFailure && !errors.As(err, &rejection) {
 		return err
 	}
 	s.mu.Lock()
@@ -387,7 +394,19 @@ func (s *Scheduler) ReleaseClaim(ctx context.Context, issueID string, reason str
 	if rejection != nil {
 		return err
 	}
+	if definitiveFailure {
+		return errors.Join(runner.ErrExecutionAuthorityUnavailable, err)
+	}
 	return nil
+}
+
+func definitiveReleaseFailure(err error) bool {
+	var statusErr interface{ HTTPStatusCode() int }
+	if !errors.As(err, &statusErr) {
+		return false
+	}
+	code := statusErr.HTTPStatusCode()
+	return code >= http.StatusBadRequest && code < http.StatusInternalServerError && code != http.StatusRequestTimeout && code != http.StatusConflict && code != http.StatusTooManyRequests
 }
 
 func schedulingError(err error) error { return claim.SchedulingError(err) }
