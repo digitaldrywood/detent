@@ -6,6 +6,7 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 
@@ -167,6 +168,23 @@ def thread_budget(arguments):
     return [*arguments[:index], "-p", str(width), *arguments[index + 2:]], threads
 
 
+def isolate_go_cache(environment, directory):
+    environment["GOCACHE"] = directory
+    environment.pop("GOCACHEPROG", None)
+    goenv = subprocess.check_output(["go", "env", "GOENV"], env=environment, text=True).rstrip("\r\n")
+    if not goenv or goenv == "off":
+        return
+    try:
+        settings = Path(goenv).read_bytes().split(b"\n")
+    except FileNotFoundError:
+        return
+    retained = [line for line in settings if not line.startswith(b"GOCACHEPROG=")]
+    if len(retained) != len(settings):
+        config = Path(directory) / "go.env"
+        config.write_bytes(b"\n".join(retained))
+        environment["GOENV"] = str(config)
+
+
 def run_tests(arguments):
     environment = dict(os.environ)
     environment.pop("DETENT_API_TOKEN", None)
@@ -178,9 +196,11 @@ def run_tests(arguments):
         return 1
     environment["DETENT_TEST_POSTGRES"] = "binary"
     environment["GOMAXPROCS"] = str(threads)
-    with subprocess.Popen(["go", "test", "-json", *arguments], env=environment, stdout=subprocess.PIPE, text=True) as process:
-        inventory = test_events(process.stdout, lambda line: print(line, flush=True))
-        result = process.wait()
+    with tempfile.TemporaryDirectory(prefix="landing-go-cache-", dir=environment["TMPDIR"]) as cache:
+        isolate_go_cache(environment, cache)
+        with subprocess.Popen(["go", "test", "-json", *arguments], env=environment, stdout=subprocess.PIPE, text=True) as process:
+            inventory = test_events(process.stdout, lambda line: print(line, flush=True))
+            result = process.wait()
     return result if result else inventory
 
 

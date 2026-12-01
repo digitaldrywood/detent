@@ -122,6 +122,77 @@ class ShortLandingGateTest(unittest.TestCase):
         path = self.root / ".git/trace"
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
+    def test_short_tests_keep_import_archives_outside_shared_cache(self):
+        go = shutil.which("go")
+        self.assertIsNotNone(go)
+        module = "github.com/digitaldrywood/detent"
+        (self.root / "go.mod").write_text(f"module {module}\n\ngo 1.26\n")
+        (self.root / "lib/source.go").write_text("package lib\nconst Value = 1\n")
+        contract = runpy.run_path(str(ROOT / "scripts/check-landing.py"))
+        for package, tests in contract["REQUIRED_POSTGRES"].items():
+            directory = self.root / package.removeprefix(module + "/")
+            directory.mkdir(parents=True)
+            name = directory.name
+            (directory / "source.go").write_text(
+                f'package {name}\nimport "{module}/lib"\nconst value = lib.Value\n'
+            )
+            (directory / "source_test.go").write_text(
+                f'package {name}\nimport "testing"\n'
+                + "".join(f"func {test}(t *testing.T) {{ if value != 1 {{ t.Fatal(value) }} }}\n" for test in tests)
+            )
+        shared = self.root / ".git/shared-cache"
+        tool = self.root / ".git/detent-fixture-compiler"
+        tool.write_text("#!" + sys.executable + r'''
+import os
+from pathlib import Path
+import sys
+
+tool, *args = sys.argv[1:]
+if Path(tool).name == "compile" and "-importcfg" in args:
+    for line in Path(args[args.index("-importcfg") + 1]).read_text().splitlines():
+        package, _, path = line.partition("=")
+        if package == "packagefile github.com/digitaldrywood/detent/lib":
+            archive = Path(path)
+            if archive.is_relative_to(os.environ["SHARED_FIXTURE_CACHE"]):
+                archive.unlink(missing_ok=True)
+os.execv(tool, [tool, *args])
+''')
+        tool.chmod(0o755)
+        scratch = self.root / ".git/short-test-scratch"
+        scratch.mkdir()
+        environment = dict(
+            os.environ,
+            PATH=str(tool.parent) + os.pathsep + os.environ["PATH"],
+            TMPDIR=str(scratch),
+            GOENV="off",
+            GOCACHE=str(shared),
+            GOCACHEPROG="",
+            GOFLAGS=f"-toolexec={tool.name}",
+            SHARED_FIXTURE_CACHE=str(shared),
+        )
+        subprocess.run([go, "build", "-p", "2", "./lib"], cwd=self.root, env=environment, check=True, timeout=120)
+        result = subprocess.run(
+            [sys.executable, "scripts/check-landing.py", "tests", "-p", "2", "-short", "-timeout=120s", *self.required_packages],
+            cwd=self.root, env=environment, capture_output=True, text=True, timeout=180,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("PostgreSQL contract: required=4 passed=4", result.stdout)
+        self.assertEqual(list(scratch.glob("landing-go-cache-*")), [])
+
+    def test_short_test_cache_preserves_other_go_settings(self):
+        contract = runpy.run_path(str(ROOT / "scripts/check-landing.py"))
+        settings = self.root / ".git/go.env"
+        contents = b"GONOSUMDB=example.test\nGOCACHEPROG=external-cache\n"
+        settings.write_bytes(contents)
+        cache = self.root / ".git/private-cache"
+        cache.mkdir()
+        environment = dict(os.environ, GOENV=str(settings), GOCACHEPROG="inherited-cache")
+        contract["isolate_go_cache"](environment, str(cache))
+        self.assertEqual(environment["GOCACHE"], str(cache))
+        self.assertNotIn("GOCACHEPROG", environment)
+        self.assertEqual(Path(environment["GOENV"]).read_bytes(), b"GONOSUMDB=example.test\n")
+        self.assertEqual(settings.read_bytes(), contents)
+
     def test_changed_package_includes_transitive_and_test_dependents(self):
         cases = (
             ("test only", ("lib/source_test.go",), ["./lib"], "1", 1, 1),
