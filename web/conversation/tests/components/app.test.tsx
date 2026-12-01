@@ -386,6 +386,50 @@ describe("the conversation shell", () => {
     expect(await screen.findByText("Choose a project in the sidebar to view its reports.")).toBeTruthy();
   });
 
+  it.each([
+    "/diagnostics",
+    "/activity",
+    "/threads",
+    "/usage",
+  ])("opens the all-projects Work board when selecting All from %s", async (path) => {
+    const { router } = await mountApp({ path, storedProject: "proj_beta" });
+    const working = within(await screen.findByRole("list", { name: "Project working set" }));
+    fireEvent.click(working.getByRole("button", { name: "All" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/work"));
+    expect(await screen.findByTestId("board-new-issue")).toBeTruthy();
+    expect(screen.getByTestId("nav-work").getAttribute("aria-current")).toBe("page");
+    expect(working.getByRole("button", { name: "All" }).getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(screen.getByTestId("nav-chat"));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/chat"));
+    expect(await screen.findByLabelText("Message")).toBeTruthy();
+  });
+
+  it("opens the all-projects Work board when clearing the working set from Diagnostics", async () => {
+    const { router } = await mountApp({ path: "/diagnostics", storedProject: "proj_beta" });
+    fireEvent.click(await screen.findByLabelText("Filter threads by project"));
+    fireEvent.click(await screen.findByRole("button", { name: "Clear" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/work"));
+    await waitFor(() => expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("All Mock organization projects"));
+    expect(screen.getByTestId("nav-work").getAttribute("aria-current")).toBe("page");
+  });
+
+  it("opens the selected project's Work board when selecting a project from Diagnostics", async () => {
+    const { router } = await mountApp({
+      path: "/diagnostics",
+      storedProject: "proj_beta",
+      bootstrap: (bootstrap) => {
+        const keys = bootstrap.projects.filter((project) => ["proj_alpha", "proj_beta"].includes(project.id)).map(sidebarProjectScopeKey);
+        useUiStateStore.setState({ sidebarProjectWorkingSetKeys: keys });
+        return bootstrap;
+      },
+    });
+    const working = within(await screen.findByRole("list", { name: "Project working set" }));
+    fireEvent.click(working.getByRole("button", { name: "alpha" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/work/p/proj_alpha"));
+    await waitFor(() => expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("alpha"));
+    expect(screen.getByTestId("nav-work").getAttribute("aria-current")).toBe("page");
+  });
+
   it("copies an exact read-only conversation handoff without posting or dispatching", async () => {
     let conversationId = "";
     const writeText = vi.fn().mockResolvedValue(undefined);
