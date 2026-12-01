@@ -322,8 +322,10 @@ function ShellBody(): React.ReactElement {
         } as never);
       } else if (activePath.startsWith("/work") && activePath !== "/work") {
         void navigate({ to: "/work", search: (previous: Record<string, unknown>) => previous } as never);
-      } else {
+      } else if (activePath === "/chat" || activePath.startsWith("/chat/")) {
         void navigate({ to: id === "" ? "/chat" : `/chat/p/${id}` });
+      } else {
+        void navigate({ to: id === "" ? "/work" : `/work/p/${id}` });
       }
     },
     conversations,
