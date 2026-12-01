@@ -655,6 +655,13 @@ func blockedStatusRuntimeCause(state *State, issue connector.Issue) string {
 	return ""
 }
 
+func blockedRecoveryMetadataCause(recovery *workflowLaneBlockedRecoveryMetadata) string {
+	if recovery == nil {
+		return ""
+	}
+	return firstNonBlank(strings.TrimSpace(recovery.Cause), strings.TrimSpace(recovery.HoldReason))
+}
+
 func blockedStatusTimelineCause(issue connector.Issue, events []store.WorkflowPhaseEvent) string {
 	entry, ok := latestCurrentLaneEntry(events, blockedStatusState)
 	if !ok || !workflowLaneEntryMatchesCurrent(issue, entry) {

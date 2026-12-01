@@ -14,6 +14,7 @@ import (
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gate"
+	orchstaleness "github.com/digitaldrywood/detent/internal/orchestrator/staleness"
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/provenance"
@@ -22,7 +23,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/runtimeoutput"
 	"github.com/digitaldrywood/detent/internal/scheduler"
 	"github.com/digitaldrywood/detent/internal/selector"
-	"github.com/digitaldrywood/detent/internal/staleness"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/telemetry"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -144,16 +144,7 @@ type State struct {
 	workspaceCleanupInventoryCursor string
 }
 
-type StalenessWarning struct {
-	Warning               staleness.Warning
-	Visible               bool
-	DetectedAt            time.Time
-	LastObservedAt        time.Time
-	DeliveredAt           time.Time
-	DeliveryAttempts      int
-	LastDeliveryAttemptAt time.Time
-	DeliveryError         string
-}
+type StalenessWarning = orchstaleness.Warning
 
 func (s State) UnsettledWork() int {
 	ids := make(map[string]struct{}, len(s.Running)+len(s.Claimed)+len(s.deferredCompletions)+len(s.pendingClaimReleases))
