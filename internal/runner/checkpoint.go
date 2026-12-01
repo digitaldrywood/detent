@@ -5,12 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
 	"io"
 	"os/exec"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
 
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/procgroup"
@@ -168,7 +169,7 @@ func (r *Runner) workerCheckpoint(ctx context.Context, c *workerCheckpoint, reas
 		return execution
 	}
 	defer func() {
-		if err := workspace.CleanupWorkerScratch(c.plan.Info.Path, tempDir); err != nil {
+		if err := workspace.CleanupWorkerScratch(context.WithoutCancel(checkpointCtx), c.plan.Info.Path, tempDir); err != nil {
 			r.logWorkerEvent(c.request.Issue, "worker_checkpoint_scratch_cleanup_failed", "error", err)
 		}
 	}()

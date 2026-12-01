@@ -62,3 +62,28 @@ exit 0
 		}
 	}
 }
+
+func TestValidationGitCancelsOutputProducerAtItsLimit(t *testing.T) {
+	dir := t.TempDir()
+	const marker = "producer-finished"
+	const script = `#!/bin/sh
+set -eu
+/usr/bin/head -c 33554432 /dev/zero
+/usr/bin/head -c 8388608 /dev/zero
+printf done > "$1"
+`
+	if err := os.WriteFile(filepath.Join(dir, "git-detent-test-overflow"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if err := InitScratch(t.Context(), dir); err != nil {
+		t.Fatal(err)
+	}
+	done := filepath.Join(dir, marker)
+	if _, err := readValidationGit(t.Context(), dir, "", "detent-test-overflow", done); !errors.Is(err, ErrValidationSourceSize) {
+		t.Fatalf("validation output limit = %v", err)
+	}
+	if _, err := os.Stat(done); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("validation Git producer kept running past its output budget: %v", err)
+	}
+}

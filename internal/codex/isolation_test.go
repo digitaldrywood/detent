@@ -3,7 +3,9 @@ package codex
 import (
 	"encoding/json"
 	"errors"
+	"path/filepath"
 	"reflect"
+	"runtime"
 	"testing"
 	"time"
 
@@ -61,12 +63,25 @@ func TestIsolationSettings(t *testing.T) {
 }
 
 func TestBackendAppliesRunnerIsolation(t *testing.T) {
+	cacheNamespace := filepath.Join(t.TempDir(), "cache")
+	cacheRoot := filepath.Join(cacheNamespace, "project")
+	scratchRoot := t.TempDir()
+	pinScratch := filepath.Join(scratchRoot, "own-execution")
+	t.Setenv(toolcache.BuildCacheNamespaceEnvironment, cacheNamespace)
+	t.Setenv("GOCACHE", cacheRoot)
+	t.Setenv("GOCACHEPROG", "cache-program")
+	t.Setenv(toolcache.PinScratchEnvironment, pinScratch)
+	t.Setenv(toolcache.PinScratchRootEnvironment, scratchRoot)
 	for _, test := range []struct {
-		name, tier string
-		restricted bool
-	}{{"sandbox", isolation.Sandbox, false}, {"trusted", isolation.NativeTrusted, false}, {"restricted", isolation.Sandbox, true}} {
+		name, tier           string
+		restricted, disabled bool
+	}{{"sandbox", isolation.Sandbox, false, false}, {"trusted", isolation.NativeTrusted, false, false}, {"restricted", isolation.Sandbox, true, false}, {"native Go cache", isolation.Sandbox, false, true}} {
 		t.Run(test.name, func(t *testing.T) {
 			tier := test.tier
+			if test.disabled {
+				t.Setenv(toolcache.PinScratchEnvironment, "")
+				t.Setenv("GOCACHEPROG", "operator-program")
+			}
 			transport := newFakeAppServerTransport([]Message{responseMessage(t, 1, `{"userAgent":"codex-cli/0.159.2"}`), responseMessage(t, 2, `{"thread":{"id":"thread"}}`), responseMessage(t, 3, `{"turn":{"id":"turn"}}`), notificationMessage(t, "turn/completed", `{"threadId":"thread","turn":{"id":"turn","status":"completed"}}`)})
 			server, err := NewAppServer(&workerTempCapturingTransportFactory{transport: transport}, WithReadTimeout(time.Second))
 			if err != nil {
@@ -108,10 +123,26 @@ func TestBackendAppliesRunnerIsolation(t *testing.T) {
 				}
 				roots := []any{"/worktree", "/runtime", "/detent-state"}
 				if !test.restricted {
-					roots = append(roots, paths.Build, paths.Modules)
+					if !test.disabled || paths.Build != cacheRoot {
+						roots = append(roots, paths.Build)
+					}
+					if (runtime.GOOS != "darwin" && runtime.GOOS != "linux") || test.disabled {
+						roots = append(roots, paths.Modules)
+					}
 				}
 				assertJSONContains(t, sent[3].Params, "runtimeWorkspaceRoots", roots)
 				profile := params.Config["permissions"].(map[string]any)["detent-runner"].(map[string]any)
+				filesystem := profile["filesystem"].(map[string]any)
+				var cacheAccess any
+				if !test.restricted && !test.disabled {
+					cacheAccess = "write"
+				}
+				if filesystem[cacheNamespace] != "deny" || filesystem[cacheRoot] != cacheAccess {
+					t.Fatalf("sandbox exposed sibling caches or maintenance: %v", filesystem)
+				}
+				if filesystem[scratchRoot] != "deny" || filesystem[pinScratch] != cacheAccess {
+					t.Fatalf("sandbox exposed another attempt's pins: %v", filesystem)
+				}
 				network := profile["network"].(map[string]any)
 				if network["enabled"] != !test.restricted {
 					t.Fatalf("network = %#v", network)

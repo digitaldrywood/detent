@@ -29,7 +29,7 @@ func (b *AgentBackend) RunTurn(
 ) (turnResult runner.AgentTurnResult, turnErr error) {
 	lifetime := b.startSession(ctx, req)
 	defer lifetime.Close()
-	result, err := b.runTurn(lifetime, req, onUpdate, false)
+	result, err := b.runTurn(lifetime.Context(), lifetime, req, onUpdate, false)
 	return result, lifetime.Result(err)
 }
 
@@ -45,8 +45,7 @@ func (b *AgentBackend) startSession(ctx context.Context, req runner.AgentTurnReq
 	return sessiontimeout.Start(contextOrBackground(ctx), stallTimeout, turnTimeout, nil)
 }
 
-func (b *AgentBackend) runTurn(lifetime *sessiontimeout.Session, req runner.AgentTurnRequest, onUpdate runner.AgentUpdateHandler, finalizing bool) (turnResult runner.AgentTurnResult, turnErr error) {
-	ctx := lifetime.Context()
+func (b *AgentBackend) runTurn(ctx context.Context, lifetime *sessiontimeout.Session, req runner.AgentTurnRequest, onUpdate runner.AgentUpdateHandler, finalizing bool) (turnResult runner.AgentTurnResult, turnErr error) {
 	if req.ToolBudget != nil {
 		previous := onUpdate
 		onUpdate = func(update runner.AgentUpdate) error {
@@ -180,7 +179,7 @@ func (b *AgentBackend) runTurn(lifetime *sessiontimeout.Session, req runner.Agen
 		}
 		streamOutput = reader
 	}
-	state, streamErr := b.consumeStream(lifetime, cmd, processGroupID, streamOutput, req.Resume.SessionID, onUpdate)
+	state, streamErr := b.consumeStream(ctx, lifetime, cmd, processGroupID, streamOutput, req.Resume.SessionID, onUpdate)
 	waitErr := <-waitDone
 	if stderrErr := <-stderrDone; stderrErr != nil {
 		waitErr = errors.Join(waitErr, fmt.Errorf("read claude stderr: %w", stderrErr))
@@ -210,7 +209,7 @@ func (b *AgentBackend) runTurn(lifetime *sessiontimeout.Session, req runner.Agen
 		req.Prompt = req.ToolBudget.FinalPrompt(ctx)
 		req.MaxTurns = 1
 		lifetime.Activity()
-		return b.runTurn(lifetime, req, onUpdate, true)
+		return b.runTurn(ctx, lifetime, req, onUpdate, true)
 	}
 	status := runner.FinalStateCompleted
 	if finalErr != nil {
@@ -267,11 +266,18 @@ func (b *AgentBackend) commandWithIsolation(ctx context.Context, req runner.Agen
 			policy.WritableRoots = append(policy.WritableRoots, req.TempDir)
 		}
 		policy.WritableRoots = append(policy.WritableRoots, req.ExtraWritableRoots...)
+		policy.BuildCache = toolcache.WorkerBuildCache(ctx)
+		policy.BuildCacheNamespace = os.Getenv(toolcache.BuildCacheNamespaceEnvironment)
+		policy.PinScratchRoot = os.Getenv(toolcache.PinScratchRootEnvironment)
+		policy.PinScratch = os.Getenv(toolcache.PinScratchEnvironment)
+		if policy.PinScratchRoot != "" && policy.PinScratch != "" && !req.ReadOnly {
+			policy.WritableRoots = append(policy.WritableRoots, policy.PinScratch)
+		}
 		if policy.Tier == isolation.Sandbox && !req.ReadOnly {
 			paths, err := toolcache.Resolve(ctx)
 			if err == nil {
 				for _, path := range []string{paths.Build, paths.Modules} {
-					if path != "" && path != "off" {
+					if path != "" && path != "off" && policy.AllowsGoCacheRoot(path) {
 						policy.WritableRoots = append(policy.WritableRoots, path)
 					}
 				}
@@ -320,7 +326,11 @@ func (b *AgentBackend) commandWithIsolation(ctx context.Context, req runner.Agen
 			argv = bounded.argv(req)
 			argv = append(argv, "--input-format", "stream-json")
 			if !req.TextOnly && !req.IsolatedTools {
-				argv = append(argv, "--tools", "Bash,Read,Glob,Grep", "--strict-mcp-config", "--mcp-config", `{"mcpServers":{}}`)
+				tools := "Bash,Read,Glob,Grep"
+				if policy.CacheNamespace() != "" || policy.PinScratchRoot != "" {
+					tools = "Bash"
+				}
+				argv = append(argv, "--tools", tools, "--strict-mcp-config", "--mcp-config", `{"mcpServers":{}}`)
 			}
 		}
 		encoded, err := json.Marshal(settings)
@@ -442,6 +452,7 @@ func (b *AgentBackend) argv(req runner.AgentTurnRequest) []string {
 }
 
 func (b *AgentBackend) consumeStream(
+	ctx context.Context,
 	lifetime *sessiontimeout.Session,
 	cmd *exec.Cmd,
 	processGroupID int,
@@ -449,7 +460,6 @@ func (b *AgentBackend) consumeStream(
 	sessionID string,
 	onUpdate runner.AgentUpdateHandler,
 ) (turnState, error) {
-	ctx := lifetime.Context()
 	scanCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	items := scanClaudeStream(scanCtx, stdout, b.options.MaxScanTokenSize)

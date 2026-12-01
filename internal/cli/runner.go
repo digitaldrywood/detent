@@ -116,7 +116,7 @@ func withRunnerFactoryWithIsolation(
 			token = githubTokenSource[0]()
 		}
 		return strings.TrimSpace(token), nil
-	}, nil)
+	}, nil, nil)
 }
 
 func withRunnerFactoryWithProjectTokens(
@@ -128,6 +128,7 @@ func withRunnerFactoryWithProjectTokens(
 	serviceTokenSource func(string) string,
 	isolationPolicy func() (isolation.Policy, error),
 	tokenSource func(context.Context, globalconfig.Project, workflowconfig.Config) (string, error),
+	resolveBuildCache func(context.Context, *api.NativeClient) (*runnerBuildCache, error),
 	artifacts *detentupdate.WorkerArtifacts,
 	usage ...*runnerpkg.ProviderUsage,
 ) project.Factory {
@@ -138,7 +139,8 @@ func withRunnerFactoryWithProjectTokens(
 	var hostCache atomic.Pointer[toolcache.Report]
 	return func(cfg globalconfig.Project) (*project.Project, error) {
 		projectSessionStore := sessionStore
-		if projectSessionStore == nil {
+		var native *api.NativeClient
+		if projectSessionStore == nil || resolveBuildCache != nil {
 			if source, ok := deps.Scheduling.(interface {
 				NativeClient(string) (*api.NativeClient, bool)
 			}); ok {
@@ -146,7 +148,10 @@ func withRunnerFactoryWithProjectTokens(
 				if !found {
 					return nil, errors.New("runner project has no Hub session owner")
 				}
-				projectSessionStore = newHubBudgetSessionStore(client, cfg.ID)
+				native = client
+				if projectSessionStore == nil {
+					projectSessionStore = newHubBudgetSessionStore(client, cfg.ID)
+				}
 			}
 		}
 		if preparation, ok := deps.Scheduling.(interface {
@@ -177,8 +182,21 @@ func withRunnerFactoryWithProjectTokens(
 		workflow.Config = workflow.Config.WithRuntimeGitHubToken(token)
 		workflow.Config = project.EffectivePolicyConfig(cfg, workflow.Config)
 
-		run := deps.Runner
+		projectDeps := deps
+		run := projectDeps.Runner
 		if run == nil {
+			var buildCache *toolcache.Managed
+			if resolveBuildCache != nil {
+				cache, err := resolveBuildCache(ctx, native)
+				if err != nil && !errors.Is(err, errNativeBuildCache) {
+					return nil, fmt.Errorf("configure project Go build cache: %w", err)
+				}
+				if cache != nil {
+					buildCache = cache.cache
+					projectDeps.HostCacheReport = cache.observe
+					projectDeps.TrimHostCache = cache.maintain
+				}
+			}
 			projectServiceConnection := serviceConnectionForProject(serviceConnection, cfg.ID, serviceTokenSource)
 			var err error
 			identity := workspace.CommitIdentity{}
@@ -187,7 +205,7 @@ func withRunnerFactoryWithProjectTokens(
 			}); ok {
 				identity = reporter.CommitIdentity()
 			}
-			run, err = buildRunnerWithIdentity(ctx, workflow, cfg.ID, cfg.Workdir, cfg.EffectiveMemory(), hostGoBudget(cfg.GlobalCPU.GoBuildBudget, cfg.GlobalJobSlots), projectSessionStore, deps.Logger, projectServiceConnection, identity, deps.HostBuildCache, providerUsage, projectGoTestReceipts(deps.Scheduling, cfg.ID, deps.Logger), isolationPolicy)
+			run, err = buildRunnerWithIdentity(ctx, workflow, cfg.ID, cfg.Workdir, cfg.EffectiveMemory(), hostGoBudget(cfg.GlobalCPU.GoBuildBudget, cfg.GlobalJobSlots), projectSessionStore, deps.Logger, projectServiceConnection, identity, buildCache, providerUsage, projectGoTestReceipts(deps.Scheduling, cfg.ID, deps.Logger), isolationPolicy)
 			if local, ok := run.(*sshRunner); ok {
 				local.artifacts = artifacts
 			}
@@ -205,7 +223,6 @@ func withRunnerFactoryWithProjectTokens(
 			}
 		}
 
-		projectDeps := deps
 		projectDeps.Runner = run
 		if projectDeps.HostCacheReport == nil {
 			projectDeps.HostCacheReport = func() *toolcache.Report {

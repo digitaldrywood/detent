@@ -493,6 +493,7 @@ func TestRunnerStorageConstraint(t *testing.T) {
 		name                     string
 		bytes                    int
 		cacheFree, workspaceFree uint64
+		managedPressure          bool
 		probeError               bool
 		want                     string
 	}{
@@ -500,6 +501,7 @@ func TestRunnerStorageConstraint(t *testing.T) {
 		{name: "recent cache growth", bytes: 2048, cacheFree: 50 << 30, workspaceFree: 50 << 30},
 		{name: "cache disk pressure", bytes: 100, cacheFree: 1 << 30, workspaceFree: 50 << 30, want: "reserve"},
 		{name: "workspace disk pressure", bytes: 100, cacheFree: 50 << 30, workspaceFree: 1 << 30, want: "reserve"},
+		{name: "managed cache disk pressure", bytes: 100, cacheFree: 50 << 30, workspaceFree: 50 << 30, managedPressure: true, want: "reserve"},
 		{name: "disk observation failed", bytes: 100, probeError: true, want: "unavailable"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -526,6 +528,10 @@ func TestRunnerStorageConstraint(t *testing.T) {
 			cfg := globalconfig.Config{WorkspaceRoot: workspace}
 			cfg.Global.Cache = policy
 			paths := toolcache.Paths{Build: root}
+			var managedRoot string
+			if tt.managedPressure {
+				managedRoot = t.TempDir()
+			}
 			probe := func(path string) (uint64, uint64, error) {
 				if tt.probeError {
 					return 0, 0, errors.New("unavailable")
@@ -534,9 +540,12 @@ func TestRunnerStorageConstraint(t *testing.T) {
 				if path == workspace {
 					free = tt.workspaceFree
 				}
+				if path == managedRoot {
+					free = 1 << 30
+				}
 				return free, 1 << 40, nil
 			}
-			got := runnerStorageConstraintForPaths(cfg, paths, probe)
+			got := runnerStorageConstraintForPaths(cfg, paths, probe, managedRoot)
 			if (tt.want == "" && got != "") || (tt.want != "" && !strings.Contains(got, tt.want)) {
 				t.Fatalf("constraint=%q want %q", got, tt.want)
 			}

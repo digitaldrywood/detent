@@ -1117,6 +1117,70 @@ func TestAttemptWorkspaceRetention(t *testing.T) {
 		}
 	})
 }
+func TestExecutionScratchSharesBoundaryAcrossProjects(t *testing.T) {
+	if os.Geteuid() < 0 {
+		t.Skip("runner scratch ownership requires Unix")
+	}
+	temporary, home := t.TempDir(), t.TempDir()
+	t.Setenv("TMPDIR", temporary)
+	t.Setenv("HOME", home)
+	legacy := workerScratchBase() + "-execution"
+	if err := os.Mkdir(legacy, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if existing, err := ExistingExecutionScratchRoot(); err != nil || existing != "" {
+		t.Fatalf("scratch discovery used a temporary directory or created state: %q, %v", existing, err)
+	}
+	root, err := PrepareExecutionScratchRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonicalHome, err := filepath.EvalSymlinks(home)
+	if err != nil || !pathWithin(canonicalHome, root) {
+		t.Fatalf("scratch is outside the runner home: %q, %v", root, err)
+	}
+	if existing, err := ExistingExecutionScratchRoot(); err != nil || existing != root {
+		t.Fatalf("scratch could not reopen its verified root: %q, %v", existing, err)
+	}
+	for _, project := range []string{"prj_first", "prj_second"} {
+		attempt := AttemptWorkspace{Organization: "org_example", Project: project, Attempt: "attempt_11111111111111111111111111111111"}
+		scratch, release, err := attempt.AcquireScratch(t.Context(), root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(release)
+		parent := filepath.Dir(scratch)
+		if parent != filepath.Join(root, attempt.Key()+"-execution") {
+			t.Fatalf("scratch escaped its project scope: %q", scratch)
+		}
+		if err := CleanupOwnedPath(t.Context(), root, scratch); err != nil {
+			t.Fatal(err)
+		}
+		if err := attempt.RemoveEmptyExecutionScratch(root); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(parent); err != nil {
+			t.Fatalf("cleanup touched a leased parent: %v", err)
+		}
+		release()
+		if err := attempt.RemoveEmptyExecutionScratch(root); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(parent); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("empty execution scratch remained: %v", err)
+		}
+	}
+	if info, err := os.Stat(root); err != nil || !info.IsDir() {
+		t.Fatalf("cleanup touched the runner scratch boundary: %v", err)
+	}
+	if err := os.Chmod(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ExistingExecutionScratchRoot(); err == nil {
+		t.Fatal("reopened execution scratch without private permissions")
+	}
+}
+
 func TestIndependentFilesystemKeyOmitted(t *testing.T) {
 	backend, err := NewFilesystem(FilesystemOptions{Root: t.TempDir(), OutputRoot: t.TempDir()})
 	if err != nil {

@@ -124,6 +124,13 @@ func runnerStorageConstraint(ctx context.Context, cfg globalconfig.Config) strin
 	if err != nil {
 		return "Host storage is unavailable; waiting for a storage observation."
 	}
+	if managedProjectCacheSupported && cfg.Client.Configured() && cfg.Client.IdentityFile != "" && paths.Build != "off" && paths.Program == "" {
+		root, err := projectCacheNamespace(paths, cfg.WorkspaceRoot, runnerCacheTemporaryRoots(), os.Lstat)
+		if err != nil {
+			return "Host storage is unavailable; waiting for a storage observation."
+		}
+		return runnerStorageConstraintForPaths(cfg, paths, runnerStorageVolume, root)
+	}
 	return runnerStorageConstraintForPaths(cfg, paths, runnerStorageVolume)
 }
 
@@ -136,11 +143,12 @@ func runnerStorageVolume(root string) (uint64, uint64, error) {
 	return free, total, err
 }
 
-func runnerStorageConstraintForPaths(cfg globalconfig.Config, paths toolcache.Paths, volume func(string) (uint64, uint64, error)) string {
+func runnerStorageConstraintForPaths(cfg globalconfig.Config, paths toolcache.Paths, volume func(string) (uint64, uint64, error), managedRoots ...string) string {
 	roots := []string{paths.Build, cfg.WorkspaceRoot}
 	if cfg.WorkspaceRoot == "" {
 		roots = append(roots, filepath.Dir(cfg.Path))
 	}
+	roots = append(roots, managedRoots...)
 	for _, root := range roots {
 		if root == "" || root == "off" {
 			continue

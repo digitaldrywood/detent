@@ -23,6 +23,21 @@ import (
 )
 
 func TestHeadlessRunnerAppliesHubConfigurationCommands(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		capacityAvailable bool
+	}{
+		{name: "provider reports available", capacityAvailable: true},
+		{name: "provider reports unavailable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assertHeadlessRunnerAppliesHubConfigurationCommands(t, tc.capacityAvailable)
+		})
+	}
+}
+
+func assertHeadlessRunnerAppliesHubConfigurationCommands(t *testing.T, capacityAvailable bool) {
+	t.Helper()
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("CODEX_HOME", t.TempDir())
 	t.Setenv("PATH", t.TempDir())
@@ -95,15 +110,17 @@ func TestHeadlessRunnerAppliesHubConfigurationCommands(t *testing.T) {
 	cfg.Client.URL, cfg.Client.IdentityFile, cfg.Client.OrganizationID = server.URL, identityPath, "org_example"
 	cfg.Client.Capacity, cfg.Client.HeartbeatIntervalSeconds = 1, 1
 	cfg.Client.ProviderCapacityFile = filepath.Join(root, "provider-capacity.json")
-	capacityReport, err := json.Marshal([]providercapacity.Report{{
-		Provider: "example", Backend: "fixture", AccountAlias: "fixture",
-		Models: []string{"provider_default"}, Availability: "unknown", ObservedAt: desired.ObservedAt,
-	}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(cfg.Client.ProviderCapacityFile, capacityReport, 0o600); err != nil {
-		t.Fatal(err)
+	if capacityAvailable {
+		capacityReport, err := json.Marshal([]providercapacity.Report{{
+			Provider: "example", Backend: "fixture", AccountAlias: "fixture",
+			Models: []string{"provider_default"}, Availability: "unknown", ObservedAt: desired.ObservedAt,
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cfg.Client.ProviderCapacityFile, capacityReport, 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := globalconfig.Write(configPath, cfg, globalconfig.WithProjectPathLiterals()); err != nil {
 		t.Fatal(err)

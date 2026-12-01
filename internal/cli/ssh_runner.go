@@ -36,6 +36,7 @@ import (
 // These are private binary transport modes, not operator CLI commands.
 const SSHWorkerArgument = "--internal-ssh-worker"
 const SSHProbeArgument = "--internal-ssh-probe"
+const SSHCacheIsolationCapability = "go-cache-isolation-v1"
 
 func sshScratchRoot() string {
 	for _, name := range []string{"TMPDIR", "TMP", "TEMP"} {
@@ -283,6 +284,9 @@ func (r *sshRunner) hostFailure(host string, err error) error {
 // RunSSHWorker serves one run and cancels the existing lifecycle when its SSH
 // input closes. It does not open the orchestrator database or start a board.
 func RunSSHWorker(ctx context.Context, input io.Reader, output io.Writer, logger *slog.Logger) error {
+	if err := toolcache.RetainInheritedConsumerLock(); err != nil {
+		return fmt.Errorf("isolate cache consumer lock: %w", err)
+	}
 	ctx, stopSignals := withSSHWorkerSignals(ctx)
 	defer stopSignals()
 	var peer *runnerpkg.SSHPeer

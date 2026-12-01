@@ -670,7 +670,7 @@ func prepareAgentProcessRequest(ctx context.Context, process AgentProcessRequest
 			_, cleanupErr = workspace.ReapWorkerArtifactPathProcesses(cleanupCtx, process.Workspace, tempDir, procgroup.DefaultTerminationGrace)
 		}
 		if cleanupErr == nil {
-			cleanupErr = workspace.CleanupWorkerScratch(process.Workspace, tempDir)
+			cleanupErr = workspace.CleanupWorkerScratch(cleanupCtx, process.Workspace, tempDir)
 		}
 		var finishErr error
 		if reservation != nil {

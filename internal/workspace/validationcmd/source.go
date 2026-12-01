@@ -12,6 +12,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/changerequest"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/runtimeoutput"
+	"github.com/digitaldrywood/detent/internal/toolcache"
 	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
 )
 
@@ -193,9 +194,60 @@ func PrepareIsolatedSource(ctx context.Context, source, scratch, head string) (s
 	return path, nil
 }
 
+const validationScratchBytes = 4 << 30
+
+func PreparePrivateSource(ctx context.Context, source, scratch, head, base, baseBranch string) (string, error) {
+	if head == "" {
+		resolved, err := gitexec.ReadPublicationSource(ctx, source, "rev-parse", "--verify", "HEAD")
+		if err != nil {
+			return "", fmt.Errorf("resolve validation head: %w", err)
+		}
+		head = strings.TrimSpace(resolved)
+	}
+	if !changerequest.ValidHash(head, 40) && !changerequest.ValidHash(head, 64) {
+		return "", errors.New("private validation source requires an exact commit")
+	}
+	free, err := toolcache.FreeBytes(scratch)
+	if err != nil {
+		return "", fmt.Errorf("inspect private validation scratch capacity: %w", err)
+	}
+	limit, err := stagingSourceLimit(ctx, scratch, min(free/8, validationScratchBytes))
+	if err != nil {
+		return "", fmt.Errorf("inspect private validation scratch inodes: %w", err)
+	}
+	path := filepath.Join(scratch, "source")
+	if err := preparePrivateSource(ctx, source, path, head, base, baseBranch, limit); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+func preparePrivateSource(ctx context.Context, source, path, head, base, baseBranch string, limit gitexec.ValidationSourceLimit) error {
+	var ref string
+	if baseBranch != "" {
+		ref = "refs/remotes/origin/" + baseBranch
+		if _, err := gitexec.ReadPublicationSource(ctx, source, "check-ref-format", ref); err != nil {
+			return fmt.Errorf("validate comparison ref: %w", err)
+		}
+		if base == "" {
+			base = ref
+		}
+	}
+	if base != "" && !changerequest.ValidHash(base, len(head)) {
+		output, err := gitexec.ReadPublicationSource(ctx, source, "rev-parse", "--verify", "--end-of-options", base+"^{commit}")
+		if err != nil {
+			return fmt.Errorf("resolve validation comparison commit: %w", err)
+		}
+		base = strings.TrimSpace(output)
+	}
+	return gitexec.CopyValidationSource(ctx, source, path, head, base, ref, limit)
+}
+
 func IsolatedSourceUnchanged(ctx context.Context, path, expected string) (bool, error) {
-	head, headErr := gitexec.Run(ctx, path, "rev-parse", "HEAD")
-	status, statusErr := gitexec.Run(ctx, path, "status", "--porcelain", "--untracked-files=no")
+	head, headErr := gitexec.ReadPublicationSource(ctx, path, "rev-parse", "HEAD")
+	status, statusErr := gitexec.ReadPublicationSource(ctx, path,
+		"-c", "core.fsmonitor=false", "-c", "core.hooksPath="+os.DevNull,
+		"status", "--porcelain", "--untracked-files=no", "--ignore-submodules=all")
 	if inspectionErr := errors.Join(headErr, statusErr); inspectionErr != nil {
 		return false, fmt.Errorf("inspect validation source: %w", inspectionErr)
 	}

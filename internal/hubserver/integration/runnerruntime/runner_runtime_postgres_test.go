@@ -511,7 +511,7 @@ func TestPostgresRunnerProcessRegistrationRequiresSessionAuthority(t *testing.T)
 		var terminated []store.WorkerProcessIdentity
 		for _, worker := range workers {
 			terminated = append(terminated, worker.WorkerProcessIdentity)
-			if err := workspace.CleanupOwnedPath(worker.CleanupRoot, worker.CleanupPath); err != nil {
+			if err := workspace.CleanupOwnedPath(t.Context(), worker.CleanupRoot, worker.CleanupPath); err != nil {
 				t.Fatal(err)
 			}
 		}

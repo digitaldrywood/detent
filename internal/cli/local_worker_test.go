@@ -46,6 +46,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/serviceapi"
 	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/testutil/projectfixture"
+	"github.com/digitaldrywood/detent/internal/toolcache"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	detentupdate "github.com/digitaldrywood/detent/internal/update"
 	"github.com/digitaldrywood/detent/internal/workspace"
@@ -62,7 +63,20 @@ func TestLocalWorkerProcess(t *testing.T) {
 		fmt.Fprintf(os.Stdout, "version: v%s\ncommit: %s\n", version, commit)
 	case SSHProbeArgument:
 		fmt.Fprintln(os.Stdout, runnerpkg.SSHProtocolVersion)
+	case SSHCacheIsolationCapability:
+		if os.Getenv("DETENT_TEST_LEGACY_CACHE_PROBE") == "1" {
+			os.Exit(2)
+		}
+		fmt.Fprintln(os.Stdout, SSHCacheIsolationCapability)
 	case SSHWorkerArgument:
+		if expected := os.Getenv("DETENT_TEST_REQUIRE_PIN_ROOT"); expected != "" {
+			root := os.Getenv(toolcache.PinScratchRootEnvironment)
+			info, err := os.Stat(root)
+			if err != nil || root != expected || !info.IsDir() {
+				fmt.Fprintln(os.Stderr, "worker did not receive an established pin scratch root")
+				os.Exit(1)
+			}
+		}
 		if os.Getenv("DETENT_EXECUTION_REAL_WORKER") == "true" {
 			if err := RunSSHWorker(context.Background(), os.Stdin, os.Stdout, slog.New(slog.NewTextHandler(os.Stderr, nil))); err != nil {
 				os.Exit(1)
@@ -90,6 +104,24 @@ func TestLocalWorkerProcess(t *testing.T) {
 			}
 			if err := json.Unmarshal(args[0], &boot); err != nil {
 				return nil, err
+			}
+			if shared := os.Getenv("DETENT_TEST_SHARED_GO_CACHE"); shared != "" {
+				if boot.Run.IsolationPolicy == nil {
+					return nil, errors.New("fixture worker received no isolation policy")
+				}
+				if boot.Run.IsolationPolicy.Tier == isolation.Sandbox {
+					scratch := os.TempDir()
+					if fixtureBuildCache != filepath.Join(scratch, "go-build") ||
+						os.Getenv("GOMODCACHE") != filepath.Join(scratch, "go-modules") ||
+						os.Getenv("GOCACHEPROG") != "" || os.Getenv(toolcache.PinScratchEnvironment) != "" {
+						return nil, fmt.Errorf("sandbox worker did not receive a private native Go cache: build in scratch=%t, modules in scratch=%t, external program=%t, managed pins=%t",
+							fixtureBuildCache == filepath.Join(scratch, "go-build"),
+							os.Getenv("GOMODCACHE") == filepath.Join(scratch, "go-modules"),
+							os.Getenv("GOCACHEPROG") != "", os.Getenv(toolcache.PinScratchEnvironment) != "")
+					}
+				} else if fixtureBuildCache != shared || os.Getenv("GOMODCACHE") != filepath.Join(shared, "modules") || os.Getenv("GOCACHEPROG") == "" {
+					return nil, errors.New("trusted worker lost its managed Go cache")
+				}
 			}
 			if boot.Run.Request.Mode == "startup_exit" {
 				os.Exit(7)
@@ -121,6 +153,27 @@ func TestLocalWorkerProcess(t *testing.T) {
 		os.Exit(2)
 	}
 	os.Exit(0)
+}
+
+func TestSandboxLaunchChecksCapturedWorkerCapability(t *testing.T) {
+	t.Setenv("DETENT_TEST_LEGACY_CACHE_PROBE", "1")
+	artifacts, publish, _ := localWorkerArtifacts(t)
+	publish("1.0.0")
+	artifact, err := artifacts.Acquire(t.Context(), workerProtocolPreflight)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = artifact.Release() })
+	launch := &localWorkerLaunch{artifact: artifact}
+	run := sshRunner{}
+	request := runnerpkg.RunRequest{Issue: connector.Issue{IsolationPolicy: &isolation.Policy{Tier: isolation.Sandbox}}}
+	if _, err := run.runLocalWorkerLaunch(t.Context(), request, launch); err == nil || !strings.Contains(err.Error(), "verify worker cache isolation") {
+		t.Fatalf("sandbox did not reject a protocol-compatible artifact without the cache capability: %v", err)
+	}
+	request.Issue.IsolationPolicy.Tier = isolation.NativeTrusted
+	if _, err := run.runLocalWorkerLaunch(t.Context(), request, launch); err == nil || !strings.Contains(err.Error(), "requires a configured workspace root") {
+		t.Fatalf("trusted worker could not proceed past capability selection: %v", err)
+	}
 }
 
 type processReleases struct {
@@ -397,6 +450,76 @@ func localWorkerHubWithTransport(t *testing.T, expose func(http.Handler, tracker
 	return scheduler, &clihangNativeClient{NativeClient: workerNative, admin: native, projectPages: projectPages}, connection, workflow, create, revoke
 }
 
+func TestStoppedWorkerReleasesCacheWhenScratchCleanupFails(t *testing.T) {
+	parent := t.TempDir()
+	scratch := filepath.Join(parent, "scratch")
+	if err := os.Mkdir(scratch, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	released := false
+	release := func() error {
+		released = true
+		return nil
+	}
+	if err := cleanupStoppedWorkerScratch(t.Context(), t.TempDir(), scratch, nil, release); err == nil || !released {
+		t.Fatalf("failed cleanup did not release cache ownership: %v, released=%t", err, released)
+	}
+	if _, err := os.Stat(scratch); err != nil {
+		t.Fatalf("failed cleanup changed scratch: %v", err)
+	}
+	if err := cleanupStoppedWorkerScratch(t.Context(), parent, scratch, nil, release); err != nil {
+		t.Fatalf("retry scratch deletion: %v", err)
+	}
+	if _, err := os.Stat(scratch); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("retry left scratch behind: %v", err)
+	}
+}
+
+func TestSandboxWorkerCachesRemainPrivateWithOperatorCacheProgram(t *testing.T) {
+	shared := t.TempDir()
+	config := filepath.Join(t.TempDir(), "go.env")
+	const program = "operator-cache-program"
+	if err := os.WriteFile(config, []byte("GOCACHEPROG="+program+"\nGOMODCACHE="+shared+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"GOCACHE", "GOMODCACHE", "GOCACHEPROG"} {
+		t.Setenv(key, "")
+	}
+	t.Setenv("GOTOOLCHAIN", "local")
+	t.Setenv("GOENV", config)
+	paths := func(tier string, scratch string) toolcache.Paths {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "go", "env", "-json", "GOCACHE", "GOMODCACHE", "GOCACHEPROG")
+		cmd.Dir = scratch
+		private := localWorkerPrivateCache(&isolation.Policy{Tier: tier}, false)
+		procgroup.SetEnvironment(cmd, procgroup.Environment{Variables: localWorkerCacheVariables(t.Context(), scratch, private)})
+		output, err := cmd.Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var result toolcache.Paths
+		if err := json.Unmarshal(output, &result); err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	firstScratch, secondScratch := t.TempDir(), t.TempDir()
+	first, second := paths(isolation.Sandbox, firstScratch), paths(isolation.Sandbox, secondScratch)
+	for _, project := range []struct {
+		scratch string
+		paths   toolcache.Paths
+	}{{firstScratch, first}, {secondScratch, second}} {
+		expected := toolcache.Paths{Build: filepath.Join(project.scratch, "go-build"), Modules: filepath.Join(project.scratch, "go-modules")}
+		if project.paths != expected {
+			t.Fatalf("sandbox Go paths = %+v, want %+v", project.paths, expected)
+		}
+	}
+	trusted := paths(isolation.NativeTrusted, t.TempDir())
+	if trusted.Modules != shared || trusted.Program != program {
+		t.Fatalf("trusted worker lost its configured cache paths: %+v", trusted)
+	}
+}
+
 func testLocalWorkerScenario(t *testing.T, scenario string) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(testenv.WaitContext(t, t.Context()))
@@ -406,6 +529,12 @@ func testLocalWorkerScenario(t *testing.T, scenario string) {
 	for _, name := range []string{"TMPDIR", "TMP", "TEMP"} {
 		t.Setenv(name, scratch)
 	}
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("DETENT_TEST_REQUIRE_PIN_ROOT", filepath.Join(home, ".detent-worker-scratch", "execution"))
 	workflow.Config.Workspace.Root = t.TempDir()
 	descriptor := workflow.Config.Policy
 	artifacts, publish, cacheRoot := localWorkerArtifacts(t)
@@ -428,6 +557,18 @@ func testLocalWorkerScenario(t *testing.T, scenario string) {
 	}
 	run := built.(*sshRunner)
 	run.artifacts = artifacts
+	if managedProjectCacheSupported && scenario == "coexistence" {
+		namespace, err := toolcache.ProjectBuildCacheNamespace()
+		if err != nil {
+			t.Fatal(err)
+		}
+		shared := filepath.Join(namespace, "project")
+		run.buildCache, err = toolcache.NewManaged(ctx, shared, filepath.Join(namespace, "identity"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("DETENT_TEST_SHARED_GO_CACHE", shared)
+	}
 	policyUpdates := make(chan configwatcher.Update)
 	root := t.TempDir()
 	path := filepath.Join(root, "WORKFLOW.md")
@@ -520,6 +661,9 @@ func testLocalWorkerScenario(t *testing.T, scenario string) {
 		}
 		if !found {
 			t.Fatalf("second slot unavailable for %s: %+v", name, candidates)
+		}
+		if run.buildCache != nil && attempt == 0 {
+			issue.IsolationPolicy = &isolation.Policy{Tier: isolation.Sandbox}
 		}
 		execution := scheduler.RunExecution(issue.ID)
 		ready, finish := make(chan struct{}), make(chan struct{})

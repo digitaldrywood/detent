@@ -8,6 +8,14 @@ import (
 	"syscall"
 )
 
+const cacheReadFlags = syscall.O_NOFOLLOW | syscall.O_NONBLOCK
+
+func closeCacheLockOnExec(fd int) { syscall.CloseOnExec(fd) }
+
+func openCacheFile(path string, flags int) (*os.File, error) {
+	return os.OpenFile(path, flags|cacheReadFlags, 0o600)
+}
+
 func tryCacheLock(file *os.File, shared bool) error {
 	mode := syscall.LOCK_EX
 	if shared {

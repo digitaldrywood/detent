@@ -99,5 +99,5 @@ func (b *AgentBackend) RunTurnWithTools(ctx context.Context, req runner.AgentTur
 	if err := os.WriteFile(bounded.toolConfig, config, 0o600); err != nil {
 		return result, err
 	}
-	return bounded.runTurn(lifetime, req, update, false)
+	return bounded.runTurn(ctx, lifetime, req, update, false)
 }

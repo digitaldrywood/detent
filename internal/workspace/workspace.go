@@ -311,16 +311,16 @@ type LocalGitOptions struct {
 type LocalGit struct {
 	cleanupInventory *cleanupInventoryScanner
 
-	commits            commitPolicy
-	uses               *workspaceUses
-	root               string
-	sourceRoot         string
-	autoBranch         bool
-	hooks              Hooks
-	logger             *slog.Logger
-	createMu               *sync.Mutex
-	removeOwnedPath        func(string, string) error
-	scanWorkspacePaths     workspaceProcessScanner
+	commits               commitPolicy
+	uses                  *workspaceUses
+	root                  string
+	sourceRoot            string
+	autoBranch            bool
+	hooks                 Hooks
+	logger                *slog.Logger
+	createMu              *sync.Mutex
+	removeOwnedPath       func(string, string) error
+	scanWorkspacePaths    workspaceProcessScanner
 	retentionCursorMu     sync.Mutex
 	attemptCheckoutCursor string
 	attemptExecCursor     string
@@ -459,8 +459,6 @@ func ReconfigureBackendContext(ctx context.Context, current Backend, kind string
 		uses = previous.uses
 		if next, ok := backend.(*LocalGit); ok {
 			next.createMu = previous.createMu
-			if next.sourceRoot == previous.sourceRoot {
-			}
 			if next.root == previous.root && next.sourceRoot == previous.sourceRoot {
 				next.cleanupInventory = previous.cleanupInventory
 			}
@@ -1920,9 +1918,9 @@ func (l *LocalGit) preserveFailedWorkspace(ctx context.Context, path string, cau
 			slog.Any("error", err),
 		)
 		if preserved {
-			return fmt.Errorf("%w; workspace quarantined at %q but failed to release its branch: %v", cause, quarantinePath, err)
+			return fmt.Errorf("%w; workspace quarantined at %q but failed to release its branch: %s", cause, quarantinePath, err.Error())
 		}
-		return fmt.Errorf("%w; quarantine failed workspace %q: %v", cause, path, err)
+		return fmt.Errorf("%w; quarantine failed workspace %q: %s", cause, path, err.Error())
 	}
 	if !preserved {
 		return cause
@@ -2420,6 +2418,10 @@ func removeWorkspacePath(root string, path string) error {
 }
 
 func PrepareWorkerScratch(ctx context.Context, workspacePath string) (scratchPath string, err error) {
+	return prepareWorkerScratch(ctx, workspacePath, "")
+}
+
+func prepareWorkerScratch(ctx context.Context, workspacePath, validationBase string) (scratchPath string, err error) {
 	workspacePath, err = canonicalExistingPath(workspacePath)
 	if errors.Is(err, fs.ErrNotExist) {
 		return "", fmt.Errorf("%w: resolve worker workspace: %w", ErrMissingWorkspace, err)
@@ -2427,12 +2429,15 @@ func PrepareWorkerScratch(ctx context.Context, workspacePath string) (scratchPat
 	if err != nil {
 		return "", fmt.Errorf("resolve worker workspace: %w", err)
 	}
-	scratchRoot := WorkerScratchRoot(workspacePath)
+	base, scratchRoot := workerScratchBase(), WorkerScratchRoot(workspacePath)
+	if validationBase != "" {
+		base, scratchRoot = validationBase, validationScratchRoot(validationBase, workspacePath)
+	}
 	key := AttemptWorkspaceFromContext(ctx).Key()
 	if key != "" {
 		scratchRoot = filepath.Join(scratchRoot, key)
 	}
-	if err := ensurePrivateDirectories(workerScratchBase(), scratchRoot); err != nil {
+	if err := ensurePrivateDirectories(base, scratchRoot); err != nil {
 		return "", fmt.Errorf("create worker scratch: %w", err)
 	}
 	if key == "" {
@@ -2454,6 +2459,12 @@ func RemoveWorkerScratchRoot(workspacePath string) error {
 	if err := os.RemoveAll(WorkerScratchRoot(workspacePath)); err != nil {
 		return fmt.Errorf("remove worker scratch root: %w", err)
 	}
+	if base, err := ExistingExecutionScratchRoot(); err == nil && base != "" {
+		root := validationScratchRoot(base, bestEffortCanonicalPath(workspacePath))
+		if err := removeReleasedScratch(context.Background(), base, root); err != nil {
+			return fmt.Errorf("remove validation scratch root: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -2465,7 +2476,7 @@ func WorkerArtifactCleanupRoot(workspacePath, cleanupPath string) (string, error
 		return workspacePath, nil
 	}
 	root := bestEffortCanonicalPath(workspacePath)
-	if parent, ok := workpath.WorkerScratchParent(root, cleanupPath); ok {
+	if parent, ok := workerScratchParent(root, cleanupPath); ok {
 		if _, err := validateWorkspacePath(parent, cleanupPath); err != nil {
 			return "", err
 		}
@@ -2477,25 +2488,25 @@ func WorkerArtifactCleanupRoot(workspacePath, cleanupPath string) (string, error
 	return root, nil
 }
 
-func CleanupWorkerScratch(workspacePath string, scratchPath string) error {
+func CleanupWorkerScratch(ctx context.Context, workspacePath, scratchPath string) error {
 	if strings.TrimSpace(scratchPath) == "" {
 		return nil
 	}
 	workspacePath = bestEffortCanonicalPath(workspacePath)
-	scratchRoot, ok := workpath.WorkerScratchParent(workspacePath, scratchPath)
+	scratchRoot, ok := workerScratchParent(workspacePath, scratchPath)
 	if !ok {
 		return fmt.Errorf("remove worker scratch: %w", &PathError{Path: scratchPath, Root: WorkerScratchRoot(workspacePath), Reason: "worker scratch escapes root"})
 	}
 	if _, err := os.Lstat(scratchRoot); errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
-	if err := removeWorkspacePath(scratchRoot, scratchPath); err != nil {
+	if err := removeReleasedScratch(ctx, scratchRoot, scratchPath); err != nil {
 		return fmt.Errorf("remove worker scratch: %w", err)
 	}
 	return nil
 }
 
-func CleanupOwnedPath(root string, path string) error {
+func CleanupOwnedPath(ctx context.Context, root, path string) error {
 	if strings.TrimSpace(root) == "" || strings.TrimSpace(path) == "" {
 		return nil
 	}
@@ -2506,7 +2517,7 @@ func CleanupOwnedPath(root string, path string) error {
 		if _, err := os.Lstat(scratchRoot); errors.Is(err, fs.ErrNotExist) {
 			return nil
 		}
-		if err := removeWorkspacePath(scratchRoot, path); err != nil {
+		if err := removeReleasedScratch(ctx, scratchRoot, path); err != nil {
 			return fmt.Errorf("remove owned path: %w", err)
 		}
 		return nil
@@ -2518,10 +2529,36 @@ func CleanupOwnedPath(root string, path string) error {
 	if err != nil {
 		return fmt.Errorf("resolve cleanup root: %w", err)
 	}
-	if err := removeWorkspacePath(root, path); err != nil {
+	if err := removeReleasedScratch(ctx, root, path); err != nil {
 		return fmt.Errorf("remove owned path: %w", err)
 	}
 	return nil
+}
+
+func removeReleasedScratch(ctx context.Context, root, path string) error {
+	if runtime.GOOS == "darwin" {
+		checked, err := validateWorkspacePath(root, path)
+		if err != nil {
+			return err
+		}
+		if err := detachScratchVolumes(ctx, checked); err != nil {
+			return err
+		}
+	}
+	err := removeWorkspacePath(root, path)
+	if !errors.Is(err, fs.ErrPermission) || runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		return err
+	}
+	path, checkErr := validateWorkspacePath(root, path)
+	if checkErr != nil {
+		return errors.Join(err, checkErr)
+	}
+	ctx, cancel := context.WithTimeout(ctx, failedWorkspacePreservationTimeout)
+	defer cancel()
+	if reclaimErr := toolcache.ReclaimReleasedScratch(ctx, path); reclaimErr != nil {
+		return errors.Join(err, reclaimErr)
+	}
+	return removeWorkspacePath(root, path)
 }
 
 func ReapWorkerArtifactPathProcesses(ctx context.Context, root string, path string, grace time.Duration) (int, error) {
@@ -2529,7 +2566,7 @@ func ReapWorkerArtifactPathProcesses(ctx context.Context, root string, path stri
 		return 0, nil
 	}
 	root = bestEffortCanonicalPath(root)
-	if _, ok := workpath.WorkerScratchParent(root, path); ok {
+	if _, ok := workerScratchParent(root, path); ok {
 		return ReapProcesses(ctx, path, grace)
 	}
 	path, err := validateWorkspacePath(root, path)
@@ -2558,7 +2595,7 @@ func ReapWorkerArtifactProcesses(ctx context.Context, root string, path string, 
 	if err != nil {
 		return 0, err
 	}
-	if _, ok := workpath.WorkerScratchParent(root, path); ok {
+	if _, ok := workerScratchParent(root, path); ok {
 		return ReapProcesses(ctx, path, grace)
 	}
 	path, err = validateWorkspacePath(root, path)
@@ -2888,8 +2925,12 @@ func canonicalGitMetadataPath(path string) (string, error) {
 }
 
 func hookEnv(info Info, issue Issue, stripGitHubTokens bool) []string {
-	env := make([]string, 0, len(os.Environ())+len(workspaceEnvironmentKeys))
-	for _, entry := range os.Environ() {
+	return workspaceCommandEnvironment(os.Environ(), info, issue, stripGitHubTokens)
+}
+
+func workspaceCommandEnvironment(inherited []string, info Info, issue Issue, stripGitHubTokens bool) []string {
+	env := make([]string, 0, len(inherited)+len(workspaceEnvironmentKeys))
+	for _, entry := range inherited {
 		key, _, _ := strings.Cut(entry, "=")
 		if key == hookproc.HookOwnerKey || stripGitHubTokens && isGitHubTokenKey(key) {
 			continue

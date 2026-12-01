@@ -2,22 +2,39 @@ package toolcache
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/digitaldrywood/detent/internal/procgroup"
 )
 
 type Managed struct {
-	root    string
-	program string
+	root           string
+	maintenance    string
+	program        string
+	pinsMu         sync.Mutex
+	pinScratch     []*trackedPinScratch
+	nextPinScratch int
 }
 
 type managedContextKey struct{}
 type consumerContextKey struct{}
 type waitObserverContextKey struct{}
+
+type cacheConsumer struct {
+	root string
+	lock *os.File
+}
 
 func (m *Managed) WithContext(ctx context.Context) context.Context {
 	if m == nil {
@@ -49,7 +66,16 @@ func NewManaged(ctx context.Context, root, owner string) (cache *Managed, err er
 	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return nil, errors.Join(errors.New("managed Go build cache must be an owned directory"), err)
 	}
-	cache = &Managed{root: filepath.Clean(root)}
+	root = filepath.Clean(root)
+	maintenance := root + ".maintenance"
+	if err := os.Mkdir(maintenance, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+		return nil, fmt.Errorf("create cache maintenance directory: %w", err)
+	}
+	info, err = os.Lstat(maintenance)
+	if err != nil || !info.IsDir() {
+		return nil, errors.Join(errors.New("cache maintenance path must be a directory"), err)
+	}
+	cache = &Managed{root: root, maintenance: maintenance}
 	executable, err := os.Executable()
 	if err != nil {
 		return nil, fmt.Errorf("resolve cache program: %w", err)
@@ -63,14 +89,24 @@ func NewManaged(ctx context.Context, root, owner string) (cache *Managed, err er
 		return nil, err
 	}
 	defer func() { err = errors.Join(err, lock.Close()) }()
-	marker := filepath.Join(root, ".detent-owner")
-	_, err = os.ReadFile(marker)
-	if errors.Is(err, os.ErrNotExist) {
-		if err := os.WriteFile(marker, []byte(filepath.Clean(owner)+"\n"), 0o600); err != nil {
-			return nil, err
+	marker := filepath.Join(maintenance, ".detent-owner")
+	file, err := os.OpenFile(marker, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	switch {
+	case err == nil:
+		_, writeErr := file.WriteString(filepath.Clean(owner) + "\n")
+		if err := errors.Join(writeErr, file.Close()); err != nil {
+			return nil, fmt.Errorf("write cache owner marker: %w", err)
 		}
-	} else if err != nil {
-		return nil, err
+	case errors.Is(err, os.ErrExist):
+		info, err := os.Lstat(marker)
+		if err != nil {
+			return nil, fmt.Errorf("inspect cache owner marker: %w", err)
+		}
+		if !info.Mode().IsRegular() {
+			return nil, errors.New("cache owner marker must be a regular file")
+		}
+	default:
+		return nil, fmt.Errorf("create cache owner marker: %w", err)
 	}
 	return cache, nil
 }
@@ -87,16 +123,48 @@ func ManagedBuildFromContext(ctx context.Context) string {
 }
 
 func (m *Managed) Use(ctx context.Context) (context.Context, func() error, error) {
-	if m == nil || ctx.Value(consumerContextKey{}) == m.root {
+	if m == nil {
 		return ctx, func() error { return nil }, nil
 	}
-	if err := ctx.Err(); err != nil {
+	if consumer, ok := ctx.Value(consumerContextKey{}).(cacheConsumer); ok && consumer.root == m.root {
+		return ctx, func() error { return nil }, nil
+	}
+	lock, err := m.lock(ctx, "consumers", true)
+	if err != nil {
 		return ctx, nil, err
 	}
 	if info, err := os.Stat(m.root); err != nil || !info.IsDir() {
-		return ctx, nil, errors.Join(errors.New("managed cache unavailable"), err)
+		return ctx, nil, errors.Join(errors.New("managed cache unavailable"), err, lock.Close())
 	}
-	return context.WithValue(m.WithContext(ctx), consumerContextKey{}, m.root), func() error { return nil }, nil
+	if runtime.GOOS == "darwin" {
+		var epoch [16]byte
+		_, _ = rand.Read(epoch[:])
+		if _, err := lock.WriteAt(epoch[:], 0); err != nil {
+			return ctx, nil, errors.Join(fmt.Errorf("mark cache consumer change: %w", err), lock.Close())
+		}
+	}
+	return context.WithValue(m.WithContext(ctx), consumerContextKey{}, cacheConsumer{root: m.root, lock: lock}), sync.OnceValue(lock.Close), nil
+}
+
+const consumerLockEnvironment = "DETENT_GO_CACHE_CONSUMER_FD"
+
+func InheritConsumerLock(ctx context.Context, cmd *exec.Cmd) {
+	if consumer, ok := ctx.Value(consumerContextKey{}).(cacheConsumer); ok {
+		fd := 3 + len(cmd.ExtraFiles)
+		cmd.ExtraFiles = append(cmd.ExtraFiles, consumer.lock)
+		procgroup.SetEnvironment(cmd, procgroup.Environment{Variables: map[string]string{consumerLockEnvironment: strconv.Itoa(fd)}})
+	}
+}
+
+func RetainInheritedConsumerLock() error {
+	value := os.Getenv(consumerLockEnvironment)
+	if value == "" {
+		return nil
+	}
+	if fd, err := strconv.Atoi(value); err == nil && fd >= 3 {
+		closeCacheLockOnExec(fd)
+	}
+	return os.Unsetenv(consumerLockEnvironment)
 }
 
 func ManagedEnvironment(ctx context.Context) map[string]string {
@@ -104,11 +172,60 @@ func ManagedEnvironment(ctx context.Context) map[string]string {
 	if !ok || cache == nil {
 		return nil
 	}
-	return map[string]string{"GOCACHE": cache.root, "GOCACHEPROG": cache.program}
+	variables := map[string]string{"GOCACHE": cache.root, "GOCACHEPROG": cache.program}
+	if modules := managedModuleCache(cache.root); modules != "" {
+		variables["GOMODCACHE"] = modules
+	}
+	return variables
+}
+
+func managedModuleCache(root string) string {
+	if runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
+		return filepath.Join(root, "modules")
+	}
+	return ""
+}
+
+func WorkerBuildCache(ctx context.Context) string {
+	if root := ManagedBuildFromContext(ctx); root != "" {
+		return root
+	}
+	if os.Getenv(PinScratchEnvironment) != "" && os.Getenv("GOCACHEPROG") != "" {
+		return os.Getenv("GOCACHE")
+	}
+	return ""
+}
+
+func ManagedProgramExecutable(program string) (string, bool) {
+	path, ok := strings.CutPrefix(program, `"`)
+	if !ok {
+		return "", false
+	}
+	path, tail, ok := strings.Cut(path, `" `)
+	return path, ok && tail == ProgramArgument && filepath.IsAbs(path)
+}
+
+func ValidationEnvironment(ctx context.Context, scratch string) (map[string]string, error) {
+	if WorkerBuildCache(ctx) == "" {
+		return map[string]string{}, nil
+	}
+	variables := ManagedEnvironment(ctx)
+	if variables == nil {
+		variables = map[string]string{"GOCACHEPROG": os.Getenv("GOCACHEPROG")}
+	}
+	root, err := os.MkdirTemp(scratch, "go-validation-")
+	if err != nil {
+		return nil, fmt.Errorf("create isolated validation Go cache: %w", err)
+	}
+	variables["GOCACHE"] = root
+	variables[PinScratchEnvironment] = scratch
+	return variables, nil
 }
 
 func (m *Managed) Maintain(ctx context.Context, policy Policy, now time.Time) (report Report, err error) {
+	reapErr := m.retireScratchPins(ctx)
 	defer func() {
+		err = errors.Join(err, reapErr)
 		if err != nil {
 			report.Error = err.Error()
 		}
@@ -127,27 +244,51 @@ func (m *Managed) Maintain(ctx context.Context, policy Policy, now time.Time) (r
 	if queue == nil {
 		return busy()
 	}
-	defer func() {
-		if queue != nil {
-			err = errors.Join(err, queue.Close())
-		}
-	}()
-	usage, err := m.tryLock(ctx, "consumers", false)
-	if err != nil {
-		return report, err
-	}
-	if usage == nil {
-		err = queue.Close()
-		queue = nil
-		if err != nil {
-			return report, err
-		}
-		return busy()
-	}
-	defer func() { err = errors.Join(err, usage.Close()) }()
+	defer func() { err = errors.Join(err, queue.Close()) }()
 
 	_, err = trim(ctx, m.root, policy, now, &report, true)
 	return report, err
+}
+
+func (s *InactiveReclaimer) Reclaim(ctx context.Context, root string, bytes int64) (reclaimed int64, done bool, err error) {
+	m := &Managed{root: root, maintenance: root + ".maintenance"}
+	info, err := os.Lstat(filepath.Join(m.maintenance, ".detent-owner"))
+	if errors.Is(err, os.ErrNotExist) || err == nil && !info.Mode().IsRegular() {
+		return 0, true, nil
+	}
+	if err != nil {
+		return 0, true, err
+	}
+	queue, err := m.tryLock(ctx, "admission", false)
+	if err != nil || queue == nil {
+		return 0, true, err
+	}
+	defer func() { err = errors.Join(err, queue.Close()) }()
+	consumers, err := m.tryLock(ctx, "consumers", false)
+	if err != nil || consumers == nil {
+		return 0, true, err
+	}
+	defer func() { err = errors.Join(err, consumers.Close()) }()
+	if runtime.GOOS == "darwin" {
+		epoch, err := readCacheConsumerEpoch(consumers)
+		if err != nil {
+			return 0, true, err
+		}
+		if s.root != root || s.consumerEpoch != epoch {
+			if err := s.Close(); err != nil {
+				return 0, true, err
+			}
+			s.consumerEpoch = epoch
+		}
+	}
+	return s.reclaim(ctx, root, bytes)
+}
+
+func readCacheConsumerEpoch(lock *os.File) (epoch [16]byte, err error) {
+	if n, err := lock.ReadAt(epoch[:], 0); err != nil && (n != 0 || !errors.Is(err, io.EOF)) {
+		return epoch, fmt.Errorf("read cache consumer change: %w", err)
+	}
+	return epoch, nil
 }
 
 func (m *Managed) lock(ctx context.Context, name string, shared bool) (*os.File, error) {
@@ -181,9 +322,13 @@ func (m *Managed) tryLock(ctx context.Context, name string, shared bool) (*os.Fi
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	file, err := os.OpenFile(filepath.Join(m.root, ".detent-"+name+".lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	file, err := openCacheFile(filepath.Join(m.maintenance, ".detent-"+name+".lock"), os.O_CREATE|os.O_RDWR)
 	if err != nil {
 		return nil, err
+	}
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, errors.Join(errors.New("cache maintenance lock must be a regular file"), err, file.Close())
 	}
 	if err := tryCacheLock(file, shared); errors.Is(err, errCacheInUse) {
 		return nil, file.Close()

@@ -183,6 +183,8 @@ func systemdUnit(cfg Config) string {
 		"",
 		"[Service]",
 		"Type=simple",
+		"Delegate=memory pids",
+		"DelegateSubgroup=detent-runner",
 		"Environment=\"PATH=" + systemdEscape(cfg.Path) + "\"",
 		"Environment=" + systemdQuote(ManagerEnvironment+"="+string(ManagerSystemd)),
 		"ExecStart=" + strings.Join(execStartParts, " "),

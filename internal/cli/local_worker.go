@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/config"
+	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/procstart"
 	runnerpkg "github.com/digitaldrywood/detent/internal/runner"
@@ -27,16 +29,25 @@ import (
 )
 
 func workerProtocolPreflight(ctx context.Context, path string) error {
+	return checkWorkerProbe(ctx, func(ctx context.Context) (*exec.Cmd, error) {
+		return detentupdate.ReleaseCommand(ctx, path, SSHProbeArgument), nil
+	}, strconv.Itoa(runnerpkg.SSHProtocolVersion))
+}
+
+func checkWorkerProbe(ctx context.Context, command func(context.Context) (*exec.Cmd, error), expected string) error {
 	probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	cmd := detentupdate.ReleaseCommand(probeCtx, path, SSHProbeArgument)
+	cmd, err := command(probeCtx)
+	if err != nil {
+		return err
+	}
 	procgroup.Configure(probeCtx, cmd)
 	cmd.WaitDelay = time.Second
 	output, err := commandshell.CommandOutput(probeCtx, cmd, false)
 	if err != nil {
 		return fmt.Errorf("probe worker protocol: %w", err)
 	}
-	if strings.TrimSpace(string(output)) != strconv.Itoa(runnerpkg.SSHProtocolVersion) {
+	if strings.TrimSpace(string(output)) != expected {
 		return detentupdate.ErrWorkerProtocolIncompatible
 	}
 	return nil
@@ -66,6 +77,7 @@ func prepareAcknowledgedWorker(parentCtx, launchCtx context.Context, request *ru
 	prepare := request.PrepareRun
 	request.PrepareRun = nil
 	initialWorkspace := request.AttemptWorkspace
+	initialSandbox := sandboxWorker(request.Issue.IsolationPolicy)
 	if err := prepare(parentCtx, request); err != nil {
 		return false, err
 	}
@@ -73,7 +85,7 @@ func prepareAcknowledgedWorker(parentCtx, launchCtx context.Context, request *ru
 	if !ok {
 		return false, runnerpkg.ErrExecutionAuthorityUnavailable
 	}
-	if current.AttemptWorkspace() != initialWorkspace {
+	if current.AttemptWorkspace() != initialWorkspace || sandboxWorker(request.Issue.IsolationPolicy) != initialSandbox {
 		return true, closeWorker()
 	}
 	if err := launchCtx.Err(); err != nil {
@@ -81,6 +93,43 @@ func prepareAcknowledgedWorker(parentCtx, launchCtx context.Context, request *ru
 	}
 	boot.Run = runnerpkg.NewSSHRunRequest(*request)
 	return false, nil
+}
+
+func cleanupStoppedWorkerScratch(ctx context.Context, root, scratch string, finishErr error, release func() error) error {
+	releaseErr := release()
+	if finishErr != nil {
+		return errors.Join(finishErr, releaseErr)
+	}
+	return errors.Join(workspace.CleanupOwnedPath(ctx, root, scratch), releaseErr)
+}
+
+func localWorkerPrivateCache(policy *isolation.Policy, managed bool) bool {
+	if policy == nil {
+		return managed
+	}
+	return sandboxWorker(policy)
+}
+
+func sandboxWorker(policy *isolation.Policy) bool {
+	return policy != nil && policy.Tier == isolation.Sandbox
+}
+
+func localWorkerCacheVariables(ctx context.Context, scratch string, private bool) map[string]string {
+	if private {
+		return map[string]string{
+			"GOCACHE":                       filepath.Join(scratch, "go-build"),
+			"GOMODCACHE":                    filepath.Join(scratch, "go-modules"),
+			"GOCACHEPROG":                   "",
+			"GOENV":                         "off",
+			toolcache.PinScratchEnvironment: "",
+		}
+	}
+	variables := toolcache.ManagedEnvironment(ctx)
+	if variables == nil {
+		return map[string]string{toolcache.PinScratchEnvironment: ""}
+	}
+	variables[toolcache.PinScratchEnvironment] = scratch
+	return variables
 }
 
 func (r *sshRunner) runLocalWorkerLaunch(ctx context.Context, request runnerpkg.RunRequest, captured *localWorkerLaunch) (result runnerpkg.RunResult, runErr error) {
@@ -160,12 +209,26 @@ func (r *sshRunner) runLocalWorkerLaunch(ctx context.Context, request runnerpkg.
 	if err != nil {
 		return result, r.hostFailure("local", fmt.Errorf("select execution worker: %w", err))
 	}
-	cacheCtx, releaseCache, err := r.buildCache.Use(ctx)
+	buildCache := r.buildCache
+	claimIsolation := request.Issue.IsolationPolicy
+	if sandboxWorker(claimIsolation) {
+		err := checkWorkerProbe(ctx, func(ctx context.Context) (*exec.Cmd, error) {
+			return artifact.Command(ctx, SSHProbeArgument, SSHCacheIsolationCapability)
+		}, SSHCacheIsolationCapability)
+		if err != nil {
+			return result, errors.Join(r.hostFailure("local", fmt.Errorf("verify worker cache isolation: %w", err)), artifact.Release())
+		}
+	}
+	privateCache := localWorkerPrivateCache(claimIsolation, buildCache != nil)
+	if privateCache {
+		buildCache = nil
+	}
+	cacheCtx, releaseCache, err := buildCache.Use(ctx)
 	if err != nil {
 		return result, errors.Join(r.hostFailure("local", err), artifact.Release())
 	}
-	scratchRoot := strings.TrimSpace(workflow.Config.Workspace.Root)
-	var scratch string
+	var scratchRoot, scratch string
+	untrackPins := func() error { return nil }
 	var releaseScratch func()
 	releaseScratchLease := func() {
 		if releaseScratch != nil {
@@ -176,22 +239,37 @@ func (r *sshRunner) runLocalWorkerLaunch(ctx context.Context, request runnerpkg.
 	}
 	defer func() {
 		if artifact != nil {
-			runErr = errors.Join(runErr, artifact.Release(), releaseCache())
+			runErr = errors.Join(runErr, artifact.Release(), releaseCache(), untrackPins())
 			if scratch != "" {
-				runErr = errors.Join(runErr, workspace.CleanupOwnedPath(scratchRoot, scratch))
+				runErr = errors.Join(runErr, workspace.CleanupOwnedPath(buildCache.WithContext(context.WithoutCancel(parentCtx)), scratchRoot, scratch))
 			}
 			releaseScratchLease()
+			if fenced && (r.buildCache != nil || privateCache) && scratch != "" {
+				runErr = errors.Join(runErr, request.AttemptWorkspace.RemoveEmptyExecutionScratch(scratchRoot))
+			}
 		}
 	}()
+	scratchRoot = strings.TrimSpace(workflow.Config.Workspace.Root)
 	if scratchRoot == "" {
 		return result, r.hostFailure("local", errors.New("execution worker requires a configured workspace root"))
 	}
-	if err := os.MkdirAll(scratchRoot, 0o700); err != nil {
-		return result, r.hostFailure("local", err)
+	var pinRoot string
+	if managedProjectCacheSupported {
+		pinRoot, err = workspace.PrepareExecutionScratchRoot()
 	}
-	scratchRoot, err = filepath.EvalSymlinks(scratchRoot)
 	if err != nil {
 		return result, r.hostFailure("local", err)
+	}
+	if r.buildCache != nil || privateCache && managedProjectCacheSupported {
+		scratchRoot = pinRoot
+	} else {
+		if err := os.MkdirAll(scratchRoot, 0o700); err != nil {
+			return result, r.hostFailure("local", err)
+		}
+		scratchRoot, err = filepath.EvalSymlinks(scratchRoot)
+		if err != nil {
+			return result, r.hostFailure("local", err)
+		}
 	}
 	if fenced {
 		request.AttemptWorkspace = workerExecution.AttemptWorkspace()
@@ -202,6 +280,18 @@ func (r *sshRunner) runLocalWorkerLaunch(ctx context.Context, request runnerpkg.
 	if err != nil {
 		return result, r.hostFailure("local", err)
 	}
+	executionScratch := scratch
+	if privateCache {
+		executionScratch, err = workspace.PrepareIsolatedScratchVolume(ctx, scratchRoot, scratch)
+		if err != nil {
+			return result, r.hostFailure("local", err)
+		}
+	}
+	releaseScratchPins, err := buildCache.TrackPinScratch(executionScratch)
+	if err != nil {
+		return result, r.hostFailure("local", fmt.Errorf("track cache pin scratch: %w", err))
+	}
+	untrackPins = releaseScratchPins
 	if request.Execution != nil {
 		guarded, stop, err := request.Execution.Guard(ctx)
 		if err != nil {
@@ -225,10 +315,27 @@ func (r *sshRunner) runLocalWorkerLaunch(ctx context.Context, request runnerpkg.
 		cancel()
 		return result, err
 	}
-	if variables := toolcache.ManagedEnvironment(cacheCtx); len(variables) > 0 {
-		procgroup.SetEnvironment(cmd, procgroup.Environment{Variables: variables})
+	variables := localWorkerCacheVariables(cacheCtx, executionScratch, privateCache)
+	variables[toolcache.PinScratchRootEnvironment] = pinRoot
+	if managedProjectCacheSupported {
+		namespace, err := toolcache.ProjectBuildCacheNamespace()
+		if err != nil {
+			cancel()
+			return result, r.hostFailure("local", err)
+		}
+		variables[toolcache.BuildCacheNamespaceEnvironment] = namespace
 	}
-	procgroup.SetTempDir(cmd, scratch)
+	procgroup.SetEnvironment(cmd, procgroup.Environment{Variables: variables})
+	toolcache.InheritConsumerLock(cacheCtx, cmd)
+	procgroup.SetTempDir(cmd, executionScratch)
+	if privateCache {
+		releaseMemory, err := workspace.ConfigureIsolatedWorkerScratch(cmd, scratchRoot, executionScratch)
+		if err != nil {
+			cancel()
+			return result, r.hostFailure("local", err)
+		}
+		defer func() { runErr = errors.Join(runErr, releaseMemory()) }()
+	}
 	procgroup.Configure(processCtx, cmd)
 	input, err := cmd.StdinPipe()
 	if err != nil {
@@ -295,14 +402,20 @@ func (r *sshRunner) runLocalWorkerLaunch(ctx context.Context, request runnerpkg.
 		if groupErr != nil {
 			groupErr = procgroup.Cleanup(groupID)
 		}
-		if closeErr == nil && groupErr == nil {
-			defer releaseScratchLease()
+		if groupErr != nil {
+			return errors.Join(closeErr, finishErr, groupErr)
 		}
-		if err := errors.Join(closeErr, finishErr, groupErr); err != nil {
+		defer releaseScratchLease()
+		if err := cleanupStoppedWorkerScratch(buildCache.WithContext(closeCtx), scratchRoot, scratch, errors.Join(closeErr, finishErr), func() error {
+			return errors.Join(untrackPins(), releaseCache())
+		}); err != nil {
 			return err
 		}
-		if err := workspace.CleanupOwnedPath(scratchRoot, scratch); err != nil {
-			return err
+		releaseScratchLease()
+		if fenced && (r.buildCache != nil || privateCache) {
+			if err := request.AttemptWorkspace.RemoveEmptyExecutionScratch(scratchRoot); err != nil {
+				return err
+			}
 		}
 		if retireWorker != nil {
 			retireCtx, cancel := context.WithTimeout(closeCtx, 10*time.Second)
@@ -311,7 +424,7 @@ func (r *sshRunner) runLocalWorkerLaunch(ctx context.Context, request runnerpkg.
 				return err
 			}
 		}
-		return errors.Join(ownedArtifact.Release(), releaseCache())
+		return ownedArtifact.Release()
 	}
 	var workerOwner runnerpkg.WorkerLifetimeExecution
 	workerClosed := false
@@ -329,7 +442,7 @@ func (r *sshRunner) runLocalWorkerLaunch(ctx context.Context, request runnerpkg.
 	launch := &tracker.NativeWorkerLaunch{ExecutionVersion: ownedArtifact.Status.LatestVersion, ExecutionCommit: ownedArtifact.Status.LatestCommit,
 		ExecutionSHA256: ownedArtifact.Status.BinarySHA256, ControlVersion: ownedArtifact.Status.CurrentVersion,
 		PolicyID: boot.Policy.ID, PolicyRevision: boot.Policy.SourceRevision, Protocol: runnerpkg.SSHProtocolVersion, SelectedAt: selectedAt,
-		PID: identity.PID, GroupID: identity.GroupID, ProcessStart: identity.StartedAt}
+		PID: identity.PID, GroupID: identity.GroupID, ProcessStart: identity.StartedAt, ScratchRoot: scratchRoot}
 	observation := tracker.NativeRuntimeObservation{WorkerLaunch: launch, LocalAttemptID: request.WorkAttemptID, Generation: request.Generation, Phase: phase, HeartbeatAt: time.Now().UTC()}
 	if fenced {
 		startKey, err := procstart.Identity(identity.PID)

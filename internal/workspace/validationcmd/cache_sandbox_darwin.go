@@ -1,0 +1,133 @@
+package validationcmd
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"golang.org/x/sys/unix"
+)
+
+func buildCacheSandbox(ctx context.Context, cmd *exec.Cmd, boundaries []buildCacheBoundary, writable, readOnly []string, _ string) (func() error, error) {
+	const path = "/usr/bin/sandbox-exec"
+	processLimit, err := validationProcessLimit()
+	if err != nil {
+		return nil, err
+	}
+	var profile strings.Builder
+	profile.WriteString("(version 1)(allow default)(deny ipc-sysv-msg ipc-sysv-sem ipc-sysv-shm ipc-posix-sem* ipc-posix-shm*)(deny process-info*)(allow process-info* (target same-sandbox))(deny signal)(allow signal (target same-sandbox))(deny file-read* file-write* file-map-executable)(allow file-read* (literal \"/\"))")
+	profile.WriteString(`(allow syscall-unix)(deny syscall-unix
+		(syscall-number SYS_msgsys SYS_msgctl SYS_msgget SYS_msgsnd SYS_msgrcv SYS_msgsnd_nocancel SYS_msgrcv_nocancel
+		 SYS_semsys SYS_semctl SYS_semget SYS_semop SYS_shmsys SYS_shmat SYS_shmctl SYS_shmdt SYS_shmget SYS_sem_open
+		 SYS_link SYS_linkat))
+		(deny sysctl-read)
+		(allow sysctl-read (sysctl-name-prefix "hw.") (sysctl-name "kern.ostype" "kern.osrelease" "kern.osversion" "kern.argmax"))
+		(deny mach-lookup mach-register)
+		(allow mach-lookup (global-name
+		 "com.apple.system.opendirectoryd.libinfo"
+		 "com.apple.trustd" "com.apple.trustd.agent" "com.apple.TrustEvaluationAgent"))
+		(deny network-outbound network-bind network-inbound)`)
+	profile.WriteString("(allow network-outbound network-bind network-inbound (subpath " + strconv.Quote(writable[0]) + "))")
+	metadata := make(map[string]struct{})
+	allowTraversal := func(path string) {
+		for parent := filepath.Dir(path); ; parent = filepath.Dir(parent) {
+			if _, seen := metadata[parent]; seen {
+				break
+			}
+			metadata[parent] = struct{}{}
+			profile.WriteString("(allow file-read-metadata (literal " + strconv.Quote(parent) + "))")
+			if filepath.Dir(parent) == parent {
+				break
+			}
+		}
+	}
+	for _, dir := range []string{
+		"/System/Library", "/private/var/select", "/usr/bin", "/usr/sbin", "/usr/lib", "/usr/libexec", "/usr/include", "/usr/share", "/bin", "/sbin",
+		"/usr/local/bin", "/usr/local/go", "/usr/local/lib", "/usr/local/include", "/usr/local/share",
+		"/Library/Developer/CommandLineTools",
+		"/Applications/Xcode.app/Contents/Developer",
+		"/opt/homebrew/bin", "/opt/homebrew/sbin", "/opt/homebrew/lib", "/opt/homebrew/Cellar", "/opt/homebrew/opt", "/opt/homebrew/share",
+	} {
+		allowTraversal(dir)
+		profile.WriteString("(allow file-read* file-map-executable (subpath " + strconv.Quote(dir) + "))")
+	}
+	for _, file := range []string{"/private/etc/hosts", "/private/etc/resolv.conf", "/private/etc/localtime", "/private/etc/ssl/cert.pem", "/opt/homebrew/etc/ca-certificates/cert.pem"} {
+		allowTraversal(file)
+		profile.WriteString("(allow file-read* (literal " + strconv.Quote(file) + "))")
+	}
+	for _, file := range []string{"/dev/null", "/dev/zero", "/dev/urandom", "/dev/random"} {
+		allowTraversal(file)
+		profile.WriteString("(allow file-read* file-write* (literal " + strconv.Quote(file) + "))")
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		for _, root := range []string{".local/share/detent/toolchains", ".local/share/detent-toolchains"} {
+			dir := filepath.Join(home, root)
+			allowTraversal(dir)
+			profile.WriteString("(allow file-read* file-map-executable (subpath " + strconv.Quote(dir) + "))")
+		}
+	}
+	for _, dir := range readOnly {
+		dir, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			return nil, err
+		}
+		allowTraversal(dir)
+		profile.WriteString("(allow file-read* file-map-executable (subpath " + strconv.Quote(dir) + "))")
+	}
+	for _, dir := range writable {
+		allowTraversal(dir)
+		profile.WriteString("(allow file-read* file-write* file-map-executable (subpath " + strconv.Quote(dir) + "))")
+	}
+	if protectsReviewSource(ctx) {
+		checkout, err := filepath.EvalSymlinks(cmd.Dir)
+		if err != nil {
+			return nil, fmt.Errorf("resolve reviewed checkout: %w", err)
+		}
+		profile.WriteString("(deny file-write* (subpath " + strconv.Quote(filepath.Join(checkout, ".git")) + "))")
+		for _, dir := range []string{checkout, writable[0]} {
+			profile.WriteString("(deny file-write-unlink (literal " + strconv.Quote(dir) + "))")
+		}
+	}
+	profile.WriteString("(deny file-write-flags file-write-acl)")
+	ancestors := make(map[string]struct{})
+	for _, boundary := range boundaries {
+		scope := "(subpath " + strconv.Quote(boundary.namespace) + ")"
+		if boundary.scratch != "" {
+			scope = "(require-all " + scope + " (require-not (subpath " + strconv.Quote(boundary.scratch) + ")))"
+		}
+		profile.WriteString("(deny file-read* file-write* file-map-executable " + scope + ")")
+		for parent := filepath.Dir(boundary.namespace); filepath.Dir(parent) != parent; parent = filepath.Dir(parent) {
+			if _, ok := ancestors[parent]; !ok {
+				ancestors[parent] = struct{}{}
+				profile.WriteString("(deny file-write* (literal " + strconv.Quote(parent) + "))")
+			}
+		}
+	}
+	profile.WriteString("(deny syscall-unix (syscall-number SYS_setrlimit))")
+	const launch = `set -eu; ulimit -u "$1"; shift; exec "$@"`
+	wrapCacheSandbox(cmd, "/bin/sh", []string{"/bin/sh", "-c", launch, "validation-process-limit",
+		strconv.FormatUint(processLimit, 10), path, "-p", profile.String()})
+	return func() error { return nil }, nil
+}
+
+func validationProcessLimit() (uint64, error) {
+	accountLimit, err := unix.SysctlUint32("kern.maxprocperuid")
+	if err != nil {
+		return 0, fmt.Errorf("read validation account process capacity: %w", err)
+	}
+	var inherited unix.Rlimit
+	if err := unix.Getrlimit(unix.RLIMIT_NPROC, &inherited); err != nil {
+		return 0, fmt.Errorf("read validation process limit: %w", err)
+	}
+	limit := min(uint64(accountLimit), inherited.Cur)
+	reserve := max(limit/8, 16)
+	if limit <= reserve {
+		return 0, errors.New("insufficient account process capacity for validation")
+	}
+	return limit - reserve, nil
+}

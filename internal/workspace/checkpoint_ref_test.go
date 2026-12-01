@@ -223,7 +223,7 @@ func TestAttemptPrivateCheckoutRecoversLegacyCheckpoint(t *testing.T) {
 		if filepath.Dir(scratch) != filepath.Join(WorkerScratchRoot(legacy.Path), identity.Key()) {
 			t.Fatalf("scratch %s lacks private attempt parent", scratch)
 		}
-		if err := CleanupWorkerScratch(legacy.Path, scratch); err != nil {
+		if err := CleanupWorkerScratch(t.Context(), legacy.Path, scratch); err != nil {
 			t.Fatal(err)
 		}
 	}

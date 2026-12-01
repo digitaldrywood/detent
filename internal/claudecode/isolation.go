@@ -40,7 +40,31 @@ func isolationSettings(p isolation.Policy, toolAddress string) (map[string]any, 
 	sandbox["excludedCommands"] = []string{}
 	sandbox["enableWeakerNestedSandbox"] = false
 	sandbox["allowAppleEvents"] = false
-	sandbox["filesystem"] = map[string]any{"allowWrite": p.WritableRoots, "denyRead": []string{"~/.ssh", "~/.aws", "~/Library/Keychains", "/Library/Keychains"}, "disabled": false}
+	denyRead := []string{"~/.ssh", "~/.aws", "~/Library/Keychains", "/Library/Keychains"}
+	denyTools := []string{"Read(~/.ssh/**)", "Read(~/.aws/**)", "Read(~/Library/Keychains/**)", "Read(//Library/Keychains/**)"}
+	filesystem := map[string]any{"allowWrite": p.WritableRoots, "disabled": false}
+	var allowRead []string
+	if namespace := p.CacheNamespace(); namespace != "" {
+		denyRead = append(denyRead, namespace)
+	}
+	if p.BuildCache != "" {
+		allowRead = append(allowRead, p.BuildCache)
+		filesystem["denyWrite"] = []string{p.BuildCache + ".maintenance"}
+	}
+	if p.PinScratchRoot != "" {
+		denyRead = append(denyRead, p.PinScratchRoot)
+		for _, root := range p.WritableRoots {
+			if isolation.Within(p.PinScratchRoot, root) {
+				allowRead = append(allowRead, root)
+			}
+		}
+	}
+	if p.CacheNamespace() != "" || p.PinScratchRoot != "" {
+		denyTools = append(denyTools, "Read", "Glob", "Grep")
+		filesystem["allowRead"] = allowRead
+	}
+	filesystem["denyRead"] = denyRead
+	sandbox["filesystem"] = filesystem
 	domains := isolation.Domains()
 	domains = append(domains, p.ExtraNetworkDomains...)
 	if toolAddress != "" {
@@ -50,7 +74,7 @@ func isolationSettings(p isolation.Policy, toolAddress string) (map[string]any, 
 		domains = append(domains, "localhost", "127.0.0.1", "::1")
 	}
 	sandbox["network"] = map[string]any{"allowedDomains": domains, "allowUnixSockets": sockets, "allowAllUnixSockets": false, "allowLocalBinding": p.AllowLocalBinding, "strictAllowlist": true}
-	settings["permissions"] = map[string]any{"disableBypassPermissionsMode": "disable", "deny": []string{"Read(~/.ssh/**)", "Read(~/.aws/**)", "Read(~/Library/Keychains/**)", "Read(//Library/Keychains/**)"}}
+	settings["permissions"] = map[string]any{"disableBypassPermissionsMode": "disable", "deny": denyTools}
 	return settings, nil
 }
 

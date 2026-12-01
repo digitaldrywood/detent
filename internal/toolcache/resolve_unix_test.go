@@ -15,9 +15,10 @@ func TestResolveNeutralToolchain(t *testing.T) {
 	t.Setenv("PATH", root)
 	t.Setenv("GOCACHE", "")
 	t.Setenv("GOMODCACHE", "")
+	t.Setenv("GOCACHEPROG", "")
 	t.Setenv("GOTOOLCHAIN", "go1.99")
 	t.Setenv("TMPDIR", t.TempDir())
-	script := "#!/bin/sh\n[ \"$GOTOOLCHAIN\" = local ] || exit 1\n[ \"$PWD\" -ef \"$TMPDIR\" ] || exit 1\nprintf '%s' '{\"GOCACHE\":\"/discovered/build\",\"GOMODCACHE\":\"/discovered/mod\"}'\n"
+	script := "#!/bin/sh\n[ \"$GOTOOLCHAIN\" = local ] || exit 1\n[ \"$PWD\" -ef \"$TMPDIR\" ] || exit 1\nprintf '%s' '{\"GOCACHE\":\"/discovered/build\",\"GOMODCACHE\":\"/discovered/mod\",\"GOCACHEPROG\":\"operator-program\"}'\n"
 	if err := os.WriteFile(filepath.Join(root, "go"), []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -27,7 +28,7 @@ func TestResolveNeutralToolchain(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err := resolve(context.Background())
-	if err != nil || got != (Paths{Build: "/discovered/build", Modules: "/discovered/mod"}) {
+	if err != nil || got != (Paths{Build: "/discovered/build", Modules: "/discovered/mod", Program: "operator-program"}) {
 		t.Fatalf("got %+v, %v", got, err)
 	}
 }

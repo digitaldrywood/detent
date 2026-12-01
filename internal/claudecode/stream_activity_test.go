@@ -54,7 +54,7 @@ func TestClaudeStreamActivity(t *testing.T) {
 				}()
 				lifetime := backend.startSession(t.Context(), runner.AgentTurnRequest{TurnTimeout: tc.limit})
 				defer lifetime.Close()
-				_, err := backend.consumeStream(lifetime, nil, 0, stdout, "", func(update runner.AgentUpdate) error {
+				_, err := backend.consumeStream(lifetime.Context(), lifetime, nil, 0, stdout, "", func(update runner.AgentUpdate) error {
 					if tc.later == textDelta && update.Type == runner.AgentUpdateMessageDelta && update.NonActivity {
 						t.Error("repeated partial output was omitted from runtime activity")
 					}

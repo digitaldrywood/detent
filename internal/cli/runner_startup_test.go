@@ -135,7 +135,7 @@ func TestRunnerStartupProjectOutcomes(t *testing.T) {
 						defer func() { retried <- struct{}{} }()
 					}
 					return token, err
-				}, nil)
+				}, nil, nil)
 			if test.policyPending || test.terminal {
 				approvedFactory := factory
 				factory = func(cfg globalconfig.Project) (*project.Project, error) {
@@ -292,7 +292,7 @@ func TestRunnerProviderTimeoutsRecoverWithBackoff(t *testing.T) {
 	tracker := fakehub.New(fakehub.Config{})
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	scheduling := &catalogStartupScheduling{startupNativeScheduling: &startupNativeScheduling{connector: tracker}, source: source}
-	factory := withRunnerFactoryWithProjectTokens(ctx, project.Dependencies{Runner: &workflowStartupRunner{started: make(chan struct{}, 1)}, Connector: tracker, Scheduling: scheduling, Logger: logger}, nil, nil, serviceapi.Connection{}, nil, nil, func(context.Context, globalconfig.Project, workflowconfig.Config) (string, error) { return "", nil }, nil)
+	factory := withRunnerFactoryWithProjectTokens(ctx, project.Dependencies{Runner: &workflowStartupRunner{started: make(chan struct{}, 1)}, Connector: tracker, Scheduling: scheduling, Logger: logger}, nil, nil, serviceapi.Connection{}, nil, nil, func(context.Context, globalconfig.Project, workflowconfig.Config) (string, error) { return "", nil }, nil, nil)
 	delays := make(chan time.Duration)
 	retry := make(chan struct{})
 	manager, err := projectfixture.NewManager(project.ManagerConfig{Projects: cfg.Projects}, project.ManagerDependencies{ProjectFactory: factory, Logger: logger, RetryJitter: func(time.Duration) time.Duration { return 0 }, RetrySleep: func(ctx context.Context, delay time.Duration) error {

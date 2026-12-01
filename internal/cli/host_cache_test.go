@@ -1,19 +1,269 @@
 package cli
 
 import (
+	"bufio"
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
+	"github.com/digitaldrywood/detent/internal/hubclient/api"
+	"github.com/digitaldrywood/detent/internal/procgroup"
+	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/scheduler"
 	"github.com/digitaldrywood/detent/internal/toolcache"
+	"github.com/digitaldrywood/detent/internal/tracker"
 )
+
+func TestProjectCacheStartupWaitsForPreviousRunner(t *testing.T) {
+	for _, test := range []struct {
+		name             string
+		workers          []runnerauth.AttemptWorker
+		retiring         []runnerauth.AttemptTermination
+		workerErr        error
+		providersStopped bool
+		wantError        bool
+	}{
+		{name: "empty authoritative inventory"},
+		{name: "verified prior worker has exited", workers: []runnerauth.AttemptWorker{{AttemptID: "attempt_example"}}, providersStopped: true},
+		{name: "prior worker is still live", workers: []runnerauth.AttemptWorker{{AttemptID: "attempt_example"}}, workerErr: errors.New("worker still live"), wantError: true},
+		{name: "provider outlived its worker", retiring: []runnerauth.AttemptTermination{{AttemptID: "attempt_example"}}, wantError: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			err := verifyCacheWorkers(t.Context(), func(context.Context, string) (runnerauth.AttemptWorkerPage, error) {
+				return runnerauth.AttemptWorkerPage{Workers: test.workers, PendingTerminations: test.retiring}, nil
+			}, func(_ context.Context, attempt string) (bool, error) {
+				if attempt != "attempt_example" {
+					t.Fatalf("unexpected provider attempt %q", attempt)
+				}
+				return test.providersStopped, nil
+			}, func(tracker.NativeAttemptWorker) error { return test.workerErr })
+			if (err != nil) != test.wantError {
+				t.Fatalf("project cache startup = %v, want refusal=%t", err, test.wantError)
+			}
+		})
+	}
+}
+
+func TestRunnerPressureReclaimsInactiveCache(t *testing.T) {
+	if !managedProjectCacheSupported {
+		t.Skip("managed project caches require Unix ownership checks")
+	}
+	namespace := t.TempDir()
+	newCache := func(name string) (*toolcache.Managed, string, string) {
+		t.Helper()
+		root := filepath.Join(namespace, strings.Repeat(name, 64))
+		cache, err := toolcache.NewManaged(t.Context(), root, filepath.Join(namespace, "identity"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		entry := filepath.Join(root, "00", strings.Repeat("a", 64)+"-d")
+		if err := os.Mkdir(filepath.Dir(entry), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(entry, make([]byte, 2048), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return cache, root, entry
+	}
+	current, root, _ := newCache("1")
+	live, liveRoot, liveEntry := newCache("2")
+	_, _, retiredEntry := newCache("3")
+	ctx, release, err := live.Use(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = release() })
+	script := "printf 'ready\\n'; IFS= read -r release"
+	if runtime.GOOS == "darwin" {
+		script = `/usr/bin/chflags uchg "$1"` + "\n" + script
+		t.Cleanup(func() {
+			if _, err := os.Lstat(liveEntry); errors.Is(err, os.ErrNotExist) {
+				return
+			}
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
+			defer cancel()
+			if output, err := exec.CommandContext(ctx, "/usr/bin/chflags", "nouchg", liveEntry).CombinedOutput(); err != nil {
+				t.Errorf("clear fixture file flag: %v\n%s", err, output)
+			}
+		})
+	}
+	cmd := exec.CommandContext(t.Context(), "/bin/sh", "-ec", script, "worker", liveEntry)
+	toolcache.InheritConsumerLock(ctx, cmd)
+	procgroup.Configure(t.Context(), cmd)
+	input, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	output, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waited := false
+	t.Cleanup(func() {
+		if !waited {
+			_ = input.Close()
+			_ = cmd.Wait()
+		}
+	})
+	if line, err := bufio.NewReader(output).ReadString('\n'); err != nil || line != "ready\n" {
+		t.Fatalf("worker readiness = %q, %v", line, err)
+	}
+	if err := release(); err != nil {
+		t.Fatal(err)
+	}
+	var reclaimer toolcache.InactiveReclaimer
+	t.Cleanup(func() { _ = reclaimer.Close() })
+	if removed, _, err := reclaimer.Reclaim(t.Context(), liveRoot, 2048); err != nil || removed != 0 {
+		t.Fatalf("inactive reclamation entered a worker-owned cache: %d bytes, %v", removed, err)
+	}
+	var scan inactiveBuildCaches
+	t.Cleanup(func() { _ = scan.close() })
+	cache := &runnerBuildCache{cache: current, root: root, inactive: &scan}
+	volume := func(string) (uint64, uint64, error) {
+		if _, err := os.Stat(retiredEntry); errors.Is(err, os.ErrNotExist) {
+			return 3000, 10000, nil
+		}
+		return 500, 10000, nil
+	}
+	for range 6 {
+		if err := cache.trimForVolume(t.Context(), toolcache.Policy{}, time.Now(), volume); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := os.Stat(retiredEntry); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("recent cache output without consumers was retained: %v", err)
+	}
+	if _, err := os.Stat(liveEntry); err != nil {
+		t.Fatalf("worker's inherited ownership did not preserve its cache: %v", err)
+	}
+	if _, err := input.Write([]byte("release\n")); err != nil {
+		t.Fatal(err)
+	}
+	err = cmd.Wait()
+	waited = true
+	if err != nil {
+		t.Fatal(err)
+	}
+	if removed, _, err := reclaimer.Reclaim(t.Context(), liveRoot, 2048); err != nil || removed != 2048 {
+		t.Fatalf("worker exit did not release cache ownership: %d bytes, %v", removed, err)
+	}
+}
+
+func TestRunnerPressureReclaimsCurrentCacheAfterRelease(t *testing.T) {
+	if !managedProjectCacheSupported {
+		t.Skip("managed project caches require Unix ownership checks")
+	}
+	namespace := t.TempDir()
+	root := filepath.Join(namespace, strings.Repeat("a", 64))
+	managed, err := toolcache.NewManaged(t.Context(), root, filepath.Join(namespace, "identity"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := filepath.Join(root, "ordinary-file")
+	if err := os.WriteFile(entry, make([]byte, 2048), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var scan inactiveBuildCaches
+	t.Cleanup(func() { _ = scan.close() })
+	cache := &runnerBuildCache{cache: managed, root: root, inactive: &scan}
+	volume := func(string) (uint64, uint64, error) {
+		_, err := os.Stat(entry)
+		if errors.Is(err, os.ErrNotExist) {
+			return 3000, 10000, nil
+		}
+		return 500, 10000, err
+	}
+	_, release, err := managed.Use(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = release() })
+	if err := cache.trimForVolume(t.Context(), toolcache.Policy{}, time.Now(), volume); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(entry); err != nil {
+		t.Fatalf("cache file was touched with a live consumer: %v", err)
+	}
+	if err := release(); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := cache.trimForVolume(t.Context(), toolcache.Policy{}, time.Now(), volume); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := os.Stat(entry); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("current cache retained ordinary file under disk pressure: %v", err)
+	}
+}
+
+func TestRunnerPressureRotatesUnfinishedCacheScans(t *testing.T) {
+	if !managedProjectCacheSupported {
+		t.Skip("managed project caches require Unix ownership checks")
+	}
+	namespace := t.TempDir()
+	current := filepath.Join(namespace, strings.Repeat("a", 64))
+	for _, root := range []string{current, filepath.Join(namespace, strings.Repeat("b", 64)), filepath.Join(namespace, strings.Repeat("c", 64))} {
+		if _, err := toolcache.NewManaged(t.Context(), root, filepath.Join(namespace, "owner")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var discovery inactiveBuildCaches
+	slow, err := discovery.next(current)
+	if err != nil || slow == "" {
+		t.Fatalf("select first cache: %q, %v", slow, err)
+	}
+	fast, err := discovery.next(current)
+	if err != nil || fast == "" || fast == slow {
+		t.Fatalf("select second cache: %q, %v", fast, err)
+	}
+	if err := discovery.close(); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 1024 {
+		if err := os.WriteFile(filepath.Join(slow, fmt.Sprintf("empty-%04d", i)), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	output := filepath.Join(fast, "output")
+	if err := os.WriteFile(output, []byte("reclaimable"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var scan inactiveBuildCaches
+	t.Cleanup(func() { _ = scan.close() })
+	if err := scan.reclaim(t.Context(), current, 1); err != nil {
+		t.Fatal(err)
+	}
+	first, err := os.ReadDir(slow)
+	if err != nil || len(first) == 0 || len(first) == 1024 {
+		t.Fatalf("first pass did not partially reclaim the slow cache: %d entries, %v", len(first), err)
+	}
+	if err := scan.reclaim(t.Context(), current, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(output); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unfinished cache starved another candidate: %v", err)
+	}
+	if err := scan.reclaim(t.Context(), current, 1); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(slow)
+	if err != nil || len(entries) == 0 || len(entries) >= len(first) {
+		t.Fatalf("first cache did not resume from its retained scan: %d entries, %v", len(entries), err)
+	}
+}
 
 func TestRunnerBuildCacheMaintenanceResumesDispatch(t *testing.T) {
 	for _, tt := range []struct {
@@ -184,26 +434,110 @@ func TestRunnerBuildCacheMaintenanceResumesDispatch(t *testing.T) {
 	}
 }
 
+func TestProjectCacheNamespaceRespectsDirectoryIdentity(t *testing.T) {
+	if !managedProjectCacheSupported {
+		t.Skip("managed project caches require Unix ownership checks")
+	}
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", base)
+	namespace := filepath.Join(base, ".detent", "project-go-cache")
+	directory := filepath.Join(base, "shared")
+	alias := filepath.Join(base, "mounted", "paths", "shared")
+	for _, path := range []string{directory, alias} {
+		if err := os.MkdirAll(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lstat := func(path string) (os.FileInfo, error) {
+		if path == alias {
+			return os.Lstat(directory)
+		}
+		return os.Lstat(path)
+	}
+	for _, tt := range []struct {
+		name      string
+		paths     toolcache.Paths
+		workspace string
+		want      string
+	}{
+		{name: "module alias", paths: toolcache.Paths{Build: filepath.Join(directory, "build"), Modules: alias}, want: namespace},
+		{name: "workspace alias", paths: toolcache.Paths{Build: filepath.Join(directory, "build")}, workspace: alias},
+		{name: "missing module directory below an alias", paths: toolcache.Paths{Build: filepath.Join(directory, "modules", "build"), Modules: filepath.Join(alias, "modules")}, want: namespace},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := projectCacheNamespace(tt.paths, tt.workspace, nil, lstat)
+			if tt.want == "" {
+				if err == nil {
+					t.Fatalf("accepted namespace %q inside workspace", got)
+				}
+				return
+			}
+			if err != nil || got != tt.want {
+				t.Fatalf("namespace = %q, %v, want %q", got, err, tt.want)
+			}
+		})
+	}
+}
+
 func TestRunnerBuildCacheSelection(t *testing.T) {
 	for _, tt := range []struct {
-		name                                                string
-		environment, program, persisted, existing, disabled bool
+		name                                                                  string
+		environment, program, persistedProgram, persisted, existing, disabled bool
+		moduleAncestor, moduleAlias, moduleEquivalentName                     bool
+		linkedBuild, linkedBuildParent, workspaceBuild                        bool
+		permissiveNamespace, replaceableParent, stickyParent                  bool
+		temporaryBuild, temporaryAlias, temporaryHome                         bool
+		aclTarget, aclEntry                                                   string
+		rejectACL                                                             bool
 	}{
 		{name: "Go default"},
 		{name: "operator environment", environment: true},
 		{name: "operator GOENV", persisted: true},
 		{name: "environment overrides GOENV", persisted: true, environment: true},
+		{name: "module cache encloses build cache", moduleAncestor: true},
+		{name: "module cache aliases build cache ancestor", moduleAncestor: true, moduleAlias: true},
+		{name: "module cache uses an equivalent directory spelling", moduleAncestor: true, moduleEquivalentName: true},
+		{name: "linked build cache uses its module cache namespace", moduleAncestor: true, linkedBuild: true},
+		{name: "linked build cache recognizes an aliased module root", moduleAncestor: true, moduleAlias: true, linkedBuild: true},
+		{name: "linked build cache parent resolves to the module root", moduleAncestor: true, linkedBuild: true, linkedBuildParent: true},
+		{name: "standalone build cache follows its configured link", linkedBuild: true},
+		{name: "build cache under workspace root", workspaceBuild: true},
+		{name: "permissive namespace", permissiveNamespace: true},
+		{name: "replaceable namespace ancestor", replaceableParent: true},
+		{name: "sticky shared ancestor", stickyParent: true},
+		{name: "nested temporary cache uses the private home", temporaryBuild: true},
+		{name: "aliased temporary root uses the private home", temporaryBuild: true, temporaryAlias: true},
+		{name: "temporary cache rejects a temporary home", temporaryBuild: true, temporaryHome: true},
+		{name: "namespace ACL permits directory changes", aclTarget: "namespace", aclEntry: "everyone allow add_subdirectory,delete_child", rejectACL: true},
+		{name: "ancestor ACL permits child removal", aclTarget: "ancestor", aclEntry: "everyone allow delete_child", rejectACL: true},
+		{name: "inheritable ACL grants writes to cache children", aclTarget: "namespace", aclEntry: "everyone allow write,delete,only_inherit,file_inherit,directory_inherit", rejectACL: true},
+		{name: "existing project directory ACL permits writes", aclTarget: "project", aclEntry: "everyone allow add_file,delete_child"},
+		{name: "existing project directory ACL permits reads", aclTarget: "project", aclEntry: "everyone allow readattr"},
+		{name: "existing project directory ACL denies access", aclTarget: "project", aclEntry: "everyone deny list,search"},
+		{name: "existing maintenance directory ACL permits writes", aclTarget: "maintenance", aclEntry: "everyone allow add_file,delete_child", rejectACL: true},
+		{name: "ancestor read-only ACL", aclTarget: "ancestor", aclEntry: "everyone allow readattr"},
+		{name: "ancestor deny ACL", aclTarget: "ancestor", aclEntry: "everyone deny delete"},
 		{name: "operator program", program: true},
+		{name: "operator GOENV program", persistedProgram: true},
 		{name: "leave previous managed directory", existing: true},
 		{name: "cache off", disabled: true},
 	} {
+		if (tt.aclTarget != "" || tt.moduleEquivalentName) && runtime.GOOS != "darwin" {
+			continue
+		}
 		t.Run(tt.name, func(t *testing.T) {
 			telemetry := t.TempDir()
 			t.Setenv("TEST_TELEMETRY_DIR", telemetry)
 			if err := os.WriteFile(filepath.Join(telemetry, "mode"), []byte("off\n"), 0600); err != nil {
 				t.Fatal(err)
 			}
-			base := t.TempDir()
+			base, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
 			t.Setenv("HOME", base)
 			t.Setenv("USERPROFILE", base)
 			t.Setenv("XDG_CACHE_HOME", filepath.Join(base, "cache"))
@@ -212,6 +546,118 @@ func TestRunnerBuildCacheSelection(t *testing.T) {
 			t.Setenv("GOCACHE", "")
 			t.Setenv("GOCACHEPROG", "")
 			t.Setenv("GOTOOLCHAIN", "local")
+			var temporaryRoots []string
+			if tt.temporaryBuild && managedProjectCacheSupported {
+				temporaryRoot := filepath.Join(base, "shared-temp")
+				build := filepath.Join(temporaryRoot, "runner", "build")
+				if err := os.MkdirAll(build, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("GOCACHE", build)
+				if tt.temporaryHome {
+					t.Setenv("HOME", filepath.Join(temporaryRoot, "home"))
+				}
+				if tt.temporaryAlias {
+					alias := filepath.Join(base, "temp-alias")
+					if err := os.Symlink(temporaryRoot, alias); err != nil {
+						t.Fatal(err)
+					}
+					temporaryRoot = alias
+				}
+				temporaryRoots = []string{temporaryRoot}
+			}
+			if tt.permissiveNamespace || tt.replaceableParent || tt.stickyParent {
+				parent := filepath.Join(base, ".detent")
+				if err := os.Mkdir(parent, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				build := filepath.Join(parent, "build")
+				t.Setenv("GOCACHE", build)
+				if managedProjectCacheSupported {
+					if tt.permissiveNamespace {
+						namespace := filepath.Join(parent, "project-go-cache")
+						if err := os.Mkdir(namespace, 0o700); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.Chmod(namespace, 0o777); err != nil {
+							t.Fatal(err)
+						}
+					} else {
+						mode := os.FileMode(0o777)
+						if tt.stickyParent {
+							mode |= os.ModeSticky
+							if err := os.Mkdir(filepath.Join(parent, "project-go-cache"), 0o700); err != nil {
+								t.Fatal(err)
+							}
+						}
+						if err := os.Chmod(parent, mode); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+			}
+			modules := filepath.Join(base, "modules")
+			workspaceRoot := filepath.Join(base, "workspaces")
+			if tt.workspaceBuild {
+				t.Setenv("GOCACHE", filepath.Join(workspaceRoot, "checkout", "build"))
+			}
+			if tt.moduleAncestor {
+				t.Setenv("GOCACHE", filepath.Join(modules, "build"))
+			}
+			if tt.moduleEquivalentName {
+				modules = filepath.Join(base, "cach\u00e9")
+				alternate := filepath.Join(base, "cache\u0301")
+				if err := os.Mkdir(modules, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				first, err := os.Stat(modules)
+				if err != nil {
+					t.Fatal(err)
+				}
+				second, err := os.Stat(alternate)
+				if errors.Is(err, os.ErrNotExist) {
+					t.Skip("fixture volume distinguishes Unicode normalization forms")
+				}
+				if err != nil || !os.SameFile(first, second) {
+					t.Fatalf("resolve equivalent directory spelling: %v", err)
+				}
+				t.Setenv("GOCACHE", filepath.Join(alternate, "build"))
+			}
+			modulePath := modules
+			if tt.moduleAlias {
+				if err := os.Mkdir(modules, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				modulePath = filepath.Join(base, "module-alias")
+				if err := os.Symlink(modules, modulePath); err != nil {
+					t.Fatal(err)
+				}
+			}
+			buildLinkTarget := filepath.Join(base, "configured-cache-volume")
+			if tt.linkedBuild && managedProjectCacheSupported {
+				link := filepath.Join(base, "configured-build-cache")
+				if tt.moduleAncestor {
+					link = filepath.Join(modules, "build")
+				}
+				if err := os.MkdirAll(filepath.Dir(link), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(buildLinkTarget, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(buildLinkTarget, link); err != nil {
+					t.Fatal(err)
+				}
+				if tt.linkedBuildParent {
+					alias := filepath.Join(base, "configured-cache-parent")
+					if err := os.Symlink(filepath.Base(modules), alias); err != nil {
+						t.Fatal(err)
+					}
+					link = filepath.Join(alias, filepath.Base(link))
+				}
+				t.Setenv("GOCACHE", link)
+			}
+			t.Setenv("GOMODCACHE", modulePath)
 			goEnv := func(args ...string) string {
 				t.Helper()
 				cmd := exec.CommandContext(t.Context(), "go", append([]string{"env"}, args...)...)
@@ -231,6 +677,9 @@ func TestRunnerBuildCacheSelection(t *testing.T) {
 			if tt.program {
 				t.Setenv("GOCACHEPROG", "operator-program")
 			}
+			if tt.persistedProgram {
+				goEnv("-w", "GOCACHEPROG=operator-program")
+			}
 			if tt.disabled {
 				t.Setenv("GOCACHE", "off")
 			}
@@ -248,52 +697,127 @@ func TestRunnerBuildCacheSelection(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			owner := filepath.Join(base, "runtime.db")
-			if err := os.WriteFile(owner, nil, 0600); err != nil {
+			cfg := BootConfig{Global: globalconfig.Config{WorkspaceRoot: workspaceRoot, Client: globalconfig.HubClient{URL: "https://hub.example.test", IdentityFile: filepath.Join(base, "identity.json")}}}
+			hub, err := api.New(api.Config{URL: cfg.Global.Client.URL, TokenSource: func() string { return "fixture" }})
+			if err != nil {
 				t.Fatal(err)
 			}
-			cfg := BootConfig{RuntimeDBPath: owner, Global: globalconfig.Config{Client: globalconfig.HubClient{URL: "https://hub.example.test", IdentityFile: filepath.Join(base, "identity.json")}}}
-			cache, err := resolveRunnerBuildCache(t.Context(), cfg, func(context.Context) (toolcache.Paths, error) {
-				return toolcache.Paths{Build: root}, nil
+			project, err := hub.Native("org_example", "prj_first")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var cachedOutput string
+			if tt.aclTarget != "" {
+				namespace := filepath.Join(base, ".detent", "project-go-cache")
+				scope := sha256.Sum256([]byte(cfg.Global.Client.URL + "\x00" + project.Scope()))
+				cachePath := filepath.Join(namespace, fmt.Sprintf("%x", scope))
+				path := map[string]string{"namespace": namespace, "ancestor": filepath.Dir(namespace), "project": cachePath, "maintenance": cachePath + ".maintenance"}[tt.aclTarget]
+				if err := os.MkdirAll(path, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if tt.aclTarget == "project" {
+					cachedOutput = filepath.Join(path, "cached-output")
+					if err := os.WriteFile(cachedOutput, []byte("warm output"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				cmd := exec.CommandContext(t.Context(), "/bin/chmod", "+a", tt.aclEntry, path)
+				if output, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("set fixture ACL: %v\n%s", err, output)
+				}
+				t.Cleanup(func() {
+					ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
+					defer cancel()
+					if output, err := exec.CommandContext(ctx, "/bin/chmod", "-N", path).CombinedOutput(); err != nil {
+						t.Errorf("clear fixture ACL: %v\n%s", err, output)
+					}
+				})
+			}
+			cache, err := resolveRunnerBuildCache(t.Context(), cfg, project, temporaryRoots, func(context.Context) (toolcache.Paths, error) {
+				return toolcache.Paths{Build: root, Modules: goEnv("GOMODCACHE"), Program: goEnv("GOCACHEPROG")}, nil
 			})
-			if tt.program || tt.disabled {
+			if !managedProjectCacheSupported || tt.program || tt.persistedProgram || tt.disabled {
 				if cache != nil || !errors.Is(err, errNativeBuildCache) {
 					t.Fatalf("operator cache bypass: cache=%+v err=%v", cache, err)
 				}
 				return
 			}
-			if err != nil || cache == nil || cache.root != root {
-				t.Fatalf("cache=%+v err=%v, want path %s", cache, err, root)
+			if tt.permissiveNamespace || tt.replaceableParent || tt.rejectACL || tt.workspaceBuild || tt.temporaryHome {
+				if cache != nil || err == nil {
+					t.Fatalf("runner accepted an unsafe cache namespace: managed=%t err=%v", cache != nil, err)
+				}
+				return
+			}
+			if cachedOutput != "" {
+				if err != nil {
+					t.Fatalf("reopen project cache: %v", err)
+				}
+				aclListing, err := exec.CommandContext(t.Context(), "/bin/ls", "-lde", filepath.Dir(cachedOutput)).CombinedOutput()
+				if err != nil || strings.Count(string(aclListing), "\n") != 1 {
+					t.Fatalf("reopened cache still has an ACL or could not be listed: %s %v", aclListing, err)
+				}
+				if data, err := os.ReadFile(cachedOutput); err != nil || string(data) != "warm output" {
+					t.Fatalf("reopened cache output = %q, %v", data, err)
+				}
+			}
+			wantNamespace := filepath.Join(base, ".detent", "project-go-cache")
+			if err != nil || cache == nil || filepath.Dir(cache.root) != wantNamespace {
+				t.Fatalf("cache=%+v err=%v, want project directory under %s", cache, err, wantNamespace)
 			}
 			environment := toolcache.ManagedEnvironment(cache.cache.WithContext(t.Context()))
-			if environment["GOCACHE"] != root || !strings.Contains(environment["GOCACHEPROG"], toolcache.ProgramArgument) {
+			if environment["GOCACHE"] != cache.root || !strings.Contains(environment["GOCACHEPROG"], toolcache.ProgramArgument) {
 				t.Fatalf("worker cache environment = %v", environment)
 			}
-			for _, store := range []string{"runtime.db", "second.db", "replacement.db"} {
-				t.Run(store, func(t *testing.T) {
-					if store == "replacement.db" {
-						if err := os.Remove(owner); err != nil {
-							t.Fatal(err)
-						}
+			secondProject, err := hub.Native("org_example", "prj_second")
+			if err != nil {
+				t.Fatal(err)
+			}
+			secondCache, err := resolveRunnerBuildCache(t.Context(), cfg, secondProject, temporaryRoots, func(context.Context) (toolcache.Paths, error) {
+				return toolcache.Paths{Build: root, Modules: modulePath}, nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			secondEnvironment := toolcache.ManagedEnvironment(secondCache.cache.WithContext(t.Context()))
+			if secondEnvironment["GOCACHE"] == environment["GOCACHE"] {
+				t.Fatal("distinct Hub projects share a writable Go build cache")
+			}
+			if runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
+				for _, variables := range []map[string]string{environment, secondEnvironment} {
+					if modules := variables["GOMODCACHE"]; filepath.Dir(modules) != variables["GOCACHE"] || modules == modulePath {
+						t.Fatalf("Go module cache escaped its project build cache: %q", modules)
 					}
-					cfg.RuntimeDBPath = filepath.Join(base, store)
-					if err := os.WriteFile(cfg.RuntimeDBPath, nil, 0600); err != nil {
-						t.Fatal(err)
-					}
-					participant, err := resolveRunnerBuildCache(t.Context(), cfg, func(context.Context) (toolcache.Paths, error) {
-						return toolcache.Paths{Build: root}, nil
+				}
+			}
+			entryName := filepath.Join("00", strings.Repeat("a", 64)+"-d")
+			secondEntry := filepath.Join(secondEnvironment["GOCACHE"], entryName)
+			if err := os.MkdirAll(filepath.Dir(secondEntry), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(secondEntry, []byte("other project output"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			old := time.Now().Add(-26 * time.Hour)
+			if err := os.Chtimes(secondEntry, old, old); err != nil {
+				t.Fatal(err)
+			}
+			for _, identity := range []string{"identity.json", "second.json", "replacement.json"} {
+				t.Run(identity, func(t *testing.T) {
+					cfg.Global.Client.IdentityFile = filepath.Join(base, identity)
+					participant, err := resolveRunnerBuildCache(t.Context(), cfg, project, temporaryRoots, func(context.Context) (toolcache.Paths, error) {
+						return toolcache.Paths{Build: root, Modules: modulePath}, nil
 					})
 					if err != nil || participant == nil || participant.root != cache.root {
-						t.Fatalf("runtime store could not share cache: cache=%+v err=%v", participant, err)
+						t.Fatalf("runner identity could not share cache: cache=%+v err=%v", participant, err)
 					}
 					environment := toolcache.ManagedEnvironment(participant.cache.WithContext(t.Context()))
-					if environment["GOCACHE"] != root || !strings.Contains(environment["GOCACHEPROG"], toolcache.ProgramArgument) {
+					if environment["GOCACHE"] != cache.root || !strings.Contains(environment["GOCACHEPROG"], toolcache.ProgramArgument) {
 						t.Fatalf("participant cache program missing: %v", environment)
 					}
-					if err := os.MkdirAll(filepath.Join(root, "00"), 0700); err != nil {
+					entry := filepath.Join(environment["GOCACHE"], entryName)
+					if err := os.MkdirAll(filepath.Dir(entry), 0700); err != nil {
 						t.Fatal(err)
 					}
-					entry := filepath.Join(root, "00", strings.Repeat("a", 64)+"-d")
 					if err := os.WriteFile(entry, make([]byte, 2048), 0600); err != nil {
 						t.Fatal(err)
 					}
@@ -309,6 +833,9 @@ func TestRunnerBuildCacheSelection(t *testing.T) {
 						t.Fatalf("participant maintenance = %+v", report)
 					}
 				})
+			}
+			if data, err := os.ReadFile(secondEntry); err != nil || string(data) != "other project output" {
+				t.Fatalf("maintenance changed the other project's cache entry: %q %v", data, err)
 			}
 			if tt.existing {
 				if data, err := os.ReadFile(filepath.Join(legacy, "operator-data")); err != nil || string(data) != "keep" {

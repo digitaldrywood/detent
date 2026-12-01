@@ -784,7 +784,7 @@ func TestCleanupOwnedPathConfinesRemovalToRegisteredRoot(t *testing.T) {
 					t.Fatalf("create cleanup path: %v", err)
 				}
 			}
-			err := CleanupOwnedPath(root, path)
+			err := CleanupOwnedPath(t.Context(), root, path)
 			if got := err != nil; got != tt.wantErr {
 				t.Fatalf("CleanupOwnedPath() error = %v, want error %v", err, tt.wantErr)
 			}
@@ -818,7 +818,7 @@ func TestPrepareWorkerScratchPreservesPriorAttempt(t *testing.T) {
 	if resumed == prior {
 		t.Fatal("attempts share scratch ownership")
 	}
-	if err := CleanupOwnedPath(workspacePath, prior); err != nil {
+	if err := CleanupOwnedPath(t.Context(), workspacePath, prior); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(resumed); err != nil {
@@ -1818,7 +1818,7 @@ func TestPrepareWorkerScratchIsOutsideWorkspace(t *testing.T) {
 			if runtime.GOOS != "windows" && info.Mode().Perm() != 0o700 {
 				t.Fatalf("scratch mode = %v, want 0700", info.Mode().Perm())
 			}
-			if err := CleanupWorkerScratch(workspacePath, scratchPath); err != nil {
+			if err := CleanupWorkerScratch(t.Context(), workspacePath, scratchPath); err != nil {
 				t.Fatalf("CleanupWorkerScratch() error = %v", err)
 			}
 			if _, err := os.Stat(scratchPath); !errors.Is(err, os.ErrNotExist) {
@@ -1841,7 +1841,7 @@ func TestPrepareWorkerScratchIgnoresAnotherAccountsScratchBase(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PrepareWorkerScratch() error = %v, want scratch outside the shared base another account owns", err)
 	}
-	if err := CleanupWorkerScratch(workspacePath, scratchPath); err != nil {
+	if err := CleanupWorkerScratch(t.Context(), workspacePath, scratchPath); err != nil {
 		t.Fatalf("CleanupWorkerScratch() error = %v", err)
 	}
 }
@@ -1928,7 +1928,7 @@ func TestCleanupOwnedPathRemovesExternalWorkerScratch(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			err = CleanupOwnedPath(workspacePath, scratchPath)
+			err = CleanupOwnedPath(t.Context(), workspacePath, scratchPath)
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("CleanupOwnedPath() error = %v, want error %v", err, tt.wantErr)
 			}
@@ -2028,7 +2028,7 @@ func TestPrepareWorkerScratchToleratesConcurrentSiblingCleanup(t *testing.T) {
 							if tt.removeRoot {
 								err = RemoveWorkerScratchRoot(workspacePath)
 							} else {
-								err = CleanupWorkerScratch(workspacePath, scratch)
+								err = CleanupWorkerScratch(t.Context(), workspacePath, scratch)
 							}
 						}
 						if err != nil {

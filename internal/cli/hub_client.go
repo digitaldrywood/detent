@@ -25,6 +25,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/skills"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/tracker"
+	"github.com/digitaldrywood/detent/internal/workspace"
 	"github.com/digitaldrywood/detent/internal/workspacerunner"
 )
 
@@ -34,6 +35,7 @@ type hubSchedulingOptions struct {
 	workspaceSupport          func() workspacerunner.Support
 	processStore              releasedExecutionProcessStore
 	releasedStopped           func(context.Context, tracker.NativeWorkItemID, tracker.NativeAttempt) (bool, error)
+	retireReleasedScratch     func(context.Context, workspace.AttemptWorkspace, string) (bool, error)
 	providerUsage             *runner.ProviderUsage
 	applyProjects             func(context.Context, globalconfig.Config) error
 	setupStore                store.ProjectRunnerSetupStore
@@ -165,11 +167,12 @@ func newHubScheduling(ctx context.Context, cfg globalconfig.Config, version stri
 		}
 	}
 	scheduler, err := hubclient.NewScheduler(client, hubclient.SchedulerConfig{
-		HubProcessReceipts:  setupOptions.hubProcessReceipts,
-		ReleasedStopped:     releasedStopped,
-		PrepareProject:      prepareProject,
-		RefreshProjects:     projects.refresh,
-		RunnerSetupDeclared: projects.runnerSetupDeclared,
+		HubProcessReceipts:    setupOptions.hubProcessReceipts,
+		ReleasedStopped:       releasedStopped,
+		RetireReleasedScratch: setupOptions.retireReleasedScratch,
+		PrepareProject:        prepareProject,
+		RefreshProjects:       projects.refresh,
+		RunnerSetupDeclared:   projects.runnerSetupDeclared,
 		Skills: func(name string) []skills.ProviderSkill {
 			projects.mu.Lock()
 			projects.syncRuntimeLocked()

@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"runtime"
 	"sync"
+	"syscall"
 
 	"github.com/digitaldrywood/detent/internal/cli/remoterunner"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
@@ -17,8 +19,10 @@ import (
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/serviceapi"
+	"github.com/digitaldrywood/detent/internal/toolcache"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	detentupdate "github.com/digitaldrywood/detent/internal/update"
+	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
 func startRemoteRunner(ctx context.Context, cfg BootConfig) error {
@@ -37,6 +41,12 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig) error {
 	selected := remoterunner.NewConfigOwner(cfg.Global, func(next globalconfig.Config) error { return applyGlobalRuntimeConfig(gate, logLevel, next) })
 	var manager *project.Manager
 	var scheduling orchestrator.SchedulingSource
+	var releasedScratch releasedScratchReclaimers
+	defer func() {
+		if err := releasedScratch.close(); err != nil {
+			logger.Warn("close released scratch scans", "error", err)
+		}
+	}()
 	scheduling, err = newHubScheduling(ctx, cfg.Global, cfg.Version, hubSchedulingOptions{
 		hubProcessReceipts: true,
 		applyProjectConfiguration: func(ctx context.Context, id string, desired runnerauth.ProjectConfiguration) runnerauth.ProjectConfiguration {
@@ -54,6 +64,27 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig) error {
 		releasedStopped: func(ctx context.Context, item tracker.NativeWorkItemID, attempt tracker.NativeAttempt) (bool, error) {
 			return remoteReleasedStopped(ctx, item, attempt)
 		},
+		retireReleasedScratch: func(ctx context.Context, owner workspace.AttemptWorkspace, root string) (bool, error) {
+			if runtime.GOOS == "darwin" {
+				transport, ok := scheduling.(interface{ Transport() *api.Client })
+				if !ok {
+					return false, errors.New("released cache project transport is unavailable")
+				}
+				native, err := transport.Transport().Native(tracker.OrganizationID(owner.Organization), tracker.ProjectID(owner.Project))
+				if err != nil {
+					return false, err
+				}
+				namespace, err := toolcache.ProjectBuildCacheNamespace()
+				if err != nil {
+					return false, err
+				}
+				ctx = toolcache.WithReleasedProjectCache(ctx, projectBuildCachePath(namespace, cfg.Global.Client.URL, native.Scope()))
+			}
+			if runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
+				return releasedScratch.reclaim(ctx, owner, root)
+			}
+			return owner.RetireReleasedScratch(ctx, root)
+		},
 	})
 	if err != nil {
 		return fmt.Errorf("configure Hub runner: %w", err)
@@ -62,12 +93,19 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig) error {
 		admission.SetClaimAdmission(gate.ReserveDispatch)
 	}
 	var receipts detentupdate.ReceiptStore
+	managedCache := managedBuildCacheRequested(cfg)
 	if cfg.Global.Client.IdentityFile != "" {
 		transport, ok := scheduling.(interface{ Transport() *api.Client })
 		if !ok {
 			return errors.New("hub runner receipt transport is unavailable")
 		}
 		receipts = remoterunner.NewUpdateReceipts(ctx, transport.Transport(), runnerRunningBuild(ctx, cfg.Build, cfg.Version))
+		if managedCache {
+			if err := verifyCacheStartup(ctx, transport.Transport()); err != nil {
+				managedCache = false
+				logger.Warn("using native cache while prior execution ownership is unverified", "error", err)
+			}
+		}
 	}
 	update, err := newRuntimeUpdateScheduler(ctx, cfg, logger,
 		func(ctx context.Context) (func(), bool) {
@@ -99,10 +137,28 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig) error {
 		GitHubToken:      runtimeGlobalGitHubToken(cfg.Runtime.GitHubToken),
 		ConnectorFactory: cfg.ConnectorFactory, Runner: cfg.Runner,
 	}
+	var inactiveCaches inactiveBuildCaches
+	if runtime.GOOS == "darwin" {
+		inactiveCaches.retiredRoot = workspace.ExistingExecutionScratchRoot
+	}
+	defer func() {
+		if err := inactiveCaches.close(); err != nil {
+			logger.Warn("close inactive Go cache scan", "error", err)
+		}
+	}()
 	factory := withRunnerFactoryWithProjectTokens(ctx, provider, nil, nil, serviceapi.Connection{}, nil,
 		runnerIsolationPolicy(cfg.Global.Client.IdentityFile),
 		func(ctx context.Context, projectConfig globalconfig.Project, workflow workflowconfig.Config) (string, error) {
 			return resolveRunnerProjectGitHubToken(ctx, selected.Current(), projectConfig, workflow, runtimeDeps{})
+		}, func(ctx context.Context, native *api.NativeClient) (*runnerBuildCache, error) {
+			if !managedCache {
+				return nil, errNativeBuildCache
+			}
+			cache, err := resolveRunnerBuildCache(ctx, cfg, native, runnerCacheTemporaryRoots(), toolcache.Resolve)
+			if cache != nil {
+				cache.inactive = &inactiveCaches
+			}
+			return cache, err
 		}, update.WorkerArtifacts(), usage)
 	manager, err = project.NewManager(project.ManagerConfigFromGlobal(cfg.Global), project.ManagerDependencies{
 		ProjectFactory: factory, Logger: logger,
@@ -148,6 +204,57 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig) error {
 		<-runCtx.Done()
 		return context.Cause(runCtx)
 	})
+}
+
+type releasedScratchReclaimers struct {
+	mu      sync.Mutex
+	entries map[workspace.AttemptWorkspace]*releasedScratchReclaim
+}
+
+type releasedScratchReclaim struct {
+	mu   sync.Mutex
+	scan toolcache.ReleasedScratchReclaimer
+}
+
+func (r *releasedScratchReclaimers) reclaim(ctx context.Context, owner workspace.AttemptWorkspace, root string) (bool, error) {
+	r.mu.Lock()
+	state := r.entries[owner]
+	if state == nil {
+		if r.entries == nil {
+			r.entries = make(map[workspace.AttemptWorkspace]*releasedScratchReclaim)
+		}
+		state = &releasedScratchReclaim{}
+		r.entries[owner] = state
+	}
+	acquired := state.mu.TryLock()
+	r.mu.Unlock()
+	if !acquired {
+		return false, nil
+	}
+	defer state.mu.Unlock()
+	done, err := owner.RetireReleasedScratchBatch(ctx, root, &state.scan)
+	if done || errors.Is(err, syscall.ENOTEMPTY) {
+		r.mu.Lock()
+		if r.entries[owner] == state {
+			delete(r.entries, owner)
+		}
+		r.mu.Unlock()
+		err = errors.Join(err, state.scan.Close())
+	}
+	return done, err
+}
+
+func (r *releasedScratchReclaimers) close() (err error) {
+	r.mu.Lock()
+	entries := r.entries
+	r.entries = nil
+	r.mu.Unlock()
+	for _, state := range entries {
+		state.mu.Lock()
+		err = errors.Join(err, state.scan.Close())
+		state.mu.Unlock()
+	}
+	return err
 }
 
 func remoteReleasedStopped(_ context.Context, _ tracker.NativeWorkItemID, attempt tracker.NativeAttempt) (bool, error) {

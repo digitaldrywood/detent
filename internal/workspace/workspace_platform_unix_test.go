@@ -1922,7 +1922,7 @@ func TestWorkerScratchLifecycleRemediatesGeneratedCachePermissions(t *testing.T)
 		t.Fatalf("chmod cache dir: %v", err)
 	}
 
-	if err := CleanupWorkerScratch(workspacePath, scratchPath); err != nil {
+	if err := CleanupWorkerScratch(t.Context(), workspacePath, scratchPath); err != nil {
 		t.Fatalf("CleanupWorkerScratch() error = %v", err)
 	}
 	if _, err := os.Stat(scratchPath); !errors.Is(err, os.ErrNotExist) {

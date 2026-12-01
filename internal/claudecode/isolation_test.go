@@ -16,6 +16,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/shell"
+	"github.com/digitaldrywood/detent/internal/toolcache"
 )
 
 func TestIsolationSettings(t *testing.T) {
@@ -65,8 +66,25 @@ func TestIsolationSettings(t *testing.T) {
 }
 
 func TestCommandAppliesRunnerIsolation(t *testing.T) {
-	for _, tier := range []string{isolation.Sandbox, isolation.NativeTrusted} {
-		t.Run(tier, func(t *testing.T) {
+	cacheNamespace := filepath.Join(t.TempDir(), "cache")
+	cacheRoot := filepath.Join(cacheNamespace, "project")
+	scratchRoot := t.TempDir()
+	pinScratch := filepath.Join(scratchRoot, "own-execution")
+	t.Setenv(toolcache.BuildCacheNamespaceEnvironment, cacheNamespace)
+	t.Setenv("GOCACHE", cacheRoot)
+	t.Setenv("GOCACHEPROG", "cache-program")
+	t.Setenv(toolcache.PinScratchEnvironment, pinScratch)
+	t.Setenv(toolcache.PinScratchRootEnvironment, scratchRoot)
+	for _, test := range []struct {
+		name, tier string
+		disabled   bool
+	}{{"sandbox", isolation.Sandbox, false}, {"trusted", isolation.NativeTrusted, false}, {"native Go cache", isolation.Sandbox, true}} {
+		t.Run(test.name, func(t *testing.T) {
+			tier := test.tier
+			if test.disabled {
+				t.Setenv(toolcache.PinScratchEnvironment, "")
+				t.Setenv("GOCACHEPROG", "operator-program")
+			}
 			backend, err := NewAgentBackend(Options{CommandFactoryWithArgs: func(ctx context.Context, args []string) *exec.Cmd { return exec.CommandContext(ctx, "claude", args...) }, IsolationPolicy: func() (isolation.Policy, error) {
 				return isolation.Policy{Tier: tier, HostServices: []string{"unix:/var/run/example.sock"}}, nil
 			}})
@@ -91,11 +109,27 @@ func TestCommandAppliesRunnerIsolation(t *testing.T) {
 			if sandbox["enabled"] != (tier == isolation.Sandbox) {
 				t.Fatalf("sandbox = %#v", sandbox)
 			}
-			if tier == isolation.Sandbox && (!slices.Contains(cmd.Args, "Bash,Read,Glob,Grep") || !slices.Contains(cmd.Args, "--strict-mcp-config")) {
+			if tier == isolation.Sandbox && (!slices.Contains(cmd.Args, "Bash") || !slices.Contains(cmd.Args, "--strict-mcp-config")) {
 				t.Fatalf("unbounded tools: %v", cmd.Args)
 			}
 			if tier == isolation.Sandbox && sandbox["allowUnsandboxedCommands"] != false {
 				t.Fatalf("sandbox = %#v", sandbox)
+			}
+			if tier == isolation.Sandbox {
+				fs := sandbox["filesystem"].(map[string]any)
+				denied := fs["denyRead"].([]any)
+				var allowed any
+				if !test.disabled {
+					allowed = []any{cacheRoot, pinScratch}
+				}
+				if !slices.Contains(denied, any(cacheNamespace)) || !slices.Contains(denied, any(scratchRoot)) || !reflect.DeepEqual(fs["allowRead"], allowed) {
+					t.Fatalf("sandbox exposed other project caches or maintenance: %v", fs)
+				}
+				for _, tool := range []string{"Read", "Glob", "Grep"} {
+					if !slices.Contains(settings["permissions"].(map[string]any)["deny"].([]any), any(tool)) {
+						t.Fatalf("%s bypasses cache filesystem isolation", tool)
+					}
+				}
 			}
 		})
 	}

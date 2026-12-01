@@ -1,9 +1,13 @@
 package scenariotest
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -29,7 +33,9 @@ import (
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
+	"github.com/digitaldrywood/detent/internal/toolcache"
 	"github.com/digitaldrywood/detent/internal/tracker"
+	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
 func RunNativeRunnerReconnectsRetainedAttempt(t *testing.T, factories Constructors) {
@@ -59,12 +65,13 @@ func RunNativeRunnerReconnectsRetainedAttempt(t *testing.T, factories Constructo
 		missingProcessProof bool
 		stopCheckFails      bool
 		replacement         bool
+		exportPins          bool
 	}{
 		{name: "running"},
 		{name: "released source after restart", released: true},
 		{name: "released incompatible archive after restart", released: true, incompatibleArchive: true},
 		{name: "released source preserves newer claim", released: true, replacement: true},
-		{name: "released interrupted source after restart", released: true, outcome: "interrupted"},
+		{name: "released interrupted source after restart", released: true, outcome: "interrupted", exportPins: true},
 		{name: "released interrupted source with configured effort", released: true, outcome: "interrupted", effort: "high"},
 		{name: "released interrupted source with observed identity", released: true, outcome: "interrupted", observedIdentity: true, replacement: true},
 		{name: "released held source after restart", released: true, hold: true},
@@ -114,6 +121,12 @@ func RunNativeRunnerReconnectsRetainedAttempt(t *testing.T, factories Constructo
 				t.Fatal(err)
 			}
 			var providersStopped atomic.Bool
+			var survivingDescendant atomic.Bool
+			var scratchRoot, configuredRoot string
+			if test.exportPins {
+				scratchRoot = t.TempDir()
+				configuredRoot = scratchRoot
+			}
 			newScheduler := func() *Scheduler {
 				t.Helper()
 				var held atomic.Bool
@@ -147,6 +160,21 @@ func RunNativeRunnerReconnectsRetainedAttempt(t *testing.T, factories Constructo
 						}
 						return providersStopped.Load(), nil
 					}
+					if test.exportPins {
+						config.HubProcessReceipts = true
+						config.RetireReleasedScratch = func(ctx context.Context, owner workspace.AttemptWorkspace, launchRoot string) (bool, error) {
+							if launchRoot != scratchRoot || configuredRoot == scratchRoot {
+								return false, errors.New("reconciliation did not receive the launch root after reconfiguration")
+							}
+							ctx = workspace.WithProcessSource(ctx, func(context.Context, string) ([]int, error) {
+								if survivingDescendant.Load() {
+									return []int{os.Getpid() + 1}, nil
+								}
+								return nil, nil
+							})
+							return owner.RetireReleasedScratch(ctx, launchRoot)
+						}
+					}
 					scheduler, err = newTestScheduler(client, config)
 					if err != nil {
 						t.Fatal(err)
@@ -164,8 +192,42 @@ func RunNativeRunnerReconnectsRetainedAttempt(t *testing.T, factories Constructo
 			}
 			var launch *tracker.NativeWorkerLaunch
 			var stopWriter func()
+			var export, otherExport string
+			var releaseScratch func()
+			var cache *toolcache.Managed
+			var cacheTime time.Time
 			if test.released {
 				cmd := exec.CommandContext(context.WithoutCancel(t.Context()), "git", "hash-object", "--stdin")
+				var ready io.ReadCloser
+				if test.exportPins {
+					owner := execution.Lifecycle.(runner.AttemptWorkerExecution).AttemptWorkspace()
+					scratch, release, err := owner.AcquireScratch(t.Context(), scratchRoot)
+					if err != nil {
+						t.Fatal(err)
+					}
+					releaseScratch = release
+					t.Cleanup(releaseScratch)
+					otherOwner := owner
+					otherOwner.Attempt = "attempt_" + strings.Repeat("f", 32)
+					otherScratch, err := otherOwner.PrepareScratch(scratchRoot)
+					if err != nil {
+						t.Fatal(err)
+					}
+					cacheRoot := t.TempDir()
+					cache, err = toolcache.NewManaged(t.Context(), cacheRoot, filepath.Join(scratchRoot, "cache-owner"))
+					if err != nil {
+						t.Fatal(err)
+					}
+					cacheTime = time.Now()
+					export = putRecoveryExport(t, cacheRoot, scratch, "interrupted export", cacheTime)
+					otherExport = putRecoveryExport(t, cacheRoot, otherScratch, "another build", cacheTime.Add(4*time.Hour))
+					cmd = exec.CommandContext(t.Context(), "sh", "-c", `test "$(cat "$1")" = 'interrupted export' && printf 'ready\n' && exec git hash-object --stdin`, "consumer", export)
+					procgroup.SetTempDir(cmd, scratch)
+					ready, err = cmd.StdoutPipe()
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
 				procgroup.Configure(t.Context(), cmd)
 				input, err := cmd.StdinPipe()
 				if err != nil {
@@ -174,16 +236,21 @@ func RunNativeRunnerReconnectsRetainedAttempt(t *testing.T, factories Constructo
 				if err := cmd.Start(); err != nil {
 					t.Fatal(err)
 				}
-				worker, err := procgroup.Inspect(cmd)
-				if err != nil {
-					t.Fatal(err)
-				}
 				stopped := false
 				stopWriter = func() {
 					if stopped {
 						return
 					}
 					stopped = true
+					if test.exportPins {
+						if err := cmd.Process.Kill(); err != nil {
+							t.Error(err)
+						}
+						if err := cmd.Wait(); err == nil {
+							t.Error("interrupted export consumer exited successfully")
+						}
+						return
+					}
 					if err := input.Close(); err != nil {
 						t.Fatal(err)
 					}
@@ -192,11 +259,23 @@ func RunNativeRunnerReconnectsRetainedAttempt(t *testing.T, factories Constructo
 					}
 				}
 				t.Cleanup(stopWriter)
+				if ready != nil {
+					if line, err := bufio.NewReader(ready).ReadString('\n'); line != "ready\n" || err != nil {
+						t.Fatalf("consumer could not read export after producer exit: %q %v", line, err)
+					}
+				}
+				worker, err := procgroup.Inspect(cmd)
+				if err != nil {
+					t.Fatal(err)
+				}
 				if !test.missingLaunch {
 					if test.staleLaunch {
 						worker.StartedAt = worker.StartedAt.Add(-time.Hour)
 					}
 					launch = &tracker.NativeWorkerLaunch{PID: worker.PID, GroupID: worker.GroupID, ProcessStart: worker.StartedAt, PolicyID: h.descriptor.ID, ExecutionVersion: "test", ControlVersion: "test", ExecutionCommit: strings.Repeat("a", 40), ExecutionSHA256: strings.Repeat("b", 64), Protocol: 6, SelectedAt: time.Now()}
+					if test.exportPins {
+						launch.ScratchRoot = configuredRoot
+					}
 				}
 			}
 			observation := tracker.NativeRuntimeObservation{WorkerLaunch: launch, LocalAttemptID: 41, Generation: 1, HeartbeatAt: time.Now(), Phase: "implementation"}
@@ -348,7 +427,15 @@ func RunNativeRunnerReconnectsRetainedAttempt(t *testing.T, factories Constructo
 				if test.staleLaunch {
 					return
 				}
+				if test.exportPins {
+					if _, err := os.Stat(export); err != nil {
+						t.Fatalf("restart removed a live consumer's export: %v", err)
+					}
+				}
 				stopWriter()
+				if test.exportPins {
+					configuredRoot = t.TempDir()
+				}
 				h.scheduler = newScheduler()
 				if err := h.scheduler.Heartbeat(t.Context()); err != nil {
 					t.Fatal(err)
@@ -359,6 +446,24 @@ func RunNativeRunnerReconnectsRetainedAttempt(t *testing.T, factories Constructo
 					t.Fatalf("unresolved provider writer acknowledged: %+v, %v", uncertain.Attempts, err)
 				}
 				providersStopped.Store(true)
+				if test.exportPins {
+					for _, owner := range []string{"scratch lease", "surviving consumer"} {
+						h.scheduler = newScheduler()
+						if err := h.scheduler.Heartbeat(t.Context()); err != nil {
+							t.Fatal(err)
+						}
+						active, err := h.admin.Recovery(t.Context(), current.WorkItemID)
+						if err != nil || len(active.Attempts) != 2 || active.Attempts[0].CleanupAcknowledgedAt != nil {
+							t.Fatalf("%s allowed cleanup acknowledgment: %v", owner, err)
+						}
+						if _, err := os.Stat(export); err != nil {
+							t.Fatalf("%s lost its export: %v", owner, err)
+						}
+						releaseScratch()
+						survivingDescendant.Store(true)
+					}
+					survivingDescendant.Store(false)
+				}
 				h.scheduler = newScheduler()
 				if err := h.scheduler.CheckProjectPolicyWithSource(t.Context(), "local", nativeChangeRepository, h.descriptor, nil); err != nil {
 					t.Fatal(err)
@@ -375,6 +480,18 @@ func RunNativeRunnerReconnectsRetainedAttempt(t *testing.T, factories Constructo
 				}
 				wantSequence := before.Attempts[0].Sequence
 				if cleanupExpected {
+					if test.exportPins {
+						if _, err := os.Stat(export); !errors.Is(err, os.ErrNotExist) {
+							t.Fatalf("released attempt retained the interrupted export: %v", err)
+						}
+						if data, err := os.ReadFile(otherExport); err != nil || string(data) != "another build" {
+							t.Fatalf("recovery disturbed another consumer: %q %v", data, err)
+						}
+						policy := toolcache.Policy{MaxBytes: 1}.WithReclaimBytes(int64(len("interrupted export")))
+						if report, err := cache.Maintain(t.Context(), policy, cacheTime); err != nil || report.SizeEvictedBytes != int64(len("interrupted export")) {
+							t.Fatalf("pressure trim of released export: %+v %v", report, err)
+						}
+					}
 					wantSequence++
 				}
 				if after.Attempts[0].Sequence != wantSequence || (after.Attempts[0].CleanupAcknowledgedAt != nil) != cleanupExpected {
@@ -577,4 +694,41 @@ func RunNativeRunnerReconnectsRetainedAttempt(t *testing.T, factories Constructo
 			}
 		})
 	}
+}
+
+func putRecoveryExport(t *testing.T, root, scratch, contents string, now time.Time) string {
+	t.Helper()
+	body := []byte(contents)
+	output := sha256.Sum256(body)
+	var input, result bytes.Buffer
+	encoder := json.NewEncoder(&input)
+	if err := encoder.Encode(map[string]any{"ID": 1, "Command": "put", "ActionID": output[:], "OutputID": output[:], "BodySize": len(body)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := encoder.Encode(body); err != nil {
+		t.Fatal(err)
+	}
+	if err := toolcache.RunProgram(root, scratch, &input, &result); err != nil {
+		t.Fatal(err)
+	}
+	var response struct{ DiskPath string }
+	decoder := json.NewDecoder(&result)
+	for range 2 {
+		if err := decoder.Decode(&response); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cacheFile := filepath.Join(root, fmt.Sprintf("%02x", output[0]), fmt.Sprintf("%x-d", output))
+	info, err := os.Stat(cacheFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pin, err := os.Stat(response.DiskPath); err != nil || os.SameFile(info, pin) != (runtime.GOOS != "darwin") {
+		t.Fatalf("unexpected export pin storage: %v", err)
+	}
+	at := now.Add(-4 * time.Hour)
+	if err := os.Chtimes(cacheFile, at, at); err != nil {
+		t.Fatal(err)
+	}
+	return response.DiskPath
 }

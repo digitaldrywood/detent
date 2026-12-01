@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"time"
 
@@ -422,7 +423,7 @@ func startAttemptCommand(ctx context.Context, cmd *exec.Cmd) (func() error, erro
 	}
 	return func() error {
 		runErr, cleanupErr := procgroup.WaitOwned(ctx, cmd, identity)
-		if runErr == exec.ErrWaitDelay && ctx.Err() == nil {
+		if errors.Is(runErr, exec.ErrWaitDelay) && ctx.Err() == nil {
 			runErr = nil
 		}
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), failedWorkspacePreservationTimeout)
@@ -443,16 +444,25 @@ func (l *LocalGit) runValidationCommand(ctx context.Context, info Info, issue Is
 	if owner == nil && native {
 		return result, errors.New("native host validation requires a fenced session owner")
 	}
-	ctx, release, err := toolcache.UseFromContext(ctx)
-	if err != nil {
-		return result, err
-	}
-	defer func() { resultErr = errors.Join(resultErr, release()) }()
 	selection, paged := ctx.Value(reviewOutputRangeKey{}).(ReviewOutputRange)
 	if paged && (selection.Offset < 0 || selection.Length < 1 || selection.Length > ReviewSourcePageBytes) {
 		return result, errors.New("invalid review output range")
 	}
-	scratch, err := PrepareWorkerScratch(ctx, info.Path)
+	cache, pinRoot := toolcache.WorkerBuildCache(ctx), os.Getenv(toolcache.PinScratchRootEnvironment)
+	cacheNamespace := os.Getenv(toolcache.BuildCacheNamespaceEnvironment)
+	isolateCache := cache != "" || cacheNamespace != "" || pinRoot != ""
+	isolateCommand := isolateCache && issue.hookOwner == nil
+	if isolateCache {
+		root, err := PrepareExecutionScratchRoot()
+		if err != nil {
+			return result, err
+		}
+		if pinRoot != "" && pinRoot != root {
+			return result, errors.New("validation requires the runner execution scratch root")
+		}
+		pinRoot = root
+	}
+	scratch, err := prepareWorkerScratch(ctx, info.Path, pinRoot)
 	if err != nil {
 		return result, err
 	}
@@ -466,7 +476,7 @@ func (l *LocalGit) runValidationCommand(ctx context.Context, info Info, issue Is
 				if groupCleanupErr != nil {
 					return groupCleanupErr
 				}
-				if err := CleanupWorkerScratch(info.Path, scratch); err != nil {
+				if err := CleanupWorkerScratch(cleanup, info.Path, scratch); err != nil {
 					return err
 				}
 				if process != nil {
@@ -479,25 +489,18 @@ func (l *LocalGit) runValidationCommand(ctx context.Context, info Info, issue Is
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), failedWorkspacePreservationTimeout)
 		defer cancel()
 		cleanupErr := groupCleanupErr
-		if startedCommand && (process != nil || toolcache.ManagedBuildFromContext(ctx) != "") {
+		if startedCommand && (process != nil || toolcache.WorkerBuildCache(ctx) != "") {
 			_, err := ReapWorkerArtifactPathProcesses(cleanupCtx, info.Path, scratch, procgroup.DefaultTerminationGrace)
 			cleanupErr = errors.Join(cleanupErr, err)
 		}
 		if cleanupErr == nil {
-			cleanupErr = CleanupWorkerScratch(info.Path, scratch)
+			cleanupErr = CleanupWorkerScratch(cleanupCtx, info.Path, scratch)
 		}
 		resultErr = errors.Join(resultErr, cleanupErr)
 		if process != nil {
 			resultErr = errors.Join(resultErr, process.Finished(cleanupCtx, result, cleanupErr))
 		}
 	}()
-	commandInfo := info
-	if issue.IsolateReviewCommands {
-		commandInfo.Path, err = validationcmd.PrepareIsolatedSource(ctx, info.Path, scratch, issue.PullRequestHeadSHA)
-		if err != nil {
-			return result, err
-		}
-	}
 	if owner != nil {
 		process, err = owner(ctx, info, issue, scratch)
 		if err != nil {
@@ -507,19 +510,57 @@ func (l *LocalGit) runValidationCommand(ctx context.Context, info Info, issue Is
 	if process == nil && native {
 		return result, errors.New("native validation has no fenced session")
 	}
+	commandScratch := scratch
+	if isolateCache {
+		commandScratch, err = PrepareIsolatedScratchVolume(ctx, pinRoot, scratch)
+		if err != nil {
+			return result, err
+		}
+	}
+	variables, err := toolcache.ValidationEnvironment(ctx, commandScratch)
+	if err != nil {
+		return result, err
+	}
+	commandInfo := info
+	privateSource := isolateCommand && (runtime.GOOS == "linux" || runtime.GOOS == "darwin")
+	if privateSource {
+		var release func() error
+		ctx, release, err = validationcmd.ReserveValidationScratch(ctx, pinRoot)
+		if err != nil {
+			return result, err
+		}
+		defer func() { resultErr = errors.Join(resultErr, release()) }()
+		commandInfo.Path, err = validationcmd.PreparePrivateSource(ctx, info.Path, commandScratch, issue.PullRequestHeadSHA, issue.BaseRef, issue.ProgressBaseRef)
+	} else if issue.IsolateReviewCommands {
+		commandInfo.Path, err = validationcmd.PrepareIsolatedSource(ctx, info.Path, commandScratch, issue.PullRequestHeadSHA)
+	}
+	if err != nil {
+		return result, err
+	}
 	cmd := commandshell.Command(ctx, command, l.hooks.Shell)
 	cmd.Dir = commandInfo.Path
-	cmd.Env = hookEnv(commandInfo, issue, l.hooks.StripGitHubTokens)
+	inherited := os.Environ()
+	if isolateCache {
+		inherited = validationcmd.RestrictedEnvironment(inherited, commandScratch)
+	}
+	cmd.Env = workspaceCommandEnvironment(inherited, commandInfo, issue, l.hooks.StripGitHubTokens)
 	l.applyValidationGoBudget(ctx, cmd)
 	cmd.WaitDelay = workspaceCommandWaitDelay
-	if variables := toolcache.ManagedEnvironment(ctx); len(variables) > 0 {
+	if len(variables) > 0 {
 		procgroup.SetEnvironment(cmd, procgroup.Environment{Variables: variables})
 	}
 	if issue.IsolateReviewCommands {
 		procgroup.SetEnvironment(cmd, procgroup.Environment{Variables: map[string]string{"GIT_ALLOW_PROTOCOL": ""}})
+		if privateSource {
+			ctx = validationcmd.WithReviewSource(ctx)
+			procgroup.SetEnvironment(cmd, procgroup.Environment{Variables: map[string]string{"GIT_OPTIONAL_LOCKS": "0"}})
+		}
 	}
-	procgroup.SetTempDir(cmd, scratch)
-	if !paged {
+	procgroup.SetTempDir(cmd, commandScratch)
+	if isolateCache {
+		validationcmd.PrepareBuildCacheEnvironment(cmd, commandScratch, cache != "")
+	}
+	if !paged && !isolateCache {
 		if session := l.startGoTestReceipts(ctx, cmd, commandInfo.Path, scratch); session != nil {
 			defer func() { l.finishGoTestReceipts(ctx, session, &result) }()
 		}
@@ -529,6 +570,52 @@ func (l *LocalGit) runValidationCommand(ctx context.Context, info Info, issue Is
 	result.Evidence = inputs.Evidence(ctx, command)
 	if !result.Evidence.Environment.Known() {
 		result.Evidence = inputs.Environment(ctx)
+	}
+	pinScratch := variables[toolcache.PinScratchEnvironment]
+	bindPins := pinScratch != "" && (runtime.GOOS == "darwin" || runtime.GOOS == "linux")
+	if isolateCommand {
+		readOnly := []string{cmd.Path}
+		if l.sourceRoot != "" && !issue.IsolateReviewCommands && !privateSource {
+			common, err := gitCommonDir(ctx, l.sourceRoot)
+			if err != nil {
+				return result, fmt.Errorf("resolve validation Git directory: %w", err)
+			}
+			readOnly = append(readOnly, common)
+		}
+		if program := variables["GOCACHEPROG"]; cache != "" {
+			executable, ok := toolcache.ManagedProgramExecutable(program)
+			if !ok {
+				return result, errors.New("invalid managed validation cache program")
+			}
+			readOnly = append(readOnly, executable)
+		}
+		moduleCache := os.Getenv("GOMODCACHE")
+		if moduleCache == "" {
+			paths, err := toolcache.Resolve(ctx)
+			if err != nil {
+				return result, fmt.Errorf("resolve validation Go caches: %w", err)
+			}
+			moduleCache = paths.Modules
+		}
+		var pinMaintenance string
+		if bindPins {
+			pinMaintenance, err = os.Executable()
+			if err != nil {
+				return result, fmt.Errorf("resolve validation pin maintenance executable: %w", err)
+			}
+			if runtime.GOOS == "linux" {
+				readOnly = append(readOnly, pinMaintenance)
+				toolcache.WrapValidationPinMaintenance(cmd, pinMaintenance)
+			}
+		}
+		closeSandbox, err := validationcmd.IsolateBuildCache(ctx, cmd, cache, cacheNamespace, pinRoot, moduleCache, commandScratch, readOnly...)
+		if err != nil {
+			return result, err
+		}
+		defer func() { resultErr = errors.Join(resultErr, closeSandbox()) }()
+		if bindPins && runtime.GOOS == "darwin" {
+			toolcache.WrapValidationPinMaintenance(cmd, pinMaintenance)
+		}
 	}
 	l.logger.Info("validating workspace", "workspace_path", info.Path, "command", command)
 	started := time.Now()
@@ -543,10 +630,18 @@ func (l *LocalGit) runValidationCommand(ctx context.Context, info Info, issue Is
 	issue.hookOwner.ConfigureCommand(cmd)
 	launchCtx := ctx
 	var identity procgroup.Identity
-	if process != nil {
+	if process != nil || bindPins {
 		launchCtx = procgroup.WithStartAcknowledgement(ctx, func(observed procgroup.Identity) error {
 			identity = observed
-			return process.Started(ctx, identity)
+			if bindPins {
+				if err := toolcache.BindValidationPinOwner(pinScratch, observed); err != nil {
+					return fmt.Errorf("bind validation cache pins: %w", err)
+				}
+			}
+			if process != nil {
+				return process.Started(ctx, observed)
+			}
+			return nil
 		})
 	}
 	if err := procgroup.StartAuthorized(launchCtx, cmd); err != nil {
@@ -582,7 +677,7 @@ func (l *LocalGit) runValidationCommand(ctx context.Context, info Info, issue Is
 	if ctx.Err() != nil {
 		return result, ctx.Err()
 	}
-	if issue.IsolateReviewCommands {
+	if issue.IsolateReviewCommands && (!privateSource || runtime.GOOS != "linux") {
 		unchanged, err := validationcmd.IsolatedSourceUnchanged(ctx, commandInfo.Path, issue.PullRequestHeadSHA)
 		if err != nil {
 			return result, err

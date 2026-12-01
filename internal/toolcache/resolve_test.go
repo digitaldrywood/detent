@@ -34,6 +34,7 @@ func testResolveFallback(t *testing.T, fail, override, gopath bool) {
 	t.Setenv("LocalAppData", filepath.Join(root, "cache"))
 	t.Setenv("GOCACHE", "")
 	t.Setenv("GOMODCACHE", "")
+	t.Setenv("GOCACHEPROG", "")
 	t.Setenv("GOPATH", "")
 	if fail {
 		if err := os.WriteFile(filepath.Join(root, "go"), []byte("#!/bin/sh\nexit 1\n"), 0700); err != nil {

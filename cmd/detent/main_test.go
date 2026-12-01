@@ -23,25 +23,33 @@ import (
 )
 
 func TestProtocolProbeWithoutScratch(t *testing.T) {
-	if os.Getenv("DETENT_TEST_PROTOCOL_PROBE") == "1" {
+	const probe = "DETENT_TEST_PROTOCOL_PROBE"
+	if mode := os.Getenv(probe); mode != "" {
 		os.Args = []string{os.Args[0], cli.SSHProbeArgument}
+		if mode == "isolation" {
+			os.Args = append(os.Args, cli.SSHCacheIsolationCapability)
+		}
 		main()
 		os.Exit(0)
 	}
-	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestProtocolProbeWithoutScratch$")
-	for _, entry := range os.Environ() {
-		key, _, _ := strings.Cut(entry, "=")
-		if key != "TMPDIR" && key != "TMP" && key != "TEMP" && key != "DETENT_TEST_PROTOCOL_PROBE" {
-			cmd.Env = append(cmd.Env, entry)
-		}
-	}
-	cmd.Env = append(cmd.Env, "DETENT_TEST_PROTOCOL_PROBE=1")
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("protocol probe without scratch: %v: %s", err, output)
-	}
-	if want := fmt.Sprintln(runnerpkg.SSHProtocolVersion); string(output) != want {
-		t.Fatalf("protocol output = %q, want %q", output, want)
+	for _, test := range []struct{ name, output string }{
+		{"protocol", fmt.Sprintln(runnerpkg.SSHProtocolVersion)},
+		{"isolation", cli.SSHCacheIsolationCapability + "\n"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestProtocolProbeWithoutScratch$")
+			for _, entry := range os.Environ() {
+				key, _, _ := strings.Cut(entry, "=")
+				if key != "TMPDIR" && key != "TMP" && key != "TEMP" && key != "GOCOVERDIR" && key != probe {
+					cmd.Env = append(cmd.Env, entry)
+				}
+			}
+			cmd.Env = append(cmd.Env, probe+"="+test.name, "GOCOVERDIR="+t.TempDir())
+			output, err := cmd.CombinedOutput()
+			if err != nil || string(output) != test.output {
+				t.Fatalf("probe without scratch = %q, %v, want %q", output, err, test.output)
+			}
+		})
 	}
 }
 

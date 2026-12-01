@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"strings"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/securityaudit"
 	"github.com/digitaldrywood/detent/internal/telemetry"
+	"github.com/digitaldrywood/detent/internal/toolcache"
 )
 
 var ErrMissingAppServer = errors.New("codex app-server is required")
@@ -109,6 +111,8 @@ func (b *AgentBackend) runTurn(
 	runtimeRoots := isolationRuntimeRoots(options.PermissionProfile, req)
 	var settings map[string]any
 	var err error
+	cacheRoot := toolcache.WorkerBuildCache(ctx)
+	cachePolicy := isolation.Policy{BuildCache: cacheRoot, BuildCacheNamespace: os.Getenv(toolcache.BuildCacheNamespaceEnvironment), PinScratchRoot: os.Getenv(toolcache.PinScratchRootEnvironment), PinScratch: os.Getenv(toolcache.PinScratchEnvironment)}
 	if options.IsolationPolicy != nil {
 		policy, pinned := isolation.FromContext(ctx)
 		var policyErr error
@@ -122,11 +126,20 @@ func (b *AgentBackend) runTurn(
 		policy.ExtraNetworkDomains = req.ExtraNetworkDomains
 		policy.WritableRoots = append([]string{req.Workspace, req.TempDir}, req.ExtraWritableRoots...)
 		policy.WritableRoots = appendUniqueStrings(nil, policy.WritableRoots...)
+		policy.BuildCache = cacheRoot
+		policy.BuildCacheNamespace = cachePolicy.BuildCacheNamespace
+		policy.PinScratchRoot = cachePolicy.PinScratchRoot
+		policy.PinScratch = cachePolicy.PinScratch
 		cacheOptions := Options{ThreadSandbox: "workspace-write", TurnSandboxPolicy: map[string]any{"type": "workspaceWrite"}}
 		if policy.Tier == isolation.Sandbox {
-			policy.WritableRoots, err = hostCacheWritableRoots(ctx, cacheOptions, policy.WritableRoots, restricted)
+			roots, err := hostCacheWritableRoots(ctx, cacheOptions, nil, restricted)
 			if err != nil {
 				return runner.AgentTurnResult{}, err
+			}
+			for _, root := range roots {
+				if policy.AllowsGoCacheRoot(root) {
+					policy.WritableRoots = append(policy.WritableRoots, root)
+				}
 			}
 		}
 		mapped, config, mapErr := IsolationSettings(policy)
@@ -148,7 +161,8 @@ func (b *AgentBackend) runTurn(
 				if !ok {
 					return runner.AgentTurnResult{}, errors.New("codex isolation profile is unavailable")
 				}
-				profile["filesystem"] = map[string]any{"/": "read", ":workspace_roots": "read"}
+				policy.WritableRoots = []string{req.Workspace, req.TempDir}
+				profile["filesystem"] = sandboxFilesystem(policy, "read")
 				profile["network"] = map[string]any{"enabled": false}
 				settings["features.network_proxy"] = false
 			}
@@ -169,7 +183,8 @@ func (b *AgentBackend) runTurn(
 	if req.IsolatedTools && !req.TextOnly {
 		options.PermissionProfile = "detent-investigation"
 		options.ThreadSandbox, options.TurnSandboxPolicy = "", nil
-		settings = investigationSettings(req.Workspace)
+		cachePolicy.WritableRoots = []string{req.Workspace}
+		settings = investigationSettings(req.Workspace, cachePolicy)
 		if req.ToolBudget != nil || req.Workspace == "" {
 			settings = textOnlySettings(req.Workspace)
 			settings["default_permissions"] = "detent-investigation"

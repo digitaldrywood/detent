@@ -24,6 +24,11 @@ type Identity struct {
 	StartedAt time.Time
 }
 
+type GroupMember struct {
+	Identity
+	ParentPID int
+}
+
 type TerminationOutcome string
 
 type Observation struct {
@@ -56,6 +61,10 @@ func Inspect(cmd *exec.Cmd) (Identity, error) {
 		return Identity{}, ErrProcessNotRunning
 	}
 	return inspectProcess(cmd.Process.Pid)
+}
+
+func InspectPID(pid int) (Identity, error) {
+	return inspectProcess(pid)
 }
 
 func Alive(identity Identity) (bool, error) {

@@ -444,7 +444,8 @@ func startAcknowledged(cmd *exec.Cmd, acknowledge func(Identity) error) error {
 	if cmd.Err != nil {
 		return cmd.Err
 	}
-	fd := 3 + len(cmd.ExtraFiles)
+	extraFiles := cmd.ExtraFiles
+	fd := 3 + len(extraFiles)
 	if fd > 9 {
 		return errors.New("no descriptor available for worker acknowledgement")
 	}
@@ -458,6 +459,7 @@ func startAcknowledged(cmd *exec.Cmd, acknowledge func(Identity) error) error {
 		}
 	}()
 	cmd.ExtraFiles = append(cmd.ExtraFiles, input)
+	defer func() { cmd.ExtraFiles = extraFiles }()
 	script := fmt.Sprintf(`IFS= read -r permission <&%d && [ "$permission" = go ] || exit 1; exec %d<&-; exec "$@"`, fd, fd)
 	args := []string{"sh", "-c", script, "sh", cmd.Path}
 	if len(cmd.Args) > 0 {

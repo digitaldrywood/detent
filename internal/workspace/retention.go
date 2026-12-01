@@ -768,6 +768,9 @@ func (l *LocalGit) sweepAttempts(ctx context.Context, root *os.Root, request Ret
 func (l *LocalGit) sweepExternalScratch(ctx context.Context, request RetentionRequest, total *RemovalTotal) error {
 	current := workerScratchBase()
 	err := l.sweepScratchBase(ctx, current, request, total)
+	if base, baseErr := ExistingExecutionScratchRoot(); baseErr == nil && base != "" {
+		err = errors.Join(err, l.sweepScratchBase(ctx, base, request, total))
+	}
 	if shared := sharedWorkerScratchBase(); shared != current {
 		if _, statErr := os.Lstat(workerScratchGroupIn(shared, l.root)); !errors.Is(statErr, fs.ErrPermission) {
 			err = errors.Join(err, l.sweepScratchBase(ctx, shared, request, total))

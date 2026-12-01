@@ -139,7 +139,7 @@ func TestCheckoutRemovalPreservesForeignProcesses(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() {
-				if err := workspace.CleanupWorkerScratch(info.Path, scratch); err != nil {
+				if err := workspace.CleanupWorkerScratch(t.Context(), info.Path, scratch); err != nil {
 					t.Error(err)
 				}
 			})
@@ -391,12 +391,26 @@ func TestManagedHookServiceLivesThroughWork(t *testing.T) {
 				t.Fatal(err)
 			}
 			ctx, finish := workspace.WithHookProcesses(cache.WithContext(t.Context()))
-			backend, err := workspace.NewLocalGit(workspace.LocalGitOptions{Root: t.TempDir(), SourceRoot: gitfixture.SourceRepo(t), AutoBranch: true, Hooks: workspace.Hooks{AfterCreate: tc.hookPrefix + daemon.Command}})
+			t.Cleanup(func() {
+				if err := finish(); err != nil {
+					t.Error(err)
+				}
+			})
+			hook := "printf ready > setup-result && " + tc.hookPrefix + daemon.Command
+			backend, err := workspace.NewLocalGit(workspace.LocalGitOptions{Root: t.TempDir(), SourceRoot: gitfixture.SourceRepo(t), AutoBranch: true, Hooks: workspace.Hooks{AfterCreate: hook}})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := backend.Create(ctx, workspace.Issue{Identifier: "EXAMPLE-1"}); err != nil {
+			info, err := backend.Create(ctx, workspace.Issue{Identifier: "EXAMPLE-1"})
+			if err != nil {
+				var failure *workspace.HookError
+				if errors.As(err, &failure) {
+					t.Logf("managed hook cause: %v", failure.Unwrap())
+				}
 				t.Fatal(err)
+			}
+			if data, err := os.ReadFile(filepath.Join(info.Path, "setup-result")); err != nil || string(data) != "ready" {
+				t.Fatalf("managed hook setup file: %q, %v", data, err)
 			}
 			scratch := daemon.Request(t)
 			if _, err := os.Stat(scratch); err != nil {

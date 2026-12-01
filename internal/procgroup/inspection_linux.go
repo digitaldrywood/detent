@@ -48,20 +48,32 @@ func inspectProcess(pid int) (Identity, error) {
 	if err != nil {
 		return Identity{}, fmt.Errorf("read process start ticks: %w", err)
 	}
+	boot, err := linuxBootTime()
+	if err != nil {
+		return Identity{}, err
+	}
+	return Identity{PID: pid, GroupID: group, StartedAt: linuxStartTime(boot, ticks)}, nil
+}
+
+func linuxStartTime(boot, ticks int64) time.Time {
+	return time.Unix(boot+ticks/int64(cpu.ClocksPerSec), ticks%int64(cpu.ClocksPerSec)*int64(time.Second)/int64(cpu.ClocksPerSec)).UTC()
+}
+
+func linuxBootTime() (int64, error) {
 	stat, err := os.ReadFile("/proc/stat")
 	if err != nil {
-		return Identity{}, fmt.Errorf("read kernel boot time: %w", err)
+		return 0, fmt.Errorf("read kernel boot time: %w", err)
 	}
 	for line := range strings.Lines(string(stat)) {
 		if value, ok := strings.CutPrefix(line, "btime "); ok {
 			boot, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
 			if err != nil {
-				return Identity{}, fmt.Errorf("read kernel boot seconds: %w", err)
+				return 0, fmt.Errorf("read kernel boot seconds: %w", err)
 			}
-			return Identity{PID: pid, GroupID: group, StartedAt: time.Unix(boot+ticks/int64(cpu.ClocksPerSec), ticks%int64(cpu.ClocksPerSec)*int64(time.Second)/int64(cpu.ClocksPerSec)).UTC()}, nil
+			return boot, nil
 		}
 	}
-	return Identity{}, errors.New("kernel boot time is unavailable")
+	return 0, errors.New("kernel boot time is unavailable")
 }
 
 func inspectProcessGroup(group int) ([]processGroupMember, error) {

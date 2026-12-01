@@ -1,0 +1,572 @@
+package validationcmd
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+	"unsafe"
+
+	"github.com/ebitengine/purego"
+	"golang.org/x/sys/unix"
+)
+
+func TestBuildCacheSandboxRestrictsSignalTargets(t *testing.T) {
+	peer := exec.CommandContext(context.WithoutCancel(t.Context()), "/bin/cat")
+	input, err := peer.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := peer.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := input.Close(); err != nil {
+			t.Error(err)
+		}
+		if err := peer.Wait(); err != nil {
+			t.Error(err)
+		}
+	})
+
+	for _, test := range []struct {
+		name, script string
+	}{
+		{name: "outside", script: `if kill -0 "$1" 2>/dev/null; then exit 1; fi`},
+		{name: "child", script: `cat <&3 3<&- >/dev/null 2>&1 & child=$!; kill -0 "$child"; status=$?; kill "$child" || exit 2; wait "$child" || :; exit "$status"`},
+		{name: "process headroom", script: `test "$(ulimit -Hu)" -eq "$2"`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			hold, release, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer hold.Close()
+			defer release.Close()
+			contextScript := `exec 3<&0; ` + test.script
+			limit, err := validationProcessLimit()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.CommandContext(t.Context(), "/bin/sh", "-c", contextScript, "signal-check", strconv.Itoa(peer.Process.Pid), strconv.FormatUint(limit, 10))
+			cmd.Dir = t.TempDir()
+			cmd.Stdin = hold
+			closeSandbox, err := IsolateBuildCache(t.Context(), cmd, "", "", "", "", t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = closeSandbox() })
+			if output, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("signal permission check failed: %v\n%s", err, output)
+			}
+		})
+	}
+}
+
+func TestBuildCacheSandboxPreservesReviewGitMetadata(t *testing.T) {
+	scratch := t.TempDir()
+	checkout := filepath.Join(scratch, "source")
+	if err := os.MkdirAll(filepath.Join(checkout, ".git", "info"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{".git/config", ".git/info/attributes"} {
+		if err := os.WriteFile(filepath.Join(checkout, name), []byte("original"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const check = `set -eu
+printf generated > generated.txt
+for file in .git/config .git/info/attributes; do
+    if (printf changed > "$file"); then exit 1; fi
+done
+if /bin/mv .git metadata; then exit 1; fi
+if /bin/mv ../source ../moved; then exit 1; fi`
+	cmd := exec.CommandContext(t.Context(), "/bin/sh", "-c", check)
+	cmd.Dir = checkout
+	closeSandbox, err := IsolateBuildCache(WithReviewSource(t.Context()), cmd, "", "", "", "", scratch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = closeSandbox() })
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("review checkout boundary: %v\n%s", err, output)
+	}
+}
+
+func TestBuildCacheSandboxProtectsHostIPCAndProcessData(t *testing.T) {
+	const probe = "DETENT_VALIDATION_DARWIN_TEST_PROBE"
+	const sentinel = "example-validation-peer-fixture"
+	if mode := os.Getenv(probe); mode != "" {
+		switch mode {
+		case "host file":
+			path := os.Getenv(probe + "_NAME")
+			if _, err := os.ReadFile(path); !errors.Is(err, os.ErrPermission) {
+				t.Errorf("read host-only file: want permission denial, got %v", err)
+			}
+			if _, err := os.Lstat(path); !errors.Is(err, os.ErrPermission) {
+				t.Errorf("stat host-only file: want permission denial, got %v", err)
+			}
+		case "ipc":
+			msgget, err := purego.Dlsym(purego.RTLD_DEFAULT, "msgget")
+			if err != nil {
+				t.Fatal(err)
+			}
+			id, _, _ := purego.SyscallN(msgget, 0, 0o600)
+			if int32(id) >= 0 {
+				if _, err := fmt.Fprintln(os.Stdout, int32(id)); err != nil {
+					t.Fatal(err)
+				}
+				os.Exit(3)
+			}
+		case "semaphore":
+			name := os.Getenv(probe + "_NAME")
+			if semaphore := openFixtureSemaphore(t, name+"-new"); semaphore != ^uintptr(0) {
+				closeFixtureSemaphore(t, semaphore)
+				t.Fatal("validation created a host named semaphore")
+			}
+			if unlinkFixtureSemaphore(name) == 0 {
+				t.Fatal("validation unlinked a host named semaphore")
+			}
+		case "shared memory":
+			open, unlink := fixtureSharedMemory()
+			name := os.Getenv(probe + "_NAME")
+			if fd := open(name+"-new", unix.O_CREAT|unix.O_EXCL|unix.O_RDWR, 0o600); fd >= 0 {
+				_ = unix.Close(int(fd))
+				_ = unlink(name + "-new")
+				t.Fatal("validation created a host shared memory object")
+			}
+			if fd := open(name, unix.O_RDONLY, 0); fd >= 0 {
+				_ = unix.Close(int(fd))
+				t.Fatal("validation opened a host shared memory object")
+			}
+			if unlink(name) == 0 {
+				t.Fatal("validation unlinked a host shared memory object")
+			}
+		case "service access":
+			checkSandboxServiceAccess(t)
+		default:
+			pid, err := strconv.Atoi(mode)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := unix.SysctlRaw("kern.procargs2", pid)
+			if err == nil || bytes.Contains(data, []byte(sentinel)) {
+				t.Fatal("validation read process arguments or environment outside its sandbox")
+			}
+			if info, err := unix.SysctlKinfoProc("kern.proc.pid", os.Getpid()); err != nil || int(info.Proc.P_pid) != os.Getpid() {
+				t.Fatalf("validation cannot inspect its own process identity: %v", err)
+			}
+		}
+		return
+	}
+	peer := exec.CommandContext(context.WithoutCancel(t.Context()), "/bin/cat")
+	peer.Env = append(os.Environ(), "DETENT_SENTINEL="+sentinel)
+	input, err := peer.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := peer.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := errors.Join(input.Close(), peer.Wait()); err != nil {
+			t.Error(err)
+		}
+	})
+
+	for _, test := range []struct{ name, mode string }{
+		{name: "host file metadata", mode: "host file"},
+		{name: "IPC queue", mode: "ipc"},
+		{name: "named semaphore", mode: "semaphore"},
+		{name: "named shared memory", mode: "shared memory"},
+		{name: "host services", mode: "service access"},
+		{name: "peer environment", mode: strconv.Itoa(peer.Process.Pid)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			executable, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.CommandContext(t.Context(), executable, "-test.run=^TestBuildCacheSandboxProtectsHostIPCAndProcessData$")
+			cmd.Dir = t.TempDir()
+			scratch := t.TempDir()
+			cmd.Env = append(os.Environ(), probe+"="+test.mode, "TMPDIR="+scratch, "GOCOVERDIR="+scratch)
+			if test.mode == "host file" {
+				path := filepath.Join(t.TempDir(), "host-only")
+				if err := os.WriteFile(path, []byte("host fixture"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				cmd.Env = append(cmd.Env, probe+"_NAME="+path)
+			}
+			if test.mode == "semaphore" {
+				name := "/d-" + rand.Text()[:20]
+				sem := openFixtureSemaphore(t, name)
+				if sem == ^uintptr(0) {
+					t.Fatal("could not open the disposable semaphore control")
+				}
+				t.Cleanup(func() {
+					_ = unlinkFixtureSemaphore(name)
+					_ = unlinkFixtureSemaphore(name + "-new")
+				})
+				closeFixtureSemaphore(t, sem)
+				cmd.Env = append(cmd.Env, probe+"_NAME="+name)
+			}
+			if test.mode == "shared memory" {
+				name := "/d-" + rand.Text()[:20]
+				open, unlink := fixtureSharedMemory()
+				fd := open(name, unix.O_CREAT|unix.O_EXCL|unix.O_RDWR, 0o600)
+				if fd < 0 {
+					t.Fatal("could not open the disposable shared memory control")
+				}
+				t.Cleanup(func() {
+					_ = unlink(name)
+					_ = unlink(name + "-new")
+				})
+				if err := unix.Close(int(fd)); err != nil {
+					t.Fatal(err)
+				}
+				cmd.Env = append(cmd.Env, probe+"_NAME="+name)
+			}
+			closeSandbox, err := IsolateBuildCache(t.Context(), cmd, "", "", "", "", scratch, executable)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = closeSandbox() })
+			if output, err := cmd.CombinedOutput(); err != nil {
+				var exit *exec.ExitError
+				if test.mode == "ipc" && errors.As(err, &exit) && exit.ExitCode() == 3 {
+					id, parseErr := strconv.ParseUint(strings.TrimSpace(string(output)), 10, 31)
+					if parseErr != nil {
+						t.Fatalf("invalid disposable queue ID: %v", parseErr)
+					}
+					if output, err := exec.CommandContext(t.Context(), "/usr/bin/ipcrm", "-q", strconv.FormatUint(id, 10)).CombinedOutput(); err != nil {
+						t.Fatalf("remove disposable queue: %v\n%s", err, output)
+					}
+					t.Fatal("validation allocated a host IPC queue")
+				}
+				t.Fatalf("validation boundary check failed: %v\n%s", err, output)
+			}
+		})
+	}
+}
+
+func checkSandboxServiceAccess(t *testing.T) {
+	t.Helper()
+	check, err := purego.Dlsym(purego.RTLD_DEFAULT, "sandbox_check")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const globalName = 2
+	const pathName = 1
+	for _, service := range []struct {
+		operation, name string
+		filter          uintptr
+		want            int32
+	}{
+		{"mach-lookup", "com.apple.pasteboard.1", globalName, 1},
+		{"mach-lookup", "com.apple.coreservices.launchservicesd", globalName, 1},
+		{"mach-lookup", "example.validation.fixture", globalName, 1},
+		{"mach-lookup", "com.apple.system.opendirectoryd.libinfo", globalName, 0},
+		{"mach-lookup", "com.apple.trustd", globalName, 0},
+		{"mach-lookup", "com.apple.trustd.agent", globalName, 0},
+		{"mach-lookup", "com.apple.TrustEvaluationAgent", globalName, 0},
+		{"mach-register", "example.validation.fixture", globalName, 1},
+		{"network-outbound", "/private/var/run/mDNSResponder", pathName, 1},
+	} {
+		op, err := unix.BytePtrFromString(service.operation)
+		if err != nil {
+			t.Fatal(err)
+		}
+		name, err := unix.BytePtrFromString(service.name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		args := []uintptr{uintptr(os.Getpid()), uintptr(unsafe.Pointer(op)), service.filter}
+		if runtime.GOARCH == "arm64" {
+			args = append(args, 0, 0, 0, 0, 0)
+		}
+		result, _, _ := purego.SyscallN(check, append(args, uintptr(unsafe.Pointer(name)))...)
+		runtime.KeepAlive(op)
+		runtime.KeepAlive(name)
+		if int32(result) != service.want {
+			t.Errorf("sandbox %s for %s: policy result %d, want %d", service.operation, service.name, int32(result), service.want)
+		}
+	}
+}
+
+func TestBuildCacheSandboxPreservesRemovableFiles(t *testing.T) {
+	const probe = "DETENT_VALIDATION_DARWIN_METADATA_PROBE"
+	if value := os.Getenv(probe); value != "" {
+		alias := filepath.Join("..", "scratch", "alias")
+		if err := os.Link("output", filepath.Join("..", "scratch", "new-link")); !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("link checkout output into scratch: want permission denial, got %v", err)
+		}
+		if value == "acl" {
+			cmd := exec.CommandContext(t.Context(), "/bin/chmod", "+a", "everyone deny delete", alias)
+			cmd.Env = append(os.Environ(), "LC_ALL=C")
+			output, err := cmd.CombinedOutput()
+			if err == nil || !strings.Contains(strings.ToLower(string(output)), unix.EPERM.Error()) {
+				t.Fatalf("change ACL: want permission denial, got %v\n%s", err, output)
+			}
+		} else {
+			flag, err := strconv.Atoi(value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			file, err := os.Open(alias)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = file.Close() }()
+			if err := unix.Chflags(alias, flag); !errors.Is(err, os.ErrPermission) {
+				t.Fatalf("change flags by path: want permission denial, got %v", err)
+			}
+			if err := unix.Fchflags(int(file.Fd()), flag); !errors.Is(err, os.ErrPermission) {
+				t.Fatalf("change flags by descriptor: want permission denial, got %v", err)
+			}
+		}
+		if err := os.Remove(alias); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	for _, test := range []struct {
+		name, value string
+	}{
+		{name: "immutable", value: strconv.Itoa(unix.UF_IMMUTABLE)},
+		{name: "append-only", value: strconv.Itoa(unix.UF_APPEND)},
+		{name: "deny-delete ACL", value: "acl"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root := t.TempDir()
+			checkout, scratch := filepath.Join(root, "checkout"), filepath.Join(root, "scratch")
+			coverage := filepath.Join(scratch, "coverage")
+			for _, dir := range []string{checkout, scratch, coverage} {
+				if err := os.Mkdir(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			const body = "export fixture"
+			output := filepath.Join(checkout, "output")
+			if err := os.WriteFile(output, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Link(output, filepath.Join(scratch, "alias")); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if test.value == "acl" {
+					ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
+					defer cancel()
+					if diagnostic, err := exec.CommandContext(ctx, "/bin/chmod", "-N", output).CombinedOutput(); err != nil {
+						t.Errorf("clear fixture ACL: %v\n%s", err, diagnostic)
+					}
+				} else if err := unix.Chflags(output, 0); err != nil {
+					t.Error(err)
+				}
+			})
+			executable, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.CommandContext(t.Context(), executable, "-test.run=^TestBuildCacheSandboxPreservesRemovableFiles$")
+			cmd.Dir = checkout
+			cmd.Env = append(os.Environ(), probe+"="+test.value, "TMPDIR="+scratch, "GOCOVERDIR="+coverage)
+			closeSandbox, err := IsolateBuildCache(t.Context(), cmd, "", "", "", "", scratch, executable)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = closeSandbox() })
+			if diagnostic, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("sandbox did not preserve removable hard links: %v\n%s", err, diagnostic)
+			}
+			if _, err := os.Lstat(filepath.Join(scratch, "alias")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("scratch alias remains: %v", err)
+			}
+			if data, err := os.ReadFile(output); err != nil || string(data) != body {
+				t.Fatalf("checkout output changed: %q, %v", data, err)
+			}
+		})
+	}
+}
+
+func TestBuildCacheSandboxRestrictsHostSockets(t *testing.T) {
+	const probe = "DETENT_VALIDATION_DARWIN_SOCKET_PROBE"
+	if addresses := os.Getenv(probe); addresses != "" {
+		for _, endpoint := range []struct{ network, address string }{
+			{"tcp4", "127.0.0.1:0"},
+			{"tcp6", "[::1]:0"},
+		} {
+			listener, err := net.Listen(endpoint.network, endpoint.address)
+			if err == nil {
+				_ = listener.Close()
+				t.Errorf("%s listener unexpectedly bound a host port", endpoint.network)
+			} else if !errors.Is(err, os.ErrPermission) {
+				t.Errorf("%s listen: expected permission denial, got %v", endpoint.network, err)
+			}
+		}
+		local, err := net.Listen("unix", "sandbox.sock")
+		if err != nil {
+			t.Fatalf("listen on scratch socket: %v", err)
+		}
+		defer func() { _ = local.Close() }()
+		dialer := net.Dialer{}
+		self, err := dialer.DialContext(t.Context(), "unix", "sandbox.sock")
+		if err != nil {
+			t.Fatalf("dial sandbox-created scratch socket: %v", err)
+		}
+		defer func() { _ = self.Close() }()
+		accepted, err := local.Accept()
+		if err != nil {
+			t.Fatalf("accept on scratch socket: %v", err)
+		}
+		_ = accepted.Close()
+		conn, err := dialer.DialContext(t.Context(), "unix", "local.sock")
+		if err != nil {
+			t.Fatalf("connect to scratch socket: %v", err)
+		}
+		if err := conn.Close(); err != nil {
+			t.Fatal(err)
+		}
+		peers := strings.Split(addresses, ",")
+		for _, address := range peers {
+			conn, err := dialer.DialContext(t.Context(), "tcp", address)
+			if err == nil {
+				_ = conn.Close()
+				t.Errorf("connected to sibling TCP listener at %s", address)
+			} else if !errors.Is(err, os.ErrPermission) {
+				t.Errorf("connect to %s: expected permission denial, got %v", address, err)
+			}
+		}
+		ipv4, err := net.ResolveTCPAddr("tcp4", peers[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		fd, err := unix.Socket(unix.AF_INET6, unix.SOCK_STREAM, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = unix.Close(fd) }()
+		mapped := unix.SockaddrInet6{Port: ipv4.Port, Addr: [16]byte(ipv4.IP.To16())}
+		if err := unix.Connect(fd, &mapped); !errors.Is(err, os.ErrPermission) {
+			t.Errorf("connect to IPv4-mapped loopback: expected permission denial, got %v", err)
+		}
+		for _, path := range []string{"../peer.sock", "peer-symlink.sock"} {
+			conn, err := dialer.DialContext(t.Context(), "unix", path)
+			if err == nil {
+				_ = conn.Close()
+				t.Errorf("connected to a socket outside scratch via %s", path)
+			} else if !errors.Is(err, os.ErrPermission) {
+				t.Errorf("connect via %s: expected permission denial, got %v", path, err)
+			}
+		}
+		if err := os.Link("../peer.sock", "peer-hardlink.sock"); err == nil {
+			t.Fatal("linked an outside socket into scratch")
+		} else if !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("link outside socket: expected permission denial, got %v", err)
+		}
+		return
+	}
+
+	root := t.TempDir()
+	t.Chdir(root)
+	if err := os.Mkdir("scratch", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	scratch := filepath.Join(root, "scratch")
+	for _, name := range []string{"peer.sock", "scratch/local.sock"} {
+		listener, err := net.Listen("unix", name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = listener.Close() })
+	}
+	tcp4, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tcp4.Close() })
+	tcp6, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tcp6.Close() })
+	if err := os.Symlink("../peer.sock", "scratch/peer-symlink.sock"); err != nil {
+		t.Fatal(err)
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), executable, "-test.run=^TestBuildCacheSandboxRestrictsHostSockets$")
+	cmd.Dir = scratch
+	addresses := strings.Join([]string{tcp4.Addr().String(), tcp6.Addr().String()}, ",")
+	cmd.Env = append(os.Environ(), probe+"="+addresses, "TMPDIR="+scratch, "GOCOVERDIR="+scratch)
+	closeSandbox, err := IsolateBuildCache(t.Context(), cmd, "", "", "", "", scratch, executable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = closeSandbox() })
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("host socket boundary check failed: %v\n%s", err, output)
+	}
+}
+
+func fixtureSharedMemory() (open func(string, int32, int32) int32, unlink func(string) int32) {
+	if runtime.GOARCH == "arm64" {
+		var variadic func(string, int32, int64, int64, int64, int64, int64, int64, int64) int32
+		purego.RegisterLibFunc(&variadic, purego.RTLD_DEFAULT, "shm_open")
+		open = func(name string, flags, mode int32) int32 {
+			return variadic(name, flags, 0, 0, 0, 0, 0, 0, int64(mode))
+		}
+	} else {
+		purego.RegisterLibFunc(&open, purego.RTLD_DEFAULT, "shm_open")
+	}
+	purego.RegisterLibFunc(&unlink, purego.RTLD_DEFAULT, "shm_unlink")
+	return open, unlink
+}
+
+func openFixtureSemaphore(t *testing.T, name string) uintptr {
+	t.Helper()
+	openSemaphore, err := purego.Dlsym(purego.RTLD_DEFAULT, "sem_open")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, err := unix.BytePtrFromString(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	varargs := []uintptr{0o600, 1}
+	if runtime.GOARCH == "arm64" {
+		varargs = append(make([]uintptr, 6), varargs...)
+	}
+	args := append([]uintptr{uintptr(unsafe.Pointer(path)), unix.O_CREAT | unix.O_EXCL}, varargs...)
+	sem, _, _ := purego.SyscallN(openSemaphore, args...)
+	runtime.KeepAlive(path)
+	return sem
+}
+
+func closeFixtureSemaphore(t *testing.T, semaphore uintptr) {
+	t.Helper()
+	var closeSemaphore func(uintptr) int32
+	purego.RegisterLibFunc(&closeSemaphore, purego.RTLD_DEFAULT, "sem_close")
+	if closeSemaphore(semaphore) != 0 {
+		t.Fatal("could not close the disposable semaphore")
+	}
+}
+
+func unlinkFixtureSemaphore(name string) int32 {
+	var unlink func(string) int32
+	purego.RegisterLibFunc(&unlink, purego.RTLD_DEFAULT, "sem_unlink")
+	return unlink(name)
+}

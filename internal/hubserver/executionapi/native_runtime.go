@@ -60,7 +60,7 @@ func ValidateNativeRuntime(nativeRejection func(error, string, string) error, va
 		if err != nil || len(digest) != 32 || !hubapi.ValidCommitID(launch.ExecutionCommit) ||
 			len(launch.ExecutionVersion) == 0 || len(launch.ExecutionVersion) > 128 || len(launch.ControlVersion) == 0 || len(launch.ControlVersion) > 128 ||
 			len(launch.PolicyID) == 0 || len(launch.PolicyID) > 128 || len(launch.PolicyRevision) > 256 ||
-			launch.PID <= 0 || launch.GroupID < 0 || launch.Protocol <= 0 || launch.SelectedAt.IsZero() || launch.ProcessStart.IsZero() {
+			launch.PID <= 0 || launch.GroupID < 0 || launch.Protocol <= 0 || launch.SelectedAt.IsZero() || launch.ProcessStart.IsZero() || len(launch.ScratchRoot) > 4096 || strings.ContainsRune(launch.ScratchRoot, 0) {
 			return nativeRejection(hubapi.NativePublicInvalid("Invalid execution worker launch identity"), "runtime_validation", "data.runtime.worker_launch")
 		}
 	}

@@ -393,6 +393,9 @@ func TestWithGoBudgetMergesWorkerEnvironment(t *testing.T) {
 			ctx := t.Context()
 			if tt.managed {
 				ctx = managedContext
+				if runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
+					tt.want["GOMODCACHE"] = filepath.Join(cacheRoot, "modules")
+				}
 			}
 			got := r.withGoBudget(ctx, tt.workspace, input)
 

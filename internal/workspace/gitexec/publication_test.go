@@ -624,6 +624,19 @@ func TestCopyShallowBoundaryRejectsFIFOAndSymlink(t *testing.T) {
 		return
 	}
 	t.Parallel()
+	t.Run("oversized regular file", func(t *testing.T) {
+		commonDir, scratchDir := t.TempDir(), t.TempDir()
+		boundary := strings.Repeat(strings.Repeat("a", 64)+"\n", maxShallowBoundaryRecords+1)
+		if err := os.WriteFile(filepath.Join(commonDir, "shallow"), []byte(boundary), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := copyShallowBoundary(commonDir, scratchDir); err == nil {
+			t.Fatal("oversized shallow boundary was copied")
+		}
+		if _, err := os.Stat(filepath.Join(scratchDir, "shallow")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("oversized shallow boundary created an output: %v", err)
+		}
+	})
 	t.Run("fifo", func(t *testing.T) {
 		t.Parallel()
 		mkfifo, err := exec.LookPath("mkfifo")

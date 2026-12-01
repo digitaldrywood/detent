@@ -2,6 +2,7 @@ package toolcache
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -60,6 +61,7 @@ func (p Policy) NormalizedForCapacity(capacity uint64) Policy {
 const (
 	sizeEvictionWindow       = 3 * time.Hour
 	nativeSizeEvictionWindow = 25 * time.Hour
+	trimMarkerName           = "detent-trim.txt"
 )
 
 var cacheEntryName = regexp.MustCompile(`^[0-9a-f]{64}-[ad]$`)
@@ -187,9 +189,8 @@ func trim(ctx context.Context, root string, policy Policy, now time.Time, report
 	}
 	slices.SortFunc(candidates, func(a, b trimEntry) int { return a.modified.Compare(b.modified) })
 	stamp := now.UTC().Format(time.RFC3339Nano)
-	marker := "detent-trim.txt"
 	var previousMarkerBytes int64
-	if info, err := cache.Lstat(marker); err == nil && info.Mode().IsRegular() {
+	if info, err := cache.Lstat(trimMarkerName); err == nil && info.Mode().IsRegular() {
 		previousMarkerBytes = info.Size()
 	}
 	metadata := func(retained int64) string {
@@ -244,11 +245,34 @@ func trim(ctx context.Context, root string, policy Policy, now time.Time, report
 	}
 	total -= previousMarkerBytes
 	data := metadata(total + int64(len(metadata(0))))
-	err = cache.WriteFile(marker, []byte(data), 0o600)
+	if err := ctx.Err(); err != nil {
+		return reclaimed, err
+	}
+	err = writeTrimMarker(cache, data)
 	if err == nil {
 		total += int64(len(data))
 		report.LastTrim = stamp
 		report.RetainedBytes = total
 	}
 	return reclaimed, err
+}
+
+func writeTrimMarker(cache *os.Root, data string) (err error) {
+	staged := trimMarkerName + "." + rand.Text()
+	file, err := cache.OpenFile(staged, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			if removeErr := cache.Remove(staged); !errors.Is(removeErr, os.ErrNotExist) {
+				err = errors.Join(err, removeErr)
+			}
+		}
+	}()
+	_, writeErr := file.WriteString(data)
+	if err := errors.Join(writeErr, file.Close()); err != nil {
+		return err
+	}
+	return cache.Rename(staged, trimMarkerName)
 }

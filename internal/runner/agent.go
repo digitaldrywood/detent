@@ -194,7 +194,7 @@ type Runner struct {
 	reapWorkerProcess         workerProcessReapFunc
 	reapWorkspaceProcesses    workspaceProcessReapFunc
 	reapArtifactProcesses     func(context.Context, string, string, time.Duration) (int, error)
-	cleanupWorkerArtifacts    func(string, string) error
+	cleanupWorkerArtifacts    func(context.Context, string, string) error
 	waitWorkerArtifactCleanup func(context.Context, time.Duration) error
 	sessionLimit              durationLimitContextFactory
 	turnLimit                 durationLimitContextFactory
@@ -1088,7 +1088,7 @@ func runAgentBackendTurnWithToolsUsingLimitPreservingScratch(
 		request.ExtraWritableRoots = append(slices.Clone(request.ExtraWritableRoots), tempDir)
 	}
 	cleanupScratch := func() error {
-		if cleanupErr := workspace.CleanupWorkerScratch(workspacePath, tempDir); cleanupErr != nil {
+		if cleanupErr := workspace.CleanupWorkerScratch(context.WithoutCancel(ctx), workspacePath, tempDir); cleanupErr != nil {
 			return fmt.Errorf("cleanup worker scratch: %w", cleanupErr)
 		}
 		return nil
@@ -5247,7 +5247,7 @@ func (r *Runner) cleanupSessionWorkerArtifacts(ctx context.Context, root string,
 		wait = waitForPathRemovalRetry
 	}
 	return removePathWithRetry(ctx, path, func(string) error {
-		return cleanup(root, path)
+		return cleanup(ctx, root, path)
 	}, wait)
 }
 

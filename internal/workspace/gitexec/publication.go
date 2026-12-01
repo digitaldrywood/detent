@@ -457,7 +457,10 @@ func withPublicationGit(ctx context.Context, path, owner string, use func(string
 	return use(scratch, source)
 }
 
-func copyShallowBoundary(commonDir, scratchDir string) error {
+const maxShallowBoundaryBytes = (64 + 1) * maxShallowBoundaryRecords
+const maxShallowBoundaryRecords = 65536
+
+func copyShallowBoundary(commonDir, scratchDir string) (resultErr error) {
 	if commonDir == "" {
 		return nil
 	}
@@ -465,7 +468,7 @@ func copyShallowBoundary(commonDir, scratchDir string) error {
 	if err != nil {
 		return err
 	}
-	defer root.Close()
+	defer func() { resultErr = errors.Join(resultErr, root.Close()) }()
 	linfo, err := root.Lstat("shallow")
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -483,7 +486,7 @@ func copyShallowBoundary(commonDir, scratchDir string) error {
 	if err != nil {
 		return err
 	}
-	defer file.Close()
+	defer func() { resultErr = errors.Join(resultErr, file.Close()) }()
 	info, err := file.Stat()
 	if err != nil {
 		return err
@@ -491,16 +494,19 @@ func copyShallowBoundary(commonDir, scratchDir string) error {
 	if !info.Mode().IsRegular() || !os.SameFile(linfo, info) {
 		return errors.New("repository shallow file must be a regular file")
 	}
+	if info.Size() > maxShallowBoundaryBytes {
+		return errors.New("repository shallow boundary exceeds size limit")
+	}
 	dst, err := os.OpenFile(filepath.Join(scratchDir, "shallow"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return err
 	}
-	_, copyErr := io.CopyBuffer(dst, file, make([]byte, 32*1024))
+	written, copyErr := io.Copy(dst, io.LimitReader(file, maxShallowBoundaryBytes+1))
 	closeErr := dst.Close()
-	if copyErr != nil {
-		return copyErr
+	if written > maxShallowBoundaryBytes {
+		copyErr = errors.Join(copyErr, errors.New("repository shallow boundary exceeds size limit"))
 	}
-	return closeErr
+	return errors.Join(copyErr, closeErr)
 }
 
 func VerifyPublicationAncestry(ctx context.Context, path, ancestor, head string) error {
@@ -711,7 +717,7 @@ func IsolatedApplyTree(ctx context.Context, path, parentSHA string, patchFile *o
 		return "", errors.New("isolated patch apply requires an exact parent commit ID")
 	}
 	var tree string
-	if err := withPublicationGit(ctx, path, "", func(scratch string, _ publicationSource) error {
+	if err := withPublicationGit(ctx, path, "", func(scratch string, _ publicationSource) (resultErr error) {
 		env := append(IsolatedEnvironment(), "GIT_INDEX_FILE="+filepath.Join(scratch, "index"))
 		if _, err := withCommandEnvironment(ctx, scratch, env, true, "", RunCommand, "--git-dir="+scratch, "read-tree", parentSHA); err != nil {
 			return err
@@ -721,9 +727,8 @@ func IsolatedApplyTree(ctx context.Context, path, parentSHA string, patchFile *o
 			if _, err := patchFile.Seek(0, io.SeekStart); err != nil {
 				return err
 			}
-			msgOut := filepath.Join(scratch, "mailinfo.msg")
-			patchOut := filepath.Join(scratch, "mailinfo.patch")
-			mailCmd := exec.CommandContext(ctx, "git", "--git-dir="+scratch, "mailinfo", msgOut, patchOut)
+			const patchName = "mailinfo.patch"
+			mailCmd := exec.CommandContext(ctx, "git", "--git-dir=.", "mailinfo", "mailinfo.msg", patchName)
 			mailCmd.Dir = scratch
 			mailCmd.Env = env
 			mailCmd.Stdin = patchFile
@@ -738,11 +743,11 @@ func IsolatedApplyTree(ctx context.Context, path, parentSHA string, patchFile *o
 				}
 				return &CommandError{Command: "git", Args: []string{"mailinfo"}, ExitCode: exitCode, Output: mailErr.String(), Err: err}
 			}
-			extractedFile, err := os.Open(patchOut)
+			extractedFile, err := os.Open(filepath.Join(scratch, patchName))
 			if err != nil {
 				return err
 			}
-			defer extractedFile.Close()
+			defer func() { resultErr = errors.Join(resultErr, extractedFile.Close()) }()
 			applyInput = extractedFile
 		}
 		hasContent, err := fileHasNonSpaceContent(applyInput)
@@ -750,7 +755,7 @@ func IsolatedApplyTree(ctx context.Context, path, parentSHA string, patchFile *o
 			return err
 		}
 		if hasContent {
-			cmd := exec.CommandContext(ctx, "git", "--git-dir="+scratch, "apply", "--cached", "--binary", "--unidiff-zero")
+			cmd := exec.CommandContext(ctx, "git", "--git-dir=.", "apply", "--cached", "--binary", "--unidiff-zero")
 			cmd.Dir = scratch
 			cmd.Env = env
 			cmd.Stdin = applyInput

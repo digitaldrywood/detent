@@ -64,18 +64,19 @@ func TestReapDaemonizedPostgresAfterMissedWriterSnapshot(t *testing.T) {
 	const token = "example-hook-owner"
 	cmd := exec.CommandContext(t.Context(), "/bin/sh", "-ec", `
 initdb -A trust --no-locale -D data >/dev/null
-if ! pg_ctl -D data -l postgres.log -o '-c listen_addresses= -c unix_socket_directories=. -c max_connections=10 -c shared_buffers=16MB -c fsync=off' -w start; then
-    cat postgres.log >&2
-    exit 1
-fi
+pg_ctl -D data -l postgres.log -o '-c listen_addresses= -c unix_socket_directories=. -c max_connections=10 -c shared_buffers=16MB -c fsync=off' -w start
 printf 'export FIXTURE_READY=1\n' > .envrc
 `)
 	cmd.Dir = root
-	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "LC_ALL=C", "TMPDIR=" + root, HookOwnerKey + "=" + token, "DETENT_WORKSPACE=" + root}
+	cmd.Env = []string{
+		"PATH=" + os.Getenv("PATH"), "LC_ALL=C", "TMPDIR=" + root, "PGPORT=5432",
+		HookOwnerKey + "=" + token, "DETENT_WORKSPACE=" + root,
+	}
 	(&Owner{descriptor: lifetime}).ConfigureCommand(cmd)
 	procgroup.Configure(t.Context(), cmd)
 	if output, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("start PostgreSQL hook: %v: %s", err, output)
+		serverLog, logErr := os.ReadFile(filepath.Join(root, "postgres.log"))
+		t.Fatalf("start PostgreSQL hook: %v\n%s\nPostgreSQL startup log (read error: %v):\n%s", err, output, logErr, serverLog)
 	}
 	info, err := os.ReadFile(pidFile)
 	if err != nil {
@@ -159,10 +160,13 @@ func TestWriterHandoffLeavesOriginalExitUnverified(t *testing.T) {
 	cmd := exec.CommandContext(t.Context(), "/bin/sh", "-ec", `
 printf 'ready\n'
 IFS= read -r handoff
-/bin/cat <&3 &
+/bin/sh -ec '
+printf "%s\n" "$$"
+IFS= read -r retire <&3 || :
+' &
 replacement=$!
 exec 4>&-
-printf '%s\n' "$replacement"
+printf 'handed-off\n'
 wait "$replacement"
 printf 'retired\n'
 IFS= read -r release || :
@@ -209,18 +213,24 @@ IFS= read -r release || :
 		if _, err := io.WriteString(input, "handoff\n"); err != nil {
 			t.Fatal(err)
 		}
-		if !status.Scan() {
-			t.Fatalf("replacement PID: %v", status.Err())
+		var pid int
+		var handedOff bool
+		for range 2 {
+			if !status.Scan() {
+				t.Fatalf("replacement readiness: %v", status.Err())
+			}
+			if status.Text() == "handed-off" {
+				handedOff = true
+			} else {
+				var err error
+				pid, err = strconv.Atoi(status.Text())
+				if err != nil || pid <= 1 || pid == original {
+					t.Fatalf("invalid replacement PID %q", status.Text())
+				}
+			}
 		}
-		pid, err := strconv.Atoi(status.Text())
-		if err != nil || pid <= 1 || pid == original {
-			t.Fatalf("invalid replacement PID %q", status.Text())
-		}
-		if _, err := io.WriteString(replacementControl, "replacement ready\n"); err != nil {
-			t.Fatal(err)
-		}
-		if !status.Scan() || status.Text() != "replacement ready" {
-			t.Fatalf("replacement readiness: %q, %v", status.Text(), status.Err())
+		if !handedOff || pid == 0 {
+			t.Fatalf("missing writer handoff or replacement readiness: handoff=%t, PID=%d", handedOff, pid)
 		}
 		if writer, err := lifetime.holdsWriter(ctx, original); err != nil || writer {
 			t.Fatalf("original still holds the FIFO: %t, %v", writer, err)

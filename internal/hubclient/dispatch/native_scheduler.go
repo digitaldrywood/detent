@@ -292,34 +292,41 @@ func (s *Scheduler) heartbeatNativeMachine(ctx context.Context, source *NativeCo
 		return err
 	}
 
-	s.reconcileReleasedExecutions(ctx, source)
 	machine.HostMetrics = nil
-	s.mu.Lock()
-	s.nativeHeartbeats[project] = s.now()
-	if projectConfig != nil {
-		if s.configHeartbeats == nil {
-			s.configHeartbeats = make(map[tracker.ProjectID]time.Time)
+	if reportErr == nil {
+		s.mu.Lock()
+		s.nativeHeartbeats[project] = s.now()
+		if projectConfig != nil {
+			if s.configHeartbeats == nil {
+				s.configHeartbeats = make(map[tracker.ProjectID]time.Time)
+			}
+			s.configHeartbeats[project] = s.now()
 		}
-		s.configHeartbeats[project] = s.now()
+		s.mu.Unlock()
 	}
-	s.mu.Unlock()
 	heartbeat.Unlock()
 	locked = false
+	if reportErr == nil {
+		s.reconcileReleasedExecutions(ctx, source)
+	}
 
 	if projectConfig != nil {
 		if request := s.client.ProjectConfigurationRequest(); request != nil && request.ProjectID == string(project) && request.RequestID != projectConfig.RequestID {
 			view := projectOwner(ctx, string(project), request)
 			if err := s.enrichProjectDiagnostics(ctx, source, &view, update); err != nil {
-				return err
+				return errors.Join(reportErr, err)
 			}
 			machine.ProjectConfiguration = &view
 			heartbeat.Lock()
 			err := s.sendNativeMachineHeartbeat(ctx, source, machine, false)
 			heartbeat.Unlock()
 			if err != nil {
-				return err
+				return errors.Join(reportErr, err)
 			}
 		}
+	}
+	if reportErr != nil {
+		return reportErr
 	}
 	if updateSupported {
 		if request := s.client.UpdateRequest(); request != nil {
@@ -703,6 +710,19 @@ func (s *Scheduler) reconcileReleasedExecution(ctx context.Context, source *Nati
 			return fmt.Errorf("observe Hub provider processes: %w", err)
 		}
 		if !stopped {
+			return nil
+		}
+	}
+	if s.retireReleasedScratch != nil {
+		if launch.ScratchRoot == "" {
+			return nil
+		}
+		owner := workspace.AttemptWorkspace{Organization: string(identity.OrganizationID), Project: string(reference.ProjectID), Attempt: attempt.AttemptID}
+		retired, err := s.retireReleasedScratch(ctx, owner, launch.ScratchRoot)
+		if err != nil {
+			return fmt.Errorf("retire released attempt scratch: %w", err)
+		}
+		if !retired {
 			return nil
 		}
 	}

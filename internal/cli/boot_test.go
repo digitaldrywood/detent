@@ -43,6 +43,7 @@ import (
 )
 
 func TestStartRunningPublishesEnrolledUpdateSupport(t *testing.T) {
+	t.Setenv("GOCACHEPROG", "fixture-native-cache")
 	for _, missingCheckout := range []bool{false, true} {
 		name := "enrolled runner"
 		if missingCheckout {

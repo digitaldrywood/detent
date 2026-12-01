@@ -24,14 +24,16 @@ import (
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/skills"
 	"github.com/digitaldrywood/detent/internal/tracker"
+	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
 type SchedulerConfig struct {
-	HubProcessReceipts bool
-	ExecutionFactory   ExecutionFactory
-	CompletionRestorer CompletionRestorer
-	ReleasedStopped    func(context.Context, tracker.NativeWorkItemID, tracker.NativeAttempt) (bool, error)
-	AvailableCapacity  func(context.Context, int) int
+	HubProcessReceipts    bool
+	ExecutionFactory      ExecutionFactory
+	CompletionRestorer    CompletionRestorer
+	ReleasedStopped       func(context.Context, tracker.NativeWorkItemID, tracker.NativeAttempt) (bool, error)
+	RetireReleasedScratch func(context.Context, workspace.AttemptWorkspace, string) (bool, error)
+	AvailableCapacity     func(context.Context, int) int
 
 	StorageConstraint func(context.Context) string
 
@@ -62,13 +64,14 @@ type SchedulerConfig struct {
 }
 
 type Scheduler struct {
-	hubProcessReceipts bool
-	executionFactory   ExecutionFactory
-	completionRestorer CompletionRestorer
-	controlMu          sync.RWMutex
-	controlPaused      atomic.Bool
-	releasedStopped    func(context.Context, tracker.NativeWorkItemID, tracker.NativeAttempt) (bool, error)
-	availableCapacity  func(context.Context, int) int
+	hubProcessReceipts    bool
+	executionFactory      ExecutionFactory
+	completionRestorer    CompletionRestorer
+	controlMu             sync.RWMutex
+	controlPaused         atomic.Bool
+	releasedStopped       func(context.Context, tracker.NativeWorkItemID, tracker.NativeAttempt) (bool, error)
+	retireReleasedScratch func(context.Context, workspace.AttemptWorkspace, string) (bool, error)
+	availableCapacity     func(context.Context, int) int
 
 	storageConstraint func(context.Context) string
 
@@ -147,9 +150,10 @@ func NewScheduler(client *Client, config SchedulerConfig) (*Scheduler, error) {
 		sessionID = randomSessionID
 	}
 	scheduler := &Scheduler{executionFactory: config.ExecutionFactory, completionRestorer: config.CompletionRestorer,
-		releasedStopped:    config.ReleasedStopped,
-		hubProcessReceipts: config.HubProcessReceipts,
-		availableCapacity:  config.AvailableCapacity,
+		releasedStopped:       config.ReleasedStopped,
+		retireReleasedScratch: config.RetireReleasedScratch,
+		hubProcessReceipts:    config.HubProcessReceipts,
+		availableCapacity:     config.AvailableCapacity,
 
 		storageConstraint: config.StorageConstraint,
 

@@ -42,8 +42,31 @@ func IsolationSettings(p isolation.Policy) (Options, map[string]any, error) {
 	}
 	settings["features.network_proxy"] = true
 	settings["default_permissions"] = options.PermissionProfile
-	settings["permissions"] = map[string]any{options.PermissionProfile: map[string]any{"filesystem": map[string]any{"/": "read", ":workspace_roots": "write"}, "workspace_roots": roots, "network": network}}
+	filesystem := sandboxFilesystem(p, "write")
+	settings["permissions"] = map[string]any{options.PermissionProfile: map[string]any{"filesystem": filesystem, "workspace_roots": roots, "network": network}}
 	return options, settings, nil
+}
+
+func sandboxFilesystem(p isolation.Policy, workspaceAccess string) map[string]any {
+	filesystem := map[string]any{"/": "read", ":workspace_roots": workspaceAccess}
+	if namespace := p.CacheNamespace(); namespace != "" {
+		filesystem[namespace] = "deny"
+		if p.BuildCache != "" && workspaceAccess == "write" {
+			filesystem[p.BuildCache] = "write"
+		}
+	}
+	if p.PinScratchRoot != "" {
+		filesystem[p.PinScratchRoot] = "deny"
+		for _, root := range p.WritableRoots {
+			if isolation.Within(p.PinScratchRoot, root) {
+				filesystem[root] = workspaceAccess
+			}
+		}
+		if workspaceAccess == "write" && p.PinScratch != "" {
+			filesystem[p.PinScratch] = "write"
+		}
+	}
+	return filesystem
 }
 
 func threadConfig(req RunTurnRequest) map[string]any {

@@ -152,7 +152,7 @@ func TestLocalSessionProcessOwnership(t *testing.T) {
 	if _, err := workspace.ReapWorkerArtifactProcesses(workspace.WithProcessSource(t.Context(), emptyProcessSource), recorded.CleanupRoot, recorded.CleanupPath, time.Millisecond); err != nil {
 		t.Fatalf("controller could not reap child scratch: %v", err)
 	}
-	if err := workspace.CleanupOwnedPath(recorded.CleanupRoot, recorded.CleanupPath); err != nil {
+	if err := workspace.CleanupOwnedPath(t.Context(), recorded.CleanupRoot, recorded.CleanupPath); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(scratch); !os.IsNotExist(err) {

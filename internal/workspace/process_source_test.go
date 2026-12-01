@@ -30,7 +30,7 @@ func TestReapingUsesInjectedProcessSource(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() {
-				if err := CleanupWorkerScratch(root, scratch); err != nil {
+				if err := CleanupWorkerScratch(t.Context(), root, scratch); err != nil {
 					t.Error(err)
 				}
 			})

@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
 	"io"
 	"log/slog"
 	"math"
@@ -23,6 +22,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
 
 	"github.com/digitaldrywood/detent/internal/agentidentity"
 	"github.com/digitaldrywood/detent/internal/backendcapacity"
@@ -1732,7 +1733,7 @@ func TestRunAgentTurnReclaimsWorkerScratch(t *testing.T) {
 				backend.workerProcess = procgroup.Identity{PID: 2345}
 			}
 			t.Cleanup(func() {
-				if err := workspace.CleanupWorkerScratch(workspacePath, backend.tempDir); err != nil {
+				if err := workspace.CleanupWorkerScratch(t.Context(), workspacePath, backend.tempDir); err != nil {
 					t.Errorf("fixture scratch cleanup: %v", err)
 				}
 				_ = os.RemoveAll(workspace.WorkerScratchRoot(workspacePath))
@@ -1833,7 +1834,7 @@ func TestRunAgentTurnCleansWorkerScratchAfterProcessReap(t *testing.T) {
 				backend.workerProcess = procgroup.Identity{}
 			}
 			t.Cleanup(func() {
-				if err := workspace.CleanupWorkerScratch(workspacePath, backend.tempDir); err != nil {
+				if err := workspace.CleanupWorkerScratch(t.Context(), workspacePath, backend.tempDir); err != nil {
 					t.Fatal(err)
 				}
 			})
@@ -2616,7 +2617,7 @@ func TestRunnerRunAdmissionPreservesScratchUntilDescendantsExit(t *testing.T) {
 					if _, err := os.Stat(backend.request.Workspace); errors.Is(err, os.ErrNotExist) {
 						return
 					}
-					if err := workspace.CleanupOwnedPath(os.TempDir(), backend.request.Workspace); err != nil {
+					if err := workspace.CleanupOwnedPath(t.Context(), os.TempDir(), backend.request.Workspace); err != nil {
 						t.Error(err)
 					}
 				}
@@ -6639,7 +6640,7 @@ func TestCleanupSessionWorkerArtifactsRetriesENOTEMPTY(t *testing.T) {
 			calls := 0
 			var waits []time.Duration
 			runner := &Runner{
-				cleanupWorkerArtifacts: func(root string, path string) error {
+				cleanupWorkerArtifacts: func(_ context.Context, root, path string) error {
 					calls++
 					if root != "/workspace" || path != "/workspace/.detent/tmp" {
 						t.Fatalf("cleanup paths = %q, %q", root, path)
@@ -6700,7 +6701,7 @@ func TestReapSessionWorkerProcessArtifactCleanupFailureIsWarning(t *testing.T) {
 			}
 			return procgroup.TerminationOutcomeTerminated, nil
 		},
-		cleanupWorkerArtifacts: func(root string, path string) error {
+		cleanupWorkerArtifacts: func(_ context.Context, root, path string) error {
 			if root != "workspace" || path != cleanupPath {
 				t.Fatalf("cleanup paths = %q, %q", root, path)
 			}
@@ -6849,7 +6850,7 @@ func TestRunnerRunKeepsSuccessfulOutcomeAfterArtifactCleanupFailure(t *testing.T
 					if err != nil {
 						t.Fatalf("NewRunner() error = %v", err)
 					}
-					runner.cleanupWorkerArtifacts = func(root string, path string) error {
+					runner.cleanupWorkerArtifacts = func(_ context.Context, root, path string) error {
 						cleanupCalls++
 						if root != backend.request.Workspace || path != backend.request.TempDir {
 							t.Fatalf("cleanup paths = %q, %q", root, path)

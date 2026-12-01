@@ -55,7 +55,7 @@ func TestReapScratchProcessesOutsideWorkspace(t *testing.T) {
 			if _, err := os.Stat(fixture); err != nil {
 				t.Fatalf("fixture removed by process reaping: %v", err)
 			}
-			if err := CleanupOwnedPath(root, scratch); err != nil {
+			if err := CleanupOwnedPath(t.Context(), root, scratch); err != nil {
 				t.Fatal(err)
 			}
 		})

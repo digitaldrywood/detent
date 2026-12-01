@@ -129,7 +129,7 @@ func TestReapWorkerProcessesRetriesNonEmptyArtifacts(t *testing.T) {
 							}
 							return fmt.Errorf("clean worker process artifacts: remove owned path: %w", cleanupErr)
 						}
-						return cleanupWorkerProcessArtifacts(process)
+						return cleanupWorkerProcessArtifacts(t.Context(), process)
 					})
 				if !errors.Is(err, tt.wantErr) {
 					t.Fatalf("recovery error = %v, want %v", err, tt.wantErr)
@@ -221,7 +221,7 @@ func TestReapWorkerProcessesRevalidatesArtifactsAfterRetry(t *testing.T) {
 							}
 							return &os.PathError{Op: "unlinkat", Path: scratch, Err: syscall.ENOTEMPTY}
 						}
-						return cleanupWorkerProcessArtifacts(process)
+						return cleanupWorkerProcessArtifacts(t.Context(), process)
 					})
 				var pathErr *workspace.PathError
 				if !errors.As(err, &pathErr) || attempts != 2 || len(processStore.reaped) != 0 {
@@ -273,7 +273,7 @@ func TestReapWorkerProcessesPreservesInterruptedSession(t *testing.T) {
 					if attempts <= failures {
 						return &os.PathError{Op: "unlinkat", Path: scratch, Err: syscall.ENOTEMPTY}
 					}
-					return cleanupWorkerProcessArtifacts(process)
+					return cleanupWorkerProcessArtifacts(t.Context(), process)
 				})
 				if got := err != nil; got != (failures == 5) {
 					t.Fatalf("recovery error = %v, failures = %d", err, failures)
@@ -288,7 +288,9 @@ func TestReapWorkerProcessesPreservesInterruptedSession(t *testing.T) {
 				t.Fatalf("active worker processes = %#v, error = %v", active, err)
 			}
 			if failures == 5 {
-				if err := reapWorkerProcessesWithCleanup(ctx, backend, logger, "startup", time.Millisecond, time.Now, reap, cleanupWorkerProcessArtifacts); err != nil {
+				if err := reapWorkerProcessesWithCleanup(ctx, backend, logger, "startup", time.Millisecond, time.Now, reap, func(process store.WorkerProcess) error {
+					return cleanupWorkerProcessArtifacts(ctx, process)
+				}); err != nil {
 					t.Fatalf("later recovery failed: %v", err)
 				}
 			}
@@ -362,7 +364,9 @@ func TestReapWorkerProcessesPreservesArtifactsOnFailure(t *testing.T) {
 				slog.New(slog.NewTextHandler(&logs, nil)), "startup", time.Millisecond, time.Now,
 				func(context.Context, procgroup.Identity, time.Duration) (procgroup.TerminationOutcome, error) {
 					return procgroup.TerminationOutcomeAlreadyExited, nil
-				}, cleanupWorkerProcessArtifacts)
+				}, func(process store.WorkerProcess) error {
+					return cleanupWorkerProcessArtifacts(t.Context(), process)
+				})
 			if err != nil || len(processStore.reaped) != 1 {
 				t.Fatalf("later recovery error = %v, reaped = %#v", err, processStore.reaped)
 			}

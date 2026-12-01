@@ -40,6 +40,10 @@ type Policy struct {
 	AllowLocalBinding   bool     `json:"allow_local_binding,omitempty"`
 	Tier                string   `json:"tier"`
 	WritableRoots       []string `json:"writable_roots,omitempty"`
+	BuildCacheNamespace string   `json:"build_cache_namespace,omitempty"`
+	BuildCache          string   `json:"build_cache,omitempty"`
+	PinScratchRoot      string   `json:"pin_scratch_root,omitempty"`
+	PinScratch          string   `json:"pin_scratch,omitempty"`
 	HostServices        []string `json:"host_services,omitempty"`
 }
 
@@ -96,6 +100,16 @@ func (p Policy) Validate() error {
 			return errors.New("sandbox roots must be absolute directories below the filesystem root")
 		}
 	}
+	if p.BuildCache != "" && (!filepath.IsAbs(p.BuildCache) || filepath.Clean(p.BuildCache) != p.BuildCache || filepath.Dir(p.BuildCache) == string(filepath.Separator)) {
+		return errors.New("sandbox build cache must be inside a dedicated directory")
+	}
+	if root := p.BuildCacheNamespace; root != "" && (!filepath.IsAbs(root) || filepath.Clean(root) != root ||
+		filepath.Dir(root) == root || p.BuildCache != "" && filepath.Dir(p.BuildCache) != root) {
+		return errors.New("sandbox build cache namespace must be a dedicated directory containing its project caches")
+	}
+	if p.PinScratchRoot != "" && (!filepath.IsAbs(p.PinScratchRoot) || filepath.Clean(p.PinScratchRoot) != p.PinScratchRoot || filepath.Dir(p.PinScratchRoot) == p.PinScratchRoot || p.PinScratch != "" && !Within(p.PinScratchRoot, p.PinScratch)) {
+		return errors.New("sandbox pin scratch must be below its dedicated root")
+	}
 	for _, service := range p.HostServices {
 		path, ok := strings.CutPrefix(service, "unix:")
 		if !ok || !filepath.IsAbs(path) || filepath.Clean(path) != path {
@@ -103,6 +117,26 @@ func (p Policy) Validate() error {
 		}
 	}
 	return nil
+}
+
+func (p Policy) CacheNamespace() string {
+	if p.BuildCacheNamespace != "" {
+		return p.BuildCacheNamespace
+	}
+	if p.BuildCache != "" {
+		return filepath.Dir(p.BuildCache)
+	}
+	return ""
+}
+
+func (p Policy) AllowsGoCacheRoot(path string) bool {
+	namespace := p.CacheNamespace()
+	return namespace == "" || path == p.BuildCache || path != namespace && !Within(namespace, path) && !Within(path, namespace)
+}
+
+func Within(root, path string) bool {
+	rel, err := filepath.Rel(root, path)
+	return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 func Domains() []string {

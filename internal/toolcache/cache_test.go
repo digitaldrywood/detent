@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -535,7 +536,7 @@ func TestTrimExplicitReportedGrowth(t *testing.T) {
 				if stored.Error != "" || stored.RetainedBytes != retained || stored.SizeEvictedBytes != report.SizeEvictedBytes || stored.AgeExpiredBytes != report.AgeExpiredBytes {
 					t.Fatalf("persisted report=%+v, sweep=%+v", stored, report)
 				}
-				owner, err := os.ReadFile(filepath.Join(root, ".detent-owner"))
+				owner, err := os.ReadFile(filepath.Join(cache.maintenance, ".detent-owner"))
 				if err != nil || strings.TrimSpace(string(owner)) != filepath.Join(root, "runtime.db") {
 					t.Fatalf("cache ownership changed: %q, %v", owner, err)
 				}
@@ -588,6 +589,51 @@ func TestFormatBytes(t *testing.T) {
 }
 
 func TestManagedCacheConsumerLifetime(t *testing.T) {
+	t.Run("owner marker must be regular", func(t *testing.T) {
+		root := t.TempDir()
+		owner := filepath.Join(t.TempDir(), "identity.json")
+		if err := os.WriteFile(owner, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		maintenance := root + ".maintenance"
+		if err := os.Mkdir(maintenance, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(owner, filepath.Join(maintenance, ".detent-owner")); err != nil {
+			t.Fatal(err)
+		}
+		if cache, err := NewManaged(t.Context(), root, owner); err == nil || cache != nil {
+			t.Fatalf("managed cache accepted an indirect owner marker: %v", err)
+		}
+	})
+	t.Run("legacy cache lock entries are ignored", func(t *testing.T) {
+		parent := t.TempDir()
+		root := filepath.Join(parent, "build")
+		cache, err := NewManaged(t.Context(), root, filepath.Join(parent, "identity.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"admission", "consumers"} {
+			file := ".detent-" + name + ".lock"
+			target := filepath.Join(parent, name)
+			legacy := filepath.Join(root, file)
+			if err := os.Remove(legacy); err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(target, legacy); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if report, err := cache.Maintain(t.Context(), Policy{}, time.Now()); err != nil || report.Deferred || report.LastTrim == "" {
+			t.Fatalf("legacy entries affected maintenance: %+v %v", report, err)
+		}
+		for _, name := range []string{"admission", "consumers"} {
+			if _, err := os.Lstat(filepath.Join(parent, name)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("maintenance reached a legacy lock target: %v", err)
+			}
+		}
+	})
+
 	root := t.TempDir()
 	owner := filepath.Join(root, "runtime.db")
 	cache, err := NewManaged(t.Context(), root, owner)
@@ -611,7 +657,11 @@ func TestManagedCacheConsumerLifetime(t *testing.T) {
 		t.Fatal(err)
 	}
 	managed, err := Resolve(leased)
-	if err != nil || managed.Build != root || managed.Modules != native.Modules {
+	wantModules := native.Modules
+	if runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
+		wantModules = filepath.Join(root, "modules")
+	}
+	if err != nil || managed.Build != root || managed.Modules != wantModules {
 		t.Fatalf("managed paths: %+v %v", managed, err)
 	}
 	_, secondRelease, err := other.Use(t.Context())
@@ -619,11 +669,6 @@ func TestManagedCacheConsumerLifetime(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer secondRelease()
-	legacyConsumer, err := cache.lock(t.Context(), "consumers", true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer legacyConsumer.Close()
 	canceled, cancel := context.WithCancel(t.Context())
 	cancel()
 	if _, _, err := cache.Use(canceled); !errors.Is(err, context.Canceled) {
@@ -652,35 +697,31 @@ func TestManagedCacheConsumerLifetime(t *testing.T) {
 	if err := os.Chtimes(warm, time.Now().Add(time.Hour), time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	for _, lock := range []string{"admission", "consumers"} {
-		t.Run("busy "+lock, func(t *testing.T) {
-			if lock == "admission" {
-				admission, err := cache.lock(t.Context(), "admission", false)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer admission.Close()
-			}
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			ctx = WithWaitObserver(ctx, func(_ string, waiting bool) {
-				if waiting {
-					cancel()
-				}
-			})
-
-			report, err := cache.Maintain(ctx, Policy{MaxBytes: 1024}, time.Now())
-			if data, err := os.ReadFile(aged); err != nil || string(data) != "reusable" {
-				t.Fatalf("busy maintenance expired a protected entry: %q %v", data, err)
-			}
-			if err != nil || report.Error != "" || !report.Deferred || report.AgeExpiredBytes != 0 || report.SizeEvictedBytes != 0 || report.RetainedBytes < 2048 {
-				t.Fatalf("busy maintenance did not yield with its retained-size observation: %+v, %v", report, err)
-			}
-			if data, err := os.ReadFile(entry); err != nil || len(data) != 2048 {
-				t.Fatalf("busy maintenance changed protected entry: bytes=%d err=%v", len(data), err)
+	t.Run("busy admission", func(t *testing.T) {
+		admission, err := cache.lock(t.Context(), "admission", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer admission.Close()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		ctx = WithWaitObserver(ctx, func(_ string, waiting bool) {
+			if waiting {
+				cancel()
 			}
 		})
-	}
+
+		report, err := cache.Maintain(ctx, Policy{MaxBytes: 1024}, time.Now())
+		if data, err := os.ReadFile(aged); err != nil || string(data) != "reusable" {
+			t.Fatalf("busy maintenance expired a protected entry: %q %v", data, err)
+		}
+		if err != nil || report.Error != "" || !report.Deferred || report.AgeExpiredBytes != 0 || report.SizeEvictedBytes != 0 || report.RetainedBytes < 2048 {
+			t.Fatalf("busy maintenance did not yield with its retained-size observation: %+v, %v", report, err)
+		}
+		if data, err := os.ReadFile(entry); err != nil || len(data) != 2048 {
+			t.Fatalf("busy maintenance changed protected entry: bytes=%d err=%v", len(data), err)
+		}
+	})
 	ctx, stop := context.WithCancel(t.Context())
 	defer stop()
 	ctx = WithWaitObserver(ctx, func(_ string, waiting bool) {
@@ -695,13 +736,10 @@ func TestManagedCacheConsumerLifetime(t *testing.T) {
 	if err := errors.Join(thirdRelease(), secondRelease(), release()); err != nil {
 		t.Fatal(err)
 	}
-	if err := legacyConsumer.Close(); err != nil {
-		t.Fatal(err)
-	}
 	if _, err := cache.Maintain(canceled, Policy{MaxBytes: 1024}, time.Now()); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled maintenance: %v", err)
 	}
-	t.Run("cancel with exclusive locks", func(t *testing.T) {
+	t.Run("cancel with exclusive admission", func(t *testing.T) {
 		operation, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		cancelledWithLocks := false
@@ -709,15 +747,13 @@ func TestManagedCacheConsumerLifetime(t *testing.T) {
 		var cancelAtWalk func()
 		cancelAtWalk = func() {
 			exclusive := true
-			for _, lock := range []string{"admission", "consumers"} {
-				held, err := cache.tryLock(t.Context(), lock, false)
-				if held != nil {
-					held.Close()
-					exclusive = false
-				}
-				if err != nil {
-					t.Error(err)
-				}
+			held, err := cache.tryLock(t.Context(), "admission", false)
+			if held != nil {
+				held.Close()
+				exclusive = false
+			}
+			if err != nil {
+				t.Error(err)
 			}
 			if exclusive {
 				cancelledWithLocks = true
