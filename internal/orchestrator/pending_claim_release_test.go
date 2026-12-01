@@ -3,6 +3,9 @@ package orchestrator
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
+	"slices"
 	"testing"
 	"time"
 
@@ -10,19 +13,28 @@ import (
 	runpkg "github.com/digitaldrywood/detent/internal/runner"
 )
 
+type httpStatusError struct {
+	status int
+}
+
+func (e httpStatusError) Error() string       { return fmt.Sprintf("http %d", e.status) }
+func (e httpStatusError) HTTPStatusCode() int { return e.status }
+
 type releaseSequenceScheduling struct {
 	SchedulingSource
-	results []error
-	calls   []string
-	forgot  []string
+	results    []error
+	calls      []string
+	calledIDs  []string
+	forgot     []string
 }
 
 func (s *releaseSequenceScheduling) ForgetClaim(id string) {
 	s.forgot = append(s.forgot, id)
 }
 
-func (s *releaseSequenceScheduling) ReleaseClaim(_ context.Context, _ string, reason string) error {
+func (s *releaseSequenceScheduling) ReleaseClaim(_ context.Context, id string, reason string) error {
 	s.calls = append(s.calls, reason)
+	s.calledIDs = append(s.calledIDs, id)
 	if len(s.results) == 0 {
 		return nil
 	}
@@ -71,6 +83,51 @@ func TestPendingClaimReleaseRetry(t *testing.T) {
 			retries:           1,
 			wantFinalClaimed:  false,
 			wantCalls:         1,
+		},
+		{
+			name:              "not found 404 settles immediately without retry",
+			reason:            "dispatch_deferred",
+			results:           []error{httpStatusError{status: http.StatusNotFound}},
+			wantRetainedAfter: false,
+			retries:           1,
+			wantFinalClaimed:  false,
+			wantCalls:         1,
+		},
+		{
+			name:              "forbidden 403 settles immediately without retry",
+			reason:            "orchestrator_release",
+			results:           []error{httpStatusError{status: http.StatusForbidden}},
+			wantRetainedAfter: false,
+			retries:           1,
+			wantFinalClaimed:  false,
+			wantCalls:         1,
+		},
+		{
+			name:              "conflict 409 is retained and retried",
+			reason:            "orchestrator_release",
+			results:           []error{httpStatusError{status: http.StatusConflict}, nil},
+			wantRetainedAfter: true,
+			retries:           1,
+			wantFinalClaimed:  false,
+			wantCalls:         2,
+		},
+		{
+			name:              "rate limited 429 is retained and retried",
+			reason:            "orchestrator_release",
+			results:           []error{httpStatusError{status: http.StatusTooManyRequests}, nil},
+			wantRetainedAfter: true,
+			retries:           1,
+			wantFinalClaimed:  false,
+			wantCalls:         2,
+		},
+		{
+			name:              "service unavailable 503 is retained and retried",
+			reason:            "orchestrator_release",
+			results:           []error{httpStatusError{status: http.StatusServiceUnavailable}, nil},
+			wantRetainedAfter: true,
+			retries:           1,
+			wantFinalClaimed:  false,
+			wantCalls:         2,
 		},
 		{
 			name:              "persistent transient failure remains pending across ticks",
@@ -161,5 +218,41 @@ func TestRetryPendingClaimReleasesSkipsActiveOrDeferredWork(t *testing.T) {
 	o.releaseClaim(state, "wi_running")
 	if len(scheduling.forgot) != 0 {
 		t.Fatalf("releaseClaim called ForgetClaim(%v) while release is pending", scheduling.forgot)
+	}
+}
+
+func TestRetryPendingClaimReleasesBoundedPerTick(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	results := make([]error, 12)
+	for i := range results {
+		results[i] = httpStatusError{status: http.StatusServiceUnavailable}
+	}
+	scheduling := &releaseSequenceScheduling{results: results}
+	o := &Orchestrator{scheduling: scheduling}
+	state := &State{pendingClaimReleases: map[string]pendingClaimRelease{}}
+	for i := range 10 {
+		id := fmt.Sprintf("wi_%02d", i)
+		state.pendingClaimReleases[id] = pendingClaimRelease{Issue: connector.Issue{ID: id}, Reason: "orchestrator_release"}
+	}
+
+	o.retryPendingClaimReleases(t.Context(), state, now)
+	wantFirst := []string{"wi_00", "wi_01", "wi_02", "wi_03"}
+	if !slices.Equal(scheduling.calledIDs, wantFirst) {
+		t.Fatalf("first tick called = %v, want %v", scheduling.calledIDs, wantFirst)
+	}
+
+	scheduling.calledIDs = nil
+	o.retryPendingClaimReleases(t.Context(), state, now.Add(time.Minute))
+	wantSecond := []string{"wi_04", "wi_05", "wi_06", "wi_07"}
+	if !slices.Equal(scheduling.calledIDs, wantSecond) {
+		t.Fatalf("second tick called = %v, want %v", scheduling.calledIDs, wantSecond)
+	}
+
+	scheduling.calledIDs = nil
+	o.retryPendingClaimReleases(t.Context(), state, now.Add(2*time.Minute))
+	wantThird := []string{"wi_08", "wi_09", "wi_00", "wi_01"}
+	if !slices.Equal(scheduling.calledIDs, wantThird) {
+		t.Fatalf("third tick called = %v, want %v", scheduling.calledIDs, wantThird)
 	}
 }

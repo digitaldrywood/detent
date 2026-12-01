@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1616,12 +1617,24 @@ func (o *Orchestrator) abandonClaimWithReason(ctx context.Context, issueID strin
 	return nil
 }
 
+const maxPendingClaimReleaseRetriesPerTick = 4
+
 func claimReleaseSettled(err error) bool {
 	if err == nil || errors.Is(err, runpkg.ErrExecutionAuthorityUnavailable) || errors.Is(err, ErrSchedulingClaimLost) {
 		return true
 	}
 	var rejection interface{ CompletionRejected() }
-	return errors.As(err, &rejection)
+	if errors.As(err, &rejection) {
+		return true
+	}
+	var statusErr interface{ HTTPStatusCode() int }
+	if errors.As(err, &statusErr) {
+		code := statusErr.HTTPStatusCode()
+		if code >= http.StatusBadRequest && code < http.StatusInternalServerError && code != http.StatusRequestTimeout && code != http.StatusConflict && code != http.StatusTooManyRequests {
+			return true
+		}
+	}
+	return false
 }
 
 func (o *Orchestrator) retainPendingClaimRelease(state *State, issue connector.Issue, issueID string, reason string) {
@@ -1661,10 +1674,22 @@ func (o *Orchestrator) retryPendingClaimReleases(ctx context.Context, state *Sta
 	if state == nil || len(state.pendingClaimReleases) == 0 {
 		return
 	}
-	for _, issueID := range sortedKeys(state.pendingClaimReleases) {
-		if ctx.Err() != nil {
+	keys := sortedKeys(state.pendingClaimReleases)
+	start := 0
+	if state.pendingClaimReleaseCursor != "" {
+		for index, key := range keys {
+			if key > state.pendingClaimReleaseCursor {
+				start = index
+				break
+			}
+		}
+	}
+	attempted := 0
+	for offset := range len(keys) {
+		if ctx.Err() != nil || attempted >= maxPendingClaimReleaseRetriesPerTick {
 			return
 		}
+		issueID := keys[(start+offset)%len(keys)]
 		pending, ok := state.pendingClaimReleases[issueID]
 		if !ok {
 			continue
@@ -1678,6 +1703,8 @@ func (o *Orchestrator) retryPendingClaimReleases(ctx context.Context, state *Sta
 		if _, deferred := state.deferredCompletions[issueID]; deferred {
 			continue
 		}
+		attempted++
+		state.pendingClaimReleaseCursor = issueID
 		err := o.abandonClaimWithReason(ctx, issueID, pending.Reason)
 		if claimReleaseSettled(err) {
 			delete(state.pendingClaimReleases, issueID)
