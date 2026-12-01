@@ -544,6 +544,12 @@ class PostgresInventoryTest(unittest.TestCase):
         cases = (
             ("empty pass", [{"Action": "pass", "Package": "example.test/lib"}], 0, "PostgreSQL contract"),
             ("package failed", [{"Action": "fail", "Package": "example.test/lib"}], 1, "failed go test event"),
+            ("failed test retains its own assertion", [
+                {"Action": "output", "Package": "example.test/lib", "Test": "TestReap", "Output": "    lifetime_test.go:91: reap verified PostgreSQL service: observed hook process is still running\n"},
+                {"Action": "output", "Package": "example.test/lib", "Test": "TestOther", "Output": "    other_test.go:10: expected refusal\n"},
+                {"Action": "output", "Package": "example.test/lib", "Test": "TestReap", "Output": "--- FAIL: TestReap (0.92s)\n"},
+                {"Action": "fail", "Package": "example.test/lib", "Test": "TestReap"},
+            ], 1, "FAIL\texample.test/lib/TestReap: lifetime_test.go:91: reap verified PostgreSQL service: observed hook process is still running"),
             ("compiler output", [
                 {"Action": "build-output", "ImportPath": "example.test/lib", "Output": "# example.test/lib\n"},
                 {"Action": "pass", "Package": "example.test/lib"},

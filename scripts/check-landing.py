@@ -10,6 +10,7 @@ import time
 
 
 REQUIRED_POSTGRES = {}
+GO_TEST_ASSERTION = re.compile(r"\s*(?:[a-zA-Z]:)?[^\s:]+\.go:[0-9]+:\s+\S")
 
 
 def supervise(arguments):
@@ -93,6 +94,14 @@ def test_events(lines, emit=print):
                 packages.add(package)
         elif action == "fail":
             errors.append(f"failed go test event: {package}/{test}")
+            if test:
+                for line in reversed(output.get(key, "").splitlines()):
+                    if GO_TEST_ASSERTION.match(line):
+                        detail = line.strip()
+                        if len(detail) > 512:
+                            detail = detail[:512] + " [line truncated]"
+                        errors.append(f"FAIL\t{package}/{test}: {detail}")
+                        break
         elif action == "skip":
             category = skip_category(package, test, output.get(key, ""))
             skips.append((category, package, test))
