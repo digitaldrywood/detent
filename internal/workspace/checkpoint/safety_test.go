@@ -241,8 +241,38 @@ func TestBlobEncodedPEMPrivateKeys(t *testing.T) {
 			wantErr: ErrUnsafe,
 		},
 		{
+			name:    "js escaped newline with backslash line continuation",
+			content: "const key = \"-----BEGIN " + "PRIVATE KEY-----\\n\\\n" + strings.Repeat("L", 32) + "\\n\\\n-----END PRIVATE KEY-----\";",
+			wantErr: ErrUnsafe,
+		},
+		{
+			name:    "js crlf backslash line continuation",
+			content: "const key = '-----BEGIN RSA " + "PRIVATE KEY-----\\r\\n\\\r\n  " + strings.Repeat("M", 32) + "\\r\\n';",
+			wantErr: ErrUnsafe,
+		},
+		{
+			name:    "js leading plus multiline string concatenation",
+			content: "const key = \"-----BEGIN " + "PRIVATE KEY-----\\n\"\n  + \"" + strings.Repeat("N", 32) + "\\n\";",
+			wantErr: ErrUnsafe,
+		},
+		{
+			name:    "adjacent multiline string literals",
+			content: "key = (\n    \"-----BEGIN EC " + "PRIVATE KEY-----\\n\"\n    \"" + strings.Repeat("P", 32) + "\\n\"\n)\n",
+			wantErr: ErrUnsafe,
+		},
+		{
+			name:    "dot concatenated multiline string literals",
+			content: "$key = \"-----BEGIN " + "PRIVATE KEY-----\\n\" .\n  \"" + strings.Repeat("Q", 32) + "\\n\";\n",
+			wantErr: ErrUnsafe,
+		},
+		{
 			name:    "bare pem header with xml entity",
 			content: "<config><key>-----BEGIN " + "PRIVATE KEY-----&#10;</key></config>",
+			wantErr: nil,
+		},
+		{
+			name:    "bare pem header with js backslash continuation",
+			content: "const header = \"-----BEGIN " + "PRIVATE KEY-----\\n\\\n\";",
 			wantErr: nil,
 		},
 	}
