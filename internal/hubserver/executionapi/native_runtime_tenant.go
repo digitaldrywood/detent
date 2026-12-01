@@ -104,24 +104,33 @@ func readRuntimeFailureRows(ctx context.Context, r tenantstore.Reader, scope hub
 		}
 		attempt, err := r.Attempt(ctx, failure.AttemptID)
 		if err != nil {
+			if errors.Is(err, corestore.ErrNotFound) {
+				continue
+			}
 			return err
 		}
 		if attempt.OrganizationID != scope.Organization || attempt.IssueID != row.ID {
-			return corestore.ErrNotFound
+			continue
 		}
 		lease, err := r.LeaseSnapshot(ctx, attempt.LeaseID)
 		if err != nil {
+			if errors.Is(err, corestore.ErrNotFound) {
+				continue
+			}
 			return err
 		}
 		if lease.OrganizationID != scope.Organization || lease.IssueID != row.ID || lease.FencingToken != attempt.FencingToken {
-			return corestore.ErrNotFound
+			continue
 		}
 		event, err := r.LatestRunEvent(ctx, scope.Project, attempt.ID)
 		if err != nil {
+			if errors.Is(err, corestore.ErrNotFound) {
+				continue
+			}
 			return err
 		}
 		if event.OrganizationID != scope.Organization || event.ProjectID != scope.Project || event.WorkItemID != row.NativeID || event.AttemptID != attempt.ID {
-			return corestore.ErrNotFound
+			continue
 		}
 		snapshot := hubrecords.TenantAttemptSnapshot{Attempt: attempt, Lease: lease.Lease, LeaseObservation: lease.LeaseObservation, Event: event}
 		if err := hubrecords.ReadTenantAttemptPayload(ctx, r, &snapshot); err != nil {
@@ -188,6 +197,9 @@ func (d RuntimeDeps) ReadSelectedNativeRuntimeTenant(ctx context.Context, scope 
 			return err
 		}
 		if attempt.OrganizationID != scope.Organization || attempt.IssueID != row.ID {
+			if selector.Latest {
+				return nil
+			}
 			return hubapi.NativeNotFound()
 		}
 		if selector.Failures != nil {
@@ -197,20 +209,35 @@ func (d RuntimeDeps) ReadSelectedNativeRuntimeTenant(ctx context.Context, scope 
 		}
 		lease, err := r.LeaseSnapshot(ctx, attempt.LeaseID)
 		if err != nil {
+			if selector.Latest && errors.Is(err, corestore.ErrNotFound) {
+				return nil
+			}
 			return err
 		}
 		if lease.OrganizationID != scope.Organization || lease.IssueID != row.ID || lease.FencingToken != attempt.FencingToken {
+			if selector.Latest {
+				return nil
+			}
 			return hubapi.NativeNotFound()
 		}
 		event, err := r.LatestRunEvent(ctx, scope.Project, attempt.ID)
 		if err != nil {
+			if selector.Latest && errors.Is(err, corestore.ErrNotFound) {
+				return nil
+			}
 			return err
 		}
 		if event.OrganizationID != scope.Organization || event.ProjectID != scope.Project || event.WorkItemID != row.NativeID || event.AttemptID != attempt.ID {
+			if selector.Latest {
+				return nil
+			}
 			return corestore.ErrNotFound
 		}
 		leasePolicy, err := r.LeasePolicy(ctx, tracker.LeaseID(lease.LeaseID))
 		if err != nil {
+			if selector.Latest && errors.Is(err, corestore.ErrNotFound) {
+				return nil
+			}
 			return err
 		}
 		if leasePolicy.OrganizationID != scope.Organization || leasePolicy.ProjectID != scope.Project || leasePolicy.LeaseID != tracker.LeaseID(lease.LeaseID) || leasePolicy.PolicyID == "" {
@@ -243,6 +270,10 @@ func (d RuntimeDeps) ReadSelectedNativeRuntimeTenant(ctx context.Context, scope 
 		}
 		attemptPolicy, err := r.ProjectPolicyRevision(ctx, scope.Project, leasePolicy.PolicyID)
 		if err != nil {
+			if selector.Latest && errors.Is(err, corestore.ErrNotFound) {
+				snapshot.attempt = hubrecords.TenantAttemptSnapshot{}
+				return nil
+			}
 			return err
 		}
 		currentPolicy, policyErr := r.ProjectPolicy(ctx, scope.Project)
@@ -258,10 +289,12 @@ func (d RuntimeDeps) ReadSelectedNativeRuntimeTenant(ctx context.Context, scope 
 			snapshot.changeRecord = change
 			if change.CurrentVersionID != nil {
 				current, err := r.Version(ctx, change.ID, *change.CurrentVersionID)
-				if err != nil {
+				if err != nil && (!selector.Latest || !errors.Is(err, corestore.ErrNotFound)) {
 					return err
 				}
-				snapshot.changeVersion = &current
+				if err == nil {
+					snapshot.changeVersion = &current
+				}
 			}
 			snapshot.changePolicy, err = hubrecords.ReadChangeSummaryPolicyRows(ctx, r, scope)
 			if err != nil {
@@ -292,14 +325,17 @@ func (d RuntimeDeps) ReadSelectedNativeRuntimeTenant(ctx context.Context, scope 
 			if activeLease.OrganizationID != scope.Organization || activeLease.IssueID != row.ID {
 				return corestore.ErrNotFound
 			}
-			snapshot.currentLease = &activeLease.Lease
 			currentBinding, bindingErr := r.LeasePolicy(ctx, tracker.LeaseID(activeLease.LeaseID))
 			if bindingErr != nil {
+				if selector.Latest && errors.Is(bindingErr, corestore.ErrNotFound) {
+					return nil
+				}
 				return bindingErr
 			}
 			if currentBinding.OrganizationID != scope.Organization || currentBinding.ProjectID != scope.Project || currentBinding.LeaseID != tracker.LeaseID(activeLease.LeaseID) || currentBinding.PolicyID == "" {
 				return hubapi.PolicyMismatch("Current lease policy is missing or outside the authorized project")
 			}
+			snapshot.currentLease = &activeLease.Lease
 			snapshot.currentPolicyBinding = &currentBinding
 			reservation, reservationErr := r.ProviderReservation(ctx, tracker.LeaseID(activeLease.LeaseID))
 			if reservationErr == nil {

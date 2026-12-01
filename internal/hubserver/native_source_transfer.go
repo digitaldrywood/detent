@@ -104,16 +104,18 @@ func (s *Service) readNativeSourceRecoveryTenant(ctx context.Context, scope hubs
 		}
 		if err == nil && change.CurrentVersionID != nil && *change.CurrentVersionID != "" {
 			version, err := r.Version(ctx, change.ID, *change.CurrentVersionID)
-			if err != nil {
+			if err != nil && !errors.Is(err, corestore.ErrNotFound) {
 				return err
 			}
-			if change.OrganizationID != scope.Organization || change.ProjectID != scope.Project || version.OrganizationID != scope.Organization || version.ChangeID != change.ID {
-				return artifact.ErrIntegrity
+			if err == nil {
+				if change.OrganizationID != scope.Organization || change.ProjectID != scope.Project || version.OrganizationID != scope.Organization || version.ChangeID != change.ID {
+					return artifact.ErrIntegrity
+				}
+				if change.WorkItemID != snapshot.item.NativeID {
+					return corestore.ErrNotFound
+				}
+				snapshot.version = &version
 			}
-			if change.WorkItemID != snapshot.item.NativeID {
-				return corestore.ErrNotFound
-			}
-			snapshot.version = &version
 		}
 		reader, ok := r.(leasestore.CheckpointAttemptReader)
 		if !ok {
@@ -148,6 +150,10 @@ func (s *Service) readNativeSourceRecoveryTenant(ctx context.Context, scope hubs
 		snapshot.attemptFound, snapshot.attempt.Attempt = true, attempt
 		snapshot.attempt.Lease, err = r.Lease(ctx, attempt.LeaseID)
 		if err != nil {
+			if errors.Is(err, corestore.ErrNotFound) {
+				snapshot.attemptFound = false
+				return nil
+			}
 			return err
 		}
 		lease := snapshot.attempt.Lease
@@ -156,6 +162,10 @@ func (s *Service) readNativeSourceRecoveryTenant(ctx context.Context, scope hubs
 		}
 		snapshot.attempt.Event, err = r.LatestRunEvent(ctx, scope.Project, attempt.ID)
 		if err != nil {
+			if errors.Is(err, corestore.ErrNotFound) {
+				snapshot.attemptFound = false
+				return nil
+			}
 			return err
 		}
 		if snapshot.attempt.Event.OrganizationID != scope.Organization || snapshot.attempt.Event.ProjectID != scope.Project || snapshot.attempt.Event.WorkItemID != snapshot.item.NativeID || snapshot.attempt.Event.AttemptID != attempt.ID {

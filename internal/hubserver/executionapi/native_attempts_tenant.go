@@ -169,17 +169,23 @@ func (d AttemptDeps) ReadNativeAttemptPageTenant(ctx context.Context, scope hubs
 			}
 			lease, err := r.LeaseSnapshot(ctx, attempt.LeaseID)
 			if err != nil {
+				if errors.Is(err, corestore.ErrNotFound) {
+					continue
+				}
 				return err
 			}
 			if lease.IssueID != workItem.ID || lease.FencingToken != attempt.FencingToken {
-				return corestore.ErrNotFound
+				continue
 			}
 			event, err := r.LatestRunEvent(ctx, scope.Project, attempt.ID)
 			if err != nil {
+				if errors.Is(err, corestore.ErrNotFound) {
+					continue
+				}
 				return err
 			}
 			if event.WorkItemID != tracker.NativeWorkItemID(item) {
-				return corestore.ErrNotFound
+				continue
 			}
 			snapshot := hubrecords.TenantAttemptSnapshot{Attempt: attempt, Lease: lease.Lease, LeaseObservation: lease.LeaseObservation, Event: event}
 			if err := hubrecords.ReadTenantAttemptPayload(ctx, r, &snapshot); err != nil {
@@ -245,7 +251,10 @@ func (d AttemptDeps) ReadNativeAttemptPageTenant(ctx context.Context, scope hubs
 		result.AppendAttempt(attempt, encoded)
 		cursor = next
 	}
-	if hasMore && len(result.Items) > 0 {
+	if hasMore && len(result.Items) == 0 && len(page.Items) > 0 {
+		cursor.After = strconv.FormatInt(page.Items[len(page.Items)-1].FencingToken, 10)
+	}
+	if hasMore && (len(result.Items) > 0 || len(page.Items) > 0) {
 		result.NextCursor, err = workpage.Encode(cursor, key)
 		if err != nil {
 			return NativeAttemptPage{}, err

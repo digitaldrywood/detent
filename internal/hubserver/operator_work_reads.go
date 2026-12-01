@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/apikey"
-	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/explain"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
@@ -400,7 +399,7 @@ func (s *Service) operatorFailures(ctx context.Context, item string, history run
 		if !row.Recorded {
 			snapshot, ok := history.legacy[row.AttemptID]
 			if !ok {
-				return nil, false, artifact.ErrIntegrity
+				continue
 			}
 			attempt, err := s.hydrateNativeAttemptTenant(ctx, snapshot, now)
 			if err != nil {

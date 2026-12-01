@@ -43,10 +43,12 @@ func (s *Service) readExplanationCurrentChange(ctx context.Context, scope hubsco
 		change = row
 		if change.CurrentVersionID != nil {
 			current, err := r.Version(ctx, change.ID, *change.CurrentVersionID)
-			if err != nil {
+			if err != nil && !errors.Is(err, corestore.ErrNotFound) {
 				return err
 			}
-			version = &current
+			if err == nil {
+				version = &current
+			}
 		}
 		policy, err = hubrecords.ReadChangeSummaryPolicyRows(ctx, r, scope)
 		return err
