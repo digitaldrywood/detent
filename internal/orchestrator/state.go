@@ -121,6 +121,7 @@ type State struct {
 	TrackerUnavailable       *TrackerCondition
 	trackerEvidence          map[string]trackerAvailabilityEvidence
 	deferredCompletions      map[string]deferredCompletion
+	pendingClaimReleases     map[string]pendingClaimRelease
 	ForgeUnavailable         map[string]ForgeCondition
 	CIUnavailable            *CICondition
 	BackendOutages           map[string]BackendOutage
@@ -154,7 +155,7 @@ type StalenessWarning struct {
 }
 
 func (s State) UnsettledWork() int {
-	ids := make(map[string]struct{}, len(s.Running)+len(s.Claimed)+len(s.deferredCompletions))
+	ids := make(map[string]struct{}, len(s.Running)+len(s.Claimed)+len(s.deferredCompletions)+len(s.pendingClaimReleases))
 	for id := range s.Running {
 		ids[id] = struct{}{}
 	}
@@ -162,6 +163,9 @@ func (s State) UnsettledWork() int {
 		ids[id] = struct{}{}
 	}
 	for id := range s.deferredCompletions {
+		ids[id] = struct{}{}
+	}
+	for id := range s.pendingClaimReleases {
 		ids[id] = struct{}{}
 	}
 	return len(ids)
@@ -236,6 +240,23 @@ type Claimed struct {
 	LeaseRenewedAt     time.Time
 	LeaseExpiresAt     time.Time
 	LocalLeaseDeadline time.Time
+}
+
+type pendingClaimRelease struct {
+	Issue  connector.Issue
+	Reason string
+}
+
+func clonePendingClaimReleases(src map[string]pendingClaimRelease) map[string]pendingClaimRelease {
+	if len(src) == 0 {
+		return map[string]pendingClaimRelease{}
+	}
+	dst := make(map[string]pendingClaimRelease, len(src))
+	for id, entry := range src {
+		entry.Issue = cloneIssue(entry.Issue)
+		dst[id] = entry
+	}
+	return dst
 }
 
 type BlockedSource = telemetry.BlockedSource
@@ -419,6 +440,7 @@ func newState(cfg Config) State {
 		stalenessReminders:       map[string]time.Time{},
 		trackerEvidence:          map[string]trackerAvailabilityEvidence{},
 		deferredCompletions:      map[string]deferredCompletion{},
+		pendingClaimReleases:     map[string]pendingClaimRelease{},
 		ForgeUnavailable:         map[string]ForgeCondition{},
 		BackendOutages:           map[string]BackendOutage{},
 		BackendRecoveries:        map[string]BackendRecovery{},
@@ -525,6 +547,7 @@ func (s State) clone() State {
 		TrackerUnavailable:       cloneTrackerCondition(s.TrackerUnavailable),
 		trackerEvidence:          maps.Clone(s.trackerEvidence),
 		deferredCompletions:      cloneDeferredCompletions(s.deferredCompletions),
+		pendingClaimReleases:     clonePendingClaimReleases(s.pendingClaimReleases),
 		ForgeUnavailable:         maps.Clone(s.ForgeUnavailable),
 		CIUnavailable:            cloneCICondition(s.CIUnavailable),
 		BackendOutages:           maps.Clone(s.BackendOutages),

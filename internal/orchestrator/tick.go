@@ -54,7 +54,7 @@ func (o *Orchestrator) tickManual(ctx context.Context, state *State, request man
 }
 
 func (o *Orchestrator) tickWithManual(ctx context.Context, state *State, now time.Time, manual *manualRefreshRequest) {
-	if manual == nil && len(state.Claimed) == 0 && len(state.Running) == 0 && len(state.deferredCompletions) == 0 {
+	if manual == nil && len(state.Claimed) == 0 && len(state.Running) == 0 && len(state.deferredCompletions) == 0 && len(state.pendingClaimReleases) == 0 {
 		if routing, ok := o.scheduling.(interface{ ProjectAtZeroCapacity(string) bool }); ok && routing.ProjectAtZeroCapacity(o.cfg.Project.ID) {
 			return
 		}
@@ -94,6 +94,7 @@ func (o *Orchestrator) tickWithManual(ctx context.Context, state *State, now tim
 	}()
 
 	o.refreshBackendCapacity(ctx, state, now)
+	o.retryPendingClaimReleases(ctx, state, now)
 	o.expireOrphanedWorkAttempts(ctx, state, now)
 	o.syncGitHubRESTCapacityOutage(state, now)
 	if o.scheduling == nil && o.githubLookupBackoffGate(ctx, state, now) {

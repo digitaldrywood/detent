@@ -728,10 +728,9 @@ func (o *Orchestrator) handleRunResult(ctx context.Context, state *State, event 
 		return
 	}
 	if event.Result.BudgetRefusal != nil && !o.cfg.subscriptionBilling() && event.Result.BudgetRefusal.Code == string(budget.ReasonPerIssueMaxUSD) {
-		if err := o.abandonClaim(ctx, event.IssueID); err != nil && o.logger != nil {
+		if err := o.releaseClaimWithRetry(ctx, state, running.Issue, event.IssueID, "orchestrator_release"); err != nil && o.logger != nil {
 			o.logger.Warn("per-issue budget hold claim release failed", "issue_id", event.IssueID, "error", err)
 		}
-		delete(state.Claimed, event.IssueID)
 		delete(state.Retry, event.IssueID)
 		delete(state.PriorAttempts, event.IssueID)
 		return
@@ -849,7 +848,7 @@ func (o *Orchestrator) completeRedundantGateWaitRun(
 
 func (o *Orchestrator) releaseCompletedAttemptClaim(ctx context.Context, state *State, issue connector.Issue) {
 	issueID := strings.TrimSpace(issue.ID)
-	if err := o.abandonClaim(ctx, issueID); err != nil && o.logger != nil {
+	if err := o.releaseClaimWithRetry(ctx, state, issue, issueID, "orchestrator_release"); err != nil && o.logger != nil {
 		o.logger.Warn("release completed attempt claim failed", "issue_id", issueID, "error", err)
 	}
 	o.releaseClaim(state, issueID)
@@ -1928,7 +1927,7 @@ func (o *Orchestrator) reworkMergeWorkerResult(
 	o.completeDurableWorkAttempt(ctx, state, running, event.CompletedAt, terminalState, errorClass, errorMessage, "rework", "merge worker routed current head to Rework")
 	o.logMergeWorkerFailure(issue, reason, event.Err)
 	o.recordMergeFailed(state, issue, event.CompletedAt, reason, event.Err)
-	if err := o.abandonClaim(ctx, issueID); err != nil && o.logger != nil {
+	if err := o.releaseClaimWithRetry(ctx, state, issue, issueID, "orchestrator_release"); err != nil && o.logger != nil {
 		o.logger.Warn("abandon merge worker rework claim failed", "issue_id", issueID, "error", err)
 	}
 	o.clearAutoPromotedIssueDispatchMemory(state, issueID)
@@ -2070,7 +2069,7 @@ func (o *Orchestrator) scheduleContinuationRetry(
 	err string,
 	workerHost string,
 ) {
-	if releaseErr := o.abandonClaim(ctx, issue.ID); releaseErr != nil {
+	if releaseErr := o.releaseClaimWithRetry(ctx, state, issue, issue.ID, "orchestrator_release"); releaseErr != nil {
 		recordStateEvent(state, telemetry.ActivityEvent{
 			At:      cleanupEventAt(now),
 			Event:   "claim_release_failed",
@@ -2078,7 +2077,6 @@ func (o *Orchestrator) scheduleContinuationRetry(
 		})
 	}
 	o.scheduleRetry(state, issue, attempt, now, err, true, workerHost)
-	delete(state.Claimed, issue.ID)
 }
 
 func (o *Orchestrator) scheduleRetryAfter(
@@ -2099,8 +2097,10 @@ func (o *Orchestrator) retryDelay(attempt int, continuation bool) time.Duration 
 
 func (o *Orchestrator) releaseClaim(state *State, issueID string) {
 	o.cancelRunning(state, issueID, "orchestrator.release_claim")
-	if source, ok := o.scheduling.(interface{ ForgetClaim(string) }); ok {
-		source.ForgetClaim(issueID)
+	if _, pending := state.pendingClaimReleases[issueID]; !pending {
+		if source, ok := o.scheduling.(interface{ ForgetClaim(string) }); ok {
+			source.ForgetClaim(issueID)
+		}
 	}
 	o.heartbeats.remove(issueID)
 	delete(state.Running, issueID)

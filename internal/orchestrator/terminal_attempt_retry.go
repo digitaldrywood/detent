@@ -85,7 +85,7 @@ func (o *Orchestrator) demoteTerminalAttemptRetry(
 }
 
 func (o *Orchestrator) releaseTerminalAttemptClaim(ctx context.Context, state *State, issue connector.Issue, at time.Time) {
-	if err := o.abandonClaim(ctx, issue.ID); err != nil {
+	if err := o.releaseClaimWithRetry(ctx, state, issue, issue.ID, "orchestrator_release"); err != nil {
 		if o.logger != nil {
 			o.logger.Warn("terminal attempt claim release failed", "issue_id", issue.ID, "identifier", issue.Identifier, "error", err)
 		}
@@ -95,7 +95,6 @@ func (o *Orchestrator) releaseTerminalAttemptClaim(ctx context.Context, state *S
 			Message: "claim lease release failed for " + issueLabel(issue) + " after terminal attempt: " + err.Error(),
 		})
 	}
-	delete(state.Claimed, issue.ID)
 }
 
 func (o *Orchestrator) reconcileTerminalAttemptRetryStates(
