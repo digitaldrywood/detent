@@ -83,8 +83,8 @@ func TestMoveAnswerCheckFallbackOnMissingAttemptMetadata(t *testing.T) {
 			name:    "real storage failure is not swallowed",
 			target:  "Done",
 			answer:  "closing",
-			readErr: corestore.ErrStorageUnavailable,
-			wantErr: corestore.ErrStorageUnavailable,
+			readErr: operatortool.ErrServiceUnavailable,
+			wantErr: operatortool.ErrServiceUnavailable,
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
