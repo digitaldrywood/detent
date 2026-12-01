@@ -414,6 +414,10 @@ func (e *nativeExecution) SourceReview(ctx context.Context) (runner.NativeChange
 		return runner.NativeChange{}, nil
 	}
 	if e.change.NoChange != nil {
+		if e.change.VersionError != "" {
+			e.change.ImplementationReview, e.change.Validator, e.change.SecurityAudit = nil, nil, nil
+			return *e.change, nil
+		}
 		n := e.change.NoChange
 		var verified workspace.LandResult
 		var err error
@@ -431,15 +435,19 @@ func (e *nativeExecution) SourceReview(ctx context.Context) (runner.NativeChange
 		}
 		if err != nil {
 			var refusal *workspace.LandRefusal
-			if !errors.As(err, &refusal) || refusal.Kind != workspace.LandRefusalBaseMoved {
+			if !errors.As(err, &refusal) || (refusal.Kind != workspace.LandRefusalBaseMoved && refusal.Kind != workspace.LandRefusalHeadMoved) {
 				return runner.NativeChange{}, fmt.Errorf("%w: no-change base verification: %w", runner.ErrValidatorInfrastructure, err)
 			}
 			e.change.ImplementationReview, e.change.Validator, e.change.SecurityAudit = nil, nil, nil
+			e.change.VersionCode = refusal.Kind
 			e.change.VersionError = refusal.Reason
 			return *e.change, nil
 		}
 		if verified.BaseBefore != e.change.NoChange.VerifiedSHA {
-			return runner.NativeChange{}, fmt.Errorf("%w: no-change source verification differs from the reviewed base", runner.ErrValidatorInfrastructure)
+			e.change.ImplementationReview, e.change.Validator, e.change.SecurityAudit = nil, nil, nil
+			e.change.VersionCode = workspace.LandRefusalBaseMoved
+			e.change.VersionError = "no-change source verification differs from the reviewed base"
+			return *e.change, nil
 		}
 		n.BaseRef = verified.BaseRef
 		current, err := e.claim.source.NativeClient().Recovery(ctx, e.claim.lease.WorkItemID)
