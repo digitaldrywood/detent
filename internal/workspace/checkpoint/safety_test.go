@@ -12,7 +12,7 @@ import (
 func TestCheckpointGitReadFailures(t *testing.T) {
 	t.Parallel()
 	synthetic := []string{"ghp_" + "abcdefghijklmnopqrstuvwxyz123456789", "AKIA" + "1234567890123456", "AKIA" + "1234567890ABCDEF"}
-	for _, scenario := range []string{"missing blob", "unreadable entry", "unreadable blob", "symlink history", "invalid entry", "unmerged index entry", "empty remote", "invalid remote", "unreadable remote", "unrelated base", "unreadable history", "unreadable diff", "empty commit", "synthetic fixtures", "altered synthetic", "altered email aws fixture", "altered slack aws fixture", "synthetic and credential", "credential before synthetic", "private key", "github token", "github fine grained token", "aws key", "project key"} {
+	for _, scenario := range []string{"missing blob", "unreadable entry", "unreadable blob", "symlink history", "invalid entry", "unmerged index entry", "empty remote", "invalid remote", "unreadable remote", "unrelated base", "unreadable history", "unreadable diff", "empty commit", "synthetic fixtures", "bare private key header", "altered synthetic", "altered email aws fixture", "altered slack aws fixture", "synthetic and credential", "credential before synthetic", "private key", "encrypted private key", "yaml indented private key", "go concat private key", "github token", "github fine grained token", "aws key", "project key"} {
 		t.Run(scenario, func(t *testing.T) {
 			t.Parallel()
 			failure := errors.New("git unavailable")
@@ -52,8 +52,16 @@ func TestCheckpointGitReadFailures(t *testing.T) {
 						return strings.Join(synthetic, "\n") + "\nghp_" + strings.Repeat("Z", 36), nil
 					case "credential before synthetic":
 						return "ghp_" + strings.Repeat("Z", 36) + "\n" + strings.Join(synthetic, "\n"), nil
+					case "bare private key header":
+						return "write(t, root, \"secret.pem\", \"-----BEGIN " + "PRIVATE KEY-----\\n\")\nwrite(t, root, \"docs/README.md\", \"# Docs\\n\")\n", nil
 					case "private key":
-						return "-----BEGIN " + "PRIVATE KEY-----", nil
+						return "-----BEGIN " + "PRIVATE KEY-----\n" + strings.Repeat("A", 32) + "\n", nil
+					case "encrypted private key":
+						return "-----BEGIN ENCRYPTED " + "PRIVATE KEY-----\n" + strings.Repeat("B", 32) + "\n", nil
+					case "yaml indented private key":
+						return "  key: |\n    -----BEGIN RSA " + "PRIVATE KEY-----\n    " + strings.Repeat("C", 32) + "\n", nil
+					case "go concat private key":
+						return "\"-----BEGIN " + "PRIVATE KEY-----\\n\" +\n\t\"" + strings.Repeat("D", 32) + "\\n\"", nil
 					case "github token":
 						return "ghp_" + strings.Repeat("Z", 36), nil
 					case "github fine grained token":
@@ -105,7 +113,7 @@ func TestCheckpointGitReadFailures(t *testing.T) {
 			if scenario == "unmerged index entry" && !errors.Is(err, ErrUnsafe) {
 				t.Fatalf("unmerged index entry error = %v, want ErrUnsafe", err)
 			}
-			wantOK := scenario == "missing blob" || scenario == "empty remote" || scenario == "empty commit" || scenario == "synthetic fixtures"
+			wantOK := scenario == "missing blob" || scenario == "empty remote" || scenario == "empty commit" || scenario == "synthetic fixtures" || scenario == "bare private key header"
 			if (err == nil) != wantOK {
 				t.Fatalf("Git failure handling = %v", err)
 			}

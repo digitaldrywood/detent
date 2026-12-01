@@ -122,9 +122,9 @@ func TestCheckpointRefusesUnsafePublication(t *testing.T) {
 				selection.Paths = []string{".env"}
 				checkpointWrite(t, plan.Info.Path, ".env", "secret")
 			case "secret content":
-				checkpointWrite(t, plan.Info.Path, "README.md", "-----BEGIN "+"PRIVATE KEY-----")
+				checkpointWrite(t, plan.Info.Path, "README.md", "-----BEGIN "+"PRIVATE KEY-----\n"+strings.Repeat("A", 32)+"\n")
 			case "secret in old commit", "unapproved commit":
-				path, content := "README.md", "-----BEGIN "+"PRIVATE KEY-----"
+				path, content := "README.md", "-----BEGIN "+"PRIVATE KEY-----\n"+strings.Repeat("A", 32)+"\n"
 				if failure == "unapproved commit" {
 					path, content = "unrelated.txt", "not issue work"
 				}
