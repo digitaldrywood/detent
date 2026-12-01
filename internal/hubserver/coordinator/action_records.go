@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -91,6 +92,7 @@ func (s MoveAnswerDeps) Check(ctx context.Context, scope hubscope.NativeScope, i
 		return MoveAnswerAttempt{}, nil
 	}
 	var attemptID string
+	var claimDisposition *string
 	err := s.ReadTenant(ctx, scope.Organization, func(r tenantstore.Reader) error {
 		item, err := r.WorkItem(ctx, scope.Project, issue.WorkItemID)
 		if err != nil {
@@ -101,6 +103,7 @@ func (s MoveAnswerDeps) Check(ctx context.Context, scope hubscope.NativeScope, i
 			return nil
 		}
 		attemptID = attempt.ID
+		claimDisposition = attempt.ClaimDisposition
 		return err
 	})
 	if err != nil {
@@ -110,9 +113,14 @@ func (s MoveAnswerDeps) Check(ctx context.Context, scope hubscope.NativeScope, i
 	if attemptID != "" {
 		attempt, err := s.ReadAttempt(ctx, scope, string(issue.WorkItemID), attemptID)
 		if err != nil {
-			return MoveAnswerAttempt{}, err
+			if errors.Is(err, corestore.ErrNotFound) || errors.Is(err, sql.ErrNoRows) || hubapi.IsNativeNotFound(err) {
+				humanAction = claimDisposition != nil && *claimDisposition == "human_action"
+			} else {
+				return MoveAnswerAttempt{}, err
+			}
+		} else {
+			humanAction = attempt.Disposition != nil && attempt.Disposition.Status == "blocked" && attempt.Disposition.HumanAction
 		}
-		humanAction = attempt.Disposition != nil && attempt.Disposition.Status == "blocked" && attempt.Disposition.HumanAction
 	}
 	if humanAction && strings.TrimSpace(answer) == "" {
 		return MoveAnswerAttempt{}, &operatortool.RequestError{Code: "invalid_request", Message: "Provide the human's answer to the recorded human_action question in reason_detail before moving this item out of Blocked"}
