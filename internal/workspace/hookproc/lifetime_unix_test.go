@@ -27,6 +27,7 @@ func TestReapDaemonizedPostgresAfterMissedWriterSnapshot(t *testing.T) {
 	root := t.TempDir()
 	data := filepath.Join(root, "data")
 	pidFile := filepath.Join(data, "postmaster.pid")
+	environment := []string{"PATH=" + os.Getenv("PATH"), "LC_ALL=C", "TMPDIR=" + root}
 	t.Cleanup(func() {
 		if _, err := os.Stat(pidFile); errors.Is(err, os.ErrNotExist) {
 			return
@@ -36,7 +37,10 @@ func TestReapDaemonizedPostgresAfterMissedWriterSnapshot(t *testing.T) {
 		}
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 10*time.Second)
 		defer cancel()
-		if output, err := exec.CommandContext(ctx, "pg_ctl", "-D", data, "-m", "immediate", "-w", "stop").CombinedOutput(); err != nil {
+		stop := exec.CommandContext(ctx, "pg_ctl", "-D", data, "-m", "immediate", "-w", "stop")
+		stop.Env = environment
+		procgroup.Configure(ctx, stop)
+		if output, err := stop.CombinedOutput(); err != nil {
 			t.Errorf("stop PostgreSQL fixture: %v: %s", err, output)
 		}
 	})
@@ -57,10 +61,13 @@ pg_ctl -D data -l postgres.log -o '-c listen_addresses= -c unix_socket_directori
 printf 'export FIXTURE_READY=1\n' > .envrc
 `)
 	cmd.Dir = root
-	cmd.Env = append(os.Environ(), HookOwnerKey+"="+token, "DETENT_WORKSPACE="+root)
+	cmd.Env = append(environment, HookOwnerKey+"="+token, "DETENT_WORKSPACE="+root)
 	(&Owner{descriptor: lifetime}).ConfigureCommand(cmd)
 	procgroup.Configure(t.Context(), cmd)
 	if output, err := cmd.CombinedOutput(); err != nil {
+		if log, logErr := os.ReadFile(filepath.Join(root, "postgres.log")); logErr == nil && len(log) != 0 {
+			t.Fatalf("start PostgreSQL hook: %v: server log: %s; pg_ctl: %s", err, strings.Join(strings.Fields(string(log)), " "), output)
+		}
 		t.Fatalf("start PostgreSQL hook: %v: %s", err, output)
 	}
 	info, err := os.ReadFile(pidFile)

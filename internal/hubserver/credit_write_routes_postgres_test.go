@@ -176,6 +176,9 @@ func TestPostgresCreditWritesReleaseConnectionBeforeProviderIO(t *testing.T) {
 		t.Run(org, func(t *testing.T) {
 			service := f.services[org]
 			service.stopHostedBilling()
+			if err := service.stopGitHubWebhookMaintenance(); err != nil {
+				t.Fatal(err)
+			}
 			done := make(chan struct{})
 			close(done)
 			service.billing = &hostedBillingWorker{service: service, cancel: func() {}, done: done}
@@ -217,6 +220,7 @@ func TestPostgresCreditWritesReleaseConnectionBeforeProviderIO(t *testing.T) {
 			provider.savedMethod = "pm_example"
 			provider.duringCheckout = func(context.Context, billing.CreditRequest) error {
 				if got := pool.Stat().AcquiredConns(); got != 0 {
+					t.Errorf("provider I/O held %d database connections", got)
 					return fmt.Errorf("provider I/O held %d database connections", got)
 				}
 				return nil
