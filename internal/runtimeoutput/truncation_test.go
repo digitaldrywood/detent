@@ -164,6 +164,12 @@ func TestDiagnostic(t *testing.T) {
 				"--- FAIL: TestRecordedRecovery (0.01s)\n",
 				want: []string{"./fixture.go:3:13: undefined: missingSymbol\n", "admission_test.go:25: expected the previously recorded checkpoint\n", "--- FAIL: TestRecordedRecovery (0.01s)\n", "failure lines dropped]\n"}, chained: true},
 			{name: "oversized failure before short failure", input: "panic: " + strings.Repeat("界", limit) + "\n--- FAIL: TestShort (0.01s)\n", want: []string{"--- FAIL: TestShort (0.01s)\n", "[1 failure lines dropped]\n"}},
+			{name: "oversized assertion keeps the source location and reason", input: strings.Repeat("src/components/ui/button.tsx (1:0): Error when using sourcemap for reporting an error: Can't resolve original location of error.\n", limit/64) +
+				"    batch_import_integration_test.go:221: import did not finish: batch=" + strings.Repeat("界", limit) + "\n" +
+				"--- FAIL: TestBatchImport (121.36s)\n" +
+				"    lifetime_unix_test.go:85: reap verified PostgreSQL service: input/output error\n" +
+				"--- FAIL: TestReapDaemonizedPostgresAfterMissedWriterSnapshot (1.11s)\n",
+				want: []string{"batch_import_integration_test.go:221: import did not finish: batch=", " [line truncated]\n", "--- FAIL: TestBatchImport (121.36s)\n", "lifetime_unix_test.go:85: reap verified PostgreSQL service: input/output error\n"}, chained: true},
 			{name: "go test failures outrank earlier sourcemap warnings", input: strings.Repeat("node_modules/@tanstack/query-core/build/modern/index.js (1:0): Error when using sourcemap for reporting an error: Can't resolve original location of error.\n", limit/64) +
 				"Error: dashboard API is unreachable\n" + strings.Repeat("ok  \tgithub.com/example-org/example-project/internal/passing\t0.412s\n", 200) +
 				"--- FAIL: TestStoreRefresh (0.02s)\n" +

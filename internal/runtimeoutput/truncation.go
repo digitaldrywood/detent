@@ -79,6 +79,8 @@ func Diagnostic(value string, maxBytes int) (string, bool) {
 	var failures []int
 	selected := make([]bool, len(lines))
 	goFailure := make([]bool, len(lines))
+	const clippedLine = " [line truncated]\n"
+	sourceLineLimit := min(1024, maxBytes/4)
 	timeout, running := false, false
 	previouslyDropped := 0
 	for i, line := range lines {
@@ -97,10 +99,13 @@ func Diagnostic(value string, maxBytes int) (string, bool) {
 			running = true
 			timeout = false
 		}
-		preferred := running || sourceDiagnostic.MatchString(line) ||
+		source := sourceDiagnostic.MatchString(line)
+		preferred := running || source ||
 			goTestFailure.MatchString(line) && !strings.HasSuffix(trimmed, " [build failed]")
 		if preferred || diagnosticFailure.MatchString(line) {
-			if !strings.HasSuffix(line, "\n") {
+			if source && len(line) > sourceLineLimit && sourceLineLimit > len(clippedLine) {
+				lines[i] = validPrefix(line, sourceLineLimit-len(clippedLine)) + clippedLine
+			} else if !strings.HasSuffix(line, "\n") {
 				lines[i] += "\n"
 			}
 			failures = append(failures, i)
