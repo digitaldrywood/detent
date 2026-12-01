@@ -20,7 +20,11 @@ import (
 
 var ErrUnsafe = errors.New("checkpoint could not be safely published")
 
-var secretPattern = regexp.MustCompile(`-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----(?:[\s"'+,]|\\[rn]|\\u000[aAdD]|\\x0[aAdD])+(?:[A-Za-z0-9-]+:[^\r\n]*(?:[\s"'+,]|\\[rn]|\\u000[aAdD]|\\x0[aAdD])+)*(?:[A-Za-z0-9+/=]{16,}|(?:[A-Za-z0-9+/=]{4,}(?:[\s"'+,]|\\[rn]|\\u000[aAdD]|\\x0[aAdD])+){2,}[A-Za-z0-9+/=]{4,}|-----END (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----)|(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|AKIA[A-Z0-9]{16}|sk-proj-[A-Za-z0-9_-]{30,})`)
+var (
+	encodedLineBreakPattern = regexp.MustCompile(`\\[rn]|\\u000[aAdD]|\\x0[aAdD]|&#0*(?:10|13);|&#[xX]0*[aAdD];|%0[aAdD]`)
+	pemPrivateKeyPattern    = regexp.MustCompile(`-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----[\s"'+,]+(?:[A-Za-z0-9-]+:[^\r\n]*[\s"'+,]+)*(?:[A-Za-z0-9+/=]{16,}|(?:[A-Za-z0-9+/=]{4,}[\s"'+,]+){2,}[A-Za-z0-9+/=]{4,}|-----END (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----)`)
+	secretPattern           = regexp.MustCompile(`(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|AKIA[A-Z0-9]{16}|sk-proj-[A-Za-z0-9_-]{30,})`)
+)
 
 type Selection struct {
 	HeadSHA  string   `json:"head_sha"`
@@ -215,12 +219,29 @@ func scanBlob(ctx context.Context, git GitRunner, oid string) error {
 	if err != nil {
 		return err
 	}
-	for _, match := range secretPattern.FindAllString(blob, -1) {
-		if !syntheticRedactionFixture(match) {
-			return fmt.Errorf("%w: possible credential in selected content", ErrUnsafe)
-		}
+	if containsSecret(blob) {
+		return fmt.Errorf("%w: possible credential in selected content", ErrUnsafe)
 	}
 	return nil
+}
+
+func containsSecret(content string) bool {
+	if containsPEMPrivateKey(content) {
+		return true
+	}
+	for _, match := range secretPattern.FindAllString(content, -1) {
+		if !syntheticRedactionFixture(match) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsPEMPrivateKey(content string) bool {
+	if !strings.Contains(content, "PRIVATE KEY-----") {
+		return false
+	}
+	return pemPrivateKeyPattern.MatchString(encodedLineBreakPattern.ReplaceAllString(content, "\n"))
 }
 
 func syntheticRedactionFixture(match string) bool {
