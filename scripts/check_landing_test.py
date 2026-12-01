@@ -572,11 +572,18 @@ class PostgresInventoryTest(unittest.TestCase):
         owner = next(iter(required))
         test = required[owner][0]
         missing = [event for event in valid if event.get("Test") != test]
+        build_header = {"Action": "build-output", "ImportPath": "example.test/lib", "Output": "# example.test/lib\n"}
         build_output = {"Action": "build-output", "ImportPath": "example.test/lib", "Output": "lib/source.go:2:13: undefined: missingValue\n"}
         cases = (
             ("executed", valid, 0, "passed=4"),
             ("build output", valid + [build_output], 0, build_output["Output"].strip()),
-            ("build failure", valid + [build_output, {"Action": "build-fail", "ImportPath": "example.test/lib"}], 1, "failed go build: example.test/lib"),
+            ("build failure", valid + [
+                build_header,
+                build_output,
+                {"Action": "build-fail", "ImportPath": "example.test/lib"},
+                {"Action": "output", "Package": "example.test/consumer", "Output": "FAIL\texample.test/consumer [build failed]\n"},
+                {"Action": "fail", "Package": "example.test/consumer", "FailedBuild": "example.test/lib"},
+            ], 1, "FAIL\tgo build example.test/lib: lib/source.go:2:13: undefined: missingValue"),
             ("absent", missing, 1, "did not run and pass"),
             ("pass without run", [event for event in valid if event["Action"] != "run"], 1, "did not run and pass"),
             ("package failed after test pass", valid[:-1] + [{"Action": "fail", "Package": list(required)[-1]}], 1, "failed go test event"),
@@ -593,6 +600,10 @@ class PostgresInventoryTest(unittest.TestCase):
                 result = contract["test_events"]((json.dumps(event) for event in events), output.append)
                 self.assertEqual(result, expected, output)
                 self.assertIn(diagnostic, "\n".join(output))
+                if name == "build failure":
+                    self.assertLess(output.index(diagnostic), output.index("FAIL\texample.test/consumer [build failed]"))
+                if name == "build output":
+                    self.assertFalse(any(line.startswith("FAIL\t") for line in output), output)
 
     def test_inventory_documents_skip_categories(self):
         categorize = runpy.run_path(str(ROOT / "scripts/check-landing.py"))["skip_category"]

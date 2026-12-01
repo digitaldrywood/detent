@@ -66,6 +66,7 @@ def test_events(lines, emit=print):
     required = {(package, test) for package, tests in REQUIRED_POSTGRES.items() for test in tests}
     ran, passed, packages = set(), set(), set()
     output = {}
+    build_diagnostics = {}
     errors = []
     skips = []
     for line in lines:
@@ -83,11 +84,18 @@ def test_events(lines, emit=print):
             if not isinstance(import_path, str) or not import_path:
                 errors.append("invalid go test build event")
             elif action == "build-fail":
+                diagnostic = build_diagnostics.pop(import_path, "")
+                detail = f": {diagnostic}" if diagnostic else ""
+                emit(f"FAIL\tgo build {import_path}{detail}")
                 errors.append(f"failed go build: {import_path}")
             else:
                 text = event.get("Output")
                 if isinstance(text, str):
                     emit(text.rstrip("\n"))
+                    if import_path not in build_diagnostics:
+                        diagnostic = next((line.strip() for line in text.splitlines() if line.strip() and not line.startswith("# ")), "")
+                        if diagnostic:
+                            build_diagnostics[import_path] = diagnostic[:512]
                 else:
                     errors.append("invalid go test build output")
             continue
