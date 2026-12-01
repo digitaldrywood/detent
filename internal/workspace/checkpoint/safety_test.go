@@ -281,6 +281,21 @@ func TestBlobEncodedPEMPrivateKeys(t *testing.T) {
 			wantErr: ErrUnsafe,
 		},
 		{
+			name:    "json ec private key with escaped slash in first 16 chars",
+			content: `{"key":"-----BEGIN EC ` + `PRIVATE KEY-----\nMHcCAQEE` + `\/` + `abc1234567890\n-----END EC PRIVATE KEY-----\n"}`,
+			wantErr: ErrUnsafe,
+		},
+		{
+			name:    "truncated json private key with escaped base64 punctuation",
+			content: `{"key":"-----BEGIN EC ` + `PRIVATE KEY-----\nMHc` + `\/` + `AQE\u002b` + `abc12345\u003d\u003d\n"}`,
+			wantErr: ErrUnsafe,
+		},
+		{
+			name:    "complete pem block with arbitrary body escaping",
+			content: `{"key":"-----BEGIN ` + `PRIVATE KEY-----\n\x4d\x49\x49\x45\n-----END PRIVATE KEY-----\n"}`,
+			wantErr: ErrUnsafe,
+		},
+		{
 			name:    "bare pem header with xml entity",
 			content: "<config><key>-----BEGIN " + "PRIVATE KEY-----&#10;</key></config>",
 			wantErr: nil,
