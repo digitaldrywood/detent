@@ -144,7 +144,7 @@ func TestWriterHandoffLeavesOriginalExitUnverified(t *testing.T) {
 	cmd := exec.CommandContext(t.Context(), "/bin/sh", "-ec", `
 printf 'ready\n'
 IFS= read -r handoff
-/bin/cat <&3 >/dev/null &
+/bin/sh -ec 'printf "replacement ready\n"; IFS= read -r release || :' <&3 &
 replacement=$!
 exec 4>&-
 printf '%s\n' "$replacement"
@@ -194,12 +194,21 @@ IFS= read -r release || :
 		if _, err := io.WriteString(input, "handoff\n"); err != nil {
 			t.Fatal(err)
 		}
-		if !status.Scan() {
-			t.Fatalf("replacement PID: %v", status.Err())
+		var pidText string
+		var replacementReady bool
+		for range 2 {
+			if !status.Scan() {
+				t.Fatalf("replacement handoff: %v", status.Err())
+			}
+			if status.Text() == "replacement ready" {
+				replacementReady = true
+			} else {
+				pidText = status.Text()
+			}
 		}
-		pid, err := strconv.Atoi(status.Text())
-		if err != nil || pid <= 1 || pid == original {
-			t.Fatalf("invalid replacement PID %q", status.Text())
+		pid, err := strconv.Atoi(pidText)
+		if !replacementReady || err != nil || pid <= 1 || pid == original {
+			t.Fatalf("replacement handoff: ready=%t, PID=%q", replacementReady, pidText)
 		}
 		if writer, err := lifetime.holdsWriter(ctx, original); err != nil || writer {
 			t.Fatalf("original still holds the FIFO: %t, %v", writer, err)
