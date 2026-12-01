@@ -393,8 +393,15 @@ func (d SessionDeps) MutateRunnerSession(c echo.Context) error {
 		record.WorkerReapedAt = nil
 	}
 	if request.Reaped != nil {
-		if snapshot.Worker == nil || request.Reaped.ReapedAt.IsZero() {
+		if request.Reaped.ReapedAt.IsZero() {
 			return d.HTTPError(c, hubapi.NativePublicInvalid("process reap requires a registered process and timestamp"))
+		}
+		if snapshot.Worker == nil {
+			return d.HTTPError(c, &hubapi.NativeError{
+				Code: runnersession.WorkerRegistrationMissingCode, Status: http.StatusConflict,
+				CurrentRevision: tracker.Revision(request.ExpectedRevision),
+				Message:         "process reap requires a registered process", PublicMessage: true,
+			})
 		}
 		snapshot.Reaped = request.Reaped
 		record.WorkerReapedAt = &request.Reaped.ReapedAt

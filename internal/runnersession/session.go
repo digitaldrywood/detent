@@ -14,6 +14,7 @@ import (
 )
 
 const HistoryLimit = 200
+const WorkerRegistrationMissingCode = "worker_registration_missing"
 
 type Snapshot struct {
 	Finalization *Finalization `json:",omitempty"`

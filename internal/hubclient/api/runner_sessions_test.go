@@ -29,13 +29,18 @@ import (
 func TestRunnerReapsWorkerWithIncompleteHubProcessList(t *testing.T) {
 	survived := errors.New("process group remained alive after SIGKILL")
 	for _, tt := range []struct {
-		name    string
-		more    bool
-		reapErr error
+		name             string
+		more             bool
+		unobserved       bool
+		reapErr          error
+		restoreConflicts bool
 	}{
 		{name: "complete page"},
 		{name: "truncated page", more: true},
 		{name: "truncated page with surviving process", more: true, reapErr: survived},
+		{name: "unobserved worker", unobserved: true},
+		{name: "unobserved surviving worker", unobserved: true, reapErr: survived},
+		{name: "unobserved worker with concurrent registration change", unobserved: true, restoreConflicts: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			startedAt := time.Date(2026, 11, 30, 23, 0, 0, 0, time.UTC)
@@ -45,6 +50,8 @@ func TestRunnerReapsWorkerWithIncompleteHubProcessList(t *testing.T) {
 				WorkerProcessIdentity: store.WorkerProcessIdentity{PID: identity.PID, GroupID: identity.GroupID, StartedAt: identity.StartedAt},
 			}
 			var checked, recorded bool
+			registered := !tt.unobserved
+			revision := int64(1)
 			var lookups []string
 			client, err := New(Config{URL: "http://hub.test", TokenSource: func() string { return "token" }, HTTPClient: &http.Client{Transport: executionRoundTrip(func(r *http.Request) (*http.Response, error) {
 				response := httptest.NewRecorder()
@@ -55,14 +62,20 @@ func TestRunnerReapsWorkerWithIncompleteHubProcessList(t *testing.T) {
 					if got := r.URL.Query().Get("sessions"); got != "201" {
 						t.Fatalf("process list requested sessions %q, want 201", got)
 					}
-					id := sessionID
+					page := runnersession.Processes{More: tt.more, Unobserved: tt.unobserved}
 					if tt.more {
-						id = 1
+						page.Workers = []store.WorkerProcess{{SessionID: 1}}
+					} else if !tt.unobserved {
+						page.Workers = []store.WorkerProcess{{SessionID: sessionID}}
 					}
-					payload = runnersession.Processes{More: tt.more, Workers: []store.WorkerProcess{{SessionID: id}}}
+					payload = page
 				case r.Method == http.MethodGet:
 					lookups = append(lookups, r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:])
-					payload = runnersession.Snapshot{ID: sessionID, Revision: 1, Worker: &store.WorkerProcessRegistration{}}
+					snapshot := runnersession.Snapshot{ID: sessionID, Revision: revision}
+					if registered {
+						snapshot.Worker = &store.WorkerProcessRegistration{}
+					}
+					payload = snapshot
 				default:
 					var request runnersession.Mutation
 					if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
@@ -72,12 +85,35 @@ func TestRunnerReapsWorkerWithIncompleteHubProcessList(t *testing.T) {
 						payload = runnersession.Snapshot{ID: sessionID, Revision: 1}
 						break
 					}
+					if request.Worker != nil {
+						if !checked || registered || request.SessionID != sessionID || request.ProcessKey == "" || *request.Worker != worker || request.ExpectedRevision != revision {
+							t.Fatalf("invalid worker registration after process check %t: %+v", checked, request)
+						}
+						if tt.restoreConflicts {
+							revision++
+							response.WriteHeader(http.StatusConflict)
+							payload = map[string]string{"code": "revision_conflict", "current_revision": fmt.Sprint(revision)}
+							break
+						}
+						registered = true
+						revision++
+						payload = runnersession.Snapshot{ID: sessionID, Revision: revision, Worker: &worker}
+						break
+					}
 					if !checked || request.SessionID != sessionID || request.ProcessKey == "" ||
 						request.Finish == nil || request.Reaped == nil || request.Reaped.Outcome != store.WorkerProcessOutcomeKilled {
 						t.Fatalf("invalid reap receipt after process check %t: %+v", checked, request)
 					}
+					if !registered {
+						response.WriteHeader(http.StatusConflict)
+						payload = map[string]string{"code": runnersession.WorkerRegistrationMissingCode, "current_revision": fmt.Sprint(revision)}
+						break
+					}
+					if request.ExpectedRevision != revision {
+						t.Fatalf("finish revision = %d, want %d", request.ExpectedRevision, revision)
+					}
 					recorded = true
-					payload = runnersession.Snapshot{ID: sessionID, Revision: 2}
+					payload = runnersession.Snapshot{ID: sessionID, Revision: revision + 1}
 				}
 				if err := json.NewEncoder(response).Encode(payload); err != nil {
 					t.Fatal(err)
@@ -118,14 +154,19 @@ func TestRunnerReapsWorkerWithIncompleteHubProcessList(t *testing.T) {
 			if _, err := callbacks.Handle(ctx, "local.start", []json.RawMessage{start, json.RawMessage(`"800fa288-df77-49ed-9182-7511ac0a65e1"`)}); err != nil {
 				t.Fatal(err)
 			}
-			if err := callbacks.Finish(ctx, startedAt.Add(time.Second)); !errors.Is(err, tt.reapErr) {
+			err = callbacks.Finish(ctx, startedAt.Add(time.Second))
+			if tt.restoreConflicts {
+				if HubErrorCode(err) != "revision_conflict" {
+					t.Fatalf("finish with concurrent registration change = %v, want revision conflict", err)
+				}
+			} else if !errors.Is(err, tt.reapErr) {
 				t.Fatalf("finish after Hub process list = %v, want %v", err, tt.reapErr)
 			}
-			if !checked || recorded != (tt.reapErr == nil) {
+			if !checked || recorded != (tt.reapErr == nil && !tt.restoreConflicts) {
 				t.Fatalf("process checked = %t, reap recorded = %t", checked, recorded)
 			}
 			var wantLookups []string
-			if tt.more {
+			if tt.more || tt.unobserved {
 				wantLookups = []string{"201"}
 			}
 			if !slices.Equal(lookups, wantLookups) {
