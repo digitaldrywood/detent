@@ -29,9 +29,9 @@
     },
     "github.com/digitaldrywood/detent/internal/orchestrator": {
       "files": 106,
-      "loc": 42004,
+      "loc": 41624,
       "test-files": 151,
-      "test-funcs": 985
+      "test-funcs": 978
     },
     "github.com/digitaldrywood/detent/internal/runner": {
       "files": 65,
