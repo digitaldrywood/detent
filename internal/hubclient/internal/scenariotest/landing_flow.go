@@ -124,6 +124,9 @@ func testNativeExecutionLandsAuditedVersion(t *testing.T, scenario string, facto
 		{Name: "Merging", Dispatchable: true, Transitions: []string{"Done", "In Progress"}},
 		{Name: "Done", Terminal: true},
 	}
+	if scenario == "clean" {
+		factories.RunnerCapacity = max(factories.RunnerCapacity, 4)
+	}
 	h := newPlannerHub(t, "In Review", states, factories)
 	next := h.descriptor
 	next.Gates.SecurityAudit, next.Gates.Validator = true, true
