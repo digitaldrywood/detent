@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -1024,45 +1023,68 @@ func TestTenantContentReadsReleaseAttachmentLock(t *testing.T) {
 	t.Parallel()
 	for _, path := range []string{"archive content", "run detail"} {
 		t.Run(path, func(t *testing.T) {
-			f := newEntryFixture(t)
+			const org = "org_alpha"
 			ctx := t.Context()
-			organization, err := f.service.readyOrganization(ctx, "org_alpha")
-			if err != nil {
-				t.Fatal(err)
-			}
 			content := []byte("immutable detail")
-			ref, compressed, err := attachment.PrepareArchive(organization.ID, 1, bytes.NewReader(content))
+			ref, compressed, err := attachment.PrepareArchive(org, 1, bytes.NewReader(content))
 			if err != nil {
 				t.Fatal(err)
 			}
-
-			storage := &pausedArchiveRead{
-				entered: make(chan struct{}),
-				release: make(chan struct{}),
-				data:    compressed,
+			entered, release := make(chan struct{}), make(chan struct{})
+			markEntered := sync.OnceFunc(func() { close(entered) })
+			releaseRead := sync.OnceFunc(func() { close(release) })
+			objects := newSpacesFixture(t, false)
+			objects.Objects[ref.Key] = spacesObject{Content: compressed, Created: time.Now()}
+			storageConfig := objects.Config()
+			storageConfig.Endpoint = "https://storage.example.test"
+			objectPath := "/" + storageConfig.Bucket + "/" + ref.Key
+			f := newEntryFixture(t, func(cfg *Config) {
+				cfg.Attachments = &storageConfig
+				cfg.AttachmentTransport = archiveValidationTransport{
+					next: objects.Transport,
+					check: func(r *http.Request) error {
+						if r.Method != http.MethodGet || r.URL.Path != objectPath {
+							return nil
+						}
+						markEntered()
+						select {
+						case <-release:
+							return nil
+						case <-r.Context().Done():
+							return r.Context().Err()
+						}
+					},
+				}
+			})
+			organization, err := f.service.readyOrganization(ctx, org)
+			if err != nil {
+				t.Fatal(err)
 			}
-			f.service.attachments = storage
-			done := make(chan error, 1)
+			done := make(chan struct{})
+			var readErr error
 			go func() {
+				defer close(done)
 				var got, want []byte
-				var err error
 				if path == "archive content" {
 					want = compressed
-					got, err = f.service.tenantContent(ctx, organization, entryauthority.ContentRequest{Organization: organization.ID, Reference: ref})
+					got, readErr = f.service.tenantContent(ctx, organization, entryauthority.ContentRequest{Organization: org, Reference: ref})
 				} else {
 					want = content
 					store := tenantDetailStore{service: f.service, allocation: organization}
-					got, err = store.ReadDetail(ctx, organization.ID, ref)
+					got, readErr = store.ReadDetail(ctx, org, ref)
 				}
-				if err == nil && !bytes.Equal(got, want) {
-					err = errors.New("read returned different content")
+				if readErr == nil && !bytes.Equal(got, want) {
+					readErr = errors.New("read returned different content")
 				}
-				done <- err
+			}()
+			defer func() {
+				releaseRead()
+				<-done
 			}()
 			select {
-			case <-storage.entered:
-			case err := <-done:
-				t.Fatalf("read completed before opening storage: %v", err)
+			case <-entered:
+			case <-done:
+				t.Fatalf("read completed before opening storage: %v", readErr)
 			}
 
 			locks := &f.service.attachmentLocks
@@ -1078,28 +1100,12 @@ func TestTenantContentReadsReleaseAttachmentLock(t *testing.T) {
 			default:
 				t.Error("writer could not acquire the attachment lock during the object read")
 			}
-			close(storage.release)
-			if err := <-done; err != nil {
-				t.Fatal(err)
+			releaseRead()
+			<-done
+			if readErr != nil {
+				t.Fatal(readErr)
 			}
 		})
-	}
-}
-
-type pausedArchiveRead struct {
-	attachment.ArchiveStorage
-	entered chan struct{}
-	release chan struct{}
-	data    []byte
-}
-
-func (s *pausedArchiveRead) Open(ctx context.Context, _ string) (io.ReadCloser, error) {
-	close(s.entered)
-	select {
-	case <-s.release:
-		return io.NopCloser(bytes.NewReader(s.data)), nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
 	}
 }
 
