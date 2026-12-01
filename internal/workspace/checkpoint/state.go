@@ -20,7 +20,7 @@ import (
 
 var ErrUnsafe = errors.New("checkpoint could not be safely published")
 
-var secretPattern = regexp.MustCompile(`-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----(?:[\s"'+,]|\\[rn])+(?:[A-Za-z0-9-]+:[^\r\n]*(?:[\s"'+,]|\\[rn])+)*[A-Za-z0-9+/=]{16,}|(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|AKIA[A-Z0-9]{16}|sk-proj-[A-Za-z0-9_-]{30,})`)
+var secretPattern = regexp.MustCompile(`-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----(?:[\s"'+,]|\\[rn]|\\u000[aAdD]|\\x0[aAdD])+(?:[A-Za-z0-9-]+:[^\r\n]*(?:[\s"'+,]|\\[rn]|\\u000[aAdD]|\\x0[aAdD])+)*(?:[A-Za-z0-9+/=]{16,}|(?:[A-Za-z0-9+/=]{4,}(?:[\s"'+,]|\\[rn]|\\u000[aAdD]|\\x0[aAdD])+){2,}[A-Za-z0-9+/=]{4,}|-----END (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----)|(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|AKIA[A-Z0-9]{16}|sk-proj-[A-Za-z0-9_-]{30,})`)
 
 type Selection struct {
 	HeadSHA  string   `json:"head_sha"`
