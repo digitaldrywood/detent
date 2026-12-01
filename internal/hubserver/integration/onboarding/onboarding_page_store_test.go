@@ -1,4 +1,4 @@
-package hubserver
+package onboarding_test
 
 import (
 	"context"
@@ -14,6 +14,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/integration/hubfixture"
 	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/onboarding"
@@ -24,17 +25,17 @@ import (
 
 func TestOnboardingPageFencesPublicationAndAccess(t *testing.T) {
 	t.Parallel()
-	service := newPostgresNativeService(t, Config{})
-	repository := service.config.TenantRepository
-	for _, organization := range []tracker.OrganizationID{"org_first", "org_first_second"} {
+	h := hubfixture.Open(t, hubfixture.Config{})
+	repository := h.Repository
+	for _, organization := range []tracker.OrganizationID{hubfixture.Primary, hubfixture.Secondary} {
 		t.Run(string(organization), func(t *testing.T) {
-			fixture := newNativeFixture(t, service, organization, "Example")
+			fixture := hubfixture.NewNative(t, h, organization, "Example")
 			key := strings.Repeat("a", 64)
 			write := func(fn func(projectstore.OnboardingPageWriter) error) error {
 				return repository.WriteTenant(t.Context(), organization, corestore.Serving, func(w tenantstore.Writer) error { return fn(w.(projectstore.OnboardingPageWriter)) })
 			}
 			if err := write(func(w projectstore.OnboardingPageWriter) error {
-				return w.InvalidateOnboardingPage(t.Context(), fixture.project.ID, key, projectstore.OnboardingViewer{ID: "example", Scope: "operator"})
+				return w.InvalidateOnboardingPage(t.Context(), fixture.Project.ID, key, projectstore.OnboardingViewer{ID: "example", Scope: "operator"})
 			}); err != nil {
 				t.Fatal(err)
 			}
@@ -51,18 +52,18 @@ func TestOnboardingPageFencesPublicationAndAccess(t *testing.T) {
 			}
 			first, second := claim(), claim()
 			setupDeclared := false
-			now := service.config.Clock().UTC().Truncate(time.Microsecond)
+			now := h.Now().UTC().Truncate(time.Microsecond)
 			value := onboarding.Project{
 				Repository: "owner/repository",
 				Progress:   onboarding.Progress{Revision: 2, Repository: "existing", Artifacts: "local"},
-				Policy:     &policy.Approval{Policy: hubTestPolicy()},
+				Policy:     &policy.Approval{Policy: hubfixture.Policy()},
 				Runners: []runnerauth.Eligibility{{
 					Runner: runnerauth.Runner{
 						OrganizationID: organization,
 						Binding:        runnerauth.Binding{RunnerID: "example"},
 						Routing: runnerauth.Routing{
-							DisplayName: "Example", ProjectIDs: []tracker.ProjectID{fixture.project.ID},
-							ProjectRanks:          map[tracker.ProjectID]int{fixture.project.ID: 3},
+							DisplayName: "Example", ProjectIDs: []tracker.ProjectID{fixture.Project.ID},
+							ProjectRanks:          map[tracker.ProjectID]int{fixture.Project.ID: 3},
 							ProjectCapacityLimits: map[tracker.ProjectID]int{}, Tags: []string{"example"},
 							Availability: runnerauth.Availability{Windows: []string{}, WindowSlots: map[string]int{"second": 2, "first": 1}},
 						},
@@ -78,19 +79,19 @@ func TestOnboardingPageFencesPublicationAndAccess(t *testing.T) {
 			}
 			value.Evaluate()
 			if err := write(func(w projectstore.OnboardingPageWriter) error {
-				return w.PublishOnboardingPage(t.Context(), first, value, service.config.Clock())
+				return w.PublishOnboardingPage(t.Context(), first, value, h.Now())
 			}); !errors.Is(err, corestore.ErrRevisionConflict) {
 				t.Fatalf("stale publication: %v", err)
 			}
 			if err := write(func(w projectstore.OnboardingPageWriter) error {
-				return w.PublishOnboardingPage(t.Context(), second, value, service.config.Clock())
+				return w.PublishOnboardingPage(t.Context(), second, value, h.Now())
 			}); err != nil {
 				t.Fatal(err)
 			}
 			changed := value
 			changed.Repository = "owner/changed"
 			if err := write(func(w projectstore.OnboardingPageWriter) error {
-				return w.PublishOnboardingPage(t.Context(), second, changed, service.config.Clock())
+				return w.PublishOnboardingPage(t.Context(), second, changed, h.Now())
 			}); err != nil {
 				t.Fatal(err)
 			}
@@ -98,7 +99,7 @@ func TestOnboardingPageFencesPublicationAndAccess(t *testing.T) {
 				var result onboarding.Project
 				err := repository.ReadTenant(ctx, org, corestore.Serving, func(r tenantstore.Reader) error {
 					var err error
-					result, err = r.(projectstore.OnboardingPageReader).OnboardingPage(ctx, fixture.project.ID, viewer)
+					result, err = r.(projectstore.OnboardingPageReader).OnboardingPage(ctx, fixture.Project.ID, viewer)
 					return err
 				})
 				return result, err
@@ -113,26 +114,26 @@ func TestOnboardingPageFencesPublicationAndAccess(t *testing.T) {
 			if _, err := read(t.Context(), organization, strings.Repeat("b", 64)); !errors.Is(err, corestore.ErrNotFound) {
 				t.Fatalf("foreign viewer read: %v", err)
 			}
-			other := tracker.OrganizationID("org_first")
+			other := hubfixture.Primary
 			if other == organization {
-				other = "org_first_second"
+				other = hubfixture.Secondary
 			}
 			if _, err := read(t.Context(), other, key); !errors.Is(err, corestore.ErrNotFound) {
 				t.Fatalf("foreign tenant read: %v", err)
 			}
 			third := claim()
-			newNativeFixture(t, service, organization, "Another example")
+			hubfixture.NewNative(t, h, organization, "Another example")
 			if _, err := read(t.Context(), organization, key); !errors.Is(err, corestore.ErrNotFound) {
 				t.Fatalf("access change did not invalidate readiness: %v", err)
 			}
 			if err := write(func(w projectstore.OnboardingPageWriter) error {
-				return w.PublishOnboardingPage(t.Context(), third, value, service.config.Clock())
+				return w.PublishOnboardingPage(t.Context(), third, value, h.Now())
 			}); !errors.Is(err, corestore.ErrRevisionConflict) {
 				t.Fatalf("publication crossed access revision: %v", err)
 			}
 			current := claim()
 			if err := write(func(w projectstore.OnboardingPageWriter) error {
-				return w.PublishOnboardingPage(t.Context(), current, value, service.config.Clock())
+				return w.PublishOnboardingPage(t.Context(), current, value, h.Now())
 			}); err != nil {
 				t.Fatal(err)
 			}
@@ -145,16 +146,16 @@ func TestOnboardingPageFencesPublicationAndAccess(t *testing.T) {
 
 func TestOnboardingPageKeepsViewerVisibilityAndRevocation(t *testing.T) {
 	t.Parallel()
-	service := newPostgresNativeService(t, Config{})
-	for _, organization := range []tracker.OrganizationID{"org_first", "org_first_second"} {
+	h := hubfixture.Open(t, hubfixture.Config{})
+	for _, organization := range []tracker.OrganizationID{hubfixture.Primary, hubfixture.Secondary} {
 		t.Run(string(organization), func(t *testing.T) {
-			fixture := newNativeFixture(t, service, organization, "Example")
-			sibling := newNativeFixture(t, service, organization, "Another example")
-			runner := prepareRunnerForScope(t, sibling, "projects", runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat)
-			runner.enroll(t)
+			fixture := hubfixture.NewNative(t, h, organization, "Example")
+			sibling := hubfixture.NewNative(t, h, organization, "Another example")
+			runner := hubfixture.PrepareRunnerForScope(t, sibling, "projects", runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat)
+			runner.Enroll(t)
 			other := hubapi.TokenResponse{ID: hubapi.NewID("credential"), Token: hubapi.NewID("token")}
-			now := service.config.Clock().UTC().Truncate(time.Microsecond)
-			if err := service.config.TenantRepository.WriteTenant(t.Context(), organization, corestore.Serving, func(w tenantstore.Writer) error {
+			now := h.Now().UTC().Truncate(time.Microsecond)
+			if err := h.Repository.WriteTenant(t.Context(), organization, corestore.Serving, func(w tenantstore.Writer) error {
 				return w.CreateAccessCredential(t.Context(), accessstore.Credential{OrganizationID: organization, ID: other.ID, Name: other.ID, Hash: apikey.HashToken(other.Token), Scope: "admin", Kind: "service", ProjectAccess: "all", CreatedAt: now, UpdatedAt: now})
 			}); err != nil {
 				t.Fatal(err)
@@ -164,84 +165,64 @@ func TestOnboardingPageKeepsViewerVisibilityAndRevocation(t *testing.T) {
 				name, token string
 				runners     int
 			}{
-				{name: "project operator", token: fixture.token, runners: 0},
-				{name: "owning administrator", token: testHubAdminToken, runners: 1},
+				{name: "project operator", token: fixture.Token, runners: 0},
+				{name: "owning administrator", token: hubfixture.AdminToken, runners: 1},
 				{name: "other administrator", token: other.Token, runners: 0},
 			} {
 				t.Run(test.name, func(t *testing.T) {
-					saveOnboardingView(t, service, fixture.base, test.token)
-					cold := performHubAPIRequest(t, service, http.MethodGet, fixture.base+"/onboarding", test.token, nil)
-					requireNativeStatus(t, cold, http.StatusOK)
+					saveOnboardingView(t, h, fixture.Base, test.token)
+					cold := h.Request(t, http.MethodGet, fixture.Base+"/onboarding", test.token, nil)
+					hubfixture.RequireStatus(t, cold, http.StatusOK)
 					var expected onboarding.Project
-					decodeHubResponse(t, cold, &expected)
+					hubfixture.Decode(t, cold, &expected)
 					if len(expected.Runners) != test.runners {
 						t.Fatalf("cold runner visibility=%d want=%d", len(expected.Runners), test.runners)
 					}
 					for range 3 {
 						ctx := (hubmaintenance.Budget{Items: 1, Bytes: integrationPageMaintenanceBytes}).Context(t.Context(), tenant)
-						if _, err := service.OnboardingPageMaintenanceFeature().Step(ctx, tenant, hubmaintenance.Budget{}); err != nil {
+						if _, err := h.Service.OnboardingPageMaintenanceFeature().Step(ctx, tenant, hubmaintenance.Budget{}); err != nil {
 							t.Fatal(err)
 						}
 					}
-					credential, _, err := service.authenticateTenantAPIHash(t.Context(), organization, apikey.HashToken(test.token), "", "")
+					credential, err := h.Credential(t, organization, test.token)
 					if err != nil {
 						t.Fatal(err)
 					}
-					_, key, err := onboardingViewer(credential)
-					if err != nil {
-						t.Fatal(err)
-					}
-					if err := service.config.TenantRepository.ReadTenant(t.Context(), organization, corestore.Serving, func(r tenantstore.Reader) error {
-						_, err := r.(projectstore.OnboardingPageReader).OnboardingPage(t.Context(), fixture.project.ID, key)
+					key := onboardingViewerKey(t, credential)
+					if err := h.Repository.ReadTenant(t.Context(), organization, corestore.Serving, func(r tenantstore.Reader) error {
+						_, err := r.(projectstore.OnboardingPageReader).OnboardingPage(t.Context(), fixture.Project.ID, key)
 						return err
 					}); err != nil {
 						t.Fatalf("viewer never became ready: %v", err)
 					}
-					warm := performHubAPIRequest(t, service, http.MethodGet, fixture.base+"/onboarding", test.token, nil)
-					requireNativeStatus(t, warm, http.StatusOK)
+					warm := h.Request(t, http.MethodGet, fixture.Base+"/onboarding", test.token, nil)
+					hubfixture.RequireStatus(t, warm, http.StatusOK)
 					if warm.Body.String() != cold.Body.String() {
 						t.Fatalf("projected visibility changed:\ncold=%s\nwarm=%s", cold.Body.String(), warm.Body.String())
 					}
 				})
 			}
-			credential, _, err := service.authenticateTenantAPIHash(t.Context(), organization, apikey.HashToken(fixture.token), "", "")
+			credential, err := h.Credential(t, organization, fixture.Token)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := service.config.TenantRepository.WriteTenant(t.Context(), organization, corestore.Serving, func(w tenantstore.Writer) error {
-				return w.DeleteAccessTokenGrant(t.Context(), credential.ID, fixture.project.ID)
+			if err := h.Repository.WriteTenant(t.Context(), organization, corestore.Serving, func(w tenantstore.Writer) error {
+				return w.DeleteAccessTokenGrant(t.Context(), credential.ID, fixture.Project.ID)
 			}); err != nil {
 				t.Fatal(err)
 			}
-			requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodGet, fixture.base+"/onboarding", fixture.token, nil), http.StatusNotFound)
+			hubfixture.RequireStatus(t, h.Request(t, http.MethodGet, fixture.Base+"/onboarding", fixture.Token, nil), http.StatusNotFound)
 		})
 	}
 }
 
-func saveOnboardingView(t *testing.T, service *Service, base, token string) {
-	t.Helper()
-	current := performHubAPIRequest(t, service, http.MethodGet, base+"/onboarding", token, nil)
-	requireNativeStatus(t, current, http.StatusOK)
-	var page onboarding.Project
-	decodeHubResponse(t, current, &page)
-	requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodPut, base+"/onboarding", token, map[string]any{"idempotency_key": hubapi.NewID("onboarding"), "progress": page.Progress}), http.StatusOK)
-}
-
-type onboardingQueueFailureRepository struct {
-	tenantstore.Repository
-	failure error
-}
-
-func (r onboardingQueueFailureRepository) WriteTenant(context.Context, tracker.OrganizationID, corestore.Workload, func(tenantstore.Writer) error) error {
-	return r.failure
-}
-
 func TestOnboardingColdFallbackSurvivesPreparationFailure(t *testing.T) {
 	t.Parallel()
-	fixture := newPostgresDefaultNativeFixture(t, Config{})
-	service := fixture.service
-	original := service.config.TenantRepository
-	t.Cleanup(func() { service.config.TenantRepository = original })
+	fixture := hubfixture.NewDefaultNative(t, hubfixture.Config{})
+	h := fixture.Hub
+	t.Cleanup(func() {
+		_, _ = h.Admin.ExecContext(context.Background(), "GRANT INSERT, UPDATE ON project_onboarding_page_viewers TO detent_runtime_v2")
+	})
 	for _, test := range []struct {
 		name   string
 		revoke bool
@@ -252,22 +233,24 @@ func TestOnboardingColdFallbackSurvivesPreparationFailure(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			if test.revoke {
-				credential, _, err := service.authenticateTenantAPIHash(t.Context(), fixture.project.OrganizationID, apikey.HashToken(fixture.token), "", "")
+				credential, err := h.Credential(t, fixture.Project.OrganizationID, fixture.Token)
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := original.WriteTenant(t.Context(), fixture.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
-					return w.DeleteAccessTokenGrant(t.Context(), credential.ID, fixture.project.ID)
+				if err := h.Repository.WriteTenant(t.Context(), fixture.Project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+					return w.DeleteAccessTokenGrant(t.Context(), credential.ID, fixture.Project.ID)
 				}); err != nil {
 					t.Fatal(err)
 				}
 			}
-			service.config.TenantRepository = onboardingQueueFailureRepository{Repository: original, failure: errors.New("example preparation failure")}
-			response := performHubAPIRequest(t, service, http.MethodGet, fixture.base+"/onboarding", fixture.token, nil)
-			requireNativeStatus(t, response, test.status)
+			if _, err := h.Admin.ExecContext(t.Context(), "REVOKE INSERT, UPDATE ON project_onboarding_page_viewers FROM detent_runtime_v2"); err != nil {
+				t.Fatal(err)
+			}
+			response := h.Request(t, http.MethodGet, fixture.Base+"/onboarding", fixture.Token, nil)
+			hubfixture.RequireStatus(t, response, test.status)
 			if test.status == http.StatusOK {
 				var page onboarding.Project
-				decodeHubResponse(t, response, &page)
+				hubfixture.Decode(t, response, &page)
 				if page.Policy == nil || len(page.Steps) != 4 {
 					t.Fatalf("cold fallback lost existing content: %+v", page)
 				}
@@ -278,30 +261,27 @@ func TestOnboardingColdFallbackSurvivesPreparationFailure(t *testing.T) {
 
 func TestOnboardingPageKeepsSavedProgressCurrent(t *testing.T) {
 	t.Parallel()
-	service := newPostgresNativeService(t, Config{})
-	for _, organization := range []tracker.OrganizationID{"org_first", "org_first_second"} {
+	h := hubfixture.Open(t, hubfixture.Config{})
+	for _, organization := range []tracker.OrganizationID{hubfixture.Primary, hubfixture.Secondary} {
 		t.Run(string(organization), func(t *testing.T) {
-			fixture := newNativeFixture(t, service, organization, "Example")
+			fixture := hubfixture.NewNative(t, h, organization, "Example")
 			tenant := hubmaintenance.Tenant{Organization: string(organization), Generation: 1}
 			prepare := func(token string) {
-				saveOnboardingView(t, service, fixture.base, token)
+				saveOnboardingView(t, h, fixture.Base, token)
 				ctx := (hubmaintenance.Budget{Items: 1, Bytes: integrationPageMaintenanceBytes}).Context(t.Context(), tenant)
-				if _, err := service.OnboardingPageMaintenanceFeature().Step(ctx, tenant, hubmaintenance.Budget{}); err != nil {
+				if _, err := h.Service.OnboardingPageMaintenanceFeature().Step(ctx, tenant, hubmaintenance.Budget{}); err != nil {
 					t.Fatal(err)
 				}
 			}
-			prepare(fixture.token)
-			prepare(testHubAdminToken)
-			credential, _, err := service.authenticateTenantAPIHash(t.Context(), organization, apikey.HashToken(fixture.token), "", "")
+			prepare(fixture.Token)
+			prepare(hubfixture.AdminToken)
+			credential, err := h.Credential(t, organization, fixture.Token)
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, key, err := onboardingViewer(credential)
-			if err != nil {
-				t.Fatal(err)
-			}
+			key := onboardingViewerKey(t, credential)
 			var candidate projectstore.OnboardingCandidate
-			if err := service.config.TenantRepository.WriteTenant(t.Context(), organization, corestore.Background, func(w tenantstore.Writer) error {
+			if err := h.Repository.WriteTenant(t.Context(), organization, corestore.Background, func(w tenantstore.Writer) error {
 				var err error
 				candidate, err = w.(projectstore.OnboardingPageWriter).ClaimOnboardingPage(t.Context())
 				return err
@@ -312,37 +292,34 @@ func TestOnboardingPageKeepsSavedProgressCurrent(t *testing.T) {
 				t.Fatal("claim did not select the older actor view")
 			}
 			var stale onboarding.Project
-			if err := service.config.TenantRepository.ReadTenant(t.Context(), organization, corestore.Serving, func(r tenantstore.Reader) error {
+			if err := h.Repository.ReadTenant(t.Context(), organization, corestore.Serving, func(r tenantstore.Reader) error {
 				var err error
-				stale, err = r.(projectstore.OnboardingPageReader).OnboardingPage(t.Context(), fixture.project.ID, key)
+				stale, err = r.(projectstore.OnboardingPageReader).OnboardingPage(t.Context(), fixture.Project.ID, key)
 				return err
 			}); err != nil {
 				t.Fatal(err)
 			}
-			response := performHubAPIRequest(t, service, http.MethodPut, fixture.base+"/onboarding", fixture.token, map[string]any{"idempotency_key": "example-progress", "progress": onboarding.Progress{Revision: 2, Repository: "existing", Artifacts: "local"}})
-			requireNativeStatus(t, response, http.StatusOK)
-			if err := service.config.TenantRepository.WriteTenant(t.Context(), organization, corestore.Background, func(w tenantstore.Writer) error {
-				return w.(projectstore.OnboardingPageWriter).PublishOnboardingPage(t.Context(), candidate, stale, service.config.Clock())
+			response := h.Request(t, http.MethodPut, fixture.Base+"/onboarding", fixture.Token, map[string]any{"idempotency_key": "example-progress", "progress": onboarding.Progress{Revision: 2, Repository: "existing", Artifacts: "local"}})
+			hubfixture.RequireStatus(t, response, http.StatusOK)
+			if err := h.Repository.WriteTenant(t.Context(), organization, corestore.Background, func(w tenantstore.Writer) error {
+				return w.(projectstore.OnboardingPageWriter).PublishOnboardingPage(t.Context(), candidate, stale, h.Now())
 			}); !errors.Is(err, corestore.ErrRevisionConflict) {
 				t.Errorf("saved progress accepted an older projection: %v", err)
 			}
-			response = performHubAPIRequest(t, service, http.MethodGet, fixture.base+"/onboarding", fixture.token, nil)
-			requireNativeStatus(t, response, http.StatusOK)
+			response = h.Request(t, http.MethodGet, fixture.Base+"/onboarding", fixture.Token, nil)
+			hubfixture.RequireStatus(t, response, http.StatusOK)
 			var page onboarding.Project
-			decodeHubResponse(t, response, &page)
+			hubfixture.Decode(t, response, &page)
 			if page.Progress.Revision != 3 || page.Progress.Artifacts != "local" {
 				t.Errorf("saved progress disappeared on the next read: %+v", page.Progress)
 			}
-			admin, _, err := service.authenticateTenantAPIHash(t.Context(), organization, apikey.HashToken(testHubAdminToken), "", "")
+			admin, err := h.Credential(t, organization, hubfixture.AdminToken)
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, adminKey, err := onboardingViewer(admin)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := service.config.TenantRepository.ReadTenant(t.Context(), organization, corestore.Serving, func(r tenantstore.Reader) error {
-				_, err := r.(projectstore.OnboardingPageReader).OnboardingPage(t.Context(), fixture.project.ID, adminKey)
+			adminKey := onboardingViewerKey(t, admin)
+			if err := h.Repository.ReadTenant(t.Context(), organization, corestore.Serving, func(r tenantstore.Reader) error {
+				_, err := r.(projectstore.OnboardingPageReader).OnboardingPage(t.Context(), fixture.Project.ID, adminKey)
 				return err
 			}); err != nil {
 				t.Fatalf("saving one actor rebuilt another viewer: %v", err)

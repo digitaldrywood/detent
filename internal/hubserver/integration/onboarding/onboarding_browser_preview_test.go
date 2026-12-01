@@ -1,6 +1,6 @@
 //go:build detent_hostedpreview
 
-package hubserver
+package onboarding_test
 
 import (
 	"encoding/json"
