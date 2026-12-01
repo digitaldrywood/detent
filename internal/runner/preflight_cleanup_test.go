@@ -51,7 +51,7 @@ func TestPreflightCleanupFailurePrecedence(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				backend := &cleanupFailureBackend{t: t, failCleanup: failCleanup, journal: journal}
+				backend := &cleanupFailureBackend{t: t, failCleanup: failCleanup}
 				cfg := config.Default()
 				cfg.Agents.ModelSelection.Preset = new("sol_first")
 				cfg.Agents.Routes = []config.AgentRoute{{Name: "default", Role: RoleCode, Backend: "codex", Model: "absent", Default: true}}
@@ -70,7 +70,7 @@ func TestPreflightCleanupFailurePrecedence(t *testing.T) {
 					t.Fatal(err)
 				}
 				issue := connector.Issue{
-					ID: "issue-2561", Identifier: "digitaldrywood/detent#2561",
+					ID: "issue-1", Identifier: "example-org/example-project#1",
 					Description: "```detent-agent\nschema: 1\nmodel: absent\n```",
 				}
 				switch role {
@@ -82,7 +82,7 @@ func TestPreflightCleanupFailurePrecedence(t *testing.T) {
 					_, err = runner.Audit(workspace.WithProcessSource(t.Context(), emptyProcessSource), SecurityAuditRequest{
 						Issue: issue,
 						Snapshot: securityaudit.Snapshot{
-							Repository: "digitaldrywood/detent", PRNumber: 2564,
+							Repository: "example-org/example-project", PRNumber: 2,
 							BaseSHA: "base", HeadSHA: "head",
 							Diff: "diff --git a/file b/file\n+change\n",
 						},
@@ -92,12 +92,15 @@ func TestPreflightCleanupFailurePrecedence(t *testing.T) {
 					t.Fatalf("error = %v, catalog called = %v", err, backend.catalogCalled)
 				}
 				processes, processErr := journal.ListActiveWorkerProcesses(t.Context())
-				retained := 0
-				if failCleanup {
-					retained = 1
-				}
-				if processErr != nil || len(processes) != retained {
+				if processErr != nil || len(processes) != 0 {
 					t.Fatalf("preflight reservation after cleanup: %+v err=%v", processes, processErr)
+				}
+				scratch, scratchErr := os.Lstat(backend.scratch)
+				if failCleanup && (scratchErr != nil || scratch.Mode()&os.ModeSymlink == 0) {
+					t.Fatalf("failed preflight cleanup lost the unsafe scratch entry: %v", scratchErr)
+				}
+				if !failCleanup && !errors.Is(scratchErr, os.ErrNotExist) {
+					t.Fatalf("preflight scratch retained after selection failure: %v", scratchErr)
 				}
 				var configurationErr *IssueConfigurationError
 				if errors.As(err, &configurationErr) {
@@ -125,18 +128,14 @@ type cleanupFailureBackend struct {
 	t             *testing.T
 	failCleanup   bool
 	catalogCalled bool
-	journal       interface {
-		ListActiveWorkerProcesses(context.Context) ([]store.WorkerProcess, error)
-	}
+	scratch       string
 }
 
-func (b *cleanupFailureBackend) ListModels(ctx context.Context, process AgentProcessRequest) ([]AgentModel, error) {
+func (b *cleanupFailureBackend) ListModels(_ context.Context, process AgentProcessRequest) ([]AgentModel, error) {
 	b.catalogCalled = true
-	if b.journal != nil {
-		processes, err := b.journal.ListActiveWorkerProcesses(ctx)
-		if err != nil || len(processes) != 1 || processes[0].Role != store.WorkerProcessRoleHostValidation || processes[0].CleanupPath != process.TempDir {
-			b.t.Fatalf("preflight started without its session scratch reservation: %+v err=%v", processes, err)
-		}
+	b.scratch = process.TempDir
+	if scratch, err := os.Lstat(b.scratch); err != nil || !scratch.IsDir() {
+		b.t.Fatalf("preflight started without its scratch directory: %v", err)
 	}
 	if b.failCleanup {
 		if err := os.RemoveAll(process.TempDir); err != nil {

@@ -6863,8 +6863,9 @@ func TestRunnerRunKeepsSuccessfulOutcomeAfterArtifactCleanupFailure(t *testing.T
 						t.Fatalf("workspace reaps = %d, want 1", workspaceReaps)
 					}
 					if reapTest.err != nil {
-						if err != nil || result.FinalState != FinalStateCompleted || sessionStore.finished.FinalState != FinalStateCompleted {
-							t.Fatalf("cleanup failure changed successful work: error=%v result=%q session=%q", err, result.FinalState, sessionStore.finished.FinalState)
+						if !errors.Is(err, ErrWorkerProcessReap) || !errors.Is(err, reapTest.err) ||
+							result.FinalState != FinalStateCompleted || sessionStore.finished.FinalState != FinalStateCompleted {
+							t.Fatalf("process scan did not retain the outcome and surface the reap failure: error=%v result=%q session=%q", err, result.FinalState, sessionStore.finished.FinalState)
 						}
 						if !strings.Contains(logs.String(), "attribution=instance") || !strings.Contains(logs.String(), reapTest.err.Error()) {
 							t.Fatalf("cleanup failure lost instance evidence: %s", logs.String())
