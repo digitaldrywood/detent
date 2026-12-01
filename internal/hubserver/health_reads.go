@@ -35,6 +35,10 @@ func (s *Service) getHealthFindings(c echo.Context) error {
 }
 
 func (s *Service) readHealthFindings(ctx context.Context, scope hubscope.NativeScope, state, since, cursor string, limit int) (healthFindingsPage, error) {
+	return s.ReadHealthFindings(ctx, scope, state, since, cursor, limit)
+}
+
+func (s *Service) ReadHealthFindings(ctx context.Context, scope hubscope.NativeScope, state, since, cursor string, limit int) (healthsignals.FindingsPage, error) {
 	deps := healthsignals.FindingsDeps{ReadEvidence: s.readHealthEvidence}
 	if s.config.TenantRepository != nil {
 		deps.ReadSnapshot = s.readHealthSnapshot

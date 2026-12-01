@@ -1,75 +1,38 @@
 package hubserver
 
 import (
+	"context"
+	"errors"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/hubmaintenance"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/healthsignals"
+	"github.com/digitaldrywood/detent/internal/hubserver/healthstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-type healthSubject = healthsignals.Subject
 type healthEvidence = healthsignals.Evidence
-type healthScheduledValidation = healthsignals.ScheduledValidation
 type healthFinding = healthsignals.Finding
-type healthRunner = healthsignals.Runner
 type healthProject = healthsignals.Project
-type healthWait = healthsignals.Wait
-type healthSnapshot = healthsignals.Snapshot
 type healthRateAttempt = healthsignals.RateAttempt
-type healthItemCost = healthsignals.ItemCost
-type healthRateProject = healthsignals.RateProject
-type healthQueueEvidence = healthsignals.QueueEvidence
-type healthBaselineUnavailable = healthsignals.BaselineUnavailable
-type healthRateBaseline = healthsignals.RateBaseline
-type healthProductivityEvidence = healthsignals.ProductivityEvidence
 
-var errHealthReadLimit = healthsignals.ErrReadLimit
-
-const (
-	healthInterval        = healthsignals.Interval
-	healthInstanceWindow  = healthsignals.InstanceWindow
-	healthFlowWindow      = healthsignals.FlowWindow
-	healthReopenWindow    = healthsignals.ReopenWindow
-	healthHistoryWindow   = healthsignals.HistoryWindow
-	healthProjectLimit    = healthsignals.ProjectLimit
-	healthRunnerLimit     = healthsignals.RunnerLimit
-	healthReadLimit       = healthsignals.ReadLimit
-	healthEvidenceLimit   = healthsignals.EvidenceLimit
-	healthBaselineWindow  = healthsignals.BaselineWindow
-	healthLongWindow      = healthsignals.LongWindow
-	healthBaselineSamples = healthsignals.BaselineSamples
-)
+const healthReopenWindow = healthsignals.ReopenWindow
 
 func newHealthFinding(signal, class, kind, id, summary, action string, projects []string, evidence healthEvidence) healthFinding {
 	return healthsignals.NewFinding(signal, class, kind, id, summary, action, projects, evidence)
 }
-func heartbeatFinding(now time.Time, r healthRunner) (healthFinding, bool) {
-	return healthsignals.HeartbeatFinding(now, r)
-}
+
 func deadManFinding(now time.Time, p healthProject) (healthFinding, bool) {
 	return healthsignals.DeadManFinding(now, p)
 }
-func dependencyHoldFinding(now time.Time, p healthProject) (healthFinding, bool) {
-	return healthsignals.DependencyHoldFinding(now, p)
+
+func healthScheduledHistory(history healthstore.ScheduledHistory) healthsignals.ScheduledValidation {
+	return healthsignals.ScheduledHistory(history)
 }
-func schedulerFinding(now time.Time, p healthProject) (healthFinding, bool) {
-	return healthsignals.SchedulerFinding(now, p)
-}
-func refusalFinding(p healthProject) (healthFinding, bool) { return healthsignals.RefusalFinding(p) }
-func humanWaitFinding(now time.Time, w healthWait) (healthFinding, bool) {
-	return healthsignals.HumanWaitFinding(now, w)
-}
-func evaluateHealth(now time.Time, snapshot healthSnapshot) []healthFinding {
-	return healthsignals.Evaluate(now, snapshot)
-}
-func buildHealthRateBaseline(now time.Time, p healthRateProject) healthRateBaseline {
-	return healthsignals.BuildRateBaseline(now, p)
-}
-func healthBaselineGaps(p healthRateProject, b healthRateBaseline) []healthBaselineUnavailable {
-	return healthsignals.BaselineGaps(p, b)
-}
-func evaluateHealthRates(now time.Time, p []healthRateProject) []healthFinding {
-	return healthsignals.EvaluateRates(now, p)
-}
+
 func healthResidenceTimeline(t analyticsResidenceTimeline) healthsignals.ResidenceTimeline {
 	out := healthsignals.ResidenceTimeline{Issue: healthsignals.ResidenceIssue{ID: t.Issue.Id, Partial: t.Issue.Partial}, State: t.State, Entered: t.Entered, Done: t.Done}
 	if t.Spans != nil {
@@ -79,4 +42,67 @@ func healthResidenceTimeline(t analyticsResidenceTimeline) healthsignals.Residen
 		}
 	}
 	return out
+}
+
+func (s *Service) healthMaintainer() *healthsignals.Maintainer {
+	var health healthsignals.HealthStore
+	if s.database != nil && s.database.postgres != nil {
+		health = s.database.postgres
+	}
+	return healthsignals.NewMaintainer(healthsignals.MaintenanceDeps{
+		EvaluationDeps: healthsignals.EvaluationDeps{
+			Health:             health,
+			Details:            s.runDetailStore,
+			SlackWebhookSecret: slackWebhookSecret,
+		},
+		TenantRepository:       s.config.TenantRepository,
+		DetailsFor:             s.runDetailStoreFor,
+		Clock:                  s.config.Clock,
+		Logger:                 s.config.Logger,
+		ProcessSlackDelivery:   s.processSlackDelivery,
+		RuntimeRunners:         runtimeRunnersFromSnapshot,
+		ApplyHealthAttemptData: applyHealthAttemptData,
+		BuildResidenceTimeline: func(issue healthsignals.ResidenceIssueInput, states map[string]tracker.NativeState, now time.Time) healthsignals.ResidenceTimeline {
+			events := make([]analyticsResidenceEvent, len(issue.Events))
+			for i, event := range issue.Events {
+				events[i] = analyticsResidenceEvent{At: event.At, Kind: event.Kind, Data: event.Data}
+			}
+			return healthResidenceTimeline(buildAnalyticsResidenceTimeline(analyticsResidenceIssue{Id: issue.ID, Created: issue.Created, Initial: issue.Initial, Partial: issue.Partial, Events: events}, states, now))
+		},
+		HydrateWorkItemRecord:   s.hydrateWorkItemRecord,
+		ReadNativeClaimPlanRows: s.readNativeClaimPlanRows,
+		EvaluateIssueContractWait: func(ctx context.Context, scope hubscope.NativeScope, plan hubrecords.NativeClaimPlan, item corestore.WorkItem, now time.Time) (bool, string, error) {
+			plans := []hubrecords.NativeClaimPlan{plan}
+			if err := s.prepareNativeClaimLegacyAuditFacts(ctx, scope, plans); err != nil {
+				return false, "", err
+			}
+			if err := s.prepareNativeClaimApprovals(ctx, scope, plans); err != nil {
+				return false, "", err
+			}
+			value, err := s.hydrateNativeClaimPlan(ctx, scope, tracker.NativeClaim{PolicyID: plan.Policy.PolicyID, WorkItemID: item.NativeID}, now, plans[0], nil)
+			if errors.Is(err, ErrNoClaimableWork) {
+				return false, "", nil
+			}
+			if err != nil {
+				return false, "", err
+			}
+			evaluation, err := nativeRuntimeIssueContractEvaluation(value)
+			if err != nil {
+				return false, "", err
+			}
+			return !evaluation.Allowed && evaluation.ReasonCode == "issue_contract_unsatisfied", evaluation.Reason, nil
+		},
+	})
+}
+
+func (s *Service) HealthPageMaintenanceFeature() hubmaintenance.Feature {
+	return s.healthMaintainer().Feature()
+}
+
+func (s *Service) publishHealthEvaluation(ctx context.Context, organization tracker.OrganizationID, at time.Time, findings []healthFinding) error {
+	return s.healthMaintainer().PublishEvaluation(ctx, organization, at, findings)
+}
+
+func (s *Service) readHealthProjectSource(ctx context.Context, organization tracker.OrganizationID, projectID tracker.ProjectID, runnerID string, now time.Time) (healthsignals.ProjectSource, error) {
+	return s.healthMaintainer().ReadProjectSource(ctx, organization, projectID, runnerID, now)
 }

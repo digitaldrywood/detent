@@ -1,4 +1,4 @@
-package hubserver
+package healthsignals
 
 import (
 	"context"
@@ -12,23 +12,23 @@ import (
 	"sync"
 	"time"
 
-	"github.com/digitaldrywood/detent/internal/hubserver/detailbatch"
-	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
-	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
-	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
-
 	"github.com/digitaldrywood/detent/internal/artifact"
+	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/hubmaintenance"
 	"github.com/digitaldrywood/detent/internal/hubserver/claimstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/conversationstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/detailbatch"
 	"github.com/digitaldrywood/detent/internal/hubserver/diagnosticstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
-	"github.com/digitaldrywood/detent/internal/hubserver/healthsignals"
 	"github.com/digitaldrywood/detent/internal/hubserver/healthstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
 	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/reportdata"
 	"github.com/digitaldrywood/detent/internal/hubserver/reportstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
@@ -41,7 +41,52 @@ const (
 	healthRowScans   = 3
 )
 
-func (s *Service) HealthPageMaintenanceFeature() hubmaintenance.Feature {
+type ResidenceEventInput struct {
+	At   time.Time
+	Kind string
+	Data tracker.CollaborationData
+}
+
+type ResidenceIssueInput struct {
+	ID      string
+	Created time.Time
+	Initial string
+	Partial bool
+	Events  []ResidenceEventInput
+}
+
+type MaintenanceDeps struct {
+	EvaluationDeps
+	TenantRepository          tenantstore.Repository
+	DetailsFor                func(context.Context) attachment.DetailStore
+	Clock                     func() time.Time
+	Logger                    *slog.Logger
+	ProcessSlackDelivery      func(context.Context, tracker.OrganizationID) (bool, error)
+	RuntimeRunners            func(runnerstore.RuntimeCapacitySnapshot, hubscope.NativeScope, time.Time) []runnerauth.Runner
+	ApplyHealthAttemptData    func(*RateAttempt, tracker.NativeRunData)
+	BuildResidenceTimeline    func(ResidenceIssueInput, map[string]tracker.NativeState, time.Time) ResidenceTimeline
+	HydrateWorkItemRecord     func(context.Context, corestore.WorkItem, eventstore.CollaborationVersion) (tracker.NativeIssue, error)
+	ReadNativeClaimPlanRows   func(context.Context, hubscope.NativeScope, tracker.NativeClaim, time.Time, tenantstore.Reader, *claimstore.Candidate, hubrecords.NativeClaimPlan) (hubrecords.NativeClaimPlan, error)
+	EvaluateIssueContractWait func(context.Context, hubscope.NativeScope, hubrecords.NativeClaimPlan, corestore.WorkItem, time.Time) (bool, string, error)
+}
+
+type Maintainer struct {
+	deps MaintenanceDeps
+}
+
+func NewMaintainer(deps MaintenanceDeps) *Maintainer {
+	return &Maintainer{deps: deps}
+}
+
+func (m *Maintainer) PublishEvaluation(ctx context.Context, organization tracker.OrganizationID, at time.Time, findings []Finding) error {
+	return PublishEvaluation(ctx, m.deps.EvaluationDeps, organization, at, findings)
+}
+
+func (m *Maintainer) PublishEvaluationScope(ctx context.Context, organization tracker.OrganizationID, at time.Time, findings []Finding, scope EvaluationScope) error {
+	return PublishEvaluationScope(ctx, m.deps.EvaluationDeps, organization, at, findings, scope)
+}
+
+func (m *Maintainer) Feature() hubmaintenance.Feature {
 	var tenants sync.Map
 	return hubmaintenance.Feature{Name: "health-pages", Bytes: hubmaintenance.ByteLimit, Step: func(ctx context.Context, tenant hubmaintenance.Tenant, budget hubmaintenance.Budget) (hubmaintenance.Outcome, error) {
 		if err := hubmaintenance.RequireTenant(ctx, tenant); err != nil {
@@ -55,7 +100,7 @@ func (s *Service) HealthPageMaintenanceFeature() hubmaintenance.Feature {
 		state.mu.Lock()
 		defer state.mu.Unlock()
 		if state.generation != tenant.Generation {
-			state.cursor = healthMaintenanceCursor{}
+			state.cursor = MaintenanceCursor{}
 			state.generation = tenant.Generation
 		}
 		organization := tracker.OrganizationID(tenant.Organization)
@@ -63,19 +108,22 @@ func (s *Service) HealthPageMaintenanceFeature() hubmaintenance.Feature {
 		if rows < 1 {
 			return hubmaintenance.Outcome{}, corestore.ErrInvalidPage
 		}
-		observed := s.maintainHealthSources(ctx, organization, &state.cursor, hubmaintenance.Budget{Items: rows, Bytes: budget.Bytes})
-		_, projectErr := s.MaintainHealthPage(ctx, organization)
-		_, deliveryErr := s.processSlackDelivery(ctx, organization)
+		observed := m.MaintainSources(ctx, organization, &state.cursor, hubmaintenance.Budget{Items: rows, Bytes: budget.Bytes})
+		_, projectErr := m.MaintainPage(ctx, organization)
+		var deliveryErr error
+		if m.deps.ProcessSlackDelivery != nil {
+			_, deliveryErr = m.deps.ProcessSlackDelivery(ctx, organization)
+		}
 		return hubmaintenance.Outcome{Progress: true, Items: healthFixedUnits + healthRowScans*rows}, errors.Join(observed, projectErr, deliveryErr)
 	}}
 }
 
-func (s *Service) MaintainHealthPage(ctx context.Context, organization tracker.OrganizationID) (bool, error) {
+func (m *Maintainer) MaintainPage(ctx context.Context, organization tracker.OrganizationID) (bool, error) {
 	if err := hubmaintenance.RequireAllowance(ctx, string(organization), hubmaintenance.ByteLimit); err != nil {
 		return false, err
 	}
 	var candidate healthstore.Finding
-	err := s.config.TenantRepository.ReadTenant(ctx, organization, corestore.Background, func(r tenantstore.Reader) error {
+	err := m.deps.TenantRepository.ReadTenant(ctx, organization, corestore.Background, func(r tenantstore.Reader) error {
 		owner, ok := r.(healthstore.PageMaintainer)
 		if !ok {
 			return hubapi.NativeWorkItemStorageUnavailable()
@@ -90,7 +138,7 @@ func (s *Service) MaintainHealthPage(ctx context.Context, organization tracker.O
 	if err != nil {
 		return false, err
 	}
-	err = s.config.TenantRepository.WriteTenant(ctx, organization, corestore.Background, func(w tenantstore.Writer) error {
+	err = m.deps.TenantRepository.WriteTenant(ctx, organization, corestore.Background, func(w tenantstore.Writer) error {
 		owner, ok := w.(healthstore.PageMaintainer)
 		if !ok {
 			return hubapi.NativeWorkItemStorageUnavailable()
@@ -102,7 +150,7 @@ func (s *Service) MaintainHealthPage(ctx context.Context, organization tracker.O
 	}
 	var evidence healthstore.Evidence
 	if candidate.Evidence.Key != "" {
-		raw, err := hubmaintenance.LimitDetails(s.runDetailStore()).ReadDetail(ctx, string(organization), candidate.Evidence)
+		raw, err := hubmaintenance.LimitDetails(m.deps.Details()).ReadDetail(ctx, string(organization), candidate.Evidence)
 		if err != nil {
 			return false, err
 		}
@@ -111,7 +159,7 @@ func (s *Service) MaintainHealthPage(ctx context.Context, organization tracker.O
 		}
 	}
 	published := false
-	err = s.config.TenantRepository.WriteTenant(ctx, organization, corestore.Background, func(w tenantstore.Writer) error {
+	err = m.deps.TenantRepository.WriteTenant(ctx, organization, corestore.Background, func(w tenantstore.Writer) error {
 		owner, ok := w.(healthstore.PageMaintainer)
 		if !ok {
 			return hubapi.NativeWorkItemStorageUnavailable()
@@ -120,8 +168,8 @@ func (s *Service) MaintainHealthPage(ctx context.Context, organization tracker.O
 		published, err = owner.PublishHealthPage(ctx, candidate, evidence)
 		return err
 	})
-	if published && s.config.Logger != nil {
-		s.config.Logger.LogAttrs(ctx, slog.LevelDebug, "project health page", slog.String("organization_id", string(organization)), slog.Int64("generation", candidate.Generation), slog.Duration("projection_lag", s.config.Clock().Sub(candidate.SourceAt)))
+	if published && m.deps.Logger != nil {
+		m.deps.Logger.LogAttrs(ctx, slog.LevelDebug, "project health page", slog.String("organization_id", string(organization)), slog.Int64("generation", candidate.Generation), slog.Duration("projection_lag", m.deps.Clock().Sub(candidate.SourceAt)))
 	}
 	return published, err
 }
@@ -129,7 +177,7 @@ func (s *Service) MaintainHealthPage(ctx context.Context, organization tracker.O
 type healthMaintenanceState struct {
 	mu         sync.Mutex
 	generation int64
-	cursor     healthMaintenanceCursor
+	cursor     MaintenanceCursor
 }
 
 type healthWaitItemCursor struct {
@@ -139,53 +187,53 @@ type healthWaitItemCursor struct {
 	id           int64
 }
 
-type healthProjectWaitCursor struct {
+type ProjectWaitCursor struct {
 	finding                postgres.HealthRecord
 	conversation, question string
 }
 
-type healthMaintenanceCursor struct {
+type MaintenanceCursor struct {
 	project                 tracker.ProjectID
 	runner                  runnerstore.UpdateProjectionCursor
 	item                    healthWaitItemCursor
 	conversation, question  string
 	finding                 string
 	startedAt               time.Time
-	projectScan, runnerScan healthsignals.ScanInterval
+	projectScan, runnerScan ScanInterval
 	cycleFailed             bool
 	completed               [5]bool
-	projectWait             healthProjectWaitCursor
+	projectWait             ProjectWaitCursor
 }
 
 func healthFingerprint(signal, kind, id string) string {
-	return newHealthFinding(signal, "", kind, id, "", "", nil, healthEvidence{}).Fingerprint
+	return NewFinding(signal, "", kind, id, "", "", nil, Evidence{}).Fingerprint
 }
 
-func (s *Service) maintainHealthSources(ctx context.Context, organization tracker.OrganizationID, cursor *healthMaintenanceCursor, budget hubmaintenance.Budget) error {
+func (m *Maintainer) MaintainSources(ctx context.Context, organization tracker.OrganizationID, cursor *MaintenanceCursor, budget hubmaintenance.Budget) error {
 	if budget.Items < 1 {
 		return corestore.ErrInvalidPage
 	}
-	if s.runDetailStore() == nil {
+	if m.deps.Details() == nil {
 		return hubapi.NativeWorkItemStorageUnavailable()
 	}
-	now := s.config.Clock().UTC()
+	now := m.deps.Clock().UTC()
 	if cursor.startedAt.IsZero() && !cursor.projectScan.Due(now, cursor.project != "") && !cursor.runnerScan.Due(now, cursor.runner.RunnerID != "") {
 		return nil
 	}
-	ctx = detailbatch.WithStore(ctx, hubmaintenance.LimitDetails(s.runDetailStore()))
+	ctx = detailbatch.WithStore(ctx, hubmaintenance.LimitDetails(m.deps.Details()))
 	if cursor.startedAt.IsZero() {
 		cursor.startedAt = now
 	}
 
 	projectRead, projectErr := cursor.projectScan.Step(now, cursor.project != "", func() error {
-		return s.maintainHealthProject(ctx, organization, &cursor.project)
+		return m.maintainHealthProject(ctx, organization, &cursor.project)
 	})
 	runnerRead, runnerErr := cursor.runnerScan.Step(now, cursor.runner.RunnerID != "", func() error {
-		return s.maintainHealthRunner(ctx, organization, &cursor.runner)
+		return m.maintainHealthRunner(ctx, organization, &cursor.runner)
 	})
-	itemErr := s.maintainHealthWaitItems(ctx, organization, &cursor.item, min(budget.Items, corestore.MaxPageSize))
-	questionErr := s.maintainHealthQuestions(ctx, organization, &cursor.conversation, &cursor.question, min(budget.Items, corestore.MaxPageSize))
-	findingErr := s.maintainRetiredHealthSubjects(ctx, organization, &cursor.finding, &cursor.projectWait, min(budget.Items, corestore.MaxPageSize))
+	itemErr := m.maintainHealthWaitItems(ctx, organization, &cursor.item, min(budget.Items, corestore.MaxPageSize))
+	questionErr := m.MaintainQuestions(ctx, organization, &cursor.conversation, &cursor.question, min(budget.Items, corestore.MaxPageSize))
+	findingErr := m.MaintainRetiredSubjects(ctx, organization, &cursor.finding, &cursor.projectWait, min(budget.Items, corestore.MaxPageSize))
 	cursor.completed[0] = cursor.completed[0] || projectRead && cursor.project == ""
 	cursor.completed[1] = cursor.completed[1] || runnerRead && cursor.runner.RunnerID == ""
 	cursor.completed[2] = cursor.completed[2] || cursor.item == (healthWaitItemCursor{})
@@ -195,11 +243,11 @@ func (s *Service) maintainHealthSources(ctx context.Context, organization tracke
 	cursor.cycleFailed = cursor.cycleFailed || combined != nil
 	if cursor.completed == ([5]bool{true, true, true, true, true}) && cursor.projectWait.finding.ID == "" {
 		if !cursor.cycleFailed {
-			combined = s.database.postgres.WriteHealth(ctx, organization, corestore.Background, func(writer postgres.HealthWriter) error {
+			combined = m.deps.Health.WriteHealth(ctx, organization, corestore.Background, func(writer postgres.HealthWriter) error {
 				return writer.PutHealthTick(ctx, postgres.PutHealthTickInput{OrganizationID: organization, LastTickAt: cursor.startedAt})
 			})
 		}
-		next := healthMaintenanceCursor{project: cursor.project, runner: cursor.runner}
+		next := MaintenanceCursor{project: cursor.project, runner: cursor.runner}
 		if !cursor.cycleFailed && combined == nil {
 			next.projectScan, next.runnerScan = cursor.projectScan, cursor.runnerScan
 		}
@@ -209,15 +257,11 @@ func (s *Service) maintainHealthSources(ctx context.Context, organization tracke
 	return combined
 }
 
-func healthScheduledHistory(history healthstore.ScheduledHistory) healthScheduledValidation {
-	return healthsignals.ScheduledHistory(history)
-}
-
-func (s *Service) maintainHealthRunner(ctx context.Context, organization tracker.OrganizationID, after *runnerstore.UpdateProjectionCursor) error {
-	now := s.config.Clock().UTC()
-	var runner healthRunner
+func (m *Maintainer) maintainHealthRunner(ctx context.Context, organization tracker.OrganizationID, after *runnerstore.UpdateProjectionCursor) error {
+	now := m.deps.Clock().UTC()
+	var runner Runner
 	found := false
-	err := s.config.TenantRepository.ReadTenant(ctx, organization, corestore.Background, func(reader tenantstore.Reader) error {
+	err := m.deps.TenantRepository.ReadTenant(ctx, organization, corestore.Background, func(reader tenantstore.Reader) error {
 		owner, ok := reader.(runnerstore.UpdateProjectionPageReader)
 		if !ok {
 			return hubapi.NativeWorkItemStorageUnavailable()
@@ -236,7 +280,7 @@ func (s *Service) maintainHealthRunner(ctx context.Context, organization tracker
 		if err != nil {
 			return err
 		}
-		runner = healthRunner{ID: identity.RunnerID, CreatedAt: identity.CreatedAt, Heartbeat: identity.LastHeartbeatAt}
+		runner = Runner{ID: identity.RunnerID, CreatedAt: identity.CreatedAt, Heartbeat: identity.LastHeartbeatAt}
 		found = true
 		credential, err := reader.AccessCredential(ctx, identity.TokenID)
 		if err != nil {
@@ -245,7 +289,7 @@ func (s *Service) maintainHealthRunner(ctx context.Context, organization tracker
 		if !credential.Valid(credential.Hash, now) || credential.Scope != "worker" || credential.Kind != "service" || identity.RemovedAt != nil || !identity.ExpiresAt.After(now) {
 			return nil
 		}
-		projects, err := reader.RunnerProjects(ctx, identity.RunnerID, healthProjectLimit)
+		projects, err := reader.RunnerProjects(ctx, identity.RunnerID, ProjectLimit)
 		if err != nil {
 			return err
 		}
@@ -262,20 +306,20 @@ func (s *Service) maintainHealthRunner(ctx context.Context, organization tracker
 	if err != nil || !found {
 		return err
 	}
-	finding, active := heartbeatFinding(now, runner)
-	scope := healthEvaluationScope{runners: map[string]bool{runner.ID: true}, fingerprints: map[string]bool{finding.Fingerprint: true}}
-	findings := []healthFinding{}
+	finding, active := HeartbeatFinding(now, runner)
+	scope := EvaluationScope{Runners: map[string]bool{runner.ID: true}, Fingerprints: map[string]bool{finding.Fingerprint: true}}
+	findings := []Finding{}
 	if active {
 		findings = append(findings, finding)
 	}
-	if err := s.publishHealthEvaluationScope(ctx, organization, now, findings, scope); err != nil {
+	if err := m.PublishEvaluationScope(ctx, organization, now, findings, scope); err != nil {
 		return err
 	}
-	projects := []healthRateProject{}
+	projects := []RateProject{}
 	complete := true
 	var failures []error
 	for _, id := range runner.Projects {
-		value, err := s.readHealthProjectSource(ctx, organization, tracker.ProjectID(id), runner.ID, now)
+		value, err := m.ReadProjectSource(ctx, organization, tracker.ProjectID(id), runner.ID, now)
 		if errors.Is(err, corestore.ErrNotFound) {
 			continue
 		}
@@ -284,39 +328,39 @@ func (s *Service) maintainHealthRunner(ctx context.Context, organization tracker
 			complete = false
 			continue
 		}
-		if !value.capacityKnown || !value.attemptsKnown || value.rate.ResidencePartial {
+		if !value.CapacityKnown || !value.AttemptsKnown || value.Rate.ResidencePartial {
 			complete = false
 		}
-		value.rate.Attempts = slices.DeleteFunc(value.rate.Attempts, func(attempt healthRateAttempt) bool { return attempt.Runner != runner.ID })
-		value.rate.Runners = slices.DeleteFunc(value.rate.Runners, func(selected healthRunner) bool { return selected.ID != runner.ID })
-		projects = append(projects, value.rate)
+		value.Rate.Attempts = slices.DeleteFunc(value.Rate.Attempts, func(attempt RateAttempt) bool { return attempt.Runner != runner.ID })
+		value.Rate.Runners = slices.DeleteFunc(value.Rate.Runners, func(selected Runner) bool { return selected.ID != runner.ID })
+		projects = append(projects, value.Rate)
 	}
 	if complete {
-		values := evaluateHealthRates(now, projects)
-		values = slices.DeleteFunc(values, func(finding healthFinding) bool {
+		values := EvaluateRates(now, projects)
+		values = slices.DeleteFunc(values, func(finding Finding) bool {
 			return finding.Subject.Kind != "runner" || finding.Subject.ID != runner.ID
 		})
-		scope.fingerprints = map[string]bool{healthFingerprint("runner_setup_failures", "runner", runner.ID): true, healthFingerprint("capacity_starvation", "runner", runner.ID): true}
-		if err := s.publishHealthEvaluationScope(ctx, organization, now, values, scope); err != nil {
+		scope.Fingerprints = map[string]bool{healthFingerprint("runner_setup_failures", "runner", runner.ID): true, healthFingerprint("capacity_starvation", "runner", runner.ID): true}
+		if err := m.PublishEvaluationScope(ctx, organization, now, values, scope); err != nil {
 			failures = append(failures, err)
 		}
 	}
 	return errors.Join(failures...)
 }
 
-type healthProjectSource struct {
-	project                                                                    projectstore.Record
-	observation                                                                healthProject
-	rate                                                                       healthRateProject
-	capacity                                                                   runnerstore.RuntimeCapacitySnapshot
-	candidates                                                                 claimstore.CandidatePage
-	diagnostics                                                                diagnosticstore.Snapshot
-	residence                                                                  eventstore.AnalyticsResidencePage
-	questions                                                                  []healthstore.QuestionSource
-	capacityKnown, attemptsKnown, dependencyKnown, refusalKnown, landingsKnown bool
+type ProjectSource struct {
+	Project                                                                    projectstore.Record
+	Observation                                                                Project
+	Rate                                                                       RateProject
+	Capacity                                                                   runnerstore.RuntimeCapacitySnapshot
+	Candidates                                                                 claimstore.CandidatePage
+	Diagnostics                                                                diagnosticstore.Snapshot
+	Residence                                                                  eventstore.AnalyticsResidencePage
+	Questions                                                                  []healthstore.QuestionSource
+	CapacityKnown, AttemptsKnown, DependencyKnown, RefusalKnown, LandingsKnown bool
 }
 
-func (s *Service) readHealthProjectSource(ctx context.Context, organization tracker.OrganizationID, projectID tracker.ProjectID, runnerID string, now time.Time) (healthProjectSource, error) {
+func (m *Maintainer) ReadProjectSource(ctx context.Context, organization tracker.OrganizationID, projectID tracker.ProjectID, runnerID string, now time.Time) (ProjectSource, error) {
 	var project projectstore.Record
 	var scheduled healthstore.ScheduledHistory
 	var diagnostics diagnosticstore.Snapshot
@@ -325,14 +369,14 @@ func (s *Service) readHealthProjectSource(ctx context.Context, organization trac
 	var capacity runnerstore.RuntimeCapacitySnapshot
 	var costs []reportstore.CompletionCostFact
 	var admissions map[string]tracker.NativeAdmissionObservation
-	var dependency healthProject
+	var dependency Project
 	dependencyKnown := true
 	decisions := []eventstore.Event{}
 	refusalKnown := true
 	var selectedQuestions []healthstore.QuestionSource
-	repository, ok := s.config.TenantRepository.(tenantstore.SnapshotRepository)
+	repository, ok := m.deps.TenantRepository.(tenantstore.SnapshotRepository)
 	if !ok {
-		return healthProjectSource{}, hubapi.NativeWorkItemStorageUnavailable()
+		return ProjectSource{}, hubapi.NativeWorkItemStorageUnavailable()
 	}
 	err := repository.ReadTenantSnapshot(ctx, organization, corestore.Background, func(reader tenantstore.Reader) error {
 		var err error
@@ -394,7 +438,7 @@ func (s *Service) readHealthProjectSource(ctx context.Context, organization trac
 				return err
 			}
 		}
-		from := now.Add(-healthBaselineWindow - healthLongWindow)
+		from := now.Add(-BaselineWindow - LongWindow)
 		diagnosticOwner, ok := reader.(diagnosticstore.Reader)
 		if !ok {
 			return hubapi.NativeWorkItemStorageUnavailable()
@@ -420,7 +464,7 @@ func (s *Service) readHealthProjectSource(ctx context.Context, organization trac
 			if !ok {
 				return hubapi.NativeWorkItemStorageUnavailable()
 			}
-			costs, err = costOwner.ReadCompletionCosts(ctx, reportstore.CompletionCostQuery{Items: requested, CurrentTo: now, PriorTo: now.Add(-healthLongWindow)})
+			costs, err = costOwner.ReadCompletionCosts(ctx, reportstore.CompletionCostQuery{Items: requested, CurrentTo: now, PriorTo: now.Add(-LongWindow)})
 			if err != nil && !errors.Is(err, reportstore.ErrPopulationExceeded) {
 				return err
 			}
@@ -440,9 +484,9 @@ func (s *Service) readHealthProjectSource(ctx context.Context, organization trac
 		return err
 	})
 	if err != nil {
-		return healthProjectSource{}, err
+		return ProjectSource{}, err
 	}
-	p := healthProject{ID: string(project.Core.ID), Scheduled: healthScheduledHistory(scheduled), Candidates: len(candidates.Items), CandidateIDs: map[string]bool{}}
+	p := Project{ID: string(project.Core.ID), Scheduled: ScheduledHistory(scheduled), Candidates: len(candidates.Items), CandidateIDs: map[string]bool{}}
 	p.DependencyGated, p.HeldCount, p.HeldBlockers, p.HoldSince = dependency.DependencyGated, dependency.HeldCount, dependency.HeldBlockers, dependency.HoldSince
 
 	for _, candidate := range candidates.Items {
@@ -452,8 +496,8 @@ func (s *Service) readHealthProjectSource(ctx context.Context, organization trac
 		}
 	}
 	capacityKnown := !capacity.Truncated
-	runners := runtimeRunnersFromSnapshot(capacity, hubscope.NativeScope{Organization: organization, Project: project.Core.ID}, now)
-	rate := healthRateProject{ID: p.ID, Candidates: p.Candidates, ResidencePartial: residence.IssuesMore || residence.EventsMore, Costs: map[string]healthItemCost{}, BaselineCosts: map[string]healthItemCost{}}
+	runners := m.deps.RuntimeRunners(capacity, hubscope.NativeScope{Organization: organization, Project: project.Core.ID}, now)
+	rate := RateProject{ID: p.ID, Candidates: p.Candidates, ResidencePartial: residence.IssuesMore || residence.EventsMore, Costs: map[string]ItemCost{}, BaselineCosts: map[string]ItemCost{}}
 	for _, runner := range runners {
 		view := runner.CapacityView("", now)
 		if view.Effective == nil {
@@ -464,7 +508,7 @@ func (s *Service) readHealthProjectSource(ctx context.Context, organization trac
 				free = min(free, max(0, limit-runner.ProjectUsed[project.Core.ID]))
 			}
 			p.FreeSlots += free
-			rate.Runners = append(rate.Runners, healthRunner{ID: runner.RunnerID, Heartbeat: runner.LastHeartbeatAt, Leases: runner.Used, FreeSlots: free})
+			rate.Runners = append(rate.Runners, Runner{ID: runner.RunnerID, Heartbeat: runner.LastHeartbeatAt, Leases: runner.Used, FreeSlots: free})
 		}
 		if observation, ok := admissions[runner.RunnerID]; ok && observation.Context.LastRefreshAt.After(p.RefreshAt) {
 			p.RefreshAt, p.RefreshDuration = observation.Context.LastRefreshAt, observation.Context.RefreshDuration
@@ -475,7 +519,7 @@ func (s *Service) readHealthProjectSource(ctx context.Context, organization trac
 			p.LastLanding = landing.At
 		}
 	}
-	content := eventstore.NewContent(hubmaintenance.LimitDetails(s.runDetailStore()))
+	content := eventstore.NewContent(hubmaintenance.LimitDetails(m.deps.Details()))
 	for _, row := range decisions {
 		value, err := content.Event(ctx, row)
 		if errors.Is(err, artifact.ErrMissing) || errors.Is(err, fs.ErrNotExist) {
@@ -483,10 +527,10 @@ func (s *Service) readHealthProjectSource(ctx context.Context, organization trac
 			continue
 		}
 		if err != nil {
-			return healthProjectSource{}, err
+			return ProjectSource{}, err
 		}
 		if value.ProjectID != project.Core.ID || !p.CandidateIDs[string(value.AggregateID)] || value.Data.Decision == nil {
-			return healthProjectSource{}, artifact.ErrIntegrity
+			return ProjectSource{}, artifact.ErrIntegrity
 		}
 		decision := value.Data.Decision
 		candidateIndex := slices.IndexFunc(candidates.Items, func(candidate claimstore.Candidate) bool { return candidate.WorkItemID == value.AggregateID })
@@ -504,7 +548,7 @@ func (s *Service) readHealthProjectSource(ctx context.Context, organization trac
 		}
 	}
 
-	attemptValues, attemptErrors := readDiagnosticObjects(diagnostics.AttemptRecords, func(attempt diagnosticstore.Attempt) (tracker.NativeRunData, error) {
+	attemptValues, attemptErrors := reportdata.ReadObjects(diagnostics.AttemptRecords, func(attempt diagnosticstore.Attempt) (tracker.NativeRunData, error) {
 		if attempt.Event.ID == "" {
 			return tracker.NativeRunData{}, nil
 		}
@@ -566,7 +610,7 @@ func (s *Service) readHealthProjectSource(ctx context.Context, organization trac
 		}
 		return nil
 	}); err != nil {
-		return healthProjectSource{}, err
+		return ProjectSource{}, err
 	}
 
 	landed := map[string]bool{}
@@ -580,10 +624,10 @@ func (s *Service) readHealthProjectSource(ctx context.Context, organization trac
 			continue
 		}
 		if err := attemptErrors[index]; err != nil {
-			return healthProjectSource{}, fmt.Errorf("read health attempt: %w", err)
+			return ProjectSource{}, fmt.Errorf("read health attempt: %w", err)
 		}
-		a := healthRateAttempt{ID: row.ID, Item: string(row.WorkItemID), Status: row.Status, Started: row.StartedAt, At: row.UpdatedAt, Runner: attemptValues[index].RunnerID, Cost: usage[row.ID]}
-		applyHealthAttemptData(&a, attemptValues[index])
+		a := RateAttempt{ID: row.ID, Item: string(row.WorkItemID), Status: row.Status, Started: row.StartedAt, At: row.UpdatedAt, Runner: attemptValues[index].RunnerID, Cost: usage[row.ID]}
+		m.deps.ApplyHealthAttemptData(&a, attemptValues[index])
 		if a.Runner == "" {
 			a.Runner = missingRunner[row.ID]
 		}
@@ -607,15 +651,15 @@ func (s *Service) readHealthProjectSource(ctx context.Context, organization trac
 		rate.Attempts = append(rate.Attempts, a)
 	}
 	for _, landing := range diagnostics.Landings {
-		duplicate := slices.ContainsFunc(rate.Attempts, func(attempt healthRateAttempt) bool {
+		duplicate := slices.ContainsFunc(rate.Attempts, func(attempt RateAttempt) bool {
 			proof, ok := canonical[attempt.ID]
 			return ok && proof.ChangeID == landing.ChangeID && proof.At.Equal(landing.At)
 		})
 		if !duplicate {
-			rate.Attempts = append(rate.Attempts, healthRateAttempt{ID: landing.ChangeID, Item: string(landing.WorkItemID), Landing: true, Landed: true, LandingAt: landing.At})
+			rate.Attempts = append(rate.Attempts, RateAttempt{ID: landing.ChangeID, Item: string(landing.WorkItemID), Landing: true, Landed: true, LandingAt: landing.At})
 		}
 	}
-	slices.SortFunc(rate.Attempts, func(a, b healthRateAttempt) int {
+	slices.SortFunc(rate.Attempts, func(a, b RateAttempt) int {
 		if order := a.Started.Compare(b.Started); order != 0 {
 			return order
 		}
@@ -625,16 +669,16 @@ func (s *Service) readHealthProjectSource(ctx context.Context, organization trac
 	for _, state := range residence.States {
 		states[state.Name] = state
 	}
-	issues := make([]analyticsResidenceIssue, len(residence.Issues))
+	issues := make([]ResidenceIssueInput, len(residence.Issues))
 	positions := map[tracker.NativeWorkItemID]int{}
 	for index, row := range residence.Issues {
-		issues[index] = analyticsResidenceIssue{Id: string(row.WorkItemID), Created: row.CreatedAt, Initial: row.InitialState}
+		issues[index] = ResidenceIssueInput{ID: string(row.WorkItemID), Created: row.CreatedAt, Initial: row.InitialState}
 		positions[row.WorkItemID] = index
 	}
 	for _, row := range residence.Events {
 		index, ok := positions[row.WorkItemID]
 		if !ok {
-			return healthProjectSource{}, artifact.ErrIntegrity
+			return ProjectSource{}, artifact.ErrIntegrity
 		}
 		value, err := content.Event(ctx, row)
 		if errors.Is(err, artifact.ErrMissing) || errors.Is(err, fs.ErrNotExist) {
@@ -642,33 +686,33 @@ func (s *Service) readHealthProjectSource(ctx context.Context, organization trac
 			continue
 		}
 		if err != nil {
-			return healthProjectSource{}, err
+			return ProjectSource{}, err
 		}
 		if value.AggregateID != row.WorkItemID || value.ProjectID != project.Core.ID {
-			return healthProjectSource{}, artifact.ErrIntegrity
+			return ProjectSource{}, artifact.ErrIntegrity
 		}
 		if value.Type == "scheduler.decision" && (value.Data.Decision == nil || value.Data.Decision.Source != "native_claim" || value.Data.Decision.Outcome != "claimed") {
 			continue
 		}
-		issues[index].Events = append(issues[index].Events, analyticsResidenceEvent{At: value.RecordedAt, Kind: value.Type, Data: value.Data})
+		issues[index].Events = append(issues[index].Events, ResidenceEventInput{At: value.RecordedAt, Kind: value.Type, Data: value.Data})
 	}
 	for _, issue := range issues {
 		issue.Partial = rate.ResidencePartial
-		rate.Timelines = append(rate.Timelines, healthResidenceTimeline(buildAnalyticsResidenceTimeline(issue, states, now)))
+		rate.Timelines = append(rate.Timelines, m.deps.BuildResidenceTimeline(issue, states, now))
 	}
 	for _, cost := range costs {
 		if cost.Complete {
-			rate.Costs[string(cost.WorkItemID)] = healthItemCost{Cost: cost.Cost, Known: true}
-			rate.BaselineCosts[string(cost.WorkItemID)] = healthItemCost{Cost: cost.PriorCost, Known: true}
+			rate.Costs[string(cost.WorkItemID)] = ItemCost{Cost: cost.Cost, Known: true}
+			rate.BaselineCosts[string(cost.WorkItemID)] = ItemCost{Cost: cost.PriorCost, Known: true}
 		}
 	}
-	return healthProjectSource{project: project, observation: p, rate: rate, capacity: capacity, candidates: candidates, diagnostics: diagnostics, residence: residence, questions: selectedQuestions, capacityKnown: capacityKnown, attemptsKnown: attemptsKnown, dependencyKnown: dependencyKnown, refusalKnown: refusalKnown, landingsKnown: landingsKnown}, nil
+	return ProjectSource{Project: project, Observation: p, Rate: rate, Capacity: capacity, Candidates: candidates, Diagnostics: diagnostics, Residence: residence, Questions: selectedQuestions, CapacityKnown: capacityKnown, AttemptsKnown: attemptsKnown, DependencyKnown: dependencyKnown, RefusalKnown: refusalKnown, LandingsKnown: landingsKnown}, nil
 }
 
-func (s *Service) maintainHealthProject(ctx context.Context, organization tracker.OrganizationID, after *tracker.ProjectID) error {
-	now := s.config.Clock().UTC()
+func (m *Maintainer) maintainHealthProject(ctx context.Context, organization tracker.OrganizationID, after *tracker.ProjectID) error {
+	now := m.deps.Clock().UTC()
 	var selected corestore.Project
-	err := s.config.TenantRepository.ReadTenant(ctx, organization, corestore.Background, func(reader tenantstore.Reader) error {
+	err := m.deps.TenantRepository.ReadTenant(ctx, organization, corestore.Background, func(reader tenantstore.Reader) error {
 		rows, err := reader.Projects(ctx, *after, 1)
 		if err != nil {
 			return err
@@ -684,51 +728,51 @@ func (s *Service) maintainHealthProject(ctx context.Context, organization tracke
 	if err != nil || selected.ID == "" || selected.Profile != "native" || selected.DeletedAt != nil {
 		return err
 	}
-	source, err := s.readHealthProjectSource(ctx, organization, selected.ID, "", now)
+	source, err := m.ReadProjectSource(ctx, organization, selected.ID, "", now)
 	if err != nil {
 		return err
 	}
-	project, p, rate := source.project, source.observation, source.rate
-	capacity, candidates, residence, selectedQuestions := source.capacity, source.candidates, source.residence, source.questions
-	capacityKnown, attemptsKnown := source.capacityKnown, source.attemptsKnown
-	runners := runtimeRunnersFromSnapshot(capacity, hubscope.NativeScope{Organization: organization, Project: project.Core.ID}, now)
+	project, p, rate := source.Project, source.Observation, source.Rate
+	capacity, candidates, residence, selectedQuestions := source.Capacity, source.Candidates, source.Residence, source.Questions
+	capacityKnown, attemptsKnown := source.CapacityKnown, source.AttemptsKnown
+	runners := m.deps.RuntimeRunners(capacity, hubscope.NativeScope{Organization: organization, Project: project.Core.ID}, now)
 
-	scope := healthEvaluationScope{projects: map[tracker.ProjectID]bool{project.Core.ID: true}, fingerprints: map[string]bool{}}
-	findings := []healthFinding{}
-	gaps := []healthBaselineUnavailable{}
-	add := func(finding healthFinding, active, complete bool) {
+	scope := EvaluationScope{Projects: map[tracker.ProjectID]bool{project.Core.ID: true}, Fingerprints: map[string]bool{}}
+	findings := []Finding{}
+	gaps := []BaselineUnavailable{}
+	add := func(finding Finding, active, complete bool) {
 		if active {
 			findings = append(findings, finding)
-			scope.fingerprints[finding.Fingerprint] = true
+			scope.Fingerprints[finding.Fingerprint] = true
 		} else if complete {
-			scope.fingerprints[finding.Fingerprint] = true
+			scope.Fingerprints[finding.Fingerprint] = true
 		} else {
-			gaps = append(gaps, healthBaselineUnavailable{Project: p.ID, Signal: finding.Signal})
+			gaps = append(gaps, BaselineUnavailable{Project: p.ID, Signal: finding.Signal})
 		}
 	}
-	flowKnown := capacityKnown && candidates.Next.WorkItemID == "" && source.landingsKnown
-	dead, active := deadManFinding(now, p)
+	flowKnown := capacityKnown && candidates.Next.WorkItemID == "" && source.LandingsKnown
+	dead, active := DeadManFinding(now, p)
 	if !flowKnown {
 		delete(dead.Evidence.Counts, "candidates")
 		delete(dead.Evidence.Counts, "free_slots")
 		delete(dead.Evidence.Counts, "landing_stalled")
 		dead.Evidence.Reason = "flow_coverage_unavailable"
-		scheduledOnly := healthProject{ID: p.ID, Scheduled: p.Scheduled}
-		dead, active = deadManFinding(now, scheduledOnly)
+		scheduledOnly := Project{ID: p.ID, Scheduled: p.Scheduled}
+		dead, active = DeadManFinding(now, scheduledOnly)
 		delete(dead.Evidence.Counts, "candidates")
 		delete(dead.Evidence.Counts, "free_slots")
 		delete(dead.Evidence.Counts, "landing_stalled")
 		dead.Evidence.Reason = "flow_coverage_unavailable"
 	}
 	add(dead, active, flowKnown)
-	hold, held := dependencyHoldFinding(now, p)
-	if !source.dependencyKnown {
+	hold, held := DependencyHoldFinding(now, p)
+	if !source.DependencyKnown {
 		delete(hold.Evidence.Counts, "dependency_gated")
 		delete(hold.Evidence.Counts, "held_blockers")
 		hold.Evidence.Reason = "dependency_coverage_unavailable"
 	}
-	add(hold, held && candidates.Next.WorkItemID == "" && capacityKnown && source.landingsKnown, source.dependencyKnown && flowKnown)
-	scheduler, schedulerActive := schedulerFinding(now, p)
+	add(hold, held && candidates.Next.WorkItemID == "" && capacityKnown && source.LandingsKnown, source.DependencyKnown && flowKnown)
+	scheduler, schedulerActive := SchedulerFinding(now, p)
 	add(scheduler, schedulerActive, !capacity.Truncated)
 	if !capacity.Truncated && len(p.RefusalReasons) == 0 {
 		fallback := ""
@@ -748,54 +792,54 @@ func (s *Service) maintainHealthProject(ctx context.Context, organization tracke
 			fallback = reason
 		}
 		if allSame {
-			source.refusalKnown = true
+			source.RefusalKnown = true
 			for range p.Candidates {
 				p.RefusalReasons = append(p.RefusalReasons, fallback)
 			}
 		}
 	}
-	refusal, refused := refusalFinding(p)
-	add(refusal, refused && candidates.Next.WorkItemID == "" && !capacity.Truncated, source.refusalKnown && !capacity.Truncated && candidates.Next.WorkItemID == "")
+	refusal, refused := RefusalFinding(p)
+	add(refusal, refused && candidates.Next.WorkItemID == "" && !capacity.Truncated, source.RefusalKnown && !capacity.Truncated && candidates.Next.WorkItemID == "")
 	if attemptsKnown {
-		rateFindings := evaluateHealthRates(now, []healthRateProject{rate})
+		rateFindings := EvaluateRates(now, []RateProject{rate})
 		for _, finding := range rateFindings {
 			if finding.Subject.Kind == "runner" {
 				continue
 			}
-			if !source.landingsKnown && (finding.Signal == "conflict_burn" || finding.Signal == "throughput_collapse" || finding.Signal == "activity_without_delivery") {
+			if !source.LandingsKnown && (finding.Signal == "conflict_burn" || finding.Signal == "throughput_collapse" || finding.Signal == "activity_without_delivery") {
 				continue
 			}
 			if rate.ResidencePartial && (finding.Signal == "cost_anomaly" || finding.Signal == "throughput_collapse" || finding.Signal == "stalled_active_item" || finding.Signal == "activity_without_delivery") {
 				continue
 			}
-			if source.diagnostics.UsagePartial && finding.Signal == "retry_storm" {
+			if source.Diagnostics.UsagePartial && finding.Signal == "retry_storm" {
 				delete(finding.Evidence.Values, "wasted_cost_usd")
 			}
 			findings = append(findings, finding)
-			scope.fingerprints[finding.Fingerprint] = true
+			scope.Fingerprints[finding.Fingerprint] = true
 		}
 		for _, issue := range residence.Issues {
 			for _, signal := range []string{"retry_storm", "recovery_loop", "unproductive_attempts"} {
-				scope.fingerprints[healthFingerprint(signal, "work_item", string(issue.WorkItemID))] = true
+				scope.Fingerprints[healthFingerprint(signal, "work_item", string(issue.WorkItemID))] = true
 			}
 			if !rate.ResidencePartial {
-				scope.fingerprints[healthFingerprint("stalled_active_item", "work_item", string(issue.WorkItemID))] = true
-				if rate.Costs[string(issue.WorkItemID)].Known && len(buildHealthRateBaseline(now, rate).Costs) >= healthBaselineSamples {
-					scope.fingerprints[healthFingerprint("cost_anomaly", "work_item", string(issue.WorkItemID))] = true
+				scope.Fingerprints[healthFingerprint("stalled_active_item", "work_item", string(issue.WorkItemID))] = true
+				if rate.Costs[string(issue.WorkItemID)].Known && len(BuildRateBaseline(now, rate).Costs) >= BaselineSamples {
+					scope.Fingerprints[healthFingerprint("cost_anomaly", "work_item", string(issue.WorkItemID))] = true
 				}
 			}
 		}
-		if !rate.ResidencePartial && source.landingsKnown {
+		if !rate.ResidencePartial && source.LandingsKnown {
 			for _, signal := range []string{"conflict_burn", "throughput_collapse", "activity_without_delivery"} {
-				scope.fingerprints[healthFingerprint(signal, "project", p.ID)] = true
+				scope.Fingerprints[healthFingerprint(signal, "project", p.ID)] = true
 			}
 		}
 	} else {
 		for _, signal := range []string{"retry_storm", "recovery_loop", "unproductive_attempts", "activity_without_delivery", "conflict_burn", "throughput_collapse", "stalled_active_item"} {
-			gaps = append(gaps, healthBaselineUnavailable{Project: p.ID, Signal: signal})
+			gaps = append(gaps, BaselineUnavailable{Project: p.ID, Signal: signal})
 		}
 	}
-	gaps = append(gaps, healthBaselineGaps(rate, buildHealthRateBaseline(now, rate))...)
+	gaps = append(gaps, BaselineGaps(rate, BuildRateBaseline(now, rate))...)
 	questionComplete := len(selectedQuestions) < corestore.MaxPageSize
 	questionActive := false
 	for _, row := range selectedQuestions {
@@ -803,8 +847,8 @@ func (s *Service) maintainHealthProject(ctx context.Context, organization tracke
 			continue
 		}
 		if healthQuestionActive(row, now) {
-			wait := healthWait{Project: p.ID, Since: row.CreatedAt, Attempt: row.AttemptID, Active: true}
-			finding, active := humanWaitFinding(now, wait)
+			wait := Wait{Project: p.ID, Since: row.CreatedAt, Attempt: row.AttemptID, Active: true}
+			finding, active := HumanWaitFinding(now, wait)
 			if active {
 				questionActive = true
 				add(finding, true, false)
@@ -812,12 +856,12 @@ func (s *Service) maintainHealthProject(ctx context.Context, organization tracke
 		}
 	}
 	if questionComplete && !questionActive {
-		scope.fingerprints[healthFingerprint("unanswered_human_wait", "project", p.ID)] = true
+		scope.Fingerprints[healthFingerprint("unanswered_human_wait", "project", p.ID)] = true
 	}
 	if !questionComplete {
-		gaps = append(gaps, healthBaselineUnavailable{Project: p.ID, Signal: "unanswered_human_wait"})
+		gaps = append(gaps, BaselineUnavailable{Project: p.ID, Signal: "unanswered_human_wait"})
 	}
-	byFingerprint := map[string]healthFinding{}
+	byFingerprint := map[string]Finding{}
 	for _, finding := range findings {
 		if old, ok := byFingerprint[finding.Fingerprint]; !ok || finding.Signal == "unanswered_human_wait" && finding.ConditionSince.Before(old.ConditionSince) {
 			byFingerprint[finding.Fingerprint] = finding
@@ -827,37 +871,37 @@ func (s *Service) maintainHealthProject(ctx context.Context, organization tracke
 	for _, finding := range byFingerprint {
 		findings = append(findings, finding)
 	}
-	slices.SortFunc(findings, func(a, b healthFinding) int { return strings.Compare(a.Fingerprint, b.Fingerprint) })
-	if err := s.publishHealthEvaluationScope(ctx, organization, now, findings, scope); err != nil {
+	slices.SortFunc(findings, func(a, b Finding) int { return strings.Compare(a.Fingerprint, b.Fingerprint) })
+	if err := m.PublishEvaluationScope(ctx, organization, now, findings, scope); err != nil {
 		return err
 	}
-	if !source.landingsKnown {
+	if !source.LandingsKnown {
 		for _, signal := range []string{"conflict_burn", "throughput_collapse", "activity_without_delivery"} {
-			gaps = append(gaps, healthBaselineUnavailable{Project: p.ID, Signal: signal})
+			gaps = append(gaps, BaselineUnavailable{Project: p.ID, Signal: signal})
 		}
 	}
 	if rate.ResidencePartial {
 		for _, signal := range []string{"stalled_active_item", "cost_anomaly", "capacity_starvation", "throughput_collapse", "activity_without_delivery"} {
-			gaps = append(gaps, healthBaselineUnavailable{Project: p.ID, Signal: signal})
+			gaps = append(gaps, BaselineUnavailable{Project: p.ID, Signal: signal})
 		}
 	}
 	if !attemptsKnown {
-		gaps = append(gaps, healthBaselineUnavailable{Project: p.ID, Signal: "runner_setup_failures"})
+		gaps = append(gaps, BaselineUnavailable{Project: p.ID, Signal: "runner_setup_failures"})
 	}
-	return s.publishHealthSourceBaselines(ctx, organization, project.Core.ID, now, gaps)
+	return m.publishHealthSourceBaselines(ctx, organization, project.Core.ID, gaps)
 }
 
 func healthQuestionActive(row healthstore.QuestionSource, now time.Time) bool {
 	return !row.ConversationDeleted && !row.ConversationArchived && row.ConversationStatus == "active" && slices.Contains([]string{"pending", "sending", "sent", "unknown"}, row.Status) && (row.ExpiresAt == nil || row.ExpiresAt.After(now))
 }
 
-func (s *Service) publishHealthSourceBaselines(ctx context.Context, organization tracker.OrganizationID, project tracker.ProjectID, now time.Time, gaps []healthBaselineUnavailable) error {
+func (m *Maintainer) publishHealthSourceBaselines(ctx context.Context, organization tracker.OrganizationID, project tracker.ProjectID, gaps []BaselineUnavailable) error {
 	wanted := map[[2]string]bool{}
 	for _, gap := range gaps {
 		wanted[[2]string{gap.Signal, gap.Lane}] = true
 	}
 	current := map[[2]string]bool{}
-	if err := s.config.TenantRepository.ReadTenant(ctx, organization, corestore.Background, func(reader tenantstore.Reader) error {
+	if err := m.deps.TenantRepository.ReadTenant(ctx, organization, corestore.Background, func(reader tenantstore.Reader) error {
 		owner, ok := reader.(healthstore.SourceReader)
 		if !ok {
 			return hubapi.NativeWorkItemStorageUnavailable()
@@ -874,7 +918,7 @@ func (s *Service) publishHealthSourceBaselines(ctx context.Context, organization
 		return err
 	}
 
-	return s.database.postgres.WriteHealth(ctx, organization, corestore.Background, func(writer postgres.HealthWriter) error {
+	return m.deps.Health.WriteHealth(ctx, organization, corestore.Background, func(writer postgres.HealthWriter) error {
 		for _, signal := range []string{"dead_man", "scheduler_loop_behind", "every_candidate_refused", "dependency_hold", "unanswered_human_wait", "runner_setup_failures", "retry_storm", "recovery_loop", "unproductive_attempts", "activity_without_delivery", "conflict_burn", "throughput_collapse", "stalled_active_item", "cost_anomaly", "capacity_starvation"} {
 			lanes := []string{""}
 			if signal == "stalled_active_item" {
@@ -903,9 +947,9 @@ func (s *Service) publishHealthSourceBaselines(ctx context.Context, organization
 	})
 }
 
-func (s *Service) maintainHealthWaitItems(ctx context.Context, organization tracker.OrganizationID, cursor *healthWaitItemCursor, limit int) error {
+func (m *Maintainer) maintainHealthWaitItems(ctx context.Context, organization tracker.OrganizationID, cursor *healthWaitItemCursor, limit int) error {
 	var items []healthstore.ItemSource
-	repository, ok := s.config.TenantRepository.(tenantstore.SnapshotRepository)
+	repository, ok := m.deps.TenantRepository.(tenantstore.SnapshotRepository)
 	if !ok {
 		return hubapi.NativeWorkItemStorageUnavailable()
 	}
@@ -988,7 +1032,7 @@ func (s *Service) maintainHealthWaitItems(ctx context.Context, organization trac
 	var failures []error
 	for _, item := range items {
 		cursor.id = item.ID
-		if err := s.maintainHealthWaitItem(ctx, organization, item.WorkItemReference); err != nil {
+		if err := m.MaintainWaitItem(ctx, organization, item.WorkItemReference); err != nil {
 			failures = append(failures, err)
 		}
 		if ctx.Err() != nil {
@@ -998,8 +1042,8 @@ func (s *Service) maintainHealthWaitItems(ctx context.Context, organization trac
 	return errors.Join(failures...)
 }
 
-func (s *Service) maintainHealthWaitItem(ctx context.Context, organization tracker.OrganizationID, reference corestore.WorkItemReference) error {
-	now := s.config.Clock().UTC()
+func (m *Maintainer) MaintainWaitItem(ctx context.Context, organization tracker.OrganizationID, reference corestore.WorkItemReference) error {
+	now := m.deps.Clock().UTC()
 	var item corestore.WorkItem
 	var version eventstore.CollaborationVersion
 	var project projectstore.Record
@@ -1010,7 +1054,7 @@ func (s *Service) maintainHealthWaitItem(ctx context.Context, organization track
 	var plan *hubrecords.NativeClaimPlan
 	complete := true
 	found := false
-	repository, ok := s.config.TenantRepository.(tenantstore.SnapshotRepository)
+	repository, ok := m.deps.TenantRepository.(tenantstore.SnapshotRepository)
 	if !ok {
 		return hubapi.NativeWorkItemStorageUnavailable()
 	}
@@ -1092,7 +1136,7 @@ func (s *Service) maintainHealthWaitItem(ctx context.Context, organization track
 				return err
 			}
 			scope := hubscope.NativeScope{Organization: organization, Project: reference.ProjectID}
-			value, err := s.readNativeClaimPlanRows(ctx, scope, tracker.NativeClaim{PolicyID: policyRecord.PolicyID, WorkItemID: item.NativeID}, now, reader, &page.Items[0], hubrecords.NativeClaimPlan{})
+			value, err := m.deps.ReadNativeClaimPlanRows(ctx, scope, tracker.NativeClaim{PolicyID: policyRecord.PolicyID, WorkItemID: item.NativeID}, now, reader, &page.Items[0], hubrecords.NativeClaimPlan{})
 			if err != nil {
 				return err
 			}
@@ -1103,17 +1147,17 @@ func (s *Service) maintainHealthWaitItem(ctx context.Context, organization track
 	if err != nil || !found {
 		return err
 	}
-	issue, err := s.hydrateWorkItemRecord(ctx, item, version)
+	issue, err := m.deps.HydrateWorkItemRecord(ctx, item, version)
 	if err != nil {
 		return err
 	}
-	waits := []healthWait{}
+	waits := []Wait{}
 	for _, question := range questions {
 		if healthQuestionActive(question, now) {
-			waits = append(waits, healthWait{Item: string(item.NativeID), Project: string(reference.ProjectID), Since: question.CreatedAt, Attempt: question.AttemptID, Active: true})
+			waits = append(waits, Wait{Item: string(item.NativeID), Project: string(reference.ProjectID), Since: question.CreatedAt, Attempt: question.AttemptID, Active: true})
 		}
 	}
-	content := eventstore.NewContent(s.runDetailStoreFor(ctx))
+	content := eventstore.NewContent(m.deps.DetailsFor(ctx))
 	var data tracker.NativeRunData
 	if run.ID != "" {
 		value, err := content.Event(ctx, run)
@@ -1145,39 +1189,26 @@ func (s *Service) maintainHealthWaitItem(ctx context.Context, organization track
 			}
 			detail := strings.ReplaceAll(strings.TrimSpace(value.Data.ReasonDetail), " ", "_")
 			if value.Actor.Kind == "runner" && (detail == "permission_wait" || detail == "human_action") && int64(value.Data.Revision) == item.Revision {
-				waits = append(waits, healthWait{Item: string(item.NativeID), Project: string(reference.ProjectID), Since: value.RecordedAt, Attempt: attempt.ID, Event: value.ID, Active: true})
+				waits = append(waits, Wait{Item: string(item.NativeID), Project: string(reference.ProjectID), Since: value.RecordedAt, Attempt: attempt.ID, Event: value.ID, Active: true})
 			} else if disposition := data.Disposition; disposition != nil && disposition.Status == "blocked" && (disposition.HumanAction || disposition.ReasonCode == "permission_wait") && attempt.Status == "succeeded" && value.Actor.Kind == "runner" && value.Data.Reason == "worker_progress" && int64(value.Data.Revision) == item.Revision && !value.RecordedAt.Before(attempt.UpdatedAt) {
-				waits = append(waits, healthWait{Item: string(item.NativeID), Project: string(reference.ProjectID), Since: attempt.UpdatedAt, Attempt: attempt.ID, Active: true})
+				waits = append(waits, Wait{Item: string(item.NativeID), Project: string(reference.ProjectID), Since: attempt.UpdatedAt, Attempt: attempt.ID, Active: true})
 			}
 		}
 	}
 	if plan != nil {
 		scope := hubscope.NativeScope{Organization: organization, Project: reference.ProjectID}
-		plans := []hubrecords.NativeClaimPlan{*plan}
-		if err := s.prepareNativeClaimLegacyAuditFacts(ctx, scope, plans); err != nil {
+		waiting, reason, err := m.deps.EvaluateIssueContractWait(ctx, scope, *plan, item, now)
+		if err != nil {
 			return err
 		}
-		if err := s.prepareNativeClaimApprovals(ctx, scope, plans); err != nil {
-			return err
-		}
-		value, err := s.hydrateNativeClaimPlan(ctx, scope, tracker.NativeClaim{PolicyID: plan.Policy.PolicyID, WorkItemID: item.NativeID}, now, plans[0], nil)
-		if err != nil && !errors.Is(err, ErrNoClaimableWork) {
-			return err
-		}
-		if err == nil {
-			evaluation, err := nativeRuntimeIssueContractEvaluation(value)
-			if err != nil {
-				return err
-			}
-			if !evaluation.Allowed && evaluation.ReasonCode == "issue_contract_unsatisfied" {
-				waits = append(waits, healthWait{Item: string(item.NativeID), Project: string(reference.ProjectID), Since: item.NativeUpdatedAt, Reason: evaluation.Reason, Active: true})
-			}
+		if waiting {
+			waits = append(waits, Wait{Item: string(item.NativeID), Project: string(reference.ProjectID), Since: item.NativeUpdatedAt, Reason: reason, Active: true})
 		}
 	}
-	findings := []healthFinding{}
-	var selected *healthFinding
+	findings := []Finding{}
+	var selected *Finding
 	for _, wait := range waits {
-		finding, active := humanWaitFinding(now, wait)
+		finding, active := HumanWaitFinding(now, wait)
 		if active && (selected == nil || finding.ConditionSince.Before(selected.ConditionSince)) {
 			selected = &finding
 		}
@@ -1186,7 +1217,7 @@ func (s *Service) maintainHealthWaitItem(ctx context.Context, organization track
 		findings = append(findings, *selected)
 	}
 	if !complete {
-		if err := s.database.postgres.WriteHealth(ctx, organization, corestore.Background, func(writer postgres.HealthWriter) error {
+		if err := m.deps.Health.WriteHealth(ctx, organization, corestore.Background, func(writer postgres.HealthWriter) error {
 			return writer.PutHealthBaseline(ctx, postgres.PutHealthBaselineInput{OrganizationID: organization, ProjectID: reference.ProjectID, Signal: "unanswered_human_wait"})
 		}); err != nil {
 			return err
@@ -1196,13 +1227,13 @@ func (s *Service) maintainHealthWaitItem(ctx context.Context, organization track
 		}
 	}
 	fingerprint := healthFingerprint("unanswered_human_wait", "work_item", string(reference.WorkItemID))
-	return s.publishHealthEvaluationScope(ctx, organization, now, findings, healthEvaluationScope{projects: map[tracker.ProjectID]bool{reference.ProjectID: true}, fingerprints: map[string]bool{fingerprint: true}})
+	return m.PublishEvaluationScope(ctx, organization, now, findings, EvaluationScope{Projects: map[tracker.ProjectID]bool{reference.ProjectID: true}, Fingerprints: map[string]bool{fingerprint: true}})
 }
 
-func (s *Service) maintainHealthQuestions(ctx context.Context, organization tracker.OrganizationID, afterConversation, afterQuestion *string, limit int) error {
-	now := s.config.Clock().UTC()
+func (m *Maintainer) MaintainQuestions(ctx context.Context, organization tracker.OrganizationID, afterConversation, afterQuestion *string, limit int) error {
+	now := m.deps.Clock().UTC()
 	var rows []healthstore.QuestionSource
-	err := s.config.TenantRepository.ReadTenant(ctx, organization, corestore.Background, func(reader tenantstore.Reader) error {
+	err := m.deps.TenantRepository.ReadTenant(ctx, organization, corestore.Background, func(reader tenantstore.Reader) error {
 		owner, ok := reader.(healthstore.SourceReader)
 		if !ok {
 			return hubapi.NativeWorkItemStorageUnavailable()
@@ -1218,7 +1249,7 @@ func (s *Service) maintainHealthQuestions(ctx context.Context, organization trac
 		*afterConversation, *afterQuestion = "", ""
 		return nil
 	}
-	byFingerprint := map[string]healthFinding{}
+	byFingerprint := map[string]Finding{}
 	projects := map[tracker.ProjectID]bool{}
 	for _, row := range rows {
 		*afterConversation, *afterQuestion = row.ConversationID, row.ID
@@ -1226,7 +1257,7 @@ func (s *Service) maintainHealthQuestions(ctx context.Context, organization trac
 			continue
 		}
 		var project corestore.Project
-		if err := s.config.TenantRepository.ReadTenant(ctx, organization, corestore.Background, func(reader tenantstore.Reader) error {
+		if err := m.deps.TenantRepository.ReadTenant(ctx, organization, corestore.Background, func(reader tenantstore.Reader) error {
 			var err error
 			project, err = reader.Project(ctx, row.ProjectID)
 			return err
@@ -1236,8 +1267,8 @@ func (s *Service) maintainHealthQuestions(ctx context.Context, organization trac
 		if project.Profile != "native" || project.DeletedAt != nil {
 			continue
 		}
-		wait := healthWait{Project: string(row.ProjectID), Item: string(row.WorkItemID), Attempt: row.AttemptID, Since: row.CreatedAt, Active: true}
-		finding, active := humanWaitFinding(now, wait)
+		wait := Wait{Project: string(row.ProjectID), Item: string(row.WorkItemID), Attempt: row.AttemptID, Since: row.CreatedAt, Active: true}
+		finding, active := HumanWaitFinding(now, wait)
 		if !active {
 			continue
 		}
@@ -1249,18 +1280,18 @@ func (s *Service) maintainHealthQuestions(ctx context.Context, organization trac
 	if len(byFingerprint) == 0 {
 		return nil
 	}
-	findings := make([]healthFinding, 0, len(byFingerprint))
+	findings := make([]Finding, 0, len(byFingerprint))
 	fingerprints := map[string]bool{}
 	for fingerprint, finding := range byFingerprint {
 		findings = append(findings, finding)
 		fingerprints[fingerprint] = true
 	}
-	slices.SortFunc(findings, func(a, b healthFinding) int { return strings.Compare(a.Fingerprint, b.Fingerprint) })
-	return s.publishHealthEvaluationScope(ctx, organization, now, findings, healthEvaluationScope{projects: projects, fingerprints: fingerprints})
+	slices.SortFunc(findings, func(a, b Finding) int { return strings.Compare(a.Fingerprint, b.Fingerprint) })
+	return m.PublishEvaluationScope(ctx, organization, now, findings, EvaluationScope{Projects: projects, Fingerprints: fingerprints})
 }
 
-func readHealthDependencySource(ctx context.Context, reader tenantstore.Reader, project projectstore.Record) (healthProject, bool, error) {
-	out := healthProject{ID: string(project.Core.ID)}
+func readHealthDependencySource(ctx context.Context, reader tenantstore.Reader, project projectstore.Record) (Project, bool, error) {
+	out := Project{ID: string(project.Core.ID)}
 	if !project.Core.RequireDependencies {
 		return out, true, nil
 	}
@@ -1341,13 +1372,13 @@ func readHealthDependencySource(ctx context.Context, reader tenantstore.Reader, 
 	return out, complete, nil
 }
 
-func (s *Service) maintainRetiredHealthSubjects(ctx context.Context, organization tracker.OrganizationID, after *string, projectWait *healthProjectWaitCursor, limit int) error {
+func (m *Maintainer) MaintainRetiredSubjects(ctx context.Context, organization tracker.OrganizationID, after *string, projectWait *ProjectWaitCursor, limit int) error {
 	if projectWait.finding.ID != "" {
-		return s.maintainHealthProjectWait(ctx, organization, projectWait, limit)
+		return m.maintainHealthProjectWait(ctx, organization, projectWait, limit)
 	}
-	now := s.config.Clock().UTC()
+	now := m.deps.Clock().UTC()
 	var rows []postgres.HealthRecord
-	err := s.database.postgres.ReadHealth(ctx, organization, corestore.Background, func(reader postgres.HealthReader) error {
+	err := m.deps.Health.ReadHealth(ctx, organization, corestore.Background, func(reader postgres.HealthReader) error {
 		var err error
 		rows, err = reader.HealthEvaluationRecords(ctx, postgres.HealthEvaluationRecordsInput{OrganizationID: organization, ID: *after, Limit: int32(limit)})
 		return err
@@ -1366,21 +1397,21 @@ func (s *Service) maintainRetiredHealthSubjects(ctx context.Context, organizatio
 			continue
 		}
 		if row.SubjectKind == "project" && row.Signal == "unanswered_human_wait" {
-			*projectWait = healthProjectWaitCursor{finding: row}
-			if err := s.maintainHealthProjectWait(ctx, organization, projectWait, limit); err != nil {
+			*projectWait = ProjectWaitCursor{finding: row}
+			if err := m.maintainHealthProjectWait(ctx, organization, projectWait, limit); err != nil {
 				failures = append(failures, err)
 			}
 			break
 		}
 		if row.SubjectKind == "work_item" && row.Signal == "unanswered_human_wait" {
 			var item corestore.WorkItem
-			err := s.config.TenantRepository.ReadTenant(ctx, organization, corestore.Background, func(reader tenantstore.Reader) error {
+			err := m.deps.TenantRepository.ReadTenant(ctx, organization, corestore.Background, func(reader tenantstore.Reader) error {
 				var err error
 				item, err = reader.WorkItemByNativeID(ctx, tracker.NativeWorkItemID(row.SubjectID))
 				return err
 			})
 			if err == nil {
-				if err := s.maintainHealthWaitItem(ctx, organization, corestore.WorkItemReference{ProjectID: item.ProjectID, WorkItemID: item.NativeID}); err != nil {
+				if err := m.MaintainWaitItem(ctx, organization, corestore.WorkItemReference{ProjectID: item.ProjectID, WorkItemID: item.NativeID}); err != nil {
 					failures = append(failures, err)
 				}
 				continue
@@ -1390,18 +1421,18 @@ func (s *Service) maintainRetiredHealthSubjects(ctx context.Context, organizatio
 				continue
 			}
 		}
-		scope := healthEvaluationScope{projects: map[tracker.ProjectID]bool{tracker.ProjectID(row.SubjectID): true}, runners: map[string]bool{row.SubjectID: true}, fingerprints: map[string]bool{row.Fingerprint: true}, retiredSubjects: map[healthSubject]bool{{Kind: row.SubjectKind, ID: row.SubjectID}: true}, observedAt: now}
+		scope := EvaluationScope{Projects: map[tracker.ProjectID]bool{tracker.ProjectID(row.SubjectID): true}, Runners: map[string]bool{row.SubjectID: true}, Fingerprints: map[string]bool{row.Fingerprint: true}, RetiredSubjects: map[Subject]bool{{Kind: row.SubjectKind, ID: row.SubjectID}: true}, ObservedAt: now}
 		covered := false
-		if err := s.database.postgres.ReadHealth(ctx, organization, corestore.Background, func(reader postgres.HealthReader) error {
+		if err := m.deps.Health.ReadHealth(ctx, organization, corestore.Background, func(reader postgres.HealthReader) error {
 			var err error
-			covered, err = scope.coversRecord(ctx, reader, organization, row)
+			covered, err = scope.CoversRecord(ctx, reader, organization, row)
 			return err
 		}); err != nil {
 			failures = append(failures, err)
 			continue
 		}
 		if covered {
-			if err := s.resolveHealthRecord(ctx, organization, now, row, scope); err != nil {
+			if err := resolveHealthRecord(ctx, m.deps.EvaluationDeps, organization, now, row, scope); err != nil {
 				failures = append(failures, err)
 			}
 		}
@@ -1409,10 +1440,10 @@ func (s *Service) maintainRetiredHealthSubjects(ctx context.Context, organizatio
 	return errors.Join(failures...)
 }
 
-func (s *Service) maintainHealthProjectWait(ctx context.Context, organization tracker.OrganizationID, cursor *healthProjectWaitCursor, limit int) error {
-	now := s.config.Clock().UTC()
+func (m *Maintainer) maintainHealthProjectWait(ctx context.Context, organization tracker.OrganizationID, cursor *ProjectWaitCursor, limit int) error {
+	now := m.deps.Clock().UTC()
 	var questions []healthstore.QuestionSource
-	err := s.config.TenantRepository.ReadTenant(ctx, organization, corestore.Background, func(reader tenantstore.Reader) error {
+	err := m.deps.TenantRepository.ReadTenant(ctx, organization, corestore.Background, func(reader tenantstore.Reader) error {
 		owner, ok := reader.(healthstore.SourceReader)
 		if !ok {
 			return hubapi.NativeWorkItemStorageUnavailable()
@@ -1429,8 +1460,8 @@ func (s *Service) maintainHealthProjectWait(ctx context.Context, organization tr
 		if question.ProjectID != tracker.ProjectID(cursor.finding.SubjectID) || question.WorkItemID != "" || !healthQuestionActive(question, now) {
 			continue
 		}
-		if _, active := humanWaitFinding(now, healthWait{Project: cursor.finding.SubjectID, Since: question.CreatedAt, Active: true}); active {
-			*cursor = healthProjectWaitCursor{}
+		if _, active := HumanWaitFinding(now, Wait{Project: cursor.finding.SubjectID, Since: question.CreatedAt, Active: true}); active {
+			*cursor = ProjectWaitCursor{}
 			return nil
 		}
 	}
@@ -1438,13 +1469,13 @@ func (s *Service) maintainHealthProjectWait(ctx context.Context, organization tr
 		return nil
 	}
 	row := cursor.finding
-	scope := healthEvaluationScope{projects: map[tracker.ProjectID]bool{tracker.ProjectID(row.SubjectID): true}, fingerprints: map[string]bool{row.Fingerprint: true}}
-	err = s.resolveHealthRecord(ctx, organization, now, row, scope)
+	scope := EvaluationScope{Projects: map[tracker.ProjectID]bool{tracker.ProjectID(row.SubjectID): true}, Fingerprints: map[string]bool{row.Fingerprint: true}}
+	err = resolveHealthRecord(ctx, m.deps.EvaluationDeps, organization, now, row, scope)
 	if errors.Is(err, corestore.ErrRevisionConflict) {
 		err = nil
 	}
 	if err == nil {
-		*cursor = healthProjectWaitCursor{}
+		*cursor = ProjectWaitCursor{}
 	}
 	return err
 }

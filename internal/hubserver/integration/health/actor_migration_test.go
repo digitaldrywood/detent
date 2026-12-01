@@ -1,8 +1,7 @@
-package hubserver
+package health_test
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,12 +17,24 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/digitaldrywood/detent/internal/hubserver/coreimport"
+	"github.com/digitaldrywood/detent/internal/hubserver/coreimport/coreimporttest"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubtest"
+	"github.com/digitaldrywood/detent/internal/hubserver/integration/hubfixture"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/neutralimport"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
+
+func parseTestTime(t *testing.T, raw string) time.Time {
+	t.Helper()
+	value, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return value
+}
 
 func TestHealthDetectorActorMigration(t *testing.T) {
 	t.Parallel()
@@ -40,15 +51,9 @@ func TestHealthDetectorActorMigration(t *testing.T) {
 		{"health editor only", "human", "example-author", "Todo", "human", "system", "health_detector", "integration"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			objects := &memoryRunDetails{}
-			first := newDefaultNativeFixture(t, Config{RunDetails: objects})
-			service := first.service
-			repository := service.database.postgres
-			adminValue, found := projectRecordDatabases.Load(repository)
-			if !found {
-				t.Fatal("PostgreSQL fixture admin unavailable")
-			}
-			admin := adminValue.(*sql.DB)
+			objects := newCountingDetails()
+			first := hubfixture.NewDefaultNative(t, hubfixture.Config{RunDetails: objects})
+			h := first.Hub
 			actor := tracker.Actor{Kind: test.kind, PrincipalID: test.principal, DisplayName: "Example actor", Agent: "example-agent", ViaKey: "example-source-key"}
 			editor := tracker.Actor{Kind: test.editorKind, PrincipalID: test.editorPrincipal, DisplayName: "Example editor", Agent: "example-editor-agent", ViaKey: "example-editor-key"}
 			wantActor, wantEditor := actor, editor
@@ -61,12 +66,12 @@ func TestHealthDetectorActorMigration(t *testing.T) {
 				}
 				return raw
 			}
-			for _, organization := range []tracker.OrganizationID{first.project.OrganizationID, first.project.OrganizationID + "_second"} {
+			for _, organization := range []tracker.OrganizationID{first.Project.OrganizationID, hubfixture.Secondary} {
 				f := first
-				if organization != first.project.OrganizationID {
-					f = newNativeFixture(t, service, organization, "Example second project")
+				if organization != first.Project.OrganizationID {
+					f = hubfixture.NewNative(t, h, organization, "Example second project")
 				}
-				fixture := coreWorkItemNeutralFixture(t, organization, f.project.ID, false)
+				fixture := coreimporttest.WorkItems(t, os.DirFS("../../../.."), organization, f.Project.ID, false, coreimporttest.WorkItemBody())
 				fixture.Records["native_comments"], fixture.Records["collaboration_versions"], fixture.Records["collaboration_events"] = nil, nil, nil
 				fixture.Set("workflow_states", map[string]string{"id": "1"}, map[string]any{"detent_state": test.state})
 				fixture.Set("queue_entries", nil, map[string]any{"state": test.state})
@@ -76,12 +81,12 @@ func TestHealthDetectorActorMigration(t *testing.T) {
 				for index, suffix := range []string{"", "_second"} {
 					item := tracker.NativeWorkItemID("wi_core_import" + suffix)
 					created, updated := parseTestTime(t, "2026-10-01T00:00:00Z"), parseTestTime(t, "2026-10-02T00:00:00Z")
-					issue := tracker.NativeIssue{NativeReference: tracker.NativeReference{OrganizationID: organization, ProjectID: f.project.ID, WorkItemID: item, Number: 1 + index*2, Revision: 1, Profile: "native"}, Title: "Retained evidence", Body: coreImportBody(), State: test.state, Labels: []string{"needs-review"}, Assignees: []string{"example-assignee"}, Actor: actor, CreatedAt: created, UpdatedAt: updated, LastActivityAt: updated}
+					issue := tracker.NativeIssue{NativeReference: tracker.NativeReference{OrganizationID: organization, ProjectID: f.Project.ID, WorkItemID: item, Number: 1 + index*2, Revision: 1, Profile: "native"}, Title: "Retained evidence", Body: coreimporttest.WorkItemBody(), State: test.state, Labels: []string{"needs-review"}, Assignees: []string{"example-assignee"}, Actor: actor, CreatedAt: created, UpdatedAt: updated, LastActivityAt: updated}
 					fixture.Set("issues", map[string]string{"native_id": string(item)}, map[string]any{"title": issue.Title, "revision": 1, "event_sequence": 3, "actor_json": string(marshal(actor))})
-					comment := tracker.NativeComment{ID: "comment_core_import" + suffix, OrganizationID: organization, ProjectID: f.project.ID, WorkItemID: item, Revision: 1, Sequence: 1, Body: "Retained occurrence", Actor: actor, CreatedAt: created, UpdatedAt: created}
+					comment := tracker.NativeComment{ID: "comment_core_import" + suffix, OrganizationID: organization, ProjectID: f.Project.ID, WorkItemID: item, Revision: 1, Sequence: 1, Body: "Retained occurrence", Actor: actor, CreatedAt: created, UpdatedAt: created}
 					edited := comment
 					edited.Revision, edited.EditedBy, edited.UpdatedAt = 2, &editor, updated
-					fixture.Add("native_comments", map[string]any{"id": edited.ID, "revision": 2, "sequence": 1, "body": edited.Body, "actor_json": string(marshal(actor)), "edited_by_json": string(marshal(editor)), "provenance_json": nil, "source_key": nil, "deleted": 0, "created_at": created.Format(time.RFC3339Nano), "updated_at": updated.Format(time.RFC3339Nano), "organization_id": organization, "project_id": f.project.ID, "work_item_id": item})
+					fixture.Add("native_comments", map[string]any{"id": edited.ID, "revision": 2, "sequence": 1, "body": edited.Body, "actor_json": string(marshal(actor)), "edited_by_json": string(marshal(editor)), "provenance_json": nil, "source_key": nil, "deleted": 0, "created_at": created.Format(time.RFC3339Nano), "updated_at": updated.Format(time.RFC3339Nano), "organization_id": organization, "project_id": f.Project.ID, "work_item_id": item})
 					var previous []byte
 					for _, version := range []struct {
 						id       string
@@ -102,7 +107,7 @@ func TestHealthDetectorActorMigration(t *testing.T) {
 								t.Fatal(err)
 							}
 						}
-						fixture.Add("collaboration_versions", map[string]any{"organization_id": organization, "project_id": f.project.ID, "work_item_id": item, "record_id": version.id, "revision": version.revision, "encoding": encoding, "record_json": string(encoded)})
+						fixture.Add("collaboration_versions", map[string]any{"organization_id": organization, "project_id": f.Project.ID, "work_item_id": item, "record_id": version.id, "revision": version.revision, "encoding": encoding, "record_json": string(encoded)})
 						if version.id == comment.ID {
 							previous = raw
 						}
@@ -135,8 +140,8 @@ func TestHealthDetectorActorMigration(t *testing.T) {
 							t.Fatal(err)
 						}
 						sourceActor["retained_event_extension"] = map[string]any{"value": "historical event evidence", "actor": map[string]any{"kind": "system", "principal_id": "health_detector"}}
-						fixture.Add("collaboration_events", map[string]any{"id": id, "sequence": i + 1, "type": eventType, "schema_version": 1, "actor_json": string(marshal(sourceActor)), "data_json": string(marshal(data)), "event_revision": int(data.Revision), "recorded_at": at.Format(time.RFC3339Nano), "organization_id": organization, "project_id": f.project.ID, "work_item_id": item})
-						expectedEvent := tracker.CollaborationEvent{ID: id, OrganizationID: organization, ProjectID: f.project.ID, AggregateType: "work_item", AggregateID: item, AggregateSequence: int64(i + 1), Type: eventType, SchemaVersion: 1, RecordedAt: at, Actor: wantEventActor, Data: data}
+						fixture.Add("collaboration_events", map[string]any{"id": id, "sequence": i + 1, "type": eventType, "schema_version": 1, "actor_json": string(marshal(sourceActor)), "data_json": string(marshal(data)), "event_revision": int(data.Revision), "recorded_at": at.Format(time.RFC3339Nano), "organization_id": organization, "project_id": f.Project.ID, "work_item_id": item})
+						expectedEvent := tracker.CollaborationEvent{ID: id, OrganizationID: organization, ProjectID: f.Project.ID, AggregateType: "work_item", AggregateID: item, AggregateSequence: int64(i + 1), Type: eventType, SchemaVersion: 1, RecordedAt: at, Actor: wantEventActor, Data: data}
 						expectedHistory[item] = append(expectedHistory[item], expectedEvent)
 						var expectedPayload map[string]any
 						if err := json.Unmarshal(marshal(expectedEvent), &expectedPayload); err != nil {
@@ -151,7 +156,7 @@ func TestHealthDetectorActorMigration(t *testing.T) {
 						expectedEventPayloads[id] = expectedPayload
 					}
 				}
-				source := coreimport.CoreWorkItemImportSource{BundlePath: fixture.Write(), OrganizationID: organization, ProjectID: f.project.ID, Objects: objects}
+				source := coreimport.CoreWorkItemImportSource{BundlePath: fixture.Write(), OrganizationID: organization, ProjectID: f.Project.ID, Objects: objects}
 				sourceBytes := func() map[string][]byte {
 					t.Helper()
 					entries, err := os.ReadDir(source.BundlePath)
@@ -176,25 +181,20 @@ func TestHealthDetectorActorMigration(t *testing.T) {
 				for _, step := range []string{"repair", "restart"} {
 					t.Run(string(organization)+"/"+step, func(t *testing.T) {
 						if step == "restart" {
-							previous := service
-							if err := previous.Close(); err != nil {
-								t.Fatal(err)
-							}
-							service = reopenNativeAttemptService(parent, previous)
-							repository = service.database.postgres
-							first.service, f.service = service, service
+							h = h.Reopen(parent)
+							first.Hub, f.Hub = h, h
 						}
-						count, err := coreimport.ImportCoreWorkItems(t.Context(), repository, source)
+						count, err := coreimport.ImportCoreWorkItems(t.Context(), h.Repository, source)
 						if err != nil || count != 2 {
 							t.Fatalf("import count=%d error=%v", count, err)
 						}
 						if after := sourceBytes(); !reflect.DeepEqual(before, after) {
 							t.Fatal("source bundle changed")
 						}
-						if err := repository.ReadRecords(t.Context(), organization, corestore.Serving, func(r eventstore.Reader) error {
+						if err := h.Repository.ReadRecords(t.Context(), organization, corestore.Serving, func(r eventstore.Reader) error {
 							for _, suffix := range []string{"", "_second"} {
 								item := tracker.NativeWorkItemID("wi_core_import" + suffix)
-								events, err := r.Events(t.Context(), f.project.ID, item, 0, 10)
+								events, err := r.Events(t.Context(), f.Project.ID, item, 0, 10)
 								if err != nil {
 									return err
 								}
@@ -241,7 +241,6 @@ func TestHealthDetectorActorMigration(t *testing.T) {
 										t.Fatalf("saved revision changed beyond actor kind: got=%+v want=%+v", got, want)
 									}
 								}
-
 							}
 							return nil
 						}); err != nil {
@@ -250,28 +249,18 @@ func TestHealthDetectorActorMigration(t *testing.T) {
 						for _, suffix := range []string{"", "_second"} {
 							item := tracker.NativeWorkItemID("wi_core_import" + suffix)
 							var comments tracker.Page[tracker.NativeComment]
-							response := performHubAPIRequest(t, service, http.MethodGet, f.base+"/work-items/"+string(item)+"/comments", f.token, nil)
-							requireNativeStatus(t, response, http.StatusOK)
-							decodeHubResponse(t, response, &comments)
+							response := f.Request(t, http.MethodGet, f.Base+"/work-items/"+string(item)+"/comments", nil)
+							hubfixture.RequireStatus(t, response, http.StatusOK)
+							hubfixture.Decode(t, response, &comments)
 							if len(comments.Items) != 1 || comments.Items[0].Actor != wantActor || comments.Items[0].EditedBy == nil || *comments.Items[0].EditedBy != wantEditor || comments.Items[0].Revision != 2 || comments.Items[0].Body != "Retained occurrence" {
 								t.Fatalf("comment actor/editor intent lost: %+v", comments)
 							}
 						}
-						var refreshed []tracker.NativeWorkItemID
-						for cursor := tracker.NativeWorkItemID(""); ; {
-							next, processed, err := service.maintainBoardRecord(t.Context(), organization, cursor, refreshed...)
-							if err != nil {
-								t.Fatal(err)
-							}
-							if !processed {
-								break
-							}
-							cursor, refreshed = next, append(refreshed, next)
-						}
+						h.RefreshBoard(t, organization)
 						var page tracker.NativeIssuePage
-						response := performHubAPIRequest(t, service, http.MethodGet, f.base+"/work-items?archived=all", f.token, nil)
-						requireNativeStatus(t, response, http.StatusOK)
-						decodeHubResponse(t, response, &page)
+						response := f.Request(t, http.MethodGet, f.Base+"/work-items?archived=all", nil)
+						hubfixture.RequireStatus(t, response, http.StatusOK)
+						hubfixture.Decode(t, response, &page)
 						for _, item := range []tracker.NativeWorkItemID{"wi_core_import", "wi_core_import_second"} {
 							if !slices.ContainsFunc(page.Items, func(value tracker.NativeIssue) bool {
 								return value.WorkItemID == item && value.Actor == wantActor && value.State == test.state
@@ -281,7 +270,7 @@ func TestHealthDetectorActorMigration(t *testing.T) {
 						}
 					})
 				}
-				config := postgresStartupTemplate.NativeConfig(t, admin, service.config.Postgres.Connection.User, service.config.Postgres.Connection.Password)
+				config := hubtest.NativeConfig(t, h.Admin, h.Config.Postgres.Connection.User, h.Config.Postgres.Connection.Password)
 				connection, err := pgx.ConnectConfig(t.Context(), config.ConnConfig)
 				if err != nil {
 					t.Fatal(err)
@@ -309,7 +298,7 @@ func TestHealthDetectorActorMigration(t *testing.T) {
 						if _, err := tx.Exec(t.Context(), "SELECT set_config('detent.organization_id', $1, true)", string(organization)); err != nil {
 							t.Fatal(err)
 						}
-						_, writeErr := tx.Exec(t.Context(), statement, organization, f.project.ID)
+						_, writeErr := tx.Exec(t.Context(), statement, organization, f.Project.ID)
 						var failure *pgconn.PgError
 						if !errors.As(writeErr, &failure) || failure.Code != "23514" {
 							t.Fatalf("history immutability lost: %s: %v", statement, writeErr)

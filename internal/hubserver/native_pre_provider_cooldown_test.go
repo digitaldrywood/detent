@@ -95,12 +95,12 @@ func TestClaimCandidatesRetryInstancePreProviderFailures(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !source.attemptsKnown {
+			if !source.AttemptsKnown {
 				t.Fatal("health source did not retain complete typed attempt facts")
 			}
 			wantSetup := test.preProvider && attribution == "instance"
 			found := false
-			for _, a := range source.rate.Attempts {
+			for _, a := range source.Rate.Attempts {
 				if a.ID == f.attempt {
 					found = true
 					if a.Runner != r.binding.RunnerID || a.InstanceSetupFailure != wantSetup {

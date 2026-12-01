@@ -497,3 +497,15 @@ func (p *pageObjectProbe) ReadDetail(ctx context.Context, org string, ref attach
 func (r commentPageReverseReader) WorkItemPageReady(ctx context.Context, project tracker.ProjectID, item tracker.NativeWorkItemID, kind string) (bool, error) {
 	return r.Reader.(viewstore.WorkItemPageReadinessReader).WorkItemPageReady(ctx, project, item, kind)
 }
+
+type maintenanceTenantRegistry []hubmaintenance.Tenant
+
+func (r maintenanceTenantRegistry) Page(_ context.Context, after string, limit int) ([]hubmaintenance.Tenant, error) {
+	var page []hubmaintenance.Tenant
+	for _, tenant := range r {
+		if tenant.Organization > after && len(page) < limit {
+			page = append(page, tenant)
+		}
+	}
+	return page, nil
+}

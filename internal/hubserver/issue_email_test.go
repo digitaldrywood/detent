@@ -400,3 +400,9 @@ func TestIssueEmailReachesRecipientBehindFailingSubscriptions(t *testing.T) {
 		t.Fatalf("second run error=%v delivered=%v, want the later recipient %s once", err, delivered, later)
 	}
 }
+
+type healthEmailSenderFunc func(context.Context, auth.EmailMessage) error
+
+func (f healthEmailSenderFunc) SendEmail(ctx context.Context, message auth.EmailMessage) error {
+	return f(ctx, message)
+}
