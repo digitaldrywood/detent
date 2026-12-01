@@ -277,7 +277,7 @@ func (s *RunnerSessions) StartSession(ctx context.Context, start store.SessionSt
 		err = errors.Join(runner.ErrWorkerSessionStartUncertain, err)
 		authority, _ := ctx.Value(nativeMutationAuthorityKey{}).(nativeMutationAuthority)
 		if ctx.Err() != nil || authority.retry != nil {
-			return 0, err
+			return 0, errors.Join(err, context.Cause(ctx))
 		}
 		var reconcileErr error
 		value, reconcileErr = s.mutate(ctx, request)

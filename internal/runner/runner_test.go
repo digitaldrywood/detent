@@ -2637,8 +2637,8 @@ func TestRunnerRunAdmissionPreservesScratchUntilDescendantsExit(t *testing.T) {
 				},
 			})
 			wantRetained := tt.processErr != nil || tt.workspaceErr != nil
-			if err != nil {
-				t.Fatal(err)
+			if wantRetained && !errors.Is(err, ErrWorkerProcessReap) || !wantRetained && err != nil {
+				t.Fatalf("admission retained=%t, error=%v", wantRetained, err)
 			}
 			_, statErr := os.Stat(fixture)
 			if wantRetained {
