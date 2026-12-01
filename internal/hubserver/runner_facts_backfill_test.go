@@ -243,8 +243,12 @@ func TestConfigurationReceiptsExcludeExpiredHistory(t *testing.T) {
 					t.Fatal(err)
 				}
 				counted.lookups = nil
-				if _, err := readService.readProjectConfigurationPlan(t.Context(), scope, operatortool.LocalProjectArguments{ProjectID: string(f.project.ID), RunnerID: runner.binding.RunnerID}); !errors.Is(err, receiptstore.ErrExpired) || len(counted.lookups) != 1 {
-					t.Fatalf("expired current completion fell back to history: error=%v reads=%v", err, counted.lookups)
+				plan, err := readService.readProjectConfigurationPlan(t.Context(), scope, operatortool.LocalProjectArguments{ProjectID: string(f.project.ID), RunnerID: runner.binding.RunnerID})
+				if err != nil || plan.View.LastOperation != nil || len(counted.lookups) != 1 {
+					t.Fatalf("expired current completion failed or fell back to history: error=%v last=%#v reads=%v", err, plan.View.LastOperation, counted.lookups)
+				}
+				if _, _, err := readService.configurationReceipt(t.Context(), scope, plan.Command.ActorID, "configuration result "+plan.Command.Operation, plan.Command.RequestID, plan.Command.RequestHash); !errors.Is(err, receiptstore.ErrExpired) {
+					t.Fatalf("explicit expired receipt replay error = %v, want ErrExpired", err)
 				}
 			}
 		})

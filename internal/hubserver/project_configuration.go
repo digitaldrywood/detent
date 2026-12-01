@@ -440,6 +440,9 @@ func (s *Service) readProjectConfigurationPlan(ctx context.Context, scope hubsco
 		plan.View.Constraint = ""
 		raw, found, err := s.configurationReceipt(ctx, scope, plan.Command.ActorID, "configuration result "+plan.Command.Operation, plan.Command.RequestID, plan.Command.RequestHash)
 		if err != nil {
+			if errors.Is(err, receiptstore.ErrExpired) {
+				return plan, nil
+			}
 			return plan, err
 		}
 		if found {
