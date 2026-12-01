@@ -107,6 +107,18 @@ func TestAssessRoundNeverBlocksOnMachineOrReviewFailure(t *testing.T) {
 			wantPhasesLine: "Available phases: implement\nNew human question allowed: false\n",
 		},
 		{
+			name:  "native change version error surfaces refusal findings and continues in implement",
+			phase: "project_gate",
+			result: RunResult{
+				FinalMessage: blockedMessage,
+				NativeChange: &NativeChange{HeadSHA: head, VersionError: "checkpoint could not be safely published: possible credential in selected content"},
+			},
+			llmResponse:    `{"action":"continue","next_phase":"implement","reason":"Remove credential fixture."}`,
+			wantAction:     progresscheck.RoundContinue,
+			wantNextPhase:  "implement",
+			wantPhasesLine: "checkpoint could not be safely published: possible credential in selected content",
+		},
+		{
 			name:           "genuine blocked human action in implement stays human_action",
 			phase:          "implement",
 			result:         RunResult{FinalMessage: blockedMessage},

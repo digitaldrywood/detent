@@ -36,11 +36,15 @@ func (r *Runner) decideRound(ctx context.Context, req RunRequest, backend worksp
 	if !ok {
 		return progresscheck.RoundAssessment{}, errors.New("round verdict owner is unavailable")
 	}
+	authority, ok := req.Execution.(PhaseReceiptExecution)
+	if !ok {
+		return progresscheck.RoundAssessment{}, errors.New("phase receipt authority is unavailable")
+	}
 	if retry == nil && runworkspace.NormalizeRunMode(req.Mode) == RunModeImplement {
 		workflow, _, _, _ := r.runtimeSnapshot()
 		retry = r.roundRetry(ctx, req, phase, nil, &progresscheck.RoundDeadlines{}, roundRetryDelay(workflow.Config.Agent.MaxRetryBackoffMS))
 	}
-	return progresscheck.RunRound(ctx, retry, req.Execution.(PhaseReceiptExecution).VerifyPhaseAuthority, execution.RecordRoundVerdict, func(ctx context.Context) (progresscheck.RoundAssessment, progresscheck.RoundInput, error) {
+	return progresscheck.RunRound(ctx, retry, authority.VerifyPhaseAuthority, execution.RecordRoundVerdict, func(ctx context.Context) (progresscheck.RoundAssessment, progresscheck.RoundInput, error) {
 		return r.assessRound(ctx, execution, req, backend, info, issue, phase, feedback, result, runErr, canReimplement)
 	})
 }
@@ -72,7 +76,11 @@ func (r *Runner) waitForSourceCorrection(ctx context.Context, req RunRequest, de
 	if err := deadlines.WaitForSource(ctx, assessment.SourceTree, retryDelay); err != nil {
 		return err
 	}
-	return req.Execution.(PhaseReceiptExecution).VerifyPhaseAuthority(ctx)
+	authority, ok := req.Execution.(PhaseReceiptExecution)
+	if !ok {
+		return errors.New("phase receipt authority is unavailable")
+	}
+	return authority.VerifyPhaseAuthority(ctx)
 }
 
 func (r *Runner) assessRound(ctx context.Context, execution RoundVerdictExecution, req RunRequest, backend workspace.Backend, info workspace.Info, issue workspace.Issue, phase, feedback string, result RunResult, runErr error, canReimplement bool) (progresscheck.RoundAssessment, progresscheck.RoundInput, error) {
@@ -110,6 +118,9 @@ func (r *Runner) assessRound(ctx context.Context, execution RoundVerdictExecutio
 	hasChangeFailure := false
 	if change := result.NativeChange; change != nil {
 		hasChangeFailure = change.Error != "" || change.VersionError != "" || change.ImplementationReviewError != ""
+		if change.VersionError != "" && findings == "" {
+			findings = change.VersionError
+		}
 		if change.SecurityAudit != nil {
 			phase = "security_audit"
 			findings = change.SecurityAudit.Run.Summary
