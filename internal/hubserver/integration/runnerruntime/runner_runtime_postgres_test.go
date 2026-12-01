@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -532,6 +533,56 @@ func TestPostgresRunnerProcessRegistrationRequiresSessionAuthority(t *testing.T)
 	}
 	if err := trusted.MarkSessionWorkerProcessReaped(ctx, trustedID, store.WorkerProcessReap{ReapedAt: time.Now().UTC(), Outcome: "exited", Reason: "test"}); err != nil {
 		t.Fatalf("trusted reap refused: %v", err)
+	}
+}
+
+func TestPostgresRunnerRestoresMissingWorkerRegistrationAfterReap(t *testing.T) {
+	f := hubfixture.NewLeasedRunners(t)
+	var rejectRegistration atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/runner-sessions") && rejectRegistration.Swap(false) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		f.Hub.Handler().ServeHTTP(w, r)
+	}))
+	t.Cleanup(server.Close)
+	client, err := api.New(api.Config{URL: server.URL, TokenSource: func() string { return f.Tokens[0] }, HTTPClient: &http.Client{Transport: &http.Transport{}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	native, err := client.Native(f.Organization, "prj_runner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := api.WithMutationAuthority(t.Context(), native.Scope(), f.Leases[0], nil)
+	sessions := api.NewRunnerSessions(native)
+	startedAt := time.Now().UTC().Truncate(time.Microsecond)
+	id, err := sessions.StartSession(ctx, store.SessionStart{IssueID: string(f.Leases[0].WorkItemID), StartedAt: startedAt})
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker := store.WorkerProcessRegistration{WorkerProcessIdentity: store.WorkerProcessIdentity{PID: 4242, GroupID: 4242, StartedAt: startedAt}}
+	rejectRegistration.Store(true)
+	if err := sessions.UpdateSessionWorkerProcess(ctx, id, worker); !errors.Is(err, api.ErrUnavailable) {
+		t.Fatalf("intercepted worker registration = %v, want unavailable", err)
+	}
+
+	active, err := sessions.ListActiveWorkerProcesses(ctx)
+	if err != nil || len(active) != 1 || active[0].SessionID != id || active[0].WorkerProcessIdentity != worker.WorkerProcessIdentity {
+		t.Fatalf("active worker after rejected registration = %+v, error = %v", active, err)
+	}
+	completedAt := startedAt.Add(time.Second)
+	reap := store.WorkerProcessReap{ReapedAt: completedAt, Outcome: store.WorkerProcessOutcomeAlreadyExited}
+	if err := sessions.FinishSession(ctx, id, store.SessionFinish{CompletedAt: completedAt, Reap: &reap}); err != nil {
+		t.Fatalf("finish after verified exit = %v", err)
+	}
+	var saved runnersession.Snapshot
+	if err := native.Transport().Request(ctx, http.MethodGet, native.Scope()+"/runner-sessions/"+strconv.FormatInt(id, 10), nil, &saved); err != nil {
+		t.Fatal(err)
+	}
+	if saved.Worker == nil || *saved.Worker != worker || saved.Reaped == nil || *saved.Reaped != reap || saved.Finish == nil || !saved.Finish.CompletedAt.Equal(completedAt) {
+		t.Fatalf("Hub did not retain restored worker, reap and finish: %+v", saved)
 	}
 }
 

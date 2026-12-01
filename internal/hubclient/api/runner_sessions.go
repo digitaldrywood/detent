@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"slices"
@@ -199,15 +200,15 @@ func (s *RunnerSessions) mutate(ctx context.Context, request runnersession.Mutat
 	metadata := s.acknowledged[request.SessionID]
 	last := s.lastRevision
 	s.mu.Unlock()
-	if metadata.matches(request, authority) {
+	if request.ExpectedRevision == 0 && metadata.matches(request, authority) {
 		return runnersession.Snapshot{}, nil
 	}
 	if request.Key == "" {
 		request.Key = uuid.NewString()
 	}
 	request.LeaseID, request.FencingToken = authority.lease.ID, authority.lease.FencingToken
-	cached := last.matches(request.SessionID, authority)
-	if request.SessionID > 0 {
+	cached := request.ExpectedRevision == 0 && last.matches(request.SessionID, authority)
+	if request.SessionID > 0 && request.ExpectedRevision == 0 {
 		if cached {
 			request.ExpectedRevision = last.revision
 		} else {
@@ -335,7 +336,7 @@ func (s *RunnerSessions) FinishSession(ctx context.Context, id int64, finish sto
 	if reap != nil {
 		request.ProcessKey = s.processKey(id)
 	}
-	_, err := s.mutate(ctx, request)
+	err := s.mutateWorkerReap(ctx, request)
 	if err == nil && reap != nil {
 		s.workersMu.Lock()
 		delete(s.workers, id)
@@ -434,15 +435,22 @@ func (s *RunnerSessions) ListActiveWorkerProcesses(ctx context.Context) ([]store
 	var workers []store.WorkerProcess
 	for start := 0; start < len(ids); start += chunkSize {
 		end := min(start+chunkSize, len(ids))
-		result, err := s.runnerProcessesForSessions(ctx, ids[start:end])
+		requested := ids[start:end]
+		result, err := s.runnerProcessesForSessions(ctx, requested)
 		if err != nil {
 			return nil, err
 		}
-		if result.More {
-			return nil, errors.New("hub process registrations are incomplete")
+		if result.More || result.Unobserved {
+			result.Workers, err = s.reconcileWorkerProcessPage(ctx, requested, result.Workers)
+			if err != nil {
+				return nil, err
+			}
 		}
 		s.workersMu.Lock()
 		for _, worker := range result.Workers {
+			if _, inPage := slices.BinarySearch(requested, worker.SessionID); !inPage {
+				continue
+			}
 			local, ok := s.workers[worker.SessionID]
 			if !ok {
 				continue
@@ -454,14 +462,70 @@ func (s *RunnerSessions) ListActiveWorkerProcesses(ctx context.Context) ([]store
 	}
 	return workers, nil
 }
+
+func (s *RunnerSessions) reconcileWorkerProcessPage(ctx context.Context, ids []int64, workers []store.WorkerProcess) ([]store.WorkerProcess, error) {
+	listed := make(map[int64]struct{}, len(workers))
+	for _, worker := range workers {
+		listed[worker.SessionID] = struct{}{}
+	}
+	for _, id := range ids {
+		if _, ok := listed[id]; ok {
+			continue
+		}
+		s.workersMu.Lock()
+		local, tracked := s.workers[id]
+		s.workersMu.Unlock()
+		if !tracked {
+			continue
+		}
+		session, err := s.snapshot(ctx, id)
+		if err != nil {
+			return nil, fmt.Errorf("reconcile worker process session %d: %w", id, err)
+		}
+		if session.ID != id {
+			return nil, fmt.Errorf("worker process lookup returned a different session for %d", id)
+		}
+		if session.Reaped != nil || local.PID == 0 && (session.Worker == nil || session.Finish != nil && session.Worker.PID == 0) {
+			continue
+		}
+		workers = append(workers, store.WorkerProcess{SessionID: id, IssueID: session.Start.IssueID})
+	}
+	return workers, nil
+}
+
 func (s *RunnerSessions) MarkSessionWorkerProcessReaped(ctx context.Context, id int64, reap store.WorkerProcessReap) error {
-	if _, err := s.mutate(ctx, runnersession.Mutation{SessionID: id, Reaped: &reap, ProcessKey: s.processKey(id)}); err != nil {
+	if err := s.mutateWorkerReap(ctx, runnersession.Mutation{SessionID: id, Reaped: &reap, ProcessKey: s.processKey(id)}); err != nil {
 		return err
 	}
 	s.workersMu.Lock()
 	delete(s.workers, id)
 	s.workersMu.Unlock()
 	return nil
+}
+
+func (s *RunnerSessions) mutateWorkerReap(ctx context.Context, request runnersession.Mutation) error {
+	_, err := s.mutate(ctx, request)
+	var refusal *APIError
+	if request.Reaped == nil || !errors.As(err, &refusal) || refusal == nil || refusal.Status != http.StatusConflict ||
+		refusal.Code != runnersession.WorkerRegistrationMissingCode || refusal.CurrentRevision <= 0 {
+		return err
+	}
+	s.workersMu.Lock()
+	worker, tracked := s.workers[request.SessionID]
+	s.workersMu.Unlock()
+	if !tracked || worker.PID < 1 || worker.GroupID < 1 || worker.StartedAt.IsZero() {
+		return err
+	}
+	restored, err := s.mutate(ctx, runnersession.Mutation{
+		SessionID: request.SessionID, ExpectedRevision: int64(refusal.CurrentRevision),
+		Worker: &worker, ProcessKey: request.ProcessKey,
+	})
+	if err != nil {
+		return fmt.Errorf("restore worker process registration: %w", err)
+	}
+	request.ExpectedRevision = restored.Revision
+	_, err = s.mutate(ctx, request)
+	return err
 }
 
 func (c *NativeClient) runnerProcesses(ctx context.Context, attempt string) (runnersession.Processes, error) {
