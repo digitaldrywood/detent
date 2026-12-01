@@ -1,9 +1,12 @@
-package orchestrator
+package epics
 
 import (
 	"context"
 	"fmt"
+	"log/slog"
+	"maps"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -12,10 +15,26 @@ import (
 )
 
 var (
-	epicChecklistLinePattern = regexp.MustCompile(`^\s*[-*+]\s+\[[ xX]\]\s+(.+)$`)
-	epicIssueRefPattern      = regexp.MustCompile(`(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#(\d+)`)
-	epicIssueURLPattern      = regexp.MustCompile(`https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/issues/(\d+)`)
+	checklistLinePattern = regexp.MustCompile(`^\s*[-*+]\s+\[[ xX]\]\s+(.+)$`)
+	issueRefPattern      = regexp.MustCompile(`(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#(\d+)`)
+	issueURLPattern      = regexp.MustCompile(`https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/issues/(\d+)`)
 )
+
+type Deps interface {
+	Connector() connector.Connector
+	TerminalStates() []string
+	Logger() *slog.Logger
+	CloneIssue(issue connector.Issue) connector.Issue
+	UpdateIssueState(ctx context.Context, issue connector.Issue, targetState string, at time.Time, reason string) error
+}
+
+type Resolver struct {
+	deps Deps
+}
+
+func New(deps Deps) *Resolver {
+	return &Resolver{deps: deps}
+}
 
 type completedEpicPlan struct {
 	issue       connector.Issue
@@ -27,30 +46,43 @@ type completedEpicPlan struct {
 type epicIssueIndex struct {
 	byID         map[string]connector.Issue
 	byIdentifier map[string]connector.Issue
+	cloneIssue   func(connector.Issue) connector.Issue
 }
 
-func (o *Orchestrator) closeCompletedEpics(ctx context.Context, state *State, issues []connector.Issue) map[string]struct{} {
-	plans := completedEpicPlans(issues)
+func (r *Resolver) cloneIssue(issue connector.Issue) connector.Issue {
+	return r.deps.CloneIssue(issue)
+}
+
+func (r *Resolver) cloneIssues(issues []connector.Issue) []connector.Issue {
+	cloned := make([]connector.Issue, len(issues))
+	for i, issue := range issues {
+		cloned[i] = r.cloneIssue(issue)
+	}
+	return cloned
+}
+
+func (r *Resolver) CloseCompleted(ctx context.Context, issues []connector.Issue) map[string]struct{} {
+	plans := r.completedEpicPlans(issues)
 	if len(plans) == 0 {
 		return nil
 	}
-	completed, _ := o.closeCompletedEpicPlans(ctx, state, issues, plans)
+	completed, _ := r.closeCompletedEpicPlans(ctx, issues, plans)
 	return completed
 }
 
-func (o *Orchestrator) closeCompletedEpicPlans(
+func (r *Resolver) closeCompletedEpicPlans(
 	ctx context.Context,
-	state *State,
 	issues []connector.Issue,
 	plans []completedEpicPlan,
 ) (map[string]struct{}, map[string]connector.Issue) {
 	if len(plans) == 0 {
 		return nil, nil
 	}
-	index := newEpicIssueIndex(issues)
-	o.refreshLinkedEpicChildren(ctx, plans)
-	o.resolveMissingEpicChildren(ctx, index, plans)
+	index := r.newEpicIssueIndex(issues)
+	r.refreshLinkedEpicChildren(ctx, plans)
+	r.resolveMissingEpicChildren(ctx, index, plans)
 
+	terminalStates := r.deps.TerminalStates()
 	completed := map[string]struct{}{}
 	failedRefreshes := map[string]connector.Issue{}
 	for _, plan := range plans {
@@ -58,18 +90,18 @@ func (o *Orchestrator) closeCompletedEpicPlans(
 			for _, issue := range plan.retryIssues {
 				key := issueIdentityKey(issue)
 				if key != "" {
-					failedRefreshes[key] = cloneIssue(issue)
+					failedRefreshes[key] = r.cloneIssue(issue)
 				}
 			}
 			continue
 		}
-		if !epicChildrenDone(plan.children, index, o.cfg.TerminalStates) {
+		if !epicChildrenDone(plan.children, index, terminalStates) {
 			continue
 		}
 		if strings.TrimSpace(plan.issue.ID) != "" {
 			completed[plan.issue.ID] = struct{}{}
 		}
-		o.finalizeCompletedEpic(ctx, state, plan.issue, plan.children)
+		r.finalizeCompletedEpic(ctx, plan.issue, plan.children)
 	}
 	if len(failedRefreshes) == 0 {
 		failedRefreshes = nil
@@ -77,24 +109,25 @@ func (o *Orchestrator) closeCompletedEpicPlans(
 	return completed, failedRefreshes
 }
 
-func (o *Orchestrator) closeCompletedEpicsForTerminalTransitions(
+func (r *Resolver) CloseCompletedForTerminalTransitions(
 	ctx context.Context,
-	state *State,
 	issues []connector.Issue,
 	previous []connector.Issue,
 	lastRefreshAt time.Time,
 	retryIssues []connector.Issue,
 ) (map[string]struct{}, map[string]connector.Issue) {
-	transitions := terminalTransitionIssues(issues, previous, lastRefreshAt, o.cfg.TerminalStates)
-	transitions = mergeIssueSlices(transitions, terminalIssues(retryIssues, o.cfg.TerminalStates))
+	terminalStates := r.deps.TerminalStates()
+	transitions := r.terminalTransitionIssues(issues, previous, lastRefreshAt, terminalStates)
+	transitions = r.mergeIssueSlices(transitions, r.terminalIssues(retryIssues, terminalStates))
 	if len(transitions) == 0 {
 		return nil, nil
 	}
-	resolver, ok := o.connector.(connector.IssueParentResolver)
+	resolver, ok := r.deps.Connector().(connector.IssueParentResolver)
 	if !ok {
 		return nil, nil
 	}
 
+	logger := r.deps.Logger()
 	parents := make([]connector.Issue, 0, len(transitions))
 	failedTransitions := map[string]connector.Issue{}
 	parentTransitions := map[string][]connector.Issue{}
@@ -106,12 +139,12 @@ func (o *Orchestrator) closeCompletedEpicsForTerminalTransitions(
 		}
 		linkedParents, err := resolver.FetchIssueParents(ctx, issueID)
 		if err != nil {
-			if o.logger != nil {
-				o.logger.Warn("fetch completed child epic parents failed", "issue_id", issueID, "error", err)
+			if logger != nil {
+				logger.Warn("fetch completed child epic parents failed", "issue_id", issueID, "error", err)
 			}
 			key := issueIdentityKey(issue)
 			if key != "" {
-				failedTransitions[key] = cloneIssue(issue)
+				failedTransitions[key] = r.cloneIssue(issue)
 			}
 			continue
 		}
@@ -120,24 +153,24 @@ func (o *Orchestrator) closeCompletedEpicsForTerminalTransitions(
 			if key == "" {
 				continue
 			}
-			parentTransitions[key] = append(parentTransitions[key], cloneIssue(issue))
+			parentTransitions[key] = append(parentTransitions[key], r.cloneIssue(issue))
 			if _, ok := seenParents[key]; ok {
 				continue
 			}
 			seenParents[key] = struct{}{}
-			parents = append(parents, cloneIssue(parent))
+			parents = append(parents, r.cloneIssue(parent))
 		}
 	}
 	if len(parents) == 0 {
 		return nil, failedTransitions
 	}
-	plans := completedEpicPlans(parents)
-	current := newEpicIssueIndex(issues)
+	plans := r.completedEpicPlans(parents)
+	current := r.newEpicIssueIndex(issues)
 	eligible := plans[:0]
 plans:
 	for _, plan := range plans {
 		for _, child := range plan.children {
-			if issue, ok := current.issueForRef(child); ok && !terminalIssue(issue, o.cfg.TerminalStates) {
+			if issue, ok := current.issueForRef(child); ok && !TerminalIssue(issue, terminalStates) {
 				continue plans
 			}
 		}
@@ -146,28 +179,28 @@ plans:
 	plans = eligible
 	for index := range plans {
 		key := issueIdentityKey(plans[index].issue)
-		plans[index].retryIssues = cloneIssues(parentTransitions[key])
+		plans[index].retryIssues = r.cloneIssues(parentTransitions[key])
 	}
-	completed, failedRefreshes := o.closeCompletedEpicPlans(ctx, state, parents, plans)
-	return completed, mergeIssueMaps(failedTransitions, failedRefreshes)
+	completed, failedRefreshes := r.closeCompletedEpicPlans(ctx, parents, plans)
+	return completed, r.mergeIssueMaps(failedTransitions, failedRefreshes)
 }
 
-func (o *Orchestrator) fetchEpicTransitionIssueStates(ctx context.Context, issues []connector.Issue) ([]connector.Issue, bool) {
+func (r *Resolver) FetchTransitionIssueStates(ctx context.Context, issues []connector.Issue) ([]connector.Issue, bool) {
 	ids := issueIDs(issues)
 	if len(ids) == 0 {
 		return nil, true
 	}
-	refreshed, err := o.connector.FetchIssueStatesByIDs(ctx, ids)
+	refreshed, err := r.deps.Connector().FetchIssueStatesByIDs(ctx, ids)
 	if err != nil {
-		if o.logger != nil {
-			o.logger.Warn("fetch epic transition issue states failed", "error", err)
+		if logger := r.deps.Logger(); logger != nil {
+			logger.Warn("fetch epic transition issue states failed", "error", err)
 		}
 		return nil, false
 	}
-	return cloneIssues(refreshed), true
+	return r.cloneIssues(refreshed), true
 }
 
-func (o *Orchestrator) refreshPendingEpicParentLookups(
+func (r *Resolver) RefreshPendingParentLookups(
 	ctx context.Context,
 	pending map[string]connector.Issue,
 ) ([]connector.Issue, map[string]connector.Issue) {
@@ -176,47 +209,30 @@ func (o *Orchestrator) refreshPendingEpicParentLookups(
 	}
 
 	issues := make([]connector.Issue, 0, len(pending))
-	for _, key := range sortedKeys(pending) {
+	for _, key := range slices.Sorted(maps.Keys(pending)) {
 		issues = append(issues, pending[key])
 	}
-	refreshed, ok := o.fetchEpicTransitionIssueStates(ctx, issues)
+	refreshed, ok := r.FetchTransitionIssueStates(ctx, issues)
 	if !ok {
 		return nil, pending
 	}
-	return terminalIssues(refreshed, o.cfg.TerminalStates), nil
+	return r.terminalIssues(refreshed, r.deps.TerminalStates()), nil
 }
 
-func issueIDs(issues []connector.Issue) []string {
-	ids := make([]string, 0, len(issues))
-	seen := map[string]struct{}{}
-	for _, issue := range issues {
-		id := strings.TrimSpace(issue.ID)
-		if id == "" {
-			continue
-		}
-		if _, ok := seen[id]; ok {
-			continue
-		}
-		seen[id] = struct{}{}
-		ids = append(ids, id)
-	}
-	return ids
-}
-
-func terminalIssues(issues []connector.Issue, terminalStates []string) []connector.Issue {
+func (r *Resolver) terminalIssues(issues []connector.Issue, terminalStates []string) []connector.Issue {
 	out := make([]connector.Issue, 0, len(issues))
 	for _, issue := range issues {
-		if terminalIssue(issue, terminalStates) {
-			out = append(out, cloneIssue(issue))
+		if TerminalIssue(issue, terminalStates) {
+			out = append(out, r.cloneIssue(issue))
 		}
 	}
 	return out
 }
 
-func mergeIssueSlices(left []connector.Issue, right []connector.Issue) []connector.Issue {
+func (r *Resolver) mergeIssueSlices(left []connector.Issue, right []connector.Issue) []connector.Issue {
 	out := make([]connector.Issue, 0, len(left)+len(right))
 	seen := map[string]struct{}{}
-	for _, issue := range append(cloneIssues(left), right...) {
+	for _, issue := range append(r.cloneIssues(left), right...) {
 		key := issueIdentityKey(issue)
 		if key == "" {
 			continue
@@ -225,14 +241,14 @@ func mergeIssueSlices(left []connector.Issue, right []connector.Issue) []connect
 			continue
 		}
 		seen[key] = struct{}{}
-		out = append(out, cloneIssue(issue))
+		out = append(out, r.cloneIssue(issue))
 	}
 	return out
 }
 
-func mergeIssueMaps(maps ...map[string]connector.Issue) map[string]connector.Issue {
+func (r *Resolver) mergeIssueMaps(issueMaps ...map[string]connector.Issue) map[string]connector.Issue {
 	out := map[string]connector.Issue{}
-	for _, issues := range maps {
+	for _, issues := range issueMaps {
 		for key, issue := range issues {
 			key = strings.TrimSpace(key)
 			if key == "" {
@@ -241,7 +257,7 @@ func mergeIssueMaps(maps ...map[string]connector.Issue) map[string]connector.Iss
 			if key == "" {
 				continue
 			}
-			out[key] = cloneIssue(issue)
+			out[key] = r.cloneIssue(issue)
 		}
 	}
 	if len(out) == 0 {
@@ -250,17 +266,17 @@ func mergeIssueMaps(maps ...map[string]connector.Issue) map[string]connector.Iss
 	return out
 }
 
-func terminalTransitionIssues(
+func (r *Resolver) terminalTransitionIssues(
 	issues []connector.Issue,
 	previous []connector.Issue,
 	lastRefreshAt time.Time,
 	terminalStates []string,
 ) []connector.Issue {
-	index := newEpicIssueIndex(previous)
+	index := r.newEpicIssueIndex(previous)
 	transitions := make([]connector.Issue, 0, len(issues))
 	seen := map[string]struct{}{}
 	for _, issue := range issues {
-		if !terminalIssue(issue, terminalStates) {
+		if !TerminalIssue(issue, terminalStates) {
 			continue
 		}
 		key := issueIdentityKey(issue)
@@ -274,7 +290,7 @@ func terminalTransitionIssues(
 			continue
 		}
 		seen[key] = struct{}{}
-		transitions = append(transitions, cloneIssue(issue))
+		transitions = append(transitions, r.cloneIssue(issue))
 	}
 	return transitions
 }
@@ -286,7 +302,7 @@ func issueBecameTerminal(
 	terminalStates []string,
 ) bool {
 	if previousIssue, ok := previous.issueForRef(connector.BlockedRef{ID: issue.ID, Identifier: issue.Identifier}); ok {
-		return !terminalIssue(previousIssue, terminalStates)
+		return !TerminalIssue(previousIssue, terminalStates)
 	}
 	if lastRefreshAt.IsZero() {
 		return false
@@ -300,33 +316,34 @@ func issueBecameTerminal(
 	return false
 }
 
-func terminalIssue(issue connector.Issue, terminalStates []string) bool {
+func TerminalIssue(issue connector.Issue, terminalStates []string) bool {
 	return issue.Closed || stateIn(issue.State, terminalStates)
 }
 
-func completedEpicPlans(issues []connector.Issue) []completedEpicPlan {
+func (r *Resolver) completedEpicPlans(issues []connector.Issue) []completedEpicPlan {
 	plans := make([]completedEpicPlan, 0, len(issues))
 	for _, issue := range issues {
-		if !epicIssue(issue) {
+		if !IsEpic(issue) {
 			continue
 		}
-		children := epicChildRefs(issue)
+		children := ChildRefs(issue)
 		if len(children) == 0 {
 			continue
 		}
 		plans = append(plans, completedEpicPlan{
-			issue:    cloneIssue(issue),
+			issue:    r.cloneIssue(issue),
 			children: children,
 		})
 	}
 	return plans
 }
 
-func (o *Orchestrator) refreshLinkedEpicChildren(ctx context.Context, plans []completedEpicPlan) {
-	resolver, ok := o.connector.(connector.IssueChildrenResolver)
+func (r *Resolver) refreshLinkedEpicChildren(ctx context.Context, plans []completedEpicPlan) {
+	resolver, ok := r.deps.Connector().(connector.IssueChildrenResolver)
 	if !ok {
 		return
 	}
+	logger := r.deps.Logger()
 	for index := range plans {
 		issueID := strings.TrimSpace(plans[index].issue.ID)
 		if issueID == "" {
@@ -335,8 +352,8 @@ func (o *Orchestrator) refreshLinkedEpicChildren(ctx context.Context, plans []co
 		children, err := resolver.FetchIssueChildren(ctx, issueID)
 		if err != nil {
 			plans[index].incomplete = true
-			if o.logger != nil {
-				o.logger.Warn("fetch epic linked children failed", "issue_id", issueID, "error", err)
+			if logger != nil {
+				logger.Warn("fetch epic linked children failed", "issue_id", issueID, "error", err)
 			}
 			continue
 		}
@@ -344,8 +361,8 @@ func (o *Orchestrator) refreshLinkedEpicChildren(ctx context.Context, plans []co
 	}
 }
 
-func (o *Orchestrator) resolveMissingEpicChildren(ctx context.Context, index *epicIssueIndex, plans []completedEpicPlan) {
-	resolver, ok := o.connector.(connector.IssueReferenceResolver)
+func (r *Resolver) resolveMissingEpicChildren(ctx context.Context, index *epicIssueIndex, plans []completedEpicPlan) {
+	resolver, ok := r.deps.Connector().(connector.IssueReferenceResolver)
 	if !ok {
 		return
 	}
@@ -385,41 +402,43 @@ func (o *Orchestrator) resolveMissingEpicChildren(ctx context.Context, index *ep
 				plans[index].incomplete = true
 			}
 		}
-		if o.logger != nil {
-			o.logger.Warn("resolve epic child issues failed", "error", err)
+		if logger := r.deps.Logger(); logger != nil {
+			logger.Warn("resolve epic child issues failed", "error", err)
 		}
 		return
 	}
 	index.addIssues(issues)
 }
 
-func (o *Orchestrator) finalizeCompletedEpic(ctx context.Context, state *State, issue connector.Issue, children []connector.BlockedRef) {
-	if !stateIn(issue.State, o.cfg.TerminalStates) {
-		if err := o.updateIssueState(ctx, state, issue, doneStateName(o.cfg.TerminalStates), time.Now(), "epic_children_completed"); err != nil && o.logger != nil {
-			o.logger.Warn("move completed epic to done failed", "issue_id", issue.ID, "error", err)
+func (r *Resolver) finalizeCompletedEpic(ctx context.Context, issue connector.Issue, children []connector.BlockedRef) {
+	terminalStates := r.deps.TerminalStates()
+	logger := r.deps.Logger()
+	if !stateIn(issue.State, terminalStates) {
+		if err := r.deps.UpdateIssueState(ctx, issue, doneStateName(terminalStates), time.Now(), "epic_children_completed"); err != nil && logger != nil {
+			logger.Warn("move completed epic to done failed", "issue_id", issue.ID, "error", err)
 		}
 	}
 	if issue.Closed {
 		return
 	}
 
-	closer, ok := o.connector.(connector.IssueCloser)
+	closer, ok := r.deps.Connector().(connector.IssueCloser)
 	if !ok {
-		if o.logger != nil {
-			o.logger.Warn("close completed epic unsupported", "issue_id", issue.ID)
+		if logger != nil {
+			logger.Warn("close completed epic unsupported", "issue_id", issue.ID)
 		}
 		return
 	}
 	if err := closer.CloseIssue(ctx, issue.ID); err != nil {
-		if o.logger != nil {
-			o.logger.Warn("close completed epic failed", "issue_id", issue.ID, "error", err)
+		if logger != nil {
+			logger.Warn("close completed epic failed", "issue_id", issue.ID, "error", err)
 		}
 		return
 	}
 
 	body := completedEpicComment(len(children))
-	if err := o.connector.CreateComment(ctx, issue.ID, body); err != nil && o.logger != nil {
-		o.logger.Warn("comment completed epic failed", "issue_id", issue.ID, "error", err)
+	if err := r.deps.Connector().CreateComment(ctx, issue.ID, body); err != nil && logger != nil {
+		logger.Warn("comment completed epic failed", "issue_id", issue.ID, "error", err)
 	}
 }
 
@@ -446,10 +465,11 @@ func epicChildrenDone(children []connector.BlockedRef, index *epicIssueIndex, te
 	return len(children) > 0
 }
 
-func newEpicIssueIndex(issues []connector.Issue) *epicIssueIndex {
+func (r *Resolver) newEpicIssueIndex(issues []connector.Issue) *epicIssueIndex {
 	index := &epicIssueIndex{
 		byID:         make(map[string]connector.Issue, len(issues)),
 		byIdentifier: make(map[string]connector.Issue, len(issues)),
+		cloneIssue:   r.cloneIssue,
 	}
 	index.addIssues(issues)
 	return index
@@ -462,7 +482,7 @@ func (i *epicIssueIndex) addIssues(issues []connector.Issue) {
 }
 
 func (i *epicIssueIndex) addIssue(issue connector.Issue) {
-	issue = cloneIssue(issue)
+	issue = i.cloneIssue(issue)
 	if id := strings.TrimSpace(issue.ID); id != "" {
 		i.byID[id] = issue
 	}
@@ -474,12 +494,12 @@ func (i *epicIssueIndex) addIssue(issue connector.Issue) {
 func (i *epicIssueIndex) issueForRef(ref connector.BlockedRef) (connector.Issue, bool) {
 	if id := strings.TrimSpace(ref.ID); id != "" {
 		if issue, ok := i.byID[id]; ok {
-			return cloneIssue(issue), true
+			return i.cloneIssue(issue), true
 		}
 	}
 	if identifier := normalizedIssueIdentifier(ref.Identifier); identifier != "" {
 		if issue, ok := i.byIdentifier[identifier]; ok {
-			return cloneIssue(issue), true
+			return i.cloneIssue(issue), true
 		}
 	}
 	if strings.TrimSpace(ref.State) != "" {
@@ -492,7 +512,7 @@ func (i *epicIssueIndex) issueForRef(ref connector.BlockedRef) (connector.Issue,
 	return connector.Issue{}, false
 }
 
-func filterCompletedEpicCandidates(issues []connector.Issue, completed map[string]struct{}) []connector.Issue {
+func FilterCompletedCandidates(issues []connector.Issue, completed map[string]struct{}) []connector.Issue {
 	if len(completed) == 0 {
 		return issues
 	}
@@ -506,7 +526,7 @@ func filterCompletedEpicCandidates(issues []connector.Issue, completed map[strin
 	return out
 }
 
-func epicIssue(issue connector.Issue) bool {
+func IsEpic(issue connector.Issue) bool {
 	for _, label := range issue.Labels {
 		if strings.EqualFold(strings.TrimSpace(label), "epic") {
 			return true
@@ -515,10 +535,10 @@ func epicIssue(issue connector.Issue) bool {
 	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(issue.Title)), "epic:")
 }
 
-func epicChildRefs(issue connector.Issue) []connector.BlockedRef {
+func ChildRefs(issue connector.Issue) []connector.BlockedRef {
 	linked := append([]connector.BlockedRef(nil), issue.BlockedBy...)
 	linked = append(linked, issue.ChildIssues...)
-	return mergeEpicChildRefs(issue, parseEpicBodyChildRefs(issue.Description, issueRepo(issue.Identifier)), linked)
+	return mergeEpicChildRefs(issue, ParseBodyChildRefs(issue.Description, issueRepo(issue.Identifier)), linked)
 }
 
 func mergeEpicChildRefs(issue connector.Issue, groups ...[]connector.BlockedRef) []connector.BlockedRef {
@@ -560,7 +580,7 @@ func mergeEpicChildRefs(issue connector.Issue, groups ...[]connector.BlockedRef)
 	return children
 }
 
-func parseEpicBodyChildRefs(body string, repo string) []connector.BlockedRef {
+func ParseBodyChildRefs(body string, repo string) []connector.BlockedRef {
 	children := []connector.BlockedRef{}
 	lines, _ := dependencyline.LinesOutsideFences(body)
 	for _, line := range lines {
@@ -568,7 +588,7 @@ func parseEpicBodyChildRefs(body string, repo string) []connector.BlockedRef {
 			children = append(children, parseEpicRefs(text, repo)...)
 			continue
 		}
-		if matches := epicChecklistLinePattern.FindStringSubmatch(line); len(matches) == 2 {
+		if matches := checklistLinePattern.FindStringSubmatch(line); len(matches) == 2 {
 			children = append(children, parseEpicRefs(matches[1], repo)...)
 		}
 	}
@@ -591,12 +611,12 @@ func parseEpicRefs(text string, repo string) []connector.BlockedRef {
 		refs = append(refs, connector.BlockedRef{Identifier: identifier})
 	}
 
-	for _, matches := range epicIssueURLPattern.FindAllStringSubmatch(text, -1) {
+	for _, matches := range issueURLPattern.FindAllStringSubmatch(text, -1) {
 		if len(matches) == 3 {
 			addIdentifier(blockerIdentifier(matches[1], matches[2], repo))
 		}
 	}
-	for _, matches := range epicIssueRefPattern.FindAllStringSubmatch(text, -1) {
+	for _, matches := range issueRefPattern.FindAllStringSubmatch(text, -1) {
 		if len(matches) == 3 {
 			addIdentifier(blockerIdentifier(matches[1], matches[2], repo))
 		}
@@ -647,6 +667,23 @@ func blockerIdentifier(refRepo string, number string, repo string) string {
 	return refRepo + "#" + number
 }
 
+func issueIDs(issues []connector.Issue) []string {
+	ids := make([]string, 0, len(issues))
+	seen := map[string]struct{}{}
+	for _, issue := range issues {
+		id := strings.TrimSpace(issue.ID)
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	return ids
+}
+
 func normalizedIssueIdentifier(identifier string) string {
 	return strings.ToLower(strings.TrimSpace(identifier))
 }
@@ -671,4 +708,12 @@ func doneStateName(terminalStates []string) string {
 		return strings.TrimSpace(terminalStates[0])
 	}
 	return "Done"
+}
+
+func normalizeState(state string) string {
+	return strings.ToLower(strings.TrimSpace(state))
+}
+
+func stateIn(state string, states []string) bool {
+	return slices.Contains(states, normalizeState(state))
 }

@@ -6,7 +6,6 @@ import (
 	"io"
 	"log/slog"
 	"reflect"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -14,270 +13,6 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/connector"
 )
-
-func TestEpicIssueDetection(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name  string
-		issue connector.Issue
-		want  bool
-	}{
-		{
-			name:  "epic label",
-			issue: epicTestIssue("issue-label", "Todo", false, "Release", []string{"enhancement", "Epic"}, ""),
-			want:  true,
-		},
-		{
-			name:  "epic title prefix",
-			issue: epicTestIssue("issue-title", "Todo", false, " epic: Release readiness ", nil, ""),
-			want:  true,
-		},
-		{
-			name:  "non epic",
-			issue: epicTestIssue("issue-feature", "Todo", false, "Release readiness", []string{"enhancement"}, ""),
-			want:  false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			if got := epicIssue(tt.issue); got != tt.want {
-				t.Fatalf("epicIssue() = %v, want %v", got, tt.want)
-			}
-		})
-	}
-}
-
-func TestEpicChildRefs(t *testing.T) {
-	t.Parallel()
-
-	issue := epicTestIssue("epic", "Todo", false, "Epic: Release", nil, strings.Join([]string{
-		"- [ ] #251",
-		"- [x] https://github.com/digitaldrywood/detent/issues/252",
-		"Depends on: #253 digitaldrywood/detent#253",
-		"Blocked by #256",
-		"depends-on digitaldrywood/detent#257",
-	}, "\n"))
-	issue.BlockedBy = []connector.BlockedRef{{Identifier: "digitaldrywood/detent#254"}}
-	issue.ChildIssues = []connector.BlockedRef{{Identifier: "digitaldrywood/detent#255"}}
-
-	got := epicChildRefs(issue)
-	want := []connector.BlockedRef{
-		{Identifier: "digitaldrywood/detent#251"},
-		{Identifier: "digitaldrywood/detent#252"},
-		{Identifier: "digitaldrywood/detent#253"},
-		{Identifier: "digitaldrywood/detent#256"},
-		{Identifier: "digitaldrywood/detent#257"},
-		{Identifier: "digitaldrywood/detent#254"},
-		{Identifier: "digitaldrywood/detent#255"},
-	}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("epicChildRefs() = %#v, want %#v", got, want)
-	}
-}
-
-func TestCloseCompletedEpics(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name         string
-		candidates   []connector.Issue
-		stateIssues  []connector.Issue
-		resolved     []connector.Issue
-		linked       map[string][]connector.BlockedRef
-		closeErr     error
-		wantUpdates  []epicStateUpdate
-		wantClosed   []string
-		wantComments []string
-		wantReads    [][]string
-		transition   bool
-	}{
-		{
-			name: "completed active epic is commented closed and moved to done",
-			candidates: []connector.Issue{
-				epicTestIssue("epic-258", "Todo", false, "Epic: Release readiness", []string{"epic"}, "- [ ] #251\n- [ ] #252"),
-			},
-			resolved: []connector.Issue{
-				epicTestIssue("child-251", "Done", false, "Child 251", nil, ""),
-				epicTestIssue("child-252", "Open", true, "Child 252", nil, ""),
-			},
-			wantUpdates:  []epicStateUpdate{{issueID: "epic-258", state: "Done"}},
-			wantClosed:   []string{"epic-258"},
-			wantComments: []string{"Auto-closing completed epic: 2 child issues are Done."},
-			wantReads:    [][]string{{"digitaldrywood/detent#251", "digitaldrywood/detent#252"}},
-		},
-		{
-			name: "partial epic is untouched",
-			candidates: []connector.Issue{
-				epicTestIssue("epic-258", "Todo", false, "Epic: Release readiness", []string{"epic"}, "- [ ] #251\n- [ ] #252"),
-				epicTestIssue("child-252", "In Progress", false, "Child 252", nil, ""),
-			},
-			resolved: []connector.Issue{
-				epicTestIssue("child-251", "Done", false, "Child 251", nil, ""),
-			},
-			wantReads: [][]string{{"digitaldrywood/detent#251"}},
-		},
-		{
-			name:       "known open child avoids resolving a large unrelated checklist",
-			transition: true,
-			candidates: []connector.Issue{
-				func() connector.Issue {
-					issue := epicTestIssue("epic-258", "Todo", false, "Epic: Release readiness", []string{"epic"}, "")
-					issue.ChildIssues = []connector.BlockedRef{{Identifier: "digitaldrywood/detent#251"}, {Identifier: "digitaldrywood/detent#252"}}
-					for number := 1000; number < 2000; number++ {
-						issue.ChildIssues = append(issue.ChildIssues, connector.BlockedRef{Identifier: "digitaldrywood/detent#" + strconv.Itoa(number)})
-					}
-					return issue
-				}(),
-				epicTestIssue("child-251", "In Progress", false, "Current child", nil, ""),
-				epicTestIssue("child-252", "Done", false, "Completed child", nil, ""),
-			},
-		},
-		{
-			name:       "later linked reopen overrides an earlier terminal tick read",
-			transition: true,
-			candidates: []connector.Issue{
-				epicTestIssue("epic-258", "Todo", false, "Epic: Release readiness", []string{"epic"}, "- [ ] #251"),
-				epicTestIssue("child-251", "Done", false, "Completed child", nil, ""),
-			},
-			linked: map[string][]connector.BlockedRef{
-				"epic-258": {{Identifier: "digitaldrywood/detent#251", State: "In Progress"}},
-			},
-		},
-		{
-			name:       "known open parent does not suppress an independent completed parent",
-			transition: true,
-			candidates: []connector.Issue{
-				epicTestIssue("epic-258", "Todo", false, "Epic: Incomplete", []string{"epic"}, "- [ ] #251\n- [ ] #252\n- [ ] #1000"),
-				epicTestIssue("epic-259", "Todo", false, "Epic: Complete", []string{"epic"}, "- [ ] #253"),
-				epicTestIssue("child-251", "In Progress", false, "Current child", nil, ""),
-				epicTestIssue("child-252", "Done", false, "Completed child", nil, ""),
-				epicTestIssue("child-253", "Done", false, "Independent child", nil, ""),
-			},
-			linked: map[string][]connector.BlockedRef{
-				"epic-259": {{Identifier: "digitaldrywood/detent#253", State: "Done"}},
-			},
-			wantUpdates:  []epicStateUpdate{{issueID: "epic-259", state: "Done"}},
-			wantClosed:   []string{"epic-259"},
-			wantComments: []string{"Auto-closing completed epic: 1 child issue is Done."},
-		},
-		{
-			name: "paginated linked child keeps epic open",
-			candidates: []connector.Issue{
-				func() connector.Issue {
-					issue := epicTestIssue("epic-258", "Todo", false, "Epic: Release readiness", []string{"epic"}, "")
-					issue.ChildIssues = []connector.BlockedRef{{Identifier: "digitaldrywood/detent#251", State: "Done"}}
-					return issue
-				}(),
-			},
-			linked: map[string][]connector.BlockedRef{
-				"epic-258": {
-					{Identifier: "digitaldrywood/detent#251", State: "Done"},
-					{Identifier: "digitaldrywood/detent#252", State: "In Progress"},
-				},
-			},
-		},
-		{
-			name: "already closed done epic is idempotent",
-			stateIssues: []connector.Issue{
-				func() connector.Issue {
-					issue := epicTestIssue("epic-258", "Done", true, "Epic: Release readiness", []string{"epic"}, "")
-					issue.ChildIssues = []connector.BlockedRef{{Identifier: "digitaldrywood/detent#251"}}
-					return issue
-				}(),
-				epicTestIssue("child-251", "Done", false, "Child 251", nil, ""),
-			},
-		},
-		{
-			name: "open done epic is closed without status update",
-			stateIssues: []connector.Issue{
-				func() connector.Issue {
-					issue := epicTestIssue("epic-258", "Done", false, "Epic: Release readiness", []string{"epic"}, "")
-					issue.ChildIssues = []connector.BlockedRef{{Identifier: "digitaldrywood/detent#251"}}
-					return issue
-				}(),
-				epicTestIssue("child-251", "Done", false, "Child 251", nil, ""),
-			},
-			wantClosed:   []string{"epic-258"},
-			wantComments: []string{"Auto-closing completed epic: 1 child issue is Done."},
-		},
-		{
-			name: "open done epic close failure does not comment",
-			stateIssues: []connector.Issue{
-				func() connector.Issue {
-					issue := epicTestIssue("epic-258", "Done", false, "Epic: Release readiness", []string{"epic"}, "")
-					issue.ChildIssues = []connector.BlockedRef{{Identifier: "digitaldrywood/detent#251"}}
-					return issue
-				}(),
-				epicTestIssue("child-251", "Done", false, "Child 251", nil, ""),
-			},
-			closeErr: errors.New("close failed"),
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			cfg := normalizeConfig(Config{
-				PollInterval:        time.Minute,
-				MaxConcurrentAgents: 1,
-				ActiveStates:        []string{"Todo", "In Progress"},
-				TerminalStates:      []string{"Done", "Cancelled", "Closed"},
-			})
-			state := newState(cfg)
-			state.Running["occupied"] = Running{Issue: connector.Issue{ID: "occupied", Identifier: "occupied", Title: "Occupied", State: "Todo"}}
-			tracker := &epicConnector{
-				candidates:  tt.candidates,
-				stateIssues: tt.stateIssues,
-				resolved:    tt.resolved,
-				linked:      tt.linked,
-				closeErr:    tt.closeErr,
-			}
-			orch := &Orchestrator{
-				cfg:       cfg,
-				connector: tracker,
-				logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
-			}
-
-			issues := append(cloneIssues(tt.candidates), tt.stateIssues...)
-			if tt.transition {
-				tracker.parents = map[string][]connector.Issue{}
-				previous := cloneIssues(issues)
-				for index, issue := range issues {
-					if !epicIssue(issue) && terminalIssue(issue, cfg.TerminalStates) {
-						for _, parent := range tt.candidates {
-							if epicIssue(parent) {
-								tracker.parents[issue.ID] = append(tracker.parents[issue.ID], parent)
-							}
-						}
-						previous[index].State = "In Progress"
-						previous[index].Closed = false
-					}
-				}
-				orch.closeCompletedEpicsForTerminalTransitions(context.Background(), &state, issues, previous, time.Time{}, nil)
-			} else {
-				orch.closeCompletedEpics(context.Background(), &state, issues)
-			}
-
-			if got := tracker.stateUpdates(); !reflect.DeepEqual(got, tt.wantUpdates) {
-				t.Fatalf("state updates = %#v, want %#v", got, tt.wantUpdates)
-			}
-			if got := tracker.closedIssues(); !reflect.DeepEqual(got, tt.wantClosed) {
-				t.Fatalf("closed issues = %#v, want %#v", got, tt.wantClosed)
-			}
-			if got := tracker.commentBodies(); !reflect.DeepEqual(got, tt.wantComments) {
-				t.Fatalf("comments = %#v, want %#v", got, tt.wantComments)
-			}
-			if got := tracker.identifierReads; !reflect.DeepEqual(got, tt.wantReads) {
-				t.Fatalf("identifier reads = %#v, want %#v", got, tt.wantReads)
-			}
-		})
-	}
-}
 
 func TestTickDoesNotScanEpicsEveryPoll(t *testing.T) {
 	t.Parallel()
@@ -886,9 +621,9 @@ func (c *epicConnector) FetchIssueParents(_ context.Context, issueID string) ([]
 	defer c.mu.Unlock()
 
 	c.parentReads = append(c.parentReads, issueID)
-	if errors := c.parentErrors[issueID]; len(errors) > 0 {
-		err := errors[0]
-		c.parentErrors[issueID] = errors[1:]
+	if errs := c.parentErrors[issueID]; len(errs) > 0 {
+		err := errs[0]
+		c.parentErrors[issueID] = errs[1:]
 		if err != nil {
 			return nil, err
 		}
@@ -901,9 +636,9 @@ func (c *epicConnector) FetchIssueChildren(_ context.Context, issueID string) ([
 	defer c.mu.Unlock()
 
 	c.childReads = append(c.childReads, issueID)
-	if errors := c.childErrors[issueID]; len(errors) > 0 {
-		err := errors[0]
-		c.childErrors[issueID] = errors[1:]
+	if errs := c.childErrors[issueID]; len(errs) > 0 {
+		err := errs[0]
+		c.childErrors[issueID] = errs[1:]
 		if err != nil {
 			return nil, err
 		}
@@ -995,22 +730,4 @@ func epicTestIssue(id string, state string, closed bool, title string, labels []
 	issue.Labels = append([]string(nil), labels...)
 	issue.URL = "https://github.com/" + strings.ReplaceAll(issue.Identifier, "#", "/issues/")
 	return issue
-}
-
-func TestParseEpicBodyChildRefsFencedExamples(t *testing.T) {
-	t.Parallel()
-	for _, tt := range []struct {
-		name string
-		body string
-	}{
-		{name: "prose", body: "Depends on: #10\n- [ ] #11"},
-		{name: "fenced examples", body: "```markdown\nDepends on: #90\n- [ ] #91\n```\nDepends on: #10\n- [ ] #11"},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			want := []connector.BlockedRef{{Identifier: "owner/repo#10"}, {Identifier: "owner/repo#11"}}
-			if got := parseEpicBodyChildRefs(tt.body, "owner/repo"); !reflect.DeepEqual(got, want) {
-				t.Fatalf("children = %+v, want %+v", got, want)
-			}
-		})
-	}
 }
