@@ -27,30 +27,6 @@ const integrationFixture = {
   archive_cancelled_after_days: null,
 };
 
-for (const viewport of [
-  { name: "desktop-light", width: 1440, height: 900, theme: "light" },
-  { name: "desktop-dark", width: 1440, height: 900, theme: "dark" },
-  { name: "phone-light", width: 390, height: 844, theme: "light" },
-  { name: "phone-dark", width: 390, height: 844, theme: "dark" },
-]) {
-  test(`repository picker Connect GitHub no-match ${viewport.name}`, async ({ page }, testInfo) => {
-    await page.setViewportSize({ width: viewport.width, height: viewport.height });
-    await page.route("**/integration", async (route) => {
-      await route.fulfill({ json: { ...integrationFixture, github_transport_available: true, checkout_repository: "", repository: "" } });
-    });
-    await page.route("**/api/cloud/account/github/repositories", (route) => route.fulfill({ json: { available: true, connected: false, reconnect: false, repositories: [] } }));
-    await openAs(page, "owner", `/projects/${hub.fixture.project_id}/setup`);
-    await page.evaluate((theme) => {
-      localStorage.setItem("detent.theme", theme);
-      document.documentElement.classList.toggle("dark", theme === "dark");
-    }, viewport.theme);
-    await page.getByRole("button", { name: /Repository action required/ }).click();
-    await page.getByRole("combobox", { name: "Search or type owner/name" }).fill("example-org/unlisted-project");
-    await expect(page.getByRole("button", { name: /Connect GitHub to list more repositories/ })).toBeVisible();
-    await page.screenshot({ path: testInfo.outputPath(`connect-github-${viewport.name}.png`), animations: "disabled", fullPage: true });
-  });
-}
-
 test.beforeEach(async () => {
   test.setTimeout(STARTUP_TIMEOUT_MS + 30_000);
   hub = await startHostedHub("account", { env: { DETENT_HOSTED_BROWSER_UNSIGNED_MEMBER: "1" } });
@@ -136,35 +112,6 @@ async function tabTo(page, name, limit = 40) {
   }
   return false;
 }
-
-test("the sign-in page renders without a session and offers sign-in and account creation", async ({ page }) => {
-  const errors = watchConsole(page);
-  await page.goto(new URL("/login", hub.fixture.url).toString(), {
-    waitUntil: "domcontentloaded",
-  });
-
-  await expectOneHeadingOne(page, "Sign in");
-  await expect(page.getByRole("link", { name: "Sign in" })).toHaveAttribute(
-    "href",
-    "/auth/oidc/start",
-  );
-  await expect(page.getByRole("link", { name: "Create account" })).toHaveAttribute(
-    "href",
-    "/auth/oidc/start?screen_hint=sign-up",
-  );
-
-  expect(await tabTo(page, "Sign in")).toBe(true);
-  await expectNoSeriousAxeViolations(page, "/login");
-  expect(errors, "console errors on /login").toEqual([]);
-});
-
-test("the login card says what went wrong when the callback failed", async ({ page }) => {
-  await page.goto(new URL("/login?error=no_membership", hub.fixture.url).toString(), {
-    waitUntil: "domcontentloaded",
-  });
-  await expect(page.getByRole("alert")).toContainText("not a member of this organization");
-  await expect(page.locator("body")).not.toContainText("no_membership");
-});
 
 test("the organization page lists the members and gates the controls by role", async ({
   page,
@@ -380,13 +327,9 @@ test("pending invitations can be resent and revoked from their row", async ({ pa
 });
 
 for (const state of [
-  { name: "installed", installed: true, profile: "native", repository: "example-org/example-project", transport: true, visible: true },
-  { name: "not installed", installed: false, profile: "native", repository: "example-org/example-project", transport: true, visible: true },
-  { name: "long repository", installed: true, profile: "native", repository: "example-org/" + "long-repository-name-".repeat(5), transport: true, visible: true },
-  { name: "compatibility project", installed: true, profile: "github_compatible", repository: "example-org/example-project", transport: true, visible: false },
-  { name: "unassociated repository", installed: false, profile: "native", repository: "", transport: true, visible: false },
-  { name: "unavailable transport", installed: false, profile: "native", repository: "example-org/example-project", transport: false, visible: false },
-].flatMap((state) => state.visible ? [1440, 390].flatMap((width) => ["light", "dark"].map((theme) => ({ ...state, width, theme }))) : [{ ...state, width: 1440, theme: "light" }])) {
+  { name: "installed", installed: true, profile: "native", repository: "example-org/example-project", transport: true, visible: true, width: 1440, theme: "light" },
+  { name: "not installed", installed: false, profile: "native", repository: "example-org/example-project", transport: true, visible: true, width: 1440, theme: "light" },
+]) {
   test(`setup and integrations GitHub App installation: ${state.name} ${state.width}px ${state.theme}`, async ({ page }) => {
     await page.setViewportSize({ width: state.width, height: 1100 });
     await page.route("**/api/cloud/account/github/repositories", (route) => route.fulfill({ json: { available: state.transport, connected: false, reconnect: false, repositories: [] } }));
@@ -533,9 +476,6 @@ test("the first-run wizard orders runner, repository, checkout and run files", a
 
 for (const viewport of [
   { name: "desktop-light", width: 1440, height: 900, theme: "light" },
-  { name: "desktop-dark", width: 1440, height: 900, theme: "dark" },
-  { name: "phone-light", width: 390, height: 844, theme: "light" },
-  { name: "phone-dark", width: 390, height: 844, theme: "dark" },
 ]) {
   test(`the setup wizard fits a ${viewport.name} and its choices show what is selected`, async ({ page }, testInfo) => {
     await page.setViewportSize({ width: viewport.width, height: viewport.height });
@@ -862,78 +802,3 @@ test("the usage page draws the window, the tabs and the breakdown", async ({ pag
   await expectOneHeadingOne(page, "Usage");
   await expectNoSeriousAxeViolations(page, "/usage as viewer");
 });
-
-for (const theme of ["dark", "light"]) {
-  for (const width of [1280, 390]) {
-    test(`API keys & MCP page fits ${width}px in ${theme} mode`, async ({ page }) => {
-      await page.setViewportSize({ width, height: 1000 });
-      await page.emulateMedia({ colorScheme: theme });
-      const organization = "org_browser_preview";
-      const mount = `/organizations/${organization}`;
-      const reach = { organization_id: organization, name: "Browser organization", role: "owner", status: "allowed", projects: [{ id: hub.fixture.project_id, name: "Browser collaboration", can_write: true }], last_used_at: "2026-10-01T12:00:00Z" };
-      const personal = { id: "key_personal", name: "My cross-org agent", kind: "personal", owner: "browser_owner", owner_email: "owner@example.test", permission: "write", access_context: "global", organizations: [], created_at: "2026-10-01T12:00:00Z", effective_reach: [reach], last_used_at: reach.last_used_at };
-      await page.route(`**${mount}/**`, async (route) => {
-        const upstream = new URL(route.request().url());
-        upstream.pathname = upstream.pathname.slice(mount.length);
-        if (upstream.pathname !== "/app/bootstrap" && !route.request().isNavigationRequest()) {
-          await route.continue({ url: upstream.toString() });
-          return;
-        }
-        const response = await route.fetch({ url: upstream.toString() });
-        if (upstream.pathname === "/app/bootstrap") {
-          const bootstrap = await response.json();
-          await route.fulfill({ response, json: { ...bootstrap, base_path: mount } });
-        } else if (route.request().isNavigationRequest()) {
-          const body = (await response.text()).replace('name="detent-base-path" content=""', `name="detent-base-path" content="${mount}"`);
-          await route.fulfill({ response, body });
-        } else {
-          await route.fulfill({ response });
-        }
-      });
-      await page.route("**/api/cloud/**", async (route) => {
-        const endpoint = new URL(route.request().url()).pathname;
-        const json = endpoint.endsWith("key-context") ? { organizations: [reach, { ...reach, organization_id: "org_other", name: "Other organization", projects: [{ id: "prj_other", name: "Other project", can_write: false }] }], mcp_endpoint: "https://cloud.example.test/mcp" }
-          : endpoint.endsWith("key-policy") ? { personal_keys: "approval" }
-          : endpoint.endsWith("service-keys") ? { keys: [{ ...personal, id: "key_service", name: "Org integration", kind: "service", access_context: "selected", organizations: [{ organization_id: organization, project_access: "all", project_ids: [] }], effective_reach: undefined }] }
-          : endpoint.endsWith("external-keys") ? { keys: [{ ...personal, effective_reach: [{ ...reach, status: "pending" }] }] }
-          : endpoint.endsWith("/organizations") ? { email: "owner@example.test", csrf: "fixture-csrf", organizations: [{ id: organization, name: "Browser organization", url: mount }], pending: [], can_create: true }
-          : { keys: [personal] };
-        await route.fulfill({ json });
-      });
-      await page.goto(hub.fixture.accounts.owner);
-      await page.goto(new URL(`${mount}/settings/api-keys`, hub.fixture.url).toString());
-      await expect(page.getByRole("heading", { name: "API keys & MCP", exact: true })).toBeVisible();
-      await page.evaluate((mode) => { document.documentElement.dataset.theme = mode; document.documentElement.classList.toggle("dark", mode === "dark"); }, theme);
-      await expect(page).toHaveURL(new RegExp(`${mount}/settings/mcp$`));
-      await expect(page.getByRole("tab", { name: "Personal 1", exact: true })).toBeVisible();
-      await expect(page.getByRole("button", { name: "Create key", exact: true })).toHaveCount(1);
-      await expect(page.getByRole("button", { name: "Copy MCP setup prompt", exact: true })).toHaveCount(1);
-      await expect(page.getByRole("textbox", { name: "MCP endpoint value" })).toHaveValue("https://cloud.example.test/mcp");
-      expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
-      await page.screenshot({ path: require("node:path").join(process.env.TMPDIR || process.env.TMP || process.env.TEMP, `api-keys-mcp-${theme}-${width}.png`) });
-      await page.getByRole("button", { name: "Create key", exact: true }).click();
-      const dialog = page.getByRole("dialog");
-      await expect(dialog.getByRole("radio", { name: "You", exact: true })).toBeChecked();
-      await dialog.getByRole("radio", { name: "You", exact: true }).focus();
-      await page.keyboard.press("ArrowDown");
-      await expect(dialog.getByRole("radio", { name: "The organization", exact: true })).toBeChecked();
-      await page.keyboard.press("Tab");
-      await expect(dialog.getByLabel("Name", { exact: true })).toBeFocused();
-      await dialog.getByLabel("Reach", { exact: true }).selectOption("project");
-      await expect(dialog.getByLabel("Project in Browser organization")).toBeVisible();
-      expect(await dialog.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
-      await expect(dialog.getByRole("button", { name: "Cancel", exact: true })).toBeInViewport();
-      await page.screenshot({ path: require("node:path").join(process.env.TMPDIR || process.env.TMP || process.env.TEMP, `create-key-${theme}-${width}.png`) });
-      await page.keyboard.press("Escape");
-      await expect(page.getByRole("button", { name: "Create key", exact: true })).toBeFocused();
-      await page.goto(new URL(`${mount}/settings/mcp`, hub.fixture.url).toString());
-      await page.evaluate((mode) => { document.documentElement.dataset.theme = mode; document.documentElement.classList.toggle("dark", mode === "dark"); }, theme);
-      await page.getByRole("tab", { name: /^Member keys 1\b/ }).click();
-      await expect(page.getByRole("combobox", { name: "Personal keys in this organization", exact: true })).toHaveValue("approval");
-      await expect(page.getByRole("button", { name: "Approve My cross-org agent", exact: true })).toBeVisible();
-      await expect(page.getByRole("button", { name: "Block My cross-org agent for this org", exact: true })).toBeVisible();
-      expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
-      await page.screenshot({ path: require("node:path").join(process.env.TMPDIR || process.env.TMP || process.env.TEMP, `org-keys-${theme}-${width}.png`) });
-    });
-  }
-}

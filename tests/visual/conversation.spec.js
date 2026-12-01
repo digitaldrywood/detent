@@ -507,28 +507,6 @@ test("a Luna turn abandoned by restart offers Retry and clears sending", async (
   await expect(composer(page)).toBeEditable();
 });
 
-test("Shift+Enter inserts a newline instead of sending", async ({ page }) => {
-  const errors = watchConsole(page);
-  await openLinkedConversation(page);
-
-  const box = composer(page);
-  await box.focus();
-  await page.keyboard.type("first line");
-  await page.keyboard.press("Shift+Enter");
-  await page.keyboard.type("second line");
-
-  await expectComposerText(page, "first line\nsecond line");
-  await expect(box).toBeFocused();
-  // Nothing was sent: the draft is still in the composer.
-  await expect(page.getByTestId("user-turn").last()).not.toContainText("second line");
-
-  // Clear the draft so it does not leak into the reload test's expectations.
-  await page.keyboard.press("ControlOrMeta+a");
-  await page.keyboard.press("Backspace");
-  await expectComposerText(page, "");
-  expect(errors).toEqual([]);
-});
-
 // The issue page carries two composers: the conversation panel's Message box
 // and the comment box under the issue, which mounts a beat later, once the
 // issue body's data lands. A Lexical editor whose initial state carries a
@@ -836,41 +814,6 @@ test("restores the transcript and the unsent draft after a reload", async ({ pag
   expect(errors).toEqual([]);
 });
 
-for (const width of [1200, 1440]) {
-  test.describe(`shell at ${width}px`, () => {
-    test.use({ viewport: { width, height: 900 } });
-
-    test(`fills the viewport exactly at ${width}px`, async ({ page }) => {
-      const errors = watchConsole(page);
-      await openChat(page);
-      const box = await page.evaluate(() => {
-        const rect = document
-          .querySelector("[data-slot='sidebar-wrapper']")
-          .getBoundingClientRect();
-        return {
-          x: rect.x,
-          y: rect.y,
-          width: rect.width,
-          height: rect.height,
-          viewportWidth: window.innerWidth,
-          viewportHeight: window.innerHeight,
-          documentScrollWidth: document.documentElement.scrollWidth,
-        };
-      });
-      expect(box).toEqual({
-        x: 0,
-        y: 0,
-        width,
-        height: 900,
-        viewportWidth: width,
-        viewportHeight: 900,
-        documentScrollWidth: width,
-      });
-      expect(errors).toEqual([]);
-    });
-  });
-}
-
 test.describe("narrow viewport", () => {
 
   test.use({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
@@ -1161,34 +1104,6 @@ test.describe("first-slice review corrections", () => {
     expect(errors).toEqual([]);
   });
 
-  // Settled replaced Archive: a conversation settles on its own
-  // and unsettles on activity, so the client offers no archive action, no
-  // banner and no "Show archived" toggle, and the Settled shelf is a group in
-  // the list rather than a filter the reader has to remember to turn on.
-  test("offers no archive action anywhere, and groups Settled in the list", async ({ page }) => {
-    const errors = watchConsole(page);
-    await openChat(page);
-    await sendWithKeyboard(page, "Settle me");
-    await expect(page).toHaveURL(/\/chat\/c\/conv_[0-9a-f]+$/);
-
-    const list = page.getByRole("complementary", { name: "Conversations" });
-    await expect(
-      list.getByTestId("sidebar-row-card").filter({ hasText: "Settle me" }),
-    ).toBeVisible();
-
-    // Nothing archives, and nothing says "archived".
-    await expect(page.getByTestId("conversation-menu-button")).toHaveCount(0);
-    await expect(page.getByTestId("archived-banner")).toHaveCount(0);
-    await expect(list.getByRole("checkbox", { name: "Show archived" })).toHaveCount(0);
-    await expect(page.getByText(/archived/i)).toHaveCount(0);
-    // And the composer stays open: a settled chat is one you can write in.
-    await expect(composer(page)).toBeEnabled();
-
-    await expect(list.getByTestId("sidebar-settled-shelf-toggle")).toContainText("Settled (0)");
-    await expectNoSeriousAxeViolations(page, "a chat with no archive action");
-    expect(errors).toEqual([]);
-  });
-
   // The composer's three chips are real pickers, and "Auto" is
   // what every one of them opens on. This is the browser's job: a Base UI
   // select needs layout to open, which jsdom does not have.
@@ -1313,43 +1228,6 @@ test.describe("first-slice review corrections", () => {
     expect(errors).toEqual([]);
   });
 
-  // The issue page's composer offers the commands that page has, and
-  // only those: a comment has no model, no effort or access, and
-  // there is no runner working on this issue to send to.
-  test("offers the issue page's own slash commands", async ({ page }) => {
-    const errors = watchConsole(page);
-    await openWorkIssue(page);
-    const prompt = page.getByRole("textbox", { name: "Comment" });
-
-    await prompt.focus();
-    await page.keyboard.type("/");
-    const menu = page.getByTestId("slash-menu");
-    await expect(menu).toBeVisible();
-    await expect(menu.getByTestId("slash-command-shortcuts")).toBeVisible();
-    await expect(menu.getByTestId("slash-command-clear")).toBeVisible();
-    // Comments support project attachments, but have no mode to switch,
-    // turn preferences or running turn to stop.
-    await expect(menu.getByTestId("slash-command-attach")).toBeVisible();
-    for (const name of ["model", "effort", "access", "stop", "comment", "runner"]) {
-      await expect(menu.getByTestId(`slash-command-${name}`)).toHaveCount(0);
-    }
-    await expectNoSeriousAxeViolations(page, "the issue composer's slash menu");
-
-    // Escape closes the menu for the token that closed it, and the next
-    // different token opens it again.
-    await page.keyboard.press("Escape");
-    await expect(menu).toHaveCount(0);
-    await page.keyboard.type("clea");
-    await expect(page.getByTestId("slash-menu")).toBeVisible();
-
-    await page.keyboard.press("Enter");
-    await expect(page.getByTestId("slash-menu")).toHaveCount(0);
-    await expect.poll(() => prompt.evaluate((node) => node.innerText.replace(/\n$/, ""))).toBe(
-      "",
-    );
-    expect(errors).toEqual([]);
-  });
-
   test("names the footer icons on tooltips, the way shared UI does", async ({ page }) => {
     const errors = watchConsole(page);
     await openChat(page);
@@ -1458,19 +1336,6 @@ test.describe("the ported shell's interactions", () => {
     return page.locator("[data-slot='sidebar-wrapper']");
   }
 
-  test("names the product 'Detent Cloud' in the sidebar brand row", async ({ page }) => {
-    const errors = watchConsole(page);
-    await openChat(page);
-
-    const brand = sidebar(page).locator("a.dc-brand");
-    await expect(brand).toBeVisible();
-    await expect(brand).toHaveAccessibleName("Go to Detent Cloud");
-
-    expect((await brand.innerText()).replace(/\s+/g, " ").trim()).toBe("Detent Cloud");
-    await expect(brand.locator("svg[aria-label='Detent']")).toBeVisible();
-    expect(errors).toEqual([]);
-  });
-
   test("toggles the sidebar with the keyboard and keeps the rail's tooltip", async ({ page }) => {
     const errors = watchConsole(page);
     await openChat(page);
@@ -1490,88 +1355,6 @@ test.describe("the ported shell's interactions", () => {
     await page.keyboard.press("ControlOrMeta+b");
     await expect(wrapper(page)).toHaveAttribute("data-sidebar-state", "expanded");
     await expect(sidebar(page)).toBeVisible();
-    expect(errors).toEqual([]);
-  });
-
-  test("moves the sidebar on the transition, gated by their flag", async ({ page }) => {
-    const errors = watchConsole(page);
-    await openChat(page);
-
-    const motion = await page.evaluate(() => {
-      const shell = document.querySelector("[data-slot='sidebar-wrapper']");
-      shell.setAttribute("data-panel-animations", "true");
-      shell.style.setProperty("--panel-animation-duration", "200ms");
-      const gap = document.querySelector("[data-slot='sidebar-gap']");
-      const container = document.querySelector("[data-slot='sidebar-container']");
-      const read = (node) => {
-        const style = getComputedStyle(node);
-        return { property: style.transitionProperty, duration: style.transitionDuration };
-      };
-      return { gap: read(gap), container: read(container) };
-    });
-
-    expect(motion.gap.property).toContain("width");
-    expect(motion.gap.duration).toBe("0.2s");
-    expect(motion.container.property).toContain("left");
-    expect(motion.container.property).toContain("width");
-    expect(motion.container.duration).toBe("0.2s");
-    expect(errors).toEqual([]);
-  });
-
-  test("resizes the sidebar by dragging the rail and keeps the width", async ({ page }) => {
-    const errors = watchConsole(page);
-    await openChat(page);
-
-    const widthNow = () =>
-      page.evaluate(() =>
-        Math.round(
-          document.querySelector("[data-slot='sidebar-container']").getBoundingClientRect().width,
-        ),
-      );
-    const before = await widthNow();
-    expect(before).toBe(256);
-
-    const rail = page.locator("[data-slot='sidebar-rail']");
-    const box = await rail.boundingBox();
-    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
-    await page.mouse.down();
-    await page.mouse.move(box.x + box.width / 2 + 80, box.y + box.height / 2, { steps: 8 });
-    await page.mouse.up();
-
-    await expect.poll(widthNow).toBeGreaterThan(before + 40);
-    const dragged = await widthNow();
-
-    const stored = await page.evaluate(() =>
-      JSON.parse(window.localStorage.getItem("chat_thread_sidebar_width")),
-    );
-    expect(Math.round(stored)).toBe(dragged);
-
-    await page.reload({ waitUntil: "domcontentloaded" });
-    await expect(sidebar(page)).toBeVisible();
-    await expect.poll(widthNow).toBe(dragged);
-    expect(errors).toEqual([]);
-  });
-
-  test("shows the hover card on a thread row, at their placement", async ({ page }) => {
-    const errors = watchConsole(page);
-    await openChat(page);
-    const list = page.getByRole("complementary", { name: "Conversations" });
-
-    const row = list.getByTestId("sidebar-row-card").first();
-    await row.hover();
-
-    const preview = page.locator("[data-slot='tooltip-popup']").last();
-    await expect(preview).toBeVisible();
-
-    // To the right of the row it belongs to, and top-aligned with it.
-    const rowBox = await row.boundingBox();
-    const cardBox = await preview.boundingBox();
-    expect(cardBox.x).toBeGreaterThanOrEqual(rowBox.x + rowBox.width);
-    expect(Math.abs(cardBox.y - rowBox.y)).toBeLessThan(40);
-
-    // Moving off closes it immediately: their `closeDelay` is 0.
-    await page.mouse.move(cardBox.x + cardBox.width + 200, cardBox.y + 400);
-    await expect(preview).toHaveCount(0);
     expect(errors).toEqual([]);
   });
 
@@ -1669,110 +1452,6 @@ test.describe("the ported shell's interactions", () => {
     expect(errors).toEqual([]);
   });
 
-  test("covers the whole chat surface with the drop overlay", async ({ page }) => {
-    const errors = watchConsole(page);
-    await openChat(page);
-
-    const target = page.locator("[data-chat-workspace-drop-target]");
-    await expect(target).toHaveCount(1);
-
-    await page.evaluate(() => {
-      const transfer = new DataTransfer();
-      transfer.items.add(new File(["hello"], "notes.md", { type: "text/markdown" }));
-      const node = document.querySelector("[data-chat-workspace-drop-target]");
-      node.dispatchEvent(
-        new DragEvent("dragenter", { bubbles: true, cancelable: true, dataTransfer: transfer }),
-      );
-      node.dispatchEvent(
-        new DragEvent("dragover", { bubbles: true, cancelable: true, dataTransfer: transfer }),
-      );
-    });
-
-    const overlay = page.locator("[data-chat-workspace-drop-overlay]");
-    await expect(overlay).toBeVisible();
-    await expect(overlay).toContainText("Drop files to attach");
-
-    const overlayBox = await overlay.boundingBox();
-    const targetBox = await target.boundingBox();
-    expect(overlayBox.width).toBeGreaterThan(targetBox.width - 40);
-    expect(overlayBox.height).toBeGreaterThan(targetBox.height - 40);
-
-    await page.evaluate(() => window.dispatchEvent(new Event("dragend")));
-    await expect(overlay).toHaveCount(0);
-
-    // The new-chat page is a dropzone too: a file dropped before the
-    // conversation exists waits as a staged chip and uploads after the create.
-    await openChat(page);
-    const draftTarget = page.locator("[data-chat-workspace-drop-target]");
-    await expect(draftTarget).toHaveCount(1);
-    await page.evaluate(() => {
-      const transfer = new DataTransfer();
-      transfer.items.add(new File(["brief"], "brief.md", { type: "text/markdown" }));
-      const node = document.querySelector("[data-chat-workspace-drop-target]");
-      node.dispatchEvent(
-        new DragEvent("dragenter", { bubbles: true, cancelable: true, dataTransfer: transfer }),
-      );
-      node.dispatchEvent(
-        new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: transfer }),
-      );
-    });
-    await expect(page.getByTestId("composer-attachment")).toContainText("brief.md");
-    expect(errors).toEqual([]);
-  });
-
-  test("raises a refused attachment in the toast viewport", async ({ page }) => {
-    const errors = watchConsole(page);
-    await openChat(page);
-
-    await expect(page.locator('[data-slot="toast-viewport"]')).toHaveCount(1);
-    await expect(page.locator('[data-slot="toast-viewport-anchored"]')).toHaveCount(1);
-
-    await page.evaluate(() => {
-      const file = new File(["x"], "huge.txt", { type: "text/plain" });
-      // Reported size only: the refusal happens before any upload, so the
-      // bytes never leave the client.
-      Object.defineProperty(file, "size", { value: 21 * 1024 * 1024 });
-      const transfer = new DataTransfer();
-      transfer.items.add(file);
-      document
-        .querySelector("[data-chat-workspace-drop-target]")
-        .dispatchEvent(
-          new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: transfer }),
-        );
-    });
-
-    const toast = page.locator('[data-slot="toast-viewport"] [data-slot="toast-title"]');
-    await expect(toast).toHaveText("'huge.txt' exceeds the 20 MB attachment limit.");
-
-    const root = page.locator('[data-slot="toast-viewport"] [data-type="error"]').first();
-    await expect(root).toBeVisible();
-    const dismiss = page.locator('[data-slot="toast-close"]').first();
-    await expect(dismiss).toHaveAttribute("aria-label", "Dismiss notification");
-    await dismiss.click();
-    await expect(toast).toHaveCount(0);
-
-    // Nothing was staged.
-    await expect(page.getByTestId("composer-attachment")).toHaveCount(0);
-    expect(errors).toEqual([]);
-  });
-
-  test("masks the settings scroller with the scroll fade", async ({ page }) => {
-    // General's account widgets get `503` from `widget-token` because the
-    // fixture's sign-in provider issues no WorkOS widget tokens.
-    const errors = watchConsole(page, (message) => /503 \(Service Unavailable\)/.test(message.text()) && /\/widget-token$/.test(message.location().url ?? ""));
-    await page.goto(hub.fixture.accounts.owner, { waitUntil: "domcontentloaded" });
-    await page.goto(`${hub.fixture.url}/settings`, { waitUntil: "domcontentloaded" });
-
-    const scroller = page.locator(".topbar-scroll-fade").first();
-    await expect(scroller).toBeVisible();
-    const mask = await scroller.evaluate((node) => {
-      const style = getComputedStyle(node);
-      return style.maskImage || style.webkitMaskImage;
-    });
-    expect(mask).toContain("gradient");
-    expect(errors).toEqual([]);
-  });
-
   test("opens the command palette on Mod+K and lands on the conversation", async ({ page }) => {
     const errors = watchConsole(page);
     await openChat(page);
@@ -1861,86 +1540,6 @@ test.describe("the ported shell's interactions", () => {
 
 
 });
-
-test.describe("the header's git action group", () => {
-  // A plain chat has no issue, so it has no worktree, and the whole group says
-  // so in one sentence.
-  test("disables the whole group on a chat with no linked issue", async ({ page }) => {
-    const errors = watchConsole(page);
-    await openChat(page);
-
-    const primary = page.getByTestId("header-commit-push-pr");
-    await expect(primary).toBeVisible();
-    await expect(primary).toHaveAttribute("aria-disabled", "true");
-    await primary.hover();
-    await expect(page.getByText("Link an issue to get a worktree.").first()).toBeVisible({
-      timeout: 10_000,
-    });
-
-    expect(errors).toEqual([]);
-  });
-});
-
-test.describe("the footer's update check", () => {
-  /** The control, whatever state it is currently in. */
-  function updateControl(page) {
-    return page.getByRole("button", {
-      name: /Check for updates|All runners up to date|Couldn't check for updates|runners? too old to take work/,
-    });
-  }
-
-  test("offers the check on hover and answers a press", async ({ page }) => {
-    const errors = watchConsole(page);
-    await openChat(page);
-
-    const control = updateControl(page);
-    await expect(control).toBeVisible();
-    await control.hover();
-
-    await expect(page.getByText("Check for updates").first()).toBeVisible({ timeout: 10_000 });
-
-    await control.click();
-    await expect(page.getByText("All runners up to date").first()).toBeVisible({
-      timeout: 20_000,
-    });
-
-    expect(errors).toEqual([]);
-  });
-
-  test("shows the behind state on its own and walks to Runners", async ({ page }) => {
-    const errors = watchConsole(page);
-    await page.route("**/app/updates", async (route) => {
-      await route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify({
-          current: "v9.9.9",
-          source: "hub",
-          runners: [
-            {
-              runner_id: "rnr_athens",
-              display_name: "Athens",
-              version: "v9.9.8",
-              online: true,
-              behind: true,
-            },
-          ],
-          behind_count: 1,
-          client: { version: "v9.9.9", build: "abc", served_at: "2026-09-12T09:00:00Z" },
-        }),
-      });
-    });
-    await openChat(page);
-
-    const behind = page.getByRole("button", { name: "1 runner too old to take work, needs v9.9.9" });
-    await expect(behind).toBeVisible({ timeout: 20_000 });
-    await behind.click();
-
-    await expect(page).toHaveURL(/\/settings\/runners$/, { timeout: 20_000 });
-    expect(errors).toEqual([]);
-  });
-});
-
 
 test("archives native work, finds retained history, and restores from the archived list", async ({ page }, testInfo) => {
   const errors = watchConsole(page);

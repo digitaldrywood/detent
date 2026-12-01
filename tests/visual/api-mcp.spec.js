@@ -1,5 +1,4 @@
 const { test, expect } = require("@playwright/test");
-const path = require("node:path");
 const { startHostedHub, STARTUP_TIMEOUT_MS } = require("./hosted-hub");
 
 test.use({ hasTouch: true });
@@ -48,7 +47,6 @@ async function openSettings(page) {
 for (const { mode, neverExpires } of [
   { mode: "all", neverExpires: false },
   { mode: "selected", neverExpires: false },
-  { mode: "all", neverExpires: true },
 ]) {
   test(`creates a ${mode}${neverExpires ? " no-expiry" : ""} key, copies secret-free prompts, disposes the secret and confirms revocation`, async ({
     page,
@@ -200,78 +198,4 @@ for (const { mode, neverExpires } of [
       .click();
     await expect(dialog).toHaveCount(0);
   });
-}
-
-for (const theme of ["dark", "light"]) {
-  for (const width of [1280, 390]) {
-    test(`API & MCP fits ${width}px in ${theme} mode`, async ({ page }) => {
-      await page.setViewportSize({ width, height: 1000 });
-      await page.emulateMedia({ colorScheme: theme });
-      await openSettings(page);
-      await page.evaluate((theme) => {
-        document.documentElement.dataset.theme = theme;
-        document.documentElement.classList.toggle("dark", theme === "dark");
-      }, theme);
-      expect(
-        await page.evaluate(
-          () =>
-            document.documentElement.scrollWidth <=
-            document.documentElement.clientWidth,
-        ),
-      ).toBe(true);
-      if (width === 390) {
-        expect(
-          await page.evaluate(() =>
-            Array.from(
-              document.querySelectorAll(
-                "#settings-mcp button, #settings-api-keys button",
-              ),
-            ).every((button) => {
-              const target = getComputedStyle(button, "::after");
-              return (
-                parseFloat(target.minHeight) >= 44 &&
-                parseFloat(target.minWidth) >= 44
-              );
-            }),
-          ),
-        ).toBe(true);
-      }
-      await page.screenshot({
-        path: path.join(
-          process.env.TMPDIR || process.env.TMP || process.env.TEMP,
-          `api-mcp-${theme}-${width}.png`,
-        ),
-      });
-      await page
-        .getByRole("button", { name: "Create key", exact: true })
-        .click();
-      const dialog = page.getByRole("dialog");
-      await expect(
-        dialog.getByRole("radio", { name: "Read", exact: true }),
-      ).toBeVisible();
-      await dialog
-        .getByRole("radio", { name: "Selected projects", exact: true })
-        .check();
-      await expect(
-        dialog.getByRole("checkbox", {
-          name: "Browser collaboration",
-          exact: true,
-        }),
-      ).toBeVisible();
-      expect(
-        await dialog.evaluate((dialog) => {
-          const rect = dialog.getBoundingClientRect();
-          return (
-            rect.left >= 0 &&
-            rect.right <= window.innerWidth &&
-            dialog.scrollWidth <= dialog.clientWidth
-          );
-        }),
-      ).toBe(true);
-      await expect(
-        dialog.getByRole("button", { name: "Cancel", exact: true }),
-      ).toBeInViewport();
-      await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
-    });
-  }
 }

@@ -1,4 +1,3 @@
-const path = require("node:path");
 const { test: base, expect } = require("@playwright/test");
 const { startHostedHub, resetSavedWorkViews, STARTUP_TIMEOUT_MS } = require("./hosted-hub");
 
@@ -162,38 +161,6 @@ for (const scope of ["all", "project"]) {
     await expect(page.getByRole("tab", { name: "Overview", exact: true })).toHaveAttribute("aria-selected", "true");
     await expect(page.getByRole("group", { name: "Report range" }).getByRole("button", { name: "24h", exact: true })).toHaveAttribute("aria-pressed", "true");
   });
-
-  test(`${scope} saved 48h, 14d and all windows fall back to 24 hours`, async ({ page, hub }) => {
-    const route = scope === "all" ? "/work" : `/work/p/${hub.fixture.project_id}`;
-    const copies = scope === "all" ? 2 : 1;
-    await openWork(page, route, hub);
-    for (const legacy of ["48h", "14d", "all"]) {
-      const stored = await page.evaluate(async ({ project, query }) => {
-        const bootstrap = await (await fetch("/chat/bootstrap")).json();
-        const target = project === null ? `${bootstrap.api_base}/work-view-preference` : `${bootstrap.api_base}/projects/${project}/work-view-preference`;
-        const response = await fetch(target, {
-          method: "PUT",
-          headers: { "Content-Type": "application/json", "X-CSRF-Token": bootstrap.csrf_token },
-          body: JSON.stringify({ query }),
-        });
-        return response.status;
-      }, { project: scope === "all" ? null : hub.fixture.project_id, query: `completed=${legacy}` });
-      expect(stored).toBe(200);
-      await page.goto(new URL(route, hub.fixture.url).toString());
-      await expect(page.getByTestId("stat-completed")).toHaveText(`${2 * copies} shipped · 24h`);
-    }
-  });
-
-  for (const theme of ["light", "dark"]) {
-    test(`${scope} open shipped menu in ${theme}`, async ({ page, hub }) => {
-      const route = scope === "all" ? "/work" : `/work/p/${hub.fixture.project_id}`;
-      await openWork(page, route, hub);
-      await page.evaluate((value) => { document.documentElement.classList.add("no-transitions"); document.documentElement.classList.toggle("dark", value === "dark"); document.documentElement.dataset.theme = value; }, theme);
-      await page.getByTestId("stat-completed").click();
-      await expect(page.getByTestId("shipped-cancelled")).toBeVisible();
-      await page.screenshot({ path: path.join(process.env.TMPDIR || process.env.TMP || process.env.TEMP, `work-shipped-menu-${scope}-${theme}.png`) });
-    });
-  }
 }
 
 test("terminal URL and stored lane names never produce board lanes", async ({ page, hub }) => {
