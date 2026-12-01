@@ -21,10 +21,14 @@ import (
 var ErrUnsafe = errors.New("checkpoint could not be safely published")
 
 var (
-	lineContinuationPattern = regexp.MustCompile(`\\\r?\n[ \t]*|["'\x60][ \t]*(?:[+.][ \t]*)?(?:\r?\n[ \t]*)+(?:[+.][ \t]*)?["'\x60]`)
-	encodedLineBreakPattern = regexp.MustCompile(`\\+(?:[rn]|u000[aAdD]|x0[aAdD])|&#0*(?:10|13);|&#[xX]0*[aAdD];|%0[aAdD]`)
-	pemPrivateKeyPattern    = regexp.MustCompile(`-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----[\s"'+,]+(?:[A-Za-z0-9-]+:[^\r\n]*[\s"'+,]+)*(?:[A-Za-z0-9+/=]{16,}|(?:[A-Za-z0-9+/=]{4,}[\s"'+,]+){2,}[A-Za-z0-9+/=]{4,}|-----END (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----)`)
-	secretPattern           = regexp.MustCompile(`(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|AKIA[A-Z0-9]{16}|sk-proj-[A-Za-z0-9_-]{30,})`)
+	lineContinuationPattern   = regexp.MustCompile(`\\\r?\n[ \t]*|["'\x60][ \t]*(?:[+.][ \t]*)?(?:\r?\n[ \t]*)+(?:[+.][ \t]*)?["'\x60]`)
+	encodedLineBreakPattern   = regexp.MustCompile(`\\+(?:[rn]|u000[aAdD]|x0[aAdD])|&#0*(?:10|13);|&#[xX]0*[aAdD];|%0[aAdD]`)
+	encodedBase64SlashPattern = regexp.MustCompile(`\\+/|\\+(?:u002[fF]|x2[fF])|&#0*47;|&#[xX]0*2[fF];|%2[fF]`)
+	encodedBase64PlusPattern  = regexp.MustCompile(`\\+\+|\\+(?:u002[bB]|x2[bB])|&#0*43;|&#[xX]0*2[bB];|%2[bB]`)
+	encodedBase64EqualPattern = regexp.MustCompile(`\\+=|\\+(?:u003[dD]|x3[dD])|&#0*61;|&#[xX]0*3[dD];|%3[dD]`)
+	pemPrivateKeyBlockPattern = regexp.MustCompile(`(?s)-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----.*?\S.*?-----END (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----`)
+	pemPrivateKeyPattern      = regexp.MustCompile(`-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----[\s"'+,]+(?:[A-Za-z0-9-]+:[^\r\n]*[\s"'+,]+)*(?:[A-Za-z0-9+/=]{16,}|(?:[A-Za-z0-9+/=]{4,}[\s"'+,]+){2,}[A-Za-z0-9+/=]{4,}|-----END (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----)`)
+	secretPattern             = regexp.MustCompile(`(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|AKIA[A-Z0-9]{16}|sk-proj-[A-Za-z0-9_-]{30,})`)
 )
 
 type Selection struct {
@@ -244,6 +248,12 @@ func containsPEMPrivateKey(content string) bool {
 	}
 	normalized := lineContinuationPattern.ReplaceAllString(content, "")
 	normalized = encodedLineBreakPattern.ReplaceAllString(normalized, "\n")
+	if pemPrivateKeyBlockPattern.MatchString(normalized) {
+		return true
+	}
+	normalized = encodedBase64SlashPattern.ReplaceAllString(normalized, "/")
+	normalized = encodedBase64PlusPattern.ReplaceAllString(normalized, "+")
+	normalized = encodedBase64EqualPattern.ReplaceAllString(normalized, "=")
 	return pemPrivateKeyPattern.MatchString(normalized)
 }
 
