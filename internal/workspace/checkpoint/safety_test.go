@@ -202,3 +202,68 @@ func TestHistoryDeduplicatesBlobsAndValidatesRawModes(t *testing.T) {
 		})
 	}
 }
+
+func TestBlobEncodedPEMPrivateKeys(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name    string
+		content string
+		wantErr error
+	}{
+		{
+			name:    "xml decimal lf entity",
+			content: "<config><key>-----BEGIN " + "PRIVATE KEY-----&#10;" + strings.Repeat("F", 32) + "&#10;-----END PRIVATE KEY-----</key></config>",
+			wantErr: ErrUnsafe,
+		},
+		{
+			name:    "xml hex lf entity",
+			content: `<config key="-----BEGIN RSA ` + `PRIVATE KEY-----&#x0a;` + strings.Repeat("G", 32) + `&#x0a;-----END RSA PRIVATE KEY-----"/>`,
+			wantErr: ErrUnsafe,
+		},
+		{
+			name:    "xml uppercase hex entity",
+			content: `<config key="-----BEGIN EC ` + `PRIVATE KEY-----&#xA;` + strings.Repeat("H", 32) + `&#xD;&#xA;-----END EC PRIVATE KEY-----"/>`,
+			wantErr: ErrUnsafe,
+		},
+		{
+			name:    "xml decimal crlf entities",
+			content: "<config><key>-----BEGIN " + "PRIVATE KEY-----&#13;&#10;" + strings.Repeat("I", 32) + "&#13;&#10;-----END PRIVATE KEY-----</key></config>",
+			wantErr: ErrUnsafe,
+		},
+		{
+			name:    "xml encrypted pem header entities",
+			content: "<config><key>-----BEGIN RSA " + "PRIVATE KEY-----&#10;Proc-Type: 4,ENCRYPTED&#10;DEK-Info: AES-128-CBC,0123456789ABCDEF&#10;&#10;" + strings.Repeat("J", 32) + "&#10;</key></config>",
+			wantErr: ErrUnsafe,
+		},
+		{
+			name:    "url encoded line breaks",
+			content: "key=-----BEGIN " + "PRIVATE KEY-----%0a" + strings.Repeat("K", 32) + "%0D%0A",
+			wantErr: ErrUnsafe,
+		},
+		{
+			name:    "bare pem header with xml entity",
+			content: "<config><key>-----BEGIN " + "PRIVATE KEY-----&#10;</key></config>",
+			wantErr: nil,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			git := func(_ context.Context, args ...string) (string, error) {
+				switch args[0] {
+				case "ls-tree":
+					return "100644 blob hash\tconfig.xml\x00", nil
+				case "cat-file":
+					return tt.content, nil
+				default:
+					t.Fatalf("unexpected git command %v", args)
+					return "", nil
+				}
+			}
+			err := Blob(t.Context(), git, "commit:", "config.xml")
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("Blob() error = %v, want %v", err, tt.wantErr)
+			}
+		})
+	}
+}

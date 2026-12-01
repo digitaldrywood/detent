@@ -327,10 +327,8 @@ func Alternative(ctx context.Context, git GitRunner, blob string) error {
 	if err != nil {
 		return err
 	}
-	for _, match := range secretPattern.FindAllString(data, -1) {
-		if !syntheticRedactionFixture(match) {
-			return fmt.Errorf("%w: possible credential in content alternative", ErrUnsafe)
-		}
+	if containsSecret(data) {
+		return fmt.Errorf("%w: possible credential in content alternative", ErrUnsafe)
 	}
 	return nil
 }
