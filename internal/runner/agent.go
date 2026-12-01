@@ -1236,17 +1236,17 @@ func (r *Runner) runAgentTurn(
 	var observe func(func(context.Context) error)
 	var finishObservations func() error
 	updates := runRequest
-	artifactWriter, _ := runRequest.Execution.(spooledArtifactExecution)
+	artifactWriter, canSpool := runRequest.Execution.(spooledArtifactExecution)
 	if runRequest.Execution != nil && backendKind == config.AgentBackendCodex {
 		turnCtx, observe, finishObservations = runobserve.Start(ctx, ErrExecutionAuthorityUnavailable, func(err error) {
 			r.logger.Warn("turn observation deferred", "issue_id", runRequest.Issue.ID, "error", err)
 		})
 	}
 	var interventions []tracker.ExecutionLoopIntervention
-	loopOwner, _ := runRequest.Execution.(interface {
+	loopOwner, ownsLoop := runRequest.Execution.(interface {
 		RecordLoopIntervention(context.Context, tracker.ExecutionLoopIntervention) error
 	})
-	if turnRequest.DetectToolLoops && runRequest.checklistRevision != "" && loopOwner != nil {
+	if turnRequest.DetectToolLoops && runRequest.checklistRevision != "" && ownsLoop {
 		turnRequest.RecordLoopIntervention = func(event tracker.ExecutionLoopIntervention) {
 			event.Revision = runRequest.checklistRevision
 			if len(interventions) == progresscheck.ToolLoopWindow {
@@ -1316,7 +1316,7 @@ func (r *Runner) runAgentTurn(
 		}
 		r.logAgentUpdate(runRequest, detentSessionID, update)
 		if artifacts, ok := runRequest.Execution.(ArtifactExecution); ok && update.Delta != "" {
-			if observe != nil && artifactWriter != nil && runRequest.artifactSpool != nil {
+			if observe != nil && canSpool && runRequest.artifactSpool != nil {
 				runRequest.artifactSpool.chunks++
 				observe(func(ctx context.Context) error { return artifactWriter.SpoolArtifactLog(ctx, update.Delta) })
 			} else if err := artifacts.ArtifactLog(updateCtx, update.Delta); err != nil {
@@ -2249,7 +2249,7 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 		if !ok {
 			return RunResult{}, fmt.Errorf("%w: workspace cannot prepare the recovered phase for rework", ErrNativeRecoveryRequired)
 		}
-		preparedRework, err = r.prepareRunRework(ctx, req, preparer, info, workspaceIssue, req.Execution.(PhaseReceiptExecution).VerifyPhaseAuthority)
+		preparedRework, err = r.prepareRunRework(ctx, req, preparer, info, workspaceIssue, req.verifyPhaseAuthority)
 		if err != nil {
 			return RunResult{}, err
 		}
@@ -2409,6 +2409,7 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 			return RunResult{}, fmt.Errorf("%w: review source changed before finalization", ErrNativeRecoveryRequired)
 		}
 	}
+	phased, hasPhaseProvider := req.Execution.(phasedProviderExecution)
 	planPhase := mode == RunModeImplement && req.Admission == nil && !publicationRecovery && reviewRecovery == nil && turnRecovery == nil && req.phaseContinuation != nil && req.phaseContinuation.Plan != nil
 	if !planPhase {
 		if admission, refused, err := admitImplementation(startedAt); refused || err != nil {
@@ -2421,8 +2422,7 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 		start := req.Execution.Start
 
 		if planPhase {
-			phased, ok := req.Execution.(phasedProviderExecution)
-			if !ok {
+			if !hasPhaseProvider {
 				return RunResult{}, errors.New("native planning requires a fenced phase provider")
 			}
 			start = phased.StartPhased
@@ -2551,11 +2551,11 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 			afterRunPending = false
 			return admission, err
 		}
-		if err := req.Execution.(phasedProviderExecution).SetPhaseProvider(ctx, providercapacity.Requirement{Role: role, Backend: selection.BackendID, Model: effectiveModel("", sessionModel, "provider_default")}); err != nil {
+		if err := phased.SetPhaseProvider(ctx, providercapacity.Requirement{Role: role, Backend: selection.BackendID, Model: effectiveModel("", sessionModel, "provider_default")}); err != nil {
 			afterRunPending = false
 			return RunResult{}, err
 		}
-		if err := req.Execution.(PhaseReceiptExecution).VerifyPhaseAuthority(ctx); err != nil {
+		if err := req.verifyPhaseAuthority(ctx); err != nil {
 			afterRunPending = false
 			return RunResult{}, err
 		}
@@ -2617,7 +2617,8 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 		if reviewRecovery != nil || turnRecovery != nil {
 			sessionErr = r.finishSession(ctx, sessionID, sessionStarted, req.WorkAttemptID, req.Issue, startedAt, r.now(), result, sessionModel, backendConfig.Kind, 0, AgentTurnResult{}, 0)
 		}
-		repair, needsRepair := err.(*sourceRepair)
+		var repair *sourceRepair
+		needsRepair := errors.As(err, &repair)
 		if !needsRepair || sessionErr != nil {
 			return result, errors.Join(err, sessionErr)
 		}
@@ -2626,7 +2627,7 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 		}
 		if repair.incomplete != nil {
 			if req.phaseReceipts {
-				if err := req.Execution.(PhaseReceiptExecution).VerifyPhaseAuthority(ctx); err != nil {
+				if err := req.verifyPhaseAuthority(ctx); err != nil {
 					return result, errors.Join(repair, err)
 				}
 			}
@@ -2662,7 +2663,7 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 			if precheck.Status == "" {
 				authorize := req.Execution.Validate
 				if req.phaseReceipts && landingRework {
-					authorize = req.Execution.(PhaseReceiptExecution).VerifyPhaseAuthority
+					authorize = req.verifyPhaseAuthority
 				}
 				precheck, err = r.prepareRunRework(ctx, req, preparer, info, workspaceIssue, authorize)
 				if err != nil {
@@ -2936,7 +2937,7 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 			r.logWorkerEvent(req.Issue, "worker_round_deadline", "phase", "implement", "provider_timeout", providerTimeout)
 			retry := r.roundRetry(sessionCtx, req, "implement", providerTimeout, &deadlines, retryDelay)
 			validate := func(ctx context.Context) error {
-				return progresscheck.AwaitRoundAuthority(ctx, req.Execution.(PhaseReceiptExecution).VerifyPhaseAuthority, retry)
+				return progresscheck.AwaitRoundAuthority(ctx, req.verifyPhaseAuthority, retry)
 			}
 			assessment, verdictErr := r.decideRound(sessionCtx, req, runWorkspace, info, workspaceIssue, "implement", deadlines.Evidence(), execution.result, execution.err, false, retry)
 			if verdictErr != nil {
@@ -3212,7 +3213,8 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 			var err error
 			resume := AgentResume{ThreadID: turnResult.ThreadID, SessionID: turnResult.SessionID}
 			cleanupWorkspace, err = r.prepareExecutionCompletion(afterRunCtx, req, runWorkspace, info, workspaceIssue, resume, result.TurnStarted)
-			repair, needsRepair := err.(*sourceRepair)
+			var repair *sourceRepair
+			needsRepair := errors.As(err, &repair)
 			if turnErr == nil && needsRepair && (repair.incomplete == nil || sourceBudgetRemaining(ctx) != 0 && !agentResumeEmpty(resume)) {
 				err = errors.Join(executionCancellation(req), context.Cause(ctx), req.Execution.Validate(ctx))
 				if err == nil {
@@ -3230,7 +3232,7 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 				}
 				if err == nil && repair.incomplete != nil {
 					if req.phaseReceipts {
-						err = req.Execution.(PhaseReceiptExecution).VerifyPhaseAuthority(ctx)
+						err = req.verifyPhaseAuthority(ctx)
 					}
 					correctionPrompt = sourceFinalizationPrompt(repair.incomplete.Status)
 				}

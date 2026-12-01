@@ -74,6 +74,17 @@ func (e *sourceRepair) Error() string { return e.err.Error() }
 func (e *sourceRepair) Unwrap() error { return e.err }
 
 type PhaseReceiptExecution = runworkspace.PhaseReceiptExecution
+
+var ErrPhaseReceiptsUnavailable = errors.New("phase receipts unavailable")
+
+func (req RunRequest) verifyPhaseAuthority(ctx context.Context) error {
+	execution, ok := req.Execution.(PhaseReceiptExecution)
+	if !ok {
+		return ErrExecutionAuthorityUnavailable
+	}
+	return execution.VerifyPhaseAuthority(ctx)
+}
+
 type itemPhaseWorkspace = runworkspace.PhasePublisher
 
 func requiresPublishedChangeRecovery(recovery tracker.NativeRecovery, continuation *tracker.NativePhaseContinuation) bool {
@@ -171,7 +182,11 @@ func publishItemPhase(ctx context.Context, req RunRequest, backend workspace.Bac
 			return failedStep("publication", err)
 		}
 	}
-	source, err := runworkspace.PublishPhase(ctx, req.Execution.(PhaseReceiptExecution), backend, info, issue, req.phaseContinuation, phase, input)
+	execution, ok := req.Execution.(PhaseReceiptExecution)
+	if !ok {
+		return failedStep("publication", ErrExecutionAuthorityUnavailable)
+	}
+	source, err := runworkspace.PublishPhase(ctx, execution, backend, info, issue, req.phaseContinuation, phase, input)
 	if req.publishedPhaseSource != nil && source.HeadSHA != "" {
 		*req.publishedPhaseSource = source
 	}

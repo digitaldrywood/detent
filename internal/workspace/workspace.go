@@ -457,8 +457,6 @@ func ReconfigureBackendContext(ctx context.Context, current Backend, kind string
 		uses = previous.uses
 		if next, ok := backend.(*LocalGit); ok {
 			next.createMu = previous.createMu
-			if next.sourceRoot == previous.sourceRoot {
-			}
 			if next.root == previous.root && next.sourceRoot == previous.sourceRoot {
 				next.cleanupInventory = previous.cleanupInventory
 			}
@@ -1924,9 +1922,9 @@ func (l *LocalGit) preserveFailedWorkspace(ctx context.Context, path string, cau
 			slog.Any("error", err),
 		)
 		if preserved {
-			return fmt.Errorf("%w; workspace quarantined at %q but failed to release its branch: %v", cause, quarantinePath, err)
+			return fmt.Errorf("%w; workspace quarantined at %q but failed to release its branch: %w", cause, quarantinePath, err)
 		}
-		return fmt.Errorf("%w; quarantine failed workspace %q: %v", cause, path, err)
+		return fmt.Errorf("%w; quarantine failed workspace %q: %w", cause, path, err)
 	}
 	if !preserved {
 		return cause

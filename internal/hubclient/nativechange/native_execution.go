@@ -31,6 +31,10 @@ import (
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
+type executionSupervisor struct {
+	lost func() bool
+}
+
 type nativeExecution struct {
 	phaseSource       *tracker.NativePhaseReceipt
 	phasePlanDigest   string
@@ -45,7 +49,7 @@ type nativeExecution struct {
 	workerCloseMu     sync.Mutex
 	cancelMu          sync.Mutex
 	reviewDone        <-chan struct{}
-	supervisor        context.Context
+	supervisor        *executionSupervisor
 	supervisionLost   bool
 	unretiredProvider bool
 	workers           []func(context.Context) error
@@ -241,7 +245,8 @@ func (e *nativeExecution) Guard(ctx context.Context) (context.Context, func(), e
 		return guarded, func() {}, runner.ErrExecutionAuthorityUnavailable
 	}
 	e.cancel = cancel
-	e.supervisor = guarded
+	supervisor := &executionSupervisor{lost: func() bool { return supervisorLost(guarded) }}
+	e.supervisor = supervisor
 	e.cancelMu.Unlock()
 	done := make(chan struct{})
 	go func() {
@@ -298,8 +303,8 @@ func (e *nativeExecution) Guard(ctx context.Context) (context.Context, func(), e
 	}()
 	return guarded, func() {
 		e.cancelMu.Lock()
-		if e.supervisor == guarded {
-			e.supervisionLost = e.supervisionLost || supervisorLost(guarded)
+		if e.supervisor == supervisor {
+			e.supervisionLost = e.supervisionLost || supervisor.lost()
 			e.supervisor = nil
 			e.cancel = nil
 		}

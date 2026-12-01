@@ -81,7 +81,11 @@ func (r *Runner) planPhaseAgent(ctx context.Context, req RunRequest, workflow co
 		}
 		projection = admission.budgetProjection
 	}
-	if err := req.Execution.(phasedProviderExecution).SetPhaseProvider(ctx, requirement); err != nil {
+	phased, ok := req.Execution.(phasedProviderExecution)
+	if !ok {
+		return nil, RunResult{}, errors.New("native planning requires a fenced phase provider")
+	}
+	if err := phased.SetPhaseProvider(ctx, requirement); err != nil {
 		return nil, RunResult{}, err
 	}
 	agentConfig := workflow.Config.EffectiveModelSelection().SessionAgent(workflow.Config.Agent, selected.Selection.Level)
