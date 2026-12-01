@@ -611,9 +611,7 @@ func TestNativeChangeRunCompletion(t *testing.T) {
 		{name: "a connector without a workflow keeps the ordinary path", change: &runpkg.NativeChange{}, plain: true, wantContinue: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			if !test.wantDirect {
-				t.Parallel()
-			}
+			t.Parallel()
 			issue := completionTransitionIssue(firstNonBlank(test.sourceState, "In Progress"), "")
 			if test.releaseDelivery {
 				issue.PRRepository = "https://github.com/example-org/example-project"

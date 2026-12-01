@@ -1572,47 +1572,6 @@ func staleMergingQueueIssues(issues []connector.Issue, cfg Config, state *State,
 	return queue
 }
 
-func activeMergeWorkerRepositories(state *State) map[string]struct{} {
-	if state == nil {
-		return nil
-	}
-	repositories := map[string]struct{}{}
-	for _, running := range state.Running {
-		repositories = consumeActiveMergeWorkerRepository(repositories, running.Issue)
-	}
-	if len(repositories) == 0 {
-		return nil
-	}
-	return repositories
-}
-
-func consumeActiveMergeWorkerRepository(repositories map[string]struct{}, issue connector.Issue) map[string]struct{} {
-	if !mergeWorkerIssue(issue) {
-		return repositories
-	}
-	return consumeMergeWorkerRepository(repositories, mergeWorkerRepositoryKey(issue))
-}
-
-func consumeMergeWorkerRepository(repositories map[string]struct{}, repository string) map[string]struct{} {
-	repository = strings.TrimSpace(repository)
-	if repository == "" {
-		return repositories
-	}
-	if repositories == nil {
-		repositories = map[string]struct{}{}
-	}
-	repositories[repository] = struct{}{}
-	return repositories
-}
-
-func mergeWorkerRepositoryConsumed(repositories map[string]struct{}, repository string) bool {
-	if repository == "" || len(repositories) == 0 {
-		return false
-	}
-	_, ok := repositories[repository]
-	return ok
-}
-
 func mergeWorkerRepositoryKey(issue connector.Issue) string {
 	return strings.ToLower(strings.TrimSpace(pullRequestRepository(issue)))
 }

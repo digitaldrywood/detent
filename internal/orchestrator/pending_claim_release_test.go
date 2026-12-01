@@ -22,10 +22,10 @@ func (e httpStatusError) HTTPStatusCode() int { return e.status }
 
 type releaseSequenceScheduling struct {
 	SchedulingSource
-	results    []error
-	calls      []string
-	calledIDs  []string
-	forgot     []string
+	results   []error
+	calls     []string
+	calledIDs []string
+	forgot    []string
 }
 
 func (s *releaseSequenceScheduling) ForgetClaim(id string) {

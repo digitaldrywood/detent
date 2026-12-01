@@ -77,67 +77,67 @@ type State struct {
 
 	CandidatesMissingVsTracker *int
 
-	RefreshSources           map[telemetry.RefreshSourceName]telemetry.RefreshSource
-	ManualRefresh            telemetry.RefreshAttempt
-	LastRunningReconcileAt   time.Time
-	LastWorkspaceCleanupAt   time.Time
-	WorkspaceRetention       []workspace.RetentionTotals
-	CleanupFailures          map[string]string
-	CleanupFailureAt         time.Time
-	RecentEvents             []telemetry.ActivityEvent
-	Auth                     connector.AuthHealth
-	StatusDrift              connector.StatusDrift
-	LaneSignalCandidates     []connector.Issue
-	BoardIssues              []connector.Issue
-	Pipeline                 []connector.Issue
-	AutoPromoteDecisions     map[string]AutoPromoteDecision
-	RequiredGates            map[string]telemetry.RequiredGate
-	Running                  map[string]Running
-	WorkAttempts             []telemetry.WorkAttempt
-	SchedulerDecisions       []telemetry.SchedulerDecision
-	DispatchEscalations      map[string]time.Time
-	DispatchStatus           store.ProjectDispatchStatus
-	Release                  releasepkg.Status
-	Claimed                  map[string]Claimed
-	Blocked                  map[string]Blocked
-	Completed                map[string]Completed
-	Retry                    map[string]Retry
-	orphanRetryQueue         list.List
-	orphanRetryEntries       map[string]*list.Element
-	MergeTimings             map[string]MergeTiming
-	mergeReservations        map[string]mergeReservation
-	mergeRecoveryChecked     map[string]bool
-	mergeSlotAcquisitions    []mergeSlotAcquisition
-	mergeSlotWarnings        map[string]time.Time
-	TransientCheckRetries    map[string]TransientCheckRetry
-	DependencyAutoUnblocks   map[string]DependencyAutoUnblockRecord
-	dependencyUnblockCursor  string
-	dependencyUnblockEarly   bool
-	BudgetRefusals           map[string]BudgetRefusal
-	PriorAttempts            map[string]runpkg.PriorAttempt
-	DispatchRecoveries       map[string]DispatchRecovery
-	StalenessWarnings        map[string]StalenessWarning
-	stalenessReminders       map[string]time.Time
-	TrackerUnavailable       *TrackerCondition
-	trackerEvidence          map[string]trackerAvailabilityEvidence
+	RefreshSources            map[telemetry.RefreshSourceName]telemetry.RefreshSource
+	ManualRefresh             telemetry.RefreshAttempt
+	LastRunningReconcileAt    time.Time
+	LastWorkspaceCleanupAt    time.Time
+	WorkspaceRetention        []workspace.RetentionTotals
+	CleanupFailures           map[string]string
+	CleanupFailureAt          time.Time
+	RecentEvents              []telemetry.ActivityEvent
+	Auth                      connector.AuthHealth
+	StatusDrift               connector.StatusDrift
+	LaneSignalCandidates      []connector.Issue
+	BoardIssues               []connector.Issue
+	Pipeline                  []connector.Issue
+	AutoPromoteDecisions      map[string]AutoPromoteDecision
+	RequiredGates             map[string]telemetry.RequiredGate
+	Running                   map[string]Running
+	WorkAttempts              []telemetry.WorkAttempt
+	SchedulerDecisions        []telemetry.SchedulerDecision
+	DispatchEscalations       map[string]time.Time
+	DispatchStatus            store.ProjectDispatchStatus
+	Release                   releasepkg.Status
+	Claimed                   map[string]Claimed
+	Blocked                   map[string]Blocked
+	Completed                 map[string]Completed
+	Retry                     map[string]Retry
+	orphanRetryQueue          list.List
+	orphanRetryEntries        map[string]*list.Element
+	MergeTimings              map[string]MergeTiming
+	mergeReservations         map[string]mergeReservation
+	mergeRecoveryChecked      map[string]bool
+	mergeSlotAcquisitions     []mergeSlotAcquisition
+	mergeSlotWarnings         map[string]time.Time
+	TransientCheckRetries     map[string]TransientCheckRetry
+	DependencyAutoUnblocks    map[string]DependencyAutoUnblockRecord
+	dependencyUnblockCursor   string
+	dependencyUnblockEarly    bool
+	BudgetRefusals            map[string]BudgetRefusal
+	PriorAttempts             map[string]runpkg.PriorAttempt
+	DispatchRecoveries        map[string]DispatchRecovery
+	StalenessWarnings         map[string]StalenessWarning
+	stalenessReminders        map[string]time.Time
+	TrackerUnavailable        *TrackerCondition
+	trackerEvidence           map[string]trackerAvailabilityEvidence
 	deferredCompletions       map[string]deferredCompletion
 	pendingClaimReleases      map[string]pendingClaimRelease
 	pendingClaimReleaseCursor string
-	ForgeUnavailable         map[string]ForgeCondition
-	CIUnavailable            *CICondition
-	BackendOutages           map[string]BackendOutage
-	BackendRecoveries        map[string]BackendRecovery
-	DiffStats                map[string]DiffStats
-	ReapedWorkspaces         map[string]time.Time
-	TokenTotals              TokenTotals
-	RateLimits               *telemetry.RateLimits
-	graphQLUsageSamples      []graphQLUsageSample
-	laneEntries              map[string]time.Time
-	laneProvenance           map[string]provenance.Attribution
-	dispatchModes            map[string]string
-	epicTransitionWatch      []connector.Issue
-	pendingEpicParentLookups map[string]connector.Issue
-	tickTransitions          *issueStateSnapshotTransitions
+	ForgeUnavailable          map[string]ForgeCondition
+	CIUnavailable             *CICondition
+	BackendOutages            map[string]BackendOutage
+	BackendRecoveries         map[string]BackendRecovery
+	DiffStats                 map[string]DiffStats
+	ReapedWorkspaces          map[string]time.Time
+	TokenTotals               TokenTotals
+	RateLimits                *telemetry.RateLimits
+	graphQLUsageSamples       []graphQLUsageSample
+	laneEntries               map[string]time.Time
+	laneProvenance            map[string]provenance.Attribution
+	dispatchModes             map[string]string
+	epicTransitionWatch       []connector.Issue
+	pendingEpicParentLookups  map[string]connector.Issue
+	tickTransitions           *issueStateSnapshotTransitions
 
 	workspaceCleanupCursor string
 
@@ -509,61 +509,61 @@ func (s State) clone() State {
 
 		workspaceCleanupInventoryCursor: s.workspaceCleanupInventoryCursor,
 
-		WorkspaceRetention:       append([]workspace.RetentionTotals(nil), s.WorkspaceRetention...),
-		CleanupFailures:          maps.Clone(s.CleanupFailures),
-		CleanupFailureAt:         s.CleanupFailureAt,
-		RecentEvents:             cloneActivityEvents(s.RecentEvents),
-		Auth:                     s.Auth,
-		StatusDrift:              cloneStatusDrift(s.StatusDrift),
-		LaneSignalCandidates:     cloneIssues(s.LaneSignalCandidates),
-		BoardIssues:              cloneIssues(s.BoardIssues),
-		Pipeline:                 cloneIssues(s.Pipeline),
-		AutoPromoteDecisions:     cloneAutoPromoteDecisions(s.AutoPromoteDecisions),
-		RequiredGates:            maps.Clone(s.RequiredGates),
-		WorkAttempts:             cloneTelemetryWorkAttempts(s.WorkAttempts),
-		SchedulerDecisions:       cloneTelemetrySchedulerDecisions(s.SchedulerDecisions),
-		DispatchEscalations:      maps.Clone(s.DispatchEscalations),
-		DispatchStatus:           cloneProjectDispatchStatus(s.DispatchStatus),
-		Release:                  s.Release,
-		Running:                  make(map[string]Running, len(s.Running)),
-		Claimed:                  make(map[string]Claimed, len(s.Claimed)),
-		Blocked:                  make(map[string]Blocked, len(s.Blocked)),
-		Completed:                make(map[string]Completed, len(s.Completed)),
-		Retry:                    make(map[string]Retry, len(s.Retry)),
-		MergeTimings:             maps.Clone(s.MergeTimings),
-		mergeReservations:        maps.Clone(s.mergeReservations),
-		mergeRecoveryChecked:     maps.Clone(s.mergeRecoveryChecked),
-		mergeSlotAcquisitions:    append([]mergeSlotAcquisition(nil), s.mergeSlotAcquisitions...),
-		mergeSlotWarnings:        maps.Clone(s.mergeSlotWarnings),
-		TransientCheckRetries:    maps.Clone(s.TransientCheckRetries),
-		DependencyAutoUnblocks:   maps.Clone(s.DependencyAutoUnblocks),
-		dependencyUnblockCursor:  s.dependencyUnblockCursor,
-		dependencyUnblockEarly:   s.dependencyUnblockEarly,
-		BudgetRefusals:           make(map[string]BudgetRefusal, len(s.BudgetRefusals)),
-		PriorAttempts:            clonePriorAttempts(s.PriorAttempts),
+		WorkspaceRetention:      append([]workspace.RetentionTotals(nil), s.WorkspaceRetention...),
+		CleanupFailures:         maps.Clone(s.CleanupFailures),
+		CleanupFailureAt:        s.CleanupFailureAt,
+		RecentEvents:            cloneActivityEvents(s.RecentEvents),
+		Auth:                    s.Auth,
+		StatusDrift:             cloneStatusDrift(s.StatusDrift),
+		LaneSignalCandidates:    cloneIssues(s.LaneSignalCandidates),
+		BoardIssues:             cloneIssues(s.BoardIssues),
+		Pipeline:                cloneIssues(s.Pipeline),
+		AutoPromoteDecisions:    cloneAutoPromoteDecisions(s.AutoPromoteDecisions),
+		RequiredGates:           maps.Clone(s.RequiredGates),
+		WorkAttempts:            cloneTelemetryWorkAttempts(s.WorkAttempts),
+		SchedulerDecisions:      cloneTelemetrySchedulerDecisions(s.SchedulerDecisions),
+		DispatchEscalations:     maps.Clone(s.DispatchEscalations),
+		DispatchStatus:          cloneProjectDispatchStatus(s.DispatchStatus),
+		Release:                 s.Release,
+		Running:                 make(map[string]Running, len(s.Running)),
+		Claimed:                 make(map[string]Claimed, len(s.Claimed)),
+		Blocked:                 make(map[string]Blocked, len(s.Blocked)),
+		Completed:               make(map[string]Completed, len(s.Completed)),
+		Retry:                   make(map[string]Retry, len(s.Retry)),
+		MergeTimings:            maps.Clone(s.MergeTimings),
+		mergeReservations:       maps.Clone(s.mergeReservations),
+		mergeRecoveryChecked:    maps.Clone(s.mergeRecoveryChecked),
+		mergeSlotAcquisitions:   append([]mergeSlotAcquisition(nil), s.mergeSlotAcquisitions...),
+		mergeSlotWarnings:       maps.Clone(s.mergeSlotWarnings),
+		TransientCheckRetries:   maps.Clone(s.TransientCheckRetries),
+		DependencyAutoUnblocks:  maps.Clone(s.DependencyAutoUnblocks),
+		dependencyUnblockCursor: s.dependencyUnblockCursor,
+		dependencyUnblockEarly:  s.dependencyUnblockEarly,
+		BudgetRefusals:          make(map[string]BudgetRefusal, len(s.BudgetRefusals)),
+		PriorAttempts:           clonePriorAttempts(s.PriorAttempts),
 
-		DispatchRecoveries:       cloneDispatchRecoveries(s.DispatchRecoveries),
-		StalenessWarnings:        maps.Clone(s.StalenessWarnings),
-		stalenessReminders:       maps.Clone(s.stalenessReminders),
-		TrackerUnavailable:       cloneTrackerCondition(s.TrackerUnavailable),
-		trackerEvidence:          maps.Clone(s.trackerEvidence),
+		DispatchRecoveries:        cloneDispatchRecoveries(s.DispatchRecoveries),
+		StalenessWarnings:         maps.Clone(s.StalenessWarnings),
+		stalenessReminders:        maps.Clone(s.stalenessReminders),
+		TrackerUnavailable:        cloneTrackerCondition(s.TrackerUnavailable),
+		trackerEvidence:           maps.Clone(s.trackerEvidence),
 		deferredCompletions:       cloneDeferredCompletions(s.deferredCompletions),
 		pendingClaimReleases:      clonePendingClaimReleases(s.pendingClaimReleases),
 		pendingClaimReleaseCursor: s.pendingClaimReleaseCursor,
-		ForgeUnavailable:         maps.Clone(s.ForgeUnavailable),
-		CIUnavailable:            cloneCICondition(s.CIUnavailable),
-		BackendOutages:           maps.Clone(s.BackendOutages),
-		BackendRecoveries:        cloneBackendRecoveries(s.BackendRecoveries),
-		DiffStats:                make(map[string]DiffStats, len(s.DiffStats)),
-		ReapedWorkspaces:         make(map[string]time.Time, len(s.ReapedWorkspaces)),
-		TokenTotals:              s.TokenTotals,
-		RateLimits:               cloneRateLimits(s.RateLimits),
-		graphQLUsageSamples:      append([]graphQLUsageSample(nil), s.graphQLUsageSamples...),
-		laneEntries:              maps.Clone(s.laneEntries),
-		laneProvenance:           maps.Clone(s.laneProvenance),
-		dispatchModes:            maps.Clone(s.dispatchModes),
-		epicTransitionWatch:      cloneIssues(s.epicTransitionWatch),
-		pendingEpicParentLookups: cloneIssueMap(s.pendingEpicParentLookups),
+		ForgeUnavailable:          maps.Clone(s.ForgeUnavailable),
+		CIUnavailable:             cloneCICondition(s.CIUnavailable),
+		BackendOutages:            maps.Clone(s.BackendOutages),
+		BackendRecoveries:         cloneBackendRecoveries(s.BackendRecoveries),
+		DiffStats:                 make(map[string]DiffStats, len(s.DiffStats)),
+		ReapedWorkspaces:          make(map[string]time.Time, len(s.ReapedWorkspaces)),
+		TokenTotals:               s.TokenTotals,
+		RateLimits:                cloneRateLimits(s.RateLimits),
+		graphQLUsageSamples:       append([]graphQLUsageSample(nil), s.graphQLUsageSamples...),
+		laneEntries:               maps.Clone(s.laneEntries),
+		laneProvenance:            maps.Clone(s.laneProvenance),
+		dispatchModes:             maps.Clone(s.dispatchModes),
+		epicTransitionWatch:       cloneIssues(s.epicTransitionWatch),
+		pendingEpicParentLookups:  cloneIssueMap(s.pendingEpicParentLookups),
 	}
 
 	for id, running := range s.Running {

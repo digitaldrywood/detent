@@ -1685,7 +1685,7 @@ func (o *Orchestrator) retryPendingClaimReleases(ctx context.Context, state *Sta
 		}
 	}
 	attempted := 0
-	for offset := range len(keys) {
+	for offset := range keys {
 		if ctx.Err() != nil || attempted >= maxPendingClaimReleaseRetriesPerTick {
 			return
 		}
