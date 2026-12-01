@@ -27,7 +27,15 @@ func TestReapDaemonizedPostgresAfterMissedWriterSnapshot(t *testing.T) {
 	root := t.TempDir()
 	data := filepath.Join(root, "data")
 	pidFile := filepath.Join(data, "postmaster.pid")
+	var postmasterPID int
+	var postmasterStart string
 	t.Cleanup(func() {
+		if postmasterPID > 1 && postmasterStart != "" {
+			alive, err := procstart.Matches(postmasterPID, postmasterStart)
+			if err == nil && !alive {
+				return
+			}
+		}
 		if _, err := os.Stat(pidFile); errors.Is(err, os.ErrNotExist) {
 			return
 		} else if err != nil {
@@ -76,6 +84,7 @@ printf 'export FIXTURE_READY=1\n' > .envrc
 	if err != nil {
 		t.Fatal(err)
 	}
+	postmasterPID, postmasterStart = pid, start
 	if active, err := lifetime.Capture(t.Context(), root, token); err != nil || !active || lifetime.starts[pid] != start {
 		t.Fatalf("capture active PostgreSQL: active=%t, bound=%t, error=%v", active, lifetime.starts[pid] == start, err)
 	}

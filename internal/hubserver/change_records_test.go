@@ -21,6 +21,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/changerequest"
+	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gate"
 	hubapi "github.com/digitaldrywood/detent/internal/hubclient/api"
 	"github.com/digitaldrywood/detent/internal/hubclient/checkpoint"
@@ -41,6 +42,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runner"
@@ -53,15 +55,45 @@ import (
 )
 
 type reviewExecutionHost struct {
-	executioncontract.ExecutionHost
 	client *hubapi.Client
+	claim  executioncontract.ExecutionClaim
 }
 
-func (h reviewExecutionHost) Transport() *hubapi.Client                                   { return h.client }
-func (reviewExecutionHost) Now() time.Time                                                { return time.Now() }
-func (reviewExecutionHost) LeaseDuration() time.Duration                                  { return time.Hour }
-func (reviewExecutionHost) RemainingExecution(tracker.NativeLease) time.Duration          { return time.Hour }
+func (h reviewExecutionHost) Transport() *hubapi.Client  { return h.client }
+func (reviewExecutionHost) Now() time.Time               { return time.Now() }
+func (reviewExecutionHost) LeaseDuration() time.Duration { return time.Hour }
+func (reviewExecutionHost) MachineID() tracker.MachineID { return "" }
+func (h reviewExecutionHost) ExecutionSource(string) *hubapi.NativeConnector {
+	return h.claim.Source
+}
+func (h reviewExecutionHost) ExecutionClaim(item string) (executioncontract.ExecutionClaim, bool) {
+	if h.claim.Lease.WorkItemID == "" || string(h.claim.Lease.WorkItemID) != item {
+		return executioncontract.ExecutionClaim{}, false
+	}
+	return h.claim, true
+}
+func (reviewExecutionHost) RegisterExecution(context.Context, orchestrator.SchedulingRequest, connector.Issue, executioncontract.ExecutionClaim, executioncontract.Execution) error {
+	return nil
+}
+func (reviewExecutionHost) CheckProjectPolicy(context.Context, string, string, policy.Descriptor) error {
+	return nil
+}
 func (reviewExecutionHost) ValidateExecutionPolicy(context.Context, string, string) error { return nil }
+func (reviewExecutionHost) PinnedExecutionPolicy(string) policy.Descriptor {
+	return policy.Descriptor{}
+}
+func (reviewExecutionHost) ExecutionError(_ context.Context, _ string, _ tracker.FencingToken, err error) error {
+	return err
+}
+func (reviewExecutionHost) CleanupExecution(context.Context, string, tracker.FencingToken) {}
+func (reviewExecutionHost) RenewExecution(context.Context, tracker.NativeLease, int) error {
+	return nil
+}
+func (reviewExecutionHost) RemainingExecution(tracker.NativeLease) time.Duration { return time.Hour }
+func (reviewExecutionHost) ExecutionAvailability(tracker.NativeLease) time.Time {
+	return time.Now().Add(time.Hour)
+}
+func (reviewExecutionHost) SetExecutionAvailability(tracker.NativeLease, time.Time) {}
 func (reviewExecutionHost) ProviderObservations() func() ([]providercapacity.Report, error) {
 	return nil
 }
@@ -1283,7 +1315,8 @@ func testChangeVersionRecordPublication(t *testing.T, running bool, repository t
 			t.Fatal(err)
 		}
 		activeLease := tracker.NativeLease{ID: tracker.LeaseID(lease.LeaseID), WorkItemID: item.WorkItemID, FencingToken: tracker.FencingToken(lease.FencingToken), PolicyID: descriptor.ID}
-		execution, err := nativechange.NewRecoveredExecution(reviewExecutionHost{client: client}, ctx, executioncontract.ExecutionClaim{Source: connector, Lease: activeLease}, checkpoint.State{Data: observation.Data, Diff: &tracker.AttemptDiffRequest{BaseSHA: version.BaseSHA, HeadSHA: version.HeadSHA}, PreparedFinalization: &tracker.NativeFinalization{Changed: true, ChangeID: change.ID, VersionID: version.ID, BaseSHA: version.BaseSHA, HeadSHA: version.HeadSHA}})
+		activeClaim := executioncontract.ExecutionClaim{Source: connector, Lease: activeLease, Deadline: time.Now().Add(time.Hour)}
+		execution, err := nativechange.NewRecoveredExecution(reviewExecutionHost{client: client, claim: activeClaim}, ctx, activeClaim, checkpoint.State{Data: observation.Data, Diff: &tracker.AttemptDiffRequest{BaseSHA: version.BaseSHA, HeadSHA: version.HeadSHA}, PreparedFinalization: &tracker.NativeFinalization{Changed: true, ChangeID: change.ID, VersionID: version.ID, BaseSHA: version.BaseSHA, HeadSHA: version.HeadSHA}})
 		if err != nil {
 			t.Fatal(err)
 		}
