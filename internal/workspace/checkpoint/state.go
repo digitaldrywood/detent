@@ -22,7 +22,7 @@ var ErrUnsafe = errors.New("checkpoint could not be safely published")
 
 var (
 	lineContinuationPattern = regexp.MustCompile(`\\\r?\n[ \t]*|["'\x60][ \t]*(?:[+.][ \t]*)?(?:\r?\n[ \t]*)+(?:[+.][ \t]*)?["'\x60]`)
-	encodedLineBreakPattern = regexp.MustCompile(`\\[rn]|\\u000[aAdD]|\\x0[aAdD]|&#0*(?:10|13);|&#[xX]0*[aAdD];|%0[aAdD]`)
+	encodedLineBreakPattern = regexp.MustCompile(`\\+(?:[rn]|u000[aAdD]|x0[aAdD])|&#0*(?:10|13);|&#[xX]0*[aAdD];|%0[aAdD]`)
 	pemPrivateKeyPattern    = regexp.MustCompile(`-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----[\s"'+,]+(?:[A-Za-z0-9-]+:[^\r\n]*[\s"'+,]+)*(?:[A-Za-z0-9+/=]{16,}|(?:[A-Za-z0-9+/=]{4,}[\s"'+,]+){2,}[A-Za-z0-9+/=]{4,}|-----END (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----)`)
 	secretPattern           = regexp.MustCompile(`(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|AKIA[A-Z0-9]{16}|sk-proj-[A-Za-z0-9_-]{30,})`)
 )

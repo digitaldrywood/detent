@@ -266,6 +266,21 @@ func TestBlobEncodedPEMPrivateKeys(t *testing.T) {
 			wantErr: ErrUnsafe,
 		},
 		{
+			name:    "double escaped json in json lf",
+			content: `{"payload":"{\"key\":\"-----BEGIN ` + `PRIVATE KEY-----\\n` + strings.Repeat("R", 32) + `\\n-----END PRIVATE KEY-----\"}"}`,
+			wantErr: ErrUnsafe,
+		},
+		{
+			name:    "double escaped json in json crlf",
+			content: `{"payload":"{\"key\":\"-----BEGIN RSA ` + `PRIVATE KEY-----\\r\\n` + strings.Repeat("S", 32) + `\\r\\n\"}"}`,
+			wantErr: ErrUnsafe,
+		},
+		{
+			name:    "double escaped json in json unicode",
+			content: `{"payload":"{\"key\":\"-----BEGIN EC ` + `PRIVATE KEY-----\\u000a` + strings.Repeat("T", 32) + `\\u000a\"}"}`,
+			wantErr: ErrUnsafe,
+		},
+		{
 			name:    "bare pem header with xml entity",
 			content: "<config><key>-----BEGIN " + "PRIVATE KEY-----&#10;</key></config>",
 			wantErr: nil,
