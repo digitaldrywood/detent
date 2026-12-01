@@ -76,13 +76,19 @@ printf 'export FIXTURE_READY=1\n' > .envrc
 	if err != nil {
 		t.Fatal(err)
 	}
-	if active, err := lifetime.Capture(t.Context(), root, token); err != nil || !active || lifetime.starts[pid] != start {
+	scan := ReapProcessScanner
+	t.Cleanup(func() { ReapProcessScanner = scan })
+	ReapProcessScanner = func(ctx context.Context, _ string) ([]int, error) {
+		return lifetime.candidates(ctx)
+	}
+	capture := context.WithValue(t.Context(), writerSnapshotKey{}, []int{pid})
+	if active, err := lifetime.Capture(capture, root, token); err != nil || !active || lifetime.starts[pid] != start {
 		t.Fatalf("capture active PostgreSQL: active=%t, bound=%t, error=%v", active, lifetime.starts[pid] == start, err)
 	}
 
 	ctx := context.WithValue(t.Context(), writerSnapshotKey{}, []int{})
-	if _, err := lifetime.Reap(ctx, root, token); err != nil {
-		t.Fatalf("reap verified PostgreSQL service: %v", err)
+	if reaped, err := lifetime.Reap(ctx, root, token); err != nil || reaped != 1 {
+		t.Fatalf("reap verified PostgreSQL service: reaped=%d, error=%v", reaped, err)
 	}
 	if err := lifetime.WaitClosed(ctx); err != nil {
 		t.Fatal(err)
