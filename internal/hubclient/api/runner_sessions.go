@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"slices"
@@ -434,15 +435,22 @@ func (s *RunnerSessions) ListActiveWorkerProcesses(ctx context.Context) ([]store
 	var workers []store.WorkerProcess
 	for start := 0; start < len(ids); start += chunkSize {
 		end := min(start+chunkSize, len(ids))
-		result, err := s.runnerProcessesForSessions(ctx, ids[start:end])
+		requested := ids[start:end]
+		result, err := s.runnerProcessesForSessions(ctx, requested)
 		if err != nil {
 			return nil, err
 		}
 		if result.More {
-			return nil, errors.New("hub process registrations are incomplete")
+			result.Workers, err = s.reconcileWorkerProcessPage(ctx, requested, result.Workers)
+			if err != nil {
+				return nil, err
+			}
 		}
 		s.workersMu.Lock()
 		for _, worker := range result.Workers {
+			if _, inPage := slices.BinarySearch(requested, worker.SessionID); !inPage {
+				continue
+			}
 			local, ok := s.workers[worker.SessionID]
 			if !ok {
 				continue
@@ -454,6 +462,37 @@ func (s *RunnerSessions) ListActiveWorkerProcesses(ctx context.Context) ([]store
 	}
 	return workers, nil
 }
+
+func (s *RunnerSessions) reconcileWorkerProcessPage(ctx context.Context, ids []int64, workers []store.WorkerProcess) ([]store.WorkerProcess, error) {
+	listed := make(map[int64]struct{}, len(workers))
+	for _, worker := range workers {
+		listed[worker.SessionID] = struct{}{}
+	}
+	for _, id := range ids {
+		if _, ok := listed[id]; ok {
+			continue
+		}
+		s.workersMu.Lock()
+		local, tracked := s.workers[id]
+		s.workersMu.Unlock()
+		if !tracked {
+			continue
+		}
+		session, err := s.snapshot(ctx, id)
+		if err != nil {
+			return nil, fmt.Errorf("reconcile worker process session %d: %w", id, err)
+		}
+		if session.ID != id {
+			return nil, fmt.Errorf("worker process lookup returned a different session for %d", id)
+		}
+		if session.Reaped != nil || local.PID == 0 && (session.Worker == nil || session.Finish != nil && session.Worker.PID == 0) {
+			continue
+		}
+		workers = append(workers, store.WorkerProcess{SessionID: id, IssueID: session.Start.IssueID})
+	}
+	return workers, nil
+}
+
 func (s *RunnerSessions) MarkSessionWorkerProcessReaped(ctx context.Context, id int64, reap store.WorkerProcessReap) error {
 	if _, err := s.mutate(ctx, runnersession.Mutation{SessionID: id, Reaped: &reap, ProcessKey: s.processKey(id)}); err != nil {
 		return err
