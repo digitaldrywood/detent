@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
-	"time"
 
 	"github.com/digitaldrywood/detent/internal/conversation"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
@@ -12,14 +11,6 @@ import (
 
 func conversationDeltaBody(messageID string, seq int64, text string) map[string]any {
 	return map[string]any{"message_id": messageID, "seq": seq, "text": text}
-}
-
-func settleIdleConversationsForTest(c *conversationService, ctx context.Context, now time.Time) (int, error) {
-	organization, err := c.LifecycleOrganization()
-	if err != nil {
-		return 0, err
-	}
-	return c.SettleIdleConversationsPG(ctx, organization, now)
 }
 
 func newTestPublicationPlan(c *conversationService, ctx context.Context, id string) (*conversationPublicationPlan, error) {

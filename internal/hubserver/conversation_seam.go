@@ -212,12 +212,10 @@ type conversationContent = conversations.ConversationContent
 type conversationCoordinator = conversations.ConversationCoordinator
 type conversationCreateRequest = conversations.ConversationCreateRequest
 type conversationDeltaFact = conversations.ConversationDeltaFact
-type conversationListQuery = conversations.ConversationListQuery
 type conversationMessageRecord = conversations.ConversationMessageRecord
 type conversationMessageResource = conversations.ConversationMessageResource
 type conversationMessagesPage = conversations.ConversationMessagesPage
 type conversationModel = conversations.ConversationModel
-type conversationPatchRequest = conversations.ConversationPatchRequest
 type conversationPublicationPlan = conversations.ConversationPublicationPlan
 type conversationRecord = conversations.ConversationRecord
 type conversationService = conversations.ConversationService
@@ -250,11 +248,6 @@ func conversationMessageToStore(p0 tracker.OrganizationID, p1 conversations.Conv
 }
 
 func conversationOptional(p0 string) *string { return conversations.ConversationOptional(p0) }
-
-func conversationReadAudienceRecord(p0 context.Context, p1 tenantstore.Reader, p2 tracker.OrganizationID, p3 hubapi.APICredential) (string, error) {
-	value, err := conversations.ConversationReadAudienceRecord(p0, p1, p2, hubscope.AuthCredential(p3))
-	return value, hubapi.FromFeatureError(err)
-}
 
 func conversationRecordFromStore(p0 conversationstore.Conversation) conversations.ConversationRecord {
 	return conversations.ConversationRecordFromStore(p0)

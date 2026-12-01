@@ -516,8 +516,6 @@ func (t *coordinatorToolset) workReadContext(ctx context.Context, record convers
 	return t.issueContextDeps().WorkReadContext(ctx, record)
 }
 
-var coordinatorSettingsNames = coordinator.SettingsNames
-
 func (s *Service) coordinatorRunner(ctx context.Context, scope hubscope.NativeScope, id string) (runnerauth.Runner, error) {
 	return s.coordinatorRunnerDeps().Runner(ctx, scope, id)
 }
@@ -608,8 +606,6 @@ func (t *coordinatorToolset) settingsPreviewDeps() coordinator.SettingsPreviewDe
 		ProjectError: projectToolError,
 	}
 }
-
-type coordinatorCatalogEntry = coordinator.CatalogEntry
 
 func (t *coordinatorToolset) slashAction(ctx context.Context, record conversationRecord, call runner.AgentToolCall) (any, error) {
 	return coordinator.PreviewSlashAction(ctx, record, call, t.slashActionDeps())
@@ -844,8 +840,6 @@ func (s *Service) writeConversationTenantWorkload(ctx context.Context, org track
 	return s.config.TenantRepository.WriteTenant(ctx, org, workload, write)
 }
 
-var coordinatorToolError = coordinator.ToolError
-
 func (c *conversationTurnCoordinator) modelChoiceGranted(ctx context.Context, r tenantstore.Reader, organization tracker.OrganizationID, now time.Time) (bool, error) {
 	return c.server.conversationModelChoiceGranted(ctx, r, organization, now)
 }
@@ -993,15 +987,11 @@ func (s *Service) readCoordinatorProposalAgent(ctx context.Context, action chat.
 	return agent, err
 }
 
-var coordinatorScreenTools = coordinator.ScreenTools
-
 var coordinatorScreenRead = coordinator.ScreenRead
 
 func (t *coordinatorToolset) screenRead(ctx context.Context, record conversationRecord, call runner.AgentToolCall) (any, error) {
 	return t.screenReadDeps().Read(ctx, record, call)
 }
-
-var coordinatorProjectReadScoped = coordinator.ProjectReadScoped
 
 func (s *Service) coordinatorRunnerAttached(ctx context.Context, record conversationRecord, id string) (bool, error) {
 	return coordinator.RunnerAttached(ctx, record, id, currentHubOperator, s.coordinatorRunner)
@@ -1010,8 +1000,6 @@ func (s *Service) coordinatorRunnerAttached(ctx context.Context, record conversa
 func (s *Service) coordinatorScreenReport(ctx context.Context, record conversationRecord, credential hubapi.APICredential, call runner.AgentToolCall) (any, error) {
 	return s.screenReportDeps().Report(ctx, record, credential, call)
 }
-
-var coordinatorScreenTarget = coordinator.ScreenTarget
 
 func (t *coordinatorToolset) restrictReadAudience(ctx context.Context, record conversationRecord, credential hubapi.APICredential) error {
 	return t.readAudienceDeps().Restrict(ctx, record, credential)
@@ -1033,11 +1021,7 @@ var coordinatorSpriteTool = coordinator.IsSpriteTool
 
 var coordinatorSpriteMutation = coordinator.SpriteMutation
 
-var decodeCoordinatorSpriteArguments = coordinator.DecodeSpriteArguments
-
 type coordinatorSpriteChange = coordinator.SpriteChange
-
-type coordinatorSpriteArguments = coordinator.SpriteArguments
 
 func (t *coordinatorToolset) screenReadDeps() coordinator.ScreenReadDeps {
 	s := t.coordinator.server
@@ -1394,11 +1378,6 @@ var coordinatorCatalogRequirement = coordinator.CatalogRequirement
 func (t *coordinatorToolset) workflowEvidence(ctx context.Context, record conversationRecord) map[string]any {
 	return coordinator.WorkflowEvidence(ctx, record, t.execute)
 }
-
-const (
-	coordinatorToolFindTools = coordinator.FindToolsName
-	coordinatorToolCallTool  = coordinator.CallToolName
-)
 
 type bindArtifactServiceRequest = conversations.BindArtifactServiceRequest
 

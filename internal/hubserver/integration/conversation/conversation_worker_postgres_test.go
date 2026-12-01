@@ -1,4 +1,4 @@
-package hubserver
+package conversation_test
 
 import (
 	"bytes"
@@ -19,10 +19,15 @@ import (
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/conversation"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/conversations"
 	"github.com/digitaldrywood/detent/internal/hubserver/conversationstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/eventbroker"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubauth"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubtest"
+	"github.com/digitaldrywood/detent/internal/hubserver/integration/hubfixture"
 	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
@@ -31,17 +36,167 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-type conversationWorkerAuthorityFunc func(context.Context, tenantstore.Reader, ConversationWorkerIdentity) error
+type conversationWorkerAuthorityFunc func(context.Context, tenantstore.Reader, conversations.ConversationWorkerIdentity) error
 
-func (f conversationWorkerAuthorityFunc) VerifyConversationWorker(ctx context.Context, reader tenantstore.Reader, identity ConversationWorkerIdentity) error {
+func (f conversationWorkerAuthorityFunc) VerifyConversationWorker(ctx context.Context, reader tenantstore.Reader, identity conversations.ConversationWorkerIdentity) error {
 	return f(ctx, reader, identity)
+}
+
+type workerTestFixture struct {
+	mu      sync.RWMutex
+	cfg     conversations.Config
+	service *conversations.ConversationService
+	router  *conversations.WorkerRouter
+	http    *conversations.HTTP
+	org     tracker.OrganizationID
+	project tracker.NativeProject
+	ownerID string
+	logs    *bytes.Buffer
+}
+
+func (f *workerTestFixture) config() conversations.Config {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.cfg
+}
+
+func (f *workerTestFixture) setRepo(repo tenantstore.Repository) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cfg.TenantRepository = repo
+}
+
+func (f *workerTestFixture) setClock(clock func() time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cfg.Now = clock
+}
+
+func (f *workerTestFixture) setAuthority(auth conversations.ConversationWorkerAuthority) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cfg.ConversationWorkerAuthority = auth
+}
+
+func (f *workerTestFixture) setDispatch(dispatch tenantstore.DispatchRequests) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cfg.ConversationDispatch = dispatch
+}
+
+func writeWorkerTestError(c echo.Context, err error) error {
+	err = hubapi.FromFeatureError(err)
+	var nativeErr *hubapi.NativeError
+	if errors.As(err, &nativeErr) {
+		return c.JSON(nativeErr.Status, map[string]any{"code": nativeErr.Code, "error": nativeErr.Code, "message": nativeErr.Message})
+	}
+	switch {
+	case errors.Is(err, corestore.ErrNotFound):
+		return c.JSON(http.StatusNotFound, map[string]any{"code": "not_found", "error": "not_found", "message": err.Error()})
+	case errors.Is(err, accessstore.ErrDenied):
+		return c.JSON(http.StatusForbidden, map[string]any{"code": "forbidden", "error": "forbidden", "message": err.Error()})
+	default:
+		return c.JSON(http.StatusInternalServerError, map[string]any{"code": "internal_error", "error": "internal_error", "message": err.Error()})
+	}
+}
+
+func newWorkerTestFixture(t *testing.T, repository tenantstore.Repository, now time.Time) *workerTestFixture {
+	t.Helper()
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	org := tracker.OrganizationID("org_worker_" + hubapi.NewID("t"))
+	projectID := tracker.ProjectID("prj_worker_" + hubapi.NewID("t"))
+	f := &workerTestFixture{
+		cfg: conversations.Config{
+			TenantRepository: repository,
+			Now:              func() time.Time { return now },
+		},
+		org: org,
+		project: tracker.NativeProject{
+			OrganizationID: org,
+			ID:             projectID,
+			Name:           "Example worker project",
+			Slug:           "example-worker-project",
+			Profile:        "native",
+			States:         hubfixture.States(),
+		},
+		ownerID: "owner_worker_" + hubapi.NewID("u"),
+		logs:    &logs,
+	}
+	broker := eventbroker.New("worker")
+	service := &conversations.ConversationService{
+		Config:      conversations.ConversationConfig{Enabled: true, ControlQueueSize: 100},
+		Store:       &conversations.ConversationStore{Contents: &conversationContentFixture{}},
+		Broker:      broker,
+		Coordinator: quietPublicationCoordinator{},
+		Logger:      logger,
+	}
+	service.Server = conversations.NewServer(conversations.Deps{
+		Config:        f.config,
+		Conversations: func() *conversations.ConversationService { return service },
+		Logger:        logger,
+		Broker:        broker,
+		Ready:         func() bool { return true },
+		Organization:  func() string { return string(org) },
+		Authorization: hubscope.Authorization{
+			Access: func(_ context.Context, _ accessstore.Reader, _ hubscope.NativeScope, _ bool) error {
+				return nil
+			},
+			WorkItem: func(_ context.Context, _ accessstore.Reader, _ hubscope.NativeScope) error {
+				return nil
+			},
+		},
+		GrantedProjects: func(_ context.Context, _ accessstore.Reader, _ tracker.OrganizationID, _ hubauth.Credential, projects []accessstore.ProjectAccess) ([]accessstore.ProjectAccess, error) {
+			return projects, nil
+		},
+		BindCoordinatorConnection: func(ctx context.Context, _ string) (context.Context, error) {
+			return ctx, nil
+		},
+		ArchiveContext: func(ctx context.Context, _ hubauth.Input, _ bool) context.Context {
+			return ctx
+		},
+		WithArchive: func(_ context.Context, raw []byte) ([]byte, error) {
+			return raw, nil
+		},
+		BrowserLink: func(_ context.Context, link string) (string, error) {
+			return link, nil
+		},
+		CheckMonthlyLease: func(context.Context, tenantstore.Reader, tracker.ProjectID, string, time.Time) error {
+			return nil
+		},
+		RequireFeature: func(context.Context, tenantstore.Reader, string, time.Time) error {
+			return nil
+		},
+		WorkerAuthorityAt: func(at time.Time) conversations.ConversationWorkerAuthority {
+			return conversations.NewTenantWorkerAuthority(func() time.Time { return at })
+		},
+		APIError: writeWorkerTestError,
+		InvalidRequest: func(c echo.Context, err error) error {
+			return c.JSON(http.StatusBadRequest, map[string]any{"error": "invalid_request", "message": err.Error()})
+		},
+	})
+	router := conversations.NewWorkerRouter(service)
+	service.Controls = router
+	f.service = service
+	f.router = router
+	f.http = conversations.NewHTTP(conversations.HTTPDeps{
+		Service: func() *conversations.ConversationService { return service },
+		Error:   writeWorkerTestError,
+		InvalidRequest: func(c echo.Context, err error) error {
+			return c.JSON(http.StatusBadRequest, map[string]any{"error": "invalid_request", "message": err.Error()})
+		},
+	})
+	return f
 }
 
 func TestConversationPostgresWorkerHandlersUseFencedTenantState(t *testing.T) {
 	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping Postgres hubserver integration test in -short mode")
+	}
 	for _, concurrent := range []bool{false, true} {
 		t.Run(fmt.Sprintf("concurrent_event=%t", concurrent), func(t *testing.T) {
-			for _, origin := range []string{conversationOriginWorker, conversationOriginUser} {
+			for _, origin := range []string{conversations.ConversationOriginWorker, conversations.ConversationOriginUser} {
 				t.Run("origin="+origin, func(t *testing.T) { testConversationPostgresWorkerHandlers(t, concurrent, origin) })
 			}
 		})
@@ -49,20 +204,32 @@ func TestConversationPostgresWorkerHandlersUseFencedTenantState(t *testing.T) {
 }
 
 func testConversationPostgresWorkerHandlers(t *testing.T, concurrent bool, origin string) {
-	repository, admin := projectRecordPostgresWithAdmin(t, 4)
-	f := newConversationTenantFixture(t, repository, time.Now().UTC())
-	var logs bytes.Buffer
-	f.service.config.Logger = slog.New(slog.NewTextHandler(&logs, nil))
-	ownerCredential := conversationLifecyclePostgresOwner(t, f, time.Now().UTC())
+	admin := hubtest.Database(t)
+	repository := hubtest.RepositoryOn(t, admin, hubtest.WithMaxConnections(4))
+	f := newWorkerTestFixture(t, repository, time.Now().UTC())
+	now := time.Now().UTC()
+	ownerCredential := accessstore.Credential{
+		OrganizationID: f.project.OrganizationID,
+		ID:             f.ownerID,
+		Name:           "Example owner",
+		Hash:           apikey.HashToken("owner-token-" + f.ownerID),
+		Fingerprint:    hubapi.TokenFingerprint(apikey.HashToken("owner-token-" + f.ownerID)),
+		Scope:          "operator",
+		KeyScope:       "write",
+		Kind:           "service",
+		ProjectAccess:  "all",
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}
 	if err := repository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
-		if err := w.CreateAccessOrganization(t.Context(), accessstore.Organization{OrganizationID: f.project.OrganizationID, Name: "Example organization", CreatedAt: time.Now().UTC()}); err != nil {
+		if err := w.CreateAccessOrganization(t.Context(), accessstore.Organization{OrganizationID: f.project.OrganizationID, Name: "Example organization", CreatedAt: now}); err != nil {
 			return err
 		}
 		if err := w.CreateAccessCredential(t.Context(), ownerCredential); err != nil {
 			return err
 		}
 		_, err := w.CreateProjectRecord(t.Context(), projectstore.Record{
-			Core:     corestore.Project{OrganizationID: f.project.OrganizationID, ID: f.project.ID, Name: f.project.Name, Slug: f.project.Slug, Profile: f.project.Profile, RequireDependencies: f.project.RequireDependencies, CreatedAt: time.Now().UTC()},
+			Core:     corestore.Project{OrganizationID: f.project.OrganizationID, ID: f.project.ID, Name: f.project.Name, Slug: f.project.Slug, Profile: f.project.Profile, RequireDependencies: f.project.RequireDependencies, CreatedAt: now},
 			Settings: projectstore.Settings{OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID},
 			States:   f.project.States,
 		})
@@ -70,15 +237,14 @@ func testConversationPostgresWorkerHandlers(t *testing.T, concurrent bool, origi
 	}); err != nil {
 		t.Fatal(err)
 	}
-	f.service.config.TenantRepository = repository
 	workerID := "worker_conversation"
-	workerCredential := accessstore.Credential{OrganizationID: f.project.OrganizationID, ID: workerID, Name: "Example worker", Hash: "example-worker-hash", Scope: "worker", NativeOnly: true, ProjectAccess: "all", Kind: "service", CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC()}
+	workerCredential := accessstore.Credential{OrganizationID: f.project.OrganizationID, ID: workerID, Name: "Example worker", Hash: "example-worker-hash", Scope: "worker", NativeOnly: true, ProjectAccess: "all", Kind: "service", CreatedAt: now, UpdatedAt: now}
 	binding := runnerauth.NewBinding()
-	workerIdentity := runnerauth.Identity{Binding: binding, Scope: "projects", OrganizationID: f.project.OrganizationID, ProjectIDs: []tracker.ProjectID{f.project.ID}, Operations: []string{runnerauth.Read, runnerauth.Collaborate, runnerauth.Claim}, ExpiresAt: time.Now().UTC().Add(time.Hour)}
+	workerIdentity := runnerauth.Identity{Binding: binding, Scope: "projects", OrganizationID: f.project.OrganizationID, ProjectIDs: []tracker.ProjectID{f.project.ID}, Operations: []string{runnerauth.Read, runnerauth.Collaborate, runnerauth.Claim}, ExpiresAt: now.Add(time.Hour)}
 	scope := hubscope.NativeScope{Organization: f.project.OrganizationID, Project: f.project.ID, Credential: hubapi.APICredential{ID: workerID, Hash: workerCredential.Hash, Scope: hubapi.APIScopeWorker, NativeOnly: true, Runner: workerIdentity}}
 	authorityCalls := 0
 	deniedAuthorityCall := 0
-	f.service.config.ConversationWorkerAuthority = conversationWorkerAuthorityFunc(func(_ context.Context, _ tenantstore.Reader, identity ConversationWorkerIdentity) error {
+	f.setAuthority(conversationWorkerAuthorityFunc(func(_ context.Context, _ tenantstore.Reader, identity conversations.ConversationWorkerIdentity) error {
 		if identity.Credential.ID != workerID || identity.Runner.Binding != binding || identity.Organization != f.project.OrganizationID || identity.Project != f.project.ID {
 			t.Fatalf("worker authority identity = %+v, want the seeded binding and tenant", identity)
 		}
@@ -87,7 +253,7 @@ func testConversationPostgresWorkerHandlers(t *testing.T, concurrent bool, origi
 			return accessstore.ErrDenied
 		}
 		return nil
-	})
+	}))
 	var issue corestore.WorkItem
 	if err := repository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
 		if err := w.CreateAccessCredential(t.Context(), workerCredential); err != nil {
@@ -96,7 +262,7 @@ func testConversationPostgresWorkerHandlers(t *testing.T, concurrent bool, origi
 		if err := w.CreateAccessTokenGrant(t.Context(), accessstore.TokenGrant{OrganizationID: f.project.OrganizationID, TokenID: workerID, ProjectID: f.project.ID}); err != nil {
 			return err
 		}
-		createdIssue, err := w.CreateWorkItem(t.Context(), corestore.WorkItem{OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, NativeID: "wi_pg_worker", Number: 1, Title: "Example worker item", ActorKind: new("human"), ActorPrincipalID: new(f.ownerID), WorkflowStateName: new("Todo"), CreatedAt: time.Now().UTC()})
+		createdIssue, err := w.CreateWorkItem(t.Context(), corestore.WorkItem{OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, NativeID: "wi_pg_worker", Number: 1, Title: "Example worker item", ActorKind: new("human"), ActorPrincipalID: new(f.ownerID), WorkflowStateName: new("Todo"), CreatedAt: now})
 		if err != nil {
 			return err
 		}
@@ -108,7 +274,6 @@ func testConversationPostgresWorkerHandlers(t *testing.T, concurrent bool, origi
 		if err := w.RegisterMachine(t.Context(), leasestore.Machine{OrganizationID: f.project.OrganizationID, ID: string(binding.MachineID), Hostname: "example-worker", DisplayName: "Example worker", Capacity: 1}); err != nil {
 			return err
 		}
-		now := time.Now().UTC()
 		enrollment := runnerstore.Enrollment{OrganizationID: f.project.OrganizationID, ID: "enrollment_worker", RunnerID: binding.RunnerID, MachineID: binding.MachineID, TokenHash: apikey.HashToken("example-enrollment"), Scope: "projects", ProjectIDs: workerIdentity.ProjectIDs, Operations: workerIdentity.Operations, CreatedAt: now, ExpiresAt: now.Add(time.Hour), CreatedBy: ownerCredential.ID}
 		if err := w.CreateRunnerEnrollment(t.Context(), enrollment); err != nil {
 			return err
@@ -123,7 +288,7 @@ func testConversationPostgresWorkerHandlers(t *testing.T, concurrent bool, origi
 		if err := w.AssignRunnerLease(t.Context(), runnerstore.LeaseAssignment{OrganizationID: f.project.OrganizationID, RunnerID: binding.RunnerID, LeaseID: lease.LeaseID, AssignedAt: lease.RenewedAt}); err != nil {
 			return err
 		}
-		f.service.config.Clock = func() time.Time { return lease.RenewedAt }
+		f.setClock(func() time.Time { return lease.RenewedAt })
 		_, err = w.RecordAttempt(t.Context(), leasestore.AttemptEvent{ID: "attempt-pg-worker", Fence: leasestore.Fence{LeaseID: lease.LeaseID, FencingToken: lease.FencingToken}, RunID: "run-pg-worker", Sequence: 1, Status: "running", DispatchGeneration: 1, PayloadObjectKey: "example/payload"})
 		if err != nil {
 			return err
@@ -149,19 +314,20 @@ func testConversationPostgresWorkerHandlers(t *testing.T, concurrent bool, origi
 		t.Fatal(err)
 	}
 	if err := repository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
-		message, err := w.CreateMessage(t.Context(), conversationMessageToStore(f.project.OrganizationID, conversationMessageRecord{ID: conversation.NewMessageID(), ConversationID: linked.ID, Role: conversation.RoleAssistant, Kind: conversation.MessageText, Text: "Example prior response", Delivery: conversation.DeliveryCompleted, Actor: conversation.Actor{Kind: conversation.ActorRunner, PrincipalID: workerID}, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC()}))
+		message, err := w.CreateMessage(t.Context(), conversations.ConversationMessageToStore(f.project.OrganizationID, conversations.ConversationMessageRecord{ID: conversation.NewMessageID(), ConversationID: linked.ID, Role: conversation.RoleAssistant, Kind: conversation.MessageText, Text: "Example prior response", Delivery: conversation.DeliveryCompleted, Actor: conversation.Actor{Kind: conversation.ActorRunner, PrincipalID: workerID}, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC()}))
 		if err != nil {
 			return err
 		}
-		return appendPGConversationEvent(t.Context(), w, f.project.OrganizationID, linked.ID, conversation.EventMessageAccepted, projectMessage(conversationMessageFromStore(message)), time.Now().UTC())
+		return conversations.AppendPGConversationEvent(t.Context(), w, f.project.OrganizationID, linked.ID, conversation.EventMessageAccepted, conversations.ProjectMessage(conversations.ConversationMessageFromStore(message)), time.Now().UTC())
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.service.commandPostConversation(t.Context(), hubscope.NativeScope{Organization: f.project.OrganizationID, Project: f.project.ID, Credential: hubapi.APICredential{ID: ownerCredential.ID, Hash: ownerCredential.Hash, Scope: hubapi.APIScopeOperator}}, linked.ID, conversation.Command{Key: "pg-bind-control", Kind: conversation.CommandMessage, Text: "Example pending instruction"}); err != nil {
+	ownerScope := hubscope.NativeScope{Organization: f.project.OrganizationID, Project: f.project.ID, Credential: hubapi.APICredential{ID: ownerCredential.ID, Hash: ownerCredential.Hash, Scope: hubapi.APIScopeOperator}}
+	if _, err := f.service.Server.CommandPostConversation(t.Context(), conversations.ScopeInput(ownerScope), linked.ID, conversation.Command{Key: "pg-bind-control", Kind: conversation.CommandMessage, Text: "Example pending instruction"}); err != nil {
 		t.Fatal(err)
 	}
-	identity := conversationWorkerIdentity{LeaseID: "lease-pg-worker", FencingToken: 1, AttemptID: "attempt-pg-worker"}
-	router := f.service.conversations.Controls.(*conversationWorkerRouter)
+	identity := conversations.WorkerIdentity{LeaseID: "lease-pg-worker", FencingToken: 1, AttemptID: "attempt-pg-worker"}
+	router := f.router
 	var currentLease leasestore.Lease
 	if err := repository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(r tenantstore.Reader) error {
 		var err error
@@ -170,11 +336,11 @@ func testConversationPostgresWorkerHandlers(t *testing.T, concurrent bool, origi
 	}); err != nil {
 		t.Fatal(err)
 	}
-	originalClock := f.service.config.Clock
-	initialAuthority := f.service.config.ConversationWorkerAuthority
+	originalClock := f.config().Now
+	initialAuthority := f.config().ConversationWorkerAuthority
 	t.Cleanup(func() {
-		f.service.config.Clock = originalClock
-		f.service.config.ConversationWorkerAuthority = initialAuthority
+		f.setClock(originalClock)
+		f.setAuthority(initialAuthority)
 		deadline, ok := t.Deadline()
 		if !ok {
 			t.Error("worker fixture cleanup requires a test deadline")
@@ -187,37 +353,37 @@ func testConversationPostgresWorkerHandlers(t *testing.T, concurrent bool, origi
 		}
 	})
 	futureClock := time.Now().UTC()
-	f.service.config.Clock = func() time.Time { return futureClock }
+	f.setClock(func() time.Time { return futureClock })
 	if _, err := admin.ExecContext(t.Context(), `UPDATE leases SET renewed_at=$3,expires_at=$4 WHERE organization_id=$1 AND lease_id=$2`, scope.Organization, identity.LeaseID, futureClock.Add(time.Second), futureClock.Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	futureRenewal := repository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(r tenantstore.Reader) error {
-		_, _, err := f.service.authorizeConversationWorkerLeasePG(t.Context(), r, scope, string(issue.NativeID), identity, "run-pg-worker", false, false)
+		_, _, err := f.service.Server.AuthorizeConversationWorkerLeasePG(t.Context(), r, conversations.ScopeInput(scope), string(issue.NativeID), identity, "run-pg-worker", false, false)
 		return err
 	})
 	if _, err := admin.ExecContext(t.Context(), `UPDATE leases SET renewed_at=$3,expires_at=$4 WHERE organization_id=$1 AND lease_id=$2`, scope.Organization, identity.LeaseID, currentLease.RenewedAt, currentLease.ExpiresAt); err != nil {
 		t.Fatal(err)
 	}
-	f.service.config.Clock = originalClock
+	f.setClock(originalClock)
 	if futureRenewal == nil {
 		t.Fatal("future-dated lease renewal was accepted")
 	}
 	var futureRefusal *hubapi.NativeError
-	if !errors.As(futureRenewal, &futureRefusal) || futureRefusal.Code != "stale_execution" {
+	if !errors.As(hubapi.FromFeatureError(futureRenewal), &futureRefusal) || futureRefusal.Code != "stale_execution" {
 		t.Fatalf("future renewal did not reach lease validation: %v", futureRenewal)
 	}
 
-	originalAuthority := f.service.config.ConversationWorkerAuthority
+	originalAuthority := f.config().ConversationWorkerAuthority
 	var beforeVerification time.Time
 	var verificationRenewal leasestore.Lease
-	f.service.config.Clock = func() time.Time {
+	f.setClock(func() time.Time {
 		now := time.Now().UTC()
 		if beforeVerification.IsZero() {
 			beforeVerification = now
 		}
 		return now
-	}
-	f.service.config.ConversationWorkerAuthority = conversationWorkerAuthorityFunc(func(ctx context.Context, reader tenantstore.Reader, worker ConversationWorkerIdentity) error {
+	})
+	f.setAuthority(conversationWorkerAuthorityFunc(func(ctx context.Context, reader tenantstore.Reader, worker conversations.ConversationWorkerIdentity) error {
 		if verificationRenewal.LeaseID == "" {
 			if err := repository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
 				var err error
@@ -231,13 +397,13 @@ func testConversationPostgresWorkerHandlers(t *testing.T, concurrent bool, origi
 			}
 		}
 		return originalAuthority.VerifyConversationWorker(ctx, reader, worker)
-	})
+	}))
 	renewalAuthority := repository.ReadTenant(t.Context(), scope.Organization, corestore.Serving, func(reader tenantstore.Reader) error {
-		_, _, err := f.service.authorizeConversationWorkerLeasePG(t.Context(), reader, scope, string(issue.NativeID), identity, "run-pg-worker", false, false)
+		_, _, err := f.service.Server.AuthorizeConversationWorkerLeasePG(t.Context(), reader, conversations.ScopeInput(scope), string(issue.NativeID), identity, "run-pg-worker", false, false)
 		return err
 	})
-	f.service.config.ConversationWorkerAuthority = originalAuthority
-	f.service.config.Clock = func() time.Time { return verificationRenewal.RenewedAt }
+	f.setAuthority(originalAuthority)
+	f.setClock(func() time.Time { return verificationRenewal.RenewedAt })
 	if renewalAuthority != nil || verificationRenewal.LeaseID == "" {
 		t.Fatalf("valid renewal during verification lost worker authority: renewed=%t error=%v", verificationRenewal.LeaseID != "", renewalAuthority)
 	}
@@ -249,20 +415,20 @@ func testConversationPostgresWorkerHandlers(t *testing.T, concurrent bool, origi
 	var bound *httptest.ResponseRecorder
 	if concurrent {
 		order := &conversationBindOrderRepository{Repository: repository, first: make(chan string, 1), projectRelease: make(chan struct{})}
-		f.service.config.TenantRepository = order
+		f.setRepo(order)
 		bound = bindWithConcurrentRunnerEvent(t, admin, order, f.project.OrganizationID, f.project.ID, binding.RunnerID, bind)
-		f.service.config.TenantRepository = repository
+		f.setRepo(repository)
 	} else {
 		bound = bind()
 	}
 	if bound.Code != http.StatusOK {
-		t.Fatalf("bind status = %d, body = %s, log = %s", bound.Code, bound.Body.String(), logs.String())
+		t.Fatalf("bind status = %d, body = %s, log = %s", bound.Code, bound.Body.String(), f.logs.String())
 	}
-	var bindResponse conversationBindResponse
+	var bindResponse conversations.WorkerBindResponse
 	if err := json.Unmarshal(bound.Body.Bytes(), &bindResponse); err != nil {
 		t.Fatal(err)
 	}
-	if bindResponse.Continuation != (origin == conversationOriginUser) || bindResponse.ConversationID != linked.ID || len(bindResponse.Resume.Transcript) != 1 || bindResponse.Resume.Transcript[0].Text != "Example prior response" || len(bindResponse.Pending) != 1 || bindResponse.Pending[0].Key != "pg-bind-control" || bindResponse.Pending[0].Text != "Example pending instruction" {
+	if bindResponse.Continuation != (origin == conversations.ConversationOriginUser) || bindResponse.ConversationID != linked.ID || len(bindResponse.Resume.Transcript) != 1 || bindResponse.Resume.Transcript[0].Text != "Example prior response" || len(bindResponse.Pending) != 1 || bindResponse.Pending[0].Key != "pg-bind-control" || bindResponse.Pending[0].Text != "Example pending instruction" {
 		t.Fatalf("bind response = %+v", bindResponse)
 	}
 	if err := repository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(r tenantstore.Reader) error {
@@ -271,7 +437,7 @@ func testConversationPostgresWorkerHandlers(t *testing.T, concurrent bool, origi
 			return err
 		}
 		for _, message := range messages.Items {
-			if message.Kind == conversation.MessageStatus && message.Text == conversationTranscriptNotice(1) {
+			if message.Kind == conversation.MessageStatus && message.Text == conversations.ConversationTranscriptNotice(1) {
 				return nil
 			}
 		}
@@ -289,11 +455,11 @@ func testConversationPostgresWorkerHandlers(t *testing.T, concurrent bool, origi
 		t.Fatal(err)
 	}
 	var sampled, renewedAt time.Time
-	f.service.config.Clock = func() time.Time {
+	f.setClock(func() time.Time {
 		sampled = time.Now().UTC()
 		return sampled
-	}
-	f.service.config.TenantRepository = &conversationControlSnapshotRepository{Repository: repository, beforeWrite: func() error {
+	})
+	f.setRepo(&conversationControlSnapshotRepository{Repository: repository, beforeWrite: func() error {
 		return repository.WriteTenant(t.Context(), scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
 			renewed, err := w.Renew(t.Context(), leasestore.Fence{LeaseID: string(identity.LeaseID), FencingToken: int64(identity.FencingToken)}, time.Hour)
 			if err != nil {
@@ -305,16 +471,16 @@ func testConversationPostgresWorkerHandlers(t *testing.T, concurrent bool, origi
 			}
 			return nil
 		})
-	}}
-	changed, reconcileErr := f.service.conversations.ReconcileExecutionPG(t.Context(), scope.Organization, reconcileCandidate)
-	f.service.config.TenantRepository = repository
-	f.service.config.Clock = func() time.Time { return renewedAt }
+	}})
+	changed, reconcileErr := f.service.ReconcileExecutionPG(t.Context(), scope.Organization, reconcileCandidate)
+	f.setRepo(repository)
+	f.setClock(func() time.Time { return renewedAt })
 	if reconcileErr != nil || changed || renewedAt.IsZero() {
 		t.Fatalf("reconciliation interrupted a worker renewed during write admission: changed=%t renewed=%t error=%v", changed, !renewedAt.IsZero(), reconcileErr)
 	}
 	for _, held := range []string{"work_item", "lease"} {
 		t.Run("reconciliation_waits_before_conversation/"+held, func(t *testing.T) {
-			reconcileWithWorkerLock(t, admin, f.service, repository, scope, reconcileCandidate, held)
+			reconcileWithWorkerLock(t, admin, f, repository, scope, reconcileCandidate, held)
 		})
 	}
 	turnBody := map[string]any{"lease_id": identity.LeaseID, "fencing_token": identity.FencingToken, "attempt_id": identity.AttemptID, "batch_key": "batch-pg-worker", "events": []map[string]any{{"type": "turn_started", "thread_id": "thread-pg-worker", "turn_id": "turn-pg-worker"}, {"type": "delta", "provider_item_id": "item-pg-worker", "text": "example response"}}}
@@ -334,9 +500,9 @@ func testConversationPostgresWorkerHandlers(t *testing.T, concurrent bool, origi
 	authorityCalls, deniedAuthorityCall = 0, 0
 	turn := callConversationWorkerRoute(t, router.TurnEvents, scope, http.MethodPost, "/turn-events", "", linked.ID, turnBody, identity)
 	if turn.Code != http.StatusAccepted {
-		t.Fatalf("turn events status = %d, body = %s, log = %s", turn.Code, turn.Body.String(), logs.String())
+		t.Fatalf("turn events status = %d, body = %s, log = %s", turn.Code, turn.Body.String(), f.logs.String())
 	}
-	var turnResponse conversationTurnEventsResponse
+	var turnResponse conversations.WorkerTurnEventsResponse
 	if err := json.Unmarshal(turn.Body.Bytes(), &turnResponse); err != nil {
 		t.Fatal(err)
 	}
@@ -354,7 +520,7 @@ func testConversationPostgresWorkerHandlers(t *testing.T, concurrent bool, origi
 	if len(storedMessages) != 1 || storedMessages[0].Text != "" || storedMessages[0].ContentReference == "" {
 		t.Fatalf("stored assistant delta messages = %+v", storedMessages)
 	}
-	storedMessage, err := f.service.conversations.ReadPublicationMessage(t.Context(), f.project.OrganizationID, linked.ID, storedMessages[0].ID)
+	storedMessage, err := f.service.ReadPublicationMessage(t.Context(), f.project.OrganizationID, linked.ID, storedMessages[0].ID)
 	if err != nil || storedMessage.Text != "example response" {
 		t.Fatalf("stored assistant delta text = %q, error = %v", storedMessage.Text, err)
 	}
@@ -369,7 +535,7 @@ func testConversationPostgresWorkerHandlers(t *testing.T, concurrent bool, origi
 	if replayed.Code != http.StatusAccepted {
 		t.Fatalf("turn replay status = %d, body = %s", replayed.Code, replayed.Body.String())
 	}
-	var replayResponse conversationTurnEventsResponse
+	var replayResponse conversations.WorkerTurnEventsResponse
 	if err := json.Unmarshal(replayed.Body.Bytes(), &replayResponse); err != nil {
 		t.Fatal(err)
 	}
@@ -389,14 +555,14 @@ func testConversationPostgresWorkerHandlers(t *testing.T, concurrent bool, origi
 		t.Fatal(err)
 	}
 
-	if _, err := f.service.commandPostConversation(t.Context(), hubscope.NativeScope{Organization: f.project.OrganizationID, Project: f.project.ID, Credential: hubapi.APICredential{ID: ownerCredential.ID, Hash: ownerCredential.Hash, Scope: hubapi.APIScopeOperator}}, linked.ID, conversation.Command{Key: "pg-control", Kind: conversation.CommandMessage, Text: "Example instruction"}); err != nil {
+	if _, err := f.service.Server.CommandPostConversation(t.Context(), conversations.ScopeInput(ownerScope), linked.ID, conversation.Command{Key: "pg-control", Kind: conversation.CommandMessage, Text: "Example instruction"}); err != nil {
 		t.Fatal(err)
 	}
 	controls := callConversationWorkerRoute(t, router.Controls, scope, http.MethodGet, "/controls?after=0&wait=0", "", linked.ID, nil, identity)
 	if controls.Code != http.StatusOK {
 		t.Fatalf("controls status = %d, body = %s", controls.Code, controls.Body.String())
 	}
-	var controlPage conversationControlsResponse
+	var controlPage conversations.WorkerControlsResponse
 	if err := json.Unmarshal(controls.Body.Bytes(), &controlPage); err != nil {
 		t.Fatal(err)
 	}
@@ -404,7 +570,7 @@ func testConversationPostgresWorkerHandlers(t *testing.T, concurrent bool, origi
 		t.Fatalf("controls page = %+v", controlPage)
 	}
 	t.Run("concurrent revision retries with the same worker", func(t *testing.T) {
-		f.service.config.TenantRepository = &conversationControlSnapshotRepository{Repository: repository, beforeWrite: func() error {
+		f.setRepo(&conversationControlSnapshotRepository{Repository: repository, beforeWrite: func() error {
 			return repository.WriteTenant(t.Context(), scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
 				stored, err := w.Conversation(t.Context(), scope.Project, linked.ID)
 				if err != nil {
@@ -414,11 +580,11 @@ func testConversationPostgresWorkerHandlers(t *testing.T, concurrent bool, origi
 				_, err = w.UpdateConversation(t.Context(), stored, stored.Revision)
 				return err
 			})
-		}}
-		t.Cleanup(func() { f.service.config.TenantRepository = repository })
+		}})
+		t.Cleanup(func() { f.setRepo(repository) })
 		response := callConversationWorkerRoute(t, router.Controls, scope, http.MethodGet, fmt.Sprintf("/controls?after=%d&wait=0", controlPage.Cursor), "", linked.ID, nil, identity)
-		f.service.config.TenantRepository = repository
-		requireConversationErrorCode(t, response, http.StatusConflict, "revision_conflict")
+		f.setRepo(repository)
+		hubfixture.RequireCode(t, response, http.StatusConflict, "revision_conflict")
 		if err := repository.ReadTenant(t.Context(), scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 			message, err := r.Message(t.Context(), linked.ID, controlPage.Controls[0].MessageID)
 			if err != nil {
@@ -461,13 +627,13 @@ func testConversationPostgresWorkerHandlers(t *testing.T, concurrent bool, origi
 			}
 			wantText := "Example inline control"
 			if test.late {
-				f.service.config.TenantRepository = &conversationControlSnapshotRepository{Repository: repository, beforeWrite: seed}
+				f.setRepo(&conversationControlSnapshotRepository{Repository: repository, beforeWrite: seed})
 			} else if err := seed(); err != nil {
 				t.Fatal(err)
 			}
 			if test.changed {
 				wantText = "Example updated inline control"
-				f.service.config.TenantRepository = &conversationControlSnapshotRepository{Repository: repository, beforeWrite: func() error {
+				f.setRepo(&conversationControlSnapshotRepository{Repository: repository, beforeWrite: func() error {
 					return repository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
 						current, err := w.Message(t.Context(), linked.ID, message.ID)
 						if err != nil {
@@ -479,11 +645,11 @@ func testConversationPostgresWorkerHandlers(t *testing.T, concurrent bool, origi
 						message, err = w.UpdateMessage(t.Context(), current, previous)
 						return err
 					})
-				}}
+				}})
 			}
-			t.Cleanup(func() { f.service.config.TenantRepository = repository })
+			t.Cleanup(func() { f.setRepo(repository) })
 			page, err := router.PollControls(t.Context(), scope, linked.ID, identity, controlCursor)
-			f.service.config.TenantRepository = repository
+			f.setRepo(repository)
 			if test.late || test.changed {
 				if err != nil || len(page.Controls) != 0 || page.Cursor != controlCursor {
 					t.Fatalf("unloaded control advanced delivery: %+v, %v", page, err)
@@ -531,10 +697,10 @@ func testConversationPostgresWorkerHandlers(t *testing.T, concurrent bool, origi
 		t.Fatal(err)
 	}
 	for _, remaining := range []int{1, 0} {
-		var acknowledged conversationControlsResponse
+		var acknowledged conversations.WorkerControlsResponse
 		var err error
 		if remaining == 1 {
-			acknowledged = pollControlsAgainstRunnerEvent(t, admin, f.service, router, scope, linked.ID, identity, acknowledgementCursor)
+			acknowledged = pollControlsAgainstRunnerEvent(t, admin, f, router, scope, linked.ID, identity, acknowledgementCursor)
 		} else {
 			acknowledged, err = router.PollControls(t.Context(), scope, linked.ID, identity, acknowledgementCursor)
 		}
@@ -557,7 +723,7 @@ func testConversationPostgresWorkerHandlers(t *testing.T, concurrent bool, origi
 	var outstandingQuestionID string
 	if err := repository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
 		createdAt := time.Now().UTC().Add(-time.Hour)
-		for range conversationPGWorkerPageSize + 1 {
+		for range conversations.ConversationPGWorkerPageSize + 1 {
 			question := conversationstore.Question{OrganizationID: f.project.OrganizationID, ConversationID: linked.ID, Question: conversation.Question{ID: conversation.NewQuestionID(), Status: conversation.QuestionAnswered, Owner: conversation.Owner{AttemptID: identity.AttemptID}, CreatedAt: createdAt, UpdatedAt: createdAt}}
 			if err := w.UpsertQuestion(t.Context(), question); err != nil {
 				return err
@@ -575,7 +741,7 @@ func testConversationPostgresWorkerHandlers(t *testing.T, concurrent bool, origi
 		if err != nil {
 			return fmt.Errorf("release previous lease: %w", err)
 		}
-		return f.service.conversations.LeaseReleasedTenant(t.Context(), w, released.LeaseID, released.FencingToken, "released")
+		return f.service.LeaseReleasedTenant(t.Context(), w, released.LeaseID, released.FencingToken, "released")
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -608,13 +774,13 @@ func testConversationPostgresWorkerHandlers(t *testing.T, concurrent bool, origi
 	}); err != nil {
 		t.Fatal(err)
 	}
-	f.service.config.Clock = func() time.Time { return nextLease.RenewedAt }
-	nextIdentity := conversationWorkerIdentity{LeaseID: tracker.LeaseID(nextLease.LeaseID), FencingToken: tracker.FencingToken(nextLease.FencingToken), AttemptID: hubapi.NewID("attempt")}
+	f.setClock(func() time.Time { return nextLease.RenewedAt })
+	nextIdentity := conversations.WorkerIdentity{LeaseID: tracker.LeaseID(nextLease.LeaseID), FencingToken: tracker.FencingToken(nextLease.FencingToken), AttemptID: hubapi.NewID("attempt")}
 	nextRunID := hubapi.NewID("run")
 	nextBindBody := map[string]any{"lease_id": nextIdentity.LeaseID, "fencing_token": nextIdentity.FencingToken, "attempt_id": nextIdentity.AttemptID, "run_id": nextRunID, "capabilities": map[string]bool{"steer": true, "interrupt": true, "answer": true, "continue": true}}
 	takeover := callConversationWorkerRoute(t, router.Bind, scope, http.MethodPost, "/bind", string(issue.NativeID), "", nextBindBody, nextIdentity)
 	if takeover.Code != http.StatusOK {
-		t.Fatalf("replacement bind status = %d, body = %s, log = %s", takeover.Code, takeover.Body.String(), logs.String())
+		t.Fatalf("replacement bind status = %d, body = %s, log = %s", takeover.Code, takeover.Body.String(), f.logs.String())
 	}
 	var unstarted conversationstore.Conversation
 	if err := repository.ReadTenant(t.Context(), scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
@@ -638,9 +804,9 @@ func testConversationPostgresWorkerHandlers(t *testing.T, concurrent bool, origi
 		{name: "missing running attempt", now: nextLease.RenewedAt, status: conversation.ExecutionRunning, fence: nextLease.FencingToken},
 	} {
 		if err := repository.ReadTenant(t.Context(), scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-			record := conversationRecordFromStore(unstarted)
+			record := conversations.ConversationRecordFromStore(unstarted)
 			record.Execution.Status, record.Execution.Owner.FencingToken = test.status, test.fence
-			current, err := conversationLeaseCurrentPG(t.Context(), r, record, test.now)
+			current, err := f.service.Server.ConversationLeaseCurrentPG(t.Context(), r, record, test.now)
 			if err == nil && current != test.want {
 				t.Errorf("%s current=%t want %t", test.name, current, test.want)
 			}
@@ -649,7 +815,7 @@ func testConversationPostgresWorkerHandlers(t *testing.T, concurrent bool, origi
 			t.Fatal(err)
 		}
 	}
-	if changed, err := f.service.conversations.ReconcileExecutionPG(t.Context(), scope.Organization, unstarted); err != nil || changed {
+	if changed, err := f.service.ReconcileExecutionPG(t.Context(), scope.Organization, unstarted); err != nil || changed {
 		t.Fatalf("current bound execution was settled before its first attempt event: changed=%t error=%v", changed, err)
 	}
 	if err := repository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
@@ -669,9 +835,9 @@ func testConversationPostgresWorkerHandlers(t *testing.T, concurrent bool, origi
 			{attemptID: nextIdentity.AttemptID, want: true},
 			{attemptID: hubapi.NewID("attempt")},
 		} {
-			record := conversationRecordFromStore(unstarted)
+			record := conversations.ConversationRecordFromStore(unstarted)
 			record.Execution.Owner.AttemptID = test.attemptID
-			current, err := conversationLeaseCurrentPG(t.Context(), r, record, nextLease.RenewedAt)
+			current, err := f.service.Server.ConversationLeaseCurrentPG(t.Context(), r, record, nextLease.RenewedAt)
 			if err != nil {
 				return err
 			}
@@ -711,7 +877,7 @@ func testConversationPostgresWorkerHandlers(t *testing.T, concurrent bool, origi
 	}
 	unbound := callConversationWorkerRoute(t, router.Unbind, scope, http.MethodPost, "/unbind", string(issue.NativeID), "", map[string]any{"lease_id": nextIdentity.LeaseID, "fencing_token": nextIdentity.FencingToken, "attempt_id": nextIdentity.AttemptID, "outcome": "succeeded"}, nextIdentity)
 	if unbound.Code != http.StatusOK {
-		t.Fatalf("unbind status = %d, body = %s, log = %s", unbound.Code, unbound.Body.String(), logs.String())
+		t.Fatalf("unbind status = %d, body = %s, log = %s", unbound.Code, unbound.Body.String(), f.logs.String())
 	}
 	if err := repository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(r tenantstore.Reader) error {
 		stored, err := r.Conversation(t.Context(), f.project.ID, linked.ID)
@@ -740,9 +906,8 @@ func testConversationPostgresWorkerHandlers(t *testing.T, concurrent bool, origi
 		t.Fatal(err)
 	}
 
-	if origin == conversationOriginWorker {
-		ownerScope := hubscope.NativeScope{Organization: f.project.OrganizationID, Project: f.project.ID, Credential: hubapi.APICredential{ID: ownerCredential.ID, Hash: ownerCredential.Hash, Scope: hubapi.APIScopeOperator}}
-		testPGConversationContinuation(t, f.service, repository, scope, ownerScope, issue, linked.ID, nextIdentity)
+	if origin == conversations.ConversationOriginWorker {
+		testPGConversationContinuation(t, f, repository, scope, ownerScope, issue, linked.ID, nextIdentity)
 	}
 
 	reporterScope := hubscope.NativeScope{
@@ -770,11 +935,11 @@ func testConversationPostgresWorkerHandlers(t *testing.T, concurrent bool, origi
 	}
 	assertReferenceCount := func(want int) {
 		t.Helper()
-		raw, err := f.service.readWorkItemReferences(t.Context(), reporterScope, string(referenceTargetID))
+		raw, err := f.service.Server.ReadWorkItemReferences(t.Context(), conversations.ScopeInput(reporterScope), string(referenceTargetID))
 		if err != nil {
 			t.Fatal(err)
 		}
-		var page conversationWorkItemReferencePage
+		var page conversations.ConversationWorkItemReferencePage
 		if err := json.Unmarshal(raw, &page); err != nil {
 			t.Fatal(err)
 		}
@@ -783,7 +948,7 @@ func testConversationPostgresWorkerHandlers(t *testing.T, concurrent bool, origi
 		}
 	}
 	assertReferenceCount(1)
-	if _, err := f.service.readPGConversation(t.Context(), reporterScope, linked.ID); err != nil {
+	if _, err := f.service.Server.ReadPGConversation(t.Context(), conversations.ScopeInput(reporterScope), linked.ID); err != nil {
 		t.Fatalf("reporter could not read their linked conversation: %v", err)
 	}
 	if err := repository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
@@ -798,20 +963,20 @@ func testConversationPostgresWorkerHandlers(t *testing.T, concurrent bool, origi
 		t.Fatal(err)
 	}
 	assertReferenceCount(0)
-	if _, err := f.service.readWorkItemReferences(t.Context(), reporterScope, string(issue.NativeID)); err == nil {
+	if _, err := f.service.Server.ReadWorkItemReferences(t.Context(), conversations.ScopeInput(reporterScope), string(issue.NativeID)); err == nil {
 		t.Fatal("reporter read references to another reporter's item")
 	}
-	if _, err := f.service.readPGConversation(t.Context(), reporterScope, linked.ID); err == nil {
+	if _, err := f.service.Server.ReadPGConversation(t.Context(), conversations.ScopeInput(reporterScope), linked.ID); err == nil {
 		t.Fatal("reporter read a conversation after its linked item was reassigned")
 	}
-	if _, err := f.service.readPGConversationPage(t.Context(), reporterScope, linked.ID, 0, 20); err == nil {
+	if _, err := f.service.Server.ReadPGConversationPage(t.Context(), conversations.ScopeInput(reporterScope), linked.ID, 0, 20); err == nil {
 		t.Fatal("reporter read messages after the linked item was reassigned")
 	}
-	list, err := f.service.readConversationsPage(t.Context(), reporterScope, conversationListQuery{Project: f.project.ID, Limit: 20})
+	list, err := f.service.Server.ReadConversationsPage(t.Context(), conversations.ScopeInput(reporterScope), conversations.ConversationListQuery{Project: f.project.ID, Limit: 20})
 	if err != nil {
 		t.Fatal(err)
 	}
-	var listed conversationListPage
+	var listed conversations.ConversationListPage
 	if err := json.Unmarshal(list, &listed); err != nil {
 		t.Fatal(err)
 	}
@@ -820,7 +985,7 @@ func testConversationPostgresWorkerHandlers(t *testing.T, concurrent bool, origi
 			t.Fatal("reporter list included a conversation after its linked item was reassigned")
 		}
 	}
-	if _, err := f.service.commandPatchConversationPG(t.Context(), reporterScope, linked.ID, conversationPatchRequest{}, "Example changed title"); err == nil {
+	if _, err := f.service.Server.CommandPatchConversationPG(t.Context(), conversations.ScopeInput(reporterScope), linked.ID, conversations.ConversationPatchRequest{}, "Example changed title"); err == nil {
 		t.Fatal("reporter changed a conversation after its linked item was reassigned")
 	}
 	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/events?after=0", nil)
@@ -829,7 +994,7 @@ func testConversationPostgresWorkerHandlers(t *testing.T, concurrent bool, origi
 	echoContext.Set("native_scope", reporterScope)
 	echoContext.SetParamNames("conversation")
 	echoContext.SetParamValues(linked.ID)
-	if err := f.service.streamConversationEvents(echoContext); err != nil || response.Code != http.StatusNotFound {
+	if err := f.http.StreamEvents(echoContext); err != nil || response.Code != http.StatusNotFound {
 		t.Fatalf("reporter stream after linked item reassignment = status %d, error %v", response.Code, err)
 	}
 	for _, replaced := range []bool{true, false} {
@@ -850,7 +1015,7 @@ func testConversationPostgresWorkerHandlers(t *testing.T, concurrent bool, origi
 			wantOwner := selected.Execution.Owner
 			if replaced {
 				wantOwner.RunID = "replacement_run"
-				f.service.config.TenantRepository = &conversationControlSnapshotRepository{Repository: repository, beforeWrite: func() error {
+				f.setRepo(&conversationControlSnapshotRepository{Repository: repository, beforeWrite: func() error {
 					return repository.WriteTenant(t.Context(), scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
 						stored, err := w.Conversation(t.Context(), scope.Project, linked.ID)
 						if err != nil {
@@ -860,11 +1025,11 @@ func testConversationPostgresWorkerHandlers(t *testing.T, concurrent bool, origi
 						_, err = w.UpdateConversation(t.Context(), stored, stored.Revision)
 						return err
 					})
-				}}
+				}})
 			}
-			t.Cleanup(func() { f.service.config.TenantRepository = repository })
-			changed, err := f.service.conversations.ReconcileExecutionPG(t.Context(), scope.Organization, selected)
-			f.service.config.TenantRepository = repository
+			t.Cleanup(func() { f.setRepo(repository) })
+			changed, err := f.service.ReconcileExecutionPG(t.Context(), scope.Organization, selected)
+			f.setRepo(repository)
 			if err != nil || changed == replaced {
 				t.Fatalf("missing lease reconciliation: replaced=%t changed=%t error=%v", replaced, changed, err)
 			}
@@ -886,15 +1051,17 @@ func testConversationPostgresWorkerHandlers(t *testing.T, concurrent bool, origi
 			}
 		})
 	}
-
 }
 
-func testPGConversationContinuation(t *testing.T, service *Service, repository tenantstore.Repository, scope, ownerScope hubscope.NativeScope, item corestore.WorkItem, conversationID string, identity conversationWorkerIdentity) {
+func testPGConversationContinuation(t *testing.T, f *workerTestFixture, repository tenantstore.Repository, scope, ownerScope hubscope.NativeScope, item corestore.WorkItem, conversationID string, identity conversations.WorkerIdentity) {
 	t.Helper()
-	originalClock, originalDispatch := service.config.Clock, service.config.ConversationDispatch
-	defer func() { service.config.Clock, service.config.ConversationDispatch = originalClock, originalDispatch }()
-	service.config.ConversationDispatch = tenantNativeRunEventParticipant{service: service}
-	router := service.conversations.Controls.(*conversationWorkerRouter)
+	originalClock, originalDispatch := f.config().Now, f.config().ConversationDispatch
+	defer func() {
+		f.setClock(originalClock)
+		f.setDispatch(originalDispatch)
+	}()
+	f.setDispatch(&conversationDispatchLockProbe{})
+	router := f.router
 	claimNumber := 0
 	release := func() {
 		t.Helper()
@@ -903,12 +1070,12 @@ func testPGConversationContinuation(t *testing.T, service *Service, repository t
 			if err != nil {
 				return err
 			}
-			return service.conversations.LeaseReleasedTenant(t.Context(), w, released.LeaseID, released.FencingToken, "released")
+			return f.service.LeaseReleasedTenant(t.Context(), w, released.LeaseID, released.FencingToken, "released")
 		}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	bind := func() conversationBindResponse {
+	bind := func() conversations.WorkerBindResponse {
 		t.Helper()
 		claimNumber++
 		suffix := fmt.Sprint(claimNumber)
@@ -927,14 +1094,14 @@ func testPGConversationContinuation(t *testing.T, service *Service, repository t
 		}); err != nil {
 			t.Fatal(err)
 		}
-		service.config.Clock = func() time.Time { return lease.RenewedAt }
-		identity = conversationWorkerIdentity{LeaseID: tracker.LeaseID(lease.LeaseID), FencingToken: tracker.FencingToken(lease.FencingToken), AttemptID: "attempt-pg-continuation-" + suffix}
+		f.setClock(func() time.Time { return lease.RenewedAt })
+		identity = conversations.WorkerIdentity{LeaseID: tracker.LeaseID(lease.LeaseID), FencingToken: tracker.FencingToken(lease.FencingToken), AttemptID: "attempt-pg-continuation-" + suffix}
 		body := map[string]any{"lease_id": identity.LeaseID, "fencing_token": identity.FencingToken, "attempt_id": identity.AttemptID, "run_id": "run-pg-continuation-" + suffix, "capabilities": map[string]bool{"steer": true, "interrupt": true, "answer": true, "continue": true}}
 		response := callConversationWorkerRoute(t, router.Bind, scope, http.MethodPost, "/bind", string(item.NativeID), "", body, identity)
 		if response.Code != http.StatusOK {
 			t.Fatalf("continuation bind = %d: %s", response.Code, response.Body.String())
 		}
-		var bound conversationBindResponse
+		var bound conversations.WorkerBindResponse
 		if err := json.Unmarshal(response.Body.Bytes(), &bound); err != nil {
 			t.Fatal(err)
 		}
@@ -943,7 +1110,7 @@ func testPGConversationContinuation(t *testing.T, service *Service, repository t
 	for _, acknowledged := range []bool{false, true} {
 		release()
 		key := fmt.Sprintf("pg-continue-ack-%t", acknowledged)
-		raw, err := service.commandPostConversation(t.Context(), ownerScope, conversationID, conversation.Command{Key: key, Kind: conversation.CommandContinue, Text: "Continue the example work", Expected: conversation.Expected{AttemptID: identity.AttemptID}})
+		raw, err := f.service.Server.CommandPostConversation(t.Context(), conversations.ScopeInput(ownerScope), conversationID, conversation.Command{Key: key, Kind: conversation.CommandContinue, Text: "Continue the example work", Expected: conversation.Expected{AttemptID: identity.AttemptID}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -959,9 +1126,9 @@ func testPGConversationContinuation(t *testing.T, service *Service, repository t
 			t.Fatalf("saved Continue lost completion ownership: %+v", bound)
 		}
 		originalAttempt := identity.AttemptID
-		_, err = service.commandPostConversation(t.Context(), ownerScope, conversationID, conversation.Command{Key: key + "-active", Kind: conversation.CommandContinue, Expected: conversation.Expected{AttemptID: identity.AttemptID}})
+		_, err = f.service.Server.CommandPostConversation(t.Context(), conversations.ScopeInput(ownerScope), conversationID, conversation.Command{Key: key + "-active", Kind: conversation.CommandContinue, Expected: conversation.Expected{AttemptID: identity.AttemptID}})
 		var refusal *hubapi.NativeError
-		if !errors.As(err, &refusal) || refusal.Status != http.StatusConflict || refusal.Code != "stale_execution" {
+		if !errors.As(hubapi.FromFeatureError(err), &refusal) || refusal.Status != http.StatusConflict || refusal.Code != "stale_execution" {
 			t.Fatalf("active Continue = %v", err)
 		}
 		if acknowledged {
@@ -1036,7 +1203,7 @@ func testPGConversationContinuation(t *testing.T, service *Service, repository t
 	release()
 }
 
-func callConversationWorkerRoute(t *testing.T, handler echo.HandlerFunc, scope hubscope.NativeScope, method, path, item, conversationID string, body any, identity conversationWorkerIdentity) *httptest.ResponseRecorder {
+func callConversationWorkerRoute(t *testing.T, handler echo.HandlerFunc, scope hubscope.NativeScope, method, path, item, conversationID string, body any, identity conversations.WorkerIdentity) *httptest.ResponseRecorder {
 	t.Helper()
 	var encoded bytes.Buffer
 	if body != nil {
@@ -1047,9 +1214,9 @@ func callConversationWorkerRoute(t *testing.T, handler echo.HandlerFunc, scope h
 	request := httptest.NewRequestWithContext(t.Context(), method, path, &encoded)
 	request.Header.Set("Content-Type", "application/json")
 	if method == http.MethodGet {
-		request.Header.Set(conversationHeaderLease, string(identity.LeaseID))
-		request.Header.Set(conversationHeaderFencingToken, fmt.Sprint(identity.FencingToken))
-		request.Header.Set(conversationHeaderAttempt, identity.AttemptID)
+		request.Header.Set(conversations.ConversationHeaderLease, string(identity.LeaseID))
+		request.Header.Set(conversations.ConversationHeaderFencingToken, fmt.Sprint(identity.FencingToken))
+		request.Header.Set(conversations.ConversationHeaderAttempt, identity.AttemptID)
 	}
 	response := httptest.NewRecorder()
 	c := echo.New().NewContext(request, response)
@@ -1199,7 +1366,7 @@ func (w conversationControlOrderWriter) RunnerIdentityByCredential(ctx context.C
 	return w.Writer.RunnerIdentityByCredential(ctx, id)
 }
 
-func pollControlsAgainstRunnerEvent(t *testing.T, admin *sql.DB, service *Service, router *conversationWorkerRouter, scope hubscope.NativeScope, id string, identity conversationWorkerIdentity, after int64) conversationControlsResponse {
+func pollControlsAgainstRunnerEvent(t *testing.T, admin *sql.DB, f *workerTestFixture, router *conversations.WorkerRouter, scope hubscope.NativeScope, id string, identity conversations.WorkerIdentity, after int64) conversations.WorkerControlsResponse {
 	t.Helper()
 	blocker, err := admin.BeginTx(t.Context(), nil)
 	if err != nil {
@@ -1211,21 +1378,22 @@ func pollControlsAgainstRunnerEvent(t *testing.T, admin *sql.DB, service *Servic
 		t.Fatal(err)
 	}
 	finished := make(chan struct{})
-	previousRepository, previousAuthority := service.config.TenantRepository, service.config.ConversationWorkerAuthority
+	previousRepository, previousAuthority := f.config().TenantRepository, f.config().ConversationWorkerAuthority
 	order := &conversationControlOrderRepository{Repository: previousRepository, attempted: make(chan struct{})}
-	service.config.TenantRepository = order
-	service.config.ConversationWorkerAuthority = conversationWorkerAuthorityFunc(func(ctx context.Context, reader tenantstore.Reader, worker ConversationWorkerIdentity) error {
+	f.setRepo(order)
+	f.setAuthority(conversationWorkerAuthorityFunc(func(ctx context.Context, reader tenantstore.Reader, worker conversations.ConversationWorkerIdentity) error {
 		if _, err := reader.RunnerIdentityByCredential(ctx, worker.Credential.ID); err != nil {
 			return err
 		}
 		return previousAuthority.VerifyConversationWorker(ctx, reader, worker)
-	})
+	}))
 	defer func() {
 		blocker.Rollback()
 		<-finished
-		service.config.TenantRepository, service.config.ConversationWorkerAuthority = previousRepository, previousAuthority
+		f.setRepo(previousRepository)
+		f.setAuthority(previousAuthority)
 	}()
-	var page conversationControlsResponse
+	var page conversations.WorkerControlsResponse
 	var pollErr error
 	go func() {
 		defer close(finished)
@@ -1283,7 +1451,7 @@ func (w conversationReconcileOrderWriter) LockLease(ctx context.Context, id stri
 	return w.Writer.(leasestore.FencedLeaseLocker).LockLease(ctx, id)
 }
 
-func reconcileWithWorkerLock(t *testing.T, admin *sql.DB, service *Service, repository tenantstore.Repository, scope hubscope.NativeScope, candidate conversationstore.Conversation, held string) {
+func reconcileWithWorkerLock(t *testing.T, admin *sql.DB, f *workerTestFixture, repository tenantstore.Repository, scope hubscope.NativeScope, candidate conversationstore.Conversation, held string) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -1303,7 +1471,7 @@ func reconcileWithWorkerLock(t *testing.T, admin *sql.DB, service *Service, repo
 		t.Fatal(err)
 	}
 	order := &conversationReconcileOrderRepository{Repository: repository, workItemAttempted: make(chan struct{}), leaseAttempted: make(chan struct{})}
-	service.config.TenantRepository = order
+	f.setRepo(order)
 	finished := make(chan struct{})
 	joined := false
 	var changed bool
@@ -1314,11 +1482,11 @@ func reconcileWithWorkerLock(t *testing.T, admin *sql.DB, service *Service, repo
 		if !joined {
 			<-finished
 		}
-		service.config.TenantRepository = repository
+		f.setRepo(repository)
 	}()
 	go func() {
 		defer close(finished)
-		changed, reconcileErr = service.conversations.ReconcileExecutionPG(ctx, scope.Organization, candidate)
+		changed, reconcileErr = f.service.ReconcileExecutionPG(ctx, scope.Organization, candidate)
 	}()
 	attempted := order.workItemAttempted
 	if held == "lease" {

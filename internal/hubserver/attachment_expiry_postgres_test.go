@@ -2,6 +2,7 @@ package hubserver
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -158,4 +159,24 @@ func TestPostgresAttachmentExpiryPreservesReferencesAndTenantQuota(t *testing.T)
 			}
 		})
 	}
+}
+
+type attachmentWriteProbe struct {
+	tenantstore.Repository
+	beforeWrite func() error
+}
+
+func (r *attachmentWriteProbe) WriteTenant(ctx context.Context, org tracker.OrganizationID, workload corestore.Workload, write func(tenantstore.Writer) error) error {
+	if r.beforeWrite != nil {
+		before := r.beforeWrite
+		r.beforeWrite = nil
+		if err := before(); err != nil {
+			return err
+		}
+	}
+	return r.Repository.WriteTenant(ctx, org, workload, write)
+}
+
+func (r *attachmentWriteProbe) ReadTenantSnapshot(ctx context.Context, org tracker.OrganizationID, workload corestore.Workload, read func(tenantstore.Reader) error) error {
+	return r.Repository.(tenantstore.SnapshotRepository).ReadTenantSnapshot(ctx, org, workload, read)
 }

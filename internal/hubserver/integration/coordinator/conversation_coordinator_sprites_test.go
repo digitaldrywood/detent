@@ -1,18 +1,17 @@
-package hubserver
+package coordinator_test
 
 import (
-	"context"
 	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
 
-	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/chat"
-	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver"
+	"github.com/digitaldrywood/detent/internal/hubserver/conversations"
+	"github.com/digitaldrywood/detent/internal/hubserver/coordinator"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
-	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
-	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/integration/hubfixture"
 )
 
 func TestCoordinatorSpritePoolReplay(t *testing.T) {
@@ -25,27 +24,37 @@ func TestCoordinatorSpritePoolReplay(t *testing.T) {
 		{"explicit idle threshold", new(600)},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			f := newDefaultNativeFixture(t, Config{})
-			scope := hubscope.NativeScope{Organization: f.project.OrganizationID, Credential: hubapi.APICredential{Scope: hubapi.APIScopeAdmin, Hash: apikey.HashToken(testHubAdminToken)}}
-			if err := f.service.config.TenantRepository.ReadTenant(t.Context(), scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-				credential, err := r.CredentialByHash(t.Context(), scope.Credential.Hash)
-				scope.Credential.ID = credential.ID
-				return err
-			}); err != nil {
-				t.Fatal(err)
-			}
-			ctx := context.WithValue(t.Context(), hubscope.NativeOperatorScopeKey{}, func(context.Context) (hubscope.NativeScope, error) { return scope, nil })
-			change := coordinatorSpriteChange{Input: coordinatorSpriteArguments{MinRunners: new(0), MaxRunners: new(0), IdleSeconds: test.idle, ShareIdleCapacity: new(true)}}
+			f := hubfixture.NewDefaultNative(t, hubfixture.Config{
+				Conversation: &hubserver.ConversationConfig{
+					Enabled:         true,
+					Workspace:       t.TempDir(),
+					ArchiveContents: &contents{objects: map[string][]byte{}},
+				},
+			})
+			created := f.Hub.Request(t, http.MethodPost, f.Base+"/conversations", hubfixture.AdminToken, map[string]any{"key": "sprite-replay-chat"})
+			hubfixture.RequireStatus(t, created, http.StatusCreated)
+			var conv conversations.ConversationCreatedResponse
+			hubfixture.Decode(t, created, &conv)
+			actionsPath := f.Base + "/conversations/" + conv.Conversation.ID + "/actions"
+
+			change := coordinator.SpriteChange{Input: coordinator.SpriteArguments{MinRunners: new(0), MaxRunners: new(0), IdleSeconds: test.idle, ShareIdleCapacity: new(true)}}
 			raw, err := json.Marshal(change)
 			if err != nil {
 				t.Fatal(err)
 			}
-			action := chat.Action{Kind: "set_sprite_pool", RequestID: "coordinator-sharing", Arguments: raw}
-			if _, err := f.service.executeCoordinatorSpriteAction(ctx, action); err != nil {
-				t.Fatal(err)
+			action := chat.Action{Kind: "set_sprite_pool", ProjectID: string(f.Project.ID), RequestID: "coordinator-sharing", Arguments: raw}
+			hubfixture.RequireStatus(t, f.Hub.Request(t, http.MethodPost, actionsPath, hubfixture.AdminToken, action), http.StatusOK)
+
+			type spritePoolView struct {
+				Revision          int64 `json:"revision"`
+				IdleSeconds       int   `json:"idle_seconds"`
+				ShareIdleCapacity bool  `json:"share_idle_capacity"`
+				Placement         struct {
+					Mode string `json:"mode"`
+				} `json:"placement"`
 			}
 			var initial spritePoolView
-			decodeHubResponse(t, performHubAPIRequest(t, f.service, http.MethodGet, f.base+"/sprite-pool", testHubAdminToken, nil), &initial)
+			hubfixture.Decode(t, f.Hub.Request(t, http.MethodGet, f.Base+"/sprite-pool", hubfixture.AdminToken, nil), &initial)
 			wantIdle := 300
 			if test.idle != nil {
 				wantIdle = *test.idle
@@ -54,12 +63,10 @@ func TestCoordinatorSpritePoolReplay(t *testing.T) {
 				t.Fatalf("initial settings: %+v", initial)
 			}
 			input := map[string]any{"idempotency_key": "later-settings", "revision": 1, "min_runners": 0, "max_runners": 0, "idle_seconds": 900, "share_idle_capacity": false, "placement": map[string]any{"mode": "sprites_only"}}
-			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPut, f.base+"/sprite-pool", testHubAdminToken, input), http.StatusOK)
-			if _, err := f.service.executeCoordinatorSpriteAction(ctx, action); err != nil {
-				t.Fatalf("replay after settings changed: %v", err)
-			}
+			hubfixture.RequireStatus(t, f.Hub.Request(t, http.MethodPut, f.Base+"/sprite-pool", hubfixture.AdminToken, input), http.StatusOK)
+			hubfixture.RequireStatus(t, f.Hub.Request(t, http.MethodPost, actionsPath, hubfixture.AdminToken, action), http.StatusOK)
 			var saved spritePoolView
-			decodeHubResponse(t, performHubAPIRequest(t, f.service, http.MethodGet, f.base+"/sprite-pool", testHubAdminToken, nil), &saved)
+			hubfixture.Decode(t, f.Hub.Request(t, http.MethodGet, f.Base+"/sprite-pool", hubfixture.AdminToken, nil), &saved)
 			if saved.Revision != 2 || saved.ShareIdleCapacity || saved.IdleSeconds != 900 || saved.Placement.Mode != "sprites_only" {
 				t.Fatalf("replay overwrote later settings: %+v", saved)
 			}
@@ -68,12 +75,12 @@ func TestCoordinatorSpritePoolReplay(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := f.service.executeCoordinatorSpriteAction(ctx, action); err == nil {
-				t.Fatal("reused key accepted changed action input")
+			if resp := f.Hub.Request(t, http.MethodPost, actionsPath, hubfixture.AdminToken, action); resp.Code == http.StatusOK {
+				t.Fatalf("reused key accepted changed action input: %s", resp.Body.String())
 			}
 			action.RequestID = "stale-coordinator-sharing"
-			if _, err := f.service.executeCoordinatorSpriteAction(ctx, action); err == nil {
-				t.Fatal("new command accepted stale revision")
+			if resp := f.Hub.Request(t, http.MethodPost, actionsPath, hubfixture.AdminToken, action); resp.Code == http.StatusOK {
+				t.Fatalf("new command accepted stale revision: %s", resp.Body.String())
 			}
 		})
 	}
@@ -129,11 +136,11 @@ func TestCoordinatorSpriteArguments(t *testing.T) {
 		{"oversized payload", "get_sprite_pool", `{"x":"` + strings.Repeat("x", hubapi.CoordinatorToolArgumentBytes) + `"}`, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			_, err := decodeCoordinatorSpriteArguments(test.tool, json.RawMessage(test.arguments))
+			_, err := coordinator.DecodeSpriteArguments(test.tool, json.RawMessage(test.arguments))
 			if (err == nil) != test.valid {
 				t.Fatalf("validation error=%v, valid=%t", err, test.valid)
 			}
-			if test.name == "sandbox" && (err == nil || !strings.Contains(coordinatorToolError(err).Content, "Sandbox on a Fly Sprite needs a passing isolation probe on that runner: update the runner, then switch it to Sandbox once it reports sandbox support.")) {
+			if test.name == "sandbox" && (err == nil || !strings.Contains(coordinator.ToolError(err).Content, "Sandbox on a Fly Sprite needs a passing isolation probe on that runner: update the runner, then switch it to Sandbox once it reports sandbox support.")) {
 				t.Fatalf("sandbox rejection = %v", err)
 			}
 			if err != nil && strings.Contains(err.Error(), "SECRET") {

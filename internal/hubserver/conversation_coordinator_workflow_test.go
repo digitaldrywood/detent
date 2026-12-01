@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/labstack/echo/v4"
+
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/chat"
 	"github.com/digitaldrywood/detent/internal/conversation"
@@ -26,6 +28,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/policy"
+	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -758,5 +761,41 @@ func coordinatorFixtureWorkflow(t *testing.T, s *Service, organization tracker.O
 	coordinatorFixtureProject(t, s, organization, project, func(row *projectstore.Record) {
 		row.Settings.WorkflowKey, row.Settings.WorkflowSHA256 = payload.PayloadObjectKey, payload.PayloadSHA256
 		row.Settings.WorkflowBytes, row.Settings.WorkflowContentBytes = payload.PayloadBytes, payload.PayloadContentBytes
+	})
+}
+
+func coordinatorViewerTools(t *testing.T, f hostedSecurityFixture, record conversationRecord, user hostedSecurityUser) (*coordinatorToolset, context.Context) {
+	t.Helper()
+	contexts := make(chan context.Context, 1)
+	f.service.echo.GET("/api/v2/organizations/:organization/coordinator-read-context", func(c echo.Context) error {
+		actorCtx, err := f.service.bindCoordinatorConnection(c.Request().Context(), record.ID+":"+user.identity.Subject)
+		if err != nil {
+			return err
+		}
+		contexts <- actorCtx
+		return c.NoContent(http.StatusOK)
+	}, f.service.operatorAuthority)
+	response := f.request(t, user, http.MethodGet, "/api/v2/organizations/org_security/coordinator-read-context", nil)
+	requireNativeStatus(t, response, http.StatusOK)
+	actorCtx := <-contexts
+	if actorCtx == nil {
+		t.Fatal("missing viewer context")
+	}
+	c := f.service.conversations.Coordinator.(*conversationTurnCoordinator)
+	state := &coordinatorTurnState{coordinator: c, conversationID: record.ID, users: []conversationMessageRecord{{Role: conversation.RoleUser, Text: "Read project screens", Data: coordinatorConnectionData(actorCtx)}}}
+	return newCoordinatorToolset(c, state), actorCtx
+}
+
+func reportConversationModels(t *testing.T, f conversationAPIFixture, models ...string) {
+	t.Helper()
+	runner := prepareRunner(t, f.nativeFixture, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events)
+	runner.enroll(t)
+	now, err := f.service.database.currentTime()
+	if err != nil {
+		t.Fatal(err)
+	}
+	publishCapacity(t, f.nativeFixture, runner, providercapacity.Report{
+		Provider: "openai", Backend: "codex", AccountAlias: "primary", Models: models,
+		MaxConcurrent: 2, Availability: "available", ObservedAt: now,
 	})
 }

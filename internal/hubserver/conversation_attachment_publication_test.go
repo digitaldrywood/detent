@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -422,4 +423,56 @@ func (f conversationAPIFixture) stagedConversationArchive(ctx context.Context, r
 		return err
 	})
 	return
+}
+
+func attachmentPNG() []byte {
+	return append([]byte("\x89PNG\r\n\x1a\n"), bytes.Repeat([]byte{7}, 64)...)
+}
+
+func postConversationAttachment(t *testing.T, service *Service, base, token, id, name, media string, content []byte, key string) *httptest.ResponseRecorder {
+	t.Helper()
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	if name != "" {
+		header := make(map[string][]string)
+		header["Content-Disposition"] = []string{`form-data; name="file"; filename="` + name + `"`}
+		if media != "" {
+			header["Content-Type"] = []string{media}
+		}
+		part, err := writer.CreatePart(header)
+		if err != nil {
+			t.Fatalf("create multipart part: %v", err)
+		}
+		if _, err := part.Write(content); err != nil {
+			t.Fatalf("write multipart part: %v", err)
+		}
+	}
+	if key != "" {
+		if err := writer.WriteField("idempotency_key", key); err != nil {
+			t.Fatalf("write idempotency key: %v", err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("close multipart writer: %v", err)
+	}
+	request := httptest.NewRequest(http.MethodPost, base+"/conversations/"+id+"/attachments", bytes.NewReader(body.Bytes()))
+	request.Header.Set("Content-Type", writer.FormDataContentType())
+	request.Header.Set("Authorization", "Bearer "+token)
+	response := httptest.NewRecorder()
+	service.Handler().ServeHTTP(response, request)
+	return response
+}
+
+func uploadConversationAttachmentFile(t *testing.T, service *Service, base, token, id, name, media string, content []byte) conversation.AttachmentUpload {
+	t.Helper()
+	response := postConversationAttachment(t, service, base, token, id, name, media, content, hubapi.NewID("idem"))
+	requireNativeStatus(t, response, http.StatusCreated)
+	var upload conversation.AttachmentUpload
+	decodeHubResponse(t, response, &upload)
+	return upload
+}
+
+func (f conversationAPIFixture) upload(t *testing.T, token, id, name, media string, content []byte) conversation.AttachmentUpload {
+	t.Helper()
+	return uploadConversationAttachmentFile(t, f.service, f.base, token, id, name, media, content)
 }

@@ -14,27 +14,21 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/eventbroker"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
-	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 type conversationContentsKey = conversations.ConversationContentsKey
-type conversationWorkerRouter = conversations.WorkerRouter
-type conversationBindResponse = conversations.WorkerBindResponse
 type conversationControlsResponse = conversations.WorkerControlsResponse
 type conversationTurnEventsResponse = conversations.WorkerTurnEventsResponse
 type conversationCreatedResponse = conversations.ConversationCreatedResponse
 type conversationFirstMessage = conversations.ConversationFirstMessage
-type conversationLinkResult = conversations.ConversationLinkResult
 type conversationLinkedIssue = conversations.ConversationLinkedIssue
-type conversationListPage = conversations.ConversationListPage
 type conversationQuestionContent = conversations.ConversationQuestionContent
 type conversationResource = conversations.ConversationResource
 type conversationStore = conversations.ConversationStore
 type conversationStream = conversations.ConversationStream
-type conversationWorkItemReferencePage = conversations.ConversationWorkItemReferencePage
 type conversationWorkItemResource = conversations.ConversationWorkItemResource
 
 const (
@@ -47,10 +41,6 @@ const (
 
 func conversationArchiveCache(p0 context.Context) *conversations.ConversationArchiveReads {
 	return conversations.ConversationArchiveCache(p0)
-}
-
-func conversationAttachmentURL(p0 tracker.OrganizationID, p1 tracker.ProjectID, p2 string, p3 string) string {
-	return conversations.ConversationAttachmentURL(p0, p1, p2, p3)
 }
 
 func conversationModelFromReport(p0 providercapacity.Report, p1 string) conversations.ConversationModel {
@@ -80,10 +70,6 @@ func conversationSubscribe(broker *eventbroker.Broker, key string) (*notificatio
 	return (&notificationBroker{broker}).subscribe(key)
 }
 
-func (s *Service) registerConversationAPIRoutes(e *echo.Echo) {
-	conversations.RegisterAPIRoutes(e.Group(""), s.conversationHTTPDeps())
-}
-
 func (s *Service) streamConversationEvents(c echo.Context) error {
 	return s.conversationHTTP().StreamEvents(c)
 }
@@ -108,8 +94,6 @@ type conversationControlRouter = conversations.ConversationControlRouter
 
 type conversationQuestionRecord = conversations.ConversationQuestionRecord
 
-type conversationWorkerIdentity = conversations.WorkerIdentity
-
 type pgWorkerPublicationKey = conversations.PgWorkerPublicationKey
 
 type preparedConversationContents = conversations.PreparedConversationContents
@@ -121,12 +105,6 @@ const conversationClosedCursorExpired = conversations.ConversationClosedCursorEx
 const conversationClosedServerError = conversations.ConversationClosedServerError
 
 const conversationClosedShutdown = conversations.ConversationClosedShutdown
-
-const conversationHeaderAttempt = conversations.ConversationHeaderAttempt
-
-const conversationHeaderFencingToken = conversations.ConversationHeaderFencingToken
-
-const conversationHeaderLease = conversations.ConversationHeaderLease
 
 const conversationLeaseLostError = conversations.ConversationLeaseLostError
 
@@ -161,16 +139,6 @@ func preparedPGConversationQuestion(p0 context.Context, p1 conversationstore.Que
 	return r0, hubapi.FromFeatureError(r1)
 }
 
-func (s *Service) authorizeConversationWorkerLeasePG(ctx context.Context, reader tenantstore.Reader, scope hubscope.NativeScope, itemID string, identity conversations.WorkerIdentity, runID string, allowReleased bool, allowUnstarted bool) (leasestore.Lease, leasestore.Attempt, error) {
-	r0, r1, r2 := s.conversationServer().AuthorizeConversationWorkerLeasePG(ctx, reader, s.authInput(scope), itemID, identity, runID, allowReleased, allowUnstarted)
-	return r0, r1, hubapi.FromFeatureError(r2)
-}
-
-func (s *Service) commandPatchConversationPG(ctx context.Context, scope hubscope.NativeScope, id string, request conversations.ConversationPatchRequest, title string) (json.RawMessage, error) {
-	r0, r1 := s.conversationServer().CommandPatchConversationPG(ctx, s.authInput(scope), id, request, title)
-	return r0, hubapi.FromFeatureError(r1)
-}
-
 func (s *Service) readPGConversationPage(ctx context.Context, scope hubscope.NativeScope, id string, before int64, limit int) (conversations.ConversationPageRead, error) {
 	r0, r1 := s.conversationServer().ReadPGConversationPage(ctx, s.authInput(scope), id, before, limit)
 	return r0, hubapi.FromFeatureError(r1)
@@ -180,5 +148,3 @@ func (s *Service) replayPGConversationEvents(ctx context.Context, scope hubscope
 	r0, r1 := s.conversationServer().ReplayPGConversationEvents(ctx, s.authInput(scope), stream, id, cursor, through)
 	return r0, hubapi.FromFeatureError(r1)
 }
-
-const conversationPGWorkerPageSize = conversations.ConversationPGWorkerPageSize

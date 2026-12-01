@@ -28,6 +28,8 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/operatortool"
+	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -1226,4 +1228,75 @@ func (p *browserHostedProvider) HasUser(_ context.Context, email string) (bool, 
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.emails[email], nil
+}
+
+func (f *browserHostedFixture) seedIssueAsk(t *testing.T) {
+	t.Helper()
+	next := f.server.Config.Handler
+	f.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'")
+		next.ServeHTTP(w, r)
+	})
+	base := browserHostedOrganizationBase + "/projects/" + f.project + "/work-items/" + f.workItem
+	var issue tracker.NativeIssue
+	browserHostedDecode(t, f.api(t, "owner", http.MethodGet, base, nil, http.StatusOK), &issue)
+	if issue.State == "Todo" {
+		browserHostedDecode(t, f.api(t, "owner", http.MethodPost, base+"/workflow", tracker.Transition{Mutation: tracker.Mutation{IdempotencyKey: "ask-in-progress"}, ExpectedRevision: issue.Revision, State: "In Progress", Reason: "user_requested"}, http.StatusOK), &issue)
+	}
+	if issue.State != "Blocked" {
+		browserHostedDecode(t, f.api(t, "owner", http.MethodPost, base+"/workflow", tracker.Transition{Mutation: tracker.Mutation{IdempotencyKey: "ask-blocked"}, ExpectedRevision: issue.Revision, State: "Blocked", Reason: "user_requested"}, http.StatusOK), &issue)
+	}
+	backend := f.service.conversations.Config.Backend.(*fakeCoordinatorBackend)
+	backend.setRun(func(ctx context.Context, turn int, handle runner.AgentToolHandler, update runner.AgentUpdateHandler) (runner.AgentTurnResult, error) {
+		request := backend.request(t, turn-1)
+		if !strings.Contains(request.Prompt, "<issue_context>") {
+			return runner.AgentTurnResult{}, update(runner.AgentUpdate{Type: runner.AgentUpdateMessageDelta, Delta: "This is a project-wide chat."})
+		}
+		if !strings.Contains(request.Prompt, f.workItem) {
+			return runner.AgentTurnResult{}, errors.New("issue subject missing")
+		}
+		prompt, _, _ := strings.Cut(request.Prompt, "\n\n## Available skills")
+		if strings.HasSuffix(prompt, "Use the split-issue skill to break this issue into smaller issues that can each land on their own. Wire up the dependencies so independent pieces can run in parallel, and show me the whole split as one proposal so I can confirm it once.") {
+			result, err := f.proposeBrowserIssueSplit(ctx, handle, false, false, "Blocked")
+			if err != nil {
+				return runner.AgentTurnResult{}, err
+			}
+			if !result.Success {
+				return runner.AgentTurnResult{}, errors.New(result.Content)
+			}
+			return runner.AgentTurnResult{}, update(runner.AgentUpdate{Type: runner.AgentUpdateMessageDelta, Delta: fmt.Sprintf("All 3 children will be created in Blocked, matching #%d.", issue.Number)})
+		}
+		if strings.HasSuffix(prompt, "Post answer as comment") {
+			raw, err := json.Marshal(map[string]string{"work_item_id": f.workItem, "body": "The issue was blocked for the recorded reason: user_requested."})
+			if err != nil {
+				return runner.AgentTurnResult{}, err
+			}
+			result, err := handle(ctx, runner.AgentToolCall{Name: "add_comment", Arguments: raw})
+			if err != nil {
+				return runner.AgentTurnResult{}, err
+			}
+			if !result.Success {
+				return runner.AgentTurnResult{}, errors.New(result.Content)
+			}
+			return runner.AgentTurnResult{}, update(runner.AgentUpdate{Type: runner.AgentUpdateMessageDelta, Delta: "Review the comment and approve it to post."})
+		}
+		result, err := handle(ctx, runner.AgentToolCall{Name: "read_issue_history", Arguments: json.RawMessage(`{"section":"work_history","limit":200}`)})
+		if err != nil {
+			return runner.AgentTurnResult{}, err
+		}
+		if !result.Success {
+			return runner.AgentTurnResult{}, errors.New(result.Content)
+		}
+		var records operatortool.WorkReadResult[tracker.Page[tracker.CollaborationEvent]]
+		if err := json.Unmarshal([]byte(result.Content), &records); err != nil {
+			return runner.AgentTurnResult{}, err
+		}
+		for _, event := range records.Data.Items {
+			if event.Type == "workflow.transitioned" && event.Data.ToState == "Blocked" {
+				text := fmt.Sprintf("The issue is Blocked because the lane history records **%s**. [Lane history · %s](#issue-history-%s)", event.Data.Reason, event.RecordedAt.Format(time.RFC3339), event.ID)
+				return runner.AgentTurnResult{}, update(runner.AgentUpdate{Type: runner.AgentUpdateMessageDelta, Delta: text})
+			}
+		}
+		return runner.AgentTurnResult{}, errors.New("blocked history not found")
+	})
 }

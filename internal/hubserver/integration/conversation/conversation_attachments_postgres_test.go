@@ -1,4 +1,4 @@
-package hubserver
+package conversation_test
 
 import (
 	"bufio"
@@ -7,8 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -16,32 +19,150 @@ import (
 	"github.com/labstack/echo/v4"
 
 	"github.com/digitaldrywood/detent/internal/apikey"
-	"github.com/digitaldrywood/detent/internal/chat"
 	"github.com/digitaldrywood/detent/internal/conversation"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
-	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/conversations"
 	"github.com/digitaldrywood/detent/internal/hubserver/conversationstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/eventbroker"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubauth"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubtest"
+	"github.com/digitaldrywood/detent/internal/hubserver/integration/hubfixture"
 	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
+type sseFrame struct {
+	ID, Event, Data string
+}
+
+func readSSEFrame(reader *bufio.Reader) (sseFrame, error) {
+	var frame sseFrame
+	var data []string
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			if errors.Is(err, io.EOF) && (frame.ID != "" || frame.Event != "" || len(data) > 0) {
+				frame.Data = strings.Join(data, "\n")
+				return frame, nil
+			}
+			return sseFrame{}, err
+		}
+		line = strings.TrimRight(line, "\r\n")
+		if line == "" {
+			if frame.ID != "" || frame.Event != "" || len(data) > 0 {
+				frame.Data = strings.Join(data, "\n")
+				return frame, nil
+			}
+			continue
+		}
+		if strings.HasPrefix(line, ":") {
+			continue
+		}
+		field, value, _ := strings.Cut(line, ":")
+		value = strings.TrimPrefix(value, " ")
+		switch field {
+		case "id":
+			frame.ID = value
+		case "event":
+			frame.Event = value
+		case "data":
+			data = append(data, value)
+		}
+	}
+}
+
+func uploadConversationAttachmentHTTP(t *testing.T, handler http.Handler, base, token, id, name, media string, content []byte) conversation.AttachmentUpload {
+	t.Helper()
+	response := postConversationAttachment(t, handler, base, token, id, name, media, content, hubapi.NewID("idem"))
+	hubfixture.RequireStatus(t, response, http.StatusCreated)
+	var upload conversation.AttachmentUpload
+	hubfixture.Decode(t, response, &upload)
+	return upload
+}
+
+func postHostedConversationAttachment(t *testing.T, hosted *hubfixture.Hosted, user hubfixture.HostedUser, base, id, name, media string, content []byte, key string) *httptest.ResponseRecorder {
+	t.Helper()
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	if name != "" {
+		header := make(map[string][]string)
+		header["Content-Disposition"] = []string{`form-data; name="file"; filename="` + name + `"`}
+		if media != "" {
+			header["Content-Type"] = []string{media}
+		}
+		part, err := writer.CreatePart(header)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := part.Write(content); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if key != "" {
+		if err := writer.WriteField("idempotency_key", key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodPost, base+"/conversations/"+id+"/attachments", bytes.NewReader(body.Bytes()))
+	request.Header.Set("Content-Type", writer.FormDataContentType())
+	request.AddCookie(&http.Cookie{Name: hubfixture.HostedCookie, Value: user.Token})
+	request.Header.Set("X-CSRF-Token", hubfixture.HostedCSRF(user.Token))
+	response := httptest.NewRecorder()
+	hosted.Handler().ServeHTTP(response, request)
+	return response
+}
+
+func newAttachmentServer(repository tenantstore.Repository, objects *conversationContentFixture, org tracker.OrganizationID, clock func() time.Time) *conversations.Server {
+	broker := eventbroker.New("attachments")
+	service := &conversations.ConversationService{
+		Store:       &conversations.ConversationStore{Contents: objects},
+		Broker:      broker,
+		Coordinator: quietPublicationCoordinator{},
+	}
+	service.Server = conversations.NewServer(conversations.Deps{
+		Config: func() conversations.Config {
+			return conversations.Config{TenantRepository: repository, Now: clock}
+		},
+		Broker: broker,
+		Ready:  func() bool { return true },
+		Authorization: hubscope.Authorization{
+			Access: func(ctx context.Context, reader accessstore.Reader, scope hubscope.NativeScope, write bool) error {
+				if write && scope.Credential.ID != "" {
+					cred, err := reader.AccessCredential(ctx, scope.Credential.ID)
+					if err != nil {
+						return err
+					}
+					if cred.KeyScope == "read" {
+						return &hubapi.NativeError{Status: http.StatusForbidden, Code: "forbidden", Message: "read-only credential"}
+					}
+				}
+				return nil
+			},
+			WorkItem: func(_ context.Context, _ accessstore.Reader, _ hubscope.NativeScope) error { return nil },
+		},
+		ArchiveContext: func(ctx context.Context, _ hubauth.Input, _ bool) context.Context { return ctx },
+		WithArchive:    func(_ context.Context, raw []byte) ([]byte, error) { return raw, nil },
+		Organization:   func() string { return string(org) },
+		Conversations:  func() *conversations.ConversationService { return service },
+	})
+	return service.Server
+}
+
 func TestConversationAttachmentPostgresHTTP(t *testing.T) {
 	t.Parallel()
-	repository, admin := projectRecordPostgresWithAdmin(t, 3)
 	objects := &conversationContentFixture{}
-	service := &Service{echo: echo.New(), secretRewrapReady: make(chan struct{}), database: &database{postgres: repository}, config: Config{TenantRepository: repository, AccessRepository: repository, Logger: discardLogger(), Clock: time.Now}}
-	service.conversations = &conversationService{Server: service.conversationServer(), Store: &conversationStore{Contents: objects}, Logger: service.config.Logger}
-	service.conversations.Config.ControlQueueSize = 100
-	service.conversations.Broker = newNotificationBroker().Broker
-	service.conversations.Coordinator = newConversationCoordinator(service, service.conversations)
-	service.operatorChat = chat.NewService(nil, nil, hostedOperatorExecutor{service}, chat.WithClock(func() time.Time { return service.config.Clock() }))
-	service.ready.Store(true)
-	service.registerConversationAPIRoutes(service.echo)
+	h := hubfixture.Open(t, hubfixture.Config{
+		Conversation: &conversations.ConversationConfig{Enabled: true, ControlQueueSize: 100, ArchiveContents: objects},
+	})
+	repository, admin := h.Repository, h.Admin
 	type fixture struct {
 		org             tracker.OrganizationID
 		project         tracker.ProjectID
@@ -49,17 +170,18 @@ func TestConversationAttachmentPostgresHTTP(t *testing.T) {
 	}
 	fixtures := []fixture{}
 	for i := range 2 {
-		org := nativeOrganization{ID: tracker.OrganizationID(fmt.Sprintf("org_attachment_%d", i)), Name: "Example", Slug: fmt.Sprintf("example-%d", i)}
-		seedPostgresHubAdmin(t, repository, service, org)
-		f := fixture{org: org.ID, project: tracker.ProjectID(fmt.Sprintf("project_attachment_%d", i)), id: conversation.NewConversationID(), other: conversation.NewConversationID()}
-		f.base = fmt.Sprintf("/api/v2/organizations/%s/projects/%s", f.org, f.project)
+		org := tracker.OrganizationID(fmt.Sprintf("org_attachment_%d", i))
+		hubtest.Organization(t, repository, hubtest.OrganizationOptions{ID: org, Name: "Example", Slug: fmt.Sprintf("example-%d", i)})
 		now := time.Now().UTC()
+		hubfixture.SeedAdmin(t, repository, org, h.AdminToken(), now)
+		f := fixture{org: org, project: tracker.ProjectID(fmt.Sprintf("project_attachment_%d", i)), id: conversation.NewConversationID(), other: conversation.NewConversationID()}
+		f.base = fmt.Sprintf("/api/v2/organizations/%s/projects/%s", f.org, f.project)
 		if err := repository.WriteTenant(t.Context(), f.org, corestore.Serving, func(w tenantstore.Writer) error {
-			if _, err := w.CreateProjectRecord(t.Context(), projectstore.Record{Core: corestore.Project{OrganizationID: f.org, ID: f.project, Name: "Example", Slug: "example", Profile: "native", CreatedAt: now}, States: nativeFixtureStates()}); err != nil {
+			if _, err := w.CreateProjectRecord(t.Context(), projectstore.Record{Core: corestore.Project{OrganizationID: f.org, ID: f.project, Name: "Example", Slug: "example", Profile: "native", CreatedAt: now}, States: hubfixture.States()}); err != nil {
 				return err
 			}
 			for _, id := range []string{f.id, f.other} {
-				if _, err := w.CreateConversation(t.Context(), conversationstore.Conversation{OrganizationID: f.org, ProjectID: f.project, ID: id, OwnerPrincipalID: "test_hub_admin", Origin: conversationOriginUser, Title: "Example", Visibility: conversation.VisibilityPrivate, Status: conversation.StatusActive, Revision: 1, Execution: conversation.Execution{Status: conversation.ExecutionIdle, UpdatedAt: now}, Preferences: conversation.DefaultPreferences(), CreatedAt: now, UpdatedAt: now}); err != nil {
+				if _, err := w.CreateConversation(t.Context(), conversationstore.Conversation{OrganizationID: f.org, ProjectID: f.project, ID: id, OwnerPrincipalID: hubfixture.AdminCredentialID, Origin: conversations.ConversationOriginUser, Title: "Example", Visibility: conversation.VisibilityPrivate, Status: conversation.StatusActive, Revision: 1, Execution: conversation.Execution{Status: conversation.ExecutionIdle, UpdatedAt: now}, Preferences: conversation.DefaultPreferences(), CreatedAt: now, UpdatedAt: now}); err != nil {
 					return err
 				}
 			}
@@ -74,30 +196,39 @@ func TestConversationAttachmentPostgresHTTP(t *testing.T) {
 	}
 	for _, f := range fixtures {
 		t.Run(string(f.org)+"_delete_retains_blob_charges", func(t *testing.T) {
-			plan := billingstore.PlanReference{ID: "example-storage", Version: 1}
-			if err := repository.WriteTenant(t.Context(), f.org, corestore.Serving, func(w tenantstore.Writer) error {
-				if err := w.CreateBillingPlan(t.Context(), billingstore.Plan{OrganizationID: f.org, PlanReference: plan, Name: "Example storage", Features: []string{"collaboration"}, Allowances: map[string]int64{"collaboration_bytes": 36}}); err != nil {
-					return err
-				}
-				return w.SetBillingAssignment(t.Context(), billingstore.Assignment{OrganizationID: f.org, Base: plan}, 0)
-			}); err != nil {
-				t.Fatal(err)
-			}
-			service.database.hostedRuntime.Store(&hostedplans.RuntimeConfig{Plans: hostedplans.HostedPlansConfig{Base: hostedplans.PlanReference{ID: plan.ID, Version: plan.Version}, WindowSeconds: 60, RetentionWindows: 10}})
-			t.Cleanup(func() { service.database.hostedRuntime.Store(nil) })
+			retainObjects := &conversationContentFixture{}
+			plans := hostedplans.PilotPlans()
+			plans.Plans[0].Allowances["collaboration_bytes"] = 36
+			cfg := hubfixture.HostedSecurityConfig(hubfixture.NewHostedProvider())
+			cfg.Hosted.OrganizationID = string(f.org)
+			cfg.Hosted.Plans = &plans
+			cfg.Conversation = &conversations.ConversationConfig{Enabled: true, ControlQueueSize: 100, ArchiveContents: retainObjects}
+			hosted := hubfixture.OpenHosted(t, cfg)
+			project := hosted.SeedProject(t, f.project, "Example")
+			base := hubfixture.ProjectBase(f.org, project.ID)
+			owner := hosted.User(t, "retain-owner", "owner", "owner@example.test", "", "")
+			hosted.Grant(t, owner, project.ID, true, false)
+			createResp := hosted.Request(t, owner, http.MethodPost, base+"/conversations", conversations.ConversationCreateRequest{Key: hubapi.NewID("create"), Title: "Example"})
+			hubfixture.RequireStatus(t, createResp, http.StatusCreated)
+			var createdResp conversations.ConversationCreatedResponse
+			hubfixture.Decode(t, createResp, &createdResp)
+			created := createdResp.Conversation
 			var want int64
 			charged := map[string]bool{}
 			for _, cycle := range []int{0, 0, 0, 1} {
 				payload := []byte(fmt.Sprintf("retained payload %d", cycle))
-				upload := uploadConversationAttachmentFile(t, service, f.base, testHubAdminToken, f.id, "retained.txt", "text/plain", payload)
+				uploadResp := postHostedConversationAttachment(t, hosted, owner, base, created.ID, "retained.txt", "text/plain", payload, hubapi.NewID("idem"))
+				hubfixture.RequireStatus(t, uploadResp, http.StatusCreated)
+				var upload conversation.AttachmentUpload
+				hubfixture.Decode(t, uploadResp, &upload)
 				if !charged[string(payload)] {
 					charged[string(payload)] = true
 					want += int64(len(payload))
 				}
 				var object conversationstore.ContentObject
 				var archive int64
-				if err := repository.ReadTenant(t.Context(), f.org, corestore.Serving, func(r tenantstore.Reader) error {
-					a, err := r.(conversationstore.AttachmentReader).ConversationAttachment(t.Context(), f.project, f.id, upload.ID)
+				if err := hosted.Repository.ReadTenant(t.Context(), f.org, corestore.Serving, func(r tenantstore.Reader) error {
+					a, err := r.(conversationstore.AttachmentReader).ConversationAttachment(t.Context(), project.ID, created.ID, upload.ID)
 					if err != nil {
 						return err
 					}
@@ -110,13 +241,13 @@ func TestConversationAttachmentPostgresHTTP(t *testing.T) {
 				}); err != nil {
 					t.Fatal(err)
 				}
-				requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodDelete, upload.URL, testHubAdminToken, nil), http.StatusNoContent)
-				requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodGet, upload.URL, testHubAdminToken, nil), http.StatusNotFound)
-				requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodDelete, upload.URL, testHubAdminToken, nil), http.StatusNotFound)
-				if stored, err := objects.ReadContent(t.Context(), string(f.org), object.Reference); err != nil || !bytes.Equal(stored, payload) {
+				hubfixture.RequireStatus(t, hosted.Request(t, owner, http.MethodDelete, upload.URL, nil), http.StatusNoContent)
+				hubfixture.RequireStatus(t, hosted.Request(t, owner, http.MethodGet, upload.URL, nil), http.StatusNotFound)
+				hubfixture.RequireStatus(t, hosted.Request(t, owner, http.MethodDelete, upload.URL, nil), http.StatusNotFound)
+				if stored, err := retainObjects.ReadContent(t.Context(), string(f.org), object.Reference); err != nil || !bytes.Equal(stored, payload) {
 					t.Fatalf("retained blob = %q, %v", stored, err)
 				}
-				if err := repository.ReadTenant(t.Context(), f.org, corestore.Serving, func(r tenantstore.Reader) error {
+				if err := hosted.Repository.ReadTenant(t.Context(), f.org, corestore.Serving, func(r tenantstore.Reader) error {
 					used, err := r.CollaborationBytes(t.Context())
 					if err != nil {
 						return err
@@ -133,8 +264,8 @@ func TestConversationAttachmentPostgresHTTP(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			response := postConversationAttachment(t, service, f.base, testHubAdminToken, f.id, "overflow.txt", "text/plain", []byte("overflow"), "overflow")
-			requireNativeStatus(t, response, http.StatusTooManyRequests)
+			response := postHostedConversationAttachment(t, hosted, owner, base, created.ID, "overflow.txt", "text/plain", []byte("overflow"), "overflow")
+			hubfixture.RequireStatus(t, response, http.StatusTooManyRequests)
 		})
 	}
 	for _, f := range fixtures {
@@ -172,34 +303,31 @@ func TestConversationAttachmentPostgresHTTP(t *testing.T) {
 			}
 			var uploads []conversation.AttachmentUpload
 			for range 3 {
-				uploads = append(uploads, uploadConversationAttachmentFile(t, service, f.base, testHubAdminToken, f.id, "duplicate.txt", "text/plain", payload))
+				uploads = append(uploads, uploadConversationAttachmentHTTP(t, h.Handler(), f.base, h.AdminToken(), f.id, "duplicate.txt", "text/plain", payload))
 			}
 			state(3*size, map[string][2]int{uploads[0].ID: {1, 1}, uploads[1].ID: {1, 1}, uploads[2].ID: {1, 1}})
 			for _, upload := range uploads {
-				requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodDelete, upload.URL, testHubAdminToken, nil), http.StatusNoContent)
-				requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodDelete, upload.URL, testHubAdminToken, nil), http.StatusNotFound)
+				hubfixture.RequireStatus(t, h.Request(t, http.MethodDelete, upload.URL, h.AdminToken(), nil), http.StatusNoContent)
+				hubfixture.RequireStatus(t, h.Request(t, http.MethodDelete, upload.URL, h.AdminToken(), nil), http.StatusNotFound)
 			}
 			state(size, map[string][2]int{uploads[0].ID: {0, 0}, uploads[1].ID: {0, 0}, uploads[2].ID: {1, 1}})
-			expired := uploadConversationAttachmentFile(t, service, f.base, testHubAdminToken, f.id, "expired.txt", "text/plain", payload)
+			expired := uploadConversationAttachmentHTTP(t, h.Handler(), f.base, h.AdminToken(), f.id, "expired.txt", "text/plain", payload)
 			state(2*size, map[string][2]int{expired.ID: {1, 1}})
 			if _, err := admin.ExecContext(t.Context(), `UPDATE conversation_attachments SET expires_at=$3 WHERE organization_id=$1 AND id=$2`, f.org, expired.ID, time.Now().UTC().Add(-time.Second)); err != nil {
 				t.Fatal(err)
 			}
-			previous := service.localOrganization
-			service.localOrganization = string(f.org)
-			t.Cleanup(func() { service.localOrganization = previous })
-			if swept, err := service.conversations.SweepAttachments(t.Context()); err != nil || swept != 1 {
+			if swept, err := newConversationSweeper(repository, f.org, h.Config.Clock).SweepAttachments(t.Context()); err != nil || swept != 1 {
 				t.Fatalf("sweep = %d, %v; want 1", swept, err)
 			}
 			state(size, map[string][2]int{expired.ID: {0, 0}, uploads[2].ID: {1, 1}})
-			if response := postConversationAttachment(t, service, f.base, testHubAdminToken, f.id, "retained.txt", "text/plain", payload, "retained"); response.Code != http.StatusCreated {
+			if response := postConversationAttachment(t, h.Handler(), f.base, h.AdminToken(), f.id, "retained.txt", "text/plain", payload, "retained"); response.Code != http.StatusCreated {
 				t.Fatalf("upload after reclaim status = %d", response.Code)
 			}
 			state(2*size, nil)
 			historical := []byte("historical duplicate " + string(f.org))
 			var backlog []conversation.AttachmentUpload
 			for range 20 {
-				backlog = append(backlog, uploadConversationAttachmentFile(t, service, f.base, testHubAdminToken, f.other, "historical.txt", "text/plain", historical))
+				backlog = append(backlog, uploadConversationAttachmentHTTP(t, h.Handler(), f.base, h.AdminToken(), f.other, "historical.txt", "text/plain", historical))
 			}
 			if _, err := admin.ExecContext(t.Context(), `UPDATE conversation_attachments SET collaboration_bytes=0 WHERE organization_id=$1 AND conversation_id=$2 AND name='historical.txt'`, f.org, f.other); err != nil {
 				t.Fatal(err)
@@ -211,22 +339,22 @@ func TestConversationAttachmentPostgresHTTP(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			charged := uploadConversationAttachmentFile(t, service, f.base, testHubAdminToken, f.other, "charged.txt", "text/plain", historical)
+			charged := uploadConversationAttachmentHTTP(t, h.Handler(), f.base, h.AdminToken(), f.other, "charged.txt", "text/plain", historical)
 			hsize := int64(len(historical))
-			requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodDelete, charged.URL, testHubAdminToken, nil), http.StatusNoContent)
+			hubfixture.RequireStatus(t, h.Request(t, http.MethodDelete, charged.URL, h.AdminToken(), nil), http.StatusNoContent)
 			state(hsize, map[string][2]int{charged.ID: {1, 1}})
-			requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodDelete, backlog[0].URL, testHubAdminToken, nil), http.StatusNoContent)
+			hubfixture.RequireStatus(t, h.Request(t, http.MethodDelete, backlog[0].URL, h.AdminToken(), nil), http.StatusNoContent)
 			state(hsize, map[string][2]int{charged.ID: {1, 1}, backlog[0].ID: {0, 0}, backlog[1].ID: {1, 1}})
 		})
 	}
 	for _, f := range fixtures {
 		t.Run(string(f.org)+"_delete_downgrade", func(t *testing.T) {
 			payload := []byte("current write authority")
-			upload := uploadConversationAttachmentFile(t, service, f.base, testHubAdminToken, f.id, "example.txt", "text/plain", payload)
+			upload := uploadConversationAttachmentHTTP(t, h.Handler(), f.base, h.AdminToken(), f.id, "example.txt", "text/plain", payload)
 			var originalScope string
 			var collaboration, archive int64
 			if err := repository.ReadTenant(t.Context(), f.org, corestore.Serving, func(r tenantstore.Reader) error {
-				credential, err := r.AccessCredential(t.Context(), "test_hub_admin")
+				credential, err := r.AccessCredential(t.Context(), hubfixture.AdminCredentialID)
 				if err != nil {
 					return err
 				}
@@ -241,26 +369,27 @@ func TestConversationAttachmentPostgresHTTP(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() {
-				service.config.TenantRepository = repository
 				cleanup, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), hubapi.DefaultCleanupBudget)
 				defer cancel()
-				if _, err := admin.ExecContext(cleanup, `UPDATE api_tokens SET operator_key_scope=$2 WHERE organization_id=$1 AND id='test_hub_admin'`, f.org, originalScope); err != nil {
+				if _, err := admin.ExecContext(cleanup, `UPDATE api_tokens SET operator_key_scope=$2 WHERE organization_id=$1 AND id=$3`, f.org, originalScope, hubfixture.AdminCredentialID); err != nil {
 					t.Error(err)
 				}
 			})
 			fired := false
 			counter := &attachmentWriteProbe{Repository: repository, beforeWrite: func() error {
 				fired = true
-				_, err := admin.ExecContext(t.Context(), `UPDATE api_tokens SET operator_key_scope='read' WHERE organization_id=$1 AND id='test_hub_admin'`, f.org)
+				_, err := admin.ExecContext(t.Context(), `UPDATE api_tokens SET operator_key_scope='read' WHERE organization_id=$1 AND id=$2`, f.org, hubfixture.AdminCredentialID)
 				return err
 			}}
-			service.config.TenantRepository = counter
-			response := performHubAPIRequest(t, service, http.MethodDelete, upload.URL, testHubAdminToken, nil)
-			service.config.TenantRepository = repository
+			scope := hubscope.NativeScope{Organization: f.org, Project: f.project, Credential: hubapi.APICredential{ID: hubfixture.AdminCredentialID, Hash: apikey.HashToken(h.AdminToken()), Scope: hubapi.APIScopeAdmin}}
+			_, err := newAttachmentServer(counter, objects, f.org, h.Config.Clock).CommandDeleteAttachment(t.Context(), conversations.ScopeInput(scope), f.id, upload.ID)
 			if !fired {
 				t.Fatal("write callback did not observe the downgrade")
 			}
-			requireNativeStatus(t, response, http.StatusForbidden)
+			var apiErr *hubapi.NativeError
+			if !errors.As(hubapi.FromFeatureError(err), &apiErr) || apiErr.Status != http.StatusForbidden {
+				t.Fatalf("downgraded delete err = %v, want 403", err)
+			}
 			if err := repository.ReadTenant(t.Context(), f.org, corestore.Serving, func(r tenantstore.Reader) error {
 				attachment, err := r.(conversationstore.AttachmentReader).ConversationAttachment(t.Context(), f.project, f.id, upload.ID)
 				if err != nil {
@@ -281,32 +410,32 @@ func TestConversationAttachmentPostgresHTTP(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodGet, upload.URL, testHubAdminToken, nil), http.StatusOK)
-			if _, err := admin.ExecContext(t.Context(), `UPDATE api_tokens SET operator_key_scope=$2 WHERE organization_id=$1 AND id='test_hub_admin'`, f.org, originalScope); err != nil {
+			hubfixture.RequireStatus(t, h.Request(t, http.MethodGet, upload.URL, h.AdminToken(), nil), http.StatusOK)
+			if _, err := admin.ExecContext(t.Context(), `UPDATE api_tokens SET operator_key_scope=$2 WHERE organization_id=$1 AND id=$3`, f.org, originalScope, hubfixture.AdminCredentialID); err != nil {
 				t.Fatal(err)
 			}
-			requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodDelete, upload.URL, testHubAdminToken, nil), http.StatusNoContent)
+			hubfixture.RequireStatus(t, h.Request(t, http.MethodDelete, upload.URL, h.AdminToken(), nil), http.StatusNoContent)
 		})
 	}
 	for _, f := range fixtures {
 		t.Run(string(f.org)+"_send", func(t *testing.T) {
-			upload := uploadConversationAttachmentFile(t, service, f.base, testHubAdminToken, f.other, "send.txt", "text/plain", []byte("sent payload"))
+			upload := uploadConversationAttachmentHTTP(t, h.Handler(), f.base, h.AdminToken(), f.other, "send.txt", "text/plain", []byte("sent payload"))
 			command := conversation.Command{Key: "cmd_attachment_send", Kind: conversation.CommandMessage, Text: "attached", Attachments: []string{upload.ID}}
-			response := performHubAPIRequest(t, service, http.MethodPost, f.base+"/conversations/"+f.other+"/commands", testHubAdminToken, command)
-			requireNativeStatus(t, response, http.StatusOK)
+			response := h.Request(t, http.MethodPost, f.base+"/conversations/"+f.other+"/commands", h.AdminToken(), command)
+			hubfixture.RequireStatus(t, response, http.StatusOK)
 			var receipt conversation.Receipt
-			decodeHubResponse(t, response, &receipt)
-			replay := performHubAPIRequest(t, service, http.MethodPost, f.base+"/conversations/"+f.other+"/commands", testHubAdminToken, command)
-			requireNativeStatus(t, replay, http.StatusOK)
+			hubfixture.Decode(t, response, &receipt)
+			replay := h.Request(t, http.MethodPost, f.base+"/conversations/"+f.other+"/commands", h.AdminToken(), command)
+			hubfixture.RequireStatus(t, replay, http.StatusOK)
 			var replayReceipt conversation.Receipt
-			decodeHubResponse(t, replay, &replayReceipt)
+			hubfixture.Decode(t, replay, &replayReceipt)
 			if replayReceipt.MessageID != receipt.MessageID {
 				t.Fatal("replay changed message")
 			}
-			page := performHubAPIRequest(t, service, http.MethodGet, f.base+"/conversations/"+f.other, testHubAdminToken, nil)
-			requireNativeStatus(t, page, http.StatusOK)
-			var body conversationSnapshotResponse
-			decodeHubResponse(t, page, &body)
+			page := h.Request(t, http.MethodGet, f.base+"/conversations/"+f.other, h.AdminToken(), nil)
+			hubfixture.RequireStatus(t, page, http.StatusOK)
+			var body conversations.ConversationSnapshot
+			hubfixture.Decode(t, page, &body)
 			if len(body.Messages) != 1 || body.Messages[0].ID != receipt.MessageID || len(body.Messages[0].Attachments) != 1 || body.Messages[0].Attachments[0] != upload.Attachment {
 				t.Fatalf("read differs: %+v", body.Messages)
 			}
@@ -353,7 +482,7 @@ func TestConversationAttachmentPostgresHTTP(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			scope := hubscope.NativeScope{Organization: f.org, Project: f.project, Credential: hubapi.APICredential{ID: "test_hub_admin", Hash: apikey.HashToken(testHubAdminToken), Scope: hubapi.APIScopeAdmin}}
+			scope := hubscope.NativeScope{Organization: f.org, Project: f.project, Credential: hubapi.APICredential{ID: hubfixture.AdminCredentialID, Hash: apikey.HashToken(h.AdminToken()), Scope: hubapi.APIScopeAdmin}}
 			retainedMessageWant := body.Messages[0]
 			retainedMessageWant.Attachments = nil
 			retainedMessageWant.Text = "retained accepted snapshot"
@@ -361,7 +490,7 @@ func TestConversationAttachmentPostgresHTTP(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			envelope, err := json.Marshal(conversationContent{Data: retainedData})
+			envelope, err := json.Marshal(conversations.ConversationContent{Data: retainedData})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -370,7 +499,7 @@ func TestConversationAttachmentPostgresHTTP(t *testing.T) {
 				t.Fatal(err)
 			}
 			if err := repository.WriteTenant(t.Context(), f.org, corestore.Serving, func(w tenantstore.Writer) error {
-				contentID := contentArchiveID(string(f.org), retainedRef)
+				contentID := conversations.ContentArchiveID(string(f.org), retainedRef)
 				if err := w.PutConversationContent(t.Context(), conversationstore.ContentObject{OrganizationID: f.org, ID: contentID, Reference: retainedRef, CreatedAt: time.Now().UTC()}); err != nil {
 					return err
 				}
@@ -381,8 +510,8 @@ func TestConversationAttachmentPostgresHTTP(t *testing.T) {
 				t.Fatal(err)
 			}
 			streamResponse := httptest.NewRecorder()
-			stream := newConversationStream(service.echo.NewContext(httptest.NewRequest(http.MethodGet, "/", nil), streamResponse))
-			if _, err := service.replayPGConversationEvents(t.Context(), scope, stream, f.other, 0, body.Cursor); err != nil {
+			stream := conversations.NewConversationStream(echo.New().NewContext(httptest.NewRequest(http.MethodGet, "/", nil), streamResponse))
+			if _, err := newAttachmentServer(repository, objects, f.org, h.Config.Clock).ReplayPGConversationEvents(t.Context(), conversations.ScopeInput(scope), stream, f.other, 0, body.Cursor); err != nil {
 				t.Fatal(err)
 			}
 			frameReader := bufio.NewReader(bytes.NewReader(streamResponse.Body.Bytes()))
@@ -390,7 +519,7 @@ func TestConversationAttachmentPostgresHTTP(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			var accepted conversationMessageResource
+			var accepted conversations.ConversationMessageResource
 			if err := json.Unmarshal([]byte(frame.Data), &accepted); err != nil {
 				t.Fatal(err)
 			}
@@ -408,15 +537,15 @@ func TestConversationAttachmentPostgresHTTP(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			var retainedMessage conversationMessageResource
+			var retainedMessage conversations.ConversationMessageResource
 			if err := json.Unmarshal([]byte(retainedFrame.Data), &retainedMessage); err != nil {
 				t.Fatal(err)
 			}
 			if retainedFrame.Event != frame.Event || retainedFrame.ID != fmt.Sprint(body.Cursor) || retainedFrame.Data != string(retainedData) || retainedMessage.ID != accepted.ID || retainedMessage.Seq != accepted.Seq {
 				t.Fatalf("retained envelope replay differs: %+v %+v", retainedFrame, retainedMessage)
 			}
-			requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodGet, upload.URL, testHubAdminToken, nil), http.StatusOK)
-			requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodDelete, upload.URL, testHubAdminToken, nil), http.StatusForbidden)
+			hubfixture.RequireStatus(t, h.Request(t, http.MethodGet, upload.URL, h.AdminToken(), nil), http.StatusOK)
+			hubfixture.RequireStatus(t, h.Request(t, http.MethodDelete, upload.URL, h.AdminToken(), nil), http.StatusForbidden)
 
 			var boundMessage, reference, inline string
 			if err := admin.QueryRowContext(t.Context(), `SELECT a.message_id,e.content_attachment_id,e.body_json FROM conversation_attachments a JOIN conversation_events e ON e.organization_id=a.organization_id AND e.conversation_id=a.conversation_id AND e.type='message.accepted' WHERE a.organization_id=$1 AND a.id=$2`, f.org, upload.ID).Scan(&boundMessage, &reference, &inline); err != nil {
@@ -426,12 +555,12 @@ func TestConversationAttachmentPostgresHTTP(t *testing.T) {
 				t.Fatalf("binding/event %s %s %s", boundMessage, reference, inline)
 			}
 			command.Text = "different"
-			requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodPost, f.base+"/conversations/"+f.other+"/commands", testHubAdminToken, command), http.StatusConflict)
+			hubfixture.RequireStatus(t, h.Request(t, http.MethodPost, f.base+"/conversations/"+f.other+"/commands", h.AdminToken(), command), http.StatusConflict)
 			command.Text = "attached"
 			command.Key = "cmd_second_claim"
-			requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodPost, f.base+"/conversations/"+f.other+"/commands", testHubAdminToken, command), http.StatusUnprocessableEntity)
+			hubfixture.RequireStatus(t, h.Request(t, http.MethodPost, f.base+"/conversations/"+f.other+"/commands", h.AdminToken(), command), http.StatusUnprocessableEntity)
 
-			candidate := uploadConversationAttachmentFile(t, service, f.base, testHubAdminToken, f.other, "claim.txt", "text/plain", []byte("claim payload"))
+			candidate := uploadConversationAttachmentHTTP(t, h.Handler(), f.base, h.AdminToken(), f.other, "claim.txt", "text/plain", []byte("claim payload"))
 			claimURL := f.base + "/conversations/" + f.other + "/commands"
 			for _, tc := range []struct{ name, column, value string }{
 				{"foreign_principal", "principal_id", "another_principal"},
@@ -451,8 +580,8 @@ func TestConversationAttachmentPostgresHTTP(t *testing.T) {
 							t.Error(err)
 						}
 					}()
-					response := performHubAPIRequest(t, service, http.MethodPost, claimURL, testHubAdminToken, conversation.Command{Key: "cmd_" + tc.name, Kind: conversation.CommandMessage, Text: "candidate", Attachments: []string{candidate.ID}})
-					requireNativeStatus(t, response, http.StatusUnprocessableEntity)
+					response := h.Request(t, http.MethodPost, claimURL, h.AdminToken(), conversation.Command{Key: "cmd_" + tc.name, Kind: conversation.CommandMessage, Text: "candidate", Attachments: []string{candidate.ID}})
+					hubfixture.RequireStatus(t, response, http.StatusUnprocessableEntity)
 				})
 			}
 			other := fixtures[0]
@@ -460,32 +589,32 @@ func TestConversationAttachmentPostgresHTTP(t *testing.T) {
 				other = fixtures[1]
 			}
 			for _, target := range []string{f.base + "/conversations/" + f.id + "/commands", other.base + "/conversations/" + other.other + "/commands"} {
-				requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodPost, target, testHubAdminToken, conversation.Command{Key: "cmd_foreign", Kind: conversation.CommandMessage, Text: "foreign", Attachments: []string{candidate.ID}}), http.StatusUnprocessableEntity)
+				hubfixture.RequireStatus(t, h.Request(t, http.MethodPost, target, h.AdminToken(), conversation.Command{Key: "cmd_foreign", Kind: conversation.CommandMessage, Text: "foreign", Attachments: []string{candidate.ID}}), http.StatusUnprocessableEntity)
 			}
 
 			for _, ids := range [][]string{{candidate.ID, candidate.ID}, {candidate.ID, candidate.ID, candidate.ID, candidate.ID, candidate.ID, candidate.ID, candidate.ID, candidate.ID, candidate.ID, candidate.ID, candidate.ID}} {
-				requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodPost, claimURL, testHubAdminToken, conversation.Command{Key: "cmd_invalid_selection", Kind: conversation.CommandMessage, Attachments: ids}), http.StatusUnprocessableEntity)
+				hubfixture.RequireStatus(t, h.Request(t, http.MethodPost, claimURL, h.AdminToken(), conversation.Command{Key: "cmd_invalid_selection", Kind: conversation.CommandMessage, Attachments: ids}), http.StatusUnprocessableEntity)
 			}
 			objects.onIO = func() error {
 				_, err := admin.ExecContext(t.Context(), `UPDATE conversation_attachments SET name='changed.txt' WHERE organization_id=$1 AND id=$2`, f.org, candidate.ID)
 				return err
 			}
-			changed := performHubAPIRequest(t, service, http.MethodPost, claimURL, testHubAdminToken, conversation.Command{Key: "cmd_changed", Kind: conversation.CommandMessage, Text: "source", Attachments: []string{candidate.ID}})
+			changed := h.Request(t, http.MethodPost, claimURL, h.AdminToken(), conversation.Command{Key: "cmd_changed", Kind: conversation.CommandMessage, Text: "source", Attachments: []string{candidate.ID}})
 			objects.onIO = nil
 			if _, err := admin.ExecContext(t.Context(), `UPDATE conversation_attachments SET name='claim.txt' WHERE organization_id=$1 AND id=$2`, f.org, candidate.ID); err != nil {
 				t.Fatal(err)
 			}
-			requireNativeStatus(t, changed, http.StatusConflict)
+			hubfixture.RequireStatus(t, changed, http.StatusConflict)
 
 			large := bytes.Repeat([]byte("x"), conversation.MaxAttachmentBytes/2+1)
 			largeIDs := []string{}
 			for i := range 2 {
-				a := uploadConversationAttachmentFile(t, service, f.base, testHubAdminToken, f.other, fmt.Sprintf("large%d.txt", i), "text/plain", large)
+				a := uploadConversationAttachmentHTTP(t, h.Handler(), f.base, h.AdminToken(), f.other, fmt.Sprintf("large%d.txt", i), "text/plain", large)
 				largeIDs = append(largeIDs, a.ID)
 			}
-			requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodPost, claimURL, testHubAdminToken, conversation.Command{Key: "cmd_total", Kind: conversation.CommandMessage, Attachments: largeIDs}), http.StatusUnprocessableEntity)
+			hubfixture.RequireStatus(t, h.Request(t, http.MethodPost, claimURL, h.AdminToken(), conversation.Command{Key: "cmd_total", Kind: conversation.CommandMessage, Attachments: largeIDs}), http.StatusUnprocessableEntity)
 			for _, id := range largeIDs {
-				requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodDelete, conversationAttachmentURL(f.org, f.project, f.other, id), testHubAdminToken, nil), http.StatusNoContent)
+				hubfixture.RequireStatus(t, h.Request(t, http.MethodDelete, conversations.ConversationAttachmentURL(f.org, f.project, f.other, id), h.AdminToken(), nil), http.StatusNoContent)
 			}
 			start := make(chan struct{})
 			results := make(chan *httptest.ResponseRecorder, 2)
@@ -493,7 +622,7 @@ func TestConversationAttachmentPostgresHTTP(t *testing.T) {
 			for i := range 2 {
 				workers.Go(func() {
 					<-start
-					results <- performHubAPIRequest(t, service, http.MethodPost, claimURL, testHubAdminToken, conversation.Command{Key: fmt.Sprintf("cmd_race_%d", i), Kind: conversation.CommandMessage, Text: "race", Attachments: []string{candidate.ID}})
+					results <- h.Request(t, http.MethodPost, claimURL, h.AdminToken(), conversation.Command{Key: fmt.Sprintf("cmd_race_%d", i), Kind: conversation.CommandMessage, Text: "race", Attachments: []string{candidate.ID}})
 				})
 			}
 			close(start)
@@ -510,9 +639,9 @@ func TestConversationAttachmentPostgresHTTP(t *testing.T) {
 			if winners != 1 {
 				t.Fatalf("claim winners=%d", winners)
 			}
-			page = performHubAPIRequest(t, service, http.MethodGet, f.base+"/conversations/"+f.other, testHubAdminToken, nil)
-			requireNativeStatus(t, page, http.StatusOK)
-			decodeHubResponse(t, page, &body)
+			page = h.Request(t, http.MethodGet, f.base+"/conversations/"+f.other, h.AdminToken(), nil)
+			hubfixture.RequireStatus(t, page, http.StatusOK)
+			hubfixture.Decode(t, page, &body)
 			bound := 0
 			for _, message := range body.Messages {
 				for _, a := range message.Attachments {
@@ -524,17 +653,17 @@ func TestConversationAttachmentPostgresHTTP(t *testing.T) {
 			if bound != 1 || len(body.Messages) != 2 {
 				t.Fatalf("race double-bound or leaked message: %+v", body.Messages)
 			}
-			revokedUpload := uploadConversationAttachmentFile(t, service, f.base, testHubAdminToken, f.other, "revoke.txt", "text/plain", []byte("revoke send"))
+			revokedUpload := uploadConversationAttachmentHTTP(t, h.Handler(), f.base, h.AdminToken(), f.other, "revoke.txt", "text/plain", []byte("revoke send"))
 			objects.onIO = func() error {
-				_, err := admin.ExecContext(t.Context(), `UPDATE api_tokens SET revoked_at=$2 WHERE id='test_hub_admin' AND organization_id=$1`, f.org, time.Now().UTC())
+				_, err := admin.ExecContext(t.Context(), `UPDATE api_tokens SET revoked_at=$2 WHERE id=$3 AND organization_id=$1`, f.org, time.Now().UTC(), hubfixture.AdminCredentialID)
 				return err
 			}
-			revoked := performHubAPIRequest(t, service, http.MethodPost, claimURL, testHubAdminToken, conversation.Command{Key: "cmd_revoked_send", Kind: conversation.CommandMessage, Text: "revoked", Attachments: []string{revokedUpload.ID}})
+			revoked := h.Request(t, http.MethodPost, claimURL, h.AdminToken(), conversation.Command{Key: "cmd_revoked_send", Kind: conversation.CommandMessage, Text: "revoked", Attachments: []string{revokedUpload.ID}})
 			objects.onIO = nil
-			if _, err := admin.ExecContext(t.Context(), `UPDATE api_tokens SET revoked_at=NULL WHERE id='test_hub_admin' AND organization_id=$1`, f.org); err != nil {
+			if _, err := admin.ExecContext(t.Context(), `UPDATE api_tokens SET revoked_at=NULL WHERE id=$2 AND organization_id=$1`, f.org, hubfixture.AdminCredentialID); err != nil {
 				t.Fatal(err)
 			}
-			requireNativeStatus(t, revoked, http.StatusForbidden)
+			hubfixture.RequireStatus(t, revoked, http.StatusForbidden)
 		})
 	}
 	baseUsage := map[tracker.OrganizationID]int64{}
@@ -562,10 +691,10 @@ func TestConversationAttachmentPostgresHTTP(t *testing.T) {
 	for _, f := range fixtures {
 		t.Run(string(f.org), func(t *testing.T) {
 			payload := []byte("example attachment")
-			response := postConversationAttachment(t, service, f.base, testHubAdminToken, f.id, "example.txt", "text/plain", payload, "upload")
-			requireNativeStatus(t, response, http.StatusCreated)
+			response := postConversationAttachment(t, h.Handler(), f.base, h.AdminToken(), f.id, "example.txt", "text/plain", payload, "upload")
+			hubfixture.RequireStatus(t, response, http.StatusCreated)
 			var upload conversation.AttachmentUpload
-			decodeHubResponse(t, response, &upload)
+			hubfixture.Decode(t, response, &upload)
 			usage(f, int64(len(payload)))
 			var archive int64
 			if err := repository.ReadTenant(t.Context(), f.org, corestore.Serving, func(r tenantstore.Reader) error {
@@ -576,51 +705,51 @@ func TestConversationAttachmentPostgresHTTP(t *testing.T) {
 				t.Fatal(err)
 			}
 			before := objects.publications
-			replay := postConversationAttachment(t, service, f.base, testHubAdminToken, f.id, "example.txt", "text/plain", payload, "upload")
-			requireNativeStatus(t, replay, http.StatusCreated)
+			replay := postConversationAttachment(t, h.Handler(), f.base, h.AdminToken(), f.id, "example.txt", "text/plain", payload, "upload")
+			hubfixture.RequireStatus(t, replay, http.StatusCreated)
 			if !bytes.Equal(response.Body.Bytes(), replay.Body.Bytes()) || objects.publications != before {
 				t.Fatal("replay changed receipt or published content")
 			}
-			requireNativeStatus(t, postConversationAttachment(t, service, f.base, testHubAdminToken, f.id, "example.txt", "text/plain", []byte("different"), "upload"), http.StatusConflict)
-			read := performHubAPIRequest(t, service, http.MethodGet, upload.URL, testHubAdminToken, nil)
-			requireNativeStatus(t, read, http.StatusOK)
+			hubfixture.RequireStatus(t, postConversationAttachment(t, h.Handler(), f.base, h.AdminToken(), f.id, "example.txt", "text/plain", []byte("different"), "upload"), http.StatusConflict)
+			read := h.Request(t, http.MethodGet, upload.URL, h.AdminToken(), nil)
+			hubfixture.RequireStatus(t, read, http.StatusOK)
 			if !bytes.Equal(read.Body.Bytes(), payload) {
 				t.Fatal("download differs")
 			}
 			for _, method := range []string{http.MethodGet, http.MethodDelete} {
-				requireNativeStatus(t, performHubAPIRequest(t, service, method, f.base+"/conversations/"+f.other+"/attachments/"+upload.ID, testHubAdminToken, nil), http.StatusNotFound)
+				hubfixture.RequireStatus(t, h.Request(t, method, f.base+"/conversations/"+f.other+"/attachments/"+upload.ID, h.AdminToken(), nil), http.StatusNotFound)
 				other := fixtures[1]
 				if other.org == f.org {
 					other = fixtures[0]
 				}
-				requireNativeStatus(t, performHubAPIRequest(t, service, method, other.base+"/conversations/"+other.id+"/attachments/"+upload.ID, testHubAdminToken, nil), http.StatusNotFound)
+				hubfixture.RequireStatus(t, h.Request(t, method, other.base+"/conversations/"+other.id+"/attachments/"+upload.ID, h.AdminToken(), nil), http.StatusNotFound)
 			}
 			objects.onIO = func() error {
 				_, err := admin.ExecContext(t.Context(), `UPDATE projects SET deleted_at=$3 WHERE organization_id=$1 AND id=$2`, f.org, f.project, time.Now().UTC())
 				return err
 			}
-			requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodGet, upload.URL, testHubAdminToken, nil), http.StatusNotFound)
+			hubfixture.RequireStatus(t, h.Request(t, http.MethodGet, upload.URL, h.AdminToken(), nil), http.StatusNotFound)
 			objects.onIO = nil
 			if _, err := admin.ExecContext(t.Context(), `UPDATE projects SET deleted_at=NULL WHERE organization_id=$1 AND id=$2`, f.org, f.project); err != nil {
 				t.Fatal(err)
 			}
 			objects.setFail(true)
-			failed := postConversationAttachment(t, service, f.base, testHubAdminToken, f.id, "failure.txt", "text/plain", []byte("unpublished"), "failure")
-			requireNativeStatus(t, failed, http.StatusInternalServerError)
+			failed := postConversationAttachment(t, h.Handler(), f.base, h.AdminToken(), f.id, "failure.txt", "text/plain", []byte("unpublished"), "failure")
+			hubfixture.RequireStatus(t, failed, http.StatusInternalServerError)
 			objects.setFail(false)
 			previous, staged := archive, 0
 			if err := admin.QueryRowContext(t.Context(), `SELECT (SELECT compressed_bytes FROM archive_usage_counters WHERE organization_id=$1),(SELECT count(*) FROM archive_object_owners WHERE organization_id=$1 AND owner_kind='conversation-upload')`, f.org).Scan(&archive, &staged); err != nil || staged != 1 || archive <= previous {
 				t.Fatalf("uncertain upload keeps exactly its staged reservation: staged=%d archive=%d before=%d err=%v", staged, archive, previous, err)
 			}
 			usage(f, int64(len(payload)))
-			duplicate := uploadConversationAttachmentFile(t, service, f.base, testHubAdminToken, f.id, "duplicate.txt", "text/plain", payload)
+			duplicate := uploadConversationAttachmentHTTP(t, h.Handler(), f.base, h.AdminToken(), f.id, "duplicate.txt", "text/plain", payload)
 			usage(f, 2*int64(len(payload)))
 			objects.onIO = func() error { return fmt.Errorf("blob unavailable") }
-			requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodGet, duplicate.URL, testHubAdminToken, nil), http.StatusInternalServerError)
+			hubfixture.RequireStatus(t, h.Request(t, http.MethodGet, duplicate.URL, h.AdminToken(), nil), http.StatusInternalServerError)
 			objects.onIO = nil
-			requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodDelete, duplicate.URL, testHubAdminToken, nil), http.StatusNoContent)
+			hubfixture.RequireStatus(t, h.Request(t, http.MethodDelete, duplicate.URL, h.AdminToken(), nil), http.StatusNoContent)
 			usage(f, int64(len(payload)))
-			requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodGet, upload.URL, testHubAdminToken, nil), http.StatusOK)
+			hubfixture.RequireStatus(t, h.Request(t, http.MethodGet, upload.URL, h.AdminToken(), nil), http.StatusOK)
 			if err := repository.ReadTenant(t.Context(), f.org, corestore.Serving, func(r tenantstore.Reader) error {
 				n, err := r.ArchiveBytes(t.Context())
 				if err == nil && n <= 0 {
@@ -630,7 +759,7 @@ func TestConversationAttachmentPostgresHTTP(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodDelete, upload.URL, testHubAdminToken, nil), http.StatusNoContent)
+			hubfixture.RequireStatus(t, h.Request(t, http.MethodDelete, upload.URL, h.AdminToken(), nil), http.StatusNoContent)
 			usage(f, int64(len(payload)))
 			if err := repository.ReadTenant(t.Context(), f.org, corestore.Serving, func(r tenantstore.Reader) error {
 				n, err := r.ArchiveBytes(t.Context())
@@ -641,16 +770,16 @@ func TestConversationAttachmentPostgresHTTP(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodGet, upload.URL, testHubAdminToken, nil), http.StatusNotFound)
-			requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodDelete, upload.URL, testHubAdminToken, nil), http.StatusNotFound)
-			requireNativeStatus(t, postConversationAttachment(t, service, f.base, testHubAdminToken, f.id, "example.txt", "text/plain", payload, "upload"), http.StatusConflict)
+			hubfixture.RequireStatus(t, h.Request(t, http.MethodGet, upload.URL, h.AdminToken(), nil), http.StatusNotFound)
+			hubfixture.RequireStatus(t, h.Request(t, http.MethodDelete, upload.URL, h.AdminToken(), nil), http.StatusNotFound)
+			hubfixture.RequireStatus(t, postConversationAttachment(t, h.Handler(), f.base, h.AdminToken(), f.id, "example.txt", "text/plain", payload, "upload"), http.StatusConflict)
 			baseUsage[f.org] += int64(len(payload))
 		})
 	}
 	for _, f := range fixtures {
 		t.Run(string(f.org)+"_revocation", func(t *testing.T) {
 			payload := []byte("revocation attachment")
-			upload := uploadConversationAttachmentFile(t, service, f.base, testHubAdminToken, f.id, "example.txt", "text/plain", payload)
+			upload := uploadConversationAttachmentHTTP(t, h.Handler(), f.base, h.AdminToken(), f.id, "example.txt", "text/plain", payload)
 			fired := false
 			objects.onIO = func() error {
 				if fired {
@@ -658,19 +787,19 @@ func TestConversationAttachmentPostgresHTTP(t *testing.T) {
 				}
 				fired = true
 				return repository.WriteTenant(t.Context(), f.org, corestore.Serving, func(w tenantstore.Writer) error {
-					return w.RevokeAccessCredential(t.Context(), "test_hub_admin", time.Now().UTC())
+					return w.RevokeAccessCredential(t.Context(), hubfixture.AdminCredentialID, time.Now().UTC())
 				})
 			}
-			response := performHubAPIRequest(t, service, http.MethodGet, upload.URL, testHubAdminToken, nil)
+			response := h.Request(t, http.MethodGet, upload.URL, h.AdminToken(), nil)
 			objects.onIO = nil
-			requireNativeStatus(t, response, http.StatusForbidden)
+			hubfixture.RequireStatus(t, response, http.StatusForbidden)
 			if bytes.Contains(response.Body.Bytes(), payload) {
 				t.Fatal("revoked read disclosed payload")
 			}
 			for _, method := range []string{http.MethodGet, http.MethodDelete} {
-				requireNativeStatus(t, performHubAPIRequest(t, service, method, upload.URL, testHubAdminToken, nil), http.StatusUnauthorized)
+				hubfixture.RequireStatus(t, h.Request(t, method, upload.URL, h.AdminToken(), nil), http.StatusUnauthorized)
 			}
-			requireNativeStatus(t, postConversationAttachment(t, service, f.base, testHubAdminToken, f.id, "example.txt", "text/plain", payload, "revoked"), http.StatusUnauthorized)
+			hubfixture.RequireStatus(t, postConversationAttachment(t, h.Handler(), f.base, h.AdminToken(), f.id, "example.txt", "text/plain", payload, "revoked"), http.StatusUnauthorized)
 			usage(f, int64(len(payload)))
 			if err := repository.WriteTenant(t.Context(), f.org, corestore.Serving, func(w tenantstore.Writer) error {
 				return w.CreateAccessCredential(t.Context(), accessstore.Credential{OrganizationID: f.org, ID: "credential_current", Name: "Example", Hash: apikey.HashToken("example-current-token"), Scope: "admin", KeyScope: "admin", Kind: "service", ProjectAccess: "all", CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC()})
@@ -690,13 +819,12 @@ func TestConversationAttachmentPostgresHTTP(t *testing.T) {
 					return w.RevokeAccessCredential(t.Context(), "credential_current", time.Now().UTC())
 				})
 			}
-			response = postConversationAttachment(t, service, f.base, "example-current-token", f.id, "example.txt", "text/plain", []byte("must not commit"), "in-flight")
+			response = postConversationAttachment(t, h.Handler(), f.base, "example-current-token", f.id, "example.txt", "text/plain", []byte("must not commit"), "in-flight")
 			objects.onIO = nil
-			requireNativeStatus(t, response, http.StatusForbidden)
+			hubfixture.RequireStatus(t, response, http.StatusForbidden)
 			usage(f, int64(len(payload)))
 		})
 	}
-
 }
 
 type attachmentWriteProbe struct {
@@ -721,16 +849,13 @@ func (r *attachmentWriteProbe) ReadTenantSnapshot(ctx context.Context, org track
 
 func TestConversationAttachmentPostgresSweep(t *testing.T) {
 	t.Parallel()
-	repository, admin := projectRecordPostgresWithAdmin(t, 3)
+	now := time.Now().UTC().Truncate(time.Microsecond)
 	objects := &conversationContentFixture{}
-	service := &Service{echo: echo.New(), secretRewrapReady: make(chan struct{}), database: &database{postgres: repository}, config: Config{TenantRepository: repository, AccessRepository: repository, Logger: discardLogger(), Clock: time.Now}}
-	service.conversations = &conversationService{Server: service.conversationServer(), Store: &conversationStore{Contents: objects}, Logger: service.config.Logger}
-	service.conversations.Config.ControlQueueSize = 100
-	service.conversations.Broker = newNotificationBroker().Broker
-	service.conversations.Coordinator = newConversationCoordinator(service, service.conversations)
-	service.operatorChat = chat.NewService(nil, nil, hostedOperatorExecutor{service}, chat.WithClock(func() time.Time { return service.config.Clock() }))
-	service.ready.Store(true)
-	service.registerConversationAPIRoutes(service.echo)
+	h := hubfixture.Open(t, hubfixture.Config{
+		Clock:        func() time.Time { return now },
+		Conversation: &conversations.ConversationConfig{Enabled: true, ControlQueueSize: 100, ArchiveContents: objects},
+	})
+	repository, admin := h.Repository, h.Admin
 	type fixture struct {
 		org             tracker.OrganizationID
 		project         tracker.ProjectID
@@ -738,17 +863,17 @@ func TestConversationAttachmentPostgresSweep(t *testing.T) {
 	}
 	fixtures := []fixture{}
 	for i := range 2 {
-		org := nativeOrganization{ID: tracker.OrganizationID(fmt.Sprintf("org_attachment_%d", i)), Name: "Example", Slug: fmt.Sprintf("example-%d", i)}
-		seedPostgresHubAdmin(t, repository, service, org)
-		f := fixture{org: org.ID, project: tracker.ProjectID(fmt.Sprintf("project_attachment_%d", i)), id: conversation.NewConversationID(), other: conversation.NewConversationID()}
+		org := tracker.OrganizationID(fmt.Sprintf("org_attachment_%d", i))
+		hubtest.Organization(t, repository, hubtest.OrganizationOptions{ID: org, Name: "Example", Slug: fmt.Sprintf("example-%d", i)})
+		hubfixture.SeedAdmin(t, repository, org, h.AdminToken(), now)
+		f := fixture{org: org, project: tracker.ProjectID(fmt.Sprintf("project_attachment_%d", i)), id: conversation.NewConversationID(), other: conversation.NewConversationID()}
 		f.base = fmt.Sprintf("/api/v2/organizations/%s/projects/%s", f.org, f.project)
-		now := time.Now().UTC()
 		if err := repository.WriteTenant(t.Context(), f.org, corestore.Serving, func(w tenantstore.Writer) error {
-			if _, err := w.CreateProjectRecord(t.Context(), projectstore.Record{Core: corestore.Project{OrganizationID: f.org, ID: f.project, Name: "Example", Slug: "example", Profile: "native", CreatedAt: now}, States: nativeFixtureStates()}); err != nil {
+			if _, err := w.CreateProjectRecord(t.Context(), projectstore.Record{Core: corestore.Project{OrganizationID: f.org, ID: f.project, Name: "Example", Slug: "example", Profile: "native", CreatedAt: now}, States: hubfixture.States()}); err != nil {
 				return err
 			}
 			for _, id := range []string{f.id, f.other} {
-				if _, err := w.CreateConversation(t.Context(), conversationstore.Conversation{OrganizationID: f.org, ProjectID: f.project, ID: id, OwnerPrincipalID: "test_hub_admin", Origin: conversationOriginUser, Title: "Example", Visibility: conversation.VisibilityPrivate, Status: conversation.StatusActive, Revision: 1, Execution: conversation.Execution{Status: conversation.ExecutionIdle, UpdatedAt: now}, Preferences: conversation.DefaultPreferences(), CreatedAt: now, UpdatedAt: now}); err != nil {
+				if _, err := w.CreateConversation(t.Context(), conversationstore.Conversation{OrganizationID: f.org, ProjectID: f.project, ID: id, OwnerPrincipalID: hubfixture.AdminCredentialID, Origin: conversations.ConversationOriginUser, Title: "Example", Visibility: conversation.VisibilityPrivate, Status: conversation.StatusActive, Revision: 1, Execution: conversation.Execution{Status: conversation.ExecutionIdle, UpdatedAt: now}, Preferences: conversation.DefaultPreferences(), CreatedAt: now, UpdatedAt: now}); err != nil {
 					return err
 				}
 			}
@@ -762,8 +887,6 @@ func TestConversationAttachmentPostgresSweep(t *testing.T) {
 		fixtures = append(fixtures, f)
 	}
 
-	now := time.Now().UTC().Truncate(time.Microsecond)
-	service.config.Clock = func() time.Time { return now }
 	type candidate struct {
 		fixture fixture
 		upload  conversation.AttachmentUpload
@@ -778,7 +901,7 @@ func TestConversationAttachmentPostgresSweep(t *testing.T) {
 			if state == "expired" {
 				attachmentFixture.id = f.other
 			}
-			upload := uploadConversationAttachmentFile(t, service, f.base, testHubAdminToken, attachmentFixture.id, state+".txt", "text/plain", []byte(state))
+			upload := uploadConversationAttachmentHTTP(t, h.Handler(), f.base, h.AdminToken(), attachmentFixture.id, state+".txt", "text/plain", []byte(state))
 			candidates = append(candidates, candidate{attachmentFixture, upload, state == "expired" || state == "boundary", state == "deleted"})
 			switch state {
 			case "expired", "boundary":
@@ -790,10 +913,10 @@ func TestConversationAttachmentPostgresSweep(t *testing.T) {
 					t.Fatal(err)
 				}
 			case "deleted":
-				requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodDelete, upload.URL, testHubAdminToken, nil), http.StatusNoContent)
+				hubfixture.RequireStatus(t, h.Request(t, http.MethodDelete, upload.URL, h.AdminToken(), nil), http.StatusNoContent)
 			case "sent":
 				command := conversation.Command{Key: "cmd_sweep_sent", Kind: conversation.CommandMessage, Text: "sent", Attachments: []string{upload.ID}}
-				requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodPost, f.base+"/conversations/"+f.id+"/commands", testHubAdminToken, command), http.StatusOK)
+				hubfixture.RequireStatus(t, h.Request(t, http.MethodPost, f.base+"/conversations/"+f.id+"/commands", h.AdminToken(), command), http.StatusOK)
 			}
 		}
 		if err := repository.WriteTenant(t.Context(), f.org, corestore.Serving, func(w tenantstore.Writer) error {
@@ -811,7 +934,6 @@ func TestConversationAttachmentPostgresSweep(t *testing.T) {
 	}
 	for _, f := range fixtures {
 		t.Run(string(f.org), func(t *testing.T) {
-			service.localOrganization = string(f.org)
 			if err := repository.ReadTenant(t.Context(), f.org, corestore.Background, func(r tenantstore.Reader) error {
 				owner := r.(conversationstore.AttachmentReader)
 				if _, err := owner.AttachmentConversation(t.Context(), f.project, f.other); !errors.Is(err, corestore.ErrNotFound) {
@@ -830,9 +952,7 @@ func TestConversationAttachmentPostgresSweep(t *testing.T) {
 				t.Fatal(err)
 			}
 			writeErr := errors.New("attachment write unavailable")
-			service.config.TenantRepository = &attachmentWriteProbe{Repository: repository, beforeWrite: func() error { return writeErr }}
-			swept, err := service.conversations.SweepAttachments(t.Context())
-			service.config.TenantRepository = repository
+			swept, err := newConversationSweeper(&attachmentWriteProbe{Repository: repository, beforeWrite: func() error { return writeErr }}, f.org, h.Config.Clock).SweepAttachments(t.Context())
 			if !errors.Is(err, writeErr) || swept != 0 {
 				t.Fatalf("failed sweep=%d err=%v", swept, err)
 			}
@@ -849,17 +969,18 @@ func TestConversationAttachmentPostgresSweep(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
+			var concurrentSweeper *conversations.ConversationService
 			counter := &attachmentWriteProbe{Repository: repository, beforeWrite: func() error {
-				swept, err := service.conversations.SweepAttachments(t.Context())
+				swept, err := concurrentSweeper.SweepAttachments(t.Context())
 				if err == nil && swept != 2 {
 					return fmt.Errorf("concurrent sweep=%d want=2", swept)
 				}
 				return err
 			}}
-			service.config.TenantRepository = counter
-			t.Cleanup(func() { service.config.TenantRepository = repository })
+			concurrentSweeper = newConversationSweeper(repository, f.org, h.Config.Clock)
+			probedSweeper := newConversationSweeper(counter, f.org, h.Config.Clock)
 			for _, want := range []int{0, 0} {
-				if swept, err := service.conversations.SweepAttachments(t.Context()); err != nil || swept != want {
+				if swept, err := probedSweeper.SweepAttachments(t.Context()); err != nil || swept != want {
 					t.Fatalf("sweep = %d, %v; want %d", swept, err, want)
 				}
 			}
@@ -908,7 +1029,7 @@ func TestConversationAttachmentPostgresSweep(t *testing.T) {
 				if a.expired || a.deleted {
 					want = http.StatusNotFound
 				}
-				requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodGet, a.upload.URL, testHubAdminToken, nil), want)
+				hubfixture.RequireStatus(t, h.Request(t, http.MethodGet, a.upload.URL, h.AdminToken(), nil), want)
 			}
 		})
 	}

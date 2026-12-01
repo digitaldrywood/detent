@@ -2202,3 +2202,29 @@ func TestPostgresMutationReferencesWithoutLegacyDatabase(t *testing.T) {
 	}
 
 }
+
+type conversationDispatchLockProbe struct {
+	delegate tenantstore.DispatchRequests
+	probe    func() error
+}
+
+func (p conversationDispatchLockProbe) RequestDispatch(ctx context.Context, writer tenantstore.Writer, project tracker.ProjectID, item string, fence leasestore.Fence, at time.Time) error {
+	return p.delegate.RequestDispatch(ctx, conversationDispatchProbeWriter{Writer: writer, DispatchWriter: writer.(tenantstore.DispatchWriter), probe: p.probe}, project, item, fence, at)
+}
+
+func (p conversationDispatchLockProbe) QueueDispatch(ctx context.Context, writer tenantstore.Writer, project tracker.ProjectID, item string, fence leasestore.Fence, at time.Time) error {
+	return p.delegate.QueueDispatch(ctx, conversationDispatchProbeWriter{Writer: writer, DispatchWriter: writer.(tenantstore.DispatchWriter), probe: p.probe}, project, item, fence, at)
+}
+
+type conversationDispatchProbeWriter struct {
+	tenantstore.Writer
+	tenantstore.DispatchWriter
+	probe func() error
+}
+
+func (w conversationDispatchProbeWriter) LatestAttempt(ctx context.Context, id int64) (leasestore.Attempt, error) {
+	if err := w.probe(); err != nil {
+		return leasestore.Attempt{}, err
+	}
+	return w.Writer.LatestAttempt(ctx, id)
+}

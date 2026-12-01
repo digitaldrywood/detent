@@ -1494,3 +1494,7 @@ func payloadAssertImportedCounters(t *testing.T, repository tenantstore.Reposito
 		t.Fatal(err)
 	}
 }
+
+func (f conversationDispatchRequestFunc) QueueDispatch(ctx context.Context, writer tenantstore.Writer, project tracker.ProjectID, item string, fence leasestore.Fence, at time.Time) error {
+	return f(ctx, writer, project, item, fence, at)
+}
