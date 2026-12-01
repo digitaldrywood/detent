@@ -12,7 +12,7 @@ import (
 func TestCheckpointGitReadFailures(t *testing.T) {
 	t.Parallel()
 	synthetic := []string{"ghp_" + "abcdefghijklmnopqrstuvwxyz123456789", "AKIA" + "1234567890123456", "AKIA" + "1234567890ABCDEF"}
-	for _, scenario := range []string{"missing blob", "unreadable entry", "unreadable blob", "symlink history", "invalid entry", "unmerged index entry", "empty remote", "invalid remote", "unreadable remote", "unrelated base", "unreadable history", "unreadable diff", "empty commit", "synthetic fixtures", "bare private key header", "altered synthetic", "altered email aws fixture", "altered slack aws fixture", "synthetic and credential", "credential before synthetic", "private key", "encrypted private key", "yaml indented private key", "go concat private key", "github token", "github fine grained token", "aws key", "project key"} {
+	for _, scenario := range []string{"missing blob", "unreadable entry", "unreadable blob", "symlink history", "invalid entry", "unmerged index entry", "empty remote", "invalid remote", "unreadable remote", "unrelated base", "unreadable history", "unreadable diff", "empty commit", "synthetic fixtures", "bare private key header", "altered synthetic", "altered email aws fixture", "altered slack aws fixture", "synthetic and credential", "credential before synthetic", "private key", "encrypted private key", "yaml indented private key", "go concat private key", "short wrapped private key", "json unicode escaped private key", "github token", "github fine grained token", "aws key", "project key"} {
 		t.Run(scenario, func(t *testing.T) {
 			t.Parallel()
 			failure := errors.New("git unavailable")
@@ -62,6 +62,10 @@ func TestCheckpointGitReadFailures(t *testing.T) {
 						return "  key: |\n    -----BEGIN RSA " + "PRIVATE KEY-----\n    " + strings.Repeat("C", 32) + "\n", nil
 					case "go concat private key":
 						return "\"-----BEGIN " + "PRIVATE KEY-----\\n\" +\n\t\"" + strings.Repeat("D", 32) + "\\n\"", nil
+					case "short wrapped private key":
+						return "-----BEGIN " + "PRIVATE KEY-----\nMIIE\nvQIB\nADAN\n-----END PRIVATE KEY-----\n", nil
+					case "json unicode escaped private key":
+						return `{"key":"-----BEGIN ` + `PRIVATE KEY-----\u000a` + strings.Repeat("E", 32) + `\u000a"}`, nil
 					case "github token":
 						return "ghp_" + strings.Repeat("Z", 36), nil
 					case "github fine grained token":
