@@ -29,6 +29,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workflowmetrics"
+	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
 func TestLargeValidatorPublicationUsesLiveFence(t *testing.T) {
@@ -554,6 +555,112 @@ func TestRecordedValidatorRequiresExactPublication(t *testing.T) {
 			}
 			if got := recordedValidatorMatches(detail, result, "approved", "Validated", "machine_current"); got != test.matches {
 				t.Fatalf("publication matched = %t, want %t", got, test.matches)
+			}
+		})
+	}
+}
+
+func TestSourceReviewNoChangeRefusalReturnsRework(t *testing.T) {
+	base := strings.Repeat("a", 40)
+	moved := strings.Repeat("b", 40)
+	cases := []struct {
+		name           string
+		result         workspace.LandResult
+		err            error
+		wantInfraErr   bool
+		wantCode       string
+		wantErrorMatch string
+	}{
+		{
+			name:           "head_moved returns rework with version code and clears reviews",
+			err:            &workspace.LandRefusal{Kind: workspace.LandRefusalHeadMoved, Reason: "the final checkpoint differs from the integration base"},
+			wantCode:       workspace.LandRefusalHeadMoved,
+			wantErrorMatch: "the final checkpoint differs from the integration base",
+		},
+		{
+			name:           "base_moved returns rework with version code and clears reviews",
+			err:            &workspace.LandRefusal{Kind: workspace.LandRefusalBaseMoved, Reason: "integration base moved"},
+			wantCode:       workspace.LandRefusalBaseMoved,
+			wantErrorMatch: "integration base moved",
+		},
+		{
+			name:           "mismatched verified base returns rework instead of infra error",
+			result:         workspace.LandResult{BaseBefore: moved, BaseRef: "main"},
+			wantCode:       workspace.LandRefusalBaseMoved,
+			wantErrorMatch: "differs from the reviewed base",
+		},
+		{
+			name:         "transient git error stays validator infrastructure failure",
+			err:          errors.New("git fetch failed"),
+			wantInfraErr: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			descriptor := clientTestPolicy()
+			lease := tracker.NativeLease{ID: "lease", WorkItemID: "wi_example", FencingToken: 1, PolicyID: descriptor.ID}
+			client, err := newTestClient(t, Config{URL: "https://hub.example.test", TokenSource: func() string { return "fixture" }, HTTPClient: &http.Client{Transport: executionRoundTrip(func(req *http.Request) (*http.Response, error) {
+				response := httptest.NewRecorder()
+				io.WriteString(response, "{}")
+				return response.Result(), nil
+			})}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			native, err := client.Native("org_example", "prj_example")
+			if err != nil {
+				t.Fatal(err)
+			}
+			scheduler, err := newTestScheduler(client, SchedulerConfig{Now: time.Now, LeaseTTL: time.Minute, HeartbeatInterval: time.Second, Machine: Machine{ID: "machine", Hostname: "host", Version: "test", Capacity: 1}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			source := fixtureConnector(native)
+			execution := NewExecution(scheduler, executioncontract.ExecutionClaim{Source: source, Lease: lease}).(*nativeExecution)
+			fixtureInstallClaim(t, scheduler, nativeClaim{source: source, lease: lease, deadline: time.Now().Add(time.Minute), execution: execution}, descriptor, "project")
+			execution.change = &runner.NativeChange{
+				NoChange: &tracker.NativeNoChangeCompletion{
+					VerifiedSHA: base,
+					ReportedSHA: base,
+					PolicyID:    descriptor.ID,
+				},
+				ImplementationReview: &gate.ValidatorResult{Verdict: gate.ValidatorVerdictPass},
+				Validator:            &gate.ValidatorResult{Verdict: gate.ValidatorVerdictPass},
+				SecurityAudit:        &tracker.SecurityAuditReview{Verdict: "pass"},
+			}
+			execution.integrationSource = func(context.Context, tracker.ChangeVersion, string) (workspace.LandResult, error) {
+				return tc.result, tc.err
+			}
+
+			got, err := execution.SourceReview(t.Context())
+			if tc.wantInfraErr {
+				if !errors.Is(err, runner.ErrValidatorInfrastructure) {
+					t.Fatalf("SourceReview() error = %v, want ErrValidatorInfrastructure", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("SourceReview() error = %v, want nil", err)
+			}
+			if got.VersionCode != tc.wantCode || !strings.Contains(got.VersionError, tc.wantErrorMatch) {
+				t.Fatalf("SourceReview() = {VersionCode:%q VersionError:%q}, want code=%q error containing %q", got.VersionCode, got.VersionError, tc.wantCode, tc.wantErrorMatch)
+			}
+			if got.ImplementationReview != nil || got.Validator != nil || got.SecurityAudit != nil {
+				t.Fatalf("SourceReview() did not clear stale reviews: %+v", got)
+			}
+			execution.integrationSource = func(context.Context, tracker.ChangeVersion, string) (workspace.LandResult, error) {
+				return workspace.LandResult{}, io.EOF
+			}
+			second, err := execution.SourceReview(t.Context())
+			if err != nil {
+				t.Fatalf("second SourceReview() after worker peer close error = %v, want nil", err)
+			}
+			if second.VersionCode != tc.wantCode || !strings.Contains(second.VersionError, tc.wantErrorMatch) {
+				t.Fatalf("second SourceReview() = {VersionCode:%q VersionError:%q}, want code=%q error containing %q", second.VersionCode, second.VersionError, tc.wantCode, tc.wantErrorMatch)
+			}
+			if second.ImplementationReview != nil || second.Validator != nil || second.SecurityAudit != nil {
+				t.Fatalf("second SourceReview() retained stale reviews: %+v", second)
 			}
 		})
 	}
