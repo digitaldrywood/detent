@@ -37,8 +37,8 @@ const sameRealmFetch: typeof globalThis.fetch = (input, init) => {
   return globalThis.fetch(input as string, rest);
 };
 
-async function mount(): Promise<{ base: string; approvedId: string }> {
-  hub = await startMockHub({ deltaDelayMs: 0, heartbeatMs: 5_000, coordinator: "hub", organization: "seeded", account: "write" });
+async function mount(account: "write" | "read" = "write"): Promise<{ base: string; approvedId: string }> {
+  hub = await startMockHub({ deltaDelayMs: 0, heartbeatMs: 5_000, coordinator: "hub", organization: "seeded", account });
   const bootstrap = await loadBootstrap(hub.url);
   client = makeClient({ origin: hub.url, bootstrap, transport: fetchEventStreamTransport(sameRealmFetch), heartbeatTimeoutMs: 20_000 });
   const base = `${hub.url}${client.http.apiBase}/projects/proj_alpha`;
@@ -160,6 +160,16 @@ describe("repository policy after setup", () => {
     expect(screen.queryByRole("button", { name: /Approve|Paste policy/ })).toBeNull();
     expect(screen.queryByText(/Work is blocked until|waiting for a new policy/)).toBeNull();
     expect(requests.mock.calls.some(([url, init]) => init?.method === "PUT" && String(url).endsWith("/onboarding/policy"))).toBe(false);
+  });
+
+  it.each(["write", "read"] as const)("keeps workflow revision history and approval controls out of the Workflow tab (%s)", async (account) => {
+    await mount(account);
+    await renderSettings("workflow");
+    await screen.findByRole("heading", { name: "Lanes" }, httpWait);
+    expect(screen.queryByRole("table", { name: "Workflow revision changes" })).toBeNull();
+    expect(screen.queryByRole("heading", { name: /^(Applied|Reported) revision$/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Load older revisions" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Approve/ })).toBeNull();
   });
 
 });

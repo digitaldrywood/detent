@@ -646,3 +646,53 @@ it.each([
  expect(within(row).getByText(fix || "Check detent.yaml and WORKFLOW.md in the repository, then retry.")).toBeTruthy();
  expect(within(row).getByRole("button", { name: "Retry Found detent.yaml and WORKFLOW.md" })).toBeTruthy();
 });
+
+it("explains unlisted repositories, runner enrollment, and run files help popovers", async () => {
+  vi.stubGlobal("PointerEvent", MouseEvent);
+  const matches = Element.prototype.matches;
+  vi.spyOn(Element.prototype, "matches").mockImplementation(function (this: Element, selector) {
+    return selector === ":fullscreen" ? false : matches.call(this, selector);
+  });
+  const mount = await mountSetup();
+  mount();
+  const user = userEvent.setup();
+
+  async function expectHelp(label: string, expectedText: string) {
+    const trigger = screen.getByRole("button", { name: `Help for ${label}` });
+    await user.click(trigger);
+    const dialog = await screen.findByRole("dialog", { name: `Help for ${label}` });
+    expect(dialog.textContent).toContain(expectedText);
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: `Help for ${label}` })).toBeNull());
+  }
+
+  const steps = await screen.findByRole("list", { name: "Setup steps" });
+  await user.click(within(steps).getByRole("button", { name: /^.*Repository (ready|action required)$/ }));
+  const repository = screen.getByRole("combobox", { name: "Search or type owner/name" });
+  await user.clear(repository);
+  await user.type(repository, "example-org/unlisted");
+  expect(await screen.findByRole("option", { name: "Use example-org/unlisted as typed" })).toBeTruthy();
+  await user.click(screen.getByRole("button", { name: "Not listed?" }));
+  expect(screen.getByText(/Type owner\/name even if it is not listed\./)).toBeTruthy();
+  expect((screen.getByRole("button", { name: "Use example-org/unlisted" }) as HTMLButtonElement).disabled).toBe(false);
+
+  await user.click(within(steps).getByRole("button", { name: /Runner (ready|action required)/ }));
+  await user.click(screen.getByRole("button", { name: "Enroll a runner" }));
+  const enrollRegion = await screen.findByRole("region", { name: "Enroll a runner" });
+  await within(enrollRegion).findByLabelText("Concurrency");
+  await expectHelp("Concurrency", "it does not enroll six runners");
+  await expectHelp("Projects", "access and routing scope");
+  await user.click(screen.getByRole("button", { name: "Use an existing runner" }));
+
+  await user.click(within(steps).getByRole("button", { name: /Run files/ }));
+  const localHelp = screen.getByRole("button", { name: /^Help for Keep them on / });
+  await user.click(localHelp);
+  const localDialog = await screen.findByRole("dialog", { name: /^Help for Keep them on / });
+  expect(localDialog.textContent).toContain("losing it also loses those files");
+  await user.keyboard("{Escape}");
+  await expectHelp("Your bucket and gateway", "you run and pay for");
+  await user.click(screen.getByRole("radio", { name: "Your bucket and gateway" }));
+  await expectHelp("Service id", "does not create storage or check that it works");
+  await expectHelp("Gateway origin", "not the S3 bucket URL");
+  await expectHelp("Publisher token id", "not the secret token itself");
+});

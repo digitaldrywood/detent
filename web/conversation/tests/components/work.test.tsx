@@ -967,9 +967,11 @@ vi.mock("../../src/app/App.tsx", () => ({
   useShell: () => ({ conversations: [], connection: { tone: "dc-ok", label: "Connected", detail: null, tooltip: "Fixture" } }),
 }));
 
+const workspacePanelState = vi.hoisted(() => ({ open: false, active: null as string | null }));
+
 vi.mock("../../src/app/components/ChatWorkspace.tsx", () => ({
   ChatWorkspace: ({ children }: { children: React.ReactNode }) => <>{children}</>,
-  useWorkspacePanel: () => ({ open: false, active: null, activate: vi.fn(), close: vi.fn() }),
+  useWorkspacePanel: () => ({ open: workspacePanelState.open, active: workspacePanelState.active, activate: vi.fn(), close: vi.fn() }),
 }));
 
 vi.mock("../../src/app/work/IssueAsk.tsx", () => ({
@@ -977,7 +979,7 @@ vi.mock("../../src/app/work/IssueAsk.tsx", () => ({
   IssueAskPanel: () => null,
 }));
 
-afterEach(() => { vi.unstubAllGlobals(); globalThis.localStorage.clear(); resetRunnerNamesForTests(); });
+afterEach(() => { workspacePanelState.open = false; workspacePanelState.active = null; vi.unstubAllGlobals(); globalThis.localStorage.clear(); resetRunnerNamesForTests(); });
 
 async function pagedWork(path = "/work", wrapFetch?: (fetch: ReturnType<typeof workPaginationFixture>["fetch"]) => ReturnType<typeof workPaginationFixture>["fetch"]) {
   const fixture = workPaginationFixture();
@@ -2219,5 +2221,208 @@ describe("the pull requests page", () => {
     expect(screen.queryByText("No open pull requests")).toBeNull();
     expect(screen.queryByRole("tab")).toBeNull();
     expect(screen.queryByRole("button", { name: "Reload" })).toBeNull();
+  });
+});
+
+describe("board pagination per-lane requests, Backlog Show more, and connection states", () => {
+  it("loads all 79 open cards through /work-board with zero attempt/change fan-out", async () => {
+    clearBoardCache();
+    const fixture = workPaginationFixture();
+    await fixture.control({ open79: true });
+    vi.stubGlobal("fetch", fixture.fetch);
+    const root = createRootRoute({
+      component: () => (
+        <SidebarProvider>
+          <SidebarSearchProvider work>
+            <Outlet />
+          </SidebarSearchProvider>
+        </SidebarProvider>
+      ),
+    });
+    const all = createRoute({ getParentRoute: () => root, path: "/work", component: () => <WorkBoard projectId={null} /> });
+    const router = createRouter({
+      routeTree: root.addChildren([all]),
+      history: createMemoryHistory({ initialEntries: ["/work"] }),
+      ...plainSearchOptions,
+    });
+    render(
+      <ClientContext.Provider value={fixture.client}>
+        <RouterProvider router={router} />
+      </ClientContext.Provider>,
+    );
+    await settledWork();
+    expect(screen.getAllByTestId("issue-card")).toHaveLength(79);
+    expect(screen.queryByText(/Load more/)).toBeNull();
+    const boardRequests = fixture.requests.filter(({ url }) => url.pathname.endsWith("/work-board"));
+    expect(boardRequests.length).toBeGreaterThan(0);
+    expect(boardRequests[0]!.url.searchParams.getAll("project").toSorted()).toEqual(["proj_alpha", "proj_beta"]);
+    expect(fixture.requests.filter(({ url }) => /\/work-items\/[^/]+\/(attempts|changes)/.test(url.pathname))).toHaveLength(0);
+  });
+
+  it("expands overflowing Backlog and retains the 405 server count without global Load more", async () => {
+    clearBoardCache();
+    const fixture = workPaginationFixture();
+    await fixture.control({ backlogOverflow: true });
+    vi.stubGlobal("fetch", fixture.fetch);
+    const root = createRootRoute({
+      component: () => (
+        <SidebarProvider>
+          <SidebarSearchProvider work>
+            <Outlet />
+          </SidebarSearchProvider>
+        </SidebarProvider>
+      ),
+    });
+    const all = createRoute({ getParentRoute: () => root, path: "/work", component: () => <WorkBoard projectId={null} /> });
+    const router = createRouter({
+      routeTree: root.addChildren([all]),
+      history: createMemoryHistory({ initialEntries: ["/work"] }),
+      ...plainSearchOptions,
+    });
+    render(
+      <ClientContext.Provider value={fixture.client}>
+        <RouterProvider router={router} />
+      </ClientContext.Provider>,
+    );
+    await settledWork();
+    expect(screen.getByTestId("lane-count-Backlog").textContent).toBe("405");
+    expect(screen.queryByRole("button", { name: "Show more" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Expand Backlog" }));
+    const backlog = await screen.findByTestId("lane-body-Backlog");
+    await waitFor(() => expect(within(backlog).getAllByTestId("issue-card")).toHaveLength(405));
+    expect(screen.getByTestId("lane-count-Backlog").textContent).toBe("405");
+    expect(screen.queryByText(/Load more/)).toBeNull();
+  });
+
+  it.each(["Loading", "Live", "Updating", "Cached", "Reconnecting", "Not streaming"] as const)(
+    "renders WorkTopBar connection status %s with and without Reload",
+    (label) => {
+      for (const reload of [false, true]) {
+        const { unmount } = render(
+          <WorkTopBar
+            context="Work"
+            title="Board"
+            connection={{
+              tone: label === "Live" ? "dc-ok" : "dc-warn",
+              label,
+              detail: "",
+              tooltip: label,
+              ...(reload ? { action: { label: "Reload", onClick: vi.fn() } } : {}),
+            }}
+            actions={<button>New issue</button>}
+          />,
+        );
+        expect(screen.getByRole("status").textContent).toContain(label);
+        expect(screen.queryAllByRole("button", { name: "Reload" })).toHaveLength(reload ? 1 : 0);
+        expect(screen.getByRole("button", { name: "New issue" })).toBeTruthy();
+        unmount();
+      }
+    },
+  );
+});
+
+describe("issue layout aside, diff surface yield, and GitHub triage holding lane", () => {
+  it.each([0, 1, 3])("retains the Properties aside with %d change requests and omits review dock", async (count) => {
+    clearBoardCache();
+    const changes = Array.from({ length: count }, (_, index) => ({
+      ...changeFixture.change,
+      change_id: `chg_${index}`,
+      title: `Change ${index}`,
+    }));
+    const issueItem: NativeIssue = { ...itemFixture, work_item_id: "wi_layout_1", project_id: "proj_alpha" };
+    await pagedWork("/work/i/wi_layout_1", (inner) => async (input, init) => {
+      const url = new URL(String(input), "http://fixture.test");
+      if (url.pathname.endsWith("/work-items/wi_layout_1")) return Response.json(issueItem);
+      if (url.pathname.endsWith("/work-items/wi_layout_1/changes")) return Response.json(changes);
+      if (url.pathname.endsWith("/work-items/wi_layout_1/history")) return Response.json(historyFixture);
+      if (url.pathname.endsWith("/work-items/wi_layout_1/attempts")) return Response.json(attemptsFixture);
+      if (url.pathname.endsWith("/work-items/wi_layout_1/comments")) return Response.json(commentsFixture);
+      return inner(input, init);
+    });
+    await screen.findByTestId("issue-body");
+    const aside = screen.getByRole("complementary", { name: "Properties" });
+    expect(within(aside).getByTestId("issue-properties")).toBeTruthy();
+    expect(screen.queryByTestId("issue-review-dock")).toBeNull();
+    expect(screen.queryByRole("tablist", { name: "Issue review" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Open review" })).toBeNull();
+    expect(screen.getByTestId("issue-activity")).toBeTruthy();
+  });
+
+  it("yields the Properties aside when the Diff surface opens and exposes properties-disclosure", async () => {
+    clearBoardCache();
+    workspacePanelState.open = true;
+    workspacePanelState.active = "diff";
+    const issueItem: NativeIssue = { ...itemFixture, work_item_id: "wi_layout_2", project_id: "proj_alpha" };
+    await pagedWork("/work/i/wi_layout_2", (inner) => async (input, init) => {
+      const url = new URL(String(input), "http://fixture.test");
+      if (url.pathname.endsWith("/work-items/wi_layout_2")) return Response.json(issueItem);
+      if (url.pathname.endsWith("/work-items/wi_layout_2/diff")) return Response.json({ diff: attemptDiffFixture });
+      if (url.pathname.endsWith("/work-items/wi_layout_2/changes")) return Response.json([]);
+      if (url.pathname.endsWith("/work-items/wi_layout_2/history")) return Response.json(historyFixture);
+      if (url.pathname.endsWith("/work-items/wi_layout_2/attempts")) return Response.json(attemptsFixture);
+      if (url.pathname.endsWith("/work-items/wi_layout_2/comments")) return Response.json(commentsFixture);
+      return inner(input, init);
+    });
+    await screen.findByTestId("issue-body");
+    expect(screen.queryByRole("complementary", { name: "Properties" })).toBeNull();
+    fireEvent.click(screen.getByTestId("properties-disclosure"));
+    expect(screen.getByTestId("issue-properties")).toBeTruthy();
+  });
+
+  it("renders Triage holding lane first (non-terminal) and GitHub source link on issue detail", async () => {
+    clearBoardCache();
+    const triageIssue: NativeIssue = {
+      ...itemFixture,
+      work_item_id: "wi_triage_1",
+      project_id: "proj_alpha",
+      title: "Public GitHub report awaiting triage",
+      state: "Triage",
+      terminal: false,
+      linked_source: {
+        url: "https://github.com/acme/orders/issues/12",
+        status: "complete",
+      },
+    };
+    await pagedWork("/work/p/proj_alpha", (inner) => async (input, init) => {
+      const url = new URL(String(input), "http://fixture.test");
+      if (url.pathname.endsWith("/work-board")) {
+        const response = await inner(input, init);
+        const body = (await response.json()) as {
+          projects: Array<{ project: NativeProject }>;
+          lanes: Array<{ state: string }>;
+        };
+        return Response.json({
+          ...body,
+          projects: body.projects.map((entry) => ({
+            ...entry,
+            project: {
+              ...entry.project,
+              states: [
+                { name: "Triage", dispatchable: false, terminal: false, transitions: ["Todo"] },
+                ...entry.project.states,
+              ],
+            },
+          })),
+          lanes: [{ state: "Triage" }, ...body.lanes],
+          cards: [{ issue: triageIssue, attempt: null, change: null }],
+        });
+      }
+      if (url.pathname.endsWith("/work-items/wi_triage_1")) return Response.json(triageIssue);
+      if (url.pathname.endsWith("/work-items/wi_triage_1/changes")) return Response.json([]);
+      if (url.pathname.endsWith("/work-items/wi_triage_1/history")) return Response.json(historyFixture);
+      if (url.pathname.endsWith("/work-items/wi_triage_1/attempts")) return Response.json(attemptsFixture);
+      if (url.pathname.endsWith("/work-items/wi_triage_1/comments")) return Response.json(commentsFixture);
+      return inner(input, init);
+    });
+    const lanes = await screen.findAllByTestId("board-lane");
+    expect(lanes[0]!.getAttribute("data-lane")).toBe("Triage");
+    expect(lanes[0]!.getAttribute("data-terminal")).not.toBe("true");
+    expect(lanes[0]!.textContent).toContain("Public GitHub report awaiting triage");
+
+    fireEvent.click(within(lanes[0]!).getByText("Public GitHub report awaiting triage"));
+    await screen.findByTestId("issue-body");
+    expect(screen.getByRole("complementary", { name: "Properties" }).textContent).toContain("Triage");
+    const link = within(screen.getByTestId("issue-linked-source")).getByRole("link", { name: "GitHub source" });
+    expect(link.getAttribute("href")).toBe("https://github.com/acme/orders/issues/12");
   });
 });

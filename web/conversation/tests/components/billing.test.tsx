@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ClientContext } from "../../src/app/client.ts";
 import type { AICredits, BillingReport } from "../../src/contracts/account.ts";
-import { billingReturnNotice, billingStatusText, BillingSettings } from "../../src/app/settings/Settings.tsx";
+import { billingReturnNotice, billingStatusText, BillingSettings, PlanSettings } from "../../src/app/settings/Settings.tsx";
 
 if (typeof globalThis.PointerEvent === "undefined") {
   globalThis.PointerEvent = globalThis.MouseEvent as unknown as typeof PointerEvent;
@@ -325,5 +325,57 @@ describe("billing screen", () => {
     vi.stubGlobal("location", { assign, search: "?checkout=returned", pathname: "/settings/billing" });
     renderBilling(fakeApi(report()));
     expect((await screen.findByRole("status")).textContent).toContain("Back from checkout");
+  });
+
+  it("renders Concurrent work and Open issues allowance meters on PlanSettings", async () => {
+    const planReport = {
+      organization_id: "org_a",
+      base: { id: "starter", version: 1 },
+      effective_base: { id: "starter", version: 1 },
+      name: "Starter",
+      monthly_usd_cents: 4900,
+      source: "base",
+      revision: 1,
+      allowances: { concurrent_work: 8, unarchived_issues: 10000 },
+      usage: { concurrent_work: 0, unarchived_issues: 2 },
+      window_ends_at: zero,
+    };
+    const usageReport = {
+      organization_id: "org_a",
+      name: "Starter",
+      monthly_usd_cents: 4900,
+      effective_base: { id: "starter", version: 1 },
+      can_checkout: true,
+      can_manage: false,
+      can_buy_credits: true,
+      checkout_pending: false,
+      complimentary: false,
+      renews_at: null,
+      cancels_at: null,
+      expires_at: null,
+      chat_usage: chatUsage,
+      charged_ai_micros: 0,
+      comparison_plans: [],
+    };
+    vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+      const url = String(input);
+      if (url.endsWith("/plan")) return new Response(JSON.stringify(planReport), { status: 200 });
+      if (url.includes("/billing?view=usage")) return new Response(JSON.stringify(usageReport), { status: 200 });
+      return new Response(JSON.stringify(report()), { status: 200 });
+    }));
+    const client = {
+      http: { origin: "", apiBase: "/api/v2/organizations/org_a", csrfToken: "csrf" },
+      account: { actor: { role: "owner" }, support: null, organization: { id: "org_a", name: "Example" }, projects: [] },
+      bootstrap: { organization: { id: "org_a", name: "Example" }, projects: [] },
+    };
+    const root = createRootRoute({ component: () => <ClientContext.Provider value={client as never}><PlanSettings /></ClientContext.Provider> });
+    const router = createRouter({ routeTree: root, history: createMemoryHistory({ initialEntries: ["/"] }) });
+    render(<RouterProvider router={router} />);
+    const concurrent = await screen.findByRole("meter", { name: "Concurrent work" });
+    expect(concurrent.getAttribute("aria-valuenow")).toBe("0");
+    expect(concurrent.getAttribute("aria-valuemax")).toBe("8");
+    const openIssues = screen.getByRole("meter", { name: "Open issues" });
+    expect(openIssues.getAttribute("aria-valuenow")).toBe("2");
+    expect(openIssues.getAttribute("aria-valuemax")).toBe("10000");
   });
 });

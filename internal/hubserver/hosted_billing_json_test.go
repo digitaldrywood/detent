@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -351,5 +353,96 @@ func TestHostedBillingUsageComplimentaryPlan(t *testing.T) {
 				t.Fatalf("unexpected expiry: %s", response.Body.String())
 			}
 		})
+	}
+}
+
+func TestHostedBillingChatUsageAutoFundAndViewerAccess(t *testing.T) {
+	t.Parallel()
+	f, provider := newHostedBillingFixtureWithService(t, browserPreviewConfig)
+	f.seedConversation(t)
+	configureTestCredits(t, f, provider, billingstore.CreditAccount{
+		PaymentMethod: "pm_credit",
+		Failure:       "automatic payment failed; update the saved payment method",
+	})
+	postAICreditFixture(t, f.service.database, billingstore.CreditTransaction{
+		Mode:         billing.ModeTest,
+		Source:       "fixture-purchase",
+		AmountMicros: 1_250_000,
+		Kind:         "purchase",
+		RecordedAt:   f.service.config.Clock().UTC(),
+	})
+	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), "org_browser_preview", corestore.Serving, func(w tenantstore.Writer) error {
+		return w.CreateConversationPrice(t.Context(), billingstore.ConversationPrice{OrganizationID: "org_browser_preview", ID: 1, Provider: "openai", Model: "gpt-6-luna", EffectiveAt: time.Unix(0, 0).UTC(), Input: .1, CachedInput: .01, Output: .5})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.service.database.RecordConversationUsage(t.Context(), ConversationUsage{
+		OrganizationID: "org_browser_preview",
+		ProjectID:      tracker.ProjectID(f.project),
+		ConversationID: f.conversation,
+		TurnID:         "billing-chat-usage",
+		Provider:       "openai",
+		Model:          "gpt-6-luna",
+		Tokens:         runner.AgentTokenCounts{InputTokens: 1_000_000, CachedInputTokens: 400_000, OutputTokens: 100_000, ReasoningOutputTokens: 30_000},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, test := range []struct {
+		name   string
+		method string
+		path   string
+		body   string
+	}{
+		{"viewer GET /billing", http.MethodGet, "/billing", ""},
+		{"viewer POST /billing/checkout", http.MethodPost, "/billing/checkout", `{"price":"price_fixture","idempotency_key":"viewer-checkout"}`},
+		{"viewer PUT /billing/credits/auto-fund", http.MethodPut, "/billing/credits/auto-fund", `{"enabled":true,"threshold_cents":100,"price":"price_credit"}`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			requireNativeStatus(t, f.billingAPI(t, "viewer", test.method, test.path, test.body), http.StatusForbidden)
+		})
+	}
+
+	report := f.billingAPI(t, "owner", http.MethodGet, "/billing", "")
+	requireNativeStatus(t, report, http.StatusOK)
+	var before struct {
+		ChatUsage struct {
+			Tokens  int64   `json:"tokens"`
+			CostUSD float64 `json:"cost_usd"`
+			Turns   int64   `json:"turns"`
+		} `json:"chat_usage"`
+		AICredits struct {
+			AutoEnabled    bool   `json:"auto_enabled"`
+			ThresholdCents int64  `json:"threshold_cents"`
+			PriceID        string `json:"price_id"`
+			Failure        string `json:"failure"`
+		} `json:"ai_credits"`
+	}
+	if err := json.Unmarshal(report.Body.Bytes(), &before); err != nil {
+		t.Fatal(err)
+	}
+	if before.ChatUsage.Tokens != 1_100_000 || before.ChatUsage.Turns != 1 || math.Abs(before.ChatUsage.CostUSD-0.114) > 1e-8 {
+		t.Fatalf("chat_usage = %+v", before.ChatUsage)
+	}
+	if before.AICredits.AutoEnabled || before.AICredits.Failure == "" {
+		t.Fatalf("initial ai_credits = %+v", before.AICredits)
+	}
+
+	requireNativeStatus(t, f.billingAPI(t, "owner", http.MethodPut, "/billing/credits/auto-fund", `{"enabled":true,"threshold_cents":100,"price":"price_credit"}`), http.StatusNoContent)
+	afterReport := f.billingAPI(t, "owner", http.MethodGet, "/billing", "")
+	requireNativeStatus(t, afterReport, http.StatusOK)
+	var after struct {
+		AICredits struct {
+			AutoEnabled    bool   `json:"auto_enabled"`
+			ThresholdCents int64  `json:"threshold_cents"`
+			PriceID        string `json:"price_id"`
+			Failure        string `json:"failure"`
+		} `json:"ai_credits"`
+	}
+	if err := json.Unmarshal(afterReport.Body.Bytes(), &after); err != nil {
+		t.Fatal(err)
+	}
+	if !after.AICredits.AutoEnabled || after.AICredits.ThresholdCents != 100 || after.AICredits.PriceID != "price_credit" || after.AICredits.Failure != "" {
+		t.Fatalf("persisted ai_credits = %+v", after.AICredits)
 	}
 }

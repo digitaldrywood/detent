@@ -21,6 +21,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/budget"
 	"github.com/digitaldrywood/detent/internal/changerequest"
 	"github.com/digitaldrywood/detent/internal/config"
+	"github.com/digitaldrywood/detent/internal/hubclient"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
@@ -2247,4 +2248,151 @@ func requireClaimRefusedWithoutLease(t *testing.T, f nativeFixture, token string
 	if err := usagePostgresAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT count(*) FROM leases l JOIN issues i ON i.organization_id=l.organization_id AND i.id=l.issue_id WHERE l.organization_id=$1 AND i.project_id=$2 AND i.native_id=$3 AND l.released_at IS NULL", f.project.OrganizationID, f.project.ID, claim.WorkItemID).Scan(&leases); err != nil || leases != 0 {
 		t.Fatalf("refused claim for policy %s left %d active leases: %v", claim.PolicyID, leases, err)
 	}
+}
+
+func TestPolicyAutoAppliedDefaultBranchRetainsDefinition(t *testing.T) {
+	t.Parallel()
+	f := newBrowserHostedOrganizationFixture(t, true, "org_browser_preview", browserPreviewConfig)
+	orgID := tracker.OrganizationID(strings.TrimPrefix(browserHostedOrganizationBase, "/api/v2/organizations/"))
+	seedRevisions := func(project string, defaultBranchReachable bool) {
+		t.Helper()
+		base := browserHostedOrganizationBase + "/projects/" + project
+		coordinatorFixtureProject(t, f.service, orgID, tracker.ProjectID(project), func(row *projectstore.Record) {
+			row.Settings.CheckoutRepository = "example-org/example-project"
+		})
+		binding := runnerauth.NewBinding()
+		request := runnerauth.EnrollmentRequest{Binding: binding, ProjectIDs: []tracker.ProjectID{tracker.ProjectID(project)}, Operations: []string{runnerauth.Read, runnerauth.Heartbeat}, TTLSeconds: 900}
+		var enrollment runnerauth.Enrollment
+		decodeHubResponse(t, f.api(t, "owner", http.MethodPost, browserHostedOrganizationBase+"/runner-enrollments", request, http.StatusCreated), &enrollment)
+		credential, err := apikey.GenerateToken()
+		if err != nil {
+			t.Fatal(err)
+		}
+		redemption := runnerauth.Redemption{BackendIsolation: isolation.Report{"test": {isolation.Sandbox, isolation.NativeTrusted}}, Binding: binding, Credential: credential, Hostname: "test-host", DisplayName: "Workflow runner", Capacity: 2, Version: "test", OS: "linux", Architecture: "arm64"}
+		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, browserHostedOrganizationBase+"/runner-enrollments/redeem", enrollment.Token, redemption), http.StatusCreated)
+		original := resolvedWorkflowPolicy(t, append(nativeFixtureStates(), policy.State{Name: "Archive", Terminal: true}), strings.Repeat("a", 40), false)
+		clearNativeFixturePolicy(t, nativeFixture{service: f.service, project: tracker.NativeProject{OrganizationID: orgID, ID: tracker.ProjectID(project)}})
+		f.api(t, "owner", http.MethodPut, base+"/onboarding/policy", policy.Change{Policy: original}, http.StatusOK)
+		applied := resolvedWorkflowPolicy(t, []policy.State{
+			{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress", "Review"}},
+			{Name: "Review", Transitions: []string{"Done"}},
+			{Name: "In Progress", Dispatchable: true, Transitions: []string{"Review"}},
+			{Name: "Done", Terminal: true},
+		}, strings.Repeat("b", 40), true)
+		source := &policy.RepositorySource{Repository: "example-org/example-project", Commit: applied.Workflow.Revision, DefaultBranch: "develop", DefaultBranchHead: original.Workflow.Revision, DefaultBranchReachable: false}
+		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, base+"/policy/observed", credential, policy.Observation{Descriptor: applied, Source: source}), http.StatusNoContent)
+		f.api(t, "owner", http.MethodPut, base+"/onboarding/policy", policy.Change{ExpectedID: original.ID, Policy: applied}, http.StatusOK)
+		pending := resolvedWorkflowPolicy(t, []policy.State{
+			{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress", "Review"}},
+			{Name: "In Progress", Dispatchable: true, Transitions: []string{"Done"}},
+			{Name: "Review", Dispatchable: true, Transitions: []string{"Done"}},
+			{Name: "Done", Terminal: true},
+		}, strings.Repeat("c", 40), false)
+		pendingSource := *source
+		pendingSource.DefaultBranchHead = applied.Workflow.Revision
+		pendingSource.Commit, pendingSource.DefaultBranchReachable = pending.Workflow.Revision, defaultBranchReachable
+		client, err := hubclient.New(hubclient.Config{URL: "https://workflow-browser.example.test", TokenSource: func() string { return credential }, HTTPClient: &http.Client{Transport: policyAPITransport{service: f.service}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		scheduler, err := hubclient.NewScheduler(client, hubclient.SchedulerConfig{
+			OrganizationID: orgID, NativeProjects: map[string]tracker.ProjectID{"workflow": tracker.ProjectID(project)},
+			Machine: hubclient.Machine{ID: binding.MachineID, Hostname: "workflow-host", Capacity: 2, Version: "test"}, HeartbeatInterval: time.Second, LeaseTTL: time.Minute,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		local, err := config.ApplyNativePolicy(config.Workflow{Config: config.Default()}, pending)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resolved, err := scheduler.ResolveProjectWorkflow(t.Context(), "workflow", local, &pendingSource)
+		if err != nil {
+			t.Fatal(err)
+		}
+		descriptor, err := config.ResolvePolicy(resolved)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := scheduler.CheckProjectPolicyWithSource(t.Context(), "workflow", "example-org/example-project", descriptor, &pendingSource); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seedRevisions(f.project, false)
+
+	t.Run("human applied history retains previous and current definitions", func(t *testing.T) {
+		var stored projectPolicyRead
+		decodeHubResponse(t, f.api(t, "owner", http.MethodGet, browserHostedOrganizationBase+"/projects/"+f.project+"/policy", nil, http.StatusOK), &stored)
+		if len(stored.History) != 2 || stored.History[0].Commit != strings.Repeat("b", 40) || stored.History[1].Commit != strings.Repeat("a", 40) {
+			t.Fatalf("history commits = %+v", stored.History)
+		}
+		applied, original := stored.History[0], stored.History[1]
+		if !reflect.DeepEqual(applied.PreviousDefinition, original.Definition) || !reflect.DeepEqual(applied.Definition, stored.Policy) || applied.PreviousDefinitionDigest != original.DefinitionDigest {
+			t.Fatalf("applied history mismatch: applied=%+v original=%+v", applied, original)
+		}
+		if !strings.HasPrefix(applied.RunnerID, "runner_") || !strings.HasPrefix(applied.AppliedBy, "hosted_") {
+			t.Fatalf("unexpected actor/runner: runner=%q applied_by=%q", applied.RunnerID, applied.AppliedBy)
+		}
+		if applied.PreviousDefinition.Gates.AutoPromote || !applied.Definition.Gates.AutoPromote {
+			t.Fatalf("unexpected auto_promote transition: prev=%t curr=%t", applied.PreviousDefinition.Gates.AutoPromote, applied.Definition.Gates.AutoPromote)
+		}
+	})
+
+	t.Run("auto-applied cloud guidance retains stored definition and clears observed policies", func(t *testing.T) {
+		base := browserHostedOrganizationBase + "/projects/" + f.privateProject
+		var integration struct {
+			Revision string `json:"revision"`
+		}
+		decodeHubResponse(t, f.api(t, "owner", http.MethodGet, base+"/integration", nil, http.StatusOK), &integration)
+		markdown := "---\ntracker:\n  kind: hub_native\n---\nImplement the assigned issue carefully.\n"
+		f.api(t, "owner", http.MethodPut, base+"/onboarding/integration", map[string]any{
+			"idempotency_key":   "save-cloud-guidance",
+			"expected_revision": integration.Revision,
+			"intake":            "disabled",
+			"projection":        "disabled",
+			"workflow_markdown": markdown,
+		}, http.StatusOK)
+		wf, err := config.ParseProjectDefinition(config.ProjectDefinitionSources{WorkflowPath: "Cloud WORKFLOW.md", Workflow: []byte(markdown)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		wf.Definition.Layout = config.ProjectDefinitionCloud
+		candidate, err := config.ResolvePolicy(wf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		binding := runnerauth.NewBinding()
+		var enrollment runnerauth.Enrollment
+		decodeHubResponse(t, f.api(t, "owner", http.MethodPost, browserHostedOrganizationBase+"/runner-enrollments", runnerauth.EnrollmentRequest{
+			Binding: binding, ProjectIDs: []tracker.ProjectID{tracker.ProjectID(f.privateProject)}, Operations: []string{runnerauth.Read, runnerauth.Heartbeat}, TTLSeconds: 900,
+		}, http.StatusCreated), &enrollment)
+		credential, err := apikey.GenerateToken()
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, browserHostedOrganizationBase+"/runner-enrollments/redeem", enrollment.Token, runnerauth.Redemption{
+			BackendIsolation: isolation.Report{"test": {isolation.Sandbox, isolation.NativeTrusted}}, Binding: binding, Credential: credential, Hostname: "cloud-guidance-host", DisplayName: "Guidance runner", Capacity: 1, Version: "test", OS: "linux", Architecture: "arm64",
+		}), http.StatusCreated)
+		clearNativeFixturePolicy(t, nativeFixture{service: f.service, project: tracker.NativeProject{OrganizationID: orgID, ID: tracker.ProjectID(f.privateProject)}})
+		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, base+"/policy/observed", credential, policy.Observation{Descriptor: candidate}), http.StatusNoContent)
+
+		var setup struct {
+			ObservedPolicies []policy.ObservedPolicy `json:"observed_policies"`
+			Policy           struct {
+				Policy *policy.Descriptor `json:"policy"`
+			} `json:"policy"`
+		}
+		decodeHubResponse(t, f.api(t, "owner", http.MethodGet, base+"/onboarding", nil, http.StatusOK), &setup)
+		if len(setup.ObservedPolicies) != 0 {
+			t.Fatalf("expected empty observed_policies, got %d", len(setup.ObservedPolicies))
+		}
+		if setup.Policy.Policy == nil || setup.Policy.Policy.ID != candidate.ID || setup.Policy.Policy.Authored == nil || !strings.Contains(setup.Policy.Policy.Authored.Files["WORKFLOW.md"], "Implement the assigned issue carefully.") {
+			t.Fatalf("unexpected onboarding policy: %+v", setup.Policy.Policy)
+		}
+		var stored projectPolicyRead
+		decodeHubResponse(t, f.api(t, "owner", http.MethodGet, base+"/policy", nil, http.StatusOK), &stored)
+		if stored.Policy == nil || stored.Policy.ID != setup.Policy.Policy.ID || stored.Policy.Configuration == nil || !reflect.DeepEqual(stored.Policy.Authored, setup.Policy.Policy.Authored) || stored.ApprovedBy != "repository-default-branch" {
+			t.Fatalf("auto-applied policy = %+v (approved_by=%q)", stored.Policy, stored.ApprovedBy)
+		}
+	})
 }
