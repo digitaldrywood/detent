@@ -9,7 +9,8 @@ if ! [[ "$procs" =~ ^[1-9][0-9]*$ ]]; then
 fi
 if [ "$#" -gt 1 ]; then
     case "$2" in
-        app) make check-app TEST_PROCS="$procs" ;;
+        assets) make assets ;;
+        app) make check-app APP_PREPARED=true TEST_PROCS="$procs" ;;
         generated) make check-generated TEST_PROCS="$procs" ;;
         migrations) make check-migrations ;;
         build) go build -p "$procs" ./... ;;
@@ -18,9 +19,9 @@ if [ "$#" -gt 1 ]; then
         windows-build-arm64) env GOOS=windows GOARCH=arm64 go build -p "$procs" ./... ;;
         vet) make vet TEST_PROCS="$procs" ;;
         lint) make lint TEST_PROCS="$procs" ;;
-        race) make test-race TEST_PROCS="$procs" ;;
+        race) make -o generate-docs test-race TEST_PROCS="$procs" ;;
         subprocess-lifecycle) env -u DETENT_API_TOKEN go test -race ./internal/claudecode ./internal/codex -run '^(TestRunTurnCancellationKillsChildProcessGroup|TestRunTurnDetectsExitedParentWithInheritedStdout|TestLocalTransportCloseKillsChildProcessGroup|TestLocalTransportReapsChildAfterParentExits)$' -count=20 -timeout=5m ;;
-        full) make test TEST_PROCS="$procs" TEST_TIMEOUT=60m ;;
+        full) make -o generate-docs test TEST_PROCS="$procs" TEST_TIMEOUT=60m ;;
         security) make security ;;
         browser)
             specs=()

@@ -11,12 +11,9 @@ trap 'result=$?; printf "Affected browser specs finished: exit=%s wall=%ss\n" "$
 printf 'Affected browser specs:\n'
 printf '  %s\n' "$@"
 if [ "$app_prepared" = true ]; then
-    make -o app build TEST_PROCS="$procs"
+    make -o assets -o generate-docs build TEST_PROCS="$procs"
 else
     make build TEST_PROCS="$procs"
-fi
-if [ -n "${DETENT_RELEASE_ASSETS_READY_FD:-}" ]; then
-    printf 'ready\n' >&"$DETENT_RELEASE_ASSETS_READY_FD"
 fi
 go test -p "$procs" -tags=detent_hostedpreview -c -o tmp/hubserver-preview.test ./internal/hubserver
 go test -p "$procs" -c -o tmp/entry-preview.test ./internal/cloudentry

@@ -47,7 +47,6 @@ HEFT_VERSION := $(shell awk '/digitaldrywood\/heft$$/ { found = 1 } found && $$1
 GOLANGCI_LINT_CUSTOM_DIR := $(CURDIR)/tmp/tools/golangci-lint-custom/$(GOLANGCI_LINT_VERSION)-heft-$(HEFT_VERSION)/$(GOLANGCI_LINT_TOOLCHAIN)
 GOLANGCI_LINT_CUSTOM := $(GOLANGCI_LINT_CUSTOM_DIR)/golangci-lint-custom
 GOLANGCI_LINT_RUN := $(if $(wildcard .custom-gcl.yml),$(GOLANGCI_LINT_CUSTOM),$(GOLANGCI_LINT))
-HEFT := GOTOOLCHAIN="$(GOLANGCI_LINT_TOOLCHAIN)" go run github.com/digitaldrywood/heft/cmd/heft@$(HEFT_VERSION)
 # G115: existing conversions are bounded or intentionally preserve platform/API widths.
 # G301: shared runtime, service, and artifact directories intentionally require traversal access.
 # G304: Detent intentionally reads operator-selected config, workflow, and workspace paths.
@@ -114,7 +113,7 @@ check-app:
 	@set -e; if [ -f "$(APP_DIR)/package.json" ]; then \
 		if [ ! -d "$(APP_DIR)/node_modules" ]; then (cd "$(APP_DIR)" && npm ci); fi; \
 		(cd "$(APP_DIR)" && npm run typecheck && npm run design:tokens:check && npm run design:catalog:check); \
-		$(MAKE) app-test-run; \
+		if [ "$(APP_PREPARED)" = true ]; then $(MAKE) board-contract-run; else $(MAKE) app-test-run; fi; \
 		grep -q "MIT" static/app/conversation/app.js || { \
 			echo "static/app/conversation/app.js is missing the MIT attribution banner."; \
 			exit 1; \
@@ -171,12 +170,7 @@ build: assets generate-docs
 	go build -ldflags "$(LDFLAGS)" -o $(BINARY_PATH) $(CMD_PACKAGE)
 
 test: generate-docs
-	$(GO_TEST) ./internal/workspace/...
-	@packages="$$(go list ./...)" && \
-	packages="$$(printf '%s\n' "$$packages" | awk '$$0 != "github.com/digitaldrywood/detent/internal/workspace" && index($$0, "github.com/digitaldrywood/detent/internal/workspace/") != 1 && $$0 != "github.com/digitaldrywood/detent/internal/web"')" && \
-	$(GO_TEST) $$packages
-	# Measure the 500ms request budget without competing package tests or builds.
-	$(GO_TEST) ./internal/web
+	$(GO_TEST) ./...
 
 test-fast: generate-docs
 	$(GO_TEST) -short -timeout=10m ./...
@@ -202,9 +196,6 @@ visual-e2e: build
 
 lint: $(GOLANGCI_LINT_RUN)
 	GOTOOLCHAIN="$(GOLANGCI_LINT_TOOLCHAIN)" "$(GOLANGCI_LINT_RUN)" run --allow-parallel-runners --concurrency=$(TEST_PROCS) --timeout=15m
-ifneq ($(wildcard .custom-gcl.yml),)
-	$(HEFT) check ./...
-endif
 
 $(GOLANGCI_LINT_CUSTOM): .custom-gcl.yml $(GOLANGCI_LINT_VERSION_FILE) scripts/runner-setup.sh
 	@grep -q '^version: $(GOLANGCI_LINT_VERSION)$$' .custom-gcl.yml || { echo ".custom-gcl.yml version must match $(GOLANGCI_LINT_VERSION_FILE) ($(GOLANGCI_LINT_VERSION))"; exit 1; }

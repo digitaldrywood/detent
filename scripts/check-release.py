@@ -12,13 +12,13 @@ import time
 
 
 STEPS = (
-    "app", "generated", "migrations", "build",
+    "assets", "app", "generated", "migrations", "build",
     "windows-build-amd64", "windows-vet", "windows-build-arm64", "vet", "lint",
     "race", "subprocess-lifecycle", "full",
     "security", "browser",
 )
 PRIORITY = (
-    "app", "generated", "full", "race", "browser", "lint",
+    "assets", "generated", "full", "race", "browser", "lint", "app",
     "migrations", "build", "windows-build-amd64",
     "windows-vet", "windows-build-arm64", "vet", "subprocess-lifecycle", "security",
 )
@@ -29,19 +29,19 @@ SMOKE_SPECS = (
 
 
 def dependencies(step):
-    if step in ("app", "generated", "migrations"):
+    if step in ("assets", "generated", "migrations"):
         return set()
-    if step == "browser":
-        return {"app", "generated"}
+    if step == "app":
+        return {"assets"}
     if step == "race":
-        return {"app", "generated", "browser-assets", "full"}
-    return {"app", "generated", "browser-assets"}
+        return {"assets", "generated", "full"}
+    return {"assets", "generated"}
 
 
 def process_budget(step, total):
     if step == "full":
         return max(1, total // 2)
-    if step in ("race", "browser", "app"):
+    if step in ("race", "browser", "app", "lint"):
         return max(1, total // 4)
     return 1
 
@@ -56,38 +56,17 @@ def step_environment(budget, total):
     return env
 
 
-def run_step(step, budget, total, directory, browser_ready):
+def run_step(step, budget, total, directory):
     started = time.monotonic()
     result = 1
     with (directory / f"{step}.log").open("w") as log:
         try:
             command = ["bash", "scripts/check-release.sh", str(budget), step]
             env = step_environment(budget, total)
-            if step == "browser":
-                read_fd, write_fd = os.pipe()
-                try:
-                    env["DETENT_RELEASE_ASSETS_READY_FD"] = str(write_fd)
-                    with subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT,
-                                          pass_fds=(write_fd,)) as process:
-                        os.close(write_fd)
-                        write_fd = None
-                        with os.fdopen(read_fd) as ready:
-                            read_fd = None
-                            ready.readline()
-                        browser_ready.set_result(None)
-                        result = process.wait()
-                finally:
-                    for descriptor in (read_fd, write_fd):
-                        if descriptor is not None:
-                            os.close(descriptor)
-            else:
-                result = subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT,
-                                        check=False).returncode
+            result = subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT,
+                                    check=False).returncode
         except (OSError, ValueError) as error:
             print(f"Could not run {step}: {error}", file=log)
-        finally:
-            if step == "browser" and not browser_ready.done():
-                browser_ready.set_result(None)
     return result, time.monotonic() - started
 
 
@@ -101,8 +80,6 @@ def run_checks(total):
     running = {}
     completed = {}
     satisfied = set()
-    browser_ready = concurrent.futures.Future()
-    browser_started = False
     available = total
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(total, len(steps))) as executor:
         while pending or running:
@@ -111,18 +88,10 @@ def run_checks(total):
                 if budget > available or not dependencies(step).issubset(satisfied):
                     continue
                 print(f"Starting {step}: budget={budget}; log: {directory / (step + '.log')}", flush=True)
-                running[executor.submit(run_step, step, budget, total, directory, browser_ready)] = (step, budget)
-                if step == "browser":
-                    browser_started = True
+                running[executor.submit(run_step, step, budget, total, directory)] = (step, budget)
                 available -= budget
                 pending.remove(step)
-            waiting = set(running)
-            if browser_started and "browser-assets" not in satisfied:
-                waiting.add(browser_ready)
-            done, _ = concurrent.futures.wait(waiting, return_when=concurrent.futures.FIRST_COMPLETED)
-            if browser_ready in done:
-                satisfied.add("browser-assets")
-                done.remove(browser_ready)
+            done, _ = concurrent.futures.wait(set(running), return_when=concurrent.futures.FIRST_COMPLETED)
             for future in done:
                 step, budget = running.pop(future)
                 completed[step] = future.result()
