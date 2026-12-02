@@ -40,11 +40,13 @@ func (r *Runner) decideRound(ctx context.Context, req RunRequest, backend worksp
 	if !ok {
 		return progresscheck.RoundAssessment{}, errors.New("phase receipt authority is unavailable")
 	}
+	roundCtx, roundCancel := context.WithTimeout(ctx, progresscheck.MaxRoundDuration)
+	defer roundCancel()
 	if retry == nil && runworkspace.NormalizeRunMode(req.Mode) == RunModeImplement {
 		workflow, _, _, _ := r.runtimeSnapshot()
-		retry = r.roundRetry(ctx, req, phase, nil, &progresscheck.RoundDeadlines{}, roundRetryDelay(workflow.Config.Agent.MaxRetryBackoffMS))
+		retry = r.roundRetry(roundCtx, req, phase, nil, &progresscheck.RoundDeadlines{}, roundRetryDelay(workflow.Config.Agent.MaxRetryBackoffMS))
 	}
-	return progresscheck.RunRound(ctx, retry, authority.VerifyPhaseAuthority, execution.RecordRoundVerdict, func(ctx context.Context) (progresscheck.RoundAssessment, progresscheck.RoundInput, error) {
+	return progresscheck.RunRound(roundCtx, retry, authority.VerifyPhaseAuthority, execution.RecordRoundVerdict, func(ctx context.Context) (progresscheck.RoundAssessment, progresscheck.RoundInput, error) {
 		return r.assessRound(ctx, execution, req, backend, info, issue, phase, feedback, result, runErr, canReimplement)
 	})
 }

@@ -351,3 +351,25 @@ func TestAssessRoundBlockedAndAttemptHistory(t *testing.T) {
 		})
 	}
 }
+
+func TestRunRoundBoundsPersistentAssessmentFailure(t *testing.T) {
+	t.Parallel()
+	attempts := 0
+	oversized := errors.New("round verdict response exceeded 8192 bytes")
+	_, err := RunRound(
+		t.Context(),
+		func(error) error { return nil },
+		func(context.Context) error { return nil },
+		func(context.Context, RoundInput) error { return nil },
+		func(context.Context) (RoundAssessment, RoundInput, error) {
+			attempts++
+			return RoundAssessment{}, RoundInput{}, oversized
+		},
+	)
+	if !errors.Is(err, oversized) {
+		t.Fatalf("RunRound() err = %v, want %v", err, oversized)
+	}
+	if attempts != MaxRoundAttempts {
+		t.Fatalf("RunRound() attempts = %d, want %d", attempts, MaxRoundAttempts)
+	}
+}
