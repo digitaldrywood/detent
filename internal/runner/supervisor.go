@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/backendcapacity"
-	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
 	"github.com/digitaldrywood/detent/internal/telemetry"
 )
 
@@ -244,11 +243,6 @@ func (s *Supervisor) Run(ctx context.Context, request RunRequest) (completion Co
 	var result RunResult
 	var err error
 	ctx = context.WithValue(ctx, attemptAgentSelectionKey{}, &attemptAgentSelection{})
-	if request.AttemptWorkspace.Key() == "" && runworkspace.NormalizeRunMode(request.Mode) != RunModeMerge {
-		if owner, ok := request.Execution.(runworkspace.AttemptOwner); ok {
-			request.AttemptWorkspace = owner.AttemptWorkspace()
-		}
-	}
 	if request.PrepareRun != nil {
 		prepare := request.PrepareRun
 		request.PrepareRun = nil

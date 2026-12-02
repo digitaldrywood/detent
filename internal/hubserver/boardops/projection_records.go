@@ -392,6 +392,10 @@ func (s *Service) boardProjectionSnapshot(ctx context.Context, organization trac
 	return snapshot, err
 }
 
+func (s *Service) RefreshBoardRecord(ctx context.Context, organization tracker.OrganizationID, candidate viewstore.BoardCandidate, now time.Time) error {
+	return s.refreshBoardRecord(ctx, organization, candidate, now)
+}
+
 func (s *Service) refreshBoardRecord(ctx context.Context, organization tracker.OrganizationID, candidate viewstore.BoardCandidate, now time.Time) (err error) {
 	step := "snapshot"
 	defer func() {

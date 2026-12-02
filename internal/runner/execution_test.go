@@ -32,6 +32,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/runner/internal/gitfixture"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/telemetry"
+	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
@@ -2529,7 +2530,13 @@ func TestValidationEvidenceUsesCurrentAttemptDiff(t *testing.T) {
 			t.Fatalf("fixture Git: %v %s", err, output)
 		}
 	}
-	r := &Runner{logger: slog.New(slog.NewTextHandler(io.Discard, nil)), afterRunTimeout: time.Second, finalizationContext: context.WithTimeoutCause}
+	r := &Runner{
+		logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
+		afterRunTimeout: defaultAfterRunTimeout,
+		finalizationContext: func(ctx context.Context, _ time.Duration, _ error) (context.Context, context.CancelFunc) {
+			return context.WithCancel(testenv.WaitContext(t, ctx))
+		},
+	}
 	source := r.attemptDiffSource(t.Context(), workspace.Info{Path: directory}, workspace.Issue{})
 	diff, available := source(t.Context())
 	if !available {

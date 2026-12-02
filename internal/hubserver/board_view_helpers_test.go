@@ -13,7 +13,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
-	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/viewstore"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -78,71 +77,8 @@ func testBoardProjectionRecord(item corestore.WorkItem, project projectstore.Rec
 	return record
 }
 
-type singleBoardCandidateRepository struct {
-	tenantstore.Repository
-	tenantstore.SnapshotRepository
-	candidate viewstore.BoardCandidate
-	served    bool
-	done      bool
-}
-
-func (r *singleBoardCandidateRepository) ReadTenant(ctx context.Context, organization tracker.OrganizationID, workload corestore.Workload, read func(tenantstore.Reader) error) error {
-	if r.served && !r.done {
-		return r.Repository.ReadTenant(ctx, organization, workload, read)
-	}
-	return r.Repository.ReadTenant(ctx, organization, workload, func(reader tenantstore.Reader) error {
-		return read(singleBoardCandidateReader{Reader: reader, repo: r})
-	})
-}
-
-func (r *singleBoardCandidateRepository) WriteTenant(ctx context.Context, organization tracker.OrganizationID, workload corestore.Workload, write func(tenantstore.Writer) error) error {
-	r.done = true
-	return r.Repository.WriteTenant(ctx, organization, workload, write)
-}
-
-type singleBoardCandidateReader struct {
-	tenantstore.Reader
-	repo *singleBoardCandidateRepository
-}
-
-func (r singleBoardCandidateReader) NextBoardCandidate(_ context.Context, _ tracker.NativeWorkItemID, _ ...tracker.NativeWorkItemID) (viewstore.BoardCandidate, error) {
-	if r.repo.served {
-		return viewstore.BoardCandidate{}, corestore.ErrNotFound
-	}
-	r.repo.served = true
-	candidate := r.repo.candidate
-	candidate.Required = true
-	return candidate, nil
-}
-
 func (s *Service) refreshBoardRecord(ctx context.Context, organization tracker.OrganizationID, candidate viewstore.BoardCandidate, now time.Time) error {
-	originalOrg := s.localOrganization
-	originalClock := s.config.Clock
-	originalCursor := s.boardRefreshCursor
-	originalRepo := s.config.TenantRepository
-	s.localOrganization = string(organization)
-	s.config.Clock = func() time.Time { return now }
-	s.boardRefreshCursor = ""
-	if candidate.WorkItemID != "" {
-		if snap, ok := originalRepo.(tenantstore.SnapshotRepository); ok {
-			s.config.TenantRepository = &singleBoardCandidateRepository{Repository: originalRepo, SnapshotRepository: snap, candidate: candidate}
-		}
-	}
-	defer func() {
-		s.localOrganization = originalOrg
-		s.config.Clock = originalClock
-		s.boardRefreshCursor = originalCursor
-		s.config.TenantRepository = originalRepo
-	}()
-	for range 32 {
-		if err := s.maintainBoardRecords(ctx); err != nil {
-			return err
-		}
-		if s.boardRefreshCursor == "" {
-			return nil
-		}
-	}
-	return nil
+	return s.boardOps().RefreshBoardRecord(ctx, organization, candidate, now)
 }
 
 func testBoardWork(view workBoardView) *tracker.NativeWorkSummary {
