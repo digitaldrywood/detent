@@ -1287,3 +1287,77 @@ func TestRoundJudgeThreadStartFailureRetainsTimeoutAndRetriesInPlace(t *testing.
 		})
 	}
 }
+
+type nonResumableDiffAgent struct{}
+
+func (nonResumableDiffAgent) RunTurn(_ context.Context, _ AgentTurnRequest, _ AgentUpdateHandler) (AgentTurnResult, error) {
+	return AgentTurnResult{ThreadID: "thread-1", TurnID: "turn-1", SessionID: "session-1"}, nil
+}
+
+func TestRunRefreshesDiffStatsOnNativeRecoveryRequired(t *testing.T) {
+	info := workspace.Info{Path: t.TempDir()}
+	backend := &completedExecutionWorkspace{
+		retainedExecutionWorkspace: retainedExecutionWorkspace{
+			fakeWorkspaceBackend: &fakeWorkspaceBackend{
+				info:           info,
+				diffStat:       workspace.DiffStat{Files: 1, Added: 3, HeadSHA: "head-sha"},
+				recoveryStates: []workspace.RecoveryState{{HeadSHA: "head-sha", UntrackedPaths: []string{"agent-output.txt"}}},
+			},
+		},
+		finalizationErr: &workspace.SourceFinalizationIncomplete{Status: workspace.MergePrepareStatusDirty},
+	}
+	cfg := config.Config{Tracker: config.Tracker{Kind: config.TrackerHubNative}}
+	r, err := NewRunner(Dependencies{
+		ProcessSource: emptyProcessSource,
+		Workflow:      config.Workflow{Config: cfg, Prompt: "Complete the work"},
+		Workspace:     backend,
+		AgentBackend:  nonResumableDiffAgent{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := r.Run(t.Context(), RunRequest{
+		ProjectID: "local",
+		Issue:     connector.Issue{ID: "wi_1", Identifier: "PRJ#1", State: "In Progress"},
+		Mode:      RunModeImplement,
+		Execution: &finalizingTestExecution{},
+	})
+	if !errors.Is(err, ErrNativeRecoveryRequired) {
+		t.Fatalf("Run() error = %v, want %v", err, ErrNativeRecoveryRequired)
+	}
+	if result.DiffStats.FilesChanged != 1 || result.DiffStats.AddedLines != 3 || result.DiffStats.Status != "changed" {
+		t.Fatalf("DiffStats = %+v, want 1 file / 3 added / changed", result.DiffStats)
+	}
+	if !result.DiffStats.RecoveryStateExpected || !result.DiffStats.RecoveryStateAvailable || len(result.DiffStats.UntrackedPaths) != 1 || result.DiffStats.UntrackedPaths[0] != "agent-output.txt" {
+		t.Fatalf("DiffStats recovery = %+v, want expected+available with agent-output.txt", result.DiffStats)
+	}
+}
+
+type stubAdvanceDiffBackend struct {
+	workspace.Backend
+	advanced string
+	calls    int
+}
+
+func (b *stubAdvanceDiffBackend) AdvanceDiffBase(context.Context, workspace.Info, workspace.Issue, string, string) string {
+	b.calls++
+	return b.advanced
+}
+
+func TestAdvanceFinalizedDiffBasePreservesUnchangedPublishedSource(t *testing.T) {
+	base := strings.Repeat("a", 40)
+	publishedHead := strings.Repeat("b", 40)
+	newHead := strings.Repeat("c", 40)
+	upstream := strings.Repeat("d", 40)
+	info := workspace.Info{Path: t.TempDir()}
+
+	backend := &stubAdvanceDiffBackend{advanced: upstream}
+	issue := workspace.Issue{Source: &workspace.ChangeSource{Version: tracker.ChangeVersion{ChangeVersionInput: tracker.ChangeVersionInput{BaseSHA: base, HeadSHA: publishedHead}}}}
+
+	if got := advanceFinalizedDiffBase(t.Context(), backend, info, issue, base, publishedHead); got != base || backend.calls != 0 {
+		t.Fatalf("unchanged published head: got=%q calls=%d, want base=%q calls=0", got, backend.calls, base)
+	}
+	if got := advanceFinalizedDiffBase(t.Context(), backend, info, issue, base, newHead); got != upstream || backend.calls != 1 {
+		t.Fatalf("moved rework head: got=%q calls=%d, want upstream=%q calls=1", got, backend.calls, upstream)
+	}
+}

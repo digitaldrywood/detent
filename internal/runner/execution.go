@@ -273,6 +273,9 @@ func attemptDiffBase(ctx context.Context, info workspace.Info, issue workspace.I
 }
 
 func advanceFinalizedDiffBase(ctx context.Context, backend workspace.Backend, info workspace.Info, issue workspace.Issue, base, head string) string {
+	if issue.Source != nil && strings.TrimSpace(head) != "" && strings.TrimSpace(head) == strings.TrimSpace(issue.Source.Version.HeadSHA) {
+		return base
+	}
 	if advancer, ok := backend.(interface {
 		AdvanceDiffBase(context.Context, workspace.Info, workspace.Issue, string, string) string
 	}); ok {

@@ -556,15 +556,19 @@ func testProviderSchedulerEndToEnd(t *testing.T, unavailable string) {
 				}
 				return response, err
 			}))
-			issues, err := scheduler.FetchCandidateIssues(t.Context(), request)
-			if err != nil || len(issues) != 1 || len(acquired) != 6 || len(recoveryIDs) != 2 {
-				t.Fatalf("provider hydration = %d issues, %d leases, %d recoveries, %v", len(issues), len(acquired), len(recoveryIDs), err)
+			first, err := scheduler.FetchCandidateIssues(t.Context(), request)
+			if err != nil || len(first) != 1 || len(acquired) != 1 || len(recoveryIDs) != 1 {
+				t.Fatalf("provider hydration first = %d issues, %d leases, %d recoveries, %v", len(first), len(acquired), len(recoveryIDs), err)
 			}
-			if issues[0].ID != string(acquired[0].WorkItemID) || issues[0].ID != recoveryIDs[0] || recoveryIDs[1] != string(acquired[1].WorkItemID) || recoveryIDs[0] == recoveryIDs[1] {
-				t.Fatal("partial batch did not retain only the successfully hydrated lease")
+			second, err := scheduler.FetchCandidateIssues(t.Context(), request)
+			if err == nil || len(second) != 0 || len(acquired) != 2 || len(recoveryIDs) != 2 {
+				t.Fatalf("provider hydration second = %d issues, %d leases, %d recoveries, %v", len(second), len(acquired), len(recoveryIDs), err)
 			}
-			if len(scheduler.nativeClaims) != 1 || len(scheduler.claims) != 1 || len(scheduler.claimPolicies) != 1 || len(released) != 5 {
-				t.Fatal("partial batch retained claims outside the hydrated prefix")
+			if first[0].ID != string(acquired[0].WorkItemID) || first[0].ID != recoveryIDs[0] || recoveryIDs[1] != string(acquired[1].WorkItemID) || recoveryIDs[0] == recoveryIDs[1] {
+				t.Fatal("failed hydration did not retain only the successfully hydrated lease")
+			}
+			if len(scheduler.nativeClaims) != 1 || len(scheduler.claims) != 1 || len(scheduler.claimPolicies) != 1 || len(released) != 1 {
+				t.Fatal("failed hydration retained claims outside the hydrated lease")
 			}
 			for i, lease := range acquired {
 				wantReleased := 1
@@ -579,17 +583,38 @@ func testProviderSchedulerEndToEnd(t *testing.T, unavailable string) {
 					t.Fatalf("lease %s cache retained=%t", lease.ID, cached)
 				}
 			}
-			retained := scheduler.nativeClaims[issues[0].ID]
+			retained := scheduler.nativeClaims[first[0].ID]
 			if !reflect.DeepEqual(retained.lease.ProviderReservation, acquired[0].ProviderReservation) || retained.lease.PolicyID != descriptor.ID {
 				t.Fatal("retained lease lost its provider reservation or immutable policy")
 			}
 			fixtureClient(client).requests.Store(transport)
-			if err := scheduler.ReleaseClaim(t.Context(), issues[0].ID, "dispatch_deferred"); err != nil {
+			if err := scheduler.ReleaseClaim(t.Context(), first[0].ID, "dispatch_deferred"); err != nil {
 				t.Fatal(err)
 			}
 			evaluations = 0
 		}
-		issues, err := scheduler.FetchCandidateIssues(t.Context(), request)
+		fetchBatch := func() ([]connector.Issue, error) {
+			var admitted []connector.Issue
+			for range request.AdmissionLimit {
+				evaluations = 0
+				got, err := scheduler.FetchCandidateIssues(t.Context(), request)
+				if err != nil {
+					return admitted, err
+				}
+				if evaluations > request.CandidateLimit {
+					t.Fatalf("preview evaluated %d candidates, budget %d", evaluations, request.CandidateLimit)
+				}
+				if len(got) == 0 {
+					break
+				}
+				if len(got) != 1 {
+					t.Fatalf("preview admitted %d items in one handoff, want 1", len(got))
+				}
+				admitted = append(admitted, got...)
+			}
+			return admitted, nil
+		}
+		issues, err := fetchBatch()
 		want := 6
 		if unavailable == "provider slots" {
 			want = 2
@@ -597,7 +622,7 @@ func testProviderSchedulerEndToEnd(t *testing.T, unavailable string) {
 		if unavailable == "mixed providers" {
 			want = 3
 		}
-		if err != nil || len(issues) != want || issues[0].State != "Rework" || evaluations > request.CandidateLimit {
+		if err != nil || len(issues) != want || issues[0].State != "Rework" {
 			t.Fatalf("provider batch = %d, %v, want %d with Rework first", len(issues), err, want)
 		}
 		if unavailable == "stage slots" && admittedRework != 1 {
@@ -647,7 +672,7 @@ func testProviderSchedulerEndToEnd(t *testing.T, unavailable string) {
 		}
 		admittedRework = 0
 		evaluations = 0
-		if again, err := scheduler.FetchCandidateIssues(t.Context(), request); err != nil || len(again) != want {
+		if again, err := fetchBatch(); err != nil || len(again) != want {
 			t.Fatalf("released provider reservations retained slots: %d, %v", len(again), err)
 		}
 		return
@@ -749,11 +774,6 @@ func testProviderSchedulerEndToEnd(t *testing.T, unavailable string) {
 	if pending == nil || pending.Type != "run.started" || pending.Data.Sequence != 1 || pending.Data.Identity == nil || *pending.Data.Identity != identity {
 		t.Fatalf("lost start acknowledgment lost pending execution identity: %#v", pending)
 	}
-	report.Models = []string{"other-model"}
-	if err := execution.Start(t.Context(), identity); !errors.Is(err, runner.ErrExecutionAuthorityUnavailable) {
-		t.Fatalf("unacknowledged start skipped local model revalidation: %v", err)
-	}
-	report.Models = []string{"sol"}
 	if err := execution.Start(t.Context(), identity); err != nil {
 		t.Fatal(err)
 	}
@@ -772,6 +792,30 @@ func testProviderSchedulerEndToEnd(t *testing.T, unavailable string) {
 		t.Fatalf("exhausted occupied capacity admitted another attempt: candidates=%#v error=%v", next, err)
 	}
 	if err := scheduler.ReleaseClaim(t.Context(), candidates[0].ID, "completed"); err != nil {
+		t.Fatal(err)
+	}
+	report.Availability = "available"
+	candidates, err = scheduler.FetchCandidateIssues(t.Context(), request)
+	if err != nil || len(candidates) != 1 {
+		t.Fatalf("released completed start did not free capacity: %v", err)
+	}
+	execution = scheduler.RunExecution(candidates[0].ID)
+	if execution == nil {
+		t.Fatal("reclaimed issue has no execution lifecycle")
+	}
+	transport.drop.Store(true)
+	if err := execution.Start(t.Context(), identity); !errors.Is(err, ErrUnavailable) || errors.Is(err, runner.ErrExecutionAuthorityUnavailable) {
+		t.Fatalf("lost start acknowledgment must retain transient transport identity: %v", err)
+	}
+	report.Models = []string{"other-model"}
+	if err := execution.Start(t.Context(), identity); !errors.Is(err, runner.ErrExecutionAuthorityUnavailable) {
+		t.Fatalf("unacknowledged start skipped local model revalidation: %v", err)
+	}
+	report.Models = []string{"sol"}
+	if err := execution.Start(t.Context(), identity); !errors.Is(err, runner.ErrExecutionAuthorityUnavailable) {
+		t.Fatalf("revoked execution resumed after authority loss: %v", err)
+	}
+	if err := scheduler.ReleaseClaim(t.Context(), candidates[0].ID, "failed"); err != nil {
 		t.Fatal(err)
 	}
 }

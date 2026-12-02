@@ -618,7 +618,7 @@ func (s *Scheduler) fetchNativeCandidate(ctx context.Context, request orchestrat
 		source.NativeClient().ClaimsExhausted()
 		err = nil
 	}
-	if nativeAdmissionCapacityFull(err) {
+	if nativeAdmissionCapacityFull(err) || nativeAdmissionProviderWait(err) {
 		err = nil
 	}
 	hydrated, err := claim.Hydrate(ctx, nativeAdmissionSource{scheduler: s, source: source}, leases, reconnecting, err)

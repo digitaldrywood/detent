@@ -185,6 +185,11 @@ func (s *Scheduler) claimPreviewCandidates(ctx context.Context, request orchestr
 	}
 }
 
+func nativeAdmissionProviderWait(err error) bool {
+	var failure *APIError
+	return errors.As(err, &failure) && failure != nil && (failure.Code == "provider_incompatible" || failure.Code == "provider_candidate_changed")
+}
+
 func (s *Scheduler) claimPreviewCandidate(ctx context.Context, request orchestrator.SchedulingRequest, source *NativeConnector, claim tracker.NativeClaim, candidate connector.Issue) (tracker.NativeLease, error, bool) {
 	if request.CandidateAdmission != nil {
 		release, allowed := request.CandidateAdmission(candidate)

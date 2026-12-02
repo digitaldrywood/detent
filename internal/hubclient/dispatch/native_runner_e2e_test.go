@@ -37,12 +37,18 @@ func TestNativeRunnerE2EGateCreatesBranchDiffStatAndPostgresTokens(t *testing.T)
 
 	ctx := context.Background()
 	sourceRoot := nativeChangeSourceRepo(t)
+	remote := filepath.Join(nativeChangeTempDir(t), "origin.git")
+	nativeChangeGit(t, sourceRoot, "init", "--bare", "-b", "main", remote)
+	nativeChangeGit(t, sourceRoot, "remote", "add", "origin", remote)
+	nativeChangeGit(t, sourceRoot, "push", "-u", "origin", "main")
 	workspacesRoot := filepath.Join(t.TempDir(), "workspaces")
 	hub := newNativeChangeHubConfigured(t, "In Review", []tracker.NativeState{
 		{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress", "Done"}},
-		{Name: "In Progress", Dispatchable: true, Transitions: []string{"Todo", "Done"}},
+		{Name: "In Progress", Dispatchable: true, Transitions: []string{"Todo", "Rework", "Done"}},
+		{Name: "Rework", Dispatchable: true, Transitions: []string{"In Progress", "Done"}},
 		{Name: "Done", Terminal: true, Transitions: []string{"Todo"}},
 	}, true, false, hubserver.Config{InitialAdminToken: []byte(nativeChangeAdminToken)})
+	hub.configureCloneURL(remote)
 	created, err := hub.admin.CreateIssue(t.Context(), tracker.CreateIssue{Mutation: nativeMutationKey(), Title: "Record agent output", Body: "Write the requested output file." + issueContractTestSections, State: "Todo"})
 	if err != nil {
 		t.Fatal(err)
@@ -60,21 +66,25 @@ func TestNativeRunnerE2EGateCreatesBranchDiffStatAndPostgresTokens(t *testing.T)
 		t.Fatalf("workspace.NewBackend() error = %v", err)
 	}
 
+	resolvedPolicy, err := config.ResolveNativePolicy(hub.descriptor)
+	if err != nil {
+		t.Fatalf("config.ResolveNativePolicy() error = %v", err)
+	}
+	workflow, err := resolvedPolicy.Workflow()
+	if err != nil {
+		t.Fatalf("resolvedPolicy.Workflow() error = %v", err)
+	}
+	workflow.Config.Policy = hub.descriptor
+	workflow.Config.Tracker = config.Tracker{Kind: config.TrackerHubNative}
+	workflow.Config.Agents = config.Agents{Routes: []config.AgentRoute{{Name: "default", Backend: config.DefaultAgentBackendID, Model: "gpt-5-codex", Default: true}}}
+	workflow.Config.Codex = config.Codex{ApprovalPolicy: config.StringValue("never")}
+	workflow.Prompt = "Work on {{ issue.identifier }}"
+
 	runnerBackend, err := runpkg.NewRunner(runpkg.Dependencies{
 		ProjectID:     "local",
 		ProcessSource: emptyProcessSource,
-		Workflow: config.Workflow{
-			Config: config.Config{
-				Policy:  hub.descriptor,
-				Tracker: config.Tracker{Kind: config.TrackerHubNative},
-				Agents:  config.Agents{Routes: []config.AgentRoute{{Name: "default", Backend: config.DefaultAgentBackendID, Model: "gpt-5-codex", Default: true}}},
-				Codex: config.Codex{
-					ApprovalPolicy: config.StringValue("never"),
-				},
-			},
-			Prompt: "Work on {{ issue.identifier }}",
-		},
-		Workspace: workspaceBackend,
+		Workflow:      workflow,
+		Workspace:     workspaceBackend,
 		AgentBackend: &nativeE2EAgentBackend{
 			inputTokens:       321,
 			cachedInputTokens: 300,

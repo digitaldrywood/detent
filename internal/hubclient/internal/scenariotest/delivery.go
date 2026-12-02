@@ -144,14 +144,11 @@ func RunReleaseDeliveryReconciliation(t *testing.T, factories Constructors) {
 			deliveryHead := f.git(t.Context(), "rev-parse", "HEAD")
 			f.git(t.Context(), "checkout", "-b", "release/v1.2", frozen)
 			if test.delivered {
-				args := []string{"cherry-pick", "-x", source}
 				if test.noTrailer {
-					args = []string{"cherry-pick", source}
-				}
-				f.git(t.Context(), args...)
-				if test.noTrailer {
+					f.git(t.Context(), "cherry-pick", source)
 					f.git(t.Context(), "commit", "--amend", "-m", "delivery without trailer")
 				} else {
+					f.git(t.Context(), "cherry-pick", "-x", source)
 					f.git(t.Context(), "commit", "--amend", "-m", "alternate delivery\n\n(cherry picked from commit "+source+")")
 				}
 			}
@@ -161,15 +158,18 @@ func RunReleaseDeliveryReconciliation(t *testing.T, factories Constructors) {
 			if test.unmerged {
 				f.git(t.Context(), "branch", "-f", "develop", frozen)
 			}
+			remote := filepath.Join(t.TempDir(), "origin.git")
 			f.input = tracker.ReleasePickInput{SourceIssueID: "wi_source", SourceChangeID: "change_source", SourceMergeSHA: source, Repository: "https://github.com/example-org/example-project", PRNumber: 7, HeadRef: "pick/repair", HeadSHA: deliveryHead, BaseRef: "release/v1.2", BaseSHA: frozen, FrozenSHA: frozen}
-			f.git(t.Context(), "config", "url."+f.directory+".insteadOf", f.input.Repository+".git")
+			for _, args := range [][]string{{"init", "--bare", "-b", "develop", remote}, {"remote", "add", "origin", remote}, {"push", "origin", "--all"}, {"config", "url." + remote + ".insteadOf", f.input.Repository + ".git"}} {
+				f.git(t.Context(), args...)
+			}
 			h := newPlannerHub(t, "Blocked", []tracker.NativeState{
 				{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress", "Done"}},
 				{Name: "In Progress", Dispatchable: true, Transitions: []string{"Rework", "Done"}},
 				{Name: "Rework", Dispatchable: true, Transitions: []string{"In Progress", "Blocked", "Done"}},
 				{Name: "Blocked", Transitions: []string{"Rework"}}, {Name: "Done", Terminal: true},
 			}, factories)
-			h.configureCloneURL(f.directory)
+			h.configureCloneURL(remote)
 			issue := h.createInProgress(t, "release repair")
 			if err := h.connector.UpdateIssueState(t.Context(), issue.ID, "Rework"); err != nil {
 				t.Fatal(err)

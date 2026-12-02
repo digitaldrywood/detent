@@ -347,6 +347,7 @@ func TestAdvanceDiffBaseAfterUpstreamMergeOrRebase(t *testing.T) {
 	}{
 		{name: "merge origin/develop touching .detent advances base and captures", mode: "merge", wantAdvance: true},
 		{name: "rebase onto origin/develop touching .detent advances base and captures", mode: "rebase", wantAdvance: true},
+		{name: "fast-forward to origin/develop with no own commits advances base to head", mode: "fast_forward", wantAdvance: true},
 		{name: "unverified local remote ref does not advance base and rejects .detent", mode: "unverified_local_ref", wantAdvance: false, wantCaptureErr: true, wantErrContains: `excluded source path ".detent/skills/local.md"`},
 	}
 	for _, tt := range tests {
@@ -386,6 +387,9 @@ func TestAdvanceDiffBaseAfterUpstreamMergeOrRebase(t *testing.T) {
 			case "rebase":
 				gitfixture.Git(t, dir, "fetch", "origin", "develop")
 				gitfixture.Git(t, dir, "rebase", "origin/develop")
+			case "fast_forward":
+				gitfixture.Git(t, dir, "fetch", "origin", "develop")
+				gitfixture.Git(t, dir, "reset", "--hard", "origin/develop")
 			case "unverified_local_ref":
 				writeFileDiffFile(t, dir, ".detent/skills/local.md", "local edit\n")
 				gitfixture.Git(t, dir, "add", ".detent/skills/local.md")
@@ -413,6 +417,12 @@ func TestAdvanceDiffBaseAfterUpstreamMergeOrRebase(t *testing.T) {
 			}
 			if diffs.BaseSHA != wantBase {
 				t.Fatalf("CommitFileDiffs().BaseSHA = %q, want %q", diffs.BaseSHA, wantBase)
+			}
+			if tt.mode == "fast_forward" {
+				if len(diffs.Files) != 0 || diffs.HeadSHA != commitB {
+					t.Fatalf("fast-forward CommitFileDiffs() = %+v, want empty diff at %s", diffs, commitB)
+				}
+				return
 			}
 
 			capture, err := changesource.Capture(t.Context(), dir, diffs.BaseSHA, diffs.HeadSHA)

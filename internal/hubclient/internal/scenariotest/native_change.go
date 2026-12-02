@@ -304,7 +304,7 @@ func Run(t *testing.T, scenarios []Scenario, factories Constructors, checks Chec
 			fixtures := map[string]string{}
 			credential := "ghp_" + strings.Repeat("Z", 36)
 			if test.SourceFixture != "" {
-				for _, name := range []string{"health_email_test.go", "slack_delivery_test.go"} {
+				for _, name := range []string{"issue_email_test.go", "slack_delivery_test.go"} {
 					data, err := os.ReadFile(filepath.Join("..", "..", "hubserver", name))
 					if err != nil {
 						t.Fatal(err)
@@ -2437,7 +2437,7 @@ func Run(t *testing.T, scenarios []Scenario, factories Constructors, checks Chec
 							paths = append(paths, file.Path)
 						}
 						slices.Sort(paths)
-						if !slices.Equal(paths, []string{"CHANGE.md", "internal/hubserver/health_email_test.go", "internal/hubserver/slack_delivery_test.go"}) || stored.Producer.LeaseID != owner.LeaseID || stored.Producer.FencingToken != owner.FencingToken {
+						if !slices.Equal(paths, []string{"CHANGE.md", "internal/hubserver/issue_email_test.go", "internal/hubserver/slack_delivery_test.go"}) || stored.Producer.LeaseID != owner.LeaseID || stored.Producer.FencingToken != owner.FencingToken {
 							t.Fatal("synthetic source lost approved paths or runner fencing")
 						}
 					}
