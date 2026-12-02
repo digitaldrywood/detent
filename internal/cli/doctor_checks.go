@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"strings"
 
@@ -192,25 +193,33 @@ func checkDoctorAIHarnessAudit(ctx context.Context, id string, cfg workflowconfi
 }
 
 func defaultDoctorAIHarnessAudit(_ doctorDeps) func(context.Context, string, string) (string, error) {
-	return func(ctx context.Context, dir, prompt string) (string, error) {
-		candidates := []struct {
-			bin  string
-			args []string
-		}{
-			{bin: "agy", args: []string{"--print=" + prompt, "--disable-slash-commands"}},
-			{bin: "claude", args: []string{"-p", prompt}},
-			{bin: "codex", args: []string{"exec", prompt}},
+	return func(ctx context.Context, _ string, prompt string) (result string, retErr error) {
+		isolatedDir, err := os.MkdirTemp("", "detent-doctor-ai-*")
+		if err != nil {
+			return "", fmt.Errorf("create isolated doctor audit dir: %w", err)
 		}
-		for _, candidate := range candidates {
-			resolved, err := exec.LookPath(candidate.bin)
-			if err != nil || strings.TrimSpace(resolved) == "" {
+		defer func() {
+			retErr = errors.Join(retErr, os.RemoveAll(isolatedDir))
+		}()
+
+		readOnlyPrompt := "READ-ONLY AUDIT MODE: Do not create, edit, or delete any files and do not run commands. Return only the requested JSON.\n\n" + prompt
+		for _, bin := range []string{"agy", "claude", "codex"} {
+			if _, err := exec.LookPath(bin); err != nil {
 				continue
 			}
-			cmd := exec.CommandContext(ctx, resolved, candidate.args...)
-			cmd.Dir = dir
+			var cmd *exec.Cmd
+			switch bin {
+			case "agy":
+				cmd = exec.CommandContext(ctx, "agy", "--disable-slash-commands", "--sandbox", "--print-timeout", "120s", "--print", readOnlyPrompt) // #nosec G204 -- doctor runs an allowlisted AI CLI in an isolated temp directory.
+			case "claude":
+				cmd = exec.CommandContext(ctx, "claude", "-p", readOnlyPrompt) // #nosec G204 -- doctor runs an allowlisted AI CLI in an isolated temp directory.
+			case "codex":
+				cmd = exec.CommandContext(ctx, "codex", "exec", readOnlyPrompt) // #nosec G204 -- doctor runs an allowlisted AI CLI in an isolated temp directory.
+			}
+			cmd.Dir = isolatedDir
 			out, runErr := cmd.CombinedOutput()
 			if runErr != nil {
-				return "", fmt.Errorf("%s audit failed: %w (%s)", candidate.bin, runErr, strings.TrimSpace(string(out)))
+				return "", fmt.Errorf("%s audit failed: %w (%s)", bin, runErr, strings.TrimSpace(string(out)))
 			}
 			return string(out), nil
 		}

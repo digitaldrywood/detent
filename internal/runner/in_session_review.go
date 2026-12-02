@@ -110,7 +110,11 @@ func (r *Runner) handleRequestReview(ctx context.Context, req *RunRequest, call 
 	if err != nil {
 		return AgentToolResult{Content: fmt.Sprintf("prepare standalone review snapshot: %v", err), Success: false}, nil
 	}
-	defer cleanup()
+	defer func() {
+		if cleanupErr := cleanup(); cleanupErr != nil && r.logger != nil {
+			r.logger.Warn("cleanup review snapshot failed", "dir", snapshotDir, "error", cleanupErr)
+		}
+	}()
 
 	prompt := buildInSessionReviewPrompt(req.Issue.Identifier, req.Issue.Title, req.Issue.Description, args.Summary, args.Focus, statusText, diffText, diffTruncated)
 	reviewTimeout := durationFromMillis(workflow.Config.Gate.Validator.TurnTimeoutMS)
@@ -165,7 +169,7 @@ func captureWorkspaceReviewDiff(ctx context.Context, workspacePath string) (diff
 	return boundedDiff, boundedStatus, diffTruncated, nil
 }
 
-func createStandaloneReviewSnapshot(ctx context.Context, workspacePath string) (string, func(), error) {
+func createStandaloneReviewSnapshot(ctx context.Context, workspacePath string) (string, func() error, error) {
 	filesOut, err := gitexec.Run(ctx, workspacePath, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
 	if err != nil {
 		return "", nil, fmt.Errorf("list workspace files: %w", err)
@@ -174,8 +178,8 @@ func createStandaloneReviewSnapshot(ctx context.Context, workspacePath string) (
 	if err != nil {
 		return "", nil, fmt.Errorf("create temp review snapshot dir: %w", err)
 	}
-	cleanup := func() {
-		_ = os.RemoveAll(snapshotDir)
+	cleanup := func() error {
+		return os.RemoveAll(snapshotDir)
 	}
 	for raw := range bytes.SplitSeq([]byte(filesOut), []byte{0}) {
 		rel := string(raw)
@@ -192,23 +196,19 @@ func createStandaloneReviewSnapshot(ctx context.Context, workspacePath string) (
 			if os.IsNotExist(statErr) {
 				continue
 			}
-			cleanup()
-			return "", nil, fmt.Errorf("stat %s: %w", cleanRel, statErr)
+			return "", nil, fmt.Errorf("stat %s: %w", cleanRel, joinClose(statErr, cleanup()))
 		}
 		dst := filepath.Join(snapshotDir, cleanRel)
 		if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
-			cleanup()
-			return "", nil, fmt.Errorf("mkdir for %s: %w", cleanRel, err)
+			return "", nil, fmt.Errorf("mkdir for %s: %w", cleanRel, joinClose(err, cleanup()))
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
 			target, linkErr := os.Readlink(src)
 			if linkErr != nil {
-				cleanup()
-				return "", nil, fmt.Errorf("readlink %s: %w", cleanRel, linkErr)
+				return "", nil, fmt.Errorf("readlink %s: %w", cleanRel, joinClose(linkErr, cleanup()))
 			}
 			if err := os.Symlink(target, dst); err != nil {
-				cleanup()
-				return "", nil, fmt.Errorf("symlink %s: %w", cleanRel, err)
+				return "", nil, fmt.Errorf("symlink %s: %w", cleanRel, joinClose(err, cleanup()))
 			}
 			continue
 		}
@@ -216,8 +216,7 @@ func createStandaloneReviewSnapshot(ctx context.Context, workspacePath string) (
 			continue
 		}
 		if err := copyReviewFile(src, dst, info.Mode().Perm()); err != nil {
-			cleanup()
-			return "", nil, fmt.Errorf("copy %s: %w", cleanRel, err)
+			return "", nil, fmt.Errorf("copy %s: %w", cleanRel, joinClose(err, cleanup()))
 		}
 	}
 	return snapshotDir, cleanup, nil
