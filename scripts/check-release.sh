@@ -2,6 +2,9 @@ set -euo pipefail
 GOTOOLCHAIN=$(awk '$1 == "toolchain" {print $2}' go.mod)
 export GOTOOLCHAIN=${GOTOOLCHAIN:-auto}
 
+script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+source "$script_dir/lib/disposable-postgres.sh"
+
 procs=${1:?process budget required}
 if ! [[ "$procs" =~ ^[1-9][0-9]*$ ]]; then
     printf 'Process budget must be a positive integer.\n' >&2
@@ -19,11 +22,21 @@ if [ "$#" -gt 1 ]; then
         windows-build-arm64) env GOOS=windows GOARCH=arm64 go build -p "$procs" ./... ;;
         vet) make vet TEST_PROCS="$procs" ;;
         lint) make lint TEST_PROCS="$procs" ;;
-        race) make -o generate-docs test-race TEST_PROCS="$procs" ;;
+        race)
+            trap cleanup_disposable_postgres EXIT
+            start_disposable_postgres release 1024
+            make -o generate-docs test-race TEST_PROCS="$procs"
+            ;;
         subprocess-lifecycle) env -u DETENT_API_TOKEN go test -race ./internal/claudecode ./internal/codex -run '^(TestRunTurnCancellationKillsChildProcessGroup|TestRunTurnDetectsExitedParentWithInheritedStdout|TestLocalTransportCloseKillsChildProcessGroup|TestLocalTransportReapsChildAfterParentExits)$' -count=20 -timeout=5m ;;
-        full) make -o generate-docs test TEST_PROCS="$procs" TEST_TIMEOUT=60m ;;
+        full)
+            trap cleanup_disposable_postgres EXIT
+            start_disposable_postgres release 1024
+            make -o generate-docs test TEST_PROCS="$procs" TEST_TIMEOUT=60m
+            ;;
         security) make security ;;
         browser)
+            trap cleanup_disposable_postgres EXIT
+            start_disposable_postgres release 1024
             specs=()
             if selection=$(python3 scripts/check-release.py browser-specs) && [ -n "$selection" ]; then
                 while IFS= read -r spec; do specs+=("$spec"); done <<< "$selection"
@@ -38,5 +51,11 @@ if [ "$#" -gt 1 ]; then
 fi
 
 started=$SECONDS
-trap 'result=$?; printf "check-release finished: exit=%s wall=%ss\n" "$result" "$((SECONDS - started))"' EXIT
+finish_release() {
+    local result=$1
+    cleanup_disposable_postgres
+    printf 'check-release finished: exit=%s wall=%ss\n' "$result" "$((SECONDS - started))"
+}
+trap 'finish_release "$?"' EXIT
+start_disposable_postgres release 1024
 python3 scripts/check-release.py "$procs"

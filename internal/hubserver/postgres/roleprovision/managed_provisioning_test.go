@@ -76,6 +76,7 @@ func TestRolesProvisionAsManagedAdministrator(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping Postgres role provisioning test in -short mode")
 	}
+	t.Setenv(pgtest.Environment, "binary")
 	fixture := pgtest.NewTemplate(previousReleaseDatabase)
 	t.Cleanup(func() {
 		deadline, _ := t.Deadline()
