@@ -20,6 +20,7 @@ import (
 const operatorStopIntegrationWaitTimeout = 10 * time.Second
 
 func TestStopRunTargetsOneRunAndBlocksRedispatch(t *testing.T) {
+	t.Parallel()
 	issue := testIssue("issue-stop", "digitaldrywood/detent#1311", "In Progress")
 	other := testIssue("issue-other", "digitaldrywood/detent#1312", "In Progress")
 	tracker := newFakeConnector(issue, other)

@@ -1786,6 +1786,7 @@ func TestNativePublicationRetryRetainsRecordedWorkProduct(t *testing.T) {
 }
 
 func TestNativeCompletionNoWorkProductRejection(t *testing.T) {
+	t.Parallel()
 	issue := completionTransitionIssue("Rework", "")
 	journey := newNativeLandingJourney(t, issue, "", 200, false, false)
 	head := journey.target.HeadSHA

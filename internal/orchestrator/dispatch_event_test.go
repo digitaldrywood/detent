@@ -10,6 +10,7 @@ import (
 )
 
 func TestCompletionRefillsProjectSlotWithoutRefresh(t *testing.T) {
+	t.Parallel()
 	for _, tt := range []struct {
 		name       string
 		staleKind  string
@@ -71,6 +72,7 @@ func TestCompletionRefillsProjectSlotWithoutRefresh(t *testing.T) {
 }
 
 func TestCapacityIncreaseRefillsWithoutRefresh(t *testing.T) {
+	t.Parallel()
 	first := testIssue("first", "digitaldrywood/detent#10", "Todo")
 	second := testIssue("second", "digitaldrywood/detent#11", "Todo")
 	tracker := newFakeConnector(first, second)

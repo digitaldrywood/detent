@@ -55,8 +55,10 @@ func (c *terminalRefreshConnector) FetchIssueStatesByIDs(ctx context.Context, id
 }
 
 func TestRunDispatchesQueuedRequestsWithoutPolling(t *testing.T) {
+	t.Parallel()
 	for _, scenario := range []string{"priority", "candidate became terminal", "slow terminal refresh", "owner shutdown"} {
 		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
 			registry, err := scheduler.NewPoolRegistry([]scheduler.PoolConfig{{Name: scheduler.DefaultPoolName, Scheduler: scheduler.Config{Kind: "strict", Capacity: 1}}}, nil)
 			if err != nil {
 				t.Fatal(err)
@@ -164,8 +166,10 @@ func TestRunDispatchesQueuedRequestsWithoutPolling(t *testing.T) {
 }
 
 func TestRunDispatchesQueuedRequestsAcrossHostsWithoutPolling(t *testing.T) {
+	t.Parallel()
 	for _, hostCapacity := range []int{1, 0} {
 		t.Run(map[int]string{1: "per-host ceiling", 0: "uncapped hosts"}[hostCapacity], func(t *testing.T) {
+			t.Parallel()
 			registry, err := scheduler.NewPoolRegistry([]scheduler.PoolConfig{{Name: scheduler.DefaultPoolName, Scheduler: scheduler.Config{Kind: "strict", Capacity: 2}}}, nil)
 			if err != nil {
 				t.Fatal(err)

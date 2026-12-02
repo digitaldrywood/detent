@@ -31,3 +31,21 @@ func TestSSHHostPreferenceAndCaps(t *testing.T) {
 		})
 	}
 }
+
+func TestSelectWorkerHostKeepsPreferredHostWhenAvailable(t *testing.T) {
+	t.Parallel()
+
+	cfg := HostConfig{
+		WorkerHosts:                []string{"worker-a", "worker-b"},
+		MaxConcurrentAgentsPerHost: 2,
+	}
+	running := map[string]int{"worker-a": 1}
+
+	host, ok := NewHostSelector(cfg, nil).Select(func(host string) int { return running[host] }, "worker-a")
+	if !ok {
+		t.Fatal("Select() ok = false, want true")
+	}
+	if host != "worker-a" {
+		t.Fatalf("Select() host = %q, want worker-a", host)
+	}
+}

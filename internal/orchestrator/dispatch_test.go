@@ -3906,30 +3906,6 @@ func TestDispatchIssueClearsReapedWorkspaceMarker(t *testing.T) {
 	}
 }
 
-func TestSelectWorkerHostKeepsPreferredHostWhenAvailable(t *testing.T) {
-	t.Parallel()
-
-	cfg := normalizeConfig(Config{
-		MaxConcurrentAgents:        3,
-		ActiveStates:               []string{"Todo"},
-		TerminalStates:             []string{"Done"},
-		WorkerHosts:                []string{"worker-a", "worker-b"},
-		MaxConcurrentAgentsPerHost: 2,
-	})
-	orch := Orchestrator{cfg: cfg}
-	state := newState(cfg)
-	running := dispatchTestIssue("issue-running", "Todo")
-	state.Running[running.ID] = Running{Issue: running, WorkerHost: "worker-a"}
-
-	host, ok := orch.selectWorkerHost(&state, "worker-a")
-	if !ok {
-		t.Fatal("selectWorkerHost() ok = false, want true")
-	}
-	if host != "worker-a" {
-		t.Fatalf("selectWorkerHost() host = %q, want worker-a", host)
-	}
-}
-
 func dispatchTestIssue(id, state string) connector.Issue {
 	issue := connector.NewIssue()
 	issue.ID = id
