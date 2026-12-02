@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
 	"io"
 	"log/slog"
 	"net/http"
@@ -17,6 +16,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -27,6 +27,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/forgeavailability"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/gobudget"
+	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
 	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
@@ -95,6 +96,8 @@ func (s *landingStub) RecordLanding(_ context.Context, landing NativeLanding) er
 	return s.recordErr
 }
 
+var nextLandingTestToken atomic.Int64
+
 func TestRunnerResolvesLandingBeforeWorkspace(t *testing.T) {
 	originalClient := http.DefaultClient
 	reset := time.Now().Add(time.Hour).Truncate(time.Second)
@@ -154,7 +157,7 @@ func TestRunnerResolvesLandingBeforeWorkspace(t *testing.T) {
 			}
 			cfg := config.Config{}
 			cfg.Gate.Run = "true"
-			cfg.Worker.GitHubToken = test.name
+			cfg.Worker.GitHubToken = fmt.Sprintf("%s-%d", test.name, nextLandingTestToken.Add(1))
 			cfg.Tracker.Kind = config.TrackerGitHub
 			cfg.Tracker.Endpoint = "https://native-prepare.test/graphql"
 			r, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource, Workflow: config.Workflow{Config: cfg}, Workspace: &landingBackend{Backend: backend, preparationRequest: test.quota}, AgentBackend: &fakeCodexClient{}})
@@ -479,7 +482,7 @@ func TestLandNativeChange(t *testing.T) {
 			r := &Runner{workflow: config.Workflow{Config: config.Config{Gate: gate.Config{RequiredStatusChecks: []string{"Full CI"}, CITriggerLabel: "run-full-ci"}}}}
 			stub, backend := test.stub, test.backend
 			reset := time.Now().Add(time.Hour).Truncate(time.Second)
-			policy := workerGitHubPolicy{Token: test.name, HTTPClient: workerGitHubHTTPClientFunc(func(*http.Request) (*http.Response, error) {
+			policy := workerGitHubPolicy{Token: fmt.Sprintf("%s-%d", test.name, nextLandingTestToken.Add(1)), HTTPClient: workerGitHubHTTPClientFunc(func(*http.Request) (*http.Response, error) {
 				headers := make(http.Header)
 				headers.Set("X-RateLimit-Remaining", "0")
 				headers.Set("X-RateLimit-Reset", strconv.FormatInt(reset.Unix(), 10))

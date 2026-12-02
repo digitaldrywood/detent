@@ -2329,7 +2329,7 @@ describe("issue layout aside, diff surface yield, and GitHub triage holding lane
       change_id: `chg_${index}`,
       title: `Change ${index}`,
     }));
-    const issueItem: NativeIssue = { ...itemFixture, work_item_id: "wi_layout_1", project_id: "proj_alpha" };
+    const issueItem: NativeIssue = { ...(itemFixture as unknown as NativeIssue), work_item_id: "wi_layout_1", project_id: "proj_alpha" };
     await pagedWork("/work/i/wi_layout_1", (inner) => async (input, init) => {
       const url = new URL(String(input), "http://fixture.test");
       if (url.pathname.endsWith("/work-items/wi_layout_1")) return Response.json(issueItem);
@@ -2352,7 +2352,7 @@ describe("issue layout aside, diff surface yield, and GitHub triage holding lane
     clearBoardCache();
     workspacePanelState.open = true;
     workspacePanelState.active = "diff";
-    const issueItem: NativeIssue = { ...itemFixture, work_item_id: "wi_layout_2", project_id: "proj_alpha" };
+    const issueItem: NativeIssue = { ...(itemFixture as unknown as NativeIssue), work_item_id: "wi_layout_2", project_id: "proj_alpha" };
     await pagedWork("/work/i/wi_layout_2", (inner) => async (input, init) => {
       const url = new URL(String(input), "http://fixture.test");
       if (url.pathname.endsWith("/work-items/wi_layout_2")) return Response.json(issueItem);
@@ -2372,7 +2372,7 @@ describe("issue layout aside, diff surface yield, and GitHub triage holding lane
   it("renders Triage holding lane first (non-terminal) and GitHub source link on issue detail", async () => {
     clearBoardCache();
     const triageIssue: NativeIssue = {
-      ...itemFixture,
+      ...(itemFixture as unknown as NativeIssue),
       work_item_id: "wi_triage_1",
       project_id: "proj_alpha",
       title: "Public GitHub report awaiting triage",

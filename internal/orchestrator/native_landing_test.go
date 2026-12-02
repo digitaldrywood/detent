@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -712,6 +713,8 @@ func TestNativeCandidateStatesExcludeTheLandingLane(t *testing.T) {
 	}
 }
 
+var nextNativeLandingQuotaToken atomic.Int64
+
 func TestNativeLandingQuotaWait(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
@@ -736,7 +739,7 @@ func TestNativeLandingQuotaWait(t *testing.T) {
 			reset := now.Add(time.Hour).Truncate(time.Second)
 			client, err := github.NewClient(github.ClientConfig{
 				Endpoint:    "https://" + strings.ReplaceAll(test.name, " ", "-") + ".test/graphql",
-				TokenSource: github.StaticTokenSource("native-landing"),
+				TokenSource: github.StaticTokenSource(fmt.Sprintf("native-landing-%d", nextNativeLandingQuotaToken.Add(1))),
 				HTTPClient: restRecoveryHTTPClient(func(*http.Request) (*http.Response, error) {
 					headers := make(http.Header)
 					if test.reset {

@@ -4,7 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { createMemoryHistory, RouterProvider } from "@tanstack/react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { startMockHub, type MockHub } from "../../dev/mock-hub.ts";
+import { startMockHub, type AccountMode, type MockHub } from "../../dev/mock-hub.ts";
 import { ClientContext } from "../../src/app/client.ts";
 import { makeRouter } from "../../src/app/router.tsx";
 import { navigationTarget } from "../../src/app/routes.account.tsx";
@@ -37,7 +37,7 @@ const sameRealmFetch: typeof globalThis.fetch = (input, init) => {
   return globalThis.fetch(input as string, rest);
 };
 
-async function mount(account: "write" | "read" = "write"): Promise<{ base: string; approvedId: string }> {
+async function mount(account: AccountMode = "write"): Promise<{ base: string; approvedId: string }> {
   hub = await startMockHub({ deltaDelayMs: 0, heartbeatMs: 5_000, coordinator: "hub", organization: "seeded", account });
   const bootstrap = await loadBootstrap(hub.url);
   client = makeClient({ origin: hub.url, bootstrap, transport: fetchEventStreamTransport(sameRealmFetch), heartbeatTimeoutMs: 20_000 });
@@ -162,7 +162,7 @@ describe("repository policy after setup", () => {
     expect(requests.mock.calls.some(([url, init]) => init?.method === "PUT" && String(url).endsWith("/onboarding/policy"))).toBe(false);
   });
 
-  it.each(["write", "read"] as const)("keeps workflow revision history and approval controls out of the Workflow tab (%s)", async (account) => {
+  it.each(["write", "read_only"] as const)("keeps workflow revision history and approval controls out of the Workflow tab (%s)", async (account) => {
     await mount(account);
     await renderSettings("workflow");
     await screen.findByRole("heading", { name: "Lanes" }, httpWait);
