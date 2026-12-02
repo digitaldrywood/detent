@@ -131,5 +131,3 @@ type pullRequestRefreshBackend func(context.Context, ReconcileRequest) (Reconcil
 func (f pullRequestRefreshBackend) Reconcile(ctx context.Context, request ReconcileRequest) (ReconcileSnapshot, error) {
 	return f(ctx, request)
 }
-
-const pullRequestTestURL = "https://github.com/example/repo/pull/1"

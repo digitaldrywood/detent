@@ -214,13 +214,6 @@ type browserHostedProvider struct {
 	sequence     int
 }
 
-func (p *browserHostedProvider) now() time.Time {
-	if p.clock != nil {
-		return p.clock()
-	}
-	return time.Now()
-}
-
 func (p *browserHostedProvider) AuthorizationURL(state, _ string, _ string) string {
 	return p.base + "/__preview/authorize?state=" + url.QueryEscape(state)
 }

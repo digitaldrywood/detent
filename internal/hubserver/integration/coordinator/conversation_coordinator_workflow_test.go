@@ -381,15 +381,15 @@ func TestCoordinatorWorkflowTools(t *testing.T) {
 				f.approvePolicy(t, owner, f.Project, policy.Change{Policy: current})
 			}
 			view := runnerauth.ProjectConfiguration{
-				ProjectID:       string(f.Project),
-				Authority:       "hub_configuration",
-				Registered:      true,
+				ProjectID:         string(f.Project),
+				Authority:         "hub_configuration",
+				Registered:        true,
 				RuntimeRegistered: true,
-				Source:          "configured_committed_workflow",
-				ConfigRevision:  strings.Repeat("c", 64),
-				SelectedPolicy:  &selected,
-				EffectivePolicy: &current,
-				ObservedAt:      f.Now(),
+				Source:            "configured_committed_workflow",
+				ConfigRevision:    strings.Repeat("c", 64),
+				SelectedPolicy:    &selected,
+				EffectivePolicy:   &current,
+				ObservedAt:        f.Now(),
 			}
 			if test.name == "uncommitted policy denied" {
 				view.Source = "configured_local_workflow_read_only"

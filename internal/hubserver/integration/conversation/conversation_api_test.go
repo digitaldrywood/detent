@@ -186,11 +186,11 @@ func (f apiConversationFixture) setExecution(t *testing.T, id string, execution 
 
 type noopConversationWake struct{}
 
-func (noopConversationWake) Available() bool                { return false }
-func (noopConversationWake) Wake(string)                    {}
-func (noopConversationWake) Cancel(string) bool             { return false }
-func (noopConversationWake) Hold(string) (func(), error)    { return func() {}, nil }
-func (noopConversationWake) Stop()                          {}
+func (noopConversationWake) Available() bool             { return false }
+func (noopConversationWake) Wake(string)                 {}
+func (noopConversationWake) Cancel(string) bool          { return false }
+func (noopConversationWake) Hold(string) (func(), error) { return func() {}, nil }
+func (noopConversationWake) Stop()                       {}
 
 func (f apiConversationFixture) conversationService() *conversations.ConversationService {
 	service := &conversations.ConversationService{
@@ -394,7 +394,7 @@ func TestConversationAPIListVisibility(t *testing.T) {
 	var linked apiConversationLinkResponse
 	hubfixture.Decode(t, linkedResponse, &linked)
 	shared = f.snapshot(t, f.Token, shared.ID).Conversation
-	issue := f.Native.Create(t, "Runner session")
+	issue := f.Create(t, "Runner session")
 	now := f.Hub.Now()
 	worker := conversations.ConversationRecord{
 		ID:               conversation.NewConversationID(),

@@ -375,16 +375,16 @@ func newBrowserHostedFixtureServing(t *testing.T, allocated bool, organization s
 	server := &httptest.Server{URL: "https://browser.example.test"}
 	base := server.URL
 	provider := &browserHostedProvider{
-		base:         base,
-		organization: auth.Organization{ID: "org_browser_provider", ExternalID: organization, Name: "Browser organization"},
-		members:      make(map[string]auth.Membership),
-		sessions:     make(map[string]auth.HostedIdentity),
-		invitations:  make(map[string]auth.Invitation),
-		inviteRoles:  make(map[string]string),
+		base:           base,
+		organization:   auth.Organization{ID: "org_browser_provider", ExternalID: organization, Name: "Browser organization"},
+		members:        make(map[string]auth.Membership),
+		sessions:       make(map[string]auth.HostedIdentity),
+		invitations:    make(map[string]auth.Invitation),
+		inviteRoles:    make(map[string]string),
 		authorizations: make(map[string]string),
-		codes:        make(map[string]auth.Identity),
-		emails:       make(map[string]bool),
-		users:        make(map[string]auth.HostedUser),
+		codes:          make(map[string]auth.Identity),
+		emails:         make(map[string]bool),
+		users:          make(map[string]auth.HostedUser),
 	}
 	legacyPlans := hostedplans.PilotPlans()
 	cfg := hubserver.Config{

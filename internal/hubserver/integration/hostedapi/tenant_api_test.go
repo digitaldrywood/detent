@@ -66,9 +66,9 @@ type fleetLeaseView struct {
 }
 
 type fleetHostRunnerView struct {
-	MachineID        string                                     `json:"machine_id"`
-	HostUsed         int                                        `json:"host_used"`
-	Leases           []fleetLeaseView                           `json:"leases"`
+	MachineID        string                                      `json:"machine_id"`
+	HostUsed         int                                         `json:"host_used"`
+	Leases           []fleetLeaseView                            `json:"leases"`
 	ProjectCheckouts map[tracker.ProjectID]fleetCheckoutGuidance `json:"project_checkouts"`
 }
 

@@ -29,7 +29,6 @@ type conversationQuestionContent = conversations.ConversationQuestionContent
 type conversationResource = conversations.ConversationResource
 type conversationStore = conversations.ConversationStore
 type conversationStream = conversations.ConversationStream
-type conversationWorkItemResource = conversations.ConversationWorkItemResource
 
 const (
 	conversationDefaultTitle          = conversations.ConversationDefaultTitle
