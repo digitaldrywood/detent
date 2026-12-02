@@ -146,6 +146,7 @@ func TestNativeSecurityAuditStage(t *testing.T) {
 		{name: "standalone audit prefers explicit claim isolation", landing: true, claimPolicy: true, ambientPolicy: true, nonNative: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			now := time.Now().UTC()
 			kind, authentication := test.kind, test.authentication
 			if kind == "" {
@@ -492,6 +493,7 @@ func TestNativeSecurityAuditVerification(t *testing.T) {
 		{name: "already complex still gets fresh verification", initial: undetermined, final: undetermined, verdict: "wait", alreadyComplex: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			backend := &verificationAuditBackend{t: t, outputs: []string{tt.initial}, failVerification: tt.failed && tt.name == "verifier failure stays instance owned"}
 			if tt.final != "" {
 				backend.outputs = append(backend.outputs, tt.final)

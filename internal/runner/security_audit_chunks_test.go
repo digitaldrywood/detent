@@ -180,6 +180,7 @@ func TestRunnerChunkedAudit(t *testing.T) {
 	t.Parallel()
 	for _, mode := range []string{"pass", "zero usage", "auxiliary zero usage", "refused zero after started", "chunked verification", "chunked verification late confirmation", "chunked verification late rejection", "chunked verification early confirmation", "chunked verification early rejection", "cumulative usage", "reported cost", "early finding", "late finding", "provider failure", "malformed", "mismatched conversation", "missing conversation", "missing process", "tool use", "cancelled", "usage budget", "resume unavailable", "timeout", "process reap failure", "artifact reap failure"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			run := func(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()

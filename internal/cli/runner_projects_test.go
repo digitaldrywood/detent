@@ -331,6 +331,7 @@ func TestRunnerCloudProjects(t *testing.T) {
 }
 
 func TestRunnerProjectsKeepAssignedProjectThroughHubOutage(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name                   string
 		status                 int
@@ -353,6 +354,7 @@ func TestRunnerProjectsKeepAssignedProjectThroughHubOutage(t *testing.T) {
 	} {
 		for _, periodic := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/periodic=%v", test.name, periodic), func(t *testing.T) {
+				t.Parallel()
 				var identity runnerauth.Identity
 				var identityReads, projectReads, legacyReads atomic.Int32
 				var reloading atomic.Bool

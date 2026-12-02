@@ -210,6 +210,7 @@ func TestRunnerPressureReclaimsCurrentCacheAfterRelease(t *testing.T) {
 }
 
 func TestRunnerPressureRotatesUnfinishedCacheScans(t *testing.T) {
+	t.Parallel()
 	if !managedProjectCacheSupported {
 		t.Skip("managed project caches require Unix ownership checks")
 	}

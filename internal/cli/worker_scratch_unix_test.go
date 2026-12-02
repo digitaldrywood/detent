@@ -25,11 +25,13 @@ import (
 )
 
 func TestRestartScratchCleanupWaitsForEscapedDescendant(t *testing.T) {
+	t.Parallel()
 	for _, tt := range []struct {
 		legacy  bool
 		outside bool
 	}{{legacy: true}, {}, {legacy: true, outside: true}, {outside: true}} {
 		t.Run(fmt.Sprintf("legacy=%t/outside=%t", tt.legacy, tt.outside), func(t *testing.T) {
+			t.Parallel()
 			root := t.TempDir()
 			scratch, err := workspace.PrepareWorkerScratch(t.Context(), root)
 			if err != nil {

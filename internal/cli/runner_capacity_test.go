@@ -30,8 +30,10 @@ import (
 )
 
 func TestRunnerCapacityOwner(t *testing.T) {
+	t.Parallel()
 	for _, scenario := range []string{"apply and reload", "remote runner live reload", "stale configuration", "concurrent configuration", "concurrent replay", "concurrent machine", "different identity", "different selected path", "different machine", "immutable configuration"} {
 		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
 			concurrent := strings.HasPrefix(scenario, "concurrent ")
 			root := t.TempDir()
 			if err := os.Chmod(root, 0700); err != nil {
