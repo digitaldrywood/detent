@@ -1033,6 +1033,7 @@ func TestRefreshCurrentLaneEntriesPreservesCacheOnFailure(t *testing.T) {
 	t.Parallel()
 	for _, lane := range []string{"Todo", "Backlog"} {
 		t.Run(lane, func(t *testing.T) {
+			t.Parallel()
 			for _, source := range []string{"ledger", "canonical history"} {
 				t.Run(source, func(t *testing.T) {
 					t.Parallel()

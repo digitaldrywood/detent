@@ -173,8 +173,16 @@ func detachScratchVolumes(ctx context.Context, root string) error {
 				return errors.New("attached scratch image mounted outside its owned directory")
 			}
 		}
-		if _, err := scratchImageCommand(ctx, nil, "detach", "-quiet", image.Entities[0].Device); err != nil {
-			return fmt.Errorf("detach scratch volume: %w", err)
+		detachCtx, detachCancel := context.WithTimeout(ctx, 4*time.Second)
+		_, detachErr := scratchImageCommand(detachCtx, nil, "detach", "-quiet", image.Entities[0].Device)
+		detachCancel()
+		if detachErr != nil {
+			if ctx.Err() != nil {
+				return fmt.Errorf("detach scratch volume: %w", detachErr)
+			}
+			if _, forceErr := scratchImageCommand(ctx, nil, "detach", "-force", "-quiet", image.Entities[0].Device); forceErr != nil {
+				return fmt.Errorf("detach scratch volume: %w", errors.Join(detachErr, forceErr))
+			}
 		}
 	}
 	return nil

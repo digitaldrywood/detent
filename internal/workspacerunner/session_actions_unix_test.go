@@ -3,16 +3,20 @@
 package workspacerunner_test
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/hubclient"
+	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/workspacerunner"
 	"github.com/digitaldrywood/detent/internal/workspacesession"
 )
@@ -83,11 +87,13 @@ func TestSessionStopsARunWhenTheStreamIsClosed(t *testing.T) {
 	t.Parallel()
 	f := startSession(t, nil)
 	witness := filepath.Join(f.worktree.path, "witness")
+	pidFile := filepath.Join(f.worktree.path, "grandchild.pid")
 
-	f.send(t, execRunFrame(t, "conn:1", "printf started; sh -c 'sleep 2; : > "+witness+"' & sleep 30"))
+	f.send(t, execRunFrame(t, "conn:1", "sh -c 'echo $$ > "+pidFile+"; sleep 30; : > "+witness+"' & printf started; sleep 30"))
 	if frame := f.receive(t); frame.Type != workspacesession.TypeExecOutput {
 		t.Fatalf("the run's first frame was %+v, want output", frame)
 	}
+	grandchildPID := waitForPIDFile(t, pidFile)
 	f.send(t, workspacesession.Frame{
 		Channel: workspacesession.ChannelExec, Stream: "conn:1", Type: workspacesession.TypeClose,
 	})
@@ -96,9 +102,7 @@ func TestSessionStopsARunWhenTheStreamIsClosed(t *testing.T) {
 		t.Fatalf("exited = %+v, want a killed run to say so", exited)
 	}
 
-	// Past the grandchild's own sleep: if the group had survived the close, the
-	// witness would be there by now.
-	time.Sleep(3 * time.Second)
+	waitForProcessExit(t, grandchildPID)
 	if _, err := os.Stat(witness); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("stat witness = %v, want the process group to have died with the stream", err)
 	}
@@ -196,11 +200,13 @@ func TestSessionStopsAHubDispatchedRunWhenTheLeaseIsLost(t *testing.T) {
 		}
 	})
 	witness := filepath.Join(f.worktree.path, "witness")
+	pidFile := filepath.Join(f.worktree.path, "grandchild.pid")
 
-	f.send(t, execRunFrame(t, "relayhub:1", "printf started; sh -c 'sleep 3; : > "+witness+"' & sleep 30"))
+	f.send(t, execRunFrame(t, "relayhub:1", "sh -c 'echo $$ > "+pidFile+"; sleep 30; : > "+witness+"' & printf started; sleep 30"))
 	if frame := f.receive(t); frame.Type != workspacesession.TypeExecOutput {
 		t.Fatalf("the run's first frame was %+v, want output", frame)
 	}
+	grandchildPID := waitForPIDFile(t, pidFile)
 	mu.Lock()
 	now = now.Add(workspacesession.LeaseTTL + time.Minute)
 	mu.Unlock()
@@ -209,13 +215,43 @@ func TestSessionStopsAHubDispatchedRunWhenTheLeaseIsLost(t *testing.T) {
 	if exited := execExited(t, frames); exited.Code == 0 {
 		t.Fatalf("exited = %+v, want a killed run to say so", exited)
 	}
-	// Past the grandchild's own sleep: if the group had survived the lease
-	// loss, the witness would be there by now and a worktree this runner no
-	// longer owns would still be being written to.
-	time.Sleep(4 * time.Second)
+	waitForProcessExit(t, grandchildPID)
 	if _, err := os.Stat(witness); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("stat witness = %v, want the process group to have died with the lease", err)
 	}
+}
+
+func waitForPIDFile(t *testing.T, path string) int {
+	t.Helper()
+	var pid int
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	testenv.WaitUntil(t, ctx, func() error {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		parsed, err := strconv.Atoi(strings.TrimSpace(string(data)))
+		if err != nil || parsed <= 0 {
+			return errors.New("waiting for grandchild pid")
+		}
+		pid = parsed
+		return nil
+	})
+	return pid
+}
+
+func waitForProcessExit(t *testing.T, pid int) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	testenv.WaitUntil(t, ctx, func() error {
+		err := syscall.Kill(pid, 0)
+		if errors.Is(err, syscall.ESRCH) {
+			return nil
+		}
+		return errors.New("grandchild process is still alive")
+	})
 }
 
 // TestSessionRunsFreshWorktreeActionsInOrder is why the set is run one at a

@@ -32,6 +32,7 @@ import (
 	runnerpkg "github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/serviceapi"
 	"github.com/digitaldrywood/detent/internal/store"
+	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
@@ -832,7 +833,20 @@ func localSSHFixture(t *testing.T, root, executable string, environment []string
 	if err := daemon.Start(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { daemon.Process.Kill(); daemon.Wait(); logFile.Close() })
+	t.Cleanup(func() {
+		_ = daemon.Process.Kill()
+		waitDone := make(chan struct{})
+		go func() {
+			defer close(waitDone)
+			_ = daemon.Wait()
+		}()
+		select {
+		case <-waitDone:
+		case <-time.After(5 * time.Second):
+			t.Errorf("isolated SSH daemon did not exit after kill")
+		}
+		_ = logFile.Close()
+	})
 	factory := func(ctx context.Context, host, command string) *exec.Cmd {
 		vars := append([]string(nil), environment...)
 		if command == "detent "+SSHProbeArgument {
@@ -849,17 +863,16 @@ func localSSHFixture(t *testing.T, root, executable string, environment []string
 		remote.WriteString(" -test.run=^TestSSHHelperProcess$")
 		return exec.CommandContext(ctx, "ssh", "-T", "-p", strconv.Itoa(port), "-i", filepath.Join(root, "client-key"), "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile="+knownHosts, "-o", "ConnectTimeout=2", account.Username+"@127.0.0.1", remote.String())
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	waitCtx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
-	for {
-		cmd := factory(ctx, "fixture", "detent "+SSHProbeArgument)
-		if output, err := cmd.Output(); err == nil && strings.TrimSpace(string(output)) == strconv.Itoa(runnerpkg.SSHProtocolVersion) {
-			return factory
+	testenv.WaitUntil(t, waitCtx, func() error {
+		cmd := factory(waitCtx, "fixture", "detent "+SSHProbeArgument)
+		output, err := cmd.Output()
+		if err == nil && strings.TrimSpace(string(output)) == strconv.Itoa(runnerpkg.SSHProtocolVersion) {
+			return nil
 		}
-		if ctx.Err() != nil {
-			data, _ := os.ReadFile(filepath.Join(root, "sshd.log"))
-			t.Fatalf("isolated SSH daemon unreachable: %s", data)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+		data, _ := os.ReadFile(filepath.Join(root, "sshd.log"))
+		return fmt.Errorf("isolated SSH daemon unreachable: %v (%s)", err, strings.TrimSpace(string(data)))
+	})
+	return factory
 }

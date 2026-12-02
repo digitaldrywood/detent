@@ -2438,31 +2438,22 @@ func TestPrepareChangeSourceWorktreeRejectsUntrackedFileCreatedDuringLockWait(t 
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(release)
 	errCh := make(chan error, 1)
 	go func() {
 		_, prepErr := owner.prepareChangeSourceWorktree(t.Context(), info, issue)
 		errCh <- prepErr
 	}()
-	for {
-		worktreeOperationLocks.Lock()
-		entry := worktreeOperationLocks.byPath[worktreeOperationKey(info.Path)]
-		refs := 0
-		if entry != nil {
-			refs = entry.refs
-		}
-		worktreeOperationLocks.Unlock()
-		if refs >= 2 {
-			break
-		}
+	if waitErr := waitForWorktreeLockWaiter(t.Context(), info.Path, 2, func() error {
 		select {
 		case prepErr := <-errCh:
-			release()
-			t.Fatalf("prepareChangeSourceWorktree returned before lock wait: %v", prepErr)
-		case <-t.Context().Done():
-			release()
-			t.Fatal("timed out waiting for prepareChangeSourceWorktree to queue on worktree lock")
+			return fmt.Errorf("prepareChangeSourceWorktree returned before lock wait: %w", prepErr)
 		default:
+			return nil
 		}
+	}); waitErr != nil {
+		release()
+		t.Fatal(waitErr)
 	}
 	pendingPath := filepath.Join(info.Path, "pending.txt")
 	writeCheckpointFile(t, info.Path, "pending.txt", "untracked during wait\n")
@@ -2501,24 +2492,15 @@ func TestFinalizeNativeWorkSerializesAgainstConcurrentFreshCheckout(t *testing.T
 				freshDone <- createErr
 			}()
 			<-freshStarted
-			for {
-				worktreeOperationLocks.Lock()
-				entry := worktreeOperationLocks.byPath[worktreeOperationKey(f.info.Path)]
-				refs := 0
-				if entry != nil {
-					refs = entry.refs
-				}
-				worktreeOperationLocks.Unlock()
-				if refs >= 2 {
-					break
-				}
+			if waitErr := waitForWorktreeLockWaiter(t.Context(), f.info.Path, 2, func() error {
 				select {
 				case createErr := <-freshDone:
 					return fmt.Errorf("fresh checkout bypassed worktree lock: %w", createErr)
-				case <-t.Context().Done():
-					return t.Context().Err()
 				default:
+					return nil
 				}
+			}); waitErr != nil {
+				return waitErr
 			}
 		} else {
 			select {
@@ -2621,24 +2603,15 @@ func TestCreateHoldsWorktreeLockAcrossCheckpointMatchAndReuse(t *testing.T) {
 				createDone <- createErr
 			}()
 			<-createStarted
-			for {
-				worktreeOperationLocks.Lock()
-				entry := worktreeOperationLocks.byPath[worktreeOperationKey(f.info.Path)]
-				refs := 0
-				if entry != nil {
-					refs = entry.refs
-				}
-				worktreeOperationLocks.Unlock()
-				if refs >= 2 {
-					break
-				}
+			if waitErr := waitForWorktreeLockWaiter(t.Context(), f.info.Path, 2, func() error {
 				select {
 				case createErr := <-createDone:
 					return fmt.Errorf("Create bypassed worktree lock during checkpoint check: %w", createErr)
-				case <-t.Context().Done():
-					return t.Context().Err()
 				default:
+					return nil
 				}
+			}); waitErr != nil {
+				return waitErr
 			}
 		}
 		return nil
@@ -2698,24 +2671,15 @@ func TestCreateRetainedPhaseSerializesAgainstFinalizeNativeWork(t *testing.T) {
 						done <- tc.call(t.Context(), f, retainedIssue)
 					}()
 					<-started
-					for {
-						worktreeOperationLocks.Lock()
-						entry := worktreeOperationLocks.byPath[worktreeOperationKey(f.info.Path)]
-						refs := 0
-						if entry != nil {
-							refs = entry.refs
-						}
-						worktreeOperationLocks.Unlock()
-						if refs >= 2 {
-							break
-						}
+					if waitErr := waitForWorktreeLockWaiter(t.Context(), f.info.Path, 2, func() error {
 						select {
 						case callErr := <-done:
 							return fmt.Errorf("%s bypassed worktree lock: %w", tc.name, callErr)
-						case <-t.Context().Done():
-							return t.Context().Err()
 						default:
+							return nil
 						}
+					}); waitErr != nil {
+						return waitErr
 					}
 				} else {
 					select {
@@ -2798,24 +2762,15 @@ func TestPushItemPhaseSerializesAgainstFinalizeNativeWorkReconciliationCommit(t 
 					pushDone <- pushResult{head: pushedHead, err: pushErr}
 				}()
 				<-pushStarted
-				for {
-					worktreeOperationLocks.Lock()
-					entry := worktreeOperationLocks.byPath[worktreeOperationKey(info.Path)]
-					refs := 0
-					if entry != nil {
-						refs = entry.refs
-					}
-					worktreeOperationLocks.Unlock()
-					if refs >= 2 {
-						break
-					}
+				if waitErr := waitForWorktreeLockWaiter(t.Context(), info.Path, 2, func() error {
 					select {
 					case res := <-pushDone:
 						return fmt.Errorf("PushItemPhase bypassed worktree lock: head=%s err=%v", res.head, res.err)
-					case <-t.Context().Done():
-						return t.Context().Err()
 					default:
+						return nil
 					}
+				}); waitErr != nil {
+					return waitErr
 				}
 			}
 			return nil
@@ -2862,24 +2817,15 @@ func TestPushItemPhaseSerializesAgainstFinalizeNativeWorkReconciliationCommit(t 
 						pushDone <- pushErr
 					}()
 					<-pushStarted
-					for {
-						worktreeOperationLocks.Lock()
-						entry := worktreeOperationLocks.byPath[worktreeOperationKey(info.Path)]
-						refs := 0
-						if entry != nil {
-							refs = entry.refs
-						}
-						worktreeOperationLocks.Unlock()
-						if refs >= 2 {
-							break
-						}
+					if waitErr := waitForWorktreeLockWaiter(t.Context(), info.Path, 2, func() error {
 						select {
 						case pushErr := <-pushDone:
 							return fmt.Errorf("PushItemPhase bypassed worktree lock: %w", pushErr)
-						case <-t.Context().Done():
-							return t.Context().Err()
 						default:
+							return nil
 						}
+					}); waitErr != nil {
+						return waitErr
 					}
 					return reconcileBlocked
 				}
@@ -2964,24 +2910,15 @@ func TestPushItemPhaseSerializesAgainstFinalizeNativeWorkReconciliationCommit(t 
 					pushDone <- pushErr
 				}()
 				<-pushStarted
-				for {
-					worktreeOperationLocks.Lock()
-					entry := worktreeOperationLocks.byPath[worktreeOperationKey(info.Path)]
-					refs := 0
-					if entry != nil {
-						refs = entry.refs
-					}
-					worktreeOperationLocks.Unlock()
-					if refs >= 2 {
-						break
-					}
+				if waitErr := waitForWorktreeLockWaiter(t.Context(), info.Path, 2, func() error {
 					select {
 					case pushErr := <-pushDone:
 						return fmt.Errorf("PushItemPhase bypassed worktree lock: %w", pushErr)
-					case <-t.Context().Done():
-						return t.Context().Err()
 					default:
+						return nil
 					}
+				}); waitErr != nil {
+					return waitErr
 				}
 				return denied
 			}
@@ -3942,5 +3879,30 @@ func TestFinalizeNativeWorkTwoConsecutiveConflictsWithFirstEmptySkip(t *testing.
 				t.Fatalf("c2.txt = (%q, %v), want upstream2+feat2", string(got), err)
 			}
 		})
+	}
+}
+
+func waitForWorktreeLockWaiter(ctx context.Context, path string, want int, early func() error) error {
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
+		worktreeOperationLocks.Lock()
+		entry := worktreeOperationLocks.byPath[worktreeOperationKey(path)]
+		refs := 0
+		if entry != nil {
+			refs = entry.refs
+		}
+		worktreeOperationLocks.Unlock()
+		if refs >= want {
+			return nil
+		}
+		if err := early(); err != nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("timed out waiting for worktree lock waiter: %w", ctx.Err())
+		case <-ticker.C:
+		}
 	}
 }

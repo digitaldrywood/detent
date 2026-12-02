@@ -107,7 +107,11 @@ func startScratchEnvironmentDescendant(t *testing.T, scratch string, legacy bool
 	t.Cleanup(func() {
 		_ = control.Close()
 		_ = parent.Process.Kill()
-		<-parentDone
+		select {
+		case <-parentDone:
+		case <-time.After(10 * time.Second):
+			t.Errorf("parent scratch helper did not exit during cleanup")
+		}
 	})
 	buffered := bufio.NewReader(reader)
 	line, err := buffered.ReadString('\n')
@@ -128,7 +132,11 @@ func startScratchEnvironmentDescendant(t *testing.T, scratch string, legacy bool
 		_ = child.Release()
 		_ = reader.Close()
 		if drained != nil {
-			<-drained
+			select {
+			case <-drained:
+			case <-time.After(10 * time.Second):
+				t.Errorf("child scratch reader did not drain during cleanup")
+			}
 		}
 	})
 	line, err = buffered.ReadString('\n')

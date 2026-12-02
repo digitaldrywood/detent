@@ -1315,6 +1315,7 @@ func TestConversationCoordinatorToolMessagesFromUpdates(t *testing.T) {
 	t.Parallel()
 	for _, external := range []bool{false, true} {
 		t.Run("external="+strconv.FormatBool(external), func(t *testing.T) {
+			t.Parallel()
 			for _, test := range []struct {
 				name           string
 				before         string

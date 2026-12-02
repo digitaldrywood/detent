@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1022,6 +1023,9 @@ func TestExecutionClaimHandoff(t *testing.T) {
 			for round := range test.rounds {
 				laterReady := make(chan struct{}, 1)
 				unblock := make(chan struct{})
+				var unblockOnce sync.Once
+				releaseUnblock := func() { unblockOnce.Do(func() { close(unblock) }) }
+				t.Cleanup(releaseUnblock)
 				request := orchestrator.SchedulingRequest{ProjectID: "local", AdmissionLimit: 3, CandidateLimit: 100, WorkflowStates: []string{state}, CandidateReady: func(ctx context.Context, issue connector.Issue) bool {
 					if len(held) > len(scheduler.nativeClaims) {
 						select {
@@ -1045,11 +1049,18 @@ func TestExecutionClaimHandoff(t *testing.T) {
 				var got result
 				select {
 				case got = <-done:
-					close(unblock)
+					releaseUnblock()
 				case <-laterReady:
-					close(unblock)
-					got = <-done
+					releaseUnblock()
+					select {
+					case got = <-done:
+					case <-t.Context().Done():
+						t.Fatal(t.Context().Err())
+					}
 					t.Error("next CandidateReady reached before acquired execution claim was hydrated and registered")
+				case <-t.Context().Done():
+					releaseUnblock()
+					t.Fatal(t.Context().Err())
 				}
 				want := 1
 				if test.failRecovery {

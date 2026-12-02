@@ -432,6 +432,7 @@ func TestPostgresBoundedChangeRuntimeRecovery(t *testing.T) {
 			if response.Code < 400 {
 				t.Fatal("unprojected history was treated as complete")
 			}
+			preparedEvents := make([]eventstore.Event, 0, 205)
 			for i := 0; i < 205; i++ {
 				raw, err := json.Marshal(tracker.CollaborationEvent{ID: fmt.Sprintf("evt_legacy_%s_%d", key, i), OrganizationID: "org_security", ProjectID: f.project, AggregateType: "issue", AggregateID: issue.WorkItemID, Type: "run.checkpointed", SchemaVersion: 1, Actor: actor, RecordedAt: now})
 				if err != nil {
@@ -442,9 +443,17 @@ func TestPostgresBoundedChangeRuntimeRecovery(t *testing.T) {
 					t.Fatal(err)
 				}
 				event.PushKnown = false
-				if err := repository.WriteTenant(t.Context(), "org_security", corestore.Serving, func(w tenantstore.Writer) error { _, err := w.AppendEvent(t.Context(), event); return err }); err != nil {
-					t.Fatal(err)
+				preparedEvents = append(preparedEvents, event)
+			}
+			if err := repository.WriteTenant(t.Context(), "org_security", corestore.Serving, func(w tenantstore.Writer) error {
+				for _, event := range preparedEvents {
+					if _, err := w.AppendEvent(t.Context(), event); err != nil {
+						return err
+					}
 				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
 			}
 			recoveryContent := boundedChangeSpool(t, details)
 			backfiller := repository.(*postgres.Repository)

@@ -327,8 +327,16 @@ func TestHostedAnalyticsReads(t *testing.T) {
 			f.service.outbox.stop()
 		}
 		f.service.workerCancel()
-		<-f.service.workerDone
-		<-f.service.secretRewrapDone
+		select {
+		case <-f.service.workerDone:
+		case <-t.Context().Done():
+			t.Fatalf("timed out waiting for service worker shutdown: %v", t.Context().Err())
+		}
+		select {
+		case <-f.service.secretRewrapDone:
+		case <-t.Context().Done():
+			t.Fatalf("timed out waiting for secret rewrap shutdown: %v", t.Context().Err())
+		}
 		poolConfig, err := f.service.config.Postgres.Connection.PoolConfig()
 		if err != nil {
 			t.Fatal(err)
@@ -472,40 +480,41 @@ func TestHostedAnalyticsReads(t *testing.T) {
 			})
 		}
 	})
-	t.Run("reader snapshot holds analytics population", func(t *testing.T) {
-		f := newDefaultNativeFixture(t, Config{})
-		f.create(t, "first")
-		f.create(t, "second")
-		scope := analyticsTestScope(t, f)
-		now := f.service.config.Clock().UTC()
-		window := operatortool.AnalyticsWindow{From: now.Add(-time.Hour), To: now.Add(time.Hour), Bucket: time.Hour}
-		owner := f.service.config.TenantRepository.(tenantstore.SnapshotRepository)
-		if err := owner.ReadTenantSnapshot(t.Context(), scope.Organization, corestore.Background, func(reader tenantstore.Reader) error {
-			principal, err := f.service.analyticsSnapshotPrincipal(t.Context(), reader, scope)
-			if err != nil {
-				return err
-			}
-			read := func() (int, error) {
-				page, err := reader.(eventstore.AnalyticsResidenceReader).ReadAnalyticsResidencePage(t.Context(), eventstore.AnalyticsResidenceQuery{ProjectID: scope.Project, Principal: principal, From: window.From, To: window.To, Limit: 10})
-				return len(page.Issues), err
-			}
-			if got, err := read(); err != nil || got != 2 {
-				t.Fatalf("initial analytics population = %d, want 2: %v", got, err)
-			}
-			f.create(t, "third")
-			if got, err := read(); err != nil || got != 2 {
-				t.Fatalf("held analytics snapshot after write = %d, want 2: %v", got, err)
-			}
-			return nil
-		}); err != nil {
-			t.Fatal(err)
-		}
-		report, err := f.service.readNativeAnalyticsTenant(t.Context(), scope, operatortool.AnalyticsRequest{Limit: 10}, window)
-		if err != nil || report.LaneResidence.IssuesObserved != 3 {
-			t.Fatalf("committed population = %d, want 3: %v", report.LaneResidence.IssuesObserved, err)
-		}
-	})
+}
 
+func TestHostedAnalyticsReaderSnapshotHoldsPopulation(t *testing.T) {
+	t.Parallel()
+	f := newDefaultNativeFixture(t, Config{})
+	f.create(t, "first")
+	f.create(t, "second")
+	scope := analyticsTestScope(t, f)
+	now := f.service.config.Clock().UTC()
+	window := operatortool.AnalyticsWindow{From: now.Add(-time.Hour), To: now.Add(time.Hour), Bucket: time.Hour}
+	owner := f.service.config.TenantRepository.(tenantstore.SnapshotRepository)
+	if err := owner.ReadTenantSnapshot(t.Context(), scope.Organization, corestore.Background, func(reader tenantstore.Reader) error {
+		principal, err := f.service.analyticsSnapshotPrincipal(t.Context(), reader, scope)
+		if err != nil {
+			return err
+		}
+		read := func() (int, error) {
+			page, err := reader.(eventstore.AnalyticsResidenceReader).ReadAnalyticsResidencePage(t.Context(), eventstore.AnalyticsResidenceQuery{ProjectID: scope.Project, Principal: principal, From: window.From, To: window.To, Limit: 10})
+			return len(page.Issues), err
+		}
+		if got, err := read(); err != nil || got != 2 {
+			t.Fatalf("initial analytics population = %d, want 2: %v", got, err)
+		}
+		f.create(t, "third")
+		if got, err := read(); err != nil || got != 2 {
+			t.Fatalf("held analytics snapshot after write = %d, want 2: %v", got, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	report, err := f.service.readNativeAnalyticsTenant(t.Context(), scope, operatortool.AnalyticsRequest{Limit: 10}, window)
+	if err != nil || report.LaneResidence.IssuesObserved != 3 {
+		t.Fatalf("committed population = %d, want 3: %v", report.LaneResidence.IssuesObserved, err)
+	}
 }
 
 func TestNativeAnalyticsUnavailableServices(t *testing.T) {

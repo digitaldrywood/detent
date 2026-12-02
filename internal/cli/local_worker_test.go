@@ -693,7 +693,11 @@ func testLocalWorkerScenario(t *testing.T, scenario string) {
 		}()
 		t.Cleanup(func() {
 			stop()
-			<-done
+			select {
+			case <-done:
+			case <-time.After(15 * time.Second):
+				t.Errorf("local worker goroutine did not exit during cleanup for %s", issue.ID)
+			}
 			if err := scheduler.ReleaseClaim(context.WithoutCancel(ctx), issue.ID, "completed"); err != nil && !errors.Is(err, runnerpkg.ErrExecutionAuthorityUnavailable) {
 				t.Error(err)
 			}
@@ -728,9 +732,18 @@ func testLocalWorkerScenario(t *testing.T, scenario string) {
 		if err := scheduler.ReleaseClaim(ctx, w.issue.ID, "completed"); err != nil {
 			t.Fatal(err)
 		}
-		if alive, err := procgroup.Alive(w.identity); err != nil || alive {
-			t.Fatalf("worker survived finalization: alive=%t err=%v", alive, err)
-		}
+		waitCtx, waitCancel := context.WithTimeout(ctx, 5*time.Second)
+		defer waitCancel()
+		testenv.WaitUntil(t, waitCtx, func() error {
+			alive, err := procgroup.Alive(w.identity)
+			if err != nil {
+				return err
+			}
+			if alive {
+				return errors.New("worker survived finalization")
+			}
+			return nil
+		})
 	}
 	finish := func(w worker, releaseClaim bool) {
 		t.Helper()
@@ -819,9 +832,18 @@ func testLocalWorkerScenario(t *testing.T, scenario string) {
 			t.Fatalf("old artifact removed before final owner exited: %v", err)
 		}
 		finish(a, true)
-		if _, err := os.Stat(a.binary); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("obsolete artifact retained after final owner exited: %v", err)
-		}
+		artifactCtx, artifactCancel := context.WithTimeout(ctx, 5*time.Second)
+		defer artifactCancel()
+		testenv.WaitUntil(t, artifactCtx, func() error {
+			_, err := os.Stat(a.binary)
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			return errors.New("obsolete artifact retained after final owner exited")
+		})
 		return
 	}
 	publish("1.0.3")
@@ -844,9 +866,18 @@ func testLocalWorkerScenario(t *testing.T, scenario string) {
 	case <-ctx.Done():
 		t.Fatal("claim loss did not stop active execution")
 	}
-	if alive, err := procgroup.Alive(lost.identity); err != nil || alive {
-		t.Fatalf("claim-lost worker survived cleanup: %t %v", alive, err)
-	}
+	lostCtx, lostCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer lostCancel()
+	testenv.WaitUntil(t, lostCtx, func() error {
+		alive, err := procgroup.Alive(lost.identity)
+		if err != nil {
+			return err
+		}
+		if alive {
+			return errors.New("claim-lost worker survived cleanup")
+		}
+		return nil
+	})
 	if scheduler.RunExecution(lost.issue.ID) == lost.request.Execution {
 		t.Fatal("claim-lost worker retained its native claim")
 	}

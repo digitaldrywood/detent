@@ -571,48 +571,51 @@ func TestHostedPlanConfigurationAndTelemetry(t *testing.T) {
 	if count != 24 {
 		t.Fatalf("retained %d windows", count)
 	}
-	t.Run("heartbeat retention through periodic usage flush", func(t *testing.T) {
-		clock := &leaseTestClock{value: now.Truncate(time.Microsecond)}
-		f := newHostedSecurityFixture(t, func(cfg *Config) { cfg.Clock = clock.Now })
-		hostedTestPlans(t, f.service, nil)
-		work := newNativeFixture(t, f.service, f.service.database.hostedOrganization, "heartbeat-retention")
-		token := work.worker(t, "retained-heartbeats")
-		credential, status, err := f.service.authenticateTenantAPIHash(t.Context(), work.project.OrganizationID, apikey.HashToken(token), "", "")
-		if err != nil || status != http.StatusOK {
-			t.Fatalf("runner authority status=%d error=%v", status, err)
+}
+
+func TestHostedPlanHeartbeatRetentionThroughPeriodicUsageFlush(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC()
+	clock := &leaseTestClock{value: now.Truncate(time.Microsecond)}
+	f := newHostedSecurityFixture(t, func(cfg *Config) { cfg.Clock = clock.Now })
+	hostedTestPlans(t, f.service, nil)
+	work := newNativeFixture(t, f.service, f.service.database.hostedOrganization, "heartbeat-retention")
+	token := work.worker(t, "retained-heartbeats")
+	credential, status, err := f.service.authenticateTenantAPIHash(t.Context(), work.project.OrganizationID, apikey.HashToken(token), "", "")
+	if err != nil || status != http.StatusOK {
+		t.Fatalf("runner authority status=%d error=%v", status, err)
+	}
+	if f.service.requestMetrics == nil {
+		t.Fatal("periodic request metrics owner is unavailable")
+	}
+	for i := range 30 {
+		if i > 0 {
+			clock.Advance(time.Hour)
 		}
-		if f.service.requestMetrics == nil {
-			t.Fatal("periodic request metrics owner is unavailable")
-		}
-		for i := range 30 {
-			if i > 0 {
-				clock.Advance(time.Hour)
-			}
-			if i == 23 {
-				path := "/api/v2/organizations/" + string(work.project.OrganizationID) + "/runners/" + credential.Runner.RunnerID + "/renew"
-				response := performHubAPIRequest(t, f.service, http.MethodPost, path, token, struct{}{})
-				requireNativeStatus(t, response, http.StatusOK)
-				var renewed runnerauth.Identity
-				decodeHubResponse(t, response, &renewed)
-				if renewed.Binding != credential.Runner.Binding || !renewed.ExpiresAt.Equal(clock.Now().Add(runnerauth.CredentialTTL)) {
-					t.Fatalf("credential renewal changed identity or expiry: %+v", renewed)
-				}
-			}
-			heartbeatHostedPlanWorker(t, work, token, credential.Runner.MachineID, 1)
-			if err := f.service.requestMetrics.Flush(t.Context(), clock.Now()); err != nil {
-				t.Fatal(err)
-			}
-		}
-		for _, metric := range []string{"heartbeats", "http_requests"} {
-			var count int
-			if err := usagePostgresAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT count(*) FROM hosted_usage_windows WHERE organization_id=$1 AND metric=$2", work.project.OrganizationID, metric).Scan(&count); err != nil {
-				t.Fatal(err)
-			}
-			if count != 24 {
-				t.Fatalf("retained %d %s windows, want24", count, metric)
+		if i == 23 {
+			path := "/api/v2/organizations/" + string(work.project.OrganizationID) + "/runners/" + credential.Runner.RunnerID + "/renew"
+			response := performHubAPIRequest(t, f.service, http.MethodPost, path, token, struct{}{})
+			requireNativeStatus(t, response, http.StatusOK)
+			var renewed runnerauth.Identity
+			decodeHubResponse(t, response, &renewed)
+			if renewed.Binding != credential.Runner.Binding || !renewed.ExpiresAt.Equal(clock.Now().Add(runnerauth.CredentialTTL)) {
+				t.Fatalf("credential renewal changed identity or expiry: %+v", renewed)
 			}
 		}
-	})
+		heartbeatHostedPlanWorker(t, work, token, credential.Runner.MachineID, 1)
+		if err := f.service.requestMetrics.Flush(t.Context(), clock.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, metric := range []string{"heartbeats", "http_requests"} {
+		var count int
+		if err := usagePostgresAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT count(*) FROM hosted_usage_windows WHERE organization_id=$1 AND metric=$2", work.project.OrganizationID, metric).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		if count != 24 {
+			t.Fatalf("retained %d %s windows, want24", count, metric)
+		}
+	}
 }
 
 func TestHostedPlansDisabledWithoutNetwork(t *testing.T) {

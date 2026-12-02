@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -143,6 +144,9 @@ func TestRunnerGitHubBatchRunsOutsideHeartbeatOneAtATime(t *testing.T) {
 	}
 	var reads atomic.Int32
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unlock := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(unlock)
 	scheduler := &Scheduler{githubIntake: func(context.Context, string) (tracker.GitHubIssueSnapshot, error) {
 		reads.Add(1)
 		<-release
@@ -157,8 +161,12 @@ func TestRunnerGitHubBatchRunsOutsideHeartbeatOneAtATime(t *testing.T) {
 	if again := scheduler.startGitHubBatch(t.Context(), native, task); again != nil {
 		t.Fatal("repeated offer started a second intake")
 	}
-	close(release)
-	<-done
+	unlock()
+	select {
+	case <-done:
+	case <-t.Context().Done():
+		t.Fatal(t.Context().Err())
+	}
 	if reads.Load() != 1 || reports.Load() != 1 {
 		t.Fatalf("reads=%d reports=%d", reads.Load(), reports.Load())
 	}

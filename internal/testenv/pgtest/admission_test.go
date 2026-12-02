@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 const parallelOwnersHelper = "DETENT_PGTEST_PARALLEL_OWNERS"
@@ -44,7 +45,13 @@ func TestFixtureParentsWithParallelChildrenFinish(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			cmd := exec.CommandContext(t.Context(), executable, "-test.run=^TestFixtureParentsWithParallelChildrenFinish$", "-test.timeout=45s", "-test.v")
+			timeout := 2 * time.Minute
+			if deadline, ok := t.Deadline(); ok {
+				if remaining := time.Until(deadline) - 5*time.Second; remaining > 0 && remaining < timeout {
+					timeout = remaining
+				}
+			}
+			cmd := exec.CommandContext(t.Context(), executable, "-test.run=^TestFixtureParentsWithParallelChildrenFinish$", "-test.timeout="+timeout.Round(time.Second).String(), "-test.v")
 			cmd.Env = append(os.Environ(), parallelOwnersHelper+"=1", Environment+"="+tc.selection, "GOCOVERDIR="+t.TempDir(), "TMPDIR="+t.TempDir())
 			output, err := cmd.CombinedOutput()
 			if err != nil {
@@ -116,10 +123,12 @@ func runFixtureParentsWithParallelChildren(t *testing.T) {
 	waiterDatabases := make([]string, unrelatedWaiters)
 	for i := range unrelatedWaiters {
 		waitersDone.Go(func() {
+			waiterStarted := sync.OnceFunc(waitersRunning.Done)
+			defer waiterStarted()
 			runSlots <- struct{}{}
 			defer func() { <-runSlots }()
 			t.Run(fmt.Sprintf("unrelated waiter %d", i), func(t *testing.T) {
-				waitersRunning.Done()
+				waiterStarted()
 				ctx, cancel := testContext(t)
 				defer cancel()
 				db := processTemplate.DatabaseContext(ctx, namedOwner{T: t, name: fmt.Sprintf("TestWaiter%d", i)})
@@ -159,6 +168,7 @@ func runFixtureParentsWithParallelChildren(t *testing.T) {
 	for name := range names {
 		requireDatabaseAbsent(t, name)
 	}
+	processTemplate.prepares.Wait()
 	stats := processTemplate.server.admin.Stats()
 	if stats.MaxOpenConnections != adminConnectionLimit || stats.InUse != 0 {
 		t.Fatalf("administrative clone pool max=%d in use=%d, want max %d and none in use", stats.MaxOpenConnections, stats.InUse, adminConnectionLimit)

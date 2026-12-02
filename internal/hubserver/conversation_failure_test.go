@@ -718,7 +718,10 @@ func TestConversationLostAcknowledgementStaysUnknown(t *testing.T) {
 	if retained.ID != lost.ID || retained.Text != "Did this arrive?" || retained.Delivery != conversation.DeliveryUnknown || retained.AttemptID == nil || *retained.AttemptID != f.attempt || retained.TurnID == nil || *retained.TurnID != "turn-1" {
 		t.Fatalf("unknown steering lost its content or owner: %#v", retained)
 	}
+}
 
+func TestConversationSteerWithoutProviderTurnIdentity(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name   string
 		events []map[string]any
@@ -730,6 +733,7 @@ func TestConversationLostAcknowledgementStaysUnknown(t *testing.T) {
 		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			f := newConversationWorkerFixture(t)
 			requireNativeStatus(t, f.bind(t, nil), http.StatusOK)
 			requireNativeStatus(t, f.turnEvents(t, test.events...), http.StatusAccepted)
@@ -876,6 +880,7 @@ func TestConversationLostAcknowledgementStaysUnknown(t *testing.T) {
 func TestConversationHubRestartRecovery(t *testing.T) {
 	t.Parallel()
 	t.Run("restart reconciles owners", func(t *testing.T) {
+		t.Parallel()
 		for _, test := range []struct {
 			name         string
 			query        string
