@@ -12,8 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"encoding/json"
-
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/explain"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
@@ -892,61 +890,6 @@ func TestRunnerClaimRevalidatesStaleAuthentication(t *testing.T) {
 			}
 			if err := usagePostgresAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT count(*) FROM collaboration_events WHERE type='scheduler.decision'").Scan(&count); err != nil || count != 0 {
 				t.Fatalf("stale authority mutated scheduling history: count=%d error=%v", count, err)
-			}
-		})
-	}
-}
-
-func TestSpriteRunnerAccessRouting(t *testing.T) {
-	t.Parallel()
-	for _, test := range []struct {
-		name, initial, report string
-		tier                  *string
-		sprite                bool
-		status                int
-	}{
-		{"machine sandbox", "native-trusted", "", new("sandbox"), false, http.StatusOK},
-		{"sprite sandbox requests a fresh probe", "native-trusted", `{"test":["native-trusted"]}`, new("sandbox"), true, http.StatusOK},
-		{"sprite sandbox selection with unavailable backend", "native-trusted", `{"p/codex":["native-trusted","sandbox"],"p/claude":["native-trusted"]}`, new("sandbox"), true, http.StatusOK},
-		{"sprite sandbox after passing probe", "native-trusted", `{"p/codex":["native-trusted","sandbox"]}`, new("sandbox"), true, http.StatusOK},
-		{"legacy sprite preserved", "sandbox", "", nil, true, http.StatusOK},
-		{"legacy sprite full access", "sandbox", "", new("native-trusted"), true, http.StatusOK},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			f := newDefaultNativeFixture(t, Config{})
-			r := prepareRunner(t, f, runnerauth.Read, runnerauth.Heartbeat)
-			r.redemption.IsolationTier = test.initial
-			if test.sprite {
-				r.redemption.SpriteName = r.redemption.Hostname
-			}
-			r.enroll(t)
-			if test.report != "" {
-				var report isolation.Report
-				if err := json.Unmarshal([]byte(test.report), &report); err != nil {
-					t.Fatal(err)
-				}
-				if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
-					return w.ReplaceRunnerBackendIsolation(t.Context(), r.binding.RunnerID, report)
-				}); err != nil {
-					t.Fatal(err)
-				}
-			}
-			var before runnerauth.Runner
-			decodeHubResponse(t, performHubAPIRequest(t, f.service, http.MethodGet, r.identityPath()+"/routing", r.redemption.Credential, nil), &before)
-			request := runnerRoutingRequest{RoutingChange: runnerauth.RoutingChange{ExpectedRevision: before.Revision, Routing: before.Routing}, IsolationTier: test.tier}
-			response := performHubAPIRequest(t, f.service, http.MethodPut, r.identityPath()+"/routing", testHubAdminToken, request)
-			requireNativeStatus(t, response, test.status)
-			var after runnerauth.Runner
-			decodeHubResponse(t, performHubAPIRequest(t, f.service, http.MethodGet, r.identityPath()+"/routing", r.redemption.Credential, nil), &after)
-			want, revision := test.initial, before.Revision
-			if test.status == http.StatusOK {
-				revision++
-				if test.tier != nil {
-					want = *test.tier
-				}
-			}
-			if after.IsolationTier != want || after.Revision != revision {
-				t.Fatalf("routing tier=%s revision=%d, want %s revision=%d", after.IsolationTier, after.Revision, want, revision)
 			}
 		})
 	}

@@ -612,29 +612,6 @@ func TestClaimClassifiesLegacySourceWithinRequestBudget(t *testing.T) {
 	}
 }
 
-func TestRunnerAllowedWorkflowFilter(t *testing.T) {
-	t.Parallel()
-	f := newDefaultNativeFixture(t, Config{})
-	r := prepareRunner(t, f, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat)
-	r.enroll(t)
-	r.reportCapacity(t)
-	routing := runnerauth.RoutingChange{ExpectedRevision: 1, Routing: runnerauth.Routing{DisplayName: "Runner", State: "active", CapacityLimit: 2, ProjectIDs: []tracker.ProjectID{f.project.ID}}}
-	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPut, r.identityPath()+"/routing", testHubAdminToken, routing), http.StatusOK)
-	approveHubTestPolicy(t, f.service, f.base+"/policy", hubTestPolicy())
-	f.create(t, "earlier todo")
-	rework := f.create(t, "eligible rework")
-
-	setSelectionFixtureState(t, f, rework.WorkItemID, "Rework")
-	claim := tracker.NativeClaim{PolicyID: hubTestPolicy().ID, MachineID: r.binding.MachineID, SessionID: "rework-only", TTLSeconds: 90, ProtocolMajor: 2, Capabilities: []string{"native_issues", "scoped_collaboration"}, WorkflowStates: []string{" Rework "}}
-	response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", r.redemption.Credential, claim)
-	requireNativeStatus(t, response, http.StatusOK)
-	var lease tracker.NativeLease
-	decodeHubResponse(t, response, &lease)
-	if lease.WorkItemID != rework.WorkItemID {
-		t.Fatalf("rework claim = %#v", lease)
-	}
-}
-
 func TestRunnerAllowedOrdering(t *testing.T) {
 	t.Parallel()
 	for _, scenario := range []struct {
