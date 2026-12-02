@@ -243,8 +243,9 @@ func localWorkerArtifacts(t *testing.T, actual ...bool) (*detentupdate.WorkerArt
 		defer fixture.mu.Unlock()
 		commit := fmt.Sprintf("%x", sha256.Sum256([]byte(version)))[:40]
 		quoted := "'" + strings.ReplaceAll(executable, "'", "'\"'\"'") + "'"
+		coverDir := "'" + strings.ReplaceAll(t.TempDir(), "'", "'\"'\"'") + "'"
 		realWorker := len(actual) > 0 && actual[0]
-		data := []byte(fmt.Sprintf("#!/bin/sh\nGORACE=\"${GORACE:+$GORACE }atexit_sleep_ms=0\" DETENT_EXECUTION_REAL_WORKER=%t DETENT_EXECUTION_FIXTURE_VERSION=%s DETENT_EXECUTION_FIXTURE_COMMIT=%s exec %s -test.run=^TestLocalWorkerProcess$ -- \"$@\"\n", realWorker, version, commit, quoted))
+		data := []byte(fmt.Sprintf("#!/bin/sh\nGOCOVERDIR=%s GORACE=\"${GORACE:+$GORACE }atexit_sleep_ms=0\" DETENT_EXECUTION_REAL_WORKER=%t DETENT_EXECUTION_FIXTURE_VERSION=%s DETENT_EXECUTION_FIXTURE_COMMIT=%s exec %s -test.run=^TestLocalWorkerProcess$ -- \"$@\"\n", coverDir, realWorker, version, commit, quoted))
 		var archive bytes.Buffer
 		gz := gzip.NewWriter(&archive)
 		tarball := tar.NewWriter(gz)
@@ -1038,7 +1039,6 @@ func testFencedLaunchAcknowledgement(t *testing.T, scenario string) {
 	workflow.Config.Workspace.Root = workspaceRoot
 	artifacts, publish, _ := localWorkerArtifacts(t)
 	publish("1.0.0")
-	t.Setenv("GOCOVERDIR", t.TempDir())
 	artifact, err := artifacts.Acquire(ctx, workerProtocolPreflight)
 	if err != nil {
 		t.Fatal(err)

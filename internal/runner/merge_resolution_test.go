@@ -3,7 +3,6 @@ package runner
 import (
 	"context"
 	"errors"
-	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +13,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
+	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workpad"
 	"github.com/digitaldrywood/detent/internal/workspace"
@@ -128,6 +128,7 @@ func (p *resolutionProvider) RunTurn(ctx context.Context, req AgentTurnRequest, 
 }
 
 func TestNativeLandingMergeResolution(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping slow Git merge resolution test in -short mode")
 	}
@@ -152,6 +153,7 @@ func TestNativeLandingMergeResolution(t *testing.T) {
 		{name: "unrelated edits return to implementation", content: "first\nreviewed\nbase\n", outside: true, failed: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			source := initRunnerSourceRepo(t)
 			write := func(path, content string) {
 				t.Helper()

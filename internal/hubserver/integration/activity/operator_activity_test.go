@@ -323,25 +323,124 @@ func activityPopulationFixture(t *testing.T, running bool) (*activityPostgresFix
 	f := newActivityPostgresFixture(t, "org_security")
 	now := f.now
 	issue := f.issue(t, f.project, "population")
+	runtime := &tracker.NativeRuntimeObservation{Identity: agentidentity.Configured("codex", "codex", "", "code", "a", "openai", "high", "", now), Phases: []tracker.NativePhase{{StartedAt: now.Add(-2 * time.Minute), FinishedAt: now.Add(-time.Minute)}}}
+	f.storeAttempt(t, issue, "population_0000", "succeeded", now.Add(-2*time.Minute), now.Add(-time.Minute), runtime, true)
 	var live activityFixtureAttempt
-	for index := 0; index < 11002; index++ {
-		id := fmt.Sprintf("population_%04d", index)
-		at, start := now.Add(-time.Minute), now.Add(-2*time.Minute)
-		if index > 10000 {
-			at, start = now.Add(-30*24*time.Hour), now.Add(-31*24*time.Hour)
-		}
-		status := "succeeded"
-		if running && index == 10000 {
-			status = "running"
-		}
-		runtime := &tracker.NativeRuntimeObservation{Identity: agentidentity.Configured("codex", "codex", "", "code", "a", "openai", "high", "", now), Phases: []tracker.NativePhase{{StartedAt: now.Add(-2 * time.Minute), FinishedAt: now.Add(-time.Minute)}}}
-		attempt := f.storeAttempt(t, issue, id, status, start, at, runtime, index <= 10000)
-		if status == "running" {
-			live = attempt
-		}
+	recentEnd := 10000
+	if running {
+		live = f.storeAttempt(t, issue, "population_10000", "running", now.Add(-2*time.Minute), now.Add(-time.Minute), runtime, true)
+		recentEnd = 9999
 	}
+	f.storeAttempt(t, issue, "population_10001", "succeeded", now.Add(-31*24*time.Hour), now.Add(-30*24*time.Hour), runtime, false)
+	f.copyPopulationAttempts(t, issue, "population_0000", 1, recentEnd, runtime, now.Add(-time.Minute), true)
+	f.copyPopulationAttempts(t, issue, "population_10001", 10002, 11001, runtime, now.Add(-30*24*time.Hour), false)
 	f.copyOldHistory(t, "population_10001", 150000)
 	return f, live
+}
+
+func (f *activityPostgresFixture) copyPopulationAttempts(t *testing.T, issue corestore.WorkItem, seed string, first, last int, runtime *tracker.NativeRuntimeObservation, at time.Time, withEvent bool) {
+	t.Helper()
+	tx, err := f.admin.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := tx.Rollback(); err != nil && err != sql.ErrTxDone {
+			t.Error(err)
+		}
+	}()
+	var fence int64
+	if err := tx.QueryRowContext(t.Context(), "SELECT coalesce(max(fencing_token),0) FROM leases").Scan(&fence); err != nil {
+		t.Fatal(err)
+	}
+	const popID = "'population_'||CASE WHEN g<10000 THEN lpad(g::text,4,'0') ELSE g::text END"
+	for _, step := range []struct {
+		query string
+		args  []any
+	}{
+		{"CREATE TEMP TABLE pop_leases ON COMMIT DROP AS SELECT g, l.* FROM native_attempts a JOIN leases l ON l.organization_id=a.organization_id AND l.lease_id=a.lease_id, generate_series($3::int,$4::int) g WHERE a.organization_id=$1 AND a.id=$2", []any{string(f.organization), seed, first, last}},
+		{"UPDATE pop_leases SET lease_id='lease_'||" + popID + ", session_id='session_'||" + popID + ", fencing_token=$1::bigint+(g-$2::int+1)", []any{fence, first}},
+		{"CREATE TEMP TABLE pop_assignments ON COMMIT DROP AS SELECT g, r.* FROM native_attempts a JOIN runner_lease_assignments r ON r.organization_id=a.organization_id AND r.lease_id=a.lease_id, generate_series($3::int,$4::int) g WHERE a.organization_id=$1 AND a.id=$2", []any{string(f.organization), seed, first, last}},
+		{"UPDATE pop_assignments SET lease_id='lease_'||" + popID, nil},
+		{"CREATE TEMP TABLE pop_runs ON COMMIT DROP AS SELECT g, r.* FROM native_attempts a JOIN native_attempt_runs r ON r.organization_id=a.organization_id AND r.run_id=a.run_id, generate_series($3::int,$4::int) g WHERE a.organization_id=$1 AND a.id=$2", []any{string(f.organization), seed, first, last}},
+		{"UPDATE pop_runs SET run_id=" + popID, nil},
+		{"CREATE TEMP TABLE pop_attempts ON COMMIT DROP AS SELECT g, a.* FROM native_attempts a, generate_series($3::int,$4::int) g WHERE a.organization_id=$1 AND a.id=$2", []any{string(f.organization), seed, first, last}},
+		{"UPDATE pop_attempts SET id=" + popID + ", lease_id='lease_'||" + popID + ", run_id=" + popID + ", fencing_token=$1::bigint+(g-$2::int+1)", []any{fence, first}},
+		{"ALTER TABLE pop_leases DROP COLUMN g", nil},
+		{"ALTER TABLE pop_assignments DROP COLUMN g", nil},
+		{"ALTER TABLE pop_runs DROP COLUMN g", nil},
+		{"ALTER TABLE pop_attempts DROP COLUMN g", nil},
+		{"INSERT INTO leases OVERRIDING SYSTEM VALUE SELECT * FROM pop_leases", nil},
+		{"INSERT INTO runner_lease_assignments SELECT * FROM pop_assignments", nil},
+		{"INSERT INTO native_attempt_runs SELECT * FROM pop_runs", nil},
+		{"INSERT INTO native_attempts SELECT * FROM pop_attempts", nil},
+	} {
+		if _, err := tx.ExecContext(t.Context(), step.query, step.args...); err != nil {
+			t.Fatalf("copy population attempts: %v", err)
+		}
+	}
+	if withEvent {
+		count := last - first + 1
+		ids := make([]string, count)
+		eventKeys := make([]string, count)
+		eventHashes := make([]string, count)
+		eventBytes := make([]int64, count)
+		eventContentBytes := make([]int64, count)
+		content := eventstore.NewContent(f.service.runDetailStore())
+		for index := first; index <= last; index++ {
+			id := fmt.Sprintf("population_%04d", index)
+			fencingToken := fence + int64(index-first+1)
+			data := tracker.NativeRunData{AttemptID: id, RunID: id, LeaseID: tracker.LeaseID("lease_" + id), FencingToken: tracker.FencingToken(fencingToken), MachineID: "machine_browser_preview", RunnerID: "runner_browser_preview", Sequence: 1, Outcome: "succeeded", Runtime: runtime}
+			raw, err := json.Marshal(tracker.CollaborationEvent{ID: "event_" + id, OrganizationID: f.organization, ProjectID: issue.ProjectID, AggregateID: issue.NativeID, Type: "run.finished", SchemaVersion: 1, Actor: tracker.Actor{Kind: "machine", PrincipalID: "machine_browser_preview"}, RecordedAt: at, Data: tracker.CollaborationData{Run: &data}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			event, err := content.PrepareEvent(t.Context(), f.organization, raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			slot := index - first
+			ids[slot] = id
+			eventKeys[slot] = event.PayloadObjectKey
+			eventHashes[slot] = event.PayloadSHA256
+			eventBytes[slot] = event.PayloadBytes
+			eventContentBytes[slot] = event.PayloadContentBytes
+		}
+		var maxSeq, maxProjectSeq int64
+		if err := tx.QueryRowContext(t.Context(), "SELECT coalesce(max(sequence),0) FROM collaboration_events WHERE organization_id=$1 AND project_id=$2 AND work_item_id=$3", string(f.organization), string(issue.ProjectID), string(issue.NativeID)).Scan(&maxSeq); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.QueryRowContext(t.Context(), "SELECT coalesce(max(project_sequence),0) FROM collaboration_events WHERE organization_id=$1 AND project_id=$2", string(f.organization), string(issue.ProjectID)).Scan(&maxProjectSeq); err != nil {
+			t.Fatal(err)
+		}
+		for _, step := range []struct {
+			query string
+			args  []any
+		}{
+			{"CREATE TEMP TABLE pop_events ON COMMIT DROP AS SELECT x.ordinality, x.id AS pop_id, x.payload_key, x.payload_hash, x.payload_len, x.payload_content_len, e.* FROM collaboration_events e JOIN unnest($3::text[],$4::text[],$5::text[],$6::bigint[],$7::bigint[]) WITH ORDINALITY x(id,payload_key,payload_hash,payload_len,payload_content_len,ordinality) ON true WHERE e.organization_id=$1 AND e.id=$2", []any{string(f.organization), "event_" + seed, ids, eventKeys, eventHashes, eventBytes, eventContentBytes}},
+			{"UPDATE pop_events SET id='event_'||pop_id, sequence=$1::bigint+ordinality, project_sequence=$2::bigint+ordinality, run_id=pop_id, attempt_id=pop_id, payload_object_key=payload_key, payload_sha256=payload_hash, payload_bytes=payload_len, payload_content_bytes=payload_content_len", []any{maxSeq, maxProjectSeq}},
+			{"CREATE TEMP TABLE pop_event_facts ON COMMIT DROP AS SELECT g, f.* FROM report_event_facts f, generate_series($3::int,$4::int) g WHERE f.organization_id=$1 AND f.event_id=$2", []any{string(f.organization), "event_" + seed, first, last}},
+			{"UPDATE pop_event_facts SET event_id='event_'||" + popID, nil},
+			{"CREATE TEMP TABLE pop_attempt_facts ON COMMIT DROP AS SELECT g, f.* FROM report_attempt_facts f, generate_series($3::int,$4::int) g WHERE f.organization_id=$1 AND f.attempt_id=$2", []any{string(f.organization), seed, first, last}},
+			{"UPDATE pop_attempt_facts SET attempt_id=" + popID + ", first_event_id='event_'||" + popID + ", latest_event_id='event_'||" + popID + ", outcome_event_id='event_'||" + popID, nil},
+			{"ALTER TABLE pop_events DROP COLUMN ordinality, DROP COLUMN pop_id, DROP COLUMN payload_key, DROP COLUMN payload_hash, DROP COLUMN payload_len, DROP COLUMN payload_content_len", nil},
+			{"ALTER TABLE pop_event_facts DROP COLUMN g", nil},
+			{"ALTER TABLE pop_attempt_facts DROP COLUMN g", nil},
+			{"INSERT INTO collaboration_events SELECT * FROM pop_events", nil},
+			{"UPDATE issues SET event_sequence=(SELECT max(sequence) FROM collaboration_events WHERE organization_id=$1 AND project_id=$2 AND work_item_id=$3) WHERE organization_id=$1 AND project_id=$2 AND native_id=$3", []any{string(f.organization), string(issue.ProjectID), string(issue.NativeID)}},
+			{"INSERT INTO project_event_cursors(organization_id,project_id,sequence) VALUES($1,$2,(SELECT max(project_sequence) FROM collaboration_events WHERE organization_id=$1 AND project_id=$2)) ON CONFLICT(organization_id,project_id) DO UPDATE SET sequence=greatest(project_event_cursors.sequence,EXCLUDED.sequence)", []any{string(f.organization), string(issue.ProjectID)}},
+			{"INSERT INTO report_event_facts SELECT * FROM pop_event_facts", nil},
+			{"INSERT INTO report_attempt_facts SELECT * FROM pop_attempt_facts", nil},
+		} {
+			if _, err := tx.ExecContext(t.Context(), step.query, step.args...); err != nil {
+				t.Fatalf("copy population events: %v", err)
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	f.fence = fence + int64(last-first+1) + 20000
 }
 
 func (f *activityPostgresFixture) copyOldHistory(t *testing.T, attempt string, copies int) {

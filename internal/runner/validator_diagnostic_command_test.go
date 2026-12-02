@@ -52,10 +52,10 @@ func (b *diagnosticCommandBackend) RunTurnWithTools(ctx context.Context, _ Agent
 }
 
 func TestValidatorRecoveredSourceSearchDoesNotFailRequiredValidation(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping slow validator recovered source search test in -short mode")
 	}
-	isolateAttemptDiffGitConfig(t)
 	source := initRunnerSourceRepo(t)
 	base := strings.TrimSpace(runRunnerGit(t, source, "rev-parse", "HEAD"))
 	attemptDiffFile(t, source, "README.md", "The pinned source contract.\n")
@@ -95,6 +95,7 @@ func TestValidatorRecoveredSourceSearchDoesNotFailRequiredValidation(t *testing.
 		{name: "shell syntax is a literal path", firstRead: "README.md'; touch injected; #", want: gate.ValidatorVerdictPass},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			local, err := workspace.NewLocalGit(workspace.LocalGitOptions{ProcessSource: emptyProcessSource, Root: filepath.Dir(source), SourceRoot: source})
 			if err != nil {
 				t.Fatal(err)

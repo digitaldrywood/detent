@@ -13,12 +13,14 @@ import (
 )
 
 func TestCaptureChangeSourceCompressesRevisions(t *testing.T) {
+	t.Parallel()
 	for _, packed := range []bool{false, true} {
 		name := "loose"
 		if packed {
 			name = "packed"
 		}
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			source := gitfixture.SourceRepo(t)
 			gitfixture.Git(t, source, "config", "gc.auto", "0")
 			gitfixture.WriteFile(t, source, ".gitattributes", "*.bin -diff\n")
