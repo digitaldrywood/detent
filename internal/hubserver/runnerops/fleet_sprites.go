@@ -1,4 +1,4 @@
-package hubserver
+package runnerops
 
 import (
 	"context"
@@ -12,17 +12,26 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/runnerfleet"
+	"github.com/digitaldrywood/detent/internal/hubserver/sprites"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-func (s *Service) hostedFleetSprite(ctx, statusContext context.Context, credential hubapi.APICredential, view *hostedFleetRunner, runner runnerauth.Runner, facts machineSpriteFacts, visible map[tracker.ProjectID]bool) error {
+func spriteFactValue(value *string) string {
+	if value == nil {
+		return ""
+	}
+	return *value
+}
+
+func (s *Service) hostedFleetSprite(ctx, statusContext context.Context, credential hubapi.APICredential, view *HostedFleetRunner, runner runnerauth.Runner, facts runnerfleet.MachineSpriteFacts, visible map[tracker.ProjectID]bool) error {
 	name, failed := spriteFactValue(facts.Name), spriteFactValue(facts.WakeFailedAt)
-	if name == "" || name != runner.Hostname || !validSpritesSlug(name) {
+	if name == "" || name != runner.Hostname || !sprites.ValidSlug(name) {
 		return nil
 	}
-	view.Sprite = &hostedFleetSprite{Name: name, Status: "unknown"}
-	if s.config.SecretKeys != nil && runner.State == "active" && runner.ConnectionHealth != "revoked" && runner.ConnectionHealth != "expired" {
+	view.Sprite = &HostedFleetSprite{Name: name, Status: "unknown"}
+	if s.deps.SecretKeys != nil && runner.State == "active" && runner.ConnectionHealth != "revoked" && runner.ConnectionHealth != "expired" {
 		for project := range visible {
 			if !runner.AllowsProject(project) {
 				continue
@@ -31,7 +40,7 @@ func (s *Service) hostedFleetSprite(ctx, statusContext context.Context, credenti
 				continue
 			}
 			scope := hubscope.NativeScope{Organization: runner.OrganizationID, Project: project, Credential: credential}
-			scope, organization, envelope, err := s.resolveSpritesSecret(ctx, nil, scope)
+			scope, organization, envelope, err := s.deps.ResolveSpritesSecret(ctx, scope)
 			if errors.Is(err, corestore.ErrNotFound) {
 				continue
 			}
@@ -47,7 +56,7 @@ func (s *Service) hostedFleetSprite(ctx, statusContext context.Context, credenti
 			if err != nil {
 				continue
 			}
-			view.Sprite = &hostedFleetSprite{Name: runner.Hostname, Status: status, CanWake: true}
+			view.Sprite = &HostedFleetSprite{Name: runner.Hostname, Status: status, CanWake: true}
 			break
 		}
 	}
@@ -63,10 +72,10 @@ func (s *Service) hostedFleetSprite(ctx, statusContext context.Context, credenti
 }
 
 func (s *Service) readSpriteStatus(ctx context.Context, scope hubscope.NativeScope, name, organization string, envelope hubsecrets.Envelope) (string, error) {
-	if err := s.auditSecretUse(ctx, scope, envelope.Version); err != nil {
+	if err := s.deps.AuditSecretUse(ctx, scope, envelope.Version); err != nil {
 		return "", err
 	}
-	token, err := s.config.SecretKeys.Open(envelope, secretAAD(string(scope.Organization), string(scope.Project), flySpritesToken))
+	token, err := s.deps.SecretKeys.Open(envelope, s.deps.SecretAAD(string(scope.Organization), string(scope.Project), flySpritesToken))
 	if err != nil {
 		return "", err
 	}
@@ -78,18 +87,18 @@ func (s *Service) readSpriteStatus(ctx context.Context, scope hubscope.NativeSco
 	request.Header.Set("Authorization", "Bearer "+string(token))
 	defer request.Header.Del("Authorization")
 	client := http.Client{Timeout: 5 * time.Second}
-	if s.config.SpritesHTTPClient != nil {
-		client = *s.config.SpritesHTTPClient
+	if s.deps.SpritesHTTPClient != nil {
+		client = *s.deps.SpritesHTTPClient
 		client.Timeout = 5 * time.Second
 	}
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	response, err := client.Do(request)
 	if err != nil {
-		return "", errSpritesValidation
+		return "", sprites.ErrValidation
 	}
 	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode != http.StatusOK {
-		return "", errSpritesValidation
+		return "", sprites.ErrValidation
 	}
 	var sprite struct {
 		Name         string `json:"name"`
@@ -98,11 +107,11 @@ func (s *Service) readSpriteStatus(ctx context.Context, scope hubscope.NativeSco
 	}
 	decoder := json.NewDecoder(io.LimitReader(response.Body, 1<<20))
 	if err := decoder.Decode(&sprite); err != nil || sprite.Name != name || sprite.Organization != organization {
-		return "", errSpritesValidation
+		return "", sprites.ErrValidation
 	}
 	var extra any
 	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
-		return "", errSpritesValidation
+		return "", sprites.ErrValidation
 	}
 	return sprite.Status, nil
 }

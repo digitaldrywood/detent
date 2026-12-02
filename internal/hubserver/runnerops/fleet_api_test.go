@@ -1,4 +1,4 @@
-package hubserver
+package runnerops
 
 import (
 	"encoding/json"

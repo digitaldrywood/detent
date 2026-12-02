@@ -241,10 +241,11 @@ func TestHostedPlanResolutionBoundaries(t *testing.T) {
 				t.Fatal("plan change deleted existing project")
 			}
 			f.service.config.Clock = func() time.Time { return now.Add(test.at) }
-			fleet, err := f.service.hostedFleetUsage(t.Context())
+			fleetResp, err := f.service.readHostedFleet(t.Context(), hubapi.APICredential{HostedRole: "owner"})
 			if err != nil {
 				t.Fatal(err)
 			}
+			fleet := fleetResp.Usage
 			if fleet.WindowEndsAt != got.WindowEndsAt.UTC().Format(time.RFC3339) || len(fleet.Allowances) != len(got.Allowances) {
 				t.Fatalf("Fleet projection window or allowances differ: %#v", fleet)
 			}
@@ -1051,10 +1052,11 @@ func TestCapacityCatalog(t *testing.T) {
 	if entitlement.EffectiveBase.ID != "free" {
 		t.Fatalf("new organization plan = %#v", entitlement.EffectiveBase)
 	}
-	fleetUsage, err := f.service.hostedFleetUsage(t.Context())
+	fleetResp, err := f.service.readHostedFleet(t.Context(), hubapi.APICredential{HostedRole: "owner"})
 	if err != nil {
 		t.Fatal(err)
 	}
+	fleetUsage := fleetResp.Usage
 	for _, name := range []string{"members", "projects", "repositories", "registered_runners", "connected_runners"} {
 		if _, present := entitlement.Usage[name]; !present {
 			t.Fatalf("full plan usage omitted unrestricted metric %s", name)
@@ -1169,10 +1171,11 @@ func TestCapacityCostDriversUnknownInputs(t *testing.T) {
 			if test.known && (*drivers.ArtifactRetainedBytes != test.retained || *drivers.ArtifactReservedBytes != test.reserved) {
 				t.Fatalf("measured artifact usage = %#v, want retained=%d reserved=%d", drivers, test.retained, test.reserved)
 			}
-			fleet, err := f.service.hostedFleetUsageTenant(t.Context())
+			fleetResp, err := f.service.readHostedFleet(t.Context(), hubapi.APICredential{HostedRole: "owner"})
 			if err != nil {
 				t.Fatal(err)
 			}
+			fleet := fleetResp.Usage
 			for _, metric := range []string{"artifact_retained_bytes", "artifact_reserved_bytes"} {
 				if _, limited := fleet.Allowances[metric]; limited || slices.Contains(fleet.Unavailable, metric) {
 					t.Fatalf("unlimited artifact metric gained a fleet allowance: %s %+v", metric, fleet)

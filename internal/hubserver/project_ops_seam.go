@@ -73,7 +73,6 @@ var (
 	validateConfigurationRunner        = projectops.ValidateConfigurationRunner
 	spriteAllocationRunnerAllowedFacts = projectops.SpriteAllocationRunnerAllowedFacts
 	projectSpriteAllocationRecord      = projectops.ProjectSpriteAllocationRecord
-	spriteFactsForMachine              = projectops.SpriteFactsForMachine
 )
 
 func (s *Service) projectAdminOps() *projectops.Admin {

@@ -800,13 +800,13 @@ func TestScopeProviderUsage(t *testing.T) {
 		used         int
 		reason       string
 	}{
-		{name: "local usage excludes same alias on another runner", local: true, state: "available", reservations: []scopedProviderAccount{{runnerID: "other", Report: local}}, used: 0, reason: available},
-		{name: "local usage includes own runner", local: true, state: "available", reservations: []scopedProviderAccount{{runnerID: "runner", Report: local}}, used: 1, reason: available},
+		{name: "local usage excludes same alias on another runner", local: true, state: "available", reservations: []scopedProviderAccount{{RunnerID: "other", Report: local}}, used: 0, reason: available},
+		{name: "local usage includes own runner", local: true, state: "available", reservations: []scopedProviderAccount{{RunnerID: "runner", Report: local}}, used: 1, reason: available},
 		{name: "no visible reservations", state: "available", used: 0, reason: available},
-		{name: "one visible reservation", state: "available", reservations: []scopedProviderAccount{{runnerID: "other", Report: codex}}, used: 1, reason: available},
-		{name: "other accounts and providers do not count", state: "available", reservations: []scopedProviderAccount{{runnerID: "runner", Report: other}, {runnerID: "runner", Report: claude}}, used: 0, reason: available},
-		{name: "visible reservations fill the account", state: "available", reservations: []scopedProviderAccount{{runnerID: "other", Report: codex}, {runnerID: "runner", Report: codex}}, used: 2, reason: full},
-		{name: "an exhausted account uses its declared concurrency", state: "exhausted", reservations: []scopedProviderAccount{{runnerID: "other", Report: codex}}, used: 1, reason: available},
+		{name: "one visible reservation", state: "available", reservations: []scopedProviderAccount{{RunnerID: "other", Report: codex}}, used: 1, reason: available},
+		{name: "other accounts and providers do not count", state: "available", reservations: []scopedProviderAccount{{RunnerID: "runner", Report: other}, {RunnerID: "runner", Report: claude}}, used: 0, reason: available},
+		{name: "visible reservations fill the account", state: "available", reservations: []scopedProviderAccount{{RunnerID: "other", Report: codex}, {RunnerID: "runner", Report: codex}}, used: 2, reason: full},
+		{name: "an exhausted account uses its declared concurrency", state: "exhausted", reservations: []scopedProviderAccount{{RunnerID: "other", Report: codex}}, used: 1, reason: available},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()

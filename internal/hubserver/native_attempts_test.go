@@ -145,7 +145,7 @@ func nativeAttemptFixtureLease(t *testing.T, runner runnerFixture, issue tracker
 		if err != nil {
 			return fmt.Errorf("read attempt work item %s: %w", issue.WorkItemID, err)
 		}
-		claimed, err = w.Claim(t.Context(), leasestore.Claim{IssueID: item.ID, ExpectedRevision: item.Revision, MachineID: string(runner.binding.MachineID), SessionID: session, LeaseID: hubapi.NewID("lease"), TTL: ttl, PreviousAttemptCancellation: cancellation.attemptCancellation()})
+		claimed, err = w.Claim(t.Context(), leasestore.Claim{IssueID: item.ID, ExpectedRevision: item.Revision, MachineID: string(runner.binding.MachineID), SessionID: session, LeaseID: hubapi.NewID("lease"), TTL: ttl, PreviousAttemptCancellation: cancellation.AttemptCancellation()})
 		if err != nil {
 			return fmt.Errorf("claim work item: %w", err)
 		}
@@ -1458,7 +1458,7 @@ func TestNativeLeaseLossTerminalizesAttempts(t *testing.T) {
 						t.Fatal("expired running attempt has no cancellation")
 					}
 					if err := repository.WriteTenant(ctx, organization, corestore.Serving, func(w tenantstore.Writer) error {
-						_, err := w.ExpireWithCancellation(ctx, leasestore.Fence{LeaseID: string(lease.ID), FencingToken: int64(lease.FencingToken)}, prepared.attemptCancellation())
+						_, err := w.ExpireWithCancellation(ctx, leasestore.Fence{LeaseID: string(lease.ID), FencingToken: int64(lease.FencingToken)}, prepared.AttemptCancellation())
 						return err
 					}); err != nil {
 						t.Fatal(err)
@@ -1577,7 +1577,7 @@ func TestExpiredLeaseCancellationWithoutRunEvent(t *testing.T) {
 		t.Fatalf("expired attempt without run event: prepared=%v error=%v", prepared, err)
 	}
 	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), organization, corestore.Serving, func(w tenantstore.Writer) error {
-		_, err := w.ExpireWithCancellation(t.Context(), leasestore.Fence{LeaseID: lease.LeaseID, FencingToken: lease.FencingToken}, prepared.attemptCancellation())
+		_, err := w.ExpireWithCancellation(t.Context(), leasestore.Fence{LeaseID: lease.LeaseID, FencingToken: lease.FencingToken}, prepared.AttemptCancellation())
 		return err
 	}); err != nil {
 		t.Fatal(err)

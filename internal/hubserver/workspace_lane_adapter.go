@@ -13,6 +13,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/auth"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/runnerops"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/workspacehub"
@@ -94,7 +95,7 @@ type workspaceRelayTicketResponse = workspacerelay.TicketResponse
 func relayRunnerDeps() workspacerelay.HTTPDeps {
 	return workspacerelay.HTTPDeps{
 		RunnerForLease: func(ctx context.Context, reader tenantstore.Reader, id string) (runnerstore.Identity, error) {
-			return (&nativeLeaseCommandReader{Reader: reader, compact: true}).RunnerForLease(ctx, id)
+			return runnerops.NewLeaseCommandReader(reader, "", true).RunnerForLease(ctx, id)
 		},
 		RunnerMatchesLease: runnerIdentityMatchesHeldLease,
 		RunnerExcluded:     runnerExcluded,
@@ -379,7 +380,7 @@ func (s *Service) workspaceOperations(w *workspaceService) *workspacehub.Operati
 			if err != nil || prepared == nil {
 				return workspacehub.PreparedCancellation{}, err
 			}
-			return workspacehub.PreparedCancellation{HasAttempt: prepared.attempt.ID != "", Record: func(ctx context.Context, writer tenantstore.Writer, scope hubscope.NativeScope, lease leasestore.Lease) error {
+			return workspacehub.PreparedCancellation{HasAttempt: prepared.Attempt.ID != "", Record: func(ctx context.Context, writer tenantstore.Writer, scope hubscope.NativeScope, lease leasestore.Lease) error {
 				return s.recordPreparedLeaseCancellation(ctx, writer, scope, lease, prepared)
 			}}, nil
 		},

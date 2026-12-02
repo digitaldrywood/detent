@@ -560,7 +560,7 @@ func (s *Service) prepareOrTransitionNativeIssue(ctx context.Context, scope hubs
 				if stop != nil && (leaseErr != nil || lease.ReleasedAt != nil || !lease.ExpiresAt.After(s.config.Clock().UTC())) {
 					return tracker.ErrLeaseConflict
 				}
-				activeLease = leaseErr == nil && lease.ReleasedAt == nil && lease.ExpiresAt.After(s.config.Clock().UTC()) && (cancellation == nil || cancellation.expired && !cancellation.expiresLease(lease))
+				activeLease = leaseErr == nil && lease.ReleasedAt == nil && lease.ExpiresAt.After(s.config.Clock().UTC()) && (cancellation == nil || cancellation.Expired && !cancellation.ExpiresLease(lease))
 				if leaseErr == nil && (!unchanged || stop != nil) {
 					if err := s.settleHumanWorkflowLease(ctx, w, scope, lease, request, cancellation, stopState); err != nil {
 						return err

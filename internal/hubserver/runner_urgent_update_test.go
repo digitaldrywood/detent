@@ -3,6 +3,7 @@ package hubserver
 import (
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -199,7 +200,15 @@ func TestUrgentRunnerUpdateFleet(t *testing.T) {
 			if err != nil || stored.State != m.state || stored.Update.Receipt.FailureReason != failure.reason {
 				t.Fatalf("runner lost failure: %+v %v", stored, err)
 			}
-			fleet := hostedFleetRunnerView(stored, m.version, map[tracker.ProjectID]bool{f.project.ID: true}, now)
+			fleetSnapshot, _, fleetErr := f.service.readHostedFleetSnapshotTenant(t.Context(), routingCredential3, []appBootstrapProject{{ID: string(f.project.ID), Name: f.project.Name}}, f.project.ID, now)
+			if fleetErr != nil {
+				t.Fatalf("readHostedFleetSnapshotTenant error=%v", fleetErr)
+			}
+			fleetIdx := slices.IndexFunc(fleetSnapshot.Runners, func(runner hostedFleetRunner) bool { return runner.ID == m.runner.binding.RunnerID })
+			if fleetIdx < 0 {
+				t.Fatalf("runner %s missing from fleet snapshot: %+v", m.runner.binding.RunnerID, fleetSnapshot.Runners)
+			}
+			fleet := fleetSnapshot.Runners[fleetIdx]
 			if fleet.Update.Observation.Receipt.FailureReason != failure.reason || fleet.State != m.state {
 				t.Fatalf("fleet lost failure: %+v", fleet)
 			}
@@ -348,7 +357,15 @@ func TestUrgentRunnerUpdateFleet(t *testing.T) {
 			if err != nil || stored.UpdateRequest == nil || *stored.UpdateRequest != *request || stored.Update == nil || !reflect.DeepEqual(stored.Update.Receipt, receipt) {
 				t.Fatalf("routing lost request or historical receipt: %+v error=%v", stored, err)
 			}
-			fleet := hostedFleetRunnerView(stored, reportedVersion, map[tracker.ProjectID]bool{f.project.ID: true}, now)
+			fleetSnapshot, _, fleetErr := f.service.readHostedFleetSnapshotTenant(t.Context(), routingCredential5, []appBootstrapProject{{ID: string(f.project.ID), Name: f.project.Name}}, f.project.ID, now)
+			if fleetErr != nil {
+				t.Fatalf("readHostedFleetSnapshotTenant error=%v", fleetErr)
+			}
+			fleetIdx := slices.IndexFunc(fleetSnapshot.Runners, func(runner hostedFleetRunner) bool { return runner.ID == r.binding.RunnerID })
+			if fleetIdx < 0 {
+				t.Fatalf("runner %s missing from fleet snapshot: %+v", r.binding.RunnerID, fleetSnapshot.Runners)
+			}
+			fleet := fleetSnapshot.Runners[fleetIdx]
 			if fleet.State != wantState || fleet.Update.Desired == nil || *fleet.Update.Desired != *request || fleet.Update.Observation.Receipt.Request != receipt.Request {
 				t.Fatalf("fleet lost effective update routing: %+v", fleet)
 			}

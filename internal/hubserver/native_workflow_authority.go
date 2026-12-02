@@ -80,8 +80,8 @@ func canonicalWorkflowStates(states []tracker.NativeState) []tracker.NativeState
 
 func (s *Service) settleHumanWorkflowLease(ctx context.Context, w tenantstore.Writer, scope hubscope.NativeScope, lease leasestore.Lease, request tracker.Transition, prepared *preparedNativeLeaseCancellation, stopState string) error {
 	fence := leasestore.Fence{LeaseID: lease.LeaseID, FencingToken: lease.FencingToken}
-	if prepared.expiresLease(lease) || !lease.ExpiresAt.After(s.config.Clock().UTC()) {
-		_, err := w.ExpireWithCancellation(ctx, fence, prepared.attemptCancellation())
+	if prepared.ExpiresLease(lease) || !lease.ExpiresAt.After(s.config.Clock().UTC()) {
+		_, err := w.ExpireWithCancellation(ctx, fence, prepared.AttemptCancellation())
 		if errors.Is(err, tracker.ErrStaleFencingToken) {
 			return tracker.ErrLeaseConflict
 		}
@@ -94,10 +94,10 @@ func (s *Service) settleHumanWorkflowLease(ctx context.Context, w tenantstore.Wr
 	if err := (tenantNativeRunEventParticipant{service: s}).validateNativeLeaseMutation(ctx, w, &leaseAuthority, true); err != nil {
 		return err
 	}
-	if prepared == nil || prepared.expired {
+	if prepared == nil || prepared.Expired {
 		return corestore.ErrSerializationFailure
 	}
-	if prepared.attempt.ID == "" {
+	if prepared.Attempt.ID == "" {
 		current, err := w.LatestAttempt(ctx, lease.IssueID)
 		if err != nil && !errors.Is(err, corestore.ErrNotFound) && !errors.Is(err, sql.ErrNoRows) {
 			return err
@@ -106,23 +106,23 @@ func (s *Service) settleHumanWorkflowLease(ctx context.Context, w tenantstore.Wr
 			return corestore.ErrSerializationFailure
 		}
 	}
-	if prepared.attempt.ID != "" {
+	if prepared.Attempt.ID != "" {
 		attempt, err := w.LatestAttempt(ctx, lease.IssueID)
 		if err != nil {
 			return err
 		}
-		if attempt.ID != prepared.attempt.ID || attempt.LeaseID != lease.LeaseID || attempt.FencingToken != lease.FencingToken || attempt.Sequence != prepared.attempt.Sequence || attempt.Status != "running" {
+		if attempt.ID != prepared.Attempt.ID || attempt.LeaseID != lease.LeaseID || attempt.FencingToken != lease.FencingToken || attempt.Sequence != prepared.Attempt.Sequence || attempt.Status != "running" {
 			return leasestore.ErrAttemptConflict
 		}
-		item, err := w.WorkItem(ctx, scope.Project, prepared.workItem.NativeID)
+		item, err := w.WorkItem(ctx, scope.Project, prepared.WorkItem.NativeID)
 		if err != nil {
 			return err
 		}
-		authority := NativeRunEventAuthority{Scope: scope, OrganizationID: scope.Organization, ProjectID: scope.Project, WorkItem: item, Lease: lease, Event: prepared.event}
+		authority := NativeRunEventAuthority{Scope: scope, OrganizationID: scope.Organization, ProjectID: scope.Project, WorkItem: item, Lease: lease, Event: prepared.Event}
 		if err := (tenantNativeRunEventParticipant{service: s}).validateNativeRunEvent(ctx, w, &authority, true); err != nil {
 			return err
 		}
-		event := leasestore.AttemptEvent{ID: attempt.ID, Fence: fence, RunID: attempt.RunID, Sequence: attempt.Sequence + 1, Status: "cancelled", DispatchGeneration: authority.DispatchGeneration, PayloadObjectKey: prepared.payloadReference.Key, PayloadReference: prepared.payloadReference, WorkerCleanupRequired: new(nativeRunCleanupRequired(prepared.event.Data)), Failure: attemptFailureSummary(prepared.event.Data, "cancelled"), Identity: leasestore.NewAttemptIdentity(prepared.event.Data)}
+		event := leasestore.AttemptEvent{ID: attempt.ID, Fence: fence, RunID: attempt.RunID, Sequence: attempt.Sequence + 1, Status: "cancelled", DispatchGeneration: authority.DispatchGeneration, PayloadObjectKey: prepared.PayloadReference.Key, PayloadReference: prepared.PayloadReference, WorkerCleanupRequired: new(nativeRunCleanupRequired(prepared.Event.Data)), Failure: attemptFailureSummary(prepared.Event.Data, "cancelled"), Identity: leasestore.NewAttemptIdentity(prepared.Event.Data)}
 		stored, duplicate, err := w.RecordAttemptEvent(ctx, event)
 		if err != nil {
 			return err
@@ -130,7 +130,7 @@ func (s *Service) settleHumanWorkflowLease(ctx context.Context, w tenantstore.Wr
 		if duplicate || stored.Status != "cancelled" || stored.Sequence != event.Sequence {
 			return leasestore.ErrAttemptConflict
 		}
-		if _, err := w.AppendEvent(ctx, prepared.history); err != nil {
+		if _, err := w.AppendEvent(ctx, prepared.History); err != nil {
 			return err
 		}
 		if err := s.config.NativeRunEvents.ApplyNativeRunEvent(ctx, w, authority); err != nil {

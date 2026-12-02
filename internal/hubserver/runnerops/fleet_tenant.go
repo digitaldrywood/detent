@@ -1,4 +1,4 @@
-package hubserver
+package runnerops
 
 import (
 	"cmp"
@@ -9,10 +9,15 @@ import (
 	"slices"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/hubserver/changelanding"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/projectops"
+	"github.com/digitaldrywood/detent/internal/hubserver/runneradvice"
+	"github.com/digitaldrywood/detent/internal/hubserver/runnerfleet"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/runnerupdate"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
@@ -20,9 +25,9 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-func (s *Service) readHostedRunnerNamesTenant(ctx context.Context, includeActive bool) (map[string]hostedRunnerName, error) {
-	names := map[string]hostedRunnerName{}
-	err := s.config.TenantRepository.ReadTenant(ctx, tracker.OrganizationID(s.appOrganizationID()), corestore.Serving, func(r tenantstore.Reader) error {
+func (s *Service) ReadHostedRunnerNamesTenant(ctx context.Context, includeActive bool) (map[string]HostedRunnerName, error) {
+	names := map[string]HostedRunnerName{}
+	err := s.deps.Repository.ReadTenant(ctx, tracker.OrganizationID(s.deps.AppOrganizationID()), corestore.Serving, func(r tenantstore.Reader) error {
 		reader, ok := r.(runnerstore.FleetReader)
 		if !ok {
 			return errors.New("runner fleet reader unavailable")
@@ -33,7 +38,7 @@ func (s *Service) readHostedRunnerNamesTenant(ctx context.Context, includeActive
 		}
 		for _, row := range rows {
 			if includeActive || row.Removed {
-				names[row.RunnerID] = hostedRunnerName{DisplayName: row.DisplayName, Hostname: row.Hostname}
+				names[row.RunnerID] = HostedRunnerName{DisplayName: row.DisplayName, Hostname: row.Hostname}
 			}
 		}
 		return nil
@@ -41,20 +46,21 @@ func (s *Service) readHostedRunnerNamesTenant(ctx context.Context, includeActive
 	return names, err
 }
 
-func (s *Service) readHostedFleetTenant(ctx context.Context, credential hubapi.APICredential) (hostedFleetResponse, error) {
-	projects, err := s.hostedReadableProjects(ctx, credential)
+func (s *Service) readHostedFleetTenant(ctx context.Context, credential hubapi.APICredential) (HostedFleetResponse, error) {
+	projects, err := s.deps.HostedReadableProjects(ctx, credential)
 	if err != nil {
-		return hostedFleetResponse{}, err
+		return HostedFleetResponse{}, err
 	}
-	now := s.config.Clock().UTC()
-	result, _, err := s.readHostedFleetSnapshotTenant(ctx, credential, projects, "", now)
+	now := s.deps.Clock().UTC()
+	result, _, err := s.ReadHostedFleetSnapshotTenant(ctx, credential, projects, "", now)
 	if err != nil {
-		return hostedFleetResponse{}, err
+		return HostedFleetResponse{}, err
 	}
-	if s.database.plansService().Plans() != nil {
-		entitlement, readErr := hubapi.FeatureResult(s.database.plansService().Entitlement(ctx, nil, now))
+	plans := s.deps.PlansService()
+	if plans.Plans() != nil {
+		entitlement, readErr := hubapi.FeatureResult(plans.Entitlement(ctx, nil, now))
 		if readErr != nil {
-			return hostedFleetResponse{}, readErr
+			return HostedFleetResponse{}, readErr
 		}
 		if !slices.Contains(entitlement.Features, "native_execution") {
 			for index := range result.Runners {
@@ -75,7 +81,7 @@ func (s *Service) readHostedFleetTenant(ctx context.Context, credential hubapi.A
 	return result, err
 }
 
-func (s *Service) readHostedFleetSnapshotTenant(ctx context.Context, credential hubapi.APICredential, projects []appBootstrapProject, selectedProject tracker.ProjectID, now time.Time) (hostedFleetResponse, []scopedProviderAccount, error) {
+func (s *Service) ReadHostedFleetSnapshotTenant(ctx context.Context, credential hubapi.APICredential, projects []BootstrapProject, selectedProject tracker.ProjectID, now time.Time) (HostedFleetResponse, []runnerfleet.ProviderAccount, error) {
 	visible := map[tracker.ProjectID]bool{}
 	manageable := map[tracker.ProjectID]bool{}
 	names := map[tracker.ProjectID]string{}
@@ -87,19 +93,19 @@ func (s *Service) readHostedFleetSnapshotTenant(ctx context.Context, credential 
 		manageable[tracker.ProjectID(project.ID)] = project.CanManageRunners
 	}
 	if selectedProject != "" && !visible[selectedProject] {
-		return hostedFleetResponse{}, nil, operatortool.ErrAccessDenied
+		return HostedFleetResponse{}, nil, operatortool.ErrAccessDenied
 	}
-	reservations := []scopedProviderAccount{}
+	reservations := []runnerfleet.ProviderAccount{}
 	type fleetSpriteSource struct {
 		runner runnerauth.Runner
-		facts  machineSpriteFacts
+		facts  runnerfleet.MachineSpriteFacts
 	}
 	sprites := []fleetSpriteSource{}
-	result := hostedFleetResponse{Runners: []hostedFleetRunner{}, RunnerNames: map[string]hostedRunnerName{}, Current: detentVersion(s.config.Version), MinimumRunnerVersion: minimumRunnerVersion(s.config.Version)}
+	result := HostedFleetResponse{Runners: []HostedFleetRunner{}, RunnerNames: map[string]HostedRunnerName{}, Current: s.deps.DetentVersion(s.deps.Version), MinimumRunnerVersion: runnerupdate.MinimumVersion(s.deps.Version)}
 	read := func(r tenantstore.Reader) error {
 		if selectedProject != "" {
-			scope := hubscope.NativeScope{Organization: tracker.OrganizationID(s.appOrganizationID()), Project: selectedProject, Credential: credential}
-			if err := s.authorizeAccessScope(ctx, r, scope, false); err != nil {
+			scope := hubscope.NativeScope{Organization: tracker.OrganizationID(s.deps.AppOrganizationID()), Project: selectedProject, Credential: credential}
+			if err := s.deps.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 				return err
 			}
 		}
@@ -114,7 +120,7 @@ func (s *Service) readHostedFleetSnapshotTenant(ctx context.Context, credential 
 			}
 			for _, name := range names {
 				if name.Removed {
-					result.RunnerNames[name.RunnerID] = hostedRunnerName{DisplayName: name.DisplayName, Hostname: name.Hostname}
+					result.RunnerNames[name.RunnerID] = HostedRunnerName{DisplayName: name.DisplayName, Hostname: name.Hostname}
 				}
 			}
 		}
@@ -156,7 +162,7 @@ func (s *Service) readHostedFleetSnapshotTenant(ctx context.Context, credential 
 		})
 		for _, lease := range leases {
 			if lease.Reservation != nil {
-				reservations = append(reservations, scopedProviderAccount{runnerID: lease.RunnerID, Report: lease.Reservation.Report})
+				reservations = append(reservations, runnerfleet.ProviderAccount{RunnerID: lease.RunnerID, Report: lease.Reservation.Report})
 			}
 		}
 		runnerLeases := map[string][]runnerauth.RunnerLease{}
@@ -164,7 +170,7 @@ func (s *Service) readHostedFleetSnapshotTenant(ctx context.Context, credential 
 		for _, lease := range leases {
 			key := string(lease.Lease.ID)
 			if lease.LandingCapacity > 0 {
-				if group := landingCapacityKey(lease.MachineID, string(lease.Lease.ProjectID), lease.SessionID); group != "" {
+				if group := changelanding.LandingCapacityKey(lease.MachineID, string(lease.Lease.ProjectID), lease.SessionID); group != "" {
 					key = group
 				}
 			}
@@ -174,10 +180,10 @@ func (s *Service) readHostedFleetSnapshotTenant(ctx context.Context, credential 
 			hostSlots[lease.MachineID][key] = true
 			runnerLeases[lease.RunnerID] = append(runnerLeases[lease.RunnerID], lease.Lease)
 		}
-		providerViews := tenantFleetProviderViews(records, leases, now)
+		providerViews := TenantFleetProviderViews(records, leases, now)
 		for _, record := range records {
 			identity, machine := record.Identity, record.Machine
-			runner := runnerFromFleetRecord(record, now, urgent)
+			runner := RunnerFromFleetRecord(record, now, urgent)
 			if selectedProject != "" && !runner.AllowsProject(selectedProject) {
 				continue
 			}
@@ -196,7 +202,7 @@ func (s *Service) readHostedFleetSnapshotTenant(ctx context.Context, credential 
 
 			view := hostedFleetRunnerView(runner, machine.Version, visible, now)
 			view.HasHeartbeat = identity.LastHeartbeatAt.After(identity.CreatedAt)
-			view.ClaimRefusalReason = runnerClaimRefusal(minimumRunnerVersion(s.config.Version), machine.Version)
+			view.ClaimRefusalReason = runnerupdate.ClaimRefusal(runnerupdate.MinimumVersion(s.deps.Version), machine.Version)
 			view.Revision = identity.Revision
 			routing := runner.Routing
 			routing.UpdateRequest = nil
@@ -272,7 +278,7 @@ func (s *Service) readHostedFleetSnapshotTenant(ctx context.Context, credential 
 				capacity.Projects[project] = projectCapacity
 			}
 			view.Capacity = &capacity
-			view.ProjectCheckouts = map[tracker.ProjectID]hostedRunnerCheckout{}
+			view.ProjectCheckouts = map[tracker.ProjectID]HostedRunnerCheckout{}
 			for project, checks := range record.Checks {
 				if !visible[project] || identity.Scope != "organization" && !slices.Contains(identity.ProjectIDs, project) {
 					continue
@@ -285,39 +291,39 @@ func (s *Service) readHostedFleetSnapshotTenant(ctx context.Context, credential 
 				} else if checks.Checkout == "passed" && checks.Setup == "passed" {
 					status = "ready"
 				}
-				view.ProjectCheckouts[project] = hostedRunnerCheckout{Status: status, Message: checks.CheckoutMessage, FixCommand: checks.CheckoutFix}
+				view.ProjectCheckouts[project] = HostedRunnerCheckout{Status: status, Message: checks.CheckoutMessage, FixCommand: checks.CheckoutFix}
 			}
 			result.Runners = append(result.Runners, view)
-			sprites = append(sprites, fleetSpriteSource{runner: runner, facts: spriteFactsForMachine(machine)})
+			sprites = append(sprites, fleetSpriteSource{runner: runner, facts: projectops.SpriteFactsForMachine(machine)})
 		}
 		return nil
 	}
-	organization := tracker.OrganizationID(s.appOrganizationID())
+	organization := tracker.OrganizationID(s.deps.AppOrganizationID())
 	var err error
-	if repository, ok := s.config.TenantRepository.(tenantstore.SnapshotRepository); ok {
+	if repository, ok := s.deps.Repository.(tenantstore.SnapshotRepository); ok {
 		err = repository.ReadTenantSnapshot(ctx, organization, corestore.Serving, read)
 	} else if selectedProject != "" {
-		return hostedFleetResponse{}, nil, operatortool.ErrServiceUnavailable
+		return HostedFleetResponse{}, nil, operatortool.ErrServiceUnavailable
 	} else {
-		err = s.config.TenantRepository.ReadTenant(ctx, organization, corestore.Serving, read)
+		err = s.deps.Repository.ReadTenant(ctx, organization, corestore.Serving, read)
 	}
 	if err != nil {
-		return hostedFleetResponse{}, nil, fmt.Errorf("read tenant fleet: %w", err)
+		return HostedFleetResponse{}, nil, fmt.Errorf("read tenant fleet: %w", err)
 	}
 	spriteContext, cancelSprites := context.WithTimeout(ctx, 5*time.Second)
 	defer cancelSprites()
 	for index, source := range sprites {
 		if err := s.hostedFleetSprite(ctx, spriteContext, credential, &result.Runners[index], source.runner, source.facts, visible); err != nil {
-			return hostedFleetResponse{}, nil, fmt.Errorf("read runner sprite: %w", err)
+			return HostedFleetResponse{}, nil, fmt.Errorf("read runner sprite: %w", err)
 		}
 	}
-	slices.SortFunc(result.Runners, func(a, b hostedFleetRunner) int {
+	slices.SortFunc(result.Runners, func(a, b HostedFleetRunner) int {
 		return cmp.Or(cmp.Compare(a.DisplayName, b.DisplayName), cmp.Compare(a.ID, b.ID))
 	})
 	return result, reservations, nil
 }
 
-func runnerFromFleetRecord(record runnerstore.FleetRecord, now time.Time, urgent runnerstore.UrgentUpdate) runnerauth.Runner {
+func RunnerFromFleetRecord(record runnerstore.FleetRecord, now time.Time, urgent runnerstore.UrgentUpdate) runnerauth.Runner {
 	identity, machine := record.Identity, record.Machine
 	runner := runnerauth.Runner{
 		Binding:          runnerauth.Binding{RunnerID: identity.RunnerID, MachineID: identity.MachineID},
@@ -368,8 +374,8 @@ func runnerFromFleetRecord(record runnerstore.FleetRecord, now time.Time, urgent
 		runner.Health = "offline"
 	}
 	runner.ConnectionHealth = runner.Health
-	applyUrgentRunnerRouting(&runner, urgentRunnerUpdate{Revision: urgent.Revision, Request: urgent.Request}, machine.Version)
-	applyRunnerProblemView(&runner, machine.SpriteName, now)
+	runnerupdate.ApplyUrgentRouting(&runner, runnerupdate.UrgentUpdate{Revision: urgent.Revision, Request: urgent.Request}, machine.Version)
+	runnerfleet.ApplyProblemView(&runner, machine.SpriteName, now)
 	return runner
 }
 
@@ -382,7 +388,7 @@ func tenantFleetAccountKey(runner string, report providercapacity.Report) tenant
 	return tenantFleetAccount{provider: report.Provider, runner: runner, alias: report.AccountAlias}
 }
 
-func tenantFleetProviderViews(records []runnerstore.FleetRecord, leases []runnerstore.FleetLease, now time.Time) map[string][]providercapacity.View {
+func TenantFleetProviderViews(records []runnerstore.FleetRecord, leases []runnerstore.FleetLease, now time.Time) map[string][]providercapacity.View {
 	type account struct {
 		limit, used int
 		state       string
@@ -397,7 +403,7 @@ func tenantFleetProviderViews(records []runnerstore.FleetRecord, leases []runner
 		for _, report := range record.Reports {
 			key := tenantFleetAccountKey(record.Identity.RunnerID, report)
 			a := accounts[key]
-			a.limit = providerConcurrencyLimit(a.limit, report.MaxConcurrent)
+			a.limit = runnerfleet.ProviderConcurrencyLimit(a.limit, report.MaxConcurrent)
 			state := report.State(now)
 			if a.state != "exhausted" && (state == "exhausted" || a.state != "unknown") {
 				a.state = state
@@ -421,7 +427,7 @@ func tenantFleetProviderViews(records []runnerstore.FleetRecord, leases []runner
 		}
 		key := tenantFleetAccountKey(lease.RunnerID, reservation.Report)
 		if reservation.Backend == "git" && reservation.Role == "merge" {
-			group := landingCapacityKey(lease.MachineID, string(lease.Lease.ProjectID), lease.SessionID)
+			group := changelanding.LandingCapacityKey(lease.MachineID, string(lease.Lease.ProjectID), lease.SessionID)
 			if group != "" {
 				group += "/" + lease.RunnerID
 				if groups[group] == nil {
@@ -436,7 +442,7 @@ func tenantFleetProviderViews(records []runnerstore.FleetRecord, leases []runner
 		a := accounts[key]
 		a.used++
 		if !fresh[lease.RunnerID+"\x00"+reservation.Report.Provider+"\x00"+reservation.Report.Backend+"\x00"+reservation.Report.AccountAlias+"\x00"+reservation.Report.SharedAccountAlias+"\x00"+reservation.Model] {
-			a.limit = providerConcurrencyLimit(a.limit, reservation.Report.MaxConcurrent)
+			a.limit = runnerfleet.ProviderConcurrencyLimit(a.limit, reservation.Report.MaxConcurrent)
 		}
 		accounts[key] = a
 	}
@@ -445,7 +451,7 @@ func tenantFleetProviderViews(records []runnerstore.FleetRecord, leases []runner
 		for _, report := range record.Reports {
 			a := accounts[tenantFleetAccountKey(record.Identity.RunnerID, report)]
 			view := providercapacity.View{Report: report, Used: a.used, State: a.state, Reason: "Declared provider concurrency is available"}
-			view.MaxConcurrent = providerConcurrencyLimit(report.MaxConcurrent, a.limit)
+			view.MaxConcurrent = runnerfleet.ProviderConcurrencyLimit(report.MaxConcurrent, a.limit)
 			ownState := report.State(now)
 			if ownState == "exhausted" || ownState == "unknown" && view.State != "exhausted" {
 				view.State = ownState
@@ -464,18 +470,18 @@ func tenantFleetProviderViews(records []runnerstore.FleetRecord, leases []runner
 	return views
 }
 
-func (s *Service) readHostedRunnerHostHistoryTenant(ctx context.Context, credential hubapi.APICredential, runnerID string, from, to time.Time) ([]runnerHostHour, error) {
+func (s *Service) readHostedRunnerHostHistoryTenant(ctx context.Context, credential hubapi.APICredential, runnerID string, from, to time.Time) ([]runneradvice.HostHour, error) {
 	if runnerID == "" {
 		return nil, hubapi.NativePublicInvalid("Runner ID is required for host history")
 	}
-	projects, err := s.hostedReadableProjects(ctx, credential)
+	projects, err := s.deps.HostedReadableProjects(ctx, credential)
 	if err != nil {
 		return nil, err
 	}
 	if credential.HostedRole == "reporter" {
 		return nil, hubapi.NativeNotFound()
 	}
-	err = s.config.TenantRepository.ReadTenant(ctx, tracker.OrganizationID(s.appOrganizationID()), corestore.Serving, func(r tenantstore.Reader) error {
+	err = s.deps.Repository.ReadTenant(ctx, tracker.OrganizationID(s.deps.AppOrganizationID()), corestore.Serving, func(r tenantstore.Reader) error {
 		total := 0
 		after := tracker.ProjectID("")
 		for {
@@ -508,10 +514,10 @@ func (s *Service) readHostedRunnerHostHistoryTenant(ctx context.Context, credent
 	if err != nil {
 		return nil, err
 	}
-	return s.readRunnerHostHistory(ctx, tracker.OrganizationID(s.appOrganizationID()), runnerID, from, to)
+	return s.deps.ReadRunnerHostHistory(ctx, tracker.OrganizationID(s.deps.AppOrganizationID()), runnerID, from, to)
 }
 
-func hostedRunnerEditRefusal(role string, identity runnerstore.Identity, running []tracker.ProjectID, projects []appBootstrapProject, manageable map[tracker.ProjectID]bool, names map[tracker.ProjectID]string) string {
+func hostedRunnerEditRefusal(role string, identity runnerstore.Identity, running []tracker.ProjectID, projects []BootstrapProject, manageable map[tracker.ProjectID]bool, names map[tracker.ProjectID]string) string {
 	const refusal = "Runner changes need manage_runner on every allowed project and every project with running work; ask an owner or admin"
 	if role != "member" {
 		return refusal

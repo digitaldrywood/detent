@@ -64,10 +64,6 @@ func (s *Service) readRunnerRouting(ctx context.Context, scope hubscope.NativeSc
 
 type runnerRoutingRequest runnerfleet.RunnerRoutingRequest
 
-func (request runnerRoutingRequest) effective(current runnerauth.Routing) runnerauth.RoutingChange {
-	return runnerfleet.RunnerRoutingRequest(request).Effective(current)
-}
-
 func (s *Service) updateRunnerRouting(c echo.Context) error {
 	return s.runnerRoutingDeps().UpdateRunnerRouting(c)
 }
@@ -133,8 +129,6 @@ func runnerIdentityMatchesHeldLease(identity runnerstore.Identity, organization 
 func (s *Service) validateRunnerLeaseTenant(ctx context.Context, scope hubscope.NativeScope, leaseID tracker.LeaseID, fencing tracker.FencingToken) (runnerauth.Runner, error) {
 	return s.runnerRoutingDeps().ValidateRunnerLeaseTenant(ctx, scope, leaseID, fencing)
 }
-
-var errLeaseSelectorUnbound = runnerfleet.ErrLeaseSelectorUnbound
 
 func (s *Service) checkLegacyLeaseSelector(ctx context.Context, scope hubscope.NativeScope, leaseID tracker.LeaseID) error {
 	return s.runnerRoutingDeps().CheckLegacyLeaseSelector(ctx, scope, leaseID)
@@ -636,10 +630,6 @@ func claimCandidateCursor(candidate claimstore.Candidate) claimstore.CandidateCu
 	return claimapi.ClaimCandidateCursor(candidate)
 }
 
-func readTenantProviderReservation(ctx context.Context, r claimstore.Reader, lease tracker.LeaseID) (claimstore.ProviderReservation, bool, error) {
-	return claimapi.ReadTenantProviderReservation(ctx, r, lease)
-}
-
 func (s *Service) readNativeClaimPlan(ctx context.Context, scope hubscope.NativeScope, request tracker.NativeClaim, now time.Time) (hubrecords.NativeClaimPlan, error) {
 	return s.runnerClaimDeps().ReadNativeClaimPlan(ctx, scope, request, now)
 }
@@ -718,7 +708,7 @@ func (s *Service) trackerAPIError(c echo.Context, err error) error {
 
 func (s *Service) prepareRunnerClaimCancellation(ctx context.Context, scope hubscope.NativeScope, item int64, includeReleased bool) (*leasestore.AttemptCancellation, error) {
 	prepared, err := s.prepareExpiredNativeLeaseCancellation(ctx, scope, item, includeReleased)
-	return prepared.attemptCancellation(), err
+	return prepared.AttemptCancellation(), err
 }
 
 func evaluateRunnerClaimContract(plan hubrecords.NativeClaimPlan) (claimapi.ContractEvaluation, error) {

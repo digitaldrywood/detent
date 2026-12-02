@@ -216,7 +216,7 @@ func (s *Service) prepareChangeLeaseCancellation(ctx context.Context, scope hubs
 		return nil, err
 	}
 	return func(ctx context.Context, w tenantstore.Writer, scope hubscope.NativeScope, lease leasestore.Lease, request tracker.Transition, stopState string, clock func() time.Time) error {
-		if !prepared.expiresLease(lease) && lease.ExpiresAt.After(clock().UTC()) {
+		if !prepared.ExpiresLease(lease) && lease.ExpiresAt.After(clock().UTC()) {
 			return tracker.ErrLeaseConflict
 		}
 		return s.settleHumanWorkflowLease(ctx, w, scope, lease, request, prepared, stopState)

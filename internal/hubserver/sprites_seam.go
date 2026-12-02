@@ -9,7 +9,6 @@ import (
 
 var errSpriteNameTaken = sprites.ErrNameTaken
 var errSpriteNamesExhausted = sprites.ErrNamesExhausted
-var errSpritesValidation = sprites.ErrValidation
 var errSpritesTokenRejected = sprites.ErrTokenRejected
 var errSpritesBilling = sprites.ErrBilling
 

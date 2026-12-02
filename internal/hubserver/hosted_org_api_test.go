@@ -500,12 +500,14 @@ func TestHostedFleetVisibility(t *testing.T) {
 			}
 		})
 		var denied *pgconn.PgError
-		if _, err := f.service.hostedFleetUsage(t.Context()); !errors.As(err, &denied) || denied.Code != "42501" || !strings.Contains(denied.Message, "hosted_usage_counters") {
+		if _, err := f.service.hostedPlanUsageTenant(t.Context()); !errors.As(err, &denied) || denied.Code != "42501" || !strings.Contains(denied.Message, "hosted_usage_counters") {
 			t.Fatalf("full fleet quota read = %v, want unavailable collaboration accounting", err)
 		}
 		f.api(t, "owner", http.MethodGet, browserHostedOrganizationBase+"/fleet", nil, http.StatusInternalServerError)
 		for _, account := range []string{"owner", "viewer"} {
-			var names hostedRunnerNamesResponse
+			var names struct {
+				RunnerNames map[string]hostedRunnerName `json:"runner_names"`
+			}
 			browserHostedDecode(t, f.api(t, account, http.MethodGet, browserHostedOrganizationBase+"/fleet?include=names", nil, http.StatusOK), &names)
 			if len(names.RunnerNames) != len(wantNames) {
 				t.Fatalf("names require quota accounting: %#v", names)

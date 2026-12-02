@@ -23,6 +23,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/runnerops"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
@@ -138,7 +139,7 @@ func TestLeaseRenewalReturnsItsCommittedSnapshot(t *testing.T) {
 				if err != nil || !row.Policy.Enabled || row.Policy.TotalMicros == nil || *row.Policy.TotalMicros != 0 {
 					t.Fatalf("ordinary enabled policy project=%s row=%+v error=%v", project, row, err)
 				}
-				ordinary := &nativeLeaseCommandReader{Reader: r, project: "prj_runner"}
+				ordinary := runnerops.NewLeaseCommandReader(r, "prj_runner", false)
 				if _, err := ordinary.Lease(t.Context(), before.LeaseID); err != nil {
 					return err
 				}
