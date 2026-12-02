@@ -1,4 +1,4 @@
-//go:build hostedbrowser
+//go:build detent_hostedpreview
 
 package hubserver
 
