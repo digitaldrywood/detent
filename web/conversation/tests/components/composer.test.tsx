@@ -237,6 +237,21 @@ describe("composer slash help and skills", () => {
     expect(within(dialog).getByText("Shift+Enter")).toBeTruthy();
     expect(onSend).not.toHaveBeenCalled();
   });
+  it("filters by name, runs the highlighted command on Enter and leaves no token in the draft", async () => {
+    const custom = vi.fn();
+    const other = vi.fn();
+    const { textarea, onChange, onSend } = setup({ value: "", slashCommands: [{ name: "custom", description: "Surface command", run: custom }, { name: "other", description: "Another", run: other }] });
+    await setComposerText(textarea, "/cus");
+    const menu = screen.getByRole("listbox", { name: "Slash commands" });
+    const options = within(menu).getAllByRole("option");
+    expect(options).toHaveLength(1);
+    expect(options[0]?.getAttribute("aria-selected")).toBe("true");
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    expect(custom).toHaveBeenCalledTimes(1);
+    expect(other).not.toHaveBeenCalled();
+    expect(onSend).not.toHaveBeenCalled();
+    await waitFor(() => expect(onChange).toHaveBeenLastCalledWith(""));
+  });
   it("shows invocable project skills, inserts their native form, and reserves command names", async () => {
     const skill = { name: "review", description: "Review the work", path: "/repo/.agents/skills/review/SKILL.md", enabled: true, invocation: "$review" };
     const { textarea, onChange, onSend } = setup({ value: "", skills: [skill, { ...skill, name: "hidden", userInvocable: false }, { ...skill, name: "disabled", enabled: false }, { ...skill, name: "MODEL" }, { ...skill, name: "plan" }], slashCommands: [{ name: "plan", description: "Plan this work", run: vi.fn() }] });

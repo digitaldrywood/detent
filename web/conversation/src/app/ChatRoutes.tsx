@@ -63,37 +63,10 @@ import { runNarrowComposerTransition } from "./lib/draftHeroTransition.ts";
 import { expectedOwner, isActive } from "./lib/execution.ts";
 import { hubPath } from "../runtime/basePath.ts";
 import { usePageTitle } from "./pageTitle.ts";
+import { generalChatChoices, generalChatPreferences, linkedChatChoices } from "./lib/lunaChat.ts";
 
 import { useShell } from "./App.tsx";
 
-function hasLunaCoordinator(choices: PreferenceChoices | undefined): boolean {
-  return choices?.models.some((choice) => choice.id === "gpt-6-luna" && choice.provider === "openai") ?? false;
-}
-
-function generalChatChoices(choices: PreferenceChoices | undefined): PreferenceChoices | undefined {
-  if (choices === undefined || !hasLunaCoordinator(choices)) return choices;
-  return {
-    ...choices,
-    models: choices.models.filter((choice) => choice.id === AUTO_PREFERENCE || choice.id === "gpt-6-luna"),
-    efforts: choices.efforts.filter((choice) => [AUTO_PREFERENCE, "low", "medium"].includes(choice.id)),
-  };
-}
-
-function linkedChatChoices(choices: PreferenceChoices | undefined): PreferenceChoices | undefined {
-  if (choices === undefined || !hasLunaCoordinator(choices)) return choices;
-  return { ...choices, models: choices.models.filter((choice) => choice.id !== "gpt-6-luna") };
-}
-
-function generalChatPreferences(preferences: TurnPreferences, choices: PreferenceChoices | undefined): TurnPreferences {
-  if (!hasLunaCoordinator(choices)) return preferences;
-  return {
-    ...preferences,
-    model: [AUTO_PREFERENCE, "gpt-6-luna"].includes(preferences.model) ? preferences.model : AUTO_PREFERENCE,
-    reasoning_effort: [AUTO_PREFERENCE, "low", "medium"].includes(preferences.reasoning_effort)
-      ? preferences.reasoning_effort
-      : AUTO_PREFERENCE,
-  };
-}
 export function NewChat({ projectId }: { projectId?: string }): React.ReactElement {
   const speech = useConversationSpeech("draft");
   const client = useClient();

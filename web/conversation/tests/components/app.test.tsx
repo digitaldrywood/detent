@@ -853,6 +853,36 @@ describe("the conversation shell", () => {
     expect(await screen.findByTestId("hero-headline")).toBeDefined();
   }, 30_000);
 
+  it("sends the root path to the Work board", async () => {
+    const { router } = await mountApp({ path: "/" });
+    await waitFor(() => expect(router.state.location.pathname).toBe("/work"));
+  });
+
+  it("collapses and restores the sidebar from its keybinding and names the toggle", async () => {
+    await mountApp();
+    await screen.findByLabelText("Message");
+    const wrapper = document.querySelector("[data-slot='sidebar-wrapper']");
+    expect(screen.getByRole("button", { name: "Toggle main sidebar" })).toBeTruthy();
+    expect(wrapper?.getAttribute("data-sidebar-state")).toBe("expanded");
+    fireEvent.keyDown(window, { key: "b", code: "KeyB", ctrlKey: true });
+    await waitFor(() => expect(wrapper?.getAttribute("data-sidebar-state")).toBe("collapsed"));
+    fireEvent.keyDown(window, { key: "b", code: "KeyB", ctrlKey: true });
+    await waitFor(() => expect(wrapper?.getAttribute("data-sidebar-state")).toBe("expanded"));
+  });
+
+  it("opens the right panel launcher on a draft chat and says why a surface is unavailable", async () => {
+    await mountApp();
+    await screen.findByLabelText("Message");
+    const toggle = screen.getByLabelText(/^Toggle right panel/);
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-pressed")).toBe("true");
+    const launcher = await screen.findByLabelText("Open a surface");
+    expect(within(launcher).getByText("Not available on Detent Cloud yet.")).toBeTruthy();
+    expect(within(launcher).getByText("Link an issue to get a worktree.")).toBeTruthy();
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+  });
+
   // A viewer reads the chat and is offered nothing that would write.
   it("gives a read-only viewer the transcript and none of the controls", async () => {
     let conversationId = "";
