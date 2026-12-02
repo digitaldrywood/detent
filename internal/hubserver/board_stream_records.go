@@ -210,7 +210,7 @@ func (s *Service) dashboardBoardRecordPage(ctx context.Context, d *dashboardDeli
 		return false, err
 	}
 	frame.CountsIndependent = true
-	if summary.ChangeSequence != head || summary.GrantVersion != frame.GrantVersion {
+	if summary.ChangeSequence < head || summary.GrantVersion != frame.GrantVersion {
 		frame.Gap, frame.Sequence, frame.GrantVersion, frame.Deltas = true, summary.ChangeSequence, summary.GrantVersion, []tracker.NativeBoardDelta{}
 	}
 	raw, err := json.Marshal(frame)
@@ -221,7 +221,7 @@ func (s *Service) dashboardBoardRecordPage(ctx context.Context, d *dashboardDeli
 		return false, nil
 	}
 	sub.sequence, sub.initial, sub.grantVersion = frame.Sequence, false, frame.GrantVersion
-	return !frame.Gap && frame.Sequence < head, nil
+	return !frame.Gap && frame.Sequence < max(head, summary.ChangeSequence), nil
 }
 
 func (s *Service) boardDeltaUnchangedForViewer(ctx context.Context, scope hubscope.NativeScope, delta tracker.NativeBoardDelta, stored [2]tracker.NativeIssue) (bool, error) {
