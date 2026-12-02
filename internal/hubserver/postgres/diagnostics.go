@@ -12,6 +12,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/diagnosticstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgquery"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/reportrecords"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -27,7 +28,7 @@ func (s *session) DiagnosticsSnapshot(ctx context.Context, projects []tracker.Pr
 	rows, err := s.db.Query(ctx, `WITH open_issues AS MATERIALIZED (SELECT i.id FROM issues i WHERE i.organization_id=$1 AND i.project_id=ANY($2) AND NOT i.archived ORDER BY i.project_id,i.workflow_state_name,i.id LIMIT $5
 ),selected AS MATERIALIZED (SELECT c.id,i.project_id,i.native_id,coalesce(i.workflow_state_name,'') AS state,i.native_created_at FROM open_issues c CROSS JOIN LATERAL (SELECT * FROM issues i WHERE i.organization_id=$1 AND i.id=c.id LIMIT 1) i
  WHERE $4='' OR i.actor_principal_id=$4 ORDER BY c.id LIMIT $3
-) SELECT 0 AS id,'' AS project_id,'' AS native_id,'' AS state,'epoch'::timestamptz AS native_created_at,(SELECT count(*) FROM open_issues)>=$5 AS clipped UNION ALL SELECT s.*,false FROM selected s ORDER BY id`, s.organization, ids, diagnosticstore.Limit+1, principal, maxOverviewCandidateRows+1)
+) SELECT 0 AS id,'' AS project_id,'' AS native_id,'' AS state,'epoch'::timestamptz AS native_created_at,(SELECT count(*) FROM open_issues)>=$5 AS clipped UNION ALL SELECT s.*,false FROM selected s ORDER BY id`, s.organization, ids, diagnosticstore.Limit+1, principal, reportrecords.MaxOverviewCandidateRows+1)
 	if err != nil {
 		return out, mapError(ctx, err)
 	}
@@ -59,7 +60,7 @@ func (s *session) DiagnosticsSnapshot(ctx context.Context, projects []tracker.Pr
 	if now.After(eventTo) {
 		eventTo = now.Add(time.Microsecond)
 	}
-	transitions, transitionsClipped, err := s.diagnosticEvents(ctx, `SELECT e.* FROM collaboration_events e WHERE e.organization_id=$1 AND e.project_id=ANY($2) AND e.type='workflow.transitioned' AND e.recorded_at>=$3 AND e.recorded_at<$4 ORDER BY e.project_id DESC,e.recorded_at DESC,e.sequence DESC,e.id DESC LIMIT $7`, `(SELECT count(*) FROM discovered)>=$7`, ids, from, eventTo, diagnosticstore.Limit, principal, maxOverviewCandidateRows+1)
+	transitions, transitionsClipped, err := s.diagnosticEvents(ctx, `SELECT e.* FROM collaboration_events e WHERE e.organization_id=$1 AND e.project_id=ANY($2) AND e.type='workflow.transitioned' AND e.recorded_at>=$3 AND e.recorded_at<$4 ORDER BY e.project_id DESC,e.recorded_at DESC,e.sequence DESC,e.id DESC LIMIT $7`, `(SELECT count(*) FROM discovered)>=$7`, ids, from, eventTo, diagnosticstore.Limit, principal, reportrecords.MaxOverviewCandidateRows+1)
 	if err != nil {
 		return out, err
 	}
@@ -84,7 +85,7 @@ func (s *session) DiagnosticsSnapshot(ctx context.Context, projects []tracker.Pr
 SELECT l.lease_id,l.acquired_at,least(coalesce(l.released_at,l.expires_at),l.expires_at) AS finished_at FROM windowed w CROSS JOIN LATERAL (SELECT * FROM leases l WHERE l.organization_id=$1 AND l.lease_id=w.lease_id LIMIT 1) l
 CROSS JOIN LATERAL (SELECT i.project_id,i.actor_principal_id FROM issues i WHERE i.organization_id=$1 AND i.id=l.issue_id LIMIT 1) i
 WHERE i.project_id=ANY($2) AND ($6='' OR i.actor_principal_id=$6) AND l.acquired_at<$4 AND least(coalesce(l.released_at,l.expires_at),l.expires_at)>$3 ORDER BY l.acquired_at,l.lease_id LIMIT $5
-) SELECT '' AS lease_id,$3::timestamptz AS acquired_at,$3::timestamptz AS finished_at,EXISTS(SELECT 1 FROM lease_machines WHERE depth>$8) OR (SELECT count(*) FROM windowed)>=$7 AS clipped UNION ALL SELECT s.*,false FROM selected s ORDER BY acquired_at,lease_id`, s.organization, ids, from, to, diagnosticstore.Limit+1, principal, maxOverviewCandidateRows+1, maxReportProjects)
+) SELECT '' AS lease_id,$3::timestamptz AS acquired_at,$3::timestamptz AS finished_at,EXISTS(SELECT 1 FROM lease_machines WHERE depth>$8) OR (SELECT count(*) FROM windowed)>=$7 AS clipped UNION ALL SELECT s.*,false FROM selected s ORDER BY acquired_at,lease_id`, s.organization, ids, from, to, diagnosticstore.Limit+1, principal, reportrecords.MaxOverviewCandidateRows+1, reportrecords.MaxReportProjects)
 	if err != nil {
 		return out, mapError(ctx, err)
 	}
@@ -280,7 +281,7 @@ const diagnosticsLandingCandidatesQuery = `WITH landed AS MATERIALIZED (SELECT c
 ) entry ON true ORDER BY landed_at DESC,id DESC`
 
 func (s *session) diagnosticLandings(ctx context.Context, projects []string, from, to time.Time, principal string, out *diagnosticstore.Snapshot) error {
-	rows, err := s.db.Query(ctx, diagnosticsLandingCandidatesQuery, s.organization, projects, from, to, diagnosticstore.AttemptLimit+1, principal, maxOverviewCandidateRows+1)
+	rows, err := s.db.Query(ctx, diagnosticsLandingCandidatesQuery, s.organization, projects, from, to, diagnosticstore.AttemptLimit+1, principal, reportrecords.MaxOverviewCandidateRows+1)
 	if err != nil {
 		return mapError(ctx, err)
 	}

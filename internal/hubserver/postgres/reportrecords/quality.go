@@ -1,4 +1,4 @@
-package postgres
+package reportrecords
 
 import (
 	"context"
@@ -8,34 +8,35 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgcore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgquery"
 	"github.com/digitaldrywood/detent/internal/hubserver/reportstore"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-func (s *session) ReadEscapeFacts(ctx context.Context, query reportstore.OverviewQuery) ([]reportstore.EscapeFact, error) {
-	args, err := s.reportQueryArgs(query)
+func ReadEscapeFacts(ctx context.Context, tx pgcore.Transaction, query reportstore.OverviewQuery) ([]reportstore.EscapeFact, error) {
+	args, err := reportQueryArgs(tx, query)
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.db.Query(ctx, `SELECT i.project_id,i.native_id,c.id,coalesce(e.version_id,''),e.created_at,e.actor_kind,e.actor_principal_id,f.occurrence_id,f.kind,f.cause,f.observed_at,f.instance_id,f.human_override
+	rows, err := tx.DB.Query(ctx, `SELECT i.project_id,i.native_id,c.id,coalesce(e.version_id,''),e.created_at,e.actor_kind,e.actor_principal_id,f.occurrence_id,f.kind,f.cause,f.observed_at,f.instance_id,f.human_override
 FROM report_escape_facts f JOIN change_evidence e ON e.organization_id=f.organization_id AND e.change_id=f.change_id AND e.sequence=f.evidence_sequence JOIN change_requests c ON c.organization_id=e.organization_id AND c.id=e.change_id JOIN issues i ON i.organization_id=c.organization_id AND i.project_id=c.project_id AND i.native_id=c.work_item_id
 WHERE `+reportIssueFilter+` AND f.observed_at<$5 AND e.created_at<$5 AND (f.observed_at>=$4 OR c.landed_at>=$4)
 ORDER BY f.observed_at,e.created_at,e.sequence LIMIT $11`, args...)
 	if err != nil {
-		return nil, mapError(ctx, err)
+		return nil, pgcore.MapError(ctx, err)
 	}
 	defer rows.Close()
 	out := []reportstore.EscapeFact{}
 	for rows.Next() {
 		var fact reportstore.EscapeFact
 		if err := rows.Scan(&fact.ProjectID, &fact.WorkItemID, &fact.ChangeID, &fact.VersionID, &fact.CreatedAt, &fact.ActorKind, &fact.ActorID, &fact.OccurrenceID, &fact.Kind, &fact.Cause, &fact.ObservedAt, &fact.InstanceID, &fact.HumanOverride); err != nil {
-			return nil, mapError(ctx, err)
+			return nil, pgcore.MapError(ctx, err)
 		}
 		out = append(out, fact)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, mapError(ctx, err)
+		return nil, pgcore.MapError(ctx, err)
 	}
 	if len(out) > query.Limit {
 		return nil, reportstore.ErrPopulationExceeded
@@ -43,18 +44,18 @@ ORDER BY f.observed_at,e.created_at,e.sequence LIMIT $11`, args...)
 	return out, nil
 }
 
-func (s *session) ReadAnalyticsWorkflowPage(ctx context.Context, q eventstore.AnalyticsWorkflowQuery) (eventstore.AnalyticsWorkflowPage, error) {
+func ReadAnalyticsWorkflowPage(ctx context.Context, tx pgcore.Transaction, q eventstore.AnalyticsWorkflowQuery) (eventstore.AnalyticsWorkflowPage, error) {
 	out := eventstore.AnalyticsWorkflowPage{Items: []eventstore.AnalyticsWorkflowRow{}, Partial: q.After.ID != ""}
 	if q.ProjectID == "" || q.Limit < 1 || q.Limit > 1000 || !q.From.Before(q.To) || (q.After.ID == "") != q.After.At.IsZero() || q.After.Sequence < 0 {
 		return out, corestore.ErrInvalidPage
 	}
-	args := []any{s.organization, q.ProjectID, q.From.UTC(), q.To.UTC(), q.Limit + 1, q.Principal}
+	args := []any{tx.Organization, q.ProjectID, q.From.UTC(), q.To.UTC(), q.Limit + 1, q.Principal}
 	seek := ""
 	if q.After.ID != "" {
 		seek = " AND (e.recorded_at,e.sequence,e.id)>($7,$8,$9)"
 		args = append(args, q.After.At.UTC(), q.After.Sequence, q.After.ID)
 	}
-	rows, err := s.db.Query(ctx, `WITH examined AS MATERIALIZED (
+	rows, err := tx.DB.Query(ctx, `WITH examined AS MATERIALIZED (
  SELECT e.* FROM collaboration_events e WHERE e.organization_id=$1 AND e.project_id=$2 AND e.type='workflow.transitioned' AND e.recorded_at>=$3 AND e.recorded_at<$4`+seek+`
  ORDER BY e.recorded_at,e.sequence,e.id LIMIT $5
  ),item_metadata AS MATERIALIZED(
@@ -64,7 +65,7 @@ func (s *session) ReadAnalyticsWorkflowPage(ctx context.Context, q eventstore.An
  LEFT JOIN project_workflow_states ws ON ws.organization_id=$1 AND ws.project_id=$2 AND ws.name=e.to_state
  ORDER BY e.recorded_at,e.sequence,e.id`, args...)
 	if err != nil {
-		return out, mapError(ctx, err)
+		return out, pgcore.MapError(ctx, err)
 	}
 	type candidate struct {
 		pgquery.CollaborationEvent
@@ -72,7 +73,7 @@ func (s *session) ReadAnalyticsWorkflowPage(ctx context.Context, q eventstore.An
 	}
 	candidates, err := pgx.CollectRows(rows, pgx.RowToStructByName[candidate])
 	if err != nil {
-		return out, mapError(ctx, err)
+		return out, pgcore.MapError(ctx, err)
 	}
 	more := len(candidates) > q.Limit
 	candidates = candidates[:min(len(candidates), q.Limit)]
@@ -80,7 +81,7 @@ func (s *session) ReadAnalyticsWorkflowPage(ctx context.Context, q eventstore.An
 	for _, row := range candidates {
 		last = eventstore.AnalyticsWorkflowCursor{At: row.RecordedAt.UTC(), Sequence: row.Sequence, ID: row.ID}
 		if row.Eligible {
-			out.Items = append(out.Items, eventstore.AnalyticsWorkflowRow{Event: eventRecord(row.CollaborationEvent), ToTerminal: row.TargetTerminal})
+			out.Items = append(out.Items, eventstore.AnalyticsWorkflowRow{Event: EventRecord(row.CollaborationEvent), ToTerminal: row.TargetTerminal})
 		}
 	}
 	if more {
@@ -90,19 +91,19 @@ func (s *session) ReadAnalyticsWorkflowPage(ctx context.Context, q eventstore.An
 	return out, nil
 }
 
-func (s *session) ReadAnalyticsLandingPage(ctx context.Context, q eventstore.AnalyticsLandingQuery) (eventstore.AnalyticsLandingPage, error) {
+func ReadAnalyticsLandingPage(ctx context.Context, tx pgcore.Transaction, q eventstore.AnalyticsLandingQuery) (eventstore.AnalyticsLandingPage, error) {
 	out := eventstore.AnalyticsLandingPage{Items: []eventstore.VersionLanding{}, Partial: q.After.ChangeID != ""}
 	if q.ProjectID == "" || q.Limit < 1 || q.Limit > 1000 || !q.From.Before(q.To) || (q.After.ChangeID == "") != q.After.At.IsZero() || q.AllVersions && q.After.ChangeID != "" && q.After.VersionID == "" || len(q.ReopenedItems) > 1000 || len(q.EscapedVersions) > 1000 {
 		return out, corestore.ErrInvalidPage
 	}
-	args := []any{s.organization, q.ProjectID, q.From.UTC(), q.To.UTC(), q.Limit + 1, q.Principal}
+	args := []any{tx.Organization, q.ProjectID, q.From.UTC(), q.To.UTC(), q.Limit + 1, q.Principal}
 	seek := ""
 	if !q.AllVersions {
 		if q.After.ChangeID != "" {
 			seek = " AND (c.landed_at,c.id)>($7,$8)"
 			args = append(args, q.After.At.UTC(), q.After.ChangeID)
 		}
-		rows, err := s.db.Query(ctx, `WITH examined AS MATERIALIZED (
+		rows, err := tx.DB.Query(ctx, `WITH examined AS MATERIALIZED (
    SELECT c.* FROM change_requests c WHERE c.organization_id=$1 AND c.project_id=$2 AND c.landed_at IS NOT NULL AND c.landed_at>=$3 AND c.landed_at<$4`+seek+` ORDER BY c.landed_at,c.id LIMIT $5
   ),item_metadata AS MATERIALIZED(
    SELECT requested.work_item_id,i.native_id,i.actor_principal_id FROM (SELECT DISTINCT work_item_id FROM examined)requested LEFT JOIN LATERAL(SELECT i.native_id,i.actor_principal_id FROM issues i WHERE i.organization_id=$1 AND i.project_id=$2 AND i.native_id=requested.work_item_id LIMIT 1)i ON true
@@ -110,7 +111,7 @@ func (s *session) ReadAnalyticsLandingPage(ctx context.Context, q eventstore.Ana
   FROM examined c LEFT JOIN item_metadata i ON i.work_item_id=c.work_item_id
   LEFT JOIN change_versions v ON v.organization_id=$1 AND v.change_id=c.id AND v.id=c.landed_version_id ORDER BY c.landed_at,c.id`, args...)
 		if err != nil {
-			return out, mapError(ctx, err)
+			return out, pgcore.MapError(ctx, err)
 		}
 		type candidate struct {
 			pgquery.ChangeRequest
@@ -118,7 +119,7 @@ func (s *session) ReadAnalyticsLandingPage(ctx context.Context, q eventstore.Ana
 		}
 		candidates, err := pgx.CollectRows(rows, pgx.RowToStructByName[candidate])
 		if err != nil {
-			return out, mapError(ctx, err)
+			return out, pgcore.MapError(ctx, err)
 		}
 		more := len(candidates) > q.Limit
 		candidates = candidates[:min(len(candidates), q.Limit)]
@@ -139,12 +140,12 @@ func (s *session) ReadAnalyticsLandingPage(ctx context.Context, q eventstore.Ana
 		}
 		return out, nil
 	}
-	args = []any{s.organization, q.ProjectID, q.To.UTC(), q.Limit + 1, q.Principal}
+	args = []any{tx.Organization, q.ProjectID, q.To.UTC(), q.Limit + 1, q.Principal}
 	if q.After.ChangeID != "" {
 		seek = " AND (v.landed_at,v.change_id,v.id)>($6,$7,$8)"
 		args = append(args, q.After.At.UTC(), q.After.ChangeID, q.After.VersionID)
 	}
-	rows, err := s.db.Query(ctx, `WITH examined AS MATERIALIZED (
+	rows, err := tx.DB.Query(ctx, `WITH examined AS MATERIALIZED (
  SELECT v.* FROM change_versions v WHERE v.organization_id=$1 AND v.project_id=$2 AND v.landed_at IS NOT NULL AND v.landed_at<$3`+seek+` ORDER BY v.landed_at,v.change_id,v.id LIMIT $4
  ),change_metadata AS MATERIALIZED(
  SELECT requested.change_id,c.work_item_id FROM (SELECT DISTINCT change_id FROM examined)requested LEFT JOIN LATERAL(SELECT c.work_item_id FROM change_requests c WHERE c.organization_id=$1 AND c.project_id=$2 AND c.id=requested.change_id LIMIT 1)c ON true
@@ -154,7 +155,7 @@ func (s *session) ReadAnalyticsLandingPage(ctx context.Context, q eventstore.Ana
  FROM examined v LEFT JOIN change_metadata c ON c.change_id=v.change_id LEFT JOIN item_metadata i ON i.work_item_id=c.work_item_id
  ORDER BY v.landed_at,v.change_id,v.id`, args...)
 	if err != nil {
-		return out, mapError(ctx, err)
+		return out, pgcore.MapError(ctx, err)
 	}
 	type candidate struct {
 		pgquery.ChangeVersion
@@ -163,7 +164,7 @@ func (s *session) ReadAnalyticsLandingPage(ctx context.Context, q eventstore.Ana
 	}
 	candidates, err := pgx.CollectRows(rows, pgx.RowToStructByName[candidate])
 	if err != nil {
-		return out, mapError(ctx, err)
+		return out, pgcore.MapError(ctx, err)
 	}
 	reopened := map[tracker.NativeWorkItemID]bool{}
 	for _, item := range q.ReopenedItems {
@@ -181,7 +182,7 @@ func (s *session) ReadAnalyticsLandingPage(ctx context.Context, q eventstore.Ana
 		if !row.Eligible || row.LandedAt.Before(q.From) && !reopened[row.ItemID] && !escaped[row.ChangeID+"/"+row.ID] {
 			continue
 		}
-		landing := versionRecord(row.ChangeVersion).FrozenLanding
+		landing := frozenVersionLanding(row.ChangeVersion)
 		if landing == nil {
 			return out, eventstore.ErrInvalidRecord
 		}
@@ -193,20 +194,20 @@ func (s *session) ReadAnalyticsLandingPage(ctx context.Context, q eventstore.Ana
 		out.Partial = true
 	}
 	var unknown, authorized int
-	err = s.db.QueryRow(ctx, `WITH examined AS MATERIALIZED(SELECT v.change_id,v.created_at FROM change_versions v WHERE v.organization_id=$1 AND v.project_id=$2 AND NOT v.landing_history_known ORDER BY v.id LIMIT $3),change_metadata AS MATERIALIZED(
+	err = tx.DB.QueryRow(ctx, `WITH examined AS MATERIALIZED(SELECT v.change_id,v.created_at FROM change_versions v WHERE v.organization_id=$1 AND v.project_id=$2 AND NOT v.landing_history_known ORDER BY v.id LIMIT $3),change_metadata AS MATERIALIZED(
  SELECT requested.change_id,c.work_item_id FROM (SELECT DISTINCT change_id FROM examined)requested LEFT JOIN LATERAL(SELECT c.work_item_id FROM change_requests c WHERE c.organization_id=$1 AND c.project_id=$2 AND c.id=requested.change_id LIMIT 1)c ON true
  ),item_metadata AS MATERIALIZED(
  SELECT requested.work_item_id,i.native_id,i.actor_principal_id FROM (SELECT DISTINCT work_item_id FROM change_metadata)requested LEFT JOIN LATERAL(SELECT i.native_id,i.actor_principal_id FROM issues i WHERE i.organization_id=$1 AND i.project_id=$2 AND i.native_id=requested.work_item_id LIMIT 1)i ON true
- ) SELECT count(*),count(*) FILTER(WHERE v.created_at<$4 AND i.native_id IS NOT NULL AND ($5='' OR coalesce(i.actor_principal_id,'')=$5)) FROM examined v LEFT JOIN change_metadata c ON c.change_id=v.change_id LEFT JOIN item_metadata i ON i.work_item_id=c.work_item_id`, s.organization, q.ProjectID, q.Limit+1, q.To.UTC(), q.Principal).Scan(&unknown, &authorized)
+ ) SELECT count(*),count(*) FILTER(WHERE v.created_at<$4 AND i.native_id IS NOT NULL AND ($5='' OR coalesce(i.actor_principal_id,'')=$5)) FROM examined v LEFT JOIN change_metadata c ON c.change_id=v.change_id LEFT JOIN item_metadata i ON i.work_item_id=c.work_item_id`, tx.Organization, q.ProjectID, q.Limit+1, q.To.UTC(), q.Principal).Scan(&unknown, &authorized)
 	if err != nil {
-		return out, mapError(ctx, err)
+		return out, pgcore.MapError(ctx, err)
 	}
 	out.HistoryUnknown = authorized > 0 || unknown > q.Limit
 	out.Partial = out.Partial || out.HistoryUnknown
 	return out, nil
 }
 
-func (s *session) ReadAnalyticsEvidencePage(ctx context.Context, q eventstore.AnalyticsEvidenceQuery) (eventstore.AnalyticsEvidencePage, error) {
+func ReadAnalyticsEvidencePage(ctx context.Context, tx pgcore.Transaction, q eventstore.AnalyticsEvidenceQuery) (eventstore.AnalyticsEvidencePage, error) {
 	out := eventstore.AnalyticsEvidencePage{Items: []eventstore.AnalyticsEvidenceRow{}, Partial: q.After.ChangeID != ""}
 	pending := q.After.VersionThrough != 0
 	if q.ProjectID == "" || q.Limit < 1 || q.Limit > 1000 || !q.From.Before(q.To) || q.After.Sequence < 0 || (q.After.ChangeID == "") != q.After.At.IsZero() || q.After.At.Nanosecond()%1000 != 0 || (q.After.ChangeID == "") != (q.After.Sequence == 0) || q.After.VersionAfter < 0 || q.After.VersionThrough < q.After.VersionAfter || pending && q.After.ChangeID == "" || !pending && q.After.VersionAfter != 0 {
@@ -218,7 +219,7 @@ func (s *session) ReadAnalyticsEvidencePage(ctx context.Context, q eventstore.An
 		rawLimit = 1
 		comparison = ">="
 	}
-	args := []any{s.organization, q.ProjectID, q.From.UTC(), q.To.UTC(), rawLimit, q.Principal}
+	args := []any{tx.Organization, q.ProjectID, q.From.UTC(), q.To.UTC(), rawLimit, q.Principal}
 	predicate := `e.organization_id=$1 AND e.project_id=$2 AND e.quality_at IS NOT NULL AND e.quality_at>=$3 AND e.quality_at<$4`
 	source := `WITH examined AS MATERIALIZED(SELECT e.* FROM change_evidence e WHERE ` + predicate + ` ORDER BY e.quality_at DESC,e.sequence,e.change_id LIMIT $5`
 	if q.After.ChangeID != "" {
@@ -227,7 +228,7 @@ func (s *session) ReadAnalyticsEvidencePage(ctx context.Context, q eventstore.An
  older_time AS MATERIALIZED(SELECT e.* FROM change_evidence e WHERE ` + predicate + ` AND e.quality_at<$7 ORDER BY e.quality_at DESC,e.sequence,e.change_id LIMIT (SELECT $5-count(*) FROM equal_time)),
  examined AS MATERIALIZED(SELECT * FROM equal_time UNION ALL SELECT * FROM older_time ORDER BY quality_at DESC,sequence,change_id LIMIT $5`
 	}
-	rows, err := s.db.Query(ctx, source+` ),change_metadata AS MATERIALIZED(
+	rows, err := tx.DB.Query(ctx, source+` ),change_metadata AS MATERIALIZED(
  SELECT requested.change_id,c.work_item_id FROM (SELECT DISTINCT change_id FROM examined)requested LEFT JOIN LATERAL(SELECT c.work_item_id FROM change_requests c WHERE c.organization_id=$1 AND c.project_id=$2 AND c.id=requested.change_id LIMIT 1)c ON true
  ),item_metadata AS MATERIALIZED(
  SELECT requested.work_item_id,i.native_id,i.actor_principal_id FROM (SELECT DISTINCT work_item_id FROM change_metadata)requested LEFT JOIN LATERAL(SELECT i.native_id,i.actor_principal_id FROM issues i WHERE i.organization_id=$1 AND i.project_id=$2 AND i.native_id=requested.work_item_id LIMIT 1)i ON true
@@ -245,7 +246,7 @@ func (s *session) ReadAnalyticsEvidencePage(ctx context.Context, q eventstore.An
  LEFT JOIN report_escape_facts f ON f.organization_id=$1 AND f.change_id=e.change_id AND f.evidence_sequence=e.sequence
  ORDER BY e.quality_at DESC,e.sequence,e.change_id`, args...)
 	if err != nil {
-		return out, mapError(ctx, err)
+		return out, pgcore.MapError(ctx, err)
 	}
 	type candidate struct {
 		pgquery.ChangeEvidence
@@ -262,7 +263,7 @@ func (s *session) ReadAnalyticsEvidencePage(ctx context.Context, q eventstore.An
 	}
 	candidates, err := pgx.CollectRows(rows, pgx.RowToStructByName[candidate])
 	if err != nil {
-		return out, mapError(ctx, err)
+		return out, pgcore.MapError(ctx, err)
 	}
 	more := len(candidates) > q.Limit
 	candidates = candidates[:min(len(candidates), q.Limit)]
@@ -303,9 +304,9 @@ func (s *session) ReadAnalyticsEvidencePage(ctx context.Context, q eventstore.An
 				if eligible && after < through {
 					versions := []pgquery.ChangeVersion{}
 					if remainingVersions > 0 {
-						versions, err = s.queries.RecordListVersion(ctx, pgquery.RecordListVersionParams{OrganizationID: s.organization, ChangeID: row.ChangeID, After: after, PageLimit: int32(remainingVersions)})
+						versions, err = tx.Queries.RecordListVersion(ctx, pgquery.RecordListVersionParams{OrganizationID: tx.Organization, ChangeID: row.ChangeID, After: after, PageLimit: int32(remainingVersions)})
 						if err != nil {
-							return out, mapError(ctx, err)
+							return out, pgcore.MapError(ctx, err)
 						}
 						remainingVersions -= len(versions)
 					}
@@ -334,14 +335,14 @@ func (s *session) ReadAnalyticsEvidencePage(ctx context.Context, q eventstore.An
 			escape = &reportstore.EscapeProjection{OccurrenceID: row.EscapeOccurrenceID, Kind: row.EscapeKind, Cause: row.EscapeCause, ObservedAt: row.EscapeObservedAt.UTC(), InstanceID: row.EscapeInstanceID, HumanOverride: row.EscapeHumanOverride}
 		}
 		if eligible {
-			out.Items = append(out.Items, eventstore.AnalyticsEvidenceRow{WorkItemID: row.ItemID, Evidence: evidenceRecord(row.ChangeEvidence), Escape: escape})
+			out.Items = append(out.Items, eventstore.AnalyticsEvidenceRow{WorkItemID: row.ItemID, Evidence: EvidenceRecord(row.ChangeEvidence), Escape: escape})
 		}
 	}
 	if pending {
 		var newer bool
-		err = s.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM change_evidence e WHERE e.organization_id=$1 AND e.project_id=$2 AND e.quality_at=$3 AND e.quality_at>=$4 AND e.quality_at<$5 AND (e.sequence,e.change_id)>($6,$7) ORDER BY e.sequence,e.change_id LIMIT 1) OR EXISTS(SELECT 1 FROM change_evidence e WHERE e.organization_id=$1 AND e.project_id=$2 AND e.quality_at>=$4 AND e.quality_at<$3 ORDER BY e.quality_at DESC,e.sequence,e.change_id LIMIT 1)`, s.organization, q.ProjectID, last.At, q.From.UTC(), q.To.UTC(), last.Sequence, last.ChangeID).Scan(&newer)
+		err = tx.DB.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM change_evidence e WHERE e.organization_id=$1 AND e.project_id=$2 AND e.quality_at=$3 AND e.quality_at>=$4 AND e.quality_at<$5 AND (e.sequence,e.change_id)>($6,$7) ORDER BY e.sequence,e.change_id LIMIT 1) OR EXISTS(SELECT 1 FROM change_evidence e WHERE e.organization_id=$1 AND e.project_id=$2 AND e.quality_at>=$4 AND e.quality_at<$3 ORDER BY e.quality_at DESC,e.sequence,e.change_id LIMIT 1)`, tx.Organization, q.ProjectID, last.At, q.From.UTC(), q.To.UTC(), last.Sequence, last.ChangeID).Scan(&newer)
 		if err != nil {
-			return out, mapError(ctx, err)
+			return out, pgcore.MapError(ctx, err)
 		}
 		more = newer
 	}
@@ -352,20 +353,20 @@ func (s *session) ReadAnalyticsEvidencePage(ctx context.Context, q eventstore.An
 	return out, nil
 }
 
-func (s *session) QualityEscapeOccurrence(ctx context.Context, change, version, occurrence string) (eventstore.Evidence, error) {
+func QualityEscapeOccurrence(ctx context.Context, tx pgcore.Transaction, change, version, occurrence string) (eventstore.Evidence, error) {
 	if change == "" || version == "" || occurrence == "" {
 		return eventstore.Evidence{}, corestore.ErrInvalidPage
 	}
-	rows, err := s.db.Query(ctx, `WITH examined AS MATERIALIZED(SELECT f.organization_id,f.change_id,f.evidence_sequence FROM report_escape_facts f WHERE f.organization_id=$1 AND f.change_id=$2 AND f.occurrence_id=$3 ORDER BY f.evidence_sequence DESC LIMIT 1001) SELECT e.organization_id,e.change_id,e.sequence,e.version_id,e.kind,e.source_key,e.actor_kind,e.actor_principal_id,e.decision,e.created_at,e.payload_object_key,e.payload_sha256,e.payload_bytes,e.payload_content_bytes,e.payload_format_version,e.review_kind,e.review_landing,e.review_session_known,e.review_session_id,e.review_session_machine FROM examined f JOIN change_evidence e ON e.organization_id=f.organization_id AND e.change_id=f.change_id AND e.sequence=f.evidence_sequence ORDER BY f.evidence_sequence DESC`, s.organization, change, occurrence)
+	rows, err := tx.DB.Query(ctx, `WITH examined AS MATERIALIZED(SELECT f.organization_id,f.change_id,f.evidence_sequence FROM report_escape_facts f WHERE f.organization_id=$1 AND f.change_id=$2 AND f.occurrence_id=$3 ORDER BY f.evidence_sequence DESC LIMIT 1001) SELECT e.organization_id,e.change_id,e.sequence,e.version_id,e.kind,e.source_key,e.actor_kind,e.actor_principal_id,e.decision,e.created_at,e.payload_object_key,e.payload_sha256,e.payload_bytes,e.payload_content_bytes,e.payload_format_version,e.review_kind,e.review_landing,e.review_session_known,e.review_session_id,e.review_session_machine FROM examined f JOIN change_evidence e ON e.organization_id=f.organization_id AND e.change_id=f.change_id AND e.sequence=f.evidence_sequence ORDER BY f.evidence_sequence DESC`, tx.Organization, change, occurrence)
 	if err != nil {
-		return eventstore.Evidence{}, mapError(ctx, err)
+		return eventstore.Evidence{}, pgcore.MapError(ctx, err)
 	}
 	defer rows.Close()
 	count := 0
 	for rows.Next() {
 		var out eventstore.Evidence
 		if err := rows.Scan(&out.OrganizationID, &out.ChangeID, &out.Sequence, &out.VersionID, &out.Kind, &out.SourceKey, &out.ActorKind, &out.ActorPrincipalID, &out.Decision, &out.CreatedAt, &out.PayloadObjectKey, &out.PayloadSHA256, &out.PayloadBytes, &out.PayloadContentBytes, &out.PayloadFormatVersion, &out.ReviewKind, &out.ReviewLanding, &out.ReviewSessionKnown, &out.ReviewSessionID, &out.ReviewSessionMachine); err != nil {
-			return eventstore.Evidence{}, mapError(ctx, err)
+			return eventstore.Evidence{}, pgcore.MapError(ctx, err)
 		}
 		count++
 		if count > 1000 {
@@ -376,7 +377,7 @@ func (s *session) QualityEscapeOccurrence(ctx context.Context, change, version, 
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return eventstore.Evidence{}, mapError(ctx, err)
+		return eventstore.Evidence{}, pgcore.MapError(ctx, err)
 	}
 	return eventstore.Evidence{}, corestore.ErrNotFound
 }

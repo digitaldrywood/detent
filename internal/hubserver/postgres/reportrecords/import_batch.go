@@ -1,4 +1,4 @@
-package postgres
+package reportrecords
 
 import (
 	"context"
@@ -9,22 +9,23 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgcore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/runnerevents"
 	"github.com/digitaldrywood/detent/internal/hubserver/reportstore"
 )
 
-type reportBatch struct {
+type Batch struct {
 	columns string
 	types   []string
 	rows    []string
 	args    []any
 }
 
-func newReportBatch(organization any, columns string, types ...string) *reportBatch {
-	return &reportBatch{columns: columns, types: types, args: []any{organization}}
+func NewBatch(organization any, columns string, types ...string) *Batch {
+	return &Batch{columns: columns, types: types, args: []any{organization}}
 }
 
-func (b *reportBatch) add(values ...any) {
+func (b *Batch) Add(values ...any) {
 	fields := make([]string, len(values))
 	for i, value := range values {
 		b.args = append(b.args, value)
@@ -33,13 +34,21 @@ func (b *reportBatch) add(values ...any) {
 	b.rows = append(b.rows, "("+strings.Join(fields, ",")+")")
 }
 
-func (b *reportBatch) source() string {
+func (b *Batch) Len() int {
+	return len(b.rows)
+}
+
+func (b *Batch) Source() string {
 	return "WITH source(" + b.columns + ") AS (VALUES " + strings.Join(b.rows, ",") + ") "
 }
 
-func (s *session) verifyReportBatch(ctx context.Context, b *reportBatch, query string, mismatch error) error {
-	if queue, ok := s.db.(runnerevents.Queue); ok {
-		queue.Batch.Queue(b.source()+query, b.args...).QueryRow(func(row pgx.Row) error {
+func (b *Batch) Args() []any {
+	return b.args
+}
+
+func verifyReportBatch(ctx context.Context, tx pgcore.Transaction, b *Batch, query string, mismatch error) error {
+	if queue, ok := tx.DB.(runnerevents.Queue); ok {
+		queue.Batch.Queue(b.Source()+query, b.args...).QueryRow(func(row pgx.Row) error {
 			var count int
 			if err := row.Scan(&count); err != nil {
 				return err
@@ -52,8 +61,8 @@ func (s *session) verifyReportBatch(ctx context.Context, b *reportBatch, query s
 		return nil
 	}
 	var count int
-	if err := s.db.QueryRow(ctx, b.source()+query, b.args...).Scan(&count); err != nil {
-		return mapError(ctx, err)
+	if err := tx.DB.QueryRow(ctx, b.Source()+query, b.args...).Scan(&count); err != nil {
+		return pgcore.MapError(ctx, err)
 	}
 	if count != len(b.rows) {
 		return mismatch
@@ -61,28 +70,28 @@ func (s *session) verifyReportBatch(ctx context.Context, b *reportBatch, query s
 	return nil
 }
 
-func (s *session) mergeReportFacts(ctx context.Context, b *reportBatch, table, columns, keys string) error {
-	if _, err := s.db.Exec(ctx, b.source()+"INSERT INTO "+table+"(organization_id,"+columns+") SELECT DISTINCT $1,"+columns+" FROM source ORDER BY "+keys+" ON CONFLICT(organization_id,"+keys+") DO NOTHING", b.args...); err != nil {
-		return mapError(ctx, err)
+func mergeReportFacts(ctx context.Context, tx pgcore.Transaction, b *Batch, table, columns, keys string) error {
+	if _, err := tx.DB.Exec(ctx, b.Source()+"INSERT INTO "+table+"(organization_id,"+columns+") SELECT DISTINCT $1,"+columns+" FROM source ORDER BY "+keys+" ON CONFLICT(organization_id,"+keys+") DO NOTHING", b.args...); err != nil {
+		return pgcore.MapError(ctx, err)
 	}
 	fields := strings.Split(columns, ",")
 	comparisons := make([]string, len(fields))
 	for i, field := range fields {
 		comparisons[i] = "target." + field + " IS NOT DISTINCT FROM source." + field
 	}
-	return s.verifyReportBatch(ctx, b, "SELECT count(*) FROM source JOIN "+table+" target ON target.organization_id=$1 AND "+strings.Join(comparisons, " AND "), corestore.ErrRevisionConflict)
+	return verifyReportBatch(ctx, tx, b, "SELECT count(*) FROM source JOIN "+table+" target ON target.organization_id=$1 AND "+strings.Join(comparisons, " AND "), corestore.ErrRevisionConflict)
 }
 
-func (s *session) importReportUsage(ctx context.Context, records []reportstore.UsageRecord) error {
-	b := newReportBatch(s.organization, "project_id,work_item_id,attempt_id,period,provider,model,input,cached_input,output,cost_estimate,currency,updated_at", "text", "text", "text", "timestamptz", "text", "text", "bigint", "bigint", "bigint", "double precision", "text", "timestamptz")
+func ImportUsage(ctx context.Context, tx pgcore.Transaction, records []reportstore.UsageRecord) error {
+	b := NewBatch(tx.Organization, "project_id,work_item_id,attempt_id,period,provider,model,input,cached_input,output,cost_estimate,currency,updated_at", "text", "text", "text", "timestamptz", "text", "text", "bigint", "bigint", "bigint", "double precision", "text", "timestamptz")
 	for _, r := range records {
-		b.add(r.ProjectID, r.WorkItemID, r.AttemptID, recordTime(r.Period), r.Provider, r.Model, r.Input, r.CachedInput, r.Output, r.Cost, strings.ToUpper(r.Currency), recordTime(r.UpdatedAt))
+		b.Add(r.ProjectID, r.WorkItemID, r.AttemptID, recordTime(r.Period), r.Provider, r.Model, r.Input, r.CachedInput, r.Output, r.Cost, strings.ToUpper(r.Currency), recordTime(r.UpdatedAt))
 	}
-	if err := s.lockReportUsage(ctx, b); err != nil {
+	if err := lockReportUsage(ctx, tx, b); err != nil {
 		return err
 	}
 	var known bool
-	err := s.db.QueryRow(ctx, strings.TrimSuffix(b.source(), " ")+`, fresh AS MATERIALIZED (
+	err := tx.DB.QueryRow(ctx, strings.TrimSuffix(b.Source(), " ")+`, fresh AS MATERIALIZED (
  SELECT DISTINCT s.* FROM source s WHERE NOT EXISTS(SELECT 1 FROM attempt_usage u WHERE u.organization_id=$1 AND u.usage_origin='import' AND (u.attempt_id,u.period,u.provider,u.model)=(s.attempt_id,s.period,s.provider,s.model) AND u.currency=ANY(ARRAY[s.currency,lower(s.currency),lower(substr(s.currency,1,1))||substr(s.currency,2),substr(s.currency,1,1)||lower(substr(s.currency,2,1))||substr(s.currency,3,1),substr(s.currency,1,2)||lower(substr(s.currency,3,1)),lower(substr(s.currency,1,2))||substr(s.currency,3,1),lower(substr(s.currency,1,1))||substr(s.currency,2,1)||lower(substr(s.currency,3,1)),substr(s.currency,1,1)||lower(substr(s.currency,2))]))
 ), pairs AS MATERIALIZED (
  SELECT DISTINCT attempt_id,provider,model FROM fresh
@@ -126,49 +135,49 @@ func (s *session) importReportUsage(ctx context.Context, records []reportstore.U
 )
 SELECT known FROM validity`, b.args...).Scan(&known)
 	if err != nil {
-		return mapError(ctx, err)
+		return pgcore.MapError(ctx, err)
 	}
-	return s.verifyReportBatch(ctx, b, `SELECT count(*) FROM source s JOIN attempt_usage u ON u.organization_id=$1 AND u.usage_origin='import' AND (u.attempt_id,u.period,u.provider,u.model)=(s.attempt_id,s.period,s.provider,s.model) AND u.currency=ANY(ARRAY[s.currency,lower(s.currency),lower(substr(s.currency,1,1))||substr(s.currency,2),substr(s.currency,1,1)||lower(substr(s.currency,2,1))||substr(s.currency,3,1),substr(s.currency,1,2)||lower(substr(s.currency,3,1)),lower(substr(s.currency,1,2))||substr(s.currency,3,1),lower(substr(s.currency,1,1))||substr(s.currency,2,1)||lower(substr(s.currency,3,1)),substr(s.currency,1,1)||lower(substr(s.currency,2))]) WHERE (u.project_id,u.input,u.cached_input,u.output,u.cost_estimate,u.updated_at) IS NOT DISTINCT FROM (s.project_id,s.input,s.cached_input,s.output,s.cost_estimate,s.updated_at)`, corestore.ErrRevisionConflict)
+	return verifyReportBatch(ctx, tx, b, `SELECT count(*) FROM source s JOIN attempt_usage u ON u.organization_id=$1 AND u.usage_origin='import' AND (u.attempt_id,u.period,u.provider,u.model)=(s.attempt_id,s.period,s.provider,s.model) AND u.currency=ANY(ARRAY[s.currency,lower(s.currency),lower(substr(s.currency,1,1))||substr(s.currency,2),substr(s.currency,1,1)||lower(substr(s.currency,2,1))||substr(s.currency,3,1),substr(s.currency,1,2)||lower(substr(s.currency,3,1)),lower(substr(s.currency,1,2))||substr(s.currency,3,1),lower(substr(s.currency,1,1))||substr(s.currency,2,1)||lower(substr(s.currency,3,1)),substr(s.currency,1,1)||lower(substr(s.currency,2))]) WHERE (u.project_id,u.input,u.cached_input,u.output,u.cost_estimate,u.updated_at) IS NOT DISTINCT FROM (s.project_id,s.input,s.cached_input,s.output,s.cost_estimate,s.updated_at)`, corestore.ErrRevisionConflict)
 }
 
-func (s *session) verifyReportUsageBatch(ctx context.Context, sha string, records []ReportUsageImportCoverage) error {
-	b := newReportBatch(s.organization, "attempt_id,source_sha256,row_count", "text", "text", "bigint")
+func VerifyUsageBatch(ctx context.Context, tx pgcore.Transaction, sha string, records []UsageImportCoverage) error {
+	b := NewBatch(tx.Organization, "attempt_id,source_sha256,row_count", "text", "text", "bigint")
 	for _, r := range records {
-		b.add(r.AttemptID, sha, r.RowCount)
+		b.Add(r.AttemptID, sha, r.RowCount)
 	}
-	if err := s.verifyReportBatch(ctx, b, `SELECT count(*) FROM source WHERE row_count=(SELECT count(*) FROM (SELECT 1 FROM attempt_usage u WHERE u.organization_id=$1 AND u.usage_origin='import' AND u.attempt_id=source.attempt_id LIMIT source.row_count+1) bounded)`, corestore.ErrRevisionConflict); err != nil {
+	if err := verifyReportBatch(ctx, tx, b, `SELECT count(*) FROM source WHERE row_count=(SELECT count(*) FROM (SELECT 1 FROM attempt_usage u WHERE u.organization_id=$1 AND u.usage_origin='import' AND u.attempt_id=source.attempt_id LIMIT source.row_count+1) bounded)`, corestore.ErrRevisionConflict); err != nil {
 		return err
 	}
-	return s.mergeReportFacts(ctx, b, "report_usage_import_coverage", "attempt_id,source_sha256,row_count", "attempt_id")
+	return mergeReportFacts(ctx, tx, b, "report_usage_import_coverage", "attempt_id,source_sha256,row_count", "attempt_id")
 }
 
-func (s *session) importReportEscapes(ctx context.Context, records []eventstore.Evidence) error {
-	b := newReportBatch(s.organization, "change_id,evidence_sequence,payload_object_key,payload_sha256,occurrence_id,kind,cause,observed_at,instance_id,human_override", "text", "bigint", "text", "text", "text", "text", "text", "timestamptz", "text", "boolean")
+func ImportEscapes(ctx context.Context, tx pgcore.Transaction, records []eventstore.Evidence) error {
+	b := NewBatch(tx.Organization, "change_id,evidence_sequence,payload_object_key,payload_sha256,occurrence_id,kind,cause,observed_at,instance_id,human_override", "text", "bigint", "text", "text", "text", "text", "text", "timestamptz", "text", "boolean")
 	for _, r := range records {
 		p := r.ReportEscape
 		if p.OccurrenceID == "" || p.ObservedAt.IsZero() {
 			return eventstore.ErrInvalidRecord
 		}
-		b.add(r.ChangeID, r.Sequence, r.PayloadObjectKey, r.PayloadSHA256, p.OccurrenceID, p.Kind, p.Cause, recordTime(p.ObservedAt), p.InstanceID, p.HumanOverride)
+		b.Add(r.ChangeID, r.Sequence, r.PayloadObjectKey, r.PayloadSHA256, p.OccurrenceID, p.Kind, p.Cause, recordTime(p.ObservedAt), p.InstanceID, p.HumanOverride)
 	}
-	if err := s.verifyReportBatch(ctx, b, `SELECT count(*) FROM source JOIN change_evidence e ON e.organization_id=$1 AND e.change_id=source.change_id AND e.sequence=source.evidence_sequence AND e.payload_object_key=source.payload_object_key AND e.payload_sha256=source.payload_sha256`, corestore.ErrRevisionConflict); err != nil {
+	if err := verifyReportBatch(ctx, tx, b, `SELECT count(*) FROM source JOIN change_evidence e ON e.organization_id=$1 AND e.change_id=source.change_id AND e.sequence=source.evidence_sequence AND e.payload_object_key=source.payload_object_key AND e.payload_sha256=source.payload_sha256`, corestore.ErrRevisionConflict); err != nil {
 		return err
 	}
-	return s.mergeReportFacts(ctx, b, "report_escape_facts", "change_id,evidence_sequence,occurrence_id,kind,cause,observed_at,instance_id,human_override", "change_id,evidence_sequence")
+	return mergeReportFacts(ctx, tx, b, "report_escape_facts", "change_id,evidence_sequence,occurrence_id,kind,cause,observed_at,instance_id,human_override", "change_id,evidence_sequence")
 }
 
-func (s *session) importReportEvents(ctx context.Context, records []ReportEventProjectionImport) (int, error) {
-	b := newReportBatch(s.organization, "event_id,run_id,attempt_id,project_id,work_item_id,payload_object_key,payload_sha256,legacy_key,legacy_sha,"+reportEventProjectionColumns, "text", "text", "text", "text", "text", "text", "text", "text", "text", "bigint", "text", "text", "text", "text", "boolean", "text", "text", "boolean", "boolean", "text", "text", "text", "double precision", "text", "text", "bigint", "double precision", "double precision", "double precision", "text", "bigint", "text", "text", "text", "text")
+func ImportEvents(ctx context.Context, tx pgcore.Transaction, records []EventProjectionImport) (int, error) {
+	b := NewBatch(tx.Organization, "event_id,run_id,attempt_id,project_id,work_item_id,payload_object_key,payload_sha256,legacy_key,legacy_sha,"+reportEventProjectionColumns, "text", "text", "text", "text", "text", "text", "text", "text", "text", "bigint", "text", "text", "text", "text", "boolean", "text", "text", "boolean", "boolean", "text", "text", "text", "double precision", "text", "text", "bigint", "double precision", "double precision", "double precision", "text", "bigint", "text", "text", "text", "text")
 	for _, r := range records {
 		e, p := r.Event, r.Event.Report
 		legacyKey, legacySHA := "", ""
 		if r.Legacy != nil {
 			legacyKey, legacySHA = r.Legacy.PayloadObjectKey, r.Legacy.PayloadSHA256
 		}
-		b.add(append([]any{e.ID, e.RunID, e.AttemptID, e.ProjectID, e.WorkItemID, e.PayloadObjectKey, e.PayloadSHA256, legacyKey, legacySHA}, reportEventProjectionFields(p)...)...)
+		b.Add(append([]any{e.ID, e.RunID, e.AttemptID, e.ProjectID, e.WorkItemID, e.PayloadObjectKey, e.PayloadSHA256, legacyKey, legacySHA}, EventProjectionFields(p)...)...)
 	}
 	var count, legacy, hydrated int
-	err := s.db.QueryRow(ctx, b.source()+`, anchors AS MATERIALIZED (
+	err := tx.DB.QueryRow(ctx, b.Source()+`, anchors AS MATERIALIZED (
  SELECT source.event_id,(e.payload_object_key,e.payload_sha256) IS DISTINCT FROM (source.payload_object_key,source.payload_sha256) legacy
  FROM source JOIN collaboration_events e ON e.organization_id=$1 AND e.id=source.event_id AND e.project_id=source.project_id AND e.work_item_id=source.work_item_id AND e.run_id=source.run_id AND e.attempt_id=source.attempt_id
  WHERE (e.payload_object_key,e.payload_sha256)=(source.payload_object_key,source.payload_sha256) OR (source.legacy_sha<>'' AND (e.payload_object_key,e.payload_sha256)=(source.legacy_key,source.legacy_sha))
@@ -176,22 +185,22 @@ func (s *session) importReportEvents(ctx context.Context, records []ReportEventP
 UPDATE report_event_facts f SET process_evidence_status=source.process_evidence_status,process_peak_memory_bytes=source.process_peak_memory_bytes,process_user_cpu_seconds=source.process_user_cpu_seconds,process_system_cpu_seconds=source.process_system_cpu_seconds,process_wall_seconds=source.process_wall_seconds,process_lease_id=source.process_lease_id,process_fencing_token=source.process_fencing_token,process_runner_id=source.process_runner_id,process_machine_id=source.process_machine_id FROM source WHERE EXISTS(SELECT 1 FROM anchors WHERE anchors.event_id=source.event_id) AND f.organization_id=$1 AND f.event_id=source.event_id AND f.process_evidence_status='unknown' AND source.process_evidence_status<>'unknown' RETURNING f.event_id
  ) SELECT count(*),count(*) FILTER(WHERE legacy),(SELECT count(*) FROM hydrated) FROM anchors`, b.args...).Scan(&count, &legacy, &hydrated)
 	if err != nil {
-		return 0, mapError(ctx, err)
+		return 0, pgcore.MapError(ctx, err)
 	}
 	if count != len(records) {
 		return 0, corestore.ErrRevisionConflict
 	}
-	if _, err := s.db.Exec(ctx, b.source()+`UPDATE report_event_facts f SET phase_timing_status=CASE WHEN f.phase_timing_status='' THEN source.phase_timing_status ELSE f.phase_timing_status END,
+	if _, err := tx.DB.Exec(ctx, b.Source()+`UPDATE report_event_facts f SET phase_timing_status=CASE WHEN f.phase_timing_status='' THEN source.phase_timing_status ELSE f.phase_timing_status END,
  activity_stage=CASE WHEN f.activity_stage='' THEN source.activity_stage ELSE f.activity_stage END,
  activity_no_change_status=CASE WHEN f.activity_stage='' THEN source.activity_no_change_status ELSE f.activity_no_change_status END
  FROM source JOIN collaboration_events e ON e.organization_id=$1 AND e.id=source.event_id AND e.project_id=source.project_id AND e.work_item_id=source.work_item_id AND e.run_id=source.run_id AND e.attempt_id=source.attempt_id
  WHERE f.organization_id=$1 AND f.event_id=source.event_id AND ((f.phase_timing_status='' AND source.phase_timing_status<>'') OR (f.activity_stage='' AND source.activity_stage<>'')) AND ((e.payload_object_key,e.payload_sha256)=(source.payload_object_key,source.payload_sha256) OR (source.legacy_sha<>'' AND (e.payload_object_key,e.payload_sha256)=(source.legacy_key,source.legacy_sha)))`, b.args...); err != nil {
-		return 0, mapError(ctx, err)
+		return 0, pgcore.MapError(ctx, err)
 	}
-	if err := s.mergeReportFacts(ctx, b, "report_event_facts", "event_id,"+reportEventProjectionColumns, "event_id"); err != nil {
+	if err := mergeReportFacts(ctx, tx, b, "report_event_facts", "event_id,"+reportEventProjectionColumns, "event_id"); err != nil {
 		return 0, err
 	}
-	_, err = s.db.Exec(ctx, b.source()+`, candidates AS (
+	_, err = tx.DB.Exec(ctx, b.Source()+`, candidates AS (
  SELECT e.* FROM source JOIN collaboration_events e ON e.organization_id=$1 AND e.id=source.event_id JOIN native_attempts a ON a.organization_id=e.organization_id AND a.id=e.attempt_id
  ), incoming AS (
  SELECT organization_id,attempt_id,(array_agg(id ORDER BY sequence,id))[1] first_event_id,(array_agg(id ORDER BY sequence DESC,id))[1] latest_event_id,(array_agg(id ORDER BY recorded_at,sequence,id) FILTER(WHERE type='run.finished'))[1] outcome_event_id FROM candidates GROUP BY organization_id,attempt_id
@@ -200,11 +209,11 @@ UPDATE report_event_facts f SET process_evidence_status=source.process_evidence_
  first_event_id=CASE WHEN (SELECT sequence FROM collaboration_events WHERE organization_id=$1 AND id=EXCLUDED.first_event_id)<(SELECT sequence FROM collaboration_events WHERE organization_id=$1 AND id=report_attempt_facts.first_event_id) THEN EXCLUDED.first_event_id ELSE report_attempt_facts.first_event_id END,
  latest_event_id=CASE WHEN (SELECT sequence FROM collaboration_events WHERE organization_id=$1 AND id=EXCLUDED.latest_event_id)>(SELECT sequence FROM collaboration_events WHERE organization_id=$1 AND id=report_attempt_facts.latest_event_id) THEN EXCLUDED.latest_event_id ELSE report_attempt_facts.latest_event_id END,
  outcome_event_id=CASE WHEN report_attempt_facts.outcome_event_id IS NULL THEN EXCLUDED.outcome_event_id WHEN EXCLUDED.outcome_event_id IS NOT NULL AND (SELECT (recorded_at,sequence) FROM collaboration_events WHERE organization_id=$1 AND id=EXCLUDED.outcome_event_id)<(SELECT (recorded_at,sequence) FROM collaboration_events WHERE organization_id=$1 AND id=report_attempt_facts.outcome_event_id) THEN EXCLUDED.outcome_event_id ELSE report_attempt_facts.outcome_event_id END`, b.args...)
-	return legacy, mapError(ctx, err)
+	return legacy, pgcore.MapError(ctx, err)
 }
 
-func (s *session) importReportLandings(ctx context.Context, records []ReportLandingImport) error {
-	b := newReportBatch(s.organization, "id,revision,project_id,work_item_id,landed_version_id,landed_at,landed_head_sha,landed_merge_sha,landed_base_ref,attempt_id,payload_object_key,payload_sha256", "text", "bigint", "text", "text", "text", "timestamptz", "text", "text", "text", "text", "text", "text")
+func ImportLandings(ctx context.Context, tx pgcore.Transaction, records []LandingImport) error {
+	b := NewBatch(tx.Organization, "id,revision,project_id,work_item_id,landed_version_id,landed_at,landed_head_sha,landed_merge_sha,landed_base_ref,attempt_id,payload_object_key,payload_sha256", "text", "bigint", "text", "text", "text", "timestamptz", "text", "text", "text", "text", "text", "text")
 	seen := map[string]bool{}
 	for _, r := range records {
 		c, p := r.Change, r.Receipt
@@ -215,43 +224,71 @@ func (s *session) importReportLandings(ctx context.Context, records []ReportLand
 		if *c.LandedVersionID != p.VersionID {
 			return corestore.ErrRevisionConflict
 		}
-		b.add(c.ID, c.Revision, c.ProjectID, c.WorkItemID, *c.LandedVersionID, recordTime(*c.LandedAt), *c.LandedHeadSHA, *c.LandedMergeSHA, *c.LandedBaseRef, p.AttemptID, p.PayloadObjectKey, p.PayloadSHA256)
+		b.Add(c.ID, c.Revision, c.ProjectID, c.WorkItemID, *c.LandedVersionID, recordTime(*c.LandedAt), *c.LandedHeadSHA, *c.LandedMergeSHA, *c.LandedBaseRef, p.AttemptID, p.PayloadObjectKey, p.PayloadSHA256)
 	}
-	rows, err := s.db.Query(ctx, b.source()+`SELECT c.id FROM change_requests c JOIN source ON c.organization_id=$1 AND c.id=source.id ORDER BY c.id FOR UPDATE OF c`, b.args...)
+	rows, err := tx.DB.Query(ctx, b.Source()+`SELECT c.id FROM change_requests c JOIN source ON c.organization_id=$1 AND c.id=source.id ORDER BY c.id FOR UPDATE OF c`, b.args...)
 	if err != nil {
-		return mapError(ctx, err)
+		return pgcore.MapError(ctx, err)
 	}
 	for rows.Next() {
 		var id string
 		if err := rows.Scan(&id); err != nil {
 			rows.Close()
-			return mapError(ctx, err)
+			return pgcore.MapError(ctx, err)
 		}
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
-		return mapError(ctx, err)
+		return pgcore.MapError(ctx, err)
 	}
 	rows.Close()
-	if err := s.verifyReportBatch(ctx, b, `SELECT count(*) FROM source JOIN change_requests c ON c.organization_id=$1 AND c.id=source.id AND c.revision=source.revision AND c.project_id=source.project_id AND c.work_item_id=source.work_item_id AND c.current_version_id=source.landed_version_id
+	if err := verifyReportBatch(ctx, tx, b, `SELECT count(*) FROM source JOIN change_requests c ON c.organization_id=$1 AND c.id=source.id AND c.revision=source.revision AND c.project_id=source.project_id AND c.work_item_id=source.work_item_id AND c.current_version_id=source.landed_version_id
  JOIN change_landing_receipts r ON r.organization_id=c.organization_id AND r.attempt_id=source.attempt_id AND r.version_id=source.landed_version_id AND r.payload_object_key=source.payload_object_key AND r.payload_sha256=source.payload_sha256 AND r.merge_sha=source.landed_merge_sha AND r.base_ref=source.landed_base_ref
  JOIN change_versions v ON v.organization_id=c.organization_id AND v.change_id=c.id AND v.id=source.landed_version_id AND v.head_sha=source.landed_head_sha
  WHERE (c.landed_version_id IS NULL AND c.landed_at IS NULL AND c.landed_head_sha IS NULL AND c.landed_merge_sha IS NULL AND c.landed_base_ref IS NULL) OR (c.landed_version_id,c.landed_at,c.landed_head_sha,c.landed_merge_sha,c.landed_base_ref)=(source.landed_version_id,source.landed_at,source.landed_head_sha,source.landed_merge_sha,source.landed_base_ref)`, corestore.ErrRevisionConflict); err != nil {
 		return err
 	}
-	_, err = s.db.Exec(ctx, b.source()+`UPDATE change_requests c SET landed_version_id=source.landed_version_id,landed_at=source.landed_at,landed_head_sha=source.landed_head_sha,landed_merge_sha=source.landed_merge_sha,landed_base_ref=source.landed_base_ref FROM source WHERE c.organization_id=$1 AND c.id=source.id AND c.landed_version_id IS NULL`, b.args...)
+	_, err = tx.DB.Exec(ctx, b.Source()+`UPDATE change_requests c SET landed_version_id=source.landed_version_id,landed_at=source.landed_at,landed_head_sha=source.landed_head_sha,landed_merge_sha=source.landed_merge_sha,landed_base_ref=source.landed_base_ref FROM source WHERE c.organization_id=$1 AND c.id=source.id AND c.landed_version_id IS NULL`, b.args...)
 	if err != nil {
-		return mapError(ctx, err)
+		return pgcore.MapError(ctx, err)
 	}
 	frozen := make([]eventstore.VersionLanding, len(records))
 	for i, record := range records {
 		frozen[i] = record.Frozen
 	}
-	return s.recordVersionLandingRows(ctx, frozen)
+	return RecordVersionLandingRows(ctx, tx, frozen)
 }
 
-func (s *session) lockReportUsage(ctx context.Context, b *reportBatch) error {
-	return s.verifyReportBatch(ctx, b, `, projects AS MATERIALIZED (
+func RecordVersionLandingRows(ctx context.Context, tx pgcore.Transaction, records []eventstore.VersionLanding) error {
+	if len(records) < 1 || len(records) > 100 {
+		return corestore.ErrInvalidPage
+	}
+	b := NewBatch(tx.Organization, "project_id,work_item_id,change_id,version_id,landed_at,head_sha,merge_sha,base_ref,object_key,sha256,payload_bytes,content_bytes,payload_format_version", "text", "text", "text", "text", "timestamptz", "text", "text", "text", "text", "text", "bigint", "bigint", "smallint")
+	seen := map[string]bool{}
+	for _, row := range records {
+		if err := tx.CheckOrganization(row.OrganizationID); err != nil {
+			return err
+		}
+		if row.ProjectID == "" || row.WorkItemID == "" || row.ChangeID == "" || row.VersionID == "" || row.HeadSHA == "" || row.MergeSHA == "" || row.BaseRef == "" || row.At.IsZero() || row.PayloadFormatVersion < 1 || row.PayloadFormatVersion > 2 || seen[row.VersionID] {
+			return eventstore.ErrInvalidRecord
+		}
+		if err := validRecordPayload(row.OrganizationID, row.PayloadObjectKey, row.PayloadSHA256, row.PayloadBytes, row.PayloadContentBytes); err != nil {
+			return err
+		}
+		seen[row.VersionID] = true
+		b.Add(row.ProjectID, row.WorkItemID, row.ChangeID, row.VersionID, recordTime(row.At), row.HeadSHA, row.MergeSHA, row.BaseRef, row.PayloadObjectKey, row.PayloadSHA256, row.PayloadBytes, row.PayloadContentBytes, row.PayloadFormatVersion)
+	}
+	if _, err := tx.DB.Exec(ctx, b.Source()+`UPDATE change_versions v SET landing_history_known=true,landed_at=source.landed_at,landed_head_sha=source.head_sha,landed_merge_sha=source.merge_sha,landed_base_ref=source.base_ref,landed_object_key=source.object_key,landed_sha256=source.sha256,landed_bytes=source.payload_bytes,landed_content_bytes=source.content_bytes,landed_payload_format_version=source.payload_format_version FROM source
+ WHERE v.organization_id=$1 AND v.project_id=source.project_id AND v.change_id=source.change_id AND v.id=source.version_id AND v.head_sha=source.head_sha AND v.landed_at IS NULL AND EXISTS(SELECT 1 FROM change_requests c WHERE c.organization_id=v.organization_id AND c.project_id=v.project_id AND c.id=v.change_id AND c.work_item_id=source.work_item_id)`, b.args...); err != nil {
+		return pgcore.MapError(ctx, err)
+	}
+	return verifyReportBatch(ctx, tx, b, `SELECT count(*) FROM source JOIN change_versions v ON v.organization_id=$1 AND v.project_id=source.project_id AND v.change_id=source.change_id AND v.id=source.version_id AND v.head_sha=source.head_sha
+ JOIN change_requests c ON c.organization_id=v.organization_id AND c.project_id=v.project_id AND c.id=v.change_id AND c.work_item_id=source.work_item_id
+ WHERE v.landing_history_known AND (v.landed_at,v.landed_head_sha,v.landed_merge_sha,v.landed_base_ref,v.landed_object_key,v.landed_sha256,v.landed_bytes,v.landed_content_bytes,v.landed_payload_format_version)=(source.landed_at,source.head_sha,source.merge_sha,source.base_ref,source.object_key,source.sha256,source.payload_bytes,source.content_bytes,source.payload_format_version)`, corestore.ErrRevisionConflict)
+}
+
+func lockReportUsage(ctx context.Context, tx pgcore.Transaction, b *Batch) error {
+	return verifyReportBatch(ctx, tx, b, `, projects AS MATERIALIZED (
  SELECT p.organization_id,p.id FROM projects p JOIN (SELECT DISTINCT project_id FROM source) q ON q.project_id=p.id WHERE p.organization_id=$1 ORDER BY p.id FOR SHARE OF p
 ), items AS MATERIALIZED (
  SELECT i.organization_id,i.id,i.project_id,i.native_id FROM issues i JOIN (SELECT DISTINCT project_id,work_item_id FROM source) q ON q.project_id=i.project_id AND q.work_item_id=i.native_id JOIN projects p ON p.organization_id=i.organization_id AND p.id=i.project_id WHERE i.organization_id=$1 ORDER BY i.project_id,i.native_id FOR UPDATE OF i
@@ -261,8 +298,8 @@ func (s *session) lockReportUsage(ctx context.Context, b *reportBatch) error {
 SELECT count(*) FROM source s JOIN attempts a ON a.organization_id=$1 AND a.id=s.attempt_id JOIN items i ON i.organization_id=a.organization_id AND i.id=a.issue_id AND i.project_id=s.project_id AND i.native_id=s.work_item_id`, corestore.ErrTenantMismatch)
 }
 
-func (s *session) lockUsageReplay(ctx context.Context, b *reportBatch) error {
-	return s.verifyReportBatch(ctx, b, `, projects AS MATERIALIZED (
+func lockUsageReplay(ctx context.Context, tx pgcore.Transaction, b *Batch) error {
+	return verifyReportBatch(ctx, tx, b, `, projects AS MATERIALIZED (
  SELECT p.organization_id,p.id FROM projects p JOIN (SELECT DISTINCT project_id FROM source) q ON q.project_id=p.id WHERE p.organization_id=$1 ORDER BY p.id FOR SHARE OF p
 ), items AS MATERIALIZED (
  SELECT i.organization_id,i.id,i.project_id,i.native_id FROM work_item_identities i JOIN (SELECT DISTINCT project_id,work_item_id FROM source) q ON q.project_id=i.project_id AND q.work_item_id=i.native_id JOIN projects p ON p.organization_id=i.organization_id AND p.id=i.project_id WHERE i.organization_id=$1 ORDER BY i.project_id,i.native_id

@@ -8,6 +8,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/reportrecords"
 )
 
 type preparedCostImportRow struct {
@@ -63,15 +64,15 @@ func (i *costImporter) step(ctx context.Context, limit int) (CostImportProgress,
 				if _, err := s.RecordBillingCosts(ctx, records); err != nil {
 					return err
 				}
-				selected := newReportBatch(i.organization, "position,project_id,work_item_id,attempt_id", "bigint", "text", "text", "text")
+				selected := reportrecords.NewBatch(i.organization, "position,project_id,work_item_id,attempt_id", "bigint", "text", "text", "text")
 				for n, record := range records {
 					o := record.Observation
 					if o.Bucket == "runner_api" && o.AttemptID != "" && o.WorkItemID != "" && o.ResourceID == o.AttemptID {
-						selected.add(n, record.ProjectID, o.WorkItemID, o.AttemptID)
+						selected.Add(n, record.ProjectID, o.WorkItemID, o.AttemptID)
 					}
 				}
-				if len(selected.rows) > 0 {
-					found, err := s.db.Query(ctx, selected.source()+`SELECT source.position FROM source JOIN native_attempts a ON a.organization_id=$1 AND a.id=source.attempt_id JOIN issues item ON item.organization_id=a.organization_id AND item.id=a.issue_id AND item.project_id=source.project_id AND item.native_id=source.work_item_id ORDER BY source.position`, selected.args...)
+				if selected.Len() > 0 {
+					found, err := s.db.Query(ctx, selected.Source()+`SELECT source.position FROM source JOIN native_attempts a ON a.organization_id=$1 AND a.id=source.attempt_id JOIN issues item ON item.organization_id=a.organization_id AND item.id=a.issue_id AND item.project_id=source.project_id AND item.native_id=source.work_item_id ORDER BY source.position`, selected.Args()...)
 					if err != nil {
 						return mapError(ctx, err)
 					}

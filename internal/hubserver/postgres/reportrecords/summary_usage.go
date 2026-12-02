@@ -1,4 +1,4 @@
-package postgres
+package reportrecords
 
 import (
 	"context"
@@ -6,12 +6,13 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgcore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgquery"
 	"github.com/digitaldrywood/detent/internal/hubserver/reportstore"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-func (s *session) ReadSummaryUsage(ctx context.Context, project tracker.ProjectID, principal string, from, to time.Time, lifetime []tracker.NativeWorkItemID) ([]reportstore.UsageFact, error) {
+func ReadSummaryUsage(ctx context.Context, tx pgcore.Transaction, project tracker.ProjectID, principal string, from, to time.Time, lifetime []tracker.NativeWorkItemID) ([]reportstore.UsageFact, error) {
 	if project == "" || from.IsZero() || from.After(to) || len(lifetime) > 5000 {
 		return nil, corestore.ErrInvalidPage
 	}
@@ -22,9 +23,9 @@ func (s *session) ReadSummaryUsage(ctx context.Context, project tracker.ProjectI
 		}
 		ids[i] = string(id)
 	}
-	rows, err := s.queries.ReadSummaryUsage(ctx, pgquery.ReadSummaryUsageParams{OrganizationID: s.organization, ProjectID: project, Principal: principal, StartAt: from.UTC(), EndAt: to.UTC(), LifetimeIds: ids})
+	rows, err := tx.Queries.ReadSummaryUsage(ctx, pgquery.ReadSummaryUsageParams{OrganizationID: tx.Organization, ProjectID: project, Principal: principal, StartAt: from.UTC(), EndAt: to.UTC(), LifetimeIds: ids})
 	if err != nil {
-		return nil, mapError(ctx, err)
+		return nil, pgcore.MapError(ctx, err)
 	}
 	if len(rows) > 100000 {
 		return nil, reportstore.ErrPopulationExceeded
@@ -36,7 +37,7 @@ func (s *session) ReadSummaryUsage(ctx context.Context, project tracker.ProjectI
 	return out, nil
 }
 
-func (s *session) ReadCompletionCosts(ctx context.Context, query reportstore.CompletionCostQuery) ([]reportstore.CompletionCostFact, error) {
+func ReadCompletionCosts(ctx context.Context, tx pgcore.Transaction, query reportstore.CompletionCostQuery) ([]reportstore.CompletionCostFact, error) {
 	if len(query.Items) > maxOverviewFactLimit || query.CurrentTo.IsZero() || query.PriorTo.IsZero() || query.PriorTo.After(query.CurrentTo) {
 		return nil, corestore.ErrInvalidPage
 	}
@@ -52,12 +53,12 @@ func (s *session) ReadCompletionCosts(ctx context.Context, query reportstore.Com
 		seen[item] = true
 		projects[i], items[i] = string(item.ProjectID), string(item.WorkItemID)
 	}
-	rows, err := s.queries.ReadCompletionCosts(ctx, pgquery.ReadCompletionCostsParams{
-		OrganizationID: s.organization, ProjectIds: projects, WorkItemIds: items, Principal: query.Principal,
+	rows, err := tx.Queries.ReadCompletionCosts(ctx, pgquery.ReadCompletionCostsParams{
+		OrganizationID: tx.Organization, ProjectIds: projects, WorkItemIds: items, Principal: query.Principal,
 		CurrentTo: query.CurrentTo.UTC(), PriorTo: query.PriorTo.UTC(),
 	})
 	if err != nil {
-		return nil, mapError(ctx, err)
+		return nil, pgcore.MapError(ctx, err)
 	}
 	out := make([]reportstore.CompletionCostFact, 0, len(rows))
 	for _, row := range rows {

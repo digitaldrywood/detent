@@ -1,4 +1,4 @@
-package postgres
+package reportrecords
 
 import (
 	"reflect"
@@ -25,7 +25,7 @@ func TestReportEventProjectionColumns(t *testing.T) {
 	}
 
 	columns := strings.Split(reportEventProjectionColumns, ",")
-	bindings := reportEventProjectionFields(&projection)
+	bindings := EventProjectionFields(&projection)
 	if len(bindings) != len(columns) {
 		t.Fatalf("projection bindings = %d for columns %v", len(bindings), columns)
 	}

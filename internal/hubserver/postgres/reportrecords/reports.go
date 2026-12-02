@@ -1,4 +1,4 @@
-package postgres
+package reportrecords
 
 import (
 	"context"
@@ -11,21 +11,19 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgcore"
 	"github.com/digitaldrywood/detent/internal/hubserver/reportstore"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 const (
 	maxOverviewFactLimit     = 5000
-	maxOverviewCandidateRows = 50000
-	maxReportProjects        = 1000
+	MaxOverviewCandidateRows = 50000
+	MaxReportProjects        = 1000
 	maxReportStateNames      = 1000
 )
 
-var _ reportstore.Reader = (*session)(nil)
-var _ reportstore.OpenReader = (*session)(nil)
-
-func (s *session) ReadOpenFacts(ctx context.Context, query reportstore.OpenQuery) ([]reportstore.OpenFact, error) {
+func ReadOpenFacts(ctx context.Context, tx pgcore.Transaction, query reportstore.OpenQuery) ([]reportstore.OpenFact, error) {
 	if len(query.Projects) == 0 || query.Limit < 1 || query.Limit > maxOverviewFactLimit {
 		return nil, errors.New("invalid PostgreSQL open report query")
 	}
@@ -36,14 +34,14 @@ func (s *session) ReadOpenFacts(ctx context.Context, query reportstore.OpenQuery
 		}
 		projects[i] = string(project)
 	}
-	if len(projects) > maxReportProjects {
+	if len(projects) > MaxReportProjects {
 		return nil, reportstore.ErrPopulationExceeded
 	}
-	candidateIDs, err := s.readOpenCandidates(ctx, projects, query.At.UTC())
+	candidateIDs, err := readOpenCandidates(ctx, tx, projects, query.At.UTC())
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.db.Query(ctx, `SELECT i.project_id,i.native_id,i.title,state.name,coalesce(ws.terminal,false),
+	rows, err := tx.DB.Query(ctx, `SELECT i.project_id,i.native_id,i.title,state.name,coalesce(ws.terminal,false),
 	previous.recorded_at,
 	CASE WHEN (SELECT true FROM collaboration_events e WHERE e.organization_id=i.organization_id AND e.project_id=i.project_id AND e.work_item_id=i.native_id AND e.type='issue.created' AND e.recorded_at <= $3 LIMIT 1) THEN i.created_at END,
 	(SELECT e.recorded_at FROM collaboration_events e JOIN project_workflow_states started ON started.organization_id=e.organization_id AND started.project_id=e.project_id AND started.name=e.to_state WHERE e.organization_id=i.organization_id AND e.project_id=i.project_id AND e.work_item_id=i.native_id AND e.type='workflow.transitioned' AND e.recorded_at <= $3 AND started.dispatchable AND NOT started.terminal AND e.to_state NOT IN ('Backlog','Triage','Blocked','Human Review') ORDER BY e.recorded_at LIMIT 1)
@@ -58,9 +56,9 @@ WHERE i.organization_id=$1 AND i.project_id=ANY($2::text[]) AND NOT i.archived A
   AND (coalesce(cardinality($7::text[]),0)=0 OR i.actor_principal_id=ANY($7::text[]))
   AND (coalesce(cardinality($8::text[]),0)=0 OR EXISTS (SELECT 1 FROM issue_labels l WHERE l.organization_id=i.organization_id AND l.project_id=i.project_id AND l.work_item_id=i.native_id AND l.label=ANY($8::text[])))
   AND (coalesce(cardinality($9::text[]),0)=0 OR EXISTS (SELECT 1 FROM native_attempts a JOIN runner_lease_assignments la ON la.organization_id=a.organization_id AND la.lease_id=a.lease_id WHERE a.organization_id=i.organization_id AND a.issue_id=i.id AND a.started_at <= $3 AND la.runner_id=ANY($9::text[])))
-ORDER BY i.project_id,i.native_id LIMIT $10`, s.organization, projects, query.At.UTC(), query.Principal, query.Filter.Types, query.Filter.Priorities, query.Filter.FiledBy, query.Filter.Labels, query.Filter.Runners, query.Limit+1, candidateIDs)
+ORDER BY i.project_id,i.native_id LIMIT $10`, tx.Organization, projects, query.At.UTC(), query.Principal, query.Filter.Types, query.Filter.Priorities, query.Filter.FiledBy, query.Filter.Labels, query.Filter.Runners, query.Limit+1, candidateIDs)
 	if err != nil {
-		return nil, mapError(ctx, err)
+		return nil, pgcore.MapError(ctx, err)
 	}
 	defer rows.Close()
 	facts := make([]reportstore.OpenFact, 0, min(query.Limit, 128))
@@ -69,7 +67,7 @@ ORDER BY i.project_id,i.native_id LIMIT $10`, s.organization, projects, query.At
 		var project, workItem string
 		var entered, created, firstWorked pgtype.Timestamptz
 		if err := rows.Scan(&project, &workItem, &fact.Title, &fact.State, &fact.Terminal, &entered, &created, &firstWorked); err != nil {
-			return nil, mapError(ctx, err)
+			return nil, pgcore.MapError(ctx, err)
 		}
 		fact.ProjectID, fact.WorkItemID = tracker.ProjectID(project), tracker.NativeWorkItemID(workItem)
 		if entered.Valid {
@@ -86,7 +84,7 @@ ORDER BY i.project_id,i.native_id LIMIT $10`, s.organization, projects, query.At
 		facts = append(facts, fact)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, mapError(ctx, err)
+		return nil, pgcore.MapError(ctx, err)
 	}
 	if len(facts) > query.Limit {
 		return nil, reportstore.ErrPopulationExceeded
@@ -94,10 +92,10 @@ ORDER BY i.project_id,i.native_id LIMIT $10`, s.organization, projects, query.At
 	return facts, nil
 }
 
-func (s *session) readOpenCandidates(ctx context.Context, projects []string, at time.Time) ([]int64, error) {
+func readOpenCandidates(ctx context.Context, tx pgcore.Transaction, projects []string, at time.Time) ([]int64, error) {
 	var exceeded bool
 	var ids []int64
-	err := s.db.QueryRow(ctx, `WITH RECURSIVE states AS (
+	err := tx.DB.QueryRow(ctx, `WITH RECURSIVE states AS (
  SELECT p.project_id,first.name,1 AS depth FROM unnest($2::text[]) p(project_id) CROSS JOIN LATERAL (
   SELECT i.workflow_state_name AS name FROM issues i WHERE i.organization_id=$1 AND i.project_id=p.project_id AND NOT i.archived AND i.workflow_state_name IS NOT NULL ORDER BY i.workflow_state_name LIMIT 1
  ) first
@@ -124,17 +122,17 @@ func (s *session) readOpenCandidates(ctx context.Context, projects []string, at 
  UNION SELECT id FROM updated WHERE project_id=ANY($2::text[]) AND NOT archived
 )
 SELECT EXISTS(SELECT 1 FROM states WHERE depth>$5) OR (SELECT count(*) FROM open)>=$4 OR (SELECT count(*) FROM terminal)>=$4 OR (SELECT count(*) FROM updated)>=$4,
- coalesce((SELECT array_agg(id ORDER BY id) FROM keyed),'{}'::bigint[])`, s.organization, projects, at, maxOverviewCandidateRows+1, maxReportStateNames).Scan(&exceeded, &ids)
+ coalesce((SELECT array_agg(id ORDER BY id) FROM keyed),'{}'::bigint[])`, tx.Organization, projects, at, MaxOverviewCandidateRows+1, maxReportStateNames).Scan(&exceeded, &ids)
 	if err != nil {
-		return nil, mapError(ctx, err)
+		return nil, pgcore.MapError(ctx, err)
 	}
-	if exceeded || len(ids) > maxOverviewCandidateRows {
+	if exceeded || len(ids) > MaxOverviewCandidateRows {
 		return nil, reportstore.ErrPopulationExceeded
 	}
 	return ids, nil
 }
 
-func (s *session) ReadOverviewFacts(ctx context.Context, query reportstore.OverviewQuery) ([]reportstore.OverviewFact, error) {
+func ReadOverviewFacts(ctx context.Context, tx pgcore.Transaction, query reportstore.OverviewQuery) ([]reportstore.OverviewFact, error) {
 	if len(query.Projects) == 0 || query.Limit < 1 || query.Limit > maxOverviewFactLimit || !query.From.Before(query.To) {
 		return nil, errors.New("invalid PostgreSQL report query")
 	}
@@ -145,14 +143,14 @@ func (s *session) ReadOverviewFacts(ctx context.Context, query reportstore.Overv
 		}
 		projects[i] = string(project)
 	}
-	if len(projects) > maxReportProjects || len(query.ActivityWorkItems) > maxOverviewCandidateRows {
+	if len(projects) > MaxReportProjects || len(query.ActivityWorkItems) > MaxOverviewCandidateRows {
 		return nil, reportstore.ErrPopulationExceeded
 	}
 	activityIDs := make([]string, len(query.ActivityWorkItems))
 	for i, id := range query.ActivityWorkItems {
 		activityIDs[i] = string(id)
 	}
-	candidateIDs, err := s.readOverviewCandidates(ctx, projects, query.From.UTC(), query.To.UTC(), activityIDs)
+	candidateIDs, err := readOverviewCandidates(ctx, tx, projects, query.From.UTC(), query.To.UTC(), activityIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -238,9 +236,9 @@ LEFT JOIN LATERAL (
  ORDER BY a.started_at DESC,a.started_at_submicro_ns DESC,a.id DESC LIMIT 1
 ) previous_final_runner ON previous_completion.to_state='Done' 
 ORDER BY i.created_at,i.project_id,i.native_id`
-	rows, err := s.db.Query(ctx, statement, s.organization, projects, query.Principal, query.From.UTC(), query.To.UTC(), query.Split.UTC(), query.Filter.Types, query.Filter.Priorities, query.Filter.FiledBy, query.Filter.Labels, query.Filter.Runners, query.Limit+1, query.Filter.Models, query.Filter.Stages, candidateIDs)
+	rows, err := tx.DB.Query(ctx, statement, tx.Organization, projects, query.Principal, query.From.UTC(), query.To.UTC(), query.Split.UTC(), query.Filter.Types, query.Filter.Priorities, query.Filter.FiledBy, query.Filter.Labels, query.Filter.Runners, query.Limit+1, query.Filter.Models, query.Filter.Stages, candidateIDs)
 	if err != nil {
-		return nil, mapError(ctx, err)
+		return nil, pgcore.MapError(ctx, err)
 	}
 	defer rows.Close()
 	facts := make([]reportstore.OverviewFact, 0, min(query.Limit, 128))
@@ -249,7 +247,7 @@ ORDER BY i.created_at,i.project_id,i.native_id`
 		var closedAt, previousClosedAt pgtype.Timestamptz
 		var project, workItem string
 		if err := rows.Scan(&project, &workItem, &fact.Title, &fact.CreatedAt, &fact.State, &fact.FilerKnown, &fact.FilerOriginKnown, &fact.FilerEventID, &fact.FilerKind, &fact.FilerID, &closedAt, &fact.CompletedState, &fact.CompletedActorKnown, &fact.CompletedEventID, &fact.CompletedKind, &fact.CompletedID, &fact.CompletedName, &previousClosedAt, &fact.PreviousCompletedState, &fact.PreviousCompletedActorKnown, &fact.PreviousCompletedEventID, &fact.PreviousCompletedKind, &fact.PreviousCompletedID, &fact.PreviousCompletedName, &fact.Worked, &fact.PreviousWorked, &fact.Reworked, &fact.PreviousReworked, &fact.ActivityObserved, &fact.ChangesLanded, &fact.PreviousChangesLanded); err != nil {
-			return nil, mapError(ctx, err)
+			return nil, pgcore.MapError(ctx, err)
 		}
 		fact.ProjectID, fact.WorkItemID = tracker.ProjectID(project), tracker.NativeWorkItemID(workItem)
 		if closedAt.Valid {
@@ -271,7 +269,7 @@ ORDER BY i.created_at,i.project_id,i.native_id`
 		facts = append(facts, fact)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, mapError(ctx, err)
+		return nil, pgcore.MapError(ctx, err)
 	}
 	if len(facts) > query.Limit {
 		return nil, reportstore.ErrPopulationExceeded
@@ -279,10 +277,10 @@ ORDER BY i.created_at,i.project_id,i.native_id`
 	return facts, nil
 }
 
-func (s *session) readOverviewCandidates(ctx context.Context, projects []string, from, to time.Time, named []string) ([]int64, error) {
+func readOverviewCandidates(ctx context.Context, tx pgcore.Transaction, projects []string, from, to time.Time, named []string) ([]int64, error) {
 	var exceeded bool
 	var ids []int64
-	err := s.db.QueryRow(ctx, `WITH created AS MATERIALIZED (
+	err := tx.DB.QueryRow(ctx, `WITH created AS MATERIALIZED (
  SELECT i.id FROM issues i WHERE i.organization_id=$1 AND i.project_id=ANY($2::text[]) AND i.created_at>=$3 AND i.created_at<$4 ORDER BY i.project_id,i.created_at,i.id LIMIT $6
 ), named AS MATERIALIZED (
  SELECT i.id FROM unnest($5::text[]) n(native_id) CROSS JOIN LATERAL (
@@ -308,17 +306,17 @@ func (s *session) readOverviewCandidates(ctx context.Context, projects []string,
  UNION SELECT i.id FROM landed l CROSS JOIN LATERAL (SELECT i.id FROM issues i WHERE i.organization_id=$1 AND i.project_id=l.project_id AND i.native_id=l.work_item_id LIMIT 1) i
 )
 SELECT (SELECT count(*) FROM created)>=$6 OR (SELECT count(*) FROM named)>=$6 OR (SELECT count(*) FROM transitioned)>=$6 OR (SELECT count(*) FROM started)>=$6 OR (SELECT count(*) FROM landed)>=$6,
- coalesce((SELECT array_agg(id ORDER BY id) FROM keyed),'{}'::bigint[])`, s.organization, projects, from, to, named, maxOverviewCandidateRows+1).Scan(&exceeded, &ids)
+ coalesce((SELECT array_agg(id ORDER BY id) FROM keyed),'{}'::bigint[])`, tx.Organization, projects, from, to, named, MaxOverviewCandidateRows+1).Scan(&exceeded, &ids)
 	if err != nil {
-		return nil, mapError(ctx, err)
+		return nil, pgcore.MapError(ctx, err)
 	}
-	if exceeded || len(ids) > maxOverviewCandidateRows {
+	if exceeded || len(ids) > MaxOverviewCandidateRows {
 		return nil, reportstore.ErrPopulationExceeded
 	}
 	return ids, nil
 }
 
-func (s *session) ReadFacets(ctx context.Context, projects []tracker.ProjectID, from, to time.Time, principal string, limit int) (reportstore.Facets, error) {
+func ReadFacets(ctx context.Context, tx pgcore.Transaction, projects []tracker.ProjectID, from, to time.Time, principal string, limit int, now time.Time) (reportstore.Facets, error) {
 	if len(projects) == 0 || len(projects) > 32 || limit < 1 || limit > 5000 || !from.Before(to) {
 		return reportstore.Facets{}, errors.New("invalid PostgreSQL report facets query")
 	}
@@ -329,24 +327,24 @@ func (s *session) ReadFacets(ctx context.Context, projects []tracker.ProjectID, 
 	for i, project := range projects {
 		projectIDs[i] = string(project)
 	}
-	windowIDs, err := s.readOverviewCandidates(ctx, projectIDs, from.UTC(), to.UTC(), nil)
+	windowIDs, err := readOverviewCandidates(ctx, tx, projectIDs, from.UTC(), to.UTC(), nil)
 	if err != nil {
 		return out, err
 	}
-	openIDs, err := s.readOpenCandidates(ctx, projectIDs, to.UTC())
+	openIDs, err := readOpenCandidates(ctx, tx, projectIDs, to.UTC())
 	if err != nil {
 		return out, err
 	}
-	rows, err := s.db.Query(ctx, `SELECT i.id,coalesce(i.actor_principal_id,''),coalesce(nullif(t.name,''),i.actor_principal_id,'') FROM (SELECT DISTINCT id FROM unnest($4::bigint[] || $5::bigint[]) candidate(id)) candidate CROSS JOIN LATERAL (SELECT * FROM issues i WHERE i.organization_id=$1 AND i.id=candidate.id LIMIT 1) i LEFT JOIN api_tokens t ON t.organization_id=i.organization_id AND t.id=i.actor_principal_id WHERE i.project_id=ANY($2::text[]) AND ($3='' OR i.actor_principal_id=$3) ORDER BY i.id LIMIT 5001`, s.organization, projectIDs, principal, windowIDs, openIDs)
+	rows, err := tx.DB.Query(ctx, `SELECT i.id,coalesce(i.actor_principal_id,''),coalesce(nullif(t.name,''),i.actor_principal_id,'') FROM (SELECT DISTINCT id FROM unnest($4::bigint[] || $5::bigint[]) candidate(id)) candidate CROSS JOIN LATERAL (SELECT * FROM issues i WHERE i.organization_id=$1 AND i.id=candidate.id LIMIT 1) i LEFT JOIN api_tokens t ON t.organization_id=i.organization_id AND t.id=i.actor_principal_id WHERE i.project_id=ANY($2::text[]) AND ($3='' OR i.actor_principal_id=$3) ORDER BY i.id LIMIT 5001`, tx.Organization, projectIDs, principal, windowIDs, openIDs)
 	if err != nil {
-		return out, mapError(ctx, err)
+		return out, pgcore.MapError(ctx, err)
 	}
 	for rows.Next() {
 		var id int64
 		var actor, name string
 		if err := rows.Scan(&id, &actor, &name); err != nil {
 			rows.Close()
-			return out, mapError(ctx, err)
+			return out, pgcore.MapError(ctx, err)
 		}
 		ids = append(ids, id)
 		if actor != "" {
@@ -354,33 +352,33 @@ func (s *session) ReadFacets(ctx context.Context, projects []tracker.ProjectID, 
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return out, mapError(ctx, err)
+		return out, pgcore.MapError(ctx, err)
 	}
 	if len(ids) > 5000 {
 		return out, reportstore.ErrPopulationExceeded
 	}
 	labels := map[string]bool{}
-	rows, err = s.db.Query(ctx, `SELECT l.label FROM issues i JOIN issue_labels l ON l.organization_id=i.organization_id AND l.project_id=i.project_id AND l.work_item_id=i.native_id WHERE i.organization_id=$1 AND i.id=ANY($2::bigint[]) ORDER BY i.id,l.label LIMIT $3`, s.organization, ids, maxOverviewCandidateRows+1)
+	rows, err = tx.DB.Query(ctx, `SELECT l.label FROM issues i JOIN issue_labels l ON l.organization_id=i.organization_id AND l.project_id=i.project_id AND l.work_item_id=i.native_id WHERE i.organization_id=$1 AND i.id=ANY($2::bigint[]) ORDER BY i.id,l.label LIMIT $3`, tx.Organization, ids, MaxOverviewCandidateRows+1)
 	if err != nil {
-		return out, mapError(ctx, err)
+		return out, pgcore.MapError(ctx, err)
 	}
 	count := 0
 	for rows.Next() {
 		var label string
 		if err := rows.Scan(&label); err != nil {
 			rows.Close()
-			return out, mapError(ctx, err)
+			return out, pgcore.MapError(ctx, err)
 		}
 		count++
 		labels[label] = true
 	}
 	if err := rows.Err(); err != nil {
-		return out, mapError(ctx, err)
+		return out, pgcore.MapError(ctx, err)
 	}
-	if count > maxOverviewCandidateRows {
+	if count > MaxOverviewCandidateRows {
 		return out, reportstore.ErrPopulationExceeded
 	}
-	attempts, err := s.ReadAttemptFacts(ctx, reportstore.AttemptQuery{Projects: projects, Principal: principal, From: from, To: to, Limit: 50000})
+	attempts, err := ReadAttemptFacts(ctx, tx, reportstore.AttemptQuery{Projects: projects, Principal: principal, From: from, To: to, Limit: 50000}, now)
 	if err != nil {
 		return out, err
 	}
@@ -423,7 +421,7 @@ func (s *session) ReadFacets(ctx context.Context, projects []tracker.ProjectID, 
 	return out, nil
 }
 
-func (s *session) ReadAttemptFacts(ctx context.Context, query reportstore.AttemptQuery) ([]reportstore.AttemptFact, error) {
+func ReadAttemptFacts(ctx context.Context, tx pgcore.Transaction, query reportstore.AttemptQuery, now time.Time) ([]reportstore.AttemptFact, error) {
 	if len(query.Projects) == 0 || query.Limit < 1 || query.Limit > 50000 || !query.From.Before(query.To) {
 		return nil, errors.New("invalid PostgreSQL report attempt query")
 	}
@@ -434,15 +432,11 @@ func (s *session) ReadAttemptFacts(ctx context.Context, query reportstore.Attemp
 		}
 		projects[i] = string(project)
 	}
-	now, err := s.leaseTime(ctx)
-	if err != nil {
-		return nil, mapError(ctx, err)
-	}
-	candidateIDs, err := s.readAttemptCandidates(ctx, query.From.UTC(), query.To.UTC())
+	candidateIDs, err := readAttemptCandidates(ctx, tx, query.From.UTC(), query.To.UTC())
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.db.Query(ctx, `SELECT i.project_id,i.native_id,a.id,coalesce(r.runner_id,''),coalesce(r.display_name,''),CASE WHEN lost.ended_at<$5 THEN 'interrupted' ELSE coalesce(nullif(f.run_status,''),'running') END,a.started_at,CASE WHEN lost.ended_at<$5 THEN greatest(lost.ended_at,coalesce(f.recorded_at,a.started_at)) ELSE coalesce(f.recorded_at,a.started_at) END,coalesce(f.role,''),coalesce(f.model,''),coalesce(f.effort,''),f.event_id IS NOT NULL,coalesce(f.failed,false),coalesce(f.failure_class,''),coalesce(f.failure_kind,''),coalesce(f.landing_receipt,false),coalesce(f.landed,false),coalesce(f.landing_change_id,''),coalesce(f.duration_seconds,0),coalesce(f.event_id,'')
+	rows, err := tx.DB.Query(ctx, `SELECT i.project_id,i.native_id,a.id,coalesce(r.runner_id,''),coalesce(r.display_name,''),CASE WHEN lost.ended_at<$5 THEN 'interrupted' ELSE coalesce(nullif(f.run_status,''),'running') END,a.started_at,CASE WHEN lost.ended_at<$5 THEN greatest(lost.ended_at,coalesce(f.recorded_at,a.started_at)) ELSE coalesce(f.recorded_at,a.started_at) END,coalesce(f.role,''),coalesce(f.model,''),coalesce(f.effort,''),f.event_id IS NOT NULL,coalesce(f.failed,false),coalesce(f.failure_class,''),coalesce(f.failure_kind,''),coalesce(f.landing_receipt,false),coalesce(f.landed,false),coalesce(f.landing_change_id,''),coalesce(f.duration_seconds,0),coalesce(f.event_id,'')
 FROM unnest($15::text[]) candidate(id) CROSS JOIN LATERAL (SELECT * FROM native_attempts a WHERE a.organization_id=$1 AND a.id=candidate.id LIMIT 1) a
 CROSS JOIN LATERAL (SELECT * FROM issues i WHERE i.organization_id=a.organization_id AND i.id=a.issue_id LIMIT 1) i
 LEFT JOIN LATERAL (SELECT * FROM report_attempt_facts af WHERE af.organization_id=a.organization_id AND af.attempt_id=a.id LIMIT 1) af ON true
@@ -464,9 +458,9 @@ WHERE a.organization_id=$1 AND i.project_id=ANY($2::text[]) AND ($3='' OR i.acto
   AND (coalesce(cardinality($10::text[]),0)=0 OR r.runner_id=ANY($10::text[]))
 AND (coalesce(cardinality($12::text[]),0)=0 OR coalesce(nullif(trim(f.model),''),'Unavailable')=ANY($12::text[]))
 AND (coalesce(cardinality($13::text[]),0)=0 OR coalesce(nullif(trim(f.role),''),'Unavailable')=ANY($13::text[]))
-ORDER BY a.updated_at,a.id LIMIT $11`, s.organization, projects, query.Principal, query.From.UTC(), query.To.UTC(), query.Filter.Types, query.Filter.Priorities, query.Filter.FiledBy, query.Filter.Labels, query.Filter.Runners, query.Limit+1, query.Filter.Models, query.Filter.Stages, now, candidateIDs)
+ORDER BY a.updated_at,a.id LIMIT $11`, tx.Organization, projects, query.Principal, query.From.UTC(), query.To.UTC(), query.Filter.Types, query.Filter.Priorities, query.Filter.FiledBy, query.Filter.Labels, query.Filter.Runners, query.Limit+1, query.Filter.Models, query.Filter.Stages, now, candidateIDs)
 	if err != nil {
-		return nil, mapError(ctx, err)
+		return nil, pgcore.MapError(ctx, err)
 	}
 	defer rows.Close()
 	attempts := make([]reportstore.AttemptFact, 0, min(query.Limit, 128))
@@ -474,14 +468,14 @@ ORDER BY a.updated_at,a.id LIMIT $11`, s.organization, projects, query.Principal
 		var fact reportstore.AttemptFact
 		var project, workItem string
 		if err := rows.Scan(&project, &workItem, &fact.AttemptID, &fact.RunnerID, &fact.RunnerName, &fact.Status, &fact.StartedAt, &fact.OutcomeAt, &fact.Role, &fact.Model, &fact.Effort, &fact.ProjectionKnown, &fact.Failed, &fact.FailureClass, &fact.FailureKind, &fact.LandingReceipt, &fact.Landed, &fact.LandingChangeID, &fact.DurationSeconds, &fact.EventID); err != nil {
-			return nil, mapError(ctx, err)
+			return nil, pgcore.MapError(ctx, err)
 		}
 		fact.UpdatedAt = fact.OutcomeAt
 		fact.ProjectID, fact.WorkItemID = tracker.ProjectID(project), tracker.NativeWorkItemID(workItem)
 		attempts = append(attempts, fact)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, mapError(ctx, err)
+		return nil, pgcore.MapError(ctx, err)
 	}
 	if len(attempts) > query.Limit {
 		return nil, reportstore.ErrPopulationExceeded
@@ -489,10 +483,10 @@ ORDER BY a.updated_at,a.id LIMIT $11`, s.organization, projects, query.Principal
 	return attempts, nil
 }
 
-func (s *session) readAttemptCandidates(ctx context.Context, from, to time.Time) ([]string, error) {
+func readAttemptCandidates(ctx context.Context, tx pgcore.Transaction, from, to time.Time) ([]string, error) {
 	var exceeded bool
 	var ids []string
-	err := s.db.QueryRow(ctx, `WITH RECURSIVE lease_machines AS (
+	err := tx.DB.QueryRow(ctx, `WITH RECURSIVE lease_machines AS (
  SELECT first.machine_id,1 AS depth FROM (SELECT l.machine_id FROM leases l WHERE l.organization_id=$1 ORDER BY l.machine_id LIMIT 1) first
  UNION ALL
  SELECT next.machine_id,m.depth+1 FROM lease_machines m CROSS JOIN LATERAL (
@@ -531,46 +525,46 @@ func (s *session) readAttemptCandidates(ctx context.Context, from, to time.Time)
 )
 SELECT EXISTS(SELECT 1 FROM lease_machines WHERE depth>$5) OR EXISTS(SELECT 1 FROM usage_projects WHERE depth>$5) OR EXISTS(SELECT 1 FROM current_projects WHERE depth>$5)
  OR (SELECT count(*) FROM leased)>=$4 OR (SELECT count(*) FROM evented)>=$4 OR (SELECT count(*) FROM used)>=$4,
- coalesce((SELECT array_agg(id ORDER BY id) FROM keyed),'{}'::text[])`, s.organization, from, to, maxOverviewCandidateRows+1, maxReportProjects).Scan(&exceeded, &ids)
+ coalesce((SELECT array_agg(id ORDER BY id) FROM keyed),'{}'::text[])`, tx.Organization, from, to, MaxOverviewCandidateRows+1, MaxReportProjects).Scan(&exceeded, &ids)
 	if err != nil {
-		return nil, mapError(ctx, err)
+		return nil, pgcore.MapError(ctx, err)
 	}
-	if exceeded || len(ids) > maxOverviewCandidateRows {
+	if exceeded || len(ids) > MaxOverviewCandidateRows {
 		return nil, reportstore.ErrPopulationExceeded
 	}
 	return ids, nil
 }
 
-func (s *session) HasPriorData(ctx context.Context, projects []tracker.ProjectID, before time.Time, principal string) (bool, error) {
+func HasPriorData(ctx context.Context, tx pgcore.Transaction, projects []tracker.ProjectID, before time.Time, principal string) (bool, error) {
 	projectIDs, err := priorProjectIDs(projects)
 	if err != nil {
 		return false, err
 	}
 	var recorded bool
 	if principal != "" {
-		err := s.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM unnest($2::text[]) p(id) CROSS JOIN LATERAL (
+		err := tx.DB.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM unnest($2::text[]) p(id) CROSS JOIN LATERAL (
  SELECT 1 FROM issues i WHERE i.organization_id=$1 AND i.project_id=p.id AND i.actor_principal_id=$3 AND i.created_at<$4 ORDER BY i.created_at LIMIT 1
-) i)`, s.organization, projectIDs, principal, before.UTC()).Scan(&recorded)
-		return recorded, mapError(ctx, err)
+) i)`, tx.Organization, projectIDs, principal, before.UTC()).Scan(&recorded)
+		return recorded, pgcore.MapError(ctx, err)
 	}
-	err = s.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM projects WHERE organization_id=$1 AND id=ANY($2::text[]) AND deleted_at IS NULL AND created_at<$3) OR EXISTS(SELECT 1 FROM unnest($2::text[]) p(id) CROSS JOIN LATERAL (
+	err = tx.DB.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM projects WHERE organization_id=$1 AND id=ANY($2::text[]) AND deleted_at IS NULL AND created_at<$3) OR EXISTS(SELECT 1 FROM unnest($2::text[]) p(id) CROSS JOIN LATERAL (
  SELECT 1 FROM issues i WHERE i.organization_id=$1 AND i.project_id=p.id AND i.created_at<$3 ORDER BY i.created_at LIMIT 1
-) i)`, s.organization, projectIDs, before.UTC()).Scan(&recorded)
-	return recorded, mapError(ctx, err)
+) i)`, tx.Organization, projectIDs, before.UTC()).Scan(&recorded)
+	return recorded, pgcore.MapError(ctx, err)
 }
 
-func (s *session) HasPriorProjects(ctx context.Context, projects []tracker.ProjectID, before time.Time) (bool, error) {
+func HasPriorProjects(ctx context.Context, tx pgcore.Transaction, projects []tracker.ProjectID, before time.Time) (bool, error) {
 	projectIDs, err := priorProjectIDs(projects)
 	if err != nil {
 		return false, err
 	}
 	var recorded bool
-	err = s.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM projects WHERE organization_id=$1 AND id=ANY($2::text[]) AND deleted_at IS NULL AND created_at<$3)`, s.organization, projectIDs, before.UTC()).Scan(&recorded)
-	return recorded, mapError(ctx, err)
+	err = tx.DB.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM projects WHERE organization_id=$1 AND id=ANY($2::text[]) AND deleted_at IS NULL AND created_at<$3)`, tx.Organization, projectIDs, before.UTC()).Scan(&recorded)
+	return recorded, pgcore.MapError(ctx, err)
 }
 
 func priorProjectIDs(projects []tracker.ProjectID) ([]string, error) {
-	if len(projects) == 0 || len(projects) > maxReportProjects {
+	if len(projects) == 0 || len(projects) > MaxReportProjects {
 		return nil, errors.New("invalid PostgreSQL report projects")
 	}
 	projectIDs := make([]string, len(projects))
@@ -580,12 +574,12 @@ func priorProjectIDs(projects []tracker.ProjectID) ([]string, error) {
 	return projectIDs, nil
 }
 
-func (s *session) ReadAnalyticsAttemptPage(ctx context.Context, query reportstore.AnalyticsAttemptQuery) (reportstore.AnalyticsAttemptPage, error) {
+func ReadAnalyticsAttemptPage(ctx context.Context, tx pgcore.Transaction, query reportstore.AnalyticsAttemptQuery) (reportstore.AnalyticsAttemptPage, error) {
 	out := reportstore.AnalyticsAttemptPage{Items: []reportstore.AnalyticsAttemptRow{}, Partial: query.After.ID != ""}
 	if query.ProjectID == "" || len(query.RunnerIDs) > 32 || !query.From.Before(query.To) || query.Limit < 1 || query.Limit > reportstore.AnalyticsAttemptLimit || query.After.Submicro < 0 || query.After.Submicro > 999 || (query.After.ID == "") != query.After.StartedAt.IsZero() || query.After.StartedAt.Nanosecond()%1000 != 0 || query.After.ID == "" && query.After.Submicro != 0 {
 		return out, corestore.ErrInvalidPage
 	}
-	args := []any{s.organization, query.ProjectID, query.To.UTC(), query.Limit + 1, query.From.UTC(), query.Principal, query.RunnerID}
+	args := []any{tx.Organization, query.ProjectID, query.To.UTC(), query.Limit + 1, query.From.UTC(), query.Principal, query.RunnerID}
 	seek := ""
 	direction, comparison := " DESC", "<"
 	if query.OldestFirst {
@@ -606,7 +600,7 @@ func (s *session) ReadAnalyticsAttemptPage(ctx context.Context, query reportstor
 		roleJoin = `LEFT JOIN LATERAL(SELECT f.latest_event_id FROM report_attempt_facts f WHERE f.organization_id=$1 AND f.attempt_id=a.id LIMIT 1)latest_attempt ON true
  LEFT JOIN LATERAL(SELECT f.role FROM report_event_facts f WHERE f.organization_id=$1 AND f.event_id=latest_attempt.latest_event_id LIMIT 1)latest_fact ON true`
 	}
-	rows, err := s.db.Query(ctx, `WITH examined AS MATERIALIZED (
+	rows, err := tx.DB.Query(ctx, `WITH examined AS MATERIALIZED (
  SELECT a.id,a.project_id,a.issue_id,a.lease_id,a.status,a.started_at,a.started_at_submicro_ns,a.updated_at
  FROM native_attempts a WHERE a.organization_id=$1 AND a.project_id=$2 AND a.started_at<$3`+seek+`
  ORDER BY a.started_at`+direction+`,a.started_at_submicro_ns`+direction+`,a.id`+direction+` LIMIT $4
@@ -617,7 +611,7 @@ LEFT JOIN runner_lease_assignments la ON la.organization_id=$1 AND la.lease_id=a
 `+roleJoin+`
 ORDER BY a.started_at`+direction+`,a.started_at_submicro_ns`+direction+`,a.id`+direction, args...)
 	if err != nil {
-		return out, mapError(ctx, err)
+		return out, pgcore.MapError(ctx, err)
 	}
 	defer rows.Close()
 	var last reportstore.AnalyticsAttemptCursor
@@ -630,7 +624,7 @@ ORDER BY a.started_at`+direction+`,a.started_at_submicro_ns`+direction+`,a.id`+d
 			values = append(values, &row.Role)
 		}
 		if err := rows.Scan(values...); err != nil {
-			return out, mapError(ctx, err)
+			return out, pgcore.MapError(ctx, err)
 		}
 		out.Examined++
 		if out.Examined > query.Limit {
@@ -645,22 +639,22 @@ ORDER BY a.started_at`+direction+`,a.started_at_submicro_ns`+direction+`,a.id`+d
 			out.Items = append(out.Items, row)
 		}
 	}
-	return out, mapError(ctx, rows.Err())
+	return out, pgcore.MapError(ctx, rows.Err())
 }
 
-func (s *session) ReadCohortWorkItems(ctx context.Context, q reportstore.OverviewQuery) ([]tracker.NativeWorkItemID, error) {
+func ReadCohortWorkItems(ctx context.Context, tx pgcore.Transaction, q reportstore.OverviewQuery) ([]tracker.NativeWorkItemID, error) {
 	if len(q.Projects) != 1 || q.Limit > 5000 {
 		return nil, corestore.ErrInvalidPage
 	}
-	args, err := s.reportQueryArgs(q)
+	args, err := reportQueryArgs(tx, q)
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.db.Query(ctx, `WITH candidates AS MATERIALIZED(
+	rows, err := tx.DB.Query(ctx, `WITH candidates AS MATERIALIZED(
  SELECT i.* FROM issues i WHERE i.organization_id=$1 AND i.project_id=ANY($2::text[]) ORDER BY i.project_id,i.native_id LIMIT $11
  ) SELECT i.native_id,(`+reportIssueFilter+` AND i.created_at<$5) AS eligible FROM candidates i ORDER BY i.native_id`, args...)
 	if err != nil {
-		return nil, mapError(ctx, err)
+		return nil, pgcore.MapError(ctx, err)
 	}
 	defer rows.Close()
 	out := []tracker.NativeWorkItemID{}
@@ -669,7 +663,7 @@ func (s *session) ReadCohortWorkItems(ctx context.Context, q reportstore.Overvie
 		var id tracker.NativeWorkItemID
 		var eligible bool
 		if err := rows.Scan(&id, &eligible); err != nil {
-			return nil, mapError(ctx, err)
+			return nil, pgcore.MapError(ctx, err)
 		}
 		examined++
 		if examined > q.Limit {
@@ -679,5 +673,5 @@ func (s *session) ReadCohortWorkItems(ctx context.Context, q reportstore.Overvie
 			out = append(out, id)
 		}
 	}
-	return out, mapError(ctx, rows.Err())
+	return out, pgcore.MapError(ctx, rows.Err())
 }

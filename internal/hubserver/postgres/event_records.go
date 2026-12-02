@@ -17,6 +17,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgquery"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/reportrecords"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/viewstore"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -595,7 +596,7 @@ func (s *session) insertRecordEvent(ctx context.Context, record eventstore.Event
 	if err != nil {
 		return eventstore.Event{}, mapError(ctx, err)
 	}
-	if err := s.putReportEventProjection(ctx, record); err != nil {
+	if err := reportrecords.PutEventProjection(ctx, s.transactionHandle(), record); err != nil {
 		return eventstore.Event{}, err
 	}
 	if err := s.recordActivityNotice(record); err != nil {
@@ -650,7 +651,7 @@ func (s *session) insertRecordEvidence(ctx context.Context, record eventstore.Ev
 	if err := s.invalidateCurrentChangeReviews(ctx, record, previousThrough); err != nil {
 		return eventstore.Evidence{}, err
 	}
-	if err := s.putReportEscapeProjection(ctx, record); err != nil {
+	if err := reportrecords.PutEscapeProjection(ctx, s.transactionHandle(), record); err != nil {
 		return eventstore.Evidence{}, err
 	}
 	return evidenceRecord(row), nil
@@ -701,7 +702,7 @@ func (s *session) AppendEvent(ctx context.Context, record eventstore.Event) (eve
 		if !reflect.DeepEqual(eventRecord(previous), requested) {
 			return eventstore.Event{}, corestore.ErrRevisionConflict
 		}
-		if err := s.putReportEventProjection(ctx, record); err != nil {
+		if err := reportrecords.PutEventProjection(ctx, s.transactionHandle(), record); err != nil {
 			return eventstore.Event{}, err
 		}
 		return eventRecord(previous), nil
@@ -939,7 +940,7 @@ func (s *session) AppendEvidence(ctx context.Context, record eventstore.Evidence
 				return eventstore.Evidence{}, corestore.ErrRevisionConflict
 			}
 			record.Sequence = previous.Sequence
-			if err := s.putReportEscapeProjection(ctx, record); err != nil {
+			if err := reportrecords.PutEscapeProjection(ctx, s.transactionHandle(), record); err != nil {
 				return eventstore.Evidence{}, err
 			}
 			return evidenceRecord(previous), nil
@@ -1335,35 +1336,7 @@ func (s *session) RecordVersionLanding(ctx context.Context, row eventstore.Versi
 	if _, err := s.queries.RecordLockChange(ctx, pgquery.RecordLockChangeParams{OrganizationID: s.organization, ID: row.ChangeID}); err != nil {
 		return mapError(ctx, err)
 	}
-	return s.recordVersionLandingRows(ctx, []eventstore.VersionLanding{row})
-}
-
-func (s *session) recordVersionLandingRows(ctx context.Context, records []eventstore.VersionLanding) error {
-	if len(records) < 1 || len(records) > 100 {
-		return corestore.ErrInvalidPage
-	}
-	b := newReportBatch(s.organization, "project_id,work_item_id,change_id,version_id,landed_at,head_sha,merge_sha,base_ref,object_key,sha256,payload_bytes,content_bytes,payload_format_version", "text", "text", "text", "text", "timestamptz", "text", "text", "text", "text", "text", "bigint", "bigint", "smallint")
-	seen := map[string]bool{}
-	for _, row := range records {
-		if err := s.checkOrganization(row.OrganizationID); err != nil {
-			return err
-		}
-		if row.ProjectID == "" || row.WorkItemID == "" || row.ChangeID == "" || row.VersionID == "" || row.HeadSHA == "" || row.MergeSHA == "" || row.BaseRef == "" || row.At.IsZero() || row.PayloadFormatVersion < 1 || row.PayloadFormatVersion > 2 || seen[row.VersionID] {
-			return eventstore.ErrInvalidRecord
-		}
-		if err := validRecordPayload(row.OrganizationID, row.PayloadObjectKey, row.PayloadSHA256, row.PayloadBytes, row.PayloadContentBytes); err != nil {
-			return err
-		}
-		seen[row.VersionID] = true
-		b.add(row.ProjectID, row.WorkItemID, row.ChangeID, row.VersionID, recordTime(row.At), row.HeadSHA, row.MergeSHA, row.BaseRef, row.PayloadObjectKey, row.PayloadSHA256, row.PayloadBytes, row.PayloadContentBytes, row.PayloadFormatVersion)
-	}
-	if _, err := s.db.Exec(ctx, b.source()+`UPDATE change_versions v SET landing_history_known=true,landed_at=source.landed_at,landed_head_sha=source.head_sha,landed_merge_sha=source.merge_sha,landed_base_ref=source.base_ref,landed_object_key=source.object_key,landed_sha256=source.sha256,landed_bytes=source.payload_bytes,landed_content_bytes=source.content_bytes,landed_payload_format_version=source.payload_format_version FROM source
- WHERE v.organization_id=$1 AND v.project_id=source.project_id AND v.change_id=source.change_id AND v.id=source.version_id AND v.head_sha=source.head_sha AND v.landed_at IS NULL AND EXISTS(SELECT 1 FROM change_requests c WHERE c.organization_id=v.organization_id AND c.project_id=v.project_id AND c.id=v.change_id AND c.work_item_id=source.work_item_id)`, b.args...); err != nil {
-		return mapError(ctx, err)
-	}
-	return s.verifyReportBatch(ctx, b, `SELECT count(*) FROM source JOIN change_versions v ON v.organization_id=$1 AND v.project_id=source.project_id AND v.change_id=source.change_id AND v.id=source.version_id AND v.head_sha=source.head_sha
- JOIN change_requests c ON c.organization_id=v.organization_id AND c.project_id=v.project_id AND c.id=v.change_id AND c.work_item_id=source.work_item_id
- WHERE v.landing_history_known AND (v.landed_at,v.landed_head_sha,v.landed_merge_sha,v.landed_base_ref,v.landed_object_key,v.landed_sha256,v.landed_bytes,v.landed_content_bytes,v.landed_payload_format_version)=(source.landed_at,source.head_sha,source.merge_sha,source.base_ref,source.object_key,source.sha256,source.payload_bytes,source.content_bytes,source.payload_format_version)`, corestore.ErrRevisionConflict)
+	return reportrecords.RecordVersionLandingRows(ctx, s.transactionHandle(), []eventstore.VersionLanding{row})
 }
 
 func (s *session) ConfirmVersionUnlanded(ctx context.Context, change, version, head string) error {

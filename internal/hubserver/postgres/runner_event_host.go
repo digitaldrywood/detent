@@ -15,6 +15,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/policystore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgquery"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/reportrecords"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/runnerevents"
 	"github.com/digitaldrywood/detent/internal/hubserver/reportstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
@@ -164,11 +165,11 @@ func (runnerEventHost) ProjectPolicyCurrentRecord(row pgquery.PolicyGetProjectCu
 }
 
 func (runnerEventHost) ReportEventProjectionSQL() (string, string) {
-	return insertReportEventProjection, selectReportEventProjection
+	return reportrecords.EventProjectionSQL()
 }
 
 func (runnerEventHost) ReportEventProjectionFields(p *reportstore.EventProjection) []any {
-	return reportEventProjectionFields(p)
+	return reportrecords.EventProjectionFields(p)
 }
 
 func (runnerEventHost) RunnerSessionColumns() string {

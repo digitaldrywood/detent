@@ -1,4 +1,4 @@
-package postgres
+package reportrecords
 
 import (
 	"context"
@@ -17,18 +17,30 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgcore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/runnerevents"
 	"github.com/digitaldrywood/detent/internal/hubserver/reportstore"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-var _ reportstore.UsageReader = (*session)(nil)
+type UsageImportCoverage struct {
+	AttemptID string
+	RowCount  int64
+}
 
-func (s *session) ReadReportUsage(ctx context.Context, query reportstore.OverviewQuery) ([]reportstore.UsageFact, error) {
+type UsageRefreshCandidate struct {
+	Key        string
+	Attempt    string
+	Item       string
+	Reportable bool
+	Record     billingstore.CostObservation
+}
+
+func ReadReportUsage(ctx context.Context, tx pgcore.Transaction, query reportstore.OverviewQuery, now time.Time) ([]reportstore.UsageFact, error) {
 	if query.Limit < 1 || query.Limit > 100000 {
 		return nil, errors.New("invalid report usage limit")
 	}
-	attempts, err := s.ReadAttemptFacts(ctx, reportstore.AttemptQuery{Projects: query.Projects, Principal: query.Principal, From: query.From, To: query.To, Filter: query.Filter, Limit: 50000})
+	attempts, err := ReadAttemptFacts(ctx, tx, reportstore.AttemptQuery{Projects: query.Projects, Principal: query.Principal, From: query.From, To: query.To, Filter: query.Filter, Limit: 50000}, now)
 	if err != nil {
 		return nil, err
 	}
@@ -36,28 +48,28 @@ func (s *session) ReadReportUsage(ctx context.Context, query reportstore.Overvie
 	for i, a := range attempts {
 		ids[i] = a.AttemptID
 	}
-	rows, err := s.db.Query(ctx, `WITH usage AS (
+	rows, err := tx.DB.Query(ctx, `WITH usage AS (
  SELECT u.organization_id,u.project_id,u.attempt_id,u.period,u.provider,u.model,u.input,u.cached_input,u.output,u.cost_estimate,coalesce(u.currency,c.currency) AS currency FROM report_usage_current u JOIN cost_sources c ON c.organization_id=u.organization_id AND c.source_key=u.source_key WHERE u.organization_id=$1 AND u.attempt_id=ANY($2::text[]) AND (u.usage_kind IS DISTINCT FROM 'cumulative' OR NOT EXISTS(SELECT 1 FROM attempt_usage active WHERE active.organization_id=u.organization_id AND active.attempt_id=u.attempt_id AND active.provider=u.provider AND active.model=u.model))
  UNION ALL
  SELECT u.organization_id,u.project_id,u.attempt_id,u.period,u.provider,u.model,u.input,u.cached_input,u.output,u.cost_estimate,u.currency FROM attempt_usage u WHERE u.organization_id=$1 AND u.attempt_id=ANY($2::text[]) AND NOT EXISTS(SELECT 1 FROM report_usage_current unknown WHERE unknown.organization_id=u.organization_id AND unknown.attempt_id=u.attempt_id AND unknown.provider=u.provider AND unknown.model=u.model AND unknown.usage_kind IS NULL)
  ) SELECT i.project_id,i.native_id,u.attempt_id,u.period,u.provider,u.model,u.input,u.cached_input,u.output,u.cost_estimate,u.currency,coalesce(r.runner_id,''),coalesce(r.display_name,'') FROM usage u
  JOIN native_attempts a ON a.organization_id=u.organization_id AND a.id=u.attempt_id JOIN issues i ON i.organization_id=a.organization_id AND i.id=a.issue_id AND i.project_id=u.project_id
  LEFT JOIN runner_lease_assignments la ON la.organization_id=a.organization_id AND la.lease_id=a.lease_id LEFT JOIN runner_identities r ON r.organization_id=la.organization_id AND r.runner_id=la.runner_id
- WHERE u.period>=$3 AND u.period<$4 AND upper(u.currency)='USD' ORDER BY u.period,u.attempt_id,u.provider,u.model LIMIT $5`, s.organization, ids, query.From.UTC(), query.To.UTC(), query.Limit+1)
+ WHERE u.period>=$3 AND u.period<$4 AND upper(u.currency)='USD' ORDER BY u.period,u.attempt_id,u.provider,u.model LIMIT $5`, tx.Organization, ids, query.From.UTC(), query.To.UTC(), query.Limit+1)
 	if err != nil {
-		return nil, mapError(ctx, err)
+		return nil, pgcore.MapError(ctx, err)
 	}
 	defer rows.Close()
 	out := []reportstore.UsageFact{}
 	for rows.Next() {
 		var fact reportstore.UsageFact
 		if err := rows.Scan(&fact.ProjectID, &fact.WorkItemID, &fact.AttemptID, &fact.Period, &fact.Provider, &fact.Model, &fact.Input, &fact.CachedInput, &fact.Output, &fact.Cost, &fact.Currency, &fact.RunnerID, &fact.RunnerName); err != nil {
-			return nil, mapError(ctx, err)
+			return nil, pgcore.MapError(ctx, err)
 		}
 		out = append(out, fact)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, mapError(ctx, err)
+		return nil, pgcore.MapError(ctx, err)
 	}
 	if len(out) > query.Limit {
 		return nil, reportstore.ErrPopulationExceeded
@@ -65,34 +77,20 @@ func (s *session) ReadReportUsage(ctx context.Context, query reportstore.Overvie
 	return out, nil
 }
 
-func (r *Repository) ImportReportUsageFact(ctx context.Context, record reportstore.UsageRecord) error {
-	return r.ImportReportUsageFacts(ctx, []reportstore.UsageRecord{record})
-}
-
-func (r *Repository) ImportReportUsageFacts(ctx context.Context, records []reportstore.UsageRecord) error {
+func ValidateUsageImports(records []reportstore.UsageRecord) (tracker.OrganizationID, error) {
 	if len(records) < 1 || len(records) > 100 || records[0].OrganizationID == "" {
-		return errors.New("invalid typed report usage batch")
+		return "", errors.New("invalid typed report usage batch")
 	}
 	organization := records[0].OrganizationID
 	for _, record := range records {
 		if record.OrganizationID != organization || record.ProjectID == "" || record.AttemptID == "" || record.WorkItemID == "" || record.Period.IsZero() || record.UpdatedAt.IsZero() || record.Provider == "" || record.Model == "" || record.Input < 0 || record.CachedInput < 0 || record.Output < 0 || record.Cost < 0 || math.IsInf(record.Cost, 0) || math.IsNaN(record.Cost) || len(record.Currency) != 3 || strings.Trim(strings.ToUpper(record.Currency), "ABCDEFGHIJKLMNOPQRSTUVWXYZ") != "" {
-			return errors.New("invalid typed report usage fact")
+			return "", errors.New("invalid typed report usage fact")
 		}
 	}
-	return r.internalWrite(ctx, organization, func(s *session) error {
-		return s.importReportUsage(ctx, records)
-	})
+	return organization, nil
 }
 
-func (s *session) RefreshReportUsage(ctx context.Context, records []billingstore.CostObservation) error {
-	return s.refreshReportUsage(ctx, records, s.validateBillingCost)
-}
-
-func (s *session) refreshStoredReportUsage(ctx context.Context, records []billingstore.CostObservation) error {
-	return s.refreshReportUsage(ctx, records, s.validateStoredBillingCost)
-}
-
-func (s *session) refreshReportUsage(ctx context.Context, records []billingstore.CostObservation, validate func(billingstore.CostObservation) error) error {
+func RefreshReportUsage(ctx context.Context, tx pgcore.Transaction, records []billingstore.CostObservation, validate func(billingstore.CostObservation) error) error {
 	if len(records) < 1 || len(records) > 128 {
 		return errors.New("invalid report usage refresh batch")
 	}
@@ -103,7 +101,7 @@ func (s *session) refreshReportUsage(ctx context.Context, records []billingstore
 			return err
 		}
 		o := record.Observation
-		if record.OrganizationID != s.organization || record.ProjectID == "" || o.AttemptID == "" || o.WorkItemID == "" || o.Input < 0 || o.CachedInput < 0 || o.Output < 0 {
+		if record.OrganizationID != tx.Organization || record.ProjectID == "" || o.AttemptID == "" || o.WorkItemID == "" || o.Input < 0 || o.CachedInput < 0 || o.Output < 0 {
 			return errors.New("invalid report usage attribution")
 		}
 		key := costIdentity(o.Provider, o.ProviderAccount, o.SourceID, o.From.UTC().Format(costPeriodLayout), o.To.UTC().Format(costPeriodLayout))
@@ -120,7 +118,7 @@ func (s *session) refreshReportUsage(ctx context.Context, records []billingstore
 		positions[key] = len(selected)
 		selected = append(selected, record)
 	}
-	b := newReportBatch(s.organization, "source_key,revision,payload_sha256,project_id,work_item_id,attempt_id,period,provider,model,input,cached_input,output,cost_estimate,complete,currency,usage_kind", "text", "bigint", "text", "text", "text", "text", "timestamptz", "text", "text", "bigint", "bigint", "bigint", "double precision", "boolean", "text", "text")
+	b := NewBatch(tx.Organization, "source_key,revision,payload_sha256,project_id,work_item_id,attempt_id,period,provider,model,input,cached_input,output,cost_estimate,complete,currency,usage_kind", "text", "bigint", "text", "text", "text", "text", "timestamptz", "text", "text", "bigint", "bigint", "bigint", "double precision", "boolean", "text", "text")
 	for _, record := range selected {
 		o := record.Observation
 		key := costIdentity(o.Provider, o.ProviderAccount, o.SourceID, o.From.UTC().Format(costPeriodLayout), o.To.UTC().Format(costPeriodLayout))
@@ -154,22 +152,22 @@ func (s *session) refreshReportUsage(ctx context.Context, records []billingstore
 		if o.UsageKind == "cumulative" || o.UsageKind == "incremental" {
 			kind = new(o.UsageKind)
 		}
-		b.add(key, o.Revision, record.Reference.SHA256, record.ProjectID, o.WorkItemID, o.AttemptID, period, o.Provider, o.Model, input, cached, output, cost, known, o.Currency, kind)
+		b.Add(key, o.Revision, record.Reference.SHA256, record.ProjectID, o.WorkItemID, o.AttemptID, period, o.Provider, o.Model, input, cached, output, cost, known, o.Currency, kind)
 	}
-	if err := s.verifyReportBatch(ctx, b, `SELECT count(*) FROM source JOIN cost_sources c ON c.organization_id=$1 AND c.source_key=source.source_key AND c.resource_id=source.attempt_id AND c.bucket='runner_api' WHERE c.revision>source.revision OR (c.revision=source.revision AND c.payload_hash=source.payload_sha256)`, corestore.ErrRevisionConflict); err != nil {
+	if err := verifyReportBatch(ctx, tx, b, `SELECT count(*) FROM source JOIN cost_sources c ON c.organization_id=$1 AND c.source_key=source.source_key AND c.resource_id=source.attempt_id AND c.bucket='runner_api' WHERE c.revision>source.revision OR (c.revision=source.revision AND c.payload_hash=source.payload_sha256)`, corestore.ErrRevisionConflict); err != nil {
 		return err
 	}
-	if err := s.verifyReportBatch(ctx, b, `SELECT count(*) FROM source JOIN cost_sources c ON c.organization_id=$1 AND c.source_key=source.source_key WHERE c.revision>source.revision OR EXISTS(SELECT 1 FROM native_attempts a JOIN issues i ON i.organization_id=a.organization_id AND i.id=a.issue_id WHERE a.organization_id=$1 AND a.id=source.attempt_id AND i.project_id=source.project_id AND i.native_id=source.work_item_id)`, corestore.ErrTenantMismatch); err != nil {
+	if err := verifyReportBatch(ctx, tx, b, `SELECT count(*) FROM source JOIN cost_sources c ON c.organization_id=$1 AND c.source_key=source.source_key WHERE c.revision>source.revision OR EXISTS(SELECT 1 FROM native_attempts a JOIN issues i ON i.organization_id=a.organization_id AND i.id=a.issue_id WHERE a.organization_id=$1 AND a.id=source.attempt_id AND i.project_id=source.project_id AND i.native_id=source.work_item_id)`, corestore.ErrTenantMismatch); err != nil {
 		return err
 	}
-	_, err := s.db.Exec(ctx, b.source()+`INSERT INTO report_usage_current(organization_id,source_key,revision,project_id,attempt_id,period,provider,model,input,cached_input,output,cost_estimate,complete,currency,usage_kind)
+	_, err := tx.DB.Exec(ctx, b.Source()+`INSERT INTO report_usage_current(organization_id,source_key,revision,project_id,attempt_id,period,provider,model,input,cached_input,output,cost_estimate,complete,currency,usage_kind)
  SELECT $1,s.source_key,s.revision,s.project_id,s.attempt_id,s.period,s.provider,s.model,s.input,s.cached_input,s.output,s.cost_estimate,s.complete,s.currency,s.usage_kind FROM source s JOIN cost_sources c ON c.organization_id=$1 AND c.source_key=s.source_key AND c.revision=s.revision ORDER BY s.source_key
  ON CONFLICT(organization_id,source_key) DO UPDATE SET revision=EXCLUDED.revision,input=EXCLUDED.input,cached_input=EXCLUDED.cached_input,output=EXCLUDED.output,cost_estimate=EXCLUDED.cost_estimate,complete=EXCLUDED.complete,currency=EXCLUDED.currency,usage_kind=EXCLUDED.usage_kind WHERE report_usage_current.revision<=EXCLUDED.revision`, b.args...)
-	return mapError(ctx, err)
+	return pgcore.MapError(ctx, err)
 }
 
-func (s *session) ReadReportUsageCoverage(ctx context.Context, query reportstore.OverviewQuery) (bool, error) {
-	attempts, err := s.ReadAttemptFacts(ctx, reportstore.AttemptQuery{Projects: query.Projects, Principal: query.Principal, From: query.From, To: query.To, Filter: query.Filter, Limit: 50000})
+func ReadReportUsageCoverage(ctx context.Context, tx pgcore.Transaction, query reportstore.OverviewQuery, now time.Time) (bool, error) {
+	attempts, err := ReadAttemptFacts(ctx, tx, reportstore.AttemptQuery{Projects: query.Projects, Principal: query.Principal, From: query.From, To: query.To, Filter: query.Filter, Limit: 50000}, now)
 	if err != nil {
 		return false, err
 	}
@@ -177,10 +175,10 @@ func (s *session) ReadReportUsageCoverage(ctx context.Context, query reportstore
 	for i, a := range attempts {
 		ids[i] = a.AttemptID
 	}
-	rows, err := s.db.Query(ctx, `WITH sources AS MATERIALIZED(SELECT c.source_key,c.resource_id,c.revision FROM cost_sources c WHERE c.organization_id=$1 AND c.bucket='runner_api' AND c.resource_id=ANY($2::text[]) ORDER BY c.resource_id,c.source_key LIMIT 100001)
- SELECT c.resource_id,u.complete AND u.revision=c.revision AND a.usage_pending_sequence=0 AND (u.usage_kind IS NOT NULL OR NOT EXISTS(SELECT 1 FROM attempt_usage active WHERE active.organization_id=u.organization_id AND active.attempt_id=u.attempt_id AND active.provider=u.provider AND active.model=u.model AND active.usage_sequence>0)) FROM sources c CROSS JOIN LATERAL (SELECT a.usage_pending_sequence FROM native_attempts a WHERE a.organization_id=$1 AND a.id=c.resource_id LIMIT 1) a LEFT JOIN report_usage_current u ON u.organization_id=$1 AND u.source_key=c.source_key`, s.organization, ids)
+	rows, err := tx.DB.Query(ctx, `WITH sources AS MATERIALIZED(SELECT c.source_key,c.resource_id,c.revision FROM cost_sources c WHERE c.organization_id=$1 AND c.bucket='runner_api' AND c.resource_id=ANY($2::text[]) ORDER BY c.resource_id,c.source_key LIMIT 100001)
+ SELECT c.resource_id,u.complete AND u.revision=c.revision AND a.usage_pending_sequence=0 AND (u.usage_kind IS NOT NULL OR NOT EXISTS(SELECT 1 FROM attempt_usage active WHERE active.organization_id=u.organization_id AND active.attempt_id=u.attempt_id AND active.provider=u.provider AND active.model=u.model AND active.usage_sequence>0)) FROM sources c CROSS JOIN LATERAL (SELECT a.usage_pending_sequence FROM native_attempts a WHERE a.organization_id=$1 AND a.id=c.resource_id LIMIT 1) a LEFT JOIN report_usage_current u ON u.organization_id=$1 AND u.source_key=c.source_key`, tx.Organization, ids)
 	if err != nil {
-		return false, mapError(ctx, err)
+		return false, pgcore.MapError(ctx, err)
 	}
 	seen := map[string]bool{}
 	complete := true
@@ -190,14 +188,14 @@ func (s *session) ReadReportUsageCoverage(ctx context.Context, query reportstore
 		var known pgtype.Bool
 		if err := rows.Scan(&id, &known); err != nil {
 			rows.Close()
-			return false, mapError(ctx, err)
+			return false, pgcore.MapError(ctx, err)
 		}
 		seen[id] = true
 		complete = complete && known.Valid && known.Bool
 		count++
 	}
 	if err := rows.Err(); err != nil {
-		return false, mapError(ctx, err)
+		return false, pgcore.MapError(ctx, err)
 	}
 	if count > 100000 {
 		return false, reportstore.ErrPopulationExceeded
@@ -208,10 +206,10 @@ func (s *session) ReadReportUsageCoverage(ctx context.Context, query reportstore
 			missing = append(missing, id)
 		}
 	}
-	rows, err = s.db.Query(ctx, `WITH facts AS MATERIALIZED(SELECT u.attempt_id,u.usage_origin FROM attempt_usage u WHERE u.organization_id=$1 AND u.attempt_id=ANY($2::text[]) ORDER BY u.attempt_id,u.period,u.provider,u.model LIMIT 100001), counted AS (SELECT f.attempt_id,count(*) AS actual,count(*) FILTER(WHERE f.usage_origin='import') AS historical FROM facts f GROUP BY f.attempt_id)
- SELECT f.attempt_id,f.actual,f.historical,coalesce(c.row_count,0),a.usage_pending_sequence FROM counted f CROSS JOIN LATERAL (SELECT a.usage_pending_sequence FROM native_attempts a WHERE a.organization_id=$1 AND a.id=f.attempt_id LIMIT 1) a LEFT JOIN report_usage_import_coverage c ON c.organization_id=$1 AND c.attempt_id=f.attempt_id`, s.organization, missing)
+	rows, err = tx.DB.Query(ctx, `WITH facts AS MATERIALIZED(SELECT u.attempt_id,u.usage_origin FROM attempt_usage u WHERE u.organization_id=$1 AND u.attempt_id=ANY($2::text[]) ORDER BY u.attempt_id,u.period,u.provider,u.model LIMIT 100001), counted AS (SELECT f.attempt_id,count(*) AS actual,count(*) FILTER(WHERE f.usage_origin='import') AS historical FROM facts f GROUP BY f.attempt_id)
+ SELECT f.attempt_id,f.actual,f.historical,coalesce(c.row_count,0),a.usage_pending_sequence FROM counted f CROSS JOIN LATERAL (SELECT a.usage_pending_sequence FROM native_attempts a WHERE a.organization_id=$1 AND a.id=f.attempt_id LIMIT 1) a LEFT JOIN report_usage_import_coverage c ON c.organization_id=$1 AND c.attempt_id=f.attempt_id`, tx.Organization, missing)
 	if err != nil {
-		return false, mapError(ctx, err)
+		return false, pgcore.MapError(ctx, err)
 	}
 	imported := map[string]bool{}
 	count = 0
@@ -220,13 +218,13 @@ func (s *session) ReadReportUsageCoverage(ctx context.Context, query reportstore
 		var actual, historical, expected, pending int
 		if err := rows.Scan(&id, &actual, &historical, &expected, &pending); err != nil {
 			rows.Close()
-			return false, mapError(ctx, err)
+			return false, pgcore.MapError(ctx, err)
 		}
 		count += actual
 		imported[id] = historical == expected && (expected > 0 || actual > 0 && historical == 0) && pending == 0
 	}
 	if err := rows.Err(); err != nil {
-		return false, mapError(ctx, err)
+		return false, pgcore.MapError(ctx, err)
 	}
 	if count > 100000 {
 		return false, reportstore.ErrPopulationExceeded
@@ -237,16 +235,7 @@ func (s *session) ReadReportUsageCoverage(ctx context.Context, query reportstore
 	return complete, nil
 }
 
-func (r *Repository) VerifyReportUsageImport(ctx context.Context, organization tracker.OrganizationID, attempt, sha string, expected int64) error {
-	return r.VerifyReportUsageImports(ctx, organization, sha, []ReportUsageImportCoverage{{AttemptID: attempt, RowCount: expected}})
-}
-
-type ReportUsageImportCoverage struct {
-	AttemptID string
-	RowCount  int64
-}
-
-func (r *Repository) VerifyReportUsageImports(ctx context.Context, organization tracker.OrganizationID, sha string, records []ReportUsageImportCoverage) error {
+func ValidateUsageImportCoverage(organization tracker.OrganizationID, sha string, records []UsageImportCoverage) error {
 	if organization == "" || len(sha) != 64 || len(records) < 1 || len(records) > 100 {
 		return errors.New("invalid report usage import coverage")
 	}
@@ -255,108 +244,84 @@ func (r *Repository) VerifyReportUsageImports(ctx context.Context, organization 
 			return errors.New("invalid report usage import coverage")
 		}
 	}
-	return r.internalWrite(ctx, organization, func(s *session) error {
-		return s.verifyReportUsageBatch(ctx, sha, records)
-	})
+	return nil
 }
 
-func (r *Repository) RefreshReportUsagePage(ctx context.Context, organization tracker.OrganizationID, objects attachment.DetailStore, after string, limit int) (string, int, error) {
-	if organization == "" || objects == nil || limit < 1 || limit > 100 {
-		return after, 0, errors.New("invalid report usage refresh page")
-	}
-	if count, err := r.refreshHistoricalReportUsage(ctx, organization, limit, ""); err != nil || count > 0 {
-		return after, count, err
-	}
-	type row struct {
-		key           string
-		attempt, item string
-		reportable    bool
-		record        billingstore.CostObservation
-	}
-	page := []row{}
-	err := r.transaction(ctx, organization, corestore.Background, true, func(s *session) error {
-		rows, err := s.db.Query(ctx, `WITH candidates AS MATERIALIZED (
+func ReadUsageRefreshCandidates(ctx context.Context, tx pgcore.Transaction, after string, limit int) ([]UsageRefreshCandidate, error) {
+	rows, err := tx.DB.Query(ctx, `WITH candidates AS MATERIALIZED (
  SELECT c.source_key,c.project_id,c.resource_id,c.revision,c.payload_hash FROM cost_sources c WHERE c.organization_id=$1 AND c.bucket='runner_api' AND c.source_key>$2 ORDER BY c.source_key LIMIT $3
 )
 SELECT c.source_key,c.project_id,c.resource_id,coalesce(i.native_id,''),a.id IS NOT NULL AND i.id IS NOT NULL,c.revision,c.payload_hash,r.received_at,r.binding_id,r.customer_owned,r.object_key,r.sha256,r.compressed_bytes,r.content_bytes,r.codec,r.format_version,r.kind,r.retention
 FROM candidates c LEFT JOIN native_attempts a ON a.organization_id=$1 AND a.id=c.resource_id
 LEFT JOIN issues i ON i.organization_id=a.organization_id AND i.id=a.issue_id AND i.project_id=c.project_id
-LEFT JOIN cost_observation_revisions r ON r.organization_id=$1 AND r.source_key=c.source_key AND r.revision=c.revision ORDER BY c.source_key`, organization, after, limit)
-		if err != nil {
-			return mapError(ctx, err)
-		}
-		for rows.Next() {
-			var value row
-			var received, expectedHash string
-			value.record.OrganizationID = organization
-			ref := &value.record.Reference
-			if err := rows.Scan(&value.key, &value.record.ProjectID, &value.attempt, &value.item, &value.reportable, &value.record.Observation.Revision, &expectedHash, &received, &ref.BindingID, &ref.CustomerOwned, &ref.Key, &ref.SHA256, &ref.CompressedBytes, &ref.ContentBytes, &ref.Codec, &ref.FormatVersion, &ref.Kind, &ref.Retention); err != nil {
-				rows.Close()
-				return mapError(ctx, err)
-			}
-			if expectedHash != ref.SHA256 {
-				rows.Close()
-				return errors.New("report usage archive identity mismatch")
-			}
-			value.record.ReceivedAt, err = time.Parse(time.RFC3339Nano, received)
-			if err != nil {
-				rows.Close()
-				return err
-			}
-			page = append(page, value)
-		}
-		return mapError(ctx, rows.Err())
-	})
+LEFT JOIN cost_observation_revisions r ON r.organization_id=$1 AND r.source_key=c.source_key AND r.revision=c.revision ORDER BY c.source_key`, tx.Organization, after, limit)
 	if err != nil {
-		return after, 0, err
+		return nil, pgcore.MapError(ctx, err)
 	}
-	prepared := make([]billingstore.CostObservation, 0, len(page))
-	for _, value := range page {
-		if !value.reportable {
-			continue
+	page := []UsageRefreshCandidate{}
+	for rows.Next() {
+		var value UsageRefreshCandidate
+		var received, expectedHash string
+		value.Record.OrganizationID = tx.Organization
+		ref := &value.Record.Reference
+		if err := rows.Scan(&value.Key, &value.Record.ProjectID, &value.Attempt, &value.Item, &value.Reportable, &value.Record.Observation.Revision, &expectedHash, &received, &ref.BindingID, &ref.CustomerOwned, &ref.Key, &ref.SHA256, &ref.CompressedBytes, &ref.ContentBytes, &ref.Codec, &ref.FormatVersion, &ref.Kind, &ref.Retention); err != nil {
+			rows.Close()
+			return nil, pgcore.MapError(ctx, err)
 		}
-		expectedRevision := value.record.Observation.Revision
-		ref := value.record.Reference.ArchiveReference()
-		stored, err := attachment.ReadVerifiedDetail(ctx, objects, string(organization), ref)
+		if expectedHash != ref.SHA256 {
+			rows.Close()
+			return nil, errors.New("report usage archive identity mismatch")
+		}
+		value.Record.ReceivedAt, err = time.Parse(time.RFC3339Nano, received)
 		if err != nil {
-			return after, 0, err
+			rows.Close()
+			return nil, err
 		}
-		raw, _ := stored.Content(ref)
-		if err := json.Unmarshal(raw, &value.record.Observation); err != nil {
-			return after, 0, errors.New("decode accepted report usage observation")
-		}
-		value.record.Stored = stored
-		o := value.record.Observation
-		key := costIdentity(o.Provider, o.ProviderAccount, o.SourceID, o.From.UTC().Format(costPeriodLayout), o.To.UTC().Format(costPeriodLayout))
-		if key != value.key || o.Revision != expectedRevision || o.Bucket != "runner_api" || o.ResourceID != value.attempt || o.AttemptID != value.attempt || o.WorkItemID != value.item {
-			return after, 0, errors.New("report usage observation identity mismatch")
-		}
-		prepared = append(prepared, value.record)
+		page = append(page, value)
 	}
-	if len(prepared) > 0 {
-		if err := r.internalWrite(ctx, organization, func(s *session) error { return s.refreshStoredReportUsage(ctx, prepared) }); err != nil {
-			return after, 0, err
-		}
-	}
-	if len(page) > 0 {
-		after = page[len(page)-1].key
-	}
-	return after, len(page), nil
+	return page, pgcore.MapError(ctx, rows.Err())
 }
 
-func (s *session) ReadAnalyticsUsagePage(ctx context.Context, query reportstore.AnalyticsUsageQuery) (reportstore.AnalyticsUsagePage, error) {
+func PrepareUsageRefresh(ctx context.Context, organization tracker.OrganizationID, objects attachment.DetailStore, page []UsageRefreshCandidate) ([]billingstore.CostObservation, error) {
+	prepared := make([]billingstore.CostObservation, 0, len(page))
+	for _, value := range page {
+		if !value.Reportable {
+			continue
+		}
+		expectedRevision := value.Record.Observation.Revision
+		ref := value.Record.Reference.ArchiveReference()
+		stored, err := attachment.ReadVerifiedDetail(ctx, objects, string(organization), ref)
+		if err != nil {
+			return nil, err
+		}
+		raw, _ := stored.Content(ref)
+		if err := json.Unmarshal(raw, &value.Record.Observation); err != nil {
+			return nil, errors.New("decode accepted report usage observation")
+		}
+		value.Record.Stored = stored
+		o := value.Record.Observation
+		key := costIdentity(o.Provider, o.ProviderAccount, o.SourceID, o.From.UTC().Format(costPeriodLayout), o.To.UTC().Format(costPeriodLayout))
+		if key != value.Key || o.Revision != expectedRevision || o.Bucket != "runner_api" || o.ResourceID != value.Attempt || o.AttemptID != value.Attempt || o.WorkItemID != value.Item {
+			return nil, errors.New("report usage observation identity mismatch")
+		}
+		prepared = append(prepared, value.Record)
+	}
+	return prepared, nil
+}
+
+func ReadAnalyticsUsagePage(ctx context.Context, tx pgcore.Transaction, query reportstore.AnalyticsUsageQuery) (reportstore.AnalyticsUsagePage, error) {
 	out := reportstore.AnalyticsUsagePage{Items: []reportstore.UsageFact{}, Partial: !query.After.Period.IsZero()}
 	after := query.After
 	if query.ProjectID == "" || !query.From.Before(query.To) || query.Limit < 1 || query.Limit > reportstore.AnalyticsAttemptLimit || after.Source < 0 || after.Source > 1 || after.Source == 0 && after.Origin != "" || after.Source == 1 && after.Origin != "" && after.Origin != "import" && after.Origin != "current" || after.Period.IsZero() && (after.Provider != "" || after.Model != "" || after.AttemptID != "" || after.Source != 0 || after.SourceKey != "" || after.Origin != "") || !after.Period.IsZero() && (after.AttemptID == "" || after.Source == 0 && after.SourceKey == "" || after.Source == 1 && after.SourceKey != "" && (len(after.SourceKey) != 3 || strings.Trim(strings.ToUpper(after.SourceKey), "ABCDEFGHIJKLMNOPQRSTUVWXYZ") != "")) {
 		return out, corestore.ErrInvalidPage
 	}
 	var pending bool
-	if err := s.db.QueryRow(ctx, `WITH pending AS MATERIALIZED(SELECT a.issue_id FROM native_attempts a WHERE a.organization_id=$1 AND a.project_id=$2 AND a.usage_pending_sequence>0 ORDER BY a.id LIMIT 1001)
- SELECT (SELECT count(*) FROM pending)>1000 OR EXISTS(SELECT 1 FROM pending a JOIN issues i ON i.organization_id=$1 AND i.id=a.issue_id WHERE $3='' OR coalesce(i.actor_principal_id,'')=$3)`, s.organization, query.ProjectID, query.Principal).Scan(&pending); err != nil {
-		return out, mapError(ctx, err)
+	if err := tx.DB.QueryRow(ctx, `WITH pending AS MATERIALIZED(SELECT a.issue_id FROM native_attempts a WHERE a.organization_id=$1 AND a.project_id=$2 AND a.usage_pending_sequence>0 ORDER BY a.id LIMIT 1001)
+ SELECT (SELECT count(*) FROM pending)>1000 OR EXISTS(SELECT 1 FROM pending a JOIN issues i ON i.organization_id=$1 AND i.id=a.issue_id WHERE $3='' OR coalesce(i.actor_principal_id,'')=$3)`, tx.Organization, query.ProjectID, query.Principal).Scan(&pending); err != nil {
+		return out, pgcore.MapError(ctx, err)
 	}
 	out.Partial = out.Partial || pending
-	args := []any{s.organization, query.ProjectID, query.From.UTC(), query.To.UTC(), query.Limit + 1}
+	args := []any{tx.Organization, query.ProjectID, query.From.UTC(), query.To.UTC(), query.Limit + 1}
 	currentSeek, historySeek := "", ""
 	if !after.Period.IsZero() {
 		if after.Source == 0 {
@@ -436,9 +401,9 @@ LEFT JOIN LATERAL (
  SELECT active.usage_sequence AS present FROM attempt_usage active WHERE u.source=0 AND current_metric.usage_kind='cumulative' AND active.organization_id=u.organization_id AND active.attempt_id=u.attempt_id AND active.provider=u.provider AND active.model=u.model ORDER BY active.usage_sequence DESC,active.period DESC,active.updated_at DESC,active.currency COLLATE "C" DESC LIMIT 1
 ) hourly_coverage ON u.source=0 AND current_metric.usage_kind='cumulative'
 ORDER BY u.period,u.provider,u.model,u.attempt_id,u.source,u.source_key,u.usage_origin`
-	rows, err := s.db.Query(ctx, statement, args...)
+	rows, err := tx.DB.Query(ctx, statement, args...)
 	if err != nil {
-		return out, mapError(ctx, err)
+		return out, pgcore.MapError(ctx, err)
 	}
 	defer rows.Close()
 	var last reportstore.AnalyticsUsageCursor
@@ -448,7 +413,7 @@ ORDER BY u.period,u.provider,u.model,u.attempt_id,u.source,u.source_key,u.usage_
 		var sourceKey, origin string
 		var complete, eligible, unavailable bool
 		if err := rows.Scan(&row.ProjectID, &row.WorkItemID, &row.AttemptID, &row.Period, &row.Provider, &row.Model, &row.Input, &row.CachedInput, &row.Output, &row.Cost, &row.Currency, &row.RunnerID, &row.RunnerName, &source, &sourceKey, &complete, &eligible, &unavailable, &origin); err != nil {
-			return out, mapError(ctx, err)
+			return out, pgcore.MapError(ctx, err)
 		}
 		out.Examined++
 		if out.Examined > query.Limit {
@@ -463,21 +428,21 @@ ORDER BY u.period,u.provider,u.model,u.attempt_id,u.source,u.source_key,u.usage_
 			out.Partial = out.Partial || !complete
 		}
 	}
-	return out, mapError(ctx, rows.Err())
+	return out, pgcore.MapError(ctx, rows.Err())
 }
 
-func (s *session) RecordAttemptUsage(ctx context.Context, report reportstore.AttemptUsage) error {
-	if err := s.checkOrganization(report.OrganizationID); err != nil {
+func RecordAttemptUsage(ctx context.Context, tx pgcore.Transaction, report reportstore.AttemptUsage, readOnly bool, leaseClock func() time.Time, validateStored func(billingstore.CostObservation) error) error {
+	if err := tx.CheckOrganization(report.OrganizationID); err != nil {
 		return err
 	}
-	if s.readOnly || report.ProjectID == "" || report.WorkItemID == "" || report.AttemptID == "" || report.LeaseID == "" || report.FencingToken <= 0 || report.Sequence <= 0 || report.ReceivedAt.IsZero() || len(report.Currency) != 3 || strings.Trim(report.Currency, "ABCDEFGHIJKLMNOPQRSTUVWXYZ") != "" || len(report.Totals) == 0 && report.ReplayEventID == "" || len(report.Totals) > 32 {
+	if readOnly || report.ProjectID == "" || report.WorkItemID == "" || report.AttemptID == "" || report.LeaseID == "" || report.FencingToken <= 0 || report.Sequence <= 0 || report.ReceivedAt.IsZero() || len(report.Currency) != 3 || strings.Trim(report.Currency, "ABCDEFGHIJKLMNOPQRSTUVWXYZ") != "" || len(report.Totals) == 0 && report.ReplayEventID == "" || len(report.Totals) > 32 {
 		return corestore.ErrInvalidPage
 	}
 	if len(report.Historical) > 32 {
 		return corestore.ErrInvalidPage
 	}
 	if len(report.Historical) > 0 {
-		if err := s.refreshStoredReportUsage(ctx, report.Historical); err != nil {
+		if err := RefreshReportUsage(ctx, tx, report.Historical, validateStored); err != nil {
 			return err
 		}
 		for _, record := range report.Historical {
@@ -526,17 +491,17 @@ SELECT EXISTS(SELECT 1 FROM authority),(SELECT count(*) FROM written)`
 				}
 				return nil
 			}
-			args := []any{s.organization, report.AttemptID, report.ProjectID, report.WorkItemID, report.LeaseID, report.FencingToken, report.Sequence, key, o.Revision, record.Reference.SHA256, recordTime(record.ReceivedAt), o.Provider, o.Model, input, cached, output, cost, o.Currency}
-			if queue, ok := s.db.(runnerevents.Queue); ok {
+			args := []any{tx.Organization, report.AttemptID, report.ProjectID, report.WorkItemID, report.LeaseID, report.FencingToken, report.Sequence, key, o.Revision, record.Reference.SHA256, recordTime(record.ReceivedAt), o.Provider, o.Model, input, cached, output, cost, o.Currency}
+			if queue, ok := tx.DB.(runnerevents.Queue); ok {
 				queue.Batch.Queue(query, args...).QueryRow(check)
-			} else if err := check(s.db.QueryRow(ctx, query, args...)); err != nil {
-				return mapError(ctx, err)
+			} else if err := check(tx.DB.QueryRow(ctx, query, args...)); err != nil {
+				return pgcore.MapError(ctx, err)
 			}
 		}
 	}
 	var clock *time.Time
-	if s.leaseClock != nil {
-		clock = new(s.leaseClock().UTC())
+	if leaseClock != nil {
+		clock = new(leaseClock().UTC())
 	}
 	seen := make(map[string]bool, len(report.Totals))
 	for _, total := range report.Totals {
@@ -619,55 +584,54 @@ SELECT EXISTS(SELECT 1 FROM owner),known,history_unknown,(di<>0 OR dc<>0 OR dout
 			}
 			return nil
 		}
-		args := []any{s.organization, report.ProjectID, report.WorkItemID, report.AttemptID, report.LeaseID, report.FencingToken, report.Sequence, recordTime(report.ReceivedAt), report.Currency, total.Provider, total.Model, total.Input, total.CachedInput, total.Output, total.ReportedCost, total.InputPrice, total.CachedInputPrice, total.OutputPrice, clock, report.ReplayEventID, report.ReplayEventSHA256, report.EventSequence}
-		if queue, ok := s.db.(runnerevents.Queue); ok {
+		args := []any{tx.Organization, report.ProjectID, report.WorkItemID, report.AttemptID, report.LeaseID, report.FencingToken, report.Sequence, recordTime(report.ReceivedAt), report.Currency, total.Provider, total.Model, total.Input, total.CachedInput, total.Output, total.ReportedCost, total.InputPrice, total.CachedInputPrice, total.OutputPrice, clock, report.ReplayEventID, report.ReplayEventSHA256, report.EventSequence}
+		if queue, ok := tx.DB.(runnerevents.Queue); ok {
 			queue.Batch.Queue(query, args...).QueryRow(check)
-		} else if err := check(s.db.QueryRow(ctx, query, args...)); err != nil {
-			return mapError(ctx, err)
+		} else if err := check(tx.DB.QueryRow(ctx, query, args...)); err != nil {
+			return pgcore.MapError(ctx, err)
 		}
 	}
 	return nil
 }
 
-func (r *Repository) refreshHistoricalReportUsage(ctx context.Context, organization tracker.OrganizationID, limit int, attempt string) (int, error) {
-	count := 0
-	err := r.transaction(ctx, organization, corestore.Background, false, func(s *session) error {
-		filter := ""
-		args := []any{organization, limit}
-		if attempt != "" {
-			filter = " AND attempt_id=$3"
-			args = append(args, attempt)
-		}
-		rows, err := s.db.Query(ctx, `WITH selected AS MATERIALIZED (
+func RefreshHistoricalUsage(ctx context.Context, tx pgcore.Transaction, limit int, attempt string) (int, error) {
+	filter := ""
+	args := []any{tx.Organization, limit}
+	if attempt != "" {
+		filter = " AND attempt_id=$3"
+		args = append(args, attempt)
+	}
+	rows, err := tx.DB.Query(ctx, `WITH selected AS MATERIALIZED (
  SELECT * FROM attempt_usage WHERE organization_id=$1 AND usage_origin='import' AND usage_input_total IS NULL`+filter+` ORDER BY attempt_id,provider,model,period,updated_at,currency LIMIT $2
 ) SELECT u.project_id,i.native_id,u.attempt_id,u.period,u.provider,u.model,u.input,u.cached_input,u.output,u.cost_estimate,u.currency,u.updated_at FROM selected u LEFT JOIN native_attempts a ON a.organization_id=u.organization_id AND a.id=u.attempt_id LEFT JOIN work_item_identities i ON i.organization_id=a.organization_id AND i.id=a.issue_id AND i.project_id=u.project_id ORDER BY u.attempt_id,u.provider,u.model,u.period,u.updated_at,u.currency`, args...)
-		if err != nil {
-			return mapError(ctx, err)
+	if err != nil {
+		return 0, pgcore.MapError(ctx, err)
+	}
+	b := NewBatch(tx.Organization, "project_id,work_item_id,attempt_id,period,provider,model,input,cached_input,output,cost_estimate,currency,updated_at,raw_currency", "text", "text", "text", "timestamptz", "text", "text", "bigint", "bigint", "bigint", "double precision", "text", "timestamptz", "text")
+	for rows.Next() {
+		var record reportstore.UsageRecord
+		if err := rows.Scan(&record.ProjectID, &record.WorkItemID, &record.AttemptID, &record.Period, &record.Provider, &record.Model, &record.Input, &record.CachedInput, &record.Output, &record.Cost, &record.Currency, &record.UpdatedAt); err != nil {
+			rows.Close()
+			return 0, pgcore.MapError(ctx, err)
 		}
-		b := newReportBatch(organization, "project_id,work_item_id,attempt_id,period,provider,model,input,cached_input,output,cost_estimate,currency,updated_at,raw_currency", "text", "text", "text", "timestamptz", "text", "text", "bigint", "bigint", "bigint", "double precision", "text", "timestamptz", "text")
-		for rows.Next() {
-			var record reportstore.UsageRecord
-			if err := rows.Scan(&record.ProjectID, &record.WorkItemID, &record.AttemptID, &record.Period, &record.Provider, &record.Model, &record.Input, &record.CachedInput, &record.Output, &record.Cost, &record.Currency, &record.UpdatedAt); err != nil {
-				rows.Close()
-				return mapError(ctx, err)
-			}
-			if len(record.Currency) != 3 || strings.Trim(strings.ToUpper(record.Currency), "ABCDEFGHIJKLMNOPQRSTUVWXYZ") != "" {
-				rows.Close()
-				return corestore.ErrInvalidPage
-			}
-			b.add(record.ProjectID, record.WorkItemID, record.AttemptID, record.Period, record.Provider, record.Model, record.Input, record.CachedInput, record.Output, record.Cost, strings.ToUpper(record.Currency), record.UpdatedAt, record.Currency)
+		if len(record.Currency) != 3 || strings.Trim(strings.ToUpper(record.Currency), "ABCDEFGHIJKLMNOPQRSTUVWXYZ") != "" {
+			rows.Close()
+			return 0, corestore.ErrInvalidPage
 		}
-		if err := rows.Err(); err != nil {
-			return mapError(ctx, err)
-		}
-		rows.Close()
-		if len(b.args) == 1 {
-			return nil
-		}
-		if err := s.lockUsageReplay(ctx, b); err != nil {
-			return err
-		}
-		return mapError(ctx, s.db.QueryRow(ctx, strings.TrimSuffix(b.source(), " ")+`, selected AS MATERIALIZED (
+		b.Add(record.ProjectID, record.WorkItemID, record.AttemptID, record.Period, record.Provider, record.Model, record.Input, record.CachedInput, record.Output, record.Cost, strings.ToUpper(record.Currency), record.UpdatedAt, record.Currency)
+	}
+	if err := rows.Err(); err != nil {
+		return 0, pgcore.MapError(ctx, err)
+	}
+	rows.Close()
+	if len(b.args) == 1 {
+		return 0, nil
+	}
+	if err := lockUsageReplay(ctx, tx, b); err != nil {
+		return 0, err
+	}
+	var count int
+	err = tx.DB.QueryRow(ctx, strings.TrimSuffix(b.Source(), " ")+`, selected AS MATERIALIZED (
  SELECT s.* FROM source s JOIN attempt_usage u ON u.organization_id=$1 AND (u.attempt_id,u.period,u.provider,u.model,u.currency)=(s.attempt_id,s.period,s.provider,s.model,s.raw_currency) WHERE u.usage_origin='import' AND u.usage_input_total IS NULL
 ), pairs AS MATERIALIZED (
  SELECT DISTINCT attempt_id,provider,model FROM selected
@@ -705,65 +669,70 @@ func (r *Repository) refreshHistoricalReportUsage(ctx context.Context, organizat
  LEFT JOIN cost_totals ct ON (ct.attempt_id,ct.provider,ct.model,ct.currency)=(x.attempt_id,x.provider,x.model,x.currency)
  WHERE u.organization_id=$1 AND (u.attempt_id,u.period,u.provider,u.model,u.currency,u.usage_origin)=(x.attempt_id,x.period,x.provider,x.model,x.currency,x.usage_origin) RETURNING u.attempt_id
 )
-SELECT count(*) FROM classified`, b.args...).Scan(&count))
-	})
-	return count, err
+SELECT count(*) FROM classified`, b.args...).Scan(&count)
+	return count, pgcore.MapError(ctx, err)
 }
 
-func (s *session) ReplayAttemptUsage(ctx context.Context, replay reportstore.UsageReplay) (bool, error) {
+func HasUnknownAttemptUsage(ctx context.Context, tx pgcore.Transaction, attempt string) (bool, error) {
+	var unknown bool
+	err := tx.DB.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM attempt_usage WHERE organization_id=$1 AND attempt_id=$2 AND usage_input_total IS NULL LIMIT 1)`, tx.Organization, attempt).Scan(&unknown)
+	return unknown, pgcore.MapError(ctx, err)
+}
+
+func ReplayAttemptUsage(ctx context.Context, tx pgcore.Transaction, replay reportstore.UsageReplay, readOnly bool, leaseClock func() time.Time, validateStored func(billingstore.CostObservation) error) (bool, error) {
 	report := replay.Usage
-	if report.OrganizationID != s.organization || report.ReplayEventID == "" || len(report.ReplayEventSHA256) != 64 || report.EventSequence <= 0 || replay.Projection.RunSequence != report.Sequence {
+	if report.OrganizationID != tx.Organization || report.ReplayEventID == "" || len(report.ReplayEventSHA256) != 64 || report.EventSequence <= 0 || replay.Projection.RunSequence != report.Sequence {
 		return false, corestore.ErrInvalidPage
 	}
-	b := newReportBatch(s.organization, "project_id,work_item_id,attempt_id", "text", "text", "text")
-	b.add(report.ProjectID, report.WorkItemID, report.AttemptID)
-	if err := s.lockUsageReplay(ctx, b); err != nil {
+	b := NewBatch(tx.Organization, "project_id,work_item_id,attempt_id", "text", "text", "text")
+	b.Add(report.ProjectID, report.WorkItemID, report.AttemptID)
+	if err := lockUsageReplay(ctx, tx, b); err != nil {
 		return false, err
 	}
 	var pending, projected int64
 	var kind string
 	var factSequence *int64
-	err := s.db.QueryRow(ctx, `SELECT a.usage_pending_sequence,a.usage_projected_sequence,e.type,f.run_sequence FROM native_attempts a JOIN work_item_identities i ON i.organization_id=a.organization_id AND i.id=a.issue_id
+	err := tx.DB.QueryRow(ctx, `SELECT a.usage_pending_sequence,a.usage_projected_sequence,e.type,f.run_sequence FROM native_attempts a JOIN work_item_identities i ON i.organization_id=a.organization_id AND i.id=a.issue_id
  JOIN collaboration_events e ON e.organization_id=a.organization_id AND e.attempt_id=a.id AND e.run_id=a.run_id LEFT JOIN report_event_facts f ON f.organization_id=e.organization_id AND f.event_id=e.id
  WHERE a.organization_id=$1 AND i.project_id=$2 AND i.native_id=$3 AND a.id=$4
  AND e.project_id=$2 AND e.work_item_id=$3 AND e.id=$8 AND e.payload_sha256=$9 AND e.recorded_at=$10 AND e.sequence=$11
- AND (e.type NOT IN ('run.started','run.checkpointed','run.observed','run.finished') OR (e.run_id=a.run_id AND a.lease_id=$5 AND a.fencing_token=$6 AND a.sequence>=$7))`, s.organization, report.ProjectID, report.WorkItemID, report.AttemptID, report.LeaseID, report.FencingToken, report.Sequence, report.ReplayEventID, report.ReplayEventSHA256, recordTime(report.ReceivedAt), report.EventSequence).Scan(&pending, &projected, &kind, &factSequence)
+ AND (e.type NOT IN ('run.started','run.checkpointed','run.observed','run.finished') OR (e.run_id=a.run_id AND a.lease_id=$5 AND a.fencing_token=$6 AND a.sequence>=$7))`, tx.Organization, report.ProjectID, report.WorkItemID, report.AttemptID, report.LeaseID, report.FencingToken, report.Sequence, report.ReplayEventID, report.ReplayEventSHA256, recordTime(report.ReceivedAt), report.EventSequence).Scan(&pending, &projected, &kind, &factSequence)
 	if err != nil {
-		return false, mapError(ctx, err)
+		return false, pgcore.MapError(ctx, err)
 	}
 	if pending == 0 || report.EventSequence <= projected {
 		return true, nil
 	}
 	var next int64
-	if err := s.db.QueryRow(ctx, `SELECT sequence FROM collaboration_events WHERE organization_id=$1 AND project_id=$2 AND work_item_id=$3 AND attempt_id=$4 AND attempt_id<>'' AND run_id<>'' AND sequence>$5 ORDER BY sequence LIMIT 1`, s.organization, report.ProjectID, report.WorkItemID, report.AttemptID, projected).Scan(&next); err != nil {
-		return false, mapError(ctx, err)
+	if err := tx.DB.QueryRow(ctx, `SELECT sequence FROM collaboration_events WHERE organization_id=$1 AND project_id=$2 AND work_item_id=$3 AND attempt_id=$4 AND attempt_id<>'' AND run_id<>'' AND sequence>$5 ORDER BY sequence LIMIT 1`, tx.Organization, report.ProjectID, report.WorkItemID, report.AttemptID, projected).Scan(&next); err != nil {
+		return false, pgcore.MapError(ctx, err)
 	}
 	if next != report.EventSequence {
 		return false, nil
 	}
 	if kind != "run.started" && kind != "run.checkpointed" && kind != "run.observed" && kind != "run.finished" {
-		result, err := s.db.Exec(ctx, `UPDATE native_attempts SET usage_projected_sequence=$3 WHERE organization_id=$1 AND id=$2 AND usage_pending_sequence=$4 AND usage_projected_sequence=$5`, s.organization, report.AttemptID, report.EventSequence, pending, projected)
-		return err == nil && result.RowsAffected() == 1, mapError(ctx, err)
+		result, err := tx.DB.Exec(ctx, `UPDATE native_attempts SET usage_projected_sequence=$3 WHERE organization_id=$1 AND id=$2 AND usage_pending_sequence=$4 AND usage_projected_sequence=$5`, tx.Organization, report.AttemptID, report.EventSequence, pending, projected)
+		return err == nil && result.RowsAffected() == 1, pgcore.MapError(ctx, err)
 	}
 	if report.Sequence <= 0 {
 		return false, nil
 	}
 	if factSequence == nil {
-		if err := s.putReportEventProjection(ctx, eventstore.Event{OrganizationID: s.organization, ProjectID: report.ProjectID, WorkItemID: report.WorkItemID, ID: report.ReplayEventID, AttemptID: report.AttemptID, Type: kind, Report: &replay.Projection}); err != nil {
+		if err := PutEventProjection(ctx, tx, eventstore.Event{OrganizationID: tx.Organization, ProjectID: report.ProjectID, WorkItemID: report.WorkItemID, ID: report.ReplayEventID, AttemptID: report.AttemptID, Type: kind, Report: &replay.Projection}); err != nil {
 			return false, err
 		}
 	} else if *factSequence != report.Sequence {
 		return false, corestore.ErrRevisionConflict
 	}
 	if report.Sequence < pending {
-		result, err := s.db.Exec(ctx, `UPDATE native_attempts SET usage_projected_sequence=$3 WHERE organization_id=$1 AND id=$2 AND usage_pending_sequence=$4 AND usage_projected_sequence=$5`, s.organization, report.AttemptID, report.EventSequence, pending, projected)
-		return err == nil && result.RowsAffected() == 1, mapError(ctx, err)
+		result, err := tx.DB.Exec(ctx, `UPDATE native_attempts SET usage_projected_sequence=$3 WHERE organization_id=$1 AND id=$2 AND usage_pending_sequence=$4 AND usage_projected_sequence=$5`, tx.Organization, report.AttemptID, report.EventSequence, pending, projected)
+		return err == nil && result.RowsAffected() == 1, pgcore.MapError(ctx, err)
 	}
 	if report.Sequence != pending || report.PricingUnavailable {
 		return false, nil
 	}
 	if len(report.Totals) > 0 {
-		if err := s.RecordAttemptUsage(ctx, report); err != nil {
+		if err := RecordAttemptUsage(ctx, tx, report, readOnly, leaseClock, validateStored); err != nil {
 			return false, err
 		}
 		providers, models := make([]string, len(report.Totals)), make([]string, len(report.Totals))
@@ -771,40 +740,26 @@ func (s *session) ReplayAttemptUsage(ctx context.Context, replay reportstore.Usa
 			providers[index], models[index] = total.Provider, total.Model
 		}
 		var ready bool
-		if err := s.db.QueryRow(ctx, `SELECT NOT EXISTS(SELECT 1 FROM unnest($3::text[],$4::text[])t(provider,model) WHERE EXISTS(SELECT 1 FROM attempt_usage u WHERE u.organization_id=$1 AND u.attempt_id=$2 AND u.provider=t.provider AND u.model=t.model AND u.usage_input_total IS NULL) OR NOT EXISTS(SELECT 1 FROM attempt_usage u WHERE u.organization_id=$1 AND u.attempt_id=$2 AND u.provider=t.provider AND u.model=t.model AND u.usage_input_total IS NOT NULL))`, s.organization, report.AttemptID, providers, models).Scan(&ready); err != nil {
-			return false, mapError(ctx, err)
+		if err := tx.DB.QueryRow(ctx, `SELECT NOT EXISTS(SELECT 1 FROM unnest($3::text[],$4::text[])t(provider,model) WHERE EXISTS(SELECT 1 FROM attempt_usage u WHERE u.organization_id=$1 AND u.attempt_id=$2 AND u.provider=t.provider AND u.model=t.model AND u.usage_input_total IS NULL) OR NOT EXISTS(SELECT 1 FROM attempt_usage u WHERE u.organization_id=$1 AND u.attempt_id=$2 AND u.provider=t.provider AND u.model=t.model AND u.usage_input_total IS NOT NULL))`, tx.Organization, report.AttemptID, providers, models).Scan(&ready); err != nil {
+			return false, pgcore.MapError(ctx, err)
 		}
 		if !ready {
 			return false, nil
 		}
 	}
-	result, err := s.db.Exec(ctx, `UPDATE native_attempts SET usage_projected_sequence=$4,usage_pending_sequence=CASE WHEN sequence=$3 THEN 0 ELSE $3+1 END WHERE organization_id=$1 AND id=$2 AND usage_pending_sequence=$3 AND usage_projected_sequence=$5`, s.organization, report.AttemptID, report.Sequence, report.EventSequence, projected)
+	result, err := tx.DB.Exec(ctx, `UPDATE native_attempts SET usage_projected_sequence=$4,usage_pending_sequence=CASE WHEN sequence=$3 THEN 0 ELSE $3+1 END WHERE organization_id=$1 AND id=$2 AND usage_pending_sequence=$3 AND usage_projected_sequence=$5`, tx.Organization, report.AttemptID, report.Sequence, report.EventSequence, projected)
 	if err != nil {
-		return false, mapError(ctx, err)
+		return false, pgcore.MapError(ctx, err)
 	}
 	return result.RowsAffected() == 1, nil
 }
 
-func (s *session) NextPendingUsageAttempt(ctx context.Context, afterProject tracker.ProjectID, afterAttempt string) (reportstore.PendingUsageAttempt, error) {
+func NextPendingUsageAttempt(ctx context.Context, tx pgcore.Transaction, afterProject tracker.ProjectID, afterAttempt string) (reportstore.PendingUsageAttempt, error) {
 	var out reportstore.PendingUsageAttempt
 	if afterProject == "" && afterAttempt != "" {
 		return out, corestore.ErrInvalidPage
 	}
-	err := s.db.QueryRow(ctx, `WITH selected AS MATERIALIZED(SELECT a.project_id,a.id,a.issue_id,a.usage_projected_sequence FROM native_attempts a WHERE a.organization_id=$1 AND a.usage_pending_sequence>0 AND (a.project_id,a.id)>($2,$3) ORDER BY a.project_id,a.id LIMIT 1)
- SELECT n.project_id,i.native_id,n.id,n.usage_projected_sequence FROM selected n LEFT JOIN work_item_identities i ON i.organization_id=$1 AND i.project_id=n.project_id AND i.id=n.issue_id`, s.organization, afterProject, afterAttempt).Scan(&out.ProjectID, &out.WorkItemID, &out.AttemptID, &out.AfterEventSequence)
-	return out, mapError(ctx, err)
-}
-
-func (r *Repository) RefreshAttemptReportUsage(ctx context.Context, organization tracker.OrganizationID, attempt string, limit int) (bool, error) {
-	if organization == "" || attempt == "" || limit < 1 || limit > 100 {
-		return false, corestore.ErrInvalidPage
-	}
-	if _, err := r.refreshHistoricalReportUsage(ctx, organization, limit, attempt); err != nil {
-		return false, err
-	}
-	var unknown bool
-	err := r.transaction(ctx, organization, corestore.Background, true, func(s *session) error {
-		return mapError(ctx, s.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM attempt_usage WHERE organization_id=$1 AND attempt_id=$2 AND usage_input_total IS NULL LIMIT 1)`, organization, attempt).Scan(&unknown))
-	})
-	return !unknown, err
+	err := tx.DB.QueryRow(ctx, `WITH selected AS MATERIALIZED(SELECT a.project_id,a.id,a.issue_id,a.usage_projected_sequence FROM native_attempts a WHERE a.organization_id=$1 AND a.usage_pending_sequence>0 AND (a.project_id,a.id)>($2,$3) ORDER BY a.project_id,a.id LIMIT 1)
+ SELECT n.project_id,i.native_id,n.id,n.usage_projected_sequence FROM selected n LEFT JOIN work_item_identities i ON i.organization_id=$1 AND i.project_id=n.project_id AND i.id=n.issue_id`, tx.Organization, afterProject, afterAttempt).Scan(&out.ProjectID, &out.WorkItemID, &out.AttemptID, &out.AfterEventSequence)
+	return out, pgcore.MapError(ctx, err)
 }
