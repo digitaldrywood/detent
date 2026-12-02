@@ -105,3 +105,10 @@ it.each([
   expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
   expect(screen.getByRole("link", { name: "Work navigation" })).toBeTruthy();
 });
+
+it("redirects the old chat issue path to the issue page", async () => {
+  vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status: 503 }));
+  const router = await open("/chat/issues/example-issue");
+  expect(router.state.location.pathname).toBe("/work/i/example-issue");
+  expect(await screen.findByText("The hub could not complete the request.")).toBeTruthy();
+});
