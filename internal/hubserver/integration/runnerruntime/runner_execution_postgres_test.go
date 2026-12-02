@@ -139,17 +139,19 @@ func TestPostgresNativeExecutionRestartUsesHubReceipts(t *testing.T) {
 			t.Fatal(err)
 		}
 		observed := tracker.NativeUsage{Provider: "example", Model: "example-model", SourceID: fmt.Sprintf("session_%d", sessionID), UsageKind: "incremental", Revision: 1, From: time.Now().UTC(), Input: 10, Output: 2, Currency: "USD", BillingMode: "metered"}
-		fault.drop.Store(true)
-		if err := first.(runner.UsageExecution).RecordUsage(t.Context(), observed); err == nil {
-			t.Fatal("lost publication acknowledgment was treated as durable success")
+		if err := first.(runner.UsageExecution).RecordUsage(t.Context(), observed); err != nil {
+			t.Fatal(err)
 		}
 		observed.Input, observed.Output, observed.Revision = 15, 3, 2
-		fault.drop.Store(true)
-		if err := first.(runner.UsageExecution).RecordUsage(t.Context(), observed); err == nil {
-			t.Fatal("earlier flush did not exercise lost acknowledgement")
+		if err := first.(runner.UsageExecution).RecordUsage(t.Context(), observed); err != nil {
+			t.Fatal(err)
 		}
+		fault.drop.Store(true)
 		if err := first.(runner.RuntimeExecution).ObserveRuntime(t.Context(), tracker.NativeRuntimeObservation{Phase: "implementation", HeartbeatAt: time.Now().UTC()}); err != nil {
 			t.Fatal(err)
+		}
+		if fault.drop.Load() {
+			t.Fatal("runtime observation did not exercise lost acknowledgement")
 		}
 		retained, err := native.IssueTokenSpend(t.Context(), store.IssueIdentity{IssueID: string(lease.WorkItemID)})
 		if err != nil || retained.InputTokens != 15 || retained.OutputTokens != 3 {

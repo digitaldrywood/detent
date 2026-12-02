@@ -58,7 +58,7 @@ func TestNativeBoardResumedExecution(t *testing.T) {
 		{"released", "", false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			clock := &leaseTestClock{value: time.Date(2026, 10, 16, 20, 0, 0, 0, time.UTC)}
+			clock := &leaseTestClock{value: time.Now().UTC().Truncate(time.Second).Add(-5 * time.Second)}
 			service := newClockedPostgresNativeService(t, Config{Clock: clock.Now})
 			if err := service.stopGitHubWebhookMaintenance(); err != nil {
 				t.Fatal(err)
@@ -102,15 +102,20 @@ func TestNativeBoardResumedExecution(t *testing.T) {
 				}
 				work = append(work, w)
 			}
-			clock.Advance(time.Second)
-			completedAt := clock.Now()
-			if test.name == "stale completion runtime" || test.name == "stale completion snapshot" {
-				clock.Advance(runnerauth.HeartbeatTimeout + time.Second)
+			now := time.Now().UTC().Truncate(time.Second)
+			if delta := now.Sub(clock.Now()); delta > 0 {
+				clock.Advance(delta)
 			}
-			now := clock.Now()
+			completedAt := now.Add(-time.Second)
+			if test.name == "stale completion runtime" || test.name == "stale completion snapshot" {
+				completedAt = now.Add(-(runnerauth.HeartbeatTimeout + 2*time.Second))
+			}
 			for _, w := range work {
 				f, r, issue, lease := w.fixture, w.runner, w.issue, w.lease
-				local := runnerauth.DiagnosticAttempt{Key: "local:42", IssueID: string(issue.WorkItemID), LocalAttemptID: 42, Generation: 3, Stage: "implementing", Membership: []string{"running", "durable_active", "claimed"}, LeaseRenewedAt: lease.RenewedAt, LeaseExpiresAt: lease.ExpiresAt}
+				if _, err := usagePostgresAdmin(t, service).ExecContext(t.Context(), "UPDATE leases SET acquired_at=$1, renewed_at=$2 WHERE organization_id=$3 AND lease_id=$4", completedAt.Add(-time.Second), now, f.project.OrganizationID, lease.ID); err != nil {
+					t.Fatal(err)
+				}
+				local := runnerauth.DiagnosticAttempt{Key: "local:42", IssueID: string(issue.WorkItemID), LocalAttemptID: 42, Generation: 3, Stage: "implementing", Membership: []string{"running", "durable_active", "claimed"}, LeaseRenewedAt: now, LeaseExpiresAt: lease.ExpiresAt}
 				claim := runnerauth.DiagnosticAttempt{Key: "native:attempt_current", IssueID: string(issue.WorkItemID), NativeAttemptID: "attempt_current_" + string(f.project.ID), Fence: uint64(lease.FencingToken), Membership: []string{"native_claim"}}
 				if w.event.Data.AttemptID != "" {
 					claim.NativeAttemptID = w.event.Data.AttemptID

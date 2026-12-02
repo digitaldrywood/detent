@@ -922,7 +922,7 @@ func TestNativeLeaseCancellationPreparation(t *testing.T) {
 func TestNativeBoardRefreshReadsRunDetailReferences(t *testing.T) {
 	t.Parallel()
 	store := &memoryRunDetails{}
-	now := time.Date(2026, 10, 23, 12, 0, 0, 0, time.UTC)
+	now := time.Now().UTC().Truncate(time.Second)
 	f := newDefaultNativeFixture(t, Config{RunDetails: store, Clock: func() time.Time { return now }})
 	if err := f.service.stopGitHubWebhookMaintenance(); err != nil {
 		t.Fatal(err)

@@ -30,6 +30,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/internal/hubdeps"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/operatortool"
+	"github.com/digitaldrywood/detent/internal/tenantauth"
 	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -554,7 +555,7 @@ func TestConversationStreamReauthorizationCloseReason(t *testing.T) {
 			},
 		},
 		{
-			name: "tenant read failure", account: "owner", want: conversationClosedServerError, wantError: "SQLSTATE 42P01",
+			name: "tenant read failure", account: "owner", want: conversationClosedServerError, wantErr: tenantauth.ErrUnavailable, withheldError: "SQLSTATE",
 			mutate: func(t *testing.T, f *browserHostedFixture, scope hubscope.NativeScope) {
 				if _, err := hostedPostgresAdmin(t, f.service).ExecContext(t.Context(), "ALTER TABLE hosted_tenant RENAME TO unavailable_tenant"); err != nil {
 					t.Fatal(err)
@@ -562,7 +563,7 @@ func TestConversationStreamReauthorizationCloseReason(t *testing.T) {
 			},
 		},
 		{
-			name: "member read failure", account: "owner", want: conversationClosedServerError, wantError: "SQLSTATE 42P01",
+			name: "member read failure", account: "owner", want: conversationClosedServerError, wantErr: tenantauth.ErrUnavailable, withheldError: "SQLSTATE",
 			mutate: func(t *testing.T, f *browserHostedFixture, scope hubscope.NativeScope) {
 				if _, err := hostedPostgresAdmin(t, f.service).ExecContext(t.Context(), "ALTER TABLE hosted_members RENAME TO unavailable_members"); err != nil {
 					t.Fatal(err)
@@ -578,7 +579,7 @@ func TestConversationStreamReauthorizationCloseReason(t *testing.T) {
 			},
 		},
 		{
-			name: "grant read failure", account: "owner", want: conversationClosedServerError, wantError: "SQLSTATE 42P01",
+			name: "grant read failure", account: "owner", want: conversationClosedServerError, wantErr: tenantauth.ErrUnavailable, withheldError: "SQLSTATE",
 			mutate: func(t *testing.T, f *browserHostedFixture, scope hubscope.NativeScope) {
 				if _, err := hostedPostgresAdmin(t, f.service).ExecContext(t.Context(), "ALTER TABLE hosted_project_grants RENAME TO unavailable_grants"); err != nil {
 					t.Fatal(err)
