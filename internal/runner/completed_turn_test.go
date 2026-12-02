@@ -1130,6 +1130,7 @@ func (b *deadlineRoundBackend) RunTurn(ctx context.Context, request AgentTurnReq
 
 type deadlineRoundScenario struct {
 	detectToolLoops bool
+	judgeBlocked    bool
 	judgeTempDir    string
 	judgeFailure    error
 	loseFence       bool
@@ -1180,6 +1181,9 @@ func runNativeDeadlineRounds(t *testing.T, scenario deadlineRoundScenario) {
 					return AgentTurnResult{}, scenario.judgeFailure
 				}
 			}
+			if scenario.judgeBlocked {
+				return AgentTurnResult{}, update(AgentUpdate{Type: AgentUpdateMessageDelta, Delta: `{"action":"blocked","next_phase":"","reason":"provider is looping without progress"}`})
+			}
 			return AgentTurnResult{}, update(AgentUpdate{Type: AgentUpdateMessageDelta, Delta: `{"action":"continue","next_phase":"implement","reason":"continue the existing work"}`})
 		}
 		impl++
@@ -1191,8 +1195,8 @@ func runNativeDeadlineRounds(t *testing.T, scenario deadlineRoundScenario) {
 				return AgentTurnResult{}, err
 			}
 			if scenario.detectToolLoops {
-				if _, ok := ctx.Deadline(); ok || !req.DetectToolLoops || req.TurnTimeout != deadline || req.MaxDuration != 0 {
-					t.Fatalf("provider turn received a runner deadline or lost its own timeout: deadline=%v detection=%v provider timeout=%v runner timeout=%v", ok, req.DetectToolLoops, req.TurnTimeout, req.MaxDuration)
+				if _, ok := ctx.Deadline(); !ok || !req.DetectToolLoops || req.TurnTimeout != deadline || req.MaxDuration != 0 {
+					t.Fatalf("provider turn lost its hard session bound or turn timeout: deadline=%v detection=%v provider timeout=%v runner timeout=%v", ok, req.DetectToolLoops, req.TurnTimeout, req.MaxDuration)
 				}
 				return AgentTurnResult{ThreadID: resume.ThreadID, SessionID: resume.SessionID}, &sessiontimeout.Error{Kind: sessiontimeout.TurnDeadline, Limit: deadline}
 			}
@@ -1209,7 +1213,7 @@ func runNativeDeadlineRounds(t *testing.T, scenario deadlineRoundScenario) {
 	}
 	agentConfig := config.Agent{MaxTurnDurationMS: int(deadline / time.Millisecond)}
 	if scenario.detectToolLoops {
-		agentConfig.MaxSessionDurationMS = int(deadline / time.Millisecond)
+		agentConfig.MaxSessionDurationMS = int((10 * deadline) / time.Millisecond)
 	}
 	r, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource, Store: sessions, Workspace: source, AgentBackend: agent, turnLimit: limit.Context, Logger: slog.New(slog.NewTextHandler(&logs, nil)),
 		Workflow: config.Workflow{Config: config.Config{Agent: agentConfig}, Prompt: "Complete the native issue"},
@@ -1218,7 +1222,16 @@ func runNativeDeadlineRounds(t *testing.T, scenario deadlineRoundScenario) {
 		t.Fatal(err)
 	}
 	r.sleepInhibitor = nil
-	_, err = r.Run(t.Context(), RunRequest{Execution: execution, Mode: RunModeImplement, Issue: connector.Issue{ID: "native", Identifier: "native#1", State: "Rework"}})
+	result, err := r.Run(t.Context(), RunRequest{Execution: execution, Mode: RunModeImplement, Issue: connector.Issue{ID: "native", Identifier: "native#1", State: "Rework"}})
+	if scenario.judgeBlocked {
+		if err != nil {
+			t.Fatalf("blocked verdict returned error: %v", err)
+		}
+		if impl != 1 || result.FinalState != FinalStateCompleted || !strings.Contains(result.FinalMessage, "provider is looping without progress") {
+			t.Fatalf("blocked verdict did not stop loop: impl=%d state=%q message=%q", impl, result.FinalState, result.FinalMessage)
+		}
+		return
+	}
 	if scenario.loseFence {
 		if !errors.Is(err, ErrExecutionAuthorityUnavailable) || impl != 1 || judgments != 1 || len(execution.verdicts) != 0 || source.finalizationCalls != 0 {
 			t.Fatalf("lost fence allowed new work: error=%v source turns=%d judgments=%d verdicts=%d finalizations=%d", err, impl, judgments, len(execution.verdicts), source.finalizationCalls)
@@ -1254,6 +1267,12 @@ func runNativeDeadlineRounds(t *testing.T, scenario deadlineRoundScenario) {
 func TestResultAwareReworkUsesProviderDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		runNativeDeadlineRounds(t, deadlineRoundScenario{detectToolLoops: true})
+	})
+}
+
+func TestResultAwareReworkHonorsBlockedVerdict(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		runNativeDeadlineRounds(t, deadlineRoundScenario{detectToolLoops: true, judgeBlocked: true})
 	})
 }
 

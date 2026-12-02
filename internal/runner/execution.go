@@ -649,7 +649,7 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 			result.NativeChange = change.NativeChange()
 		}
 		assessment, err := r.decideRound(guarded, req, retained.backend, retained.info, retained.issue, "project_gate", "", result, runErr, false, nil)
-		if err == nil && runErr == nil && assessment.HumanAction != "" {
+		if err == nil && runErr == nil && (assessment.Action == progresscheck.RoundBlocked || assessment.Action == progresscheck.RoundHumanAction || assessment.HumanAction != "") {
 			applyRoundHumanAction(&result, assessment)
 			if prepared, ok := req.Execution.(CompletionExecution); ok {
 				err = prepared.PrepareFinish(finishCtx, outcome, result.FinalMessage, nil)

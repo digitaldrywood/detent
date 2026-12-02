@@ -83,14 +83,21 @@ func AwaitRoundAuthority(ctx context.Context, verify func(context.Context) error
 	}
 }
 
+const (
+	MaxRoundAttempts = 5
+	MaxRoundDuration = 3 * MaxDuration
+)
+
 func RunRound(ctx context.Context, retry func(error) error, verify func(context.Context) error, publish func(context.Context, RoundInput) error, assess func(context.Context) (RoundAssessment, RoundInput, error)) (RoundAssessment, error) {
+	overallCtx, overallCancel := context.WithTimeout(ctx, MaxRoundDuration)
+	defer overallCancel()
 	var assessment RoundAssessment
 	var input RoundInput
-	for {
-		if ctx.Err() != nil {
-			return RoundAssessment{}, context.Cause(ctx)
+	for attempt := 1; ; attempt++ {
+		if overallCtx.Err() != nil {
+			return RoundAssessment{}, context.Cause(overallCtx)
 		}
-		bounded, cancel := context.WithTimeout(ctx, MaxDuration)
+		bounded, cancel := context.WithTimeout(overallCtx, MaxDuration)
 		var err error
 		if retry != nil {
 			err = verify(bounded)
@@ -110,7 +117,7 @@ func RunRound(ctx context.Context, retry func(error) error, verify func(context.
 		if err == nil {
 			return assessment, nil
 		}
-		if retry == nil || errors.Is(err, ErrChecklistSuperseded) {
+		if retry == nil || errors.Is(err, ErrChecklistSuperseded) || attempt >= MaxRoundAttempts || overallCtx.Err() != nil {
 			return RoundAssessment{}, err
 		}
 		if stop := retry(err); stop != nil {
