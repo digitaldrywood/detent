@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -327,6 +328,108 @@ func TestAttemptBase(t *testing.T) {
 			}
 			if got := AttemptBase(t.Context(), dir); got != want {
 				t.Fatalf("AttemptBase() = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestAdvanceDiffBaseAfterUpstreamMergeOrRebase(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name            string
+		mode            string
+		wantAdvance     bool
+		wantCaptureErr  bool
+		wantErrContains string
+	}{
+		{name: "merge origin/develop touching .detent advances base and captures", mode: "merge", wantAdvance: true},
+		{name: "rebase onto origin/develop touching .detent advances base and captures", mode: "rebase", wantAdvance: true},
+		{name: "forged local remote ref does not advance base and rejects .detent", mode: "forged_ref", wantAdvance: false, wantCaptureErr: true, wantErrContains: `excluded source path ".detent/skills/evil.md"`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			dir := initSourceRepo(t)
+			writeFileDiffFile(t, dir, ".detent/skills/foo.md", "v1\n")
+			writeFileDiffFile(t, dir, "app.go", "package app\n")
+			runGit(t, dir, "add", ".detent/skills/foo.md", "app.go")
+			runGit(t, dir, "commit", "-m", "base commit A")
+			commitA := strings.TrimSpace(runGit(t, dir, "rev-parse", "HEAD"))
+
+			origin := initBareRemote(t)
+			runGit(t, origin, "symbolic-ref", "HEAD", "refs/heads/develop")
+			runGit(t, dir, "remote", "add", "origin", origin)
+			runGit(t, dir, "push", "-u", "origin", "HEAD:develop")
+
+			runGit(t, dir, "checkout", "-b", "feature", commitA)
+			writeFileDiffFile(t, dir, "app.go", "package app\n\nfunc Feature() {}\n")
+			runGit(t, dir, "add", "app.go")
+			runGit(t, dir, "commit", "-m", "worker commit W1")
+
+			upstream := filepath.Join(t.TempDir(), "upstream")
+			runGit(t, dir, "clone", "--branch", "develop", origin, upstream)
+			runGit(t, upstream, "config", "user.name", "Test")
+			runGit(t, upstream, "config", "user.email", "test@example.com")
+			writeFileDiffFile(t, upstream, ".detent/skills/foo.md", "v2 upstream\n")
+			runGit(t, upstream, "add", ".detent/skills/foo.md")
+			runGit(t, upstream, "commit", "-m", "upstream commit B touching .detent")
+			runGit(t, upstream, "push", "origin", "develop")
+			commitB := strings.TrimSpace(runGit(t, upstream, "rev-parse", "HEAD"))
+
+			switch tt.mode {
+			case "merge":
+				runGit(t, dir, "fetch", "origin", "develop")
+				runGit(t, dir, "merge", "--no-ff", "-m", "merge origin/develop", "origin/develop")
+			case "rebase":
+				runGit(t, dir, "fetch", "origin", "develop")
+				runGit(t, dir, "rebase", "origin/develop")
+			case "forged_ref":
+				writeFileDiffFile(t, dir, ".detent/skills/evil.md", "tampered\n")
+				runGit(t, dir, "add", ".detent/skills/evil.md")
+				runGit(t, dir, "commit", "-m", "evil worker commit")
+				evilSHA := strings.TrimSpace(runGit(t, dir, "rev-parse", "HEAD"))
+				runGit(t, dir, "update-ref", "refs/remotes/origin/develop", evilSHA)
+				writeFileDiffFile(t, dir, "app.go", "package app\n\nfunc Feature() int { return 2 }\n")
+				runGit(t, dir, "add", "app.go")
+				runGit(t, dir, "commit", "-m", "benign follow-up")
+			}
+
+			head := strings.TrimSpace(runGit(t, dir, "rev-parse", "HEAD"))
+			advanced := AdvanceDiffBase(t.Context(), dir, commitA, "develop", head)
+			wantBase := commitA
+			if tt.wantAdvance {
+				wantBase = commitB
+			}
+			if advanced != wantBase {
+				t.Fatalf("AdvanceDiffBase() = %q, want %q", advanced, wantBase)
+			}
+
+			diffs, err := GitCommitFileDiffs(t.Context(), dir, advanced, head, 1<<20)
+			if err != nil {
+				t.Fatalf("GitCommitFileDiffs() error: %v", err)
+			}
+			if diffs.BaseSHA != wantBase {
+				t.Fatalf("GitCommitFileDiffs().BaseSHA = %q, want %q", diffs.BaseSHA, wantBase)
+			}
+
+			capture, err := CaptureChangeSource(t.Context(), dir, diffs.BaseSHA, diffs.HeadSHA)
+			if tt.wantCaptureErr {
+				if !errors.Is(err, ErrCheckpointUnsafe) {
+					t.Fatalf("CaptureChangeSource() error = %v, want %v", err, ErrCheckpointUnsafe)
+				}
+				if tt.wantErrContains != "" && !strings.Contains(err.Error(), tt.wantErrContains) {
+					t.Fatalf("CaptureChangeSource() error = %q, want substring %q", err.Error(), tt.wantErrContains)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("CaptureChangeSource() unexpected error: %v", err)
+			}
+			if len(diffs.Files) != 1 || diffs.Files[0].Path != "app.go" {
+				t.Fatalf("GitCommitFileDiffs().Files = %+v, want only app.go", diffs.Files)
+			}
+			if err := capture.Source.Validate(diffs.BaseSHA, diffs.HeadSHA, capture.Bundle); err != nil {
+				t.Fatalf("capture.Source.Validate() error: %v", err)
 			}
 		})
 	}

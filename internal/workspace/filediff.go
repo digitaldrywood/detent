@@ -336,3 +336,59 @@ func attemptDefaultBranch(ctx context.Context, workspacePath string) string {
 	}
 	return branch
 }
+
+func AdvanceDiffBase(ctx context.Context, workspacePath, baseRef, targetBranch, head string) string {
+	return advanceDiffBase(ctx, workspacePath, baseRef, targetBranch, head, nil)
+}
+
+func advanceDiffBase(ctx context.Context, workspacePath, baseRef, targetBranch, head string, fetchRemote func(context.Context, string) error) string {
+	if strings.TrimSpace(workspacePath) == "" || !gitexec.ValidHead(head) {
+		return baseRef
+	}
+	resolvedBase := gitResolve(ctx, workspacePath, gitDiffBaseAt(ctx, workspacePath, baseRef, head))
+	if !gitexec.ValidHead(resolvedBase) {
+		return baseRef
+	}
+	remoteCtx, cancel := context.WithTimeout(ctx, attemptRemoteTimeout)
+	defer cancel()
+	remoteHead, ok := authoritativeRemoteTargetHead(remoteCtx, workspacePath, targetBranch)
+	if !ok {
+		return baseRef
+	}
+	if _, err := runGitAt(remoteCtx, workspacePath, "cat-file", "-e", remoteHead+"^{commit}"); err != nil {
+		if fetchRemote == nil || fetchRemote(remoteCtx, remoteHead) != nil {
+			return baseRef
+		}
+		if _, err := runGitAt(remoteCtx, workspacePath, "cat-file", "-e", remoteHead+"^{commit}"); err != nil {
+			return baseRef
+		}
+	}
+	output, err := runGitAt(ctx, workspacePath, "merge-base", head, remoteHead)
+	if err != nil {
+		return baseRef
+	}
+	candidate := strings.TrimSpace(output)
+	if !gitexec.ValidHead(candidate) || candidate == resolvedBase {
+		return baseRef
+	}
+	if _, err := runGitAt(ctx, workspacePath, "merge-base", "--is-ancestor", resolvedBase, candidate); err != nil {
+		return baseRef
+	}
+	return candidate
+}
+
+func authoritativeRemoteTargetHead(ctx context.Context, workspacePath, targetBranch string) (string, bool) {
+	targetBranch = strings.TrimSpace(targetBranch)
+	if targetBranch != "" {
+		head, exists, err := remoteBranchHead(ctx, workspacePath, defaultGitRemote, targetBranch)
+		if err != nil || !exists || !gitexec.ValidHead(head) {
+			return "", false
+		}
+		return head, true
+	}
+	_, head, err := remoteDefaultBranchHead(ctx, workspacePath, defaultGitRemote)
+	if err != nil || !gitexec.ValidHead(head) {
+		return "", false
+	}
+	return head, true
+}

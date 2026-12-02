@@ -14,6 +14,22 @@ import (
 	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
 )
 
+func (l *LocalGit) AdvanceDiffBase(ctx context.Context, info Info, issue Issue, base, head string) string {
+	targetBranch := strings.TrimSpace(issue.ProgressBaseRef)
+	if issue.ReleaseDelivery != nil && strings.TrimSpace(issue.ReleaseDelivery.BaseRef) != "" {
+		targetBranch = strings.TrimSpace(issue.ReleaseDelivery.BaseRef)
+	}
+	return advanceDiffBase(ctx, info.Path, base, targetBranch, head, func(fetchCtx context.Context, remoteHead string) error {
+		release, err := l.acquireSourceOperation(fetchCtx)
+		if err != nil {
+			return err
+		}
+		defer release()
+		_, err = l.runGit(fetchCtx, "fetch", "--no-tags", "--no-write-fetch-head", defaultGitRemote, remoteHead)
+		return err
+	})
+}
+
 func (l *LocalGit) CaptureRecoveryChangeSource(ctx context.Context, issue Issue, base, head string) (tracker.ChangeSourceCapture, error) {
 	current, previous := issue.AttemptWorkspace, issue.RecoveryAttemptWorkspace
 	if current.Key() == "" {

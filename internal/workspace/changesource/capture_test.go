@@ -2,11 +2,13 @@ package changesource
 
 import (
 	"crypto/rand"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/digitaldrywood/detent/internal/workspace/checkpoint"
 	"github.com/digitaldrywood/detent/internal/workspace/internal/gitfixture"
 )
 
@@ -78,6 +80,121 @@ func TestVerifyChangeSourceKeepsSourceWorktree(t *testing.T) {
 	}
 	if bare := strings.TrimSpace(gitfixture.Git(t, source, "config", "--file", filepath.Join(gitDir, "config"), "--get", "core.bare")); bare != "false" {
 		t.Errorf("source core.bare = %q, want false", bare)
+	}
+}
+
+func TestCaptureUpstreamMergeExcludedPath(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name            string
+		mode            string
+		wantErr         bool
+		wantErrContains string
+	}{
+		{name: "upstream merge touching .detent succeeds", mode: "clean_merge"},
+		{name: "merge resolution parent order touching .detent succeeds", mode: "resolution_merge"},
+		{name: "rebased onto upstream touching .detent succeeds", mode: "rebase"},
+		{name: "worker commit modifying .detent before merge rejected", mode: "worker_detent_before_merge", wantErr: true, wantErrContains: `excluded source path ".detent/skills/foo.md"`},
+		{name: "evil merge modifying .detent rejected", mode: "evil_merge_detent", wantErr: true, wantErrContains: `excluded source path ".detent/skills/foo.md"`},
+		{name: "evil merge reverting upstream .detent rejected", mode: "evil_merge_revert_detent", wantErr: true, wantErrContains: `excluded source path ".detent/skills/foo.md"`},
+		{name: "evil merge adding .env rejected", mode: "evil_merge_env", wantErr: true, wantErrContains: `excluded source path ".env"`},
+		{name: "worker commit after merge modifying .detent rejected", mode: "worker_detent_after_merge", wantErr: true, wantErrContains: `excluded source path ".detent/skills/foo.md"`},
+		{name: "worker commit after merge adding .env rejected", mode: "worker_env_after_merge", wantErr: true, wantErrContains: `excluded source path ".env"`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			source := gitfixture.SourceRepo(t)
+			gitfixture.WriteFile(t, source, ".detent/skills/foo.md", "v1\n")
+			gitfixture.WriteFile(t, source, "app.go", "package app\n")
+			gitfixture.Git(t, source, "add", ".detent/skills/foo.md", "app.go")
+			gitfixture.Git(t, source, "commit", "-m", "base commit A")
+			commitA := strings.TrimSpace(gitfixture.Git(t, source, "rev-parse", "HEAD"))
+
+			gitfixture.Git(t, source, "checkout", "-b", "feature", commitA)
+			gitfixture.WriteFile(t, source, "app.go", "package app\n\nfunc Feature() {}\n")
+			gitfixture.Git(t, source, "add", "app.go")
+			if tt.mode == "worker_detent_before_merge" {
+				gitfixture.WriteFile(t, source, ".detent/skills/foo.md", "worker tamper\n")
+				gitfixture.Git(t, source, "add", ".detent/skills/foo.md")
+			}
+			gitfixture.Git(t, source, "commit", "-m", "worker commit W1")
+			workerW1 := strings.TrimSpace(gitfixture.Git(t, source, "rev-parse", "HEAD"))
+
+			gitfixture.Git(t, source, "checkout", "-b", "develop", commitA)
+			gitfixture.WriteFile(t, source, ".detent/skills/foo.md", "v2 upstream\n")
+			gitfixture.Git(t, source, "add", ".detent/skills/foo.md")
+			gitfixture.Git(t, source, "commit", "-m", "upstream commit B touching .detent")
+			commitB := strings.TrimSpace(gitfixture.Git(t, source, "rev-parse", "HEAD"))
+
+			switch tt.mode {
+			case "rebase":
+				gitfixture.Git(t, source, "checkout", "feature")
+				gitfixture.Git(t, source, "rebase", commitB)
+			case "resolution_merge":
+				gitfixture.Git(t, source, "checkout", "develop")
+				gitfixture.Git(t, source, "merge", "--no-ff", "-m", "resolve onto develop", workerW1)
+			case "worker_detent_before_merge":
+				gitfixture.Git(t, source, "checkout", "feature")
+				gitfixture.Git(t, source, "merge", "--no-ff", "-X", "theirs", "-m", "merge develop taking upstream .detent", commitB)
+			case "evil_merge_detent":
+				gitfixture.Git(t, source, "checkout", "feature")
+				gitfixture.Git(t, source, "merge", "--no-commit", "--no-ff", commitB)
+				gitfixture.WriteFile(t, source, ".detent/skills/foo.md", "evil merge tamper\n")
+				gitfixture.Git(t, source, "add", ".detent/skills/foo.md")
+				gitfixture.Git(t, source, "commit", "-m", "evil merge modifying .detent")
+			case "evil_merge_revert_detent":
+				gitfixture.Git(t, source, "checkout", "feature")
+				gitfixture.Git(t, source, "merge", "--no-commit", "--no-ff", commitB)
+				gitfixture.WriteFile(t, source, ".detent/skills/foo.md", "v1\n")
+				gitfixture.Git(t, source, "add", ".detent/skills/foo.md")
+				gitfixture.Git(t, source, "commit", "-m", "evil merge reverting upstream .detent")
+			case "evil_merge_env":
+				gitfixture.Git(t, source, "checkout", "feature")
+				gitfixture.Git(t, source, "merge", "--no-commit", "--no-ff", commitB)
+				gitfixture.WriteFile(t, source, ".env", "SECRET=1\n")
+				gitfixture.Git(t, source, "add", "--force", ".env")
+				gitfixture.Git(t, source, "commit", "-m", "evil merge adding .env")
+			default:
+				gitfixture.Git(t, source, "checkout", "feature")
+				gitfixture.Git(t, source, "merge", "--no-ff", "-m", "merge develop", commitB)
+				gitfixture.WriteFile(t, source, "app.go", "package app\n\nfunc Feature() int { return 1 }\n")
+				gitfixture.Git(t, source, "add", "app.go")
+				if tt.mode == "worker_detent_after_merge" {
+					gitfixture.WriteFile(t, source, ".detent/skills/foo.md", "worker edit after merge\n")
+					gitfixture.Git(t, source, "add", ".detent/skills/foo.md")
+				}
+				if tt.mode == "worker_env_after_merge" {
+					gitfixture.WriteFile(t, source, ".env", "SECRET=1\n")
+					gitfixture.Git(t, source, "add", "--force", ".env")
+				}
+				gitfixture.Git(t, source, "commit", "-m", "worker commit W2")
+			}
+
+			head := strings.TrimSpace(gitfixture.Git(t, source, "rev-parse", "HEAD"))
+			capture, err := Capture(t.Context(), source, commitB, head)
+			if tt.wantErr {
+				if !errors.Is(err, checkpoint.ErrUnsafe) {
+					t.Fatalf("Capture() error = %v, want %v", err, checkpoint.ErrUnsafe)
+				}
+				if tt.wantErrContains != "" && !strings.Contains(err.Error(), tt.wantErrContains) {
+					t.Fatalf("Capture() error = %q, want substring %q", err.Error(), tt.wantErrContains)
+				}
+				if len(capture.Bundle) != 0 {
+					t.Fatalf("Capture() returned %d bundle bytes on unsafe source", len(capture.Bundle))
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Capture() unexpected error: %v", err)
+			}
+			if err := Verify(t.Context(), capture.Source, capture.Bundle); err != nil {
+				t.Fatalf("Verify() error: %v", err)
+			}
+			if strings.Contains(capture.Patch, ".detent/skills/foo.md") {
+				t.Fatalf("Capture() patch leaked upstream .detent diff: %s", capture.Patch)
+			}
+		})
 	}
 }
 

@@ -135,17 +135,68 @@ func RemoteHead(ctx context.Context, git GitRunner, plan Plan) (string, error) {
 	return fields[0], nil
 }
 
+type Commit struct {
+	SHA     string
+	Parents []string
+}
+
+func HistoryCommits(ctx context.Context, git GitRunner, base, head string) ([]Commit, error) {
+	output, err := git(ctx, "rev-list", "--parents", base+".."+head)
+	if err != nil {
+		return nil, err
+	}
+	var commits []Commit
+	for line := range strings.SplitSeq(output, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		commits = append(commits, Commit{SHA: fields[0], Parents: fields[1:]})
+	}
+	return commits, nil
+}
+
+func CommitDiffTreeArgs(ctx context.Context, git GitRunner, base string, commit Commit, formatArgs ...string) ([]string, error) {
+	if len(commit.Parents) >= 2 {
+		var baseParent string
+		baseParents := 0
+		for _, parent := range commit.Parents {
+			if !gitexec.ValidHead(parent) {
+				continue
+			}
+			if _, err := git(ctx, "merge-base", "--is-ancestor", parent, base); err == nil {
+				baseParent = parent
+				baseParents++
+			} else if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+		}
+		if baseParents == 1 {
+			args := []string{"diff-tree", "--no-commit-id"}
+			args = append(args, formatArgs...)
+			return append(args, "--no-renames", "-r", "-z", baseParent, commit.SHA), nil
+		}
+	}
+	args := []string{"diff-tree", "--root", "--no-commit-id"}
+	args = append(args, formatArgs...)
+	return append(args, "--no-renames", "-r", "-m", "-z", commit.SHA), nil
+}
+
 func History(ctx context.Context, git GitRunner, base, head string, paths []string) error {
 	if _, err := git(ctx, "merge-base", "--is-ancestor", base, head); err != nil {
 		return fmt.Errorf("%w: checkpoint base changed", ErrUnsafe)
 	}
-	commits, err := git(ctx, "rev-list", base+".."+head)
+	commits, err := HistoryCommits(ctx, git, base, head)
 	if err != nil {
 		return err
 	}
 	scanned := make(map[string]struct{})
-	for _, commit := range strings.Fields(commits) {
-		changed, err := git(ctx, "diff-tree", "--root", "--no-commit-id", "--raw", "--no-abbrev", "--no-renames", "-r", "-m", "-z", commit)
+	for _, commit := range commits {
+		args, err := CommitDiffTreeArgs(ctx, git, base, commit, "--raw", "--no-abbrev")
+		if err != nil {
+			return err
+		}
+		changed, err := git(ctx, args...)
 		if err != nil {
 			return err
 		}
