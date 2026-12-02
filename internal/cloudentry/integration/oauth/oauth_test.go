@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -27,20 +28,26 @@ import (
 
 func TestOAuthEndpointAuthorityFailures(t *testing.T) {
 	t.Parallel()
+	ctx := t.Context()
+	admin := harness.PostgresDatabase(t)
+	swap := &harness.SwappableProvider{}
+	f := entryfixture.New(t, entryfixture.PostgresConfig(t, admin), func(cfg *cloudentry.Config) {
+		swap.FakeProvider = cfg.Provider.(*harness.FakeProvider)
+		cfg.Provider = swap
+	})
+	s := f.Service
+	<-s.OAuthBackfillDone()
+	peerIndex := 10
 	for _, orgID := range []string{"org_alpha", "org_beta"} {
 		for _, endpoint := range []string{"authorization_code", "refresh_token", "bearer", "authorize", "consent", "approve", "grants", "revoke"} {
+			peer := fmt.Sprintf("192.0.2.%d:1234", peerIndex)
+			peerIndex++
 			t.Run(orgID+"/"+endpoint, func(t *testing.T) {
-				t.Parallel()
-				ctx := t.Context()
-				admin := harness.PostgresDatabase(t)
-				swap := &harness.SwappableProvider{}
-				f := entryfixture.New(t, entryfixture.PostgresConfig(t, admin), func(cfg *cloudentry.Config) {
-					swap.FakeProvider = cfg.Provider.(*harness.FakeProvider)
-					cfg.Provider = swap
+				handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					r.RemoteAddr = peer
+					s.Handler().ServeHTTP(w, r)
 				})
-				s := f.Service
-				<-s.OAuthBackfillDone()
-				owner := harness.NewBrowser(t, s.Handler())
+				owner := harness.NewBrowser(t, handler)
 				owner.Login("/organizations", "user_alice:")
 				client := harness.RegisterOAuth(t, owner, "Example assistant", "client_secret_post")
 				faults := []string{"client registration", "registration scan", "unknown client", "bad secret", "provider", "registry", "exchange registry", "exchange provider", "authority query", "refusal audit", "membership denied", "policy denied", "organization missing", "revoked", "missing"}

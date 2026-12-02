@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"fmt"
 	"math"
 	"net/http"
 	"reflect"
@@ -23,7 +24,9 @@ func TestRunnerUsageCosts(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 3, 1, 1, 0, 0, 0, time.UTC)
 	paid, zero, combined, estimated := int64(20_001), int64(0), int64(40_002), int64(100_000)
-	for _, test := range []struct {
+	baseClock := &leaseTestClock{value: now.Add(-time.Hour)}
+	baseService := newClockedPostgresNativeService(t, Config{Clock: baseClock.Now, RunDetails: &memoryRunDetails{}})
+	for i, test := range []struct {
 		name, mode, placement, coverage string
 		paid                            *int64
 		estimate                        float64
@@ -46,15 +49,19 @@ func TestRunnerUsageCosts(t *testing.T) {
 		{name: "partial reported cost preserves known subtotal", mode: "metered", placement: "local", paid: &paid, estimate: 0.1, known: &paid, basis: "runner_reported", coverage: "partial", unreported: 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			t.Parallel()
-			clock := &leaseTestClock{value: now.Add(-time.Hour)}
-			cfg := Config{Clock: clock.Now, RunDetails: &memoryRunDetails{}}
+			clock, service := baseClock, baseService
 			if test.hubPrices {
-				cfg.Usage = &UsageConfig{Currency: "USD", Prices: map[string]UsagePrice{"test-model": {Input: 1000, Currency: "USD"}}}
+				t.Parallel()
+				clock = &leaseTestClock{value: now.Add(-time.Hour)}
+				cfg := Config{Clock: clock.Now, RunDetails: &memoryRunDetails{}, Usage: &UsageConfig{Currency: "USD", Prices: map[string]UsagePrice{"test-model": {Input: 1000, Currency: "USD"}}}}
+				service = newClockedPostgresNativeService(t, cfg)
 			}
-			service := newClockedPostgresNativeService(t, cfg)
-			for _, organization := range []tracker.OrganizationID{"org_first", "org_first_second"} {
-				t.Run(string(organization), func(t *testing.T) {
+			for _, orgName := range []string{"org_first", "org_first_second"} {
+				organization := tracker.OrganizationID(orgName)
+				if !test.hubPrices {
+					organization = tracker.OrganizationID(fmt.Sprintf("org_%d_%s", i, orgName))
+				}
+				t.Run(orgName, func(t *testing.T) {
 					clock.Advance(now.Add(-time.Hour).Sub(clock.Now()))
 					f := newNativeFixture(t, service, organization, "usage")
 					claimed := claimAttemptDiffFixture(t, false, f)

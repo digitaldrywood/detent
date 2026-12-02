@@ -79,6 +79,7 @@ func performHubAPIRequest(t *testing.T, service *hubserver.Service, method, path
 }
 
 func TestPostgresHostedOperationReceiptsExpiredHTTPResponse(t *testing.T) {
+	t.Parallel()
 	admin := hubtest.Database(t)
 	repository := hubtest.RepositoryOn(t, admin)
 	service := openHub(t, admin, repository)
