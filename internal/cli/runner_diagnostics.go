@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/cli/codexprofile"
 	"github.com/digitaldrywood/detent/internal/codex"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
@@ -136,7 +137,7 @@ func collectRunnerProviderChecks(ctx context.Context, cfg workflowconfig.Config,
 func probeRunnerProviderAuth(ctx context.Context, backend workflowconfig.AgentBackend) bool {
 	switch backend.Kind {
 	case workflowconfig.AgentBackendCodex:
-		factory, _, err := newCodexTransportFactory(backend.Command, backend.CodexOptions().Shell, prepareCodexCommandForRuntime)
+		factory, _, err := newCodexTransportFactory(backend.Command, backend.CodexOptions().Shell, codexprofile.PrepareCommandForRuntime)
 		if err != nil {
 			return false
 		}

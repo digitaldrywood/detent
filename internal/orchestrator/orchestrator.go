@@ -17,6 +17,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/efficiency"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/hostpressure"
+	"github.com/digitaldrywood/detent/internal/orchestrator/runtimehealth"
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
@@ -376,7 +377,7 @@ type Orchestrator struct {
 	completionState         atomic.Pointer[State]
 	latestRuntimeState      atomic.Pointer[runtimeState]
 	refreshProgress         atomic.Pointer[telemetry.RefreshProgress]
-	tickWatchdog            *tickWatchdog
+	tickWatchdog            *runtimehealth.TickWatchdog
 
 	workspaceCleanupResults   chan workspaceCleanupResult
 	workspaceCleanupCancel    context.CancelFunc
@@ -733,7 +734,7 @@ func New(cfg Config, deps Dependencies) (*Orchestrator, error) {
 		done:                    make(chan struct{}),
 		pendingStops:            map[string]*pendingStopRun{},
 		completedStops:          map[string]StopRunResult{},
-		tickWatchdog:            newTickWatchdog(cfg.Project.ID, cfg.PollInterval, logger),
+		tickWatchdog:            runtimehealth.NewTickWatchdog(cfg.Project.ID, cfg.PollInterval, logger),
 	}
 	orchestrator.setLocalIntakeDisabled(cfg.LocalIntakeDisabled)
 	orchestrator.heartbeats = newHeartbeatManager(cfg, deps.Connector, deps.WorkAttempts, now, logger, deps.Scheduling)
@@ -813,12 +814,12 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 	}()
 	o.startTick(&state, time.Now())
 	o.publishState(ctx, &state)
-	recoveryTiming := newRefreshTiming(o.logger, o.cfg.Project.ID, false)
-	recoveryTiming.message = "project startup recovery timing"
-	recoveryTiming.progress = &o.refreshProgress
-	recoveryTiming.next("recovery")
+	recoveryTiming := runtimehealth.NewRefreshTiming(o.logger, o.cfg.Project.ID, false)
+	recoveryTiming.SetMessage("project startup recovery timing")
+	recoveryTiming.SetProgress(&o.refreshProgress)
+	recoveryTiming.Next("recovery")
 	o.recoverDurableWorkAttempts(ctx, &state, time.Now())
-	recoveryTiming.log(ctx, ctx.Err() == nil, &state)
+	logRefreshTiming(ctx, recoveryTiming, ctx.Err() == nil, &state)
 	o.publishState(ctx, &state)
 	if err := ctx.Err(); err != nil {
 		return err

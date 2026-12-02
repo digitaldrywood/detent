@@ -9,6 +9,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gate"
+	"github.com/digitaldrywood/detent/internal/orchestrator/runtimehealth"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 	runpkg "github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/selector"
@@ -66,14 +67,16 @@ func (o *Orchestrator) tickWithManual(ctx context.Context, state *State, now tim
 	o.beginGlobalProjectCycle()
 	defer o.endGlobalProjectCycle()
 	completed := false
-	timing := newRefreshTiming(o.logger, o.cfg.Project.ID, manual != nil)
-	timing.restScope = &connector.RESTScope{ProjectID: o.cfg.Project.ID, RefreshID: timing.refreshID, Name: "refresh"}
-	ctx = connector.WithRESTScope(ctx, timing.restScope)
-	ctx, timing.points = connector.WithGraphQLPoints(ctx)
-	timing.progress = &o.refreshProgress
-	timing.next("preflight")
+	timing := runtimehealth.NewRefreshTiming(o.logger, o.cfg.Project.ID, manual != nil)
+	restScope := &connector.RESTScope{ProjectID: o.cfg.Project.ID, RefreshID: timing.RefreshID(), Name: "refresh"}
+	timing.SetRESTScope(restScope)
+	ctx = connector.WithRESTScope(ctx, restScope)
+	ctx, points := connector.WithGraphQLPoints(ctx)
+	timing.SetPoints(points)
+	timing.SetProgress(&o.refreshProgress)
+	timing.Next("preflight")
 	defer func() {
-		state.LastRefreshDuration = timing.log(ctx, completed, state)
+		state.LastRefreshDuration = logRefreshTiming(ctx, timing, completed, state)
 	}()
 	state.tickTransitions = &issueStateSnapshotTransitions{}
 	defer func() {
@@ -132,14 +135,14 @@ func (o *Orchestrator) tickWithManual(ctx context.Context, state *State, now tim
 			Message: githubBudgetReserveMessage(reserve),
 		})
 	}
-	timing.next("status_drift")
+	timing.Next("status_drift")
 	o.refreshStatusDrift(ctx, state, now, reserve)
 	if o.scheduling == nil && o.observeGitHubLookupBackoff(state, now) {
 		return
 	}
-	timing.next("release")
+	timing.Next("release")
 	o.evaluateRelease(ctx, state, now)
-	timing.next("active_runs")
+	timing.Next("active_runs")
 	o.refreshActiveRuns(ctx, state, now, reserve)
 	if o.scheduling == nil {
 		o.syncGitHubLookupBackoff(state, now)
@@ -150,13 +153,13 @@ func (o *Orchestrator) tickWithManual(ctx context.Context, state *State, now tim
 	if state.Draining || o.dispatchQuiesced() {
 		return
 	}
-	timing.next("tracker_fetch")
-	timing.step("fetch_issues")
+	timing.Next("tracker_fetch")
+	timing.Step("fetch_issues")
 	fetched, ok := o.fetchTickIssues(ctx, state, now, reserve, timing)
 	if !ok {
 		return
 	}
-	timing.step("authorize_candidates")
+	timing.Step("authorize_candidates")
 	fetched = o.filterAuthorizedTickIssues(ctx, state, fetched, &previous, now)
 	trackerCandidates := cloneIssues(fetched.candidates)
 	var trackerRetryIssues []connector.Issue
@@ -167,7 +170,7 @@ func (o *Orchestrator) tickWithManual(ctx context.Context, state *State, now tim
 		earlyUnblocked, priorityDependencyIssue = o.earlyDependencyUnblock(ctx, state, mergeIssueSlices(fetched.candidates, fetched.status), now)
 	}
 	fetched = filterReconciledTickIssues(state, fetched, earlyUnblocked)
-	timing.step("observe_lanes")
+	timing.Step("observe_lanes")
 	failedLaneObservations := make(map[string]struct{})
 	var unobservedIssues []connector.Issue
 	for _, issue := range mergeIssueSlices(fetched.candidates, fetched.status) {
@@ -249,70 +252,70 @@ func (o *Orchestrator) tickWithManual(ctx context.Context, state *State, now tim
 			o.releaseDeferredSchedulingClaims(cleanupCtx, state, failedCandidateClaims)
 		}()
 	}
-	timing.next("reconciliation")
-	timing.step("retain_pull_request_snapshots")
+	timing.Next("reconciliation")
+	timing.Step("retain_pull_request_snapshots")
 	fetched = retainUnavailablePullRequestsFromPrevious(fetched, previous)
 	fetched = applyStatusPullRequestHydrationBlocksToCandidates(fetched)
-	timing.step("revalidate_pull_request_associations")
+	timing.Step("revalidate_pull_request_associations")
 	fetched = o.revalidateTickPullRequestAssociations(ctx, fetched)
 	if fetched.statusOK {
-		timing.step("recover_stale_todo_reviews")
+		timing.Step("recover_stale_todo_reviews")
 		fetched = filterReconciledTickIssues(state, fetched, o.recoverStaleTodoReviews(ctx, state, fetched.status, now))
 		ciIssues := mergeIssueSlices(fetched.candidates, fetched.status)
 		for _, running := range state.Running {
 			ciIssues = mergeIssueSlices(ciIssues, []connector.Issue{running.Issue})
 		}
-		timing.step("sync_ci_availability")
+		timing.Step("sync_ci_availability")
 		o.syncCIAvailability(state, ciIssues, now)
 	}
-	timing.step("restore_retry_intents")
+	timing.Step("restore_retry_intents")
 	recoveryTransitions := o.restoreWorkAttemptRetryIntents(ctx, state, mergeIssueSlices(fetched.candidates, fetched.status), now)
 	fetched.candidates = overlayIssueStateSnapshots(fetched.candidates, recoveryTransitions)
 	fetched.status = overlayIssueStateSnapshots(fetched.status, recoveryTransitions)
-	timing.step("reconcile_terminal_retries")
+	timing.Step("reconcile_terminal_retries")
 	terminalRetryTransitions := o.reconcileTerminalAttemptRetryStates(ctx, state, mergeIssueSlices(fetched.candidates, fetched.status), now)
 	fetched.candidates = overlayIssueStateSnapshots(fetched.candidates, terminalRetryTransitions)
 	fetched.status = overlayIssueStateSnapshots(fetched.status, terminalRetryTransitions)
-	timing.step("observe_hydration_skips")
+	timing.Step("observe_hydration_skips")
 	o.observePullRequestHydrationSkips(mergeIssueSlices(fetched.candidates, fetched.status))
-	timing.step("restore_merge_reservations")
+	timing.Step("restore_merge_reservations")
 	o.restoreDurableMergeReservations(ctx, state, mergeIssueSlices(fetched.candidates, fetched.status), now)
-	timing.step("reconcile_merge_reservations")
+	timing.Step("reconcile_merge_reservations")
 	o.reconcileMergeReservations(state, mergeIssueSlices(fetched.candidates, fetched.status), now)
-	timing.step("restore_gate_wait_completion")
+	timing.Step("restore_gate_wait_completion")
 	gateWaitRestore := o.restoreDurableGateWaitCompletionState(ctx, state, mergeIssueSlices(fetched.candidates, fetched.status))
 	fetched.candidates = replaceMatchingIssueSnapshots(fetched.candidates, gateWaitRestore.issues)
 	fetched.status = replaceMatchingIssueSnapshots(fetched.status, gateWaitRestore.issues)
-	timing.step("reconcile_operator_stop_holds")
+	timing.Step("reconcile_operator_stop_holds")
 	fetched = filterReconciledTickIssues(state, fetched, o.reconcileOperatorStopHolds(ctx, state, mergeIssueSlices(fetched.candidates, fetched.status), now))
-	timing.step("reconcile_merge_duration_holds")
+	timing.Step("reconcile_merge_duration_holds")
 	fetched = filterReconciledTickIssues(state, fetched, o.reconcileMergeDurationHolds(ctx, state, mergeIssueSlices(fetched.candidates, fetched.status), now))
 
-	timing.step("refresh_transition_sets")
+	timing.Step("refresh_transition_sets")
 	transitions := o.refreshTransitionSets(ctx, state, fetched, previous)
-	timing.step("resolve_completed_epics")
+	timing.Step("resolve_completed_epics")
 	completedEpics := o.resolveCompletedEpics(ctx, state, transitions, previous)
-	timing.step("reconcile_closed_completed_issue_statuses")
+	timing.Step("reconcile_closed_completed_issue_statuses")
 	fetched = filterReconciledTickIssues(
 		state,
 		fetched,
 		o.reconcileClosedCompletedIssueStatuses(ctx, state, transitions.issues, now),
 	)
 	if fetched.statusOK {
-		timing.step("auto_promote_blocker_issues")
+		timing.Step("auto_promote_blocker_issues")
 		fetched = filterReconciledTickIssues(
 			state,
 			fetched,
 			o.autoPromoteBlockerIssues(ctx, state, mergeIssueSlices(fetched.candidates, fetched.status), now),
 		)
-		timing.step("promote_human_review")
+		timing.Step("promote_human_review")
 		autoPromoted := o.autoPromoteHumanReviewIssues(ctx, state, mergeIssueSlices(fetched.status, fetched.candidates), now)
 		fetched = filterReconciledTickIssues(
 			state,
 			fetched,
 			autoPromoted.transitioned,
 		)
-		timing.step("operator_merge_wedged_pull_requests")
+		timing.Step("operator_merge_wedged_pull_requests")
 		fetched = filterReconciledTickIssues(
 			state,
 			fetched,
@@ -329,13 +332,13 @@ func (o *Orchestrator) tickWithManual(ctx context.Context, state *State, now tim
 			)
 		}
 	}
-	timing.step("reconcile_stale_linked_pull_request_issues")
+	timing.Step("reconcile_stale_linked_pull_request_issues")
 	fetched = filterReconciledTickIssues(
 		state,
 		fetched,
 		o.reconcileStaleLinkedPullRequestIssues(ctx, state, mergeIssueSlices(fetched.candidates, fetched.status), now),
 	)
-	timing.step("transition_completed_active_issues")
+	timing.Step("transition_completed_active_issues")
 	completedTransitions := o.transitionCompletedActiveIssuesToReviewWithHydratedValidatorHeads(
 		ctx,
 		state,
@@ -352,32 +355,32 @@ func (o *Orchestrator) tickWithManual(ctx context.Context, state *State, now tim
 		fetched.candidates,
 		completedTransitions.dispatchCandidates,
 	)
-	timing.step("transition_artifact_gate_waits")
+	timing.Step("transition_artifact_gate_waits")
 	artifactWaitTransitions := o.transitionActiveArtifactGateWaitIssuesToReview(ctx, state, fetched.candidates, now)
 	fetched = filterReconciledTickIssues(
 		state,
 		fetched,
 		artifactWaitTransitions.transitioned,
 	)
-	timing.next("rate_limits")
+	timing.Next("rate_limits")
 	restCycle := o.captureConnectorRESTRateLimits(state, now)
 	o.logRESTRateLimitCycle(restCycle)
 	o.syncGitHubRESTCapacityOutage(state, now)
 	restRateLimitsCaptured = true
-	timing.next("dispatch")
+	timing.Next("dispatch")
 	o.dispatchTickIssues(ctx, state, fetched, transitions, previous, completedEpics, now, timing)
 	// Blocked-lane maintenance cannot make an active candidate eligible in this
 	// dispatch pass. Keep its existing owners and alternating recovery priority,
 	// but let unrelated approved work start before provider/history fanout.
-	timing.next("blocked_maintenance")
+	timing.Next("blocked_maintenance")
 	if fetched.statusOK {
-		timing.step("recover_blocked_issues")
+		timing.Step("recover_blocked_issues")
 		fetched = filterReconciledTickIssues(
 			state,
 			fetched,
 			o.recoverBlockedIssues(ctx, state, fetched.status, now),
 		)
-		timing.step("operator_clear_closed_dependencies")
+		timing.Step("operator_clear_closed_dependencies")
 		dependencyIssues := fetched.status
 		if priorityDependencyIssue != "" {
 			dependencyIssues = filterReconciledIssues(dependencyIssues, map[string]struct{}{priorityDependencyIssue: {}})
@@ -389,7 +392,7 @@ func (o *Orchestrator) tickWithManual(ctx context.Context, state *State, now tim
 		)
 	}
 	o.trackTickBlockedStatuses(ctx, state, fetched, transitions, previous, now, timing)
-	timing.step("release_missing_retries")
+	timing.Step("release_missing_retries")
 	retryIssues := fetched.candidates
 	if o.scheduling != nil {
 		retryIssues = mergeIssueSlices(mergeIssueSlices(fetched.candidates, fetched.status), trackerRetryIssues)
@@ -416,7 +419,7 @@ func (o *Orchestrator) tickWithManual(ctx context.Context, state *State, now tim
 			o.syncGitHubRESTCapacityOutage(state, now)
 		}
 	}
-	timing.next("publish")
+	timing.Next("publish")
 	refreshOK := refreshSucceeded(state)
 	if refreshOK {
 		state.BoardIssues = overlayIssueStateSnapshots(
@@ -431,7 +434,7 @@ func (o *Orchestrator) tickWithManual(ctx context.Context, state *State, now tim
 	}
 	state.Pipeline = overlayIssueStateSnapshots(state.Pipeline, state.tickTransitions.pipeline)
 	if o.trimHostCache == nil && refreshOK && !reserve.degraded {
-		timing.next("workspace_cleanup")
+		timing.Next("workspace_cleanup")
 		o.startWorkspaceCleanup(ctx, state, now)
 	}
 	completed = true
@@ -550,7 +553,7 @@ func (o *Orchestrator) fetchTickIssues(
 	state *State,
 	now time.Time,
 	reserve githubBudgetReserveDecision,
-	timing *refreshTiming,
+	timing *runtimehealth.RefreshTiming,
 ) (fetched tickFetchedIssues, ok bool) {
 	if o.scheduling == nil {
 		discoveryCtx, finish := o.beginDispatchDiscovery(ctx)
@@ -562,8 +565,8 @@ func (o *Orchestrator) fetchTickIssues(
 	}
 
 	if scanner, ok := o.connector.(connector.RefreshScanSerializer); ok {
-		timing.step("wait_for_scan")
-		finishWait := o.tickWatchdog.excludeScanWait()
+		timing.Step("wait_for_scan")
+		finishWait := o.tickWatchdog.ExcludeScanWait()
 		scanCtx, finishScan := o.beginDispatchDiscovery(ctx)
 		defer finishScan()
 		release, err := scanner.BeginRefreshScan(scanCtx)
@@ -575,7 +578,7 @@ func (o *Orchestrator) fetchTickIssues(
 			return tickFetchedIssues{}, false
 		}
 		if timing != nil {
-			timing.phases = append(timing.phases, "tracker_scan_wait_duration", wait)
+			timing.AppendAttr("tracker_scan_wait_duration", wait)
 		}
 		if err != nil {
 			recordRefreshSourceFailure(state, telemetry.RefreshSourceCandidates, err, now)
@@ -594,7 +597,7 @@ func (o *Orchestrator) fetchTickIssues(
 		return o.fetchCombinedTickIssues(ctx, state, now, observedStates, fetcher, timing)
 	}
 
-	timing.step("fetch_candidates")
+	timing.Step("fetch_candidates")
 	candidateIssues, err := o.fetchCandidateIssuesForTick(ctx, state, now)
 	defer func(claimCtx context.Context) {
 		if !ok {
@@ -641,7 +644,7 @@ func (o *Orchestrator) fetchTickIssues(
 		ctx = discoveryCtx
 	}
 	if !canRefresh && !tickHasActiveWork(state, candidateIssues) {
-		timing.step("probe_observed_work")
+		timing.Step("probe_observed_work")
 		exists, probeErr := o.observedWorkExists(ctx, observedStates)
 		if ctx.Err() != nil {
 			return tickFetchedIssues{}, false
@@ -664,7 +667,7 @@ func (o *Orchestrator) fetchTickIssues(
 
 	var statusIssues []connector.Issue
 	var statusErr error
-	timing.step("fetch_observed_statuses")
+	timing.Step("fetch_observed_statuses")
 	if canRefresh {
 		// Hub owns candidate claims; reuse the project read for observed lanes
 		// and diagnostics, including when no configured lane has active work.
@@ -701,13 +704,13 @@ func (o *Orchestrator) fetchCombinedTickIssues(
 	now time.Time,
 	observedStates []string,
 	fetcher connector.RefreshIssueFetcher,
-	timings ...*refreshTiming,
+	timings ...*runtimehealth.RefreshTiming,
 ) (tickFetchedIssues, bool) {
-	var timing *refreshTiming
+	var timing *runtimehealth.RefreshTiming
 	if len(timings) != 0 {
 		timing = timings[0]
 	}
-	timing.step("combined_refresh")
+	timing.Step("combined_refresh")
 	result := fetcher.FetchRefreshIssues(
 		ctx,
 		o.candidateFetchStatesForTick(state),
@@ -1428,9 +1431,9 @@ func (o *Orchestrator) dispatchTickIssues(
 	previous tickPreviousState,
 	completedEpics map[string]struct{},
 	now time.Time,
-	timing *refreshTiming,
+	timing *runtimehealth.RefreshTiming,
 ) {
-	timing.step("prepare_candidates")
+	timing.Step("prepare_candidates")
 	issues := filterCompletedEpicCandidates(fetched.candidates, completedEpics)
 	planner := o.dispatchPlanner()
 	planner.pruneInactiveIssueBudgetRefusals(state, fetched.candidates)
@@ -1439,17 +1442,17 @@ func (o *Orchestrator) dispatchTickIssues(
 	// Preserve fresh Blocked observations and clear stale project-status holds
 	// for the candidates themselves before admission. Unrelated blocked cards
 	// do not participate in this dispatch decision.
-	timing.step("track_candidate_blocked_statuses")
+	timing.Step("track_candidate_blocked_statuses")
 	o.trackCandidateBlockedStatusIssues(ctx, state, replaceMatchingIssueSnapshots(issues, fetched.status), now)
-	timing.step("dispatch_ready_issues")
+	timing.Step("dispatch_ready_issues")
 	maintenanceIssues := issuesInStates(fetched.status, []string{blockedStatusState})
 	o.dispatchReadyIssues(ctx, state, issues, now, maintenanceIssues...)
 }
 
-func (o *Orchestrator) trackTickBlockedStatuses(ctx context.Context, state *State, fetched tickFetchedIssues, transitions tickTransitionRefresh, previous tickPreviousState, now time.Time, timing *refreshTiming) {
+func (o *Orchestrator) trackTickBlockedStatuses(ctx context.Context, state *State, fetched tickFetchedIssues, transitions tickTransitionRefresh, previous tickPreviousState, now time.Time, timing *runtimehealth.RefreshTiming) {
 	candidateBlockedStatusIssues := issuesInStates(fetched.candidates, []string{blockedStatusState})
 	if fetched.statusOK {
-		timing.step("track_blocked_statuses")
+		timing.Step("track_blocked_statuses")
 		currentBlockedStatusIssues := candidateBlockedStatusIssues
 		currentBlockedStatusIssues = mergeIssueSlices(currentBlockedStatusIssues, issuesInStates(fetched.status, []string{blockedStatusState}))
 		if !transitions.blockedRefreshOK {
@@ -1497,4 +1500,24 @@ func (o *Orchestrator) earlyDependencyUnblock(ctx context.Context, state *State,
 	// scan never changes this cursor, so it cannot undo priority progress.
 	state.dependencyUnblockCursor = issues[0].ID
 	return transitioned, issues[0].ID
+}
+
+func logRefreshTiming(ctx context.Context, timing *runtimehealth.RefreshTiming, completed bool, state *State) time.Duration {
+	if state == nil {
+		return timing.Log(ctx, completed, "", "", false)
+	}
+	return timing.Log(ctx, completed, refreshTimingStatus(state), state.LastRefreshError, true)
+}
+
+func refreshTimingStatus(state *State) string {
+	if state == nil {
+		return "unknown"
+	}
+	if strings.TrimSpace(state.LastRefreshError) != "" || !state.LastRefreshErrorAt.IsZero() {
+		return "degraded"
+	}
+	if state.LastRefreshAt.IsZero() {
+		return "initializing"
+	}
+	return "ready"
 }

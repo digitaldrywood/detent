@@ -20,6 +20,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/boardsnapshot"
 	"github.com/digitaldrywood/detent/internal/budget"
 	"github.com/digitaldrywood/detent/internal/claudecode"
+	"github.com/digitaldrywood/detent/internal/cli/codexprofile"
 	"github.com/digitaldrywood/detent/internal/codex"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
@@ -33,7 +34,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/opencode"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/piagent"
-	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/project"
 	"github.com/digitaldrywood/detent/internal/projectcolor"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
@@ -623,13 +623,13 @@ func buildCodexAgentBackend(command string, cfg workflowconfig.CodexOptions, pol
 	if command == "" {
 		return nil, errors.New("codex command is required")
 	}
-	factory, serviceCommand, err := newCodexTransportFactory(command, cfg.Shell, prepareCodexCommandForRuntime)
+	factory, serviceCommand, err := newCodexTransportFactory(command, cfg.Shell, codexprofile.PrepareCommandForRuntime)
 	if err != nil {
 		return nil, err
 	}
 
 	opts := []codex.AppServerOption{codex.WithThreadPreparation(func(ctx context.Context, threadID string) error {
-		return prepareLegacyCodexRollout(ctx, serviceCommand.Environment["CODEX_HOME"], threadID)
+		return codexprofile.PrepareLegacyRollout(ctx, serviceCommand.Environment["CODEX_HOME"], threadID)
 	}), codex.WithCapacityAccount(serviceCommand.Environment["CODEX_HOME"])}
 	if timeout := durationFromMillis(cfg.ReadTimeoutMS); timeout > 0 {
 		opts = append(opts, codex.WithReadTimeout(timeout))
@@ -651,25 +651,8 @@ func buildCodexAgentBackend(command string, cfg workflowconfig.CodexOptions, pol
 	return backend, nil
 }
 
-func newCodexTransportFactory(command string, shell string, prepare func(string) (codexServiceCommand, error)) (*codex.LocalTransportFactory, codexServiceCommand, error) {
-	serviceCommand, err := prepare(command)
-	if err != nil {
-		return nil, codexServiceCommand{}, fmt.Errorf("prepare Codex service profile: %w", err)
-	}
-	factory, err := codex.NewLocalTransportFactory(func(ctx context.Context) *exec.Cmd {
-		cmd := buildCodexCommandFromConfig(ctx, serviceCommand.Command, shell)
-		procgroup.SetEnvironment(cmd, procgroup.Environment{Variables: serviceCommand.Environment})
-		return cmd
-	}, codex.WithLaunchPreparation(func(context.Context) error {
-		if _, err := prepare(command); err != nil {
-			return fmt.Errorf("prepare Codex worker profile: %w", err)
-		}
-		return nil
-	}))
-	if err != nil {
-		return nil, codexServiceCommand{}, fmt.Errorf("create codex transport factory: %w", err)
-	}
-	return factory, serviceCommand, nil
+func newCodexTransportFactory(command string, shell string, prepare func(string) (codexprofile.ServiceCommand, error)) (*codex.LocalTransportFactory, codexprofile.ServiceCommand, error) {
+	return codexprofile.NewTransportFactory(command, shell, buildCodexCommandFromConfig, prepare)
 }
 
 func buildCodexCommand(ctx context.Context, cfg workflowconfig.Config) *exec.Cmd {

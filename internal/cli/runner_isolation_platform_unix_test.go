@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/cli/codexprofile"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/isolation"
@@ -34,13 +35,14 @@ func TestRunnerReportsCodexWorkerSignIn(t *testing.T) {
 			root := t.TempDir()
 			checkout(t, root)
 			ambient := filepath.Join(root, "codex-home")
-			worker := filepath.Join(ambient, workerCodexProfileDir)
 			t.Setenv("HOME", root)
 			t.Setenv("CODEX_HOME", ambient)
 			t.Setenv("DETENT_SERVICE_MANAGER", "test")
-			if err := ensureLaunchdCodexProfile(worker); err != nil {
+			prepared, err := codexprofile.PrepareCommandForRuntime("codex app-server")
+			if err != nil {
 				t.Fatal(err)
 			}
+			worker := prepared.Environment["CODEX_HOME"]
 			for home, account := range map[string]string{ambient: test.ambient, worker: test.worker} {
 				if err := os.WriteFile(filepath.Join(home, "auth.json"), []byte(account), 0o600); err != nil {
 					t.Fatal(err)
@@ -216,8 +218,12 @@ func TestRunnerCodexSignInRefresh(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "Not logged in") {
 		t.Fatalf("auth error=%v", err)
 	}
+	prepared, err := codexprofile.PrepareCommandForRuntime("codex app-server")
+	if err != nil {
+		t.Fatal(err)
+	}
 	profile, err := os.ReadFile(observed)
-	if err != nil || string(profile) != filepath.Join(home, workerCodexProfileDir) {
+	if err != nil || string(profile) != prepared.Environment["CODEX_HOME"] {
 		t.Fatalf("profile=%q error=%v", profile, err)
 	}
 	if err := os.WriteFile(marker, nil, 0o600); err != nil {

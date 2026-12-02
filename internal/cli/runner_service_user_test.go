@@ -14,6 +14,7 @@ import (
 	"github.com/BurntSushi/toml"
 	"github.com/spf13/cobra"
 
+	"github.com/digitaldrywood/detent/internal/cli/codexprofile"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/skills"
 	"github.com/digitaldrywood/detent/internal/workspace"
@@ -156,10 +157,8 @@ func TestRunnerServiceUserRejectsInvalidAccount(t *testing.T) {
 }
 
 func TestDedicatedRunnerInventoryExcludesOperatorHome(t *testing.T) {
-	t.Parallel()
 	for _, goos := range []string{"darwin", "linux"} {
 		t.Run(goos, func(t *testing.T) {
-			t.Parallel()
 			operatorHome, runnerHome := t.TempDir(), t.TempDir()
 			for _, dir := range []string{
 				filepath.Join(operatorHome, ".agents", "skills", "operator"),
@@ -198,7 +197,10 @@ func TestDedicatedRunnerInventoryExcludesOperatorHome(t *testing.T) {
 				if err != nil || len(inventory) != 1 || inventory[0].Path != filepath.Join(repositorySkill, "SKILL.md") || !inventory[0].Enabled {
 					t.Fatalf("dedicated account inventory = %+v, %v", inventory, err)
 				}
-				prepared, err := prepareCodexCommandForService("codex app-server", goos, "", func(key string) (string, bool) { value, ok := env[key]; return value, ok }, func() (string, error) { return env["HOME"], nil })
+				t.Setenv("HOME", env["HOME"])
+				t.Setenv("CODEX_HOME", env["CODEX_HOME"])
+				t.Setenv("DETENT_SERVICE_MANAGER", "")
+				prepared, err := codexprofile.PrepareCommandForRuntime("codex app-server")
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -222,5 +224,15 @@ func TestDedicatedRunnerInventoryExcludesOperatorHome(t *testing.T) {
 				profile = prepared.Environment["CODEX_HOME"]
 			}
 		})
+	}
+}
+
+func writeUserSkillFixture(t *testing.T, directory string) {
+	t.Helper()
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(directory, "SKILL.md"), []byte("---\nname: fixture\n---\n"), 0o600); err != nil {
+		t.Fatal(err)
 	}
 }

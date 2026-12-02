@@ -847,3 +847,40 @@ func (b *cancelCompletionBackend) Run(ctx context.Context, _ RunRequest) (RunRes
 	<-b.release
 	return RunResult{}, ctx.Err()
 }
+
+func TestSupervisorPacesNormalDispatchBeforeRunningWorker(t *testing.T) {
+	t.Parallel()
+
+	var order []string
+	supervisor, err := NewSupervisor(orderRecordingBackend{order: &order}, SupervisorConfig{
+		DispatchPacer: orderRecordingPacer{order: &order},
+	})
+	if err != nil {
+		t.Fatalf("NewSupervisor() error = %v", err)
+	}
+	completion := supervisor.Run(t.Context(), RunRequest{})
+	if completion.Err != nil {
+		t.Fatalf("Run() error = %v", completion.Err)
+	}
+	if len(order) != 2 || order[0] != "pace" || order[1] != "run" {
+		t.Fatalf("order = %v, want [pace run]", order)
+	}
+}
+
+type orderRecordingPacer struct {
+	order *[]string
+}
+
+func (p orderRecordingPacer) Wait(context.Context) error {
+	*p.order = append(*p.order, "pace")
+	return nil
+}
+
+type orderRecordingBackend struct {
+	order *[]string
+}
+
+func (b orderRecordingBackend) Run(context.Context, RunRequest) (RunResult, error) {
+	*b.order = append(*b.order, "run")
+	return RunResult{}, nil
+}

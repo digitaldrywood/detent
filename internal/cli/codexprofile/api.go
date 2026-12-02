@@ -1,0 +1,62 @@
+package codexprofile
+
+import (
+	"context"
+	"fmt"
+	"os/exec"
+
+	"github.com/digitaldrywood/detent/internal/codex"
+	"github.com/digitaldrywood/detent/internal/procgroup"
+	commandshell "github.com/digitaldrywood/detent/internal/shell"
+)
+
+type ServiceCommand = codexServiceCommand
+
+func PrepareCommandForRuntime(command string) (ServiceCommand, error) {
+	return prepareCodexCommandForRuntime(command)
+}
+
+func PrepareLegacyRollout(ctx context.Context, profile, threadID string) error {
+	return prepareLegacyCodexRollout(ctx, profile, threadID)
+}
+
+func ReplaceCodexHomeAssignment(command string, profileHome string) string {
+	return replaceCodexHomeAssignment(command, profileHome)
+}
+
+func CredentialPath(
+	command string,
+	lookupEnv func(string) (string, bool),
+	userHomeDir func() (string, error),
+) (string, error) {
+	return codexCredentialPath(command, lookupEnv, userHomeDir)
+}
+
+func NewTransportFactory(
+	command string,
+	shell string,
+	buildCmd func(context.Context, string, string) *exec.Cmd,
+	prepare func(string) (ServiceCommand, error),
+) (*codex.LocalTransportFactory, ServiceCommand, error) {
+	if buildCmd == nil {
+		buildCmd = commandshell.Command
+	}
+	serviceCommand, err := prepare(command)
+	if err != nil {
+		return nil, ServiceCommand{}, fmt.Errorf("prepare Codex service profile: %w", err)
+	}
+	factory, err := codex.NewLocalTransportFactory(func(ctx context.Context) *exec.Cmd {
+		cmd := buildCmd(ctx, serviceCommand.Command, shell)
+		procgroup.SetEnvironment(cmd, procgroup.Environment{Variables: serviceCommand.Environment})
+		return cmd
+	}, codex.WithLaunchPreparation(func(context.Context) error {
+		if _, err := prepare(command); err != nil {
+			return fmt.Errorf("prepare Codex worker profile: %w", err)
+		}
+		return nil
+	}))
+	if err != nil {
+		return nil, ServiceCommand{}, fmt.Errorf("create codex transport factory: %w", err)
+	}
+	return factory, serviceCommand, nil
+}

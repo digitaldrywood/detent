@@ -104,11 +104,10 @@ func bindSessionExecution(ctx context.Context, sessions SessionStore, execution 
 func (r *Runner) withCacheWaitObserver(ctx context.Context, req RunRequest) context.Context {
 	return toolcache.WithWaitObserver(ctx, func(lock string, waiting bool) {
 		if profile := req.activityProfile; profile != nil {
-			profile.runtimeMu.Lock()
-			defer profile.runtimeMu.Unlock()
-			profile.cacheWait = ""
 			if waiting {
-				profile.cacheWait = lock
+				profile.SetCacheWait(lock)
+			} else {
+				profile.SetCacheWait("")
 			}
 		}
 		phase := nativeRuntimePhase(req)

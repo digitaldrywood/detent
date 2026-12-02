@@ -279,7 +279,7 @@ func (s *Supervisor) Run(ctx context.Context, request RunRequest) (completion Co
 	}
 	if startup != nil {
 		snapshot := startup.Snapshot()
-		backendcapacity.SetStartupHostSnapshot(err, request.WorkerHost, snapshot.concurrentStartups, snapshot.activeWorkers)
+		backendcapacity.SetStartupHostSnapshot(err, request.WorkerHost, snapshot.ConcurrentStartups(), snapshot.ActiveWorkers())
 	}
 	completion.CompletedAt = s.now()
 	completion.Result = result

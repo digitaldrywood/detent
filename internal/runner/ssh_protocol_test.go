@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -1069,5 +1070,23 @@ func TestSSHWorkerSourceIterationCompatibility(t *testing.T) {
 				t.Fatalf("worker did not complete through compatible callbacks: %+v", owner)
 			}
 		})
+	}
+}
+
+func TestSSHExecutionSourcesEvidence(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "verification.log"), []byte("browser verification passed\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	remote := SSHExecutionSources{evidence: workspaceEvidenceSource(dir), directory: outside}
+	path, err := json.Marshal("verification.log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := remote.Handle(t.Context(), "source.evidence", []json.RawMessage{path})
+	if err != nil || string(result.(ValidationEvidence).Content) != "browser verification passed\n" {
+		t.Fatalf("remote workspace evidence = %+v, %v", result, err)
 	}
 }

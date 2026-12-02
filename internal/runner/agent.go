@@ -34,6 +34,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/progresscheck"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
+	"github.com/digitaldrywood/detent/internal/runner/dispatchctl"
 	"github.com/digitaldrywood/detent/internal/runner/internal/runobserve"
 	"github.com/digitaldrywood/detent/internal/runner/phaserecovery"
 	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
@@ -520,7 +521,7 @@ func newAgentRuntime(
 	if err != nil {
 		return agentRuntime{}, err
 	}
-	for _, route := range router.routes {
+	for _, route := range router.Routes() {
 		if _, ok := backends[route.BackendID]; !ok {
 			return agentRuntime{}, fmt.Errorf("%w: %s", ErrMissingAgentBackend, route.BackendID)
 		}
@@ -570,18 +571,7 @@ func (r agentRuntime) backendForSelection(selection RouteSelection) (RouteSelect
 }
 
 func (r agentRuntime) defaultModelForRole(role string) string {
-	if r.router == nil {
-		return ""
-	}
-	role = normalizeRole(role)
-	index, ok := r.router.defaultIndexes[role]
-	if !ok && role != RoleCode {
-		index, ok = r.router.defaultIndexes[RoleCode]
-	}
-	if !ok {
-		return ""
-	}
-	return strings.TrimSpace(r.router.routes[index].Model)
+	return r.router.DefaultModelForRole(role)
 }
 
 func (r agentRuntime) effectiveRunRole(role string) string {
@@ -1304,7 +1294,7 @@ func (r *Runner) runAgentTurn(
 		if snapshot := liveDiff.Load(); snapshot != nil {
 			head, headObservedAt = snapshot.stats.HeadSHA, snapshot.headObservedAt
 		}
-		activityProfile.observe(update, eventAt, head, headObservedAt)
+		observeActivity(activityProfile, update, eventAt, head, headObservedAt)
 		if update.Type == AgentUpdateTokenUsage {
 			update.Tokens = usage.Normalize(update.Tokens)
 		}
@@ -1909,7 +1899,7 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 	req.workerGitHubActor = workerGitHub.Principal
 
 	if req.Admission != nil {
-		runWorkspace = &admissionWorkspace{logger: r.logger, leaks: &r.admissionLeaks}
+		runWorkspace = dispatchctl.NewAdmissionWorkspace(r.logger, &r.admissionLeaks)
 	}
 	req.workspaceBackend = runWorkspace
 	workspaceIssue := runworkspace.Issue(r.projectID, req.Issue)
@@ -2770,7 +2760,7 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 	profileRequest := req
 	profileRequest.StartedAt = startedAt
 	req.activityProfile = r.startActivityProfile(ctx, profileRequest, sessionID, info.Path, workflow, profileStage)
-	defer req.activityProfile.finish()
+	defer req.activityProfile.Finish()
 	ctx = r.withCacheWaitObserver(ctx, req)
 	capable, supportsLoopDetection := backend.(interface{ SupportsToolLoopDetection() bool })
 	detectToolLoops := req.phaseReceipts && mode == RunModeImplement && supportsLoopDetection && capable.SupportsToolLoopDetection()
@@ -4399,7 +4389,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 	}
 	runReq.StartedAt = startedAt
 	activityProfile := r.startActivityProfile(ctx, runReq, sessionID, info.Path, workflow, "validation")
-	defer activityProfile.finish()
+	defer activityProfile.Finish()
 	sessionDuration := durationFromMillis(workflow.Config.Agent.MaxSessionDurationMS)
 	sessionCtx, cancelSession := r.sessionLimit(
 		cacheCtx,
@@ -4499,7 +4489,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 	}, validationTools, validationHandler, func(updateCtx context.Context, update AgentUpdate) error {
 		eventAt := r.now()
 		r.providerUsage.ObserveUpdate(runtimeIdentity.BackendID, update)
-		activityProfile.observe(update, eventAt, workspaceIssue.PullRequestHeadSHA, runStartedAt)
+		observeActivity(activityProfile, update, eventAt, workspaceIssue.PullRequestHeadSHA, runStartedAt)
 		if update.Type == AgentUpdateTokenUsage {
 			update.Tokens = usage.Normalize(update.Tokens)
 		}
@@ -6348,61 +6338,6 @@ func commandAfterLastGitPush(command string) string {
 		return ""
 	}
 	return strings.Join(segments[lastPush+1:], " && ")
-}
-
-func shellCommandSegments(command string) []string {
-	segments := make([]string, 0, 4)
-	start := 0
-	quote := byte(0)
-	escaped := false
-	appendSegment := func(end int) {
-		if segment := strings.TrimSpace(command[start:end]); segment != "" {
-			segments = append(segments, segment)
-		}
-	}
-	for index := 0; index < len(command); index++ {
-		current := command[index]
-		if escaped {
-			escaped = false
-			continue
-		}
-		if current == '\\' && quote != '\'' {
-			escaped = true
-			continue
-		}
-		if quote != 0 {
-			if current == quote {
-				quote = 0
-			}
-			continue
-		}
-		if current == '\'' || current == '"' {
-			quote = current
-			continue
-		}
-		separatorLength := 0
-		switch current {
-		case ';', '\n':
-			separatorLength = 1
-		case '&':
-			if index+1 < len(command) && command[index+1] == '&' {
-				separatorLength = 2
-			}
-		case '|':
-			separatorLength = 1
-			if index+1 < len(command) && command[index+1] == '|' {
-				separatorLength = 2
-			}
-		}
-		if separatorLength == 0 {
-			continue
-		}
-		appendSegment(index)
-		index += separatorLength - 1
-		start = index + 1
-	}
-	appendSegment(len(command))
-	return segments
 }
 
 func gitPushCommandCount(command string) int {

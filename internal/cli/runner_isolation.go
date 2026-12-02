@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/claudecode"
+	"github.com/digitaldrywood/detent/internal/cli/codexprofile"
 	"github.com/digitaldrywood/detent/internal/codex"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
@@ -395,7 +396,7 @@ func probeBackendSignIn(ctx context.Context, backend workflowconfig.AgentBackend
 	var environment map[string]string
 	switch backend.Kind {
 	case workflowconfig.AgentBackendCodex:
-		prepared, err := prepareCodexCommandForRuntime(command)
+		prepared, err := codexprofile.PrepareCommandForRuntime(command)
 		if err != nil {
 			return &backendCheckError{Check: "prepare isolated Codex home", Err: err}
 		}
