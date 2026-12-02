@@ -38,12 +38,22 @@ def dependencies(step):
     return {"assets", "generated"}
 
 
+MULTI_PROCESS_STEPS = frozenset(("full", "race", "browser", "app", "lint"))
+
+
 def process_budget(step, total):
-    if step == "full":
+    if step in ("full", "race"):
         return max(1, total // 2)
-    if step in ("race", "browser", "app", "lint"):
+    if step in ("browser", "app", "lint"):
         return max(1, total // 4)
     return 1
+
+
+def step_budget(step, total, available, sole_pending):
+    budget = process_budget(step, total)
+    if sole_pending and step in MULTI_PROCESS_STEPS and available > budget:
+        return available
+    return budget
 
 
 def core_share(budget, total):
@@ -84,7 +94,7 @@ def run_checks(total):
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(total, len(steps))) as executor:
         while pending or running:
             for step in pending[:]:
-                budget = process_budget(step, total)
+                budget = step_budget(step, total, available, len(pending) == 1)
                 if budget > available or not dependencies(step).issubset(satisfied):
                     continue
                 print(f"Starting {step}: budget={budget}; log: {directory / (step + '.log')}", flush=True)
