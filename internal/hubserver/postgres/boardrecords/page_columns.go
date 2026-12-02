@@ -1,6 +1,6 @@
-package postgres
+package boardrecords
 
-const boardPageColumns = `b.page_ready,
+const PageColumns = `b.page_ready,
 b.page_projected_at,
 b.page_change_sequence,
 b.page_latest_transition_reason,

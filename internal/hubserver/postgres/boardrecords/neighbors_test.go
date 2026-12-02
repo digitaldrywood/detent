@@ -1,4 +1,4 @@
-package postgres
+package boardrecords
 
 import (
 	"reflect"
@@ -67,7 +67,7 @@ func TestBoardRelationshipsOnly(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			if got := boardRelationshipsOnly(test.previous, test.next); got != test.want {
+			if got := RelationshipsOnly(test.previous, test.next); got != test.want {
 				t.Fatalf("relationships only = %v, want %v", got, test.want)
 			}
 		})

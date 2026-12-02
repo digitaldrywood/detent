@@ -1,4 +1,4 @@
-package postgres
+package boardrecords
 
 import (
 	"context"
@@ -7,11 +7,13 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/boardviewsql"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgcore"
 	"github.com/digitaldrywood/detent/internal/hubserver/searchstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/viewstore"
+	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-func (s *session) replaceBoardSummary(ctx context.Context, previous, current *viewstore.BoardRecord) error {
+func ReplaceSummary(ctx context.Context, tx pgcore.Transaction, previous, current *viewstore.BoardRecord) error {
 	for _, change := range []struct {
 		record *viewstore.BoardRecord
 		delta  int64
@@ -40,7 +42,7 @@ func (s *session) replaceBoardSummary(ctx context.Context, previous, current *vi
 			running = change.delta
 		}
 		archive := []string{"all", strconv.FormatBool(b.Archived)}
-		args := []any{s.organization, b.ProjectID, audience, archive, workspace, states, kinds, change.delta, running, b.ProjectedAt}
+		args := []any{tx.Organization, b.ProjectID, audience, archive, workspace, states, kinds, change.delta, running, b.ProjectedAt}
 		statement := `INSERT INTO native_board_page_summaries(organization_id,project_id,audience,archive_scope,exclude_workspace,kind,state,total,running,projected_at)
 SELECT $1,$2,audience,archive_scope,exclude_workspace,kind,state,$8,$9,$10 FROM unnest($3::text[]) audience CROSS JOIN unnest($4::text[]) archive_scope CROSS JOIN unnest($5::boolean[]) exclude_workspace CROSS JOIN unnest($6::text[],$7::text[]) scopes(state,kind)
 ON CONFLICT(organization_id,project_id,audience,archive_scope,exclude_workspace,kind,state) DO UPDATE SET total=native_board_page_summaries.total+excluded.total,running=native_board_page_summaries.running+excluded.running,projected_at=greatest(native_board_page_summaries.projected_at,excluded.projected_at)`
@@ -58,21 +60,21 @@ ON CONFLICT(organization_id,project_id,audience,archive_scope,exclude_workspace,
  WHERE organization_id=$1 AND project_id=$2 AND audience=ANY($3::text[]) AND archive_scope=ANY($4::text[]) AND exclude_workspace=ANY($5::boolean[]) AND (state,kind) IN (SELECT * FROM unnest($6::text[],$7::text[]))`
 			args = append(args, legacyShipped, legacyCancelled)
 		}
-		_, err := s.db.Exec(ctx, statement, args...)
+		_, err := tx.DB.Exec(ctx, statement, args...)
 		if err != nil {
-			return mapError(ctx, err)
+			return pgcore.MapError(ctx, err)
 		}
 		if change.delta < 0 {
-			_, err = s.db.Exec(ctx, `DELETE FROM native_board_page_summaries WHERE organization_id=$1 AND project_id=$2 AND audience=ANY($3::text[]) AND archive_scope=ANY($4::text[]) AND exclude_workspace=ANY($5::boolean[]) AND (state,kind) IN (SELECT * FROM unnest($6::text[],$7::text[])) AND total=0`, args[:7]...)
+			_, err = tx.DB.Exec(ctx, `DELETE FROM native_board_page_summaries WHERE organization_id=$1 AND project_id=$2 AND audience=ANY($3::text[]) AND archive_scope=ANY($4::text[]) AND exclude_workspace=ANY($5::boolean[]) AND (state,kind) IN (SELECT * FROM unnest($6::text[],$7::text[])) AND total=0`, args[:7]...)
 			if err != nil {
-				return mapError(ctx, err)
+				return pgcore.MapError(ctx, err)
 			}
 		}
 	}
 	return nil
 }
 
-func (s *session) boardSummaryQuery(selection viewstore.BoardSelection, includeMetadata bool) (string, []any, error) {
+func boardSummaryQuery(organization tracker.OrganizationID, selection viewstore.BoardSelection, includeMetadata bool) (string, []any, error) {
 	if !selection.SupportsSummary() {
 		return "", nil, corestore.ErrInvalidPage
 	}
@@ -122,34 +124,34 @@ windows AS MATERIALIZED (` + boardviewsql.CompletionCountsSQL("(SELECT $2::text 
 		query += `SELECT * FROM summary
 UNION ALL SELECT '','',0,0,0,0,0,0,0,0,'0001-01-01'::timestamptz,-1 WHERE (SELECT pending FROM metadata)`
 	}
-	return query, []any{s.organization, selection.ProjectID, audience, archive, selection.ExcludeWorkspace, selection.WindowAsOf}, nil
+	return query, []any{organization, selection.ProjectID, audience, archive, selection.ExcludeWorkspace, selection.WindowAsOf}, nil
 }
 
-func (s *session) BoardSummaryModel(ctx context.Context, selection viewstore.BoardSelection) ([]viewstore.BoardSummaryRecord, error) {
-	query, args, err := s.boardSummaryQuery(selection, false)
+func SummaryModel(ctx context.Context, tx pgcore.Transaction, selection viewstore.BoardSelection) ([]viewstore.BoardSummaryRecord, error) {
+	query, args, err := boardSummaryQuery(tx.Organization, selection, false)
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.db.Query(ctx, query, args...)
+	rows, err := tx.DB.Query(ctx, query, args...)
 	if err != nil {
-		return nil, mapError(ctx, err)
+		return nil, pgcore.MapError(ctx, err)
 	}
 	defer rows.Close()
 	result := []viewstore.BoardSummaryRecord{}
 	for rows.Next() {
 		var row viewstore.BoardSummaryRecord
 		if err := rows.Scan(boardSummaryTargets(&row)...); err != nil {
-			return nil, mapError(ctx, err)
+			return nil, pgcore.MapError(ctx, err)
 		}
 		if row.Sequence == -1 {
 			return nil, searchstore.ErrIndexPending
 		}
 		result = append(result, row)
 	}
-	return result, mapError(ctx, rows.Err())
+	return result, pgcore.MapError(ctx, rows.Err())
 }
 
-func (s *session) BoardStatusModel(ctx context.Context, selection viewstore.BoardSelection) ([]viewstore.BoardStatusRecord, error) {
+func StatusModel(ctx context.Context, tx pgcore.Transaction, selection viewstore.BoardSelection) ([]viewstore.BoardStatusRecord, error) {
 	if len(selection.WorkItemIDs) == 0 || len(selection.WorkItemIDs) > 2000 {
 		return nil, corestore.ErrInvalidPage
 	}
@@ -157,9 +159,9 @@ func (s *session) BoardStatusModel(ctx context.Context, selection viewstore.Boar
 	for index, id := range selection.WorkItemIDs {
 		ids[index] = string(id)
 	}
-	rows, err := s.db.Query(ctx, "SELECT b.work_item_id,b.page_projected_at,coalesce(seq.sequence,0),b.card_change_principal_id,"+boardModelDisplayColumns+","+boardviewsql.CurrentCardLease+" FROM native_board_items b LEFT JOIN native_board_sequences seq ON seq.organization_id=b.organization_id AND seq.project_id=b.project_id WHERE b.organization_id=$1 AND b.project_id=$2 AND b.work_item_id=ANY($3::text[]) AND b.page_ready AND (NOT $4::boolean OR (b.actor_principal_id=$5 AND EXISTS(SELECT 1 FROM issues i WHERE i.organization_id=b.organization_id AND i.project_id=b.project_id AND i.native_id=b.work_item_id AND i.actor_principal_id=$5))) ORDER BY b.work_item_id", s.organization, selection.ProjectID, ids, selection.Reporter, selection.ReporterPrincipalID)
+	rows, err := tx.DB.Query(ctx, "SELECT b.work_item_id,b.page_projected_at,coalesce(seq.sequence,0),b.card_change_principal_id,"+boardModelDisplayColumns+","+boardviewsql.CurrentCardLease+" FROM native_board_items b LEFT JOIN native_board_sequences seq ON seq.organization_id=b.organization_id AND seq.project_id=b.project_id WHERE b.organization_id=$1 AND b.project_id=$2 AND b.work_item_id=ANY($3::text[]) AND b.page_ready AND (NOT $4::boolean OR (b.actor_principal_id=$5 AND EXISTS(SELECT 1 FROM issues i WHERE i.organization_id=b.organization_id AND i.project_id=b.project_id AND i.native_id=b.work_item_id AND i.actor_principal_id=$5))) ORDER BY b.work_item_id", tx.Organization, selection.ProjectID, ids, selection.Reporter, selection.ReporterPrincipalID)
 	if err != nil {
-		return nil, mapError(ctx, err)
+		return nil, pgcore.MapError(ctx, err)
 	}
 	defer rows.Close()
 	result := []viewstore.BoardStatusRecord{}
@@ -171,7 +173,7 @@ func (s *session) BoardStatusModel(ctx context.Context, selection viewstore.Boar
 		targets, finish := boardviewsql.DisplayTargets(&display)
 		targets = append([]any{&row.WorkItemID, &row.ProjectedAt, &row.Sequence, &principal}, targets...)
 		if err := rows.Scan(append(targets, &current)...); err != nil {
-			return nil, mapError(ctx, err)
+			return nil, pgcore.MapError(ctx, err)
 		}
 		finish()
 		if !current {
@@ -183,7 +185,7 @@ func (s *session) BoardStatusModel(ctx context.Context, selection viewstore.Boar
 		}
 		result = append(result, row)
 	}
-	return result, mapError(ctx, rows.Err())
+	return result, pgcore.MapError(ctx, rows.Err())
 }
 
 func boardSummaryTargets(row *viewstore.BoardSummaryRecord) []any {

@@ -3,11 +3,10 @@ package postgres
 import (
 	"context"
 	"errors"
-	"reflect"
 	"slices"
 	"strings"
-	"time"
 
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/boardrecords"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/boardviewsql"
 
 	"github.com/jackc/pgx/v5"
@@ -92,9 +91,9 @@ func (s *session) ReplaceBoardItem(ctx context.Context, u viewstore.BoardUpdate)
 			return mapError(ctx, err)
 		}
 	}
-	same := sameBoardContent(previous, next)
+	same := boardrecords.SameContent(previous, next)
 	if !same {
-		if err := s.replaceBoardSummary(ctx, previous, next); err != nil {
+		if err := boardrecords.ReplaceSummary(ctx, s.transactionHandle(), previous, next); err != nil {
 			return err
 		}
 	}
@@ -139,7 +138,7 @@ func (s *session) ReplaceBoardItem(ctx context.Context, u viewstore.BoardUpdate)
 	}
 	if !same {
 		delta := viewstore.BoardDelta{WorkItemID: u.WorkItemID, Topic: "card", EntityID: string(u.WorkItemID), EntityRevision: new(u.ExpectedRevision), Kind: "upsert"}
-		if boardRelationshipsOnly(previous, next) {
+		if boardrecords.RelationshipsOnly(previous, next) {
 			delta.Status = viewstore.BoardDeltaRelationshipsOnly
 		}
 		if previous != nil {
@@ -155,7 +154,7 @@ func (s *session) ReplaceBoardItem(ctx context.Context, u viewstore.BoardUpdate)
 		if err := s.recordBoardDelta(u.ProjectID, delta); err != nil {
 			return err
 		}
-		if err := s.queueBoardNeighbors(ctx, previous, next); err != nil {
+		if err := boardrecords.QueueNeighbors(ctx, s.transactionHandle(), previous, next); err != nil {
 			return err
 		}
 	}
@@ -300,36 +299,6 @@ func (s *session) queueBoardDeltas(batch *pgx.Batch) func(context.Context) error
 	}
 }
 
-func sameBoardContent(a, b *viewstore.BoardRecord) bool {
-	if a == nil || b == nil {
-		return a == nil && b == nil
-	}
-	if !sameBoardPageContent(a, b) {
-		return false
-	}
-	left, right := *a, *b
-	left.PageIssue, right.PageIssue = nil, nil
-	left.ListIssue, right.ListIssue = nil, nil
-	left.ReporterRelations, right.ReporterRelations = nil, nil
-	left.ActorDisplayName, right.ActorDisplayName = nil, nil
-	left.ProjectedAt, right.ProjectedAt = time.Time{}, time.Time{}
-	left.RefreshAfter, right.RefreshAfter = nil, nil
-	left.SourceRevision, left.SourceEventSequence, left.SourceProjectRevision = 0, 0, 0
-	right.SourceRevision, right.SourceEventSequence, right.SourceProjectRevision = 0, 0, 0
-	for _, record := range []*viewstore.BoardRecord{&left, &right} {
-		record.Display = comparableBoardDisplay(record.Display)
-		record.CreatedAt = record.CreatedAt.UTC().Truncate(time.Microsecond)
-		record.UpdatedAt = record.UpdatedAt.UTC().Truncate(time.Microsecond)
-		for _, at := range []**time.Time{&record.Position.Activity, &record.ClosedAt, &record.ExpiresAt} {
-			if *at != nil {
-				value := (*at).UTC().Truncate(time.Microsecond)
-				*at = &value
-			}
-		}
-	}
-	return reflect.DeepEqual(left, right)
-}
-
 func (s *session) putBoardItem(ctx context.Context, b viewstore.BoardRecord, number int64) error {
 	_, err := s.db.Exec(ctx, `INSERT INTO native_board_items(organization_id,project_id,work_item_id,source_revision,source_event_sequence,source_project_revision,state,archived,terminal,running,dispatchable,lane_rank,priority_rank,activity_missing,activity_at,identifier,closed_at,expires_at,execution_fence,actor_principal_id,issue_type,verification_state,priority,created_at,updated_at,payload_object_key,payload_sha256,payload_bytes,payload_content_bytes,issue_number,workspace_counted)
 	 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,true)
@@ -341,10 +310,10 @@ func (s *session) putBoardItem(ctx context.Context, b viewstore.BoardRecord, num
 	if _, err := s.db.Exec(ctx, "UPDATE native_board_items SET page_window_mask=0,page_refresh_after=$4,page_list_bytes=$5 WHERE organization_id=$1 AND project_id=$2 AND work_item_id=$3", s.organization, b.ProjectID, b.WorkItemID, b.RefreshAfter, b.ListBytes); err != nil {
 		return mapError(ctx, err)
 	}
-	if err := s.putBoardPage(ctx, b); err != nil {
+	if err := boardrecords.PutPage(ctx, s.transactionHandle(), b); err != nil {
 		return err
 	}
-	if err := s.putBoardDisplay(ctx, b); err != nil {
+	if err := boardrecords.PutDisplay(ctx, s.transactionHandle(), b); err != nil {
 		return err
 	}
 	if _, err := s.db.Exec(ctx, boardviewsql.CardUpsertSQL, s.organization, b.ProjectID, b.WorkItemID); err != nil {
@@ -379,32 +348,6 @@ func (s *session) adjustBoardWorkspaceCount(ctx context.Context, b viewstore.Boa
 		return viewstore.ErrInvalidView
 	}
 	return nil
-}
-
-func comparableBoardDisplay(display viewstore.BoardDisplay) viewstore.BoardDisplay {
-	if display.Provenance != nil {
-		provenance := *display.Provenance
-		provenance.CreatedAt = provenance.CreatedAt.UTC().Truncate(time.Microsecond)
-		provenance.UpdatedAt = provenance.UpdatedAt.UTC().Truncate(time.Microsecond)
-		provenance.ObservedAt = provenance.ObservedAt.UTC().Truncate(time.Microsecond)
-		display.Provenance = &provenance
-	}
-	if display.Attempt != nil {
-		attempt := *display.Attempt
-		attempt.StartedAt = attempt.StartedAt.UTC().Truncate(time.Microsecond)
-		attempt.ExpiresAt = attempt.ExpiresAt.UTC().Truncate(time.Microsecond)
-		display.Attempt = &attempt
-	}
-	if display.Execution != nil {
-		execution := *display.Execution
-		execution.ExpiresAt = execution.ExpiresAt.UTC().Truncate(time.Microsecond)
-		if execution.StartedAt != nil {
-			at := execution.StartedAt.UTC().Truncate(time.Microsecond)
-			execution.StartedAt = &at
-		}
-		display.Execution = &execution
-	}
-	return display
 }
 
 func (s *session) trimBoardDeltas(ctx context.Context, project tracker.ProjectID, head int64) error {

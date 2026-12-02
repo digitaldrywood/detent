@@ -1,4 +1,4 @@
-package postgres
+package boardrecords
 
 func (m *boardPageModel) values() []any {
 	return []any{

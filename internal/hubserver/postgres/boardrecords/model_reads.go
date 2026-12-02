@@ -1,4 +1,4 @@
-package postgres
+package boardrecords
 
 import (
 	"context"
@@ -14,21 +14,40 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/boardviewsql"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgcore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/searchsql"
 	"github.com/digitaldrywood/detent/internal/hubserver/searchstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/viewstore"
+	"github.com/digitaldrywood/detent/internal/tracker"
 )
+
+const WorkOrderPendingSQL = `SELECT EXISTS(SELECT 1 FROM native_board_items WHERE organization_id=$1 AND project_id=$2 AND issue_number IS NULL)`
+
+type SearchTargets struct {
+	Budget        time.Duration
+	DefaultBudget time.Duration
+	Deadline      *time.Time
+	BudgetLimits  *bool
+	Admitted      *bool
+}
+
+type ModelReader struct {
+	Where         func(tracker.OrganizationID, viewstore.BoardSelection) (string, []any, error)
+	Page          func(context.Context, viewstore.BoardSelection, bool, *bool) ([]viewstore.BoardRecord, error)
+	SearchFailure func(context.Context, viewstore.BoardSelection, error) error
+	Search        SearchTargets
+}
 
 const boardModelDisplayColumns = `b.card_display_ready,b.card_display_exact,b.card_provenance_provider IS NOT NULL,coalesce(b.card_provenance_provider,''),coalesce(b.card_provenance_external_id,''),coalesce(b.card_provenance_author_id,''),coalesce(b.card_provenance_author_display_name,''),coalesce(b.card_provenance_created_at,'0001-01-01 00:00:00+00'::timestamptz),coalesce(b.card_provenance_updated_at,'0001-01-01 00:00:00+00'::timestamptz),coalesce(b.card_provenance_observed_at,'0001-01-01 00:00:00+00'::timestamptz),coalesce(b.card_change_principal_id,''),coalesce(b.card_title,''),coalesce(b.card_actor_kind,''),coalesce(b.card_actor_via_key,''),coalesce(b.card_actor_display_name,''),coalesce(b.card_actor_agent,''),coalesce(b.card_reason,''),coalesce(b.card_status_line,''),coalesce(b.card_attempt_id,''),coalesce(b.card_attempt_count,0),coalesce(b.card_attempt_status,''),coalesce(b.card_attempt_runner_id,''),coalesce(b.card_attempt_machine_id,''),coalesce(b.card_attempt_started_at,'0001-01-01 00:00:00+00'::timestamptz),coalesce(b.card_attempt_expires_at,'0001-01-01 00:00:00+00'::timestamptz),coalesce(b.card_execution_id,''),coalesce(b.card_execution_running,false),coalesce(b.card_execution_stage,''),coalesce(b.card_execution_runner_id,''),b.card_execution_started_at,coalesce(b.card_execution_expires_at,'0001-01-01 00:00:00+00'::timestamptz),coalesce(b.card_change_id,''),coalesce(b.card_change_title,''),coalesce(b.card_change_status,''),coalesce(b.card_change_external_provider,''),coalesce(b.card_change_external_id,''),coalesce(b.card_change_external_url,''),coalesce(b.card_attempt_identity_role,''),coalesce(b.card_attempt_identity_backend,''),coalesce(b.card_attempt_identity_model,''),coalesce(b.card_attempt_identity_effort,''),coalesce(b.card_execution_identity_role,''),coalesce(b.card_execution_identity_backend,''),coalesce(b.card_execution_identity_model,''),coalesce(b.card_execution_identity_effort,''),coalesce(b.issue_number,0),b.card_change_base_status IS NOT NULL,coalesce(b.card_change_version_id,''),coalesce(b.card_change_policy_id,''),coalesce(b.card_change_review_policy_id,''),coalesce(b.card_change_base_status,'')`
 
-func (s *session) boardModelWhere(f viewstore.BoardSelection) (string, []any, error) {
+func (r ModelReader) boardModelWhere(organization tracker.OrganizationID, f viewstore.BoardSelection) (string, []any, error) {
 	if f.SearchText != "" || f.Fingerprint != "" {
 		return "", nil, searchstore.ErrIndexPending
 	}
 	base := f
 	base.Reporter = false
 	base.NativeCreatedAfter, base.NativeCreatedBefore, base.NativeUpdatedAfter = nil, nil, nil
-	where, args, err := boardWhere(s.organization, base)
+	where, args, err := r.Where(organization, base)
 	if err != nil {
 		return "", nil, err
 	}
@@ -57,11 +76,11 @@ func (s *session) boardModelWhere(f viewstore.BoardSelection) (string, []any, er
 	return where, args, nil
 }
 
-func (s *session) boardModelQuery(f viewstore.BoardSelection, overlay bool) (string, []any, error) {
+func (r ModelReader) boardModelQuery(organization tracker.OrganizationID, f viewstore.BoardSelection, overlay bool) (string, []any, error) {
 	if f.Limit < 1 || f.Limit > 2001 {
 		return "", nil, corestore.ErrInvalidPage
 	}
-	where, args, err := s.boardModelWhere(f)
+	where, args, err := r.boardModelWhere(organization, f)
 	if err != nil {
 		return "", nil, err
 	}
@@ -100,9 +119,9 @@ func (s *session) boardModelQuery(f viewstore.BoardSelection, overlay bool) (str
 	page := "SELECT b.* FROM native_board_items b WHERE " + where + " ORDER BY " + order + " LIMIT " + limit
 	cte, running := "", "b.running"
 	laneRank, state, dispatchable := "b.lane_rank", "b.state", "b.dispatchable"
-	columns := boardPageColumns
+	columns := PageColumns
 	if f.Compact {
-		columns = boardListColumns
+		columns = ListColumns
 	}
 	if overlay || f.WorkOrder {
 		cte = boardviewsql.ProjectDirtyItems + ","
@@ -118,7 +137,7 @@ func (s *session) boardModelQuery(f viewstore.BoardSelection, overlay bool) (str
 	model := "true AS access_allowed,b.source_revision,b.source_event_sequence,b.source_project_revision," +
 		laneRank + " AS lane_rank," + state + " AS state,b.priority_rank,b.activity_missing,b.activity_at,b.identifier,b.closed_at," +
 		running + " AS running," + dispatchable + " AS dispatchable,b.issue_number,b.page_list_bytes," + boardModelDisplayColumns + "," +
-		columns + "," + publicActorNameSQL("b.organization_id", "b.page_actor_principal_id") + "," + boardviewsql.CurrentCardLease
+		columns + "," + boardviewsql.PublicActorName("b.organization_id", "b.page_actor_principal_id") + "," + boardviewsql.CurrentCardLease
 	query := "WITH " + cte + "page AS MATERIALIZED (" + page + ") SELECT " + model + " FROM page b ORDER BY " + order
 	return query, args, nil
 }
@@ -167,18 +186,18 @@ func boardModelOverlayPage(work bool, where, order, limit string) (string, strin
 
 var boardModelParameter = regexp.MustCompile(`\$[0-9]+`)
 
-func (s *session) BoardModelPages(ctx context.Context, selection viewstore.BoardSelection, work *viewstore.BoardSelection, authority accessstore.Authority) (result viewstore.BoardModelPage, resultErr error) {
+func (r ModelReader) ModelPages(ctx context.Context, tx pgcore.Transaction, selection viewstore.BoardSelection, work *viewstore.BoardSelection, authority accessstore.Authority) (result viewstore.BoardModelPage, resultErr error) {
 	if selection.SearchText != "" || selection.Fingerprint != "" {
-		result, resultErr = s.boardSearchModelPages(ctx, selection, work)
-		return result, s.boardSearchFailure(ctx, selection, resultErr)
+		result, resultErr = r.boardSearchModelPages(ctx, tx, selection, work)
+		return result, r.SearchFailure(ctx, selection, resultErr)
 	}
-	query, args, err := s.boardModelQuery(selection, work != nil)
+	query, args, err := r.boardModelQuery(tx.Organization, selection, work != nil)
 	if err != nil {
 		return result, err
 	}
 	query = "SELECT 1 AS page_part, model.* FROM (" + query + ") model"
 	if work != nil {
-		workSQL, workArgs, err := s.boardModelQuery(*work, true)
+		workSQL, workArgs, err := r.boardModelQuery(tx.Organization, *work, true)
 		if err != nil {
 			return result, err
 		}
@@ -200,7 +219,7 @@ func (s *session) BoardModelPages(ctx context.Context, selection viewstore.Board
 	query = "SELECT * FROM (" + query + ") ordered ORDER BY page_part," + mainOrder + ",CASE WHEN page_part=2 THEN running END DESC,CASE WHEN page_part=2 THEN dispatchable END DESC,CASE WHEN page_part=2 THEN issue_number END DESC,identifier"
 	batch := &pgx.Batch{}
 	if selection.Summary {
-		summarySQL, summaryArgs, err := s.boardSummaryQuery(selection, true)
+		summarySQL, summaryArgs, err := boardSummaryQuery(tx.Organization, selection, true)
 		if err != nil {
 			return result, err
 		}
@@ -219,11 +238,11 @@ func (s *session) BoardModelPages(ctx context.Context, selection viewstore.Board
 			return rows.Err()
 		})
 	} else {
-		batch.Queue(boardModelMetadataSQL, s.organization, selection.ProjectID).QueryRow(func(row pgx.Row) error { return row.Scan(&result.Sequence, &result.Pending, &result.OldestPendingAt) })
+		batch.Queue(boardModelMetadataSQL, tx.Organization, selection.ProjectID).QueryRow(func(row pgx.Row) error { return row.Scan(&result.Sequence, &result.Pending, &result.OldestPendingAt) })
 	}
 
 	if selection.CountLanes {
-		where, laneArgs, err := s.boardModelWhere(selection)
+		where, laneArgs, err := r.boardModelWhere(tx.Organization, selection)
 		if err != nil {
 			return result, err
 		}
@@ -256,7 +275,7 @@ func (s *session) BoardModelPages(ctx context.Context, selection viewstore.Board
 			var allowed, current bool
 			targets := []any{&part, &allowed, &row.SourceRevision, &row.SourceEventSequence, &row.SourceProjectRevision, &row.Position.Lane, &row.Position.State, &row.Position.Priority, &row.Position.ActivityMissing, &row.Position.Activity, &row.Position.Identifier, &row.ClosedAt, &row.Running, &row.Dispatchable, &number, &row.ListBytes}
 			display, finishDisplay := boardviewsql.DisplayTargets(&row.Display)
-			page, finishPage := boardPageTargets(&row)
+			page, finishPage := PageTargets(&row)
 			targets = append(targets, display...)
 			targets = append(targets, page...)
 			targets = append(targets, row.ActorDisplayName, &current)
@@ -284,12 +303,12 @@ func (s *session) BoardModelPages(ctx context.Context, selection viewstore.Board
 		}
 		return rows.Err()
 	})
-	resultErr = s.readBoardModelBatch(ctx, batch)
+	resultErr = ReadModelBatch(ctx, tx, batch)
 	return result, resultErr
 }
 
-func (s *session) readBoardModelBatch(ctx context.Context, batch *pgx.Batch) error {
-	timed, ok := s.db.(timedQueries)
+func ReadModelBatch(ctx context.Context, tx pgcore.Transaction, batch *pgx.Batch) error {
+	timed, ok := tx.DB.(pgcore.TimedQueries)
 	if !ok {
 		return corestore.ErrInvalidPage
 	}
@@ -302,9 +321,9 @@ func (s *session) readBoardModelBatch(ctx context.Context, batch *pgx.Batch) err
 	started := time.Now()
 	err := sender.SendBatch(ctx, batch).Close()
 	for _, query := range batch.QueuedQueries {
-		observeStatement(ctx, started, query.SQL)
+		pgcore.ObserveStatement(ctx, started, query.SQL)
 	}
-	return mapError(ctx, err)
+	return pgcore.MapError(ctx, err)
 }
 
 const boardSearchTimeoutMargin = 50 * time.Millisecond
@@ -329,24 +348,24 @@ SELECT coalesce((SELECT sequence FROM native_board_sequences WHERE organization_
  OR EXISTS(SELECT 1 FROM native_board_items WHERE organization_id=$1 AND project_id=$2 AND NOT list_ready) AS pending,
  sample.oldest FROM sample`
 
-func (s *session) boardSearchModelPages(ctx context.Context, selection viewstore.BoardSelection, work *viewstore.BoardSelection) (viewstore.BoardModelPage, error) {
+func (r ModelReader) boardSearchModelPages(ctx context.Context, tx pgcore.Transaction, selection viewstore.BoardSelection, work *viewstore.BoardSelection) (viewstore.BoardModelPage, error) {
 	var result viewstore.BoardModelPage
 	batch := &pgx.Batch{}
-	ctx, cancel, err := s.beginBoardSearch(ctx, selection, batch)
+	ctx, cancel, err := BeginSearch(ctx, tx, r.Search, selection, batch)
 	defer cancel()
 	if err != nil {
 		return result, err
 	}
 
-	if _, _, err := boardWhere(s.organization, selection); err != nil {
+	if _, _, err := r.Where(tx.Organization, selection); err != nil {
 		return result, err
 	}
 	var numberPending bool
-	batch.Queue(boardModelMetadataSQL, s.organization, selection.ProjectID).QueryRow(func(row pgx.Row) error {
+	batch.Queue(boardModelMetadataSQL, tx.Organization, selection.ProjectID).QueryRow(func(row pgx.Row) error {
 		return row.Scan(&result.Sequence, &result.Pending, &result.OldestPendingAt)
 	})
 	if selection.SearchRanked && selection.SearchText != "" {
-		windowArgs := []any{s.organization, selection.ProjectID}
+		windowArgs := []any{tx.Organization, selection.ProjectID}
 		batch.Queue("SELECT count(*),min(w.number) FROM "+searchsql.Window(&windowArgs, selection, "number")+" w", windowArgs...).QueryRow(func(row pgx.Row) error {
 			var scanned int64
 			var lowest *int64
@@ -360,7 +379,7 @@ func (s *session) boardSearchModelPages(ctx context.Context, selection viewstore
 		})
 	}
 	if selection.SearchRanked && selection.SearchText == "" && selection.Fingerprint != "" {
-		scanArgs := []any{s.organization, selection.ProjectID}
+		scanArgs := []any{tx.Organization, selection.ProjectID}
 		batch.Queue("SELECT count(*),max(k.work_item_id) FROM "+searchsql.FingerprintScan(&scanArgs, selection)+" k", scanArgs...).QueryRow(func(row pgx.Row) error {
 			var scanned int64
 			var last *string
@@ -374,52 +393,52 @@ func (s *session) boardSearchModelPages(ctx context.Context, selection viewstore
 		})
 	}
 	if work != nil && !work.SearchRanked {
-		batch.Queue(boardWorkOrderPendingSQL, s.organization, selection.ProjectID).QueryRow(func(row pgx.Row) error {
+		batch.Queue(WorkOrderPendingSQL, tx.Organization, selection.ProjectID).QueryRow(func(row pgx.Row) error {
 			return row.Scan(&numberPending)
 		})
 	}
-	if err := s.readBoardModelBatch(ctx, batch); err != nil {
+	if err := ReadModelBatch(ctx, tx, batch); err != nil {
 		return result, err
 	}
-	result.Records, err = s.boardPage(ctx, selection, true, nil)
+	result.Records, err = r.Page(ctx, selection, true, nil)
 	if err != nil {
 		return result, err
 	}
 	if work != nil {
-		result.WorkRecords, err = s.boardPage(ctx, *work, true, new(!numberPending))
+		result.WorkRecords, err = r.Page(ctx, *work, true, new(!numberPending))
 	}
 	return result, err
 }
 
-func (s *session) beginBoardSearch(ctx context.Context, selection viewstore.BoardSelection, batches ...*pgx.Batch) (context.Context, context.CancelFunc, error) {
+func BeginSearch(ctx context.Context, tx pgcore.Transaction, search SearchTargets, selection viewstore.BoardSelection, batches ...*pgx.Batch) (context.Context, context.CancelFunc, error) {
 	if selection.SearchText == "" && selection.Fingerprint == "" {
 		return ctx, func() {}, nil
 	}
-	initial := s.searchDeadline.IsZero()
+	initial := search.Deadline.IsZero()
 	if initial {
-		budget := s.searchBudget
+		budget := search.Budget
 		if budget <= 0 {
-			budget = defaultBoardSearchBudget
+			budget = search.DefaultBudget
 		}
-		s.searchDeadline, s.searchBudgetLimits = time.Now().Add(budget), true
-		if deadline, ok := ctx.Deadline(); ok && deadline.Before(s.searchDeadline) {
-			s.searchDeadline, s.searchBudgetLimits = deadline, false
+		*search.Deadline, *search.BudgetLimits = time.Now().Add(budget), true
+		if deadline, ok := ctx.Deadline(); ok && deadline.Before(*search.Deadline) {
+			*search.Deadline, *search.BudgetLimits = deadline, false
 		}
 	}
-	ctx, cancel := context.WithDeadline(ctx, s.searchDeadline)
+	ctx, cancel := context.WithDeadline(ctx, *search.Deadline)
 	if err := ctx.Err(); err != nil {
 		return ctx, cancel, err
 	}
 	if initial {
-		milliseconds := max(1, (time.Until(s.searchDeadline) - boardSearchTimeoutMargin/2).Milliseconds())
-		lockKey := fmt.Sprintf("board-search:%q:%q", s.organization, selection.ReporterPrincipalID)
+		milliseconds := max(1, (time.Until(*search.Deadline) - boardSearchTimeoutMargin/2).Milliseconds())
+		lockKey := fmt.Sprintf("board-search:%q:%q", tx.Organization, selection.ReporterPrincipalID)
 		const statement = `SELECT set_config('statement_timeout',$1,true) IS NOT NULL AND pg_try_advisory_xact_lock(hashtextextended($2,0))`
 		if len(batches) > 0 {
 			batches[0].Queue(statement, fmt.Sprintf("%dms", milliseconds), lockKey).QueryRow(func(row pgx.Row) error {
-				if err := row.Scan(&s.searchAdmitted); err != nil {
+				if err := row.Scan(search.Admitted); err != nil {
 					return err
 				}
-				if !s.searchAdmitted {
+				if !*search.Admitted {
 					return errBoardSearchRefused
 				}
 				return nil
@@ -427,13 +446,13 @@ func (s *session) beginBoardSearch(ctx context.Context, selection viewstore.Boar
 			return ctx, cancel, nil
 		}
 		var admitted bool
-		err := s.db.QueryRow(ctx, statement, fmt.Sprintf("%dms", milliseconds), lockKey).Scan(&admitted)
+		err := tx.DB.QueryRow(ctx, statement, fmt.Sprintf("%dms", milliseconds), lockKey).Scan(&admitted)
 		if err != nil {
-			return ctx, cancel, mapError(ctx, err)
+			return ctx, cancel, pgcore.MapError(ctx, err)
 		}
-		s.searchAdmitted = admitted
+		*search.Admitted = admitted
 	}
-	if !s.searchAdmitted {
+	if !*search.Admitted {
 		return ctx, cancel, errBoardSearchRefused
 	}
 	return ctx, cancel, nil

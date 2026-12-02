@@ -1,4 +1,4 @@
-package postgres
+package boardrecords
 
 import (
 	"github.com/digitaldrywood/detent/internal/tracker"

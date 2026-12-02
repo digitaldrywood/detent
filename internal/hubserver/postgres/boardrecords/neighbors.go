@@ -1,4 +1,4 @@
-package postgres
+package boardrecords
 
 import (
 	"cmp"
@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/attachment"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgcore"
 	"github.com/digitaldrywood/detent/internal/hubserver/viewstore"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -74,7 +75,7 @@ func changedBoardNeighbors(previous, next *viewstore.BoardRecord) []boardNeighbo
 	return slices.Compact(changed)
 }
 
-func (s *session) queueBoardNeighbors(ctx context.Context, previous, next *viewstore.BoardRecord) error {
+func QueueNeighbors(ctx context.Context, tx pgcore.Transaction, previous, next *viewstore.BoardRecord) error {
 	neighbors := changedBoardNeighbors(previous, next)
 	if len(neighbors) == 0 {
 		return nil
@@ -83,19 +84,19 @@ func (s *session) queueBoardNeighbors(ctx context.Context, previous, next *views
 	for i, neighbor := range neighbors {
 		projects[i], items[i] = string(neighbor.project), string(neighbor.item)
 	}
-	_, err := s.db.Exec(ctx, `INSERT INTO native_board_dirty(organization_id,project_id,work_item_id)
+	_, err := tx.DB.Exec(ctx, `INSERT INTO native_board_dirty(organization_id,project_id,work_item_id)
  SELECT $1,n.project,n.item FROM unnest($2::text[],$3::text[]) n(project,item)
  WHERE EXISTS(SELECT 1 FROM issues i WHERE i.organization_id=$1 AND i.project_id=n.project AND i.native_id=n.item)
- ON CONFLICT (organization_id,project_id,work_item_id) DO UPDATE SET queued_at=native_board_dirty.queued_at`, s.organization, projects, items)
-	return mapError(ctx, err)
+ ON CONFLICT (organization_id,project_id,work_item_id) DO UPDATE SET queued_at=native_board_dirty.queued_at`, tx.Organization, projects, items)
+	return pgcore.MapError(ctx, err)
 }
 
-func boardRelationshipsOnly(previous, next *viewstore.BoardRecord) bool {
+func RelationshipsOnly(previous, next *viewstore.BoardRecord) bool {
 	if previous == nil || next == nil {
 		return false
 	}
 	before, after := withoutBoardRelationships(*previous), withoutBoardRelationships(*next)
-	return sameBoardContent(&before, &after)
+	return SameContent(&before, &after)
 }
 
 func withoutBoardRelationships(record viewstore.BoardRecord) viewstore.BoardRecord {

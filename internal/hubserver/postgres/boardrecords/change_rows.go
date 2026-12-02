@@ -1,17 +1,16 @@
-package postgres
+package boardrecords
 
 import (
 	"context"
 
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgcore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-var _ tenantstore.BoardChangeRowsReader = (*session)(nil)
-
-func (s *session) BoardChangeRows(ctx context.Context, project tracker.ProjectID, requests []tenantstore.BoardChangeRequest) ([]tenantstore.BoardChangeRows, error) {
+func ChangeRows(ctx context.Context, tx pgcore.Transaction, project tracker.ProjectID, requests []tenantstore.BoardChangeRequest, loadVersions func(context.Context, []string, []string) (map[string]*eventstore.Version, error)) ([]tenantstore.BoardChangeRows, error) {
 	if len(requests) > corestore.MaxPageSize {
 		return nil, corestore.ErrInvalidPage
 	}
@@ -29,10 +28,10 @@ func (s *session) BoardChangeRows(ctx context.Context, project tracker.ProjectID
 			ids = append(ids, request.ChangeID)
 		}
 	}
-	rows, err := s.db.Query(ctx, `SELECT organization_id,project_id,work_item_id,id,revision,title,current_version_id,evidence_sequence,created_at,updated_at,payload_object_key,payload_sha256,payload_bytes,payload_content_bytes
-FROM change_requests WHERE organization_id=$1 AND project_id=$2 AND id=ANY($3::text[])`, s.organization, project, ids)
+	rows, err := tx.DB.Query(ctx, `SELECT organization_id,project_id,work_item_id,id,revision,title,current_version_id,evidence_sequence,created_at,updated_at,payload_object_key,payload_sha256,payload_bytes,payload_content_bytes
+FROM change_requests WHERE organization_id=$1 AND project_id=$2 AND id=ANY($3::text[])`, tx.Organization, project, ids)
 	if err != nil {
-		return nil, mapError(ctx, err)
+		return nil, pgcore.MapError(ctx, err)
 	}
 	changes := map[string]*eventstore.Change{}
 	changeIDs := []string{}
@@ -41,7 +40,7 @@ FROM change_requests WHERE organization_id=$1 AND project_id=$2 AND id=ANY($3::t
 		var row eventstore.Change
 		if err := rows.Scan(&row.OrganizationID, &row.ProjectID, &row.WorkItemID, &row.ID, &row.Revision, &row.Title, &row.CurrentVersionID, &row.EvidenceSequence, &row.CreatedAt, &row.UpdatedAt, &row.PayloadObjectKey, &row.PayloadSHA256, &row.PayloadBytes, &row.PayloadContentBytes); err != nil {
 			rows.Close()
-			return nil, mapError(ctx, err)
+			return nil, pgcore.MapError(ctx, err)
 		}
 		changes[row.ID] = &row
 		if row.CurrentVersionID != nil {
@@ -51,24 +50,20 @@ FROM change_requests WHERE organization_id=$1 AND project_id=$2 AND id=ANY($3::t
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return nil, mapError(ctx, err)
+		return nil, pgcore.MapError(ctx, err)
 	}
 	versions := map[string]*eventstore.Version{}
 	if len(changeIDs) > 0 {
-		rows, err := s.claimPreviewChangeVersions(ctx, changeIDs, versionIDs)
+		versions, err = loadVersions(ctx, changeIDs, versionIDs)
 		if err != nil {
 			return nil, err
 		}
-		for _, row := range rows {
-			version := versionRecord(row)
-			versions[row.ChangeID] = &version
-		}
 	}
-	links, err := s.boardChangeLinks(ctx, ids)
+	links, err := boardChangeLinks(ctx, tx, ids)
 	if err != nil {
 		return nil, err
 	}
-	evidence, err := s.boardChangeEvidence(ctx, ids)
+	evidence, err := boardChangeEvidence(ctx, tx, ids)
 	if err != nil {
 		return nil, err
 	}
@@ -78,14 +73,14 @@ FROM change_requests WHERE organization_id=$1 AND project_id=$2 AND id=ANY($3::t
 	}
 	return result, nil
 }
-func (s *session) boardChangeLinks(ctx context.Context, ids []string) (map[string][]tenantstore.BoardChangeLink, error) {
-	rows, err := s.db.Query(ctx, `SELECT l.change_id,l.project_id,l.work_item_id,i.actor_principal_id,i.native_id IS NOT NULL,cv.record_id IS NOT NULL
+func boardChangeLinks(ctx context.Context, tx pgcore.Transaction, ids []string) (map[string][]tenantstore.BoardChangeLink, error) {
+	rows, err := tx.DB.Query(ctx, `SELECT l.change_id,l.project_id,l.work_item_id,i.actor_principal_id,i.native_id IS NOT NULL,cv.record_id IS NOT NULL
 FROM unnest($2::text[]) requested(change_id)
 CROSS JOIN LATERAL (SELECT change_id,project_id,work_item_id FROM change_issue_links WHERE organization_id=$1 AND change_id=requested.change_id ORDER BY work_item_id LIMIT 33) l
 LEFT JOIN issues i ON i.organization_id=$1 AND i.project_id=l.project_id AND i.native_id=l.work_item_id
-LEFT JOIN collaboration_versions cv ON cv.organization_id=i.organization_id AND cv.project_id=i.project_id AND cv.record_id=i.native_id AND cv.revision=i.revision`, s.organization, ids)
+LEFT JOIN collaboration_versions cv ON cv.organization_id=i.organization_id AND cv.project_id=i.project_id AND cv.record_id=i.native_id AND cv.revision=i.revision`, tx.Organization, ids)
 	if err != nil {
-		return nil, mapError(ctx, err)
+		return nil, pgcore.MapError(ctx, err)
 	}
 	defer rows.Close()
 	result := map[string][]tenantstore.BoardChangeLink{}
@@ -93,29 +88,29 @@ LEFT JOIN collaboration_versions cv ON cv.organization_id=i.organization_id AND 
 		var id string
 		var row tenantstore.BoardChangeLink
 		if err := rows.Scan(&id, &row.ProjectID, &row.WorkItemID, &row.ActorPrincipalID, &row.ItemExists, &row.VersionExists); err != nil {
-			return nil, mapError(ctx, err)
+			return nil, pgcore.MapError(ctx, err)
 		}
 		result[id] = append(result[id], row)
 	}
 	rows.Close()
-	return result, mapError(ctx, rows.Err())
+	return result, pgcore.MapError(ctx, rows.Err())
 }
-func (s *session) boardChangeEvidence(ctx context.Context, ids []string) (map[string][]eventstore.Evidence, error) {
-	rows, err := s.db.Query(ctx, `SELECT e.organization_id,e.change_id,e.sequence,e.version_id,e.kind,e.source_key,e.actor_kind,e.actor_principal_id,e.decision,e.created_at,e.payload_object_key,e.payload_sha256,e.payload_bytes,e.payload_content_bytes,e.payload_format_version
+func boardChangeEvidence(ctx context.Context, tx pgcore.Transaction, ids []string) (map[string][]eventstore.Evidence, error) {
+	rows, err := tx.DB.Query(ctx, `SELECT e.organization_id,e.change_id,e.sequence,e.version_id,e.kind,e.source_key,e.actor_kind,e.actor_principal_id,e.decision,e.created_at,e.payload_object_key,e.payload_sha256,e.payload_bytes,e.payload_content_bytes,e.payload_format_version
 FROM unnest($2::text[]) requested(change_id)
-CROSS JOIN LATERAL (SELECT * FROM change_evidence WHERE organization_id=$1 AND change_id=requested.change_id ORDER BY sequence LIMIT $3) e ORDER BY e.change_id,e.sequence`, s.organization, ids, corestore.MaxPageSize+1)
+CROSS JOIN LATERAL (SELECT * FROM change_evidence WHERE organization_id=$1 AND change_id=requested.change_id ORDER BY sequence LIMIT $3) e ORDER BY e.change_id,e.sequence`, tx.Organization, ids, corestore.MaxPageSize+1)
 	if err != nil {
-		return nil, mapError(ctx, err)
+		return nil, pgcore.MapError(ctx, err)
 	}
 	defer rows.Close()
 	result := map[string][]eventstore.Evidence{}
 	for rows.Next() {
 		var row eventstore.Evidence
 		if err := rows.Scan(&row.OrganizationID, &row.ChangeID, &row.Sequence, &row.VersionID, &row.Kind, &row.SourceKey, &row.ActorKind, &row.ActorPrincipalID, &row.Decision, &row.CreatedAt, &row.PayloadObjectKey, &row.PayloadSHA256, &row.PayloadBytes, &row.PayloadContentBytes, &row.PayloadFormatVersion); err != nil {
-			return nil, mapError(ctx, err)
+			return nil, pgcore.MapError(ctx, err)
 		}
 		result[row.ChangeID] = append(result[row.ChangeID], row)
 	}
 	rows.Close()
-	return result, mapError(ctx, rows.Err())
+	return result, pgcore.MapError(ctx, rows.Err())
 }

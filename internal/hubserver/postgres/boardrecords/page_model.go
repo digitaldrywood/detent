@@ -1,4 +1,4 @@
-package postgres
+package boardrecords
 
 import (
 	"time"
@@ -120,7 +120,7 @@ func boardPageVector[T, U any](values []T, field func(T) U) []U {
 	return result
 }
 
-func boardPageTargets(b *viewstore.BoardRecord) ([]any, func()) {
+func PageTargets(b *viewstore.BoardRecord) ([]any, func()) {
 	m := newBoardPageModel(nil, nil)
 	return m.targets(), func() {
 		m.restore()

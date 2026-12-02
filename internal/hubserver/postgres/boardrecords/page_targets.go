@@ -1,4 +1,4 @@
-package postgres
+package boardrecords
 
 func (m *boardPageModel) targets() []any {
 	targets := []any{
