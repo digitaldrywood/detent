@@ -221,6 +221,7 @@ type doctorConfig struct {
 	AllowWriteProbes       bool
 	WorkflowDiff           bool
 	WorkflowTokenThreshold int
+	AIAudit                bool
 }
 
 type doctorDeps struct {
@@ -229,6 +230,7 @@ type doctorDeps struct {
 	cacheCapacityBytes   func(string) (uint64, error)
 	inspectCaches        func(context.Context) toolcache.Report
 	githubWorkflows      func(context.Context, workflowconfig.Config, string) (map[string]string, error)
+	aiHarnessAudit       func(context.Context, string, string) (string, error)
 	loadWorkflow         func(string) (workflowconfig.Workflow, error)
 	lookupEnv            func(string) string
 	resolveCommandOnPath func(string, string) (string, error)
@@ -277,6 +279,7 @@ func newDoctorCommandWithDeps(configPath *string, env *string, logLevel *string,
 	workflowTokenThreshold := doctorWorkflowDefaultTokenThreshold
 	strict := false
 	startupPreflight := false
+	aiAudit := false
 	projectID := ""
 	cmd := &cobra.Command{
 		Use:          "doctor",
@@ -306,6 +309,7 @@ func newDoctorCommandWithDeps(configPath *string, env *string, logLevel *string,
 				AllowWriteProbes:       allowWriteProbes,
 				WorkflowDiff:           workflowDiff || workflowWrite,
 				WorkflowTokenThreshold: workflowTokenThreshold,
+				AIAudit:                aiAudit,
 				Flags: runtimeFlags{
 					Env:      runtimeStringFlag{Value: derefString(env), Set: flagChanged(cmd, "env")},
 					LogLevel: runtimeStringFlag{Value: derefString(logLevel), Set: flagChanged(cmd, "log-level")},
@@ -347,6 +351,7 @@ func newDoctorCommandWithDeps(configPath *string, env *string, logLevel *string,
 	cmd.Flags().IntVar(&workflowTokenThreshold, "workflow-token-threshold", doctorWorkflowDefaultTokenThreshold, "warn when a WORKFLOW.md prompt body exceeds this estimated token count")
 	cmd.Flags().BoolVar(&strict, "strict", false, "fail when checks warn or workflow optimization findings exist")
 	cmd.Flags().BoolVar(&startupPreflight, "startup-preflight", false, "limit checks to candidate startup compatibility")
+	cmd.Flags().BoolVar(&aiAudit, "ai", false, "run AI-assisted audit of AGENTS.md, WORKFLOW.md, and model/backend configs")
 	cmd.Flags().StringVar(&projectID, "project", "", "limit project checks to the selected project id")
 	cmd.SetContext(withCommandOutputOptions(context.Background(), commandOutputOptions{
 		lookupEnv: opts.lookupEnv,
@@ -362,6 +367,9 @@ func runDoctor(ctx context.Context, cfg doctorConfig, opts options, deps doctorD
 	}
 	opts = doctorOptions(opts)
 	deps = deps.withDefaults()
+	if cfg.AIAudit && deps.aiHarnessAudit == nil {
+		deps.aiHarnessAudit = defaultDoctorAIHarnessAudit(deps)
+	}
 	timeout := doctorNormalizedTimeout(cfg.CheckTimeout)
 	progressOut := cfg.Output
 

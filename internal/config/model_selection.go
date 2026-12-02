@@ -35,6 +35,7 @@ type ModelSelectionDefaults struct {
 }
 
 type ModelSelectionStage struct {
+	Backend         *string `yaml:"backend,omitempty" json:"backend,omitempty"`
 	Model           *string `yaml:"model,omitempty" json:"model,omitempty"`
 	Effort          *string `yaml:"effort,omitempty" json:"effort,omitempty"`
 	Level           *string `yaml:"level,omitempty" json:"level,omitempty"`
@@ -102,6 +103,7 @@ func SolFirstModelSelection() ModelSelection {
 			"rework":         {IssueComplexity: new(true)},
 			"merge":          {IssueComplexity: new(false)},
 			"routine":        {IssueComplexity: new(false)},
+			"review":         {IssueComplexity: new(false)},
 			"validator":      {IssueComplexity: new(false)},
 			"security_audit": {IssueComplexity: new(false)},
 		},
@@ -194,6 +196,7 @@ func (p *ModelSelection) overlay(v ModelSelection, source string) {
 		p.Sources["stages"] = source
 		for name, value := range v.Stages {
 			stage := p.Stages[name]
+			selectionOverride(&stage.Backend, value.Backend, p.Sources, "stages."+name+".backend", source)
 			selectionOverride(&stage.Model, value.Model, p.Sources, "stages."+name+".model", source)
 			selectionOverride(&stage.Effort, value.Effort, p.Sources, "stages."+name+".effort", source)
 			selectionOverride(&stage.Level, value.Level, p.Sources, "stages."+name+".level", source)

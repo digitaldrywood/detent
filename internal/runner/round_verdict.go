@@ -216,16 +216,47 @@ func (r *Runner) assessRound(ctx context.Context, execution RoundVerdictExecutio
 			break
 		}
 	}
+	attemptHistory := formatAttemptHistory(req.Execution.Recovery().Attempts)
+	if previous != nil && tree != "" && previous.TreeSHA == tree && signature != "" &&
+		(previous.FailureSignature == signature || slices.Contains(previous.RecentFailures, signature)) {
+		attemptHistory = fmt.Sprintf("Repeated failure signature detected on unchanged source tree %s. Choose continue for transient provider/transport outages, or blocked if the failure is stuck/non-converging.\n%s", tree, attemptHistory)
+	}
 	verdictCtx := context.WithValue(ctx, sourceTurnBudgetKey{}, &sourceTurnBudget{remaining: 1})
 	return progresscheck.AssessRound(verdictCtx, progresscheck.RoundEvidence{
 		Phase: phase, Head: head, Tree: tree, Signature: signature,
 		Issue: req.Issue.Description, Findings: findings, Feedback: feedback, Completion: completion,
-		HumanDiscussion: discussion.String(), Criteria: criteria, Previous: previous, Checklist: checklist, ProviderBoundary: providerBoundary, ProviderError: runErr,
+		HumanDiscussion: discussion.String(), AttemptHistory: attemptHistory, Criteria: criteria, Previous: previous, Checklist: checklist, ProviderBoundary: providerBoundary, ProviderError: runErr,
 	}, fallback, canReimplement, canAskHuman, generate)
 }
 
+func formatAttemptHistory(attempts []tracker.NativeAttempt) string {
+	var history strings.Builder
+	const maxEntries = 10
+	count := 0
+	for _, attempt := range slices.Backward(attempts) {
+		if count >= maxEntries || history.Len() >= 8<<10 {
+			break
+		}
+		line := fmt.Sprintf("- attempt=%s status=%s outcome=%s", attempt.AttemptID, attempt.Status, attempt.Outcome)
+		if attempt.Checkpoint != nil && attempt.Checkpoint.TreeSHA != "" {
+			line += fmt.Sprintf(" head=%s tree=%s", attempt.Checkpoint.HeadSHA, attempt.Checkpoint.TreeSHA)
+		}
+		if attempt.TerminalFailure != nil && (attempt.TerminalFailure.Stage != "" || attempt.TerminalFailure.Error != "") {
+			detail, _ := runtimeoutput.Diagnostic(attempt.TerminalFailure.Error, 256)
+			line += fmt.Sprintf(" failure_stage=%s failure_class=%s error=%q", attempt.TerminalFailure.Stage, attempt.TerminalFailure.ErrorClass, detail)
+		}
+		history.WriteString(line)
+		history.WriteByte('\n')
+		count++
+	}
+	return history.String()
+}
+
 func applyRoundHumanAction(result *RunResult, v progresscheck.RoundAssessment) {
-	if v.Action == progresscheck.RoundHumanAction {
+	switch v.Action {
+	case progresscheck.RoundHumanAction:
 		result.FinalMessage = workpad.BlockedDetail(result.FinalMessage, v.HumanAction)
+	case progresscheck.RoundBlocked:
+		result.FinalMessage = workpad.BlockedDetail(result.FinalMessage, v.Reason)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/agentidentity"
@@ -621,6 +622,7 @@ type sourceArtifactSpool struct {
 
 type RunRequest struct {
 	checklistRevision   string
+	activeWorkspacePath *atomic.Pointer[string]
 	AttemptWorkspace    workspace.AttemptWorkspace               `json:",omitzero"`
 	PrepareRun          func(context.Context, *RunRequest) error `json:"-"`
 	workspaceBackend    workspace.Backend

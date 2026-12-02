@@ -47,6 +47,7 @@ type ModelPart struct {
 	Name            string
 	Parent          int64
 	Edge            string
+	Backend         *string
 	Model           *string
 	Effort          *string
 	Level           *string

@@ -22,6 +22,7 @@ const (
 	RoleRework        = dispatchctl.RoleRework
 	RoleMerge         = dispatchctl.RoleMerge
 	RoleRoutine       = dispatchctl.RoleRoutine
+	RoleReview        = dispatchctl.RoleReview
 	RoleValidator     = dispatchctl.RoleValidator
 	RoleSecurityAudit = dispatchctl.RoleSecurityAudit
 )

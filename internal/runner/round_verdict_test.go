@@ -10,7 +10,9 @@ import (
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/progresscheck"
+	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
+	"github.com/digitaldrywood/detent/internal/workspace/checkpoint"
 )
 
 type roundVerdictTestExecution struct {
@@ -170,5 +172,59 @@ func TestAssessRoundNeverBlocksOnMachineOrReviewFailure(t *testing.T) {
 				t.Fatalf("got assessment=%+v input=%+v, want action=%q next_phase=%q", assessment, input, tc.wantAction, tc.wantNextPhase)
 			}
 		})
+	}
+}
+
+func TestIsSourceFixableFinalizationError(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "nil", err: nil, want: false},
+		{name: "authority lost", err: ErrExecutionAuthorityUnavailable, want: false},
+		{name: "transport failure", err: errors.New("hub 502 bad gateway"), want: false},
+		{name: "excluded source path", err: errors.Join(errors.New("finalize native work"), checkpoint.ErrUnsafe), want: true},
+		{name: "validation failure", err: &workspace.ValidationError{Stage: workspace.ValidationStageSourceFinalization, Err: errors.New("exit status 1")}, want: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isSourceFixableFinalizationError(tc.err); got != tc.want {
+				t.Fatalf("isSourceFixableFinalizationError(%v) = %t, want %t", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestFormatAttemptHistoryAndBlockedDetail(t *testing.T) {
+	t.Parallel()
+	history := formatAttemptHistory([]tracker.NativeAttempt{
+		{
+			NativeRunData: tracker.NativeRunData{
+				AttemptID:       "att-1",
+				Outcome:         "failed",
+				TerminalFailure: &tracker.NativeTerminalFailure{Stage: "commit", ErrorClass: "git", Error: "excluded source path"},
+			},
+			Status:     "failed",
+			Checkpoint: &tracker.NativeCheckpoint{HeadSHA: "head1", TreeSHA: "tree1"},
+		},
+		{
+			NativeRunData: tracker.NativeRunData{AttemptID: "att-2", Outcome: "failed"},
+			Status:        "failed",
+			Checkpoint:    &tracker.NativeCheckpoint{HeadSHA: "head1", TreeSHA: "tree1"},
+		},
+	})
+	if !strings.Contains(history, "att-2") || !strings.Contains(history, "excluded source path") {
+		t.Fatalf("unexpected attempt history:\n%s", history)
+	}
+	if strings.Index(history, "att-2") > strings.Index(history, "att-1") {
+		t.Fatalf("expected newest attempt first:\n%s", history)
+	}
+
+	var result RunResult
+	applyRoundHumanAction(&result, progresscheck.RoundAssessment{Action: progresscheck.RoundBlocked, Reason: "Same failure repeated on unchanged tree."})
+	if !strings.Contains(result.FinalMessage, "Same failure repeated on unchanged tree.") {
+		t.Fatalf("expected blocked reason in FinalMessage, got %q", result.FinalMessage)
 	}
 }

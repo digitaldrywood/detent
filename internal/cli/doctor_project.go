@@ -410,6 +410,15 @@ func checkDoctorProjectWithProgress(
 	checks = append(checks, checkDoctorGateInstructionConflict(id, workflow.Config.Gate.Run, files, instructionProblems))
 	setDoctorCurrentCheck("Project " + id + " model_policy")
 	checks = append(checks, checkDoctorModelPolicy(id, workflow.Config))
+	setDoctorCurrentCheck("Project " + id + " harness_hygiene")
+	checks = append(checks, checkDoctorHarnessHygiene(id, workflow.Config, files))
+	if deps.aiHarnessAudit != nil {
+		setDoctorCurrentCheck("Project " + id + " ai_harness_audit")
+		dir := projectSourceRoot(project, workflow.Config)
+		checks = append(checks, checkDoctorAIHarnessAudit(ctx, id, workflow.Config, files, func(ctx context.Context, prompt string) (string, error) {
+			return deps.aiHarnessAudit(ctx, dir, prompt)
+		}))
+	}
 	setDoctorCurrentCheck("Project " + id + " ci_trigger_shape")
 	checks = append(checks, checkDoctorCITriggerShape(ctx, id, workflow.Config, deps))
 	setDoctorCurrentCheck("Project " + id + " capabilities")

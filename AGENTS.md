@@ -81,15 +81,15 @@ Use the selected project's actual tracker and supplied context. A GitHub reposit
 
 ## Mechanism budget
 
-Detent's self-protection mechanisms (brakes, breakers, leases, parks, recovery sweeps, revocations, reconcilers) interact, and those interactions cause most incidents, so the set may not grow.
+Detent is a thin high-level orchestrator: the Hub owns the Kanban board, dashboard observability, fenced item leases, and publish/landing safety, while the AI does the heavy lifting by following `WORKFLOW.md`, `AGENTS.md`, and project skills. Detent's self-protection mechanisms (brakes, breakers, leases, recovery sweeps, revocations, reconcilers) interact and cause most incidents, so keep the harness thin and never grow the mechanism set.
 
 - INV-3: a change that adds or expands a mechanism removes or consolidates an existing one in the same change. "Add a guard for the new case" is not a fix.
-- Do not add configuration keys, CLI subcommands or dashboard surfaces to work around a mechanism. Fix the mechanism.
+- Do not add configuration keys, CLI subcommands or dashboard surfaces to work around a mechanism. Fix or remove the mechanism.
 - Infrastructure failures (backend startup, protocol errors, workspace hooks) are attributed to the instance, never the issue. Execution fencing and source verification remain authoritative.
-- Blocked is a closed list: only an explicit human question or permission request with a typed `human_action`, or an explicit operator stop. Every machine failure retries in a dispatchable lane.
-- Machine failures have one retry owner with growing attempts and capped jittered backoff. A retry resumes at the first step whose receipt is no longer valid for the current source, policy and review state. Rejected review, gate or audit results and new human feedback return work to implementation on the same source. Only verified changed source resets the attempt count. Spending limits belong to the budget policy.
+- Blocked is for an explicit human question or permission request with a typed `human_action`, an explicit operator stop, or repeated non-convergence judged by the AI round verdict (`blocked`) after inspecting attempt history. Never retry indefinitely when no new information is being produced.
+- Machine failures have one retry owner with growing attempts and capped jittered backoff. A retry resumes at the first step whose receipt is no longer valid for the current source, policy and review state. Source-fixable finalization failures feed back into the active AI session as a correction before failing the attempt. Only verified changed source resets the attempt count. Spending limits belong to the budget policy.
 - Agents never cite subscription quota as a reason for slow throughput, a capacity limit or a recommendation. [INV-3](docs/invariants.md#inv-3--net-zero-mechanisms) governs eligibility.
-- Looping work is fixed by making the system make progress, never by caps, attempt limits, spend limits or parks. When an issue keeps failing the same way, an AI reads its attempt history, says why it is not progressing, and routes it to the step that makes progress or reports the system defect to fix.
+- Looping work is stopped by evidence, not blind retries: the AI round judge inspects the attempt history and prior verdict and may return `blocked` to move the item to Blocked.
 - Claim eligibility is recomputed from current workflow intent, typed dependencies, source, review, access, lease and capacity facts.
 - Execution ownership is a fenced, renewed item lease. Deferred completion payloads do not extend it. [INV-1](docs/invariants.md#inv-1--lane-ownership) governs eligibility after lease loss.
 - Uncertain publication is reconciled against the remote ref: an intended SHA match is published, an unchanged or absent ref permits a compare-and-swap push, a moved ref returns to Rework.

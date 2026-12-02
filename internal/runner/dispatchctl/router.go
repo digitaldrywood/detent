@@ -22,6 +22,7 @@ const (
 	RoleRework        = runworkspace.RoleRework
 	RoleMerge         = runworkspace.RoleMerge
 	RoleRoutine       = runworkspace.RoleRoutine
+	RoleReview        = "review"
 	RoleValidator     = "validator"
 	RoleSecurityAudit = "security_audit"
 )

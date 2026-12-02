@@ -260,7 +260,7 @@ func TestAssessRoundShortCircuitsVerifiedDone(t *testing.T) {
 	}
 }
 
-func TestAssessRoundMachineFailureNeverBlocks(t *testing.T) {
+func TestAssessRoundBlockedAndAttemptHistory(t *testing.T) {
 	cases := []struct {
 		name           string
 		evidence       RoundEvidence
@@ -272,19 +272,20 @@ func TestAssessRoundMachineFailureNeverBlocks(t *testing.T) {
 		wantPhasesLine string
 	}{
 		{
-			name: "gate failure overrides human_action fallback and rejects human_action response",
+			name: "repeated machine failure can return blocked with attempt history",
 			evidence: RoundEvidence{
-				Phase:         "project_gate",
-				Head:          "abc123",
-				Tree:          "tree123",
-				ProviderError: errors.New("exit status 2"),
+				Phase:          "project_gate",
+				Head:           "abc123",
+				Tree:           "tree123",
+				AttemptHistory: "- attempt=att-1 status=failed error=\"excluded source path\"\n",
+				ProviderError:  errors.New("checkpoint could not be safely published: excluded source path"),
 			},
-			fallback:       RoundAssessment{Action: RoundHumanAction, HumanAction: "Should we proceed?"},
-			canAskHuman:    true,
-			llmResponse:    `{"action":"human_action","next_phase":"","reason":"No continuation phase is available.","human_action":"Please fix check-landing?"}`,
-			wantAction:     RoundContinue,
-			wantNextPhase:  "implement",
-			wantPhasesLine: "Available phases: implement\nNew human question allowed: false\n",
+			fallback:       RoundAssessment{Action: RoundContinue, NextPhase: "implement"},
+			canAskHuman:    false,
+			llmResponse:    `{"action":"blocked","next_phase":"","reason":"Same excluded source path failure repeated on unchanged tree."}`,
+			wantAction:     RoundBlocked,
+			wantNextPhase:  "",
+			wantPhasesLine: "Attempt history (newest first).",
 		},
 		{
 			name: "machine failure with empty next phase defaults to implement",
@@ -300,6 +301,20 @@ func TestAssessRoundMachineFailureNeverBlocks(t *testing.T) {
 			wantAction:     RoundContinue,
 			wantNextPhase:  "implement",
 			wantPhasesLine: "Available phases: implement\nNew human question allowed: false\n",
+		},
+		{
+			name: "human_action does not require trailing question mark",
+			evidence: RoundEvidence{
+				Phase: "implement",
+				Head:  "abc123",
+				Tree:  "tree123",
+			},
+			fallback:       RoundAssessment{Action: RoundContinue, NextPhase: "implement"},
+			canAskHuman:    true,
+			llmResponse:    `{"action":"human_action","next_phase":"","reason":"Needs production credentials.","human_action":"Grant deploy key access for this repo."}`,
+			wantAction:     RoundHumanAction,
+			wantNextPhase:  "",
+			wantPhasesLine: "New human question allowed: true\n",
 		},
 		{
 			name: "explicit human question without machine failure stays human_action",

@@ -27,6 +27,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
+	"github.com/digitaldrywood/detent/internal/workspace/checkpoint"
 	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
 )
 
@@ -374,6 +375,24 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 		}
 	}
 	if tools, handler := r.nativeReviewThreadTools(req); len(tools) != 0 {
+		previous := req.AgentToolHandler
+		req.AgentTools = append(append([]AgentTool(nil), req.AgentTools...), tools...)
+		req.AgentToolHandler = func(ctx context.Context, call AgentToolCall) (AgentToolResult, error) {
+			for _, tool := range tools {
+				if call.Name == tool.Name {
+					return handler(ctx, call)
+				}
+			}
+			if previous != nil {
+				return previous(ctx, call)
+			}
+			return AgentToolResult{Content: "unsupported tool"}, nil
+		}
+	}
+	if req.activeWorkspacePath == nil {
+		req.activeWorkspacePath = &atomic.Pointer[string]{}
+	}
+	if tools, handler := r.inSessionReviewTools(&req); len(tools) != 0 {
 		previous := req.AgentToolHandler
 		req.AgentTools = append(append([]AgentTool(nil), req.AgentTools...), tools...)
 		req.AgentToolHandler = func(ctx context.Context, call AgentToolCall) (AgentToolResult, error) {
@@ -1127,10 +1146,27 @@ func (r *Runner) prepareExecutionCompletion(ctx context.Context, req RunRequest,
 	if incomplete != nil && cancellation == nil && ctx.Err() == nil {
 		return false, &sourceRepair{err: completionErr, incomplete: incomplete}
 	}
+	if finalizationErr != nil && cancellation == nil && ctx.Err() == nil &&
+		isSourceFixableFinalizationError(finalizationErr) &&
+		req.reviewSource != nil && !agentResumeEmpty(resume) &&
+		sourceBudgetRemaining(ctx) > 0 {
+		return false, &sourceRepair{err: finalizationErr, output: finalizationErr.Error()}
+	}
 	if completionErr != nil || checkpoint.WorktreeState != "clean" || req.retainCheckpoint || ctx.Err() != nil {
 		return false, errors.Join(completionErr, context.Cause(ctx))
 	}
 	return true, nil
+}
+
+func isSourceFixableFinalizationError(err error) bool {
+	if err == nil || errors.Is(err, ErrExecutionAuthorityUnavailable) {
+		return false
+	}
+	if errors.Is(err, checkpoint.ErrUnsafe) {
+		return true
+	}
+	var validationErr *workspace.ValidationError
+	return errors.As(err, &validationErr)
 }
 
 func NativeReviewConversationRefusal(recovery tracker.NativeRecovery) string {

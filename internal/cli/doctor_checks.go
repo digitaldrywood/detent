@@ -2,7 +2,11 @@ package cli
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
+	"os/exec"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 
@@ -177,6 +181,41 @@ func checkDoctorWorkflowSourceDrift(ctx context.Context, id string, project glob
 
 func checkDoctorModelPolicy(id string, cfg workflowconfig.Config) doctorCheck {
 	return doctorCheckResultFrom(doctor.CheckModelPolicy(id, cfg))
+}
+
+func checkDoctorHarnessHygiene(id string, cfg workflowconfig.Config, files []doctorInstructionFile) doctorCheck {
+	return doctorCheckResultFrom(doctor.CheckHarnessHygiene(id, cfg, files))
+}
+
+func checkDoctorAIHarnessAudit(ctx context.Context, id string, cfg workflowconfig.Config, files []doctorInstructionFile, runAI func(context.Context, string) (string, error)) doctorCheck {
+	return doctorCheckResultFrom(doctor.CheckAIHarnessAudit(ctx, id, cfg, files, runAI))
+}
+
+func defaultDoctorAIHarnessAudit(_ doctorDeps) func(context.Context, string, string) (string, error) {
+	return func(ctx context.Context, dir, prompt string) (string, error) {
+		candidates := []struct {
+			bin  string
+			args []string
+		}{
+			{bin: "agy", args: []string{"--print=" + prompt, "--disable-slash-commands"}},
+			{bin: "claude", args: []string{"-p", prompt}},
+			{bin: "codex", args: []string{"exec", prompt}},
+		}
+		for _, candidate := range candidates {
+			resolved, err := exec.LookPath(candidate.bin)
+			if err != nil || strings.TrimSpace(resolved) == "" {
+				continue
+			}
+			cmd := exec.CommandContext(ctx, resolved, candidate.args...)
+			cmd.Dir = dir
+			out, runErr := cmd.CombinedOutput()
+			if runErr != nil {
+				return "", fmt.Errorf("%s audit failed: %w (%s)", candidate.bin, runErr, strings.TrimSpace(string(out)))
+			}
+			return string(out), nil
+		}
+		return "", errors.New("no supported AI CLI (agy, claude, codex) found in PATH")
+	}
 }
 
 type doctorCapabilityState = doctor.CapabilityState

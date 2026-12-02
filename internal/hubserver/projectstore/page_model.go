@@ -48,7 +48,7 @@ func ModelParts(m config.ModelSelection) ([]ModelPart, error) {
 	sort.Strings(names)
 	for _, name := range names {
 		v := m.Stages[name]
-		parts = append(parts, ModelPart{Kind: "stage", Name: name, Model: v.Model, Effort: v.Effort, Level: v.Level, IssueComplexity: v.IssueComplexity})
+		parts = append(parts, ModelPart{Kind: "stage", Name: name, Backend: v.Backend, Model: v.Model, Effort: v.Effort, Level: v.Level, IssueComplexity: v.IssueComplexity})
 	}
 	var addSelector func(selector.Selector, int64, string) error
 	addSelector = func(s selector.Selector, parent int64, edge string) error {
@@ -132,7 +132,7 @@ func ModelFromParts(parts []ModelPart) (config.ModelSelection, error) {
 			if m.Stages == nil {
 				return m, errors.New("invalid project model stages")
 			}
-			m.Stages[part.Name] = config.ModelSelectionStage{Model: part.Model, Effort: part.Effort, Level: part.Level, IssueComplexity: part.IssueComplexity}
+			m.Stages[part.Name] = config.ModelSelectionStage{Backend: part.Backend, Model: part.Model, Effort: part.Effort, Level: part.Level, IssueComplexity: part.IssueComplexity}
 		case "rule":
 			if m.Rules == nil || part.Level == nil {
 				return m, errors.New("invalid project model rules")

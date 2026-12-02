@@ -12,6 +12,7 @@ const (
 	RoundContinue    = "continue"
 	RoundDone        = "done"
 	RoundHumanAction = "human_action"
+	RoundBlocked     = "blocked"
 )
 
 type RoundInput struct {

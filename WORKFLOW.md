@@ -41,7 +41,7 @@ Detent supplies the workspace and source checkout locations in the runtime isola
 
 ## State Flow
 
-Todo, In Progress and Rework runs write code and stage changes. Merging is programmatic landing of the reviewed exact head; workers do not merge or write lane state. Backlog, Blocked, Done and Cancelled authorize no new coding unless Detent dispatches a permitted recovery. This project has no human review step: never move an issue to Human Review. Work that needs a human goes to Blocked with a typed `human_action`; machine failures never do. Imported comments are context, not fresh approval.
+Todo, In Progress and Rework runs write code, run targeted verification, request in-session cross-model review via `request_review` when configured, and stage changes. Merging is programmatic landing of the reviewed exact head; workers do not merge or write lane state. Backlog, Blocked, Done and Cancelled authorize no new coding unless Detent dispatches a permitted recovery. This project has no human review step: never move an issue to Human Review. Work that needs a human or cannot converge (an AI round verdict of `blocked` after inspecting attempt history) moves to Blocked with a clear reason or typed `human_action`. Imported comments are context, not fresh approval.
 
 ## Planning
 

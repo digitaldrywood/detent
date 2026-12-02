@@ -65,6 +65,8 @@ func validRoundPublication(input progresscheck.Publication) bool {
 		return hasSource && input.NextPhase == "" && input.HumanAction == ""
 	case progresscheck.RoundHumanAction:
 		return input.NextPhase == "" && strings.TrimSpace(input.HumanAction) != "" && len(input.HumanAction) <= 1024
+	case progresscheck.RoundBlocked:
+		return input.NextPhase == "" && strings.TrimSpace(input.Reason) != "" && input.HumanAction == ""
 	default:
 		return false
 	}
@@ -371,6 +373,17 @@ func (o nativeRoundOwner) assess(ctx context.Context, input progresscheck.Public
 	}
 
 	if !exactCommand || command.ReceiptID == "" {
+		if record.FailureSignature != "" && facts.previous.CommandKey != "" {
+			if previous, loadErr := o.load(ctx, facts.previous); loadErr == nil {
+				if previous.TreeSHA != "" && previous.TreeSHA == record.TreeSHA {
+					record.RecentFailures = slices.Clone(previous.RecentFailures)
+					if previous.FailureSignature == record.FailureSignature || slices.Contains(record.RecentFailures, record.FailureSignature) {
+						record.CirclingCandidate = true
+					}
+				}
+				record.RecentFailures = recentRoundEvidence(record.RecentFailures, record.FailureSignature)
+			}
+		}
 		return record, nil
 	}
 	statuses, previous, err := o.criterionHistory(ctx, facts.previous, input.PolicyID, record.CriteriaRevision, criteria)

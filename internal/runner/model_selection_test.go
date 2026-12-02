@@ -782,3 +782,63 @@ func TestInvalidOverrideSchemaRemainsTerminal(t *testing.T) {
 		}
 	}
 }
+
+type nonCatalogTestBackend struct{}
+
+func (*nonCatalogTestBackend) RunTurn(_ context.Context, _ AgentTurnRequest, _ AgentUpdateHandler) (AgentTurnResult, error) {
+	return AgentTurnResult{}, nil
+}
+
+func TestStageBackendRoutingAndNonCatalogBackend(t *testing.T) {
+	t.Parallel()
+	orgPolicy := config.ModelSelection{
+		Preset: new("sol_first"),
+		Stages: map[string]config.ModelSelectionStage{
+			RoleReview: {Backend: new(config.AgentBackendAntigravity), Model: new("gemini-4-neon")},
+		},
+	}
+	projectOverride := config.ModelSelection{
+		Stages: map[string]config.ModelSelectionStage{
+			RoleReview: {Model: new("gemini-4-neon-high")},
+		},
+	}
+	resolved := config.ResolveModelSelection(orgPolicy, projectOverride)
+	if got := *resolved.Stages[RoleReview].Backend; got != config.AgentBackendAntigravity {
+		t.Fatalf("resolved review backend = %q, want %q", got, config.AgentBackendAntigravity)
+	}
+	if got := *resolved.Stages[RoleReview].Model; got != "gemini-4-neon-high" {
+		t.Fatalf("resolved review model = %q, want %q", got, "gemini-4-neon-high")
+	}
+
+	cfg := config.Default()
+	cfg.Agents.Backends = []config.AgentBackend{
+		{ID: "codex-main", Kind: config.AgentBackendCodex},
+		{ID: "agy-review", Kind: config.AgentBackendAntigravity},
+	}
+	cfg.Agents.Routes = []config.AgentRoute{
+		{Name: "default", Role: RoleCode, Backend: "codex-main", Default: true},
+	}
+	cfg.Agents.ModelSelection = resolved
+
+	codexBackend := &nonCatalogTestBackend{}
+	agyBackend := &nonCatalogTestBackend{}
+	rt, err := newAgentRuntime(config.Workflow{Config: cfg}, map[string]AgentBackend{
+		"codex-main": codexBackend,
+		"agy-review": agyBackend,
+	}, nil)
+	if err != nil {
+		t.Fatalf("newAgentRuntime() error = %v", err)
+	}
+	sel, backend, backendCfg, err := rt.selectBackendForRole(connector.Issue{}, selector.Context{}, RoleReview)
+	if err != nil {
+		t.Fatalf("selectBackendForRole(review) error = %v", err)
+	}
+	if sel.BackendID != "agy-review" || backend != agyBackend || backendCfg.Kind != config.AgentBackendAntigravity || sel.Model != "gemini-4-neon-high" {
+		t.Fatalf("review selection = %+v backendCfg=%+v", sel, backendCfg)
+	}
+	// Non-catalog backends (like antigravity) resolve model selection without requiring ListModels.
+	agentSel := resolveAgentSelection(t.Context(), connector.Issue{}, AgentProcessRequest{}, "", RoleReview, cfg, backendCfg, agyBackend)
+	if agentSel.Err != nil || agentSel.Model != "gemini-4-neon-high" {
+		t.Fatalf("resolveAgentSelection(review, antigravity) = %+v", agentSel)
+	}
+}
