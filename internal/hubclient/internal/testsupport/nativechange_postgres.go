@@ -61,7 +61,16 @@ var scenarioPostgresTemplate = pgtest.NewTemplate(func(ctx context.Context, db *
 	if _, err := db.ExecContext(ctx, postgres.RolesSQL()); err != nil {
 		return err
 	}
-	if _, err := db.ExecContext(ctx, `CREATE ROLE hubclient_test LOGIN; GRANT detent_runtime_v2 TO hubclient_test`); err != nil {
+	if _, err := db.ExecContext(ctx, `DO $$
+BEGIN
+	IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'hubclient_test') THEN
+		CREATE ROLE hubclient_test LOGIN;
+	END IF;
+EXCEPTION WHEN duplicate_object THEN
+	NULL;
+END
+$$;
+GRANT detent_runtime_v2 TO hubclient_test`); err != nil {
 		return err
 	}
 	if _, err := db.ExecContext(ctx, `SET ROLE detent_migration_v2`); err != nil {
