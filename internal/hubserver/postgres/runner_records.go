@@ -14,6 +14,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgquery"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/runnerfleet"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
@@ -812,11 +813,11 @@ func (s *session) ReplaceRunnerProjectObservation(ctx context.Context, row runne
 			unavailableRows = append(unavailableRows, []any{row.OrganizationID, row.RunnerID, row.ProjectID, "snapshot", -1, key, reason})
 		}
 	}
-	tables := []runnerReportRows{
-		{"runner_project_diagnostic_attempts", "organization_id,runner_id,project_id,position,record_key,issue_id,local_attempt_id,native_attempt_id,generation,fence,stage,running,native_claim,provider_completed_at,host_operation,operation_pending,lease_renewed_at,membership,operation_started_at,operation_observed_at,latest_error_code,latest_error,deferred_at,retry_at,retry_attempt,recovery_owner,lease_expires_at", "text,text,text,integer,text,text,bigint,text,bigint,bigint,text,boolean,boolean,timestamptz,text,boolean,timestamptz,text[],timestamptz,timestamptz,text,text,timestamptz,timestamptz,integer,text,timestamptz", attemptRows},
-		{"runner_project_diagnostic_admissions", "organization_id,runner_id,project_id,position,issue_id,work_item_revision,observed_at,result,predicate,repository_reservations,host_landing_occupancy,provider_role,provider_backend,provider_model", "text,text,text,integer,text,bigint,timestamptz,text,text,text[],bigint,text,text,text", admissionRows},
-		{"runner_project_diagnostic_counts", "organization_id,runner_id,project_id,count_key,count_value", "text,text,text,text,bigint", countRows},
-		{"runner_project_diagnostic_unavailable", "organization_id,runner_id,project_id,source,position,unavailable_key,reason", "text,text,text,text,integer,text,text", unavailableRows},
+	tables := []runnerfleet.ReportRows{
+		{Name: "runner_project_diagnostic_attempts", Columns: "organization_id,runner_id,project_id,position,record_key,issue_id,local_attempt_id,native_attempt_id,generation,fence,stage,running,native_claim,provider_completed_at,host_operation,operation_pending,lease_renewed_at,membership,operation_started_at,operation_observed_at,latest_error_code,latest_error,deferred_at,retry_at,retry_attempt,recovery_owner,lease_expires_at", Types: "text,text,text,integer,text,text,bigint,text,bigint,bigint,text,boolean,boolean,timestamptz,text,boolean,timestamptz,text[],timestamptz,timestamptz,text,text,timestamptz,timestamptz,integer,text,timestamptz", Rows: attemptRows},
+		{Name: "runner_project_diagnostic_admissions", Columns: "organization_id,runner_id,project_id,position,issue_id,work_item_revision,observed_at,result,predicate,repository_reservations,host_landing_occupancy,provider_role,provider_backend,provider_model", Types: "text,text,text,integer,text,bigint,timestamptz,text,text,text[],bigint,text,text,text", Rows: admissionRows},
+		{Name: "runner_project_diagnostic_counts", Columns: "organization_id,runner_id,project_id,count_key,count_value", Types: "text,text,text,text,bigint", Rows: countRows},
+		{Name: "runner_project_diagnostic_unavailable", Columns: "organization_id,runner_id,project_id,source,position,unavailable_key,reason", Types: "text,text,text,text,integer,text,text", Rows: unavailableRows},
 	}
 	if currentDigest != row.SnapshotDigest {
 		if err := s.writeRunnerProjectDiagnosticDetails(ctx, row); err != nil {
@@ -824,17 +825,17 @@ func (s *session) ReplaceRunnerProjectObservation(ctx context.Context, row runne
 		}
 	}
 	for _, table := range tables {
-		equal, err := s.runnerReportRowsMatch(ctx, row.RunnerID, row.ProjectID, []runnerReportRows{table})
+		equal, err := runnerfleet.ReportRowsMatch(ctx, s.transactionHandle(), row.RunnerID, row.ProjectID, []runnerfleet.ReportRows{table})
 		if err != nil {
 			return err
 		}
 		if equal {
 			continue
 		}
-		if _, err := s.db.Exec(ctx, `DELETE FROM `+table.name+` WHERE organization_id=$1 AND runner_id=$2 AND project_id=$3`, row.OrganizationID, row.RunnerID, row.ProjectID); err != nil {
+		if _, err := s.db.Exec(ctx, `DELETE FROM `+table.Name+` WHERE organization_id=$1 AND runner_id=$2 AND project_id=$3`, row.OrganizationID, row.RunnerID, row.ProjectID); err != nil {
 			return mapError(ctx, err)
 		}
-		if err := s.insertRunnerCurrentRows(ctx, table); err != nil {
+		if err := runnerfleet.InsertCurrentRows(ctx, s.transactionHandle(), table); err != nil {
 			return err
 		}
 	}
@@ -921,22 +922,6 @@ func mergeRunnerObservationComponents(current runnerObservationHead, row runners
 		runtime = pgtype.Timestamptz{}
 	}
 	return diagnostics, runtime, nil
-}
-
-func (s *session) insertRunnerCurrentRows(ctx context.Context, table runnerReportRows) error {
-	const maxRows = 500
-	for offset := 0; offset < len(table.rows); offset += maxRows {
-		chunk := table
-		chunk.rows = table.rows[offset:min(len(table.rows), offset+maxRows)]
-		input, args, err := chunk.input(nil)
-		if err != nil {
-			return err
-		}
-		if _, err := s.db.Exec(ctx, "INSERT INTO "+table.name+" ("+table.columns+") "+input, args...); err != nil {
-			return mapError(ctx, err)
-		}
-	}
-	return nil
 }
 
 func (s *session) writeRunnerProjectDiagnosticDetails(ctx context.Context, row runnerstore.ProjectObservation) error {
@@ -1139,22 +1124,7 @@ func (s *session) LockRunnerProviderAccount(ctx context.Context, key runnerstore
 }
 
 func (s *session) RunnerProviderAccount(ctx context.Context, key runnerstore.ProviderAccountKey, now time.Time) (runnerstore.ProviderAccountCapacity, error) {
-	var result runnerstore.ProviderAccountCapacity
-	err := s.db.QueryRow(ctx, `SELECT
-    COALESCE(bool_or(p.runner_id=$4 AND p.backend=$7 AND p.account_alias=$6),false),
-    COALESCE(min(NULLIF(p.max_concurrent,0)),0)::integer,
-    CASE
-        WHEN count(*)=0 THEN 'unknown'
-        WHEN bool_or(CASE WHEN p.observed_at>$3 OR p.observed_at+interval '2 minutes'<=$3 OR p.reset_at<=$3 THEN 'unknown' ELSE p.availability END='exhausted') THEN 'exhausted'
-        WHEN bool_or(CASE WHEN p.observed_at>$3 OR p.observed_at+interval '2 minutes'<=$3 OR p.reset_at<=$3 THEN 'unknown' ELSE p.availability END='unknown') THEN 'unknown'
-        ELSE 'available'
-    END
-FROM runner_provider_reports p
-JOIN runner_identities r ON r.organization_id=p.organization_id AND r.runner_id=p.runner_id AND r.removed_at IS NULL AND r.expires_at>$3
-JOIN api_tokens t ON t.organization_id=r.organization_id AND t.id=r.token_id AND t.scope='worker' AND t.key_kind='service' AND t.revoked_at IS NULL AND t.created_at<=$3 AND (t.expires_at IS NULL OR t.expires_at>$3)
-WHERE p.organization_id=$1 AND p.provider=$2
-AND (($5<>'' AND p.shared_account_alias=$5) OR ($5='' AND p.runner_id=$4 AND p.account_alias=$6))`, s.organization, key.Provider, now, key.RunnerID, key.SharedAccountAlias, key.AccountAlias, key.Backend).Scan(&result.SelectedReport, &result.MaxConcurrent, &result.State)
-	return result, mapError(ctx, err)
+	return runnerfleet.RunnerProviderAccount(ctx, s.transactionHandle(), key, now)
 }
 
 func (s *session) ReplaceRunnerProviderReports(ctx context.Context, runnerID string, reports []providercapacity.Report) error {
@@ -1164,8 +1134,8 @@ func (s *session) ReplaceRunnerProviderReports(ctx context.Context, runnerID str
 	if _, err := s.RunnerIdentity(ctx, runnerID); err != nil {
 		return err
 	}
-	tables := s.runnerProviderReportRows(runnerID, reports)
-	unchanged, err := s.runnerReportRowsMatch(ctx, runnerID, "", tables)
+	tables := runnerfleet.ProviderReportRows(s.organization, runnerID, reports)
+	unchanged, err := runnerfleet.ReportRowsMatch(ctx, s.transactionHandle(), runnerID, "", tables)
 	if err != nil {
 		return err
 	}
@@ -1215,7 +1185,7 @@ func (s *session) ReplaceRunnerProviderReports(ctx context.Context, runnerID str
 		return mapError(ctx, err)
 	}
 	for _, table := range tables {
-		if err := s.insertRunnerCurrentRows(ctx, table); err != nil {
+		if err := runnerfleet.InsertCurrentRows(ctx, s.transactionHandle(), table); err != nil {
 			return err
 		}
 	}
@@ -1445,11 +1415,11 @@ func (s *session) ReplaceRunnerBackendIsolation(ctx context.Context, runnerID st
 		backends = append(backends, backend)
 	}
 	sort.Strings(backends)
-	reportRows := runnerReportRows{columns: "backend,tiers", types: "text,text[]"}
+	reportRows := runnerfleet.ReportRows{Columns: "backend,tiers", Types: "text,text[]"}
 	for _, backend := range backends {
-		reportRows.rows = append(reportRows.rows, []any{backend, report[backend]})
+		reportRows.Rows = append(reportRows.Rows, []any{backend, report[backend]})
 	}
-	incoming, args, err := reportRows.input([]any{s.organization, runnerID})
+	incoming, args, err := reportRows.Input([]any{s.organization, runnerID})
 	if err != nil {
 		return err
 	}

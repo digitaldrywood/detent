@@ -1,4 +1,4 @@
-package executionrecords_test
+package runnerfleet_test
 
 import (
 	"errors"

@@ -1,4 +1,4 @@
-package postgres
+package runnerfleet
 
 import (
 	"context"
@@ -7,27 +7,28 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgcore"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-func (s *session) FleetRecords(ctx context.Context, limit int) ([]runnerstore.FleetRecord, error) {
-	return s.fleetRecords(ctx, "", "", limit, false)
+func FleetRecords(ctx context.Context, tx pgcore.Transaction, limit int) ([]runnerstore.FleetRecord, error) {
+	return fleetRecords(ctx, tx, "", "", limit, false)
 }
 
-func (s *session) fleetRecords(ctx context.Context, project tracker.ProjectID, after string, limit int, paged bool) ([]runnerstore.FleetRecord, error) {
-	return s.selectedFleetRecords(ctx, project, after, limit, paged, "")
+func fleetRecords(ctx context.Context, tx pgcore.Transaction, project tracker.ProjectID, after string, limit int, paged bool) ([]runnerstore.FleetRecord, error) {
+	return selectedFleetRecords(ctx, tx, project, after, limit, paged, "")
 }
 
-func (s *session) selectedFleetRecords(ctx context.Context, project tracker.ProjectID, after string, limit int, paged bool, runnerID string, offsets ...int) ([]runnerstore.FleetRecord, error) {
+func selectedFleetRecords(ctx context.Context, tx pgcore.Transaction, project tracker.ProjectID, after string, limit int, paged bool, runnerID string, offsets ...int) ([]runnerstore.FleetRecord, error) {
 	if limit < 1 || limit > 10000 {
 		return nil, corestore.ErrInvalidPage
 	}
 	selector := ""
 	ending := " ORDER BY r.runner_id LIMIT $2"
-	args := []any{s.organization, limit + 1, project, after}
+	args := []any{tx.Organization, limit + 1, project, after}
 	if runnerID != "" {
 		selector = " AND r.runner_id=$5"
 		args = append(args, runnerID)
@@ -37,7 +38,7 @@ func (s *session) selectedFleetRecords(ctx context.Context, project tracker.Proj
 		args[1] = limit
 		args = append(args, offsets[0])
 	}
-	rows, err := s.db.Query(ctx, `SELECT r.organization_id,r.runner_id,r.machine_id,r.token_id,r.enrollment_id,r.scope,r.state,r.revision,r.tags,r.machine_use,r.isolation_tier,r.host_services,r.availability_timezone,r.availability_hard_deadline,r.operations,r.display_name,r.capacity_limit,r.reported_capacity,r.os,r.architecture,r.created_at,r.expires_at,r.last_heartbeat_at,
+	rows, err := tx.DB.Query(ctx, `SELECT r.organization_id,r.runner_id,r.machine_id,r.token_id,r.enrollment_id,r.scope,r.state,r.revision,r.tags,r.machine_use,r.isolation_tier,r.host_services,r.availability_timezone,r.availability_hard_deadline,r.operations,r.display_name,r.capacity_limit,r.reported_capacity,r.os,r.architecture,r.created_at,r.expires_at,r.last_heartbeat_at,
 coalesce(r.capacity_config_revision,''),coalesce(r.capacity_config_local_limit,0),coalesce(r.capacity_config_client_limit,0),coalesce(r.capacity_config_runtime_limit,0),coalesce(r.capacity_config_manageable,false),coalesce(r.capacity_config_constraint,''),r.capacity_config_observed_at,r.capacity_request_revision,r.capacity_request_limit,r.capacity_request_backend,
 m.hostname,m.capacity,m.routing_revision,m.version,m.sprite_name,m.sprite_woken_at,m.sprite_wake_failed_at,m.display_name,e.created_by,coalesce(nullif(t.hosted_user_id,''),membership.user_id,''),credential.revoked_at IS NOT NULL,credential.created_at,credential.expires_at,
 ARRAY(SELECT project_id FROM token_grants g WHERE g.organization_id=r.organization_id AND g.token_id=r.token_id ORDER BY project_id),
@@ -57,7 +58,7 @@ WHERE r.organization_id=$1 AND r.removed_at IS NULL AND r.runner_id>$4
 AND ($3='' OR (r.scope='organization' OR EXISTS(SELECT 1 FROM token_grants g WHERE g.organization_id=r.organization_id AND g.token_id=r.token_id AND g.project_id=$3)))
 `+selector+ending, args...)
 	if err != nil {
-		return nil, mapError(ctx, err)
+		return nil, pgcore.MapError(ctx, err)
 	}
 	defer rows.Close()
 	records := []runnerstore.FleetRecord{}
@@ -71,7 +72,7 @@ AND ($3='' OR (r.scope='organization' OR EXISTS(SELECT 1 FROM token_grants g WHE
 		var application runnerauth.CapacityRequest
 		var observed, credentialExpires pgtype.Timestamptz
 		if err := rows.Scan(&identity.OrganizationID, &identity.RunnerID, &identity.MachineID, &identity.TokenID, &identity.EnrollmentID, &identity.Scope, &identity.State, &identity.Revision, &tags, &identity.MachineUse, &identity.IsolationTier, &services, &identity.Availability.Timezone, &identity.Availability.HardDeadline, &operations, &identity.DisplayName, &identity.CapacityLimit, &identity.ReportedCapacity, &identity.OS, &identity.Architecture, &identity.CreatedAt, &identity.ExpiresAt, &identity.LastHeartbeatAt, &capacity.Revision, &capacity.LocalLimit, &capacity.ClientLimit, &capacity.RuntimeLimit, &capacity.Manageable, &capacity.Constraint, &observed, &application.ExpectedConfigRevision, &application.Capacity, &application.Backend, &machine.Hostname, &machine.Capacity, &record.HostRevision, &machine.Version, &machine.SpriteName, &machine.SpriteWokenAt, &machine.SpriteWakeFailedAt, &machine.DisplayName, &record.OwnerPrincipalID, &record.OwnerUserID, &record.CredentialRevoked, &record.CredentialCreatedAt, &credentialExpires, &projects, &windows, &slots, &slotValues, &limits, &limitValues, &ranks, &rankValues); err != nil {
-			return nil, mapError(ctx, err)
+			return nil, pgcore.MapError(ctx, err)
 		}
 		if credentialExpires.Valid {
 			record.CredentialExpiresAt = &credentialExpires.Time
@@ -117,7 +118,7 @@ AND ($3='' OR (r.scope='organization' OR EXISTS(SELECT 1 FROM token_grants g WHE
 		records = append(records, record)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, mapError(ctx, err)
+		return nil, pgcore.MapError(ctx, err)
 	}
 	rows.Close()
 	if len(records) > limit && !paged {
@@ -132,35 +133,35 @@ AND ($3='' OR (r.scope='organization' OR EXISTS(SELECT 1 FROM token_grants g WHE
 	if len(ids) == 0 {
 		return records, nil
 	}
-	if err := s.fleetProviderRecords(ctx, records, indices, ids); err != nil {
+	if err := fleetProviderRecords(ctx, tx, records, indices, ids); err != nil {
 		return nil, err
 	}
-	if err := s.fleetProblemRecords(ctx, records, indices, ids); err != nil {
+	if err := fleetProblemRecords(ctx, tx, records, indices, ids); err != nil {
 		return nil, err
 	}
-	if err := s.fleetCheckRecords(ctx, records, indices, ids); err != nil {
+	if err := fleetCheckRecords(ctx, tx, records, indices, ids); err != nil {
 		return nil, err
 	}
-	if err := s.fleetIsolationRecords(ctx, records, indices, ids); err != nil {
+	if err := fleetIsolationRecords(ctx, tx, records, indices, ids); err != nil {
 		return nil, err
 	}
-	if err := s.fleetUpdateRecords(ctx, records, indices, ids); err != nil {
+	if err := fleetUpdateRecords(ctx, tx, records, indices, ids); err != nil {
 		return nil, err
 	}
 	return records, nil
 }
 
-func (s *session) fleetProblemRecords(ctx context.Context, records []runnerstore.FleetRecord, indices map[string]int, ids []string) error {
-	rows, err := s.db.Query(ctx, `SELECT runner_id,code,project_id,subject,check_name,error_output,fix_command,message,fix_hint,reported_at,first_seen,cached_capabilities FROM runner_problem_reports WHERE organization_id=$1 AND runner_id=ANY($2) ORDER BY runner_id,code,project_id,subject,check_name`, s.organization, ids)
+func fleetProblemRecords(ctx context.Context, tx pgcore.Transaction, records []runnerstore.FleetRecord, indices map[string]int, ids []string) error {
+	rows, err := tx.DB.Query(ctx, `SELECT runner_id,code,project_id,subject,check_name,error_output,fix_command,message,fix_hint,reported_at,first_seen,cached_capabilities FROM runner_problem_reports WHERE organization_id=$1 AND runner_id=ANY($2) ORDER BY runner_id,code,project_id,subject,check_name`, tx.Organization, ids)
 	if err != nil {
-		return mapError(ctx, err)
+		return pgcore.MapError(ctx, err)
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var id string
 		var p runnerauth.Problem
 		if err := rows.Scan(&id, &p.Code, &p.ProjectID, &p.Subject, &p.Check, &p.ErrorOutput, &p.FixCommand, &p.Message, &p.FixHint, &p.ReportedAt, &p.FirstSeen, &p.CachedCapabilities); err != nil {
-			return mapError(ctx, err)
+			return pgcore.MapError(ctx, err)
 		}
 		record := &records[indices[id]]
 		record.Problems = append(record.Problems, p)
@@ -168,13 +169,13 @@ func (s *session) fleetProblemRecords(ctx context.Context, records []runnerstore
 			return corestore.ErrInvalidPage
 		}
 	}
-	return mapError(ctx, rows.Err())
+	return pgcore.MapError(ctx, rows.Err())
 }
 
-func (s *session) fleetCheckRecords(ctx context.Context, records []runnerstore.FleetRecord, indices map[string]int, ids []string) error {
-	rows, err := s.db.Query(ctx, `SELECT runner_id,project_id,checkout,setup,checkout_message,checkout_fix FROM runner_local_checks WHERE organization_id=$1 AND runner_id=ANY($2) ORDER BY runner_id,project_id`, s.organization, ids)
+func fleetCheckRecords(ctx context.Context, tx pgcore.Transaction, records []runnerstore.FleetRecord, indices map[string]int, ids []string) error {
+	rows, err := tx.DB.Query(ctx, `SELECT runner_id,project_id,checkout,setup,checkout_message,checkout_fix FROM runner_local_checks WHERE organization_id=$1 AND runner_id=ANY($2) ORDER BY runner_id,project_id`, tx.Organization, ids)
 	if err != nil {
-		return mapError(ctx, err)
+		return pgcore.MapError(ctx, err)
 	}
 	defer rows.Close()
 	for rows.Next() {
@@ -182,32 +183,32 @@ func (s *session) fleetCheckRecords(ctx context.Context, records []runnerstore.F
 		var project tracker.ProjectID
 		var checks runnerauth.LocalChecks
 		if err := rows.Scan(&id, &project, &checks.Checkout, &checks.Setup, &checks.CheckoutMessage, &checks.CheckoutFix); err != nil {
-			return mapError(ctx, err)
+			return pgcore.MapError(ctx, err)
 		}
 		records[indices[id]].Checks[project] = checks
 	}
-	return mapError(ctx, rows.Err())
+	return pgcore.MapError(ctx, rows.Err())
 }
 
-func (s *session) fleetIsolationRecords(ctx context.Context, records []runnerstore.FleetRecord, indices map[string]int, ids []string) error {
-	rows, err := s.db.Query(ctx, `SELECT runner_id,backend,tiers FROM runner_backend_isolations WHERE organization_id=$1 AND runner_id=ANY($2) ORDER BY runner_id,backend`, s.organization, ids)
+func fleetIsolationRecords(ctx context.Context, tx pgcore.Transaction, records []runnerstore.FleetRecord, indices map[string]int, ids []string) error {
+	rows, err := tx.DB.Query(ctx, `SELECT runner_id,backend,tiers FROM runner_backend_isolations WHERE organization_id=$1 AND runner_id=ANY($2) ORDER BY runner_id,backend`, tx.Organization, ids)
 	if err != nil {
-		return mapError(ctx, err)
+		return pgcore.MapError(ctx, err)
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var id, backend string
 		var tiers []string
 		if err := rows.Scan(&id, &backend, &tiers); err != nil {
-			return mapError(ctx, err)
+			return pgcore.MapError(ctx, err)
 		}
 		records[indices[id]].Isolation[backend] = tiers
 	}
-	return mapError(ctx, rows.Err())
+	return pgcore.MapError(ctx, rows.Err())
 }
 
-func (s *session) runtimeCapacityRunners(ctx context.Context, query runnerstore.RuntimeCapacityQuery, limit int, owners []string) ([]runnerstore.RuntimeCapacityRunner, error) {
-	rows, err := s.db.Query(ctx, `WITH capacity_runners AS MATERIALIZED (
+func runtimeCapacityRunners(ctx context.Context, tx pgcore.Transaction, query runnerstore.RuntimeCapacityQuery, limit int, owners []string) ([]runnerstore.RuntimeCapacityRunner, error) {
+	rows, err := tx.DB.Query(ctx, `WITH capacity_runners AS MATERIALIZED (
 SELECT r.organization_id,r.runner_id,r.machine_id,r.token_id,r.scope,r.state,r.revision,r.tags,r.operations,r.capacity_limit,r.reported_capacity,r.last_heartbeat_at,r.expires_at FROM runner_identities r WHERE r.organization_id=$1 AND r.removed_at IS NULL
 AND (r.scope='organization' OR EXISTS(SELECT 1 FROM token_grants g WHERE g.organization_id=r.organization_id AND g.token_id=r.token_id AND g.project_id=$2))
 AND ($5::text[] IS NULL OR r.runner_id=$4 OR r.runner_id=ANY($5))
@@ -221,9 +222,9 @@ ARRAY(SELECT capacity_limit FROM runner_project_capacity_limits p WHERE p.organi
 EXISTS(SELECT 1 FROM runner_problem_reports p WHERE p.organization_id=r.organization_id AND p.runner_id=r.runner_id)
 FROM capacity_runners r JOIN machines m ON m.organization_id=r.organization_id AND m.id=r.machine_id
 JOIN api_tokens t ON t.organization_id=r.organization_id AND t.id=r.token_id
-ORDER BY CASE WHEN r.runner_id=$4 THEN 0 ELSE 1 END,r.runner_id`, s.organization, query.ProjectID, limit+1, query.RunnerID, owners)
+ORDER BY CASE WHEN r.runner_id=$4 THEN 0 ELSE 1 END,r.runner_id`, tx.Organization, query.ProjectID, limit+1, query.RunnerID, owners)
 	if err != nil {
-		return nil, mapError(ctx, err)
+		return nil, pgcore.MapError(ctx, err)
 	}
 	defer rows.Close()
 	records := []runnerstore.RuntimeCapacityRunner{}
@@ -236,7 +237,7 @@ ORDER BY CASE WHEN r.runner_id=$4 THEN 0 ELSE 1 END,r.runner_id`, s.organization
 		var grants, projects []string
 		var limits []int64
 		if err := rows.Scan(&runner.OrganizationID, &runner.RunnerID, &runner.MachineID, &runner.Scope, &runner.State, &runner.Revision, &runner.Tags, &runner.Operations, &runner.CapacityLimit, &runner.ReportedCapacity, &runner.LastHeartbeatAt, &expires, &runner.Hostname, &runner.HostCapacity, &record.MachineVersion, &revoked, &created, &credentialExpires, &grants, &projects, &limits, &problems); err != nil {
-			return nil, mapError(ctx, err)
+			return nil, pgcore.MapError(ctx, err)
 		}
 		runner.ProjectIDs = make([]tracker.ProjectID, 0, len(grants))
 		for _, project := range grants {
@@ -261,5 +262,5 @@ ORDER BY CASE WHEN r.runner_id=$4 THEN 0 ELSE 1 END,r.runner_id`, s.organization
 		}
 		records = append(records, record)
 	}
-	return records, mapError(ctx, rows.Err())
+	return records, pgcore.MapError(ctx, rows.Err())
 }

@@ -1,4 +1,4 @@
-package postgres
+package runnerfleet
 
 import (
 	"context"
@@ -8,6 +8,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/hostmetrics"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgcore"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/pgtransport"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -16,13 +17,13 @@ import (
 const maxRunnerHostSegmentsPerHour = 128
 const maxRunnerHostHistoryHours = 720
 
-func (s *session) RunnerHostMetrics(ctx context.Context, runnerID string, from, to time.Time) ([]hostmetrics.Summary, error) {
+func RunnerHostMetrics(ctx context.Context, tx pgcore.Transaction, runnerID string, from, to time.Time) ([]hostmetrics.Summary, error) {
 	if runnerID == "" || from.IsZero() || to.IsZero() || !from.Before(to) || to.Sub(from) > maxRunnerHostHistoryHours*time.Hour {
 		return nil, corestore.ErrInvalidPage
 	}
-	rows, err := s.db.Query(ctx, `SELECT hour,segment_id,partial,sample_count,logical_cores,memory_total_bytes,memory_available_min_bytes,memory_available_sum_bytes,memory_sample_count,swap_used_max_bytes,swap_sample_count,psi_some_avg10_sum,psi_some_sample_count,psi_full_avg10_sum,psi_full_sample_count,pressure_warn_count,pressure_critical_count,pressure_sample_count,cpu_busy_sum_percent,cpu_busy_max_percent,cpu_sample_count,load1_max,load_sample_count,disk_free_min_bytes,disk_total_min_bytes,disk_sample_count FROM runner_host_metric_segments WHERE organization_id=$1 AND runner_id=$2 AND hour >= $3 AND hour < $4 ORDER BY hour,segment_id LIMIT $5`, s.organization, runnerID, from.UTC(), to.UTC(), maxRunnerHostSegmentsPerHour*maxRunnerHostHistoryHours+1)
+	rows, err := tx.DB.Query(ctx, `SELECT hour,segment_id,partial,sample_count,logical_cores,memory_total_bytes,memory_available_min_bytes,memory_available_sum_bytes,memory_sample_count,swap_used_max_bytes,swap_sample_count,psi_some_avg10_sum,psi_some_sample_count,psi_full_avg10_sum,psi_full_sample_count,pressure_warn_count,pressure_critical_count,pressure_sample_count,cpu_busy_sum_percent,cpu_busy_max_percent,cpu_sample_count,load1_max,load_sample_count,disk_free_min_bytes,disk_total_min_bytes,disk_sample_count FROM runner_host_metric_segments WHERE organization_id=$1 AND runner_id=$2 AND hour >= $3 AND hour < $4 ORDER BY hour,segment_id LIMIT $5`, tx.Organization, runnerID, from.UTC(), to.UTC(), maxRunnerHostSegmentsPerHour*maxRunnerHostHistoryHours+1)
 	if err != nil {
-		return nil, mapError(ctx, err)
+		return nil, pgcore.MapError(ctx, err)
 	}
 	defer rows.Close()
 	segments := make([]hostmetrics.Summary, 0)
@@ -32,7 +33,7 @@ func (s *session) RunnerHostMetrics(ctx context.Context, runnerID string, from, 
 		var psiSomeCount, psiFullCount, pressureWarn, pressureCritical, pressureCount int64
 		var cpuCount, loadCount, diskFree, diskTotal, diskCount int64
 		if err := rows.Scan(&segment.Hour, &segment.SegmentID, &segment.Partial, &sampleCount, &segment.LogicalCores, &memoryTotal, &memoryMin, &memorySum, &memoryCount, &swapMax, &swapCount, &segment.PSISomeAvg10Sum, &psiSomeCount, &segment.PSIFullAvg10Sum, &psiFullCount, &pressureWarn, &pressureCritical, &pressureCount, &segment.CPUBusySumPercent, &segment.CPUBusyMaxPercent, &cpuCount, &segment.Load1Max, &loadCount, &diskFree, &diskTotal, &diskCount); err != nil {
-			return nil, mapError(ctx, err)
+			return nil, pgcore.MapError(ctx, err)
 		}
 		segment.SampleCount = uint64(sampleCount)
 		segment.MemoryTotalBytes = uint64(memoryTotal)
@@ -53,7 +54,7 @@ func (s *session) RunnerHostMetrics(ctx context.Context, runnerID string, from, 
 		segment.DiskSampleCount = uint64(diskCount)
 		segments = append(segments, segment)
 	}
-	if err := mapError(ctx, rows.Err()); err != nil {
+	if err := pgcore.MapError(ctx, rows.Err()); err != nil {
 		return nil, err
 	}
 	if len(segments) > maxRunnerHostSegmentsPerHour*maxRunnerHostHistoryHours {
@@ -62,7 +63,7 @@ func (s *session) RunnerHostMetrics(ctx context.Context, runnerID string, from, 
 	return segments, nil
 }
 
-func (s *session) AppendRunnerHostMetricSegments(ctx context.Context, runnerID string, segments []hostmetrics.Summary, now time.Time) ([]hostmetrics.Acknowledgment, error) {
+func AppendRunnerHostMetricSegments(ctx context.Context, tx pgcore.Transaction, runnerID string, segments []hostmetrics.Summary, now time.Time) ([]hostmetrics.Acknowledgment, error) {
 	if runnerID == "" || now.IsZero() || len(segments) > 24 {
 		return nil, runnerstore.ErrInvalidRecord
 	}
@@ -93,33 +94,33 @@ func (s *session) AppendRunnerHostMetricSegments(ctx context.Context, runnerID s
 		filtered = append(filtered, segment)
 		if len(hours) == 0 || !hours[len(hours)-1].Equal(segment.Hour) {
 			hours = append(hours, segment.Hour.UTC())
-			locks = append(locks, runnerHostMetricLockKey(s.organization, runnerID, segment.Hour))
+			locks = append(locks, runnerHostMetricLockKey(tx.Organization, runnerID, segment.Hour))
 		}
 	}
 	if len(filtered) == 0 {
 		return acknowledged, nil
 	}
-	if _, err := s.db.Exec(ctx, `WITH ordered AS MATERIALIZED (SELECT key FROM unnest($1::text[]) AS key ORDER BY key) SELECT pg_advisory_xact_lock(hashtextextended(key,0)) FROM ordered ORDER BY key`, locks); err != nil {
-		return nil, mapError(ctx, err)
+	if _, err := tx.DB.Exec(ctx, `WITH ordered AS MATERIALIZED (SELECT key FROM unnest($1::text[]) AS key ORDER BY key) SELECT pg_advisory_xact_lock(hashtextextended(key,0)) FROM ordered ORDER BY key`, locks); err != nil {
+		return nil, pgcore.MapError(ctx, err)
 	}
 	type segmentKey struct{ hour, id time.Time }
 	existing := make(map[segmentKey]bool)
 	counts := make(map[time.Time]int)
-	stored, err := s.db.Query(ctx, `SELECT hour,segment_id FROM runner_host_metric_segments WHERE organization_id=$1 AND runner_id=$2 AND hour=ANY($3::timestamptz[])`, s.organization, runnerID, hours)
+	stored, err := tx.DB.Query(ctx, `SELECT hour,segment_id FROM runner_host_metric_segments WHERE organization_id=$1 AND runner_id=$2 AND hour=ANY($3::timestamptz[])`, tx.Organization, runnerID, hours)
 	if err != nil {
-		return nil, mapError(ctx, err)
+		return nil, pgcore.MapError(ctx, err)
 	}
 	for stored.Next() {
 		var key segmentKey
 		if err := stored.Scan(&key.hour, &key.id); err != nil {
 			stored.Close()
-			return nil, mapError(ctx, err)
+			return nil, pgcore.MapError(ctx, err)
 		}
 		existing[key] = true
 		counts[key.hour]++
 	}
 	if err := stored.Err(); err != nil {
-		return nil, mapError(ctx, err)
+		return nil, pgcore.MapError(ctx, err)
 	}
 	rows := make([][]any, 0, len(filtered))
 	for _, segment := range filtered {
@@ -129,9 +130,9 @@ func (s *session) AppendRunnerHostMetricSegments(ctx context.Context, runnerID s
 		}
 		existing[key] = true
 		counts[key.hour]++
-		rows = append(rows, []any{s.organization, runnerID, segment.Hour, segment.SegmentID, segment.Partial, int64(segment.SampleCount), segment.LogicalCores, int64(segment.MemoryTotalBytes), int64(segment.MemoryAvailableMinBytes), int64(segment.MemoryAvailableSumBytes), int64(segment.MemorySampleCount), int64(segment.SwapUsedMaxBytes), int64(segment.SwapSampleCount), segment.PSISomeAvg10Sum, int64(segment.PSISomeSampleCount), segment.PSIFullAvg10Sum, int64(segment.PSIFullSampleCount), int64(segment.PressureWarnCount), int64(segment.PressureCriticalCount), int64(segment.PressureSampleCount), segment.CPUBusySumPercent, segment.CPUBusyMaxPercent, int64(segment.CPUSampleCount), segment.Load1Max, int64(segment.LoadSampleCount), int64(segment.DiskFreeMinBytes), int64(segment.DiskTotalMinBytes), int64(segment.DiskSampleCount)})
+		rows = append(rows, []any{tx.Organization, runnerID, segment.Hour, segment.SegmentID, segment.Partial, int64(segment.SampleCount), segment.LogicalCores, int64(segment.MemoryTotalBytes), int64(segment.MemoryAvailableMinBytes), int64(segment.MemoryAvailableSumBytes), int64(segment.MemorySampleCount), int64(segment.SwapUsedMaxBytes), int64(segment.SwapSampleCount), segment.PSISomeAvg10Sum, int64(segment.PSISomeSampleCount), segment.PSIFullAvg10Sum, int64(segment.PSIFullSampleCount), int64(segment.PressureWarnCount), int64(segment.PressureCriticalCount), int64(segment.PressureSampleCount), segment.CPUBusySumPercent, segment.CPUBusyMaxPercent, int64(segment.CPUSampleCount), segment.Load1Max, int64(segment.LoadSampleCount), int64(segment.DiskFreeMinBytes), int64(segment.DiskTotalMinBytes), int64(segment.DiskSampleCount)})
 	}
-	if err := s.insertRunnerCurrentRows(ctx, runnerReportRows{"runner_host_metric_segments", "organization_id,runner_id,hour,segment_id,partial,sample_count,logical_cores,memory_total_bytes,memory_available_min_bytes,memory_available_sum_bytes,memory_sample_count,swap_used_max_bytes,swap_sample_count,psi_some_avg10_sum,psi_some_sample_count,psi_full_avg10_sum,psi_full_sample_count,pressure_warn_count,pressure_critical_count,pressure_sample_count,cpu_busy_sum_percent,cpu_busy_max_percent,cpu_sample_count,load1_max,load_sample_count,disk_free_min_bytes,disk_total_min_bytes,disk_sample_count", "text,text,timestamptz,timestamptz,boolean,bigint,integer,bigint,bigint,bigint,bigint,bigint,bigint,double precision,bigint,double precision,bigint,bigint,bigint,bigint,double precision,double precision,bigint,double precision,bigint,bigint,bigint,bigint", rows}); err != nil {
+	if err := InsertCurrentRows(ctx, tx, ReportRows{Name: "runner_host_metric_segments", Columns: "organization_id,runner_id,hour,segment_id,partial,sample_count,logical_cores,memory_total_bytes,memory_available_min_bytes,memory_available_sum_bytes,memory_sample_count,swap_used_max_bytes,swap_sample_count,psi_some_avg10_sum,psi_some_sample_count,psi_full_avg10_sum,psi_full_sample_count,pressure_warn_count,pressure_critical_count,pressure_sample_count,cpu_busy_sum_percent,cpu_busy_max_percent,cpu_sample_count,load1_max,load_sample_count,disk_free_min_bytes,disk_total_min_bytes,disk_sample_count", Types: "text,text,timestamptz,timestamptz,boolean,bigint,integer,bigint,bigint,bigint,bigint,bigint,bigint,double precision,bigint,double precision,bigint,bigint,bigint,bigint,double precision,double precision,bigint,double precision,bigint,bigint,bigint,bigint", Rows: rows}); err != nil {
 		return nil, err
 	}
 	return acknowledged, nil
@@ -176,15 +177,15 @@ func validRunnerHostMetricSegment(segment hostmetrics.Summary) bool {
 	return segment.CPUBusyMaxPercent <= 100 && segment.CPUBusyMaxPercent <= segment.CPUBusySumPercent && segment.CPUBusySumPercent <= segment.CPUBusyMaxPercent*float64(segment.CPUSampleCount)
 }
 
-func (s *session) RunnerAdmissionObservation(ctx context.Context, runnerID string, project tracker.ProjectID) (tracker.NativeAdmissionObservation, error) {
+func RunnerAdmissionObservation(ctx context.Context, tx pgcore.Transaction, runnerID string, project tracker.ProjectID) (tracker.NativeAdmissionObservation, error) {
 	var row tracker.NativeAdmissionObservation
-	err := s.db.QueryRow(ctx, `SELECT runner_revision,received_at,observed_at,policy_id,last_refresh_at,refresh_duration FROM runner_native_admission_observations WHERE organization_id=$1 AND runner_id=$2 AND project_id=$3`, s.organization, runnerID, project).Scan(&row.RunnerRevision, &row.ReceivedAt, &row.Context.ObservedAt, &row.Context.PolicyID, &row.Context.LastRefreshAt, &row.Context.RefreshDuration)
+	err := tx.DB.QueryRow(ctx, `SELECT runner_revision,received_at,observed_at,policy_id,last_refresh_at,refresh_duration FROM runner_native_admission_observations WHERE organization_id=$1 AND runner_id=$2 AND project_id=$3`, tx.Organization, runnerID, project).Scan(&row.RunnerRevision, &row.ReceivedAt, &row.Context.ObservedAt, &row.Context.PolicyID, &row.Context.LastRefreshAt, &row.Context.RefreshDuration)
 	if err != nil {
-		return tracker.NativeAdmissionObservation{}, mapError(ctx, err)
+		return tracker.NativeAdmissionObservation{}, pgcore.MapError(ctx, err)
 	}
-	rows, err := s.db.Query(ctx, `SELECT kind,value FROM runner_native_admission_selectors WHERE organization_id=$1 AND runner_id=$2 AND project_id=$3 ORDER BY kind,position LIMIT $4`, s.organization, runnerID, project, 161)
+	rows, err := tx.DB.Query(ctx, `SELECT kind,value FROM runner_native_admission_selectors WHERE organization_id=$1 AND runner_id=$2 AND project_id=$3 ORDER BY kind,position LIMIT $4`, tx.Organization, runnerID, project, 161)
 	if err != nil {
-		return tracker.NativeAdmissionObservation{}, mapError(ctx, err)
+		return tracker.NativeAdmissionObservation{}, pgcore.MapError(ctx, err)
 	}
 	defer rows.Close()
 	count := 0
@@ -192,7 +193,7 @@ func (s *session) RunnerAdmissionObservation(ctx context.Context, runnerID strin
 		count++
 		var kind, value string
 		if err := rows.Scan(&kind, &value); err != nil {
-			return tracker.NativeAdmissionObservation{}, mapError(ctx, err)
+			return tracker.NativeAdmissionObservation{}, pgcore.MapError(ctx, err)
 		}
 		switch kind {
 		case "workflow":
@@ -209,7 +210,7 @@ func (s *session) RunnerAdmissionObservation(ctx context.Context, runnerID strin
 			return tracker.NativeAdmissionObservation{}, corestore.ErrInvalidPage
 		}
 	}
-	if err := mapError(ctx, rows.Err()); err != nil {
+	if err := pgcore.MapError(ctx, rows.Err()); err != nil {
 		return tracker.NativeAdmissionObservation{}, err
 	}
 	if count > 160 || row.Context.Validate() != nil {
@@ -218,12 +219,12 @@ func (s *session) RunnerAdmissionObservation(ctx context.Context, runnerID strin
 	return row, nil
 }
 
-func (s *session) ReplaceRunnerAdmissionObservation(ctx context.Context, runnerID string, project tracker.ProjectID, row tracker.NativeAdmissionObservation) error {
+func ReplaceRunnerAdmissionObservation(ctx context.Context, tx pgcore.Transaction, runnerID string, project tracker.ProjectID, row tracker.NativeAdmissionObservation) error {
 	if runnerID == "" || project == "" || row.RunnerRevision < 1 || row.ReceivedAt.IsZero() || row.Context.Validate() != nil {
 		return runnerstore.ErrInvalidRecord
 	}
-	if _, err := s.db.Exec(ctx, `INSERT INTO runner_native_admission_observations (organization_id,runner_id,project_id,runner_revision,received_at,observed_at,policy_id,last_refresh_at,refresh_duration) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (organization_id,runner_id,project_id) DO UPDATE SET runner_revision=EXCLUDED.runner_revision,received_at=EXCLUDED.received_at,observed_at=EXCLUDED.observed_at,policy_id=EXCLUDED.policy_id,last_refresh_at=EXCLUDED.last_refresh_at,refresh_duration=EXCLUDED.refresh_duration`, s.organization, runnerID, project, row.RunnerRevision, row.ReceivedAt, row.Context.ObservedAt, row.Context.PolicyID, row.Context.LastRefreshAt, int64(row.Context.RefreshDuration)); err != nil {
-		return mapError(ctx, err)
+	if _, err := tx.DB.Exec(ctx, `INSERT INTO runner_native_admission_observations (organization_id,runner_id,project_id,runner_revision,received_at,observed_at,policy_id,last_refresh_at,refresh_duration) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (organization_id,runner_id,project_id) DO UPDATE SET runner_revision=EXCLUDED.runner_revision,received_at=EXCLUDED.received_at,observed_at=EXCLUDED.observed_at,policy_id=EXCLUDED.policy_id,last_refresh_at=EXCLUDED.last_refresh_at,refresh_duration=EXCLUDED.refresh_duration`, tx.Organization, runnerID, project, row.RunnerRevision, row.ReceivedAt, row.Context.ObservedAt, row.Context.PolicyID, row.Context.LastRefreshAt, int64(row.Context.RefreshDuration)); err != nil {
+		return pgcore.MapError(ctx, err)
 	}
 	rows := make([][]any, 0)
 	selectors := []struct {
@@ -232,24 +233,24 @@ func (s *session) ReplaceRunnerAdmissionObservation(ctx context.Context, runnerI
 	}{{"workflow", row.Context.WorkflowStates}, {"author", row.Context.Authors}, {"assignee", row.Context.Assignees}, {"include", row.Context.LabelInclude}, {"exclude", row.Context.LabelExclude}}
 	for _, selector := range selectors {
 		for position, value := range selector.values {
-			rows = append(rows, []any{s.organization, runnerID, project, selector.kind, position, value})
+			rows = append(rows, []any{tx.Organization, runnerID, project, selector.kind, position, value})
 		}
 	}
-	table := runnerReportRows{"runner_native_admission_selectors", "organization_id,runner_id,project_id,kind,position,value", "text,text,text,text,integer,text", rows}
-	equal, err := s.runnerReportRowsMatch(ctx, runnerID, project, []runnerReportRows{table})
+	table := ReportRows{Name: "runner_native_admission_selectors", Columns: "organization_id,runner_id,project_id,kind,position,value", Types: "text,text,text,text,integer,text", Rows: rows}
+	equal, err := ReportRowsMatch(ctx, tx, runnerID, project, []ReportRows{table})
 	if err != nil || equal {
 		return err
 	}
-	if _, err := s.db.Exec(ctx, `DELETE FROM runner_native_admission_selectors WHERE organization_id=$1 AND runner_id=$2 AND project_id=$3`, s.organization, runnerID, project); err != nil {
-		return mapError(ctx, err)
+	if _, err := tx.DB.Exec(ctx, `DELETE FROM runner_native_admission_selectors WHERE organization_id=$1 AND runner_id=$2 AND project_id=$3`, tx.Organization, runnerID, project); err != nil {
+		return pgcore.MapError(ctx, err)
 	}
-	return s.insertRunnerCurrentRows(ctx, table)
+	return InsertCurrentRows(ctx, tx, table)
 }
 
-func (s *session) PruneRunnerHostMetrics(ctx context.Context, cutoff time.Time, limit int) error {
+func PruneRunnerHostMetrics(ctx context.Context, tx pgcore.Transaction, cutoff time.Time, limit int) error {
 	if cutoff.IsZero() || limit < 1 || limit > runnerstore.MaxRunnerHostPruneBatch {
 		return corestore.ErrInvalidPage
 	}
-	_, err := s.db.Exec(ctx, `DELETE FROM runner_host_metric_segments WHERE ctid IN (SELECT ctid FROM runner_host_metric_segments WHERE organization_id=$1 AND hour <= $2 ORDER BY hour,runner_id,segment_id LIMIT $3)`, s.organization, cutoff.UTC(), limit)
-	return mapError(ctx, err)
+	_, err := tx.DB.Exec(ctx, `DELETE FROM runner_host_metric_segments WHERE ctid IN (SELECT ctid FROM runner_host_metric_segments WHERE organization_id=$1 AND hour <= $2 ORDER BY hour,runner_id,segment_id LIMIT $3)`, tx.Organization, cutoff.UTC(), limit)
+	return pgcore.MapError(ctx, err)
 }

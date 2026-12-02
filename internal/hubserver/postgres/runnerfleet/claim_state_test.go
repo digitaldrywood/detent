@@ -1,6 +1,7 @@
-package executionrecords_test
+package runnerfleet_test
 
 import (
+	"database/sql"
 	"fmt"
 	"testing"
 	"time"
@@ -229,5 +230,13 @@ func TestRunnerClaimStateScopesSlotsAndPagesReleasedAttempts(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+func expireLeaseFixture(t *testing.T, admin *sql.DB, org tracker.OrganizationID, id string) {
+	t.Helper()
+	_, err := admin.ExecContext(t.Context(), `UPDATE leases SET acquired_at=clock_timestamp()-interval '3 hours',renewed_at=clock_timestamp()-interval '2 hours',expires_at=clock_timestamp()-interval '1 hour' WHERE organization_id=$1 AND lease_id=$2`, org, id)
+	if err != nil {
+		t.Fatal(err)
 	}
 }

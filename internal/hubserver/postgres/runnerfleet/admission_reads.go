@@ -1,47 +1,48 @@
-package postgres
+package runnerfleet
 
 import (
 	"context"
 
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgcore"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-func (s *session) RunnerAdmissionObservations(ctx context.Context, project tracker.ProjectID, runners []string) (map[string]tracker.NativeAdmissionObservation, error) {
+func RunnerAdmissionObservations(ctx context.Context, tx pgcore.Transaction, project tracker.ProjectID, runners []string) (map[string]tracker.NativeAdmissionObservation, error) {
 	if project == "" || len(runners) > 100 {
 		return nil, corestore.ErrInvalidPage
 	}
 	result := make(map[string]tracker.NativeAdmissionObservation, len(runners))
-	rows, err := s.db.Query(ctx, `SELECT runner_id,runner_revision,received_at,observed_at,policy_id,last_refresh_at,refresh_duration
-FROM runner_native_admission_observations WHERE organization_id=$1 AND project_id=$2 AND runner_id=ANY($3::text[])`, s.organization, project, runners)
+	rows, err := tx.DB.Query(ctx, `SELECT runner_id,runner_revision,received_at,observed_at,policy_id,last_refresh_at,refresh_duration
+FROM runner_native_admission_observations WHERE organization_id=$1 AND project_id=$2 AND runner_id=ANY($3::text[])`, tx.Organization, project, runners)
 	if err != nil {
-		return nil, mapError(ctx, err)
+		return nil, pgcore.MapError(ctx, err)
 	}
 	for rows.Next() {
 		var id string
 		var observation tracker.NativeAdmissionObservation
 		if err := rows.Scan(&id, &observation.RunnerRevision, &observation.ReceivedAt, &observation.Context.ObservedAt, &observation.Context.PolicyID, &observation.Context.LastRefreshAt, &observation.Context.RefreshDuration); err != nil {
 			rows.Close()
-			return nil, mapError(ctx, err)
+			return nil, pgcore.MapError(ctx, err)
 		}
 		result[id] = observation
 	}
 	err = rows.Err()
 	rows.Close()
 	if err != nil {
-		return nil, mapError(ctx, err)
+		return nil, pgcore.MapError(ctx, err)
 	}
-	rows, err = s.db.Query(ctx, `SELECT runner_id,kind,value FROM runner_native_admission_selectors
-WHERE organization_id=$1 AND project_id=$2 AND runner_id=ANY($3::text[]) ORDER BY runner_id,kind,position LIMIT $4`, s.organization, project, runners, 160*len(runners)+1)
+	rows, err = tx.DB.Query(ctx, `SELECT runner_id,kind,value FROM runner_native_admission_selectors
+WHERE organization_id=$1 AND project_id=$2 AND runner_id=ANY($3::text[]) ORDER BY runner_id,kind,position LIMIT $4`, tx.Organization, project, runners, 160*len(runners)+1)
 	if err != nil {
-		return nil, mapError(ctx, err)
+		return nil, pgcore.MapError(ctx, err)
 	}
 	defer rows.Close()
 	counts := make(map[string]int, len(runners))
 	for rows.Next() {
 		var id, kind, value string
 		if err := rows.Scan(&id, &kind, &value); err != nil {
-			return nil, mapError(ctx, err)
+			return nil, pgcore.MapError(ctx, err)
 		}
 		observation, found := result[id]
 		counts[id]++
@@ -65,7 +66,7 @@ WHERE organization_id=$1 AND project_id=$2 AND runner_id=ANY($3::text[]) ORDER B
 		result[id] = observation
 	}
 	if err := rows.Err(); err != nil {
-		return nil, mapError(ctx, err)
+		return nil, pgcore.MapError(ctx, err)
 	}
 	for _, observation := range result {
 		if observation.Context.Validate() != nil {

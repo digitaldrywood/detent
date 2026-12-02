@@ -1,19 +1,40 @@
-package postgres
+package runnerfleet
 
 import (
 	"context"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgcore"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 )
 
-func (s *session) fleetProviderRecords(ctx context.Context, records []runnerstore.FleetRecord, runnerIndices map[string]int, ids []string) error {
-	rows, err := s.db.Query(ctx, `SELECT runner_id,backend,provider,account_alias,shared_account_alias,billing,max_concurrent,availability,observed_at,reset_at FROM runner_provider_reports WHERE organization_id=$1 AND runner_id=ANY($2) ORDER BY runner_id, backend`, s.organization, ids)
+func RunnerProviderAccount(ctx context.Context, tx pgcore.Transaction, key runnerstore.ProviderAccountKey, now time.Time) (runnerstore.ProviderAccountCapacity, error) {
+	var result runnerstore.ProviderAccountCapacity
+	err := tx.DB.QueryRow(ctx, `SELECT
+    COALESCE(bool_or(p.runner_id=$4 AND p.backend=$7 AND p.account_alias=$6),false),
+    COALESCE(min(NULLIF(p.max_concurrent,0)),0)::integer,
+    CASE
+        WHEN count(*)=0 THEN 'unknown'
+        WHEN bool_or(CASE WHEN p.observed_at>$3 OR p.observed_at+interval '2 minutes'<=$3 OR p.reset_at<=$3 THEN 'unknown' ELSE p.availability END='exhausted') THEN 'exhausted'
+        WHEN bool_or(CASE WHEN p.observed_at>$3 OR p.observed_at+interval '2 minutes'<=$3 OR p.reset_at<=$3 THEN 'unknown' ELSE p.availability END='unknown') THEN 'unknown'
+        ELSE 'available'
+    END
+FROM runner_provider_reports p
+JOIN runner_identities r ON r.organization_id=p.organization_id AND r.runner_id=p.runner_id AND r.removed_at IS NULL AND r.expires_at>$3
+JOIN api_tokens t ON t.organization_id=r.organization_id AND t.id=r.token_id AND t.scope='worker' AND t.key_kind='service' AND t.revoked_at IS NULL AND t.created_at<=$3 AND (t.expires_at IS NULL OR t.expires_at>$3)
+WHERE p.organization_id=$1 AND p.provider=$2
+AND (($5<>'' AND p.shared_account_alias=$5) OR ($5='' AND p.runner_id=$4 AND p.account_alias=$6))`, tx.Organization, key.Provider, now, key.RunnerID, key.SharedAccountAlias, key.AccountAlias, key.Backend).Scan(&result.SelectedReport, &result.MaxConcurrent, &result.State)
+	return result, pgcore.MapError(ctx, err)
+}
+
+func fleetProviderRecords(ctx context.Context, tx pgcore.Transaction, records []runnerstore.FleetRecord, runnerIndices map[string]int, ids []string) error {
+	rows, err := tx.DB.Query(ctx, `SELECT runner_id,backend,provider,account_alias,shared_account_alias,billing,max_concurrent,availability,observed_at,reset_at FROM runner_provider_reports WHERE organization_id=$1 AND runner_id=ANY($2) ORDER BY runner_id, backend`, tx.Organization, ids)
 	if err != nil {
-		return mapError(ctx, err)
+		return pgcore.MapError(ctx, err)
 	}
 	defer rows.Close()
 	reports := make(map[string][]providercapacity.Report)
@@ -23,7 +44,7 @@ func (s *session) fleetProviderRecords(ctx context.Context, records []runnerstor
 		var report providercapacity.Report
 		var resetAt pgtype.Timestamptz
 		if err := rows.Scan(&runnerID, &report.Backend, &report.Provider, &report.AccountAlias, &report.SharedAccountAlias, &report.Billing, &report.MaxConcurrent, &report.Availability, &report.ObservedAt, &resetAt); err != nil {
-			return mapError(ctx, err)
+			return pgcore.MapError(ctx, err)
 		}
 		if resetAt.Valid {
 			report.ResetAt = resetAt.Time
@@ -34,12 +55,12 @@ func (s *session) fleetProviderRecords(ctx context.Context, records []runnerstor
 		indices[[2]string{runnerID, report.Backend}] = len(reports[runnerID])
 		reports[runnerID] = append(reports[runnerID], report)
 	}
-	if err := mapError(ctx, rows.Err()); err != nil {
+	if err := pgcore.MapError(ctx, rows.Err()); err != nil {
 		return err
 	}
-	rows, err = s.db.Query(ctx, `SELECT runner_id,backend,model_id,has_detail,label,model_provider,is_default,default_reasoning_effort,legacy FROM runner_provider_report_models WHERE organization_id=$1 AND runner_id=ANY($2) ORDER BY runner_id, backend,position`, s.organization, ids)
+	rows, err = tx.DB.Query(ctx, `SELECT runner_id,backend,model_id,has_detail,label,model_provider,is_default,default_reasoning_effort,legacy FROM runner_provider_report_models WHERE organization_id=$1 AND runner_id=ANY($2) ORDER BY runner_id, backend,position`, tx.Organization, ids)
 	if err != nil {
-		return mapError(ctx, err)
+		return pgcore.MapError(ctx, err)
 	}
 	defer rows.Close()
 	for rows.Next() {
@@ -47,7 +68,7 @@ func (s *session) fleetProviderRecords(ctx context.Context, records []runnerstor
 		var backend, id, label, provider, defaultEffort string
 		var hasDetail, isDefault, legacy bool
 		if err := rows.Scan(&runnerID, &backend, &id, &hasDetail, &label, &provider, &isDefault, &defaultEffort, &legacy); err != nil {
-			return mapError(ctx, err)
+			return pgcore.MapError(ctx, err)
 		}
 		index, ok := indices[[2]string{runnerID, backend}]
 		if !ok {
@@ -59,12 +80,12 @@ func (s *session) fleetProviderRecords(ctx context.Context, records []runnerstor
 			report.ModelDetails = append(report.ModelDetails, providercapacity.ModelDetail{ID: id, Label: label, Provider: provider, Default: isDefault, DefaultReasoningEffort: defaultEffort, Legacy: legacy})
 		}
 	}
-	if err := mapError(ctx, rows.Err()); err != nil {
+	if err := pgcore.MapError(ctx, rows.Err()); err != nil {
 		return err
 	}
-	rows, err = s.db.Query(ctx, `SELECT runner_id,backend,model_id,position,effort FROM runner_provider_model_efforts WHERE organization_id=$1 AND runner_id=ANY($2) ORDER BY runner_id, backend,model_id,position`, s.organization, ids)
+	rows, err = tx.DB.Query(ctx, `SELECT runner_id,backend,model_id,position,effort FROM runner_provider_model_efforts WHERE organization_id=$1 AND runner_id=ANY($2) ORDER BY runner_id, backend,model_id,position`, tx.Organization, ids)
 	if err != nil {
-		return mapError(ctx, err)
+		return pgcore.MapError(ctx, err)
 	}
 	defer rows.Close()
 	for rows.Next() {
@@ -72,7 +93,7 @@ func (s *session) fleetProviderRecords(ctx context.Context, records []runnerstor
 		var backend, model, effort string
 		var position int
 		if err := rows.Scan(&runnerID, &backend, &model, &position, &effort); err != nil {
-			return mapError(ctx, err)
+			return pgcore.MapError(ctx, err)
 		}
 		index, ok := indices[[2]string{runnerID, backend}]
 		if !ok {
@@ -85,12 +106,12 @@ func (s *session) fleetProviderRecords(ctx context.Context, records []runnerstor
 			}
 		}
 	}
-	if err := mapError(ctx, rows.Err()); err != nil {
+	if err := pgcore.MapError(ctx, rows.Err()); err != nil {
 		return err
 	}
-	rows, err = s.db.Query(ctx, `SELECT runner_id,backend,kind,percent_used,reset_at,observed_at FROM runner_provider_usage_windows WHERE organization_id=$1 AND runner_id=ANY($2) ORDER BY runner_id, backend,position`, s.organization, ids)
+	rows, err = tx.DB.Query(ctx, `SELECT runner_id,backend,kind,percent_used,reset_at,observed_at FROM runner_provider_usage_windows WHERE organization_id=$1 AND runner_id=ANY($2) ORDER BY runner_id, backend,position`, tx.Organization, ids)
 	if err != nil {
-		return mapError(ctx, err)
+		return pgcore.MapError(ctx, err)
 	}
 	defer rows.Close()
 	for rows.Next() {
@@ -99,7 +120,7 @@ func (s *session) fleetProviderRecords(ctx context.Context, records []runnerstor
 		var percent pgtype.Float8
 		var resetAt, observedAt pgtype.Timestamptz
 		if err := rows.Scan(&runnerID, &backend, &kind, &percent, &resetAt, &observedAt); err != nil {
-			return mapError(ctx, err)
+			return pgcore.MapError(ctx, err)
 		}
 		index, ok := indices[[2]string{runnerID, backend}]
 		if !ok {
@@ -118,7 +139,7 @@ func (s *session) fleetProviderRecords(ctx context.Context, records []runnerstor
 		}
 		reports[runnerID][index].UsageWindows = append(reports[runnerID][index].UsageWindows, window)
 	}
-	if err := mapError(ctx, rows.Err()); err != nil {
+	if err := pgcore.MapError(ctx, rows.Err()); err != nil {
 		return err
 	}
 	for id, report := range reports {
