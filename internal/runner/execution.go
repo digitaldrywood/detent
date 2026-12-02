@@ -392,9 +392,6 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 	if req.activeWorkspacePath == nil {
 		req.activeWorkspacePath = &atomic.Pointer[string]{}
 	}
-	if req.inSessionReview == nil {
-		req.inSessionReview = &atomic.Pointer[inSessionReviewRecord]{}
-	}
 	if tools, handler := r.inSessionReviewTools(&req); len(tools) != 0 {
 		previous := req.AgentToolHandler
 		req.AgentTools = append(append([]AgentTool(nil), req.AgentTools...), tools...)
@@ -1685,8 +1682,6 @@ func (r *Runner) reviewNativeChange(ctx context.Context, req RunRequest) (approv
 		if err == nil {
 			result, err = request.complete(ctx, result, previous.SessionFinalization)
 		}
-	} else if reused, ok := req.reusableInSessionReview(input.Version, binding.Source.TreeSHA); ok {
-		result, err = request.complete(ctx, reused, nil)
 	} else {
 		result, err = r.Validate(ctx, request)
 	}

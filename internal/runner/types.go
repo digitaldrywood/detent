@@ -623,7 +623,6 @@ type sourceArtifactSpool struct {
 type RunRequest struct {
 	checklistRevision   string
 	activeWorkspacePath *atomic.Pointer[string]
-	inSessionReview     *atomic.Pointer[inSessionReviewRecord]
 	AttemptWorkspace    workspace.AttemptWorkspace               `json:",omitzero"`
 	PrepareRun          func(context.Context, *RunRequest) error `json:"-"`
 	workspaceBackend    workspace.Backend
