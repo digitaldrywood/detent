@@ -4049,6 +4049,7 @@ type ProjectModelPagePart struct {
 	ExcludeLabels   []string
 	FieldNames      []string
 	FieldValues     []string
+	Backend         *string
 }
 
 type ProjectOnboarding struct {
