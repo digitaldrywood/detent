@@ -12,6 +12,8 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
+	"github.com/digitaldrywood/detent/internal/gate"
+	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 type captureReviewBackend struct {
@@ -100,10 +102,12 @@ func TestInSessionRequestReviewSnapshotsWorkingTreeWithoutGitDir(t *testing.T) {
 
 	activePath := &atomic.Pointer[string]{}
 	activePath.Store(&repo)
+	inSession := &atomic.Pointer[inSessionReviewRecord]{}
 	req := RunRequest{
 		Mode:                RunModeImplement,
 		Issue:               connector.Issue{Identifier: "example#1", Title: "Update greeting", Description: "Change hello.txt to v2"},
 		activeWorkspacePath: activePath,
+		inSessionReview:     inSession,
 	}
 	tools, handler := r.inSessionReviewTools(&req)
 	if len(tools) != 1 || tools[0].Name != requestReviewToolName {
@@ -147,6 +151,28 @@ func TestInSessionRequestReviewSnapshotsWorkingTreeWithoutGitDir(t *testing.T) {
 	}
 	if decoded.BackendID != "agy-review" || decoded.BackendKind != config.AgentBackendAntigravity || decoded.Model != "gemini-4-neon" || decoded.Review != "Approved: clean change." {
 		t.Fatalf("unexpected decoded response: %+v", decoded)
+	}
+
+	// Verify exact TreeSHA matches after committing the same working tree, and invalidates on mismatch.
+	runGit("add", "-A")
+	runGit("commit", "-m", "apply changes")
+	treeCmd := exec.CommandContext(t.Context(), "git", "rev-parse", "HEAD^{tree}")
+	treeCmd.Dir = repo
+	treeOut, err := treeCmd.Output()
+	if err != nil {
+		t.Fatalf("git rev-parse HEAD^{tree}: %v", err)
+	}
+	committedTree := strings.TrimSpace(string(treeOut))
+	version := &tracker.ChangeVersion{ID: "ver-1", ChangeVersionInput: tracker.ChangeVersionInput{BaseSHA: "base", HeadSHA: "head"}}
+	reused, ok := req.reusableInSessionReview(version, committedTree)
+	if !ok || reused.Verdict != gate.ValidatorVerdictPass || !strings.Contains(reused.Summary, "Approved: clean change.") {
+		t.Fatalf("expected reusable in-session review for matching tree %q, got ok=%t result=%+v", committedTree, ok, reused)
+	}
+	if _, ok := req.reusableInSessionReview(version, "different-tree-sha"); ok {
+		t.Fatalf("expected mismatched tree SHA to invalidate in-session review reuse")
+	}
+	if inSessionReviewIsApproved("P1: missing nil check in handler.go") {
+		t.Fatalf("expected P1 finding to not count as approved")
 	}
 }
 

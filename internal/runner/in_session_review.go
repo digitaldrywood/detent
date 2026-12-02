@@ -12,8 +12,10 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/config"
+	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
 	"github.com/digitaldrywood/detent/internal/runtimeoutput"
+	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
 )
 
@@ -22,6 +24,16 @@ const (
 	requestReviewMaxDiffBytes = 64 << 10
 	requestReviewDefaultTime  = 10 * time.Minute
 )
+
+type inSessionReviewRecord struct {
+	TreeSHA     string
+	BackendID   string
+	BackendKind string
+	Model       string
+	Review      string
+	Approved    bool
+	ReviewedAt  time.Time
+}
 
 type requestReviewArgs struct {
 	Focus   string `json:"focus,omitempty"`
@@ -143,16 +155,87 @@ func (r *Runner) handleRequestReview(ctx context.Context, req *RunRequest, call 
 	if err != nil {
 		return AgentToolResult{Content: fmt.Sprintf("review turn failed (%s/%s): %v", backendCfg.Kind, model, err), Success: false}, nil
 	}
+	trimmedReview := strings.TrimSpace(reviewText)
+	if req.inSessionReview != nil {
+		treeSHA, treeErr := computeWorkingTreeSHA(ctx, workspacePath)
+		if treeErr == nil && treeSHA != "" {
+			record := &inSessionReviewRecord{
+				TreeSHA:     treeSHA,
+				BackendID:   selection.BackendID,
+				BackendKind: backendCfg.Kind,
+				Model:       model,
+				Review:      trimmedReview,
+				Approved:    inSessionReviewIsApproved(trimmedReview),
+				ReviewedAt:  r.now(),
+			}
+			req.inSessionReview.Store(record)
+		}
+	}
 	encoded, err := json.Marshal(requestReviewResponse{
 		BackendID:   selection.BackendID,
 		BackendKind: backendCfg.Kind,
 		Model:       model,
-		Review:      strings.TrimSpace(reviewText),
+		Review:      trimmedReview,
 	})
 	if err != nil {
 		return AgentToolResult{Content: fmt.Sprintf("encode review response: %v", err), Success: false}, nil
 	}
 	return AgentToolResult{Content: string(encoded), Success: true}, nil
+}
+
+func (req RunRequest) reusableInSessionReview(version *tracker.ChangeVersion, targetTreeSHA string) (gate.ValidatorResult, bool) {
+	if req.inSessionReview == nil || version == nil || strings.TrimSpace(targetTreeSHA) == "" {
+		return gate.ValidatorResult{}, false
+	}
+	record := req.inSessionReview.Load()
+	if record == nil || !record.Approved || record.TreeSHA != strings.TrimSpace(targetTreeSHA) {
+		return gate.ValidatorResult{}, false
+	}
+	return gate.ValidatorResult{
+		Submitted: true,
+		Verdict:   gate.ValidatorVerdictPass,
+		Score:     1.0,
+		Summary:   fmt.Sprintf("Approved in-session cross-model review (%s/%s):\n\n%s", record.BackendKind, record.Model, record.Review),
+		VersionID: version.ID,
+		BaseSHA:   version.BaseSHA,
+		HeadSHA:   version.HeadSHA,
+	}, true
+}
+
+func inSessionReviewIsApproved(review string) bool {
+	lower := strings.ToLower(strings.TrimSpace(review))
+	if lower == "" {
+		return false
+	}
+	if strings.Contains(lower, "p1:") || strings.Contains(lower, "[p1]") || strings.Contains(lower, "**p1") ||
+		strings.Contains(lower, "p2:") || strings.Contains(lower, "[p2]") || strings.Contains(lower, "**p2") ||
+		strings.Contains(lower, "changes requested") || strings.Contains(lower, "not approved") {
+		return false
+	}
+	return strings.Contains(lower, "approved")
+}
+
+func computeWorkingTreeSHA(ctx context.Context, workspacePath string) (treeSHA string, retErr error) {
+	tmpDir, err := os.MkdirTemp(os.TempDir(), "detent-review-index-*")
+	if err != nil {
+		return "", err
+	}
+	defer func() {
+		retErr = joinClose(retErr, os.RemoveAll(tmpDir))
+	}()
+	indexFile := filepath.Join(tmpDir, "index")
+	env := []string{"GIT_INDEX_FILE=" + indexFile}
+	if _, err := gitexec.WithEnv(ctx, workspacePath, env, "read-tree", "HEAD"); err != nil {
+		return "", err
+	}
+	if _, err := gitexec.WithEnv(ctx, workspacePath, env, "add", "-A"); err != nil {
+		return "", err
+	}
+	out, err := gitexec.WithEnv(ctx, workspacePath, env, "write-tree")
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(out), nil
 }
 
 func captureWorkspaceReviewDiff(ctx context.Context, workspacePath string) (diffText, statusText string, truncated bool, err error) {
