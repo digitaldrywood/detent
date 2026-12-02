@@ -1,4 +1,4 @@
-package postgres
+package artifactrecords
 
 import (
 	"context"
@@ -9,28 +9,29 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgcore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgquery"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-func (s *session) ArtifactReference(ctx context.Context, project tracker.ProjectID, item tracker.NativeWorkItemID, artifactID string, revision int64) (artifact.Reference, error) {
+func Reference(ctx context.Context, tx pgcore.Transaction, project tracker.ProjectID, item tracker.NativeWorkItemID, artifactID string, revision int64) (artifact.Reference, error) {
 	if project == "" || item == "" || artifactID == "" || revision < 1 {
 		return artifact.Reference{}, corestore.ErrNotFound
 	}
-	row, err := s.queries.ArtifactReferenceGet(ctx, pgquery.ArtifactReferenceGetParams{OrganizationID: s.organization, ProjectID: project, WorkItemID: string(item), ArtifactID: artifactID, Revision: revision})
+	row, err := tx.Queries.ArtifactReferenceGet(ctx, pgquery.ArtifactReferenceGetParams{OrganizationID: tx.Organization, ProjectID: project, WorkItemID: string(item), ArtifactID: artifactID, Revision: revision})
 	if err != nil {
-		return artifact.Reference{}, mapError(ctx, err)
+		return artifact.Reference{}, pgcore.MapError(ctx, err)
 	}
 	return artifactReferenceRecord(row), nil
 }
 
-func (s *session) ArtifactReferences(ctx context.Context, project tracker.ProjectID, item tracker.NativeWorkItemID, limit int) ([]artifact.Reference, error) {
+func References(ctx context.Context, tx pgcore.Transaction, project tracker.ProjectID, item tracker.NativeWorkItemID, limit int) ([]artifact.Reference, error) {
 	if project == "" || item == "" || limit < 1 || limit > 64 {
 		return nil, corestore.ErrInvalidPage
 	}
-	rows, err := s.queries.ArtifactReferenceListLatest(ctx, pgquery.ArtifactReferenceListLatestParams{OrganizationID: s.organization, ProjectID: project, WorkItemID: string(item), PageLimit: int32(limit)})
+	rows, err := tx.Queries.ArtifactReferenceListLatest(ctx, pgquery.ArtifactReferenceListLatestParams{OrganizationID: tx.Organization, ProjectID: project, WorkItemID: string(item), PageLimit: int32(limit)})
 	if err != nil {
-		return nil, mapError(ctx, err)
+		return nil, pgcore.MapError(ctx, err)
 	}
 	result := make([]artifact.Reference, 0, len(rows))
 	for _, row := range rows {
@@ -39,8 +40,8 @@ func (s *session) ArtifactReferences(ctx context.Context, project tracker.Projec
 	return result, nil
 }
 
-func (s *session) AppendArtifactReference(ctx context.Context, reference artifact.Reference) (artifact.Reference, error) {
-	if err := s.checkOrganization(tracker.OrganizationID(reference.OrganizationID)); err != nil {
+func AppendReference(ctx context.Context, tx pgcore.Transaction, reference artifact.Reference) (artifact.Reference, error) {
+	if err := tx.CheckOrganization(tracker.OrganizationID(reference.OrganizationID)); err != nil {
 		return artifact.Reference{}, err
 	}
 	reference.ExpiresAt = recordTime(reference.ExpiresAt)
@@ -48,7 +49,7 @@ func (s *session) AppendArtifactReference(ctx context.Context, reference artifac
 	if !validArtifactReference(reference) {
 		return artifact.Reference{}, corestore.ErrInvalidCursor
 	}
-	row, err := s.queries.ArtifactReferenceInsert(ctx, pgquery.ArtifactReferenceInsertParams{
+	row, err := tx.Queries.ArtifactReferenceInsert(ctx, pgquery.ArtifactReferenceInsertParams{
 		OrganizationID: tracker.OrganizationID(reference.OrganizationID), ProjectID: tracker.ProjectID(reference.ProjectID), WorkItemID: reference.WorkItemID,
 		ServiceID: reference.ServiceID, ArtifactID: reference.ArtifactID, Revision: reference.Revision, ManifestID: reference.ManifestID,
 		SchemaVersion: int16(reference.SchemaVersion), RunID: reference.RunID, AttemptID: reference.AttemptID, VersionID: reference.VersionID,
@@ -56,7 +57,7 @@ func (s *session) AppendArtifactReference(ctx context.Context, reference artifac
 		Bytes: reference.Bytes, Objects: int32(reference.Objects), ExpiresAt: recordTime(reference.ExpiresAt), ObservedAt: recordTime(reference.ObservedAt),
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
-		stored, readErr := s.queries.ArtifactReferenceGet(ctx, pgquery.ArtifactReferenceGetParams{OrganizationID: s.organization, ProjectID: tracker.ProjectID(reference.ProjectID), WorkItemID: reference.WorkItemID, ArtifactID: reference.ArtifactID, Revision: reference.Revision})
+		stored, readErr := tx.Queries.ArtifactReferenceGet(ctx, pgquery.ArtifactReferenceGetParams{OrganizationID: tx.Organization, ProjectID: tracker.ProjectID(reference.ProjectID), WorkItemID: reference.WorkItemID, ArtifactID: reference.ArtifactID, Revision: reference.Revision})
 		if readErr == nil {
 			current := artifactReferenceRecord(stored)
 			if !sameArtifactReference(current, reference) {
@@ -64,10 +65,10 @@ func (s *session) AppendArtifactReference(ctx context.Context, reference artifac
 			}
 			return current, nil
 		}
-		return artifact.Reference{}, mapError(ctx, readErr)
+		return artifact.Reference{}, pgcore.MapError(ctx, readErr)
 	}
 	if err != nil {
-		return artifact.Reference{}, mapError(ctx, err)
+		return artifact.Reference{}, pgcore.MapError(ctx, err)
 	}
 	return artifactReferenceRecord(row), nil
 }
@@ -94,7 +95,7 @@ func artifactReferenceRecord(row pgquery.ArtifactReference) artifact.Reference {
 	}
 }
 
-func (s *session) ArtifactVersionAttemptMatches(ctx context.Context, project tracker.ProjectID, version, attempt string) (bool, error) {
-	matches, err := s.queries.ArtifactVersionAttemptMatches(ctx, pgquery.ArtifactVersionAttemptMatchesParams{OrganizationID: s.organization, ProjectID: project, VersionID: version, AttemptID: attempt})
-	return matches, mapError(ctx, err)
+func VersionAttemptMatches(ctx context.Context, tx pgcore.Transaction, project tracker.ProjectID, version, attempt string) (bool, error) {
+	matches, err := tx.Queries.ArtifactVersionAttemptMatches(ctx, pgquery.ArtifactVersionAttemptMatchesParams{OrganizationID: tx.Organization, ProjectID: project, VersionID: version, AttemptID: attempt})
+	return matches, pgcore.MapError(ctx, err)
 }

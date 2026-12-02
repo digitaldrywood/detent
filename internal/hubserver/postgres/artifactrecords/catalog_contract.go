@@ -1,4 +1,4 @@
-package postgres
+package artifactrecords
 
 import (
 	"context"
@@ -6,9 +6,33 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgcore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgquery"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
+
+type CatalogSession struct {
+	tx       pgcore.Transaction
+	readOnly bool
+}
+
+func NewCatalogSession(tx pgcore.Transaction, readOnly bool) *CatalogSession {
+	return &CatalogSession{tx: tx, readOnly: readOnly}
+}
+
+func checkPage(limit int) error {
+	if limit < 1 || limit > corestore.MaxPageSize {
+		return corestore.ErrInvalidPage
+	}
+	return nil
+}
+
+func recordTime(value time.Time) time.Time {
+	if value.IsZero() {
+		return time.Now().UTC().Truncate(time.Microsecond)
+	}
+	return value.UTC().Truncate(time.Microsecond)
+}
 
 type CatalogManifestIntent = pgquery.ArtifactCatalogManifestIntent
 type CatalogManifestIntentInput = pgquery.CatalogManifestIntentParams
@@ -32,7 +56,8 @@ type PendingCatalogPublicationsInput = pgquery.PendingCatalogPublicationsParams
 type CatalogRetentionCandidatesInput = pgquery.CatalogRetentionCandidatesParams
 type CatalogTrafficSettingsInput = pgquery.CatalogTrafficSettingsParams
 type CatalogTrafficInput = pgquery.CatalogTrafficParams
-type ArtifactCatalogReader interface {
+
+type CatalogReader interface {
 	ScopedCatalogPolicies(context.Context, ScopedCatalogPoliciesInput) ([]CatalogBinding, error)
 	CatalogServiceUsage(context.Context, CatalogServiceUsageInput) (CatalogUsage, error)
 	CatalogPolicy(context.Context, CatalogPolicyInput) (CatalogBinding, error)
@@ -65,12 +90,13 @@ type ArtifactCatalogReader interface {
 	CatalogTrafficSettings(context.Context, CatalogTrafficSettingsInput) (CatalogTrafficSettings, error)
 	CatalogTraffic(context.Context, CatalogTrafficInput) ([]CatalogTrafficBucket, error)
 }
-type ArtifactCatalogWriter interface {
+
+type CatalogWriter interface {
 	BeginCatalogObjectWrite(context.Context, CatalogWrite) (CatalogObject, error)
 	FinishCatalogObjectWrite(context.Context, CatalogWrite) (CatalogObject, error)
 	BeginCatalogManifestWrite(context.Context, CatalogWrite) (CatalogManifestIntent, error)
 	FinishCatalogManifestWrite(context.Context, CatalogWrite) (CatalogManifestIntent, error)
-	ArtifactCatalogReader
+	CatalogReader
 	SetCatalogPolicy(context.Context, tracker.ProjectID, string, artifact.Policy) (CatalogBinding, error)
 	CatalogExecutionAuthority(context.Context, CatalogExecutionAuthorityInput) error
 	PruneScopedCatalogTraffic(context.Context, ScopedCatalogTrafficPrune) (CatalogTrafficPruneProgress, error)
@@ -92,89 +118,90 @@ type ArtifactCatalogWriter interface {
 	PruneCatalogTraffic(context.Context, time.Time, int) error
 }
 
-func (r *Repository) ReadArtifactCatalog(ctx context.Context, org tracker.OrganizationID, workload corestore.Workload, run func(ArtifactCatalogReader) error) error {
-	return r.transaction(ctx, org, workload, true, func(s *session) error { return run(s) })
-}
-func (r *Repository) WriteArtifactCatalog(ctx context.Context, org tracker.OrganizationID, workload corestore.Workload, run func(ArtifactCatalogWriter) error) error {
-	return r.transaction(ctx, org, workload, false, func(s *session) error { return run(s) })
-}
-func (s *session) CatalogUpload(ctx context.Context, arg CatalogUploadInput) (CatalogUpload, error) {
-	if err := s.checkOrganization(arg.OrganizationID); err != nil {
+func (s *CatalogSession) CatalogUpload(ctx context.Context, arg CatalogUploadInput) (CatalogUpload, error) {
+	if err := s.tx.CheckOrganization(arg.OrganizationID); err != nil {
 		return CatalogUpload{}, err
 	}
 
-	row, err := s.queries.CatalogUpload(ctx, arg)
+	row, err := s.tx.Queries.CatalogUpload(ctx, arg)
 
-	return row, mapError(ctx, err)
+	return row, pgcore.MapError(ctx, err)
 }
-func (s *session) CatalogUploadByKey(ctx context.Context, arg CatalogUploadByKeyInput) (CatalogUpload, error) {
-	if err := s.checkOrganization(arg.OrganizationID); err != nil {
+
+func (s *CatalogSession) CatalogUploadByKey(ctx context.Context, arg CatalogUploadByKeyInput) (CatalogUpload, error) {
+	if err := s.tx.CheckOrganization(arg.OrganizationID); err != nil {
 		return CatalogUpload{}, err
 	}
 
-	row, err := s.queries.CatalogUploadByKey(ctx, arg)
+	row, err := s.tx.Queries.CatalogUploadByKey(ctx, arg)
 
-	return row, mapError(ctx, err)
+	return row, pgcore.MapError(ctx, err)
 }
-func (s *session) CatalogObject(ctx context.Context, arg CatalogObjectInput) (CatalogObject, error) {
-	if err := s.checkOrganization(arg.OrganizationID); err != nil {
+
+func (s *CatalogSession) CatalogObject(ctx context.Context, arg CatalogObjectInput) (CatalogObject, error) {
+	if err := s.tx.CheckOrganization(arg.OrganizationID); err != nil {
 		return CatalogObject{}, err
 	}
 
-	row, err := s.queries.CatalogObject(ctx, arg)
+	row, err := s.tx.Queries.CatalogObject(ctx, arg)
 
-	return row, mapError(ctx, err)
+	return row, pgcore.MapError(ctx, err)
 }
-func (s *session) CatalogManifest(ctx context.Context, arg CatalogManifestInput) (CatalogManifest, error) {
-	if err := s.checkOrganization(arg.OrganizationID); err != nil {
+
+func (s *CatalogSession) CatalogManifest(ctx context.Context, arg CatalogManifestInput) (CatalogManifest, error) {
+	if err := s.tx.CheckOrganization(arg.OrganizationID); err != nil {
 		return CatalogManifest{}, err
 	}
 
-	row, err := s.queries.CatalogManifest(ctx, arg)
+	row, err := s.tx.Queries.CatalogManifest(ctx, arg)
 
-	return row, mapError(ctx, err)
+	return row, pgcore.MapError(ctx, err)
 }
-func (s *session) CatalogPublication(ctx context.Context, arg CatalogPublicationInput) (CatalogPublication, error) {
-	if err := s.checkOrganization(arg.OrganizationID); err != nil {
+
+func (s *CatalogSession) CatalogPublication(ctx context.Context, arg CatalogPublicationInput) (CatalogPublication, error) {
+	if err := s.tx.CheckOrganization(arg.OrganizationID); err != nil {
 		return CatalogPublication{}, err
 	}
 
-	row, err := s.queries.CatalogPublication(ctx, arg)
+	row, err := s.tx.Queries.CatalogPublication(ctx, arg)
 
-	return row, mapError(ctx, err)
+	return row, pgcore.MapError(ctx, err)
 }
-func (s *session) CatalogObjects(ctx context.Context, arg CatalogObjectsInput) ([]CatalogObject, error) {
-	if err := s.checkOrganization(arg.OrganizationID); err != nil {
+
+func (s *CatalogSession) CatalogObjects(ctx context.Context, arg CatalogObjectsInput) ([]CatalogObject, error) {
+	if err := s.tx.CheckOrganization(arg.OrganizationID); err != nil {
 		return nil, err
 	}
 	if arg.Limit < 1 || arg.Limit > 1024 {
 		return nil, corestore.ErrInvalidPage
 	}
-	row, err := s.queries.CatalogObjects(ctx, arg)
+	row, err := s.tx.Queries.CatalogObjects(ctx, arg)
 
-	return row, mapError(ctx, err)
+	return row, pgcore.MapError(ctx, err)
 }
-func (s *session) PendingCatalogPublications(ctx context.Context, arg PendingCatalogPublicationsInput) ([]CatalogPublication, error) {
-	if err := s.checkOrganization(arg.OrganizationID); err != nil {
+
+func (s *CatalogSession) PendingCatalogPublications(ctx context.Context, arg PendingCatalogPublicationsInput) ([]CatalogPublication, error) {
+	if err := s.tx.CheckOrganization(arg.OrganizationID); err != nil {
 		return nil, err
 	}
 	if err := checkPage(int(arg.Limit)); err != nil {
 		return nil, err
 	}
-	row, err := s.queries.PendingCatalogPublications(ctx, arg)
+	row, err := s.tx.Queries.PendingCatalogPublications(ctx, arg)
 
-	return row, mapError(ctx, err)
+	return row, pgcore.MapError(ctx, err)
 }
-func (s *session) CatalogRetentionCandidates(ctx context.Context, arg CatalogRetentionCandidatesInput) ([]CatalogUpload, error) {
-	if err := s.checkOrganization(arg.OrganizationID); err != nil {
+
+func (s *CatalogSession) CatalogRetentionCandidates(ctx context.Context, arg CatalogRetentionCandidatesInput) ([]CatalogUpload, error) {
+	if err := s.tx.CheckOrganization(arg.OrganizationID); err != nil {
 		return nil, err
 	}
 	if err := checkPage(int(arg.PageLimit)); err != nil {
 		return nil, err
 	}
-	rows, err := s.queries.CatalogRetentionCandidates(ctx, arg)
+	rows, err := s.tx.Queries.CatalogRetentionCandidates(ctx, arg)
 	if err != nil {
-		return nil, mapError(ctx, err)
+		return nil, pgcore.MapError(ctx, err)
 	}
 	result := make([]CatalogUpload, len(rows))
 	for i := range rows {
@@ -182,17 +209,19 @@ func (s *session) CatalogRetentionCandidates(ctx context.Context, arg CatalogRet
 	}
 	return result, nil
 }
-func (s *session) CatalogTrafficSettings(ctx context.Context, arg CatalogTrafficSettingsInput) (CatalogTrafficSettings, error) {
-	if err := s.checkOrganization(arg.OrganizationID); err != nil {
+
+func (s *CatalogSession) CatalogTrafficSettings(ctx context.Context, arg CatalogTrafficSettingsInput) (CatalogTrafficSettings, error) {
+	if err := s.tx.CheckOrganization(arg.OrganizationID); err != nil {
 		return CatalogTrafficSettings{}, err
 	}
 
-	row, err := s.queries.CatalogTrafficSettings(ctx, arg)
+	row, err := s.tx.Queries.CatalogTrafficSettings(ctx, arg)
 
-	return row, mapError(ctx, err)
+	return row, pgcore.MapError(ctx, err)
 }
-func (s *session) CatalogTraffic(ctx context.Context, arg CatalogTrafficInput) ([]CatalogTrafficBucket, error) {
-	if err := s.checkOrganization(arg.OrganizationID); err != nil {
+
+func (s *CatalogSession) CatalogTraffic(ctx context.Context, arg CatalogTrafficInput) ([]CatalogTrafficBucket, error) {
+	if err := s.tx.CheckOrganization(arg.OrganizationID); err != nil {
 		return nil, err
 	}
 	if err := checkPage(int(arg.Limit)); err != nil {
@@ -201,9 +230,9 @@ func (s *session) CatalogTraffic(ctx context.Context, arg CatalogTrafficInput) (
 	if !arg.Minute_2.After(arg.Minute) {
 		return nil, corestore.ErrInvalidPage
 	}
-	row, err := s.queries.CatalogTraffic(ctx, arg)
+	row, err := s.tx.Queries.CatalogTraffic(ctx, arg)
 
-	return row, mapError(ctx, err)
+	return row, pgcore.MapError(ctx, err)
 }
 
 type CatalogScope struct {
@@ -212,6 +241,7 @@ type CatalogScope struct {
 	ServiceID      string
 	UploadID       string
 }
+
 type CatalogReservation struct {
 	Upload               CatalogUpload
 	RetainedLimit        int64
@@ -223,56 +253,61 @@ type CatalogReservation struct {
 	RelayWindowStart     time.Time
 	At                   time.Time
 }
+
 type CatalogDeletion struct {
 	CatalogScope
 	At               time.Time
 	ReceiptObjectKey string
 }
+
 type CatalogPublicationResult = pgquery.RecordCatalogPublicationParams
 type CatalogTrafficReport = pgquery.CreateCatalogTrafficReceiptParams
 type CatalogTrafficPolicy = pgquery.PutCatalogTrafficSettingsParams
 
-func (s *session) CatalogUsage(ctx context.Context) (CatalogUsage, error) {
-	row, err := s.queries.CatalogUsage(ctx, s.organization)
+func (s *CatalogSession) CatalogUsage(ctx context.Context) (CatalogUsage, error) {
+	row, err := s.tx.Queries.CatalogUsage(ctx, s.tx.Organization)
 	if err != nil {
-		return CatalogUsage{}, mapError(ctx, err)
+		return CatalogUsage{}, pgcore.MapError(ctx, err)
 	}
 	if !row.HasCounter && row.Active {
 		return CatalogUsage{}, artifact.ErrIntegrity
 	}
-	return CatalogUsage{OrganizationID: s.organization, ReservedBytes: row.ReservedBytes, RetainedBytes: row.RetainedBytes}, nil
+	return CatalogUsage{OrganizationID: s.tx.Organization, ReservedBytes: row.ReservedBytes, RetainedBytes: row.RetainedBytes}, nil
 }
-func (s *session) lockCatalogUsage(ctx context.Context) (CatalogUsage, error) {
+
+func (s *CatalogSession) lockCatalogUsage(ctx context.Context) (CatalogUsage, error) {
 	if _, err := s.CatalogUsage(ctx); err != nil {
 		return CatalogUsage{}, err
 	}
-	if err := s.queries.EnsureCatalogUsage(ctx, s.organization); err != nil {
-		return CatalogUsage{}, mapError(ctx, err)
+	if err := s.tx.Queries.EnsureCatalogUsage(ctx, s.tx.Organization); err != nil {
+		return CatalogUsage{}, pgcore.MapError(ctx, err)
 	}
-	row, err := s.queries.LockCatalogUsage(ctx, s.organization)
-	return row, mapError(ctx, err)
+	row, err := s.tx.Queries.LockCatalogUsage(ctx, s.tx.Organization)
+	return row, pgcore.MapError(ctx, err)
 }
-func (s *session) lockCatalogUpload(ctx context.Context, scope CatalogScope) (CatalogUpload, error) {
-	if err := s.checkOrganization(scope.OrganizationID); err != nil {
+
+func (s *CatalogSession) lockCatalogUpload(ctx context.Context, scope CatalogScope) (CatalogUpload, error) {
+	if err := s.tx.CheckOrganization(scope.OrganizationID); err != nil {
 		return CatalogUpload{}, err
 	}
 	if _, err := s.lockCatalogUsage(ctx); err != nil {
 		return CatalogUpload{}, err
 	}
-	row, err := s.queries.LockCatalogUpload(ctx, pgquery.LockCatalogUploadParams{OrganizationID: s.organization, ProjectID: scope.ProjectID, ServiceID: scope.ServiceID, ID: scope.UploadID})
-	return row, mapError(ctx, err)
+	row, err := s.tx.Queries.LockCatalogUpload(ctx, pgquery.LockCatalogUploadParams{OrganizationID: s.tx.Organization, ProjectID: scope.ProjectID, ServiceID: scope.ServiceID, ID: scope.UploadID})
+	return row, pgcore.MapError(ctx, err)
 }
-func (s *session) adjustCatalogUsage(ctx context.Context, service, mode string, reserved, retained int64) error {
-	if err := s.queries.AdjustCatalogUsage(ctx, pgquery.AdjustCatalogUsageParams{OrganizationID: s.organization, ReservedBytes: reserved, RetainedBytes: retained}); err != nil {
-		return mapError(ctx, err)
+
+func (s *CatalogSession) adjustCatalogUsage(ctx context.Context, service, mode string, reserved, retained int64) error {
+	if err := s.tx.Queries.AdjustCatalogUsage(ctx, pgquery.AdjustCatalogUsageParams{OrganizationID: s.tx.Organization, ReservedBytes: reserved, RetainedBytes: retained}); err != nil {
+		return pgcore.MapError(ctx, err)
 	}
 	services := []string{service}
 	if mode == "hosted" {
 		services = append(services, "")
 	}
 	for _, id := range services {
-		count, err := s.queries.AdjustCatalogServiceUsage(ctx, pgquery.AdjustCatalogServiceUsageParams{OrganizationID: s.organization, ServiceID: id, ReservedBytes: reserved, RetainedBytes: retained})
-		if err := affected(ctx, count, err); err != nil {
+		count, err := s.tx.Queries.AdjustCatalogServiceUsage(ctx, pgquery.AdjustCatalogServiceUsageParams{OrganizationID: s.tx.Organization, ServiceID: id, ReservedBytes: reserved, RetainedBytes: retained})
+		if err := pgcore.Affected(ctx, count, err); err != nil {
 			return err
 		}
 	}

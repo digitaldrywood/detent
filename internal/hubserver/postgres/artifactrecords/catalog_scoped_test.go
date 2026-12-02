@@ -1,4 +1,4 @@
-package postgres_test
+package artifactrecords_test
 
 import (
 	"fmt"

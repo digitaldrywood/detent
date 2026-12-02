@@ -1,4 +1,4 @@
-package postgres
+package artifactrecords
 
 import (
 	"context"
@@ -10,25 +10,26 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgcore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgquery"
 )
 
-func (s *session) ReserveCatalogUpload(ctx context.Context, arg CatalogReservation) (CatalogUpload, error) {
+func (s *CatalogSession) ReserveCatalogUpload(ctx context.Context, arg CatalogReservation) (CatalogUpload, error) {
 	row := arg.Upload
-	if err := s.checkOrganization(row.OrganizationID); err != nil {
+	if err := s.tx.CheckOrganization(row.OrganizationID); err != nil {
 		return CatalogUpload{}, err
 	}
 	if !slices.Contains([]string{"customer", "hosted"}, row.BindingMode) || row.BindingMode == "hosted" && !row.HostedOptIn || row.ID == "" || row.IdempotencyKey == "" || len(row.IdempotencyKey) > 128 || !artifact.ValidHash(row.RequestHash, 64) || row.RequestedBytes < 1 || row.RequestedBytes > artifact.MaxArtifactBytes || row.PartLimit < 1 || row.CreatedAt.IsZero() || !row.UploadDeadline.After(row.CreatedAt) || !row.ExpiresAt.After(row.CreatedAt) || arg.RetainedLimit < 0 || arg.ReservedLimit < 0 {
 		return CatalogUpload{}, artifact.ErrInvalid
 	}
-	if _, err := s.queries.ShareActiveProject(ctx, pgquery.ShareActiveProjectParams{OrganizationID: s.organization, ID: row.ProjectID}); err != nil {
-		return CatalogUpload{}, mapError(ctx, err)
+	if _, err := s.tx.Queries.ShareActiveProject(ctx, pgquery.ShareActiveProjectParams{OrganizationID: s.tx.Organization, ID: row.ProjectID}); err != nil {
+		return CatalogUpload{}, pgcore.MapError(ctx, err)
 	}
 	usage, err := s.lockCatalogUsage(ctx)
 	if err != nil {
 		return CatalogUpload{}, err
 	}
-	existing, err := s.queries.CatalogUploadByKey(ctx, pgquery.CatalogUploadByKeyParams{OrganizationID: s.organization, ProjectID: row.ProjectID, ServiceID: row.ServiceID, IdempotencyKey: row.IdempotencyKey})
+	existing, err := s.tx.Queries.CatalogUploadByKey(ctx, pgquery.CatalogUploadByKeyParams{OrganizationID: s.tx.Organization, ProjectID: row.ProjectID, ServiceID: row.ServiceID, IdempotencyKey: row.IdempotencyKey})
 	if err == nil {
 		if existing.RequestHash != row.RequestHash || existing.WorkItemID != row.WorkItemID || existing.RunID != row.RunID || existing.AttemptID != row.AttemptID || existing.VersionID != row.VersionID || existing.LeaseID != row.LeaseID || existing.FencingToken != row.FencingToken || existing.RequestedBytes != row.RequestedBytes || existing.Kind != row.Kind || existing.BindingMode != row.BindingMode || existing.HostedOptIn != row.HostedOptIn {
 			return CatalogUpload{}, corestore.ErrRevisionConflict
@@ -36,7 +37,7 @@ func (s *session) ReserveCatalogUpload(ctx context.Context, arg CatalogReservati
 		return existing, nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
-		return CatalogUpload{}, mapError(ctx, err)
+		return CatalogUpload{}, pgcore.MapError(ctx, err)
 	}
 	serviceUsage, err := s.ensureCatalogServiceUsage(ctx, row.ServiceID)
 	if err != nil {
@@ -66,7 +67,7 @@ func (s *session) ReserveCatalogUpload(ctx context.Context, arg CatalogReservati
 		if arg.RelayLimit < 0 || arg.RelayWindowStart.IsZero() || arg.At.IsZero() {
 			return CatalogUpload{}, artifact.ErrInvalid
 		}
-		traffic, err := s.CatalogServiceTraffic(ctx, CatalogServiceTrafficInput{OrganizationID: s.organization, ServiceID: "", Minute: arg.RelayWindowStart, Minute_2: arg.At.Add(time.Minute)})
+		traffic, err := s.CatalogServiceTraffic(ctx, CatalogServiceTrafficInput{OrganizationID: s.tx.Organization, ServiceID: "", Minute: arg.RelayWindowStart, Minute_2: arg.At.Add(time.Minute)})
 		if err != nil {
 			return CatalogUpload{}, err
 		}
@@ -74,16 +75,17 @@ func (s *session) ReserveCatalogUpload(ctx context.Context, arg CatalogReservati
 			return CatalogUpload{}, artifact.ErrQuota
 		}
 	}
-	result, err := s.queries.CreateCatalogUpload(ctx, pgquery.CreateCatalogUploadParams{OrganizationID: row.OrganizationID, ProjectID: row.ProjectID, ServiceID: row.ServiceID, ID: row.ID, IdempotencyKey: row.IdempotencyKey, RequestHash: row.RequestHash, WorkItemID: row.WorkItemID, RunID: row.RunID, AttemptID: row.AttemptID, VersionID: row.VersionID, Kind: row.Kind, LeaseID: row.LeaseID, FencingToken: row.FencingToken, RequestedBytes: row.RequestedBytes, PartLimit: row.PartLimit, CreatedAt: row.CreatedAt, UploadDeadline: row.UploadDeadline, ExpiresAt: row.ExpiresAt, BindingMode: row.BindingMode, HostedOptIn: row.HostedOptIn})
+	result, err := s.tx.Queries.CreateCatalogUpload(ctx, pgquery.CreateCatalogUploadParams{OrganizationID: row.OrganizationID, ProjectID: row.ProjectID, ServiceID: row.ServiceID, ID: row.ID, IdempotencyKey: row.IdempotencyKey, RequestHash: row.RequestHash, WorkItemID: row.WorkItemID, RunID: row.RunID, AttemptID: row.AttemptID, VersionID: row.VersionID, Kind: row.Kind, LeaseID: row.LeaseID, FencingToken: row.FencingToken, RequestedBytes: row.RequestedBytes, PartLimit: row.PartLimit, CreatedAt: row.CreatedAt, UploadDeadline: row.UploadDeadline, ExpiresAt: row.ExpiresAt, BindingMode: row.BindingMode, HostedOptIn: row.HostedOptIn})
 	if err != nil {
-		return CatalogUpload{}, mapError(ctx, err)
+		return CatalogUpload{}, pgcore.MapError(ctx, err)
 	}
 	if err := s.adjustCatalogUsage(ctx, row.ServiceID, row.BindingMode, row.RequestedBytes, 0); err != nil {
 		return CatalogUpload{}, err
 	}
 	return result, nil
 }
-func (s *session) PutCatalogObject(ctx context.Context, row CatalogObject, at time.Time) (CatalogObject, error) {
+
+func (s *CatalogSession) PutCatalogObject(ctx context.Context, row CatalogObject, at time.Time) (CatalogObject, error) {
 	scope := CatalogScope{OrganizationID: row.OrganizationID, ProjectID: row.ProjectID, ServiceID: row.ServiceID, UploadID: row.UploadID}
 	upload, err := s.lockCatalogUpload(ctx, scope)
 	if err != nil {
@@ -92,7 +94,7 @@ func (s *session) PutCatalogObject(ctx context.Context, row CatalogObject, at ti
 	if row.ID == "" || !artifact.ValidHash(row.Sha256, 64) || row.Size < 0 || row.Size > artifact.MaxArtifactBytes || row.Sequence < 0 || row.Sequence >= artifact.MaxObjects || row.ByteOffset < 0 || at.IsZero() {
 		return CatalogObject{}, artifact.ErrInvalid
 	}
-	existing, err := s.queries.CatalogObject(ctx, pgquery.CatalogObjectParams{OrganizationID: s.organization, ProjectID: row.ProjectID, ServiceID: row.ServiceID, UploadID: row.UploadID, Sequence: row.Sequence})
+	existing, err := s.tx.Queries.CatalogObject(ctx, pgquery.CatalogObjectParams{OrganizationID: s.tx.Organization, ProjectID: row.ProjectID, ServiceID: row.ServiceID, UploadID: row.UploadID, Sequence: row.Sequence})
 	if err == nil {
 		if existing.WriteState == "rejected" && existing.VerifiedAt == nil && row.ID != existing.ID {
 			if upload.State != "uploading" || !at.Before(upload.UploadDeadline) {
@@ -101,8 +103,8 @@ func (s *session) PutCatalogObject(ctx context.Context, row CatalogObject, at ti
 			if err := s.checkCatalogObjectAdmission(ctx, row, upload, row.Size); err != nil {
 				return CatalogObject{}, err
 			}
-			replacement, err := s.queries.ReplaceRejectedCatalogObject(ctx, pgquery.ReplaceRejectedCatalogObjectParams{OrganizationID: s.organization, ProjectID: row.ProjectID, ServiceID: row.ServiceID, UploadID: row.UploadID, Sequence: row.Sequence, ID: row.ID, MediaType: row.MediaType, Size: row.Size, Sha256: row.Sha256, Path: row.Path, Side: row.Side, ByteOffset: row.ByteOffset})
-			return replacement, mapError(ctx, err)
+			replacement, err := s.tx.Queries.ReplaceRejectedCatalogObject(ctx, pgquery.ReplaceRejectedCatalogObjectParams{OrganizationID: s.tx.Organization, ProjectID: row.ProjectID, ServiceID: row.ServiceID, UploadID: row.UploadID, Sequence: row.Sequence, ID: row.ID, MediaType: row.MediaType, Size: row.Size, Sha256: row.Sha256, Path: row.Path, Side: row.Side, ByteOffset: row.ByteOffset})
+			return replacement, pgcore.MapError(ctx, err)
 		}
 		if existing.ID != row.ID || existing.Sha256 != row.Sha256 || existing.Size != row.Size || existing.MediaType != row.MediaType || existing.Path != row.Path || existing.Side != row.Side || existing.ByteOffset != row.ByteOffset {
 			return CatalogObject{}, corestore.ErrRevisionConflict
@@ -115,7 +117,7 @@ func (s *session) PutCatalogObject(ctx context.Context, row CatalogObject, at ti
 		return existing, nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
-		return CatalogObject{}, mapError(ctx, err)
+		return CatalogObject{}, pgcore.MapError(ctx, err)
 	}
 	if upload.State != "uploading" {
 		return CatalogObject{}, corestore.ErrRevisionConflict
@@ -126,10 +128,11 @@ func (s *session) PutCatalogObject(ctx context.Context, row CatalogObject, at ti
 	if err := s.checkCatalogObjectAdmission(ctx, row, upload, row.Size); err != nil {
 		return CatalogObject{}, err
 	}
-	result, err := s.queries.CreateCatalogObject(ctx, pgquery.CreateCatalogObjectParams{OrganizationID: row.OrganizationID, ProjectID: row.ProjectID, ServiceID: row.ServiceID, UploadID: row.UploadID, Sequence: row.Sequence, ID: row.ID, MediaType: row.MediaType, Size: row.Size, Sha256: row.Sha256, Path: row.Path, Side: row.Side, ByteOffset: row.ByteOffset})
-	return result, mapError(ctx, err)
+	result, err := s.tx.Queries.CreateCatalogObject(ctx, pgquery.CreateCatalogObjectParams{OrganizationID: row.OrganizationID, ProjectID: row.ProjectID, ServiceID: row.ServiceID, UploadID: row.UploadID, Sequence: row.Sequence, ID: row.ID, MediaType: row.MediaType, Size: row.Size, Sha256: row.Sha256, Path: row.Path, Side: row.Side, ByteOffset: row.ByteOffset})
+	return result, pgcore.MapError(ctx, err)
 }
-func (s *session) VerifyCatalogObject(ctx context.Context, row CatalogObject, at time.Time) (CatalogObject, error) {
+
+func (s *CatalogSession) VerifyCatalogObject(ctx context.Context, row CatalogObject, at time.Time) (CatalogObject, error) {
 	scope := CatalogScope{OrganizationID: row.OrganizationID, ProjectID: row.ProjectID, ServiceID: row.ServiceID, UploadID: row.UploadID}
 	upload, err := s.lockCatalogUpload(ctx, scope)
 	if err != nil {
@@ -138,9 +141,9 @@ func (s *session) VerifyCatalogObject(ctx context.Context, row CatalogObject, at
 	if at.IsZero() || row.StorageVersion == "" {
 		return CatalogObject{}, artifact.ErrInvalid
 	}
-	current, err := s.queries.CatalogObject(ctx, pgquery.CatalogObjectParams{OrganizationID: s.organization, ProjectID: row.ProjectID, ServiceID: row.ServiceID, UploadID: row.UploadID, Sequence: row.Sequence})
+	current, err := s.tx.Queries.CatalogObject(ctx, pgquery.CatalogObjectParams{OrganizationID: s.tx.Organization, ProjectID: row.ProjectID, ServiceID: row.ServiceID, UploadID: row.UploadID, Sequence: row.Sequence})
 	if err != nil {
-		return CatalogObject{}, mapError(ctx, err)
+		return CatalogObject{}, pgcore.MapError(ctx, err)
 	}
 	if current.ID != row.ID || current.DiscardedAt != nil || current.WriteState != "written" || current.StorageVersion != row.StorageVersion {
 		return CatalogObject{}, corestore.ErrRevisionConflict
@@ -160,12 +163,12 @@ func (s *session) VerifyCatalogObject(ctx context.Context, row CatalogObject, at
 	if current.Size > upload.ReservedBytes {
 		return CatalogObject{}, artifact.ErrQuota
 	}
-	if _, err := s.queries.AccountCatalogObject(ctx, pgquery.AccountCatalogObjectParams{OrganizationID: s.organization, ProjectID: row.ProjectID, ServiceID: row.ServiceID, ID: row.UploadID, ReservedBytes: current.Size}); err != nil {
-		return CatalogObject{}, updated(ctx, err)
+	if _, err := s.tx.Queries.AccountCatalogObject(ctx, pgquery.AccountCatalogObjectParams{OrganizationID: s.tx.Organization, ProjectID: row.ProjectID, ServiceID: row.ServiceID, ID: row.UploadID, ReservedBytes: current.Size}); err != nil {
+		return CatalogObject{}, pgcore.Updated(ctx, err)
 	}
-	result, err := s.queries.VerifyCatalogObject(ctx, pgquery.VerifyCatalogObjectParams{OrganizationID: s.organization, ProjectID: row.ProjectID, ServiceID: row.ServiceID, UploadID: row.UploadID, Sequence: row.Sequence, StorageVersion: row.StorageVersion, VerifiedAt: new(at)})
+	result, err := s.tx.Queries.VerifyCatalogObject(ctx, pgquery.VerifyCatalogObjectParams{OrganizationID: s.tx.Organization, ProjectID: row.ProjectID, ServiceID: row.ServiceID, UploadID: row.UploadID, Sequence: row.Sequence, StorageVersion: row.StorageVersion, VerifiedAt: new(at)})
 	if err != nil {
-		return CatalogObject{}, updated(ctx, err)
+		return CatalogObject{}, pgcore.Updated(ctx, err)
 	}
 	if err := s.adjustCatalogUsage(ctx, upload.ServiceID, upload.BindingMode, -current.Size, current.Size); err != nil {
 		return CatalogObject{}, err
@@ -173,7 +176,7 @@ func (s *session) VerifyCatalogObject(ctx context.Context, row CatalogObject, at
 	return result, nil
 }
 
-func (s *session) DiscardCatalogObject(ctx context.Context, row CatalogObject, at time.Time, receipt string) (CatalogObject, error) {
+func (s *CatalogSession) DiscardCatalogObject(ctx context.Context, row CatalogObject, at time.Time, receipt string) (CatalogObject, error) {
 	scope := CatalogScope{OrganizationID: row.OrganizationID, ProjectID: row.ProjectID, ServiceID: row.ServiceID, UploadID: row.UploadID}
 	if _, err := s.lockCatalogUpload(ctx, scope); err != nil {
 		return CatalogObject{}, err
@@ -181,17 +184,17 @@ func (s *session) DiscardCatalogObject(ctx context.Context, row CatalogObject, a
 	if at.IsZero() || receipt == "" {
 		return CatalogObject{}, artifact.ErrInvalid
 	}
-	current, err := s.queries.CatalogObject(ctx, pgquery.CatalogObjectParams{OrganizationID: s.organization, ProjectID: row.ProjectID, ServiceID: row.ServiceID, UploadID: row.UploadID, Sequence: row.Sequence})
+	current, err := s.tx.Queries.CatalogObject(ctx, pgquery.CatalogObjectParams{OrganizationID: s.tx.Organization, ProjectID: row.ProjectID, ServiceID: row.ServiceID, UploadID: row.UploadID, Sequence: row.Sequence})
 	if err != nil {
-		return CatalogObject{}, mapError(ctx, err)
+		return CatalogObject{}, pgcore.MapError(ctx, err)
 	}
 	if current.VerifiedAt != nil || current.ID != row.ID {
 		return CatalogObject{}, corestore.ErrRevisionConflict
 	}
 	if current.WriteState == "ready" {
-		current, err = s.queries.SetCatalogObjectWrite(ctx, pgquery.SetCatalogObjectWriteParams{OrganizationID: s.organization, ProjectID: row.ProjectID, ServiceID: row.ServiceID, UploadID: row.UploadID, Sequence: row.Sequence, WriteState: "rejected"})
+		current, err = s.tx.Queries.SetCatalogObjectWrite(ctx, pgquery.SetCatalogObjectWriteParams{OrganizationID: s.tx.Organization, ProjectID: row.ProjectID, ServiceID: row.ServiceID, UploadID: row.UploadID, Sequence: row.Sequence, WriteState: "rejected"})
 		if err != nil {
-			return CatalogObject{}, mapError(ctx, err)
+			return CatalogObject{}, pgcore.MapError(ctx, err)
 		}
 	}
 	if current.WriteState != "written" && current.WriteState != "rejected" {
@@ -203,17 +206,17 @@ func (s *session) DiscardCatalogObject(ctx context.Context, row CatalogObject, a
 		}
 		return current, nil
 	}
-	result, err := s.queries.DiscardCatalogObject(ctx, pgquery.DiscardCatalogObjectParams{OrganizationID: s.organization, ProjectID: row.ProjectID, ServiceID: row.ServiceID, UploadID: row.UploadID, Sequence: row.Sequence, DiscardedAt: new(at), DiscardReceiptObjectKey: new(receipt)})
-	return result, updated(ctx, err)
+	result, err := s.tx.Queries.DiscardCatalogObject(ctx, pgquery.DiscardCatalogObjectParams{OrganizationID: s.tx.Organization, ProjectID: row.ProjectID, ServiceID: row.ServiceID, UploadID: row.UploadID, Sequence: row.Sequence, DiscardedAt: new(at), DiscardReceiptObjectKey: new(receipt)})
+	return result, pgcore.Updated(ctx, err)
 }
 
-func (s *session) checkCatalogObjectAdmission(ctx context.Context, row CatalogObject, upload CatalogUpload, additional int64) error {
+func (s *CatalogSession) checkCatalogObjectAdmission(ctx context.Context, row CatalogObject, upload CatalogUpload, additional int64) error {
 	if row.Size > upload.PartLimit {
 		return artifact.ErrQuota
 	}
-	totals, err := s.queries.CatalogObjectTotals(ctx, pgquery.CatalogObjectTotalsParams{OrganizationID: s.organization, ProjectID: row.ProjectID, ServiceID: row.ServiceID, UploadID: row.UploadID})
+	totals, err := s.tx.Queries.CatalogObjectTotals(ctx, pgquery.CatalogObjectTotalsParams{OrganizationID: s.tx.Organization, ProjectID: row.ProjectID, ServiceID: row.ServiceID, UploadID: row.UploadID})
 	if err != nil {
-		return mapError(ctx, err)
+		return pgcore.MapError(ctx, err)
 	}
 	if totals.PendingBytes > upload.ReservedBytes-upload.ManifestReservedBytes || additional > upload.ReservedBytes-upload.ManifestReservedBytes-totals.PendingBytes {
 		return artifact.ErrQuota
