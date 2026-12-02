@@ -526,15 +526,24 @@ func newBrowserHostedFixtureBackendWithService(t *testing.T, allocated bool, org
 			return
 		}
 		if metadata.SHA256 == "" {
-			metadata.SHA256 = artifact.Digest([]byte(metadata.ID))
-		}
-		if metadata.Uploader == "" {
-			metadata.Uploader = accounts["owner"].Subject
+			metadata.SHA256 = strings.TrimPrefix(artifact.Digest([]byte(metadata.ID)), "sha256:")
 		}
 		if metadata.CreatedAt.IsZero() {
 			metadata.CreatedAt = service.config.Clock().UTC()
 		}
 		if err := service.config.TenantRepository.WriteTenant(r.Context(), service.accessOrganization(), corestore.Serving, func(tx tenantstore.Writer) error {
+			if metadata.Uploader == "" {
+				members, err := tx.AccessMembers(r.Context(), "", 20)
+				if err != nil {
+					return err
+				}
+				for _, member := range members {
+					if member.UserID == accounts["owner"].Subject && member.PrincipalID != "" {
+						metadata.Uploader = member.PrincipalID
+						break
+					}
+				}
+			}
 			return tx.CreateAttachment(r.Context(), attachmentstore.Record{OrganizationID: service.accessOrganization(), Kind: "attachment", Metadata: metadata})
 		}); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)

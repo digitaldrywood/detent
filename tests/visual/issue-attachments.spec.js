@@ -1,4 +1,4 @@
-const { randomBytes } = require("node:crypto");
+const { createHash, randomBytes } = require("node:crypto");
 const { test, expect } = require("@playwright/test");
 const { startHostedHub, STARTUP_TIMEOUT_MS } = require("./hosted-hub");
 
@@ -29,6 +29,9 @@ async function attachmentStore(page) {
       const name = /filename="([^"]+)"/.exec(request.postData() ?? "")?.[1];
       const image = name?.endsWith(".png");
       const file = { id: `att_${randomBytes(16).toString("hex")}`, project_id: project, name, content_type: image ? "image/png" : "text/plain", size: image ? png.length : 5, width: image ? 1 : 0, height: image ? 1 : 0 };
+      const sha256 = createHash("sha256").update(image ? png : "hello").digest("hex");
+      const seeded = await page.request.post(`${hub.fixture.url}/__preview/attachments`, { data: { ...file, sha256 } });
+      expect(seeded.status(), await seeded.text()).toBe(201);
       files.set(file.id, file);
       return route.fulfill({ status: 201, json: file });
     }
