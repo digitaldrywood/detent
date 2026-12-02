@@ -1,4 +1,4 @@
-package workspace
+package gitdiff
 
 import (
 	"errors"
@@ -6,6 +6,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/digitaldrywood/detent/internal/workspace/changesource"
+	"github.com/digitaldrywood/detent/internal/workspace/checkpoint"
+	"github.com/digitaldrywood/detent/internal/workspace/internal/gitfixture"
 )
 
 // fileDiffRepo returns a repository whose base commit already carries the
@@ -13,12 +17,12 @@ import (
 // can diff a later worktree state against it.
 func fileDiffRepo(t *testing.T) (string, string) {
 	t.Helper()
-	dir := initSourceRepo(t)
+	dir := gitfixture.SourceRepo(t)
 	writeFileDiffFile(t, dir, "renamed-source.txt", "rename me\n")
 	writeFileDiffFile(t, dir, "deleted.txt", "gone\n")
-	runGit(t, dir, "add", "renamed-source.txt", "deleted.txt")
-	runGit(t, dir, "commit", "-m", "base content")
-	base := strings.TrimSpace(runGit(t, dir, "rev-parse", "HEAD"))
+	gitfixture.Git(t, dir, "add", "renamed-source.txt", "deleted.txt")
+	gitfixture.Git(t, dir, "commit", "-m", "base content")
+	base := strings.TrimSpace(gitfixture.Git(t, dir, "rev-parse", "HEAD"))
 	return dir, base
 }
 
@@ -50,15 +54,15 @@ func TestGitFileDiffsStatusesAndCounts(t *testing.T) {
 	// A commit after the base so the head is not the base, then worktree
 	// changes of every status the contract names.
 	writeFileDiffFile(t, dir, "committed.txt", "committed\n")
-	runGit(t, dir, "add", "committed.txt")
-	runGit(t, dir, "commit", "-m", "later commit")
-	head := strings.TrimSpace(runGit(t, dir, "rev-parse", "HEAD"))
+	gitfixture.Git(t, dir, "add", "committed.txt")
+	gitfixture.Git(t, dir, "commit", "-m", "later commit")
+	head := strings.TrimSpace(gitfixture.Git(t, dir, "rev-parse", "HEAD"))
 	writeFileDiffFile(t, dir, "added.txt", "one\ntwo\n")
 	writeFileDiffFile(t, dir, "README.md", "source repo\nchanged\n")
-	runGit(t, dir, "mv", "renamed-source.txt", "renamed-target.txt")
-	runGit(t, dir, "rm", "deleted.txt")
+	gitfixture.Git(t, dir, "mv", "renamed-source.txt", "renamed-target.txt")
+	gitfixture.Git(t, dir, "rm", "deleted.txt")
 
-	diffs, err := GitFileDiffs(t.Context(), dir, base, 1<<20)
+	diffs, err := FileDiffsFrom(t.Context(), dir, base, 1<<20)
 	if err != nil {
 		t.Fatalf("GitFileDiffs: %v", err)
 	}
@@ -125,7 +129,7 @@ func TestGitFileDiffsBinary(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "blob.bin"), []byte{0, 1, 2, 0, 3, 4}, 0o600); err != nil {
 		t.Fatalf("write blob: %v", err)
 	}
-	diffs, err := GitFileDiffs(t.Context(), dir, base, 1<<20)
+	diffs, err := FileDiffsFrom(t.Context(), dir, base, 1<<20)
 	if err != nil {
 		t.Fatalf("GitFileDiffs: %v", err)
 	}
@@ -144,7 +148,7 @@ func TestGitFileDiffsTruncatesAtLimit(t *testing.T) {
 	t.Parallel()
 	dir, base := fileDiffRepo(t)
 	writeFileDiffFile(t, dir, "large.txt", strings.Repeat("line of text\n", 2000))
-	diffs, err := GitFileDiffs(t.Context(), dir, base, 64)
+	diffs, err := FileDiffsFrom(t.Context(), dir, base, 64)
 	if err != nil {
 		t.Fatalf("GitFileDiffs: %v", err)
 	}
@@ -169,7 +173,7 @@ func TestGitFileDiffsCountsOnly(t *testing.T) {
 	t.Parallel()
 	dir, base := fileDiffRepo(t)
 	writeFileDiffFile(t, dir, "added.txt", "one\n")
-	diffs, err := GitFileDiffs(t.Context(), dir, base, 0)
+	diffs, err := FileDiffsFrom(t.Context(), dir, base, 0)
 	if err != nil {
 		t.Fatalf("GitFileDiffs: %v", err)
 	}
@@ -185,7 +189,7 @@ func TestGitFileDiffsCountsOnly(t *testing.T) {
 func TestGitFileDiffsClean(t *testing.T) {
 	t.Parallel()
 	dir, base := fileDiffRepo(t)
-	diffs, err := GitFileDiffs(t.Context(), dir, base, 1<<20)
+	diffs, err := FileDiffsFrom(t.Context(), dir, base, 1<<20)
 	if err != nil {
 		t.Fatalf("GitFileDiffs: %v", err)
 	}
@@ -202,7 +206,7 @@ func TestGitFileDiffsReportsDeniedPathsForTheFilter(t *testing.T) {
 	dir, base := fileDiffRepo(t)
 	writeFileDiffFile(t, dir, ".env", "TOKEN=secret\n")
 	writeFileDiffFile(t, dir, "web/node_modules/pkg/index.js", "module.exports = 1\n")
-	diffs, err := GitFileDiffs(t.Context(), dir, base, 1<<20)
+	diffs, err := FileDiffsFrom(t.Context(), dir, base, 1<<20)
 	if err != nil {
 		t.Fatalf("GitFileDiffs: %v", err)
 	}
@@ -311,19 +315,18 @@ func TestAttemptBase(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			dir := initSourceRepo(t)
-			want := strings.TrimSpace(runGit(t, dir, "rev-parse", "HEAD"))
+			dir := gitfixture.SourceRepo(t)
+			want := strings.TrimSpace(gitfixture.Git(t, dir, "rev-parse", "HEAD"))
 			if test.remote {
-				origin := filepath.Join(t.TempDir(), "origin.git")
-				runGit(t, dir, "init", "--bare", "-b", "main", origin)
-				runGit(t, dir, "remote", "add", "origin", origin)
-				runGit(t, dir, "push", "-u", "origin", "HEAD:main")
+				origin := gitfixture.BareRemote(t)
+				gitfixture.Git(t, dir, "remote", "add", "origin", origin)
+				gitfixture.Git(t, dir, "push", "-u", "origin", "HEAD:main")
 				writeFileDiffFile(t, dir, "ahead.txt", "ahead\n")
-				runGit(t, dir, "add", "ahead.txt")
-				runGit(t, dir, "commit", "-m", "ahead of the remote")
+				gitfixture.Git(t, dir, "add", "ahead.txt")
+				gitfixture.Git(t, dir, "commit", "-m", "ahead of the remote")
 				if test.localHead {
-					runGit(t, dir, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
-					runGit(t, dir, "remote", "set-url", "origin", filepath.Join(t.TempDir(), "unreachable.git"))
+					gitfixture.Git(t, dir, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+					gitfixture.Git(t, dir, "remote", "set-url", "origin", filepath.Join(t.TempDir(), "unreachable.git"))
 				}
 			}
 			if got := AttemptBase(t.Context(), dir); got != want {
@@ -349,52 +352,52 @@ func TestAdvanceDiffBaseAfterUpstreamMergeOrRebase(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			dir := initSourceRepo(t)
+			dir := gitfixture.SourceRepo(t)
 			writeFileDiffFile(t, dir, ".detent/skills/foo.md", "v1\n")
 			writeFileDiffFile(t, dir, "app.go", "package app\n")
-			runGit(t, dir, "add", ".detent/skills/foo.md", "app.go")
-			runGit(t, dir, "commit", "-m", "base commit A")
-			commitA := strings.TrimSpace(runGit(t, dir, "rev-parse", "HEAD"))
+			gitfixture.Git(t, dir, "add", ".detent/skills/foo.md", "app.go")
+			gitfixture.Git(t, dir, "commit", "-m", "base commit A")
+			commitA := strings.TrimSpace(gitfixture.Git(t, dir, "rev-parse", "HEAD"))
 
-			origin := initBareRemote(t)
-			runGit(t, origin, "symbolic-ref", "HEAD", "refs/heads/develop")
-			runGit(t, dir, "remote", "add", "origin", origin)
-			runGit(t, dir, "push", "-u", "origin", "HEAD:develop")
+			origin := gitfixture.BareRemote(t)
+			gitfixture.Git(t, origin, "symbolic-ref", "HEAD", "refs/heads/develop")
+			gitfixture.Git(t, dir, "remote", "add", "origin", origin)
+			gitfixture.Git(t, dir, "push", "-u", "origin", "HEAD:develop")
 
-			runGit(t, dir, "checkout", "-b", "feature", commitA)
+			gitfixture.Git(t, dir, "checkout", "-b", "feature", commitA)
 			writeFileDiffFile(t, dir, "app.go", "package app\n\nfunc Feature() {}\n")
-			runGit(t, dir, "add", "app.go")
-			runGit(t, dir, "commit", "-m", "worker commit W1")
+			gitfixture.Git(t, dir, "add", "app.go")
+			gitfixture.Git(t, dir, "commit", "-m", "worker commit W1")
 
 			upstream := filepath.Join(t.TempDir(), "upstream")
-			runGit(t, dir, "clone", "--branch", "develop", origin, upstream)
-			runGit(t, upstream, "config", "user.name", "Test")
-			runGit(t, upstream, "config", "user.email", "test@example.com")
+			gitfixture.Git(t, dir, "clone", "--branch", "develop", origin, upstream)
+			gitfixture.Git(t, upstream, "config", "user.name", "Test")
+			gitfixture.Git(t, upstream, "config", "user.email", "test@example.com")
 			writeFileDiffFile(t, upstream, ".detent/skills/foo.md", "v2 upstream\n")
-			runGit(t, upstream, "add", ".detent/skills/foo.md")
-			runGit(t, upstream, "commit", "-m", "upstream commit B touching .detent")
-			runGit(t, upstream, "push", "origin", "develop")
-			commitB := strings.TrimSpace(runGit(t, upstream, "rev-parse", "HEAD"))
+			gitfixture.Git(t, upstream, "add", ".detent/skills/foo.md")
+			gitfixture.Git(t, upstream, "commit", "-m", "upstream commit B touching .detent")
+			gitfixture.Git(t, upstream, "push", "origin", "develop")
+			commitB := strings.TrimSpace(gitfixture.Git(t, upstream, "rev-parse", "HEAD"))
 
 			switch tt.mode {
 			case "merge":
-				runGit(t, dir, "fetch", "origin", "develop")
-				runGit(t, dir, "merge", "--no-ff", "-m", "merge origin/develop", "origin/develop")
+				gitfixture.Git(t, dir, "fetch", "origin", "develop")
+				gitfixture.Git(t, dir, "merge", "--no-ff", "-m", "merge origin/develop", "origin/develop")
 			case "rebase":
-				runGit(t, dir, "fetch", "origin", "develop")
-				runGit(t, dir, "rebase", "origin/develop")
+				gitfixture.Git(t, dir, "fetch", "origin", "develop")
+				gitfixture.Git(t, dir, "rebase", "origin/develop")
 			case "unverified_local_ref":
 				writeFileDiffFile(t, dir, ".detent/skills/local.md", "local edit\n")
-				runGit(t, dir, "add", ".detent/skills/local.md")
-				runGit(t, dir, "commit", "-m", "local worker commit")
-				localSHA := strings.TrimSpace(runGit(t, dir, "rev-parse", "HEAD"))
-				runGit(t, dir, "update-ref", "refs/remotes/origin/develop", localSHA)
+				gitfixture.Git(t, dir, "add", ".detent/skills/local.md")
+				gitfixture.Git(t, dir, "commit", "-m", "local worker commit")
+				localSHA := strings.TrimSpace(gitfixture.Git(t, dir, "rev-parse", "HEAD"))
+				gitfixture.Git(t, dir, "update-ref", "refs/remotes/origin/develop", localSHA)
 				writeFileDiffFile(t, dir, "app.go", "package app\n\nfunc Feature() int { return 2 }\n")
-				runGit(t, dir, "add", "app.go")
-				runGit(t, dir, "commit", "-m", "follow-up commit")
+				gitfixture.Git(t, dir, "add", "app.go")
+				gitfixture.Git(t, dir, "commit", "-m", "follow-up commit")
 			}
 
-			head := strings.TrimSpace(runGit(t, dir, "rev-parse", "HEAD"))
+			head := strings.TrimSpace(gitfixture.Git(t, dir, "rev-parse", "HEAD"))
 			advanced := AdvanceDiffBase(t.Context(), dir, commitA, "develop", head)
 			wantBase := commitA
 			if tt.wantAdvance {
@@ -404,18 +407,18 @@ func TestAdvanceDiffBaseAfterUpstreamMergeOrRebase(t *testing.T) {
 				t.Fatalf("AdvanceDiffBase() = %q, want %q", advanced, wantBase)
 			}
 
-			diffs, err := GitCommitFileDiffs(t.Context(), dir, advanced, head, 1<<20)
+			diffs, err := CommitFileDiffs(t.Context(), dir, advanced, head, 1<<20)
 			if err != nil {
-				t.Fatalf("GitCommitFileDiffs() error: %v", err)
+				t.Fatalf("CommitFileDiffs() error: %v", err)
 			}
 			if diffs.BaseSHA != wantBase {
-				t.Fatalf("GitCommitFileDiffs().BaseSHA = %q, want %q", diffs.BaseSHA, wantBase)
+				t.Fatalf("CommitFileDiffs().BaseSHA = %q, want %q", diffs.BaseSHA, wantBase)
 			}
 
-			capture, err := CaptureChangeSource(t.Context(), dir, diffs.BaseSHA, diffs.HeadSHA)
+			capture, err := changesource.Capture(t.Context(), dir, diffs.BaseSHA, diffs.HeadSHA)
 			if tt.wantCaptureErr {
-				if !errors.Is(err, ErrCheckpointUnsafe) {
-					t.Fatalf("CaptureChangeSource() error = %v, want %v", err, ErrCheckpointUnsafe)
+				if !errors.Is(err, checkpoint.ErrUnsafe) {
+					t.Fatalf("CaptureChangeSource() error = %v, want %v", err, checkpoint.ErrUnsafe)
 				}
 				if tt.wantErrContains != "" && !strings.Contains(err.Error(), tt.wantErrContains) {
 					t.Fatalf("CaptureChangeSource() error = %q, want substring %q", err.Error(), tt.wantErrContains)
@@ -426,7 +429,7 @@ func TestAdvanceDiffBaseAfterUpstreamMergeOrRebase(t *testing.T) {
 				t.Fatalf("CaptureChangeSource() unexpected error: %v", err)
 			}
 			if len(diffs.Files) != 1 || diffs.Files[0].Path != "app.go" {
-				t.Fatalf("GitCommitFileDiffs().Files = %+v, want only app.go", diffs.Files)
+				t.Fatalf("CommitFileDiffs().Files = %+v, want only app.go", diffs.Files)
 			}
 			if err := capture.Source.Validate(diffs.BaseSHA, diffs.HeadSHA, capture.Bundle); err != nil {
 				t.Fatalf("capture.Source.Validate() error: %v", err)

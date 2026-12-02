@@ -1,4 +1,4 @@
-package workspace
+package landing
 
 import (
 	"context"
@@ -73,7 +73,7 @@ func TestResolveLandingReviewThreads(t *testing.T) {
 	const earlier = "2222222222222222222222222222222222222222"
 	surfacedEarlier := "Detent surfaced this conversation to Rework.\n\n<!-- detent:surfaced " + earlier + " -->"
 	surfacedNow := "<!-- detent:surfaced " + head + " -->"
-	conversation := refuse(LandRefusalProtected, ReviewConversationsRefusalText+" GitHub refused the merge")
+	conversation := Refuse(LandRefusalProtected, ReviewConversationsRefusalText+" GitHub refused the merge")
 	overflowPages := make([]string, landingReviewThreadPages)
 	for i := range overflowPages {
 		overflowPages[i] = reviewThreadsPage(strconv.Itoa(i))
@@ -182,7 +182,7 @@ func TestResolveLandingReviewThreads(t *testing.T) {
 		},
 		{
 			name:    "other protected refusals pass through untouched",
-			refusal: refuse(LandRefusalProtected, "required reviews"),
+			refusal: Refuse(LandRefusalProtected, "required reviews"),
 			client:  &reviewThreadClient{},
 		},
 		{

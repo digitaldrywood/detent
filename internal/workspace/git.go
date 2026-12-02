@@ -11,8 +11,6 @@ type CommandError = gitexec.CommandError
 const workspaceCommandWaitDelay = gitexec.WaitDelay
 const defaultGitRemote = gitexec.DefaultRemote
 
-var detentHandoffDiffExcludes = gitexec.HandoffDiffExcludes
-
 func runGitAt(ctx context.Context, dir string, args ...string) (string, error) {
 	return gitexec.Run(ctx, dir, args...)
 }

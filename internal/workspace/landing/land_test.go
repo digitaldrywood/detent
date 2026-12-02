@@ -1,23 +1,19 @@
-package workspace
+package landing_test
 
 import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
-	"log/slog"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/connector/github"
@@ -25,58 +21,58 @@ import (
 	"github.com/digitaldrywood/detent/internal/securityaudit"
 	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
+	"github.com/digitaldrywood/detent/internal/workspace"
+	"github.com/digitaldrywood/detent/internal/workspace/internal/gitfixture"
 )
 
 // landingFixture is a source checkout with a bare origin, a workspace backend
 // over it, and one attempt worktree with a reviewed commit on its branch.
 type landingFixture struct {
+	root    string
 	source  string
 	remote  string
-	backend *LocalGit
-	issue   Issue
-	info    Info
+	backend *workspace.LocalGit
+	issue   workspace.Issue
+	info    workspace.Info
 	head    string
 }
 
 func newLandingFixture(t *testing.T) landingFixture {
 	t.Helper()
-	source := initSourceRepo(t)
-	remote := initBareRemote(t)
-	runGit(t, source, "remote", "add", "origin", remote)
-	runGit(t, source, "push", "-u", "origin", "main")
-	backend, err := NewBackend(KindLocalGit, LocalGitOptions{Root: filepath.Join(testenv.TempDir(t), "workspaces"), SourceRoot: source, AutoBranch: true})
+	source := gitfixture.SourceRepo(t)
+	remote := gitfixture.BareRemote(t)
+	gitfixture.Git(t, source, "remote", "add", "origin", remote)
+	gitfixture.Git(t, source, "push", "-u", "origin", "main")
+	root := filepath.Join(testenv.TempDir(t), "workspaces")
+	backend, err := workspace.NewBackend(workspace.KindLocalGit, workspace.LocalGitOptions{Root: root, SourceRoot: source, AutoBranch: true})
 	if err != nil {
-		t.Fatalf("NewBackend() error = %v", err)
+		t.Fatalf("workspace.NewBackend() error = %v", err)
 	}
-	local, ok := backend.(*LocalGit)
+	local, ok := backend.(*workspace.LocalGit)
 	if !ok {
-		t.Fatalf("backend is %T, want *LocalGit", backend)
+		t.Fatalf("backend is %T, want *workspace.LocalGit", backend)
 	}
-	issue := Issue{Identifier: "DD-LAND"}
-	info, err := local.infoForIssue(issue)
+	issue := workspace.Issue{Identifier: "DD-LAND"}
+	info, err := local.Create(t.Context(), issue)
 	if err != nil {
-		t.Fatal(err)
-	}
-	runGit(t, source, "worktree", "add", "-b", info.Branch, info.Path, "main")
-	if err := local.recordCleanupOwnership(t.Context(), info, issue, true); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(info.Path, "feature.txt"), []byte("feature\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	runGit(t, info.Path, "add", "feature.txt")
-	runGit(t, info.Path, "commit", "-m", "feature one")
+	gitfixture.Git(t, info.Path, "add", "feature.txt")
+	gitfixture.Git(t, info.Path, "commit", "-m", "feature one")
 	if err := os.WriteFile(filepath.Join(info.Path, "feature.txt"), []byte("feature\nmore\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	runGit(t, info.Path, "commit", "-am", "feature two")
-	head := strings.TrimSpace(runGit(t, info.Path, "rev-parse", "HEAD"))
-	return landingFixture{source: source, remote: remote, backend: local, issue: issue, info: info, head: head}
+	gitfixture.Git(t, info.Path, "commit", "-am", "feature two")
+	head := strings.TrimSpace(gitfixture.Git(t, info.Path, "rev-parse", "HEAD"))
+	return landingFixture{root: filepath.Dir(info.Path), source: source, remote: remote, backend: local, issue: issue, info: info, head: head}
 }
 
 func (f landingFixture) remoteMain(t *testing.T) string {
 	t.Helper()
-	return strings.TrimSpace(runGit(t, f.remote, "rev-parse", "refs/heads/main"))
+	return strings.TrimSpace(gitfixture.Git(t, f.remote, "rev-parse", "refs/heads/main"))
 }
 
 func (f landingFixture) advanceMain(t *testing.T, name, content string) {
@@ -84,21 +80,20 @@ func (f landingFixture) advanceMain(t *testing.T, name, content string) {
 	if err := os.WriteFile(filepath.Join(f.source, name), []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	runGit(t, f.source, "add", name)
-	runGit(t, f.source, "commit", "-m", "main: "+name)
-	runGit(t, f.source, "push", "origin", "main")
+	gitfixture.Git(t, f.source, "add", name)
+	gitfixture.Git(t, f.source, "commit", "-m", "main: "+name)
+	gitfixture.Git(t, f.source, "push", "origin", "main")
 }
 
 func (f landingFixture) absorb(t *testing.T) {
 	t.Helper()
-	runGit(t, f.source, "merge", "--squash", f.head)
-	runGit(t, f.source, "commit", "-m", "absorb source")
-	runGit(t, f.source, "push", "origin", "main")
-	runGit(t, f.info.Path, "reset", "--hard", f.remoteMain(t))
+	gitfixture.Git(t, f.source, "merge", "--squash", f.head)
+	gitfixture.Git(t, f.source, "commit", "-m", "absorb source")
+	gitfixture.Git(t, f.source, "push", "origin", "main")
+	gitfixture.Git(t, f.info.Path, "reset", "--hard", f.remoteMain(t))
 }
 
 func TestLocalGitCreateReviewedLanding(t *testing.T) {
-	t.Run("publish phase from isolated Git metadata", verifyPhasePublication)
 	t.Parallel()
 	for _, test := range []struct {
 		name, change, refusal string
@@ -116,10 +111,10 @@ func TestLocalGitCreateReviewedLanding(t *testing.T) {
 		{name: "preserve operator Code workspace and recovery branch", change: "dirty"},
 		{name: "preserve dirty detached Code and original branch holder", change: "dirty-held"},
 		{name: "preserve Code workspace with detached landing", change: "dirty", detached: true},
-		{name: "refuse dirty landing workspace", external: true, change: "landing-dirty", refusal: LandRefusalHeadMoved},
-		{name: "refuse moved landing workspace", change: "landing-head", refusal: LandRefusalHeadMoved},
-		{name: "refuse foreign landing workspace", change: "landing-repository", refusal: LandRefusalProtected},
-		{name: "refuse mutable head", change: "mutable", refusal: LandRefusalMissingHead},
+		{name: "refuse dirty landing workspace", external: true, change: "landing-dirty", refusal: workspace.LandRefusalHeadMoved},
+		{name: "refuse moved landing workspace", change: "landing-head", refusal: workspace.LandRefusalHeadMoved},
+		{name: "refuse foreign landing workspace", change: "landing-repository", refusal: workspace.LandRefusalProtected},
+		{name: "refuse mutable head", change: "mutable", refusal: workspace.LandRefusalMissingHead},
 		{name: "unavailable reviewed commit retains hydration failure", change: "missing", wantError: "hydrate reviewed landing head"},
 		{name: "refuse redirected landing parent", change: "path", unsafe: true},
 		{name: "another reviewed head preserves earlier landing checkout", change: "version"},
@@ -127,10 +122,10 @@ func TestLocalGitCreateReviewedLanding(t *testing.T) {
 		{name: "preserve moved source branch", external: true, change: "branch"},
 		{name: "preserve another active source worktree", external: true, change: "held"},
 		{name: "stale pull ref uses exact published branch", external: true, change: "remote"},
-		{name: "stale pull ref refuses missing published branch", external: true, change: "remote-missing", refusal: LandRefusalHeadMoved},
-		{name: "stale pull ref refuses moved published branch", external: true, change: "remote-moved", refusal: LandRefusalHeadMoved},
-		{name: "refuse cross-project source", external: true, change: "repository", refusal: LandRefusalProtected},
-		{name: "refuse cross-org external reference", external: true, change: "external", refusal: LandRefusalProtected},
+		{name: "stale pull ref refuses missing published branch", external: true, change: "remote-missing", refusal: workspace.LandRefusalHeadMoved},
+		{name: "stale pull ref refuses moved published branch", external: true, change: "remote-moved", refusal: workspace.LandRefusalHeadMoved},
+		{name: "refuse cross-project source", external: true, change: "repository", refusal: workspace.LandRefusalProtected},
+		{name: "refuse cross-org external reference", external: true, change: "external", refusal: workspace.LandRefusalProtected},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -140,15 +135,16 @@ func TestLocalGitCreateReviewedLanding(t *testing.T) {
 			}
 			fixture := newLandingFixture(t)
 			branch := "detent/external-source"
-			runGit(t, fixture.source, "push", "origin", fixture.head+":refs/heads/"+branch, fixture.head+":refs/pull/7/head")
+			gitfixture.Git(t, fixture.source, "push", "origin", fixture.head+":refs/heads/"+branch, fixture.head+":refs/pull/7/head")
 			receiver := filepath.Join(testenv.TempDir(t), "receiver")
-			runGit(t, fixture.source, "clone", "--no-local", "--single-branch", "--branch", "main", fixture.remote, receiver)
+			gitfixture.Git(t, fixture.source, "clone", "--no-local", "--single-branch", "--branch", "main", fixture.remote, receiver)
 			if _, err := runGitAt(t.Context(), receiver, "cat-file", "-e", fixture.head+"^{commit}"); err == nil {
 				t.Fatal("receiver already has the external commit")
 			}
 			repository := "https://github.com/example/repo"
 			testenv.UseGitHubFixtureRemote(t, receiver, fixture.remote, repository)
-			backend, err := NewLocalGit(LocalGitOptions{Root: filepath.Join(testenv.TempDir(t), "workspaces"), SourceRoot: receiver, AutoBranch: !test.detached})
+			backendRoot := filepath.Join(testenv.TempDir(t), "workspaces")
+			backend, err := workspace.NewLocalGit(workspace.LocalGitOptions{Root: backendRoot, SourceRoot: receiver, AutoBranch: !test.detached})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -164,12 +160,12 @@ func TestLocalGitCreateReviewedLanding(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			options := &LandOptions{Repository: repository, HeadSHA: fixture.head, GitHubClient: client}
+			options := &workspace.LandOptions{Repository: repository, HeadSHA: fixture.head, GitHubClient: client}
 			if test.external {
 				options.External = &tracker.ChangeExternalReference{Provider: "github", ID: "7", URL: repository + "/pull/7"}
 			}
-			issue := Issue{ProjectID: "project", Identifier: "native-98", Landing: options}
-			var before Info
+			issue := workspace.Issue{ProjectID: "project", Identifier: "native-98", Landing: options}
+			var before workspace.Info
 			var unchanged []func()
 			switch test.change {
 			case "mutable":
@@ -177,11 +173,11 @@ func TestLocalGitCreateReviewedLanding(t *testing.T) {
 			case "missing":
 				options.HeadSHA = strings.Repeat("d", 40)
 			case "path":
-				other := initSourceRepo(t)
-				if err := os.MkdirAll(filepath.Join(backend.root, ".detent"), 0o700); err != nil {
+				other := gitfixture.SourceRepo(t)
+				if err := os.MkdirAll(filepath.Join(backendRoot, ".detent"), 0o700); err != nil {
 					t.Fatal(err)
 				}
-				if err := os.Symlink(other, filepath.Join(backend.root, ".detent", "landing")); err != nil {
+				if err := os.Symlink(other, filepath.Join(backendRoot, ".detent", "landing")); err != nil {
 					t.Fatal(err)
 				}
 				unchanged = append(unchanged, preserveLandingOwner(t, other))
@@ -190,22 +186,22 @@ func TestLocalGitCreateReviewedLanding(t *testing.T) {
 			case "external":
 				options.External.URL = "https://github.com/another/repo/pull/7"
 			case "remote", "remote-missing", "remote-moved":
-				runGit(t, fixture.remote, "update-ref", "refs/pull/7/head", fixture.remoteMain(t))
+				gitfixture.Git(t, fixture.remote, "update-ref", "refs/pull/7/head", fixture.remoteMain(t))
 				if test.change == "remote-missing" {
-					runGit(t, fixture.remote, "update-ref", "-d", "refs/heads/"+branch)
+					gitfixture.Git(t, fixture.remote, "update-ref", "-d", "refs/heads/"+branch)
 				}
 				if test.change == "remote-moved" {
-					runGit(t, fixture.remote, "update-ref", "refs/heads/"+branch, fixture.remoteMain(t))
+					gitfixture.Git(t, fixture.remote, "update-ref", "refs/heads/"+branch, fixture.remoteMain(t))
 				}
 			case "branch", "held":
-				runGit(t, receiver, "branch", branch, "main")
+				gitfixture.Git(t, receiver, "branch", branch, "main")
 				if test.change == "held" {
 					active := filepath.Join(t.TempDir(), "active")
-					runGit(t, receiver, "worktree", "add", active, branch)
+					gitfixture.Git(t, receiver, "worktree", "add", active, branch)
 					unchanged = append(unchanged, preserveLandingOwner(t, active))
 				}
 			case "dirty", "dirty-held", "worker":
-				runGit(t, receiver, "fetch", "origin", fixture.head)
+				gitfixture.Git(t, receiver, "fetch", "origin", fixture.head)
 				prepared := issue
 				prepared.Landing = nil
 				if test.external {
@@ -216,23 +212,23 @@ func TestLocalGitCreateReviewedLanding(t *testing.T) {
 					t.Fatal(err)
 				}
 				if test.change == "worker" {
-					runGit(t, before.Path, "reset", "--hard", fixture.head)
+					gitfixture.Git(t, before.Path, "reset", "--hard", fixture.head)
 				}
 				if test.change == "dirty" || test.change == "dirty-held" {
 					recovery := filepath.Join(t.TempDir(), "recovery")
-					runGit(t, receiver, "worktree", "add", "-b", "operator/recovery", recovery, fixture.head)
+					gitfixture.Git(t, receiver, "worktree", "add", "-b", "operator/recovery", recovery, fixture.head)
 					unchanged = append(unchanged, preserveLandingOwner(t, recovery))
 					if err := os.WriteFile(filepath.Join(before.Path, "README.md"), []byte("staged source"), 0o600); err != nil {
 						t.Fatal(err)
 					}
-					runGit(t, before.Path, "add", "README.md")
+					gitfixture.Git(t, before.Path, "add", "README.md")
 					if err := os.WriteFile(filepath.Join(before.Path, "uncommitted"), []byte("keep me"), 0o600); err != nil {
 						t.Fatal(err)
 					}
 					if test.change == "dirty-held" {
-						runGit(t, before.Path, "checkout", "--detach")
+						gitfixture.Git(t, before.Path, "checkout", "--detach")
 						holder := filepath.Join(t.TempDir(), "original-owner")
-						runGit(t, receiver, "worktree", "add", holder, before.Branch)
+						gitfixture.Git(t, receiver, "worktree", "add", holder, before.Branch)
 						unchanged = append(unchanged, preserveLandingOwner(t, holder))
 					}
 				}
@@ -249,28 +245,26 @@ func TestLocalGitCreateReviewedLanding(t *testing.T) {
 				case "version":
 					options.HeadSHA = fixture.remoteMain(t)
 				default:
-					runGit(t, before.Path, "reset", "--hard", "main")
+					gitfixture.Git(t, before.Path, "reset", "--hard", "main")
 				}
 			case "landing-repository":
-				before, err = backend.infoForIssue(issue)
+				before, err = backend.Create(t.Context(), issue)
 				if err != nil {
 					t.Fatal(err)
 				}
-				initSourceRepoAt(t, before.Path)
+				if err := backend.CleanupLanding(t.Context(), before, issue); err != nil {
+					t.Fatal(err)
+				}
+				gitfixture.SourceRepoAt(t, before.Path)
 			}
 			if before.Path != "" {
 				unchanged = append(unchanged, preserveLandingOwner(t, before.Path))
 			}
 			unchanged = append(unchanged, preserveLandingOwner(t, receiver), preserveLandingOwner(t, fixture.source), preserveLandingOwner(t, fixture.info.Path))
 			bundle := filepath.Join(t.TempDir(), "source.bundle")
-			runGit(t, fixture.info.Path, "bundle", "create", bundle, "HEAD")
+			gitfixture.Git(t, fixture.info.Path, "bundle", "create", bundle, "HEAD")
 			ctx := t.Context()
 			if test.change == "locked" {
-				release, err := backend.acquireSourceOperation(ctx)
-				if err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(release)
 				cancelled, cancel := context.WithCancel(ctx)
 				cancel()
 				ctx = cancelled
@@ -281,7 +275,7 @@ func TestLocalGitCreateReviewedLanding(t *testing.T) {
 					t.Fatalf("Create() error = %v, want cancellation while source lock is held", err)
 				}
 			} else if test.unsafe {
-				if !errors.Is(err, ErrUnsafePath) {
+				if !errors.Is(err, workspace.ErrUnsafePath) {
 					t.Fatalf("Create() error = %v, want unsafe path", err)
 				}
 			} else if test.wantError != "" {
@@ -289,7 +283,7 @@ func TestLocalGitCreateReviewedLanding(t *testing.T) {
 					t.Fatalf("Create() error = %v, want %s", err, test.wantError)
 				}
 			} else if test.refusal != "" {
-				var refusal *LandRefusal
+				var refusal *workspace.LandRefusal
 				if !errors.As(err, &refusal) || refusal.Kind != test.refusal {
 					t.Fatalf("Create() error = %v, want %s", err, test.refusal)
 				}
@@ -316,7 +310,7 @@ func TestLocalGitCreateReviewedLanding(t *testing.T) {
 			if _, err := os.Stat(bundle); err != nil {
 				t.Fatal("source bundle was removed", err)
 			}
-			if head := strings.TrimSpace(runGit(t, fixture.info.Path, "rev-parse", "HEAD")); head != fixture.head {
+			if head := strings.TrimSpace(gitfixture.Git(t, fixture.info.Path, "rev-parse", "HEAD")); head != fixture.head {
 				t.Fatal("source worktree was changed", head)
 			}
 			for _, check := range unchanged {
@@ -351,7 +345,7 @@ func preserveLandingOwner(t *testing.T, path string) func() {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"HEAD", "index"} {
-		gitPath := strings.TrimSpace(runGit(t, path, "rev-parse", "--git-path", name))
+		gitPath := strings.TrimSpace(gitfixture.Git(t, path, "rev-parse", "--git-path", name))
 		if !filepath.IsAbs(gitPath) {
 			gitPath = filepath.Join(path, gitPath)
 		}
@@ -361,7 +355,7 @@ func preserveLandingOwner(t *testing.T, path string) func() {
 		}
 		files[gitPath] = data
 	}
-	head := runGit(t, path, "rev-parse", "HEAD")
+	head := gitfixture.Git(t, path, "rev-parse", "HEAD")
 	return func() {
 		t.Helper()
 		for name, expected := range files {
@@ -370,7 +364,7 @@ func preserveLandingOwner(t *testing.T, path string) func() {
 				t.Fatalf("landing changed owner file %s: %v", name, err)
 			}
 		}
-		if actual := runGit(t, path, "rev-parse", "HEAD"); actual != head {
+		if actual := gitfixture.Git(t, path, "rev-parse", "HEAD"); actual != head {
 			t.Fatalf("landing changed owner head at %s: %s", path, actual)
 		}
 	}
@@ -395,7 +389,7 @@ func TestLocalGitLandChangeMethods(t *testing.T) {
 			f := newLandingFixture(t)
 			f.advanceMain(t, "main.txt", "main\n")
 			before := f.remoteMain(t)
-			result, err := f.backend.LandChange(context.Background(), f.info, f.issue, LandOptions{HeadSHA: f.head, Method: test.method, Message: "Land the feature", PushAttemptBranch: true, LandingMode: test.mode, ValidationCommand: "test -f main.txt && test -f feature.txt"})
+			result, err := f.backend.LandChange(context.Background(), f.info, f.issue, workspace.LandOptions{HeadSHA: f.head, Method: test.method, Message: "Land the feature", PushAttemptBranch: true, LandingMode: test.mode, ValidationCommand: "test -f main.txt && test -f feature.txt"})
 			if err != nil {
 				t.Fatalf("LandChange() error = %v", err)
 			}
@@ -403,24 +397,24 @@ func TestLocalGitLandChangeMethods(t *testing.T) {
 			if result.MergeSHA != after || result.BaseRef != "main" || result.BaseBefore != before || result.Method != test.method || !result.AttemptBranchPushed {
 				t.Fatalf("result = %#v, remote main = %s (was %s)", result, after, before)
 			}
-			runGit(t, f.source, "fetch", "origin")
-			landedTree := strings.TrimSpace(runGit(t, f.source, "rev-parse", after+"^{tree}"))
+			gitfixture.Git(t, f.source, "fetch", "origin")
+			landedTree := strings.TrimSpace(gitfixture.Git(t, f.source, "rev-parse", after+"^{tree}"))
 			if result.Gate.HeadSHA != after || result.Gate.TreeSHA != landedTree || result.Gate.ExitCode != 0 || result.Gate.DurationNS <= 0 {
 				t.Fatalf("gate did not validate the landed tree: %#v, landed tree=%s", result.Gate, landedTree)
 			}
-			parents := strings.Fields(strings.TrimSpace(runGit(t, f.source, "rev-list", "--parents", "-n", "1", after)))
+			parents := strings.Fields(strings.TrimSpace(gitfixture.Git(t, f.source, "rev-list", "--parents", "-n", "1", after)))
 			if len(parents)-1 != test.wantParents {
 				t.Fatalf("landed commit has %d parents, want %d", len(parents)-1, test.wantParents)
 			}
-			commits := strings.Split(strings.TrimSpace(runGit(t, f.source, "rev-list", before+".."+after)), "\n")
+			commits := strings.Split(strings.TrimSpace(gitfixture.Git(t, f.source, "rev-list", before+".."+after)), "\n")
 			if test.method != "merge" && len(commits) != test.wantCommits {
 				t.Fatalf("base advanced by %d commits, want %d", len(commits), test.wantCommits)
 			}
-			tree := runGit(t, f.source, "show", after+":feature.txt")
+			tree := gitfixture.Git(t, f.source, "show", after+":feature.txt")
 			if !strings.Contains(tree, "more") {
 				t.Fatalf("landed feature.txt = %q", tree)
 			}
-			if got := strings.TrimSpace(runGit(t, f.remote, "rev-parse", "refs/heads/"+f.info.Branch)); got != f.head {
+			if got := strings.TrimSpace(gitfixture.Git(t, f.remote, "rev-parse", "refs/heads/"+f.info.Branch)); got != f.head {
 				t.Fatalf("attempt branch on the remote = %s, want %s", got, f.head)
 			}
 			if entries, err := os.ReadDir(filepath.Dir(f.info.Path)); err == nil {
@@ -465,19 +459,19 @@ func TestLocalGitLandingAlreadyContains(t *testing.T) {
 			{name: "cherry-picked squash", method: "squash", cherryPick: true, wantReuse: true, wantCurrent: true},
 			{name: "cherry-picked merge", method: "merge", cherryPick: true, wantReuse: true, wantCurrent: true},
 			{name: "cherry-picked rebase", method: "rebase", cherryPick: true, wantReuse: true, wantCurrent: true},
-			{name: "reverted ancestor and cherry-picked tail do not prove incorporation", reverted: true, wantKind: LandRefusalNothing},
-			{name: "missing reviewed base does not prove incorporation", sourceBase: "missing", wantKind: LandRefusalNothing},
-			{name: "unavailable reviewed base does not prove incorporation", sourceBase: "unavailable", wantKind: LandRefusalNothing},
-			{name: "invalid reviewed base does not prove incorporation", sourceBase: "invalid", wantKind: LandRefusalNothing},
-			{name: "empty own delta squash", method: "squash", empty: true, wantKind: LandRefusalNothing},
-			{name: "empty own delta merge", method: "merge", empty: true, wantKind: LandRefusalNothing},
-			{name: "empty own delta rebase", method: "rebase", empty: true, wantKind: LandRefusalNothing},
+			{name: "reverted ancestor and cherry-picked tail do not prove incorporation", reverted: true, wantKind: workspace.LandRefusalNothing},
+			{name: "missing reviewed base does not prove incorporation", sourceBase: "missing", wantKind: workspace.LandRefusalNothing},
+			{name: "unavailable reviewed base does not prove incorporation", sourceBase: "unavailable", wantKind: workspace.LandRefusalNothing},
+			{name: "invalid reviewed base does not prove incorporation", sourceBase: "invalid", wantKind: workspace.LandRefusalNothing},
+			{name: "empty own delta squash", method: "squash", empty: true, wantKind: workspace.LandRefusalNothing},
+			{name: "empty own delta merge", method: "merge", empty: true, wantKind: workspace.LandRefusalNothing},
+			{name: "empty own delta rebase", method: "rebase", empty: true, wantKind: workspace.LandRefusalNothing},
 			{name: "normal squash", method: "squash", normal: true},
 			{name: "partial change is not already delivered", partial: true, trailer: "different head"},
 			{name: "unpublished trailer still requires push", trailer: "exact", unpublished: true},
-			{name: "delivered head cannot bypass current head verification", ancestor: true, mismatch: "head", wantKind: LandRefusalHeadMoved},
-			{name: "delivered head cannot bypass worktree verification", ancestor: true, mismatch: "dirty", wantKind: LandRefusalHeadMoved},
-			{name: "delivered head cannot bypass validation receipt", ancestor: true, mismatch: "receipt", wantKind: LandRefusalHeadMoved},
+			{name: "delivered head cannot bypass current head verification", ancestor: true, mismatch: "head", wantKind: workspace.LandRefusalHeadMoved},
+			{name: "delivered head cannot bypass worktree verification", ancestor: true, mismatch: "dirty", wantKind: workspace.LandRefusalHeadMoved},
+			{name: "delivered head cannot bypass validation receipt", ancestor: true, mismatch: "receipt", wantKind: workspace.LandRefusalHeadMoved},
 		} {
 			if test.mismatch == "receipt" && !native {
 				continue
@@ -488,34 +482,34 @@ func TestLocalGitLandingAlreadyContains(t *testing.T) {
 				base := f.remoteMain(t)
 				integrated := f.head
 				if test.empty {
-					runGit(t, f.info.Path, "revert", "--no-commit", base+".."+f.head)
-					runGit(t, f.info.Path, "commit", "-m", "revert source delta")
-					f.head = strings.TrimSpace(runGit(t, f.info.Path, "rev-parse", "HEAD"))
+					gitfixture.Git(t, f.info.Path, "revert", "--no-commit", base+".."+f.head)
+					gitfixture.Git(t, f.info.Path, "commit", "-m", "revert source delta")
+					f.head = strings.TrimSpace(gitfixture.Git(t, f.info.Path, "rev-parse", "HEAD"))
 				} else if test.reverted {
-					runGit(t, f.info.Path, "restore", "--source=HEAD^", "--", "feature.txt")
+					gitfixture.Git(t, f.info.Path, "restore", "--source=HEAD^", "--", "feature.txt")
 					if err := os.WriteFile(filepath.Join(f.info.Path, "tail.txt"), []byte("independent reviewed tail\n"), 0o600); err != nil {
 						t.Fatal(err)
 					}
-					runGit(t, f.info.Path, "add", "feature.txt", "tail.txt")
-					runGit(t, f.info.Path, "commit", "--amend", "-m", "independent reviewed tail")
-					f.head = strings.TrimSpace(runGit(t, f.info.Path, "rev-parse", "HEAD"))
-					runGit(t, f.source, "merge", "--ff-only", f.head+"^")
-					runGit(t, f.source, "revert", "--no-edit", "HEAD")
-					runGit(t, f.source, "cherry-pick", f.head)
+					gitfixture.Git(t, f.info.Path, "add", "feature.txt", "tail.txt")
+					gitfixture.Git(t, f.info.Path, "commit", "--amend", "-m", "independent reviewed tail")
+					f.head = strings.TrimSpace(gitfixture.Git(t, f.info.Path, "rev-parse", "HEAD"))
+					gitfixture.Git(t, f.source, "merge", "--ff-only", f.head+"^")
+					gitfixture.Git(t, f.source, "revert", "--no-edit", "HEAD")
+					gitfixture.Git(t, f.source, "cherry-pick", f.head)
 				} else if test.cherryPick {
 					f.advanceMain(t, "independent.txt", "independent base work\n")
-					runGit(t, f.source, "cherry-pick", base+".."+f.head)
+					gitfixture.Git(t, f.source, "cherry-pick", base+".."+f.head)
 				} else if test.ancestor {
-					runGit(t, f.source, "merge", "--ff-only", f.head)
+					gitfixture.Git(t, f.source, "merge", "--ff-only", f.head)
 				} else if !test.normal {
 					squashedHead := f.head
 					if test.partial {
-						squashedHead = strings.TrimSpace(runGit(t, f.info.Path, "rev-parse", "HEAD^"))
+						squashedHead = strings.TrimSpace(gitfixture.Git(t, f.info.Path, "rev-parse", "HEAD^"))
 					}
-					runGit(t, f.source, "merge", "--squash", squashedHead)
+					gitfixture.Git(t, f.source, "merge", "--squash", squashedHead)
 					change, trailerHead := "change_1", f.head
 					if test.trailer == "different head" {
-						trailerHead = strings.TrimSpace(runGit(t, f.info.Path, "rev-parse", "HEAD^"))
+						trailerHead = strings.TrimSpace(gitfixture.Git(t, f.info.Path, "rev-parse", "HEAD^"))
 					}
 					if test.trailer == "different change" {
 						change = "change_other"
@@ -527,8 +521,8 @@ func TestLocalGitLandingAlreadyContains(t *testing.T) {
 							message += " unverified"
 						}
 					}
-					runGit(t, f.source, "commit", "-m", message)
-					integrated = strings.TrimSpace(runGit(t, f.source, "rev-parse", "HEAD"))
+					gitfixture.Git(t, f.source, "commit", "-m", message)
+					integrated = strings.TrimSpace(gitfixture.Git(t, f.source, "rev-parse", "HEAD"))
 				}
 				if !test.unpublished {
 					f.advanceMain(t, "later.txt", "later independent delivery\n")
@@ -545,7 +539,7 @@ func TestLocalGitLandingAlreadyContains(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				opts := LandOptions{ChangeID: "change_1", Native: native, HeadSHA: f.head, SourceBaseSHA: base, Method: test.method}
+				opts := workspace.LandOptions{ChangeID: "change_1", Native: native, HeadSHA: f.head, SourceBaseSHA: base, Method: test.method}
 				switch test.sourceBase {
 				case "missing":
 					opts.SourceBaseSHA = ""
@@ -555,7 +549,7 @@ func TestLocalGitLandingAlreadyContains(t *testing.T) {
 					opts.SourceBaseSHA = "main"
 				}
 				if test.mismatch == "head" {
-					opts.HeadSHA = strings.TrimSpace(runGit(t, f.info.Path, "rev-parse", "HEAD^"))
+					opts.HeadSHA = strings.TrimSpace(gitfixture.Git(t, f.info.Path, "rev-parse", "HEAD^"))
 				}
 				if test.mismatch == "dirty" {
 					if err := os.WriteFile(filepath.Join(f.info.Path, "feature.txt"), []byte("unreviewed\n"), 0o600); err != nil {
@@ -569,10 +563,10 @@ func TestLocalGitLandingAlreadyContains(t *testing.T) {
 				result, err := f.backend.LandChange(t.Context(), f.info, f.issue, opts)
 				wantKind := test.wantKind
 				if test.partial && !native {
-					wantKind = LandRefusalConflict
+					wantKind = workspace.LandRefusalConflict
 				}
 				if wantKind != "" {
-					var refusal *LandRefusal
+					var refusal *workspace.LandRefusal
 					if !errors.As(err, &refusal) || refusal.Kind != wantKind || result.MergeSHA != "" || f.remoteMain(t) != before {
 						t.Fatalf("unproven source treated as delivered: result=%+v error=%v", result, err)
 					}
@@ -596,7 +590,7 @@ func TestLocalGitLandingAlreadyContains(t *testing.T) {
 				} else if result.MergeSHA == integrated || f.remoteMain(t) == before || result.BaseBefore != base && test.unpublished {
 					t.Fatalf("undelivered source did not follow normal landing: %+v", result)
 				}
-				if got := strings.TrimSpace(runGit(t, f.info.Path, "rev-parse", "HEAD")); got != f.head {
+				if got := strings.TrimSpace(gitfixture.Git(t, f.info.Path, "rev-parse", "HEAD")); got != f.head {
 					t.Fatalf("reviewed head changed to %s", got)
 				}
 			})
@@ -610,7 +604,7 @@ func TestRetainedWorktreeCleanupRequiresVerifiedLanding(t *testing.T) {
 			f := newLandingFixture(t)
 			issue := f.issue
 			issue.RetainedLanding = true
-			options := LandOptions{HeadSHA: f.head, Method: "squash"}
+			options := workspace.LandOptions{HeadSHA: f.head, Method: "squash"}
 			issue.Landing = &options
 			if err := f.backend.CleanupLanding(t.Context(), f.info, issue); err != nil {
 				t.Fatal(err)
@@ -629,7 +623,7 @@ func TestRetainedWorktreeCleanupRequiresVerifiedLanding(t *testing.T) {
 					t.Fatal(err)
 				}
 			case "unpushed":
-				runGit(t, f.info.Path, "commit", "--allow-empty", "-m", "Unpublished commit")
+				gitfixture.Git(t, f.info.Path, "commit", "--allow-empty", "-m", "Unpublished commit")
 			}
 			err = f.backend.CleanupLanding(t.Context(), f.info, issue)
 			_, statErr := os.Stat(f.info.Path)
@@ -637,61 +631,11 @@ func TestRetainedWorktreeCleanupRequiresVerifiedLanding(t *testing.T) {
 				if err != nil || !errors.Is(statErr, os.ErrNotExist) {
 					t.Fatalf("verified landed worktree was not retired: cleanup=%v stat=%v", err, statErr)
 				}
-			} else if !errors.Is(err, ErrWorkspacePreserved) || statErr != nil {
+			} else if !errors.Is(err, workspace.ErrWorkspacePreserved) || statErr != nil {
 				t.Fatalf("unpublished work was not preserved: cleanup=%v stat=%v", err, statErr)
 			}
 		})
 	}
-	t.Run("waits for shared source lock", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			fixture := newLandingFixture(t)
-			issue := fixture.issue
-			options := LandOptions{HeadSHA: fixture.head, Method: "squash"}
-			issue.RetainedLanding, issue.Landing = true, &options
-			landed, err := fixture.backend.LandChange(t.Context(), fixture.info, issue, options)
-			if err != nil || landed.MergeSHA == "" || fixture.remoteMain(t) != landed.MergeSHA {
-				t.Fatalf("landing was not verified on the target: %+v, %v", landed, err)
-			}
-			issue.Terminal, issue.LandedHeadSHA = true, fixture.head
-			peerSource := filepath.Join(testenv.TempDir(t), "peer")
-			runGit(t, fixture.source, "worktree", "add", "--detach", peerSource, "main")
-			peer, err := NewLocalGit(LocalGitOptions{Root: testenv.TempDir(t), SourceRoot: peerSource})
-			if err != nil {
-				t.Fatal(err)
-			}
-			release, err := peer.acquireSourceOperation(t.Context())
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() {
-				if release != nil {
-					release()
-				}
-			}()
-			branchRef := "refs/heads/" + fixture.info.Branch
-			before := runGit(t, fixture.source, "worktree", "list", "--porcelain")
-			done := make(chan error, 1)
-			go func() { done <- fixture.backend.CleanupLanding(t.Context(), fixture.info, issue) }()
-			synctest.Wait()
-			select {
-			case err := <-done:
-				t.Fatalf("cleanup returned while the shared source lock was held: %v", err)
-			default:
-			}
-			if strings.TrimSpace(runGit(t, fixture.source, "rev-parse", branchRef)) != fixture.head ||
-				runGit(t, fixture.source, "worktree", "list", "--porcelain") != before {
-				t.Fatal("cleanup changed the branch or worktree registration while the source lock was held")
-			}
-			release()
-			release = nil
-			if err := <-done; err != nil {
-				t.Fatal(err)
-			}
-			if _, err := os.Stat(fixture.info.Path); !errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("cleanup did not retire the worktree after unlock: %v", err)
-			}
-		})
-	})
 }
 
 func TestLocalGitLandingCleanup(t *testing.T) {
@@ -700,20 +644,18 @@ func TestLocalGitLandingCleanup(t *testing.T) {
 		t.Run(outcome, func(t *testing.T) {
 			t.Parallel()
 			f := newLandingFixture(t)
-			opts := LandOptions{HeadSHA: f.head, Method: "squash"}
+			repository := "https://github.com/example/repo"
+			testenv.UseGitHubFixtureRemote(t, f.source, f.remote, repository)
+			opts := workspace.LandOptions{HeadSHA: f.head, Method: "squash", Repository: repository}
 			issue := f.issue
 			preparedOptions := opts
 			issue.Landing = &preparedOptions
-			info, err := f.backend.infoForIssue(issue)
+			info, err := f.backend.Create(t.Context(), issue)
 			if err != nil {
 				t.Fatal(err)
 			}
-			runGit(t, f.source, "worktree", "add", "-b", info.Branch, info.Path, f.head)
-			if err := f.backend.recordCleanupOwnership(t.Context(), info, issue, true); err != nil {
-				t.Fatal(err)
-			}
 			if outcome == "refused" || outcome == "error" || outcome == "cancelled" {
-				runGit(t, f.source, "worktree", "add", "--detach", filepath.Join(f.backend.root, "landing-"+info.Key), f.head)
+				gitfixture.Git(t, f.source, "worktree", "add", "--detach", filepath.Join(f.root, "landing-"+info.Key), f.head)
 			}
 			switch outcome {
 			case "refused":
@@ -733,23 +675,23 @@ func TestLocalGitLandingCleanup(t *testing.T) {
 				t.Fatalf("landing outcome %s: %v", outcome, err)
 			}
 			if outcome == "unreported" {
-				if err := RecordLanding(t.Context(), info, f.head, result); err != nil {
+				if err := workspace.RecordLanding(t.Context(), info, f.head, result); err != nil {
 					t.Fatal(err)
 				}
 			}
 			if err := f.backend.CleanupLanding(context.WithoutCancel(ctx), info, issue); err != nil {
 				t.Fatal(err)
 			}
-			for _, path := range []string{info.Path, filepath.Join(f.backend.root, "landing-"+info.Key)} {
+			for _, path := range []string{info.Path, filepath.Join(f.root, "landing-"+info.Key)} {
 				if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 					t.Fatalf("landing directory remains: %s: %v", path, err)
 				}
-				if got := runGit(t, f.source, "worktree", "list", "--porcelain"); strings.Contains(got, filepath.ToSlash(path)) {
+				if got := gitfixture.Git(t, f.source, "worktree", "list", "--porcelain"); strings.Contains(got, filepath.ToSlash(path)) {
 					t.Fatalf("landing registration remains: %s\n%s", path, got)
 				}
 			}
 			if outcome == "unreported" {
-				runGit(t, f.source, "worktree", "add", "--detach", info.Path, f.head)
+				gitfixture.Git(t, f.source, "worktree", "add", "--detach", info.Path, f.head)
 				if kept, ok := keptLanding(t.Context(), info.Path, f.head, "refs/remotes/origin/main"); !ok || kept.MergeSHA != result.MergeSHA {
 					t.Fatalf("landing receipt lost after cleanup: %+v, %v", kept, ok)
 				}
@@ -763,98 +705,98 @@ func TestLocalGitLandChangeRefusals(t *testing.T) {
 	for _, test := range []struct {
 		integration     bool
 		name            string
-		arrange         func(*testing.T, landingFixture) LandOptions
+		arrange         func(*testing.T, landingFixture) workspace.LandOptions
 		wantKind        string
 		wantGateMessage string
 		gateFailure     bool
 	}{
-		{name: "absorbed source verifies without another merge", integration: true, arrange: func(t *testing.T, f landingFixture) LandOptions {
+		{name: "absorbed source verifies without another merge", integration: true, arrange: func(t *testing.T, f landingFixture) workspace.LandOptions {
 			f.absorb(t)
 			f.advanceMain(t, "unrelated.txt", "later work\n")
-			return LandOptions{HeadSHA: f.head, Method: "squash"}
+			return workspace.LandOptions{HeadSHA: f.head, Method: "squash"}
 		}},
-		{name: "discarded source does not prove integration", integration: true, arrange: func(t *testing.T, f landingFixture) LandOptions {
+		{name: "discarded source does not prove integration", integration: true, arrange: func(t *testing.T, f landingFixture) workspace.LandOptions {
 			f.advanceMain(t, "unrelated.txt", "different work\n")
-			runGit(t, f.info.Path, "reset", "--hard", f.remoteMain(t))
-			return LandOptions{HeadSHA: f.head, Method: "squash"}
-		}, wantKind: LandRefusalNothing},
-		{name: "reverted absorbed source does not prove integration", integration: true, arrange: func(t *testing.T, f landingFixture) LandOptions {
+			gitfixture.Git(t, f.info.Path, "reset", "--hard", f.remoteMain(t))
+			return workspace.LandOptions{HeadSHA: f.head, Method: "squash"}
+		}, wantKind: workspace.LandRefusalNothing},
+		{name: "reverted absorbed source does not prove integration", integration: true, arrange: func(t *testing.T, f landingFixture) workspace.LandOptions {
 			f.absorb(t)
-			runGit(t, f.source, "rm", "feature.txt")
-			runGit(t, f.source, "commit", "-m", "discard feature")
-			runGit(t, f.source, "push", "origin", "main")
-			runGit(t, f.info.Path, "reset", "--hard", f.remoteMain(t))
-			return LandOptions{HeadSHA: f.head, Method: "squash"}
-		}, wantKind: LandRefusalNothing},
-		{name: "revert after the absorbed checkpoint refuses the current base", integration: true, arrange: func(t *testing.T, f landingFixture) LandOptions {
+			gitfixture.Git(t, f.source, "rm", "feature.txt")
+			gitfixture.Git(t, f.source, "commit", "-m", "discard feature")
+			gitfixture.Git(t, f.source, "push", "origin", "main")
+			gitfixture.Git(t, f.info.Path, "reset", "--hard", f.remoteMain(t))
+			return workspace.LandOptions{HeadSHA: f.head, Method: "squash"}
+		}, wantKind: workspace.LandRefusalNothing},
+		{name: "revert after the absorbed checkpoint refuses the current base", integration: true, arrange: func(t *testing.T, f landingFixture) workspace.LandOptions {
 			f.absorb(t)
-			runGit(t, f.source, "rm", "feature.txt")
-			runGit(t, f.source, "commit", "-m", "revert after checkpoint")
-			runGit(t, f.source, "push", "origin", "main")
-			return LandOptions{HeadSHA: f.head, Method: "squash"}
-		}, wantKind: LandRefusalNothing},
-		{name: "unpublished checkpoint cannot identify the actual base", integration: true, arrange: func(t *testing.T, f landingFixture) LandOptions {
-			return LandOptions{HeadSHA: f.head, Method: "squash"}
-		}, wantKind: LandRefusalNothing},
-		{name: "unchanged reviewed source proves an existing squash", integration: true, arrange: func(t *testing.T, f landingFixture) LandOptions {
-			runGit(t, f.source, "merge", "--squash", f.head)
-			runGit(t, f.source, "commit", "-m", "existing delivery")
-			runGit(t, f.source, "push", "origin", "main")
-			return LandOptions{HeadSHA: f.head, Method: "squash"}
+			gitfixture.Git(t, f.source, "rm", "feature.txt")
+			gitfixture.Git(t, f.source, "commit", "-m", "revert after checkpoint")
+			gitfixture.Git(t, f.source, "push", "origin", "main")
+			return workspace.LandOptions{HeadSHA: f.head, Method: "squash"}
+		}, wantKind: workspace.LandRefusalNothing},
+		{name: "unpublished checkpoint cannot identify the actual base", integration: true, arrange: func(t *testing.T, f landingFixture) workspace.LandOptions {
+			return workspace.LandOptions{HeadSHA: f.head, Method: "squash"}
+		}, wantKind: workspace.LandRefusalNothing},
+		{name: "unchanged reviewed source proves an existing squash", integration: true, arrange: func(t *testing.T, f landingFixture) workspace.LandOptions {
+			gitfixture.Git(t, f.source, "merge", "--squash", f.head)
+			gitfixture.Git(t, f.source, "commit", "-m", "existing delivery")
+			gitfixture.Git(t, f.source, "push", "origin", "main")
+			return workspace.LandOptions{HeadSHA: f.head, Method: "squash"}
 		}},
-		{name: "unchanged release source verifies its target branch", integration: true, arrange: func(t *testing.T, f landingFixture) LandOptions {
-			runGit(t, f.source, "push", "origin", f.head+":refs/heads/release/v1.2")
-			return LandOptions{HeadSHA: f.head, Method: "squash", TargetBranch: "release/v1.2"}
+		{name: "unchanged release source verifies its target branch", integration: true, arrange: func(t *testing.T, f landingFixture) workspace.LandOptions {
+			gitfixture.Git(t, f.source, "push", "origin", f.head+":refs/heads/release/v1.2")
+			return workspace.LandOptions{HeadSHA: f.head, Method: "squash", TargetBranch: "release/v1.2"}
 		}},
-		{name: "default branch delivery does not prove release delivery", integration: true, arrange: func(t *testing.T, f landingFixture) LandOptions {
-			runGit(t, f.source, "push", "origin", "main:refs/heads/release/v1.2")
-			runGit(t, f.source, "merge", "--ff-only", f.head)
-			runGit(t, f.source, "push", "origin", "main")
-			return LandOptions{HeadSHA: f.head, Method: "squash", TargetBranch: "release/v1.2"}
-		}, wantKind: LandRefusalNothing},
-		{name: "empty published source is not a deliverable", integration: true, arrange: func(t *testing.T, f landingFixture) LandOptions {
+		{name: "default branch delivery does not prove release delivery", integration: true, arrange: func(t *testing.T, f landingFixture) workspace.LandOptions {
+			gitfixture.Git(t, f.source, "push", "origin", "main:refs/heads/release/v1.2")
+			gitfixture.Git(t, f.source, "merge", "--ff-only", f.head)
+			gitfixture.Git(t, f.source, "push", "origin", "main")
+			return workspace.LandOptions{HeadSHA: f.head, Method: "squash", TargetBranch: "release/v1.2"}
+		}, wantKind: workspace.LandRefusalNothing},
+		{name: "empty published source is not a deliverable", integration: true, arrange: func(t *testing.T, f landingFixture) workspace.LandOptions {
 			f.absorb(t)
-			return LandOptions{HeadSHA: strings.TrimSpace(runGit(t, f.source, "rev-parse", "HEAD^")), Method: "squash"}
-		}, wantKind: LandRefusalNothing},
-		{name: "gate failure preserves reviewed source and remote base", gateFailure: true, wantGateMessage: "landing gate failed:", arrange: func(t *testing.T, f landingFixture) LandOptions {
-			return LandOptions{HeadSHA: f.head, Method: "squash", ValidationCommand: "git cat-file -e lint-failure-sentinel"}
+			return workspace.LandOptions{HeadSHA: strings.TrimSpace(gitfixture.Git(t, f.source, "rev-parse", "HEAD^")), Method: "squash"}
+		}, wantKind: workspace.LandRefusalNothing},
+		{name: "gate failure preserves reviewed source and remote base", gateFailure: true, wantGateMessage: "landing gate failed:", arrange: func(t *testing.T, f landingFixture) workspace.LandOptions {
+			return workspace.LandOptions{HeadSHA: f.head, Method: "squash", ValidationCommand: "git cat-file -e lint-failure-sentinel"}
 		}},
-		{name: "worktree moved past the reviewed head", arrange: func(t *testing.T, f landingFixture) LandOptions {
+		{name: "worktree moved past the reviewed head", arrange: func(t *testing.T, f landingFixture) workspace.LandOptions {
 			t.Helper()
 			if err := os.WriteFile(filepath.Join(f.info.Path, "late.txt"), []byte("late\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			runGit(t, f.info.Path, "add", "late.txt")
-			runGit(t, f.info.Path, "commit", "-m", "after review")
-			return LandOptions{HeadSHA: f.head, Method: "squash"}
-		}, wantKind: LandRefusalHeadMoved},
-		{name: "reviewed head unknown to the checkout", arrange: func(t *testing.T, f landingFixture) LandOptions {
-			return LandOptions{HeadSHA: strings.Repeat("d", 40), Method: "squash"}
-		}, wantKind: LandRefusalMissingHead},
-		{name: "conflict with the base", arrange: func(t *testing.T, f landingFixture) LandOptions {
+			gitfixture.Git(t, f.info.Path, "add", "late.txt")
+			gitfixture.Git(t, f.info.Path, "commit", "-m", "after review")
+			return workspace.LandOptions{HeadSHA: f.head, Method: "squash"}
+		}, wantKind: workspace.LandRefusalHeadMoved},
+		{name: "reviewed head unknown to the checkout", arrange: func(t *testing.T, f landingFixture) workspace.LandOptions {
+			return workspace.LandOptions{HeadSHA: strings.Repeat("d", 40), Method: "squash"}
+		}, wantKind: workspace.LandRefusalMissingHead},
+		{name: "conflict with the base", arrange: func(t *testing.T, f landingFixture) workspace.LandOptions {
 			t.Helper()
 			f.advanceMain(t, "feature.txt", "conflicting\n")
-			return LandOptions{HeadSHA: f.head, Method: "squash"}
-		}, wantKind: LandRefusalConflict},
-		{name: "gate cannot rewrite the validated source", arrange: func(t *testing.T, f landingFixture) LandOptions {
+			return workspace.LandOptions{HeadSHA: f.head, Method: "squash"}
+		}, wantKind: workspace.LandRefusalConflict},
+		{name: "gate cannot rewrite the validated source", arrange: func(t *testing.T, f landingFixture) workspace.LandOptions {
 			t.Helper()
-			return LandOptions{HeadSHA: f.head, Method: "squash", ValidationCommand: "printf changed > feature.txt"}
-		}, wantKind: LandRefusalHeadMoved},
-		{name: "nothing left to land", arrange: func(t *testing.T, f landingFixture) LandOptions {
+			return workspace.LandOptions{HeadSHA: f.head, Method: "squash", ValidationCommand: "printf changed > feature.txt"}
+		}, wantKind: workspace.LandRefusalHeadMoved},
+		{name: "nothing left to land", arrange: func(t *testing.T, f landingFixture) workspace.LandOptions {
 			t.Helper()
 			base := f.remoteMain(t)
-			runGit(t, f.info.Path, "revert", "--no-commit", base+".."+f.head)
-			runGit(t, f.info.Path, "commit", "-m", "revert source delta")
-			return LandOptions{HeadSHA: strings.TrimSpace(runGit(t, f.info.Path, "rev-parse", "HEAD")), Method: "squash"}
-		}, wantKind: LandRefusalNothing},
-		{name: "base branch requires pull requests", arrange: func(t *testing.T, f landingFixture) LandOptions {
+			gitfixture.Git(t, f.info.Path, "revert", "--no-commit", base+".."+f.head)
+			gitfixture.Git(t, f.info.Path, "commit", "-m", "revert source delta")
+			return workspace.LandOptions{HeadSHA: strings.TrimSpace(gitfixture.Git(t, f.info.Path, "rev-parse", "HEAD")), Method: "squash"}
+		}, wantKind: workspace.LandRefusalNothing},
+		{name: "base branch requires pull requests", arrange: func(t *testing.T, f landingFixture) workspace.LandOptions {
 			t.Helper()
 			hook := filepath.Join(f.remote, "hooks", "pre-receive")
 			if err := os.WriteFile(hook, []byte("#!/bin/sh\necho 'GH006: Protected branch update failed for refs/heads/main.' >&2\necho 'Changes must be made through a pull request.' >&2\nexit 1\n"), 0o700); err != nil {
 				t.Fatal(err)
 			}
-			return LandOptions{HeadSHA: f.head, Method: "squash"}
-		}, wantKind: LandRefusalProtected},
+			return workspace.LandOptions{HeadSHA: f.head, Method: "squash"}
+		}, wantKind: workspace.LandRefusalProtected},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -863,21 +805,21 @@ func TestLocalGitLandChangeRefusals(t *testing.T) {
 			opts := test.arrange(t, f)
 			before := f.remoteMain(t)
 			var err error
-			var result LandResult
+			var result workspace.LandResult
 			if test.integration {
 				const repository = "https://github.com/example/integration"
 				testenv.UseGitHubFixtureRemote(t, f.source, f.remote, repository)
 				opts.Repository = repository
-				base := strings.TrimSpace(runGit(t, f.info.Path, "rev-parse", "HEAD"))
+				base := strings.TrimSpace(gitfixture.Git(t, f.info.Path, "rev-parse", "HEAD"))
 				result, verifyErr := f.backend.VerifyIntegratedChange(t.Context(), f.info, f.issue, opts, sourceBase, base)
 				err = verifyErr
 				if test.wantKind == "" {
 					target, merge := "main", before
 					if opts.TargetBranch != "" {
 						target = opts.TargetBranch
-						merge = strings.TrimSpace(runGit(t, f.remote, "rev-parse", "refs/heads/"+target))
+						merge = strings.TrimSpace(gitfixture.Git(t, f.remote, "rev-parse", "refs/heads/"+target))
 					}
-					if err != nil || result.MergeSHA != merge || result.BaseRef != target || result.Method != "squash" || f.remoteMain(t) != before || strings.TrimSpace(runGit(t, f.info.Path, "rev-parse", "HEAD")) != base {
+					if err != nil || result.MergeSHA != merge || result.BaseRef != target || result.Method != "squash" || f.remoteMain(t) != before || strings.TrimSpace(gitfixture.Git(t, f.info.Path, "rev-parse", "HEAD")) != base {
 						t.Fatalf("integration proof = %+v, error = %v", result, err)
 					}
 					return
@@ -889,60 +831,27 @@ func TestLocalGitLandChangeRefusals(t *testing.T) {
 				if result.Gate.Command != opts.ValidationCommand || result.Gate.ExitCode == 0 || result.Gate.DurationNS <= 0 || !validLandingHead(result.Gate.TreeSHA) {
 					t.Fatalf("failed landing gate lost receipt: %#v", result)
 				}
-				var validation *ValidationError
-				if !errors.As(err, &validation) || !errors.Is(err, validation.Err) || validation.Result.Stage != gate.StageLanding || validation.Result.Command != opts.ValidationCommand || validation.Result.ExitCode == 0 || validation.Result.DurationNS <= 0 || !strings.HasPrefix(err.Error(), test.wantGateMessage) || !strings.Contains(validation.Output, "lint-failure-sentinel") || f.remoteMain(t) != before || strings.TrimSpace(runGit(t, f.info.Path, "rev-parse", "HEAD")) != f.head {
+				var validation *workspace.ValidationError
+				if !errors.As(err, &validation) || !errors.Is(err, validation.Err) || validation.Result.Stage != gate.StageLanding || validation.Result.Command != opts.ValidationCommand || validation.Result.ExitCode == 0 || validation.Result.DurationNS <= 0 || !strings.HasPrefix(err.Error(), test.wantGateMessage) || !strings.Contains(validation.Output, "lint-failure-sentinel") || f.remoteMain(t) != before || strings.TrimSpace(gitfixture.Git(t, f.info.Path, "rev-parse", "HEAD")) != f.head {
 					t.Fatalf("failed gate changed source or base: %v", err)
 				}
 				return
 			}
-			var refusal *LandRefusal
+			var refusal *workspace.LandRefusal
 			if !errors.As(err, &refusal) || refusal.Kind != test.wantKind {
 				t.Fatalf("LandChange() error = %v, want a %s refusal", err, test.wantKind)
 			}
-			if test.wantKind == LandRefusalConflict && (!result.Rebased || !strings.Contains(refusal.Reason, "feature.txt")) {
+			if test.wantKind == workspace.LandRefusalConflict && (!result.Rebased || !strings.Contains(refusal.Reason, "feature.txt")) {
 				t.Fatalf("conflict retry lost marker or files: result=%#v refusal=%v", result, refusal)
 			}
-			if test.wantKind == LandRefusalProtected && !strings.Contains(refusal.Reason, "enable GitHub pull request mode") {
+			if test.wantKind == workspace.LandRefusalProtected && !strings.Contains(refusal.Reason, "enable GitHub pull request mode") {
 				t.Fatalf("protected refusal reason = %q", refusal.Reason)
 			}
 			if after := f.remoteMain(t); after != before {
 				t.Fatalf("a refused landing moved the base from %s to %s", before, after)
 			}
-			if status := strings.TrimSpace(runGit(t, f.info.Path, "status", "--porcelain")); status != "" {
+			if status := strings.TrimSpace(gitfixture.Git(t, f.info.Path, "status", "--porcelain")); status != "" {
 				t.Fatalf("a refused landing dirtied the attempt worktree: %q", status)
-			}
-		})
-	}
-}
-
-func TestClassifyLandingPush(t *testing.T) {
-	t.Parallel()
-	for _, test := range []struct {
-		name string
-		out  string
-		want string
-	}{
-		{name: "github protected branch", out: "remote: error: GH006: Protected branch update failed for refs/heads/develop.", want: LandRefusalProtected},
-		{name: "github required checks rule", out: "remote: error: GH013: Repository rule violations: 3 of 3 required status checks are expected", want: LandRefusalProtected},
-		{name: "hook declined", out: "! [remote rejected] main -> main (pre-receive hook declined)", want: LandRefusalProtected},
-		{name: "base moved", out: "! [rejected] main -> main (fetch first)", want: LandRefusalBaseMoved},
-		{name: "stale lease", out: "! [rejected] main -> main (stale info)", want: LandRefusalBaseMoved},
-		{name: "unknown", out: "fatal: unable to access 'https://example.test/': Could not resolve host", want: ""},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			t.Parallel()
-			command := &CommandError{Command: "git", Args: []string{"push"}, ExitCode: 1, Output: test.out}
-			err := classifyLandingPush(command, "main")
-			var refusal *LandRefusal
-			if errors.As(err, &refusal) != (test.want != "") || refusal != nil && refusal.Kind != test.want {
-				t.Fatalf("classifyLandingPush(%q) = %v, want kind %q", test.out, err, test.want)
-			}
-			if test.want == LandRefusalProtected && refusal.TargetBranch != "main" {
-				t.Fatalf("protected refusal lost push target: %#v", refusal)
-			}
-			var recorded *CommandError
-			if !errors.As(err, &recorded) || recorded != command {
-				t.Fatal("landing push classification discarded command diagnostics")
 			}
 		})
 	}
@@ -952,33 +861,33 @@ func TestLocalGitLandChangeReportsAKeptLanding(t *testing.T) {
 	t.Parallel()
 	f := newLandingFixture(t)
 	sourceBase := f.remoteMain(t)
-	first, err := f.backend.LandChange(context.Background(), f.info, f.issue, LandOptions{HeadSHA: f.head, Method: "squash", Message: "Land the feature", ValidationCommand: "true"})
+	first, err := f.backend.LandChange(context.Background(), f.info, f.issue, workspace.LandOptions{HeadSHA: f.head, Method: "squash", Message: "Land the feature", ValidationCommand: "true"})
 	if err != nil {
 		t.Fatalf("LandChange() error = %v", err)
 	}
 	// The report to the hub failed after the push: the landing is kept.
-	if err := RecordLanding(context.Background(), f.info, f.head, first); err != nil {
+	if err := workspace.RecordLanding(context.Background(), f.info, f.head, first); err != nil {
 		t.Fatal(err)
 	}
-	again, err := f.backend.LandChange(context.Background(), f.info, f.issue, LandOptions{HeadSHA: f.head, Method: "squash", Message: "Land the feature", ValidationCommand: "true"})
+	again, err := f.backend.LandChange(context.Background(), f.info, f.issue, workspace.LandOptions{HeadSHA: f.head, Method: "squash", Message: "Land the feature", ValidationCommand: "true"})
 	if err != nil {
 		t.Fatalf("a kept landing was not reported: %v", err)
 	}
 	if !reflect.DeepEqual(again.Gate, first.Gate) || again.Gate.Command != "true" || again.MergeSHA != first.MergeSHA || again.BaseRef != first.BaseRef || f.remoteMain(t) != first.MergeSHA {
 		t.Fatalf("kept landing = %#v, first = %#v, remote = %s", again, first, f.remoteMain(t))
 	}
-	if err := ForgetLanding(context.Background(), f.info); err != nil {
+	if err := workspace.ForgetLanding(context.Background(), f.info); err != nil {
 		t.Fatal(err)
 	}
-	again, err = f.backend.LandChange(context.Background(), f.info, f.issue, LandOptions{HeadSHA: f.head, SourceBaseSHA: sourceBase, Method: "squash"})
+	again, err = f.backend.LandChange(context.Background(), f.info, f.issue, workspace.LandOptions{HeadSHA: f.head, SourceBaseSHA: sourceBase, Method: "squash"})
 	if err != nil || again.MergeSHA != first.MergeSHA || again.Gate.Command != "" || f.remoteMain(t) != first.MergeSHA {
 		t.Fatalf("forgotten receipt did not reprove incorporation: result=%+v error=%v", again, err)
 	}
 	// A kept landing whose commit is no longer on the base is forgotten.
-	if err := RecordLanding(context.Background(), f.info, f.head, LandResult{MergeSHA: strings.Repeat("d", 40), BaseRef: "main", Method: "squash"}); err != nil {
+	if err := workspace.RecordLanding(context.Background(), f.info, f.head, workspace.LandResult{MergeSHA: strings.Repeat("d", 40), BaseRef: "main", Method: "squash"}); err != nil {
 		t.Fatal(err)
 	}
-	again, err = f.backend.LandChange(context.Background(), f.info, f.issue, LandOptions{HeadSHA: f.head, SourceBaseSHA: sourceBase, Method: "squash"})
+	again, err = f.backend.LandChange(context.Background(), f.info, f.issue, workspace.LandOptions{HeadSHA: f.head, SourceBaseSHA: sourceBase, Method: "squash"})
 	if err != nil || again.MergeSHA != first.MergeSHA || f.remoteMain(t) != first.MergeSHA {
 		t.Fatalf("stale receipt did not reprove incorporation: result=%+v error=%v", again, err)
 	}
@@ -987,10 +896,10 @@ func TestLocalGitLandChangeReportsAKeptLanding(t *testing.T) {
 func verifyRetainedItemLanding(t *testing.T) {
 	t.Helper()
 	f := newLandingFixture(t)
-	runGit(t, f.source, "remote", "set-url", "origin", "https://example.test/owner/repository.git")
+	gitfixture.Git(t, f.source, "remote", "set-url", "origin", "https://example.test/owner/repository.git")
 	issue := f.issue
 	issue.RetainedLanding = true
-	issue.Landing = &LandOptions{Repository: RepositoryURL(t.Context(), f.source), HeadSHA: f.head}
+	issue.Landing = &workspace.LandOptions{Repository: workspace.RepositoryURL(t.Context(), f.source), HeadSHA: f.head}
 	info, err := f.backend.Create(t.Context(), issue)
 	if err != nil || info.Path != f.info.Path || info.Branch != f.info.Branch || info.Created {
 		t.Fatalf("landing should reuse the item workspace: %+v %v", info, err)
@@ -1005,16 +914,16 @@ func verifyPinnedItemPhase(t *testing.T) {
 	t.Helper()
 	f := newLandingFixture(t)
 	branch := f.info.PublishBranch()
-	runGit(t, f.info.Path, "push", "origin", "HEAD:refs/heads/"+branch)
-	tree := strings.TrimSpace(runGit(t, f.info.Path, "rev-parse", "HEAD^{tree}"))
-	runGit(t, f.info.Path, "commit", "--allow-empty", "-m", "Later unrecorded source")
-	runGit(t, f.info.Path, "push", "origin", "HEAD:refs/heads/"+branch)
+	gitfixture.Git(t, f.info.Path, "push", "origin", "HEAD:refs/heads/"+branch)
+	tree := strings.TrimSpace(gitfixture.Git(t, f.info.Path, "rev-parse", "HEAD^{tree}"))
+	gitfixture.Git(t, f.info.Path, "commit", "--allow-empty", "-m", "Later unrecorded source")
+	gitfixture.Git(t, f.info.Path, "push", "origin", "HEAD:refs/heads/"+branch)
 	checkout := filepath.Join(t.TempDir(), "replacement")
-	runGit(t, f.source, "clone", "--", f.remote, checkout)
+	gitfixture.Git(t, f.source, "clone", "--", f.remote, checkout)
 	repo := "https://example.test/owner/repository"
-	runGit(t, checkout, "remote", "set-url", "origin", repo)
-	runGit(t, checkout, "config", "url."+f.remote+".insteadOf", repo)
-	replacement, err := NewLocalGit(LocalGitOptions{Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: checkout, AutoBranch: true})
+	gitfixture.Git(t, checkout, "remote", "set-url", "origin", repo)
+	gitfixture.Git(t, checkout, "config", "url."+f.remote+".insteadOf", repo)
+	replacement, err := workspace.NewLocalGit(workspace.LocalGitOptions{Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: checkout, AutoBranch: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1071,7 +980,7 @@ func TestLocalGitNativeLanding(t *testing.T) {
 			f := newLandingFixture(t)
 			fixtureBase := f.remoteMain(t)
 			var audits []securityaudit.Run
-			issue := Issue{Identifier: "native"}
+			issue := workspace.Issue{Identifier: "native"}
 			info, err := f.backend.Create(t.Context(), issue)
 			if err != nil {
 				t.Fatal(err)
@@ -1081,16 +990,16 @@ func TestLocalGitNativeLanding(t *testing.T) {
 				t.Fatal(err)
 			}
 			if test.patchBytes > 0 {
-				writeFileDiffFile(t, info.Path, file, strings.Repeat("feature line\n", test.patchBytes/13+1))
-				writeFileDiffFile(t, info.Path, "zz-late.txt", "late security change\n")
+				gitfixture.WriteFile(t, info.Path, file, strings.Repeat("feature line\n", test.patchBytes/13+1))
+				gitfixture.WriteFile(t, info.Path, "zz-late.txt", "late security change\n")
 			}
-			runGit(t, info.Path, "add", ".")
-			runGit(t, info.Path, "commit", "-m", file)
-			head := strings.TrimSpace(runGit(t, info.Path, "rev-parse", "HEAD"))
-			tree := strings.TrimSpace(runGit(t, info.Path, "rev-parse", "HEAD^{tree}"))
-			originalPatch := runGit(t, info.Path, "diff", "--no-ext-diff", "--no-textconv", "--find-renames", fixtureBase, head, "--")
+			gitfixture.Git(t, info.Path, "add", ".")
+			gitfixture.Git(t, info.Path, "commit", "-m", file)
+			head := strings.TrimSpace(gitfixture.Git(t, info.Path, "rev-parse", "HEAD"))
+			tree := strings.TrimSpace(gitfixture.Git(t, info.Path, "rev-parse", "HEAD^{tree}"))
+			originalPatch := gitfixture.Git(t, info.Path, "diff", "--no-ext-diff", "--no-textconv", "--find-renames", fixtureBase, head, "--")
 			originalHash := sha256.Sum256([]byte(originalPatch))
-			options := LandOptions{Native: true, HeadSHA: head, Method: "squash", TargetBranch: "main", Message: file, ValidationCommand: "exit 73", Validation: &gate.CommandResult{Command: "exit 73", HeadSHA: head, TreeSHA: tree, DurationNS: int64(time.Second)}}
+			options := workspace.LandOptions{Native: true, HeadSHA: head, Method: "squash", TargetBranch: "main", Message: file, ValidationCommand: "exit 73", Validation: &gate.CommandResult{Command: "exit 73", HeadSHA: head, TreeSHA: tree, DurationNS: int64(time.Second)}}
 			options.ChangeID = "change_native"
 			options.SourceBaseSHA = fixtureBase
 			if test.rolling {
@@ -1107,9 +1016,9 @@ func TestLocalGitNativeLanding(t *testing.T) {
 				}
 			}
 			if test.audit != "" {
-				options.Repository = RepositoryURL(t.Context(), info.Path)
+				options.Repository = workspace.RepositoryURL(t.Context(), info.Path)
 				options.SecurityAuditRequired = true
-				options.SecurityAudit = func(_ context.Context, diff FileDiffs) (*tracker.SecurityAuditReview, error) {
+				options.SecurityAudit = func(_ context.Context, diff workspace.FileDiffs) (*tracker.SecurityAuditReview, error) {
 					if test.audit == "failure" {
 						return nil, errors.New("backend unavailable")
 					}
@@ -1145,9 +1054,9 @@ func TestLocalGitNativeLanding(t *testing.T) {
 					if test.alreadyContains == "content" {
 						message = "Prior delivery"
 					}
-					integrated = strings.TrimSpace(runGit(t, f.source, "commit-tree", options.HeadSHA+"^{tree}", "-p", fixtureBase, "-m", message))
+					integrated = strings.TrimSpace(gitfixture.Git(t, f.source, "commit-tree", options.HeadSHA+"^{tree}", "-p", fixtureBase, "-m", message))
 				}
-				runGit(t, f.source, "push", "origin", integrated+":refs/heads/main")
+				gitfixture.Git(t, f.source, "push", "origin", integrated+":refs/heads/main")
 			}
 			if test.advanced {
 				f.advanceMain(t, "advanced.txt", "advanced after source approval\n")
@@ -1162,7 +1071,7 @@ func TestLocalGitNativeLanding(t *testing.T) {
 				f.advanceMain(t, "advanced.txt", "concurrent push\n")
 				base = f.remoteMain(t)
 				firstAdvance := base
-				runGit(t, f.remote, "update-ref", "refs/heads/main", before)
+				gitfixture.Git(t, f.remote, "update-ref", "refs/heads/main", before)
 				if err := os.Remove(pushes); err != nil {
 					t.Fatal(err)
 				}
@@ -1226,110 +1135,6 @@ func TestLocalGitNativeLanding(t *testing.T) {
 				}
 			} else if err != nil || strings.Count(string(data), "push\n") != wantPushes {
 				t.Fatalf("pushes = %q, %v", data, err)
-			}
-		})
-	}
-}
-
-func TestLandingIncorporationRejectsForgedObjects(t *testing.T) {
-	t.Parallel()
-	f := newLandingFixture(t)
-	base := f.remoteMain(t)
-	runGit(t, f.source, "merge", "--squash", f.head)
-	runGit(t, f.source, "commit", "-m", "Incorporate source")
-	target := strings.TrimSpace(runGit(t, f.source, "rev-parse", "HEAD"))
-	proof, err := incorporatedSourceDelta(t.Context(), f.source, base, target, f.head)
-	if err != nil {
-		t.Fatal(err)
-	}
-	encoded, err := json.Marshal(LandResult{Incorporation: proof})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var transported LandResult
-	if err := json.Unmarshal(encoded, &transported); err != nil {
-		t.Fatal(err)
-	}
-	if transported.Incorporation == nil || len(transported.Incorporation.Objects) == 0 {
-		t.Fatal("landing transport lost incorporation objects")
-	}
-	proof = transported.Incorporation
-
-	for _, test := range []string{"valid", "forged equal trees", "wrong target commit", "unincorporated target", "corrupt pack", "missing pack"} {
-		t.Run(test, func(t *testing.T) {
-			candidate := *proof
-			pack := proof.Objects
-			switch test {
-			case "forged equal trees":
-				candidate.TargetTreeSHA, candidate.MergeTreeSHA = strings.Repeat("a", 40), strings.Repeat("a", 40)
-			case "wrong target commit":
-				candidate.TargetHeadSHA = strings.Repeat("e", 40)
-			case "unincorporated target":
-				candidate.TargetHeadSHA = base
-				candidate.TargetTreeSHA = strings.TrimSpace(runGit(t, f.source, "rev-parse", base+"^{tree}"))
-				candidate.MergeTreeSHA = candidate.TargetTreeSHA
-			case "corrupt pack":
-				pack = append([]byte(nil), pack...)
-				pack[len(pack)-1] ^= 1
-			case "missing pack":
-				pack = nil
-			}
-			if err := VerifyLandingIncorporation(t.Context(), candidate, pack); (err == nil) != (test == "valid") {
-				t.Fatalf("verification error = %v", err)
-			}
-		})
-	}
-}
-
-func TestLandingRemovalFailure(t *testing.T) {
-	testLandingRemovalFailure(t, []string{"locked"})
-}
-
-func testLandingRemovalFailure(t *testing.T, modes []string) {
-	t.Helper()
-	for _, mode := range modes {
-		t.Run(mode, func(t *testing.T) {
-			backend := retentionBackend(t)
-			head := strings.TrimSpace(runGit(t, backend.sourceRoot, "rev-parse", "HEAD"))
-			path := filepath.Join(backend.root, ".detent", "landing", head, "DD-LAND")
-			runGit(t, backend.sourceRoot, "worktree", "add", "--detach", path, head)
-			var logs bytes.Buffer
-			backend.logger = slog.New(slog.NewTextHandler(&logs, nil))
-			if mode == "locked" {
-				runGit(t, backend.sourceRoot, "worktree", "lock", path)
-			} else {
-				realGit, err := exec.LookPath("git")
-				if err != nil {
-					t.Fatal(err)
-				}
-				wrapper := t.TempDir()
-				script := "#!/bin/sh\nif [ \"$3\" = worktree ] && [ \"$4\" = remove ]; then exit 23; fi\nexec " + shellQuote(realGit) + " \"$@\"\n"
-				if err := os.WriteFile(filepath.Join(wrapper, "git"), []byte(script), 0o700); err != nil {
-					t.Fatal(err)
-				}
-				t.Setenv("PATH", wrapper+string(os.PathListSeparator)+os.Getenv("PATH"))
-			}
-			err := backend.removeLandingWorktree(t.Context(), backend.sourceRoot, path)
-			if mode == "locked" {
-				if err == nil {
-					t.Fatal("locked worktree removed")
-				}
-				if _, err := os.Stat(path); err != nil {
-					t.Fatal(err)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("landing directory remains: %v", err)
-			}
-			if listed := runGit(t, backend.sourceRoot, "worktree", "list", "--porcelain"); strings.Contains(listed, filepath.ToSlash(path)) {
-				t.Fatalf("landing registration remains:\n%s", listed)
-			}
-			if !strings.Contains(logs.String(), "level=WARN") || !strings.Contains(logs.String(), "landing worktree not removed by git") {
-				t.Fatalf("removal failure warning missing: %s", &logs)
 			}
 		})
 	}

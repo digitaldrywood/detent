@@ -1,4 +1,4 @@
-package workspace
+package gitdiff_test
 
 import (
 	"context"
@@ -12,66 +12,11 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/digitaldrywood/detent/internal/workspace"
+	"github.com/digitaldrywood/detent/internal/workspace/gitdiff"
+	"github.com/digitaldrywood/detent/internal/workspace/internal/gitfixture"
 )
-
-func TestParseDiffStat(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name    string
-		output  string
-		want    DiffStat
-		wantErr bool
-	}{
-		{name: "empty", output: "", want: DiffStat{}},
-		{
-			name: "full stat output",
-			output: " README.md | 1 -\n added.txt | 2 ++\n" +
-				" 2 files changed, 2 insertions(+), 1 deletion(-)\n",
-			want: DiffStat{Files: 2, Added: 2, Removed: 1},
-		},
-		{
-			name:   "insertions only",
-			output: " 1 file changed, 5 insertions(+)\n",
-			want:   DiffStat{Files: 1, Added: 5},
-		},
-		{
-			name:   "deletions only",
-			output: " 3 files changed, 8 deletions(-)\n",
-			want:   DiffStat{Files: 3, Removed: 8},
-		},
-		{
-			name:   "no line changes",
-			output: " 1 file changed\n",
-			want:   DiffStat{Files: 1},
-		},
-		{
-			name:    "malformed",
-			output:  "not a diff stat\n",
-			wantErr: true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			got, err := ParseDiffStat(tt.output)
-			if tt.wantErr {
-				if err == nil {
-					t.Fatal("ParseDiffStat() error = nil, want error")
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("ParseDiffStat() error = %v", err)
-			}
-			if got != tt.want {
-				t.Fatalf("ParseDiffStat() = %+v, want %+v", got, tt.want)
-			}
-		})
-	}
-}
 
 func TestLocalGitSeedReviewHead(t *testing.T) {
 	t.Parallel()
@@ -98,32 +43,32 @@ func TestLocalGitSeedReviewHead(t *testing.T) {
 		{name: "stale pull ref with wrong branch head", advance: true, stalePullRef: true, movedBranch: true, wantErr: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			source := initSourceRepo(t)
+			source := gitfixture.SourceRepo(t)
 			remote := filepath.Join(t.TempDir(), "origin.git")
-			runGit(t, t.TempDir(), "clone", "--bare", source, remote)
-			runGit(t, source, "remote", "add", "origin", remote)
-			backend, err := NewLocalGit(LocalGitOptions{Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: source, AutoBranch: true})
+			gitfixture.Git(t, t.TempDir(), "clone", "--bare", source, remote)
+			gitfixture.Git(t, source, "remote", "add", "origin", remote)
+			backend, err := workspace.NewLocalGit(workspace.LocalGitOptions{Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: source, AutoBranch: true})
 			if err != nil {
 				t.Fatal(err)
 			}
-			issue := Issue{Identifier: "review-head"}
+			issue := workspace.Issue{Identifier: "review-head"}
 			info, err := backend.Create(t.Context(), issue)
 			if err != nil {
 				t.Fatal(err)
 			}
-			a := strings.TrimSpace(runGit(t, info.Path, "rev-parse", "HEAD"))
-			runGit(t, info.Path, "push", "-u", "origin", info.Branch)
+			a := strings.TrimSpace(gitfixture.Git(t, info.Path, "rev-parse", "HEAD"))
+			gitfixture.Git(t, info.Path, "push", "-u", "origin", info.Branch)
 			wanted := a
 			if tt.advance {
 				writer := filepath.Join(t.TempDir(), "writer")
-				runGit(t, t.TempDir(), "clone", "--branch", info.Branch, remote, writer)
+				gitfixture.Git(t, t.TempDir(), "clone", "--branch", info.Branch, remote, writer)
 				if err := os.WriteFile(filepath.Join(writer, "review.txt"), []byte("B\n"), 0o600); err != nil {
 					t.Fatal(err)
 				}
-				runGit(t, writer, "add", "review.txt")
-				runGit(t, writer, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "B")
-				wanted = strings.TrimSpace(runGit(t, writer, "rev-parse", "HEAD"))
-				runGit(t, writer, "push", "origin", info.Branch)
+				gitfixture.Git(t, writer, "add", "review.txt")
+				gitfixture.Git(t, writer, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "B")
+				wanted = strings.TrimSpace(gitfixture.Git(t, writer, "rev-parse", "HEAD"))
+				gitfixture.Git(t, writer, "push", "origin", info.Branch)
 			}
 			if tt.dirty {
 				if err := os.WriteFile(filepath.Join(info.Path, "dirty.txt"), []byte("local"), 0o600); err != nil {
@@ -136,14 +81,14 @@ func TestLocalGitSeedReviewHead(t *testing.T) {
 				issue.PullRequestBranch = info.Branch
 			}
 			if tt.stalePullRef {
-				runGit(t, remote, "update-ref", "refs/pull/119/head", a)
+				gitfixture.Git(t, remote, "update-ref", "refs/pull/119/head", a)
 			}
 			if tt.missingBranch {
 				issue.PullRequestBranch = "missing-review-branch"
 			}
 			if tt.movedBranch {
 				if tt.stalePullRef {
-					runGit(t, remote, "update-ref", "refs/heads/"+info.Branch, a)
+					gitfixture.Git(t, remote, "update-ref", "refs/heads/"+info.Branch, a)
 				} else {
 					issue.PullRequestHeadSHA = a
 				}
@@ -162,8 +107,8 @@ func TestLocalGitSeedReviewHead(t *testing.T) {
 				}
 			}
 			if tt.movedBranch || (tt.stalePullRef && tt.missingBranch) {
-				var refusal *LandRefusal
-				if !errors.As(err, &refusal) || refusal.Kind != LandRefusalHeadMoved {
+				var refusal *workspace.LandRefusal
+				if !errors.As(err, &refusal) || refusal.Kind != workspace.LandRefusalHeadMoved {
 					t.Fatalf("SeedReviewHead() error = %v, want head_moved refusal", err)
 				}
 			}
@@ -189,17 +134,17 @@ func TestLocalGitSeedReviewHead(t *testing.T) {
 func TestLocalGitVerifyReviewTreeAfterSeeding(t *testing.T) {
 	t.Setenv("CGO_ENABLED", "0")
 
-	source := initSourceRepo(t)
+	source := gitfixture.SourceRepo(t)
 	if err := os.WriteFile(filepath.Join(source, ".gitignore"), []byte("package-data/\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	runGit(t, source, "add", ".gitignore")
-	runGit(t, source, "commit", "-m", "ignored package data fixture")
-	backend, err := NewLocalGit(LocalGitOptions{Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: source, AutoBranch: true})
+	gitfixture.Git(t, source, "add", ".gitignore")
+	gitfixture.Git(t, source, "commit", "-m", "ignored package data fixture")
+	backend, err := workspace.NewLocalGit(workspace.LocalGitOptions{Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: source, AutoBranch: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	issue := Issue{Identifier: "review-tree"}
+	issue := workspace.Issue{Identifier: "review-tree"}
 	info, err := backend.Create(t.Context(), issue)
 	if err != nil {
 		t.Fatal(err)
@@ -316,8 +261,8 @@ func TestLocalGitVerifyReviewTreeAfterSeeding(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Run("isolated gate resolves the configured base", func(t *testing.T) {
-		base := strings.TrimSpace(runGit(t, info.Path, "rev-parse", "HEAD^"))
-		runGit(t, info.Path, "update-ref", "refs/remotes/origin/develop", base)
+		base := strings.TrimSpace(gitfixture.Git(t, info.Path, "rev-parse", "HEAD^"))
+		gitfixture.Git(t, info.Path, "update-ref", "refs/remotes/origin/develop", base)
 		request := issue
 		request.IsolateReviewCommands = true
 		receipt, err := backend.RunReviewCommand(t.Context(), info, request, "git merge-base origin/develop HEAD")
@@ -329,7 +274,7 @@ func TestLocalGitVerifyReviewTreeAfterSeeding(t *testing.T) {
 			t.Fatalf("scratch has a configured remote: %+v %v", receipt, err)
 		}
 		receipt, err = backend.RunReviewCommand(t.Context(), info, request, fmt.Sprintf("git push %q HEAD:refs/heads/isolated-validation-escape", info.Path))
-		if err != nil || receipt.ExitCode == 0 || strings.TrimSpace(runGit(t, info.Path, "for-each-ref", "refs/heads/isolated-validation-escape")) != "" {
+		if err != nil || receipt.ExitCode == 0 || strings.TrimSpace(gitfixture.Git(t, info.Path, "for-each-ref", "refs/heads/isolated-validation-escape")) != "" {
 			t.Fatalf("scratch was able to push to retained source: %+v %v", receipt, err)
 		}
 	})
@@ -361,7 +306,7 @@ func TestLocalGitVerifyReviewTreeAfterSeeding(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(path, "README.md"), []byte("private file content"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			runGit(t, path, "add", "README.md")
+			gitfixture.Git(t, path, "add", "README.md")
 		}},
 		{name: "deleted file", paths: []string{"README.md"}, change: func(t *testing.T, path string) {
 			if err := os.Remove(filepath.Join(path, "README.md")); err != nil {
@@ -369,7 +314,7 @@ func TestLocalGitVerifyReviewTreeAfterSeeding(t *testing.T) {
 			}
 		}},
 		{name: "staged rename", paths: []string{"README.md", "renamed file.md"}, change: func(t *testing.T, path string) {
-			runGit(t, path, "mv", "README.md", "renamed file.md")
+			gitfixture.Git(t, path, "mv", "README.md", "renamed file.md")
 		}},
 		{name: "untracked nested files", paths: []string{"output/first file.txt", "output/second.txt"}, change: func(t *testing.T, path string) {
 			if err := os.Mkdir(filepath.Join(path, "output"), 0o700); err != nil {
@@ -383,7 +328,7 @@ func TestLocalGitVerifyReviewTreeAfterSeeding(t *testing.T) {
 		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			mutationIssue := Issue{Identifier: fmt.Sprintf("review-mutation-%d", i)}
+			mutationIssue := workspace.Issue{Identifier: fmt.Sprintf("review-mutation-%d", i)}
 			mutationInfo, err := backend.Create(t.Context(), mutationIssue)
 			if err != nil {
 				t.Fatal(err)
@@ -403,28 +348,28 @@ func TestLocalGitVerifyReviewTreeAfterSeeding(t *testing.T) {
 
 func TestLocalGitSeedReviewHeadUsesPullRequestRef(t *testing.T) {
 	t.Parallel()
-	source := initSourceRepo(t)
+	source := gitfixture.SourceRepo(t)
 	remote := filepath.Join(t.TempDir(), "origin.git")
-	runGit(t, t.TempDir(), "clone", "--bare", source, remote)
-	runGit(t, source, "remote", "add", "origin", remote)
-	backend, err := NewLocalGit(LocalGitOptions{Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: source, AutoBranch: true})
+	gitfixture.Git(t, t.TempDir(), "clone", "--bare", source, remote)
+	gitfixture.Git(t, source, "remote", "add", "origin", remote)
+	backend, err := workspace.NewLocalGit(workspace.LocalGitOptions{Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: source, AutoBranch: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	issue := Issue{Identifier: "review-pr-ref"}
+	issue := workspace.Issue{Identifier: "review-pr-ref"}
 	info, err := backend.Create(t.Context(), issue)
 	if err != nil {
 		t.Fatal(err)
 	}
 	writer := filepath.Join(t.TempDir(), "writer")
-	runGit(t, t.TempDir(), "clone", remote, writer)
+	gitfixture.Git(t, t.TempDir(), "clone", remote, writer)
 	if err := os.WriteFile(filepath.Join(writer, "review.txt"), []byte("PR head\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	runGit(t, writer, "add", "review.txt")
-	runGit(t, writer, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "PR head")
-	wanted := strings.TrimSpace(runGit(t, writer, "rev-parse", "HEAD"))
-	runGit(t, writer, "push", "origin", "HEAD:refs/pull/119/head")
+	gitfixture.Git(t, writer, "add", "review.txt")
+	gitfixture.Git(t, writer, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "PR head")
+	wanted := strings.TrimSpace(gitfixture.Git(t, writer, "rev-parse", "HEAD"))
+	gitfixture.Git(t, writer, "push", "origin", "HEAD:refs/pull/119/head")
 	issue.PullRequestHeadSHA = wanted
 	issue.PullRequestNumber = 119
 	issue.PullRequestBranch = "human-authored-branch"
@@ -453,44 +398,44 @@ func TestLocalGitSeedReviewHeadUsesPullRequestRepository(t *testing.T) {
 		{name: "wrong PR repository branch cannot use fork branch", stalePullRef: true, wrongBranchHead: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			source := initSourceRepo(t)
+			source := gitfixture.SourceRepo(t)
 			fork := filepath.Join(t.TempDir(), "fork.git")
 			base := filepath.Join(t.TempDir(), "base.git")
-			runGit(t, t.TempDir(), "clone", "--bare", source, fork)
-			runGit(t, t.TempDir(), "clone", "--bare", source, base)
-			runGit(t, source, "remote", "add", "origin", fork)
-			backend, err := NewLocalGit(LocalGitOptions{Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: source, AutoBranch: true})
+			gitfixture.Git(t, t.TempDir(), "clone", "--bare", source, fork)
+			gitfixture.Git(t, t.TempDir(), "clone", "--bare", source, base)
+			gitfixture.Git(t, source, "remote", "add", "origin", fork)
+			backend, err := workspace.NewLocalGit(workspace.LocalGitOptions{Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: source, AutoBranch: true})
 			if err != nil {
 				t.Fatal(err)
 			}
-			issue := Issue{Identifier: "review-base-ref"}
+			issue := workspace.Issue{Identifier: "review-base-ref"}
 			info, err := backend.Create(t.Context(), issue)
 			if err != nil {
 				t.Fatal(err)
 			}
 			writer := filepath.Join(t.TempDir(), "writer")
-			runGit(t, t.TempDir(), "clone", base, writer)
+			gitfixture.Git(t, t.TempDir(), "clone", base, writer)
 			if err := os.WriteFile(filepath.Join(writer, "review.txt"), []byte("PR head\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			runGit(t, writer, "add", "review.txt")
-			runGit(t, writer, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "PR head")
-			wanted := strings.TrimSpace(runGit(t, writer, "rev-parse", "HEAD"))
-			initial := strings.TrimSpace(runGit(t, info.Path, "rev-parse", "HEAD"))
+			gitfixture.Git(t, writer, "add", "review.txt")
+			gitfixture.Git(t, writer, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "PR head")
+			wanted := strings.TrimSpace(gitfixture.Git(t, writer, "rev-parse", "HEAD"))
+			initial := strings.TrimSpace(gitfixture.Git(t, info.Path, "rev-parse", "HEAD"))
 			if tt.stalePullRef {
-				runGit(t, base, "update-ref", "refs/pull/119/head", initial)
-				runGit(t, writer, "push", fork, "HEAD:refs/heads/published-review")
+				gitfixture.Git(t, base, "update-ref", "refs/pull/119/head", initial)
+				gitfixture.Git(t, writer, "push", fork, "HEAD:refs/heads/published-review")
 				if !tt.missingBranch {
 					head := "HEAD"
 					if tt.wrongBranchHead {
 						head = initial
 					}
-					runGit(t, writer, "push", "origin", head+":refs/heads/published-review")
+					gitfixture.Git(t, writer, "push", "origin", head+":refs/heads/published-review")
 				}
 			} else {
-				runGit(t, writer, "push", "origin", "HEAD:refs/pull/119/head")
+				gitfixture.Git(t, writer, "push", "origin", "HEAD:refs/pull/119/head")
 			}
-			runGit(t, info.Path, "config", "url."+base+".insteadOf", "https://github.com/example-org/base.git")
+			gitfixture.Git(t, info.Path, "config", "url."+base+".insteadOf", "https://github.com/example-org/base.git")
 			issue.PullRequestRepository = "example-org/base"
 			if tt.repositoryURL {
 				issue.PullRequestRepository = "https://github.com/example-org/base"
@@ -500,8 +445,8 @@ func TestLocalGitSeedReviewHeadUsesPullRequestRepository(t *testing.T) {
 			issue.PullRequestBranch = "published-review"
 			err = backend.SeedReviewHead(t.Context(), info, issue)
 			if tt.missingBranch || tt.wrongBranchHead {
-				var refusal *LandRefusal
-				if !errors.As(err, &refusal) || refusal.Kind != LandRefusalHeadMoved {
+				var refusal *workspace.LandRefusal
+				if !errors.As(err, &refusal) || refusal.Kind != workspace.LandRefusalHeadMoved {
 					t.Fatalf("SeedReviewHead() error = %v, want head_moved refusal", err)
 				}
 				wanted = initial
@@ -517,38 +462,38 @@ func TestLocalGitSeedReviewHeadUsesPullRequestRepository(t *testing.T) {
 }
 
 func TestLocalGitDiffStat(t *testing.T) {
-	source := initSourceRepo(t)
+	source := gitfixture.SourceRepo(t)
 	root := filepath.Join(t.TempDir(), "workspaces")
 
-	backend, err := NewBackend(KindLocalGit, LocalGitOptions{
+	backend, err := workspace.NewBackend(workspace.KindLocalGit, workspace.LocalGitOptions{
 		Root:       root,
 		SourceRoot: source,
 		AutoBranch: true,
 	})
 	if err != nil {
-		t.Fatalf("NewBackend() error = %v", err)
+		t.Fatalf("workspace.NewBackend() error = %v", err)
 	}
 
-	info, err := backend.Create(context.Background(), Issue{Identifier: "DD-DIFF"})
+	info, err := backend.Create(context.Background(), workspace.Issue{Identifier: "DD-DIFF"})
 	if err != nil {
 		t.Fatalf("Create() error = %v", err)
 	}
 
-	head := strings.TrimSpace(runGit(t, info.Path, "rev-parse", "HEAD"))
+	head := strings.TrimSpace(gitfixture.Git(t, info.Path, "rev-parse", "HEAD"))
 	before := time.Now()
-	clean, err := backend.DiffStat(context.Background(), info, Issue{Identifier: "DD-DIFF"})
+	clean, err := backend.DiffStat(context.Background(), info, workspace.Issue{Identifier: "DD-DIFF"})
 	if err != nil {
-		t.Fatalf("clean DiffStat() error = %v", err)
+		t.Fatalf("clean workspace.DiffStat() error = %v", err)
 	}
 	if !clean.IsEmpty() || clean.TreeSHA == "" || clean.HeadSHA != head || clean.HeadObservedAt.Before(before) || clean.HeadObservedAt.After(time.Now()) {
-		t.Fatalf("clean DiffStat() = %+v, want clean observation of %s", clean, head)
+		t.Fatalf("clean workspace.DiffStat() = %+v, want clean observation of %s", clean, head)
 	}
 	before = time.Now()
-	runGit(t, info.Path, "commit", "--allow-empty", "-m", "change checked-out head")
-	head = strings.TrimSpace(runGit(t, info.Path, "rev-parse", "HEAD"))
-	changedHead, err := backend.DiffStat(t.Context(), info, Issue{Identifier: "DD-DIFF"})
+	gitfixture.Git(t, info.Path, "commit", "--allow-empty", "-m", "change checked-out head")
+	head = strings.TrimSpace(gitfixture.Git(t, info.Path, "rev-parse", "HEAD"))
+	changedHead, err := backend.DiffStat(t.Context(), info, workspace.Issue{Identifier: "DD-DIFF"})
 	if err != nil || !changedHead.IsEmpty() || changedHead.HeadSHA != head || changedHead.HeadSHA == clean.HeadSHA || changedHead.TreeSHA != clean.TreeSHA || !changedHead.HeadObservedAt.After(clean.HeadObservedAt) || changedHead.HeadObservedAt.Before(before) {
-		t.Fatalf("changed head DiffStat() = %+v, %v", changedHead, err)
+		t.Fatalf("changed head workspace.DiffStat() = %+v, %v", changedHead, err)
 	}
 
 	if err := os.WriteFile(filepath.Join(info.Path, "added.txt"), []byte("first\nsecond\n"), 0o600); err != nil {
@@ -574,12 +519,12 @@ func TestLocalGitDiffStat(t *testing.T) {
 
 	trace := filepath.Join(t.TempDir(), "git-events.json")
 	t.Setenv("GIT_TRACE2_EVENT", trace)
-	got, err := backend.DiffStat(context.Background(), info, Issue{Identifier: "DD-DIFF"})
+	got, err := backend.DiffStat(context.Background(), info, workspace.Issue{Identifier: "DD-DIFF"})
 	if err != nil {
-		t.Fatalf("DiffStat() error = %v", err)
+		t.Fatalf("workspace.DiffStat() error = %v", err)
 	}
 	if got.Files != 4 || got.Added != 4 || got.Removed != 1 || got.Fingerprint == "" {
-		t.Fatalf("DiffStat() = %+v, want 4 files, 4 added, 1 removed, and a fingerprint", got)
+		t.Fatalf("workspace.DiffStat() = %+v, want 4 files, 4 added, 1 removed, and a fingerprint", got)
 	}
 	if got.TreeSHA != clean.TreeSHA || got.HeadSHA != head || !got.HeadObservedAt.After(changedHead.HeadObservedAt) {
 		t.Fatalf("nonempty head observation = %+v", got)
@@ -616,12 +561,12 @@ func TestLocalGitDiffStat(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(info.Path, "added.txt"), []byte("third\nfourth\n"), 0o600); err != nil {
 		t.Fatalf("rewrite added file: %v", err)
 	}
-	contentChanged, err := backend.DiffStat(context.Background(), info, Issue{Identifier: "DD-DIFF"})
+	contentChanged, err := backend.DiffStat(context.Background(), info, workspace.Issue{Identifier: "DD-DIFF"})
 	if err != nil {
-		t.Fatalf("content-changed DiffStat() error = %v", err)
+		t.Fatalf("content-changed workspace.DiffStat() error = %v", err)
 	}
 	if contentChanged.Files != got.Files || contentChanged.Added != got.Added || contentChanged.Removed != got.Removed {
-		t.Fatalf("content-changed DiffStat() = %+v, want unchanged counts from %+v", contentChanged, got)
+		t.Fatalf("content-changed workspace.DiffStat() = %+v, want unchanged counts from %+v", contentChanged, got)
 	}
 	if contentChanged.Fingerprint == originalFingerprint {
 		t.Fatalf("content-changed fingerprint = %q, want different from original", contentChanged.Fingerprint)
@@ -633,74 +578,44 @@ func TestLocalGitDiffStat(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(info.Path, "other.txt"), []byte("third\nfourth\n"), 0o600); err != nil {
 		t.Fatalf("write other file: %v", err)
 	}
-	fileSetChanged, err := backend.DiffStat(context.Background(), info, Issue{Identifier: "DD-DIFF"})
+	fileSetChanged, err := backend.DiffStat(context.Background(), info, workspace.Issue{Identifier: "DD-DIFF"})
 	if err != nil {
-		t.Fatalf("file-set-changed DiffStat() error = %v", err)
+		t.Fatalf("file-set-changed workspace.DiffStat() error = %v", err)
 	}
 	if fileSetChanged.Files != contentChanged.Files || fileSetChanged.Added != contentChanged.Added || fileSetChanged.Removed != contentChanged.Removed {
-		t.Fatalf("file-set-changed DiffStat() = %+v, want unchanged counts from %+v", fileSetChanged, contentChanged)
+		t.Fatalf("file-set-changed workspace.DiffStat() = %+v, want unchanged counts from %+v", fileSetChanged, contentChanged)
 	}
 	if fileSetChanged.Fingerprint == contentChanged.Fingerprint {
 		t.Fatalf("file-set-changed fingerprint = %q, want different from content-changed fingerprint", fileSetChanged.Fingerprint)
 	}
 
-	status := runGit(t, info.Path, "status", "--short")
+	status := gitfixture.Git(t, info.Path, "status", "--short")
 	if !strings.Contains(status, "?? other.txt") {
 		t.Fatalf("git status = %q, want other.txt to remain untracked", status)
 	}
-	if !strings.Contains(runGit(t, info.Path, "status", "--short", "--untracked-files=all"), ".detent/notes.md") {
+	if !strings.Contains(gitfixture.Git(t, info.Path, "status", "--short", "--untracked-files=all"), ".detent/notes.md") {
 		t.Fatal("diagnostics changed repository ignore rules for runtime files")
 	}
-	runGit(t, info.Path, "add", "--", "other.txt")
-	runGit(t, info.Path, "commit", "-m", "add committed work")
-	committed, err := backend.DiffStat(t.Context(), info, Issue{Identifier: "DD-DIFF"})
+	gitfixture.Git(t, info.Path, "add", "--", "other.txt")
+	gitfixture.Git(t, info.Path, "commit", "-m", "add committed work")
+	committed, err := backend.DiffStat(t.Context(), info, workspace.Issue{Identifier: "DD-DIFF"})
 	if err != nil || committed.TreeSHA == "" || committed.TreeSHA == clean.TreeSHA {
 		t.Fatalf("committed tree = %q, error = %v", committed.TreeSHA, err)
 	}
-	head = committed.HeadSHA
-	for _, relative := range []bool{false, true} {
-		t.Run(fmt.Sprintf("index pathname/relative=%t", relative), func(t *testing.T) {
-			name := " index pathname "
-			if runtime.GOOS != "windows" {
-				name += "\nfinal record\n "
-			}
-			path := filepath.Join(t.TempDir(), name)
-			if relative {
-				var err error
-				path, err = filepath.Rel(info.Path, path)
-				if err != nil {
-					t.Fatal(err)
-				}
-			}
-			t.Setenv("GIT_INDEX_FILE", path)
-			want := path
-			if relative {
-				want = filepath.Join(info.Path, path)
-			}
-			got, err := gitIndexPath(t.Context(), info.Path)
-			if err != nil || got != want {
-				t.Fatalf("path-only index=%q, %v; want %q", got, err, want)
-			}
-			index, err := gitIndexLookup(t.Context(), info.Path, true)
-			if err != nil || index.Path != want || index.HeadSHA != head || index.TreeSHA != committed.TreeSHA || index.HeadObservedAt.IsZero() {
-				t.Fatalf("index observation=%+v, %v", index, err)
-			}
-		})
-	}
 	t.Run("live diff ignores the configured clean filter", func(t *testing.T) {
-		issue := Issue{Identifier: "DD-LIVE-DIFF"}
+		issue := workspace.Issue{Identifier: "DD-LIVE-DIFF"}
 		info, err := backend.Create(t.Context(), issue)
 		if err != nil {
 			t.Fatal(err)
 		}
 		dir := info.Path
-		writeFileDiffFile(t, dir, ".gitattributes", "README.md filter=fixture\n")
-		runGit(t, dir, "add", ".gitattributes")
-		runGit(t, dir, "commit", "-m", "record attributes")
-		runGit(t, dir, "update-index", "--split-index")
-		runGit(t, dir, "config", "filter.fixture.clean", "cat; printf x >> filter.log")
-		writeFileDiffFile(t, dir, "README.md", "updated\n")
-		if stat, err := backend.(LiveDiffStatProvider).LiveDiffStat(t.Context(), info, issue); err != nil || stat.Files != 1 || stat.Fingerprint == "" {
+		gitfixture.WriteFile(t, dir, ".gitattributes", "README.md filter=fixture\n")
+		gitfixture.Git(t, dir, "add", ".gitattributes")
+		gitfixture.Git(t, dir, "commit", "-m", "record attributes")
+		gitfixture.Git(t, dir, "update-index", "--split-index")
+		gitfixture.Git(t, dir, "config", "filter.fixture.clean", "cat; printf x >> filter.log")
+		gitfixture.WriteFile(t, dir, "README.md", "updated\n")
+		if stat, err := backend.(workspace.LiveDiffStatProvider).LiveDiffStat(t.Context(), info, issue); err != nil || stat.Files != 1 || stat.Fingerprint == "" {
 			t.Fatalf("live diff = %+v, %v", stat, err)
 		}
 		if _, err := os.Stat(filepath.Join(dir, "filter.log")); !errors.Is(err, os.ErrNotExist) {
@@ -710,14 +625,14 @@ func TestLocalGitDiffStat(t *testing.T) {
 	for _, format := range []string{"sha1", "sha256"} {
 		t.Run("object format/"+format, func(t *testing.T) {
 			path := t.TempDir()
-			runGit(t, path, "init", "--object-format="+format)
-			runGit(t, path, "config", "user.name", "Test User")
-			runGit(t, path, "config", "user.email", "test@example.com")
-			writeFileDiffFile(t, path, "file.txt", "base\n")
-			runGit(t, path, "add", "file.txt")
-			runGit(t, path, "commit", "-m", "base")
-			want := strings.TrimSpace(runGit(t, path, "rev-parse", "HEAD"))
-			stat, err := GitDiffStat(t.Context(), path)
+			gitfixture.Git(t, path, "init", "--object-format="+format)
+			gitfixture.Git(t, path, "config", "user.name", "Test User")
+			gitfixture.Git(t, path, "config", "user.email", "test@example.com")
+			gitfixture.WriteFile(t, path, "file.txt", "base\n")
+			gitfixture.Git(t, path, "add", "file.txt")
+			gitfixture.Git(t, path, "commit", "-m", "base")
+			want := strings.TrimSpace(gitfixture.Git(t, path, "rev-parse", "HEAD"))
+			stat, err := workspace.GitDiffStat(t.Context(), path)
 			if err != nil || !stat.IsEmpty() || stat.HeadSHA != want || stat.HeadObservedAt.IsZero() {
 				t.Fatalf("%s observation=%+v, %v", format, stat, err)
 			}
@@ -729,7 +644,7 @@ func TestLocalGitDiffStat(t *testing.T) {
 // the worker's real index, and must filter runtime paths even when tracked.
 func TestWorkspaceDiagnosticsPreserveSharedGitMetadata(t *testing.T) {
 	t.Parallel()
-	source := initSourceRepo(t)
+	source := gitfixture.SourceRepo(t)
 	name := " source whitespace"
 	if runtime.GOOS != "windows" {
 		name += " \npath\n "
@@ -739,13 +654,13 @@ func TestWorkspaceDiagnosticsPreserveSharedGitMetadata(t *testing.T) {
 		t.Fatal(err)
 	}
 	source = moved
-	writeFileDiffFile(t, source, ".detent/notes.md", "old human knowledge\n")
-	writeFileDiffFile(t, source, ".detent/tmp/tracked", "old scratch\n")
-	runGit(t, source, "add", ".detent/notes.md", ".detent/tmp/tracked")
-	runGit(t, source, "commit", "-m", "tracked documentation and scratch fixture")
+	gitfixture.WriteFile(t, source, ".detent/notes.md", "old human knowledge\n")
+	gitfixture.WriteFile(t, source, ".detent/tmp/tracked", "old scratch\n")
+	gitfixture.Git(t, source, "add", ".detent/notes.md", ".detent/tmp/tracked")
+	gitfixture.Git(t, source, "commit", "-m", "tracked documentation and scratch fixture")
 	excludePath := filepath.Join(source, ".git", "info", "exclude")
 	exclude := "# operator exclusions without a final newline\n*.operator-local\n.detent/worker-tmp"
-	writeFileDiffFile(t, source, ".git/info/exclude", exclude)
+	gitfixture.WriteFile(t, source, ".git/info/exclude", exclude)
 	before, err := os.Stat(excludePath)
 	if err != nil {
 		t.Fatal(err)
@@ -758,8 +673,8 @@ func TestWorkspaceDiagnosticsPreserveSharedGitMetadata(t *testing.T) {
 	indexes := make([][]byte, len(worktrees))
 	indexPaths := make([]string, len(worktrees))
 	for i, path := range worktrees {
-		runGit(t, source, "worktree", "add", "--detach", path, "HEAD")
-		resolved := strings.TrimSpace(runGit(t, path, "rev-parse", "--git-path", "info/exclude"))
+		gitfixture.Git(t, source, "worktree", "add", "--detach", path, "HEAD")
+		resolved := strings.TrimSpace(gitfixture.Git(t, path, "rev-parse", "--git-path", "info/exclude"))
 		if !filepath.IsAbs(resolved) {
 			resolved = filepath.Join(path, resolved)
 		}
@@ -767,11 +682,11 @@ func TestWorkspaceDiagnosticsPreserveSharedGitMetadata(t *testing.T) {
 		if err != nil || !os.SameFile(before, shared) {
 			t.Fatalf("linked worktree does not share info/exclude: %v", err)
 		}
-		writeFileDiffFile(t, path, "README.md", "source repo\nchanged\n")
-		writeFileDiffFile(t, path, "new file.txt", "worktree "+filepath.Base(path)+"\n")
-		writeFileDiffFile(t, path, "secret.operator-local", "ignored\n")
+		gitfixture.WriteFile(t, path, "README.md", "source repo\nchanged\n")
+		gitfixture.WriteFile(t, path, "new file.txt", "worktree "+filepath.Base(path)+"\n")
+		gitfixture.WriteFile(t, path, "secret.operator-local", "ignored\n")
 		for _, document := range []string{".detent/notes.md", ".detent/lessons.md"} {
-			writeFileDiffFile(t, path, document, "human knowledge\n")
+			gitfixture.WriteFile(t, path, document, "human knowledge\n")
 		}
 		if i == 1 && runtime.GOOS != "windows" {
 			if err := os.Symlink(t.TempDir(), filepath.Join(path, ".detent", "worker-tmp")); err != nil {
@@ -779,12 +694,13 @@ func TestWorkspaceDiagnosticsPreserveSharedGitMetadata(t *testing.T) {
 			}
 		}
 		for _, runtime := range []string{".detent/tmp/tracked", ".detent/tmp/nested/scratch", ".detent/worker-tmp/attempt/scratch"} {
-			writeFileDiffFile(t, path, runtime, "runtime\n")
+			gitfixture.WriteFile(t, path, runtime, "runtime\n")
 		}
-		indexPaths[i], err = gitIndexPath(t.Context(), path)
-		if err != nil {
-			t.Fatal(err)
+		indexPath := strings.TrimSpace(gitfixture.Git(t, path, "rev-parse", "--git-path", "index"))
+		if !filepath.IsAbs(indexPath) {
+			indexPath = filepath.Join(path, indexPath)
 		}
+		indexPaths[i] = filepath.Clean(indexPath)
 		indexes[i], err = os.ReadFile(indexPaths[i])
 		if err != nil {
 			t.Fatal(err)
@@ -795,36 +711,43 @@ func TestWorkspaceDiagnosticsPreserveSharedGitMetadata(t *testing.T) {
 		run  func(*testing.T, string)
 	}{
 		{"diffstat", func(t *testing.T, path string) {
-			stat, err := GitDiffStat(t.Context(), path)
+			stat, err := workspace.GitDiffStat(t.Context(), path)
 			if err != nil || stat.Files != 4 || stat.Added != 4 || stat.Removed != 1 || stat.Fingerprint == "" || stat.HeadSHA == "" || stat.HeadObservedAt.IsZero() {
-				t.Errorf("GitDiffStat = %+v, %v; want source and documentation changes with fingerprint", stat, err)
+				t.Errorf("workspace.GitDiffStat = %+v, %v; want source and documentation changes with fingerprint", stat, err)
 			}
 		}},
 		{"diff", func(t *testing.T, path string) {
-			diff, err := GitDiff(t.Context(), path, 1<<20)
+			diff, err := workspace.GitDiff(t.Context(), path, 1<<20)
 			if err != nil || diff.Stat.Files != 4 || diff.Truncated || strings.Contains(diff.Patch, ".detent/tmp/") || strings.Contains(diff.Patch, ".detent/worker-tmp/") ||
 				!strings.Contains(diff.Patch, "a/.detent/notes.md") || !strings.Contains(diff.Patch, "b/.detent/lessons.md") ||
 				!strings.Contains(diff.Patch, "+worktree "+filepath.Base(path)) || !strings.Contains(diff.Patch, "+changed") {
-				t.Errorf("GitDiff = %+v, %v; want this worktree's source and documentation patches", diff, err)
+				t.Errorf("workspace.GitDiff = %+v, %v; want this worktree's source and documentation patches", diff, err)
 			}
 		}},
 		{"filediff", func(t *testing.T, path string) {
-			diff, err := GitFileDiffs(t.Context(), path, "", 1<<20)
+			diff, err := workspace.GitFileDiffs(t.Context(), path, "", 1<<20)
 			if err != nil || len(diff.Files) != 4 {
 				t.Errorf("GitFileDiffs = %+v, %v; want source files and human documentation", diff, err)
 			}
-			file, ok := fileDiffByPath(diff.Files, "new file.txt")
+			var file workspace.FileDiff
+			ok := false
+			for _, candidate := range diff.Files {
+				if candidate.Path == "new file.txt" {
+					file, ok = candidate, true
+					break
+				}
+			}
 			if !ok || !strings.Contains(file.Patch, "+worktree "+filepath.Base(path)) {
 				t.Errorf("missing worktree-specific file patch: %+v", file)
 			}
 		}},
 		{"recovery paths", func(t *testing.T, path string) {
-			observation, err := observeGitDiff(t.Context(), path, true, nil)
-			if err != nil || !slices.Equal(observation.trackedPaths, []string{".detent/notes.md", "README.md"}) {
-				t.Errorf("tracked paths = %v, %v", observation.trackedPaths, err)
+			observation, err := gitdiff.Observe(t.Context(), path, true, nil)
+			if err != nil || !slices.Equal(observation.TrackedPaths, []string{".detent/notes.md", "README.md"}) {
+				t.Errorf("tracked paths = %v, %v", observation.TrackedPaths, err)
 			}
-			if err != nil || !slices.Equal(observation.untrackedPaths, []string{".detent/lessons.md", "new file.txt"}) {
-				t.Errorf("untracked paths = %v, %v", observation.untrackedPaths, err)
+			if err != nil || !slices.Equal(observation.UntrackedPaths, []string{".detent/lessons.md", "new file.txt"}) {
+				t.Errorf("untracked paths = %v, %v", observation.UntrackedPaths, err)
 			}
 		}},
 	}
@@ -853,115 +776,115 @@ func TestWorkspaceDiagnosticsPreserveSharedGitMetadata(t *testing.T) {
 func TestLocalGitRecoveryStateDetectsStrandedWork(t *testing.T) {
 	t.Parallel()
 
-	source := initSourceRepo(t)
-	remote := initBareRemote(t)
-	runGit(t, source, "remote", "add", "origin", remote)
-	runGit(t, source, "push", "-u", "origin", "main")
+	source := gitfixture.SourceRepo(t)
+	remote := gitfixture.BareRemote(t)
+	gitfixture.Git(t, source, "remote", "add", "origin", remote)
+	gitfixture.Git(t, source, "push", "-u", "origin", "main")
 	root := filepath.Join(t.TempDir(), "workspaces")
 
-	backend, err := NewBackend(KindLocalGit, LocalGitOptions{
+	backend, err := workspace.NewBackend(workspace.KindLocalGit, workspace.LocalGitOptions{
 		Root:       root,
 		SourceRoot: source,
 		AutoBranch: true,
 	})
 	if err != nil {
-		t.Fatalf("NewBackend() error = %v", err)
+		t.Fatalf("workspace.NewBackend() error = %v", err)
 	}
-	provider, ok := backend.(RecoveryStateProvider)
+	provider, ok := backend.(workspace.RecoveryStateProvider)
 	if !ok {
-		t.Fatal("NewBackend() did not return a RecoveryStateProvider")
+		t.Fatal("workspace.NewBackend() did not return a workspace.RecoveryStateProvider")
 	}
-	issue := Issue{Identifier: "DD-RECOVERY"}
+	issue := workspace.Issue{Identifier: "DD-RECOVERY"}
 	info, err := backend.Create(context.Background(), issue)
 	if err != nil {
 		t.Fatalf("Create() error = %v", err)
 	}
-	issue.PullRequestHeadSHA = strings.TrimSpace(runGit(t, info.Path, "rev-parse", "HEAD"))
+	issue.PullRequestHeadSHA = strings.TrimSpace(gitfixture.Git(t, info.Path, "rev-parse", "HEAD"))
 
 	if err := os.WriteFile(filepath.Join(info.Path, "committed.txt"), []byte("committed\n"), 0o600); err != nil {
 		t.Fatalf("write committed file: %v", err)
 	}
-	runGit(t, info.Path, "add", "committed.txt")
-	runGit(t, info.Path, "commit", "-m", "test: add committed work")
-	commitSHA := strings.TrimSpace(runGit(t, info.Path, "rev-parse", "HEAD"))
+	gitfixture.Git(t, info.Path, "add", "committed.txt")
+	gitfixture.Git(t, info.Path, "commit", "-m", "test: add committed work")
+	commitSHA := strings.TrimSpace(gitfixture.Git(t, info.Path, "rev-parse", "HEAD"))
 	if err := os.WriteFile(filepath.Join(info.Path, "dirty.txt"), []byte("dirty\n"), 0o600); err != nil {
 		t.Fatalf("write dirty file: %v", err)
 	}
-	runGit(t, info.Path, "add", "dirty.txt")
+	gitfixture.Git(t, info.Path, "add", "dirty.txt")
 
 	got, err := provider.RecoveryState(context.Background(), info, issue)
 	if err != nil {
-		t.Fatalf("RecoveryState() error = %v", err)
+		t.Fatalf("workspace.RecoveryState() error = %v", err)
 	}
 	if got.UnpushedCommits != 1 || got.DiffStat.Files != 1 || got.DiffStat.Added != 1 {
-		t.Fatalf("RecoveryState() = %+v, want one unpushed commit and one dirty file", got)
+		t.Fatalf("workspace.RecoveryState() = %+v, want one unpushed commit and one dirty file", got)
 	}
 	if len(got.TrackedPaths) != 1 || got.TrackedPaths[0] != "dirty.txt" {
-		t.Fatalf("RecoveryState().TrackedPaths = %v, want [dirty.txt]", got.TrackedPaths)
+		t.Fatalf("workspace.RecoveryState().TrackedPaths = %v, want [dirty.txt]", got.TrackedPaths)
 	}
 	if !got.PullRequestComparisonAvailable || len(got.CommitsNotInPullRequest) != 1 ||
 		!strings.Contains(got.CommitsNotInPullRequest[0], commitSHA) ||
 		!strings.Contains(got.CommitsNotInPullRequest[0], "test: add committed work") {
-		t.Fatalf("RecoveryState() pull request commit evidence = %v, available=%t, want %s and subject", got.CommitsNotInPullRequest, got.PullRequestComparisonAvailable, commitSHA)
+		t.Fatalf("workspace.RecoveryState() pull request commit evidence = %v, available=%t, want %s and subject", got.CommitsNotInPullRequest, got.PullRequestComparisonAvailable, commitSHA)
 	}
 	if len(got.UnpushedCommitRefs) != 1 || !strings.Contains(got.UnpushedCommitRefs[0], commitSHA) {
-		t.Fatalf("RecoveryState().UnpushedCommitRefs = %v, want %s", got.UnpushedCommitRefs, commitSHA)
+		t.Fatalf("workspace.RecoveryState().UnpushedCommitRefs = %v, want %s", got.UnpushedCommitRefs, commitSHA)
 	}
-	if want := strings.TrimSpace(runGit(t, info.Path, "rev-parse", "HEAD")); got.HeadSHA != want {
-		t.Fatalf("RecoveryState().HeadSHA = %q, want %q", got.HeadSHA, want)
+	if want := strings.TrimSpace(gitfixture.Git(t, info.Path, "rev-parse", "HEAD")); got.HeadSHA != want {
+		t.Fatalf("workspace.RecoveryState().HeadSHA = %q, want %q", got.HeadSHA, want)
 	}
-	runGit(t, info.Path, "push", "-u", "origin", "HEAD:"+info.Branch)
+	gitfixture.Git(t, info.Path, "push", "-u", "origin", "HEAD:"+info.Branch)
 	pushed, err := provider.RecoveryState(context.Background(), info, issue)
 	if err != nil {
-		t.Fatalf("RecoveryState() after push error = %v", err)
+		t.Fatalf("workspace.RecoveryState() after push error = %v", err)
 	}
 	if pushed.UnpushedCommits != 0 || pushed.DiffStat.Files != got.DiffStat.Files || pushed.DiffStat.Added != got.DiffStat.Added || pushed.DiffStat.Removed != got.DiffStat.Removed || pushed.DiffStat.Fingerprint != got.DiffStat.Fingerprint {
-		t.Fatalf("RecoveryState() after push = %+v, want no unpushed commits and unchanged dirty diff %+v", pushed, got.DiffStat)
+		t.Fatalf("workspace.RecoveryState() after push = %+v, want no unpushed commits and unchanged dirty diff %+v", pushed, got.DiffStat)
 	}
 }
 
 func TestLocalGitRecoveryStateReportsUntrackedPaths(t *testing.T) {
 	t.Parallel()
 
-	source := initSourceRepo(t)
-	remote := initBareRemote(t)
-	runGit(t, source, "remote", "add", "origin", remote)
-	runGit(t, source, "push", "-u", "origin", "main")
-	backend, err := NewBackend(KindLocalGit, LocalGitOptions{
+	source := gitfixture.SourceRepo(t)
+	remote := gitfixture.BareRemote(t)
+	gitfixture.Git(t, source, "remote", "add", "origin", remote)
+	gitfixture.Git(t, source, "push", "-u", "origin", "main")
+	backend, err := workspace.NewBackend(workspace.KindLocalGit, workspace.LocalGitOptions{
 		Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: source, AutoBranch: true,
 	})
 	if err != nil {
-		t.Fatalf("NewBackend() error = %v", err)
+		t.Fatalf("workspace.NewBackend() error = %v", err)
 	}
-	provider := backend.(RecoveryStateProvider)
-	issue := Issue{Identifier: "DD-UNTRACKED"}
+	provider := backend.(workspace.RecoveryStateProvider)
+	issue := workspace.Issue{Identifier: "DD-UNTRACKED"}
 	info, err := backend.Create(t.Context(), issue)
 	if err != nil {
 		t.Fatalf("Create() error = %v", err)
 	}
-	issue.PullRequestHeadSHA = strings.TrimSpace(runGit(t, info.Path, "rev-parse", "HEAD"))
+	issue.PullRequestHeadSHA = strings.TrimSpace(gitfixture.Git(t, info.Path, "rev-parse", "HEAD"))
 	if err := os.WriteFile(filepath.Join(info.Path, "session-marker.ses"), []byte("1722600000000 01234567-89ab-cdef-0123-456789abcdef\n"), 0o600); err != nil {
 		t.Fatalf("write untracked session marker: %v", err)
 	}
 
 	got, err := provider.RecoveryState(t.Context(), info, issue)
 	if err != nil {
-		t.Fatalf("RecoveryState() error = %v", err)
+		t.Fatalf("workspace.RecoveryState() error = %v", err)
 	}
 	if got.DiffStat.Files != 1 || got.UnpushedCommits != 0 {
-		t.Fatalf("RecoveryState() = %+v, want one aggregate diff file and no unpushed commits", got)
+		t.Fatalf("workspace.RecoveryState() = %+v, want one aggregate diff file and no unpushed commits", got)
 	}
 	if len(got.TrackedPaths) != 0 || !slices.Equal(got.UntrackedPaths, []string{"session-marker.ses"}) || len(got.CommitsNotInPullRequest) != 0 || !got.PullRequestComparisonAvailable {
-		t.Fatalf("RecoveryState() evidence = tracked %v untracked %v commits %v available=%t", got.TrackedPaths, got.UntrackedPaths, got.CommitsNotInPullRequest, got.PullRequestComparisonAvailable)
+		t.Fatalf("workspace.RecoveryState() evidence = tracked %v untracked %v commits %v available=%t", got.TrackedPaths, got.UntrackedPaths, got.CommitsNotInPullRequest, got.PullRequestComparisonAvailable)
 	}
-	runGit(t, info.Path, "rm", "--cached", "README.md")
+	gitfixture.Git(t, info.Path, "rm", "--cached", "README.md")
 	for _, intentToAdd := range []bool{false, true} {
 		t.Run(fmt.Sprintf("staged deletion with untracked replacement/intent=%t", intentToAdd), func(t *testing.T) {
 			tracked := []string{"README.md"}
 			untracked := []string{"README.md", "session-marker.ses"}
 			if intentToAdd {
-				runGit(t, info.Path, "add", "--intent-to-add", "session-marker.ses")
-				defer runGit(t, info.Path, "reset", "--quiet", "--", "session-marker.ses")
+				gitfixture.Git(t, info.Path, "add", "--intent-to-add", "session-marker.ses")
+				defer gitfixture.Git(t, info.Path, "reset", "--quiet", "--", "session-marker.ses")
 				tracked = append(tracked, "session-marker.ses")
 				untracked = []string{"README.md"}
 			}
@@ -974,9 +897,9 @@ func TestLocalGitRecoveryStateReportsUntrackedPaths(t *testing.T) {
 	if err := os.CopyFS(filepath.Join(info.Path, "nested"), os.DirFS(source)); err != nil {
 		t.Fatal(err)
 	}
-	runGit(t, info.Path, "add", "nested")
-	runGit(t, info.Path, "commit", "-m", "track nested repository")
-	runGit(t, info.Path, "rm", "--cached", "nested")
+	gitfixture.Git(t, info.Path, "add", "nested")
+	gitfixture.Git(t, info.Path, "commit", "-m", "track nested repository")
+	gitfixture.Git(t, info.Path, "rm", "--cached", "nested")
 	replacement, err := provider.RecoveryState(t.Context(), info, issue)
 	if err != nil || replacement.DiffStat.Files != 3 || !slices.Equal(replacement.TrackedPaths, []string{"nested"}) || !slices.Equal(replacement.UntrackedPaths, []string{"README.md", "nested/", "session-marker.ses"}) {
 		t.Fatalf("nested repository replacement = %+v, %v", replacement, err)
@@ -1003,18 +926,18 @@ func TestLocalGitDeliverableState(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			source := initSourceRepo(t)
-			remote := initBareRemote(t)
-			runGit(t, source, "remote", "add", "origin", remote)
-			runGit(t, source, "push", "-u", "origin", "main")
-			backend, err := NewBackend(KindLocalGit, LocalGitOptions{
+			source := gitfixture.SourceRepo(t)
+			remote := gitfixture.BareRemote(t)
+			gitfixture.Git(t, source, "remote", "add", "origin", remote)
+			gitfixture.Git(t, source, "push", "-u", "origin", "main")
+			backend, err := workspace.NewBackend(workspace.KindLocalGit, workspace.LocalGitOptions{
 				Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: source, AutoBranch: true,
 			})
 			if err != nil {
-				t.Fatalf("NewBackend() error = %v", err)
+				t.Fatalf("workspace.NewBackend() error = %v", err)
 			}
-			provider := backend.(DeliverableStateProvider)
-			issue := Issue{Identifier: "DD-DELIVERABLE-" + tt.name}
+			provider := backend.(workspace.DeliverableStateProvider)
+			issue := workspace.Issue{Identifier: "DD-DELIVERABLE-" + tt.name}
 			info, err := backend.Create(t.Context(), issue)
 			if err != nil {
 				t.Fatalf("Create() error = %v", err)
@@ -1024,41 +947,41 @@ func TestLocalGitDeliverableState(t *testing.T) {
 				if err := os.WriteFile(path, []byte("delivered\n"), 0o600); err != nil {
 					t.Fatalf("write delivered file: %v", err)
 				}
-				runGit(t, info.Path, "add", "delivered.txt")
-				runGit(t, info.Path, "commit", "-m", "test: add delivered work")
-				runGit(t, info.Path, "push", "-u", "origin", "HEAD:"+info.Branch)
+				gitfixture.Git(t, info.Path, "add", "delivered.txt")
+				gitfixture.Git(t, info.Path, "commit", "-m", "test: add delivered work")
+				gitfixture.Git(t, info.Path, "push", "-u", "origin", "HEAD:"+info.Branch)
 			}
 			if tt.advanceRemoteBase {
 				path := filepath.Join(source, "remote-base.txt")
 				if err := os.WriteFile(path, []byte("remote base\n"), 0o600); err != nil {
 					t.Fatalf("write remote base file: %v", err)
 				}
-				runGit(t, source, "add", "remote-base.txt")
-				runGit(t, source, "commit", "-m", "test: advance remote base")
-				runGit(t, source, "push", "origin", "main")
+				gitfixture.Git(t, source, "add", "remote-base.txt")
+				gitfixture.Git(t, source, "commit", "-m", "test: advance remote base")
+				gitfixture.Git(t, source, "push", "origin", "main")
 			}
 			if tt.deleteRemoteBranch {
-				runGit(t, info.Path, "push", "origin", "--delete", info.Branch)
+				gitfixture.Git(t, info.Path, "push", "origin", "--delete", info.Branch)
 			}
 
 			got, err := provider.DeliverableState(t.Context(), info, issue)
 			if err != nil {
-				t.Fatalf("DeliverableState() error = %v", err)
+				t.Fatalf("workspace.DeliverableState() error = %v", err)
 			}
 			if got.CommitsAhead != tt.wantCommitsAhead || got.RemoteBranchExists != tt.wantRemoteBranch {
-				t.Fatalf("DeliverableState() = %+v, want commits ahead=%d remote branch=%t", got, tt.wantCommitsAhead, tt.wantRemoteBranch)
+				t.Fatalf("workspace.DeliverableState() = %+v, want commits ahead=%d remote branch=%t", got, tt.wantCommitsAhead, tt.wantRemoteBranch)
 			}
-			localHead := strings.TrimSpace(runGit(t, info.Path, "rev-parse", "HEAD"))
+			localHead := strings.TrimSpace(gitfixture.Git(t, info.Path, "rev-parse", "HEAD"))
 			if got.Remote != "origin" || got.RemoteRef != "refs/heads/"+info.Branch || got.LocalHeadSHA != localHead {
-				t.Fatalf("DeliverableState() ref evidence = %+v, want origin refs/heads/%s local %s", got, info.Branch, localHead)
+				t.Fatalf("workspace.DeliverableState() ref evidence = %+v, want origin refs/heads/%s local %s", got, info.Branch, localHead)
 			}
 			if tt.wantRemoteBranch {
-				remoteFields := strings.Fields(runGit(t, info.Path, "ls-remote", "origin", "refs/heads/"+info.Branch))
+				remoteFields := strings.Fields(gitfixture.Git(t, info.Path, "ls-remote", "origin", "refs/heads/"+info.Branch))
 				if len(remoteFields) < 1 || got.RemoteHeadSHA != remoteFields[0] {
-					t.Fatalf("DeliverableState().RemoteHeadSHA = %q, want ls-remote fields %v", got.RemoteHeadSHA, remoteFields)
+					t.Fatalf("workspace.DeliverableState().RemoteHeadSHA = %q, want ls-remote fields %v", got.RemoteHeadSHA, remoteFields)
 				}
 			} else if got.RemoteHeadSHA != "" {
-				t.Fatalf("DeliverableState().RemoteHeadSHA = %q, want empty", got.RemoteHeadSHA)
+				t.Fatalf("workspace.DeliverableState().RemoteHeadSHA = %q, want empty", got.RemoteHeadSHA)
 			}
 		})
 	}
@@ -1067,20 +990,20 @@ func TestLocalGitDeliverableState(t *testing.T) {
 func TestLocalGitRecoveryStateDetectsAmendedCommit(t *testing.T) {
 	t.Parallel()
 
-	source := initSourceRepo(t)
-	remote := initBareRemote(t)
-	runGit(t, source, "remote", "add", "origin", remote)
-	runGit(t, source, "push", "-u", "origin", "main")
-	backend, err := NewBackend(KindLocalGit, LocalGitOptions{
+	source := gitfixture.SourceRepo(t)
+	remote := gitfixture.BareRemote(t)
+	gitfixture.Git(t, source, "remote", "add", "origin", remote)
+	gitfixture.Git(t, source, "push", "-u", "origin", "main")
+	backend, err := workspace.NewBackend(workspace.KindLocalGit, workspace.LocalGitOptions{
 		Root:       filepath.Join(t.TempDir(), "workspaces"),
 		SourceRoot: source,
 		AutoBranch: true,
 	})
 	if err != nil {
-		t.Fatalf("NewBackend() error = %v", err)
+		t.Fatalf("workspace.NewBackend() error = %v", err)
 	}
-	provider := backend.(RecoveryStateProvider)
-	issue := Issue{Identifier: "DD-RECOVERY-AMEND"}
+	provider := backend.(workspace.RecoveryStateProvider)
+	issue := workspace.Issue{Identifier: "DD-RECOVERY-AMEND"}
 	info, err := backend.Create(context.Background(), issue)
 	if err != nil {
 		t.Fatalf("Create() error = %v", err)
@@ -1090,21 +1013,21 @@ func TestLocalGitRecoveryStateDetectsAmendedCommit(t *testing.T) {
 	if err := os.WriteFile(path, []byte("first\n"), 0o600); err != nil {
 		t.Fatalf("write work file: %v", err)
 	}
-	runGit(t, info.Path, "add", "work.txt")
-	runGit(t, info.Path, "commit", "-m", "test: add work")
+	gitfixture.Git(t, info.Path, "add", "work.txt")
+	gitfixture.Git(t, info.Path, "commit", "-m", "test: add work")
 	first, err := provider.RecoveryState(context.Background(), info, issue)
 	if err != nil {
-		t.Fatalf("RecoveryState() error = %v", err)
+		t.Fatalf("workspace.RecoveryState() error = %v", err)
 	}
 
 	if err := os.WriteFile(path, []byte("other\n"), 0o600); err != nil {
 		t.Fatalf("update work file: %v", err)
 	}
-	runGit(t, info.Path, "add", "work.txt")
-	runGit(t, info.Path, "commit", "--amend", "--no-edit")
+	gitfixture.Git(t, info.Path, "add", "work.txt")
+	gitfixture.Git(t, info.Path, "commit", "--amend", "--no-edit")
 	amended, err := provider.RecoveryState(context.Background(), info, issue)
 	if err != nil {
-		t.Fatalf("RecoveryState() after amend error = %v", err)
+		t.Fatalf("workspace.RecoveryState() after amend error = %v", err)
 	}
 	if first.UnpushedCommits != amended.UnpushedCommits || !first.DiffStat.IsEmpty() || !amended.DiffStat.IsEmpty() {
 		t.Fatalf("amended recovery counts = %+v, want unchanged from %+v", amended, first)
@@ -1117,23 +1040,23 @@ func TestLocalGitRecoveryStateDetectsAmendedCommit(t *testing.T) {
 func TestLocalGitDiffIsBounded(t *testing.T) {
 	t.Parallel()
 
-	source := initSourceRepo(t)
+	source := gitfixture.SourceRepo(t)
 	root := filepath.Join(t.TempDir(), "workspaces")
 
-	backend, err := NewBackend(KindLocalGit, LocalGitOptions{
+	backend, err := workspace.NewBackend(workspace.KindLocalGit, workspace.LocalGitOptions{
 		Root:       root,
 		SourceRoot: source,
 		AutoBranch: true,
 	})
 	if err != nil {
-		t.Fatalf("NewBackend() error = %v", err)
+		t.Fatalf("workspace.NewBackend() error = %v", err)
 	}
-	provider, ok := backend.(DiffProvider)
+	provider, ok := backend.(workspace.DiffProvider)
 	if !ok {
-		t.Fatal("NewBackend() did not return a DiffProvider")
+		t.Fatal("workspace.NewBackend() did not return a workspace.DiffProvider")
 	}
 
-	info, err := backend.Create(context.Background(), Issue{Identifier: "DD-FULL-DIFF"})
+	info, err := backend.Create(context.Background(), workspace.Issue{Identifier: "DD-FULL-DIFF"})
 	if err != nil {
 		t.Fatalf("Create() error = %v", err)
 	}
@@ -1173,30 +1096,30 @@ func TestLocalGitDiffIsBounded(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			diff, err := provider.Diff(context.Background(), info, Issue{Identifier: "DD-FULL-DIFF"}, tt.maxBytes)
+			diff, err := provider.Diff(context.Background(), info, workspace.Issue{Identifier: "DD-FULL-DIFF"}, tt.maxBytes)
 			if err != nil {
-				t.Fatalf("Diff() error = %v", err)
+				t.Fatalf("workspace.Diff() error = %v", err)
 			}
-			if diff.Stat != (DiffStat{Files: 2, Added: 2, Removed: 1}) {
-				t.Fatalf("Diff().Stat = %+v, want 2 files, 2 added, 1 removed", diff.Stat)
+			if diff.Stat != (workspace.DiffStat{Files: 2, Added: 2, Removed: 1}) {
+				t.Fatalf("workspace.Diff().Stat = %+v, want 2 files, 2 added, 1 removed", diff.Stat)
 			}
 			if diff.Truncated != tt.wantTruncated {
-				t.Fatalf("Diff().Truncated = %v, want %v", diff.Truncated, tt.wantTruncated)
+				t.Fatalf("workspace.Diff().Truncated = %v, want %v", diff.Truncated, tt.wantTruncated)
 			}
 			for _, want := range tt.wantPatch {
 				if !strings.Contains(diff.Patch, want) {
-					t.Fatalf("Diff().Patch missing %q:\n%s", want, diff.Patch)
+					t.Fatalf("workspace.Diff().Patch missing %q:\n%s", want, diff.Patch)
 				}
 			}
 			for _, forbidden := range tt.forbidden {
 				if strings.Contains(diff.Patch, forbidden) {
-					t.Fatalf("Diff().Patch contains %q:\n%s", forbidden, diff.Patch)
+					t.Fatalf("workspace.Diff().Patch contains %q:\n%s", forbidden, diff.Patch)
 				}
 			}
 		})
 	}
 
-	status := runGit(t, info.Path, "status", "--short")
+	status := gitfixture.Git(t, info.Path, "status", "--short")
 	if !strings.Contains(status, "?? added.txt") {
 		t.Fatalf("git status = %q, want added.txt to remain untracked", status)
 	}
@@ -1205,70 +1128,70 @@ func TestLocalGitDiffIsBounded(t *testing.T) {
 func TestLocalGitDiffUsesBaseRefForCleanBranch(t *testing.T) {
 	t.Parallel()
 
-	source := initSourceRepo(t)
+	source := gitfixture.SourceRepo(t)
 	root := filepath.Join(t.TempDir(), "workspaces")
 
-	backend, err := NewBackend(KindLocalGit, LocalGitOptions{
+	backend, err := workspace.NewBackend(workspace.KindLocalGit, workspace.LocalGitOptions{
 		Root:       root,
 		SourceRoot: source,
 		AutoBranch: true,
 	})
 	if err != nil {
-		t.Fatalf("NewBackend() error = %v", err)
+		t.Fatalf("workspace.NewBackend() error = %v", err)
 	}
-	provider, ok := backend.(DiffProvider)
+	provider, ok := backend.(workspace.DiffProvider)
 	if !ok {
-		t.Fatal("NewBackend() did not return a DiffProvider")
+		t.Fatal("workspace.NewBackend() did not return a workspace.DiffProvider")
 	}
 
-	info, err := backend.Create(context.Background(), Issue{Identifier: "DD-PR-DIFF"})
+	info, err := backend.Create(context.Background(), workspace.Issue{Identifier: "DD-PR-DIFF"})
 	if err != nil {
 		t.Fatalf("Create() error = %v", err)
 	}
-	baseRef := strings.TrimSpace(runGit(t, info.Path, "rev-parse", "HEAD"))
+	baseRef := strings.TrimSpace(gitfixture.Git(t, info.Path, "rev-parse", "HEAD"))
 	if err := os.WriteFile(filepath.Join(info.Path, "README.md"), []byte("source repo\nvalidator diff\n"), 0o600); err != nil {
 		t.Fatalf("write README.md: %v", err)
 	}
-	runGit(t, info.Path, "add", "README.md")
-	runGit(t, info.Path, "commit", "-m", "change readme")
+	gitfixture.Git(t, info.Path, "add", "README.md")
+	gitfixture.Git(t, info.Path, "commit", "-m", "change readme")
 
-	cleanStatus := runGit(t, info.Path, "status", "--short")
+	cleanStatus := gitfixture.Git(t, info.Path, "status", "--short")
 	if cleanStatus != "" {
 		t.Fatalf("git status = %q, want clean branch", cleanStatus)
 	}
 
-	withoutBase, err := provider.Diff(context.Background(), info, Issue{Identifier: "DD-PR-DIFF"}, 4096)
+	withoutBase, err := provider.Diff(context.Background(), info, workspace.Issue{Identifier: "DD-PR-DIFF"}, 4096)
 	if err != nil {
-		t.Fatalf("Diff() without base error = %v", err)
+		t.Fatalf("workspace.Diff() without base error = %v", err)
 	}
-	if withoutBase.Stat != (DiffStat{}) || withoutBase.Patch != "" {
-		t.Fatalf("Diff() without base = %+v, want clean HEAD diff", withoutBase)
+	if withoutBase.Stat != (workspace.DiffStat{}) || withoutBase.Patch != "" {
+		t.Fatalf("workspace.Diff() without base = %+v, want clean HEAD diff", withoutBase)
 	}
 
-	zero, err := provider.Diff(t.Context(), info, Issue{Identifier: "DD-PR-DIFF"}, 0)
+	zero, err := provider.Diff(t.Context(), info, workspace.Issue{Identifier: "DD-PR-DIFF"}, 0)
 	if err != nil || zero.Truncated || !zero.Stat.IsEmpty() {
 		t.Fatalf("zero-length clean diff = %+v, %v", zero, err)
 	}
-	withBase, err := provider.Diff(context.Background(), info, Issue{Identifier: "DD-PR-DIFF", BaseRef: baseRef}, 4096)
+	withBase, err := provider.Diff(context.Background(), info, workspace.Issue{Identifier: "DD-PR-DIFF", BaseRef: baseRef}, 4096)
 	if err != nil {
-		t.Fatalf("Diff() with base error = %v", err)
+		t.Fatalf("workspace.Diff() with base error = %v", err)
 	}
-	if withBase.Stat != (DiffStat{Files: 1, Added: 1}) {
-		t.Fatalf("Diff().Stat = %+v, want 1 file, 1 added", withBase.Stat)
+	if withBase.Stat != (workspace.DiffStat{Files: 1, Added: 1}) {
+		t.Fatalf("workspace.Diff().Stat = %+v, want 1 file, 1 added", withBase.Stat)
 	}
 	if withBase.Truncated {
-		t.Fatal("Diff().Truncated = true, want false")
+		t.Fatal("workspace.Diff().Truncated = true, want false")
 	}
 	if !strings.Contains(withBase.Patch, "+validator diff") {
-		t.Fatalf("Diff().Patch missing committed branch change:\n%s", withBase.Patch)
+		t.Fatalf("workspace.Diff().Patch missing committed branch change:\n%s", withBase.Patch)
 	}
 }
 
 func TestGitRecoveryBaseFingerprintUsesConfiguredBase(t *testing.T) {
 	t.Parallel()
 
-	if got := gitRecoveryBaseFingerprint(t.Context(), "", "base-sha"); got != "base-sha" {
-		t.Fatalf("gitRecoveryBaseFingerprint() = %q, want base-sha", got)
+	if got := gitdiff.RecoveryBaseFingerprint(t.Context(), "", "base-sha"); got != "base-sha" {
+		t.Fatalf("gitdiff.RecoveryBaseFingerprint() = %q, want base-sha", got)
 	}
 }
 
@@ -1284,23 +1207,20 @@ func TestGitDiffStatMissingWorkspaceIsClassified(t *testing.T) {
 				}
 			}
 			if name == "unborn" {
-				runGit(t, path, "init")
-				if _, err := gitIndexPath(t.Context(), path); err != nil {
-					t.Fatalf("path-only lookup in unborn repository: %v", err)
-				}
+				gitfixture.Git(t, path, "init")
 			}
 			if name == "nested missing git" {
-				path = filepath.Join(initSourceRepo(t), "child")
+				path = filepath.Join(gitfixture.SourceRepo(t), "child")
 				if err := os.Mkdir(path, 0700); err != nil {
 					t.Fatal(err)
 				}
-				runGit(t, path, "init")
+				gitfixture.Git(t, path, "init")
 				if err := os.RemoveAll(filepath.Join(path, ".git")); err != nil {
 					t.Fatal(err)
 				}
 			}
 			if name == "missing index" || name == "canceled" {
-				path = initSourceRepo(t)
+				path = gitfixture.SourceRepo(t)
 				if name == "missing index" {
 					if err := os.Remove(filepath.Join(path, ".git", "index")); err != nil {
 						t.Fatal(err)
@@ -1312,11 +1232,11 @@ func TestGitDiffStatMissingWorkspaceIsClassified(t *testing.T) {
 			if name == "canceled" {
 				cancel()
 			}
-			stat, err := GitDiffStat(ctx, path)
+			stat, err := workspace.GitDiffStat(ctx, path)
 			if err == nil || !stat.IsEmpty() || stat.HeadSHA != "" || !stat.HeadObservedAt.IsZero() {
-				t.Fatalf("unavailable DiffStat = %+v, %v", stat, err)
+				t.Fatalf("unavailable workspace.DiffStat = %+v, %v", stat, err)
 			}
-			if name == "missing" && (!IsMissingWorkspaceError(err) || !errors.Is(err, ErrMissingWorkspace)) {
+			if name == "missing" && (!workspace.IsMissingWorkspaceError(err) || !errors.Is(err, workspace.ErrMissingWorkspace)) {
 				t.Fatalf("missing workspace classification: %v", err)
 			}
 			if name == "canceled" && !errors.Is(err, context.Canceled) {
@@ -1330,8 +1250,8 @@ func TestIsMissingWorkspaceErrorIgnoresUnmarkedNotExist(t *testing.T) {
 	t.Parallel()
 
 	err := &os.PathError{Op: "read", Path: filepath.Join(t.TempDir(), "index"), Err: os.ErrNotExist}
-	if IsMissingWorkspaceError(err) {
-		t.Fatalf("IsMissingWorkspaceError(%v) = true, want false", err)
+	if workspace.IsMissingWorkspaceError(err) {
+		t.Fatalf("workspace.IsMissingWorkspaceError(%v) = true, want false", err)
 	}
 }
 
@@ -1340,28 +1260,28 @@ func TestLocalGitRecoveryStateExcludesBaseCommits(t *testing.T) {
 	for _, withWork := range []bool{false, true} {
 		t.Run(fmt.Sprintf("unpushed_work_%t", withWork), func(t *testing.T) {
 			t.Parallel()
-			source := initSourceRepo(t)
-			remote := initBareRemote(t)
-			runGit(t, source, "remote", "add", "origin", remote)
-			runGit(t, source, "push", "-u", "origin", "main")
-			oldHead := strings.TrimSpace(runGit(t, source, "rev-parse", "HEAD"))
-			runGit(t, source, "commit", "--allow-empty", "-m", "base advancement")
-			runGit(t, source, "push", "origin", "main")
-			backend, err := NewBackend(KindLocalGit, LocalGitOptions{
+			source := gitfixture.SourceRepo(t)
+			remote := gitfixture.BareRemote(t)
+			gitfixture.Git(t, source, "remote", "add", "origin", remote)
+			gitfixture.Git(t, source, "push", "-u", "origin", "main")
+			oldHead := strings.TrimSpace(gitfixture.Git(t, source, "rev-parse", "HEAD"))
+			gitfixture.Git(t, source, "commit", "--allow-empty", "-m", "base advancement")
+			gitfixture.Git(t, source, "push", "origin", "main")
+			backend, err := workspace.NewBackend(workspace.KindLocalGit, workspace.LocalGitOptions{
 				Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: source, AutoBranch: true,
 			})
 			if err != nil {
 				t.Fatal(err)
 			}
-			issue := Issue{Identifier: "base-comparison", BaseRef: oldHead, ProgressBaseRef: "main", PullRequestHeadSHA: oldHead}
+			issue := workspace.Issue{Identifier: "base-comparison", BaseRef: oldHead, ProgressBaseRef: "main", PullRequestHeadSHA: oldHead}
 			info, err := backend.Create(t.Context(), issue)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if withWork {
-				runGit(t, info.Path, "commit", "--allow-empty", "-m", "issue work")
+				gitfixture.Git(t, info.Path, "commit", "--allow-empty", "-m", "issue work")
 			}
-			got, err := backend.(RecoveryStateProvider).RecoveryState(t.Context(), info, issue)
+			got, err := backend.(workspace.RecoveryStateProvider).RecoveryState(t.Context(), info, issue)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1370,7 +1290,7 @@ func TestLocalGitRecoveryStateExcludesBaseCommits(t *testing.T) {
 				want = 1
 			}
 			if !got.PullRequestComparisonAvailable || len(got.CommitsNotInPullRequest) != want || got.UnpushedCommits != want {
-				t.Fatalf("RecoveryState = %+v, want %d work commits", got, want)
+				t.Fatalf("workspace.RecoveryState = %+v, want %d work commits", got, want)
 			}
 			if withWork && !strings.Contains(got.CommitsNotInPullRequest[0], "issue work") {
 				t.Fatal(got.CommitsNotInPullRequest)

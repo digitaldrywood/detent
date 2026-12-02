@@ -1,4 +1,4 @@
-package workspace
+package landing
 
 import (
 	"bytes"
@@ -15,6 +15,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	commandshell "github.com/digitaldrywood/detent/internal/shell"
 	"github.com/digitaldrywood/detent/internal/tracker"
+	"github.com/digitaldrywood/detent/internal/workspace/changesource"
 	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
 )
 
@@ -77,7 +78,7 @@ func VerifyLandingIncorporation(ctx context.Context, proof tracker.LandingIncorp
 	if !validLandingHead(proof.SourceBaseSHA) || !validLandingHead(proof.SourceHeadSHA) || !validLandingHead(proof.TargetHeadSHA) || len(pack) == 0 || len(pack) > tracker.MaxChangeSourceBytes {
 		return errors.New("incorporation requires immutable identities and bounded objects")
 	}
-	if err := changeSourcePackBudget(ctx, pack); err != nil {
+	if err := changesource.PackBudget(ctx, pack); err != nil {
 		return err
 	}
 	scratch, err := changeSourceScratch()

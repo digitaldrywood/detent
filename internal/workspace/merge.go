@@ -17,10 +17,11 @@ import (
 	"github.com/digitaldrywood/detent/internal/toolcache"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
+	"github.com/digitaldrywood/detent/internal/workspace/internal/model"
 	"github.com/digitaldrywood/detent/internal/workspace/validationcmd"
 )
 
-var ErrMergeResolutionInvalid = errors.New("merge resolution is invalid")
+var ErrMergeResolutionInvalid = model.ErrMergeResolutionInvalid
 
 func (l *LocalGit) PrepareMerge(
 	ctx context.Context,
@@ -223,18 +224,7 @@ func abortRebaseIfInProgress(ctx context.Context, workspacePath string) error {
 }
 
 func rebaseInProgress(ctx context.Context, workspacePath string) (bool, error) {
-	for _, gitPath := range []string{"rebase-merge", "rebase-apply"} {
-		path, err := gitPathFor(ctx, workspacePath, gitPath)
-		if err != nil {
-			return false, err
-		}
-		if _, err := os.Stat(path); err == nil {
-			return true, nil
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return false, err
-		}
-	}
-	return false, nil
+	return gitexec.RebaseInProgress(ctx, workspacePath)
 }
 
 func (l *LocalGit) prepareResolvedMerge(ctx context.Context, info Info, issue Issue, opts MergePrepareOptions) (MergePrepareResult, error) {

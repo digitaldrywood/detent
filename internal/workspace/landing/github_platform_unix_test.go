@@ -1,6 +1,6 @@
 //go:build !windows
 
-package workspace
+package landing_test
 
 import (
 	"context"
@@ -24,6 +24,8 @@ import (
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
+	"github.com/digitaldrywood/detent/internal/workspace"
+	"github.com/digitaldrywood/detent/internal/workspace/internal/gitfixture"
 )
 
 func TestLocalGitLandChangeViaGitHub(t *testing.T) {
@@ -106,17 +108,17 @@ func TestLocalGitLandChangeViaGitHub(t *testing.T) {
 		checkpointState      string
 		review               string
 	}{
-		{name: "pinned release refuses multiple source commits", method: "squash", external: true, pinnedBase: true, releaseMultiple: true, wantRefusal: LandRefusalHeadMoved},
-		{name: "pinned release refuses a base race before push", method: "squash", external: true, pinnedBase: true, releaseRace: "before", wantRefusal: LandRefusalBaseMoved},
-		{name: "pinned release refuses a base race during push", method: "squash", external: true, pinnedBase: true, releaseRace: "during", wantRefusal: LandRefusalBaseMoved},
-		{name: "pinned release preserves repository push protections", method: "squash", external: true, pinnedBase: true, releasePushRefused: true, wantRefusal: LandRefusalProtected},
+		{name: "pinned release refuses multiple source commits", method: "squash", external: true, pinnedBase: true, releaseMultiple: true, wantRefusal: workspace.LandRefusalHeadMoved},
+		{name: "pinned release refuses a base race before push", method: "squash", external: true, pinnedBase: true, releaseRace: "before", wantRefusal: workspace.LandRefusalBaseMoved},
+		{name: "pinned release refuses a base race during push", method: "squash", external: true, pinnedBase: true, releaseRace: "during", wantRefusal: workspace.LandRefusalBaseMoved},
+		{name: "pinned release preserves repository push protections", method: "squash", external: true, pinnedBase: true, releasePushRefused: true, wantRefusal: workspace.LandRefusalProtected},
 		{name: "pinned release refuses lost authority", method: "squash", external: true, pinnedBase: true, releaseAuthorityLost: true},
 		{name: "pinned release preserves a successful push when verification fails", method: "squash", external: true, pinnedBase: true, releaseVerifyFailure: true},
 		{name: "pinned release refuses unresolved reviews", method: "squash", external: true, pinnedBase: true, review: "known"},
 		{name: "pinned release lands the reviewed tree", method: "squash", external: true, pinnedBase: true},
 		{name: "pinned release merges the reviewed tree", method: "merge", external: true, pinnedBase: true},
 		{name: "pinned release rebases the reviewed tree", method: "rebase", external: true, pinnedBase: true},
-		{name: "pinned release refuses an advanced base", method: "squash", external: true, pinnedBase: true, projection: "base", wantRefusal: LandRefusalBaseMoved},
+		{name: "pinned release refuses an advanced base", method: "squash", external: true, pinnedBase: true, projection: "base", wantRefusal: workspace.LandRefusalBaseMoved},
 		{name: "paused validation permits source import", method: "squash", pausedValidation: "success"},
 		{name: "paused validation bootstrap permits source import", method: "squash", pausedValidation: "bootstrap"},
 		{name: "paused validation refresh permits source import", method: "squash", pausedValidation: "refresh", failureMethod: "PUT", status: 405, message: "Pull Request has merge conflicts", advanceParallel: true, retrySuccess: true, wantRetry: true},
@@ -140,53 +142,53 @@ func TestLocalGitLandChangeViaGitHub(t *testing.T) {
 		{name: "external review during refresh refuses the merge retry", method: "squash", external: true, review: "retry", failureMethod: "PUT", status: 405, message: "Pull Request has merge conflicts", advanceParallel: true, retrySuccess: true},
 		{name: "external final review read failure refuses merge", method: "squash", external: true, review: "final-failure"},
 		{name: "external base advance after preflight refuses merge", method: "squash", external: true, baseMovesDuringGate: true},
-		{name: "external head advance after preflight refuses merge", method: "squash", external: true, moved: true, wantRefusal: LandRefusalHeadMoved},
+		{name: "external head advance after preflight refuses merge", method: "squash", external: true, moved: true, wantRefusal: workspace.LandRefusalHeadMoved},
 		{name: "prepare resumes a retained PR after a lost push receipt", prepareOnly: true, external: true, publicationBranch: "manual/recovery", publicationPrior: true, lostPushReceipt: true, method: "squash"},
-		{name: "prepare preserves the retained PR after a push refusal", prepareOnly: true, external: true, publicationBranch: "manual/recovery", publicationPrior: true, pushRefused: true, method: "squash", wantRefusal: LandRefusalProtected},
+		{name: "prepare preserves the retained PR after a push refusal", prepareOnly: true, external: true, publicationBranch: "manual/recovery", publicationPrior: true, pushRefused: true, method: "squash", wantRefusal: workspace.LandRefusalProtected},
 		{name: "prepare reuses the external PR on a retained branch", prepareOnly: true, external: true, publicationBranch: "manual/recovery", method: "squash"},
 		{name: "prepare updates the retained PR with the same tree and base", prepareOnly: true, external: true, publicationBranch: "manual/recovery", publicationPrior: true, method: "squash"},
-		{name: "prepare refuses an unrecorded retained PR head", prepareOnly: true, external: true, publicationBranch: "manual/recovery", publicationPrior: true, unknownPrior: true, method: "squash", wantRefusal: LandRefusalHeadMoved},
-		{name: "prepare refuses a different selected remote", prepareOnly: true, wrongRemote: "selected", method: "squash", wantRefusal: LandRefusalProtected},
-		{name: "prepare refuses a different push repository", prepareOnly: true, wrongRemote: "pushurl", method: "squash", wantRefusal: LandRefusalProtected},
+		{name: "prepare refuses an unrecorded retained PR head", prepareOnly: true, external: true, publicationBranch: "manual/recovery", publicationPrior: true, unknownPrior: true, method: "squash", wantRefusal: workspace.LandRefusalHeadMoved},
+		{name: "prepare refuses a different selected remote", prepareOnly: true, wrongRemote: "selected", method: "squash", wantRefusal: workspace.LandRefusalProtected},
+		{name: "prepare refuses a different push repository", prepareOnly: true, wrongRemote: "pushurl", method: "squash", wantRefusal: workspace.LandRefusalProtected},
 		{name: "prepare repeats an unresolved write over the recorded PR head", prepareOnly: true, external: true, publicationBranch: "manual/recovery", publicationPrior: true, unresolvedEffect: true, method: "squash"},
-		{name: "prepare refuses an unresolved write over a different branch head", prepareOnly: true, reworked: true, unresolvedEffect: true, preservePublication: true, method: "squash", wantRefusal: LandRefusalHeadMoved},
+		{name: "prepare refuses an unresolved write over a different branch head", prepareOnly: true, reworked: true, unresolvedEffect: true, preservePublication: true, method: "squash", wantRefusal: workspace.LandRefusalHeadMoved},
 		{name: "first publication HEAD discovery failure retries infrastructure", prepareOnly: true, publicationReadFault: "head", method: "squash"},
 		{name: "prepare retains uncertainty on initial ref read failure", prepareOnly: true, unresolvedEffect: true, publicationReadFault: "initial", method: "squash"},
 		{name: "prepare retains uncertainty on post push ref read failure", prepareOnly: true, unresolvedEffect: true, publicationReadFault: "post-push", publicationLostReply: true, method: "squash"},
-		{name: "prepare settles ambiguous effect before duplicate PR refusal", prepareOnly: true, unresolvedEffect: true, checkpointState: "ambiguous", duplicatePull: true, preservePublication: true, method: "squash", wantRefusal: LandRefusalHeadMoved},
+		{name: "prepare settles ambiguous effect before duplicate PR refusal", prepareOnly: true, unresolvedEffect: true, checkpointState: "ambiguous", duplicatePull: true, preservePublication: true, method: "squash", wantRefusal: workspace.LandRefusalHeadMoved},
 		{name: "prepare reconciles a successful push with a lost reply", prepareOnly: true, publicationLostReply: true, method: "squash"},
 		{name: "prepare retries an unchanged recorded branch", prepareOnly: true, reworked: true, unresolvedEffect: true, publicationExpected: true, method: "squash"},
-		{name: "prepare fences concurrent creation of an absent branch", prepareOnly: true, unresolvedEffect: true, publicationRace: true, method: "squash", wantRefusal: LandRefusalHeadMoved},
+		{name: "prepare fences concurrent creation of an absent branch", prepareOnly: true, unresolvedEffect: true, publicationRace: true, method: "squash", wantRefusal: workspace.LandRefusalHeadMoved},
 		{name: "prepare clears pending publication when branch and PR are absent", prepareOnly: true, unresolvedEffect: true, checkpointState: "pending", method: "squash"},
 		{name: "prepare clears ambiguous publication when branch and PR are absent", prepareOnly: true, unresolvedEffect: true, checkpointState: "ambiguous", method: "squash"},
-		{name: "prepare resolves pending publication when a different branch head exists", prepareOnly: true, reworked: true, unresolvedEffect: true, checkpointState: "pending", preservePublication: true, method: "squash", wantRefusal: LandRefusalHeadMoved},
-		{name: "prepare resolves ambiguous publication when a different branch head exists", prepareOnly: true, reworked: true, unresolvedEffect: true, checkpointState: "ambiguous", preservePublication: true, method: "squash", wantRefusal: LandRefusalHeadMoved},
-		{name: "prepare refuses duplicate matching PRs", prepareOnly: true, duplicatePull: true, preservePublication: true, method: "squash", wantRefusal: LandRefusalHeadMoved},
-		{name: "landing refuses newer published head", remoteNewer: true, preservePublication: true, pullState: "open", method: "squash", wantRefusal: LandRefusalHeadMoved},
-		{name: "prepare refuses newer remote-only published head", prepareOnly: true, remoteNewer: true, remoteOnlyHead: true, preservePublication: true, pullState: "open", method: "squash", wantRefusal: LandRefusalHeadMoved},
-		{name: "prepare refuses newer published head", prepareOnly: true, remoteNewer: true, preservePublication: true, pullState: "open", method: "squash", wantRefusal: LandRefusalHeadMoved},
+		{name: "prepare resolves pending publication when a different branch head exists", prepareOnly: true, reworked: true, unresolvedEffect: true, checkpointState: "pending", preservePublication: true, method: "squash", wantRefusal: workspace.LandRefusalHeadMoved},
+		{name: "prepare resolves ambiguous publication when a different branch head exists", prepareOnly: true, reworked: true, unresolvedEffect: true, checkpointState: "ambiguous", preservePublication: true, method: "squash", wantRefusal: workspace.LandRefusalHeadMoved},
+		{name: "prepare refuses duplicate matching PRs", prepareOnly: true, duplicatePull: true, preservePublication: true, method: "squash", wantRefusal: workspace.LandRefusalHeadMoved},
+		{name: "landing refuses newer published head", remoteNewer: true, preservePublication: true, pullState: "open", method: "squash", wantRefusal: workspace.LandRefusalHeadMoved},
+		{name: "prepare refuses newer remote-only published head", prepareOnly: true, remoteNewer: true, remoteOnlyHead: true, preservePublication: true, pullState: "open", method: "squash", wantRefusal: workspace.LandRefusalHeadMoved},
+		{name: "prepare refuses newer published head", prepareOnly: true, remoteNewer: true, preservePublication: true, pullState: "open", method: "squash", wantRefusal: workspace.LandRefusalHeadMoved},
 		{name: "prepare legitimate forward Rework", prepareOnly: true, reworked: true, pullState: "stale", method: "squash"},
 		{name: "prepare existing committed work under human hold", prepareOnly: true, method: "squash"},
 		{name: "prepare existing staged work under human hold", prepareOnly: true, stagedWork: true, method: "squash"},
 		{name: "prepare uses the configured target branch", prepareOnly: true, targetBranch: "develop", method: "squash"},
 		{name: "prepare adopts PR after lost create response", prepareOnly: true, lostCreate: true, method: "squash"},
-		{name: "prepare refuses wrong PR head", prepareOnly: true, pullState: "open", wrongPull: "head", method: "squash", wantRefusal: LandRefusalHeadMoved},
-		{name: "prepare refuses wrong PR repository", prepareOnly: true, pullState: "open", wrongPull: "repository", method: "squash", wantRefusal: LandRefusalHeadMoved},
-		{name: "prepare refuses wrong PR target", prepareOnly: true, pullState: "open", wrongPull: "target", preservePublication: true, method: "squash", wantRefusal: LandRefusalHeadMoved},
-		{name: "prepare preserves source on push refusal", prepareOnly: true, pushRefused: true, method: "squash", wantRefusal: LandRefusalProtected},
+		{name: "prepare refuses wrong PR head", prepareOnly: true, pullState: "open", wrongPull: "head", method: "squash", wantRefusal: workspace.LandRefusalHeadMoved},
+		{name: "prepare refuses wrong PR repository", prepareOnly: true, pullState: "open", wrongPull: "repository", method: "squash", wantRefusal: workspace.LandRefusalHeadMoved},
+		{name: "prepare refuses wrong PR target", prepareOnly: true, pullState: "open", wrongPull: "target", preservePublication: true, method: "squash", wantRefusal: workspace.LandRefusalHeadMoved},
+		{name: "prepare preserves source on push refusal", prepareOnly: true, pushRefused: true, method: "squash", wantRefusal: workspace.LandRefusalProtected},
 		{name: "prepare refuses lost authority before preparation", prepareOnly: true, authorityFail: 1, method: "squash"},
 		{name: "prepare refuses lost authority before push", prepareOnly: true, authorityFail: 2, method: "squash"},
 		{name: "prepare refuses lost authority before create", prepareOnly: true, authorityFail: 3, method: "squash"},
 		{name: "prepare refuses lost authority before recording", prepareOnly: true, authorityFail: 4, method: "squash"},
 		{name: "prepare refuses ambiguous external effect before push", prepareOnly: true, ambiguousEffect: true, authorityFail: 2, method: "squash"},
-		{name: "prepare preserves source on authentication refusal", prepareOnly: true, method: "squash", failureMethod: "POST", status: 403, message: "Resource not accessible by integration", wantRefusal: LandRefusalProtected},
+		{name: "prepare preserves source on authentication refusal", prepareOnly: true, method: "squash", failureMethod: "POST", status: 403, message: "Resource not accessible by integration", wantRefusal: workspace.LandRefusalProtected},
 		{name: "legacy rolling mode rejects a failing gate", method: "squash", rolling: true, gateFailure: true},
 		{name: "creates the exact source closing payload", method: "squash", sourceIssues: true},
 		{name: "reuse preserves human delivery attribution", method: "squash", pullState: "open", sourceIssues: true, existingBody: "Human attribution\n\nCloses example/repo#44", wantPatch: true},
 		{name: "reuse retains source lines without duplication", method: "squash", pullState: "open", sourceIssues: true, existingBody: "Human attribution\n\nCloses digitaldrywood/detent#3410"},
 		{name: "external PR retains human attribution", method: "squash", external: true, sourceIssues: true, existingBody: "Human attribution", wantPatch: true},
 		{name: "merged PR attribution is historical", method: "squash", pullState: "merged", sourceIssues: true, existingBody: "Historical attribution"},
-		{name: "source attribution refuses a stale PR head", method: "squash", pullState: "stale", sourceIssues: true, existingBody: "Human attribution", wantRefusal: LandRefusalHeadMoved},
+		{name: "source attribution refuses a stale PR head", method: "squash", pullState: "stale", sourceIssues: true, existingBody: "Human attribution", wantRefusal: workspace.LandRefusalHeadMoved},
 		{name: "merges the reviewed head", method: "merge"},
 		{name: "red gate never publishes the source or calls the forge", method: "squash", gateFailure: true, preparation: true},
 		{name: "gate rejects only the combined tree before delivery", method: "squash", projection: "base", combinedGateFailure: true},
@@ -197,22 +199,22 @@ func TestLocalGitLandChangeViaGitHub(t *testing.T) {
 		{name: "records an already merged reviewed head", method: "merge", pullState: "merged"},
 		{name: "ignores an older merged PR", method: "merge", pullState: "older"},
 		{name: "publishes a reworked branch despite a stale list head", method: "squash", reworked: true, pullState: "stale"},
-		{name: "atomic merge rejects a genuinely moved head", method: "squash", reworked: true, pullState: "stale", moved: true, wantRefusal: LandRefusalHeadMoved},
-		{name: "atomic 409 rejects the head without English text", method: "squash", pullState: "open", failureMethod: "PUT", status: 409, message: "La branche a été modifiée", projection: "head", moved: true, wantRefusal: LandRefusalHeadMoved},
-		{name: "atomic 409 rejects the head without a body", method: "squash", pullState: "open", failureMethod: "PUT", status: 409, emptyBody: true, projection: "head", moved: true, wantRefusal: LandRefusalHeadMoved},
-		{name: "atomic 409 rejects the head without JSON", method: "squash", pullState: "open", failureMethod: "PUT", status: 409, failureBody: "upstream refused the merge", projection: "head", moved: true, wantRefusal: LandRefusalHeadMoved},
-		{name: "base race retains item continuation", method: "squash", pullState: "open", failureMethod: "PUT", status: 405, message: "Base branch was modified. Review and try the merge again.", wantRefusal: LandRefusalBaseMoved},
-		{name: "atomic merge rejects a closed PR", method: "squash", pullState: "open", failureMethod: "PUT", status: 405, message: "Pull Request is closed", wantRefusal: LandRefusalHeadMoved},
-		{name: "atomic merge rejects a PR that is not open", method: "squash", pullState: "open", failureMethod: "PUT", status: 405, message: "Pull Request is not open", wantRefusal: LandRefusalHeadMoved},
+		{name: "atomic merge rejects a genuinely moved head", method: "squash", reworked: true, pullState: "stale", moved: true, wantRefusal: workspace.LandRefusalHeadMoved},
+		{name: "atomic 409 rejects the head without English text", method: "squash", pullState: "open", failureMethod: "PUT", status: 409, message: "La branche a été modifiée", projection: "head", moved: true, wantRefusal: workspace.LandRefusalHeadMoved},
+		{name: "atomic 409 rejects the head without a body", method: "squash", pullState: "open", failureMethod: "PUT", status: 409, emptyBody: true, projection: "head", moved: true, wantRefusal: workspace.LandRefusalHeadMoved},
+		{name: "atomic 409 rejects the head without JSON", method: "squash", pullState: "open", failureMethod: "PUT", status: 409, failureBody: "upstream refused the merge", projection: "head", moved: true, wantRefusal: workspace.LandRefusalHeadMoved},
+		{name: "base race retains item continuation", method: "squash", pullState: "open", failureMethod: "PUT", status: 405, message: "Base branch was modified. Review and try the merge again.", wantRefusal: workspace.LandRefusalBaseMoved},
+		{name: "atomic merge rejects a closed PR", method: "squash", pullState: "open", failureMethod: "PUT", status: 405, message: "Pull Request is closed", wantRefusal: workspace.LandRefusalHeadMoved},
+		{name: "atomic merge rejects a PR that is not open", method: "squash", pullState: "open", failureMethod: "PUT", status: 405, message: "Pull Request is not open", wantRefusal: workspace.LandRefusalHeadMoved},
 		{name: "authentication 403", method: "merge", failureMethod: "GET", status: 403, message: "Resource not accessible by integration"},
 		{name: "authentication 401", method: "merge", failureMethod: "GET", status: 401, message: "Bad credentials"},
 		{name: "protected merge 403", method: "merge", failureMethod: "PUT", status: 403, message: "Protected branch update failed"},
 		{name: "required reviews", method: "merge", failureMethod: "PUT", status: 405, message: "Branch protection requires reviews"},
 		{name: "required checks", method: "merge", failureMethod: "PUT", status: 405, message: "Required status checks have not passed"},
-		{name: "strict head protection", method: "squash", pullState: "open", failureMethod: "PUT", status: 405, message: "Head branch is out of date. Review and try the merge again.", wantRefusal: LandRefusalProtected},
-		{name: "merge queue protection", method: "squash", pullState: "open", failureMethod: "PUT", status: 405, message: "Pull request must be merged using the merge queue.", wantRefusal: LandRefusalProtected},
-		{name: "base race wording in metadata retains protection", method: "squash", pullState: "open", failureMethod: "PUT", status: 405, failureBody: `{"message":"Head branch is out of date.","documentation_url":"Base branch was modified"}`, wantRefusal: LandRefusalProtected},
-		{name: "malformed base race retains protection", method: "squash", pullState: "open", failureMethod: "PUT", status: 405, failureBody: `{"message":"Base branch was modified"`, wantRefusal: LandRefusalProtected},
+		{name: "strict head protection", method: "squash", pullState: "open", failureMethod: "PUT", status: 405, message: "Head branch is out of date. Review and try the merge again.", wantRefusal: workspace.LandRefusalProtected},
+		{name: "merge queue protection", method: "squash", pullState: "open", failureMethod: "PUT", status: 405, message: "Pull request must be merged using the merge queue.", wantRefusal: workspace.LandRefusalProtected},
+		{name: "base race wording in metadata retains protection", method: "squash", pullState: "open", failureMethod: "PUT", status: 405, failureBody: `{"message":"Head branch is out of date.","documentation_url":"Base branch was modified"}`, wantRefusal: workspace.LandRefusalProtected},
+		{name: "malformed base race retains protection", method: "squash", pullState: "open", failureMethod: "PUT", status: 405, failureBody: `{"message":"Base branch was modified"`, wantRefusal: workspace.LandRefusalProtected},
 		{name: "protected base 405", method: "merge", failureMethod: "PUT", status: 405, message: "Protected branch update failed"},
 		{name: "unspecified merge refusal", method: "merge", failureMethod: "PUT", status: 405, message: "Method Not Allowed"},
 		{name: "closed wording in metadata is not a head refusal", method: "merge", failureMethod: "PUT", status: 405, failureBody: `{"message":"Method Not Allowed","documentation_url":"Pull Request is closed"}`},
@@ -223,15 +225,15 @@ func TestLocalGitLandChangeViaGitHub(t *testing.T) {
 		{name: "conflict refresh quota retains capacity ownership", method: "merge", pullState: "open", failureMethod: "PUT", status: 405, message: "Pull Request has merge conflicts", refreshQuota: true, rate: true, retryAfter: "120"},
 		{name: "real merge server failure retains outage ownership", method: "merge", failureMethod: "PUT", status: 503, message: "Service Unavailable", wantOutage: true},
 		{name: "conflict refresh server failure retains outage ownership", method: "merge", failureMethod: "PUT", status: 405, message: "Pull Request has merge conflicts", refreshStatus: 503, wantOutage: true},
-		{name: "conflict refresh protection retains refusal ownership", method: "merge", failureMethod: "PUT", status: 405, message: "Pull Request has merge conflicts", refreshStatus: 403, wantRefusal: LandRefusalProtected},
+		{name: "conflict refresh protection retains refusal ownership", method: "merge", failureMethod: "PUT", status: 405, message: "Pull Request has merge conflicts", refreshStatus: 403, wantRefusal: workspace.LandRefusalProtected},
 		{name: "missing conflict projection retains verification failure", method: "merge", failureMethod: "PUT", status: 405, message: "Pull Request has merge conflicts", refreshStatus: 404},
 		{name: "Git refresh transport failure retains outage ownership", method: "merge", failureMethod: "PUT", status: 405, message: "Pull Request has merge conflicts", gitReadFailure: "Connection reset by peer", gitReadClass: forgeavailability.ClassTransport},
 		{name: "Git refresh timeout retains outage ownership", method: "merge", failureMethod: "PUT", status: 405, message: "Pull Request has merge conflicts", gitReadFailure: "operation timed out", gitReadClass: forgeavailability.ClassTimeout},
 		{name: "Git refresh authentication remains instance owned", method: "merge", failureMethod: "PUT", status: 405, message: "Pull Request has merge conflicts", gitReadFailure: "Authentication failed", gitReadClass: forgeavailability.ClassTransport},
-		{name: "real source conflict reaches rework", method: "merge", failureMethod: "PUT", status: 405, message: "Pull Request has merge conflicts", sourceConflict: true, wantRefusal: LandRefusalConflict},
-		{name: "base advancing at refusal is inspected afresh", method: "squash", failureMethod: "PUT", status: 405, message: "Pull Request has merge conflicts", sourceConflict: true, advanceOnMerge: true, wantRefusal: LandRefusalConflict},
+		{name: "real source conflict reaches rework", method: "merge", failureMethod: "PUT", status: 405, message: "Pull Request has merge conflicts", sourceConflict: true, wantRefusal: workspace.LandRefusalConflict},
+		{name: "base advancing at refusal is inspected afresh", method: "squash", failureMethod: "PUT", status: 405, message: "Pull Request has merge conflicts", sourceConflict: true, advanceOnMerge: true, wantRefusal: workspace.LandRefusalConflict},
 		{name: "earlier head projection cannot prove a conflict", method: "squash", reworked: true, pullState: "stale", failureMethod: "PUT", status: 405, message: "Pull Request has merge conflicts", sourceConflict: true, projection: "head", wantDeferred: true},
-		{name: "stale base projection uses current conflicting base", method: "squash", failureMethod: "PUT", status: 405, message: "Pull Request has merge conflicts", sourceConflict: true, projection: "base", wantRefusal: LandRefusalConflict},
+		{name: "stale base projection uses current conflicting base", method: "squash", failureMethod: "PUT", status: 405, message: "Pull Request has merge conflicts", sourceConflict: true, projection: "base", wantRefusal: workspace.LandRefusalConflict},
 		{name: "staging preparation supplies ignored gate prerequisites", method: "squash", external: true, preparation: true},
 		{name: "after_create failure cleans staging before publication", method: "squash", preparation: true, preparationFailure: "after_create"},
 		{name: "before_run failure cleans staging before publication", method: "squash", preparation: true, preparationFailure: "before_run"},
@@ -251,10 +253,10 @@ func TestLocalGitLandChangeViaGitHub(t *testing.T) {
 		{name: "409 retries the head published by an earlier landing run", method: "squash", pullState: "open", failureMethod: "PUT", status: 409, message: "Head branch was modified. Review and try the merge again.", repeatRun: true, ownedHeadRetry: true, retrySuccess: true},
 		{name: "409 retries the head restored over a prior landing rewrite", method: "squash", reworked: true, pullState: "stale", failureMethod: "PUT", status: 409, message: "Head branch was modified. Review and try the merge again.", ownedHeadRetry: true, retrySuccess: true},
 		{name: "repeated owned head 409 waits after one retry", method: "squash", pullState: "open", failureMethod: "PUT", status: 409, message: "Head branch was modified", ownedHeadRetry: true, wantDeferred: true},
-		{name: "409 rejects a moved remote despite matching PR projection", method: "squash", reworked: true, pullState: "stale", moved: true, failureMethod: "PUT", status: 409, message: "Head branch was modified", wantRefusal: LandRefusalHeadMoved},
+		{name: "409 rejects a moved remote despite matching PR projection", method: "squash", reworked: true, pullState: "stale", moved: true, failureMethod: "PUT", status: 409, message: "Head branch was modified", wantRefusal: workspace.LandRefusalHeadMoved},
 		{name: "stale 409 projection waits while the published head is unchanged", method: "squash", pullState: "open", failureMethod: "PUT", status: 409, message: "Head branch was modified", projection: "head", wantDeferred: true},
 		{name: "409 after Detents refresh waits against its pushed head", method: "squash", failureMethod: "PUT", status: 405, message: "Pull Request is not mergeable", advanceParallel: true, wantRetry: true, retryStatus: 409, wantDeferred: true},
-		{name: "409 after refresh refuses another actors head", method: "squash", failureMethod: "PUT", status: 405, message: "Pull Request is not mergeable", advanceParallel: true, wantRetry: true, retryStatus: 409, retryMoved: true, wantRefusal: LandRefusalHeadMoved},
+		{name: "409 after refresh refuses another actors head", method: "squash", failureMethod: "PUT", status: 405, message: "Pull Request is not mergeable", advanceParallel: true, wantRetry: true, retryStatus: 409, retryMoved: true, wantRefusal: workspace.LandRefusalHeadMoved},
 		{name: "405 after owned head retry waits without rewriting", method: "squash", pullState: "open", failureMethod: "PUT", status: 409, message: "Pull Request is not mergeable", ownedHeadRetry: true, retryStatus: 405, wantDeferred: true},
 		{name: "base race during 409 verification retains landing wait", method: "squash", pullState: "open", failureMethod: "PUT", status: 409, message: "Head branch was modified", baseMovesDuringRead: true},
 		{name: "read refusal is not a merge conflict", method: "merge", failureMethod: "GET", status: 405, message: "Pull Request is not mergeable"},
@@ -271,12 +273,12 @@ func TestLocalGitLandChangeViaGitHub(t *testing.T) {
 		{name: "secondary quota wins over conflict refusal text", method: "merge", failureMethod: "PUT", status: 429, message: "Pull Request has merge conflicts", rate: true, retryAfter: "120"},
 		{name: "reuses the explicit external PR", method: "merge", external: true},
 		{name: "isolated checkout reuses the external source PR", method: "merge", external: true, isolated: true},
-		{name: "isolated external source conflict", method: "squash", external: true, isolated: true, failureMethod: "PUT", status: 405, message: "Pull Request has merge conflicts", sourceConflict: true, wantRefusal: LandRefusalConflict},
-		{name: "external moved head is never overwritten", method: "merge", external: true, pullError: "head", wantRefusal: LandRefusalHeadMoved},
-		{name: "external branch must match", method: "merge", external: true, pullError: "branch", wantRefusal: LandRefusalHeadMoved},
-		{name: "external repository must match", method: "merge", external: true, pullError: "repository", wantRefusal: LandRefusalProtected},
-		{name: "external fork must match", method: "merge", external: true, pullError: "fork", wantRefusal: LandRefusalProtected},
-		{name: "external base must match", method: "merge", external: true, pullError: "base", wantRefusal: LandRefusalProtected},
+		{name: "isolated external source conflict", method: "squash", external: true, isolated: true, failureMethod: "PUT", status: 405, message: "Pull Request has merge conflicts", sourceConflict: true, wantRefusal: workspace.LandRefusalConflict},
+		{name: "external moved head is never overwritten", method: "merge", external: true, pullError: "head", wantRefusal: workspace.LandRefusalHeadMoved},
+		{name: "external branch must match", method: "merge", external: true, pullError: "branch", wantRefusal: workspace.LandRefusalHeadMoved},
+		{name: "external repository must match", method: "merge", external: true, pullError: "repository", wantRefusal: workspace.LandRefusalProtected},
+		{name: "external fork must match", method: "merge", external: true, pullError: "fork", wantRefusal: workspace.LandRefusalProtected},
+		{name: "external base must match", method: "merge", external: true, pullError: "base", wantRefusal: workspace.LandRefusalProtected},
 		{name: "external authentication denied", method: "merge", external: true, failureMethod: "GET", status: 401, message: "Bad credentials"},
 		{name: "external primary quota 403", method: "merge", external: true, failureMethod: "GET", status: 403, message: "API rate limit exceeded", rate: true},
 		{name: "external secondary quota 429", method: "merge", external: true, failureMethod: "GET", status: 429, message: "secondary rate limit", rate: true, retryAfter: "120"},
@@ -288,9 +290,9 @@ func TestLocalGitLandChangeViaGitHub(t *testing.T) {
 			fixture := newLandingFixture(t)
 			originalBase := fixture.remoteMain(t)
 			if test.pinnedBase && !test.releaseMultiple {
-				runGit(t, fixture.info.Path, "reset", "--soft", originalBase)
-				runGit(t, fixture.info.Path, "commit", "-m", "release pick")
-				fixture.head = strings.TrimSpace(runGit(t, fixture.info.Path, "rev-parse", "HEAD"))
+				gitfixture.Git(t, fixture.info.Path, "reset", "--soft", originalBase)
+				gitfixture.Git(t, fixture.info.Path, "commit", "-m", "release pick")
+				fixture.head = strings.TrimSpace(gitfixture.Git(t, fixture.info.Path, "rev-parse", "HEAD"))
 			}
 			if test.sourceConflict && !test.advanceOnMerge {
 				fixture.advanceMain(t, "feature.txt", "base conflict\n")
@@ -301,7 +303,7 @@ func TestLocalGitLandChangeViaGitHub(t *testing.T) {
 			target := "main"
 			if test.targetBranch != "" {
 				target = test.targetBranch
-				runGit(t, fixture.remote, "update-ref", "refs/heads/"+target, base)
+				gitfixture.Git(t, fixture.remote, "update-ref", "refs/heads/"+target, base)
 			}
 			repository := "https://github.com/example/repo"
 			testenv.UseGitHubFixtureRemote(t, fixture.source, fixture.remote, repository)
@@ -312,44 +314,44 @@ func TestLocalGitLandChangeViaGitHub(t *testing.T) {
 				publicationBranch = test.publicationBranch
 			}
 			if test.publicationPrior {
-				tree := strings.TrimSpace(runGit(t, fixture.source, "rev-parse", fixture.head+"^{tree}"))
-				externalHead = strings.TrimSpace(runGit(t, fixture.source, "commit-tree", tree, "-p", base, "-m", "Retained recovery"))
+				tree := strings.TrimSpace(gitfixture.Git(t, fixture.source, "rev-parse", fixture.head+"^{tree}"))
+				externalHead = strings.TrimSpace(gitfixture.Git(t, fixture.source, "commit-tree", tree, "-p", base, "-m", "Retained recovery"))
 			}
 			if test.pullState == "merged" {
-				runGit(t, fixture.source, "push", "origin", fixture.head+":refs/heads/"+fixture.info.Branch)
+				gitfixture.Git(t, fixture.source, "push", "origin", fixture.head+":refs/heads/"+fixture.info.Branch)
 			}
 			if test.external {
 				if test.pullError == "head" {
 					externalHead = base
 				}
-				runGit(t, fixture.source, "push", "origin", externalHead+":refs/heads/"+publicationBranch)
+				gitfixture.Git(t, fixture.source, "push", "origin", externalHead+":refs/heads/"+publicationBranch)
 			}
 			if test.reworked {
-				tree := strings.TrimSpace(runGit(t, fixture.source, "rev-parse", fixture.head+"^{tree}"))
-				previous = strings.TrimSpace(runGit(t, fixture.source, "commit-tree", tree, "-p", base, "-m", "Previous attempt"))
-				runGit(t, fixture.source, "push", "origin", previous+":refs/heads/"+fixture.info.Branch)
+				tree := strings.TrimSpace(gitfixture.Git(t, fixture.source, "rev-parse", fixture.head+"^{tree}"))
+				previous = strings.TrimSpace(gitfixture.Git(t, fixture.source, "commit-tree", tree, "-p", base, "-m", "Previous attempt"))
+				gitfixture.Git(t, fixture.source, "push", "origin", previous+":refs/heads/"+fixture.info.Branch)
 			}
 			if test.preservePublication {
 				if test.remoteNewer {
-					tree := strings.TrimSpace(runGit(t, fixture.source, "rev-parse", fixture.head+"^{tree}"))
+					tree := strings.TrimSpace(gitfixture.Git(t, fixture.source, "rev-parse", fixture.head+"^{tree}"))
 					if test.remoteOnlyHead {
-						runGit(t, fixture.source, "push", "origin", fixture.head+":refs/heads/"+fixture.info.Branch)
-						previous = strings.TrimSpace(runGit(t, fixture.remote, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit-tree", tree, "-p", fixture.head, "-m", "Newer remote work"))
+						gitfixture.Git(t, fixture.source, "push", "origin", fixture.head+":refs/heads/"+fixture.info.Branch)
+						previous = strings.TrimSpace(gitfixture.Git(t, fixture.remote, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit-tree", tree, "-p", fixture.head, "-m", "Newer remote work"))
 					} else {
-						previous = strings.TrimSpace(runGit(t, fixture.source, "commit-tree", tree, "-p", fixture.head, "-m", "Newer published work"))
+						previous = strings.TrimSpace(gitfixture.Git(t, fixture.source, "commit-tree", tree, "-p", fixture.head, "-m", "Newer published work"))
 					}
 				}
 				if test.remoteOnlyHead {
-					runGit(t, fixture.remote, "update-ref", "refs/heads/"+fixture.info.Branch, previous)
+					gitfixture.Git(t, fixture.remote, "update-ref", "refs/heads/"+fixture.info.Branch, previous)
 				} else {
-					runGit(t, fixture.source, "push", "origin", previous+":refs/heads/"+fixture.info.Branch)
+					gitfixture.Git(t, fixture.source, "push", "origin", previous+":refs/heads/"+fixture.info.Branch)
 				}
 			}
-			runGit(t, fixture.remote, "config", "core.logAllRefUpdates", "true")
-			preservedBranch := runGit(t, fixture.remote, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/"+fixture.info.Branch)
+			gitfixture.Git(t, fixture.remote, "config", "core.logAllRefUpdates", "true")
+			preservedBranch := gitfixture.Git(t, fixture.remote, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/"+fixture.info.Branch)
 			preservedLog := ""
 			if test.preservePublication {
-				preservedLog = runGit(t, fixture.remote, "reflog", "show", "--format=%H %gs", "refs/heads/"+fixture.info.Branch)
+				preservedLog = gitfixture.Git(t, fixture.remote, "reflog", "show", "--format=%H %gs", "refs/heads/"+fixture.info.Branch)
 			}
 			previousRun := test.repeatRun
 			var methods []string
@@ -430,7 +432,7 @@ func TestLocalGitLandChangeViaGitHub(t *testing.T) {
 								surfaceCalls++
 								wantHead := fixture.head
 								if test.review == "retry" {
-									wantHead = strings.TrimSpace(runGit(t, fixture.remote, "rev-parse", "refs/heads/"+fixture.info.Branch))
+									wantHead = strings.TrimSpace(gitfixture.Git(t, fixture.remote, "rev-parse", "refs/heads/"+fixture.info.Branch))
 								}
 								if request.Variables["thread"] != "T1" || !strings.Contains(request.Variables["body"].(string), "<!-- detent:surfaced "+wantHead+" -->") {
 									t.Fatalf("review surfacing lost head or thread: %#v", request.Variables)
@@ -483,10 +485,10 @@ func TestLocalGitLandChangeViaGitHub(t *testing.T) {
 						if test.external {
 							pullHead, headRef, baseRef, headRepo, baseRepo := externalHead, publicationBranch, "main", "example/repo", "example/repo"
 							if test.publicationBranch != "" {
-								pullHead = strings.TrimSpace(runGit(t, fixture.remote, "rev-parse", "refs/heads/"+headRef))
+								pullHead = strings.TrimSpace(gitfixture.Git(t, fixture.remote, "rev-parse", "refs/heads/"+headRef))
 							}
 							if mergeCalls > 1 {
-								pullHead = strings.TrimSpace(runGit(t, fixture.remote, "rev-parse", "refs/heads/"+headRef))
+								pullHead = strings.TrimSpace(gitfixture.Git(t, fixture.remote, "rev-parse", "refs/heads/"+headRef))
 							}
 							switch test.pullError {
 							case "branch":
@@ -515,7 +517,7 @@ func TestLocalGitLandChangeViaGitHub(t *testing.T) {
 						if !healthy && req.Method == test.failureMethod && (!test.retrySuccess || mergeCalls == 1) {
 							status = test.status
 							if test.moved && test.status == http.StatusConflict || test.retryMoved && mergeCalls > 1 {
-								runGit(t, fixture.remote, "update-ref", "refs/heads/"+fixture.info.Branch, previous)
+								gitfixture.Git(t, fixture.remote, "update-ref", "refs/heads/"+fixture.info.Branch, previous)
 							}
 							if mergeCalls > 1 && test.retryStatus != 0 {
 								status = test.retryStatus
@@ -618,10 +620,10 @@ func TestLocalGitLandChangeViaGitHub(t *testing.T) {
 								case test.pullState == "stale":
 									response = "[" + strings.ReplaceAll(pull, fixture.head, previous) + "]"
 									if test.moved {
-										runGit(t, fixture.remote, "update-ref", "refs/heads/"+fixture.info.Branch, previous)
+										gitfixture.Git(t, fixture.remote, "update-ref", "refs/heads/"+fixture.info.Branch, previous)
 									}
 								case test.pullState == "merged":
-									runGit(t, fixture.remote, "update-ref", "refs/heads/main", fixture.head)
+									gitfixture.Git(t, fixture.remote, "update-ref", "refs/heads/main", fixture.head)
 									response = fmt.Sprintf(`[{"number":7,"state":"closed","merged":true,"merge_commit_sha":"%s","head":{"sha":"%s"},"base":{"ref":"main"}}]`, fixture.head, fixture.head)
 								case test.pullState == "older":
 									response = fmt.Sprintf(`[{"number":6,"state":"closed","merged":true,"head":{"sha":"%s"},"base":{"ref":"main"}}]`, base)
@@ -647,15 +649,15 @@ func TestLocalGitLandChangeViaGitHub(t *testing.T) {
 								response = pull
 							case "PUT":
 								if test.moved && test.failureMethod == "" {
-									runGit(t, fixture.remote, "update-ref", "refs/heads/"+fixture.info.Branch, previous)
+									gitfixture.Git(t, fixture.remote, "update-ref", "refs/heads/"+fixture.info.Branch, previous)
 								}
-								published := strings.TrimSpace(runGit(t, fixture.remote, "rev-parse", "refs/heads/"+fixture.info.Branch))
+								published := strings.TrimSpace(gitfixture.Git(t, fixture.remote, "rev-parse", "refs/heads/"+fixture.info.Branch))
 								if published != body["sha"] {
 									status = http.StatusConflict
 									response = `{"message":"Head branch was modified. Review and try the merge again."}`
 								} else {
 									merged := body["sha"]
-									runGit(t, fixture.remote, "update-ref", "refs/heads/main", merged)
+									gitfixture.Git(t, fixture.remote, "update-ref", "refs/heads/main", merged)
 									response = fmt.Sprintf(`{"merged":true,"sha":"%s"}`, merged)
 								}
 							}
@@ -673,7 +675,7 @@ func TestLocalGitLandChangeViaGitHub(t *testing.T) {
 				return client
 			}
 			client := newClient(false)
-			opts := LandOptions{PublicationRepository: fixture.remote, HeadSHA: fixture.head, Method: test.method, Repository: repository, Message: "Native Change Request", GitHubClient: client, ValidationCommand: "test -f feature.txt"}
+			opts := workspace.LandOptions{PublicationRepository: fixture.remote, HeadSHA: fixture.head, Method: test.method, Repository: repository, Message: "Native Change Request", GitHubClient: client, ValidationCommand: "test -f feature.txt"}
 			opts.TargetBranch = test.targetBranch
 			if test.pinnedBase {
 				opts.ExpectedBaseSHA = originalBase
@@ -738,9 +740,9 @@ func TestLocalGitLandChangeViaGitHub(t *testing.T) {
 					return nil
 				}
 				if test.releaseRace != "" {
-					tree := strings.TrimSpace(runGit(t, fixture.source, "rev-parse", originalBase+"^{tree}"))
-					parallel = strings.TrimSpace(runGit(t, fixture.source, "commit-tree", tree, "-p", originalBase, "-m", "Parallel release landing"))
-					runGit(t, fixture.source, "push", "origin", parallel+":refs/heads/parallel")
+					tree := strings.TrimSpace(gitfixture.Git(t, fixture.source, "rev-parse", originalBase+"^{tree}"))
+					parallel = strings.TrimSpace(gitfixture.Git(t, fixture.source, "commit-tree", tree, "-p", originalBase, "-m", "Parallel release landing"))
+					gitfixture.Git(t, fixture.source, "push", "origin", parallel+":refs/heads/parallel")
 				}
 				if test.releaseRace == "during" || test.releaseVerifyFailure {
 					realGit, err := exec.LookPath("git")
@@ -772,7 +774,7 @@ func TestLocalGitLandChangeViaGitHub(t *testing.T) {
 			landingInfo, landingIssue := fixture.info, fixture.issue
 			if test.isolated {
 				var err error
-				runGit(t, fixture.source, "push", "origin", fixture.head+":refs/pull/7/head")
+				gitfixture.Git(t, fixture.source, "push", "origin", fixture.head+":refs/pull/7/head")
 				landingIssue.Landing = &opts
 				landingInfo, err = fixture.backend.Create(t.Context(), landingIssue)
 				if err != nil {
@@ -784,36 +786,43 @@ func TestLocalGitLandChangeViaGitHub(t *testing.T) {
 			}
 			verifyPreparation := func() {}
 			if test.preparation {
-				staging := filepath.Join(fixture.backend.root, "landing-"+landingInfo.Key)
+				staging := filepath.Join(fixture.root, "landing-"+landingInfo.Key)
 				trace := filepath.Join(t.TempDir(), "preparation-trace")
 				if err := os.WriteFile(filepath.Join(fixture.source, ".git", "info", "exclude"), []byte(".landing-prerequisite/\n"), 0o600); err != nil {
 					t.Fatal(err)
 				}
-				fixture.backend.hooks.AfterCreate = "test \"$PWD\" = " + shellQuote(staging) + " && mkdir .landing-prerequisite && cp feature.txt .landing-prerequisite/feature && git rev-parse HEAD > .landing-prerequisite/head && git rev-parse HEAD^{tree} > .landing-prerequisite/tree && printf 'after_create\\n' >> " + shellQuote(trace)
-				fixture.backend.hooks.BeforeRun = "cmp feature.txt .landing-prerequisite/feature && test \"$(cat .landing-prerequisite/head)\" = \"$(git rev-parse HEAD)\" && printf 'before_run\\n' >> " + shellQuote(trace) + " && touch .landing-prerequisite/ready"
+				hooks := workspace.Hooks{
+					AfterCreate: "test \"$PWD\" = " + shellQuote(staging) + " && mkdir .landing-prerequisite && cp feature.txt .landing-prerequisite/feature && git rev-parse HEAD > .landing-prerequisite/head && git rev-parse HEAD^{tree} > .landing-prerequisite/tree && printf 'after_create\\n' >> " + shellQuote(trace),
+					BeforeRun:   "cmp feature.txt .landing-prerequisite/feature && test \"$(cat .landing-prerequisite/head)\" = \"$(git rev-parse HEAD)\" && printf 'before_run\\n' >> " + shellQuote(trace) + " && touch .landing-prerequisite/ready",
+				}
 				if test.preparationFailure != "" {
 					failure := "; printf preparation-failed; exit 23"
 					if test.retryPreparation {
 						failure = "; if test -f parallel.txt; then printf preparation-failed; exit 23; fi"
 					}
 					if test.preparationFailure == "after_create" {
-						fixture.backend.hooks.AfterCreate += failure
+						hooks.AfterCreate += failure
 					} else {
-						fixture.backend.hooks.BeforeRun += failure
+						hooks.BeforeRun += failure
 					}
+				}
+				var err error
+				fixture.backend, err = workspace.NewLocalGit(workspace.LocalGitOptions{Root: fixture.root, SourceRoot: fixture.source, AutoBranch: true, Hooks: hooks})
+				if err != nil {
+					t.Fatal(err)
 				}
 				opts.ValidationCommand = "test -f .landing-prerequisite/ready && cmp feature.txt .landing-prerequisite/feature && test \"$(cat .landing-prerequisite/head)\" = \"$(git rev-parse HEAD)\" && test \"$(cat .landing-prerequisite/tree)\" = \"$(git rev-parse HEAD^{tree})\" && printf 'gate\\n' >> " + shellQuote(trace) + " && " + opts.ValidationCommand
 				verifyPreparation = func() {
 					if _, err := os.Stat(staging); !errors.Is(err, os.ErrNotExist) {
 						t.Fatalf("staging preparation left worktree: %v", err)
 					}
-					if got := runGit(t, fixture.source, "worktree", "list", "--porcelain"); strings.Contains(got, staging) {
+					if got := gitfixture.Git(t, fixture.source, "worktree", "list", "--porcelain"); strings.Contains(got, staging) {
 						t.Fatalf("staging worktree registration survived: %s", got)
 					}
 					if _, err := os.Stat(filepath.Join(landingInfo.Path, ".landing-prerequisite")); !errors.Is(err, os.ErrNotExist) {
 						t.Fatalf("preparation touched reviewed source: %v", err)
 					}
-					if got := strings.TrimSpace(runGit(t, landingInfo.Path, "rev-parse", "HEAD")); got != fixture.head {
+					if got := strings.TrimSpace(gitfixture.Git(t, landingInfo.Path, "rev-parse", "HEAD")); got != fixture.head {
 						t.Fatalf("preparation moved reviewed head: %s", got)
 					}
 					want := "after_create\nbefore_run\ngate\n"
@@ -874,7 +883,7 @@ func TestLocalGitLandChangeViaGitHub(t *testing.T) {
 					t.Setenv("PATH", wrapper+string(os.PathListSeparator)+os.Getenv("PATH"))
 				}
 				if test.publicationRace {
-					opts.PublicationEffect = func(ctx context.Context, kind, state string, _ GitHubPublication) error {
+					opts.PublicationEffect = func(ctx context.Context, kind, state string, _ workspace.GitHubPublication) error {
 						if kind == "git_push" && state == "pending" {
 							_, err := runGitAt(ctx, fixture.remote, "update-ref", "refs/heads/"+publicationBranch, base)
 							return err
@@ -885,7 +894,7 @@ func TestLocalGitLandChangeViaGitHub(t *testing.T) {
 				lostPushReceipt := false
 				clearedPublication := false
 				if test.checkpointState != "" {
-					opts.PublicationEffect = func(_ context.Context, _, state string, _ GitHubPublication) error {
+					opts.PublicationEffect = func(_ context.Context, _, state string, _ workspace.GitHubPublication) error {
 						if state == "none" {
 							clearedPublication = true
 						}
@@ -897,7 +906,7 @@ func TestLocalGitLandChangeViaGitHub(t *testing.T) {
 				}
 				pushReceiptError := errors.New("push succeeded but its receipt was unavailable")
 				if test.lostPushReceipt {
-					opts.PublicationEffect = func(_ context.Context, kind, state string, _ GitHubPublication) error {
+					opts.PublicationEffect = func(_ context.Context, kind, state string, _ workspace.GitHubPublication) error {
 						if kind == "git_push" && state == "confirmed" && !lostPushReceipt {
 							lostPushReceipt = true
 							return pushReceiptError
@@ -909,11 +918,11 @@ func TestLocalGitLandChangeViaGitHub(t *testing.T) {
 					if err := os.WriteFile(filepath.Join(landingInfo.Path, "repair.txt"), []byte("existing staged repair\n"), 0o600); err != nil {
 						t.Fatal(err)
 					}
-					runGit(t, landingInfo.Path, "add", "repair.txt")
+					gitfixture.Git(t, landingInfo.Path, "add", "repair.txt")
 					if _, err := fixture.backend.FinalizeNativeWork(t.Context(), landingInfo, landingIssue, func(context.Context) error { return nil }); err != nil {
 						t.Fatal(err)
 					}
-					fixture.head = strings.TrimSpace(runGit(t, landingInfo.Path, "rev-parse", "HEAD"))
+					fixture.head = strings.TrimSpace(gitfixture.Git(t, landingInfo.Path, "rev-parse", "HEAD"))
 					opts.HeadSHA = fixture.head
 				}
 				if test.pushRefused {
@@ -925,13 +934,13 @@ func TestLocalGitLandChangeViaGitHub(t *testing.T) {
 				switch test.wrongRemote {
 				case "selected":
 					opts.Remote = "delivery"
-					runGit(t, fixture.source, "remote", "add", opts.Remote, "https://github.com/other/repo.git")
+					gitfixture.Git(t, fixture.source, "remote", "add", opts.Remote, "https://github.com/other/repo.git")
 				case "pushurl":
-					runGit(t, fixture.source, "config", "remote.origin.pushurl", "https://github.com/other/repo.git")
+					gitfixture.Git(t, fixture.source, "config", "remote.origin.pushurl", "https://github.com/other/repo.git")
 				}
 				uncertain := test.unresolvedEffect
 				if test.publicationReadFault != "" {
-					opts.PublicationEffect = func(_ context.Context, _, state string, _ GitHubPublication) error {
+					opts.PublicationEffect = func(_ context.Context, _, state string, _ workspace.GitHubPublication) error {
 						uncertain = state == "pending" || state == "ambiguous"
 						return nil
 					}
@@ -943,12 +952,12 @@ func TestLocalGitLandChangeViaGitHub(t *testing.T) {
 					}
 					if test.publicationReadFault == "head" {
 						availability, ok := forgeavailability.As(err)
-						var commandErr *CommandError
+						var commandErr *workspace.CommandError
 						if !ok || availability.Class != forgeavailability.ClassTransport || !errors.As(err, &commandErr) || fixture.remoteMain(t) != base {
 							t.Fatalf("HEAD discovery failure lost typed transport cause or wrote target: %v", err)
 						}
 					}
-					remoteHead := runGit(t, fixture.remote, "for-each-ref", "--format=%(objectname)", "refs/heads/"+publicationBranch)
+					remoteHead := gitfixture.Git(t, fixture.remote, "for-each-ref", "--format=%(objectname)", "refs/heads/"+publicationBranch)
 					if test.publicationReadFault != "post-push" && remoteHead != "" || test.publicationReadFault == "post-push" && strings.TrimSpace(remoteHead) != fixture.head {
 						t.Fatalf("unavailable evidence caused an unsafe write: %s", remoteHead)
 					}
@@ -958,7 +967,7 @@ func TestLocalGitLandChangeViaGitHub(t *testing.T) {
 					t.Fatalf("publication absence was not reconciled before another write: cleared=%t creates=%d error=%v", clearedPublication, createCalls, err)
 				}
 				if test.lostPushReceipt {
-					if !errors.Is(err, pushReceiptError) || publication.External.ID != "" || createCalls != 0 || strings.TrimSpace(runGit(t, fixture.remote, "rev-parse", "refs/heads/"+publicationBranch)) != fixture.head {
+					if !errors.Is(err, pushReceiptError) || publication.External.ID != "" || createCalls != 0 || strings.TrimSpace(gitfixture.Git(t, fixture.remote, "rev-parse", "refs/heads/"+publicationBranch)) != fixture.head {
 						t.Fatalf("lost push receipt discarded or misreported the retained PR: %+v, %v", publication, err)
 					}
 					publication, err = fixture.backend.PrepareGitHubPublication(t.Context(), landingInfo, landingIssue, opts)
@@ -969,7 +978,7 @@ func TestLocalGitLandChangeViaGitHub(t *testing.T) {
 					}
 					publication, err = fixture.backend.PrepareGitHubPublication(t.Context(), landingInfo, landingIssue, opts)
 				}
-				if fixture.remoteMain(t) != base || mergeCalls != 0 || strings.TrimSpace(runGit(t, landingInfo.Path, "rev-parse", "HEAD")) != fixture.head || strings.TrimSpace(runGit(t, fixture.remote, "rev-parse", "refs/heads/"+target)) != base {
+				if fixture.remoteMain(t) != base || mergeCalls != 0 || strings.TrimSpace(gitfixture.Git(t, landingInfo.Path, "rev-parse", "HEAD")) != fixture.head || strings.TrimSpace(gitfixture.Git(t, fixture.remote, "rev-parse", "refs/heads/"+target)) != base {
 					t.Fatalf("PR preparation changed source or merged under a human hold: %+v, %v", publication, err)
 				}
 				if test.authorityFail != 0 {
@@ -989,19 +998,19 @@ func TestLocalGitLandChangeViaGitHub(t *testing.T) {
 					return
 				}
 				if test.wantRefusal != "" {
-					if test.publicationRace && (createCalls != 0 || strings.TrimSpace(runGit(t, fixture.remote, "rev-parse", "refs/heads/"+publicationBranch)) != base) {
+					if test.publicationRace && (createCalls != 0 || strings.TrimSpace(gitfixture.Git(t, fixture.remote, "rev-parse", "refs/heads/"+publicationBranch)) != base) {
 						t.Fatal("publication overwrote a concurrently created ref")
 					}
-					if test.publicationBranch != "" && (createCalls != 0 || strings.TrimSpace(runGit(t, fixture.remote, "rev-parse", "refs/heads/"+publicationBranch)) != externalHead || preservedBranch != runGit(t, fixture.remote, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/"+fixture.info.Branch)) {
+					if test.publicationBranch != "" && (createCalls != 0 || strings.TrimSpace(gitfixture.Git(t, fixture.remote, "rev-parse", "refs/heads/"+publicationBranch)) != externalHead || preservedBranch != gitfixture.Git(t, fixture.remote, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/"+fixture.info.Branch)) {
 						t.Fatal("refused publication changed the retained PR or assigned branch")
 					}
-					if test.preservePublication && (preservedBranch != runGit(t, fixture.remote, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/"+fixture.info.Branch) || preservedLog != runGit(t, fixture.remote, "reflog", "show", "--format=%H %gs", "refs/heads/"+fixture.info.Branch)) {
-						t.Fatalf("refusal overwrote published branch or PR head: old=%s current=%s", previous, runGit(t, fixture.remote, "rev-parse", "refs/heads/"+fixture.info.Branch))
+					if test.preservePublication && (preservedBranch != gitfixture.Git(t, fixture.remote, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/"+fixture.info.Branch) || preservedLog != gitfixture.Git(t, fixture.remote, "reflog", "show", "--format=%H %gs", "refs/heads/"+fixture.info.Branch)) {
+						t.Fatalf("refusal overwrote published branch or PR head: old=%s current=%s", previous, gitfixture.Git(t, fixture.remote, "rev-parse", "refs/heads/"+fixture.info.Branch))
 					}
 					if test.wrongRemote != "" && len(methods) != 0 || test.duplicatePull && createCalls != 0 {
 						t.Fatalf("unsafe publication issued requests: %v, creates=%d", methods, createCalls)
 					}
-					var refusal *LandRefusal
+					var refusal *workspace.LandRefusal
 					if !errors.As(err, &refusal) || refusal.Kind != test.wantRefusal || publication.External.ID != "" {
 						t.Fatalf("unsafe publication was not refused: %+v, %v", publication, err)
 					}
@@ -1018,25 +1027,25 @@ func TestLocalGitLandChangeViaGitHub(t *testing.T) {
 				if err != nil || again != publication || createCalls != wantCreates || mergeCalls != 0 {
 					t.Fatalf("publication retry duplicated or merged work: %+v, %v, creates=%d merges=%d", again, err, createCalls, mergeCalls)
 				}
-				if test.publicationBranch != "" && (strings.TrimSpace(runGit(t, fixture.remote, "rev-parse", "refs/heads/"+publicationBranch)) != fixture.head || preservedBranch != runGit(t, fixture.remote, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/"+fixture.info.Branch)) {
+				if test.publicationBranch != "" && (strings.TrimSpace(gitfixture.Git(t, fixture.remote, "rev-parse", "refs/heads/"+publicationBranch)) != fixture.head || preservedBranch != gitfixture.Git(t, fixture.remote, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/"+fixture.info.Branch)) {
 					t.Fatal("retained PR publication lost its exact head or changed the assigned branch")
 				}
 				return
 			}
 			if test.repeatRun {
 				result, err := fixture.backend.LandChangeViaGitHub(t.Context(), landingInfo, landingIssue, opts)
-				if test.preservePublication && (preservedBranch != runGit(t, fixture.remote, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/"+fixture.info.Branch) || preservedLog != runGit(t, fixture.remote, "reflog", "show", "--format=%H %gs", "refs/heads/"+fixture.info.Branch) || mergeCalls != 0) {
+				if test.preservePublication && (preservedBranch != gitfixture.Git(t, fixture.remote, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/"+fixture.info.Branch) || preservedLog != gitfixture.Git(t, fixture.remote, "reflog", "show", "--format=%H %gs", "refs/heads/"+fixture.info.Branch) || mergeCalls != 0) {
 					t.Fatal("landing refusal changed published source")
 				}
 
-				var refusal *LandRefusal
-				if !errors.As(err, &refusal) || refusal.Kind != LandRefusalBaseMoved || refusal.BaseSHA != "" || result.Rebased || mergeCalls != 1 {
+				var refusal *workspace.LandRefusal
+				if !errors.As(err, &refusal) || refusal.Kind != workspace.LandRefusalBaseMoved || refusal.BaseSHA != "" || result.Rebased || mergeCalls != 1 {
 					t.Fatalf("prior landing did not wait without rewriting: result=%#v err=%v calls=%d", result, err, mergeCalls)
 				}
 				previousRun, methods, mergeCalls = false, nil, 0
 				opts.GitHubClient = newClient(false)
 			}
-			var result LandResult
+			var result workspace.LandResult
 			var err error
 			if test.pausedValidation != "" {
 				result, err = runPausedGitHubLanding(t, fixture, opts, test.pausedValidation)
@@ -1107,8 +1116,8 @@ func TestLocalGitLandChangeViaGitHub(t *testing.T) {
 					return
 				}
 				if test.review != "clean" && test.review != "fixed" {
-					var refusal *LandRefusal
-					if !errors.As(err, &refusal) || refusal.Kind != LandRefusalProtected || !ReviewConversationsRefusal(refusal.Reason) || !strings.Contains(refusal.Reason, "P2 preserve tracked deletion") || result.MergeSHA != "" {
+					var refusal *workspace.LandRefusal
+					if !errors.As(err, &refusal) || refusal.Kind != workspace.LandRefusalProtected || !workspace.ReviewConversationsRefusal(refusal.Reason) || !strings.Contains(refusal.Reason, "P2 preserve tracked deletion") || result.MergeSHA != "" {
 						t.Fatalf("unresolved finding lost actionable refusal: result=%#v err=%v", result, err)
 					}
 					if test.review == "base" && fixture.remoteMain(t) == base || test.review != "base" && fixture.remoteMain(t) != base {
@@ -1121,11 +1130,11 @@ func TestLocalGitLandChangeViaGitHub(t *testing.T) {
 				}
 			}
 			if test.pinnedBase {
-				if mergeCalls != 0 || strings.TrimSpace(runGit(t, fixture.remote, "rev-parse", "refs/heads/"+fixture.info.Branch)) != fixture.head {
+				if mergeCalls != 0 || strings.TrimSpace(gitfixture.Git(t, fixture.remote, "rev-parse", "refs/heads/"+fixture.info.Branch)) != fixture.head {
 					t.Fatalf("release landing used unpinned merge or changed its PR head: result=%+v error=%v merges=%d", result, err, mergeCalls)
 				}
 				if test.wantRefusal != "" || test.releaseAuthorityLost {
-					var refusal *LandRefusal
+					var refusal *workspace.LandRefusal
 					if test.releaseAuthorityLost {
 						if !errors.Is(err, authorityLost) {
 							t.Fatalf("release landing lost authority refusal: %v", err)
@@ -1137,7 +1146,7 @@ func TestLocalGitLandChangeViaGitHub(t *testing.T) {
 					if test.releaseRace != "" {
 						wantBase = parallel
 					}
-					log := runGit(t, fixture.remote, "reflog", "show", "--format=%H", "refs/heads/main")
+					log := gitfixture.Git(t, fixture.remote, "reflog", "show", "--format=%H", "refs/heads/main")
 					_, kept := keptLanding(t.Context(), landingInfo.Path, fixture.head, "refs/remotes/origin/main")
 					if result.MergeSHA != "" || fixture.remoteMain(t) != wantBase || kept || strings.Contains(log, fixture.head) {
 						t.Fatalf("refused release reached remote or retained a receipt: result=%+v error=%v log=%s kept=%t", result, err, log, kept)
@@ -1153,19 +1162,19 @@ func TestLocalGitLandChangeViaGitHub(t *testing.T) {
 				if err != nil || result.MergeSHA != fixture.remoteMain(t) || result.BaseBefore != originalBase || result.Gate.ExitCode != 0 || result.Gate.Command == "" {
 					t.Fatalf("reviewed release did not land: %+v, %v", result, err)
 				}
-				if got := strings.TrimSpace(runGit(t, fixture.remote, "rev-parse", result.MergeSHA+"^1")); got != originalBase {
+				if got := strings.TrimSpace(gitfixture.Git(t, fixture.remote, "rev-parse", result.MergeSHA+"^1")); got != originalBase {
 					t.Fatalf("release landed on unaudited parent: %s", got)
 				}
-				if got := runGit(t, fixture.remote, "diff", "--exit-code", fixture.head, result.MergeSHA); got != "" {
+				if got := gitfixture.Git(t, fixture.remote, "diff", "--exit-code", fixture.head, result.MergeSHA); got != "" {
 					t.Fatalf("release landed unaudited tree: %s", got)
 				}
 				return
 			}
 			verifyPreparation()
 			if test.preparationFailure != "" {
-				var hook *HookError
-				var validation *ValidationError
-				var refusal *LandRefusal
+				var hook *workspace.HookError
+				var validation *workspace.ValidationError
+				var refusal *workspace.LandRefusal
 				wantMerges := 0
 				if test.retryPreparation {
 					wantMerges = 1
@@ -1174,7 +1183,7 @@ func TestLocalGitLandChangeViaGitHub(t *testing.T) {
 					t.Fatalf("preparation failure lost instance ownership or merged: result=%#v err=%v calls=%d", result, err, mergeCalls)
 				}
 				if test.retryPreparation {
-					if got := strings.TrimSpace(runGit(t, fixture.remote, "rev-parse", "refs/heads/"+fixture.info.Branch)); got != fixture.head {
+					if got := strings.TrimSpace(gitfixture.Git(t, fixture.remote, "rev-parse", "refs/heads/"+fixture.info.Branch)); got != fixture.head {
 						t.Fatalf("failed refresh published combined head: %s", got)
 					}
 				} else if result.Gate.Command != "" || len(methods) != 0 {
@@ -1183,28 +1192,28 @@ func TestLocalGitLandChangeViaGitHub(t *testing.T) {
 				return
 			}
 			if test.baseMovesDuringGate {
-				var refusal *LandRefusal
-				if !errors.As(err, &refusal) || refusal.Kind != LandRefusalBaseMoved || refusal.BaseSHA != fixture.head || slices.Contains(methods, http.MethodPut) || result.Gate.ExitCode != 0 || result.Gate.Command != opts.ValidationCommand {
+				var refusal *workspace.LandRefusal
+				if !errors.As(err, &refusal) || refusal.Kind != workspace.LandRefusalBaseMoved || refusal.BaseSHA != fixture.head || slices.Contains(methods, http.MethodPut) || result.Gate.ExitCode != 0 || result.Gate.Command != opts.ValidationCommand {
 					t.Fatalf("merge accepted a base changed during its gate: result=%#v err=%v methods=%v", result, err, methods)
 				}
 				return
 			}
 			if test.sourceConflict && !test.advanceOnMerge {
-				var refusal *LandRefusal
-				if !errors.As(err, &refusal) || refusal.Kind != LandRefusalConflict || slices.Contains(methods, http.MethodPut) || slices.Contains(methods, http.MethodPost) || fixture.remoteMain(t) != base {
+				var refusal *workspace.LandRefusal
+				if !errors.As(err, &refusal) || refusal.Kind != workspace.LandRefusalConflict || slices.Contains(methods, http.MethodPut) || slices.Contains(methods, http.MethodPost) || fixture.remoteMain(t) != base {
 					t.Fatalf("combined source conflict reached the forge: result=%#v err=%v methods=%v", result, err, methods)
 				}
 				return
 			}
 			if test.combinedGateFailure {
-				var validation *ValidationError
+				var validation *workspace.ValidationError
 				if !errors.As(err, &validation) || !strings.Contains(validation.Output, "combined-tree-lint-error") || result.Gate.Command != opts.ValidationCommand || result.Gate.ExitCode != 7 || result.Gate.DurationNS <= 0 || result.Gate.HeadSHA == fixture.head || !validLandingHead(result.Gate.TreeSHA) || len(methods) != 0 || fixture.remoteMain(t) != base {
 					t.Fatalf("combined gate evidence = %#v, err=%v methods=%v", result, err, methods)
 				}
 				return
 			}
 			if test.ownedHeadRetry || test.repeatRun {
-				updates := strings.Fields(runGit(t, fixture.remote, "reflog", "show", "--format=%H", "refs/heads/"+fixture.info.Branch))
+				updates := strings.Fields(gitfixture.Git(t, fixture.remote, "reflog", "show", "--format=%H", "refs/heads/"+fixture.info.Branch))
 				wantCalls := 1
 				if test.ownedHeadRetry {
 					wantCalls = 2
@@ -1221,20 +1230,20 @@ func TestLocalGitLandChangeViaGitHub(t *testing.T) {
 				if mergeCalls != wantCalls || !result.Rebased {
 					t.Fatalf("retry calls=%d result=%#v err=%v", mergeCalls, result, err)
 				}
-				if got := strings.TrimSpace(runGit(t, landingInfo.Path, "rev-parse", "HEAD")); got != fixture.head {
+				if got := strings.TrimSpace(gitfixture.Git(t, landingInfo.Path, "rev-parse", "HEAD")); got != fixture.head {
 					t.Fatalf("retry moved reviewed workspace: %s", got)
 				}
 			}
 			if test.retryHeadMoved {
-				var refusal *LandRefusal
-				published := strings.TrimSpace(runGit(t, fixture.remote, "rev-parse", "refs/heads/"+fixture.info.Branch))
-				if !errors.As(err, &refusal) || refusal.Kind != LandRefusalBaseMoved || published != originalBase || fixture.remoteMain(t) != base {
+				var refusal *workspace.LandRefusal
+				published := strings.TrimSpace(gitfixture.Git(t, fixture.remote, "rev-parse", "refs/heads/"+fixture.info.Branch))
+				if !errors.As(err, &refusal) || refusal.Kind != workspace.LandRefusalBaseMoved || published != originalBase || fixture.remoteMain(t) != base {
 					t.Fatalf("retry overwrote a moved published head: result=%#v err=%v published=%s", result, err, published)
 				}
 				return
 			}
 			if test.retryGateFailure {
-				var validation *ValidationError
+				var validation *workspace.ValidationError
 				if !errors.As(err, &validation) || fixture.remoteMain(t) != base {
 					t.Fatalf("retry gate failure = %#v, %v", result, err)
 				}
@@ -1244,7 +1253,7 @@ func TestLocalGitLandChangeViaGitHub(t *testing.T) {
 				if result.Gate.Command != opts.ValidationCommand || result.Gate.ExitCode == 0 || result.Gate.DurationNS <= 0 {
 					t.Fatalf("failed gate lost receipt: %#v", result)
 				}
-				var validation *ValidationError
+				var validation *workspace.ValidationError
 				if !errors.As(err, &validation) || !strings.Contains(validation.Output, "short-test-failure-sentinel") || len(methods) != 0 || fixture.remoteMain(t) != base || result.MergeSHA != "" {
 					t.Fatalf("red gate wrote to forge or lost evidence: %v, %v", methods, err)
 				}
@@ -1261,8 +1270,8 @@ func TestLocalGitLandChangeViaGitHub(t *testing.T) {
 				return
 			}
 			if test.baseMovesDuringRead {
-				var refusal *LandRefusal
-				if !errors.As(err, &refusal) || refusal.Kind != LandRefusalBaseMoved || refusal.BaseSHA != "" || result.Rebased || mergeCalls != 1 || fixture.remoteMain(t) != fixture.head {
+				var refusal *workspace.LandRefusal
+				if !errors.As(err, &refusal) || refusal.Kind != workspace.LandRefusalBaseMoved || refusal.BaseSHA != "" || result.Rebased || mergeCalls != 1 || fixture.remoteMain(t) != fixture.head {
 					t.Fatalf("base race became a head refusal: result=%#v err=%v calls=%d", result, err, mergeCalls)
 				}
 				return
@@ -1277,7 +1286,7 @@ func TestLocalGitLandChangeViaGitHub(t *testing.T) {
 			}
 			if test.refreshStatus == http.StatusNotFound {
 				var status *github.StatusError
-				var refusal *LandRefusal
+				var refusal *workspace.LandRefusal
 				if !errors.As(err, &status) || status.StatusCode != http.StatusNotFound || errors.As(err, &refusal) || !strings.Contains(err.Error(), test.message) || result.MergeSHA != "" || fixture.remoteMain(t) != base {
 					t.Fatalf("missing projection changed error ownership: %#v, %v", result, err)
 				}
@@ -1285,12 +1294,12 @@ func TestLocalGitLandChangeViaGitHub(t *testing.T) {
 			}
 			if test.wantDeferred {
 				var status *github.StatusError
-				var refusal *LandRefusal
+				var refusal *workspace.LandRefusal
 				wantStatus := test.status
 				if test.retryStatus != 0 {
 					wantStatus = test.retryStatus
 				}
-				if errors.Is(err, forgeavailability.ErrUnavailable) || !errors.As(err, &status) || status.StatusCode != wantStatus || !strings.Contains(status.Body, test.message) || !errors.As(err, &refusal) || refusal.Kind != LandRefusalBaseMoved || refusal.BaseSHA != "" || result.MergeSHA != "" || fixture.remoteMain(t) != base {
+				if errors.Is(err, forgeavailability.ErrUnavailable) || !errors.As(err, &status) || status.StatusCode != wantStatus || !strings.Contains(status.Body, test.message) || !errors.As(err, &refusal) || refusal.Kind != workspace.LandRefusalBaseMoved || refusal.BaseSHA != "" || result.MergeSHA != "" || fixture.remoteMain(t) != base {
 					t.Fatalf("unproven conflict = %#v, %v; base = %s", result, err, fixture.remoteMain(t))
 				}
 				if !test.wantRetry && !test.ownedHeadRetry && strings.Join(methods, ",") != "GET,PUT,GET" && strings.Join(methods, ",") != "GET,POST,PUT,GET" {
@@ -1299,14 +1308,14 @@ func TestLocalGitLandChangeViaGitHub(t *testing.T) {
 				return
 			}
 			if test.wantRefusal != "" {
-				var refusal *LandRefusal
+				var refusal *workspace.LandRefusal
 				if !errors.As(err, &refusal) || refusal.Kind != test.wantRefusal || errors.Is(err, forgeavailability.ErrUnavailable) || errors.Is(err, github.ErrRateLimited) || fixture.remoteMain(t) != base || result.MergeSHA != "" {
 					t.Fatalf("merge refusal = %#v, %v; base = %s", result, err, fixture.remoteMain(t))
 				}
-				if test.wantRefusal == LandRefusalConflict && !strings.Contains(refusal.Reason, "feature.txt") {
+				if test.wantRefusal == workspace.LandRefusalConflict && !strings.Contains(refusal.Reason, "feature.txt") {
 					t.Fatalf("conflict lost file evidence: %v", refusal)
 				}
-				if test.wantRefusal == LandRefusalBaseMoved {
+				if test.wantRefusal == workspace.LandRefusalBaseMoved {
 					var status *github.StatusError
 					if !errors.Is(err, connector.ErrPullRequestBaseOutOfDate) || !errors.As(err, &status) || status.StatusCode != 405 || !strings.Contains(status.Body, test.message) {
 						t.Fatalf("base race lost its original atomic refusal: %v", err)
@@ -1326,7 +1335,7 @@ func TestLocalGitLandChangeViaGitHub(t *testing.T) {
 					t.Fatalf("refusal did not come from the atomic merge: %v, %v", err, methods)
 				}
 				if test.external {
-					published := strings.TrimSpace(runGit(t, fixture.remote, "rev-parse", "refs/heads/"+fixture.info.Branch))
+					published := strings.TrimSpace(gitfixture.Git(t, fixture.remote, "rev-parse", "refs/heads/"+fixture.info.Branch))
 					wantHead := externalHead
 					if test.moved {
 						wantHead = previous
@@ -1338,7 +1347,7 @@ func TestLocalGitLandChangeViaGitHub(t *testing.T) {
 				return
 			}
 			if test.failureMethod != "" && !test.retrySuccess {
-				var refusal *LandRefusal
+				var refusal *workspace.LandRefusal
 				if test.rate {
 					var status *github.StatusError
 					if !errors.Is(err, github.ErrRateLimited) || errors.As(err, &refusal) || !errors.As(err, &status) || status.CredentialIdentity == "" || status.ObservedAt.IsZero() {
@@ -1361,7 +1370,7 @@ func TestLocalGitLandChangeViaGitHub(t *testing.T) {
 					opts.GitHubClient = newClient(true)
 					result, err = fixture.backend.LandChangeViaGitHub(t.Context(), fixture.info, fixture.issue, opts)
 				} else {
-					if !errors.As(err, &refusal) || refusal.Kind != LandRefusalProtected || errors.Is(err, github.ErrRateLimited) || fixture.remoteMain(t) != base || result.MergeSHA != "" {
+					if !errors.As(err, &refusal) || refusal.Kind != workspace.LandRefusalProtected || errors.Is(err, github.ErrRateLimited) || fixture.remoteMain(t) != base || result.MergeSHA != "" {
 						t.Fatalf("refusal = %v", err)
 					}
 					return
@@ -1375,18 +1384,18 @@ func TestLocalGitLandChangeViaGitHub(t *testing.T) {
 			}
 			wantHead := fixture.head
 			if test.retrySuccess && !test.ownedHeadRetry {
-				wantHead = strings.TrimSpace(runGit(t, fixture.remote, "rev-parse", "refs/heads/"+fixture.info.Branch))
+				wantHead = strings.TrimSpace(gitfixture.Git(t, fixture.remote, "rev-parse", "refs/heads/"+fixture.info.Branch))
 				if wantHead == fixture.head {
 					t.Fatal("retry did not combine reviewed source with the current base")
 				}
-				wantTree := strings.TrimSpace(runGit(t, fixture.source, "merge-tree", "--write-tree", base, fixture.head))
-				if gotTree := strings.TrimSpace(runGit(t, fixture.source, "rev-parse", wantHead+"^{tree}")); gotTree != wantTree || result.Gate.TreeSHA != gotTree {
+				wantTree := strings.TrimSpace(gitfixture.Git(t, fixture.source, "merge-tree", "--write-tree", base, fixture.head))
+				if gotTree := strings.TrimSpace(gitfixture.Git(t, fixture.source, "rev-parse", wantHead+"^{tree}")); gotTree != wantTree || result.Gate.TreeSHA != gotTree {
 					t.Fatalf("retry changed reviewed source delta: tree=%s want=%s", gotTree, wantTree)
 				}
-				if test.method == "rebase" && strings.TrimSpace(runGit(t, fixture.source, "rev-list", "--min-parents=2", base+".."+wantHead)) != "" {
+				if test.method == "rebase" && strings.TrimSpace(gitfixture.Git(t, fixture.source, "rev-list", "--min-parents=2", base+".."+wantHead)) != "" {
 					t.Fatal("rebase delivery acquired a merge commit")
 				}
-				runGit(t, fixture.source, "merge-base", "--is-ancestor", base, wantHead)
+				gitfixture.Git(t, fixture.source, "merge-base", "--is-ancestor", base, wantHead)
 			}
 			if result.MergeSHA != wantHead || result.BaseRef != "main" || result.BaseBefore != base || result.Method != test.method || result.AttemptBranchPushed != !test.external || fixture.remoteMain(t) != wantHead {
 				t.Fatalf("landing = %#v", result)
@@ -1400,7 +1409,7 @@ func TestLocalGitLandChangeViaGitHub(t *testing.T) {
 			if strings.Contains(calls, "POST") != wantCreate || strings.Contains(calls, "PUT") != wantMerge {
 				t.Fatalf("operations = %v", methods)
 			}
-			if published := strings.TrimSpace(runGit(t, fixture.remote, "rev-parse", "refs/heads/"+fixture.info.Branch)); published != wantHead {
+			if published := strings.TrimSpace(gitfixture.Git(t, fixture.remote, "rev-parse", "refs/heads/"+fixture.info.Branch)); published != wantHead {
 				t.Fatalf("published = %s", published)
 			}
 		})

@@ -2,6 +2,8 @@ package workspace
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -90,7 +92,7 @@ func TestLandingRetention(t *testing.T) {
 				}
 			case "legacy receipt":
 				dir := strings.TrimSpace(runGit(t, path, "rev-parse", "--absolute-git-dir"))
-				if err := os.WriteFile(filepath.Join(dir, landingRecordFile), []byte(`{"head_sha":"`+head+`","result":{"MergeSHA":"`+head+`"}}`), 0o600); err != nil {
+				if err := os.WriteFile(filepath.Join(dir, "detent-landing.json"), []byte(`{"head_sha":"`+head+`","result":{"MergeSHA":"`+head+`"}}`), 0o600); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -117,9 +119,21 @@ func TestLandingRetention(t *testing.T) {
 				t.Fatalf("landing directory: %v", statErr)
 			}
 			if test.name == "legacy receipt" {
-				runGit(t, backend.sourceRoot, "worktree", "add", "--detach", path, head)
-				if kept, ok := keptLanding(t.Context(), path, head, "HEAD"); !ok || kept.MergeSHA != head {
-					t.Fatalf("legacy receipt lost: %+v, %v", kept, ok)
+				commonDir, err := gitCommonDir(t.Context(), backend.sourceRoot)
+				if err != nil {
+					t.Fatal(err)
+				}
+				digest := sha256.Sum256([]byte(filepath.Clean(path)))
+				raw, err := os.ReadFile(filepath.Join(commonDir, fmt.Sprintf("detent-landing-%x.json", digest)))
+				if err != nil {
+					t.Fatalf("legacy receipt lost: %v", err)
+				}
+				var record struct {
+					HeadSHA string     `json:"head_sha"`
+					Result  LandResult `json:"result"`
+				}
+				if err := json.Unmarshal(raw, &record); err != nil || record.HeadSHA != head || record.Result.MergeSHA != head {
+					t.Fatalf("legacy receipt invalid: %+v, %v", record, err)
 				}
 			}
 		})

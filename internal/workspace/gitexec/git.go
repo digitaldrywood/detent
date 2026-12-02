@@ -659,3 +659,18 @@ func gitDiffStopError(killErr error, waitErr error) error {
 	}
 	return fmt.Errorf("git diff stop after limit: %w", killErr)
 }
+
+func RebaseInProgress(ctx context.Context, workspacePath string) (bool, error) {
+	for _, gitPath := range []string{"rebase-merge", "rebase-apply"} {
+		path, err := PathFor(ctx, workspacePath, gitPath)
+		if err != nil {
+			return false, err
+		}
+		if _, err := os.Stat(path); err == nil {
+			return true, nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return false, err
+		}
+	}
+	return false, nil
+}

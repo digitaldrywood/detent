@@ -1,4 +1,4 @@
-package workspace
+package landing
 
 import (
 	"context"
@@ -18,6 +18,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
+	"github.com/digitaldrywood/detent/internal/workspace/internal/model"
 )
 
 type githubLandingPull struct {
@@ -63,15 +64,15 @@ type GitHubPublicationPush struct {
 	EffectID    string                      `json:"effect_id"`
 }
 
-func (l *LocalGit) PrepareGitHubPublication(ctx context.Context, info Info, issue Issue, opts LandOptions) (GitHubPublication, error) {
+func (h *Host) PrepareGitHubPublication(ctx context.Context, info model.Info, issue Issue, opts LandOptions) (GitHubPublication, error) {
 	if opts.Authorize == nil {
-		return GitHubPublication{}, refuse(LandRefusalProtected, "PR publication requires current fenced execution authority; resume on the authorized source-owning runner")
+		return GitHubPublication{}, Refuse(LandRefusalProtected, "PR publication requires current fenced execution authority; resume on the authorized source-owning runner")
 	}
-	normalized, err := l.normalizeInfo(info, issue)
+	normalized, err := h.NormalizeInfo(info)
 	if err != nil {
 		return GitHubPublication{}, err
 	}
-	release, err := l.acquireSourceOperation(ctx)
+	release, err := h.AcquireSourceOperation(ctx)
 	if err != nil {
 		return GitHubPublication{}, err
 	}
@@ -79,20 +80,20 @@ func (l *LocalGit) PrepareGitHubPublication(ctx context.Context, info Info, issu
 	if err := opts.Authorize(ctx); err != nil {
 		return GitHubPublication{}, err
 	}
-	identity, err := l.gitHubPublicationIdentity(ctx, normalized, issue, &opts)
+	identity, err := h.gitHubPublicationIdentity(ctx, normalized, issue, &opts)
 	if err != nil {
 		return GitHubPublication{}, err
 	}
 	if opts.GitHubClient == nil {
-		return GitHubPublication{}, refuse(LandRefusalProtected, "PR publication requires runner authentication; verify the authorized runner credentials")
+		return GitHubPublication{}, Refuse(LandRefusalProtected, "PR publication requires runner authentication; verify the authorized runner credentials")
 	}
-	repository, owner, _ := githubLandingRepository(opts.Repository)
+	repository, owner, _ := GitHubLandingRepository(opts.Repository)
 	remote := strings.TrimSpace(opts.Remote)
 	if remote == "" {
 		remote = defaultGitRemote
 	}
 	branch, base := identity.Branch, identity.BaseRef
-	pull, created, _, err := l.publishGitHubPull(ctx, normalized, issue, opts, repository, owner, remote, branch, opts.HeadSHA, base)
+	pull, created, _, err := h.publishGitHubPull(ctx, normalized, issue, opts, repository, owner, remote, branch, opts.HeadSHA, base)
 	if err != nil {
 		return GitHubPublication{}, fmt.Errorf("prepare GitHub PR; preserve source and retry publication after resolving this blocker: %w", err)
 	}
@@ -114,26 +115,26 @@ func (l *LocalGit) PrepareGitHubPublication(ctx context.Context, info Info, issu
 	if err := opts.Authorize(ctx); err != nil {
 		return GitHubPublication{}, err
 	}
-	if err := l.verifyGitHubPublicationSource(ctx, normalized, issue, opts); err != nil {
+	if err := h.verifyGitHubPublicationSource(ctx, normalized, issue, opts); err != nil {
 		return GitHubPublication{}, err
 	}
 	return publication, nil
 }
 
-func (l *LocalGit) GitHubPublicationIdentity(ctx context.Context, info Info, issue Issue, opts LandOptions) (GitHubPublication, error) {
-	return l.gitHubPublicationIdentity(ctx, info, issue, &opts)
+func (h *Host) GitHubPublicationIdentity(ctx context.Context, info model.Info, issue Issue, opts LandOptions) (GitHubPublication, error) {
+	return h.gitHubPublicationIdentity(ctx, info, issue, &opts)
 }
 
-func (l *LocalGit) gitHubPublicationIdentity(ctx context.Context, info Info, issue Issue, opts *LandOptions) (publication GitHubPublication, returnErr error) {
-	normalized, err := l.normalizeInfo(info, issue)
+func (h *Host) gitHubPublicationIdentity(ctx context.Context, info model.Info, issue Issue, opts *LandOptions) (publication GitHubPublication, returnErr error) {
+	normalized, err := h.NormalizeInfo(info)
 	if err != nil {
 		return GitHubPublication{}, err
 	}
-	_, _, ok := githubLandingRepository(opts.Repository)
-	if !ok || RepositoryURL(ctx, normalized.Path) != opts.Repository {
-		return GitHubPublication{}, refuse(LandRefusalProtected, "PR publication requires the configured GitHub repository and runner authentication; verify the authorized runner checkout and credentials")
+	_, _, ok := GitHubLandingRepository(opts.Repository)
+	if !ok || h.RepositoryURL(ctx, normalized.Path) != opts.Repository {
+		return GitHubPublication{}, Refuse(LandRefusalProtected, "PR publication requires the configured GitHub repository and runner authentication; verify the authorized runner checkout and credentials")
 	}
-	if err := l.verifyGitHubPublicationSource(ctx, normalized, issue, *opts); err != nil {
+	if err := h.verifyGitHubPublicationSource(ctx, normalized, issue, *opts); err != nil {
 		return GitHubPublication{}, err
 	}
 	remote := strings.TrimSpace(opts.Remote)
@@ -148,7 +149,7 @@ func (l *LocalGit) gitHubPublicationIdentity(ctx context.Context, info Info, iss
 	if base == "" {
 		base, err = gitexec.PublicationDefaultBranch(ctx, destination)
 		if err != nil {
-			var commandErr *CommandError
+			var commandErr *gitexec.CommandError
 			if errors.As(err, &commandErr) {
 				err = forgeavailability.NewError(forgeavailability.Scope{Host: "github.com", Operation: "git ls-remote --symref HEAD"}, forgeavailability.ClassTransport, err)
 			}
@@ -181,23 +182,23 @@ func (l *LocalGit) gitHubPublicationIdentity(ctx context.Context, info Info, iss
 			return GitHubPublication{}, fmt.Errorf("inspect retained PR branch: %w", err)
 		}
 		if !exists || published != pull.Head.SHA {
-			return GitHubPublication{}, refuse(LandRefusalHeadMoved, "the retained PR projection differs from its remote branch; preserve both sources and reconcile the recorded PR before retrying publication")
+			return GitHubPublication{}, Refuse(LandRefusalHeadMoved, "the retained PR projection differs from its remote branch; preserve both sources and reconcile the recorded PR before retrying publication")
 		}
 	}
 	if branch == "" {
-		return GitHubPublication{}, refuse(LandRefusalProtected, "PR publication requires the assigned source branch")
+		return GitHubPublication{}, Refuse(LandRefusalProtected, "PR publication requires the assigned source branch")
 	}
 	if _, err := runGitAt(ctx, normalized.Path, "check-ref-format", "--branch", branch); err != nil {
-		return GitHubPublication{}, refuse(LandRefusalProtected, "the assigned publication branch is invalid")
+		return GitHubPublication{}, Refuse(LandRefusalProtected, "the assigned publication branch is invalid")
 	}
 	if branch == base {
-		return GitHubPublication{}, refuse(LandRefusalProtected, "the PR publication branch is the target branch; preserve source and reconcile the recorded PR branch before retrying")
+		return GitHubPublication{}, Refuse(LandRefusalProtected, "the PR publication branch is the target branch; preserve source and reconcile the recorded PR branch before retrying")
 	}
 	return GitHubPublication{Repository: opts.Repository, BaseRef: base, Branch: branch, HeadSHA: opts.HeadSHA}, nil
 }
 
-func (l *LocalGit) verifyGitHubPublicationSource(ctx context.Context, info Info, issue Issue, opts LandOptions) error {
-	if err := l.verifyLandingWorktree(ctx, info, issue, opts); err != nil {
+func (h *Host) verifyGitHubPublicationSource(ctx context.Context, info model.Info, issue Issue, opts LandOptions) error {
+	if err := h.VerifyLandingWorktree(ctx, info, issue, opts); err != nil {
 		return err
 	}
 	head, err := runGitAt(ctx, info.Path, "rev-parse", "HEAD")
@@ -205,7 +206,7 @@ func (l *LocalGit) verifyGitHubPublicationSource(ctx context.Context, info Info,
 		return err
 	}
 	if !validLandingHead(opts.HeadSHA) || strings.TrimSpace(head) != opts.HeadSHA {
-		return refuse(LandRefusalHeadMoved, "the source head changed before PR publication; finalize and validate the intended current head")
+		return Refuse(LandRefusalHeadMoved, "the source head changed before PR publication; finalize and validate the intended current head")
 	}
 	return nil
 }
@@ -215,7 +216,7 @@ func githubPublicationMatches(pull githubLandingPull, repository, branch, head, 
 }
 
 func githubPublicationRefusal(pull githubLandingPull, repository, branch, head, base string) error {
-	return refuse(LandRefusalHeadMoved, fmt.Sprintf("PR publication identity mismatch: expected repository=%s branch=%s target=%s head=%s; observed head_repository=%s base_repository=%s branch=%s target=%s head=%s state=%s merged=%t; preserve source and reconcile the recorded PR before retrying", repository, branch, base, head, pull.Head.Repo.FullName, pull.Base.Repo.FullName, pull.Head.Ref, pull.Base.Ref, pull.Head.SHA, pull.State, pull.Merged || pull.MergedAt != ""))
+	return Refuse(LandRefusalHeadMoved, fmt.Sprintf("PR publication identity mismatch: expected repository=%s branch=%s target=%s head=%s; observed head_repository=%s base_repository=%s branch=%s target=%s head=%s state=%s merged=%t; preserve source and reconcile the recorded PR before retrying", repository, branch, base, head, pull.Head.Repo.FullName, pull.Base.Repo.FullName, pull.Head.Ref, pull.Base.Ref, pull.Head.SHA, pull.State, pull.Merged || pull.MergedAt != ""))
 }
 
 func githubPublicationBranchHead(ctx context.Context, repository, branch string) (string, bool, error) {
@@ -248,7 +249,7 @@ func reconcilePublicationRefusal(ctx context.Context, path, remote, branch, base
 	return errors.Join(err, opts.PublicationEffect(ctx, "git_push", "none", publication))
 }
 
-func (l *LocalGit) publishGitHubPull(ctx context.Context, info Info, issue Issue, opts LandOptions, repository, owner, remote, branch, head, base string) (result githubLandingPull, createdResult, changedResult bool, returnErr error) {
+func (h *Host) publishGitHubPull(ctx context.Context, info model.Info, issue Issue, opts LandOptions, repository, owner, remote, branch, head, base string) (result githubLandingPull, createdResult, changedResult bool, returnErr error) {
 	defer func() {
 		returnErr = reconcilePublicationRefusal(ctx, info.Path, remote, branch, base, opts, returnErr)
 	}()
@@ -258,7 +259,7 @@ func (l *LocalGit) publishGitHubPull(ctx context.Context, info Info, issue Issue
 				return err
 			}
 		}
-		return l.verifyGitHubPublicationSource(ctx, info, issue, opts)
+		return h.verifyGitHubPublicationSource(ctx, info, issue, opts)
 	}
 	destination, err := landingPublicationRepository(ctx, info.Path, remote, opts)
 	if err != nil {
@@ -287,10 +288,10 @@ func (l *LocalGit) publishGitHubPull(ctx context.Context, info Info, issue Issue
 		expected = opts.ExternalHeadSHA
 	}
 	if opts.External != nil && (!exists && !opts.UnresolvedEffect || exists && previous != head && previous != opts.ExternalHeadSHA && (!opts.UnresolvedEffect || previous != expected)) {
-		return githubLandingPull{}, false, false, errors.Join(refuse(LandRefusalHeadMoved, "the retained PR branch moved beyond its recorded source; rebase before retrying publication"), effect("git_push", "none"))
+		return githubLandingPull{}, false, false, errors.Join(Refuse(LandRefusalHeadMoved, "the retained PR branch moved beyond its recorded source; rebase before retrying publication"), effect("git_push", "none"))
 	}
 	if opts.UnresolvedEffect && exists && previous != head && previous != expected {
-		return githubLandingPull{}, false, false, errors.Join(refuse(LandRefusalHeadMoved, fmt.Sprintf("the publication branch %s holds %s, not intended head %s; rebase before retrying publication", branch, previous, head)), effect("git_push", "none"))
+		return githubLandingPull{}, false, false, errors.Join(Refuse(LandRefusalHeadMoved, fmt.Sprintf("the publication branch %s holds %s, not intended head %s; rebase before retrying publication", branch, previous, head)), effect("git_push", "none"))
 	}
 	if previous == head {
 		if err := effect("git_push", "confirmed"); err != nil {
@@ -306,23 +307,23 @@ func (l *LocalGit) publishGitHubPull(ctx context.Context, info Info, issue Issue
 	var pull githubLandingPull
 	for _, candidate := range pulls {
 		if candidate.State == "open" && opts.External != nil && strconv.Itoa(candidate.Number) != opts.External.ID {
-			return githubLandingPull{}, false, headChanged, refuse(LandRefusalHeadMoved, "the retained publication branch identifies another PR; preserve both references and reconcile before retrying")
+			return githubLandingPull{}, false, headChanged, Refuse(LandRefusalHeadMoved, "the retained publication branch identifies another PR; preserve both references and reconcile before retrying")
 		}
 		if candidate.State == "open" && (candidate.Number <= 0 || candidate.Head.Ref != branch || candidate.Head.Repo.FullName != repository || candidate.Base.Repo.FullName != repository) {
-			return githubLandingPull{}, false, headChanged, refuse(LandRefusalHeadMoved, "an open PR does not identify the configured publication repository and branch; reconcile its delivery identity before retrying")
+			return githubLandingPull{}, false, headChanged, Refuse(LandRefusalHeadMoved, "an open PR does not identify the configured publication repository and branch; reconcile its delivery identity before retrying")
 		}
 		if candidate.State == "open" && candidate.Head.SHA != head && (!exists || candidate.Head.SHA != previous) {
-			return githubLandingPull{}, false, headChanged, refuse(LandRefusalHeadMoved, "the open PR head differs from the observed publication branch; preserve both sources and reconcile before retrying")
+			return githubLandingPull{}, false, headChanged, Refuse(LandRefusalHeadMoved, "the open PR head differs from the observed publication branch; preserve both sources and reconcile before retrying")
 		}
 		if candidate.Base.Ref == base && (candidate.State == "open" || candidate.Head.SHA == head && (candidate.Merged || candidate.MergedAt != "")) {
 			if pull.Number != 0 {
-				return githubLandingPull{}, false, headChanged, refuse(LandRefusalHeadMoved, "multiple PRs match the publication branch; reconcile their delivery identity before retrying publication")
+				return githubLandingPull{}, false, headChanged, Refuse(LandRefusalHeadMoved, "multiple PRs match the publication branch; reconcile their delivery identity before retrying publication")
 			}
 			pull = candidate
 			continue
 		}
 		if candidate.State == "open" {
-			return githubLandingPull{}, false, headChanged, refuse(LandRefusalHeadMoved, "an open PR on the publication branch targets another base; reconcile its delivery identity before retrying publication")
+			return githubLandingPull{}, false, headChanged, Refuse(LandRefusalHeadMoved, "an open PR on the publication branch targets another base; reconcile its delivery identity before retrying publication")
 		}
 	}
 	if opts.External != nil && (pull.Number == 0 || strconv.Itoa(pull.Number) != opts.External.ID || pull.State != "open" || pull.Head.SHA != head && pull.Head.SHA != opts.ExternalHeadSHA) {
@@ -339,7 +340,7 @@ func (l *LocalGit) publishGitHubPull(ctx context.Context, info Info, issue Issue
 			return githubLandingPull{}, false, false, fmt.Errorf("verify preserved publication ancestry: %w", err)
 		}
 		if strings.TrimSpace(common) == head {
-			return githubLandingPull{}, false, false, refuse(LandRefusalHeadMoved, "the published branch contains newer work than the current native head; recover its exact source version before retrying publication")
+			return githubLandingPull{}, false, false, Refuse(LandRefusalHeadMoved, "the published branch contains newer work than the current native head; recover its exact source version before retrying publication")
 		}
 	}
 	if opts.UnresolvedEffect && !exists && len(pulls) == 0 {
@@ -358,7 +359,7 @@ func (l *LocalGit) publishGitHubPull(ctx context.Context, info Info, issue Issue
 		if err := gitexec.PushPublication(ctx, info.Path, destination, head+":refs/heads/"+branch, pushLease); err != nil {
 			observed, _, readErr := githubPublicationBranchHead(ctx, destination, branch)
 			if readErr == nil && observed != head && observed != previous {
-				return githubLandingPull{}, false, headChanged, errors.Join(refuse(LandRefusalHeadMoved, "the publication branch moved during push; rebase before retrying publication"), effect("git_push", "none"))
+				return githubLandingPull{}, false, headChanged, errors.Join(Refuse(LandRefusalHeadMoved, "the publication branch moved during push; rebase before retrying publication"), effect("git_push", "none"))
 			}
 			if readErr != nil {
 				return githubLandingPull{}, false, headChanged, errors.Join(readErr, effect("git_push", "ambiguous"))
@@ -366,7 +367,7 @@ func (l *LocalGit) publishGitHubPull(ctx context.Context, info Info, issue Issue
 			if observed != head {
 				var refusal *LandRefusal
 				if classified := classifyLandingPush(err, branch); errors.As(classified, &refusal) && refusal.Kind == LandRefusalProtected {
-					return githubLandingPull{}, false, headChanged, errors.Join(refuse(LandRefusalProtected, "the runner cannot publish the reviewed attempt branch "+branch+": "+strings.TrimSpace(commandErrorOutput(err))), effect("git_push", "none"))
+					return githubLandingPull{}, false, headChanged, errors.Join(Refuse(LandRefusalProtected, "the runner cannot publish the reviewed attempt branch "+branch+": "+strings.TrimSpace(commandErrorOutput(err))), effect("git_push", "none"))
 				}
 				return githubLandingPull{}, false, headChanged, errors.Join(classifyLandingPush(err, branch), effect("git_push", "ambiguous"))
 			}
@@ -399,7 +400,7 @@ func (l *LocalGit) publishGitHubPull(ctx context.Context, info Info, issue Issue
 	return pull, created, headChanged, nil
 }
 
-func (l *LocalGit) LandChangeViaGitHub(ctx context.Context, info Info, issue Issue, opts LandOptions) (result LandResult, returnErr error) {
+func (h *Host) LandChangeViaGitHub(ctx context.Context, info model.Info, issue Issue, opts LandOptions) (result LandResult, returnErr error) {
 	rebased := false
 	var validation gate.CommandResult
 	var integrated string
@@ -413,16 +414,16 @@ func (l *LocalGit) LandChangeViaGitHub(ctx context.Context, info Info, issue Iss
 			result.Gate = validation
 		}
 	}()
-	normalized, err := l.normalizeInfo(info, issue)
+	normalized, err := h.NormalizeInfo(info)
 	if err != nil {
 		return LandResult{}, err
 	}
-	repository, owner, ok := githubLandingRepository(opts.Repository)
-	if !ok || RepositoryURL(ctx, normalized.Path) != opts.Repository {
-		return LandResult{}, refuse(LandRefusalProtected, "GitHub pull request landing requires the reviewed version and checkout to name the same github.com repository")
+	repository, owner, ok := GitHubLandingRepository(opts.Repository)
+	if !ok || h.RepositoryURL(ctx, normalized.Path) != opts.Repository {
+		return LandResult{}, Refuse(LandRefusalProtected, "GitHub pull request landing requires the reviewed version and checkout to name the same github.com repository")
 	}
 	if opts.GitHubClient == nil {
-		return LandResult{}, refuse(LandRefusalProtected, "GitHub pull request landing requires GitHub authentication on the project runner")
+		return LandResult{}, Refuse(LandRefusalProtected, "GitHub pull request landing requires GitHub authentication on the project runner")
 	}
 	if opts.Method != "squash" && opts.Method != "merge" && opts.Method != "rebase" {
 		return LandResult{}, fmt.Errorf("unsupported merge method %q", opts.Method)
@@ -431,7 +432,7 @@ func (l *LocalGit) LandChangeViaGitHub(ctx context.Context, info Info, issue Iss
 	if remote == "" {
 		remote = defaultGitRemote
 	}
-	release, err := l.acquireSourceOperation(ctx)
+	release, err := h.AcquireSourceOperation(ctx)
 	if err != nil {
 		return LandResult{}, fmt.Errorf("wait for source repository operation: %w", err)
 	}
@@ -445,15 +446,15 @@ func (l *LocalGit) LandChangeViaGitHub(ctx context.Context, info Info, issue Iss
 			return LandResult{}, err
 		}
 	}
-	if err := l.verifyLandingWorktree(ctx, normalized, issue, opts); err != nil {
+	if err := h.VerifyLandingWorktree(ctx, normalized, issue, opts); err != nil {
 		return LandResult{}, err
 	}
 	branch := strings.TrimSpace(normalized.PublishBranch())
 	if branch == "" {
-		return LandResult{}, refuse(LandRefusalProtected, "GitHub pull request landing needs an attempt branch to publish")
+		return LandResult{}, Refuse(LandRefusalProtected, "GitHub pull request landing needs an attempt branch to publish")
 	}
 	if _, err := runGitAt(ctx, normalized.Path, "check-ref-format", "--branch", branch); err != nil {
-		return LandResult{}, refuse(LandRefusalProtected, "the attempt branch is not a valid git branch")
+		return LandResult{}, Refuse(LandRefusalProtected, "the attempt branch is not a valid git branch")
 	}
 	head, err := runGitAt(ctx, normalized.Path, "rev-parse", "HEAD")
 	if err != nil {
@@ -461,7 +462,7 @@ func (l *LocalGit) LandChangeViaGitHub(ctx context.Context, info Info, issue Iss
 	}
 	head = strings.TrimSpace(head)
 	if head != opts.HeadSHA {
-		return LandResult{}, refuse(LandRefusalHeadMoved, "the worktree moved after the reviewed head "+opts.HeadSHA)
+		return LandResult{}, Refuse(LandRefusalHeadMoved, "the worktree moved after the reviewed head "+opts.HeadSHA)
 	}
 	base := strings.TrimSpace(opts.TargetBranch)
 	if base == "" {
@@ -485,11 +486,11 @@ func (l *LocalGit) LandChangeViaGitHub(ctx context.Context, info Info, issue Iss
 		}
 		release()
 		release = nil
-		integrated, checked, err := l.prepareGitHubLanding(ctx, normalized, issue, opts, validatedBase)
+		integrated, checked, err := h.prepareGitHubLanding(ctx, normalized, issue, opts, validatedBase)
 		if err != nil {
 			return "", checked, err
 		}
-		release, err = l.acquireSourceOperation(ctx)
+		release, err = h.AcquireSourceOperation(ctx)
 		if err != nil {
 			return "", checked, fmt.Errorf("wait for source repository operation: %w", err)
 		}
@@ -498,15 +499,15 @@ func (l *LocalGit) LandChangeViaGitHub(ctx context.Context, info Info, issue Iss
 				return "", checked, err
 			}
 		}
-		if err := l.verifyLandingWorktree(ctx, normalized, issue, opts); err != nil {
+		if err := h.VerifyLandingWorktree(ctx, normalized, issue, opts); err != nil {
 			return "", checked, err
 		}
-		current, err := l.Head(ctx, normalized, issue)
+		current, err := h.Head(ctx, normalized)
 		if err != nil {
 			return "", checked, err
 		}
 		if strings.TrimSpace(current) != head {
-			return "", checked, refuse(LandRefusalHeadMoved, "the worktree moved after the reviewed head "+head)
+			return "", checked, Refuse(LandRefusalHeadMoved, "the worktree moved after the reviewed head "+head)
 		}
 		if _, err := runGitAt(ctx, normalized.Path, "fetch", remote, "+refs/heads/"+base+":"+baseRef); err != nil {
 			return "", checked, fmt.Errorf("refresh validated landing base: %w", err)
@@ -538,7 +539,7 @@ func (l *LocalGit) LandChangeViaGitHub(ctx context.Context, info Info, issue Iss
 			return LandResult{}, err
 		}
 		if pull.Head.Ref != githubLandingBranch(normalized, opts) {
-			return LandResult{}, refuse(LandRefusalHeadMoved, "the external pull request branch differs from the landing workspace")
+			return LandResult{}, Refuse(LandRefusalHeadMoved, "the external pull request branch differs from the landing workspace")
 		}
 		if !pull.Merged && pull.MergedAt == "" {
 			if err := resolveLandingReviewThreads(ctx, opts.GitHubClient, repository, pull.Number, head, nil, opts); err != nil {
@@ -556,7 +557,7 @@ func (l *LocalGit) LandChangeViaGitHub(ctx context.Context, info Info, issue Iss
 		}
 	}
 	if opts.External == nil {
-		pull, createdPull, headChanged, err = l.publishGitHubPull(ctx, normalized, issue, opts, repository, owner, remote, branch, head, base)
+		pull, createdPull, headChanged, err = h.publishGitHubPull(ctx, normalized, issue, opts, repository, owner, remote, branch, head, base)
 		if err != nil {
 			return LandResult{}, err
 		}
@@ -573,12 +574,12 @@ func (l *LocalGit) LandChangeViaGitHub(ctx context.Context, info Info, issue Iss
 		}
 	} else {
 		if pull.State != "open" {
-			return LandResult{}, refuse(LandRefusalHeadMoved, "the GitHub pull request no longer names the reviewed head")
+			return LandResult{}, Refuse(LandRefusalHeadMoved, "the GitHub pull request no longer names the reviewed head")
 		}
 		body := tracker.AppendGitHubIssueClosingReferences(pull.Body, opts.SourceIssues)
 		if !createdPull && body != pull.Body {
 			if pull.Head.SHA != head || pull.Head.Ref != githubLandingBranch(normalized, opts) || pull.Head.Repo.FullName != repository || pull.Base.Ref != base || pull.Base.Repo.FullName != repository {
-				return LandResult{}, refuse(LandRefusalHeadMoved, "the GitHub pull request differs from the reviewed delivery source")
+				return LandResult{}, Refuse(LandRefusalHeadMoved, "the GitHub pull request differs from the reviewed delivery source")
 			}
 			if err := githubLandingAPI(ctx, opts.GitHubClient, nil, "PATCH", fmt.Sprintf("repos/%s/pulls/%d", repository, pull.Number), "body="+body); err != nil {
 				return LandResult{}, err
@@ -594,7 +595,7 @@ func (l *LocalGit) LandChangeViaGitHub(ctx context.Context, info Info, issue Iss
 				return result, nil
 			}
 			if result.CI.State == "failure" {
-				return result, refuse(LandRefusalProtected, "required CI failed on "+head+": "+strings.Join(result.CI.FailedChecks, ", "))
+				return result, Refuse(LandRefusalProtected, "required CI failed on "+head+": "+strings.Join(result.CI.FailedChecks, ", "))
 			}
 		}
 		if _, err := runGitAt(ctx, normalized.Path, "fetch", remote, "+refs/heads/"+base+":"+baseRef); err != nil {
@@ -621,7 +622,7 @@ func (l *LocalGit) LandChangeViaGitHub(ctx context.Context, info Info, issue Iss
 		}
 		if err != nil {
 			if githubLandingSourceRefusal(mergePath, err) {
-				verified := l.verifyGitHubLandingSource(ctx, normalized, issue, opts, remote, repository, base, pull.Number, head, baseBefore, err)
+				verified := h.verifyGitHubLandingSource(ctx, normalized, issue, opts, remote, repository, base, pull.Number, head, baseBefore, err)
 				retryHead := head
 				if verified != nil {
 					var refusal *LandRefusal
@@ -659,11 +660,11 @@ func (l *LocalGit) LandChangeViaGitHub(ctx context.Context, info Info, issue Iss
 				merged, err = mergeGitHubLanding(ctx, opts, repository, pull.Number, retryHead)
 				if err != nil {
 					if githubLandingSourceRefusal(mergePath, err) {
-						verified := l.verifyGitHubLandingSource(ctx, normalized, issue, opts, remote, repository, base, pull.Number, retryHead, baseBefore, err)
+						verified := h.verifyGitHubLandingSource(ctx, normalized, issue, opts, remote, repository, base, pull.Number, retryHead, baseBefore, err)
 						if verified != nil {
 							return result, verified
 						}
-						return result, fmt.Errorf("%w: %w", refuse(LandRefusalBaseMoved, "waiting for GitHub to observe the published landing head"), err)
+						return result, fmt.Errorf("%w: %w", Refuse(LandRefusalBaseMoved, "waiting for GitHub to observe the published landing head"), err)
 					}
 					return result, err
 				}
@@ -672,7 +673,7 @@ func (l *LocalGit) LandChangeViaGitHub(ctx context.Context, info Info, issue Iss
 			}
 		}
 		if !merged.Merged {
-			return LandResult{}, refuse(LandRefusalProtected, "GitHub did not merge the pull request; inspect its reviews, checks and branch protection")
+			return LandResult{}, Refuse(LandRefusalProtected, "GitHub did not merge the pull request; inspect its reviews, checks and branch protection")
 		}
 		mergeSHA = merged.SHA
 	}
@@ -712,24 +713,24 @@ func (l *LocalGit) LandChangeViaGitHub(ctx context.Context, info Info, issue Iss
 	return result, nil
 }
 
-func pushReviewedGitHubLanding(ctx context.Context, info Info, opts LandOptions, remote, repository, base string, number int, head, integrated string) (githubLandingMerge, error) {
+func pushReviewedGitHubLanding(ctx context.Context, info model.Info, opts LandOptions, remote, repository, base string, number int, head, integrated string) (githubLandingMerge, error) {
 	var merged githubLandingMerge
 	if opts.External == nil || opts.Authorize == nil {
-		return merged, refuse(LandRefusalProtected, "release landing requires an associated PR and current execution authority")
+		return merged, Refuse(LandRefusalProtected, "release landing requires an associated PR and current execution authority")
 	}
 	parents, err := runGitAt(ctx, info.Path, "rev-list", "--parents", "-n", "1", head)
 	if err != nil {
 		return merged, err
 	}
 	if strings.Join(strings.Fields(parents), " ") != head+" "+opts.ExpectedBaseSHA {
-		return merged, refuse(LandRefusalHeadMoved, "the release pick must be one commit on its reviewed base")
+		return merged, Refuse(LandRefusalHeadMoved, "the release pick must be one commit on its reviewed base")
 	}
 	pull, err := readExternalLandingPull(ctx, opts.GitHubClient, opts.Repository, opts.External, head, base)
 	if err != nil {
 		return merged, err
 	}
 	if pull.Number != number || pull.State != "open" || pull.Merged || pull.MergedAt != "" || pull.Head.Ref != githubLandingBranch(info, opts) || pull.Base.SHA != opts.ExpectedBaseSHA {
-		return merged, refuse(LandRefusalHeadMoved, "the associated release PR changed before landing")
+		return merged, Refuse(LandRefusalHeadMoved, "the associated release PR changed before landing")
 	}
 	if err := resolveLandingReviewThreads(ctx, opts.GitHubClient, repository, number, head, nil, opts); err != nil {
 		return merged, err
@@ -752,7 +753,7 @@ func pushReviewedGitHubLanding(ctx context.Context, info Info, opts LandOptions,
 		classified := classifyLandingPush(err, base)
 		var refusal *LandRefusal
 		if errors.As(classified, &refusal) && refusal.Kind == LandRefusalProtected {
-			return merged, refuse(LandRefusalProtected, "repository protections refused the atomic release landing: "+strings.TrimSpace(commandErrorOutput(err)))
+			return merged, Refuse(LandRefusalProtected, "repository protections refused the atomic release landing: "+strings.TrimSpace(commandErrorOutput(err)))
 		}
 		return merged, classified
 	}
@@ -782,7 +783,7 @@ func verifyReviewedGitHubLanding(ctx context.Context, path, head, mergeSHA, base
 		return &LandRefusal{Kind: LandRefusalBaseMoved, BaseSHA: strings.TrimSpace(parent), Reason: "the merged release base differs from the reviewed version"}
 	}
 	if _, err := runGitAt(ctx, path, "diff", "--quiet", head, mergeSHA, "--"); err != nil {
-		return refuse(LandRefusalHeadMoved, "the merged release tree differs from the reviewed version")
+		return Refuse(LandRefusalHeadMoved, "the merged release tree differs from the reviewed version")
 	}
 	return nil
 }
@@ -801,7 +802,7 @@ func githubLandingChecks(ctx context.Context, opts LandOptions, repository strin
 		return nil, err
 	}
 	if pull.Number != number || pull.State != "open" || pull.Merged || pull.MergedAt != "" || pull.Head.SHA != head || pull.Head.Ref != branch || pull.Head.Repo.FullName != repository || pull.Base.Ref != base || pull.Base.Repo.FullName != repository {
-		return nil, refuse(LandRefusalHeadMoved, "the GitHub pull request differs from the reviewed delivery source")
+		return nil, Refuse(LandRefusalHeadMoved, "the GitHub pull request differs from the reviewed delivery source")
 	}
 	receipt, err := github.ReadLandingChecks(ctx, githubLandingClient{opts.GitHubClient}, repository, head, opts.RequiredStatusChecks)
 	if err != nil {
@@ -853,33 +854,33 @@ func githubLandingChecks(ctx context.Context, opts LandOptions, repository strin
 	return receipt, nil
 }
 
-func (l *LocalGit) prepareGitHubLanding(ctx context.Context, info Info, issue Issue, opts LandOptions, base string) (string, gate.CommandResult, error) {
-	release, err := l.acquireSourceOperation(ctx)
+func (h *Host) prepareGitHubLanding(ctx context.Context, info model.Info, issue Issue, opts LandOptions, base string) (string, gate.CommandResult, error) {
+	release, err := h.AcquireSourceOperation(ctx)
 	if err != nil {
 		return "", gate.CommandResult{}, fmt.Errorf("wait for source repository operation: %w", err)
 	}
-	staging := filepath.Join(l.root, "landing-"+info.Key)
+	staging := filepath.Join(h.Root, "landing-"+info.Key)
 	defer func() {
 		if release == nil {
 			var err error
-			release, err = l.acquireSourceOperation(context.WithoutCancel(ctx))
+			release, err = h.AcquireSourceOperation(context.WithoutCancel(ctx))
 			if err != nil {
-				l.logger.Warn("landing worktree left behind", "path", staging, "error", err)
+				h.Logger.Warn("landing worktree left behind", "path", staging, "error", err)
 				return
 			}
 		}
 		defer release()
-		if err := l.removeLandingWorktree(context.WithoutCancel(ctx), l.sourceRoot, staging); err != nil {
-			l.logger.Warn("landing worktree left behind", "path", staging, "error", err)
+		if err := h.RemoveLandingWorktree(context.WithoutCancel(ctx), h.SourceRoot, staging); err != nil {
+			h.Logger.Warn("landing worktree left behind", "path", staging, "error", err)
 		}
 	}()
-	if err := l.removeLandingWorktree(context.WithoutCancel(ctx), l.sourceRoot, staging); err != nil {
+	if err := h.RemoveLandingWorktree(context.WithoutCancel(ctx), h.SourceRoot, staging); err != nil {
 		return "", gate.CommandResult{}, err
 	}
 	if _, err := runGitAt(ctx, info.Path, "worktree", "add", "--detach", staging, base); err != nil {
 		return "", gate.CommandResult{}, fmt.Errorf("add landing validation worktree: %w", err)
 	}
-	head, err := l.combine(ctx, staging, opts.Method, opts.HeadSHA, base, opts.Message)
+	head, err := h.combine(ctx, staging, opts.Method, opts.HeadSHA, base, opts.Message)
 	if err != nil {
 		return "", gate.CommandResult{}, err
 	}
@@ -888,13 +889,13 @@ func (l *LocalGit) prepareGitHubLanding(ctx context.Context, info Info, issue Is
 	validationInfo.Created = true
 	release()
 	release = nil
-	if err := l.executeHook(ctx, "after_create", l.hooks.AfterCreate, validationInfo, issue); err != nil {
+	if err := h.ExecuteHook(ctx, "after_create", h.AfterCreateHook, validationInfo); err != nil {
 		return "", gate.CommandResult{}, err
 	}
-	if err := l.executeHook(ctx, "before_run", l.hooks.BeforeRun, validationInfo, issue); err != nil {
+	if err := h.ExecuteHook(ctx, "before_run", h.BeforeRunHook, validationInfo); err != nil {
 		return "", gate.CommandResult{}, err
 	}
-	validation, err := l.validateLanding(ctx, validationInfo, issue, opts.ValidationCommand, head, base)
+	validation, err := h.validateLanding(ctx, validationInfo, issue, opts.ValidationCommand, head, base)
 	return head, validation, err
 }
 
@@ -956,11 +957,11 @@ func githubLandingMergedCommit(ctx context.Context, client GitHubRESTClient, rep
 		return "", fmt.Errorf("read already merged pull request commit: %w", err)
 	}
 	if result.Repository == nil || result.Repository.NameWithOwner != repository || result.Repository.PullRequest == nil {
-		return "", refuse(LandRefusalProtected, "the merged pull request repository differs from the authorized landing source")
+		return "", Refuse(LandRefusalProtected, "the merged pull request repository differs from the authorized landing source")
 	}
 	pull := result.Repository.PullRequest
 	if pull.Number != number || !pull.Merged || pull.HeadRefOID != head || pull.HeadRefName != branch || pull.BaseRefName != base || pull.HeadRepository == nil || pull.HeadRepository.NameWithOwner != repository {
-		return "", refuse(LandRefusalHeadMoved, "the merged pull request no longer names the reviewed source")
+		return "", Refuse(LandRefusalHeadMoved, "the merged pull request no longer names the reviewed source")
 	}
 	if pull.MergeCommit == nil || !validLandingHead(pull.MergeCommit.OID) {
 		return "", errors.New("GitHub reported a merged pull request without a merge commit")
@@ -968,14 +969,14 @@ func githubLandingMergedCommit(ctx context.Context, client GitHubRESTClient, rep
 	return pull.MergeCommit.OID, nil
 }
 
-func githubLandingBranch(info Info, opts LandOptions) string {
+func githubLandingBranch(info model.Info, opts LandOptions) string {
 	if opts.External != nil && info.ReviewBranch != "" {
 		return info.ReviewBranch
 	}
 	return info.PublishBranch()
 }
 
-func (l *LocalGit) verifyGitHubLandingSource(ctx context.Context, info Info, issue Issue, opts LandOptions, remote, repository, base string, number int, publishedHead, validatedBase string, refusal error) error {
+func (h *Host) verifyGitHubLandingSource(ctx context.Context, info model.Info, issue Issue, opts LandOptions, remote, repository, base string, number int, publishedHead, validatedBase string, refusal error) error {
 	branch := githubLandingBranch(info, opts)
 	var pull githubLandingPull
 	if err := githubLandingAPI(ctx, opts.GitHubClient, &pull, "GET", fmt.Sprintf("repos/%s/pulls/%d", repository, number)); err != nil {
@@ -986,7 +987,7 @@ func (l *LocalGit) verifyGitHubLandingSource(ctx context.Context, info Info, iss
 		pull.Base.Ref != base || pull.Base.Repo.FullName != repository || !validLandingHead(pull.Base.SHA) {
 		return fmt.Errorf("landing projection does not identify the current reviewed source: %w", refusal)
 	}
-	if err := l.verifyLandingWorktree(ctx, info, issue, opts); err != nil {
+	if err := h.VerifyLandingWorktree(ctx, info, issue, opts); err != nil {
 		return errors.Join(err, refusal)
 	}
 	head, err := runGitAt(ctx, info.Path, "rev-parse", "HEAD")
@@ -994,7 +995,7 @@ func (l *LocalGit) verifyGitHubLandingSource(ctx context.Context, info Info, iss
 		return errors.Join(refusal, err)
 	}
 	if strings.TrimSpace(head) != opts.HeadSHA {
-		return errors.Join(refuse(LandRefusalHeadMoved, "the worktree moved after the reviewed head "+opts.HeadSHA), refusal)
+		return errors.Join(Refuse(LandRefusalHeadMoved, "the worktree moved after the reviewed head "+opts.HeadSHA), refusal)
 	}
 	baseRef := "refs/remotes/" + remote + "/" + base
 	if _, err := runGitAt(ctx, info.Path, "fetch", remote, "+refs/heads/"+base+":"+baseRef); err != nil {
@@ -1022,7 +1023,7 @@ func (l *LocalGit) verifyGitHubLandingSource(ctx context.Context, info Info, iss
 	if current["refs/heads/"+base] != fetched || pull.Head.SHA != publishedHead {
 		var status *github.StatusError
 		if errors.As(refusal, &status) && status.StatusCode == http.StatusConflict {
-			return fmt.Errorf("%w: %w", refuse(LandRefusalBaseMoved, "waiting for GitHub to observe the current landing head and base"), refusal)
+			return fmt.Errorf("%w: %w", Refuse(LandRefusalBaseMoved, "waiting for GitHub to observe the current landing head and base"), refusal)
 		}
 		return fmt.Errorf("landing projection does not identify the current reviewed source: %w", refusal)
 	}
@@ -1037,11 +1038,11 @@ func (l *LocalGit) verifyGitHubLandingSource(ctx context.Context, info Info, iss
 		}
 		return fmt.Errorf("source merge of reviewed head %s into %s at %s is clean: %w", opts.HeadSHA, base, fetched, refusal)
 	}
-	var commandErr *CommandError
+	var commandErr *gitexec.CommandError
 	if errors.As(err, &commandErr) && commandErr.ExitCode == 1 {
 		var status *github.StatusError
 		if errors.As(refusal, &status) {
-			return refuse(LandRefusalConflict, fmt.Sprintf("GitHub refused the pull request merge: %v; source merge of reviewed head %s into %s at %s conflicts: %s", status, opts.HeadSHA, base, fetched, strings.TrimSpace(commandErrorOutput(err))))
+			return Refuse(LandRefusalConflict, fmt.Sprintf("GitHub refused the pull request merge: %v; source merge of reviewed head %s into %s at %s conflicts: %s", status, opts.HeadSHA, base, fetched, strings.TrimSpace(commandErrorOutput(err))))
 		}
 	}
 	return errors.Join(refusal, fmt.Errorf("inspect refused landing source merge: %w", err))
@@ -1077,34 +1078,34 @@ func readExternalLandingPull(ctx context.Context, client GitHubRESTClient, repos
 		return pull, err
 	}
 	if pull.Head.SHA != head || pull.Head.Ref == "" || pull.State != "open" && !pull.Merged && pull.MergedAt == "" {
-		return pull, refuse(LandRefusalHeadMoved, "the external pull request no longer names the reviewed head")
+		return pull, Refuse(LandRefusalHeadMoved, "the external pull request no longer names the reviewed head")
 	}
 	return pull, nil
 }
 
 func readExternalGitHubPull(ctx context.Context, client GitHubRESTClient, repositoryURL string, external *tracker.ChangeExternalReference, base string) (githubLandingPull, error) {
-	repository, _, ok := githubLandingRepository(repositoryURL)
+	repository, _, ok := GitHubLandingRepository(repositoryURL)
 	if !ok || external.Provider != "github" {
-		return githubLandingPull{}, refuse(LandRefusalProtected, "the external pull request must belong to the reviewed GitHub repository")
+		return githubLandingPull{}, Refuse(LandRefusalProtected, "the external pull request must belong to the reviewed GitHub repository")
 	}
 	number, err := strconv.Atoi(external.ID)
 	if err != nil || number <= 0 || strconv.Itoa(number) != external.ID || external.URL != repositoryURL+"/pull/"+external.ID {
-		return githubLandingPull{}, refuse(LandRefusalProtected, "the external pull request identity must match the reviewed repository")
+		return githubLandingPull{}, Refuse(LandRefusalProtected, "the external pull request identity must match the reviewed repository")
 	}
 	if client == nil {
-		return githubLandingPull{}, refuse(LandRefusalProtected, "GitHub pull request landing requires GitHub authentication on the project runner")
+		return githubLandingPull{}, Refuse(LandRefusalProtected, "GitHub pull request landing requires GitHub authentication on the project runner")
 	}
 	var pull githubLandingPull
 	if err := githubLandingAPI(ctx, client, &pull, "GET", fmt.Sprintf("repos/%s/pulls/%d", repository, number)); err != nil {
 		return pull, err
 	}
 	if pull.Number != number || pull.Base.Repo.FullName != repository || pull.Head.Repo.FullName != repository || pull.Base.Ref != base {
-		return pull, refuse(LandRefusalProtected, fmt.Sprintf("external PR identity mismatch: expected number=%d repository=%s target=%s; observed number=%d head_repository=%s base_repository=%s target=%s; preserve source and reconcile the recorded PR before retrying", number, repository, base, pull.Number, pull.Head.Repo.FullName, pull.Base.Repo.FullName, pull.Base.Ref))
+		return pull, Refuse(LandRefusalProtected, fmt.Sprintf("external PR identity mismatch: expected number=%d repository=%s target=%s; observed number=%d head_repository=%s base_repository=%s target=%s; preserve source and reconcile the recorded PR before retrying", number, repository, base, pull.Number, pull.Head.Repo.FullName, pull.Base.Repo.FullName, pull.Base.Ref))
 	}
 	return pull, nil
 }
 
-func githubLandingRepository(repository string) (name, owner string, ok bool) {
+func GitHubLandingRepository(repository string) (name, owner string, ok bool) {
 	parsed, err := url.Parse(repository)
 	if err != nil || parsed.Scheme != "https" || parsed.Host != "github.com" || parsed.RawQuery != "" || parsed.Fragment != "" || parsed.User != nil || parsed.EscapedPath() != parsed.Path {
 		return "", "", false
@@ -1137,13 +1138,13 @@ func githubLandingREST(ctx context.Context, client GitHubRESTClient, method, pat
 	err = github.ClassifyPullRequestMergeError(method, path, err)
 	if errors.Is(err, connector.ErrPullRequestBaseOutOfDate) {
 		return fmt.Errorf("GitHub refused %s %s: %w: %w", method, path,
-			refuse(LandRefusalBaseMoved, "GitHub refused the reviewed head merge because the base branch advanced"), err)
+			Refuse(LandRefusalBaseMoved, "GitHub refused the reviewed head merge because the base branch advanced"), err)
 	}
 	var status *github.StatusError
 	if errors.As(err, &status) {
 		if method == http.MethodPut && githubLandingMergePath(path) {
 			if status.StatusCode == http.StatusConflict {
-				return fmt.Errorf("%w: %w", refuse(LandRefusalHeadMoved, "GitHub refused the reviewed head merge: "+status.Error()), err)
+				return fmt.Errorf("%w: %w", Refuse(LandRefusalHeadMoved, "GitHub refused the reviewed head merge: "+status.Error()), err)
 			}
 			if status.StatusCode == http.StatusMethodNotAllowed {
 				var response struct {
@@ -1152,21 +1153,21 @@ func githubLandingREST(ctx context.Context, client GitHubRESTClient, method, pat
 				if decodeErr := json.Unmarshal([]byte(status.Body), &response); decodeErr == nil {
 					message := strings.ToLower(response.Message)
 					if strings.Contains(message, "conversation") && strings.Contains(message, "resolved") {
-						return refuse(LandRefusalProtected, ReviewConversationsRefusalText+" GitHub refused the reviewed head merge: "+status.Error())
+						return Refuse(LandRefusalProtected, ReviewConversationsRefusalText+" GitHub refused the reviewed head merge: "+status.Error())
 					}
 					if strings.Contains(message, "pull request is closed") || strings.Contains(message, "pull request is not open") {
-						return refuse(LandRefusalHeadMoved, "GitHub refused the reviewed head merge: "+status.Error())
+						return Refuse(LandRefusalHeadMoved, "GitHub refused the reviewed head merge: "+status.Error())
 					}
 					if GitHubLandingMergeabilityRefusal(method, path, err) {
 						return fmt.Errorf("GitHub refused %s %s: %w: %w", method, path,
-							refuse(LandRefusalBaseMoved, "the pull request mergeability projection requires current source verification"), err)
+							Refuse(LandRefusalBaseMoved, "the pull request mergeability projection requires current source verification"), err)
 					}
 				}
 			}
 		}
 		switch status.StatusCode {
 		case http.StatusUnauthorized, http.StatusForbidden, http.StatusMethodNotAllowed, http.StatusUnprocessableEntity:
-			return refuse(LandRefusalProtected, "GitHub refused the pull request operation: "+status.Error()+". Resolve its authentication, reviews, checks or branch protection, then approve the Change Request again.")
+			return Refuse(LandRefusalProtected, "GitHub refused the pull request operation: "+status.Error()+". Resolve its authentication, reviews, checks or branch protection, then approve the Change Request again.")
 		}
 		if status.StatusCode >= http.StatusInternalServerError && status.StatusCode <= 599 {
 			return forgeavailability.NewError(forgeavailability.Scope{Host: "github.com", Operation: "github.update_pull_request " + path}, forgeavailability.ClassServer, err)

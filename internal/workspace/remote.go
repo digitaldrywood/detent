@@ -1,7 +1,6 @@
 package workspace
 
 import (
-	"cmp"
 	"context"
 
 	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
@@ -30,13 +29,4 @@ func verifyPublicationRemote(ctx context.Context, path, remote, repository strin
 		return refuse(LandRefusalProtected, err.Error())
 	}
 	return nil
-}
-
-func (opts LandOptions) publicationRepository(ctx context.Context) string {
-	return gitexec.PublicationRepository(ctx, "", cmp.Or(opts.PublicationRepository, opts.Repository))
-}
-
-func landingPublicationRepository(ctx context.Context, path, remote string, opts LandOptions) (string, error) {
-	repository := opts.publicationRepository(ctx)
-	return repository, verifyPublicationRemote(ctx, path, remote, repository)
 }

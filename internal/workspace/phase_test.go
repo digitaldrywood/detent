@@ -107,6 +107,7 @@ func addPhaseFixtureAlternate(t *testing.T, f landingFixture) {
 }
 
 func TestItemPhasePushRefusesDivergentRemote(t *testing.T) {
+	t.Run("publish phase from isolated Git metadata", verifyPhasePublication)
 	f := newLandingFixture(t)
 	f.issue.PublicationRepository = f.remote
 	ref := "refs/heads/" + f.info.PublishBranch()

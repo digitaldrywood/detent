@@ -1,4 +1,4 @@
-package workspace
+package landing
 
 import (
 	"context"
@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/gate"
+	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
+	"github.com/digitaldrywood/detent/internal/workspace/internal/model"
 )
 
 var ErrLandingConflictUnresolved = errors.New("unresolved conflicts")
@@ -24,12 +26,12 @@ type LandingResolution struct {
 }
 
 type LandingConflictResolver interface {
-	InspectLandingConflict(context.Context, Info, Issue, LandOptions) (string, bool, error)
-	ResolveLandingConflict(context.Context, Info, Issue, LandOptions, func(context.Context, string, []string) error) (LandingResolution, error)
+	InspectLandingConflict(context.Context, model.Info, Issue, LandOptions) (string, bool, error)
+	ResolveLandingConflict(context.Context, model.Info, Issue, LandOptions, func(context.Context, string, []string) error) (LandingResolution, error)
 }
 
-func (l *LocalGit) InspectLandingConflict(ctx context.Context, info Info, issue Issue, opts LandOptions) (string, bool, error) {
-	info, err := l.normalizeInfo(info, issue)
+func (h *Host) InspectLandingConflict(ctx context.Context, info model.Info, issue Issue, opts LandOptions) (string, bool, error) {
+	info, err := h.NormalizeInfo(info)
 	if err != nil {
 		return "", false, err
 	}
@@ -38,12 +40,12 @@ func (l *LocalGit) InspectLandingConflict(ctx context.Context, info Info, issue 
 			return "", false, err
 		}
 	}
-	release, err := l.acquireSourceOperation(ctx)
+	release, err := h.AcquireSourceOperation(ctx)
 	if err != nil {
 		return "", false, err
 	}
 	defer release()
-	if err := l.verifyLandingWorktree(ctx, info, issue, opts); err != nil {
+	if err := h.VerifyLandingWorktree(ctx, info, issue, opts); err != nil {
 		return "", false, err
 	}
 	head, err := runGitAt(ctx, info.Path, "rev-parse", "HEAD")
@@ -51,7 +53,7 @@ func (l *LocalGit) InspectLandingConflict(ctx context.Context, info Info, issue 
 		return "", false, err
 	}
 	if strings.TrimSpace(head) != opts.HeadSHA {
-		return "", false, refuse(LandRefusalHeadMoved, "landing inspection requires the reviewed head")
+		return "", false, Refuse(LandRefusalHeadMoved, "landing inspection requires the reviewed head")
 	}
 	remote := opts.Remote
 	if remote == "" {
@@ -59,17 +61,17 @@ func (l *LocalGit) InspectLandingConflict(ctx context.Context, info Info, issue 
 	}
 	target := opts.TargetBranch
 	if target == "" {
-		target, err = remoteDefaultBranch(ctx, info.Path, remote)
+		target, err = gitexec.RemoteDefaultBranch(ctx, info.Path, remote)
 		if err != nil {
 			return "", false, err
 		}
 	}
-	base, exists, err := remoteBranchHead(ctx, info.Path, remote, target)
+	base, exists, err := gitexec.RemoteBranchHead(ctx, info.Path, remote, target)
 	if err != nil {
 		return "", false, err
 	}
 	if !exists {
-		return "", false, refuse(LandRefusalMissingHead, "the integration branch is unavailable")
+		return "", false, Refuse(LandRefusalMissingHead, "the integration branch is unavailable")
 	}
 	if _, err := runGitAt(ctx, info.Path, "fetch", "--no-tags", "--no-write-fetch-head", remote, base); err != nil {
 		return "", false, err
@@ -92,7 +94,7 @@ func (l *LocalGit) InspectLandingConflict(ctx context.Context, info Info, issue 
 	if ctx.Err() != nil {
 		return base, false, ctx.Err()
 	}
-	var command *CommandError
+	var command *gitexec.CommandError
 	if errors.As(err, &command) && command.ExitCode == 1 {
 		tree, _, _ := strings.Cut(command.Output, "\n")
 		if validLandingHead(strings.TrimSpace(tree)) {
@@ -102,8 +104,8 @@ func (l *LocalGit) InspectLandingConflict(ctx context.Context, info Info, issue 
 	return base, false, err
 }
 
-func (l *LocalGit) ResolveLandingConflict(ctx context.Context, info Info, issue Issue, opts LandOptions, resolve func(context.Context, string, []string) error) (result LandingResolution, resultErr error) {
-	info, err := l.normalizeInfo(info, issue)
+func (h *Host) ResolveLandingConflict(ctx context.Context, info model.Info, issue Issue, opts LandOptions, resolve func(context.Context, string, []string) error) (result LandingResolution, resultErr error) {
+	info, err := h.NormalizeInfo(info)
 	if err != nil {
 		return result, err
 	}
@@ -112,7 +114,7 @@ func (l *LocalGit) ResolveLandingConflict(ctx context.Context, info Info, issue 
 			return result, err
 		}
 	}
-	release, err := l.acquireSourceOperation(ctx)
+	release, err := h.AcquireSourceOperation(ctx)
 	if err != nil {
 		return result, err
 	}
@@ -122,7 +124,7 @@ func (l *LocalGit) ResolveLandingConflict(ctx context.Context, info Info, issue 
 		}
 	}()
 
-	if err := l.verifyLandingWorktree(ctx, info, issue, opts); err != nil {
+	if err := h.VerifyLandingWorktree(ctx, info, issue, opts); err != nil {
 		return result, err
 	}
 	head, err := runGitAt(ctx, info.Path, "rev-parse", "HEAD")
@@ -130,7 +132,7 @@ func (l *LocalGit) ResolveLandingConflict(ctx context.Context, info Info, issue 
 		return result, err
 	}
 	if strings.TrimSpace(head) != opts.HeadSHA {
-		return result, refuse(LandRefusalHeadMoved, "merge resolution requires the reviewed head")
+		return result, Refuse(LandRefusalHeadMoved, "merge resolution requires the reviewed head")
 	}
 	remote := opts.Remote
 	if remote == "" {
@@ -138,7 +140,7 @@ func (l *LocalGit) ResolveLandingConflict(ctx context.Context, info Info, issue 
 	}
 	target := opts.TargetBranch
 	if target == "" {
-		target, err = remoteDefaultBranch(ctx, info.Path, remote)
+		target, err = gitexec.RemoteDefaultBranch(ctx, info.Path, remote)
 		if err != nil {
 			return result, err
 		}
@@ -155,7 +157,7 @@ func (l *LocalGit) ResolveLandingConflict(ctx context.Context, info Info, issue 
 	if opts.ExpectedBaseSHA != "" && result.BaseSHA != opts.ExpectedBaseSHA {
 		return result, &LandRefusal{Kind: LandRefusalBaseMoved, BaseSHA: result.BaseSHA, TargetBranch: target, Reason: "the integration base changed after conflict inspection"}
 	}
-	path := filepath.Join(l.root, "resolution-"+info.Key)
+	path := filepath.Join(h.Root, "resolution-"+info.Key)
 	if _, err := runGitAt(ctx, info.Path, "worktree", "add", "--detach", path, result.BaseSHA); err != nil {
 		return result, err
 	}
@@ -164,13 +166,13 @@ func (l *LocalGit) ResolveLandingConflict(ctx context.Context, info Info, issue 
 		defer cancel()
 		if release == nil {
 			var lockErr error
-			release, lockErr = l.acquireSourceOperation(cleanupCtx)
+			release, lockErr = h.AcquireSourceOperation(cleanupCtx)
 			if lockErr != nil {
 				resultErr = errors.Join(resultErr, lockErr)
 				return
 			}
 		}
-		resultErr = errors.Join(resultErr, l.removeLandingWorktree(cleanupCtx, l.sourceRoot, path))
+		resultErr = errors.Join(resultErr, h.RemoveLandingWorktree(cleanupCtx, h.SourceRoot, path))
 	}()
 	_, mergeErr := runGitAt(ctx, path, "-c", "rerere.enabled=false", "merge", "--squash", "--no-commit", opts.HeadSHA)
 	conflicts, err := runGitAt(ctx, path, "diff", "--name-only", "--diff-filter=U", "-z")
@@ -197,45 +199,45 @@ func (l *LocalGit) ResolveLandingConflict(ctx context.Context, info Info, issue 
 		return result, err
 	}
 	if strings.TrimSpace(currentHead) != result.BaseSHA {
-		return result, fmt.Errorf("%w: resolution changed the integration base", ErrMergeResolutionInvalid)
+		return result, fmt.Errorf("%w: resolution changed the integration base", model.ErrMergeResolutionInvalid)
 	}
 	remaining, err := runGitAt(ctx, path, "diff", "--name-only", "--diff-filter=U", "-z")
 	if err != nil {
 		return result, err
 	}
 	if remaining != "" {
-		return result, fmt.Errorf("%w: %w", ErrMergeResolutionInvalid, ErrLandingConflictUnresolved)
+		return result, fmt.Errorf("%w: %w", model.ErrMergeResolutionInvalid, ErrLandingConflictUnresolved)
 	}
 	if _, err := runGitAt(ctx, path, "diff", "--quiet"); err != nil {
-		return result, fmt.Errorf("%w: resolution must be staged", ErrMergeResolutionInvalid)
+		return result, fmt.Errorf("%w: resolution must be staged", model.ErrMergeResolutionInvalid)
 	}
 	untracked, err := runGitAt(ctx, path, "ls-files", "--others", "--exclude-standard", "-z")
 	if err != nil {
 		return result, err
 	}
 	if untracked != "" {
-		return result, fmt.Errorf("%w: resolution left untracked source", ErrMergeResolutionInvalid)
+		return result, fmt.Errorf("%w: resolution left untracked source", model.ErrMergeResolutionInvalid)
 	}
 	after, err := runGitAt(ctx, path, "ls-files", "--stage", "-z")
 	if err != nil {
 		return result, err
 	}
 	if !landingResolutionScope(before, after, result.ConflictFiles) {
-		return result, fmt.Errorf("%w: resolution changed nonconflicting files", ErrMergeResolutionInvalid)
+		return result, fmt.Errorf("%w: resolution changed nonconflicting files", model.ErrMergeResolutionInvalid)
 	}
 	if opts.PreserveSourceHistory {
 		tree, err := runGitAt(ctx, path, "write-tree")
 		if err != nil {
 			return result, err
 		}
-		resolved, err := l.runCommit(ctx, path, nil, "commit-tree", strings.TrimSpace(tree), "-p", result.BaseSHA, "-p", opts.HeadSHA, "-m", opts.Message)
+		resolved, err := h.RunCommit(ctx, path, nil, "commit-tree", strings.TrimSpace(tree), "-p", result.BaseSHA, "-p", opts.HeadSHA, "-m", opts.Message)
 		if err != nil {
 			return result, err
 		}
 		if _, err := runGitAt(ctx, path, "update-ref", "HEAD", strings.TrimSpace(resolved), result.BaseSHA); err != nil {
 			return result, err
 		}
-	} else if _, err := l.runCommit(ctx, path, nil, "-c", "core.hooksPath="+os.DevNull, "commit", "-m", opts.Message); err != nil {
+	} else if _, err := h.RunCommit(ctx, path, nil, "-c", "core.hooksPath="+os.DevNull, "commit", "-m", opts.Message); err != nil {
 		return result, err
 	}
 	resolved, err := runGitAt(ctx, path, "rev-parse", "HEAD")
@@ -249,31 +251,31 @@ func (l *LocalGit) ResolveLandingConflict(ctx context.Context, info Info, issue 
 	}
 	validationInfo := info
 	validationInfo.Path = path
-	result.Gate, err = l.validateLanding(ctx, validationInfo, issue, opts.ValidationCommand, result.HeadSHA, result.BaseSHA)
+	result.Gate, err = h.validateLanding(ctx, validationInfo, issue, opts.ValidationCommand, result.HeadSHA, result.BaseSHA)
 	if err != nil {
 		return result, err
 	}
 	if _, err := runGitAt(ctx, path, "diff", "--quiet", "HEAD"); err != nil {
-		return result, fmt.Errorf("%w: gate changed the resolution", ErrMergeResolutionInvalid)
+		return result, fmt.Errorf("%w: gate changed the resolution", model.ErrMergeResolutionInvalid)
 	}
 	currentHead, err = runGitAt(ctx, path, "rev-parse", "HEAD")
 	if err != nil {
 		return result, err
 	}
 	if strings.TrimSpace(currentHead) != result.HeadSHA {
-		return result, fmt.Errorf("%w: gate changed the resolution head", ErrMergeResolutionInvalid)
+		return result, fmt.Errorf("%w: gate changed the resolution head", model.ErrMergeResolutionInvalid)
 	}
 	if opts.Authorize != nil {
 		if err := opts.Authorize(ctx); err != nil {
 			return result, err
 		}
 	}
-	release, err = l.acquireSourceOperation(ctx)
+	release, err = h.AcquireSourceOperation(ctx)
 	if err != nil {
 		return result, err
 	}
 
-	if err := l.verifyLandingWorktree(ctx, info, issue, opts); err != nil {
+	if err := h.VerifyLandingWorktree(ctx, info, issue, opts); err != nil {
 		return result, err
 	}
 	currentHead, err = runGitAt(ctx, info.Path, "rev-parse", "HEAD")
@@ -281,7 +283,7 @@ func (l *LocalGit) ResolveLandingConflict(ctx context.Context, info Info, issue 
 		return result, err
 	}
 	if strings.TrimSpace(currentHead) != opts.HeadSHA {
-		return result, refuse(LandRefusalHeadMoved, "reviewed source moved during merge resolution")
+		return result, Refuse(LandRefusalHeadMoved, "reviewed source moved during merge resolution")
 	}
 	if !result.Unchanged {
 		if _, err := runGitAt(ctx, info.Path, "reset", "--hard", result.HeadSHA); err != nil {

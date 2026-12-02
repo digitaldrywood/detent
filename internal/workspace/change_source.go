@@ -276,10 +276,6 @@ func CaptureChangeSource(ctx context.Context, dir, base, head string) (tracker.C
 func VerifyChangeSource(ctx context.Context, source tracker.ChangeSource, bundle []byte) error {
 	return changesource.Verify(ctx, source, bundle)
 }
-func changeSourcePackBudget(ctx context.Context, pack []byte) error {
-	return changesource.PackBudget(ctx, pack)
-}
-
 func verifyChangeBundle(ctx context.Context, dir, path string) error {
 	return changesource.VerifyBundle(ctx, dir, path)
 }

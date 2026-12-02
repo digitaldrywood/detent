@@ -14,10 +14,12 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/gotestreceipt"
+	"github.com/digitaldrywood/detent/internal/testenv"
 )
 
 func TestMain(m *testing.M) {
@@ -2073,4 +2075,159 @@ func TestWorkerArtifactCleanupRootScratchBases(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRollbackNoChangeReviewWorktree(t *testing.T) {
+	t.Parallel()
+	addSentinel := errors.New("worktree add interrupted")
+	rmSentinel := errors.New("worktree remove refused")
+	for _, tc := range []struct {
+		name           string
+		failRemove     bool
+		wantScratchDir bool
+	}{
+		{name: "successful rollback removes registration and scratch"},
+		{name: "failed remove preserves scratch and joins both errors", failRemove: true, wantScratchDir: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fixture := newLandingFixture(t)
+			scratch, err := os.MkdirTemp(fixture.backend.root, "nochange-review-*")
+			if err != nil {
+				t.Fatal(err)
+			}
+			basePath := filepath.Join(scratch, filepath.Base(fixture.info.Path))
+			runGit(t, fixture.source, "worktree", "add", "--detach", basePath, "HEAD")
+			rmFn := func(ctx context.Context, path string) error {
+				if tc.failRemove {
+					return rmSentinel
+				}
+				return fixture.backend.removeLandingWorktree(ctx, fixture.source, path)
+			}
+			gotErr := rollbackNoChangeReviewWorktree(t.Context(), basePath, scratch, addSentinel, rmFn)
+			if !errors.Is(gotErr, addSentinel) {
+				t.Fatalf("error = %v, want addSentinel", gotErr)
+			}
+			if tc.failRemove && !errors.Is(gotErr, rmSentinel) {
+				t.Fatalf("error = %v, want rmSentinel", gotErr)
+			}
+			_, statErr := os.Stat(scratch)
+			if tc.wantScratchDir {
+				if statErr != nil {
+					t.Fatalf("scratch should be preserved on remove failure: %v", statErr)
+				}
+				_ = fixture.backend.removeLandingWorktree(t.Context(), fixture.source, basePath)
+				_ = os.Remove(scratch)
+				return
+			}
+			if !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("scratch should be removed after rollback: %v", statErr)
+			}
+			if list := runGit(t, fixture.source, "worktree", "list", "--porcelain"); strings.Contains(list, basePath) {
+				t.Fatalf("worktree registration survived rollback: %s", list)
+			}
+		})
+	}
+}
+
+func TestSourceOperationLockSerializesSharedCommonDir(t *testing.T) {
+	t.Parallel()
+	fixture := newLandingFixture(t)
+	other, err := NewLocalGit(LocalGitOptions{Root: filepath.Join(t.TempDir(), "independent"), SourceRoot: fixture.info.Path, AutoBranch: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	release, err := fixture.backend.acquireSourceOperation(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	common, err := gitCommonDir(ctx, other.sourceRoot)
+	if err != nil {
+		release()
+		t.Fatal(err)
+	}
+	shared := sourceOperationLockFor(common)
+	select {
+	case <-shared.permit:
+		shared.permit <- struct{}{}
+		release()
+		t.Fatal("independent workspace does not share the held source mutation lock")
+	default:
+	}
+	mutationStarted, mutationDone := make(chan struct{}), make(chan error, 1)
+	const mutationRef = "refs/heads/independent-mutation"
+	go func() {
+		close(mutationStarted)
+		release, err := other.acquireSourceOperation(ctx)
+		if err != nil {
+			mutationDone <- err
+			return
+		}
+		defer release()
+		_, err = runGitAt(ctx, fixture.info.Path, "update-ref", mutationRef, fixture.head)
+		mutationDone <- err
+	}()
+	<-mutationStarted
+	before, beforeErr := runGitAt(ctx, fixture.info.Path, "for-each-ref", "--format=%(objectname)", mutationRef)
+	release()
+	if err := <-mutationDone; err != nil {
+		t.Fatal(err)
+	}
+	if beforeErr != nil || strings.TrimSpace(before) != "" {
+		t.Fatalf("shared ref mutated while production lock was held: %s, %v", before, beforeErr)
+	}
+	if got := strings.TrimSpace(runGit(t, fixture.info.Path, "rev-parse", mutationRef)); got != fixture.head {
+		t.Fatalf("shared ref mutation did not finish after release: %s", got)
+	}
+	t.Run("cleanup landing waits for shared source lock", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := newLandingFixture(t)
+			issue := f.issue
+			options := LandOptions{HeadSHA: f.head, Method: "squash"}
+			issue.RetainedLanding, issue.Landing = true, &options
+			landed, err := f.backend.LandChange(t.Context(), f.info, issue, options)
+			if err != nil || landed.MergeSHA == "" || f.remoteMain(t) != landed.MergeSHA {
+				t.Fatalf("landing was not verified on the target: %+v, %v", landed, err)
+			}
+			issue.Terminal, issue.LandedHeadSHA = true, f.head
+			peerSource := filepath.Join(testenv.TempDir(t), "peer")
+			runGit(t, f.source, "worktree", "add", "--detach", peerSource, "main")
+			peer, err := NewLocalGit(LocalGitOptions{Root: testenv.TempDir(t), SourceRoot: peerSource})
+			if err != nil {
+				t.Fatal(err)
+			}
+			release, err := peer.acquireSourceOperation(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if release != nil {
+					release()
+				}
+			}()
+			branchRef := "refs/heads/" + f.info.Branch
+			before := runGit(t, f.source, "worktree", "list", "--porcelain")
+			done := make(chan error, 1)
+			go func() { done <- f.backend.CleanupLanding(t.Context(), f.info, issue) }()
+			synctest.Wait()
+			select {
+			case err := <-done:
+				t.Fatalf("cleanup returned while the shared source lock was held: %v", err)
+			default:
+			}
+			if strings.TrimSpace(runGit(t, f.source, "rev-parse", branchRef)) != f.head ||
+				runGit(t, f.source, "worktree", "list", "--porcelain") != before {
+				t.Fatal("cleanup changed the branch or worktree registration while the source lock was held")
+			}
+			release()
+			release = nil
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(f.info.Path); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("cleanup did not retire the worktree after unlock: %v", err)
+			}
+		})
+	})
 }

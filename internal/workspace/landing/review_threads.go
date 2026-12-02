@@ -1,4 +1,4 @@
-package workspace
+package landing
 
 import (
 	"context"
@@ -100,7 +100,7 @@ func resolveLandingReviewThreads(ctx context.Context, client GitHubRESTClient, r
 	if len(remaining) == 0 {
 		return refusal
 	}
-	return errors.Join(refuse(LandRefusalProtected, landingReviewThreadsReason(remaining)), err)
+	return errors.Join(Refuse(LandRefusalProtected, landingReviewThreadsReason(remaining)), err)
 }
 
 func surfacedAt(thread ReviewConversation, head string) bool {
@@ -165,7 +165,7 @@ func readLandingReviewThreads(ctx context.Context, client GitHubRESTClient, repo
 		}
 		pull := result.Repository.PullRequest
 		if expected != nil && (pull.Number != number || pull.Head != expected.HeadSHA || pull.HeadRepository.Name != repository || pull.Repository.Name != repository || expected.TargetBranch != "" && pull.Base != expected.TargetBranch) {
-			return nil, refuse(LandRefusalHeadMoved, "the review conversations no longer belong to the reviewed pull request head")
+			return nil, Refuse(LandRefusalHeadMoved, "the review conversations no longer belong to the reviewed pull request head")
 		}
 		connection := result.Repository.PullRequest.ReviewThreads
 		for _, node := range connection.Nodes {
@@ -244,7 +244,7 @@ func landingReviewThreadsReason(threads []ReviewConversation) string {
 }
 
 func ReadReviewConversations(ctx context.Context, client GitHubRESTClient, opts LandOptions) ([]ReviewConversation, error) {
-	repository, _, ok := githubLandingRepository(opts.Repository)
+	repository, _, ok := GitHubLandingRepository(opts.Repository)
 	if !ok || opts.External == nil || opts.External.Provider != "github" || opts.External.URL != opts.Repository+"/pull/"+opts.External.ID || opts.HeadSHA == "" {
 		return nil, errors.New("review conversation source is unavailable")
 	}

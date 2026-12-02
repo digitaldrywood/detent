@@ -1,4 +1,4 @@
-package workspace
+package landing_test
 
 import (
 	"encoding/json"
@@ -12,6 +12,8 @@ import (
 	"github.com/digitaldrywood/detent/internal/connector/github"
 	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
+	"github.com/digitaldrywood/detent/internal/workspace"
+	"github.com/digitaldrywood/detent/internal/workspace/internal/gitfixture"
 )
 
 func TestLocalGitLandingCI(t *testing.T) {
@@ -56,7 +58,7 @@ func TestLocalGitLandingCI(t *testing.T) {
 			testenv.UseGitHubFixtureRemote(t, f.source, f.remote, repository)
 			base := f.remoteMain(t)
 			if test.changedHead {
-				runGit(t, f.info.Path, "push", "origin", base+":refs/heads/"+f.info.Branch)
+				gitfixture.Git(t, f.info.Path, "push", "origin", base+":refs/heads/"+f.info.Branch)
 			}
 			label := test.label
 			var operations []string
@@ -136,7 +138,7 @@ func TestLocalGitLandingCI(t *testing.T) {
 							f.advanceMain(t, "parallel.txt", "parallel base\n")
 							status, response = http.StatusMethodNotAllowed, map[string]string{"message": "Pull Request has merge conflicts"}
 						} else {
-							runGit(t, f.remote, "update-ref", "refs/heads/main", f.head)
+							gitfixture.Git(t, f.remote, "update-ref", "refs/heads/main", f.head)
 							response = githubLandingMerge{Merged: true, SHA: f.head}
 						}
 					default:
@@ -151,7 +153,7 @@ func TestLocalGitLandingCI(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			opts := LandOptions{PublicationRepository: f.remote, HeadSHA: f.head, Method: "squash", Repository: repository, GitHubClient: client, ValidationCommand: "test -f feature.txt", RequiredStatusChecks: []string{"Full CI"}, CITriggerLabel: "run-full-ci"}
+			opts := workspace.LandOptions{PublicationRepository: f.remote, HeadSHA: f.head, Method: "squash", Repository: repository, GitHubClient: client, ValidationCommand: "test -f feature.txt", RequiredStatusChecks: []string{"Full CI"}, CITriggerLabel: "run-full-ci"}
 			if test.prior {
 				opts.PreviousCI = &tracker.NativeLandingCIReceipt{HeadSHA: f.head, PullRequest: 7, TriggerLabel: "run-full-ci", Triggered: true}
 			}
@@ -160,15 +162,15 @@ func TestLocalGitLandingCI(t *testing.T) {
 			}
 			result, err := f.backend.LandChangeViaGitHub(t.Context(), f.info, f.issue, opts)
 			if test.gateFailed {
-				var validation *ValidationError
+				var validation *workspace.ValidationError
 				if !errors.As(err, &validation) || len(operations) != 0 {
 					t.Fatalf("local failure published or triggered: %+v, %v, %v", result, err, operations)
 				}
 				return
 			}
 			if test.moved {
-				var refusal *LandRefusal
-				if !errors.As(err, &refusal) || refusal.Kind != LandRefusalHeadMoved || merges != 0 || result.CI != nil {
+				var refusal *workspace.LandRefusal
+				if !errors.As(err, &refusal) || refusal.Kind != workspace.LandRefusalHeadMoved || merges != 0 || result.CI != nil {
 					t.Fatalf("stale PR used green evidence: %+v, %v", result, err)
 				}
 				return
@@ -177,26 +179,26 @@ func TestLocalGitLandingCI(t *testing.T) {
 				t.Fatalf("CI receipt lost current source: %+v", result)
 			}
 			if test.mergeStatus == http.StatusMethodNotAllowed || test.retryRefused {
-				var refusal *LandRefusal
+				var refusal *workspace.LandRefusal
 				wantMerges := 1
 				if test.retryRefused {
 					wantMerges = 2
 				}
-				if !errors.As(err, &refusal) || refusal.Kind != LandRefusalBaseMoved || refusal.BaseSHA != "" || result.CI.State != "success" || result.Rebased || result.MergeSHA != "" || merges != wantMerges || f.remoteMain(t) != base || strings.TrimSpace(runGit(t, f.remote, "rev-parse", "refs/heads/"+f.info.Branch)) != f.head {
+				if !errors.As(err, &refusal) || refusal.Kind != workspace.LandRefusalBaseMoved || refusal.BaseSHA != "" || result.CI.State != "success" || result.Rebased || result.MergeSHA != "" || merges != wantMerges || f.remoteMain(t) != base || strings.TrimSpace(gitfixture.Git(t, f.remote, "rev-parse", "refs/heads/"+f.info.Branch)) != f.head {
 					t.Fatalf("projection wait changed the checked head or lost its CI: %+v, %v", result, err)
 				}
 				return
 			}
 			if test.state == "failure" || test.state == "error" || test.denied || test.baseRefresh || test.baseDuringCI {
-				var refusal *LandRefusal
-				kind := LandRefusalProtected
+				var refusal *workspace.LandRefusal
+				kind := workspace.LandRefusalProtected
 				if test.baseRefresh || test.baseDuringCI {
-					kind = LandRefusalBaseMoved
+					kind = workspace.LandRefusalBaseMoved
 				}
 				if !errors.As(err, &refusal) || refusal.Kind != kind || result.MergeSHA != "" || merges != map[bool]int{true: 1, false: 0}[test.baseRefresh] {
 					t.Fatalf("CI refusal lost ownership: %+v, %v", result, err)
 				}
-				if test.baseRefresh && strings.TrimSpace(runGit(t, f.remote, "rev-parse", "refs/heads/"+f.info.Branch)) != f.head {
+				if test.baseRefresh && strings.TrimSpace(gitfixture.Git(t, f.remote, "rev-parse", "refs/heads/"+f.info.Branch)) != f.head {
 					t.Fatal("refreshed head was pushed without native review and CI")
 				}
 				return

@@ -1,4 +1,4 @@
-package workspace
+package landing_test
 
 import (
 	"context"
@@ -10,6 +10,8 @@ import (
 	"github.com/digitaldrywood/detent/internal/connector/github"
 	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
+	"github.com/digitaldrywood/detent/internal/workspace"
+	"github.com/digitaldrywood/detent/internal/workspace/internal/gitfixture"
 )
 
 func TestPublicationReconciliationBeforeForgeRead(t *testing.T) {
@@ -29,9 +31,9 @@ func TestPublicationReconciliationBeforeForgeRead(t *testing.T) {
 			repository := "https://github.com/example/repo"
 			testenv.UseGitHubFixtureRemote(t, f.source, f.remote, repository)
 			if test.remote == "intended" {
-				runGit(t, f.info.Path, "push", "origin", f.head+":refs/heads/"+f.info.Branch)
+				gitfixture.Git(t, f.info.Path, "push", "origin", f.head+":refs/heads/"+f.info.Branch)
 			}
-			before := runGit(t, f.remote, "for-each-ref", "--format=%(refname) %(objectname)")
+			before := gitfixture.Git(t, f.remote, "for-each-ref", "--format=%(refname) %(objectname)")
 			lookupErr := errors.New("PR lookup unavailable")
 			reads := 0
 			client, err := github.NewClient(github.ClientConfig{TokenSource: github.StaticTokenSource("test-publication"), DisableConditionalRequests: true, HTTPClient: landingHTTPClient(func(*http.Request) (*http.Response, error) {
@@ -42,19 +44,29 @@ func TestPublicationReconciliationBeforeForgeRead(t *testing.T) {
 				t.Fatal(err)
 			}
 			var effects []string
-			opts := LandOptions{Repository: repository, PublicationRepository: f.remote, HeadSHA: f.head, GitHubClient: client, UnresolvedEffect: true, ExpectedPublicationHead: f.remoteMain(t), PublicationEffect: func(_ context.Context, kind, state string, _ GitHubPublication) error {
-				effects = append(effects, kind+":"+state)
-				return nil
-			}}
+			opts := workspace.LandOptions{
+				Repository:              repository,
+				PublicationRepository:   f.remote,
+				TargetBranch:            "main",
+				HeadSHA:                 f.head,
+				GitHubClient:            client,
+				UnresolvedEffect:        true,
+				ExpectedPublicationHead: f.remoteMain(t),
+				Authorize:               func(context.Context) error { return nil },
+				PublicationEffect: func(_ context.Context, kind, state string, _ workspace.GitHubPublication) error {
+					effects = append(effects, kind+":"+state)
+					return nil
+				},
+			}
 			if test.external {
 				opts.External = &tracker.ChangeExternalReference{Provider: "github", ID: "7", URL: repository + "/pull/7"}
 				opts.ExternalHeadSHA = opts.ExpectedPublicationHead
 			}
-			_, _, _, err = f.backend.publishGitHubPull(t.Context(), f.info, f.issue, opts, "example/repo", "example", "origin", f.info.Branch, f.head, "main")
+			_, err = f.backend.PrepareGitHubPublication(t.Context(), f.info, f.issue, opts)
 			if !errors.Is(err, lookupErr) || reads != 1 || !reflect.DeepEqual(effects, test.wantEffects) {
 				t.Fatalf("reconciliation lost remote evidence: effects=%v reads=%d error=%v", effects, reads, err)
 			}
-			if after := runGit(t, f.remote, "for-each-ref", "--format=%(refname) %(objectname)"); after != before {
+			if after := gitfixture.Git(t, f.remote, "for-each-ref", "--format=%(refname) %(objectname)"); after != before {
 				t.Fatal("reconciliation changed remote refs before forge evidence was available")
 			}
 		})

@@ -50,7 +50,7 @@ const quarantineAccumulationWarningThreshold = 5
 
 var (
 	ErrHookFailed         = errors.New("workspace hook failed")
-	ErrMissingWorkspace   = errors.New("workspace missing")
+	ErrMissingWorkspace   = model.ErrMissingWorkspace
 	ErrUnsafePath         = workpath.ErrUnsafePath
 	ErrUnsupportedBackend = errors.New("unsupported workspace backend")
 	ErrWorktreeInvariant  = errors.New("workspace worktree invariant failed")
@@ -150,14 +150,7 @@ type ArtifactEvidence struct {
 	Fingerprint string
 }
 
-type DeliverableState struct {
-	CommitsAhead       int
-	Remote             string
-	RemoteRef          string
-	LocalHeadSHA       string
-	RemoteHeadSHA      string
-	RemoteBranchExists bool
-}
+type DeliverableState = model.DeliverableState
 
 type ReworkPreparer interface {
 	PrepareRework(context.Context, Info, Issue, MergePrepareOptions, func(context.Context) error) (MergePrepareResult, error)

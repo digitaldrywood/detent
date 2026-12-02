@@ -1,4 +1,4 @@
-package workspace
+package landing
 
 import (
 	"context"
@@ -13,16 +13,18 @@ import (
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/securityaudit"
 	"github.com/digitaldrywood/detent/internal/tracker"
+	"github.com/digitaldrywood/detent/internal/workspace/gitdiff"
 	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
+	"github.com/digitaldrywood/detent/internal/workspace/internal/model"
 )
 
-func (l *LocalGit) landNativeChange(ctx context.Context, info Info, issue Issue, opts LandOptions) (LandResult, error) {
-	release, err := l.acquireSourceOperation(ctx)
+func (h *Host) landNativeChange(ctx context.Context, info model.Info, issue Issue, opts LandOptions) (LandResult, error) {
+	release, err := h.AcquireSourceOperation(ctx)
 	if err != nil {
 		return LandResult{}, err
 	}
 	defer release()
-	info, err = l.normalizeInfo(info, issue)
+	info, err = h.NormalizeInfo(info)
 	if err != nil {
 		return LandResult{}, err
 	}
@@ -42,7 +44,7 @@ func (l *LocalGit) landNativeChange(ctx context.Context, info Info, issue Issue,
 		if destination != "" {
 			target, err = gitexec.PublicationDefaultBranch(ctx, destination)
 		} else {
-			target, err = remoteDefaultBranch(ctx, info.Path, remote)
+			target, err = gitexec.RemoteDefaultBranch(ctx, info.Path, remote)
 		}
 		if err != nil {
 			return LandResult{}, err
@@ -56,13 +58,13 @@ func (l *LocalGit) landNativeChange(ctx context.Context, info Info, issue Issue,
 		return LandResult{}, fmt.Errorf("unsupported merge method %q", method)
 	}
 	baseRef := "refs/remotes/" + remote + "/" + target
-	staging := filepath.Join(l.root, "landing-"+info.Key)
+	staging := filepath.Join(h.Root, "landing-"+info.Key)
 	defer func() {
-		if err := l.removeLandingWorktree(context.WithoutCancel(ctx), l.sourceRoot, staging); err != nil {
-			l.logger.Warn("landing worktree left behind", "path", staging, "error", err)
+		if err := h.RemoveLandingWorktree(context.WithoutCancel(ctx), h.SourceRoot, staging); err != nil {
+			h.Logger.Warn("landing worktree left behind", "path", staging, "error", err)
 		}
 	}()
-	if err := l.removeLandingWorktree(ctx, l.sourceRoot, staging); err != nil {
+	if err := h.RemoveLandingWorktree(ctx, h.SourceRoot, staging); err != nil {
 		return LandResult{}, err
 	}
 	var rejectedBase string
@@ -86,7 +88,7 @@ func (l *LocalGit) landNativeChange(ctx context.Context, info Info, issue Issue,
 				return LandResult{}, err
 			}
 		}
-		if err := l.verifyLandingWorktree(ctx, info, issue, opts); err != nil {
+		if err := h.VerifyLandingWorktree(ctx, info, issue, opts); err != nil {
 			return LandResult{}, err
 		}
 		if kept, ok := keptLanding(ctx, info.Path, opts.HeadSHA, baseRef); ok && (!opts.SecurityAuditRequired || kept.SecurityAudit != nil) {
@@ -94,7 +96,7 @@ func (l *LocalGit) landNativeChange(ctx context.Context, info Info, issue Issue,
 		}
 		head, err := runGitAt(ctx, info.Path, "rev-parse", "HEAD")
 		if err != nil || strings.TrimSpace(head) != opts.HeadSHA {
-			return LandResult{}, errors.Join(err, refuse(LandRefusalHeadMoved, "the worktree no longer identifies the reviewed head"))
+			return LandResult{}, errors.Join(err, Refuse(LandRefusalHeadMoved, "the worktree no longer identifies the reviewed head"))
 		}
 		if err := verifyLandingValidation(ctx, info.Path, opts); err != nil {
 			return LandResult{}, err
@@ -110,7 +112,7 @@ func (l *LocalGit) landNativeChange(ctx context.Context, info Info, issue Issue,
 				if delivered.Incorporation != nil {
 					auditHead = delivered.Incorporation.SourceHeadSHA
 				}
-				delivered.SecurityAudit, err = l.auditDeliveredLanding(ctx, info, delivered.BaseBefore, auditHead, opts)
+				delivered.SecurityAudit, err = h.auditDeliveredLanding(ctx, info, delivered.BaseBefore, auditHead, opts)
 				if err != nil {
 					delivered.MergeSHA = ""
 					return delivered, err
@@ -126,7 +128,7 @@ func (l *LocalGit) landNativeChange(ctx context.Context, info Info, issue Issue,
 		if err != nil {
 			return LandResult{}, err
 		}
-		result, err := l.integrateNativeChange(ctx, info, issue, opts, staging, base, target, method)
+		result, err := h.integrateNativeChange(ctx, info, issue, opts, staging, base, target, method)
 		if err != nil {
 			return result, err
 		}
@@ -158,7 +160,7 @@ func (l *LocalGit) landNativeChange(ctx context.Context, info Info, issue Issue,
 	}
 }
 
-func (l *LocalGit) integrateNativeChange(ctx context.Context, info Info, issue Issue, opts LandOptions, staging, base, target, method string) (LandResult, error) {
+func (h *Host) integrateNativeChange(ctx context.Context, info model.Info, issue Issue, opts LandOptions, staging, base, target, method string) (LandResult, error) {
 	integrationStarted := time.Now()
 	integrationHead := opts.HeadSHA
 	if resolved := opts.Resolution; resolved != nil {
@@ -167,14 +169,14 @@ func (l *LocalGit) integrateNativeChange(ctx context.Context, info Info, issue I
 		}
 		same, err := sameLandingDiff(ctx, staging, opts.HeadSHA, resolved.HeadSHA, base)
 		if err != nil || !same {
-			return LandResult{}, errors.Join(err, refuse(LandRefusalHeadMoved, "merge resolution differs from the reviewed diff"))
+			return LandResult{}, errors.Join(err, Refuse(LandRefusalHeadMoved, "merge resolution differs from the reviewed diff"))
 		}
 		if err := verifyLandingValidation(ctx, staging, LandOptions{ValidationCommand: opts.ValidationCommand, HeadSHA: resolved.HeadSHA, Validation: &resolved.Gate}); err != nil {
 			return LandResult{}, err
 		}
 		integrationHead = resolved.HeadSHA
 	}
-	merged, err := l.combine(ctx, staging, method, integrationHead, base, opts.Message)
+	merged, err := h.combine(ctx, staging, method, integrationHead, base, opts.Message)
 	result := LandResult{BaseBefore: base, BaseRef: target, Method: method, Path: "clean_push"}
 	if resolved := opts.Resolution; resolved != nil {
 		result.Rebased, result.Path, result.Gate = true, "merge_resolution", resolved.Gate
@@ -192,7 +194,7 @@ func (l *LocalGit) integrateNativeChange(ctx context.Context, info Info, issue I
 	var conflict *LandRefusal
 	if errors.As(err, &conflict) && conflict.Kind == LandRefusalConflict {
 		rebaseStarted := time.Now()
-		merged, err = l.rebaseLanding(ctx, staging, opts.HeadSHA, base, opts.Message)
+		merged, err = h.rebaseLanding(ctx, staging, opts.HeadSHA, base, opts.Message)
 		outcome := "clean"
 		if err != nil {
 			outcome = "conflict"
@@ -215,7 +217,7 @@ func (l *LocalGit) integrateNativeChange(ctx context.Context, info Info, issue I
 			command, result.Packages, err = shortLandingCommand(ctx, staging, base, merged, opts.ValidationCommand)
 			if err == nil {
 				info.Path = staging
-				result.Gate, err = l.validateLanding(ctx, info, issue, command, merged, base)
+				result.Gate, err = h.validateLanding(ctx, info, issue, command, merged, base)
 			}
 			if !result.Gate.StartedAt.IsZero() {
 				result.Gate.TimingStage = "landing_validation"
@@ -224,7 +226,7 @@ func (l *LocalGit) integrateNativeChange(ctx context.Context, info Info, issue I
 		}
 	}
 	if err == nil && opts.SecurityAuditRequired {
-		result.SecurityAudit, err = auditIntegratedLanding(ctx, staging, base, merged, opts)
+		result.SecurityAudit, err = h.auditIntegratedLanding(ctx, staging, base, merged, opts)
 	}
 	if err == nil {
 		result.MergeSHA = merged
@@ -238,14 +240,14 @@ func verifyLandingValidation(ctx context.Context, path string, options LandOptio
 	}
 	receipt := options.Validation
 	if !ValidationCoversHead(receipt, options.ValidationCommand, options.HeadSHA) {
-		return refuse(LandRefusalHeadMoved, "the reviewed head has no successful validation receipt for the approved command")
+		return Refuse(LandRefusalHeadMoved, "the reviewed head has no successful validation receipt for the approved command")
 	}
 	tree, err := runGitAt(ctx, path, "rev-parse", options.HeadSHA+"^{tree}")
 	if err != nil {
 		return err
 	}
 	if receipt.TreeSHA != strings.TrimSpace(tree) {
-		return refuse(LandRefusalHeadMoved, "the validation receipt does not cover the reviewed tree")
+		return Refuse(LandRefusalHeadMoved, "the validation receipt does not cover the reviewed tree")
 	}
 	return nil
 }
@@ -254,7 +256,7 @@ func ValidationCoversHead(receipt *gate.CommandResult, command, head string) boo
 	return receipt != nil && receipt.Command == command && receipt.HeadSHA == head && receipt.ExitCode == 0 && receipt.DurationNS > 0
 }
 
-func (l *LocalGit) rebaseLanding(ctx context.Context, path, head, base, message string) (string, error) {
+func (h *Host) rebaseLanding(ctx context.Context, path, head, base, message string) (string, error) {
 	fork, err := runGitAt(ctx, path, "merge-base", head, base)
 	if err != nil {
 		return "", err
@@ -262,7 +264,7 @@ func (l *LocalGit) rebaseLanding(ctx context.Context, path, head, base, message 
 	if _, err := runGitAt(ctx, path, "checkout", "--detach", head); err != nil {
 		return "", err
 	}
-	if _, err := l.runCommit(ctx, path, nil, "rebase", "--onto", base, strings.TrimSpace(fork)); err != nil {
+	if _, err := h.RunCommit(ctx, path, nil, "rebase", "--onto", base, strings.TrimSpace(fork)); err != nil {
 		files, filesErr := runGitAt(ctx, path, "diff", "--name-only", "--diff-filter=U", "-z")
 		refusal := &LandRefusal{Kind: LandRefusalConflict, Reason: "rebasing the reviewed head conflicts: " + commandErrorOutput(err), ConflictFiles: nonemptyLandingPaths(files)}
 		return "", abandon(refusal, errors.Join(filesErr, gitErr(ctx, path, "rebase", "--abort")))
@@ -274,7 +276,7 @@ func (l *LocalGit) rebaseLanding(ctx context.Context, path, head, base, message 
 	if _, err := runGitAt(ctx, path, "reset", "--hard", base); err != nil {
 		return "", err
 	}
-	return l.combine(ctx, path, "squash", strings.TrimSpace(rebased), base, message)
+	return h.combine(ctx, path, "squash", strings.TrimSpace(rebased), base, message)
 }
 
 func isTrivialLandingRebase(ctx context.Context, path, head, merged string) (bool, error) {
@@ -335,12 +337,12 @@ func shortLandingCommand(ctx context.Context, path, base, head, approvedCommand 
 	return command, packages, nil
 }
 
-func (l *LocalGit) auditDeliveredLanding(ctx context.Context, info Info, base, head string, opts LandOptions) (*tracker.SecurityAuditReview, error) {
+func (h *Host) auditDeliveredLanding(ctx context.Context, info model.Info, base, head string, opts LandOptions) (*tracker.SecurityAuditReview, error) {
 	if !validLandingHead(base) || base == head {
 		return nil, errors.New("landing security audit requires the reviewed source base")
 	}
-	path := filepath.Join(l.root, "landing-audit-"+info.Key)
-	if err := l.removeLandingWorktree(ctx, l.sourceRoot, path); err != nil {
+	path := filepath.Join(h.Root, "landing-audit-"+info.Key)
+	if err := h.RemoveLandingWorktree(ctx, h.SourceRoot, path); err != nil {
 		return nil, err
 	}
 	if _, err := runGitAt(ctx, info.Path, "worktree", "add", "--detach", path, head); err != nil {
@@ -349,21 +351,21 @@ func (l *LocalGit) auditDeliveredLanding(ctx context.Context, info Info, base, h
 	defer func() {
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
-		if err := l.removeLandingWorktree(cleanup, l.sourceRoot, path); err != nil {
-			l.logger.Warn("landing audit worktree left behind", "path", path, "error", err)
+		if err := h.RemoveLandingWorktree(cleanup, h.SourceRoot, path); err != nil {
+			h.Logger.Warn("landing audit worktree left behind", "path", path, "error", err)
 		}
 	}()
-	return auditIntegratedLanding(ctx, path, base, head, opts)
+	return h.auditIntegratedLanding(ctx, path, base, head, opts)
 }
 
-func auditIntegratedLanding(ctx context.Context, path, base, head string, opts LandOptions) (*tracker.SecurityAuditReview, error) {
+func (h *Host) auditIntegratedLanding(ctx context.Context, path, base, head string, opts LandOptions) (*tracker.SecurityAuditReview, error) {
 	if opts.SecurityAudit == nil {
 		return nil, errors.New("landing security audit producer is unavailable")
 	}
 	if _, err := runGitAt(ctx, path, "diff", "--quiet", head, "--"); err != nil {
 		return nil, fmt.Errorf("landing security audit requires the integrated source tree: %w", err)
 	}
-	diff, err := GitFileDiffs(ctx, path, base, tracker.MaxChangeDiffBytes)
+	diff, err := gitdiff.FileDiffsFrom(ctx, path, base, tracker.MaxChangeDiffBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -392,7 +394,7 @@ func auditIntegratedLanding(ctx context.Context, path, base, head string, opts L
 		return nil, errors.New("landing security audit evidence differs from the integrated change")
 	}
 	if audit.Verdict != "pass" {
-		return audit, &ValidationError{Stage: ValidationStageLanding, Err: fmt.Errorf("security audit requires %s", audit.Verdict)}
+		return audit, h.NewValidationError(h.ValidationStageLanding, gate.CommandResult{}, fmt.Errorf("security audit requires %s", audit.Verdict))
 	}
 	return audit, nil
 }

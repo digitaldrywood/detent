@@ -1,5 +1,21 @@
 package model
 
+import "errors"
+
+var (
+	ErrMissingWorkspace       = errors.New("workspace missing")
+	ErrMergeResolutionInvalid = errors.New("merge resolution is invalid")
+)
+
+type DeliverableState struct {
+	CommitsAhead       int
+	Remote             string
+	RemoteRef          string
+	LocalHeadSHA       string
+	RemoteHeadSHA      string
+	RemoteBranchExists bool
+}
+
 type Info struct {
 	Path              string
 	Key               string
