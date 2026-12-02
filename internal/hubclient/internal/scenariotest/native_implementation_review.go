@@ -1,6 +1,7 @@
 package scenariotest
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -346,6 +347,7 @@ func RunNativeImplementationReviewIsRecordedSeparately(t *testing.T, factories C
 					result.Commands = []gate.CommandResult{receipt}
 					publicationCalls := 0
 					reconciliationReads := 0
+					var firstPayload []byte
 					publicationCtx, cancelPublication := context.WithCancel(ctx)
 					defer cancelPublication()
 					if test.acceptanceFailure != "" {
@@ -359,6 +361,17 @@ func RunNativeImplementationReviewIsRecordedSeparately(t *testing.T, factories C
 							}
 							if request.Method != http.MethodPost || !strings.HasSuffix(request.URL.Path, "/reviews") {
 								return transport.RoundTrip(request)
+							}
+							raw, err := io.ReadAll(request.Body)
+							if err != nil {
+								return nil, err
+							}
+							request.Body.Close()
+							request.Body = io.NopCloser(bytes.NewReader(raw))
+							if firstPayload == nil {
+								firstPayload = raw
+							} else if !bytes.Equal(firstPayload, raw) {
+								t.Errorf("acceptance retry mutated request payload")
 							}
 							publicationCalls++
 							if test.acceptanceFailure != "uncommitted" {
@@ -378,8 +391,12 @@ func RunNativeImplementationReviewIsRecordedSeparately(t *testing.T, factories C
 						}))
 					}
 					publicationErr := validator.RecordValidator(publicationCtx, result)
-					if test.acceptanceFailure != "" && publicationCalls != 1 {
-						t.Fatalf("acceptance mutation was replayed: %d calls", publicationCalls)
+					wantCalls := 1
+					if test.acceptanceFailure == "committed" || test.acceptanceFailure == "uncommitted" || test.acceptanceFailure == "unreadable" {
+						wantCalls = 2
+					}
+					if test.acceptanceFailure != "" && publicationCalls != wantCalls {
+						t.Fatalf("acceptance mutation calls = %d, want %d", publicationCalls, wantCalls)
 					}
 					if test.acceptanceFailure == "refused" {
 						var refusal *APIError

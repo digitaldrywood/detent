@@ -238,10 +238,7 @@ func (e *nativeExecution) retryPhasePublication(ctx context.Context, err error, 
 		authorityErr := e.VerifyPhaseAuthority(ctx)
 		switch {
 		case authorityErr == nil:
-			err = send()
-			if !api.NativePublicationUnavailable(err) {
-				return err
-			}
+			return send()
 		case !api.NativePublicationUnavailable(authorityErr):
 			return errors.Join(err, authorityErr)
 		}

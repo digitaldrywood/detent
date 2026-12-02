@@ -1119,18 +1119,29 @@ func (e *nativeExecution) captureDiff(ctx context.Context) error {
 // event sequence the diff belongs to, which is why the post happens before the
 // event and not after it.
 func (e *nativeExecution) postDiff(ctx context.Context, sequence int64) error {
-	_, err := e.captureAndPostDiff(ctx, sequence)
+	_, err := e.captureAndPostDiff(ctx, sequence, false)
 	return err
 }
 
-func (e *nativeExecution) captureAndPostDiff(ctx context.Context, sequence int64) (_ *tracker.AttemptDiffRequest, diagnosticErr error) {
+func (e *nativeExecution) captureAndPostDiff(ctx context.Context, sequence int64, bounded bool) (_ *tracker.AttemptDiffRequest, diagnosticErr error) {
 	done := e.diagnosticOperation("native.postDiff")
 	defer func() { done(diagnosticErr) }()
-	if err := e.captureDiff(ctx); err != nil {
+	captureCtx, cancelCapture := ctx, func() {}
+	if bounded {
+		captureCtx, cancelCapture = checkpointDiffContext(ctx)
+	}
+	err := e.captureDiff(captureCtx)
+	cancelCapture()
+	if err != nil {
 		return nil, err
 	}
 	diff := e.lastDiff
-	return diff, e.postCapturedDiff(ctx, sequence, *diff)
+	postCtx, cancelPost := ctx, func() {}
+	if bounded {
+		postCtx, cancelPost = checkpointDiffContext(ctx)
+	}
+	defer cancelPost()
+	return diff, e.postCapturedDiff(postCtx, sequence, *diff)
 }
 
 func (e *nativeExecution) postCapturedDiff(ctx context.Context, sequence int64, request tracker.AttemptDiffRequest) error {
@@ -1196,19 +1207,19 @@ func (e *nativeExecution) appendFlushedEvent(ctx context.Context, kind, outcome 
 	var pendingDiff *tracker.AttemptDiffRequest
 	var pendingDiffErr error
 	if (kind == "run.checkpointed" || kind == "run.finished") && data.Identity != nil && e.storedSeq != data.Sequence && e.releaseDelivery == nil {
-		diffCtx, cancelDiff := ctx, func() {}
-		if kind == "run.checkpointed" {
-			diffCtx, cancelDiff = checkpointDiffContext(ctx)
-		}
 		var diff *tracker.AttemptDiffRequest
 		var diffErr error
 		if deferred == nil {
-			diff, diffErr = e.captureAndPostDiff(diffCtx, data.Sequence)
+			diff, diffErr = e.captureAndPostDiff(ctx, data.Sequence, kind == "run.checkpointed")
 		} else if deferred.Diff != nil {
 			diff = deferred.Diff
+			diffCtx, cancelDiff := ctx, func() {}
+			if kind == "run.checkpointed" {
+				diffCtx, cancelDiff = checkpointDiffContext(ctx)
+			}
 			diffErr = e.postCapturedDiff(diffCtx, data.Sequence, *diff)
+			cancelDiff()
 		}
-		cancelDiff()
 		if diffErr != nil {
 			diffErr = e.executionError(ctx, diffErr)
 			if errors.Is(diffErr, runner.ErrExecutionAuthorityUnavailable) || kind == "run.finished" && api.NativePublicationUnavailable(diffErr) {

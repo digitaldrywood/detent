@@ -936,3 +936,68 @@ func TestFinalDiffAndCompletionSurviveHubOutage(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckpointDiffUploadBudgetExcludesLocalCapture(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		descriptor := clientTestPolicy()
+		lease := tracker.NativeLease{WorkItemID: "wi_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", ID: "lease", FencingToken: 7, PolicyID: descriptor.ID}
+		head := nativeChangeFixtureHead("c")
+		diffPosts := 0
+		eventPosts := 0
+		client, err := newTestClient(t, Config{URL: "https://hub.example.test", TokenSource: func() string { return "fixture" }, HTTPClient: &http.Client{Transport: executionRoundTrip(func(request *http.Request) (*http.Response, error) {
+			response := httptest.NewRecorder()
+			switch {
+			case strings.HasSuffix(request.URL.Path, "/diff"):
+				diffPosts++
+				select {
+				case <-time.After(2 * time.Second):
+				case <-request.Context().Done():
+					return nil, request.Context().Err()
+				}
+				io.WriteString(response, "{}")
+			case strings.HasSuffix(request.URL.Path, "/events"):
+				eventPosts++
+				response.WriteHeader(http.StatusNoContent)
+			default:
+				t.Fatalf("unexpected request: %s %s", request.Method, request.URL.Path)
+			}
+			return response.Result(), nil
+		})}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		native, err := client.Native("org_example", "prj_example")
+		if err != nil {
+			t.Fatal(err)
+		}
+		scheduler, err := newTestScheduler(client, SchedulerConfig{Now: time.Now, HeartbeatInterval: 5 * time.Second, LeaseTTL: 5 * time.Minute, Machine: Machine{ID: "machine", Hostname: "host", Version: "test", Capacity: 1}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		source := fixtureConnector(native)
+		execution := NewExecution(scheduler, executioncontract.ExecutionClaim{Source: source, Lease: lease}).(*nativeExecution)
+		fixtureInstallClaim(t, scheduler, nativeClaim{source: source, lease: lease, deadline: start.Add(5 * time.Minute), execution: execution}, descriptor, "project")
+		execution.data.Identity = &tracker.NativeExecutionIdentity{Role: runner.RoleCode, Backend: "codex", Model: "test"}
+		execution.data.Sequence = 1
+		execution.SetDiffSource(func(ctx context.Context) (tracker.AttemptDiffRequest, bool) {
+			select {
+			case <-time.After(checkpointDiffTimeout - 250*time.Millisecond):
+			case <-ctx.Done():
+				return tracker.AttemptDiffRequest{}, false
+			}
+			diff, ok := nativeChangeDiff(head, "README.md")(ctx)
+			diff.CommitBound = true
+			return diff, ok
+		})
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		checkpoint := tracker.NativeCheckpoint{Resume: "fresh_checkout", Storage: "local_only", Availability: "available", WorktreeState: "clean", HeadSHA: head, ExternalEffect: "none", EffectState: "none"}
+		if err := execution.Checkpoint(ctx, checkpoint); err != nil {
+			t.Fatalf("slow local diff capture starved checkpoint diff upload: %v", err)
+		}
+		if diffPosts != 1 || eventPosts != 1 {
+			t.Fatalf("diffPosts=%d eventPosts=%d, want 1 and 1", diffPosts, eventPosts)
+		}
+	})
+}
