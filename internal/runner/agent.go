@@ -4242,7 +4242,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		if req.NativeVersion == nil {
 			return gate.ValidatorResult{}, errors.New("independent native review requires an immutable version")
 		}
-		role = RoleCode
+		role = RoleReview
 	}
 	release := r.keepAwake(ctx)
 	defer release()
@@ -4253,6 +4253,9 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		return gate.ValidatorResult{}, err
 	}
 	workflow, agentRuntime, _, _, runWorkspace := r.runtimeSnapshotWithWorkspace()
+	if req.implementationReview {
+		role = agentRuntime.effectiveRunRole(RoleReview)
+	}
 	contract, contractErr := config.ResolveIssueContract(workflow.SharedPrompt)
 	if contractErr != nil {
 		return gate.ValidatorResult{}, fmt.Errorf("%w: resolve validator issue contract: %w", ErrValidatorInfrastructure, contractErr)
@@ -4535,13 +4538,28 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 			}
 		}
 	}
+	turnWorkspace := info.Path
+	turnReadOnly := req.NativeVersion != nil
+	if req.NativeVersion != nil && backendConfig.Kind == config.AgentBackendAntigravity {
+		snapshotDir, cleanupSnapshot, snapErr := createStandaloneReviewSnapshot(turnCtx, info.Path)
+		if snapErr != nil {
+			return gate.ValidatorResult{}, fmt.Errorf("%w: prepare antigravity review snapshot: %w", ErrValidatorInfrastructure, snapErr)
+		}
+		defer func() {
+			if cleanupErr := cleanupSnapshot(); cleanupErr != nil && r.logger != nil {
+				r.logger.Warn("cleanup validator snapshot failed", "dir", snapshotDir, "error", cleanupErr)
+			}
+		}()
+		turnWorkspace = snapshotDir
+		turnReadOnly = false
+	}
 	turnResult, cleanupScratch, turnErr := runAgentBackendTurnWithToolsUsingLimitPreservingScratch(turnCtx, backend, AgentTurnRequest{
 		acknowledgeProcess:  r.acknowledgeProviderProcess(sessionCtx, worker, ""),
-		ReadOnly:            req.NativeVersion != nil,
+		ReadOnly:            turnReadOnly,
 		SupplementalTools:   req.NativeVersion != nil,
 		AllowLocalBinding:   workflow.Config.Worker.EffectiveAllowLocalBinding(),
 		ExtraNetworkDomains: workflow.Config.Worker.ExtraNetworkDomains,
-		Workspace:           info.Path,
+		Workspace:           turnWorkspace,
 		Prompt:              prompt,
 		Model:               selectedModel,
 		ModelProvider:       modelProvider,

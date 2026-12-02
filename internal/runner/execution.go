@@ -392,6 +392,9 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 	if req.activeWorkspacePath == nil {
 		req.activeWorkspacePath = &atomic.Pointer[string]{}
 	}
+	if req.inSessionReview == nil {
+		req.inSessionReview = &atomic.Pointer[inSessionReviewRecord]{}
+	}
 	if tools, handler := r.inSessionReviewTools(&req); len(tools) != 0 {
 		previous := req.AgentToolHandler
 		req.AgentTools = append(append([]AgentTool(nil), req.AgentTools...), tools...)
@@ -1637,7 +1640,7 @@ func (r *Runner) reviewNativeChange(ctx context.Context, req RunRequest) (approv
 	if !ok {
 		return false, errors.New("required native implementation review producer is unavailable")
 	}
-	_, _, backend, routeErr := runtime.selectBackendForRole(req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), RoleCode)
+	_, _, backend, routeErr := runtime.selectBackendForRole(req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), runtime.effectiveRunRole(RoleReview))
 	ctx, cancel := r.finalizationContext(ctx, r.nativeWorkTimeout(workflow.Config, backend, 0), NewCancellationCause(context.DeadlineExceeded, "runner.finalization"))
 	defer cancel()
 	input, err := execution.ReviewVersion(ctx)
@@ -1682,6 +1685,8 @@ func (r *Runner) reviewNativeChange(ctx context.Context, req RunRequest) (approv
 		if err == nil {
 			result, err = request.complete(ctx, result, previous.SessionFinalization)
 		}
+	} else if reused, ok := req.reusableInSessionReview(input.Version, binding.Source.TreeSHA); ok {
+		result, err = request.complete(ctx, reused, nil)
 	} else {
 		result, err = r.Validate(ctx, request)
 	}
