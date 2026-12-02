@@ -23,6 +23,15 @@ async function projectRead(page, suffix, fixture = hub.fixture) {
   }, { project: fixture.project_id, suffix });
 }
 
+async function readWorkItems(page, suffix = "work-items", fixture = hub.fixture) {
+  let payload;
+  await expect.poll(async () => {
+    payload = await projectRead(page, suffix, fixture);
+    return payload.projection_pending === true;
+  }).toBe(false);
+  return payload.items;
+}
+
 async function askLuna(page, text) {
   await page.getByRole("textbox", { name: "Message" }).focus();
   await page.keyboard.type(text);
@@ -86,7 +95,7 @@ test("unavailable Hub PR mode is refused and the owner can retry a blocked issue
 test("an issue split renders Markdown and grouped dependencies, cancels without filing, and confirms atomically", async ({ page }, testInfo) => {
   await page.goto(hub.fixture.accounts.owner);
   await page.goto(`${hub.fixture.chat}/p/${hub.fixture.project_id}`);
-  const workItems = async () => (await projectRead(page, "work-items")).items;
+  const workItems = () => readWorkItems(page);
   const initial = await workItems();
   const parentBefore = await projectRead(page, `work-items/${hub.fixture.work_item}`);
 
@@ -148,7 +157,7 @@ test("an issue split renders Markdown and grouped dependencies, cancels without 
 test("five issues are archived with one confirmation and cancellation preserves the set", async ({ page }) => {
   await page.goto(hub.fixture.accounts.owner);
   await page.goto(`${hub.fixture.chat}/p/${hub.fixture.project_id}`);
-  const active = async () => (await projectRead(page, "work-items")).items;
+  const active = () => readWorkItems(page);
   const initial = await active();
   const targets = initial.filter((item) => /^Seed [0-4]$/.test(item.title));
   expect(targets).toHaveLength(5);
@@ -171,7 +180,7 @@ test("five issues are archived with one confirmation and cancellation preserves 
   await cancelled.getByRole("button", { name: "Cancel", exact: true }).click();
   await expect(cancelled.getByText("Cancelled.", { exact: true })).toBeVisible();
   expect(await active()).toHaveLength(initial.length);
-  expect((await projectRead(page, "work-items?archived=true")).items).toHaveLength(0);
+  expect(await readWorkItems(page, "work-items?archived=true")).toHaveLength(0);
 
   await askLuna(page, "Archive the test issues now.");
   const confirmed = page.getByTestId("operator-action-card").last();
@@ -179,7 +188,7 @@ test("five issues are archived with one confirmation and cancellation preserves 
   await confirmed.getByRole("button", { name: "Approve", exact: true }).click();
   await expect.poll(async () => (await active()).length).toBe(initial.length - 5);
   await expect(page.getByText(/Archive 5 issues: succeeded/).first()).toBeVisible();
-  const archived = (await projectRead(page, "work-items?archived=true")).items;
+  const archived = await readWorkItems(page, "work-items?archived=true");
   expect(new Set(archived.map((item) => item.work_item_id))).toEqual(new Set(targets.map((item) => item.work_item_id)));
   for (const item of archived) expect(item.archived).toBe(true);
 

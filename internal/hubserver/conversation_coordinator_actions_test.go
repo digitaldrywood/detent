@@ -1011,7 +1011,7 @@ func (f *browserHostedFixture) seedCoordinatorActions(t *testing.T) {
 	f.workItem = string(issue.WorkItemID)
 	scope := hubscope.NativeScope{Organization: "org_browser_preview", Project: tracker.ProjectID(f.project), Credential: hubapi.APICredential{ID: bootstrapTokenID, Scope: hubapi.APIScopeAdmin}}
 	archiveIssues := seedArchiveIssues(t, f.service, scope, 5, "Todo")
-	blockedArchive := seedArchiveIssues(t, f.service, scope, 1, "Merging")[0]
+	blockedArchive := seedArchiveIssues(t, f.service, scope, 1, "In Progress")[0]
 	coordinatorActionWriteIssue(t, f.service, "org_browser_preview", tracker.ProjectID(f.project), blockedArchive.WorkItemID, func(issue *tracker.NativeIssue) { issue.Title = "Running cleanup issue" })
 	seedCoordinatorArchiveLease(t, f.service, string(blockedArchive.WorkItemID))
 	backend := f.service.conversations.Config.Backend.(*fakeCoordinatorBackend)

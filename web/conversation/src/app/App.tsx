@@ -198,8 +198,8 @@ function ShellBody(): React.ReactElement {
   useLiveBoardScope(liveBoardProjects);
   const isWorkBoard = activePath === "/work" || activePath.startsWith("/work/p/") || savedView !== undefined;
   const [projectScopePath, setProjectScopePath] = React.useState<string | null>(null);
-  const enteringWorkBoard = isWorkBoard && projectScopePath !== routePath;
-  const workBoardPath = isWorkBoard ? routePath : null;
+  const workBoardPath = isWorkBoard ? activePath : null;
+  const enteringWorkBoard = isWorkBoard && projectScopePath !== workBoardPath;
   const savedProjectId = savedView === undefined ? undefined : savedView.project_id ?? "";
   const savedScope = savedView === undefined ? null : JSON.stringify([savedView.id, savedView.project_ids, savedView.project_id]);
   const [restoredSavedScope, setRestoredSavedScope] = React.useState<string | null>(null);
@@ -217,7 +217,7 @@ function ShellBody(): React.ReactElement {
   const projectId = client.account?.projects.find((project) => project.id === requestedProject || project.slug === requestedProject)?.id ?? requestedProject;
   React.useEffect(() => {
     if (scopeAccountKey !== scopeAccount) return;
-    setProjectScopePath(routePath);
+    setProjectScopePath(workBoardPath);
     setProjectIdState(projectId);
     writeLastProject(projectId);
     const project = projects.find((candidate) => candidate.id === projectId);

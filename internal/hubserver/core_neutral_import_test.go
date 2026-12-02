@@ -2,7 +2,9 @@ package hubserver
 
 import (
 	"database/sql"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"strconv"
 	"testing"
 	"time"
@@ -17,9 +19,27 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
+func hubserverRepoRootFS(t *testing.T) fs.FS {
+	t.Helper()
+	dir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "tools", "storageinventory", "mappings", "v1.json")); err == nil {
+			return os.DirFS(dir)
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			t.Fatalf("repository root not found from %s", dir)
+		}
+		dir = parent
+	}
+}
+
 func newCoreNeutralFixture(t *testing.T, organization tracker.OrganizationID, names ...string) *neutralimporttest.Fixture {
 	t.Helper()
-	return neutralimporttest.New(t, os.DirFS("../.."), organization, names...)
+	return neutralimporttest.New(t, hubserverRepoRootFS(t), organization, names...)
 }
 
 func coreImportPostgresWithAdmin(t *testing.T, maxConnections int, configure ...func(*pgxpool.Config)) (*postgres.Repository, *sql.DB) {
@@ -53,12 +73,12 @@ func coreImportPostgresWithAdmin(t *testing.T, maxConnections int, configure ...
 
 func coreWorkItemNeutralFixture(t *testing.T, org tracker.OrganizationID, project tracker.ProjectID, malformedQueue bool) *neutralimporttest.Fixture {
 	t.Helper()
-	return coreimporttest.WorkItems(t, os.DirFS("../.."), org, project, malformedQueue, coreimporttest.WorkItemBody())
+	return coreimporttest.WorkItems(t, hubserverRepoRootFS(t), org, project, malformedQueue, coreimporttest.WorkItemBody())
 }
 
 func coreWorkItemNeutralFixtureBody(t *testing.T, org tracker.OrganizationID, project tracker.ProjectID, malformedQueue bool, body string) *neutralimporttest.Fixture {
 	t.Helper()
-	return coreimporttest.WorkItems(t, os.DirFS("../.."), org, project, malformedQueue, body)
+	return coreimporttest.WorkItems(t, hubserverRepoRootFS(t), org, project, malformedQueue, body)
 }
 
 func coreImportBody() string {
@@ -67,7 +87,7 @@ func coreImportBody() string {
 
 func coreChangeNeutralFixture(t *testing.T, organization tracker.OrganizationID, project tracker.ProjectID, createdAt time.Time, descriptor policy.Descriptor, policyJSON []byte) *neutralimporttest.Fixture {
 	t.Helper()
-	return coreimporttest.Changes(t, os.DirFS("../.."), organization, project, createdAt, descriptor, policyJSON)
+	return coreimporttest.Changes(t, hubserverRepoRootFS(t), organization, project, createdAt, descriptor, policyJSON)
 }
 
 func parseTestTime(t *testing.T, raw string) time.Time {

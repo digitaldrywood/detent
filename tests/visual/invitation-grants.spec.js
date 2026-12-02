@@ -54,5 +54,5 @@ test("invited member receives only the selected read-only project", async ({ pag
     headers: { "X-CSRF-Token": bootstrap.csrf_token },
     data: { idempotency_key: "read-only-write", title: "Cannot create", state: "Todo" },
   });
-  expect(write.status()).toBe(404);
+  expect(write.status()).toBe(403);
 });

@@ -135,10 +135,8 @@ for (const scope of ["all", "project"]) {
     await page.keyboard.press("Escape");
     for (const [window, count, label, range] of [["7d", 3, "7 days", "7d"], ["1h", 1, "1 hour", "24h"]]) {
       const saved = page.waitForResponse((response) => response.url().endsWith("/work-view-preference") && response.request().method() === "PUT" && new URLSearchParams(response.request().postDataJSON().query).get("completed") === window);
-      const request = page.waitForRequest((request) => new URL(request.url()).searchParams.get("completed_window") === window);
       await counter.click();
       await page.getByRole("menuitemradio", { name: new RegExp(`^${label}`) }).click();
-      await request;
       await expect(counter).toHaveText(`${count * copies} shipped · ${window}`);
       await expect(page).toHaveURL(new RegExp(`completed=${window}`));
       await saved;

@@ -848,27 +848,27 @@ func TestNativeWorkClosedOrdering(t *testing.T) {
 	}
 }
 
-func importNativeWorkPageIssues(t *testing.T, f nativeFixture, issues []tracker.NativeIssue, histories [][]tracker.CollaborationEvent, recordBase ...int64) {
+func appendNativeWorkPageIssues(t *testing.T, source *neutralimporttest.Fixture, project tracker.ProjectID, issues []tracker.NativeIssue, histories [][]tracker.CollaborationEvent, stateBase int, recordBase int64) {
 	t.Helper()
-	source := newCoreNeutralFixture(t, f.project.OrganizationID, "issues", "workflow_states", "repositories", "queue_entries", "native_comments", "collaboration_versions", "collaboration_events", "issue_dependencies", "change_content_objects", "attachments")
 	states := map[string]int{}
 	for index, issue := range issues {
 		stateID, exists := states[issue.State]
 		if !exists {
-			stateID = len(states) + 1
+			stateID = stateBase + len(states) + 1
 			states[issue.State] = stateID
-			source.Add("workflow_states", map[string]any{"id": stateID, "project_id": f.project.ID, "detent_state": issue.State, "terminal": issue.Terminal})
+			source.Add("workflow_states", map[string]any{"id": stateID, "project_id": project, "detent_state": issue.State, "terminal": issue.Terminal})
 		}
 		actor := string(historyTestJSON(t, issue.Actor))
-		id := int64(1000 + index)
-		if len(recordBase) == 1 {
-			id = recordBase[0] + int64(index)
-		}
+		id := recordBase + int64(index)
 		var contract any
 		if issue.IssueContract != nil {
 			contract = string(historyTestJSON(t, issue.IssueContract))
 		}
-		source.Add("issues", map[string]any{"id": id, "native_id": issue.WorkItemID, "organization_id": issue.OrganizationID, "project_id": issue.ProjectID, "number": issue.Number, "revision": issue.Revision, "event_sequence": len(histories[index]) + 1, "native_source_key": nil, "title": issue.Title, "body": issue.Body, "issue_contract_json": contract, "report_context_json": nil, "actor_json": actor, "provenance_json": nil, "archived": issue.Archived, "created_at": hubapi.FormatHubTime(issue.CreatedAt), "updated_at": hubapi.FormatHubTime(issue.UpdatedAt), "native_created_at": hubapi.FormatHubTime(issue.CreatedAt), "native_updated_at": hubapi.FormatHubTime(issue.UpdatedAt), "last_activity_at": hubapi.FormatHubTime(issue.LastActivityAt), "workflow_state_id": stateID, "terminal_entered_at": nil, "labels_json": string(historyTestJSON(t, issue.Labels)), "assignees_json": string(historyTestJSON(t, issue.Assignees)), "author_login": issue.Actor.PrincipalID, "repository_id": nil, "dispatch_wait_since": nil})
+		var terminalEnteredAt any
+		if issue.Terminal && issue.ClosedAt != nil && !issue.ClosedAt.Before(issue.CreatedAt) && !issue.ClosedAt.After(issue.UpdatedAt) {
+			terminalEnteredAt = hubapi.FormatHubTime(*issue.ClosedAt)
+		}
+		source.Add("issues", map[string]any{"id": id, "native_id": issue.WorkItemID, "organization_id": issue.OrganizationID, "project_id": issue.ProjectID, "number": issue.Number, "revision": issue.Revision, "event_sequence": len(histories[index]) + 1, "native_source_key": nil, "title": issue.Title, "body": issue.Body, "issue_contract_json": contract, "report_context_json": nil, "actor_json": actor, "provenance_json": nil, "archived": issue.Archived, "created_at": hubapi.FormatHubTime(issue.CreatedAt), "updated_at": hubapi.FormatHubTime(issue.UpdatedAt), "native_created_at": hubapi.FormatHubTime(issue.CreatedAt), "native_updated_at": hubapi.FormatHubTime(issue.UpdatedAt), "last_activity_at": hubapi.FormatHubTime(issue.LastActivityAt), "workflow_state_id": stateID, "terminal_entered_at": terminalEnteredAt, "labels_json": string(historyTestJSON(t, issue.Labels)), "assignees_json": string(historyTestJSON(t, issue.Assignees)), "author_login": issue.Actor.PrincipalID, "repository_id": nil, "dispatch_wait_since": nil})
 		source.Add("collaboration_versions", map[string]any{"organization_id": issue.OrganizationID, "project_id": issue.ProjectID, "work_item_id": issue.WorkItemID, "record_id": issue.WorkItemID, "revision": issue.Revision, "encoding": "snapshot", "record_json": string(historyTestJSON(t, issue))})
 		source.Add("queue_entries", map[string]any{"id": id, "issue_id": id, "scope": "native", "state": issue.State, "rank": fmt.Sprintf("%04d", index), "priority_override": nil, "created_at": hubapi.FormatHubTime(issue.CreatedAt), "updated_at": hubapi.FormatHubTime(issue.UpdatedAt)})
 		events := append([]tracker.CollaborationEvent{{Type: "issue.created", RecordedAt: issue.CreatedAt, Data: tracker.CollaborationData{Revision: issue.Revision}}}, histories[index]...)
@@ -876,6 +876,16 @@ func importNativeWorkPageIssues(t *testing.T, f nativeFixture, issues []tracker.
 			source.Add("collaboration_events", map[string]any{"id": fmt.Sprintf("event_%s_%d", issue.WorkItemID, eventIndex), "organization_id": issue.OrganizationID, "project_id": issue.ProjectID, "work_item_id": issue.WorkItemID, "sequence": eventIndex + 1, "type": event.Type, "schema_version": 1, "actor_json": actor, "data_json": string(historyTestJSON(t, event.Data)), "event_revision": event.Data.Revision, "recorded_at": hubapi.FormatHubTime(event.RecordedAt)})
 		}
 	}
+}
+
+func importNativeWorkPageIssues(t *testing.T, f nativeFixture, issues []tracker.NativeIssue, histories [][]tracker.CollaborationEvent, recordBase ...int64) {
+	t.Helper()
+	source := newCoreNeutralFixture(t, f.project.OrganizationID, "issues", "workflow_states", "repositories", "queue_entries", "native_comments", "collaboration_versions", "collaboration_events", "issue_dependencies", "change_content_objects", "attachments")
+	base := int64(1000)
+	if len(recordBase) == 1 {
+		base = recordBase[0]
+	}
+	appendNativeWorkPageIssues(t, source, f.project.ID, issues, histories, 0, base)
 	input := coreimport.CoreWorkItemImportSource{BundlePath: source.Write(), OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, Objects: f.service.runDetailStore()}
 	if count, err := coreimport.ImportCoreWorkItems(t.Context(), f.service.database.postgres, input); err != nil || count != int64(len(issues)) {
 		t.Fatalf("historical page import count=%d error=%v", count, err)

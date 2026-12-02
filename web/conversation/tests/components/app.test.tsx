@@ -960,4 +960,45 @@ describe("the conversation shell", () => {
     expect(error.textContent).toContain("This conversation could not be opened.");
     expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
   }, 30_000);
+
+  it("scopes the board to a readable project slug when beforeLoad resolves after mount", async () => {
+    hub = await startMockHub({ deltaDelayMs: 0, heartbeatMs: 5_000, coordinator: "hub" });
+    const bootstrap = await loadBootstrap(hub.url);
+    const beta = bootstrap.projects.find((project) => project.id === "proj_beta");
+    expect(beta).toBeDefined();
+    let receiveReadable = () => {};
+    let releaseReadable = () => {};
+    const readableReceived = new Promise<void>((resolve) => { receiveReadable = resolve; });
+    const readableReleased = new Promise<void>((resolve) => { releaseReadable = resolve; });
+    onTestFinished(releaseReadable);
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://fixture.test");
+      if (url.pathname === "/api/v2/organizations/org_mock/readable/beta") {
+        receiveReadable();
+        await readableReleased;
+        return Response.json({ project_id: "proj_beta", work_item_id: "" });
+      }
+      return sameRealmFetch(input, init);
+    });
+    client = makeClient({
+      origin: hub.url,
+      bootstrap,
+      transport: fetchEventStreamTransport(sameRealmFetch),
+      heartbeatTimeoutMs: 20_000,
+    });
+    const router = makeRouter(createMemoryHistory({ initialEntries: ["/beta"] }));
+    render(
+      <RegistryProvider>
+        <ClientContext.Provider value={client}>
+          <RouterProvider router={router} />
+        </ClientContext.Provider>
+      </RegistryProvider>,
+    );
+    await readableReceived;
+    await act(async () => {
+      releaseReadable();
+    });
+    await waitFor(() => expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("beta"));
+    expect(useUiStateStore.getState().sidebarProjectScopeKey).toBe(sidebarProjectScopeKey(beta!));
+  }, 30_000);
 });

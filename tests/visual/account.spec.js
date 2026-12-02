@@ -203,31 +203,6 @@ test("removing the last owner is refused by the hub and said in the page", async
 
 test("Runners enrolls a host through the hub with a masked command", async ({ page }) => {
   const errors = watchConsole(page);
-  await openAs(page, "owner", "/settings/organization/members");
-  const granted = await page.evaluate(async () => {
-    const bootstrap = await (await fetch("/app/bootstrap")).json();
-    const base = bootstrap.api_base;
-    const members = await (await fetch(`${base}/members`)).json();
-    const me = members.members.find((member) => member.user_id === bootstrap.actor.subject);
-    if (me === undefined) return false;
-    for (const project of bootstrap.projects) {
-      const response = await fetch(`${base}/members/${encodeURIComponent(me.id)}/grants`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json", "X-CSRF-Token": bootstrap.csrf_token },
-        body: JSON.stringify({
-          project_id: project.id,
-          write: true,
-          runner: true,
-          revoke: false,
-          idempotency_key: `spec-runner-grant-${project.id}`,
-        }),
-      });
-      if (!response.ok) return false;
-    }
-    return true;
-  });
-  expect(granted, "the fixture owner could be granted runner management").toBe(true);
-
   await openAs(page, "owner", "/fleet");
   await expect(page).toHaveURL(/\/settings\/runners$/);
   await page.getByRole("button", { name: "Add runner", exact: true }).click();

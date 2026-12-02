@@ -18,6 +18,7 @@ import (
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/hubclient"
 	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/coreimport"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
@@ -290,8 +291,11 @@ func (f *browserHostedFixture) seedBoardDefaults(t *testing.T) {
 		{Name: "Done", Terminal: true},
 		{Name: "Cancelled", Terminal: true},
 	}
+	organization := tracker.OrganizationID(f.service.config.Hosted.OrganizationID)
+	source := newCoreNeutralFixture(t, organization, "issues", "workflow_states", "repositories", "queue_entries", "native_comments", "collaboration_versions", "collaboration_events", "issue_dependencies", "change_content_objects", "attachments")
+	seeded := make(map[tracker.ProjectID][]tracker.NativeIssue, 2)
 	for projectIndex, project := range []string{f.project, f.privateProject} {
-		scope := hubscope.NativeScope{Organization: tracker.OrganizationID(f.service.config.Hosted.OrganizationID), Project: tracker.ProjectID(project)}
+		scope := hubscope.NativeScope{Organization: organization, Project: tracker.ProjectID(project)}
 		if err := f.service.config.TenantRepository.WriteTenant(t.Context(), scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
 			project, err := w.ProjectRecord(t.Context(), scope.Project)
 			if err != nil {
@@ -328,10 +332,20 @@ func (f *browserHostedFixture) seedBoardDefaults(t *testing.T) {
 			issues = append(issues, issue)
 			histories = append(histories, []tracker.CollaborationEvent{{Type: "workflow.transitioned", RecordedAt: at, Data: tracker.CollaborationData{Revision: issue.Revision, FromState: "Todo", ToState: seed.state}}})
 		}
-		importNativeWorkPageIssues(t, nativeFixture{service: f.service, project: tracker.NativeProject{OrganizationID: scope.Organization, ID: scope.Project}}, issues, histories, int64(2000+1000*projectIndex))
-		if err := f.service.config.TenantRepository.ReadTenant(t.Context(), scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+		appendNativeWorkPageIssues(t, source, scope.Project, issues, histories, 100*projectIndex, int64(2000+1000*projectIndex))
+		seeded[scope.Project] = issues
+	}
+	bundlePath := source.Write()
+	for _, project := range []string{f.project, f.privateProject} {
+		projectID := tracker.ProjectID(project)
+		issues := seeded[projectID]
+		input := coreimport.CoreWorkItemImportSource{BundlePath: bundlePath, OrganizationID: organization, ProjectID: projectID, Objects: f.service.runDetailStore()}
+		if count, err := coreimport.ImportCoreWorkItems(t.Context(), f.service.database.postgres, input); err != nil || count != int64(len(issues)) {
+			t.Fatalf("historical page import count=%d error=%v", count, err)
+		}
+		if err := f.service.config.TenantRepository.ReadTenant(t.Context(), organization, corestore.Serving, func(r tenantstore.Reader) error {
 			for _, issue := range issues {
-				row, err := r.WorkItem(t.Context(), scope.Project, issue.WorkItemID)
+				row, err := r.WorkItem(t.Context(), projectID, issue.WorkItemID)
 				if err != nil {
 					return err
 				}
