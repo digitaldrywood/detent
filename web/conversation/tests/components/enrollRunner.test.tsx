@@ -26,6 +26,7 @@ if (typeof globalThis.PointerEvent === "undefined") {
 
 afterEach(() => {
   cleanup();
+  localStorage.clear();
   client?.handles.clear();
   client = undefined;
   vi.useRealTimers();

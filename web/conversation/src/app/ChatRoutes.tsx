@@ -14,12 +14,10 @@ import type {
   IssueProposal,
   IssueResult,
   Message,
-  PreferenceChoices,
   Question,
   TurnPreferences,
 } from "../contracts/index.ts";
 import {
-  AUTO_PREFERENCE,
   DEFAULT_TURN_PREFERENCES,
   HUB_ENVIRONMENT_ID,
   projectCoordinatorAvailable,

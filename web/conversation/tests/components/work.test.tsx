@@ -472,10 +472,6 @@ describe("the board card", () => {
     expect(onMove).toHaveBeenCalledWith(expect.objectContaining({ id: item().id }), "In Review");
   });
 
-  // Escape and focus return are asserted in a real browser
-  // (tests/visual/work.spec.js): while a Base UI menu is open, jsdom spends
-  // seconds per frame on its positioner, so a wait inside it times out.
-
   it("has no move menu at all when the workflow allows none", () => {
     render(
       <IssueCard item={item()} showProject={false} now={NOW} onOpen={vi.fn()} moves={[]} onMove={vi.fn()} />,

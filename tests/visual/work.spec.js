@@ -120,14 +120,24 @@ test.describe("the work board", () => {
     expect(await items.count()).toBeGreaterThan(0);
     const target = await items.first().innerText();
 
-    const moved = page.waitForResponse((response) =>
-      response.request().method() === "POST" && new URL(response.url()).pathname.endsWith("/workflow"));
-    await page.keyboard.press("Enter");
-    expect((await moved).ok()).toBe(true);
-
+    let released;
+    const held = new Promise((resolve) => {
+      released = resolve;
+    });
+    await page.route("**/work-items/*/workflow", async (route) => {
+      await held;
+      await route.continue();
+    });
     const inTarget = () => page
       .locator(`[data-testid="board-lane"][data-lane="${target}"]`)
       .getByRole("button", REVIEW_CARD);
+    await page.keyboard.press("Enter");
+    await expect(inTarget()).toBeVisible({ timeout: 2_000 });
+    const moved = page.waitForResponse((response) =>
+      response.request().method() === "POST" && new URL(response.url()).pathname.endsWith("/workflow"));
+    released();
+    expect((await moved).ok()).toBe(true);
+
     await expect(inTarget()).toBeVisible();
     await page.reload({ waitUntil: "domcontentloaded" });
     await expect(inTarget()).toBeVisible();

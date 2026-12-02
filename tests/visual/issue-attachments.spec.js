@@ -89,3 +89,34 @@ test("another project's attachment renders unavailable without requesting bytes"
   expect(store.reads.filter((url) => url.includes(id))).toEqual([]);
 });
 
+test("attach works in the issue body and new issue editors", async ({ page }) => {
+  await attachmentStore(page);
+  await openIssue(page);
+  await page.getByRole("button", { name: "Edit body", exact: true }).click();
+  const editor = page.getByRole("textbox", { name: "Issue body", exact: true });
+  const bodyChooser = page.waitForEvent("filechooser");
+  await page.getByTestId("issue-body").getByRole("button", { name: "Attach files", exact: true }).click();
+  await (await bodyChooser).setFiles({ name: "body-attach.png", mimeType: "image/png", buffer: png });
+  await expect(editor).toHaveValue(/attachment:att_/);
+  await page.getByRole("button", { name: "Save body", exact: true }).click();
+  await expect(page.getByTestId("issue-body").getByTestId("issue-attachment-image")).toBeVisible();
+
+  await page.goto(`${hub.fixture.url}/work/p/${hub.fixture.project_id}`);
+  await page.getByTestId("board-new-issue").click();
+  const dialog = page.getByRole("dialog", { name: "New issue", exact: true });
+  await dialog.getByLabel("Title", { exact: true }).fill("Ocean sunset");
+  const body = dialog.getByLabel("What needs doing", { exact: true });
+  await body.fill("## Acceptance criteria\nThe issue retains its attachment.\n## Must not break\nExisting issue attachments remain accessible.\n## How we know it worked\nOpen the created issue and view its attachment.\n");
+  const dialogChooser = page.waitForEvent("filechooser");
+  await dialog.getByRole("button", { name: "Attach files", exact: true }).click();
+  await (await dialogChooser).setFiles({ name: "notes.txt", mimeType: "text/plain", buffer: Buffer.from("hello") });
+  await expect(body).toHaveValue(/attachment:att_/);
+  await dialog.getByRole("button", { name: "Create issue", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await page.getByTestId("issue-card").filter({ hasText: "Ocean sunset" }).getByTestId("issue-card-open").click();
+  const chip = page.getByTestId("issue-body").getByTestId("issue-attachment-file");
+  await expect(chip).toBeVisible();
+  await expect(chip).toContainText("notes.txt");
+  await expect(chip).toHaveAttribute("download", "notes.txt");
+});
+

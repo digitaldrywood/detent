@@ -736,3 +736,83 @@ test("archives native work, finds retained history, and restores from the archiv
   expect(restored.payload.state).toBe("Done");
   expect(errors).toEqual([]);
 });
+
+test("lists the chat in the sidebar and filters it from the search box", async ({ page }) => {
+  const errors = watchConsole(page);
+  await openChat(page);
+  await sendWithKeyboard(page, "Explain the admission gate to me");
+  await expect(page).toHaveURL(/\/chat\/c\/conv_[0-9a-f]+$/);
+  const conversationURL = page.url();
+  const userTurn = page.getByTestId("user-turn").first();
+  await expect(userTurn).toContainText("Explain the admission gate to me");
+  await expect(composer(page)).toBeFocused();
+
+  let releaseConversation;
+  const conversationReady = new Promise((resolve) => { releaseConversation = resolve; });
+  await page.route(/\/api\/v2\/organizations\/[^/]+\/projects\/[^/]+\/conversations\/conv_[^/?]+$/, async (route) => {
+    if (route.request().method() !== "GET") return route.continue();
+    const response = await route.fetch();
+    await conversationReady;
+    await route.fulfill({ response });
+  });
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await expect(page).toHaveURL(conversationURL);
+
+  const sidebar = page.getByRole("complementary", { name: "Conversations" });
+  const newRow = sidebar
+    .getByTestId("sidebar-row-card")
+    .filter({ hasText: "Explain the admission gate" });
+  await expect(newRow).toBeVisible();
+
+  const search = sidebar.getByRole("combobox", { name: "Search threads" });
+  await search.focus();
+  await expect(search).toBeFocused();
+  await expect(page.getByText("Opening conversation…", { exact: true })).toBeVisible();
+  releaseConversation();
+  await expect(composer(page)).toBeEditable();
+  await expect(search).toBeFocused();
+  await expect(userTurn).toContainText("Explain the admission gate to me");
+  const searchRequest = page.waitForRequest((request) => {
+    const url = new URL(request.url());
+    return request.method() === "GET" && url.pathname.endsWith("/conversations") && url.searchParams.get("q") === "Lease renewal";
+  });
+  await page.keyboard.type("Lease renewal");
+  await expect(search).toHaveValue("Lease renewal");
+  await expect(search).toBeFocused();
+  await expectComposerText(page, "");
+  await searchRequest;
+
+  const results = sidebar.getByRole("listbox", { name: "Thread search results" });
+  await expect(results.getByText(/Lease renewal under load/)).toBeVisible();
+  await expect(results.getByText(/Explain the admission gate/)).toHaveCount(0);
+
+  await page.keyboard.press("ControlOrMeta+a");
+  await page.keyboard.press("Backspace");
+  await expect(search).toHaveValue("");
+  await expect(search).toBeFocused();
+  await expect(newRow).toBeVisible();
+  await expect(page).toHaveURL(conversationURL);
+  await expect(userTurn).toContainText("Explain the admission gate to me");
+  expect(errors).toEqual([]);
+});
+
+test("serves the Detent favicon on Hub routes", async ({ page }) => {
+  await page.goto(hub.fixture.accounts.owner, { waitUntil: "domcontentloaded" });
+  for (const route of ["/chat", "/work"]) {
+    await page.goto(`${hub.fixture.url}${route}`, { waitUntil: "domcontentloaded" });
+    for (const icon of [
+      { rel: "icon", type: "image/svg+xml", sizes: null, file: "favicon.svg" },
+      { rel: "icon", type: "image/png", sizes: "32x32", file: "favicon-32.png" },
+      { rel: "apple-touch-icon", type: null, sizes: "180x180", file: "apple-touch-icon.png" },
+    ]) {
+      const link = page.locator(`head link[rel="${icon.rel}"][href$="/${icon.file}"]`);
+      await expect(link).toHaveCount(1);
+      if (icon.type) await expect(link).toHaveAttribute("type", icon.type);
+      if (icon.sizes) await expect(link).toHaveAttribute("sizes", icon.sizes);
+      const href = await link.getAttribute("href");
+      const response = await page.request.get(new URL(href, page.url()).toString());
+      expect(response.status()).toBe(200);
+      expect(response.headers()["content-type"]).toContain(icon.type ?? "image/png");
+    }
+  }
+});

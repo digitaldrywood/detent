@@ -65,10 +65,6 @@ describe("Composer", () => {
         access: [{ id: "read_only", label: "Read only", default: true }],
       },
     });
-    // Opening a Base UI select needs layout and animation jsdom does not have,
-    // so the options themselves are asserted in the browser spec
-    // (`tests/visual/conversation.spec.js`, "the composer's pickers"). What is
-    // checkable here is that each trigger is a real combobox on "Auto".
     for (const label of ["Model", "Reasoning effort", "Runtime access"]) {
       expect(screen.getByLabelText(label).getAttribute("aria-haspopup")).toBe("listbox");
       expect(screen.getByLabelText(label).textContent).toContain("Auto");

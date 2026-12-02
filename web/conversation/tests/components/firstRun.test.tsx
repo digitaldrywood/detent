@@ -342,6 +342,18 @@ describe("the new project entry points", () => {
     const dialog = await screen.findByRole("dialog", { name: "New issue" }, { timeout: 5_000 });
     expect((within(dialog).getByLabelText("Lane") as HTMLSelectElement).value).toBe(lane);
     expect(within(dialog).queryByRole("option", { name: "Triage" })).toBeNull();
+    const payloads: Array<{ state?: string; title?: string }> = [];
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === "POST" && String(input).endsWith("/work-items") && typeof init.body === "string") {
+        payloads.push(JSON.parse(init.body) as { state?: string; title?: string });
+      }
+      return sameRealmFetch(input, init);
+    });
+    fireEvent.change(within(dialog).getByLabelText("Title"), { target: { value: "Lane add issue" } });
+    fireEvent.change(within(dialog).getByLabelText("What needs doing"), { target: { value: "Created from the lane add button." } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create issue" }));
+    await waitFor(() => expect(payloads).toHaveLength(1));
+    expect(payloads[0]).toMatchObject({ state: lane, title: "Lane add issue" });
   }, 30_000);
 
   it("keeps the board and drops the checklist once there are issues", async () => {
