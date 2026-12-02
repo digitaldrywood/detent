@@ -500,6 +500,7 @@ func testPostgresHostSessionStartRollback(t *testing.T, f hubfixture.LeasedRunne
 			first.Store(&startReceipt{ID: snapshot.ID, Key: mutation.Key, ProcessKey: mutation.ProcessKey})
 			if deadline {
 				cancel(context.DeadlineExceeded)
+				<-r.Context().Done()
 				return
 			}
 			if disconnect {

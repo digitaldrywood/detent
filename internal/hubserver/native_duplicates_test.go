@@ -52,7 +52,22 @@ func projectNativeItemPages(t *testing.T, service *Service, organization tracker
 			t.Fatal(err)
 		}
 		if progressed {
-			return
+			complete := true
+			err = repository.WriteTenant(t.Context(), organization, corestore.Background, func(w tenantstore.Writer) error {
+				backfiller, ok := w.(viewstore.WorkItemPageBackfiller)
+				if !ok {
+					return nil
+				}
+				var err error
+				complete, err = backfiller.BackfillWorkItemPages(t.Context())
+				return err
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if complete {
+				return
+			}
 		}
 	}
 	t.Fatal("page projection fixture did not finish")

@@ -479,7 +479,8 @@ func TestCoordinatorWorkflowTools(t *testing.T) {
 			case "stale cloud workflow":
 				coordinatorFixtureProject(t, f.service, "org_security", f.project, func(*projectstore.Record) {})
 			case "leased work item refuses cloud workflow":
-				leasedResponse := f.request(t, owner, http.MethodPost, f.base+"/work-items", map[string]any{"idempotency_key": "leased-issue", "title": "Work in progress", "body": nativeContractTestBody, "state": "Todo"})
+				leasedBody := "## Acceptance criteria\nActive runner lease blocks cloud workflow mutation.\n## Must not break\nRunning claims keep their pinned configuration.\n## How we know it worked\nWorkflow edits return unprocessable entity while leased."
+				leasedResponse := f.request(t, owner, http.MethodPost, f.base+"/work-items", map[string]any{"idempotency_key": "leased-issue", "title": "Work in progress", "body": leasedBody, "state": "Todo"})
 				requireNativeStatus(t, leasedResponse, http.StatusOK)
 				var leased tracker.NativeIssue
 				decodeHubResponse(t, leasedResponse, &leased)
