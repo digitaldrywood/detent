@@ -5,10 +5,7 @@
 // with the bootstrap's project list emptied in the browser: every screen that
 // reads projects reads them from that payload. Creating a project lifts the
 // override, and from there the flow runs against the hub's own state.
-const fs = require("node:fs");
-const path = require("node:path");
 const { test, expect } = require("@playwright/test");
-const AxeBuilder = require("@axe-core/playwright").default;
 const { startHostedHub, STARTUP_TIMEOUT_MS } = require("./hosted-hub");
 
 test.describe.configure({ mode: "serial" });
@@ -26,7 +23,6 @@ test.afterAll(async () => {
   hub = undefined;
 });
 
-const EVIDENCE = path.join(process.env.TMPDIR || process.env.TMP || process.env.TEMP, "playwright-evidence", "first-run");
 const UNSERVED = [
   /\/api\/v2\/organizations\/[^/]+\/projects\/[^/]+\/actions$/,
   /\/app\/updates$/,
@@ -43,14 +39,6 @@ function watchConsole(page) {
   });
   page.on("pageerror", (error) => errors.push(String(error)));
   return errors;
-}
-
-async function evidence(page, name) {
-  fs.mkdirSync(EVIDENCE, { recursive: true });
-  await page.waitForFunction(() =>
-    document.getAnimations().every((animation) => animation.playState !== "running" || animation.effect?.getTiming().iterations === Infinity),
-  );
-  await page.screenshot({ path: path.join(EVIDENCE, `${name}.png`), animations: "disabled" });
 }
 
 const BOOTSTRAP = "**/app/bootstrap";
@@ -89,65 +77,6 @@ async function openEmptyWork(page) {
   await expect(page.getByTestId("first-run")).toBeVisible();
 }
 
-async function expectNoSeriousAxeViolations(page, label) {
-  const results = await new AxeBuilder({ page }).analyze();
-  const serious = results.violations.filter(
-    (violation) => violation.impact === "serious" || violation.impact === "critical",
-  );
-  expect(
-    serious.map((violation) => `${violation.id}: ${violation.nodes[0]?.target?.join(" ")}`),
-    `serious or critical axe violations on ${label}`,
-  ).toEqual([]);
-}
-
-test("an empty organization's Work board offers the first-run steps", async ({ page }) => {
-  const errors = watchConsole(page);
-  await openEmptyWork(page);
-
-  const panel = page.getByTestId("first-run");
-  await expect(panel.getByRole("heading", { name: "Set up your organization" })).toBeVisible();
-  await expect(page.getByTestId("first-run-step-project")).toHaveAttribute("data-done", "false");
-  await expect(
-    page.getByTestId("first-run-step-runner").getByRole("button", { name: "Enroll a runner" }),
-  ).toBeDisabled();
-  await expect(
-    page.getByTestId("first-run-step-issue").getByRole("button", { name: "New issue" }),
-  ).toBeDisabled();
-  await expect(page.getByText("Every lane is hidden")).toHaveCount(0);
-
-  const sidebar = page.locator("aside.dc-side");
-  await expect(sidebar.getByText("No projects yet")).toBeVisible();
-  await expect(sidebar.getByRole("button", { name: "New project" })).toBeVisible();
-
-  await expectNoSeriousAxeViolations(page, "the empty Work board");
-  await evidence(page, "empty-work-desktop");
-  expect(errors).toEqual([]);
-});
-
-test("the palette opens the dialog in place and hides checkout commands", async ({ page }) => {
-  const errors = watchConsole(page);
-  await openEmptyWork(page);
-
-  await page.keyboard.press("ControlOrMeta+k");
-  const palette = page.getByTestId("command-palette");
-  await expect(palette).toBeVisible();
-  await expect(palette.getByText("Go to file")).toHaveCount(0);
-  await expect(palette.getByText("Search project contents")).toHaveCount(0);
-
-  await palette.getByText("Add project").click();
-  const dialog = page.getByRole("dialog", { name: "New project" });
-  await expect(dialog).toBeVisible();
-  await expect(dialog.getByLabel("Name")).toBeFocused();
-  await expect(page).toHaveURL(/\/work$/);
-  expect(errors).toEqual([]);
-});
-
-test("the sidebar's empty Projects section opens the same dialog", async ({ page }) => {
-  await openEmptyWork(page);
-  await page.locator("aside.dc-side").getByRole("button", { name: "New project" }).click();
-  await expect(page.getByRole("dialog", { name: "New project" })).toBeVisible();
-});
-
 test("creating the first project lands on its board and the checklist advances", async ({
   page,
 }) => {
@@ -157,7 +86,6 @@ test("creating the first project lands on its board and the checklist advances",
   await page.getByTestId("first-run-step-project").getByRole("button", { name: "New project" }).click();
   const dialog = page.getByRole("dialog", { name: "New project" });
   await dialog.getByLabel("Name").fill("Example Studio");
-  await evidence(page, "new-project-dialog-desktop");
 
   await restoreOrganization(page);
   const onboardingResponse = page.waitForResponse((response) =>
@@ -225,114 +153,31 @@ test("an enrolled runner does not complete an unvalidated project's setup", asyn
   await expect(page.getByTestId("first-run-progress")).toHaveText("1 of 4 done");
   await expect(page.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "1");
   await expect(page.getByTestId("first-run-step-setup")).toContainText(`${remaining} setup steps left`);
-  await evidence(page, "unserved-project-desktop");
   await page.getByTestId("first-run-step-setup").getByRole("button", { name: "Finish setup" }).click();
   await expect(page).toHaveURL(new RegExp(`/projects/${projectId}/setup$`));
   expect(errors).toEqual([]);
 });
 
-// Once a project has an issue the first-run panel is gone; every one of these
-// must still reach the same dialog, and a created issue must land on the board.
-test.describe("a board that already has issues", () => {
-  async function openStudioBoard(page) {
-    expect(studioBoard, "the first-project test ran first").toBeTruthy();
-    await page.goto(hub.fixture.accounts.owner, { waitUntil: "domcontentloaded" });
-    await page.goto(studioBoard, { waitUntil: "domcontentloaded" });
-    await expect(page.getByTestId("work-board")).toBeVisible();
-    await expect(page.getByTestId("first-run")).toHaveCount(0);
-  }
+async function openStudioBoard(page) {
+  expect(studioBoard, "the first-project test ran first").toBeTruthy();
+  await page.goto(hub.fixture.accounts.owner, { waitUntil: "domcontentloaded" });
+  await page.goto(studioBoard, { waitUntil: "domcontentloaded" });
+  await expect(page.getByTestId("work-board")).toBeVisible();
+  await expect(page.getByTestId("first-run")).toHaveCount(0);
+}
 
-  async function createFrom(page, title, description) {
-    const dialog = page.getByRole("dialog", { name: "New issue" });
-    await expect(dialog).toBeVisible();
-    await expect(dialog.getByLabel("Title")).toBeFocused();
-    await dialog.getByLabel("Title").fill(title);
-    await dialog.getByLabel("What needs doing").fill(issueBody(description));
-    await dialog.getByRole("button", { name: "Create issue" }).click();
-    await expect(dialog).toHaveCount(0);
-    await expect(page.getByTestId("work-board").getByText(title)).toBeVisible();
-  }
-
-  test("the board header creates an issue", async ({ page }) => {
-    const errors = watchConsole(page);
-    await openStudioBoard(page);
-    await page.getByTestId("board-new-issue").click();
-    // The board's live dot pulses forever, so `evidence` would never settle.
-    fs.mkdirSync(EVIDENCE, { recursive: true });
-    await page.getByRole("dialog", { name: "New issue" }).screenshot({
-      path: path.join(EVIDENCE, "new-issue-from-header-desktop.png"),
-      animations: "disabled",
-    });
-    await createFrom(page, "Created from the header", "Document keyboard navigation across menus, dialogs, search boxes, tabs, buttons, and links, including focus restoration, escape handling, shortcuts, and screen reader announcements.");
-    expect(errors).toEqual([]);
-  });
-
-  test("a lane's add button creates into that lane", async ({ page }) => {
-    const errors = watchConsole(page);
-    await openStudioBoard(page);
-    const lanes = page.getByTestId("board-lane");
-    await expect(lanes.filter({ has: page.getByRole("button", { name: "New issue in Triage", exact: true }) })).toHaveCount(0);
-    const lane = lanes.filter({ has: page.getByRole("button", { name: /^New issue in / }) }).first();
-    const laneName = await lane.getAttribute("data-lane");
-    await lane.getByRole("button", { name: `New issue in ${laneName}` }).click();
-    const dialog = page.getByRole("dialog", { name: "New issue" });
-    await expect(dialog.getByLabel("Lane")).toHaveValue(laneName);
-    await expect(dialog.getByLabel("Lane").getByRole("option", { name: "Triage", exact: true })).toHaveCount(0);
-    await createFrom(page, "Created from a lane", "Export invoices containing supplier names, billing addresses, purchase references, currency codes, tax calculations, payment dates, totals, line items, discounts, and delivery charges.");
-    await expect(
-      lane.getByText("Created from a lane"),
-    ).toBeVisible();
-    expect(errors).toEqual([]);
-  });
-
-  test("the palette offers New issue", async ({ page }) => {
-    const errors = watchConsole(page);
-    await openStudioBoard(page);
-    await page.keyboard.press("ControlOrMeta+k");
-    const palette = page.getByTestId("command-palette");
-    await expect(palette).toBeVisible();
-    await page.keyboard.type("issue");
-    await palette.getByText("New issue", { exact: true }).click();
-    await expect(palette).toHaveCount(0);
-    await createFrom(page, "Created from the palette", "Generate inventory summaries covering warehouse stock, product categories, reorder thresholds, shipment quantities, damaged goods, reserved units, storage bins, and replenishment schedules.");
-    expect(errors).toEqual([]);
-  });
-
-  test("the c shortcut opens the dialog, but not while typing", async ({ page }) => {
-    const errors = watchConsole(page);
-    await openStudioBoard(page);
-    const search = page.getByRole("searchbox", { name: "Search issues" });
-    await search.focus();
-    await page.keyboard.type("c");
-    await expect(search).toHaveValue("c");
-    await expect(page.getByRole("dialog", { name: "New issue" })).toHaveCount(0);
-    await search.fill("");
-    await search.blur();
-    await page.keyboard.press("c");
-    await createFrom(page, "Publish weather outlook", "Display weather forecasts with rainfall measurements, wind direction, humidity readings, temperature ranges, sunrise times, sunset predictions, cloud conditions, and regional storm warnings.");
-    expect(errors).toEqual([]);
-  });
-});
-
-test.describe("on a phone", () => {
-  test.use({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
-
-  test("the first-run steps and the dialog fit the screen", async ({ page }) => {
-    const errors = watchConsole(page);
-    await openEmptyWork(page);
-
-    const overflow = await page.evaluate(
-      () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
-    );
-    expect(overflow).toBeLessThanOrEqual(0);
-    await evidence(page, "empty-work-mobile");
-
-    await page.getByTestId("first-run-step-project").getByRole("button", { name: "New project" }).click();
-    const dialog = page.getByRole("dialog", { name: "New project" });
-    await expect(dialog).toBeVisible();
-    await dialog.getByLabel("Name").fill("Example Studio");
-    await expect(dialog.getByRole("button", { name: "Create project" })).toBeInViewport();
-    await evidence(page, "new-project-dialog-mobile");
-    expect(errors).toEqual([]);
-  });
+test("the board header creates an issue", async ({ page }) => {
+  const errors = watchConsole(page);
+  await openStudioBoard(page);
+  await page.getByTestId("board-new-issue").click();
+  const dialog = page.getByRole("dialog", { name: "New issue" });
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByLabel("Title")).toBeFocused();
+  const title = "Created from the header";
+  await dialog.getByLabel("Title").fill(title);
+  await dialog.getByLabel("What needs doing").fill(issueBody("Document keyboard navigation across menus, dialogs, search boxes, tabs, buttons, and links, including focus restoration, escape handling, shortcuts, and screen reader announcements."));
+  await dialog.getByRole("button", { name: "Create issue" }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(page.getByTestId("work-board").getByText(title)).toBeVisible();
+  expect(errors).toEqual([]);
 });

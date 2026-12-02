@@ -245,6 +245,16 @@ describe("the command palette", () => {
     });
   }, 30_000);
 
+  it("opens the New issue dialog in place from New issue", async () => {
+    const { router } = await mountShell();
+    const before = router.state.location.pathname;
+    const popup = await openPalette();
+    fireEvent.click(within(popup).getByText("New issue"));
+    const dialog = await screen.findByRole("dialog", { name: "New issue" }, { timeout: 5_000 });
+    expect(within(dialog).getByLabelText("Title")).toBeTruthy();
+    expect(router.state.location.pathname).toBe(before);
+  }, 30_000);
+
   it("says why a reader who cannot manage projects cannot add one", async () => {
     await mountShell("/chat", { account: "read_only" });
     const popup = await openPalette();

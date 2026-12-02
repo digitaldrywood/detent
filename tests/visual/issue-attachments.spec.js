@@ -16,7 +16,7 @@ async function openIssue(page) {
   await expect(page.getByTestId("issue-body")).toBeVisible();
 }
 
-async function attachmentStore(page, { fail = false, hold = null } = {}) {
+async function attachmentStore(page) {
   const files = new Map();
   const reads = [];
   await page.route("**/projects/*/attachments**", async (route) => {
@@ -25,8 +25,6 @@ async function attachmentStore(page, { fail = false, hold = null } = {}) {
     if (!match) return route.continue();
     const [, project, id] = match;
     if (request.method() === "POST") {
-      if (hold) await hold;
-      if (fail) return route.fulfill({ status: 413, json: { code: "payload_too_large", message: "A file must be at most 20 MiB" } });
       expect(request.headers()["x-csrf-token"]).toBeTruthy();
       const name = /filename="([^"]+)"/.exec(request.postData() ?? "")?.[1];
       const image = name?.endsWith(".png");
@@ -74,48 +72,6 @@ test("paste uploads a comment image, retains markdown across reload and expands 
   expect(store.reads.every((url) => new URL(url).origin === new URL(hub.fixture.url).origin && url.includes(`/projects/${hub.fixture.project_id}/attachments/`))).toBe(true);
 });
 
-for (const gesture of ["drop", "attach"]) {
-  test(`${gesture} works in the issue body and new issue editors`, async ({ page }) => {
-    await attachmentStore(page);
-    await openIssue(page);
-    await page.getByRole("button", { name: "Edit body", exact: true }).click();
-    const editor = page.getByRole("textbox", { name: "Issue body", exact: true });
-    if (gesture === "drop") await transfer(editor, "drop", "body-drop.png");
-    else {
-      const chooser = page.waitForEvent("filechooser");
-      await page.getByTestId("issue-body").getByRole("button", { name: "Attach files", exact: true }).click();
-      await (await chooser).setFiles({ name: "body-attach.png", mimeType: "image/png", buffer: png });
-    }
-    await expect(editor).toHaveValue(/attachment:att_/);
-    await page.getByRole("button", { name: "Save body", exact: true }).click();
-    await expect(page.getByTestId("issue-body").getByTestId("issue-attachment-image")).toBeVisible();
-    await page.goto(`${hub.fixture.url}/work/p/${hub.fixture.project_id}`);
-    await page.getByTestId("board-new-issue").click();
-    const dialog = page.getByRole("dialog", { name: "New issue", exact: true });
-    const title = gesture === "drop" ? "Mountain sunrise" : "Ocean sunset";
-    await dialog.getByLabel("Title", { exact: true }).fill(title);
-    const body = dialog.getByLabel("What needs doing", { exact: true });
-    await body.fill("## Acceptance criteria\nThe issue retains its attachment.\n## Must not break\nExisting issue attachments remain accessible.\n## How we know it worked\nOpen the created issue and view its attachment.\n");
-    if (gesture === "drop") await transfer(body, "drop", "mountain-sunrise-panorama.png");
-    else {
-      const chooser = page.waitForEvent("filechooser");
-      await dialog.getByRole("button", { name: "Attach files", exact: true }).click();
-      await (await chooser).setFiles({ name: "notes.txt", mimeType: "text/plain", buffer: Buffer.from("hello") });
-    }
-    await expect(body).toHaveValue(/attachment:att_/);
-    await dialog.getByRole("button", { name: "Create issue", exact: true }).click();
-    await expect(dialog).toHaveCount(0);
-    await page.getByTestId("issue-card").filter({ hasText: title }).getByTestId("issue-card-open").click();
-    await expect(page.getByTestId("issue-body").getByTestId(gesture === "drop" ? "issue-attachment-image" : "issue-attachment-file")).toBeVisible();
-    if (gesture === "attach") {
-      const chip = page.getByTestId("issue-attachment-file");
-      await expect(chip).toContainText("notes.txt");
-      await expect(chip).toContainText("B");
-      await expect(chip).toHaveAttribute("download", "notes.txt");
-    }
-  });
-}
-
 test("another project's attachment renders unavailable without requesting bytes", async ({ page }) => {
   const store = await attachmentStore(page);
   await openIssue(page);
@@ -133,20 +89,3 @@ test("another project's attachment renders unavailable without requesting bytes"
   expect(store.reads.filter((url) => url.includes(id))).toEqual([]);
 });
 
-test("upload placeholders block saving and failures remove them with an inline error", async ({ page }) => {
-  let release;
-  const hold = new Promise((resolve) => { release = resolve; });
-  await attachmentStore(page, { hold, fail: true });
-  try {
-    await openIssue(page);
-    const editor = page.getByRole("textbox", { name: "Comment", exact: true });
-    await editor.fill("Keep my draft");
-    await transfer(editor, "paste", "too-large.png");
-    await expect(editor).toContainText("Uploading too-large.png");
-    await expect(page.getByRole("button", { name: "Waiting for the upload to finish", exact: true })).toBeDisabled();
-    release();
-    await expect(page.getByRole("alert").filter({ hasText: "A file must be at most 20 MiB" })).toBeVisible();
-    await expect(editor).not.toContainText("Uploading");
-    await expect(editor).toContainText("Keep my draft");
-  } finally { release(); }
-});

@@ -332,6 +332,18 @@ describe("the new project entry points", () => {
     expect(screen.queryByRole("dialog", { name: "New project" })).toBeNull();
   }, 30_000);
 
+  it("creates into a lane from its add button without offering Triage", async () => {
+    await mountShell("/work", { organization: "seeded" });
+    await screen.findByTestId("work-board", undefined, { timeout: 10_000 });
+    expect(screen.queryByRole("button", { name: "New issue in Triage" })).toBeNull();
+    const add = (await screen.findAllByRole("button", { name: /^New issue in / }))[0]!;
+    const lane = add.getAttribute("aria-label")!.replace("New issue in ", "");
+    fireEvent.click(add);
+    const dialog = await screen.findByRole("dialog", { name: "New issue" }, { timeout: 5_000 });
+    expect((within(dialog).getByLabelText("Lane") as HTMLSelectElement).value).toBe(lane);
+    expect(within(dialog).queryByRole("option", { name: "Triage" })).toBeNull();
+  }, 30_000);
+
   it("keeps the board and drops the checklist once there are issues", async () => {
     await mountShell("/work", { organization: "seeded" });
     await screen.findByTestId("work-board", undefined, { timeout: 10_000 });

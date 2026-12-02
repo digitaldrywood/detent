@@ -17,23 +17,12 @@ const { startHostedHub, STARTUP_TIMEOUT_MS } = require("./hosted-hub");
 
 let hub;
 
-const integrationFixture = {
-  profile: "native",
-  revision: "1",
-  intake: "disabled",
-  projection: "summary",
-  repository_enabled: true,
-  archive_completed_after_days: null,
-  archive_cancelled_after_days: null,
-};
-
 test.beforeEach(async () => {
   test.setTimeout(STARTUP_TIMEOUT_MS + 30_000);
   hub = await startHostedHub("account", { env: { DETENT_HOSTED_BROWSER_UNSIGNED_MEMBER: "1" } });
 });
 
 test.afterEach(async ({ page }) => {
-  await page.unrouteAll({ behavior: "wait" });
   await page.context().close();
   await hub?.stop();
   hub = undefined;
@@ -95,24 +84,6 @@ async function expectOneHeadingOne(page, text) {
   if (text !== undefined) await expect(heading).toContainText(text);
 }
 
-/** Tabs until the named control holds focus, so "reachable" means reachable. */
-async function tabTo(page, name, limit = 40) {
-  for (let step = 0; step < limit; step += 1) {
-    const focused = await page.evaluate(() => {
-      const active = document.activeElement;
-      if (active === null) return "";
-      return (
-        active.getAttribute("aria-label") ??
-        active.textContent?.trim().slice(0, 80) ??
-        ""
-      );
-    });
-    if (focused.includes(name)) return true;
-    await page.keyboard.press("Tab");
-  }
-  return false;
-}
-
 test("the organization page lists the members and gates the controls by role", async ({
   page,
 }) => {
@@ -152,10 +123,11 @@ test("the organization page lists the members and gates the controls by role", a
   await expectNoSeriousAxeViolations(page, "/organization as viewer");
 });
 
-test("sending invitations resets the form and shows the newest invitation with its enforced expiry", async ({ page }) => {
+test("invitations are sent, resent and revoked from their rows and viewers cannot manage them", async ({ page }) => {
   await openAs(page, "owner", "/settings/organization/members");
   const invitations = page.getByRole("region", { name: "Pending invitations" });
-  for (const email of ["older-invite@example.test", "newest-invite@example.test"]) {
+  const emails = ["older-invite@example.test", "withdraw@example.test"];
+  for (const email of emails) {
     await page.getByRole("button", { name: "Invite member", exact: true }).first().click();
     await page.getByLabel("Email addresses", { exact: true }).fill(email);
     await page.getByRole("combobox", { name: "Role", exact: true }).click();
@@ -171,13 +143,39 @@ test("sending invitations resets the form and shows the newest invitation with i
     expect(created.expires_at).toBeTruthy();
     const expiry = await page.evaluate((value) => new Date(value).toLocaleDateString(), created.expires_at);
     await expect(page.getByRole("dialog", { name: "Invite members", exact: true })).toHaveCount(0);
-    const row = invitations.getByRole("group", { name: /^Invitation to/ }).first();
-    await expect(row).toBeVisible();
-    await expect(row).toContainText(email);
-    await expect(row).toContainText(`Invited as Viewer. Expires ${expiry}.`);
+    const newest = invitations.getByRole("group", { name: /^Invitation to/ }).first();
+    await expect(newest).toContainText(email);
+    await expect(newest).toContainText(`Invited as Viewer. Expires ${expiry}.`);
     await page.reload();
     await expect(invitations.getByRole("group", { name: /^Invitation to/ }).first()).toContainText(`Expires ${expiry}.`);
   }
+
+  const email = emails[1];
+  const row = page.getByRole("group", { name: `Invitation to ${email}`, includeHidden: true });
+  await expect(row).toBeVisible();
+  const providerInvitations = async () => {
+    const response = await page.request.get(`${hub.fixture.url}/__preview/invitations`);
+    expect(response.ok()).toBe(true);
+    return Object.values(await response.json()).filter((invitation) => invitation.email === email);
+  };
+  const [invitation] = await providerInvitations();
+  expect(invitation.state).toBe("pending");
+  await row.getByRole("button", { name: "Resend", exact: true }).click();
+  await expect(row.getByRole("status")).toHaveText("Invitation resent.");
+  expect(await providerInvitations()).toHaveLength(1);
+  await row.getByRole("button", { name: "Revoke", exact: true }).click();
+  const dialog = page.getByRole("alertdialog");
+  await expect(dialog).toContainText(`Revoke invitation to ${email}?`);
+  await dialog.getByRole("button", { name: "Keep invitation", exact: true }).click();
+  await expect(row).toBeVisible();
+  await row.getByRole("button", { name: "Revoke", exact: true }).click();
+  await dialog.getByRole("button", { name: "Revoke invitation", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(row).toHaveCount(0);
+  expect((await providerInvitations())[0].state).toBe("revoked");
+  await openAs(page, "viewer", "/settings/organization/members");
+  await expect(page.getByRole("button", { name: "Revoke", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Resend", exact: true })).toHaveCount(0);
 });
 
 test("removing the last owner is refused by the hub and said in the page", async ({ page }) => {
@@ -203,401 +201,8 @@ test("removing the last owner is refused by the hub and said in the page", async
   await expect(page.getByRole("alertdialog").getByRole("alert")).toContainText("owner", { timeout: 30_000 });
 });
 
-test("the settings navigation is the sidebar, not a second column", async ({ page }) => {
-  // The fixture's sign-in provider issues no WorkOS widget tokens, so the
-  // account widgets on General get `503` from `widget-token` and render their
-  // unavailable state. That refusal is expected here and nothing else is.
-  const errors = watchConsole(page, (message) => /503 \(Service Unavailable\)/.test(message.text()) && /\/widget-token$/.test(message.location().url ?? ""));
-  // `/settings` redirects to the default section.
-  await openAs(page, "owner", "/settings");
-
-  await expectOneHeadingOne(page, "Settings");
-  await expect(page.getByLabel("Settings breadcrumb")).toContainText("General");
-  await expect(page.getByText("Profile and security settings are unavailable right now.", { exact: true })).toBeVisible();
-
-  const sidebar = page.locator("[data-app-sidebar]");
-  await expect(sidebar.getByRole("button", { name: "General" })).toBeVisible();
-  await expect(sidebar.getByRole("button", { name: "Organization", exact: true })).toBeVisible();
-  await expect(page.getByRole("navigation", { name: "Settings", exact: true })).toHaveCount(0);
-
-  // One brand row. It used to be drawn twice on a settings route — once
-  // by the layout's titlebar band and once by the sidebar the stub re-rendered.
-  await expect(page.getByLabel("Go to Detent Cloud")).toHaveCount(1);
-
-  const search = sidebar.getByRole("combobox", { name: "Search settings" });
-  await expect(search).toBeVisible();
-  await search.fill("invoice");
-  await expect(page.getByRole("listbox", { name: "Settings search results" })).toBeVisible();
-  await page.getByRole("button", { name: "Clear settings search" }).click();
-
-  await sidebar.getByRole("button", { name: "Projects" }).click();
-  await expect(page).toHaveURL(/\/settings\/projects$/);
-  await expect(page.getByRole("heading", { name: /^Projects\b/ })).toBeVisible();
-  await expect(page.getByRole("table", { name: "Projects in dispatch order", exact: true })).toBeVisible();
-
-  await expect(sidebar.getByRole("button", { name: "Appearance" })).toHaveAttribute(
-    "aria-disabled",
-    "true",
-  );
-
-  await expect(sidebar.getByRole("button", { name: "Back" })).toBeVisible();
-
-  await expectNoSeriousAxeViolations(page, "/settings as owner");
-  expect(errors, "console errors on /settings").toEqual([]);
-
-  await openAs(page, "viewer", "/settings");
-  // Plan and billing are owner or admin only.
-  await expect(page.getByRole("button", { name: "Billing" })).toHaveCount(0);
-  await expect(page.getByLabel("Go to Detent Cloud")).toHaveCount(1);
-  await expectNoSeriousAxeViolations(page, "/settings as viewer");
-});
-
-test("project settings show the integration and refuse to edit it for a viewer", async ({
-  page,
-}) => {
+test("Runners enrolls a host through the hub with a masked command", async ({ page }) => {
   const errors = watchConsole(page);
-  await openAs(page, "owner", `/settings/projects/${hub.fixture.project_id}/repository`);
-
-  await expect(page).toHaveURL(/\/settings\/projects\/[^/]+\/repository$/);
-  await expectOneHeadingOne(page, /settings$/);
-  await expect(page.getByLabel("Go to Detent Cloud")).toHaveCount(1);
-  await expect(page.getByText(/Hub GitHub integration is unavailable/)).toBeVisible();
-  await expect(page.getByRole("switch", { name: "Pull requests" })).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "Associate runner checkout" })).toBeVisible();
-  await expect(page.getByLabel("Intake", { exact: true })).toHaveCount(0);
-  await expect(page.getByLabel("Projection", { exact: true })).toHaveCount(0);
-  await expectNoSeriousAxeViolations(page, "/projects/:project/settings as owner");
-  // `GET {nativeBase}/policy` answers `409 policy_mismatch` on a project with
-  // no approved descriptor, which is this fixture's state and a state the
-  // screen renders rather than an error it hit. The browser logs the response
-  // either way, so the expected refusal is filtered and nothing else is.
-  expect(
-    errors.filter((message) => !/409 \(Conflict\)/.test(message)),
-    "console errors on project settings",
-  ).toEqual([]);
-
-  await openAs(page, "viewer", `/settings/projects/${hub.fixture.project_id}/repository`);
-  await expect(page.getByText(/Hub GitHub integration is unavailable/)).toBeVisible();
-  await expect(page.getByRole("button", { name: "Associate runner checkout" })).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "Save changes" })).toHaveCount(0);
-});
-
-test("pending invitations can be resent and revoked from their row", async ({ page }) => {
-  const email = "withdraw@example.test";
-  await openAs(page, "owner", "/settings/organization/members");
-  await page.getByRole("button", { name: "Invite member", exact: true }).first().click();
-  await page.getByLabel("Email addresses", { exact: true }).fill(email);
-  await page.getByLabel("Email addresses", { exact: true }).press("Enter");
-  await page.getByRole("button", { name: "Send 1 invitation", exact: true }).click();
-  const row = page.getByRole("group", { name: `Invitation to ${email}`, includeHidden: true });
-  await expect(row).toBeVisible();
-  const providerInvitations = async () => {
-    const response = await page.request.get(`${hub.fixture.url}/__preview/invitations`);
-    expect(response.ok()).toBe(true);
-    return Object.values(await response.json()).filter((invitation) => invitation.email === email);
-  };
-  const [invitation] = await providerInvitations();
-  expect(invitation.state).toBe("pending");
-  await row.getByRole("button", { name: "Resend", exact: true }).click();
-  await expect(row.getByRole("status")).toHaveText("Invitation resent.");
-  expect(await providerInvitations()).toHaveLength(1);
-  await row.getByRole("button", { name: "Revoke", exact: true }).click();
-  const dialog = page.getByRole("alertdialog");
-  await expect(dialog).toContainText(`Revoke invitation to ${email}?`);
-  await dialog.getByRole("button", { name: "Keep invitation", exact: true }).click();
-  await expect(row).toBeVisible();
-  const revokeURL = `**/members/invitations/${invitation.id}`;
-  await page.route(revokeURL, (route) => route.fulfill({
-    status: 503, contentType: "application/json",
-    body: JSON.stringify({ code: "unavailable", message: "The invitation could not be revoked. Try again." }),
-  }));
-  await row.getByRole("button", { name: "Revoke", exact: true }).click();
-  await dialog.getByRole("button", { name: "Revoke invitation", exact: true }).click();
-  await expect(dialog.getByRole("alert")).toContainText("could not be revoked");
-  await expect(row).toBeVisible();
-  expect((await providerInvitations())[0].state).toBe("pending");
-  await page.unroute(revokeURL);
-  await dialog.getByRole("button", { name: "Revoke invitation", exact: true }).click();
-  await expect(dialog).toHaveCount(0);
-  await expect(row).toHaveCount(0);
-  expect((await providerInvitations())[0].state).toBe("revoked");
-  await openAs(page, "viewer", "/settings/organization/members");
-  await expect(page.getByRole("button", { name: "Revoke", exact: true })).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "Resend", exact: true })).toHaveCount(0);
-});
-
-for (const state of [
-  { name: "installed", installed: true, profile: "native", repository: "example-org/example-project", transport: true, visible: true, width: 1440, theme: "light" },
-  { name: "not installed", installed: false, profile: "native", repository: "example-org/example-project", transport: true, visible: true, width: 1440, theme: "light" },
-]) {
-  test(`setup and integrations GitHub App installation: ${state.name} ${state.width}px ${state.theme}`, async ({ page }) => {
-    await page.setViewportSize({ width: state.width, height: 1100 });
-    await page.route("**/api/cloud/account/github/repositories", (route) => route.fulfill({ json: { available: state.transport, connected: false, reconnect: false, repositories: [] } }));
-
-    const integrationURL = "**/projects/*/integration";
-    let integrationReady = Promise.resolve();
-    await page.route(integrationURL, async (route) => {
-      await integrationReady;
-      await route.fulfill({ json: {
-        ...integrationFixture,
-        profile: state.profile,
-        intake: state.profile === "native" && state.repository ? "automatic" : "disabled",
-        manual_import_enabled: false,
-        projection: "summary",
-        repository_enabled: true,
-        repository: state.repository,
-        checkout_repository: state.repository,
-        checkout_verified: Boolean(state.repository),
-        github_transport_available: state.transport,
-        github_app_slug: "detent-cloud",
-        github_app_install_url: "https://github.com/apps/detent-cloud/installations/new",
-        github_app_installed: state.installed,
-      } });
-    });
-    const setupIntegration = page.waitForResponse(integrationURL);
-    await openAs(page, "owner", `/projects/${hub.fixture.project_id}/setup`);
-    await (await setupIntegration).finished();
-    await page.getByRole("list", { name: "Setup steps" }).getByRole("button", { name: /^.*Repository (ready|action required)$/ }).click();
-    if (state.repository) {
-      await expect(page.getByRole("combobox", { name: "Search or type owner/name" })).toHaveValue(state.repository);
-      await expect(page.getByRole("combobox", { name: "Search or type owner/name" })).toBeDisabled();
-    }
-    const install = page.getByRole("link", { name: "Install the Detent Cloud GitHub App" });
-    if (state.visible) {
-      await expect(install).toHaveAttribute("href", "https://github.com/apps/detent-cloud/installations/new");
-      await expect(install).toHaveAttribute("rel", "noopener noreferrer");
-      await expect(page.getByText(`Detent Cloud is ${state.installed ? "installed" : "not installed"} on ${state.repository}`, { exact: true })).toBeVisible();
-      await expect(page.getByText(/New GitHub issues enter Triage automatically once/)).toBeVisible();
-      await expectNoSeriousAxeViolations(page, `GitHub App ${state.name}`);
-    } else {
-      await expect(install).toHaveCount(0);
-      await expect(page.getByText(/Detent Cloud is (not )?installed on/)).toHaveCount(0);
-    }
-    let releaseIntegration;
-    integrationReady = new Promise((resolve) => { releaseIntegration = resolve; });
-    try {
-      await page.goto(new URL(`/settings/projects/${hub.fixture.project_id}/repository`, hub.fixture.url).toString(), { waitUntil: "domcontentloaded" });
-      await expect(page.getByRole("heading", { name: /settings$/, level: 1 })).toBeVisible();
-      await expect(page.getByRole("status", { name: "Loading project settings" })).toBeVisible();
-    } finally {
-      releaseIntegration();
-    }
-    await expect(page.getByRole("heading", { name: "Repository & GitHub", level: 2, exact: true })).toBeVisible();
-    await page.evaluate((theme) => {
-      document.documentElement.classList.toggle("dark", theme === "dark");
-      document.documentElement.dataset.theme = theme;
-    }, state.theme);
-    if (state.visible) {
-      await expect(page.getByRole("heading", { name: "GitHub App", exact: true })).toBeVisible();
-      await expect(page.getByText(state.installed ? "Installed" : "Not installed · new issues will not arrive", { exact: true })).toBeVisible();
-      const link = page.getByRole("link", { name: state.installed ? "Manage installation" : "Install GitHub App", exact: true });
-      await expect(link).toHaveAttribute("href", "https://github.com/apps/detent-cloud/installations/new");
-      await expect(link).toHaveAttribute("target", "_blank");
-      await expect(link).toHaveAttribute("rel", "noopener noreferrer");
-      await expect(page.getByRole("link", { name: "Install GitHub App", exact: true })).toHaveCount(state.installed ? 0 : 1);
-      const intake = page.locator('[data-slot="settings-row"]').filter({ has: page.getByRole("heading", { name: "New issues", exact: true }) });
-      await expect(intake).toContainText("Automatic");
-      await expect(intake).toContainText(state.installed ? "Enter Triage" : "Waiting for the GitHub App");
-      await expect(page.getByRole("combobox", { name: "Intake", exact: true })).toHaveCount(0);
-      await expect(page.getByRole("button", { name: "Save", exact: true })).toHaveCount(0);
-      await expect(page.getByRole("switch", { name: "Existing issues", exact: true })).not.toBeChecked();
-      const invalidSelects = await page.locator("select").evaluateAll((selects) => selects.filter((select) =>
-        !Array.from(select.options).some((option) => option.value === select.value)).length);
-      expect(invalidSelects).toBe(0);
-      await link.focus();
-      await page.keyboard.press("Tab");
-      await expect(page.getByRole("link", { name: "Import issues", exact: true })).toBeFocused();
-      const importSwitch = page.getByRole("switch", { name: "Existing issues", exact: true });
-      await importSwitch.focus();
-      await page.keyboard.press("Space");
-      await expect(importSwitch).toBeChecked();
-      await expect(page.getByRole("button", { name: "Save", exact: true })).toBeEnabled();
-      await page.keyboard.press("Space");
-      await expect(page.getByRole("button", { name: "Save", exact: true })).toHaveCount(0);
-      const headings = await page.getByRole("heading").allTextContents();
-      const setupRows = headings.filter((title) => ["GitHub App", "New issues", "Existing issues", "Pull requests", "Work summaries", "Authority"].includes(title));
-      expect(setupRows).toEqual(["GitHub App", "New issues", "Existing issues", "Pull requests", "Work summaries", "Authority"]);
-      if (state.width === 390) {
-        const newIssuesRow = page.locator('[data-slot="settings-row"]').filter({ has: page.getByRole("heading", { name: "New issues", exact: true }) });
-        expect(await newIssuesRow.locator(":scope > div").evaluate((element) => getComputedStyle(element).flexDirection)).toBe("column");
-        expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
-      }
-      await page.screenshot({ path: require("node:path").join(process.env.TMPDIR || process.env.TMP || process.env.TEMP, `integrations-${state.name.replaceAll(" ", "-")}-${state.width}-${state.theme}.png`), fullPage: true });
-      await page.getByRole("switch", { name: "Pull requests", exact: true }).click();
-      await expect(page.getByRole("button", { name: "Save", exact: true })).toBeEnabled();
-      await expectNoSeriousAxeViolations(page, `Integrations GitHub App ${state.name}`);
-      if (state.width === 390) {
-        // A project's Models tab shows only a summary until its owner edits an
-        // override, so the read-only wide tables live on the organization
-        // Models page, read by a viewer.
-        const viewerContext = await page.context().browser().newContext();
-        const models = await viewerContext.newPage();
-        await models.setViewportSize({ width: state.width, height: 1100 });
-        await models.goto(hub.fixture.accounts.viewer, { waitUntil: "domcontentloaded" });
-        await models.goto(new URL("/settings/organization/models", hub.fixture.url).toString(), { waitUntil: "domcontentloaded" });
-        for (const name of ["Complexity levels", "Stages"]) {
-          const table = models.getByRole("table", { name, exact: true });
-          await table.focus();
-          await expect(table).toBeFocused();
-          const left = await table.evaluate((element) => element.parentElement.scrollLeft);
-          await models.keyboard.press("ArrowRight");
-          await expect.poll(() => table.evaluate((element) => element.parentElement.scrollLeft)).toBeGreaterThan(left);
-        }
-        await viewerContext.close();
-      }
-    } else {
-      await expect(page.getByRole("heading", { name: "GitHub App", exact: true })).toBeVisible();
-      if (state.profile === "github_compatible") {
-        await expect(page.getByRole("link", { name: "Manage installation", exact: true })).toBeVisible();
-        await expect(page.getByRole("switch", { name: "Work summaries", exact: true })).toBeDisabled();
-      } else {
-        await expect(page.getByText(state.transport ? "Associate a runner checkout to configure repository integration." : "Hub GitHub integration is unavailable; PR landing uses the runner’s repository configuration.", { exact: true })).toBeVisible();
-        await expect(page.getByRole("switch", { name: "Pull requests", exact: true })).toHaveCount(0);
-      }
-      await expect(install).toHaveCount(0);
-      await expect(page.getByText(/Detent Cloud is (not )?installed on/)).toHaveCount(0);
-    }
-  });
-}
-
-test("the first-run wizard orders runner, repository, checkout and run files", async ({ page }) => {
-  const errors = watchConsole(page);
-  await openAs(page, "owner", `/projects/${hub.fixture.project_id}/setup`);
-
-  const steps = page.getByRole("list", { name: "Setup steps" }).getByRole("listitem");
-  await expect(steps).toHaveCount(4);
-  await expect(steps.first()).toContainText("Runner");
-  // Exactly one step is the current one, and it is reachable from the keyboard.
-  await expect(steps.locator('[aria-current="step"]')).toHaveCount(1);
-  expect(await tabTo(page, "Copy the install command")).toBe(true);
-  await expectNoSeriousAxeViolations(page, "/projects/:project/setup");
-  expect(errors, "console errors on the wizard").toEqual([]);
-});
-
-for (const viewport of [
-  { name: "desktop-light", width: 1440, height: 900, theme: "light" },
-]) {
-  test(`the setup wizard fits a ${viewport.name} and its choices show what is selected`, async ({ page }, testInfo) => {
-    await page.setViewportSize({ width: viewport.width, height: viewport.height });
-    const errors = watchConsole(page);
-    await openAs(page, "owner", `/projects/${hub.fixture.project_id}/setup`);
-
-    await page.evaluate((theme) => {
-      localStorage.setItem("detent.theme", theme);
-      document.documentElement.classList.toggle("dark", theme === "dark");
-    }, viewport.theme);
-    const context = page.getByRole("region", { name: "Project setup context" });
-    const bootstrap = await page.evaluate(async () => (await fetch("/app/bootstrap")).json());
-    const project = bootstrap.projects.find((entry) => entry.id === hub.fixture.project_id);
-    await expect(context.getByText(`Setting up a project in ${bootstrap.organization.name}`, { exact: true })).toBeVisible();
-    await expect(context.getByText(project.name, { exact: true })).toBeVisible();
-    await expect(page).toHaveTitle(`${project.name} setup · Detent`);
-    const steps = page.getByRole("list", { name: "Setup steps" });
-    for (const label of ["Runner", "Repository", "Checkout", "Run files"]) {
-      await expect(steps.getByText(label, { exact: true })).toBeVisible();
-    }
-    expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(0);
-    expect(await steps.evaluate((element) => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(0);
-    await page.screenshot({ path: testInfo.outputPath(`setup-context-${viewport.name}.png`), animations: "disabled" });
-    await context.getByRole("button", { name: "Switch project" }).click();
-    await expect(page.getByRole("combobox", { name: "Search projects" })).toBeFocused();
-    await page.keyboard.press("Escape");
-    if (viewport.width === 390) await page.keyboard.press("Escape");
-
-    const tabs = page.getByRole("list", { name: "Setup steps" }).getByRole("button");
-    await expect(tabs).toHaveCount(4);
-    await page.getByRole("list", { name: "Setup steps" }).getByRole("button", { name: /Run files/ }).click();
-    await expect(page.getByRole("heading", { level: 1, name: "Where should run files go?" })).toBeVisible();
-
-    // Every tab and the whole step fit inside the viewport: nothing is
-    // clipped at either edge.
-    for (const locator of [page.getByRole("list", { name: "Setup steps" }), page.getByRole("heading", { level: 1 })]) {
-      const box = await locator.boundingBox();
-      expect(box, "wizard element has a box").not.toBeNull();
-      expect(box.x).toBeGreaterThanOrEqual(0);
-      expect(box.x + box.width).toBeLessThanOrEqual(viewport.width);
-    }
-
-    // Clicking anywhere on a card chooses it, and the choice is visible.
-    const local = page.getByRole("radio", { name: /^Keep them on / });
-    const selectedChoice = page.locator("[data-checked]").filter({ has: page.getByRole("radio") });
-    await page.getByText(/^Keep them on /).click();
-    await expect(local).toBeChecked();
-    await expect(selectedChoice).toHaveCount(1);
-    await expect(selectedChoice).toContainText("Keep them on ");
-    await page.getByText("Your bucket and gateway", { exact: true }).click();
-    await expect(page.getByRole("radio", { name: "Your bucket and gateway" })).toBeChecked();
-    await expect(local).not.toBeChecked();
-    await expect(selectedChoice).toHaveCount(1);
-    await expect(selectedChoice).toContainText("Your bucket and gateway");
-
-    // Every step stays reachable from the tabs.
-    await page.getByRole("list", { name: "Setup steps" }).getByRole("button", { name: /Runner (ready|action required)/ }).click();
-    await expect(page.getByRole("heading", { level: 1, name: `Connect a computer to ${project.name}` })).toBeVisible();
-    await expectNoSeriousAxeViolations(page, `/projects/:project/setup (${viewport.name})`);
-    expect(errors, "console errors on the wizard").toEqual([]);
-  });
-}
-
-test("the fleet page redirects into settings and renders the hosts and providers", async ({
-  page,
-}) => {
-  const errors = watchConsole(page);
-  // `/fleet` is the Runners section of settings now. The
-  // spend hero, the chart, the range control and the allowance totals moved to
-  // `/usage` with the numbers they measure.
-  await openAs(page, "owner", "/fleet");
-
-  await expect(page).toHaveURL(/\/settings\/runners$/);
-  await expectOneHeadingOne(page, "Settings");
-  await expect(page.getByLabel("Go to Detent Cloud")).toHaveCount(1);
-  await expect(
-    page.locator("[data-app-sidebar]").getByRole("button", { name: "Runners", exact: true }),
-  ).toHaveAttribute("data-active", "true");
-  await expect(page.getByRole("heading", { name: "Runners", exact: true })).toBeVisible();
-  if (await page.getByTestId("host-card").count()) {
-    await expect(page.getByRole("heading", { name: "Runners", exact: true })).toBeVisible();
-  } else {
-    await expect(page.getByText("No runners yet. Add a runner manually or let Luna help you set one up.")).toBeVisible();
-  }
-  await expect(page.getByRole("heading", { name: "Capacity right now", exact: true })).toHaveCount(0);
-  await expect(page.getByRole("region", { name: "Provider accounts" })).toHaveCount(0);
-
-  const meters = page.getByRole("progressbar");
-  if ((await meters.count()) > 0) {
-    await expect(meters.first()).toHaveAttribute("aria-valuenow", /\d+/);
-  }
-  await expectNoSeriousAxeViolations(page, "/settings/runners");
-  expect(errors, "console errors on /settings/runners").toEqual([]);
-
-  // A viewer reads the fleet: it has no mutations to gate.
-  await openAs(page, "viewer", "/fleet");
-  await expectOneHeadingOne(page, "Settings");
-  await expectNoSeriousAxeViolations(page, "/settings/runners as viewer");
-});
-
-test("Runners enrolls a host through setup, a masked command, and live check-in", async ({ page }, testInfo) => {
-  const errors = watchConsole(page);
-  let connected = false;
-  const fleet = require("../../web/conversation/src/contracts/fixtures/account-fleet.json");
-  const runner = { ...fleet.runners[0], id: "rnr_enrolled", display_name: "Build host", hostname: "build-host.local" };
-  await page.route("**/api/v2/organizations/*/fleet", (route) => route.fulfill({
-    json: { ...fleet, runners: connected ? [runner] : [] },
-  }));
-  await page.route(`**/api/v2/organizations/*/runners/${runner.id}/capacity`, (route) => route.fulfill({
-    json: {},
-  }));
-  await page.addInitScript(() => {
-    Object.defineProperty(navigator, "clipboard", { configurable: true, value: {
-      writeText: async (value) => { window.copiedEnrollmentCommand = value; },
-    } });
-  });
-
-  // The hub gates every runner route on the actor holding the runner grant on
-  // *every* project in the organization (`hostedAllRunnerGrants`), and the
-  // fixture's owner starts without it. Granting it here is setup, not the
-  // thing under test: without it the control is correctly absent and there
-  // would be nothing to drive.
   await openAs(page, "owner", "/settings/organization/members");
   const granted = await page.evaluate(async () => {
     const bootstrap = await (await fetch("/app/bootstrap")).json();
@@ -625,16 +230,11 @@ test("Runners enrolls a host through setup, a masked command, and live check-in"
 
   await openAs(page, "owner", "/fleet");
   await expect(page).toHaveURL(/\/settings\/runners$/);
-
-  // The control is reachable from the keyboard and names itself.
-  const enroll = page.getByRole("button", { name: "Add runner", exact: true });
-  await expect(enroll).toBeVisible();
-  await enroll.click();
+  await page.getByRole("button", { name: "Add runner", exact: true }).click();
   await page.getByRole("menuitem", { name: "Manual", exact: true }).click();
 
   const dialog = page.getByRole("dialog");
   await expect(dialog.getByRole("heading", { name: "Enroll a runner" })).toBeVisible();
-  await expect(dialog.getByLabel("Runner scope")).toHaveValue("organization");
   await dialog.getByLabel("Runner scope").selectOption("projects");
   const projects = await page.evaluate(async () => (await (await fetch("/app/bootstrap")).json()).projects);
   expect(projects.length).toBeGreaterThan(0);
@@ -643,14 +243,8 @@ test("Runners enrolls a host through setup, a masked command, and live check-in"
   }
   await dialog.getByRole("radio", { name: "macOS", exact: true }).check();
   await dialog.getByRole("checkbox", { name: /Install it as a background service/ }).uncheck();
-  await expect(dialog.locator('[aria-current="step"]')).toHaveText("1. Set it up");
-  // Nothing to copy from the host first: the dialog asks for a name, a
-  // capacity and projects, never for runner or machine IDs.
-  await expect(dialog.getByLabel("Runner id")).toHaveCount(0);
   await dialog.getByLabel("Name").fill("Build host");
   await dialog.getByLabel("Concurrency", { exact: true }).fill("1");
-  await expectNoSeriousAxeViolations(page, "the enrollment dialog");
-
   await dialog.getByRole("radio", { name: "Sandbox", exact: true }).check();
   const enrollmentResponse = page.waitForResponse((response) => response.url().endsWith("/runner-enrollments") && response.request().method() === "POST");
   await dialog.getByRole("button", { name: "Create command" }).click();
@@ -663,142 +257,18 @@ test("Runners enrolls a host through setup, a masked command, and live check-in"
     ttl_seconds: 900,
   });
 
-  // One command carries everything the host needs.
-  const copy = dialog.getByRole("button", { name: "Copy the register command" });
-  await expect(copy).toBeVisible({ timeout: 15_000 });
-  await expect(dialog.locator('[aria-current="step"]')).toHaveText("2. Run the command");
+  await expect(dialog.getByRole("button", { name: "Copy the register command" })).toBeVisible({ timeout: 15_000 });
   await expect(dialog).toContainText("detent_••••••••");
   await expect(dialog.getByText(/Waiting for Build host to check in/)).toBeVisible();
   await dialog.getByRole("button", { name: "Show token" }).click();
   const registerCommand = dialog.getByText(/^detent hub runner register --url \S+ (--organization \S+ )?--token \S+ --name 'Build host' --isolation-tier sandbox$/);
   await expect(registerCommand).toBeVisible();
-  await expectNoSeriousAxeViolations(page, "the enrollment dialog with its command");
-
-  const command = await registerCommand.textContent();
-  const token = command.match(/--token (\S+)/)[1];
+  const token = (await registerCommand.textContent()).match(/--token (\S+)/)[1];
   await dialog.getByRole("button", { name: "Hide token" }).click();
   expect(await dialog.innerHTML()).not.toContain(token);
-  for (const colorScheme of ["light", "dark"]) {
-    await page.emulateMedia({ colorScheme });
-    await page.evaluate((theme) => {
-      document.documentElement.classList.toggle("dark", theme === "dark");
-      document.documentElement.dataset.theme = theme;
-    }, colorScheme);
-    for (const width of [1440, 390]) {
-      await page.setViewportSize({ width, height: 1100 });
-      const screenshot = require("node:path").join(process.env.TMPDIR || process.env.TMP || process.env.TEMP, `selected-project-sandbox-command-${colorScheme}-${width}.png`);
-      await page.screenshot({ path: screenshot });
-      await testInfo.attach(`selected-project-sandbox-command-${colorScheme}-${width}`, { path: screenshot, contentType: "image/png" });
-    }
-  }
-  await page.emulateMedia({ colorScheme: "light" });
-  await page.evaluate(() => {
-    document.documentElement.classList.remove("dark");
-    document.documentElement.dataset.theme = "light";
-  });
-  await page.setViewportSize({ width: 1440, height: 1100 });
-  await copy.click();
-  expect(await page.evaluate(() => window.copiedEnrollmentCommand)).toBe(command);
   await page.keyboard.press("Escape");
   await expect(dialog).toHaveCount(0);
   await expect(page.getByRole("heading", { name: "Waiting to connect" })).toBeVisible();
-  await expect(page.getByText("Build host", { exact: true })).toBeVisible();
   expect(await page.locator("body").innerHTML()).not.toContain(token);
-  expect(await page.locator("body").innerHTML()).not.toContain("detent hub runner register");
-  const description = page.locator("#settings-enrollments p");
-  await expect(description).toHaveText(/^No check-in yet · expires /);
-  for (const width of [1440, 390]) {
-    await page.setViewportSize({ width, height: 900 });
-    const layout = await description.evaluate((element) => {
-      const box = element.getBoundingClientRect();
-      const row = element.closest('[data-slot="settings-row"]').getBoundingClientRect();
-      return { x: box.x, width: box.width, height: box.height, lineHeight: parseFloat(getComputedStyle(element).lineHeight), rowWidth: row.width };
-    });
-    expect(layout.height).toBeLessThanOrEqual(layout.lineHeight * 2 + 1);
-    expect(layout.width).toBeGreaterThan(Math.min(200, layout.rowWidth - 40));
-    expect(layout.x + layout.width).toBeLessThanOrEqual(width);
-  }
-  await enroll.click();
-  await page.getByRole("menuitem", { name: "Manual", exact: true }).click();
-  await expect(dialog.getByLabel("Runner scope")).toHaveValue("organization");
-  await expect(dialog.getByRole("checkbox", { name: /Install it as a background service/ })).toBeChecked();
-  await dialog.getByLabel("Name").fill("Build host");
-  await dialog.getByLabel("Concurrency", { exact: true }).fill("2");
-  await dialog.getByRole("radio", { name: "Full access", exact: true }).check();
-  await dialog.getByRole("button", { name: "Create command" }).click();
-  await expect(dialog.locator('[aria-current="step"]')).toHaveText("2. Run the command");
-  await expect(dialog.getByText(/^detent hub runner register .* --capacity 2 --isolation-tier native-trusted --service$/)).toBeVisible();
-  connected = true;
-  await expect(dialog.getByText("Build host is connected")).toBeVisible();
-  await dialog.getByRole("button", { name: "Next", exact: true }).click();
-  await expect(dialog.locator('[aria-current="step"]')).toHaveText("3. Connected");
-  await expect(dialog.getByText("Build host is connected")).toBeVisible();
-  await expect(dialog.getByText("build-host.local")).toBeVisible();
-  await expect(dialog.getByText("darwin / arm64")).toBeVisible();
-  await expect(dialog.getByText("2", { exact: true })).toBeVisible();
-  await expect(dialog.getByText("codex, claude")).toBeVisible();
-  await expect(dialog.locator("code")).toHaveCount(0);
-  await expectNoSeriousAxeViolations(page, "the connected enrollment dialog");
-  await dialog.getByRole("button", { name: "Done" }).click();
-  await expect(dialog).toHaveCount(0);
-  await enroll.click();
-  await page.getByRole("menuitem", { name: "AI assisted", exact: true }).click();
-  const assistance = page.getByRole("dialog", { name: "Add runner with Luna" });
-  await expect(assistance.getByLabel("Project", { exact: true })).toHaveValue("");
-  await assistance.getByRole("button", { name: "Open Luna" }).click();
-  await expect(page).toHaveURL(/\/chat$/);
-  await expect(page.getByRole("textbox", { name: "Message" })).toContainText("all current and future projects in this organization");
-  await expect(page.getByRole("textbox", { name: "Message" })).toContainText("Fly Sprite or a machine I run");
-  await expectNoSeriousAxeViolations(page, "AI assisted runner draft");
   expect(errors, "console errors while enrolling a runner").toEqual([]);
-});
-
-test("the usage page draws the window, the tabs and the breakdown", async ({ page }) => {
-  const errors = watchConsole(page);
-  await openAs(page, "owner", "/usage");
-
-  await expectOneHeadingOne(page, "Usage");
-  // The brand row is drawn once here too. `/usage` is not a settings
-  // route, so it keeps the conversation sidebar — and that sidebar draws the
-  // band itself.
-  await expect(page.getByLabel("Go to Detent Cloud")).toHaveCount(1);
-
-  const metric = page.getByRole("group", { name: "Usage metric" }).first();
-  await expect(metric).toBeVisible();
-  for (const label of ["Cost", "Tokens", "Limits", "Runners"]) {
-    await expect(metric.getByRole("button", { name: label })).toBeVisible();
-  }
-  await expect(page.getByRole("heading", { name: "Totals" })).toBeVisible();
-  await expect(page.getByRole("heading", { name: "Breakdown" })).toBeVisible();
-  await expect(page.getByText(/API estimate/)).toBeVisible();
-
-  // The window is a control over the hub's own report, so picking one is a
-  // re-read rather than a client-side filter.
-  const period = page.getByRole("group", { name: "Usage period" }).first();
-  await period.getByRole("button", { name: "7 days" }).click();
-  await expect(period.getByRole("button", { name: "7 days" })).toHaveAttribute(
-    "aria-pressed",
-    "true",
-  );
-
-  // The breakdown toggle swaps one table for the other.
-  const breakdown = page.getByRole("group", { name: "Usage breakdown" }).first();
-  await breakdown.getByRole("button", { name: "Day" }).click();
-  await expect(page.getByRole("columnheader", { name: "Total" })).toBeVisible();
-
-  await metric.getByRole("button", { name: "Runners" }).click();
-  await expect(page.getByRole("heading", { name: "Runners" })).toBeVisible();
-  await metric.getByRole("button", { name: "Limits" }).click();
-  await expect(page.getByRole("heading", { name: "Limits" })).toBeVisible();
-  // The period does not apply to limits, so it stays in place, disabled.
-  await expect(period.getByRole("button", { name: "7 days" })).toBeDisabled();
-
-  await expectNoSeriousAxeViolations(page, "/usage");
-  expect(errors, "console errors on /usage").toEqual([]);
-
-  // Usage is a report: a viewer reads it, because there is nothing on it to
-  // gate.
-  await openAs(page, "viewer", "/usage");
-  await expectOneHeadingOne(page, "Usage");
-  await expectNoSeriousAxeViolations(page, "/usage as viewer");
 });

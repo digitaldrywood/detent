@@ -8,13 +8,14 @@ import userEvent from "@testing-library/user-event";
 import { createMemoryHistory, createRootRoute, createRouter, RouterProvider } from "@tanstack/react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { ClientContext } from "../../src/app/client.ts";
+import { accountKey, ClientContext } from "../../src/app/client.ts";
 import { EnrollRunnerDialog, type PendingEnrollment } from "../../src/app/fleet/EnrollRunner.tsx";
 import { RunnersSettings } from "../../src/app/fleet/RunnersSection.tsx";
 import { useAccountApi } from "../../src/app/account/context.ts";
 import { useResource } from "../../src/app/account/useResource.ts";
 import type { ConversationClient } from "../../src/runtime/bootstrap.ts";
 import type { FleetRunner } from "../../src/contracts/account.ts";
+import { DraftStore } from "../../src/runtime/state/drafts.ts";
 import fleetFixture from "../../src/contracts/fixtures/account-fleet.json";
 
 let client: ConversationClient | undefined;
@@ -526,5 +527,22 @@ describe("the Enroll dialog", () => {
     fireEvent.change(screen.getByLabelText("Runner scope"), { target: { value: "projects" } });
     for (const project of projects) fireEvent.click(projectBox(project.id));
     expect(create.disabled).toBe(true);
+  });
+
+  it("drafts an organization-wide Luna request without creating an enrollment", async () => {
+    const user = userEvent.setup();
+    const { enrollmentRequests } = await mountDialog(undefined, true);
+    const drafts = new DraftStore();
+    client!.drafts = drafts;
+    (client as unknown as { bootstrap: unknown }).bootstrap = { organization: { id: "org_build" }, actor: { principal_id: "usr_owner" } };
+    await user.click(await screen.findByRole("button", { name: "Add runner" }));
+    await user.click(await screen.findByRole("menuitem", { name: "AI assisted" }));
+    const assistance = await screen.findByRole("dialog", { name: "Add runner with Luna" });
+    expect((within(assistance).getByLabelText("Project") as HTMLSelectElement).value).toBe("");
+    await user.click(within(assistance).getByRole("button", { name: "Open Luna" }));
+    const draft = drafts.readDraft({ accountKey: accountKey(client!), projectId: "", conversationId: "new" });
+    expect(draft).toContain("all current and future projects in this organization");
+    expect(draft).toContain("Fly Sprite or a machine I run");
+    expect(enrollmentRequests).not.toHaveBeenCalled();
   });
 });
