@@ -34,13 +34,6 @@ const (
 	coordinatorCommentCount     = 5
 )
 
-// readableProjects returns the projects in the conversation's organization
-// the owner can read right now, by the rules the conversation API applies to
-// the owner's own requests: hosted grants of an active member for a hosted
-// owner; otherwise the owner token's grants, or every project for an
-// instance administrator token. A revoked or expired token reads nothing.
-// The conversation's own project is not assumed: a grant withdrawn after the
-// conversation started is honored on the next tool call.
 func (d WorkToolDeps) ReadableProjects(ctx context.Context, record conversations.ConversationRecord) ([]tracker.ProjectID, error) {
 	actorCtx, err := d.ActionContext(ctx, record)
 	if err != nil {
