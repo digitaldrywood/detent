@@ -52,7 +52,7 @@ func (a *roundVerdictTestAgent) RunTurn(_ context.Context, req AgentTurnRequest,
 	return AgentTurnResult{}, nil
 }
 
-func TestAssessRoundNeverBlocksOnMachineOrReviewFailure(t *testing.T) {
+func testAssessRoundNeverBlocksOnMachineOrReviewFailure(t *testing.T) {
 	const (
 		head           = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 		tree           = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -175,7 +175,7 @@ func TestAssessRoundNeverBlocksOnMachineOrReviewFailure(t *testing.T) {
 	}
 }
 
-func TestIsSourceFixableFinalizationError(t *testing.T) {
+func testIsSourceFixableFinalizationError(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
 		name string
@@ -197,7 +197,7 @@ func TestIsSourceFixableFinalizationError(t *testing.T) {
 	}
 }
 
-func TestFormatAttemptHistoryAndBlockedDetail(t *testing.T) {
+func testFormatAttemptHistoryAndBlockedDetail(t *testing.T) {
 	t.Parallel()
 	history := formatAttemptHistory([]tracker.NativeAttempt{
 		{
@@ -227,4 +227,11 @@ func TestFormatAttemptHistoryAndBlockedDetail(t *testing.T) {
 	if !strings.Contains(result.FinalMessage, "Same failure repeated on unchanged tree.") {
 		t.Fatalf("expected blocked reason in FinalMessage, got %q", result.FinalMessage)
 	}
+}
+
+func TestRoundVerdict(t *testing.T) {
+	t.Parallel()
+	t.Run("assess_never_blocks_on_machine_or_review_failure", testAssessRoundNeverBlocksOnMachineOrReviewFailure)
+	t.Run("is_source_fixable_finalization_error", testIsSourceFixableFinalizationError)
+	t.Run("format_attempt_history_and_blocked_detail", testFormatAttemptHistoryAndBlockedDetail)
 }

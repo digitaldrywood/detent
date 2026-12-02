@@ -17,6 +17,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
+	"github.com/digitaldrywood/detent/internal/runner/dispatchctl"
 	"github.com/digitaldrywood/detent/internal/runner/internal/runobserve"
 	"github.com/digitaldrywood/detent/internal/runner/prompt"
 	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
@@ -1050,3 +1051,41 @@ type FakeRunner struct{}
 func (FakeRunner) Run(context.Context, RunRequest) (RunResult, error) {
 	return RunResult{FinalState: FinalStateCompleted}, nil
 }
+
+type (
+	DispatchPacer                 = dispatchctl.DispatchPacer
+	StartupDispatchPacerConfig    = dispatchctl.StartupDispatchPacerConfig
+	StartupDispatchPacer          = dispatchctl.StartupDispatchPacer
+	Route                         = dispatchctl.Route
+	RouteSelection                = dispatchctl.RouteSelection
+	Router                        = dispatchctl.Router
+	admissionWorkspaceLeakTracker = dispatchctl.AdmissionWorkspaceLeakTracker
+	startupObservation            = dispatchctl.StartupObservation
+	startupCensus                 = dispatchctl.StartupCensus
+)
+
+const (
+	RoleCode          = dispatchctl.RoleCode
+	RolePlan          = dispatchctl.RolePlan
+	RoleRework        = dispatchctl.RoleRework
+	RoleMerge         = dispatchctl.RoleMerge
+	RoleRoutine       = dispatchctl.RoleRoutine
+	RoleReview        = dispatchctl.RoleReview
+	RoleValidator     = dispatchctl.RoleValidator
+	RoleSecurityAudit = dispatchctl.RoleSecurityAudit
+)
+
+var (
+	ErrMissingAgentRoutes   = dispatchctl.ErrMissingAgentRoutes
+	ErrNoMatchingRoute      = dispatchctl.ErrNoMatchingRoute
+	NewStartupDispatchPacer = dispatchctl.NewStartupDispatchPacer
+	NewRouter               = dispatchctl.NewRouter
+	SpriteSocketPresent     = dispatchctl.SpriteSocketPresent
+	HoldSpriteTask          = dispatchctl.HoldSpriteTask
+	spriteSocketPresent     = dispatchctl.SpriteSocketPresent
+	holdSpriteTask          = dispatchctl.HoldSpriteTask
+	normalizeRole           = dispatchctl.NormalizeRole
+	issueFieldValue         = dispatchctl.IssueFieldValue
+	removePathWithRetry     = dispatchctl.RemovePathWithRetry
+	waitForPathRemovalRetry = dispatchctl.WaitForPathRemovalRetry
+)

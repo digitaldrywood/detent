@@ -607,7 +607,7 @@ func TestEffortCeilingPolicyBoundaries(t *testing.T) {
 	}
 }
 
-func TestIssueConfigurationErrorClassification(t *testing.T) {
+func testIssueConfigurationErrorClassification(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name              string
@@ -634,7 +634,7 @@ func TestIssueConfigurationErrorClassification(t *testing.T) {
 	}
 }
 
-func TestIssueEffortUsesComplexityCeiling(t *testing.T) {
+func testIssueEffortUsesComplexityCeiling(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct{ name, body, label, want string }{
 		{name: "normal high", body: "effort: high", want: "low"},
@@ -672,7 +672,7 @@ func TestIssueEffortUsesComplexityCeiling(t *testing.T) {
 	}
 }
 
-func TestResumeEffortClampProvenance(t *testing.T) {
+func testResumeEffortClampProvenance(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct{ name, body, want, clamped string }{
 		{name: "unchanged custom effort rule", body: "effort: xhigh", want: "high"},
@@ -702,7 +702,7 @@ func TestResumeEffortClampProvenance(t *testing.T) {
 	}
 }
 
-func TestUnknownOverrideFallsBack(t *testing.T) {
+func testUnknownOverrideFallsBack(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct{ name, body, field, reason string }{
 		{"unknown effort", "effort: small", "effort", `effort "small" is not one of low, medium, high, xhigh, max`},
@@ -727,7 +727,7 @@ func TestUnknownOverrideFallsBack(t *testing.T) {
 	}
 }
 
-func TestOverrideFallbackReachesAgent(t *testing.T) {
+func testOverrideFallbackReachesAgent(t *testing.T) {
 	t.Parallel()
 	for _, body := range []string{"effort: small", "code:\n  effort: small", "model: absent"} {
 		t.Run(body, func(t *testing.T) {
@@ -761,7 +761,7 @@ func (b *overrideFallbackBackend) RunTurn(_ context.Context, req AgentTurnReques
 	return AgentTurnResult{}, nil
 }
 
-func TestInvalidOverrideSchemaRemainsTerminal(t *testing.T) {
+func testInvalidOverrideSchemaRemainsTerminal(t *testing.T) {
 	t.Parallel()
 	for _, body := range []string{"effort: low", "schema: 2\neffort: low", "schema: ["} {
 		for _, resume := range []bool{false, true} {
@@ -789,7 +789,7 @@ func (*nonCatalogTestBackend) RunTurn(_ context.Context, _ AgentTurnRequest, _ A
 	return AgentTurnResult{}, nil
 }
 
-func TestStageBackendRoutingAndNonCatalogBackend(t *testing.T) {
+func testStageBackendRoutingAndNonCatalogBackend(t *testing.T) {
 	t.Parallel()
 	orgPolicy := config.ModelSelection{
 		Preset: new("sol_first"),
@@ -841,4 +841,15 @@ func TestStageBackendRoutingAndNonCatalogBackend(t *testing.T) {
 	if agentSel.Err != nil || agentSel.Model != "gemini-4-neon-high" {
 		t.Fatalf("resolveAgentSelection(review, antigravity) = %+v", agentSel)
 	}
+}
+
+func TestModelSelectionOverridesAndRouting(t *testing.T) {
+	t.Parallel()
+	t.Run("issue_configuration_error_classification", testIssueConfigurationErrorClassification)
+	t.Run("issue_effort_uses_complexity_ceiling", testIssueEffortUsesComplexityCeiling)
+	t.Run("resume_effort_clamp_provenance", testResumeEffortClampProvenance)
+	t.Run("unknown_override_falls_back", testUnknownOverrideFallsBack)
+	t.Run("override_fallback_reaches_agent", testOverrideFallbackReachesAgent)
+	t.Run("invalid_override_schema_remains_terminal", testInvalidOverrideSchemaRemainsTerminal)
+	t.Run("stage_backend_routing_and_non_catalog_backend", testStageBackendRoutingAndNonCatalogBackend)
 }
