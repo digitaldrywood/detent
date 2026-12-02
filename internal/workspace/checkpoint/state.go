@@ -176,10 +176,54 @@ func CommitDiffTreeArgs(ctx context.Context, git GitRunner, base string, commit 
 			args = append(args, formatArgs...)
 			return append(args, "--no-renames", "-r", "-z", baseParent, commit.SHA), nil
 		}
+		if sameTreeAsCurrentFirstParent(ctx, git, base, commit) {
+			args := []string{"diff-tree", "--no-commit-id"}
+			args = append(args, formatArgs...)
+			return append(args, "--no-renames", "-r", "-z", commit.Parents[0], commit.SHA), nil
+		}
 	}
 	args := []string{"diff-tree", "--root", "--no-commit-id"}
 	args = append(args, formatArgs...)
 	return append(args, "--no-renames", "-r", "-m", "-z", commit.SHA), nil
+}
+
+func sameTreeAsCurrentFirstParent(ctx context.Context, git GitRunner, base string, commit Commit) bool {
+	if len(commit.Parents) < 2 || !gitexec.ValidHead(commit.Parents[0]) {
+		return false
+	}
+	commitTree, err := git(ctx, "rev-parse", "--verify", "--quiet", commit.SHA+"^{tree}")
+	if err != nil {
+		return false
+	}
+	firstTree, err := git(ctx, "rev-parse", "--verify", "--quiet", commit.Parents[0]+"^{tree}")
+	if err != nil || strings.TrimSpace(commitTree) == "" || strings.TrimSpace(commitTree) != strings.TrimSpace(firstTree) {
+		return false
+	}
+	firstBase, err := git(ctx, "merge-base", base, commit.Parents[0])
+	if err != nil {
+		return false
+	}
+	firstBase = strings.TrimSpace(firstBase)
+	if !gitexec.ValidHead(firstBase) {
+		return false
+	}
+	for _, parent := range commit.Parents[1:] {
+		if !gitexec.ValidHead(parent) {
+			return false
+		}
+		parentBase, err := git(ctx, "merge-base", base, parent)
+		if err != nil {
+			return false
+		}
+		parentBase = strings.TrimSpace(parentBase)
+		if !gitexec.ValidHead(parentBase) {
+			return false
+		}
+		if _, err := git(ctx, "merge-base", "--is-ancestor", parentBase, firstBase); err != nil {
+			return false
+		}
+	}
+	return true
 }
 
 func History(ctx context.Context, git GitRunner, base, head string, paths []string) error {

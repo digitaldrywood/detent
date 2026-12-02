@@ -96,6 +96,9 @@ func TestCaptureUpstreamMergeExcludedPath(t *testing.T) {
 		{name: "upstream merge touching .detent succeeds", mode: "clean_merge"},
 		{name: "merge resolution parent order touching .detent succeeds", mode: "resolution_merge"},
 		{name: "rebased onto upstream touching .detent succeeds", mode: "rebase"},
+		{name: "retain phase history merge after rebase onto upstream .detent succeeds", mode: "retain_phase_history"},
+		{name: "retain phase history with worker .detent in old parent rejected", mode: "retain_phase_history_worker_detent", wantErr: true, wantErrContains: `excluded source path ".detent/skills/foo.md"`},
+		{name: "ours merge reverting newer upstream .detent parent rejected", mode: "ours_merge_revert_newer_parent", wantErr: true, wantErrContains: `excluded source path ".detent/skills/foo.md"`},
 		{name: "worker commit modifying .detent before merge rejected", mode: "worker_detent_before_merge", wantErr: true, wantErrContains: `excluded source path ".detent/skills/foo.md"`},
 		{name: "merge commit modifying .detent rejected", mode: "merge_modify_detent", wantErr: true, wantErrContains: `excluded source path ".detent/skills/foo.md"`},
 		{name: "merge commit reverting upstream .detent rejected", mode: "merge_revert_detent", wantErr: true, wantErrContains: `excluded source path ".detent/skills/foo.md"`},
@@ -116,7 +119,7 @@ func TestCaptureUpstreamMergeExcludedPath(t *testing.T) {
 			gitfixture.Git(t, source, "checkout", "-b", "feature", commitA)
 			gitfixture.WriteFile(t, source, "app.go", "package app\n\nfunc Feature() {}\n")
 			gitfixture.Git(t, source, "add", "app.go")
-			if tt.mode == "worker_detent_before_merge" {
+			if tt.mode == "worker_detent_before_merge" || tt.mode == "retain_phase_history_worker_detent" {
 				gitfixture.WriteFile(t, source, ".detent/skills/foo.md", "worker edit\n")
 				gitfixture.Git(t, source, "add", ".detent/skills/foo.md")
 			}
@@ -133,6 +136,24 @@ func TestCaptureUpstreamMergeExcludedPath(t *testing.T) {
 			case "rebase":
 				gitfixture.Git(t, source, "checkout", "feature")
 				gitfixture.Git(t, source, "rebase", commitB)
+			case "retain_phase_history", "retain_phase_history_worker_detent":
+				gitfixture.Git(t, source, "checkout", "-b", "rebased", commitB)
+				gitfixture.WriteFile(t, source, "app.go", "package app\n\nfunc Feature() {}\n")
+				gitfixture.Git(t, source, "add", "app.go")
+				gitfixture.Git(t, source, "commit", "-m", "rebased worker commit")
+				rebasedHead := strings.TrimSpace(gitfixture.Git(t, source, "rev-parse", "HEAD"))
+				rebasedTree := strings.TrimSpace(gitfixture.Git(t, source, "rev-parse", "HEAD^{tree}"))
+				mergeSHA := strings.TrimSpace(gitfixture.Git(t, source, "commit-tree", rebasedTree, "-p", rebasedHead, "-p", workerW1, "-m", "fix: retain phase history"))
+				gitfixture.Git(t, source, "checkout", "--detach", mergeSHA)
+			case "ours_merge_revert_newer_parent":
+				gitfixture.Git(t, source, "checkout", "-b", "rebased", commitB)
+				gitfixture.WriteFile(t, source, "app.go", "package app\n\nfunc Feature() {}\n")
+				gitfixture.Git(t, source, "add", "app.go")
+				gitfixture.Git(t, source, "commit", "-m", "rebased worker commit")
+				rebasedHead := strings.TrimSpace(gitfixture.Git(t, source, "rev-parse", "HEAD"))
+				oldTree := strings.TrimSpace(gitfixture.Git(t, source, "rev-parse", workerW1+"^{tree}"))
+				mergeSHA := strings.TrimSpace(gitfixture.Git(t, source, "commit-tree", oldTree, "-p", workerW1, "-p", rebasedHead, "-m", "ours merge reverting upstream .detent"))
+				gitfixture.Git(t, source, "checkout", "--detach", mergeSHA)
 			case "resolution_merge":
 				gitfixture.Git(t, source, "checkout", "develop")
 				gitfixture.Git(t, source, "merge", "--no-ff", "-m", "resolve onto develop", workerW1)
