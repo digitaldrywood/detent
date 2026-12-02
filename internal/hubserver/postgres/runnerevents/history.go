@@ -1,9 +1,11 @@
-package postgres
+package runnerevents
 
 import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -13,10 +15,38 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgquery"
 	"github.com/digitaldrywood/detent/internal/hubserver/reportstore"
+	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-func (f *runnerEventSession) AppendEvent(ctx context.Context, record eventstore.Event) (eventstore.Event, error) {
-	if record.OrganizationID != f.session.organization || record.ProjectID != f.command.Project || record.WorkItemID != f.command.WorkItem {
+func validRecordPayload(organization tracker.OrganizationID, key, digest string, compressed, content int64) error {
+	ref := eventstore.Reference(key, digest, compressed, content)
+	if ref.Validate(string(organization)) != nil {
+		return eventstore.ErrInvalidRecord
+	}
+	return nil
+}
+
+func recordTime(value time.Time) time.Time {
+	if value.IsZero() {
+		return time.Now().UTC().Truncate(time.Microsecond)
+	}
+	return value.UTC().Truncate(time.Microsecond)
+}
+
+func replayEventActor(requested, previous eventstore.Event) eventstore.Event {
+	if !previous.ActorEnvelopeKnown {
+		requested.ActorEnvelopeKnown, requested.ActorViaKey, requested.ActorDisplayName, requested.ActorAgent = false, previous.ActorViaKey, previous.ActorDisplayName, previous.ActorAgent
+	}
+	return requested
+}
+
+func receiptOwnerID(record eventstore.Receipt) string {
+	return artifact.Digest([]byte(strings.Join([]string{record.ActorID, record.Operation, record.CommandKey}, "\x00")))
+}
+
+func (f *Session) AppendEvent(ctx context.Context, record eventstore.Event) (eventstore.Event, error) {
+	org := f.host.Organization()
+	if record.OrganizationID != org || record.ProjectID != f.command.Project || record.WorkItemID != f.command.WorkItem {
 		return eventstore.Event{}, corestore.ErrTenantMismatch
 	}
 	if record.Type == "scheduler.decision" && record.SchedulerOutcome == "" {
@@ -51,22 +81,23 @@ func (f *runnerEventSession) AppendEvent(ctx context.Context, record eventstore.
 	f.item.value.EventSequence++
 	record.Sequence = f.item.value.EventSequence
 	record.RecordedAt = recordTime(record.RecordedAt)
-	_, err := pgquery.New(runEventQueue{f.pending}).CommandAppendRunEvent(ctx, pgquery.CommandAppendRunEventParams{HistoryHidden: record.HistoryHidden, SchedulerOutcome: record.SchedulerOutcome, PushKnown: record.PushKnown, PushChangeID: record.PushChangeID, PushVersionID: record.PushVersionID, PushHeadSha: record.PushHeadSHA, PushExternalEffect: record.PushExternalEffect, PushEffectState: record.PushEffectState, OrganizationID: record.OrganizationID, ProjectID: record.ProjectID, WorkItemID: record.WorkItemID, ID: record.ID, Type: record.Type, SchemaVersion: record.SchemaVersion, ActorKind: record.ActorKind, ActorPrincipalID: record.ActorPrincipalID, ActorEnvelopeKnown: record.ActorEnvelopeKnown, ActorViaKey: record.ActorViaKey, ActorDisplayName: record.ActorDisplayName, ActorAgent: record.ActorAgent, EventRevision: record.EventRevision, ChangeID: record.ChangeID, VersionID: record.VersionID, HeadSHA: record.HeadSHA, LandingWaiting: record.LandingWaiting, LandingChangeID: record.LandingChangeID, LandingVersionID: record.LandingVersionID, LandingHeadSHA: record.LandingHeadSHA, RunID: record.RunID, AttemptID: record.AttemptID, FromState: record.FromState, ToState: record.ToState, RecordedAt: record.RecordedAt, PayloadObjectKey: record.PayloadObjectKey, PayloadSHA256: record.PayloadSHA256, PayloadBytes: record.PayloadBytes, PayloadContentBytes: record.PayloadContentBytes, PayloadFormatVersion: record.PayloadFormatVersion})
+	_, err := pgquery.New(Queue{f.pending}).CommandAppendRunEvent(ctx, pgquery.CommandAppendRunEventParams{HistoryHidden: record.HistoryHidden, SchedulerOutcome: record.SchedulerOutcome, PushKnown: record.PushKnown, PushChangeID: record.PushChangeID, PushVersionID: record.PushVersionID, PushHeadSha: record.PushHeadSHA, PushExternalEffect: record.PushExternalEffect, PushEffectState: record.PushEffectState, OrganizationID: record.OrganizationID, ProjectID: record.ProjectID, WorkItemID: record.WorkItemID, ID: record.ID, Type: record.Type, SchemaVersion: record.SchemaVersion, ActorKind: record.ActorKind, ActorPrincipalID: record.ActorPrincipalID, ActorEnvelopeKnown: record.ActorEnvelopeKnown, ActorViaKey: record.ActorViaKey, ActorDisplayName: record.ActorDisplayName, ActorAgent: record.ActorAgent, EventRevision: record.EventRevision, ChangeID: record.ChangeID, VersionID: record.VersionID, HeadSHA: record.HeadSHA, LandingWaiting: record.LandingWaiting, LandingChangeID: record.LandingChangeID, LandingVersionID: record.LandingVersionID, LandingHeadSHA: record.LandingHeadSHA, RunID: record.RunID, AttemptID: record.AttemptID, FromState: record.FromState, ToState: record.ToState, RecordedAt: record.RecordedAt, PayloadObjectKey: record.PayloadObjectKey, PayloadSHA256: record.PayloadSHA256, PayloadBytes: record.PayloadBytes, PayloadContentBytes: record.PayloadContentBytes, PayloadFormatVersion: record.PayloadFormatVersion})
 	if err != nil {
 		return eventstore.Event{}, err
 	}
 	f.events[record.ID] = record
 	if record.Report != nil {
 		p := record.Report
-		f.pending.Queue(insertReportEventProjection+` ON CONFLICT (organization_id,event_id) DO UPDATE SET
+		insertProjection, selectProjection := f.host.ReportEventProjectionSQL()
+		f.pending.Queue(insertProjection+` ON CONFLICT (organization_id,event_id) DO UPDATE SET
 phase_timing_status=CASE WHEN report_event_facts.phase_timing_status='' THEN EXCLUDED.phase_timing_status ELSE report_event_facts.phase_timing_status END,
 activity_stage=CASE WHEN report_event_facts.activity_stage='' THEN EXCLUDED.activity_stage ELSE report_event_facts.activity_stage END,
 activity_no_change_status=CASE WHEN report_event_facts.activity_stage='' THEN EXCLUDED.activity_no_change_status ELSE report_event_facts.activity_no_change_status END
 WHERE (report_event_facts.phase_timing_status='' AND EXCLUDED.phase_timing_status<>'') OR (report_event_facts.activity_stage='' AND EXCLUDED.activity_stage<>'')`,
-			append([]any{f.session.organization, record.ID}, reportEventProjectionFields(p)...)...)
-		f.pending.Queue(selectReportEventProjection, f.session.organization, record.ID).QueryRow(func(row pgx.Row) error {
+			append([]any{org, record.ID}, f.host.ReportEventProjectionFields(p)...)...)
+		f.pending.Queue(selectProjection, org, record.ID).QueryRow(func(row pgx.Row) error {
 			var actual reportstore.EventProjection
-			if err := row.Scan(reportEventProjectionFields(&actual)...); err != nil {
+			if err := row.Scan(f.host.ReportEventProjectionFields(&actual)...); err != nil {
 				return err
 			}
 			if actual != *p {
@@ -75,16 +106,16 @@ WHERE (report_event_facts.phase_timing_status='' AND EXCLUDED.phase_timing_statu
 			return nil
 		})
 		f.pending.Queue(`INSERT INTO report_attempt_facts(organization_id,attempt_id,first_event_id,latest_event_id,outcome_event_id) SELECT $1,a.id,$2,$2,CASE WHEN $3='run.finished' THEN $2 END FROM native_attempts a WHERE a.organization_id=$1 AND a.id=$4
- ON CONFLICT(organization_id,attempt_id) DO UPDATE SET first_event_id=CASE WHEN (SELECT sequence FROM collaboration_events WHERE organization_id=$1 AND id=EXCLUDED.first_event_id)<(SELECT sequence FROM collaboration_events WHERE organization_id=$1 AND id=report_attempt_facts.first_event_id) THEN EXCLUDED.first_event_id ELSE report_attempt_facts.first_event_id END,latest_event_id=CASE WHEN (SELECT sequence FROM collaboration_events WHERE organization_id=$1 AND id=EXCLUDED.latest_event_id)>(SELECT sequence FROM collaboration_events WHERE organization_id=$1 AND id=report_attempt_facts.latest_event_id) THEN EXCLUDED.latest_event_id ELSE report_attempt_facts.latest_event_id END,outcome_event_id=CASE WHEN report_attempt_facts.outcome_event_id IS NULL THEN EXCLUDED.outcome_event_id WHEN EXCLUDED.outcome_event_id IS NOT NULL AND (SELECT (recorded_at,sequence) FROM collaboration_events WHERE organization_id=$1 AND id=EXCLUDED.outcome_event_id)<(SELECT (recorded_at,sequence) FROM collaboration_events WHERE organization_id=$1 AND id=report_attempt_facts.outcome_event_id) THEN EXCLUDED.outcome_event_id ELSE report_attempt_facts.outcome_event_id END`, f.session.organization, record.ID, record.Type, record.AttemptID)
+ ON CONFLICT(organization_id,attempt_id) DO UPDATE SET first_event_id=CASE WHEN (SELECT sequence FROM collaboration_events WHERE organization_id=$1 AND id=EXCLUDED.first_event_id)<(SELECT sequence FROM collaboration_events WHERE organization_id=$1 AND id=report_attempt_facts.first_event_id) THEN EXCLUDED.first_event_id ELSE report_attempt_facts.first_event_id END,latest_event_id=CASE WHEN (SELECT sequence FROM collaboration_events WHERE organization_id=$1 AND id=EXCLUDED.latest_event_id)>(SELECT sequence FROM collaboration_events WHERE organization_id=$1 AND id=report_attempt_facts.latest_event_id) THEN EXCLUDED.latest_event_id ELSE report_attempt_facts.latest_event_id END,outcome_event_id=CASE WHEN report_attempt_facts.outcome_event_id IS NULL THEN EXCLUDED.outcome_event_id WHEN EXCLUDED.outcome_event_id IS NOT NULL AND (SELECT (recorded_at,sequence) FROM collaboration_events WHERE organization_id=$1 AND id=EXCLUDED.outcome_event_id)<(SELECT (recorded_at,sequence) FROM collaboration_events WHERE organization_id=$1 AND id=report_attempt_facts.outcome_event_id) THEN EXCLUDED.outcome_event_id ELSE report_attempt_facts.outcome_event_id END`, org, record.ID, record.Type, record.AttemptID)
 	}
-	if err := f.session.recordActivityNotice(record); err != nil {
+	if err := f.host.RecordActivityNotice(record); err != nil {
 		return eventstore.Event{}, err
 	}
 	return record, nil
 }
 
-func (f *runnerEventSession) PutReceipt(ctx context.Context, record eventstore.Receipt) (eventstore.Receipt, error) {
-	if err := f.session.checkReceipt(record); err != nil {
+func (f *Session) PutReceipt(ctx context.Context, record eventstore.Receipt) (eventstore.Receipt, error) {
+	if err := f.host.CheckReceipt(record); err != nil {
 		return eventstore.Receipt{}, err
 	}
 	if f.receipt.err == nil {
@@ -98,7 +129,7 @@ func (f *runnerEventSession) PutReceipt(ctx context.Context, record eventstore.R
 		return eventstore.Receipt{}, f.receipt.err
 	}
 	f.pending.Queue(`INSERT INTO native_command_states(organization_id,actor_id,operation,command_key,request_hash,created_at,response_claimed,response_pending,response_request_id,response_expired,response_replay_until_ns,response_reconciliation_hash)VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING command_key`, record.OrganizationID, record.ActorID, record.Operation, record.CommandKey, record.RequestHash, recordTime(record.CreatedAt), record.ResponseClaimed, record.ResponsePending, record.ResponseRequestID, record.ResponseExpired, record.ResponseReplayUntilNs, record.ResponseReconciliationHash).QueryRow(func(row pgx.Row) error { var key string; return row.Scan(&key) })
-	q := pgquery.New(runEventQueue{f.pending})
+	q := pgquery.New(Queue{f.pending})
 	if _, err := q.RecordInsertReceipt(ctx, pgquery.RecordInsertReceiptParams{OrganizationID: record.OrganizationID, ActorID: record.ActorID, Operation: record.Operation, CommandKey: record.CommandKey, RequestHash: record.RequestHash, CreatedAt: recordTime(record.CreatedAt), PayloadObjectKey: record.PayloadObjectKey, PayloadSHA256: record.PayloadSHA256, PayloadBytes: record.PayloadBytes, PayloadContentBytes: record.PayloadContentBytes}); err != nil {
 		return eventstore.Receipt{}, err
 	}

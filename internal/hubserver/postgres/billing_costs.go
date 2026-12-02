@@ -19,6 +19,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/budget"
 	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/runnerevents"
 	"github.com/digitaldrywood/detent/internal/mutation"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/usagecost"
@@ -89,7 +90,7 @@ func (s *session) RecordBillingCosts(ctx context.Context, records []billingstore
 	return s.recordBillingCosts(ctx, records, nil)
 }
 
-func (s *session) recordBillingCosts(ctx context.Context, records []billingstore.CostObservation, states map[string]*runnerCostState) ([]bool, error) {
+func (s *session) recordBillingCosts(ctx context.Context, records []billingstore.CostObservation, states map[string]*runnerevents.CostState) ([]bool, error) {
 	if len(records) < 1 || len(records) > 128 {
 		return nil, billingstore.ErrInvalidUsage
 	}
@@ -230,7 +231,7 @@ func (s *session) BillingCostConflict(ctx context.Context, records []billingstor
 	return conflict, mapError(ctx, rows.Err())
 }
 
-func (s *session) recordBillingCost(ctx context.Context, record billingstore.CostObservation, amount int64, states map[string]*runnerCostState) (bool, []costMonthlyDelta, error) {
+func (s *session) recordBillingCost(ctx context.Context, record billingstore.CostObservation, amount int64, states map[string]*runnerevents.CostState) (bool, []costMonthlyDelta, error) {
 	o := record.Observation
 	allocations, err := usagecost.AllocateMonths(amount, o.From, o.To)
 	if err != nil {
@@ -245,8 +246,8 @@ func (s *session) recordBillingCost(ctx context.Context, record billingstore.Cos
 	var previousVoided bool
 	state, cached := states[key]
 	if cached {
-		revision, previousHash, previousAttribution, previousAmount, previousVoided = state.revision, state.hash, state.attribution, state.amount, state.voided
-		if !state.found {
+		revision, previousHash, previousAttribution, previousAmount, previousVoided = state.Revision, state.Hash, state.Attribution, state.Amount, state.Voided
+		if !state.Found {
 			err = pgx.ErrNoRows
 		}
 	} else {
@@ -271,7 +272,7 @@ func (s *session) recordBillingCost(ctx context.Context, record billingstore.Cos
 	}
 	var overlap bool
 	if cached {
-		overlap = state.overlap
+		overlap = state.Overlap
 		err = nil
 	} else {
 		err = s.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM cost_sources WHERE organization_id=$1 AND provider=$2 AND provider_account=$3 AND resource_id=$4 AND bucket=$5 AND metric=$6 AND NOT voided AND source_key<>$7 AND period_start<$8 AND period_end>$9)`, s.organization, o.Provider, o.ProviderAccount, o.ResourceID, o.Bucket, o.Metric, key, to, from).Scan(&overlap)
@@ -310,10 +311,10 @@ func (s *session) recordBillingCost(ctx context.Context, record billingstore.Cos
 		}
 	}
 	if cached {
-		state.found, state.revision, state.hash, state.attribution, state.voided = true, o.Revision, record.Reference.SHA256, attribution, o.Voided
-		state.amount = pgtype.Int8{}
+		state.Found, state.Revision, state.Hash, state.Attribution, state.Voided = true, o.Revision, record.Reference.SHA256, attribution, o.Voided
+		state.Amount = pgtype.Int8{}
 		if o.AmountMicros != nil {
-			state.amount = pgtype.Int8{Int64: *o.AmountMicros, Valid: true}
+			state.Amount = pgtype.Int8{Int64: *o.AmountMicros, Valid: true}
 		}
 	}
 	return true, deltas, nil

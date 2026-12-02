@@ -1,6 +1,7 @@
-package postgres
+package runnerevents
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -12,6 +13,15 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
+
+type checklistTestHost struct {
+	Host
+}
+
+func (checklistTestHost) QueueExecutionCheckChanges(_ context.Context, batch *pgx.Batch, _ tracker.ProjectID, _, _, _ string, _ time.Time, _ []tracker.ExecutionCheckUpdate) error {
+	batch.Queue(`SELECT 1`)
+	return nil
+}
 
 func TestRunnerEventQueuesScopedChecklistChanges(t *testing.T) {
 	for _, tc := range []struct {
@@ -26,8 +36,8 @@ func TestRunnerEventQueuesScopedChecklistChanges(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			queue := new(pgx.Batch)
-			var writer leasestore.ChecklistChangesWriter = &runnerEventSession{
-				session: &session{organization: "org_1"},
+			var writer leasestore.ChecklistChangesWriter = &Session{
+				host:    checklistTestHost{},
 				command: eventstore.RunCommand{Project: "prj_1", AttemptID: "attempt_1"},
 				pending: queue,
 			}

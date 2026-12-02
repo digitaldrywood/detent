@@ -1,4 +1,4 @@
-package postgres
+package runnerevents
 
 import (
 	"fmt"
@@ -11,8 +11,9 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-func (f *runnerEventSession) queueRunnerTokenUsage(attempt leasestore.Attempt, usage []tracker.NativeUsage) error {
-	lockKey := fmt.Sprintf("runner-token-models:%d:%s:%d:%s", len(f.session.organization), f.session.organization, len(f.command.Project), f.command.Project)
+func (f *Session) queueRunnerTokenUsage(attempt leasestore.Attempt, usage []tracker.NativeUsage) error {
+	org := f.host.Organization()
+	lockKey := fmt.Sprintf("runner-token-models:%d:%s:%d:%s", len(org), org, len(f.command.Project), f.command.Project)
 	f.pending.Queue(`SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, lockKey)
 	models := map[string]tracker.NativeUsage{}
 	for _, entry := range usage {
@@ -55,7 +56,7 @@ func (f *runnerEventSession) queueRunnerTokenUsage(attempt leasestore.Attempt, u
  INSERT INTO runner_issue_tokens(organization_id,project_id,issue_id,model,input_tokens,cached_input_tokens,output_tokens,sessions)
  SELECT $1,$4,$5::bigint,CASE WHEN EXISTS(SELECT 1 FROM runner_issue_tokens WHERE organization_id=$1 AND project_id=$4 AND issue_id=$5::bigint AND model=$3) OR NOT EXISTS(SELECT 1 FROM runner_issue_tokens WHERE organization_id=$1 AND project_id=$4 AND issue_id=$5::bigint AND model<>'' OFFSET 199) THEN $3::text ELSE '' END,d.input,d.cached,d.output,d.sessions FROM delta d CROSS JOIN written
  ON CONFLICT(organization_id,project_id,issue_id,model) DO UPDATE SET input_tokens=runner_issue_tokens.input_tokens+excluded.input_tokens,cached_input_tokens=runner_issue_tokens.cached_input_tokens+excluded.cached_input_tokens,output_tokens=runner_issue_tokens.output_tokens+excluded.output_tokens,sessions=runner_issue_tokens.sessions+excluded.sessions RETURNING model
-) SELECT EXISTS(SELECT 1 FROM written)`, f.session.organization, attempt.ID, name, f.command.Project, attempt.IssueID, at.UTC().Format(time.DateOnly), at, entry.Input, entry.CachedInput, entry.Output).QueryRow(func(row pgx.Row) error {
+) SELECT EXISTS(SELECT 1 FROM written)`, org, attempt.ID, name, f.command.Project, attempt.IssueID, at.UTC().Format(time.DateOnly), at, entry.Input, entry.CachedInput, entry.Output).QueryRow(func(row pgx.Row) error {
 			var valid bool
 			if err := row.Scan(&valid); err != nil {
 				return err
@@ -66,7 +67,7 @@ func (f *runnerEventSession) queueRunnerTokenUsage(attempt leasestore.Attempt, u
 			return nil
 		})
 	}
-	f.pending.Queue(`SELECT EXISTS(SELECT 1 FROM runner_attempt_token_usage WHERE organization_id=$1 AND attempt_id=$2 OFFSET 200)`, f.session.organization, attempt.ID).QueryRow(func(row pgx.Row) error {
+	f.pending.Queue(`SELECT EXISTS(SELECT 1 FROM runner_attempt_token_usage WHERE organization_id=$1 AND attempt_id=$2 OFFSET 200)`, org, attempt.ID).QueryRow(func(row pgx.Row) error {
 		var overflow bool
 		if err := row.Scan(&overflow); err != nil {
 			return err
@@ -76,6 +77,6 @@ func (f *runnerEventSession) queueRunnerTokenUsage(attempt leasestore.Attempt, u
 		}
 		return nil
 	})
-	f.pending.Queue(`UPDATE native_attempts SET runner_tokens_recorded=true WHERE organization_id=$1 AND id=$2`, f.session.organization, attempt.ID)
+	f.pending.Queue(`UPDATE native_attempts SET runner_tokens_recorded=true WHERE organization_id=$1 AND id=$2`, org, attempt.ID)
 	return nil
 }

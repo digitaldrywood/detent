@@ -9,6 +9,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/runnerevents"
 	"github.com/digitaldrywood/detent/internal/hubserver/reportstore"
 )
 
@@ -37,8 +38,8 @@ func (b *reportBatch) source() string {
 }
 
 func (s *session) verifyReportBatch(ctx context.Context, b *reportBatch, query string, mismatch error) error {
-	if queue, ok := s.db.(runEventQueue); ok {
-		queue.batch.Queue(b.source()+query, b.args...).QueryRow(func(row pgx.Row) error {
+	if queue, ok := s.db.(runnerevents.Queue); ok {
+		queue.Batch.Queue(b.source()+query, b.args...).QueryRow(func(row pgx.Row) error {
 			var count int
 			if err := row.Scan(&count); err != nil {
 				return err

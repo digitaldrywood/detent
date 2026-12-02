@@ -11,6 +11,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgquery"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/runnerevents"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/pgtransport"
@@ -18,13 +19,13 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-func (r *Repository) ReadRunnerEventCommand(ctx context.Context, org tracker.OrganizationID, credentialID, runnerID string, command eventstore.RunCommand, read func(context.Context, tenantstore.Reader) error) (resultErr error) {
+func (r *Repository) ReadRunnerEventCommand(ctx context.Context, org tracker.OrganizationID, credentialID, runnerID string, command eventstore.RunCommand, read func(context.Context, tenantstore.Reader) error) error {
 	return r.runnerEventCommand(ctx, org, credentialID, runnerID, command, true, read)
 }
 
 func (r *Repository) WriteRunnerEventCommand(ctx context.Context, org tracker.OrganizationID, credentialID, runnerID string, command eventstore.RunCommand, write func(context.Context, tenantstore.Writer) error) error {
 	return r.runnerEventCommand(ctx, org, credentialID, runnerID, command, false, func(ctx context.Context, reader tenantstore.Reader) error {
-		f, ok := reader.(*runnerEventSession)
+		f, ok := reader.(*runnerevents.Session)
 		if !ok {
 			return corestore.ErrInvalidPage
 		}
@@ -42,8 +43,8 @@ func (r *Repository) runnerEventCommand(ctx context.Context, org tracker.Organiz
 	}
 	defer release()
 	s := &session{organization: org, readOnly: readOnly, flushesBoardDeltas: !readOnly, leaseClock: r.leaseClock, credentials: map[string]accessstore.Credential{}, tokenGrants: map[projectAccessKey]accessstore.TokenGrant{}}
-	f, facts := newRunnerEventFacts(s, s, command)
-	f.ownsBoardDeltas = !readOnly
+	f, facts := runnerevents.NewSession(runnerEventHost{session: s}, command)
+	f.SetOwnsBoardDeltas(!readOnly)
 	b := new(pgx.Batch)
 	lock := ""
 	if !readOnly {
@@ -73,7 +74,7 @@ func (r *Repository) runnerEventCommand(ctx context.Context, org tracker.Organiz
 	})
 	b.QueuedQueries = append(b.QueuedQueries, facts.QueuedQueries...)
 	started := time.Now()
-	tx, results, err := r.runtime.pools.BeginBatch(ctx, pgtransport.Scope{Organization: org}, runnerEventOptions(readOnly), b)
+	tx, results, err := r.runtime.pools.BeginBatch(ctx, pgtransport.Scope{Organization: org}, runnerevents.Options(readOnly), b)
 	if err != nil {
 		return mapError(ctx, err)
 	}
@@ -91,10 +92,7 @@ func (r *Repository) runnerEventCommand(ctx context.Context, org tracker.Organiz
 	s.db = timedQueries{DBTX: tx}
 	s.queries = pgquery.New(s.db)
 	ctx = context.WithValue(ctx, runnerHeartbeatIdentityKey{}, runnerHeartbeatIdentity{session: s, identity: &identity})
-	f.command.WorkItem = f.item.value.NativeID
-	if f.command.AttemptID == "" {
-		f.command.AttemptID = f.attempt.value.ID
-	}
+	f.BindWorkItemAndAttempt()
 	if err := use(ctx, f); err != nil {
 		return err
 	}
@@ -102,28 +100,21 @@ func (r *Repository) runnerEventCommand(ctx context.Context, org tracker.Organiz
 		return err
 	}
 	if !readOnly {
-		if err := f.flushRunEvents(ctx); err != nil {
+		if err := f.Flush(ctx); err != nil {
 			return err
 		}
 	}
 	err = tx.Commit(ctx)
-	if err == nil && f.boardDelivery {
+	if err == nil && f.BoardDelivery() {
 		r.notifyBoardCommit()
 	}
 	return mapError(ctx, err)
 }
 
-func runnerEventOptions(readOnly bool) pgtransport.Options {
-	if readOnly {
-		return pgtransport.Options{ReadOnly: true, Isolation: pgx.RepeatableRead}
-	}
-	return pgtransport.Options{}
+func (r *Repository) ReadRunnerAuthority(ctx context.Context, input tenantauth.RequestIdentity, now func() time.Time) (tenantauth.Scope, int, error) {
+	return runnerevents.ReadRunnerAuthority(ctx, r.runtime.pools, input, now)
 }
 
-func (r *Repository) ReadRunnerAuthority(ctx context.Context, input tenantauth.RequestIdentity, now func() time.Time) (tenantauth.Scope, int, error) {
-	var capacity int
-	batch := new(pgx.Batch)
-	batch.Queue(`SELECT coalesce((SELECT least(r.capacity_limit,m.capacity) FROM runner_identities r JOIN api_tokens t ON t.organization_id=r.organization_id AND t.id=r.token_id JOIN machines m ON m.organization_id=r.organization_id AND m.id=r.machine_id WHERE r.organization_id=$1 AND t.token_hash=$2),0)`, input.Organization, input.CredentialHash).QueryRow(func(row pgx.Row) error { return row.Scan(&capacity) })
-	scope, err := tenantauth.New(r.runtime.pools, now).ReadTenantAuthorityBatch(ctx, input, batch)
-	return scope, capacity, mapError(ctx, err)
+func (s *session) WithRunnerEventFacts(ctx context.Context, command eventstore.RunCommand, use func(tenantstore.Writer) error) error {
+	return runnerevents.WithFacts(ctx, runnerEventHost{session: s}, command, use)
 }

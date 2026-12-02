@@ -1,4 +1,4 @@
-package postgres
+package runnerevents
 
 import (
 	"context"
@@ -14,14 +14,14 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-func (f *runnerEventSession) WorkItemByID(ctx context.Context, project tracker.ProjectID, id int64) (corestore.WorkItem, error) {
+func (f *Session) WorkItemByID(ctx context.Context, project tracker.ProjectID, id int64) (corestore.WorkItem, error) {
 	if project == f.command.Project && id == f.item.value.ID {
 		return corestore.WorkItem(f.item.value), f.item.err
 	}
 	return f.Writer.WorkItemByID(ctx, project, id)
 }
 
-func (f *runnerEventSession) LeaseMutationFacts(ctx context.Context, project tracker.ProjectID, id string) (leasestore.Lease, corestore.WorkItem, error) {
+func (f *Session) LeaseMutationFacts(ctx context.Context, project tracker.ProjectID, id string) (leasestore.Lease, corestore.WorkItem, error) {
 	if project != f.command.Project || id != f.command.LeaseID {
 		return leasestore.Lease{}, corestore.WorkItem{}, corestore.ErrTenantMismatch
 	}
@@ -32,17 +32,17 @@ func (f *runnerEventSession) LeaseMutationFacts(ctx context.Context, project tra
 	return lease, corestore.WorkItem(f.item.value), f.item.err
 }
 
-func (f *runnerEventSession) LeaseMutationIdentity(ctx context.Context, id string) (runnerstore.Identity, error) {
+func (f *Session) LeaseMutationIdentity(ctx context.Context, id string) (runnerstore.Identity, error) {
 	return f.RunnerForLease(ctx, id)
 }
 
-func (f *runnerEventSession) Release(ctx context.Context, fence leasestore.Fence, reason string) (leasestore.Lease, error) {
-	queue := runEventReleaseQueue{runEventQueue{f.pending}, f}
+func (f *Session) Release(ctx context.Context, fence leasestore.Fence, reason string) (leasestore.Lease, error) {
+	queue := releaseQueue{Queue{f.pending}, f}
 	var clock *time.Time
-	if f.session.leaseClock != nil {
-		clock = new(f.session.leaseClock().UTC())
+	if leaseClock := f.host.LeaseClock(); leaseClock != nil {
+		clock = new(leaseClock().UTC())
 	}
-	_, err := pgquery.New(queue).MutateLeaseCommand(ctx, pgquery.MutateLeaseCommandParams{OrganizationID: f.session.organization, LeaseID: fence.LeaseID, FencingToken: fence.FencingToken, Operation: "release", Reason: reason, LeaseClock: clock})
+	_, err := pgquery.New(queue).MutateLeaseCommand(ctx, pgquery.MutateLeaseCommandParams{OrganizationID: f.host.Organization(), LeaseID: fence.LeaseID, FencingToken: fence.FencingToken, Operation: "release", Reason: reason, LeaseClock: clock})
 	if err != nil {
 		return leasestore.Lease{}, err
 	}
@@ -52,20 +52,21 @@ func (f *runnerEventSession) Release(ctx context.Context, fence leasestore.Fence
 	return lease, nil
 }
 
-type runEventReleaseQueue struct {
-	runEventQueue
-	facts *runnerEventSession
+type releaseQueue struct {
+	Queue
+	facts *Session
 }
-type runEventReleaseRow struct {
+
+type releaseRow struct {
 	query *pgx.QueuedQuery
-	facts *runnerEventSession
+	facts *Session
 }
 
-func (q runEventReleaseQueue) QueryRow(_ context.Context, sql string, args ...any) pgx.Row {
-	return runEventReleaseRow{q.batch.Queue(sql, args...), q.facts}
+func (q releaseQueue) QueryRow(_ context.Context, sql string, args ...any) pgx.Row {
+	return releaseRow{q.Batch.Queue(sql, args...), q.facts}
 }
 
-func (r runEventReleaseRow) Scan(_ ...any) error {
+func (r releaseRow) Scan(_ ...any) error {
 	r.query.QueryRow(func(row pgx.Row) error {
 		var lease pgquery.Lease
 		var applied bool
@@ -81,12 +82,12 @@ func (r runEventReleaseRow) Scan(_ ...any) error {
 	return nil
 }
 
-func (f *runnerEventSession) ConversationByExecutionLease(ctx context.Context, leaseID string) (conversationstore.Conversation, error) {
+func (f *Session) ConversationByExecutionLease(ctx context.Context, leaseID string) (conversationstore.Conversation, error) {
 	record, err := f.Writer.ConversationByExecutionLease(ctx, leaseID)
 	if err != nil {
 		return conversationstore.Conversation{}, err
 	}
-	if err := f.flushRunEvents(ctx); err != nil {
+	if err := f.Flush(ctx); err != nil {
 		return conversationstore.Conversation{}, err
 	}
 	return record, nil

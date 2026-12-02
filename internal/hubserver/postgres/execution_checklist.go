@@ -40,7 +40,8 @@ func (s *session) ExecutionChecklist(ctx context.Context, project tracker.Projec
 	err := s.db.QueryRow(ctx, `SELECT revision, policy_id, frozen_at FROM native_execution_checklists
 WHERE organization_id = $1 AND project_id = $2 AND attempt_id = $3 ORDER BY frozen_at DESC, revision DESC LIMIT 1`, s.organization, project, attempt).Scan(&list.Revision, &list.PolicyID, &list.FrozenAt)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, nil
+		var empty *tracker.ExecutionChecklist
+		return empty, nil
 	}
 	if err != nil {
 		return nil, err
@@ -82,14 +83,6 @@ ORDER BY observed_at DESC LIMIT 64`, s.organization, project, attempt, list.Revi
 		list.Interventions = append(list.Interventions, event)
 	}
 	return &list, interventions.Err()
-}
-
-func (f *runnerEventSession) RecordExecutionCheckChanges(ctx context.Context, project tracker.ProjectID, attempt, revision, round string, checkedAt time.Time, changes []tracker.ExecutionCheckUpdate) error {
-	if project != f.command.Project || attempt != f.command.AttemptID {
-		return corestore.ErrTenantMismatch
-	}
-	s := &session{organization: f.session.organization, db: runEventQueue{f.pending}}
-	return s.RecordExecutionCheckChanges(ctx, project, attempt, revision, round, checkedAt, changes)
 }
 
 func (s *session) RecordExecutionCheckChanges(ctx context.Context, project tracker.ProjectID, attempt, revision, round string, checkedAt time.Time, changes []tracker.ExecutionCheckUpdate) error {

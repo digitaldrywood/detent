@@ -17,6 +17,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/runnerevents"
 	"github.com/digitaldrywood/detent/internal/hubserver/reportstore"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -526,8 +527,8 @@ SELECT EXISTS(SELECT 1 FROM authority),(SELECT count(*) FROM written)`
 				return nil
 			}
 			args := []any{s.organization, report.AttemptID, report.ProjectID, report.WorkItemID, report.LeaseID, report.FencingToken, report.Sequence, key, o.Revision, record.Reference.SHA256, recordTime(record.ReceivedAt), o.Provider, o.Model, input, cached, output, cost, o.Currency}
-			if queue, ok := s.db.(runEventQueue); ok {
-				queue.batch.Queue(query, args...).QueryRow(check)
+			if queue, ok := s.db.(runnerevents.Queue); ok {
+				queue.Batch.Queue(query, args...).QueryRow(check)
 			} else if err := check(s.db.QueryRow(ctx, query, args...)); err != nil {
 				return mapError(ctx, err)
 			}
@@ -619,8 +620,8 @@ SELECT EXISTS(SELECT 1 FROM owner),known,history_unknown,(di<>0 OR dc<>0 OR dout
 			return nil
 		}
 		args := []any{s.organization, report.ProjectID, report.WorkItemID, report.AttemptID, report.LeaseID, report.FencingToken, report.Sequence, recordTime(report.ReceivedAt), report.Currency, total.Provider, total.Model, total.Input, total.CachedInput, total.Output, total.ReportedCost, total.InputPrice, total.CachedInputPrice, total.OutputPrice, clock, report.ReplayEventID, report.ReplayEventSHA256, report.EventSequence}
-		if queue, ok := s.db.(runEventQueue); ok {
-			queue.batch.Queue(query, args...).QueryRow(check)
+		if queue, ok := s.db.(runnerevents.Queue); ok {
+			queue.Batch.Queue(query, args...).QueryRow(check)
 		} else if err := check(s.db.QueryRow(ctx, query, args...)); err != nil {
 			return mapError(ctx, err)
 		}
