@@ -269,6 +269,19 @@ func attemptDiffBase(ctx context.Context, info workspace.Info, issue workspace.I
 	return base
 }
 
+func advanceFinalizedDiffBase(ctx context.Context, backend workspace.Backend, info workspace.Info, issue workspace.Issue, base, head string) string {
+	if advancer, ok := backend.(interface {
+		AdvanceDiffBase(context.Context, workspace.Info, workspace.Issue, string, string) string
+	}); ok {
+		return advancer.AdvanceDiffBase(ctx, info, issue, base, head)
+	}
+	targetBranch := strings.TrimSpace(issue.ProgressBaseRef)
+	if issue.ReleaseDelivery != nil && strings.TrimSpace(issue.ReleaseDelivery.BaseRef) != "" {
+		targetBranch = strings.TrimSpace(issue.ReleaseDelivery.BaseRef)
+	}
+	return workspace.AdvanceDiffBase(ctx, info.Path, base, targetBranch, head)
+}
+
 func (r *Runner) setAttemptDiffSource(ctx context.Context, req *RunRequest, execution DiffExecution, info workspace.Info, issue workspace.Issue) {
 	req.attemptDiffBase = attemptDiffBase(ctx, info, issue)
 	execution.SetDiffSource(r.worktreeDiffSource(info, issue, req.attemptDiffBase))
@@ -1034,6 +1047,7 @@ func (r *Runner) prepareExecutionCompletion(ctx context.Context, req RunRequest,
 		if base == "" {
 			base = attemptDiffBase(ctx, info, issue)
 		}
+		base = advanceFinalizedDiffBase(ctx, backend, info, issue, base, state.HeadSHA)
 		finalDiff, err := workspace.GitCommitFileDiffs(ctx, info.Path, base, state.HeadSHA, tracker.MaxDiffBytes)
 		if err != nil {
 			diffErr = failedStep("publication", fmt.Errorf("capture finalized diff: %w", err))

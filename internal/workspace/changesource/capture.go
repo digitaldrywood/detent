@@ -41,13 +41,20 @@ func Capture(ctx context.Context, directory, base, head string) (capture tracker
 		return capture, errors.Join(errors.New("change source capture differs from the finalized head"), err)
 	}
 	git := func(ctx context.Context, args ...string) (string, error) { return gitexec.Run(ctx, directory, args...) }
-	commits, err := git(ctx, "rev-list", base+".."+head)
+	if _, err := git(ctx, "merge-base", "--is-ancestor", base, head); err != nil {
+		return capture, fmt.Errorf("%w: checkpoint base changed", checkpoint.ErrUnsafe)
+	}
+	commits, err := checkpoint.HistoryCommits(ctx, git, base, head)
 	if err != nil {
 		return capture, err
 	}
 	var paths []string
-	for _, commit := range strings.Fields(commits) {
-		changed, err := git(ctx, "diff-tree", "--root", "--no-commit-id", "--name-only", "--no-renames", "-r", "-m", "-z", commit)
+	for _, commit := range commits {
+		args, err := checkpoint.CommitDiffTreeArgs(ctx, git, base, commit, "--name-only")
+		if err != nil {
+			return capture, err
+		}
+		changed, err := git(ctx, args...)
 		if err != nil {
 			return capture, err
 		}
