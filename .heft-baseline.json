@@ -24,14 +24,14 @@
       "test-funcs": 1089
     },
     "github.com/digitaldrywood/detent/internal/hubserver/postgres": {
-      "files": 260,
-      "loc": 44995
+      "files": 232,
+      "loc": 41565
     },
     "github.com/digitaldrywood/detent/internal/orchestrator": {
       "files": 106,
       "loc": 41624,
       "test-files": 151,
-      "test-funcs": 978
+      "test-funcs": 977
     },
     "github.com/digitaldrywood/detent/internal/runner": {
       "files": 65,
