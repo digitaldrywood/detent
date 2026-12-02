@@ -3,7 +3,7 @@
   "packages": {
     "github.com/digitaldrywood/detent/internal/cli": {
       "files": 120,
-      "loc": 30941,
+      "loc": 30939,
       "test-files": 148,
       "test-funcs": 622
     },
@@ -21,7 +21,7 @@
       "files": 326,
       "loc": 65257,
       "test-files": 365,
-      "test-funcs": 1033
+      "test-funcs": 1032
     },
     "github.com/digitaldrywood/detent/internal/hubserver/postgres": {
       "files": 206,
@@ -29,7 +29,7 @@
     },
     "github.com/digitaldrywood/detent/internal/orchestrator": {
       "files": 106,
-      "loc": 41624,
+      "loc": 41555,
       "test-files": 151,
       "test-funcs": 977
     },
