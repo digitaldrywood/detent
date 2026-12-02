@@ -1110,10 +1110,6 @@ func (s *Service) runnerAdmissionDeps() claimapi.AdmissionDeps {
 	}
 }
 
-type runtimeAdmissionPageKey = claimapi.RuntimeAdmissionPageKey
-
-type runtimeAdmissionPage = claimapi.RuntimeAdmissionPage
-
 func (s *Service) readRuntimeAdmissionTenant(ctx context.Context, scope hubscope.NativeScope, issue tracker.NativeIssue, evidence *tracker.NativeRuntimeEvidence, supplied []tracker.NativeAdmissionContext) error {
 	return s.runnerAdmissionDeps().ReadRuntimeAdmissionTenant(ctx, scope, issue, evidence, supplied)
 }

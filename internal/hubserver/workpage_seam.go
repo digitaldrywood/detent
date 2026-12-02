@@ -12,7 +12,6 @@ import (
 )
 
 type nativeCursor = workpage.Cursor
-type nativeIssuePageCursor = workpage.IssuePosition
 
 func (s *Service) workPageService() *workpage.Service {
 	return workpage.New(workpage.Deps{Repository: s.config.AccessRepository, Keys: s.config.SecretKeys, Now: s.config.Clock})

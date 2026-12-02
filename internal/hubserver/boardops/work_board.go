@@ -1,4 +1,4 @@
-package hubserver
+package boardops
 
 import (
 	"context"
@@ -14,15 +14,15 @@ import (
 	"strings"
 	"time"
 
-	"github.com/digitaldrywood/detent/internal/hubserver/boardview"
-
 	"github.com/labstack/echo/v4"
 
+	"github.com/digitaldrywood/detent/internal/hubserver/boardview"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/viewstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/workpage"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -33,26 +33,8 @@ const (
 	workBoardCompactBytes = operatortool.MaxResultBytes - 16<<10
 )
 
-type workBoardView struct {
-	Projects     []boardview.Project       `json:"projects"`
-	Cards        []tracker.NativeBoardCard `json:"cards"`
-	Lanes        []boardview.Lane          `json:"lanes"`
-	GrantVersion string                    `json:"grant_version"`
-	compact      *boardview.CompactBoard
-}
-
-type workBoardRequest struct {
-	state    savedWorkState
-	projects []tracker.ProjectID
-	items    []tracker.NativeWorkItemID
-	lanes    boardview.Lanes
-	cursor   string
-	budget   int
-	params   url.Values
-}
-
-func defaultWorkBoardState() savedWorkState {
-	return savedWorkState{View: "board", Tab: "all", Sort: "default", CompletedWindow: "24h"}
+func DefaultWorkBoardState() boardview.SavedViewState {
+	return boardview.SavedViewState{View: "board", Tab: "all", Sort: "default", CompletedWindow: "24h"}
 }
 
 func workBoardLaneNames(values []string) ([]string, bool) {
@@ -69,8 +51,8 @@ func workBoardLaneNames(values []string) ([]string, bool) {
 	return names, true
 }
 
-func parseWorkBoardRequest(params url.Values) (workBoardRequest, error) {
-	request := workBoardRequest{params: params, state: defaultWorkBoardState()}
+func ParseWorkBoardRequest(params url.Values) (WorkBoardRequest, error) {
+	request := WorkBoardRequest{params: params, state: DefaultWorkBoardState()}
 	invalid := hubapi.NativePublicInvalid("Invalid board view")
 	for key, values := range params {
 		switch key {
@@ -84,10 +66,10 @@ func parseWorkBoardRequest(params url.Values) (workBoardRequest, error) {
 		}
 	}
 	if raw, found := params["state"]; found {
-		if len(raw[0]) > maxSavedWorkViewBytes {
+		if len(raw[0]) > boardview.MaxSavedViewBytes {
 			return request, invalid
 		}
-		request.state = savedWorkState{}
+		request.state = boardview.SavedViewState{}
 		decoder := json.NewDecoder(strings.NewReader(raw[0]))
 		decoder.DisallowUnknownFields()
 		if err := decoder.Decode(&request.state); err != nil {
@@ -109,7 +91,7 @@ func parseWorkBoardRequest(params url.Values) (workBoardRequest, error) {
 		seen[id] = true
 		request.projects = append(request.projects, tracker.ProjectID(id))
 	}
-	if !validSavedWorkView(savedWorkView{Name: "Work", Scope: "personal", ProjectIDs: []string{"board"}, State: request.state}) || request.state.View != "board" || strings.TrimSpace(request.state.Q) != "" || request.state.CompletedFrom != "" || request.state.CompletedTo != "" {
+	if !boardview.ValidSavedView(boardview.SavedView{Name: "Work", Scope: "personal", ProjectIDs: []string{"board"}, State: request.state}) || request.state.View != "board" || strings.TrimSpace(request.state.Q) != "" || request.state.CompletedFrom != "" || request.state.CompletedTo != "" {
 		return request, invalid
 	}
 	for _, id := range params["item"] {
@@ -138,7 +120,7 @@ func parseWorkBoardRequest(params url.Values) (workBoardRequest, error) {
 	switch params.Get("format") {
 	case "", "full":
 	case "compact":
-		request.budget = workBoardCompactBytes
+		request.Budget = workBoardCompactBytes
 	default:
 		return request, hubapi.NativePublicInvalid("format must be full or compact")
 	}
@@ -152,50 +134,50 @@ func parseWorkBoardRequest(params url.Values) (workBoardRequest, error) {
 	return request, nil
 }
 
-func (s *Service) workBoard(c echo.Context) error {
+func (s *Service) WorkBoard(c echo.Context) error {
 	ctx := c.Request().Context()
 	credential, ok := c.Get("hub_api_credential").(hubapi.APICredential)
 	if !ok {
-		return s.nativeAPIError(c, hubapi.NativeNotFound())
+		return s.deps.NativeAPIError(c, hubapi.NativeNotFound())
 	}
-	params, err := nativeReadQuery(c)
+	params, err := s.deps.NativeReadQuery(c)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.deps.NativeAPIError(c, err)
 	}
-	request, err := parseWorkBoardRequest(params)
+	request, err := ParseWorkBoardRequest(params)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.deps.NativeAPIError(c, err)
 	}
-	view, err := s.readWorkBoardFor(ctx, credential, c.Param("organization"), request)
+	view, err := s.ReadWorkBoardFor(ctx, credential, c.Param("organization"), request)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.deps.NativeAPIError(c, err)
 	}
-	if view.compact != nil {
-		return boardview.Respond(c.Response(), c.Request(), http.StatusOK, view.compact)
+	if view.Compact != nil {
+		return boardview.Respond(c.Response(), c.Request(), http.StatusOK, view.Compact)
 	}
 	return boardview.Respond(c.Response(), c.Request(), http.StatusOK, view)
 }
 
-func (s *Service) readWorkBoardFor(ctx context.Context, credential hubapi.APICredential, organization string, request workBoardRequest) (workBoardView, error) {
-	if organization != s.appOrganizationID() || credential.Scope == hubapi.APIScopeWorker || credential.Runner.RunnerID != "" {
-		return workBoardView{}, hubapi.NativeNotFound()
+func (s *Service) ReadWorkBoardFor(ctx context.Context, credential hubapi.APICredential, organization string, request WorkBoardRequest) (WorkBoardView, error) {
+	if organization != s.deps.AppOrganizationID() || credential.Scope == hubapi.APIScopeWorker || credential.Runner.RunnerID != "" {
+		return WorkBoardView{}, hubapi.NativeNotFound()
 	}
-	if s.config.TenantRepository == nil {
-		return workBoardView{}, hubapi.NativeWorkItemStorageUnavailable()
+	if s.deps.TenantRepository == nil {
+		return WorkBoardView{}, hubapi.NativeWorkItemStorageUnavailable()
 	}
 	view, err := s.readWorkBoard(ctx, hubscope.NativeScope{Organization: tracker.OrganizationID(organization), Credential: credential}, request)
 	if err != nil {
-		return workBoardView{}, hubapi.ProjectRecordError(err)
+		return WorkBoardView{}, hubapi.ProjectRecordError(err)
 	}
 	return view, nil
 }
 
-func (s *Service) readWorkBoard(ctx context.Context, scope hubscope.NativeScope, request workBoardRequest) (workBoardView, error) {
-	window, err := nativeShippedWindow(request.state.CompletedWindow)
+func (s *Service) readWorkBoard(ctx context.Context, scope hubscope.NativeScope, request WorkBoardRequest) (WorkBoardView, error) {
+	window, err := shippedWindow(request.state.CompletedWindow)
 	if err != nil {
-		return workBoardView{}, err
+		return WorkBoardView{}, err
 	}
-	now := s.config.Clock()
+	now := s.deps.Clock()
 	selection := viewstore.BoardViewSelection{WindowAsOf: &now, Items: request.items, Archived: request.state.Archived, CredentialID: scope.Credential.ID, PrincipalID: scope.Credential.HostedPrincipal,
 		ClosedPage: workBoardClosedPage, LanePreset: request.lanes.Preset, IncludeLanes: request.lanes.Include, ExcludeLanes: request.lanes.Exclude}
 	if scope.Credential.Hosted != nil {
@@ -203,47 +185,47 @@ func (s *Service) readWorkBoard(ctx context.Context, scope hubscope.NativeScope,
 	}
 	if scope.Credential.HostedRole == "reporter" {
 		if selection.Reporter = scope.Actor().PrincipalID; selection.Reporter == "" {
-			return workBoardView{}, hubapi.NativeNotFound()
+			return WorkBoardView{}, hubapi.NativeNotFound()
 		}
 	}
 	cursorParams := url.Values{"project": request.params["project"], "state": request.params["state"], "cursor": {request.cursor}}
-	var cursor nativeCursor
+	var cursor workpage.Cursor
 	var key []byte
 	pageCursor := func() (err error) {
 		if key == nil {
-			_, cursor, key, err = s.readNativePageLimit(ctx, scope, "/work-board", cursorParams, viewstore.BoardViewMaxPage, workBoardClosedPage)
+			_, cursor, key, err = s.deps.ReadNativePageLimit(ctx, scope, "/work-board", cursorParams, viewstore.BoardViewMaxPage, workBoardClosedPage)
 		}
 		return err
 	}
 	if request.cursor != "" {
 		if err := pageCursor(); err != nil {
-			return workBoardView{}, err
+			return WorkBoardView{}, err
 		}
 	}
 	if position := cursor.Issues; position != nil {
 		if position.State != request.lanes.Include[0] {
-			return workBoardView{}, corestore.ErrInvalidCursor
+			return WorkBoardView{}, corestore.ErrInvalidCursor
 		}
 		after := &viewstore.BoardClosedPosition{Identifier: position.Identifier}
 		if position.Activity != "" {
 			at, err := time.Parse(time.RFC3339Nano, position.Activity)
 			if err != nil {
-				return workBoardView{}, corestore.ErrInvalidCursor
+				return WorkBoardView{}, corestore.ErrInvalidCursor
 			}
 			after.ClosedAt = &at
 		}
 		selection.ClosedAfter = after
 	}
-	repository, ok := s.config.TenantRepository.(tenantstore.SnapshotRepository)
+	repository, ok := s.deps.TenantRepository.(tenantstore.SnapshotRepository)
 	if !ok {
-		return workBoardView{}, hubapi.NativeWorkItemStorageUnavailable()
+		return WorkBoardView{}, hubapi.NativeWorkItemStorageUnavailable()
 	}
 	var rows viewstore.BoardViewRows
 	var entry boardAccessEntry
 	var unavailable []tracker.ProjectID
 	for attempt := range 2 {
 		if entry, err = s.boardAllowedProjects(ctx, scope); err != nil {
-			return workBoardView{}, err
+			return WorkBoardView{}, err
 		}
 		selection.Allowed, selection.Projects, unavailable = entry.allowed, nil, nil
 		if len(request.projects) == 0 {
@@ -257,7 +239,7 @@ func (s *Service) readWorkBoard(ctx context.Context, scope hubscope.NativeScope,
 			}
 		}
 		if len(selection.Projects) > viewstore.BoardViewMaxProjects {
-			return workBoardView{}, hubapi.NativePublicInvalid("Name at most 500 projects")
+			return WorkBoardView{}, hubapi.NativePublicInvalid("Name at most 500 projects")
 		}
 		err = repository.ReadTenantSnapshot(ctx, scope.Organization, corestore.Serving, func(reader tenantstore.Reader) error {
 			model, ok := reader.(interface {
@@ -270,36 +252,36 @@ func (s *Service) readWorkBoard(ctx context.Context, scope hubscope.NativeScope,
 			return err
 		})
 		if err != nil {
-			return workBoardView{}, err
+			return WorkBoardView{}, err
 		}
 		if boardViewRevisions(rows) == entry.revisions {
 			if len(selection.Projects) == 0 {
-				return workBoardView{}, hubapi.NativeNotFound()
+				return WorkBoardView{}, hubapi.NativeNotFound()
 			}
 			break
 		}
-		s.boardAccess.drop(boardAccessKey(scope))
+		s.deps.AccessCache.drop(boardAccessKey(scope))
 		if attempt == 1 {
-			return workBoardView{}, hubapi.NativeWorkItemStorageUnavailable()
+			return WorkBoardView{}, hubapi.NativeWorkItemStorageUnavailable()
 		}
 	}
 	assembled, positions, err := boardview.Assemble(scope, len(request.items) > 0, rows, window, now, workBoardClosedPage)
 	if err != nil {
-		return workBoardView{}, err
+		return WorkBoardView{}, err
 	}
 	if len(request.items) == 0 {
 		if name := request.lanes.Unknown(assembled.Projects); name != "" {
-			return workBoardView{}, hubapi.NativePublicInvalid("Unknown lane " + strconv.Quote(name))
+			return WorkBoardView{}, hubapi.NativePublicInvalid("Unknown lane " + strconv.Quote(name))
 		}
 	}
-	view := workBoardView{Projects: assembled.Projects, Cards: assembled.Cards, Lanes: []boardview.Lane{}}
+	view := WorkBoardView{Projects: assembled.Projects, Cards: assembled.Cards, Lanes: []boardview.Lane{}}
 	for i := range view.Cards {
 		view.Cards[i].Issue = boardview.IssueCollections(view.Cards[i].Issue)
-		view.Cards[i].StatusLine = nativeBoardStatusLine(view.Cards[i])
+		view.Cards[i].StatusLine = viewstore.StatusLine(view.Cards[i])
 	}
 	raw, err := json.Marshal([]any{scope.Organization, scope.Credential.ID, selection.UserID, scope.Credential.HostedRole, entry.revisions, scope.Credential.EntryKey})
 	if err != nil {
-		return workBoardView{}, err
+		return WorkBoardView{}, err
 	}
 	digest := sha256.Sum256(raw)
 	view.GrantVersion = hex.EncodeToString(digest[:])
@@ -308,26 +290,26 @@ func (s *Service) readWorkBoard(ctx context.Context, scope hubscope.NativeScope,
 			return "", err
 		}
 		next := cursor
-		next.Issues = &nativeIssuePageCursor{State: position.State, Identifier: position.Identifier}
+		next.Issues = &workpage.IssuePosition{State: position.State, Identifier: position.Identifier}
 		if position.ClosedAt != nil {
 			next.Issues.Activity = position.ClosedAt.UTC().Format(time.RFC3339Nano)
 		}
-		return encodeNativeCursor(next, key)
+		return workpage.Encode(next, key)
 	}
-	if request.budget == 0 {
+	if request.Budget == 0 {
 		view.Lanes, err = boardview.LaneCursors(positions, encode)
 		return view, err
 	}
-	for budget := request.budget; ; {
+	for budget := request.Budget; ; {
 		compact, cut, err := boardview.Compact(scope.Organization, now, assembled, positions, request.lanes, unavailable, budget)
 		if errors.Is(err, boardview.ErrTooLarge) {
-			return workBoardView{}, hubapi.NativePublicInvalid("This board exceeds the result limit; name fewer projects or lanes")
+			return WorkBoardView{}, hubapi.NativePublicInvalid("This board exceeds the result limit; name fewer projects or lanes")
 		}
 		if err != nil {
-			return workBoardView{}, err
+			return WorkBoardView{}, err
 		}
 		if view.Lanes, err = boardview.LaneCursors(cut, encode); err != nil {
-			return workBoardView{}, err
+			return WorkBoardView{}, err
 		}
 		for i, continuation := range compact.Continuations {
 			for _, lane := range view.Lanes {
@@ -338,13 +320,13 @@ func (s *Service) readWorkBoard(ctx context.Context, scope hubscope.NativeScope,
 		}
 		raw, err := json.Marshal(compact)
 		if err != nil {
-			return workBoardView{}, err
+			return WorkBoardView{}, err
 		}
-		if len(raw) <= request.budget {
-			view.compact = &compact
+		if len(raw) <= request.Budget {
+			view.Compact = &compact
 			return view, nil
 		}
-		budget -= len(raw) - request.budget + 512
+		budget -= len(raw) - request.Budget + 512
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"github.com/digitaldrywood/detent/internal/hubmaintenance"
+	"github.com/digitaldrywood/detent/internal/hubserver/boardops"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
@@ -52,9 +53,9 @@ func (s *Service) maintainNativeBoard(ctx context.Context) {
 				continue
 			}
 			attributes := []any{"error", failure}
-			var card *boardRefreshError
+			var card *boardops.RefreshError
 			if errors.As(failure, &card) {
-				attributes = append(attributes, "work_item_id", card.item, "step", card.step)
+				attributes = append(attributes, "work_item_id", card.Item, "step", card.Step)
 			}
 			s.config.Logger.ErrorContext(ctx, "refresh native board card", attributes...)
 		}

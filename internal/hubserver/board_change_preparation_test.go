@@ -20,7 +20,6 @@ import (
 	"github.com/labstack/echo/v4"
 
 	"github.com/digitaldrywood/detent/internal/apikey"
-	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/claimstore"
@@ -80,11 +79,17 @@ func TestBoardChangePagePreservesArchivedAndCurrentCards(t *testing.T) {
 	content := eventstore.NewContent(details)
 	maintain := func(org tracker.OrganizationID, ids ...tracker.NativeWorkItemID) {
 		original := service.config.TenantRepository
+		originalOrg := service.localOrganization
 		service.config.TenantRepository = repository
-		defer func() { service.config.TenantRepository = original }()
+		service.localOrganization = string(org)
+		service.boardRefreshCursor = ""
+		defer func() {
+			service.config.TenantRepository = original
+			service.localOrganization = originalOrg
+		}()
 		details.beforeRead = nil
-		for _, id := range ids {
-			if err := service.refreshBoardRecord(t.Context(), org, viewstore.BoardCandidate{ProjectID: "example", WorkItemID: id}, now); err != nil {
+		for range max(1, (len(ids)+31)/32+1) {
+			if err := service.maintainBoardRecords(t.Context()); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -279,49 +284,6 @@ func TestBoardChangePagePreservesArchivedAndCurrentCards(t *testing.T) {
 		}
 
 		details.beforeRead = nil
-		t.Run(string(org)+"/reuse keeps required integrity errors and separates Change failures", func(t *testing.T) {
-			var records []viewstore.BoardRecord
-			if err := repository.ReadTenant(t.Context(), org, corestore.Serving, func(r tenantstore.Reader) error {
-				var err error
-				records, err = r.BoardPage(t.Context(), viewstore.BoardSelection{ProjectID: scope.Project, Limit: 1})
-				return err
-			}); err != nil {
-				t.Fatal(err)
-			}
-			card, err := viewstore.NewContent(details).BoardRecord(t.Context(), records[0])
-			if err != nil {
-				t.Fatal(err)
-			}
-			card.Change.ID = "missing_change"
-			records[0].Payload, err = viewstore.NewContent(details).PrepareBoard(t.Context(), card)
-			if err != nil {
-				t.Fatal(err)
-			}
-			prepared := map[tracker.NativeWorkItemID]boardPreparedRecord{}
-			ordinary := service.prepareBoardPage(t.Context(), scope, records, now, true, prepared)
-			_, err = ordinary.card(t.Context(), 0)
-			ordinary.close()
-			if !hubapi.IsNativeNotFound(err) {
-				t.Fatalf("missing ordinary Change error=%v", err)
-			}
-			reads := batchDetails.scalar.Load()
-			work := service.prepareBoardPage(t.Context(), scope, records, now, false, prepared)
-			got, err := work.card(t.Context(), 0)
-			work.close()
-			if err != nil || got.Issue.WorkItemID != card.Issue.WorkItemID {
-				t.Fatalf("work-only hydration inherited Change failure: %+v %v", got, err)
-			}
-			if batchDetails.scalar.Load() != reads {
-				t.Fatal("overlapping work item read its payload again")
-			}
-			records[0].ActorPrincipalID = "mismatched_actor"
-			invalid := service.prepareBoardPage(t.Context(), scope, records, now, false, prepared)
-			_, err = invalid.card(t.Context(), 0)
-			invalid.close()
-			if !errors.Is(err, artifact.ErrIntegrity) {
-				t.Fatalf("reuse bypassed changed projection integrity: %v", err)
-			}
-		})
 		reporter := scope
 		reporter.Credential.HostedRole = "reporter"
 		reporterPage, err := service.readBoardRecords(t.Context(), reporter, url.Values{"limit": {"200"}, "archived": {"all"}, "include": {"board"}})
@@ -572,10 +534,10 @@ func TestBoardSummaryReadsStaleReviewPolicyWithinTenant(t *testing.T) {
 			}
 		})
 		refresh := func() {
-			for index := range 2 {
-				if err := service.refreshBoardRecord(t.Context(), org, viewstore.BoardCandidate{ProjectID: "example", WorkItemID: tracker.NativeWorkItemID(fmt.Sprintf("wi_%03d", index))}, now); err != nil {
-					t.Fatal(err)
-				}
+			service.localOrganization = string(org)
+			service.boardRefreshCursor = ""
+			if err := service.maintainBoardRecords(t.Context()); err != nil {
+				t.Fatal(err)
 			}
 		}
 		service.boardRefreshCursor = "zzzz"
@@ -628,11 +590,13 @@ func TestBoardSummaryReadsStaleReviewPolicyWithinTenant(t *testing.T) {
 			if !errors.As(err, &refusal) || refusal.Status != http.StatusConflict {
 				t.Fatalf("publish command without required checks accepted: %v", err)
 			}
+			service.localOrganization = string(org)
+			service.boardRefreshCursor = ""
+			if err := service.maintainBoardRecords(t.Context()); err != nil {
+				t.Fatalf("missing review policy prevents backfill: %v", err)
+			}
 			for index := range 2 {
 				id := tracker.NativeWorkItemID(fmt.Sprintf("wi_%03d", index))
-				if err := service.refreshBoardRecord(t.Context(), org, viewstore.BoardCandidate{ProjectID: scope.Project, WorkItemID: id}, now); err != nil {
-					t.Fatalf("missing review policy prevents backfill: %v", err)
-				}
 				if err := repository.ReadTenant(t.Context(), org, corestore.Serving, func(r tenantstore.Reader) error {
 					row, err := r.BoardItem(t.Context(), scope.Project, id)
 					if err == nil && (row.OrganizationID != org || !row.Display.Ready || row.PageIssue == nil || row.ListIssue == nil) {

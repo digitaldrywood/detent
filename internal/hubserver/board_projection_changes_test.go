@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/artifact"
+	"github.com/digitaldrywood/detent/internal/hubmaintenance"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
@@ -89,7 +90,10 @@ func TestBoardProjectionDeletedChangeAndRealErrorsPostgres(t *testing.T) {
 	repository, admin := projectRecordPostgresWithAdmin(t, 3)
 	mutating := &boardChangeMutationRepository{Repository: repository}
 	details := &memoryRunDetails{}
-	service := &Service{config: Config{TenantRepository: mutating, RunDetails: details}}
+	service := &Service{config: Config{TenantRepository: mutating, RunDetails: hubmaintenance.LimitDetails(details)}}
+	maintainBudget := func(org tracker.OrganizationID) context.Context {
+		return (hubmaintenance.Budget{Items: 1, Bytes: BoardMaintenanceBytes}).Context(t.Context(), hubmaintenance.Tenant{Organization: string(org), Generation: 1})
+	}
 	content := eventstore.NewContent(details)
 	now := time.Date(2026, 11, 6, 12, 0, 0, 0, time.UTC)
 	service.config.Clock = func() time.Time { return now }
@@ -217,11 +221,17 @@ func TestBoardProjectionDeletedChangeAndRealErrorsPostgres(t *testing.T) {
 					}
 					return nil
 				}
+				if _, err := admin.ExecContext(t.Context(), "DELETE FROM native_board_dirty WHERE organization_id=$1 AND work_item_id <> $2", org, id); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := admin.ExecContext(t.Context(), "INSERT INTO native_board_dirty(organization_id,project_id,work_item_id) VALUES($1,'example',$2) ON CONFLICT DO NOTHING", org, id); err != nil {
+					t.Fatal(err)
+				}
 				mutating.reads, mutating.failRead = 0, 0
 				if test.name == "repository entry failure" {
-					mutating.failRead = 2
+					mutating.failRead = 3
 				}
-				err = service.refreshBoardRecord(t.Context(), org, viewstore.BoardCandidate{ProjectID: "example", WorkItemID: id}, now)
+				_, _, err = service.MaintainBoardRecord(maintainBudget(org), org, "")
 				if test.want != nil {
 					if !errors.Is(err, test.want) {
 						t.Fatalf("refresh error=%v, want %v", err, test.want)
@@ -256,14 +266,14 @@ func TestBoardProjectionDeletedChangeAndRealErrorsPostgres(t *testing.T) {
 				if test.name == "deleted" {
 					reads := mutating.changeReads
 					writes := mutating.writes
-					if _, _, err := service.maintainBoardRecord(t.Context(), org, id); err != nil {
+					if _, _, err := service.MaintainBoardRecord(maintainBudget(org), org, id); err != nil {
 						t.Fatal(err)
 					}
 					if mutating.changeReads != reads || mutating.writes != writes {
 						t.Fatal("next tick rebuilt card after deleting its Change")
 					}
 					mutating.boardError = context.DeadlineExceeded
-					if _, _, err := service.maintainBoardRecord(t.Context(), org, id); !errors.Is(err, context.DeadlineExceeded) {
+					if _, _, err := service.MaintainBoardRecord(maintainBudget(org), org, id); !errors.Is(err, context.DeadlineExceeded) {
 						t.Fatalf("settled card read failure was masked: %v", err)
 					}
 					mutating.boardError = nil
@@ -271,7 +281,7 @@ func TestBoardProjectionDeletedChangeAndRealErrorsPostgres(t *testing.T) {
 						if _, err := admin.ExecContext(t.Context(), "UPDATE native_board_items SET "+invalidation+" WHERE organization_id=$1 AND work_item_id=$2", org, id); err != nil {
 							t.Fatal(err)
 						}
-						if _, _, err := service.maintainBoardRecord(t.Context(), org, id); err != nil {
+						if _, _, err := service.MaintainBoardRecord(maintainBudget(org), org, id); err != nil {
 							t.Fatal(err)
 						}
 						writes++
@@ -291,7 +301,7 @@ func TestBoardProjectionDeletedChangeAndRealErrorsPostgres(t *testing.T) {
 					}); err != nil {
 						t.Fatal(err)
 					}
-					if _, _, err := service.maintainBoardRecord(t.Context(), org, id); err != nil {
+					if _, _, err := service.MaintainBoardRecord(maintainBudget(org), org, id); err != nil {
 						t.Fatal(err)
 					}
 					writes++
@@ -306,7 +316,7 @@ func TestBoardProjectionDeletedChangeAndRealErrorsPostgres(t *testing.T) {
 					}); err != nil {
 						t.Fatal(err)
 					}
-					if _, _, err := service.maintainBoardRecord(t.Context(), org, id); err != nil {
+					if _, _, err := service.MaintainBoardRecord(maintainBudget(org), org, id); err != nil {
 						t.Fatal(err)
 					}
 					if mutating.changeReads != reads+1 || mutating.writes != writes+1 {

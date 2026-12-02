@@ -1,4 +1,4 @@
-package hubserver
+package boardops
 
 import (
 	"context"
@@ -74,8 +74,8 @@ func (s *Service) projectBoardRelationships(scope hubscope.NativeScope, issue *t
 			ClosedAt:     relation.ClosedAt,
 			StartedAt:    relation.StartedAt,
 		}
-		if relation.OrganizationSlug != "" && relation.ProjectSlug != "" && s.config.Hosted != nil {
-			link.WebURL = s.nativeIssueResponse(tracker.NativeIssue{WebURL: hubrecords.IssueBrowserPath(relation.OrganizationSlug, relation.ProjectSlug, relation.Number)}).WebURL
+		if relation.OrganizationSlug != "" && relation.ProjectSlug != "" && s.deps.Hosted {
+			link.WebURL = s.deps.NativeIssueResponse(tracker.NativeIssue{WebURL: hubrecords.IssueBrowserPath(relation.OrganizationSlug, relation.ProjectSlug, relation.Number)}).WebURL
 		}
 		switch relation.Type {
 		case "dependency":

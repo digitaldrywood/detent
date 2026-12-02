@@ -1,4 +1,4 @@
-package hubserver
+package boardops
 
 import (
 	"context"
@@ -12,6 +12,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/requesttiming"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/viewstore"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -23,10 +24,6 @@ type boardChangePreparation struct {
 	approval *hubrecords.ChangeVersionApproval
 	err      error
 	workload corestore.Workload
-}
-
-func (s *Service) prepareBoardChangeRows(ctx context.Context, scope hubscope.NativeScope, cards []tracker.NativeBoardCard) (boardChangePreparation, bool) {
-	return s.prepareBoardChangeRowsFor(ctx, scope, cards, corestore.Serving)
 }
 
 func (s *Service) prepareBoardChangeRowsFor(ctx context.Context, scope hubscope.NativeScope, cards []tracker.NativeBoardCard, workload corestore.Workload) (boardChangePreparation, bool) {
@@ -48,8 +45,8 @@ func (s *Service) prepareBoardChangeRowsFor(ctx context.Context, scope hubscope.
 	}
 	supported := false
 	hasChanges := false
-	finishRows := timeSpan(ctx, "board_change_rows")
-	result.err = s.config.TenantRepository.ReadTenant(ctx, scope.Organization, workload, func(reader tenantstore.Reader) error {
+	finishRows := requesttiming.TimeSpan(ctx, "board_change_rows")
+	result.err = s.deps.TenantRepository.ReadTenant(ctx, scope.Organization, workload, func(reader tenantstore.Reader) error {
 		batch, ok := reader.(tenantstore.BoardChangeRowsReader)
 		if !ok {
 			return nil
@@ -99,31 +96,18 @@ func (s *Service) prepareBoardChangeRowsFor(ctx context.Context, scope hubscope.
 				}
 			}
 		}
-		finishPayloads := timeSpan(ctx, "board_change_payloads")
-		s.prefetchDetails(ctx, string(scope.Organization), refs)
+		finishPayloads := requesttiming.TimeSpan(ctx, "board_change_payloads")
+		s.deps.PrefetchDetails(ctx, string(scope.Organization), refs)
 		finishPayloads()
-		finishPolicy := timeSpan(ctx, "board_change_policy")
-		approval, err := hydrateChangeSummaryPolicy(ctx, eventstore.NewContent(s.runDetailStoreFor(ctx)), scope, result.policy)
+		finishPolicy := requesttiming.TimeSpan(ctx, "board_change_policy")
+		approval, err := s.deps.HydrateChangeSummaryPolicy(ctx, eventstore.NewContent(s.deps.RunDetailStoreFor(ctx)), scope, result.policy)
 		finishPolicy()
 		result.approval = &approval
 		result.err = err
 	}
 	return result, supported
 }
-func (p boardChangePreparation) summary(ctx context.Context, s *Service, scope hubscope.NativeScope, item tracker.NativeWorkItemID, id string, now time.Time) (tracker.ChangeSummary, error) {
-	if p.err != nil {
-		return tracker.ChangeSummary{}, hubapi.ProjectRecordError(p.err)
-	}
-	row, ok := p.rows[tenantstore.BoardChangeRequest{WorkItemID: item, ChangeID: id}]
-	if !ok || row.Change == nil {
-		return tracker.ChangeSummary{}, hubapi.NativeNotFound()
-	}
-	if row.Change.CurrentVersionID != nil && row.Version == nil {
-		return tracker.ChangeSummary{}, hubapi.ProjectRecordError(corestore.ErrNotFound)
-	}
-	detail, err := s.hydrateCurrentChangeDetailWithFacts(ctx, scope, item, *row.Change, row.Version, p.policy, now, &row, p.approval, p.workload)
-	return detail.Summary, err
-}
+
 func (p boardChangePreparation) evaluate(ctx context.Context, s *Service, scope hubscope.NativeScope, item tracker.NativeWorkItemID, id string, now time.Time) (tracker.ChangeSummary, *viewstore.BoardChangeProvenance, error) {
 	if p.err != nil {
 		return tracker.ChangeSummary{}, nil, hubapi.ProjectRecordError(p.err)
@@ -135,7 +119,7 @@ func (p boardChangePreparation) evaluate(ctx context.Context, s *Service, scope 
 	if row.Change.CurrentVersionID != nil && row.Version == nil {
 		return tracker.ChangeSummary{}, nil, hubapi.ProjectRecordError(corestore.ErrNotFound)
 	}
-	detail, err := s.hydrateCurrentChangeDetailWithFacts(ctx, scope, item, *row.Change, row.Version, p.policy, now, &row, p.approval, p.workload)
+	detail, err := s.deps.HydrateCurrentChangeDetailWithFact(ctx, scope, item, *row.Change, row.Version, p.policy, now, &row, p.approval, p.workload)
 	if err != nil {
 		return tracker.ChangeSummary{}, nil, err
 	}
@@ -154,7 +138,7 @@ func (p boardChangePreparation) evaluate(ctx context.Context, s *Service, scope 
 		}
 	}
 	own := hubrecords.ChangeVersionApproval{Policy: version.Policy, ReviewPolicy: version.ReviewPolicy}
-	base, err := s.hydrateCurrentChangeDetailWithFacts(ctx, scope, item, *row.Change, row.Version, p.policy, now, &row, &own, p.workload)
+	base, err := s.deps.HydrateCurrentChangeDetailWithFact(ctx, scope, item, *row.Change, row.Version, p.policy, now, &row, &own, p.workload)
 	if err != nil {
 		return tracker.ChangeSummary{}, nil, err
 	}
@@ -162,13 +146,7 @@ func (p boardChangePreparation) evaluate(ctx context.Context, s *Service, scope 
 	return detail.Summary, provenance, nil
 }
 
-func boardCurrentApproval(ctx context.Context, content *eventstore.Content, scope hubscope.NativeScope, rows hubrecords.CurrentChangePolicyRows, approval *hubrecords.ChangeVersionApproval) (hubrecords.ChangeVersionApproval, error) {
-	if approval != nil {
-		return *approval, nil
-	}
-	return hydrateChangeSummaryPolicy(ctx, content, scope, rows)
-}
-func filterBoardChangeRecord(scope hubscope.NativeScope, change tracker.ChangeRequest, rows tenantstore.BoardChangeRows) (tracker.ChangeRequest, bool, error) {
+func FilterChangeRecord(scope hubscope.NativeScope, change tracker.ChangeRequest, rows tenantstore.BoardChangeRows) (tracker.ChangeRequest, bool, error) {
 	if change.OrganizationID != scope.Organization || change.ProjectID != scope.Project {
 		return tracker.ChangeRequest{}, false, corestore.ErrNotFound
 	}

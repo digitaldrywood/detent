@@ -360,16 +360,8 @@ func TestReportsShippedPopulation(t *testing.T) {
 					t.Fatalf("24h report=%+v", dayReport.Completion)
 				}
 				scope := hubscope.NativeScope{Organization: org, Project: project, Credential: credential}
-				var refreshed []tracker.NativeWorkItemID
-				for cursor := tracker.NativeWorkItemID(""); ; {
-					next, processed, err := service.maintainBoardRecord(ctx, org, cursor, refreshed...)
-					if err != nil {
-						t.Fatal(err)
-					}
-					if !processed {
-						break
-					}
-					cursor, refreshed = next, append(refreshed, next)
+				if err := service.refreshBoardRecord(ctx, org, viewstore.BoardCandidate{}, service.config.Clock()); err != nil {
+					t.Fatal(err)
 				}
 				board := readTestWorkBoard(t, ctx, service, scope, savedWorkState{View: "board", Lanes: []string{"Todo"}, CompletedWindow: "24h"})
 				work, err := service.readBoardRecordsFor(ctx, scope, url.Values{"include": {"work"}, "completed_window": {"24h"}}, true)

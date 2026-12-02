@@ -65,7 +65,7 @@ func TestBoardProjectionDropsObsoleteCardsPostgres(t *testing.T) {
 					if err != nil {
 						return err
 					}
-					projection := boardProjectionRecord(boardProjectionSnapshot{item: item, project: projectstore.Record{States: nativeFixtureStates()}}, card)
+					projection := testBoardProjectionRecord(item, projectstore.Record{States: nativeFixtureStates()}, nil, card)
 					projection.Payload = payload
 					return w.ReplaceBoardItem(t.Context(), viewstore.BoardUpdate{ProjectID: project, WorkItemID: id, ExpectedRevision: item.Revision, Current: &projection})
 				}); err != nil {

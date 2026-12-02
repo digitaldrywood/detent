@@ -1,4 +1,4 @@
-package hubserver
+package boardops
 
 import (
 	"context"
@@ -15,6 +15,8 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubsecrets"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/boardoverlay"
+	"github.com/digitaldrywood/detent/internal/hubserver/boardview"
+	"github.com/digitaldrywood/detent/internal/hubserver/claimapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/claimstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
@@ -29,8 +31,35 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-func boardRecordSelection(scope hubscope.NativeScope, params url.Values) (viewstore.BoardSelection, error) {
-	includeWorkspace, err := parseNativeIssueIncludes(params.Get("include"))
+func CreatedBy(scope hubscope.NativeScope, params url.Values) (string, error) {
+	value := strings.TrimSpace(params.Get("created_by"))
+	if len(value) > 256 {
+		return "", hubapi.NativePublicInvalid("created_by is invalid")
+	}
+	if value != "me" {
+		return value, nil
+	}
+	actor := scope.Actor()
+	if actor.Kind != "human" || actor.PrincipalID == "" {
+		return "", hubapi.NativePublicInvalid("created_by=me requires a human identity")
+	}
+	return actor.PrincipalID, nil
+}
+
+func parseIssueIncludes(value string) (bool, error) {
+	if value == "" {
+		return false, nil
+	}
+	for name := range strings.SplitSeq(value, ",") {
+		if name = strings.TrimSpace(name); name != "workspace" && name != "work" && name != "summary" && name != "board" {
+			return false, hubapi.NativePublicInvalid("include supports workspace,work,summary,board")
+		}
+	}
+	return slices.ContainsFunc(strings.Split(value, ","), func(name string) bool { return strings.TrimSpace(name) == "workspace" }), nil
+}
+
+func RecordSelection(scope hubscope.NativeScope, params url.Values) (viewstore.BoardSelection, error) {
+	includeWorkspace, err := parseIssueIncludes(params.Get("include"))
 	if err != nil {
 		return viewstore.BoardSelection{}, err
 	}
@@ -38,7 +67,7 @@ func boardRecordSelection(scope hubscope.NativeScope, params url.Values) (viewst
 	for _, values := range []*[]string{&selection.States, &selection.Types, &selection.Verification, &selection.Labels, &selection.Assignees} {
 		*values = slices.DeleteFunc(slices.Clone(*values), func(value string) bool { return value == "" })
 	}
-	selection.ActorPrincipalID, err = nativeCreatedBy(scope, params)
+	selection.ActorPrincipalID, err = CreatedBy(scope, params)
 	if err != nil {
 		return selection, err
 	}
@@ -97,8 +126,8 @@ func boardRecordSelection(scope hubscope.NativeScope, params url.Values) (viewst
 	return selection, nil
 }
 
-func boardRecordCursor(row viewstore.BoardRecord, closed bool, sequence int64) *nativeIssuePageCursor {
-	position := &nativeIssuePageCursor{Sequence: &sequence, Score: row.Position.SearchRank, SearchExact: row.Position.SearchExact, SearchNumber: row.Position.SearchNumber, SearchWindow: row.Position.SearchWindow, SearchFingerprintAfter: row.Position.SearchFingerprintAfter, Lane: row.Position.Lane, State: row.Position.State, Priority: row.Position.Priority, Identifier: row.Position.Identifier}
+func boardRecordCursor(row viewstore.BoardRecord, closed bool, sequence int64) *workpage.IssuePosition {
+	position := &workpage.IssuePosition{Sequence: &sequence, Score: row.Position.SearchRank, SearchExact: row.Position.SearchExact, SearchNumber: row.Position.SearchNumber, SearchWindow: row.Position.SearchWindow, SearchFingerprintAfter: row.Position.SearchFingerprintAfter, Lane: row.Position.Lane, State: row.Position.State, Priority: row.Position.Priority, Identifier: row.Position.Identifier}
 	if row.Position.ActivityMissing {
 		position.ActivityMissing = 1
 	}
@@ -127,27 +156,19 @@ func nativeWorkCursorParams(params url.Values) url.Values {
 	return cursorParams
 }
 
-func (s *Service) readBoardRecords(ctx context.Context, scope hubscope.NativeScope, params url.Values) (tracker.NativeIssuePage, error) {
-	return s.readBoardRecordsFor(ctx, scope, params, false)
-}
-
-func (s *Service) readBoardRecordsFor(ctx context.Context, scope hubscope.NativeScope, params url.Values, legacy bool) (tracker.NativeIssuePage, error) {
-	return s.readBoardProjection(ctx, scope, params, legacy, false, false)
-}
-
-func (s *Service) readBoardProjection(ctx context.Context, scope hubscope.NativeScope, params url.Values, legacy, compact, bodies bool) (tracker.NativeIssuePage, error) {
+func (s *Service) ReadBoardProjection(ctx context.Context, scope hubscope.NativeScope, params url.Values, legacy, compact, bodies bool) (tracker.NativeIssuePage, error) {
 	if value, present := params["archive_url"]; present && (len(value) != 1 || value[0] != "true" && value[0] != "false") {
 		return tracker.NativeIssuePage{}, hubapi.NativePublicInvalid("archive_url supports true or false")
 	}
-	if s.config.TenantRepository == nil || s.config.AccessRepository == nil {
+	if s.deps.TenantRepository == nil || s.deps.AccessRepository == nil {
 		return tracker.NativeIssuePage{}, hubapi.NativeWorkItemStorageUnavailable()
 	}
 	var page tracker.NativeIssuePage
 	var cursors []string
 	var compatible bool
 	read := func(ctx context.Context) error {
-		if err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-			if err := s.authorizeAccessScope(ctx, r, scope, false); err != nil {
+		if err := s.deps.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+			if err := s.deps.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 				return err
 			}
 			project, err := r.Project(ctx, scope.Project)
@@ -176,11 +197,11 @@ func (s *Service) readBoardProjection(ctx context.Context, scope hubscope.Native
 		return err
 	}
 	var err error
-	if repository, ok := s.config.TenantRepository.(interface {
+	if repository, ok := s.deps.TenantRepository.(interface {
 		ReadBoardRequest(context.Context, tracker.OrganizationID, string, func(context.Context) error) error
 	}); ok {
 		err = repository.ReadBoardRequest(ctx, scope.Organization, scope.Credential.ID, read)
-	} else if repository, ok := s.config.TenantRepository.(tenantstore.RequestReader); ok {
+	} else if repository, ok := s.deps.TenantRepository.(tenantstore.RequestReader); ok {
 		err = repository.ReadRequest(ctx, scope.Organization, read)
 	} else {
 		err = read(ctx)
@@ -190,7 +211,7 @@ func (s *Service) readBoardProjection(ctx context.Context, scope hubscope.Native
 	}
 	if err == nil && len(cursors) > 0 {
 		var kept int
-		kept, err = s.workItemReader().ListBodies(ctx, scope, page.Items, operatortool.MaxResultBytes)
+		kept, err = s.deps.WorkItemReader().ListBodies(ctx, scope, page.Items, operatortool.MaxResultBytes)
 		if err == nil && kept < len(page.Items) {
 			page.Items, page.NextCursor = page.Items[:kept], cursors[kept-1]
 		}
@@ -200,7 +221,7 @@ func (s *Service) readBoardProjection(ctx context.Context, scope hubscope.Native
 
 func (s *Service) readBoardRecordSnapshot(ctx context.Context, scope hubscope.NativeScope, params url.Values, legacy, compact, bodies bool) (page tracker.NativeIssuePage, cursors []string, err error) {
 	page = tracker.NativeIssuePage{Page: tracker.Page[tracker.NativeIssue]{Items: []tracker.NativeIssue{}}}
-	if s.config.TenantRepository == nil || s.config.AccessRepository == nil {
+	if s.deps.TenantRepository == nil || s.deps.AccessRepository == nil {
 		return page, nil, hubapi.NativeWorkItemStorageUnavailable()
 	}
 	picker, err := workpage.PickerRequested(params)
@@ -225,17 +246,17 @@ func (s *Service) readBoardRecordSnapshot(ctx context.Context, scope hubscope.Na
 	if sort := params.Get("sort"); sort != "" && sort != "closed" {
 		return page, nil, hubapi.NativePublicInvalid("sort supports closed")
 	}
-	selection, err := boardRecordSelection(scope, params)
+	selection, err := RecordSelection(scope, params)
 	if err != nil {
 		return page, nil, err
 	}
-	selection.WindowAsOf = new(s.config.Clock())
+	selection.WindowAsOf = new(s.deps.Clock())
 	selection.SearchText = strings.TrimSpace(params.Get("q"))
 	selection.SearchRanked = !includeBoard && (selection.SearchText != "" || selection.Fingerprint != "")
 	if len(selection.SearchText) > searchstore.MaxQueryTextBytes {
 		return page, nil, hubapi.NativePublicInvalid("Search query is too long")
 	}
-	selectedWindow, err := nativeShippedWindow(params.Get("completed_window"))
+	selectedWindow, err := shippedWindow(params.Get("completed_window"))
 	if err != nil {
 		return page, nil, err
 	}
@@ -252,7 +273,7 @@ func (s *Service) readBoardRecordSnapshot(ctx context.Context, scope hubscope.Na
 		path += "/runner-enumeration"
 		cursorParams.Set("cursor", strings.TrimPrefix(params.Get("cursor"), workpage.RunnerCursorPrefix))
 	}
-	limit, cursor, key, err := s.readNativePageLimit(ctx, scope, path, cursorParams, maximum, hubapi.DefaultAPIPageLimit)
+	limit, cursor, key, err := s.deps.ReadNativePageLimit(ctx, scope, path, cursorParams, maximum, hubapi.DefaultAPIPageLimit)
 	if err != nil {
 		return page, nil, err
 	}
@@ -277,16 +298,16 @@ func (s *Service) readBoardRecordSnapshot(ctx context.Context, scope hubscope.Na
 	var snapshot viewstore.BoardModelPage
 	var scan workpage.RunnerScan
 	var overlay boardoverlay.Overlay
-	repository, ok := s.config.TenantRepository.(tenantstore.SnapshotRepository)
+	repository, ok := s.deps.TenantRepository.(tenantstore.SnapshotRepository)
 	if !ok {
 		return page, nil, hubapi.NativeWorkItemStorageUnavailable()
 	}
 	err = repository.ReadTenantSnapshot(ctx, scope.Organization, corestore.Serving, func(reader tenantstore.Reader) error {
-		if err := s.authorizeAccessScope(ctx, reader, scope, false); err != nil {
+		if err := s.deps.AuthorizeAccessScope(ctx, reader, scope, false); err != nil {
 			return err
 		}
 		if includeBoard {
-			page.GrantVersion, err = s.boardAccessVersion(ctx, reader, scope)
+			page.GrantVersion, err = s.BoardAccessVersion(ctx, reader, scope)
 			if err != nil {
 				return err
 			}
@@ -316,7 +337,7 @@ func (s *Service) readBoardRecordSnapshot(ctx context.Context, scope hubscope.Na
 			}
 			selection.WorkItemIDs = scan.IDs
 		}
-		snapshot, err = model.BoardModelPages(ctx, selection, work, s.accessAuthority(scope, false))
+		snapshot, err = model.BoardModelPages(ctx, selection, work, s.deps.AccessAuthority(scope, false))
 		if legacy && snapshot.Pending && err == nil && selection.SearchText == "" {
 			return searchstore.ErrIndexPending
 		}
@@ -344,7 +365,7 @@ func (s *Service) readBoardRecordSnapshot(ctx context.Context, scope hubscope.Na
 	}
 	page.Total = -1
 	if (includeBoard || includeWork) && (!legacy || selection.Summary) {
-		page.Work = &tracker.NativeWorkSummary{Items: []tracker.NativeIssue{}, Lanes: []tracker.NativeWorkLane{}, ShippedWindows: []tracker.NativeShippedWindow{}, AsOf: s.config.Clock()}
+		page.Work = &tracker.NativeWorkSummary{Items: []tracker.NativeIssue{}, Lanes: []tracker.NativeWorkLane{}, ShippedWindows: []tracker.NativeShippedWindow{}, AsOf: s.deps.Clock()}
 	}
 	if includeWork && (!selection.Summary || snapshot.Pending) {
 		page.Work.Lanes = nil
@@ -391,7 +412,7 @@ func (s *Service) readBoardRecordSnapshot(ctx context.Context, scope hubscope.Na
 		if legacy {
 			page.Total = total
 		}
-		applyNativeShippedWindows(page.Work, windows, selectedWindow)
+		applyShippedWindows(page.Work, windows, selectedWindow)
 	}
 	if err := s.hydrateBoardRecordActorNames(ctx, scope.Organization, snapshot.Records, snapshot.WorkRecords); err != nil {
 		return page, nil, err
@@ -442,7 +463,7 @@ func (s *Service) readBoardRecordSnapshot(ctx context.Context, scope hubscope.Na
 			hasMore = true
 			break
 		}
-		card, err := boardModelCard(scope, row)
+		card, err := boardview.ModelCard(scope, row)
 		if err != nil {
 			return page, nil, err
 		}
@@ -453,7 +474,7 @@ func (s *Service) readBoardRecordSnapshot(ctx context.Context, scope hubscope.Na
 			candidate := tracker.NativeIssuePage{Page: tracker.Page[tracker.NativeIssue]{Items: append(slices.Clone(page.Items), card.Issue)}, Total: page.Total}
 			next := cursor
 			next.Issues = boardRecordCursor(row, selection.ClosedOrder, snapshot.Sequence)
-			candidate.NextCursor, err = encodeNativeCursor(next, key)
+			candidate.NextCursor, err = workpage.Encode(next, key)
 			if err != nil {
 				return page, nil, err
 			}
@@ -504,7 +525,7 @@ func (s *Service) readBoardRecordSnapshot(ctx context.Context, scope hubscope.Na
 				page.Work.Truncated = true
 				break
 			}
-			card, err := boardModelCard(scope, row)
+			card, err := boardview.ModelCard(scope, row)
 			if err != nil {
 				return page, nil, err
 			}
@@ -520,7 +541,7 @@ func (s *Service) readBoardRecordSnapshot(ctx context.Context, scope hubscope.Na
 		for _, row := range returned {
 			next := cursor
 			next.Issues = boardRecordCursor(row, selection.ClosedOrder, snapshot.Sequence)
-			encoded, err := encodeNativeCursor(next, key)
+			encoded, err := workpage.Encode(next, key)
 			if err != nil {
 				return page, nil, err
 			}
@@ -532,13 +553,13 @@ func (s *Service) readBoardRecordSnapshot(ctx context.Context, scope hubscope.Na
 			return page, nil, operatortool.ErrResultTooLarge
 		}
 		cursor.Issues = boardRecordCursor(returned[len(returned)-1], selection.ClosedOrder, snapshot.Sequence)
-		page.NextCursor, err = encodeNativeCursor(cursor, key)
+		page.NextCursor, err = workpage.Encode(cursor, key)
 	} else if selection.SearchRanked && snapshot.SearchWindowEnd != nil {
-		cursor.Issues = &nativeIssuePageCursor{Sequence: &snapshot.Sequence, SearchWindow: *snapshot.SearchWindowEnd}
-		page.NextCursor, err = encodeNativeCursor(cursor, key)
+		cursor.Issues = &workpage.IssuePosition{Sequence: &snapshot.Sequence, SearchWindow: *snapshot.SearchWindowEnd}
+		page.NextCursor, err = workpage.Encode(cursor, key)
 	} else if selection.SearchRanked && snapshot.SearchFingerprintEnd != nil {
-		cursor.Issues = &nativeIssuePageCursor{Sequence: &snapshot.Sequence, SearchFingerprintAfter: *snapshot.SearchFingerprintEnd}
-		page.NextCursor, err = encodeNativeCursor(cursor, key)
+		cursor.Issues = &workpage.IssuePosition{Sequence: &snapshot.Sequence, SearchFingerprintAfter: *snapshot.SearchFingerprintEnd}
+		page.NextCursor, err = workpage.Encode(cursor, key)
 	}
 	return page, cursors, err
 }
@@ -566,7 +587,7 @@ func (s *Service) hydrateBoardRecordActorNames(ctx context.Context, organization
 			sizes = append(sizes, len(raw))
 		}
 	}
-	if err := s.hydrateWorkItemActorNames(ctx, organization, issues); err != nil {
+	if err := s.deps.HydrateWorkItemActorNames(ctx, organization, issues); err != nil {
 		return err
 	}
 	position := 0
@@ -584,8 +605,8 @@ func (s *Service) hydrateBoardRecordActorNames(ctx context.Context, organization
 	return nil
 }
 
-func (s *Service) boardAccessVersion(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope) (string, error) {
-	authority := s.accessAuthority(scope, false)
+func (s *Service) BoardAccessVersion(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope) (string, error) {
+	authority := s.deps.AccessAuthority(scope, false)
 	revisions, err := r.BoardAccessRevisions(ctx, authority.CredentialID, authority.UserID)
 	if err != nil {
 		return "", err
@@ -612,8 +633,8 @@ func (s *Service) boardAccessVersion(ctx context.Context, r tenantstore.Reader, 
 
 func (s *Service) readQueueWorkItems(ctx context.Context, scope hubscope.NativeScope, params url.Values) (tracker.NativeIssuePage, error) {
 	page := tracker.NativeIssuePage{Page: tracker.Page[tracker.NativeIssue]{Items: []tracker.NativeIssue{}}, Total: -1}
-	ctx = s.runDetailContext(ctx)
-	ctx = context.WithValue(ctx, runtimeAdmissionPageKey{}, &runtimeAdmissionPage{})
+	ctx = s.deps.RunDetailContext(ctx)
+	ctx = context.WithValue(ctx, claimapi.RuntimeAdmissionPageKey{}, &claimapi.RuntimeAdmissionPage{})
 	allowed := map[string]bool{"limit": true, "cursor": true, "queue_scope": true, "readiness": true, "sort": true, "state": true, "label": true, "assignee": true, "priority": true, "repository": true}
 	for name, values := range params {
 		multi := name == "state" || name == "label" || name == "assignee" || name == "priority" || name == "repository"
@@ -621,7 +642,7 @@ func (s *Service) readQueueWorkItems(ctx context.Context, scope hubscope.NativeS
 			return page, hubapi.NativePublicInvalid("Query contains an unsupported field or value")
 		}
 	}
-	limit, cursor, key, err := s.readNativePageLimit(ctx, scope, "/api/v2/organizations/"+string(scope.Organization)+"/projects/"+string(scope.Project)+"/work-items", params, corestore.MaxPageSize, hubapi.DefaultAPIPageLimit)
+	limit, cursor, key, err := s.deps.ReadNativePageLimit(ctx, scope, "/api/v2/organizations/"+string(scope.Organization)+"/projects/"+string(scope.Project)+"/work-items", params, corestore.MaxPageSize, hubapi.DefaultAPIPageLimit)
 	if err != nil {
 		return page, err
 	}
@@ -659,10 +680,10 @@ func (s *Service) readQueueWorkItems(ctx context.Context, scope hubscope.NativeS
 	}
 	if cursor.After != "" {
 		var envelope hubsecrets.Envelope
-		if json.Unmarshal([]byte(cursor.After), &envelope) != nil || s.config.SecretKeys == nil {
+		if json.Unmarshal([]byte(cursor.After), &envelope) != nil || s.deps.SecretKeys == nil {
 			return page, hubapi.NativePublicInvalid("Queue cursor is invalid")
 		}
-		raw, err := s.config.SecretKeys.Open(envelope, []byte(cursor.Scope))
+		raw, err := s.deps.SecretKeys.Open(envelope, []byte(cursor.Scope))
 		if err != nil {
 			return page, hubapi.NativePublicInvalid("Queue cursor is invalid")
 		}
@@ -683,12 +704,12 @@ func (s *Service) readQueueWorkItems(ctx context.Context, scope hubscope.NativeS
 	var rows []claimstore.QueueListRow
 	fallbackPending := false
 	selectedRows := map[tracker.NativeWorkItemID]selected{}
-	repository, ok := s.config.TenantRepository.(tenantstore.SnapshotRepository)
+	repository, ok := s.deps.TenantRepository.(tenantstore.SnapshotRepository)
 	if !ok {
 		return page, hubapi.NativeWorkItemStorageUnavailable()
 	}
 	err = repository.ReadTenantSnapshot(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		if err := s.authorizeAccessScope(ctx, r, scope, false); err != nil {
+		if err := s.deps.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 			return err
 		}
 		project, err := r.Project(ctx, scope.Project)
@@ -764,13 +785,13 @@ func (s *Service) readQueueWorkItems(ctx context.Context, scope hubscope.NativeS
 			last = row.Position
 			continue
 		}
-		issue, err := s.hydrateWorkItemRecord(ctx, selected.item, selected.version)
+		issue, err := s.deps.HydrateWorkItemRecord(ctx, selected.item, selected.version)
 		if err != nil {
 			return page, err
 		}
 		if readiness != "" {
 			evidence := tracker.NativeRuntimeEvidence{}
-			if err := s.readRuntimeAdmissionTenant(ctx, scope, issue, &evidence, nil); err != nil {
+			if err := s.deps.ReadRuntimeAdmissionTenant(ctx, scope, issue, &evidence, nil); err != nil {
 				return page, err
 			}
 			ready := slices.ContainsFunc(evidence.Admission, func(value tracker.NativeRuntimeAdmission) bool { return value.Outcome == "ready" })
@@ -810,13 +831,13 @@ func (s *Service) readQueueWorkItems(ctx context.Context, scope hubscope.NativeS
 			break
 		}
 		size += len(encoded)
-		page.Items = append(page.Items, s.nativeIssueResponse(scope.ReporterIssue(issue)))
+		page.Items = append(page.Items, s.deps.NativeIssueResponse(scope.ReporterIssue(issue)))
 		last = row.Position
 	}
 	if len(page.Items) > 0 {
 		var current []tenantstore.ClaimPreviewPlanRow
 		err := repository.ReadTenantSnapshot(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-			if err := s.authorizeAccessScope(ctx, r, scope, false); err != nil {
+			if err := s.deps.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 				return err
 			}
 			project, err := r.Project(ctx, scope.Project)
@@ -866,7 +887,7 @@ func (s *Service) readQueueWorkItems(ctx context.Context, scope hubscope.NativeS
 			last.Stage, last.Number = 1, 0
 		}
 		page.Partial = page.Partial || budgetExhausted && !lookahead || byteClipped
-		if s.config.SecretKeys == nil {
+		if s.deps.SecretKeys == nil {
 			page.Partial = true
 			page.ContinuationUnavailable = true
 			return page, nil
@@ -875,7 +896,7 @@ func (s *Service) readQueueWorkItems(ctx context.Context, scope hubscope.NativeS
 		if err != nil {
 			return page, err
 		}
-		envelope, err := s.config.SecretKeys.Seal(raw, []byte(cursor.Scope))
+		envelope, err := s.deps.SecretKeys.Seal(raw, []byte(cursor.Scope))
 		clear(raw)
 		if err != nil {
 			return page, err
@@ -885,7 +906,7 @@ func (s *Service) readQueueWorkItems(ctx context.Context, scope hubscope.NativeS
 			return page, err
 		}
 		cursor.After = string(encoded)
-		page.NextCursor, err = encodeNativeCursor(cursor, key)
+		page.NextCursor, err = workpage.Encode(cursor, key)
 		if err != nil {
 			return page, err
 		}

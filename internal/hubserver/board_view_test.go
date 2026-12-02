@@ -76,11 +76,11 @@ func TestBoardViewCardsMatchLaneCards(t *testing.T) {
 				}
 				card.Issue.Revision = tracker.Revision(item.Revision)
 				card.StatusLine = nativeBoardStatusLine(card)
-				snapshot := boardProjectionSnapshot{organizationSlug: strings.ReplaceAll(string(org), "_", "-"), project: record, item: item}
+				var lease *leasestore.ObservedLease
 				if card.Execution != nil {
-					snapshot.lease = &leasestore.ObservedLease{Lease: leasestore.Lease{LeaseID: card.Execution.ID, FencingToken: 1, ExpiresAt: card.Execution.ExpiresAt}}
+					lease = &leasestore.ObservedLease{Lease: leasestore.Lease{LeaseID: card.Execution.ID, FencingToken: 1, ExpiresAt: card.Execution.ExpiresAt}}
 				}
-				row := boardProjectionRecord(snapshot, card)
+				row := testBoardProjectionRecord(item, record, lease, card)
 				row.ProjectedAt = now
 				issue := card.Issue
 				issue.WebURL = hubrecords.IssueBrowserPath(strings.ReplaceAll(string(org), "_", "-"), record.Core.Slug, number)
@@ -119,7 +119,7 @@ func TestBoardViewCardsMatchLaneCards(t *testing.T) {
 					}
 					scope := role.scope
 					scope.Project = ""
-					view, err := service.readWorkBoard(t.Context(), scope, request)
+					view, err := readWorkBoardScope(t.Context(), service, scope, request)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -136,7 +136,7 @@ func TestBoardViewCardsMatchLaneCards(t *testing.T) {
 				if got, want := len(open.Cards), len(role.want)-1; got != want {
 					t.Errorf("default board cards=%d want %d open cards", got, want)
 				}
-				compact := read(map[string]string{"lanes": "all", "format": "compact"}).compact
+				compact := read(map[string]string{"lanes": "all", "format": "compact"}).Compact
 				if compact == nil || len(compact.Cards) != len(role.want) {
 					t.Fatalf("compact board=%+v", compact)
 				}
@@ -197,7 +197,7 @@ func TestBoardViewCardsMatchLaneCards(t *testing.T) {
 				}
 				scope := role.scope
 				scope.Project = ""
-				delta, err := service.readWorkBoard(t.Context(), scope, request)
+				delta, err := readWorkBoardScope(t.Context(), service, scope, request)
 				if err != nil {
 					t.Fatal(err)
 				}

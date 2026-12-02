@@ -1,4 +1,4 @@
-package hubserver
+package boardops
 
 import (
 	"context"
@@ -15,7 +15,7 @@ import (
 func (s *Service) backfillBoardPolicyFacts(ctx context.Context, organization tracker.OrganizationID, candidate viewstore.BoardCandidate) error {
 	var policyRow *policystore.Revision
 	var reviewRow *eventstore.ReviewPolicy
-	err := s.config.TenantRepository.ReadTenant(ctx, organization, corestore.Background, func(r tenantstore.Reader) error {
+	err := s.deps.TenantRepository.ReadTenant(ctx, organization, corestore.Background, func(r tenantstore.Reader) error {
 		card, err := r.BoardItem(ctx, candidate.ProjectID, candidate.WorkItemID)
 		if errors.Is(err, corestore.ErrNotFound) {
 			return nil
@@ -79,7 +79,7 @@ func (s *Service) backfillBoardPolicyFacts(ctx context.Context, organization tra
 	if err != nil {
 		return err
 	}
-	content := eventstore.NewContent(s.runDetailStore())
+	content := eventstore.NewContent(s.deps.RunDetailStore())
 	if policyRow != nil {
 		descriptor, err := content.ProjectPolicy(ctx, *policyRow)
 		if err != nil {
@@ -87,7 +87,7 @@ func (s *Service) backfillBoardPolicyFacts(ctx context.Context, organization tra
 		}
 		row := *policyRow
 		row.Compatibility = policystore.CompatibilityOf(descriptor)
-		return s.config.TenantRepository.WriteTenant(ctx, organization, corestore.Background, func(w tenantstore.Writer) error {
+		return s.deps.TenantRepository.WriteTenant(ctx, organization, corestore.Background, func(w tenantstore.Writer) error {
 			return w.BackfillPolicyCompatibility(ctx, row)
 		})
 	}
@@ -102,7 +102,7 @@ func (s *Service) backfillBoardPolicyFacts(ctx context.Context, organization tra
 	if row.Compatibility = eventstore.ReviewCompatibilityOf(rules); row.Compatibility == nil {
 		return nil
 	}
-	return s.config.TenantRepository.WriteTenant(ctx, organization, corestore.Background, func(w tenantstore.Writer) error {
+	return s.deps.TenantRepository.WriteTenant(ctx, organization, corestore.Background, func(w tenantstore.Writer) error {
 		return w.BackfillReviewCompatibility(ctx, row)
 	})
 }

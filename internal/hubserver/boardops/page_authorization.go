@@ -1,4 +1,4 @@
-package hubserver
+package boardops
 
 import (
 	"context"
@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/boardview"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
@@ -21,7 +22,7 @@ func (s *Service) authorizeBoardModel(ctx context.Context, reader tenantstore.Re
 	changes := []string{}
 	for _, records := range [][]viewstore.BoardRecord{snapshot.Records, snapshot.WorkRecords} {
 		for _, row := range records {
-			card, err := boardModelCard(scope, row)
+			card, err := boardview.ModelCard(scope, row)
 			if err != nil {
 				return err
 			}
@@ -59,7 +60,7 @@ func (s *Service) authorizeBoardModel(ctx context.Context, reader tenantstore.Re
 	if scope.Credential.HostedRole == "reporter" {
 		reporter = scope.Actor().PrincipalID
 	}
-	allowed, err := model.BoardAuthorizedItems(ctx, s.accessAuthority(scope, false), ids, changes, reporter)
+	allowed, err := model.BoardAuthorizedItems(ctx, s.deps.AccessAuthority(scope, false), ids, changes, reporter)
 	if err != nil {
 		return err
 	}
@@ -89,7 +90,7 @@ func (s *Service) authorizeBoardModel(ctx context.Context, reader tenantstore.Re
 			if allowed.Items[row.WorkItemID] != scope.Project {
 				return accessstore.ErrDenied
 			}
-			card, err := boardModelCard(scope, *row)
+			card, err := boardview.ModelCard(scope, *row)
 			if err != nil {
 				return err
 			}

@@ -1,4 +1,4 @@
-package hubserver
+package boardops
 
 import (
 	"context"
@@ -7,37 +7,35 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/hubmaintenance"
 	"github.com/digitaldrywood/detent/internal/hubserver/boardview"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/detailbatch"
+	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubcontent"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
-
-	"github.com/digitaldrywood/detent/internal/hubmaintenance"
-	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
-	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/viewstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/workitemchange"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-const BoardMaintenanceBytes = hubmaintenance.ByteLimit
-
 const boardMaintenanceBatch = 32
 
-type boardRefreshError struct {
-	item  tracker.NativeWorkItemID
-	step  string
-	cause error
+type RefreshError struct {
+	Item  tracker.NativeWorkItemID
+	Step  string
+	Cause error
 }
 
-func (e *boardRefreshError) Error() string { return e.cause.Error() }
-func (e *boardRefreshError) Unwrap() error { return e.cause }
+func (e *RefreshError) Error() string { return e.Cause.Error() }
+func (e *RefreshError) Unwrap() error { return e.Cause }
 
 type boardProjectionSnapshot struct {
 	projectionVersion  viewstore.BoardProjectionVersion
@@ -61,16 +59,15 @@ type boardProjectionSnapshot struct {
 	pullRequestVersion *eventstore.PullRequestVersion
 }
 
-func (s *Service) maintainBoardRecords(ctx context.Context) error {
-	organization := tracker.OrganizationID(s.appOrganizationID())
+func (s *Service) MaintainBoardRecords(ctx context.Context, organization tracker.OrganizationID, cursor *string) error {
 	if organization == "" {
 		return corestore.ErrTenantMismatch
 	}
 	var failures []error
 	attempted := make([]tracker.NativeWorkItemID, 0, 32)
 	for range 32 {
-		next, processed, err := s.maintainBoardRecord(ctx, organization, tracker.NativeWorkItemID(s.boardRefreshCursor), attempted...)
-		s.boardRefreshCursor = string(next)
+		next, processed, _, err := s.refreshNextBoardRecord(ctx, organization, false, tracker.NativeWorkItemID(*cursor), attempted...)
+		*cursor = string(next)
 		if err != nil {
 			failures = append(failures, err)
 		}
@@ -85,7 +82,7 @@ func (s *Service) maintainBoardRecords(ctx context.Context) error {
 	return errors.Join(failures...)
 }
 
-func (s *Service) boardFeature(name string, bytes int64, dirtyOnly bool) hubmaintenance.Feature {
+func (s *Service) BoardFeature(name string, bytes int64, dirtyOnly bool) hubmaintenance.Feature {
 	var sweep tracker.NativeWorkItemID
 	return hubmaintenance.Feature{Name: name, Bytes: bytes, Lead: dirtyOnly, Step: func(ctx context.Context, selected hubmaintenance.Tenant, budget hubmaintenance.Budget) (hubmaintenance.Outcome, error) {
 		if err := hubmaintenance.RequireTenant(ctx, selected); err != nil {
@@ -102,8 +99,8 @@ func (s *Service) boardFeature(name string, bytes int64, dirtyOnly bool) hubmain
 	}}
 }
 
-func (s *Service) MaintainBoardRecord(ctx context.Context, organization tracker.OrganizationID, after tracker.NativeWorkItemID, attempted ...tracker.NativeWorkItemID) (tracker.NativeWorkItemID, bool, error) {
-	next, processed, _, err := s.maintainBudgetedBoardRecord(ctx, organization, BoardMaintenanceBytes, false, after, attempted...)
+func (s *Service) MaintainBoardRecord(ctx context.Context, organization tracker.OrganizationID, bytes int64, after tracker.NativeWorkItemID, attempted ...tracker.NativeWorkItemID) (tracker.NativeWorkItemID, bool, error) {
+	next, processed, _, err := s.maintainBudgetedBoardRecord(ctx, organization, bytes, false, after, attempted...)
 	return next, processed, err
 }
 
@@ -111,7 +108,7 @@ func (s *Service) maintainBudgetedBoardRecord(ctx context.Context, organization 
 	if err := hubmaintenance.RequireAllowance(ctx, string(organization), bytes); err != nil {
 		return after, false, false, err
 	}
-	if _, ok := s.runDetailStore().(*hubmaintenance.Details); !ok {
+	if _, ok := s.deps.RunDetailStore().(*hubmaintenance.Details); !ok {
 		return after, false, false, errors.New("maintenance requires byte-limited payload storage")
 	}
 	ctx = detailbatch.Clear(ctx)
@@ -120,18 +117,13 @@ func (s *Service) maintainBudgetedBoardRecord(ctx context.Context, organization 
 	return s.refreshNextBoardRecord(ctx, organization, dirtyOnly, after, attempted...)
 }
 
-func (s *Service) maintainBoardRecord(ctx context.Context, organization tracker.OrganizationID, after tracker.NativeWorkItemID, attempted ...tracker.NativeWorkItemID) (tracker.NativeWorkItemID, bool, error) {
-	next, processed, _, err := s.refreshNextBoardRecord(ctx, organization, false, after, attempted...)
-	return next, processed, err
-}
-
 func (s *Service) refreshNextBoardRecord(ctx context.Context, organization tracker.OrganizationID, dirtyOnly bool, after tracker.NativeWorkItemID, attempted ...tracker.NativeWorkItemID) (tracker.NativeWorkItemID, bool, bool, error) {
-	if organization == "" || s.config.TenantRepository == nil {
+	if organization == "" || s.deps.TenantRepository == nil {
 		return after, false, false, corestore.ErrTenantMismatch
 	}
 	var candidate viewstore.BoardCandidate
 	var settled bool
-	err := s.config.TenantRepository.ReadTenant(ctx, organization, corestore.Background, func(r tenantstore.Reader) error {
+	err := s.deps.TenantRepository.ReadTenant(ctx, organization, corestore.Background, func(r tenantstore.Reader) error {
 		var err error
 		candidate, err = r.NextBoardCandidate(ctx, after, attempted...)
 		if err == nil && !candidate.Required && dirtyOnly {
@@ -140,7 +132,7 @@ func (s *Service) refreshNextBoardRecord(ctx context.Context, organization track
 		if err == nil && !candidate.Required {
 			settled, err = boardRecordSettled(ctx, r, candidate)
 			if err != nil {
-				return &boardRefreshError{item: candidate.WorkItemID, step: "candidate_state", cause: err}
+				return &RefreshError{Item: candidate.WorkItemID, Step: "candidate_state", Cause: err}
 			}
 		}
 		return err
@@ -154,7 +146,7 @@ func (s *Service) refreshNextBoardRecord(ctx context.Context, organization track
 	if settled {
 		return candidate.WorkItemID, true, false, nil
 	}
-	err = s.refreshBoardRecord(ctx, organization, candidate, s.config.Clock())
+	err = s.refreshBoardRecord(ctx, organization, candidate, s.deps.Clock())
 	if errors.Is(err, corestore.ErrRevisionConflict) {
 		err = nil
 	}
@@ -209,10 +201,10 @@ func (s *Service) boardProjectionSnapshot(ctx context.Context, organization trac
 	step := "project"
 	defer func() {
 		if err != nil {
-			err = &boardRefreshError{item: candidate.WorkItemID, step: step, cause: err}
+			err = &RefreshError{Item: candidate.WorkItemID, Step: step, Cause: err}
 		}
 	}()
-	owner, ok := s.config.TenantRepository.(tenantstore.SnapshotRepository)
+	owner, ok := s.deps.TenantRepository.(tenantstore.SnapshotRepository)
 	if !ok {
 		return snapshot, hubapi.NativeRunEventStorageUnavailable()
 	}
@@ -376,7 +368,6 @@ func (s *Service) boardProjectionSnapshot(ctx context.Context, organization trac
 			if primary.ActorPrincipalID != nil {
 				snapshot.changePrincipalID = *primary.ActorPrincipalID
 			}
-
 			if change.CurrentVersionID != nil {
 				step = "change_version"
 				version, err := r.Version(ctx, change.ID, *change.CurrentVersionID)
@@ -404,9 +395,9 @@ func (s *Service) boardProjectionSnapshot(ctx context.Context, organization trac
 func (s *Service) refreshBoardRecord(ctx context.Context, organization tracker.OrganizationID, candidate viewstore.BoardCandidate, now time.Time) (err error) {
 	step := "snapshot"
 	defer func() {
-		var failure *boardRefreshError
+		var failure *RefreshError
 		if err != nil && !errors.As(err, &failure) {
-			err = &boardRefreshError{item: candidate.WorkItemID, step: step, cause: err}
+			err = &RefreshError{Item: candidate.WorkItemID, Step: step, Cause: err}
 		}
 	}()
 	snapshot, err := s.boardProjectionSnapshot(ctx, organization, candidate)
@@ -418,7 +409,7 @@ func (s *Service) refreshBoardRecord(ctx context.Context, organization tracker.O
 	update := viewstore.BoardUpdate{ProjectID: candidate.ProjectID, WorkItemID: candidate.WorkItemID, ExpectedProjection: &snapshot.projectionVersion, ExpectedRevision: snapshot.item.Revision, ExpectedEventSequence: snapshot.item.EventSequence, ExpectedProjectRevision: snapshot.project.Core.ContentSettingsRevision}
 	if snapshot.item.ID != 0 && snapshot.project.Core.DeletedAt == nil && snapshot.project.Core.Profile == "native" {
 		step = "issue_payload"
-		issue, err := s.hydrateWorkItemRecord(ctx, snapshot.item, snapshot.version)
+		issue, err := s.deps.HydrateWorkItemRecord(ctx, snapshot.item, snapshot.version)
 		if err != nil {
 			return err
 		}
@@ -427,7 +418,7 @@ func (s *Service) refreshBoardRecord(ctx context.Context, organization tracker.O
 		}
 		if snapshot.transition != nil {
 			step = "transition_payload"
-			transition, err := eventstore.NewContent(s.runDetailStore()).Event(ctx, *snapshot.transition)
+			transition, err := eventstore.NewContent(s.deps.RunDetailStore()).Event(ctx, *snapshot.transition)
 			if err != nil {
 				return err
 			}
@@ -440,11 +431,11 @@ func (s *Service) refreshBoardRecord(ctx context.Context, organization tracker.O
 		var latest *tracker.NativeAttempt
 		if historical := snapshot.attempt; historical != nil {
 			if historical.Attempt.Status == "succeeded" && historical.Attempt.ClaimDisposition == nil && historical.Event.ID != "" {
-				facts, recoverErr := s.prepareAttemptClaimFacts(ctx, *historical)
+				facts, recoverErr := s.deps.PrepareAttemptClaimFacts(ctx, *historical)
 				if recoverErr == nil {
 					recoveredClaimFacts = &facts
-				} else if s.config.Logger != nil {
-					s.config.Logger.Warn("attempt claim facts remain unavailable", "organization_id", organization, "project_id", candidate.ProjectID, "work_item_id", candidate.WorkItemID, "attempt_id", historical.Attempt.ID, "error", recoverErr)
+				} else if s.deps.Logger != nil {
+					s.deps.Logger.Warn("attempt claim facts remain unavailable", "organization_id", organization, "project_id", candidate.ProjectID, "work_item_id", candidate.WorkItemID, "attempt_id", historical.Attempt.ID, "error", recoverErr)
 				}
 			}
 			step = "attempt_payload"
@@ -461,9 +452,9 @@ func (s *Service) refreshBoardRecord(ctx context.Context, organization tracker.O
 					}
 				}
 				latest = attempt
-				identity, recorded := nativeRecordedAttemptIdentity(historical.Attempt, true)
+				identity, recorded := s.deps.RecordedAttemptIdentity(historical.Attempt, true)
 				if !recorded {
-					identity = nativeAttemptDisplayIdentity(*attempt)
+					identity = s.deps.AttemptDisplayIdentity(*attempt)
 				}
 				card.Attempt = &tracker.NativeBoardAttempt{Count: int(snapshot.attemptCount), ID: attempt.AttemptID, Status: attempt.Status, RunnerID: attempt.RunnerID, MachineID: string(attempt.MachineID), Identity: identity, StartedAt: attempt.StartedAt, ExpiresAt: attempt.LeaseExpiresAt}
 			} else {
@@ -471,7 +462,7 @@ func (s *Service) refreshBoardRecord(ctx context.Context, organization tracker.O
 				if status == "running" {
 					status = "interrupted"
 				}
-				identity, _ := nativeRecordedAttemptIdentity(historical.Attempt, true)
+				identity, _ := s.deps.RecordedAttemptIdentity(historical.Attempt, true)
 				card.Attempt = &tracker.NativeBoardAttempt{Count: int(snapshot.attemptCount), ID: historical.Attempt.ID, Status: status, MachineID: historical.Lease.MachineID, Identity: identity, StartedAt: historical.Attempt.StartedAt, ExpiresAt: historical.Lease.ExpiresAt}
 			}
 		}
@@ -521,25 +512,32 @@ func (s *Service) refreshBoardRecord(ctx context.Context, organization tracker.O
 				changeProvenance = provenance
 			}
 		}
-		card.StatusLine = nativeBoardStatusLine(card)
+		card.StatusLine = viewstore.StatusLine(card)
 		record := boardProjectionRecord(snapshot, card)
 		if card.Change != nil {
 			record.Display.ChangeProvenance = changeProvenance
 		}
 		record.ProjectedAt = now
 		issue.WebURL = hubrecords.IssueBrowserPath(snapshot.organizationSlug, snapshot.project.Core.Slug, issue.Number)
-		s.prepareNativeIssueChangeRecord(snapshot, &issue)
+		var attempt *leasestore.Attempt
+		if snapshot.attempt != nil {
+			attempt = &snapshot.attempt.Attempt
+		}
+		s.deps.PrepareNativeIssueChange(workitemchange.Snapshot{
+			Project: snapshot.project, Change: snapshot.change, ChangeVersion: snapshot.changeVersion,
+			PullRequestVersion: snapshot.pullRequestVersion, Publication: snapshot.publication, Attempt: attempt, Diff: snapshot.diff,
+		}, &issue)
 		projected, reporter := s.boardProjectedRelationshipIssues(organization, candidate.ProjectID, issue, snapshot)
 		record.RefreshAfter = record.ExpiresAt
-		projected = s.nativeIssueResponse(projected)
-		board, list, boundedReporter, listBytes, err := boundBoardProjection(projected, reporter)
+		projected = s.deps.NativeIssueResponse(projected)
+		board, list, boundedReporter, listBytes, err := boardview.BoundProjection(projected, reporter)
 		if err != nil {
 			return err
 		}
 		step = "board_payload"
 		stored := card
 		stored.Issue.Blockers, stored.Issue.Dependents, stored.Issue.Related = board.Blockers, board.Dependents, board.Related
-		payload, err := viewstore.NewContent(s.runDetailStore()).PrepareBoard(ctx, stored)
+		payload, err := viewstore.NewContent(s.deps.RunDetailStore()).PrepareBoard(ctx, stored)
 		if err != nil {
 			return err
 		}
@@ -551,7 +549,7 @@ func (s *Service) refreshBoardRecord(ctx context.Context, organization tracker.O
 		update.Current = &record
 	}
 	step = "replace_board_item"
-	err = s.config.TenantRepository.WriteTenant(ctx, organization, corestore.Background, func(w tenantstore.Writer) error {
+	err = s.deps.TenantRepository.WriteTenant(ctx, organization, corestore.Background, func(w tenantstore.Writer) error {
 		if err := w.ReplaceBoardItem(ctx, update); err != nil {
 			return err
 		}
@@ -567,8 +565,8 @@ func (s *Service) refreshBoardRecord(ctx context.Context, organization tracker.O
 		}
 		return nil
 	})
-	if err == nil && update.Current != nil && candidate.QueuedAt != nil && s.config.Logger != nil {
-		s.config.Logger.Info("board projection checkpoint", "organization_id", organization, "project_id", candidate.ProjectID, "work_item_id", candidate.WorkItemID, "source_revision", snapshot.item.Revision, "source_event_sequence", snapshot.item.EventSequence, "projected_at", now, "projection_lag", max(time.Duration(0), now.Sub(*candidate.QueuedAt)))
+	if err == nil && update.Current != nil && candidate.QueuedAt != nil && s.deps.Logger != nil {
+		s.deps.Logger.Info("board projection checkpoint", "organization_id", organization, "project_id", candidate.ProjectID, "work_item_id", candidate.WorkItemID, "source_revision", snapshot.item.Revision, "source_event_sequence", snapshot.item.EventSequence, "projected_at", now, "projection_lag", max(time.Duration(0), now.Sub(*candidate.QueuedAt)))
 	}
 	return err
 }
@@ -588,7 +586,7 @@ func (s *Service) boardAttemptDetails(ctx context.Context, snapshot hubrecords.T
 	if snapshot.Event.ID == "" {
 		return nil, false, corestore.ErrNotFound
 	}
-	attempt, err := s.hydrateNativeAttemptTenant(ctx, snapshot, snapshot.LeaseObservation.At)
+	attempt, err := s.deps.HydrateNativeAttemptTenant(ctx, snapshot, snapshot.LeaseObservation.At)
 	if err != nil {
 		return nil, false, err
 	}

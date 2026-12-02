@@ -4,8 +4,6 @@ import (
 	"context"
 	"net/http"
 	"net/url"
-	"slices"
-	"strings"
 
 	"github.com/labstack/echo/v4"
 
@@ -47,36 +45,6 @@ func nativePageOrder(params url.Values, column, after string) (string, string, e
 	default:
 		return "", "", hubapi.NativePublicInvalid("direction supports oldest or newest")
 	}
-}
-
-func nativeCreatedBy(scope hubscope.NativeScope, params url.Values) (string, error) {
-	value := strings.TrimSpace(params.Get("created_by"))
-	if len(value) > 256 {
-		return "", hubapi.NativePublicInvalid("created_by is invalid")
-	}
-	if value != "me" {
-		return value, nil
-	}
-	actor := scope.Actor()
-	if actor.Kind != "human" || actor.PrincipalID == "" {
-		return "", hubapi.NativePublicInvalid("created_by=me requires a human identity")
-	}
-	return actor.PrincipalID, nil
-}
-
-// parseNativeIssueIncludes reads the include query and reports whether it asks
-// for workspace items. Unknown members are refused rather than ignored so a
-// client typo is visible.
-func parseNativeIssueIncludes(value string) (bool, error) {
-	if value == "" {
-		return false, nil
-	}
-	for name := range strings.SplitSeq(value, ",") {
-		if name = strings.TrimSpace(name); name != "workspace" && name != "work" && name != "summary" && name != "board" {
-			return false, hubapi.NativePublicInvalid("include supports workspace,work,summary,board")
-		}
-	}
-	return slices.ContainsFunc(strings.Split(value, ","), func(name string) bool { return strings.TrimSpace(name) == "workspace" }), nil
 }
 
 func (s *Service) listNativeIssues(c echo.Context) error {

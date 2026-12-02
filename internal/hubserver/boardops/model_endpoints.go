@@ -1,4 +1,4 @@
-package hubserver
+package boardops
 
 import (
 	"context"
@@ -17,24 +17,24 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-func (s *Service) boardModelEndpoint(c echo.Context, status bool) error {
+func (s *Service) BoardModelEndpoint(c echo.Context, status bool) error {
 	scope := hubscope.NativeRequestScope(c)
-	params, err := nativeReadQuery(c)
+	params, err := s.deps.NativeReadQuery(c)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.deps.NativeAPIError(c, err)
 	}
-	selection, err := boardRecordSelection(scope, params)
+	selection, err := RecordSelection(scope, params)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.deps.NativeAPIError(c, err)
 	}
-	selection.WindowAsOf = new(s.config.Clock())
+	selection.WindowAsOf = new(s.deps.Clock())
 	selection.SearchText = params.Get("q")
 	selection.WorkItemIDs = nil
 	ctx := c.Request().Context()
 	var response any
 	read := func(ctx context.Context) error {
-		return s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(reader tenantstore.Reader) error {
-			if err := s.authorizeAccessScope(ctx, reader, scope, false); err != nil {
+		return s.deps.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(reader tenantstore.Reader) error {
+			if err := s.deps.AuthorizeAccessScope(ctx, reader, scope, false); err != nil {
 				return err
 			}
 			project, err := reader.Project(ctx, scope.Project)
@@ -76,7 +76,7 @@ func (s *Service) boardModelEndpoint(c echo.Context, status bool) error {
 				if selection.Reporter {
 					reporter = selection.ReporterPrincipalID
 				}
-				allowed, err := authorizer.BoardAuthorizedItems(ctx, s.accessAuthority(scope, false), ids, changes, reporter)
+				allowed, err := authorizer.BoardAuthorizedItems(ctx, s.deps.AccessAuthority(scope, false), ids, changes, reporter)
 				if err != nil {
 					return err
 				}
@@ -105,7 +105,7 @@ func (s *Service) boardModelEndpoint(c echo.Context, status bool) error {
 			return err
 		})
 	}
-	if repository, ok := s.config.TenantRepository.(interface {
+	if repository, ok := s.deps.TenantRepository.(interface {
 		ReadBoardRequest(context.Context, tracker.OrganizationID, string, func(context.Context) error) error
 	}); ok {
 		err = repository.ReadBoardRequest(ctx, scope.Organization, scope.Credential.ID, read)
@@ -116,10 +116,7 @@ func (s *Service) boardModelEndpoint(c echo.Context, status bool) error {
 		return c.JSON(http.StatusOK, viewstore.BoardSummaryPage{ProjectionPending: true, Rows: []viewstore.BoardSummaryRecord{}})
 	}
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.deps.NativeAPIError(c, err)
 	}
 	return c.JSON(http.StatusOK, response)
 }
-
-func (s *Service) boardModelCounts(c echo.Context) error { return s.boardModelEndpoint(c, false) }
-func (s *Service) boardModelStatus(c echo.Context) error { return s.boardModelEndpoint(c, true) }

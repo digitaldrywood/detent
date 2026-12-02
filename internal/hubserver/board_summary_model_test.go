@@ -236,7 +236,7 @@ func TestBoardSummaryProjectionReplaysAndExpiresWindowsPerTenant(t *testing.T) {
 					t.Fatal(err)
 				}
 				scope.Project = ""
-				view, err := service.readWorkBoard(t.Context(), scope, request)
+				view, err := readWorkBoardScope(t.Context(), service, scope, request)
 				if err != nil {
 					t.Fatal(err)
 				}

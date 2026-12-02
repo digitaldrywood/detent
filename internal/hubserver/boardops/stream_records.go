@@ -1,4 +1,4 @@
-package hubserver
+package boardops
 
 import (
 	"bytes"
@@ -18,9 +18,9 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-func (s *Service) requireBoardRecordProject(ctx context.Context, scope hubscope.NativeScope) error {
-	return s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		if err := s.authorizeAccessScope(ctx, r, scope, false); err != nil {
+func (s *Service) RequireBoardRecordProject(ctx context.Context, scope hubscope.NativeScope) error {
+	return s.deps.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+		if err := s.deps.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 			return err
 		}
 		project, err := r.Project(ctx, scope.Project)
@@ -34,18 +34,18 @@ func (s *Service) requireBoardRecordProject(ctx context.Context, scope hubscope.
 	})
 }
 
-func (s *Service) dashboardBoardRecordPage(ctx context.Context, d *dashboardDelivery, sub *dashboardSubscription, scope hubscope.NativeScope) (bool, error) {
+func (s *Service) DashboardBoardRecordPage(ctx context.Context, sub *StreamSubscription, scope hubscope.NativeScope) (bool, error) {
 	frame := tracker.NativeBoardFrame{Deltas: []tracker.NativeBoardDelta{}}
 	var rows []viewstore.BoardDelta
 	status := map[tracker.NativeWorkItemID]viewstore.BoardStatusRecord{}
 	var head int64
 	var projectSlug string
-	repository, ok := s.config.TenantRepository.(tenantstore.SnapshotRepository)
+	repository, ok := s.deps.TenantRepository.(tenantstore.SnapshotRepository)
 	if !ok {
 		return false, hubapi.NativeWorkItemStorageUnavailable()
 	}
 	err := repository.ReadTenantSnapshot(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		if err := s.authorizeAccessScope(ctx, r, scope, false); err != nil {
+		if err := s.deps.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 			return err
 		}
 		project, err := r.Project(ctx, scope.Project)
@@ -56,7 +56,7 @@ func (s *Service) dashboardBoardRecordPage(ctx context.Context, d *dashboardDeli
 			return corestore.ErrNotFound
 		}
 		projectSlug = project.Slug
-		frame.GrantVersion, err = s.boardAccessVersion(ctx, r, scope)
+		frame.GrantVersion, err = s.BoardAccessVersion(ctx, r, scope)
 		if err != nil {
 			return err
 		}
@@ -65,11 +65,11 @@ func (s *Service) dashboardBoardRecordPage(ctx context.Context, d *dashboardDeli
 			return err
 		}
 		head, frame.Sequence = sequence.Sequence, sequence.Sequence
-		frame.Gap = sub.sequence < sequence.ReplayFloor || sub.sequence > head || sub.grantVersion != "" && sub.grantVersion != frame.GrantVersion
+		frame.Gap = sub.Sequence < sequence.ReplayFloor || sub.Sequence > head || sub.GrantVersion != "" && sub.GrantVersion != frame.GrantVersion
 		if frame.Gap {
 			return nil
 		}
-		rows, err = r.BoardDeltas(ctx, scope.Project, sub.sequence, min(d.config.PageSize, corestore.MaxPageSize))
+		rows, err = r.BoardDeltas(ctx, scope.Project, sub.Sequence, min(sub.PageSize, corestore.MaxPageSize))
 		if err != nil {
 			return err
 		}
@@ -97,15 +97,15 @@ func (s *Service) dashboardBoardRecordPage(ctx context.Context, d *dashboardDeli
 	if err != nil {
 		return false, err
 	}
-	if !sub.initial && sub.sequence == head && sub.grantVersion == frame.GrantVersion {
+	if !sub.Initial && sub.Sequence == head && sub.GrantVersion == frame.GrantVersion {
 		return false, nil
 	}
-	organizationSlug, err := s.readableOrganizationSlug(ctx)
+	organizationSlug, err := s.deps.ReadableOrganizationSlug(ctx)
 	if err != nil {
 		return false, err
 	}
 	if !frame.Gap {
-		frame.Sequence = sub.sequence
+		frame.Sequence = sub.Sequence
 		for _, row := range rows {
 			if row.Sequence > head {
 				break
@@ -127,7 +127,7 @@ func (s *Service) dashboardBoardRecordPage(ctx context.Context, d *dashboardDeli
 				if item.ref == nil {
 					continue
 				}
-				card, err := viewstore.NewContent(s.runDetailStore()).Board(ctx, scope.Organization, *item.ref)
+				card, err := viewstore.NewContent(s.deps.RunDetailStore()).Board(ctx, scope.Organization, *item.ref)
 				if err != nil {
 					return false, err
 				}
@@ -135,7 +135,7 @@ func (s *Service) dashboardBoardRecordPage(ctx context.Context, d *dashboardDeli
 					return false, viewstore.ErrInvalidView
 				}
 				if scope.Credential.HostedRole == "reporter" {
-					err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+					err := s.deps.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 						current, err := r.WorkItem(ctx, scope.Project, row.WorkItemID)
 						if err != nil {
 							return err
@@ -153,11 +153,11 @@ func (s *Service) dashboardBoardRecordPage(ctx context.Context, d *dashboardDeli
 					}
 				}
 				stored[position] = card.Issue
-				if err := s.hydrateWorkItemRelationshipFacts(ctx, scope, &card.Issue); err != nil {
+				if err := s.deps.HydrateWorkItemRelationshipFacts(ctx, scope, &card.Issue); err != nil {
 					return false, err
 				}
 				if card.Change != nil {
-					detail, err := s.selectedChangeDetail(ctx, scope, string(row.WorkItemID), card.Change.ID, s.config.Clock())
+					detail, err := s.deps.SelectedChangeDetail(ctx, scope, string(row.WorkItemID), card.Change.ID, s.deps.Clock())
 					if errors.Is(err, corestore.ErrNotFound) || hubapi.IsNativeNotFound(err) {
 						card.Change = nil
 					} else if err != nil {
@@ -167,7 +167,7 @@ func (s *Service) dashboardBoardRecordPage(ctx context.Context, d *dashboardDeli
 					}
 				}
 				card.Issue.WebURL = hubrecords.IssueBrowserPath(organizationSlug, projectSlug, card.Issue.Number)
-				card.Issue = s.nativeIssueResponse(scope.ReporterIssue(card.Issue))
+				card.Issue = s.deps.NativeIssueResponse(scope.ReporterIssue(card.Issue))
 				current := status[row.WorkItemID]
 				attempt, execution := card.Attempt, card.Execution
 				if attempt != nil && current.Attempt != nil && attempt.ID == current.Attempt.ID && current.Attempt.Status == "running" {
@@ -177,7 +177,7 @@ func (s *Service) dashboardBoardRecordPage(ctx context.Context, d *dashboardDeli
 					execution = nil
 				}
 				viewstore.ExpireLease(attempt, execution, "")
-				card.StatusLine = nativeBoardStatusLine(card)
+				card.StatusLine = viewstore.StatusLine(card)
 				*item.card = &card
 			}
 			if delta.Previous != nil && delta.Current != nil {
@@ -194,18 +194,18 @@ func (s *Service) dashboardBoardRecordPage(ctx context.Context, d *dashboardDeli
 			}
 			frame.Sequence = row.Sequence
 		}
-		if len(rows) == 0 && sub.sequence < head {
+		if len(rows) == 0 && sub.Sequence < head {
 			frame.Gap, frame.Sequence = true, head
 		}
 	}
-	params := make(url.Values, len(sub.params)+2)
-	for key, values := range sub.params {
+	params := make(url.Values, len(sub.Params)+2)
+	for key, values := range sub.Params {
 		params[key] = append([]string{}, values...)
 	}
 	params.Set("include", "board")
 	params.Set("limit", "1")
 	params.Del("cursor")
-	summary, err := s.readBoardRecords(ctx, scope, params)
+	summary, err := s.ReadBoardProjection(ctx, scope, params, false, false, false)
 	if err != nil {
 		return false, err
 	}
@@ -217,10 +217,10 @@ func (s *Service) dashboardBoardRecordPage(ctx context.Context, d *dashboardDeli
 	if err != nil {
 		return false, err
 	}
-	if !sub.enqueue(dashboardFrame{sequence: frame.Sequence, event: "activity", data: string(raw)}) {
+	if !sub.Enqueue(frame.Sequence, "activity", string(raw)) {
 		return false, nil
 	}
-	sub.sequence, sub.initial, sub.grantVersion = frame.Sequence, false, frame.GrantVersion
+	sub.Sequence, sub.Initial, sub.GrantVersion = frame.Sequence, false, frame.GrantVersion
 	return !frame.Gap && frame.Sequence < max(head, summary.ChangeSequence), nil
 }
 
@@ -252,7 +252,7 @@ func (s *Service) boardDeltaUnchangedForViewer(ctx context.Context, scope hubsco
 			}
 		}
 	}
-	visible, err := s.relationshipProjectAccess(ctx, scope, projects)
+	visible, err := s.deps.RelationshipProjectAccess(ctx, scope, projects)
 	if err != nil {
 		return false, err
 	}

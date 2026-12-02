@@ -1,4 +1,4 @@
-package hubserver
+package boardops
 
 import (
 	"context"
@@ -22,7 +22,7 @@ type boardAccessEntry struct {
 	revisions [4]int64
 }
 
-type boardAccessCache struct {
+type AccessCache struct {
 	mu      sync.Mutex
 	entries map[string]boardAccessEntry
 	order   []string
@@ -42,14 +42,14 @@ func boardAccessKey(scope hubscope.NativeScope) string {
 	return string(raw)
 }
 
-func (c *boardAccessCache) get(key string) (boardAccessEntry, bool) {
+func (c *AccessCache) get(key string) (boardAccessEntry, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	entry, found := c.entries[key]
 	return entry, found
 }
 
-func (c *boardAccessCache) put(key string, entry boardAccessEntry) {
+func (c *AccessCache) put(key string, entry boardAccessEntry) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.entries == nil {
@@ -65,7 +65,7 @@ func (c *boardAccessCache) put(key string, entry boardAccessEntry) {
 	}
 }
 
-func (c *boardAccessCache) drop(key string) {
+func (c *AccessCache) drop(key string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	delete(c.entries, key)
@@ -76,10 +76,10 @@ func (s *Service) boardAllowedProjects(ctx context.Context, scope hubscope.Nativ
 	if key == "" {
 		return boardAccessEntry{}, hubapi.NativeWorkItemStorageUnavailable()
 	}
-	if entry, found := s.boardAccess.get(key); found {
+	if entry, found := s.deps.AccessCache.get(key); found {
 		return entry, nil
 	}
-	repository, ok := s.config.TenantRepository.(tenantstore.SnapshotRepository)
+	repository, ok := s.deps.TenantRepository.(tenantstore.SnapshotRepository)
 	if !ok {
 		return boardAccessEntry{}, hubapi.NativeWorkItemStorageUnavailable()
 	}
@@ -105,7 +105,7 @@ func (s *Service) boardAllowedProjects(ctx context.Context, scope hubscope.Nativ
 	if err != nil {
 		return boardAccessEntry{}, err
 	}
-	s.boardAccess.put(key, entry)
+	s.deps.AccessCache.put(key, entry)
 	return entry, nil
 }
 
@@ -130,7 +130,7 @@ func (s *Service) boardKeyReach(ctx context.Context, reader tenantstore.Reader, 
 			}
 			projectScope := scope
 			projectScope.Project = project.ID
-			err := s.authorizeAccessScope(ctx, reader, projectScope, false)
+			err := s.deps.AuthorizeAccessScope(ctx, reader, projectScope, false)
 			if errors.Is(err, accessstore.ErrDenied) || hubapi.IsNativeNotFound(err) || errors.Is(err, corestore.ErrNotFound) {
 				continue
 			}
@@ -155,7 +155,7 @@ func (s *Service) boardMemberReach(ctx context.Context, reader tenantstore.Reade
 	var rows []accessstore.ProjectAccess
 	after := tracker.ProjectID("")
 	for {
-		page, err := pages.ProjectAccessPage(ctx, projectAccessFilter(scope.Credential, "", after, pageSize))
+		page, err := pages.ProjectAccessPage(ctx, s.deps.ProjectAccessFilter(scope.Credential, "", after, pageSize))
 		if err != nil {
 			return nil, err
 		}
@@ -167,7 +167,7 @@ func (s *Service) boardMemberReach(ctx context.Context, reader tenantstore.Reade
 		rows = append(rows, page...)
 		break
 	}
-	granted, err := s.grantedAccessProjects(ctx, reader, scope.Organization, scope.Credential, rows)
+	granted, err := s.deps.GrantedAccessProjects(ctx, reader, scope.Organization, scope.Credential, rows)
 	if err != nil {
 		return nil, err
 	}
@@ -179,7 +179,7 @@ func (s *Service) boardMemberReach(ctx context.Context, reader tenantstore.Reade
 }
 
 func (s *Service) boardAccessRevisions(ctx context.Context, reader tenantstore.Reader, scope hubscope.NativeScope, entry *boardAccessEntry) error {
-	authority := s.accessAuthority(scope, false)
+	authority := s.deps.AccessAuthority(scope, false)
 	credential, err := reader.BoardAccessRevisions(ctx, authority.CredentialID, authority.UserID)
 	if err != nil {
 		return err

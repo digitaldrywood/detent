@@ -147,8 +147,8 @@ func TestWorkBoardFollowsKeyReach(t *testing.T) {
 		if got := projectIDs(view); !slices.Equal(got, []string{string(source.project.ID)}) {
 			t.Fatalf("projects=%v", got)
 		}
-		if !slices.Equal(view.compact.Unavailable, []tracker.ProjectID{target.project.ID}) {
-			t.Fatalf("unavailable=%v", view.compact.Unavailable)
+		if !slices.Equal(view.Compact.Unavailable, []tracker.ProjectID{target.project.ID}) {
+			t.Fatalf("unavailable=%v", view.Compact.Unavailable)
 		}
 		if _, err := readKeyBoard(t, service, partial, url.Values{"project": {string(target.project.ID)}}); !hubapi.IsNativeNotFound(err) {
 			t.Fatalf("unreadable project only=%v, want not found", err)
@@ -219,7 +219,7 @@ func TestWorkBoardFollowsKeyReach(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		request.budget = 64
+		request.Budget = 64
 		var native *hubapi.NativeError
 		if _, err := service.readWorkBoardFor(t.Context(), partial, string(org), request); !errors.As(err, &native) || native.Status != 422 {
 			t.Fatalf("oversized metadata=%v, want 422", err)
@@ -240,20 +240,20 @@ func TestWorkBoardFollowsKeyReach(t *testing.T) {
 				t.Fatal(err)
 			}
 			if budget > 0 {
-				request.budget = budget
+				request.Budget = budget
 			}
 			view, err := service.readWorkBoardFor(t.Context(), partial, string(org), request)
 			if err != nil {
 				return boardview.CompactBoard{}, 0, err
 			}
-			raw, err := json.Marshal(view.compact)
+			raw, err := json.Marshal(view.Compact)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if budget > 0 && len(raw) > budget {
 				t.Fatalf("compact page is %d bytes over a %d byte budget", len(raw), budget)
 			}
-			return *view.compact, len(raw), nil
+			return *view.Compact, len(raw), nil
 		}
 		project := url.Values{"project": {string(source.project.ID)}, "format": {"compact"}}
 		_, whole, err := read(t, project, 0)

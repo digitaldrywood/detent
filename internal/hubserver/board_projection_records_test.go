@@ -297,14 +297,18 @@ func TestBoardProjectionRetainsCoreWhenHistoricalAttemptUnavailable(t *testing.T
 	repository, admin := projectRecordPostgresWithAdmin(t, 3)
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	details := &boardHistoricalDetailStore{memoryRunDetails: &memoryRunDetails{}, historical: map[string]bool{}}
-	service := &Service{config: Config{TenantRepository: repository, RunDetails: details, Clock: func() time.Time { return now }}}
+	service := &Service{config: Config{TenantRepository: repository, RunDetails: hubmaintenance.LimitDetails(details), Clock: func() time.Time { return now }}}
 	content := eventstore.NewContent(details)
+	maintainBudget := func(org tracker.OrganizationID) context.Context {
+		return (hubmaintenance.Budget{Items: 1, Bytes: BoardMaintenanceBytes}).Context(t.Context(), hubmaintenance.Tenant{Organization: string(org), Generation: 1})
+	}
 	for _, organization := range []tracker.OrganizationID{"org_first", "org_second"} {
 		if err := repository.WriteTenant(t.Context(), organization, corestore.Serving, func(w tenantstore.Writer) error {
 			return w.CreateAccessOrganization(t.Context(), accessstore.Organization{OrganizationID: organization, Name: "Example", CreatedAt: now})
 		}); err != nil {
 			t.Fatal(err)
 		}
+		var priorItems []tracker.NativeWorkItemID
 		for index, test := range []struct {
 			name                                                           string
 			active, missingRow, missingCore, corrupt, backfill, concurrent bool
@@ -375,6 +379,9 @@ func TestBoardProjectionRetainsCoreWhenHistoricalAttemptUnavailable(t *testing.T
 							t.Fatal(err)
 						}
 					}
+					if test.concurrent {
+						value.Data.Run.Runtime = &tracker.NativeRuntimeObservation{HeartbeatAt: now, Phase: "implementation"}
+					}
 					raw, err := json.Marshal(value)
 					if err != nil {
 						t.Fatal(err)
@@ -391,6 +398,7 @@ func TestBoardProjectionRetainsCoreWhenHistoricalAttemptUnavailable(t *testing.T
 						next.ID += "_next"
 						run := *value.Data.Run
 						run.Sequence = 2
+						run.Runtime = &tracker.NativeRuntimeObservation{HeartbeatAt: now, Phase: "review"}
 						next.Data.Run = &run
 						raw, err := json.Marshal(next)
 						if err != nil {
@@ -424,30 +432,36 @@ func TestBoardProjectionRetainsCoreWhenHistoricalAttemptUnavailable(t *testing.T
 					delete(details.data, version.PayloadObjectKey)
 					details.mu.Unlock()
 				}
+				defer func() { priorItems = append(priorItems, itemID) }()
 				if test.concurrent {
+					details.historicalReads = 0
 					service.config.TenantRepository = &boardAdvancingAttemptRepository{Repository: repository, advance: advance}
 					t.Cleanup(func() { service.config.TenantRepository = repository })
-					snapshot, err := service.boardProjectionSnapshot(t.Context(), organization, viewstore.BoardCandidate{ProjectID: project, WorkItemID: itemID})
+					if _, _, err := service.MaintainBoardRecord(maintainBudget(organization), organization, "", priorItems...); err != nil {
+						t.Fatalf("board mixed committed attempt generations: %v", err)
+					}
 					service.config.TenantRepository = repository
-					if err != nil || snapshot.attempt == nil {
-						t.Fatalf("read board attempt snapshot: %+v, %v", snapshot.attempt, err)
+					if details.historicalReads != 1 {
+						t.Fatalf("board mixed committed attempt generations: historicalReads=%d, want 1", details.historicalReads)
 					}
-					attempt, present, err := service.boardAttemptDetails(t.Context(), *snapshot.attempt)
-					if err != nil || !present || attempt == nil || attempt.Sequence != 1 {
-						t.Fatalf("board mixed committed attempt generations: %+v, %v", attempt, err)
+					if _, _, err := service.MaintainBoardRecord(maintainBudget(organization), organization, "", priorItems...); err != nil {
+						t.Fatalf("read advanced board attempt: %v", err)
 					}
-					fresh, err := service.boardProjectionSnapshot(t.Context(), organization, viewstore.BoardCandidate{ProjectID: project, WorkItemID: itemID})
-					if err != nil || fresh.attempt == nil {
-						t.Fatalf("read advanced board attempt: %+v, %v", fresh.attempt, err)
-					}
-					attempt, present, err = service.boardAttemptDetails(t.Context(), *fresh.attempt)
-					if err != nil || !present || attempt == nil || attempt.Sequence != 2 {
-						t.Fatalf("board lost committed attempt observation: %+v, %v", attempt, err)
+					if err := repository.ReadTenant(t.Context(), organization, corestore.Serving, func(r tenantstore.Reader) error {
+						card, err := r.BoardItem(t.Context(), project, itemID)
+						if err == nil && (card.Display.Execution == nil || card.Display.Execution.Stage != "review") {
+							t.Fatalf("board lost committed attempt observation: execution=%+v, want stage review", card.Display.Execution)
+						}
+						return err
+					}); err != nil {
+						t.Fatal(err)
 					}
 					return
 				}
 				details.historicalReads = 0
-				err = service.refreshBoardRecord(t.Context(), organization, viewstore.BoardCandidate{ProjectID: project, WorkItemID: itemID}, lease.RenewedAt.Add(time.Second))
+				service.config.Clock = func() time.Time { return lease.RenewedAt.Add(time.Second) }
+				_, _, err = service.MaintainBoardRecord(maintainBudget(organization), organization, "", priorItems...)
+				service.config.Clock = func() time.Time { return now }
 				if !test.active && details.historicalReads != 0 {
 					t.Fatal("inactive historical detail was read by core projection")
 				}

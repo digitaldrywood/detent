@@ -26,8 +26,9 @@ func (s *Service) executeWorkBoard(ctx context.Context, call operatortool.Call) 
 			if err != nil {
 				return nil, err
 			}
+			request.Budget = operatortool.MaxResultBytes - 16<<10
 			view, err := s.readWorkBoardFor(ctx, credential, organization, request)
-			return view.compact, err
+			return view.Compact, err
 		},
 	}
 	return deps.Read(ctx, call)

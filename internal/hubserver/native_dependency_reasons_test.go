@@ -11,6 +11,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/digitaldrywood/detent/internal/hubmaintenance"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/viewstore"
@@ -40,16 +41,16 @@ func TestBoardRefreshOverlappingReasonEdit(t *testing.T) {
 	repository := f.service.config.TenantRepository
 	drain := func(t *testing.T) {
 		t.Helper()
-		for range boardMaintenanceBatch {
-			_, processed, _, err := f.service.refreshNextBoardRecord(t.Context(), f.project.OrganizationID, true, "")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !processed {
-				return
-			}
+		feature := f.service.boardFeature("board-dirty", hubmaintenance.ByteLimit, true)
+		tenant := hubmaintenance.Tenant{Organization: string(f.project.OrganizationID), Generation: 1}
+		budget := hubmaintenance.Budget{Items: 32, Bytes: hubmaintenance.ByteLimit}
+		outcome, err := feature.Step(budget.Context(t.Context(), tenant), tenant, budget)
+		if err != nil {
+			t.Fatal(err)
 		}
-		t.Fatal("dirty board queue did not drain for two linked items")
+		if outcome.Items >= budget.Items {
+			t.Fatal("dirty board queue did not drain for two linked items")
+		}
 	}
 	publishDuring := func(t *testing.T, id tracker.NativeWorkItemID, edit func()) {
 		t.Helper()
