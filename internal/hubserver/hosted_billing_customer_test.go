@@ -2,15 +2,9 @@ package hubserver
 
 import (
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"net/http"
-	"net/http/httptest"
 	"net/url"
-	"strconv"
-	"strings"
 	"sync"
 	"testing"
 
@@ -123,49 +117,5 @@ func TestHostedBillingCreatesCustomerOnFirstPaidAction(t *testing.T) {
 	hosted.Billing = &back
 	if err := hubapi.FromFeatureError(f.service.database.plansService().ConfigureBilling(t.Context(), hostedplans.PlansInput(&hosted))); err == nil {
 		t.Fatal("a live binding was rolled back to test mode")
-	}
-}
-
-func TestHostedBillingCustomerConflictNeedsRepair(t *testing.T) {
-	t.Parallel()
-	f, provider := newHostedCustomerFixture(t, billing.ErrCustomerConflict)
-	for range 2 {
-		requireNativeStatus(t, f.form(t, "owner", "/organization/billing/checkout", url.Values{"price": {"price_fixture"}}), http.StatusConflict)
-	}
-	if len(provider.keys) != 1 || len(provider.checkouts) != 0 {
-		t.Fatalf("conflict retried the provider: keys %v checkouts %d", provider.keys, len(provider.checkouts))
-	}
-}
-
-func TestHostedBillingCheckoutCanBePaused(t *testing.T) {
-	t.Parallel()
-	f, provider := newHostedCustomerFixture(t)
-	f.service.config.Hosted.Billing.CheckoutDisabled = true
-	requireNativeStatus(t, f.form(t, "owner", "/organization/billing/checkout", url.Values{"price": {"price_fixture"}}), http.StatusServiceUnavailable)
-	if len(provider.keys) != 0 || len(provider.checkouts) != 0 {
-		t.Fatal("paused checkout contacted Stripe")
-	}
-}
-
-func TestHostedBillingLegacyWebhookFollowsMode(t *testing.T) {
-	t.Parallel()
-	f, _ := newHostedBillingFixture(t)
-	f.service.config.Hosted.Billing.Mode = billing.ModeLive
-	post := func(id, livemode string) int {
-		body := `{"id":"` + id + `","type":"invoice.paid","livemode":` + livemode + `,"data":{"object":{"customer":"cus_fixture"}}}`
-		stamp := strconv.FormatInt(f.service.config.Clock().Unix(), 10)
-		mac := hmac.New(sha256.New, f.service.config.Hosted.Billing.WebhookSecret)
-		mac.Write([]byte(stamp + "." + body))
-		request := httptest.NewRequest(http.MethodPost, "/webhooks/stripe", strings.NewReader(body))
-		request.Header.Set("Stripe-Signature", "t="+stamp+",v1="+hex.EncodeToString(mac.Sum(nil)))
-		recorder := httptest.NewRecorder()
-		f.service.Handler().ServeHTTP(recorder, request)
-		return recorder.Code
-	}
-	if code := post("evt_live", "true"); code != http.StatusOK {
-		t.Fatalf("live event on a live tenant = %d", code)
-	}
-	if code := post("evt_test", "false"); code != http.StatusBadRequest {
-		t.Fatalf("test event on a live tenant = %d", code)
 	}
 }

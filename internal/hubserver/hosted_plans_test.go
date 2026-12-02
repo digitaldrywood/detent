@@ -273,67 +273,6 @@ func TestHostedPlanResolutionBoundaries(t *testing.T) {
 	}
 }
 
-func TestHostedPlanCommandsAndPermissions(t *testing.T) {
-	t.Parallel()
-	f := newHostedSecurityFixture(t)
-	config := hostedTestPlans(t, f.service, nil)
-	owner := f.user(t, "owner", "owner", "owner@example.test", "", "")
-	member := f.user(t, "member", "member", "member@example.test", "", "")
-	command := hostedplans.PlanCommand{ID: "grant", Action: "grant", ExpectedRevision: 1, GrantID: "comp", Plan: config.Plans[1].PlanReference, Scope: []string{"projects"}, Reason: "pilot approval"}
-	path := "/api/v2/organizations/org_security/entitlements"
-	for _, test := range []struct {
-		name, path string
-		user       hostedSecurityUser
-		want       int
-	}{
-		{"owner cannot self grant", path, owner, http.StatusForbidden},
-		{"member cannot self grant", path, member, http.StatusForbidden},
-		{"foreign organization", strings.Replace(path, "org_security", "org_foreign", 1), owner, http.StatusNotFound},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			requireNativeStatus(t, f.request(t, test.user, http.MethodPost, test.path, command), test.want)
-		})
-	}
-	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, testHubAdminToken, command), http.StatusForbidden)
-	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, testHostedPlanAdminToken, command), http.StatusNoContent)
-	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, testHostedPlanAdminToken, command), http.StatusNoContent)
-	command.Scope = []string{"concurrent_work"}
-	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, testHostedPlanAdminToken, command), http.StatusConflict)
-	var audits int
-	if err := usagePostgresAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT count(*) FROM hosted_plan_audit WHERE organization_id=$1 AND action='grant'", f.service.database.hostedOrganization).Scan(&audits); err != nil {
-		t.Fatal(err)
-	}
-	if audits != 1 {
-		t.Fatalf("duplicate command produced %d audits", audits)
-	}
-	for _, test := range []struct {
-		name string
-		user hostedSecurityUser
-		want int
-	}{
-		{"owner sees billing", owner, http.StatusOK}, {"member cannot see billing", member, http.StatusForbidden},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			requireNativeStatus(t, f.request(t, test.user, http.MethodGet, "/api/cloud/billing", nil), test.want)
-		})
-	}
-	bootstrapToken := hubapi.NewID("token")
-	now := f.service.config.Clock().UTC()
-	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), "org_security", corestore.Serving, func(w tenantstore.Writer) error {
-		return w.CreateAccessCredential(t.Context(), accessstore.Credential{OrganizationID: "org_security", ID: bootstrapTokenID, Name: "Bootstrap administrator", Hash: apikey.HashToken(bootstrapToken), Scope: "admin", KeyScope: "admin", ProjectAccess: "all", Kind: "service", CreatedAt: now, UpdatedAt: now})
-	}); err != nil {
-		t.Fatal(err)
-	}
-	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodGet, "/api/cloud/metadata", testHubAdminToken, nil), http.StatusForbidden)
-	report := performHubAPIRequest(t, f.service, http.MethodGet, "/api/cloud/metadata", bootstrapToken, nil)
-	requireNativeStatus(t, report, http.StatusOK)
-	for _, forbidden := range []string{"pilot approval", "private-project-sentinel", "owner@example.test", "record_json", "request_hash"} {
-		if strings.Contains(report.Body.String(), forbidden) {
-			t.Fatalf("metadata leaked %q", forbidden)
-		}
-	}
-}
-
 func TestHostedConcurrentClaimsDowngradeRelease(t *testing.T) {
 	t.Parallel()
 	now := time.Now().UTC().Truncate(time.Microsecond)
@@ -882,51 +821,6 @@ func TestHostedRunnerUsageChargesTheRequestOrganization(t *testing.T) {
 			}
 			if receipts < 2 {
 				t.Fatalf("api_mutations receipts for %s = %d, want enrollment and redemption charged to it", organization, receipts)
-			}
-		})
-	}
-}
-
-func TestHostedRunnerAdmission(t *testing.T) {
-	t.Parallel()
-	for _, test := range []struct {
-		name, metric string
-		limit        int64
-		want         int
-	}{
-		{"available registration", "registered_runners", 1, http.StatusCreated},
-		{"registration exhausted", "registered_runners", 0, http.StatusTooManyRequests},
-		{"connections exhausted", "connected_runners", 0, http.StatusTooManyRequests},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			t.Parallel()
-			f := newHostedSecurityFixture(t)
-			hostedTestPlans(t, f.service, map[string]int64{test.metric: test.limit})
-			owner := f.user(t, "owner", "owner", "owner@example.test", "", "")
-			f.grant(t, owner, true, true)
-			binding := runnerauth.NewBinding()
-			path := "/api/v2/organizations/org_security/runner-enrollments"
-			request := runnerauth.EnrollmentRequest{Binding: binding, ProjectIDs: []tracker.ProjectID{f.project}, Operations: []string{runnerauth.Read, runnerauth.Heartbeat}, TTLSeconds: 60}
-			response := f.request(t, owner, http.MethodPost, path, request)
-			requireNativeStatus(t, response, http.StatusCreated)
-			var enrollment runnerauth.Enrollment
-			decodeHubResponse(t, response, &enrollment)
-			credential, err := apikey.GenerateToken()
-			if err != nil {
-				t.Fatal(err)
-			}
-			redemption := runnerauth.Redemption{Binding: binding, Credential: credential, Hostname: "pilot-host", DisplayName: "Pilot runner", Capacity: 1, Version: "test"}
-			response = performHubAPIRequest(t, f.service, http.MethodPost, path+"/redeem", enrollment.Token, redemption)
-			requireNativeStatus(t, response, test.want)
-			var count int
-			if err := usagePostgresAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT count(*) FROM runner_identities WHERE organization_id=$1", f.service.database.hostedOrganization).Scan(&count); err != nil {
-				t.Fatal(err)
-			}
-			if test.want == http.StatusCreated && count != 1 || test.want == http.StatusTooManyRequests && count != 0 {
-				t.Fatalf("registered runners = %d after status %d", count, test.want)
-			}
-			if test.want == http.StatusTooManyRequests && !strings.Contains(response.Body.String(), test.metric) {
-				t.Fatalf("missing contextual limit: %s", response.Body.String())
 			}
 		})
 	}

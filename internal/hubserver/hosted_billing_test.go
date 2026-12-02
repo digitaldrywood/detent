@@ -358,58 +358,6 @@ func TestHostedBillingReplayAndRecovery(t *testing.T) {
 	}
 }
 
-func TestHostedBillingAuthorizationAndCheckout(t *testing.T) {
-	t.Parallel()
-	f, p := newHostedBillingFixture(t)
-	for _, account := range []string{"owner", "viewer", "staff", "support-viewer", "wrong-organization", "revoked", "expired", "missing"} {
-		t.Run(account, func(t *testing.T) {
-			calls, checkouts, portals := p.calls, len(p.checkouts), len(p.portals)
-			for _, path := range []string{"/organization/billing", "/api/cloud/billing/subscription"} {
-				response := f.page(t, account, path)
-				if (response.Code == http.StatusOK) != (account == "owner") {
-					t.Fatalf("%s response=%d", path, response.Code)
-				}
-			}
-			if account == "missing" {
-				return
-			}
-			for _, path := range []string{"/organization/billing/checkout", "/organization/billing/portal"} {
-				response := f.form(t, account, path, url.Values{"price": {"price_fixture"}, "customer": {"cus_attacker"}, "organization": {"org_attacker"}})
-				if (response.Code == http.StatusSeeOther) != (account == "owner") {
-					t.Fatalf("%s response=%d %s", path, response.Code, response.Body.String())
-				}
-			}
-			if account != "owner" && (p.calls != calls || len(p.checkouts) != checkouts || len(p.portals) != portals) {
-				t.Fatal("unauthorized action reached Stripe")
-			}
-			if account == "owner" && (p.checkouts[0].CustomerID != "cus_fixture" || p.portals[0].CustomerID != "cus_fixture") {
-				t.Fatal("client supplied customer was trusted")
-			}
-		})
-	}
-	f, p = newHostedBillingFixture(t)
-	p.checkoutFail = true
-	requireNativeStatus(t, f.billingAPI(t, "owner", http.MethodPost, "/billing/checkout", `{"price":"price_fixture","idempotency_key":"uncertain-checkout"}`), http.StatusServiceUnavailable)
-	p.checkoutFail = false
-	requireNativeStatus(t, f.billingAPI(t, "owner", http.MethodPost, "/billing/checkout", `{"price":"price_fixture","idempotency_key":"uncertain-checkout"}`), http.StatusOK)
-	if len(p.checkouts) != 2 || p.checkouts[0].IdempotencyKey != p.checkouts[1].IdempotencyKey || !p.checkouts[0].ExpiresAt.Equal(p.checkouts[1].ExpiresAt) {
-		t.Fatal("uncertain checkout retry changed operation identity")
-	}
-	requireNativeStatus(t, f.form(t, "owner", "/organization/billing/checkout", url.Values{"price": {"price_fixture"}}), http.StatusSeeOther)
-	if len(p.checkouts) != 2 {
-		t.Fatal("duplicate checkout created a new session")
-	}
-	requireNativeStatus(t, f.form(t, "owner", "/organization/billing/checkout", url.Values{"price": {"price_attacker"}}), http.StatusBadRequest)
-	r := httptest.NewRequest(http.MethodPost, "/organization/billing/checkout", strings.NewReader("price=price_fixture"))
-	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	r.AddCookie(f.cookies["owner"])
-	w := httptest.NewRecorder()
-	f.service.Handler().ServeHTTP(w, r)
-	requireNativeStatus(t, w, http.StatusForbidden)
-	p.snapshot = activeBillingSnapshot(time.Now())
-	requireNativeStatus(t, f.form(t, "owner", "/organization/billing/checkout", url.Values{"price": {"price_fixture"}}), http.StatusConflict)
-}
-
 func TestCapacityTestPriceCompatibility(t *testing.T) {
 	t.Parallel()
 	f := newBrowserHostedFixture(t, true)

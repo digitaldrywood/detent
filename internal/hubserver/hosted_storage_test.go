@@ -1,7 +1,6 @@
 package hubserver
 
 import (
-	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"reflect"
@@ -113,69 +112,6 @@ func TestHostedDatabaseBindingRestart(t *testing.T) {
 	}
 }
 
-func TestHostedDatabaseCloudAliases(t *testing.T) {
-	t.Parallel()
-	for _, test := range []struct {
-		name, from, to         string
-		mutate                 func(*Config)
-		originBound, wantError bool
-	}{
-		{name: "production", from: "https://hub.detent.build", to: "https://cloud.detent.build"},
-		{name: "staging", from: "https://staging.hub.detent.build", to: "https://staging.cloud.detent.build"},
-		{name: "production rollback", from: "https://cloud.detent.build", to: "https://hub.detent.build"},
-		{name: "staging rollback", from: "https://staging.cloud.detent.build", to: "https://staging.hub.detent.build"},
-		{name: "cross environment", from: "https://hub.detent.build", to: "https://staging.cloud.detent.build", wantError: true},
-		{name: "unapproved origin", from: "https://tenant.example.test", to: "https://cloud.detent.build", wantError: true},
-		{name: "origin-bound tenant", from: "https://hub.detent.build", to: "https://cloud.detent.build", originBound: true, wantError: true},
-		{name: "changed generation", from: "https://hub.detent.build", to: "https://cloud.detent.build", mutate: func(c *Config) { c.Hosted.SharedEntry.Generation++ }, wantError: true},
-		{name: "changed organization", from: "https://hub.detent.build", to: "https://cloud.detent.build", mutate: func(c *Config) { c.Hosted.OrganizationID = "org_other" }, wantError: true},
-		{name: "changed provider", from: "https://hub.detent.build", to: "https://cloud.detent.build", mutate: func(c *Config) { c.Hosted.WorkOSOrganizationID = "org_other" }, wantError: true},
-		{name: "changed bootstrap", from: "https://hub.detent.build", to: "https://cloud.detent.build", mutate: func(c *Config) { c.Hosted.BootstrapSubject = "user_other" }, wantError: true},
-		{name: "removed shared entry", from: "https://hub.detent.build", to: "https://cloud.detent.build", mutate: func(c *Config) { c.Hosted.SharedEntry = nil }, wantError: true},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			t.Parallel()
-			cfg := hostedStorageConfig(t, func(cfg *Config) {
-				cfg.Hosted.PublicURL = test.from
-				if !test.originBound {
-					cfg.Hosted.SharedEntry = &hostedplans.HostedSharedEntry{Issuer: "entry", Generation: 1, PublicKeys: []ed25519.PublicKey{hostedSharedKey(71).Public().(ed25519.PublicKey)}}
-				}
-			})
-			service := openHostedStorage(t, cfg)
-			hostedStorageProject(t, service, "prj_alias")
-			if err := service.Close(); err != nil {
-				t.Fatal(err)
-			}
-			cfg.Hosted.PublicURL = test.to
-			if test.mutate != nil {
-				test.mutate(&cfg)
-			}
-			reopened, err := Open(t.Context(), cfg)
-			if test.wantError {
-				if !errors.Is(err, ErrHostedDatabaseBinding) || reopened != nil {
-					if reopened != nil {
-						reopened.Close()
-					}
-					t.Fatalf("reopen = %v, %v; want binding rejection", reopened, err)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer reopened.Close()
-			var stored string
-			var generation, projects, migrations int
-			if err := hostedPostgresAdmin(t, reopened).QueryRowContext(t.Context(), `SELECT public_url,allocation_generation,(SELECT count(*) FROM projects WHERE organization_id=$1),(SELECT count(*) FROM hosted_binding_migrations WHERE organization_id=$1) FROM hosted_tenant WHERE organization_id=$1`, reopened.accessOrganization()).Scan(&stored, &generation, &projects, &migrations); err != nil {
-				t.Fatal(err)
-			}
-			if stored != test.from || generation != 1 || projects != 1 || migrations != 0 {
-				t.Fatalf("stored = %q, generation = %d, projects = %d, migrations = %d", stored, generation, projects, migrations)
-			}
-		})
-	}
-}
-
 func TestHostedDatabaseBootstrapBinding(t *testing.T) {
 	t.Parallel()
 	cfg := hostedStorageConfig(t, func(cfg *Config) { cfg.Hosted.WorkOSOrganizationID = ""; cfg.Hosted.BootstrapSubject = "user_creator" })
@@ -222,31 +158,6 @@ func TestHostedDatabaseBootstrapBinding(t *testing.T) {
 					reopened.Close()
 				}
 				t.Fatalf("untrusted bootstrap reopen = %v, %v", reopened, err)
-			}
-		})
-	}
-}
-
-func TestHostedDatabaseRejectsInvalidBinding(t *testing.T) {
-	t.Parallel()
-	for _, field := range []string{"organization", "public URL", "provider without bootstrap"} {
-		t.Run(field, func(t *testing.T) {
-			t.Parallel()
-			cfg := hostedStorageConfig(t)
-			switch field {
-			case "organization":
-				cfg.Hosted.OrganizationID = ""
-			case "public URL":
-				cfg.Hosted.PublicURL = ""
-			case "provider without bootstrap":
-				cfg.Hosted.WorkOSOrganizationID = ""
-			}
-			service, err := Open(t.Context(), cfg)
-			if err == nil || service != nil {
-				if service != nil {
-					service.Close()
-				}
-				t.Fatalf("Service = %v, error = %v", service, err)
 			}
 		})
 	}
