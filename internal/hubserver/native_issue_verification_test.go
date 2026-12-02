@@ -421,7 +421,7 @@ func TestVerifyFixMCP(t *testing.T) {
 	f := newNativeFixture(t, nil, "", "verify-fix-mcp")
 	contexts := make(chan context.Context, 1)
 	f.service.echo.POST("/api/v2/organizations/:organization/verify-fix-test", func(c echo.Context) error {
-		contexts <- operatortool.BindConnection(c.Request().Context(), "verify-fix", "test")
+		contexts <- operatortool.BindConnection(context.WithoutCancel(c.Request().Context()), "verify-fix", "test")
 		return c.NoContent(http.StatusOK)
 	}, f.service.operatorAuthority)
 	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, "/api/v2/organizations/"+string(f.project.OrganizationID)+"/verify-fix-test", f.token, map[string]any{}), http.StatusOK)

@@ -104,7 +104,10 @@ func TestHubMCPFleetBoundary(t *testing.T) {
 	slices.Sort(runnerIDs)
 	contexts := make(chan context.Context, 1)
 	// Non-hosted organization is bound by the application route parameter.
-	f.service.echo.GET("/api/v2/organizations/:organization/fleet-context-test", func(c echo.Context) error { contexts <- c.Request().Context(); return c.NoContent(http.StatusOK) }, f.service.operatorAuthority)
+	f.service.echo.GET("/api/v2/organizations/:organization/fleet-context-test", func(c echo.Context) error {
+		contexts <- context.WithoutCancel(c.Request().Context())
+		return c.NoContent(http.StatusOK)
+	}, f.service.operatorAuthority)
 	for _, tt := range []struct {
 		name, token string
 		authorized  bool

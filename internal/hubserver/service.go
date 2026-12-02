@@ -695,8 +695,9 @@ func (s *Service) runPostgresMaintenance(ctx context.Context) {
 	})
 	defer maintenance.Wait()
 	interval := s.config.WebhookMaintenanceInterval
+	passBudget := max(interval, backgroundStorageBudget)
 	runPass := func(run func(context.Context)) {
-		passCtx, cancel := context.WithTimeout(ctx, interval)
+		passCtx, cancel := context.WithTimeout(ctx, passBudget)
 		defer cancel()
 		run(passCtx)
 	}
@@ -716,8 +717,8 @@ func (s *Service) runPostgresMaintenance(ctx context.Context) {
 			runPass(s.maintainNativeSearch)
 			searchRefresh.Reset(interval)
 		case <-ticker.C:
-			runPass(func(ctx context.Context) {
-				lastCleanup = s.runPostgresMaintenanceTick(ctx, lastCleanup)
+			runPass(func(passCtx context.Context) {
+				lastCleanup = s.runPostgresMaintenanceTick(passCtx, ctx, lastCleanup)
 			})
 		}
 	}
@@ -732,7 +733,7 @@ func (s *Service) refreshPostgresProjections(ctx context.Context) {
 	}
 }
 
-func (s *Service) runPostgresMaintenanceTick(ctx context.Context, lastCleanup time.Time) time.Time {
+func (s *Service) runPostgresMaintenanceTick(ctx, retentionCtx context.Context, lastCleanup time.Time) time.Time {
 	s.refreshPostgresProjections(ctx)
 	now := s.config.Clock()
 	if err := s.expireGoTestReceipts(ctx, now, s.config.Clock); err != nil && !errors.Is(err, context.Canceled) {
@@ -747,8 +748,8 @@ func (s *Service) runPostgresMaintenanceTick(ctx context.Context, lastCleanup ti
 		}
 	}
 	if ctx.Err() == nil && now.Sub(lastCleanup) >= nativeCleanupInterval {
-		if err := s.maintainNativeRetention(ctx, now); err != nil && !errors.Is(err, context.Canceled) {
-			s.config.Logger.WarnContext(ctx, "maintain PostgreSQL native retention", "error", err)
+		if err := s.maintainNativeRetention(retentionCtx, now); err != nil && !errors.Is(err, context.Canceled) {
+			s.config.Logger.WarnContext(retentionCtx, "maintain PostgreSQL native retention", "error", err)
 		}
 		return now
 	}

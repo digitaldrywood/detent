@@ -31,7 +31,7 @@ func parityNativeContext(t *testing.T, service *Service, organization tracker.Or
 	contexts := make(chan context.Context, 1)
 	path := "/api/v2/organizations/:organization/parity-context"
 	service.echo.GET(path, func(c echo.Context) error {
-		contexts <- operatortool.BindConnection(c.Request().Context(), "parity-"+c.Param("organization"), "test")
+		contexts <- operatortool.BindConnection(context.WithoutCancel(c.Request().Context()), "parity-"+c.Param("organization"), "test")
 		return c.NoContent(http.StatusOK)
 	}, service.operatorAuthority)
 	requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodGet, "/api/v2/organizations/"+string(organization)+"/parity-context", testHubAdminToken, nil), http.StatusOK)
@@ -191,7 +191,7 @@ func parityHostedContext(t *testing.T, f hostedSecurityFixture, user hostedSecur
 	contexts := make(chan context.Context, 1)
 	path := "/parity-hosted-context/" + user.identity.Subject
 	f.service.echo.GET(path, func(c echo.Context) error {
-		contexts <- operatortool.BindConnection(c.Request().Context(), "parity-"+user.identity.Subject, "test")
+		contexts <- operatortool.BindConnection(context.WithoutCancel(c.Request().Context()), "parity-"+user.identity.Subject, "test")
 		return c.NoContent(http.StatusOK)
 	}, f.service.operatorAuthority)
 	requireNativeStatus(t, f.request(t, user, http.MethodGet, path, nil), http.StatusOK)

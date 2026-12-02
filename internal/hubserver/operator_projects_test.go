@@ -293,7 +293,10 @@ func TestHostedProjectTools(t *testing.T) {
 			f.grant(t, owner, true, true)
 			viewer := f.user(t, "quota-viewer", "member", "quota-viewer@example.test", "read", "")
 			captureds := make(chan context.Context, 1)
-			f.service.echo.GET("/operator-project-test", func(c echo.Context) error { captureds <- c.Request().Context(); return c.NoContent(http.StatusOK) }, f.service.operatorAuthority)
+			f.service.echo.GET("/operator-project-test", func(c echo.Context) error {
+				captureds <- context.WithoutCancel(c.Request().Context())
+				return c.NoContent(http.StatusOK)
+			}, f.service.operatorAuthority)
 			connectAs := func(user hostedSecurityUser, id string) context.Context {
 				t.Helper()
 				if deployment == "shared" {
@@ -882,7 +885,10 @@ func TestProjectImportToolReceipts(t *testing.T) {
 	f := newIntegrationFixture(t, backend)
 	captureds := make(chan context.Context, 1)
 	// The resolver derives the organization from the registered native entry path.
-	f.service.echo.GET("/api/v2/organizations/:organization/project-import-test", func(c echo.Context) error { captureds <- c.Request().Context(); return c.NoContent(http.StatusOK) }, f.service.operatorAuthority)
+	f.service.echo.GET("/api/v2/organizations/:organization/project-import-test", func(c echo.Context) error {
+		captureds <- context.WithoutCancel(c.Request().Context())
+		return c.NoContent(http.StatusOK)
+	}, f.service.operatorAuthority)
 	path := "/api/v2/organizations/" + string(f.project.OrganizationID) + "/project-import-test"
 	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodGet, path, testHubAdminToken, nil), http.StatusOK)
 	captured := <-captureds

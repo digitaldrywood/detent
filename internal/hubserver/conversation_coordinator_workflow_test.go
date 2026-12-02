@@ -768,7 +768,7 @@ func coordinatorViewerTools(t *testing.T, f hostedSecurityFixture, record conver
 	t.Helper()
 	contexts := make(chan context.Context, 1)
 	f.service.echo.GET("/api/v2/organizations/:organization/coordinator-read-context", func(c echo.Context) error {
-		actorCtx, err := f.service.bindCoordinatorConnection(c.Request().Context(), record.ID+":"+user.identity.Subject)
+		actorCtx, err := f.service.bindCoordinatorConnection(context.WithoutCancel(c.Request().Context()), record.ID+":"+user.identity.Subject)
 		if err != nil {
 			return err
 		}

@@ -267,7 +267,7 @@ func TestPostgresPolicyObservationsKeepCurrentReportProvenanceAndApproveByID(t *
 	requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodPut, otherBase+"/policy", testHubAdminToken, policy.Change{Policy: descriptorA}), http.StatusOK)
 	capturedSkew := make(chan context.Context, 1)
 	service.echo.GET("/api/v2/organizations/:organization/skew-operator", func(c echo.Context) error {
-		capturedSkew <- c.Request().Context()
+		capturedSkew <- context.WithoutCancel(c.Request().Context())
 		return c.NoContent(http.StatusOK)
 	}, service.operatorAuthority)
 	for _, mode := range []string{"observation", "approval", "observed approval", "receipted approval", "reused approval", "unapproved observation"} {
@@ -412,7 +412,7 @@ func TestPostgresPolicyObservationsKeepCurrentReportProvenanceAndApproveByID(t *
 	}
 	captured := make(chan context.Context, 1)
 	service.echo.GET("/api/v2/organizations/:organization/policy-operator-test", func(c echo.Context) error {
-		captured <- c.Request().Context()
+		captured <- context.WithoutCancel(c.Request().Context())
 		return c.NoContent(http.StatusOK)
 	}, service.operatorAuthority)
 	requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodGet, "/api/v2/organizations/"+string(organization.ID)+"/policy-operator-test", testHubAdminToken, nil), http.StatusOK)
@@ -1309,7 +1309,10 @@ func TestProjectPolicyReadsWithoutApproval(t *testing.T) {
 				t.Fatalf("observed candidates: %s", response.Body)
 			}
 			captured := make(chan context.Context, 1)
-			f.service.echo.GET("/api/v2/organizations/:organization/policy-read-test", func(c echo.Context) error { captured <- c.Request().Context(); return c.NoContent(http.StatusOK) }, f.service.operatorAuthority)
+			f.service.echo.GET("/api/v2/organizations/:organization/policy-read-test", func(c echo.Context) error {
+				captured <- context.WithoutCancel(c.Request().Context())
+				return c.NoContent(http.StatusOK)
+			}, f.service.operatorAuthority)
 			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodGet, "/api/v2/organizations/"+string(f.project.OrganizationID)+"/policy-read-test", testHubAdminToken, nil), http.StatusOK)
 			ctx = operatortool.BindConnection(<-captured, "policy-read", "policy fixture")
 			executor := hubProjectExecutor{f.service}

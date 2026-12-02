@@ -1238,7 +1238,7 @@ func TestOperatorArtifactResults(t *testing.T) {
 			f.service.config.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
 			ctxs := make(chan context.Context, 1)
 			f.service.echo.GET("/capture-authority", func(c echo.Context) error {
-				ctxs <- operatortool.BindConnection(c.Request().Context(), "download-connection", "generic-client")
+				ctxs <- operatortool.BindConnection(context.WithoutCancel(c.Request().Context()), "download-connection", "generic-client")
 				return c.NoContent(http.StatusOK)
 			}, f.service.operatorAuthority)
 			requireNativeStatus(t, f.request(t, u, http.MethodGet, "/capture-authority", nil), http.StatusOK)

@@ -218,7 +218,7 @@ func TestHostedAnalyticsReads(t *testing.T) {
 				c.SetPath("/mcp")
 				authorityContexts := make(chan context.Context, 1)
 				if err := f.service.operatorAuthority(func(c echo.Context) error {
-					authorityContexts <- c.Request().Context()
+					authorityContexts <- context.WithoutCancel(c.Request().Context())
 					return nil
 				})(c); err != nil {
 					t.Fatal(err)
@@ -360,7 +360,7 @@ func TestHostedAnalyticsReads(t *testing.T) {
 		c.SetPath("/mcp")
 		authorityContexts := make(chan context.Context, 1)
 		if err := f.service.operatorAuthority(func(c echo.Context) error {
-			authorityContexts <- c.Request().Context()
+			authorityContexts <- context.WithoutCancel(c.Request().Context())
 			return nil
 		})(c); err != nil || len(authorityContexts) == 0 {
 			t.Fatalf("operator authority: %v", err)

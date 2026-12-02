@@ -23,7 +23,7 @@ func TestSpriteIdleSharingCommands(t *testing.T) {
 	other := newNativeFixture(t, f.service, "org_other_sharing", "other-organization")
 	contexts := make(chan context.Context, 1)
 	f.service.echo.GET("/api/v2/organizations/:organization/sprite-sharing-context", func(c echo.Context) error {
-		contexts <- c.Request().Context()
+		contexts <- context.WithoutCancel(c.Request().Context())
 		return c.NoContent(http.StatusOK)
 	}, f.service.operatorAuthority)
 	for _, fixture := range []nativeFixture{f, other} {

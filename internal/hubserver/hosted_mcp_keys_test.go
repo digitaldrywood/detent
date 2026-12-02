@@ -209,7 +209,10 @@ func TestHostedAPIKeyCurrentAuthority(t *testing.T) {
 								return response
 							}
 							captured := make(chan context.Context, 1)
-							f.service.echo.POST("/api/v2/organizations/:organization/key-authority-test", func(c echo.Context) error { captured <- c.Request().Context(); return c.NoContent(http.StatusOK) }, f.service.operatorAuthority)
+							f.service.echo.POST("/api/v2/organizations/:organization/key-authority-test", func(c echo.Context) error {
+								captured <- context.WithoutCancel(c.Request().Context())
+								return c.NoContent(http.StatusOK)
+							}, f.service.operatorAuthority)
 							initial := serve(http.MethodPost, "/api/v2/organizations/org_security/key-authority-test", `{}`)
 							if scenario == "machine" || scenario == "worker" {
 								if scenario == "worker" {

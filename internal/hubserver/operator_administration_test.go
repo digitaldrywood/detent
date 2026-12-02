@@ -40,7 +40,7 @@ func TestNativeCredentialAdministration(t *testing.T) {
 	f := newNativeFixture(t, newClockedPostgresNativeService(t, Config{Clock: func() time.Time { return time.Unix(0, clock.Load()).UTC() }}), "", "administration")
 	ctxs := make(chan context.Context, 1)
 	f.service.echo.POST("/api/v2/organizations/:organization/administration-test", func(c echo.Context) error {
-		ctxs <- operatortool.BindConnection(c.Request().Context(), "native-admin-"+c.Param("organization"), "fixture")
+		ctxs <- operatortool.BindConnection(context.WithoutCancel(c.Request().Context()), "native-admin-"+c.Param("organization"), "fixture")
 		return c.NoContent(http.StatusOK)
 	}, f.service.operatorAuthority)
 	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, "/api/v2/organizations/"+string(f.project.OrganizationID)+"/administration-test", testHubAdminToken, nil), http.StatusOK)

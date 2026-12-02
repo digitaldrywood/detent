@@ -1,6 +1,7 @@
 package hubserver
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -74,7 +75,7 @@ func TestHostedOperatorCurrentAuthority(t *testing.T) {
 					}
 					var request *http.Request
 					f.service.echo.POST("/authority-test", func(c echo.Context) error {
-						request = c.Request()
+						request = c.Request().Clone(context.WithoutCancel(c.Request().Context()))
 						return c.NoContent(http.StatusOK)
 					}, f.service.operatorAuthority)
 					var status int

@@ -389,7 +389,7 @@ func TestReporterNativeCommands(t *testing.T) {
 			}
 			attachmentContexts := make(chan context.Context, 1)
 			f.service.echo.GET("/release-audit-attachment-test", func(c echo.Context) error {
-				attachmentContexts <- operatortool.BindConnection(c.Request().Context(), "audit-attachment", "test")
+				attachmentContexts <- operatortool.BindConnection(context.WithoutCancel(c.Request().Context()), "audit-attachment", "test")
 				return c.NoContent(http.StatusOK)
 			}, f.service.operatorAuthority)
 			requireNativeStatus(t, request(u, http.MethodGet, "/organizations/org_security/release-audit-attachment-test", nil), http.StatusOK)

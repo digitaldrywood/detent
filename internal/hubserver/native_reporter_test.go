@@ -43,7 +43,7 @@ func TestReporterReadIsolation(t *testing.T) {
 	own, other := issues["reporter"], issues["tester"]
 	contexts := make(chan context.Context, 1)
 	v.service.echo.POST("/reporter-read-context", func(c echo.Context) error {
-		contexts <- operatortool.BindConnection(c.Request().Context(), "reporter-read", "test")
+		contexts <- operatortool.BindConnection(context.WithoutCancel(c.Request().Context()), "reporter-read", "test")
 		return c.NoContent(http.StatusOK)
 	}, v.service.operatorAuthority)
 	requireNativeStatus(t, v.request(t, v.users["reporter"], http.MethodPost, "/organizations/org_security/reporter-read-context", nil), http.StatusOK)
@@ -509,7 +509,7 @@ func TestReporterAggregateReads(t *testing.T) {
 	}
 	contexts := make(chan context.Context, 1)
 	v.service.echo.POST("/reporter-aggregate-context", func(c echo.Context) error {
-		contexts <- operatortool.BindConnection(c.Request().Context(), "reporter-aggregate", "test")
+		contexts <- operatortool.BindConnection(context.WithoutCancel(c.Request().Context()), "reporter-aggregate", "test")
 		return c.NoContent(http.StatusOK)
 	}, v.service.operatorAuthority)
 	requireNativeStatus(t, v.request(t, v.users["reporter"], http.MethodPost, "/organizations/org_security/reporter-aggregate-context", nil), http.StatusOK)

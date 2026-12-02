@@ -275,7 +275,10 @@ func TestRunnerProjectDiagnosticOwner(t *testing.T) {
 		}
 	}
 	contexts := make(chan context.Context, 1)
-	f.service.echo.GET("/api/v2/organizations/:organization/diagnostic-context-test", func(c echo.Context) error { contexts <- c.Request().Context(); return c.NoContent(http.StatusOK) }, f.service.operatorAuthority)
+	f.service.echo.GET("/api/v2/organizations/:organization/diagnostic-context-test", func(c echo.Context) error {
+		contexts <- context.WithoutCancel(c.Request().Context())
+		return c.NoContent(http.StatusOK)
+	}, f.service.operatorAuthority)
 	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodGet, r.base+"/diagnostic-context-test", testHubAdminToken, nil), http.StatusOK)
 	ctx := operatortool.BindConnection(<-contexts, "diagnostic-test", "fixture")
 	executor := hubProjectExecutor{f.service}

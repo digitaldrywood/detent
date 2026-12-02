@@ -1030,7 +1030,7 @@ func TestSpritePoolOperatorTools(t *testing.T) {
 	f := newDefaultNativeFixture(t, Config{})
 	captured := make(chan context.Context, 1)
 	f.service.echo.GET("/api/v2/organizations/:organization/sprite-tools-test", func(c echo.Context) error {
-		captured <- c.Request().Context()
+		captured <- context.WithoutCancel(c.Request().Context())
 		return c.NoContent(http.StatusOK)
 	}, f.service.operatorAuthority)
 	executor := hubProjectExecutor{f.service}

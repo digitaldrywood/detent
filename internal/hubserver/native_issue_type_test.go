@@ -34,7 +34,7 @@ func TestNativeIssueTypes(t *testing.T) {
 	f := newNativeFixture(t, nil, "", "issue-types")
 	contexts := make(chan context.Context, 1)
 	f.service.echo.POST("/api/v2/organizations/:organization/issue-types-test", func(c echo.Context) error {
-		contexts <- operatortool.BindConnection(c.Request().Context(), "issue-types", "test")
+		contexts <- operatortool.BindConnection(context.WithoutCancel(c.Request().Context()), "issue-types", "test")
 		return c.NoContent(http.StatusOK)
 	}, f.service.operatorAuthority)
 	response := performHubAPIRequest(t, f.service, http.MethodPost, "/api/v2/organizations/"+string(f.project.OrganizationID)+"/issue-types-test", f.token, map[string]any{})
@@ -275,7 +275,7 @@ func TestNativeIssueReportContext(t *testing.T) {
 	f := newNativeFixture(t, nil, "", "report-context")
 	contexts := make(chan context.Context, 1)
 	f.service.echo.POST("/api/v2/organizations/:organization/report-context-test", func(c echo.Context) error {
-		contexts <- operatortool.BindConnection(c.Request().Context(), "report-context", "test")
+		contexts <- operatortool.BindConnection(context.WithoutCancel(c.Request().Context()), "report-context", "test")
 		return c.NoContent(http.StatusOK)
 	}, f.service.operatorAuthority)
 	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, "/api/v2/organizations/"+string(f.project.OrganizationID)+"/report-context-test", f.token, map[string]any{}), http.StatusOK)

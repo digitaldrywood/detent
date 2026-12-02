@@ -111,7 +111,7 @@ func TestNativeRetentionWebhookMaintenanceCadence(t *testing.T) {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(t.Context(), s.config.WebhookMaintenanceInterval)
 		defer cancel()
-		lastCleanup = s.runPostgresMaintenanceTick(ctx, lastCleanup)
+		lastCleanup = s.runPostgresMaintenanceTick(ctx, t.Context(), lastCleanup)
 		if err := check(); err != nil {
 			t.Fatal(err)
 		}

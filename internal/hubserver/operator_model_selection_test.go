@@ -279,7 +279,7 @@ func TestNativeModelSelectionTools(t *testing.T) {
 	f := newDefaultNativeFixture(t, Config{})
 	contexts := make(chan context.Context, 1)
 	f.service.echo.GET("/api/v2/organizations/:organization/model-tool-test", func(c echo.Context) error {
-		ctx := c.Request().Context()
+		ctx := context.WithoutCancel(c.Request().Context())
 		contexts <- operatortool.BindConnection(ctx, "native-model-tools-"+operatortool.ConnectionIdentity(ctx).PrincipalID, "test")
 		return c.NoContent(http.StatusOK)
 	}, f.service.operatorAuthority)
