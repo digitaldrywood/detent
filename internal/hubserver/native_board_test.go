@@ -463,7 +463,7 @@ func TestNativeBoardProjectionAndReplay(t *testing.T) {
 
 func TestNativeBoardAttemptAndChangeDeltas(t *testing.T) {
 	t.Parallel()
-	clock := &leaseTestClock{value: time.Date(2026, 10, 8, 12, 0, 0, 0, time.UTC)}
+	clock := &leaseTestClock{value: time.Now().UTC().Truncate(time.Second)}
 	now := clock.Now()
 	f := newChangeFixture(t, newClockedPostgresNativeService(t, Config{Clock: clock.Now}))
 	if err := f.service.stopGitHubWebhookMaintenance(); err != nil {
@@ -590,6 +590,9 @@ func TestNativeBoardAttemptAndChangeDeltas(t *testing.T) {
 		{"expiry", "interrupted", 2, func(t *testing.T) {
 			clock.Advance(91 * time.Second)
 			now = clock.Now()
+			if _, err := usagePostgresAdmin(t, f.service).ExecContext(t.Context(), "UPDATE leases SET acquired_at=clock_timestamp()-interval '3 minutes',renewed_at=clock_timestamp()-interval '2 minutes',expires_at=clock_timestamp()-interval '1 minute' WHERE organization_id=$1 AND lease_id=$2", scope.Organization, lease.ID); err != nil {
+				t.Fatal(err)
+			}
 			if err := f.service.maintainNativeRetention(f.service.runDetailContext(t.Context()), now); err != nil {
 				t.Fatal(err)
 			}
