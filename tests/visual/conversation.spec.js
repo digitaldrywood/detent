@@ -266,6 +266,7 @@ test("keeps an open chat visible when its session cookie expires and reconnects"
   await expect(page).toHaveURL(/\/chat\/c\/conv_[0-9a-f]+$/);
   const chatURL = page.url();
   await expect(page.getByTestId("user-turn").first()).toContainText(message);
+  await expect(page.getByTestId("assistant-turn").last()).toContainText("Hello, world.");
   await expect.poll(() => page.evaluate(() => window.conversationStreams.opened)).toBeGreaterThan(0);
   await composer(page).fill("Unsent draft survives refresh");
   const original = (await context.cookies()).find((cookie) => cookie.name === "detent_hosted_session");

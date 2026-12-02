@@ -3,17 +3,22 @@
 package hubserver
 
 import (
+	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/apikey"
+	"github.com/digitaldrywood/detent/internal/auth"
 	"github.com/digitaldrywood/detent/internal/billing"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/hubclient"
@@ -36,11 +41,236 @@ import (
 
 const browserHostedOwnerEmail = "owner@example.test"
 
+type hostedBrowserOptions map[string]string
+
+func (o hostedBrowserOptions) enabled(key string) bool {
+	return o[key] != ""
+}
+
+func hostedBrowserOptionsFromEnv() hostedBrowserOptions {
+	opts := make(hostedBrowserOptions)
+	for _, entry := range os.Environ() {
+		key, value, ok := strings.Cut(entry, "=")
+		if ok && strings.HasPrefix(key, "DETENT_HOSTED_BROWSER_") && value != "" {
+			opts[key] = value
+		}
+	}
+	return opts
+}
+
+type hostedBrowserCapacityRunner struct {
+	runnerauth.Binding
+	Credential string `json:"credential"`
+}
+
+type hostedBrowserFixturePayload struct {
+	URL               string                        `json:"url"`
+	Login             string                        `json:"login"`
+	Organization      string                        `json:"organization"`
+	Project           string                        `json:"project"`
+	PrivateProject    string                        `json:"private_project"`
+	Chat              string                        `json:"chat"`
+	ProjectID         string                        `json:"project_id"`
+	Conversation      string                        `json:"conversation"`
+	WorkItem          string                        `json:"work_item"`
+	WorkerChat        string                        `json:"worker_conversation"`
+	WorkerItem        string                        `json:"worker_work_item"`
+	OwnerEmail        string                        `json:"owner_email"`
+	Accounts          map[string]string             `json:"accounts"`
+	Stop              string                        `json:"stop"`
+	Restart           string                        `json:"restart,omitempty"`
+	Expires           time.Time                     `json:"expires"`
+	ProblemRunner     runnerauth.Binding            `json:"problem_runner"`
+	ProblemCredential string                        `json:"problem_credential,omitempty"`
+	CapacityRunners   []hostedBrowserCapacityRunner `json:"capacity_runners,omitempty"`
+	PolicyID          string                        `json:"policy_id"`
+}
+
+type hostedBrowserInstance struct {
+	mu        sync.Mutex
+	fixture   *browserHostedFixture
+	restart   *httptest.Server
+	closeOnce sync.Once
+}
+
+func (i *hostedBrowserInstance) close() {
+	i.closeOnce.Do(func() {
+		i.mu.Lock()
+		restart := i.restart
+		fixture := i.fixture
+		var server *httptest.Server
+		var service *Service
+		if fixture != nil {
+			server = fixture.server
+			service = fixture.service
+		}
+		i.mu.Unlock()
+		if restart != nil {
+			restart.CloseClientConnections()
+			restart.Close()
+		}
+		if server != nil {
+			server.CloseClientConnections()
+			server.Close()
+		}
+		if service != nil {
+			_ = service.Close()
+			if service.config.Postgres != nil {
+				if value, ok := projectRecordDatabases.Load(service.config.Postgres.Connection.Database); ok {
+					if db, ok := value.(*sql.DB); ok {
+						db.SetMaxIdleConns(0)
+					}
+				}
+			}
+		}
+	})
+}
+
 func TestHostedBrowserPreview(t *testing.T) {
 	t.Parallel()
-	f := newBrowserHostedOrganizationFixture(t, true, "org_browser_preview", browserPreviewConfig)
+	if os.Getenv("DETENT_HOSTED_PREVIEW_CONTROL") != "" {
+		runHostedBrowserController(t)
+		return
+	}
+	inst, fixture := startHostedBrowserInstance(t, hostedBrowserOptionsFromEnv(), "")
+	encoded, err := json.MarshalIndent(fixture, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "hosted-browser-preview.json")
+	if err := os.WriteFile(path, encoded, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("Hosted browser fixture: %s", path)
+	t.Logf("Hosted browser URL: %s", fixture.URL)
+	timer := time.NewTimer(browserHostedPreviewLifetime)
+	defer timer.Stop()
+	select {
+	case <-inst.fixture.stop:
+	case <-timer.C:
+	case <-t.Context().Done():
+	}
+}
+
+func runHostedBrowserController(t *testing.T) {
+	t.Helper()
+	var (
+		mu        sync.Mutex
+		instances = make(map[string]*hostedBrowserInstance)
+		seq       atomic.Uint64
+		stop      = make(chan struct{})
+		stopOnce  sync.Once
+	)
+	var controlServer *httptest.Server
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /instances", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Name string            `json:"name"`
+			Env  map[string]string `json:"env"`
+		}
+		if r.Body != nil {
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+		}
+		opts := make(hostedBrowserOptions, len(req.Env))
+		for key, value := range req.Env {
+			if value != "" {
+				opts[key] = value
+			}
+		}
+		id := fmt.Sprintf("inst_%d", seq.Add(1))
+		stopURL := controlServer.URL + "/instances/" + id + "/stop"
+		inst, fixture := startHostedBrowserInstance(t, opts, stopURL)
+		mu.Lock()
+		instances[id] = inst
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		if err := json.NewEncoder(w).Encode(fixture); err != nil {
+			t.Error(err)
+		}
+	})
+	mux.HandleFunc("POST /instances/{id}/stop", func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		mu.Lock()
+		inst := instances[id]
+		delete(instances, id)
+		mu.Unlock()
+		if inst != nil {
+			inst.close()
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("POST /stop", func(w http.ResponseWriter, _ *http.Request) {
+		stopOnce.Do(func() { close(stop) })
+		w.WriteHeader(http.StatusNoContent)
+	})
+	controlServer = httptest.NewServer(mux)
+	defer func() {
+		mu.Lock()
+		remaining := make([]*hostedBrowserInstance, 0, len(instances))
+		for id, inst := range instances {
+			remaining = append(remaining, inst)
+			delete(instances, id)
+		}
+		mu.Unlock()
+		for _, inst := range remaining {
+			inst.close()
+		}
+		controlServer.CloseClientConnections()
+		controlServer.Close()
+	}()
+	payload := struct {
+		URL     string    `json:"url"`
+		Stop    string    `json:"stop"`
+		Expires time.Time `json:"expires"`
+	}{
+		URL:     controlServer.URL,
+		Stop:    controlServer.URL + "/stop",
+		Expires: time.Now().Add(browserHostedPreviewLifetime),
+	}
+	encoded, err := json.MarshalIndent(payload, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "hosted-browser-controller.json")
+	if err := os.WriteFile(path, encoded, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("Hosted browser controller: %s", path)
+	t.Logf("Hosted browser controller URL: %s", controlServer.URL)
+	timer := time.NewTimer(browserHostedPreviewLifetime)
+	defer timer.Stop()
+	select {
+	case <-stop:
+	case <-timer.C:
+	case <-t.Context().Done():
+	}
+}
+
+func startHostedBrowserInstance(t *testing.T, opts hostedBrowserOptions, stopURL string) (*hostedBrowserInstance, hostedBrowserFixturePayload) {
+	t.Helper()
+	configure := []func(*Config){
+		browserPreviewConfig,
+		func(cfg *Config) {
+			cfg.Deps().ConversationStreamAuthorize = 2 * time.Second
+		},
+	}
+	if opts.enabled("DETENT_HOSTED_BROWSER_RUNNER_CAPACITY") {
+		configure = append(configure, func(cfg *Config) {
+			plans := hostedplans.PilotPlans()
+			plan := plans.Plans[0]
+			plan.ID = "browser_capacity"
+			plan.Allowances["concurrent_work"] = 16
+			plans.Plans, plans.Base = []hostedplans.HostedPlan{plan}, plan.PlanReference
+			cfg.Hosted.Plans = &plans
+		})
+	}
+	f := newBrowserHostedOrganizationFixture(t, true, "org_browser_preview", configure...)
 	f.server.Config.Handler = f.sessionRefreshHandler(t, f.server.Config.Handler)
-	if os.Getenv("DETENT_HOSTED_BROWSER_SPRITES") != "" {
+	if opts.enabled("DETENT_HOSTED_BROWSER_SPRITES") {
 		f.service.config.SecretKeys = secretTestKeys(t, "1", "1")
 		f.service.config.SpritesHTTPClient = &http.Client{Transport: spritesTestTransport(func(request *http.Request) (*http.Response, error) {
 			if request.Header.Get("Authorization") != "Bearer "+spritesSecretSentinel {
@@ -49,27 +279,37 @@ func TestHostedBrowserPreview(t *testing.T) {
 			return spritesTestResponse(`{"sprites":[]}`, http.StatusOK), nil
 		})}
 	}
+	if opts.enabled("DETENT_HOSTED_BROWSER_CHAT_ORIGIN") {
+		f.chatOrigin = true
+	}
+	if opts.enabled("DETENT_HOSTED_BROWSER_UNSIGNED_MEMBER") && os.Getenv("DETENT_HOSTED_BROWSER_UNSIGNED_MEMBER") == "" {
+		user := auth.HostedUser{ID: "user_browser_unsigned", Email: "unsigned@example.test", Name: "Unsigned Member"}
+		f.provider.users[user.ID] = user
+		if _, err := f.provider.CreateMembership(t.Context(), user.ID, f.provider.organization.ID, "member"); err != nil {
+			t.Fatal(err)
+		}
+	}
 	f.seedPreview(t)
-	if os.Getenv("DETENT_HOSTED_BROWSER_BOARD_DEFAULTS") != "" {
+	if opts.enabled("DETENT_HOSTED_BROWSER_BOARD_DEFAULTS") {
 		f.seedBoardDefaults(t)
 	}
-	if os.Getenv("DETENT_HOSTED_BROWSER_GITHUB_TRIAGE") != "" {
+	if opts.enabled("DETENT_HOSTED_BROWSER_GITHUB_TRIAGE") {
 		f.seedGitHubTriage(t)
 	}
-	if os.Getenv("DETENT_HOSTED_BROWSER_WORKFLOW_REVISIONS") != "" {
+	if opts.enabled("DETENT_HOSTED_BROWSER_WORKFLOW_REVISIONS") {
 		f.seedWorkflowRevisions(t, f.project)
 		f.seedWorkflowRevisions(t, f.privateProject)
 	}
-	if os.Getenv("DETENT_HOSTED_BROWSER_ISSUE_ASK") != "" {
+	if opts.enabled("DETENT_HOSTED_BROWSER_ISSUE_ASK") {
 		f.seedIssueAsk(t)
 	}
-	if os.Getenv("DETENT_HOSTED_BROWSER_CHAT_ACTIONS") != "" {
+	if opts.enabled("DETENT_HOSTED_BROWSER_CHAT_ACTIONS") {
 		f.seedCoordinatorActions(t)
 	}
-	if os.Getenv("DETENT_HOSTED_BROWSER_CHAT_WORKFLOW") != "" {
+	if opts.enabled("DETENT_HOSTED_BROWSER_CHAT_WORKFLOW") {
 		f.seedCoordinatorWorkflow(t)
 	}
-	if os.Getenv("DETENT_HOSTED_BROWSER_CAPACITY") != "" {
+	if opts.enabled("DETENT_HOSTED_BROWSER_CAPACITY") {
 		plans := hostedplans.CapacityPlans()
 		if err := hubapi.FromFeatureError(f.service.database.plansService().ConfigurePlans(t.Context(), hostedplans.PlansInput(&hostedplans.HostedConfig{Plans: &plans}))); err != nil {
 			t.Fatal(err)
@@ -97,7 +337,7 @@ func TestHostedBrowserPreview(t *testing.T) {
 		close(done)
 		f.service.billing = &hostedBillingWorker{service: f.service, cancel: func() {}, done: done}
 	}
-	if os.Getenv("DETENT_HOSTED_BROWSER_AI_CREDITS") != "" {
+	if opts.enabled("DETENT_HOSTED_BROWSER_AI_CREDITS") {
 		plans := hostedTestPlans(t, f.service, map[string]int64{"projects": 2})
 		base := &hostedBillingProvider{snapshot: billing.Snapshot{Status: "free"}}
 		cfg := f.service.config.Hosted
@@ -110,7 +350,7 @@ func TestHostedBrowserPreview(t *testing.T) {
 		f.service.billing = &hostedBillingWorker{service: f.service, cancel: func() {}, done: done}
 	}
 
-	if os.Getenv("DETENT_HOSTED_BROWSER_CHAT_USAGE") != "" {
+	if opts.enabled("DETENT_HOSTED_BROWSER_CHAT_USAGE") {
 		err := f.service.database.RecordConversationUsage(t.Context(), ConversationUsage{OrganizationID: "org_browser_preview", ProjectID: tracker.ProjectID(f.project), ConversationID: f.conversation, TurnID: "preview-chat-usage", Provider: "openai", Model: "gpt-6-luna", Tokens: runner.AgentTokenCounts{InputTokens: 1_000_000, CachedInputTokens: 400_000, OutputTokens: 100_000, ReasoningOutputTokens: 30_000}})
 		if err != nil {
 			t.Fatal(err)
@@ -118,18 +358,14 @@ func TestHostedBrowserPreview(t *testing.T) {
 	}
 	var problemRunner runnerauth.Binding
 	var problemCredential string
-	type capacityRunner struct {
-		runnerauth.Binding
-		Credential string `json:"credential"`
-	}
-	var capacityRunners []capacityRunner
-	if os.Getenv("DETENT_HOSTED_BROWSER_RUNNER") != "" {
+	var capacityRunners []hostedBrowserCapacityRunner
+	if opts.enabled("DETENT_HOSTED_BROWSER_RUNNER") {
 		base := browserHostedOrganizationBase
 		names := []string{"Settings runner"}
-		if os.Getenv("DETENT_HOSTED_BROWSER_RUNNER_CAPACITY") != "" {
+		if opts.enabled("DETENT_HOSTED_BROWSER_RUNNER_CAPACITY") {
 			names = append(names, "Second settings runner")
 		}
-		if os.Getenv("DETENT_HOSTED_BROWSER_RUNNER_PROBLEMS") != "" {
+		if opts.enabled("DETENT_HOSTED_BROWSER_RUNNER_PROBLEMS") {
 			names = append(names, "Healthy runner")
 		}
 		for _, name := range names {
@@ -144,8 +380,8 @@ func TestHostedBrowserPreview(t *testing.T) {
 			}
 			redemption := runnerauth.Redemption{BackendIsolation: isolation.Report{"test": {isolation.Sandbox, isolation.NativeTrusted}}, Binding: binding, Credential: credential, Hostname: "test-host", DisplayName: name, Capacity: 2, Version: "test", OS: "linux", Architecture: "arm64"}
 			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, base+"/runner-enrollments/redeem", enrollment.Token, redemption), http.StatusCreated)
-			if os.Getenv("DETENT_HOSTED_BROWSER_RUNNER_CAPACITY") != "" {
-				capacityRunners = append(capacityRunners, capacityRunner{Binding: binding, Credential: credential})
+			if opts.enabled("DETENT_HOSTED_BROWSER_RUNNER_CAPACITY") {
+				capacityRunners = append(capacityRunners, hostedBrowserCapacityRunner{Binding: binding, Credential: credential})
 				stored := f.api(t, "owner", http.MethodGet, base+"/runners/"+binding.RunnerID+"/routing", nil, http.StatusOK)
 				var routing runnerauth.Runner
 				decodeHubResponse(t, stored, &routing)
@@ -155,7 +391,7 @@ func TestHostedBrowserPreview(t *testing.T) {
 				heartbeat := map[string]any{"display_name": name, "capacity": 2, "version": "test", "backend_isolation": redemption.BackendIsolation, "provider_reports": []any{provider}, "capacity_configuration": runnerauth.CapacityConfig{Revision: strings.Repeat("a", 64), LocalLimit: 2, ClientLimit: 2, RuntimeLimit: 2, Manageable: true, ObservedAt: f.service.config.Clock().UTC()}}
 				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, base+"/projects/"+f.project+"/machines/"+string(binding.MachineID)+"/heartbeat", credential, heartbeat), http.StatusOK)
 			}
-			if name == "Settings runner" && os.Getenv("DETENT_HOSTED_BROWSER_RUNNER_PROBLEMS") != "" {
+			if name == "Settings runner" && opts.enabled("DETENT_HOSTED_BROWSER_RUNNER_PROBLEMS") {
 				problemRunner, problemCredential = binding, credential
 				problem := runnerauth.NewProblem("backend_missing")
 				problem.Subject = "codex"
@@ -169,13 +405,16 @@ func TestHostedBrowserPreview(t *testing.T) {
 			}
 		}
 	}
+	inst := &hostedBrowserInstance{fixture: f}
 	var restartURL string
-	if os.Getenv("DETENT_HOSTED_BROWSER_RESTART") != "" {
+	if opts.enabled("DETENT_HOSTED_BROWSER_RESTART") {
 		controller := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodPost {
 				w.WriteHeader(http.StatusMethodNotAllowed)
 				return
 			}
+			inst.mu.Lock()
+			defer inst.mu.Unlock()
 			if r.URL.Path == "/block" {
 				backend := f.service.conversations.Config.Backend.(*fakeCoordinatorBackend)
 				backend.setRun(blockingRun(make(chan struct{}), "Working before restart"))
@@ -221,59 +460,26 @@ func TestHostedBrowserPreview(t *testing.T) {
 			w.WriteHeader(http.StatusNoContent)
 		}))
 		t.Cleanup(controller.Close)
+		inst.restart = controller
 		restartURL = controller.URL
 	}
 	accounts := make(map[string]string, len(f.cookies))
 	for account := range f.cookies {
 		accounts[account] = f.server.URL + "/__preview/account/" + account
 	}
-	fixture := struct {
-		URL               string             `json:"url"`
-		Login             string             `json:"login"`
-		Organization      string             `json:"organization"`
-		Project           string             `json:"project"`
-		PrivateProject    string             `json:"private_project"`
-		Chat              string             `json:"chat"`
-		ProjectID         string             `json:"project_id"`
-		Conversation      string             `json:"conversation"`
-		WorkItem          string             `json:"work_item"`
-		WorkerChat        string             `json:"worker_conversation"`
-		WorkerItem        string             `json:"worker_work_item"`
-		OwnerEmail        string             `json:"owner_email"`
-		Accounts          map[string]string  `json:"accounts"`
-		Stop              string             `json:"stop"`
-		Restart           string             `json:"restart,omitempty"`
-		Expires           time.Time          `json:"expires"`
-		ProblemRunner     runnerauth.Binding `json:"problem_runner"`
-		ProblemCredential string             `json:"problem_credential,omitempty"`
-		CapacityRunners   []capacityRunner   `json:"capacity_runners,omitempty"`
-		PolicyID          string             `json:"policy_id"`
-	}{
+	if stopURL == "" {
+		stopURL = f.server.URL + "/__preview/stop"
+	}
+	fixture := hostedBrowserFixturePayload{
 		URL: f.server.URL, Login: f.server.URL + "/login", Organization: f.server.URL + "/organization",
 		Project: f.server.URL + "/projects/" + f.project, PrivateProject: f.server.URL + "/projects/" + f.privateProject,
 		Chat: f.server.URL + "/chat", ProjectID: f.project, Conversation: f.conversation, WorkItem: f.workItem,
 		WorkerChat: f.workerChat, WorkerItem: f.workerItem,
-		OwnerEmail: browserHostedOwnerEmail, Accounts: accounts, Stop: f.server.URL + "/__preview/stop", Expires: time.Now().Add(browserHostedPreviewLifetime),
+		OwnerEmail: browserHostedOwnerEmail, Accounts: accounts, Stop: stopURL, Expires: time.Now().Add(browserHostedPreviewLifetime),
 		ProblemRunner: problemRunner, ProblemCredential: problemCredential, Restart: restartURL,
 		CapacityRunners: capacityRunners, PolicyID: hubTestPolicy().ID,
 	}
-	encoded, err := json.MarshalIndent(fixture, "", "  ")
-	if err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(t.TempDir(), "hosted-browser-preview.json")
-	if err := os.WriteFile(path, encoded, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Logf("Hosted browser fixture: %s", path)
-	t.Logf("Hosted browser URL: %s", f.server.URL)
-	timer := time.NewTimer(browserHostedPreviewLifetime)
-	defer timer.Stop()
-	select {
-	case <-f.stop:
-	case <-timer.C:
-	case <-t.Context().Done():
-	}
+	return inst, fixture
 }
 
 func (f *browserHostedFixture) seedBoardDefaults(t *testing.T) {

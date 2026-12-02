@@ -2,6 +2,7 @@ const { defineConfig } = require("@playwright/test");
 
 module.exports = defineConfig({
   testDir: "./tests/visual",
+  globalSetup: "./tests/visual/global-setup.js",
   outputDir: "./tmp/playwright-results",
   fullyParallel: true,
   workers: 4,
