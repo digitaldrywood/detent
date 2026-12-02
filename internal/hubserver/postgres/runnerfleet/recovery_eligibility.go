@@ -1,9 +1,11 @@
-package postgres
+package runnerfleet
 
 import (
 	"context"
 	"fmt"
+	"time"
 
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgcore"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -14,13 +16,9 @@ const recordedRunnerTransition = `SELECT 1 FROM (SELECT ev.actor_kind, ev.event_
   AND ev.type='workflow.transitioned' ORDER BY ev.sequence DESC LIMIT 1) lane
  WHERE lane.actor_kind='runner' AND (lane.event_revision=0 OR lane.event_revision=i.revision)`
 
-func (s *session) RunnerRecoveryEligibility(ctx context.Context, project tracker.ProjectID, item tracker.NativeWorkItemID) (bool, error) {
-	now, err := s.leaseTime(ctx)
-	if err != nil {
-		return false, err
-	}
+func RunnerRecoveryEligibility(ctx context.Context, tx pgcore.Transaction, project tracker.ProjectID, item tracker.NativeWorkItemID, now time.Time) (bool, error) {
 	var eligible bool
-	err = s.db.QueryRow(ctx, fmt.Sprintf(`SELECT NOT i.archived
+	err := tx.DB.QueryRow(ctx, fmt.Sprintf(`SELECT NOT i.archived
  AND COALESCE(NOT ws.terminal,false)
  AND (ws.dispatchable OR %s OR EXISTS (
   SELECT 1 FROM leases l WHERE l.organization_id=i.organization_id AND l.issue_id=i.id
@@ -34,6 +32,6 @@ func (s *session) RunnerRecoveryEligibility(ctx context.Context, project tracker
   AND (blocker_state.name IS NULL OR NOT blocker_state.terminal)))
  FROM issues i JOIN projects p ON p.organization_id=i.organization_id AND p.id=i.project_id
  LEFT JOIN project_workflow_states ws ON ws.organization_id=i.organization_id AND ws.project_id=i.project_id AND ws.name=i.workflow_state_name
- WHERE i.organization_id=$1 AND i.project_id=$2 AND i.native_id=$3 AND (p.profile='native' OR (p.profile='github_compatible' AND EXISTS(SELECT 1 FROM project_settings settings JOIN issue_claim_facts facts ON facts.organization_id=settings.organization_id AND facts.project_id=settings.project_id AND facts.work_item_id=i.native_id WHERE settings.organization_id=p.organization_id AND settings.project_id=p.id AND settings.repository_enabled AND lower(facts.repository)=lower(settings.repository)))) AND p.deleted_at IS NULL`, recordedRecoveryCandidate), s.organization, project, item, now).Scan(&eligible)
-	return eligible, mapError(ctx, err)
+ WHERE i.organization_id=$1 AND i.project_id=$2 AND i.native_id=$3 AND (p.profile='native' OR (p.profile='github_compatible' AND EXISTS(SELECT 1 FROM project_settings settings JOIN issue_claim_facts facts ON facts.organization_id=settings.organization_id AND facts.project_id=settings.project_id AND facts.work_item_id=i.native_id WHERE settings.organization_id=p.organization_id AND settings.project_id=p.id AND settings.repository_enabled AND lower(facts.repository)=lower(settings.repository)))) AND p.deleted_at IS NULL`, recordedRecoveryCandidate), tx.Organization, project, item, now).Scan(&eligible)
+	return eligible, pgcore.MapError(ctx, err)
 }

@@ -12,6 +12,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgquery"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/runnerevents"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/runnerfleet"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/pgtransport"
@@ -51,7 +52,7 @@ func (r *Repository) runnerEventCommand(ctx context.Context, org tracker.Organiz
 		lock = " FOR UPDATE"
 	}
 	var identity runnerstore.Identity
-	b.Queue(runnerIdentitySelect+`token_id=$2`+lock, org, credentialID).QueryRow(func(row pgx.Row) error { var err error; identity, err = scanRunnerIdentity(ctx, row); return err })
+	b.Queue(runnerfleet.IdentitySelect+`token_id=$2`+lock, org, credentialID).QueryRow(func(row pgx.Row) error { var err error; identity, err = runnerfleet.ScanIdentity(ctx, row); return err })
 	lock = s.accessLock()
 	var credential accessstore.Credential
 	b.Queue(`SELECT organization_id,id,name,token_hash,token_fingerprint,scope,native_only,created_at,updated_at,rotated_at,revoked_at,expires_at,last_used_at,hosted_user_id,hosted_membership_id,operator_key_scope,operator_project_access,key_kind FROM api_tokens WHERE organization_id=$1 AND id=$2`+lock, org, credentialID).QueryRow(func(row pgx.Row) error {

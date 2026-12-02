@@ -17,6 +17,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgquery"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/reportrecords"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/runnerevents"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/runnerfleet"
 	"github.com/digitaldrywood/detent/internal/hubserver/reportstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/runnersession"
@@ -173,9 +174,9 @@ func (runnerEventHost) ReportEventProjectionFields(p *reportstore.EventProjectio
 }
 
 func (runnerEventHost) RunnerSessionColumns() string {
-	return runnerSessionColumns
+	return runnerfleet.SessionColumns
 }
 
 func (runnerEventHost) ScanRunnerSession(row interface{ Scan(...any) error }) (runnersession.Record, error) {
-	return scanRunnerSession(row)
+	return runnerfleet.ScanSession(row)
 }

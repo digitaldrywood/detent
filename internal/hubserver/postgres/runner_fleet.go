@@ -4,18 +4,48 @@ import (
 	"context"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
+
 	"github.com/digitaldrywood/detent/internal/hostmetrics"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/runnerfleet"
 	"github.com/digitaldrywood/detent/internal/hubserver/reportstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
+	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
+	"github.com/digitaldrywood/detent/internal/runnersession"
 	"github.com/digitaldrywood/detent/internal/skills"
+	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspacesession"
 )
+
+const activeRunnerCredentialSQL = runnerfleet.ActiveRunnerCredentialSQL
+
+func (s *session) heartbeatIdentity(ctx context.Context) *runnerstore.Identity {
+	if locked, ok := ctx.Value(runnerHeartbeatIdentityKey{}).(runnerHeartbeatIdentity); ok && locked.session == s {
+		return locked.identity
+	}
+	return nil
+}
+
+func (s *session) runnerIdentityRow(ctx context.Context, predicate string, value any) (runnerstore.Identity, error) {
+	return runnerfleet.RunnerIdentityRow(ctx, s.transactionHandle(), s.readOnly, s.heartbeatIdentity(ctx), predicate, value)
+}
+
+func updateOwned(ctx context.Context, result pgconn.CommandTag, err error) error {
+	if err != nil {
+		return mapError(ctx, err)
+	}
+	count := result.RowsAffected()
+	if count != 1 {
+		return corestore.ErrNotFound
+	}
+	return nil
+}
 
 func (s *session) ProjectSourceRecoveryPage(ctx context.Context, project tracker.ProjectID, after string, limit int, now time.Time) (runnerstore.SourceRecoveryPage, error) {
 	return runnerfleet.ProjectSourceRecoveryPage(ctx, s.transactionHandle(), project, after, limit, now)
@@ -245,3 +275,244 @@ func (s *session) RunnerRepositoryLists(ctx context.Context, limit int) (map[str
 func (s *session) ReadRunnerCapacityFacts(ctx context.Context, query reportstore.RunnerCapacityQuery) (reportstore.RunnerCapacityFacts, error) {
 	return runnerfleet.ReadRunnerCapacityFacts(ctx, s.transactionHandle(), query)
 }
+
+func (s *session) SetAttemptClaimFacts(ctx context.Context, facts leasestore.AttemptClaimFacts) error {
+	return runnerfleet.SetAttemptClaimFacts(ctx, s.transactionHandle(), s.readOnly, facts)
+}
+
+var _ leasestore.ClaimFactsWriter = (*session)(nil)
+
+func (s *session) RunnerRecoveryEligibility(ctx context.Context, project tracker.ProjectID, item tracker.NativeWorkItemID) (bool, error) {
+	now, err := s.leaseTime(ctx)
+	if err != nil {
+		return false, err
+	}
+	return runnerfleet.RunnerRecoveryEligibility(ctx, s.transactionHandle(), project, item, now)
+}
+
+func (s *session) RunnerReportedDependencies(ctx context.Context, project tracker.ProjectID, item tracker.NativeWorkItemID, targets []tracker.NativeWorkItemID) (map[tracker.NativeWorkItemID]bool, error) {
+	return runnerfleet.RunnerReportedDependencies(ctx, s.transactionHandle(), project, item, targets)
+}
+
+func (s *session) RunnerSessionTime(ctx context.Context) (time.Time, error) {
+	return s.leaseTime(ctx)
+}
+
+func (s *session) RunnerSession(ctx context.Context, project tracker.ProjectID, id int64) (runnersession.Record, error) {
+	return runnerfleet.RunnerSession(ctx, s.transactionHandle(), project, id)
+}
+
+func (s *session) FindRunnerSession(ctx context.Context, project tracker.ProjectID, issue, attempt string, lookup store.AgentResumeLookup) (runnersession.Record, error) {
+	return runnerfleet.FindRunnerSession(ctx, s.transactionHandle(), project, issue, attempt, lookup)
+}
+
+func (s *session) CreateRunnerSession(ctx context.Context, record runnersession.Record, history runnersession.History) (runnersession.Record, error) {
+	return runnerfleet.CreateRunnerSession(ctx, s.transactionHandle(), record, history)
+}
+
+func (s *session) UpdateRunnerSession(ctx context.Context, record runnersession.Record, history runnersession.History) (int64, error) {
+	return runnerfleet.UpdateRunnerSession(ctx, s.transactionHandle(), record, history)
+}
+
+func (s *session) RunnerSessionProcesses(ctx context.Context, project tracker.ProjectID, machine, attempt string, sessionIDs []int64, limit int) ([]runnersession.Record, error) {
+	return runnerfleet.RunnerSessionProcesses(ctx, s.transactionHandle(), project, machine, attempt, sessionIDs, limit)
+}
+
+func (s *session) RunnerSessionHistory(ctx context.Context, project tracker.ProjectID, id, after int64, limit int) ([]runnersession.History, error) {
+	return runnerfleet.RunnerSessionHistory(ctx, s.transactionHandle(), project, id, after, limit)
+}
+
+func (s *session) recordRunnerTokenUsage(ctx context.Context, attempt leasestore.Attempt, usage []tracker.NativeUsage) error {
+	return runnerfleet.RecordRunnerTokenUsage(ctx, s.transactionHandle(), attempt, usage)
+}
+
+func (s *session) RunnerTokenSpend(ctx context.Context, project tracker.ProjectID, issue string, day *time.Time, reporter *string) (store.TokenSpend, error) {
+	return runnerfleet.RunnerTokenSpend(ctx, s.transactionHandle(), project, issue, day, reporter)
+}
+
+func (s *session) AccountRunnerTokenUsage(ctx context.Context, expected leasestore.Attempt, usage []tracker.NativeUsage) error {
+	return runnerfleet.AccountRunnerTokenUsage(ctx, s.transactionHandle(), s.lockAttemptScope, expected, usage)
+}
+
+func (s *session) RunnerModelTokenQuantiles(ctx context.Context, project tracker.ProjectID, query store.ModelTokenQuantileQuery, reporter *string) (store.ModelTokenQuantiles, error) {
+	return runnerfleet.RunnerModelTokenQuantiles(ctx, s.transactionHandle(), project, query, reporter)
+}
+
+func (s *session) RunnerEnrollmentByTokenHash(ctx context.Context, hash string) (runnerstore.Enrollment, error) {
+	return runnerfleet.RunnerEnrollmentByTokenHash(ctx, s.transactionHandle(), s.readOnly, hash)
+}
+
+func (s *session) RunnerEnrollment(ctx context.Context, id string) (runnerstore.Enrollment, error) {
+	return runnerfleet.RunnerEnrollment(ctx, s.transactionHandle(), s.readOnly, id)
+}
+
+func (s *session) RunnerIdentity(ctx context.Context, id string) (runnerstore.Identity, error) {
+	return runnerfleet.RunnerIdentity(ctx, s.transactionHandle(), s.readOnly, s.heartbeatIdentity(ctx), id)
+}
+
+func (s *session) RunnerIdentityByCredential(ctx context.Context, id string) (runnerstore.Identity, error) {
+	return runnerfleet.RunnerIdentityByCredential(ctx, s.transactionHandle(), s.readOnly, s.heartbeatIdentity(ctx), id)
+}
+
+func (s *session) RunnerForLease(ctx context.Context, leaseID string) (runnerstore.Identity, error) {
+	return runnerfleet.RunnerForLease(ctx, s.transactionHandle(), s.readOnly, s.heartbeatIdentity(ctx), leaseID)
+}
+
+func (s *session) RunnerProjects(ctx context.Context, runnerID string, limit int) ([]tracker.ProjectID, error) {
+	return runnerfleet.RunnerProjects(ctx, s.transactionHandle(), s.readOnly, s.heartbeatIdentity(ctx), runnerID, limit)
+}
+
+func (s *session) RunnerProjectAuthorized(ctx context.Context, runnerID string, project tracker.ProjectID, now time.Time) (bool, error) {
+	return runnerfleet.RunnerProjectAuthorized(ctx, s.transactionHandle(), runnerID, project, now)
+}
+
+func (s *session) RunnerActiveLeaseIDs(ctx context.Context, runnerID string, now time.Time, limit int) ([]string, error) {
+	return runnerfleet.RunnerActiveLeaseIDs(ctx, s.transactionHandle(), runnerID, now, limit)
+}
+
+func (s *session) RunnerUnreleasedLeaseProjects(ctx context.Context, runnerID, afterLeaseID string, limit int) (runnerstore.LeaseProjectPage, error) {
+	return runnerfleet.RunnerUnreleasedLeaseProjects(ctx, s.transactionHandle(), s.readOnly, s.heartbeatIdentity(ctx), runnerID, afterLeaseID, limit)
+}
+
+func (s *session) RunnerHasActiveLease(ctx context.Context, runnerID string, now time.Time) (bool, error) {
+	return runnerfleet.RunnerHasActiveLease(ctx, s.transactionHandle(), runnerID, now)
+}
+
+func (s *session) RunnerProjectUsage(ctx context.Context, runnerID string, project tracker.ProjectID, now time.Time) (int64, int64, error) {
+	return runnerfleet.RunnerProjectUsage(ctx, s.transactionHandle(), runnerID, project, now)
+}
+
+func (s *session) RunnerBindingAvailable(ctx context.Context, runnerID string, machineID tracker.MachineID, shared bool) error {
+	return runnerfleet.RunnerBindingAvailable(ctx, s.transactionHandle(), runnerID, machineID, shared)
+}
+
+func (s *session) RunnerIdentityByMachine(ctx context.Context, machine tracker.MachineID, limit int) ([]runnerstore.Identity, error) {
+	return runnerfleet.RunnerIdentityByMachine(ctx, s.transactionHandle(), s.readOnly, s.heartbeatIdentity(ctx), machine, limit)
+}
+
+func (s *session) RunnerIdentities(ctx context.Context, limit int) ([]runnerstore.Identity, error) {
+	return runnerfleet.RunnerIdentities(ctx, s.transactionHandle(), s.readOnly, s.heartbeatIdentity(ctx), limit)
+}
+
+func (s *session) RunnerUpdateProjectionPage(ctx context.Context, cursor runnerstore.UpdateProjectionCursor, limit int) ([]runnerstore.UpdateProjection, error) {
+	return runnerfleet.RunnerUpdateProjectionPage(ctx, s.transactionHandle(), cursor, limit)
+}
+
+func (s *session) RunnerRepositoryList(ctx context.Context, runnerID string) (runnerstore.RepositoryList, error) {
+	return runnerfleet.RunnerRepositoryList(ctx, s.transactionHandle(), runnerID)
+}
+
+func (s *session) RunnerRepositories(ctx context.Context, runnerID string, limit int) ([]runnerstore.Repository, error) {
+	return runnerfleet.RunnerRepositories(ctx, s.transactionHandle(), runnerID, limit)
+}
+
+func (s *session) RunnerProjectObservation(ctx context.Context, runnerID string, project tracker.ProjectID, issueID string) (runnerstore.ProjectObservation, []runnerstore.ProjectDiagnosticAttempt, error) {
+	return runnerfleet.RunnerProjectObservation(ctx, s.transactionHandle(), runnerID, project, issueID)
+}
+
+func (s *session) RunnerProjectObservationRunners(ctx context.Context, project tracker.ProjectID, now time.Time, limit int) ([]string, bool, error) {
+	return runnerfleet.RunnerProjectObservationRunners(ctx, s.transactionHandle(), project, now, limit)
+}
+
+func (s *session) CreateRunnerEnrollment(ctx context.Context, row runnerstore.Enrollment) error {
+	return runnerfleet.CreateRunnerEnrollment(ctx, s.transactionHandle(), row)
+}
+
+func (s *session) RevokeRunnerEnrollment(ctx context.Context, id string, at time.Time) error {
+	return runnerfleet.RevokeRunnerEnrollment(ctx, s.transactionHandle(), id, at)
+}
+
+func (s *session) RedeemRunnerEnrollment(ctx context.Context, id, runnerID string, machineID tracker.MachineID, at time.Time) error {
+	return runnerfleet.RedeemRunnerEnrollment(ctx, s.transactionHandle(), id, runnerID, machineID, at)
+}
+
+func (s *session) CreateRunnerIdentity(ctx context.Context, row runnerstore.Identity) error {
+	return runnerfleet.CreateRunnerIdentity(ctx, s.transactionHandle(), row)
+}
+
+func (s *session) ReplaceRunnerProjectObservation(ctx context.Context, row runnerstore.ProjectObservation, attempts []runnerstore.ProjectDiagnosticAttempt) error {
+	return runnerfleet.ReplaceRunnerProjectObservation(ctx, s.transactionHandle(), row, attempts)
+}
+
+func (s *session) RunnerProviderCatalog(ctx context.Context, projects []tracker.ProjectID, now time.Time) ([]runnerstore.ProviderCatalogModel, error) {
+	return runnerfleet.RunnerProviderCatalog(ctx, s.transactionHandle(), projects, now)
+}
+
+func (s *session) RunnerProviderReports(ctx context.Context, runnerID string) ([]providercapacity.Report, error) {
+	return runnerfleet.RunnerProviderReports(ctx, s.transactionHandle(), runnerID)
+}
+
+func (s *session) LockRunnerProviderAccount(ctx context.Context, key runnerstore.ProviderAccountKey, now time.Time) (runnerstore.ProviderAccountCapacity, error) {
+	return runnerfleet.LockRunnerProviderAccount(ctx, s.transactionHandle(), key, now)
+}
+
+func (s *session) RunnerProviderAccount(ctx context.Context, key runnerstore.ProviderAccountKey, now time.Time) (runnerstore.ProviderAccountCapacity, error) {
+	return runnerfleet.RunnerProviderAccount(ctx, s.transactionHandle(), key, now)
+}
+
+func (s *session) ReplaceRunnerProviderReports(ctx context.Context, runnerID string, reports []providercapacity.Report) error {
+	return runnerfleet.ReplaceRunnerProviderReports(ctx, s.transactionHandle(), s.readOnly, s.heartbeatIdentity(ctx), runnerID, reports)
+}
+
+func (s *session) UpdateRunnerCapacityConfig(ctx context.Context, runnerID string, config runnerauth.CapacityConfig) error {
+	return runnerfleet.UpdateRunnerCapacityConfig(ctx, s.transactionHandle(), runnerID, config)
+}
+
+func (s *session) AssignRunnerLease(ctx context.Context, row runnerstore.LeaseAssignment) error {
+	return runnerfleet.AssignRunnerLease(ctx, s.transactionHandle(), s.readOnly, s.heartbeatIdentity(ctx), row)
+}
+
+func (s *session) UpdateRunnerIdentity(ctx context.Context, row runnerstore.Identity) error {
+	return runnerfleet.UpdateRunnerIdentity(ctx, s.transactionHandle(), row)
+}
+
+func (s *session) UpdateRunnerRouting(ctx context.Context, expectedRevision int64, row runnerstore.Identity) error {
+	return runnerfleet.UpdateRunnerRouting(ctx, s.transactionHandle(), expectedRevision, row)
+}
+
+func (s *session) RemoveRunnerIdentity(ctx context.Context, id string, at time.Time) error {
+	return runnerfleet.RemoveRunnerIdentity(ctx, s.transactionHandle(), id, at)
+}
+
+func (s *session) RecordRunnerIdentityEvent(ctx context.Context, row runnerstore.Event) error {
+	return runnerfleet.RecordRunnerIdentityEvent(ctx, s.transactionHandle(), row)
+}
+
+func (s *session) RequestRunnerRepositories(ctx context.Context, runnerID, requestID string) error {
+	return runnerfleet.RequestRunnerRepositories(ctx, s.transactionHandle(), runnerID, requestID)
+}
+
+func (s *session) ReplaceRunnerRepositories(ctx context.Context, list runnerstore.RepositoryList, repositories []runnerstore.Repository) error {
+	return runnerfleet.ReplaceRunnerRepositories(ctx, s.transactionHandle(), list, repositories)
+}
+
+func (s *session) RunnerBackendIsolation(ctx context.Context, runnerID string) (isolation.Report, error) {
+	return runnerfleet.RunnerBackendIsolation(ctx, s.transactionHandle(), runnerID)
+}
+
+func (s *session) ReplaceRunnerBackendIsolation(ctx context.Context, runnerID string, report isolation.Report) error {
+	return runnerfleet.ReplaceRunnerBackendIsolation(ctx, s.transactionHandle(), s.readOnly, s.heartbeatIdentity(ctx), runnerID, report)
+}
+
+func (s *session) RunnerSpriteMembershipByEnrollment(ctx context.Context, enrollmentID string) (runnerstore.SpriteMembership, error) {
+	return runnerfleet.RunnerSpriteMembershipByEnrollment(ctx, s.transactionHandle(), enrollmentID)
+}
+
+func (s *session) CreateRunnerSpriteMembership(ctx context.Context, row runnerstore.SpriteMembership) error {
+	return runnerfleet.CreateRunnerSpriteMembership(ctx, s.transactionHandle(), row)
+}
+
+func (s *session) UpdateRunnerSpriteMembership(ctx context.Context, row runnerstore.SpriteMembership) error {
+	return runnerfleet.UpdateRunnerSpriteMembership(ctx, s.transactionHandle(), row)
+}
+
+func (s *session) RunnerHasUnreleasedLease(ctx context.Context, runnerID string) (bool, error) {
+	return runnerfleet.RunnerHasUnreleasedLease(ctx, s.transactionHandle(), runnerID)
+}
+
+func (s *session) RunnerHasUnreleasedProjectLease(ctx context.Context, runnerID string, project tracker.ProjectID) (bool, error) {
+	return runnerfleet.RunnerHasUnreleasedProjectLease(ctx, s.transactionHandle(), runnerID, project)
+}
+
+var _ runnerstore.Reader = (*session)(nil)
+var _ runnerstore.Writer = (*session)(nil)

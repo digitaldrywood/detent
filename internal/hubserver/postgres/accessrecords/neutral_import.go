@@ -1,4 +1,4 @@
-package postgres
+package accessrecords
 
 import (
 	"context"
@@ -10,13 +10,15 @@ import (
 	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgcore"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgquery"
 	"github.com/digitaldrywood/detent/internal/mutation"
 	"github.com/digitaldrywood/detent/internal/storagecatalog"
 )
 
 func (i *AccessImporter) pinNeutralAccessSource(ctx context.Context) error {
 	source := i.source.neutral
-	if err := i.repository.PinCoreImportSource(ctx, i.organization, source.Identity().SourceSHA256, i.source.Objects); err != nil {
+	if err := i.host.PinCoreImportSource(ctx, i.organization, source.Identity().SourceSHA256, i.source.Objects); err != nil {
 		return err
 	}
 	manifest, err := json.Marshal(source.Manifest())
@@ -38,16 +40,15 @@ func (i *AccessImporter) pinNeutralAccessSource(ctx context.Context) error {
 	if len(rows) != 1 {
 		return storagecatalog.ErrOrganization
 	}
-	err = i.repository.transaction(ctx, i.organization, corestore.Background, false, func(s *session) error {
-		if err := i.validateOrganization(ctx, s, rows[0]); err != nil {
+	err = i.host.Transaction(ctx, i.organization, false, func(tx pgcore.Transaction, session ImportSessionHost) error {
+		if err := i.validateOrganization(ctx, tx, rows[0]); err != nil {
 			return err
 		}
 		identity := source.Identity()
-		if _, err := s.BindNeutralImportSource(ctx, BindNeutralImportSourceInput{OrganizationID: i.organization, SourceID: identity.SourceID, SchemaVersion: int64(identity.SchemaVersion), Checksum: source.Digest(), SchemaDigest: artifact.Digest(schema), VerifiedAt: time.Now().UTC()}); err != nil {
+		if err := session.BindNeutralImportSource(ctx, pgquery.BindNeutralImportSourceParams{OrganizationID: i.organization, SourceID: identity.SourceID, SchemaVersion: int64(identity.SchemaVersion), Checksum: source.Digest(), SchemaDigest: artifact.Digest(schema), VerifiedAt: time.Now().UTC()}); err != nil {
 			return err
 		}
-		_, err := s.PutReceipt(ctx, receipt)
-		return err
+		return session.PutReceipt(ctx, receipt)
 	})
 	if errors.Is(err, corestore.ErrRevisionConflict) {
 		return mutation.ErrConflict

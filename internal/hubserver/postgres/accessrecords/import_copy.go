@@ -1,4 +1,4 @@
-package postgres
+package accessrecords
 
 import (
 	"context"
@@ -19,21 +19,19 @@ type AccessCopyImportSource struct {
 	Objects        attachment.DetailStore
 }
 
-func (r *Repository) ImportAccessCopy(ctx context.Context, source AccessCopyImportSource) (int64, error) {
-	return r.importAccessCopy(ctx, source, false)
+func ImportAccessCopy(ctx context.Context, host ImportHost, source AccessCopyImportSource) (int64, error) {
+	return importAccessCopy(ctx, host, source, false)
 }
 
-func (r *Repository) InitializeAccessCopyOrganization(ctx context.Context, source AccessCopyImportSource) error {
-	_, err := r.importAccessCopy(ctx, source, true)
+func InitializeAccessCopyOrganization(ctx context.Context, host ImportHost, source AccessCopyImportSource) error {
+	_, err := importAccessCopy(ctx, host, source, true)
 	return err
 }
 
-func (r *Repository) importAccessCopy(ctx context.Context, source AccessCopyImportSource, organizationOnly bool) (int64, error) {
+func importAccessCopy(ctx context.Context, host ImportHost, source AccessCopyImportSource, organizationOnly bool) (int64, error) {
 	if source.CopyPath != "" {
 		return 0, neutralimport.ErrInvalid
-
 	}
-
 	if source.BundlePath == "" || source.OrganizationID == "" || source.Objects == nil {
 		return 0, ErrAccessImport
 	}
@@ -56,7 +54,7 @@ func (r *Repository) importAccessCopy(ctx context.Context, source AccessCopyImpo
 		input.Catalog = source.Catalog
 		input.Source = storagecatalog.Source{Schema: "hub_copy", Store: "hub", CatalogVersion: source.Catalog.Version, OrganizationID: string(source.OrganizationID)}
 		input.Schema, input.Objects = schema, source.Objects
-		importer, err := r.NewAccessImporter(ctx, input)
+		importer, err := NewAccessImporter(ctx, host, input)
 		if err != nil {
 			return err
 		}

@@ -12,6 +12,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgquery"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/runnerfleet"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/pgtransport"
@@ -52,7 +53,7 @@ func (r *Repository) writeRunnerCommand(ctx context.Context, organization tracke
 	}
 	defer release()
 	initial := new(pgx.Batch)
-	initial.Queue(runnerIdentitySelect+`token_id=$2 FOR UPDATE`, organization, credentialID)
+	initial.Queue(runnerfleet.IdentitySelect+`token_id=$2 FOR UPDATE`, organization, credentialID)
 	if preload {
 		initial.Queue(`SELECT ARRAY[COALESCE(r.request_id,''),COALESCE(r.reason,'')],ARRAY[r.runner_id IS NOT NULL,COALESCE(r.pending,false),
  EXISTS(SELECT 1 FROM runner_update_desired WHERE organization_id=$1 AND runner_id=$2) OR EXISTS(SELECT 1 FROM runner_update_observations WHERE organization_id=$1 AND runner_id=$2),
@@ -67,7 +68,7 @@ func (r *Repository) writeRunnerCommand(ctx context.Context, organization tracke
 		return mapError(ctx, err)
 	}
 	defer func() { resultErr = errors.Join(resultErr, mapError(ctx, tx.Rollback(ctx))) }()
-	identity, err := scanRunnerIdentity(ctx, results.QueryRow())
+	identity, err := runnerfleet.ScanIdentity(ctx, results.QueryRow())
 	if err != nil {
 		if errors.Is(err, corestore.ErrNotFound) {
 			err = accessstore.ErrDenied
@@ -94,7 +95,7 @@ func (r *Repository) writeRunnerCommand(ctx context.Context, organization tracke
 		}
 		return err
 	}
-	h.identity.ProjectIDs, err = h.runnerRoutingProjects(ctx, &h.identity, runnerstore.MaxRunnerProjectList)
+	h.identity.ProjectIDs, err = runnerfleet.RoutingProjects(ctx, h.transactionHandle(), &h.identity, runnerstore.MaxRunnerProjectList)
 	if err != nil {
 		return err
 	}
@@ -264,11 +265,11 @@ func (h *runnerHeartbeatSession) UpdateRunnerRouting(ctx context.Context, revisi
 	if row.RunnerID != h.identity.RunnerID {
 		return nil
 	}
-	current, err := scanRunnerIdentity(ctx, h.db.QueryRow(ctx, runnerIdentitySelect+`runner_id=$2`, h.organization, row.RunnerID))
+	current, err := runnerfleet.ScanIdentity(ctx, h.db.QueryRow(ctx, runnerfleet.IdentitySelect+`runner_id=$2`, h.organization, row.RunnerID))
 	if err != nil {
 		return err
 	}
-	current.ProjectIDs, err = h.runnerRoutingProjects(ctx, &current, runnerstore.MaxRunnerProjectList)
+	current.ProjectIDs, err = runnerfleet.RoutingProjects(ctx, h.transactionHandle(), &current, runnerstore.MaxRunnerProjectList)
 	if err != nil {
 		return err
 	}
@@ -323,13 +324,13 @@ func (r *Repository) ReadRunnerHeartbeatSnapshot(ctx context.Context, organizati
 		if now.IsZero() {
 			return corestore.ErrInvalidPage
 		}
-		columns, _, ok := strings.Cut(strings.TrimPrefix(runnerIdentitySelect, "SELECT "), " FROM ")
+		columns, _, ok := strings.Cut(strings.TrimPrefix(runnerfleet.IdentitySelect, "SELECT "), " FROM ")
 		if !ok {
 			return corestore.ErrInvalidPage
 		}
 		query := "SELECT r." + strings.ReplaceAll(columns, ",", ",r.") + `,c.organization_id,c.id,c.name,c.token_hash,c.token_fingerprint,c.scope,c.native_only,c.created_at,c.updated_at,c.rotated_at,c.revoked_at,c.expires_at,c.last_used_at,c.hosted_user_id,c.hosted_membership_id,c.operator_key_scope,c.operator_project_access,c.key_kind FROM runner_identities r JOIN api_tokens c ON c.organization_id=r.organization_id AND c.id=r.token_id WHERE r.organization_id=$1 AND r.token_id=$2 AND r.runner_id=$3`
 		var credential accessstore.Credential
-		identity, err := scanRunnerIdentity(ctx, runnerHeartbeatCredentialRow{Row: s.db.QueryRow(ctx, query, organization, credentialID, runnerID), credential: &credential})
+		identity, err := runnerfleet.ScanIdentity(ctx, runnerHeartbeatCredentialRow{Row: s.db.QueryRow(ctx, query, organization, credentialID, runnerID), credential: &credential})
 		if err != nil {
 			return err
 		}
@@ -359,7 +360,7 @@ func (h *runnerHeartbeatSnapshot) RunnerProjectAuthorized(ctx context.Context, r
 }
 
 func (h *runnerHeartbeatSnapshot) readSnapshotRows(ctx context.Context) error {
-	query := `WITH routing AS MATERIALIZED (` + runnerRoutingProjectsSQL + `), slots AS MATERIALIZED (
+	query := `WITH routing AS MATERIALIZED (` + runnerfleet.RoutingProjectsSQL + `), slots AS MATERIALIZED (
  SELECT l.lease_id,COALESCE(a.runner_id,'') AS runner_id FROM leases l
  LEFT JOIN runner_lease_assignments a ON a.organization_id=l.organization_id AND a.lease_id=l.lease_id
  WHERE l.organization_id=$1 AND l.machine_id=$8 AND l.released_at IS NULL AND l.expires_at>$9
@@ -368,7 +369,7 @@ func (h *runnerHeartbeatSnapshot) readSnapshotRows(ctx context.Context) error {
  SELECT kind,ARRAY[key,value] AS keys,ARRAY[number::bigint] AS counts,ARRAY[]::boolean[] AS flags,ARRAY[]::timestamptz[] AS instants FROM routing
  UNION ALL
  SELECT 5,ARRAY[m.id,m.hostname,m.display_name,m.version,m.sprite_name,COALESCE(policy.policy_id,''),COALESCE(repositories.request_id,''),COALESCE(repositories.reason,'')],ARRAY[m.capacity],
- ARRAY[EXISTS (` + strings.NewReplacer("$3", "$7", "$4", "$9").Replace(runnerProjectAuthorizedSQL) + `),
+ ARRAY[EXISTS (` + strings.NewReplacer("$3", "$7", "$4", "$9").Replace(runnerfleet.ProjectAuthorizedSQL) + `),
  repositories.runner_id IS NOT NULL,COALESCE(repositories.pending,false),
  EXISTS(SELECT 1 FROM runner_update_desired WHERE organization_id=$1 AND runner_id=$2) OR EXISTS(SELECT 1 FROM runner_update_observations WHERE organization_id=$1 AND runner_id=$2),
  EXISTS(SELECT 1 FROM runner_urgent_updates WHERE organization_id=$1)],ARRAY[m.sprite_woken_at,m.sprite_wake_failed_at,repositories.listed_at]

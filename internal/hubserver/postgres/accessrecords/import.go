@@ -1,4 +1,4 @@
-package postgres
+package accessrecords
 
 import (
 	"bytes"
@@ -22,6 +22,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/neutralimport"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgcore"
 	"github.com/digitaldrywood/detent/internal/storagecatalog"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -46,7 +47,7 @@ type AccessImportProgress struct {
 }
 
 type AccessImporter struct {
-	repository   *Repository
+	host         ImportHost
 	source       AccessImportSource
 	binding      *storagecatalog.Binding
 	digest       string
@@ -129,7 +130,7 @@ var accessImportTransforms = map[string]map[string]accessImportTransform{
 	"hosted_audit":                 {"mutation_json": {name: "archive-json", targets: []storagecatalog.Target{{Table: "public.hosted_audit", Column: "mutation_object_key", Type: "text"}, {Table: "public.hosted_audit", Column: "mutation_sha256", Type: "text"}, {Table: "public.hosted_audit", Column: "mutation_bytes", Type: "bigint"}, {Table: "public.hosted_audit", Column: "mutation_content_bytes", Type: "bigint"}, {Table: "public.hosted_audit", Column: "mutation_format_version", Type: "integer"}}}},
 }
 
-func (r *Repository) NewAccessImporter(ctx context.Context, source AccessImportSource) (*AccessImporter, error) {
+func NewAccessImporter(ctx context.Context, host ImportHost, source AccessImportSource) (*AccessImporter, error) {
 	inputs := 0
 	for _, present := range []bool{source.DB != nil, source.neutral != nil} {
 		if present {
@@ -162,13 +163,13 @@ func (r *Repository) NewAccessImporter(ctx context.Context, source AccessImportS
 		return nil, err
 	}
 	digest := sha256.Sum256(encoded)
-	i := &AccessImporter{repository: r, source: source, binding: binding, digest: hex.EncodeToString(digest[:]), organization: tracker.OrganizationID(source.Source.OrganizationID)}
+	i := &AccessImporter{host: host, source: source, binding: binding, digest: hex.EncodeToString(digest[:]), organization: tracker.OrganizationID(source.Source.OrganizationID)}
 	if err := i.validateSource(ctx); err != nil {
-		return nil, mapError(ctx, err)
+		return nil, pgcore.MapError(ctx, err)
 	}
 	i.hostedSource, err = i.sourceHostedTenant(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("read access source hosted tenant: %w", mapError(ctx, err))
+		return nil, fmt.Errorf("read access source hosted tenant: %w", pgcore.MapError(ctx, err))
 	}
 	return i, nil
 }
@@ -237,12 +238,12 @@ func (i *AccessImporter) Step(ctx context.Context, limit int) (AccessImportProgr
 	for n := range rows {
 		if table.name == "hosted_audit" {
 			if err := i.prepareAuditObject(ctx, &rows[n]); err != nil {
-				return progress, mapError(ctx, err)
+				return progress, pgcore.MapError(ctx, err)
 			}
 		}
 	}
-	err = i.repository.transaction(ctx, i.organization, corestore.Background, false, func(s *session) error {
-		current, err := readAccessCheckpoint(ctx, s.db, i.organization, true)
+	err = i.host.Transaction(ctx, i.organization, false, func(tx pgcore.Transaction, session ImportSessionHost) error {
+		current, err := readAccessCheckpoint(ctx, tx.DB, i.organization, true)
 		if err != nil {
 			return err
 		}
@@ -251,10 +252,10 @@ func (i *AccessImporter) Step(ctx context.Context, limit int) (AccessImportProgr
 		}
 		for _, row := range rows {
 			if table.name == "organizations" {
-				if err := i.validateOrganization(ctx, s, row); err != nil {
+				if err := i.validateOrganization(ctx, tx, row); err != nil {
 					return err
 				}
-			} else if err := i.importRow(ctx, s, table.name, row); err != nil {
+			} else if err := i.importRow(ctx, tx, session, table.name, row); err != nil {
 				return fmt.Errorf("import %s row: %w", table.name, err)
 			}
 		}
@@ -276,7 +277,7 @@ func (i *AccessImporter) Step(ctx context.Context, limit int) (AccessImportProgr
 				next.done = true
 			}
 		}
-		result, err := s.db.Exec(ctx, `UPDATE access_imports SET stage=$1,processed=$2,revision=revision+1,after_key_1=$3,after_key_2=$4,after_key_3=$5,has_after=$6,done=$7 WHERE organization_id=$8 AND revision=$9`, next.stage, next.processed, next.after[0], next.after[1], next.after[2], next.hasAfter, next.done, i.organization, checkpoint.revision)
+		result, err := tx.DB.Exec(ctx, `UPDATE access_imports SET stage=$1,processed=$2,revision=revision+1,after_key_1=$3,after_key_2=$4,after_key_3=$5,has_after=$6,done=$7 WHERE organization_id=$8 AND revision=$9`, next.stage, next.processed, next.after[0], next.after[1], next.after[2], next.hasAfter, next.done, i.organization, checkpoint.revision)
 		if err != nil {
 			return err
 		}
@@ -295,12 +296,12 @@ func (i *AccessImporter) Step(ctx context.Context, limit int) (AccessImportProgr
 
 func (i *AccessImporter) start(ctx context.Context) (accessImportCheckpoint, error) {
 	var checkpoint accessImportCheckpoint
-	err := i.repository.transaction(ctx, i.organization, corestore.Background, false, func(s *session) error {
-		_, err := s.db.Exec(ctx, `INSERT INTO access_imports(organization_id,source_schema,snapshot_id,catalog_digest) VALUES($1,$2,$3,$4) ON CONFLICT(organization_id) DO NOTHING`, i.organization, i.source.Source.Schema, i.source.SnapshotID, i.digest)
+	err := i.host.Transaction(ctx, i.organization, false, func(tx pgcore.Transaction, _ ImportSessionHost) error {
+		_, err := tx.DB.Exec(ctx, `INSERT INTO access_imports(organization_id,source_schema,snapshot_id,catalog_digest) VALUES($1,$2,$3,$4) ON CONFLICT(organization_id) DO NOTHING`, i.organization, i.source.Source.Schema, i.source.SnapshotID, i.digest)
 		if err != nil {
 			return err
 		}
-		checkpoint, err = readAccessCheckpoint(ctx, s.db, i.organization, false)
+		checkpoint, err = readAccessCheckpoint(ctx, tx.DB, i.organization, false)
 		return err
 	})
 	if err != nil {
@@ -513,7 +514,7 @@ func (i *AccessImporter) readPage(ctx context.Context, table accessImportTable, 
 	query := strings.Join(queryParts, " ")
 	rows, err := i.querySource(ctx, query, args...)
 	if err != nil {
-		return nil, fmt.Errorf("execute access source page for %s: %w", table.name, mapError(ctx, err))
+		return nil, fmt.Errorf("execute access source page for %s: %w", table.name, pgcore.MapError(ctx, err))
 	}
 	defer rows.Close()
 	var page []accessImportRow
@@ -598,7 +599,7 @@ func (i *AccessImporter) sourceHostedTenant(ctx context.Context) (bool, error) {
 	return false, ErrAccessImport
 }
 
-func (i *AccessImporter) validateOrganization(ctx context.Context, s *session, row accessImportRow) error {
+func (i *AccessImporter) validateOrganization(ctx context.Context, tx pgcore.Transaction, row accessImportRow) error {
 	if len(row.raw) == 0 || row.raw["id"].Null || string(row.raw["id"].Data) != string(i.organization) {
 		return storagecatalog.ErrOrganization
 	}
@@ -607,9 +608,9 @@ func (i *AccessImporter) validateOrganization(ctx context.Context, s *session, r
 	var name, slug string
 	var local bool
 	var created time.Time
-	err := s.db.QueryRow(ctx, `SELECT name,slug,local,created_at FROM organizations WHERE organization_id=$1`, i.organization).Scan(&name, &slug, &local, &created)
+	err := tx.DB.QueryRow(ctx, `SELECT name,slug,local,created_at FROM organizations WHERE organization_id=$1`, i.organization).Scan(&name, &slug, &local, &created)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return s.createAccessOrganization(ctx, accessstore.Organization{OrganizationID: i.organization, Name: values["name"].Text, Slug: values["slug"].Text, Local: sourceLocal, CreatedAt: recordTime(values["created_at"].Time)}, false)
+		return createAccessOrganization(ctx, tx, accessstore.Organization{OrganizationID: i.organization, Name: values["name"].Text, Slug: values["slug"].Text, Local: sourceLocal, CreatedAt: recordTime(values["created_at"].Time)}, false)
 	}
 	if err != nil {
 		return errors.Join(storagecatalog.ErrOrganization, err)
@@ -620,7 +621,7 @@ func (i *AccessImporter) validateOrganization(ctx context.Context, s *session, r
 	return nil
 }
 
-func (i *AccessImporter) importRow(ctx context.Context, s *session, table string, row accessImportRow) error {
+func (i *AccessImporter) importRow(ctx context.Context, tx pgcore.Transaction, session ImportSessionHost, table string, row accessImportRow) error {
 	values := row.values
 	columns := map[string]any{"organization_id": i.organization}
 	for name, value := range values {
@@ -655,7 +656,7 @@ func (i *AccessImporter) importRow(ctx context.Context, s *session, table string
 		if !ok || user == "" {
 			return ErrAccessImport
 		}
-		if _, err := s.AccessMember(ctx, user); err != nil {
+		if _, err := session.AccessMember(ctx, user); err != nil {
 			return errors.Join(ErrAccessImport, err)
 		}
 		scope := string(row.raw["scope"].Data)
@@ -669,7 +670,7 @@ func (i *AccessImporter) importRow(ctx context.Context, s *session, table string
 			if project == "" || strings.Contains(project, "/") || strings.Contains(project, ":") {
 				return ErrAccessImport
 			}
-			if _, err := s.Project(ctx, tracker.ProjectID(project)); err != nil {
+			if err := session.ProjectExists(ctx, tracker.ProjectID(project)); err != nil {
 				return errors.Join(ErrAccessImport, err)
 			}
 			columns["scope"] = project
@@ -709,7 +710,7 @@ func (i *AccessImporter) importRow(ctx context.Context, s *session, table string
 		}
 		provider := identity.OrganizationID
 		if provider != "" {
-			matches, err := i.providerMatches(ctx, s, provider)
+			matches, err := i.providerMatches(ctx, tx, provider)
 			if err != nil || !matches {
 				return errors.Join(ErrAccessImport, err)
 			}
@@ -729,7 +730,7 @@ func (i *AccessImporter) importRow(ctx context.Context, s *session, table string
 	case "hosted_transactions":
 		provider := string(row.raw["organization_id"].Data)
 		if provider != "" {
-			matches, err := i.providerMatches(ctx, s, provider)
+			matches, err := i.providerMatches(ctx, tx, provider)
 			if err != nil || !matches {
 				return errors.Join(ErrAccessImport, err)
 			}
@@ -773,17 +774,17 @@ func (i *AccessImporter) importRow(ctx context.Context, s *session, table string
 		columns["mutation_content_bytes"] = ref.UncompressedSize
 		columns["mutation_format_version"] = ref.SchemaVersion
 	}
-	if err := i.validateProjectReference(ctx, s, table, columns); err != nil {
+	if err := i.validateProjectReference(ctx, tx, table, columns); err != nil {
 		return err
 	}
-	if err := insertAccessRow(ctx, s.db, table, columns); err != nil {
+	if err := insertAccessRow(ctx, tx.DB, table, columns); err != nil {
 		return err
 	}
 	for _, child := range extra {
-		if err := i.validateProjectReference(ctx, s, "hosted_invitation_grants", child); err != nil {
+		if err := i.validateProjectReference(ctx, tx, "hosted_invitation_grants", child); err != nil {
 			return err
 		}
-		if err := insertAccessRow(ctx, s.db, "hosted_invitation_grants", child); err != nil {
+		if err := insertAccessRow(ctx, tx.DB, "hosted_invitation_grants", child); err != nil {
 			return err
 		}
 	}
@@ -838,16 +839,16 @@ func decodeInvitationImportGrants(data []byte) ([]accessImportGrant, error) {
 	return grants, nil
 }
 
-func (i *AccessImporter) providerMatches(ctx context.Context, s *session, provider string) (bool, error) {
+func (i *AccessImporter) providerMatches(ctx context.Context, tx pgcore.Transaction, provider string) (bool, error) {
 	var stored string
-	err := s.db.QueryRow(ctx, `SELECT provider_id FROM hosted_tenant WHERE organization_id=$1`, i.organization).Scan(&stored)
+	err := tx.DB.QueryRow(ctx, `SELECT provider_id FROM hosted_tenant WHERE organization_id=$1`, i.organization).Scan(&stored)
 	if err != nil {
 		return false, err
 	}
 	return stored == provider, nil
 }
 
-func (i *AccessImporter) validateProjectReference(ctx context.Context, s *session, table string, values map[string]any) error {
+func (i *AccessImporter) validateProjectReference(ctx context.Context, tx pgcore.Transaction, table string, values map[string]any) error {
 	project, ok := values["project_id"].(string)
 	if !ok || project == "" {
 		return nil
@@ -856,7 +857,7 @@ func (i *AccessImporter) validateProjectReference(ctx context.Context, s *sessio
 		return nil
 	}
 	var existing string
-	err := s.db.QueryRow(ctx, `SELECT id FROM projects WHERE organization_id=$1 AND id=$2 FOR KEY SHARE`, i.organization, project).Scan(&existing)
+	err := tx.DB.QueryRow(ctx, `SELECT id FROM projects WHERE organization_id=$1 AND id=$2 FOR KEY SHARE`, i.organization, project).Scan(&existing)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrAccessImport
 	}

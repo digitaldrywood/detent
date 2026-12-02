@@ -2,13 +2,11 @@ package postgres
 
 import (
 	"context"
-	"errors"
 	"math"
-
-	"github.com/jackc/pgx/v5"
 
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/accessrecords"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -66,12 +64,7 @@ ORDER BY p.id LIMIT $9`, s.organization, filter.UserID, filter.PrincipalID, filt
 }
 
 func (s *session) lockHostedOrganization(ctx context.Context) error {
-	var organization string
-	err := s.db.QueryRow(ctx, `SELECT organization_id FROM organizations WHERE organization_id=$1 FOR NO KEY UPDATE`, s.organization).Scan(&organization)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil
-	}
-	return mapError(ctx, err)
+	return accessrecords.LockHostedOrganization(ctx, s.transactionHandle())
 }
 
 func (s *session) ClearAccessRoleGrants(ctx context.Context, user string) error {
