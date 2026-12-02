@@ -62,11 +62,11 @@ if [ "$scope" = delta ]; then
   fi
 fi
 echo "Audit scope: $scope ${base:0:7}..${sha:0:7}${filed:+; base findings filed in $filed}"
+backend="${DETENT_AUDIT_BACKEND:-claude}"
 mkdir -p "$root/tmp"
 output_dir="$(mktemp -d "$root/tmp/release-audit.XXXXXX")"
 worktree="$output_dir/source"
 last_message="$output_dir/last-message.json"
-events="$output_dir/codex-events.jsonl"
 findings="$output_dir/findings.json"
 cleanup() {
   git worktree remove --force "$worktree"
@@ -76,33 +76,67 @@ git worktree add --detach "$worktree" "$sha"
 prompt="$(cat "$script_dir/release-audit-prompt.md")"
 prompt="${prompt//\{BASE\}/$base}"
 prompt="${prompt//\{HEAD\}/$sha}"
-echo "Audit output: $output_dir/codex.log"
-echo "Audit events: $events"
+echo "Audit backend: $backend"
 echo "Audit findings: $findings"
-if ! codex exec -m gpt-6.1-terra -c model_reasoning_effort="max" --sandbox read-only -C "$worktree" --json -o "$output_dir/codex-last-message.json" "$prompt" < /dev/null > "$events" 2> "$output_dir/codex.log"; then
-  echo "Codex failed; no audit status posted. See $output_dir/codex.log" >&2
-  exit 1
-fi
-if ! jq -ner '
-  reduce inputs as $event (
-    {started: false, completed: false, message: null};
-    if ($event | type) != "object" then error("invalid event")
-    elif $event.type == "turn.started" then
-      if .started then error("multiple turns") else .started = true end
-    elif $event.type == "turn.failed" or $event.type == "error" then error("failed audit")
-    elif $event.type == "turn.completed" then
-      if .started and (.completed | not) then .completed = true else error("unexpected completion") end
-    elif $event.type == "item.completed" and $event.item.type == "agent_message" then
-      if (.started | not) or .completed or ($event.item.text | type) != "string" then error("invalid agent message")
-      elif ($event.item.text | test("\\S")) then .message = $event.item.text
-      else . end
-    else . end
-  )
-  | if .completed and .message != null then .message else error("missing completed audit message") end
-' "$events" > "$last_message"; then
-  echo "Invalid audit event stream; no audit status posted. See $events" >&2
-  exit 1
-fi
+case "$backend" in
+  claude)
+    model="${DETENT_AUDIT_MODEL:-opus}"
+    events="$output_dir/claude-result.json"
+    schema='{"type":"object","additionalProperties":false,"required":["verdict","findings"],"properties":{"verdict":{"type":"string","enum":["pass","fail"]},"findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["file","line","severity","summary"],"properties":{"file":{"type":"string","minLength":1},"line":{"type":"integer","minimum":1},"severity":{"type":"string","enum":["p1","p2","p3"]},"summary":{"type":"string","minLength":1}}}}}}'
+    echo "Audit output: $output_dir/claude.log"
+    echo "Audit result: $events"
+    if ! (cd "$worktree" && claude -p --model "$model" --effort max --permission-mode dontAsk --allowedTools "Read,Grep,Glob,Bash(git:*),Bash(rg:*),Bash(sed:*),Bash(awk:*),Bash(wc:*),Bash(ls:*),Bash(head:*),Bash(tail:*),Bash(find:*)" --disallowedTools "Edit,Write,NotebookEdit" --output-format json --json-schema "$schema" "$prompt" < /dev/null > "$events" 2> "$output_dir/claude.log"); then
+      echo "Claude failed; no audit status posted. See $output_dir/claude.log" >&2
+      exit 1
+    fi
+    if ! jq -er '
+      if type != "object" or .type != "result" or .subtype != "success" or (.is_error == true) then
+        error("failed audit")
+      elif (.structured_output | type) == "object" then
+        .structured_output
+      else
+        error("missing structured_output")
+      end
+    ' "$events" > "$last_message"; then
+      echo "Invalid Claude audit result; no audit status posted. See $events" >&2
+      exit 1
+    fi
+    ;;
+  codex)
+    model="${DETENT_AUDIT_MODEL:-gpt-6.1-terra}"
+    events="$output_dir/codex-events.jsonl"
+    echo "Audit output: $output_dir/codex.log"
+    echo "Audit events: $events"
+    if ! codex exec -m "$model" -c model_reasoning_effort="max" --sandbox read-only -C "$worktree" --json -o "$output_dir/codex-last-message.json" "$prompt" < /dev/null > "$events" 2> "$output_dir/codex.log"; then
+      echo "Codex failed; no audit status posted. See $output_dir/codex.log" >&2
+      exit 1
+    fi
+    if ! jq -ner '
+      reduce inputs as $event (
+        {started: false, completed: false, message: null};
+        if ($event | type) != "object" then error("invalid event")
+        elif $event.type == "turn.started" then
+          if .started then error("multiple turns") else .started = true end
+        elif $event.type == "turn.failed" or $event.type == "error" then error("failed audit")
+        elif $event.type == "turn.completed" then
+          if .started and (.completed | not) then .completed = true else error("unexpected completion") end
+        elif $event.type == "item.completed" and $event.item.type == "agent_message" then
+          if (.started | not) or .completed or ($event.item.text | type) != "string" then error("invalid agent message")
+          elif ($event.item.text | test("\\S")) then .message = $event.item.text
+          else . end
+        else . end
+      )
+      | if .completed and .message != null then .message else error("missing completed audit message") end
+    ' "$events" > "$last_message"; then
+      echo "Invalid audit event stream; no audit status posted. See $events" >&2
+      exit 1
+    fi
+    ;;
+  *)
+    echo "Unsupported DETENT_AUDIT_BACKEND=$backend (expected claude or codex)." >&2
+    exit 1
+    ;;
+esac
 if ! jq -se '
   length == 1 and (.[0] |
     type == "object" and (keys == ["findings", "verdict"]) and
