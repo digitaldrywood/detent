@@ -19,6 +19,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/conversationrecords"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/neutralimport"
 	"github.com/digitaldrywood/detent/internal/mutation"
 	"github.com/digitaldrywood/detent/internal/storagecatalog"
@@ -80,7 +81,7 @@ func (r *Repository) ImportCreditHistory(ctx context.Context, source CreditHisto
 		return result, err
 	}
 	organization := tracker.OrganizationID(source.Source.OrganizationID)
-	catalogDigest, err := conversationImportCatalogDigest(source.Catalog, source.Schema)
+	catalogDigest, err := conversationrecords.CatalogDigest(source.Catalog, source.Schema)
 	if err != nil {
 		return result, err
 	}

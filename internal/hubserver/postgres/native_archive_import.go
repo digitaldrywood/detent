@@ -13,9 +13,9 @@ import (
 	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/hubserver/attachmentstore"
-	"github.com/digitaldrywood/detent/internal/hubserver/conversationstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/conversationrecords"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/neutralimport"
 	"github.com/digitaldrywood/detent/internal/mutation"
 	"github.com/digitaldrywood/detent/internal/storagecatalog"
@@ -24,6 +24,7 @@ import (
 
 type NativeArchiveImportSource struct {
 	ConversationHistoryImportSource
+	neutral         *neutralimport.Bundle
 	ValidateSection func(attachment.ArchiveSection, string, string, int64, int64) error
 }
 
@@ -289,8 +290,7 @@ func (r *Repository) importNativeArchiveRows(ctx context.Context, source NativeA
 				if !errors.Is(err, corestore.ErrNotFound) {
 					return err
 				}
-				objects := map[string]conversationstore.ContentObject{}
-				prepared, content, err := prepareConversationImportRow(ctx, source.ConversationHistoryImportSource, source.neutral.Identity().SourceSHA256, section.organization, conversationImportTable{source: "conversation_messages", target: "conversation_messages", keys: []string{"id"}}, conversationSourceRow{rowID: row.SourceRowID, cells: row.Values}, objects)
+				prepared, content, err := conversationrecords.PrepareMessageImportRow(ctx, source.ConversationHistoryImportSource, source.neutral, section.organization, row.SourceRowID, row.Values)
 				if err != nil {
 					return err
 				}
@@ -311,7 +311,7 @@ func (r *Repository) importNativeArchiveRows(ctx context.Context, source NativeA
 						}
 					}
 					for _, record := range prepared {
-						if err := s.importConversationRow(ctx, record); err != nil {
+						if err := conversationrecords.ImportConversationRow(ctx, s.transactionHandle(), record); err != nil {
 							return err
 						}
 					}

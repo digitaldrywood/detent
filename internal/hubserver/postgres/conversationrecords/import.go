@@ -1,4 +1,4 @@
-package postgres
+package conversationrecords
 
 import (
 	"context"
@@ -16,31 +16,32 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/artifactstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/conversationstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgcore"
 	"github.com/digitaldrywood/detent/internal/mutation"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-type ConversationImportRow struct {
+type ImportRow struct {
 	Table             string
 	Columns           []string
 	Values            []any
-	Receipt           ConversationImportReceipt
+	Receipt           ImportReceipt
 	legacyReceiptHash string
 }
 
-type ConversationImportBatch struct {
+type ImportBatch struct {
 	OrganizationID tracker.OrganizationID
 	ContentObjects []conversationstore.ContentObject
-	Attachments    []ConversationImportAttachment
-	Rows           []ConversationImportRow
+	Attachments    []ImportAttachment
+	Rows           []ImportRow
 }
 
-type ConversationImportAttachment struct {
+type ImportAttachment struct {
 	Record  conversationstore.Attachment
-	Receipt ConversationImportReceipt
+	Receipt ImportReceipt
 }
 
-type ConversationImportReceipt struct {
+type ImportReceipt struct {
 	SnapshotID  string
 	Table       string
 	SourceRow   int64
@@ -72,7 +73,7 @@ func importColumns(columns ...string) map[string]struct{} {
 	return result
 }
 
-func (r *Repository) ImportConversationBatch(ctx context.Context, batch ConversationImportBatch) error {
+func ImportConversationBatch(ctx context.Context, host ImportHost, batch ImportBatch) error {
 	if batch.OrganizationID == "" || len(batch.Rows) == 0 && len(batch.ContentObjects) == 0 && len(batch.Attachments) == 0 {
 		return errors.New("invalid conversation import batch")
 	}
@@ -110,19 +111,19 @@ func (r *Repository) ImportConversationBatch(ctx context.Context, batch Conversa
 			return corestore.ErrTenantMismatch
 		}
 	}
-	return r.transaction(ctx, batch.OrganizationID, corestore.Background, false, func(s *session) error {
+	return host.Transaction(ctx, batch.OrganizationID, func(tx pgcore.Transaction, archives ArchiveHost) error {
 		for _, object := range batch.ContentObjects {
-			if err := s.PutConversationContent(ctx, object); err != nil {
+			if err := PutConversationContent(ctx, tx, archives, object); err != nil {
 				return err
 			}
 		}
 		for _, row := range batch.Rows {
-			if err := s.importConversationRow(ctx, row); err != nil {
+			if err := ImportConversationRow(ctx, tx, row); err != nil {
 				return err
 			}
 		}
 		for _, attachment := range batch.Attachments {
-			if err := s.importConversationAttachment(ctx, attachment); err != nil {
+			if err := importConversationAttachment(ctx, tx, archives, attachment); err != nil {
 				return err
 			}
 		}
@@ -130,9 +131,9 @@ func (r *Repository) ImportConversationBatch(ctx context.Context, batch Conversa
 	})
 }
 
-func (s *session) importConversationRow(ctx context.Context, row ConversationImportRow) error {
+func ImportConversationRow(ctx context.Context, tx pgcore.Transaction, row ImportRow) error {
 	var previousSnapshot, previousHash string
-	err := s.db.QueryRow(ctx, `SELECT snapshot_id,request_hash FROM conversation_history_import_rows WHERE organization_id=$1 AND source_table=$2 AND source_row_id=$3`, s.organization, row.Receipt.Table, row.Receipt.SourceRow).Scan(&previousSnapshot, &previousHash)
+	err := tx.DB.QueryRow(ctx, `SELECT snapshot_id,request_hash FROM conversation_history_import_rows WHERE organization_id=$1 AND source_table=$2 AND source_row_id=$3`, tx.Organization, row.Receipt.Table, row.Receipt.SourceRow).Scan(&previousSnapshot, &previousHash)
 	if err == nil {
 		if previousSnapshot != row.Receipt.SnapshotID {
 			return mutation.ErrConflict
@@ -141,7 +142,7 @@ func (s *session) importConversationRow(ctx context.Context, row ConversationImp
 			return nil
 		}
 		if row.Table == "conversations" && row.legacyReceiptHash != "" && previousHash == row.legacyReceiptHash {
-			return s.recoverConversationImportOwnership(ctx, row)
+			return recoverConversationImportOwnership(ctx, tx, row)
 		}
 		return mutation.ErrConflict
 	}
@@ -156,24 +157,24 @@ func (s *session) importConversationRow(ctx context.Context, row ConversationImp
 		placeholders[n] = fmt.Sprintf("$%d", n+1)
 	}
 	query := `INSERT INTO "` + row.Table + `" (` + strings.Join(columns, ",") + `) VALUES (` + strings.Join(placeholders, ",") + `) ON CONFLICT DO NOTHING`
-	result, err := s.db.Exec(ctx, query, row.Values...)
+	result, err := tx.DB.Exec(ctx, query, row.Values...)
 	if err != nil {
-		return mapError(ctx, err)
+		return pgcore.MapError(ctx, err)
 	}
 	inserted := result.RowsAffected()
 	if inserted != 1 {
 		return mutation.ErrConflict
 	}
-	_, err = s.db.Exec(ctx, `INSERT INTO conversation_history_import_rows(organization_id,snapshot_id,source_table,source_row_id,request_hash,created_at) VALUES($1,$2,$3,$4,$5,$6)`, s.organization, row.Receipt.SnapshotID, row.Receipt.Table, row.Receipt.SourceRow, row.Receipt.RequestHash, row.Receipt.CreatedAt)
-	return mapError(ctx, err)
+	_, err = tx.DB.Exec(ctx, `INSERT INTO conversation_history_import_rows(organization_id,snapshot_id,source_table,source_row_id,request_hash,created_at) VALUES($1,$2,$3,$4,$5,$6)`, tx.Organization, row.Receipt.SnapshotID, row.Receipt.Table, row.Receipt.SourceRow, row.Receipt.RequestHash, row.Receipt.CreatedAt)
+	return pgcore.MapError(ctx, err)
 }
 
-func (s *session) importConversationAttachment(ctx context.Context, imported ConversationImportAttachment) error {
+func importConversationAttachment(ctx context.Context, tx pgcore.Transaction, archives ArchiveHost, imported ImportAttachment) error {
 	row := imported.Record
 	if row.ID == "" || row.ConversationID == "" || row.ProjectID == "" || row.PrincipalID == "" || row.ArtifactRef == "" || row.Size <= 0 || row.CreatedAt.IsZero() {
 		return corestore.ErrInvalidPage
 	}
-	if err := s.checkOrganization(row.OrganizationID); err != nil {
+	if err := tx.CheckOrganization(row.OrganizationID); err != nil {
 		return err
 	}
 	var messageID, contentID any
@@ -186,20 +187,20 @@ func (s *session) importConversationAttachment(ctx context.Context, imported Con
 	if imported.Receipt.Table != "conversation_attachments" || imported.Receipt.SourceRow < 1 || !artifact.ValidHash(imported.Receipt.SnapshotID, 64) || !artifact.ValidHash(imported.Receipt.RequestHash, 64) || imported.Receipt.CreatedAt.IsZero() {
 		return corestore.ErrInvalidPage
 	}
-	if err := s.importConversationRow(ctx, ConversationImportRow{Table: "conversation_attachments", Columns: []string{"organization_id", "conversation_id", "project_id", "id", "message_id", "principal_id", "name", "mime", "size", "artifact_ref", "content_attachment_id", "created_at", "expires_at", "deleted_at"}, Values: []any{row.OrganizationID, row.ConversationID, row.ProjectID, row.ID, messageID, row.PrincipalID, row.Name, row.MIME, row.Size, row.ArtifactRef, contentID, row.CreatedAt, row.ExpiresAt, row.DeletedAt}, Receipt: imported.Receipt}); err != nil {
+	if err := ImportConversationRow(ctx, tx, ImportRow{Table: "conversation_attachments", Columns: []string{"organization_id", "conversation_id", "project_id", "id", "message_id", "principal_id", "name", "mime", "size", "artifact_ref", "content_attachment_id", "created_at", "expires_at", "deleted_at"}, Values: []any{row.OrganizationID, row.ConversationID, row.ProjectID, row.ID, messageID, row.PrincipalID, row.Name, row.MIME, row.Size, row.ArtifactRef, contentID, row.CreatedAt, row.ExpiresAt, row.DeletedAt}, Receipt: imported.Receipt}); err != nil {
 		return err
 	}
 	if row.ContentID == "" {
 		return nil
 	}
-	object, err := s.ConversationContent(ctx, row.ContentID)
+	object, err := ConversationContent(ctx, tx, row.ContentID)
 	if err != nil {
 		return err
 	}
-	return s.AddArchiveOwner(ctx, artifactstore.ArchiveOwner{OrganizationID: row.OrganizationID, ArchiveID: object.ArchiveID, Kind: "conversation-attachment", ID: row.ID, CreatedAt: row.CreatedAt})
+	return archives.AddArchiveOwner(ctx, artifactstore.ArchiveOwner{OrganizationID: row.OrganizationID, ArchiveID: object.ArchiveID, Kind: "conversation-attachment", ID: row.ID, CreatedAt: row.CreatedAt})
 }
 
-func (s *session) recoverConversationImportOwnership(ctx context.Context, row ConversationImportRow) error {
+func recoverConversationImportOwnership(ctx context.Context, tx pgcore.Transaction, row ImportRow) error {
 	values := make(map[string]any, len(row.Columns))
 	for index, column := range row.Columns {
 		values[column] = row.Values[index]
@@ -208,16 +209,16 @@ func (s *session) recoverConversationImportOwnership(ctx context.Context, row Co
 	if !ok {
 		return corestore.ErrInvalidPage
 	}
-	result, err := s.db.Exec(ctx, `UPDATE conversations SET execution_continuation=$1 WHERE organization_id=$2 AND id=$3 AND project_id=$4 AND origin=$5 AND revision=$6 AND event_seq=$7 AND work_item_id IS NOT DISTINCT FROM $8`, continuation, s.organization, values["id"], values["project_id"], values["origin"], values["revision"], values["event_seq"], values["work_item_id"])
+	result, err := tx.DB.Exec(ctx, `UPDATE conversations SET execution_continuation=$1 WHERE organization_id=$2 AND id=$3 AND project_id=$4 AND origin=$5 AND revision=$6 AND event_seq=$7 AND work_item_id IS NOT DISTINCT FROM $8`, continuation, tx.Organization, values["id"], values["project_id"], values["origin"], values["revision"], values["event_seq"], values["work_item_id"])
 	if err != nil {
-		return mapError(ctx, err)
+		return pgcore.MapError(ctx, err)
 	}
 	if result.RowsAffected() != 1 {
 		return mutation.ErrConflict
 	}
-	result, err = s.db.Exec(ctx, `UPDATE conversation_history_import_rows SET request_hash=$1 WHERE organization_id=$2 AND source_table='conversations' AND source_row_id=$3 AND snapshot_id=$4 AND request_hash=$5`, row.Receipt.RequestHash, s.organization, row.Receipt.SourceRow, row.Receipt.SnapshotID, row.legacyReceiptHash)
+	result, err = tx.DB.Exec(ctx, `UPDATE conversation_history_import_rows SET request_hash=$1 WHERE organization_id=$2 AND source_table='conversations' AND source_row_id=$3 AND snapshot_id=$4 AND request_hash=$5`, row.Receipt.RequestHash, tx.Organization, row.Receipt.SourceRow, row.Receipt.SnapshotID, row.legacyReceiptHash)
 	if err != nil {
-		return mapError(ctx, err)
+		return pgcore.MapError(ctx, err)
 	}
 	if result.RowsAffected() != 1 {
 		return mutation.ErrConflict
@@ -225,7 +226,7 @@ func (s *session) recoverConversationImportOwnership(ctx context.Context, row Co
 	return nil
 }
 
-func conversationImportTypedRecordFields(row ConversationImportRow) ConversationImportRow {
+func conversationImportTypedRecordFields(row ImportRow) ImportRow {
 	row.Columns = append([]string(nil), row.Columns...)
 	row.Values = append([]any(nil), row.Values...)
 	values := make(map[string]any, len(row.Columns))

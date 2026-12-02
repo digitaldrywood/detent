@@ -1,4 +1,4 @@
-package postgres
+package conversationrecords
 
 import (
 	"context"
@@ -16,7 +16,7 @@ type continuationSourcePlan struct {
 	head int64
 }
 
-func prepareContinuationSources(ctx context.Context, db *sql.DB, sources []ConversationHistoryImportSource) error {
+func PrepareContinuationSources(ctx context.Context, db *sql.DB, sources []HistoryImportSource) error {
 	seen := make(map[string]bool)
 	for _, source := range sources {
 		if seen[source.Source.OrganizationID] {
@@ -33,7 +33,7 @@ func prepareContinuationSources(ctx context.Context, db *sql.DB, sources []Conve
 		if _, err := source.Catalog.Bind(source.Source, source.Schema); err != nil {
 			return err
 		}
-		catalog, err := conversationImportCatalogDigest(source.Catalog, source.Schema)
+		catalog, err := CatalogDigest(source.Catalog, source.Schema)
 		if err != nil {
 			return err
 		}
@@ -132,7 +132,7 @@ func prepareContinuationSources(ctx context.Context, db *sql.DB, sources []Conve
 	return nil
 }
 
-func verifyContinuationSourceReceipts(ctx context.Context, db *sql.DB, source ConversationHistoryImportSource, organization tracker.OrganizationID, snapshot string) error {
+func verifyContinuationSourceReceipts(ctx context.Context, db *sql.DB, source HistoryImportSource, organization tracker.OrganizationID, snapshot string) error {
 	for _, name := range []string{"conversations", "conversation_messages", "conversation_commands", "conversation_events"} {
 		table := conversationImportTable{source: name, target: name}
 		var after, expected int64

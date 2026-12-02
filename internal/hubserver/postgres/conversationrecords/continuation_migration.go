@@ -1,4 +1,4 @@
-package postgres
+package conversationrecords
 
 import (
 	"context"
@@ -13,13 +13,13 @@ import (
 	"github.com/digitaldrywood/detent/internal/conversation"
 )
 
-const conversationContinuationBackfillVersion = 20261108224927
+const ContinuationBackfillVersion = 20261108224927
 
-func ConversationMigrations(source fs.FS) []*goose.Migration {
+func Migrations(source fs.FS) []*goose.Migration {
 	if _, err := fs.Stat(source, "20261108224926_conversation_execution_continuation.sql"); err != nil {
 		return nil
 	}
-	return []*goose.Migration{goose.NewGoMigration(conversationContinuationBackfillVersion, &goose.GoFunc{RunTx: migrateConversationContinuation}, nil)}
+	return []*goose.Migration{goose.NewGoMigration(ContinuationBackfillVersion, &goose.GoFunc{RunTx: migrateConversationContinuation}, nil)}
 }
 
 func migrateConversationContinuation(ctx context.Context, db *sql.Tx) error {

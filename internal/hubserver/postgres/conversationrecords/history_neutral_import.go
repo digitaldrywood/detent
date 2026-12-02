@@ -1,4 +1,4 @@
-package postgres
+package conversationrecords
 
 import (
 	"bytes"
@@ -11,7 +11,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/storagecatalog"
 )
 
-func validateNeutralConversationHistory(ctx context.Context, source ConversationHistoryImportSource) error {
+func validateNeutralConversationHistory(ctx context.Context, source HistoryImportSource) error {
 	for _, table := range conversationImportTablesInOrder {
 		if err := source.neutral.ValidateCatalogTable(source.Catalog, source.Schema, table.source, table.keys); err != nil {
 			return err
@@ -40,7 +40,7 @@ func validateNeutralConversationHistory(ctx context.Context, source Conversation
 	}
 	return nil
 }
-func readNeutralConversationHistoryPage(ctx context.Context, source ConversationHistoryImportSource, table conversationImportTable, after int64) ([]conversationSourceRow, error) {
+func readNeutralConversationHistoryPage(ctx context.Context, source HistoryImportSource, table conversationImportTable, after int64) ([]conversationSourceRow, error) {
 	rows, err := source.neutral.OrdinalPage(ctx, table.source, after, conversationImportPageSize)
 	if err != nil {
 		return nil, err
@@ -72,7 +72,7 @@ func readNeutralConversationHistoryPage(ctx context.Context, source Conversation
 	}
 	return result, nil
 }
-func neutralConversationParent(ctx context.Context, source ConversationHistoryImportSource, table string, row neutralimport.Row) (neutralimport.Row, error) {
+func neutralConversationParent(ctx context.Context, source HistoryImportSource, table string, row neutralimport.Row) (neutralimport.Row, error) {
 	var conversation string
 	switch table {
 	case "conversations":
@@ -107,7 +107,7 @@ func neutralConversationParent(ctx context.Context, source ConversationHistoryIm
 	}
 	return parent, nil
 }
-func neutralConversationBlob(ctx context.Context, source ConversationHistoryImportSource, artifact string) ([]byte, error) {
+func neutralConversationBlob(ctx context.Context, source HistoryImportSource, artifact string) ([]byte, error) {
 	row, err := source.neutral.Lookup(ctx, "conversation_attachment_blobs", []string{artifact})
 	if err != nil {
 		return nil, err

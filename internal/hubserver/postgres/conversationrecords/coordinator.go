@@ -1,14 +1,15 @@
-package postgres
+package conversationrecords
 
 import (
 	"context"
 
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgcore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgquery"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-func (s *session) CoordinatorAttentionItems(ctx context.Context, projects []tracker.ProjectID, limit int) ([]corestore.WorkItemReference, error) {
+func CoordinatorAttentionItems(ctx context.Context, tx pgcore.Transaction, projects []tracker.ProjectID, limit int) ([]corestore.WorkItemReference, error) {
 	if limit < 1 || limit > 501 {
 		return nil, corestore.ErrInvalidPage
 	}
@@ -16,9 +17,9 @@ func (s *session) CoordinatorAttentionItems(ctx context.Context, projects []trac
 	for _, project := range projects {
 		ids = append(ids, string(project))
 	}
-	rows, err := pgquery.New(s.db).ListCoordinatorAttentionItems(ctx, pgquery.ListCoordinatorAttentionItemsParams{OrganizationID: s.organization, ProjectIds: ids, PageLimit: int32(limit)})
+	rows, err := pgquery.New(tx.DB).ListCoordinatorAttentionItems(ctx, pgquery.ListCoordinatorAttentionItemsParams{OrganizationID: tx.Organization, ProjectIds: ids, PageLimit: int32(limit)})
 	if err != nil {
-		return nil, mapError(ctx, err)
+		return nil, pgcore.MapError(ctx, err)
 	}
 	result := make([]corestore.WorkItemReference, 0, len(rows))
 	for _, row := range rows {

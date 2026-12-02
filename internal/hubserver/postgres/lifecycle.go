@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
 
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/conversationrecords"
 	"github.com/digitaldrywood/detent/internal/pgtransport"
 
 	"github.com/pressly/goose/v3"
@@ -222,15 +223,15 @@ func Migrate(ctx context.Context, connection pgtransport.Connection, migrations 
 		if len(ConversationMigrations(migrations)) == 0 {
 			return ErrSchema
 		}
-		if _, err := provider.UpTo(ctx, conversationContinuationBackfillVersion-1); err != nil {
+		if _, err := provider.UpTo(ctx, conversationrecords.ContinuationBackfillVersion-1); err != nil {
 			return mapError(ctx, err)
 		}
 		var recovered bool
-		if err := pool.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM goose_db_version WHERE version_id=$1 AND is_applied)`, conversationContinuationBackfillVersion).Scan(&recovered); err != nil {
+		if err := pool.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM goose_db_version WHERE version_id=$1 AND is_applied)`, conversationrecords.ContinuationBackfillVersion).Scan(&recovered); err != nil {
 			return mapError(ctx, err)
 		}
 		if !recovered {
-			if err := prepareContinuationSources(ctx, pool, sources); err != nil {
+			if err := conversationrecords.PrepareContinuationSources(ctx, pool, sources); err != nil {
 				return mapError(ctx, err)
 			}
 		}

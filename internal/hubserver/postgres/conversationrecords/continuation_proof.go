@@ -1,4 +1,4 @@
-package postgres
+package conversationrecords
 
 import (
 	"context"

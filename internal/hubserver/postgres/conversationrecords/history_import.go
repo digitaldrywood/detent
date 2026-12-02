@@ -1,4 +1,4 @@
-package postgres
+package conversationrecords
 
 import (
 	"bytes"
@@ -15,8 +15,8 @@ import (
 	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/hubserver/conversationstore"
-	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/neutralimport"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgcore"
 	"github.com/digitaldrywood/detent/internal/mutation"
 	"github.com/digitaldrywood/detent/internal/storagecatalog"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -24,7 +24,7 @@ import (
 
 const conversationImportPageSize = 100
 
-type ConversationHistoryImportSource struct {
+type HistoryImportSource struct {
 	BundlePath string
 	neutral    *neutralimport.Bundle
 	messages   *conversationMessageIndex
@@ -35,7 +35,7 @@ type ConversationHistoryImportSource struct {
 	Objects    attachment.DetailStore
 }
 
-type ConversationHistoryImportResult struct {
+type HistoryImportResult struct {
 	Rows int64
 }
 
@@ -75,13 +75,13 @@ var conversationImportTablesInOrder = []conversationImportTable{
 	{source: "conversation_attachments", target: "conversation_attachments", keys: []string{"id"}},
 }
 
-func (r *Repository) ImportConversationHistory(ctx context.Context, source ConversationHistoryImportSource) (ConversationHistoryImportResult, error) {
+func ImportHistory(ctx context.Context, host ImportHost, source HistoryImportSource) (HistoryImportResult, error) {
 	if source.CopyPath != "" {
-		return ConversationHistoryImportResult{},
+		return HistoryImportResult{},
 			neutralimport.ErrInvalid
 	}
 
-	var result ConversationHistoryImportResult
+	var result HistoryImportResult
 	if source.BundlePath == "" || source.Objects == nil || source.Source.Store != "hub" || strings.TrimSpace(source.Source.OrganizationID) != source.Source.OrganizationID || source.Source.OrganizationID == "" {
 		return result, errors.New("invalid conversation history import source")
 	}
@@ -93,7 +93,7 @@ func (r *Repository) ImportConversationHistory(ctx context.Context, source Conve
 		return result, err
 	}
 	organization := tracker.OrganizationID(source.Source.OrganizationID)
-	catalogDigest, err := conversationImportCatalogDigest(source.Catalog, source.Schema)
+	catalogDigest, err := CatalogDigest(source.Catalog, source.Schema)
 	if err != nil {
 		return result, err
 	}
@@ -115,23 +115,23 @@ func (r *Repository) ImportConversationHistory(ctx context.Context, source Conve
 		if err := validateNeutralContinuationOwnership(ctx, source); err != nil {
 			return fmt.Errorf("verify conversation continuation: %w", err)
 		}
-		if err := r.PinVerifiedNeutralImport(ctx, bundle, source.Objects); err != nil {
+		if err := host.PinVerifiedNeutralImport(ctx, bundle, source.Objects); err != nil {
 			return err
 		}
-		completed, result.Rows, err = r.beginConversationHistoryImport(ctx, organization, source.Source.Schema, snapshotID, catalogDigest)
+		completed, result.Rows, err = beginConversationHistoryImport(ctx, host, organization, source.Source.Schema, snapshotID, catalogDigest)
 		if err != nil || completed {
 			return err
 		}
-		return r.importConversationHistoryCopy(ctx, snapshotID, source, organization, &result)
+		return importConversationHistoryCopy(ctx, host, snapshotID, source, organization, &result)
 	})
 
 	if err == nil && !completed {
-		err = r.completeConversationHistoryImport(ctx, organization, source.Source.Schema, snapshotID, catalogDigest, result.Rows)
+		err = completeConversationHistoryImport(ctx, host, organization, source.Source.Schema, snapshotID, catalogDigest, result.Rows)
 	}
 	return result, err
 }
 
-func conversationImportCatalogDigest(catalog storagecatalog.Catalog, schema storagecatalog.Schema) (string, error) {
+func CatalogDigest(catalog storagecatalog.Catalog, schema storagecatalog.Schema) (string, error) {
 	encoded, err := json.Marshal(struct {
 		Catalog storagecatalog.Catalog
 		Schema  storagecatalog.Schema
@@ -143,16 +143,16 @@ func conversationImportCatalogDigest(catalog storagecatalog.Catalog, schema stor
 	return hex.EncodeToString(digest[:]), nil
 }
 
-func (r *Repository) beginConversationHistoryImport(ctx context.Context, organization tracker.OrganizationID, sourceSchema, snapshotID, catalogDigest string) (bool, int64, error) {
+func beginConversationHistoryImport(ctx context.Context, host ImportHost, organization tracker.OrganizationID, sourceSchema, snapshotID, catalogDigest string) (bool, int64, error) {
 	var completed bool
 	var importedRows int64
-	err := r.transaction(ctx, organization, corestore.Background, false, func(s *session) error {
-		if _, err := s.db.Exec(ctx, `INSERT INTO conversation_history_imports(organization_id,source_schema,snapshot_id,catalog_digest) VALUES($1,$2,$3,$4) ON CONFLICT(organization_id) DO NOTHING`, organization, sourceSchema, snapshotID, catalogDigest); err != nil {
-			return mapError(ctx, err)
+	err := host.Transaction(ctx, organization, func(tx pgcore.Transaction, _ ArchiveHost) error {
+		if _, err := tx.DB.Exec(ctx, `INSERT INTO conversation_history_imports(organization_id,source_schema,snapshot_id,catalog_digest) VALUES($1,$2,$3,$4) ON CONFLICT(organization_id) DO NOTHING`, organization, sourceSchema, snapshotID, catalogDigest); err != nil {
+			return pgcore.MapError(ctx, err)
 		}
 		var storedSchema, storedSnapshot, storedCatalog string
-		if err := s.db.QueryRow(ctx, `SELECT source_schema,snapshot_id,catalog_digest,completed,rows FROM conversation_history_imports WHERE organization_id=$1`, organization).Scan(&storedSchema, &storedSnapshot, &storedCatalog, &completed, &importedRows); err != nil {
-			return mapError(ctx, err)
+		if err := tx.DB.QueryRow(ctx, `SELECT source_schema,snapshot_id,catalog_digest,completed,rows FROM conversation_history_imports WHERE organization_id=$1`, organization).Scan(&storedSchema, &storedSnapshot, &storedCatalog, &completed, &importedRows); err != nil {
+			return pgcore.MapError(ctx, err)
 		}
 		if storedSchema != sourceSchema || storedSnapshot != snapshotID || storedCatalog != catalogDigest {
 			return mutation.ErrConflict
@@ -162,11 +162,11 @@ func (r *Repository) beginConversationHistoryImport(ctx context.Context, organiz
 	return completed, importedRows, err
 }
 
-func (r *Repository) completeConversationHistoryImport(ctx context.Context, organization tracker.OrganizationID, sourceSchema, snapshotID, catalogDigest string, rows int64) error {
-	return r.transaction(ctx, organization, corestore.Background, false, func(s *session) error {
-		result, err := s.db.Exec(ctx, `UPDATE conversation_history_imports SET completed=true,rows=$5 WHERE organization_id=$1 AND source_schema=$2 AND snapshot_id=$3 AND catalog_digest=$4 AND (NOT completed OR rows=$5)`, organization, sourceSchema, snapshotID, catalogDigest, rows)
+func completeConversationHistoryImport(ctx context.Context, host ImportHost, organization tracker.OrganizationID, sourceSchema, snapshotID, catalogDigest string, rows int64) error {
+	return host.Transaction(ctx, organization, func(tx pgcore.Transaction, _ ArchiveHost) error {
+		result, err := tx.DB.Exec(ctx, `UPDATE conversation_history_imports SET completed=true,rows=$5 WHERE organization_id=$1 AND source_schema=$2 AND snapshot_id=$3 AND catalog_digest=$4 AND (NOT completed OR rows=$5)`, organization, sourceSchema, snapshotID, catalogDigest, rows)
 		if err != nil {
-			return mapError(ctx, err)
+			return pgcore.MapError(ctx, err)
 		}
 		count := result.RowsAffected()
 		if count != 1 {
@@ -176,7 +176,7 @@ func (r *Repository) completeConversationHistoryImport(ctx context.Context, orga
 	})
 }
 
-func (r *Repository) importConversationHistoryCopy(ctx context.Context, copyHash string, source ConversationHistoryImportSource, organization tracker.OrganizationID, result *ConversationHistoryImportResult) error {
+func importConversationHistoryCopy(ctx context.Context, host ImportHost, copyHash string, source HistoryImportSource, organization tracker.OrganizationID, result *HistoryImportResult) error {
 	for _, table := range conversationImportTablesInOrder {
 		var after int64
 		for {
@@ -187,7 +187,7 @@ func (r *Repository) importConversationHistoryCopy(ctx context.Context, copyHash
 			if len(page) == 0 {
 				break
 			}
-			batch := ConversationImportBatch{OrganizationID: organization}
+			batch := ImportBatch{OrganizationID: organization}
 			archiveIDs := make(map[string]conversationstore.ContentObject)
 			for _, row := range page {
 				prepared, objects, err := prepareConversationImportRow(ctx, source, copyHash, organization, table, row, archiveIDs)
@@ -211,7 +211,7 @@ func (r *Repository) importConversationHistoryCopy(ctx context.Context, copyHash
 
 			}
 			batch.ContentObjects = uniqueConversationContentObjects(batch.ContentObjects)
-			if err := r.ImportConversationBatch(ctx, batch); err != nil {
+			if err := ImportConversationBatch(ctx, host, batch); err != nil {
 				return fmt.Errorf("write %s import page: %w", table.source, err)
 			}
 			result.Rows += int64(len(page))
@@ -220,11 +220,16 @@ func (r *Repository) importConversationHistoryCopy(ctx context.Context, copyHash
 	return nil
 }
 
-func readConversationHistoryPage(ctx context.Context, source ConversationHistoryImportSource, table conversationImportTable, organization tracker.OrganizationID, after int64) ([]conversationSourceRow, error) {
+func PrepareMessageImportRow(ctx context.Context, source HistoryImportSource, bundle *neutralimport.Bundle, organization tracker.OrganizationID, rowID int64, values map[string]storagecatalog.Cell) ([]ImportRow, []conversationstore.ContentObject, error) {
+	source.neutral = bundle
+	return prepareConversationImportRow(ctx, source, bundle.Identity().SourceSHA256, organization, conversationImportTable{source: "conversation_messages", target: "conversation_messages", keys: []string{"id"}}, conversationSourceRow{rowID: rowID, cells: values}, map[string]conversationstore.ContentObject{})
+}
+
+func readConversationHistoryPage(ctx context.Context, source HistoryImportSource, table conversationImportTable, organization tracker.OrganizationID, after int64) ([]conversationSourceRow, error) {
 	return readNeutralConversationHistoryPage(ctx, source, table, after)
 }
 
-func prepareConversationImportRow(ctx context.Context, source ConversationHistoryImportSource, copyHash string, organization tracker.OrganizationID, table conversationImportTable, row conversationSourceRow, archiveIDs map[string]conversationstore.ContentObject) ([]ConversationImportRow, []conversationstore.ContentObject, error) {
+func prepareConversationImportRow(ctx context.Context, source HistoryImportSource, copyHash string, organization tracker.OrganizationID, table conversationImportTable, row conversationSourceRow, archiveIDs map[string]conversationstore.ContentObject) ([]ImportRow, []conversationstore.ContentObject, error) {
 	if table.source == "conversation_attachments" {
 		return nil, nil, nil
 	}
@@ -303,8 +308,8 @@ func prepareConversationImportRow(ctx context.Context, source ConversationHistor
 	if value, ok := targetValues["created_at"].(time.Time); ok {
 		createdAt = value
 	}
-	receipt := ConversationImportReceipt{SnapshotID: copyHash, Table: table.target, SourceRow: row.rowID, RequestHash: requestHash, CreatedAt: createdAt}
-	return []ConversationImportRow{{Table: table.target, Columns: columns, Values: values, Receipt: receipt, legacyReceiptHash: legacyReceiptHash}}, conversationObjectsForCell(row.cells, archiveIDs), nil
+	receipt := ImportReceipt{SnapshotID: copyHash, Table: table.target, SourceRow: row.rowID, RequestHash: requestHash, CreatedAt: createdAt}
+	return []ImportRow{{Table: table.target, Columns: columns, Values: values, Receipt: receipt, legacyReceiptHash: legacyReceiptHash}}, conversationObjectsForCell(row.cells, archiveIDs), nil
 }
 
 func conversationImportRequestHash(copyHash, table string, row int64, columns []string, values []any) (string, error) {
@@ -371,7 +376,7 @@ func conversationObjectsForCell(cells map[string]storagecatalog.Cell, archiveIDs
 	return []conversationstore.ContentObject{object}
 }
 
-func prepareConversationAttachment(ctx context.Context, source ConversationHistoryImportSource, copyHash string, organization tracker.OrganizationID, row conversationSourceRow, archiveIDs map[string]conversationstore.ContentObject) (ConversationImportAttachment, *conversationstore.ContentObject, error) {
+func prepareConversationAttachment(ctx context.Context, source HistoryImportSource, copyHash string, organization tracker.OrganizationID, row conversationSourceRow, archiveIDs map[string]conversationstore.ContentObject) (ImportAttachment, *conversationstore.ContentObject, error) {
 	values := make(map[string]storagecatalog.Value, len(row.cells))
 	for column, cell := range row.cells {
 		if column == "conversion_state" {
@@ -379,7 +384,7 @@ func prepareConversationAttachment(ctx context.Context, source ConversationHisto
 		}
 		decoded, err := source.Catalog.Decode("hub/conversation_attachments", column, cell)
 		if err != nil {
-			return ConversationImportAttachment{}, nil, err
+			return ImportAttachment{}, nil, err
 		}
 		values[column] = decoded
 	}
@@ -394,7 +399,7 @@ func prepareConversationAttachment(ctx context.Context, source ConversationHisto
 			var err error
 			prepared, err = prepareConversationArchiveObject(ctx, source, organization, oldContentID)
 			if err != nil {
-				return ConversationImportAttachment{}, nil, err
+				return ImportAttachment{}, nil, err
 			}
 			archiveIDs[oldContentID] = prepared
 		}
@@ -405,21 +410,21 @@ func prepareConversationAttachment(ctx context.Context, source ConversationHisto
 		var err error
 		blob, err = neutralConversationBlob(ctx, source, artifactRef)
 		if err != nil {
-			return ConversationImportAttachment{}, nil, err
+			return ImportAttachment{}, nil, err
 		}
 
 		if int64(len(blob)) != values["size"].Integer || len(blob) == 0 {
-			return ConversationImportAttachment{}, nil, artifact.ErrIntegrity
+			return ImportAttachment{}, nil, artifact.ErrIntegrity
 		}
 		ref, err := source.Objects.StoreDetail(ctx, string(organization), blob)
 		if err != nil {
-			return ConversationImportAttachment{}, nil, err
+			return ImportAttachment{}, nil, err
 		}
 		stored, err := source.Objects.ReadDetail(ctx, string(organization), ref)
 		if err != nil || !bytes.Equal(stored, blob) {
-			return ConversationImportAttachment{}, nil, errors.Join(artifact.ErrIntegrity, err)
+			return ImportAttachment{}, nil, errors.Join(artifact.ErrIntegrity, err)
 		}
-		contentID = pgConversationContentID(string(organization), ref)
+		contentID = ContentID(string(organization), ref)
 		prepared := conversationstore.ContentObject{OrganizationID: organization, ID: contentID, Reference: ref, CreatedAt: values["created_at"].Time}
 		object = &prepared
 	}
@@ -440,16 +445,16 @@ func prepareConversationAttachment(ctx context.Context, source ConversationHisto
 		Content string
 	}{copyHash, row.rowID, contentID})
 	if err != nil {
-		return ConversationImportAttachment{}, nil, err
+		return ImportAttachment{}, nil, err
 	}
 	digest := sha256.Sum256(request)
 	createdAt := values["created_at"].Time
 	record := conversationstore.Attachment{OrganizationID: organization, ConversationID: conversationID, ProjectID: tracker.ProjectID(row.project), ID: attachmentID, MessageID: messageID, PrincipalID: values["principal_id"].Text, Name: values["name"].Text, MIME: values["mime"].Text, Size: values["size"].Integer, ArtifactRef: artifactRef, ContentID: contentID, CreatedAt: createdAt, ExpiresAt: expiresAt, DeletedAt: deletedAt}
-	receipt := ConversationImportReceipt{SnapshotID: copyHash, Table: "conversation_attachments", SourceRow: row.rowID, RequestHash: hex.EncodeToString(digest[:]), CreatedAt: createdAt}
-	return ConversationImportAttachment{Record: record, Receipt: receipt}, object, nil
+	receipt := ImportReceipt{SnapshotID: copyHash, Table: "conversation_attachments", SourceRow: row.rowID, RequestHash: hex.EncodeToString(digest[:]), CreatedAt: createdAt}
+	return ImportAttachment{Record: record, Receipt: receipt}, object, nil
 }
 
-func prepareConversationArchiveObject(ctx context.Context, source ConversationHistoryImportSource, organization tracker.OrganizationID, sourceID string) (conversationstore.ContentObject, error) {
+func prepareConversationArchiveObject(ctx context.Context, source HistoryImportSource, organization tracker.OrganizationID, sourceID string) (conversationstore.ContentObject, error) {
 	var metadata conversationArchiveSource
 	var kind, retention, createdAt string
 	var compressed, uncompressed int64
@@ -484,7 +489,7 @@ func prepareConversationArchiveObject(ctx context.Context, source ConversationHi
 	if int64(len(content)) != metadata.reference.UncompressedSize {
 		return conversationstore.ContentObject{}, artifact.ErrIntegrity
 	}
-	id := pgConversationContentID(string(organization), metadata.reference)
+	id := ContentID(string(organization), metadata.reference)
 	return conversationstore.ContentObject{OrganizationID: organization, ID: id, Reference: metadata.reference, CreatedAt: metadata.createdAt}, nil
 }
 

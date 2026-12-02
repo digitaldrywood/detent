@@ -9,6 +9,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/attachmentstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/conversationstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/conversationrecords"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -234,7 +235,7 @@ FROM scanned m ORDER BY m.seq`, s.organization, id, stamp.ProjectID, stamp.WorkI
 	scanned := 0
 	for rows.Next() {
 		row := &storageArchiveMessageRow{row: rows}
-		message, err := scanPGMessage(row)
+		message, err := conversationrecords.ScanMessage(row)
 		if err != nil {
 			return result, err
 		}

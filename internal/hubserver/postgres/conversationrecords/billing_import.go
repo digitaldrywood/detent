@@ -1,4 +1,4 @@
-package postgres
+package conversationrecords
 
 import (
 	"context"
@@ -12,15 +12,14 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
-	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/neutralimport"
-	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgcore"
 	"github.com/digitaldrywood/detent/internal/mutation"
 	"github.com/digitaldrywood/detent/internal/storagecatalog"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-type ConversationBillingImportSource struct {
+type BillingImportSource struct {
 	BundlePath string
 	neutral    *neutralimport.Bundle
 	CopyPath   string
@@ -31,18 +30,18 @@ type ConversationBillingImportSource struct {
 	snapshotID string
 }
 
-type ConversationBillingImportResult struct {
+type BillingImportResult struct {
 	Prices int64
 	Usage  int64
 }
 
-func (r *Repository) ImportConversationBilling(ctx context.Context, source ConversationBillingImportSource) (ConversationBillingImportResult, error) {
+func ImportBilling(ctx context.Context, host ImportHost, source BillingImportSource) (BillingImportResult, error) {
 	if source.CopyPath != "" {
-		return ConversationBillingImportResult{}, neutralimport.ErrInvalid
+		return BillingImportResult{}, neutralimport.ErrInvalid
 
 	}
 
-	var result ConversationBillingImportResult
+	var result BillingImportResult
 	if source.BundlePath == "" || source.Objects == nil || source.Source.Store != "hub" || strings.TrimSpace(source.Source.OrganizationID) != source.Source.OrganizationID || source.Source.OrganizationID == "" {
 		return result, errors.New("invalid conversation billing import source")
 	}
@@ -64,19 +63,19 @@ func (r *Repository) ImportConversationBilling(ctx context.Context, source Conve
 				return err
 			}
 		}
-		if err := r.PinVerifiedNeutralImport(ctx, bundle, source.Objects); err != nil {
+		if err := host.PinVerifiedNeutralImport(ctx, bundle, source.Objects); err != nil {
 			return err
 		}
 		source.neutral, source.snapshotID = bundle, bundle.Identity().SourceSHA256
 		var err error
-		result, err = r.importConversationBillingCopy(ctx, source)
+		result, err = importConversationBillingCopy(ctx, host, source)
 		return err
 	})
 	return result, err
 }
 
-func (r *Repository) importConversationBillingCopy(ctx context.Context, source ConversationBillingImportSource) (ConversationBillingImportResult, error) {
-	var result ConversationBillingImportResult
+func importConversationBillingCopy(ctx context.Context, host ImportHost, source BillingImportSource) (BillingImportResult, error) {
+	var result BillingImportResult
 	encoded, err := json.Marshal(struct {
 		Catalog storagecatalog.Catalog
 		Schema  storagecatalog.Schema
@@ -99,12 +98,12 @@ func (r *Repository) importConversationBillingCopy(ctx context.Context, source C
 		return result, err
 	}
 	organization := tracker.OrganizationID(source.Source.OrganizationID)
-	if err := r.transaction(ctx, organization, corestore.Background, false, func(s *session) error {
-		if _, err := s.db.Exec(ctx, `INSERT INTO conversation_billing_imports(organization_id,source_schema,snapshot_id,catalog_digest) VALUES($1,$2,$3,$4) ON CONFLICT(organization_id) DO NOTHING`, organization, source.Source.Schema, source.snapshotID, catalogDigest); err != nil {
+	if err := host.Transaction(ctx, organization, func(tx pgcore.Transaction, _ ArchiveHost) error {
+		if _, err := tx.DB.Exec(ctx, `INSERT INTO conversation_billing_imports(organization_id,source_schema,snapshot_id,catalog_digest) VALUES($1,$2,$3,$4) ON CONFLICT(organization_id) DO NOTHING`, organization, source.Source.Schema, source.snapshotID, catalogDigest); err != nil {
 			return err
 		}
 		var sourceSchema, snapshot, catalog string
-		if err := s.db.QueryRow(ctx, `SELECT source_schema,snapshot_id,catalog_digest FROM conversation_billing_imports WHERE organization_id=$1`, organization).Scan(&sourceSchema, &snapshot, &catalog); err != nil {
+		if err := tx.DB.QueryRow(ctx, `SELECT source_schema,snapshot_id,catalog_digest FROM conversation_billing_imports WHERE organization_id=$1`, organization).Scan(&sourceSchema, &snapshot, &catalog); err != nil {
 			return err
 		}
 		if sourceSchema != source.Source.Schema || snapshot != source.snapshotID || catalog != catalogDigest {
@@ -146,9 +145,9 @@ func (r *Repository) importConversationBillingCopy(ctx context.Context, source C
 			if len(page) == 0 {
 				break
 			}
-			if err := r.WriteTenant(ctx, organization, corestore.Background, func(w tenantstore.Writer) error {
+			if err := host.Transaction(ctx, organization, func(tx pgcore.Transaction, _ ArchiveHost) error {
 				for _, values := range page {
-					if err := importConversationBillingRow(ctx, w, organization, table.name, values); err != nil {
+					if err := importConversationBillingRow(ctx, tx, organization, table.name, values); err != nil {
 						return err
 					}
 				}
@@ -159,8 +158,8 @@ func (r *Repository) importConversationBillingCopy(ctx context.Context, source C
 			*table.count += int64(len(page))
 		}
 	}
-	err = r.transaction(ctx, organization, corestore.Background, false, func(s *session) error {
-		written, err := s.db.Exec(ctx, `UPDATE conversation_billing_imports SET completed=true,price_rows=$5,usage_rows=$6 WHERE organization_id=$1 AND source_schema=$2 AND snapshot_id=$3 AND catalog_digest=$4 AND (NOT completed OR (price_rows=$5 AND usage_rows=$6))`, organization, source.Source.Schema, source.snapshotID, catalogDigest, result.Prices, result.Usage)
+	err = host.Transaction(ctx, organization, func(tx pgcore.Transaction, _ ArchiveHost) error {
+		written, err := tx.DB.Exec(ctx, `UPDATE conversation_billing_imports SET completed=true,price_rows=$5,usage_rows=$6 WHERE organization_id=$1 AND source_schema=$2 AND snapshot_id=$3 AND catalog_digest=$4 AND (NOT completed OR (price_rows=$5 AND usage_rows=$6))`, organization, source.Source.Schema, source.snapshotID, catalogDigest, result.Prices, result.Usage)
 		if err != nil {
 			return err
 		}
@@ -173,9 +172,9 @@ func (r *Repository) importConversationBillingCopy(ctx context.Context, source C
 	return result, err
 }
 
-func importConversationBillingRow(ctx context.Context, w tenantstore.Writer, organization tracker.OrganizationID, table string, v map[string]storagecatalog.Value) error {
+func importConversationBillingRow(ctx context.Context, tx pgcore.Transaction, organization tracker.OrganizationID, table string, v map[string]storagecatalog.Value) error {
 	if table == "conversation_prices" {
-		return w.CreateConversationPrice(ctx, billingstore.ConversationPrice{OrganizationID: organization, ID: v["id"].Integer, Provider: v["provider"].Text, Model: v["model"].Text, EffectiveAt: time.UnixMicro(v["effective_at"].Integer).UTC(), Input: v["input"].Real, CachedInput: v["cached_input"].Real, Output: v["output"].Real})
+		return CreateConversationPrice(ctx, tx, billingstore.ConversationPrice{OrganizationID: organization, ID: v["id"].Integer, Provider: v["provider"].Text, Model: v["model"].Text, EffectiveAt: time.UnixMicro(v["effective_at"].Integer).UTC(), Input: v["input"].Real, CachedInput: v["cached_input"].Real, Output: v["output"].Real})
 	}
 	usage := billingstore.ConversationUsage{OrganizationID: tracker.OrganizationID(v["organization_id"].Text), ProjectID: tracker.ProjectID(v["project_id"].Text), ConversationID: v["conversation_id"].Text, TurnID: v["turn_id"].Text, Provider: v["provider"].Text, Model: v["model"].Text, OccurredAt: time.UnixMicro(v["occurred_at"].Integer).UTC(), Input: v["input"].Integer, CachedInput: v["cached_input"].Integer, Output: v["output"].Integer, ReasoningOutput: v["reasoning_output"].Integer, Outcome: v["outcome"].Text}
 	if !v["price_id"].Null {
@@ -187,10 +186,10 @@ func importConversationBillingRow(ctx context.Context, w tenantstore.Writer, org
 	if !v["cache_savings_usd"].Null {
 		usage.CacheSavingsUSD = new(v["cache_savings_usd"].Real)
 	}
-	_, err := w.RecordConversationUsage(ctx, usage)
+	_, err := RecordConversationUsage(ctx, tx, usage)
 	return err
 }
 
-func readConversationBillingPage(ctx context.Context, source ConversationBillingImportSource, binding *storagecatalog.Binding, table string, columns, keys []string, after []any) ([]map[string]storagecatalog.Value, []any, error) {
+func readConversationBillingPage(ctx context.Context, source BillingImportSource, binding *storagecatalog.Binding, table string, columns, keys []string, after []any) ([]map[string]storagecatalog.Value, []any, error) {
 	return readNeutralConversationBillingPage(ctx, source, binding, table, columns, keys, after)
 }

@@ -1,4 +1,4 @@
-package postgres
+package conversationrecords
 
 import (
 	"context"
@@ -19,7 +19,7 @@ type continuationSourceEvidence struct {
 	digest    string
 }
 
-func validateNeutralContinuationOwnership(ctx context.Context, source ConversationHistoryImportSource) error {
+func validateNeutralContinuationOwnership(ctx context.Context, source HistoryImportSource) error {
 	var cursor []string
 	for {
 		page, err := source.neutral.Page(ctx, "conversations", cursor, continuationIndexPageRows)
@@ -45,7 +45,7 @@ func validateNeutralContinuationOwnership(ctx context.Context, source Conversati
 	}
 }
 
-func importConversationContinuation(ctx context.Context, source ConversationHistoryImportSource, id, origin string, head int64) (bool, error) {
+func importConversationContinuation(ctx context.Context, source HistoryImportSource, id, origin string, head int64) (bool, error) {
 	if origin != "worker" {
 		return false, nil
 	}
@@ -53,7 +53,7 @@ func importConversationContinuation(ctx context.Context, source ConversationHist
 	return evidence.ownership, err
 }
 
-func readNeutralContinuation(ctx context.Context, source ConversationHistoryImportSource, id string, head int64) (continuationSourceEvidence, error) {
+func readNeutralContinuation(ctx context.Context, source HistoryImportSource, id string, head int64) (continuationSourceEvidence, error) {
 	var result continuationSourceEvidence
 	if source.messages == nil || head < 0 {
 		return result, neutralimport.ErrInvalid

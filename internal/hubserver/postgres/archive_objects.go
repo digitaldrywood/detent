@@ -16,6 +16,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/artifactstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/conversationrecords"
 )
 
 func (s *session) ArchiveObject(ctx context.Context, id string) (artifactstore.ArchiveObject, error) {
@@ -209,7 +210,7 @@ func (s *session) RemoveArchiveOwner(ctx context.Context, owner artifactstore.Ar
 			return err
 		}
 	}
-	contentID := pgConversationContentID(string(s.organization), object.Reference)
+	contentID := conversationrecords.ContentID(string(s.organization), object.Reference)
 	if _, err := s.db.Exec(ctx, `DELETE FROM conversation_content_objects WHERE organization_id=$1 AND id=$2 AND archive_id=$3`, s.organization, contentID, owner.ArchiveID); err != nil {
 		return mapError(ctx, err)
 	}

@@ -1,4 +1,4 @@
-package postgres
+package conversationrecords
 
 import (
 	"context"
@@ -7,7 +7,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/storagecatalog"
 )
 
-func readNeutralConversationBillingPage(ctx context.Context, source ConversationBillingImportSource, binding *storagecatalog.Binding, table string, columns, keys []string, after []any) ([]map[string]storagecatalog.Value, []any, error) {
+func readNeutralConversationBillingPage(ctx context.Context, source BillingImportSource, binding *storagecatalog.Binding, table string, columns, keys []string, after []any) ([]map[string]storagecatalog.Value, []any, error) {
 	var cursor []string
 	for _, value := range after {
 		cursor = append(cursor, fmt.Sprint(value))
