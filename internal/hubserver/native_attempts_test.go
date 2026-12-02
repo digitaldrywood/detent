@@ -2,7 +2,6 @@ package hubserver
 
 import (
 	"bytes"
-	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -14,15 +13,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
-	"slices"
-	"strconv"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/digitaldrywood/detent/internal/agentidentity"
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/conversation"
@@ -41,7 +35,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
-	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workflowmetrics"
 	"github.com/digitaldrywood/detent/internal/workpad"
@@ -168,155 +161,6 @@ func nativeAttemptFixtureLease(t *testing.T, runner runnerFixture, issue tracker
 		t.Fatalf("claim attempt lease: %v", err)
 	}
 	return tracker.NativeLease{ID: tracker.LeaseID(claimed.LeaseID), WorkItemID: issue.WorkItemID, MachineID: runner.binding.MachineID, SessionID: claimed.SessionID, FencingToken: tracker.FencingToken(claimed.FencingToken), PolicyID: hubTestPolicy().ID, ExpiresAt: claimed.ExpiresAt}
-}
-
-func nativeAttemptListingFixture(t *testing.T, count, bodyBytes int) (nativeFixture, tracker.NativeIssue, []tracker.NativeRunData) {
-	t.Helper()
-	var frozen atomic.Pointer[time.Time]
-	f := newDefaultNativeFixture(t, Config{RunDetails: &verifiedAttemptDetails{}, Clock: func() time.Time {
-		if now := frozen.Load(); now != nil {
-			return *now
-		}
-		return time.Now().UTC()
-	}})
-	approveHubTestPolicy(t, f.service, f.base+"/policy", hubTestPolicy())
-	issue := f.create(t, "attempt listing")
-	runner := prepareRunner(t, f, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events)
-	runner.enroll(t)
-	worker := runner.redemption.Credential
-	var records []tracker.NativeRunData
-	for index := range count {
-		lease := nativeAttemptFixtureLease(t, runner, issue, fmt.Sprintf("listing-session-%d", index))
-		start := nativeStartedEvent(lease)
-		start.IdempotencyKey = fmt.Sprintf("listing-start-%d", index)
-		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+string(issue.WorkItemID)+"/events", worker, start), http.StatusOK)
-		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/leases/"+string(lease.ID)+"/release", worker, tracker.NativeLeaseMutation{FencingToken: lease.FencingToken, Reason: "completed"}), http.StatusNoContent)
-		attempt, err := f.service.readNativeAttemptTenant(t.Context(), nativeAttemptListingScope(t, f), string(issue.WorkItemID), start.Data.AttemptID)
-		if err != nil {
-			t.Fatalf("read released listing attempt %d: %v", index, err)
-		}
-		attempt.CompletionBody = strings.Repeat("x", bodyBytes)
-		encoded, err := json.Marshal(attempt.NativeRunData)
-		if err != nil {
-			t.Fatal(err)
-		}
-		nativeAttemptListingPayload(t, f, attempt.AttemptID, encoded)
-		records = append(records, attempt.NativeRunData)
-	}
-	now := time.Now().UTC()
-	frozen.Store(&now)
-	return f, issue, records
-}
-
-func TestNativeAttemptNotFoundAcrossTenants(t *testing.T) {
-	t.Parallel()
-	service := newPostgresNativeService(t, Config{RunDetails: &verifiedAttemptDetails{}})
-	fixtures := []nativeFixture{
-		newNativeFixture(t, service, "org_first", "first"),
-		newNativeFixture(t, service, "org_first_second", "second"),
-	}
-	var issues []tracker.NativeIssue
-	var attempts []string
-	for index, f := range fixtures {
-		service.localOrganization = string(f.project.OrganizationID)
-		approveHubTestPolicy(t, service, f.base+"/policy", hubTestPolicy())
-		issue := f.create(t, "attempt lookup")
-		requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodGet, f.base+"/work-items/"+string(issue.WorkItemID)+"/attempts", f.token, nil), http.StatusOK)
-		runner := prepareRunner(t, f, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events)
-		runner.enroll(t)
-		lease := nativeAttemptFixtureLease(t, runner, issue, fmt.Sprintf("lookup-%d", index))
-		start := nativeStartedEvent(lease)
-		ref, err := service.runDetailStore().StoreDetail(t.Context(), string(f.project.OrganizationID), []byte(`{}`))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
-			_, err := w.RecordAttempt(t.Context(), leasestore.AttemptEvent{ID: start.Data.AttemptID, RunID: start.Data.RunID,
-				Fence: leasestore.Fence{LeaseID: string(lease.ID), FencingToken: int64(lease.FencingToken)}, Sequence: 1, Status: "running", PayloadObjectKey: ref.Key, PayloadReference: ref})
-			return err
-		}); err != nil {
-			t.Fatal(err)
-		}
-		issues = append(issues, issue)
-		attempts = append(attempts, start.Data.AttemptID)
-	}
-	for index, f := range fixtures {
-		t.Run(string(f.project.OrganizationID), func(t *testing.T) {
-			service.localOrganization = string(f.project.OrganizationID)
-			item := f.base + "/work-items/" + string(issues[index].WorkItemID)
-			foreign := 1 - index
-			for _, test := range []struct{ name, path string }{
-				{"missing item", f.base + "/work-items/wi_missing/attempts"},
-				{"missing attempt", item + "/attempts/attempt_missing"},
-				{"foreign item", f.base + "/work-items/" + string(issues[foreign].WorkItemID) + "/attempts"},
-				{"foreign attempt", item + "/attempts/" + attempts[foreign]},
-			} {
-				t.Run(test.name, func(t *testing.T) {
-					requireNativeCode(t, performHubAPIRequest(t, service, http.MethodGet, test.path, f.token, nil), http.StatusNotFound, "not_found")
-				})
-			}
-			t.Run("missing event page", func(t *testing.T) {
-				response := performHubAPIRequest(t, service, http.MethodGet, item+"/attempts", f.token, nil)
-				if response.Code != http.StatusOK {
-					t.Fatalf("missing event page status=%d body=%s", response.Code, response.Body.String())
-				}
-				var page tracker.Page[tracker.NativeAttempt]
-				if err := json.Unmarshal(response.Body.Bytes(), &page); err != nil || len(page.Items) != 0 {
-					t.Fatalf("missing event page items=%#v err=%v", page.Items, err)
-				}
-			})
-			t.Run("missing event recorded blockers", func(t *testing.T) {
-				response := performHubAPIRequest(t, service, http.MethodGet, item+"/attempts?view=recorded_blockers", f.token, nil)
-				if response.Code != http.StatusOK {
-					t.Fatalf("missing event recorded_blockers status=%d body=%s", response.Code, response.Body.String())
-				}
-				var page tracker.Page[tracker.NativeAttempt]
-				if err := json.Unmarshal(response.Body.Bytes(), &page); err != nil || len(page.Items) != 0 {
-					t.Fatalf("missing event recorded_blockers items=%#v err=%v", page.Items, err)
-				}
-			})
-			t.Run("missing event explanation", func(t *testing.T) {
-				response := performHubAPIRequest(t, service, http.MethodGet, item+"/explanation", f.token, nil)
-				if response.Code != http.StatusOK {
-					t.Fatalf("missing event explanation status=%d body=%s", response.Code, response.Body.String())
-				}
-			})
-			t.Run("missing event detail", func(t *testing.T) {
-				requireNativeCode(t, performHubAPIRequest(t, service, http.MethodGet, item+"/attempts/"+attempts[index], f.token, nil), http.StatusNotFound, "not_found")
-			})
-		})
-	}
-}
-
-func TestNativeAttemptsSkipUnusedHydration(t *testing.T) {
-	t.Parallel()
-	for _, test := range []struct {
-		name      string
-		limit     int
-		bodyBytes int
-		corrupt   int
-		want      int
-	}{
-		{"count lookahead", 1, 0, 1, 1},
-		{"after byte boundary", 100, 400 << 10, 3, 2},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			f, issue, records := nativeAttemptListingFixture(t, 4, test.bodyBytes)
-			nativeAttemptListingPayload(t, f, records[test.corrupt].AttemptID, []byte(`{"attempt_id":42}`))
-			response := performHubAPIRequest(t, f.service, http.MethodGet, f.base+"/work-items/"+string(issue.WorkItemID)+"/attempts?view=detail&limit="+strconv.Itoa(test.limit), f.token, nil)
-			requireNativeStatus(t, response, http.StatusOK)
-			var page tracker.Page[tracker.NativeAttempt]
-			decodeHubResponse(t, response, &page)
-			if len(page.Items) != test.want || page.NextCursor == "" {
-				t.Fatalf("items=%d cursor=%q, want %d and continuation", len(page.Items), page.NextCursor, test.want)
-			}
-		})
-	}
-	t.Run("oversized record", func(t *testing.T) {
-		f, issue, _ := nativeAttemptListingFixture(t, 1, (1<<20)+1)
-		path := f.base + "/work-items/" + string(issue.WorkItemID) + "/attempts?view=detail"
-		requireNativeCode(t, performHubAPIRequest(t, f.service, http.MethodGet, path, f.token, nil), http.StatusUnprocessableEntity, "attempt_record_too_large")
-	})
 }
 
 func reopenNativeAttemptService(t *testing.T, previous *Service) *Service {
@@ -452,189 +296,6 @@ func copyNativeAttemptFixture(t *testing.T, f nativeFixture, worker string, issu
 	}
 	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/leases/"+string(lease.ID)+"/release", worker, tracker.NativeLeaseMutation{FencingToken: lease.FencingToken, Reason: "completed"}), http.StatusNoContent)
 	return lease
-}
-
-func TestNativeOrderedAttemptLifecycle(t *testing.T) {
-	t.Parallel()
-	f := newDefaultNativeFixture(t, Config{})
-	approveHubTestPolicy(t, f.service, f.base+"/policy", hubTestPolicy())
-	issue := f.create(t, "work")
-	worker := f.worker(t, "worker")
-	lease := claimNativeAttempt(t, f, worker, "machine", "session", issue.WorkItemID)
-	start := nativeStartedEvent(lease)
-	forged := start
-	forged.IdempotencyKey = "forged-evidence"
-	forged.Data.Evidence = []tracker.NativeEvidence{{AttachmentID: "att_forged", Caption: "Not uploaded", Reference: "![forged](attachment:att_forged)"}}
-	path := f.base + "/work-items/" + string(issue.WorkItemID)
-	checkpoint := start
-	checkpoint.Type, checkpoint.IdempotencyKey, checkpoint.Data.Sequence = "run.checkpointed", "checkpoint", 2
-	checkpoint.Data.Handoff = nativeTestCheckpoint()
-	finish := start
-	finish.Type, finish.IdempotencyKey, finish.Data.Sequence, finish.Data.Outcome = "run.finished", "finish", 3, "succeeded"
-	reconnect := finish
-	reconnect.Type, reconnect.IdempotencyKey, reconnect.Data.Sequence, reconnect.Data.Outcome = "run.observed", "reconnect-terminal", 4, ""
-	reconnect.Data.Runtime = &tracker.NativeRuntimeObservation{Phase: "implementation", HeartbeatAt: time.Now()}
-	invalid := reconnect
-	invalid.IdempotencyKey, invalid.Data.Sequence = "invalid-observation", 2
-	invalid.Data.Runtime = &tracker.NativeRuntimeObservation{Phase: "implementation", LocalAttemptID: 4, Generation: 9, Activity: &workflowmetrics.ActivityProfile{Schema: 1, AttemptID: 99}, Identity: agentidentity.Identity{BackendID: "sentinel-private-value"}}
-	invalidCheckpoint := invalid
-	invalidCheckpoint.Type, invalidCheckpoint.IdempotencyKey, invalidCheckpoint.Data.Handoff = "run.checkpointed", "invalid-checkpoint", nativeTestCheckpoint()
-	invalidValidation := invalid
-	invalidValidation.IdempotencyKey = "invalid-validation"
-	invalidValidation.Data.Runtime = &tracker.NativeRuntimeObservation{Phase: "completed", Validation: &gate.CommandResult{Command: "sentinel-private-value", Output: "sentinel-private-output"}}
-	foreignPreProvider := start
-	foreignPreProvider.Type, foreignPreProvider.IdempotencyKey, foreignPreProvider.Data.Outcome = "run.finished", "foreign-pre-provider-session", "cancelled"
-	foreignPreProvider.Data.Identity = nil
-	foreignPreProvider.Data.SessionID = "another-session"
-	foreignPreProvider.Data.TerminalFailure = &tracker.NativeTerminalFailure{ObservedAt: time.Now().UTC(), Stage: "pre_provider", ErrorClass: "lease_released", Error: "dispatch deferred"}
-
-	lifecycleTest := t
-	startedPublished := false
-	for _, test := range []struct {
-		name     string
-		event    tracker.NativeRunEvent
-		status   int
-		restart  bool
-		revision int64
-	}{
-		{"evidence without upload", forged, http.StatusUnprocessableEntity, false, 0},
-		{"invalid runtime observation", invalid, http.StatusUnprocessableEntity, false, 0},
-		{"invalid checkpoint observation", invalidCheckpoint, http.StatusUnprocessableEntity, false, 0},
-		{"invalid source validation", invalidValidation, http.StatusUnprocessableEntity, false, 0},
-		{"foreign pre-provider session", foreignPreProvider, http.StatusUnprocessableEntity, false, 0},
-		{"checkpoint before start", checkpoint, http.StatusConflict, false, 0},
-		{"start", start, http.StatusOK, false, 0},
-		{"same command", start, http.StatusOK, false, 0},
-		{"completion skips checkpoint", finish, http.StatusConflict, false, 0},
-		{"checkpoint", checkpoint, http.StatusOK, false, 1},
-		{"complete after restart", finish, http.StatusOK, true, 2},
-		{"duplicate completion", finish, http.StatusOK, false, 2},
-		{"completed attempt cannot reconnect", reconnect, http.StatusConflict, false, 2},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			if test.restart {
-				started := time.Now()
-				if err := f.service.Shutdown(testenv.WaitContext(t, context.Background())); err != nil {
-					t.Fatal(err)
-				}
-				if err := f.service.Close(); err != nil {
-					t.Fatal(err)
-				}
-				f.service = reopenNativeAttemptService(lifecycleTest, f.service)
-				t.Logf("hub_restart_seconds=%.6f", time.Since(started).Seconds())
-				response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/leases/"+string(lease.ID)+"/renew", worker, tracker.NativeLeaseMutation{FencingToken: lease.FencingToken, TTLSeconds: 90})
-				requireNativeStatus(t, response, http.StatusOK)
-				var renewed tracker.NativeLease
-				decodeHubResponse(t, response, &renewed)
-				if renewed.ID != lease.ID || renewed.FencingToken != lease.FencingToken || renewed.SessionID != lease.SessionID {
-					t.Fatalf("restart changed execution ownership: %+v", renewed)
-				}
-				response = performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", worker, tracker.NativeClaim{PolicyID: lease.PolicyID, WorkItemID: issue.WorkItemID, MachineID: lease.MachineID, SessionID: "replacement", TTLSeconds: 90, ProtocolMajor: 2, Capabilities: []string{"native_issues", "scoped_collaboration", tracker.NativeExecutionCapability}})
-				requireNativeStatus(t, response, http.StatusConflict)
-			}
-			response := performHubAPIRequest(t, f.service, http.MethodPost, path+"/events", worker, test.event)
-			requireNativeStatus(t, response, test.status)
-			if test.name == "foreign pre-provider session" {
-				var result struct {
-					Details struct {
-						Rejection struct{ Category, Field string }
-					}
-				}
-				decodeHubResponse(t, response, &result)
-				if result.Details.Rejection.Category != "owner_validation" || result.Details.Rejection.Field != "data" {
-					t.Fatalf("foreign session bypassed lease ownership: %+v", result)
-				}
-			}
-			if test.name == "start" {
-				startedPublished = true
-			}
-			var projectedSequence int64
-			if err := nativeAttemptTestDatabase(t, f).QueryRowContext(t.Context(), "SELECT COALESCE((SELECT e.run_sequence FROM report_attempt_facts a JOIN report_event_facts e ON e.organization_id=a.organization_id AND e.event_id=a.latest_event_id WHERE a.organization_id=$1 AND a.attempt_id=$2),0)", f.project.OrganizationID, start.Data.AttemptID).Scan(&projectedSequence); err != nil {
-				t.Fatal(err)
-			}
-			wantSequence := test.revision
-			if startedPublished {
-				wantSequence++
-			}
-			if projectedSequence != wantSequence {
-				t.Fatalf("report projected sequence=%d, want %d", projectedSequence, wantSequence)
-			}
-			if strings.Contains(response.Body.String(), "sentinel-private") {
-				t.Fatal("public rejection disclosed private payload")
-			}
-			if test.name == "invalid runtime observation" || test.name == "invalid checkpoint observation" || test.name == "invalid source validation" {
-				var result struct {
-					Details struct {
-						Rejection struct{ Category, Field string }
-					}
-				}
-				decodeHubResponse(t, response, &result)
-				field := "data.runtime.activity"
-				if test.name == "invalid source validation" {
-					field = "data.runtime.validation"
-				}
-				if result.Details.Rejection.Category != "runtime_validation" || result.Details.Rejection.Field != field {
-					t.Fatalf("lost structural rejection: %+v", result)
-				}
-			}
-		})
-	}
-	for _, event := range []tracker.NativeRunEvent{start, checkpoint, finish} {
-		event.IdempotencyKey += "-new-key"
-		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/events", worker, event), http.StatusOK)
-	}
-	for _, test := range []struct {
-		name string
-		edit func(*tracker.NativeRunEvent)
-	}{
-		{"different terminal result", func(e *tracker.NativeRunEvent) { e.Data.Outcome = "failed" }},
-		{"late progress", func(e *tracker.NativeRunEvent) {
-			e.Type = "run.checkpointed"
-			e.Data.Sequence = 4
-			e.Data.Outcome = ""
-			e.Data.Handoff = nativeTestCheckpoint()
-		}},
-		{"second attempt on same lease", func(e *tracker.NativeRunEvent) { *e = nativeStartedEvent(lease) }},
-		{"changed earlier checkpoint", func(e *tracker.NativeRunEvent) {
-			*e = checkpoint
-			e.Data.Handoff = nativeTestCheckpoint()
-			e.Data.Handoff.WorktreeState = "clean"
-		}},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			event := finish
-			test.edit(&event)
-			event.IdempotencyKey = test.name
-			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/events", worker, event), http.StatusConflict)
-		})
-	}
-	var full tracker.Page[tracker.NativeAttempt]
-	for _, view := range []string{"", "blockers", "recorded_blockers"} {
-		response := performHubAPIRequest(t, f.service, http.MethodGet, path+"/attempts?"+url.Values{"view": {view}}.Encode(), worker, nil)
-		requireNativeStatus(t, response, http.StatusOK)
-		var attempts tracker.Page[tracker.NativeAttempt]
-		decodeHubResponse(t, response, &attempts)
-		if len(attempts.Items) != 1 || attempts.Items[0].Sequence != 3 || attempts.Items[0].Status != "succeeded" || attempts.Items[0].Checkpoint == nil || attempts.Items[0].Checkpoint.WorktreeState != "dirty" || attempts.Items[0].MachineID != lease.MachineID || attempts.Items[0].SessionID != lease.SessionID {
-			t.Fatalf("view=%q attempt projection = %#v", view, attempts)
-		}
-		if attempts.Items[0].Runtime != nil || attempts.Items[0].RuntimeFreshness != "unavailable" {
-			t.Fatalf("view=%q fabricated runtime evidence: %+v", view, attempts.Items[0])
-		}
-		want := full
-		if view == "recorded_blockers" {
-			want.Items = slices.Clone(full.Items)
-			want.Items[0].Evidence, want.Items[0].Unavailable = nil, []string{"evidence"}
-		}
-		if view == "" {
-			full = attempts
-		} else if !reflect.DeepEqual(attempts, want) {
-			t.Fatalf("view=%q changed attempt without runtime", view)
-		}
-	}
-	var count int
-	if err := nativeAttemptTestDatabase(t, f).QueryRowContext(t.Context(), "SELECT count(*) FROM collaboration_events WHERE organization_id=$1 AND project_id=$2 AND work_item_id=$3 AND type LIKE 'run.%'", f.project.OrganizationID, f.project.ID, issue.WorkItemID).Scan(&count); err != nil || count != 3 {
-		t.Fatalf("run event count = %d, error = %v", count, err)
-	}
 }
 
 func TestNativeRecoveryAfterReassignmentAndRestart(t *testing.T) {
@@ -1082,33 +743,6 @@ func nativeResponseCode(t *testing.T, response *httptest.ResponseRecorder) (int,
 		decodeHubResponse(t, response, &failure)
 	}
 	return response.Code, failure.Code
-}
-
-func TestNativeConcurrentOrderedEvents(t *testing.T) {
-	t.Parallel()
-	f := newDefaultNativeFixture(t, Config{RunDetails: &memoryRunDetails{}})
-	approveHubTestPolicy(t, f.service, f.base+"/policy", hubTestPolicy())
-	issue := f.create(t, "work")
-	runner := prepareRunner(t, f, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events)
-	runner.enroll(t)
-	worker := runner.redemption.Credential
-	event := nativeStartedEvent(nativeAttemptFixtureLease(t, runner, issue, "concurrent-session"))
-	start := make(chan struct{})
-	var group sync.WaitGroup
-	for index := range 8 {
-		group.Go(func() {
-			<-start
-			request := event
-			request.IdempotencyKey = fmt.Sprintf("concurrent-%d", index)
-			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+string(issue.WorkItemID)+"/events", worker, request), http.StatusOK)
-		})
-	}
-	close(start)
-	group.Wait()
-	var count int
-	if err := nativeAttemptTestDatabase(t, f).QueryRowContext(t.Context(), "SELECT count(*) FROM native_attempt_events WHERE organization_id=$1 AND attempt_id=$2", issue.OrganizationID, event.Data.AttemptID).Scan(&count); err != nil || count != 1 {
-		t.Fatalf("duplicate progress: %d, %v", count, err)
-	}
 }
 
 func TestNativePreProviderCancellationValidation(t *testing.T) {

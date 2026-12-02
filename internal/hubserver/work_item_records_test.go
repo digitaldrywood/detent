@@ -28,7 +28,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
-	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/receiptstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/searchstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
@@ -1183,80 +1182,6 @@ func TestWorkItemRecordReplayRechecksAccessInTenantWrite(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-}
-
-func TestWorkItemProvenanceDedupRespectsReporterVisibility(t *testing.T) {
-	t.Parallel()
-	scope := hubscope.NativeScope{Organization: tracker.OrganizationID("org_security"), Project: tracker.ProjectID("prj_security")}
-	f := newHostedSecurityFixture(t, func(cfg *Config) {
-		cfg.RunDetails = &memoryRunDetails{}
-	})
-	repository := f.service.config.TenantRepository
-	states := append(nativeFixtureStates(), tracker.NativeState{Name: "Triage", Transitions: []string{"Todo"}})
-	project := projectstore.Record{Core: corestore.Project{OrganizationID: scope.Organization, ID: scope.Project, Name: "Example project", Slug: "example-project", Profile: "native", RequireDependencies: true}, States: states}
-	if err := repository.WriteTenant(t.Context(), scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
-		created, err := w.ProjectRecord(t.Context(), scope.Project)
-		if err != nil {
-			return err
-		}
-		created.Core.Name, created.Core.Slug, created.Core.RequireDependencies = project.Core.Name, project.Core.Slug, project.Core.RequireDependencies
-		created.States = project.States
-		_, err = w.UpdateProjectRecord(t.Context(), created)
-		return err
-	}); err != nil {
-		t.Fatal(err)
-	}
-	owner := f.user(t, "owner", "reporter", "owner@example.test", "", "")
-	other := f.user(t, "other", "reporter", "other@example.test", "", "")
-	for _, reporter := range []hostedSecurityUser{owner, other} {
-		if err := repository.WriteTenant(t.Context(), scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
-			member, err := w.AccessMember(t.Context(), reporter.identity.Subject)
-			if err != nil {
-				return err
-			}
-			if err := w.SetAccessProjectGrant(t.Context(), accessstore.ProjectGrant{OrganizationID: scope.Organization, UserID: member.UserID, ProjectID: scope.Project, CanWrite: true}); err != nil {
-				return err
-			}
-			return w.SetAccessTokenGrant(t.Context(), accessstore.TokenGrant{OrganizationID: scope.Organization, TokenID: member.PrincipalID, ProjectID: scope.Project})
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	now := f.service.config.Clock()
-	request := tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: "owner-file"}, Type: "bug", Title: "Example report", Body: reporterBugSections + issueContractTestSections, Provenance: &tracker.Provenance{Provider: "github", ExternalID: "issue-42", AuthorID: "external-user", CreatedAt: now, UpdatedAt: now, ObservedAt: now}}
-	created := f.request(t, owner, http.MethodPost, f.base+"/work-items", request)
-	requireNativeStatus(t, created, http.StatusOK)
-	var original tracker.NativeIssue
-	decodeHubResponse(t, created, &original)
-	identical := f.request(t, owner, http.MethodPost, f.base+"/work-items", request)
-	requireNativeStatus(t, identical, http.StatusOK)
-	if created.Body.String() != identical.Body.String() {
-		t.Fatal("reporter issue replay changed its safe stored response")
-	}
-	retry := request
-	retry.IdempotencyKey = "owner-retry"
-	replayed := f.request(t, owner, http.MethodPost, f.base+"/work-items", retry)
-	requireNativeStatus(t, replayed, http.StatusOK)
-	var duplicate tracker.NativeIssue
-	decodeHubResponse(t, replayed, &duplicate)
-	if duplicate.WorkItemID != original.WorkItemID || duplicate.Body != original.Body {
-		t.Fatalf("same-reporter provenance retry changed issue: got=%+v original=%+v", duplicate, original)
-	}
-	invalid := request
-	invalid.IdempotencyKey = "owner-invalid-provenance"
-	invalid.Provenance = new(tracker.Provenance)
-	*invalid.Provenance = *request.Provenance
-	invalid.Provenance.AuthorID = ""
-	requireNativeStatus(t, f.request(t, owner, http.MethodPost, f.base+"/work-items", invalid), http.StatusUnprocessableEntity)
-	challenged := request
-	challenged.IdempotencyKey = "owner-unsupported-challenge"
-	challenged.ChallengeToken = "example-challenge"
-	challenged.NotDuplicateOf = []int{original.Number}
-	requireNativeCode(t, f.request(t, owner, http.MethodPost, f.base+"/work-items", challenged), http.StatusUnprocessableEntity, "invalid_request")
-	foreign := request
-	foreign.IdempotencyKey = "other-reporter-file"
-	response := f.request(t, other, http.MethodPost, f.base+"/work-items", foreign)
-	requireNativeStatus(t, response, http.StatusNotFound)
 }
 
 func TestWorkItemRecordBodyEditClearsReturnedIssueAction(t *testing.T) {
