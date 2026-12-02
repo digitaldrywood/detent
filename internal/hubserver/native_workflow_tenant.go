@@ -244,7 +244,7 @@ func (s *Service) prepareOrTransitionNativeIssue(ctx context.Context, scope hubs
 		}
 		var machineHold *leasestore.Attempt
 		if !human && !recordedRecovery && strings.EqualFold(request.State, "Blocked") && issueContractWorkerHumanAction(row, issue) == nil {
-			machineHold, err = s.recordedWorkerMachineHold(ctx, scope, row, request)
+			machineHold, _, err = s.recordedWorkerMachineHold(ctx, scope, row, request)
 			if err != nil {
 				return nil, err
 			}

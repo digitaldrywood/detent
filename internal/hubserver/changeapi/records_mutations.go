@@ -94,7 +94,7 @@ func (s *RecordMutations) ChangeRecordEvidenceCommand(ctx context.Context, scope
 		contentFields = []changefiles.ContentField{{Name: "body", Value: record.Body}}
 		if record.Escape != nil {
 			qualityEscape = *record.Escape
-			quality, err = s.deps.PrepareQualityEscapeTenant(ctx, scope, change, record, now)
+			quality, _, err = s.deps.PrepareQualityEscapeTenant(ctx, scope, change, record, now)
 			if err != nil {
 				return nil, hubapi.ProjectRecordError(err)
 			}
@@ -414,7 +414,7 @@ func (s *RecordMutations) ChangeCheckRecordMutation(c echo.Context, request trac
 		if err != nil {
 			return s.deps.NativeAPIError(c, err)
 		}
-		workflowPlan, err = s.deps.PrepareChangeCheckWorkflow(ctx, scope, change, version, check, approval, now)
+		workflowPlan, _, err = s.deps.PrepareChangeCheckWorkflow(ctx, scope, change, version, check, approval, now)
 		if err != nil {
 			return s.deps.NativeAPIError(c, hubapi.ProjectRecordError(err))
 		}

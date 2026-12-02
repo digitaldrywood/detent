@@ -121,7 +121,7 @@ func (s *Service) removeHostedMemberFor(ctx context.Context, credential hubapi.A
 		return err
 	}
 	scope := hubscope.NativeScope{Organization: s.accessOrganization(), Credential: credential, RequireHostedAdmin: true}
-	audit, err := s.prepareAccessAudit(ctx, credential.Hosted, "action", "DELETE "+hostedOrganizationBase+"/members/:member", "", http.StatusNoContent)
+	audit, _, err := s.prepareAccessAudit(ctx, credential.Hosted, "action", "DELETE "+hostedOrganizationBase+"/members/:member", "", http.StatusNoContent)
 	if err != nil {
 		return err
 	}

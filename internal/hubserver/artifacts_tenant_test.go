@@ -704,23 +704,6 @@ func (f postgresArtifactFixture) user(t *testing.T, name, role, email, grant, su
 	return user
 }
 
-func (f postgresArtifactFixture) grant(t *testing.T, user hostedSecurityUser, write, runner bool) {
-	t.Helper()
-	org := f.service.accessOrganization()
-	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
-		member, err := w.AccessMember(t.Context(), user.identity.Subject)
-		if err != nil {
-			return err
-		}
-		if err := w.SetAccessProjectGrant(t.Context(), accessstore.ProjectGrant{OrganizationID: org, UserID: member.UserID, ProjectID: f.project, CanWrite: write, ManageRunner: runner}); err != nil {
-			return err
-		}
-		return w.SetAccessTokenGrant(t.Context(), accessstore.TokenGrant{OrganizationID: org, TokenID: member.PrincipalID, ProjectID: f.project})
-	}); err != nil {
-		t.Fatal(err)
-	}
-}
-
 func seedPostgresHostedArtifact(t *testing.T, f postgresArtifactFixture) (artifact.Reference, string, string) {
 	t.Helper()
 	now := time.Now().UTC().Truncate(time.Microsecond)

@@ -666,7 +666,7 @@ func (s *Service) runWorkItemRecordMutation(ctx context.Context, scope hubscope.
 		return nil, err
 	}
 	content := eventstore.NewContent(s.runDetailStore())
-	mutationAudit, err := s.prepareWorkItemMutationAudit(ctx, scope, options)
+	mutationAudit, _, err := s.prepareWorkItemMutationAudit(ctx, scope, options)
 	if err != nil {
 		return nil, err
 	}

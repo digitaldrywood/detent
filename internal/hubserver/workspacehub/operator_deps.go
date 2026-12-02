@@ -39,7 +39,6 @@ type OperatorDeps struct {
 	ConversationsEnabled         func() bool
 	WorkspacesEnabled            func() bool
 	Chat                         OperatorChat
-	BoundScope                   func(context.Context) hubscope.NativeScope
 	LookupScope                  func(context.Context) (hubscope.NativeScope, bool)
 	Clock                        func() time.Time
 	Logger                       func() *slog.Logger

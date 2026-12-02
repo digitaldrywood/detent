@@ -43,8 +43,8 @@ type RecordMutationsDeps struct {
 	ChangeReviewRecordMutation        func(c echo.Context, request tracker.ReviewChange) error
 	HydrateChangeSummaryPolicy        func(ctx context.Context, content *eventstore.Content, scope hubscope.NativeScope, rows hubrecords.CurrentChangePolicyRows) (hubrecords.ChangeVersionApproval, error)
 	ValidateNativeProvenance          func(scope hubscope.NativeScope, provenance *tracker.Provenance) error
-	PrepareQualityEscapeTenant        func(ctx context.Context, scope hubscope.NativeScope, change tracker.ChangeRequest, request tracker.DiscussChange, now time.Time) (*changerules.PreparedQualityEscape, error)
-	PrepareChangeCheckWorkflow        func(ctx context.Context, scope hubscope.NativeScope, change tracker.ChangeRequest, version tracker.ChangeVersion, check tracker.ChangeCheck, approval hubrecords.ChangeVersionApproval, now time.Time) (*changelanding.ReviewWorkflow, error)
+	PrepareQualityEscapeTenant        func(ctx context.Context, scope hubscope.NativeScope, change tracker.ChangeRequest, request tracker.DiscussChange, now time.Time) (*changerules.PreparedQualityEscape, bool, error)
+	PrepareChangeCheckWorkflow        func(ctx context.Context, scope hubscope.NativeScope, change tracker.ChangeRequest, version tracker.ChangeVersion, check tracker.ChangeCheck, approval hubrecords.ChangeVersionApproval, now time.Time) (*changelanding.ReviewWorkflow, bool, error)
 	RecheckChangeReviewWorkflow       func(ctx context.Context, w tenantstore.Writer, scope hubscope.NativeScope, p *changelanding.ReviewWorkflow, current eventstore.Change) (bool, error)
 	LockChangeWorkflowTransition      func(ctx context.Context, w tenantstore.Writer, scope hubscope.NativeScope, p *changelanding.WorkflowTransition) (bool, error)
 	ApplyChangeWorkflowTransition     func(ctx context.Context, w tenantstore.Writer, scope hubscope.NativeScope, p *changelanding.WorkflowTransition) error

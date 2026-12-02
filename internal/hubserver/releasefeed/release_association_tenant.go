@@ -63,7 +63,7 @@ func (s *Delivery) AssociateReleasePickTenant(ctx context.Context, scope hubscop
 			if err != nil {
 				return nil, err
 			}
-			transition, err = s.deps.PrepareChangeWorkflowTransition(ctx, scope, change, check.approval, true, now)
+			transition, _, err = s.deps.PrepareChangeWorkflowTransition(ctx, scope, change, check.approval, true, now)
 			if err != nil {
 				return nil, err
 			}

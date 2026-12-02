@@ -129,7 +129,7 @@ func independentReview(t *testing.T, f changeFixture, change tracker.ChangeReque
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		plan, err := f.service.prepareIndependentRepairs(ctx, scope, change.WorkItemID, review.IndependentFailures(), change.ID+"/"+review.ID, review.CreatedAt)
+		plan, _, err := f.service.prepareIndependentRepairs(ctx, scope, change.WorkItemID, review.IndependentFailures(), change.ID+"/"+review.ID, review.CreatedAt)
 		if errors.Is(err, corestore.ErrSerializationFailure) {
 			continue
 		}
@@ -192,7 +192,7 @@ func TestIndependentFailureRepairDependency(t *testing.T) {
 		t.Fatal(err)
 	}
 	scope := independentFailureScope(t, f.nativeFixture)
-	if plan, err := f.service.prepareIndependentRepairs(t.Context(), scope, f.issue.WorkItemID, review.IndependentFailures(), change.ID, review.CreatedAt); err != nil || plan == nil || plan.refusal != "Canonical repair identity coverage is pending" || len(plan.dependencies) != 0 {
+	if plan, ok, err := f.service.prepareIndependentRepairs(t.Context(), scope, f.issue.WorkItemID, review.IndependentFailures(), change.ID, review.CreatedAt); err != nil || !ok || plan.refusal != "Canonical repair identity coverage is pending" || len(plan.dependencies) != 0 {
 		t.Fatalf("uninitialized canonical ownership plan=%+v error=%v", plan, err)
 	}
 	if more, err := f.service.refreshNativeIdentity(t.Context()); err != nil || !more {

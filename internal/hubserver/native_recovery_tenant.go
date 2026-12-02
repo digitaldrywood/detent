@@ -416,11 +416,11 @@ func (s *Service) readNativeRecoveryFactsTenant(ctx context.Context, scope hubsc
 		return result, fmt.Errorf("hydrate recovery work item relationships: %w", err)
 	}
 	if continuationEligible != nil && *continuationEligible && !ownsLiveLease && strings.EqualFold(result.Issue.State, "Blocked") {
-		recovery, err := s.readRecordedRecoveryIntent(ctx, scope, row, result.Issue, false)
+		_, eligible, err := s.readRecordedRecoveryIntent(ctx, scope, row, result.Issue, false)
 		if err != nil {
 			return result, fmt.Errorf("read recorded recovery intent: %w", err)
 		}
-		continuationEligible = new(recovery != nil)
+		continuationEligible = new(eligible)
 	}
 	result.ContinuationEligible = continuationEligible
 	result.Issue.OmittedFields = append(result.Issue.OmittedFields, "change_sequence")

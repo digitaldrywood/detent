@@ -52,7 +52,7 @@ type HeartbeatDeps struct {
 	CheckAdmission              func(ctx context.Context, writer billingstore.Writer, now time.Time, counted int64, metrics ...string) error
 	ApplyUsage                  func(ctx context.Context, writer billingstore.Writer, now time.Time, receiptID string, completion, heartbeat bool) error
 	ReadPage                    func(ctx context.Context, scope hubscope.NativeScope, path string, params url.Values) (int, workpage.Cursor, []byte, error)
-	ReadGitHubTask              func(ctx context.Context, scope hubscope.NativeScope) (*tracker.GitHubBatchTask, error)
+	ReadGitHubTask              func(ctx context.Context, scope hubscope.NativeScope) (*tracker.GitHubBatchTask, bool, error)
 	ReleasePublished            func(ctx context.Context, version, platform, architecture string) bool
 	StoreUpdateObservation      func(ctx context.Context, writer tenantstore.Writer, identity runnerstore.Identity, report *runnerauth.UpdateObservation, protocol int, version, platform, architecture string, now time.Time, releasePublished bool) error
 	ValidateConfigurationRunner func(view *runnerauth.ProjectConfiguration, identity runnerstore.Identity) error
@@ -494,7 +494,7 @@ func (d HeartbeatDeps) HeartbeatNativeMachineTenant(c echo.Context, request Nati
 		return d.HTTPError(c, err)
 	}
 	d.AdvanceCleanupCursor(cleanupKey, cleanupNext)
-	task, err := d.ReadGitHubTask(ctx, hubscope.NativeScope{Organization: credential.Runner.OrganizationID, Project: projectID, Credential: credential})
+	task, _, err := d.ReadGitHubTask(ctx, hubscope.NativeScope{Organization: credential.Runner.OrganizationID, Project: projectID, Credential: credential})
 	if err != nil {
 		d.Logger.Warn("GitHub intake task unavailable", "organization_id", credential.Runner.OrganizationID, "project_id", projectID, "runner_id", credential.Runner.RunnerID, "error", err)
 	} else {

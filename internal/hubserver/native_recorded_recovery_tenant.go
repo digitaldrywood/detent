@@ -107,7 +107,7 @@ func (s *Service) planRecordedRecoveryTenant(ctx context.Context, scope hubscope
 	}
 	var clearedQuestion recordedAuditQuestion
 	if audit == nil && typedWorkerHumanAction(transition.Data.ReasonDetail) {
-		audit, err = s.changeAuditEvidence().ClearedAuditHold(ctx, scope, row.NativeID, nil)
+		audit, _, err = s.changeAuditEvidence().ClearedAuditHold(ctx, scope, row.NativeID, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -189,7 +189,7 @@ func (s *Service) planRecordedRecoveryTenant(ctx context.Context, scope hubscope
 	return prepared, nil
 }
 
-func (s *Service) recordedWorkerMachineHold(ctx context.Context, scope hubscope.NativeScope, row corestore.WorkItem, request tracker.Transition) (*leasestore.Attempt, error) {
+func (s *Service) recordedWorkerMachineHold(ctx context.Context, scope hubscope.NativeScope, row corestore.WorkItem, request tracker.Transition) (*leasestore.Attempt, bool, error) {
 	var attempt leasestore.Attempt
 	err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 		var err error
@@ -197,34 +197,34 @@ func (s *Service) recordedWorkerMachineHold(ctx context.Context, scope hubscope.
 		return err
 	})
 	if errors.Is(err, corestore.ErrNotFound) {
-		return nil, nil
+		return nil, false, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if attempt.Status == "running" || attempt.LeaseID != string(request.LeaseID) || attempt.FencingToken != int64(request.FencingToken) {
-		return nil, nil
+		return nil, false, nil
 	}
 	snapshot, err := s.readNativeRecoveryAttemptSnapshot(ctx, scope, string(row.NativeID), row.ID, attempt.ID)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	run, err := s.readNativeAttemptRunTenant(ctx, snapshot)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if claimapi.RecordedHumanHold(attempt.Status, run.TerminalFailure, run.Disposition, run.CompletionBody, request.ReasonDetail) {
-		return nil, nil
+		return nil, false, nil
 	}
 	dependencies, valid := claimapi.RecordedRecoveryDependencies(run.Disposition, string(scope.Project))
 	if !claimapi.RecordedMachineFailure(attempt.Status, run.TerminalFailure, run.Disposition) || !valid || len(dependencies) != 0 || run.Disposition != nil && run.Disposition.ReasonCode == "stale_base" {
-		return nil, nil
+		return nil, false, nil
 	}
 	question, err := s.recordedWorkpadQuestion(ctx, scope, row, snapshot.Attempt, true, recordedAuditQuestion{})
 	if err != nil || question {
-		return nil, err
+		return nil, false, err
 	}
-	return &snapshot.Attempt, nil
+	return &snapshot.Attempt, true, nil
 }
 
 func recordedRetryLane(ctx context.Context, content *eventstore.Content, approved policystore.Revision) (string, error) {
@@ -328,7 +328,7 @@ func recordedBlockedLane(issue tracker.NativeIssue, attempt tracker.NativeAttemp
 	}
 }
 
-func (s *Service) readRecordedRecoveryIntent(ctx context.Context, scope hubscope.NativeScope, row corestore.WorkItem, issue tracker.NativeIssue, advance bool) (*leasestore.RecordedRecovery, error) {
+func (s *Service) readRecordedRecoveryIntent(ctx context.Context, scope hubscope.NativeScope, row corestore.WorkItem, issue tracker.NativeIssue, advance bool) (*leasestore.RecordedRecovery, bool, error) {
 	recovery, err := s.planRecordedRecoveryTenant(ctx, scope, row, issue, "", advance, nil)
 	if err == nil {
 		err = s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
@@ -340,9 +340,9 @@ func (s *Service) readRecordedRecoveryIntent(ctx context.Context, scope hubscope
 		})
 	}
 	if recordedRecoveryIneligible(err) {
-		return nil, nil
+		return nil, false, nil
 	}
-	return recovery, err
+	return recovery, err == nil, err
 }
 
 func (s *Service) authorizeRecordedRecoveryTenant(ctx context.Context, w tenantstore.Writer, scope hubscope.NativeScope, recovery leasestore.RecordedRecovery) error {
@@ -427,7 +427,8 @@ func (s *Service) readClaimRecoveryIntent(ctx context.Context, scope hubscope.Na
 	if err != nil {
 		return nil, err
 	}
-	return s.readRecordedRecoveryIntent(ctx, scope, row, issue, true)
+	recovery, _, err := s.readRecordedRecoveryIntent(ctx, scope, row, issue, true)
+	return recovery, err
 }
 
 func (s *Service) prepareNativeClaimRecoveryWrite(ctx context.Context, scope hubscope.NativeScope, recovery *leasestore.RecordedRecovery) (func(context.Context, tenantstore.Writer) error, error) {

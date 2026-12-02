@@ -313,7 +313,7 @@ func (s *Service) revokeAccessInvitation(ctx context.Context, credential hubapi.
 	if current.Role == "owner" && credential.HostedRole != "owner" {
 		return operatortool.ErrAccessDenied
 	}
-	audit, err := s.prepareAccessAudit(ctx, credential.Hosted, "action", "DELETE "+hostedOrganizationBase+"/members/invitations/:invitation", "", http.StatusNoContent)
+	audit, _, err := s.prepareAccessAudit(ctx, credential.Hosted, "action", "DELETE "+hostedOrganizationBase+"/members/invitations/:invitation", "", http.StatusNoContent)
 	if err != nil {
 		return err
 	}

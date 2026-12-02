@@ -55,7 +55,9 @@ func Checkout(t *testing.T, input *tracker.ChangeVersionInput, content ...[]byte
 	directory := t.TempDir()
 	git := func(args ...string) string {
 		t.Helper()
-		command := exec.CommandContext(t.Context(), "git", append([]string{"-C", directory, "-c", "user.name=Source Fixture", "-c", "user.email=source@example.invalid", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=" + os.DevNull}, args...)...)
+		command := exec.CommandContext(t.Context(), "git")
+		command.Args = append(command.Args, "-C", directory, "-c", "user.name=Source Fixture", "-c", "user.email=source@example.invalid", "-c", "commit.gpgsign=false", "-c", "core.hooksPath="+os.DevNull)
+		command.Args = append(command.Args, args...)
 		output, err := command.CombinedOutput()
 		if err != nil {
 			t.Fatalf("source fixture git %v: %s: %v", args, output, err)

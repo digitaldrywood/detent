@@ -41,7 +41,7 @@ type AdmissionDeps struct {
 	AuthorizeAccess        func(context.Context, accessstore.Reader, hubscope.NativeScope, bool) error
 	DetailsFor             func(ctx context.Context) attachment.DetailStore
 	ReadCheckpoint         func(ctx context.Context, snapshot hubrecords.TenantAttemptSnapshot) (*tracker.NativeCheckpoint, error)
-	AnsweredExclusion      func(ctx context.Context, scope hubscope.NativeScope, plan hubrecords.NativeClaimPlan, now time.Time) (*tracker.NativeAnsweredExclusion, error)
+	AnsweredExclusion      func(ctx context.Context, scope hubscope.NativeScope, plan hubrecords.NativeClaimPlan, now time.Time) (*tracker.NativeAnsweredExclusion, bool, error)
 	IssueResponse          func(issue tracker.NativeIssue) tracker.NativeIssue
 	ReadReleaseDelivery    func(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope, item tracker.NativeWorkItemID, states []tracker.NativeState) (hubrecords.ReleaseDeliveryContractFacts, error)
 	LandingClaimable       func(state string, detail *tracker.ChangeDetail) bool
@@ -225,7 +225,7 @@ func (d AdmissionDeps) ReadRuntimeAdmissionTenant(ctx context.Context, scope hub
 	plan.Descriptor = descriptor
 	var answered *tracker.NativeAnsweredExclusion
 	if answeredPlan.SnapshotLoaded {
-		answered, err = d.AnsweredExclusion(ctx, scope, answeredPlan, now)
+		answered, _, err = d.AnsweredExclusion(ctx, scope, answeredPlan, now)
 		if err != nil {
 			return err
 		}

@@ -721,7 +721,7 @@ func importCoreVersionLandingHistory(ctx context.Context, tx *neutralimport.Inde
 	if json.Unmarshal(raw, &change) != nil || change.OrganizationID != source.OrganizationID || change.ProjectID != tracker.ProjectID(projectID) || change.WorkItemID != tracker.NativeWorkItemID(itemID) || change.ID != version.ChangeID {
 		return eventstore.ErrInvalidRecord
 	}
-	frozen, err := readCoreQualityLanding(ctx, tx, source, version.ChangeID, version.ID)
+	frozen, _, err := readCoreQualityLanding(ctx, tx, source, version.ChangeID, version.ID)
 	if err != nil {
 		return err
 	}

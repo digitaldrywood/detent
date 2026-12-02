@@ -62,7 +62,7 @@ type Deps struct {
 	Entitlement                      func(context.Context, billingstore.Reader, time.Time) (hostedplans.HostedEntitlement, error)
 	WorkspaceOptions                 func() (time.Duration, string, bool)
 	WorkspaceClaimable               func(postgres.WorkspaceSession, workspacesession.Capabilities, bool, string, string, string, string) (bool, string)
-	AnsweredExclusion                func(ctx context.Context, scope hubscope.NativeScope, plan hubrecords.NativeClaimPlan, now time.Time) (*tracker.NativeAnsweredExclusion, error)
+	AnsweredExclusion                func(ctx context.Context, scope hubscope.NativeScope, plan hubrecords.NativeClaimPlan, now time.Time) (*tracker.NativeAnsweredExclusion, bool, error)
 	CurrentChangeDetail              func(ctx context.Context, scope hubscope.NativeScope, plan hubrecords.NativeClaimPlan, now time.Time) (tracker.ChangeDetail, error)
 	ReadCheckpoint                   func(ctx context.Context, snapshot hubrecords.TenantAttemptSnapshot) (*tracker.NativeCheckpoint, error)
 	ReadPlacementSnapshot            func(ctx context.Context, scope hubscope.NativeScope, now time.Time, overrides []tracker.NativeCapacityCandidate) (hubrecords.PlacementSnapshot, error)
@@ -1769,9 +1769,9 @@ func (d Deps) HydrateNativeClaimPlan(ctx context.Context, scope hubscope.NativeS
 	if NativeClaimDispatchSatisfied(plan) {
 		return hubrecords.NativeClaimPlan{}, errNativeClaimPlanRefused
 	}
-	if exclusion, err := d.AnsweredExclusion(ctx, scope, plan, now); err != nil {
+	if _, excluded, err := d.AnsweredExclusion(ctx, scope, plan, now); err != nil {
 		return hubrecords.NativeClaimPlan{}, err
-	} else if exclusion != nil {
+	} else if excluded {
 		return hubrecords.NativeClaimPlan{}, errNativeClaimPlanRefused
 	}
 	plan.Issue.State = hubapi.ValueOrEmpty(plan.Item.WorkflowStateName)

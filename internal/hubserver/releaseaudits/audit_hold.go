@@ -39,46 +39,46 @@ type auditHoldEvidence struct {
 }
 
 func (s *ChangeEvidence) recoverClearedAuditHold(ctx context.Context, scope hubscope.NativeScope, receipt eventstore.AuditDisposition) error {
-	clearance, err := s.ClearedAuditHold(ctx, scope, "", &receipt)
-	if err != nil || clearance == nil {
+	clearance, ok, err := s.ClearedAuditHold(ctx, scope, "", &receipt)
+	if err != nil || !ok {
 		return err
 	}
 	return s.deps.RecoverAuditHold(ctx, scope, *clearance)
 }
 
-func (s *ChangeEvidence) ClearedAuditHold(ctx context.Context, scope hubscope.NativeScope, item tracker.NativeWorkItemID, receipt *eventstore.AuditDisposition) (*AuditHoldClearance, error) {
+func (s *ChangeEvidence) ClearedAuditHold(ctx context.Context, scope hubscope.NativeScope, item tracker.NativeWorkItemID, receipt *eventstore.AuditDisposition) (*AuditHoldClearance, bool, error) {
 	facts, err := s.readAuditHoldEvidence(ctx, scope, item, receipt)
 	if errors.Is(err, corestore.ErrNotFound) {
-		return nil, nil
+		return nil, false, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	content := eventstore.NewContent(s.deps.RunDetailStore())
 	raw, err := content.Evidence(ctx, facts.review)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	var review tracker.ChangeReview
 	if err := json.Unmarshal(raw, &review); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	audit := review.SecurityAudit
 	if audit == nil || audit.RunOmitted || review.VersionID != facts.version.ID || audit.VersionID != facts.version.ID ||
 		receipt != nil && audit.SessionID != receipt.Disposition.AuditRunID || audit.Run.ID != audit.SessionID || audit.Run.IssueID != string(facts.change.WorkItemID) {
-		return nil, nil
+		return nil, false, nil
 	}
 	action := strings.TrimSpace(audit.Run.HumanAction())
 	if action == "" {
-		return nil, nil
+		return nil, false, nil
 	}
 	descriptor, err := content.ProjectPolicy(ctx, facts.policy)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	workflow, err := config.ApplyNativePolicy(config.Workflow{Config: config.Default()}, descriptor)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	dispositions := make([]securityaudit.Disposition, 0, len(facts.dispositions))
 	for _, row := range facts.dispositions {
@@ -87,19 +87,19 @@ func (s *ChangeEvidence) ClearedAuditHold(ctx context.Context, scope hubscope.Na
 		}
 		value, err := s.readAuditDisposition(ctx, scope, row)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		dispositions = append(dispositions, value)
 	}
 	key := securityaudit.Key{ProjectID: string(scope.Project), Repository: facts.version.Repository, PRNumber: audit.Run.PRNumber, BaseSHA: facts.version.BaseSHA, HeadSHA: facts.version.HeadSHA}
 	if len(dispositions) == 0 || !securityaudit.Evaluate(audit.Run, dispositions, key, securityaudit.ServiceIdentity(string(scope.Project)), workflow.Config.Gate.SecurityAudit.BlockOn).Allowed {
-		return nil, nil
+		return nil, false, nil
 	}
 	return &AuditHoldClearance{
 		Source:   tracker.NativeChangeReference{ChangeID: facts.change.ID, VersionID: facts.version.ID, HeadSHA: facts.version.HeadSHA},
 		WorkItem: facts.change.WorkItemID, VersionCreatedAt: facts.version.CreatedAt, ReviewCreatedAt: facts.review.CreatedAt,
 		PolicyID: facts.policy.PolicyID, ReviewEvidenceRevision: facts.change.ReviewEvidenceRevision, ReviewSequence: facts.review.Sequence, EvidenceSequence: facts.change.EvidenceSequence, HumanAction: action,
-	}, nil
+	}, true, nil
 }
 
 func (s *ChangeEvidence) readAuditHoldEvidence(ctx context.Context, scope hubscope.NativeScope, workItem tracker.NativeWorkItemID, receipt *eventstore.AuditDisposition) (auditHoldEvidence, error) {

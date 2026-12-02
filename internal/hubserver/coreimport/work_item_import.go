@@ -615,7 +615,7 @@ func prepareCoreWorkItemImport(ctx context.Context, tx *neutralimport.Index, obj
 			return postgres.CoreWorkItemImport{}, errors.New("current comment row does not match immutable history")
 		}
 	}
-	resolved, err := resolveCoreGitHubReference(ctx, tx, source, row, current, &reference)
+	resolved, _, err := resolveCoreGitHubReference(ctx, tx, source, row, current, &reference)
 	if err != nil {
 		return postgres.CoreWorkItemImport{}, err
 	}
@@ -894,9 +894,9 @@ func (e *coreGitHubReferenceEvidence) add(raw string) {
 	}
 }
 
-func resolveCoreGitHubReference(ctx context.Context, tx *neutralimport.Index, source CoreWorkItemImportSource, row coreWorkItemImportRow, current tracker.NativeIssue, evidence *coreGitHubReferenceEvidence) (*tracker.ExternalReference, error) {
+func resolveCoreGitHubReference(ctx context.Context, tx *neutralimport.Index, source CoreWorkItemImportSource, row coreWorkItemImportRow, current tracker.NativeIssue, evidence *coreGitHubReferenceEvidence) (*tracker.ExternalReference, bool, error) {
 	if !evidence.eligible || evidence.nodeID == "" {
-		return nil, nil
+		return nil, false, nil
 	}
 	complete := ""
 	if row.SourceGitHubNumber.Valid && row.SourceGitHubNumber.Int64 > 0 && row.Repository != "" {
@@ -916,13 +916,13 @@ func resolveCoreGitHubReference(ctx context.Context, tx *neutralimport.Index, so
 	}
 	if complete != "" {
 		ref := tracker.GitHubIssueSourceReference(evidence.nodeID, complete)
-		return &ref, nil
+		return &ref, true, nil
 	}
 	evidence.add(githubcontract.MigrationSourceURL(row.Body))
 	_, imports := tx.Schema()["github_imports"]
 	_, records := tx.Schema()["github_import_records"]
 	if imports != records {
-		return nil, neutralimport.ErrInvalid
+		return nil, false, neutralimport.ErrInvalid
 	}
 	if imports {
 		filter := map[string]string{"project_id": string(row.Item.ProjectID), "work_item_id": string(row.Item.NativeID)}
@@ -971,7 +971,7 @@ func resolveCoreGitHubReference(ctx context.Context, tx *neutralimport.Index, so
 			})
 		})
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 	}
 	ref := tracker.GitHubIssueSourceReference(evidence.nodeID, evidence.url)
@@ -982,9 +982,9 @@ func resolveCoreGitHubReference(ctx context.Context, tx *neutralimport.Index, so
 		if source.Logger != nil {
 			source.Logger.WarnContext(ctx, "GitHub issue reference remains unresolved", "project_id", row.Item.ProjectID, "work_item_id", row.Item.NativeID, "node_id", evidence.nodeID, "conflicting_sources", evidence.conflict)
 		}
-		return nil, nil
+		return nil, false, nil
 	}
-	return &ref, nil
+	return &ref, true, nil
 }
 
 func readCoreImportVersions(ctx context.Context, tx *neutralimport.Index, source CoreWorkItemImportSource, item corestore.WorkItem, record *postgres.CoreWorkItemImport, pending map[eventstore.CollaborationVersionKey][]byte, references *coreGitHubReferenceEvidence) error {

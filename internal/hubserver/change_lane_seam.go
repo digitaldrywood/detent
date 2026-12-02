@@ -160,7 +160,7 @@ func rootChangeWorkflowTransition(p *changelanding.WorkflowTransition) *changeWo
 }
 
 func (s *Service) prepareChangeWorkflowTransition(ctx context.Context, scope hubscope.NativeScope, change tracker.ChangeRequest, approval hubrecords.ChangeVersionApproval, rework bool, now time.Time) (*changeWorkflowTransition, error) {
-	p, err := s.changeWorkflow().PrepareChangeWorkflowTransition(ctx, scope, change, approval, rework, now)
+	p, _, err := s.changeWorkflow().PrepareChangeWorkflowTransition(ctx, scope, change, approval, rework, now)
 	return rootChangeWorkflowTransition(p), err
 }
 
@@ -326,8 +326,8 @@ type nativeLandingRenewal struct {
 }
 
 func (s *Service) prepareNativeLandingRenewal(ctx context.Context, scope hubscope.NativeScope, leaseID string, capacity int) (*nativeLandingRenewal, error) {
-	prepared, err := s.changeCapacity().PrepareRenewal(ctx, scope, leaseID, capacity)
-	if prepared == nil || err != nil {
+	prepared, ok, err := s.changeCapacity().PrepareRenewal(ctx, scope, leaseID, capacity)
+	if !ok || err != nil {
 		return nil, err
 	}
 	return &nativeLandingRenewal{prepared: prepared}, nil
@@ -536,7 +536,7 @@ func validateQualityBasis(snapshot *tracker.LandingQualitySnapshot, escape track
 
 type preparedTenantQualityEscape = changerules.PreparedQualityEscape
 
-func (s *Service) prepareQualityEscapeTenant(ctx context.Context, scope hubscope.NativeScope, change tracker.ChangeRequest, request tracker.DiscussChange, now time.Time) (*preparedTenantQualityEscape, error) {
+func (s *Service) prepareQualityEscapeTenant(ctx context.Context, scope hubscope.NativeScope, change tracker.ChangeRequest, request tracker.DiscussChange, now time.Time) (*preparedTenantQualityEscape, bool, error) {
 	return s.changeQuality().PrepareQualityEscapeTenant(ctx, scope, change, request, now)
 }
 
@@ -867,8 +867,8 @@ func (s *Service) changeReview() *changeapi.Review {
 }
 
 func (s *Service) prepareChangeReviewRepairs(ctx context.Context, scope hubscope.NativeScope, item tracker.NativeWorkItemID, failures []failureattribution.Evidence, source string, now time.Time) (*changeapi.PreparedRepairs, error) {
-	plan, err := s.prepareIndependentRepairs(ctx, scope, item, failures, source, now)
-	if err != nil || plan == nil {
+	plan, ok, err := s.prepareIndependentRepairs(ctx, scope, item, failures, source, now)
+	if err != nil || !ok {
 		return nil, err
 	}
 	return &changeapi.PreparedRepairs{

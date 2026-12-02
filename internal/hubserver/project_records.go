@@ -272,7 +272,7 @@ func (s *Service) executeProjectRecordMutation(ctx context.Context, scope hubsco
 	if err != nil {
 		return nil, err
 	}
-	mutationAudit, err := s.prepareWorkItemMutationAudit(ctx, scope, options)
+	mutationAudit, _, err := s.prepareWorkItemMutationAudit(ctx, scope, options)
 	if err != nil {
 		return nil, err
 	}

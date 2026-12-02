@@ -14,9 +14,6 @@ import (
 
 type nativeReleaseDeliveryDelegation = changerules.ReleaseDeliveryDelegation
 
-func reviewInstructions(change tracker.ChangeRequest, review tracker.ChangeReview) string {
-	return changerules.ReviewInstructions(change, review)
-}
 func nativeChangeLandingClaimable(state string, detail *tracker.ChangeDetail) bool {
 	return changerules.LandingClaimable(state, detail)
 }

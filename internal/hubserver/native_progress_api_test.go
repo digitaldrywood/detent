@@ -248,7 +248,7 @@ func TestNativeProgressExecutionPublication(t *testing.T) {
 			if err := execution.Start(t.Context(), tracker.NativeExecutionIdentity{Role: runner.RoleCode, Backend: "codex", Model: "code-model"}); err != nil {
 				t.Fatal(err)
 			}
-			if err := execution.(runner.UsageExecution).RecordUsage(t.Context(), tracker.NativeUsage{Provider: "codex", Model: "code-model", Input: 10, Output: 1, Currency: "USD"}); err != nil && !(overlap && errors.Is(err, context.DeadlineExceeded)) {
+			if err := execution.(runner.UsageExecution).RecordUsage(t.Context(), tracker.NativeUsage{Provider: "codex", Model: "code-model", Input: 10, Output: 1, Currency: "USD"}); err != nil && (!overlap || !errors.Is(err, context.DeadlineExceeded)) {
 				t.Fatal(err)
 			}
 			decision := progresscheck.Decision{

@@ -134,14 +134,14 @@ func (s *Service) Get(c echo.Context) error {
 		err = s.authorizeLive(c.Request().Context(), s.deps.Scope(c))
 	}
 	if err == nil {
-		err = s.deps.Live(c, &value)
+		err = s.deps.Live(c.Request().Context(), c, &value)
 	}
 	if err != nil {
 		return s.deps.Error(c, err)
 	}
 	c.Response().Header().Set("Cache-Control", "no-store")
 	scope = s.deps.Scope(c)
-	if err := s.deps.Audit(c, scope); err != nil {
+	if err := s.deps.Audit(c.Request().Context(), c, scope); err != nil {
 		return s.deps.Error(c, err)
 	}
 	return c.JSON(http.StatusOK, value)

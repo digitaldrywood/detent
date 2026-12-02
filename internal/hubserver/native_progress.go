@@ -147,7 +147,7 @@ func (o nativeProgressOwner) Load(ctx context.Context, project, issue, id string
 	if err != nil || !found {
 		return progresscheck.Record{}, false, err
 	}
-	if err := receipt.Record.Validate(o.request); err != nil {
+	if err := receipt.Validate(o.request); err != nil {
 		return progresscheck.Record{}, false, err
 	}
 	return receipt.Record, true, nil
@@ -191,7 +191,7 @@ func (o nativeProgressOwner) retainedPublication(ctx context.Context, originalID
 		return progresscheck.Record{}, false, &hubapi.NativeError{Code: "revision_conflict", Status: http.StatusConflict}
 	}
 	if originalID == currentID {
-		if err := receipt.Record.Validate(current); err != nil {
+		if err := receipt.Validate(current); err != nil {
 			return progresscheck.Record{}, false, err
 		}
 	}

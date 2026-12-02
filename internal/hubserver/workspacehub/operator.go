@@ -154,7 +154,11 @@ func (e *Operator) Execute(ctx context.Context, call operatortool.Call) (operato
 		outcome = "denied"
 		return operatortool.Result{}, err
 	}
-	scope := e.BoundScope(ctx)
+	scope, ok := e.LookupScope(ctx)
+	if !ok {
+		outcome = "denied"
+		return operatortool.Result{}, operatortool.ErrAccessDenied
+	}
 	scope.Project = tracker.ProjectID(request.ProjectID)
 	if !write {
 		value, err := e.ReadTool(ctx, scope, call.Name, request)
@@ -311,7 +315,10 @@ func (e *Operator) ExecuteAction(ctx context.Context, action chat.Action) (chat.
 	if err != nil || m.Source != "mcp" || m.PrincipalID != identity.PrincipalID || m.OrganizationID != identity.OrganizationID || m.ProjectID != request.ProjectID || m.Action != string(action.Kind) || bound.RetryIdentity != m.RetryIdentity || bound.InputHash != m.InputHash {
 		return chat.ActionExecution{}, operatortool.ErrAccessDenied
 	}
-	scope := e.BoundScope(ctx)
+	scope, ok := e.LookupScope(ctx)
+	if !ok {
+		return chat.ActionExecution{}, operatortool.ErrAccessDenied
+	}
 	scope.Project = tracker.ProjectID(request.ProjectID)
 	ctx = mutation.WithContext(ctx, m)
 	command := OperatorReceipt{Actor: identity.PrincipalID, Operation: "mcp " + string(action.Kind), Key: m.RetryIdentity, Input: action.Arguments}

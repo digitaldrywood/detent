@@ -34,7 +34,7 @@ type DeliveryDeps struct {
 	ReadChangeRecord                    func(ctx context.Context, scope hubscope.NativeScope, item, id string) (tracker.ChangeRequest, error)
 	NativeIssueResponse                 func(issue tracker.NativeIssue) tracker.NativeIssue
 	PrepareWorkItemFields               func(ctx context.Context, organization tracker.OrganizationID, plan hubrecords.WorkItemRecordPlan) (hubrecords.WorkItemRecordFields, error)
-	PrepareChangeWorkflowTransition     func(ctx context.Context, scope hubscope.NativeScope, change tracker.ChangeRequest, approval hubrecords.ChangeVersionApproval, rework bool, now time.Time) (*changelanding.WorkflowTransition, error)
+	PrepareChangeWorkflowTransition     func(ctx context.Context, scope hubscope.NativeScope, change tracker.ChangeRequest, approval hubrecords.ChangeVersionApproval, rework bool, now time.Time) (*changelanding.WorkflowTransition, bool, error)
 	LockChangeWorkflowTransition        func(ctx context.Context, w tenantstore.Writer, scope hubscope.NativeScope, p *changelanding.WorkflowTransition) (bool, error)
 	ApplyChangeWorkflowTransition       func(ctx context.Context, w tenantstore.Writer, scope hubscope.NativeScope, p *changelanding.WorkflowTransition) error
 	HydrateNativeAttemptTenant          func(ctx context.Context, snapshot hubrecords.TenantAttemptSnapshot, now time.Time) (tracker.NativeAttempt, error)

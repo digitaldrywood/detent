@@ -38,7 +38,7 @@ type ReviewDeps struct {
 	CheckChangeContentAllowance         func(ctx context.Context, organization string, refs map[string]attachment.ArchiveReference, next attachment.ArchiveReference) error
 	HydrateCurrentChangeVersionApproval func(ctx context.Context, content *eventstore.Content, scope hubscope.NativeScope, rows hubrecords.CurrentChangePolicyRows, policyID string) (hubrecords.ChangeVersionApproval, error)
 	NativeRejection                     func(err error, category, field string) error
-	PrepareChangeReviewWorkflow         func(ctx context.Context, scope hubscope.NativeScope, change tracker.ChangeRequest, version tracker.ChangeVersion, review tracker.ChangeReview, approval hubrecords.ChangeVersionApproval, now time.Time) (*changelanding.ReviewWorkflow, error)
+	PrepareChangeReviewWorkflow         func(ctx context.Context, scope hubscope.NativeScope, change tracker.ChangeRequest, version tracker.ChangeVersion, review tracker.ChangeReview, approval hubrecords.ChangeVersionApproval, now time.Time) (*changelanding.ReviewWorkflow, bool, error)
 	RecheckChangeReviewWorkflow         func(ctx context.Context, w tenantstore.Writer, scope hubscope.NativeScope, p *changelanding.ReviewWorkflow, current eventstore.Change) (bool, error)
 	LockChangeWorkflowTransition        func(ctx context.Context, w tenantstore.Writer, scope hubscope.NativeScope, p *changelanding.WorkflowTransition) (bool, error)
 	ApplyChangeWorkflowTransition       func(ctx context.Context, w tenantstore.Writer, scope hubscope.NativeScope, p *changelanding.WorkflowTransition) error

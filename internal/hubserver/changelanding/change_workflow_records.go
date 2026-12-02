@@ -55,19 +55,19 @@ type ReviewWorkflow struct {
 	evaluatedAt time.Time
 }
 
-func (s *Workflow) PrepareChangeReviewWorkflow(ctx context.Context, scope hubscope.NativeScope, change tracker.ChangeRequest, version tracker.ChangeVersion, review tracker.ChangeReview, approval hubrecords.ChangeVersionApproval, now time.Time) (*ReviewWorkflow, error) {
+func (s *Workflow) PrepareChangeReviewWorkflow(ctx context.Context, scope hubscope.NativeScope, change tracker.ChangeRequest, version tracker.ChangeVersion, review tracker.ChangeReview, approval hubrecords.ChangeVersionApproval, now time.Time) (*ReviewWorkflow, bool, error) {
 	if scope.Credential.Scope == hubapi.APIScopeWorker || review.VersionID != change.CurrentVersion || review.Decision == "commented" {
-		return nil, nil
+		return nil, false, nil
 	}
 	if review.Decision == "changes_requested" {
-		transition, err := s.PrepareChangeWorkflowTransition(ctx, scope, change, approval, true, now)
-		if err != nil || transition == nil {
-			return nil, err
+		transition, ok, err := s.PrepareChangeWorkflowTransition(ctx, scope, change, approval, true, now)
+		if err != nil || !ok {
+			return nil, false, err
 		}
-		return &ReviewWorkflow{Transition: transition, evaluatedAt: now}, nil
+		return &ReviewWorkflow{Transition: transition, evaluatedAt: now}, true, nil
 	}
 	if approval.Policy.Gates.SecurityAudit {
-		return nil, hubapi.NativeWorkItemStorageUnavailable()
+		return nil, false, hubapi.NativeWorkItemStorageUnavailable()
 	}
 	plan := &ReviewWorkflow{audits: map[int64][]eventstore.AuditDisposition{}, evaluatedAt: now}
 	var evidence []eventstore.Evidence
@@ -93,29 +93,29 @@ func (s *Workflow) PrepareChangeReviewWorkflow(ctx context.Context, scope hubsco
 		return err
 	})
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	detail := tracker.ChangeDetail{Change: change, Versions: []tracker.ChangeVersion{version}}
 	content := eventstore.NewContent(s.deps.RunDetailStore())
 	for _, row := range evidence {
 		if row.OrganizationID != scope.Organization || row.ChangeID != change.ID || hubapi.ValueOrEmpty(row.VersionID) != version.ID || row.Sequence > plan.current.EvidenceSequence {
-			return nil, eventstore.ErrInvalidRecord
+			return nil, false, eventstore.ErrInvalidRecord
 		}
 		raw, err := content.Evidence(ctx, row)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if err := s.deps.AppendBoundedChangeEvidence(&detail, row, raw); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 	}
 	detail.Reviews = append(detail.Reviews, review)
 	return s.prepareChangeEvidenceWorkflow(ctx, scope, detail, approval, plan, prior, now)
 }
 
-func (s *Workflow) PrepareChangeCheckWorkflow(ctx context.Context, scope hubscope.NativeScope, change tracker.ChangeRequest, version tracker.ChangeVersion, check tracker.ChangeCheck, approval hubrecords.ChangeVersionApproval, now time.Time) (*ReviewWorkflow, error) {
+func (s *Workflow) PrepareChangeCheckWorkflow(ctx context.Context, scope hubscope.NativeScope, change tracker.ChangeRequest, version tracker.ChangeVersion, check tracker.ChangeCheck, approval hubrecords.ChangeVersionApproval, now time.Time) (*ReviewWorkflow, bool, error) {
 	if scope.Credential.Scope == hubapi.APIScopeWorker || version.ID != change.CurrentVersion {
-		return nil, nil
+		return nil, false, nil
 	}
 	plan := &ReviewWorkflow{audits: map[int64][]eventstore.AuditDisposition{}, evaluatedAt: now}
 	var evidence []eventstore.Evidence
@@ -141,20 +141,20 @@ func (s *Workflow) PrepareChangeCheckWorkflow(ctx context.Context, scope hubscop
 		return err
 	})
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	detail := tracker.ChangeDetail{Change: change, Versions: []tracker.ChangeVersion{version}}
 	content := eventstore.NewContent(s.deps.RunDetailStore())
 	for _, row := range evidence {
 		if row.OrganizationID != scope.Organization || row.ChangeID != change.ID || hubapi.ValueOrEmpty(row.VersionID) != version.ID || row.Sequence > plan.current.EvidenceSequence {
-			return nil, eventstore.ErrInvalidRecord
+			return nil, false, eventstore.ErrInvalidRecord
 		}
 		raw, err := content.Evidence(ctx, row)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if err := s.deps.AppendBoundedChangeEvidence(&detail, row, raw); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 	}
 	detail.Checks = slices.DeleteFunc(detail.Checks, func(old tracker.ChangeCheck) bool { return old.CheckRunID == check.CheckRunID })
@@ -162,7 +162,7 @@ func (s *Workflow) PrepareChangeCheckWorkflow(ctx context.Context, scope hubscop
 	return s.prepareChangeEvidenceWorkflow(ctx, scope, detail, approval, plan, prior, now)
 }
 
-func (s *Workflow) prepareChangeEvidenceWorkflow(ctx context.Context, scope hubscope.NativeScope, detail tracker.ChangeDetail, approval hubrecords.ChangeVersionApproval, plan *ReviewWorkflow, prior bool, now time.Time) (*ReviewWorkflow, error) {
+func (s *Workflow) prepareChangeEvidenceWorkflow(ctx context.Context, scope hubscope.NativeScope, detail tracker.ChangeDetail, approval hubrecords.ChangeVersionApproval, plan *ReviewWorkflow, prior bool, now time.Time) (*ReviewWorkflow, bool, error) {
 	change, version := detail.Change, detail.Versions[0]
 	dispositions := make(map[int64][]securityaudit.Disposition)
 	for _, current := range detail.Reviews {
@@ -175,13 +175,13 @@ func (s *Workflow) prepareChangeEvidenceWorkflow(ctx context.Context, scope hubs
 		}
 		values, rows, err := s.deps.PrepareValidatorAuditDispositions(ctx, scope, change.ID, run)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		dispositions[run.ID], plan.audits[run.ID] = values, rows
 	}
 	policyID, reviewID := changerequest.CurrentPolicyIdentities(&version, approval.Policy, approval.ReviewPolicy)
 	if changerequest.SummarizeCurrentVersionWithAuditDispositions(detail, policyID, reviewID, now, prior, dispositions).Status != "reviewed" {
-		return plan, nil
+		return plan, true, nil
 	}
 	for _, expected := range version.Checks {
 		for _, check := range detail.Checks {
@@ -194,12 +194,13 @@ func (s *Workflow) prepareChangeEvidenceWorkflow(ctx context.Context, scope hubs
 			}
 		}
 	}
+	var ok bool
 	var err error
-	plan.Transition, err = s.PrepareChangeWorkflowTransition(ctx, scope, change, approval, false, now)
-	if err != nil || plan.Transition == nil {
-		return nil, err
+	plan.Transition, ok, err = s.PrepareChangeWorkflowTransition(ctx, scope, change, approval, false, now)
+	if err != nil || !ok {
+		return nil, false, err
 	}
-	return plan, nil
+	return plan, true, nil
 }
 
 func (s *Workflow) RecheckChangeReviewWorkflow(ctx context.Context, w tenantstore.Writer, scope hubscope.NativeScope, p *ReviewWorkflow, current eventstore.Change) (bool, error) {
@@ -236,33 +237,33 @@ type workflowRoute struct {
 	target func(tracker.NativeProject, string) string
 }
 
-func (s *Workflow) PrepareChangeWorkflowTransition(ctx context.Context, scope hubscope.NativeScope, change tracker.ChangeRequest, approval hubrecords.ChangeVersionApproval, rework bool, now time.Time) (*WorkflowTransition, error) {
+func (s *Workflow) PrepareChangeWorkflowTransition(ctx context.Context, scope hubscope.NativeScope, change tracker.ChangeRequest, approval hubrecords.ChangeVersionApproval, rework bool, now time.Time) (*WorkflowTransition, bool, error) {
 	return s.prepareChangeWorkflowRoute(ctx, scope, change, approval, workflowRoute{rework: rework, reason: "user_requested"}, now)
 }
 
-func (s *Workflow) prepareChangeWorkflowRoute(ctx context.Context, scope hubscope.NativeScope, change tracker.ChangeRequest, approval hubrecords.ChangeVersionApproval, route workflowRoute, now time.Time) (*WorkflowTransition, error) {
+func (s *Workflow) prepareChangeWorkflowRoute(ctx context.Context, scope hubscope.NativeScope, change tracker.ChangeRequest, approval hubrecords.ChangeVersionApproval, route workflowRoute, now time.Time) (*WorkflowTransition, bool, error) {
 	rework := route.rework
 	if scope.Credential.Scope == hubapi.APIScopeWorker {
-		return nil, nil
+		return nil, false, nil
 	}
 	row, snapshot, err := s.deps.ReadWorkItemRecord(ctx, scope, string(change.WorkItemID))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	issue, err := s.deps.HydrateWorkItemRecord(ctx, row, snapshot)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	project, err := s.deps.ReadProjectRecord(ctx, scope)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if err := s.deps.ValidateConfiguredWorkflowPolicy(project, approval.Policy, true); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	workflow, err := hubrecords.ProjectPolicyWorkflow(ctx, string(scope.Organization)+"/"+string(scope.Project), approval.Policy)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	source := strings.EqualFold(issue.State, workflow.Config.Agent.AutoPromote.SourceState)
 	if approval.Policy.Configuration == nil && approval.Policy.Authored == nil && (strings.EqualFold(issue.State, "Review") || strings.EqualFold(issue.State, "In Review")) {
@@ -271,7 +272,7 @@ func (s *Workflow) prepareChangeWorkflowRoute(ctx context.Context, scope hubscop
 	p := &WorkflowTransition{Plan: hubrecords.WorkItemRecordPlan{Project: project, Current: row}}
 	landing := rework && strings.EqualFold(issue.State, changerules.LandingLane)
 	if issue.Archived || hubrecords.TenantProjectStateTerminal(project, issue.State) || !source && !landing || hubrecords.DispatchableProjectState(project, issue.State) && !landing {
-		return p, nil
+		return p, true, nil
 	}
 	target := changerules.LandingTarget(tracker.NativeProject{States: project.States}, issue.State)
 	if rework {
@@ -281,10 +282,10 @@ func (s *Workflow) prepareChangeWorkflowRoute(ctx context.Context, scope hubscop
 		target = route.target(tracker.NativeProject{States: project.States}, issue.State)
 	}
 	if target == "" || target == issue.State {
-		return p, nil
+		return p, true, nil
 	}
 	if err := hubrecords.ValidateNativeWorkflowTransition(project.States, issue.State, target, scope.Credential.Scope); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	p = &WorkflowTransition{Eligible: true, Plan: hubrecords.WorkItemRecordPlan{Project: project, Current: row, EventType: "workflow.transitioned"}, fields: hubrecords.WorkItemRecordFields{Body: hubapi.StringValue(row.BodyObjectKey), Contract: row.IssueContractObjectKey, Report: row.ReportContextObjectKey}, dependencies: !rework}
 	sourceIssue := issue
@@ -306,12 +307,12 @@ func (s *Workflow) prepareChangeWorkflowRoute(ctx context.Context, scope hubscop
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if p.attempt != nil {
 		p.cancellation, err = s.deps.PrepareLeaseCancellation(ctx, scope, row.ID)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 	}
 	if p.linked != nil {
@@ -319,15 +320,15 @@ func (s *Workflow) prepareChangeWorkflowRoute(ctx context.Context, scope hubscop
 		if p.linked.SnapshotObjectKey != "" {
 			linked, err := content.LinkedIssueSnapshot(ctx, scope.Organization, eventstore.Reference(p.linked.SnapshotObjectKey, p.linked.SnapshotSHA256, p.linked.SnapshotBytes, p.linked.SnapshotContentBytes))
 			if err != nil {
-				return nil, err
+				return nil, false, err
 			}
 			if linked.URL != p.linked.URL {
-				return nil, artifact.ErrIntegrity
+				return nil, false, artifact.ErrIntegrity
 			}
 			issue.LinkedSource.Status, issue.LinkedSource.Snapshot = "complete", &linked
 		}
 		if issue.LinkedSource.Status != "complete" && hubrecords.DispatchableProjectState(project, target) {
-			return nil, hubapi.NativeWorkflowInvalid("Linked source intake must complete before executable work")
+			return nil, false, hubapi.NativeWorkflowInvalid("Linked source intake must complete before executable work")
 		}
 		issue.ExternalReferences = slices.DeleteFunc(slices.Clone(issue.ExternalReferences), func(ref tracker.ExternalReference) bool {
 			return ref.Provider == "github" && ref.Kind == "issue" && ref.URL == p.linked.URL
@@ -346,7 +347,7 @@ func (s *Workflow) prepareChangeWorkflowRoute(ctx context.Context, scope hubscop
 	var workflowLabel string
 	p.policy, p.policyFound, err = s.deps.ValidateTenantTransitionIssueContract(ctx, scope, &issue, &project, previous, p.Request, &p.stopState, &workflowLabel)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	p.Request.WorkflowLabel = workflowLabel
 	if issue.Profile == "github_compatible" && workflowLabel != "" {
@@ -357,11 +358,11 @@ func (s *Workflow) prepareChangeWorkflowRoute(ctx context.Context, scope hubscop
 				Revision                                           int64
 			}{string(scope.Organization), string(scope.Project), change.ID, string(issue.WorkItemID), target, p.policy.PolicyID, int64(issue.Revision)})
 			if err != nil {
-				return nil, err
+				return nil, false, err
 			}
 			p.Outbound, err = s.deps.PrepareCompatibilityWorkflowLabel(ctx, scope, sourceIssue, project, workflowLabel, "change-workflow:"+key, now)
 			if err != nil {
-				return nil, err
+				return nil, false, err
 			}
 		}
 	}
@@ -369,32 +370,32 @@ func (s *Workflow) prepareChangeWorkflowRoute(ctx context.Context, scope hubscop
 	if issue.IssueContract != nil {
 		raw, err := json.Marshal(issue.IssueContract)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		prepared, err := content.PrepareReceipt(ctx, eventstore.Receipt{OrganizationID: scope.Organization}, raw)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		p.contract = &prepared
 		p.fields.Contract = &prepared.PayloadObjectKey
 	}
 	raw, err := json.Marshal(s.deps.NativeIssueResponse(scope.ReporterIssue(issue)))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	p.Version, err = content.PrepareCollaborationVersion(ctx, eventstore.CollaborationVersion{OrganizationID: scope.Organization, ProjectID: scope.Project, WorkItemID: row.NativeID, RecordID: string(row.NativeID), Revision: row.Revision + 1}, raw)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	raw, err = json.Marshal(tracker.CollaborationEvent{ID: hubcontent.PayloadNativeID(ctx, "evt"), OrganizationID: scope.Organization, ProjectID: scope.Project, AggregateType: "issue", AggregateID: row.NativeID, Type: "workflow.transitioned", SchemaVersion: 1, Actor: scope.Actor(), RecordedAt: now, Data: tracker.CollaborationData{Revision: issue.Revision, FromState: previous, ToState: target, Reason: route.reason}})
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	p.Event, err = content.PrepareEvent(ctx, scope.Organization, raw)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return p, err
+	return p, true, nil
 }
 
 func (s *Workflow) LockChangeWorkflowTransition(ctx context.Context, w tenantstore.Writer, scope hubscope.NativeScope, p *WorkflowTransition) (bool, error) {

@@ -59,8 +59,12 @@ func Respond(w http.ResponseWriter, r *http.Request, status int, value any) erro
 	payload := body.Bytes()
 	if gzipped {
 		var compressed bytes.Buffer
-		writer := gzipWriters.Get().(*gzip.Writer)
-		writer.Reset(&compressed)
+		writer, ok := gzipWriters.Get().(*gzip.Writer)
+		if !ok {
+			writer = gzip.NewWriter(&compressed)
+		} else {
+			writer.Reset(&compressed)
+		}
 		_, err := writer.Write(payload)
 		if err == nil {
 			err = writer.Close()

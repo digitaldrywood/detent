@@ -15,6 +15,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/chat"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubauth"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 )
 
@@ -85,7 +86,7 @@ func (s *Service) internalAPIError(c echo.Context, code string, message string, 
 	}
 	status := http.StatusInternalServerError
 	if errors.Is(err, corestore.ErrStorageUnavailable) {
-		if !c.Response().Committed && corestore.ReadReplayAllowed(c.Request().Context()) {
+		if !c.Response().Committed && hubauth.ReadReplayAllowed(c) {
 			return err
 		}
 		status, code, message = http.StatusServiceUnavailable, "service_unavailable", "Database storage is temporarily unavailable"

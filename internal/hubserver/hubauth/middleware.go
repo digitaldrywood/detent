@@ -63,7 +63,9 @@ func (s *Authenticator) Native(options NativeMiddlewareOptions, roles ...TokenSc
 		})
 		return func(c echo.Context) error {
 			if request := c.Request(); request.Method == http.MethodGet && request.ContentLength == 0 {
-				c.SetRequest(request.WithContext(corestore.WithReadReplay(request.Context())))
+				replayCtx := corestore.WithReadReplay(request.Context())
+				c.SetRequest(request.WithContext(replayCtx))
+				c.Set(readReplayEchoKey, func() bool { return corestore.ReadReplayAllowed(replayCtx) })
 			}
 			err := authorized(c)
 			if errors.Is(err, corestore.ErrStorageUnavailable) && !c.Response().Committed {
@@ -73,6 +75,16 @@ func (s *Authenticator) Native(options NativeMiddlewareOptions, roles ...TokenSc
 			return err
 		}
 	}
+}
+
+const readReplayEchoKey = "detent.read_replay"
+
+func ReadReplayAllowed(c echo.Context) bool {
+	if c == nil {
+		return false
+	}
+	allowed, ok := c.Get(readReplayEchoKey).(func() bool)
+	return ok && allowed()
 }
 
 func (s *Authenticator) AuthorizeRead(c echo.Context, authorize func(context.Context) error) error {

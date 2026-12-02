@@ -18,10 +18,10 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-func (s *Service) readExplanationCurrentChange(ctx context.Context, scope hubscope.NativeScope, item tracker.NativeWorkItemID, now time.Time) (*tracker.ChangeDetail, error) {
+func (s *Service) readExplanationCurrentChange(ctx context.Context, scope hubscope.NativeScope, item tracker.NativeWorkItemID, now time.Time) (*tracker.ChangeDetail, bool, error) {
 	repository, ok := s.config.TenantRepository.(tenantstore.SnapshotRepository)
 	if !ok {
-		return nil, hubapi.NativeRunEventStorageUnavailable()
+		return nil, false, hubapi.NativeRunEventStorageUnavailable()
 	}
 	var change eventstore.Change
 	var version *eventstore.Version
@@ -54,22 +54,22 @@ func (s *Service) readExplanationCurrentChange(ctx context.Context, scope hubsco
 		return err
 	})
 	if err != nil {
-		return nil, hubapi.ProjectRecordError(err)
+		return nil, false, hubapi.ProjectRecordError(err)
 	}
 	if change.ID == "" {
-		return nil, nil
+		return nil, false, nil
 	}
 	detail, err := s.hydrateCurrentChangeDetail(ctx, scope, item, change, version, policy, now)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	err = s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 		return s.authorizeBulkExportItem(ctx, r, scope, item)
 	})
 	if err != nil {
-		return nil, hubapi.ProjectRecordError(err)
+		return nil, false, hubapi.ProjectRecordError(err)
 	}
-	return &detail, nil
+	return &detail, true, nil
 }
 
 func attachRuntimeChangeDetail(result *tracker.NativeRuntimeEvidence, detail tracker.ChangeDetail) {

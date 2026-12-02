@@ -36,9 +36,9 @@ type Renewal struct {
 	evaluatedAt time.Time
 }
 
-func (s *Capacity) PrepareRenewal(ctx context.Context, scope hubscope.NativeScope, leaseID string, capacity int) (*Renewal, error) {
+func (s *Capacity) PrepareRenewal(ctx context.Context, scope hubscope.NativeScope, leaseID string, capacity int) (*Renewal, bool, error) {
 	if capacity <= 0 {
-		return nil, nil
+		return nil, false, nil
 	}
 	p := &Renewal{evaluatedAt: s.deps.Clock().UTC()}
 	var item corestore.WorkItem
@@ -67,14 +67,14 @@ func (s *Capacity) PrepareRenewal(ctx context.Context, scope hubscope.NativeScop
 		return err
 	})
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if p.lease.LandingCapacity > 0 {
-		return p, nil
+		return p, true, nil
 	}
 	detail, err := s.deps.HydrateCurrentChangeDetail(ctx, scope, item.NativeID, p.change, &p.version, p.policy, p.evaluatedAt)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	var version *tracker.ChangeVersion
 	for i := range detail.Versions {
@@ -84,7 +84,7 @@ func (s *Capacity) PrepareRenewal(ctx context.Context, scope hubscope.NativeScop
 		}
 	}
 	if version == nil || !version.Policy.Gates.GitHubPullRequest || !changerules.LandingReady("Merging", &detail) {
-		return nil, s.deps.NoClaimableWork
+		return nil, false, s.deps.NoClaimableWork
 	}
 	for _, expected := range version.Checks {
 		for _, check := range detail.Checks {
@@ -96,7 +96,7 @@ func (s *Capacity) PrepareRenewal(ctx context.Context, scope hubscope.NativeScop
 			}
 		}
 	}
-	return p, nil
+	return p, true, nil
 }
 
 func (s *Capacity) ReserveRenewal(ctx context.Context, w tenantstore.Writer, scope hubscope.NativeScope, p *Renewal, lease leasestore.Lease, capacity int64) (int64, error) {

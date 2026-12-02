@@ -172,7 +172,7 @@ prepareReview:
 	}); err != nil {
 		return nil, hubapi.ProjectRecordError(err)
 	}
-	workflowPlan, err := s.deps.PrepareChangeReviewWorkflow(ctx, scope, change, version, review, approval, now)
+	workflowPlan, _, err := s.deps.PrepareChangeReviewWorkflow(ctx, scope, change, version, review, approval, now)
 	if errors.Is(err, corestore.ErrRevisionConflict) {
 		return nil, hubapi.NativeConflict(change.Revision)
 	}

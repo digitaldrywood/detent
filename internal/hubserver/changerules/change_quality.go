@@ -65,18 +65,18 @@ type PreparedQualityEscape struct {
 	reopen    *eventstore.Event
 }
 
-func (s *QualityEscapes) PrepareQualityEscapeTenant(ctx context.Context, scope hubscope.NativeScope, change tracker.ChangeRequest, request tracker.DiscussChange, now time.Time) (*PreparedQualityEscape, error) {
+func (s *QualityEscapes) PrepareQualityEscapeTenant(ctx context.Context, scope hubscope.NativeScope, change tracker.ChangeRequest, request tracker.DiscussChange, now time.Time) (*PreparedQualityEscape, bool, error) {
 	escape := request.Escape
 	if escape == nil {
-		return nil, nil
+		return nil, false, nil
 	}
 	if err := escape.Validate(); err != nil {
-		return nil, hubapi.NativeInvalid(err.Error())
+		return nil, false, hubapi.NativeInvalid(err.Error())
 	}
 	prepared := &PreparedQualityEscape{}
 	repository, ok := s.deps.Repository.(tenantstore.SnapshotRepository)
 	if !ok {
-		return nil, hubapi.NativeWorkItemStorageUnavailable()
+		return nil, false, hubapi.NativeWorkItemStorageUnavailable()
 	}
 	var previous eventstore.Evidence
 	var project projectstore.Record
@@ -125,31 +125,31 @@ func (s *QualityEscapes) PrepareQualityEscapeTenant(ctx context.Context, scope h
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	content := eventstore.NewContent(s.deps.RunDetailStoreFor(ctx))
 	landing, err := content.VersionLanding(ctx, prepared.landing)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if escape.ObservedAt.Before(landing.LandedAt) || escape.ObservedAt.After(now) {
-		return nil, hubapi.NativePublicInvalid("Escape must identify a landed version and an occurrence between landing and now")
+		return nil, false, hubapi.NativePublicInvalid("Escape must identify a landed version and an occurrence between landing and now")
 	}
 	if escape.HumanOverride && (scope.Credential.SessionHash == "" || scope.Actor().Kind != "human") {
-		return nil, hubapi.NativePublicInvalid("Human classification overrides require a human browser session")
+		return nil, false, hubapi.NativePublicInvalid("Human classification overrides require a human browser session")
 	}
 	if escape.Cause != "infrastructure" && !escape.HumanOverride {
 		if err := ValidateQualityBasis(landing.Quality, *escape); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 	}
 	if escape.Kind == "revert" && ((!changerequest.ValidHash(escape.OccurrenceID, 40) && !changerequest.ValidHash(escape.OccurrenceID, 64)) || !strings.Contains(escape.EvidenceQuote, landing.MergeSHA)) {
-		return nil, hubapi.NativePublicInvalid("Revert occurrence must identify the revert commit and quote its reference to the landed commit")
+		return nil, false, hubapi.NativePublicInvalid("Revert occurrence must identify the revert commit and quote its reference to the landed commit")
 	}
 	if prepared.reopen != nil {
 		event, err := content.Event(ctx, *prepared.reopen)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		valid := event.Type == "workflow.transitioned" && strings.EqualFold(event.Data.FromState, "Done") && event.RecordedAt.Equal(escape.ObservedAt)
 		target := false
@@ -159,34 +159,34 @@ func (s *QualityEscapes) PrepareQualityEscapeTenant(ctx context.Context, scope h
 			}
 		}
 		if !valid || !target {
-			return nil, hubapi.NativePublicInvalid("Reopen occurrence must reference its recorded Done transition")
+			return nil, false, hubapi.NativePublicInvalid("Reopen occurrence must reference its recorded Done transition")
 		}
 	}
 	if prepared.previous != nil {
 		raw, err := content.Evidence(ctx, *prepared.previous)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		var discussion tracker.ChangeDiscussion
 		if json.Unmarshal(raw, &discussion) != nil || discussion.Escape == nil {
-			return nil, artifact.ErrIntegrity
+			return nil, false, artifact.ErrIntegrity
 		}
 		prior := discussion.Escape
 		if prior.Kind != escape.Kind || !prior.ObservedAt.Equal(escape.ObservedAt) || prior.EvidenceReference != escape.EvidenceReference {
-			return nil, hubapi.NativePublicInvalid("Escape occurrence identity cannot change")
+			return nil, false, hubapi.NativePublicInvalid("Escape occurrence identity cannot change")
 		}
 		if prior.HumanOverride && !escape.HumanOverride {
-			return nil, hubapi.NativePublicInvalid("An agent assessment cannot replace a human override")
+			return nil, false, hubapi.NativePublicInvalid("An agent assessment cannot replace a human override")
 		}
 	}
 	if escape.Kind == "scheduled_failure" {
 		witness, err := s.prepareScheduledQualityWitness(ctx, scope, *escape)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		prepared.scheduled = witness
 	}
-	return prepared, nil
+	return prepared, true, nil
 }
 
 func (s *QualityEscapes) prepareScheduledQualityWitness(ctx context.Context, scope hubscope.NativeScope, escape tracker.QualityEscape) (*tenantQualityWitness, error) {

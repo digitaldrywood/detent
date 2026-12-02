@@ -38,7 +38,7 @@ type VersionPublicationDeps struct {
 	ReadChangeRecord                func(ctx context.Context, scope hubscope.NativeScope, item, id string) (tracker.ChangeRequest, error)
 	VerifyChangeSource              func(ctx context.Context, source tracker.ChangeSource, bundle []byte) error
 	LockChangeRecordOperation       func(ctx context.Context, w tenantstore.Writer, scope hubscope.NativeScope, item, changeID, versionID string) (eventstore.Change, error)
-	PrepareChangeWorkflowTransition func(ctx context.Context, scope hubscope.NativeScope, change tracker.ChangeRequest, approval hubrecords.ChangeVersionApproval, rework bool, now time.Time) (*changelanding.WorkflowTransition, error)
+	PrepareChangeWorkflowTransition func(ctx context.Context, scope hubscope.NativeScope, change tracker.ChangeRequest, approval hubrecords.ChangeVersionApproval, rework bool, now time.Time) (*changelanding.WorkflowTransition, bool, error)
 	LockChangeWorkflowTransition    func(ctx context.Context, w tenantstore.Writer, scope hubscope.NativeScope, p *changelanding.WorkflowTransition) (bool, error)
 	ApplyChangeWorkflowTransition   func(ctx context.Context, w tenantstore.Writer, scope hubscope.NativeScope, p *changelanding.WorkflowTransition) error
 	LockRunnerCredential            func(ctx context.Context, w tenantstore.Writer, scope hubscope.NativeScope) error

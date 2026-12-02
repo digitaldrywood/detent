@@ -31,9 +31,6 @@ func (s *Service) workspaceOperator() *workspacehub.Operator {
 		ConversationsEnabled: func() bool { return s.conversations != nil },
 		WorkspacesEnabled:    func() bool { return s.workspaces != nil },
 		Chat:                 s.operatorChat,
-		BoundScope: func(ctx context.Context) hubscope.NativeScope {
-			return ctx.Value(operatorScopeKey{}).(hubscope.NativeScope)
-		},
 		LookupScope: func(ctx context.Context) (hubscope.NativeScope, bool) {
 			scope, ok := ctx.Value(operatorScopeKey{}).(hubscope.NativeScope)
 			return scope, ok

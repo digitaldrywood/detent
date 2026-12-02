@@ -23,14 +23,14 @@ func (s *Service) integrationPageService() *integrationpage.Service {
 		ReadProject: func(ctx context.Context, scope hubapi.Scope) (projectstore.Record, error) {
 			return s.readProjectRecord(ctx, hubscope.NativeScope{Organization: scope.Organization, Project: scope.Project})
 		},
-		Live: func(c echo.Context, value *projectstore.Integration) error {
-			return s.applyProjectIntegrationLive(c.Request().Context(), hubscope.NativeRequestScope(c), value)
+		Live: func(ctx context.Context, c echo.Context, value *projectstore.Integration) error {
+			return s.applyProjectIntegrationLive(ctx, hubscope.NativeRequestScope(c), value)
 		},
 		Error: func(c echo.Context, err error) error { return s.nativeAPIError(c, hubapi.FromFeatureError(err)) },
-		Audit: func(c echo.Context, _ hubapi.Scope) error {
+		Audit: func(ctx context.Context, c echo.Context, _ hubapi.Scope) error {
 			scope := hubscope.NativeRequestScope(c)
 			if scope.Credential.Hosted != nil && (!hubscope.HostedReadRequest(c) || scope.Credential.Hosted.SupportActor != "") {
-				return s.hostedAudit(c.Request().Context(), scope.Credential.Hosted, "action", c.Request().Method+" "+c.Path(), string(scope.Project), 0)
+				return s.hostedAudit(ctx, scope.Credential.Hosted, "action", c.Request().Method+" "+c.Path(), string(scope.Project), 0)
 			}
 			return nil
 		},

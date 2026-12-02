@@ -138,11 +138,11 @@ func (s *Workflow) PrepareStaleLandingRoutes(ctx context.Context, scope hubscope
 		if err != nil {
 			return nil, err
 		}
-		move, err := s.prepareChangeWorkflowRoute(ctx, scope, change, approval, workflowRoute{rework: true, reason: "stale_policy", target: staleLandingTarget}, now)
+		move, ok, err := s.prepareChangeWorkflowRoute(ctx, scope, change, approval, workflowRoute{rework: true, reason: "stale_policy", target: staleLandingTarget}, now)
 		if err != nil {
 			return nil, err
 		}
-		if move == nil || !move.Eligible {
+		if !ok || !move.Eligible {
 			return nil, hubapi.NativeInvalid("The workflow allows no move from " + changerules.LandingLane + " to a landing refusal lane")
 		}
 		routes.moves = append(routes.moves, move)
