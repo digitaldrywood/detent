@@ -1,4 +1,4 @@
-package hubserver
+package githubimport
 
 import (
 	"context"
@@ -9,8 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/labstack/echo/v4"
-
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
@@ -20,13 +18,13 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-type githubBatchView struct {
-	Progress githubBatchProgress   `json:"progress"`
+type BatchView struct {
+	Progress batchProgress         `json:"progress"`
 	Batch    *tracker.GitHubBatch  `json:"batch"`
 	Lanes    []tracker.NativeState `json:"lanes"`
 }
 
-type githubBatchProgress struct {
+type batchProgress struct {
 	Discovered int `json:"discovered"`
 	Total      int `json:"total"`
 	Pending    int `json:"pending"`
@@ -35,8 +33,8 @@ type githubBatchProgress struct {
 	Skipped    int `json:"skipped"`
 }
 
-func projectGitHubBatchView(states []tracker.NativeState, batch *tracker.GitHubBatch) githubBatchView {
-	progress := githubBatchProgress{}
+func projectBatchView(states []tracker.NativeState, batch *tracker.GitHubBatch) BatchView {
+	progress := batchProgress{}
 	if batch != nil {
 		progress.Discovered, progress.Total = len(batch.Page.Issues), batch.Page.Total
 		for _, item := range batch.Items {
@@ -61,28 +59,18 @@ func projectGitHubBatchView(states []tracker.NativeState, batch *tracker.GitHubB
 		}
 		batch = &copy
 	}
-	return githubBatchView{Batch: batch, Lanes: states, Progress: progress}
+	return BatchView{Batch: batch, Lanes: states, Progress: progress}
 }
 
-func (s *Service) getGitHubBatch(c echo.Context) error {
-	scope := hubscope.NativeRequestScope(c)
-	ctx := c.Request().Context()
-	view, err := s.projectGitHubBatch(ctx, scope)
-	if err != nil {
-		return s.nativeAPIError(c, err)
-	}
-	return c.JSON(http.StatusOK, view)
-}
-
-func (s *Service) projectGitHubBatch(ctx context.Context, scope hubscope.NativeScope) (githubBatchView, error) {
-	if s.config.TenantRepository == nil {
-		return githubBatchView{}, ErrHostedDatabaseBinding
+func (s *Service) ProjectBatch(ctx context.Context, scope hubscope.NativeScope) (BatchView, error) {
+	if s.deps.Repository == nil {
+		return BatchView{}, s.deps.HostedBindingErr
 	}
 	var project projectstore.Record
 	var record projectstore.IntakeBatch
 	found := false
-	err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		if err := s.authorizeAccessScope(ctx, r, scope, false); err != nil {
+	err := s.deps.Repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+		if err := s.deps.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 			return err
 		}
 		var err error
@@ -92,7 +80,7 @@ func (s *Service) projectGitHubBatch(ctx context.Context, scope hubscope.NativeS
 		}
 		reader, ok := r.(projectstore.IntakeBatchReader)
 		if !ok {
-			return ErrHostedDatabaseBinding
+			return s.deps.HostedBindingErr
 		}
 		record, err = reader.ProjectIntakeBatch(ctx, scope.Project)
 		if errors.Is(err, corestore.ErrNotFound) {
@@ -102,20 +90,20 @@ func (s *Service) projectGitHubBatch(ctx context.Context, scope hubscope.NativeS
 		return err
 	})
 	if err != nil {
-		return githubBatchView{}, hubapi.ProjectRecordError(err)
+		return BatchView{}, hubapi.ProjectRecordError(err)
 	}
 	if !found {
-		return projectGitHubBatchView(project.States, nil), nil
+		return projectBatchView(project.States, nil), nil
 	}
-	raw, err := eventstore.NewContent(s.runDetailStore()).Receipt(ctx, record.Payload)
+	raw, err := eventstore.NewContent(s.deps.Details()).Receipt(ctx, record.Payload)
 	if err != nil {
-		return githubBatchView{}, err
+		return BatchView{}, err
 	}
 	var batch tracker.GitHubBatch
 	if json.Unmarshal(raw, &batch) != nil || record.ProjectID != scope.Project || record.Payload.OrganizationID != scope.Organization || batch.ID != record.ID || batch.Revision != record.Revision || batch.Status != record.Status || batch.HubOwned != record.HubOwned {
-		return githubBatchView{}, eventstore.ErrInvalidRecord
+		return BatchView{}, eventstore.ErrInvalidRecord
 	}
-	return projectGitHubBatchView(project.States, &batch), nil
+	return projectBatchView(project.States, &batch), nil
 }
 
 func intakeInvalid(message string) error {
@@ -129,14 +117,6 @@ func batchHasPending(batch *tracker.GitHubBatch) bool {
 	return slices.ContainsFunc(batch.Items, func(item tracker.GitHubBatchItem) bool { return item.Status == "pending" })
 }
 
-func (s *Service) commandGitHubBatch(c echo.Context) error {
-	var request tracker.GitHubBatchCommand
-	if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
-		return s.invalidAPIRequest(c, err)
-	}
-	return s.nativeMutation(c, request.Mutation, request, nil)
-}
-
 func findBatchLane(states []tracker.NativeState, name string) (tracker.NativeState, bool) {
 	for _, state := range states {
 		if state.Name == name {
@@ -145,6 +125,7 @@ func findBatchLane(states []tracker.NativeState, name string) (tracker.NativeSta
 	}
 	return tracker.NativeState{}, false
 }
+
 func batchRetryAllowed(raw string, now time.Time) error {
 	if raw == "" {
 		return nil
@@ -190,7 +171,7 @@ func batchUnmappedProjectStatus(batch *tracker.GitHubBatch, preview tracker.GitH
 	return nil
 }
 
-func batchIssueDestination(states []tracker.NativeState, batch *tracker.GitHubBatch, preview tracker.GitHubIssuePreview) (string, []string, error) {
+func BatchIssueDestination(states []tracker.NativeState, batch *tracker.GitHubBatch, preview tracker.GitHubIssuePreview) (string, []string, error) {
 	destination := batch.Destination
 	labels := []string{}
 	mapped := ""
@@ -236,19 +217,6 @@ func batchIssueDestination(states []tracker.NativeState, batch *tracker.GitHubBa
 		return "", nil, intakeInvalid("Select a destination and explicitly confirm any dispatchable lane")
 	}
 	return destination, labels, nil
-}
-
-func (s *Service) reportGitHubBatch(c echo.Context) error {
-	var request tracker.GitHubBatchResult
-	if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
-		return s.invalidAPIRequest(c, err)
-	}
-	scope := hubscope.NativeRequestScope(c)
-	raw, err := s.reportGitHubBatchRecord(c.Request().Context(), scope, nativeOperation(scope, http.MethodPost, "/onboarding/issue-intake/result"), request)
-	if err != nil {
-		return s.nativeAPIError(c, err)
-	}
-	return c.JSONBlob(http.StatusOK, raw)
 }
 
 func validateBatchDiagnostic(message, retry string) error {

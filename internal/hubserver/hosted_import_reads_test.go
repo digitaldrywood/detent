@@ -330,17 +330,33 @@ func TestHostedImportTypedReads(t *testing.T) {
 		}
 		scope := f.scope(t)
 		credential := scope.Credential
-		batch := &tracker.GitHubBatch{ID: "typed-identity"}
+		created := make(map[int]tracker.NativeWorkItemID, 2)
+		previews := make([]tracker.GitHubIssuePreview, 0, 2)
 		for index := range 2 {
 			snapshot := batchSnapshot(index + 100)
 			var issue tracker.NativeIssue
 			response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items", testHubAdminToken, tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: fmt.Sprintf("source-%d", index)}, Title: fmt.Sprintf("source-%d", index), Body: "Preserved", State: "Backlog", Provenance: &snapshot.Provenance})
 			requireNativeStatus(t, response, http.StatusOK)
 			decodeHubResponse(t, response, &issue)
-			preview := previewIssue(index+100, false)
-			id, owned, err := f.service.existingGitHubBatchItem(t.Context(), scope, batch, preview)
-			if err != nil || id != issue.WorkItemID || owned {
-				t.Fatalf("typed duplicate=%s error=%v", id, err)
+			created[index+100] = issue.WorkItemID
+			previews = append(previews, previewIssue(index+100, false))
+		}
+		f.service.config.ImportBackend = staticImportPageBackend{page: &GitHubImportPage{BatchPage: &tracker.GitHubDiscoveryPage{Total: len(previews), Issues: previews}}}
+		f.command(t, tracker.GitHubBatchCommand{Action: "start", Destination: "Backlog"}, http.StatusOK)
+		bg, err := f.service.gitHubIntegrationScope(t.Context(), f.project.OrganizationID, f.project.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.service.advanceGitHubBatchRecord(t.Context(), bg); err != nil {
+			t.Fatal(err)
+		}
+		f.refresh(t)
+		if len(f.batch.Items) != 2 {
+			t.Fatalf("items=%+v", f.batch.Items)
+		}
+		for _, item := range f.batch.Items {
+			if item.Status != "skipped" || item.WorkItemID != created[item.Number] {
+				t.Fatalf("typed duplicate item=%+v want skipped %s", item, created[item.Number])
 			}
 		}
 		if err := f.service.config.TenantRepository.WriteTenant(t.Context(), scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
@@ -348,9 +364,8 @@ func TestHostedImportTypedReads(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		_, _, lookupErr := f.service.existingGitHubBatchItem(t.Context(), scope, batch, previewIssue(100, false))
-		if !errors.Is(lookupErr, accessstore.ErrDenied) {
-			t.Fatalf("stale authorization evaluated identity: %v", lookupErr)
+		if _, err := f.service.loadGitHubBatchRecord(t.Context(), scope); !errors.Is(err, accessstore.ErrDenied) {
+			t.Fatalf("stale authorization evaluated identity: %v", err)
 		}
 	})
 }

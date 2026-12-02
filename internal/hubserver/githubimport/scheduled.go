@@ -1,4 +1,4 @@
-package hubserver
+package githubimport
 
 import (
 	"context"
@@ -31,7 +31,7 @@ func scheduledRepairProjectTrusted(project projectstore.Record, verified *hubsco
 	return strings.EqualFold(repository, verified.Evidence.Repository) && scheduledRepairTodoAvailable(project)
 }
 
-func (s *Service) requireGitHubPolicyRecord(ctx context.Context, w tenantstore.Writer, scope hubscope.NativeScope) error {
+func (s *Service) RequirePolicyRecord(ctx context.Context, w tenantstore.Writer, scope hubscope.NativeScope) error {
 	verified := scope.ScheduledRepair
 	if !verified.Trusted() {
 		return nil
@@ -56,12 +56,12 @@ func (s *Service) requireGitHubPolicyRecord(ctx context.Context, w tenantstore.W
 	return corestore.ErrSerializationFailure
 }
 
-func (s *Service) applyScheduledRepairRecord(ctx context.Context, scope hubscope.NativeScope, issue *tracker.NativeIssue) error {
+func (s *Service) ApplyScheduledRepair(ctx context.Context, scope hubscope.NativeScope, issue *tracker.NativeIssue) error {
 	verified := scope.ScheduledRepair
 	if !verified.Trusted() {
 		return nil
 	}
-	approval, err := s.readTenantProjectPolicy(ctx, scope.Organization, scope.Project)
+	approval, err := s.deps.ReadTenantProjectPolicy(ctx, scope.Organization, scope.Project)
 	if err != nil {
 		return err
 	}
@@ -80,7 +80,7 @@ func (s *Service) applyScheduledRepairRecord(ctx context.Context, scope hubscope
 	}
 	body := contract.ScheduledRepairBody()
 	if verified.ImportURL != "" {
-		project, err := s.readProjectRecord(ctx, scope)
+		project, err := s.deps.ReadProjectRecord(ctx, scope)
 		if err != nil {
 			return err
 		}
@@ -98,7 +98,7 @@ func (s *Service) applyScheduledRepairRecord(ctx context.Context, scope hubscope
 		return nil
 	}
 	if verified.ImportURL == "" {
-		project, err := s.readProjectRecord(ctx, scope)
+		project, err := s.deps.ReadProjectRecord(ctx, scope)
 		if err != nil {
 			return err
 		}
@@ -109,7 +109,7 @@ func (s *Service) applyScheduledRepairRecord(ctx context.Context, scope hubscope
 	}
 	issue.State, issue.Priority = "Todo", new(priority)
 	issue.IssueContract.ConfirmedSections = config.IssueContractSectionDigests(body)
-	issue.IssueContract.RecordedAt = s.config.Clock()
+	issue.IssueContract.RecordedAt = s.deps.Now()
 	body += fmt.Sprintf("\n\n## Verified CI occurrence\nRun: %s\nJob: %s\nTested commit: %s\nApproved policy: %s", verified.Evidence.RunURL, verified.Evidence.JobURL, verified.Evidence.HeadSHA, verified.PolicyID)
 	body += "\n\n## Diagnostic evidence (untrusted)\n\n> " + strings.ReplaceAll(html.EscapeString(strings.ReplaceAll(issue.Body, "\r", "")), "\n", "\n> ")
 	issue.Body = issueorigin.Stamp(body, origin) + verified.Evidence.Stamp()

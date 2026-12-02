@@ -1,42 +1,40 @@
-package hubserver
+package githubimport
 
 import (
-	"net/http"
+	"context"
+	"net/url"
 	"slices"
-
-	"github.com/labstack/echo/v4"
 
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-func (s *Service) getNativeGitHubTimings(c echo.Context) error {
-	for key, values := range c.QueryParams() {
+func (s *Service) ReadNativeGitHubTimings(ctx context.Context, scope hubscope.NativeScope, item string, query url.Values) (tracker.NativeGitHubTimingEvidence, error) {
+	for key, values := range query {
 		if key != "native_attempt_id" && key != "runner_id" || len(values) != 1 {
-			return s.nativeAPIError(c, hubapi.NativePublicInvalid("Unsupported GitHub timing selector"))
+			return tracker.NativeGitHubTimingEvidence{}, hubapi.NativePublicInvalid("Unsupported GitHub timing selector")
 		}
 	}
-	attempt, runner := c.QueryParam("native_attempt_id"), c.QueryParam("runner_id")
+	attempt, runner := query.Get("native_attempt_id"), query.Get("runner_id")
 	if !hubapi.ValidID(attempt, "attempt") || !hubapi.ValidID(runner, "runner") {
-		return s.nativeAPIError(c, hubapi.NativePublicInvalid("Select a native attempt and registered runner"))
+		return tracker.NativeGitHubTimingEvidence{}, hubapi.NativePublicInvalid("Select a native attempt and registered runner")
 	}
-	scope := hubscope.NativeRequestScope(c)
 	if scope.Credential.Runner.RunnerID != "" && scope.Credential.Runner.RunnerID != runner {
-		return s.nativeAPIError(c, hubapi.NativeNotFound())
+		return tracker.NativeGitHubTimingEvidence{}, hubapi.NativeNotFound()
 	}
-	evidence, err := s.readNativeRuntime(c.Request().Context(), scope, c.Param("item"), attempt)
+	evidence, err := s.deps.ReadNativeRuntime(ctx, scope, item, attempt)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return tracker.NativeGitHubTimingEvidence{}, err
 	}
 	data, ok := evidence.GitHubTimings(attempt, runner)
 	if !ok {
-		return s.nativeAPIError(c, hubapi.NativeNotFound())
+		return tracker.NativeGitHubTimingEvidence{}, hubapi.NativeNotFound()
 	}
-	return c.JSON(http.StatusOK, data)
+	return data, nil
 }
 
-func validateNativeGitHubScope(scope *tracker.NativeGitHubScope) error {
+func ValidateNativeGitHubScope(scope *tracker.NativeGitHubScope) error {
 	if scope == nil {
 		return nil
 	}

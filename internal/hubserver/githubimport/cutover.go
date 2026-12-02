@@ -1,4 +1,4 @@
-package hubserver
+package githubimport
 
 import (
 	"context"
@@ -11,15 +11,16 @@ import (
 	"strings"
 	"time"
 
-	"github.com/labstack/echo/v4"
-
 	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/hubserver/claimstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/githubcontract"
+	"github.com/digitaldrywood/detent/internal/hubserver/githubwebhook"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/integrationpage"
 	"github.com/digitaldrywood/detent/internal/hubserver/policystore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgquery"
@@ -41,15 +42,20 @@ type CutoverRequest struct {
 }
 
 type CutoverReceipt struct {
-	Checkpoint             string             `json:"checkpoint"`
-	Applied                bool               `json:"applied"`
-	Issues                 int                `json:"issues"`
-	IncompleteImports      int                `json:"incomplete_imports"`
-	UnresolvedDependencies int                `json:"unresolved_dependencies"`
-	Blockers               []string           `json:"blockers"`
-	HistoryLimitations     []string           `json:"history_limitations"`
-	CloseSource            bool               `json:"close_source"`
-	Integration            ProjectIntegration `json:"integration"`
+	Checkpoint             string                   `json:"checkpoint"`
+	Applied                bool                     `json:"applied"`
+	Issues                 int                      `json:"issues"`
+	IncompleteImports      int                      `json:"incomplete_imports"`
+	UnresolvedDependencies int                      `json:"unresolved_dependencies"`
+	Blockers               []string                 `json:"blockers"`
+	HistoryLimitations     []string                 `json:"history_limitations"`
+	CloseSource            bool                     `json:"close_source"`
+	Integration            projectstore.Integration `json:"integration"`
+}
+
+type ProjectNativeSummaryRequest struct {
+	tracker.Mutation
+	Body string `json:"body"`
 }
 
 type cutoverSourceRecord struct {
@@ -74,17 +80,6 @@ type preparedCutoverItem struct {
 	event        eventstore.Event
 	dependencies []tracker.NativeWorkItemID
 	outbound     *projectstore.GitHubOutbound
-}
-
-func (s *Service) cutoverProject(c echo.Context) error {
-	var request CutoverRequest
-	if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
-		return s.invalidAPIRequest(c, err)
-	}
-	scope := hubscope.NativeRequestScope(c)
-	scope.RequireHostedAdmin = true
-	c.Set("native_scope", scope)
-	return s.nativeMutation(c, request.Mutation, request, nil)
 }
 
 func readCutoverSourceSnapshot(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope, now time.Time) (cutoverSourceSnapshot, error) {
@@ -174,7 +169,7 @@ func cutoverSourceFingerprint(snapshot cutoverSourceSnapshot, request CutoverReq
 	return artifact.Digest(raw), nil
 }
 
-func cutoverSourceReference(issue tracker.NativeIssue) (string, int, error) {
+func CutoverSourceReference(issue tracker.NativeIssue) (string, int, error) {
 	for _, reference := range issue.ExternalReferences {
 		if reference.Provider != "github" || reference.Kind != "issue" {
 			continue
@@ -195,11 +190,11 @@ func (s *Service) cutoverRecordDependency(ctx context.Context, row projectstore.
 	if row.ProvenanceExternalID != "" {
 		return row.ProvenanceExternalID, nil
 	}
-	raw, err := eventstore.NewContent(s.runDetailStore()).Receipt(ctx, row.Payload)
+	raw, err := eventstore.NewContent(s.deps.Details()).Receipt(ctx, row.Payload)
 	if err != nil {
 		return "", err
 	}
-	var historical GitHubImportRecord
+	var historical githubcontract.GitHubImportRecord
 	if json.Unmarshal(raw, &historical) != nil || historical.SourceKey != row.SourceKey || historical.Kind != "dependency" {
 		return "", artifact.ErrIntegrity
 	}
@@ -212,9 +207,9 @@ func (s *Service) cutoverRecordDependency(ctx context.Context, row projectstore.
 	return identity.NodeID, nil
 }
 
-func (s *Service) inspectCutoverRecords(ctx context.Context, scope hubscope.NativeScope, source cutoverSourceSnapshot, request CutoverRequest) (CutoverReceipt, []tracker.NativeIssue, [][]tracker.NativeWorkItemID, error) {
-	receipt := CutoverReceipt{Blockers: []string{}, HistoryLimitations: []string{}, CloseSource: request.CloseSource, Integration: projectIntegrationRecord(source.Project), Issues: len(source.Sources)}
-	workflow, err := s.projectRecordWorkflow(ctx, source.Project)
+func (s *Service) inspectCutoverRecords(ctx context.Context, _ hubscope.NativeScope, source cutoverSourceSnapshot, request CutoverRequest) (CutoverReceipt, []tracker.NativeIssue, [][]tracker.NativeWorkItemID, error) {
+	receipt := CutoverReceipt{Blockers: []string{}, HistoryLimitations: []string{}, CloseSource: request.CloseSource, Integration: integrationpage.Record(source.Project), Issues: len(source.Sources)}
+	workflow, err := s.deps.ProjectWorkflow(ctx, source.Project)
 	if err != nil {
 		return receipt, nil, nil, err
 	}
@@ -232,7 +227,7 @@ func (s *Service) inspectCutoverRecords(ctx context.Context, scope hubscope.Nati
 		states[state.Name] = state
 	}
 	for i, row := range source.Sources {
-		issue, err := s.hydrateCanonicalWorkItemRecord(ctx, row.Item, row.Version)
+		issue, err := s.deps.HydrateCanonical(ctx, row.Item, row.Version)
 		if err != nil {
 			return receipt, nil, nil, err
 		}
@@ -307,18 +302,18 @@ func (s *Service) inspectCutoverRecords(ctx context.Context, scope hubscope.Nati
 	return receipt, issues, dependencies, err
 }
 
-func (s *Service) cutoverProjectRecordCommand(ctx context.Context, scope hubscope.NativeScope, options hubapi.NativeCommandOptions, request CutoverRequest) (json.RawMessage, error) {
+func (s *Service) CutoverProjectRecordCommand(ctx context.Context, scope hubscope.NativeScope, options hubapi.NativeCommandOptions, request CutoverRequest) (json.RawMessage, error) {
 	if strings.TrimSpace(request.IdempotencyKey) == "" || len(request.IdempotencyKey) > 128 {
 		return nil, hubapi.NativePublicInvalid("An idempotency key of at most 128 bytes is required")
 	}
-	if err := s.recheckProjectRecordMutation(ctx, scope); err != nil {
+	if err := s.deps.RecheckMutation(ctx, scope); err != nil {
 		return nil, err
 	}
 	hash, err := hubapi.CommandHash(request)
 	if err != nil {
 		return nil, err
 	}
-	if raw, found, err := s.authorizedChangeRecordReceipt(ctx, scope, options.OperationID, request.IdempotencyKey, hash); found || err != nil {
+	if raw, found, err := s.deps.ReadReceipt(ctx, scope, options.OperationID, request.IdempotencyKey, hash); found || err != nil {
 		return raw, err
 	}
 	if err := hubrecords.ValidateNativeStates(request.States); err != nil {
@@ -337,17 +332,17 @@ func (s *Service) cutoverProjectRecordCommand(ctx context.Context, scope hubscop
 			return nil, hubapi.NativePublicInvalid("Link-and-close requires an absolute Detent destination URL")
 		}
 	}
-	repository, ok := s.config.TenantRepository.(tenantstore.SnapshotRepository)
+	repository, ok := s.deps.Repository.(tenantstore.SnapshotRepository)
 	if !ok {
 		return nil, hubapi.NativeWorkItemStorageUnavailable()
 	}
-	now := s.config.Clock().UTC()
+	now := s.deps.Now().UTC()
 	var snapshot cutoverSourceSnapshot
 	err = repository.ReadTenantSnapshot(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		if err := s.authorizeAccessScope(ctx, r, scope, true); err != nil {
+		if err := s.deps.AuthorizeAccessScope(ctx, r, scope, true); err != nil {
 			return err
 		}
-		if err := hubapi.FromFeatureError(s.database.plansService().RequireFeatureRecord(ctx, r, "github_integration", now)); err != nil {
+		if err := s.deps.RequireFeature(ctx, r, "github_integration", now); err != nil {
 			return err
 		}
 		var err error
@@ -370,7 +365,7 @@ func (s *Service) cutoverProjectRecordCommand(ctx context.Context, scope hubscop
 		if request.Checkpoint == "" || request.Checkpoint != receipt.Checkpoint {
 			return nil, hubapi.NativePublicInvalid("Cutover checkpoint changed; repeat the dry run and review its receipt")
 		}
-		if request.CloseSource && s.config.OutboxBackend == nil {
+		if request.CloseSource && s.deps.OutboxBackend == nil {
 			return nil, hubapi.NativePublicInvalid("Link-and-close requires configured GitHub transport")
 		}
 		prepared, err = s.prepareCutoverItems(ctx, scope, snapshot, issues, dependencies, request, now)
@@ -384,8 +379,8 @@ func (s *Service) cutoverProjectRecordCommand(ctx context.Context, scope hubscop
 		next.Settings.Revision++
 		next.States = hubrecords.NativeTriageStates(request.States)
 		receipt.Applied = true
-		receipt.Integration = projectIntegrationRecord(next)
-		receipt.Integration.WorkflowMarkdown, err = s.projectRecordWorkflow(ctx, snapshot.Project)
+		receipt.Integration = integrationpage.Record(next)
+		receipt.Integration.WorkflowMarkdown, err = s.deps.ProjectWorkflow(ctx, snapshot.Project)
 		if err != nil {
 			return nil, err
 		}
@@ -393,13 +388,13 @@ func (s *Service) cutoverProjectRecordCommand(ctx context.Context, scope hubscop
 		if err != nil {
 			return nil, err
 		}
-		stored, err = eventstore.NewContent(s.runDetailStore()).PrepareReceipt(ctx, eventstore.Receipt{OrganizationID: scope.Organization}, raw)
+		stored, err = eventstore.NewContent(s.deps.Details()).PrepareReceipt(ctx, eventstore.Receipt{OrganizationID: scope.Organization}, raw)
 		if err != nil {
 			return nil, err
 		}
 	}
-	return s.tenantReceiptMutation(ctx, scope, options.OperationID, request.Mutation, request, receipt, func(w tenantstore.Writer) error {
-		if err := hubapi.FromFeatureError(s.database.plansService().RequireFeatureRecord(ctx, w, "github_integration", now)); err != nil {
+	return s.deps.Mutate(ctx, scope, options.OperationID, request.Mutation, request, receipt, func(w tenantstore.Writer) error {
+		if err := s.deps.RequireFeature(ctx, w, "github_integration", now); err != nil {
 			return err
 		}
 		if err := w.LockRelationshipGraph(ctx); err != nil {
@@ -528,14 +523,14 @@ func (s *Service) prepareCutoverItems(ctx context.Context, scope hubscope.Native
 				}
 			}
 		}
-		if _, _, err := s.validateWorkItemRecordFilingTenant(ctx, scope, hubrecords.WorkItemRecordPlan{Project: snapshot.Project, Issue: next}); err != nil {
+		if _, _, err := s.deps.ValidateWorkItemFiling(ctx, scope, hubrecords.WorkItemRecordPlan{Project: snapshot.Project, Issue: next}); err != nil {
 			return nil, err
 		}
 		raw, err := json.Marshal(next)
 		if err != nil {
 			return nil, err
 		}
-		version, err := eventstore.NewContent(s.runDetailStore()).PrepareCollaborationVersion(ctx, eventstore.CollaborationVersion{OrganizationID: scope.Organization, ProjectID: scope.Project, WorkItemID: next.WorkItemID, RecordID: string(next.WorkItemID), Revision: int64(next.Revision)}, raw)
+		version, err := eventstore.NewContent(s.deps.Details()).PrepareCollaborationVersion(ctx, eventstore.CollaborationVersion{OrganizationID: scope.Organization, ProjectID: scope.Project, WorkItemID: next.WorkItemID, RecordID: string(next.WorkItemID), Revision: int64(next.Revision)}, raw)
 		if err != nil {
 			return nil, err
 		}
@@ -544,18 +539,18 @@ func (s *Service) prepareCutoverItems(ctx context.Context, scope hubscope.Native
 		if err != nil {
 			return nil, err
 		}
-		event, err := eventstore.NewContent(s.runDetailStore()).PrepareEvent(ctx, scope.Organization, eventRaw)
+		event, err := eventstore.NewContent(s.deps.Details()).PrepareEvent(ctx, scope.Organization, eventRaw)
 		if err != nil {
 			return nil, err
 		}
 		prepared := preparedCutoverItem{current: snapshot.Sources[i].Item, issue: next, version: version, event: event, dependencies: dependencies[i]}
 		if request.CloseSource {
-			repository, number, err := cutoverSourceReference(issue)
+			repository, number, err := CutoverSourceReference(issue)
 			if err != nil {
 				return nil, err
 			}
 			body := fmt.Sprintf("This issue is now managed in Detent: %s\n\nNative work item: %s", request.DestinationURL, next.WorkItemID)
-			outbound, err := s.prepareNativeSourceSummary(ctx, scope, next.WorkItemID, repository, number, request.Checkpoint+":"+string(next.WorkItemID), body, true, "")
+			outbound, err := s.PrepareNativeSourceSummary(ctx, scope, next.WorkItemID, repository, number, request.Checkpoint+":"+string(next.WorkItemID), body, true, "")
 			if err != nil {
 				return nil, err
 			}
@@ -566,35 +561,22 @@ func (s *Service) prepareCutoverItems(ctx context.Context, scope hubscope.Native
 	return result, nil
 }
 
-type projectNativeSummaryRequest struct {
-	tracker.Mutation
-	Body string `json:"body"`
-}
-
-func (s *Service) projectNativeSummary(c echo.Context) error {
-	var request projectNativeSummaryRequest
-	if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
-		return s.invalidAPIRequest(c, err)
-	}
-	return s.nativeMutation(c, request.Mutation, request, nil)
-}
-
-func (s *Service) prepareNativeSourceSummary(ctx context.Context, scope hubscope.NativeScope, item tracker.NativeWorkItemID, repository string, number int, key, body string, closeSource bool, stateReason string) (projectstore.GitHubOutbound, error) {
+func (s *Service) PrepareNativeSourceSummary(ctx context.Context, scope hubscope.NativeScope, item tracker.NativeWorkItemID, repository string, number int, key, body string, closeSource bool, stateReason string) (projectstore.GitHubOutbound, error) {
 	if strings.TrimSpace(body) == "" || len(body) > 60<<10 {
 		return projectstore.GitHubOutbound{}, hubapi.NativePublicInvalid("Summary must contain 1 byte to 60 KiB")
 	}
-	if _, _, valid := splitRepositoryFullName(repository); !valid || number < 1 {
+	if _, _, valid := githubwebhook.SplitRepositoryFullName(repository); !valid || number < 1 {
 		return projectstore.GitHubOutbound{}, hubapi.NativePublicInvalid("Issue has no GitHub source")
 	}
 	marker := "<!-- detent-summary:" + string(item) + " -->"
 	if key == "intake" || strings.HasPrefix(key, "cancelled:") {
 		marker = "<!-- detent-summary:" + string(item) + ":" + key + " -->"
 	}
-	desired, err := json.Marshal(WorkpadDesired{Phase: "summary", Body: body, Marker: marker, Summary: true, CloseSource: closeSource, StateReason: stateReason, IssueNumber: number})
+	desired, err := json.Marshal(githubcontract.WorkpadDesired{Phase: "summary", Body: body, Marker: marker, Summary: true, CloseSource: closeSource, StateReason: stateReason, IssueNumber: number})
 	if err != nil {
 		return projectstore.GitHubOutbound{}, err
 	}
-	payload, err := eventstore.NewContent(s.runDetailStore()).PrepareReceipt(ctx, eventstore.Receipt{OrganizationID: scope.Organization}, desired)
+	payload, err := eventstore.NewContent(s.deps.Details()).PrepareReceipt(ctx, eventstore.Receipt{OrganizationID: scope.Organization}, desired)
 	if err != nil {
 		return projectstore.GitHubOutbound{}, err
 	}
@@ -602,35 +584,35 @@ func (s *Service) prepareNativeSourceSummary(ctx context.Context, scope hubscope
 	if closeSource {
 		bucket = "cutover:" + string(item)
 	}
-	return projectstore.GitHubOutbound{ProjectID: scope.Project, WorkItemID: item, Key: "native:" + string(item) + ":" + key, Repository: repository, IssueNumber: int64(number), Kind: string(MutationWorkpad), CreatedAt: s.config.Clock().UTC(), Payload: payload, CoalesceKey: bucket}, nil
+	return projectstore.GitHubOutbound{ProjectID: scope.Project, WorkItemID: item, Key: "native:" + string(item) + ":" + key, Repository: repository, IssueNumber: int64(number), Kind: string(githubcontract.MutationWorkpad), CreatedAt: s.deps.Now().UTC(), Payload: payload, CoalesceKey: bucket}, nil
 }
 
-func (s *Service) projectNativeSummaryRecordCommand(ctx context.Context, scope hubscope.NativeScope, options hubapi.NativeCommandOptions, request projectNativeSummaryRequest) (json.RawMessage, error) {
+func (s *Service) ProjectNativeSummaryRecordCommand(ctx context.Context, scope hubscope.NativeScope, options hubapi.NativeCommandOptions, request ProjectNativeSummaryRequest) (json.RawMessage, error) {
 	if strings.TrimSpace(request.IdempotencyKey) == "" || len(request.IdempotencyKey) > 128 {
 		return nil, hubapi.NativePublicInvalid("An idempotency key of at most 128 bytes is required")
 	}
-	if err := s.recheckProjectRecordMutation(ctx, scope); err != nil {
+	if err := s.deps.RecheckMutation(ctx, scope); err != nil {
 		return nil, err
 	}
 	hash, err := hubapi.CommandHash(request)
 	if err != nil {
 		return nil, err
 	}
-	if raw, found, err := s.authorizedChangeRecordReceipt(ctx, scope, options.OperationID, request.IdempotencyKey, hash); found || err != nil {
+	if raw, found, err := s.deps.ReadReceipt(ctx, scope, options.OperationID, request.IdempotencyKey, hash); found || err != nil {
 		return raw, err
 	}
-	project, err := s.readProjectMetadata(ctx, scope)
+	project, err := s.deps.ReadProjectMetadata(ctx, scope)
 	if err != nil {
 		return nil, err
 	}
 	if project.Core.Profile != "native" || project.Settings.Projection != "summary" {
 		return nil, hubapi.NativePublicInvalid("Native summary projection is not enabled")
 	}
-	item, version, err := s.readWorkItemRecord(ctx, scope, options.Item)
+	item, version, err := s.deps.ReadWorkItem(ctx, scope, options.Item)
 	if err != nil {
 		return nil, err
 	}
-	err = s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+	err = s.deps.Repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 		_, err := r.LinkedSource(ctx, scope.Project, item.NativeID)
 		if err == nil {
 			return hubapi.NativePublicInvalid("Linked source comments are private to Cloud")
@@ -643,15 +625,15 @@ func (s *Service) projectNativeSummaryRecordCommand(ctx context.Context, scope h
 	if err != nil {
 		return nil, err
 	}
-	issue, err := s.hydrateCanonicalWorkItemRecord(ctx, item, version)
+	issue, err := s.deps.HydrateCanonical(ctx, item, version)
 	if err != nil {
 		return nil, err
 	}
-	repository, number, err := cutoverSourceReference(issue)
+	repository, number, err := CutoverSourceReference(issue)
 	if err != nil {
 		return nil, err
 	}
-	outbound, err := s.prepareNativeSourceSummary(ctx, scope, item.NativeID, repository, number, request.IdempotencyKey, request.Body, false, "")
+	outbound, err := s.PrepareNativeSourceSummary(ctx, scope, item.NativeID, repository, number, request.IdempotencyKey, request.Body, false, "")
 	if err != nil {
 		return nil, err
 	}
@@ -659,8 +641,8 @@ func (s *Service) projectNativeSummaryRecordCommand(ctx context.Context, scope h
 	result := struct {
 		Status string `json:"status"`
 	}{"pending"}
-	return s.tenantReceiptMutation(ctx, scope, options.OperationID, request.Mutation, request, result, func(w tenantstore.Writer) error {
-		if err := hubapi.FromFeatureError(s.database.plansService().RequireFeatureRecord(ctx, w, options.Feature, s.config.Clock())); err != nil {
+	return s.deps.Mutate(ctx, scope, options.OperationID, request.Mutation, request, result, func(w tenantstore.Writer) error {
+		if err := s.deps.RequireFeature(ctx, w, options.Feature, s.deps.Now()); err != nil {
 			return err
 		}
 		if err := w.LockWorkItemProject(ctx, scope.Project); err != nil {
@@ -681,7 +663,7 @@ func (s *Service) projectNativeSummaryRecordCommand(ctx context.Context, scope h
 			return hubapi.NativeConflict(tracker.Revision(current.Revision))
 		}
 		if scope.Credential.Scope == hubapi.APIScopeWorker {
-			if err := s.authorizeAttachmentCommentLease(ctx, w, scope, item, request.Mutation); err != nil {
+			if err := s.deps.AuthorizeAttachmentLease(ctx, w, scope, item, request.Mutation); err != nil {
 				return err
 			}
 		}
@@ -694,7 +676,7 @@ func (s *Service) projectNativeSummaryRecordCommand(ctx context.Context, scope h
 		if !ok {
 			return hubapi.NativeWorkItemStorageUnavailable()
 		}
-		if err := owner.SupersedeGitHubSummaries(ctx, scope.Project, outbound.CoalesceKey, s.config.Clock()); err != nil {
+		if err := owner.SupersedeGitHubSummaries(ctx, scope.Project, outbound.CoalesceKey, s.deps.Now()); err != nil {
 			return err
 		}
 		return owner.EnqueueGitHubOutbound(ctx, outbound)

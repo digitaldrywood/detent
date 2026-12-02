@@ -1,4 +1,4 @@
-package hubserver
+package githubimport
 
 import (
 	"context"
@@ -9,15 +9,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-type linkedSourceURLKey struct{}
-
-func linkedSourceNumber(source string) int {
-	_, _, number, err := tracker.ParseGitHubIssueURL(source)
-	if err != nil {
-		return 0
-	}
-	return number
-}
+type LinkedSourceURLKey struct{}
 
 type linkedSnapshotSourceError struct {
 	err     error
@@ -27,9 +19,11 @@ type linkedSnapshotSourceError struct {
 func (failure *linkedSnapshotSourceError) Error() string { return failure.err.Error() }
 func (failure *linkedSnapshotSourceError) Unwrap() error { return failure.err }
 
-func (s *Service) fetchLinkedSnapshot(ctx context.Context, scope hubscope.NativeScope, sourceURL string) (*tracker.GitHubIssueSnapshot, error) {
+func (s *Service) FetchLinkedSnapshot(ctx context.Context, scope hubscope.NativeScope, sourceURL string) (*tracker.GitHubIssueSnapshot, error) {
 	deps := githubhosted.LinkedIntakeDeps{
-		ReadProject: s.readProjectMetadata, Importer: s.config.ImportBackend, Now: s.config.Clock,
+		ReadProject: s.deps.ReadProjectMetadata,
+		Importer:    s.deps.ImportBackend,
+		Now:         s.deps.Now,
 		SourceError: func(err error, retryAt time.Time) error {
 			return &linkedSnapshotSourceError{err: err, retryAt: retryAt}
 		},

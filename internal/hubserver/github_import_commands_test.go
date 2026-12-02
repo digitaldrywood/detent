@@ -21,6 +21,12 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
+type staticImportPageBackend struct{ page *GitHubImportPage }
+
+func (b staticImportPageBackend) FetchImportPage(context.Context, GitHubImportRequest) (GitHubImportPage, error) {
+	return *b.page, nil
+}
+
 func TestPostgresImportStarts(t *testing.T) {
 	t.Parallel()
 	repository := projectRecordPostgres(t)
@@ -148,7 +154,7 @@ func TestPostgresImportStarts(t *testing.T) {
 			})
 		}
 		batch := &tracker.GitHubBatch{ID: "batch_" + string(project), Revision: 1, Status: "importing", HubOwned: true}
-		row, err := service.prepareGitHubBatchRecord(t.Context(), scope, batch)
+		row, err := testPrepareGitHubBatchRecord(t.Context(), service, scope, batch)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -158,7 +164,7 @@ func TestPostgresImportStarts(t *testing.T) {
 			t.Fatal(err)
 		}
 		batch.Revision, batch.Status = 2, "cancelled"
-		row, err = service.prepareGitHubBatchRecord(t.Context(), scope, batch)
+		row, err = testPrepareGitHubBatchRecord(t.Context(), service, scope, batch)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -233,11 +239,15 @@ func TestPostgresImportStarts(t *testing.T) {
 
 	t.Run("delayed source edits retain their clock", func(t *testing.T) {
 		previousNow := service.config.Clock
-		t.Cleanup(func() { service.config.Clock = previousNow })
-		observed := time.Now().UTC().Truncate(time.Microsecond).Add(-time.Hour)
+		previousBackend := service.config.ImportBackend
+		t.Cleanup(func() {
+			service.config.Clock = previousNow
+			service.config.ImportBackend = previousBackend
+		})
+		observed := time.Now().UTC().Truncate(time.Microsecond).Add(-time.Millisecond)
 		service.config.Clock = func() time.Time { return observed }
 		for _, projectID := range []tracker.ProjectID{"historical_first", "historical_second"} {
-			scope := hubscope.NativeScope{Organization: "org", Project: projectID}
+			scope := hubscope.NativeScope{Organization: "org", Project: projectID, Credential: hubapi.APICredential{ID: "test_hub_admin", Hash: apikey.HashToken(testHubAdminToken), Scope: hubapi.APIScopeAdmin}}
 			var project projectstore.Record
 			if err := repository.WriteTenant(t.Context(), scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
 				var err error
@@ -246,6 +256,7 @@ func TestPostgresImportStarts(t *testing.T) {
 					return err
 				}
 				project.Settings.Repository = "example-org/" + string(projectID)
+				project.Settings.Intake = "manual"
 				project, err = w.UpdateProjectRecord(t.Context(), project)
 				return err
 			}); err != nil {
@@ -257,26 +268,39 @@ func TestPostgresImportStarts(t *testing.T) {
 			}
 			page.Issue.CreatedAt = observed.Add(-48 * time.Hour)
 			page.Issue.UpdatedAt = page.Issue.CreatedAt
-			job := GitHubImport{Stage: "issue", IssueNumber: 1}
+			service.config.ImportBackend = staticImportPageBackend{page: &page}
+			var job GitHubImport
 			var itemID tracker.NativeWorkItemID
 			for index := range 2 {
 				if index == 1 {
 					page.Issue.UpdatedAt = page.Issue.UpdatedAt.Add(24 * time.Hour)
 					page.Issue.Body = "Delayed historical edit"
 				}
-				plan, err := service.prepareHistoricalGitHubImport(t.Context(), scope, project, job, page)
+				raw, err := service.startGitHubImportRecord(t.Context(), scope, projectOperationID(scope, "POST", "/imports"), startGitHubImportRequest{Mutation: tracker.Mutation{IdempotencyKey: fmt.Sprintf("hist-start-%d", index)}, IssueNumber: 1, Restart: index == 1, ExpectedRevision: job.Revision})
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := repository.WriteTenant(t.Context(), scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
-					return applyHistoricalGitHubImport(t.Context(), w, project, plan)
-				}); err != nil {
+				if err := json.Unmarshal(raw, &job); err != nil {
 					t.Fatal(err)
 				}
-				itemID = plan.item.NativeID
-				job.WorkItemID = string(itemID)
-				if !plan.issue.UpdatedAt.Equal(page.Issue.UpdatedAt) || !plan.issue.LastActivityAt.Equal(page.Issue.UpdatedAt) || plan.issue.UpdatedAt.Equal(observed) {
-					t.Fatalf("source clock replaced by observation time: source=%v issue=%+v", page.Issue.UpdatedAt, plan.issue)
+				advanced, err := service.advanceGitHubImportCommand(t.Context(), scope, job.ID, job.Revision, fmt.Sprintf("hist-advance-%d", index))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := json.Unmarshal(advanced, &job); err != nil {
+					t.Fatal(err)
+				}
+				itemID = tracker.NativeWorkItemID(job.WorkItemID)
+				workItemRow, version, err := service.readWorkItemRecord(t.Context(), scope, string(itemID))
+				if err != nil {
+					t.Fatal(err)
+				}
+				hydrated, err := service.hydrateCanonicalWorkItemRecord(t.Context(), workItemRow, version)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !hydrated.UpdatedAt.Equal(page.Issue.UpdatedAt) || !hydrated.LastActivityAt.Equal(page.Issue.UpdatedAt) || hydrated.UpdatedAt.Equal(observed) {
+					t.Fatalf("source clock replaced by observation time: source=%v issue=%+v", page.Issue.UpdatedAt, hydrated)
 				}
 				if err := repository.ReadTenant(t.Context(), scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 					row, err := r.WorkItem(t.Context(), projectID, itemID)

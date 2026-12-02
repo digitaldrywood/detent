@@ -308,12 +308,12 @@ func (f *batchFixture) commentCount(t *testing.T, id tracker.NativeWorkItemID) i
 func (f *batchFixture) save(t *testing.T) {
 	t.Helper()
 	scope := f.scope(t)
-	current, err := f.service.loadGitHubBatchState(t.Context(), scope)
+	current, err := testLoadGitHubBatchState(t.Context(), f.service, scope)
 	if err != nil {
 		t.Fatal(err)
 	}
 	scope.GitHubIntakeRevision = &hubscope.GitHubIntakeRevision{Issuer: current.Issuer, FallbackRunner: current.FallbackRunnerID, RequireAdminKey: current.RequireAdminKey}
-	if err := f.service.saveGitHubBatchRecord(t.Context(), scope, f.batch); err != nil {
+	if err := testSaveGitHubBatchRecord(t.Context(), f.service, scope, f.batch); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -448,11 +448,11 @@ func TestGitHubBatchIntakeRetryAndNativeOwnership(t *testing.T) {
 					t.Fatal(err)
 				}
 				scope.SourceActor = f.batch.RequestedBy
-				state, err := f.service.loadGitHubBatchState(t.Context(), scope)
+				state, err := testLoadGitHubBatchState(t.Context(), f.service, scope)
 				if err != nil {
 					t.Fatal(err)
 				}
-				scope, err = f.service.bindGitHubBatchIssuer(t.Context(), scope, state)
+				scope, err = testBindGitHubBatchIssuer(t.Context(), f.service, scope, state)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -576,7 +576,7 @@ func exerciseBatchMCP(t *testing.T, f *batchFixture) {
 	if a.Status != chatpkg.ActionSucceeded || strings.Contains(a.Result, "credential-secret") || strings.Contains(a.Result, `"body"`) {
 		t.Fatalf("batch apply=%+v", a)
 	}
-	stored, err := f.service.loadGitHubBatchState(t.Context(), f.scope(t))
+	stored, err := testLoadGitHubBatchState(t.Context(), f.service, f.scope(t))
 	if err != nil || !stored.RequireAdminKey {
 		t.Fatalf("MCP intake lost existing admin-key authority: %+v error=%v", stored, err)
 	}
@@ -788,7 +788,7 @@ func TestGitHubBatchRunnerOperations(t *testing.T) {
 						t.Fatalf("valid requester did not deliver before fault: %+v", task)
 					}
 				}
-				state, err := first.service.loadGitHubBatchState(t.Context(), first.scope(t))
+				state, err := testLoadGitHubBatchState(t.Context(), first.service, first.scope(t))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -941,7 +941,7 @@ func TestGitHubBatchRunnerOperations(t *testing.T) {
 			}
 			f.workerPreview(t)
 			f.command(t, tracker.GitHubBatchCommand{Action: "apply", Numbers: []int{12}, Destination: "Backlog"}, http.StatusOK)
-			state, err := f.service.loadGitHubBatchState(t.Context(), f.scope(t))
+			state, err := testLoadGitHubBatchState(t.Context(), f.service, f.scope(t))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -961,11 +961,11 @@ func TestGitHubBatchRunnerOperations(t *testing.T) {
 		f.command(t, tracker.GitHubBatchCommand{Action: "apply", Numbers: []int{12}, Destination: "Backlog"}, http.StatusOK)
 		legacy := f.scope(t)
 		batch := *f.batch
-		if err := f.service.saveGitHubBatchRecord(t.Context(), legacy, &batch); err != nil {
+		if err := testSaveGitHubBatchRecord(t.Context(), f.service, legacy, &batch); err != nil {
 			t.Fatal(err)
 		}
 		f.refresh(t)
-		state, err := f.service.loadGitHubBatchState(t.Context(), f.scope(t))
+		state, err := testLoadGitHubBatchState(t.Context(), f.service, f.scope(t))
 		if err != nil || state.Issuer != nil {
 			t.Fatalf("legacy payload decode=%+v %v", state, err)
 		}
@@ -1685,7 +1685,7 @@ func TestGitHubBatchMaintenanceTraversal(t *testing.T) {
 				if !test.owned {
 					batch.RunnerID = f.runner.binding.RunnerID
 				}
-				row, err := f.service.prepareGitHubBatchRecord(t.Context(), issuerScope, batch)
+				row, err := testPrepareGitHubBatchRecord(t.Context(), f.service, issuerScope, batch)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1737,7 +1737,7 @@ func TestGitHubBatchMaintenanceTraversal(t *testing.T) {
 			}
 			issuerScope := testGitHubBatchIssuer(t, f.service, f.project.OrganizationID, projectID)
 			batch := &tracker.GitHubBatch{ID: "prefix_batch_0", Revision: 2, HubOwned: true, Status: "discovering", Limit: 1000, RequestedBy: new(issuerScope.Actor()), Discovery: tracker.GitHubDiscovery{Repository: "example-org/example-project"}}
-			row, err := f.service.prepareGitHubBatchRecord(t.Context(), issuerScope, batch)
+			row, err := testPrepareGitHubBatchRecord(t.Context(), f.service, issuerScope, batch)
 			if err != nil {
 				t.Fatal(err)
 			}

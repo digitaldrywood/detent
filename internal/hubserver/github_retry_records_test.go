@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
-	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -41,7 +40,7 @@ func TestGitHubDiscoveryFailureBackoff(t *testing.T) {
 			service.config.ImportBackend = backend
 			service.config.Deps().Jitter = func() float64 { return test.jitter }
 			for _, project := range []tracker.ProjectID{"first", "second"} {
-				row, err := service.prepareGitHubBatchRecord(t.Context(), testGitHubBatchIssuer(t, service, "org", project), &tracker.GitHubBatch{ID: "batch_" + string(project), Revision: 1, Status: "discovering", HubOwned: true, RequestedBy: new(testGitHubBatchIssuer(t, service, "org", project).Actor()), Automatic: true, Limit: 1000, Discovery: tracker.GitHubDiscovery{Repository: "example-org/example-project"}})
+				row, err := testPrepareGitHubBatchRecord(t.Context(), service, testGitHubBatchIssuer(t, service, "org", project), &tracker.GitHubBatch{ID: "batch_" + string(project), Revision: 1, Status: "discovering", HubOwned: true, RequestedBy: new(testGitHubBatchIssuer(t, service, "org", project).Actor()), Automatic: true, Limit: 1000, Discovery: tracker.GitHubDiscovery{Repository: "example-org/example-project"}})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -98,7 +97,7 @@ func TestGitHubBatchMissingTransportReturnsError(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		row, err := service.prepareGitHubBatchRecord(t.Context(), testGitHubBatchIssuer(t, service, "org", project), &tracker.GitHubBatch{ID: "batch_" + string(project), Revision: 1, HubOwned: true, Status: "discovering", RequestedBy: new(testGitHubBatchIssuer(t, service, "org", project).Actor()), Discovery: tracker.GitHubDiscovery{Repository: scope.IntegrationRepository}})
+		row, err := testPrepareGitHubBatchRecord(t.Context(), service, testGitHubBatchIssuer(t, service, "org", project), &tracker.GitHubBatch{ID: "batch_" + string(project), Revision: 1, HubOwned: true, Status: "discovering", RequestedBy: new(testGitHubBatchIssuer(t, service, "org", project).Actor()), Discovery: tracker.GitHubDiscovery{Repository: scope.IntegrationRepository}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -107,10 +106,8 @@ func TestGitHubBatchMissingTransportReturnsError(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		for _, call := range []func(context.Context, hubscope.NativeScope) error{service.completeRunnerGitHubBatch, service.advanceGitHubBatch} {
-			if err := call(t.Context(), scope); err == nil {
-				t.Fatal("discovery accepted an unavailable transport")
-			}
+		if err := service.advanceGitHubBatchRecord(t.Context(), scope); err == nil {
+			t.Fatal("discovery accepted an unavailable transport")
 		}
 	}
 }

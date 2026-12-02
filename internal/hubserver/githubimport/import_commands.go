@@ -1,4 +1,4 @@
-package hubserver
+package githubimport
 
 import (
 	"context"
@@ -13,34 +13,128 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/claimstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/githubcontract"
+	"github.com/digitaldrywood/detent/internal/hubserver/githubhosted"
+	"github.com/digitaldrywood/detent/internal/hubserver/githubwebhook"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/integrationpage"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
 	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-func (s *Service) advanceGitHubImportRecord(ctx context.Context, scope hubscope.NativeScope, id string, revision tracker.Revision, key string) (json.RawMessage, error) {
-	if err := s.recheckProjectRecordMutation(ctx, scope); err != nil {
+type StartImportRequest struct {
+	tracker.Mutation
+	IssueNumber      int              `json:"issue_number"`
+	Restart          bool             `json:"restart"`
+	ExpectedRevision tracker.Revision `json:"expected_revision,string"`
+}
+
+func (s *Service) StartImportRecord(ctx context.Context, scope hubscope.NativeScope, operation string, request StartImportRequest) (json.RawMessage, error) {
+	if strings.TrimSpace(request.IdempotencyKey) == "" || len(request.IdempotencyKey) > 128 {
+		return nil, hubapi.NativePublicInvalid("An idempotency key of at most 128 bytes is required")
+	}
+	if err := s.deps.RecheckMutation(ctx, scope); err != nil {
+		return nil, err
+	}
+	hash, err := hubapi.CommandHash(request)
+	if err != nil {
+		return nil, err
+	}
+	if raw, found, err := s.deps.ReadReceipt(ctx, scope, operation, request.IdempotencyKey, hash); found || err != nil {
+		return raw, err
+	}
+	project, err := s.deps.ReadProjectMetadata(ctx, scope)
+	if err != nil {
+		return nil, err
+	}
+	if project.Settings.Intake != "manual" || project.Settings.Repository == "" || request.IssueNumber <= 0 {
+		return nil, hubapi.NativePublicInvalid("Enable manual intake on a repository-backed project and provide a positive issue number")
+	}
+	var current projectstore.GitHubImport
+	err = s.deps.Repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+		owner, ok := r.(projectstore.GitHubImportReader)
+		if !ok {
+			return errors.New("GitHub import owner unavailable")
+		}
+		var err error
+		current, err = owner.GitHubImportForIssue(ctx, scope.Project, int64(request.IssueNumber))
+		return err
+	})
+	created := errors.Is(err, corestore.ErrNotFound)
+	if err != nil && !created {
+		return nil, hubapi.ProjectRecordError(err)
+	}
+	next := current
+	if created {
+		identity, err := hubapi.CommandHash([]string{string(scope.Organization), string(scope.Project), scope.Credential.ID, request.IdempotencyKey})
+		if err != nil {
+			return nil, err
+		}
+		next = projectstore.GitHubImport{OrganizationID: scope.Organization, ProjectID: scope.Project, ID: "imp_" + identity[:32], IssueNumber: int64(request.IssueNumber), Stage: "issue", Status: "pending", Revision: 1, Gaps: []string{}, ObservedAt: s.deps.Now()}
+	} else if request.Restart {
+		if current.Revision != int64(request.ExpectedRevision) {
+			return nil, hubapi.NativeConflict(tracker.Revision(current.Revision))
+		}
+		next.Stage, next.Cursor, next.Status, next.LastError = "issue", "", "pending", ""
+		next.EditSequence, next.RetryAfter, next.Gaps = 0, nil, []string{}
+		next.Revision++
+	}
+	return s.deps.Mutate(ctx, scope, operation, request.Mutation, request, githubhosted.ImportResponse(next), func(w tenantstore.Writer) error {
+		if err := s.deps.RequireFeature(ctx, w, "github_integration", s.deps.Now()); err != nil {
+			return err
+		}
+		version, err := w.ProjectVersion(ctx, scope.Project)
+		if err != nil {
+			return err
+		}
+		if version.SettingsRevision != project.Settings.Revision {
+			return hubapi.NativeConflict(tracker.Revision(version.SettingsRevision))
+		}
+		owner, ok := w.(projectstore.GitHubImportWriter)
+		if !ok {
+			return errors.New("GitHub import owner unavailable")
+		}
+		if created {
+			_, err = owner.CreateGitHubImport(ctx, next)
+		} else if request.Restart {
+			next.Revision = current.Revision
+			_, err = owner.UpdateGitHubImport(ctx, next)
+		} else {
+			actual, readErr := owner.GitHubImport(ctx, scope.Project, current.ID)
+			if readErr != nil {
+				return readErr
+			}
+			if actual.Revision != current.Revision {
+				return hubapi.NativeConflict(tracker.Revision(actual.Revision))
+			}
+		}
+		return err
+	})
+}
+
+func (s *Service) AdvanceImportRecord(ctx context.Context, scope hubscope.NativeScope, id string, revision tracker.Revision, key string) (json.RawMessage, error) {
+	if err := s.deps.RecheckMutation(ctx, scope); err != nil {
 		return nil, err
 	}
 	input := struct {
 		ExpectedRevision tracker.Revision `json:"expected_revision,string"`
 	}{revision}
-	operation := projectOperationID(scope, "POST", "/imports/"+id+"/advance")
+	operation := s.deps.ProjectOperationID(scope, "POST", "/imports/"+id+"/advance")
 	hash, err := hubapi.CommandHash(input)
 	if err != nil {
 		return nil, err
 	}
-	if raw, found, err := s.authorizedChangeRecordReceipt(ctx, scope, operation, key, hash); found || err != nil {
+	if raw, found, err := s.deps.ReadReceipt(ctx, scope, operation, key, hash); found || err != nil {
 		return raw, err
 	}
-	if s.config.ImportBackend == nil {
+	if s.deps.ImportBackend == nil {
 		return nil, hubapi.NativePublicInvalid("GitHub import transport is not configured")
 	}
-	current, err := s.readGitHubImportRecord(ctx, scope, id)
+	current, err := s.ReadImportRecord(ctx, scope, id)
 	if err != nil {
 		return nil, err
 	}
@@ -50,30 +144,30 @@ func (s *Service) advanceGitHubImportRecord(ctx context.Context, scope hubscope.
 	if current.Stage == "finished" {
 		return json.Marshal(current)
 	}
-	if current.RetryAfter != nil && s.config.Clock().Before(*current.RetryAfter) {
+	if current.RetryAfter != nil && s.deps.Now().Before(*current.RetryAfter) {
 		return nil, &hubapi.NativeError{Code: "invalid_request", Message: "Import retry is not ready", Status: http.StatusTooManyRequests, PublicMessage: true}
 	}
-	project, err := s.readProjectRecord(ctx, scope)
+	project, err := s.deps.ReadProjectRecord(ctx, scope)
 	if err != nil {
 		return nil, err
 	}
-	integration := projectIntegrationRecord(project)
+	integration := integrationpage.Record(project)
 	if !integration.ManualImportEnabled || integration.Repository == "" {
 		return nil, hubapi.NativePublicInvalid("Manual intake is disabled")
 	}
-	if err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		return hubapi.FromFeatureError(s.database.plansService().RequireFeatureRecord(ctx, r, "github_integration", s.config.Clock()))
+	if err := s.deps.Repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+		return s.deps.RequireFeature(ctx, r, "github_integration", s.deps.Now())
 	}); err != nil {
 		return nil, err
 	}
-	page, fetchErr := s.fetchGitHubImportRecordPage(ctx, scope, integration, current)
+	page, fetchErr := s.fetchImportRecordPage(ctx, scope, integration, current)
 	next := current
 	next.Revision++
-	next.ObservedAt = hubapi.FormatHubTime(s.config.Clock())
+	next.ObservedAt = hubapi.FormatHubTime(s.deps.Now())
 	var records []projectstore.GitHubImportRecord
-	var historical *historicalGitHubImportPlan
+	var historical *historicalImportPlan
 	if fetchErr != nil {
-		retry := s.config.Clock().Add(time.Minute)
+		retry := s.deps.Now().Add(time.Minute)
 		if page.RetryAt.After(retry) {
 			retry = page.RetryAt
 		}
@@ -85,10 +179,10 @@ func (s *Service) advanceGitHubImportRecord(ctx context.Context, scope hubscope.
 		intakeScope := scope
 		intakeScope.IntegrationRepository = integration.Repository
 		intakeScope.GitHubIntakeRevision = &hubscope.GitHubIntakeRevision{ImportID: current.ID, Revision: int64(current.Revision)}
-		intakeScope.SourceActor = nativeIntegrationActor("github")
+		intakeScope.SourceActor = s.deps.NativeIntegrationActor("github")
 		historicalSource := project.Core.Profile == "github_compatible"
 		if !historicalSource && current.WorkItemID != "" {
-			err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+			err := s.deps.Repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 				_, err := r.LinkedSource(ctx, scope.Project, tracker.NativeWorkItemID(current.WorkItemID))
 				return err
 			})
@@ -99,7 +193,7 @@ func (s *Service) advanceGitHubImportRecord(ctx context.Context, scope hubscope.
 			}
 		}
 		if historicalSource {
-			plan, err := s.prepareHistoricalGitHubImport(ctx, intakeScope, project, current, page)
+			plan, err := s.prepareHistoricalImport(ctx, intakeScope, project, current, page)
 			if err != nil {
 				return nil, err
 			}
@@ -116,8 +210,8 @@ func (s *Service) advanceGitHubImportRecord(ctx context.Context, scope hubscope.
 				return nil, hubapi.NativePublicInvalid("GitHub import returned the wrong issue")
 			}
 			source := *page.Issue
-			snapshot := linkedSnapshotFromSource(source, s.config.Clock())
-			issue, err := s.importGitHubSnapshotRecord(ctx, intakeScope, fmt.Sprintf("import:%s:%d", id, revision), tracker.GitHubIssuePreview{Number: source.Number, URL: source.URL, ID: source.NodeID}, snapshot, "Triage", nil)
+			snapshot := githubwebhook.SnapshotFromSource(source, s.deps.Now())
+			issue, err := s.ImportSnapshotRecord(ctx, intakeScope, fmt.Sprintf("import:%s:%d", id, revision), tracker.GitHubIssuePreview{Number: source.Number, URL: source.URL, ID: source.NodeID}, snapshot, "Triage", nil)
 			if err != nil {
 				return nil, err
 			}
@@ -125,7 +219,7 @@ func (s *Service) advanceGitHubImportRecord(ctx context.Context, scope hubscope.
 			next.SourceUpdatedAt = hubapi.FormatHubTime(source.UpdatedAt)
 		} else if current.Stage == "comments" && len(page.Records) > 0 {
 			var linked eventstore.LinkedSource
-			err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+			err := s.deps.Repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 				var err error
 				linked, err = r.LinkedSource(ctx, scope.Project, tracker.NativeWorkItemID(current.WorkItemID))
 				return err
@@ -133,7 +227,7 @@ func (s *Service) advanceGitHubImportRecord(ctx context.Context, scope hubscope.
 			if err != nil {
 				return nil, err
 			}
-			snapshot, err := eventstore.NewContent(s.runDetailStore()).LinkedIssueSnapshot(ctx, scope.Organization, eventstore.Reference(linked.SnapshotObjectKey, linked.SnapshotSHA256, linked.SnapshotBytes, linked.SnapshotContentBytes))
+			snapshot, err := eventstore.NewContent(s.deps.Details()).LinkedIssueSnapshot(ctx, scope.Organization, eventstore.Reference(linked.SnapshotObjectKey, linked.SnapshotSHA256, linked.SnapshotBytes, linked.SnapshotContentBytes))
 			if err != nil {
 				return nil, err
 			}
@@ -142,7 +236,7 @@ func (s *Service) advanceGitHubImportRecord(ctx context.Context, scope hubscope.
 					snapshot.Comments = append(snapshot.Comments, tracker.GitHubIssueComment{Body: record.Body, Provenance: record.Provenance})
 				}
 			}
-			if _, err = s.applyLinkedIssueRecord(ctx, intakeScope, tracker.NativeWorkItemID(current.WorkItemID), "github.import.comments", tracker.GitHubIntake{Mutation: tracker.Mutation{IdempotencyKey: fmt.Sprintf("import:%s:%d", id, revision)}, Snapshot: snapshot}); err != nil {
+			if _, err = s.deps.ApplyLinkedIssue(ctx, intakeScope, tracker.NativeWorkItemID(current.WorkItemID), "github.import.comments", tracker.GitHubIntake{Mutation: tracker.Mutation{IdempotencyKey: fmt.Sprintf("import:%s:%d", id, revision)}, Snapshot: snapshot}); err != nil {
 				return nil, err
 			}
 		}
@@ -154,7 +248,7 @@ func (s *Service) advanceGitHubImportRecord(ctx context.Context, scope hubscope.
 			if err != nil {
 				return nil, err
 			}
-			ref, err := eventstore.NewContent(s.runDetailStore()).PrepareReceipt(ctx, eventstore.Receipt{OrganizationID: scope.Organization}, raw)
+			ref, err := eventstore.NewContent(s.deps.Details()).PrepareReceipt(ctx, eventstore.Receipt{OrganizationID: scope.Organization}, raw)
 			if err != nil {
 				return nil, err
 			}
@@ -191,8 +285,8 @@ func (s *Service) advanceGitHubImportRecord(ctx context.Context, scope hubscope.
 			next.Status = "retrieved"
 		}
 	}
-	return s.tenantReceiptMutation(ctx, scope, operation, tracker.Mutation{IdempotencyKey: key}, input, next, func(w tenantstore.Writer) error {
-		if err := hubapi.FromFeatureError(s.database.plansService().RequireFeatureRecord(ctx, w, "github_integration", s.config.Clock())); err != nil {
+	return s.deps.Mutate(ctx, scope, operation, tracker.Mutation{IdempotencyKey: key}, input, next, func(w tenantstore.Writer) error {
+		if err := s.deps.RequireFeature(ctx, w, "github_integration", s.deps.Now()); err != nil {
 			return err
 		}
 		version, err := w.ProjectVersion(ctx, scope.Project)
@@ -214,11 +308,11 @@ func (s *Service) advanceGitHubImportRecord(ctx context.Context, scope hubscope.
 			return hubapi.NativeConflict(tracker.Revision(latest.Revision))
 		}
 		if historical != nil {
-			if err := applyHistoricalGitHubImport(ctx, w, project, *historical); err != nil {
+			if err := applyHistoricalImport(ctx, w, project, *historical); err != nil {
 				return err
 			}
 		}
-		latest.WorkItemID, latest.Stage, latest.Cursor, latest.Pages, latest.Status, latest.Gaps, latest.LastError, latest.RetryAfter, latest.ObservedAt, latest.EditSequence = next.WorkItemID, next.Stage, next.Cursor, int64(next.Pages), next.Status, next.Gaps, next.LastError, next.RetryAfter, s.config.Clock(), next.EditSequence
+		latest.WorkItemID, latest.Stage, latest.Cursor, latest.Pages, latest.Status, latest.Gaps, latest.LastError, latest.RetryAfter, latest.ObservedAt, latest.EditSequence = next.WorkItemID, next.Stage, next.Cursor, int64(next.Pages), next.Status, next.Gaps, next.LastError, next.RetryAfter, s.deps.Now(), next.EditSequence
 		if next.SourceUpdatedAt != "" {
 			value, err := hubapi.ParseTimeValue(next.SourceUpdatedAt)
 			if err != nil {
@@ -249,12 +343,12 @@ func (s *Service) advanceGitHubImportRecord(ctx context.Context, scope hubscope.
 	})
 }
 
-func (s *Service) fetchGitHubImportRecordPage(ctx context.Context, scope hubscope.NativeScope, integration ProjectIntegration, job GitHubImport) (GitHubImportPage, error) {
-	request := GitHubImportRequest{Repository: integration.Repository, Profile: integration.Profile, IssueNumber: job.IssueNumber, Stage: job.Stage, Cursor: job.Cursor}
+func (s *Service) fetchImportRecordPage(ctx context.Context, scope hubscope.NativeScope, integration projectstore.Integration, job githubhosted.Import) (githubcontract.GitHubImportPage, error) {
+	request := githubcontract.GitHubImportRequest{Repository: integration.Repository, Profile: integration.Profile, IssueNumber: job.IssueNumber, Stage: job.Stage, Cursor: job.Cursor}
 	var sequence int64
 	if job.Stage == "edits" {
 		var source projectstore.GitHubImportRecord
-		err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+		err := s.deps.Repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 			var err error
 			gitHubImportRecordReader, ok := r.(projectstore.GitHubImportRecordReader)
 			if !ok {
@@ -264,22 +358,22 @@ func (s *Service) fetchGitHubImportRecordPage(ctx context.Context, scope hubscop
 			return err
 		})
 		if errors.Is(err, corestore.ErrNotFound) {
-			return GitHubImportPage{EditsFinished: true}, nil
+			return githubcontract.GitHubImportPage{EditsFinished: true}, nil
 		}
 		if err != nil {
-			return GitHubImportPage{}, err
+			return githubcontract.GitHubImportPage{}, err
 		}
 		request.SourceID, sequence = source.ProvenanceExternalID, source.Sequence
 		if strings.TrimSpace(request.SourceID) == "" {
-			return GitHubImportPage{EditSequence: sequence, Gaps: []string{"Source node ID was unavailable for an edit-history lookup"}}, nil
+			return githubcontract.GitHubImportPage{EditSequence: sequence, Gaps: []string{"Source node ID was unavailable for an edit-history lookup"}}, nil
 		}
 	}
-	page, err := s.config.ImportBackend.FetchImportPage(ctx, request)
+	page, err := s.deps.ImportBackend.FetchImportPage(ctx, request)
 	page.EditSequence = sequence
 	return page, err
 }
 
-type historicalGitHubImportPlan struct {
+type historicalImportPlan struct {
 	item       corestore.WorkItem
 	issue      tracker.NativeIssue
 	writeIssue bool
@@ -290,9 +384,9 @@ type historicalGitHubImportPlan struct {
 	comments   []hubrecords.LinkedIssueCommentPlan
 }
 
-func (s *Service) prepareHistoricalGitHubImport(ctx context.Context, scope hubscope.NativeScope, project projectstore.Record, job GitHubImport, page GitHubImportPage) (historicalGitHubImportPlan, error) {
-	var plan historicalGitHubImportPlan
-	err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+func (s *Service) prepareHistoricalImport(ctx context.Context, scope hubscope.NativeScope, project projectstore.Record, job githubhosted.Import, page githubcontract.GitHubImportPage) (historicalImportPlan, error) {
+	var plan historicalImportPlan
+	err := s.deps.Repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 		var err error
 		if job.WorkItemID != "" {
 			plan.item, err = r.WorkItem(ctx, scope.Project, tracker.NativeWorkItemID(job.WorkItemID))
@@ -316,17 +410,17 @@ func (s *Service) prepareHistoricalGitHubImport(ctx context.Context, scope hubsc
 		return plan, err
 	}
 	if !plan.create {
-		_, version, err := s.readWorkItemRecord(ctx, scope, string(plan.item.NativeID))
+		_, version, err := s.deps.ReadWorkItem(ctx, scope, string(plan.item.NativeID))
 		if err != nil {
 			return plan, err
 		}
-		plan.issue, err = s.hydrateCanonicalWorkItemRecord(ctx, plan.item, version)
+		plan.issue, err = s.deps.HydrateCanonical(ctx, plan.item, version)
 		if err != nil {
 			return plan, err
 		}
 	}
-	now := s.config.Clock()
-	content := eventstore.NewContent(s.runDetailStore())
+	now := s.deps.Now()
+	content := eventstore.NewContent(s.deps.Details())
 	if job.Stage == "issue" && !plan.create && (page.Issue == nil || plan.issue.Provenance == nil || plan.issue.Provenance.Provider != "github" || plan.issue.Provenance.ExternalID != page.Issue.NodeID) {
 		return plan, eventstore.ErrInvalidRecord
 	}
@@ -339,12 +433,12 @@ func (s *Service) prepareHistoricalGitHubImport(ctx context.Context, scope hubsc
 		if err != nil || !strings.EqualFold(repository, project.Settings.Repository) || number != source.Number || source.NodeID == "" {
 			return plan, hubapi.NativePublicInvalid("GitHub source does not match its repository")
 		}
-		snapshot := linkedSnapshotFromSource(source, now)
-		if err := validateLinkedIssueSnapshot(snapshot); err != nil {
+		snapshot := githubwebhook.SnapshotFromSource(source, now)
+		if err := s.deps.ValidateLinkedSnapshot(snapshot); err != nil {
 			return plan, err
 		}
 		if plan.create {
-			plan.issue = tracker.NativeIssue{NativeReference: tracker.NativeReference{OrganizationID: scope.Organization, ProjectID: scope.Project, WorkItemID: plan.item.NativeID, Number: int(plan.item.Number), Profile: "github_compatible"}, CreatedAt: source.CreatedAt, Actor: *nativeIntegrationActor("github"), Dependencies: []tracker.NativeWorkItemID{}, Blockers: []tracker.NativeDependency{}, Dependents: []tracker.NativeDependency{}, DependencyReady: true}
+			plan.issue = tracker.NativeIssue{NativeReference: tracker.NativeReference{OrganizationID: scope.Organization, ProjectID: scope.Project, WorkItemID: plan.item.NativeID, Number: int(plan.item.Number), Profile: "github_compatible"}, CreatedAt: source.CreatedAt, Actor: *s.deps.NativeIntegrationActor("github"), Dependencies: []tracker.NativeWorkItemID{}, Blockers: []tracker.NativeDependency{}, Dependents: []tracker.NativeDependency{}, DependencyReady: true}
 			if plan.issue.CreatedAt.IsZero() {
 				plan.issue.CreatedAt = now
 			}
@@ -368,7 +462,7 @@ func (s *Service) prepareHistoricalGitHubImport(ctx context.Context, scope hubsc
 			plan.issue.ClosedAt = &closed
 		}
 		plan.writeIssue = true
-		plan.fields, err = s.prepareWorkItemFields(ctx, scope.Organization, hubrecords.WorkItemRecordPlan{Issue: plan.issue})
+		plan.fields, err = s.deps.PrepareWorkItemFields(ctx, scope.Organization, hubrecords.WorkItemRecordPlan{Issue: plan.issue})
 		if err != nil {
 			return plan, err
 		}
@@ -380,7 +474,7 @@ func (s *Service) prepareHistoricalGitHubImport(ctx context.Context, scope hubsc
 		if err != nil {
 			return plan, err
 		}
-		raw, err = json.Marshal(tracker.CollaborationEvent{OrganizationID: scope.Organization, ProjectID: scope.Project, AggregateType: "issue", AggregateID: plan.item.NativeID, ID: hubapi.NewID("evt"), Type: "github.imported", SchemaVersion: 1, Actor: *nativeIntegrationActor("github"), RecordedAt: source.UpdatedAt, Data: tracker.CollaborationData{Revision: plan.issue.Revision}})
+		raw, err = json.Marshal(tracker.CollaborationEvent{OrganizationID: scope.Organization, ProjectID: scope.Project, AggregateType: "issue", AggregateID: plan.item.NativeID, ID: hubapi.NewID("evt"), Type: "github.imported", SchemaVersion: 1, Actor: *s.deps.NativeIntegrationActor("github"), RecordedAt: source.UpdatedAt, Data: tracker.CollaborationData{Revision: plan.issue.Revision}})
 		if err != nil {
 			return plan, err
 		}
@@ -388,7 +482,6 @@ func (s *Service) prepareHistoricalGitHubImport(ctx context.Context, scope hubsc
 		if err != nil {
 			return plan, err
 		}
-
 	}
 	seen := map[string]bool{}
 	for _, record := range page.Records {
@@ -398,7 +491,7 @@ func (s *Service) prepareHistoricalGitHubImport(ctx context.Context, scope hubsc
 		if len(record.Body) > 64<<10 {
 			return plan, hubapi.NativePublicInvalid("Intake discussion contains an oversized comment")
 		}
-		if err := validateImportProvenance(&record.Provenance); err != nil {
+		if err := s.deps.ValidateImportProvenance(&record.Provenance); err != nil {
 			return plan, err
 		}
 		key := record.Provenance.Provider + ":" + record.Provenance.ExternalID
@@ -406,7 +499,7 @@ func (s *Service) prepareHistoricalGitHubImport(ctx context.Context, scope hubsc
 			continue
 		}
 		seen[key] = true
-		err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+		err := s.deps.Repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 			_, err := r.CommentBySource(ctx, scope.Project, plan.item.NativeID, key)
 			return err
 		})
@@ -420,7 +513,7 @@ func (s *Service) prepareHistoricalGitHubImport(ctx context.Context, scope hubsc
 		if plan.writeIssue {
 			sequence++
 		}
-		comment, err := s.prepareLinkedIssueComment(ctx, scope, plan.item.NativeID, tracker.GitHubIssueComment{Body: record.Body, Provenance: record.Provenance}, sequence, now)
+		comment, err := s.deps.PrepareLinkedComment(ctx, scope, plan.item.NativeID, tracker.GitHubIssueComment{Body: record.Body, Provenance: record.Provenance}, sequence, now)
 		if err != nil {
 			return plan, err
 		}
@@ -429,7 +522,7 @@ func (s *Service) prepareHistoricalGitHubImport(ctx context.Context, scope hubsc
 	return plan, nil
 }
 
-func applyHistoricalGitHubImport(ctx context.Context, w tenantstore.Writer, project projectstore.Record, plan historicalGitHubImportPlan) error {
+func applyHistoricalImport(ctx context.Context, w tenantstore.Writer, project projectstore.Record, plan historicalImportPlan) error {
 	if err := w.LockWorkItemProject(ctx, project.Core.ID); err != nil {
 		return err
 	}
