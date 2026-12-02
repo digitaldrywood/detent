@@ -693,11 +693,10 @@ describe("the wizard stepper", () => {
       "Runner",
       "Repository",
       "Checkout",
-      "Run files",
     ]);
     expect(ordered[0]?.state).toBe("ready");
     expect(ordered[1]?.state).toBe("action_required");
-    expect(ordered[3]?.state).toBe("action_required");
+    expect(ordered[2]?.state).toBe("action_required");
   });
 
   it("says ready or action required in words, not only in colour", () => {

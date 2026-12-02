@@ -1016,3 +1016,136 @@ func TestOAuthCurrentAuthority(t *testing.T) {
 		})
 	}
 }
+
+func TestOAuthCLISecurityBoundary(t *testing.T) {
+	t.Parallel()
+	f := entryfixture.New(t, entryfixture.PostgresConfig(t, harness.PostgresDatabase(t)))
+	<-f.Service.OAuthBackfillDone()
+	b := harness.NewBrowser(t, f.Service.Handler())
+	b.Login("/organizations", "user_alice:")
+
+	registerClient := func(name, redirect, authMethod string) oauth.Client {
+		t.Helper()
+		raw, err := json.Marshal(oauth.Client{Name: name, RedirectURIs: []string{redirect}, AuthMethod: authMethod})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/oauth/register", bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		f.Service.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("register status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var out oauth.Client
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	remoteClient := registerClient("Remote phishing client", "https://evil.example.test/callback", "none")
+	remoteAuth := url.Values{
+		"client_id":             {remoteClient.ID},
+		"redirect_uri":          {remoteClient.RedirectURIs[0]},
+		"response_type":         {"code"},
+		"state":                 {"state-remote"},
+		"code_challenge":        {harness.OAuthChallenge},
+		"code_challenge_method": {"S256"},
+		"resource":              {harness.PublicURL + "/cli"},
+		"scope":                 {oauth.ScopeCLI},
+	}
+	if resp := b.Do(http.MethodGet, "/oauth/authorize?"+remoteAuth.Encode(), nil, nil); resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("non-loopback /cli authorize status=%d body=%s, want 400", resp.StatusCode, resp.Body)
+	}
+
+	confidentialClient := registerClient("Confidential local client", "http://127.0.0.1:41234/callback", "client_secret_post")
+	confAuth := url.Values{
+		"client_id":             {confidentialClient.ID},
+		"redirect_uri":          {confidentialClient.RedirectURIs[0]},
+		"response_type":         {"code"},
+		"state":                 {"state-conf"},
+		"code_challenge":        {harness.OAuthChallenge},
+		"code_challenge_method": {"S256"},
+		"resource":              {harness.PublicURL + "/cli"},
+		"scope":                 {oauth.ScopeCLI},
+	}
+	if resp := b.Do(http.MethodGet, "/oauth/authorize?"+confAuth.Encode(), nil, nil); resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("confidential /cli authorize status=%d body=%s, want 400", resp.StatusCode, resp.Body)
+	}
+
+	cliClient := registerClient("Detent CLI (build-box)", "http://127.0.0.1:41235/callback", "none")
+	cliAuth := url.Values{
+		"client_id":             {cliClient.ID},
+		"redirect_uri":          {cliClient.RedirectURIs[0]},
+		"response_type":         {"code"},
+		"state":                 {"state-cli"},
+		"code_challenge":        {harness.OAuthChallenge},
+		"code_challenge_method": {"S256"},
+		"resource":              {harness.PublicURL + "/cli"},
+		"scope":                 {oauth.ScopeCLI},
+	}
+	authResp := b.Do(http.MethodGet, "/oauth/authorize?"+cliAuth.Encode(), nil, nil)
+	if authResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("cli authorize status=%d body=%s", authResp.StatusCode, authResp.Body)
+	}
+	consentPath := authResp.Header.Get("Location")
+	consent := b.Do(http.MethodGet, consentPath, nil, nil)
+	if consent.StatusCode != http.StatusOK || !strings.Contains(consent.Body, "Connect local CLI") {
+		t.Fatalf("cli consent status=%d body=%s", consent.StatusCode, consent.Body)
+	}
+	approval := b.Do(http.MethodPost, consentPath, url.Values{
+		"csrf":         {harness.CSRF(t, consent.Body)},
+		"organization": {"org_alpha"},
+		"decision":     {"allow"},
+	}, nil)
+	if approval.StatusCode != http.StatusSeeOther {
+		t.Fatalf("cli approval status=%d body=%s", approval.StatusCode, approval.Body)
+	}
+	callback, err := url.Parse(approval.Header.Get("Location"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokenResp := b.Do(http.MethodPost, "/oauth/token", url.Values{
+		"client_id":     {cliClient.ID},
+		"grant_type":    {"authorization_code"},
+		"code":          {callback.Query().Get("code")},
+		"redirect_uri":  {cliClient.RedirectURIs[0]},
+		"code_verifier": {harness.OAuthVerifier},
+		"resource":      {harness.PublicURL + "/cli"},
+		"scope":         {oauth.ScopeCLI},
+	}, nil)
+	if tokenResp.StatusCode != http.StatusOK {
+		t.Fatalf("cli token status=%d body=%s", tokenResp.StatusCode, tokenResp.Body)
+	}
+	var cliToken oauth.TokenResponse
+	if err := json.Unmarshal([]byte(tokenResp.Body), &cliToken); err != nil {
+		t.Fatal(err)
+	}
+	if cliToken.OrganizationID != "org_alpha" || cliToken.OrganizationURL != harness.PublicURL+"/organizations/org_alpha" || cliToken.Scope != oauth.ScopeCLI {
+		t.Fatalf("unexpected cli token metadata: %+v", cliToken)
+	}
+
+	anonymous := harness.NewBrowser(t, f.Service.Handler())
+	if resp := anonymous.Do(http.MethodPost, "/mcp", nil, map[string]string{"Authorization": "Bearer " + cliToken.AccessToken}); resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("/cli token accepted on /mcp: status=%d", resp.StatusCode)
+	}
+	if resp := anonymous.Do(http.MethodGet, "/organizations/org_alpha/api/v2/organizations/org_alpha/projects", nil, map[string]string{"Authorization": "Bearer " + cliToken.AccessToken}); resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		t.Fatalf("/cli token refused on organization API: status=%d body=%s", resp.StatusCode, resp.Body)
+	}
+
+	_, mcpToken := connectTestOAuth(t, b, harness.PublicURL+"/mcp", "MCP client", "http://127.0.0.1:41236/callback")
+	if resp := anonymous.Do(http.MethodGet, "/organizations/org_alpha/api/v2/organizations/org_alpha/projects", nil, map[string]string{"Authorization": "Bearer " + mcpToken.AccessToken}); resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("/mcp token accepted on organization API: status=%d body=%s", resp.StatusCode, resp.Body)
+	}
+
+	crossRefresh := url.Values{
+		"client_id":     {cliClient.ID},
+		"grant_type":    {"refresh_token"},
+		"refresh_token": {cliToken.RefreshToken},
+		"resource":      {harness.PublicURL + "/mcp"},
+	}
+	if resp := b.Do(http.MethodPost, "/oauth/token", crossRefresh, nil); resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("refresh switched /cli to /mcp: status=%d body=%s", resp.StatusCode, resp.Body)
+	}
+}

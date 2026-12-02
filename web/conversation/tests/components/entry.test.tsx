@@ -128,13 +128,10 @@ describe("organization chooser", () => {
   it.each([false, true, undefined])("renders the empty state with creation permission: %s", async (can_create) => {
     const navigate = vi.fn();
     renderWith(fakeApi({ organizations: vi.fn(async () => ({ ...listing, organizations: [], pending: [], can_create })) }), <OrganizationChooser onNavigate={navigate} />);
-    await screen.findByRole("heading", { name: "No organizations yet" });
     if (can_create) {
-      expect(screen.getByText("Create one to get started, or ask an owner to invite you to theirs.")).toBeTruthy();
-      expect(screen.getByText("An organization holds your projects, runners and billing. You become its owner.")).toBeTruthy();
-      fireEvent.click(screen.getByRole("button", { name: "Create organization" }));
-      expect(navigate).toHaveBeenCalledWith("/organizations/new");
+      await waitFor(() => expect(navigate).toHaveBeenCalledWith("/organizations/new"));
     } else {
+      await screen.findByRole("heading", { name: "No organizations yet" });
       expect(screen.getByText("Ask an owner to invite you to their organization.")).toBeTruthy();
       expect(screen.queryByText("Create one to get started, or ask an owner to invite you to theirs.")).toBeNull();
       expect(screen.getByText("Ask an owner to send you an invitation.")).toBeTruthy();

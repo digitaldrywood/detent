@@ -82,21 +82,21 @@ templ hostedEntryPage(data HostedPageData) {
 
 templ hostedOAuthConsent(data HostedPageData) {
 	<p><strong>{ data.OAuthClient }</strong> wants to connect to your Detent account.</p>
-	<p>Choose the workspace this assistant can access. It can read and act with your current role and project permissions, including filing issues as you. You can revoke access at any time.</p>
-	<p class="entry-message">Client names are supplied by the assistant. Continue only if you started this connection. Return address: { data.OAuthRedirect }</p>
+	<p>Choose the workspace this client can access. It can read and act with your current role and project permissions. You can revoke access at any time.</p>
+	<p class="entry-message">Client names are supplied by the client. Continue only if you started this connection. Return address: { data.OAuthRedirect }</p>
 	<form method="post" action={ templ.URL("/oauth/consent/" + data.OAuthRequest) }>
 		@hostedCSRF(data.CSRF)
 		<fieldset class="entry-workspaces">
 			<legend>Workspace</legend>
 			for _, organization := range data.Organizations {
-				<label><input type="radio" name="organization" value={ organization.ID } required/> { organization.Name }</label>
+				<label><input type="radio" name="organization" value={ organization.ID } checked?={ len(data.Organizations) == 1 } required/> { organization.Name }</label>
 			}
 		</fieldset>
 		if len(data.Organizations) == 0 {
-			<p role="status">You have no available workspaces. Join a workspace before connecting an assistant.</p>
+			<p role="status">You have no available workspaces yet. <a href="/organizations/new">Create a workspace</a> first, then retry connecting.</p>
 		}
 		<div class="entry-actions">
-			<button type="submit" name="decision" value="allow" class="entry-button entry-primary" disabled?={ len(data.Organizations) == 0 }>Connect assistant</button>
+			<button type="submit" name="decision" value="allow" class="entry-button entry-primary" disabled?={ len(data.Organizations) == 0 }>{ data.Title }</button>
 			<button type="submit" name="decision" value="deny" class="entry-button" formnovalidate>Cancel</button>
 		</div>
 	</form>

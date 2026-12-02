@@ -324,7 +324,7 @@ func (s *Service) proxy(c echo.Context) error {
 				return s.oauthChallenge(c)
 			}
 		} else {
-			key, err = s.activeAccessKey(ctx, hash)
+			key, err = s.ActiveCLIKey(ctx, hash)
 		}
 		if err != nil && (entryAuthStatus(err, http.StatusUnauthorized) == http.StatusServiceUnavailable || !errors.Is(err, sql.ErrNoRows)) {
 			return keyError(c, err)

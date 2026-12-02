@@ -57,10 +57,34 @@ func (s *Service) oauthResourceMetadata(c echo.Context) error {
 	return c.JSON(http.StatusOK, map[string]any{"resource": s.config.PublicURL + "/mcp", "authorization_servers": []string{s.config.PublicURL}, "scopes_supported": []string{oauth.Scope}, "bearer_methods_supported": []string{"header"}})
 }
 
+func isLoopbackOAuthRedirect(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "http" || u.User != nil || u.Fragment != "" || u.Opaque != "" {
+		return false
+	}
+	host := u.Hostname()
+	return host == "localhost" || host == "127.0.0.1" || host == "::1"
+}
+
+func (s *Service) validOAuthResource(resource string) bool {
+	return resource == s.config.PublicURL+"/mcp" || resource == s.config.PublicURL+"/cli"
+}
+
+func (s *Service) oauthScopeForResource(resource string) string {
+	if resource == s.config.PublicURL+"/cli" {
+		return oauth.ScopeCLI
+	}
+	return oauth.Scope
+}
+
+func (s *Service) validOAuthScope(resource, scope string) bool {
+	return scope == "" || scope == s.oauthScopeForResource(resource)
+}
+
 func (s *Service) oauthServerMetadata(c echo.Context) error {
 	return c.JSON(http.StatusOK, map[string]any{
 		"issuer": s.config.PublicURL, "authorization_endpoint": s.config.PublicURL + "/oauth/authorize", "token_endpoint": s.config.PublicURL + "/oauth/token", "registration_endpoint": s.config.PublicURL + "/oauth/register",
-		"response_types_supported": []string{"code"}, "grant_types_supported": []string{"authorization_code", "refresh_token"}, "code_challenge_methods_supported": []string{"S256"}, "token_endpoint_auth_methods_supported": []string{"none", "client_secret_post", "client_secret_basic"}, "scopes_supported": []string{oauth.Scope}, "authorization_response_iss_parameter_supported": true,
+		"response_types_supported": []string{"code"}, "grant_types_supported": []string{"authorization_code", "refresh_token"}, "code_challenge_methods_supported": []string{"S256"}, "token_endpoint_auth_methods_supported": []string{"none", "client_secret_post", "client_secret_basic"}, "scopes_supported": []string{oauth.Scope, oauth.ScopeCLI}, "authorization_response_iss_parameter_supported": true,
 	})
 }
 
@@ -190,14 +214,17 @@ func (s *Service) oauthAuthorize(c echo.Context) error {
 	if !slices.Contains(registration.RedirectURIs, q.Get("redirect_uri")) {
 		return oauthError(c, 400, "invalid_request")
 	}
-	if q.Get("response_type") != "code" || q.Get("resource") != s.config.PublicURL+"/mcp" || q.Get("code_challenge_method") != "S256" || len(q.Get("state")) > 2048 {
+	if q.Get("response_type") != "code" || !s.validOAuthResource(q.Get("resource")) || q.Get("code_challenge_method") != "S256" || len(q.Get("state")) > 2048 {
+		return oauthError(c, 400, "invalid_request")
+	}
+	if q.Get("resource") == s.config.PublicURL+"/cli" && (registration.AuthMethod != "none" || !isLoopbackOAuthRedirect(q.Get("redirect_uri"))) {
 		return oauthError(c, 400, "invalid_request")
 	}
 	challenge, err := base64.RawURLEncoding.DecodeString(q.Get("code_challenge"))
 	if err != nil || len(challenge) != sha256.Size || len(q.Get("code_challenge")) != 43 {
 		return oauthError(c, 400, "invalid_request")
 	}
-	if q.Get("scope") != "" && q.Get("scope") != oauth.Scope {
+	if !s.validOAuthScope(q.Get("resource"), q.Get("scope")) {
 		return oauthError(c, 400, "invalid_scope")
 	}
 	id, err := s.config.GenerateToken()
@@ -271,7 +298,11 @@ func (s *Service) oauthConsent(c echo.Context) error {
 	if err != nil {
 		return oauthError(c, 503, "server_error")
 	}
-	data := templates.HostedPageData{Mode: "oauth", Title: "Connect assistant", Email: session.Email, CSRF: cloudassert.CSRFToken(session.CSRFSecret, ""), OAuthClient: r.Registration.Name, OAuthRequest: r.ID, OAuthRedirect: r.Redirect}
+	title := "Connect assistant"
+	if r.Resource == s.config.PublicURL+"/cli" {
+		title = "Connect local CLI"
+	}
+	data := templates.HostedPageData{Mode: "oauth", Title: title, Email: session.Email, CSRF: cloudassert.CSRFToken(session.CSRFSecret, ""), OAuthClient: r.Registration.Name, OAuthRequest: r.ID, OAuthRedirect: r.Redirect}
 	for _, choice := range choices {
 		data.Organizations = append(data.Organizations, templates.HostedOrganizationChoice{ID: choice.ID, Name: choice.Name})
 	}
@@ -449,10 +480,10 @@ func (s *Service) oauthToken(c echo.Context) error {
 		c.Response().Header().Set("WWW-Authenticate", `Basic realm="oauth"`)
 		return oauthError(c, 401, "invalid_client")
 	}
-	if form.Get("resource") != s.config.PublicURL+"/mcp" {
+	if !s.validOAuthResource(form.Get("resource")) {
 		return oauthError(c, 400, "invalid_target")
 	}
-	if form.Get("scope") != "" && form.Get("scope") != oauth.Scope {
+	if !s.validOAuthScope(form.Get("resource"), form.Get("scope")) {
 		return oauthError(c, 400, "invalid_scope")
 	}
 	if form.Get("grant_type") != "authorization_code" && form.Get("grant_type") != "refresh_token" {

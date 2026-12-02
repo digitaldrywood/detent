@@ -67,9 +67,8 @@ func (p *Project) Evaluate() {
 		checkoutDetail = "Configuration missing: detent.yaml and WORKFLOW.md not found. Create starter files or add them to the repository; checks continue automatically."
 	}
 	add("Checkout", facts.validated && (p.Policy != nil || len(p.ObservedPolicies) > 0), checkoutDetail)
-	artifactDetail := "Choose where to keep files from agent runs, such as logs and screenshots. Keep them on your runner, or connect storage that you manage."
-	add("Run files", p.Progress.Artifacts == "local" || p.Progress.Artifacts == "customer" && len(p.Artifacts) > 0, artifactDetail)
-	p.Ready = facts.matching && !slices.ContainsFunc(p.Steps, func(s Step) bool { return s.State != "ready" })
+	artifactsReady := p.Progress.Artifacts != "customer" || len(p.Artifacts) > 0
+	p.Ready = facts.matching && artifactsReady && !slices.ContainsFunc(p.Steps, func(s Step) bool { return s.State != "ready" })
 }
 
 type runnerReadiness struct {

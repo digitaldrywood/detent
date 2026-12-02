@@ -1,0 +1,922 @@
+package cli
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path"
+	"runtime"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"github.com/digitaldrywood/detent/internal/cloudentry/oauth"
+	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
+	"github.com/digitaldrywood/detent/internal/isolation"
+	"github.com/digitaldrywood/detent/internal/runnerauth"
+	servicepkg "github.com/digitaldrywood/detent/internal/service"
+)
+
+const defaultCloudURL = "https://cloud.detent.build"
+
+type connectResult struct {
+	OrganizationID   string             `json:"organization_id"`
+	OrganizationName string             `json:"organization_name,omitempty"`
+	OrganizationURL  string             `json:"organization_url"`
+	IsolationTier    string             `json:"isolation_tier"`
+	Providers        []string           `json:"providers,omitempty"`
+	Registration     runnerRegistration `json:"registration"`
+	ProjectID        string             `json:"project_id,omitempty"`
+	ProjectName      string             `json:"project_name,omitempty"`
+	Repository       string             `json:"repository,omitempty"`
+	ProjectURL       string             `json:"project_url,omitempty"`
+	Warnings         []string           `json:"warnings,omitempty"`
+}
+
+type connectDeps struct {
+	version      string
+	goos         string
+	lookupEnv    func(string) string
+	startService runnerServiceStarter
+	httpClient   *http.Client
+	openBrowser  func(context.Context, string) error
+	hostname     func() (string, error)
+	getwd        func() (string, error)
+	gitOrigin    func(context.Context, string) (string, error)
+	checkCommand func(context.Context, string, ...string) bool
+	probe        func(context.Context, globalconfig.Config) (isolation.Report, []runnerauth.Problem)
+	register     func(*cobra.Command, connectRegisterInput) error
+	interactive  func(io.Reader) bool
+}
+
+type connectRegisterInput struct {
+	hubURL        string
+	organization  string
+	token         string
+	name          string
+	capacity      int
+	isolationTier string
+	configPath    string
+	workspaceRoot string
+	service       bool
+}
+
+func newConnectCommand(version string, lookupEnv func(string) string, startService runnerServiceStarter) *cobra.Command {
+	return newConnectCommandWithDeps(connectDeps{
+		version:      version,
+		goos:         runtime.GOOS,
+		lookupEnv:    lookupEnv,
+		startService: startService,
+		openBrowser:  openSystemBrowser,
+		hostname:     os.Hostname,
+		getwd:        os.Getwd,
+		gitOrigin:    detectGitOriginRepository,
+		checkCommand: commandSucceeds,
+		probe:        probeRunnerIsolation,
+		interactive:  readerIsTerminal,
+	})
+}
+
+func newConnectCommandWithDeps(deps connectDeps) *cobra.Command {
+	var hubURL, name, isolationTier, configPath, workspaceRoot, projectName string
+	var capacity int
+	var service, noBrowser, noProject, yes bool
+
+	cmd := &cobra.Command{
+		Use:   "connect",
+		Short: "Sign in to Detent Cloud, enroll this computer as a runner, and optionally link this repository",
+		Long: "Checks local coding tools, signs in to Detent Cloud in your browser without copy-pasting tokens, " +
+			"enrolls this computer as a background runner, and offers to link the current Git repository as a project.",
+		Example:      "detent connect\ndetent connect --no-browser\ndetent connect --yes --name \"Build host\"",
+		Args:         NoArgs,
+		SilenceUsage: true,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runConnect(cmd, deps, connectOptions{
+				hubURL:        hubURL,
+				name:          name,
+				isolationTier: isolationTier,
+				configPath:    configPath,
+				workspaceRoot: workspaceRoot,
+				projectName:   projectName,
+				capacity:      capacity,
+				service:       service,
+				noBrowser:     noBrowser,
+				noProject:     noProject,
+				yes:           yes,
+			})
+		},
+	}
+
+	cmd.Flags().StringVar(&hubURL, "url", defaultCloudURL, "Detent Cloud base URL")
+	cmd.Flags().StringVar(&name, "name", "", "display name shown in Detent (default: host name)")
+	cmd.Flags().IntVar(&capacity, "capacity", 1, "independent work items this host may run concurrently")
+	cmd.Flags().StringVar(&isolationTier, "isolation-tier", "", "agent access: sandbox or native-trusted (default: auto-detect)")
+	cmd.Flags().StringVar(&configPath, "config", "", "runner configuration path (default: ~/.config/detent-runner/global.yaml)")
+	cmd.Flags().StringVar(&workspaceRoot, "workspace-root", "", "where project checkouts live (default: ~/detent-runner)")
+	cmd.Flags().BoolVar(&service, "service", true, "install and start the runner as a background service")
+	cmd.Flags().BoolVar(&noBrowser, "no-browser", false, "print the sign-in URL instead of opening a browser")
+	cmd.Flags().StringVar(&projectName, "project", "", "project name to create or link for the current repository")
+	cmd.Flags().BoolVar(&noProject, "no-project", false, "skip linking the current Git repository")
+	cmd.Flags().BoolVar(&yes, "yes", false, "accept defaults without prompting")
+	return cmd
+}
+
+type connectOptions struct {
+	hubURL        string
+	name          string
+	isolationTier string
+	configPath    string
+	workspaceRoot string
+	projectName   string
+	capacity      int
+	service       bool
+	noBrowser     bool
+	noProject     bool
+	yes           bool
+}
+
+func runConnect(cmd *cobra.Command, deps connectDeps, opts connectOptions) error {
+	ctx := cmd.Context()
+	if opts.capacity < 1 {
+		return errors.New("--capacity must be at least 1")
+	}
+	baseURL, err := normalizeCloudBaseURL(opts.hubURL)
+	if err != nil {
+		return err
+	}
+	hostname, err := deps.hostname()
+	if err != nil || strings.TrimSpace(hostname) == "" {
+		hostname = "local-runner"
+	}
+	runnerName := strings.TrimSpace(firstNonBlankString(opts.name, hostname))
+
+	var warnings []string
+	var providers []string
+	if deps.checkCommand != nil {
+		if deps.checkCommand(ctx, "claude", "--version") {
+			providers = append(providers, "claude")
+		}
+		if deps.checkCommand(ctx, "codex", "--version") {
+			providers = append(providers, "codex")
+		}
+		if len(providers) == 0 {
+			warnings = append(warnings, "No AI coding CLI (claude or codex) was found on PATH. Install and sign in to one before dispatching work.")
+		}
+		if !deps.checkCommand(ctx, "gh", "auth", "status") {
+			warnings = append(warnings, "GitHub CLI is not signed in. For private repositories, run `gh auth login` or configure Git credentials.")
+		}
+	}
+
+	errOut := cmd.ErrOrStderr()
+	tier := strings.TrimSpace(opts.isolationTier)
+	if tier == "" {
+		detectedTier := defaultConnectIsolationTier(ctx, deps)
+		if detectedTier == isolation.NativeTrusted {
+			if deps.interactive != nil && deps.interactive(cmd.InOrStdin()) {
+				if !confirmConnectPromptDefaultNo(cmd.InOrStdin(), errOut, "Sandbox is unavailable on this machine. Continue with full host access (native-trusted)? [y/N] ") {
+					return errors.New("cancelled: sandbox is unavailable; pass --isolation-tier native-trusted to opt in to full host access")
+				}
+			} else if !opts.yes {
+				return errors.New("sandbox is unavailable on this machine; pass --isolation-tier native-trusted to opt in to full host access")
+			}
+		}
+		tier = detectedTier
+	}
+	if err := isolation.ValidateTier(tier, deps.goos); err != nil {
+		if errors.Is(err, isolation.ErrSandboxUnavailable) {
+			return fmt.Errorf("%w; pass --isolation-tier native-trusted", err)
+		}
+		return fmt.Errorf("--isolation-tier must be sandbox or native-trusted: %w", err)
+	}
+
+	var detectedRepo string
+	if !opts.noProject && deps.getwd != nil && deps.gitOrigin != nil {
+		if cwd, err := deps.getwd(); err == nil {
+			if repo, err := deps.gitOrigin(ctx, cwd); err == nil {
+				detectedRepo = repo
+			}
+		}
+	}
+
+	fmt.Fprintf(errOut, "Checking this computer (%s, %s/%s)...\n", runnerName, deps.goos, runtime.GOARCH)
+	if len(providers) > 0 {
+		fmt.Fprintf(errOut, "  AI tools found: %s\n", strings.Join(providers, ", "))
+	}
+	fmt.Fprintf(errOut, "  Agent access: %s\n", tier)
+	if detectedRepo != "" {
+		fmt.Fprintf(errOut, "  Repository detected: %s\n", detectedRepo)
+	}
+	for _, warning := range warnings {
+		fmt.Fprintf(errOut, "  Note: %s\n", warning)
+	}
+
+	client := deps.httpClient
+	if client == nil {
+		client = &http.Client{Timeout: 30 * time.Second, Transport: http.DefaultTransport.(*http.Transport).Clone()}
+	}
+
+	tokenResp, err := connectOAuthLogin(ctx, client, baseURL, runnerName, opts.noBrowser || isHeadlessSession(deps.lookupEnv), deps.openBrowser, errOut)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(tokenResp.OrganizationID) == "" {
+		return errors.New("sign-in succeeded, but the server did not return an organization; update Detent Cloud and retry")
+	}
+	orgURL := strings.TrimRight(firstNonBlankString(tokenResp.OrganizationURL, baseURL+"/organizations/"+tokenResp.OrganizationID), "/")
+
+	enrollmentToken, err := createConnectEnrollment(ctx, client, orgURL, tokenResp.OrganizationID, tokenResp.AccessToken)
+	if err != nil {
+		return fmt.Errorf("create runner enrollment: %w", err)
+	}
+
+	installService := opts.service && deps.startService != nil
+	if opts.service && deps.startService == nil && deps.register == nil {
+		warnings = append(warnings, fmt.Sprintf("Background service installation is unavailable (%v); start the runner manually.", servicepkg.ErrUnsupported))
+	}
+
+	regInput := connectRegisterInput{
+		hubURL:        orgURL,
+		organization:  tokenResp.OrganizationID,
+		token:         enrollmentToken,
+		name:          runnerName,
+		capacity:      opts.capacity,
+		isolationTier: tier,
+		configPath:    opts.configPath,
+		workspaceRoot: opts.workspaceRoot,
+		service:       installService,
+	}
+
+	var registration runnerRegistration
+	if deps.register != nil {
+		if err := deps.register(cmd, regInput); err != nil {
+			return err
+		}
+	} else {
+		registration, err = executeConnectRegistration(cmd, deps, regInput)
+		if err != nil {
+			return err
+		}
+	}
+
+	result := connectResult{
+		OrganizationID:   tokenResp.OrganizationID,
+		OrganizationName: tokenResp.OrganizationName,
+		OrganizationURL:  orgURL,
+		IsolationTier:    tier,
+		Providers:        providers,
+		Registration:     registration,
+		Warnings:         warnings,
+	}
+
+	if detectedRepo != "" && !opts.noProject {
+		wantProject := strings.TrimSpace(opts.projectName)
+		if wantProject == "" {
+			wantProject = path.Base(detectedRepo)
+		}
+		link := opts.yes
+		if !link && deps.interactive != nil && deps.interactive(cmd.InOrStdin()) {
+			link = confirmConnectPrompt(cmd.InOrStdin(), errOut, fmt.Sprintf("Link %s as project %q? [Y/n] ", detectedRepo, wantProject))
+		}
+		if link {
+			projectID, err := linkConnectProject(ctx, client, orgURL, tokenResp.OrganizationID, tokenResp.AccessToken, wantProject, detectedRepo)
+			if err != nil {
+				result.Warnings = append(result.Warnings, "Could not link repository automatically: "+err.Error())
+			} else {
+				result.ProjectID = projectID
+				result.ProjectName = wantProject
+				result.Repository = detectedRepo
+				result.ProjectURL = fmt.Sprintf("%s/work/p/%s", orgURL, url.PathEscape(projectID))
+			}
+		}
+	}
+
+	return writeConnectResult(cmd, result)
+}
+
+func defaultConnectIsolationTier(ctx context.Context, deps connectDeps) string {
+	if deps.goos == "windows" {
+		return isolation.NativeTrusted
+	}
+	if deps.probe != nil {
+		report, _ := deps.probe(ctx, globalconfig.Config{})
+		if len(report) > 0 {
+			allSandbox := true
+			for _, tiers := range report {
+				if !slices.Contains(tiers, isolation.Sandbox) {
+					allSandbox = false
+					break
+				}
+			}
+			if !allSandbox {
+				return isolation.NativeTrusted
+			}
+		}
+	}
+	return isolation.Sandbox
+}
+
+func normalizeCloudBaseURL(raw string) (string, error) {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if trimmed == "" {
+		return "", errors.New("--url is required")
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return "", errors.New("--url must be a valid Detent Cloud URL, for example https://cloud.detent.build")
+	}
+	if idx := strings.Index(parsed.Path, "/organizations/"); idx >= 0 {
+		parsed.Path = strings.TrimRight(parsed.Path[:idx], "/")
+	}
+	return strings.TrimRight(parsed.String(), "/"), nil
+}
+
+func connectOAuthLogin(
+	ctx context.Context,
+	client *http.Client,
+	baseURL string,
+	runnerName string,
+	noBrowser bool,
+	openBrowser func(context.Context, string) error,
+	statusOut io.Writer,
+) (oauth.TokenResponse, error) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return oauth.TokenResponse{}, fmt.Errorf("listen for sign-in callback: %w", err)
+	}
+	defer func() { _ = listener.Close() }()
+
+	redirectURI := fmt.Sprintf("http://%s/callback", listener.Addr().String())
+	registered, err := registerConnectOAuthClient(ctx, client, baseURL, runnerName, redirectURI)
+	if err != nil {
+		return oauth.TokenResponse{}, err
+	}
+
+	state, err := randomURLToken(24)
+	if err != nil {
+		return oauth.TokenResponse{}, fmt.Errorf("generate oauth state: %w", err)
+	}
+	verifier, err := randomURLToken(48)
+	if err != nil {
+		return oauth.TokenResponse{}, fmt.Errorf("generate pkce verifier: %w", err)
+	}
+	digest := sha256.Sum256([]byte(verifier))
+	challenge := base64.RawURLEncoding.EncodeToString(digest[:])
+
+	resource := baseURL + "/cli"
+	authParams := url.Values{
+		"client_id":             {registered.ID},
+		"redirect_uri":          {redirectURI},
+		"response_type":         {"code"},
+		"state":                 {state},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+		"resource":              {resource},
+		"scope":                 {oauth.ScopeCLI},
+	}
+	authURL := baseURL + "/oauth/authorize?" + authParams.Encode()
+
+	type callbackResult struct {
+		code string
+		err  error
+	}
+	results := make(chan callbackResult, 1)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/callback", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if q.Get("state") != state {
+			http.Error(w, "Invalid sign-in state.", http.StatusBadRequest)
+			return
+		}
+		if iss := strings.TrimRight(q.Get("iss"), "/"); iss != "" && iss != baseURL {
+			http.Error(w, "Unexpected authorization issuer.", http.StatusBadRequest)
+			return
+		}
+		if errCode := q.Get("error"); errCode != "" {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "<!doctype html><html><body><h1>Sign-in cancelled</h1><p>You can close this tab and return to your terminal.</p></body></html>")
+			select {
+			case results <- callbackResult{err: fmt.Errorf("sign-in cancelled (%s)", errCode)}:
+			default:
+			}
+			return
+		}
+		code := q.Get("code")
+		if code == "" {
+			http.Error(w, "Missing authorization code.", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "<!doctype html><html><body><h1>Detent CLI connected</h1><p>You can close this tab and return to your terminal.</p></body></html>")
+		select {
+		case results <- callbackResult{code: code}:
+		default:
+		}
+	})
+
+	server := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		_ = server.Serve(listener)
+	}()
+	defer func() {
+		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		_ = server.Shutdown(shutdownCtx)
+		<-serveDone
+	}()
+
+	if !noBrowser && openBrowser != nil {
+		if err := openBrowser(ctx, authURL); err == nil {
+			fmt.Fprintf(statusOut, "\nOpened browser to sign in and approve this computer.\nIf it did not open, visit:\n  %s\n\nWaiting for approval...\n", authURL)
+		} else {
+			fmt.Fprintf(statusOut, "\nOpen this URL in your browser to sign in and approve this computer:\n  %s\n\nWaiting for approval...\n", authURL)
+		}
+	} else {
+		fmt.Fprintf(statusOut, "\nOpen this URL in your browser to sign in and approve this computer:\n  %s\n\nWaiting for approval...\n", authURL)
+	}
+
+	waitTimer := time.NewTimer(5 * time.Minute)
+	defer waitTimer.Stop()
+
+	var cb callbackResult
+	select {
+	case cb = <-results:
+	case <-waitTimer.C:
+		return oauth.TokenResponse{}, errors.New("timed out waiting for browser sign-in approval")
+	case <-ctx.Done():
+		return oauth.TokenResponse{}, ctx.Err()
+	}
+	if cb.err != nil {
+		return oauth.TokenResponse{}, cb.err
+	}
+
+	return exchangeConnectOAuthCode(ctx, client, baseURL, registered.ID, redirectURI, cb.code, verifier, resource)
+}
+
+func registerConnectOAuthClient(ctx context.Context, client *http.Client, baseURL, runnerName, redirectURI string) (oauth.Client, error) {
+	clientName := "Detent CLI (" + runnerName + ")"
+	if len(clientName) > 120 {
+		clientName = clientName[:120]
+	}
+	payload, err := json.Marshal(oauth.Client{
+		Name:          clientName,
+		RedirectURIs:  []string{redirectURI},
+		AuthMethod:    "none",
+		GrantTypes:    []string{"authorization_code", "refresh_token"},
+		ResponseTypes: []string{"code"},
+	})
+	if err != nil {
+		return oauth.Client{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/oauth/register", bytes.NewReader(payload))
+	if err != nil {
+		return oauth.Client{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return oauth.Client{}, fmt.Errorf("register oauth client: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if err != nil {
+		return oauth.Client{}, fmt.Errorf("read oauth client registration: %w", err)
+	}
+	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+		return oauth.Client{}, fmt.Errorf("register oauth client: %s", formatConnectHTTPError(resp.StatusCode, body))
+	}
+	var out oauth.Client
+	if err := json.Unmarshal(body, &out); err != nil {
+		return oauth.Client{}, fmt.Errorf("decode oauth client registration: %w", err)
+	}
+	return out, nil
+}
+
+func exchangeConnectOAuthCode(ctx context.Context, client *http.Client, baseURL, clientID, redirectURI, code, verifier, resource string) (oauth.TokenResponse, error) {
+	form := url.Values{
+		"grant_type":    {"authorization_code"},
+		"client_id":     {clientID},
+		"code":          {code},
+		"redirect_uri":  {redirectURI},
+		"code_verifier": {verifier},
+		"resource":      {resource},
+		"scope":         {oauth.ScopeCLI},
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/oauth/token", strings.NewReader(form.Encode()))
+	if err != nil {
+		return oauth.TokenResponse{}, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := client.Do(req)
+	if err != nil {
+		return oauth.TokenResponse{}, fmt.Errorf("exchange oauth code: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if err != nil {
+		return oauth.TokenResponse{}, fmt.Errorf("read oauth token response: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return oauth.TokenResponse{}, fmt.Errorf("exchange oauth code: %s", formatConnectHTTPError(resp.StatusCode, body))
+	}
+	var out oauth.TokenResponse
+	if err := json.Unmarshal(body, &out); err != nil {
+		return oauth.TokenResponse{}, fmt.Errorf("decode oauth token response: %w", err)
+	}
+	return out, nil
+}
+
+func createConnectEnrollment(ctx context.Context, client *http.Client, orgURL, orgID, accessToken string) (string, error) {
+	payload, err := json.Marshal(map[string]any{
+		"scope":       "organization",
+		"project_ids": []string{},
+		"operations":  []string{"read", "collaborate", "claim", "heartbeat", "events"},
+		"ttl_seconds": 900,
+	})
+	if err != nil {
+		return "", err
+	}
+	endpoint := fmt.Sprintf("%s/api/v2/organizations/%s/runner-enrollments", orgURL, url.PathEscape(orgID))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+		return "", errors.New(formatConnectHTTPError(resp.StatusCode, body))
+	}
+	var created struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(body, &created); err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(created.Token) == "" {
+		return "", errors.New("server returned an empty enrollment token")
+	}
+	return created.Token, nil
+}
+
+func executeConnectRegistration(cmd *cobra.Command, deps connectDeps, input connectRegisterInput) (runnerRegistration, error) {
+	var out bytes.Buffer
+	regCmd := newHubRunnerRegisterCommand(deps.version, deps.lookupEnv, deps.startService)
+	regCmd.SetContext(cmd.Context())
+	regCmd.SetOut(&out)
+	regCmd.SetErr(cmd.ErrOrStderr())
+	regCmd.SetIn(strings.NewReader(input.token + "\n"))
+	args := []string{
+		"--url", input.hubURL,
+		"--organization", input.organization,
+		"--enrollment-token-stdin",
+		"--name", input.name,
+		"--capacity", fmt.Sprintf("%d", input.capacity),
+		"--isolation-tier", input.isolationTier,
+		"--format", "json",
+	}
+	if input.configPath != "" {
+		args = append(args, "--config", input.configPath)
+	}
+	if input.workspaceRoot != "" {
+		args = append(args, "--workspace-root", input.workspaceRoot)
+	}
+	if input.service {
+		args = append(args, "--service")
+	}
+	var format string
+	AddFormatFlag(regCmd, &format)
+	regCmd.SetArgs(args)
+	if err := regCmd.Execute(); err != nil {
+		return runnerRegistration{}, err
+	}
+	var registration runnerRegistration
+	if err := json.Unmarshal(out.Bytes(), &registration); err != nil {
+		return runnerRegistration{}, fmt.Errorf("parse runner registration output: %w", err)
+	}
+	return registration, nil
+}
+
+func linkConnectProject(ctx context.Context, client *http.Client, orgURL, orgID, accessToken, projectName, repository string) (string, error) {
+	projectsURL := fmt.Sprintf("%s/api/v2/organizations/%s/projects", orgURL, url.PathEscape(orgID))
+	projectID := findExistingConnectProject(ctx, client, projectsURL, accessToken, projectName, repository)
+
+	if projectID == "" {
+		createPayload, err := json.Marshal(map[string]any{
+			"name":            projectName,
+			"grant_access":    true,
+			"idempotency_key": deterministicConnectKey("connect-create", orgID, strings.ToLower(projectName)),
+		})
+		if err != nil {
+			return "", err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, projectsURL, bytes.NewReader(createPayload))
+		if err != nil {
+			return "", err
+		}
+		req.Header.Set("Authorization", "Bearer "+accessToken)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			return "", err
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			return "", readErr
+		}
+		if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+			return "", fmt.Errorf("create project: %s", formatConnectHTTPError(resp.StatusCode, body))
+		}
+		var created struct {
+			ProjectID string `json:"project_id"`
+			ID        string `json:"id"`
+		}
+		if err := json.Unmarshal(body, &created); err != nil {
+			return "", err
+		}
+		projectID = firstNonBlankString(created.ProjectID, created.ID)
+		if projectID == "" {
+			return "", errors.New("create project: server returned no project ID")
+		}
+	}
+
+	intURL := fmt.Sprintf("%s/api/v2/organizations/%s/projects/%s/integration", orgURL, url.PathEscape(orgID), url.PathEscape(projectID))
+	intReq, err := http.NewRequestWithContext(ctx, http.MethodGet, intURL, nil)
+	if err != nil {
+		return projectID, err
+	}
+	intReq.Header.Set("Authorization", "Bearer "+accessToken)
+	intResp, err := client.Do(intReq)
+	if err != nil {
+		return projectID, err
+	}
+	intBody, readErr := io.ReadAll(io.LimitReader(intResp.Body, 64<<10))
+	_ = intResp.Body.Close()
+	if readErr != nil {
+		return projectID, readErr
+	}
+	if intResp.StatusCode != http.StatusOK {
+		return projectID, fmt.Errorf("read project integration: %s", formatConnectHTTPError(intResp.StatusCode, intBody))
+	}
+	var integration struct {
+		Revision           string `json:"revision"`
+		CheckoutRepository string `json:"checkout_repository"`
+		Repository         string `json:"repository"`
+	}
+	if err := json.Unmarshal(intBody, &integration); err != nil {
+		return projectID, err
+	}
+	if strings.EqualFold(firstNonBlankString(integration.CheckoutRepository, integration.Repository), repository) {
+		return projectID, nil
+	}
+
+	bindPayload, err := json.Marshal(map[string]any{
+		"expected_revision": integration.Revision,
+		"repository":        repository,
+		"source":            "runner_checkout",
+		"idempotency_key":   deterministicConnectKey("connect-bind", orgID, projectID, strings.ToLower(repository)),
+	})
+	if err != nil {
+		return projectID, err
+	}
+	bindURL := fmt.Sprintf("%s/api/v2/organizations/%s/projects/%s/onboarding/repository", orgURL, url.PathEscape(orgID), url.PathEscape(projectID))
+	bindReq, err := http.NewRequestWithContext(ctx, http.MethodPost, bindURL, bytes.NewReader(bindPayload))
+	if err != nil {
+		return projectID, err
+	}
+	bindReq.Header.Set("Authorization", "Bearer "+accessToken)
+	bindReq.Header.Set("Content-Type", "application/json")
+	bindResp, err := client.Do(bindReq)
+	if err != nil {
+		return projectID, err
+	}
+	bindBody, _ := io.ReadAll(io.LimitReader(bindResp.Body, 64<<10))
+	_ = bindResp.Body.Close()
+	if bindResp.StatusCode != http.StatusOK && bindResp.StatusCode != http.StatusCreated {
+		return projectID, fmt.Errorf("bind repository: %s", formatConnectHTTPError(bindResp.StatusCode, bindBody))
+	}
+	return projectID, nil
+}
+
+func findExistingConnectProject(ctx context.Context, client *http.Client, projectsURL, accessToken, projectName, repository string) string {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, projectsURL, nil)
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+	resp, err := client.Do(req)
+	if err != nil {
+		return ""
+	}
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
+	_ = resp.Body.Close()
+	if readErr != nil || resp.StatusCode != http.StatusOK {
+		return ""
+	}
+	var listing struct {
+		Projects []struct {
+			ID         string `json:"id"`
+			ProjectID  string `json:"project_id"`
+			Name       string `json:"name"`
+			Repository string `json:"repository"`
+		} `json:"projects"`
+	}
+	if err := json.Unmarshal(body, &listing); err != nil {
+		return ""
+	}
+	for _, p := range listing.Projects {
+		if repository != "" && strings.EqualFold(p.Repository, repository) {
+			return firstNonBlankString(p.ProjectID, p.ID)
+		}
+	}
+	for _, p := range listing.Projects {
+		if strings.EqualFold(p.Name, projectName) {
+			return firstNonBlankString(p.ProjectID, p.ID)
+		}
+	}
+	return ""
+}
+
+func deterministicConnectKey(prefix string, parts ...string) string {
+	sum := sha256.Sum256([]byte(prefix + "\x00" + strings.Join(parts, "\x00")))
+	return prefix + "-" + hex.EncodeToString(sum[:16])
+}
+
+func formatConnectHTTPError(status int, body []byte) string {
+	var parsed struct {
+		Error   string `json:"error"`
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(body, &parsed) == nil {
+		detail := firstNonBlankString(parsed.Message, parsed.Error, parsed.Code)
+		if detail != "" {
+			return fmt.Sprintf("server returned %d (%s)", status, detail)
+		}
+	}
+	return fmt.Sprintf("server returned %d", status)
+}
+
+func writeConnectResult(cmd *cobra.Command, result connectResult) error {
+	output, err := OutputForCommand(cmd)
+	if err != nil {
+		return err
+	}
+	return output.Write(func(w io.Writer) error {
+		lines := []string{
+			fmt.Sprintf("Connected runner %s to %s.", result.Registration.RunnerID, firstNonBlankString(result.OrganizationName, result.OrganizationID)),
+		}
+		if result.Registration.ServiceRun {
+			lines = append(lines, "Started background service "+result.Registration.Service+".")
+		} else if result.Registration.Config != "" {
+			lines = append(lines, "Configuration: "+result.Registration.Config)
+		}
+		if result.ProjectID != "" {
+			lines = append(lines, fmt.Sprintf("Linked project %s (%s).", result.ProjectName, result.Repository))
+			lines = append(lines, "Open: "+result.ProjectURL)
+		} else {
+			lines = append(lines, "Open: "+result.OrganizationURL+"/work")
+		}
+		for _, step := range result.Registration.NextSteps {
+			lines = append(lines, "Next: "+step)
+		}
+		for _, warning := range result.Warnings {
+			lines = append(lines, "Note: "+warning)
+		}
+		_, err := fmt.Fprintln(w, strings.Join(lines, "\n"))
+		return err
+	}, result)
+}
+
+func detectGitOriginRepository(ctx context.Context, dir string) (string, error) {
+	commandCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(commandCtx, "git", "-C", dir, "remote", "get-url", "origin").Output()
+	if err != nil {
+		return "", err
+	}
+	return parseGitHubRepositoryURL(strings.TrimSpace(string(out)))
+}
+
+func parseGitHubRepositoryURL(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", errors.New("empty git remote")
+	}
+	var repoPath string
+	switch {
+	case strings.HasPrefix(raw, "git@"):
+		_, rest, ok := strings.Cut(raw, ":")
+		if !ok {
+			return "", errors.New("invalid ssh remote")
+		}
+		repoPath = rest
+	default:
+		parsed, err := url.Parse(raw)
+		if err != nil || parsed.Host == "" {
+			return "", errors.New("invalid remote url")
+		}
+		repoPath = strings.TrimPrefix(parsed.Path, "/")
+	}
+	repoPath = strings.TrimSuffix(strings.Trim(repoPath, "/"), ".git")
+	parts := strings.Split(repoPath, "/")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return "", errors.New("remote is not owner/name")
+	}
+	return parts[0] + "/" + parts[1], nil
+}
+
+func commandSucceeds(ctx context.Context, name string, args ...string) bool {
+	commandCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return exec.CommandContext(commandCtx, name, args...).Run() == nil
+}
+
+func openSystemBrowser(ctx context.Context, rawURL string) error {
+	var name string
+	var args []string
+	switch runtime.GOOS {
+	case "darwin":
+		name, args = "open", []string{rawURL}
+	case "windows":
+		name, args = "rundll32", []string{"url.dll,FileProtocolHandler", rawURL}
+	default:
+		name, args = "xdg-open", []string{rawURL}
+	}
+	return exec.CommandContext(ctx, name, args...).Start()
+}
+
+func isHeadlessSession(lookupEnv func(string) string) bool {
+	if lookupEnv == nil {
+		return false
+	}
+	return strings.TrimSpace(lookupEnv("SSH_CONNECTION")) != "" || strings.TrimSpace(lookupEnv("SSH_TTY")) != ""
+}
+
+func readerIsTerminal(r io.Reader) bool {
+	file, ok := r.(*os.File)
+	if !ok {
+		return false
+	}
+	info, err := file.Stat()
+	if err != nil {
+		return false
+	}
+	return info.Mode()&os.ModeCharDevice != 0
+}
+
+func confirmConnectPrompt(in io.Reader, out io.Writer, prompt string) bool {
+	_, _ = io.WriteString(out, prompt)
+	scanner := bufio.NewScanner(in)
+	if !scanner.Scan() {
+		return false
+	}
+	answer := strings.ToLower(strings.TrimSpace(scanner.Text()))
+	return answer == "" || answer == "y" || answer == "yes"
+}
+
+func confirmConnectPromptDefaultNo(in io.Reader, out io.Writer, prompt string) bool {
+	_, _ = io.WriteString(out, prompt)
+	scanner := bufio.NewScanner(in)
+	if !scanner.Scan() {
+		return false
+	}
+	answer := strings.ToLower(strings.TrimSpace(scanner.Text()))
+	return answer == "y" || answer == "yes"
+}
+
+func randomURLToken(bytesLen int) (string, error) {
+	buf := make([]byte, bytesLen)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(buf), nil
+}

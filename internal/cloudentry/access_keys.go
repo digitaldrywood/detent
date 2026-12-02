@@ -31,6 +31,7 @@ type keyOrganization struct {
 
 type accessKey struct {
 	OAuth               bool              `json:"-"`
+	Resource            string            `json:"-"`
 	ID                  string            `json:"id"`
 	Name                string            `json:"name"`
 	Kind                string            `json:"kind"`
@@ -140,7 +141,7 @@ func (s *Service) prepareKeyClaims(ctx context.Context, k accessKey, organizatio
 	if err != nil {
 		return cloudassert.Claims{}, err
 	}
-	if snapshot.Generation != organization.Generation || snapshot.ProviderID != organization.ProviderID || snapshot.Endpoint != organization.Endpoint || snapshot.OwnerSubject != k.Owner || snapshot.Authority.Kind != k.Kind || subtle.ConstantTimeCompare([]byte(snapshot.Authority.CredentialBinding), []byte(k.credentialBinding())) != 1 || k.OAuth && snapshot.Resource != s.config.PublicURL+"/mcp" {
+	if snapshot.Generation != organization.Generation || snapshot.ProviderID != organization.ProviderID || snapshot.Endpoint != organization.Endpoint || snapshot.OwnerSubject != k.Owner || snapshot.Authority.Kind != k.Kind || subtle.ConstantTimeCompare([]byte(snapshot.Authority.CredentialBinding), []byte(k.credentialBinding())) != 1 || k.OAuth && (!s.validOAuthResource(snapshot.Resource) || snapshot.Resource != k.Resource) {
 		return cloudassert.Claims{}, errors.Join(tenantauth.ErrDenied, &apikey.Refusal{Code: "access_denied", Message: "The key authority changed"})
 	}
 	if recordUse {

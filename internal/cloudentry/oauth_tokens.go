@@ -82,7 +82,16 @@ func (s *Service) exchangeOAuthToken(ctx context.Context, client string, form ur
 	if err != nil {
 		return oauth.TokenResponse{}, entryAuthError(err)
 	}
-	return oauth.TokenResponse{AccessToken: access, TokenType: "Bearer", ExpiresIn: int(oauth.AccessLifetime / time.Second), RefreshToken: refresh, Scope: oauth.Scope}, nil
+	return oauth.TokenResponse{
+		AccessToken:      access,
+		TokenType:        "Bearer",
+		ExpiresIn:        int(oauth.AccessLifetime / time.Second),
+		RefreshToken:     refresh,
+		Scope:            s.oauthScopeForResource(form.Get("resource")),
+		OrganizationID:   organization.ID,
+		OrganizationName: organization.Name,
+		OrganizationURL:  s.config.PublicURL + "/organizations/" + organization.ID,
+	}, nil
 }
 
 func (s *Service) oauthKey(ctx context.Context, column, value string, requireAccess bool) (accessKey, error) {
@@ -100,9 +109,10 @@ func (s *Service) oauthKey(ctx context.Context, column, value string, requireAcc
 	if err != nil {
 		return k, err
 	}
-	if resource != s.config.PublicURL+"/mcp" {
+	if !s.validOAuthResource(resource) {
 		return k, ErrNoSession
 	}
+	k.Resource = resource
 	k.CreatedAt, err = parseTime(created)
 	if err != nil {
 		return k, ErrNoSession
@@ -148,7 +158,29 @@ func (s *Service) ActiveMCPKey(ctx context.Context, hash string) (accessKey, err
 	if !errors.Is(err, sql.ErrNoRows) {
 		return k, err
 	}
-	return s.oauthKey(ctx, "access_hash", hash, true)
+	k, err = s.oauthKey(ctx, "access_hash", hash, true)
+	if err != nil {
+		return k, err
+	}
+	if k.Resource != s.config.PublicURL+"/mcp" {
+		return accessKey{}, ErrNoSession
+	}
+	return k, nil
+}
+
+func (s *Service) ActiveCLIKey(ctx context.Context, hash string) (accessKey, error) {
+	k, err := s.activeAccessKey(ctx, hash)
+	if !errors.Is(err, sql.ErrNoRows) {
+		return k, err
+	}
+	k, err = s.oauthKey(ctx, "access_hash", hash, true)
+	if err != nil {
+		return k, err
+	}
+	if k.Resource != s.config.PublicURL+"/cli" {
+		return accessKey{}, ErrNoSession
+	}
+	return k, nil
 }
 
 func (s *Service) recordCredentialUse(ctx context.Context, key accessKey, organization string) error {

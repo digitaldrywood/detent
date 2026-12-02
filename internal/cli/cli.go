@@ -439,6 +439,7 @@ detent --format json config path`),
 	cmd.PersistentFlags().BoolVar(&headless, "headless", false, "stream logs instead of launching the terminal dashboard")
 	AddFormatFlag(cmd, &format)
 	cmd.AddCommand(
+		newConnectCommand(opts.version, opts.lookupEnv, runnerServiceStarterFor(opts)),
 		newLogsCommand(&configPath, opts),
 		newDoctorCommand(&configPath, &env, &logLevel, &host, &port, opts),
 		newFixCommand(&configPath, opts),

@@ -471,12 +471,11 @@ export const OnboardingStep = Schema.Struct({
 });
 export type OnboardingStep = typeof OnboardingStep.Type;
 
-/** The four steps `Evaluate()` emits, in its order. */
+/** The three steps `Evaluate()` emits, in its order. */
 export const ONBOARDING_STEPS = [
   "Runner",
   "Repository",
   "Checkout",
-  "Run files",
 ] as const;
 
 export const ArtifactBinding = Schema.Struct({

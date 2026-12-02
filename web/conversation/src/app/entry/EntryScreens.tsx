@@ -134,15 +134,18 @@ export function OrganizationChooser({ onNavigate }: { readonly onNavigate: Navig
   const api = useEntryApi();
   const listing = useResource<EntryOrganizations>(() => api.organizations(), [api]);
   const enter = autoEnterTarget(listing.value);
-  React.useEffect(() => {
-    if (enter !== null) globalThis.location?.replace(enter.url);
-  }, [enter]);
-  if (signInAgain(listing.error)) return <EntryCard title="Signing you in…">{null}</EntryCard>;
-  if (enter !== null) return <EntryCard title={`Opening ${enter.name}…`}>{null}</EntryCard>;
   const value = listing.value;
   const pending = value?.pending ?? [];
   const count = value?.organizations.length ?? 0;
   const empty = value !== undefined && count === 0 && pending.length === 0;
+  const autoCreate = empty && value.can_create === true;
+  React.useEffect(() => {
+    if (enter !== null) globalThis.location?.replace(enter.url);
+    else if (autoCreate) onNavigate("/organizations/new");
+  }, [enter, autoCreate, onNavigate]);
+  if (signInAgain(listing.error)) return <EntryCard title="Signing you in…">{null}</EntryCard>;
+  if (enter !== null) return <EntryCard title={`Opening ${enter.name}…`}>{null}</EntryCard>;
+  if (autoCreate) return <EntryCard title="Setting up your workspace…">{null}</EntryCard>;
   const description = empty
     ? value.can_create === true
       ? "Create one to get started, or ask an owner to invite you to theirs."

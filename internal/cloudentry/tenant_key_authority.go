@@ -26,7 +26,7 @@ func (s *Service) resolveTenantKey(ctx context.Context, allocation Organization,
 		return cloudassert.Claims{}, err
 	}
 	organization, key := snapshot.Organization, snapshot.Key
-	if organization.Generation != allocation.Generation || organization.Endpoint != allocation.Endpoint || organization.ProviderID != allocation.ProviderID || subtle.ConstantTimeCompare([]byte(snapshot.Authority.CredentialBinding), []byte(origin.CredentialBinding)) != 1 || oauthGrantID(key.ID) && snapshot.Resource != s.config.PublicURL+"/mcp" {
+	if organization.Generation != allocation.Generation || organization.Endpoint != allocation.Endpoint || organization.ProviderID != allocation.ProviderID || subtle.ConstantTimeCompare([]byte(snapshot.Authority.CredentialBinding), []byte(origin.CredentialBinding)) != 1 || oauthGrantID(key.ID) && !s.validOAuthResource(snapshot.Resource) {
 		return cloudassert.Claims{}, cloudassert.ErrInvalid
 	}
 	role, subject := "admin", "service:"+key.ID

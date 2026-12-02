@@ -141,6 +141,31 @@ export function installAndRegisterCommand(command: string, platform: RunnerInsta
   return `${INSTALL_DETENT_COMMAND} && export PATH="$HOME/.local/bin:/usr/local/bin:$PATH" && ${command}`;
 }
 
+export function cloudOriginFromHubUrl(hubUrl: string): string {
+  const trimmed = hubUrl.trim().replace(/\/+$/, "");
+  const index = trimmed.indexOf("/organizations/");
+  if (index >= 0) return trimmed.slice(0, index).replace(/\/+$/, "");
+  return trimmed;
+}
+
+export function quickConnectCommand(hubUrl: string, platform: RunnerInstallPlatform = "macos"): string {
+  const origin = cloudOriginFromHubUrl(hubUrl);
+  const argument = platform === "windows" ? powerShellArgument : shellArgument;
+  const connect = origin && origin !== "https://cloud.detent.build"
+    ? `detent connect --url ${argument(origin)}`
+    : "detent connect";
+  if (platform === "macos") return `${BREW_INSTALL_DETENT_COMMAND} && ${connect}`;
+  return installAndRegisterCommand(connect, platform);
+}
+
+export function quickConnectOnlyCommand(hubUrl: string, platform: RunnerInstallPlatform = "macos"): string {
+  const origin = cloudOriginFromHubUrl(hubUrl);
+  const argument = platform === "windows" ? powerShellArgument : shellArgument;
+  return origin && origin !== "https://cloud.detent.build"
+    ? `detent connect --url ${argument(origin)}`
+    : "detent connect";
+}
+
 export function spriteBootstrapPin(version: string): { ref: string; release: string | null } {
   if (/^v?\d+\.\d+\.\d+$/.test(version)) {
     const release = `v${version.replace(/^v/, "")}`;
@@ -238,6 +263,8 @@ export function EnrollRunnerDialog({
     [projectIds, projects],
   );
 
+  const [mode, setMode] = React.useState<"quick" | "manual">("quick");
+  const [quickBaselineIds, setQuickBaselineIds] = React.useState<readonly string[] | null>(null);
   const [name, setName] = React.useState(initialName);
   React.useEffect(() => {
     if (open) setName(initialName);
@@ -245,7 +272,7 @@ export function EnrollRunnerDialog({
   const [location, setLocation] = React.useState<"machine" | "sprite">("machine");
   const [platform, setPlatform] = React.useState(runnerInstallPlatform);
   const [capacityText, setCapacityText] = React.useState("1");
-  const [machineIsolationTier, setMachineIsolationTier] = React.useState<RunnerAccessTier | null>(null);
+  const [machineIsolationTier, setMachineIsolationTier] = React.useState<RunnerAccessTier | null>("sandbox");
   const sandboxUnavailableReason = location === "sprite"
     ? spriteSandboxUnavailableReason
     : platform === "windows" ? "Sandbox is unavailable on native Windows. Use WSL2 for Sandbox." : null;
@@ -298,9 +325,11 @@ export function EnrollRunnerDialog({
   React.useEffect(() => {
     if (open) return;
     generation.current += 1;
+    setMode("quick");
+    setQuickBaselineIds(null);
     setName(initialName);
     setCapacityText("1");
-    setMachineIsolationTier(null);
+    setMachineIsolationTier("sandbox");
     setService(true);
     setLocation("machine");
     setPlatform(runnerInstallPlatform());
@@ -312,6 +341,34 @@ export function EnrollRunnerDialog({
     setSelected(initialSelection());
     setScope(projectIds === undefined ? "organization" : "projects");
   }, [open, initialSelection, initialName]);
+
+  React.useEffect(() => {
+    if (!open || mode !== "quick" || connected !== null || fleet.value === undefined) return;
+    if (quickBaselineIds === null) {
+      setQuickBaselineIds(fleet.value.runners.map((entry) => entry.id));
+      return;
+    }
+    const runner = fleet.value.runners.find((entry) => !quickBaselineIds.includes(entry.id) && entry.has_heartbeat === true);
+    if (runner === undefined) return;
+    setConnected(runner);
+    setStep(2);
+    onConnected?.({ id: runner.id, expiresAt: "", name: runner.display_name });
+  }, [open, mode, connected, fleet.value, quickBaselineIds, onConnected]);
+
+  React.useEffect(() => {
+    if (!open || mode !== "quick" || connected !== null) return;
+    let stopped = false;
+    let timer: ReturnType<typeof globalThis.setTimeout>;
+    const refresh = async () => {
+      await fleet.refresh();
+      if (!stopped) timer = globalThis.setTimeout(() => void refresh(), 2_000);
+    };
+    timer = globalThis.setTimeout(() => void refresh(), 2_000);
+    return () => {
+      stopped = true;
+      globalThis.clearTimeout(timer);
+    };
+  }, [open, mode, connected, fleet.refresh]);
 
   React.useEffect(() => {
     if (!open || enrollment === null || connected !== null) return;
@@ -404,17 +461,19 @@ export function EnrollRunnerDialog({
 
   const content = (
     <div className="flex flex-col gap-4">
-          <ol aria-label="Runner enrollment steps" className="flex gap-3 text-xs sm:gap-6">
-            {["Set it up", "Run the command", "Connected"].map((label, index) => (
-              <li
-                key={label}
-                aria-current={step === index ? "step" : undefined}
-                className={step === index ? "font-medium text-foreground" : "text-muted-foreground"}
-              >
-                <span aria-hidden="true">{index + 1}. </span>{label}
-              </li>
-            ))}
-          </ol>
+          {mode === "manual" ? (
+            <ol aria-label="Runner enrollment steps" className="flex gap-3 text-xs sm:gap-6">
+              {["Set it up", "Run the command", "Connected"].map((label, index) => (
+                <li
+                  key={label}
+                  aria-current={step === index ? "step" : undefined}
+                  className={step === index ? "font-medium text-foreground" : "text-muted-foreground"}
+                >
+                  <span aria-hidden="true">{index + 1}. </span>{label}
+                </li>
+              ))}
+            </ol>
+          ) : null}
           {step === 2 && connected !== null ? (
             <section className="flex flex-col gap-3" aria-labelledby="enroll-connected">
               <h3 id="enroll-connected" role="status" className="text-sm font-medium">
@@ -436,6 +495,40 @@ export function EnrollRunnerDialog({
                   </AlertDescription>
                 </Alert>
               ) : null}
+            </section>
+          ) : mode === "quick" ? (
+            <section className="flex flex-col gap-3" aria-labelledby="quick-connect-title">
+              <h3 id="quick-connect-title" className="text-sm font-medium">Connect from your terminal</h3>
+              <p className="text-xs text-muted-foreground">
+                Checks local AI tools, opens your browser to approve this computer, installs the background runner, and links your current Git repository. No copy-paste tokens needed.
+              </p>
+              <fieldset className="flex flex-col gap-2 text-[13px]">
+                <legend className="pb-1 font-medium">Operating system</legend>
+                <div className="flex gap-4">
+                  {([["macos", "macOS"], ["linux", "Linux"], ["windows", "Windows"]] as const).map(([value, label]) => (
+                    <label key={value} className="flex items-center gap-2">
+                      <input type="radio" name="quick-runner-platform" value={value} checked={platform === value} onChange={() => setPlatform(value)} />
+                      {label}
+                    </label>
+                  ))}
+                </div>
+              </fieldset>
+              <div className="flex flex-col gap-1.5">
+                <p className="text-xs text-muted-foreground">Install and connect:</p>
+                <CopyableCommand value={quickConnectCommand(hubUrl, platform)} label="the install and connect command" />
+              </div>
+              <div className="flex flex-col gap-1.5">
+                <p className="text-xs text-muted-foreground">Already have Detent installed?</p>
+                <CopyableCommand value={quickConnectOnlyCommand(hubUrl, platform)} label="the connect command" />
+              </div>
+              <p role="status" className="text-xs text-muted-foreground">
+                Waiting for a runner to connect…
+              </p>
+              <div className="pt-1">
+                <Button size="xs" variant="link" className="px-0 text-muted-foreground" onClick={() => setMode("manual")}>
+                  Need manual token, custom concurrency, or a Fly Sprite?
+                </Button>
+              </div>
             </section>
           ) : step === 0 ? (
             <fieldset disabled={enrollment !== null} className="flex flex-col gap-4">
@@ -615,7 +708,6 @@ export function EnrollRunnerDialog({
                   </ol>
                 </>
               ) : <>
-              {installInstructions}
               <h3 id="enroll-run-command" className="text-[13px] font-medium">
                 Run this on the machine that will take the work.
               </h3>
@@ -662,8 +754,9 @@ export function EnrollRunnerDialog({
           ) : null}
     </div>
   );
-  const actions = (
+  const actions = mode === "quick" ? null : (
     <>
+          {step === 0 ? <Button variant="outline" onClick={() => setMode("quick")}>Back to quick connect</Button> : null}
           {step > 0 ? <Button variant="outline" onClick={() => setStep((current) => current - 1)}>Back</Button> : null}
           {enrollment !== null && step < 2 ? (
             <Button disabled={step === 1 && connected === null} onClick={() => setStep((current) => current + 1)}>Next</Button>

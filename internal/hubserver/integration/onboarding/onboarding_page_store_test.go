@@ -251,7 +251,7 @@ func TestOnboardingColdFallbackSurvivesPreparationFailure(t *testing.T) {
 			if test.status == http.StatusOK {
 				var page onboarding.Project
 				hubfixture.Decode(t, response, &page)
-				if page.Policy == nil || len(page.Steps) != 4 {
+				if page.Policy == nil || len(page.Steps) != 3 {
 					t.Fatalf("cold fallback lost existing content: %+v", page)
 				}
 			}

@@ -70,7 +70,7 @@ func TestOnboardingProgressRetryAndProjectIsolation(t *testing.T) {
 	hubfixture.RequireStatus(t, response, http.StatusOK)
 	var setup onboarding.Project
 	hubfixture.Decode(t, response, &setup)
-	if setup.Progress.Revision != 1 || !setup.Progress.Doctor || setup.Progress.Repository != "existing" || setup.Progress.Artifacts != "local" || setup.Steps[3].Name != "Run files" || setup.Steps[3].State != "ready" || setup.Ready {
+	if setup.Progress.Revision != 1 || !setup.Progress.Doctor || setup.Progress.Repository != "existing" || setup.Progress.Artifacts != "local" || len(setup.Steps) != 3 || setup.Ready {
 		t.Fatalf("saved state = %+v", setup)
 	}
 	response = f.Hub.Request(t, http.MethodGet, other.Base+"/onboarding", other.Token, nil)
@@ -983,16 +983,17 @@ func TestRunnerFirstOnboardingSteps(t *testing.T) {
 			hubfixture.RequireStatus(t, response, http.StatusOK)
 			var setup onboarding.Project
 			hubfixture.Decode(t, response, &setup)
-			if len(setup.Steps) != 4 {
+			if len(setup.Steps) != 3 {
 				t.Fatalf("steps = %+v", setup.Steps)
 			}
-			for index, name := range []string{"Runner", "Repository", "Checkout", "Run files"} {
+			for index, name := range []string{"Runner", "Repository", "Checkout"} {
 				if setup.Steps[index].Name != name || setup.Steps[index].State != test.states[index] {
 					t.Fatalf("steps = %+v", setup.Steps)
 				}
 			}
-			if setup.Ready != test.files {
-				t.Fatalf("ready = %t", setup.Ready)
+			wantReady := test.states[0] == "ready" && test.states[1] == "ready" && test.states[2] == "ready"
+			if setup.Ready != wantReady {
+				t.Fatalf("ready = %t, want %t", setup.Ready, wantReady)
 			}
 		})
 	}

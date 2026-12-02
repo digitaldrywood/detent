@@ -13,8 +13,6 @@ import { formatPageTitle } from "../pageTitle.ts";
 import { ProjectSetupContext, ProjectSetupProvider } from "./projectSetup.tsx";
 import { Button } from "../../components/ui/button.tsx";
 import { Checkbox } from "../../components/ui/checkbox.tsx";
-import { Input } from "../../components/ui/input.tsx";
-import { Label } from "../../components/ui/label.tsx";
 import type { OnboardingStep } from "../../contracts/account.ts";
 import { cn } from "../../lib/utils.ts";
 import { AccountError } from "./api.ts";
@@ -43,7 +41,7 @@ export function Stepper({
   return (
     <ol
       aria-label="Setup steps"
-      className="mt-[18px] grid grid-cols-2 gap-1.5 sm:grid-cols-4 rounded-[10px] border border-border/60 bg-muted p-1"
+      className="mt-[18px] grid grid-cols-1 gap-1.5 sm:grid-cols-3 rounded-[10px] border border-border/60 bg-muted p-1"
     >
       {steps.map((step, index) => {
         const active = index === activeIndex;
@@ -351,13 +349,11 @@ function SetupContent({ projectId, onNavigate }: {
     Repository: integration.value?.checkout_repository || integration.value?.repository || "Repository connected",
     Runner: runner?.runner.display_name ?? "Runner connected",
     Checkout: onboarding.value?.runners?.some((entry) => entry.local_checks?.doctor === "warning" && entry.local_checks.checkout === "passed" && entry.local_checks.provider === "passed") ? "Checks passed with warnings" : "All checks passed",
-    "Run files": onboarding.value?.progress.artifacts === "customer" ? "Your bucket and gateway" : `Kept on ${runner?.runner.display_name ?? "your runner"}`,
   };
   const prompts: Record<string, string> = {
-    Runner: "Choose a computer",
+    Runner: "Connect a computer",
     Repository: "Pick a repository",
     Checkout: "Check your runner",
-    "Run files": "Choose storage",
   };
   const [activeIndex, setActiveIndex] = React.useState(0);
   const summaries = Object.fromEntries(steps.map((step, index) => [step.name,
@@ -408,9 +404,6 @@ function SetupContent({ projectId, onNavigate }: {
     }
   }, [enrolling, onboarding.value, runners]);
   const fleet = useResource(() => enrolling ? api.fleet() : Promise.resolve(undefined), [api, enrolling]);
-  const [serviceId, setServiceId] = React.useState("");
-  const [serviceOrigin, setServiceOrigin] = React.useState("");
-  const [servicePublisher, setServicePublisher] = React.useState("");
 
   const base = `${api.apiBase}/projects/${encodeURIComponent(projectId)}`;
 
@@ -527,17 +520,6 @@ function SetupContent({ projectId, onNavigate }: {
     });
     await onboarding.refresh();
     return routed;
-  });
-
-  const bindArtifacts = useMutation(async () => {
-    const bound = await api.bindArtifactService({
-      projectId,
-      serviceId,
-      origin: serviceOrigin,
-      publisherTokenId: servicePublisher,
-    });
-    await onboarding.refresh();
-    return bound;
   });
 
   if (onboarding.error !== null && onboarding.error.isAccessError) {
@@ -674,91 +656,9 @@ function SetupContent({ projectId, onNavigate }: {
               detail: <>{entry.runner.hostname ?? entry.runner.runner_id} · works on {count} other {count === 1 ? "project" : "projects"}{online ? "" : " · starts work when it reconnects"}</>,
             };
           })} />
-        <OptionRow label="Use a different computer" name="Use a different computer" detail="Enroll a new runner with one command"
-          right={<Button variant="outline" onClick={() => setEnrolling(true)}>Enroll a runner</Button>} />
+        <OptionRow label="Use a different computer" name="Use a different computer" detail="Connect a new runner with detent connect"
+          right={<Button variant="outline" onClick={() => setEnrolling(true)}>Connect a runner</Button>} />
         <ControlError message={route.error?.message ?? null} />
-      </>
-    ),
-    "Run files": (
-      <>
-        <ChoiceGroup
-          name="setup-artifacts"
-          legend="Run files"
-          value={artifacts}
-          onValueChange={setArtifacts}
-          choices={[
-            {
-              value: "local",
-              name: `Keep them on ${runner?.runner.display_name ?? "your runner"}`,
-              help: "Keep logs, screenshots and other run files on your runner, with no separate storage account or fee. You can view them while that computer is available; losing it also loses those files.",
-              detail: "Keep run files on your runner, with no separate storage fee",
-            },
-            {
-              value: "customer",
-              name: "Your bucket and gateway",
-              help: "Keep run files in storage you run and pay for: an S3-compatible bucket and a gateway, the service that lets you view those files. Enter the details below; connecting it does not check that storage works or ensure access when your runner is offline.",
-              detail: "Keep run files in storage you manage and pay for",
-            },
-          ]}
-        />
-        {artifacts === "customer" ? (
-          <div className="mb-2.5 flex flex-col gap-2 rounded-xl border border-border/60 bg-muted px-4 py-3.5">
-            <div className="flex flex-col gap-1.5">
-              <div className="flex items-center gap-1">
-                <Label htmlFor="setup-service-id">Service id</Label>
-                <ContextHelp label="Service id">
-                  Enter the ID from the service you set up to store run files. This connects it to the project; it does not create storage or check that it works.
-                </ContextHelp>
-              </div>
-              <Input
-                id="setup-service-id"
-                value={serviceId}
-                onChange={(event) => setServiceId(event.currentTarget.value)}
-              />
-            </div>
-            <div className="flex flex-col gap-1.5">
-              <div className="flex items-center gap-1">
-                <Label htmlFor="setup-service-origin">Gateway origin</Label>
-                <ContextHelp label="Gateway origin">
-                  Enter the web address of your gateway, the service that lets you view stored run files, for example https://artifacts.example.com. Use that address, not the S3 bucket URL.
-                </ContextHelp>
-              </div>
-              <Input
-                id="setup-service-origin"
-                placeholder="https://artifacts.example.com"
-                value={serviceOrigin}
-                onChange={(event) => setServiceOrigin(event.currentTarget.value)}
-              />
-            </div>
-            <div className="flex flex-col gap-1.5">
-              <div className="flex items-center gap-1">
-                <Label htmlFor="setup-service-token">Publisher token id</Label>
-                <ContextHelp label="Publisher token id">
-                  Enter the ID of an active Detent API token that has access to this project, not the secret token itself. Set up the sign-in details for your storage service separately.
-                </ContextHelp>
-              </div>
-              <Input
-                id="setup-service-token"
-                value={servicePublisher}
-                onChange={(event) => setServicePublisher(event.currentTarget.value)}
-              />
-            </div>
-            <div>
-              <Button
-                variant={needsAction ? "default" : "outline"}
-                disabled={bindArtifacts.pending || serviceId.trim().length === 0}
-                onClick={() => void bindArtifacts.call()}
-              >
-                {bindArtifacts.pending ? "Binding…" : "Bind the service"}
-              </Button>
-            </div>
-            <ControlError message={bindArtifacts.error?.message ?? null} />
-            <p className="text-[13px] text-muted-foreground">
-              Connecting storage saves where your run files will go. Check that your storage service
-              works; connecting it does not ensure access when your runner is offline.
-            </p>
-          </div>
-        ) : null}
       </>
     ),
   };
@@ -781,7 +681,6 @@ function SetupContent({ projectId, onNavigate }: {
     Runner: enrolling ? `Connect a computer to ${projectName ?? "this project"}` : `Which computer should work on ${projectName ?? "this project"}?`,
     Repository: `Which repository is ${projectName ?? "this project"}?`,
     Checkout: configurationMissing ? `${associatedRepository ?? "This repository"} has no Detent settings yet` : `${runnerName} is preparing ${associatedRepository ?? "the repository"}`,
-    "Run files": "Where should run files go?",
   };
   const selectStep = (index: number) => { setShowReady(false); setActiveIndex(index); };
   const ready = showReady && onboarding.value.ready && steps.every((candidate) => candidate.state === "ready");
@@ -790,10 +689,10 @@ function SetupContent({ projectId, onNavigate }: {
       steps={ready ? [] : steps} activeIndex={activeIndex} onSelectStep={selectStep}
       title={ready ? `${projectName ?? "This project"} is ready for work` : titles[step?.name ?? ""] ?? "Set up this project"}
       lede={ready ? `New issues in this project go to ${runner?.runner.display_name ?? "your runner"}. You can change any of this in project settings.`
-        : step?.name === "Runner" && enrolling ? "Name it, then run the command in a terminal on that computer."
+        : step?.name === "Runner" && enrolling ? "Run one command on the computer that will take work."
         : step?.name === "Repository" ? `These are the repositories ${runnerName} can reach with its own Git sign-in. Private ones are included; no GitHub integration is needed.`
         : step?.name === "Checkout" ? configurationMissing ? `${runnerName} cloned it but found no project configuration. Pick one and the checks continue on their own.` : "The runner clones the repository and checks itself. This page updates as each check finishes; sign-in details and command output stay on that computer."
-        : step?.name === "Run files" ? `Logs, screenshots and other files from each run of ${projectName ?? "this project"}.` : step?.detail ?? ""}
+        : step?.detail ?? ""}
       footer={ready ? <Button onClick={() => onNavigate?.("/work")}>Open Work</Button> : <>
         {step?.name === "Runner" ? <>
           {enrolling ? <Button variant="outline" onClick={() => setEnrolling(false)}>Use an existing runner</Button> : null}
@@ -805,10 +704,10 @@ function SetupContent({ projectId, onNavigate }: {
           <Button variant="outline" onClick={back}>Back</Button>
           {step?.name === "Repository" && checkoutRepository && !bindingReason ? <Button onClick={next}>Continue</Button> : step?.name === "Repository" ? <Button disabled={bindRepository.pending || !validRepositoryName(repositoryName.trim()) || Boolean(checkoutRepository)} onClick={() => void bindRepository.call(repositoryName.trim()).then((bound) => { if (bound) next(); })}>{bindRepository.pending ? "Connecting…" : `Use ${repositoryName.trim() || "owner/name"}`}</Button> : step?.name === "Checkout" ? <>
             {configurationMissing ? <Button disabled={saveProgress.pending} onClick={() => void saveProgress.call({ repository: repository || "generate", doctor: progress?.doctor ?? false, provider: progress?.provider ?? false, artifacts })}>{saveProgress.pending ? "Saving…" : repository === "existing" ? "Wait for files" : "Create starter files"}</Button> : <>
-              <Button variant="outline" className="order-last w-full sm:order-none sm:w-auto" onClick={next}>Continue in background</Button>
-              <Button disabled={needsAction} onClick={next}>Continue</Button>
+              <Button variant="outline" className="order-last w-full sm:order-none sm:w-auto" onClick={() => onNavigate?.("/work")}>Continue in background</Button>
+              <Button disabled={needsAction || saveProgress.pending} onClick={() => void finishSetup()}>{saveProgress.pending ? "Saving…" : "Finish setup"}</Button>
             </>}
-          </> : step?.name === "Run files" ? <Button disabled={saveProgress.pending || artifacts === "customer" && (onboarding.value.artifact_services ?? []).length === 0} onClick={() => void finishSetup()}>{saveProgress.pending ? "Saving…" : "Finish setup"}</Button>
+          </>
             : <Button variant={needsAction ? "outline" : "default"} disabled={saveProgress.pending} onClick={saveAndContinue}>{saveProgress.pending ? "Saving…" : needsAction ? "Skip for now" : "Continue"}</Button>}
         </>}
       </>}

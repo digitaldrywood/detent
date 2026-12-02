@@ -91,7 +91,10 @@ async function mountDialog(projectIds?: readonly string[], settings = false, ini
       )}
     </ClientContext.Provider>,
   );
-  if (!settings && selectTier) fireEvent.click(await screen.findByRole("radio", { name: "Sandbox" }));
+  if (!settings) {
+    fireEvent.click(await screen.findByRole("button", { name: "Need manual token, custom concurrency, or a Fly Sprite?" }));
+    if (selectTier) fireEvent.click(await screen.findByRole("radio", { name: "Sandbox" }));
+  }
   if (!settings && initialFleetRead === undefined && selectTier) {
     await waitFor(() => expect((screen.getByRole("button", { name: "Create command" }) as HTMLButtonElement).disabled).toBe(false));
   }
@@ -125,7 +128,7 @@ describe("the Enroll dialog", () => {
     expect(writeText.mock.calls[0]![0]).toContain("--token 'det_enroll_secret'");
     expect(document.body.textContent).not.toContain("det_enroll_secret");
     expect(document.body.textContent).toContain("--token 'detent_••••••••'");
-    expect(screen.getByRole("radio", { name: "Windows" }).matches(":disabled")).toBe(true);
+    expect(screen.queryByRole("radio", { name: "Windows" })).toBeNull();
   });
 
   it.each([false, true])("warns when a connected runner reports no providers (providers: %s)", async (hasProviders) => {
@@ -290,9 +293,9 @@ describe("the Enroll dialog", () => {
     expect(writeText.mock.calls[0]![0]).not.toContain("--service");
     expect(document.body.innerHTML).not.toContain("det_enroll_secret");
   });
-  it.each([null, "Sandbox", "Full access"])("restores the machine access choice %s after choosing a Sprite", async (choice) => {
+  it.each(["Sandbox", "Full access"])("restores the machine access choice %s after choosing a Sprite", async (choice) => {
     await mountDialog(undefined, false, [], undefined, true, "v1.2.3", false);
-    if (choice !== null) fireEvent.click(screen.getByRole("radio", { name: choice }));
+    fireEvent.click(screen.getByRole("radio", { name: choice }));
     fireEvent.click(screen.getByRole("radio", { name: "A Fly Sprite" }));
     expect(screen.getByRole("radio", { name: "Full access" }).getAttribute("aria-checked")).toBe("true");
     fireEvent.click(screen.getByRole("radio", { name: "A machine I run" }));
@@ -307,22 +310,18 @@ describe("the Enroll dialog", () => {
     expect(screen.queryByText("Sandbox on a Fly Sprite needs a passing isolation probe on that runner: update the runner, then switch it to Sandbox once it reports sandbox support.")).toBeNull();
   });
 
-  it.each([["Sandbox", "sandbox"], ["Full access", "native-trusted"]] as const)("requires an explicit %s selection and carries it into the register command", async (label, tier) => {
+  it.each([["Sandbox", "sandbox"], ["Full access", "native-trusted"]] as const)("defaults to Sandbox and carries %s into the register command", async (label, tier) => {
     userEvent.setup();
     const writeText = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
     const { onEnrolled, enrollmentRequests, projects } = await mountDialog(undefined, false, [], undefined, false, "v1.2.3", false);
     const create = await screen.findByRole("button", { name: "Create command" }) as HTMLButtonElement;
-    expect(create.disabled).toBe(true);
-    expect(screen.getByText("Choose Sandbox or Full access to create a command.")).toBeTruthy();
+    await waitFor(() => expect(create.disabled).toBe(false));
     expect(screen.getByRole("radio", { name: "Sandbox" }).getAttribute("aria-disabled")).not.toBe("true");
     expect(screen.getByRole("radio", { name: "Full access" }).getAttribute("aria-disabled")).not.toBe("true");
-    expect(screen.getByRole("radio", { name: "Sandbox" }).getAttribute("aria-checked")).toBe("false");
+    expect(screen.getByRole("radio", { name: "Sandbox" }).getAttribute("aria-checked")).toBe("true");
     expect(screen.getByRole("radio", { name: "Full access" }).getAttribute("aria-checked")).toBe("false");
-    fireEvent.click(create);
-    expect(enrollmentRequests).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("radio", { name: label }));
     await waitFor(() => expect(create.disabled).toBe(false));
-    expect(screen.queryByText("Choose Sandbox or Full access to create a command.")).toBeNull();
     expect(projects.length).toBeGreaterThan(1);
     expect((screen.getByLabelText("Concurrency") as HTMLInputElement).value).toBe("1");
     expect(screen.getByText(/each with its own workspace and agent/)).toBeDefined();
@@ -368,6 +367,7 @@ describe("the Enroll dialog", () => {
     await mountDialog(undefined, true);
     await user.click(await screen.findByRole("button", { name: "Add runner" }));
     await user.click(await screen.findByRole("menuitem", { name: "Manual" }));
+    await user.click(await screen.findByRole("button", { name: "Need manual token, custom concurrency, or a Fly Sprite?" }));
     await user.click(screen.getByRole("radio", { name: "Sandbox" }));
     await user.type(screen.getByLabelText("Name"), "Build host");
     await user.click(screen.getByRole("button", { name: "Create command" }));
@@ -388,13 +388,14 @@ describe("the Enroll dialog", () => {
     expect(screen.getByText(/^No check-in yet · expires /)).toBeDefined();
 
     await user.click(screen.getByRole("button", { name: "Make a new command" }));
+    await user.click(await screen.findByRole("button", { name: "Need manual token, custom concurrency, or a Fly Sprite?" }));
     expect((screen.getByLabelText("Name") as HTMLInputElement).value).toBe("Build host");
-    expect((screen.getByRole("button", { name: "Create command" }) as HTMLButtonElement).disabled).toBe(true);
     expect(document.body.innerHTML).not.toContain(token);
     expect(document.body.innerHTML).not.toContain("detent hub runner register");
     await user.keyboard("{Escape}");
     await user.click(screen.getByRole("button", { name: "Add runner" }));
     await user.click(await screen.findByRole("menuitem", { name: "Manual" }));
+    await user.click(await screen.findByRole("button", { name: "Need manual token, custom concurrency, or a Fly Sprite?" }));
     await user.click(screen.getByRole("radio", { name: "Sandbox" }));
     expect((screen.getByLabelText("Name") as HTMLInputElement).value).toBe("");
   });
@@ -411,6 +412,7 @@ describe("the Enroll dialog", () => {
     const user = userEvent.setup();
     await user.click(await screen.findByRole("button", { name: "Add runner" }));
     await user.click(await screen.findByRole("menuitem", { name: "Manual" }));
+    await user.click(await screen.findByRole("button", { name: "Need manual token, custom concurrency, or a Fly Sprite?" }));
     await user.click(screen.getByRole("radio", { name: "Sandbox" }));
     fireEvent.change(screen.getByLabelText("Name"), { target: { value: name } });
     vi.useFakeTimers();
@@ -545,5 +547,46 @@ describe("the Enroll dialog", () => {
     expect(draft).toContain("all current and future projects in this organization");
     expect(draft).toContain("Fly Sprite or a machine I run");
     expect(enrollmentRequests).not.toHaveBeenCalled();
+  });
+
+  it("opens in quick connect mode with detent connect and advances when a runner checks in", async () => {
+    let runners: FleetRunner[] = [];
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
+      current: "v1.2.3",
+      minimum_runner_version: "1.2.3",
+      runners,
+      usage: { window_ends_at: "", allowances: {} },
+      spend: null,
+    }), { status: 200 })));
+    client = {
+      account: {
+        version: "v1.2.3",
+        organization: { id: "org_build" },
+        organizations: [{ current: true, public_url: "https://hub.example.test" }],
+        actor: { can_manage_runners: true },
+        projects: [{ id: "project_build", name: "Build", can_manage_runners: true }],
+      },
+      http: { origin: "", apiBase: "/api/v2/organizations/org_build", csrfToken: "csrf" },
+      handles: new Map(),
+    } as unknown as ConversationClient;
+    const onConnected = vi.fn<(entry: PendingEnrollment) => void>();
+    function QuickDialog() {
+      const api = useAccountApi();
+      const fleet = useResource(() => api.fleet(), [api]);
+      return <EnrollRunnerDialog open onOpenChange={() => undefined} onEnrolled={vi.fn()} onConnected={onConnected} fleet={fleet} />;
+    }
+    vi.useFakeTimers();
+    render(
+      <ClientContext.Provider value={client}>
+        <QuickDialog />
+      </ClientContext.Provider>,
+    );
+    expect(screen.getByRole("heading", { name: "Connect from your terminal" })).toBeTruthy();
+    expect(document.body.textContent).toContain("detent connect --url https://hub.example.test");
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    runners = [{ ...fleetFixture.runners[0]!, id: "rnr_quick", display_name: "Quick host", has_heartbeat: true } as FleetRunner];
+    await act(() => vi.advanceTimersByTimeAsync(2_000));
+    expect(screen.getByText("Quick host is connected")).toBeTruthy();
+    expect(onConnected).toHaveBeenCalledWith(expect.objectContaining({ id: "rnr_quick", name: "Quick host" }));
   });
 });

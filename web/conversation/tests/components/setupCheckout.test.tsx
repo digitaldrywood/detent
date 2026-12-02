@@ -208,38 +208,22 @@ it("preserves unsaved setup choices and fields through refresh, then saves and s
   await waitFor(() => expect(within(stepper).getByText("example-org/example-project")).toBeTruthy());
   expect(within(stepper).getByText("Runner", { exact: true })).toBeTruthy();
   expect(within(stepper).getByText("Checkout", { exact: true })).toBeTruthy();
-  expect(within(stepper).getByText("Run files", { exact: true })).toBeTruthy();
+  expect(within(stepper).queryByText("Run files", { exact: true })).toBeNull();
   const user = userEvent.setup();
   await user.click(await screen.findByRole("button", { name: /Checkout/ }));
-  const fields = [
-    ["Service id", "service_example"],
-    ["Gateway origin", "https://artifacts.example.com"],
-    ["Publisher token id", "token_example"],
-  ] as const;
   try {
     deferRefresh = true;
     await poll();
     await waitFor(() => expect(refreshStarted).toBe(true));
     await user.click(screen.getByRole("radio", { name: /Create starter files on/ }));
-    await user.click(screen.getByRole("button", { name: /Run files/ }));
-    await user.click(screen.getByRole("radio", { name: "Your bucket and gateway" }));
-    for (const [label, value] of fields) fireEvent.change(screen.getByRole("textbox", { name: label }), { target: { value } });
   } finally {
     await act(async () => finishRefresh());
   }
-  expect((screen.getByRole("radio", { name: "Your bucket and gateway" }) as HTMLInputElement).checked).toBe(true);
-  for (const [label, value] of fields) expect((screen.getByRole("textbox", { name: label }) as HTMLInputElement).value).toBe(value);
-  expect(screen.getByRole("button", { name: "Help for Publisher token id" })).toBeTruthy();
-  await user.click(screen.getByRole("radio", { name: /Keep them on/ }));
-  await user.click(screen.getByRole("button", { name: /Checkout/ }));
   expect((screen.getByRole("radio", { name: /Create starter files on/ }) as HTMLInputElement).checked).toBe(true);
   await user.click(screen.getByRole("button", { name: "Create starter files" }));
   expect(screen.queryByRole("button", { name: "Approve settings" })).toBeNull();
   const saved = await fetch(`${client!.http.origin}${client!.http.apiBase}/projects/proj_beta/onboarding`).then((response) => response.json());
   expect(saved.progress).toMatchObject({ repository: "generate", artifacts: "local", revision: "2" });
-  await user.click(screen.getByRole("button", { name: /Run files/ }));
-  expect((screen.getByRole("radio", { name: /Keep them on/ }) as HTMLInputElement).checked).toBe(true);
-  await user.click(screen.getByRole("radio", { name: "Your bucket and gateway" }));
   const alpha = `${client!.http.origin}${client!.http.apiBase}/projects/proj_alpha/onboarding`;
   const alphaProgress = await fetch(alpha).then((response) => response.json());
   const seed = await fetch(alpha, {
@@ -256,10 +240,6 @@ it("preserves unsaved setup choices and fields through refresh, then saves and s
   expect(document.title).toBe("alpha setup · Detent");
   expect(screen.queryByText("example-org/example-project")).toBeNull();
   await waitFor(() => expect(within(screen.getByRole("list", { name: "Setup steps" })).getByText("example-org/another-project")).toBeTruthy());
-  await user.click(await screen.findByRole("button", { name: /Run files/ }));
-  await waitFor(() => expect((screen.getByRole("radio", { name: /Keep them on/ }) as HTMLInputElement).checked).toBe(true));
-  expect((screen.getByRole("radio", { name: "Your bucket and gateway" }) as HTMLInputElement).checked).toBe(false);
-  expect(screen.queryByRole("textbox", { name: "Publisher token id" })).toBeNull();
 });
 
 it.each(["listed", "typed", "offline", "github"] as const)("binds a %s repository and rejects invalid input", async (state) => {
@@ -457,12 +437,11 @@ it.each([false, true])("enrolls inline when there are no runners and advances wh
   });
   mount();
   expect(await screen.findByRole("region", { name: "Enroll a runner" })).toBeTruthy();
-  expect(screen.getByLabelText("Name")).toBeTruthy();
-  expect(screen.getByRole("button", { name: "Create command" })).toBeTruthy();
+  expect(screen.getByRole("heading", { name: "Connect from your terminal" })).toBeTruthy();
   expect(screen.queryByRole("dialog")).toBeNull();
   if (returnToEnrollment) {
     await userEvent.setup().click(screen.getByRole("button", { name: "Use an existing runner" }));
-    await userEvent.setup().click(screen.getByRole("button", { name: "Enroll a runner" }));
+    await userEvent.setup().click(screen.getByRole("button", { name: "Connect a runner" }));
   }
   connected = true;
   await poll();
@@ -471,7 +450,7 @@ it.each([false, true])("enrolls inline when there are no runners and advances wh
   expect((screen.getByRole("radio", { name: /New build runner/ }) as HTMLInputElement).checked).toBe(true);
 });
 
-it.each([false, true])("saves the run-files default before finishing, preserving prior progress (save fails: %s)", async (fails) => {
+it.each([false, true])("saves the local artifacts default before finishing on Checkout, preserving prior progress (save fails: %s)", async (fails) => {
   const navigate = vi.fn();
   const mount = await mountSetup(navigate);
   const fetch = globalThis.fetch;
@@ -484,14 +463,13 @@ it.each([false, true])("saves the run-files default before finishing, preserving
     const response = await fetch(input, init);
     if (String(input).endsWith("/onboarding") && (!init?.method || init.method === "GET")) {
       const onboarding = await response.json();
-      return Response.json({ ...onboarding, progress: { ...onboarding.progress, doctor: true, provider: true } });
+      return Response.json({ ...onboarding, progress: { ...onboarding.progress, doctor: true, provider: true }, steps: onboarding.steps.map((step: { name: string }) => step.name === "Checkout" ? { ...step, state: "ready" } : step) });
     }
     return response;
   });
   mount();
   const user = userEvent.setup();
-  await user.click(await screen.findByRole("button", { name: /Run files/ }));
-  expect((screen.getByRole("radio", { name: /Keep them on/ }) as HTMLInputElement).checked).toBe(true);
+  await user.click(await screen.findByRole("button", { name: /Checkout/ }));
   await user.click(screen.getByRole("button", { name: "Finish setup" }));
   await waitFor(() => expect(saved).toMatchObject({ artifacts: "local", doctor: true, provider: true }));
   if (fails) {
@@ -517,12 +495,11 @@ it("shows the Ready summary and opens each step from its link", async () => {
     return response;
   });
   const user = userEvent.setup();
-  for (const [link, heading] of [["Change Runner", "Which computer should work on beta?"], ["Change Repository", "Which repository is beta?"], ["View Checkout", "Build runner is preparing example-org/example-project"], ["Change Run files", "Where should run files go?"]]) {
+  for (const [link, heading] of [["Change Runner", "Which computer should work on beta?"], ["Change Repository", "Which repository is beta?"], ["View Checkout", "Build runner is preparing example-org/example-project"]]) {
     const view = mount();
     expect(await screen.findByRole("heading", { level: 1, name: "beta is ready for work" })).toBeTruthy();
     expect(screen.getAllByRole("definition").some((element) => element.textContent === "Build runner")).toBe(true);
     expect(screen.getByText("example-org/example-project", { exact: true })).toBeTruthy();
-    expect(screen.getByText("Kept on Build runner")).toBeTruthy();
     await user.click(screen.getByRole("button", { name: link }));
     expect(screen.getByRole("heading", { level: 1, name: heading })).toBeTruthy();
     view.unmount();
@@ -557,7 +534,7 @@ it.each([
   await user.click(await screen.findByRole("button", { name: /Checkout/ }));
   const rows = within(screen.getByRole("list", { name: "Runner checks" })).getAllByRole("listitem");
   statuses.forEach((status, index) => expect(within(rows[index]!).getByText(status, { exact: true })).toBeTruthy());
-  expect((screen.getByRole("button", { name: /^Continue$/ }) as HTMLButtonElement).disabled).toBe(!ready);
+  expect((screen.getByRole("button", { name: /^Finish setup$/ }) as HTMLButtonElement).disabled).toBe(!ready);
   expect(screen.getByRole("button", { name: "Continue in background" })).toBeTruthy();
   expect(document.body.textContent).not.toMatch(/restart/i);
   if (checks.doctor === "failed") {
@@ -677,22 +654,11 @@ it("explains unlisted repositories, runner enrollment, and run files help popove
   expect((screen.getByRole("button", { name: "Use example-org/unlisted" }) as HTMLButtonElement).disabled).toBe(false);
 
   await user.click(within(steps).getByRole("button", { name: /Runner (ready|action required)/ }));
-  await user.click(screen.getByRole("button", { name: "Enroll a runner" }));
+  await user.click(screen.getByRole("button", { name: "Connect a runner" }));
   const enrollRegion = await screen.findByRole("region", { name: "Enroll a runner" });
+  await user.click(within(enrollRegion).getByRole("button", { name: "Need manual token, custom concurrency, or a Fly Sprite?" }));
   await within(enrollRegion).findByLabelText("Concurrency");
   await expectHelp("Concurrency", "it does not enroll six runners");
   await expectHelp("Projects", "access and routing scope");
   await user.click(screen.getByRole("button", { name: "Use an existing runner" }));
-
-  await user.click(within(steps).getByRole("button", { name: /Run files/ }));
-  const localHelp = screen.getByRole("button", { name: /^Help for Keep them on / });
-  await user.click(localHelp);
-  const localDialog = await screen.findByRole("dialog", { name: /^Help for Keep them on / });
-  expect(localDialog.textContent).toContain("losing it also loses those files");
-  await user.keyboard("{Escape}");
-  await expectHelp("Your bucket and gateway", "you run and pay for");
-  await user.click(screen.getByRole("radio", { name: "Your bucket and gateway" }));
-  await expectHelp("Service id", "does not create storage or check that it works");
-  await expectHelp("Gateway origin", "not the S3 bucket URL");
-  await expectHelp("Publisher token id", "not the secret token itself");
 });
