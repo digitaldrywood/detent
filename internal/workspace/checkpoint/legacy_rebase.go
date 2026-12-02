@@ -384,6 +384,12 @@ func RestoreTransaction(ctx context.Context, path string, checkpoint *Ref) error
 	if _, err := gitexec.WithInput(ctx, path, []string{"GIT_LITERAL_PATHSPECS=1"}, false, index.String(), "update-index", "-z", "--index-info"); err != nil {
 		return err
 	}
+	if _, err := git(ctx, "update-index", "-q", "--refresh"); err != nil {
+		var commandErr *gitexec.CommandError
+		if !errors.As(err, &commandErr) || commandErr.ExitCode != 1 {
+			return err
+		}
+	}
 	if _, err := git(ctx, "update-ref", "--no-deref", "HEAD", t.Head); err != nil {
 		return err
 	}

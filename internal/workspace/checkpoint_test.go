@@ -46,7 +46,7 @@ func TestCheckpointIntendedWork(t *testing.T) {
 			}
 			content := "intended issue work\n"
 			if work == "inherited synthetic fixtures" {
-				data, err := os.ReadFile(filepath.Join("..", "hubserver", "health_email_test.go"))
+				data, err := os.ReadFile(filepath.Join("..", "hubserver", "issue_email_test.go"))
 				if err != nil {
 					t.Fatal(err)
 				}

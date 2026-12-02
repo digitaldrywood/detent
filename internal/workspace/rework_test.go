@@ -726,7 +726,11 @@ func TestLocalGitReworkPreparation(t *testing.T) {
 				}
 			}
 			if test.hookFails {
-				hook := strings.TrimSpace(runGit(t, info.Path, "rev-parse", "--git-path", "hooks/pre-rebase"))
+				hooksDir := filepath.Join(strings.TrimSpace(runGit(t, info.Path, "rev-parse", "--path-format=absolute", "--git-common-dir")), "hooks")
+				if err := os.MkdirAll(hooksDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				hook := filepath.Join(hooksDir, "pre-rebase")
 				if err := os.WriteFile(hook, []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil {
 					t.Fatal(err)
 				}

@@ -373,7 +373,7 @@ func TestLocalGitChangeSourceRefusesUnverifiedRecovery(t *testing.T) {
 	for _, scenario := range []string{"inherited synthetic fixtures", "runtime synthetic checkpoint fixtures", "introduced credential", "inherited credential", "inherited attributes credential", "unsafe intermediate commit"} {
 		t.Run("capture "+scenario, func(t *testing.T) {
 			source := initSourceRepo(t)
-			paths := []string{"internal/hubserver/health_email_test.go", "internal/hubserver/slack_delivery_test.go"}
+			paths := []string{"internal/hubserver/issue_email_test.go", "internal/hubserver/slack_delivery_test.go"}
 			for _, path := range paths {
 				data, err := os.ReadFile(filepath.Join("..", "hubserver", filepath.Base(path)))
 				if err != nil {

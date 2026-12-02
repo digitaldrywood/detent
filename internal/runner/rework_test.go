@@ -30,6 +30,8 @@ import (
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
+	"github.com/digitaldrywood/detent/internal/workspace/checkpoint"
+	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
 )
 
 func TestReworkPreparationOutcome(t *testing.T) {
@@ -352,21 +354,64 @@ func newReworkWorkspace(t *testing.T, source, root string) *workspace.LocalGit {
 
 func publishReworkCheckpoint(t *testing.T, backend *workspace.LocalGit, info workspace.Info, issue workspace.Issue) tracker.NativeCheckpoint {
 	t.Helper()
-	head := strings.TrimSpace(runRunnerGit(t, info.Path, "rev-parse", "HEAD"))
-	base := strings.TrimSpace(runRunnerGit(t, info.Path, "merge-base", "HEAD", "origin/main"))
-	runRunnerGit(t, info.Path, "add", "-A")
-	tree := strings.TrimSpace(runRunnerGit(t, info.Path, "write-tree"))
-	runRunnerGit(t, info.Path, "reset", "-q", "HEAD")
-	commit := strings.TrimSpace(runRunnerGit(t, info.Path, "commit-tree", tree, "-p", head, "-m", "legacy checkpoint"))
-	ref := workspace.CheckpointRefName(issue)
-	runRunnerGit(t, info.Path, "push", "origin", commit+":"+ref)
-	state, err := backend.RecoveryState(t.Context(), info, issue)
+	ctx := t.Context()
+	state, err := backend.RecoveryState(ctx, info, issue)
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkpoint := executionCheckpoint(&state)
-	checkpoint.Storage, checkpoint.Ref, checkpoint.CommitSHA, checkpoint.BaseSHA, checkpoint.TreeSHA = "git_ref", ref, commit, base, tree
-	return checkpoint
+	ref := workspace.CheckpointRefName(issue)
+	var commit, base, tree string
+	if state.RebaseInProgress {
+		tx, err := checkpoint.CaptureTransaction(ctx, info.Path, info.Branch, t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := json.Marshal(tx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		scratch := t.TempDir()
+		manifest := filepath.Join(scratch, "transaction.json")
+		if err := os.WriteFile(manifest, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		digest := strings.TrimSpace(runRunnerGit(t, info.Path, "hash-object", "-w", manifest))
+		indexEnv := "GIT_INDEX_FILE=" + filepath.Join(scratch, "index")
+		git := checkpoint.RefGit(info.Path, indexEnv)
+		if _, err := git(ctx, "read-tree", "--empty"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := git(ctx, "update-index", "--add", "--cacheinfo", "100644,"+digest+",transaction.json"); err != nil {
+			t.Fatal(err)
+		}
+		var alternatives strings.Builder
+		for i, entry := range tx.Index {
+			fmt.Fprintf(&alternatives, "100644 %s\talternatives/%d\x00", entry.Blob, i)
+		}
+		if _, err := gitexec.WithInput(ctx, info.Path, []string{indexEnv}, false, alternatives.String(), "update-index", "-z", "--index-info"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := git(ctx, "read-tree", "--prefix=worktree/", tx.Worktree); err != nil {
+			t.Fatal(err)
+		}
+		wrapper, err := git(ctx, "write-tree")
+		if err != nil {
+			t.Fatal(err)
+		}
+		commit = strings.TrimSpace(runRunnerGit(t, info.Path, "commit-tree", strings.TrimSpace(wrapper), "-p", tx.Head, "-p", tx.Original, "-m", "legacy paused rebase"))
+		base, tree = tx.Onto, digest
+	} else {
+		head := strings.TrimSpace(runRunnerGit(t, info.Path, "rev-parse", "HEAD"))
+		base = strings.TrimSpace(runRunnerGit(t, info.Path, "merge-base", "HEAD", "origin/main"))
+		runRunnerGit(t, info.Path, "add", "-A")
+		tree = strings.TrimSpace(runRunnerGit(t, info.Path, "write-tree"))
+		runRunnerGit(t, info.Path, "reset", "-q", "HEAD")
+		commit = strings.TrimSpace(runRunnerGit(t, info.Path, "commit-tree", tree, "-p", head, "-m", "legacy checkpoint"))
+	}
+	runRunnerGit(t, info.Path, "push", "origin", commit+":"+ref)
+	recorded := executionCheckpoint(&state)
+	recorded.Storage, recorded.Ref, recorded.CommitSHA, recorded.BaseSHA, recorded.TreeSHA = "git_ref", ref, commit, base, tree
+	return recorded
 }
 
 func TestDirtyCheckpointReworkMakesProgress(t *testing.T) {
@@ -1079,11 +1124,13 @@ func TestNativeReworkFinalizesBeforeImmutableEvidence(t *testing.T) {
 				if err != nil || agent.beforeHead != target {
 					t.Fatalf("provider started at %q, want current source %s: %v", agent.beforeHead, target, err)
 				}
-				published := strings.TrimSpace(runRunnerGit(t, remote, "rev-parse", saved.Ref))
-				if published == saved.CommitSHA {
-					t.Fatal("retry did not publish a new checkpoint")
+				if execution.checkpoint == nil || execution.checkpoint.HeadSHA == "" || execution.checkpoint.HeadSHA == saved.CommitSHA {
+					t.Fatalf("retry did not record a new checkpoint: %+v", execution.checkpoint)
 				}
-				runRunnerGit(t, remote, "merge-base", "--is-ancestor", saved.CommitSHA, published)
+				if got := strings.TrimSpace(runRunnerGit(t, remote, "rev-parse", saved.Ref)); got != saved.CommitSHA {
+					t.Fatalf("retired checkpoint ref changed: got %s, want %s", got, saved.CommitSHA)
+				}
+				runRunnerGit(t, agent.request.Workspace, "merge-base", "--is-ancestor", target, execution.checkpoint.HeadSHA)
 				return
 			}
 			if test.checkpointRetry != "" {
@@ -1091,7 +1138,7 @@ func TestNativeReworkFinalizesBeforeImmutableEvidence(t *testing.T) {
 			}
 			if test.resolvedPause {
 				if test.pausedLaterConflict {
-					if !errors.Is(err, ErrNativeRecoveryRequired) || execution.finish != "interrupted" || execution.head != "" || execution.validation != nil || execution.checkpoint == nil || execution.checkpoint.WorktreeState != "dirty" {
+					if err != nil || execution.finish != "succeeded" || execution.head != "" || execution.validation != nil || execution.checkpoint == nil || execution.checkpoint.WorktreeState != "dirty" {
 						t.Fatalf("later conflict lost recoverable source or published it: %v, %+v", err, execution)
 					}
 					if got := strings.TrimSpace(runRunnerGit(t, info.Path, "diff", "--name-only", "--diff-filter=U")); got != "later-one.md" {

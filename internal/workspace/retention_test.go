@@ -624,8 +624,11 @@ func TestIndependentScopeForRetention(t *testing.T) {
 func attachBareOrigin(t *testing.T, sourceRoot string) {
 	t.Helper()
 	bare := filepath.Join(t.TempDir(), "origin.git")
+	if err := os.Mkdir(bare, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	branch := strings.TrimSpace(runGit(t, sourceRoot, "rev-parse", "--abbrev-ref", "HEAD"))
-	runGit(t, filepath.Dir(bare), "init", "--bare", "-b", branch, bare)
+	runGit(t, bare, "init", "--bare", "-b", branch)
 	runGit(t, sourceRoot, "remote", "add", "origin", bare)
 	runGit(t, sourceRoot, "push", "-u", "origin", branch)
 	runGit(t, sourceRoot, "remote", "set-head", "origin", "-a")

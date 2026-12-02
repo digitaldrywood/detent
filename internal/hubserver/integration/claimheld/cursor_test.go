@@ -69,13 +69,38 @@ func (f heldFixture) scanAs(t *testing.T, r hubfixture.Runner, session string) (
 	return lease, response
 }
 
+func (f heldFixture) createNoDispatch(t *testing.T, title string) tracker.NativeIssue {
+	t.Helper()
+	priority := 0
+	draft := tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: "create-" + title}, Title: title, Body: hubfixture.IssueBody() + "\n\ndetent:no-dispatch", State: "Todo", Priority: &priority}
+	response := f.Request(t, http.MethodPost, f.Base+"/work-items", draft)
+	if response.Code == http.StatusConflict {
+		var challenge struct {
+			Token   string `json:"challenge_token"`
+			Matches []struct {
+				Number int `json:"number"`
+			} `json:"possible_duplicates"`
+		}
+		hubfixture.Decode(t, response, &challenge)
+		draft.ChallengeToken = challenge.Token
+		for _, match := range challenge.Matches {
+			draft.NotDuplicateOf = append(draft.NotDuplicateOf, match.Number)
+		}
+		response = f.Request(t, http.MethodPost, f.Base+"/work-items", draft)
+	}
+	hubfixture.RequireStatus(t, response, http.StatusOK)
+	var issue tracker.NativeIssue
+	hubfixture.Decode(t, response, &issue)
+	return issue
+}
+
 func TestScanCursorProgressesPastHydrationRefusals(t *testing.T) {
 	t.Parallel()
 	const refused = 230
 	h := hubfixture.Open(t, hubfixture.Config{})
 	f := newHeldProject(t, h, "", hubserver.HostedProjectStates())
 	for index := range refused {
-		f.createIn(t, fmt.Sprintf("Unreviewed landing %d", index), 0, "Merging")
+		f.createNoDispatch(t, fmt.Sprintf("Hydration refused %d", index))
 	}
 	target := f.create(t, "Eligible after the landing prefix", 3)
 	other := f.enroll(t)
@@ -118,7 +143,7 @@ func TestScanCursorProgressesPastHydrationRefusals(t *testing.T) {
 	}
 	tenant := newHeldProject(t, h, hubfixture.Secondary, hubserver.HostedProjectStates())
 	for index := range 5 {
-		tenant.createIn(t, fmt.Sprintf("Tenant landing %d", index), 0, "Merging")
+		tenant.createNoDispatch(t, fmt.Sprintf("Tenant refused %d", index))
 	}
 	tenant.scanAs(t, tenant.runner, "tenant-runner")
 	if after, _ := f.cursor(t, f.runner); after != before {

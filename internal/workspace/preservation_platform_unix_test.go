@@ -77,10 +77,11 @@ func TestLocalGitCleanupChecksRemovalHooks(t *testing.T) {
 			if err := os.WriteFile(shell, []byte(script), 0o700); err != nil {
 				t.Fatal(err)
 			}
+			wantCacheProg := toolcache.ManagedEnvironment(ctx)["GOCACHEPROG"]
 			backend, err := NewLocalGit(LocalGitOptions{
 				Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: source, AutoBranch: true,
 				Logger: slog.New(slog.NewTextHandler(t.Output(), nil)),
-				Hooks:  Hooks{Shell: shell, BeforeRemove: "test \"$GOCACHE\" = " + shellQuote(cacheRoot) + " && touch " + shellQuote(trace) + " && printf 'hook work' > README.md"},
+				Hooks:  Hooks{Shell: shell, BeforeRemove: "test \"$GOCACHEPROG\" = " + shellQuote(wantCacheProg) + " && test \"$GOCACHE\" != " + shellQuote(cacheRoot) + " && touch " + shellQuote(trace) + " && printf 'hook work' > README.md"},
 			})
 			if err != nil {
 				t.Fatal(err)

@@ -73,11 +73,11 @@ func reworkWorktreeDirty(ctx context.Context, path string) (bool, error) {
 }
 
 func reworkHasUnstagedChanges(ctx context.Context, path string) (bool, error) {
-	unstaged, err := runGitAt(ctx, path, "diff", "--ignore-submodules=none", "--name-only", "-z")
+	unstaged, err := runGitAtWithEnv(ctx, path, []string{"GIT_OPTIONAL_LOCKS=0"}, "diff", "--ignore-submodules=none", "--name-only", "-z")
 	if err != nil || unstaged != "" {
 		return unstaged != "", err
 	}
-	untracked, err := runGitAt(ctx, path, "ls-files", "--others", "--exclude-standard", "-z")
+	untracked, err := runGitAtWithEnv(ctx, path, []string{"GIT_OPTIONAL_LOCKS=0"}, "ls-files", "--others", "--exclude-standard", "-z")
 	return untracked != "", err
 }
 
@@ -2216,7 +2216,7 @@ func (l *LocalGit) verifyReworkBranch(ctx context.Context, info Info, issue Issu
 }
 
 func reworkConflictPaths(ctx context.Context, path string) ([]string, error) {
-	output, err := runGitAt(ctx, path, "diff", "--name-only", "--diff-filter=U", "-z")
+	output, err := runGitAtWithEnv(ctx, path, []string{"GIT_OPTIONAL_LOCKS=0"}, "diff", "--name-only", "--diff-filter=U", "-z")
 	if err != nil {
 		return nil, err
 	}
