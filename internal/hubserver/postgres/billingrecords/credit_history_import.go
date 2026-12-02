@@ -1,4 +1,4 @@
-package postgres
+package billingrecords
 
 import (
 	"bytes"
@@ -18,9 +18,9 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
-	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/conversationrecords"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/neutralimport"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgcore"
 	"github.com/digitaldrywood/detent/internal/mutation"
 	"github.com/digitaldrywood/detent/internal/storagecatalog"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -64,7 +64,7 @@ var creditHistoryImportTables = []creditHistoryImportTable{
 	{name: "ai_credit_transactions", keys: []string{"id"}},
 }
 
-func (r *Repository) ImportCreditHistory(ctx context.Context, source CreditHistoryImportSource) (CreditHistoryImportResult, error) {
+func ImportCreditHistory(ctx context.Context, host ImportHost, source CreditHistoryImportSource) (CreditHistoryImportResult, error) {
 	if source.CopyPath != "" {
 		return CreditHistoryImportResult{}, neutralimport.ErrInvalid
 	}
@@ -74,7 +74,7 @@ func (r *Repository) ImportCreditHistory(ctx context.Context, source CreditHisto
 		return result, errors.New("invalid credit history import source")
 	}
 	if source.Schema == nil {
-		source.Schema = schemaFromCatalog(source.Catalog)
+		source.Schema = SchemaFromCatalog(source.Catalog)
 	}
 	source.Source.Schema = "hub_copy"
 	if _, err := source.Catalog.Bind(source.Source, source.Schema); err != nil {
@@ -94,40 +94,40 @@ func (r *Repository) ImportCreditHistory(ctx context.Context, source CreditHisto
 		if err := validateNeutralCreditHistory(ctx, source); err != nil {
 			return err
 		}
-		if err := r.PinVerifiedNeutralImport(ctx, bundle, source.Objects); err != nil {
+		if err := host.PinVerifiedNeutralImport(ctx, bundle, source.Objects); err != nil {
 			return err
 		}
 		var err error
-		completed, result, err = r.beginCreditHistoryImport(ctx, organization, source.Source.Schema, snapshotID, catalogDigest)
+		completed, result, err = beginCreditHistoryImport(ctx, host, organization, source.Source.Schema, snapshotID, catalogDigest)
 		if err != nil || completed {
 			return err
 		}
-		return r.importCreditHistoryCopy(ctx, snapshotID, source, organization, &result)
+		return importCreditHistoryCopy(ctx, host, snapshotID, source, organization, &result)
 	})
 
 	if err != nil || completed {
 		return result, err
 	}
-	if err := r.advanceCreditTransactionSequence(ctx, organization); err != nil {
+	if err := advanceCreditTransactionSequence(ctx, host, organization); err != nil {
 		return result, err
 	}
-	if err := r.completeCreditHistoryImport(ctx, organization, source.Source.Schema, snapshotID, catalogDigest, result); err != nil {
+	if err := completeCreditHistoryImport(ctx, host, organization, source.Source.Schema, snapshotID, catalogDigest, result); err != nil {
 		return result, err
 	}
 	return result, nil
 }
 
-func (r *Repository) beginCreditHistoryImport(ctx context.Context, organization tracker.OrganizationID, sourceSchema, snapshotID, catalogDigest string) (bool, CreditHistoryImportResult, error) {
+func beginCreditHistoryImport(ctx context.Context, host ImportHost, organization tracker.OrganizationID, sourceSchema, snapshotID, catalogDigest string) (bool, CreditHistoryImportResult, error) {
 	var completed bool
 	var result CreditHistoryImportResult
-	err := r.transaction(ctx, organization, corestore.Background, false, func(s *session) error {
-		if _, err := s.db.Exec(ctx, `INSERT INTO credit_history_imports(organization_id,source_schema,snapshot_id,catalog_digest) VALUES($1,$2,$3,$4) ON CONFLICT(organization_id) DO NOTHING`, organization, sourceSchema, snapshotID, catalogDigest); err != nil {
-			return mapError(ctx, err)
+	err := host.Transaction(ctx, organization, false, func(tx pgcore.Transaction, _ CostImportSessionHost) error {
+		if _, err := tx.DB.Exec(ctx, `INSERT INTO credit_history_imports(organization_id,source_schema,snapshot_id,catalog_digest) VALUES($1,$2,$3,$4) ON CONFLICT(organization_id) DO NOTHING`, organization, sourceSchema, snapshotID, catalogDigest); err != nil {
+			return pgcore.MapError(ctx, err)
 		}
 		var storedSchema, storedSnapshot, storedCatalog string
-		err := s.db.QueryRow(ctx, `SELECT source_schema,snapshot_id,catalog_digest,completed,account_rows,pack_rows,transaction_rows FROM credit_history_imports WHERE organization_id=$1`, organization).Scan(&storedSchema, &storedSnapshot, &storedCatalog, &completed, &result.Accounts, &result.Packs, &result.Transactions)
+		err := tx.DB.QueryRow(ctx, `SELECT source_schema,snapshot_id,catalog_digest,completed,account_rows,pack_rows,transaction_rows FROM credit_history_imports WHERE organization_id=$1`, organization).Scan(&storedSchema, &storedSnapshot, &storedCatalog, &completed, &result.Accounts, &result.Packs, &result.Transactions)
 		if err != nil {
-			return mapError(ctx, err)
+			return pgcore.MapError(ctx, err)
 		}
 		if storedSchema != sourceSchema || storedSnapshot != snapshotID || storedCatalog != catalogDigest {
 			return mutation.ErrConflict
@@ -137,11 +137,11 @@ func (r *Repository) beginCreditHistoryImport(ctx context.Context, organization 
 	return completed, result, err
 }
 
-func (r *Repository) completeCreditHistoryImport(ctx context.Context, organization tracker.OrganizationID, sourceSchema, snapshotID, catalogDigest string, result CreditHistoryImportResult) error {
-	return r.transaction(ctx, organization, corestore.Background, false, func(s *session) error {
-		written, err := s.db.Exec(ctx, `UPDATE credit_history_imports SET completed=true,account_rows=$5,pack_rows=$6,transaction_rows=$7 WHERE organization_id=$1 AND source_schema=$2 AND snapshot_id=$3 AND catalog_digest=$4 AND (NOT completed OR (account_rows=$5 AND pack_rows=$6 AND transaction_rows=$7))`, organization, sourceSchema, snapshotID, catalogDigest, result.Accounts, result.Packs, result.Transactions)
+func completeCreditHistoryImport(ctx context.Context, host ImportHost, organization tracker.OrganizationID, sourceSchema, snapshotID, catalogDigest string, result CreditHistoryImportResult) error {
+	return host.Transaction(ctx, organization, false, func(tx pgcore.Transaction, _ CostImportSessionHost) error {
+		written, err := tx.DB.Exec(ctx, `UPDATE credit_history_imports SET completed=true,account_rows=$5,pack_rows=$6,transaction_rows=$7 WHERE organization_id=$1 AND source_schema=$2 AND snapshot_id=$3 AND catalog_digest=$4 AND (NOT completed OR (account_rows=$5 AND pack_rows=$6 AND transaction_rows=$7))`, organization, sourceSchema, snapshotID, catalogDigest, result.Accounts, result.Packs, result.Transactions)
 		if err != nil {
-			return mapError(ctx, err)
+			return pgcore.MapError(ctx, err)
 		}
 		count := written.RowsAffected()
 		if count != 1 {
@@ -151,7 +151,7 @@ func (r *Repository) completeCreditHistoryImport(ctx context.Context, organizati
 	})
 }
 
-func (r *Repository) importCreditHistoryCopy(ctx context.Context, copyHash string, source CreditHistoryImportSource, organization tracker.OrganizationID, result *CreditHistoryImportResult) error {
+func importCreditHistoryCopy(ctx context.Context, host ImportHost, copyHash string, source CreditHistoryImportSource, organization tracker.OrganizationID, result *CreditHistoryImportResult) error {
 	binding, err := source.Catalog.Bind(source.Source, source.Schema)
 	if err != nil {
 		return err
@@ -184,7 +184,7 @@ func (r *Repository) importCreditHistoryCopy(ctx context.Context, copyHash strin
 						}
 					}
 				}
-				if err := r.importCreditHistoryRow(ctx, organization, copyHash, table.name, row, reason); err != nil {
+				if err := importCreditHistoryRow(ctx, host, organization, copyHash, table.name, row, reason); err != nil {
 					return fmt.Errorf("write %s import row %d: %w", table.name, row.id, err)
 				}
 				*creditHistoryCount(result, table.name)++
@@ -208,7 +208,7 @@ func creditHistoryCount(result *CreditHistoryImportResult, table string) *int64 
 	}
 }
 
-func (r *Repository) importCreditHistoryRow(ctx context.Context, organization tracker.OrganizationID, copyHash, table string, row creditHistorySourceRow, reason billingstore.AuditReference) error {
+func importCreditHistoryRow(ctx context.Context, host ImportHost, organization tracker.OrganizationID, copyHash, table string, row creditHistorySourceRow, reason billingstore.AuditReference) error {
 	encoded, err := json.Marshal(struct {
 		Snapshot string
 		Table    string
@@ -225,9 +225,9 @@ func (r *Repository) importCreditHistoryRow(ctx context.Context, organization tr
 	if value, ok := row.value["recorded_at"]; ok {
 		createdAt = time.UnixMicro(value.Integer).UTC()
 	}
-	return r.transaction(ctx, organization, corestore.Background, false, func(s *session) error {
+	return host.Transaction(ctx, organization, false, func(tx pgcore.Transaction, _ CostImportSessionHost) error {
 		var previousSnapshot, previousHash string
-		err := s.db.QueryRow(ctx, `SELECT snapshot_id,request_hash FROM credit_history_import_rows WHERE organization_id=$1 AND source_table=$2 AND source_row_id=$3`, organization, table, row.id).Scan(&previousSnapshot, &previousHash)
+		err := tx.DB.QueryRow(ctx, `SELECT snapshot_id,request_hash FROM credit_history_import_rows WHERE organization_id=$1 AND source_table=$2 AND source_row_id=$3`, organization, table, row.id).Scan(&previousSnapshot, &previousHash)
 		if err == nil {
 			if previousSnapshot != copyHash || previousHash != requestHash {
 				return mutation.ErrConflict
@@ -235,17 +235,17 @@ func (r *Repository) importCreditHistoryRow(ctx context.Context, organization tr
 			return nil
 		}
 		if !errors.Is(err, pgx.ErrNoRows) {
-			return mapError(ctx, err)
+			return pgcore.MapError(ctx, err)
 		}
 		switch table {
 		case "ai_credit_accounts":
 			account := billingstore.CreditAccount{OrganizationID: organization, Mode: row.value["mode"].Text, BalanceMicros: row.value["balance_micros"].Integer, AutoEnabled: row.value["auto_enabled"].Boolean, ThresholdCents: row.value["threshold_cents"].Integer, PriceID: row.value["price_id"].Text, PaymentMethod: row.value["payment_method"].Text, Failure: row.value["failure"].Text}
-			if err := s.CreateBillingCreditAccount(ctx, account); err != nil {
+			if err := CreateBillingCreditAccount(ctx, tx, account); err != nil {
 				return err
 			}
 		case "ai_credit_packs":
 			pack := billingstore.CreditPack{OrganizationID: organization, PriceID: row.value["price_id"].Text, Mode: row.value["mode"].Text, USDCents: row.value["usd_cents"].Integer}
-			if err := s.CreateCreditPack(ctx, pack); err != nil {
+			if err := CreateCreditPack(ctx, tx, pack); err != nil {
 				return err
 			}
 		case "ai_credit_transactions":
@@ -261,22 +261,22 @@ func (r *Repository) importCreditHistoryRow(ctx context.Context, organization tr
 			if err := validateCreditKind(row.value["kind"].Text); err != nil {
 				return err
 			}
-			if _, err := s.db.Exec(ctx, `INSERT INTO ai_credit_transactions(organization_id,id,mode,source,amount_micros,included_amount_micros,kind,actor,recorded_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`, organization, id, row.value["mode"].Text, row.value["source"].Text, row.value["amount_micros"].Integer, row.value["included_amount_micros"].Integer, row.value["kind"].Text, row.value["actor"].Text, recordedAt); err != nil {
-				return mapError(ctx, err)
+			if _, err := tx.DB.Exec(ctx, `INSERT INTO ai_credit_transactions(organization_id,id,mode,source,amount_micros,included_amount_micros,kind,actor,recorded_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`, organization, id, row.value["mode"].Text, row.value["source"].Text, row.value["amount_micros"].Integer, row.value["included_amount_micros"].Integer, row.value["kind"].Text, row.value["actor"].Text, recordedAt); err != nil {
+				return pgcore.MapError(ctx, err)
 			}
 			if reason.Key != "" {
 				if reason.ArchiveReference().Validate(string(organization)) != nil {
 					return billingstore.ErrInvalidAmount
 				}
-				if _, err := s.db.Exec(ctx, `INSERT INTO ai_credit_reason_references(organization_id,mode,source,binding_id,customer_owned,object_key,sha256,compressed_bytes,content_bytes,codec,format_version,kind,retention) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`, organization, row.value["mode"].Text, row.value["source"].Text, reason.BindingID, reason.CustomerOwned, reason.Key, reason.SHA256, reason.CompressedBytes, reason.ContentBytes, reason.Codec, reason.FormatVersion, reason.Kind, reason.Retention); err != nil {
-					return mapError(ctx, err)
+				if _, err := tx.DB.Exec(ctx, `INSERT INTO ai_credit_reason_references(organization_id,mode,source,binding_id,customer_owned,object_key,sha256,compressed_bytes,content_bytes,codec,format_version,kind,retention) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`, organization, row.value["mode"].Text, row.value["source"].Text, reason.BindingID, reason.CustomerOwned, reason.Key, reason.SHA256, reason.CompressedBytes, reason.ContentBytes, reason.Codec, reason.FormatVersion, reason.Kind, reason.Retention); err != nil {
+					return pgcore.MapError(ctx, err)
 				}
 			}
 		default:
 			return storagecatalog.ErrUnmapped
 		}
-		_, err = s.db.Exec(ctx, `INSERT INTO credit_history_import_rows(organization_id,snapshot_id,source_table,source_row_id,request_hash,created_at) VALUES($1,$2,$3,$4,$5,$6)`, organization, copyHash, table, row.id, requestHash, createdAt)
-		return mapError(ctx, err)
+		_, err = tx.DB.Exec(ctx, `INSERT INTO credit_history_import_rows(organization_id,snapshot_id,source_table,source_row_id,request_hash,created_at) VALUES($1,$2,$3,$4,$5,$6)`, organization, copyHash, table, row.id, requestHash, createdAt)
+		return pgcore.MapError(ctx, err)
 	})
 }
 
@@ -308,9 +308,9 @@ func prepareCreditHistoryReason(ctx context.Context, objects attachment.DetailSt
 	return billingstore.AuditReferenceFromArchive(reference), nil
 }
 
-func (r *Repository) advanceCreditTransactionSequence(ctx context.Context, organization tracker.OrganizationID) error {
-	return r.transaction(ctx, organization, corestore.Background, false, func(s *session) error {
-		_, err := s.db.Exec(ctx, `SELECT advance_imported_credit_transaction_id(COALESCE((SELECT max(id) FROM ai_credit_transactions),0))`)
-		return mapError(ctx, err)
+func advanceCreditTransactionSequence(ctx context.Context, host ImportHost, organization tracker.OrganizationID) error {
+	return host.Transaction(ctx, organization, false, func(tx pgcore.Transaction, _ CostImportSessionHost) error {
+		_, err := tx.DB.Exec(ctx, `SELECT advance_imported_credit_transaction_id(COALESCE((SELECT max(id) FROM ai_credit_transactions),0))`)
+		return pgcore.MapError(ctx, err)
 	})
 }

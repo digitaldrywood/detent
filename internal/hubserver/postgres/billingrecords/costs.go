@@ -1,16 +1,13 @@
-package postgres
+package billingrecords
 
 import (
 	"bytes"
 	"cmp"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"reflect"
 	"slices"
-	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -19,44 +16,32 @@ import (
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/budget"
 	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgcore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/runnerevents"
 	"github.com/digitaldrywood/detent/internal/mutation"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/usagecost"
 )
 
-const costPeriodLayout = "2006-01-02T15:04:05.000000000Z"
-
-func costIdentity(values ...string) string {
-	var raw []byte
-	for _, value := range values {
-		raw = strconv.AppendInt(raw, int64(len(value)), 10)
-		raw = append(raw, ':')
-		raw = append(raw, value...)
-	}
-	digest := sha256.Sum256(raw)
-	return hex.EncodeToString(digest[:])
-}
-
-func (s *session) BillingCostRevision(ctx context.Context, source billingstore.CostSource) (billingstore.CostRevision, error) {
+func BillingCostRevision(ctx context.Context, tx pgcore.Transaction, source billingstore.CostSource) (billingstore.CostRevision, error) {
 	key := costIdentity(source.Provider, source.ProviderAccount, source.SourceID, source.From.UTC().Format(costPeriodLayout), source.To.UTC().Format(costPeriodLayout))
 	var result billingstore.CostRevision
 	var received string
 	r := &result.Reference
-	err := s.db.QueryRow(ctx, `SELECT s.project_id,s.revision,r.received_at,r.binding_id,r.customer_owned,r.object_key,r.sha256,r.compressed_bytes,r.content_bytes,r.codec,r.format_version,r.kind,r.retention FROM cost_sources s JOIN cost_observation_revisions r ON r.organization_id=s.organization_id AND r.source_key=s.source_key AND r.revision=s.revision WHERE s.organization_id=$1 AND s.source_key=$2`, s.organization, key).Scan(&result.ProjectID, &result.Revision, &received, &r.BindingID, &r.CustomerOwned, &r.Key, &r.SHA256, &r.CompressedBytes, &r.ContentBytes, &r.Codec, &r.FormatVersion, &r.Kind, &r.Retention)
+	err := tx.DB.QueryRow(ctx, `SELECT s.project_id,s.revision,r.received_at,r.binding_id,r.customer_owned,r.object_key,r.sha256,r.compressed_bytes,r.content_bytes,r.codec,r.format_version,r.kind,r.retention FROM cost_sources s JOIN cost_observation_revisions r ON r.organization_id=s.organization_id AND r.source_key=s.source_key AND r.revision=s.revision WHERE s.organization_id=$1 AND s.source_key=$2`, tx.Organization, key).Scan(&result.ProjectID, &result.Revision, &received, &r.BindingID, &r.CustomerOwned, &r.Key, &r.SHA256, &r.CompressedBytes, &r.ContentBytes, &r.Codec, &r.FormatVersion, &r.Kind, &r.Retention)
 	if err != nil {
-		return result, mapError(ctx, err)
+		return result, pgcore.MapError(ctx, err)
 	}
 	result.ReceivedAt, err = time.Parse(costPeriodLayout, received)
 	return result, err
 }
 
-func (s *session) BillingMonthlySpend(ctx context.Context, project tracker.ProjectID, month time.Time) (budget.MonthlySpend, error) {
+func BillingMonthlySpend(ctx context.Context, tx pgcore.Transaction, project tracker.ProjectID, month time.Time) (budget.MonthlySpend, error) {
 	month = month.UTC()
 	month = time.Date(month.Year(), month.Month(), 1, 0, 0, 0, 0, time.UTC)
-	rows, err := s.db.Query(ctx, `SELECT bucket, GREATEST(amount_micros,0)::bigint FROM cost_monthly_totals WHERE organization_id=$1 AND project_id=$2 AND month=$3 AND currency='USD' AND bucket IN ('luna_api','runner_api','sprite_infrastructure')`, s.organization, project, month)
+	rows, err := tx.DB.Query(ctx, `SELECT bucket, GREATEST(amount_micros,0)::bigint FROM cost_monthly_totals WHERE organization_id=$1 AND project_id=$2 AND month=$3 AND currency='USD' AND bucket IN ('luna_api','runner_api','sprite_infrastructure')`, tx.Organization, project, month)
 	if err != nil {
-		return budget.MonthlySpend{}, mapError(ctx, err)
+		return budget.MonthlySpend{}, pgcore.MapError(ctx, err)
 	}
 	defer rows.Close()
 	var spend budget.MonthlySpend
@@ -78,35 +63,35 @@ func (s *session) BillingMonthlySpend(ctx context.Context, project tracker.Proje
 	return spend, rows.Err()
 }
 
-func (s *session) RecordBillingCost(ctx context.Context, record billingstore.CostObservation) (bool, error) {
-	results, err := s.RecordBillingCosts(ctx, []billingstore.CostObservation{record})
+func RecordBillingCost(ctx context.Context, tx pgcore.Transaction, record billingstore.CostObservation) (bool, error) {
+	results, err := RecordBillingCosts(ctx, tx, []billingstore.CostObservation{record})
 	if err != nil {
 		return false, err
 	}
 	return results[0], nil
 }
 
-func (s *session) RecordBillingCosts(ctx context.Context, records []billingstore.CostObservation) ([]bool, error) {
-	return s.recordBillingCosts(ctx, records, nil)
+func RecordBillingCosts(ctx context.Context, tx pgcore.Transaction, records []billingstore.CostObservation) ([]bool, error) {
+	return RecordBillingCostsWithStates(ctx, tx, records, nil)
 }
 
-func (s *session) recordBillingCosts(ctx context.Context, records []billingstore.CostObservation, states map[string]*runnerevents.CostState) ([]bool, error) {
+func RecordBillingCostsWithStates(ctx context.Context, tx pgcore.Transaction, records []billingstore.CostObservation, states map[string]*runnerevents.CostState) ([]bool, error) {
 	if len(records) < 1 || len(records) > 128 {
 		return nil, billingstore.ErrInvalidUsage
 	}
 	keys := make([]string, 0, len(records)*2)
 	for _, record := range records {
-		if err := s.validateBillingCost(record); err != nil {
+		if err := ValidateBillingCost(tx, record); err != nil {
 			return nil, err
 		}
 		o := record.Observation
 		key := costIdentity(o.Provider, o.ProviderAccount, o.SourceID, o.From.UTC().Format(costPeriodLayout), o.To.UTC().Format(costPeriodLayout))
-		keys = append(keys, costIdentity(string(s.organization), "source", key), costIdentity(string(s.organization), "resource", o.Provider, o.ProviderAccount, o.ResourceID, o.Bucket, o.Metric))
+		keys = append(keys, costIdentity(string(tx.Organization), "source", key), costIdentity(string(tx.Organization), "resource", o.Provider, o.ProviderAccount, o.ResourceID, o.Bucket, o.Metric))
 	}
 	slices.Sort(keys)
 	for _, key := range slices.Compact(keys) {
-		if _, err := s.db.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, key); err != nil {
-			return nil, mapError(ctx, err)
+		if _, err := tx.DB.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, key); err != nil {
+			return nil, pgcore.MapError(ctx, err)
 		}
 	}
 	results := make([]bool, len(records))
@@ -116,7 +101,7 @@ func (s *session) recordBillingCosts(ctx context.Context, records []billingstore
 		if record.Observation.AmountMicros != nil && !record.Observation.Voided {
 			amount = *record.Observation.AmountMicros
 		}
-		applied, changes, err := s.recordBillingCost(ctx, record, amount, states)
+		applied, changes, err := recordBillingCost(ctx, tx, record, amount, states)
 		if err != nil {
 			return nil, err
 		}
@@ -136,9 +121,9 @@ func (s *session) recordBillingCosts(ctx context.Context, records []billingstore
 		return cmp.Compare(a.currency, b.currency)
 	})
 	for _, delta := range deltas {
-		_, err := s.db.Exec(ctx, `INSERT INTO cost_monthly_totals (organization_id,project_id,month,bucket,currency,amount_micros) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (organization_id,project_id,month,bucket,currency) DO UPDATE SET amount_micros=cost_monthly_totals.amount_micros+EXCLUDED.amount_micros`, s.organization, delta.project, delta.month, delta.bucket, delta.currency, delta.amount)
+		_, err := tx.DB.Exec(ctx, `INSERT INTO cost_monthly_totals (organization_id,project_id,month,bucket,currency,amount_micros) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (organization_id,project_id,month,bucket,currency) DO UPDATE SET amount_micros=cost_monthly_totals.amount_micros+EXCLUDED.amount_micros`, tx.Organization, delta.project, delta.month, delta.bucket, delta.currency, delta.amount)
 		if err != nil {
-			return nil, mapError(ctx, err)
+			return nil, pgcore.MapError(ctx, err)
 		}
 	}
 	return results, nil
@@ -152,8 +137,8 @@ type costMonthlyDelta struct {
 	amount   int64
 }
 
-func (s *session) validateBillingCost(record billingstore.CostObservation) error {
-	if err := s.checkOrganization(record.OrganizationID); err != nil {
+func ValidateBillingCost(tx pgcore.Transaction, record billingstore.CostObservation) error {
+	if err := tx.CheckOrganization(record.OrganizationID); err != nil {
 		return err
 	}
 	o := record.Observation
@@ -161,15 +146,15 @@ func (s *session) validateBillingCost(record billingstore.CostObservation) error
 	if err != nil {
 		return billingstore.ErrInvalidUsage
 	}
-	archive, _, err := attachment.PrepareArchive(string(s.organization), 1, bytes.NewReader(raw))
+	archive, _, err := attachment.PrepareArchive(string(tx.Organization), 1, bytes.NewReader(raw))
 	if err != nil || archive.SHA256 != record.Reference.SHA256 || archive.UncompressedSize != record.Reference.ContentBytes || archive.CompressedSize != record.Reference.CompressedBytes {
 		return billingstore.ErrInvalidUsage
 	}
-	return s.validateBillingCostFields(record)
+	return validateBillingCostFields(tx, record)
 }
 
-func (s *session) validateStoredBillingCost(record billingstore.CostObservation) error {
-	if err := s.checkOrganization(record.OrganizationID); err != nil {
+func ValidateStoredBillingCost(tx pgcore.Transaction, record billingstore.CostObservation) error {
+	if err := tx.CheckOrganization(record.OrganizationID); err != nil {
 		return err
 	}
 	content, verified := record.Stored.Content(record.Reference.ArchiveReference())
@@ -177,12 +162,12 @@ func (s *session) validateStoredBillingCost(record billingstore.CostObservation)
 	if !verified || json.Unmarshal(content, &stored) != nil || !reflect.DeepEqual(stored, record.Observation) {
 		return billingstore.ErrInvalidUsage
 	}
-	return s.validateBillingCostFields(record)
+	return validateBillingCostFields(tx, record)
 }
 
-func (s *session) validateBillingCostFields(record billingstore.CostObservation) error {
+func validateBillingCostFields(tx pgcore.Transaction, record billingstore.CostObservation) error {
 	o := record.Observation
-	if record.Reference.ArchiveReference().Validate(string(s.organization)) != nil || record.ReceivedAt.IsZero() || o.Revision < 1 || o.Provider == "" || o.ProviderAccount == "" || o.SourceID == "" || o.ResourceID == "" || o.Bucket == "" || o.Metric == "" || o.Currency == "" {
+	if record.Reference.ArchiveReference().Validate(string(tx.Organization)) != nil || record.ReceivedAt.IsZero() || o.Revision < 1 || o.Provider == "" || o.ProviderAccount == "" || o.SourceID == "" || o.ResourceID == "" || o.Bucket == "" || o.Metric == "" || o.Currency == "" {
 		return billingstore.ErrInvalidUsage
 	}
 	if o.AmountMicros != nil && (*o.AmountMicros < -1e15 || *o.AmountMicros > 1e15) {
@@ -192,7 +177,7 @@ func (s *session) validateBillingCostFields(record billingstore.CostObservation)
 	return err
 }
 
-func (s *session) BillingCostConflict(ctx context.Context, records []billingstore.CostObservation) (bool, error) {
+func BillingCostConflict(ctx context.Context, tx pgcore.Transaction, records []billingstore.CostObservation) (bool, error) {
 	if len(records) == 0 {
 		return false, nil
 	}
@@ -203,7 +188,7 @@ func (s *session) BillingCostConflict(ctx context.Context, records []billingstor
 	keys := make([]string, 0, len(records))
 	want := make(map[string]expected, len(records))
 	for _, record := range records {
-		if err := s.checkOrganization(record.OrganizationID); err != nil {
+		if err := tx.CheckOrganization(record.OrganizationID); err != nil {
 			return false, err
 		}
 		o := record.Observation
@@ -211,9 +196,9 @@ func (s *session) BillingCostConflict(ctx context.Context, records []billingstor
 		keys = append(keys, key)
 		want[key] = expected{revision: o.Revision, hash: record.Reference.SHA256, attribution: costIdentity(string(record.ProjectID), o.ResourceID, o.Bucket, o.Metric, o.Unit, o.Currency, o.AttemptID, o.WorkItemID, o.Model, o.UsageKind, o.RunnerID, o.MachineID, o.Placement)}
 	}
-	rows, err := s.db.Query(ctx, `SELECT source_key,revision,payload_hash,attribution_hash FROM cost_sources WHERE organization_id=$1 AND source_key=ANY($2::text[])`, s.organization, keys)
+	rows, err := tx.DB.Query(ctx, `SELECT source_key,revision,payload_hash,attribution_hash FROM cost_sources WHERE organization_id=$1 AND source_key=ANY($2::text[])`, tx.Organization, keys)
 	if err != nil {
-		return false, mapError(ctx, err)
+		return false, pgcore.MapError(ctx, err)
 	}
 	defer rows.Close()
 	conflict := false
@@ -221,17 +206,17 @@ func (s *session) BillingCostConflict(ctx context.Context, records []billingstor
 		var key, hash, attribution string
 		var revision int64
 		if err := rows.Scan(&key, &revision, &hash, &attribution); err != nil {
-			return false, mapError(ctx, err)
+			return false, pgcore.MapError(ctx, err)
 		}
 		current := want[key]
 		if attribution != current.attribution || revision == current.revision && hash != current.hash {
 			conflict = true
 		}
 	}
-	return conflict, mapError(ctx, rows.Err())
+	return conflict, pgcore.MapError(ctx, rows.Err())
 }
 
-func (s *session) recordBillingCost(ctx context.Context, record billingstore.CostObservation, amount int64, states map[string]*runnerevents.CostState) (bool, []costMonthlyDelta, error) {
+func recordBillingCost(ctx context.Context, tx pgcore.Transaction, record billingstore.CostObservation, amount int64, states map[string]*runnerevents.CostState) (bool, []costMonthlyDelta, error) {
 	o := record.Observation
 	allocations, err := usagecost.AllocateMonths(amount, o.From, o.To)
 	if err != nil {
@@ -251,10 +236,10 @@ func (s *session) recordBillingCost(ctx context.Context, record billingstore.Cos
 			err = pgx.ErrNoRows
 		}
 	} else {
-		err = s.db.QueryRow(ctx, `SELECT revision,payload_hash,attribution_hash,amount_micros,voided FROM cost_sources WHERE organization_id=$1 AND source_key=$2 FOR UPDATE`, s.organization, key).Scan(&revision, &previousHash, &previousAttribution, &previousAmount, &previousVoided)
+		err = tx.DB.QueryRow(ctx, `SELECT revision,payload_hash,attribution_hash,amount_micros,voided FROM cost_sources WHERE organization_id=$1 AND source_key=$2 FOR UPDATE`, tx.Organization, key).Scan(&revision, &previousHash, &previousAttribution, &previousAmount, &previousVoided)
 	}
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return false, nil, mapError(ctx, err)
+		return false, nil, pgcore.MapError(ctx, err)
 	}
 	if err == nil {
 		if previousAttribution != attribution {
@@ -275,22 +260,22 @@ func (s *session) recordBillingCost(ctx context.Context, record billingstore.Cos
 		overlap = state.Overlap
 		err = nil
 	} else {
-		err = s.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM cost_sources WHERE organization_id=$1 AND provider=$2 AND provider_account=$3 AND resource_id=$4 AND bucket=$5 AND metric=$6 AND NOT voided AND source_key<>$7 AND period_start<$8 AND period_end>$9)`, s.organization, o.Provider, o.ProviderAccount, o.ResourceID, o.Bucket, o.Metric, key, to, from).Scan(&overlap)
+		err = tx.DB.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM cost_sources WHERE organization_id=$1 AND provider=$2 AND provider_account=$3 AND resource_id=$4 AND bucket=$5 AND metric=$6 AND NOT voided AND source_key<>$7 AND period_start<$8 AND period_end>$9)`, tx.Organization, o.Provider, o.ProviderAccount, o.ResourceID, o.Bucket, o.Metric, key, to, from).Scan(&overlap)
 	}
 	if err != nil {
-		return false, nil, mapError(ctx, err)
+		return false, nil, pgcore.MapError(ctx, err)
 	}
 	if overlap && !o.Voided {
 		return false, nil, &billingstore.CostOverlapError{Overlap: tracker.UsageOverlap{Provider: o.Provider, Model: o.Model, PeriodStart: o.From.UTC(), PeriodEnd: o.To.UTC()}}
 	}
-	_, err = s.db.Exec(ctx, `INSERT INTO cost_sources (organization_id,source_key,project_id,provider,provider_account,resource_id,bucket,metric,period_start,period_end,revision,attribution_hash,payload_hash,amount_micros,currency,voided) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) ON CONFLICT (organization_id,source_key) DO UPDATE SET revision=EXCLUDED.revision,payload_hash=EXCLUDED.payload_hash,amount_micros=EXCLUDED.amount_micros,voided=EXCLUDED.voided`, s.organization, key, record.ProjectID, o.Provider, o.ProviderAccount, o.ResourceID, o.Bucket, o.Metric, from, to, o.Revision, attribution, record.Reference.SHA256, o.AmountMicros, o.Currency, o.Voided)
+	_, err = tx.DB.Exec(ctx, `INSERT INTO cost_sources (organization_id,source_key,project_id,provider,provider_account,resource_id,bucket,metric,period_start,period_end,revision,attribution_hash,payload_hash,amount_micros,currency,voided) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) ON CONFLICT (organization_id,source_key) DO UPDATE SET revision=EXCLUDED.revision,payload_hash=EXCLUDED.payload_hash,amount_micros=EXCLUDED.amount_micros,voided=EXCLUDED.voided`, tx.Organization, key, record.ProjectID, o.Provider, o.ProviderAccount, o.ResourceID, o.Bucket, o.Metric, from, to, o.Revision, attribution, record.Reference.SHA256, o.AmountMicros, o.Currency, o.Voided)
 	if err != nil {
-		return false, nil, mapError(ctx, err)
+		return false, nil, pgcore.MapError(ctx, err)
 	}
 	r := record.Reference
-	_, err = s.db.Exec(ctx, `INSERT INTO cost_observation_revisions (organization_id,source_key,revision,received_at,binding_id,customer_owned,object_key,sha256,compressed_bytes,content_bytes,codec,format_version,kind,retention) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`, s.organization, key, o.Revision, record.ReceivedAt.UTC().Format(costPeriodLayout), r.BindingID, r.CustomerOwned, r.Key, r.SHA256, r.CompressedBytes, r.ContentBytes, r.Codec, r.FormatVersion, r.Kind, r.Retention)
+	_, err = tx.DB.Exec(ctx, `INSERT INTO cost_observation_revisions (organization_id,source_key,revision,received_at,binding_id,customer_owned,object_key,sha256,compressed_bytes,content_bytes,codec,format_version,kind,retention) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`, tx.Organization, key, o.Revision, record.ReceivedAt.UTC().Format(costPeriodLayout), r.BindingID, r.CustomerOwned, r.Key, r.SHA256, r.CompressedBytes, r.ContentBytes, r.Codec, r.FormatVersion, r.Kind, r.Retention)
 	if err != nil {
-		return false, nil, mapError(ctx, err)
+		return false, nil, pgcore.MapError(ctx, err)
 	}
 	oldAmount := int64(0)
 	if previousAmount.Valid && !previousVoided {
@@ -320,8 +305,8 @@ func (s *session) recordBillingCost(ctx context.Context, record billingstore.Cos
 	return true, deltas, nil
 }
 
-func (s *session) ImportBillingCostRevision(ctx context.Context, record billingstore.CostObservation) (bool, error) {
-	if err := s.validateBillingCost(record); err != nil {
+func ImportBillingCostRevision(ctx context.Context, tx pgcore.Transaction, record billingstore.CostObservation) (bool, error) {
+	if err := ValidateBillingCost(tx, record); err != nil {
 		return false, err
 	}
 	o := record.Observation
@@ -329,15 +314,15 @@ func (s *session) ImportBillingCostRevision(ctx context.Context, record billings
 	attribution := costIdentity(string(record.ProjectID), o.ResourceID, o.Bucket, o.Metric, o.Unit, o.Currency, o.AttemptID, o.WorkItemID, o.Model, o.UsageKind, o.RunnerID, o.MachineID, o.Placement)
 	var latest int64
 	var currentAttribution string
-	err := s.db.QueryRow(ctx, `SELECT revision,attribution_hash FROM cost_sources WHERE organization_id=$1 AND source_key=$2 FOR UPDATE`, s.organization, key).Scan(&latest, &currentAttribution)
+	err := tx.DB.QueryRow(ctx, `SELECT revision,attribution_hash FROM cost_sources WHERE organization_id=$1 AND source_key=$2 FOR UPDATE`, tx.Organization, key).Scan(&latest, &currentAttribution)
 	if err != nil {
-		return false, mapError(ctx, err)
+		return false, pgcore.MapError(ctx, err)
 	}
 	if o.Revision > latest || attribution != currentAttribution {
 		return false, mutation.ErrConflict
 	}
 	var digest string
-	err = s.db.QueryRow(ctx, `SELECT sha256 FROM cost_observation_revisions WHERE organization_id=$1 AND source_key=$2 AND revision=$3`, s.organization, key, o.Revision).Scan(&digest)
+	err = tx.DB.QueryRow(ctx, `SELECT sha256 FROM cost_observation_revisions WHERE organization_id=$1 AND source_key=$2 AND revision=$3`, tx.Organization, key, o.Revision).Scan(&digest)
 	if err == nil {
 		if digest != record.Reference.SHA256 {
 			return false, mutation.ErrConflict
@@ -345,9 +330,9 @@ func (s *session) ImportBillingCostRevision(ctx context.Context, record billings
 		return false, nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
-		return false, mapError(ctx, err)
+		return false, pgcore.MapError(ctx, err)
 	}
 	r := record.Reference
-	_, err = s.db.Exec(ctx, `INSERT INTO cost_observation_revisions (organization_id,source_key,revision,received_at,binding_id,customer_owned,object_key,sha256,compressed_bytes,content_bytes,codec,format_version,kind,retention) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`, s.organization, key, o.Revision, record.ReceivedAt.UTC().Format(costPeriodLayout), r.BindingID, r.CustomerOwned, r.Key, r.SHA256, r.CompressedBytes, r.ContentBytes, r.Codec, r.FormatVersion, r.Kind, r.Retention)
-	return err == nil, mapError(ctx, err)
+	_, err = tx.DB.Exec(ctx, `INSERT INTO cost_observation_revisions (organization_id,source_key,revision,received_at,binding_id,customer_owned,object_key,sha256,compressed_bytes,content_bytes,codec,format_version,kind,retention) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`, tx.Organization, key, o.Revision, record.ReceivedAt.UTC().Format(costPeriodLayout), r.BindingID, r.CustomerOwned, r.Key, r.SHA256, r.CompressedBytes, r.ContentBytes, r.Codec, r.FormatVersion, r.Kind, r.Retention)
+	return err == nil, pgcore.MapError(ctx, err)
 }

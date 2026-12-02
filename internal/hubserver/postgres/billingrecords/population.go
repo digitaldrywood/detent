@@ -1,4 +1,4 @@
-package postgres
+package billingrecords
 
 import (
 	"context"
@@ -8,9 +8,10 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgcore"
 )
 
-func (s *session) BillingPopulation(ctx context.Context, metric string, now time.Time, connected time.Duration) (int64, bool, error) {
+func BillingPopulation(ctx context.Context, tx pgcore.Transaction, metric string, now time.Time, connected time.Duration) (int64, bool, error) {
 	if metric == "retained_collaboration_events" || metric == "events_total" || metric == "history_records" {
 		name := metric
 		if name == "events_total" {
@@ -18,12 +19,12 @@ func (s *session) BillingPopulation(ctx context.Context, metric string, now time
 		}
 		var count int64
 		var initialized bool
-		err := s.db.QueryRow(ctx, `SELECT value,initialized FROM hosted_usage_counters WHERE organization_id=$1 AND name=$2`, s.organization, name).Scan(&count, &initialized)
+		err := tx.DB.QueryRow(ctx, `SELECT value,initialized FROM hosted_usage_counters WHERE organization_id=$1 AND name=$2`, tx.Organization, name).Scan(&count, &initialized)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return 0, false, nil
 		}
 		if err != nil {
-			return 0, false, mapError(ctx, err)
+			return 0, false, pgcore.MapError(ctx, err)
 		}
 		if !initialized {
 			return 0, false, nil
@@ -58,19 +59,19 @@ SELECT CASE WHEN count(*)=$3 THEN $3 ELSE count(*) FILTER (WHERE active) END FRO
 		after = now.Add(-connected)
 	}
 	var count int64
-	err := s.db.QueryRow(ctx, statement, s.organization, after, limit).Scan(&count)
-	return count, count < limit, mapError(ctx, err)
+	err := tx.DB.QueryRow(ctx, statement, tx.Organization, after, limit).Scan(&count)
+	return count, count < limit, pgcore.MapError(ctx, err)
 }
 
-func (s *session) BillingIssuePopulation(ctx context.Context) (int64, int64, bool, error) {
+func BillingIssuePopulation(ctx context.Context, tx pgcore.Transaction) (int64, int64, bool, error) {
 	const limit = 10001
 	var active, archived int64
 	var known bool
-	err := s.db.QueryRow(ctx, `WITH candidates AS MATERIALIZED (
+	err := tx.DB.QueryRow(ctx, `WITH candidates AS MATERIALIZED (
  SELECT project_id,archived FROM issues WHERE organization_id=$1 ORDER BY id LIMIT $2
 )
 SELECT count(*) FILTER (WHERE p.profile='native' AND NOT i.archived),
  count(*) FILTER (WHERE p.profile='native' AND i.archived), count(*)<$2
-FROM candidates i JOIN projects p ON p.organization_id=$1 AND p.id=i.project_id`, s.organization, limit).Scan(&active, &archived, &known)
-	return active, archived, known, mapError(ctx, err)
+FROM candidates i JOIN projects p ON p.organization_id=$1 AND p.id=i.project_id`, tx.Organization, limit).Scan(&active, &archived, &known)
+	return active, archived, known, pgcore.MapError(ctx, err)
 }

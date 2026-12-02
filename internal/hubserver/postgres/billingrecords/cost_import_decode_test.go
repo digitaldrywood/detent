@@ -1,4 +1,4 @@
-package postgres
+package billingrecords
 
 import (
 	"encoding/json"

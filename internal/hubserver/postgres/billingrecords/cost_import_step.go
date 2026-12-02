@@ -1,4 +1,4 @@
-package postgres
+package billingrecords
 
 import (
 	"context"
@@ -8,6 +8,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgcore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/reportrecords"
 )
 
@@ -39,8 +40,8 @@ func (i *costImporter) step(ctx context.Context, limit int) (CostImportProgress,
 		return checkpoint.progress, err
 	}
 	next := checkpoint
-	err = i.repository.transaction(ctx, i.organization, corestore.Background, false, func(s *session) error {
-		current, err := readCostImportCheckpoint(ctx, s.db, i.organization, true)
+	err = i.host.Transaction(ctx, i.organization, false, func(tx pgcore.Transaction, sessionHost CostImportSessionHost) error {
+		current, err := readCostImportCheckpoint(ctx, tx.DB, i.organization, true)
 		if err != nil {
 			return err
 		}
@@ -50,7 +51,7 @@ func (i *costImporter) step(ctx context.Context, limit int) (CostImportProgress,
 		switch checkpoint.phase {
 		case 0:
 			for _, row := range rows {
-				if err := i.retainRow(ctx, s, row); err != nil {
+				if err := i.retainRow(ctx, tx, sessionHost, row); err != nil {
 					return err
 				}
 			}
@@ -61,7 +62,7 @@ func (i *costImporter) step(ctx context.Context, limit int) (CostImportProgress,
 				for n, row := range rows {
 					records[n] = row.record
 				}
-				if _, err := s.RecordBillingCosts(ctx, records); err != nil {
+				if _, err := RecordBillingCosts(ctx, tx, records); err != nil {
 					return err
 				}
 				selected := reportrecords.NewBatch(i.organization, "position,project_id,work_item_id,attempt_id", "bigint", "text", "text", "text")
@@ -72,26 +73,26 @@ func (i *costImporter) step(ctx context.Context, limit int) (CostImportProgress,
 					}
 				}
 				if selected.Len() > 0 {
-					found, err := s.db.Query(ctx, selected.Source()+`SELECT source.position FROM source JOIN native_attempts a ON a.organization_id=$1 AND a.id=source.attempt_id JOIN issues item ON item.organization_id=a.organization_id AND item.id=a.issue_id AND item.project_id=source.project_id AND item.native_id=source.work_item_id ORDER BY source.position`, selected.Args()...)
+					found, err := tx.DB.Query(ctx, selected.Source()+`SELECT source.position FROM source JOIN native_attempts a ON a.organization_id=$1 AND a.id=source.attempt_id JOIN issues item ON item.organization_id=a.organization_id AND item.id=a.issue_id AND item.project_id=source.project_id AND item.native_id=source.work_item_id ORDER BY source.position`, selected.Args()...)
 					if err != nil {
-						return mapError(ctx, err)
+						return pgcore.MapError(ctx, err)
 					}
 					reportable := make([]billingstore.CostObservation, 0, len(records))
 					for found.Next() {
 						var n int
 						if err := found.Scan(&n); err != nil {
 							found.Close()
-							return mapError(ctx, err)
+							return pgcore.MapError(ctx, err)
 						}
 						reportable = append(reportable, records[n])
 					}
 					readErr := found.Err()
 					found.Close()
 					if readErr != nil {
-						return mapError(ctx, readErr)
+						return pgcore.MapError(ctx, readErr)
 					}
 					if len(reportable) > 0 {
-						if err := s.RefreshReportUsage(ctx, reportable); err != nil {
+						if err := sessionHost.RefreshReportUsage(ctx, reportable); err != nil {
 							return err
 						}
 					}
@@ -101,7 +102,7 @@ func (i *costImporter) step(ctx context.Context, limit int) (CostImportProgress,
 			next.progress.CurrentSources += int64(len(rows))
 		case 2:
 			for _, row := range rows {
-				if _, err := s.ImportBillingCostRevision(ctx, row.record); err != nil {
+				if _, err := ImportBillingCostRevision(ctx, tx, row.record); err != nil {
 					return err
 				}
 			}
@@ -122,7 +123,7 @@ func (i *costImporter) step(ctx context.Context, limit int) (CostImportProgress,
 			next.hasAfter = false
 		}
 		next.progress.Done = next.phase == 3
-		return advanceCostImportCheckpoint(ctx, s, checkpoint, next)
+		return advanceCostImportCheckpoint(ctx, tx, checkpoint, next)
 	})
 	if err != nil {
 		return checkpoint.progress, err
@@ -161,27 +162,27 @@ func (i *costImporter) prepareSourcePage(ctx context.Context, checkpoint costImp
 	return prepared, nil
 }
 
-func (i *costImporter) retainRow(ctx context.Context, s *session, row preparedCostImportRow) error {
-	if err := s.validateBillingCost(row.record); err != nil {
+func (i *costImporter) retainRow(ctx context.Context, tx pgcore.Transaction, sessionHost CostImportSessionHost, row preparedCostImportRow) error {
+	if err := ValidateBillingCost(tx, row.record); err != nil {
 		return err
 	}
 	if row.record.ProjectID != "" {
-		if _, err := s.Project(ctx, row.record.ProjectID); err != nil {
+		if err := sessionHost.ProjectExists(ctx, row.record.ProjectID); err != nil {
 			return err
 		}
 	}
 	r := row.record.Reference
-	_, err := s.db.Exec(ctx, `INSERT INTO cost_import_rows (organization_id,source_key,revision,project_id,received_at,source_voided,binding_id,customer_owned,object_key,sha256,compressed_bytes,content_bytes,codec,format_version,kind,retention) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`, i.organization, row.sourceKey, row.record.Observation.Revision, row.record.ProjectID, row.record.ReceivedAt.UTC().Format(costPeriodLayout), row.sourceVoided, r.BindingID, r.CustomerOwned, r.Key, r.SHA256, r.CompressedBytes, r.ContentBytes, r.Codec, r.FormatVersion, r.Kind, r.Retention)
+	_, err := tx.DB.Exec(ctx, `INSERT INTO cost_import_rows (organization_id,source_key,revision,project_id,received_at,source_voided,binding_id,customer_owned,object_key,sha256,compressed_bytes,content_bytes,codec,format_version,kind,retention) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`, i.organization, row.sourceKey, row.record.Observation.Revision, row.record.ProjectID, row.record.ReceivedAt.UTC().Format(costPeriodLayout), row.sourceVoided, r.BindingID, r.CustomerOwned, r.Key, r.SHA256, r.CompressedBytes, r.ContentBytes, r.Codec, r.FormatVersion, r.Kind, r.Retention)
 	if err != nil {
 		return err
 	}
-	_, err = s.db.Exec(ctx, `INSERT INTO cost_import_heads (organization_id,source_key,revision) VALUES ($1,$2,$3) ON CONFLICT (organization_id,source_key) DO UPDATE SET revision=GREATEST(cost_import_heads.revision,EXCLUDED.revision)`, i.organization, row.sourceKey, row.record.Observation.Revision)
+	_, err = tx.DB.Exec(ctx, `INSERT INTO cost_import_heads (organization_id,source_key,revision) VALUES ($1,$2,$3) ON CONFLICT (organization_id,source_key) DO UPDATE SET revision=GREATEST(cost_import_heads.revision,EXCLUDED.revision)`, i.organization, row.sourceKey, row.record.Observation.Revision)
 	return err
 }
 
 func (i *costImporter) prepareRetainedPage(ctx context.Context, checkpoint costImportCheckpoint, limit int) ([]preparedCostImportRow, error) {
 	var prepared []preparedCostImportRow
-	err := i.repository.transaction(ctx, i.organization, corestore.Background, true, func(s *session) error {
+	err := i.host.Transaction(ctx, i.organization, true, func(tx pgcore.Transaction, _ CostImportSessionHost) error {
 		projection := `SELECT r.source_key,r.revision,r.project_id,r.received_at,r.binding_id,r.customer_owned,r.object_key,r.sha256,r.compressed_bytes,r.content_bytes,r.codec,r.format_version,r.kind,r.retention FROM cost_import_rows r`
 		statement := projection + ` WHERE r.organization_id=$1`
 		args := []any{i.organization}
@@ -200,7 +201,7 @@ func (i *costImporter) prepareRetainedPage(ctx context.Context, checkpoint costI
 			statement += ` ORDER BY r.source_key,r.revision LIMIT $` + strconv.Itoa(len(args)+1)
 			args = append(args, limit)
 		}
-		rows, err := s.db.Query(ctx, statement, args...)
+		rows, err := tx.DB.Query(ctx, statement, args...)
 		if err != nil {
 			return err
 		}

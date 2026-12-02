@@ -1,4 +1,4 @@
-package postgres
+package billingrecords
 
 import (
 	"context"
@@ -41,6 +41,7 @@ func costNeutralFixture(t *testing.T, columns map[string]string, keys []neutrali
 	}
 	return directory
 }
+
 func costNeutralColumns(catalog storagecatalog.Catalog) (map[string]string, []neutralimport.Key) {
 	columns := map[string]string{}
 	for name, column := range catalog.Tables["hub/usage_cost_observations"].Columns {
@@ -56,13 +57,14 @@ func costNeutralColumns(catalog storagecatalog.Catalog) (map[string]string, []ne
 	}
 	return columns, keys
 }
+
 func TestCostImportPagesPreserveCompositeTextCursor(t *testing.T) {
 	t.Parallel()
-	catalog, err := storagecatalog.Read(os.DirFS("../../.."), "tools/storageinventory/mappings/v1.json")
+	catalog, err := storagecatalog.Read(os.DirFS("../../../.."), "tools/storageinventory/mappings/v1.json")
 	if err != nil {
 		t.Fatal(err)
 	}
-	schema := schemaFromCatalog(catalog)
+	schema := SchemaFromCatalog(catalog)
 	binding, err := catalog.Bind(storagecatalog.Source{Schema: "hub_neutral", Store: "hub", CatalogVersion: catalog.Version, OrganizationID: "org_example"}, schema)
 	if err != nil {
 		t.Fatal(err)
@@ -127,9 +129,10 @@ func TestCostImportPagesPreserveCompositeTextCursor(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
 func TestCostImportSchemaAcceptsPhysicalColumnOrderAndRejectsTypeOrKeyDrift(t *testing.T) {
 	t.Parallel()
-	catalog, err := storagecatalog.Read(os.DirFS("../../.."), "tools/storageinventory/mappings/v1.json")
+	catalog, err := storagecatalog.Read(os.DirFS("../../../.."), "tools/storageinventory/mappings/v1.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,7 +178,7 @@ func TestCostImportSchemaAcceptsPhysicalColumnOrderAndRejectsTypeOrKeyDrift(t *t
 			}
 			directory := costNeutralFixture(t, columns, keys, nil)
 			if err := neutralimport.Read(t.Context(), directory, "org_example", func(source *neutralimport.Bundle) error {
-				importer := costImporter{source: CostImportSource{Catalog: catalog, Schema: schemaFromCatalog(catalog), neutral: source}}
+				importer := costImporter{source: CostImportSource{Catalog: catalog, Schema: SchemaFromCatalog(catalog), neutral: source}}
 				err := importer.validateSource(t.Context())
 				if test.wantErr {
 					if !errors.Is(err, storagecatalog.ErrUnmapped) {

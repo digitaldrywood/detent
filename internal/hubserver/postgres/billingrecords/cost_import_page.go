@@ -1,4 +1,4 @@
-package postgres
+package billingrecords
 
 const costImportPageLimit = 100
 

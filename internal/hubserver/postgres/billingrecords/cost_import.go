@@ -1,4 +1,4 @@
-package postgres
+package billingrecords
 
 import (
 	"context"
@@ -25,14 +25,14 @@ type CostImportSource struct {
 }
 
 type costImporter struct {
-	repository   *Repository
+	host         ImportHost
 	source       CostImportSource
 	binding      *storagecatalog.Binding
 	digest       string
 	organization tracker.OrganizationID
 }
 
-func (r *Repository) newCostImporter(ctx context.Context, source CostImportSource) (*costImporter, error) {
+func newCostImporter(ctx context.Context, host ImportHost, source CostImportSource) (*costImporter, error) {
 	if source.neutral == nil || source.Objects == nil || source.Source.Store != "hub" || source.snapshotID == "" || len(source.snapshotID) > 200 || strings.TrimSpace(source.Source.OrganizationID) != source.Source.OrganizationID {
 		return nil, ErrCostImport
 	}
@@ -56,7 +56,7 @@ func (r *Repository) newCostImporter(ctx context.Context, source CostImportSourc
 		return nil, err
 	}
 	digest := sha256.Sum256(encoded)
-	importer := &costImporter{repository: r, source: source, binding: binding, digest: hex.EncodeToString(digest[:]), organization: tracker.OrganizationID(source.Source.OrganizationID)}
+	importer := &costImporter{host: host, source: source, binding: binding, digest: hex.EncodeToString(digest[:]), organization: tracker.OrganizationID(source.Source.OrganizationID)}
 	if err := importer.validateSource(ctx); err != nil {
 		return nil, err
 	}
@@ -79,22 +79,7 @@ func (i *costImporter) validateSource(ctx context.Context) error {
 	return nil
 }
 
-func schemaFromCatalog(catalog storagecatalog.Catalog) storagecatalog.Schema {
-	schema := storagecatalog.Schema{}
-	for name, table := range catalog.Tables {
-		name, ok := strings.CutPrefix(name, "hub/")
-		if !ok {
-			continue
-		}
-		schema[name] = make(map[string]string, len(table.Columns))
-		for column, definition := range table.Columns {
-			schema[name][column] = definition.Source
-		}
-	}
-	return schema
-}
-
-func (r *Repository) ImportCostCopy(ctx context.Context, source CostImportSource) (CostImportProgress, error) {
+func ImportCostCopy(ctx context.Context, host ImportHost, source CostImportSource) (CostImportProgress, error) {
 	if source.CopyPath != "" {
 		return CostImportProgress{}, neutralimport.ErrInvalid
 	}
@@ -104,7 +89,7 @@ func (r *Repository) ImportCostCopy(ctx context.Context, source CostImportSource
 		return progress, ErrCostImport
 	}
 	if source.Schema == nil {
-		source.Schema = schemaFromCatalog(source.Catalog)
+		source.Schema = SchemaFromCatalog(source.Catalog)
 	}
 	source.Source.Schema = "hub_copy"
 	if _, err := source.Catalog.Bind(source.Source, source.Schema); err != nil {
@@ -114,11 +99,11 @@ func (r *Repository) ImportCostCopy(ctx context.Context, source CostImportSource
 
 	err := neutralimport.Read(ctx, source.BundlePath, organization, func(bundle *neutralimport.Bundle) error {
 		source.neutral, source.snapshotID = bundle, bundle.Identity().SourceSHA256
-		importer, err := r.newCostImporter(ctx, source)
+		importer, err := newCostImporter(ctx, host, source)
 		if err != nil {
 			return err
 		}
-		if err := r.PinVerifiedNeutralImport(ctx, bundle, source.Objects); err != nil {
+		if err := host.PinVerifiedNeutralImport(ctx, bundle, source.Objects); err != nil {
 			return err
 		}
 		for {

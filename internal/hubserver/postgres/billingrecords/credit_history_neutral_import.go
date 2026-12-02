@@ -1,4 +1,4 @@
-package postgres
+package billingrecords
 
 import (
 	"context"
@@ -41,6 +41,7 @@ func validateNeutralCreditHistory(ctx context.Context, source CreditHistoryImpor
 	}
 	return nil
 }
+
 func readNeutralCreditHistoryPage(ctx context.Context, source CreditHistoryImportSource, binding *storagecatalog.Binding, table creditHistoryImportTable, after int64) ([]creditHistorySourceRow, error) {
 	rows, err := source.neutral.OrdinalPage(ctx, table.name, after, creditHistoryImportPageSize)
 	if err != nil {

@@ -1,4 +1,4 @@
-package postgres
+package billingrecords
 
 import (
 	"context"
@@ -47,6 +47,7 @@ func readNeutralCostImportPage(ctx context.Context, source *neutralimport.Bundle
 	}
 	return result, nil
 }
+
 func decodeCostImportPageRow(binding *storagecatalog.Binding, raw map[string]storagecatalog.Cell) (costImportPageRow, error) {
 	var row costImportPageRow
 	organization, err := binding.ValidateMappedRow("usage_cost_observations", raw)
