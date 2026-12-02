@@ -27,6 +27,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hubtest"
 	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/runnerfleet"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
@@ -749,12 +750,14 @@ func TestHeartbeatClaimSkipsUnknownLegacySource(t *testing.T) {
 	if processed != 11483 {
 		t.Fatalf("historical population processed=%d want=11483", processed)
 	}
-	var validClean, validDirty, unknownCleanup int
-	if err := admin.QueryRowContext(t.Context(), "SELECT count(*) FILTER (WHERE checkpoint_preserves_source IS FALSE),count(*) FILTER (WHERE checkpoint_preserves_source IS TRUE),count(*) FILTER (WHERE worker_cleanup_required IS NULL) FROM native_attempts WHERE organization_id=$1 AND project_id=$2", org, project).Scan(&validClean, &validDirty, &unknownCleanup); err != nil {
+	var validClean, validDirty, unknownCleanup, resolvedCleanup, requiredCleanup int
+	if err := admin.QueryRowContext(t.Context(), "SELECT count(*) FILTER (WHERE checkpoint_preserves_source IS FALSE),count(*) FILTER (WHERE checkpoint_preserves_source IS TRUE),count(*) FILTER (WHERE worker_cleanup_required IS NULL),count(*) FILTER (WHERE worker_cleanup_required IS FALSE),count(*) FILTER (WHERE worker_cleanup_required IS TRUE) FROM native_attempts WHERE organization_id=$1 AND project_id=$2", org, project).Scan(&validClean, &validDirty, &unknownCleanup, &resolvedCleanup, &requiredCleanup); err != nil {
 		t.Fatal(err)
 	}
-	if validClean != 1 || validDirty != 1 || unknownCleanup != 11481 {
-		t.Fatalf("classification clean=%d dirty=%d unknown_cleanup=%d", validClean, validDirty, unknownCleanup)
+	wantUnknownCleanup := 11481 - runnerfleet.ReleasedExecutionsPageSize
+	wantResolvedCleanup := runnerfleet.ReleasedExecutionsPageSize + 2
+	if validClean != 1 || validDirty != 1 || unknownCleanup != wantUnknownCleanup || resolvedCleanup != wantResolvedCleanup || requiredCleanup != 0 {
+		t.Fatalf("classification clean=%d dirty=%d unknown_cleanup=%d resolved_cleanup=%d required_cleanup=%d", validClean, validDirty, unknownCleanup, resolvedCleanup, requiredCleanup)
 	}
 	r.reportCapacity(t)
 	response = performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", r.redemption.Credential, tracker.NativeClaim{

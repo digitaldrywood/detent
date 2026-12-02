@@ -18,10 +18,12 @@ import (
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/auth"
 	"github.com/digitaldrywood/detent/internal/cloudassert"
+	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/policystore"
@@ -156,15 +158,23 @@ func TestMCPKeyIssueContract(t *testing.T) {
 					if err := json.Unmarshal(raw, &issue); err != nil {
 						t.Fatal(err)
 					}
-					checkClaimable := func(want bool) {
+					descriptor := hubTestPolicy()
+					contract, err := config.ResolvePolicyIssueContract(descriptor)
+					if err != nil {
+						t.Fatal(err)
+					}
+					checkContract := func(current tracker.NativeIssue, wantConfirmed bool) {
 						t.Helper()
-						evaluation, err := nativeIssueContractEvaluationForTest(t.Context(), f.service, scope, issue.WorkItemID)
-						got, reason := evaluation.Allowed, evaluation.Reason
-						if err != nil || got != want || (reason == "") != want {
-							t.Fatalf("claimable=%v reason=%q error=%v want=%v", got, reason, err, want)
+						evaluation, err := nativeIssueContractEvaluationForTest(t.Context(), f.service, scope, current.WorkItemID)
+						if err != nil || !evaluation.Allowed || evaluation.Reason != "" {
+							t.Fatalf("claimable=%v reason=%q error=%v want=true", evaluation.Allowed, evaluation.Reason, err)
+						}
+						evaluated := contract.Evaluate(hubrecords.NativeContractIssue(current))
+						if evaluated.Satisfied() != wantConfirmed || evaluated.NeedsConfirmation == wantConfirmed {
+							t.Fatalf("contract evaluation=%+v wantConfirmed=%v", evaluated, wantConfirmed)
 						}
 					}
-					checkClaimable(false)
+					checkContract(issue, false)
 					body = strings.Replace(body, "Complete the requested work.", "Complete the corrected work.", 1)
 					expectedRevision := fmt.Sprint(issue.Revision)
 					call := func(requestID string) *httptest.ResponseRecorder {
@@ -238,7 +248,7 @@ func TestMCPKeyIssueContract(t *testing.T) {
 						t.Fatal("large correction replay changed its receipt")
 					}
 					want := kind == "personal"
-					checkClaimable(want)
+					checkContract(issue, want)
 					if want && len(issue.IssueContract.ConfirmedSections) != 3 || !want && len(issue.IssueContract.ConfirmedSections) != 0 {
 						t.Fatalf("confirmation=%+v", issue.IssueContract)
 					}
@@ -323,7 +333,7 @@ func TestMCPKeyIssueContract(t *testing.T) {
 						}
 						requireNativeStatus(t, response, http.StatusOK)
 						decodeHubResponse(t, response, &issue)
-						checkClaimable(want)
+						checkContract(issue, want)
 						_, auditJSON = keyActorAuditForTest(t, f.service, "PATCH "+path, "")
 						if err := json.Unmarshal([]byte(auditJSON), &metadata); err != nil || metadata.ViaKey != key.ID || metadata.ActorKind != wantActor.Kind || metadata.Source != "api" {
 							t.Fatalf("CLI audit=%s error=%v", auditJSON, err)
@@ -335,7 +345,7 @@ func TestMCPKeyIssueContract(t *testing.T) {
 						if refused.Code < 400 {
 							t.Fatalf("revoked key accepted: %d %s", refused.Code, refused.Body.String())
 						}
-						checkClaimable(want)
+						checkContract(issue, want)
 					}
 				})
 			}

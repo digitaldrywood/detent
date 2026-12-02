@@ -959,7 +959,8 @@ func TestConversationAPICommands(t *testing.T) {
 		repository := &conversationCancelFailureRepository{Repository: original, scanContexts: make(chan context.Context, 1)}
 		fixture.service.config.TenantRepository = repository
 		objects.block.Store(true)
-		parent, cancel := context.WithCancel(context.WithValue(t.Context(), conversationCancelScanContextKey{}, true))
+		callerDeadline := time.Now().Add(time.Minute)
+		parent, cancel := context.WithDeadline(context.WithValue(t.Context(), conversationCancelScanContextKey{}, true), callerDeadline)
 		done := make(chan struct{})
 		var scanErr error
 		go func() { scanErr = fixture.conversations.WakePendingPG(parent, fixture.organization); close(done) }()
@@ -985,8 +986,8 @@ func TestConversationAPICommands(t *testing.T) {
 		}
 		scanDeadline, scanBound := scan.Deadline()
 		storageDeadline, storageBound := storage.Deadline()
-		if !scanBound || !storageBound || !storageDeadline.Equal(scanDeadline) {
-			t.Fatalf("storage budget=%s scan budget=%s", storageDeadline, scanDeadline)
+		if !scanBound || !storageBound || !storageDeadline.Equal(scanDeadline) || !scanDeadline.Equal(callerDeadline) {
+			t.Fatalf("storage budget=%s scan budget=%s caller budget=%s", storageDeadline, scanDeadline, callerDeadline)
 		}
 		select {
 		case <-done:

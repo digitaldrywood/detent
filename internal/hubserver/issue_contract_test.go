@@ -158,18 +158,19 @@ func TestNativeIssueContract(t *testing.T) {
 		body      string
 		machine   bool
 		claimable bool
+		satisfied bool
 		custom    bool
 		refused   bool
 		untyped   bool
 	}{
 		{name: "missing", refused: true},
 		{name: "partial", body: "## Acceptance criteria\nFix endpoint.", refused: true},
-		{name: "machine missing", machine: true},
-		{name: "machine missing untyped worker hold", machine: true, untyped: true},
-		{name: "human", body: complete, claimable: true},
-		{name: "dispatch marker", body: complete + "\n<!-- detent:no-dispatch -->"},
-		{name: "machine", body: complete, machine: true},
-		{name: "custom authored contract", body: "## Result\nThe endpoint works.", claimable: true, custom: true},
+		{name: "machine missing", machine: true, claimable: true},
+		{name: "machine missing untyped worker hold", machine: true, claimable: true, untyped: true},
+		{name: "human", body: complete, claimable: true, satisfied: true},
+		{name: "dispatch marker", body: complete + "\n<!-- detent:no-dispatch -->", satisfied: true},
+		{name: "machine", body: complete, machine: true, claimable: true},
+		{name: "custom authored contract", body: "## Result\nThe endpoint works.", claimable: true, satisfied: true, custom: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f := newNativeFixture(t, nil, "", "contract-"+test.name)
@@ -223,35 +224,50 @@ func TestNativeIssueContract(t *testing.T) {
 			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/machines/register", worker, map[string]any{"id": machine, "hostname": "runner", "capacity": 1, "version": minimumSupportedRunnerVersion, "backend_isolation": backendIsolation}), http.StatusOK)
 			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/machines/"+string(machine)+"/heartbeat", worker, map[string]any{"display_name": "Example runner", "capacity": 1, "version": minimumSupportedRunnerVersion, "backend_isolation": backendIsolation, "capacity_configuration": runnerauth.CapacityConfig{Revision: strings.Repeat("c", 64), LocalLimit: 1, ClientLimit: 1, RuntimeLimit: 1, Manageable: true, ObservedAt: f.service.config.Clock()}}), http.StatusOK)
 			scope := hubscope.NativeScope{Organization: f.project.OrganizationID, Project: f.project.ID, Credential: credential}
-			check := func(want bool) {
+			policyContract, err := config.ResolvePolicyIssueContract(descriptor)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkCount := 0
+			check := func(wantClaimable, wantSatisfied bool) {
 				t.Helper()
+				checkCount++
 				evaluation, err := nativeIssueContractEvaluationForTest(t.Context(), f.service, scope, issue.WorkItemID)
 				got, reason := evaluation.Allowed, evaluation.Reason
-				if err != nil || got != want {
-					contract, contractErr := config.ResolvePolicyIssueContract(descriptor)
-					t.Fatalf("claimable = %t, %v; want %t; contract %+v (%v), criteria %+v, evaluation %+v", got, err, want, contract, contractErr, issue.IssueContract, contract.Evaluate(hubrecords.NativeContractIssue(issue)))
+				if err != nil || got != wantClaimable {
+					t.Fatalf("claimable = %t, %v; want %t; contract %+v, criteria %+v, evaluation %+v", got, err, wantClaimable, policyContract, issue.IssueContract, policyContract.Evaluate(hubrecords.NativeContractIssue(issue)))
 				}
-				if (reason == "") != want {
+				if (reason == "") != wantClaimable {
 					t.Fatalf("claimable=%t reason=%q", got, reason)
 				}
-				claim := tracker.NativeClaim{PolicyID: descriptor.ID, MachineID: machine, SessionID: "contract-session", TTLSeconds: 90, ProtocolMajor: 2, Capabilities: []string{"native_issues", "scoped_collaboration", tracker.NativeExecutionCapability}}
+				evaluated := policyContract.Evaluate(hubrecords.NativeContractIssue(issue))
+				if evaluated.Satisfied() != wantSatisfied {
+					t.Fatalf("contract satisfied = %t, want %t; evaluation=%+v criteria=%+v", evaluated.Satisfied(), wantSatisfied, evaluated, issue.IssueContract)
+				}
+				sessionID := fmt.Sprintf("contract-session-%d", checkCount)
+				claim := tracker.NativeClaim{PolicyID: descriptor.ID, MachineID: machine, SessionID: sessionID, TTLSeconds: 90, ProtocolMajor: 2, Capabilities: []string{"native_issues", "scoped_collaboration", tracker.NativeExecutionCapability}}
 				preview := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims/preview", worker, tracker.NativeCapacityPreview{NativeClaim: claim})
 				requireNativeStatus(t, preview, http.StatusOK)
 				var page tracker.NativeCapacityPage
 				decodeHubResponse(t, preview, &page)
 				listed := slices.ContainsFunc(page.Items, func(candidate tracker.NativeIssue) bool { return candidate.WorkItemID == issue.WorkItemID })
-				if listed != want {
-					t.Fatalf("preview listed = %t, want %t", listed, want)
+				if listed != wantClaimable {
+					t.Fatalf("preview listed = %t, want %t", listed, wantClaimable)
 				}
 				expected := http.StatusConflict
-				if want {
+				if wantClaimable {
 					expected = http.StatusOK
 				}
-				response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", worker, tracker.NativeClaim{PolicyID: descriptor.ID, WorkItemID: issue.WorkItemID, MachineID: machine, SessionID: "contract-session", TTLSeconds: 90, ProtocolMajor: 2, Capabilities: []string{"native_issues", "scoped_collaboration", tracker.NativeExecutionCapability}})
+				response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", worker, tracker.NativeClaim{PolicyID: descriptor.ID, WorkItemID: issue.WorkItemID, MachineID: machine, SessionID: sessionID, TTLSeconds: 90, ProtocolMajor: 2, Capabilities: []string{"native_issues", "scoped_collaboration", tracker.NativeExecutionCapability}})
 				requireNativeStatus(t, response, expected)
+				if wantClaimable {
+					var acquired tracker.NativeLease
+					decodeHubResponse(t, response, &acquired)
+					requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/leases/"+string(acquired.ID)+"/release", worker, tracker.NativeLeaseMutation{FencingToken: acquired.FencingToken, Reason: "released"}), http.StatusNoContent)
+				}
 			}
-			check(test.claimable)
-			if test.machine && !test.claimable {
+			check(test.claimable, test.satisfied)
+			if test.machine && !test.satisfied {
 				runner := prepareRunner(t, f, runnerauth.Read, runnerauth.Collaborate, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events)
 				runner.enroll(t)
 				for name, credential := range map[string]string{"worker": worker, "runner": runner.redemption.Credential} {
@@ -265,10 +281,10 @@ func TestNativeIssueContract(t *testing.T) {
 						}
 						issue = edited
 					}
-					check(false)
+					check(true, false)
 				}
 			}
-			if test.claimable || strings.Contains(test.body, "detent:no-dispatch") {
+			if test.satisfied || strings.Contains(test.body, "detent:no-dispatch") {
 				return
 			}
 			contract, err := config.ResolveIssueContract("")
@@ -322,7 +338,7 @@ func TestNativeIssueContract(t *testing.T) {
 			issue = tracker.NativeIssue{}
 			decodeHubResponse(t, response, &issue)
 			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/leases/"+heldLease.LeaseID+"/release", worker, tracker.NativeLeaseMutation{FencingToken: fence.FencingToken, Reason: "completed"}), http.StatusNoContent)
-			check(true)
+			check(true, true)
 			if strings.TrimSpace(issue.IssueContract.ReturnState) != "" {
 				t.Fatal("recovered issue retained its contract hold")
 			}

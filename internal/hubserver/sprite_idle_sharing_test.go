@@ -8,8 +8,10 @@ import (
 	"github.com/labstack/echo/v4"
 
 	"github.com/digitaldrywood/detent/internal/budget"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
@@ -153,7 +155,8 @@ func TestProjectSpriteIdleSharingClaims(t *testing.T) {
 		{"opted in shares", true, false, true, true, false, "", http.StatusOK},
 		{"highest ranked fallback", true, false, true, true, false, "", http.StatusConflict},
 		{"own ready work takes precedence", true, true, true, true, false, "", http.StatusConflict},
-		{"shared merging beats own todo", true, true, true, true, false, "", http.StatusOK},
+		{"own todo beats shared native merging", true, true, true, true, false, "", http.StatusConflict},
+		{"shared rework beats own todo", true, true, true, true, false, "", http.StatusOK},
 		{"own budget exhaustion permits sharing", true, true, true, true, false, "own monthly", http.StatusOK},
 		{"grants remain required", true, false, false, true, false, "", http.StatusNotFound},
 		{"target checkout remains required", true, false, true, false, false, "", http.StatusConflict},
@@ -165,7 +168,7 @@ func TestProjectSpriteIdleSharingClaims(t *testing.T) {
 			f := newDefaultNativeFixture(t, Config{})
 			var other nativeFixture
 			var landing landingCapacityFixture
-			if test.name == "shared merging beats own todo" {
+			if test.name == "own todo beats shared native merging" {
 				landing = newLandingCapacityFixture(t, f.service, "other-landings", false)
 				other = landing.nativeFixture
 			} else {
@@ -173,6 +176,19 @@ func TestProjectSpriteIdleSharingClaims(t *testing.T) {
 			}
 			for _, project := range []nativeFixture{f, other} {
 				approveHubTestPolicy(t, f.service, project.base+"/policy", hubTestPolicy())
+			}
+			if test.name == "shared rework beats own todo" {
+				if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+					record, err := w.ProjectRecord(t.Context(), other.project.ID)
+					if err != nil {
+						return err
+					}
+					record.States = append(record.States, tracker.NativeState{Name: "Rework", Dispatchable: true, Transitions: []string{"In Progress"}})
+					_, err = w.UpdateProjectRecord(t.Context(), record)
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
 			}
 			var ranked nativeFixture
 			if test.name == "highest ranked fallback" {
@@ -208,6 +224,9 @@ func TestProjectSpriteIdleSharingClaims(t *testing.T) {
 				foreign = landing.ready(t, "reviewed shared landing")
 			} else {
 				foreign = other.create(t, "other ready work")
+				if test.name == "shared rework beats own todo" {
+					foreign = setSelectionFixtureState(t, other, foreign.WorkItemID, "Rework")
+				}
 			}
 			var rankedIssue tracker.NativeIssue
 			if ranked.service != nil {
@@ -248,14 +267,14 @@ func TestProjectSpriteIdleSharingClaims(t *testing.T) {
 			if ranked.service != nil {
 				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, ranked.base+"/claims", r.redemption.Credential, providerClaim(r, rankedIssue, "ranked")), http.StatusOK)
 			}
-			if test.ownReady && test.budget != "own monthly" && landing.service == nil {
+			if test.ownReady && test.budget != "own monthly" && test.status != http.StatusOK {
 				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", r.redemption.Credential, providerClaim(r, own, "own")), http.StatusOK)
 			}
 			allocation, err := readSpriteAllocationFixture(t, f, hubscope.NativeScope{Organization: f.project.OrganizationID, Project: f.project.ID})
 			if err != nil || allocation.DesiredCount != 1 || allocation.AllocatedCount != 1 {
 				t.Fatalf("allocation changed: %+v %v", allocation, err)
 			}
-			if test.status == http.StatusOK && !test.managed && landing.service == nil {
+			if test.status == http.StatusOK && !test.managed && test.name != "shared rework beats own todo" {
 				spriteFixtureExec(t, f, `UPDATE leases SET released_at=$1 WHERE organization_id=$2 AND machine_id=$3`, f.service.config.Clock(), f.project.OrganizationID, r.binding.MachineID)
 				placement, err := f.service.readOrganizationPlacementSnapshot(t.Context(), hubscope.NativeScope{Organization: f.project.OrganizationID}, f.service.config.Clock())
 				if err != nil || placement.SpriteFree != 1 || placement.Provisionable != 0 {

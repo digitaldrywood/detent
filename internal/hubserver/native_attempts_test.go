@@ -1246,7 +1246,7 @@ func TestNativeLeaseLossTerminalizesAttempts(t *testing.T) {
 	for _, mode := range []string{"superseded", "superseded imported", "released", "expired repair", "released repair", "superseded repair", "revoked", "release rollback"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := t.Context()
-			clock := &leaseTestClock{value: time.Date(2026, 10, 29, 12, 0, 0, 0, time.UTC)}
+			clock := &leaseTestClock{value: time.Now().UTC().Add(-95 * time.Second).Truncate(time.Microsecond)}
 			f := newDefaultNativeFixture(t, Config{Clock: clock.Now})
 			approveHubTestPolicy(t, f.service, f.base+"/policy", hubTestPolicy())
 			enroll := func() runnerFixture {
@@ -1269,7 +1269,7 @@ func TestNativeLeaseLossTerminalizesAttempts(t *testing.T) {
 			}
 			leases := []tracker.NativeLease{
 				claim(owner, items[0].WorkItemID, "lost-session", 90),
-				claim(owner, items[1].WorkItemID, "current-session", 180),
+				claim(owner, items[1].WorkItemID, "current-session", 300),
 			}
 			lease := leases[0]
 			organization, project := f.project.OrganizationID, f.project.ID
