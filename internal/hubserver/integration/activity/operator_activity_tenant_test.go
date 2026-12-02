@@ -23,6 +23,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubtest"
+	"github.com/digitaldrywood/detent/internal/hubserver/integration/hubfixture"
 	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgquery"
 	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
@@ -41,10 +42,10 @@ func TestPostgresActivityReadsLiveOutcomesAndIssueClocksWithoutSQLite(t *testing
 	base := now.Add(-time.Hour)
 	observed := now
 	details := &memoryRunDetails{}
-	provider := newHostedSecurityProvider()
+	provider := hubfixture.NewHostedSecurityProvider()
 	member := auth.Membership{ID: "member", UserID: "user", OrganizationID: "provider_org_first", Status: "active"}
 	member.Role.Slug = "owner"
-	provider.members["user"] = member
+	provider.AddMembership("user", member)
 	service := &Service{admin: admin, owner: t, echo: echo.New(), database: &database{postgres: repository}, config: Config{Logger: discardLogger(), TenantRepository: repository, AccessRepository: repository, RunDetails: details, Clock: func() time.Time { return observed }, Hosted: &HostedConfig{OrganizationID: "org_first", Provider: provider, WorkOSOrganizationID: "provider_org_first", BootstrapSubject: "user", PublicURL: "https://example.test"}}}
 	for _, org := range []tracker.OrganizationID{"org_first", "org_second"} {
 		if err := repository.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {

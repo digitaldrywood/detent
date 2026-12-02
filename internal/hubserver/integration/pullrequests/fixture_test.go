@@ -3,10 +3,7 @@ package pullrequests_test
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -20,7 +17,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/auth"
 	"github.com/digitaldrywood/detent/internal/changerequest"
 	"github.com/digitaldrywood/detent/internal/hubmaintenance"
-	"github.com/digitaldrywood/detent/internal/hubsecrets"
 	"github.com/digitaldrywood/detent/internal/hubserver"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
@@ -29,6 +25,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubtest"
+	"github.com/digitaldrywood/detent/internal/hubserver/integration/hubfixture"
 	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/pullrequests"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
@@ -83,22 +80,6 @@ func changeTestInput() tracker.ChangeVersionInput {
 	return tracker.ChangeVersionInput{BaseSHA: strings.Repeat("a", 40), HeadSHA: strings.Repeat("b", 40), MergeBaseSHA: strings.Repeat("a", 40), Repository: "https://github.com/example/repo", Code: artifact("code"), Artifacts: []tracker.ChangeArtifact{artifact("manifest")}, PolicyID: hubTestPolicy().ID}
 }
 
-type fixtureProvider struct {
-	auth.HostedProvider
-	members map[string]auth.Membership
-}
-
-func (p *fixtureProvider) Memberships(_ context.Context, user, org string) ([]auth.Membership, error) {
-	m, ok := p.members[user]
-	if !ok || m.OrganizationID != org {
-		return nil, nil
-	}
-	return []auth.Membership{m}, nil
-}
-func (p *fixtureProvider) CurrentSession(_ context.Context, identity auth.HostedIdentity) (auth.HostedIdentity, error) {
-	return identity, nil
-}
-
 type hostedSecurityUser struct {
 	identity auth.Identity
 	token    string
@@ -115,7 +96,7 @@ type fixtureService struct {
 	repository   tenantstore.Repository
 	organization tracker.OrganizationID
 	pullRequests *pullrequests.Cache
-	provider     *fixtureProvider
+	provider     *hubfixture.HostedProvider
 	users        map[string]hostedSecurityUser
 }
 
@@ -129,46 +110,22 @@ func newExportPostgresFixtureInOrganization(t *testing.T, admin *sql.DB, org tra
 	for _, apply := range configure {
 		apply(cfg)
 	}
-	provider := &fixtureProvider{members: map[string]auth.Membership{}}
-	plans := hostedplans.HostedPlansConfig{Base: hostedplans.PlanReference{ID: "pilot_free", Version: 1}, WindowSeconds: 3600, RetentionWindows: 24, ConnectedSeconds: 90, InvitationSeconds: 86400, Plans: []hostedplans.HostedPlan{{PlanReference: hostedplans.PlanReference{ID: "pilot_free", Version: 1}, Features: []string{"collaboration", "native_execution", "github_integration"}, Allowances: map[string]int64{"members": 10, "projects": 10, "repositories": 10, "registered_runners": 10, "connected_runners": 10, "concurrent_work": 5, "api_mutations": 1000000, "ingested_events": 1000000, "collaboration_bytes": 64 << 20, "history_records": 10000}}}}
-	cfg.Hosted = &hostedplans.HostedConfig{OrganizationID: string(org), WorkOSOrganizationID: "org_provider", PublicURL: "https://hub.example.test", Provider: provider, Plans: &plans}
+	provider := hubfixture.NewHostedSecurityProvider()
+	cfg.Hosted = &hostedplans.HostedConfig{OrganizationID: string(org), WorkOSOrganizationID: "org_provider", PublicURL: "https://hub.example.test", Provider: provider}
 	cfg.Clock = func() time.Time { return cfg.now() }
 	cfg.WebhookMaintenanceInterval = time.Hour
 	cfg.DatabaseBackend = hubserver.DatabasePostgres
 	config := hubtest.PostgresConfig(t, admin, hubtest.WithMaxConnections(4))
 	cfg.Postgres = &config
 	cfg.RunDetails = hubtest.NewDetails()
-	keys, err := hubsecrets.FromEnvironment(func(name string) string {
-		switch name {
-		case "DETENT_HUB_SECRET_KEYS":
-			return `{"1":"` + base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x6b}, 32)) + `"}`
-		case "DETENT_HUB_SECRET_KEY_VERSION":
-			return "1"
-		}
-		return ""
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.SecretKeys = keys
+	cfg.SecretKeys = hubfixture.SecretKeys(t)
 	repository := hubtest.RepositoryOn(t, admin, hubtest.WithMaxConnections(4), hubtest.WithClock(cfg.Clock))
 	now = cfg.now()
-	err = repository.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
-		if err := w.CreateAccessOrganization(t.Context(), accessstore.Organization{OrganizationID: org, Name: "Example", CreatedAt: now}); err != nil {
-			return err
-		}
-		if err := w.CreateAccessTenant(t.Context(), accessstore.Tenant{OrganizationID: org, ProviderID: "org_provider", PublicURL: cfg.Hosted.PublicURL, Deployment: "origin"}); err != nil {
-			return err
-		}
-		cursor, err := keys.Seal(bytes.Repeat([]byte{0x36}, 32), accessstore.SecretAAD(org, "", accessstore.NativeCursorKeyKind))
-		if err != nil {
-			return err
-		}
-		return w.StoreAccessSecret(t.Context(), accessstore.Secret{OrganizationID: org, Kind: accessstore.NativeCursorKeyKind, Envelope: cursor, UpdatedAt: now}, accessstore.SecretAudit{OrganizationID: org, Kind: accessstore.NativeCursorKeyKind, Actor: "migration", Event: "import", KeyVersion: cursor.Version, RecordedAt: now})
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	hubfixture.SeedHostedOrganization(t, repository, cfg.Config,
+		hubfixture.WithPlans(hubfixture.HostedPlans(64<<20)),
+		hubfixture.WithOrganizationName("Example", ""),
+		hubfixture.WithCursorSecret("migration", "import"),
+	)
 	project := hubtest.Project(t, repository, org, hubtest.ProjectOptions{ID: "project_example", Name: "Example", States: hubtest.States()})
 	hubtest.Policy(t, repository, cfg.RunDetails, project, hubtest.PolicyOptions{Now: now})
 	rootcfg := cfg.Config
@@ -195,10 +152,12 @@ func (f hostedSecurityFixture) user(t *testing.T, name, role, email, grant, supp
 	member := hubtest.Member(t, s.repository, s.organization, hubtest.MemberOptions{Role: role, Email: email, Projects: []tracker.ProjectID{f.project}, Now: now})
 	m := auth.Membership{ID: member.Member.MembershipID, UserID: member.Member.UserID, OrganizationID: "org_provider", Status: "active"}
 	m.Role.Slug = role
-	s.provider.members[m.UserID] = m
+	s.provider.AddMembership(m.UserID, m)
 	token := hubapi.NewID("session")
+	sessionID := hubapi.NewID("provider_session")
+	s.provider.AddSession(auth.HostedIdentity{Subject: m.UserID, OrganizationID: "org_provider", SessionID: sessionID, CreatedAt: now, ExpiresAt: now.Add(time.Hour)})
 	err := s.repository.WriteTenant(t.Context(), s.organization, corestore.Serving, func(w tenantstore.Writer) error {
-		return w.CreateAccessSession(t.Context(), accessstore.Session{OrganizationID: s.organization, Hash: apikey.HashToken(token), Email: email, Subject: m.UserID, ProviderOrganizationID: "org_provider", SessionID: hubapi.NewID("provider_session"), IdentityCreatedAt: now, IdentityExpiresAt: now.Add(time.Hour), CreatedAt: now, ExpiresAt: now.Add(time.Hour)})
+		return w.CreateAccessSession(t.Context(), accessstore.Session{OrganizationID: s.organization, Hash: apikey.HashToken(token), Email: email, Subject: m.UserID, ProviderOrganizationID: "org_provider", SessionID: sessionID, IdentityCreatedAt: now, IdentityExpiresAt: now.Add(time.Hour), CreatedAt: now, ExpiresAt: now.Add(time.Hour)})
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -220,8 +179,7 @@ func (f hostedSecurityFixture) rootRequest(t *testing.T, user hostedSecurityUser
 	request := httptest.NewRequest(method, path, bytes.NewReader(raw)).WithContext(t.Context())
 	request.Header.Set("Content-Type", "application/json")
 	request.AddCookie(&http.Cookie{Name: "detent_hosted_session", Value: user.token})
-	sum := sha256.Sum256([]byte("detent-hosted-csrf:" + user.token))
-	request.Header.Set("X-CSRF-Token", hex.EncodeToString(sum[:]))
+	request.Header.Set("X-CSRF-Token", hubfixture.HostedCSRF(user.token))
 	response := httptest.NewRecorder()
 	f.service.Handler().ServeHTTP(response, request)
 	return response

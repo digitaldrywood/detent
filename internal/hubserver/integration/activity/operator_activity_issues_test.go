@@ -71,7 +71,7 @@ func TestActivityIssueRead(t *testing.T) {
 			project := f.createProject(t, "Activity example "+tt.name)
 			scope := nativeScope{organization: f.organization, project: tracker.ProjectID(project)}
 			updateWorkflowPolicyFixtureProject(t, nativeFixture{service: f.service, project: tracker.NativeProject{OrganizationID: scope.organization, ID: scope.project}}, func(project *projectstore.Record) { project.States = lanes })
-			identity := f.provider.identity("reporter_0", "reporter@example.test", f.service.config.Hosted.WorkOSOrganizationID, "")
+			identity := f.provider.Identity("reporter_0", "reporter@example.test", f.service.config.Hosted.WorkOSOrganizationID, "")
 			membership, err := f.provider.CreateMembership(t.Context(), identity.Subject, identity.Hosted.OrganizationID, "reporter")
 			if err != nil {
 				t.Fatal(err)

@@ -1,18 +1,14 @@
 package orgsettings_test
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -81,7 +77,12 @@ func openHub(t *testing.T, cfg hubserver.Config) (*hubserver.Service, *sql.DB, *
 	}
 	repository := hubtest.RepositoryOn(t, admin, hubtest.WithMaxConnections(4))
 	if cfg.Hosted != nil {
-		seedHostedOrganization(t, repository, cfg)
+		hubfixture.SeedHostedOrganization(t, repository, cfg,
+			hubfixture.WithOrganizationName("Example organization", "local-organization"),
+			hubfixture.WithAdminToken(testHubAdminToken),
+			hubfixture.WithHubIdentity(),
+			hubfixture.WithCursorSecret("fixture", "create"),
+		)
 	}
 	service, err := hubserver.Open(t.Context(), cfg)
 	if err != nil {
@@ -93,34 +94,6 @@ func openHub(t *testing.T, cfg hubserver.Config) (*hubserver.Service, *sql.DB, *
 		}
 	})
 	return service, admin, repository, cfg
-}
-
-func seedHostedOrganization(t *testing.T, repository *postgres.Repository, cfg hubserver.Config) {
-	t.Helper()
-	organization := tracker.OrganizationID(cfg.Hosted.OrganizationID)
-	now := cfg.Clock().UTC().Truncate(time.Microsecond)
-	cursor := bytes.Repeat([]byte{0x6b}, 32)
-	envelope, err := cfg.SecretKeys.Seal(cursor, accessstore.SecretAAD(organization, "", accessstore.NativeCursorKeyKind))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := repository.WriteTenant(t.Context(), organization, corestore.Serving, func(w tenantstore.Writer) error {
-		if err := w.CreateAccessOrganization(t.Context(), accessstore.Organization{OrganizationID: organization, Name: "Example organization", Slug: "local-organization", CreatedAt: now}); err != nil {
-			return err
-		}
-		if err := w.CreateAccessTenant(t.Context(), accessstore.Tenant{OrganizationID: organization, ProviderID: cfg.Hosted.WorkOSOrganizationID, PublicURL: cfg.Hosted.PublicURL, Deployment: "origin"}); err != nil {
-			return err
-		}
-		if err := w.CreateAccessCredential(t.Context(), accessstore.Credential{OrganizationID: organization, ID: "test_hub_admin", Name: "Example administrator", Hash: apikey.HashToken(testHubAdminToken), Scope: "admin", KeyScope: "admin", ProjectAccess: "all", Kind: "service", CreatedAt: now, UpdatedAt: now}); err != nil {
-			return err
-		}
-		if err := w.CreateHubIdentity(t.Context(), accessstore.HubIdentity{OrganizationID: organization, ID: hubapi.NewID("hub"), CursorKey: cursor}); err != nil {
-			return err
-		}
-		return w.StoreAccessSecret(t.Context(), accessstore.Secret{OrganizationID: organization, Kind: accessstore.NativeCursorKeyKind, Envelope: envelope, UpdatedAt: now}, accessstore.SecretAudit{OrganizationID: organization, Kind: accessstore.NativeCursorKeyKind, Actor: "fixture", Event: "create", KeyVersion: envelope.Version, RecordedAt: now})
-	}); err != nil {
-		t.Fatal(err)
-	}
 }
 
 func newSettingsFixture(t *testing.T, cfg hubserver.Config) settingsFixture {
@@ -159,50 +132,17 @@ func (f settingsFixture) otherOrganization(t *testing.T, name string) tracker.Or
 	return organization
 }
 
-type hostedProvider struct {
-	auth.HostedProvider
-	mu      sync.Mutex
-	members map[string]auth.Membership
-}
-
-func (p *hostedProvider) Memberships(_ context.Context, user, organization string) ([]auth.Membership, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	member, ok := p.members[user]
-	if !ok || member.OrganizationID != organization {
-		return nil, nil
-	}
-	return []auth.Membership{member}, nil
-}
-
-func (p *hostedProvider) CurrentSession(_ context.Context, identity auth.HostedIdentity) (auth.HostedIdentity, error) {
-	return identity, nil
-}
-
-func (p *hostedProvider) SetMembershipRole(_ context.Context, user, role string) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	member := p.members[user]
-	member.Role.Slug = role
-	p.members[user] = member
-	return nil
-}
-
-func hostedPlans(collaborationBytes int64) hostedplans.HostedPlansConfig {
-	return hostedplans.HostedPlansConfig{Base: hostedplans.PlanReference{ID: "pilot_free", Version: 1}, WindowSeconds: 3600, RetentionWindows: 24, ConnectedSeconds: 90, InvitationSeconds: 86400, Plans: []hostedplans.HostedPlan{{PlanReference: hostedplans.PlanReference{ID: "pilot_free", Version: 1}, Features: []string{"collaboration", "native_execution", "github_integration"}, Allowances: map[string]int64{"members": 10, "projects": 10, "repositories": 10, "registered_runners": 10, "connected_runners": 10, "concurrent_work": 5, "api_mutations": 1000000, "ingested_events": 1000000, "collaboration_bytes": collaborationBytes, "history_records": 10000}}}}
-}
-
 type hostedFixture struct {
 	settingsFixture
-	provider *hostedProvider
+	provider *hubfixture.HostedProvider
 	members  map[string]hubtest.SeededMember
 	cookies  map[string]*http.Cookie
 }
 
 func newHostedFixture(t *testing.T, cfg hubserver.Config, collaborationBytes int64) *hostedFixture {
 	t.Helper()
-	provider := &hostedProvider{members: map[string]auth.Membership{}}
-	plans := hostedPlans(collaborationBytes)
+	provider := hubfixture.NewHostedSecurityProvider()
+	plans := hubfixture.HostedPlans(collaborationBytes)
 	cfg.Hosted = &hostedplans.HostedConfig{OrganizationID: "org_browser_preview", WorkOSOrganizationID: "provider_org_browser_preview", PublicURL: "https://browser.example.test", Provider: provider, Plans: &plans}
 	base := newSettingsFixture(t, cfg)
 	f := &hostedFixture{settingsFixture: base, provider: provider, members: map[string]hubtest.SeededMember{}, cookies: map[string]*http.Cookie{}}
@@ -215,11 +155,13 @@ func newHostedFixture(t *testing.T, cfg hubserver.Config, collaborationBytes int
 		f.members[account.name] = member
 		membership := auth.Membership{ID: member.Member.MembershipID, UserID: member.Member.UserID, OrganizationID: base.config.Hosted.WorkOSOrganizationID, Status: "active"}
 		membership.Role.Slug = account.role
-		provider.members[member.Member.UserID] = membership
+		provider.AddMembership(member.Member.UserID, membership)
 		now := time.Now().UTC().Truncate(time.Microsecond)
 		token := hubapi.NewID("session")
+		sessionID := hubapi.NewID("provider_session")
+		provider.AddSession(auth.HostedIdentity{Subject: member.Member.UserID, OrganizationID: base.config.Hosted.WorkOSOrganizationID, SessionID: sessionID, CreatedAt: now, ExpiresAt: now.Add(time.Hour)})
 		if err := f.repository.WriteTenant(t.Context(), organization, corestore.Serving, func(w tenantstore.Writer) error {
-			return w.CreateAccessSession(t.Context(), accessstore.Session{OrganizationID: organization, Hash: apikey.HashToken(token), Email: member.Member.Email, Subject: member.Member.UserID, ProviderOrganizationID: base.config.Hosted.WorkOSOrganizationID, SessionID: hubapi.NewID("provider_session"), IdentityCreatedAt: now, IdentityExpiresAt: now.Add(time.Hour), CreatedAt: now, ExpiresAt: now.Add(time.Hour)})
+			return w.CreateAccessSession(t.Context(), accessstore.Session{OrganizationID: organization, Hash: apikey.HashToken(token), Email: member.Member.Email, Subject: member.Member.UserID, ProviderOrganizationID: base.config.Hosted.WorkOSOrganizationID, SessionID: sessionID, IdentityCreatedAt: now, IdentityExpiresAt: now.Add(time.Hour), CreatedAt: now, ExpiresAt: now.Add(time.Hour)})
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -251,8 +193,7 @@ func (f *hostedFixture) request(t *testing.T, account, method, path string, valu
 	request.Header.Set("Origin", f.config.Hosted.PublicURL)
 	if cookie := f.cookies[account]; cookie != nil {
 		request.AddCookie(cookie)
-		digest := sha256.Sum256([]byte("detent-hosted-csrf:" + cookie.Value))
-		request.Header.Set("X-CSRF-Token", hex.EncodeToString(digest[:]))
+		request.Header.Set("X-CSRF-Token", hubfixture.HostedCSRF(cookie.Value))
 	}
 	return request
 }

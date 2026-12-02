@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,7 +11,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -25,7 +23,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/auth"
 	"github.com/digitaldrywood/detent/internal/chat"
-	"github.com/digitaldrywood/detent/internal/hubsecrets"
 	"github.com/digitaldrywood/detent/internal/hubserver"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
@@ -34,6 +31,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubauth"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubtest"
+	"github.com/digitaldrywood/detent/internal/hubserver/integration/hubfixture"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/usagecosts"
@@ -118,22 +116,6 @@ func validateDetail(ctx context.Context, store attachment.DetailStore, organizat
 	return nil
 }
 
-func keys(t *testing.T) *hubsecrets.Keyring {
-	t.Helper()
-	k, e := hubsecrets.FromEnvironment(func(name string) string {
-		switch name {
-		case "DETENT_HUB_SECRET_KEYS":
-			return `{"1":"` + base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x6b}, 32)) + `"}`
-		case "DETENT_HUB_SECRET_KEY_VERSION":
-			return "1"
-		}
-		return ""
-	})
-	if e != nil {
-		t.Fatal(e)
-	}
-	return k
-}
 func performHubAPIRequest(t *testing.T, service *testHub, method, path, token string, payload any) *httptest.ResponseRecorder {
 	t.Helper()
 	var body []byte
@@ -205,173 +187,6 @@ func seedAdmin(t *testing.T, repo tenantstore.Repository, org tracker.Organizati
 	}
 }
 
-type hostedSecurityProvider struct {
-	mu                   sync.Mutex
-	sessions             map[string]auth.HostedIdentity
-	members              map[string]auth.Membership
-	codes                map[string]auth.Identity
-	invitations          map[string]auth.Invitation
-	invitationRoles      map[string]string
-	inviteErrAfterCreate error
-	exchanges            int
-	revokeErr            error
-	revoked              []string
-}
-
-func newHostedSecurityProvider() *hostedSecurityProvider {
-	return &hostedSecurityProvider{
-		sessions:        make(map[string]auth.HostedIdentity),
-		members:         make(map[string]auth.Membership),
-		codes:           make(map[string]auth.Identity),
-		invitations:     make(map[string]auth.Invitation),
-		invitationRoles: make(map[string]string),
-	}
-}
-
-func (p *hostedSecurityProvider) AuthorizationURL(state, nonce, verifier string) string {
-	return "https://identity.example.test/authorize?" + url.Values{"state": {state}, "nonce": {nonce}, "code_challenge": {verifier}}.Encode()
-}
-
-func (p *hostedSecurityProvider) Exchange(_ context.Context, code, _, _ string) (auth.Identity, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.exchanges++
-	identity, ok := p.codes[code]
-	if !ok {
-		return auth.Identity{}, auth.ErrHostedIdentity
-	}
-	delete(p.codes, code)
-	return identity, nil
-}
-
-func (p *hostedSecurityProvider) CurrentSession(_ context.Context, identity auth.HostedIdentity) (auth.HostedIdentity, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	current, ok := p.sessions[identity.SessionID]
-	if !ok {
-		return auth.HostedIdentity{}, auth.ErrHostedIdentity
-	}
-	return current, nil
-}
-
-func (p *hostedSecurityProvider) Memberships(_ context.Context, user, organization string) ([]auth.Membership, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	var members []auth.Membership
-	for _, membership := range p.members {
-		if (user == "" || membership.UserID == user) && (organization == "" || membership.OrganizationID == organization) {
-			members = append(members, membership)
-		}
-	}
-	return members, nil
-}
-
-func (p *hostedSecurityProvider) Organization(_ context.Context, id string) (auth.Organization, error) {
-	return auth.Organization{ID: id, ExternalID: "org_security", Name: "Organization"}, nil
-}
-
-func (p *hostedSecurityProvider) CreateOrganization(_ context.Context, externalID, name string) (auth.Organization, error) {
-	return auth.Organization{ID: "org_provider", ExternalID: externalID, Name: name}, nil
-}
-
-func (p *hostedSecurityProvider) CreateMembership(_ context.Context, user, organization, role string) (auth.Membership, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	member := auth.Membership{ID: "membership_" + user, UserID: user, OrganizationID: organization, Status: "active"}
-	member.Role.Slug = role
-	p.members[member.ID] = member
-	return member, nil
-}
-
-func (p *hostedSecurityProvider) SetMembershipRole(_ context.Context, id, role string) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	member, ok := p.members[id]
-	if !ok {
-		return auth.ErrHostedIdentity
-	}
-	member.Role.Slug = role
-	p.members[id] = member
-	return nil
-}
-
-func (p *hostedSecurityProvider) RevokeMembership(_ context.Context, id string) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	member, ok := p.members[id]
-	if !ok {
-		return auth.ErrHostedIdentity
-	}
-	member.Status = "inactive"
-	p.members[id] = member
-	return nil
-}
-
-func (p *hostedSecurityProvider) Invite(_ context.Context, organization, email, role, _ string) (auth.Invitation, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	invitation := auth.Invitation{ID: fmt.Sprintf("invitation_%d", len(p.invitations)+1), Email: email, OrganizationID: organization, State: "pending", ExpiresAt: time.Now().Add(time.Hour)}
-	p.invitations[invitation.ID] = invitation
-	p.invitationRoles[invitation.ID] = role
-	return invitation, p.inviteErrAfterCreate
-}
-
-func (p *hostedSecurityProvider) Invitation(_ context.Context, token string) (auth.Invitation, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	invitation, ok := p.invitations[token]
-	if !ok {
-		return auth.Invitation{}, auth.ErrHostedIdentity
-	}
-	return invitation, nil
-}
-
-func (p *hostedSecurityProvider) RevokeInvitation(_ context.Context, id string) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	invitation, ok := p.invitations[id]
-	if !ok || invitation.State != "pending" {
-		return auth.ErrHostedIdentity
-	}
-	invitation.State = "revoked"
-	p.invitations[id] = invitation
-	return nil
-}
-
-func (p *hostedSecurityProvider) ResendInvitation(ctx context.Context, id string) error {
-	invitation, err := p.Invitation(ctx, id)
-	if err != nil || invitation.State != "pending" {
-		return auth.ErrHostedIdentity
-	}
-	return nil
-}
-
-func (p *hostedSecurityProvider) AcceptInvitation(_ context.Context, token, user string) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	invitation, ok := p.invitations[token]
-	if !ok || invitation.State != "pending" {
-		return auth.ErrHostedIdentity
-	}
-	invitation.State, invitation.AcceptedUserID = "accepted", user
-	p.invitations[token] = invitation
-	member := auth.Membership{ID: "membership_" + user, UserID: user, OrganizationID: invitation.OrganizationID, Status: "active"}
-	member.Role.Slug = p.invitationRoles[token]
-	p.members[member.ID] = member
-	return nil
-}
-
-func (p *hostedSecurityProvider) RevokeSession(_ context.Context, id string) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.revoked = append(p.revoked, id)
-	if p.revokeErr != nil {
-		return p.revokeErr
-	}
-	delete(p.sessions, id)
-	return nil
-}
-
 type Config = hubserver.Config
 type leaseTestClock struct {
 	mu    sync.Mutex
@@ -419,7 +234,7 @@ func newClockedPostgresNativeService(t *testing.T, cfg Config) *testHub {
 	if cfg.RunDetails == nil {
 		cfg.RunDetails = &memoryRunDetails{}
 	}
-	cfg.SecretKeys = keys(t)
+	cfg.SecretKeys = hubfixture.SecretKeys(t)
 	for _, org := range []tracker.OrganizationID{"org_first", "org_first_second"} {
 		hubtest.Organization(t, repo, hubtest.OrganizationOptions{ID: org, Now: cfg.Clock()})
 		seedAdmin(t, repo, org, cfg.Clock)
@@ -687,7 +502,7 @@ type usageHostedFixture struct {
 	service                 *testHub
 	project, privateProject string
 	actors                  map[string]hubtest.HTTPActor
-	provider                *hostedSecurityProvider
+	provider                *hubfixture.HostedProvider
 }
 
 func newUsageHostedFixture(t *testing.T) usageHostedFixture {
@@ -697,18 +512,11 @@ func newUsageHostedFixture(t *testing.T) usageHostedFixture {
 	details := &memoryRunDetails{}
 	now := time.Now().UTC()
 	org := tracker.OrganizationID("org_browser_preview")
-	if err := repo.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
-		if err := w.CreateAccessOrganization(t.Context(), accessstore.Organization{OrganizationID: org, Name: "Example", CreatedAt: now}); err != nil {
-			return err
-		}
-		return w.CreateAccessTenant(t.Context(), accessstore.Tenant{OrganizationID: org, ProviderID: "provider_" + string(org), Deployment: "origin", PublicURL: "https://example.test"})
-	}); err != nil {
-		t.Fatal(err)
-	}
+	provider := hubfixture.NewHostedSecurityProvider()
+	cfg := Config{Clock: time.Now, RunDetails: details, SecretKeys: hubfixture.SecretKeys(t), Hosted: &hostedplans.HostedConfig{OrganizationID: string(org), WorkOSOrganizationID: "provider_" + string(org), Provider: provider, PublicURL: "https://example.test"}}
+	hubfixture.SeedHostedOrganization(t, repo, cfg, hubfixture.WithOrganizationName("Example", ""))
 	project := hubtest.Project(t, repo, org, hubtest.ProjectOptions{Name: "Public"})
 	private := hubtest.Project(t, repo, org, hubtest.ProjectOptions{Name: "Private"})
-	provider := newHostedSecurityProvider()
-	cfg := Config{Clock: time.Now, RunDetails: details, SecretKeys: keys(t), Hosted: &hostedplans.HostedConfig{OrganizationID: string(org), WorkOSOrganizationID: "provider_" + string(org), Provider: provider, PublicURL: "https://example.test"}}
 	h := openHub(t, &testHub{admin: admin, owner: t}, cfg, repo)
 	harness := hubtest.NewHTTP(t, hubtest.HTTPOptions{Repository: repo, Organization: org, Now: cfg.Clock}, func(*echo.Group, hubtest.HTTPDeps) {})
 	f := usageHostedFixture{service: h, project: string(project.ID), privateProject: string(private.ID), provider: provider, actors: map[string]hubtest.HTTPActor{}}
@@ -729,8 +537,8 @@ func newUsageHostedFixture(t *testing.T) usageHostedFixture {
 		member := actor.Member.Member
 		membership := auth.Membership{ID: member.MembershipID, UserID: member.UserID, OrganizationID: cfg.Hosted.WorkOSOrganizationID, Status: "active"}
 		membership.Role.Slug = entry.role
-		provider.members[membership.ID] = membership
-		provider.sessions[session.SessionID] = auth.HostedIdentity{Subject: member.UserID, OrganizationID: cfg.Hosted.WorkOSOrganizationID, SessionID: session.SessionID, CreatedAt: session.IdentityCreatedAt, ExpiresAt: session.IdentityExpiresAt}
+		provider.AddMembership(membership.ID, membership)
+		provider.AddSession(auth.HostedIdentity{Subject: member.UserID, OrganizationID: cfg.Hosted.WorkOSOrganizationID, SessionID: session.SessionID, CreatedAt: session.IdentityCreatedAt, ExpiresAt: session.IdentityExpiresAt})
 	}
 	return f
 }
@@ -742,12 +550,4 @@ func (f usageHostedFixture) usage(t *testing.T, account, path string, status int
 	f.service.Handler().ServeHTTP(response, request)
 	requireNativeStatus(t, response, status)
 	return response
-}
-
-func (*hostedSecurityProvider) HasUser(context.Context, string) (bool, error) { return true, nil }
-func (*hostedSecurityProvider) VerifyAccess(context.Context, string) (auth.HostedAccess, error) {
-	return auth.HostedAccess{}, auth.ErrHostedIdentity
-}
-func (*hostedSecurityProvider) RefreshAccess(context.Context, string, string) (auth.HostedAccess, auth.HostedTokens, error) {
-	return auth.HostedAccess{}, auth.HostedTokens{}, auth.ErrHostedIdentity
 }
