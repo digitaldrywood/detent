@@ -4,9 +4,8 @@ import "context"
 
 var openSessions pathLeaseRegistry
 
-func HoldSession(path string) func() {
-	release, _ := openSessions.Use(context.Background(), path)
-	return release
+func HoldSession(ctx context.Context, path string) (func(), error) {
+	return openSessions.Use(ctx, path)
 }
 
 func sessionHeld(path string) bool {

@@ -238,7 +238,10 @@ func attemptScope(organization, project string) string {
 	if organization == "" || project == "" {
 		return ""
 	}
-	ids, _ := json.Marshal([2]string{organization, project})
+	ids, err := json.Marshal([2]string{organization, project})
+	if err != nil {
+		return ""
+	}
 	digest := sha256.Sum256(ids)
 	return hex.EncodeToString(digest[:16])
 }

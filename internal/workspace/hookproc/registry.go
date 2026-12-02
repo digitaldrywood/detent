@@ -114,18 +114,21 @@ func WithHookProcesses(ctx context.Context) (context.Context, func() error) {
 	}
 }
 
-func (u *Registry) Start(ctx context.Context, path string) (*Owner, error) {
+func (u *Registry) Start(ctx context.Context, path string) (*Owner, bool, error) {
 	if u == nil || (runtime.GOOS != "darwin" && runtime.GOOS != "linux") {
-		return nil, nil
+		return nil, false, nil
 	}
 	lifetime := hookLifetimeFromContext(ctx)
 	descriptor, err := NewLifetime()
 	if err != nil {
-		return nil, fmt.Errorf("open hook lifetime: %w", err)
+		return nil, false, fmt.Errorf("open hook lifetime: %w", err)
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	setup, _ := ctx.Value(workspaceSetupKey{}).(*workspaceSetup)
+	setup, ok := ctx.Value(workspaceSetupKey{}).(*workspaceSetup)
+	if !ok {
+		setup = nil
+	}
 	owner := &Owner{lock: make(chan struct{}, 1), uses: u, path: path, token: rand.Text(), lifetime: lifetime, descriptor: descriptor, running: true, setup: setup}
 	if u.hooks == nil {
 		u.hooks = make(map[string]map[*Owner]struct{})
@@ -139,7 +142,7 @@ func (u *Registry) Start(ctx context.Context, path string) (*Owner, error) {
 		if lifetime.finished.Load() {
 			lifetime.mu.Unlock()
 			delete(u.hooks[path], owner)
-			return nil, errors.Join(ErrWorkspacePreserved, descriptor.Close())
+			return nil, false, errors.Join(ErrWorkspacePreserved, descriptor.Close())
 		}
 		if lifetime.processes == nil {
 			lifetime.processes = make(map[*Owner]struct{})
@@ -147,7 +150,7 @@ func (u *Registry) Start(ctx context.Context, path string) (*Owner, error) {
 		lifetime.processes[owner] = struct{}{}
 		lifetime.mu.Unlock()
 	}
-	return owner, nil
+	return owner, true, nil
 }
 
 func (u *Registry) removable(ctx context.Context, path string) ([]*Owner, error) {

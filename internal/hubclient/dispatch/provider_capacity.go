@@ -98,11 +98,11 @@ func (s *Scheduler) claimPreviewCandidates(ctx context.Context, request orchestr
 							return leases, err
 						}
 					}
-					plan, err := client.ResolvePlan(discoveryCtx, recovery, request.Policy, receipts)
+					plan, ok, err := client.ResolvePlan(discoveryCtx, recovery, request.Policy, receipts)
 					if err != nil {
 						return leases, err
 					}
-					if plan.NeedsProvider() {
+					if ok && plan.NeedsProvider() {
 						resolve = request.PlanProviderRequirement
 					}
 				}

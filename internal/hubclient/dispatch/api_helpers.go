@@ -13,4 +13,3 @@ func hubErrorCode(err error) string { return api.HubErrorCode(err) }
 func claimLost(err error) bool      { return api.ClaimLost(err) }
 
 func issueFromNative(native tracker.NativeIssue) connector.Issue { return api.IssueFromNative(native) }
-func nativeMutationError(err error) error                        { return api.NativeMutationError(err) }

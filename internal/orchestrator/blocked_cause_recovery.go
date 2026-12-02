@@ -353,18 +353,6 @@ func blockedRecoveryDecisionShouldMaterialize(reason string) bool {
 	}
 }
 
-func blockedDependencyWaitingReason(blockers []dependencyBlocker) string {
-	parts := make([]string, 0, len(blockers))
-	for _, blocker := range blockers {
-		part := dependencyBlockerLabel(blocker)
-		if state := dependencyBlockerState(blocker); state != "" {
-			part += " (" + state + ")"
-		}
-		parts = append(parts, part)
-	}
-	return "waiting on " + strings.Join(parts, ", ")
-}
-
 func blockedRecoveryReachability(action string) string {
 	switch strings.ToLower(strings.TrimSpace(action)) {
 	case "hold":

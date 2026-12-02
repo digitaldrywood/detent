@@ -1508,18 +1508,15 @@ func defaultGitRemoteURL(ctx context.Context, path string) (string, error) {
 func defaultGitTracked(ctx context.Context, path string) (bool, error) {
 	commandCtx, cancel := context.WithTimeout(ctx, doctorCommandTimeout)
 	defer cancel()
-
-	cmd := exec.CommandContext(commandCtx, "git", "-C", filepath.Dir(path), "ls-files", "--error-unmatch", "--", filepath.Base(path)) // #nosec G204 -- the local workflow path is passed as a git argument, not shell input.
+	cmd := exec.CommandContext(commandCtx, "git")
+	cmd.Args = []string{"git", "-C", filepath.Dir(path), "ls-files", "--error-unmatch", "--", filepath.Base(path)}
 	output, err := cmd.CombinedOutput()
 	if commandCtx.Err() != nil {
 		return false, commandCtx.Err()
 	}
-	if err == nil {
-		return true, nil
-	}
 	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
-		return false, nil
+	if err == nil || (errors.As(err, &exitErr) && exitErr.ExitCode() == 1) {
+		return err == nil, nil
 	}
 	if detail := strings.TrimSpace(string(output)); detail != "" {
 		return false, fmt.Errorf("check tracked file: %w: %s", err, detail)

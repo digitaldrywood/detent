@@ -282,8 +282,16 @@ func (i loopToolItem) experiment(root string) (progresscheck.ToolExperiment, boo
 			return e, false
 		}
 		e.WorkspaceDir = dir
-		e.Arguments, _ = json.Marshal(i.Command)
-		e.Result, _ = json.Marshal(*i.AggregatedOutput)
+		args, err := json.Marshal(i.Command)
+		if err != nil {
+			return e, false
+		}
+		result, err := json.Marshal(*i.AggregatedOutput)
+		if err != nil {
+			return e, false
+		}
+		e.Arguments = args
+		e.Result = result
 	case "mcpToolCall", "dynamicToolCall":
 		if i.Tool == "" || len(i.Arguments) == 0 {
 			return e, false

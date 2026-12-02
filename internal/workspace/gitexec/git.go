@@ -152,7 +152,7 @@ func RunCommand(ctx context.Context, cmd *exec.Cmd) error {
 
 func runOwnedGitCommand(ctx context.Context, cmd *exec.Cmd) error {
 	runErr, cleanupErr := procgroup.RunOwned(ctx, cmd)
-	if runErr == exec.ErrWaitDelay && ctx.Err() == nil {
+	if isOnlyWaitDelay(runErr) && ctx.Err() == nil {
 		runErr = nil
 	}
 	return errors.Join(runErr, cleanupErr)
@@ -589,7 +589,7 @@ func WithinLimit(ctx context.Context, workspacePath string, env []string, maxByt
 		}
 		return "", true, nil
 	}
-	if waitErr == nil || (waitErr == exec.ErrWaitDelay && ctx.Err() == nil) {
+	if waitErr == nil || (isOnlyWaitDelay(waitErr) && ctx.Err() == nil) {
 		return output, false, nil
 	}
 
@@ -611,6 +611,19 @@ func WithinLimit(ctx context.Context, workspacePath string, env []string, maxByt
 	}
 }
 
+func isOnlyWaitDelay(err error) bool {
+	if err == nil {
+		return false
+	}
+	if _, ok := err.(interface{ Unwrap() []error }); ok {
+		return false
+	}
+	if wrapped, ok := err.(interface{ Unwrap() error }); ok {
+		return isOnlyWaitDelay(wrapped.Unwrap())
+	}
+	return errors.Is(err, exec.ErrWaitDelay)
+}
+
 func nonTruncationCommandError(err error) error {
 	if err == nil {
 		return nil
@@ -624,16 +637,17 @@ func nonTruncationCommandError(err error) error {
 		}
 		return errors.Join(kept...)
 	}
-	if err == exec.ErrWaitDelay || err == context.Canceled {
-		return nil
-	}
-	if _, ok := err.(*exec.ExitError); ok {
-		return nil
-	}
 	if wrapped, ok := err.(interface{ Unwrap() error }); ok {
 		if rem := nonTruncationCommandError(wrapped.Unwrap()); rem != nil {
 			return err
 		}
+		return nil
+	}
+	if errors.Is(err, exec.ErrWaitDelay) || errors.Is(err, context.Canceled) {
+		return nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
 		return nil
 	}
 	return err

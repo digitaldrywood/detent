@@ -52,7 +52,7 @@ func (e *nativeExecution) SetPhaseProvider(ctx context.Context, requirement prov
 		return e.unavailable(e.executionError(ctx, err))
 	}
 	if current.ID != lease.ID || current.FencingToken != lease.FencingToken || current.ProviderReservation == nil || current.ProviderReservation.Requirement != requirement {
-		return e.unavailable(errors.New("Hub returned a different phase provider reservation"))
+		return e.unavailable(errors.New("hub returned a different phase provider reservation"))
 	}
 	e.phaseReservation.Store(current.ProviderReservation)
 	return e.validateProviderStart(identity)

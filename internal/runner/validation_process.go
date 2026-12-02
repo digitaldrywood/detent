@@ -34,7 +34,10 @@ func withWorkerSessionStartKey(ctx context.Context, key string) context.Context 
 }
 
 func WorkerSessionStartKey(ctx context.Context) string {
-	key, _ := ctx.Value(workerSessionStartKey{}).(string)
+	key, ok := ctx.Value(workerSessionStartKey{}).(string)
+	if !ok {
+		return ""
+	}
 	return key
 }
 

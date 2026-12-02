@@ -408,7 +408,10 @@ func TestLocalGitLeavesAHeldSessionAlone(t *testing.T) {
 				t.Fatalf("Create() error = %v", err)
 			}
 			runGit(t, info.Path, "checkout", "--detach", "HEAD")
-			release := HoldSession(info.Path)
+			release, err := HoldSession(t.Context(), info.Path)
+			if err != nil {
+				t.Fatalf("HoldSession() error = %v", err)
+			}
 			if !tt.held {
 				release()
 			}
@@ -452,7 +455,11 @@ func TestHoldSessionCountsEveryHolder(t *testing.T) {
 		key := filepath.Join(path, tt.name)
 		releases := make([]func(), 0, tt.holders)
 		for range tt.holders {
-			releases = append(releases, HoldSession(key))
+			release, err := HoldSession(t.Context(), key)
+			if err != nil {
+				t.Fatalf("HoldSession() error = %v", err)
+			}
+			releases = append(releases, release)
 		}
 		if tt.release < 0 {
 			releases[0]()

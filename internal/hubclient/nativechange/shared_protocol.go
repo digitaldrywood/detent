@@ -10,7 +10,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-func nativeLeaseLost(err error) bool          { return api.NativeLeaseLost(err) }
 func executionID(prefix, value string) string { return api.ExecutionID(prefix, value) }
 func cancelNativeReleasedAttempt(ctx context.Context, client *NativeClient, item tracker.NativeWorkItemID, attempt tracker.NativeAttempt) error {
 	return api.CancelNativeReleasedAttempt(ctx, client, item, attempt)

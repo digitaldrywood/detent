@@ -361,7 +361,7 @@ func TestPlanContinuationBindsDraftOwnerAndCurrentDirection(t *testing.T) {
 				review = gate.PlanReviewBoth
 			}
 			pinned := policy.Descriptor{ID: receipt.PolicyID, Gates: policy.Gates{PlanReview: review}}
-			resolved, err := scoped.ResolvePlan(t.Context(), recovery, pinned, receipts)
+			resolved, _, err := scoped.ResolvePlan(t.Context(), recovery, pinned, receipts)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -15,7 +15,7 @@ import (
 
 type noopValidationProcess struct{}
 
-func (noopValidationProcess) Started(context.Context, procgroup.Identity) error           { return nil }
+func (noopValidationProcess) Started(context.Context, procgroup.Identity) error         { return nil }
 func (noopValidationProcess) Finished(context.Context, gate.CommandResult, error) error { return nil }
 
 type noChangeLandingExecution struct {

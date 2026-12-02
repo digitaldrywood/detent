@@ -586,8 +586,8 @@ kill -TERM "$watchdog" 2>/dev/null
 wait "$watchdog" 2>/dev/null
 exit "$status"
 `
-	cmd := exec.CommandContext(processCtx, "/bin/sh", "-c", supervise, "pgtest", "postgres", "-D", "data", "-h", "", "-k", socketDir, "-c", "lc_messages=C", "-c", "logging_collector=off", "-c", "fsync=off", "-c", "synchronous_commit=off", "-c", "full_page_writes=off")
-	cmd.Args = append(cmd.Args, "-c", "max_connections="+strconv.Itoa(binaryConnectionLimit()))
+	cmd := exec.CommandContext(processCtx, "/bin/sh")
+	cmd.Args = []string{"/bin/sh", "-c", supervise, "pgtest", "postgres", "-D", "data", "-h", "", "-k", socketDir, "-c", "lc_messages=C", "-c", "logging_collector=off", "-c", "fsync=off", "-c", "synchronous_commit=off", "-c", "full_page_writes=off", "-c", "max_connections=" + strconv.Itoa(binaryConnectionLimit())}
 	cmd.Dir = dir
 	cmd.Env = init.Env
 	cmd.Stdin = lifetime

@@ -423,27 +423,3 @@ func recordBlockedRecoveryReasonEvent(
 		t.Fatalf("RecordWorkflowPhaseEvent() error = %v", err)
 	}
 }
-
-func assertWorkflowActionSignature(
-	t *testing.T,
-	metrics *autoPromoteWorkflowMetricsRecorder,
-	issue connector.Issue,
-	action string,
-	signature string,
-) {
-	t.Helper()
-
-	for _, event := range metrics.snapshot() {
-		if event.IssueID != issue.ID {
-			continue
-		}
-		metadata, ok := workflowLaneMetadataFromJSON(event.MetadataJSON)
-		if !ok {
-			continue
-		}
-		if workflowLaneMetadataHasActionSignature(metadata, action, signature) {
-			return
-		}
-	}
-	t.Fatalf("missing workflow action signature action=%q signature=%q in events %#v", action, signature, metrics.snapshot())
-}

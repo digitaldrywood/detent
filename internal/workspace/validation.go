@@ -66,8 +66,7 @@ func (l *LocalGit) PrepareNoChangeReview(ctx context.Context, info Info, issue I
 	basePath := filepath.Join(scratch, filepath.Base(normalized.Path))
 	release, err := l.acquireSourceOperation(ctx)
 	if err != nil {
-		_ = os.Remove(scratch)
-		return Info{}, Issue{}, noop, err
+		return Info{}, Issue{}, noop, errors.Join(err, os.Remove(scratch))
 	}
 	_, addErr := runGitAt(ctx, normalized.Path, "-c", "core.hooksPath="+os.DevNull, "worktree", "add", "--detach", basePath, expected)
 	if addErr != nil {

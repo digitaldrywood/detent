@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -64,7 +65,7 @@ func holdsDarwinFIFOWriter(pid int, marker unix.Stat_t) (bool, error) {
 		inode        uint64
 		statAndVnode [136]byte
 	}
-	size, _, err := unix.Syscall6(unix.SYS_PROC_INFO, procInfoPIDFDInfo, uintptr(pid), procPIDFDVnodeInfo, hookDescriptor, uintptr(unsafe.Pointer(&vnode)), unsafe.Sizeof(vnode))
+	size, _, err := unix.Syscall6(syscall.SYS_PROC_INFO, procInfoPIDFDInfo, uintptr(pid), procPIDFDVnodeInfo, hookDescriptor, uintptr(unsafe.Pointer(&vnode)), unsafe.Sizeof(vnode))
 	if err != 0 {
 		if errors.Is(err, unix.EBADF) || errors.Is(err, unix.ESRCH) || errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES) {
 			return false, nil

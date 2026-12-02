@@ -30,7 +30,7 @@ func MarkWorkspaceSetupPending(root, path, command string) error {
 	return workpath.EnsurePrivateDirectories(root, filepath.Join(root, pendingWorkspaceSetupPath(path)))
 }
 
-func ClearWorkspaceSetupPending(root, path string) error {
+func ClearWorkspaceSetupPending(root, path string) (err error) {
 	dir, err := os.OpenRoot(root)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
@@ -38,7 +38,9 @@ func ClearWorkspaceSetupPending(root, path string) error {
 	if err != nil {
 		return err
 	}
-	defer dir.Close()
+	defer func() {
+		err = errors.Join(err, dir.Close())
+	}()
 	return dir.RemoveAll(pendingWorkspaceSetupPath(path))
 }
 
@@ -51,7 +53,9 @@ func (u *Registry) CheckWorkspaceSetup(root, path string) (retryCleanup bool, er
 	if err != nil {
 		return false, err
 	}
-	defer dir.Close()
+	defer func() {
+		err = errors.Join(err, dir.Close())
+	}()
 	marker := pendingWorkspaceSetupPath(path)
 	if _, err := dir.Lstat(marker); errors.Is(err, fs.ErrNotExist) {
 		return false, nil
@@ -84,12 +88,14 @@ func MarkWorkspaceSetupRetired(root, path string) error {
 	return recordWorkspaceSetupStatus(root, path, "retired")
 }
 
-func recordWorkspaceSetupStatus(root, path, status string) error {
+func recordWorkspaceSetupStatus(root, path, status string) (err error) {
 	dir, err := os.OpenRoot(root)
 	if err != nil {
 		return err
 	}
-	defer dir.Close()
+	defer func() {
+		err = errors.Join(err, dir.Close())
+	}()
 	file, err := dir.OpenFile(filepath.Join(pendingWorkspaceSetupPath(path), status), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if errors.Is(err, fs.ErrExist) || status == "retired" && errors.Is(err, fs.ErrNotExist) {
 		return nil

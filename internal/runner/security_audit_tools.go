@@ -66,8 +66,8 @@ func cleanAuditRepoPath(raw string) (string, error) {
 func runSecurityAuditGit(ctx context.Context, repoPath string, maxBytes int, args ...string) ([]byte, int, bool, error) {
 	gitCtx, cancel := context.WithTimeout(ctx, securityAuditGitToolTimeout)
 	defer cancel()
-	fullArgs := append([]string{"--no-replace-objects", "-C", repoPath}, args...)
-	cmd := exec.CommandContext(gitCtx, "git", fullArgs...)
+	cmd := exec.CommandContext(gitCtx, "git")
+	cmd.Args = append([]string{"git", "--no-replace-objects", "-C", repoPath}, args...)
 	cmd.Env = append(os.Environ(), "GIT_NO_REPLACE_OBJECTS=1")
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {

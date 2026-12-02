@@ -608,7 +608,7 @@ func (e *agentDurationLimitError) Is(target error) bool {
 }
 
 func (e *agentDurationLimitError) Unwrap() error {
-	if e.limit == ErrTurnDurationExceeded {
+	if errors.Is(e.limit, ErrTurnDurationExceeded) {
 		return &sessiontimeout.Error{Kind: sessiontimeout.TurnDeadline, Limit: e.duration}
 	}
 	return nil

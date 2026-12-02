@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 )
 
 const (
@@ -166,12 +167,14 @@ func (l *ToolLoop) cycleKey(period int) string {
 	cycle := l.history[len(l.history)-period:]
 	var key string
 	for start := range cycle {
-		var rotation string
+		var rotation strings.Builder
 		for offset := range cycle {
-			rotation += cycle[(start+offset)%period].fingerprint + "\x00"
+			rotation.WriteString(cycle[(start+offset)%period].fingerprint)
+			rotation.WriteByte(0)
 		}
-		if key == "" || rotation < key {
-			key = rotation
+		candidate := rotation.String()
+		if key == "" || candidate < key {
+			key = candidate
 		}
 	}
 	digest := sha256.Sum256([]byte(key))

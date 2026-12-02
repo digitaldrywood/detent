@@ -110,7 +110,7 @@ func TestHookTokenRequiresVerifiedOwnership(t *testing.T) {
 	path := t.TempDir()
 	ctx, finish := WithHookProcesses(t.Context())
 	var registry Registry
-	owner, err := registry.Start(ctx, path)
+	owner, _, err := registry.Start(ctx, path)
 	if err != nil {
 		t.Fatal(err)
 	}

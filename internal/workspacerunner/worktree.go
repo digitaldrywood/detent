@@ -43,8 +43,13 @@ type GitWorktree struct {
 }
 
 // hold marks path as served until Release.
-func (g *GitWorktree) hold(path string) {
-	g.recordHold(path, workspace.HoldSession(path))
+func (g *GitWorktree) hold(ctx context.Context, path string) error {
+	release, err := workspace.HoldSession(ctx, path)
+	if err != nil {
+		return err
+	}
+	g.recordHold(path, release)
+	return nil
 }
 
 func (g *GitWorktree) recordHold(path string, release func()) {
@@ -111,7 +116,9 @@ func (g *GitWorktree) Prepare(ctx context.Context, workspaceID string, checkout 
 	if err != nil {
 		return "", fmt.Errorf("create workspace worktree: %w", err)
 	}
-	g.hold(info.Path)
+	if err := g.hold(ctx, info.Path); err != nil {
+		return "", fmt.Errorf("hold workspace worktree: %w", err)
+	}
 	if info.Created {
 		g.mu.Lock()
 		if g.created == nil {
@@ -228,7 +235,10 @@ func (g *GitWorktree) retained(ctx context.Context, checkout hubclient.Workspace
 	if err != nil {
 		return "", fmt.Errorf("find retained worktree for %s: %w", identifier, err)
 	}
-	release := workspace.HoldSession(info.Path)
+	release, err := workspace.HoldSession(ctx, info.Path)
+	if err != nil {
+		return "", fmt.Errorf("hold retained worktree for %s: %w", identifier, err)
+	}
 	if _, err := existing.Existing(issue); err != nil {
 		release()
 		return "", fmt.Errorf("retained worktree for %s unavailable: %w", identifier, err)

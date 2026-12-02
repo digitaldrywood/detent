@@ -4,9 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/digitaldrywood/detent/internal/runner/phaserecovery"
 	"strings"
 	"time"
+
+	"github.com/digitaldrywood/detent/internal/runner/phaserecovery"
 
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gate"

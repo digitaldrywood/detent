@@ -68,14 +68,14 @@ func TestWithinLimitPreservesOwnerErrors(t *testing.T) {
 
 	ownerErr := errors.New("owner cleanup failed")
 	tests := []struct {
-		name           string
-		maxBytes       int
-		writeOutput    string
-		waitErr        error
-		cancelParent   bool
-		wantOwnerErr   bool
-		wantParentErr  bool
-		wantTruncated  bool
+		name          string
+		maxBytes      int
+		writeOutput   string
+		waitErr       error
+		cancelParent  bool
+		wantOwnerErr  bool
+		wantParentErr bool
+		wantTruncated bool
 	}{
 		{
 			name:        "wait delay alone succeeds",

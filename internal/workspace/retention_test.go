@@ -750,7 +750,11 @@ func TestAttemptWorkspaceRetention(t *testing.T) {
 				}
 			}
 			if test.heldSession {
-				defer HoldSession(info.Path)()
+				release, err := HoldSession(t.Context(), info.Path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer release()
 			}
 			totals, err := backend.SweepRetention(t.Context(), request)
 			if (err != nil) != test.wantErr {
@@ -1086,7 +1090,11 @@ func TestAttemptWorkspaceRetention(t *testing.T) {
 		}
 		sessionAcquired := make(chan admissionResult, 1)
 		go func() {
-			rel := HoldSession(info.Path)
+			rel, err := HoldSession(t.Context(), info.Path)
+			if err != nil {
+				sessionAcquired <- admissionResult{release: func() {}, statErr: err}
+				return
+			}
 			_, statErr := os.Stat(info.Path)
 			sessionAcquired <- admissionResult{release: rel, statErr: statErr}
 		}()

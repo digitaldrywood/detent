@@ -53,9 +53,9 @@ type dynamicToolScope struct {
 }
 
 type runningDynamicTool struct {
-	ctx               context.Context
 	scope             dynamicToolScope
 	id                string
+	beginObservation  func(string) (func(), context.CancelFunc, bool)
 	finishObservation func()
 	cancelObservation context.CancelFunc
 }
@@ -121,13 +121,11 @@ func (t *toolTransport) observeTurn(threadID, turnID string) {
 
 func (t *toolTransport) observeCall() {
 	call := t.call
-	if call == nil || call.id == "" || call.scope != t.turn {
+	if call == nil || call.id == "" || call.scope != t.turn || call.beginObservation == nil {
 		return
 	}
-	ctx, cancel := context.WithCancel(call.ctx)
-	finish, owned := t.lifetime.BeginOwnedCommand(ctx, call.id)
+	finish, cancel, owned := call.beginObservation(call.id)
 	if !owned {
-		cancel()
 		return
 	}
 	call.cancelObservation = cancel
@@ -170,7 +168,17 @@ func (t *toolTransport) run(ctx context.Context) {
 func (t *toolTransport) handleCall(ctx context.Context, msg Message) error {
 	callCtx, cancel := context.WithTimeout(ctx, dynamicToolTimeout)
 	defer cancel()
-	call := &runningDynamicTool{ctx: callCtx}
+	call := &runningDynamicTool{
+		beginObservation: func(id string) (func(), context.CancelFunc, bool) {
+			obsCtx, obsCancel := context.WithCancel(callCtx)
+			finish, owned := t.lifetime.BeginOwnedCommand(obsCtx, id)
+			if !owned {
+				obsCancel()
+				return nil, nil, false
+			}
+			return finish, obsCancel, true
+		},
+	}
 	if json.Unmarshal(msg.Params, &call.scope) == nil && call.scope.ThreadID != "" && call.scope.TurnID != "" {
 		if requestID := dynamicToolRequestID(msg.ID); requestID != "" {
 			call.id = fmt.Sprintf("dynamic/%q/%q/%s", call.scope.ThreadID, call.scope.TurnID, requestID)

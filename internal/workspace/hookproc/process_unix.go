@@ -200,17 +200,20 @@ func verifiedProcessTargets(ctx context.Context, path string, scan Scanner, iden
 		}
 		return owned, err
 	}
-	guardedSignal := func(pid int, sig syscall.Signal) error {
+	guardedSignal := func(pid int, sig syscall.Signal) (err error) {
 		send := signal
 		if bindings != nil {
 			send = bindings.signal
 		}
 		if send == nil {
-			process, err := os.FindProcess(pid)
+			var process *os.Process
+			process, err = os.FindProcess(pid)
 			if err != nil {
 				return err
 			}
-			defer process.Release()
+			defer func() {
+				err = errors.Join(err, process.Release())
+			}()
 			send = func(_ int, signal syscall.Signal) error {
 				err := process.Signal(signal)
 				if errors.Is(err, os.ErrProcessDone) {
@@ -319,22 +322,9 @@ func reapProcessesWithWait(
 		return len(reaped), errors.Join(discoveryErr, signalErr)
 	}
 	killed := map[int]struct{}{}
+	var deadline time.Time
 	for {
-		survivors, err := wait(ctx, path, grace, scan)
-		if err == nil && len(survivors) != 0 && signalErr == nil && hook {
-			refreshed, refreshErr := ScanOwned(context.WithValue(ctx, refreshHookProcessesKey{}, true), path, scan)
-			if refreshErr != nil {
-				for _, pid := range survivors {
-					_, termSent := reaped[pid]
-					_, alreadyKilled := killed[pid]
-					if termSent && !alreadyKilled {
-						err = errors.Join(err, signalWorkspaceProcesses([]int{pid}, syscall.SIGKILL, signal, killed))
-					}
-				}
-				return len(reaped), errors.Join(discoveryErr, refreshErr, err)
-			}
-			survivors = refreshed
-		}
+		survivors, err := waitWorkspaceSurvivors(ctx, deadline, path, grace, signalErr == nil && hook, scan, wait, signal, reaped, killed)
 		if err != nil || len(survivors) == 0 || signalErr != nil {
 			return len(reaped), errors.Join(discoveryErr, signalErr, err)
 		}
@@ -352,15 +342,48 @@ func reapProcessesWithWait(
 			}
 		}
 		if len(newcomers) > 0 {
-			if _, bounded := ctx.Deadline(); !bounded {
-				var cancel context.CancelFunc
-				ctx, cancel = context.WithTimeout(ctx, minimumWorkspaceProcessScanTimeout)
-				defer cancel()
+			if _, bounded := ctx.Deadline(); !bounded && deadline.IsZero() {
+				deadline = time.Now().Add(minimumWorkspaceProcessScanTimeout)
 			}
 			signalErr = signalWorkspaceProcesses(newcomers, syscall.SIGTERM, signal, reaped)
 		}
 		signalErr = errors.Join(signalErr, signalWorkspaceProcesses(escalate, syscall.SIGKILL, signal, killed))
 	}
+}
+
+func waitWorkspaceSurvivors(
+	ctx context.Context,
+	deadline time.Time,
+	path string,
+	grace time.Duration,
+	refreshHook bool,
+	scan Scanner,
+	wait workspaceProcessWaiter,
+	signal workspaceProcessSignaler,
+	reaped map[int]struct{},
+	killed map[int]struct{},
+) ([]int, error) {
+	if !deadline.IsZero() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
+	}
+	survivors, err := wait(ctx, path, grace, scan)
+	if err == nil && len(survivors) != 0 && refreshHook {
+		refreshed, refreshErr := ScanOwned(context.WithValue(ctx, refreshHookProcessesKey{}, true), path, scan)
+		if refreshErr != nil {
+			for _, pid := range survivors {
+				_, termSent := reaped[pid]
+				_, alreadyKilled := killed[pid]
+				if termSent && !alreadyKilled {
+					err = errors.Join(err, signalWorkspaceProcesses([]int{pid}, syscall.SIGKILL, signal, killed))
+				}
+			}
+			return nil, errors.Join(refreshErr, err)
+		}
+		survivors = refreshed
+	}
+	return survivors, err
 }
 
 func signalWorkspaceProcesses(
@@ -489,7 +512,9 @@ func linuxWorkspaceProcessIDs(path string) ([]int, error) {
 }
 
 func lsofOutput(ctx context.Context, args ...string) ([]byte, error) {
-	return workspaceScanOutput(ctx, exec.CommandContext(ctx, "lsof", args...))
+	cmd := exec.CommandContext(ctx, "lsof")
+	cmd.Args = append(cmd.Args, args...)
+	return workspaceScanOutput(ctx, cmd)
 }
 
 func lsofNoMatches(err error) bool {

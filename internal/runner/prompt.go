@@ -82,7 +82,7 @@ func validatorMaxInlineDiffBytes(cfg gate.ValidatorConfig) int {
 func BuildValidatorPrompt(workflow config.Workflow, issue connector.Issue, opts ValidatorPromptOptions) string {
 	return prompt.BuildValidatorPrompt(workflow, issue, prompt.ValidatorPromptOptions{
 		SecurityAudit:        opts.SecurityAudit,
-		Discussion:           prompt.NativeReviewDiscussion(opts.Discussion),
+		Discussion:           opts.Discussion,
 		Evidence:             opts.Evidence,
 		EvidenceContinuation: opts.EvidenceContinuation,
 		ImplementationReview: opts.implementationReview,

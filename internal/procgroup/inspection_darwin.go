@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -50,6 +51,6 @@ func reapedProcessGroupEmpty(group int) bool {
 	const procInfoListPIDs = 1
 	const procGroupOnly = 2
 	var member int32
-	size, _, err := unix.Syscall6(unix.SYS_PROC_INFO, procInfoListPIDs, procGroupOnly, uintptr(group), 0, uintptr(unsafe.Pointer(&member)), unsafe.Sizeof(member))
+	size, _, err := unix.Syscall6(syscall.SYS_PROC_INFO, procInfoListPIDs, procGroupOnly, uintptr(group), 0, uintptr(unsafe.Pointer(&member)), unsafe.Sizeof(member))
 	return err == 0 && size == 0
 }

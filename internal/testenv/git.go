@@ -24,7 +24,8 @@ func UseGitHubFixtureRemote(t testing.TB, checkout, fixture, repository string) 
 	t.Helper()
 	git := func(args ...string) {
 		t.Helper()
-		cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", checkout}, args...)...)
+		cmd := exec.CommandContext(t.Context(), "git")
+		cmd.Args = append([]string{"git", "-C", checkout}, args...)
 		if output, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("configure fixture transport: %v: %s", err, output)
 		}

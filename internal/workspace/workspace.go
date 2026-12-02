@@ -2676,7 +2676,7 @@ func (l *LocalGit) executeHook(ctx context.Context, name string, command string,
 		slog.String("command", command),
 	)
 
-	owner, ownerErr := l.uses.Start(ctx, info.Path)
+	owner, _, ownerErr := l.uses.Start(ctx, info.Path)
 	if ownerErr != nil {
 		return ownerErr
 	}

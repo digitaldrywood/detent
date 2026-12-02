@@ -132,9 +132,12 @@ func (e *nativeExecution) PhaseReceipts(ctx context.Context, command string) (*t
 	}
 	e.mu.Unlock()
 	if gates.PlanEnabled {
-		continuation.Plan, err = client.ResolvePlan(ctx, e.Recovery(), pinnedPolicy, receipts)
+		plan, ok, err := client.ResolvePlan(ctx, e.Recovery(), pinnedPolicy, receipts)
 		if err != nil {
 			return nil, err
+		}
+		if ok {
+			continuation.Plan = plan
 		}
 	}
 	if change := e.Recovery().Change; change != nil {

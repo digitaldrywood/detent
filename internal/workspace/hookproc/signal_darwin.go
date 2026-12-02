@@ -82,7 +82,7 @@ func captureHookToken(pid int) (auditToken, error) {
 
 func (instances *hookProcessInstances) prepare(pid int) (func(), error) {
 	if _, exists := instances.tokens[pid]; exists {
-		return nil, nil
+		return func() {}, nil
 	}
 	token, err := instances.capture(pid)
 	if err != nil {

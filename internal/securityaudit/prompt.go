@@ -60,24 +60,24 @@ type Snapshot struct {
 	Chunk             *ChunkIdentity
 	CheckoutAvailable bool
 	DiffComplete      bool
-	Verification     *Result
-	Previous         *PreviousAudit
-	FindingFiles     map[string]string
-	ProjectID        string
-	IssueID          string
-	Identifier       string
-	IssueURL         string
-	IssueTitle       string
-	IssueDescription string
-	Repository       string
-	PRNumber         int
-	PRTitle          string
-	PRBody           string
-	BaseSHA          string
-	HeadSHA          string
-	Diff             string
-	DiffBytes        int
-	DiffTruncated    bool
+	Verification      *Result
+	Previous          *PreviousAudit
+	FindingFiles      map[string]string
+	ProjectID         string
+	IssueID           string
+	Identifier        string
+	IssueURL          string
+	IssueTitle        string
+	IssueDescription  string
+	Repository        string
+	PRNumber          int
+	PRTitle           string
+	PRBody            string
+	BaseSHA           string
+	HeadSHA           string
+	Diff              string
+	DiffBytes         int
+	DiffTruncated     bool
 }
 
 type DiffTooLargeError struct {

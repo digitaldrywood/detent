@@ -133,36 +133,36 @@ func (e *nativeLaneEntries) store(id tracker.NativeWorkItemID, entry nativeLaneE
 	e.entries[id] = entry
 }
 
-func (c *NativeClient) ResolvePlan(ctx context.Context, recovery tracker.NativeRecovery, pinnedPolicy policy.Descriptor, receipts []tracker.NativePhaseReceipt) (*tracker.NativePlanState, error) {
+func (c *NativeClient) ResolvePlan(ctx context.Context, recovery tracker.NativeRecovery, pinnedPolicy policy.Descriptor, receipts []tracker.NativePhaseReceipt) (*tracker.NativePlanState, bool, error) {
 	item := recovery.Issue.WorkItemID
 	result := &tracker.NativePlanState{}
 	humanReview := pinnedPolicy.Gates.PlanReview == gate.PlanReviewHuman || pinnedPolicy.Gates.PlanReview == gate.PlanReviewBoth
 	index := slices.IndexFunc(receipts, func(receipt tracker.NativePhaseReceipt) bool { return tracker.IsPlanPhase(receipt.Phase) })
 	if index < 0 {
 		if humanReview {
-			return result, nil
+			return result, true, nil
 		}
 		if len(receipts) != 0 || recovery.Change != nil {
-			return nil, nil
+			return nil, false, nil
 		}
 		if source := recovery.SourceAttempt(); source != nil && source.Checkpoint.PreservesSource() && source.Identity != nil {
 			switch source.Identity.Role {
 			case runner.RoleCode, runner.RoleRework:
-				return nil, nil
+				return nil, false, nil
 			}
 		}
-		return result, nil
+		return result, true, nil
 	}
 	pinned := receipts[index]
 	if pinned.PolicyID != pinnedPolicy.ID {
-		return result, nil
+		return result, true, nil
 	}
 	owner, err := c.planAttempt(ctx, recovery, pinned.AttemptID, pinned.Phase == "plan_draft")
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if owner.LeaseID != pinned.LeaseID || owner.FencingToken != pinned.FencingToken || owner.PolicyID != pinned.PolicyID {
-		return nil, errors.New("plan receipt does not match its attempt")
+		return nil, false, errors.New("plan receipt does not match its attempt")
 	}
 	direction := tracker.PlanIssueDigest(recovery)
 	for _, step := range owner.Steps {
@@ -179,38 +179,38 @@ func (c *NativeClient) ResolvePlan(ctx context.Context, recovery tracker.NativeR
 			case gate.PlanReviewHuman, gate.PlanReviewBoth:
 				accepted, err = c.hasHumanPlanApproval(ctx, recovery, pinned, step, receipts[index+1:])
 				if err != nil {
-					return nil, err
+					return nil, false, err
 				}
 			}
 			if accepted {
 				result.Draft, result.InputDigest, result.Accepted = step.CompletionBody, pinned.InputDigest, true
 			}
-			return result, nil
+			return result, true, nil
 		}
 		result.Draft = step.CompletionBody
 		if pinned.Phase == "plan_review" {
 			result.ReviewPending, result.Findings = true, step.PlanApproval
-			return result, nil
+			return result, true, nil
 		}
 		if step.PlanApproval != "" || !humanReview {
-			return &tracker.NativePlanState{}, nil
+			return &tracker.NativePlanState{}, true, nil
 		}
 		if owner.CompletionBody == "" {
-			return result, nil
+			return result, true, nil
 		}
 		if !isPlanApprovalQuestion(owner, step.CompletionBody) {
-			return &tracker.NativePlanState{}, nil
+			return &tracker.NativePlanState{}, true, nil
 		}
 		answer, err := c.planAnswer(ctx, item, owner.AttemptID)
 		if err != nil {
-			return nil, fmt.Errorf("read plan approval answer: %w", err)
+			return nil, false, fmt.Errorf("read plan approval answer: %w", err)
 		}
 		if answer.ID != "" {
 			result.Answer, result.AnswerID, result.AnswerAttemptID = strings.TrimSpace(answer.Data.ReasonDetail), answer.ID, owner.AttemptID
 		}
-		return result, nil
+		return result, true, nil
 	}
-	return result, nil
+	return result, true, nil
 }
 
 func (c *NativeClient) planAttempt(ctx context.Context, recovery tracker.NativeRecovery, attemptID string, completion bool) (tracker.NativeAttempt, error) {

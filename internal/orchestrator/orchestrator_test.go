@@ -3316,18 +3316,6 @@ func labelListContains(labels []string, want string) bool {
 	return false
 }
 
-func stateUpdatesEqual(got []stateUpdateCall, want []stateUpdateCall) bool {
-	if len(got) != len(want) {
-		return false
-	}
-	for i := range want {
-		if got[i] != want[i] {
-			return false
-		}
-	}
-	return true
-}
-
 func stateListIncludes(states []string, want string) bool {
 	want = strings.ToLower(strings.TrimSpace(want))
 	for _, state := range states {
@@ -3605,13 +3593,6 @@ func (e instantBackendError) BackendErrorBody() string {
 
 func (e instantBackendError) BackendErrorMessage() string {
 	return "model rejected"
-}
-
-func (r *staticRunner) requests() []orchestrator.RunRequest {
-	r.requestMu.Lock()
-	defer r.requestMu.Unlock()
-
-	return append([]orchestrator.RunRequest(nil), r.requestLog...)
 }
 
 type fakeWorkspaceReaper struct {

@@ -427,13 +427,13 @@ func TestLocalGitNativeReworkOwnsPausedRebase(t *testing.T) {
 func TestLocalGitReworkPreservesIncorporatedSource(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
-		name             string
-		incorporation    string
-		conflict         bool
-		followup         bool
-		remoteOnly       bool
-		dirtySubmodule   bool
-		noAdvanceTarget  bool
+		name            string
+		incorporation   string
+		conflict        bool
+		followup        bool
+		remoteOnly      bool
+		dirtySubmodule  bool
+		noAdvanceTarget bool
 	}{
 		{name: "merged source awaiting evidence", incorporation: "merge"},
 		{name: "merged source with dirty submodule under ignoreSubmodules=all", incorporation: "merge", dirtySubmodule: true},

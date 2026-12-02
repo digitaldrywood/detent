@@ -19,11 +19,6 @@ import (
 
 const defaultWorkflowMetricsProjectID = "default"
 
-const (
-	workflowActionReworkBreakerAutoUnpark = "rework_breaker_auto_unpark"
-	blockedCauseStatusUnrecorded          = "unrecorded"
-)
-
 type WorkflowMetricsRecorder interface {
 	RecordWorkflowPhaseEvent(context.Context, store.WorkflowPhaseEvent) (int64, error)
 }
@@ -906,19 +901,6 @@ func workflowLaneMetadataHasActionSignature(metadata workflowLaneMetadata, actio
 	for _, candidate := range metadata.ActionSignatures {
 		if strings.EqualFold(strings.TrimSpace(candidate.Action), action) &&
 			strings.TrimSpace(candidate.Signature) == signature {
-			return true
-		}
-	}
-	return false
-}
-
-func workflowLaneMetadataHasAction(metadata workflowLaneMetadata, action string) bool {
-	action = strings.TrimSpace(action)
-	if action == "" {
-		return false
-	}
-	for _, candidate := range metadata.ActionSignatures {
-		if strings.EqualFold(strings.TrimSpace(candidate.Action), action) {
 			return true
 		}
 	}

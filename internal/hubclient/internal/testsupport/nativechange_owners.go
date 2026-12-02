@@ -174,7 +174,7 @@ func ServeProjectCloneURL(w http.ResponseWriter, r *http.Request, next http.Hand
 	}
 	if recorder.Code != http.StatusOK {
 		w.WriteHeader(recorder.Code)
-		_, _ = recorder.Body.WriteTo(w)
+		w.Write(recorder.Body.Bytes())
 		return
 	}
 	var project tracker.NativeProject

@@ -109,11 +109,11 @@ func TestDefinitiveReleaseFailureClassification(t *testing.T) {
 func TestReleaseClaimReconcilesDefinitiveExecutionFailure(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
-		name           string
-		finishErr      error
-		wantCleared    bool
-		wantCancelled  bool
-		wantAuthority  bool
+		name          string
+		finishErr     error
+		wantCleared   bool
+		wantCancelled bool
+		wantAuthority bool
 	}{
 		{
 			name:          "404 not_found cancels execution and clears local claim",

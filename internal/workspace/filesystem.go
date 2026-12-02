@@ -454,7 +454,7 @@ func (f *Filesystem) runHook(ctx context.Context, name string, command string, i
 
 	f.logger.Info("running filesystem workspace hook", slog.String("hook", name), slog.String("path", info.Path), slog.String("command", command))
 
-	owner, ownerErr := f.uses.Start(ctx, info.Path)
+	owner, _, ownerErr := f.uses.Start(ctx, info.Path)
 	if ownerErr != nil {
 		return ownerErr
 	}

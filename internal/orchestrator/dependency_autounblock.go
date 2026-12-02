@@ -971,18 +971,6 @@ type workflowTimelineMetadataMatch struct {
 	Metadata workflowLaneMetadata
 }
 
-func (o *Orchestrator) workflowTimelineLaneActionSignature(
-	ctx context.Context,
-	issue connector.Issue,
-	reason string,
-	action string,
-	signature string,
-) (workflowTimelineMetadataMatch, bool) {
-	return o.workflowTimelineLaneMetadataMatch(ctx, issue, reason, func(metadata workflowLaneMetadata) bool {
-		return workflowLaneMetadataHasActionSignature(metadata, action, signature)
-	})
-}
-
 func (o *Orchestrator) latestWorkflowLaneEntry(
 	ctx context.Context,
 	issue connector.Issue,
@@ -1001,38 +989,6 @@ func (o *Orchestrator) latestWorkflowLaneEntry(
 		}
 		metadata, _ := workflowLaneMetadataFromJSON(event.MetadataJSON)
 		return workflowTimelineMetadataMatch{Event: event, Metadata: metadata}, true
-	}
-	return workflowTimelineMetadataMatch{}, false
-}
-
-func (o *Orchestrator) workflowTimelineLaneMetadataMatch(
-	ctx context.Context,
-	issue connector.Issue,
-	reason string,
-	matches func(workflowLaneMetadata) bool,
-) (workflowTimelineMetadataMatch, bool) {
-	timeline, ok := o.issueWorkflowTimeline(ctx, issue)
-	if !ok {
-		return workflowTimelineMetadataMatch{}, false
-	}
-	reason = strings.TrimSpace(reason)
-	for _, event := range timeline.Events {
-		if event.PhaseType != store.WorkflowPhaseTypeLane {
-			continue
-		}
-		if !strings.EqualFold(strings.TrimSpace(event.Status), "entered") {
-			continue
-		}
-		if reason != "" && !strings.EqualFold(strings.TrimSpace(event.Reason), reason) {
-			continue
-		}
-		metadata, ok := workflowLaneMetadataFromJSON(event.MetadataJSON)
-		if !ok {
-			continue
-		}
-		if matches(metadata) {
-			return workflowTimelineMetadataMatch{Event: event, Metadata: metadata}, true
-		}
 	}
 	return workflowTimelineMetadataMatch{}, false
 }

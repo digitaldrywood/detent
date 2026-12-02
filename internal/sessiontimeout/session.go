@@ -54,7 +54,9 @@ func (e *Error) Unwrap() error {
 type sessionKey struct{}
 
 type Session struct {
-	ctx       context.Context
+	getCtx    func() context.Context
+	cause     func() error
+	err       func() error
 	cancel    context.CancelCauseFunc
 	stop      context.CancelFunc
 	idle      time.Duration
@@ -82,12 +84,15 @@ func Start(parent context.Context, idle, limit time.Duration, timeout func(conte
 	}
 	ctx, cancel := context.WithCancelCause(deadline)
 	s := &Session{cancel: cancel, stop: stop, idle: idle, limit: limit}
-	s.ctx = context.WithValue(ctx, sessionKey{}, s)
+	sessionCtx := context.WithValue(ctx, sessionKey{}, s)
+	s.getCtx = func() context.Context { return sessionCtx }
+	s.cause = func() error { return context.Cause(sessionCtx) }
+	s.err = func() error { return sessionCtx.Err() }
 	s.Activity()
 	return s
 }
 
-func (s *Session) Context() context.Context { return s.ctx }
+func (s *Session) Context() context.Context { return s.getCtx() }
 
 func (s *Session) Close() {
 	s.mu.Lock()
@@ -106,7 +111,7 @@ func (s *Session) Result(err error) error {
 	if errors.As(err, &observed) {
 		return err
 	}
-	cause := context.Cause(s.ctx)
+	cause := s.cause()
 	kind := TurnDeadline
 	if len(s.commands) > 0 {
 		kind = CommandDeadline
@@ -141,8 +146,8 @@ func WithoutCommandObservation(ctx context.Context) context.Context {
 }
 
 func ObserveOwnedCommand(ctx context.Context, id string) func() {
-	s, _ := ctx.Value(sessionKey{}).(*Session)
-	if s == nil {
+	s, ok := ctx.Value(sessionKey{}).(*Session)
+	if !ok || s == nil {
 		return func() {}
 	}
 	finish, _ := s.BeginOwnedCommand(ctx, id)
@@ -178,7 +183,7 @@ func (s *Session) RememberOwnedCommandCompletion(id string) {
 func (s *Session) StartCommand(id string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, running := s.commands[id]; running || s.ctx.Err() != nil {
+	if _, running := s.commands[id]; running || s.err() != nil {
 		return false
 	}
 	if _, finished := s.seen[sha256.Sum256([]byte(commandEndPrefix+id))]; finished {
@@ -197,7 +202,7 @@ func (s *Session) StartCommand(id string) bool {
 func (s *Session) EndCommand(id string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.ctx.Err() != nil {
+	if s.err() != nil {
 		return false
 	}
 	_, running := s.commands[id]
@@ -210,7 +215,7 @@ func (s *Session) EndCommand(id string) bool {
 }
 
 func (s *Session) newEvent(identity string) bool {
-	if identity == "" || s.ctx.Err() != nil {
+	if identity == "" || s.err() != nil {
 		return false
 	}
 	if s.seen == nil {
@@ -232,7 +237,7 @@ func (s *Session) newEvent(identity string) bool {
 }
 
 func (s *Session) activity() bool {
-	if s.ctx.Err() != nil {
+	if s.err() != nil {
 		return false
 	}
 	if s.idle <= 0 || len(s.commands) > 0 {
@@ -250,7 +255,7 @@ func (s *Session) activity() bool {
 func (s *Session) expireIdle() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.ctx.Err() == nil && len(s.commands) == 0 && !time.Now().Before(s.expires) {
+	if s.err() == nil && len(s.commands) == 0 && !time.Now().Before(s.expires) {
 		s.cancel(&Error{Kind: Idle, Limit: s.idle})
 	}
 }

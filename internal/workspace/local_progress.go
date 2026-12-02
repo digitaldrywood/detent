@@ -306,10 +306,9 @@ func gitProgressPatchBounded(ctx context.Context, path string, limit int64, revi
 		gitexec.ApplyLocalIsolation(diff)
 		wait, err = procgroup.StartOwned(ctx, diff)
 	}
-	_ = pw.Close()
+	closeWriteErr := pw.Close()
 	if err != nil {
-		_ = pr.Close()
-		return "", err
+		return "", errors.Join(err, pr.Close(), closeWriteErr)
 	}
 	diffDone := make(chan error, 1)
 	go func() {
@@ -327,7 +326,7 @@ func gitProgressPatchBounded(ctx context.Context, path string, limit int64, revi
 	if patchErr != nil {
 		cancel()
 	}
-	closeErr := pr.Close()
+	closeErr := errors.Join(closeWriteErr, pr.Close())
 	diffErr := <-diffDone
 	if err := errors.Join(patchErr, closeErr, diffErr); err != nil {
 		return "", fmt.Errorf("read local progress patch: %w: %s", err, strings.TrimSpace(diffError.String()))
