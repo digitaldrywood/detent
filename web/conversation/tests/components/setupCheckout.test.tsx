@@ -437,7 +437,7 @@ it.each([false, true])("enrolls inline when there are no runners and advances wh
   });
   mount();
   expect(await screen.findByRole("region", { name: "Enroll a runner" })).toBeTruthy();
-  expect(screen.getByRole("heading", { name: "Connect from your terminal" })).toBeTruthy();
+  expect(screen.getByRole("heading", { name: "Or connect from your terminal" })).toBeTruthy();
   expect(screen.queryByRole("dialog")).toBeNull();
   if (returnToEnrollment) {
     await userEvent.setup().click(screen.getByRole("button", { name: "Use an existing runner" }));

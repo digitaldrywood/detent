@@ -575,15 +575,28 @@ describe("the Enroll dialog", () => {
       const fleet = useResource(() => api.fleet(), [api]);
       return <EnrollRunnerDialog open onOpenChange={() => undefined} onEnrolled={vi.fn()} onConnected={onConnected} fleet={fleet} />;
     }
+    const writeText = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
     vi.useFakeTimers();
     render(
       <ClientContext.Provider value={client}>
         <QuickDialog />
       </ClientContext.Provider>,
     );
-    expect(screen.getByRole("heading", { name: "Connect from your terminal" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Hand this to your AI" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Or connect from your terminal" })).toBeTruthy();
     expect(document.body.textContent).toContain("detent connect --url https://hub.example.test");
+    expect(document.body.textContent).toContain("claude auth status");
     await act(() => vi.advanceTimersByTimeAsync(0));
+    fireEvent.click(screen.getByRole("button", { name: "Copy prompt for your AI" }));
+    expect(writeText).toHaveBeenCalledWith(expect.stringContaining("command -v detent"));
+    expect(writeText).toHaveBeenCalledWith(expect.stringContaining("detect how it was installed"));
+    expect(writeText).toHaveBeenCalledWith(expect.stringContaining("ask me before updating"));
+    expect(writeText).toHaveBeenCalledWith(expect.stringContaining("1.2.3 or newer"));
+    expect(writeText).toHaveBeenCalledWith(expect.stringContaining("detent connect --url https://hub.example.test"));
+    expect(writeText).toHaveBeenCalledWith(expect.stringContaining("claude auth status"));
+    expect(writeText).toHaveBeenCalledWith(expect.stringContaining("gh auth status"));
+    expect(writeText).toHaveBeenCalledWith(expect.stringContaining("detent doctor"));
+    expect(writeText.mock.calls[0]![0]).not.toContain("det_enroll_");
     runners = [{ ...fleetFixture.runners[0]!, id: "rnr_quick", display_name: "Quick host", has_heartbeat: true } as FleetRunner];
     await act(() => vi.advanceTimersByTimeAsync(2_000));
     expect(screen.getByText("Quick host is connected")).toBeTruthy();

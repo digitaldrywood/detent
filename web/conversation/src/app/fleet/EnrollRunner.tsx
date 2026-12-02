@@ -166,6 +166,29 @@ export function quickConnectOnlyCommand(hubUrl: string, platform: RunnerInstallP
     : "detent connect";
 }
 
+export function aiSetupPrompt(hubUrl: string, platform: RunnerInstallPlatform = "macos", minimumVersion = ""): string {
+  const install = platform === "macos"
+    ? `\`${BREW_INSTALL_DETENT_COMMAND}\` (or \`${INSTALL_DETENT_COMMAND}\`)`
+    : platform === "windows"
+      ? `\`${WINDOWS_INSTALL_DETENT_COMMAND}\``
+      : `\`${INSTALL_DETENT_COMMAND}\``;
+  const detect = platform === "windows"
+    ? "`Get-Command detent` and `detent version`"
+    : "`command -v detent` and `detent version`";
+  const updateMethods = platform === "macos"
+    ? "`brew upgrade digitaldrywood/tap/detent` if installed via Homebrew (`brew list digitaldrywood/tap/detent`), or `detent update --yes --from-release` for standalone installs"
+    : "`detent update --yes --from-release`";
+  const versionHint = minimumVersion ? ` (this Hub requires ${minimumVersion} or newer)` : "";
+  const connect = quickConnectOnlyCommand(hubUrl, platform);
+  return [
+    "Help me connect this computer and repository to Detent Cloud:",
+    `1. Check if \`detent\` is already installed using ${detect}. If not installed, install it with ${install}. If already installed, detect how it was installed and check whether it is out of date${versionHint}; if an update is needed, ask me before updating using the matching method (${updateMethods}).`,
+    "2. Check that at least one coding CLI (`claude auth status` or `codex login status`) and GitHub access (`gh auth status`) are signed in; if not, tell me which login command to run.",
+    `3. From the root of this repository, run \`${connect}\`. It will open my browser so I can approve this computer and link the repo (no tokens are needed in chat).`,
+    "4. If this repository does not have `detent.yaml` and `WORKFLOW.md` yet, help me create starter files and run `detent doctor` to confirm everything is ready.",
+  ].join("\n");
+}
+
 export function spriteBootstrapPin(version: string): { ref: string; release: string | null } {
   if (/^v?\d+\.\d+\.\d+$/.test(version)) {
     const release = `v${version.replace(/^v/, "")}`;
@@ -263,6 +286,12 @@ export function EnrollRunnerDialog({
     [projectIds, projects],
   );
 
+  const [copiedPrompt, setCopiedPrompt] = React.useState(false);
+  React.useEffect(() => {
+    if (!copiedPrompt) return;
+    const timer = globalThis.setTimeout(() => setCopiedPrompt(false), 2_000);
+    return () => globalThis.clearTimeout(timer);
+  }, [copiedPrompt]);
   const [mode, setMode] = React.useState<"quick" | "manual">("quick");
   const [quickBaselineIds, setQuickBaselineIds] = React.useState<readonly string[] | null>(null);
   const [name, setName] = React.useState(initialName);
@@ -498,9 +527,36 @@ export function EnrollRunnerDialog({
             </section>
           ) : mode === "quick" ? (
             <section className="flex flex-col gap-3" aria-labelledby="quick-connect-title">
-              <h3 id="quick-connect-title" className="text-sm font-medium">Connect from your terminal</h3>
+              <div className="flex flex-col gap-2 rounded-xl border border-border/60 bg-muted px-4 py-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0 flex-1">
+                    <h3 className="text-sm font-medium">Hand this to your AI</h3>
+                    <p className="text-xs text-muted-foreground">
+                      Paste into Claude Code, Codex, or Cursor in your repo. It installs Detent, checks logins, and runs connect—you approve in your browser, with no tokens in chat.
+                    </p>
+                  </div>
+                  <Button
+                    size="sm"
+                    variant="default"
+                    className="shrink-0"
+                    onClick={() => {
+                      void globalThis.navigator?.clipboard?.writeText(aiSetupPrompt(hubUrl, platform, minimumVersion)).catch(() => undefined);
+                      setCopiedPrompt(true);
+                    }}
+                  >
+                    {copiedPrompt ? "Copied prompt" : "Copy prompt for your AI"}
+                  </Button>
+                </div>
+                <details className="text-xs text-muted-foreground">
+                  <summary className="cursor-pointer select-none hover:text-foreground">Preview prompt</summary>
+                  <pre className="mt-2 whitespace-pre-wrap break-words rounded-lg border border-border/60 bg-background p-2.5 font-mono text-[11px] text-foreground">
+                    {aiSetupPrompt(hubUrl, platform, minimumVersion)}
+                  </pre>
+                </details>
+              </div>
+              <h3 id="quick-connect-title" className="text-sm font-medium">Or connect from your terminal</h3>
               <p className="text-xs text-muted-foreground">
-                Checks local AI tools, opens your browser to approve this computer, installs the background runner, and links your current Git repository. No copy-paste tokens needed.
+                Before running, make sure your AI CLI (<code>claude auth status</code> or <code>codex login status</code>) and GitHub (<code>gh auth status</code> for private repos) are signed in on this computer.
               </p>
               <fieldset className="flex flex-col gap-2 text-[13px]">
                 <legend className="pb-1 font-medium">Operating system</legend>
