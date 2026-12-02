@@ -1,4 +1,4 @@
-package hubserver
+package projects_test
 
 import (
 	"bytes"
@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -23,6 +24,8 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubtest"
+	"github.com/digitaldrywood/detent/internal/hubserver/integration/hubfixture"
 	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/policystore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
@@ -33,10 +36,37 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
+type memoryArtifactStorage struct{ objects sync.Map }
+
+func (s *memoryArtifactStorage) Put(_ context.Context, key string, data []byte) (string, error) {
+	if _, loaded := s.objects.LoadOrStore(key, bytes.Clone(data)); loaded {
+		return "", artifact.ErrConflict
+	}
+	return "fixture-version", nil
+}
+
+func (s *memoryArtifactStorage) Get(_ context.Context, key, _ string, limit int64) ([]byte, error) {
+	value, ok := s.objects.Load(key)
+	if !ok {
+		return nil, artifact.ErrMissing
+	}
+	data, ok := value.([]byte)
+	if !ok || int64(len(data)) > limit {
+		return nil, artifact.ErrIntegrity
+	}
+	return bytes.Clone(data), nil
+}
+
+func (s *memoryArtifactStorage) Delete(_ context.Context, key, _ string) error {
+	s.objects.Delete(key)
+	return nil
+}
+
 type catalogJourneyProject struct {
 	id          tracker.ProjectID
 	reservation artifact.Reservation
 }
+
 type catalogJourneyArtifact struct {
 	project   tracker.ProjectID
 	upload    artifact.Upload
@@ -44,6 +74,7 @@ type catalogJourneyArtifact struct {
 	reference artifact.Reference
 	part      artifact.Part
 }
+
 type catalogJourneyPublisher struct {
 	id        string
 	token     string
@@ -75,36 +106,27 @@ func (t catalogJourneyTransport) RoundTrip(r *http.Request) (*http.Response, err
 
 func TestPostgresArtifactCatalogJourney(t *testing.T) {
 	t.Parallel()
-	admin := postgresStartupTemplate.Database(t)
-	storage := &pilotArtifactStorage{}
+	admin := hubtest.Database(t)
+	storage := &memoryArtifactStorage{}
 	var foreignPublisher string
 	for range 2 {
 		org := tracker.OrganizationID(artifact.NewID("org"))
 		var clock atomic.Value
 		clock.Store(time.Now().UTC().Truncate(time.Microsecond))
 		now := func() time.Time { return clock.Load().(time.Time) }
-		cfg := startupConfig(startupConnection(t, admin, "detent_runtime_v2", ""))
+		cfg := hubfixture.StartupConfig()
 		cfg.Hosted.OrganizationID = string(org)
 		cfg.Hosted.WorkOSOrganizationID = "provider_" + string(org)
-		cfg.SecretKeys = secretTestKeys(t, "1", "1")
+		plans := hostedplans.PilotPlans()
+		plans.WindowSeconds, plans.RetentionWindows = 60, 10
+		cfg.Hosted.Plans = &plans
 		cfg.Clock = now
-		seedHostedStartup(t, cfg)
-		open := func() *Service {
-			service, err := Open(t.Context(), cfg)
-			if err != nil {
-				t.Fatal(err)
-			}
-			service.database.hostedRuntime.Store(&hostedplans.RuntimeConfig{Plans: hostedplans.HostedPlansConfig{WindowSeconds: 60, RetentionWindows: 10}})
-			t.Cleanup(func() {
-				if err := service.Close(); err != nil {
-					t.Error(err)
-				}
-			})
-			return service
-		}
-		hub := open()
+		hub := hubfixture.OpenStartupOn(t, admin, cfg)
 		projects := []catalogJourneyProject{{id: tracker.ProjectID(artifact.NewID("prj"))}, {id: tracker.ProjectID(artifact.NewID("prj"))}}
-		publishers := []*catalogJourneyPublisher{{id: artifact.NewID("credential"), token: artifact.NewID("token"), serviceID: artifact.NewID("service"), mode: "customer"}, {id: artifact.NewID("credential"), token: artifact.NewID("token"), serviceID: artifact.NewID("service"), mode: "hosted"}}
+		publishers := []*catalogJourneyPublisher{
+			{id: artifact.NewID("credential"), token: artifact.NewID("token"), serviceID: artifact.NewID("service"), mode: "customer"},
+			{id: artifact.NewID("credential"), token: artifact.NewID("token"), serviceID: artifact.NewID("service"), mode: "hosted"},
+		}
 		for _, publisher := range publishers {
 			current := publisher
 			current.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -123,13 +145,16 @@ func TestPostgresArtifactCatalogJourney(t *testing.T) {
 		runner := artifact.NewID("runner")
 		enrollment := artifact.NewID("enrollment")
 		expiry := now().Add(48 * time.Hour)
-		descriptor := hubTestPolicy()
+		descriptor := hubfixture.Policy()
 		adminMembership, err := cfg.Hosted.Provider.CreateMembership(t.Context(), adminID, cfg.Hosted.WorkOSOrganizationID, "admin")
 		if err != nil {
 			t.Fatal(err)
 		}
-		err = hub.config.TenantRepository.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
-			for _, credential := range []accessstore.Credential{{OrganizationID: org, ID: workerID, Name: workerID, Hash: apikey.HashToken(workerToken), Scope: "worker", NativeOnly: true, CreatedAt: now(), UpdatedAt: now(), ExpiresAt: &expiry, ProjectAccess: "selected", Kind: "service"}, {OrganizationID: org, ID: adminID, Name: adminID, Hash: apikey.HashToken(adminToken), Scope: "operator", NativeOnly: true, UserID: adminID, MembershipID: adminMembership.ID, KeyScope: "admin", CreatedAt: now(), UpdatedAt: now(), ExpiresAt: &expiry, ProjectAccess: "all", Kind: "service"}} {
+		err = hub.Repository.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
+			for _, credential := range []accessstore.Credential{
+				{OrganizationID: org, ID: workerID, Name: workerID, Hash: apikey.HashToken(workerToken), Scope: "worker", NativeOnly: true, CreatedAt: now(), UpdatedAt: now(), ExpiresAt: &expiry, ProjectAccess: "selected", Kind: "service"},
+				{OrganizationID: org, ID: adminID, Name: adminID, Hash: apikey.HashToken(adminToken), Scope: "operator", NativeOnly: true, UserID: adminID, MembershipID: adminMembership.ID, KeyScope: "admin", CreatedAt: now(), UpdatedAt: now(), ExpiresAt: &expiry, ProjectAccess: "all", Kind: "service"},
+			} {
 				if err := w.CreateAccessCredential(t.Context(), credential); err != nil {
 					return err
 				}
@@ -154,7 +179,7 @@ func TestPostgresArtifactCatalogJourney(t *testing.T) {
 				return err
 			}
 			for _, project := range projects {
-				if _, err := w.CreateProjectRecord(t.Context(), projectstore.Record{Core: corestore.Project{OrganizationID: org, ID: project.id, Name: string(project.id), Slug: strings.ReplaceAll(string(project.id), "_", "-"), Profile: "native"}, States: nativeFixtureStates()}); err != nil {
+				if _, err := w.CreateProjectRecord(t.Context(), projectstore.Record{Core: corestore.Project{OrganizationID: org, ID: project.id, Name: string(project.id), Slug: strings.ReplaceAll(string(project.id), "_", "-"), Profile: "native"}, States: hubfixture.States()}); err != nil {
 					return err
 				}
 				for _, id := range []string{workerID, adminID, publishers[0].id, publishers[1].id} {
@@ -187,13 +212,13 @@ func TestPostgresArtifactCatalogJourney(t *testing.T) {
 		}
 		for i := range projects {
 			project := &projects[i]
-			approved, err := eventstore.NewContent(hub.runDetailStore()).PrepareProjectPolicy(t.Context(), org, descriptor)
+			approved, err := eventstore.NewContent(hub.Config.RunDetails).PrepareProjectPolicy(t.Context(), org, descriptor)
 			if err != nil {
 				t.Fatal(err)
 			}
 			approved.ProjectID, approved.ApprovedBy, approved.ApprovedAt = project.id, adminID, now()
 			reservation := artifact.Reservation{Scope: artifact.Scope{OrganizationID: string(org), ProjectID: string(project.id), WorkItemID: artifact.NewID("wi"), AttemptID: artifact.NewID("attempt"), RunID: artifact.NewID("run")}, Key: "example", Kind: "log", Bytes: 1 << 20}
-			err = hub.config.TenantRepository.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
+			err = hub.Repository.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
 				if err := w.ApproveProjectPolicy(t.Context(), approved, ""); err != nil {
 					return err
 				}
@@ -220,11 +245,11 @@ func TestPostgresArtifactCatalogJourney(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			version, err := eventstore.NewContent(hub.runDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: org, ProjectID: project.id, WorkItemID: tracker.NativeWorkItemID(reservation.WorkItemID), RecordID: reservation.WorkItemID, Revision: 1}, []byte(`{}`))
+			version, err := eventstore.NewContent(hub.Config.RunDetails).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: org, ProjectID: project.id, WorkItemID: tracker.NativeWorkItemID(reservation.WorkItemID), RecordID: reservation.WorkItemID, Revision: 1}, []byte(`{}`))
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := hub.config.TenantRepository.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
+			if err := hub.Repository.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
 				_, err := w.CreateCollaborationVersion(t.Context(), version)
 				return err
 			}); err != nil {
@@ -235,17 +260,17 @@ func TestPostgresArtifactCatalogJourney(t *testing.T) {
 		hubServer := httptest.NewServer(hub.Handler())
 		t.Cleanup(hubServer.Close)
 		var dropReceipt atomic.Bool
-		policy := artifact.Policy{ID: "example", Limits: artifact.Limits{RetainedBytes: 64 << 20, ReservedBytes: 32 << 20, ArtifactBytes: 8 << 20, UploadBytes: artifact.MaxChunkBytes, RetentionSeconds: 3600}, AbandonedUploadSeconds: 30, DeletionRecordSeconds: 7200, BackupSeconds: 3600}
+		artPolicy := artifact.Policy{ID: "example", Limits: artifact.Limits{RetainedBytes: 64 << 20, ReservedBytes: 32 << 20, ArtifactBytes: 8 << 20, UploadBytes: artifact.MaxChunkBytes, RetentionSeconds: 3600}, AbandonedUploadSeconds: 30, DeletionRecordSeconds: 7200, BackupSeconds: 3600}
 		for _, publisher := range publishers {
-			publisher.config = artifact.Config{OrganizationID: string(org), ServiceID: publisher.serviceID, Mode: publisher.mode, HostedOptIn: publisher.mode == "hosted", Policy: policy}
+			publisher.config = artifact.Config{OrganizationID: string(org), ServiceID: publisher.serviceID, Mode: publisher.mode, HostedOptIn: publisher.mode == "hosted", Policy: artPolicy}
 			for _, project := range projects {
 				unconfigured := &artifact.RemoteCatalog{Hub: &artifact.RemoteHub{Origin: hubServer.URL, OrganizationID: string(org), ProjectID: string(project.id), ServiceID: publisher.serviceID, PublisherToken: func() string { return publisher.token }, Client: catalogJourneyHTTPClient(t)}}
 				if _, err := unconfigured.Execute(t.Context(), artifact.CatalogCommand{CatalogScope: artifact.CatalogScope{OrganizationID: string(org), ProjectID: string(project.id), ServiceID: publisher.serviceID}, Operation: "traffic_settings"}); !errors.Is(err, artifact.ErrQuota) {
 					t.Fatal("catalog admitted an unconfigured server policy", err)
 				}
 				path := "/api/v2/organizations/" + string(org) + "/projects/" + string(project.id) + "/artifact-services/" + publisher.serviceID + "/catalog-policy"
-				requireNativeStatus(t, performHubAPIRequest(t, hub, http.MethodPut, path, publisher.token, policy), http.StatusNotFound)
-				requireNativeStatus(t, performHubAPIRequest(t, hub, http.MethodPut, path, adminToken, policy), http.StatusNoContent)
+				hubfixture.RequireStatus(t, hub.Request(t, http.MethodPut, path, publisher.token, artPolicy), http.StatusNotFound)
+				hubfixture.RequireStatus(t, hub.Request(t, http.MethodPut, path, adminToken, artPolicy), http.StatusNoContent)
 			}
 			startCatalogJourneyPublisher(t, publisher, hubServer.URL, storage, &dropReceipt, now)
 			if foreignPublisher != "" {
@@ -294,10 +319,10 @@ func TestPostgresArtifactCatalogJourney(t *testing.T) {
 			}
 		}
 		hubServer.Close()
-		if err := hub.Close(); err != nil {
+		if err := hub.Service.Close(); err != nil {
 			t.Fatal(err)
 		}
-		hub = open()
+		hub = hub.Reopen(t)
 		hubServer = httptest.NewServer(hub.Handler())
 		t.Cleanup(hubServer.Close)
 		for _, publisher := range publishers {
@@ -329,7 +354,7 @@ func TestPostgresArtifactCatalogJourney(t *testing.T) {
 		}
 		for _, publisher := range publishers {
 			old := now().Add(-40 * 24 * time.Hour).Truncate(time.Minute)
-			if err := hub.database.postgres.WriteArtifactCatalog(t.Context(), org, corestore.Serving, func(w postgres.ArtifactCatalogWriter) error {
+			if err := hub.Repository.WriteArtifactCatalog(t.Context(), org, corestore.Serving, func(w postgres.ArtifactCatalogWriter) error {
 				for _, project := range projects {
 					if err := w.RecordCatalogTrafficNow(t.Context(), postgres.CatalogTrafficReport{OrganizationID: org, ProjectID: project.id, ServiceID: publisher.serviceID, ID: "old-report", UploadBytes: 10, Requests: 1}, old); err != nil {
 						return err
@@ -339,7 +364,7 @@ func TestPostgresArtifactCatalogJourney(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if err := hub.config.TenantRepository.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
+			if err := hub.Repository.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
 				return w.DeleteAccessTokenGrant(t.Context(), publisher.id, projects[1].id)
 			}); err != nil {
 				t.Fatal(err)
@@ -347,7 +372,7 @@ func TestPostgresArtifactCatalogJourney(t *testing.T) {
 			if _, err := publisher.config.Catalog.Execute(t.Context(), artifact.CatalogCommand{CatalogScope: artifact.CatalogScope{OrganizationID: string(org), ServiceID: publisher.serviceID}, Operation: "prune_traffic", Limit: 32}); err != nil {
 				t.Fatal(err)
 			}
-			if err := hub.database.postgres.ReadArtifactCatalog(t.Context(), org, corestore.Serving, func(r postgres.ArtifactCatalogReader) error {
+			if err := hub.Repository.ReadArtifactCatalog(t.Context(), org, corestore.Serving, func(r postgres.ArtifactCatalogReader) error {
 				usage, err := r.CatalogServiceTraffic(t.Context(), postgres.CatalogServiceTrafficInput{OrganizationID: org, ServiceID: publisher.serviceID, Minute: old, Minute_2: old.Add(time.Minute)})
 				if err != nil {
 					return err
@@ -383,7 +408,7 @@ func TestPostgresArtifactCatalogJourney(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if err := hub.config.TenantRepository.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
+			if err := hub.Repository.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
 				return w.CreateAccessTokenGrant(t.Context(), accessstore.TokenGrant{OrganizationID: org, TokenID: publisher.id, ProjectID: projects[1].id})
 			}); err != nil {
 				t.Fatal(err)
@@ -418,12 +443,12 @@ func TestPostgresArtifactCatalogJourney(t *testing.T) {
 			}
 			record := publisher.records[0]
 			grantPath := "/api/v2/organizations/" + string(org) + "/projects/" + string(record.project) + "/work-items/" + record.reference.WorkItemID + "/artifacts/" + record.reference.ArtifactID + "/access"
-			response := performHubAPIRequest(t, hub, http.MethodPost, grantPath, workerToken, struct {
+			response := hub.Request(t, http.MethodPost, grantPath, workerToken, struct {
 				Revision int64 `json:"revision"`
 			}{record.reference.Revision})
-			requireNativeStatus(t, response, http.StatusOK)
+			hubfixture.RequireStatus(t, response, http.StatusOK)
 			var grant artifact.Grant
-			decodeHubResponse(t, response, &grant)
+			hubfixture.Decode(t, response, &grant)
 			path := publisher.server.URL + "/v1/artifacts/" + record.reference.ArtifactID + "/manifests/" + strconv.FormatInt(record.reference.Revision, 10) + "/objects/" + record.object.ID
 			client := catalogJourneyHTTPClient(t)
 			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, path, nil)
@@ -454,7 +479,7 @@ func TestPostgresArtifactCatalogJourney(t *testing.T) {
 			}
 		}
 		foreignPublisher = publishers[1].token
-		err = hub.config.TenantRepository.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
+		err = hub.Repository.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
 			return w.RevokeAccessCredential(t.Context(), publishers[0].id, now())
 		})
 		if err != nil {

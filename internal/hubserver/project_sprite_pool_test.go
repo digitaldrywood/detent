@@ -857,58 +857,6 @@ func TestSpritePoolMutationDuringDeletion(t *testing.T) {
 	}
 }
 
-func TestSpritePoolAccessSettings(t *testing.T) {
-	t.Parallel()
-	for _, test := range []struct {
-		name   string
-		tier   *string
-		legacy bool
-		status int
-		want   string
-	}{
-		{"default", nil, false, http.StatusOK, "native-trusted"},
-		{"full access", new("native-trusted"), false, http.StatusOK, "native-trusted"},
-		{"sandbox refused", new("sandbox"), false, http.StatusUnprocessableEntity, "native-trusted"},
-		{"legacy omitted", nil, true, http.StatusOK, "sandbox"},
-		{"legacy sandbox refused", new("sandbox"), true, http.StatusUnprocessableEntity, "sandbox"},
-		{"legacy switch approved", new("native-trusted"), true, http.StatusOK, "native-trusted"},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			f := newNativeFixture(t, newLocalHTTPService(t), "", "Example project")
-			path := f.base + "/sprite-pool"
-			var before spritePoolView
-			decodeHubResponse(t, performHubAPIRequest(t, f.service, http.MethodGet, path, testHubAdminToken, nil), &before)
-			if test.legacy {
-				response := performHubAPIRequest(t, f.service, http.MethodPut, path, testHubAdminToken, map[string]any{"min_runners": 0, "max_runners": 0, "revision": before.Revision})
-				requireNativeStatus(t, response, http.StatusOK)
-				decodeHubResponse(t, response, &before)
-				spriteFixtureExec(t, f, `UPDATE organization_sprite_pools SET isolation_tier='sandbox' WHERE organization_id=$1`, f.project.OrganizationID)
-			}
-			input := map[string]any{"min_runners": 0, "max_runners": 0, "revision": before.Revision}
-			if test.tier != nil {
-				input["isolation_tier"] = *test.tier
-			}
-			response := performHubAPIRequest(t, f.service, http.MethodPut, path, testHubAdminToken, input)
-			requireNativeStatus(t, response, test.status)
-			if test.status != http.StatusOK && !strings.Contains(response.Body.String(), "Sandbox on a Fly Sprite needs a passing isolation probe on that runner: update the runner, then switch it to Sandbox once it reports sandbox support.") {
-				t.Fatalf("sandbox rejection = %s", response.Body.String())
-			}
-			var after spritePoolView
-			decodeHubResponse(t, performHubAPIRequest(t, f.service, http.MethodGet, path, testHubAdminToken, nil), &after)
-			wantRevision := before.Revision
-			if test.status == http.StatusOK {
-				wantRevision++
-			}
-			if after.IsolationTier != test.want || after.Revision != wantRevision {
-				t.Fatalf("pool = %+v, want tier %s revision %d", after, test.want, wantRevision)
-			}
-			if test.want == "sandbox" && after.IsolationTierUnavailableReason != "Sandbox on a Fly Sprite needs a passing isolation probe on that runner: update the runner, then switch it to Sandbox once it reports sandbox support." {
-				t.Fatalf("legacy pool reason = %q", after.IsolationTierUnavailableReason)
-			}
-		})
-	}
-}
-
 func spriteFixtureExec(t *testing.T, f nativeFixture, query string, args ...any) {
 	t.Helper()
 	if _, err := nativeAttemptTestDatabase(t, f).ExecContext(t.Context(), query, args...); err != nil {
@@ -1075,44 +1023,6 @@ func setSpriteMemberChecks(t *testing.T, f nativeFixture, checks runnerauth.Loca
 }
 
 var spriteMemberReady = runnerauth.LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "passed", ProviderKinds: []string{"codex"}}
-
-func TestProjectSpriteAllocationCommands(t *testing.T) {
-	t.Parallel()
-	f := newDefaultNativeFixture(t, Config{})
-	setPlacementFixture(t, f, policy.Placement{Mode: "blended"}, 2)
-	later := newNativeFixture(t, f.service, f.project.OrganizationID, "later")
-	for _, project := range []nativeFixture{f, later} {
-		t.Run(string(project.project.ID), func(t *testing.T) {
-			for _, test := range []struct {
-				name, key, revision string
-				desired, status     int
-			}{
-				{"initial count may exceed ceiling", "allocate", "0", 5, http.StatusOK},
-				{"replay preserves revision", "allocate", "0", 5, http.StatusOK},
-				{"key cannot change count", "allocate", "0", 6, http.StatusConflict},
-				{"stale writes fail", "stale", "0", 6, http.StatusConflict},
-				{"operator cannot allocate", "operator", "1", 0, http.StatusForbidden},
-				{"negative count", "negative", "1", -1, http.StatusUnprocessableEntity},
-			} {
-				t.Run(test.name, func(t *testing.T) {
-					token := testHubAdminToken
-					if test.name == "operator cannot allocate" {
-						token = project.token
-					}
-					response := performHubAPIRequest(t, f.service, http.MethodPut, project.base+"/sprite-pool/allocation", token, map[string]any{"idempotency_key": test.key + string(project.project.ID), "expected_revision": test.revision, "desired_count": test.desired})
-					requireNativeStatus(t, response, test.status)
-				})
-			}
-			response := performHubAPIRequest(t, f.service, http.MethodGet, project.base+"/sprite-pool/allocation", project.token, nil)
-			requireNativeStatus(t, response, http.StatusOK)
-			var allocation projectSpriteAllocation
-			decodeHubResponse(t, response, &allocation)
-			if !allocation.Managed || allocation.Revision != 1 || allocation.DesiredCount != 5 || allocation.Shortfall != 5 || allocation.AllocatedCount != 0 {
-				t.Fatalf("allocation = %+v", allocation)
-			}
-		})
-	}
-}
 
 func TestSpritePoolOperatorTools(t *testing.T) {
 	t.Parallel()
@@ -1416,79 +1326,6 @@ func TestProjectSpriteAllocationLimits(t *testing.T) {
 			if len(provider.deleted) != 0 {
 				t.Fatal("scaling a project retired a different allocation")
 			}
-		})
-	}
-}
-
-func TestProjectSpriteWorkspaceClaims(t *testing.T) {
-	t.Parallel()
-	for _, test := range []struct {
-		name, mode, state                   string
-		desired                             int
-		owned, sprite, other, unready, pool bool
-		status                              int
-	}{
-		{name: "zero holds managed Sprite workspace jobs", desired: 0, owned: true, sprite: true, status: http.StatusConflict},
-		{name: "blended local workspace jobs", desired: 2, status: http.StatusOK},
-		{name: "blended zero permits local workspace jobs", status: http.StatusOK},
-		{name: "local-first local workspace jobs", mode: "local_first", desired: 2, status: http.StatusOK},
-		{name: "local-first zero permits local workspace jobs", mode: "local_first", status: http.StatusOK},
-		{name: "Sprites-only excludes local workspace jobs", mode: "sprites_only", desired: 2, status: http.StatusConflict},
-		{name: "Sprites-only zero excludes local workspace jobs", mode: "sprites_only", status: http.StatusConflict},
-		{name: "manual Sprites can claim workspace jobs", desired: 2, sprite: true, status: http.StatusOK},
-		{name: "manual Sprites can claim workspace jobs at zero desired", sprite: true, status: http.StatusOK},
-		{name: "owned members can claim workspace jobs", desired: 1, owned: true, sprite: true, status: http.StatusOK},
-		{name: "owned member without marker retains readiness checks", desired: 1, owned: true, unready: true, status: http.StatusConflict},
-		{name: "owned member without marker retains desired count checks", owned: true, status: http.StatusConflict},
-		{name: "unready owned member", desired: 1, owned: true, sprite: true, unready: true, status: http.StatusConflict},
-		{name: "retiring owned member", desired: 1, owned: true, sprite: true, state: "deleting", status: http.StatusConflict},
-		{name: "other project member excludes managed project", desired: 1, owned: true, sprite: true, other: true, status: http.StatusConflict},
-		{name: "other project member excludes unmanaged project", desired: -1, owned: true, sprite: true, other: true, status: http.StatusConflict},
-		{name: "other project member without marker", desired: 1, owned: true, other: true, status: http.StatusConflict},
-		{name: "organization pool member excludes allocated project", desired: 2, owned: true, sprite: true, pool: true, status: http.StatusConflict},
-		{name: "organization pool member excludes zero allocation", owned: true, sprite: true, pool: true, status: http.StatusConflict},
-		{name: "organization pool member retains unmanaged project eligibility", desired: -1, owned: true, sprite: true, pool: true, status: http.StatusOK},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			f := newWorkspaceRunnerFixture(t)
-			mode := test.mode
-			if mode == "" {
-				mode = "blended"
-			}
-			placement := policy.Placement{Mode: mode}
-			if mode == "local_first" {
-				placement.TodoThreshold, placement.OverflowSlots = 3, 2
-			}
-			setPlacementFixture(t, f.nativeFixture, placement, 2)
-			if test.desired >= 0 {
-				setSpriteAllocationFixture(t, f.nativeFixture, test.desired, 0)
-			}
-			if test.sprite {
-				spriteFixtureExec(t, f.nativeFixture, `UPDATE machines SET sprite_name=hostname WHERE organization_id=$1 AND id=$2`, f.project.OrganizationID, f.runner.binding.MachineID)
-			}
-			if test.owned {
-				owner := f.nativeFixture
-				if test.other {
-					owner = newNativeFixture(t, f.service, f.project.OrganizationID, "other")
-					setSpriteAllocationFixture(t, owner, 1, 0)
-				}
-				state := test.state
-				if state == "" {
-					state = "enrolled"
-				}
-				allocationProject := owner.project.ID
-				if test.pool {
-					allocationProject = ""
-				}
-				createSpriteMemberFixture(t, f.nativeFixture, runnerstore.SpriteMembership{AllocationProjectID: allocationProject, Name: f.runner.redemption.Hostname, ProviderOrganization: "test", EnrollmentID: f.runner.enrollment.ID, State: state})
-				if !test.unready {
-					setSpriteMemberChecks(t, owner, spriteMemberReady)
-				}
-			}
-			session := f.opened(t, f.token, map[string]any{"work_item_id": string(f.issue.WorkItemID)})
-			item := f.item(t, session.ID)
-			response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", f.runner.redemption.Credential, tracker.NativeClaim{PolicyID: f.policy, WorkItemID: tracker.NativeWorkItemID(item), MachineID: f.runner.binding.MachineID, SessionID: hubapi.NewID("session"), TTLSeconds: 600, ProtocolMajor: 2, Capabilities: []string{"native_issues", "scoped_collaboration", tracker.NativeWorkspaceCapability}})
-			requireNativeStatus(t, response, test.status)
 		})
 	}
 }

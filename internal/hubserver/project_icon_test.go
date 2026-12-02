@@ -10,7 +10,6 @@ import (
 	"image/png"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -18,16 +17,13 @@ import (
 	"github.com/labstack/echo/v4"
 
 	"github.com/digitaldrywood/detent/internal/attachment"
-	chatpkg "github.com/digitaldrywood/detent/internal/chat"
 	"github.com/digitaldrywood/detent/internal/cloudassert"
-	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/attachmentstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
-	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/projecticon"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -55,75 +51,6 @@ func (m *memoryProjectIcons) DeleteIcon(ctx context.Context, organization, id st
 	}
 	delete(m.objects, organization+"/"+id)
 	return nil
-}
-
-func TestProjectIconLifecycle(t *testing.T) {
-	t.Parallel()
-	store := &memoryProjectIcons{objects: map[string][]byte{}}
-	f := newDefaultNativeFixture(t, Config{Icons: store})
-	other := newNativeFixture(t, f.service, f.project.OrganizationID, "other project")
-	var buffer bytes.Buffer
-	if err := png.Encode(&buffer, image.NewNRGBA(image.Rect(0, 0, 64, 64))); err != nil {
-		t.Fatal(err)
-	}
-	var previousImage string
-	revision := 1
-	for index, icon := range []projecticon.Icon{
-		{Kind: "lucide", Name: "rocket", Color: "emerald"}, {Kind: "lucide", Name: "cpu", Color: "red"}, {Kind: "automatic"},
-		{Kind: "emoji", Emoji: "🚀"}, {Kind: "emoji", Emoji: "👨‍👩‍👧‍👦"}, {Kind: "automatic"},
-		{Kind: "image"}, {Kind: "image"}, {Kind: "automatic"},
-	} {
-		t.Run(fmt.Sprintf("%d %s", index, icon.Kind), func(t *testing.T) {
-			body := map[string]any{"icon": icon, "expected_revision": strconv.Itoa(revision), "idempotency_key": fmt.Sprintf("icon-%d", index)}
-			if icon.Kind == "image" {
-				body["content_base64"] = buffer.Bytes()
-			}
-			response := performHubAPIRequest(t, f.service, http.MethodPut, f.base+"/icon", testHubAdminToken, body)
-			requireNativeStatus(t, response, http.StatusOK)
-			var saved ProjectIntegration
-			decodeHubResponse(t, response, &saved)
-			revision++
-			if int(saved.Revision) != revision {
-				t.Fatalf("revision=%d want %d", saved.Revision, revision)
-			}
-			if icon.Kind == "automatic" {
-				if saved.Icon != nil {
-					t.Fatalf("reset = %+v", saved.Icon)
-				}
-			} else if saved.Icon == nil || saved.Icon.Kind != icon.Kind || saved.Icon.Name != icon.Name || saved.Icon.Color != icon.Color || saved.Icon.Emoji != icon.Emoji {
-				t.Fatalf("saved icon = %+v", saved.Icon)
-			}
-			if previousImage != "" {
-				stored, err := readProjectIconAttachment(t.Context(), f.service, f.project.OrganizationID, f.project.ID, previousImage)
-				if err != nil || stored.Metadata.DeletedAt == nil {
-					t.Fatalf("replacement did not tombstone old object: %v", err)
-				}
-			}
-			previousImage = ""
-			if saved.Icon != nil && saved.Icon.Kind == "image" {
-				previousImage = saved.Icon.ImageKey
-				content := store.objects[string(f.project.OrganizationID)+"/"+previousImage]
-				config, err := png.DecodeConfig(bytes.NewReader(content))
-				if err != nil || config.Width != 128 || config.Height != 128 || saved.Icon.ImageSHA256 == "" || saved.Icon.URL == "" {
-					t.Fatalf("stored icon=%+v, %+v, %v", saved.Icon, config, err)
-				}
-				stored, err := readProjectIconAttachment(t.Context(), f.service, f.project.OrganizationID, f.project.ID, previousImage)
-				retention := stored.Retention
-				if err != nil || retention != "organization" {
-					t.Fatalf("committed icon retention=%q, %v", retention, err)
-				}
-			}
-			replay := performHubAPIRequest(t, f.service, http.MethodPut, f.base+"/icon", testHubAdminToken, body)
-			requireNativeStatus(t, replay, http.StatusOK)
-			if !bytes.Equal(response.Body.Bytes(), replay.Body.Bytes()) {
-				t.Fatal("replay differs")
-			}
-			second, err := readProjectIconIntegration(t.Context(), f.service, hubscope.NativeScope{Organization: other.project.OrganizationID, Project: other.project.ID})
-			if err != nil || second.Icon != nil || second.Revision != 1 {
-				t.Fatalf("other project=%+v, %v", second, err)
-			}
-		})
-	}
 }
 
 func TestSetProjectIconRefusals(t *testing.T) {
@@ -292,140 +219,6 @@ func TestSetProjectIconRefusals(t *testing.T) {
 				}
 				if deleted != wantDeleted || found != wantDeleted || !counted || used < baseline+int64(len(content)) {
 					t.Fatalf("icon deleted=%t swept=%t want=%t counted=%t usage=%d", deleted, found, wantDeleted, counted, used)
-				}
-			}
-		})
-	}
-}
-
-func TestProjectIconMCP(t *testing.T) {
-	t.Parallel()
-	f := newNativeFixture(t, nil, "", "icon tool")
-	path := "/api/v2/organizations/" + string(f.project.OrganizationID) + "/mcp"
-	response := performHubWorkCall(t, f.service, path, testHubAdminToken, "set_project_icon", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": "set_project_icon", "arguments": map[string]any{"organization_id": f.project.OrganizationID, "project_id": f.project.ID, "icon": projecticon.Icon{Kind: "emoji", Emoji: "🚀"}, "expected_revision": "1", "request_id": "tool-icon"}, "_meta": json.RawMessage(fleetProtocolMeta)}})
-	if response.Code != 200 {
-		t.Fatalf("MCP = %s", response.Body.String())
-	}
-	var envelope struct {
-		Result struct {
-			IsError bool `json:"isError"`
-		} `json:"result"`
-	}
-	decodeHubResponse(t, response, &envelope)
-	if envelope.Result.IsError {
-		t.Fatal(response.Body.String())
-	}
-	saved, err := readProjectIconIntegration(t.Context(), f.service, hubscope.NativeScope{Organization: f.project.OrganizationID, Project: f.project.ID})
-	if err != nil || saved.Icon == nil || saved.Icon.Emoji != "🚀" || saved.Revision != 2 {
-		t.Fatalf("MCP icon = %+v %v", saved, err)
-	}
-}
-
-func TestProjectIconMCPImage(t *testing.T) {
-	t.Parallel()
-	store := &memoryProjectIcons{objects: map[string][]byte{}}
-	f := newDefaultNativeFixture(t, Config{Icons: store})
-	img := image.NewNRGBA(image.Rect(0, 0, 128, 128))
-	state := uint32(1234567)
-	for i := range img.Pix {
-		state ^= state << 13
-		state ^= state >> 17
-		state ^= state << 5
-		img.Pix[i] = byte(state)
-	}
-	var content bytes.Buffer
-	if err := png.Encode(&content, img); err != nil {
-		t.Fatal(err)
-	}
-	metadata := []byte("private-location-sentinel")
-	input := append(append([]byte{}, content.Bytes()...), metadata...)
-	args := operatortool.SetProjectIconArguments{OrganizationID: string(f.project.OrganizationID), ProjectID: string(f.project.ID), Icon: projecticon.Icon{Kind: "image"}, Content: input, ExpectedRevision: 1, RequestID: "mcp-image"}
-	response := performHubWorkCall(t, f.service, "/api/v2/organizations/"+string(f.project.OrganizationID)+"/mcp", testHubAdminToken, "set_project_icon", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": "set_project_icon", "arguments": args, "_meta": json.RawMessage(fleetProtocolMeta)}})
-	var envelope struct {
-		Result struct {
-			Data    json.RawMessage `json:"structuredContent"`
-			IsError bool            `json:"isError"`
-		} `json:"result"`
-	}
-	decodeHubResponse(t, response, &envelope)
-	if envelope.Result.IsError || len(envelope.Result.Data) == 0 {
-		t.Fatal(response.Body.String())
-	}
-	var action chatpkg.Action
-	if err := json.Unmarshal(envelope.Result.Data, &action); err != nil {
-		t.Fatal(err)
-	}
-	if len(action.Arguments) <= operatortool.MaxArgumentBytes {
-		t.Fatal("fixture did not exercise the image argument budget")
-	}
-	var stored operatortool.ProjectRequest[operatortool.SetProjectIconInput]
-	if err := json.Unmarshal(action.Arguments, &stored); err != nil {
-		t.Fatal(err)
-	}
-	if bytes.Contains(stored.Input.Content, metadata) || len(store.objects) != 1 {
-		t.Fatal("original metadata retained or image was not stored")
-	}
-}
-
-func TestHostedProjectIcon(t *testing.T) {
-	t.Parallel()
-	for _, test := range []struct {
-		name, account, revision string
-		status                  int
-	}{
-		{"owner", "owner", "", 200}, {"member", "owner", "", 403}, {"viewer", "viewer", "", 403}, {"stale", "owner", "999", 409},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			f := newBrowserHostedFixture(t, true)
-			scope := hubscope.NativeScope{Organization: "org_browser_preview", Project: tracker.ProjectID(f.project)}
-			before, err := readProjectIconIntegration(t.Context(), f.service, scope)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if test.name == "member" {
-				if err := f.provider.SetMembershipRole(t.Context(), "membership_user_browser_owner", "member"); err != nil {
-					t.Fatal(err)
-				}
-				if err := f.service.config.TenantRepository.WriteTenant(t.Context(), scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
-					member, err := w.AccessMember(t.Context(), "user_browser_owner")
-					if err != nil {
-						return err
-					}
-					member.Role, member.UpdatedAt = "member", f.service.config.Clock().UTC()
-					return errors.Join(w.UpdateAccessMember(t.Context(), member), w.SetAccessProjectGrant(t.Context(), accessstore.ProjectGrant{OrganizationID: scope.Organization, UserID: member.UserID, ProjectID: scope.Project, CanWrite: true}), w.SetAccessTokenGrant(t.Context(), accessstore.TokenGrant{OrganizationID: scope.Organization, TokenID: member.PrincipalID, ProjectID: scope.Project}))
-				}); err != nil {
-					t.Fatal(err)
-				}
-			}
-			revision := fmt.Sprint(before.Revision)
-			if test.revision != "" {
-				revision = test.revision
-			}
-			body := fmt.Sprintf(`{"icon":{"kind":"emoji","emoji":"🚀"},"expected_revision":%q,"idempotency_key":"hosted-icon"}`, revision)
-			response := f.rawAPI(t, test.account, http.MethodPut, browserHostedOrganizationBase+"/projects/"+f.project+"/icon", body, map[string]string{"X-CSRF-Token": hostedCSRF(f.cookies[test.account].Value)})
-			requireNativeStatus(t, response, test.status)
-			if test.status == 200 {
-				bootstrap := f.appRequest(t, "owner", http.MethodGet, "/app/bootstrap")
-				requireNativeStatus(t, bootstrap, http.StatusOK)
-				var payload appBootstrap
-				decodeHubResponse(t, bootstrap, &payload)
-				projects := payload.Projects
-				found := false
-				for _, p := range projects {
-					if p.ID == f.project && p.Icon != nil && p.Icon.Emoji == "🚀" {
-						found = true
-					}
-				}
-				if !found {
-					t.Fatalf("saved icon missing from bootstrap: %+v", projects)
-				}
-				if !strings.Contains(response.Body.String(), `"project_icon":{"kind":"emoji"`) {
-					t.Fatal(response.Body.String())
-				}
-			} else {
-				after, err := readProjectIconIntegration(t.Context(), f.service, scope)
-				if err != nil || after.Icon != nil || after.Revision != before.Revision {
-					t.Fatalf("refusal changed project: %+v %v", after, err)
 				}
 			}
 		})

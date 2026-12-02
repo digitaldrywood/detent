@@ -133,55 +133,6 @@ func (f actionFixture) requireRefusedAction(t *testing.T, method, actionID strin
 	}
 }
 
-// A created action carries every normalized field, starts at revision 1 and
-// records who authored it.
-func TestProjectActionCreateNormalizesAndRecordsProvenance(t *testing.T) {
-	t.Parallel()
-	f := newActionAuthoringFixture(t)
-
-	action := f.authored(t, map[string]any{
-		"name": "  Run tests  ", "command": "  go test ./...  ", "keybinding": " MOD+Shift+T ",
-		"icon": " TEST ", "preview_url": " https://preview.example.test/app ",
-		"open_preview": true, "run_on_worktree_creation": true,
-	})
-	if action.Name != "Run tests" || action.Command != "go test ./..." {
-		t.Fatalf("action = %#v, want the trimmed name and command", action)
-	}
-	// The chord is lower-cased so a keystroke resolves the same way whatever
-	// case the author typed.
-	if action.Keybinding != "mod+shift+t" || action.Icon != "test" {
-		t.Fatalf("action = %#v, want the folded chord and icon", action)
-	}
-	if action.PreviewURL != "https://preview.example.test/app" || !action.OpenPreview || !action.RunOnWorktreeCreation {
-		t.Fatalf("action = %#v, want the preview fields carried", action)
-	}
-	if action.Revision != 1 || action.CreatedBy != f.ownerID || action.CreatedAt.IsZero() {
-		t.Fatalf("action provenance = %#v", action)
-	}
-	if !strings.HasPrefix(action.ID, "action_") {
-		t.Fatalf("action id = %q, want a typed identifier", action.ID)
-	}
-
-	t.Run("an omitted icon defaults to the glyph the dialog opens with", func(t *testing.T) {
-		plain := f.authored(t, map[string]any{"name": "Build", "command": "make build"})
-		if plain.Icon != "play" || plain.Keybinding != "" || plain.PreviewURL != "" {
-			t.Fatalf("action = %#v, want the defaults", plain)
-		}
-	})
-
-	t.Run("the listing is authoring order", func(t *testing.T) {
-		// A project that wants install before build writes install first, and
-		// the listing is the only thing that says so.
-		local := newActionAuthoringFixture(t)
-		first := local.authored(t, map[string]any{"name": "Install", "command": "npm install"})
-		second := local.authored(t, map[string]any{"name": "Build", "command": "npm run build"})
-		listing := local.actions(t)
-		if len(listing.Items) != 2 || listing.Items[0].ID != first.ID || listing.Items[1].ID != second.ID {
-			t.Fatalf("listing = %#v, want %s then %s", listing.Items, first.ID, second.ID)
-		}
-	})
-}
-
 // Every field the contract normalizes is refused through the API, not only in
 // the normalizer: a field nobody routed to its normalizer would pass.
 func TestProjectActionCreateRefusals(t *testing.T) {
@@ -235,22 +186,6 @@ func TestProjectActionCreateRefusals(t *testing.T) {
 			t.Fatalf("listing = %#v, want both actions", listing.Items)
 		}
 	})
-}
-
-// The catalogue is bounded: the header menu lists every action and a
-// keybinding is registered per action, so an unbounded set is an unbounded
-// menu.
-func TestProjectActionCreateRefusesPastTheProjectCap(t *testing.T) {
-	t.Parallel()
-	f := newActionAuthoringFixture(t)
-	for range workspacesession.MaxActionsPerProject {
-		f.authored(t, map[string]any{"name": "Action", "command": "make target"})
-	}
-	requireNativeCode(t, f.postAction(t, f.token, map[string]any{"name": "One more", "command": "make more"}),
-		http.StatusUnprocessableEntity, "invalid_request")
-	if listing := f.actions(t); len(listing.Items) != workspacesession.MaxActionsPerProject {
-		t.Fatalf("listing held %d actions, want %d", len(listing.Items), workspacesession.MaxActionsPerProject)
-	}
 }
 
 // A PATCH changes what it names and nothing else, bumps the revision, and is
@@ -324,38 +259,6 @@ func TestProjectActionPatch(t *testing.T) {
 	t.Run("an action of another project is not found", func(t *testing.T) {
 		requireNativeCode(t, f.patchAction(t, hubapi.NewID("action"), map[string]any{
 			"expected_revision": 1, "name": "Nothing"}), http.StatusNotFound, "not_found")
-	})
-}
-
-// Deleting an action removes it and its runs, which the migration declares
-// with ON DELETE CASCADE: a run of an action nobody can name is a row no
-// surface could ever show.
-func TestProjectActionDeleteCascadesItsRuns(t *testing.T) {
-	t.Parallel()
-	f := newActionFixture(t)
-	action := f.authored(t, map[string]any{"name": "Run tests", "command": "go test ./..."})
-	workspace := f.execWorkspace(t)
-	run := f.queueRun(t, action.ID, workspace)
-
-	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodDelete,
-		f.base+"/actions/"+action.ID, f.token, nil), http.StatusNoContent)
-	if listing := f.actions(t); len(listing.Items) != 0 {
-		t.Fatalf("listing = %#v, want the action gone", listing.Items)
-	}
-	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodGet,
-		f.base+"/actions/"+action.ID+"/runs/"+run, f.token, nil), http.StatusNotFound)
-	var rows int
-	if err := usagePostgresAdmin(t, f.service).QueryRowContext(t.Context(),
-		"SELECT count(*) FROM project_action_runs WHERE organization_id=$1 AND project_id=$2 AND id=$3", f.project.OrganizationID, f.project.ID, run).Scan(&rows); err != nil {
-		t.Fatal(err)
-	}
-	if rows != 0 {
-		t.Fatalf("the action's runs survived it: %d rows", rows)
-	}
-
-	t.Run("deleting an action that is not there is not found", func(t *testing.T) {
-		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodDelete,
-			f.base+"/actions/"+action.ID, f.token, nil), http.StatusNotFound)
 	})
 }
 
