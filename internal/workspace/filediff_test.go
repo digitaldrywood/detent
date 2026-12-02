@@ -344,7 +344,7 @@ func TestAdvanceDiffBaseAfterUpstreamMergeOrRebase(t *testing.T) {
 	}{
 		{name: "merge origin/develop touching .detent advances base and captures", mode: "merge", wantAdvance: true},
 		{name: "rebase onto origin/develop touching .detent advances base and captures", mode: "rebase", wantAdvance: true},
-		{name: "forged local remote ref does not advance base and rejects .detent", mode: "forged_ref", wantAdvance: false, wantCaptureErr: true, wantErrContains: `excluded source path ".detent/skills/evil.md"`},
+		{name: "unverified local remote ref does not advance base and rejects .detent", mode: "unverified_local_ref", wantAdvance: false, wantCaptureErr: true, wantErrContains: `excluded source path ".detent/skills/local.md"`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -383,15 +383,15 @@ func TestAdvanceDiffBaseAfterUpstreamMergeOrRebase(t *testing.T) {
 			case "rebase":
 				runGit(t, dir, "fetch", "origin", "develop")
 				runGit(t, dir, "rebase", "origin/develop")
-			case "forged_ref":
-				writeFileDiffFile(t, dir, ".detent/skills/evil.md", "tampered\n")
-				runGit(t, dir, "add", ".detent/skills/evil.md")
-				runGit(t, dir, "commit", "-m", "evil worker commit")
-				evilSHA := strings.TrimSpace(runGit(t, dir, "rev-parse", "HEAD"))
-				runGit(t, dir, "update-ref", "refs/remotes/origin/develop", evilSHA)
+			case "unverified_local_ref":
+				writeFileDiffFile(t, dir, ".detent/skills/local.md", "local edit\n")
+				runGit(t, dir, "add", ".detent/skills/local.md")
+				runGit(t, dir, "commit", "-m", "local worker commit")
+				localSHA := strings.TrimSpace(runGit(t, dir, "rev-parse", "HEAD"))
+				runGit(t, dir, "update-ref", "refs/remotes/origin/develop", localSHA)
 				writeFileDiffFile(t, dir, "app.go", "package app\n\nfunc Feature() int { return 2 }\n")
 				runGit(t, dir, "add", "app.go")
-				runGit(t, dir, "commit", "-m", "benign follow-up")
+				runGit(t, dir, "commit", "-m", "follow-up commit")
 			}
 
 			head := strings.TrimSpace(runGit(t, dir, "rev-parse", "HEAD"))
