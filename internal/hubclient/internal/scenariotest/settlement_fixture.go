@@ -26,11 +26,10 @@ func FixtureDiff(head string, files ...string) runner.AttemptDiffSource {
 	return nativeChangeDiff(head, files...)
 }
 func (e *ownedExecution) finalizationSource() *tracker.NativeChangeReference {
-	v := e.CompletionSnapshot().PreparedFinalization
-	if v == nil {
-		return nil
+	if v := e.CompletionSnapshot().PreparedFinalization; v != nil {
+		return v.SourceVersion
 	}
-	return v.SourceVersion
+	return nil
 }
 
 type executionTransport struct {

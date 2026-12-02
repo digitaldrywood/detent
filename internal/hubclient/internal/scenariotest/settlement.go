@@ -15,6 +15,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -555,8 +556,17 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 				t.Fatal(err)
 			}
 			defer stop()
+			var unreadFinal atomic.Bool
+			setDiff := func(source runner.AttemptDiffSource) {
+				execution.(runner.DiffExecution).SetDiffSource(func(ctx context.Context) (tracker.AttemptDiffRequest, bool) {
+					if unreadFinal.Load() {
+						return tracker.AttemptDiffRequest{}, false
+					}
+					return source(ctx)
+				})
+			}
 			if test.Source != nil {
-				execution.(runner.DiffExecution).SetDiffSource(test.Source)
+				setDiff(test.Source)
 			}
 			if test.MergeResolution || test.EmptyRework != "" {
 				if _, err := execution.(runner.ChangeSourceExecution).RecoverChangeSource(guarded); err != nil {
@@ -590,18 +600,15 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 				if err := execution.(runner.MergeResolutionExecution).PrepareMergeResolution(t.Context()); err != nil {
 					t.Fatal(err)
 				}
-			}
-			if test.MergeResolution {
-				owner := execution.(*ownedExecution)
-				previous := owner.CompletionSnapshot().RecoveredSource
+				previous := publicationOwner.CompletionSnapshot().RecoveredSource
 				refusal := runner.NativeLanding{ChangeID: previous.ChangeID, VersionID: previous.VersionID, HeadSHA: previous.HeadSHA, RefusalKind: workspace.LandRefusalConflict, Refusal: "conflicting files: feature.txt", ConflictFiles: []string{"feature.txt"}, Path: "merge_resolution_pending"}
-				if err := owner.ObserveLanding(guarded, refusal); err != nil {
+				if err := publicationOwner.ObserveLanding(guarded, refusal); err != nil {
 					t.Fatal(err)
 				}
-				if err := checks.Observe(guarded, owner); err != nil {
+				if err := checks.Observe(guarded, publicationOwner); err != nil {
 					t.Fatal(err)
 				}
-				target, err := owner.LandingTarget(guarded)
+				target, err := publicationOwner.LandingTarget(guarded)
 				if err != nil || !target.MergeResolution || target.HeadSHA != previous.HeadSHA {
 					t.Fatalf("conflict retry lost reviewed target: %#v, %v", target, err)
 				}
@@ -636,7 +643,7 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 				t.Fatal(err)
 			}
 			if test.RefreshFinal {
-				execution.(runner.DiffExecution).SetDiffSource(nativeChangeDiff(head, "README.md"))
+				setDiff(nativeChangeDiff(head, "README.md"))
 				checkpoint.HeadSHA = head
 				if err := execution.Checkpoint(guarded, checkpoint); err != nil {
 					t.Fatal(err)
@@ -849,9 +856,7 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 				}
 			}
 			if test.UnreadFinal {
-				execution.(runner.DiffExecution).SetDiffSource(func(context.Context) (tracker.AttemptDiffRequest, bool) {
-					return tracker.AttemptDiffRequest{}, false
-				})
+				unreadFinal.Store(true)
 			}
 			if test.SourceRefusal {
 				execution.(runner.ChangeSourceExecution).SetChangeSource(func(context.Context, string, string) (tracker.ChangeSourceCapture, error) {
@@ -908,8 +913,7 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 				}))
 			}
 			if test.Conversation {
-				owner := execution.(*ownedExecution)
-				checks.SetConversation(owner)
+				checks.SetConversation(publicationOwner)
 			}
 			if test.Disposition != nil {
 				checks.DisableBatching(execution)
@@ -942,9 +946,8 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 				guarded = t.Context()
 			}
 			if test.PublicationUncertain {
-				owner := execution.(*ownedExecution)
-				if err := owner.PrepareFinish(guarded, test.Outcome, "", nil); err != nil || owner.CompletionSnapshot().Publication != nil || owner.CompletionData().Outcome != "" || owner.CompletionData().Handoff.ExternalEffect != "provider_turn" || owner.CompletionData().Handoff.EffectState != "ambiguous" || publicationCalls != 0 || owner.NativeChange().Error != "" || owner.NativeChange().VersionCode != workspace.LandRefusalHeadMoved || !strings.Contains(owner.NativeChange().VersionError, "unresolved provider_turn effect") {
-					t.Fatalf("unrelated effect ambiguity was not a recorded head_moved refusal: %+v, %+v, %v", owner.CompletionData(), owner.NativeChange(), err)
+				if err := publicationOwner.PrepareFinish(guarded, test.Outcome, "", nil); err != nil || publicationOwner.CompletionSnapshot().Publication != nil || publicationOwner.CompletionData().Outcome != "" || publicationOwner.CompletionData().Handoff.ExternalEffect != "provider_turn" || publicationOwner.CompletionData().Handoff.EffectState != "ambiguous" || publicationCalls != 0 || publicationOwner.NativeChange().Error != "" || publicationOwner.NativeChange().VersionCode != workspace.LandRefusalHeadMoved || !strings.Contains(publicationOwner.NativeChange().VersionError, "unresolved provider_turn effect") {
+					t.Fatalf("unrelated effect ambiguity was not a recorded head_moved refusal: %+v, %+v, %v", publicationOwner.CompletionData(), publicationOwner.NativeChange(), err)
 				}
 				return
 			}
@@ -964,18 +967,18 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 				}
 				execution = h.scheduler.RunExecution(issue.ID)
 				guarded = t.Context()
-				after := execution.(*ownedExecution)
-				if after.CompletionData().RunID != before.CompletionData().RunID || after.CompletionData().AttemptID != before.CompletionData().AttemptID || !sameCompletionLease(after.claim.lease, before.claim.lease) {
+				publicationOwner = execution.(*ownedExecution)
+				if publicationOwner.CompletionData().RunID != before.CompletionData().RunID || publicationOwner.CompletionData().AttemptID != before.CompletionData().AttemptID || !sameCompletionLease(publicationOwner.claim.lease, before.claim.lease) {
 					t.Fatal("inline landing restart changed run authority")
 				}
-				if err := after.PrepareFinish(guarded, test.Outcome, test.FinalMessage, nil); err != nil {
+				if err := publicationOwner.PrepareFinish(guarded, test.Outcome, test.FinalMessage, nil); err != nil {
 					t.Fatal(err)
 				}
 				if err := execution.(runner.LandingRuntimeExecution).StartLanding(guarded, 42, 7); err != nil {
-					t.Fatalf("restored inline landing runtime was refused: pending=%+v error=%v", after.CompletionSnapshot().Pending, err)
+					t.Fatalf("restored inline landing runtime was refused: pending=%+v error=%v", publicationOwner.CompletionSnapshot().Pending, err)
 				}
-				if after.CompletionSnapshot().Pending != nil || after.CompletionData().Runtime == nil || after.CompletionData().Runtime.Phase != "merging" || after.CompletionData().Finalization != nil || after.CompletionData().Disposition != nil || after.CompletionData().TerminalFailure != nil {
-					t.Fatalf("inline landing did not record live runtime without terminal fields: %+v pending=%+v", after.CompletionData(), after.CompletionSnapshot().Pending)
+				if publicationOwner.CompletionSnapshot().Pending != nil || publicationOwner.CompletionData().Runtime == nil || publicationOwner.CompletionData().Runtime.Phase != "merging" || publicationOwner.CompletionData().Finalization != nil || publicationOwner.CompletionData().Disposition != nil || publicationOwner.CompletionData().TerminalFailure != nil {
+					t.Fatalf("inline landing did not record live runtime without terminal fields: %+v pending=%+v", publicationOwner.CompletionData(), publicationOwner.CompletionSnapshot().Pending)
 				}
 			}
 			finish := execution.Finish
@@ -1032,20 +1035,19 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 				}
 			}
 			if test.PublicationLanded {
-				owner := execution.(*ownedExecution)
-				if err := owner.PrepareFinish(guarded, test.Outcome, "", nil); err != nil || owner.CompletionSnapshot().Publication == nil {
-					t.Fatalf("reopened publication did not produce a new PR: %+v, %v", owner.NativeChange(), err)
+				if err := publicationOwner.PrepareFinish(guarded, test.Outcome, "", nil); err != nil || publicationOwner.CompletionSnapshot().Publication == nil {
+					t.Fatalf("reopened publication did not produce a new PR: %+v, %v", publicationOwner.NativeChange(), err)
 				}
-				receipt := *owner.CompletionSnapshot().Publication
+				receipt := *publicationOwner.CompletionSnapshot().Publication
 				if receipt.External.ID != "8" || receipt.External.URL != nativeChangeRepository+"/pull/8" || receipt.Repository != nativeChangeRepository || receipt.BaseRef != "main" || receipt.HeadSHA != head || publicationHead() != head {
 					t.Fatalf("reopened publication lost its exact new identity: %+v", receipt)
 				}
-				if err := checks.ReplayPublication(guarded, owner); err != nil || owner.CompletionSnapshot().Publication == nil || *owner.CompletionSnapshot().Publication != receipt || publicationCalls != 1 {
-					t.Fatalf("reopened publication replay duplicated or changed the new PR: %+v, %v, creates=%d", owner.CompletionSnapshot().Publication, err, publicationCalls)
+				if err := checks.ReplayPublication(guarded, publicationOwner); err != nil || publicationOwner.CompletionSnapshot().Publication == nil || *publicationOwner.CompletionSnapshot().Publication != receipt || publicationCalls != 1 {
+					t.Fatalf("reopened publication replay duplicated or changed the new PR: %+v, %v, creates=%d", publicationOwner.CompletionSnapshot().Publication, err, publicationCalls)
 				}
 			}
 			if test.LostPush != "" {
-				owner := execution.(*ownedExecution)
+				owner := publicationOwner
 				if err := owner.PrepareFinish(guarded, test.Outcome, "", nil); err != nil || owner.CompletionSnapshot().Publication != nil || owner.NativeChange().Error == "" || owner.CompletionData().Handoff.ExternalEffect != "git_push" || owner.CompletionData().Handoff.EffectState != "ambiguous" || owner.CompletionData().Outcome != "" {
 					t.Fatalf("lost push was not retained as an ambiguous effect: %+v, %v", owner.CompletionData(), err)
 				}
@@ -1131,12 +1133,11 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 				}
 			}
 			if test.StaleFinalDiff {
-				owner := execution.(*ownedExecution)
-				owner.SetDiffSource(nativeChangeDiff(base, "README.md"))
-				if err := checks.StoreDiff(guarded, owner, owner.CompletionData().Sequence+1); err != nil {
+				publicationOwner.SetDiffSource(nativeChangeDiff(base, "README.md"))
+				if err := checks.StoreDiff(guarded, publicationOwner, publicationOwner.CompletionData().Sequence+1); err != nil {
 					t.Fatal(err)
 				}
-				owner.SetDiffSource(test.Source)
+				publicationOwner.SetDiffSource(test.Source)
 			}
 			finishErr := finish(guarded, test.Outcome)
 			if test.IntegrateAudit && finishErr == nil {

@@ -64,15 +64,26 @@ type CatalogWrite = artifactrecords.CatalogWrite
 type ArtifactCatalogReader = artifactrecords.CatalogReader
 type ArtifactCatalogWriter = artifactrecords.CatalogWriter
 
+type artifactCatalogSession struct {
+	*session
+	*artifactrecords.CatalogSession
+}
+
 func (r *Repository) ReadArtifactCatalog(ctx context.Context, org tracker.OrganizationID, workload corestore.Workload, run func(ArtifactCatalogReader) error) error {
 	return r.transaction(ctx, org, workload, true, func(s *session) error {
-		return run(artifactrecords.NewCatalogSession(s.transactionHandle(), true))
+		return run(&artifactCatalogSession{
+			session:        s,
+			CatalogSession: artifactrecords.NewCatalogSession(s.transactionHandle(), true),
+		})
 	})
 }
 
 func (r *Repository) WriteArtifactCatalog(ctx context.Context, org tracker.OrganizationID, workload corestore.Workload, run func(ArtifactCatalogWriter) error) error {
 	return r.transaction(ctx, org, workload, false, func(s *session) error {
-		return run(artifactrecords.NewCatalogSession(s.transactionHandle(), false))
+		return run(&artifactCatalogSession{
+			session:        s,
+			CatalogSession: artifactrecords.NewCatalogSession(s.transactionHandle(), false),
+		})
 	})
 }
 

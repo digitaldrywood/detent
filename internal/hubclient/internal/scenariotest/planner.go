@@ -102,7 +102,7 @@ func newPlannerHub(t *testing.T, review string, states []tracker.NativeState, fa
 
 func nativeChangeDiff(head string, files ...string) runner.AttemptDiffSource {
 	return func(context.Context) (tracker.AttemptDiffRequest, bool) {
-		request := tracker.AttemptDiffRequest{BaseSHA: nativeChangeFixtureHead("a"), HeadSHA: head, Files: []tracker.AttemptDiffFile{}}
+		request := tracker.AttemptDiffRequest{BaseSHA: nativeChangeFixtureHead("a"), HeadSHA: head, Files: []tracker.AttemptDiffFile{}, CommitBound: true}
 		for _, file := range files {
 			request.Files = append(request.Files, tracker.AttemptDiffFile{Path: file, Status: tracker.DiffStatusModified, Additions: 1, Patch: "@@ -1 +1 @@"})
 		}

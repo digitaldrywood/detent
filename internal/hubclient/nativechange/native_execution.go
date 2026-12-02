@@ -1095,6 +1095,8 @@ func (e *nativeExecution) captureDiff(ctx context.Context) error {
 		return errors.New("worktree HEAD moved after the attempt diff was captured")
 	case ctx.Err() != nil:
 		return ctx.Err()
+	case e.diffSource == nil && e.lastDiff == nil:
+		return errors.New("the run's final attempt diff source is unavailable")
 	case !finalized || e.worktreeHead == "" || e.lastDiff == nil || !e.lastDiff.CommitBound || e.lastDiff.BaseSHA == "":
 		return errors.New("the run's final attempt diff is unavailable")
 	case e.lastDiff.HeadSHA != e.worktreeHead:

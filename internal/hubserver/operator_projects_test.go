@@ -133,7 +133,10 @@ func TestHostedProjectCutoverReceiptReads(t *testing.T) {
 			owner := f.user(t, "cutover-owner", "owner", "cutover-owner@example.test", "write", "")
 			viewer := f.user(t, "cutover-viewer", "member", "cutover-viewer@example.test", "read", "")
 			captured := make(chan context.Context, 1)
-			f.service.echo.GET("/cutover-read-test", func(c echo.Context) error { captured <- c.Request().Context(); return c.NoContent(http.StatusOK) }, f.service.operatorAuthority)
+			f.service.echo.GET("/cutover-read-test", func(c echo.Context) error {
+				captured <- context.WithoutCancel(c.Request().Context())
+				return c.NoContent(http.StatusOK)
+			}, f.service.operatorAuthority)
 			connect := func(user hostedSecurityUser, id string) context.Context {
 				t.Helper()
 				if deployment == "shared" {
