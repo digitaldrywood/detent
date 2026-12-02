@@ -166,8 +166,23 @@ func publishReviewedPhase(ctx context.Context, req RunRequest, phase string, ver
 	return publishItemPhase(ctx, req, source.backend, source.info, source.issue, phase, identity)
 }
 
+func supportsResumeReviewWorkspace(backend workspace.Backend) bool {
+	_, ok := backend.(interface {
+		workspace.Usage
+		workspace.HeadProvider
+		workspace.ReviewTreeVerifier
+		Existing(workspace.Issue) (workspace.Info, error)
+	})
+	return ok
+}
+
 func (r *Runner) resumeReviewWorkspace(ctx context.Context, req RunRequest, backend workspace.Backend, continuation NativeReviewContinuation) (*retainedReviewWorkspace, func(), error) {
 	target, known := req.workspaceTarget(ctx, r.projectID)
+	if !known && req.AttemptWorkspace == (workspace.AttemptWorkspace{}) && workspace.AttemptWorkspaceFromContext(ctx) == (workspace.AttemptWorkspace{}) {
+		if _, hasOwner := req.Execution.(runworkspace.AttemptOwner); !hasOwner {
+			target, known = runworkspace.Issue(r.projectID, req.Issue), true
+		}
+	}
 	worktree, ok := backend.(interface {
 		workspace.Usage
 		workspace.HeadProvider

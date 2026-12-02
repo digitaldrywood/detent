@@ -25,6 +25,13 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (result RunResult, err
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if req.AttemptWorkspace == (workspace.AttemptWorkspace{}) {
+		if owner, ok := req.Execution.(interface {
+			AttemptWorkspace() workspace.AttemptWorkspace
+		}); ok {
+			req.AttemptWorkspace = owner.AttemptWorkspace()
+		}
+	}
 	ctx = gobudget.WithContext(ctx, r.currentGoBudget())
 	ctx = r.buildCache.WithContext(ctx)
 	ctx = r.WorkerCommandContext(ctx, req)

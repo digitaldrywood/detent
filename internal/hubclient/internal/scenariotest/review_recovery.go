@@ -303,6 +303,18 @@ func RunReviewRecovery(t *testing.T, factories Constructors) {
 							if !test.committedFinalization {
 								return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"code":"unavailable"}`)), Request: request}, nil
 							}
+							receipt, attempt := pendingFinalization.Load(), pendingAttempt.Load()
+							if mutation.Finish == nil || mutation.Usage == nil || mutation.Phase == nil || receipt == nil || receipt.Validator == nil || attempt == nil {
+								return nil, errors.New("atomic finalization probe missing inputs or verified review receipt")
+							}
+							probingFinalization.Store(true)
+							_, probeErr := h.native.ReviewChange(request.Context(), tracker.NativeWorkItemID(issue.ID), receipt.Change.ChangeID, receipt.Validator.VersionID, tracker.ReviewChange{Mutation: tracker.Mutation{IdempotencyKey: attempt.AttemptID + ":early-finalization-review", LeaseID: attempt.LeaseID, FencingToken: attempt.FencingToken}, ExpectedVersionID: receipt.Validator.VersionID, Decision: "approved", Body: "Verified review result", ImplementationReview: receipt.Validator})
+							probingFinalization.Store(false)
+							if probeErr == nil || !strings.Contains(probeErr.Error(), "stale_fencing_token") {
+								t.Errorf("Hub did not reject unfinalized session publication before atomic commit: %v", probeErr)
+							} else {
+								rejectedEarlyPublication.Store(true)
+							}
 							response, err := transport.RoundTrip(request)
 							if err != nil {
 								return response, err
@@ -316,19 +328,6 @@ func RunReviewRecovery(t *testing.T, factories Constructors) {
 							if err := response.Body.Close(); err != nil {
 								return nil, err
 							}
-							receipt, attempt := pendingFinalization.Load(), pendingAttempt.Load()
-							if receipt == nil || receipt.Validator == nil || attempt == nil {
-								return nil, errors.New("finalization probe has no verified review receipt")
-							}
-							probingFinalization.Store(true)
-							_, probeErr := h.native.ReviewChange(request.Context(), tracker.NativeWorkItemID(issue.ID), receipt.Change.ChangeID, receipt.Validator.VersionID, tracker.ReviewChange{Mutation: tracker.Mutation{IdempotencyKey: attempt.AttemptID + ":early-finalization-review", LeaseID: attempt.LeaseID, FencingToken: attempt.FencingToken}, ExpectedVersionID: receipt.Validator.VersionID, Decision: "approved", Body: "Verified review result", ImplementationReview: receipt.Validator})
-							probingFinalization.Store(false)
-							if probeErr == nil || !strings.Contains(probeErr.Error(), "session finalization is incomplete") {
-								t.Errorf("Hub did not reject unreconciled publication at its session boundary: %v", probeErr)
-							} else {
-								rejectedEarlyPublication.Store(true)
-							}
-
 							return nil, errors.New("committed session finalization response unavailable")
 						}
 					} else {
@@ -547,7 +546,7 @@ func RunReviewRecovery(t *testing.T, factories Constructors) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			cfg := orchestrator.Config{Project: scheduler.ProjectCandidate{ID: "local"}, Policy: h.descriptor, PollInterval: 20 * time.Millisecond, MaxConcurrentAgents: 1, ActiveStates: []string{"Todo", "In Progress"}, ObservedStates: []string{"Blocked", "In Review", "Merging", "Rework"}, TerminalStates: []string{"Done"}, AutoPromote: orchestrator.AutoPromoteConfig{HumanReview: new(false)}}
+			cfg := orchestrator.Config{Project: scheduler.ProjectCandidate{ID: "local"}, Policy: h.descriptor, PollInterval: 20 * time.Millisecond, OverloadRetryDelay: 250 * time.Millisecond, MaxRetryBackoff: 500 * time.Millisecond, MaxConcurrentAgents: 1, ActiveStates: []string{"Todo", "In Progress"}, ObservedStates: []string{"Blocked", "In Review", "Merging", "Rework"}, TerminalStates: []string{"Done"}, AutoPromote: orchestrator.AutoPromoteConfig{HumanReview: new(false)}}
 			if test.hostHandoff || test.refusal == "source" {
 				cfg.ActiveStates = append(cfg.ActiveStates, "Rework")
 			}

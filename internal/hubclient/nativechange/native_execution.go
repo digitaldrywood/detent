@@ -1195,7 +1195,7 @@ func (e *nativeExecution) appendFlushedEvent(ctx context.Context, kind, outcome 
 	}
 	var pendingDiff *tracker.AttemptDiffRequest
 	var pendingDiffErr error
-	if (kind == "run.checkpointed" || kind == "run.finished") && e.storedSeq != data.Sequence && e.releaseDelivery == nil {
+	if (kind == "run.checkpointed" || kind == "run.finished") && data.Identity != nil && e.storedSeq != data.Sequence && e.releaseDelivery == nil {
 		diffCtx, cancelDiff := ctx, func() {}
 		if kind == "run.checkpointed" {
 			diffCtx, cancelDiff = checkpointDiffContext(ctx)

@@ -72,11 +72,19 @@ func (r *ReviewDispatch) CheckReplacement(t *testing.T, ctx context.Context, req
 	if observation == nil || observation.Phase != "completed" {
 		t.Fatal("expected a completed implementation heartbeat")
 	}
+	mid := observation.HeartbeatAt.Add(time.Minute)
+	setNow(scheduler, mid)
+	if _, err := scheduler.RenewClaimHeartbeat(t.Context(), req.Issue.ID, mid); err != nil {
+		setNow(scheduler, time.Time{})
+		t.Fatal(err)
+	}
 	setNow(scheduler, observation.HeartbeatAt.Add(2*time.Minute))
 	if _, err := owner.ClaimState(t.Context()); err != nil {
+		setNow(scheduler, time.Time{})
 		t.Fatal(err)
 	}
 	result, err := r.Backend.Run(t.Context(), req)
+	setNow(scheduler, time.Time{})
 	if !errors.Is(err, runner.ErrNativeRecoveryRequired) || !strings.Contains(err.Error(), "version_not_current") || result.TurnStarted {
 		t.Fatalf("obsolete review ran: %+v, %v", result, err)
 	}
@@ -203,9 +211,14 @@ func BeforeReviewDispatch(t *testing.T, orch *orchestrator.Orchestrator, schedul
 				result <- errors.New("missing completed implementation heartbeat")
 				return
 			}
-			now := runtime.HeartbeatAt.Add(2 * time.Minute)
-			setNow(scheduler, now)
-			_, err := scheduler.RenewClaimHeartbeat(ctx, id, now)
+			mid := runtime.HeartbeatAt.Add(time.Minute)
+			setNow(scheduler, mid)
+			_, err := scheduler.RenewClaimHeartbeat(ctx, id, mid)
+			if err == nil {
+				now := runtime.HeartbeatAt.Add(2 * time.Minute)
+				setNow(scheduler, now)
+				_, err = scheduler.RenewClaimHeartbeat(ctx, id, now)
+			}
 			setNow(scheduler, time.Time{})
 			result <- err
 		})

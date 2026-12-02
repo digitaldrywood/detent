@@ -486,7 +486,7 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 		} else {
 			runErr = fmt.Errorf("%w: native review continuation is unavailable", ErrNativeRecoveryRequired)
 		}
-		if runErr == nil && req.AttemptWorkspace.Key() != "" {
+		if runErr == nil && (req.AttemptWorkspace.Key() != "" || supportsResumeReviewWorkspace(phaseWorkspace)) {
 			result.retainedReview = req.retainedReview
 			if result.retainedReview == nil {
 				var release func()
