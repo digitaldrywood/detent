@@ -192,7 +192,10 @@ soak:
 
 visual-e2e: build
 	@if [ ! -x node_modules/.bin/playwright ]; then npm ci; fi
-	node_modules/.bin/playwright test
+	@mkdir -p tmp
+	go test -p $(TEST_PROCS) -tags=detent_hostedpreview -c -o tmp/hubserver-preview.test ./internal/hubserver
+	go test -p $(TEST_PROCS) -c -o tmp/entry-preview.test ./internal/cloudentry
+	DETENT_HOSTED_PREVIEW_BINARY="$(CURDIR)/tmp/hubserver-preview.test" DETENT_ENTRY_PREVIEW_BINARY="$(CURDIR)/tmp/entry-preview.test" node_modules/.bin/playwright test
 
 lint: $(GOLANGCI_LINT_RUN)
 	GOTOOLCHAIN="$(GOLANGCI_LINT_TOOLCHAIN)" "$(GOLANGCI_LINT_RUN)" run --allow-parallel-runners --concurrency=$(TEST_PROCS) --timeout=15m
