@@ -151,9 +151,9 @@ board-contract-run:
 		fixture_root=$$(mktemp -d "$(CURDIR)/tmp/board-contract.XXXXXX"); \
 		mkdir "$$fixture_root/runtime"; \
 		export TMPDIR="$$fixture_root/runtime" TMP="$$fixture_root/runtime" TEMP="$$fixture_root/runtime" \
-			DETENT_TEST_BOARD_CONTRACT_DIR="$$fixture_root" DETENT_TEST_POSTGRES=binary \
+			DETENT_TEST_BOARD_CONTRACT_DIR="$$fixture_root" DETENT_TEST_POSTGRES="$${DETENT_TEST_POSTGRES:-binary}" \
 			GOTOOLCHAIN="$$(awk '$$1 == "toolchain" {print $$2}' go.mod)"; \
-		env -u DETENT_API_TOKEN go test -p $(TEST_PROCS) -parallel=$(TEST_PROCS) -timeout=120s -v ./internal/hubserver -run '^(TestBoardRequestPreservesPageContract|TestBoardViewCardsMatchLaneCards)$$'; \
+		env -u DETENT_API_TOKEN go test -p $(TEST_PROCS) -parallel=$(TEST_PROCS) -timeout=120s -v ./internal/hubserver ./internal/hubserver/integration/board -run '^(TestBoardRequestPreservesPageContract|TestBoardViewCardsMatchLaneCards)$$'; \
 		(cd "$(APP_DIR)" && npm test -- --maxWorkers=$(TEST_PROCS) $(APP_TEST_ARGS))
 
 css-watch:
