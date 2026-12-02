@@ -124,7 +124,7 @@ func TestProjectSecretPermissions(t *testing.T) {
 			poolPath := strings.TrimSuffix(base, "/secrets/"+flySpritesToken) + "/sprite-pool"
 			var pool spritePoolView
 			decodeHubResponse(t, f.api(t, "viewer", http.MethodGet, poolPath, nil, http.StatusOK), &pool)
-			f.api(t, "viewer", http.MethodPut, poolPath, spritePoolCommand{Mutation: tracker.Mutation{IdempotencyKey: "project-pool-" + role}, spritePoolSettings: spritePoolSettings{MaxRunners: 2, IdleSeconds: 300, Revision: pool.Revision}, Bootstrap: new("true"), ShareIdleCapacity: new(false)}, status)
+			f.api(t, "viewer", http.MethodPut, poolPath, spritePoolCommand{Mutation: tracker.Mutation{IdempotencyKey: "project-pool-" + role}, PoolSettings: spritePoolSettings{MaxRunners: 2, IdleSeconds: 300, Revision: pool.Revision}, Bootstrap: new("true"), ShareIdleCapacity: new(false)}, status)
 			organizationPoolPath := "/api/v2/organizations/" + f.service.config.Hosted.OrganizationID + "/sprite-pool"
 			if status == http.StatusOK {
 				decodeHubResponse(t, f.api(t, "viewer", http.MethodGet, organizationPoolPath, nil, http.StatusOK), &pool)
@@ -136,7 +136,7 @@ func TestProjectSecretPermissions(t *testing.T) {
 			if role == "viewer" {
 				organizationStatus = http.StatusForbidden
 			}
-			f.api(t, "viewer", http.MethodPut, organizationPoolPath, spritePoolCommand{Mutation: tracker.Mutation{IdempotencyKey: "organization-pool-" + role}, spritePoolSettings: spritePoolSettings{MaxRunners: 2, IdleSeconds: 300, Revision: pool.Revision}, Bootstrap: new("true"), ShareIdleCapacity: new(false)}, organizationStatus)
+			f.api(t, "viewer", http.MethodPut, organizationPoolPath, spritePoolCommand{Mutation: tracker.Mutation{IdempotencyKey: "organization-pool-" + role}, PoolSettings: spritePoolSettings{MaxRunners: 2, IdleSeconds: 300, Revision: pool.Revision}, Bootstrap: new("true"), ShareIdleCapacity: new(false)}, organizationStatus)
 			var reloaded spritePoolView
 			decodeHubResponse(t, f.api(t, "owner", http.MethodGet, organizationPoolPath, nil, http.StatusOK), &reloaded)
 			if status == http.StatusOK && (reloaded.MaxRunners != 2 || reloaded.Bootstrap != "true" || reloaded.Revision != pool.Revision+1) {

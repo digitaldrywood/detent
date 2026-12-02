@@ -2,6 +2,7 @@ package hubserver
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
@@ -170,4 +171,51 @@ func (w *workspaceService) dispatchActionRun(ctx context.Context, run actionRunR
 func (w *workspaceService) failUndeliveredRun(ctx context.Context, state *execRunState, stream *relayStream) {
 	w.failExecRuns(ctx, []*execRunState{state}, workspacesession.RunReasonStreamClosed)
 	w.relay.closeStream(ctx, state.WorkspaceID, stream.ID)
+}
+
+func (w *workspaceService) sweepActionRuns(ctx context.Context) {
+	organization := tracker.OrganizationID(w.server.appOrganizationID())
+	w.relay.mu.Lock()
+	afterProject, afterID := w.relay.actionSweepProject, w.relay.actionSweepID
+	w.relay.mu.Unlock()
+	var page []postgres.ActionRunMaintenanceRow
+	err := w.server.config.TenantRepository.ReadTenant(ctx, organization, corestore.Background, func(reader tenantstore.Reader) error {
+		owner, ok := reader.(postgres.RelayActionReader)
+		if !ok {
+			return hubapi.NativeWorkItemStorageUnavailable()
+		}
+		var err error
+		page, err = owner.ActiveActionRunPage(ctx, afterProject, afterID, actionRunSweepBatch)
+		return err
+	})
+	if err != nil {
+		w.logger.Warn("action_run.sweep_failed", "error", err)
+		return
+	}
+	if len(page) == 0 {
+		w.relay.mu.Lock()
+		w.relay.actionSweepProject, w.relay.actionSweepID = "", ""
+		w.relay.mu.Unlock()
+		return
+	}
+	for _, entry := range page {
+		run := entry.ProjectActionRun
+		if workspacesession.Terminal(entry.WorkspaceState) {
+			err := w.server.config.TenantRepository.WriteTenant(ctx, organization, corestore.Background, func(writer tenantstore.Writer) error {
+				owner, ok := writer.(postgres.RelayActionWriter)
+				if !ok {
+					return hubapi.NativeWorkItemStorageUnavailable()
+				}
+				_, err := owner.FailOrphanedActionRun(ctx, postgres.OrphanedActionRunInput{OrganizationID: organization, ProjectID: run.ProjectID, ID: run.ID, ExpectedRevision: run.Revision, Now: w.now()})
+				return err
+			})
+			if err != nil && !errors.Is(err, corestore.ErrRevisionConflict) {
+				w.logger.Warn("action_run.sweep_failed", "error", err)
+				return
+			}
+		}
+		w.relay.mu.Lock()
+		w.relay.actionSweepProject, w.relay.actionSweepID = run.ProjectID, run.ID
+		w.relay.mu.Unlock()
+	}
 }

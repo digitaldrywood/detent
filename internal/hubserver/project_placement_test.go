@@ -852,7 +852,7 @@ func TestPlacementUsesBackendSignInWhenHealthProblemsFill(t *testing.T) {
 		want    int
 	}{{"codex", 0}, {"design", 1}} {
 		requirement := providercapacity.Requirement{Backend: test.backend, Role: "code", Model: "test-model"}
-		if got := capacity.available(runners[0], scope.Project, policy.Requirements{}, requirement, now, false); got != test.want {
+		if got := capacity.Available(runners[0], scope.Project, policy.Requirements{}, requirement, now, false); got != test.want {
 			t.Errorf("placement capacity for %s = %d, want %d", test.backend, got, test.want)
 		}
 	}
@@ -910,7 +910,7 @@ func TestPlacementUsesBackendSignInWhenHealthProblemsFill(t *testing.T) {
 			t.Errorf("%s: health lost the Hub's settings rejection", test.name)
 		}
 		requirement := providercapacity.Requirement{Backend: "design", Role: "code", Model: "test-model"}
-		if got := capacity.available(runners[0], scope.Project, policy.Requirements{}, requirement, now, false); got != 0 {
+		if got := capacity.Available(runners[0], scope.Project, policy.Requirements{}, requirement, now, false); got != 0 {
 			t.Errorf("%s: placement capacity for signed-in backend with unreachable host service = %d, want 0", test.name, got)
 		}
 	}
@@ -998,7 +998,7 @@ func TestPlacementSettingsCompatibility(t *testing.T) {
 	if err != nil || view.Placement == nil || view.Placement.Mode != "blended" {
 		t.Fatalf("stored settings=%+v err=%v", view, err)
 	}
-	settings := view.spritePoolSettings
+	settings := view.PoolSettings
 	settings.Placement = &policy.Placement{Mode: "local_first", TodoThreshold: 12, OverflowSlots: 2}
 	if err := f.service.updateSpritePool(t.Context(), scope, settings, nil); err != nil {
 		t.Fatal(err)
@@ -1007,7 +1007,7 @@ func TestPlacementSettingsCompatibility(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	legacy := view.spritePoolSettings
+	legacy := view.PoolSettings
 	legacy.Placement = nil
 	legacy.IdleSeconds = 600
 	if err := f.service.updateSpritePool(t.Context(), scope, legacy, nil); err != nil {

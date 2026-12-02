@@ -1,4 +1,4 @@
-package hubserver
+package projectops
 
 import (
 	"bytes"
@@ -22,10 +22,10 @@ import (
 	"github.com/digitaldrywood/detent/internal/workspacesession"
 )
 
-func (s *Service) actionRecords(ctx context.Context, scope hubscope.NativeScope) ([]actionstore.Record, error) {
+func (a *ActionService) actionRecords(ctx context.Context, scope hubscope.NativeScope) ([]actionstore.Record, error) {
 	var records []actionstore.Record
-	err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		if err := s.authorizeAccessScope(ctx, r, scope, false); err != nil {
+	err := a.deps.Repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+		if err := a.deps.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 			return err
 		}
 		reader, ok := r.(actionstore.Reader)
@@ -39,11 +39,11 @@ func (s *Service) actionRecords(ctx context.Context, scope hubscope.NativeScope)
 	return records, hubapi.ProjectRecordError(err)
 }
 
-func (s *Service) hydrateActionRecord(ctx context.Context, scope hubscope.NativeScope, r actionstore.Record) (workspacesession.Action, error) {
+func (a *ActionService) HydrateActionRecord(ctx context.Context, scope hubscope.NativeScope, r actionstore.Record) (workspacesession.Action, error) {
 	if r.Command.Validate(string(scope.Organization)) != nil {
 		return workspacesession.Action{}, artifact.ErrIntegrity
 	}
-	raw, err := s.runDetailStore().ReadDetail(ctx, string(scope.Organization), r.Command)
+	raw, err := a.deps.RunDetailStore().ReadDetail(ctx, string(scope.Organization), r.Command)
 	if err != nil {
 		return workspacesession.Action{}, err
 	}
@@ -51,18 +51,18 @@ func (s *Service) hydrateActionRecord(ctx context.Context, scope hubscope.Native
 	return r.Action, nil
 }
 
-func (s *Service) readActionRecords(ctx context.Context, scope hubscope.NativeScope) (json.RawMessage, error) {
-	records, err := s.actionRecords(ctx, scope)
+func (a *ActionService) ReadActionRecords(ctx context.Context, scope hubscope.NativeScope) (json.RawMessage, error) {
+	records, err := a.actionRecords(ctx, scope)
 	if err != nil {
 		return nil, err
 	}
-	result := projectActionList{Items: make([]workspacesession.Action, 0, len(records))}
+	result := ProjectActionList{Items: make([]workspacesession.Action, 0, len(records))}
 	for _, r := range records {
-		a, err := s.hydrateActionRecord(ctx, scope, r)
+		item, err := a.HydrateActionRecord(ctx, scope, r)
 		if err != nil {
 			return nil, err
 		}
-		result.Items = append(result.Items, a)
+		result.Items = append(result.Items, item)
 	}
 	return json.Marshal(result)
 }
@@ -72,7 +72,11 @@ func normalizeActionRecord(a *workspacesession.Action) error {
 		value     *string
 		normalize func(string) (string, error)
 	}{
-		{&a.Name, workspacesession.NormalizeActionName}, {&a.Command, workspacesession.NormalizeActionCommand}, {&a.Keybinding, workspacesession.NormalizeActionKeybinding}, {&a.Icon, workspacesession.NormalizeActionIcon}, {&a.PreviewURL, workspacesession.NormalizeActionPreviewURL},
+		{&a.Name, workspacesession.NormalizeActionName},
+		{&a.Command, workspacesession.NormalizeActionCommand},
+		{&a.Keybinding, workspacesession.NormalizeActionKeybinding},
+		{&a.Icon, workspacesession.NormalizeActionIcon},
+		{&a.PreviewURL, workspacesession.NormalizeActionPreviewURL},
 	}
 	for _, f := range fields {
 		value, err := f.normalize(*f.value)
@@ -87,32 +91,32 @@ func normalizeActionRecord(a *workspacesession.Action) error {
 	return nil
 }
 
-func (s *Service) mutateActionRecord(ctx context.Context, scope hubscope.NativeScope, method, id string, mutation tracker.Mutation, input any) (json.RawMessage, error) {
+func (a *ActionService) MutateActionRecord(ctx context.Context, scope hubscope.NativeScope, method, id string, mutation tracker.Mutation, input any) (json.RawMessage, error) {
 	if method != "DELETE" && (strings.TrimSpace(mutation.IdempotencyKey) == "" || len(mutation.IdempotencyKey) > 128) {
 		return nil, hubapi.NativePublicInvalid("An idempotency key of at most 128 bytes is required")
 	}
-	if err := s.recheckProjectRecordMutation(ctx, scope); err != nil {
+	if err := a.deps.RecheckProjectRecordMutation(ctx, scope); err != nil {
 		return nil, err
 	}
 	suffix := "/actions"
 	if id != "" {
 		suffix += "/" + url.PathEscape(id)
 	}
-	operation := nativeOperation(scope, method, suffix)
+	operation := a.deps.NativeOperation(scope, method, suffix)
 	hash, err := hubapi.CommandHash(input)
 	if err != nil {
 		return nil, err
 	}
-	content := eventstore.NewContent(s.runDetailStore())
+	content := eventstore.NewContent(a.deps.RunDetailStore())
 	if method != "DELETE" {
-		if receipt, found, err := s.workItemRecordReceipt(ctx, scope, operation, mutation.IdempotencyKey, hash); found || err != nil {
+		if receipt, found, err := a.deps.WorkItemRecordReceipt(ctx, scope, operation, mutation.IdempotencyKey, hash); found || err != nil {
 			if err != nil {
 				return nil, err
 			}
 			return content.Receipt(ctx, receipt)
 		}
 	}
-	records, err := s.actionRecords(ctx, scope)
+	records, err := a.actionRecords(ctx, scope)
 	if err != nil {
 		return nil, err
 	}
@@ -122,15 +126,15 @@ func (s *Service) mutateActionRecord(ctx context.Context, scope hubscope.NativeS
 			previous = r
 		}
 	}
-	now := s.config.Clock().UTC()
+	now := a.deps.Clock().UTC()
 	next := previous
 	switch request := input.(type) {
-	case projectActionRequest:
+	case ProjectActionRequest:
 		if len(records) >= workspacesession.MaxActionsPerProject {
 			return nil, hubapi.NativePublicInvalid("A project may hold at most 50 actions")
 		}
 		next.Action = workspacesession.Action{ID: hubapi.NewID("action"), OrganizationID: string(scope.Organization), ProjectID: string(scope.Project), Name: request.Name, Command: request.Command, Keybinding: request.Keybinding, Icon: request.Icon, PreviewURL: request.PreviewURL, OpenPreview: request.OpenPreview, RunOnWorktreeCreation: request.RunOnWorktreeCreation, CreatedBy: scope.Actor().PrincipalID, Revision: 1, CreatedAt: now, UpdatedAt: now}
-	case projectActionPatch:
+	case ProjectActionPatch:
 		if previous.Action.ID == "" {
 			return nil, hubapi.NativeNotFound()
 		}
@@ -140,7 +144,7 @@ func (s *Service) mutateActionRecord(ctx context.Context, scope hubscope.NativeS
 		if int64(request.ExpectedRevision) != previous.Action.Revision {
 			return nil, hubapi.NativeConflict(tracker.Revision(previous.Action.Revision))
 		}
-		next.Action, err = s.hydrateActionRecord(ctx, scope, previous)
+		next.Action, err = a.HydrateActionRecord(ctx, scope, previous)
 		if err != nil {
 			return nil, err
 		}
@@ -172,14 +176,14 @@ func (s *Service) mutateActionRecord(ctx context.Context, scope hubscope.NativeS
 			return nil, err
 		}
 		command := []byte(next.Action.Command)
-		next.Command, err = s.runDetailStore().StoreDetail(ctx, string(scope.Organization), command)
+		next.Command, err = a.deps.RunDetailStore().StoreDetail(ctx, string(scope.Organization), command)
 		if err != nil {
 			return nil, err
 		}
 		if next.Command.Validate(string(scope.Organization)) != nil || next.Command.BindingID != "" || next.Command.CustomerOwned || next.Command.SchemaVersion != 1 || next.Command.UncompressedSize != int64(len(command)) {
 			return nil, artifact.ErrIntegrity
 		}
-		verified, err := s.runDetailStore().ReadDetail(ctx, string(scope.Organization), next.Command)
+		verified, err := a.deps.RunDetailStore().ReadDetail(ctx, string(scope.Organization), next.Command)
 		if err != nil {
 			return nil, err
 		}
@@ -196,8 +200,8 @@ func (s *Service) mutateActionRecord(ctx context.Context, scope hubscope.NativeS
 		}
 	}
 	var replay *eventstore.Receipt
-	err = s.config.TenantRepository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
-		if err := s.authorizeAccessScope(ctx, w, scope, true); err != nil {
+	err = a.deps.Repository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+		if err := a.deps.AuthorizeAccessScope(ctx, w, scope, true); err != nil {
 			return err
 		}
 		if err := w.LockWorkItemProject(ctx, scope.Project); err != nil {
@@ -221,10 +225,10 @@ func (s *Service) mutateActionRecord(ctx context.Context, scope hubscope.NativeS
 			}
 		}
 		if method != "DELETE" {
-			if err := hubapi.FromFeatureError(s.database.plansService().RequireFeatureRecord(ctx, w, "collaboration", s.config.Clock())); err != nil {
+			if err := hubapi.FromFeatureError(a.deps.RequireFeatureRecord(ctx, w, "collaboration", a.deps.Clock())); err != nil {
 				return err
 			}
-			if err := s.chargeProjectCommand(ctx, w, scope, operation, mutation.IdempotencyKey); err != nil {
+			if err := a.deps.ChargeProjectCommand(ctx, w, scope, operation, mutation.IdempotencyKey); err != nil {
 				return err
 			}
 		}

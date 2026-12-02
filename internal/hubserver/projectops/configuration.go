@@ -1,4 +1,4 @@
-package hubserver
+package projectops
 
 import (
 	"bytes"
@@ -14,6 +14,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/attachment"
+	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
@@ -33,18 +34,37 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-func (e hubProjectExecutor) localProjectConfiguration(ctx context.Context, name string, args operatortool.LocalProjectArguments) (operatortool.Result, error) {
-	return e.projectConfigurationCommand(ctx, name, args, false)
+type ConfigurationDeps struct {
+	Repository                               tenantstore.Repository
+	Clock                                    func() time.Time
+	RunDetailStore                           func() attachment.DetailStore
+	ProjectScope                             func(ctx context.Context) (hubscope.NativeScope, error)
+	AuthorizeAccessScope                     func(ctx context.Context, r accessstore.Reader, scope hubscope.NativeScope, write bool) error
+	AuthorizeWorkItemRecordScope             hubscope.WorkItemAuthorizer
+	RecheckProjectRecordMutation             func(ctx context.Context, scope hubscope.NativeScope) error
+	ReadTenantProjectPolicy                  func(ctx context.Context, organization tracker.OrganizationID, projectID tracker.ProjectID) (policy.Approval, error)
+	DecodeTenantProjectPolicy                func(ctx context.Context, organization tracker.OrganizationID, projectID tracker.ProjectID, revision policystore.Revision) (policy.Approval, error)
+	RegisterConfigurationContent             func(ctx context.Context, organization string, ref attachment.ArchiveReference) error
+	ResolveOperatorChatAuthority             func(ctx context.Context, identity operatortool.Identity, origin string) (operatortool.Authority, error)
+	TenantProjectPolicyRevisionForDescriptor func(ctx context.Context, organization tracker.OrganizationID, projectID tracker.ProjectID, descriptor policy.Descriptor, content *eventstore.Content) (policystore.Revision, bool, error)
 }
 
-type configurationIntent struct {
+type ConfigurationService struct {
+	deps ConfigurationDeps
+}
+
+func NewConfiguration(deps ConfigurationDeps) *ConfigurationService {
+	return &ConfigurationService{deps: deps}
+}
+
+type ConfigurationIntent struct {
 	Arguments operatortool.LocalProjectArguments
 	Previous  runnerauth.ProjectConfiguration
 	Desired   runnerauth.ProjectConfiguration
 	Issuer    hubscope.OperatorChatIdentity
 }
 
-type projectConfigurationPlan struct {
+type ProjectConfigurationPlan struct {
 	Identity    runnerstore.Identity
 	Header      postgres.ConfigurationHeader
 	Record      postgres.ConfigurationProject
@@ -53,11 +73,15 @@ type projectConfigurationPlan struct {
 	Diagnostics *runnerauth.ProjectDiagnostics
 }
 
-func (e hubProjectExecutor) projectConfigurationCommand(ctx context.Context, name string, args operatortool.LocalProjectArguments, preview bool) (operatortool.Result, error) {
-	if e.service.config.TenantRepository == nil {
+func (c *ConfigurationService) LocalProjectConfiguration(ctx context.Context, name string, args operatortool.LocalProjectArguments) (operatortool.Result, error) {
+	return c.ProjectConfigurationCommand(ctx, name, args, false)
+}
+
+func (c *ConfigurationService) ProjectConfigurationCommand(ctx context.Context, name string, args operatortool.LocalProjectArguments, preview bool) (operatortool.Result, error) {
+	if c.deps.Repository == nil {
 		return operatortool.Result{}, hubapi.ErrProjectServiceUnavailable
 	}
-	scope, err := e.projectScope(ctx)
+	scope, err := c.deps.ProjectScope(ctx)
 	if err != nil {
 		return operatortool.Result{}, err
 	}
@@ -65,12 +89,12 @@ func (e hubProjectExecutor) projectConfigurationCommand(ctx context.Context, nam
 	if err := ctx.Err(); err != nil {
 		return operatortool.Result{}, err
 	}
-	plan, err := e.service.readProjectConfigurationPlan(ctx, scope, args)
+	plan, err := c.ReadProjectConfigurationPlan(ctx, scope, args)
 	if err != nil {
 		return operatortool.Result{}, err
 	}
 	if name == operatortool.LocalProjectConfiguration || plan.Identity.RunnerID == "" {
-		return hubProjectResult(plan.View)
+		return operatortool.EncodeResult(plan.View)
 	}
 	operation := name + " " + args.RunnerID + " " + args.ProjectID
 	hash, err := hubapi.CommandHash(args)
@@ -78,12 +102,12 @@ func (e hubProjectExecutor) projectConfigurationCommand(ctx context.Context, nam
 		return operatortool.Result{}, err
 	}
 	for _, op := range []string{"configuration result " + operation, operation} {
-		raw, found, err := e.service.configurationReceipt(ctx, scope, scope.Credential.ID, op, args.RequestID, hash)
+		raw, found, err := c.ConfigurationReceipt(ctx, scope, scope.Credential.ID, op, args.RequestID, hash)
 		if err != nil {
 			return operatortool.Result{}, err
 		}
 		if found {
-			return hubProjectResult(raw)
+			return operatortool.EncodeResult(raw)
 		}
 	}
 	if args.RunnerID != plan.Identity.RunnerID || args.ExpectedRunnerRevision != plan.Identity.Revision {
@@ -92,11 +116,11 @@ func (e hubProjectExecutor) projectConfigurationCommand(ctx context.Context, nam
 	if plan.View.Constraint != "" || plan.View.ConfigRevision != args.ExpectedConfigRevision || plan.View.EffectivePolicy == nil || plan.View.EffectivePolicy.ID != args.ExpectedPolicyID {
 		return operatortool.Result{}, hubapi.NativeConflict(tracker.Revision(plan.Identity.Revision))
 	}
-	if err := e.service.recheckProjectRecordMutation(ctx, scope); err != nil {
+	if err := c.deps.RecheckProjectRecordMutation(ctx, scope); err != nil {
 		return operatortool.Result{}, err
 	}
-	if err := e.service.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		return e.service.configurationRequestAuthority(ctx, r, scope, e.service.config.Clock(), name)
+	if err := c.deps.Repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+		return c.configurationRequestAuthority(ctx, r, scope, c.deps.Clock(), name)
 	}); err != nil {
 		return operatortool.Result{}, err
 	}
@@ -112,7 +136,7 @@ func (e hubProjectExecutor) projectConfigurationCommand(ctx context.Context, nam
 	desired.Authority = "hub_configuration"
 	switch name {
 	case "apply_local_project_policy":
-		approval, err := e.service.readTenantProjectPolicy(ctx, scope.Organization, scope.Project)
+		approval, err := c.deps.ReadTenantProjectPolicy(ctx, scope.Organization, scope.Project)
 		if err != nil || approval.Policy.ID != args.PolicyID || approval.Policy.SourceRevision != args.SourceRevision {
 			return operatortool.Result{}, hubapi.PolicyMismatch("Approved policy changed; read its current identity before applying")
 		}
@@ -148,12 +172,12 @@ func (e hubProjectExecutor) projectConfigurationCommand(ctx context.Context, nam
 	default:
 		return operatortool.Result{}, operatortool.ErrInvalidArguments
 	}
-	desired.ConfigRevision, err = projectConfigurationDigest(desired)
+	desired.ConfigRevision, err = ProjectConfigurationDigest(desired)
 	if err != nil {
 		return operatortool.Result{}, err
 	}
 	if preview {
-		return hubProjectResult(plan.View)
+		return operatortool.EncodeResult(plan.View)
 	}
 	origin, ok := ctx.Value(hubscope.OperatorEntryOriginKey{}).(string)
 	if !ok || origin == "" {
@@ -162,12 +186,12 @@ func (e hubProjectExecutor) projectConfigurationCommand(ctx context.Context, nam
 	if scope.Credential.EntryKey != nil && origin == "" {
 		return operatortool.Result{}, operatortool.ErrAccessDenied
 	}
-	intent := configurationIntent{Arguments: args, Previous: plan.View, Desired: desired, Issuer: hubscope.OperatorChatIdentity{Identity: hubscope.OperatorIdentity(scope.Credential, string(scope.Organization)), Origin: origin}}
-	intentRef, err := e.service.prepareConfigurationPayload(ctx, scope.Organization, intent)
+	intent := ConfigurationIntent{Arguments: args, Previous: plan.View, Desired: desired, Issuer: hubscope.OperatorChatIdentity{Identity: hubscope.OperatorIdentity(scope.Credential, string(scope.Organization)), Origin: origin}}
+	intentRef, err := c.PrepareConfigurationPayload(ctx, scope.Organization, intent)
 	if err != nil {
 		return operatortool.Result{}, err
 	}
-	desiredRef, err := e.service.prepareConfigurationPayload(ctx, scope.Organization, desired)
+	desiredRef, err := c.PrepareConfigurationPayload(ctx, scope.Organization, desired)
 	if err != nil {
 		return operatortool.Result{}, err
 	}
@@ -181,15 +205,15 @@ func (e hubProjectExecutor) projectConfigurationCommand(ctx context.Context, nam
 	if err != nil {
 		return operatortool.Result{}, err
 	}
-	now := e.service.config.Clock().UTC()
-	receipt, err := eventstore.NewContent(e.service.runDetailStore()).PrepareReceipt(ctx, eventstore.Receipt{OrganizationID: scope.Organization, ActorID: scope.Credential.ID, Operation: operation, CommandKey: args.RequestID, RequestHash: hash, CreatedAt: now, ResponseReplayUntilNs: now.Add(receiptstore.ReplayRetention).UnixNano()}, raw)
+	now := c.deps.Clock().UTC()
+	receipt, err := eventstore.NewContent(c.deps.RunDetailStore()).PrepareReceipt(ctx, eventstore.Receipt{OrganizationID: scope.Organization, ActorID: scope.Credential.ID, Operation: operation, CommandKey: args.RequestID, RequestHash: hash, CreatedAt: now, ResponseReplayUntilNs: now.Add(receiptstore.ReplayRetention).UnixNano()}, raw)
 	if err != nil {
 		return operatortool.Result{}, err
 	}
 	var superseded eventstore.Receipt
 	if plan.Command.Status == "pending" {
-		var previous configurationIntent
-		if err := e.service.readConfigurationPayload(ctx, scope.Organization, plan.Command.Intent, &previous); err != nil {
+		var previous ConfigurationIntent
+		if err := c.ReadConfigurationPayload(ctx, scope.Organization, plan.Command.Intent, &previous); err != nil {
 			return operatortool.Result{}, err
 		}
 		outcome := previous.Desired
@@ -202,13 +226,13 @@ func (e hubProjectExecutor) projectConfigurationCommand(ctx context.Context, nam
 		if err != nil {
 			return operatortool.Result{}, err
 		}
-		superseded, err = eventstore.NewContent(e.service.runDetailStore()).PrepareReceipt(ctx, eventstore.Receipt{OrganizationID: scope.Organization, ActorID: plan.Command.ActorID, Operation: "configuration result " + plan.Command.Operation, CommandKey: plan.Command.RequestID, RequestHash: plan.Command.RequestHash, CreatedAt: now, ResponseReplayUntilNs: now.Add(receiptstore.ReplayRetention).UnixNano()}, body)
+		superseded, err = eventstore.NewContent(c.deps.RunDetailStore()).PrepareReceipt(ctx, eventstore.Receipt{OrganizationID: scope.Organization, ActorID: plan.Command.ActorID, Operation: "configuration result " + plan.Command.Operation, CommandKey: plan.Command.RequestID, RequestHash: plan.Command.RequestHash, CreatedAt: now, ResponseReplayUntilNs: now.Add(receiptstore.ReplayRetention).UnixNano()}, body)
 		if err != nil {
 			return operatortool.Result{}, err
 		}
 	}
 	var replay eventstore.Receipt
-	err = e.service.config.TenantRepository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+	err = c.deps.Repository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
 		locker, ok := w.(runnerstore.UpdateLocker)
 		if !ok {
 			return hubapi.ErrProjectServiceUnavailable
@@ -226,7 +250,7 @@ func (e hubProjectExecutor) projectConfigurationCommand(ctx context.Context, nam
 		if err := w.LockWorkItemProject(ctx, scope.Project); err != nil {
 			return err
 		}
-		if err := e.service.configurationRequestAuthority(ctx, w, scope, now, name); err != nil {
+		if err := c.configurationRequestAuthority(ctx, w, scope, now, name); err != nil {
 			return err
 		}
 		previous, err := w.Receipt(ctx, scope.Credential.ID, operation, args.RequestID)
@@ -286,7 +310,7 @@ func (e hubProjectExecutor) projectConfigurationCommand(ctx context.Context, nam
 		if err != nil {
 			return err
 		}
-		row := configurationProjectRow(scope.Organization, identity.RunnerID, desired, desiredRef, now)
+		row := ConfigurationProjectRow(scope.Organization, identity.RunnerID, desired, desiredRef, now)
 		_, err = owner.ApplyConfiguration(ctx, postgres.ConfigurationChange{OrganizationID: scope.Organization, Authority: postgres.ConfigurationAuthority{RunnerID: identity.RunnerID, EnrollmentID: identity.EnrollmentID, Revision: identity.Revision, At: now}, ExpectedRevision: header.Revision, ExpectedSourceRevision: header.SourceRevision, SourceRevision: desired.ConfigRevision, Projects: []postgres.ConfigurationProject{row}})
 		if err != nil {
 			return err
@@ -308,20 +332,20 @@ func (e hubProjectExecutor) projectConfigurationCommand(ctx context.Context, nam
 		return operatortool.Result{}, err
 	}
 	if replay.CommandKey != "" {
-		raw, err = eventstore.NewContent(e.service.runDetailStore()).Receipt(ctx, replay)
+		raw, err = eventstore.NewContent(c.deps.RunDetailStore()).Receipt(ctx, replay)
 		if err != nil {
 			return operatortool.Result{}, err
 		}
 	}
-	return hubProjectResult(json.RawMessage(raw))
+	return operatortool.EncodeResult(json.RawMessage(raw))
 }
 
-func (s *Service) readProjectConfigurationPlan(ctx context.Context, scope hubscope.NativeScope, args operatortool.LocalProjectArguments) (projectConfigurationPlan, error) {
-	var plan projectConfigurationPlan
+func (c *ConfigurationService) ReadProjectConfigurationPlan(ctx context.Context, scope hubscope.NativeScope, args operatortool.LocalProjectArguments) (ProjectConfigurationPlan, error) {
+	var plan ProjectConfigurationPlan
 	plan.View = project.MissingConfigurationOwner(args.ProjectID)
-	now := s.config.Clock()
-	err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		if err := s.authorizeAccessScope(ctx, r, scope, false); err != nil {
+	now := c.deps.Clock()
+	err := c.deps.Repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+		if err := c.deps.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 			return err
 		}
 		current, err := r.Project(ctx, scope.Project)
@@ -331,8 +355,8 @@ func (s *Service) readProjectConfigurationPlan(ctx context.Context, scope hubsco
 		if err != nil {
 			return err
 		}
-		runner := args.RunnerID
-		if runner == "" {
+		runnerID := args.RunnerID
+		if runnerID == "" {
 			reader, ok := r.(runnerstore.ProjectObservationRunnerPageReader)
 			if !ok {
 				return hubapi.ErrProjectServiceUnavailable
@@ -347,16 +371,16 @@ func (s *Service) readProjectConfigurationPlan(ctx context.Context, scope hubsco
 			if len(runners) == 0 {
 				return nil
 			}
-			runner = runners[0]
+			runnerID = runners[0]
 		}
-		identity, err := r.RunnerIdentity(ctx, runner)
+		identity, err := r.RunnerIdentity(ctx, runnerID)
 		if errors.Is(err, corestore.ErrNotFound) {
 			return nil
 		}
 		if err != nil {
 			return err
 		}
-		allowed, err := r.RunnerProjectAuthorized(ctx, runner, scope.Project, now)
+		allowed, err := r.RunnerProjectAuthorized(ctx, runnerID, scope.Project, now)
 		if err != nil {
 			return err
 		}
@@ -367,28 +391,28 @@ func (s *Service) readProjectConfigurationPlan(ctx context.Context, scope hubsco
 		if !ok {
 			return hubapi.ErrProjectServiceUnavailable
 		}
-		plan.Record, err = owner.ConfigurationProject(ctx, runner, scope.Project)
+		plan.Record, err = owner.ConfigurationProject(ctx, runnerID, scope.Project)
 		if errors.Is(err, corestore.ErrNotFound) {
 			return nil
 		}
 		if err != nil {
 			return err
 		}
-		plan.Header, err = owner.ConfigurationHeader(ctx, runner)
+		plan.Header, err = owner.ConfigurationHeader(ctx, runnerID)
 		if err != nil {
 			return err
 		}
-		plan.Command, err = owner.ConfigurationCommand(ctx, runner, scope.Project)
+		plan.Command, err = owner.ConfigurationCommand(ctx, runnerID, scope.Project)
 		if err != nil {
 			return err
 		}
-		observation, _, err := r.RunnerProjectObservation(ctx, runner, scope.Project, "")
+		observation, _, err := r.RunnerProjectObservation(ctx, runnerID, scope.Project, "")
 		if err != nil && !errors.Is(err, corestore.ErrNotFound) {
 			return err
 		}
 		plan.Diagnostics = observation.Diagnostics
 		plan.Identity = identity
-		unsettled, err := owner.ConfigurationUnsettled(ctx, runner, scope.Project, now)
+		unsettled, err := owner.ConfigurationUnsettled(ctx, runnerID, scope.Project, now)
 		if err != nil {
 			return err
 		}
@@ -402,13 +426,13 @@ func (s *Service) readProjectConfigurationPlan(ctx context.Context, scope hubsco
 	}
 	unsettled := plan.View.UnsettledAttempts
 	var stored runnerauth.ProjectConfiguration
-	if err := s.readConfigurationPayload(ctx, scope.Organization, eventstore.Reference(plan.Record.PayloadObjectKey, plan.Record.PayloadSHA256, plan.Record.PayloadBytes, plan.Record.PayloadContentBytes), &stored); err != nil {
+	if err := c.ReadConfigurationPayload(ctx, scope.Organization, eventstore.Reference(plan.Record.PayloadObjectKey, plan.Record.PayloadSHA256, plan.Record.PayloadBytes, plan.Record.PayloadContentBytes), &stored); err != nil {
 		return plan, err
 	}
 	plan.View = stored
 	if plan.Command.Status == "pending" {
-		var intent configurationIntent
-		if err := s.readConfigurationPayload(ctx, scope.Organization, plan.Command.Intent, &intent); err != nil {
+		var intent ConfigurationIntent
+		if err := c.ReadConfigurationPayload(ctx, scope.Organization, plan.Command.Intent, &intent); err != nil {
 			return plan, err
 		}
 		plan.View = intent.Previous
@@ -419,7 +443,7 @@ func (s *Service) readProjectConfigurationPlan(ctx context.Context, scope hubsco
 	}
 	if plan.Command.Observation.Key != "" {
 		var observation runnerauth.ProjectConfiguration
-		if err := s.readConfigurationPayload(ctx, scope.Organization, plan.Command.Observation, &observation); err != nil {
+		if err := c.ReadConfigurationPayload(ctx, scope.Organization, plan.Command.Observation, &observation); err != nil {
 			return plan, err
 		}
 		plan.View.Source = observation.Source
@@ -437,7 +461,7 @@ func (s *Service) readProjectConfigurationPlan(ctx context.Context, scope hubsco
 	plan.View.ObservedAt = now
 	if plan.Command.Status == "completed" {
 		plan.View.Constraint = ""
-		raw, found, err := s.configurationReceipt(ctx, scope, plan.Command.ActorID, "configuration result "+plan.Command.Operation, plan.Command.RequestID, plan.Command.RequestHash)
+		raw, found, err := c.ConfigurationReceipt(ctx, scope, plan.Command.ActorID, "configuration result "+plan.Command.Operation, plan.Command.RequestID, plan.Command.RequestHash)
 		if err != nil {
 			if errors.Is(err, receiptstore.ErrExpired) {
 				return plan, nil
@@ -459,16 +483,22 @@ func (s *Service) readProjectConfigurationPlan(ctx context.Context, scope hubsco
 	return plan, nil
 }
 
-func (s *Service) configurationRequestAuthority(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope, _ time.Time, operation string) error {
-	return hubscope.AuthorizeConfiguration(ctx, r, scope, operation, s.authorizeWorkItemRecordScope)
+func (c *ConfigurationService) ConfigurationRequestAuthority(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope, now time.Time, operation string) error {
+	return c.configurationRequestAuthority(ctx, r, scope, now, operation)
 }
+
+func (c *ConfigurationService) configurationRequestAuthority(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope, _ time.Time, operation string) error {
+	return hubscope.AuthorizeConfiguration(ctx, r, scope, operation, c.deps.AuthorizeWorkItemRecordScope)
+}
+
 func configurationIdempotencyConflict() error {
 	return &hubapi.NativeError{Code: "idempotency_conflict", Message: "Idempotency key has different content", Status: 409, PublicMessage: true}
 }
-func (s *Service) configurationReceipt(ctx context.Context, scope hubscope.NativeScope, actor, operation, key, hash string) (json.RawMessage, bool, error) {
+
+func (c *ConfigurationService) ConfigurationReceipt(ctx context.Context, scope hubscope.NativeScope, actor, operation, key, hash string) (json.RawMessage, bool, error) {
 	var receipt eventstore.Receipt
-	err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		if err := s.authorizeAccessScope(ctx, r, scope, false); err != nil {
+	err := c.deps.Repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+		if err := c.deps.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 			return err
 		}
 		var err error
@@ -484,51 +514,54 @@ func (s *Service) configurationReceipt(ctx context.Context, scope hubscope.Nativ
 	if receipt.RequestHash != hash {
 		return nil, false, configurationIdempotencyConflict()
 	}
-	if receipt.ResponseExpired || receipt.ResponseReplayUntilNs > 0 && s.config.Clock().UnixNano() >= receipt.ResponseReplayUntilNs {
+	if receipt.ResponseExpired || receipt.ResponseReplayUntilNs > 0 && c.deps.Clock().UnixNano() >= receipt.ResponseReplayUntilNs {
 		return nil, false, receiptstore.ErrExpired
 	}
-	raw, err := eventstore.NewContent(s.runDetailStore()).Receipt(ctx, receipt)
+	raw, err := eventstore.NewContent(c.deps.RunDetailStore()).Receipt(ctx, receipt)
 	return raw, err == nil, err
 }
-func (s *Service) prepareConfigurationPayload(ctx context.Context, organization tracker.OrganizationID, value any) (attachment.ArchiveReference, error) {
+
+func (c *ConfigurationService) PrepareConfigurationPayload(ctx context.Context, organization tracker.OrganizationID, value any) (attachment.ArchiveReference, error) {
 	raw, err := json.Marshal(value)
 	if err != nil {
 		return attachment.ArchiveReference{}, err
 	}
-	store := s.runDetailStore()
+	store := c.deps.RunDetailStore()
 	if store == nil {
-		return attachment.ArchiveReference{}, errors.Join(errConfigurationPayloadUnavailable, artifact.ErrStorage)
+		return attachment.ArchiveReference{}, errors.Join(ErrConfigurationPayloadUnavailable, artifact.ErrStorage)
 	}
 	expected, _, err := attachment.PrepareArchive(string(organization), 1, bytes.NewReader(raw))
 	if err != nil {
 		return attachment.ArchiveReference{}, err
 	}
-	if err := s.registerConfigurationContent(ctx, string(organization), expected); err != nil {
+	if err := c.deps.RegisterConfigurationContent(ctx, string(organization), expected); err != nil {
 		return attachment.ArchiveReference{}, err
 	}
 	ref, err := eventstore.NewContent(hubrecords.RunEventDetailStore{DetailStore: store}).PreparePayload(ctx, organization, raw)
 	if err != nil {
-		return attachment.ArchiveReference{}, errors.Join(errConfigurationPayloadUnavailable, err)
+		return attachment.ArchiveReference{}, errors.Join(ErrConfigurationPayloadUnavailable, err)
 	}
 	if ref != expected {
-		return attachment.ArchiveReference{}, errors.Join(errConfigurationPayloadUnavailable, artifact.ErrIntegrity)
+		return attachment.ArchiveReference{}, errors.Join(ErrConfigurationPayloadUnavailable, artifact.ErrIntegrity)
 	}
 	return ref, nil
 }
-func (s *Service) readConfigurationPayload(ctx context.Context, organization tracker.OrganizationID, ref attachment.ArchiveReference, value any) error {
+
+func (c *ConfigurationService) ReadConfigurationPayload(ctx context.Context, organization tracker.OrganizationID, ref attachment.ArchiveReference, value any) error {
 	if ref.Validate(string(organization)) != nil {
-		return errors.Join(errConfigurationPayloadUnavailable, hubapi.ErrProjectServiceUnavailable)
+		return errors.Join(ErrConfigurationPayloadUnavailable, hubapi.ErrProjectServiceUnavailable)
 	}
-	raw, err := s.runDetailStore().ReadDetail(ctx, string(organization), ref)
+	raw, err := c.deps.RunDetailStore().ReadDetail(ctx, string(organization), ref)
 	if err != nil {
-		return errors.Join(errConfigurationPayloadUnavailable, err)
+		return errors.Join(ErrConfigurationPayloadUnavailable, err)
 	}
 	if json.Unmarshal(raw, value) != nil {
-		return errors.Join(errConfigurationPayloadUnavailable, hubapi.ErrProjectServiceUnavailable)
+		return errors.Join(ErrConfigurationPayloadUnavailable, hubapi.ErrProjectServiceUnavailable)
 	}
 	return nil
 }
-func configurationProjectRow(organization tracker.OrganizationID, runner string, view runnerauth.ProjectConfiguration, ref attachment.ArchiveReference, now time.Time) postgres.ConfigurationProject {
+
+func ConfigurationProjectRow(organization tracker.OrganizationID, runner string, view runnerauth.ProjectConfiguration, ref attachment.ArchiveReference, now time.Time) postgres.ConfigurationProject {
 	state := "attached"
 	if view.Draining {
 		state = "draining"
@@ -543,7 +576,7 @@ func configurationProjectRow(organization tracker.OrganizationID, runner string,
 	return postgres.ConfigurationProject{OrganizationID: organization, RunnerID: runner, ProjectID: tracker.ProjectID(view.ProjectID), ConfigRevision: view.ConfigRevision, PolicyID: policyID, State: state, Paused: view.Paused, AllowLocalBinding: view.AllowLocalBinding, LocalIntakeEnabled: view.LocalIntakeEnabled, PayloadObjectKey: ref.Key, PayloadSHA256: ref.SHA256, PayloadBytes: ref.CompressedSize, PayloadContentBytes: ref.UncompressedSize, UpdatedAt: now}
 }
 
-func pruneExpiredProjectDiagnostics(diagnostics *runnerauth.ProjectDiagnostics, now time.Time) bool {
+func PruneExpiredProjectDiagnostics(diagnostics *runnerauth.ProjectDiagnostics, now time.Time) bool {
 	previous := len(diagnostics.Records)
 	diagnostics.Records = slices.DeleteFunc(diagnostics.Records, func(record runnerauth.DiagnosticAttempt) bool {
 		return !record.OperationPending && !record.LeaseExpiresAt.After(now) && !slices.ContainsFunc(record.Membership, func(membership string) bool {
@@ -553,7 +586,7 @@ func pruneExpiredProjectDiagnostics(diagnostics *runnerauth.ProjectDiagnostics, 
 	return len(diagnostics.Records) != previous
 }
 
-func projectConfigurationDigest(view runnerauth.ProjectConfiguration) (string, error) {
+func ProjectConfigurationDigest(view runnerauth.ProjectConfiguration) (string, error) {
 	view.ObservedAt = time.Time{}
 	if view.Diagnostics != nil {
 		diagnostics := *view.Diagnostics
@@ -567,13 +600,13 @@ func projectConfigurationDigest(view runnerauth.ProjectConfiguration) (string, e
 	return fmt.Sprintf("%x", sha256.Sum256(raw)), nil
 }
 
-var errConfigurationPayloadUnavailable = errors.New("configuration payload unavailable")
+var ErrConfigurationPayloadUnavailable = errors.New("configuration payload unavailable")
 
-type configurationHeartbeat struct {
+type ConfigurationHeartbeat struct {
 	record           postgres.ConfigurationProject
 	command          postgres.ConfigurationCommand
 	view             runnerauth.ProjectConfiguration
-	intent           configurationIntent
+	intent           ConfigurationIntent
 	payload          attachment.ArchiveReference
 	observation      attachment.ArchiveReference
 	completion       eventstore.Receipt
@@ -588,13 +621,13 @@ type configurationHeartbeat struct {
 	policy           *policystore.Observation
 }
 
-func (s *Service) prepareConfigurationHeartbeat(ctx context.Context, credential hubapi.APICredential, projectID tracker.ProjectID, reported *runnerauth.ProjectConfiguration) (*configurationHeartbeat, error) {
+func (c *ConfigurationService) PrepareConfigurationHeartbeat(ctx context.Context, credential hubapi.APICredential, projectID tracker.ProjectID, reported *runnerauth.ProjectConfiguration) (*ConfigurationHeartbeat, error) {
 	if projectID == "" {
 		return nil, runnerfleet.ErrNoHeartbeatConfiguration
 	}
-	p := &configurationHeartbeat{reported: reported}
+	p := &ConfigurationHeartbeat{reported: reported}
 	assigned := false
-	err := s.config.TenantRepository.ReadTenant(ctx, credential.Runner.OrganizationID, corestore.Serving, func(r tenantstore.Reader) error {
+	err := c.deps.Repository.ReadTenant(ctx, credential.Runner.OrganizationID, corestore.Serving, func(r tenantstore.Reader) error {
 		identity, err := r.RunnerIdentityByCredential(ctx, credential.ID)
 		if err != nil {
 			return err
@@ -602,11 +635,11 @@ func (s *Service) prepareConfigurationHeartbeat(ctx context.Context, credential 
 		if identity.RunnerID != credential.Runner.RunnerID {
 			return hubscope.RunnerUnauthorized()
 		}
-		if err := validateConfigurationRunner(reported, identity); err != nil {
+		if err := ValidateConfigurationRunner(reported, identity); err != nil {
 			return err
 		}
 		p.identityRevision = identity.Revision
-		assigned, err = r.RunnerProjectAuthorized(ctx, identity.RunnerID, projectID, s.config.Clock())
+		assigned, err = r.RunnerProjectAuthorized(ctx, identity.RunnerID, projectID, c.deps.Clock())
 		if err != nil {
 			return err
 		}
@@ -649,32 +682,32 @@ func (s *Service) prepareConfigurationHeartbeat(ctx context.Context, credential 
 		if reported == nil {
 			return nil, runnerfleet.ErrNoHeartbeatConfiguration
 		}
-		approval, err := s.readTenantProjectPolicy(ctx, org, projectID)
+		approval, err := c.deps.ReadTenantProjectPolicy(ctx, org, projectID)
 		if err != nil {
 			return nil, err
 		}
-		p.view = runnerauth.ProjectConfiguration{ProjectID: string(projectID), Authority: "hub_configuration", Registered: true, Source: "cloud_workflow", EffectivePolicy: &approval.Policy, SelectedPolicy: &approval.Policy, ObservedAt: s.config.Clock().UTC()}
-		p.view.ConfigRevision, err = projectConfigurationDigest(p.view)
+		p.view = runnerauth.ProjectConfiguration{ProjectID: string(projectID), Authority: "hub_configuration", Registered: true, Source: "cloud_workflow", EffectivePolicy: &approval.Policy, SelectedPolicy: &approval.Policy, ObservedAt: c.deps.Clock().UTC()}
+		p.view.ConfigRevision, err = ProjectConfigurationDigest(p.view)
 		if err != nil {
 			return nil, err
 		}
-		p.payload, err = s.prepareConfigurationPayload(ctx, org, p.view)
+		p.payload, err = c.PrepareConfigurationPayload(ctx, org, p.view)
 		if err != nil {
 			return nil, err
 		}
 	} else {
-		if err := s.readConfigurationPayload(ctx, org, eventstore.Reference(p.record.PayloadObjectKey, p.record.PayloadSHA256, p.record.PayloadBytes, p.record.PayloadContentBytes), &p.view); err != nil {
+		if err := c.ReadConfigurationPayload(ctx, org, eventstore.Reference(p.record.PayloadObjectKey, p.record.PayloadSHA256, p.record.PayloadBytes, p.record.PayloadContentBytes), &p.view); err != nil {
 			return nil, err
 		}
 		if p.command.Status != "pending" && p.approved.PolicyID != "" && p.approved.PolicyID != p.record.PolicyID && !bindingCounterpart(p.approved.PolicyID, p.view.AllowLocalBinding, &p.view, reported) {
-			if err := s.retargetConfigurationPolicy(ctx, org, projectID, p); err != nil {
+			if err := c.retargetConfigurationPolicy(ctx, org, projectID, p); err != nil {
 				return nil, err
 			}
 		}
 	}
 	if reported != nil {
 		if reported.SelectedPolicy != nil {
-			observation, err := s.prepareConfigurationPolicyObservation(ctx, hubscope.NativeScope{Organization: org, Project: projectID, Credential: credential}, policy.Observation{Descriptor: *reported.SelectedPolicy})
+			observation, err := c.prepareConfigurationPolicyObservation(ctx, hubscope.NativeScope{Organization: org, Project: projectID, Credential: credential}, policy.Observation{Descriptor: *reported.SelectedPolicy})
 			if err == nil {
 				p.policy = &observation
 			} else {
@@ -688,7 +721,7 @@ func (s *Service) prepareConfigurationHeartbeat(ctx context.Context, credential 
 						return nil, err
 					}
 				} else {
-					return nil, errors.Join(errConfigurationPayloadUnavailable, err)
+					return nil, errors.Join(ErrConfigurationPayloadUnavailable, err)
 				}
 			}
 		}
@@ -706,23 +739,22 @@ func (s *Service) prepareConfigurationHeartbeat(ctx context.Context, credential 
 			return nil, err
 		}
 		if ref.SHA256 != p.command.Observation.SHA256 {
-			p.observation, err = s.prepareConfigurationPayload(ctx, org, observation)
+			p.observation, err = c.PrepareConfigurationPayload(ctx, org, observation)
 			if err != nil {
 				return nil, err
 			}
 		}
-
 	}
 	if p.command.Status != "pending" {
 		return p, nil
 	}
-	if err := s.readConfigurationPayload(ctx, org, p.command.Intent, &p.intent); err != nil {
+	if err := c.ReadConfigurationPayload(ctx, org, p.command.Intent, &p.intent); err != nil {
 		return nil, err
 	}
 	p.view = p.intent.Previous
 	p.view.Pending = true
 	operation := strings.Split(p.command.Operation, " ")[0]
-	authority, authErr := s.resolveOperatorChatAuthority(ctx, p.intent.Issuer.Identity, p.intent.Issuer.Origin)
+	authority, authErr := c.deps.ResolveOperatorChatAuthority(ctx, p.intent.Issuer.Identity, p.intent.Issuer.Origin)
 	if authErr == nil {
 		requirement := operatortool.Requirement{Scope: apikey.ScopeAdmin, OrganizationID: string(org), ProjectID: string(projectID)}
 		if operation == "resume_local_project" {
@@ -730,7 +762,7 @@ func (s *Service) prepareConfigurationHeartbeat(ctx context.Context, credential 
 		}
 		authErr = authority.Check(ctx, requirement)
 		if authErr == nil {
-			p.issuer, authErr = (hubProjectExecutor{s}).projectScope(authority.BindContext(ctx))
+			p.issuer, authErr = c.deps.ProjectScope(authority.BindContext(ctx))
 			p.issuer.Project = projectID
 		}
 	}
@@ -740,7 +772,7 @@ func (s *Service) prepareConfigurationHeartbeat(ctx context.Context, credential 
 		refusal = "The runner revision changed; the requested configuration was not confirmed."
 	}
 	if authErr == nil && operation == "apply_local_project_policy" {
-		approved, err := s.readTenantProjectPolicy(ctx, org, projectID)
+		approved, err := c.deps.ReadTenantProjectPolicy(ctx, org, projectID)
 		if err != nil && !errors.Is(err, corestore.ErrNotFound) {
 			var failure *hubapi.NativeError
 			if !errors.As(err, &failure) || failure.Code != "policy_not_approved" {
@@ -779,9 +811,9 @@ func (s *Service) prepareConfigurationHeartbeat(ctx context.Context, credential 
 	result.Pending = false
 	result.RequestID = p.command.RequestID
 	result.Authority = "hub_configuration"
-	result.ObservedAt = s.config.Clock().UTC()
+	result.ObservedAt = c.deps.Clock().UTC()
 	p.view = result
-	p.payload, err = s.prepareConfigurationPayload(ctx, org, result)
+	p.payload, err = c.PrepareConfigurationPayload(ctx, org, result)
 	if err != nil {
 		return nil, err
 	}
@@ -789,28 +821,28 @@ func (s *Service) prepareConfigurationHeartbeat(ctx context.Context, credential 
 	if err != nil {
 		return nil, err
 	}
-	now := s.config.Clock().UTC()
-	p.completion, err = eventstore.NewContent(s.runDetailStore()).PrepareReceipt(ctx, eventstore.Receipt{OrganizationID: org, ActorID: p.command.ActorID, Operation: "configuration result " + p.command.Operation, CommandKey: p.command.RequestID, RequestHash: p.command.RequestHash, CreatedAt: now, ResponseReplayUntilNs: now.Add(receiptstore.ReplayRetention).UnixNano()}, raw)
+	now := c.deps.Clock().UTC()
+	p.completion, err = eventstore.NewContent(c.deps.RunDetailStore()).PrepareReceipt(ctx, eventstore.Receipt{OrganizationID: org, ActorID: p.command.ActorID, Operation: "configuration result " + p.command.Operation, CommandKey: p.command.RequestID, RequestHash: p.command.RequestHash, CreatedAt: now, ResponseReplayUntilNs: now.Add(receiptstore.ReplayRetention).UnixNano()}, raw)
 	if err != nil {
-		return nil, errors.Join(errConfigurationPayloadUnavailable, err)
+		return nil, errors.Join(ErrConfigurationPayloadUnavailable, err)
 	}
 	return p, err
 }
 
-func (s *Service) retargetConfigurationPolicy(ctx context.Context, organization tracker.OrganizationID, projectID tracker.ProjectID, p *configurationHeartbeat) error {
-	approval, err := s.decodeTenantProjectPolicy(ctx, organization, projectID, p.approved)
+func (c *ConfigurationService) retargetConfigurationPolicy(ctx context.Context, organization tracker.OrganizationID, projectID tracker.ProjectID, p *ConfigurationHeartbeat) error {
+	approval, err := c.deps.DecodeTenantProjectPolicy(ctx, organization, projectID, p.approved)
 	if err != nil {
 		return err
 	}
 	p.view.EffectivePolicy = &approval.Policy
 	p.view.SelectedPolicy = &approval.Policy
 	p.view.Pending, p.view.Applied, p.view.Saved, p.view.Constraint = false, false, false, ""
-	p.view.ObservedAt = s.config.Clock().UTC()
-	p.view.ConfigRevision, err = projectConfigurationDigest(p.view)
+	p.view.ObservedAt = c.deps.Clock().UTC()
+	p.view.ConfigRevision, err = ProjectConfigurationDigest(p.view)
 	if err != nil {
 		return err
 	}
-	p.payload, err = s.prepareConfigurationPayload(ctx, organization, p.view)
+	p.payload, err = c.PrepareConfigurationPayload(ctx, organization, p.view)
 	if err != nil {
 		return err
 	}
@@ -838,7 +870,7 @@ func configurationRuntimeMatches(actual, desired runnerauth.ProjectConfiguration
 	return actual.ConfigRevision == desired.ConfigRevision && actual.Registered == desired.Registered && actual.RuntimeRegistered == desired.Registered && actual.Paused == desired.Paused && actual.Draining == desired.Draining && actual.AllowLocalBinding == desired.AllowLocalBinding && actual.EffectivePolicy != nil && desired.EffectivePolicy != nil && actual.EffectivePolicy.ID == desired.EffectivePolicy.ID
 }
 
-func (s *Service) applyConfigurationHeartbeat(ctx context.Context, w tenantstore.Writer, identity runnerstore.Identity, projectID tracker.ProjectID, p *configurationHeartbeat, snapshot *runnerauth.RoutingSnapshot) error {
+func (c *ConfigurationService) ApplyConfigurationHeartbeat(ctx context.Context, w tenantstore.Writer, identity runnerstore.Identity, projectID tracker.ProjectID, p *ConfigurationHeartbeat, snapshot *runnerauth.RoutingSnapshot) error {
 	if p == nil {
 		return nil
 	}
@@ -846,7 +878,7 @@ func (s *Service) applyConfigurationHeartbeat(ctx context.Context, w tenantstore
 	if !ok {
 		return hubapi.ErrProjectServiceUnavailable
 	}
-	now := s.config.Clock().UTC()
+	now := c.deps.Clock().UTC()
 	authority := postgres.ConfigurationAuthority{RunnerID: identity.RunnerID, EnrollmentID: identity.EnrollmentID, Revision: identity.Revision, At: now}
 	row, err := owner.ConfigurationProject(ctx, identity.RunnerID, projectID)
 	if p.initialize {
@@ -878,7 +910,7 @@ func (s *Service) applyConfigurationHeartbeat(ctx context.Context, w tenantstore
 		if identity.Revision != p.command.RunnerRevision {
 			return corestore.ErrRevisionConflict
 		}
-		if err := s.configurationRequestAuthority(ctx, w, p.issuer, now, strings.Split(p.command.Operation, " ")[0]); err != nil {
+		if err := c.configurationRequestAuthority(ctx, w, p.issuer, now, strings.Split(p.command.Operation, " ")[0]); err != nil {
 			return err
 		}
 		if strings.Split(p.command.Operation, " ")[0] == "apply_local_project_policy" {
@@ -894,7 +926,7 @@ func (s *Service) applyConfigurationHeartbeat(ctx context.Context, w tenantstore
 	current := !p.initialize
 	if p.settle && !p.view.Applied {
 		current = false
-		if err := owner.RestoreConfiguration(ctx, configurationProjectRow(identity.OrganizationID, identity.RunnerID, p.view, p.payload, now), p.command, authority, row.Revision); err != nil {
+		if err := owner.RestoreConfiguration(ctx, ConfigurationProjectRow(identity.OrganizationID, identity.RunnerID, p.view, p.payload, now), p.command, authority, row.Revision); err != nil {
 			return err
 		}
 	} else if p.initialize || p.settle || p.retarget {
@@ -912,7 +944,7 @@ func (s *Service) applyConfigurationHeartbeat(ctx context.Context, w tenantstore
 		if err != nil {
 			return err
 		}
-		_, err = owner.ApplyConfiguration(ctx, postgres.ConfigurationChange{OrganizationID: identity.OrganizationID, Authority: authority, ExpectedRevision: header.Revision, ExpectedSourceRevision: header.SourceRevision, SourceRevision: p.view.ConfigRevision, Projects: []postgres.ConfigurationProject{configurationProjectRow(identity.OrganizationID, identity.RunnerID, p.view, p.payload, now)}})
+		_, err = owner.ApplyConfiguration(ctx, postgres.ConfigurationChange{OrganizationID: identity.OrganizationID, Authority: authority, ExpectedRevision: header.Revision, ExpectedSourceRevision: header.SourceRevision, SourceRevision: p.view.ConfigRevision, Projects: []postgres.ConfigurationProject{ConfigurationProjectRow(identity.OrganizationID, identity.RunnerID, p.view, p.payload, now)}})
 		if err != nil {
 			return err
 		}
@@ -975,14 +1007,14 @@ func (s *Service) applyConfigurationHeartbeat(ctx context.Context, w tenantstore
 	return nil
 }
 
-func (s *Service) prepareConfigurationPolicyObservation(ctx context.Context, scope hubscope.NativeScope, observation policy.Observation) (policystore.Observation, error) {
-	content := eventstore.NewContent(s.runDetailStore())
-	revision, found, err := s.tenantProjectPolicyRevisionForDescriptor(ctx, scope.Organization, scope.Project, observation.Descriptor, content)
+func (c *ConfigurationService) prepareConfigurationPolicyObservation(ctx context.Context, scope hubscope.NativeScope, observation policy.Observation) (policystore.Observation, error) {
+	content := eventstore.NewContent(c.deps.RunDetailStore())
+	revision, found, err := c.deps.TenantProjectPolicyRevisionForDescriptor(ctx, scope.Organization, scope.Project, observation.Descriptor, content)
 	if err != nil {
 		return policystore.Observation{}, err
 	}
 	if !found {
-		ref, err := s.prepareConfigurationPayload(ctx, scope.Organization, observation.Descriptor)
+		ref, err := c.PrepareConfigurationPayload(ctx, scope.Organization, observation.Descriptor)
 		if err != nil {
 			return policystore.Observation{}, err
 		}
@@ -992,14 +1024,14 @@ func (s *Service) prepareConfigurationPolicyObservation(ctx context.Context, sco
 	return policystore.Observation{OrganizationID: scope.Organization, ProjectID: scope.Project, PolicyID: observation.ID, Source: observation.Source, Revision: revision}, nil
 }
 
-func (s *Service) recordConfigurationPolicyObservation(ctx context.Context, scope hubscope.NativeScope, observation policy.Observation) error {
+func (c *ConfigurationService) RecordConfigurationPolicyObservation(ctx context.Context, scope hubscope.NativeScope, observation policy.Observation) error {
 	credential := scope.Credential
-	prepared, err := s.prepareConfigurationPolicyObservation(ctx, scope, observation)
+	prepared, err := c.prepareConfigurationPolicyObservation(ctx, scope, observation)
 	if err != nil {
 		return err
 	}
-	now := s.config.Clock().UTC()
-	return s.config.TenantRepository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+	now := c.deps.Clock().UTC()
+	return c.deps.Repository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
 		locker, ok := w.(runnerstore.UpdateLocker)
 		if !ok {
 			return hubapi.ErrProjectServiceUnavailable
@@ -1007,7 +1039,7 @@ func (s *Service) recordConfigurationPolicyObservation(ctx context.Context, scop
 		if err := locker.LockRunnerUpdate(ctx, credential.Runner.RunnerID); err != nil {
 			return err
 		}
-		if err := s.authorizeAccessScope(ctx, w, scope, true); err != nil {
+		if err := c.deps.AuthorizeAccessScope(ctx, w, scope, true); err != nil {
 			return err
 		}
 		identity, err := w.RunnerIdentityByCredential(ctx, credential.ID)
@@ -1034,7 +1066,7 @@ func writeConfigurationPolicyObservation(ctx context.Context, w tenantstore.Writ
 	return err
 }
 
-func validateConfigurationRunner(view *runnerauth.ProjectConfiguration, identity runnerstore.Identity) error {
+func ValidateConfigurationRunner(view *runnerauth.ProjectConfiguration, identity runnerstore.Identity) error {
 	if view != nil && (view.RunnerID != "" && view.RunnerID != identity.RunnerID || view.RunnerRevision != 0 && view.RunnerRevision != identity.Revision) {
 		return hubapi.NativePublicInvalid("Project diagnostics do not match the current runner identity")
 	}

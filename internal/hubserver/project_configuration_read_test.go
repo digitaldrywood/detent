@@ -1,15 +1,44 @@
 package hubserver
 
 import (
+	"context"
+	"encoding/json"
 	"testing"
 
+	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
+	"github.com/digitaldrywood/detent/internal/hubserver/projectops"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
+
+type configurationIntent = projectops.ConfigurationIntent
+
+var (
+	newPlacementCapacity    = projectops.NewPlacementCapacity
+	configurationProjectRow = projectops.ConfigurationProjectRow
+)
+
+func (s *Service) readProjectConfigurationPlan(ctx context.Context, scope hubscope.NativeScope, args operatortool.LocalProjectArguments) (projectConfigurationPlan, error) {
+	return s.projectConfigurationOps().ReadProjectConfigurationPlan(ctx, scope, args)
+}
+
+func (s *Service) configurationReceipt(ctx context.Context, scope hubscope.NativeScope, actor, operation, key, hash string) (json.RawMessage, bool, error) {
+	return s.projectConfigurationOps().ConfigurationReceipt(ctx, scope, actor, operation, key, hash)
+}
+
+func (s *Service) prepareConfigurationPayload(ctx context.Context, organization tracker.OrganizationID, value any) (attachment.ArchiveReference, error) {
+	return s.projectConfigurationOps().PrepareConfigurationPayload(ctx, organization, value)
+}
+
+func (s *Service) readConfigurationPayload(ctx context.Context, organization tracker.OrganizationID, ref attachment.ArchiveReference, value any) error {
+	return s.projectConfigurationOps().ReadConfigurationPayload(ctx, organization, ref, value)
+}
 
 func TestPreparedConfigurationPreservesOtherProjects(t *testing.T) {
 	t.Parallel()

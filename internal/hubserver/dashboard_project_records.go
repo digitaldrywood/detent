@@ -181,7 +181,7 @@ func (s *Service) dashboardProjectRecordPage(ctx context.Context, d *dashboardDe
 				if err != nil {
 					return false, err
 				}
-				resource = record.resource()
+				resource = record.Resource()
 				resources[action.run.ID] = resource
 			}
 			resource.Status, resource.Revision = action.status, action.revision

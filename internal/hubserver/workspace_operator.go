@@ -84,7 +84,7 @@ func (s *Service) workspaceOperator() *workspacehub.Operator {
 			if err != nil {
 				return workspacesession.Run{}, "", err
 			}
-			return value.resource(), value.Output, nil
+			return value.Resource(), value.Output, nil
 		},
 		ListTerminalRecordings: func(ctx context.Context, scope hubscope.NativeScope, workspace string, limit int) (json.RawMessage, error) {
 			records, err := s.readRecordings(ctx, scope, workspace, "", limit)

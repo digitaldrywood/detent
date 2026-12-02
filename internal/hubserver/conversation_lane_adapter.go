@@ -1083,7 +1083,7 @@ func (s *Service) spriteCommandDeps() coordinator.SpriteCommandDeps {
 				return coordinator.SpritePool{}, err
 			}
 			result := coordinator.SpritePool{
-				Settings: view.spritePoolSettings,
+				Settings: view.PoolSettings,
 				Status: func(ctx context.Context, scope hubscope.NativeScope, connector string, project tracker.ProjectID) (any, error) {
 					return s.coordinatorSpritePoolStatus(ctx, scope, view, connector, project)
 				},

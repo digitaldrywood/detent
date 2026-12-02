@@ -23,6 +23,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/budget"
 	chatpkg "github.com/digitaldrywood/detent/internal/chat"
+	"github.com/digitaldrywood/detent/internal/hubsecrets"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
@@ -374,7 +375,7 @@ func TestSpritePoolLifecycle(t *testing.T) {
 					t.Fatal(readErr)
 				}
 				for _, name := range test.names {
-					created, createErr := f.service.createPoolSpriteNamed(t.Context(), scope, view.spritePoolSettings, true, name)
+					created, createErr := f.service.createPoolSpriteNamed(t.Context(), scope, view.PoolSettings, true, name)
 					if !created || createErr != nil {
 						t.Fatalf("legacy member: created=%t err=%v", created, createErr)
 					}
@@ -555,7 +556,7 @@ func TestSpritePoolNameCollisions(t *testing.T) {
 				t.Fatal(err)
 			}
 			if test.stored {
-				created, err := f.service.createPoolSpriteNamed(t.Context(), scope, view.spritePoolSettings, true, "sprite-bright-badger")
+				created, err := f.service.createPoolSpriteNamed(t.Context(), scope, view.PoolSettings, true, "sprite-bright-badger")
 				if created || !errors.Is(err, errSpriteNameTaken) || len(provider.created) != 0 {
 					t.Fatalf("insert collision was not retried: created=%t err=%v", created, err)
 				}
@@ -567,7 +568,7 @@ func TestSpritePoolNameCollisions(t *testing.T) {
 				return value % n
 			}}
 			for range 2 {
-				created, err := f.service.createPoolSpriteWithNames(t.Context(), scope, view.spritePoolSettings, true, &names)
+				created, err := f.service.createPoolSpriteWithNames(t.Context(), scope, view.PoolSettings, true, &names)
 				if test.conflicts == 10 {
 					if !created || !errors.Is(err, errSpriteNamesExhausted) || len(provider.created) != 10 {
 						t.Fatalf("unbounded conflict handling: created=%t err=%v calls=%d", created, err, len(provider.created))
@@ -803,7 +804,7 @@ func TestSpritePoolDeletionBoundaries(t *testing.T) {
 				if err := f.service.deletePoolSprite(t.Context(), scope, view.Members[1]); err != nil {
 					t.Fatal(err)
 				}
-				created, err := f.service.createPoolSprite(t.Context(), scope, view.spritePoolSettings, true)
+				created, err := f.service.createPoolSprite(t.Context(), scope, view.PoolSettings, true)
 				if err != nil || created {
 					t.Fatalf("retiring member released paid capacity: created=%t err=%v", created, err)
 				}
@@ -1113,7 +1114,7 @@ func TestSpritePoolOperatorTools(t *testing.T) {
 	var browser spritePoolView
 	decodeHubResponse(t, performHubAPIRequest(t, f.service, http.MethodGet, f.base+"/sprite-pool", testHubAdminToken, nil), &browser)
 	if browser.Revision != 1 || browser.IdleSeconds != 600 {
-		t.Fatalf("Settings view after MCP update = %+v", browser.spritePoolSettings)
+		t.Fatalf("Settings view after MCP update = %+v", browser.PoolSettings)
 	}
 }
 
@@ -1718,4 +1719,48 @@ func TestZZSpriteBootstrapProbe(t *testing.T) {
 	t.Logf("replace bootstrap err=%v", err)
 	_, err = f.service.readSpritePoolController(t.Context(), scope)
 	t.Logf("controller read err=%v", err)
+}
+
+func (s *Service) readSpriteMachineFacts(ctx context.Context, organization tracker.OrganizationID, machine tracker.MachineID) (machineSpriteFacts, error) {
+	return s.projectSpriteOps().ReadSpriteMachineFacts(ctx, organization, machine)
+}
+
+func (s *Service) spriteWakeSecret(ctx context.Context, q hubapi.NativeQueryer, scope hubscope.NativeScope, name string) (hubscope.NativeScope, hubsecrets.Envelope, error) {
+	return s.projectSpriteOps().SpriteWakeSecret(ctx, q, scope, name)
+}
+
+func (s *Service) readSpritePoolSnapshot(ctx context.Context, scope hubscope.NativeScope, members bool, authorize func(tenantstore.Reader) error) (spritePoolView, postgres.SpritePool, error) {
+	return s.projectSpriteOps().ReadSpritePoolSnapshot(ctx, scope, members, authorize)
+}
+
+func (s *Service) readSpritePoolController(ctx context.Context, scope hubscope.NativeScope) (spritePoolView, error) {
+	return s.projectSpriteOps().ReadSpritePoolController(ctx, scope)
+}
+
+func (s *Service) spritePoolSnapshot(ctx context.Context, scope hubscope.NativeScope, view spritePoolView) (spriteScaleInput, []spritePoolMember, error) {
+	return s.projectSpriteOps().SpritePoolSnapshot(ctx, scope, view)
+}
+
+func (s *Service) createPoolSprite(ctx context.Context, scope hubscope.NativeScope, settings spritePoolSettings, allowOrganization bool) (bool, error) {
+	return s.projectSpriteOps().CreatePoolSprite(ctx, scope, settings, allowOrganization)
+}
+
+func (s *Service) createPoolSpriteNamed(ctx context.Context, scope hubscope.NativeScope, settings spritePoolSettings, allowOrganization bool, name string) (bool, error) {
+	return s.projectSpriteOps().CreatePoolSpriteNamed(ctx, scope, settings, allowOrganization, name)
+}
+
+func (s *Service) poolSpriteToken(ctx context.Context, scope hubscope.NativeScope, name string) ([]byte, error) {
+	return s.projectSpriteOps().PoolSpriteToken(ctx, scope, name)
+}
+
+func (s *Service) retirePoolSpriteReservation(ctx context.Context, scope hubscope.NativeScope, name, log string, failed bool) error {
+	return s.projectSpriteOps().RetirePoolSpriteReservation(ctx, scope, name, log, failed)
+}
+
+func (s *Service) spriteAllocationRunnerAllowed(ctx context.Context, scope hubscope.NativeScope, runnerID string) (bool, error) {
+	return s.projectSpriteOps().SpriteAllocationRunnerAllowed(ctx, scope, runnerID)
+}
+
+func (s *Service) projectSpriteAllocationAuthority(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope) (bool, error) {
+	return s.projectSpriteOps().ProjectSpriteAllocationAuthority(ctx, r, scope)
 }

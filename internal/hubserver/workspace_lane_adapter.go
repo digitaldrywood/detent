@@ -372,7 +372,7 @@ func (s *Service) workspaceOperations(w *workspaceService) *workspacehub.Operati
 		RetainRelayArchive:                  s.retainRelayArchive,
 		ActionRunResource: func(ctx context.Context, action postgres.ActionRun, output bool) (workspacesession.Run, error) {
 			run, err := s.actionRunRecord(ctx, action, output)
-			return run.resource(), err
+			return run.Resource(), err
 		},
 		PrepareCancellation: func(ctx context.Context, scope hubscope.NativeScope, id string, mutation tracker.NativeLeaseMutation) (workspacehub.PreparedCancellation, error) {
 			prepared, err := s.prepareNativeLeaseCancellationTenant(ctx, scope, id, mutation)

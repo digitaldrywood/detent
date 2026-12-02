@@ -1,4 +1,4 @@
-package hubserver
+package projectops
 
 import (
 	"context"
@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/budget"
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
@@ -21,15 +22,38 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/policystore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
 	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/runnerfleet"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/sprites"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/policy"
+	"github.com/digitaldrywood/detent/internal/projectsettings"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/selector"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
+
+const SpriteRunnerIdle = 15 * time.Second
+
+type PlacementDeps struct {
+	Repository                     tenantstore.Repository
+	RunDetailStore                 func() attachment.DetailStore
+	AccessRead                     func(ctx context.Context, organization tracker.OrganizationID, fn func(tenantstore.Reader) error) error
+	RunnerFromRoutingRecord        func(record runnerstore.RoutingRecord, now time.Time, urgent runnerstore.UrgentUpdate) runnerauth.Runner
+	ProjectRecordModel             func(ctx context.Context, settings projectstore.Settings, models ...policystore.OrganizationModels) (projectsettings.ModelSelection, error)
+	HydrateCanonicalWorkItemRecord func(ctx context.Context, row corestore.WorkItem, version eventstore.CollaborationVersion) (tracker.NativeIssue, error)
+	CheckMonthlyBudget             func(ctx context.Context, scope hubscope.NativeScope, exposure budget.CostExposure, admitted bool, now time.Time) (budget.MonthlyDecision, error)
+}
+
+type PlacementService struct {
+	deps PlacementDeps
+}
+
+func NewPlacement(deps PlacementDeps) *PlacementService {
+	return &PlacementService{deps: deps}
+}
 
 func readPlacementPolicy(ctx context.Context, r tenantstore.Reader) (policy.Placement, int, error) {
 	owner, ok := r.(postgres.SpriteReader)
@@ -47,7 +71,7 @@ func readPlacementPolicy(ctx context.Context, r tenantstore.Reader) (policy.Plac
 	return placement.Resolved(), int(row.MaxRunners), placement.Validate()
 }
 
-func readPlacementSpriteUsage(ctx context.Context, r tenantstore.Reader, now time.Time) (int, error) {
+func ReadPlacementSpriteUsage(ctx context.Context, r tenantstore.Reader, now time.Time) (int, error) {
 	owner, ok := r.(postgres.SpriteReader)
 	if !ok {
 		return 0, hubapi.NativeWorkItemStorageUnavailable()
@@ -75,7 +99,7 @@ func readSpriteMembers(ctx context.Context, owner postgres.SpriteReader) ([]post
 	}
 }
 
-func readPlacementRunners(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope, now time.Time) ([]hubrecords.PlacementRunner, error) {
+func (p *PlacementService) ReadPlacementRunners(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope, now time.Time) ([]hubrecords.PlacementRunner, error) {
 	reader, ok := r.(runnerstore.RoutingPageReader)
 	if !ok {
 		return nil, hubapi.NativeWorkItemStorageUnavailable()
@@ -121,12 +145,12 @@ func readPlacementRunners(ctx context.Context, r tenantstore.Reader, scope hubsc
 					continue
 				}
 			}
-			runner := runnerFromRoutingRecord(record, now, urgent)
-			current := hubrecords.PlacementRunner{Runner: runner, LocalChecks: checks[runner.RunnerID], Enrollment: record.Record.Identity.EnrollmentID, Sprite: record.Record.Machine.SpriteName == runner.Hostname && validSpritesSlug(record.Record.Machine.SpriteName)}
-			current.Paused = current.Sprite && now.Sub(runner.LastHeartbeatAt) >= spriteRunnerIdle
+			rview := p.deps.RunnerFromRoutingRecord(record, now, urgent)
+			current := hubrecords.PlacementRunner{Runner: rview, LocalChecks: checks[rview.RunnerID], Enrollment: record.Record.Identity.EnrollmentID, Sprite: record.Record.Machine.SpriteName == rview.Hostname && sprites.ValidSlug(record.Record.Machine.SpriteName)}
+			current.Paused = current.Sprite && now.Sub(rview.LastHeartbeatAt) >= SpriteRunnerIdle
 			woke := record.Record.Machine.SpriteWokenAt
 			current.Pending = current.Paused && woke != nil && !now.Before(*woke) && now.Sub(*woke) < time.Minute
-			if current.Pending && runner.Health != "revoked" && runner.Health != "expired" {
+			if current.Pending && rview.Health != "revoked" && rview.Health != "expired" {
 				current.Health, current.ConnectionHealth = "online", "online"
 			}
 			result = append(result, current)
@@ -158,9 +182,9 @@ type placementSource struct {
 	allocationManaged bool
 }
 
-func (s *Service) readPlacementSource(ctx context.Context, scope hubscope.NativeScope, now time.Time) (placementSource, error) {
+func (p *PlacementService) readPlacementSource(ctx context.Context, scope hubscope.NativeScope, now time.Time) (placementSource, error) {
 	var source placementSource
-	repository, ok := s.config.TenantRepository.(tenantstore.SnapshotRepository)
+	repository, ok := p.deps.Repository.(tenantstore.SnapshotRepository)
 	if !ok {
 		return source, hubapi.NativeWorkItemStorageUnavailable()
 	}
@@ -174,11 +198,11 @@ func (s *Service) readPlacementSource(ctx context.Context, scope hubscope.Native
 		if err != nil {
 			return err
 		}
-		source.runners, err = readPlacementRunners(ctx, r, scope, now)
+		source.runners, err = p.ReadPlacementRunners(ctx, r, scope, now)
 		if err != nil {
 			return err
 		}
-		source.spriteUsed, err = readPlacementSpriteUsage(ctx, r, now)
+		source.spriteUsed, err = ReadPlacementSpriteUsage(ctx, r, now)
 		if err != nil {
 			return err
 		}
@@ -241,13 +265,13 @@ func (s *Service) readPlacementSource(ctx context.Context, scope hubscope.Native
 	return source, err
 }
 
-type placementCapacity struct {
+type PlacementCapacity struct {
 	hosts    map[tracker.MachineID]int
 	runners  map[string]int
-	accounts []scopedProviderAccount
+	accounts []runnerfleet.ProviderAccount
 }
 
-func placementRunnerCompatible(r hubrecords.PlacementRunner, project tracker.ProjectID, requirements policy.Requirements, now time.Time, paused bool) bool {
+func PlacementRunnerCompatible(r hubrecords.PlacementRunner, project tracker.ProjectID, requirements policy.Requirements, now time.Time, paused bool) bool {
 	if paused && r.Paused && !r.Pending && r.Health != "revoked" && r.Health != "expired" {
 		r.Health, r.ConnectionHealth = "online", "online"
 		r.Paused = false
@@ -262,12 +286,12 @@ func placementRunnerCompatible(r hubrecords.PlacementRunner, project tracker.Pro
 	return err == nil && availability.Open
 }
 
-func newPlacementCapacity() *placementCapacity {
-	return &placementCapacity{hosts: make(map[tracker.MachineID]int), runners: make(map[string]int)}
+func NewPlacementCapacity() *PlacementCapacity {
+	return &PlacementCapacity{hosts: make(map[tracker.MachineID]int), runners: make(map[string]int)}
 }
 
-func (c *placementCapacity) available(r hubrecords.PlacementRunner, project tracker.ProjectID, requirements policy.Requirements, provider providercapacity.Requirement, now time.Time, consume bool) int {
-	if !placementRunnerCompatible(r, project, requirements, now, false) {
+func (c *PlacementCapacity) Available(r hubrecords.PlacementRunner, project tracker.ProjectID, requirements policy.Requirements, provider providercapacity.Requirement, now time.Time, consume bool) int {
+	if !PlacementRunnerCompatible(r, project, requirements, now, false) {
 		return 0
 	}
 	free := max(min(r.CapacityLimit, r.ReportedCapacity)-r.Used-c.runners[r.RunnerID], 0)
@@ -282,7 +306,7 @@ func (c *placementCapacity) available(r hubrecords.PlacementRunner, project trac
 		if view.MaxConcurrent > 0 {
 			remaining = view.MaxConcurrent - view.Used
 			for _, account := range c.accounts {
-				if sharedProviderAccount(account, scopedProviderAccount{runnerID: r.RunnerID, Report: view.Report}) {
+				if runnerfleet.SharedProviderAccount(account, runnerfleet.ProviderAccount{RunnerID: r.RunnerID, Report: view.Report}) {
 					remaining--
 				}
 			}
@@ -295,18 +319,18 @@ func (c *placementCapacity) available(r hubrecords.PlacementRunner, project trac
 	if consume && free > 0 {
 		c.hosts[r.MachineID]++
 		c.runners[r.RunnerID]++
-		c.accounts = append(c.accounts, scopedProviderAccount{runnerID: r.RunnerID, Report: selected})
+		c.accounts = append(c.accounts, runnerfleet.ProviderAccount{RunnerID: r.RunnerID, Report: selected})
 	}
 	return free
 }
 
-func (s *Service) readPlacementSnapshot(ctx context.Context, scope hubscope.NativeScope, now time.Time, overrides []tracker.NativeCapacityCandidate) (hubrecords.PlacementSnapshot, error) {
-	return s.readPlacementSnapshotWithCapacity(ctx, scope, now, overrides, newPlacementCapacity(), make(map[string]bool))
+func (p *PlacementService) ReadPlacementSnapshot(ctx context.Context, scope hubscope.NativeScope, now time.Time, overrides []tracker.NativeCapacityCandidate) (hubrecords.PlacementSnapshot, error) {
+	return p.readPlacementSnapshotWithCapacity(ctx, scope, now, overrides, NewPlacementCapacity(), make(map[string]bool))
 }
 
-func (s *Service) readPlacementSnapshotWithCapacity(ctx context.Context, scope hubscope.NativeScope, now time.Time, overrides []tracker.NativeCapacityCandidate, localCapacity *placementCapacity, counted map[string]bool) (hubrecords.PlacementSnapshot, error) {
+func (p *PlacementService) readPlacementSnapshotWithCapacity(ctx context.Context, scope hubscope.NativeScope, now time.Time, overrides []tracker.NativeCapacityCandidate, localCapacity *PlacementCapacity, counted map[string]bool) (hubrecords.PlacementSnapshot, error) {
 	var result hubrecords.PlacementSnapshot
-	source, err := s.readPlacementSource(ctx, scope, now)
+	source, err := p.readPlacementSource(ctx, scope, now)
 	if err != nil {
 		return result, err
 	}
@@ -318,7 +342,7 @@ func (s *Service) readPlacementSnapshotWithCapacity(ctx context.Context, scope h
 		result.Reason = "No approved project policy; compatible Todo demand is unavailable"
 		return result, nil
 	}
-	descriptor, err := eventstore.NewContent(s.runDetailStore()).ProjectPolicy(ctx, source.policy)
+	descriptor, err := eventstore.NewContent(p.deps.RunDetailStore()).ProjectPolicy(ctx, source.policy)
 	if err != nil {
 		return result, err
 	}
@@ -328,7 +352,7 @@ func (s *Service) readPlacementSnapshotWithCapacity(ctx context.Context, scope h
 	}
 	result.Requirements = descriptor.Requirements
 	workflow.Config.Plan.Enabled = descriptor.Gates.PlanEnabled
-	selection, err := s.projectRecordModel(ctx, source.project.Settings, source.models)
+	selection, err := p.deps.ProjectRecordModel(ctx, source.project.Settings, source.models)
 	if err != nil {
 		return result, err
 	}
@@ -339,11 +363,11 @@ func (s *Service) readPlacementSnapshotWithCapacity(ctx context.Context, scope h
 	}
 	result.Resolver = resolver
 	exposure := budget.CostExposure{SpriteInfrastructure: true, RunnerAPI: workflow.Config.Budget.EffectiveBillingMode() == config.BillingModeMetered}
-	decision, err := checkMonthlyBudget(ctx, nil, scope, exposure, false, now, s.config.TenantRepository)
+	decision, err := p.deps.CheckMonthlyBudget(ctx, scope, exposure, false, now)
 	if err != nil {
 		return result, err
 	}
-	continuation, err := checkMonthlyBudget(ctx, nil, scope, exposure, true, now, s.config.TenantRepository)
+	continuation, err := p.deps.CheckMonthlyBudget(ctx, scope, exposure, true, now)
 	if err != nil {
 		return result, err
 	}
@@ -356,7 +380,7 @@ func (s *Service) readPlacementSnapshotWithCapacity(ctx context.Context, scope h
 		if !decision.Allowed && (!continuation.Allowed || !row.admitted || slices.Contains([]string{"blocked", "backlog", "cancelled"}, strings.ToLower(row.candidate.State))) {
 			continue
 		}
-		issue, err := s.hydrateCanonicalWorkItemRecord(ctx, row.item, row.version)
+		issue, err := p.deps.HydrateCanonicalWorkItemRecord(ctx, row.item, row.version)
 		if err != nil {
 			return result, err
 		}
@@ -403,11 +427,11 @@ func (s *Service) readPlacementSnapshotWithCapacity(ctx context.Context, scope h
 			if r.Sprite {
 				continue
 			}
-			result.Local[id] += newPlacementCapacity().available(r, scope.Project, result.Requirements, requirement, now, false)
+			result.Local[id] += NewPlacementCapacity().Available(r, scope.Project, result.Requirements, requirement, now, false)
 		}
 		if placement.Mode != "sprites_only" {
 			for _, r := range result.Runners {
-				if !r.Sprite && localCapacity.available(r, scope.Project, result.Requirements, requirement, now, true) > 0 {
+				if !r.Sprite && localCapacity.Available(r, scope.Project, result.Requirements, requirement, now, true) > 0 {
 					result.LocalFree++
 					localAssigned[id] = true
 					break
@@ -425,7 +449,7 @@ func (s *Service) readPlacementSnapshotWithCapacity(ctx context.Context, scope h
 			continue
 		}
 		for _, r := range result.Runners {
-			if !r.Sprite || spriteCapacity.available(r, scope.Project, result.Requirements, requirement, now, true) == 0 {
+			if !r.Sprite || spriteCapacity.Available(r, scope.Project, result.Requirements, requirement, now, true) == 0 {
 				continue
 			}
 			counted[r.Enrollment] = true
@@ -490,7 +514,7 @@ func (s *Service) readPlacementSnapshotWithCapacity(ctx context.Context, scope h
 	result.Provisionable = max(result.SpriteTarget-result.SpriteFree-result.Pending, 0)
 	known := false
 	providerCapacity := 0
-	providerSlots := newPlacementCapacity()
+	providerSlots := NewPlacementCapacity()
 	for _, r := range result.Runners {
 		if !r.Sprite {
 			continue
@@ -514,18 +538,18 @@ func (s *Service) readPlacementSnapshotWithCapacity(ctx context.Context, scope h
 			if view.MaxConcurrent > 0 {
 				remaining = view.MaxConcurrent - view.Used
 				for _, prior := range spriteCapacity.accounts {
-					if sharedProviderAccount(prior, scopedProviderAccount{runnerID: r.RunnerID, Report: view.Report}) {
+					if runnerfleet.SharedProviderAccount(prior, runnerfleet.ProviderAccount{RunnerID: r.RunnerID, Report: view.Report}) {
 						remaining--
 					}
 				}
 				for _, prior := range providerSlots.accounts {
-					if sharedProviderAccount(prior, scopedProviderAccount{runnerID: r.RunnerID, Report: view.Report}) {
+					if runnerfleet.SharedProviderAccount(prior, runnerfleet.ProviderAccount{RunnerID: r.RunnerID, Report: view.Report}) {
 						remaining--
 					}
 				}
 			}
 			for range max(remaining, 0) {
-				providerSlots.accounts = append(providerSlots.accounts, scopedProviderAccount{runnerID: r.RunnerID, Report: view.Report})
+				providerSlots.accounts = append(providerSlots.accounts, runnerfleet.ProviderAccount{RunnerID: r.RunnerID, Report: view.Report})
 				providerCapacity++
 			}
 		}
@@ -541,10 +565,10 @@ func (s *Service) readPlacementSnapshotWithCapacity(ctx context.Context, scope h
 	return result, nil
 }
 
-var errClaimPlacementSnapshotRequired = errors.New("local-first claim placement requires a placement snapshot")
+var ErrClaimPlacementSnapshotRequired = errors.New("local-first claim placement requires a placement snapshot")
 
-func claimPlacementAllowed(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope, identity runnerstore.Identity, machine leasestore.Machine, plan hubrecords.NativeClaimPlan, overrides []tracker.NativeCapacityCandidate, workspace bool, now time.Time, snapshot *hubrecords.PlacementSnapshot) (bool, string, error) {
-	allowed, err := spriteAllocationRunnerAllowedFacts(ctx, r, scope, identity, machine, true)
+func (p *PlacementService) ClaimPlacementAllowed(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope, identity runnerstore.Identity, machine leasestore.Machine, plan hubrecords.NativeClaimPlan, overrides []tracker.NativeCapacityCandidate, workspace bool, now time.Time, snapshot *hubrecords.PlacementSnapshot) (bool, string, error) {
+	allowed, err := SpriteAllocationRunnerAllowedFacts(ctx, r, scope, identity, machine, true)
 	if err != nil {
 		return false, "", err
 	}
@@ -558,10 +582,10 @@ func claimPlacementAllowed(ctx context.Context, r tenantstore.Reader, scope hubs
 	if err != nil {
 		return false, "", err
 	}
-	if machine.SpriteName != machine.Hostname || !validSpritesSlug(machine.SpriteName) {
+	if machine.SpriteName != machine.Hostname || !sprites.ValidSlug(machine.SpriteName) {
 		return placement.Mode != "sprites_only", "Resolved placement " + placement.Mode + " governs local eligibility", nil
 	}
-	used, err := readPlacementSpriteUsage(ctx, r, now)
+	used, err := ReadPlacementSpriteUsage(ctx, r, now)
 	if err != nil {
 		return false, "", err
 	}
@@ -572,7 +596,7 @@ func claimPlacementAllowed(ctx context.Context, r tenantstore.Reader, scope hubs
 		return true, "Resolved placement " + placement.Mode + " permits Sprite runners", nil
 	}
 	if snapshot == nil {
-		return false, "", errClaimPlacementSnapshotRequired
+		return false, "", ErrClaimPlacementSnapshotRequired
 	}
 	id := tracker.WorkItemID(plan.Item.ID)
 	if snapshot.Local[id] > 0 {
@@ -591,8 +615,8 @@ func claimPlacementAllowed(ctx context.Context, r tenantstore.Reader, scope hubs
 				requirement = candidate.Requirement
 			}
 		}
-		for _, runner := range snapshot.Runners {
-			if !runner.Sprite && newPlacementCapacity().available(runner, scope.Project, snapshot.Requirements, requirement, now, false) > 0 {
+		for _, rview := range snapshot.Runners {
+			if !rview.Sprite && NewPlacementCapacity().Available(rview, scope.Project, snapshot.Requirements, requirement, now, false) > 0 {
 				return false, "Local-first placement has compatible free local capacity", nil
 			}
 		}
@@ -606,10 +630,10 @@ func claimPlacementAllowed(ctx context.Context, r tenantstore.Reader, scope hubs
 	return allowed, fmt.Sprintf("%s: ready Todo=%d, threshold=%d, local free=%d, Sprite used=%d, overflow slots=%d", reason, snapshot.ReadyTodo, placement.TodoThreshold, snapshot.LocalFree, used, placement.OverflowSlots), nil
 }
 
-func (s *Service) readOrganizationPlacementSnapshot(ctx context.Context, scope hubscope.NativeScope, now time.Time) (hubrecords.PlacementSnapshot, error) {
+func (p *PlacementService) ReadOrganizationPlacementSnapshot(ctx context.Context, scope hubscope.NativeScope, now time.Time) (hubrecords.PlacementSnapshot, error) {
 	result := hubrecords.PlacementSnapshot{Items: make(map[tracker.WorkItemID]providercapacity.Requirement), Local: make(map[tracker.WorkItemID]int)}
 	var placement policy.Placement
-	err := s.accessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
+	err := p.deps.AccessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
 		var err error
 		placement, _, err = readPlacementPolicy(ctx, r)
 		return err
@@ -620,7 +644,7 @@ func (s *Service) readOrganizationPlacementSnapshot(ctx context.Context, scope h
 	result.Policy = placement
 	var projects []corestore.Project
 	managed := map[tracker.ProjectID]bool{}
-	err = s.accessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
+	err = p.deps.AccessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
 		owner, ok := r.(postgres.SpriteReader)
 		if !ok {
 			return hubapi.NativeWorkItemStorageUnavailable()
@@ -683,19 +707,19 @@ func (s *Service) readOrganizationPlacementSnapshot(ctx context.Context, scope h
 		return strings.Compare(string(a.ID), string(b.ID))
 	})
 
-	capacity := newPlacementCapacity()
+	capacity := NewPlacementCapacity()
 	counted := make(map[string]bool)
 	for _, project := range projects {
 		projectScope := scope
 		projectScope.Project = project.ID
-		snapshot, err := s.readPlacementSnapshotWithCapacity(ctx, projectScope, now, nil, capacity, counted)
+		snapshot, err := p.readPlacementSnapshotWithCapacity(ctx, projectScope, now, nil, capacity, counted)
 		if err != nil {
 			return result, err
 		}
-		var allocation projectSpriteAllocation
-		err = s.accessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
+		var allocation ProjectSpriteAllocation
+		err = p.deps.AccessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
 			var err error
-			allocation, _, err = projectSpriteAllocationRecord(ctx, r, projectScope)
+			allocation, _, err = ProjectSpriteAllocationRecord(ctx, r, projectScope)
 			return err
 		})
 		if err != nil {
@@ -717,9 +741,9 @@ func (s *Service) readOrganizationPlacementSnapshot(ctx context.Context, scope h
 			}
 		}
 	}
-	err = s.accessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
+	err = p.deps.AccessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
 		var err error
-		result.SpriteUsed, err = readPlacementSpriteUsage(ctx, r, now)
+		result.SpriteUsed, err = ReadPlacementSpriteUsage(ctx, r, now)
 		return err
 	})
 	if err != nil {

@@ -1,4 +1,4 @@
-package hubserver
+package projectops
 
 import (
 	"context"
@@ -14,38 +14,64 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/conversation"
+	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/attachmentstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/projecticon"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-type setProjectIconRequest struct {
+type SetProjectIconRequest struct {
 	tracker.Mutation
 	Icon             projecticon.Icon `json:"icon"`
 	Content          []byte           `json:"content_base64,omitempty"`
 	ExpectedRevision tracker.Revision `json:"expected_revision,string"`
 }
 
-func (s *Service) setProjectIcon(c echo.Context) error {
-	var request setProjectIconRequest
+type IconDeps struct {
+	Repository               tenantstore.Repository
+	Clock                    func() time.Time
+	Icons                    attachment.IconStore
+	InvalidAPIRequest        func(c echo.Context, err error) error
+	NativeAPIError           func(c echo.Context, err error, attributes ...any) error
+	OperationID              func(scope hubscope.NativeScope, method, suffix string) string
+	NativeCommandReplay      func(ctx context.Context, scope hubscope.NativeScope, operation, key string, input any) (json.RawMessage, bool, error)
+	ReadProjectRecord        func(ctx context.Context, scope hubscope.NativeScope) (projectstore.Record, error)
+	ProjectIntegrationRecord func(record projectstore.Record) any
+	RequireFeatureRecord     func(ctx context.Context, w tenantstore.Writer, feature string, now time.Time) error
+	TenantReceiptMutation    func(ctx context.Context, scope hubscope.NativeScope, operation string, mutation tracker.Mutation, input any, value any, write func(tenantstore.Writer) error) (json.RawMessage, error)
+	AuthorizeAccessScope     func(ctx context.Context, r accessstore.Reader, scope hubscope.NativeScope, write bool) error
+	AttachmentQuotaLimit     func(ctx context.Context, r tenantstore.Reader) (int64, error)
+}
+
+type IconService struct {
+	deps IconDeps
+}
+
+func NewIcon(deps IconDeps) *IconService {
+	return &IconService{deps: deps}
+}
+
+func (s *IconService) SetProjectIcon(c echo.Context) error {
+	var request SetProjectIconRequest
 	if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
-		return s.invalidAPIRequest(c, err)
+		return s.deps.InvalidAPIRequest(c, err)
 	}
 	scope := hubscope.NativeRequestScope(c)
 	scope.RequireHostedAdmin = true
-	raw, err := s.setProjectIconCommand(c.Request().Context(), scope, request)
+	raw, err := s.SetProjectIconCommand(c.Request().Context(), scope, request)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.deps.NativeAPIError(c, err)
 	}
 	return c.JSONBlob(http.StatusOK, raw)
 }
 
-func (s *Service) setProjectIconCommand(ctx context.Context, scope hubscope.NativeScope, request setProjectIconRequest) (json.RawMessage, error) {
+func (s *IconService) SetProjectIconCommand(ctx context.Context, scope hubscope.NativeScope, request SetProjectIconRequest) (json.RawMessage, error) {
 	scope.RequireHostedAdmin = true
 	if scope.Credential.Hosted == nil && scope.Credential.Scope != hubapi.APIScopeAdmin {
 		return nil, &hubapi.NativeError{Code: "forbidden", Message: "Project administration is required", Status: http.StatusForbidden, PublicMessage: true}
@@ -57,8 +83,8 @@ func (s *Service) setProjectIconCommand(ctx context.Context, scope hubscope.Nati
 		}
 		request.Content = normalized
 	}
-	options := hubapi.NativeCommandOptions{OperationID: projectOperationID(scope, "PUT", "/icon"), Feature: "collaboration"}
-	if raw, found, err := s.nativeCommandReplay(ctx, scope, options.OperationID, request.IdempotencyKey, request); found || err != nil {
+	options := hubapi.NativeCommandOptions{OperationID: s.deps.OperationID(scope, "PUT", "/icon"), Feature: "collaboration"}
+	if raw, found, err := s.deps.NativeCommandReplay(ctx, scope, options.OperationID, request.IdempotencyKey, request); found || err != nil {
 		return raw, err
 	}
 	if request.ExpectedRevision <= 0 {
@@ -71,7 +97,7 @@ func (s *Service) setProjectIconCommand(ctx context.Context, scope hubscope.Nati
 	if err := icon.Validate(); err != nil {
 		return nil, hubapi.NativePublicInvalid(err.Error())
 	}
-	current, err := s.readProjectRecord(ctx, scope)
+	current, err := s.deps.ReadProjectRecord(ctx, scope)
 	if err != nil {
 		return nil, err
 	}
@@ -81,10 +107,7 @@ func (s *Service) setProjectIconCommand(ctx context.Context, scope hubscope.Nati
 	var record *attachment.Metadata
 	if icon.Kind == "image" {
 		content := request.Content
-		store := s.config.Icons
-		if s.hostedShared() {
-			store = s.config.Hosted.SharedEntry.Icons
-		}
+		store := s.deps.Icons
 		if store == nil {
 			return nil, hubapi.NativePublicInvalid("Image storage is unavailable")
 		}
@@ -101,10 +124,10 @@ func (s *Service) setProjectIconCommand(ctx context.Context, scope hubscope.Nati
 	}
 	current.Settings.Icon = icon
 	current.Settings.Revision++
-	value := projectIntegrationRecord(current)
+	value := s.deps.ProjectIntegrationRecord(current)
 	applied := false
-	raw, err := s.tenantReceiptMutation(ctx, scope, options.OperationID, request.Mutation, request, value, func(w tenantstore.Writer) error {
-		if err := hubapi.FromFeatureError(s.database.plansService().RequireFeatureRecord(ctx, w, "collaboration", s.config.Clock())); err != nil {
+	raw, err := s.deps.TenantReceiptMutation(ctx, scope, options.OperationID, request.Mutation, request, value, func(w tenantstore.Writer) error {
+		if err := hubapi.FromFeatureError(s.deps.RequireFeatureRecord(ctx, w, "collaboration", s.deps.Clock())); err != nil {
 			return err
 		}
 		latest, err := w.ProjectMetadata(ctx, scope.Project)
@@ -115,7 +138,7 @@ func (s *Service) setProjectIconCommand(ctx context.Context, scope hubscope.Nati
 			return hubapi.NativeConflict(tracker.Revision(latest.Settings.Revision))
 		}
 		if latest.Settings.Icon.Kind == "image" {
-			if err := w.DeleteIconAttachment(ctx, scope.Project, latest.Settings.Icon.ImageKey, s.config.Clock()); err != nil {
+			if err := w.DeleteIconAttachment(ctx, scope.Project, latest.Settings.Icon.ImageKey, s.deps.Clock()); err != nil {
 				return err
 			}
 		}
@@ -131,17 +154,17 @@ func (s *Service) setProjectIconCommand(ctx context.Context, scope hubscope.Nati
 	return raw, err
 }
 
-func (s *Service) accountProjectIcon(ctx context.Context, scope hubscope.NativeScope, record attachment.Metadata) error {
-	return s.config.TenantRepository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
-		if err := s.authorizeAccessScope(ctx, w, scope, true); err != nil {
+func (s *IconService) accountProjectIcon(ctx context.Context, scope hubscope.NativeScope, record attachment.Metadata) error {
+	return s.deps.Repository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+		if err := s.deps.AuthorizeAccessScope(ctx, w, scope, true); err != nil {
 			return err
 		}
-		return s.createIconAttachment(ctx, w, scope, record)
+		return s.CreateIconAttachment(ctx, w, scope, record)
 	})
 }
 
-func (s *Service) createIconAttachment(ctx context.Context, w tenantstore.Writer, scope hubscope.NativeScope, record attachment.Metadata) error {
-	limit, err := s.attachmentQuotaLimit(ctx, w)
+func (s *IconService) CreateIconAttachment(ctx context.Context, w tenantstore.Writer, scope hubscope.NativeScope, record attachment.Metadata) error {
+	limit, err := s.deps.AttachmentQuotaLimit(ctx, w)
 	if err != nil {
 		return err
 	}
@@ -155,15 +178,15 @@ func (s *Service) createIconAttachment(ctx context.Context, w tenantstore.Writer
 	if !usage.Allowed {
 		return &hostedplans.LimitError{Resource: "collaboration_bytes", Allowance: limit, Consumption: usage.Used}
 	}
-	record.ProjectID, record.Uploader, record.CreatedAt = string(scope.Project), scope.Credential.ID, s.config.Clock()
+	record.ProjectID, record.Uploader, record.CreatedAt = string(scope.Project), scope.Credential.ID, s.deps.Clock()
 	return w.CreateAttachment(ctx, attachmentstore.Record{OrganizationID: scope.Organization, Metadata: record, Kind: "attachment", Retention: "organization"})
 }
 
-func (s *Service) cleanupProjectIcon(ctx context.Context, scope hubscope.NativeScope, id string, err error) error {
+func (s *IconService) cleanupProjectIcon(ctx context.Context, scope hubscope.NativeScope, id string, err error) error {
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	defer cancel()
-	deleteErr := s.config.TenantRepository.WriteTenant(cleanup, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
-		return w.DeleteIconAttachment(cleanup, scope.Project, id, s.config.Clock())
+	deleteErr := s.deps.Repository.WriteTenant(cleanup, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+		return w.DeleteIconAttachment(cleanup, scope.Project, id, s.deps.Clock())
 	})
 	if deleteErr != nil {
 		return errors.Join(err, fmt.Errorf("tombstone uncommitted project icon: %w", deleteErr))
