@@ -18,6 +18,7 @@ import (
 // repeats every backoff, so a line per attempt buries everything else in the
 // runner log.
 func TestConversationControlPollWarnsOncePerMinute(t *testing.T) {
+	t.Parallel()
 	warnings := captureWarnings(t)
 
 	hub, execution := newConversationHub(t)

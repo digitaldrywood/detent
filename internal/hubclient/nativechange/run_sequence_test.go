@@ -15,6 +15,7 @@ import (
 )
 
 func TestSSHCheckpointRefusesCachedDiffAfterHeadMoves(t *testing.T) {
+	t.Parallel()
 	for _, staged := range []bool{false, true} {
 		t.Run(map[bool]string{false: "checkpoint diff", true: "already stored finish diff"}[staged], func(t *testing.T) {
 			h := newNativeChangeHub(t, true)
@@ -84,6 +85,7 @@ func TestSSHCheckpointRefusesCachedDiffAfterHeadMoves(t *testing.T) {
 }
 
 func TestCheckpointDoesNotCaptureAnOlderDiffHead(t *testing.T) {
+	t.Parallel()
 	h := newNativeChangeHub(t, true)
 	issue := h.createInProgress(t, "Resume after publishing the next phase")
 	h.claim(t, issue.ID)
@@ -120,6 +122,7 @@ func TestCheckpointDoesNotCaptureAnOlderDiffHead(t *testing.T) {
 }
 
 func TestCaptureDiffRejectsPreviousHead(t *testing.T) {
+	t.Parallel()
 	oldHead, finalizedHead := nativeChangeFixtureHead("a"), nativeChangeFixtureHead("b")
 	for _, available := range []bool{false, true} {
 		t.Run(map[bool]string{false: "capture unavailable", true: "merge advanced the head"}[available], func(t *testing.T) {
@@ -147,6 +150,7 @@ func TestCaptureDiffRejectsPreviousHead(t *testing.T) {
 }
 
 func TestFinalDiffFallbackRequiresCommitSource(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name     string
 		commit   bool
@@ -189,6 +193,7 @@ func TestFinalDiffFallbackRequiresCommitSource(t *testing.T) {
 }
 
 func TestEmptyReworkRequiresMatchingPhaseReceiptOrBundle(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, phase string
 		sameHead    bool
@@ -228,6 +233,7 @@ func TestEmptyReworkRequiresMatchingPhaseReceiptOrBundle(t *testing.T) {
 }
 
 func TestNativePublicationRetainsSourceAfterRunProgress(t *testing.T) {
+	t.Parallel()
 	for _, progress := range []bool{false, true} {
 		t.Run(map[bool]string{false: "gate passed", true: "progress after final diff"}[progress], func(t *testing.T) {
 			h := newNativeChangeHub(t, true)
@@ -273,6 +279,7 @@ func TestNativePublicationRetainsSourceAfterRunProgress(t *testing.T) {
 }
 
 func TestDeferredNativePublisherDoesNotReuseIdentity(t *testing.T) {
+	t.Parallel()
 	for _, reason := range []string{"dispatch_deferred", "provider_capacity_unavailable"} {
 		t.Run(reason, func(t *testing.T) {
 			h := newNativeChangeHub(t, true)

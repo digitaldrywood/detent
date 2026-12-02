@@ -60,8 +60,9 @@ def core_share(budget, total):
     return max(1, (os.cpu_count() or 1) * budget // total)
 
 
-def step_environment(budget, total):
-    env = dict(os.environ, TEST_PROCS=str(budget), GOMAXPROCS=str(core_share(budget, total)))
+def step_environment(step, budget, total):
+    cores = (os.cpu_count() or 1) if step == "race" else core_share(budget, total)
+    env = dict(os.environ, TEST_PROCS=str(budget), GOMAXPROCS=str(cores))
     env["GOFLAGS"] = shlex.join([*shlex.split(env.get("GOFLAGS", "")), f"-p={budget}"])
     return env
 
@@ -72,7 +73,7 @@ def run_step(step, budget, total, directory):
     with (directory / f"{step}.log").open("w") as log:
         try:
             command = ["bash", "scripts/check-release.sh", str(budget), step]
-            env = step_environment(budget, total)
+            env = step_environment(step, budget, total)
             result = subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT,
                                     check=False).returncode
         except (OSError, ValueError) as error:

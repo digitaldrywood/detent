@@ -203,6 +203,7 @@ func TestNativeExecutionRecordUsage(t *testing.T) {
 }
 
 func TestNativeUsageBudgetRefusalKeepsTurnLive(t *testing.T) {
+	t.Parallel()
 	for _, batched := range []bool{false, true} {
 		name := "single event"
 		if batched {

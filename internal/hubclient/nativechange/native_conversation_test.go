@@ -311,6 +311,7 @@ func (h *conversationHub) controlResult(key string) (runner.ConversationTurnEven
 // rather than sleeping keeps the proof exact: a loop that kept retrying never
 // closes the channel.
 func TestNativeBindConversationMapsErrors(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name   string
 		status int
@@ -338,6 +339,7 @@ func TestNativeBindConversationMapsErrors(t *testing.T) {
 }
 
 func TestNativeConversationControlCheckRejectsLostLease(t *testing.T) {
+	t.Parallel()
 	hub, execution := newConversationHub(t)
 	session, err := execution.BindConversation(t.Context(), runner.ConversationCapabilities{Steer: true}, "")
 	if err != nil {
@@ -380,6 +382,7 @@ func TestNativeConversationControlCheckRejectsLostLease(t *testing.T) {
 }
 
 func TestNativeConversationDeclinesQuestionsTheHubDropped(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name   string
 		script func(*conversationHub)
@@ -436,6 +439,7 @@ func TestNativeConversationDeclinesQuestionsTheHubDropped(t *testing.T) {
 }
 
 func TestNativeBindConversationDoesNotHoldTheRun(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name    string
 		script  func(*conversationHub)
@@ -530,6 +534,7 @@ func TestNativeConversationBindsBeforeProviderStart(t *testing.T) {
 }
 
 func TestNativeBindConversationSendsTheResumeThread(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name   string
 		thread string
@@ -558,6 +563,7 @@ func TestNativeBindConversationSendsTheResumeThread(t *testing.T) {
 // must be posted before the turn's end, however late its waiter runs.
 
 func TestNativeConversationResumeMode(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name     string
 		body     string

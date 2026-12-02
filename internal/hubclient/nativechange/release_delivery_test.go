@@ -14,6 +14,7 @@ import (
 )
 
 func TestReleaseDeliveryLandingTarget(t *testing.T) {
+	t.Parallel()
 	for _, name := range []string{"ordinary source", "release delivery", "stale association", "stale base", "unreviewed delivery"} {
 		t.Run(name, func(t *testing.T) {
 			version := tracker.ChangeVersion{ID: "version_release", ChangeID: "change_release", ChangeVersionInput: tracker.ChangeVersionInput{BaseSHA: strings.Repeat("a", 40), HeadSHA: strings.Repeat("b", 40), Repository: "https://github.com/example-org/example-project", External: &tracker.ChangeExternalReference{Provider: "github", ID: "7", URL: "https://github.com/example-org/example-project/pull/7"}}}

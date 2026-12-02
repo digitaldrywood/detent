@@ -37,6 +37,7 @@ TEST_PROCS ?= 4
 GOMAXPROCS ?= $(TEST_PROCS)
 export GOMAXPROCS
 TEST_TIMEOUT ?= 10m
+RACE_TEST_TIMEOUT ?= 30m
 GO_TEST := env -u DETENT_API_TOKEN go test -p $(TEST_PROCS) -timeout=$(TEST_TIMEOUT)
 GOLANGCI_LINT_VERSION_FILE := .golangci-version
 GOLANGCI_LINT_VERSION := $(shell cat $(GOLANGCI_LINT_VERSION_FILE))
@@ -176,7 +177,7 @@ test-fast: generate-docs
 	$(GO_TEST) -short -timeout=10m ./...
 
 test-race: generate-docs
-	$(GO_TEST) -short -race -timeout=30m ./...
+	$(GO_TEST) -short -race -timeout=$(RACE_TEST_TIMEOUT) ./...
 
 test-cover:
 	@mkdir -p tmp

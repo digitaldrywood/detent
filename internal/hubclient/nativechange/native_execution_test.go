@@ -31,6 +31,7 @@ import (
 )
 
 func TestPreparedPublicationRequiresCurrentCompletion(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name         string
 		head         string
@@ -107,6 +108,7 @@ func TestPreparedPublicationRequiresCurrentCompletion(t *testing.T) {
 }
 
 func TestRecordSourceValidationInitialRuntimeUsesValidationPhase(t *testing.T) {
+	t.Parallel()
 	fallback := time.Now().UTC()
 	for _, test := range []struct {
 		name       string
@@ -299,6 +301,7 @@ func testNativeUnresponsiveRetirementStopsRenewal(t *testing.T, providerFailure,
 }
 
 func TestNativeClaimLossReleasesStoppedWorker(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name           string
 		cleanupFailure bool
@@ -703,6 +706,7 @@ func TestPreProviderCancellationRecordsReleaseReason(t *testing.T) {
 }
 
 func TestNativeLeaseRenewalRequiresActiveWork(t *testing.T) {
+	t.Parallel()
 	identity, err := procgroup.Inspect(&exec.Cmd{Process: &os.Process{Pid: os.Getpid()}})
 	if err != nil {
 		t.Fatal(err)
@@ -1027,6 +1031,7 @@ func TestNativeLeaseRenewalRequiresActiveWork(t *testing.T) {
 }
 
 func TestNativeLandingClosesWorkersBeforeFinishing(t *testing.T) {
+	t.Parallel()
 	h := newNativeChangeHub(t, true)
 	issue := h.createInProgress(t, "Retire the landing worker")
 	h.claim(t, issue.ID)
@@ -1058,6 +1063,7 @@ func TestNativeLandingClosesWorkersBeforeFinishing(t *testing.T) {
 }
 
 func TestNativePublicationFailureReleasesMovedItem(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name, state string
 		revoked     bool
@@ -1136,6 +1142,7 @@ func TestNativePublicationFailureReleasesMovedItem(t *testing.T) {
 }
 
 func TestNativeRejectedCompletionReleasesClaim(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct{ name, category, fault string }{
 		{"event", "event_validation", ""}, {"runtime", "runtime_validation", ""},
 		{"execution", "execution_validation", ""}, {"owner", "owner_validation", ""},
@@ -1243,6 +1250,7 @@ func TestNativeRejectedCompletionReleasesClaim(t *testing.T) {
 }
 
 func TestNativeFailedReportCorrectsSessionUsage(t *testing.T) {
+	t.Parallel()
 	h := newNativeChangeHubTransport(t, "In Review", []tracker.NativeState{
 		{Name: "In Progress", Dispatchable: true, Transitions: []string{"Done"}},
 		{Name: "Done", Terminal: true},
@@ -1280,6 +1288,7 @@ func TestNativeFailedReportCorrectsSessionUsage(t *testing.T) {
 }
 
 func TestNativeUsageRejectionKeepsCompletionEvidence(t *testing.T) {
+	t.Parallel()
 	overlap := tracker.UsageOverlap{Provider: "codex", Model: "test"}
 	for _, test := range []struct {
 		name      string
@@ -1366,6 +1375,7 @@ func testNativeUsageRejectionKeepsCompletionEvidence(t *testing.T, refused track
 }
 
 func TestNativeTerminalReleaseOutlivesSpentCompletionBudget(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name   string
 		worker bool
@@ -1432,6 +1442,7 @@ func TestNativeTerminalReleaseOutlivesSpentCompletionBudget(t *testing.T) {
 }
 
 func TestNativeRejectedReviewCheckpointReleasesClaim(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name      string
 		field     string
@@ -1619,6 +1630,7 @@ func TestNativeRejectedReviewCheckpointReleasesClaim(t *testing.T) {
 }
 
 func TestNativeDeterministicCompletionReleasesCapacity(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name           string
 		observed       bool
@@ -2173,6 +2185,7 @@ func TestNativeExecutionTransportKeepsCurrentWorker(t *testing.T) {
 }
 
 func TestRuntimeFlushPreservesNewerBufferedEvidence(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name        string
 		observation tracker.NativeRuntimeObservation
@@ -2278,6 +2291,7 @@ func TestNativeCacheWaitRuntimeRecovery(t *testing.T) {
 }
 
 func TestCompletedAttemptSurvivesHubOutage(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		status    int
 		published bool

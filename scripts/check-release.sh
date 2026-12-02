@@ -25,13 +25,13 @@ if [ "$#" -gt 1 ]; then
         race)
             trap cleanup_disposable_postgres EXIT
             start_disposable_postgres release 1024
-            make -o generate-docs test-race TEST_PROCS="$procs"
+            make -o generate-docs test-race TEST_PROCS="$procs" RACE_TEST_TIMEOUT=15m
             ;;
         subprocess-lifecycle) env -u DETENT_API_TOKEN go test -race ./internal/claudecode ./internal/codex -run '^(TestRunTurnCancellationKillsChildProcessGroup|TestRunTurnDetectsExitedParentWithInheritedStdout|TestLocalTransportCloseKillsChildProcessGroup|TestLocalTransportReapsChildAfterParentExits)$' -count=20 -timeout=5m ;;
         full)
             trap cleanup_disposable_postgres EXIT
             start_disposable_postgres release 1024
-            make -o generate-docs test TEST_PROCS="$procs" TEST_TIMEOUT=60m
+            make -o generate-docs test TEST_PROCS="$procs" TEST_TIMEOUT=20m
             ;;
         security) make security ;;
         browser)

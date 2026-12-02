@@ -69,6 +69,7 @@ func (s *archivedRunDetails) ReadDetail(_ context.Context, organization string, 
 }
 
 func TestNativeArchiveBackedUsagePublication(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name                         string
 		buffered, lostAcknowledgment bool
@@ -288,6 +289,7 @@ func TestNativeObservationDetailBatches(t *testing.T) {
 }
 
 func TestNativeOversizedStepReceipt(t *testing.T) {
+	t.Parallel()
 	for _, size := range []int{100, 400000, 500000} {
 		t.Run(strconv.Itoa(size), func(t *testing.T) {
 			h := newNativeChangeHub(t)

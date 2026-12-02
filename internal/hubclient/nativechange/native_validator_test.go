@@ -33,6 +33,7 @@ import (
 )
 
 func TestLargeValidatorPublicationUsesLiveFence(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name  string
 		stale bool
@@ -213,6 +214,7 @@ func TestLargeValidatorPublicationUsesLiveFence(t *testing.T) {
 }
 
 func TestNativePrepareReviewAcrossAttempts(t *testing.T) {
+	t.Parallel()
 	for _, outcome := range []string{"audit publication failed", "succeeded"} {
 		t.Run(outcome, func(t *testing.T) {
 			h := newNativeChangeHub(t, true)
@@ -386,6 +388,7 @@ func TestNativePrepareReviewAcrossAttempts(t *testing.T) {
 }
 
 func TestRecordValidatorRecoversCommittedLegacyReview(t *testing.T) {
+	t.Parallel()
 	h := newNativeChangeHub(t, true)
 	previousPolicy := h.descriptor.ID
 	h.descriptor.Gates.Validator = true
@@ -521,6 +524,7 @@ func TestRecordValidatorRecoversCommittedLegacyReview(t *testing.T) {
 }
 
 func TestRecordedValidatorRequiresExactPublication(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name    string
 		change  func(*tracker.ChangeDetail, *gate.ValidatorResult)
@@ -561,6 +565,7 @@ func TestRecordedValidatorRequiresExactPublication(t *testing.T) {
 }
 
 func TestSourceReviewNoChangeRefusalReturnsRework(t *testing.T) {
+	t.Parallel()
 	base := strings.Repeat("a", 40)
 	moved := strings.Repeat("b", 40)
 	cases := []struct {

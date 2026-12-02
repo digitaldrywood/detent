@@ -18,6 +18,7 @@ func TestNativeSourceResumesWithoutPreviousRuntime(t *testing.T) {
 }
 
 func TestRunnerRecoveredSource(t *testing.T) {
+	t.Parallel()
 	scenariotest.Run(t, []scenariotest.Scenario{
 		{Name: "Rework receives current Change discussion", Rework: true, Commit: true, WantChanged: true, WantState: "Human Review", WantChanges: 1},
 		{Name: "Rework receives formal requested changes", Rework: true, Formal: true, Commit: true, WantChanged: true, WantState: "Human Review", WantChanges: 1},

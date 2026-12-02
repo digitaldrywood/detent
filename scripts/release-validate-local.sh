@@ -15,7 +15,11 @@ repository="$(gh repo view --json nameWithOwner --jq .nameWithOwner)"
 project="${DETENT_VALIDATE_PROJECT:-${repository#*/}}"
 config_args=()
 if [ -n "${DETENT_VALIDATE_CONFIG:-}" ]; then config_args=(--config "$DETENT_VALIDATE_CONFIG"); fi
-procs="${TEST_PROCS:-4}"
+default_procs=4
+if cpus="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null)" && [[ "$cpus" =~ ^[0-9]+$ ]] && [ "$cpus" -ge 16 ]; then
+  default_procs=8
+fi
+procs="${TEST_PROCS:-$default_procs}"
 export GOCACHE="${DETENT_VALIDATE_GOCACHE:-$HOME/.cache/detent-validate/go-build}"
 mkdir -p "$GOCACHE"
 context=scheduled-full-ci

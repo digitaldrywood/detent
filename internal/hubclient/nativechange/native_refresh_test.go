@@ -22,6 +22,7 @@ import (
 )
 
 func TestNativeStateRefreshOversizedIssuePages(t *testing.T) {
+	t.Parallel()
 	for _, state := range []string{"Todo", "Human Review"} {
 		t.Run(state, func(t *testing.T) {
 			items := make([]tracker.NativeIssue, 182)
@@ -282,6 +283,7 @@ func TestNativeRefreshOversizedRecordedAttempt(t *testing.T) {
 }
 
 func TestNativeRecoveryDoesNotReassembleEvidence(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"complete", "foreign item", "foreign project", "changed snapshot", "repeated offset", "early end", "corrupt bytes", "denied continuation", "unbounded response"} {
 		t.Run(mode, func(t *testing.T) {
 			want := tracker.NativeRecovery{Issue: tracker.NativeIssue{NativeReference: tracker.NativeReference{OrganizationID: "org_test", ProjectID: "prj_test", WorkItemID: "wi_test"}, Body: strings.Repeat("界<", 90_000)}}
@@ -357,6 +359,7 @@ func TestNativeRecoveryDoesNotReassembleEvidence(t *testing.T) {
 }
 
 func TestNativeRecoveryRequiredBodyFragments(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"complete", "changed revision", "foreign item", "foreign project", "changed digest", "repeated offset", "early end", "corrupt bytes", "denied continuation", "oversized record", "missing reference"} {
 		t.Run(mode, func(t *testing.T) {
 			body := strings.Repeat("<", 153<<10) + strings.Repeat("界", 20<<10)
@@ -444,6 +447,7 @@ func TestNativeRecoveryRequiredBodyFragments(t *testing.T) {
 }
 
 func TestNativeRecoveryMixedHubVersions(t *testing.T) {
+	t.Parallel()
 	for _, large := range []bool{false, true} {
 		t.Run(strconv.FormatBool(large), func(t *testing.T) {
 			issue := tracker.NativeIssue{NativeReference: tracker.NativeReference{OrganizationID: "org_test", ProjectID: "prj_test", WorkItemID: "wi_test"}, Body: "exact source"}

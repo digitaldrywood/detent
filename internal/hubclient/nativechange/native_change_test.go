@@ -569,6 +569,7 @@ func nativeChangeDiff(head string, files ...string) runner.AttemptDiffSource {
 // reports for the orchestrator to move the item on.
 
 func TestNativeExecutionResumedVersionPublication(t *testing.T) {
+	t.Parallel()
 	for _, refusal := range []bool{false, true} {
 		t.Run(fmt.Sprintf("refusal=%t", refusal), func(t *testing.T) {
 			h := newNativeChangeHub(t, true)
@@ -728,6 +729,7 @@ func TestNativeExecutionResumedVersionPublication(t *testing.T) {
 }
 
 func TestNativeExecutionSettlesBeforeFinishing(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name           string
 		outage         bool
@@ -928,6 +930,7 @@ func TestNativeExecutionSettlesBeforeFinishing(t *testing.T) {
 // to review; a run that commits nothing opens none and the item leaves the
 // dispatchable set, so the claim offers it no more.
 func TestNativeRunnerOpensChangeAndLeavesDispatch(t *testing.T) {
+	t.Parallel()
 	scenariotest.Run(t, []scenariotest.Scenario{
 		{Name: "uncommitted edits", Dirty: true, WantNone: true, WantState: "In Progress"},
 		{Name: "late host conflict continues to resolved publication and landing", Rework: true, Formal: true, Staged: true, LateConflict: true, Land: true, WantChanged: true, WantState: "Merging", WantChanges: 1},

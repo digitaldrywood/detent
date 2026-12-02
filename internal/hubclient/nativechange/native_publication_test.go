@@ -28,6 +28,7 @@ import (
 )
 
 func TestDetachedPublicationStopsOnLeaseLoss(t *testing.T) {
+	t.Parallel()
 	for _, route := range []string{"phases", "progress", "events", "diff", "pending checkpoint"} {
 		event := route == "events" || route == "pending checkpoint"
 		finishing := event || route == "diff"
@@ -241,6 +242,7 @@ func (h publicationRenewalHost) RenewExecution(context.Context, tracker.NativeLe
 }
 
 func TestReviewCheckpointRetriesItsRunDataFence(t *testing.T) {
+	t.Parallel()
 	for _, step := range []string{"review", "validator"} {
 		t.Run(step, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -308,6 +310,7 @@ func TestReviewCheckpointRetriesItsRunDataFence(t *testing.T) {
 }
 
 func TestCheckpointDiffRecoversBeforeItsEventIsPublished(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name         string
 		readStatus   int
@@ -584,6 +587,7 @@ func TestCheckpointDiffRecoversBeforeItsEventIsPublished(t *testing.T) {
 }
 
 func TestRunnerSessionStartSurvivesHubOutageWithSameFence(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name    string
 		ttl     time.Duration
@@ -692,6 +696,7 @@ func TestRunnerSessionStartSurvivesHubOutageWithSameFence(t *testing.T) {
 }
 
 func TestFinalDiffAndCompletionSurviveHubOutage(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, outcome  string
 		expire, revoke bool
@@ -938,6 +943,7 @@ func TestFinalDiffAndCompletionSurviveHubOutage(t *testing.T) {
 }
 
 func TestCheckpointDiffUploadBudgetExcludesLocalCapture(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		start := time.Now()
 		descriptor := clientTestPolicy()

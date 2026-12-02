@@ -17,6 +17,7 @@ import (
 )
 
 func TestNativePostDiffFailureClearsOperationPending(t *testing.T) {
+	t.Parallel()
 	h := newNativeChangeHub(t, true)
 	issue := h.createInProgress(t, "Diff diagnostics")
 	h.claim(t, issue.ID)
@@ -51,6 +52,7 @@ func TestNativePostDiffFailureClearsOperationPending(t *testing.T) {
 }
 
 func TestNativeDiagnosticOwner(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 10, 9, 13, 20, 0, 0, time.UTC)
 	source := &NativeConnector{}
 	s := &executionAuthority{now: func() time.Time { return now }, leaseTTL: time.Minute}

@@ -23,6 +23,7 @@ import (
 )
 
 func TestNativeExecutionRetainedRecoveryEvidence(t *testing.T) {
+	t.Parallel()
 	h := newNativeChangeHub(t, true)
 	cfg := config.Default()
 	cfg.Tracker.Kind = config.TrackerHubNative

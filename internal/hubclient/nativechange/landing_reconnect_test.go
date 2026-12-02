@@ -8,6 +8,7 @@ import (
 )
 
 func TestReconnectPreservesLandingWithoutWorkflowWrites(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct{ name, from, target string }{
 		{name: "source state", from: "Merging"},
 		{name: "destination state", target: "In Progress"},
