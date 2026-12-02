@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,6 +20,18 @@ import (
 	"github.com/digitaldrywood/detent/internal/workspace"
 	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
 	"github.com/digitaldrywood/detent/internal/workspace/internal/gitfixture"
+)
+
+type keySeed struct {
+	once sync.Once
+	dir  string
+	err  error
+}
+
+var (
+	sshKeySeed         keySeed
+	gpgUnprotectedSeed keySeed
+	gpgProtectedSeed   keySeed
 )
 
 func TestLocalGitNativeWorkDisablesTrackedHooks(t *testing.T) {
@@ -70,12 +84,9 @@ func TestLocalGitNativeWorkDisablesTrackedHooks(t *testing.T) {
 		{name: "signed replay landing", signed: true, gpg: "working", landingMethod: "rebase"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			home := t.TempDir()
-			t.Setenv("HOME", home)
-			t.Setenv("XDG_CONFIG_HOME", home)
-			t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(home, ".gitconfig"))
-			t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
-			t.Setenv("GNUPGHOME", filepath.Join(home, "gnupg"))
+			gnupgHome := filepath.Join(home, "gnupg")
 			source := gitfixture.SourceRepo(t)
 			remote := gitfixture.BareRemote(t)
 			gitfixture.Git(t, source, "remote", "add", "origin", remote)
@@ -118,10 +129,7 @@ func TestLocalGitNativeWorkDisablesTrackedHooks(t *testing.T) {
 			gitfixture.Git(t, source, "config", "user.name", "Native Author")
 			gitfixture.Git(t, source, "config", "user.email", "native@example.com")
 			if test.signed && test.gpg == "" {
-				signer := filepath.Join(t.TempDir(), "signing-key")
-				if output, err := exec.CommandContext(t.Context(), "ssh-keygen", "-t", "ed25519", "-N", "", "-f", signer).CombinedOutput(); err != nil {
-					t.Fatalf("create signing fixture: %v: %s", err, output)
-				}
+				signer := copySSHSigningSeed(t, t.TempDir())
 				public, err := os.ReadFile(signer + ".pub")
 				if err != nil {
 					t.Fatal(err)
@@ -159,7 +167,7 @@ func TestLocalGitNativeWorkDisablesTrackedHooks(t *testing.T) {
 			pinentry := filepath.Join(home, "pinentry-called")
 			var signerReady net.Listener
 			if test.gpg != "" {
-				signerReady = configureGPGCommitFixture(t, source, test.gpg, pinentry)
+				signerReady = configureGPGCommitFixture(t, source, gnupgHome, test.gpg, pinentry)
 			}
 			if test.gpgsign != "" {
 				gitfixture.Git(t, source, "config", "commit.gpgsign", test.gpgsign)
@@ -227,7 +235,8 @@ func TestLocalGitNativeWorkDisablesTrackedHooks(t *testing.T) {
 				proof := strings.TrimSpace(gitfixture.Git(t, info.Path, "commit-tree", "-S", "HEAD^{tree}", "-p", "HEAD", "-m", "test: startup signing"))
 				assertRunnerCommitPolicy(t, info.Path, proof, "Native Author <native@example.com>", true)
 				cmd := exec.CommandContext(t.Context(), "gpgconf", "--kill", "gpg-agent")
-				cmd.Dir = os.Getenv("GNUPGHOME")
+				cmd.Dir = gnupgHome
+				cmd.Env = withEnv(os.Environ(), "GNUPGHOME", gnupgHome)
 				if output, err := cmd.CombinedOutput(); err != nil {
 					t.Fatalf("make isolated signer unavailable: %v: %s", err, output)
 				}
@@ -362,7 +371,7 @@ func TestLocalGitNativeWorkDisablesTrackedHooks(t *testing.T) {
 				t.Fatalf("signing invoked pinentry: %v", err)
 			}
 			if test.signerLost && test.lossAt == "checkpoint" {
-				warmGPGCommitFixture(t, os.Getenv("GNUPGHOME"))
+				warmGPGCommitFixture(t, gnupgHome)
 				gitfixture.WriteFile(t, info.Path, "restored.md", "restored signing\n")
 				gitfixture.Git(t, info.Path, "add", "restored.md")
 				if _, err := owner.FinalizeNativeWork(t.Context(), info, issue, owned); err != nil {
@@ -395,21 +404,19 @@ func assertRunnerCommitPolicy(t *testing.T, path, head, identity string, signed 
 	}
 }
 
-func configureGPGCommitFixture(t *testing.T, source, mode, pinentry string) net.Listener {
+func configureGPGCommitFixture(t *testing.T, source, home, mode, pinentry string) net.Listener {
 	t.Helper()
 	program, err := exec.LookPath("gpg")
 	if err != nil {
 		t.Fatal("GPG is required for the commit signing regression")
 	}
-	home := os.Getenv("GNUPGHOME")
 	if err := os.MkdirAll(home, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"S.gpg-agent", "S.gpg-agent.extra", "S.gpg-agent.browser", "S.gpg-agent.ssh"} {
-		if err := os.WriteFile(filepath.Join(home, name), []byte("%Assuan%\nsocket="+name+".socket\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
+	if mode == "working" || mode == "locked" || mode == "warm" {
+		copyGPGKeySeed(t, program, home, mode == "locked" || mode == "warm")
 	}
+	writeAssuanSockets(t, home)
 	prompt := filepath.Join(home, "pinentry")
 	if err := os.WriteFile(prompt, []byte("#!/bin/sh\nprintf called > "+shellQuote(pinentry)+"\nexit 1\n"), 0o700); err != nil {
 		t.Fatal(err)
@@ -418,7 +425,7 @@ func configureGPGCommitFixture(t *testing.T, source, mode, pinentry string) net.
 		t.Fatal(err)
 	}
 	signer := filepath.Join(home, "signer")
-	script := "#!/bin/sh\ncd " + shellQuote(home) + "\nexec " + shellQuote(program) + " \"$@\"\n"
+	script := "#!/bin/sh\nif [ \"${GNUPGHOME:-}\" = " + shellQuote(packageGNUPGHome) + " ]; then\n  export GNUPGHOME=" + shellQuote(home) + "\nfi\ncd " + shellQuote(home) + "\nexec " + shellQuote(program) + " \"$@\"\n"
 	if err := os.WriteFile(signer, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -427,6 +434,7 @@ func configureGPGCommitFixture(t *testing.T, source, mode, pinentry string) net.
 		defer cancel()
 		cmd := exec.CommandContext(ctx, "gpgconf", "--kill", "gpg-agent")
 		cmd.Dir = home
+		cmd.Env = withEnv(os.Environ(), "GNUPGHOME", home)
 		if output, err := cmd.CombinedOutput(); err != nil {
 			t.Errorf("stop isolated signing agent: %v: %s", err, output)
 		}
@@ -442,18 +450,6 @@ func configureGPGCommitFixture(t *testing.T, source, mode, pinentry string) net.
 		if err := os.WriteFile(signer, []byte(script), 0o700); err != nil {
 			t.Fatal(err)
 		}
-	}
-	if mode == "working" || mode == "locked" || mode == "warm" {
-		passphrase := ""
-		if mode == "locked" || mode == "warm" {
-			passphrase = "fixture-passphrase"
-		}
-		cmd := exec.CommandContext(t.Context(), program, "--batch", "--pinentry-mode", "loopback", "--passphrase", passphrase, "--quick-generate-key", "Native Author <native@example.com>", "ed25519", "sign", "0")
-		cmd.Dir = home
-		if output, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("generate isolated signing key: %v: %s", err, output)
-		}
-		stop()
 	}
 	if mode == "warm" {
 		warmGPGCommitFixture(t, home)
@@ -474,10 +470,149 @@ func warmGPGCommitFixture(t *testing.T, home string) {
 	t.Helper()
 	cmd := exec.CommandContext(t.Context(), filepath.Join(home, "signer"), "--batch", "--yes", "--pinentry-mode", "loopback", "--passphrase", "fixture-passphrase", "--detach-sign", "--output", filepath.Join(home, "warm-signature"))
 	cmd.Dir = home
+	cmd.Env = withEnv(os.Environ(), "GNUPGHOME", home)
 	cmd.Stdin = strings.NewReader("warm isolated signer\n")
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("warm isolated signer: %v: %s", err, output)
 	}
+}
+
+func copySSHSigningSeed(t *testing.T, dir string) string {
+	t.Helper()
+	sshKeySeed.once.Do(func() {
+		seedDir := filepath.Join(packageSeedRoot, "ssh")
+		if err := os.MkdirAll(seedDir, 0o700); err != nil {
+			sshKeySeed.err = err
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		seedSigner := filepath.Join(seedDir, "signing-key")
+		if output, err := exec.CommandContext(ctx, "ssh-keygen", "-t", "ed25519", "-N", "", "-f", seedSigner).CombinedOutput(); err != nil {
+			sshKeySeed.err = fmt.Errorf("create signing fixture: %w: %s", err, output)
+			return
+		}
+		sshKeySeed.dir = seedDir
+	})
+	if sshKeySeed.err != nil {
+		t.Fatal(sshKeySeed.err)
+	}
+	signer := filepath.Join(dir, "signing-key")
+	for _, name := range []string{"signing-key", "signing-key.pub"} {
+		data, err := os.ReadFile(filepath.Join(sshKeySeed.dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return signer
+}
+
+func copyGPGKeySeed(t *testing.T, program, dstDir string, protected bool) {
+	t.Helper()
+	seed := &gpgUnprotectedSeed
+	seedName := "gpg-unprotected"
+	passphrase := ""
+	if protected {
+		seed = &gpgProtectedSeed
+		seedName = "gpg-protected"
+		passphrase = "fixture-passphrase"
+	}
+	seed.once.Do(func() {
+		seedDir := filepath.Join(packageSeedRoot, seedName)
+		if err := os.MkdirAll(seedDir, 0o700); err != nil {
+			seed.err = err
+			return
+		}
+		if err := writeAssuanSocketsErr(seedDir); err != nil {
+			seed.err = err
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, program, "--batch", "--pinentry-mode", "loopback", "--passphrase", passphrase, "--quick-generate-key", "Native Author <native@example.com>", "ed25519", "sign", "0")
+		cmd.Dir = seedDir
+		cmd.Env = withEnv(os.Environ(), "GNUPGHOME", seedDir)
+		if output, err := cmd.CombinedOutput(); err != nil {
+			seed.err = fmt.Errorf("generate isolated signing key: %w: %s", err, output)
+			return
+		}
+		stopCmd := exec.CommandContext(ctx, "gpgconf", "--kill", "all")
+		stopCmd.Dir = seedDir
+		stopCmd.Env = withEnv(os.Environ(), "GNUPGHOME", seedDir)
+		if output, err := stopCmd.CombinedOutput(); err != nil {
+			seed.err = fmt.Errorf("stop seed signing agent: %w: %s", err, output)
+			return
+		}
+		seed.dir = seedDir
+	})
+	if seed.err != nil {
+		t.Fatal(seed.err)
+	}
+	if err := copyKeyringDir(seed.dir, dstDir); err != nil {
+		t.Fatalf("copy seed keyring: %v", err)
+	}
+}
+
+func copyKeyringDir(srcDir, dstDir string) error {
+	return filepath.WalkDir(srcDir, func(path string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(srcDir, path)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		name := entry.Name()
+		if strings.HasPrefix(name, "S.") || strings.HasSuffix(name, ".socket") || strings.HasSuffix(name, ".lock") {
+			return nil
+		}
+		target := filepath.Join(dstDir, rel)
+		if entry.IsDir() {
+			return os.MkdirAll(target, 0o700)
+		}
+		if !entry.Type().IsRegular() {
+			return nil
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(target, data, 0o600)
+	})
+}
+
+func writeAssuanSockets(t *testing.T, home string) {
+	t.Helper()
+	if err := writeAssuanSocketsErr(home); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeAssuanSocketsErr(home string) error {
+	for _, name := range []string{"S.gpg-agent", "S.gpg-agent.extra", "S.gpg-agent.browser", "S.gpg-agent.ssh"} {
+		if err := os.WriteFile(filepath.Join(home, name), []byte("%Assuan%\nsocket="+name+".socket\n"), 0o600); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func withEnv(base []string, key, value string) []string {
+	prefix := key + "="
+	result := make([]string, 0, len(base)+1)
+	for _, entry := range base {
+		if strings.HasPrefix(entry, prefix) {
+			continue
+		}
+		result = append(result, entry)
+	}
+	return append(result, prefix+value)
 }
 
 func shellQuote(value string) string {
