@@ -519,3 +519,81 @@ func TestHumanPlanContinuationWaitsForMissingApproval(t *testing.T) {
 		}
 	}
 }
+
+func TestSetPhaseProviderCapacityRefusalKeepsAuthority(t *testing.T) {
+	t.Parallel()
+	plan := providercapacity.Requirement{Role: runner.RolePlan, Backend: "codex", Model: "test"}
+	code := providercapacity.Requirement{Role: runner.RoleCode, Backend: "codex", Model: "test"}
+	report := providercapacity.Report{Provider: "openai", Backend: "codex", AccountAlias: "acct-1", SharedAccountAlias: "team", Models: []string{"test"}, MaxConcurrent: 1, Availability: "available", ObservedAt: time.Now().UTC()}
+	lease := tracker.NativeLease{
+		ID: "lease_phase", WorkItemID: "wi_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", FencingToken: 1, PolicyID: clientTestPolicy().ID,
+		ProviderReservation: &providercapacity.Reservation{Requirement: plan, Report: report},
+	}
+	var swaps atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch {
+		case strings.HasSuffix(req.URL.Path, "/validate"):
+			_, _ = w.Write([]byte(`{}`))
+		case strings.HasSuffix(req.URL.Path, "/renew"):
+			if swaps.Add(1) == 1 {
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(`{"code":"provider_capacity","message":"busy"}`))
+				return
+			}
+			updated := lease
+			updated.ProviderReservation = &providercapacity.Reservation{Requirement: code, Report: report}
+			if err := json.NewEncoder(w).Encode(updated); err != nil {
+				t.Error(err)
+			}
+		default:
+			t.Errorf("unexpected request: %s %s", req.Method, req.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	client, err := newTestClient(t, Config{URL: server.URL, TokenSource: func() string { return "test-token" }, HTTPClient: server.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	native, err := client.Native("org_test", "prj_test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := NewNativeConnector(native)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scheduler, err := newTestScheduler(client, SchedulerConfig{
+		Now: time.Now, HeartbeatInterval: time.Second, LeaseTTL: time.Minute,
+		Machine: Machine{ID: "machine", Hostname: "host", Version: "test", Capacity: 1},
+		ProviderReports: func() ([]providercapacity.Report, error) {
+			return []providercapacity.Report{report}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	execution := NewExecution(scheduler, executioncontract.ExecutionClaim{Source: source, Lease: lease}).(*nativeExecution)
+	fixtureInstallClaim(t, scheduler, nativeClaim{source: source, lease: lease, deadline: time.Now().Add(time.Minute), execution: execution}, clientTestPolicy(), "project")
+	guarded, stop, err := execution.Guard(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	var refusal *APIError
+	if err := execution.SetPhaseProvider(guarded, code); !errors.Is(err, runner.ErrExecutionAuthorityUnavailable) || !errors.As(err, &refusal) || refusal.Code != "provider_capacity" {
+		t.Fatalf("occupied phase swap = %v, want provider_capacity", err)
+	}
+	if guarded.Err() != nil {
+		t.Fatalf("provider_capacity cancelled execution guard: %v", context.Cause(guarded))
+	}
+	if err := execution.Validate(guarded); err != nil {
+		t.Fatalf("provider_capacity invalidated execution authority: %v", err)
+	}
+	if err := execution.SetPhaseProvider(guarded, code); err != nil {
+		t.Fatalf("retry after capacity freed = %v", err)
+	}
+	if permit := execution.ProviderCapacity(); permit == nil || permit.Requirement != code {
+		t.Fatalf("phase reservation = %+v, want %+v", permit, code)
+	}
+}

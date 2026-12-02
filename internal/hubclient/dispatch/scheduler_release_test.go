@@ -153,3 +153,27 @@ func TestReleaseClaimReconcilesDefinitiveExecutionFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestIsDefinitiveAuthorityLoss(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "execution authority unavailable", err: runner.ErrExecutionAuthorityUnavailable, want: true},
+		{name: "wrapped execution authority unavailable", err: errors.Join(runner.ErrExecutionAuthorityUnavailable, errors.New("expired")), want: true},
+		{name: "policy mismatch", err: &hubapi.APIError{Status: http.StatusConflict, Code: "policy_mismatch"}, want: true},
+		{name: "selector no match", err: &hubapi.APIError{Status: http.StatusConflict, Code: "selector_no_match"}, want: true},
+		{name: "stale fencing token", err: &hubapi.APIError{Status: http.StatusConflict, Code: "stale_fencing_token"}, want: true},
+		{name: "transient unavailable", err: ErrUnavailable, want: false},
+		{name: "503 unavailable", err: &hubapi.APIError{Status: http.StatusServiceUnavailable, Code: "unavailable"}, want: false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			if got := isDefinitiveAuthorityLoss(test.err); got != test.want {
+				t.Fatalf("isDefinitiveAuthorityLoss(%v) = %t, want %t", test.err, got, test.want)
+			}
+		})
+	}
+}

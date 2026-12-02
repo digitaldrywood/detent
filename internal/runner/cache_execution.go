@@ -10,6 +10,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/gobudget"
 	"github.com/digitaldrywood/detent/internal/gotestreceipt"
+	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
 	"github.com/digitaldrywood/detent/internal/toolcache"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
@@ -25,7 +26,7 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (result RunResult, err
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if req.AttemptWorkspace == (workspace.AttemptWorkspace{}) {
+	if req.AttemptWorkspace == (workspace.AttemptWorkspace{}) && r.store != nil && runworkspace.NormalizeRunMode(req.Mode) != RunModeMerge {
 		if owner, ok := req.Execution.(interface {
 			AttemptWorkspace() workspace.AttemptWorkspace
 		}); ok {

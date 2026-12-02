@@ -7,6 +7,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/hubclient/provider"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
+	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -49,7 +50,12 @@ func (e *nativeExecution) SetPhaseProvider(ctx context.Context, requirement prov
 	ttl := int64(e.scheduler.host.LeaseDuration() / time.Second)
 	current, err := client.SetLeaseProviderPhase(ctx, lease, ttl, tracker.NativeProviderPhaseMutation{Expected: expected, Requirement: requirement, Sequence: e.data.Sequence})
 	if err != nil {
-		return e.unavailable(e.executionError(ctx, err))
+		err = e.executionError(ctx, err)
+		var refusal *APIError
+		if errors.As(err, &refusal) && refusal.Code == "provider_capacity" {
+			return errors.Join(runner.ErrExecutionAuthorityUnavailable, err)
+		}
+		return e.unavailable(err)
 	}
 	if current.ID != lease.ID || current.FencingToken != lease.FencingToken || current.ProviderReservation == nil || current.ProviderReservation.Requirement != requirement {
 		return e.unavailable(errors.New("hub returned a different phase provider reservation"))

@@ -1924,7 +1924,7 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 	var sourceErr error
 	if !retainedLanding && !req.phaseReceipts {
 		sourceErr = recoverRunChangeSource(ctx, req, runWorkspace, &workspaceIssue, nativeLanding, reviewRecovery != nil || publicationRecovery)
-		if legacyPublishedSource {
+		if legacyPublishedSource && !publicationRecovery {
 			if sourceErr != nil {
 				return RunResult{}, fmt.Errorf("%w: recover published Change source: %w", ErrNativeRecoveryRequired, sourceErr)
 			}

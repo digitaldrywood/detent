@@ -502,7 +502,7 @@ func TestNativeClaimLossReleasesStoppedWorker(t *testing.T) {
 								t.Error(err)
 							}
 						})
-						if err := h.scheduler.ReleaseClaim(t.Context(), issue.ID, "completed"); hubErrorCode(err) != "idempotency_conflict" {
+						if err := h.scheduler.ReleaseClaim(t.Context(), issue.ID, "completed"); !errors.Is(err, runner.ErrExecutionAuthorityUnavailable) {
 							t.Fatalf("unresolved publication = %v", err)
 						}
 						if _, err := h.native.ValidateLease(t.Context(), e.claim.lease); err != nil || len(fixtureClaims(h.scheduler)) != 1 || e.pending == nil {
@@ -533,7 +533,7 @@ func TestNativeClaimLossReleasesStoppedWorker(t *testing.T) {
 							t.Fatal("expiry fixture already reported claim loss")
 						}
 					}
-					if err := h.scheduler.ReleaseClaim(t.Context(), issue.ID, "completed"); !nativeTransportUnavailable(err) {
+					if err := h.scheduler.ReleaseClaim(t.Context(), issue.ID, "completed"); !errors.Is(err, runner.ErrExecutionAuthorityUnavailable) || !errors.Is(err, ErrUnavailable) {
 						t.Fatalf("unavailable settlement = %v", err)
 					}
 					if claim, ok := fixtureClaims(h.scheduler)[issue.ID]; !ok || claim.execution != e || !e.completionOwner.Load() || e.hasWorkers() {
@@ -2003,13 +2003,13 @@ func TestNativeCheckpointWithoutReadableDiff(t *testing.T) {
 				if err := execution.Checkpoint(t.Context(), checkpoint); err != nil {
 					t.Fatal(err)
 				}
-				err := execution.Checkpoint(t.Context(), checkpoint)
-				if state == "dirty" {
-					if err != nil {
-						t.Fatalf("dirty recovery checkpoint requires a final diff: %v", err)
+				if err := execution.Checkpoint(t.Context(), checkpoint); err != nil {
+					t.Fatalf("%s recovery checkpoint blocked on unavailable diagnostic diff: %v", state, err)
+				}
+				if state != "dirty" {
+					if err := execution.captureDiff(t.Context()); err == nil || !strings.Contains(err.Error(), "final attempt diff is unavailable") {
+						t.Fatalf("final %s diff capture accepted an unavailable diff: %v", state, err)
 					}
-				} else if err == nil || !strings.Contains(err.Error(), "final attempt diff is unavailable") {
-					t.Fatalf("final %s checkpoint accepted an unavailable diff: %v", state, err)
 				}
 				if test.recovers && (execution.lastDiff == nil || execution.lastDiff.HeadSHA != checkpoint.HeadSHA || len(execution.lastDiff.Files) != 1) {
 					t.Fatalf("readable dirty checkpoint did not retain its initial safe diff: %+v", execution.lastDiff)
@@ -2027,7 +2027,7 @@ func TestNativeCheckpointWithoutReadableDiff(t *testing.T) {
 					t.Fatalf("publish recovered checkpoint: %v", err)
 				}
 				var stored tracker.AttemptDiff
-				err = h.admin.Transport().Request(t.Context(), http.MethodGet, h.admin.Scope()+"/attempts/"+execution.data.AttemptID+"/diff", nil, &stored)
+				err := h.admin.Transport().Request(t.Context(), http.MethodGet, h.admin.Scope()+"/attempts/"+execution.data.AttemptID+"/diff", nil, &stored)
 				if err != nil || stored.HeadSHA != checkpoint.HeadSHA || len(stored.Files) != 1 || stored.Files[0].Path != "README.md" {
 					t.Fatalf("recovered final diff = %+v, error=%v", stored, err)
 				}

@@ -601,24 +601,6 @@ func Run(t *testing.T, scenarios []Scenario, factories Constructors, checks Chec
 			} else {
 				candidate = h.claim(t, issue.ID)
 			}
-			if test.LateConflict {
-				info, err := backend.Create(t.Context(), workspace.Issue{ProjectID: "local", ID: issue.ID, Identifier: issue.Identifier})
-				if err != nil {
-					t.Fatal(err)
-				}
-				for _, path := range []string{info.Path, source} {
-					content := "preserved staged work\n"
-					if path == source {
-						content = "parallel source\n"
-					}
-					if err := os.WriteFile(filepath.Join(path, "CHANGE.md"), []byte(content), 0o600); err != nil {
-						t.Fatal(err)
-					}
-					nativeChangeGit(t, path, "add", "CHANGE.md")
-				}
-				nativeChangeGit(t, source, "commit", "-m", "parallel source")
-				nativeChangeGit(t, source, "push", "origin", "main")
-			}
 			execution := h.scheduler.RunExecution(issue.ID)
 			if execution == nil {
 				t.Fatal("claimed native issue has no execution lifecycle")
@@ -643,6 +625,18 @@ func Run(t *testing.T, scenarios []Scenario, factories Constructors, checks Chec
 				}
 			}
 			provider := &committingAgent{finalMessage: test.FinalMessage, dependencyOnly: test.DependencyOnly, failedCheck: test.FailedCheck, commit: test.Commit, dirty: test.Dirty, staged: test.Staged || genuinePublication, validator: test.Validator, lowScore: test.LowScore, complete: test.Absorbed || test.Delivered != "" || test.SummaryFailure, hold: test.Hold, inProgress: test.LateConflict}
+			if test.LateConflict {
+				provider.duringTurn = sync.OnceFunc(func() {
+					for _, pair := range [][2]string{{provider.workspace, "preserved staged work\n"}, {source, "parallel source\n"}} {
+						if err := os.WriteFile(filepath.Join(pair[0], "CHANGE.md"), []byte(pair[1]), 0o600); err != nil {
+							t.Fatal(err)
+						}
+						nativeChangeGit(t, pair[0], "add", "CHANGE.md")
+					}
+					nativeChangeGit(t, source, "commit", "-m", "parallel source")
+					nativeChangeGit(t, source, "push", "origin", "main")
+				})
+			}
 			if test.SourceFixture != "" {
 				provider.duringTurn = func() {
 					for path, original := range fixtures {
@@ -2079,8 +2073,8 @@ func Run(t *testing.T, scenarios []Scenario, factories Constructors, checks Chec
 			}
 			if test.LateConflict {
 				owner := execution.(*ownedExecution)
-				if err != nil || result.FinalState != runner.FinalStateCompleted || result.NativeChange != nil || owner.CompletionData().Outcome != "succeeded" || owner.CompletionSnapshot().WorktreeState != "dirty" || checks.DirtyArtifacts(t, Underlying(owner)) {
-					t.Fatalf("late host conflict lost successful dirty continuation: result=%+v outcome=%+v error=%v", result, owner.CompletionData(), err)
+				if !errors.Is(err, runner.ErrNativeRecoveryRequired) || !strings.Contains(err.Error(), "source finalization has unresolved rebase conflicts") || result.NativeChange != nil || owner.CompletionData().Outcome != "interrupted" || owner.CompletionSnapshot().WorktreeState != "dirty" || checks.DirtyArtifacts(t, Underlying(owner)) {
+					t.Fatalf("late host conflict lost dirty conflict recovery: result=%+v outcome=%+v error=%v", result, owner.CompletionData(), err)
 				}
 				detail, readErr := h.admin.Change(t.Context(), tracker.NativeWorkItemID(issue.ID), expected.Change.ID)
 				if readErr != nil || !reflect.DeepEqual(detail, *expected) || h.state(t, issue.ID) != "Rework" {
@@ -2101,7 +2095,7 @@ func Run(t *testing.T, scenarios []Scenario, factories Constructors, checks Chec
 					t.Fatalf("late conflict lost durable native attempt: %+v, %v", recovery.Attempts, readErr)
 				}
 				attempt := recovery.Attempts[0]
-				if attempt.Status != "succeeded" || attempt.Sequence != owner.CompletionData().Sequence || attempt.Checkpoint == nil || attempt.Checkpoint.WorktreeState != "dirty" || attempt.Checkpoint.HeadSHA != result.DiffStats.HeadSHA {
+				if attempt.Status != "interrupted" || attempt.Sequence != owner.CompletionData().Sequence || attempt.Checkpoint == nil || attempt.Checkpoint.WorktreeState != "dirty" || attempt.Checkpoint.HeadSHA == "" || attempt.Checkpoint.HeadSHA != owner.CompletionSnapshot().WorktreeHead {
 					t.Fatalf("late conflict receipt disagrees with authentic outcome: %+v", attempt)
 				}
 				if attempt.Disposition == nil || attempt.Disposition.Status != "in_progress" || attempt.Disposition.Blockers || attempt.Disposition.HumanAction || attempt.Disposition.ReasonCode != "" {
@@ -2145,11 +2139,12 @@ func Run(t *testing.T, scenarios []Scenario, factories Constructors, checks Chec
 				}
 				return
 			}
-			if err != nil {
-				t.Fatalf("run: %v (provider calls: %d; writable calls: %d; final message: %s)", err, provider.calls, provider.writableCalls, result.FinalMessage)
-			}
-			if result.FinalState != runner.FinalStateCompleted {
-				t.Fatalf("final state = %q", result.FinalState)
+			if test.Dirty {
+				if !errors.Is(err, runner.ErrNativeRecoveryRequired) || !strings.Contains(err.Error(), "source finalization has uncommitted changes") {
+					t.Fatalf("uncommitted edits were not refused for recovery: err=%v", err)
+				}
+			} else if err != nil || result.FinalState != runner.FinalStateCompleted {
+				t.Fatalf("run: err=%v final_state=%q (provider calls: %d; writable calls: %d; final message: %s)", err, result.FinalState, provider.calls, provider.writableCalls, result.FinalMessage)
 			}
 			if test.Rework {
 				marker := "Native Hub recovery context"
@@ -2630,8 +2625,8 @@ func Run(t *testing.T, scenarios []Scenario, factories Constructors, checks Chec
 					if err != nil || len(attempts.Items) != 3 {
 						t.Fatalf("completed conflict journey lost authentic attempts: %+v, %v", attempts.Items, err)
 					}
-					for _, attempt := range attempts.Items {
-						if attempt.Status != "succeeded" || attempt.PolicyID != h.descriptor.ID {
+					for i, attempt := range attempts.Items {
+						if attempt.Status != map[bool]string{true: "interrupted", false: "succeeded"}[i == 0] || attempt.PolicyID != h.descriptor.ID {
 							t.Fatalf("host conflict became a failed or repinned attempt: %+v", attempt)
 						}
 					}
@@ -3355,9 +3350,13 @@ func PublicationFixtureKeepsLeaseUntilHandoff(t *testing.T, factories Constructo
 		t.Fatal(err)
 	}
 	returned()
-	SetSchedulerNow(h.scheduler, time.Now().Add(2*h.scheduler.LeaseDuration()))
-	if err := fixture.Validate(guarded); err != nil {
-		t.Fatalf("publication guard did not retain renewable authority: %v", err)
+	for i, now := 0, time.Now(); i < 4; i++ {
+		now = now.Add(h.scheduler.LeaseDuration() / 2)
+		SetSchedulerNow(h.scheduler, now)
+		_, renewErr := h.scheduler.RenewClaim(t.Context(), issue.ID, now)
+		if err := errors.Join(renewErr, fixture.Validate(guarded)); err != nil {
+			t.Fatalf("publication guard did not retain renewable authority: %v", err)
+		}
 	}
 	if guarded.Err() != nil {
 		t.Errorf("runner return stopped the publication guard: %v", context.Cause(guarded))

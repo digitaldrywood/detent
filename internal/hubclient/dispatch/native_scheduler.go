@@ -760,6 +760,16 @@ func (s *Scheduler) reconnectNativeClaims(ctx context.Context, request *orchestr
 	if !pending {
 		return nil, nil
 	}
+	s.mu.Lock()
+	s.nativeFetches++
+	s.mu.Unlock()
+	s.syncLeaseHold(ctx)
+	defer func() {
+		s.mu.Lock()
+		s.nativeFetches--
+		s.mu.Unlock()
+		s.syncLeaseHold(ctx)
+	}()
 	var owner runnerauth.Runner
 	path := "/api/v2/organizations/" + string(file.Identity.OrganizationID) + "/runners/" + file.Identity.RunnerID + "/routing"
 	if err := s.client.Request(ctx, http.MethodGet, path, nil, &owner); err != nil {
@@ -912,7 +922,7 @@ func isDefinitiveAuthorityLoss(err error) bool {
 	var apiErr *APIError
 	lostAuthority := errors.As(err, &apiErr) && apiErr != nil &&
 		(apiErr.Code == "policy_mismatch" || apiErr.Code == "selector_no_match")
-	return nativeAuthorityLost(err) || lostAuthority
+	return nativeAuthorityLost(err) || lostAuthority || errors.Is(err, runner.ErrExecutionAuthorityUnavailable)
 }
 
 func (s *Scheduler) nativeClaimRenewable(ctx context.Context, claim nativeClaim) (bool, error) {

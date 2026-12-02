@@ -244,7 +244,7 @@ func (s *Supervisor) Run(ctx context.Context, request RunRequest) (completion Co
 	var result RunResult
 	var err error
 	ctx = context.WithValue(ctx, attemptAgentSelectionKey{}, &attemptAgentSelection{})
-	if request.AttemptWorkspace.Key() == "" {
+	if request.AttemptWorkspace.Key() == "" && runworkspace.NormalizeRunMode(request.Mode) != RunModeMerge {
 		if owner, ok := request.Execution.(runworkspace.AttemptOwner); ok {
 			request.AttemptWorkspace = owner.AttemptWorkspace()
 		}
