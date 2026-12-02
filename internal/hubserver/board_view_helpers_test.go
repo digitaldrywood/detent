@@ -78,7 +78,22 @@ func testBoardProjectionRecord(item corestore.WorkItem, project projectstore.Rec
 }
 
 func (s *Service) refreshBoardRecord(ctx context.Context, organization tracker.OrganizationID, candidate viewstore.BoardCandidate, now time.Time) error {
-	return s.boardOps().RefreshBoardRecord(ctx, organization, candidate, now)
+	if candidate.WorkItemID != "" {
+		return s.boardOps().RefreshBoardRecord(ctx, organization, candidate, now)
+	}
+	originalClock := s.config.Clock
+	s.config.Clock = func() time.Time { return now }
+	defer func() { s.config.Clock = originalClock }()
+	cursor := ""
+	for range 32 {
+		if err := s.boardOps().MaintainBoardRecords(ctx, organization, &cursor); err != nil {
+			return err
+		}
+		if cursor == "" {
+			return nil
+		}
+	}
+	return nil
 }
 
 func testBoardWork(view workBoardView) *tracker.NativeWorkSummary {
