@@ -65,7 +65,7 @@ func TestOperatorMembershipProviderAvailability(t *testing.T) {
 			captured := make(chan context.Context, 4)
 			const route = "/api/v2/organizations/org_security/membership-authority-test"
 			f.service.echo.GET(route, func(c echo.Context) error {
-				captured <- c.Request().Context()
+				captured <- context.WithoutCancel(c.Request().Context())
 				return c.NoContent(http.StatusOK)
 			}, f.service.operatorAuthority)
 			serve := func(path string) *httptest.ResponseRecorder {

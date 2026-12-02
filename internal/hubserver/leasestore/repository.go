@@ -176,8 +176,8 @@ type Attempt struct {
 	LocalAttemptID            int64 `json:"-"`
 	LocalAttemptIDRecorded    bool  `json:"-"`
 	ClaimDisposition          *string
-	VerdictNextStep           *string
-	VerdictDisposition        *string
+	VerdictNextStep           *string `json:"-"`
+	VerdictDisposition        *string `json:"-"`
 	RuntimeHeartbeatAt        *time.Time
 	WorkerCleanupRequired     *bool `json:"-"`
 	RuntimeSummarySequence    int64

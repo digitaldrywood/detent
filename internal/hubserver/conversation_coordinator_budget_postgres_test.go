@@ -127,7 +127,7 @@ func coordinatorBudgetTools(t *testing.T, f hostedSecurityFixture, user hostedSe
 	path := "/api/v2/organizations/:organization/budget-context/" + record.ID
 	f.service.echo.GET(path, func(e echo.Context) error {
 		var err error
-		actorCtx, err = f.service.bindCoordinatorConnection(e.Request().Context(), record.ID)
+		actorCtx, err = f.service.bindCoordinatorConnection(context.WithoutCancel(e.Request().Context()), record.ID)
 		if err != nil {
 			return err
 		}
