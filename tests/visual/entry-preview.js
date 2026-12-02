@@ -10,7 +10,7 @@ async function startEntryPreview(options = {}) {
   const binary = process.env.DETENT_ENTRY_PREVIEW_BINARY;
   const child = spawn(binary || "go", binary
     ? ["-test.run=^TestSharedOriginClientPreview$", "-test.v", "-test.timeout=25m"]
-    : ["test", "-p", "4", "./internal/cloudentry", "-run", "^TestSharedOriginClientPreview$", "-count=1", "-v", "-timeout", "25m"], {
+    : ["test", "-tags=detent_hostedpreview", "-p", "4", "./internal/cloudentry", "-run", "^TestSharedOriginClientPreview$", "-count=1", "-v", "-timeout", "25m"], {
     env: { ...process.env, DETENT_SHARED_ORIGIN_CLIENT_PREVIEW: directory,
       DETENT_ENTRY_FALLBACK_PREVIEW: options.fallback ? "1" : "" },
     stdio: ["ignore", "pipe", "pipe"],

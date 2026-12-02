@@ -16,6 +16,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/conversationstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubauth"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
@@ -58,6 +59,29 @@ func (d WorkToolDeps) ReadableProjects(ctx context.Context, record conversations
 		for {
 			var ids []tracker.ProjectID
 			if credential.Hosted != nil {
+				if pageReader, ok := r.(accessstore.ProjectAccessPageReader); ok {
+					rows, err := pageReader.ProjectAccessPage(actorCtx, hubauth.ProjectFilter(hubscope.AuthCredential(credential), "", after, 100))
+					if err != nil {
+						return err
+					}
+					hasMore := len(rows) > 100
+					if hasMore {
+						rows = rows[:100]
+					}
+					for _, row := range rows {
+						ids = append(ids, row.ProjectID)
+					}
+					allowed, err := d.AllowedProjects(actorCtx, r, hubscope.NativeScope{Organization: record.OrganizationID, Credential: credential}, ids)
+					if err != nil {
+						return err
+					}
+					projects = append(projects, allowed...)
+					if !hasMore {
+						return nil
+					}
+					after = rows[len(rows)-1].ProjectID
+					continue
+				}
 				grants, err := r.AccessProjectGrants(ctx, credential.Hosted.Subject, after, 100)
 				if err != nil {
 					return err

@@ -1,13 +1,17 @@
-//go:build !windows
+//go:build detent_hostedpreview && !windows
 
 package cloudentry
 
 import (
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -35,10 +39,10 @@ func TestSharedOriginClientPreview(t *testing.T) {
 	})
 	mux.Handle("/", p.service.Handler())
 	var handler http.Handler = mux
-	p.handler.handler.Store(&handler)
-	p.provider.mu.Lock()
-	p.provider.authorizeBase = p.base
-	p.provider.mu.Unlock()
+	p.handler.Handler.Store(&handler)
+	p.provider.Mu.Lock()
+	p.provider.AuthorizeBase = p.base
+	p.provider.Mu.Unlock()
 	raw, err := json.MarshalIndent(map[string]string{"origin": p.base, "stop": p.base + "/__preview/stop", "tenant_root": p.roots[0]}, "", "  ")
 	if err != nil {
 		t.Fatal(err)
@@ -60,7 +64,7 @@ func serveEntryFallbackPreview(t *testing.T, directory string) {
 	t.Helper()
 	f := newEntryFixture(t)
 	transport, stopTenant := entryTenantTransport(t, f.tenants[testSocketEndpoint("alpha.sock")])
-	f.service.config.transport = func(Organization) (http.RoundTripper, error) { return transport, nil }
+	f.service.config.Transport = func(Organization) (http.RoundTripper, error) { return transport, nil }
 	stop := make(chan struct{})
 	var once sync.Once
 	mux := http.NewServeMux()
@@ -69,9 +73,9 @@ func serveEntryFallbackPreview(t *testing.T, directory string) {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("POST /__preview/outage", func(w http.ResponseWriter, _ *http.Request) {
-		f.provider.mu.Lock()
-		f.provider.keysDown = true
-		f.provider.mu.Unlock()
+		f.provider.Mu.Lock()
+		f.provider.KeysDown = true
+		f.provider.Mu.Unlock()
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("POST /__preview/stop", func(w http.ResponseWriter, _ *http.Request) {
@@ -95,4 +99,33 @@ func serveEntryFallbackPreview(t *testing.T, directory string) {
 	case <-stop:
 	case <-t.Context().Done():
 	}
+}
+
+func (p *sharedOriginPilot) previewAuthorize(w http.ResponseWriter, r *http.Request) {
+	state := r.URL.Query().Get("state")
+	p.provider.Mu.Lock()
+	type choice struct{ label, code string }
+	var choices []choice
+	for _, user := range []string{"member", "eve", "fay", "gus", "hal"} {
+		subject := "user_" + user
+		if _, ok := p.provider.Users[subject]; !ok {
+			continue
+		}
+		choices = append(choices, choice{user + "@example.test (account)", subject + ":"})
+		for _, membership := range p.provider.MembershipRecords {
+			if membership.UserID == subject {
+				choices = append(choices, choice{user + "@example.test into " + membership.OrganizationID, subject + ":" + membership.OrganizationID})
+			}
+		}
+	}
+	p.provider.Mu.Unlock()
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	var page strings.Builder
+	page.WriteString(`<!doctype html><html><head><meta name="viewport" content="width=device-width"><title>Fixture identity provider</title></head><body style="font-family:sans-serif;padding:16px"><h1>Fixture identity provider</h1><p>Synthetic accounts only. No WorkOS request is made.</p><ul>`)
+	for _, item := range choices {
+		fmt.Fprintf(&page, `<li><a href="/auth/oidc/callback?%s">%s</a></li>`, url.Values{"code": {item.code}, "state": {state}}.Encode(), item.label)
+	}
+	page.WriteString(`</ul></body></html>`)
+	_, _ = io.WriteString(w, page.String())
 }

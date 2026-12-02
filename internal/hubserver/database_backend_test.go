@@ -53,11 +53,7 @@ func (p shortSkippingTemplate) Database(t *testing.T) *sql.DB {
 }
 
 var postgresStartupTemplate = shortSkippingTemplate{pgtest.NewTemplate(func(ctx context.Context, db *sql.DB) error {
-	roles, err := os.ReadFile("postgres/roles.sql")
-	if err != nil {
-		return err
-	}
-	if _, err := db.ExecContext(ctx, string(roles)); err != nil {
+	if _, err := db.ExecContext(ctx, postgres.RolesSQL()); err != nil {
 		return err
 	}
 	db.SetMaxOpenConns(1)
@@ -906,11 +902,7 @@ func TestPostgresMigrationAuthorityIsSeparate(t *testing.T) {
 	}
 	t.Parallel()
 	unmigrated := pgtest.NewTemplate(func(ctx context.Context, db *sql.DB) error {
-		roles, err := os.ReadFile("postgres/roles.sql")
-		if err != nil {
-			return err
-		}
-		_, err = db.ExecContext(ctx, string(roles))
+		_, err := db.ExecContext(ctx, postgres.RolesSQL())
 		return err
 	})
 	t.Cleanup(func() {
