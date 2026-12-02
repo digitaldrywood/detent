@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"sort"
 	"strings"
 	"time"
 
@@ -16,13 +15,13 @@ import (
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/auth"
 	"github.com/digitaldrywood/detent/internal/cloudassert"
+	"github.com/digitaldrywood/detent/internal/hubserver/accessops"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/mutation"
 	"github.com/digitaldrywood/detent/internal/onboarding"
-	"github.com/digitaldrywood/detent/internal/operatoradmin"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/tenantauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -167,18 +166,10 @@ func (r hostedIdempotent) validate(required bool) error {
 	return nil
 }
 
-type hostedMemberGrant = operatoradmin.ProjectGrant
-
-type hostedMemberView struct {
-	ID            string              `json:"id"`
-	UserID        string              `json:"user_id"`
-	Email         string              `json:"email"`
-	Name          string              `json:"name,omitempty"`
-	NeverSignedIn bool                `json:"never_signed_in"`
-	Role          string              `json:"role"`
-	Status        string              `json:"status"`
-	Grants        []hostedMemberGrant `json:"grants"`
-}
+type hostedMemberGrant = accessops.MemberGrant
+type hostedMemberView = accessops.MemberView
+type hostedInvitationView = accessops.InvitationView
+type hostedMembersResponse = accessops.MembersResponse
 
 func (s *Service) hostedMemberIdentity(ctx context.Context, member auth.Membership, emails map[string]string) (hostedMemberView, error) {
 	email, signedIn := emails[member.UserID]
@@ -191,56 +182,6 @@ func (s *Service) hostedMemberIdentity(ctx context.Context, member auth.Membersh
 		view.Email, view.Name = user.Email, user.Name
 	}
 	return view, nil
-}
-
-type hostedInvitationView struct {
-	ID        string              `json:"id"`
-	Email     string              `json:"email"`
-	Role      string              `json:"role"`
-	CreatedAt string              `json:"created_at"`
-	ExpiresAt string              `json:"expires_at"`
-	Grants    []hostedMemberGrant `json:"grants"`
-}
-
-type hostedMembersResponse struct {
-	Roles       []auth.OrganizationRole `json:"roles"`
-	MemberCount int                     `json:"member_count"`
-	Members     []hostedMemberView      `json:"members"`
-	Invitations []hostedInvitationView  `json:"invitations"`
-}
-
-// hostedMemberRank orders the roles the members list groups by: the people who
-// can change the organization come first, then everybody else.
-func hostedMemberRank(role string) int {
-	switch role {
-	case "owner":
-		return 0
-	case "admin":
-		return 1
-	default:
-		return 2
-	}
-}
-
-// sortHostedMembers puts the members list in one order and keeps it there.
-//
-// The provider answers Memberships from a map, so its order is Go's randomized
-// map order: the same organization came back owner-first on one read and
-// viewer-first on the next, and the client renders the rows in response order,
-// so the table reshuffled under the reader between refreshes. Owners and admins
-// first, then by email, with the membership id breaking a tie so two members
-// who share an address still have a fixed order.
-func sortHostedMembers(members []hostedMemberView) {
-	sort.Slice(members, func(i, j int) bool {
-		left, right := members[i], members[j]
-		if rank, other := hostedMemberRank(left.Role), hostedMemberRank(right.Role); rank != other {
-			return rank < other
-		}
-		if left.Email != right.Email {
-			return left.Email < right.Email
-		}
-		return left.ID < right.ID
-	})
 }
 
 // listHostedMembers answers GET /members. Owners and admins see the whole

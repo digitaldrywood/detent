@@ -10,6 +10,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/auth"
+	"github.com/digitaldrywood/detent/internal/hubserver/accessops"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/operatortool"
@@ -75,19 +76,7 @@ func (s *Service) hostedKeyCredentialFor(ctx context.Context, credential hubapi.
 	return current, nil
 }
 
-type hostedAPIKey struct {
-	Kind          string                     `json:"kind"`
-	ProjectAccess hubapi.HostedProjectAccess `json:"project_access"`
-	ID            string                     `json:"id"`
-	Name          string                     `json:"name"`
-	Scope         apikey.Scope               `json:"scope"`
-	Expiry        *string                    `json:"expires_at"`
-	CreatedAt     string                     `json:"created_at"`
-	RevokedAt     *string                    `json:"revoked_at,omitempty"`
-	Fingerprint   string                     `json:"fingerprint"`
-	Revoked       bool                       `json:"revoked"`
-	Projects      []string                   `json:"project_ids"`
-}
+type hostedAPIKey = accessops.APIKey
 
 func (s *Service) hostedAPIKeys(c echo.Context) error {
 	credential, err := s.hostedKeyBrowser(c)

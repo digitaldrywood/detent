@@ -1,4 +1,4 @@
-package hubserver
+package accessops
 
 import (
 	"context"
@@ -19,11 +19,11 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-func (s *Service) validateAccessInvitationGrants(ctx context.Context, r tenantstore.Reader, credential hubapi.APICredential, email string, grants []hostedMemberGrant) error {
+func (s *Service) validateInvitationGrants(ctx context.Context, r tenantstore.Reader, credential hubapi.APICredential, email string, grants []MemberGrant) error {
 	if credential.Hosted == nil || credential.HostedRole != "owner" && credential.HostedRole != "admin" {
 		return operatortool.ErrAccessDenied
 	}
-	if err := s.authorizeAccessScope(ctx, r, hubscope.NativeScope{Organization: s.accessOrganization(), Credential: credential, RequireHostedAdmin: true}, true); err != nil {
+	if err := s.deps.AuthorizeScope(ctx, r, hubscope.NativeScope{Organization: s.deps.Organization, Credential: credential, RequireHostedAdmin: true}, true); err != nil {
 		return err
 	}
 	tenant, err := r.AccessTenant(ctx)
@@ -69,7 +69,7 @@ func (s *Service) validateAccessInvitationGrants(ctx context.Context, r tenantst
 				}
 				for _, row := range rows {
 					if !selected[string(row.ProjectID)] {
-						if err := s.validateAccessInvitationGrant(ctx, r, credential, row.ProjectID, false, false); err != nil {
+						if err := s.validateInvitationGrant(ctx, r, credential, row.ProjectID, false, false); err != nil {
 							return err
 						}
 					}
@@ -94,7 +94,7 @@ func (s *Service) validateAccessInvitationGrants(ctx context.Context, r tenantst
 						}
 						for _, row := range rows {
 							if !selected[string(row.ProjectID)] {
-								if err := s.validateAccessInvitationGrant(ctx, r, credential, row.ProjectID, false, false); err != nil {
+								if err := s.validateInvitationGrant(ctx, r, credential, row.ProjectID, false, false); err != nil {
 									return err
 								}
 							}
@@ -118,7 +118,7 @@ func (s *Service) validateAccessInvitationGrants(ctx context.Context, r tenantst
 	}
 }
 
-func (s *Service) validateAccessInvitationGrant(ctx context.Context, r tenantstore.Reader, credential hubapi.APICredential, project tracker.ProjectID, write, runner bool) error {
+func (s *Service) validateInvitationGrant(ctx context.Context, r tenantstore.Reader, credential hubapi.APICredential, project tracker.ProjectID, write, runner bool) error {
 	_, err := r.ProjectVersion(ctx, project)
 	if err != nil {
 		return hubscope.OperatorAuthorizationError(err)
@@ -154,13 +154,13 @@ func (s *Service) validateAccessInvitationGrant(ctx context.Context, r tenantsto
 	return nil
 }
 
-func (s *Service) pendingAccessInvitationFor(ctx context.Context, credential hubapi.APICredential, id string) (hostedInvitationView, error) {
-	var view hostedInvitationView
+func (s *Service) PendingInvitation(ctx context.Context, credential hubapi.APICredential, id string) (InvitationView, error) {
+	var view InvitationView
 	if credential.Hosted == nil || credential.HostedRole != "owner" && credential.HostedRole != "admin" {
 		return view, operatortool.ErrAccessDenied
 	}
 	var row accessstore.Invitation
-	err := s.accessRead(ctx, s.accessOrganization(), func(r tenantstore.Reader) error {
+	err := s.read(ctx, s.deps.Organization, func(r tenantstore.Reader) error {
 		tenant, err := r.AccessTenant(ctx)
 		if err != nil {
 			return hubscope.OperatorAuthorizationError(err)
@@ -175,23 +175,23 @@ func (s *Service) pendingAccessInvitationFor(ctx context.Context, credential hub
 			}
 			return hubapi.NativeNotFound()
 		}
-		if row.AcceptedUserID != "" || !row.ExpiresAt.After(s.config.Clock()) {
+		if row.AcceptedUserID != "" || !row.ExpiresAt.After(s.deps.Clock()) {
 			return hubapi.NativeNotFound()
 		}
 		if row.Role == "owner" && credential.HostedRole != "owner" {
 			return &hubapi.NativeError{Code: "forbidden", Message: "You cannot change owner invitations", Status: 403, PublicMessage: true}
 		}
-		view, err = s.accessInvitationView(ctx, r, row)
+		view, err = s.invitationView(ctx, r, row)
 		return err
 	})
 	if err != nil {
 		return view, err
 	}
-	invitation, err := auth.LookupInvitationID(ctx, s.config.Hosted.Provider, id)
+	invitation, err := auth.LookupInvitationID(ctx, s.deps.Hosted.Provider, id)
 	if err != nil {
 		return view, err
 	}
-	if invitation.ID != id || invitation.OrganizationID != credential.Hosted.OrganizationID || !strings.EqualFold(invitation.Email, row.Email) || invitation.State != "pending" || !invitation.ExpiresAt.After(s.config.Clock()) {
+	if invitation.ID != id || invitation.OrganizationID != credential.Hosted.OrganizationID || !strings.EqualFold(invitation.Email, row.Email) || invitation.State != "pending" || !invitation.ExpiresAt.After(s.deps.Clock()) {
 		return view, hubapi.NativeNotFound()
 	}
 	if invitation.ExpiresAt.Before(row.ExpiresAt) {
@@ -200,56 +200,56 @@ func (s *Service) pendingAccessInvitationFor(ctx context.Context, credential hub
 	return view, nil
 }
 
-func (s *Service) createAccessInvitation(ctx context.Context, credential hubapi.APICredential, email, role string, grants []hostedMemberGrant) (view hostedInvitationView, resultErr error) {
-	if err := s.validateHostedInvitationGrants(ctx, credential, email, grants); err != nil {
-		return hostedInvitationView{}, err
+func (s *Service) CreateInvitation(ctx context.Context, credential hubapi.APICredential, email, role string, grants []MemberGrant) (InvitationView, error) {
+	if err := s.ValidateHostedInvitationGrants(ctx, credential, email, grants); err != nil {
+		return InvitationView{}, err
 	}
-	invitation, err := s.config.Hosted.Provider.Invite(ctx, credential.Hosted.OrganizationID, email, role, credential.Hosted.Subject)
+	invitation, err := s.deps.Hosted.Provider.Invite(ctx, credential.Hosted.OrganizationID, email, role, credential.Hosted.Subject)
 	if err != nil || invitation.ID == "" || invitation.OrganizationID != credential.Hosted.OrganizationID || !strings.EqualFold(invitation.Email, email) || invitation.State != "pending" {
-		return hostedInvitationView{}, errors.Join(mutation.ErrUncertain, err, nativeUnavailable("The invitation could not be sent"))
+		return InvitationView{}, errors.Join(mutation.ErrUncertain, err, NativeUnavailable("The invitation could not be sent"))
 	}
-	now := s.config.Clock()
+	now := s.deps.Clock()
 	expires := invitation.ExpiresAt
 	if expires.IsZero() {
 		expires = now.Add(24 * time.Hour)
 	}
-	view = hostedInvitationView{ID: invitation.ID, Email: email, Role: role, CreatedAt: hubapi.FormatHubTime(now), ExpiresAt: hubapi.FormatHubTime(expires), Grants: append([]hostedMemberGrant{}, grants...)}
-	err = s.accessWrite(ctx, s.accessOrganization(), func(w tenantstore.Writer) error {
-		scope := hubscope.NativeScope{Organization: s.accessOrganization(), Credential: credential, RequireHostedAdmin: true}
-		if err := s.authorizeAccessScope(ctx, w, scope, true); err != nil {
+	view := InvitationView{ID: invitation.ID, Email: email, Role: role, CreatedAt: hubapi.FormatHubTime(now), ExpiresAt: hubapi.FormatHubTime(expires), Grants: append([]MemberGrant{}, grants...)}
+	err = s.write(ctx, s.deps.Organization, func(w tenantstore.Writer) error {
+		scope := hubscope.NativeScope{Organization: s.deps.Organization, Credential: credential, RequireHostedAdmin: true}
+		if err := s.deps.AuthorizeScope(ctx, w, scope, true); err != nil {
 			return err
 		}
-		if err := s.validateAccessInvitationGrants(ctx, w, credential, email, grants); err != nil {
+		if err := s.validateInvitationGrants(ctx, w, credential, email, grants); err != nil {
 			return err
 		}
-		row := accessstore.Invitation{OrganizationID: s.accessOrganization(), ID: invitation.ID, Email: strings.ToLower(email), Role: role, CreatedAt: now, ExpiresAt: expires}
+		row := accessstore.Invitation{OrganizationID: s.deps.Organization, ID: invitation.ID, Email: strings.ToLower(email), Role: role, CreatedAt: now, ExpiresAt: expires}
 		if err := w.CreateAccessInvitation(ctx, row); err != nil {
 			return err
 		}
 		for _, grant := range grants {
-			if err := w.CreateAccessInvitationGrant(ctx, accessstore.InvitationGrant{OrganizationID: s.accessOrganization(), InvitationID: invitation.ID, ProjectID: tracker.ProjectID(grant.ProjectID), CanWrite: grant.Write, ManageRunner: grant.Runner}); err != nil {
+			if err := w.CreateAccessInvitationGrant(ctx, accessstore.InvitationGrant{OrganizationID: s.deps.Organization, InvitationID: invitation.ID, ProjectID: tracker.ProjectID(grant.ProjectID), CanWrite: grant.Write, ManageRunner: grant.Runner}); err != nil {
 				return err
 			}
 		}
 		return nil
 	})
 	if err != nil {
-		return hostedInvitationView{}, errors.Join(mutation.ErrUncertain, err)
+		return InvitationView{}, errors.Join(mutation.ErrUncertain, err)
 	}
 	return view, nil
 }
 
-func (s *Service) editAccessInvitation(ctx context.Context, credential hubapi.APICredential, id string, grants []hostedMemberGrant) error {
+func (s *Service) EditInvitation(ctx context.Context, credential hubapi.APICredential, id string, grants []MemberGrant) error {
 	if grants == nil {
-		grants = []hostedMemberGrant{}
+		grants = []MemberGrant{}
 	}
-	view, err := s.pendingAccessInvitationFor(ctx, credential, id)
+	view, err := s.PendingInvitation(ctx, credential, id)
 	if err != nil {
 		return err
 	}
-	err = s.accessWrite(ctx, s.accessOrganization(), func(w tenantstore.Writer) error {
-		scope := hubscope.NativeScope{Organization: s.accessOrganization(), Credential: credential, RequireHostedAdmin: true}
-		if err := s.authorizeAccessScope(ctx, w, scope, true); err != nil {
+	err = s.write(ctx, s.deps.Organization, func(w tenantstore.Writer) error {
+		scope := hubscope.NativeScope{Organization: s.deps.Organization, Credential: credential, RequireHostedAdmin: true}
+		if err := s.deps.AuthorizeScope(ctx, w, scope, true); err != nil {
 			return fmt.Errorf("authorize invitation edit: %w", err)
 		}
 		current, err := w.AccessInvitation(ctx, id)
@@ -259,24 +259,24 @@ func (s *Service) editAccessInvitation(ctx context.Context, credential hubapi.AP
 			}
 			return hubapi.NativeNotFound()
 		}
-		if current.AcceptedUserID != "" || !current.ExpiresAt.After(s.config.Clock()) || current.Email != view.Email || current.Role != view.Role {
+		if current.AcceptedUserID != "" || !current.ExpiresAt.After(s.deps.Clock()) || current.Email != view.Email || current.Role != view.Role {
 			return hubapi.NativeNotFound()
 		}
-		currentView, err := s.accessInvitationView(ctx, w, current)
+		currentView, err := s.invitationView(ctx, w, current)
 		if err != nil {
 			return err
 		}
 		for _, old := range currentView.Grants {
-			if err := s.validateAccessInvitationGrant(ctx, w, credential, tracker.ProjectID(old.ProjectID), false, false); err != nil {
+			if err := s.validateInvitationGrant(ctx, w, credential, tracker.ProjectID(old.ProjectID), false, false); err != nil {
 				return fmt.Errorf("validate current invitation grant: %w", err)
 			}
 		}
-		if err := s.validateAccessInvitationGrants(ctx, w, credential, view.Email, grants); err != nil {
+		if err := s.validateInvitationGrants(ctx, w, credential, view.Email, grants); err != nil {
 			return fmt.Errorf("validate replacement invitation grants: %w", err)
 		}
 		rows := make([]accessstore.InvitationGrant, 0, len(grants))
 		for _, grant := range grants {
-			rows = append(rows, accessstore.InvitationGrant{OrganizationID: s.accessOrganization(), InvitationID: id, ProjectID: tracker.ProjectID(grant.ProjectID), CanWrite: grant.Write, ManageRunner: grant.Runner})
+			rows = append(rows, accessstore.InvitationGrant{OrganizationID: s.deps.Organization, InvitationID: id, ProjectID: tracker.ProjectID(grant.ProjectID), CanWrite: grant.Write, ManageRunner: grant.Runner})
 		}
 		if err := w.ReplaceAccessInvitationGrants(ctx, id, rows); err != nil {
 			return fmt.Errorf("replace invitation grants: %w", err)
@@ -289,10 +289,10 @@ func (s *Service) editAccessInvitation(ctx context.Context, credential hubapi.AP
 	return nil
 }
 
-func (s *Service) revokeAccessInvitation(ctx context.Context, credential hubapi.APICredential, id string) error {
+func (s *Service) RevokeInvitation(ctx context.Context, credential hubapi.APICredential, id string) error {
 	var current accessstore.Invitation
-	if err := s.accessRead(ctx, s.accessOrganization(), func(r tenantstore.Reader) error {
-		if err := s.authorizeAccessScope(ctx, r, hubscope.NativeScope{Organization: s.accessOrganization(), Credential: credential, RequireHostedAdmin: true}, true); err != nil {
+	if err := s.read(ctx, s.deps.Organization, func(r tenantstore.Reader) error {
+		if err := s.deps.AuthorizeScope(ctx, r, hubscope.NativeScope{Organization: s.deps.Organization, Credential: credential, RequireHostedAdmin: true}, true); err != nil {
 			return err
 		}
 		tenant, err := r.AccessTenant(ctx)
@@ -307,21 +307,21 @@ func (s *Service) revokeAccessInvitation(ctx context.Context, credential hubapi.
 	}); err != nil {
 		return err
 	}
-	if current.AcceptedUserID != "" || !current.ExpiresAt.After(s.config.Clock()) {
+	if current.AcceptedUserID != "" || !current.ExpiresAt.After(s.deps.Clock()) {
 		return hubapi.NativeNotFound()
 	}
 	if current.Role == "owner" && credential.HostedRole != "owner" {
 		return operatortool.ErrAccessDenied
 	}
-	audit, _, err := s.prepareAccessAudit(ctx, credential.Hosted, "action", "DELETE "+hostedOrganizationBase+"/members/invitations/:invitation", "", http.StatusNoContent)
+	audit, _, err := s.prepareAudit(ctx, credential.Hosted, "action", "DELETE "+s.deps.OrganizationBase+"/members/invitations/:invitation", "", http.StatusNoContent)
 	if err != nil {
 		return err
 	}
-	if err := auth.RevokeInvitationID(ctx, s.config.Hosted.Provider, id); err != nil {
+	if err := auth.RevokeInvitationID(ctx, s.deps.Hosted.Provider, id); err != nil {
 		return errors.Join(operatortool.ErrProviderUnavailable, err)
 	}
-	return s.accessWrite(ctx, s.accessOrganization(), func(w tenantstore.Writer) error {
-		if err := s.authorizeAccessScope(ctx, w, hubscope.NativeScope{Organization: s.accessOrganization(), Credential: credential, RequireHostedAdmin: true}, true); err != nil {
+	return s.write(ctx, s.deps.Organization, func(w tenantstore.Writer) error {
+		if err := s.deps.AuthorizeScope(ctx, w, hubscope.NativeScope{Organization: s.deps.Organization, Credential: credential, RequireHostedAdmin: true}, true); err != nil {
 			return err
 		}
 		tenant, err := w.AccessTenant(ctx)
@@ -342,26 +342,22 @@ func (s *Service) revokeAccessInvitation(ctx context.Context, credential hubapi.
 	})
 }
 
-func (s *Service) reserveAccessInvitationSeat(ctx context.Context, credential hubapi.APICredential, email string) (bool, error) {
-	runtimePlans := s.database.plansService().Plans()
-	if runtimePlans == nil {
-		return false, errors.New("hosted entitlements are disabled")
-	}
-	entitlement, err := hubapi.FeatureResult(s.database.plansService().Entitlement(ctx, nil, s.config.Clock()))
+func (s *Service) ReserveInvitationSeat(ctx context.Context, credential hubapi.APICredential, email string) (bool, error) {
+	entitlement, err := s.deps.PlanEntitlement(ctx, s.deps.Clock())
 	if err != nil {
 		return false, err
 	}
-	limit := entitlement.Allowances["members"]
+	limit := entitlement.MemberAllowance
 	if limit < 0 {
 		limit = 0
 	}
 	created := false
 	var limitErr *hostedplans.LimitError
-	err = s.accessWrite(ctx, s.accessOrganization(), func(w tenantstore.Writer) error {
+	err = s.write(ctx, s.deps.Organization, func(w tenantstore.Writer) error {
 		if err := w.LockAccessOrganization(ctx); err != nil {
 			return err
 		}
-		if err := s.authorizeAccessScope(ctx, w, hubscope.NativeScope{Organization: s.accessOrganization(), Credential: credential, RequireHostedAdmin: true}, true); err != nil {
+		if err := s.deps.AuthorizeScope(ctx, w, hubscope.NativeScope{Organization: s.deps.Organization, Credential: credential, RequireHostedAdmin: true}, true); err != nil {
 			return err
 		}
 		tenant, err := w.AccessTenant(ctx)
@@ -371,9 +367,9 @@ func (s *Service) reserveAccessInvitationSeat(ctx context.Context, credential hu
 		if credential.Hosted == nil || tenant.ProviderID != credential.Hosted.OrganizationID {
 			return operatortool.ErrAccessDenied
 		}
-		created, err = w.ReserveAccessMemberReservation(ctx, accessstore.MemberReservation{OrganizationID: s.accessOrganization(), Email: strings.ToLower(email), ExpiresAt: s.config.Clock().Add(time.Duration(runtimePlans.InvitationSeconds) * time.Second)}, s.config.Clock(), limit)
+		created, err = w.ReserveAccessMemberReservation(ctx, accessstore.MemberReservation{OrganizationID: s.deps.Organization, Email: strings.ToLower(email), ExpiresAt: s.deps.Clock().Add(time.Duration(entitlement.InvitationSeconds) * time.Second)}, s.deps.Clock(), limit)
 		if errors.Is(err, accessstore.ErrSeatLimit) {
-			members, reservations, countErr := w.AccessMemberSeatCounts(ctx, s.config.Clock())
+			members, reservations, countErr := w.AccessMemberSeatCounts(ctx, s.deps.Clock())
 			if countErr != nil {
 				return countErr
 			}
@@ -386,8 +382,4 @@ func (s *Service) reserveAccessInvitationSeat(ctx context.Context, credential hu
 		return false, limitErr
 	}
 	return created, err
-}
-
-func nativeUnavailable(message string) error {
-	return &hubapi.NativeError{Code: "unavailable", Message: message, Status: 503}
 }
