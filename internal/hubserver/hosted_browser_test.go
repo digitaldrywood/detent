@@ -19,10 +19,13 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/apikey"
+	"github.com/digitaldrywood/detent/internal/artifact"
+	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/auth"
 	"github.com/digitaldrywood/detent/internal/conversation"
 	"github.com/digitaldrywood/detent/internal/genkitbackend"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/attachmentstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/conversationstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
@@ -515,6 +518,29 @@ func newBrowserHostedFixtureBackendWithService(t *testing.T, allocated bool, org
 	mux.HandleFunc("POST /__preview/stop", func(w http.ResponseWriter, _ *http.Request) {
 		fixture.stopOnce.Do(func() { close(fixture.stop) })
 		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("POST /__preview/attachments", func(w http.ResponseWriter, r *http.Request) {
+		var metadata attachment.Metadata
+		if err := json.NewDecoder(r.Body).Decode(&metadata); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if metadata.SHA256 == "" {
+			metadata.SHA256 = artifact.Digest([]byte(metadata.ID))
+		}
+		if metadata.Uploader == "" {
+			metadata.Uploader = accounts["owner"].Subject
+		}
+		if metadata.CreatedAt.IsZero() {
+			metadata.CreatedAt = service.config.Clock().UTC()
+		}
+		if err := service.config.TenantRepository.WriteTenant(r.Context(), service.accessOrganization(), corestore.Serving, func(tx tenantstore.Writer) error {
+			return tx.CreateAttachment(r.Context(), attachmentstore.Record{OrganizationID: service.accessOrganization(), Kind: "attachment", Metadata: metadata})
+		}); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
 	})
 	mux.HandleFunc("GET /__preview/invitations", func(w http.ResponseWriter, _ *http.Request) {
 		provider.mu.Lock()
