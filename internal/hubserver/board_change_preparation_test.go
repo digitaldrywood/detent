@@ -124,8 +124,10 @@ func TestBoardChangePagePreservesArchivedAndCurrentCards(t *testing.T) {
 			t.Fatal(err)
 		}
 		scope := hubscope.NativeScope{Organization: org, Project: "example", Credential: hubapi.APICredential{ID: "test_hub_admin", Hash: apikey.HashToken(testHubAdminToken), Scope: hubapi.APIScopeAdmin}}
+		seededIDs := make([]tracker.NativeWorkItemID, 0, 200)
 		for index := range 200 {
 			id := tracker.NativeWorkItemID(fmt.Sprintf("wi_%03d", index))
+			seededIDs = append(seededIDs, id)
 			changeID := fmt.Sprintf("change_%03d", index)
 			versionID := fmt.Sprintf("version_%03d", index)
 			issue := tracker.NativeIssue{NativeReference: tracker.NativeReference{OrganizationID: org, ProjectID: "example", WorkItemID: id, Number: index + 1, Revision: 1}, Title: "Example", State: "Todo", Actor: tracker.Actor{Kind: "human", PrincipalID: "test_hub_admin"}, Archived: index%2 == 0, CreatedAt: now, UpdatedAt: now}
@@ -190,8 +192,9 @@ func TestBoardChangePagePreservesArchivedAndCurrentCards(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			maintain(org, id)
 			if index == 1 || index == 199 {
+				maintain(org, seededIDs...)
+				seededIDs = seededIDs[:0]
 				page, err := service.readBoardRecords(t.Context(), scope, url.Values{"limit": {"1"}})
 				if err != nil {
 					t.Fatal(err)

@@ -52,8 +52,8 @@ func TestPublishPhaseUsesConfiguredRepository(t *testing.T) {
 			root := filepath.Join(dir, "workspaces")
 			checkout := filepath.Join(root, "item")
 			git := func(args ...string) string { return phaseTestGit(t, args...) }
-			git("init", "--bare", "--template=", origin)
-			git("init", "--bare", "--template=", other)
+			git("init", "--bare", "--initial-branch=main", "--template=", origin)
+			git("init", "--bare", "--initial-branch=main", "--template=", other)
 			git("init", "--template=", source)
 			git("-C", source, "remote", "add", "origin", origin)
 			git("-C", source, "commit", "--allow-empty", "-m", "Phase source")
@@ -171,7 +171,7 @@ func TestPublishPhaseVerifiesReceiptedRemoteHistory(t *testing.T) {
 			dir := t.TempDir()
 			source, remote := filepath.Join(dir, "source"), filepath.Join(dir, "origin.git")
 			git := func(args ...string) string { return phaseTestGit(t, args...) }
-			git("init", "--bare", "--template=", remote)
+			git("init", "--bare", "--initial-branch=main", "--template=", remote)
 			git("init", "--initial-branch=main", "--template=", source)
 			git("-C", source, "remote", "add", "origin", remote)
 			git("-C", source, "commit", "--allow-empty", "-m", "Base")
