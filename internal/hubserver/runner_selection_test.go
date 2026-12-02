@@ -26,6 +26,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/policystore"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/issuecontract"
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
@@ -234,11 +235,14 @@ func TestRunnerAllowedProviderEligibility(t *testing.T) {
 					recordSelectionFixtureAttempt(t, preferred, r, issue, "succeeded", nil)
 				}
 				if scenario.contract != "" && !signedOutProject {
-					body := ""
-					if scenario.contract == "marker" {
-						body = issue.Body + "\n<!-- detent:no-dispatch -->"
+					if scenario.contract == "policy" {
+						issue = writeAdmissionIssue(t, preferred, issue, func(item *tracker.NativeIssue) {
+							item.IssueContract = &issuecontract.State{ReleaseDelivery: &issuecontract.ReleaseDeliveryApproval{PolicyID: "stale"}}
+						})
+					} else {
+						body := issue.Body + "\n<!-- detent:no-dispatch -->"
+						issue = updateSelectionFixtureBody(t, preferred, issue, body)
 					}
-					issue = updateSelectionFixtureBody(t, preferred, issue, body)
 				}
 				if scenario.providerPage {
 					providerCandidates = append(providerCandidates, providerClaim(r, issue, "").ProviderCandidates[0])

@@ -1021,9 +1021,12 @@ func TestReporterWorkflowTemplates(t *testing.T) {
 				requireNativeStatus(t, response, http.StatusOK)
 				decodeHubResponse(t, response, &issue)
 			}
+			contract, err := config.ResolvePolicyIssueContract(descriptor)
+			if err != nil {
+				t.Fatal(err)
+			}
 			evaluation, err = nativeIssueContractEvaluationForTest(t.Context(), f.service, scope, issue.WorkItemID)
 			claimable, reason = evaluation.Allowed, evaluation.Reason
-			wantReason := required[0]
 			var bodyBuilder strings.Builder
 			bodyBuilder.WriteString(test.body)
 			for _, heading := range required {
@@ -1031,10 +1034,12 @@ func TestReporterWorkflowTemplates(t *testing.T) {
 			}
 			engineeredBody := bodyBuilder.String()
 			if test.name == "engineering overlap" {
-				wantReason = "A human must confirm"
 				engineeredBody = test.body
-			}
-			if err != nil || test.name == "engineering overlap" && (claimable || !strings.Contains(reason, wantReason)) {
+				contractResult := contract.Evaluate(hubrecords.NativeContractIssue(issue))
+				if err != nil || !claimable || reason != "" || contractResult.Satisfied() || !contractResult.NeedsConfirmation {
+					t.Fatalf("promoted contract=%t, %s, %v, eval=%+v", claimable, reason, err, contractResult)
+				}
+			} else if err != nil {
 				t.Fatalf("promoted contract=%t, %s, %v", claimable, reason, err)
 			}
 			response = f.request(t, member, http.MethodPatch, f.base+"/work-items/"+string(issue.WorkItemID), tracker.UpdateIssue{Mutation: tracker.Mutation{IdempotencyKey: "engineer"}, ExpectedRevision: issue.Revision, Body: new(engineeredBody)})
@@ -1044,10 +1049,11 @@ func TestReporterWorkflowTemplates(t *testing.T) {
 				response = f.request(t, member, http.MethodPost, f.base+"/work-items/"+string(issue.WorkItemID)+"/workflow", tracker.Transition{Mutation: tracker.Mutation{IdempotencyKey: "promote-confirmed"}, ExpectedRevision: issue.Revision, State: "Todo", Reason: "user_requested"})
 				requireNativeStatus(t, response, http.StatusOK)
 			}
+			contractResult := contract.Evaluate(hubrecords.NativeContractIssue(issue))
 			evaluation, err = nativeIssueContractEvaluationForTest(t.Context(), f.service, scope, issue.WorkItemID)
 			claimable, reason = evaluation.Allowed, evaluation.Reason
-			if err != nil || !claimable || reason != "" {
-				t.Fatalf("engineered contract=%t, %s, %v", claimable, reason, err)
+			if err != nil || !claimable || reason != "" || !contractResult.Satisfied() || contractResult.NeedsConfirmation {
+				t.Fatalf("engineered contract=%t, %s, %v, eval=%+v", claimable, reason, err, contractResult)
 			}
 		})
 	}

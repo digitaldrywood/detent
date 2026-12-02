@@ -151,6 +151,9 @@ type Service struct {
 }
 
 func New(deps Deps) *Service {
+	if deps.BusyTimeout <= 0 {
+		deps.BusyTimeout = hubapi.DefaultCleanupBudget
+	}
 	return &Service{deps: deps}
 }
 
