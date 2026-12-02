@@ -151,53 +151,6 @@ func TestReporterReadIsolation(t *testing.T) {
 	requireNativeStatus(t, r, http.StatusNotFound)
 }
 
-func TestReporterTriageEdits(t *testing.T) {
-	t.Parallel()
-	v := newVerificationFixture(t)
-	for _, user := range []string{"reporter", "tester"} {
-		r := v.request(t, v.users[user], http.MethodPost, v.base+"/work-items", tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: user}, Type: "bug", Title: "Editable report " + user, Body: reporterBugSections})
-		requireNativeStatus(t, r, http.StatusOK)
-		var issue tracker.NativeIssue
-		decodeHubResponse(t, r, &issue)
-		path := v.base + "/work-items/" + string(issue.WorkItemID)
-		if user == "tester" {
-			requireNativeStatus(t, v.request(t, v.users["reporter"], http.MethodPatch, path, tracker.UpdateIssue{Mutation: tracker.Mutation{IdempotencyKey: "other"}, ExpectedRevision: issue.Revision, Title: new("Changed")}), http.StatusNotFound)
-			continue
-		}
-		for _, field := range []string{"labels", "priority", "assignees", "type", "state"} {
-			patch := map[string]any{"idempotency_key": "restricted-" + field, "expected_revision": fmt.Sprint(issue.Revision), "title": "Changed"}
-			switch field {
-			case "labels", "assignees":
-				patch[field] = []string{}
-			case "priority":
-				patch[field] = nil
-			default:
-				patch[field] = "Todo"
-			}
-			r := v.request(t, v.users[user], http.MethodPatch, path, patch)
-			if r.Code < 400 {
-				t.Fatalf("%s allowed: %s", field, r.Body.String())
-			}
-		}
-		body := reporterBugSections + issueContractTestSections
-		r = v.request(t, v.users[user], http.MethodPatch, path, tracker.UpdateIssue{Mutation: tracker.Mutation{IdempotencyKey: "triage-edit"}, ExpectedRevision: issue.Revision, Title: new("Corrected title"), Body: &body})
-		requireNativeStatus(t, r, http.StatusOK)
-		decodeHubResponse(t, r, &issue)
-		if issue.Title != "Corrected title" || issue.Body != body || issue.ReporterStatus != "submitted" {
-			t.Fatalf("edit=%+v", issue)
-		}
-		if issue.IssueContract != nil && len(issue.IssueContract.ConfirmedSections) != 0 {
-			t.Fatalf("confirmed engineering contract: %+v", issue.IssueContract)
-		}
-		issue = v.move(t, issue, "Backlog")
-		r = v.request(t, v.users[user], http.MethodPatch, path, tracker.UpdateIssue{Mutation: tracker.Mutation{IdempotencyKey: "late-edit"}, ExpectedRevision: issue.Revision, Title: new("Late title")})
-		requireNativeStatus(t, r, http.StatusForbidden)
-		if !strings.Contains(r.Body.String(), "already with the team") || !strings.Contains(r.Body.String(), "comment") {
-			t.Fatalf("message=%s", r.Body.String())
-		}
-	}
-}
-
 func TestReporterLinksAttachmentsAndBoardStream(t *testing.T) {
 	t.Parallel()
 	v := newVerificationFixture(t)

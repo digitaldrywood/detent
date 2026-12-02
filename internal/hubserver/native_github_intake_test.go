@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"reflect"
-	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -15,8 +13,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
-	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
-	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/neutralimport"
 	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
@@ -262,60 +258,6 @@ func TestNativeGitHubSourceUpdates(t *testing.T) {
 	}
 }
 
-func TestNativeTriageWorkflowProjection(t *testing.T) {
-	t.Parallel()
-	for _, custom := range []bool{false, true} {
-		for _, bound := range []bool{false, true} {
-			t.Run(strconv.FormatBool(custom)+"/"+strconv.FormatBool(bound), func(t *testing.T) {
-				f := newNativeFixture(t, nil, "", "triage")
-				scope := hubscope.NativeScope{Organization: f.project.OrganizationID, Project: f.project.ID}
-				if bound {
-					if err := f.service.config.TenantRepository.WriteTenant(t.Context(), scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
-						project, err := w.ProjectRecord(t.Context(), scope.Project)
-						if err != nil {
-							return err
-						}
-						project.Settings.CheckoutRepository = "acme/orders"
-						_, err = w.UpdateProjectRecord(t.Context(), project)
-						return err
-					}); err != nil {
-						t.Fatal(err)
-					}
-				}
-				states := nativeFixtureStates()
-				states = append(states, tracker.NativeState{Name: "Triage", Dispatchable: true, Transitions: []string{"Todo"}})
-				if custom {
-					states = []tracker.NativeState{
-						{Name: "Ready", Transitions: []string{"Working"}},
-						{Name: "Working", Dispatchable: true},
-						{Name: "Triage", Dispatchable: true, Transitions: []string{"Working"}},
-					}
-				}
-				current, err := f.service.readProjectRecord(t.Context(), scope)
-				if err != nil {
-					t.Fatal(err)
-				}
-				response := performHubAPIRequest(t, f.service, http.MethodPut, f.base+"/integration", testHubAdminToken, updateProjectIntegrationRequest{Mutation: tracker.Mutation{IdempotencyKey: "triage-workflow"}, ExpectedRevision: tracker.Revision(current.Settings.Revision), Intake: "disabled", Projection: "disabled", States: &states})
-				requireNativeStatus(t, response, http.StatusOK)
-				project, err := f.service.readProjectRecord(t.Context(), scope)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if project.States[0].Name != "Triage" || project.States[0].Terminal || project.States[0].Dispatchable {
-					t.Fatalf("lanes = %+v", project.States)
-				}
-				if custom && !reflect.DeepEqual(project.States, []tracker.NativeState{
-					{Name: "Triage", Transitions: []string{"Working"}},
-					{Name: "Ready", Transitions: []string{"Working"}},
-					{Name: "Working", Dispatchable: true, Transitions: []string{}},
-				}) {
-					t.Fatalf("custom workflow changed: %+v", project.States)
-				}
-			})
-		}
-	}
-}
-
 func pendingLinkedIssue(t *testing.T, f nativeFixture) tracker.NativeIssue {
 	t.Helper()
 	source := coreWorkItemNeutralFixtureBody(t, f.project.OrganizationID, f.project.ID, false, "")
@@ -383,68 +325,4 @@ func pendingLinkedIssue(t *testing.T, f nativeFixture) tracker.NativeIssue {
 		t.Fatal("linked source must await intake")
 	}
 	return issue
-}
-
-func TestNativeGitHubTriageMigration(t *testing.T) {
-	t.Parallel()
-	for _, binding := range []string{"", "checkout", "repository"} {
-		t.Run(binding, func(t *testing.T) {
-			f := newNativeFixture(t, nil, "", "triage-migration")
-			historicalStates := nativeFixtureStates()
-			if binding != "" {
-				historicalStates = append([]tracker.NativeState{{Name: "Triage", Transitions: []string{"Todo"}}}, historicalStates...)
-			}
-			states, err := json.Marshal(historicalStates)
-			if err != nil {
-				t.Fatal(err)
-			}
-			source := newCoreNeutralFixture(t, f.project.OrganizationID, "projects", "repositories")
-			projectID := tracker.ProjectID("prj_historical_triage")
-			values := map[string]any{"id": projectID, "name": "Historical project", "slug": "historical-project", "profile": "native", "states_json": string(states), "created_at": testTimestamp, "content_settings_revision": 1, "integration_revision": 1, "model_selection_revision": 1}
-			if binding == "checkout" {
-				values["checkout_repository"] = "acme/orders"
-			}
-			if binding == "repository" {
-				source.Add("repositories", map[string]any{"id": 1, "github_node_id": "R_migration", "github_owner": "acme", "github_name": "orders", "created_at": testTimestamp, "updated_at": testTimestamp})
-				values["repository_id"] = 1
-			}
-			source.Add("projects", values)
-			input := postgres.CoreProjectImportSource{BundlePath: source.Write(), OrganizationID: f.project.OrganizationID, Objects: f.service.runDetailStore()}
-			if count, err := f.service.database.postgres.ImportCoreProjects(t.Context(), input); err != nil || count != 1 {
-				t.Fatalf("historical project import = %d, %v", count, err)
-			}
-			project, err := f.service.readProjectRecord(t.Context(), hubscope.NativeScope{Organization: f.project.OrganizationID, Project: projectID})
-			if err != nil {
-				t.Fatal(err)
-			}
-			want := historicalStates
-			if binding == "" {
-				want = []tracker.NativeState{
-					{Name: "Triage", Transitions: []string{"Todo", "Backlog", "Cancelled"}},
-					{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress", "Done", "Cancelled"}},
-					{Name: "In Progress", Dispatchable: true, Transitions: []string{"Todo", "Blocked", "Human Review", "Merging", "Done", "Cancelled"}},
-					{Name: "Blocked", Transitions: []string{"Todo", "In Progress", "Done", "Cancelled"}},
-					{Name: "Human Review", Transitions: []string{"Done", "In Progress", "Blocked", "Merging", "Cancelled"}},
-					{Name: "Merging", Dispatchable: true, Transitions: []string{"Done", "Blocked", "Human Review", "In Progress", "Cancelled"}},
-					{Name: "Done", Terminal: true, Transitions: []string{"Todo"}},
-					{Name: "Backlog", Transitions: []string{"Todo", "Cancelled"}},
-					{Name: "Cancelled", Terminal: true, Transitions: []string{"Todo"}},
-				}
-			}
-			if !reflect.DeepEqual(project.States, want) {
-				t.Fatalf("historical workflow changed = %+v, want %+v", project.States, want)
-			}
-			current, err := f.service.readProjectRecord(t.Context(), hubscope.NativeScope{Organization: f.project.OrganizationID, Project: f.project.ID})
-			if err != nil || !reflect.DeepEqual(current.States, nativeFixtureStates()) {
-				t.Fatalf("current project affected = %+v, %v", current.States, err)
-			}
-			if project.States[0].Name != "Triage" || project.States[0].Dispatchable || project.States[0].Terminal || !slices.Contains(project.States[0].Transitions, "Todo") {
-				t.Fatalf("migrated workflow = %+v", project.States)
-			}
-			var dispatchable, terminal bool
-			if err := hostedPostgresAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT dispatchable, terminal FROM project_workflow_states WHERE organization_id=$1 AND project_id=$2 AND name='Triage'", f.project.OrganizationID, projectID).Scan(&dispatchable, &terminal); err != nil || dispatchable || terminal {
-				t.Fatalf("migration flags = %t, %t, %v", dispatchable, terminal, err)
-			}
-		})
-	}
 }

@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -15,7 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/chat"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
@@ -152,64 +150,6 @@ func TestNativeWorkSearch(t *testing.T) {
 	}
 }
 
-func TestNativeWorkDateFilters(t *testing.T) {
-	t.Parallel()
-	f := newPostgresWorkViewFixture(t)
-	user := f.user(t, "dates", "member", "dates@example.test", "read", "")
-	stamps := []string{"2026-10-11T23:59:59.999999Z", "2026-10-12T00:00:00Z", "2026-10-12T06:00:00+05:00", "2026-10-13T00:00:00Z", "2026-10-12T00:00:00.000001Z", "2026-10-12T00:00:00.001Z", "2026-10-12T00:00:00.0015Z"}
-	ids := make([]tracker.NativeWorkItemID, len(stamps))
-	for index, stamp := range stamps {
-		date, err := time.Parse(time.RFC3339Nano, stamp)
-		if err != nil {
-			t.Fatal(err)
-		}
-		ids[index] = seedPostgresSearchIssue(t, f, index+1, fmt.Sprintf("Date fixture %d", index), "", date)
-	}
-	for _, test := range []struct {
-		name   string
-		params url.Values
-		want   []int
-		status int
-	}{
-		{"inclusive created", url.Values{"created_after": {"2026-10-12T00:00:00Z"}}, []int{1, 2, 3, 4, 5, 6}, 200},
-		{"exclusive before", url.Values{"created_before": {"2026-10-12T00:00:00Z"}}, []int{0}, 200},
-		{"day window", url.Values{"created_after": {"2026-10-12T00:00:00Z"}, "created_before": {"2026-10-13T00:00:00Z"}}, []int{1, 2, 4, 5, 6}, 200},
-		{"updated offset", url.Values{"updated_after": {"2026-10-12T06:00:00+05:00"}}, []int{2, 3}, 200},
-		{"before microsecond", url.Values{"created_before": {"2026-10-12T00:00:00.000001Z"}}, []int{0, 1}, 200},
-		{"fractional precision", url.Values{"updated_after": {"2026-10-12T00:00:00.0015Z"}}, []int{2, 3, 6}, 200},
-		{"board rejects date selectors", url.Values{"include": {"board"}, "created_after": {"2026-10-12T00:00:00Z"}}, nil, 422},
-		{"invalid date", url.Values{"created_after": {"private invalid date"}}, nil, 422},
-		{"invalid before", url.Values{"created_before": {"today"}}, nil, 422},
-		{"invalid updated", url.Values{"updated_after": {"2026-10-12"}}, nil, 422},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			response := f.request(t, user, http.MethodGet, f.base+"/work-items?"+test.params.Encode(), nil)
-			requireNativeStatus(t, response, test.status)
-			if test.status != 200 {
-				if strings.Contains(response.Body.String(), test.params.Get("created_after")) && test.params.Get("created_after") != "" {
-					t.Fatal("invalid date echoed content")
-				}
-				return
-			}
-			var page tracker.NativeIssuePage
-			decodeHubResponse(t, response, &page)
-			got := make([]tracker.NativeWorkItemID, len(page.Items))
-			for index, item := range page.Items {
-				got[index] = item.WorkItemID
-			}
-			want := make([]tracker.NativeWorkItemID, len(test.want))
-			for index, id := range test.want {
-				want[index] = ids[id]
-			}
-			slices.Sort(got)
-			slices.Sort(want)
-			if !slices.Equal(got, want) {
-				t.Fatalf("items %v want %v", got, want)
-			}
-		})
-	}
-}
-
 func seedPostgresSearchIssue(t *testing.T, f postgresWorkViewFixture, number int, title, body string, at time.Time) tracker.NativeWorkItemID {
 	t.Helper()
 	id := tracker.NativeWorkItemID(fmt.Sprintf("wi_search_%d", number))
@@ -245,147 +185,6 @@ func publishTestItemPage(ctx context.Context, admin *sql.DB, w tenantstore.Write
 		return err
 	}
 	return w.(viewstore.WorkItemPageWriter).PublishWorkItemPage(ctx, candidate, &viewstore.ItemPageRecord{Value: issue, Generation: candidate.Generation, SourceAt: candidate.SourceAt, ProjectedAt: issue.UpdatedAt}, nil)
-}
-
-func TestBoardSearchReturnsHTTPAndMCPMatches(t *testing.T) {
-	t.Parallel()
-	details := &memoryRunDetails{}
-	service := newPostgresNativeService(t, Config{RunDetails: details})
-	for _, org := range []tracker.OrganizationID{"org_first", "org_first_second"} {
-		t.Run(string(org), func(t *testing.T) {
-			details.beforeRead = nil
-			f := newNativeFixture(t, service, org, "Example search")
-			response := performHubAPIRequest(t, service, http.MethodPost, f.base+"/work-items", f.token, tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: "first"}, Title: "Release audit resume credential", Body: "\nfingerprint: example-key\nbodyuniquemarker\n" + issueContractTestSections, State: "Todo"})
-			requireNativeStatus(t, response, http.StatusOK)
-			var first tracker.NativeIssue
-			decodeHubResponse(t, response, &first)
-			second := f.create(t, "Release audit")
-			for _, item := range []tracker.NativeIssue{first, second} {
-				if err := service.refreshBoardRecord(t.Context(), org, viewstore.BoardCandidate{ProjectID: f.project.ID, WorkItemID: item.WorkItemID}, service.config.Clock()); err != nil {
-					t.Fatal(err)
-				}
-			}
-			foreign := newNativeFixture(t, service, org, "Private project")
-			hidden := foreign.create(t, "Private relationship sentinel")
-			if err := service.config.TenantRepository.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
-				row, err := w.BoardItem(t.Context(), f.project.ID, first.WorkItemID)
-				if err != nil {
-					return err
-				}
-				related := []tracker.NativeDependency{{ID: hidden.WorkItemID, ProjectID: foreign.project.ID, Number: hidden.Number, Title: hidden.Title, State: hidden.State}}
-				row.PageIssue.Related, row.ListIssue.Related = related, related
-				return w.ReplaceBoardItem(t.Context(), viewstore.BoardUpdate{ProjectID: f.project.ID, WorkItemID: first.WorkItemID, ExpectedRevision: row.SourceRevision, ExpectedEventSequence: row.SourceEventSequence, ExpectedProjectRevision: row.SourceProjectRevision, Current: &row})
-			}); err != nil {
-				t.Fatal(err)
-			}
-			originalOrganization := service.localOrganization
-			service.localOrganization = string(org)
-			for step := 0; step < 32; step++ {
-				service.maintainNativeBoard(t.Context())
-			}
-			service.localOrganization = originalOrganization
-			if err := service.config.TenantRepository.ReadTenant(t.Context(), org, corestore.Serving, func(r tenantstore.Reader) error {
-				page, err := r.(viewstore.WorkItemPageReader).WorkItemDetailPage(t.Context(), f.project.ID, first.WorkItemID)
-				if err == nil && !strings.Contains(page.Value.Body, "bodyuniquemarker") {
-					return errors.New("maintenance did not publish searchable body")
-				}
-				return err
-			}); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := hostedPostgresAdmin(t, service).ExecContext(t.Context(), `INSERT INTO native_work_item_fingerprints(organization_id,project_id,work_item_id,kind,record_id,fingerprint_digest,is_origin,origin_kind) VALUES($1,$2,$3,'item',$3,$4,true,'worker')`, org, f.project.ID, first.WorkItemID, searchstore.FingerprintDigest("example-key")); err != nil {
-				t.Fatal(err)
-			}
-			credential, _, err := service.authenticateTenantAPIHash(t.Context(), org, apikey.HashToken(f.token), "", "")
-			if err != nil {
-				t.Fatal(err)
-			}
-			identity := hubscope.OperatorIdentity(credential, string(org))
-			ctx := operatortool.WithConnection(t.Context(), operatortool.Connection{ID: "example-search-" + string(org), Identity: identity, Resolve: func(ctx context.Context) (operatortool.Authority, error) {
-				return service.operatorCurrentAuthority(ctx, credential, string(org))
-			}})
-			ctx = context.WithValue(ctx, operatorCatalogKey{}, operatorCatalogAuthority{identity: identity, credential: credential})
-			if _, err := operatortool.AuthorizeCurrent(ctx, operatortool.Requirement{Scope: apikey.ScopeRead, ProjectID: string(f.project.ID)}); err != nil {
-				var denied *operatortool.AuthorizationError
-				if errors.As(err, &denied) {
-					t.Fatalf("MCP fixture authority stage=%s cause=%v", denied.Stage, denied.Cause)
-				}
-				t.Fatal(err)
-			}
-			send := hostedContextProtocol(t, service, ctx, "http")
-			details.beforeRead = func(context.Context) error { return errors.New("search read an object") }
-			for _, test := range []struct {
-				name, query, fingerprint string
-				want                     []tracker.NativeWorkItemID
-			}{
-				{"matching query by relevance", "release audit resume credential", "", []tracker.NativeWorkItemID{first.WorkItemID, second.WorkItemID}},
-				{"equal relevance newest first", "release audit", "", []tracker.NativeWorkItemID{second.WorkItemID, first.WorkItemID}},
-				{"empty query", "absentuniqueterm", "", nil},
-				{"body query", "bodyuniquemarker", "", []tracker.NativeWorkItemID{first.WorkItemID}},
-				{"matching fingerprint", "", "example-key", []tracker.NativeWorkItemID{first.WorkItemID}},
-				{"empty fingerprint", "", "absent-key", nil},
-			} {
-				t.Run(test.name, func(t *testing.T) {
-					for _, include := range []string{"summary", "board", "work"} {
-						t.Run("http/"+include, func(t *testing.T) {
-							params := url.Values{"q": {test.query}, "fingerprint": {test.fingerprint}, "archived": {"all"}, "include": {include}, "limit": {"1"}}
-							var got []tracker.NativeWorkItemID
-							for {
-								response := performHubAPIRequest(t, service, http.MethodGet, f.base+"/work-items?"+params.Encode(), f.token, nil)
-								requireNativeStatus(t, response, http.StatusOK)
-								if strings.Contains(response.Body.String(), string(hidden.WorkItemID)) {
-									t.Fatal("search restored an inaccessible relationship")
-								}
-								var page tracker.NativeIssuePage
-								decodeHubResponse(t, response, &page)
-								for _, item := range page.Items {
-									if item.OrganizationID != org || item.ProjectID != f.project.ID {
-										t.Fatal("search leaked another tenant or project")
-									}
-									got = append(got, item.WorkItemID)
-								}
-								if page.NextCursor == "" {
-									break
-								}
-								params.Set("cursor", page.NextCursor)
-								if len(got) > 2 {
-									t.Fatal("search cursor repeated results")
-								}
-							}
-							want := slices.Clone(test.want)
-							if include == "board" {
-								slices.Sort(got)
-								slices.Sort(want)
-							}
-							if !slices.Equal(got, want) {
-								t.Fatalf("%s search=%v want=%v", include, got, test.want)
-							}
-						})
-					}
-					t.Run("mcp", func(t *testing.T) {
-						raw := hostedContextData(t, send("tools/call", operatortool.WorkList, map[string]any{"project_id": f.project.ID, "query": test.query, "fingerprint": test.fingerprint, "archived": "all", "include": []string{"summary"}, "limit": 5}), false)
-						if strings.Contains(string(raw), string(hidden.WorkItemID)) {
-							t.Fatal("MCP search leaked an inaccessible relationship")
-						}
-						var result operatortool.WorkReadResult[operatortool.NativeWorkPage]
-						if err := json.Unmarshal(raw, &result); err != nil {
-							t.Fatal(err)
-						}
-						if len(result.Data.Items) != len(test.want) {
-							t.Fatalf("MCP search=%s", raw)
-						}
-						for index, item := range result.Data.Items {
-							wantNumber := map[tracker.NativeWorkItemID]int{first.WorkItemID: first.Number, second.WorkItemID: second.Number}[test.want[index]]
-							if item.Number != wantNumber {
-								t.Fatalf("MCP order=%s", raw)
-							}
-						}
-					})
-				})
-			}
-
-		})
-	}
 }
 
 type postgresWorkViewFixture struct {

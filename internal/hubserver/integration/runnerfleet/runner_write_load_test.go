@@ -1,4 +1,4 @@
-package hubserver
+package runnerfleet_test
 
 import (
 	"bytes"
@@ -15,11 +15,18 @@ import (
 	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/apikey"
+	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/conversation"
+	"github.com/digitaldrywood/detent/internal/hubserver"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/conversations"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubtest"
+	"github.com/digitaldrywood/detent/internal/hubserver/integration/hubfixture"
+	"github.com/digitaldrywood/detent/internal/hubserver/internal/hubdeps"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
@@ -27,8 +34,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-// writeLoadSession is one claimed attempt streaming into its linked
-// conversation, the shape a running agent session puts on the Hub.
 type writeLoadSession struct {
 	identity     map[string]any
 	conversation string
@@ -36,90 +41,144 @@ type writeLoadSession struct {
 }
 
 type writeLoadFixture struct {
-	nativeFixture
+	hubfixture.Native
+	clock    *hubtest.Clock
 	worker   string
 	now      time.Time
-	runners  []runnerFixture
+	runners  []hubfixture.Runner
 	sessions []writeLoadSession
 }
 
-func newWriteLoadFixture(t *testing.T, runners, sessions int) *writeLoadFixture {
+type writeLoadArchiveStore struct {
+	mu      sync.Mutex
+	objects map[string][]byte
+}
+
+func (s *writeLoadArchiveStore) PublishContent(_ context.Context, organization string, content []byte) (attachment.ArchiveReference, error) {
+	ref, _, err := attachment.PrepareArchive(organization, 1, bytes.NewReader(content))
+	if err != nil {
+		return attachment.ArchiveReference{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.objects == nil {
+		s.objects = map[string][]byte{}
+	}
+	s.objects[ref.Key] = bytes.Clone(content)
+	return ref, nil
+}
+
+func (s *writeLoadArchiveStore) ReadContent(_ context.Context, _ string, ref attachment.ArchiveReference) ([]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	data, ok := s.objects[ref.Key]
+	if !ok {
+		return nil, errors.New("archive content not found")
+	}
+	return bytes.Clone(data), nil
+}
+
+func newWriteLoadFixture(t *testing.T, runners, sessions int, requestTimeout func(context.Context, time.Duration) (context.Context, context.CancelFunc)) *writeLoadFixture {
 	t.Helper()
 	now := time.Now().UTC().Truncate(time.Microsecond)
-	repository, _ := projectRecordPostgresWithClock(t, 4, func() time.Time { return now })
-	config := Config{Conversation: &ConversationConfig{Enabled: true, QuestionTimeout: time.Hour}, Clock: func() time.Time { return now }, SecretKeys: secretTestKeys(t, "1", "1")}
-	service := openLocalPostgresHubTestService(t, repository, config)
-	service.registerConversationRoutes(service.echo)
-	primary := tracker.OrganizationID("org_first")
-	for _, organization := range []tracker.OrganizationID{primary, primary + "_second"} {
-		seedPostgresHubAdmin(t, repository, service, nativeOrganization{ID: organization, Name: string(organization), Slug: strings.ReplaceAll(string(organization), "_", "-")})
-		key := bytes.Repeat([]byte{0x5a}, 32)
-		envelope, err := service.config.SecretKeys.Seal(key, accessstore.SecretAAD(organization, "", accessstore.NativeCursorKeyKind))
+	clock := hubtest.NewClock(now)
+	plans := hostedplans.CapacityPlans()
+	plans.Base = hostedplans.PlanReference{ID: "scale", Version: 1}
+	cfg := hubfixture.Config{
+		Hosted: &hostedplans.HostedConfig{
+			Plans:                &plans,
+			OrganizationID:       string(hubfixture.Primary),
+			WorkOSOrganizationID: "org_provider",
+			BootstrapSubject:     "user_owner",
+			PublicURL:            "http://127.0.0.1:7777",
+		},
+		Conversation: &hubserver.ConversationConfig{Enabled: true, QuestionTimeout: time.Hour, ArchiveContents: &writeLoadArchiveStore{}},
+		Clock:        clock.Now,
+	}
+	if requestTimeout != nil {
+		cfg = hubserver.WithDeps(cfg, hubdeps.Deps{RequestTimeout: requestTimeout})
+	}
+	hosted := hubfixture.OpenHosted(t, cfg)
+	h := hosted.Hub
+	hubfixture.SeedOrganization(t, h.Repository, hubfixture.Secondary, hubfixture.AdminToken, now)
+	f := hubfixture.NewNative(t, h, h.Primary, "write-load")
+	policy := hubfixture.Policy()
+	owner := hosted.User(t, "write-load-owner", "owner", "owner@example.test", "", "")
+	hosted.Grant(t, owner, f.Project.ID, true, true)
+	enrollRunner := func(capacity int, backends isolation.Report) hubfixture.Runner {
+		t.Helper()
+		binding := runnerauth.NewBinding()
+		credential, err := apikey.GenerateToken()
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := repository.WriteTenant(t.Context(), organization, corestore.Serving, func(w tenantstore.Writer) error {
-			if err := w.CreateHubIdentity(t.Context(), accessstore.HubIdentity{OrganizationID: organization, ID: hubapi.NewID("hub"), CursorKey: key}); err != nil {
-				return err
-			}
-			return w.StoreAccessSecret(t.Context(), accessstore.Secret{OrganizationID: organization, Kind: accessstore.NativeCursorKeyKind, Envelope: envelope, UpdatedAt: now}, accessstore.SecretAudit{OrganizationID: organization, Kind: accessstore.NativeCursorKeyKind, Actor: "fixture", Event: "create", KeyVersion: envelope.Version, RecordedAt: now})
-		}); err != nil {
-			t.Fatal(err)
+		orgBase := hubfixture.OrganizationBase(f.Project.OrganizationID)
+		operations := []string{runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Collaborate, runnerauth.Events}
+		response := hosted.Request(t, owner, http.MethodPost, orgBase+"/runner-enrollments", runnerauth.EnrollmentRequest{Scope: "projects", Binding: binding, ProjectIDs: []tracker.ProjectID{f.Project.ID}, Operations: operations, TTLSeconds: 60})
+		hubfixture.RequireStatus(t, response, http.StatusCreated)
+		var enrollment runnerauth.Enrollment
+		hubfixture.Decode(t, response, &enrollment)
+		r := hubfixture.Runner{
+			Native: f, Binding: binding, Enrollment: enrollment, OrgBase: orgBase,
+			Redemption: runnerauth.Redemption{BackendIsolation: backends, Binding: binding, Credential: credential, Hostname: "customer-host", DisplayName: "Runner", Capacity: capacity, Version: "test"},
 		}
+		r.Enroll(t)
+		return r
 	}
-	service.database.hostedOrganization, service.localOrganization, service.requestMetrics.Organization = primary, string(primary), primary
-	f := newNativeFixture(t, service, primary, "write-load")
-	policy := hubTestPolicy()
-	approveHubTestPolicy(t, f.service, f.base+"/policy", policy)
-	d := f.service.database
-	d.hostedOrganization = f.project.OrganizationID
-	plans := hostedplans.CapacityPlans()
-	plans.Base = hostedplans.PlanReference{ID: "scale", Version: 1}
-	if err := hubapi.FromFeatureError(d.plansService().ConfigurePlans(t.Context(), hostedplans.PlansInput(&hostedplans.HostedConfig{Plans: &plans}))); err != nil {
-		t.Fatal(err)
-	}
-	streamRunner := prepareRunner(t, f, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Collaborate, runnerauth.Events)
-	streamRunner.redemption.Capacity = max(sessions, 1)
-	streamRunner.redemption.BackendIsolation = isolation.Report{"codex": {isolation.Sandbox, isolation.NativeTrusted}}
-	streamRunner.enroll(t)
-	fixture := &writeLoadFixture{nativeFixture: f, worker: streamRunner.redemption.Credential, now: now}
+	streamRunner := enrollRunner(max(sessions, 1), isolation.Report{"codex": {isolation.Sandbox, isolation.NativeTrusted}})
+	fixture := &writeLoadFixture{Native: f, clock: clock, worker: streamRunner.Redemption.Credential, now: now}
 	capacity := max(sessions, 1)
-	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/machines/"+string(streamRunner.binding.MachineID)+"/heartbeat", fixture.worker,
-		map[string]any{"display_name": "stream runner", "capacity": capacity, "version": "test", "backend_isolation": streamRunner.redemption.BackendIsolation,
+	hubfixture.RequireStatus(t, h.Request(t, http.MethodPost, f.Base+"/machines/"+string(streamRunner.Binding.MachineID)+"/heartbeat", fixture.worker,
+		map[string]any{"display_name": "stream runner", "capacity": capacity, "version": "test", "backend_isolation": streamRunner.Redemption.BackendIsolation,
 			"capacity_configuration": runnerauth.CapacityConfig{Revision: strings.Repeat("c", 64), LocalLimit: capacity, ClientLimit: capacity, RuntimeLimit: capacity, Manageable: true, ObservedAt: now}}), http.StatusOK)
 	for range runners {
-		r := prepareRunner(t, f, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Collaborate, runnerauth.Events)
-		r.enroll(t)
-		fixture.runners = append(fixture.runners, r)
+		fixture.runners = append(fixture.runners, enrollRunner(2, isolation.Report{"test": {isolation.Sandbox, isolation.NativeTrusted}}))
 	}
-	owner := conversationFixturePrincipal(t, f, "write-load-owner")
+	ownerID := hubapi.NewID("credential")
+	ownerToken := hubapi.NewID("token")
+	if err := h.Repository.WriteTenant(t.Context(), f.Project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+		if err := w.CreateAccessCredential(t.Context(), accessstore.Credential{OrganizationID: f.Project.OrganizationID, ID: ownerID, Name: "write-load-owner", Hash: apikey.HashToken(ownerToken), Scope: "operator", Kind: "service", NativeOnly: true, ProjectAccess: "selected", CreatedAt: now, UpdatedAt: now}); err != nil {
+			return err
+		}
+		return w.CreateAccessTokenGrant(t.Context(), accessstore.TokenGrant{OrganizationID: f.Project.OrganizationID, TokenID: ownerID, ProjectID: f.Project.ID})
+	}); err != nil {
+		t.Fatal(err)
+	}
 	for index := range sessions {
-		issue := f.create(t, fmt.Sprintf("write-load-%d", index))
-		claim := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", fixture.worker, tracker.NativeClaim{PolicyID: policy.ID, WorkItemID: issue.WorkItemID, MachineID: streamRunner.binding.MachineID, SessionID: hubapi.NewID("session"), TTLSeconds: 600, ProtocolMajor: 2, Capabilities: []string{"native_issues", "scoped_collaboration", tracker.NativeExecutionCapability}})
-		requireNativeStatus(t, claim, http.StatusOK)
+		createResponse := hosted.Request(t, owner, http.MethodPost, f.Base+"/work-items", tracker.CreateIssue{
+			Mutation: tracker.Mutation{IdempotencyKey: fmt.Sprintf("write-load-create-%d", index)},
+			Title:    fmt.Sprintf("write-load-%d", index),
+			Body:     hubfixture.IssueBody(),
+			State:    "Todo",
+		})
+		hubfixture.RequireStatus(t, createResponse, http.StatusOK)
+		var issue tracker.NativeIssue
+		hubfixture.Decode(t, createResponse, &issue)
+		claim := h.Request(t, http.MethodPost, f.Base+"/claims", fixture.worker, tracker.NativeClaim{PolicyID: policy.ID, WorkItemID: issue.WorkItemID, MachineID: streamRunner.Binding.MachineID, SessionID: hubapi.NewID("session"), TTLSeconds: 600, ProtocolMajor: 2, Capabilities: []string{"native_issues", "scoped_collaboration", tracker.NativeExecutionCapability}})
+		hubfixture.RequireStatus(t, claim, http.StatusOK)
 		var lease tracker.NativeLease
-		decodeHubResponse(t, claim, &lease)
+		hubfixture.Decode(t, claim, &lease)
 		attempt, run := hubapi.NewID("attempt"), hubapi.NewID("run")
 		event := tracker.NativeRunEvent{Mutation: tracker.Mutation{IdempotencyKey: hubapi.NewID("start")}, Type: "run.started", SchemaVersion: 1, Data: tracker.NativeRunData{Sequence: 1, Identity: &tracker.NativeExecutionIdentity{Role: "implement", Backend: "codex", Model: "gpt-6-astra"}, LeaseID: lease.ID, FencingToken: lease.FencingToken, RunID: run, AttemptID: attempt, PolicyID: policy.ID}}
-		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+string(issue.WorkItemID)+"/events", fixture.worker, event), http.StatusOK)
-		record := conversationRecord{
-			ID: conversation.NewConversationID(), OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID,
-			OwnerPrincipalID: owner.ID, OwnerSubject: "owner@example.test", Title: "load", Visibility: conversation.VisibilityShared, Status: conversation.StatusActive,
+		hubfixture.RequireStatus(t, h.Request(t, http.MethodPost, f.Base+"/work-items/"+string(issue.WorkItemID)+"/events", fixture.worker, event), http.StatusOK)
+		record := conversations.ConversationRecord{
+			ID: conversation.NewConversationID(), OrganizationID: f.Project.OrganizationID, ProjectID: f.Project.ID,
+			OwnerPrincipalID: ownerID, OwnerSubject: "owner@example.test", Title: "load", Visibility: conversation.VisibilityShared, Status: conversation.StatusActive,
 			WorkItemID: string(issue.WorkItemID), LinkedAt: &now,
 			Execution: conversation.Execution{Status: conversation.ExecutionWaitingForRunner, UpdatedAt: now},
 			CreatedAt: now, UpdatedAt: now,
 		}
-		record.Origin, record.Revision, record.Preferences = conversationOriginUser, 1, conversation.DefaultPreferences()
-		if err := repository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
-			stored, err := w.CreateConversation(t.Context(), conversationRecordToStore(record))
-			record = conversationRecordFromStore(stored)
+		record.Origin, record.Revision, record.Preferences = conversations.ConversationOriginUser, 1, conversation.DefaultPreferences()
+		if err := h.Repository.WriteTenant(t.Context(), f.Project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+			stored, err := w.CreateConversation(t.Context(), conversations.ConversationRecordToStore(record))
+			record = conversations.ConversationRecordFromStore(stored)
 			return err
 		}); err != nil {
 			t.Fatal(err)
 		}
 		identity := map[string]any{"lease_id": lease.ID, "fencing_token": lease.FencingToken, "attempt_id": attempt}
 		bind := map[string]any{"lease_id": lease.ID, "fencing_token": lease.FencingToken, "attempt_id": attempt, "run_id": run, "capabilities": map[string]bool{"steer": true, "interrupt": true, "answer": true, "continue": true}}
-		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+string(issue.WorkItemID)+"/conversation/bind", fixture.worker, bind), http.StatusOK)
+		hubfixture.RequireStatus(t, h.Request(t, http.MethodPost, f.Base+"/work-items/"+string(issue.WorkItemID)+"/conversation/bind", fixture.worker, bind), http.StatusOK)
 		session := writeLoadSession{identity: identity, conversation: record.ID, item: string(issue.WorkItemID)}
 		requireLoadStatus(t, fixture.turnEvents(t, session, map[string]any{"type": "turn_started", "thread_id": "thread-" + record.ID, "turn_id": "turn-" + record.ID}), http.StatusAccepted)
 		fixture.sessions = append(fixture.sessions, session)
@@ -134,7 +193,7 @@ func (f *writeLoadFixture) turnEvents(t *testing.T, session writeLoadSession, ev
 		body[key] = value
 	}
 	body["events"] = events
-	response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/conversations/"+session.conversation+"/turn-events", f.worker, body)
+	response := f.Hub.Request(t, http.MethodPost, f.Base+"/conversations/"+session.conversation+"/turn-events", f.worker, body)
 	return &responseRecorderCode{Code: response.Code, Body: response.Body.String()}
 }
 
@@ -163,15 +222,14 @@ func TestConcurrentRunnerWritesPreserveTenantData(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			f := newWriteLoadFixture(t, test.runners, test.sessions)
-			f.service.config.Deps().RequestTimeout = func(ctx context.Context, _ time.Duration) (context.Context, context.CancelFunc) {
+			f := newWriteLoadFixture(t, test.runners, test.sessions, func(ctx context.Context, _ time.Duration) (context.Context, context.CancelFunc) {
 				return context.WithCancel(ctx)
-			}
-			admin := usagePostgresAdmin(t, f.service)
+			})
+			admin := f.Hub.Admin
 			heartbeatReceipts := func() int {
 				t.Helper()
 				var count int
-				if err := admin.QueryRowContext(t.Context(), "SELECT count(*) FROM hosted_usage_receipts WHERE organization_id=$1 AND metric='heartbeats'", f.project.OrganizationID).Scan(&count); err != nil {
+				if err := admin.QueryRowContext(t.Context(), "SELECT count(*) FROM hosted_usage_receipts WHERE organization_id=$1 AND metric='heartbeats'", f.Project.OrganizationID).Scan(&count); err != nil {
 					t.Fatal(err)
 				}
 				return count
@@ -196,8 +254,8 @@ func TestConcurrentRunnerWritesPreserveTenantData(t *testing.T) {
 				workers.Go(func() {
 					<-start
 					for range heartbeatRounds {
-						response := f.sendRequest(t, f.base+"/machines/"+string(runner.binding.MachineID)+"/heartbeat", runner.redemption.Credential,
-							map[string]any{"backend_isolation": runner.redemption.BackendIsolation, "display_name": "runner", "capacity": 8, "version": "test", "provider_reports": []any{capacityReport(f.now)}})
+						response := f.sendRequest(t, f.Base+"/machines/"+string(runner.Binding.MachineID)+"/heartbeat", runner.Redemption.Credential,
+							map[string]any{"backend_isolation": runner.Redemption.BackendIsolation, "display_name": "runner", "capacity": 8, "version": "test", "provider_reports": []any{hubfixture.CapacityReport(f.now)}})
 						samples <- sample{route: "heartbeat", code: response.Code, failure: response.Body.String(), expected: http.StatusOK}
 					}
 				})
@@ -213,7 +271,7 @@ func TestConcurrentRunnerWritesPreserveTenantData(t *testing.T) {
 						for key, value := range session.identity {
 							body[key] = value
 						}
-						response := f.sendRequest(t, f.base+"/conversations/"+session.conversation+"/turn-events", f.worker, body)
+						response := f.sendRequest(t, f.Base+"/conversations/"+session.conversation+"/turn-events", f.worker, body)
 						samples <- sample{route: "turn-events", code: response.Code, failure: response.Body.String(), expected: http.StatusAccepted}
 					}
 				})
@@ -242,9 +300,9 @@ func TestConcurrentRunnerWritesPreserveTenantData(t *testing.T) {
 				body     map[string]any
 				expected int
 			}{
-				{"heartbeat", f.base + "/machines/" + string(f.runners[0].binding.MachineID) + "/heartbeat", f.runners[0].redemption.Credential,
-					map[string]any{"backend_isolation": f.runners[0].redemption.BackendIsolation, "display_name": "runner", "capacity": 8, "version": "test", "provider_reports": []any{capacityReport(f.now)}}, http.StatusOK},
-				{"turn-events", f.base + "/conversations/" + f.sessions[0].conversation + "/turn-events", f.worker, map[string]any{"events": []map[string]any{
+				{"heartbeat", f.Base + "/machines/" + string(f.runners[0].Binding.MachineID) + "/heartbeat", f.runners[0].Redemption.Credential,
+					map[string]any{"backend_isolation": f.runners[0].Redemption.BackendIsolation, "display_name": "runner", "capacity": 8, "version": "test", "provider_reports": []any{hubfixture.CapacityReport(f.now)}}, http.StatusOK},
+				{"turn-events", f.Base + "/conversations/" + f.sessions[0].conversation + "/turn-events", f.worker, map[string]any{"events": []map[string]any{
 					{"type": "delta", "provider_item_id": "item-0", "text": chunk},
 					{"type": "delta", "provider_item_id": "item-0", "text": chunk},
 				}}, http.StatusAccepted},
@@ -260,15 +318,15 @@ func TestConcurrentRunnerWritesPreserveTenantData(t *testing.T) {
 				t.Errorf("durable heartbeat receipts after the serial probe=%d want %d", got, test.runners*heartbeatRounds+1)
 			}
 			var foreignReceipts, foreignMessages int
-			if err := admin.QueryRowContext(t.Context(), "SELECT (SELECT count(*) FROM hosted_usage_receipts WHERE organization_id=$1),(SELECT count(*) FROM conversation_messages WHERE organization_id=$1)", f.project.OrganizationID+"_second").Scan(&foreignReceipts, &foreignMessages); err != nil {
+			if err := admin.QueryRowContext(t.Context(), "SELECT (SELECT count(*) FROM hosted_usage_receipts WHERE organization_id=$1),(SELECT count(*) FROM conversation_messages WHERE organization_id=$1)", f.Project.OrganizationID+"_second").Scan(&foreignReceipts, &foreignMessages); err != nil {
 				t.Fatal(err)
 			}
 			if foreignReceipts != 0 || foreignMessages != 0 {
-				t.Errorf("load in %s wrote to the other tenant: receipts=%d messages=%d", f.project.OrganizationID, foreignReceipts, foreignMessages)
+				t.Errorf("load in %s wrote to the other tenant: receipts=%d messages=%d", f.Project.OrganizationID, foreignReceipts, foreignMessages)
 			}
 			for _, session := range f.sessions {
 				var stored int64
-				if err := admin.QueryRowContext(t.Context(), "SELECT COALESCE(sum(text_bytes),0) FROM conversation_messages WHERE organization_id=$1 AND conversation_id=$2 AND role='assistant'", f.project.OrganizationID, session.conversation).Scan(&stored); err != nil {
+				if err := admin.QueryRowContext(t.Context(), "SELECT COALESCE(sum(text_bytes),0) FROM conversation_messages WHERE organization_id=$1 AND conversation_id=$2 AND role='assistant'", f.Project.OrganizationID, session.conversation).Scan(&stored); err != nil {
 					t.Fatal(err)
 				}
 				want := int64(2 * turnBatches * len(chunk))
@@ -285,9 +343,9 @@ func TestConcurrentRunnerWritesPreserveTenantData(t *testing.T) {
 
 func (f *writeLoadFixture) sendRequest(t *testing.T, path, token string, payload any) *httptest.ResponseRecorder {
 	t.Helper()
-	request := newHubAPIRequest(t, http.MethodPost, path, token, payload)
+	request := hubfixture.NewRequest(t, http.MethodPost, path, token, payload)
 	response := httptest.NewRecorder()
-	f.service.Handler().ServeHTTP(response, request)
+	f.Hub.Handler().ServeHTTP(response, request)
 	return response
 }
 
@@ -309,15 +367,8 @@ func (d *explicitDeadline) fire() {
 	d.cancel()
 }
 
-// TestRunnerHeartbeatDeadlineReleasesItsTransaction fires the heartbeat's
-// request deadline through the injected factory while the heartbeat waits on
-// its runner identity row lock, so cancellation is exercised without waiting
-// out the server's request deadline.
 func TestRunnerHeartbeatDeadlineReleasesItsTransaction(t *testing.T) {
 	t.Parallel()
-	f := newWriteLoadFixture(t, 1, 0)
-	runner := f.runners[0]
-	admin := usagePostgresAdmin(t, f.service)
 	type deadlineProbeKey struct{}
 	var deadlinesMu sync.Mutex
 	var deadlines []*explicitDeadline
@@ -333,7 +384,7 @@ func TestRunnerHeartbeatDeadlineReleasesItsTransaction(t *testing.T) {
 		}
 		return live
 	}
-	f.service.config.Deps().RequestTimeout = func(ctx context.Context, _ time.Duration) (context.Context, context.CancelFunc) {
+	f := newWriteLoadFixture(t, 1, 0, func(ctx context.Context, _ time.Duration) (context.Context, context.CancelFunc) {
 		inner, cancel := context.WithCancel(ctx)
 		if ctx.Value(deadlineProbeKey{}) == nil {
 			return inner, cancel
@@ -343,28 +394,30 @@ func TestRunnerHeartbeatDeadlineReleasesItsTransaction(t *testing.T) {
 		deadlines = append(deadlines, deadline)
 		deadlinesMu.Unlock()
 		return deadline, cancel
-	}
+	})
+	runner := f.runners[0]
+	admin := f.Hub.Admin
 	heartbeat := func(ctx context.Context) *httptest.ResponseRecorder {
-		request := newHubAPIRequest(t, http.MethodPost, f.base+"/machines/"+string(runner.binding.MachineID)+"/heartbeat", runner.redemption.Credential,
-			map[string]any{"backend_isolation": runner.redemption.BackendIsolation, "display_name": "runner", "capacity": 8, "version": "test", "provider_reports": []any{capacityReport(f.now)}}).WithContext(ctx)
+		request := hubfixture.NewRequest(t, http.MethodPost, f.Base+"/machines/"+string(runner.Binding.MachineID)+"/heartbeat", runner.Redemption.Credential,
+			map[string]any{"backend_isolation": runner.Redemption.BackendIsolation, "display_name": "runner", "capacity": 8, "version": "test", "provider_reports": []any{hubfixture.CapacityReport(f.now)}}).WithContext(ctx)
 		response := httptest.NewRecorder()
-		f.service.Handler().ServeHTTP(response, request)
+		f.Hub.Handler().ServeHTTP(response, request)
 		return response
 	}
 	state := func() (receipts int, heartbeatAt time.Time) {
 		t.Helper()
-		if err := admin.QueryRowContext(t.Context(), "SELECT count(*) FROM hosted_usage_receipts WHERE organization_id=$1 AND metric='heartbeats'", f.project.OrganizationID).Scan(&receipts); err != nil {
+		if err := admin.QueryRowContext(t.Context(), "SELECT count(*) FROM hosted_usage_receipts WHERE organization_id=$1 AND metric='heartbeats'", f.Project.OrganizationID).Scan(&receipts); err != nil {
 			t.Fatal(err)
 		}
-		if err := admin.QueryRowContext(t.Context(), "SELECT last_heartbeat_at FROM machines WHERE organization_id=$1 AND id=$2", f.project.OrganizationID, string(runner.binding.MachineID)).Scan(&heartbeatAt); err != nil {
+		if err := admin.QueryRowContext(t.Context(), "SELECT last_heartbeat_at FROM machines WHERE organization_id=$1 AND id=$2", f.Project.OrganizationID, string(runner.Binding.MachineID)).Scan(&heartbeatAt); err != nil {
 			t.Fatal(err)
 		}
 		return receipts, heartbeatAt
 	}
-	requireNativeStatus(t, heartbeat(t.Context()), http.StatusOK)
+	hubfixture.RequireStatus(t, heartbeat(t.Context()), http.StatusOK)
 	receiptsBefore, heartbeatBefore := state()
 	later := f.now.Add(time.Minute)
-	f.service.config.Clock = func() time.Time { return later }
+	f.clock.Advance(time.Minute)
 
 	holder, err := admin.Conn(t.Context())
 	if err != nil {
@@ -388,7 +441,7 @@ func TestRunnerHeartbeatDeadlineReleasesItsTransaction(t *testing.T) {
 	if err := lock.QueryRowContext(t.Context(), "SELECT pg_backend_pid()").Scan(&holderPID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := lock.ExecContext(t.Context(), "SELECT 1 FROM runner_identities WHERE organization_id=$1 AND runner_id=$2 FOR UPDATE", f.project.OrganizationID, runner.binding.RunnerID); err != nil {
+	if _, err := lock.ExecContext(t.Context(), "SELECT 1 FROM runner_identities WHERE organization_id=$1 AND runner_id=$2 FOR UPDATE", f.Project.OrganizationID, runner.Binding.RunnerID); err != nil {
 		t.Fatal(err)
 	}
 	responses := make(chan *httptest.ResponseRecorder, 1)
@@ -418,7 +471,7 @@ func TestRunnerHeartbeatDeadlineReleasesItsTransaction(t *testing.T) {
 		t.Fatalf("fired %d live request deadlines, want the waiting heartbeat's one", live)
 	}
 	response := <-responses
-	requireNativeCode(t, response, http.StatusInternalServerError, "native_operation_failed")
+	hubfixture.RequireCode(t, response, http.StatusInternalServerError, "native_operation_failed")
 	testenv.WaitUntil(t, t.Context(), func() error {
 		var stuck int
 		if err := activity(`SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid() AND (wait_event_type='Lock' OR state LIKE 'idle in transaction%')`).Scan(&stuck); err != nil {
@@ -437,7 +490,7 @@ func TestRunnerHeartbeatDeadlineReleasesItsTransaction(t *testing.T) {
 		t.Fatalf("cancelled heartbeat persisted effects: receipts=%d want %d heartbeat_at=%s want %s", receipts, receiptsBefore, heartbeatAt, heartbeatBefore)
 	}
 	for range 6 {
-		requireNativeStatus(t, heartbeat(t.Context()), http.StatusOK)
+		hubfixture.RequireStatus(t, heartbeat(t.Context()), http.StatusOK)
 	}
 	if receipts, heartbeatAt := state(); receipts != receiptsBefore+6 || !heartbeatAt.Equal(later) {
 		t.Fatalf("heartbeats after the deadline: receipts=%d want %d heartbeat_at=%s want %s", receipts, receiptsBefore+6, heartbeatAt, later)

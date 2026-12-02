@@ -42,6 +42,7 @@ type turnCallResult struct {
 }
 
 type turnSession struct {
+	request runner.AgentTurnRequest
 	catalog []runner.AgentTool
 	calls   chan turnCall
 	closeCh chan struct{}
@@ -91,8 +92,9 @@ func (b *interactiveBackend) RunTurn(context.Context, runner.AgentTurnRequest, r
 	return runner.AgentTurnResult{}, errors.New("expected RunTurnWithTools")
 }
 
-func (b *interactiveBackend) RunTurnWithTools(ctx context.Context, _ runner.AgentTurnRequest, tools []runner.AgentTool, handle runner.AgentToolHandler, _ runner.AgentUpdateHandler) (runner.AgentTurnResult, error) {
+func (b *interactiveBackend) RunTurnWithTools(ctx context.Context, req runner.AgentTurnRequest, tools []runner.AgentTool, handle runner.AgentToolHandler, _ runner.AgentUpdateHandler) (runner.AgentTurnResult, error) {
 	s := &turnSession{
+		request: req,
 		catalog: tools,
 		calls:   make(chan turnCall),
 		closeCh: make(chan struct{}),
