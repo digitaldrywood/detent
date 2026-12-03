@@ -19,7 +19,68 @@ import (
 
 	"github.com/ebitengine/purego"
 	"golang.org/x/sys/unix"
+
+	"github.com/digitaldrywood/detent/internal/gobudget"
+	"github.com/digitaldrywood/detent/internal/procgroup"
 )
+
+func TestBuildCacheSandboxListsGoPackagesWithBudget(t *testing.T) {
+	executable := filepath.Join(t.TempDir(), "compiler-wrapper")
+	const wrapper = `#!/bin/sh
+set -eu
+test -r "$DETENT_GO_BUDGET_DIR/slot-000"
+if (printf changed > "$DETENT_GO_BUDGET_DIR/slot-000") 2>/dev/null; then exit 1; fi
+exec "$@"
+`
+	if err := os.WriteFile(executable, []byte(wrapper), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	budget := gobudget.New(4, filepath.Join(t.TempDir(), "budget"), executable)
+	ctx := gobudget.WithContext(t.Context(), budget)
+	scratch := t.TempDir()
+	checkout := filepath.Join(scratch, "checkout")
+	if err := os.Mkdir(checkout, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	telemetry := filepath.Join(scratch, "telemetry")
+	if err := os.Mkdir(telemetry, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(telemetry, "mode"), []byte("off\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, contents := range map[string]string{
+		"go.mod":  "module example.test/validation\n",
+		"main.go": "package validation\n",
+	} {
+		if err := os.WriteFile(filepath.Join(checkout, name), []byte(contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cmd := exec.CommandContext(ctx, "go", "list", "-export", "-json", "./...")
+	cmd.Dir = checkout
+	cmd.Env = append(RestrictedEnvironment(os.Environ(), scratch),
+		"GOFLAGS=", "GOTOOLCHAIN=local", "GOWORK=off", "CGO_ENABLED=0", "TEST_TELEMETRY_DIR="+telemetry)
+	variables, err := GoBudget(ctx, cmd.Environ())
+	if err != nil {
+		t.Fatal(err)
+	}
+	procgroup.SetEnvironment(cmd, procgroup.Environment{Variables: variables})
+	procgroup.SetTempDir(cmd, scratch)
+	PrepareBuildCacheEnvironment(cmd, scratch, false)
+	closeSandbox, err := IsolateBuildCache(ctx, cmd, "", "", "", "", scratch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := closeSandbox(); err != nil {
+			t.Error(err)
+		}
+	})
+	if output, err := cmd.CombinedOutput(); err != nil || !bytes.Contains(output, []byte(`"ImportPath": "example.test/validation"`)) {
+		t.Fatalf("list packages with managed Go budget: %v\n%s", err, output)
+	}
+}
 
 func TestBuildCacheSandboxRestrictsSignalTargets(t *testing.T) {
 	peer := exec.CommandContext(context.WithoutCancel(t.Context()), "/bin/cat")
