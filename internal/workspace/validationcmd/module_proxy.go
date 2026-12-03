@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"golang.org/x/mod/module"
@@ -44,7 +45,8 @@ func stageModuleDownloadProxy(checkout, moduleCache, scratch string, cmd *exec.C
 		return
 	}
 	modHashes, zipHashes := readGoSumHashes(filepath.Join(checkout, "go.sum"))
-	if len(modHashes) == 0 && len(zipHashes) == 0 {
+	toolchainName := readGoModToolchain(filepath.Join(checkout, "go.mod"))
+	if len(modHashes) == 0 && len(zipHashes) == 0 && toolchainName == "" {
 		return
 	}
 	keys := make(map[moduleSumKey]struct{}, len(modHashes)+len(zipHashes))
@@ -99,6 +101,9 @@ func stageModuleDownloadProxy(checkout, moduleCache, scratch string, cmd *exec.C
 			}
 			staged = true
 		}
+	}
+	if toolchainName != "" && stageGoToolchain(downloadRoot, proxyDir, toolchainName) {
+		staged = true
 	}
 	if !staged {
 		return
@@ -180,4 +185,67 @@ func copyRegularFile(src, dst string) error {
 		return err
 	}
 	return out.Close()
+}
+
+func readGoModToolchain(path string) string {
+	data, ok := readRegularFileBounded(path, maxGoModBytes)
+	if !ok {
+		return ""
+	}
+	scanner := bufio.NewScanner(bytes.NewReader(data))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if idx := strings.Index(line, "//"); idx >= 0 {
+			line = strings.TrimSpace(line[:idx])
+		}
+		fields := strings.Fields(line)
+		if len(fields) == 2 && fields[0] == "toolchain" && validGoToolchainName(fields[1]) {
+			return fields[1]
+		}
+	}
+	return ""
+}
+
+func validGoToolchainName(name string) bool {
+	ver, ok := strings.CutPrefix(name, "go")
+	if !ok || ver == "" {
+		return false
+	}
+	parts := strings.Split(ver, ".")
+	if len(parts) < 2 || len(parts) > 3 {
+		return false
+	}
+	for _, part := range parts {
+		if part == "" {
+			return false
+		}
+		for i := 0; i < len(part); i++ {
+			if part[i] < '0' || part[i] > '9' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func stageGoToolchain(downloadRoot, proxyDir, toolchainName string) bool {
+	ver := "v0.0.1-" + toolchainName + "." + runtime.GOOS + "-" + runtime.GOARCH
+	srcDir := filepath.Join(downloadRoot, "golang.org", "toolchain", "@v")
+	if !isolation.Within(downloadRoot, srcDir) {
+		return false
+	}
+	dstDir := filepath.Join(proxyDir, "golang.org", "toolchain", "@v")
+	if !isolation.Within(proxyDir, dstDir) {
+		return false
+	}
+	if copyRegularFile(filepath.Join(srcDir, ver+".zip"), filepath.Join(dstDir, ver+".zip")) != nil {
+		return false
+	}
+	if modBytes, ok := readRegularFileBounded(filepath.Join(srcDir, ver+".mod"), maxGoModBytes); ok {
+		_ = os.WriteFile(filepath.Join(dstDir, ver+".mod"), modBytes, 0o400)
+	}
+	if infoBytes, ok := readRegularFileBounded(filepath.Join(srcDir, ver+".info"), maxModInfoBytes); ok {
+		_ = os.WriteFile(filepath.Join(dstDir, ver+".info"), infoBytes, 0o400)
+	}
+	return true
 }
