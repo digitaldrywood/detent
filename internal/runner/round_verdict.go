@@ -118,7 +118,9 @@ func (r *Runner) assessRound(ctx context.Context, execution RoundVerdictExecutio
 	var criteria []gate.CriterionEvidence
 	var findings string
 	hasChangeFailure := false
+	staleNoChange := false
 	if change := result.NativeChange; change != nil {
+		staleNoChange = change.NoChange != nil && change.VersionCode == workspace.LandRefusalBaseMoved
 		hasChangeFailure = change.Error != "" || change.VersionError != "" || change.ImplementationReviewError != ""
 		if change.VersionError != "" && findings == "" {
 			findings = change.VersionError
@@ -172,6 +174,9 @@ func (r *Runner) assessRound(ctx context.Context, execution RoundVerdictExecutio
 		if findings == "" {
 			findings = failure.Error
 		}
+	} else if staleNoChange {
+		phase = "acceptance"
+		signature = policy.Digest([]byte("no-change acceptance\n" + workspace.LandRefusalBaseMoved))
 	} else if feedback != "" {
 		signature = policy.Digest([]byte(phase + "\n" + findings))
 	}
@@ -219,9 +224,16 @@ func (r *Runner) assessRound(ctx context.Context, execution RoundVerdictExecutio
 		}
 	}
 	attemptHistory := formatAttemptHistory(req.Execution.Recovery().Attempts)
-	if previous != nil && tree != "" && previous.TreeSHA == tree && signature != "" &&
+	if staleNoChange {
+		findings += "\nThis round lost base freshness after no-change verification. A different base SHA or tree does not show progress when the same freshness refusal recurs. Use prior verdicts and attempt history to distinguish an isolated race from repeated non-convergence."
+	}
+	if previous != nil && (staleNoChange && previous.PolicyID == workflow.Config.Policy.ID || tree != "" && previous.TreeSHA == tree) && signature != "" &&
 		(previous.FailureSignature == signature || slices.Contains(previous.RecentFailures, signature)) {
-		attemptHistory = fmt.Sprintf("Repeated failure signature detected on unchanged source tree %s. Choose continue for transient provider/transport outages, or blocked if the failure is stuck/non-converging.\n%s", tree, attemptHistory)
+		if staleNoChange {
+			attemptHistory = "Repeated no-change base freshness refusal.\n" + attemptHistory
+		} else {
+			attemptHistory = fmt.Sprintf("Repeated failure signature detected on unchanged source tree %s. Choose continue for transient provider/transport outages, or blocked if the failure is stuck/non-converging.\n%s", tree, attemptHistory)
+		}
 	}
 	verdictCtx := context.WithValue(ctx, sourceTurnBudgetKey{}, &sourceTurnBudget{remaining: 1})
 	return progresscheck.AssessRound(verdictCtx, progresscheck.RoundEvidence{
@@ -246,6 +258,9 @@ func formatAttemptHistory(attempts []tracker.NativeAttempt) string {
 		if attempt.TerminalFailure != nil && (attempt.TerminalFailure.Stage != "" || attempt.TerminalFailure.Error != "") {
 			detail, _ := runtimeoutput.Diagnostic(attempt.TerminalFailure.Error, 256)
 			line += fmt.Sprintf(" failure_stage=%s failure_class=%s error=%q", attempt.TerminalFailure.Stage, attempt.TerminalFailure.ErrorClass, detail)
+		}
+		if final := attempt.Finalization; final != nil && final.NoChange != nil && final.VersionCode == workspace.LandRefusalBaseMoved {
+			line += " no-change acceptance refused because the integration base moved"
 		}
 		history.WriteString(line)
 		history.WriteByte('\n')

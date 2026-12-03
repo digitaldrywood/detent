@@ -45,7 +45,13 @@ func nativeSourceRework(change *NativeChange, message string) string {
 	if !completedSourceDisposition(message) {
 		return ""
 	}
-	if change == nil || change.Reviewed || change.VersionID == "" && change.NoChange == nil || change.Error != "" || change.VersionError != "" || change.ImplementationReviewError != "" || change.Landing != nil {
+	if change == nil || change.Reviewed || change.VersionID == "" && change.NoChange == nil || change.Error != "" || change.ImplementationReviewError != "" || change.Landing != nil {
+		return ""
+	}
+	if change.NoChange != nil && change.VersionCode == workspace.LandRefusalBaseMoved {
+		return change.VersionError
+	}
+	if change.VersionError != "" {
 		return ""
 	}
 	version := change.VersionID
