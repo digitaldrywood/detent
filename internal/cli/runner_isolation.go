@@ -352,7 +352,7 @@ func backendReadinessProblem(subject, kind, tier, goos string, err error) runner
 		case workflowconfig.AgentBackendAntigravity:
 			if check != nil && check.SignedOut {
 				p.FixCommand = "agy"
-				p.FixHint = "Run agy once with HOME set to this backend's options.home and sign in, then wait for the runner's next heartbeat."
+				p.FixHint = "Run agy once and sign in (with HOME set to options.home if configured), then wait for the runner's next heartbeat."
 			}
 		}
 		if code == "tier_unavailable" && (check == nil || !strings.HasSuffix(check.Check, " --version")) {
@@ -411,7 +411,9 @@ func probeBackendSignIn(ctx context.Context, backend workflowconfig.AgentBackend
 		options := backend.AntigravityOptions()
 		shell = options.Shell
 		args = []string{"models"}
-		environment = map[string]string{"HOME": options.Home}
+		if options.Home != "" {
+			environment = map[string]string{"HOME": options.Home}
+		}
 	default:
 		return nil
 	}
