@@ -2,11 +2,8 @@ package hubserver
 
 import (
 	"context"
-	"encoding/hex"
-	"math"
 	"net/http"
 	"slices"
-	"strings"
 
 	"github.com/labstack/echo/v4"
 
@@ -124,74 +121,6 @@ func (s *Service) readExecutionChecklist(ctx context.Context, scope hubscope.Nat
 		return err
 	})
 	return list, err
-}
-
-func (s *Service) publishLoopIntervention(c echo.Context, scope hubscope.NativeScope, input progresscheck.Publication) error {
-	event := *input.LoopIntervention
-	shape := event.Period >= 1 && event.Period <= 4 && event.Repeats <= progresscheck.ToolLoopWindow && event.Sequence > 0 && event.Sequence <= math.MaxInt64
-	action := event.Action == string(progresscheck.ToolLoopSteer) && event.Repeats >= 3 || event.Action == string(progresscheck.ToolLoopStop) && event.Repeats >= 6
-	if input.AttemptID == "" || input.RoundID != "" || input.Checklist != nil || input.LeaseID == "" || input.FencingToken <= 0 || input.PolicyID == "" || !shape || !action ||
-		event.ThreadID == "" || len(event.ThreadID) > 128 || event.TurnID == "" || len(event.TurnID) > 128 || !validChecklistDigest(event.Revision) || !validChecklistDigest(event.Fingerprint) {
-		return s.nativeAPIError(c, hubapi.NativePublicInvalid("Loop intervention requires scoped provider evidence on a fenced running attempt"))
-	}
-	ctx := c.Request().Context()
-	id := tracker.NativeWorkItemID(c.Param("item"))
-	var bodyKey string
-	err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		item, err := s.nativeExecutionItem(ctx, r, scope, id, true)
-		if err != nil {
-			return err
-		}
-		if _, err := s.nativeExecutionAttempt(ctx, r, scope, item, input.AttemptID, input.PolicyID, input.Mutation); err != nil {
-			return err
-		}
-		bodyKey = hubapi.StringValue(item.BodyObjectKey)
-		return nil
-	})
-	if err != nil {
-		return s.nativeAPIError(c, hubapi.ProjectRecordError(err))
-	}
-	issue, err := s.readWorkItem(ctx, scope, string(id))
-	if err != nil {
-		return s.nativeAPIError(c, hubapi.ProjectRecordError(err))
-	}
-	if event.Revision != progresscheck.ChecklistRevision(issue.Body, input.PolicyID) {
-		return s.nativeAPIError(c, checklistSuperseded())
-	}
-	err = s.config.TenantRepository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
-		item, err := w.LockWorkItem(ctx, scope.Project, id)
-		if err != nil {
-			return err
-		}
-		if item.Archived || hubapi.StringValue(item.BodyObjectKey) != bodyKey {
-			return checklistSuperseded()
-		}
-		attempt, err := s.lockNativeExecutionAttempt(ctx, w, scope, item, input.AttemptID, input.PolicyID, input.Mutation)
-		if err != nil {
-			return err
-		}
-		if attempt.Status != "running" {
-			return hubapi.NativeStaleExecution("The item attempt has ended")
-		}
-		writer, ok := w.(leasestore.ChecklistWriter)
-		if !ok {
-			return hubapi.NativeWorkItemStorageUnavailable()
-		}
-		event.ObservedAt = s.config.Clock().UTC()
-		return writer.RecordLoopIntervention(ctx, scope.Project, attempt.ID, event)
-	})
-	if err != nil {
-		return s.nativeAPIError(c, hubapi.ProjectRecordError(err))
-	}
-	return c.NoContent(http.StatusNoContent)
-}
-
-func validChecklistDigest(value string) bool {
-	if len(value) != 64 || value != strings.ToLower(value) {
-		return false
-	}
-	_, err := hex.DecodeString(value)
-	return err == nil
 }
 
 func checklistSuperseded() error {

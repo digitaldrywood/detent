@@ -42,6 +42,9 @@ const (
 	FinalStateMergeRevoked             = "merge_revoked"
 	FinalStateLaneRevoked              = "lane_revoked"
 	FinalStateCIUnavailable            = "ci_unavailable"
+	FinalStateSessionDurationExceeded  = "session_duration_exceeded"
+	FinalStateTurnLimitExceeded        = "turn_limit_exceeded"
+	FinalStateNoProgress               = "no_progress"
 	FinalStateMergeDurationExceeded    = "merge_duration_exceeded"
 	FinalStateNeedsHumanAttention      = "needs_human_attention"
 	TokenCeilingSourceAbsolute         = "max_session_tokens"
@@ -68,6 +71,7 @@ var (
 	ErrSessionBudgetProjectionExceeded = errors.New("session budget projection exceeded")
 	ErrSessionMemoryCeilingExceeded    = errors.New("session memory ceiling exceeded")
 	ErrTurnDurationExceeded            = errors.New("agent turn duration exceeded")
+	ErrSessionTurnLimitExceeded        = errors.New("agent session turn limit exceeded")
 	ErrSessionDurationExceeded         = errors.New("agent session duration exceeded")
 	ErrOperatorStopped                 = errors.New("operator stopped run")
 	ErrMergeRevoked                    = errors.New("merge eligibility revoked")
@@ -372,11 +376,9 @@ type AgentModel struct {
 }
 
 type AgentTurnRequest struct {
-	RecordLoopIntervention func(tracker.ExecutionLoopIntervention)
-	DetectToolLoops        bool
-	acknowledgeProcess     func(context.Context, procgroup.Identity, string) error
-	ExtraNetworkDomains    []string
-	AllowLocalBinding      bool
+	acknowledgeProcess  func(context.Context, procgroup.Identity, string) error
+	ExtraNetworkDomains []string
+	AllowLocalBinding   bool
 	// ConversationControl, when set, connects a live conversation to the turn on
 	// backends that implement AgentLiveBackend.
 	ConversationControl *AgentConversationControl
@@ -400,7 +402,6 @@ type AgentTurnRequest struct {
 	ReasoningEffort         string
 	Resume                  AgentResume
 	MaxTurns                int
-	UncappedTurns           bool
 	TurnTimeout             time.Duration
 	MaxDuration             time.Duration
 	ExtraWritableRoots      []string
@@ -623,7 +624,6 @@ type sourceArtifactSpool struct {
 }
 
 type RunRequest struct {
-	checklistRevision   string
 	activeWorkspacePath *atomic.Pointer[string]
 	AttemptWorkspace    workspace.AttemptWorkspace               `json:",omitzero"`
 	PrepareRun          func(context.Context, *RunRequest) error `json:"-"`
@@ -671,7 +671,6 @@ type RunRequest struct {
 	MergePrecheck             *MergePrecheck
 	MergeRefreshHeadSHA       string
 	ForgeRetry                *ForgeRetry
-	sessionBrake              *sessionBrakeController
 	activityProfile           *activityRecorder
 	workerGitHubActor         connector.IssueActor
 	deliverableRecoveryBranch string

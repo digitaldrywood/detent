@@ -13,7 +13,6 @@ type ChecklistReader interface {
 
 type ChecklistWriter interface {
 	ChecklistChangesWriter
-	RecordLoopIntervention(context.Context, tracker.ProjectID, string, tracker.ExecutionLoopIntervention) error
 	FreezeExecutionChecklist(context.Context, tracker.ProjectID, tracker.ExecutionChecklist) error
 }
 

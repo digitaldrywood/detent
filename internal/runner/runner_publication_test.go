@@ -994,7 +994,7 @@ func TestRunnerRunRecoversPushedPullRequestDeliverable(t *testing.T) {
 	}
 }
 
-func TestRunnerDeliverableRecoveryCountsTurnsAcrossSessionBrake(t *testing.T) {
+func TestRunnerDeliverableRecoveryPreservesActivityAcrossTurns(t *testing.T) {
 	t.Parallel()
 
 	const branch = "detent/acme_widgets_18"
@@ -1024,16 +1024,12 @@ func TestRunnerDeliverableRecoveryCountsTurnsAcrossSessionBrake(t *testing.T) {
 	result, runErr := runner.Run(t.Context(), RunRequest{Issue: connector.Issue{
 		ID: "issue-18", Identifier: "acme/widgets#18", BranchName: branch, PRRepository: "acme/widgets",
 	}})
-	var brake *SessionBrakeError
 	var recoveryErr *DeliverableRecoveryError
-	if !errors.Is(runErr, ErrSessionTurnLimitExceeded) || !errors.As(runErr, &brake) || errors.As(runErr, &recoveryErr) {
-		t.Fatalf("Run() error = %T %v, want preserved session brake", runErr, runErr)
-	}
-	if brake.Turns != 2 || brake.MaxTurns != 1 || result.FinalState != FinalStateTurnLimitExceeded {
-		t.Fatalf("session brake/result = %#v/%#v, want turn 2 beyond limit 1", brake, result)
+	if !errors.As(runErr, &recoveryErr) || errors.Is(runErr, ErrSessionTurnLimitExceeded) || result.FinalState != FinalStateNeedsHumanAttention {
+		t.Fatalf("work stopped before the recovery outcome: %q, %v", result.FinalState, runErr)
 	}
 	if len(backend.requests) != 2 {
-		t.Fatalf("RunTurn requests = %d, want initial and interrupted recovery", len(backend.requests))
+		t.Fatalf("RunTurn requests = %d, want initial and recovery", len(backend.requests))
 	}
 	var receipt workflowmetrics.ActivityProfile
 	for len(probe.profiles) > 0 {

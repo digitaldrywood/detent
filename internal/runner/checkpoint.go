@@ -128,7 +128,6 @@ func (r *Runner) workerCheckpoint(ctx context.Context, c *workerCheckpoint, reas
 	var submitted bool
 	var mu sync.Mutex
 	req := c.request
-	req.sessionBrake = nil
 	req.AgentTools = []AgentTool{{Name: "detent_checkpoint_selection", Description: "Approve exact intended issue files and commit history for an incomplete recovery checkpoint. This selection authorizes no completion or review transition.", InputSchema: json.RawMessage(`{"type":"object","additionalProperties":false,"required":["head_sha","paths","reviewed"],"properties":{"head_sha":{"type":"string","minLength":40,"maxLength":64},"paths":{"type":"array","maxItems":1000,"items":{"type":"string"}},"reviewed":{"type":"boolean"}}}`)}}
 	req.AgentToolHandler = func(ctx context.Context, call AgentToolCall) (AgentToolResult, error) {
 		mu.Lock()
@@ -291,7 +290,7 @@ func (r *Runner) runCheckpointedTurn(parent, session context.Context, c *workerC
 		if periodic {
 			reason = "periodic"
 		} else if errors.Is(execution.err, ErrSessionDurationExceeded) {
-			reason = SessionBrakeReasonDuration
+			reason = FinalStateSessionDurationExceeded
 		}
 		if !periodic && !durationLimitError(execution.err) || errors.Is(execution.err, ErrWorkerProcessReap) || errors.Is(execution.cleanupErr, ErrWorkerProcessReap) || parent.Err() != nil {
 			r.saveWorkerCheckpoint(c, workspace.CheckpointRecord{Reason: reason, Status: "local_only", Detail: "Worker interrupted or could not be reaped. No checkpoint epilogue ran; inspect the retained workspace and prior remote checkpoint evidence."})

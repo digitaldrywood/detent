@@ -47,6 +47,12 @@ func nativeTerminalFailure(err error, at time.Time, turnStartRefused bool) *trac
 		failure.ErrorClass = "backend_startup"
 	}
 	switch {
+	case errors.Is(err, ErrSessionMemoryCeilingExceeded):
+		failure.ErrorClass = FinalStateMemoryCeilingExceeded
+		failure.Stage = "provider_session"
+	case errors.Is(err, ErrSessionDurationExceeded):
+		failure.ErrorClass = FinalStateSessionDurationExceeded
+		failure.Stage = "provider_session"
 	case errors.As(err, &timeout):
 		failure.ErrorClass = string(timeout.Kind)
 		failure.Stage = "provider_session"

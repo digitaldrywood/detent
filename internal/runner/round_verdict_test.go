@@ -131,11 +131,11 @@ func testAssessRoundNeverBlocksOnMachineOrReviewFailure(t *testing.T) {
 			wantPhasesLine: "Available phases: \nNew human question allowed: true\n",
 		},
 		{
-			name:           "no-progress error in implement with prior evidence still permits human question",
+			name:           "session ceiling in implement with prior evidence still permits human question",
 			phase:          "implement",
 			feedback:       "turn_review_deadline: prior round summary",
 			result:         RunResult{},
-			runErr:         &progresscheck.NoProgressError{Evidence: progresscheck.ToolLoopEvidence{Repeats: 3, Period: 1}},
+			runErr:         ErrSessionDurationExceeded,
 			llmResponse:    `{"action":"human_action","next_phase":"","reason":"Contradictory requirements.","human_action":"Which behavior is required?"}`,
 			wantAction:     progresscheck.RoundHumanAction,
 			wantNextPhase:  "",

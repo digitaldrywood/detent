@@ -449,12 +449,6 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 	}
 	sourceReviewed := false
 	if runworkspace.NormalizeRunMode(req.Mode) == RunModeImplement {
-		workflow, _, _, _ := r.runtimeSnapshot()
-		limit := workflow.Config.Agent.MaxTurns
-		if limit <= 0 {
-			limit = config.Default().Agent.MaxTurns
-		}
-		guarded = context.WithValue(guarded, sourceTurnBudgetKey{}, &sourceTurnBudget{remaining: limit})
 		if prepared, ok := req.Execution.(CompletionExecution); ok {
 			req.reviewSource = func(ctx context.Context, result *RunResult, retained *retainedReviewWorkspace) (string, error) {
 				if err := prepared.PrepareFinish(ctx, "succeeded", result.FinalMessage, nil); err != nil {
@@ -475,19 +469,7 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 						result.NativeChange = &change
 					}
 				}
-				if reviewErr != nil {
-					if errors.Is(reviewErr, ErrSessionTurnLimitExceeded) {
-						result.FinalMessage = sourceBudgetExhaustedMessage(result.FinalMessage)
-						return "", nil
-					}
-					return "", reviewErr
-				}
-				feedback := nativeSourceRework(result.NativeChange, result.FinalMessage)
-				if feedback != "" && sourceBudgetRemaining(ctx) == 0 {
-					result.FinalMessage = sourceBudgetExhaustedMessage(result.FinalMessage)
-					return "", nil
-				}
-				return feedback, nil
+				return nativeSourceRework(result.NativeChange, result.FinalMessage), reviewErr
 			}
 		}
 	}
@@ -584,6 +566,8 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 			runErr = errors.Join(runErr, err)
 		}
 	}
+	disposition := NativeDispositionFromMessage(result.FinalMessage)
+	blocked := disposition != nil && disposition.Status == "blocked"
 	sourceUnavailable := errors.Is(runErr, ErrNativeRecoveryRequired) && errors.Is(runErr, connector.ErrTrackerUnavailable)
 	if prepared, ok := req.Execution.(CompletionExecution); ok {
 		prepareCtx, prepareCancel := finishCtx, func() {}
@@ -611,7 +595,7 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 		if err != nil {
 			runErr = errors.Join(runErr, failedStep("publication", err))
 			outcome = "failed"
-		} else if outcome == "succeeded" && !sourceReviewed && !result.sourceReviewed &&
+		} else if outcome == "succeeded" && !blocked && !sourceReviewed && !result.sourceReviewed &&
 			!result.planApprovalWait && result.NativeLanding == nil {
 			if err := r.validateNativeChange(guarded, req); err != nil {
 				runErr = errors.Join(runErr, err)
@@ -1031,7 +1015,7 @@ func (r *Runner) prepareExecutionCompletion(ctx context.Context, req RunRequest,
 							err = &workspace.ValidationError{Stage: workspace.ValidationStageSourceFinalization, Result: receipt, Output: receipt.Output, Err: fmt.Errorf("exit status %d", receipt.ExitCode)}
 							if recordErr := recorder.RecordSourceValidation(ctx, receipt); recordErr != nil {
 								err = errors.Join(err, recordErr)
-							} else if req.reviewSource != nil && (!agentResumeEmpty(resume) || issue.PhaseSource != nil && req.retainedReview != nil) && sourceBudgetRemaining(ctx) > 0 {
+							} else if req.reviewSource != nil && (!agentResumeEmpty(resume) || issue.PhaseSource != nil && req.retainedReview != nil) {
 								return false, &sourceRepair{err: failedStep("validation", err), output: receipt.Output}
 							}
 						} else {
@@ -1148,8 +1132,7 @@ func (r *Runner) prepareExecutionCompletion(ctx context.Context, req RunRequest,
 	}
 	if finalizationErr != nil && cancellation == nil && ctx.Err() == nil &&
 		isSourceFixableFinalizationError(finalizationErr) &&
-		req.reviewSource != nil && !agentResumeEmpty(resume) &&
-		sourceBudgetRemaining(ctx) > 0 {
+		req.reviewSource != nil && !agentResumeEmpty(resume) {
 		return false, &sourceRepair{err: finalizationErr, output: finalizationErr.Error()}
 	}
 	if completionErr != nil || checkpoint.WorktreeState != "clean" || req.retainCheckpoint || ctx.Err() != nil {

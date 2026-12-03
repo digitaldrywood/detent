@@ -307,6 +307,7 @@ func (e *finalizingTestExecution) Finish(ctx context.Context, outcome string) er
 type completedTurnBackend struct {
 	fakeCodexClient
 	afterTurn func()
+	verifyErr error
 }
 
 type retryStepExecution struct {
@@ -587,8 +588,8 @@ func testRecoveredIncompleteSource(t *testing.T, rebase, lostInspection, retaine
 			backend.recoveryStates[0] = workspace.RecoveryState{HeadSHA: "finalized-head", WorkspaceFingerprint: "clean-digest"}
 		}
 	}
+	agent.verifyErr = ErrNativeRecoveryRequired
 	cfg := config.Config{}
-	cfg.Agent.MaxTurns = 1
 	r, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource, Workflow: config.Workflow{Config: cfg, Prompt: "Complete the native issue"}, Workspace: runnerWorkspace, AgentBackend: agent})
 	if err != nil {
 		t.Fatal(err)
@@ -617,6 +618,7 @@ func testRecoveredIncompleteSource(t *testing.T, rebase, lostInspection, retaine
 	if !phaserecovery.TurnMatches(recovered, &dirty) || recovered.Checkpoint.WorktreeState != "dirty" {
 		t.Fatalf("first run did not produce a reusable dirty turn receipt: %+v", recovered)
 	}
+	agent.verifyErr = nil
 	request.Execution = second
 	if rebase {
 		base, head := strings.Repeat("a", 40), strings.Repeat("b", 40)
@@ -643,6 +645,13 @@ func testRecoveredIncompleteSource(t *testing.T, rebase, lostInspection, retaine
 	if sessions.resumeLookup.NativeAttemptID != "first" || sessions.started.ResumedFromSessionID != 17 {
 		t.Fatalf("correction did not use the recorded Detent session: lookup=%+v session start=%+v", sessions.resumeLookup, sessions.started)
 	}
+}
+
+func (b *completedTurnBackend) VerifyResume(ctx context.Context, req AgentProcessRequest, resume AgentResume) error {
+	if b.verifyErr != nil {
+		return b.verifyErr
+	}
+	return b.fakeCodexClient.VerifyResume(ctx, req, resume)
 }
 
 func (b *completedTurnBackend) RunTurn(ctx context.Context, request AgentTurnRequest, update AgentUpdateHandler) (AgentTurnResult, error) {
@@ -962,7 +971,7 @@ func TestRestoredSourceGateRepairSurvivesCompletion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.WithValue(t.Context(), sourceTurnBudgetKey{}, &sourceTurnBudget{remaining: 1}), time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	request := RunRequest{
 		Execution: execution, artifactSpool: &sourceArtifactSpool{}, finalizeNativeWork: true,
@@ -1118,24 +1127,23 @@ func (*deadlineRoundWorkspace) PreserveItemPhaseHistory(context.Context, workspa
 
 type deadlineRoundBackend struct {
 	fakeCodexClient
-	detectToolLoops bool
-	run             func(context.Context, AgentTurnRequest, AgentUpdateHandler) (AgentTurnResult, error)
+	run func(context.Context, AgentTurnRequest, AgentUpdateHandler) (AgentTurnResult, error)
 }
 
-func (b *deadlineRoundBackend) SupportsToolLoopDetection() bool { return b.detectToolLoops }
-
-func (b *deadlineRoundBackend) RunTurn(ctx context.Context, request AgentTurnRequest, update AgentUpdateHandler) (AgentTurnResult, error) {
-	return b.run(ctx, request, update)
+func (b *deadlineRoundBackend) RunTurn(ctx context.Context, req AgentTurnRequest, update AgentUpdateHandler) (AgentTurnResult, error) {
+	return b.run(ctx, req, update)
 }
 
 type deadlineRoundScenario struct {
-	detectToolLoops bool
-	judgeBlocked    bool
-	judgeTempDir    string
-	judgeFailure    error
-	loseFence       bool
-	loseFinalReply  bool
-	answer          string
+	expireSession  bool
+	memoryCeiling  bool
+	humanAction    string
+	judgeBlocked   bool
+	judgeTempDir   string
+	judgeFailure   error
+	loseFence      bool
+	loseFinalReply bool
+	answer         string
 }
 
 func runNativeDeadlineRounds(t *testing.T, scenario deadlineRoundScenario) {
@@ -1153,14 +1161,17 @@ func runNativeDeadlineRounds(t *testing.T, scenario deadlineRoundScenario) {
 		}
 	}
 	var logs bytes.Buffer
-	limit := &controlledDurationLimit{}
+	sessionLimit := &controlledDurationLimit{}
 	impl, judgments, lastValidation := 0, 0, 0
 	timeoutRecordedBeforeJudge := false
 	var judgeScratch string
 	resume := AgentResume{ThreadID: "thread-impl", SessionID: "session-impl"}
-	agent := &deadlineRoundBackend{detectToolLoops: scenario.detectToolLoops, run: func(ctx context.Context, req AgentTurnRequest, update AgentUpdateHandler) (AgentTurnResult, error) {
+	agent := &deadlineRoundBackend{run: func(ctx context.Context, req AgentTurnRequest, update AgentUpdateHandler) (AgentTurnResult, error) {
 		if req.TextOnly {
 			judgments++
+			if req.MaxTurns != 1 {
+				t.Fatalf("round judge turn limit = %d, want 1", req.MaxTurns)
+			}
 			if scenario.answer != "" && (!strings.Contains(req.Prompt, scenario.answer) || strings.Contains(req.Prompt, "Deleted wording") || strings.Contains(req.Prompt, "Superseded worker question")) {
 				t.Error("round judge did not receive the current human discussion only")
 			}
@@ -1181,6 +1192,9 @@ func runNativeDeadlineRounds(t *testing.T, scenario deadlineRoundScenario) {
 					return AgentTurnResult{}, scenario.judgeFailure
 				}
 			}
+			if scenario.humanAction != "" {
+				return AgentTurnResult{}, update(AgentUpdate{Type: AgentUpdateMessageDelta, Delta: `{"action":"human_action","reason":"The requirements conflict.","human_action":"Which requirement should take precedence?"}`})
+			}
 			if scenario.judgeBlocked {
 				return AgentTurnResult{}, update(AgentUpdate{Type: AgentUpdateMessageDelta, Delta: `{"action":"blocked","next_phase":"","reason":"provider is looping without progress"}`})
 			}
@@ -1194,23 +1208,26 @@ func runNativeDeadlineRounds(t *testing.T, scenario deadlineRoundScenario) {
 			if err := update(AgentUpdate{Type: AgentUpdateTurnStarted, ThreadID: resume.ThreadID, TurnID: "round-1"}); err != nil {
 				return AgentTurnResult{}, err
 			}
-			if scenario.detectToolLoops {
-				if _, ok := ctx.Deadline(); !ok || !req.DetectToolLoops || req.TurnTimeout != deadline || req.MaxDuration != 0 || req.MaxTurns != 0 {
-					t.Fatalf("provider turn lost its hard session bound or turn timeout: deadline=%v detection=%v provider timeout=%v runner timeout=%v max_turns=%d", ok, req.DetectToolLoops, req.TurnTimeout, req.MaxDuration, req.MaxTurns)
-				}
-				if err := update(AgentUpdate{Type: AgentUpdateTurnStarted, ThreadID: resume.ThreadID, TurnID: "round-1b"}); err != nil {
-					return AgentTurnResult{}, err
-				}
-				return AgentTurnResult{ThreadID: resume.ThreadID, SessionID: resume.SessionID}, &sessiontimeout.Error{Kind: sessiontimeout.TurnDeadline, Limit: deadline}
-			}
-			if req.MaxTurns != 0 {
-				t.Fatalf("native implementation turn capped non-loop-detected backend at max_turns=%d", req.MaxTurns)
+			if req.TurnTimeout != deadline || req.MaxDuration != 0 || req.MaxTurns != 0 {
+				t.Fatalf("provider timeout=%v runner timeout=%v max_turns=%d", req.TurnTimeout, req.MaxDuration, req.MaxTurns)
 			}
 			if err := update(AgentUpdate{Type: AgentUpdateTurnStarted, ThreadID: resume.ThreadID, TurnID: "round-1b"}); err != nil {
 				return AgentTurnResult{}, err
 			}
-			limit.Expire()
-			return AgentTurnResult{ThreadID: resume.ThreadID, SessionID: resume.SessionID}, context.Cause(ctx)
+			if scenario.memoryCeiling {
+				return AgentTurnResult{}, &SessionMemoryCeilingError{RSSBytes: 200, CeilingBytes: 100}
+			}
+			if scenario.expireSession {
+				if sessionLimit.duration != 2*time.Hour {
+					t.Fatalf("outer session duration = %v, want 2h", sessionLimit.duration)
+				}
+				sessionLimit.Expire()
+				return AgentTurnResult{}, context.Cause(ctx)
+			}
+			if _, ok := ctx.Deadline(); !ok {
+				t.Fatal("provider lost the outer session deadline")
+			}
+			return AgentTurnResult{ThreadID: resume.ThreadID, SessionID: resume.SessionID}, &sessiontimeout.Error{Kind: sessiontimeout.TurnDeadline, Limit: deadline}
 		}
 		if req.Resume != resume || execution.validations <= lastValidation || execution.finish != "" || source.checkouts != 1 || sessions.finishCalls != 0 {
 			t.Fatalf("round continuation lost lease or session: resume=%+v validations=%d/%d outcome=%q checkouts=%d finished sessions=%d", req.Resume, execution.validations, lastValidation, execution.finish, source.checkouts, sessions.finishCalls)
@@ -1221,17 +1238,43 @@ func runNativeDeadlineRounds(t *testing.T, scenario deadlineRoundScenario) {
 		t.Setenv("TMPDIR", scenario.judgeTempDir)
 	}
 	agentConfig := config.Agent{MaxTurns: 1, MaxTurnDurationMS: int(deadline / time.Millisecond)}
-	if scenario.detectToolLoops {
-		agentConfig.MaxSessionDurationMS = int((10 * deadline) / time.Millisecond)
-	}
-	r, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource, Store: sessions, Workspace: source, AgentBackend: agent, turnLimit: limit.Context, Logger: slog.New(slog.NewTextHandler(&logs, nil)),
+	r, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource, Store: sessions, Workspace: source, AgentBackend: agent, Logger: slog.New(slog.NewTextHandler(&logs, nil)),
 		Workflow: config.Workflow{Config: config.Config{Agent: agentConfig}, Prompt: "Complete the native issue"},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	r.sleepInhibitor = nil
+	if scenario.expireSession {
+		r.sessionLimit = sessionLimit.Context
+	}
 	result, err := r.Run(t.Context(), RunRequest{Execution: execution, Mode: RunModeImplement, Issue: connector.Issue{ID: "native", Identifier: "native#1", State: "Rework"}})
+	if scenario.memoryCeiling {
+		decision, ok := FailureDecision(err)
+		if !errors.Is(err, ErrSessionMemoryCeilingExceeded) || !ok || decision.Outcome != "instance" || judgments != 0 || len(execution.verdicts) != 0 {
+			t.Fatalf("memory ceiling: instance attribution=%+v judgments=%d verdicts=%+v error=%v", decision, judgments, execution.verdicts, err)
+		}
+		return
+	}
+	if scenario.expireSession {
+		if !scenario.judgeBlocked && scenario.humanAction == "" {
+			if !errors.Is(err, ErrSessionDurationExceeded) || impl != 1 || judgments != 1 || len(execution.verdicts) != 1 || execution.verdicts[0].Action != progresscheck.RoundContinue || source.finalizationCalls != 0 {
+				t.Fatalf("continue crossed the expired session: provider calls=%d judge calls=%d verdicts=%+v finalizations=%d error=%v", impl, judgments, execution.verdicts, source.finalizationCalls, err)
+			}
+			return
+		}
+		want := progresscheck.RoundBlocked
+		detail := "provider is looping without progress"
+		if scenario.humanAction != "" {
+			want = progresscheck.RoundHumanAction
+			detail = scenario.humanAction
+		}
+		disposition := NativeDispositionFromMessage(result.FinalMessage)
+		if err != nil || impl != 1 || judgments != 1 || len(execution.verdicts) != 1 || execution.verdicts[0].Action != want || disposition == nil || disposition.Status != "blocked" || !disposition.HumanAction || !strings.Contains(result.FinalMessage, detail) || source.finalizationCalls != 0 {
+			t.Fatalf("expired implementation: provider calls=%d judge calls=%d verdicts=%+v disposition=%+v finalizations=%d error=%v", impl, judgments, execution.verdicts, disposition, source.finalizationCalls, err)
+		}
+		return
+	}
 	if scenario.judgeBlocked {
 		if err != nil {
 			t.Fatalf("blocked verdict returned error: %v", err)
@@ -1275,13 +1318,13 @@ func runNativeDeadlineRounds(t *testing.T, scenario deadlineRoundScenario) {
 
 func TestResultAwareReworkUsesProviderDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		runNativeDeadlineRounds(t, deadlineRoundScenario{detectToolLoops: true})
+		runNativeDeadlineRounds(t, deadlineRoundScenario{})
 	})
 }
 
 func TestResultAwareReworkHonorsBlockedVerdict(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		runNativeDeadlineRounds(t, deadlineRoundScenario{detectToolLoops: true, judgeBlocked: true})
+		runNativeDeadlineRounds(t, deadlineRoundScenario{judgeBlocked: true})
 	})
 }
 
@@ -1387,5 +1430,21 @@ func TestAdvanceFinalizedDiffBasePreservesUnchangedPublishedSource(t *testing.T)
 	}
 	if got := advanceFinalizedDiffBase(t.Context(), backend, info, issue, base, newHead); got != upstream || backend.calls != 1 {
 		t.Fatalf("moved rework head: got=%q calls=%d, want upstream=%q calls=1", got, backend.calls, upstream)
+	}
+}
+
+func TestNativeImplementationSessionCeilingOutcomes(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		scenario deadlineRoundScenario
+	}{
+		{"blocked", deadlineRoundScenario{expireSession: true, judgeBlocked: true}},
+		{"continue retires the expired session", deadlineRoundScenario{expireSession: true}},
+		{"memory ceiling stays instance owned", deadlineRoundScenario{memoryCeiling: true}},
+		{"human action", deadlineRoundScenario{expireSession: true, humanAction: "Which requirement should take precedence?"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			runNativeDeadlineRounds(t, test.scenario)
+		})
 	}
 }

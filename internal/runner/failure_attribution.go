@@ -36,6 +36,9 @@ func RestoreFailureDecision(err error, decision tracker.FailureAttribution) erro
 }
 
 func FailureDecision(err error) (tracker.FailureAttribution, bool) {
+	if errors.Is(err, ErrSessionMemoryCeilingExceeded) || errors.Is(err, ErrSessionDurationExceeded) {
+		return *certainFailureDecision(err), true
+	}
 	if decision := infrastructureFailureDecision(err); decision != nil {
 		return *decision, true
 	}

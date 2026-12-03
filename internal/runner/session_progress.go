@@ -3,8 +3,10 @@ package runner
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/store"
 )
 
@@ -64,7 +66,7 @@ func sessionProgressAdvanced(previous, current store.SessionProgress) bool {
 	return previous.WorkspaceFingerprint != current.WorkspaceFingerprint
 }
 
-func (c *sessionBrakeController) observeSnapshotLocked(ctx context.Context, snapshot sessionProgressSnapshot, at time.Time) error {
+func (c *sessionProgressRecorder) observeSnapshot(ctx context.Context, snapshot sessionProgressSnapshot, at time.Time) error {
 	if c.journal != nil && !c.journal.loaded {
 		previous, err := c.journal.load(ctx)
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
@@ -89,6 +91,29 @@ func (c *sessionBrakeController) observeSnapshotLocked(ctx context.Context, snap
 	}
 	c.observation = &next
 	c.lastProgressAt = next.LastProgressAt
-	c.workProductProgress = c.workProductProgress || advanced
 	return nil
+}
+
+type sessionProgressRecorder struct {
+	lastProgressAt time.Time
+	journal        *sessionProgressJournal
+	observation    *store.SessionProgress
+	probe          func(context.Context) (sessionProgressSnapshot, error)
+	now            func() time.Time
+	logger         *slog.Logger
+	issue          connector.Issue
+}
+
+func (c *sessionProgressRecorder) refreshSnapshot(ctx context.Context) DiffStats {
+	snapshot, err := c.probe(ctx)
+	if err == nil {
+		err = c.observeSnapshot(ctx, snapshot, c.now().UTC())
+	}
+	if err != nil && c.logger != nil {
+		c.logger.Warn("session progress observation failed", "issue_id", c.issue.ID, "identifier", c.issue.Identifier, "error", err)
+	}
+	result := snapshot.DiffStats
+	result.UnpushedCommits = snapshot.UnpushedCommits
+	result.HeadSHA = snapshot.HeadSHA
+	return result
 }

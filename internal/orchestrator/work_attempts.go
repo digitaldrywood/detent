@@ -1259,7 +1259,9 @@ func terminalStateForRun(err error, finalState string) store.WorkAttemptTerminal
 		return store.WorkAttemptTerminalSuccess
 	case errors.Is(err, context.Canceled), errors.Is(err, runpkg.ErrNativeRecoveryRequired):
 		return store.WorkAttemptTerminalCancelled
-	case errors.Is(err, context.DeadlineExceeded):
+	case errors.Is(err, runpkg.ErrSessionMemoryCeilingExceeded):
+		return store.WorkAttemptTerminalMemoryCeiling
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, runpkg.ErrSessionDurationExceeded):
 		return store.WorkAttemptTerminalTimedOut
 	default:
 		return store.WorkAttemptTerminalFailure

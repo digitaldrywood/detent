@@ -74,14 +74,10 @@ func (s *AppServer) reconcileTerminalTurn(ctx context.Context, thread, turn stri
 	return terminalTurnSnapshot(raw, thread, turn)
 }
 
-func finishProviderTurn(ctx context.Context, update Update, toolLoop *turnToolLoop) error {
+func finishProviderTurn(update Update) error {
 	switch update.Status {
-	case "", "completed":
+	case "completed":
 		return nil
-	case "interrupted":
-		if toolLoop != nil && toolLoop.interrupted.Action != "" {
-			return toolLoop.confirmStop(ctx)
-		}
 	}
 	return &TurnFailedError{Status: update.Status, Message: update.BackendErrorMessage, Body: update.BackendErrorBody}
 }

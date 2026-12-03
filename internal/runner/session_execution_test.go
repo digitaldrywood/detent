@@ -14,107 +14,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
-func TestRunnerStopsSessionBeyondMaxTurns(t *testing.T) {
-	t.Parallel()
-
-	startedAt := time.Date(2026, 7, 30, 14, 0, 0, 0, time.UTC)
-	backend := &turnCountingAgentBackend{updates: []AgentUpdate{
-		{Type: AgentUpdateTurnStarted, ThreadID: "thread-1572", TurnID: "turn-1"},
-		{Type: AgentUpdateTurnStarted, ThreadID: "thread-1572", TurnID: "turn-2"},
-		{Type: AgentUpdateTurnStarted, ThreadID: "thread-1572", TurnID: "turn-3"},
-		{Type: AgentUpdateTurnStarted, ThreadID: "thread-1572", TurnID: "turn-4"},
-	}}
-	sessionStore := &fakeSessionStore{sessionID: 1572}
-	workspaceBackend := &fakeWorkspaceBackend{
-		info: workspace.Info{Path: t.TempDir(), Key: "issue-turn-limit"},
-	}
-	runner, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource,
-		Workflow: config.Workflow{
-			Config: config.Config{Agent: config.Agent{MaxTurns: 2}},
-			Prompt: "Work",
-		},
-		Workspace:    workspaceBackend,
-		AgentBackend: backend,
-		Store:        sessionStore,
-		Now:          func() time.Time { return startedAt.Add(time.Minute) },
-	})
-	if err != nil {
-		t.Fatalf("NewRunner() error = %v", err)
-	}
-
-	result, err := runner.Run(t.Context(), RunRequest{
-		Issue: connector.Issue{
-			ID:         "issue-turn-limit",
-			Identifier: "digitaldrywood/detent#1572",
-		},
-		StartedAt: startedAt,
-	})
-	if !errors.Is(err, ErrSessionTurnLimitExceeded) {
-		t.Fatalf("Run() error = %v, want ErrSessionTurnLimitExceeded", err)
-	}
-	var brake *SessionBrakeError
-	if !errors.As(err, &brake) {
-		t.Fatalf("Run() error = %T, want SessionBrakeError", err)
-	}
-	if brake.Reason != SessionBrakeReasonTurnLimit || brake.Turns != 3 || brake.MaxTurns != 2 {
-		t.Fatalf("session brake = %#v, want turn 3 beyond limit 2", brake)
-	}
-	if brake.CauseFingerprint == "" {
-		t.Fatal("session brake cause fingerprint is empty")
-	}
-	if backend.updatesHandled != 3 {
-		t.Fatalf("backend updates handled = %d, want 3", backend.updatesHandled)
-	}
-	if result.FinalState != FinalStateTurnLimitExceeded {
-		t.Fatalf("FinalState = %q, want %q", result.FinalState, FinalStateTurnLimitExceeded)
-	}
-	if sessionStore.finishCalls != 1 {
-		t.Fatalf("FinishSession() calls = %d, want 1", sessionStore.finishCalls)
-	}
-	if !workspaceBackend.afterRun {
-		t.Fatal("AfterRun() was not called")
-	}
-}
-
-func TestRunnerNormalizesProviderTurnLimitBreach(t *testing.T) {
-	t.Parallel()
-
-	startedAt := time.Date(2026, 7, 30, 14, 30, 0, 0, time.UTC)
-	runner, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource,
-		Workflow: config.Workflow{
-			Config: config.Config{Agent: config.Agent{MaxTurns: 20}},
-			Prompt: "Work",
-		},
-		Workspace: &fakeWorkspaceBackend{
-			info: workspace.Info{Path: t.TempDir(), Key: "issue-provider-turn-limit"},
-		},
-		AgentBackend: providerTurnLimitAgentBackend{},
-		Store:        &fakeSessionStore{sessionID: 1575},
-		Now:          func() time.Time { return startedAt.Add(time.Minute) },
-	})
-	if err != nil {
-		t.Fatalf("NewRunner() error = %v", err)
-	}
-
-	result, runErr := runner.Run(t.Context(), RunRequest{
-		Issue: connector.Issue{
-			ID:         "issue-provider-turn-limit",
-			Identifier: "digitaldrywood/detent#1572",
-		},
-		StartedAt: startedAt,
-	})
-	var brake *SessionBrakeError
-	if !errors.As(runErr, &brake) {
-		t.Fatalf("Run() error = %v, want SessionBrakeError", runErr)
-	}
-	if brake.Reason != SessionBrakeReasonTurnLimit || brake.Turns != 20 || brake.MaxTurns != 20 {
-		t.Fatalf("session brake = %#v, want provider breach at limit 20", brake)
-	}
-	if result.FinalState != FinalStateTurnLimitExceeded {
-		t.Fatalf("FinalState = %q, want %q", result.FinalState, FinalStateTurnLimitExceeded)
-	}
-}
-
 func TestRunnerGateWaitOutlivesFormerNoProgressLimit(t *testing.T) {
 	t.Parallel()
 
@@ -301,7 +200,7 @@ func (b *sessionBlockingAgentBackend) RunTurn(ctx context.Context, req AgentTurn
 type providerTurnLimitAgentBackend struct{}
 
 func (providerTurnLimitAgentBackend) RunTurn(_ context.Context, req AgentTurnRequest, onUpdate AgentUpdateHandler) (AgentTurnResult, error) {
-	if req.MaxTurns != 20 {
+	if req.MaxTurns != 0 {
 		return AgentTurnResult{}, errors.New("max turns not propagated")
 	}
 	if err := onUpdate(AgentUpdate{

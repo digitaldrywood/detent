@@ -160,7 +160,7 @@ func (r *Runner) assessRound(ctx context.Context, execution RoundVerdictExecutio
 			fallback.NextPhase = "merge"
 		}
 	}
-	providerBoundary := progresscheck.ProviderRoundOutcome(runErr, ErrTurnDurationExceeded, "")
+	providerBoundary := progresscheck.ProviderRoundOutcome(runErr, ErrTurnDurationExceeded, ErrSessionDurationExceeded, "")
 	signature := ""
 	failure := nativeTerminalFailure(runErr, r.now(), result.TurnStartRefused)
 	if failure != nil {
@@ -193,12 +193,11 @@ func (r *Runner) assessRound(ctx context.Context, execution RoundVerdictExecutio
 		findings = strings.TrimSpace(findings + "\nProvider round outcome: " + providerBoundary)
 		fallback = progresscheck.RoundAssessment{Action: progresscheck.RoundContinue, NextPhase: phase}
 	}
-	var noProgress *progresscheck.NoProgressError
-	isNoProgress := errors.As(runErr, &noProgress)
-	canAskHuman := (runErr == nil || isNoProgress) &&
+	sessionExpired := errors.Is(runErr, ErrSessionDurationExceeded)
+	canAskHuman := (runErr == nil || sessionExpired) &&
 		result.terminalFailure == nil && !hasChangeFailure &&
 		result.NativeLanding == nil && implementMode &&
-		phase == "implement" && (feedback == "" || isNoProgress) &&
+		phase == "implement" && (feedback == "" || sessionExpired) &&
 		fallback.Action != progresscheck.RoundDone
 	role := runtime.effectiveRunRole(RunModeImplement)
 	selectorCtx := runworkspace.SelectorContext(req.SelectorContext, workflow)
@@ -244,8 +243,7 @@ func (r *Runner) assessRound(ctx context.Context, execution RoundVerdictExecutio
 			attemptHistory = fmt.Sprintf("Repeated failure signature detected on unchanged source tree %s. Choose continue for transient provider/transport outages, or blocked if the failure is stuck/non-converging.\n%s", tree, attemptHistory)
 		}
 	}
-	verdictCtx := context.WithValue(ctx, sourceTurnBudgetKey{}, &sourceTurnBudget{remaining: 1})
-	return progresscheck.AssessRound(verdictCtx, progresscheck.RoundEvidence{
+	return progresscheck.AssessRound(ctx, progresscheck.RoundEvidence{
 		Phase: phase, Head: head, Tree: tree, Signature: signature,
 		Issue: req.Issue.Description, Findings: findings, Feedback: feedback, Completion: completion,
 		HumanDiscussion: discussion.String(), AttemptHistory: attemptHistory, Criteria: criteria, Previous: previous, Checklist: checklist, ProviderBoundary: providerBoundary, ProviderError: runErr,

@@ -43,23 +43,22 @@ func TestReconcileScopedTerminalAfterTenCalls(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			loop := newTurnToolLoop(RunTurnRequest{DetectToolLoops: true, Workspace: "/workspace"}, "thread", "turn", server.logger)
 			lifetime := sessiontimeout.Start(t.Context(), 0, time.Minute, nil)
 			defer lifetime.Close()
 			var calls, completions int
-			err = server.streamTurn(t.Context(), lifetime, transport, "thread", "turn", nil, nil, func(update Update) error {
+			confirmed, err := server.streamTurn(t.Context(), lifetime, transport, "thread", "turn", nil, nil, func(update Update) error {
 				if update.Type == UpdateToolCompleted {
 					calls++
 				}
-				if update.Type == UpdateTurnCompleted {
+				if update.Type == UpdateTurnCompleted && !update.AuxiliaryTurn {
 					completions++
 					if update.Method != test.method || update.TurnID != "turn" {
 						t.Fatalf("unexpected completion: %+v", update)
 					}
 				}
 				return nil
-			}, loop)
-			if err != nil || calls != 10 || completions != 1 {
+			})
+			if err != nil || !confirmed || calls != 10 || completions != 1 {
 				t.Fatalf("completed after %d calls and %d terminal events: %v", calls, completions, err)
 			}
 			if sent := transport.sentMessages(); len(sent) != 1 || sent[0].Method != "thread/read" {
@@ -101,8 +100,8 @@ func TestRunTurnPreservesCompletionConfirmedAtProviderDeadline(t *testing.T) {
 			t.Fatal(err)
 		}
 		completions := 0
-		result, err := server.RunTurn(t.Context(), RunTurnRequest{Model: "example-model", DetectToolLoops: true, TurnTimeout: time.Second}, func(update Update) error {
-			if update.Type == UpdateTurnCompleted {
+		result, err := server.RunTurn(t.Context(), RunTurnRequest{Model: "example-model", TurnTimeout: time.Second}, func(update Update) error {
+			if update.Type == UpdateTurnCompleted && !update.AuxiliaryTurn {
 				completions++
 			}
 			return nil

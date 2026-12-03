@@ -19,23 +19,6 @@ func (r *Runner) sourceFinalizationContext(ctx context.Context, req RunRequest, 
 	return r.finalizationContext(ctx, timeout, NewCancellationCause(context.DeadlineExceeded, "runner.finalization"))
 }
 
-type sourceTurnBudgetKey struct{}
-
-type sourceTurnBudget struct {
-	remaining int
-}
-
-func sourceBudgetRemaining(ctx context.Context) int {
-	if budget, ok := ctx.Value(sourceTurnBudgetKey{}).(*sourceTurnBudget); ok {
-		return budget.remaining
-	}
-	return -1
-}
-
-func sourceBudgetExhaustedMessage(message string) string {
-	return message + "\n\nThe shared implementation and review turn budget is exhausted; preserve the current source and review findings for Rework.\n\n```detent-status\nschema: 1\nstatus: in_progress\nblockers: []\nhuman_action: null\n```"
-}
-
 func completedSourceDisposition(message string) bool {
 	disposition := NativeDispositionFromMessage(message)
 	return disposition != nil && disposition.Status == "complete" && !disposition.Blockers && !disposition.HumanAction && disposition.ReasonCode == ""

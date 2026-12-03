@@ -221,7 +221,6 @@ func RunNativeSourceReviewLoop(t *testing.T, factories Constructors) {
 		audit          bool
 		auditRework    bool
 		ssh            bool
-		limit          int
 		verdict        string
 		gateRepair     bool
 		loseReceipt    bool
@@ -234,20 +233,18 @@ func RunNativeSourceReviewLoop(t *testing.T, factories Constructors) {
 		deadlineRound  string
 		deadlineRounds int
 	}{
-		{name: "audit repair before acceptance", audit: true, auditRework: true, limit: 5, verdict: "pass", wantVersions: 2, wantCalls: 5, wantReviewed: true},
-		{name: "old audit approval cannot approve repaired head", audit: true, limit: 6, verdict: "rework", wantVersions: 2, wantCalls: 6, wantReviewed: true},
-		{name: "accepted source lands and records completion", land: true, limit: 4, verdict: "pass", wantVersions: 1, wantCalls: 2, wantReviewed: true},
-		{name: "gate repair", gateRepair: true, limit: 4, verdict: "pass", wantVersions: 1, wantCalls: 3, wantReviewed: true},
-		{name: "verdict chooses implementation after approval", limit: 4, verdict: "pass", roundChoice: `{"action":"continue","next_phase":"implement","reason":"Exercise the missing acceptance case."}`, wantReason: "Exercise the missing acceptance case.", wantVersions: 2, wantCalls: 4, wantReviewed: true},
-		{name: "verdict cannot skip a failed gate", gateRepair: true, limit: 4, verdict: "pass", roundChoice: `{"action":"continue","next_phase":"merge","reason":"Skip the failing command."}`, wantReason: "phase is not authorized", wantVersions: 1, wantCalls: 3, wantReviewed: true},
-		{name: "validator repair", loseReceipt: true, limit: 4, verdict: "rework", wantVersions: 2, wantCalls: 4, wantReviewed: true},
-		{name: "quiet session restart", deadlineRound: "idle", deadlineRounds: 2, limit: 5, verdict: "pass", wantVersions: 1, wantCalls: 2, wantReviewed: true},
-		{name: "busy round review", deadlineRound: "review", deadlineRounds: 1, limit: 5, verdict: "pass", wantVersions: 1, wantCalls: 2, wantReviewed: true},
-		{name: "SSH validator repair", ssh: true, limit: 4, verdict: "rework", wantVersions: 2, wantCalls: 4, wantReviewed: true},
-		{name: "implementation repair before acceptance", sourceReview: true, limit: 5, verdict: "pass", wantVersions: 2, wantCalls: 5, wantReviewed: true},
-		{name: "shared budget exhausted", limit: 2, verdict: "rework", wantVersions: 1, wantCalls: 2},
-		{name: "review budget exhausted after repair", limit: 3, verdict: "rework", wantVersions: 2, wantCalls: 3},
-		{name: "wait retains routing", limit: 4, verdict: "wait", wantVersions: 1, wantCalls: 2},
+		{name: "audit repair before acceptance", audit: true, auditRework: true, verdict: "pass", wantVersions: 2, wantCalls: 5, wantReviewed: true},
+		{name: "old audit approval cannot approve repaired head", audit: true, verdict: "rework", wantVersions: 2, wantCalls: 6, wantReviewed: true},
+		{name: "accepted source lands and records completion", land: true, verdict: "pass", wantVersions: 1, wantCalls: 2, wantReviewed: true},
+		{name: "gate repair", gateRepair: true, verdict: "pass", wantVersions: 1, wantCalls: 3, wantReviewed: true},
+		{name: "verdict chooses implementation after approval", verdict: "pass", roundChoice: `{"action":"continue","next_phase":"implement","reason":"Exercise the missing acceptance case."}`, wantReason: "Exercise the missing acceptance case.", wantVersions: 2, wantCalls: 4, wantReviewed: true},
+		{name: "verdict cannot skip a failed gate", gateRepair: true, verdict: "pass", roundChoice: `{"action":"continue","next_phase":"merge","reason":"Skip the failing command."}`, wantReason: "phase is not authorized", wantVersions: 1, wantCalls: 3, wantReviewed: true},
+		{name: "validator repair", loseReceipt: true, verdict: "rework", wantVersions: 2, wantCalls: 4, wantReviewed: true},
+		{name: "quiet session restart", deadlineRound: "idle", deadlineRounds: 2, verdict: "pass", wantVersions: 1, wantCalls: 2, wantReviewed: true},
+		{name: "busy round review", deadlineRound: "review", deadlineRounds: 1, verdict: "pass", wantVersions: 1, wantCalls: 2, wantReviewed: true},
+		{name: "SSH validator repair", ssh: true, verdict: "rework", wantVersions: 2, wantCalls: 4, wantReviewed: true},
+		{name: "implementation repair before acceptance", sourceReview: true, verdict: "pass", wantVersions: 2, wantCalls: 5, wantReviewed: true},
+		{name: "wait retains routing", verdict: "wait", wantVersions: 1, wantCalls: 2},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -305,7 +302,7 @@ func RunNativeSourceReviewLoop(t *testing.T, factories Constructors) {
 			if test.gateRepair {
 				command += " && { test -f REPAIR.md || { printf '%s\\n' 'repair required'; exit 1; }; }"
 			}
-			agent, err := runner.NewRunner(runner.Dependencies{ProcessSource: emptyProcessSource, Store: sessions, ProjectID: "local", Workflow: config.Workflow{Config: config.Config{Agent: config.Agent{MaxTurns: test.limit, MaxRetryBackoffMS: 1}, Gate: gate.Config{Run: command, SecurityAudit: gate.SecurityAuditConfig{Enabled: test.audit}, AutomatedReview: next.Gates.AutomatedReview, Validator: gate.ValidatorConfig{Enabled: true}}}, Prompt: "Complete the issue"}, Workspace: loopWorkspace, AgentBackend: provider, ReapWorkspaceProcesses: func(context.Context, string, time.Duration) (int, error) { return 0, nil }})
+			agent, err := runner.NewRunner(runner.Dependencies{ProcessSource: emptyProcessSource, Store: sessions, ProjectID: "local", Workflow: config.Workflow{Config: config.Config{Agent: config.Agent{MaxTurns: 1, MaxRetryBackoffMS: 1}, Gate: gate.Config{Run: command, SecurityAudit: gate.SecurityAuditConfig{Enabled: test.audit}, AutomatedReview: next.Gates.AutomatedReview, Validator: gate.ValidatorConfig{Enabled: true}}}, Prompt: "Complete the issue"}, Workspace: loopWorkspace, AgentBackend: provider, ReapWorkspaceProcesses: func(context.Context, string, time.Duration) (int, error) { return 0, nil }})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -348,8 +345,8 @@ func RunNativeSourceReviewLoop(t *testing.T, factories Constructors) {
 				}
 			}
 			for index, request := range provider.requests {
-				if test.deadlineRound == "" && request.MaxTurns != test.limit-index {
-					t.Fatalf("phase %d reset shared budget: limit=%d want=%d", index, request.MaxTurns, test.limit-index)
+				if request.MaxTurns != 0 {
+					t.Fatalf("phase %d inherited the legacy session turn cap: %d", index, request.MaxTurns)
 				}
 			}
 			if phasesSupported && test.loseReceipt && h.failChanges.phaseReceiptDrops.Load() != 1 {
@@ -456,8 +453,6 @@ func RunNativeSourceReviewLoop(t *testing.T, factories Constructors) {
 				if change.SecurityAudit != nil && change.SecurityAudit.Run.HeadSHA != change.HeadSHA || change.ImplementationReview != nil && change.ImplementationReview.HeadSHA != change.HeadSHA || change.Validator == nil || change.Validator.HeadSHA != change.HeadSHA {
 					t.Fatalf("old verdict carried into completion: %+v", change)
 				}
-			} else if test.verdict == "rework" && !strings.Contains(owner.CompletionData().CompletionBody, "shared implementation and review turn budget is exhausted") {
-				t.Fatalf("budget cause was not retained: %s", owner.CompletionData().CompletionBody)
 			}
 			if test.land {
 				attempt := owner.CompletionData().AttemptID
