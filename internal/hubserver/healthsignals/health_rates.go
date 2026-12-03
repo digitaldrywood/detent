@@ -531,7 +531,7 @@ func healthThroughputFinding(now time.Time, p RateProject, b RateBaseline) (Find
 			}
 		}
 		f := NewFinding("throughput_collapse", "flow", "project", p.ID, fmt.Sprintf("Delivery stalled. Nothing has landed in six hours while %d items have waited in Todo or active lanes for at least that long.", waiting), "The project operator inspects why ready and active work is not landing.", []string{p.ID}, Evidence{Reason: healthAbsoluteFloor, Counts: map[string]int{"landings_6h": long, "waiting_6h": waiting, "ready_work": p.Candidates}})
-		return f, long == 0 && waiting > 0
+		return f, p.Candidates > 0 && long == 0 && waiting > 0
 	}
 	f := NewFinding("throughput_collapse", "flow", "project", p.ID, "Landings fell below a quarter of the same weekday-hour windows last week.", "The project operator inspects ready work and landing progress.", []string{p.ID}, Evidence{Counts: map[string]int{"landings_1h": short, "landings_6h": long, "last_week_1h": priorShort, "last_week_6h": priorLong, "ready_work": p.Candidates}})
 	f.Severity = "watch"

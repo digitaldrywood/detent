@@ -812,6 +812,9 @@ func (m *Maintainer) maintainHealthProject(ctx context.Context, organization tra
 			if rate.ResidencePartial && (finding.Signal == "cost_anomaly" || finding.Signal == "throughput_collapse" || finding.Signal == "stalled_active_item" || finding.Signal == "activity_without_delivery") {
 				continue
 			}
+			if finding.Signal == "throughput_collapse" && !capacity.Truncated && !projectHasRunnableCapacity(runners, project.Core.ID, now) {
+				continue
+			}
 			if source.Diagnostics.UsagePartial && finding.Signal == "retry_storm" {
 				delete(finding.Evidence.Values, "wasted_cost_usd")
 			}
@@ -1478,4 +1481,20 @@ func (m *Maintainer) maintainHealthProjectWait(ctx context.Context, organization
 		*cursor = ProjectWaitCursor{}
 	}
 	return err
+}
+
+func projectHasRunnableCapacity(runners []runnerauth.Runner, projectID tracker.ProjectID, now time.Time) bool {
+	for _, runner := range runners {
+		if runner.State != "active" || now.Sub(runner.LastHeartbeatAt) >= runnerauth.HeartbeatTimeout {
+			continue
+		}
+		if runner.CapacityLimit <= 0 || runner.ReportedCapacity <= 0 {
+			continue
+		}
+		if limit, ok := runner.ProjectCapacityLimits[projectID]; ok && limit <= 0 {
+			continue
+		}
+		return true
+	}
+	return false
 }
