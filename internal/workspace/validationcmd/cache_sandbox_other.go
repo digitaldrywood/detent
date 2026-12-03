@@ -9,6 +9,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/isolation"
 )
 
-func buildCacheSandbox(context.Context, *exec.Cmd, []buildCacheBoundary, []string, []string, string) (func() error, error) {
+func buildCacheSandbox(context.Context, *exec.Cmd, []buildCacheBoundary, []string, []string, string, string) (func() error, error) {
 	return nil, isolation.ErrSandboxUnavailable
 }

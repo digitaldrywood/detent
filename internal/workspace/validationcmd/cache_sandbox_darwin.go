@@ -13,7 +13,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func buildCacheSandbox(ctx context.Context, cmd *exec.Cmd, boundaries []buildCacheBoundary, writable, readOnly []string, _ string) (func() error, error) {
+func buildCacheSandbox(ctx context.Context, cmd *exec.Cmd, boundaries []buildCacheBoundary, writable, readOnly []string, _, moduleProxy string) (func() error, error) {
 	const path = "/usr/bin/sandbox-exec"
 	processLimit, err := validationProcessLimit()
 	if err != nil {
@@ -115,6 +115,11 @@ func buildCacheSandbox(ctx context.Context, cmd *exec.Cmd, boundaries []buildCac
 			}
 		}
 	}
+	if moduleProxy != "" {
+		allowTraversal(moduleProxy)
+		profile.WriteString("(allow file-read* (subpath " + strconv.Quote(moduleProxy) + "))")
+		setDefaultEnv(cmd, "GOPROXY", "file://"+moduleProxy)
+	}
 	profile.WriteString("(deny syscall-unix (syscall-number SYS_setrlimit))")
 	const commandLineToolsDir = "/Library/Developer/CommandLineTools"
 	if info, err := os.Stat(commandLineToolsDir); err == nil && info.IsDir() {
@@ -165,19 +170,4 @@ func darwinDeveloperDirs(links ...string) []string {
 		dirs = append(dirs, target)
 	}
 	return dirs
-}
-
-func setDefaultEnv(cmd *exec.Cmd, key, value string) {
-	prefix := key + "="
-	if cmd.Env == nil {
-		cmd.Env = os.Environ()
-	}
-	for _, entry := range cmd.Env {
-		if strings.HasPrefix(entry, prefix) {
-			if strings.TrimSpace(strings.TrimPrefix(entry, prefix)) != "" {
-				return
-			}
-		}
-	}
-	cmd.Env = append(cmd.Env, prefix+value)
 }
