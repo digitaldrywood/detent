@@ -22,6 +22,14 @@ var (
 	sourceRepoSeedErr  error
 )
 
+func ClearManagedGoEnvironment(t *testing.T) {
+	t.Helper()
+	t.Setenv(toolcache.BuildCacheNamespaceEnvironment, "")
+	t.Setenv(toolcache.PinScratchRootEnvironment, "")
+	t.Setenv(toolcache.PinScratchEnvironment, "")
+	t.Setenv("GOCACHEPROG", "")
+}
+
 func RunTests(m *testing.M) int {
 	if len(os.Args) >= 3 && os.Args[1] == toolcache.ProgramArgument && os.Args[2] == toolcache.ValidationProgramMode {
 		code, err := toolcache.RunValidationWithPinMaintenance(os.Args[3:])
