@@ -72,7 +72,7 @@ func buildCacheSandbox(ctx context.Context, cmd *exec.Cmd, boundaries []buildCac
 		profile.WriteString("(allow file-read* file-write* (literal " + strconv.Quote(file) + "))")
 	}
 	if home, err := os.UserHomeDir(); err == nil {
-		for _, root := range []string{".local/share/detent/toolchains", ".local/share/detent-toolchains"} {
+		for _, root := range []string{".local/share/detent/toolchains", ".local/share/detent-toolchains", "go/bin"} {
 			dir := filepath.Join(home, root)
 			allowTraversal(dir)
 			profile.WriteString("(allow file-read* file-map-executable (subpath " + strconv.Quote(dir) + "))")
