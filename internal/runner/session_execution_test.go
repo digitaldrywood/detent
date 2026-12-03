@@ -137,22 +137,6 @@ type sessionRunCompletion struct {
 	err    error
 }
 
-type turnCountingAgentBackend struct {
-	updates        []AgentUpdate
-	updatesHandled int
-}
-
-func (b *turnCountingAgentBackend) RunTurn(_ context.Context, _ AgentTurnRequest, onUpdate AgentUpdateHandler) (AgentTurnResult, error) {
-	for _, update := range b.updates {
-		err := onUpdate(update)
-		b.updatesHandled++
-		if err != nil {
-			return AgentTurnResult{}, err
-		}
-	}
-	return AgentTurnResult{ThreadID: "thread-1572", TurnID: "turn-4", SessionID: "thread-1572-turn-4"}, nil
-}
-
 type sessionBlockingAgentBackend struct {
 	started     chan struct{}
 	stopped     chan struct{}
@@ -195,26 +179,6 @@ func (b *sessionBlockingAgentBackend) RunTurn(ctx context.Context, req AgentTurn
 	<-ctx.Done()
 	close(b.stopped)
 	return AgentTurnResult{}, ctx.Err()
-}
-
-type providerTurnLimitAgentBackend struct{}
-
-func (providerTurnLimitAgentBackend) RunTurn(_ context.Context, req AgentTurnRequest, onUpdate AgentUpdateHandler) (AgentTurnResult, error) {
-	if req.MaxTurns != 0 {
-		return AgentTurnResult{}, errors.New("max turns not propagated")
-	}
-	if err := onUpdate(AgentUpdate{
-		Type:     AgentUpdateTurnStarted,
-		ThreadID: "thread-provider-limit",
-		TurnID:   "turn-provider-limit",
-	}); err != nil {
-		return AgentTurnResult{}, err
-	}
-	return AgentTurnResult{
-		ThreadID:  "thread-provider-limit",
-		TurnID:    "turn-provider-limit",
-		SessionID: "thread-provider-limit-turn-provider-limit",
-	}, ErrSessionTurnLimitExceeded
 }
 
 func waitSessionSignal(t *testing.T, signal <-chan struct{}, name string) {
