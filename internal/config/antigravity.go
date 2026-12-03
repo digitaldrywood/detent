@@ -40,8 +40,8 @@ func (b AgentBackend) decodedAntigravityOptions() (AntigravityOptions, error) {
 }
 
 func (o AntigravityOptions) validate(prefix string, problems *[]string) {
-	if !filepath.IsAbs(o.Home) {
-		*problems = append(*problems, prefix+".home must be an absolute path to a dedicated, signed-in Antigravity home")
+	if o.Home != "" && !filepath.IsAbs(o.Home) {
+		*problems = append(*problems, prefix+".home must be an absolute path")
 	}
 	if !slices.Contains([]string{"", "low", "medium", "high", "xhigh", "max"}, o.Effort) {
 		*problems = append(*problems, prefix+".effort must be one of low, medium, high, xhigh, max")

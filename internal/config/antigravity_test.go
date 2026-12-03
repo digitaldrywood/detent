@@ -7,15 +7,15 @@ import (
 )
 
 func TestAntigravityWorkflow(t *testing.T) {
-	for _, test := range []struct{ name, protocol, options, want string }{
-		{name: "defaults", options: "home: /srv/agy-home"},
+	for _, test := range []struct{ name, protocol, options, want, wantHome string }{
+		{name: "defaults", options: "home: /srv/agy-home", wantHome: "/srv/agy-home"},
+		{name: "omitted home", options: "effort: high", wantHome: ""},
 		{name: "protocol", protocol: "protocol: headless", options: "home: /srv/agy-home", want: "protocol must be stream-json"},
-		{name: "missing home", options: "effort: high", want: "home must be an absolute path"},
 		{name: "relative home", options: "home: agy-home", want: "home must be an absolute path"},
 		{name: "timeout", options: "home: /srv/agy-home\n        turn_timeout_ms: -1", want: "turn_timeout_ms must be greater"},
 		{name: "stall", options: "home: /srv/agy-home\n        stall_timeout_ms: -1", want: "stall_timeout_ms must be greater"},
 		{name: "effort", options: "home: /srv/agy-home\n        effort: extreme", want: "effort must be one of"},
-		{name: "valid effort", options: "home: /srv/agy-home\n        effort: XHigh"},
+		{name: "valid effort", options: "home: /srv/agy-home\n        effort: XHigh", wantHome: "/srv/agy-home"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			workflow, err := ParseWorkflow([]byte(fmt.Sprintf(`---
@@ -51,7 +51,7 @@ Prompt
 				t.Fatal(err)
 			}
 			backends := workflow.Config.AgentBackendConfigs()
-			if len(backends) != 1 || backends[0].Kind != AgentBackendAntigravity || backends[0].Protocol != "stream-json" || backends[0].Command != "agy" || backends[0].Provider != "fixture" || backends[0].AntigravityOptions().Home != "/srv/agy-home" {
+			if len(backends) != 1 || backends[0].Kind != AgentBackendAntigravity || backends[0].Protocol != "stream-json" || backends[0].Command != "agy" || backends[0].Provider != "fixture" || backends[0].AntigravityOptions().Home != test.wantHome {
 				t.Fatalf("backends = %#v", backends)
 			}
 		})
