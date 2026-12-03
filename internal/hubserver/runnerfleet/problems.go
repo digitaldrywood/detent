@@ -77,7 +77,7 @@ func providerSignInProblems(previous []runnerauth.Problem, project tracker.Proje
 				problem.FixCommand = "claude auth login"
 			case "antigravity":
 				problem.FixCommand = "agy"
-				problem.FixHint = "Run agy with HOME set to this backend's options.home and sign in."
+				problem.FixHint = "Run agy once and sign in (with HOME set to options.home if configured)."
 			}
 			problems = append(problems, problem)
 		}
