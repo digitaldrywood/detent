@@ -40,6 +40,7 @@ type connectResult struct {
 	OrganizationURL  string             `json:"organization_url"`
 	IsolationTier    string             `json:"isolation_tier"`
 	Providers        []string           `json:"providers,omitempty"`
+	SelectedProvider string             `json:"selected_provider,omitempty"`
 	Registration     runnerRegistration `json:"registration"`
 	ProjectID        string             `json:"project_id,omitempty"`
 	ProjectName      string             `json:"project_name,omitempty"`
@@ -93,7 +94,7 @@ func newConnectCommand(version string, lookupEnv func(string) string, startServi
 }
 
 func newConnectCommandWithDeps(deps connectDeps) *cobra.Command {
-	var hubURL, name, isolationTier, configPath, workspaceRoot, projectName string
+	var hubURL, name, isolationTier, configPath, workspaceRoot, projectName, provider string
 	var capacity int
 	var service, noBrowser, noProject, yes bool
 
@@ -113,6 +114,7 @@ func newConnectCommandWithDeps(deps connectDeps) *cobra.Command {
 				configPath:    configPath,
 				workspaceRoot: workspaceRoot,
 				projectName:   projectName,
+				provider:      provider,
 				capacity:      capacity,
 				service:       service,
 				noBrowser:     noBrowser,
@@ -126,6 +128,7 @@ func newConnectCommandWithDeps(deps connectDeps) *cobra.Command {
 	cmd.Flags().StringVar(&name, "name", "", "display name shown in Detent (default: host name)")
 	cmd.Flags().IntVar(&capacity, "capacity", 1, "independent work items this host may run concurrently")
 	cmd.Flags().StringVar(&isolationTier, "isolation-tier", "", "agent access: sandbox or native-trusted (default: auto-detect)")
+	cmd.Flags().StringVar(&provider, "provider", "", "preferred AI coding CLI: claude, codex, agy, or opencode (default: auto-detect)")
 	cmd.Flags().StringVar(&configPath, "config", "", "runner configuration path (default: ~/.config/detent-runner/global.yaml)")
 	cmd.Flags().StringVar(&workspaceRoot, "workspace-root", "", "where project checkouts live (default: ~/detent-runner)")
 	cmd.Flags().BoolVar(&service, "service", true, "install and start the runner as a background service")
@@ -143,6 +146,7 @@ type connectOptions struct {
 	configPath    string
 	workspaceRoot string
 	projectName   string
+	provider      string
 	capacity      int
 	service       bool
 	noBrowser     bool
@@ -168,14 +172,9 @@ func runConnect(cmd *cobra.Command, deps connectDeps, opts connectOptions) error
 	var warnings []string
 	var providers []string
 	if deps.checkCommand != nil {
-		if deps.checkCommand(ctx, "claude", "--version") {
-			providers = append(providers, "claude")
-		}
-		if deps.checkCommand(ctx, "codex", "--version") {
-			providers = append(providers, "codex")
-		}
+		providers = detectConnectProviders(ctx, deps.checkCommand)
 		if len(providers) == 0 {
-			warnings = append(warnings, "No AI coding CLI (claude or codex) was found on PATH. Install and sign in to one before dispatching work.")
+			warnings = append(warnings, "No AI coding CLI (claude, codex, agy, or opencode) was found on PATH. Install and sign in to at least one before dispatching work.")
 		}
 		if !deps.checkCommand(ctx, "gh", "auth", "status") {
 			warnings = append(warnings, "GitHub CLI is not signed in. For private repositories, run `gh auth login` or configure Git credentials.")
@@ -183,6 +182,7 @@ func runConnect(cmd *cobra.Command, deps connectDeps, opts connectOptions) error
 	}
 
 	errOut := cmd.ErrOrStderr()
+	selectedProvider := selectConnectProvider(opts.provider, providers, !opts.yes && deps.interactive != nil && deps.interactive(cmd.InOrStdin()), cmd.InOrStdin(), errOut)
 	tier := strings.TrimSpace(opts.isolationTier)
 	if tier == "" {
 		detectedTier := defaultConnectIsolationTier(ctx, deps)
@@ -215,7 +215,7 @@ func runConnect(cmd *cobra.Command, deps connectDeps, opts connectOptions) error
 
 	fmt.Fprintf(errOut, "Checking this computer (%s, %s/%s)...\n", runnerName, deps.goos, runtime.GOARCH)
 	if len(providers) > 0 {
-		fmt.Fprintf(errOut, "  AI tools found: %s\n", strings.Join(providers, ", "))
+		fmt.Fprintf(errOut, "  AI tools found: %s (using %s)\n", strings.Join(providers, ", "), selectedProvider)
 	}
 	fmt.Fprintf(errOut, "  Agent access: %s\n", tier)
 	if detectedRepo != "" {
@@ -279,6 +279,7 @@ func runConnect(cmd *cobra.Command, deps connectDeps, opts connectOptions) error
 		OrganizationURL:  orgURL,
 		IsolationTier:    tier,
 		Providers:        providers,
+		SelectedProvider: selectedProvider,
 		Registration:     registration,
 		Warnings:         warnings,
 	}
@@ -306,6 +307,66 @@ func runConnect(cmd *cobra.Command, deps connectDeps, opts connectOptions) error
 	}
 
 	return writeConnectResult(cmd, result)
+}
+
+func detectConnectProviders(ctx context.Context, check func(context.Context, string, ...string) bool) []string {
+	supported := []struct {
+		name      string
+		authArgs  []string
+		probeArgs []string
+	}{
+		{name: "claude", authArgs: []string{"auth", "status"}, probeArgs: []string{"--version"}},
+		{name: "codex", authArgs: []string{"login", "status"}, probeArgs: []string{"--version"}},
+		{name: "agy", probeArgs: []string{"--version"}},
+		{name: "opencode", probeArgs: []string{"--version"}},
+	}
+	var ready []string
+	var installed []string
+	for _, entry := range supported {
+		if len(entry.authArgs) > 0 && check(ctx, entry.name, entry.authArgs...) {
+			ready = append(ready, entry.name)
+			continue
+		}
+		if check(ctx, entry.name, entry.probeArgs...) {
+			installed = append(installed, entry.name)
+		}
+	}
+	return append(ready, installed...)
+}
+
+func selectConnectProvider(requested string, available []string, interactive bool, in io.Reader, out io.Writer) string {
+	if trimmed := strings.TrimSpace(requested); trimmed != "" {
+		return trimmed
+	}
+	if len(available) == 0 {
+		return ""
+	}
+	if len(available) == 1 || !interactive {
+		return available[0]
+	}
+	fmt.Fprintf(out, "Multiple AI coding CLIs found (%s). Only one is needed.\n", strings.Join(available, ", "))
+	for i, name := range available {
+		suffix := ""
+		if i == 0 {
+			suffix = " (default)"
+		}
+		fmt.Fprintf(out, "  [%d] %s%s\n", i+1, name, suffix)
+	}
+	_, _ = io.WriteString(out, "Choose one [1]: ")
+	scanner := bufio.NewScanner(in)
+	if !scanner.Scan() {
+		return available[0]
+	}
+	choice := strings.TrimSpace(scanner.Text())
+	if choice == "" {
+		return available[0]
+	}
+	for i, name := range available {
+		if strings.EqualFold(choice, name) || choice == fmt.Sprintf("%d", i+1) {
+			return name
+		}
+	}
+	return available[0]
 }
 
 func defaultConnectIsolationTier(ctx context.Context, deps connectDeps) string {

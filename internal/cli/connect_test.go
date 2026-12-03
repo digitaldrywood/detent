@@ -338,3 +338,28 @@ func TestLinkConnectProjectReusesExisting(t *testing.T) {
 		t.Fatal("POST /projects was called when matching project already existed")
 	}
 }
+
+func TestDetectAndSelectConnectProviders(t *testing.T) {
+	t.Parallel()
+	found := detectConnectProviders(t.Context(), func(_ context.Context, name string, args ...string) bool {
+		if name == "opencode" && len(args) == 1 && args[0] == "--version" {
+			return true
+		}
+		if name == "agy" && len(args) == 1 && args[0] == "--version" {
+			return true
+		}
+		return false
+	})
+	if len(found) != 2 || found[0] != "agy" || found[1] != "opencode" {
+		t.Fatalf("detectConnectProviders() = %v, want [agy opencode]", found)
+	}
+
+	var out bytes.Buffer
+	picked := selectConnectProvider("", found, true, strings.NewReader("2\n"), &out)
+	if picked != "opencode" {
+		t.Fatalf("selectConnectProvider(2) = %q, want opencode", picked)
+	}
+	if single := selectConnectProvider("", []string{"opencode"}, true, strings.NewReader(""), &out); single != "opencode" {
+		t.Fatalf("selectConnectProvider(single) = %q, want opencode", single)
+	}
+}

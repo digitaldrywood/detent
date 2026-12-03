@@ -183,7 +183,7 @@ export function aiSetupPrompt(hubUrl: string, platform: RunnerInstallPlatform = 
   return [
     "Help me connect this computer and repository to Detent Cloud:",
     `1. Check if \`detent\` is already installed using ${detect}. If not installed, install it with ${install}. If already installed, detect how it was installed and check whether it is out of date${versionHint}; if an update is needed, ask me before updating using the matching method (${updateMethods}).`,
-    "2. Check that at least one coding CLI (`claude auth status` or `codex login status`) and GitHub access (`gh auth status`) are signed in; if not, tell me which login command to run.",
+    "2. Check which supported Detent coding CLIs are installed and signed in (`claude`, `codex`, `agy`, or `opencode`) and check GitHub access (`gh auth status` for private repos). Only one signed-in coding CLI is needed: if one is ready, use it; if more than one is available, ask me which one to use; if none are signed in, tell me which login command to run.",
     `3. From the root of this repository, run \`${connect}\`. It will open my browser so I can approve this computer and link the repo (no tokens are needed in chat).`,
     "4. If this repository does not have `detent.yaml` and `WORKFLOW.md` yet, help me create starter files and run `detent doctor` to confirm everything is ready.",
   ].join("\n");
@@ -556,7 +556,7 @@ export function EnrollRunnerDialog({
               </div>
               <h3 id="quick-connect-title" className="text-sm font-medium">Or connect from your terminal</h3>
               <p className="text-xs text-muted-foreground">
-                Before running, make sure your AI CLI (<code>claude auth status</code> or <code>codex login status</code>) and GitHub (<code>gh auth status</code> for private repos) are signed in on this computer.
+                Before running, make sure at least one supported AI CLI (<code>claude</code>, <code>codex</code>, <code>agy</code>, or <code>opencode</code>) and GitHub (<code>gh auth status</code> for private repos) are signed in on this computer.
               </p>
               <fieldset className="flex flex-col gap-2 text-[13px]">
                 <legend className="pb-1 font-medium">Operating system</legend>

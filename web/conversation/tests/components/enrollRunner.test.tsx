@@ -585,7 +585,7 @@ describe("the Enroll dialog", () => {
     expect(screen.getByRole("heading", { name: "Hand this to your AI" })).toBeTruthy();
     expect(screen.getByRole("heading", { name: "Or connect from your terminal" })).toBeTruthy();
     expect(document.body.textContent).toContain("detent connect --url https://hub.example.test");
-    expect(document.body.textContent).toContain("claude auth status");
+    expect(document.body.textContent).toContain("opencode");
     await act(() => vi.advanceTimersByTimeAsync(0));
     fireEvent.click(screen.getByRole("button", { name: "Copy prompt for your AI" }));
     expect(writeText).toHaveBeenCalledWith(expect.stringContaining("command -v detent"));
@@ -593,7 +593,8 @@ describe("the Enroll dialog", () => {
     expect(writeText).toHaveBeenCalledWith(expect.stringContaining("ask me before updating"));
     expect(writeText).toHaveBeenCalledWith(expect.stringContaining("1.2.3 or newer"));
     expect(writeText).toHaveBeenCalledWith(expect.stringContaining("detent connect --url https://hub.example.test"));
-    expect(writeText).toHaveBeenCalledWith(expect.stringContaining("claude auth status"));
+    expect(writeText).toHaveBeenCalledWith(expect.stringContaining("`claude`, `codex`, `agy`, or `opencode`"));
+    expect(writeText).toHaveBeenCalledWith(expect.stringContaining("ask me which one to use"));
     expect(writeText).toHaveBeenCalledWith(expect.stringContaining("gh auth status"));
     expect(writeText).toHaveBeenCalledWith(expect.stringContaining("detent doctor"));
     expect(writeText.mock.calls[0]![0]).not.toContain("det_enroll_");
