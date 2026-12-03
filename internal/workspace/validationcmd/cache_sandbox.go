@@ -27,6 +27,15 @@ func protectsReviewSource(ctx context.Context) bool {
 }
 
 func IsolateBuildCache(ctx context.Context, cmd *exec.Cmd, cache, namespace, pinRoot, moduleCache, scratch string, readOnly ...string) (func() error, error) {
+	if budget := gobudget.FromContext(ctx); budget.Enabled() {
+		wrapperFlag := "-toolexec=" + budget.WrapperPath()
+		for _, entry := range cmd.Environ() {
+			if flags, ok := strings.CutPrefix(entry, "GOFLAGS="); ok && slices.Contains(strings.Fields(flags), wrapperFlag) {
+				readOnly = append(readOnly, budget.Dir, budget.Executable)
+				break
+			}
+		}
+	}
 	boundaries, writable, mounts, err := cacheSandboxPaths(cmd.Dir, cache, namespace, pinRoot, moduleCache, scratch, readOnly)
 	if err != nil {
 		return nil, err
