@@ -1195,8 +1195,11 @@ func runNativeDeadlineRounds(t *testing.T, scenario deadlineRoundScenario) {
 				return AgentTurnResult{}, err
 			}
 			if scenario.detectToolLoops {
-				if _, ok := ctx.Deadline(); !ok || !req.DetectToolLoops || req.TurnTimeout != deadline || req.MaxDuration != 0 {
-					t.Fatalf("provider turn lost its hard session bound or turn timeout: deadline=%v detection=%v provider timeout=%v runner timeout=%v", ok, req.DetectToolLoops, req.TurnTimeout, req.MaxDuration)
+				if _, ok := ctx.Deadline(); !ok || !req.DetectToolLoops || req.TurnTimeout != deadline || req.MaxDuration != 0 || req.MaxTurns != 0 {
+					t.Fatalf("provider turn lost its hard session bound or turn timeout: deadline=%v detection=%v provider timeout=%v runner timeout=%v max_turns=%d", ok, req.DetectToolLoops, req.TurnTimeout, req.MaxDuration, req.MaxTurns)
+				}
+				if err := update(AgentUpdate{Type: AgentUpdateTurnStarted, ThreadID: resume.ThreadID, TurnID: "round-1b"}); err != nil {
+					return AgentTurnResult{}, err
 				}
 				return AgentTurnResult{ThreadID: resume.ThreadID, SessionID: resume.SessionID}, &sessiontimeout.Error{Kind: sessiontimeout.TurnDeadline, Limit: deadline}
 			}
@@ -1213,6 +1216,7 @@ func runNativeDeadlineRounds(t *testing.T, scenario deadlineRoundScenario) {
 	}
 	agentConfig := config.Agent{MaxTurnDurationMS: int(deadline / time.Millisecond)}
 	if scenario.detectToolLoops {
+		agentConfig.MaxTurns = 1
 		agentConfig.MaxSessionDurationMS = int((10 * deadline) / time.Millisecond)
 	}
 	r, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource, Store: sessions, Workspace: source, AgentBackend: agent, turnLimit: limit.Context, Logger: slog.New(slog.NewTextHandler(&logs, nil)),

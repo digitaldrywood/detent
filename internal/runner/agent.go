@@ -2828,9 +2828,7 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 		if sessionDuration <= 0 {
 			sessionDuration = durationFromMillis(config.DefaultMaxSessionDurationMS)
 		}
-		if sessionMaxTurns <= 0 {
-			sessionMaxTurns = config.Default().Agent.MaxTurns
-		}
+		sessionMaxTurns = 0
 	}
 	sessionCtx, cancelSession := r.sessionLimit(ctx, sessionDuration, ErrSessionDurationExceeded)
 	defer cancelSession()

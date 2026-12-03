@@ -52,6 +52,7 @@ func NewCancellationCause(cause error, source string) *CancellationCause {
 		{ErrMergeWorkerStartupTimeout, "merge_worker_startup_timeout"},
 		{ErrMergeWorkerDurationExceeded, "merge_worker_duration_exceeded"},
 		{ErrSessionDurationExceeded, "session_duration_exceeded"},
+		{ErrSessionTurnLimitExceeded, "session_turn_limit_exceeded"},
 		{ErrTurnDurationExceeded, "turn_duration_exceeded"},
 		{ErrSessionMemoryCeilingExceeded, "session_memory_ceiling_exceeded"},
 		{context.DeadlineExceeded, "deadline_exceeded"},
