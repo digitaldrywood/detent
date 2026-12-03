@@ -19,7 +19,44 @@ import (
 
 	"github.com/ebitengine/purego"
 	"golang.org/x/sys/unix"
+
+	"github.com/digitaldrywood/detent/internal/gobudget"
+	"github.com/digitaldrywood/detent/internal/procgroup"
 )
+
+func TestBuildCacheSandboxRunsGoBudgetWrapper(t *testing.T) {
+	executable := filepath.Join(t.TempDir(), "fixture-wrapper")
+	if err := os.WriteFile(executable, []byte("#!/bin/sh\nprintf 'compiler fixture'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	budget := gobudget.New(4, filepath.Join(t.TempDir(), "budget"), executable)
+	ctx := gobudget.WithContext(t.Context(), budget)
+	scratch := t.TempDir()
+	const check = `set -eu
+test "$("$1")" = 'compiler fixture'
+test -r "$DETENT_GO_BUDGET_DIR/slot-000"
+if (printf changed > "$DETENT_GO_BUDGET_DIR/slot-000") 2>/dev/null; then exit 1; fi`
+	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", check, "budget-check", budget.WrapperPath())
+	cmd.Dir = scratch
+	cmd.Env = []string{"PATH=/usr/bin:/bin"}
+	variables, err := GoBudget(ctx, cmd.Env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	procgroup.SetEnvironment(cmd, procgroup.Environment{Variables: variables})
+	closeSandbox, err := IsolateBuildCache(ctx, cmd, "", "", "", "", scratch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := closeSandbox(); err != nil {
+			t.Error(err)
+		}
+	})
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("Go budget wrapper or read-only lock directory unavailable: %v\n%s", err, output)
+	}
+}
 
 func TestBuildCacheSandboxRestrictsSignalTargets(t *testing.T) {
 	peer := exec.CommandContext(context.WithoutCancel(t.Context()), "/bin/cat")
