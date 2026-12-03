@@ -786,10 +786,11 @@ func TestFetchPreservesGlobalCredentialHelper(t *testing.T) {
 		t.Fatal(err)
 	}
 	globalCfg := filepath.Join(root, "gitconfig")
-	cfgContent := fmt.Sprintf("[http]\n\tsslCAInfo = %s\n[credential]\n\thelper = %s\n", caPath, helperPath)
+	cfgContent := fmt.Sprintf("[http]\n\tsslCAInfo = %s\n[credential]\n\thelper =\n\thelper = %s\n", caPath, helperPath)
 	if err := os.WriteFile(globalCfg, []byte(cfgContent), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
 
 	httpsRepo := srv.URL + "/repo.git"
@@ -807,7 +808,7 @@ func TestFetchPreservesGlobalCredentialHelper(t *testing.T) {
 	}
 
 	envCACfg := filepath.Join(root, "env-ca-gitconfig")
-	if err := os.WriteFile(envCACfg, []byte(fmt.Sprintf("[credential]\n\thelper = %s\n", helperPath)), 0o600); err != nil {
+	if err := os.WriteFile(envCACfg, []byte(fmt.Sprintf("[credential]\n\thelper =\n\thelper = %s\n", helperPath)), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("GIT_CONFIG_GLOBAL", envCACfg)
