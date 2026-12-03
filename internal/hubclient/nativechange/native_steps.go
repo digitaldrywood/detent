@@ -78,8 +78,12 @@ func (e *nativeExecution) Step(ctx context.Context, binding tracker.NativeStepRe
 		}
 	}
 	attempts := e.claim.recovery.Attempts
+	sessionBound := binding.Step == "review" || binding.Step == "validator" || binding.Step == "security_audit"
 	for i := len(attempts) - 1; i >= 0; i-- {
 		attempt := attempts[i]
+		if sessionBound && attempt.AttemptID != e.data.AttemptID {
+			continue
+		}
 		for _, receipt := range attempt.Steps {
 			if receipt.Matches(binding) {
 				restored, err := e.restoreStep(ctx, receipt)
