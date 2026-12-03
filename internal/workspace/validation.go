@@ -126,7 +126,7 @@ func (l *LocalGit) ReviewCommandEvidence(ctx context.Context, info Info, issue I
 	command := commandshell.Command(ctx, "", l.hooks.Shell)
 	command.Dir = normalized.Path
 	command.Env = hookEnv(normalized, issue, l.hooks.StripGitHubTokens)
-	l.applyValidationGoBudget(ctx, command)
+	l.applyValidationGoBudget(ctx, command, false)
 	return validationInputs(command).Evidence(ctx, validation)
 }
 
@@ -134,8 +134,8 @@ func validationInputs(cmd *exec.Cmd) validationcmd.Inputs {
 	return validationcmd.Inputs{Dir: cmd.Dir, Path: cmd.Path, Args: cmd.Args, Env: cmd.Env}
 }
 
-func (l *LocalGit) applyValidationGoBudget(ctx context.Context, command *exec.Cmd) {
-	variables, err := validationcmd.GoBudget(ctx, command.Environ())
+func (l *LocalGit) applyValidationGoBudget(ctx context.Context, command *exec.Cmd, isolated bool) {
+	variables, err := validationcmd.GoBudget(ctx, command.Environ(), isolated)
 	if err != nil {
 		l.logger.Warn("go build budget unavailable; validation Go commands run unqueued", "error", err)
 		return

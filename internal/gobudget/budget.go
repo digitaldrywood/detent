@@ -68,17 +68,33 @@ func (b Budget) Environment(inheritedGOFLAGS string) (map[string]string, error) 
 	if err := b.prepare(); err != nil {
 		return nil, err
 	}
-	width := strconv.Itoa(b.Width())
+	variables := b.environment(inheritedGOFLAGS, b.Width(), b.WrapperPath())
+	variables[DirEnvironment] = b.Dir
+	variables[SlotsEnvironment] = strconv.Itoa(b.Slots)
+	return variables, nil
+}
+
+func (b Budget) SandboxEnvironment(inheritedGOFLAGS string) map[string]string {
+	if !b.Enabled() {
+		return map[string]string{}
+	}
+	width := b.Width()
+	if procs := b.TestProcs(); procs > 0 {
+		width = min(width, procs)
+	}
+	return b.environment(inheritedGOFLAGS, width, "")
+}
+
+func (b Budget) environment(inheritedGOFLAGS string, parallelism int, wrapper string) map[string]string {
+	width := strconv.Itoa(parallelism)
 	variables := map[string]string{
-		"GOFLAGS":        goflags(inheritedGOFLAGS, width, b.WrapperPath()),
-		"GOMAXPROCS":     width,
-		DirEnvironment:   b.Dir,
-		SlotsEnvironment: strconv.Itoa(b.Slots),
+		"GOFLAGS":    goflags(inheritedGOFLAGS, width, wrapper),
+		"GOMAXPROCS": width,
 	}
 	if procs := b.TestProcs(); procs > 0 {
 		variables[TestProcsEnvironment] = strconv.Itoa(procs)
 	}
-	return variables, nil
+	return variables
 }
 
 func (b Budget) prepare() error {
@@ -125,7 +141,7 @@ func goflags(inherited string, width string, wrapper string) string {
 	if !hasFlag(flags, "trimpath") {
 		flags = append(flags, "-trimpath")
 	}
-	if !hasFlag(flags, "toolexec") && !strings.ContainsAny(wrapper, " \t\r\n'\"") {
+	if wrapper != "" && !hasFlag(flags, "toolexec") && !strings.ContainsAny(wrapper, " \t\r\n'\"") {
 		flags = append(flags, "-toolexec="+wrapper)
 	}
 	return strings.Join(flags, " ")

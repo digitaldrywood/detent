@@ -64,7 +64,7 @@ func (command Inputs) Environment(ctx context.Context) *gate.CommandEvidence {
 	return evidence
 }
 
-func GoBudget(ctx context.Context, environment []string) (map[string]string, error) {
+func GoBudget(ctx context.Context, environment []string, isolated bool) (map[string]string, error) {
 	inherited := make(map[string]string)
 	for _, entry := range environment {
 		key, value, ok := strings.Cut(entry, "=")
@@ -72,9 +72,16 @@ func GoBudget(ctx context.Context, environment []string) (map[string]string, err
 			inherited[key] = value
 		}
 	}
-	variables, err := gobudget.FromContext(ctx).Environment(inherited["GOFLAGS"])
-	if err != nil {
-		return nil, err
+	budget := gobudget.FromContext(ctx)
+	var variables map[string]string
+	if isolated {
+		variables = budget.SandboxEnvironment(inherited["GOFLAGS"])
+	} else {
+		var err error
+		variables, err = budget.Environment(inherited["GOFLAGS"])
+		if err != nil {
+			return nil, err
+		}
 	}
 	for _, key := range []string{"GOMAXPROCS", gobudget.TestProcsEnvironment} {
 		if _, explicit := inherited[key]; explicit {
