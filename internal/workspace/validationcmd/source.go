@@ -232,13 +232,16 @@ func preparePrivateSource(ctx context.Context, source, path, head, base, baseBra
 		if base == "" {
 			base = ref
 		}
-	} else if base == "" {
+	} else {
 		output, err := gitexec.ReadPublicationSource(ctx, source, "for-each-ref", "--format=%(symref)", "refs/remotes/origin/HEAD")
 		if err != nil {
 			return fmt.Errorf("read tracked validation comparison ref: %w", err)
 		}
 		if target := strings.TrimSpace(output); strings.HasPrefix(target, "refs/remotes/origin/") {
-			ref, base = target, target
+			ref = target
+			if base == "" {
+				base = target
+			}
 		}
 	}
 	if base != "" && !changerequest.ValidHash(base, len(head)) {
