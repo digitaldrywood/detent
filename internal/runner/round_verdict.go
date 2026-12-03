@@ -227,11 +227,13 @@ func (r *Runner) assessRound(ctx context.Context, execution RoundVerdictExecutio
 	if staleNoChange {
 		findings += "\nThis round lost base freshness after no-change verification. A different base SHA or tree does not show progress when the same freshness refusal recurs. Use prior verdicts and attempt history to distinguish an isolated race from repeated non-convergence."
 	}
-	if previous != nil && (staleNoChange && previous.PolicyID == workflow.Config.Policy.ID || tree != "" && previous.TreeSHA == tree) && signature != "" &&
+	if previous != nil && signature != "" &&
 		(previous.FailureSignature == signature || slices.Contains(previous.RecentFailures, signature)) {
 		if staleNoChange {
-			attemptHistory = "Repeated no-change base freshness refusal.\n" + attemptHistory
-		} else {
+			if previous.PolicyID == workflow.Config.Policy.ID {
+				attemptHistory = "Repeated no-change base freshness refusal.\n" + attemptHistory
+			}
+		} else if tree != "" && previous.TreeSHA == tree {
 			attemptHistory = fmt.Sprintf("Repeated failure signature detected on unchanged source tree %s. Choose continue for transient provider/transport outages, or blocked if the failure is stuck/non-converging.\n%s", tree, attemptHistory)
 		}
 	}

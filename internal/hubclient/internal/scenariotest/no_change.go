@@ -156,6 +156,7 @@ func (a *noChangeEvidenceAgent) RunTurnWithTools(ctx context.Context, request ru
 }
 
 func RunNoChangeRequiredGates(t *testing.T, factories Constructors) {
+	const reviewAdvances = 2
 	repositoryRootOnce.Do(func() { nativeChangeFixtureRoot = os.Getenv("TMPDIR") })
 	isolateNativeChangeGit(t)
 	for _, test := range []struct {
@@ -182,7 +183,7 @@ func RunNoChangeRequiredGates(t *testing.T, factories Constructors) {
 			workflow := config.Workflow{Config: config.Default(), Prompt: "Complete the issue"}
 			workflow.Config.Agent.MaxTurns = 5
 			if test.advanceDuringReview {
-				workflow.Config.Agent.MaxTurns = 7
+				workflow.Config.Agent.MaxTurns = 3*(reviewAdvances+1) + 1
 				workflow.Config.Agent.MaxRetryBackoffMS = 1
 			}
 			workflow.Config.Gate = gateCfg
@@ -229,14 +230,19 @@ func RunNoChangeRequiredGates(t *testing.T, factories Constructors) {
 					return nil
 				}
 			}
+			var supersededBase string
 			if test.advance || test.advanceDuringReview {
-				advanced := false
+				remaining := 1
+				if test.advanceDuringReview {
+					remaining = reviewAdvances
+				}
 				advance := func() {
-					if advanced {
+					if remaining == 0 {
 						return
 					}
-					advanced = true
-					if err := os.WriteFile(filepath.Join(source, "LATEST.md"), []byte("current base\n"), 0o600); err != nil {
+					remaining--
+					supersededBase = base
+					if err := os.WriteFile(filepath.Join(source, "LATEST.md"), []byte(base+"\n"), 0o600); err != nil {
 						t.Fatal(err)
 					}
 					nativeChangeGit(t, source, "add", "LATEST.md")
@@ -277,7 +283,7 @@ func RunNoChangeRequiredGates(t *testing.T, factories Constructors) {
 			change := result.NativeChange
 			wantCalls := 3 + boolCount(test.audit)
 			if test.advanceDuringReview {
-				wantCalls *= 2
+				wantCalls *= reviewAdvances + 1
 			}
 			if change == nil || !change.NoChangeAccepted(gateCfg) || change.HeadSHA != base || change.ChangeID != "" || change.VersionID != "" || change.Landing != nil || provider.calls != wantCalls {
 				t.Fatalf("no-change gates did not accept current base without publication: change=%+v calls=%d", change, provider.calls)
@@ -360,7 +366,7 @@ func RunNoChangeRequiredGates(t *testing.T, factories Constructors) {
 			}
 			if test.advanceDuringReview {
 				if verdict == nil || verdict.Action != progresscheck.RoundContinue || verdict.Phase != "acceptance" ||
-					verdict.FailureSignature == "" || verdict.HeadSHA == base {
+					verdict.FailureSignature == "" || verdict.HeadSHA != supersededBase {
 					t.Fatalf("freshness refusal was not recorded against the superseded source: %+v", verdict)
 				}
 			} else if verdict != nil {
