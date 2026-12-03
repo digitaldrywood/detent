@@ -79,7 +79,7 @@ func (l *LocalGit) Checkpoint(ctx context.Context, plan CheckpointPlan, selectio
 		if !l.isSourceWorktree(ctx, plan.Info.Path) {
 			return nil, fmt.Errorf("%w: workspace ownership is unavailable", ErrCheckpointUnsafe)
 		}
-		return nil, nil
+		return func() {}, nil
 	})
 	if err := checkpointGuard(ctx, git, plan, selection.HeadSHA, validate); err != nil {
 		return "", err

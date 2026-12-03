@@ -25,9 +25,7 @@ func withBlobRecovery(git checkpointGitRunner, dir string, env []string, prepare
 		if err != nil {
 			return "", fmt.Errorf("prepare recovery for required Git blob %s: %w", oid, err)
 		}
-		if release != nil {
-			defer release()
-		}
+		defer release()
 		if err := restoreGitBlob(ctx, dir, oid, env); err != nil {
 			return "", fmt.Errorf("restore required Git blob %s: %w", oid, err)
 		}
@@ -43,7 +41,7 @@ func restoreGitBlob(ctx context.Context, dir, oid string, env []string) error {
 	kind, err := gitexec.ReadPublicationSource(ctx, dir, "cat-file", "-t", oid)
 	if err == nil {
 		if kind = strings.TrimSpace(kind); kind != "blob" {
-			return fmt.Errorf("Git object is a %s, expected blob", kind)
+			return fmt.Errorf("object is a %s, expected blob", kind)
 		}
 		return nil
 	}
