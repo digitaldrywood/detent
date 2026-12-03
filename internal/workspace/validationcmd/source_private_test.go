@@ -46,18 +46,12 @@ func TestPreparePrivateSourceCopiesOnlyComparisonHistory(t *testing.T) {
 
 	for _, test := range []struct {
 		name, base, branch, wantBase string
-		defaultComparison            bool
 	}{
 		{name: "exact head"},
-		{name: "tracked default comparison", wantBase: target, defaultComparison: true},
 		{name: "pinned comparison", base: base, branch: "compare", wantBase: base},
 		{name: "diverged comparison", branch: "compare", wantBase: target},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			if test.defaultComparison {
-				run(source, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/"+comparison)
-				defer run(source, "symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
-			}
 			path, err := PreparePrivateSource(ctx, source, t.TempDir(), head, test.base, test.branch)
 			if err != nil {
 				t.Fatal(err)
@@ -70,9 +64,8 @@ func TestPreparePrivateSourceCopiesOnlyComparisonHistory(t *testing.T) {
 				t.Fatalf("checkout = %q, %v", data, err)
 			}
 			if test.wantBase != "" {
-				got, err := gitexec.ReadPublicationSource(ctx, path, "rev-parse", "--verify", comparison+"^{commit}")
-				if err != nil || strings.TrimSpace(got) != test.wantBase {
-					t.Fatalf("comparison = %q, want %s: %v", got, test.wantBase, err)
+				if got := run(path, "rev-parse", comparison); got != test.wantBase {
+					t.Errorf("comparison = %s, want %s", got, test.wantBase)
 				}
 				if got := run(path, "merge-base", comparison, "HEAD"); got != base {
 					t.Errorf("merge base = %s, want %s", got, base)

@@ -534,7 +534,7 @@ func (l *LocalGit) runValidationCommand(ctx context.Context, info Info, issue Is
 		inherited = validationcmd.RestrictedEnvironment(inherited, commandScratch)
 	}
 	cmd.Env = workspaceCommandEnvironment(inherited, commandInfo, issue, l.hooks.StripGitHubTokens)
-	l.applyValidationGoBudget(ctx, cmd, isolateCommand)
+	l.applyValidationGoBudget(ctx, cmd)
 	cmd.WaitDelay = workspaceCommandWaitDelay
 	if len(variables) > 0 {
 		procgroup.SetEnvironment(cmd, procgroup.Environment{Variables: variables})

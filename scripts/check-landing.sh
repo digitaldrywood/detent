@@ -11,14 +11,6 @@ export GOMAXPROCS="$procs"
 GOTOOLCHAIN=$(awk '$1 == "toolchain" {print $2}' go.mod)
 export GOTOOLCHAIN=${GOTOOLCHAIN:-auto}
 
-if [[ -n ${TMPDIR:-} && ${HOME:-} == "$TMPDIR" && -n ${DETENT_GO_BUDGET_DIR:-} ]]; then
-    budget_flag="-toolexec=$DETENT_GO_BUDGET_DIR/bin/detent-go-budget"
-    case ${GOFLAGS:-} in
-        "$budget_flag") export GOFLAGS= ;;
-        *" $budget_flag") export GOFLAGS="${GOFLAGS%" $budget_flag"}" ;;
-    esac
-fi
-
 head=$(git rev-parse --verify 'HEAD^{commit}')
 base_head=$(git rev-parse --verify "${base_ref}^{commit}")
 if ! base=$(git merge-base --all "$base_head" "$head"); then
@@ -37,6 +29,7 @@ ensure_disposable_postgres_path
 landing_stage="initialize"
 finish_landing() {
     local result=$1
+    cleanup_disposable_postgres
     if [ "$result" -ne 0 ]; then
         printf 'FAIL\tcheck-landing\t%s (exit %s)\n' "$landing_stage" "$result" >&2
     fi
@@ -131,15 +124,25 @@ needs_assets = wide or (assets_missing and selected_uses_static) or any(
 )
 needs_docs = wide or any(path.startswith(doc_prefixes) for path in changed)
 
+def uses_postgres(package):
+    return any(
+        "pgx" in imp or "pgtest" in imp or "postgres" in imp
+        for imp in all_transitive_imports(package)
+    )
+
+needs_postgres = wide or any(uses_postgres(packages[name]) for name in selected)
+
 if wide:
     print("wide\t./...")
 if needs_assets:
     print("meta\tassets")
 if needs_docs:
     print("meta\tdocs")
+if needs_postgres:
+    print("meta\tpostgres")
 for scope, names in (("test", selected), ("lint", set(packages) if wide else lint)):
-    directories = {Path(packages[name]["Dir"]).relative_to(root).as_posix() for name in names}
-    for directory in sorted(directories):
+    for name in sorted(names):
+        directory = Path(packages[name]["Dir"]).relative_to(root).as_posix()
         print(scope + "\t" + ("." if directory == "." else "./" + directory))
 PY
 )
@@ -148,6 +151,7 @@ lint_packages=()
 lint_scope=(--new-from-rev="$base" --whole-files)
 needs_assets="no"
 needs_docs="no"
+needs_postgres="no"
 while IFS=$'\t' read -r scope package; do
     case "$scope" in
         test) test_packages+=("$package") ;;
@@ -157,6 +161,7 @@ while IFS=$'\t' read -r scope package; do
             case "$package" in
                 assets) needs_assets="yes" ;;
                 docs) needs_docs="yes" ;;
+                postgres) needs_postgres="yes" ;;
             esac
             ;;
     esac
@@ -200,12 +205,20 @@ PY
     printf 'Landing targets (%s) built successfully.\n' "${make_targets[*]}"
 fi
 if [ "${#test_packages[@]}" -gt 0 ]; then
+    sorted_packages=()
+    while IFS= read -r package; do
+        sorted_packages+=("$package")
+    done < <(printf '%s\n' "${test_packages[@]}" | sort -u)
+    test_packages=("${sorted_packages[@]}")
     landing_stage="build Go packages"
     go build -p "$procs" ./...
     printf 'Landing test packages: %s\n' "${test_packages[*]}"
+    if [ "$needs_postgres" = "yes" ]; then
+        landing_stage="start PostgreSQL test fixture"
+        start_disposable_postgres landing 512
+    fi
     landing_stage="run Go short tests"
-    DETENT_TEST_POSTGRES="${DETENT_TEST_POSTGRES:-binary}" \
-        env -u DETENT_API_TOKEN go test -p "$procs" -short -timeout=30m "${test_packages[@]}"
+    env -u DETENT_API_TOKEN go test -p "$procs" -short -timeout=30m "${test_packages[@]}"
 fi
 if [ "${#lint_packages[@]}" -gt 0 ]; then
     landing_stage="prepare pinned linter"
