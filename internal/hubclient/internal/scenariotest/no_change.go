@@ -181,9 +181,7 @@ func RunNoChangeRequiredGates(t *testing.T, factories Constructors) {
 			h := newPlannerHub(t, "In Review", []tracker.NativeState{{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress", "Done"}}, {Name: "In Progress", Dispatchable: true, Transitions: []string{"In Review", "Done", "Todo"}}, {Name: "In Review", Transitions: []string{"In Progress", "Done"}}, {Name: "Done", Terminal: true, Transitions: []string{"Todo"}}}, factories)
 			gateCfg := gate.Config{Run: "git status --porcelain", SecurityAudit: gate.SecurityAuditConfig{Enabled: test.audit}, AutomatedReview: gate.AutomatedReviewRequired, Validator: gate.ValidatorConfig{Enabled: true}}
 			workflow := config.Workflow{Config: config.Default(), Prompt: "Complete the issue"}
-			workflow.Config.Agent.MaxTurns = 5
 			if test.advanceDuringReview {
-				workflow.Config.Agent.MaxTurns = 3*(reviewAdvances+1) + 1
 				workflow.Config.Agent.MaxRetryBackoffMS = 1
 			}
 			workflow.Config.Gate = gateCfg

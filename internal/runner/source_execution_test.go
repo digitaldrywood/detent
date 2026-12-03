@@ -130,45 +130,6 @@ func TestNativeSourceRework(t *testing.T) {
 	}
 }
 
-func TestSourceTurnBudget(t *testing.T) {
-	t.Parallel()
-	for _, test := range []struct {
-		name          string
-		updates       []AgentUpdate
-		wantRemaining int
-	}{
-		{name: "provider without turn notifications", wantRemaining: 2},
-		{name: "two distinct turns", updates: []AgentUpdate{{Type: AgentUpdateTurnStarted, TurnID: "one"}, {Type: AgentUpdateTurnStarted, TurnID: "two"}}, wantRemaining: 1},
-		{name: "repeated notification counts once", updates: []AgentUpdate{{Type: AgentUpdateTurnStarted, TurnID: "one"}, {Type: AgentUpdateTurnStarted, TurnID: "one"}}, wantRemaining: 2},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			budget := &sourceTurnBudget{remaining: 3}
-			ctx := context.WithValue(t.Context(), sourceTurnBudgetKey{}, budget)
-			backend := &fakeCodexClient{updates: test.updates}
-			if _, err, cleanupErr := runAgentBackendTurnWithTools(ctx, backend, AgentTurnRequest{MaxTurns: 20}, nil, nil, nil); err != nil || cleanupErr != nil {
-				t.Fatal(errors.Join(err, cleanupErr))
-			}
-			if backend.request.MaxTurns != 3 || budget.remaining != test.wantRemaining {
-				t.Fatalf("per-call budget reset: max=%d remaining=%d", backend.request.MaxTurns, budget.remaining)
-			}
-			backend.updates = nil
-			for budget.remaining > 0 {
-				remaining := budget.remaining
-				if _, err, cleanupErr := runAgentBackendTurnWithTools(ctx, backend, AgentTurnRequest{MaxTurns: 20}, nil, nil, nil); err != nil || cleanupErr != nil {
-					t.Fatal(errors.Join(err, cleanupErr))
-				}
-				if backend.request.MaxTurns != remaining {
-					t.Fatalf("remaining budget=%d provider limit=%d", remaining, backend.request.MaxTurns)
-				}
-			}
-			calls := backend.calls
-			if _, err, cleanupErr := runAgentBackendTurnWithTools(ctx, backend, AgentTurnRequest{}, nil, nil, nil); !errors.Is(err, ErrSessionTurnLimitExceeded) || cleanupErr != nil || backend.calls != calls {
-				t.Fatalf("exhausted budget started another provider call: %v calls=%d", err, backend.calls)
-			}
-		})
-	}
-}
-
 type phaseCheckoutExecution struct {
 	*testExecution
 	PhaseReceiptExecution

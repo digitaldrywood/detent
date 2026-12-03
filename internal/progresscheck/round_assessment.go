@@ -36,8 +36,7 @@ type RoundEvidence struct {
 }
 
 func AssessRound(ctx context.Context, e RoundEvidence, fallback RoundAssessment, canReimplement, canAskHuman bool, generate func(context.Context, string) (string, error)) (RoundAssessment, RoundInput, error) {
-	var noProgress *NoProgressError
-	if e.ProviderError != nil && !errors.As(e.ProviderError, &noProgress) && fallback.Action != RoundBlocked {
+	if e.ProviderError != nil && fallback.Action != RoundBlocked {
 		if fallback.Action != RoundContinue {
 			fallback = RoundAssessment{Action: RoundContinue, NextPhase: "implement"}
 		}
@@ -94,10 +93,6 @@ func AssessRound(ctx context.Context, e RoundEvidence, fallback RoundAssessment,
 			}
 			details, _ := runtimeoutput.Diagnostic(string(frozen), 16<<10)
 			prompt += "\n\nFrozen checklist and recorded interventions (reporting context only; use verified evidence above for completion and landing):\n" + details
-		}
-		var noProgress *NoProgressError
-		if errors.As(e.ProviderError, &noProgress) {
-			prompt += "\n\nProvider evidence: " + noProgress.Error() + ". The provider acknowledged the steer. Decide which different check can resolve the active criterion. If the issue itself contains a contradiction that only a human can resolve, ask exactly the missing decision."
 		}
 		if e.ProviderBoundary != "" {
 			prompt += "\n\nName the specific provider, tool, or setup step that blocked the round when the evidence identifies it. Use the recent timeout history and attempted remedies. If a remedy already failed, specify a different executable approach or identify the machinery defect. Keep a healthy approach when the round reached its review deadline and shows verified advancement."

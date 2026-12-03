@@ -362,9 +362,6 @@ func (o *Orchestrator) handleRunResult(ctx context.Context, state *State, event 
 		o.handleBackendCapacityError(ctx, state, event, running, capacityErr)
 		return
 	}
-	if o.handleSessionBrake(ctx, state, event, running) {
-		return
-	}
 	if o.handleGitHubRESTCapacityCompletion(ctx, state, event, running) {
 		return
 	}

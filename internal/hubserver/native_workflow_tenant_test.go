@@ -11,6 +11,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/issuecontract"
+	"github.com/digitaldrywood/detent/internal/progresscheck"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workpad"
 )
@@ -33,6 +34,8 @@ func TestWorkerBlockedMoveRecordsCurrentContractHumanAction(t *testing.T) {
 	}{
 		{name: "untyped with current attempt question", evidence: "attempt", status: http.StatusOK},
 		{name: "typed current attempt", evidence: "attempt", typed: true, status: http.StatusOK},
+		{name: "expired session holds on round blocked", evidence: progresscheck.RoundBlocked, typed: true, status: http.StatusOK},
+		{name: "expired session holds on round human action", evidence: progresscheck.RoundHumanAction, typed: true, status: http.StatusOK},
 		{name: "untyped records current contract action", evidence: "contract", status: http.StatusOK, source: "issue_contract"},
 		{name: "typed current contract", evidence: "contract", typed: true, status: http.StatusOK},
 		{name: "untyped with attempt question superseded during transition", evidence: "attempt", resolve: true, status: http.StatusOK},
@@ -67,6 +70,17 @@ func TestWorkerBlockedMoveRecordsCurrentContractHumanAction(t *testing.T) {
 					finish := start
 					finish.Type, finish.IdempotencyKey, finish.Data.Sequence, finish.Data.Outcome = "run.finished", "finish", 2, "succeeded"
 					switch test.evidence {
+					case progresscheck.RoundBlocked, progresscheck.RoundHumanAction:
+						round := progresscheck.Publication{
+							Mutation:  tracker.Mutation{IdempotencyKey: "session-ceiling", LeaseID: lease.ID, FencingToken: lease.FencingToken},
+							AttemptID: start.Data.AttemptID, PolicyID: lease.PolicyID,
+							RoundInput: progresscheck.RoundInput{RoundID: "session-ceiling", Phase: "implement", Action: test.evidence, Reason: action},
+						}
+						if test.evidence == progresscheck.RoundHumanAction {
+							round.HumanAction = action
+						}
+						requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodPost, path+"/progress", worker, round), http.StatusOK)
+						fallthrough
 					case "attempt":
 						finish.Data.Disposition = &tracker.NativeDisposition{Status: "blocked", HumanAction: true, FinalSummary: action}
 					case "failure":
@@ -167,12 +181,15 @@ func TestWorkerBlockedMoveRecordsCurrentContractHumanAction(t *testing.T) {
 							t.Fatalf("stored provenance = %+v, want %q %q", signal.Fields, test.source, wantSourceID)
 						}
 					}
-					if test.evidence != "old_runner_order" {
+					switch test.evidence {
+					case "old_runner_order":
+						requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodPost, path+"/comments", worker, tracker.CreateComment{Mutation: tracker.Mutation{IdempotencyKey: "question", LeaseID: lease.ID, FencingToken: lease.FencingToken}, Body: "Question for a human.\n\n" + typedBlock}), http.StatusOK)
+						finish.Data.Disposition = &tracker.NativeDisposition{Status: "blocked", HumanAction: true, FinalSummary: action}
+						requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodPost, path+"/events", worker, finish), http.StatusOK)
+					case progresscheck.RoundBlocked, progresscheck.RoundHumanAction:
+					default:
 						return
 					}
-					requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodPost, path+"/comments", worker, tracker.CreateComment{Mutation: tracker.Mutation{IdempotencyKey: "question", LeaseID: lease.ID, FencingToken: lease.FencingToken}, Body: "Question for a human.\n\n" + typedBlock}), http.StatusOK)
-					finish.Data.Disposition = &tracker.NativeDisposition{Status: "blocked", HumanAction: true, FinalSummary: action}
-					requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodPost, path+"/events", worker, finish), http.StatusOK)
 					requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodPost, f.base+"/leases/"+string(lease.ID)+"/release", worker, tracker.NativeLeaseMutation{FencingToken: lease.FencingToken, Reason: "completed"}), http.StatusNoContent)
 					credential, status, err := service.authenticateTenantAPIHash(t.Context(), f.project.OrganizationID, apikey.HashToken(worker), "", "")
 					if err != nil || status != http.StatusOK {

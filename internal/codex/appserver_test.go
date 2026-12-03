@@ -73,7 +73,7 @@ func TestAppServerEarlyTurnRejection(t *testing.T) {
 					if streaming {
 						lifetime := sessiontimeout.Start(t.Context(), 0, time.Minute, nil)
 						defer lifetime.Close()
-						err = server.streamTurn(t.Context(), lifetime, transport, "thread-1", "turn-1", nil, nil, observe, nil)
+						_, err = server.streamTurn(t.Context(), lifetime, transport, "thread-1", "turn-1", nil, nil, observe)
 					} else {
 						_, err = server.startTurn(t.Context(), transport, turnStartRequestID, RunTurnRequest{}, "thread-1", nil, observe)
 					}
@@ -966,7 +966,7 @@ func TestAppServerDynamicToolIdleLifetime(t *testing.T) {
 					messages = append(messages, notificationMessage(t, "turn/completed", `{"threadId":"thread-1","turn":{"id":"`+activeTurnID+`","status":"completed"}}`))
 				}
 				transport := newBlockingAppServerTransport(messages)
-				server, err := NewAppServer(staticTransportFactory{transport: transport}, WithTurnTimeout(time.Hour))
+				server, err := NewAppServer(&terminalTransportPair{transports: []Transport{transport}}, WithTurnTimeout(time.Hour))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1065,7 +1065,7 @@ func TestAppServerUnownedToolDoesNotAffectActiveTurn(t *testing.T) {
 				}
 				transport := newBlockingAppServerTransport(messages)
 				transport.allowPendingTools = test.crosses
-				server, err := NewAppServer(staticTransportFactory{transport: transport}, WithTurnTimeout(time.Hour))
+				server, err := NewAppServer(&terminalTransportPair{transports: []Transport{transport}}, WithTurnTimeout(time.Hour))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -2076,7 +2076,7 @@ func TestAppServerRunTurnRequestTurnTimeoutOverridesDefault(t *testing.T) {
 			responseMessage(t, 5, `{"config":{"model":"gpt-5.6"}}`),
 			responseMessage(t, 3, `{"turn":{"id":"turn-timeout"}}`),
 		})
-		server, err := NewAppServer(staticTransportFactory{transport: transport},
+		server, err := NewAppServer(&terminalTransportPair{transports: []Transport{transport}},
 			WithReadTimeout(time.Second),
 			WithTurnTimeout(time.Hour),
 		)

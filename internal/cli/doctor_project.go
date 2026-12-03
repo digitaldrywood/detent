@@ -1696,10 +1696,6 @@ func doctorWorkflowModelChoiceDetail(cfg workflowconfig.Config) string {
 }
 
 func doctorWorkflowSessionGuardDetail(cfg workflowconfig.Config) string {
-	maxTurns := "disabled"
-	if cfg.Agent.MaxTurns > 0 {
-		maxTurns = strconv.Itoa(cfg.Agent.MaxTurns)
-	}
 	turnDuration := "disabled"
 	if cfg.Agent.MaxTurnDurationMS > 0 {
 		turnDuration = strconv.Itoa(cfg.Agent.MaxTurnDurationMS)
@@ -1721,8 +1717,7 @@ func doctorWorkflowSessionGuardDetail(cfg workflowconfig.Config) string {
 		multiplier = strconv.FormatFloat(cfg.Agent.MaxSessionContextMultiplier, 'g', -1, 64)
 	}
 	return fmt.Sprintf(
-		"session-guard=max_turns=%s, max_turn_duration_ms=%s, max_session_duration_ms=%s, merge_worker_max_duration_ms=%s, max_session_tokens=%s, max_session_context_multiplier=%s",
-		maxTurns,
+		"session-guard=max_turn_duration_ms=%s, max_session_duration_ms=%s, merge_worker_max_duration_ms=%s, max_session_tokens=%s, max_session_context_multiplier=%s",
 		turnDuration,
 		sessionDuration,
 		mergeDuration,

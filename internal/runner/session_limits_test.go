@@ -55,7 +55,7 @@ func TestRunnerSelectedSessionLimits(t *testing.T) {
 						t.Fatal(err)
 					}
 					backend.duringTurn = func(req AgentTurnRequest, update AgentUpdateHandler) error {
-						wantTurnDuration, wantTurns := 30*time.Second, 7
+						wantTurnDuration, wantTurns := 30*time.Second, 0
 						if mode == "triage" {
 							wantTurnDuration, wantTurns = 2*time.Minute, 1
 						}
