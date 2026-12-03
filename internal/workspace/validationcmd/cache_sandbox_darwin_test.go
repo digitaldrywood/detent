@@ -570,3 +570,33 @@ func unlinkFixtureSemaphore(name string) int32 {
 	purego.RegisterLibFunc(&unlink, purego.RTLD_DEFAULT, "sem_unlink")
 	return unlink(name)
 }
+
+func TestBuildCacheSandboxAllowsActiveXcodeSelect(t *testing.T) {
+	if _, err := exec.LookPath("/usr/bin/xcode-select"); err != nil {
+		t.Skip("xcode-select unavailable")
+	}
+	if _, err := exec.CommandContext(t.Context(), "/usr/bin/xcode-select", "-p").Output(); err != nil {
+		t.Skipf("host xcode-select -p unavailable: %v", err)
+	}
+
+	cmd := exec.CommandContext(t.Context(), "/bin/sh", "-c", `/usr/bin/xcode-select -p && /usr/bin/git --version >/dev/null && /usr/bin/clang --version >/dev/null`)
+	cmd.Dir = t.TempDir()
+	closeSandbox, err := IsolateBuildCache(t.Context(), cmd, "", "", "", "", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = closeSandbox() })
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("sandboxed developer tools failed: %v\nstdout:\n%s\nstderr:\n%s", err, out, stderr.String())
+	}
+	gotDir := strings.TrimSpace(string(out))
+	if gotDir == "" {
+		t.Fatal("sandboxed xcode-select -p returned empty path")
+	}
+	if info, err := os.Stat(gotDir); err != nil || !info.IsDir() {
+		t.Fatalf("sandboxed xcode-select -p = %q is not an accessible directory: %v", gotDir, err)
+	}
+}
