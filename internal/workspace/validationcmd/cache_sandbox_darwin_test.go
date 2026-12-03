@@ -600,3 +600,40 @@ func TestBuildCacheSandboxAllowsActiveXcodeSelect(t *testing.T) {
 		t.Fatalf("sandboxed xcode-select -p = %q is not an accessible directory: %v", gotDir, err)
 	}
 }
+
+func TestBuildCacheSandboxAllowsReadOnlyModuleDownloadProxy(t *testing.T) {
+	hostModules := t.TempDir()
+	downloadDir := filepath.Join(hostModules, "cache", "download")
+	if err := os.MkdirAll(downloadDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	archiveFile := filepath.Join(downloadDir, "mod.info")
+	if err := os.WriteFile(archiveFile, []byte(`{"Version":"v1.0.0"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	hostOnly := filepath.Join(hostModules, "host-only")
+	if err := os.WriteFile(hostOnly, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resolvedDownload, err := filepath.EvalSymlinks(downloadDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	script := `set -eu
+test "$GOPROXY" = "file://$1"
+test "$(cat "$1/mod.info")" = '{"Version":"v1.0.0"}'
+if (printf mutated > "$1/mod.info") 2>/dev/null; then exit 11; fi
+if cat "$2" >/dev/null 2>&1; then exit 12; fi
+`
+	cmd := exec.CommandContext(t.Context(), "/bin/sh", "-c", script, "modproxy-check", resolvedDownload, hostOnly)
+	cmd.Dir = t.TempDir()
+	closeSandbox, err := IsolateBuildCache(t.Context(), cmd, "", "", "", hostModules, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = closeSandbox() })
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("module download proxy sandbox check failed: %v\n%s", err, out)
+	}
+}

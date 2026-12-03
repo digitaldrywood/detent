@@ -31,7 +31,57 @@ func IsolateBuildCache(ctx context.Context, cmd *exec.Cmd, cache, namespace, pin
 	if err != nil {
 		return nil, err
 	}
-	return buildCacheSandbox(ctx, cmd, boundaries, writable, mounts, pinRoot)
+	moduleProxy := resolveModuleDownloadProxy(moduleCache, pinRoot)
+	return buildCacheSandbox(ctx, cmd, boundaries, writable, mounts, pinRoot, moduleProxy)
+}
+
+func resolveModuleDownloadProxy(moduleCache, pinRoot string) string {
+	var candidates []string
+	if moduleCache != "" && moduleCache != "off" {
+		candidates = append(candidates, filepath.Join(moduleCache, "cache", "download"))
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		candidates = append(candidates, filepath.Join(home, "go", "pkg", "mod", "cache", "download"))
+	}
+	var resolvedPinRoot string
+	if pinRoot != "" {
+		if resolved, err := filepath.EvalSymlinks(pinRoot); err == nil {
+			resolvedPinRoot = resolved
+		}
+	}
+	for _, candidate := range candidates {
+		info, err := os.Lstat(candidate)
+		if err != nil || !info.IsDir() {
+			continue
+		}
+		resolved, err := filepath.EvalSymlinks(candidate)
+		if err != nil || !filepath.IsAbs(resolved) {
+			continue
+		}
+		if filepath.Base(resolved) != "download" || filepath.Base(filepath.Dir(resolved)) != "cache" {
+			continue
+		}
+		if resolvedPinRoot != "" && overlaps(resolved, resolvedPinRoot) {
+			continue
+		}
+		return resolved
+	}
+	return ""
+}
+
+func setDefaultEnv(cmd *exec.Cmd, key, value string) {
+	prefix := key + "="
+	if cmd.Env == nil {
+		cmd.Env = os.Environ()
+	}
+	for _, entry := range cmd.Env {
+		if strings.HasPrefix(entry, prefix) {
+			if strings.TrimSpace(strings.TrimPrefix(entry, prefix)) != "" {
+				return
+			}
+		}
+	}
+	cmd.Env = append(cmd.Env, prefix+value)
 }
 
 func cacheSandboxPaths(checkout, cache, namespace, pinRoot, moduleCache, scratch string, readOnly []string) ([]buildCacheBoundary, []string, []string, error) {
