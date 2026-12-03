@@ -142,7 +142,7 @@ func (s *httpRoutes) setRunnerTarget(c echo.Context) error {
 	if err := hubapi.DecodeJSON(c, &target); err != nil {
 		return s.deps.Invalid(c, err)
 	}
-	if err := s.deps.Service().SetTarget(c.Request().Context(), s.scope(c, credential), c.Param("runner"), target); err != nil {
+	if err := s.deps.Service().SetTarget(c.Request().Context(), s.authority(c, credential, true), c.Param("runner"), target); err != nil {
 		return s.deps.Error(c, err)
 	}
 	return c.JSON(http.StatusOK, runnerstore.UpdateTarget{Version: target.Version, Revision: target.Revision + 1})

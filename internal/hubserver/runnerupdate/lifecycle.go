@@ -76,6 +76,9 @@ func (s *Service) ReportLifecycle(ctx context.Context, scope hubapi.Scope, id st
 				} else {
 					_, refusal, err = s.authorizeLifecycleUpdate(ctx, w, id, report, command.UpdateRequestID)
 				}
+				if err == nil && refusal != "" {
+					return owner.RefuseRunnerLifecycle(ctx, id, report, "", refusal, s.deps.Now().UTC())
+				}
 			}
 			return err
 		}
@@ -143,7 +146,7 @@ func (s *Service) authorizeLifecycleUpdate(ctx context.Context, w tenantstore.Wr
 		return runnerstore.Rollout{}, runnerstore.LifecycleRunningBuildChanged, nil
 	}
 	policy, err := readTargetPolicy(ctx, w, "")
-	return runnerstore.Rollout{ActivationID: hubapi.NewID("activation"), RequestID: runner.UpdateRequest.ID, Version: runner.UpdateRequest.Version, OrganizationRevision: policy.organization.Revision}, "", err
+	return runnerstore.Rollout{RequestID: runner.UpdateRequest.ID, Version: runner.UpdateRequest.Version, OrganizationRevision: policy.organization.Revision}, "", err
 }
 
 func (s *httpRoutes) reportRunnerLifecycle(c echo.Context) error {

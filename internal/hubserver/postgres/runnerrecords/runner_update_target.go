@@ -56,7 +56,7 @@ const currentHoldOfferSQL = `(d.hold_revision=0
 
 const releasePausedSQL = `EXISTS(SELECT 1 FROM runner_update_pauses p
  WHERE p.organization_id=candidate.organization_id AND p.version=candidate.version AND p.rollout_revision=candidate.revision
- AND p.supervisor_failed_starts>=3)`
+ AND p.failed_starts>=3)`
 
 func (s *Store) RunnerVersionFailed(ctx context.Context, version string) (bool, error) {
 	var failed bool
