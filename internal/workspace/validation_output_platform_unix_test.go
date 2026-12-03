@@ -21,6 +21,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/gotestreceipt"
+	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/toolcache"
@@ -711,5 +712,53 @@ func TestNativeHookLaunch(t *testing.T) {
 				t.Fatalf("registered=%t error=%v effect=%v", registered, err, statErr)
 			}
 		})
+	}
+}
+
+func TestRunValidationCommandNativeTrustedSkipsOSCacheSandbox(t *testing.T) {
+	if wantHome := os.Getenv("DETENT_NATIVE_TRUSTED_VALIDATION_PROBE"); wantHome != "" {
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("bind 127.0.0.1:0 in native-trusted validation: %v", err)
+		}
+		_ = ln.Close()
+		if got := os.Getenv("HOME"); got != wantHome {
+			t.Fatalf("HOME = %q, want %q", got, wantHome)
+		}
+		return
+	}
+
+	namespace := t.TempDir()
+	hostHome := t.TempDir()
+	t.Setenv("HOME", hostHome)
+	pinRoot, err := PrepareExecutionScratchRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(toolcache.BuildCacheNamespaceEnvironment, namespace)
+	t.Setenv(toolcache.PinScratchRootEnvironment, pinRoot)
+
+	source := initSourceRepo(t)
+	backend, err := NewLocalGit(LocalGitOptions{Root: t.TempDir(), SourceRoot: source, AutoBranch: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	issue := Issue{ID: "native-trusted-1", Identifier: "owner/repo#1"}
+	info, err := backend.Create(t.Context(), issue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := isolation.WithPolicy(t.Context(), isolation.Policy{Tier: isolation.NativeTrusted})
+	cmd := fmt.Sprintf("DETENT_NATIVE_TRUSTED_VALIDATION_PROBE=%q GOCOVERDIR=%q %q -test.run=^TestRunValidationCommandNativeTrustedSkipsOSCacheSandbox$", hostHome, t.TempDir(), executable)
+	result, err := backend.runValidationCommand(ctx, info, issue, cmd)
+	if err != nil {
+		t.Fatalf("runValidationCommand error: %v\noutput:\n%s", err, result.Output)
+	}
+	if result.ExitCode != 0 {
+		t.Fatalf("exit=%d, want 0\noutput:\n%s", result.ExitCode, result.Output)
 	}
 }

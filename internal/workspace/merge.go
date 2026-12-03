@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/gate"
+	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	commandshell "github.com/digitaldrywood/detent/internal/shell"
 	"github.com/digitaldrywood/detent/internal/toolcache"
@@ -440,7 +441,9 @@ func (l *LocalGit) runValidationCommand(ctx context.Context, info Info, issue Is
 	}
 	cache, pinRoot := toolcache.WorkerBuildCache(ctx), os.Getenv(toolcache.PinScratchRootEnvironment)
 	cacheNamespace := os.Getenv(toolcache.BuildCacheNamespaceEnvironment)
-	isolateCache := cache != "" || cacheNamespace != "" || pinRoot != ""
+	policy, pinned := isolation.FromContext(ctx)
+	nativeTrusted := pinned && policy.Tier == isolation.NativeTrusted
+	isolateCache := !nativeTrusted && (cache != "" || cacheNamespace != "" || pinRoot != "")
 	isolateCommand := isolateCache && issue.hookOwner == nil
 	if isolateCache {
 		root, err := PrepareExecutionScratchRoot()
