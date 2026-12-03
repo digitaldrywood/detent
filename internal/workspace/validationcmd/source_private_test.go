@@ -50,6 +50,7 @@ func TestPreparePrivateSourceCopiesOnlyComparisonHistory(t *testing.T) {
 	}{
 		{name: "exact head"},
 		{name: "tracked default comparison", wantBase: target, defaultComparison: true},
+		{name: "pinned base with tracked default ref", base: base, wantBase: base, defaultComparison: true},
 		{name: "pinned comparison", base: base, branch: "compare", wantBase: base},
 		{name: "diverged comparison", branch: "compare", wantBase: target},
 	} {
