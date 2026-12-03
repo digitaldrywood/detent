@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -391,10 +392,12 @@ Prompt {{ issue.identifier }}
 	}
 
 	args := readRunnerLines(t, argsPath)
+	if slices.Contains(args, "--max-turns") {
+		t.Fatalf("Claude implementation received a turn limit: %q", args)
+	}
 	wantPrefix := []string{
 		"-p", "--output-format", "stream-json", "--verbose",
 		"--model", "fable",
-		"--max-turns", "20",
 		"--effort", "high",
 		"--permission-mode", "acceptEdits",
 		"--allowedTools", "Bash", "Edit",
