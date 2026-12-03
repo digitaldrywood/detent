@@ -149,8 +149,8 @@ if needs_docs:
 if needs_postgres:
     print("meta\tpostgres")
 for scope, names in (("test", selected), ("lint", set(packages) if wide else lint)):
-    for name in sorted(names):
-        directory = Path(packages[name]["Dir"]).relative_to(root).as_posix()
+    directories = {Path(packages[name]["Dir"]).relative_to(root).as_posix() for name in names}
+    for directory in sorted(directories):
         print(scope + "\t" + ("." if directory == "." else "./" + directory))
 PY
 )
@@ -213,11 +213,6 @@ PY
     printf 'Landing targets (%s) built successfully.\n' "${make_targets[*]}"
 fi
 if [ "${#test_packages[@]}" -gt 0 ]; then
-    sorted_packages=()
-    while IFS= read -r package; do
-        sorted_packages+=("$package")
-    done < <(printf '%s\n' "${test_packages[@]}" | sort -u)
-    test_packages=("${sorted_packages[@]}")
     landing_stage="build Go packages"
     go build -p "$procs" ./...
     printf 'Landing test packages: %s\n' "${test_packages[*]}"
