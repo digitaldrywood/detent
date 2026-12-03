@@ -11,8 +11,33 @@ export GOMAXPROCS="$procs"
 GOTOOLCHAIN=$(awk '$1 == "toolchain" {print $2}' go.mod)
 export GOTOOLCHAIN=${GOTOOLCHAIN:-auto}
 
+pinned_workspace_comparison() {
+    [[ "$base_ref" == origin/develop && -n "${DETENT_WORKSPACE:-}" && . -ef "$DETENT_WORKSPACE" &&
+        -f .git/info/attributes && -f .git/FETCH_HEAD ]] || return 1
+    local attributes branch remotes head_record base_record extra candidate prefix
+    IFS= read -r attributes < .git/info/attributes &&
+        [[ "$attributes" == '* -ident -text -filter -working-tree-encoding' ]] || return 1
+    branch=$(git branch --show-current) && [[ -z "$branch" ]] || return 1
+    remotes=$(git remote) && [[ -z "$remotes" ]] || return 1
+    {
+        IFS= read -r head_record &&
+        IFS= read -r base_record &&
+        ! IFS= read -r extra && [[ -z "$extra" ]]
+    } < .git/FETCH_HEAD || return 1
+    candidate=${base_record%%$'\t'*}
+    [[ "$candidate" =~ ^[0-9a-f]+$ && ${#candidate} -eq ${#head} && "$candidate" != "$head" ]] || return 1
+    prefix="$head"$'\t\t'"'$head' of "
+    [[ "$head_record" == "$prefix/"* &&
+        "$base_record" == "$candidate"$'\t\t'"'$candidate' of ${head_record#"$prefix"}" ]] || return 1
+    git rev-parse --verify --end-of-options "${candidate}^{commit}"
+}
+
 head=$(git rev-parse --verify 'HEAD^{commit}')
-base_head=$(git rev-parse --verify "${base_ref}^{commit}")
+if ! base_head=$(git rev-parse --verify --end-of-options "${base_ref}^{commit}" 2>/dev/null) &&
+    ! base_head=$(pinned_workspace_comparison); then
+    printf 'Could not resolve landing comparison %s in this checkout.\n' "$base_ref" >&2
+    exit 128
+fi
 if ! base=$(git merge-base --all "$base_head" "$head"); then
     printf 'Landing head %s has no merge base with landing target %s; fetch the shared history before validating.\n' "$head" "$base_head" >&2
     exit 1
