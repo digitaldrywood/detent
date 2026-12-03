@@ -27,7 +27,84 @@ import (
 	"github.com/digitaldrywood/detent/internal/toolcache"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace/internal/gitfixture"
+	"github.com/digitaldrywood/detent/internal/workspace/validationcmd"
 )
+
+func TestLandingComparisonInPrivateValidationCheckout(t *testing.T) {
+	source := gitfixture.SourceRepo(t)
+	base := strings.TrimSpace(runGit(t, source, "rev-parse", "HEAD"))
+	runGit(t, source, "commit", "--allow-empty", "-m", "candidate")
+	head := strings.TrimSpace(runGit(t, source, "rev-parse", "HEAD"))
+
+	for _, test := range []struct {
+		name, ref, branch       string
+		worker, extra, wantBase bool
+	}{
+		{name: "pinned base from older worker", ref: "origin/develop", worker: true, wantBase: true},
+		{name: "named base from current worker", ref: "origin/develop", branch: "develop", worker: true, wantBase: true},
+		{name: "unrelated checkout", ref: "origin/develop"},
+		{name: "ambiguous fetch", ref: "origin/develop", worker: true, extra: true},
+		{name: "explicit other target", ref: "origin/release", worker: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			checkout, err := validationcmd.PreparePrivateSource(t.Context(), source, t.TempDir(), head, base, test.branch)
+			if err != nil {
+				t.Fatal(err)
+			}
+			scriptDir := filepath.Join("..", "..", "scripts")
+			for _, file := range []string{"check-landing.sh", "lib/disposable-postgres.sh"} {
+				body, err := os.ReadFile(filepath.Join(scriptDir, file))
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeLandingComparisonFixture(t, filepath.Join(checkout, file), body, 0o600)
+			}
+			writeLandingComparisonFixture(t, filepath.Join(checkout, "go.mod"), []byte("module example.test\n"), 0o600)
+			bin := t.TempDir()
+			writeLandingComparisonFixture(t, filepath.Join(bin, "python3"), []byte("#!/bin/sh\nexit 73\n"), 0o700)
+			if test.extra {
+				fetchHead := filepath.Join(checkout, ".git", "FETCH_HEAD")
+				body, err := os.ReadFile(fetchHead)
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeLandingComparisonFixture(t, fetchHead, append(body, body...), 0o600)
+			}
+
+			cmd := exec.CommandContext(t.Context(), "bash", "check-landing.sh", test.ref, "1", "unused")
+			cmd.Dir = checkout
+			workspace := ""
+			if test.worker {
+				workspace = checkout
+			}
+			cmd.Env = append(cmd.Environ(), "DETENT_WORKSPACE="+workspace, "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			out, err := cmd.CombinedOutput()
+			wantCode := 128
+			if test.wantBase {
+				wantCode = 73
+				want := fmt.Sprintf("Landing comparison: base=%s head=%s target=%s\n", base, head, base)
+				if !strings.Contains(string(out), want) {
+					t.Errorf("gate comparison = %q, want %q", out, want)
+				}
+			} else if strings.Contains(string(out), "Landing comparison:") {
+				t.Errorf("gate selected an unverified comparison: %s", out)
+			}
+			if exit := (*exec.ExitError)(nil); !errors.As(err, &exit) || exit.ExitCode() != wantCode {
+				t.Fatalf("gate exit = %v, want %d: %s", err, wantCode, out)
+			}
+		})
+	}
+}
+
+func writeLandingComparisonFixture(t *testing.T, path string, body []byte, mode os.FileMode) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, body, mode); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestPrivateReworkValidationResolvesPinnedTarget(t *testing.T) {
 	for _, legacy := range []bool{false, true} {
