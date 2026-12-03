@@ -158,6 +158,36 @@ func (l *LocalGit) RunReviewCommand(ctx context.Context, info Info, issue Issue,
 	})
 }
 
+func preparePrivateValidationSource(ctx context.Context, source, scratch string, issue Issue) (string, error) {
+	baseBranch := strings.TrimSpace(issue.ProgressBaseRef)
+	if baseBranch == "" && issue.NativeRework && gitexec.ValidHead(issue.BaseRef) {
+		var err error
+		baseBranch, err = recordedValidationTarget(ctx, source, issue.BaseRef)
+		if err != nil {
+			return "", err
+		}
+	}
+	return validationcmd.PreparePrivateSource(ctx, source, scratch, issue.PullRequestHeadSHA, issue.BaseRef, baseBranch)
+}
+
+func recordedValidationTarget(ctx context.Context, path, base string) (string, error) {
+	const branchPrefix = worktreeReworkBasePrefix + "refs/heads/"
+	if target, err := gitexec.ReadPublicationSource(ctx, path, "symbolic-ref", "--quiet", "--no-recurse", worktreeReworkDefaultRef); err == nil {
+		if branch, ok := strings.CutPrefix(strings.TrimSpace(target), branchPrefix); ok {
+			return branch, nil
+		}
+		return "", nil
+	}
+	refs, err := gitexec.ReadPublicationSource(ctx, path, "for-each-ref", "--count=2", "--points-at="+base, "--format=%(refname)", branchPrefix)
+	if err != nil {
+		return "", fmt.Errorf("read recorded validation target: %w", err)
+	}
+	if matches := strings.Fields(refs); len(matches) == 1 {
+		return strings.TrimPrefix(matches[0], branchPrefix), nil
+	}
+	return "", nil
+}
+
 func (l *LocalGit) RunBaseCommand(ctx context.Context, info Info, issue Issue, base, command string) (gate.CommandResult, error) {
 	return validationcmd.RunBase(ctx, info.Path, base, func() (string, error) {
 		return PrepareWorkerScratch(ctx, info.Path)
