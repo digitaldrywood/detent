@@ -18,6 +18,7 @@ const lifecycleColumns = `process_id,sequence,state,version,build_revision,targe
 type runnerLifecycle struct {
 	runnerauth.Lifecycle
 	rollout                runnerstore.Rollout
+	rolloutRestarting      bool
 	refusedThroughSequence int64
 	processGeneration      int64
 	acceptedHistorySlot    int16
@@ -26,9 +27,9 @@ type runnerLifecycle struct {
 
 func (s *Store) currentLifecycle(ctx context.Context, id string) (*runnerLifecycle, error) {
 	var l runnerLifecycle
-	err := s.db.QueryRow(ctx, `SELECT `+lifecycleColumns+`,rollout_request_id,rollout_version,rollout_revision,rollout_activation_id,refused_through_sequence,process_generation,accepted_history_slot,last_report_digest FROM runner_lifecycle WHERE organization_id=$1 AND runner_id=$2`, s.organization, id).
+	err := s.db.QueryRow(ctx, `SELECT `+lifecycleColumns+`,rollout_request_id,rollout_version,rollout_revision,rollout_restarting,refused_through_sequence,process_generation,accepted_history_slot,last_report_digest FROM runner_lifecycle WHERE organization_id=$1 AND runner_id=$2`, s.organization, id).
 		Scan(&l.ProcessID, &l.Sequence, &l.State, &l.Version, &l.BuildRevision, &l.TargetVersion, &l.Reason, &l.ErrorCode, &l.ConsecutiveFailedStarts, &l.LastTransitionAt,
-			&l.rollout.RequestID, &l.rollout.Version, &l.rollout.OrganizationRevision, &l.rollout.ActivationID, &l.refusedThroughSequence, &l.processGeneration, &l.acceptedHistorySlot, &l.lastReportDigest)
+			&l.rollout.RequestID, &l.rollout.Version, &l.rollout.OrganizationRevision, &l.rolloutRestarting, &l.refusedThroughSequence, &l.processGeneration, &l.acceptedHistorySlot, &l.lastReportDigest)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, corestore.ErrNotFound
 	}
@@ -116,6 +117,7 @@ func (s *Store) ReportRunnerLifecycle(ctx context.Context, id string, r runnerau
 		next.acceptedHistorySlot = old.acceptedHistorySlot
 		next.processGeneration = old.processGeneration
 		next.rollout = old.rollout
+		next.rolloutRestarting = old.rolloutRestarting
 	}
 	if old != nil && old.ProcessID == r.ProcessID {
 		if r.Sequence <= old.Sequence || r.Sequence <= old.refusedThroughSequence || old.Version != r.Version || old.BuildRevision != r.BuildRevision || !lifecycleTransition(old.State, r.State) {
@@ -128,12 +130,14 @@ func (s *Store) ReportRunnerLifecycle(ctx context.Context, id string, r runnerau
 				old.State != runnerauth.LifecycleUpdating && (old.State != runnerauth.LifecycleShuttingDown || old.Reason != "update")) {
 			return corestore.ErrRevisionConflict
 		}
-		if r.State == runnerauth.LifecycleUpdating {
-			if old.State == runnerauth.LifecycleUpdating && old.rollout.RequestID == rollout.RequestID &&
-				old.rollout.OrganizationRevision == rollout.OrganizationRevision && old.rollout.ActivationID != "" {
-				rollout.ActivationID = old.rollout.ActivationID
-			}
+		switch {
+		case r.State == runnerauth.LifecycleUpdating:
 			next.rollout = rollout
+			next.rolloutRestarting = false
+		case r.State == runnerauth.LifecycleShuttingDown && r.Reason == "update":
+			next.rolloutRestarting = true
+		case r.State == runnerauth.LifecycleReady && old.State == runnerauth.LifecycleShuttingDown && old.Reason == "update":
+			next.rolloutRestarting = false
 		}
 		if old.State == runnerauth.LifecycleStarting && r.State == runnerauth.LifecycleStartFailed {
 			next.ConsecutiveFailedStarts++
@@ -180,12 +184,16 @@ func (s *Store) ReportRunnerLifecycle(ctx context.Context, id string, r runnerau
 	if old != nil && old.ProcessID == r.ProcessID {
 		prior := old.LifecycleReport
 		prior.Sequence = next.Sequence
-		if prior == next.LifecycleReport && old.rollout == next.rollout && old.ConsecutiveFailedStarts == next.ConsecutiveFailedStarts {
+		if prior == next.LifecycleReport && old.rollout == next.rollout && old.rolloutRestarting == next.rolloutRestarting &&
+			old.ConsecutiveFailedStarts == next.ConsecutiveFailedStarts {
 			_, err := s.db.Exec(ctx, `UPDATE runner_lifecycle SET sequence=$3,last_report_digest=$4 WHERE organization_id=$1 AND runner_id=$2`, s.organization, id, r.Sequence, digest)
 			return s.mapError(ctx, err)
 		}
 	}
-	return s.storeRunnerLifecycle(ctx, id, &next, digest)
+	if err := s.storeRunnerLifecycle(ctx, id, &next, digest); err != nil {
+		return err
+	}
+	return s.recordRolloutOutcome(ctx, id, old, &next)
 }
 
 func lifecycleArgs(organization string, id string, next runnerLifecycle) []any {
@@ -205,13 +213,13 @@ func (s *Store) storeRunnerLifecycle(ctx context.Context, id string, next *runne
 	if err != nil {
 		return s.mapError(ctx, err)
 	}
-	args = append(lifecycleArgs(string(s.organization), id, *next), next.rollout.RequestID, next.rollout.Version, next.rollout.OrganizationRevision, next.rollout.ActivationID, next.refusedThroughSequence, next.processGeneration, next.acceptedHistorySlot, next.lastReportDigest)
-	_, err = s.db.Exec(ctx, `INSERT INTO runner_lifecycle(organization_id,runner_id,`+lifecycleColumns+`,rollout_request_id,rollout_version,rollout_revision,rollout_activation_id,refused_through_sequence,process_generation,accepted_history_slot,last_report_digest)
+	args = append(lifecycleArgs(string(s.organization), id, *next), next.rollout.RequestID, next.rollout.Version, next.rollout.OrganizationRevision, next.rolloutRestarting, next.refusedThroughSequence, next.processGeneration, next.acceptedHistorySlot, next.lastReportDigest)
+	_, err = s.db.Exec(ctx, `INSERT INTO runner_lifecycle(organization_id,runner_id,`+lifecycleColumns+`,rollout_request_id,rollout_version,rollout_revision,rollout_restarting,refused_through_sequence,process_generation,accepted_history_slot,last_report_digest)
  VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
  ON CONFLICT(organization_id,runner_id) DO UPDATE SET process_id=EXCLUDED.process_id,sequence=EXCLUDED.sequence,state=EXCLUDED.state,version=EXCLUDED.version,
  build_revision=EXCLUDED.build_revision,target_version=EXCLUDED.target_version,reason=EXCLUDED.reason,error_code=EXCLUDED.error_code,
  consecutive_failed_starts=EXCLUDED.consecutive_failed_starts,last_transition_at=EXCLUDED.last_transition_at,rollout_request_id=EXCLUDED.rollout_request_id,
- rollout_version=EXCLUDED.rollout_version,rollout_revision=EXCLUDED.rollout_revision,rollout_activation_id=EXCLUDED.rollout_activation_id,refused_through_sequence=EXCLUDED.refused_through_sequence,
+ rollout_version=EXCLUDED.rollout_version,rollout_revision=EXCLUDED.rollout_revision,rollout_restarting=EXCLUDED.rollout_restarting,refused_through_sequence=EXCLUDED.refused_through_sequence,
  process_generation=EXCLUDED.process_generation,accepted_history_slot=EXCLUDED.accepted_history_slot,last_report_digest=EXCLUDED.last_report_digest`, args...)
 	return s.mapError(ctx, err)
 }
@@ -286,11 +294,15 @@ func (s *Store) ExpireRunnerStart(ctx context.Context, id string, now time.Time)
 	if current == nil || current.State != runnerauth.LifecycleStarting && current.State != runnerauth.LifecycleShuttingDown || now.Before(current.LastTransitionAt.Add(runnerauth.RunnerReadyTimeout)) {
 		return nil
 	}
+	previous := *current
 	if current.State == runnerauth.LifecycleShuttingDown {
 		current.State = runnerauth.LifecycleStopped
 	} else {
 		current.Lifecycle = current.Effective(now)
 	}
 	current.LastTransitionAt = now
-	return s.storeRunnerLifecycle(ctx, id, current, "")
+	if err := s.storeRunnerLifecycle(ctx, id, current, ""); err != nil {
+		return err
+	}
+	return s.recordRolloutOutcome(ctx, id, &previous, current)
 }

@@ -435,8 +435,26 @@ func TestPostgresRunnerTargetOffers(t *testing.T) {
 			report(1, activation, http.StatusNoContent)
 			hubVersion = build.Version
 			report(1, activation, http.StatusConflict)
-			if current := read(1).Lifecycle; current == nil || *current != *accepted {
-				t.Fatalf("activation rechecks changed current transition: got %+v want %+v", current, accepted)
+			report(1, activation, http.StatusConflict)
+			if err := f.service.Repository.ReadTenant(t.Context(), "org_startup", corestore.Serving, func(r tenantstore.Reader) error {
+				owner := r.(runnerstore.LifecycleReader)
+				id := f.bindings[1].RunnerID
+				current, err := owner.RunnerLifecycle(t.Context(), id)
+				if err != nil {
+					return err
+				}
+				history, err := owner.RunnerLifecycleHistory(t.Context(), id, 2)
+				if err != nil {
+					return err
+				}
+				if current == nil || *current != *accepted || len(history) != 2 ||
+					history[0].LifecycleReport != peer || history[0].Refusal != runnerstore.LifecycleUpdateNotOffered ||
+					history[1].LifecycleReport != peer || history[1].Refusal != "" || history[1].RolloutRequestID != initialOffer.ID {
+					t.Errorf("activation refusal changed the owner or acceptance: current=%+v history=%+v", current, history)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
 			}
 			hubVersion = "1.3.0"
 			peer.Sequence, peer.State, peer.TargetVersion = 6, runnerauth.LifecycleReady, ""
@@ -494,55 +512,33 @@ func TestPostgresRunnerTargetOffers(t *testing.T) {
 				t.Fatal("unoffered starts suppressed peer update")
 			}
 
-			authorizeRollout := func(index int) {
-				t.Helper()
-				start := runnerauth.LifecycleReport{ProcessID: fmt.Sprintf("before-update-%d", index), Sequence: 1, State: runnerauth.LifecycleStarting, Version: build.Version, BuildRevision: build.Commit}
-				report(index, start, http.StatusNoContent)
-				start.Sequence, start.State = 2, runnerauth.LifecycleReady
-				report(index, start, http.StatusNoContent)
-				observe(index, build)
-				offer := read(index).Desired
-				if offer == nil || offer.Version != "1.3.0" {
-					t.Fatalf("rollout offer=%+v", offer)
-				}
-				start.Sequence, start.State, start.TargetVersion = 3, runnerauth.LifecycleUpdating, "1.3.0"
-				report(index, lifecycleUpdateCommand{start, offer.ID}, http.StatusNoContent)
+			start := runnerauth.LifecycleReport{ProcessID: "before-update", Sequence: 1, State: runnerauth.LifecycleStarting, Version: build.Version, BuildRevision: build.Commit}
+			report(0, start, http.StatusNoContent)
+			start.Sequence, start.State = 2, runnerauth.LifecycleReady
+			report(0, start, http.StatusNoContent)
+			observe(0, build)
+			offer := read(0).Desired
+			if offer == nil || offer.Version != "1.3.0" {
+				t.Fatalf("rollout offer=%+v", offer)
 			}
-			authorizeRollout(0)
+			start.Sequence, start.State, start.TargetVersion = 3, runnerauth.LifecycleUpdating, "1.3.0"
+			report(0, lifecycleUpdateCommand{start, offer.ID}, http.StatusNoContent)
+			start.Sequence, start.State, start.Reason = 4, runnerauth.LifecycleShuttingDown, "update"
+			report(0, start, http.StatusNoContent)
+
 			peer.Sequence, peer.State, peer.TargetVersion = 8, runnerauth.LifecycleDraining, "1.3.0"
 			report(1, lifecycleUpdateCommand{peer, initialOffer.ID}, http.StatusNoContent)
-			var authorizedFailure runnerauth.LifecycleReport
+			activationAfterPause := peer
+			activationAfterPause.Sequence, activationAfterPause.State = 9, runnerauth.LifecycleUpdating
 			if scope == "runner" {
-				authorizedFailure = starts(0, "self-reported")
-				if view := read(1); view.Desired == nil || peerFleet().Desired == nil {
-					t.Fatalf("runner-reported starts paused the peer without supervisor evidence: %+v", view)
-				}
+				report(1, lifecycleUpdateCommand{activationAfterPause, initialOffer.ID}, http.StatusNoContent)
+				peer = activationAfterPause
 			}
-			supervisorPath := "/api/v2/organizations/org_startup/runners/" + f.bindings[0].RunnerID + "/update/restart-evidence"
-			grant := performHubAPIRequest(t, f.service, http.MethodGet, supervisorPath, admin.Token, nil)
-			requireNativeStatus(t, grant, http.StatusOK)
-			var supervisedRollout runnerstore.Rollout
-			if err := json.Unmarshal(grant.Body.Bytes(), &supervisedRollout); err != nil || supervisedRollout.ActivationID == "" || supervisedRollout.RequestID == "" || supervisedRollout.Version != "1.3.0" {
-				t.Fatalf("supervisor activation %s, error=%v", grant.Body.String(), err)
-			}
-			failureEvidence := runnerstore.RestartEvidence{ActivationID: supervisedRollout.ActivationID, Version: supervisedRollout.Version, Outcome: runnerauth.LifecycleStartFailed, FailedStarts: 3}
-			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, supervisorPath, f.tokens[0], failureEvidence), http.StatusForbidden)
-			otherRunnerPath := "/api/v2/organizations/org_startup/runners/" + f.bindings[1].RunnerID + "/update/restart-evidence"
-			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, otherRunnerPath, admin.Token, failureEvidence), http.StatusConflict)
-			otherVersion := failureEvidence
-			otherVersion.Version = "1.3.1"
-			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, supervisorPath, admin.Token, otherVersion), http.StatusConflict)
-			if view := read(1); view.Desired == nil {
-				t.Fatalf("refused supervisor evidence changed peer offers: %+v", view)
-			}
-			for range 2 {
-				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, supervisorPath, admin.Token, failureEvidence), http.StatusNoContent)
-			}
+			authorizedFailure := starts(0, "after-update")
+			path := "/api/v2/organizations/org_startup/runners/" + f.bindings[0].RunnerID + "/lifecycle"
+			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[1], authorizedFailure), http.StatusUnauthorized)
 			if own, peer := read(0), read(1); own.Desired != nil || peer.Desired != nil || peerFleet().Desired != nil {
-				t.Errorf("supervised runner failure left an offer active: own=%+v peer=%+v", own.Desired, peer.Desired)
-			}
-			if scope == "organization" {
-				authorizedFailure = starts(0, "after-supervisor")
+				t.Fatalf("failed rollout left an offer active: own=%+v peer=%+v", own.Desired, peer.Desired)
 			}
 			if scope == "organization" {
 				unofferedBuild := build
@@ -559,8 +555,6 @@ func TestPostgresRunnerTargetOffers(t *testing.T) {
 				}
 				observe(1, build)
 			}
-			activationAfterPause := peer
-			activationAfterPause.Sequence, activationAfterPause.State = 9, runnerauth.LifecycleUpdating
 			report(1, lifecycleUpdateCommand{activationAfterPause, initialOffer.ID}, http.StatusConflict)
 			report(1, lifecycleUpdateCommand{activationAfterPause, initialOffer.ID}, http.StatusConflict)
 			if err := f.service.Repository.ReadTenant(t.Context(), "org_startup", corestore.Serving, func(r tenantstore.Reader) error {
@@ -609,21 +603,13 @@ func TestPostgresRunnerTargetOffers(t *testing.T) {
 			if scope == "organization" {
 				setTarget(baseTarget, "", 0)
 				organizationRevision = 1
-				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, supervisorPath, admin.Token, failureEvidence), http.StatusConflict)
 			} else {
 				recovery := authorizedFailure
 				recovery.ProcessID = "recovered"
 				report(0, recovery, http.StatusNoContent)
 				recovery.Sequence, recovery.State = 2, runnerauth.LifecycleReady
 				report(0, recovery, http.StatusNoContent)
-				if view := read(1); view.Desired != nil {
-					t.Fatalf("runner-reported readiness cleared the supervisor pause: %+v", view.Desired)
-				}
-				readyEvidence := failureEvidence
-				readyEvidence.Outcome, readyEvidence.FailedStarts = runnerauth.LifecycleReady, 0
-				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, supervisorPath, admin.Token, readyEvidence), http.StatusNoContent)
-				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, supervisorPath, admin.Token, readyEvidence), http.StatusNoContent)
-				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, supervisorPath, admin.Token, failureEvidence), http.StatusConflict)
+				report(0, recovery, http.StatusNoContent)
 				observe(1, build)
 			}
 			if view := read(1); view.Desired == nil || view.Desired.Version != "1.3.0" {
