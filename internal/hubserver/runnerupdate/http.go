@@ -33,8 +33,6 @@ func RegisterRoutes(e *echo.Group, deps HTTPDeps) {
 	base := "/api/v2/organizations/:organization/runners/:runner/update"
 	urgent := "/api/v2/organizations/:organization/runner-update/urgent"
 	e.POST("/api/v2/organizations/:organization/runners/:runner/lifecycle", s.reportRunnerLifecycle, deps.Worker)
-	e.GET(base+"/restart-evidence", s.getRunnerRollout, deps.Admin)
-	e.POST(base+"/restart-evidence", s.reportRunnerRestartEvidence, deps.Admin)
 	e.GET(base+"/target", s.getRunnerTarget, deps.Admin)
 	e.GET("/api/v2/organizations/:organization/runner-update/target", s.getRunnerTarget, deps.Admin)
 	e.PUT(base+"/target", s.setRunnerTarget, deps.Admin)

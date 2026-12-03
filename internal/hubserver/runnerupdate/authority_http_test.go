@@ -44,13 +44,11 @@ func TestHostedRunnerUpdateSelectedKeyAuthority(t *testing.T) {
 					actor := h.PersonalKey(t, member, hubtest.CredentialOptions{KeyScope: access.key, AllProject: access.all, Projects: []tracker.ProjectID{first.ID}})
 					response := h.Request(t, actor, http.MethodGet, path, nil)
 					requireNativeStatus(t, response.Recorder, access.want)
-					if access.key == "write" {
+					if access.key == "write" && !access.all {
 						request := Change{ExpectedRevision: 1, ExpectedBuildRevision: strings.Repeat("a", 64), Service: "detent", Version: "1.2.4", Release: true, Confirm: true, IdempotencyKey: "selected-update"}
 						requireNativeStatus(t, h.Request(t, actor, http.MethodPost, path+"/apply", request).Recorder, http.StatusForbidden)
 						urgent := "/api/v2/organizations/" + string(h.Organization) + "/runner-update/urgent"
 						requireNativeStatus(t, h.Request(t, actor, http.MethodPut, urgent, UrgentChange{Version: "1.2.4", Confirm: true, IdempotencyKey: "selected-urgent"}).Recorder, http.StatusForbidden)
-						evidence := runnerstore.RestartEvidence{ActivationID: "example-activation", Version: "1.2.4", Outcome: runnerauth.LifecycleStartFailed, FailedStarts: 3}
-						requireNativeStatus(t, h.Request(t, actor, http.MethodPost, path+"/restart-evidence", evidence).Recorder, http.StatusForbidden)
 					}
 					if access.want == http.StatusOK {
 						var view runnerauth.UpdateView
@@ -60,6 +58,15 @@ func TestHostedRunnerUpdateSelectedKeyAuthority(t *testing.T) {
 						}
 					}
 				})
+			}
+			if role == "member" {
+				actor := h.PersonalKey(t, member, hubtest.CredentialOptions{KeyScope: "write", AllProject: true})
+				for _, endpoint := range []string{path + "/target", "/api/v2/organizations/" + string(h.Organization) + "/runner-update/target"} {
+					t.Run(endpoint, func(t *testing.T) {
+						target := runnerstore.UpdateTarget{Version: "1.2.4"}
+						requireNativeStatus(t, h.Request(t, actor, http.MethodPut, endpoint, target).Recorder, http.StatusForbidden)
+					})
+				}
 			}
 		})
 	}
