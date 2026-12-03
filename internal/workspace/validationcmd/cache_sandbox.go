@@ -31,42 +31,8 @@ func IsolateBuildCache(ctx context.Context, cmd *exec.Cmd, cache, namespace, pin
 	if err != nil {
 		return nil, err
 	}
-	moduleProxy := resolveModuleDownloadProxy(moduleCache, pinRoot)
-	return buildCacheSandbox(ctx, cmd, boundaries, writable, mounts, pinRoot, moduleProxy)
-}
-
-func resolveModuleDownloadProxy(moduleCache, pinRoot string) string {
-	var candidates []string
-	if moduleCache != "" && moduleCache != "off" {
-		candidates = append(candidates, filepath.Join(moduleCache, "cache", "download"))
-	}
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		candidates = append(candidates, filepath.Join(home, "go", "pkg", "mod", "cache", "download"))
-	}
-	var resolvedPinRoot string
-	if pinRoot != "" {
-		if resolved, err := filepath.EvalSymlinks(pinRoot); err == nil {
-			resolvedPinRoot = resolved
-		}
-	}
-	for _, candidate := range candidates {
-		info, err := os.Lstat(candidate)
-		if err != nil || !info.IsDir() {
-			continue
-		}
-		resolved, err := filepath.EvalSymlinks(candidate)
-		if err != nil || !filepath.IsAbs(resolved) {
-			continue
-		}
-		if filepath.Base(resolved) != "download" || filepath.Base(filepath.Dir(resolved)) != "cache" {
-			continue
-		}
-		if resolvedPinRoot != "" && overlaps(resolved, resolvedPinRoot) {
-			continue
-		}
-		return resolved
-	}
-	return ""
+	stageModuleDownloadProxy(cmd.Dir, moduleCache, writable[0], cmd)
+	return buildCacheSandbox(ctx, cmd, boundaries, writable, mounts, pinRoot)
 }
 
 func setDefaultEnv(cmd *exec.Cmd, key, value string) {
