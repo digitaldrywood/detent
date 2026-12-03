@@ -162,6 +162,7 @@ func RunReviewRecovery(t *testing.T, factories Constructors) {
 		{name: "security findings", stage: "security", verdict: "rework"},
 		{name: "validator", stage: "validator"},
 		{name: "stopped published source", stage: "validator", stopped: true},
+		{name: "replacement after validator finalization failure", stage: "validator", finalizationFault: "finish", stopped: true},
 		{name: "restored security", stage: "security", restore: true},
 		{name: "source findings", stage: "source", verdict: "rework"},
 		{name: "acceptance findings", stage: "validator", verdict: "rework"},
@@ -254,6 +255,8 @@ func RunReviewRecovery(t *testing.T, factories Constructors) {
 			}
 			var finalizationFaulted atomic.Bool
 			var finalizationSession atomic.Int64
+			var replacedSessionWrites atomic.Int32
+			var leaseReplaced atomic.Bool
 			var reconciledPublication atomic.Int32
 			var pendingFinalization atomic.Pointer[tracker.NativeStepReceipt]
 			var pendingAttempt atomic.Pointer[tracker.NativeRunData]
@@ -295,6 +298,9 @@ func RunReviewRecovery(t *testing.T, factories Constructors) {
 						var mutation runnersession.Mutation
 						if err := json.Unmarshal(raw, &mutation); err != nil {
 							return nil, err
+						}
+						if leaseReplaced.Load() && mutation.SessionID == finalizationSession.Load() && mutation.Finalization != nil {
+							replacedSessionWrites.Add(1)
 						}
 						stage := test.stage == "validator" && provider.validatorCalls.Load() > 0 || test.stage == "source" && provider.sourceCalls.Load() > 0 && provider.validatorCalls.Load() == 0
 						operation := test.finalizationFault == "finish" && mutation.Finish != nil || test.finalizationFault == "usage" && mutation.Usage != nil
@@ -685,6 +691,7 @@ func RunReviewRecovery(t *testing.T, factories Constructors) {
 						completions.Release(stopOrchestrator)
 						provider.releaseRetry()
 						advanceToReplacement()
+						leaseReplaced.Store(true)
 						candidate := h.claim(t, issue.ID)
 						replacement := h.scheduler.RunExecution(issue.ID).(*ownedExecution)
 						result, err := agent.Run(t.Context(), runner.RunRequest{Execution: replacement, Issue: candidate, Mode: runner.RunModeImplement})
@@ -695,6 +702,16 @@ func RunReviewRecovery(t *testing.T, factories Constructors) {
 						detail, err := h.admin.Change(t.Context(), current.WorkItemID, change.ChangeID)
 						if err != nil || len(detail.Versions) != 1 || detail.Versions[0].ID != change.VersionID || detail.Versions[0].HeadSHA != change.HeadSHA || len(detail.Reviews) != 3 || detail.Summary.Status != "reviewed" || provider.securityCalls.Load() != 1 || provider.sourceCalls.Load() != 1 || provider.validatorCalls.Load() != 2 {
 							t.Fatalf("recovery changed source or bypassed independent review: detail=%+v error=%v", detail, err)
+						}
+						if test.finalizationFault != "" {
+							if finalizationSession.Load() <= 0 || replacedSessionWrites.Load() != 0 {
+								t.Fatalf("replacement reconciled the old validator session: old session=%d writes=%d", finalizationSession.Load(), replacedSessionWrites.Load())
+							}
+							for _, review := range detail.Reviews {
+								if review.Validator != nil && review.Validator.SessionID == finalizationSession.Load() {
+									t.Fatal("replacement published acceptance from the old validator session")
+								}
+							}
 						}
 						return
 					}
