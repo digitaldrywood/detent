@@ -400,6 +400,7 @@ type AgentTurnRequest struct {
 	ReasoningEffort         string
 	Resume                  AgentResume
 	MaxTurns                int
+	UncappedTurns           bool
 	TurnTimeout             time.Duration
 	MaxDuration             time.Duration
 	ExtraWritableRoots      []string

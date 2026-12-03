@@ -1203,6 +1203,12 @@ func runNativeDeadlineRounds(t *testing.T, scenario deadlineRoundScenario) {
 				}
 				return AgentTurnResult{ThreadID: resume.ThreadID, SessionID: resume.SessionID}, &sessiontimeout.Error{Kind: sessiontimeout.TurnDeadline, Limit: deadline}
 			}
+			if req.MaxTurns != 0 {
+				t.Fatalf("native implementation turn capped non-loop-detected backend at max_turns=%d", req.MaxTurns)
+			}
+			if err := update(AgentUpdate{Type: AgentUpdateTurnStarted, ThreadID: resume.ThreadID, TurnID: "round-1b"}); err != nil {
+				return AgentTurnResult{}, err
+			}
 			limit.Expire()
 			return AgentTurnResult{ThreadID: resume.ThreadID, SessionID: resume.SessionID}, context.Cause(ctx)
 		}
@@ -1214,9 +1220,8 @@ func runNativeDeadlineRounds(t *testing.T, scenario deadlineRoundScenario) {
 	if scenario.judgeTempDir != "" {
 		t.Setenv("TMPDIR", scenario.judgeTempDir)
 	}
-	agentConfig := config.Agent{MaxTurnDurationMS: int(deadline / time.Millisecond)}
+	agentConfig := config.Agent{MaxTurns: 1, MaxTurnDurationMS: int(deadline / time.Millisecond)}
 	if scenario.detectToolLoops {
-		agentConfig.MaxTurns = 1
 		agentConfig.MaxSessionDurationMS = int((10 * deadline) / time.Millisecond)
 	}
 	r, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource, Store: sessions, Workspace: source, AgentBackend: agent, turnLimit: limit.Context, Logger: slog.New(slog.NewTextHandler(&logs, nil)),
