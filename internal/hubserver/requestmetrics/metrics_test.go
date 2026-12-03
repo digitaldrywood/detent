@@ -151,7 +151,7 @@ func TestRunnerRequestBudget(t *testing.T) {
 	for _, test := range []struct {
 		name             string
 		capacity, budget int
-	}{{"zero capacity", 0, 120}, {"one slot", 1, 180}, {"four slots", 4, 360}} {
+	}{{"zero capacity", 0, 240}, {"one slot", 1, 420}, {"four slots", 4, 960}} {
 		t.Run(test.name, func(t *testing.T) {
 			m := testRequestMetrics(t, "org_one")
 			now := time.Now().UTC().Truncate(time.Minute).Add(15 * time.Second)

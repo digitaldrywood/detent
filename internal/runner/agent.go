@@ -979,7 +979,7 @@ func runAgentBackendTurnWithToolsUsingLimitPreservingScratch(
 	onUpdate agentContextUpdateHandler,
 	turnLimit durationLimitContextFactory,
 ) (AgentTurnResult, func() error, error) {
-	if budget, ok := ctx.Value(sourceTurnBudgetKey{}).(*sourceTurnBudget); ok && !request.DetectToolLoops {
+	if budget, ok := ctx.Value(sourceTurnBudgetKey{}).(*sourceTurnBudget); ok && !request.DetectToolLoops && !request.UncappedTurns {
 		remaining := budget.remaining
 		if remaining == 0 {
 			return AgentTurnResult{}, nil, ErrSessionTurnLimitExceeded
@@ -2821,10 +2821,11 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 	defer req.activityProfile.Finish()
 	ctx = r.withCacheWaitObserver(ctx, req)
 	capable, supportsLoopDetection := backend.(interface{ SupportsToolLoopDetection() bool })
-	detectToolLoops := req.phaseReceipts && mode == RunModeImplement && supportsLoopDetection && capable.SupportsToolLoopDetection()
+	nativeImplement := req.phaseReceipts && mode == RunModeImplement
+	detectToolLoops := nativeImplement && supportsLoopDetection && capable.SupportsToolLoopDetection()
 	sessionDuration := durationFromMillis(workflow.Config.Agent.MaxSessionDurationMS)
 	sessionMaxTurns := workflow.Config.Agent.MaxTurns
-	if detectToolLoops {
+	if nativeImplement {
 		if sessionDuration <= 0 {
 			sessionDuration = durationFromMillis(config.DefaultMaxSessionDurationMS)
 		}
@@ -2920,8 +2921,12 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 		turnRequest.TurnTimeout = turnRequest.MaxDuration
 		turnRequest.MaxDuration = 0
 		turnRequest.MaxTurns = 0
-	} else if req.phaseReceipts && mode == RunModeImplement && turnRequest.MaxDuration <= 0 {
-		turnRequest.MaxDuration = sessiontimeout.DefaultTurn
+	} else if nativeImplement {
+		turnRequest.UncappedTurns = true
+		turnRequest.MaxTurns = 0
+		if turnRequest.MaxDuration <= 0 {
+			turnRequest.MaxDuration = sessiontimeout.DefaultTurn
+		}
 	}
 	if mergeFallback && sessionDuration > 0 && (turnRequest.MaxDuration <= 0 || sessionDuration < turnRequest.MaxDuration) {
 		turnRequest.MaxDuration = sessionDuration

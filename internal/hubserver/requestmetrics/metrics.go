@@ -192,7 +192,7 @@ func (m *Service) Admit(now time.Time, runner, route string, capacity int, proje
 		w.ReceiptCount = 0
 		w.Routes = make(map[string]int)
 	}
-	w.Budget = 120 + 60*min(10000, max(0, capacity))
+	w.Budget = 240 + 180*min(10000, max(0, capacity))
 	w.Projects = slices.Clone(projects)
 	w.Routes[route]++
 	count, budget := &w.Count, w.Budget
