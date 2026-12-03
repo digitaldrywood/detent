@@ -520,7 +520,7 @@ func (l *LocalGit) runValidationCommand(ctx context.Context, info Info, issue Is
 			return result, err
 		}
 		defer func() { resultErr = errors.Join(resultErr, release()) }()
-		commandInfo.Path, err = validationcmd.PreparePrivateSource(ctx, info.Path, commandScratch, issue.PullRequestHeadSHA, issue.BaseRef, issue.ProgressBaseRef)
+		commandInfo.Path, err = preparePrivateValidationSource(ctx, info.Path, commandScratch, issue)
 	} else if issue.IsolateReviewCommands {
 		commandInfo.Path, err = validationcmd.PrepareIsolatedSource(ctx, info.Path, commandScratch, issue.PullRequestHeadSHA)
 	}

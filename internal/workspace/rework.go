@@ -851,13 +851,13 @@ func recordWorktreeReworkBase(ctx context.Context, path, requestedTarget, resolv
 	if !gitexec.ValidHead(base) {
 		return nil
 	}
-	recordRefs := []string{worktreeReworkBranchRef(resolvedTarget)}
-	if strings.TrimSpace(requestedTarget) == "" && strings.TrimSpace(resolvedTarget) != "" {
-		recordRefs = append(recordRefs, worktreeReworkDefaultRef)
+	targetRef := worktreeReworkBranchRef(resolvedTarget)
+	if _, err := runGitAt(ctx, path, "-c", "core.hooksPath="+os.DevNull, "update-ref", "--no-deref", targetRef, base); err != nil {
+		return fmt.Errorf("record verified rework base: %w", err)
 	}
-	for _, targetRef := range recordRefs {
-		if _, err := runGitAt(ctx, path, "-c", "core.hooksPath="+os.DevNull, "update-ref", "--no-deref", targetRef, base); err != nil {
-			return fmt.Errorf("record verified rework base: %w", err)
+	if strings.TrimSpace(requestedTarget) == "" && targetRef != worktreeReworkDefaultRef {
+		if _, err := runGitAt(ctx, path, "-c", "core.hooksPath="+os.DevNull, "symbolic-ref", worktreeReworkDefaultRef, targetRef); err != nil {
+			return fmt.Errorf("record verified rework target: %w", err)
 		}
 	}
 	return nil
