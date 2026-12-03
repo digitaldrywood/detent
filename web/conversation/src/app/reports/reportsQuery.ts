@@ -1,6 +1,6 @@
 import type { AccountApi } from "../account/api.ts";
 import { prefetchQuery, scopeOf, useQuery } from "../lib/queryCache.ts";
-import type { OrganizationReports, ReportsCustomRange, ReportsFacets, ReportsFilters, ReportsRange, ReportsReport } from "../../contracts/reports.ts";
+import type { OrganizationReports, ReportsCustomRange, ReportsFacets, ReportsFilters, ReportsRange, ReportsReport, ReportShippedSummary } from "../../contracts/reports.ts";
 
 export const REPORTS_STALE_MS = 60_000;
 export const DEFAULT_REPORTS_RANGE: ReportsRange = "7d";
@@ -82,6 +82,22 @@ export function useOrganizationReports(api: AccountApi, view: ReportsView & { re
     pending: query.pending,
     refreshing: query.refreshing,
     error: query.error !== null ? "Reports are temporarily unavailable." : null,
+    refresh: query.refresh,
+  };
+}
+
+export function useReportShipped(api: AccountApi, enabled = true): {
+  readonly summary: ReportShippedSummary | null;
+  readonly refresh: () => Promise<void>;
+} {
+  const reader = api.reportShipped;
+  const query = useQuery<ReportShippedSummary>(
+    enabled && typeof reader === "function" ? (["report-shipped", scopeOf(api)] as const) : null,
+    () => reader!(),
+    { staleTime: REPORTS_STALE_MS },
+  );
+  return {
+    summary: query.error === null ? query.data ?? null : null,
     refresh: query.refresh,
   };
 }

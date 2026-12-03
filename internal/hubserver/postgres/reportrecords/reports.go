@@ -113,13 +113,13 @@ func readOpenCandidates(ctx context.Context, tx pgcore.Transaction, projects []s
   SELECT i.id FROM issues i WHERE i.organization_id=$1 AND i.project_id=p.project_id AND NOT i.archived AND i.workflow_state_name IS NULL ORDER BY i.id LIMIT $4
  ) i
 ), terminal AS MATERIALIZED (
- SELECT i.id,i.project_id FROM issues i WHERE i.organization_id=$1 AND NOT i.archived AND i.terminal_entered_at IS NOT NULL AND i.terminal_entered_at>$3 ORDER BY i.terminal_entered_at,i.id LIMIT $4
+ SELECT i.id,i.project_id FROM issues i WHERE i.organization_id=$1 AND i.project_id=ANY($2::text[]) AND NOT i.archived AND i.terminal_entered_at IS NOT NULL AND i.terminal_entered_at>$3 ORDER BY i.terminal_entered_at,i.id LIMIT $4
 ), updated AS MATERIALIZED (
- SELECT i.id,i.project_id,i.archived FROM issues i WHERE i.organization_id=$1 AND i.native_updated_at>$3 ORDER BY i.native_updated_at DESC,i.id DESC LIMIT $4
+ SELECT i.id,i.project_id,i.archived FROM issues i WHERE i.organization_id=$1 AND i.project_id=ANY($2::text[]) AND NOT i.archived AND i.native_updated_at>$3 ORDER BY i.native_updated_at DESC,i.id DESC LIMIT $4
 ), keyed AS (
  SELECT id FROM open
- UNION SELECT id FROM terminal WHERE project_id=ANY($2::text[])
- UNION SELECT id FROM updated WHERE project_id=ANY($2::text[]) AND NOT archived
+ UNION SELECT id FROM terminal
+ UNION SELECT id FROM updated
 )
 SELECT EXISTS(SELECT 1 FROM states WHERE depth>$5) OR (SELECT count(*) FROM open)>=$4 OR (SELECT count(*) FROM terminal)>=$4 OR (SELECT count(*) FROM updated)>=$4,
  coalesce((SELECT array_agg(id ORDER BY id) FROM keyed),'{}'::bigint[])`, tx.Organization, projects, at, MaxOverviewCandidateRows+1, maxReportStateNames).Scan(&exceeded, &ids)
@@ -432,7 +432,7 @@ func ReadAttemptFacts(ctx context.Context, tx pgcore.Transaction, query reportst
 		}
 		projects[i] = string(project)
 	}
-	candidateIDs, err := readAttemptCandidates(ctx, tx, query.From.UTC(), query.To.UTC())
+	candidateIDs, err := readAttemptCandidates(ctx, tx, projects, query.From.UTC(), query.To.UTC())
 	if err != nil {
 		return nil, err
 	}
@@ -483,49 +483,32 @@ ORDER BY a.updated_at,a.id LIMIT $11`, tx.Organization, projects, query.Principa
 	return attempts, nil
 }
 
-func readAttemptCandidates(ctx context.Context, tx pgcore.Transaction, from, to time.Time) ([]string, error) {
+func readAttemptCandidates(ctx context.Context, tx pgcore.Transaction, projects []string, from, to time.Time) ([]string, error) {
+	if len(projects) > MaxReportProjects {
+		return nil, reportstore.ErrPopulationExceeded
+	}
 	var exceeded bool
 	var ids []string
-	err := tx.DB.QueryRow(ctx, `WITH RECURSIVE lease_machines AS (
- SELECT first.machine_id,1 AS depth FROM (SELECT l.machine_id FROM leases l WHERE l.organization_id=$1 ORDER BY l.machine_id LIMIT 1) first
- UNION ALL
- SELECT next.machine_id,m.depth+1 FROM lease_machines m CROSS JOIN LATERAL (
-  SELECT l.machine_id FROM leases l WHERE l.organization_id=$1 AND l.machine_id>m.machine_id ORDER BY l.machine_id LIMIT 1
- ) next WHERE m.depth<=$5
-), usage_projects AS (
- SELECT first.project_id,1 AS depth FROM (SELECT u.project_id FROM attempt_usage u WHERE u.organization_id=$1 ORDER BY u.project_id LIMIT 1) first
- UNION ALL
- SELECT next.project_id,p.depth+1 FROM usage_projects p CROSS JOIN LATERAL (
-  SELECT u.project_id FROM attempt_usage u WHERE u.organization_id=$1 AND u.project_id>p.project_id ORDER BY u.project_id LIMIT 1
- ) next WHERE p.depth<=$5
-), current_projects AS (
- SELECT first.project_id,1 AS depth FROM (SELECT u.project_id FROM report_usage_current u WHERE u.organization_id=$1 ORDER BY u.project_id LIMIT 1) first
- UNION ALL
- SELECT next.project_id,p.depth+1 FROM current_projects p CROSS JOIN LATERAL (
-  SELECT u.project_id FROM report_usage_current u WHERE u.organization_id=$1 AND u.project_id>p.project_id ORDER BY u.project_id LIMIT 1
- ) next WHERE p.depth<=$5
+	err := tx.DB.QueryRow(ctx, `WITH started AS MATERIALIZED (
+ SELECT a.id FROM native_attempts a WHERE a.organization_id=$1 AND a.project_id=ANY($2::text[]) AND a.started_at<$4 AND a.updated_at>=$3 ORDER BY a.project_id,a.updated_at DESC,a.id DESC LIMIT $5
 ), leased AS MATERIALIZED (
- SELECT a.id FROM lease_machines m CROSS JOIN LATERAL (
-  SELECT l.lease_id FROM leases l WHERE l.organization_id=$1 AND l.machine_id=m.machine_id AND l.expires_at>=$2 ORDER BY l.expires_at LIMIT $4
- ) l CROSS JOIN LATERAL (
-  SELECT a.id FROM native_attempts a WHERE a.organization_id=$1 AND a.lease_id=l.lease_id LIMIT 1
- ) a WHERE m.depth<=$5
+ SELECT a.id FROM native_attempts a JOIN leases l ON l.organization_id=a.organization_id AND l.lease_id=a.lease_id
+ WHERE a.organization_id=$1 AND a.project_id=ANY($2::text[]) AND a.started_at<$4 AND l.expires_at>=$3 ORDER BY l.expires_at LIMIT $5
 ), evented AS MATERIALIZED (
- SELECT e.attempt_id FROM collaboration_events e WHERE e.organization_id=$1 AND e.recorded_at>=$2 AND e.recorded_at<$3 AND nullif(e.attempt_id,'') IS NOT NULL AND e.run_id<>'' ORDER BY e.recorded_at DESC,e.id DESC LIMIT $4
+ SELECT e.attempt_id FROM collaboration_events e WHERE e.organization_id=$1 AND e.project_id=ANY($2::text[]) AND e.recorded_at>=$3 AND e.recorded_at<$4 AND e.attempt_id<>'' AND e.run_id<>'' ORDER BY e.recorded_at DESC,e.id DESC LIMIT $5
 ), used AS MATERIALIZED (
- SELECT u.attempt_id FROM usage_projects p CROSS JOIN LATERAL (
-  SELECT u.attempt_id FROM attempt_usage u WHERE u.organization_id=$1 AND u.project_id=p.project_id AND u.period>=$2 AND u.period<$3 ORDER BY u.period,u.attempt_id LIMIT $4
- ) u WHERE p.depth<=$5
+ SELECT u.attempt_id FROM unnest($2::text[]) p(project_id) CROSS JOIN LATERAL (
+  SELECT u.attempt_id FROM attempt_usage u WHERE u.organization_id=$1 AND u.project_id=p.project_id AND u.period>=$3 AND u.period<$4 ORDER BY u.period,u.attempt_id LIMIT $5
+ ) u
  UNION ALL
- SELECT u.attempt_id FROM current_projects p CROSS JOIN LATERAL (
-  SELECT u.attempt_id FROM report_usage_current u WHERE u.organization_id=$1 AND u.project_id=p.project_id AND u.period>=$2 AND u.period<$3 ORDER BY u.period LIMIT $4
- ) u WHERE p.depth<=$5
+ SELECT u.attempt_id FROM unnest($2::text[]) p(project_id) CROSS JOIN LATERAL (
+  SELECT u.attempt_id FROM report_usage_current u WHERE u.organization_id=$1 AND u.project_id=p.project_id AND u.period>=$3 AND u.period<$4 ORDER BY u.period LIMIT $5
+ ) u
 ), keyed AS (
- SELECT id FROM leased UNION SELECT attempt_id FROM evented UNION SELECT attempt_id FROM used
+ SELECT id FROM started UNION SELECT id FROM leased UNION SELECT attempt_id FROM evented UNION SELECT attempt_id FROM used
 )
-SELECT EXISTS(SELECT 1 FROM lease_machines WHERE depth>$5) OR EXISTS(SELECT 1 FROM usage_projects WHERE depth>$5) OR EXISTS(SELECT 1 FROM current_projects WHERE depth>$5)
- OR (SELECT count(*) FROM leased)>=$4 OR (SELECT count(*) FROM evented)>=$4 OR (SELECT count(*) FROM used)>=$4,
- coalesce((SELECT array_agg(id ORDER BY id) FROM keyed),'{}'::text[])`, tx.Organization, from, to, MaxOverviewCandidateRows+1, MaxReportProjects).Scan(&exceeded, &ids)
+SELECT (SELECT count(*) FROM started)>=$5 OR (SELECT count(*) FROM leased)>=$5 OR (SELECT count(*) FROM evented)>=$5 OR (SELECT count(*) FROM used)>=$5,
+ coalesce((SELECT array_agg(id ORDER BY id) FROM keyed),'{}'::text[])`, tx.Organization, projects, from, to, MaxOverviewCandidateRows+1).Scan(&exceeded, &ids)
 	if err != nil {
 		return nil, pgcore.MapError(ctx, err)
 	}

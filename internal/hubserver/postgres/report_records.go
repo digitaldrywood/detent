@@ -22,6 +22,8 @@ type ReportUsageImportCoverage = reportrecords.UsageImportCoverage
 var _ reportstore.Reader = (*session)(nil)
 var _ reportstore.OpenReader = (*session)(nil)
 var _ reportstore.UsageReader = (*session)(nil)
+var _ reportstore.RollupReader = (*session)(nil)
+var _ reportstore.RollupWriter = (*session)(nil)
 var _ accountstore.SummaryDeliveryRepository = (*Repository)(nil)
 
 func (s *session) ReadOpenFacts(ctx context.Context, query reportstore.OpenQuery) ([]reportstore.OpenFact, error) {
@@ -341,4 +343,16 @@ func (r *Repository) AdvanceSummary(ctx context.Context, org tracker.Organizatio
 	return r.transaction(ctx, org, corestore.Background, false, func(s *session) error {
 		return reportrecords.AdvanceSummary(ctx, s.transactionHandle(), receipt)
 	})
+}
+
+func (s *session) ListReportShippedRollups(ctx context.Context, projects []tracker.ProjectID) ([]reportstore.ShippedRollup, error) {
+	return reportrecords.ListReportShippedRollups(ctx, s.transactionHandle(), projects)
+}
+
+func (s *session) ListActiveReportProjects(ctx context.Context, limit int) ([]tracker.ProjectID, error) {
+	return reportrecords.ListActiveReportProjects(ctx, s.transactionHandle(), limit)
+}
+
+func (s *session) RefreshReportShippedRollup(ctx context.Context, project tracker.ProjectID, now time.Time) error {
+	return reportrecords.RefreshReportShippedRollup(ctx, s.transactionHandle(), project, now)
 }

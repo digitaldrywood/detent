@@ -101,6 +101,9 @@ func (s *Service) hostedReportsPostgres(c echo.Context) error {
 		return s.nativeAPIError(c, hubapi.NativeNotFound())
 	}
 	report, err := s.readOrganizationProductivityPostgres(ctx, credential, projects, w, filter)
+	if errors.Is(err, reportstore.ErrPopulationExceeded) {
+		return s.nativeAPIError(c, &hubapi.NativeError{Code: "report_population_too_large", Message: "Report population exceeds its bounded read limit; narrow the range or project", Status: http.StatusUnprocessableEntity, PublicMessage: true})
+	}
 	if err != nil {
 		s.config.Logger.Warn("read PostgreSQL organization reports", "error", err)
 		return s.hostedJSONError(c, 503, "Reports are temporarily unavailable")
@@ -189,55 +192,13 @@ func (s *Service) readOrganizationProductivityPostgres(ctx context.Context, cred
 		priorities[i] = mustAtoi(value)
 	}
 	query := reportstore.OverviewQuery{Projects: projectIDsTyped, Principal: reportPrincipal(credential), From: prior.From, Split: w.From, To: w.To, Limit: 5000, Filter: reportstore.Filter{Labels: filter.Labels, Priorities: priorities, Types: filter.Types, FiledBy: filter.FiledBy, Runners: filter.Runners, Models: filter.Models, Stages: filter.Stages}}
-	presentProjects := make(map[string]bool, len(projectIDsValue))
-	if err := s.config.TenantRepository.ReadTenant(ctx, tracker.OrganizationID(s.config.Hosted.OrganizationID), corestore.Serving, func(reader tenantstore.Reader) error {
-		for _, project := range projectIDsValue {
-			_, err := reader.Project(ctx, tracker.ProjectID(project))
-			if errors.Is(err, corestore.ErrNotFound) {
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			presentProjects[project] = true
-		}
-		return nil
-	}); err != nil {
-		return out, fmt.Errorf("read productivity project scope: %w", err)
-	}
-	qualityByProject := make(map[string][2]analyticsQualityInputs, len(projectIDsValue))
-	for _, project := range projectIDsValue {
-		if !presentProjects[project] {
-			continue
-		}
-		scope := hubscope.NativeScope{Organization: tracker.OrganizationID(s.config.Hosted.OrganizationID), Project: tracker.ProjectID(project), Credential: credential}
-		periods := [2]analyticsQualityInputs{}
-		for i, window := range []operatortool.AnalyticsWindow{w, prior} {
-			inputs, err := s.readAnalyticsQualityInputsTenant(ctx, scope, window)
-			if err != nil {
-				return out, fmt.Errorf("read productivity quality: %w", err)
-			}
-			periods[i] = inputs
-			if inputs.Partial || len(inputs.Unavailable) > 0 {
-				out.Unavailable = append(out.Unavailable, "rework_timeline_unavailable")
-				out.Unavailable = append(out.Unavailable, inputs.Unavailable...)
-			}
-			for _, event := range inputs.Events {
-				query.ActivityWorkItems = append(query.ActivityWorkItems, tracker.NativeWorkItemID(event.Item))
-			}
-			for _, landing := range inputs.Landings {
-				query.ActivityWorkItems = append(query.ActivityWorkItems, landing.WorkItemID)
-			}
-		}
-		qualityByProject[project] = periods
-	}
-
-	slices.Sort(query.ActivityWorkItems)
-	query.ActivityWorkItems = slices.Compact(query.ActivityWorkItems)
 	actorSources := map[string]eventstore.Event{}
 	var facts []reportstore.OverviewFact
+	var history []reportstore.ProjectHistory
+	var landings []reportstore.LandingFact
 	var issueCosts map[reportstore.CompletionCostItem]reportstore.CompletionCostFact
 	var priorRecorded bool
+	var historyAvailable, landingsAvailable bool
 	err := s.config.TenantRepository.ReadTenant(ctx, tracker.OrganizationID(s.config.Hosted.OrganizationID), corestore.Serving, func(reader tenantstore.Reader) error {
 		store, ok := reader.(reportstore.Reader)
 		if !ok {
@@ -251,6 +212,37 @@ func (s *Service) readOrganizationProductivityPostgres(ctx context.Context, cred
 		}
 		if err != nil {
 			return err
+		}
+		if historyReader, ok := reader.(reportstore.HistoryReader); ok {
+			history, err = historyReader.ReadHistory(ctx, reportstore.OverviewQuery{Projects: projectIDsTyped, Principal: query.Principal, From: prior.From, Split: w.From, To: w.To, Limit: 5000})
+			if err != nil {
+				return err
+			}
+			historyAvailable = true
+			for _, project := range history {
+				for _, issue := range project.Issues {
+					for _, event := range issue.Events {
+						if event.Type == "workflow.transitioned" && !event.At.Before(prior.From) && event.At.Before(w.To) {
+							query.ActivityWorkItems = append(query.ActivityWorkItems, issue.WorkItemID)
+							break
+						}
+					}
+				}
+			}
+		}
+		if landingReader, ok := reader.(reportstore.LandingReader); ok {
+			landings, err = landingReader.ReadLandingFacts(ctx, reportstore.OverviewQuery{Projects: projectIDsTyped, Principal: query.Principal, From: prior.From, Split: w.From, To: w.To, Limit: 5000})
+			if err != nil {
+				return err
+			}
+			landingsAvailable = true
+			for _, landing := range landings {
+				query.ActivityWorkItems = append(query.ActivityWorkItems, landing.WorkItemID)
+			}
+		}
+		if len(query.ActivityWorkItems) > 0 {
+			slices.Sort(query.ActivityWorkItems)
+			query.ActivityWorkItems = slices.Compact(query.ActivityWorkItems)
 		}
 		facts, err = store.ReadOverviewFacts(ctx, query)
 		if err != nil {
@@ -300,20 +292,21 @@ func (s *Service) readOrganizationProductivityPostgres(ctx context.Context, cred
 		if err != nil {
 			return err
 		}
-
-		return err
+		return nil
 	})
 	if err != nil {
 		return out, fmt.Errorf("read PostgreSQL report facts: %w", err)
 	}
 	actors := map[string]tracker.Actor{}
-	content := eventstore.NewContent(s.runDetailStoreFor(ctx))
-	for id, source := range actorSources {
-		event, err := content.Event(ctx, source)
-		if err != nil {
-			return out, fmt.Errorf("read productivity actor source: %w", err)
+	if len(actorSources) > 0 {
+		content := eventstore.NewContent(s.runDetailStoreFor(ctx))
+		for id, source := range actorSources {
+			event, err := content.Event(ctx, source)
+			if err != nil {
+				return out, fmt.Errorf("read productivity actor source: %w", err)
+			}
+			actors[id] = event.Actor
 		}
-		actors[id] = event.Actor
 	}
 	for i := range facts {
 		fact := &facts[i]
@@ -342,6 +335,55 @@ func (s *Service) readOrganizationProductivityPostgres(ctx context.Context, cred
 			}
 			fact.PreviousCompletedActorKnown = true
 		}
+	}
+	historyByProject := make(map[string][]qualityHistoryEvent, len(projectIDsValue))
+	projectPeriodEventCounts := make(map[string][2]int, len(projectIDsValue))
+	for _, project := range history {
+		terminal := map[string]bool{}
+		for _, state := range project.States {
+			terminal[state.Name] = state.Terminal
+		}
+		counts := projectPeriodEventCounts[string(project.ProjectID)]
+		for _, issue := range project.Issues {
+			for _, event := range issue.Events {
+				if event.Type == "workflow.transitioned" {
+					if !event.At.Before(w.From) && event.At.Before(w.To) {
+						counts[0]++
+					} else if !event.At.Before(prior.From) && event.At.Before(prior.To) {
+						counts[1]++
+					}
+					historyByProject[string(project.ProjectID)] = append(historyByProject[string(project.ProjectID)], qualityHistoryEvent{
+						ID:         event.ID,
+						Item:       string(issue.WorkItemID),
+						Kind:       event.Type,
+						VersionID:  event.VersionID,
+						ToTerminal: terminal[event.ToState],
+						At:         event.At,
+						Data:       tracker.CollaborationData{FromState: event.FromState, ToState: event.ToState, ReasonDetail: event.Class.Name},
+					})
+				}
+			}
+		}
+		projectPeriodEventCounts[string(project.ProjectID)] = counts
+	}
+	for _, fact := range facts {
+		if fact.Worked {
+			historyByProject[string(fact.ProjectID)] = append(historyByProject[string(fact.ProjectID)], qualityHistoryEvent{Item: string(fact.WorkItemID), Kind: "worked", At: w.From})
+		}
+		if fact.PreviousWorked {
+			historyByProject[string(fact.ProjectID)] = append(historyByProject[string(fact.ProjectID)], qualityHistoryEvent{Item: string(fact.WorkItemID), Kind: "worked", At: prior.From})
+		}
+	}
+	landingsByProject := make(map[string][]nativeAnalyticsLanding, len(projectIDsValue))
+	for _, fact := range landings {
+		landingsByProject[string(fact.ProjectID)] = append(landingsByProject[string(fact.ProjectID)], nativeAnalyticsLanding{
+			ChangeID:   fact.ChangeID,
+			WorkItemID: fact.WorkItemID,
+			Landing:    tracker.ChangeLanding{VersionID: fact.VersionID, HeadSHA: fact.HeadSHA, MergeSHA: fact.MergeSHA, BaseRef: fact.BaseRef, LandedAt: fact.At},
+		})
+	}
+	if !historyAvailable || !landingsAvailable {
+		out.Unavailable = append(out.Unavailable, "rework_timeline_unavailable")
 	}
 	out.PriorRecorded = priorRecorded
 	filedBy, completedBy := map[string]*productivityActor{}, map[string]*productivityActor{}
@@ -422,18 +464,21 @@ func (s *Service) readOrganizationProductivityPostgres(ctx context.Context, cred
 		if !previousKnown {
 			row.Previous.CompletionCost = nil
 		}
-		for i, period := range []struct {
-			metrics *postgresProductivityMetrics
-			window  operatortool.AnalyticsWindow
-		}{{&row.Current, w}, {&row.Previous, prior}} {
-			inputs := qualityByProject[row.ProjectID][i]
-			if inputs.Partial || len(inputs.Unavailable) > 0 {
-				continue
+		if historyAvailable && landingsAvailable {
+			projectEvents := slices.DeleteFunc(slices.Clone(historyByProject[row.ProjectID]), func(event qualityHistoryEvent) bool { return !selected[tracker.NativeWorkItemID(event.Item)] })
+			projectLandings := slices.DeleteFunc(slices.Clone(landingsByProject[row.ProjectID]), func(landing nativeAnalyticsLanding) bool { return !selected[landing.WorkItemID] })
+			periodCounts := projectPeriodEventCounts[row.ProjectID]
+			for idx, period := range []struct {
+				metrics *postgresProductivityMetrics
+				window  operatortool.AnalyticsWindow
+			}{{&row.Current, w}, {&row.Previous, prior}} {
+				if periodCounts[idx] > maxAnalyticsPopulation {
+					out.Unavailable = append(out.Unavailable, "rework_timeline_unavailable")
+					continue
+				}
+				counts := qualityCounts(projectLandings, projectEvents, nil, period.window.From, period.window.To, period.window.To)
+				period.metrics.Worked, period.metrics.Reworked = new(counts.WorkedItems), new(counts.ReworkedItems)
 			}
-			inputs.Events = slices.DeleteFunc(slices.Clone(inputs.Events), func(event qualityHistoryEvent) bool { return !selected[tracker.NativeWorkItemID(event.Item)] })
-			inputs.Landings = slices.DeleteFunc(slices.Clone(inputs.Landings), func(landing nativeAnalyticsLanding) bool { return !selected[landing.WorkItemID] })
-			counts := qualityCounts(inputs.Landings, inputs.Events, nil, period.window.From, period.window.To, period.window.To)
-			period.metrics.Worked, period.metrics.Reworked = new(counts.WorkedItems), new(counts.ReworkedItems)
 		}
 
 		if row.Current.ChangesLanded == nil {

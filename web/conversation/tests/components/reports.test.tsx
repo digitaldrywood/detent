@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { makeAccountApi, type AccountApi } from "../../src/app/account/api.ts";
 import { plainSearchOptions } from "../../src/app/lib/searchParams.ts";
 import { ReportsRoute } from "../../src/app/reports/ReportsPage.tsx";
+import { ShippedSummary } from "../../src/app/reports/ShippedSummary.tsx";
 import { ReportsReport, type OrganizationReports } from "../../src/contracts/reports.ts";
 import organizationFixture from "../../src/contracts/fixtures/organizationReports.json";
 import projectFixture from "../../src/contracts/fixtures/reports.json";
@@ -284,5 +285,65 @@ describe("organization Reports Overview", () => {
     expect(requests.some((url) => url.searchParams.get("project") === "prj_alpha")).toBe(true);
     expect(screen.getByRole("heading", { name: "Shipped per day" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Project, filter" })).toBeNull();
+  });
+
+  it("shows error state when 30d range read fails after a cached 7d report", async () => {
+    activeProjectId = "prj_alpha";
+    const router = await openReports("/reports?project=prj_alpha&range=7d");
+    expect(screen.getByRole("heading", { name: "Shipped per day" })).toBeTruthy();
+    vi.spyOn(api, "reports").mockRejectedValueOnce(new Error("503"));
+    await act(async () => { await router.navigate({ to: "/reports", search: { project: "prj_alpha", range: "30d" } as never }); });
+    expect(await screen.findByText("Reports are temporarily unavailable.")).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "Shipped per day" })).toBeNull();
+  });
+
+  it("renders Shipped (1h / 4h / 24h) table with active defaults, filtering, persistence, and Reset view", async () => {
+    const user = userEvent.setup();
+    globalThis.localStorage?.clear();
+    const summary = {
+      organization_id: "org_test",
+      projects: [
+        { project_id: "prj_alpha", shipped_1h: 2, shipped_4h: 5, shipped_24h: 10, paused: false },
+        { project_id: "prj_beta", shipped_1h: 1, shipped_4h: 3, shipped_24h: 7, paused: false },
+        { project_id: "prj_paused", shipped_1h: 4, shipped_4h: 4, shipped_24h: 4, paused: true },
+      ],
+      totals: { shipped_1h: 7, shipped_4h: 12, shipped_24h: 21 },
+      refreshed_at: "2026-12-03T19:55:00Z",
+    };
+    const nowMs = Date.parse("2026-12-03T20:00:00Z");
+    const projectsList = [
+      { id: "prj_alpha", name: "Alpha", can_write: true },
+      { id: "prj_beta", name: "Beta", can_write: true },
+      { id: "prj_paused", name: "Paused", can_write: true },
+    ];
+    const { unmount } = render(<ShippedSummary summary={summary} projects={projectsList} nowMs={nowMs} />);
+    expect(screen.getByText("Updated 5m ago")).toBeTruthy();
+    const table = screen.getByRole("table", { name: "Shipped Changes by project" });
+    expect(within(table).getByText("Alpha")).toBeTruthy();
+    expect(within(table).getByText("Beta")).toBeTruthy();
+    expect(within(table).queryByText("Paused")).toBeNull();
+    // Default totals exclude paused project: 1h=3, 4h=8, 24h=17
+    const totalRow = within(table).getByText("Total").closest("tr")!;
+    expect(totalRow.textContent).toContain("3");
+    expect(totalRow.textContent).toContain("8");
+    expect(totalRow.textContent).toContain("17");
+
+    // Filter out Beta
+    await user.click(screen.getByRole("combobox", { name: /Projects/ }));
+    await user.click(await screen.findByRole("option", { name: "Beta" }));
+    await waitFor(() => expect(within(table).queryByText("Beta")).toBeNull());
+    expect(within(table).getByText("Total").closest("tr")!.textContent).toContain("10");
+
+    // Persistence across remount
+    unmount();
+    render(<ShippedSummary summary={summary} projects={projectsList} nowMs={nowMs} />);
+    const table2 = screen.getByRole("table", { name: "Shipped Changes by project" });
+    expect(within(table2).queryByText("Beta")).toBeNull();
+
+    // Reset view restores default active selection (Alpha + Beta, not Paused)
+    await user.click(screen.getByRole("button", { name: "Reset view" }));
+    await waitFor(() => expect(within(table2).getByText("Beta")).toBeTruthy());
+    expect(within(table2).queryByText("Paused")).toBeNull();
+    globalThis.localStorage?.clear();
   });
 });

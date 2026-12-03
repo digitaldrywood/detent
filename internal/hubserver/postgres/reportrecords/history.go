@@ -169,13 +169,13 @@ func readHistoryCandidates(ctx context.Context, tx pgcore.Transaction, projects 
   SELECT i.id FROM issues i WHERE i.organization_id=$1 AND i.project_id=p.project_id AND i.workflow_state_name IS NULL LIMIT $5
  ) i
 ), updated AS MATERIALIZED (
- SELECT i.id,i.project_id FROM issues i WHERE i.organization_id=$1 AND i.native_updated_at>=$3 ORDER BY i.native_updated_at DESC,i.id DESC LIMIT $5
+ SELECT i.id,i.project_id FROM issues i WHERE i.organization_id=$1 AND i.project_id=ANY($2::text[]) AND i.native_updated_at>=$3 ORDER BY i.native_updated_at DESC,i.id DESC LIMIT $5
 ), active AS MATERIALIZED (
- SELECT e.project_id,e.work_item_id FROM collaboration_events e WHERE e.organization_id=$1 AND e.recorded_at>=$3 AND e.recorded_at<$4 ORDER BY e.recorded_at DESC,e.id DESC LIMIT $5
+ SELECT e.project_id,e.work_item_id FROM collaboration_events e WHERE e.organization_id=$1 AND e.project_id=ANY($2::text[]) AND e.type IN ('workflow.transitioned','scheduler.decision') AND e.recorded_at>=$3 AND e.recorded_at<$4 ORDER BY e.recorded_at DESC,e.id DESC LIMIT $5
 ), keyed AS (
  SELECT id FROM open
- UNION SELECT id FROM updated WHERE project_id=ANY($2::text[])
- UNION SELECT i.id FROM (SELECT DISTINCT project_id,work_item_id FROM active WHERE project_id=ANY($2::text[])) a CROSS JOIN LATERAL (
+ UNION SELECT id FROM updated
+ UNION SELECT i.id FROM (SELECT DISTINCT project_id,work_item_id FROM active) a CROSS JOIN LATERAL (
   SELECT i.id FROM issues i WHERE i.organization_id=$1 AND i.project_id=a.project_id AND i.native_id=a.work_item_id LIMIT 1
  ) i
 )

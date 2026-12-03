@@ -4759,6 +4759,15 @@ type ReportEventFact struct {
 	ActivityNoChangeStatus  string
 }
 
+type ReportShippedRollup struct {
+	OrganizationID tracker.OrganizationID
+	ProjectID      tracker.ProjectID
+	Shipped1h      int32
+	Shipped4h      int32
+	Shipped24h     int32
+	RefreshedAt    time.Time
+}
+
 type ReportUsageCurrent struct {
 	OrganizationID tracker.OrganizationID
 	SourceKey      string

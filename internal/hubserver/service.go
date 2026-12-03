@@ -667,6 +667,7 @@ func (s *Service) ReadModelMaintenanceFeatures() []hubmaintenance.Feature {
 		s.HealthPageMaintenanceFeature(),
 		s.ProjectPageMaintenanceFeature(),
 		s.UsageMaintenanceFeature(),
+		s.ReportRollupMaintenanceFeature(),
 		{Name: "github-intake", Bytes: 64 << 20, Step: func(ctx context.Context, selected hubmaintenance.Tenant, _ hubmaintenance.Budget) (hubmaintenance.Outcome, error) {
 			if err := hubmaintenance.RequireTenant(ctx, selected); err != nil {
 				return hubmaintenance.Outcome{}, err

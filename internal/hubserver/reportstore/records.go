@@ -25,6 +25,8 @@ type OverviewQuery struct {
 	Projects          []tracker.ProjectID
 	Principal         string
 	ActivityWorkItems []tracker.NativeWorkItemID
+	AttemptIDs        []string
+	AttemptIDsKnown   bool
 	From              time.Time
 	Split             time.Time
 	To                time.Time
@@ -399,4 +401,21 @@ type PendingUsageAttempt struct {
 
 type UsageReplayReader interface {
 	NextPendingUsageAttempt(context.Context, tracker.ProjectID, string) (PendingUsageAttempt, error)
+}
+
+type ShippedRollup struct {
+	ProjectID   tracker.ProjectID
+	Shipped1h   int
+	Shipped4h   int
+	Shipped24h  int
+	RefreshedAt time.Time
+}
+
+type RollupReader interface {
+	ListReportShippedRollups(context.Context, []tracker.ProjectID) ([]ShippedRollup, error)
+	ListActiveReportProjects(context.Context, int) ([]tracker.ProjectID, error)
+}
+
+type RollupWriter interface {
+	RefreshReportShippedRollup(context.Context, tracker.ProjectID, time.Time) error
 }

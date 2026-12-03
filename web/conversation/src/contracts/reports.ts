@@ -291,3 +291,25 @@ export const OrganizationReports = Schema.Struct({
   completed_by: Schema.Array(ProductivityActor),
 });
 export type OrganizationReports = typeof OrganizationReports.Type;
+
+export const ReportShippedProject = Schema.Struct({
+  project_id: Schema.String,
+  shipped_1h: Schema.Number,
+  shipped_4h: Schema.Number,
+  shipped_24h: Schema.Number,
+  paused: Schema.optional(Schema.Boolean),
+  refreshed_at: Schema.optional(Schema.String),
+});
+export type ReportShippedProject = typeof ReportShippedProject.Type;
+
+export const ReportShippedSummary = Schema.Struct({
+  organization_id: Schema.String,
+  projects: Schema.Array(ReportShippedProject),
+  totals: Schema.Struct({
+    shipped_1h: Schema.Number,
+    shipped_4h: Schema.Number,
+    shipped_24h: Schema.Number,
+  }),
+  refreshed_at: Schema.NullOr(Schema.String),
+});
+export type ReportShippedSummary = typeof ReportShippedSummary.Type;

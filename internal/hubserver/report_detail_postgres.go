@@ -57,6 +57,9 @@ func (s *Service) hostedReportsDetailPostgres(c echo.Context, credential hubapi.
 		return s.nativeAPIError(c, hubapi.NativeNotFound())
 	}
 	report, err := s.readPostgresHostedReport(ctx, credential, projects, w, filter, compare != "off")
+	if errors.Is(err, reportstore.ErrPopulationExceeded) {
+		return s.nativeAPIError(c, &hubapi.NativeError{Code: "report_population_too_large", Message: "Report population exceeds its bounded read limit; narrow the range or project", Status: http.StatusUnprocessableEntity, PublicMessage: true})
+	}
 	if err != nil {
 		s.config.Logger.Warn("read PostgreSQL report", "error", err)
 		return s.hostedJSONError(c, http.StatusServiceUnavailable, "Reports are temporarily unavailable")
@@ -66,12 +69,16 @@ func (s *Service) hostedReportsDetailPostgres(c echo.Context, credential hubapi.
 
 func (s *Service) readPostgresHostedReport(ctx context.Context, credential hubapi.APICredential, projects []string, w operatortool.AnalyticsWindow, filter reportsFilter, compare bool) (hostedReportsReport, error) {
 	prior := operatortool.AnalyticsWindow{From: w.From.Add(-w.To.Sub(w.From)), To: w.From, Bucket: w.Bucket}
+	queryFrom := prior.From
+	if !compare {
+		queryFrom = w.From
+	}
 	ids := projectIDs(projects)
 	priorities := make([]int, len(filter.Priorities))
 	for i, value := range filter.Priorities {
 		priorities[i] = mustAtoi(value)
 	}
-	query := reportstore.OverviewQuery{Projects: ids, Principal: reportPrincipal(credential), From: prior.From, Split: w.From, To: w.To, Limit: 5000, Filter: reportstore.Filter{Labels: filter.Labels, Priorities: priorities, Types: filter.Types, FiledBy: filter.FiledBy, Runners: filter.Runners, Models: filter.Models, Stages: filter.Stages}}
+	query := reportstore.OverviewQuery{Projects: ids, Principal: reportPrincipal(credential), From: queryFrom, Split: w.From, To: w.To, Limit: 5000, Filter: reportstore.Filter{Labels: filter.Labels, Priorities: priorities, Types: filter.Types, FiledBy: filter.FiledBy, Runners: filter.Runners, Models: filter.Models, Stages: filter.Stages}}
 	var openFacts []reportstore.OpenFact
 	var openFactsAvailable bool
 	var facts []reportstore.OverviewFact
@@ -107,11 +114,16 @@ func (s *Service) readPostgresHostedReport(ctx context.Context, credential hubap
 			openFactsAvailable = true
 		}
 		if attemptReader, ok := reader.(reportstore.AttemptReader); ok {
-			attempts, err = attemptReader.ReadAttemptFacts(ctx, reportstore.AttemptQuery{Projects: ids, Principal: query.Principal, From: prior.From, To: w.To, Filter: query.Filter, Limit: 50000})
+			attempts, err = attemptReader.ReadAttemptFacts(ctx, reportstore.AttemptQuery{Projects: ids, Principal: query.Principal, From: queryFrom, To: w.To, Filter: query.Filter, Limit: 50000})
 			attemptFactsAvailable = err == nil
 			if err != nil {
 				return err
 			}
+			query.AttemptIDs = make([]string, len(attempts))
+			for i, a := range attempts {
+				query.AttemptIDs[i] = a.AttemptID
+			}
+			query.AttemptIDsKnown = true
 		}
 		historyReader, ok := reader.(reportstore.HistoryReader)
 		if !ok {

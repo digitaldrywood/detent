@@ -55,7 +55,7 @@ import { hubPath } from "../../runtime/basePath.ts";
 import { WorkAttachment } from "../../contracts/workAttachments.ts";
 import { DiagnosticsReport, HealthFindingsRead } from "../../contracts/diagnostics.ts";
 import { ActivityReport, type ActivityFilters } from "../../contracts/activity.ts";
-import { OrganizationReports, ReportsFacets, ReportsReport, type ReportsCustomRange, type ReportsFilters, type ReportsRange } from "../../contracts/reports.ts";
+import { OrganizationReports, ReportsFacets, ReportsReport, ReportShippedSummary, type ReportsCustomRange, type ReportsFilters, type ReportsRange } from "../../contracts/reports.ts";
 import { clearBoardCache } from "../work/lib/boardStore.ts";
 
 type DecodeDiagnostic = { kind: "schema decode"; path: string; expected: string };
@@ -652,6 +652,8 @@ export function makeAccountApi(options: AccountApiOptions) {
     },
     reportOptions: (project: string, range: ReportsRange | ReportsCustomRange) =>
       send(ReportsFacets, "GET", `${base}/reports/options?${reportsQuery(project, range)}`),
+    reportShipped: () =>
+      send(ReportShippedSummary, "GET", `${base}/reports/shipped`),
     healthFindings: async (projects: readonly string[], options: { state?: "open" | "resolved"; since?: string } = {}): Promise<HealthFindingsRead> => {
       const reads = await Promise.all(projects.map(async (project) => {
         const items: HealthFindingsRead["items"][number][] = [];

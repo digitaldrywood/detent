@@ -40,13 +40,19 @@ func ReadReportUsage(ctx context.Context, tx pgcore.Transaction, query reportsto
 	if query.Limit < 1 || query.Limit > 100000 {
 		return nil, errors.New("invalid report usage limit")
 	}
-	attempts, err := ReadAttemptFacts(ctx, tx, reportstore.AttemptQuery{Projects: query.Projects, Principal: query.Principal, From: query.From, To: query.To, Filter: query.Filter, Limit: 50000}, now)
-	if err != nil {
-		return nil, err
+	ids := query.AttemptIDs
+	if !query.AttemptIDsKnown {
+		attempts, err := ReadAttemptFacts(ctx, tx, reportstore.AttemptQuery{Projects: query.Projects, Principal: query.Principal, From: query.From, To: query.To, Filter: query.Filter, Limit: 50000}, now)
+		if err != nil {
+			return nil, err
+		}
+		ids = make([]string, len(attempts))
+		for i, a := range attempts {
+			ids[i] = a.AttemptID
+		}
 	}
-	ids := make([]string, len(attempts))
-	for i, a := range attempts {
-		ids[i] = a.AttemptID
+	if len(ids) == 0 {
+		return []reportstore.UsageFact{}, nil
 	}
 	rows, err := tx.DB.Query(ctx, `WITH usage AS (
  SELECT u.organization_id,u.project_id,u.attempt_id,u.period,u.provider,u.model,u.input,u.cached_input,u.output,u.cost_estimate,coalesce(u.currency,c.currency) AS currency FROM report_usage_current u JOIN cost_sources c ON c.organization_id=u.organization_id AND c.source_key=u.source_key WHERE u.organization_id=$1 AND u.attempt_id=ANY($2::text[]) AND (u.usage_kind IS DISTINCT FROM 'cumulative' OR NOT EXISTS(SELECT 1 FROM attempt_usage active WHERE active.organization_id=u.organization_id AND active.attempt_id=u.attempt_id AND active.provider=u.provider AND active.model=u.model))
@@ -167,13 +173,19 @@ func RefreshReportUsage(ctx context.Context, tx pgcore.Transaction, records []bi
 }
 
 func ReadReportUsageCoverage(ctx context.Context, tx pgcore.Transaction, query reportstore.OverviewQuery, now time.Time) (bool, error) {
-	attempts, err := ReadAttemptFacts(ctx, tx, reportstore.AttemptQuery{Projects: query.Projects, Principal: query.Principal, From: query.From, To: query.To, Filter: query.Filter, Limit: 50000}, now)
-	if err != nil {
-		return false, err
+	ids := query.AttemptIDs
+	if !query.AttemptIDsKnown {
+		attempts, err := ReadAttemptFacts(ctx, tx, reportstore.AttemptQuery{Projects: query.Projects, Principal: query.Principal, From: query.From, To: query.To, Filter: query.Filter, Limit: 50000}, now)
+		if err != nil {
+			return false, err
+		}
+		ids = make([]string, len(attempts))
+		for i, a := range attempts {
+			ids[i] = a.AttemptID
+		}
 	}
-	ids := make([]string, len(attempts))
-	for i, a := range attempts {
-		ids[i] = a.AttemptID
+	if len(ids) == 0 {
+		return true, nil
 	}
 	rows, err := tx.DB.Query(ctx, `WITH sources AS MATERIALIZED(SELECT c.source_key,c.resource_id,c.revision FROM cost_sources c WHERE c.organization_id=$1 AND c.bucket='runner_api' AND c.resource_id=ANY($2::text[]) ORDER BY c.resource_id,c.source_key LIMIT 100001)
  SELECT c.resource_id,u.complete AND u.revision=c.revision AND a.usage_pending_sequence=0 AND (u.usage_kind IS NOT NULL OR NOT EXISTS(SELECT 1 FROM attempt_usage active WHERE active.organization_id=u.organization_id AND active.attempt_id=u.attempt_id AND active.provider=u.provider AND active.model=u.model AND active.usage_sequence>0)) FROM sources c CROSS JOIN LATERAL (SELECT a.usage_pending_sequence FROM native_attempts a WHERE a.organization_id=$1 AND a.id=c.resource_id LIMIT 1) a LEFT JOIN report_usage_current u ON u.organization_id=$1 AND u.source_key=c.source_key`, tx.Organization, ids)
