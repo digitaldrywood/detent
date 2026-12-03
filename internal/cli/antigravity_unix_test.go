@@ -28,27 +28,27 @@ func TestProbeRunnerProviderAuthAntigravity(t *testing.T) {
 	}{
 		{name: "signed in", signedIn: true, home: true, want: true},
 		{name: "signed out", home: true},
-		{name: "missing home"},
+		{name: "inherited home signed in", signedIn: true, want: true},
+		{name: "inherited home signed out"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var options workflowconfig.BackendOptions
-			if test.home {
-				home := t.TempDir()
-				if test.signedIn {
-					if err := os.WriteFile(filepath.Join(home, "signed-in"), nil, 0o600); err != nil {
-						t.Fatal(err)
-					}
+			home := t.TempDir()
+			if test.signedIn {
+				if err := os.WriteFile(filepath.Join(home, "signed-in"), nil, 0o600); err != nil {
+					t.Fatal(err)
 				}
+			}
+			if test.home {
 				if err := yaml.Unmarshal([]byte("home: "+home), &options); err != nil {
 					t.Fatal(err)
 				}
+			} else {
+				t.Setenv("HOME", home)
 			}
 			backend := workflowconfig.AgentBackend{ID: "agy", Kind: workflowconfig.AgentBackendAntigravity, Command: script, Options: options}
 			if got := probeRunnerProviderAuth(t.Context(), backend); got != test.want {
 				t.Fatalf("probeRunnerProviderAuth = %v, want %v", got, test.want)
-			}
-			if !test.home {
-				return
 			}
 			err := probeBackendSignIn(t.Context(), backend)
 			if test.want != (err == nil) {

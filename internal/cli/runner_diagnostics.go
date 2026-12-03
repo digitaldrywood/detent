@@ -163,7 +163,7 @@ func probeRunnerProviderAuth(ctx context.Context, backend workflowconfig.AgentBa
 		}
 		return json.Unmarshal(output.data, &status) == nil && status.LoggedIn
 	case workflowconfig.AgentBackendAntigravity:
-		return backend.AntigravityOptions().Home != "" && probeBackendSignIn(ctx, backend) == nil
+		return probeBackendSignIn(ctx, backend) == nil
 	default:
 		return false
 	}
