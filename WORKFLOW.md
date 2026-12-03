@@ -78,6 +78,7 @@ Every change gets independent review and a per-change security audit bound to it
 
 - A failure and a pass on the same head and tree are a flaky test, a High defect under INV-19. Report it as a finding starting "INV-19 High flaky test" with both receipt IDs and the failing test. When the flaky test exercises source this change adds or modifies it is p1 and blocks; otherwise it is a pre-existing defect reported at p2 without blocking an otherwise passing candidate.
 - Do not demand documentation-text tests or a visual attachment for a documentary criterion.
+- Enforce INV-24: never demand out-of-scope OS sandboxes, security boundaries, monitors, watchdogs, or hypothetical threat-model restrictions on an issue that did not ask for them, and never force sandboxing or environment stripping onto `native-trusted` execution. File a Backlog issue for a human instead.
 - Rework cannot recover evidence that was never retained. Do not report in_progress or blocked only because a review asks to diagnose a historical failure whose output is truncated or gone: when worker-owned checks pass, report complete, name the receipt and the missing evidence, and let the next independent review assess it.
 
 ## Progress Review

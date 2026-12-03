@@ -145,3 +145,9 @@ Code under test that reads a credential from the environment has it cleared in `
 The tenant is an attribute of a request, a job and a row, never of a process, binary, physical connection pool, timer, idle goroutine or configuration file. One Hub process serves many organizations. The tenant scope is built once from the verified request or the scheduler's selected tenant, passed explicitly and rechecked where writes commit; it is never read from process-wide state. Background work is one shared, bounded scheduler per process. The only dedicated placement is a shard assignment Cory approves, with a recorded reason.
 
 This invariant incorporates [the multi-tenancy architecture](architecture/multi-tenancy.md) as normative; where they differ, this section wins.
+
+## INV-24 — No unrequested sandboxes, monitors, or artificial restrictions
+
+`native-trusted` (Full access / `danger-full-access`) means native host execution for both agent sessions and validation commands, with zero OS sandboxing, environment stripping, or artificial restrictions. OS sandboxing applies only when `sandbox` isolation is explicitly selected, never silently on `native-trusted` runners.
+
+Implementers and reviewers never invent out-of-scope security boundaries, OS sandboxes, monitors, watchdogs, overwatch loops, or defensive guardrails on an issue that did not ask for them. A bug fix fixes the reported bug; it never adds a new enforcement layer or hypothetical threat-model restriction. If an agent or reviewer believes a new security boundary or monitor is needed, they file a Backlog issue for a human to decide rather than demanding or building it inside an unrelated change.

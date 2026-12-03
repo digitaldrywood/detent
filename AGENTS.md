@@ -111,6 +111,7 @@ Follow [docs/invariants.md](docs/invariants.md). It is short; read it whole. Inv
 - [INV-19](docs/invariants.md#inv-19--no-flaky-tests): a test that passes and fails on the same commit is a High defect. Fix its cause or delete it; never retry, wait longer, skip or quarantine it.
 - [INV-20](docs/invariants.md#inv-20--sql-never-reads-or-writes-inside-stored-json): SQL never reads or writes inside stored JSON; filtered, joined, ordered, aggregated, projected or updated fields are typed columns. Add no JSON query uses, migrate edited ones, and lower the enforcement baseline when calls are removed.
 - [INV-21](docs/invariants.md#inv-21--designs-hold-at-ten-thousand-tenants-and-runners): judge every design at 10,000 tenants and 10,000 runners. Request work is bounded by the request and periodic work by a fixed per-tick budget; shared locks are never held across per-item network calls or object walks; fleet traffic is jittered. State the cost at that scale in the Change description for hot paths, shared locks and periodic jobs.
+- [INV-24](docs/invariants.md#inv-24--no-unrequested-sandboxes-monitors-or-artificial-restrictions): `native-trusted` runs natively on the host for both agent sessions and validation commands with zero OS sandboxing or environment stripping. Never invent or demand out-of-scope sandboxes, security boundaries, monitors, watchdogs, or overwatch loops inside an unrelated issue; file a Backlog issue for a human instead.
 
 ## Tests
 
