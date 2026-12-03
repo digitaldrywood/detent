@@ -230,11 +230,6 @@ PY
     printf 'Landing targets (%s) built successfully.\n' "${make_targets[*]}"
 fi
 if [ "${#test_packages[@]}" -gt 0 ]; then
-    sorted_packages=()
-    while IFS= read -r package; do
-        sorted_packages+=("$package")
-    done < <(printf '%s\n' "${test_packages[@]}" | sort -u)
-    test_packages=("${sorted_packages[@]}")
     landing_stage="build Go packages"
     go build -p "$procs" ./...
     printf 'Landing test packages: %s\n' "${test_packages[*]}"
