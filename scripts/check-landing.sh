@@ -11,6 +11,14 @@ export GOMAXPROCS="$procs"
 GOTOOLCHAIN=$(awk '$1 == "toolchain" {print $2}' go.mod)
 export GOTOOLCHAIN=${GOTOOLCHAIN:-auto}
 
+if [[ -n ${TMPDIR:-} && ${HOME:-} == "$TMPDIR" && -n ${DETENT_GO_BUDGET_DIR:-} ]]; then
+    budget_flag="-toolexec=$DETENT_GO_BUDGET_DIR/bin/detent-go-budget"
+    case ${GOFLAGS:-} in
+        "$budget_flag") export GOFLAGS= ;;
+        *" $budget_flag") export GOFLAGS="${GOFLAGS%" $budget_flag"}" ;;
+    esac
+fi
+
 head=$(git rev-parse --verify 'HEAD^{commit}')
 base_head=$(git rev-parse --verify "${base_ref}^{commit}")
 if ! base=$(git merge-base --all "$base_head" "$head"); then
