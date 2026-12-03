@@ -26,7 +26,7 @@ func buildCacheSandbox(ctx context.Context, cmd *exec.Cmd, boundaries []buildCac
 		 SYS_semsys SYS_semctl SYS_semget SYS_semop SYS_shmsys SYS_shmat SYS_shmctl SYS_shmdt SYS_shmget SYS_sem_open
 		 SYS_link SYS_linkat))
 		(deny sysctl-read)
-		(allow sysctl-read (sysctl-name-prefix "hw.") (sysctl-name "kern.ostype" "kern.osrelease" "kern.osversion" "kern.argmax"))
+		(allow sysctl-read (sysctl-name-prefix "hw.") (sysctl-name "kern.ostype" "kern.osrelease" "kern.osversion" "kern.version" "kern.hostname" "kern.argmax"))
 		(deny mach-lookup mach-register)
 		(allow mach-lookup (global-name
 		 "com.apple.system.opendirectoryd.libinfo"
@@ -63,7 +63,14 @@ func buildCacheSandbox(ctx context.Context, cmd *exec.Cmd, boundaries []buildCac
 		allowTraversal(dir)
 		profile.WriteString("(allow file-read* file-map-executable (subpath " + strconv.Quote(dir) + "))")
 	}
-	for _, file := range []string{"/var", "/private/var/db/xcode_select_link", "/Library/Preferences/com.apple.dt.Xcode.plist", "/private/etc/hosts", "/private/etc/resolv.conf", "/private/etc/localtime", "/private/etc/ssl/cert.pem", "/opt/homebrew/etc/ca-certificates/cert.pem"} {
+	for _, file := range []string{
+		"/var", "/private/var/db/xcode_select_link", "/Library/Preferences/com.apple.dt.Xcode.plist",
+		"/private/etc/hosts", "/private/etc/resolv.conf", "/private/etc/localtime",
+		"/private/etc/ssl/cert.pem", "/private/etc/ssl/openssl.cnf",
+		"/opt/homebrew/etc/ca-certificates/cert.pem",
+		"/opt/homebrew/etc/openssl@3/openssl.cnf", "/opt/homebrew/etc/openssl@4/openssl.cnf",
+		"/usr/local/etc/openssl@3/openssl.cnf", "/usr/local/etc/openssl@4/openssl.cnf",
+	} {
 		allowTraversal(file)
 		profile.WriteString("(allow file-read* (literal " + strconv.Quote(file) + "))")
 	}

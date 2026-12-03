@@ -637,3 +637,25 @@ func TestBuildCacheSandboxAllowsActiveXcodeSelect(t *testing.T) {
 		t.Fatalf("sandboxed xcode-select -p = %q is not an accessible directory: %v", gotDir, err)
 	}
 }
+
+func TestBuildCacheSandboxAllowsNodeOSAndCrypto(t *testing.T) {
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node unavailable")
+	}
+
+	cmd := exec.CommandContext(t.Context(), nodePath, "-e", `const os = require("node:os"); const crypto = require("node:crypto"); console.log(os.type(), os.release(), crypto.createHash("sha256").update("ok").digest("hex"));`)
+	cmd.Dir = t.TempDir()
+	closeSandbox, err := IsolateBuildCache(t.Context(), cmd, "", "", "", "", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = closeSandbox() })
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("sandboxed node failed: %v\n%s", err, out)
+	}
+	if !strings.HasPrefix(strings.TrimSpace(string(out)), "Darwin ") {
+		t.Fatalf("unexpected sandboxed node output: %q", out)
+	}
+}
