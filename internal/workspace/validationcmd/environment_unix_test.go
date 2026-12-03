@@ -25,7 +25,7 @@ func TestMain(m *testing.M) {
 }
 
 func TestLocalGitVersionReceiptsDoNotBindShellStartup(t *testing.T) {
-
+	gitfixture.ClearManagedGoEnvironment(t)
 	bash, err := exec.LookPath("bash")
 	if err != nil {
 		t.Fatal("Bash is required for the shell startup fixture")
@@ -70,7 +70,7 @@ func TestLocalGitVersionReceiptsDoNotBindShellStartup(t *testing.T) {
 }
 
 func TestLocalGitReviewCommandRerunsExternalRuntimeInputs(t *testing.T) {
-
+	gitfixture.ClearManagedGoEnvironment(t)
 	t.Setenv("CGO_ENABLED", "0")
 	fixture := filepath.Join(t.TempDir(), "runtime-input")
 	t.Setenv("DETENT_RUNTIME_FIXTURE", fixture)
