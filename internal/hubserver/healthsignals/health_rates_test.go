@@ -363,11 +363,15 @@ func TestHealthRateBoundaries(t *testing.T) {
 			stalled(p, healthStallMinimum)
 		}, false},
 		{"throughput floor waiting work without landings", "throughput_collapse", func(p *RateProject) {
-			*p = RateProject{ID: "project"}
+			*p = RateProject{ID: "project", Candidates: 1}
 			p.Timelines = append(p.Timelines, ResidenceTimeline{Issue: ResidenceIssue{ID: "gated"}, State: "Todo", Entered: now.Add(-LongWindow)})
 		}, true},
+		{"throughput floor no runnable candidates", "throughput_collapse", func(p *RateProject) {
+			*p = RateProject{ID: "project", Candidates: 0}
+			p.Timelines = append(p.Timelines, ResidenceTimeline{Issue: ResidenceIssue{ID: "gated"}, State: "Todo", Entered: now.Add(-LongWindow)})
+		}, false},
 		{"throughput floor recent waiting work", "throughput_collapse", func(p *RateProject) {
-			*p = RateProject{ID: "project"}
+			*p = RateProject{ID: "project", Candidates: 1}
 			p.Timelines = append(p.Timelines, ResidenceTimeline{Issue: ResidenceIssue{ID: "gated"}, State: "Todo", Entered: now.Add(-LongWindow + time.Nanosecond)})
 		}, false},
 		{"throughput floor parked work", "throughput_collapse", func(p *RateProject) {
