@@ -89,6 +89,12 @@ func buildCacheSandbox(ctx context.Context, cmd *exec.Cmd, boundaries []buildCac
 	for _, dir := range systemMounts {
 		args = append(args, "--ro-bind-try", dir, dir)
 	}
+	if home, err := os.UserHomeDir(); err == nil {
+		for _, root := range []string{".local/share/detent/toolchains", ".local/share/detent-toolchains", "go/bin"} {
+			dir := filepath.Join(home, root)
+			args = append(args, "--ro-bind-try", dir, dir)
+		}
+	}
 	for _, file := range []string{"/etc/hosts", "/etc/nsswitch.conf", "/etc/resolv.conf",
 		"/etc/ld.so.cache", "/etc/localtime", "/etc/os-release",
 		"/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/cert.pem", "/etc/pki/tls/certs/ca-bundle.crt",
