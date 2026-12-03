@@ -46,17 +46,24 @@ func buildCacheSandbox(ctx context.Context, cmd *exec.Cmd, boundaries []buildCac
 			}
 		}
 	}
-	for _, dir := range []string{
+	readOnlyDirs := []string{
 		"/System/Library", "/private/var/select", "/usr/bin", "/usr/sbin", "/usr/lib", "/usr/libexec", "/usr/include", "/usr/share", "/bin", "/sbin",
 		"/usr/local/bin", "/usr/local/go", "/usr/local/lib", "/usr/local/include", "/usr/local/share",
 		"/Library/Developer/CommandLineTools",
 		"/Applications/Xcode.app/Contents/Developer",
 		"/opt/homebrew/bin", "/opt/homebrew/sbin", "/opt/homebrew/lib", "/opt/homebrew/Cellar", "/opt/homebrew/opt", "/opt/homebrew/share",
-	} {
+	}
+	readOnlyDirs = append(readOnlyDirs, darwinDeveloperDirs("/private/var/select/developer_dir", "/private/var/db/xcode_select_link")...)
+	seenDirs := make(map[string]struct{}, len(readOnlyDirs))
+	for _, dir := range readOnlyDirs {
+		if _, seen := seenDirs[dir]; seen {
+			continue
+		}
+		seenDirs[dir] = struct{}{}
 		allowTraversal(dir)
 		profile.WriteString("(allow file-read* file-map-executable (subpath " + strconv.Quote(dir) + "))")
 	}
-	for _, file := range []string{"/private/etc/hosts", "/private/etc/resolv.conf", "/private/etc/localtime", "/private/etc/ssl/cert.pem", "/opt/homebrew/etc/ca-certificates/cert.pem"} {
+	for _, file := range []string{"/var", "/private/var/db/xcode_select_link", "/Library/Preferences/com.apple.dt.Xcode.plist", "/private/etc/hosts", "/private/etc/resolv.conf", "/private/etc/localtime", "/private/etc/ssl/cert.pem", "/opt/homebrew/etc/ca-certificates/cert.pem"} {
 		allowTraversal(file)
 		profile.WriteString("(allow file-read* (literal " + strconv.Quote(file) + "))")
 	}
@@ -109,6 +116,10 @@ func buildCacheSandbox(ctx context.Context, cmd *exec.Cmd, boundaries []buildCac
 		}
 	}
 	profile.WriteString("(deny syscall-unix (syscall-number SYS_setrlimit))")
+	const commandLineToolsDir = "/Library/Developer/CommandLineTools"
+	if info, err := os.Stat(commandLineToolsDir); err == nil && info.IsDir() {
+		setDefaultEnv(cmd, "DEVELOPER_DIR", commandLineToolsDir)
+	}
 	const launch = `set -eu; ulimit -u "$1"; shift; exec "$@"`
 	wrapCacheSandbox(cmd, "/bin/sh", []string{"/bin/sh", "-c", launch, "validation-process-limit",
 		strconv.FormatUint(processLimit, 10), path, "-p", profile.String()})
@@ -130,4 +141,43 @@ func validationProcessLimit() (uint64, error) {
 		return 0, errors.New("insufficient account process capacity for validation")
 	}
 	return limit - reserve, nil
+}
+
+func darwinDeveloperDirs(links ...string) []string {
+	var dirs []string
+	seen := make(map[string]struct{}, len(links))
+	for _, link := range links {
+		target, err := filepath.EvalSymlinks(link)
+		if err != nil || target == "" {
+			continue
+		}
+		info, err := os.Stat(target)
+		if err != nil || !info.IsDir() {
+			continue
+		}
+		if filepath.Base(target) == "Developer" && filepath.Base(filepath.Dir(target)) == "Contents" && strings.HasSuffix(filepath.Dir(filepath.Dir(target)), ".app") {
+			target = filepath.Dir(target)
+		}
+		if _, dup := seen[target]; dup {
+			continue
+		}
+		seen[target] = struct{}{}
+		dirs = append(dirs, target)
+	}
+	return dirs
+}
+
+func setDefaultEnv(cmd *exec.Cmd, key, value string) {
+	prefix := key + "="
+	if cmd.Env == nil {
+		cmd.Env = os.Environ()
+	}
+	for _, entry := range cmd.Env {
+		if strings.HasPrefix(entry, prefix) {
+			if strings.TrimSpace(strings.TrimPrefix(entry, prefix)) != "" {
+				return
+			}
+		}
+	}
+	cmd.Env = append(cmd.Env, prefix+value)
 }
