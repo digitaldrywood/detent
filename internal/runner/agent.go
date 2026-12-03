@@ -3248,13 +3248,15 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 			resume := AgentResume{ThreadID: turnResult.ThreadID, SessionID: turnResult.SessionID}
 			cleanupWorkspace, err = r.prepareExecutionCompletion(afterRunCtx, req, runWorkspace, info, workspaceIssue, resume, result.TurnStarted)
 			var repair *sourceRepair
-			if turnErr == nil && errors.As(err, &repair) && (repair.incomplete == nil || sourceBudgetRemaining(ctx) != 0 && !agentResumeEmpty(resume)) {
+			if turnErr == nil && errors.As(err, &repair) && (repair.incomplete == nil || sourceBudgetRemaining(ctx) != 0) {
 				err = errors.Join(executionCancellation(req), context.Cause(ctx), req.Execution.Validate(ctx))
-				if err == nil {
-					if resumeErr := verifyAgentResume(ctx, backend, processRequest, resume); errors.Is(resumeErr, ErrAgentResumeUnsupported) {
-						resume = AgentResume{}
-					} else {
-						err = resumeErr
+				if err == nil && !agentResumeEmpty(resume) {
+					if verifyAgentResume(ctx, backend, processRequest, resume) != nil {
+						if ctx.Err() != nil {
+							err = context.Cause(ctx)
+						} else {
+							resume = AgentResume{}
+						}
 					}
 				}
 				var correctionPrompt string
@@ -3304,7 +3306,7 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 				resume := AgentResume{ThreadID: turnResult.ThreadID, SessionID: turnResult.SessionID}
 				iteration, ok := req.Execution.(NativeSourceIterationExecution)
 				switch {
-				case !ok || agentResumeEmpty(resume):
+				case !ok:
 					if feedback != "" {
 						turnErr = fmt.Errorf("%w: implementation session cannot resume review fixes", ErrNativeRecoveryRequired)
 					}
@@ -3320,13 +3322,14 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 					}
 					if turnErr == nil && (assessment.NextPhase == "implement" || !req.phaseReceipts && feedback != "") {
 						expected := tracker.NativeChangeReference{ChangeID: change.ChangeID, VersionID: change.VersionID, HeadSHA: change.HeadSHA}
-						resumeErr := verifyAgentResume(ctx, backend, processRequest, resume)
-						if resumeErr != nil && !errors.Is(resumeErr, ErrAgentResumeUnsupported) {
-							turnErr = resumeErr
-						} else {
-							if errors.Is(resumeErr, ErrAgentResumeUnsupported) {
+						if !agentResumeEmpty(resume) && verifyAgentResume(ctx, backend, processRequest, resume) != nil {
+							if ctx.Err() != nil {
+								turnErr = context.Cause(ctx)
+							} else {
 								resume = AgentResume{}
 							}
+						}
+						if turnErr == nil {
 							if err := iteration.PrepareSourceIteration(ctx, expected); err != nil {
 								turnErr = err
 							} else {
