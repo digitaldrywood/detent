@@ -17,10 +17,11 @@ import (
 
 type roundVerdictTestExecution struct {
 	*testExecution
+	previous *progresscheck.RoundVerdict
 }
 
-func (roundVerdictTestExecution) LatestRoundVerdict(context.Context) (*progresscheck.RoundVerdict, error) {
-	return nil, nil
+func (e roundVerdictTestExecution) LatestRoundVerdict(context.Context) (*progresscheck.RoundVerdict, error) {
+	return e.previous, nil
 }
 
 func (roundVerdictTestExecution) RecordRoundVerdict(context.Context, progresscheck.RoundInput) error {
@@ -234,4 +235,52 @@ func TestRoundVerdict(t *testing.T) {
 	t.Run("assess_never_blocks_on_machine_or_review_failure", testAssessRoundNeverBlocksOnMachineOrReviewFailure)
 	t.Run("is_source_fixable_finalization_error", testIsSourceFixableFinalizationError)
 	t.Run("format_attempt_history_and_blocked_detail", testFormatAttemptHistoryAndBlockedDetail)
+	t.Run("repeated_no_change_refusal_across_base_updates", testRepeatedNoChangeRefusalAcrossBaseUpdates)
+}
+
+func testRepeatedNoChangeRefusalAcrossBaseUpdates(t *testing.T) {
+	const (
+		firstBase = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		firstTree = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		laterBase = "cccccccccccccccccccccccccccccccccccccccc"
+		laterTree = "dddddddddddddddddddddddddddddddddddddddd"
+	)
+	agent := &roundVerdictTestAgent{response: `{"action":"continue","next_phase":"implement","reason":"Recheck acceptance on the current base."}`}
+	ws := roundVerdictTestWorkspace{fakeWorkspaceBackend: &fakeWorkspaceBackend{}, head: firstBase, tree: firstTree}
+	r, err := NewRunner(Dependencies{
+		Workflow:  config.Workflow{Config: config.Default(), Prompt: "Complete the issue"},
+		Workspace: ws, AgentBackend: agent,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	execution := &roundVerdictTestExecution{testExecution: &testExecution{}}
+	req := RunRequest{Mode: RunModeImplement, Execution: execution, phaseReceipts: true}
+	change := &NativeChange{
+		HeadSHA: firstBase, NoChange: &tracker.NativeNoChangeCompletion{VerifiedSHA: firstBase},
+		VersionCode: workspace.LandRefusalBaseMoved, VersionError: "the no-change verification base advanced",
+	}
+	result := RunResult{NativeChange: change}
+	_, first, err := r.assessRound(t.Context(), execution, req, ws, workspace.Info{}, workspace.Issue{}, "implement", "", result, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Phase != "acceptance" || first.FailureSignature == "" || first.Action != progresscheck.RoundContinue {
+		t.Fatalf("first refusal did not authorize a recheck and record its cause: %+v", first)
+	}
+	workflow, _, _, _ := r.runtimeSnapshot()
+	execution.previous = &progresscheck.RoundVerdict{RoundInput: first, PolicyID: workflow.Config.Policy.ID}
+	ws.head, ws.tree = laterBase, laterTree
+	change.HeadSHA, change.NoChange.VerifiedSHA = laterBase, laterBase
+	agent.response = `{"action":"blocked","reason":"The same freshness refusal recurred after rechecking on the newer source."}`
+	assessment, later, err := r.assessRound(t.Context(), execution, req, ws, workspace.Info{}, workspace.Issue{}, "implement", "", result, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if later.HeadSHA != laterBase || later.TreeSHA != laterTree || later.FailureSignature != first.FailureSignature {
+		t.Fatalf("later refusal lost its identity on the newer source: %+v", later)
+	}
+	if !strings.Contains(agent.prompt, "Repeated no-change base freshness refusal.") || assessment.Action != progresscheck.RoundBlocked || later.Action != progresscheck.RoundBlocked {
+		t.Fatalf("judge did not receive repeated refusal evidence or could not stop the round: %+v\n%s", later, agent.prompt)
+	}
 }
