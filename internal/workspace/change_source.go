@@ -271,7 +271,21 @@ func changeSourceDiff(ctx context.Context, dir, base, head string) (string, erro
 	return changesource.Diff(ctx, dir, base, head)
 }
 func CaptureChangeSource(ctx context.Context, dir, base, head string) (tracker.ChangeSourceCapture, error) {
-	return changesource.Capture(ctx, dir, base, head)
+	git := func(ctx context.Context, args ...string) (string, error) {
+		return gitexec.Run(ctx, dir, args...)
+	}
+	git = withBlobRecovery(git, dir, nil, func(ctx context.Context) (func(), error) {
+		common, err := gitCommonDir(ctx, dir)
+		if err != nil {
+			return nil, fmt.Errorf("locate object store: %w", err)
+		}
+		release, err := sourceOperationLockFor(common).acquire(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("lock object store: %w", err)
+		}
+		return release, nil
+	})
+	return changesource.CaptureWithGit(ctx, dir, base, head, git)
 }
 func VerifyChangeSource(ctx context.Context, source tracker.ChangeSource, bundle []byte) error {
 	return changesource.Verify(ctx, source, bundle)

@@ -10,7 +10,94 @@ import (
 	"testing"
 
 	"github.com/digitaldrywood/detent/internal/tracker"
+	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
 )
+
+func TestCaptureChangeSourceRepairsMissingBlob(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name      string
+		remove    bool
+		published bool
+		baseSide  bool
+	}{
+		{name: "local blob"},
+		{name: "missing local blob with remote copy", remove: true, published: true},
+		{name: "missing local blob without remote copy", remove: true},
+		{name: "deleted base blob with remote copy", remove: true, published: true, baseSide: true},
+		{name: "deleted base blob without remote copy", remove: true, baseSide: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			repo := initSourceRepo(t)
+			remote := initBareRemote(t)
+			runGit(t, repo, "remote", "add", "origin", remote)
+			runGit(t, repo, "push", "origin", "HEAD:refs/heads/main")
+			const contents = "intermediate revision\n"
+			writeFileDiffFile(t, repo, "revision.txt", contents)
+			runGit(t, repo, "add", "revision.txt")
+			runGit(t, repo, "commit", "-m", "add intermediate revision")
+			blob := strings.TrimSpace(runGit(t, repo, "rev-parse", "HEAD:revision.txt"))
+			base := strings.TrimSpace(runGit(t, repo, "rev-parse", "HEAD^"))
+			if test.baseSide {
+				base = strings.TrimSpace(runGit(t, repo, "rev-parse", "HEAD"))
+				if test.published {
+					runGit(t, repo, "push", "origin", "HEAD:refs/heads/main")
+				}
+				runGit(t, repo, "rm", "revision.txt")
+				runGit(t, repo, "commit", "-m", "delete base file")
+			} else {
+				writeFileDiffFile(t, repo, "revision.txt", "final revision\n")
+				runGit(t, repo, "commit", "-am", "final revision")
+			}
+			head := strings.TrimSpace(runGit(t, repo, "rev-parse", "HEAD"))
+			if test.published && !test.baseSide {
+				runGit(t, repo, "push", "origin", "HEAD:refs/heads/retained")
+			}
+			dir := filepath.Join(t.TempDir(), "worktree")
+			runGit(t, repo, "worktree", "add", "--detach", dir, head)
+			if test.remove {
+				removeFixtureBlob(t, dir, blob)
+			}
+			refs := runGit(t, repo, "show-ref")
+			capture, err := CaptureChangeSource(t.Context(), dir, base, head)
+			if test.remove && !test.published {
+				if err == nil || !strings.Contains(err.Error(), "restore required Git blob "+blob) || len(capture.Bundle) != 0 {
+					t.Fatalf("capture with unavailable blob = %d bytes, %v", len(capture.Bundle), err)
+				}
+			} else {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := runGit(t, dir, "cat-file", "blob", blob); got != contents {
+					t.Fatalf("blob contents = %q, want %q", got, contents)
+				}
+				if err := VerifyChangeSource(t.Context(), capture.Source, capture.Bundle); err != nil {
+					t.Fatal(err)
+				}
+				if test.baseSide && !strings.Contains(capture.Patch, "-"+contents) {
+					t.Fatalf("deletion patch does not contain the original bytes: %q", capture.Patch)
+				}
+			}
+			if got := runGit(t, repo, "show-ref"); got != refs {
+				t.Fatal("capture changed repository refs")
+			}
+		})
+	}
+}
+
+func removeFixtureBlob(t *testing.T, dir, oid string) {
+	t.Helper()
+	path := strings.TrimSpace(runGit(t, dir, "rev-parse", "--path-format=absolute", "--git-path", "objects/"+oid[:2]+"/"+oid[2:]))
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	_, err := gitexec.Run(t.Context(), dir, "cat-file", "blob", oid)
+	var failure *gitexec.CommandError
+	if !errors.As(err, &failure) || failure.ExitCode != 128 {
+		t.Fatalf("removed blob read = %v, want exit status 128", err)
+	}
+}
 
 func TestLocalGitChangeSourceRefusesUnverifiedRecovery(t *testing.T) {
 	t.Parallel()

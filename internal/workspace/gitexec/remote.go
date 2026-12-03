@@ -232,12 +232,16 @@ func VerifyPublicationRemoteFetchURL(ctx context.Context, path, remote, reposito
 }
 
 func VerifyRemoteFetchDestination(ctx context.Context, path, fetchRepo string) error {
+	return verifyRemoteFetchDestination(ctx, path, fetchRepo, RemoteFetchEnvironment())
+}
+
+func verifyRemoteFetchDestination(ctx context.Context, path, fetchRepo string, env []string) error {
 	var effectiveFetch string
 	if err := withPublicationGit(ctx, "", "", func(scratch string, _ publicationSource) error {
 		if _, cfgErr := withCommandEnvironment(ctx, scratch, IsolatedEnvironment(), true, "", RunCommand, "--git-dir="+scratch, "config", "remote.verify.url", fetchRepo); cfgErr != nil {
 			return redactRemoteError(cfgErr, fetchRepo)
 		}
-		out, resolveErr := withCommandEnvironment(ctx, scratch, RemoteFetchEnvironment(), true, "", RunCommand, "--git-dir="+scratch, "remote", "get-url", "verify")
+		out, resolveErr := withCommandEnvironment(ctx, scratch, env, true, "", RunCommand, "--git-dir="+scratch, "remote", "get-url", "verify")
 		if resolveErr != nil {
 			return redactRemoteError(resolveErr, fetchRepo)
 		}

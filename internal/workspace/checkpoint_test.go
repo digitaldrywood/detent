@@ -36,7 +36,7 @@ func checkpointFixture(t *testing.T) (*LocalGit, Issue, CheckpointPlan, string) 
 
 func TestCheckpointIntendedWork(t *testing.T) {
 	t.Parallel()
-	for _, work := range []string{"dirty", "unpushed", "already pushed", "deleted", "unchanged", "literal path", "inherited synthetic fixtures"} {
+	for _, work := range []string{"dirty", "unpushed", "already pushed", "deleted", "unchanged", "literal path", "inherited synthetic fixtures", "missing intermediate blob"} {
 		t.Run(work, func(t *testing.T) {
 			t.Parallel()
 			backend, _, plan, remote := checkpointFixture(t)
@@ -71,6 +71,14 @@ func TestCheckpointIntendedWork(t *testing.T) {
 			if work == "already pushed" {
 				runGit(t, plan.Info.Path, "push", "origin", "HEAD")
 			}
+			if work == "missing intermediate blob" {
+				runGit(t, plan.Info.Path, "commit", "-am", "intermediate revision")
+				oid := strings.TrimSpace(runGit(t, plan.Info.Path, "rev-parse", "HEAD:"+path))
+				runGit(t, plan.Info.Path, "push", "origin", "HEAD:refs/heads/retained")
+				checkpointWrite(t, plan.Info.Path, path, "final revision\n")
+				runGit(t, plan.Info.Path, "commit", "-am", "final revision")
+				removeFixtureBlob(t, plan.Info.Path, oid)
+			}
 			checkpointWrite(t, plan.Info.Path, "unrelated.txt", "keep unrelated staged work\n")
 			runGit(t, plan.Info.Path, "add", "unrelated.txt")
 			checkpointWrite(t, plan.Info.Path, ".env", "SECRET=private\n")
@@ -102,7 +110,7 @@ func TestCheckpointIntendedWork(t *testing.T) {
 
 func TestCheckpointRefusesUnsafePublication(t *testing.T) {
 	t.Parallel()
-	for _, failure := range []string{"unreviewed", "stale head", "different branch", "secret path", "secret content", "secret in old commit", "unapproved commit", "directory", "symlink", "path traversal", "lost lease", "lost lease before commit", "lost lease before push", "cancelled", "network unavailable", "remote advanced", "concurrent push", "hook rejected"} {
+	for _, failure := range []string{"unreviewed", "stale head", "different branch", "secret path", "secret content", "secret in old commit", "secret in recovered blob", "missing unpublished blob", "unapproved commit", "directory", "symlink", "path traversal", "lost lease", "lost lease before commit", "lost lease before push", "cancelled", "network unavailable", "remote advanced", "concurrent push", "hook rejected"} {
 		t.Run(failure, func(t *testing.T) {
 			t.Parallel()
 			backend, _, plan, remote := checkpointFixture(t)
@@ -111,6 +119,7 @@ func TestCheckpointRefusesUnsafePublication(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			guard := func(context.Context) error { return nil }
+			var wantError string
 			switch failure {
 			case "unreviewed":
 				selection.Reviewed = false
@@ -123,15 +132,28 @@ func TestCheckpointRefusesUnsafePublication(t *testing.T) {
 				checkpointWrite(t, plan.Info.Path, ".env", "secret")
 			case "secret content":
 				checkpointWrite(t, plan.Info.Path, "README.md", "-----BEGIN "+"PRIVATE KEY-----\n"+strings.Repeat("A", 32)+"\n")
-			case "secret in old commit", "unapproved commit":
+			case "secret in old commit", "secret in recovered blob", "missing unpublished blob", "unapproved commit":
 				path, content := "README.md", "-----BEGIN "+"PRIVATE KEY-----\n"+strings.Repeat("A", 32)+"\n"
 				if failure == "unapproved commit" {
 					path, content = "unrelated.txt", "not issue work"
+				}
+				if failure == "missing unpublished blob" {
+					content = "unpublished old revision\n"
 				}
 				checkpointWrite(t, plan.Info.Path, path, content)
 				runGit(t, plan.Info.Path, "add", path)
 				runGit(t, plan.Info.Path, "commit", "-m", "unreviewed work")
 				checkpointWrite(t, plan.Info.Path, path, "safe now")
+				if failure == "secret in recovered blob" || failure == "missing unpublished blob" {
+					oid := strings.TrimSpace(runGit(t, plan.Info.Path, "rev-parse", "HEAD:"+path))
+					wantError = "restore required Git blob " + oid
+					if failure == "secret in recovered blob" {
+						runGit(t, plan.Info.Path, "push", "origin", "HEAD:refs/heads/retained")
+						wantError = "possible credential in selected content"
+					}
+					runGit(t, plan.Info.Path, "commit", "-am", "safe revision")
+					removeFixtureBlob(t, plan.Info.Path, oid)
+				}
 				selection.HeadSHA = strings.TrimSpace(runGit(t, plan.Info.Path, "rev-parse", "HEAD"))
 			case "directory":
 				selection.Paths = []string{"."}
@@ -189,6 +211,9 @@ func TestCheckpointRefusesUnsafePublication(t *testing.T) {
 			_, err := backend.Checkpoint(ctx, plan, selection, guard, procgroup.Environment{})
 			if err == nil {
 				t.Fatal("unsafe checkpoint succeeded")
+			}
+			if wantError != "" && !strings.Contains(err.Error(), wantError) {
+				t.Fatalf("checkpoint error = %v, want %q", err, wantError)
 			}
 			remoteHead, _, readErr := remoteBranchHead(t.Context(), plan.Info.Path, remote, plan.Info.Branch)
 			if readErr != nil {

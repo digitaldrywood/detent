@@ -132,6 +132,7 @@ func TestLocalGitSeedReviewHead(t *testing.T) {
 }
 
 func TestLocalGitVerifyReviewTreeAfterSeeding(t *testing.T) {
+	gitfixture.ClearManagedGoEnvironment(t)
 	t.Setenv("CGO_ENABLED", "0")
 
 	source := gitfixture.SourceRepo(t)

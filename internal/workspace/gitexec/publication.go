@@ -234,6 +234,40 @@ func FetchCheckpoint(ctx context.Context, path, remote, commitSHA, ref string) (
 	return nil
 }
 
+func FetchBlob(ctx context.Context, path, remote, oid string, extraEnv []string) error {
+	if !ValidHead(oid) {
+		return errors.New("blob fetch requires a full object ID")
+	}
+	source, err := readPublicationMetadata(ctx, path, "")
+	if err != nil {
+		return err
+	}
+	objects, err := publicationObjects(source.common)
+	if err != nil {
+		return err
+	}
+	remoteEnv := remoteFetchEnvironment(append(os.Environ(), extraEnv...))
+	fetchURL, err := withCommandEnvironment(ctx, path, remoteEnv, true, "", RunCommand, "remote", "get-url", "--all", remote)
+	if err != nil {
+		return err
+	}
+	repository := strings.TrimSuffix(fetchURL, "\n")
+	if err := verifyRemoteFetchDestination(ctx, path, repository, remoteEnv); err != nil {
+		return err
+	}
+	return withPublicationScratch(ctx, source.format, func(scratch string) error {
+		env := append(remoteEnv, "GIT_OBJECT_DIRECTORY="+objects)
+		args := RemoteArgs("--git-dir="+scratch, "-c", "http.followRedirects=false", "-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "-c", "protocol.file.allow=always", "-c", "protocol.ssh.allow=always",
+			"-c", "core.alternateRefsCommand=true", "-c", "fetch.fsckObjects=true", "fetch", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance", "--no-recurse-submodules", "--", repository, oid)
+		_, err := withCommandEnvironment(ctx, path, env, true, "", RunCommand, args...)
+		var commandErr *CommandError
+		if errors.As(err, &commandErr) {
+			return commandErr.Err
+		}
+		return err
+	})
+}
+
 func redactRemoteError(err error, rawRepo string) error {
 	if err == nil || rawRepo == "" {
 		return err
@@ -293,7 +327,10 @@ func RunRemoteFetch(ctx context.Context, path string, args ...string) (string, e
 }
 
 func RemoteFetchEnvironment() []string {
-	source := os.Environ()
+	return remoteFetchEnvironment(os.Environ())
+}
+
+func remoteFetchEnvironment(source []string) []string {
 	env := make([]string, 0, len(source)+4)
 	for _, entry := range source {
 		upper := strings.ToUpper(entry)
@@ -421,10 +458,11 @@ func publicationObjects(common string) (string, error) {
 	return objects, nil
 }
 
-func withPublicationGit(ctx context.Context, path, owner string, use func(string, publicationSource) error) (err error) {
+func withPublicationGit(ctx context.Context, path, owner string, use func(string, publicationSource) error) error {
 	source := publicationSource{format: "sha1"}
 	var objects string
 	if path != "" {
+		var err error
 		source, err = readPublicationMetadata(ctx, path, owner)
 		if err != nil {
 			return err
@@ -434,6 +472,20 @@ func withPublicationGit(ctx context.Context, path, owner string, use func(string
 			return err
 		}
 	}
+	return withPublicationScratch(ctx, source.format, func(scratch string) error {
+		if objects != "" {
+			if err := os.WriteFile(filepath.Join(scratch, "objects", "info", "alternates"), []byte(objects+"\n"), 0o600); err != nil {
+				return err
+			}
+			if err := copyShallowBoundary(source.common, scratch); err != nil {
+				return err
+			}
+		}
+		return use(scratch, source)
+	})
+}
+
+func withPublicationScratch(ctx context.Context, format string, use func(string) error) (err error) {
 	scratch, err := Scratch()
 	if err != nil {
 		return err
@@ -443,18 +495,10 @@ func withPublicationGit(ctx context.Context, path, owner string, use func(string
 			err = errors.Join(err, fmt.Errorf("remove publication repository: %w", cleanupErr))
 		}
 	}()
-	if err := InitScratch(ctx, scratch, "--bare", "--object-format="+source.format); err != nil {
+	if err := InitScratch(ctx, scratch, "--bare", "--object-format="+format); err != nil {
 		return err
 	}
-	if objects != "" {
-		if err := os.WriteFile(filepath.Join(scratch, "objects", "info", "alternates"), []byte(objects+"\n"), 0o600); err != nil {
-			return err
-		}
-		if err := copyShallowBoundary(source.common, scratch); err != nil {
-			return err
-		}
-	}
-	return use(scratch, source)
+	return use(scratch)
 }
 
 const maxShallowBoundaryBytes = (64 + 1) * maxShallowBoundaryRecords
