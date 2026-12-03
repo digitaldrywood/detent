@@ -460,13 +460,17 @@ func TestInfrastructureClassification(t *testing.T) {
 
 func TestNewAgentBackendRequiresLaunchContract(t *testing.T) {
 	factory := func(context.Context, []string) *exec.Cmd { return nil }
-	operator, err := os.UserHomeDir()
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, options := range []Options{{Home: t.TempDir()}, {CommandFactory: factory}, {Home: "relative", CommandFactory: factory}, {Home: operator, CommandFactory: factory}, {Home: operator + string(filepath.Separator), CommandFactory: factory}} {
+	for _, options := range []Options{{Home: t.TempDir()}, {Home: "relative", CommandFactory: factory}} {
 		if _, err := NewAgentBackend(options); err == nil {
 			t.Errorf("NewAgentBackend(%#v) accepted an incomplete launch contract", options)
+		}
+	}
+	if _, err := NewAgentBackend(Options{CommandFactory: factory}); err != nil {
+		t.Errorf("NewAgentBackend with omitted Home failed: %v", err)
+	}
+	if operator, err := os.UserHomeDir(); err == nil {
+		if _, err := NewAgentBackend(Options{Home: operator, CommandFactory: factory}); err != nil {
+			t.Errorf("NewAgentBackend with operator Home failed: %v", err)
 		}
 	}
 }

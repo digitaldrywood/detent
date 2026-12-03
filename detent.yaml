@@ -71,6 +71,22 @@ dependencies:
 recovery:
 worker:
   allow_local_binding: true
+agents:
+  backends:
+    - id: codex
+      kind: codex
+      protocol: app-server
+      command: codex app-server
+    - id: antigravity
+      kind: antigravity
+      protocol: stream-json
+      command: agy
+    - id: claude
+      kind: claude_code
+      protocol: headless
+      command: claude
+      options:
+        permission_mode: bypassPermissions
 agent:
   max_turns: 20
   max_turn_duration_ms: 14400000
