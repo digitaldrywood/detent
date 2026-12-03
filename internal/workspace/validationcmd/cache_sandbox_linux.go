@@ -31,7 +31,7 @@ func ReserveValidationScratch(ctx context.Context, root string) (context.Context
 	return context.WithValue(ctx, validationScratchKey{}, validationScratchReservation{file: file, bytes: bytes}), file.Close, nil
 }
 
-func buildCacheSandbox(ctx context.Context, cmd *exec.Cmd, boundaries []buildCacheBoundary, writable, readOnly []string, pinRoot, moduleProxy string) (_ func() error, err error) {
+func buildCacheSandbox(ctx context.Context, cmd *exec.Cmd, boundaries []buildCacheBoundary, writable, readOnly []string, pinRoot string) (_ func() error, err error) {
 	path, err := exec.LookPath("bwrap")
 	if err != nil {
 		return nil, fmt.Errorf("locate validation cache sandbox: %w", err)
@@ -113,10 +113,6 @@ func buildCacheSandbox(ctx context.Context, cmd *exec.Cmd, boundaries []buildCac
 			mount = resolved
 		}
 		args = append(args, "--ro-bind", mount, mount)
-	}
-	if moduleProxy != "" {
-		args = append(args, "--ro-bind", moduleProxy, moduleProxy)
-		setDefaultEnv(cmd, "GOPROXY", "file://"+moduleProxy)
 	}
 	for _, account := range []struct{ path, content string }{
 		{"/etc/passwd", fmt.Sprintf("detent:x:%d:%d::/:/bin/sh\n", os.Geteuid(), os.Getegid())},

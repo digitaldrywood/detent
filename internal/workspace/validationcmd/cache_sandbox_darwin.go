@@ -13,7 +13,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func buildCacheSandbox(ctx context.Context, cmd *exec.Cmd, boundaries []buildCacheBoundary, writable, readOnly []string, _, moduleProxy string) (func() error, error) {
+func buildCacheSandbox(ctx context.Context, cmd *exec.Cmd, boundaries []buildCacheBoundary, writable, readOnly []string, _ string) (func() error, error) {
 	const path = "/usr/bin/sandbox-exec"
 	processLimit, err := validationProcessLimit()
 	if err != nil {
@@ -114,11 +114,6 @@ func buildCacheSandbox(ctx context.Context, cmd *exec.Cmd, boundaries []buildCac
 				profile.WriteString("(deny file-write* (literal " + strconv.Quote(parent) + "))")
 			}
 		}
-	}
-	if moduleProxy != "" {
-		allowTraversal(moduleProxy)
-		profile.WriteString("(allow file-read* (subpath " + strconv.Quote(moduleProxy) + "))")
-		setDefaultEnv(cmd, "GOPROXY", "file://"+moduleProxy)
 	}
 	profile.WriteString("(deny syscall-unix (syscall-number SYS_setrlimit))")
 	const commandLineToolsDir = "/Library/Developer/CommandLineTools"
