@@ -25,7 +25,39 @@ import (
 	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/toolcache"
 	"github.com/digitaldrywood/detent/internal/tracker"
+	"github.com/digitaldrywood/detent/internal/workspace/internal/gitfixture"
 )
+
+func TestPrivateReworkValidationResolvesPinnedTarget(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("legacy=%t", legacy), func(t *testing.T) {
+			source := gitfixture.SourceRepo(t)
+			base := strings.TrimSpace(runGit(t, source, "rev-parse", "HEAD"))
+			runGit(t, source, "commit", "--allow-empty", "-m", "candidate")
+			head := strings.TrimSpace(runGit(t, source, "rev-parse", "HEAD"))
+			runGit(t, source, "update-ref", "refs/remotes/origin/integration", head)
+			if legacy {
+				runGit(t, source, "update-ref", worktreeReworkDefaultRef, base)
+				runGit(t, source, "update-ref", worktreeReworkBranchRef("integration"), base)
+			} else if err := recordWorktreeReworkBase(t.Context(), source, "", "integration", base); err != nil {
+				t.Fatal(err)
+			} else {
+				runGit(t, source, "update-ref", worktreeReworkBranchRef("other"), base)
+			}
+			issue := Issue{NativeRework: true, BaseRef: base, PullRequestHeadSHA: head}
+			checkout, err := preparePrivateValidationSource(t.Context(), source, t.TempDir(), issue)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Fields(runGit(t, checkout, "rev-parse", "--verify", "HEAD^{commit}")); len(got) != 1 || got[0] != head {
+				t.Fatalf("validation head = %q, want %s", got, head)
+			}
+			if got := strings.TrimSpace(runGit(t, checkout, "rev-parse", "--verify", "origin/integration^{commit}")); got != base {
+				t.Fatalf("validation target = %s, want pinned base %s", got, base)
+			}
+		})
+	}
+}
 
 func TestReviewCommandOutputSurvivesJSONByteBudget(t *testing.T) {
 	t.Parallel()
