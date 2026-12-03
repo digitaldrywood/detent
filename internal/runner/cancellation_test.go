@@ -33,6 +33,7 @@ func TestCancellationFirstCause(t *testing.T) {
 		{"startup", ErrMergeWorkerStartupTimeout, "merge_worker_startup_timeout"},
 		{"merge duration", ErrMergeWorkerDurationExceeded, "merge_worker_duration_exceeded"},
 		{"session duration", ErrSessionDurationExceeded, "session_duration_exceeded"},
+		{"session turn limit", ErrSessionTurnLimitExceeded, "session_turn_limit_exceeded"},
 		{"turn duration", ErrTurnDurationExceeded, "turn_duration_exceeded"},
 		{"memory", ErrSessionMemoryCeilingExceeded, "session_memory_ceiling_exceeded"},
 		{"deadline", context.DeadlineExceeded, "deadline_exceeded"},
