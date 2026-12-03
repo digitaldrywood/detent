@@ -234,7 +234,7 @@ func FetchCheckpoint(ctx context.Context, path, remote, commitSHA, ref string) (
 	return nil
 }
 
-func FetchBlob(ctx context.Context, path, remote, oid string) error {
+func FetchBlob(ctx context.Context, path, remote, oid string, extraEnv []string) error {
 	if !ValidHead(oid) {
 		return errors.New("blob fetch requires a full object ID")
 	}
@@ -246,16 +246,17 @@ func FetchBlob(ctx context.Context, path, remote, oid string) error {
 	if err != nil {
 		return err
 	}
-	fetchURL, err := RunRemoteFetch(ctx, path, "remote", "get-url", "--all", remote)
+	remoteEnv := remoteFetchEnvironment(append(os.Environ(), extraEnv...))
+	fetchURL, err := withCommandEnvironment(ctx, path, remoteEnv, true, "", RunCommand, "remote", "get-url", "--all", remote)
 	if err != nil {
 		return err
 	}
 	repository := strings.TrimSuffix(fetchURL, "\n")
-	if err := VerifyRemoteFetchDestination(ctx, path, repository); err != nil {
+	if err := verifyRemoteFetchDestination(ctx, path, repository, remoteEnv); err != nil {
 		return err
 	}
 	return withPublicationScratch(ctx, source.format, func(scratch string) error {
-		env := append(RemoteFetchEnvironment(), "GIT_OBJECT_DIRECTORY="+objects)
+		env := append(remoteEnv, "GIT_OBJECT_DIRECTORY="+objects)
 		args := RemoteArgs("--git-dir="+scratch, "-c", "http.followRedirects=false", "-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "-c", "protocol.file.allow=always", "-c", "protocol.ssh.allow=always",
 			"-c", "core.alternateRefsCommand=true", "-c", "fetch.fsckObjects=true", "fetch", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance", "--no-recurse-submodules", "--", repository, oid)
 		_, err := withCommandEnvironment(ctx, path, env, true, "", RunCommand, args...)
@@ -326,7 +327,10 @@ func RunRemoteFetch(ctx context.Context, path string, args ...string) (string, e
 }
 
 func RemoteFetchEnvironment() []string {
-	source := os.Environ()
+	return remoteFetchEnvironment(os.Environ())
+}
+
+func remoteFetchEnvironment(source []string) []string {
 	env := make([]string, 0, len(source)+4)
 	for _, entry := range source {
 		upper := strings.ToUpper(entry)

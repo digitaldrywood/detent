@@ -28,27 +28,27 @@ type Source struct {
 }
 
 func Diff(ctx context.Context, directory, base, head string) (string, error) {
-	diff, err := gitexec.Run(ctx, directory, "diff", "--raw", "--no-abbrev", "--no-renames", "--no-ext-diff", "--no-textconv", "-z", base, head, "--")
+	diff, err := rawDiff(ctx, directory, base, head)
 	return tracker.ChangeSourceDigest([]byte(diff)), err
 }
 
-func Capture(ctx context.Context, directory, base, head string) (tracker.ChangeSourceCapture, error) {
-	return CaptureWithBlobReader(ctx, directory, base, head, nil)
+func rawDiff(ctx context.Context, directory, base, head string) (string, error) {
+	return gitexec.Run(ctx, directory, "diff", "--raw", "--no-abbrev", "--no-renames", "--no-ext-diff", "--no-textconv", "-z", base, head, "--")
 }
 
-func CaptureWithBlobReader(ctx context.Context, directory, base, head string, readBlob func(context.Context, string) (string, error)) (capture tracker.ChangeSourceCapture, err error) {
+func Capture(ctx context.Context, directory, base, head string) (tracker.ChangeSourceCapture, error) {
+	return CaptureWithGit(ctx, directory, base, head, func(ctx context.Context, args ...string) (string, error) {
+		return gitexec.Run(ctx, directory, args...)
+	})
+}
+
+func CaptureWithGit(ctx context.Context, directory, base, head string, git checkpoint.GitRunner) (capture tracker.ChangeSourceCapture, err error) {
 	if !gitexec.ValidHead(base) || !gitexec.ValidHead(head) || base == head {
 		return capture, errors.New("change source capture requires immutable base and head")
 	}
 	observed, err := gitexec.Run(ctx, directory, "rev-parse", "HEAD")
 	if err != nil || strings.TrimSpace(observed) != head {
 		return capture, errors.Join(errors.New("change source capture differs from the finalized head"), err)
-	}
-	git := func(ctx context.Context, args ...string) (string, error) {
-		if readBlob != nil && len(args) == 3 && args[0] == "cat-file" && args[1] == "blob" {
-			return readBlob(ctx, args[2])
-		}
-		return gitexec.Run(ctx, directory, args...)
 	}
 	if _, err := git(ctx, "merge-base", "--is-ancestor", base, head); err != nil {
 		return capture, fmt.Errorf("%w: checkpoint base changed", checkpoint.ErrUnsafe)
@@ -81,6 +81,13 @@ func CaptureWithBlobReader(ctx context.Context, directory, base, head string, re
 		}
 	}
 	if err := checkpoint.History(ctx, git, base, head, paths); err != nil {
+		return capture, err
+	}
+	diff, err := rawDiff(ctx, directory, base, head)
+	if err != nil {
+		return capture, err
+	}
+	if err := checkPatchBaseBlobs(ctx, directory, diff, git); err != nil {
 		return capture, err
 	}
 	objects, err := objects(ctx, directory, base, head, git)
@@ -124,15 +131,61 @@ func CaptureWithBlobReader(ctx context.Context, directory, base, head string, re
 	if !truncated {
 		capture.Patch = patch
 	}
-	digest, err := Diff(ctx, directory, base, head)
-	if err != nil {
-		return capture, err
-	}
+	digest := tracker.ChangeSourceDigest([]byte(diff))
 	capture.Source = tracker.ChangeSource{Format: "git-bundle", BaseSHA: base, HeadSHA: head, BundleSHA256: tracker.ChangeSourceDigest(capture.Bundle), DiffSHA256: digest, Bytes: int64(len(capture.Bundle))}
 	if err := VerifyBundle(ctx, directory, path); err != nil {
 		return capture, err
 	}
 	return capture, capture.Source.Validate(base, head, capture.Bundle)
+}
+
+func checkPatchBaseBlobs(ctx context.Context, directory, diff string, git checkpoint.GitRunner) error {
+	seen := make(map[string]struct{})
+	var ids []string
+	for diff != "" {
+		header, rest, hasHeader := strings.Cut(diff, "\x00")
+		_, remaining, hasPath := strings.Cut(rest, "\x00")
+		fields := strings.Fields(header)
+		if !hasHeader || !hasPath || len(fields) != 5 || !strings.HasPrefix(fields[0], ":") {
+			return errors.New("invalid raw Git diff record")
+		}
+		diff = remaining
+		switch fields[0] {
+		case ":100644", ":100755", ":120000":
+			oid := fields[2]
+			if !gitexec.ValidHead(oid) {
+				return errors.New("invalid base-side blob object ID in raw Git diff")
+			}
+			if _, exists := seen[oid]; !exists {
+				seen[oid] = struct{}{}
+				ids = append(ids, oid)
+			}
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	output, err := gitexec.WithInput(ctx, directory, []string{"GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL="}, false,
+		strings.Join(ids, "\n")+"\n", "cat-file", "--batch-check=%(objectname) %(objecttype)")
+	if err != nil {
+		return fmt.Errorf("inspect base-side diff blobs: %w", err)
+	}
+	lines := strings.Split(strings.TrimSuffix(output, "\n"), "\n")
+	if len(lines) != len(ids) {
+		return errors.New("unexpected result count inspecting base-side diff blobs")
+	}
+	for i, oid := range ids {
+		switch lines[i] {
+		case oid + " blob":
+		case oid + " missing":
+			if _, err := git(ctx, "cat-file", "blob", oid); err != nil {
+				return fmt.Errorf("read base-side diff blob %s: %w", oid, err)
+			}
+		default:
+			return fmt.Errorf("base-side diff object %s is not a blob", oid)
+		}
+	}
+	return nil
 }
 
 func objects(ctx context.Context, directory, base, head string, git checkpoint.GitRunner) (string, error) {

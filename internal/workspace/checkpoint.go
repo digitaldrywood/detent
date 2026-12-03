@@ -72,6 +72,15 @@ func (l *LocalGit) Checkpoint(ctx context.Context, plan CheckpointPlan, selectio
 	}
 	defer release()
 	git := checkpointGit(plan.Info.Path, environment)
+	git = withBlobRecovery(git, plan.Info.Path, checkpointEnvironment(environment), func(ctx context.Context) (func(), error) {
+		if err := validate(ctx); err != nil {
+			return nil, err
+		}
+		if !l.isSourceWorktree(ctx, plan.Info.Path) {
+			return nil, fmt.Errorf("%w: workspace ownership is unavailable", ErrCheckpointUnsafe)
+		}
+		return nil, nil
+	})
 	if err := checkpointGuard(ctx, git, plan, selection.HeadSHA, validate); err != nil {
 		return "", err
 	}
