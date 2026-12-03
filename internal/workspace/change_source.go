@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace/changesource"
@@ -271,7 +272,42 @@ func changeSourceDiff(ctx context.Context, dir, base, head string) (string, erro
 	return changesource.Diff(ctx, dir, base, head)
 }
 func CaptureChangeSource(ctx context.Context, dir, base, head string) (tracker.ChangeSourceCapture, error) {
-	return changesource.Capture(ctx, dir, base, head)
+	return changesource.CaptureWithBlobReader(ctx, dir, base, head, func(ctx context.Context, oid string) (string, error) {
+		return readChangeSourceBlob(ctx, dir, oid)
+	})
+}
+
+func readChangeSourceBlob(ctx context.Context, dir, oid string) (string, error) {
+	blob, err := gitexec.Run(ctx, dir, "cat-file", "blob", oid)
+	var failure *gitexec.CommandError
+	if err == nil || ctx.Err() != nil || !gitexec.ValidHead(oid) || !errors.As(err, &failure) || failure.ExitCode != 128 {
+		return blob, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	common, err := gitCommonDir(ctx, dir)
+	if err != nil {
+		return "", fmt.Errorf("locate object store for required Git blob %s: %w", oid, err)
+	}
+	release, err := sourceOperationLockFor(common).acquire(ctx)
+	if err != nil {
+		return "", fmt.Errorf("lock object store for required Git blob %s: %w", oid, err)
+	}
+	defer release()
+	kind, err := gitexec.ReadPublicationSource(ctx, dir, "cat-file", "-t", oid)
+	if err == nil && strings.TrimSpace(kind) != "blob" {
+		return "", fmt.Errorf("required Git object %s is a %s, expected blob", oid, strings.TrimSpace(kind))
+	}
+	if err != nil {
+		if err := gitexec.FetchBlob(ctx, dir, defaultGitRemote, oid); err != nil {
+			return "", fmt.Errorf("restore required Git blob %s: configured origin could not supply the exact object; verify it is reachable from a published ref: %w", oid, err)
+		}
+	}
+	blob, err = gitexec.Run(ctx, dir, "cat-file", "blob", oid)
+	if err != nil {
+		return "", fmt.Errorf("required Git blob %s remains unreadable after object recovery: %w", oid, err)
+	}
+	return blob, nil
 }
 func VerifyChangeSource(ctx context.Context, source tracker.ChangeSource, bundle []byte) error {
 	return changesource.Verify(ctx, source, bundle)

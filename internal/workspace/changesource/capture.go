@@ -32,7 +32,11 @@ func Diff(ctx context.Context, directory, base, head string) (string, error) {
 	return tracker.ChangeSourceDigest([]byte(diff)), err
 }
 
-func Capture(ctx context.Context, directory, base, head string) (capture tracker.ChangeSourceCapture, err error) {
+func Capture(ctx context.Context, directory, base, head string) (tracker.ChangeSourceCapture, error) {
+	return CaptureWithBlobReader(ctx, directory, base, head, nil)
+}
+
+func CaptureWithBlobReader(ctx context.Context, directory, base, head string, readBlob func(context.Context, string) (string, error)) (capture tracker.ChangeSourceCapture, err error) {
 	if !gitexec.ValidHead(base) || !gitexec.ValidHead(head) || base == head {
 		return capture, errors.New("change source capture requires immutable base and head")
 	}
@@ -40,7 +44,12 @@ func Capture(ctx context.Context, directory, base, head string) (capture tracker
 	if err != nil || strings.TrimSpace(observed) != head {
 		return capture, errors.Join(errors.New("change source capture differs from the finalized head"), err)
 	}
-	git := func(ctx context.Context, args ...string) (string, error) { return gitexec.Run(ctx, directory, args...) }
+	git := func(ctx context.Context, args ...string) (string, error) {
+		if readBlob != nil && len(args) == 3 && args[0] == "cat-file" && args[1] == "blob" {
+			return readBlob(ctx, args[2])
+		}
+		return gitexec.Run(ctx, directory, args...)
+	}
 	if _, err := git(ctx, "merge-base", "--is-ancestor", base, head); err != nil {
 		return capture, fmt.Errorf("%w: checkpoint base changed", checkpoint.ErrUnsafe)
 	}
@@ -74,7 +83,7 @@ func Capture(ctx context.Context, directory, base, head string) (capture tracker
 	if err := checkpoint.History(ctx, git, base, head, paths); err != nil {
 		return capture, err
 	}
-	objects, err := objects(ctx, directory, base, head)
+	objects, err := objects(ctx, directory, base, head, git)
 	if err != nil {
 		return capture, err
 	}
@@ -126,7 +135,7 @@ func Capture(ctx context.Context, directory, base, head string) (capture tracker
 	return capture, capture.Source.Validate(base, head, capture.Bundle)
 }
 
-func objects(ctx context.Context, directory, base, head string) (string, error) {
+func objects(ctx context.Context, directory, base, head string, git checkpoint.GitRunner) (string, error) {
 	objects, err := gitexec.Run(ctx, directory, "rev-list", "--objects", "--no-object-names", head, "^"+base)
 	if err != nil {
 		return "", err
@@ -137,7 +146,6 @@ func objects(ctx context.Context, directory, base, head string) (string, error) 
 	}
 	var retained strings.Builder
 	retained.WriteString(objects)
-	git := func(ctx context.Context, args ...string) (string, error) { return gitexec.Run(ctx, directory, args...) }
 	for line := range strings.SplitSeq(strings.TrimSpace(types), "\n") {
 		tree, kind, ok := strings.Cut(line, " ")
 		if !ok || kind != "tree" {
