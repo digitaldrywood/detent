@@ -41,6 +41,7 @@ func IsolateBuildCache(ctx context.Context, cmd *exec.Cmd, cache, namespace, pin
 		return nil, err
 	}
 	stageModuleDownloadProxy(cmd.Dir, moduleCache, writable[0], cmd)
+	stageNPMCache(cmd.Dir, writable[0])
 	return buildCacheSandbox(ctx, cmd, boundaries, writable, mounts, pinRoot)
 }
 
