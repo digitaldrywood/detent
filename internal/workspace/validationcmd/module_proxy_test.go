@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -83,5 +84,48 @@ func TestStageModuleDownloadProxyFiltersByVerifiedGoSum(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(gotProxy, "example.test", "private", "@v", "v1.0.0.mod")); !os.IsNotExist(err) {
 		t.Fatalf("unverified private mod should not be staged, stat err = %v", err)
+	}
+}
+
+func TestStageModuleDownloadProxyStagesDeclaredGoToolchain(t *testing.T) {
+	hostModules := t.TempDir()
+	tcDir := filepath.Join(hostModules, "cache", "download", "golang.org", "toolchain", "@v")
+	if err := os.MkdirAll(tcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ver := "v0.0.1-go1.26.11." + runtime.GOOS + "-" + runtime.GOARCH
+	for path, body := range map[string]string{
+		filepath.Join(tcDir, ver+".mod"):  "module golang.org/toolchain\n",
+		filepath.Join(tcDir, ver+".info"): `{"Version":"` + ver + `"}`,
+		filepath.Join(tcDir, ver+".zip"):  "toolchain-zip-bytes",
+	} {
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	checkout := t.TempDir()
+	if err := os.WriteFile(filepath.Join(checkout, "go.mod"), []byte("module example.test/app\n\ngo 1.26.0\n\ntoolchain go1.26.11\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	scratch := t.TempDir()
+	cmd := exec.Command("/bin/true")
+	cmd.Dir = checkout
+	cmd.Env = []string{"PATH=/usr/bin:/bin"}
+
+	stageModuleDownloadProxy(checkout, hostModules, scratch, cmd)
+
+	var gotProxy string
+	for _, entry := range cmd.Env {
+		if v, ok := strings.CutPrefix(entry, "GOPROXY=file://"); ok {
+			gotProxy = v
+		}
+	}
+	if gotProxy == "" {
+		t.Fatal("GOPROXY was not set for declared go.mod toolchain")
+	}
+	if data, err := os.ReadFile(filepath.Join(gotProxy, "golang.org", "toolchain", "@v", ver+".zip")); err != nil || string(data) != "toolchain-zip-bytes" {
+		t.Fatalf("staged toolchain zip = %q, %v", data, err)
 	}
 }
