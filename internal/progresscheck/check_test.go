@@ -288,6 +288,22 @@ func TestAssessRoundBlockedAndAttemptHistory(t *testing.T) {
 			wantPhasesLine: "Attempt history (newest first).",
 		},
 		{
+			name: "host infrastructure failure instructs judge to continue instead of blocking",
+			evidence: RoundEvidence{
+				Phase:          "implement",
+				Head:           "abc123",
+				Tree:           "tree123",
+				AttemptHistory: "- attempt=att-1 status=failed error=\"workspace preparation failed\"\n",
+				ProviderError:  errors.New("Xcode requires developer tools access"),
+			},
+			fallback:       RoundAssessment{Action: RoundContinue, NextPhase: "implement"},
+			canAskHuman:    false,
+			llmResponse:    `{"action":"continue","next_phase":"implement","reason":"Host toolchain failure belongs to the runner instance, not the issue."}`,
+			wantAction:     RoundContinue,
+			wantNextPhase:  "implement",
+			wantPhasesLine: "Never choose blocked for runner or host infrastructure failures",
+		},
+		{
 			name: "machine failure with empty next phase defaults to implement",
 			evidence: RoundEvidence{
 				Phase:         "project_gate",
