@@ -1093,8 +1093,8 @@ func TestNativeProgressRepeatedPreStartAndReviewSetupRefusals(t *testing.T) {
 			f.claim(t, false)
 			return f.lease, f.run, f.attempt
 		}
-		releaseLease := func(_ tracker.NativeLease, _ string) {
-			f.release(t)
+		releaseLease := func(lease tracker.NativeLease, reason string) {
+			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/leases/"+string(lease.ID)+"/release", f.worker, tracker.NativeLeaseMutation{FencingToken: lease.FencingToken, Reason: reason}), http.StatusNoContent)
 		}
 		refusalEvent := func(lease tracker.NativeLease, runID, attemptID, key, reason string) tracker.NativeRunEvent {
 			return tracker.NativeRunEvent{
@@ -1116,7 +1116,7 @@ func TestNativeProgressRepeatedPreStartAndReviewSetupRefusals(t *testing.T) {
 		firstEvent := refusalEvent(lease1, run1, firstAttempt, "refusal-1", "provider_capacity_unavailable")
 		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/events", f.worker, firstEvent), http.StatusOK)
 		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/events", f.worker, firstEvent), http.StatusOK)
-		releaseLease(lease1, "provider_capacity_unavailable")
+		releaseLease(lease1, "cancelled")
 
 		lease2, run2, ordinaryAttempt := claimUnstarted()
 		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/events", f.worker, refusalEvent(lease2, run2, ordinaryAttempt, "ordinary-cancel", "cancelled")), http.StatusOK)
@@ -1129,7 +1129,7 @@ func TestNativeProgressRepeatedPreStartAndReviewSetupRefusals(t *testing.T) {
 		}
 
 		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/events", f.worker, refusalEvent(lease3, run3, secondAttempt, "refusal-2", "provider_capacity_unavailable")), http.StatusOK)
-		releaseLease(lease3, "provider_capacity_unavailable")
+		releaseLease(lease3, "cancelled")
 
 		lease4, _, _ := claimUnstarted()
 		beforeItem := f.reload(t)
@@ -1246,15 +1246,8 @@ func TestNativeProgressRepeatedPreStartAndReviewSetupRefusals(t *testing.T) {
 		if !view.Request.NeedsCheck() {
 			t.Fatalf("alternating review-setup cancellations and unchanged rework did not trigger check: %+v", view.Request.Attempts)
 		}
-		nextStep := ""
-		for _, candidate := range []string{"acceptance", "implementation_review", "security_audit", "project_gate"} {
-			if slices.Contains(view.Request.AvailableSteps, candidate) {
-				nextStep = candidate
-				break
-			}
-		}
-		if nextStep == "" {
-			t.Fatalf("AvailableSteps=%v missing first unsatisfied review step", view.Request.AvailableSteps)
+		if !slices.Contains(view.Request.AvailableSteps, "project_gate") {
+			t.Fatalf("AvailableSteps=%v missing first unsatisfied step %q", view.Request.AvailableSteps, "project_gate")
 		}
 		reqID, err := view.Request.ID()
 		if err != nil {
@@ -1269,10 +1262,10 @@ func TestNativeProgressRepeatedPreStartAndReviewSetupRefusals(t *testing.T) {
 			Instance:         string(f.lease.MachineID),
 			Decision: progresscheck.Decision{
 				Outcome:     progresscheck.Reroute,
-				Step:        nextStep,
+				Step:        "project_gate",
 				Reason:      "Resume review from the first unsatisfied step on the unchanged head.",
 				Diagnosis:   reviewCancel1 + " and " + reviewCancel2 + " repeatedly cancelled during review setup on the unchanged head.",
-				Instruction: "Prepare the review workspace cleanly and run " + nextStep + " against the published head.",
+				Instruction: "Prepare the review workspace cleanly and run project_gate against the published head.",
 				Evidence:    []string{reviewCancel1, reviewCancel2},
 			},
 		}
@@ -1286,4 +1279,47 @@ func TestNativeProgressRepeatedPreStartAndReviewSetupRefusals(t *testing.T) {
 			t.Fatalf("reroute publication count = %d, want 1", commentCount)
 		}
 	})
+}
+
+func TestNativeProgressIncidentInstance(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name     string
+		attempts []progresscheck.Attempt
+		evidence []string
+		want     string
+	}{
+		{
+			name: "cancelled pre-start refusals on one runner retain runner attribution",
+			attempts: []progresscheck.Attempt{
+				{ID: "att-1", Outcome: "cancelled", Step: "pre_provider", FailureClass: "lease_released", Attribution: "instance", Instance: "machine-a", Error: "attempt cancelled before provider start; release reason: provider_capacity_unavailable"},
+				{ID: "att-2", Outcome: "cancelled", Step: "pre_provider", FailureClass: "lease_released", Attribution: "instance", Instance: "machine-a", Error: "attempt cancelled before provider start; release reason: provider_capacity_unavailable"},
+			},
+			evidence: []string{"att-1", "att-2"},
+			want:     "machine-a",
+		},
+		{
+			name: "ordinary cancellation does not count as failure evidence",
+			attempts: []progresscheck.Attempt{
+				{ID: "att-1", Outcome: "cancelled", Step: "pre_provider", FailureClass: "lease_released", Attribution: "instance", Instance: "machine-a", Error: "attempt cancelled before provider start; release reason: dispatch_deferred"},
+			},
+			evidence: []string{"att-1"},
+			want:     "progress-check",
+		},
+		{
+			name: "refusals across two runners clear single-instance attribution",
+			attempts: []progresscheck.Attempt{
+				{ID: "att-1", Outcome: "cancelled", Step: "validator", FailureClass: "validator", Attribution: "instance", Instance: "machine-a", Error: "acceptance review setup refused"},
+				{ID: "att-2", Outcome: "cancelled", Step: "validator", FailureClass: "validator", Attribution: "instance", Instance: "machine-b", Error: "acceptance review setup refused"},
+			},
+			evidence: []string{"att-1", "att-2"},
+			want:     "progress-check",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := nativeProgressIncidentInstance(test.attempts, test.evidence); got != test.want {
+				t.Fatalf("nativeProgressIncidentInstance() = %q, want %q", got, test.want)
+			}
+		})
+	}
 }
