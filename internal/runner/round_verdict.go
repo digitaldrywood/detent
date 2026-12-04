@@ -275,7 +275,7 @@ func formatAttemptHistory(attempts []tracker.NativeAttempt) string {
 		if attempt.Checkpoint != nil && attempt.Checkpoint.TreeSHA != "" {
 			line += fmt.Sprintf(" head=%s tree=%s", attempt.Checkpoint.HeadSHA, attempt.Checkpoint.TreeSHA)
 		} else if attempt.Finalization != nil && attempt.Finalization.HeadSHA != "" {
-			line += fmt.Sprintf(" head=%s", attempt.Finalization.HeadSHA)
+			line += " head=" + attempt.Finalization.HeadSHA
 		}
 		if attempt.TerminalFailure != nil && (attempt.TerminalFailure.Stage != "" || attempt.TerminalFailure.Error != "") {
 			detail, _ := runtimeoutput.Diagnostic(attempt.TerminalFailure.Error, 256)
