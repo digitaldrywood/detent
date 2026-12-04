@@ -2075,6 +2075,21 @@ type LeasePolicyBinding struct {
 	SelectorTags      []string
 }
 
+type LeaseStartRefusal struct {
+	OrganizationID tracker.OrganizationID
+	ProjectID      tracker.ProjectID
+	LeaseID        string
+	FencingToken   int64
+	IssueID        int64
+	WorkItemID     string
+	RunnerID       string
+	Stage          string
+	Signature      string
+	RefusedAt      time.Time
+	EvidenceID     string
+	RecordedAt     time.Time
+}
+
 type LinkedIssueSource struct {
 	OrganizationID       tracker.OrganizationID
 	ProjectID            tracker.ProjectID
