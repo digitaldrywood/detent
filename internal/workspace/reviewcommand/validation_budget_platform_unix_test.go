@@ -1,6 +1,6 @@
 //go:build !windows
 
-package workspace
+package reviewcommand_test
 
 import (
 	"os"
@@ -9,10 +9,11 @@ import (
 	"testing"
 
 	"github.com/digitaldrywood/detent/internal/gobudget"
+	"github.com/digitaldrywood/detent/internal/workspace/internal/model"
+	"github.com/digitaldrywood/detent/internal/workspace/reviewcommand"
 )
 
 func TestReviewCommandSharesGoBudget(t *testing.T) {
-
 	for _, test := range []struct {
 		name, flags, procs, tests, wantFlags, wantProcs, wantTests string
 		enabled                                                    bool
@@ -42,20 +43,10 @@ func TestReviewCommandSharesGoBudget(t *testing.T) {
 			}
 			runGit(t, source, "add", "apps")
 			runGit(t, source, "commit", "-m", "nested module fixture")
-			backend, err := NewLocalGit(LocalGitOptions{Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: source, AutoBranch: true})
-			if err != nil {
-				t.Fatal(err)
-			}
-			issue := Issue{Identifier: "nested-module-validation"}
-			info, err := backend.Create(t.Context(), issue)
-			if err != nil {
-				t.Fatal(err)
-			}
-			head, err := backend.Head(t.Context(), info, issue)
-			if err != nil {
-				t.Fatal(err)
-			}
-			issue.PullRequestHeadSHA = strings.TrimSpace(head)
+			head := strings.TrimSpace(runGit(t, source, "rev-parse", "HEAD"))
+			runner := newTestRunner(t, "", nil)
+			info := model.Info{Path: source}
+			req := reviewcommand.Request{HeadSHA: head}
 			ctx := t.Context()
 			budget := gobudget.New(8, filepath.Join(t.TempDir(), "budget"), "/opt/example/detent").WithJobs(4)
 			wantFlags := test.wantFlags
@@ -71,7 +62,7 @@ func TestReviewCommandSharesGoBudget(t *testing.T) {
 			t.Setenv("EXPECTED_BUDGET_SLOTS", wantSlots)
 			t.Setenv("EXPECTED_TEST_PROCS", test.wantTests)
 			command := `cd apps/api && test "$GOFLAGS" = "$EXPECTED_GOFLAGS" && test "$GOMAXPROCS" = "$EXPECTED_GOMAXPROCS" && test "${TEST_PROCS:-}" = "$EXPECTED_TEST_PROCS" && test "$DETENT_GO_BUDGET_DIR" = "$EXPECTED_BUDGET_DIR" && test "$DETENT_GO_BUDGET_SLOTS" = "$EXPECTED_BUDGET_SLOTS" && printf 'budget environment verified\n'`
-			receipt, err := backend.RunReviewCommand(ctx, info, issue, command)
+			receipt, err := runner.RunReview(ctx, info, req, command)
 			if err != nil {
 				t.Fatal(err)
 			}

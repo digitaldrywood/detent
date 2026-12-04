@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"bytes"
+	"context"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -9,6 +10,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/digitaldrywood/detent/internal/gate"
+	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/workspace/internal/gitfixture"
 )
@@ -152,4 +155,17 @@ func preserveLandingOwner(t *testing.T, path string) func() {
 			t.Fatalf("landing changed owner head at %s: %s", path, actual)
 		}
 	}
+}
+
+type validationProcessFixture struct {
+	started  func(procgroup.Identity) error
+	finished func(gate.CommandResult, error) error
+}
+
+func (p validationProcessFixture) Started(_ context.Context, identity procgroup.Identity) error {
+	return p.started(identity)
+}
+
+func (p validationProcessFixture) Finished(_ context.Context, result gate.CommandResult, err error) error {
+	return p.finished(result, err)
 }

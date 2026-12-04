@@ -40,8 +40,7 @@
       "test-funcs": 421
     },
     "github.com/digitaldrywood/detent/internal/workspace": {
-      "loc": 11186,
-      "test-files": 41
+      "loc": 10819
     }
   }
 }

@@ -1,6 +1,6 @@
 //go:build windows
 
-package workspace
+package reviewcommand_test
 
 import (
 	"context"
@@ -12,7 +12,8 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/procgroup"
-	"github.com/digitaldrywood/detent/internal/testenv"
+	"github.com/digitaldrywood/detent/internal/workspace/internal/model"
+	"github.com/digitaldrywood/detent/internal/workspace/reviewcommand"
 )
 
 func TestReview1973WindowsHostValidationWaitsForAcknowledgement(t *testing.T) {
@@ -22,20 +23,12 @@ func TestReview1973WindowsHostValidationWaitsForAcknowledgement(t *testing.T) {
 			name = "denied"
 		}
 		t.Run(name, func(t *testing.T) {
-			backend, err := NewLocalGit(LocalGitOptions{Root: testenv.TempDir(t), SourceRoot: initSourceRepo(t), AutoBranch: true})
-			if err != nil {
-				t.Fatal(err)
-			}
-			issue := Issue{Identifier: "example-issue", AttemptWorkspace: AttemptWorkspace{Organization: "org_example", Project: "prj_example", Attempt: "attempt_11111111111111111111111111111111"}}
-			info, err := backend.Create(t.Context(), issue)
-			if err != nil {
-				t.Fatal(err)
-			}
-			issue.PullRequestHeadSHA = strings.TrimSpace(runGit(t, info.Path, "rev-parse", "HEAD"))
+			source := initSourceRepo(t)
+			head := strings.TrimSpace(runGit(t, source, "rev-parse", "HEAD"))
 			marker := filepath.Join(t.TempDir(), "provider-effect")
 			rejected := errors.New("registration rejected")
 			registrations := 0
-			ctx := WithValidationProcessOwner(WithAttemptWorkspace(t.Context(), issue.AttemptWorkspace), func(_ context.Context, _ Info, _ Issue, scratch string) (ValidationProcess, error) {
+			runner := newTestRunner(t, "", func(_ context.Context, _ model.Info, scratch string) (reviewcommand.Process, error) {
 				return &review1973ValidationProcess{acknowledge: func(identity procgroup.Identity) error {
 					if identity.PID == 0 || identity.GroupID == 0 || identity.StartedAt.IsZero() {
 						return errors.New("process has no suspended job identity")
@@ -53,8 +46,9 @@ func TestReview1973WindowsHostValidationWaitsForAcknowledgement(t *testing.T) {
 					return nil
 				}}, nil
 			})
-			ctx = WithProcessSource(ctx, func(context.Context, string) ([]int, error) { return nil, nil })
-			result, err := backend.RunReviewCommand(ctx, info, issue, `echo executed>"`+marker+`"`)
+			info := model.Info{Path: source}
+			req := reviewcommand.Request{HeadSHA: head, NativeAttempt: true}
+			result, err := runner.RunReview(t.Context(), info, req, `echo executed>"`+marker+`"`)
 			if registrations == 0 {
 				t.Fatalf("validation never reached registration: %v", err)
 			}

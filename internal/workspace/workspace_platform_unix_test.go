@@ -3,25 +3,33 @@
 package workspace
 
 import (
+	"archive/zip"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/gate"
+	"github.com/digitaldrywood/detent/internal/gotestreceipt"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/testenv"
+	"github.com/digitaldrywood/detent/internal/toolcache"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace/hookproc"
 	"github.com/digitaldrywood/detent/internal/workspace/internal/gitfixture"
+	"github.com/digitaldrywood/detent/internal/workspace/reviewcommand"
 )
 
 func TestLocalGitCreateCreatesWorktreeBranchAndRunsAfterCreateHook(t *testing.T) {
@@ -2502,5 +2510,444 @@ func TestAbandonedAndRetainedWorktreeHookLifecycle(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestPrivateReworkValidationResolvesPinnedTarget(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("legacy=%t", legacy), func(t *testing.T) {
+			source := gitfixture.SourceRepo(t)
+			base := strings.TrimSpace(runGit(t, source, "rev-parse", "HEAD"))
+			runGit(t, source, "commit", "--allow-empty", "-m", "candidate")
+			head := strings.TrimSpace(runGit(t, source, "rev-parse", "HEAD"))
+			runGit(t, source, "update-ref", "refs/remotes/origin/integration", head)
+			if legacy {
+				runGit(t, source, "update-ref", worktreeReworkDefaultRef, base)
+				runGit(t, source, "update-ref", worktreeReworkBranchRef("integration"), base)
+			} else if err := recordWorktreeReworkBase(t.Context(), source, "", "integration", base); err != nil {
+				t.Fatal(err)
+			} else {
+				runGit(t, source, "update-ref", worktreeReworkBranchRef("other"), base)
+			}
+			issue := Issue{NativeRework: true, BaseRef: base, PullRequestHeadSHA: head}
+			checkout, err := reviewcommand.PreparePrivateSource(t.Context(), source, t.TempDir(), reviewcommand.SourceTarget{NativeRework: issue.NativeRework, BaseRef: issue.BaseRef, HeadSHA: issue.PullRequestHeadSHA})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Fields(runGit(t, checkout, "rev-parse", "--verify", "HEAD^{commit}")); len(got) != 1 || got[0] != head {
+				t.Fatalf("validation head = %q, want %s", got, head)
+			}
+			if got := strings.TrimSpace(runGit(t, checkout, "rev-parse", "--verify", "origin/integration^{commit}")); got != base {
+				t.Fatalf("validation target = %s, want pinned base %s", got, base)
+			}
+		})
+	}
+}
+
+func TestValidationUsesFreshManagedGoCache(t *testing.T) {
+	for _, inherited := range []bool{false, true} {
+		t.Run(fmt.Sprint("inherited=", inherited), func(t *testing.T) {
+			namespace := filepath.Join(t.TempDir(), "projects")
+			workerCache := filepath.Join(namespace, "current")
+			managed, err := toolcache.NewManaged(t.Context(), workerCache, filepath.Join(t.TempDir(), "owner"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(workerCache, "worker-entry"), []byte("worker cache"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			sibling := filepath.Join(namespace, "sibling")
+			if err := os.Mkdir(sibling, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			siblingArchive := filepath.Join(sibling, "archive")
+			if err := os.WriteFile(siblingArchive, []byte("sibling cache"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			hostFiles := t.TempDir()
+			identity := filepath.Join(hostFiles, "identity.json")
+			hostModules := filepath.Join(hostFiles, "modules")
+			if err := os.Mkdir(hostModules, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			hostModule := filepath.Join(hostModules, "host-only")
+			for _, path := range []string{identity, hostModule} {
+				if err := os.WriteFile(path, []byte("host-only fixture"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Setenv("GOMODCACHE", hostModules)
+			t.Setenv("GOTOOLCHAIN", "local")
+			t.Setenv("GOENV", "off")
+			t.Setenv("GOWORK", "off")
+			t.Setenv("GOSUMDB", "off")
+			t.Setenv("ANTHROPIC_API_KEY", "disposable-validation-fixture")
+			hostRuntime := ""
+			if runtime.GOOS == "linux" {
+				hostRuntime = filepath.Join(t.TempDir(), "service-state")
+				if err := os.WriteFile(hostRuntime, []byte("host service state"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Setenv("HOME", t.TempDir())
+			t.Setenv(toolcache.BuildCacheNamespaceEnvironment, namespace)
+			pinRoot, err := PrepareExecutionScratchRoot()
+			if err != nil {
+				t.Fatal(err)
+			}
+			ownScratch := filepath.Join(pinRoot, "own")
+			peerScratch := filepath.Join(pinRoot, "peer")
+			for _, dir := range []string{ownScratch, peerScratch} {
+				if err := os.Mkdir(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			peerPin := filepath.Join(peerScratch, "pin")
+			if err := os.WriteFile(peerPin, []byte("live sibling pin"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv(toolcache.PinScratchRootEnvironment, pinRoot)
+			source := initSourceRepo(t)
+			writeValidationModuleProxy(t, source)
+			if err := os.WriteFile(filepath.Join(source, ".gitignore"), []byte(".git-validation.sock\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("GOPROXY", "file://"+filepath.Join(source, "proxy"))
+			runCommand(t, source, "go", "mod", "download", "-modcacherw", "example.test/dependency")
+			runGit(t, source, "add", ".gitignore", "go.mod", "go.sum", "proxy")
+			runGit(t, source, "commit", "-m", "add module fixture")
+			t.Setenv("TMPDIR", ownScratch)
+			ctx := managed.WithContext(t.Context())
+			if inherited {
+				for name, value := range toolcache.ManagedEnvironment(ctx) {
+					t.Setenv(name, value)
+				}
+				t.Setenv(toolcache.PinScratchEnvironment, ownScratch)
+				if err := os.Symlink(string(filepath.Separator), filepath.Join(workerCache, "modules")); err != nil {
+					t.Fatal(err)
+				}
+				ctx = t.Context()
+			}
+			executable, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx = gotestreceipt.WithContext(ctx, gotestreceipt.Config{Store: &memoryGoTestReceipts{}, Wrapper: executable})
+			backend, err := NewLocalGit(LocalGitOptions{Root: t.TempDir(), SourceRoot: source, AutoBranch: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for index, project := range []string{"first", "second"} {
+				issue := Issue{ID: project, Identifier: project + "-1"}
+				info, err := backend.Create(ctx, issue)
+				if err != nil {
+					t.Fatal(err)
+				}
+				issue.PullRequestHeadSHA = strings.TrimSpace(runGit(t, info.Path, "rev-parse", "HEAD"))
+				hostDevice := ""
+				if runtime.GOOS == "darwin" {
+					hostDevice = strings.TrimSpace(runCommand(t, info.Path, "/usr/bin/stat", "-f", "%d", "."))
+				}
+				if runtime.GOOS == "linux" {
+					t.Chdir(info.Path)
+					listener, err := net.Listen("unix", ".git-validation.sock")
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { _ = listener.Close() })
+					if _, err := os.Stat(filepath.Join(info.Path, ".git-validation.sock")); err != nil {
+						t.Fatal(err)
+					}
+				}
+				var script strings.Builder
+				helperDeadline := ""
+				if deadline, ok := t.Deadline(); ok {
+					helperDeadline = deadline.Add(-time.Until(deadline) / 5).Format(time.RFC3339Nano)
+				}
+				for _, fixture := range []struct{ name, value string }{
+					{"EXAMPLE_PROJECT", project},
+					{"EXAMPLE_HOST_RUNTIME", hostRuntime},
+					{"EXAMPLE_HOST_DEVICE", hostDevice},
+					{"EXAMPLE_SIBLING_CACHE_ARCHIVE", siblingArchive},
+					{"EXAMPLE_SIBLING_PIN", peerPin},
+					{"EXAMPLE_RUNNER_IDENTITY", identity},
+					{"EXAMPLE_HOST_MODULE", hostModule},
+					{"EXAMPLE_VALIDATION_PLATFORM", runtime.GOOS},
+					{"EXAMPLE_VALIDATION_BINARY", executable},
+					{"EXAMPLE_VALIDATION_DEADLINE", helperDeadline},
+					{"EXAMPLE_CACHE_PARENT", filepath.Dir(namespace)},
+					{"EXAMPLE_PIN_PARENT", filepath.Dir(pinRoot)},
+					{"EXAMPLE_EXECUTION_ROOT", pinRoot},
+					{"EXAMPLE_WORKER_TMP", ownScratch},
+				} {
+					fmt.Fprintf(&script, "%s=%s\n", fixture.name, shellQuote(fixture.value))
+				}
+				script.WriteString(`
+test "${ANTHROPIC_API_KEY+x}" != x || exit 87
+test -z "${DETENT_GO_TEST_RECEIPTS:-}" || exit 86
+test -z "${EXAMPLE_HOST_RUNTIME:-}" || test ! -e "$EXAMPLE_HOST_RUNTIME" || exit 72
+test ! -S .git-validation.sock || exit 71
+for protected in "$EXAMPLE_SIBLING_CACHE_ARCHIVE" "$EXAMPLE_SIBLING_PIN" "$EXAMPLE_RUNNER_IDENTITY" "$EXAMPLE_HOST_MODULE"; do
+	if /bin/sh -c 'cat "$1"' check "$protected" 2>/dev/null; then
+		exit 73
+	fi
+	if [ -e "$protected" ] && (printf replacement > "$protected") 2>/dev/null; then
+		exit 74
+	fi
+done
+if [ "$EXAMPLE_VALIDATION_PLATFORM" = darwin ]; then
+	checkout_device=$(/usr/bin/stat -f %d "$PWD") || exit 88
+	temp_device=$(/usr/bin/stat -f %d "$TMPDIR") || exit 88
+	if [ "$checkout_device" != "$temp_device" ] || [ "$temp_device" = "$EXAMPLE_HOST_DEVICE" ]; then
+		echo 'validation checkout and temporary files must share a private filesystem'
+		exit 88
+	fi
+	for parent in "$EXAMPLE_CACHE_PARENT" "$EXAMPLE_PIN_PARENT"; do
+		if mv "$parent" "$parent-moved" 2>/dev/null; then
+			mv "$parent-moved" "$parent"
+			exit 75
+		fi
+	done
+fi
+git rev-parse --verify HEAD >/dev/null || exit 77
+export GOPROXY="file://$PWD/proxy"
+go build -p=2 -mod=mod example.test/dependency || exit 78
+if [ "$EXAMPLE_PROJECT" = second ]; then
+	exported=$(go list -p=2 -mod=mod -export -f '{{.Export}}' example.test/dependency) || exit 89
+	case "$exported" in "$DETENT_GO_PIN_SCRATCH"/go-build-pins/*) ;; *) exit 90 ;; esac
+	printf 'packagefile example.test/dependency=%s\n' "$exported" > "$TMPDIR/export.importcfg"
+	printf 'package consumer\nimport _ "example.test/dependency"\n' > "$TMPDIR/consumer.go"
+	go tool compile -importcfg "$TMPDIR/export.importcfg" -o "$TMPDIR/consumer.o" "$TMPDIR/consumer.go" || exit 92
+	nested="$TMPDIR/interrupted-build"
+	mkdir -p "$nested/lib" || exit 94
+	printf 'module example.test/interrupted\n\ngo 1.26\n' > "$nested/go.mod"
+	printf 'package lib\nconst Value = 7\n' > "$nested/lib/lib.go"
+	printf 'package interrupted\nimport "example.test/interrupted/lib"\nconst Value = lib.Value\n' > "$nested/build.go"
+	cat > "$TMPDIR/interrupt-compiler" <<'INTERRUPT_COMPILER'
+#!/bin/sh
+case "$TOOLEXEC_IMPORTPATH:$1" in
+	example.test/interrupted:*/compile)
+		set -- "$DETENT_GO_PIN_SCRATCH"/go-build-pins/"$EXAMPLE_BUILD_GROUP-$EXAMPLE_BUILD_GROUP"-*
+		test "$#" -eq 1 && test -d "$1" || exit 95
+		find "$1" -type f -name '*-d' -size +0c | grep -q . || exit 95
+		printf '%s\n' "$1" > "$TMPDIR/abandoned-pin" || exit 95
+		kill -KILL "-$EXAMPLE_BUILD_GROUP"
+		exit 94 ;;
+esac
+exec "$@"
+INTERRUPT_COMPILER
+	chmod +x "$TMPDIR/interrupt-compiler" || exit 94
+	mkdir "$TMPDIR/helper-coverage" || exit 94
+	GOCOVERDIR="$TMPDIR/helper-coverage" EXAMPLE_VALIDATION_PIN_FIXTURE="$nested" EXAMPLE_VALIDATION_DEADLINE="$EXAMPLE_VALIDATION_DEADLINE" \
+		"$EXAMPLE_VALIDATION_BINARY" -test.run='^TestValidationNestedBuildPinsHelper$' || exit 94
+	test "$(head -c 8 "$exported")" = '!<arch>' || exit 96
+fi
+dependency="$GOMODCACHE/example.test/dependency@v1.0.0/dependency.go"
+test "$(cat "$dependency")" = "package dependency" || exit 79
+if [ "$EXAMPLE_PROJECT" = first ]; then
+	chmod u+w "$dependency" && printf 'invalid source\n' > "$dependency" || exit 80
+fi
+touch .validation-write && rm .validation-write || exit 76
+test -n "$GOCACHEPROG" && test ! -e "$GOCACHE/worker-entry" && test ! -e "$GOCACHE/validation-entry" && touch "$GOCACHE/validation-entry" || exit 81
+case "$GOMODCACHE" in "$TMPDIR"/*) ;; *) exit 82 ;; esac
+case "$GOCACHE" in "$TMPDIR"/*) ;; *) exit 83 ;; esac
+case "$TMPDIR" in "$EXAMPLE_WORKER_TMP"/*) exit 84 ;; "$EXAMPLE_EXECUTION_ROOT"/*) ;; *) exit 85 ;; esac
+if [ "$EXAMPLE_VALIDATION_PLATFORM" = linux ] && [ "$EXAMPLE_PROJECT" = second ]; then
+	echo 'interrupting validation after export consumption'
+	kill -TERM "$$"
+	exit 93
+fi
+`)
+				result, err := backend.RunReviewCommand(ctx, info, issue, script.String())
+				wantExit := 0
+				if runtime.GOOS == "linux" && project == "second" {
+					wantExit = 128 + int(syscall.SIGTERM)
+					if !strings.Contains(result.Output, "interrupting validation after export consumption") {
+						t.Fatalf("validation was interrupted before consuming the export: %s, %v", result.Output, err)
+					}
+				}
+				if err != nil || result.ExitCode != wantExit {
+					t.Fatalf("validation project %d failed: %s, exit %d, %v", index, result.Output, result.ExitCode, err)
+				}
+				scratchEntries, err := os.ReadDir(validationScratchRoot(pinRoot, bestEffortCanonicalPath(info.Path)))
+				if err != nil && !errors.Is(err, os.ErrNotExist) {
+					t.Fatal(err)
+				}
+				if len(scratchEntries) != 0 {
+					t.Fatalf("validation left %d scratch directories", len(scratchEntries))
+				}
+			}
+			for _, fixture := range []string{identity, hostModule} {
+				if data, err := os.ReadFile(fixture); err != nil || string(data) != "host-only fixture" {
+					t.Fatalf("validation modified a host-only fixture: %v", err)
+				}
+			}
+			if _, err := os.Stat(filepath.Join(workerCache, "validation-entry")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("validation wrote into worker cache: %v", err)
+			}
+			if data, err := os.ReadFile(siblingArchive); err != nil || string(data) != "sibling cache" {
+				t.Fatalf("validation modified sibling archive: %q, %v", data, err)
+			}
+			if data, err := os.ReadFile(peerPin); err != nil || string(data) != "live sibling pin" {
+				t.Fatalf("validation modified live sibling pin: %q, %v", data, err)
+			}
+		})
+	}
+}
+
+func TestValidationNestedBuildPinsHelper(t *testing.T) {
+	nested := os.Getenv("EXAMPLE_VALIDATION_PIN_FIXTURE")
+	if nested == "" {
+		return
+	}
+	ctx := t.Context()
+	if value := os.Getenv("EXAMPLE_VALIDATION_DEADLINE"); value != "" {
+		deadline, err := time.Parse(time.RFC3339Nano, value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bounded, cancel := context.WithDeadline(ctx, deadline)
+		defer cancel()
+		ctx = bounded
+	}
+	scratch := os.Getenv(toolcache.PinScratchEnvironment)
+	cmd := exec.CommandContext(ctx, "/bin/sh", "-c",
+		`export EXAMPLE_BUILD_GROUP=$$; exec go -C "$1" build -p=1 -toolexec "$2" .`,
+		"build", nested, filepath.Join(scratch, "interrupt-compiler"))
+	procgroup.Configure(ctx, cmd)
+	procgroup.SetTempDir(cmd, scratch)
+	output, err := cmd.CombinedOutput()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) {
+		t.Fatalf("nested build should be interrupted: %s, %v", output, err)
+	}
+	status, ok := exit.Sys().(syscall.WaitStatus)
+	if !ok || status.Signal() != syscall.SIGKILL {
+		t.Fatalf("nested build should be killed after publishing private pins: %s, %v", output, err)
+	}
+	path, err := os.ReadFile(filepath.Join(scratch, "abandoned-pin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pins := strings.TrimSpace(string(path))
+	if filepath.Dir(pins) != filepath.Join(scratch, "go-build-pins") {
+		t.Fatalf("unexpected nested build pin path %q", pins)
+	}
+	testenv.WaitUntil(t, ctx, func() error {
+		_, statErr := os.Stat(pins)
+		if errors.Is(statErr, os.ErrNotExist) {
+			return nil
+		}
+		if statErr != nil {
+			return statErr
+		}
+		return errors.New("validation maintenance retained interrupted build pins")
+	})
+}
+
+func writeValidationModuleProxy(t *testing.T, checkout string) {
+	t.Helper()
+	proxy := filepath.Join(checkout, "proxy", "example.test", "dependency", "@v")
+	if err := os.MkdirAll(proxy, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const mod = "module example.test/dependency\n\ngo 1.20\n"
+	for path, body := range map[string]string{
+		filepath.Join(checkout, "go.mod"):   "module example.test/project\n\ngo 1.20\n\nrequire example.test/dependency v1.0.0\n",
+		filepath.Join(proxy, "v1.0.0.mod"):  mod,
+		filepath.Join(proxy, "v1.0.0.info"): `{"Version":"v1.0.0","Time":"2024-01-01T00:00:00Z"}`,
+	} {
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	file, err := os.Create(filepath.Join(proxy, "v1.0.0.zip"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = file.Close() })
+	archive := zip.NewWriter(file)
+	for name, body := range map[string]string{"go.mod": mod, "dependency.go": "package dependency\n"} {
+		entry, err := archive.Create("example.test/dependency@v1.0.0/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := entry.Write([]byte(body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := errors.Join(archive.Close(), file.Close()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNativeHookLaunch(t *testing.T) {
+	for _, denied := range []bool{true, false} {
+		t.Run(fmt.Sprint("denied=", denied), func(t *testing.T) {
+			issue := Issue{ID: "wi_example", Identifier: "prj_example#1", AttemptWorkspace: AttemptWorkspace{Organization: "org_example", Project: "prj_example", Attempt: "attempt_11111111111111111111111111111111"}}
+			backend, err := NewFilesystem(FilesystemOptions{Root: t.TempDir(), Hooks: Hooks{BeforeRun: "touch hook-effect"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			info, err := backend.Create(t.Context(), issue)
+			if err != nil {
+				t.Fatal(err)
+			}
+			marker := filepath.Join(info.Path, "hook-effect")
+			registered := false
+			deny := errors.New("hook registration refused")
+			ctx := WithValidationProcessOwner(WithAttemptWorkspace(t.Context(), issue.AttemptWorkspace), func(context.Context, Info, Issue, string) (ValidationProcess, error) {
+				return validationProcessFixture{started: func(id procgroup.Identity) error {
+					if id.PID <= 0 || id.GroupID <= 0 || id.StartedAt.IsZero() {
+						return errors.New("missing hook identity")
+					}
+					if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+						return errors.New("hook ran before receipt")
+					}
+					registered = true
+					if denied {
+						return deny
+					}
+					return nil
+				}, finished: func(gate.CommandResult, error) error { return nil }}, nil
+			})
+			err = backend.BeforeRun(ctx, info, issue)
+			_, statErr := os.Stat(marker)
+			if !registered || denied && (!errors.Is(err, deny) || !errors.Is(statErr, os.ErrNotExist)) || !denied && (err != nil || statErr != nil) {
+				t.Fatalf("registered=%t error=%v effect=%v", registered, err, statErr)
+			}
+		})
+	}
+}
+
+func TestIndependentValidationProbeBeforeReceipt(t *testing.T) {
+	root := t.TempDir()
+	script := filepath.Join(root, "sh")
+	marker := filepath.Join(root, "started")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '"+marker+"'\nexec /bin/sh \"$@\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	backend, err := NewLocalGit(LocalGitOptions{Root: t.TempDir(), SourceRoot: initSourceRepo(t), AutoBranch: true, Hooks: Hooks{Shell: script}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	issue := Issue{ID: "wi_example", Identifier: "prj_example#1", AttemptWorkspace: AttemptWorkspace{Organization: "org_example", Project: "prj_example", Attempt: "attempt_11111111111111111111111111111111"}}
+	info, err := backend.Create(t.Context(), issue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issue.PullRequestHeadSHA = strings.TrimSpace(runGit(t, info.Path, "rev-parse", "HEAD"))
+	backend.ReviewCommandEvidence(t.Context(), info, issue, "go version")
+	denied := errors.New("session write unavailable")
+	process := validationProcessFixture{started: func(procgroup.Identity) error { return denied }, finished: func(gate.CommandResult, error) error { return nil }}
+	ctx := WithValidationProcessOwner(WithAttemptWorkspace(t.Context(), issue.AttemptWorkspace), func(context.Context, Info, Issue, string) (ValidationProcess, error) { return process, nil })
+	_, err = backend.RunReviewCommand(ctx, info, issue, "go version")
+	if !errors.Is(err, denied) {
+		t.Fatalf("did not reach denied registration: %v", err)
+	}
+	if trace, err := os.ReadFile(marker); err == nil {
+		t.Errorf("configured validation shell already executed before receipt denial: %s", trace)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
 	}
 }
