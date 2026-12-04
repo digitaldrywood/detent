@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math/rand/v2"
 	"os/exec"
 	"runtime"
 	"strings"
@@ -196,7 +195,7 @@ func (w *Worker) RunLoop(ctx context.Context, pollInterval time.Duration) error 
 		if handled {
 			continue
 		}
-		jitter := time.Duration(rand.Int64N(int64(pollInterval/4 + 1)))
+		jitter := cryptoJitter(pollInterval/4 + 1)
 		if err := sleepWithContext(ctx, pollInterval+jitter); err != nil {
 			return err
 		}
@@ -225,7 +224,8 @@ func (b *boundedBuffer) Write(p []byte) (int, error) {
 }
 
 func defaultShellCommandRunner(ctx context.Context, dir string, env []string, command string) (int, string, error) {
-	cmd := exec.Command("bash", "-lc", command)
+	// #nosec G204 -- check command is operator/workflow-configured shell check run in isolated warm checkout
+	cmd := exec.CommandContext(ctx, "bash", "-lc", command)
 	cmd.Dir = dir
 	if len(env) > 0 {
 		cmd.Env = env

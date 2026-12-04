@@ -85,11 +85,11 @@ func TestResolveFlyOrganizationToken(t *testing.T) {
 	const rawMacaroon = "fm2_EXAMPLE-MACAROON-SENTINEL"
 
 	for _, tt := range []struct {
-		name      string
-		input     string
-		orgsBody  string
-		mintCode  int
-		mintBody  string
+		name        string
+		input       string
+		orgsBody    string
+		mintCode    int
+		mintBody    string
 		listCode    int
 		wantValid   bool
 		wantRevoked bool

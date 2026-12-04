@@ -209,7 +209,10 @@ func revokeMintedToken(ctx context.Context, configured *http.Client, slug string
 	if err != nil {
 		return
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	if _, err := io.Copy(io.Discard, io.LimitReader(resp.Body, 4096)); err != nil {
+		_ = resp.Body.Close()
+		return
+	}
 	_ = resp.Body.Close()
 }
 

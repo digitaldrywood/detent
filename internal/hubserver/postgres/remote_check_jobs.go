@@ -13,9 +13,9 @@ import (
 )
 
 const (
-	defaultRemoteCheckMaxAttempts   = 2
-	defaultRemoteCheckLeaseSec      = 120
-	defaultMaxOrgRunningCheckJobs   = 10
+	defaultRemoteCheckMaxAttempts = 2
+	defaultRemoteCheckLeaseSec    = 120
+	defaultMaxOrgRunningCheckJobs = 10
 )
 
 func (s *session) SubmitRemoteCheckJob(ctx context.Context, project tracker.ProjectID, jobID string, input tracker.RemoteCheckJobSubmitRequest, now time.Time) (tracker.RemoteCheckJob, error) {

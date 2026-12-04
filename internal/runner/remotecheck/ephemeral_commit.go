@@ -2,11 +2,15 @@ package remotecheck
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 type SnapshotCommit struct {
@@ -15,7 +19,18 @@ type SnapshotCommit struct {
 	Dirty   bool
 }
 
-func CreateEphemeralCommit(ctx context.Context, workspacePath string) (SnapshotCommit, error) {
+func cryptoJitter(max time.Duration) time.Duration {
+	if max <= 0 {
+		return 0
+	}
+	var raw [8]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return 0
+	}
+	return time.Duration(binary.LittleEndian.Uint64(raw[:]) % uint64(max))
+}
+
+func CreateEphemeralCommit(ctx context.Context, workspacePath string) (snap SnapshotCommit, err error) {
 	baseSHA, err := runGit(ctx, workspacePath, nil, "rev-parse", "HEAD")
 	if err != nil {
 		return SnapshotCommit{}, fmt.Errorf("resolve HEAD: %w", err)
@@ -32,7 +47,11 @@ func CreateEphemeralCommit(ctx context.Context, workspacePath string) (SnapshotC
 	if err != nil {
 		return SnapshotCommit{}, fmt.Errorf("create temp index dir: %w", err)
 	}
-	defer func() { _ = os.RemoveAll(tmpDir) }()
+	defer func() {
+		if rmErr := os.RemoveAll(tmpDir); rmErr != nil && err == nil {
+			err = errors.Join(err, rmErr)
+		}
+	}()
 
 	indexFile := filepath.Join(tmpDir, "index")
 	env := append(os.Environ(), "GIT_INDEX_FILE="+indexFile)
@@ -70,6 +89,7 @@ func PushScratchRef(ctx context.Context, workspacePath, remote, sha, ref string)
 }
 
 func runGit(ctx context.Context, dir string, env []string, args ...string) (string, error) {
+	// #nosec G204 -- fixed git binary with validated arguments
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
 	if env != nil {
