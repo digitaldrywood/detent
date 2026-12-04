@@ -43,24 +43,26 @@ function OrganizationSpritesRow({ canManage }: { readonly canManage: boolean }):
 
   return <SettingsRow
     id="sprites"
-    title={<IntegrationTitle title="Sprites organization token" help="Projects inherit this token unless they set an override. Use a dedicated Fly organization and set a spend alert." secret="token" />}
+    title={<IntegrationTitle title="Sprites organization token" help="Projects inherit this token unless they set an override. Paste a Fly organization token from fly.io/dashboard or a 4-part Sprites token." secret="token" />}
     status={status.value === undefined ? (status.error === null ? "Loading…" : "Could not load Sprites settings.") : <IntegrationStatus tone={status.value.present ? "connected" : "empty"}>
-      {status.value.present ? <>Connected to {status.value.organization_slug} · <a className="text-info-foreground underline" href="https://sprites.dev/account" target="_blank" rel="noreferrer">Manage in Sprites</a></> : "Not set up"}
+      {status.value.present ? <>Connected to {status.value.organization_slug} · <a className="text-info-foreground underline" href="https://fly.io/dashboard" target="_blank" rel="noreferrer">Manage in Fly</a></> : "Not set up"}
     </IntegrationStatus>}
-    control={canManage ? <div className="flex w-full min-w-0 flex-col items-start gap-2 sm:items-end">
-      {editing ? <form className="flex w-full min-w-0 flex-col gap-2 sm:w-96" onSubmit={(event) => { event.preventDefault(); if (token.trim() && !pending) void change(false); }}>
-        <Input aria-label="Sprites organization token" type="password" size="sm" autoComplete="off" spellCheck={false} value={token} maxLength={8192} disabled={pending} onChange={(event) => setToken(event.target.value)} placeholder="Organization token" />
+    control={canManage && !editing ? <div className="flex flex-wrap gap-2">
+      <Button size="sm" type="button" variant="outline" disabled={pending || status.value === undefined} onClick={() => { setToken(""); setError(null); setEditing(true); }}>{status.value?.present ? "Replace token" : "Set token"}</Button>
+      {status.value?.present ? <Button size="sm" variant="ghost" type="button" disabled={pending} onClick={() => void change(true)}>Remove</Button> : null}
+    </div> : (!canManage ? <span className="text-sm text-muted-foreground">Owner or admin access required to change the token.</span> : null)}
+  >
+    {(canManage && editing) || error ? <>
+      {canManage && editing ? <form className="flex w-full min-w-0 flex-col gap-3 pb-3" onSubmit={(event) => { event.preventDefault(); if (token.trim() && !pending) void change(false); }}>
+        <Input aria-label="Sprites organization token" type="password" size="sm" autoComplete="off" spellCheck={false} value={token} maxLength={8192} disabled={pending} onChange={(event) => setToken(event.target.value)} placeholder="Fly or Sprites organization token" />
         <div className="flex justify-end gap-2">
           <Button size="sm" type="button" variant="ghost" disabled={pending} onClick={() => { setToken(""); setError(null); setEditing(false); }}>Cancel</Button>
           <Button size="sm" type="submit" disabled={pending || !token.trim()}>{pending ? "Saving…" : "Save"}</Button>
         </div>
-      </form> : <div className="flex flex-wrap gap-2">
-        <Button size="sm" type="button" variant="outline" disabled={pending || status.value === undefined} onClick={() => { setToken(""); setError(null); setEditing(true); }}>{status.value?.present ? "Replace token" : "Set token"}</Button>
-        {status.value?.present ? <Button size="sm" variant="ghost" type="button" disabled={pending} onClick={() => void change(true)}>Remove</Button> : null}
-      </div>}
+      </form> : null}
       {error ? <ControlError message={error} /> : null}
-    </div> : <span className="text-sm text-muted-foreground">Owner or admin access required to change the token.</span>}
-  />;
+    </> : null}
+  </SettingsRow>;
 }
 
 function ProjectSpritesCard({ projectId, canManage }: {
@@ -100,7 +102,7 @@ function ProjectSpritesCard({ projectId, canManage }: {
         <TooltipPopup>Encrypted · write-only</TooltipPopup>
       </Tooltip></span>}
       status={status.value === undefined ? (status.error === null ? "Loading…" : "Could not load Sprites settings.") : <span className="inline-flex flex-wrap items-center gap-1.5">
-        <StatusDot tone={status.value.present ? "ok" : "idle"} />{status.value.present ? <>Connected to {status.value.organization_slug} · <a className="text-primary underline underline-offset-2" href="https://sprites.dev/account" target="_blank" rel="noreferrer">Manage in Sprites</a></> : "Using organization token"}
+        <StatusDot tone={status.value.present ? "ok" : "idle"} />{status.value.present ? <>Connected to {status.value.organization_slug} · <a className="text-primary underline underline-offset-2" href="https://fly.io/dashboard" target="_blank" rel="noreferrer">Manage in Fly</a></> : "Using organization token"}
       </span>}
       control={canManage && !editing ? <div className="flex w-full gap-2 sm:w-auto">
         <Button size="sm" variant="outline" className="flex-1 sm:flex-none" disabled={pending || status.value === undefined} onClick={() => { setEditing(true); setError(null); }}>{status.value?.present ? "Replace token" : "Set override"}</Button>
@@ -117,7 +119,7 @@ function ProjectSpritesCard({ projectId, canManage }: {
               maxLength={8192}
               disabled={pending || status.value === undefined}
               onChange={(event) => setToken(event.target.value)}
-              placeholder={status.value?.present ? "Replacement token" : "Organization token"}
+              placeholder={status.value?.present ? "Replacement token" : "Fly or Sprites organization token"}
             />
             <div className="flex flex-col gap-2 sm:flex-row sm:justify-end">
               <Button size="sm" variant="ghost" type="button" disabled={pending} onClick={() => { setEditing(false); setToken(""); setError(null); }}>Cancel</Button>
