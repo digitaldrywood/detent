@@ -453,11 +453,12 @@ func (r *Runner) runRemoteValidationCommand(ctx context.Context, info workspace.
 	if job.FinishedAt != nil {
 		finishedAt = *job.FinishedAt
 	}
+	redactedOutput := tracker.RedactGateOutput(job.OutputSummary)
 	if job.Status == tracker.RemoteCheckJobStatusCancelled {
 		return gate.CommandResult{}, fmt.Errorf("remote validation gate cancelled")
 	}
 	if job.Status == tracker.RemoteCheckJobStatusFailed && job.FailureAttribution == tracker.RemoteCheckFailureInstance {
-		return gate.CommandResult{}, fmt.Errorf("remote validation gate instance failure: %s", job.OutputSummary)
+		return gate.CommandResult{}, fmt.Errorf("remote validation gate instance failure: %s", redactedOutput)
 	}
 	exitCode := 1
 	if job.ExitCode != nil {
@@ -468,7 +469,7 @@ func (r *Runner) runRemoteValidationCommand(ctx context.Context, info workspace.
 	return gate.CommandResult{
 		Command:    command,
 		ExitCode:   exitCode,
-		Output:     job.OutputSummary,
+		Output:     redactedOutput,
 		HeadSHA:    head,
 		StartedAt:  startedAt,
 		FinishedAt: finishedAt,

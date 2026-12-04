@@ -206,7 +206,7 @@ func withRunnerFactoryWithProjectTokens(
 			}); ok {
 				identity = reporter.CommitIdentity()
 			}
-			run, err = buildRunnerWithIdentity(ctx, workflow, cfg.ID, cfg.Workdir, cfg.EffectiveMemory(), hostGoBudget(cfg.GlobalCPU.GoBuildBudget, cfg.GlobalJobSlots), projectSessionStore, deps.Logger, projectServiceConnection, identity, buildCache, providerUsage, projectGoTestReceipts(deps.Scheduling, cfg.ID, deps.Logger), projectRemoteCheckClient(deps.Scheduling, cfg.ID), isolationPolicy)
+			run, err = buildRunnerWithIdentity(ctx, workflow, cfg.ID, cfg.Workdir, cfg.EffectiveMemory(), hostGoBudget(cfg.GlobalCPU.GoBuildBudget, cfg.GlobalJobSlots), projectSessionStore, deps.Logger, projectServiceConnection, identity, buildCache, providerUsage, projectGoTestReceipts(deps.Scheduling, cfg.ID, deps.Logger), projectRemoteCheckClient(deps.Scheduling, cfg.ID, isolationPolicy), isolationPolicy)
 			if local, ok := run.(*sshRunner); ok {
 				local.artifacts = artifacts
 			}
@@ -254,7 +254,7 @@ func withRunnerFactoryWithProjectTokens(
 			}
 		}
 		if projectDeps.CheckWorkerLoop == nil {
-			projectDeps.CheckWorkerLoop = projectCheckWorkerLoop(deps.Scheduling, cfg.ID, workflow.Config.Tracker.Repository, deps.Logger)
+			projectDeps.CheckWorkerLoop = projectCheckWorkerLoop(deps.Scheduling, cfg.ID, workflow.Config.Tracker.Repository, cfg.Workdir, isolationPolicy, deps.Logger)
 		}
 
 		if load != nil {
@@ -332,11 +332,22 @@ func projectGoTestReceipts(scheduling any, projectID string, logger *slog.Logger
 	return goTestReceiptConfig(source.GoTestReceipts(projectID), projectID, logger)
 }
 
-func projectRemoteCheckClient(scheduling any, projectID string) remotecheck.Client {
+func allowsNativeTrustedRemoteChecks(isolationPolicy func() (isolation.Policy, error)) bool {
+	if isolationPolicy == nil {
+		return false
+	}
+	policy, err := isolationPolicy()
+	return err == nil && policy.Tier == isolation.NativeTrusted
+}
+
+func projectRemoteCheckClient(scheduling any, projectID string, isolationPolicy func() (isolation.Policy, error)) remotecheck.Client {
 	if strings.TrimSpace(os.Getenv("DETENT_CHECK_WORKER")) == "1" {
 		return nil
 	}
 	if strings.TrimSpace(os.Getenv("DETENT_REMOTE_CHECKS")) != "1" {
+		return nil
+	}
+	if !allowsNativeTrustedRemoteChecks(isolationPolicy) {
 		return nil
 	}
 	source, ok := scheduling.(interface {
@@ -348,8 +359,14 @@ func projectRemoteCheckClient(scheduling any, projectID string) remotecheck.Clie
 	return source.RemoteCheckClient(projectID)
 }
 
-func projectCheckWorkerLoop(scheduling any, projectID, repository string, logger *slog.Logger) func(context.Context) error {
+func projectCheckWorkerLoop(scheduling any, projectID, repository, projectWorkdir string, isolationPolicy func() (isolation.Policy, error), logger *slog.Logger) func(context.Context) error {
 	if strings.TrimSpace(os.Getenv("DETENT_CHECK_WORKER")) != "1" {
+		return nil
+	}
+	if !allowsNativeTrustedRemoteChecks(isolationPolicy) {
+		if logger != nil {
+			logger.Warn("refusing remote check-worker loop outside native-trusted isolation tier", "project_id", projectID)
+		}
 		return nil
 	}
 	source, ok := scheduling.(interface {
@@ -370,11 +387,21 @@ func projectCheckWorkerLoop(scheduling any, projectID, repository string, logger
 	if ident, ok := scheduling.(interface{ RunnerID() string }); ok {
 		runnerID = strings.TrimSpace(ident.RunnerID())
 	}
-	baseTmp := os.TempDir()
+	baseRoot := strings.TrimSpace(projectWorkdir)
+	if baseRoot == "" {
+		return nil
+	}
+	checkRoot := filepath.Join(baseRoot, ".detent", "remote-check")
+	if err := os.MkdirAll(checkRoot, 0o700); err != nil {
+		if logger != nil {
+			logger.Warn("failed to prepare private remote check root", "project_id", projectID, "error", err)
+		}
+		return nil
+	}
 	checkout := &remotecheck.WarmCheckout{
-		Dir:          filepath.Join(baseTmp, "detent-remote-check", projectID),
+		Dir:          filepath.Join(checkRoot, "checkout", projectID),
 		RemoteURL:    remoteURL,
-		CacheBaseDir: filepath.Join(baseTmp, "detent-check-cache", projectID),
+		CacheBaseDir: filepath.Join(checkRoot, "cache", projectID),
 		GoMemLimit:   strings.TrimSpace(os.Getenv("DETENT_CHECK_GOMEMLIMIT")),
 		GoGC:         "30",
 	}

@@ -351,6 +351,33 @@ func TestWarmCheckoutInitializesFromRemoteURL(t *testing.T) {
 	}
 }
 
+func TestScrubbedEnvRemovesSecretsAndKeepsToolchainVars(t *testing.T) {
+	t.Parallel()
+	got := scrubbedEnv([]string{
+		"PATH=/usr/bin",
+		"HOME=/home/sprite",
+		"DETENT_GO_BUDGET_SLOTS=4",
+		"GITHUB_TOKEN=ghp_secret",
+		"GH_TOKEN=gho_secret",
+		"DETENT_API_KEY=dk_secret",
+		"DETENT_HUB_ADMIN_TOKEN=admin_secret",
+		"OPENAI_API_KEY=sk-secret",
+		"FLY_API_TOKEN=FlyV1 fm2_secret",
+		"CUSTOM_PASSWORD=pw",
+	})
+	joined := strings.Join(got, "\n")
+	for _, want := range []string{"PATH=/usr/bin", "HOME=/home/sprite", "DETENT_GO_BUDGET_SLOTS=4"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("scrubbedEnv missing %q in %v", want, got)
+		}
+	}
+	for _, forbidden := range []string{"GITHUB_TOKEN", "GH_TOKEN", "DETENT_API_KEY", "DETENT_HUB_ADMIN_TOKEN", "OPENAI_API_KEY", "FLY_API_TOKEN", "CUSTOM_PASSWORD"} {
+		if strings.Contains(joined, forbidden) {
+			t.Errorf("scrubbedEnv leaked %q in %v", forbidden, got)
+		}
+	}
+}
+
 func TestBoundedBufferKeepsTail(t *testing.T) {
 	t.Parallel()
 	buf := &boundedBuffer{limit: 10}
