@@ -294,7 +294,7 @@ help:
 	@echo "  lint         Run golangci-lint"
 	@echo "  security     Run govulncheck and gosec security scans"
 	@echo "  check        Run local migrations, generated, lint, vet, short tests, and build"
-	@echo "  check-landing  Run diff-scoped landing build, short tests, and lint"
+	@echo "  check-landing  Run diff-scoped landing build, touched-package tests (with Postgres/Vitest), and lint"
 	@echo "  check-release  Run full release validation suite"
 	@echo "  test-fast    Run the whole-repository short unit suite"
 	@echo "  modernize-check  Run the Go modernizer diff check"

@@ -156,11 +156,14 @@ def uses_postgres(package):
     )
 
 needs_postgres = wide or any(uses_postgres(packages[name]) for name in selected)
+needs_app_test = any(path.startswith("web/conversation/") for path in changed)
 
 if wide:
     print("wide\t./...")
 if needs_assets:
     print("meta\tassets")
+if needs_app_test:
+    print("meta\tapp_test")
 if needs_docs:
     print("meta\tdocs")
 if needs_postgres:
@@ -174,17 +177,20 @@ PY
 test_packages=()
 lint_packages=()
 lint_scope=(--new-from-rev="$base" --whole-files)
+is_wide="no"
 needs_assets="no"
+needs_app_test="no"
 needs_docs="no"
 needs_postgres="no"
 while IFS=$'\t' read -r scope package; do
     case "$scope" in
         test) test_packages+=("$package") ;;
         lint) lint_packages+=("$package") ;;
-        wide) lint_scope=() ;;
+        wide) is_wide="yes"; lint_scope=() ;;
         meta)
             case "$package" in
                 assets) needs_assets="yes" ;;
+                app_test) needs_app_test="yes" ;;
                 docs) needs_docs="yes" ;;
                 postgres) needs_postgres="yes" ;;
             esac
@@ -229,16 +235,26 @@ if status:
 PY
     printf 'Landing targets (%s) built successfully.\n' "${make_targets[*]}"
 fi
+if [ "$needs_app_test" = "yes" ]; then
+    landing_stage="run web conversation tests"
+    make -j1 app-test APP_PREPARED=true TEST_PROCS="$procs"
+fi
 if [ "${#test_packages[@]}" -gt 0 ]; then
     landing_stage="build Go packages"
     go build -p "$procs" ./...
     printf 'Landing test packages: %s\n' "${test_packages[*]}"
+    test_flags=(-p "$procs" -timeout=30m)
     if [ "$needs_postgres" = "yes" ]; then
         landing_stage="start PostgreSQL test fixture"
         start_disposable_postgres landing 512
     fi
-    landing_stage="run Go short tests"
-    env -u DETENT_API_TOKEN go test -p "$procs" -short -timeout=30m "${test_packages[@]}"
+    if [ "$is_wide" = "yes" ] || [ "$needs_postgres" != "yes" ]; then
+        landing_stage="run Go short tests"
+        test_flags+=(-short)
+    else
+        landing_stage="run Go tests with PostgreSQL"
+    fi
+    env -u DETENT_API_TOKEN go test "${test_flags[@]}" "${test_packages[@]}"
 fi
 if [ "${#lint_packages[@]}" -gt 0 ]; then
     landing_stage="prepare pinned linter"
