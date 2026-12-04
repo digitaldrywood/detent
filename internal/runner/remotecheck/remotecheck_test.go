@@ -214,23 +214,28 @@ func TestWorkerClassifiesSBDStorageFailureAsInstance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := PushScratchRef(t.Context(), workDir, "origin", headSHA, "refs/detent/checks/sbd-test"); err != nil {
+		t.Fatal(err)
+	}
 
 	hub := &fakeHubClient{
 		job: tracker.RemoteCheckJob{
-			JobID:   "chk_sbd",
-			HeadSHA: headSHA,
-			GitRef:  "refs/heads/main",
-			Command: "make check-landing",
-			Status:  tracker.RemoteCheckJobStatusQueued,
+			JobID:               "chk_sbd",
+			RequestedByRunnerID: "runner_req_1",
+			HeadSHA:             headSHA,
+			GitRef:              "refs/detent/checks/sbd-test",
+			Command:             "make check-landing",
+			Status:              tracker.RemoteCheckJobStatusQueued,
 		},
 	}
 	worker := &Worker{
-		Client:     hub,
-		Checkout:   &WarmCheckout{Dir: spriteDir},
-		RunnerID:   "sprite-1",
-		RunnerOS:   "linux",
-		RunnerArch: "amd64",
-		GoVersion:  "go1.27.0",
+		Client:          hub,
+		Checkout:        &WarmCheckout{Dir: spriteDir},
+		RunnerID:        "runner_sprite_1",
+		RunnerOS:        "linux",
+		RunnerArch:      "amd64",
+		GoVersion:       "go1.27.0",
+		AllowedCommands: []string{"make check-landing"},
 		RunCommand: func(context.Context, string, []string, string) (int, string, error) {
 			return 137, "EXT4-fs (nbd0): Remounting filesystem read-only", nil
 		},
@@ -278,23 +283,28 @@ func TestWorkerDoesNotCompleteCancelledJobAsSourceFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := PushScratchRef(t.Context(), workDir, "origin", headSHA, "refs/detent/checks/cancel-test"); err != nil {
+		t.Fatal(err)
+	}
 
 	hub := &fakeHubClient{
 		job: tracker.RemoteCheckJob{
-			JobID:   "chk_cancel_run",
-			HeadSHA: headSHA,
-			GitRef:  "refs/heads/main",
-			Command: "go test ./...",
-			Status:  tracker.RemoteCheckJobStatusQueued,
+			JobID:               "chk_cancel_run",
+			RequestedByRunnerID: "runner_req_1",
+			HeadSHA:             headSHA,
+			GitRef:              "refs/detent/checks/cancel-test",
+			Command:             "go test ./...",
+			Status:              tracker.RemoteCheckJobStatusQueued,
 		},
 		renewCancelled: true,
 	}
 	worker := &Worker{
-		Client:        hub,
-		Checkout:      &WarmCheckout{Dir: spriteDir},
-		RunnerID:      "sprite-1",
-		RunnerOS:      "linux",
-		RunnerArch:    "amd64",
+		Client:          hub,
+		Checkout:        &WarmCheckout{Dir: spriteDir},
+		RunnerID:        "runner_sprite_1",
+		RunnerOS:        "linux",
+		RunnerArch:      "amd64",
+		AllowedCommands: []string{"go test ./..."},
 		RenewInterval: 5 * time.Millisecond,
 		RunCommand: func(ctx context.Context, _ string, _ []string, _ string) (int, string, error) {
 			<-ctx.Done()
@@ -367,12 +377,12 @@ func TestScrubbedEnvRemovesSecretsAndKeepsToolchainVars(t *testing.T) {
 		"CUSTOM_PASSWORD=pw",
 	})
 	joined := strings.Join(got, "\n")
-	for _, want := range []string{"PATH=/usr/bin", "HOME=/home/sprite", "DETENT_GO_BUDGET_SLOTS=4"} {
+	for _, want := range []string{"PATH=/usr/bin", "DETENT_GO_BUDGET_SLOTS=4"} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("allowlistedEnv missing %q in %v", want, got)
 		}
 	}
-	for _, forbidden := range []string{"DATABASE_URL", "GITHUB_TOKEN", "GH_TOKEN", "DETENT_API_KEY", "DETENT_HUB_ADMIN_TOKEN", "OPENAI_API_KEY", "FLY_API_TOKEN", "CUSTOM_PASSWORD"} {
+	for _, forbidden := range []string{"HOME=", "DATABASE_URL", "GITHUB_TOKEN", "GH_TOKEN", "DETENT_API_KEY", "DETENT_HUB_ADMIN_TOKEN", "OPENAI_API_KEY", "FLY_API_TOKEN", "CUSTOM_PASSWORD"} {
 		if strings.Contains(joined, forbidden) {
 			t.Errorf("allowlistedEnv leaked %q in %v", forbidden, got)
 		}

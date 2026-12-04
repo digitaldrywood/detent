@@ -30,21 +30,11 @@ func validRemoteCheckSHA(sha string) bool {
 }
 
 func validRemoteCheckGitRef(ref string) bool {
-	if ref == "" {
-		return true
-	}
-	if len(ref) > 256 || strings.HasPrefix(ref, "-") || strings.Contains(ref, "..") || strings.Contains(ref, "@{") ||
+	if len(ref) == 0 || len(ref) > 256 || strings.HasPrefix(ref, "-") || strings.Contains(ref, "..") || strings.Contains(ref, "@{") ||
 		strings.ContainsAny(ref, " ~^:?*[\\") || strings.ContainsFunc(ref, func(r rune) bool { return r <= ' ' || r == 0x7f }) {
 		return false
 	}
-	return strings.HasPrefix(ref, "refs/")
-}
-
-func authenticatedRemoteCheckRunnerID(scope hubscope.NativeScope) string {
-	if id := strings.TrimSpace(scope.Credential.Runner.RunnerID); id != "" {
-		return id
-	}
-	return strings.TrimSpace(scope.Credential.ID)
+	return strings.HasPrefix(ref, "refs/detent/checks/") || strings.HasPrefix(ref, "refs/detent/checkpoints/")
 }
 
 func enrolledRemoteCheckRunnerID(scope hubscope.NativeScope) string {
@@ -83,8 +73,14 @@ func (s *Service) submitRemoteCheckJob(c echo.Context) error {
 	input.RequiredOS = strings.TrimSpace(input.RequiredOS)
 	input.RequiredArch = strings.TrimSpace(input.RequiredArch)
 	input.RequiredGoVersion = strings.TrimSpace(input.RequiredGoVersion)
-	input.RequestedByRunnerID = authenticatedRemoteCheckRunnerID(scope)
+	input.RequestedByRunnerID = enrolledRemoteCheckRunnerID(scope)
 	input.WorkItemID = strings.TrimSpace(input.WorkItemID)
+	if input.RequestedByRunnerID == "" {
+		return s.nativeAPIError(c, remoteCheckForbidden("Remote check job submission requires an enrolled runner identity"))
+	}
+	if input.WorkItemID == "" {
+		return s.nativeAPIError(c, hubapi.NativePublicInvalid("Remote check job requires work_item_id"))
+	}
 	if input.IdempotencyKey == "" || len(input.IdempotencyKey) > 256 || !validRemoteCheckSHA(input.HeadSHA) || input.Command == "" || len(input.Command) > remoteCheckMaxCommandBytes {
 		return s.nativeAPIError(c, hubapi.NativePublicInvalid("Remote check job requires a valid idempotency_key, head_sha, and command"))
 	}
@@ -92,7 +88,7 @@ func (s *Service) submitRemoteCheckJob(c echo.Context) error {
 		return s.nativeAPIError(c, hubapi.NativePublicInvalid("Remote check job base_sha is invalid"))
 	}
 	if !validRemoteCheckGitRef(input.GitRef) {
-		return s.nativeAPIError(c, hubapi.NativePublicInvalid("Remote check job git_ref must be a valid refs/ path"))
+		return s.nativeAPIError(c, hubapi.NativePublicInvalid("Remote check job git_ref must be under refs/detent/checks/ or refs/detent/checkpoints/"))
 	}
 	if input.MaxAttempts < 0 || input.MaxAttempts > 10 {
 		return s.nativeAPIError(c, hubapi.NativePublicInvalid("Remote check job max_attempts must be between 1 and 10"))
@@ -131,6 +127,9 @@ func (s *Service) getRemoteCheckJob(c echo.Context) error {
 		return s.nativeAPIError(c, hubapi.NativePublicInvalid("Remote check job ID is required"))
 	}
 	scope := hubscope.NativeRequestScope(c)
+	if enrolledRemoteCheckRunnerID(scope) == "" {
+		return s.nativeAPIError(c, remoteCheckForbidden("Remote check job read requires an enrolled runner identity"))
+	}
 	ctx := c.Request().Context()
 	var job tracker.RemoteCheckJob
 	err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
@@ -313,6 +312,9 @@ func (s *Service) cancelRemoteCheckJob(c echo.Context) error {
 		return s.nativeAPIError(c, hubapi.NativePublicInvalid("Remote check job ID is required"))
 	}
 	scope := hubscope.NativeRequestScope(c)
+	if enrolledRemoteCheckRunnerID(scope) == "" {
+		return s.nativeAPIError(c, remoteCheckForbidden("Remote check job cancellation requires an enrolled runner identity"))
+	}
 	ctx := c.Request().Context()
 	now := time.Now().UTC()
 	var job tracker.RemoteCheckJob

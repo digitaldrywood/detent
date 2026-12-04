@@ -129,6 +129,10 @@ func (w *Worker) RunOnce(ctx context.Context) (bool, error) {
 		exitCode = 1
 		output = "refused unapproved check command"
 		attribution = tracker.RemoteCheckFailureSource
+	} else if !validRemoteCheckJobTrust(job) {
+		exitCode = 1
+		output = "refused untrusted remote check job requester or ref"
+		attribution = tracker.RemoteCheckFailureSource
 	} else if prep, prepErr := w.Checkout.Prepare(runCtx, job.HeadSHA, job.GitRef); prepErr != nil {
 		exitCode = 1
 		output = prepErr.Error()
@@ -230,7 +234,7 @@ func (b *boundedBuffer) Write(p []byte) (int, error) {
 
 func (w *Worker) commandAllowed(command string) bool {
 	if len(w.AllowedCommands) == 0 {
-		return true
+		return false
 	}
 	trimmed := strings.TrimSpace(command)
 	for _, allowed := range w.AllowedCommands {
@@ -239,6 +243,15 @@ func (w *Worker) commandAllowed(command string) bool {
 		}
 	}
 	return false
+}
+
+func validRemoteCheckJobTrust(job tracker.RemoteCheckJob) bool {
+	requester := strings.TrimSpace(job.RequestedByRunnerID)
+	if !strings.HasPrefix(requester, "runner_") {
+		return false
+	}
+	ref := strings.TrimSpace(job.GitRef)
+	return strings.HasPrefix(ref, "refs/detent/checks/") || strings.HasPrefix(ref, "refs/detent/checkpoints/")
 }
 
 func defaultShellCommandRunner(ctx context.Context, dir string, env []string, command string) (int, string, error) {
