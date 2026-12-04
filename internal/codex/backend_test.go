@@ -728,7 +728,7 @@ func TestAgentBackendNativeCommandWait(t *testing.T) {
 				}
 				messages = append(messages, notificationMessage(t, "turn/completed", `{"threadId":"thread-1","turn":{"id":"turn-1","status":"completed"}}`))
 				transport := &quietCommandTransport{fakeAppServerTransport: newFakeAppServerTransport(messages), delays: delays}
-				server, err := NewAppServer(staticTransportFactory{transport: transport}, WithReadTimeout(time.Second), WithTurnTimeout(time.Hour))
+				server, err := NewAppServer(&terminalTransportPair{transports: []Transport{transport}}, WithReadTimeout(time.Second), WithTurnTimeout(time.Hour))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -862,7 +862,7 @@ func TestAgentBackendCompletesOnTaskComplete(t *testing.T) {
 				var answer string
 				var completions int
 				started := time.Now()
-				result, err := backend.RunTurnWithTools(t.Context(), runner.AgentTurnRequest{Workspace: t.TempDir(), Prompt: "Complete the turn", DetectToolLoops: true}, []runner.AgentTool{{Name: "work_item", InputSchema: json.RawMessage(`{"type":"object"}`)}}, nil, func(update runner.AgentUpdate) error {
+				result, err := backend.RunTurnWithTools(t.Context(), runner.AgentTurnRequest{Workspace: t.TempDir(), Prompt: "Complete the turn"}, []runner.AgentTool{{Name: "work_item", InputSchema: json.RawMessage(`{"type":"object"}`)}}, nil, func(update runner.AgentUpdate) error {
 					switch update.Type {
 					case runner.AgentUpdateMessageDelta:
 						answer += update.Delta

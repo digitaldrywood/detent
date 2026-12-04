@@ -15,10 +15,8 @@ import (
 	"github.com/digitaldrywood/detent/internal/agentidentity"
 	"github.com/digitaldrywood/detent/internal/backendcapacity"
 	"github.com/digitaldrywood/detent/internal/procgroup"
-	"github.com/digitaldrywood/detent/internal/progresscheck"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/sessiontimeout"
-	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 const (
@@ -194,14 +192,12 @@ type ClientInfo struct {
 }
 
 type RunTurnRequest struct {
-	RecordLoopIntervention func(tracker.ExecutionLoopIntervention)
-	DetectToolLoops        bool
-	FinalPrompt            func() string
-	TextOnly               bool
-	IsolatedTools          bool
-	Permissions            string
-	RuntimeWorkspaceRoots  []string
-	Config                 map[string]any
+	FinalPrompt           func() string
+	TextOnly              bool
+	IsolatedTools         bool
+	Permissions           string
+	RuntimeWorkspaceRoots []string
+	Config                map[string]any
 	// ConversationControl, when set, wraps the transport so live conversation
 	// commands and provider questions are multiplexed into the turn.
 	ConversationControl *runner.AgentConversationControl
@@ -483,9 +479,6 @@ func (s *AppServer) RunTurn(ctx context.Context, req RunTurnRequest, onUpdate Up
 	if req.ConversationControl != nil {
 		ctx = WithConversationTurn(ctx)
 	}
-	if req.DetectToolLoops {
-		req.StallTimeout = 0
-	}
 	lifetime := sessiontimeout.Start(ctx, req.StallTimeout, req.turnTimeout(s.turnTimeout), s.timeoutContext)
 	ctx = lifetime.Context()
 	defer lifetime.Close()
@@ -655,16 +648,10 @@ func (s *AppServer) RunTurn(ctx context.Context, req RunTurnRequest, onUpdate Up
 			}
 		}
 
-		err = s.streamTurn(turnAuthority, lifetime, turnTransport, threadID, turnID, req.ToolHandler, elicitationState, onUpdate, newTurnToolLoop(req, threadID, turnID, s.logger))
+		confirmedTerminal, err = s.streamTurn(turnAuthority, lifetime, turnTransport, threadID, turnID, req.ToolHandler, elicitationState, onUpdate)
 		if err != nil {
-			var noProgress *progresscheck.NoProgressError
-			if errors.As(err, &noProgress) {
-				confirmedTerminal = true
-				return result, err
-			}
 			return RunTurnResult{}, err
 		}
-		confirmedTerminal = req.DetectToolLoops
 		if tools != nil {
 			tools.observeTurn("", "")
 		}
@@ -1036,9 +1023,6 @@ func (s *AppServer) startThread(
 	params := map[string]any{
 		"cwd": req.Workspace,
 	}
-	if req.DetectToolLoops {
-		params["experimentalRawEvents"] = true
-	}
 	setOptional(params, "approvalPolicy", wireApprovalPolicy(req.ApprovalPolicy))
 	if settings := threadConfig(req); len(settings) > 0 {
 		params["config"] = settings
@@ -1399,8 +1383,7 @@ func (s *AppServer) streamTurn(
 	toolHandler DynamicToolHandler,
 	elicitationState *mcpElicitationState,
 	onUpdate UpdateHandler,
-	toolLoop *turnToolLoop,
-) error {
+) (bool, error) {
 	ctx := lifetime.Context()
 	var snapshotRequested bool
 	for {
@@ -1410,15 +1393,15 @@ func (s *AppServer) streamTurn(
 			msg, err = transport.Receive(ctx)
 		}
 		if err != nil {
-			if toolLoop != nil && authority.Err() == nil {
+			if authority.Err() == nil {
 				if update, confirmed := s.reconcileTerminalTurn(authority, threadID, turnID); confirmed {
 					if err := emitUpdate(update, onUpdate); err != nil {
-						return err
+						return false, err
 					}
-					return finishProviderTurn(authority, update, toolLoop)
+					return true, finishProviderTurn(update)
 				}
 			}
-			return fmt.Errorf("stream turn: %w", err)
+			return false, fmt.Errorf("stream turn: %w", err)
 		}
 
 		if legacy := legacyTurnCompletion(msg, threadID, turnID); legacy != nil {
@@ -1426,54 +1409,39 @@ func (s *AppServer) streamTurn(
 				continue
 			}
 			if legacy.failure != nil {
-				return legacy.failure
+				return true, legacy.failure
 			}
 			if err := emitUpdate(legacy.update, onUpdate); err != nil {
-				return err
+				return false, err
 			}
-			return finishProviderTurn(ctx, legacy.update, toolLoop)
+			return true, finishProviderTurn(legacy.update)
 		}
 
-		if toolLoop != nil {
-			if !snapshotRequested && finalAnswerForTurn(msg, threadID, turnID) {
-				snapshotRequested = true
-				if err := requestTurnSnapshot(ctx, transport, threadID); err != nil {
-					s.logger.DebugContext(ctx, "request provider terminal snapshot", "error", err)
-				}
+		if !snapshotRequested && finalAnswerForTurn(msg, threadID, turnID) {
+			snapshotRequested = true
+			if err := requestTurnSnapshot(ctx, transport, threadID); err != nil {
+				s.logger.DebugContext(ctx, "request provider terminal snapshot", "error", err)
 			}
-			if snapshotRequested && msg.Method == "" && requestIDMatches(msg.ID, threadReadRequestID) {
-				if update, confirmed := terminalTurnSnapshot(msg.Result, threadID, turnID); confirmed {
-					if err := emitUpdate(update, onUpdate); err != nil {
-						return err
-					}
-					return finishProviderTurn(ctx, update, toolLoop)
+		}
+		if snapshotRequested && msg.Method == "" && requestIDMatches(msg.ID, threadReadRequestID) {
+			if update, confirmed := terminalTurnSnapshot(msg.Result, threadID, turnID); confirmed {
+				if err := emitUpdate(update, onUpdate); err != nil {
+					return false, err
 				}
-			}
-			if msg.Method == "turn/completed" {
-				update, _, err := updateFromMessage(msg)
-				if err != nil {
-					return err
-				}
-				if update.ThreadID != threadID || update.TurnID != turnID || update.Status == "" {
-					continue
-				}
-			}
-
-			if err := toolLoop.observe(ctx, transport, msg); err != nil {
-				return err
+				return true, finishProviderTurn(update)
 			}
 		}
 
-		if failure := earlyTurnFailure(msg, threadID, turnID); failure != nil && failure.ProviderCode != "other" {
-			return failure
+		if failure := earlyTurnFailure(msg, threadID, turnID); msg.Method != "turn/completed" && failure != nil && failure.ProviderCode != "other" {
+			return false, failure
 		}
 
 		if err := elicitationState.observe(msg); err != nil {
-			return err
+			return false, err
 		}
 		handled, err := handleServerRequest(ctx, transport, msg, toolHandler, elicitationState, s.logger)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if handled {
 			continue
@@ -1481,20 +1449,37 @@ func (s *AppServer) streamTurn(
 
 		update, ok, err := updateFromMessage(msg)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if !ok {
 			continue
 		}
 		update.AuxiliaryTurn = !turnUpdateMatches(update, threadID, turnID)
+		if update.Type == UpdateTurnCompleted {
+			if update.ThreadID == "" || update.TurnID == "" || update.Status == "" {
+				if !update.AuxiliaryTurn && update.Status == "failed" && update.BackendErrorBody != "" {
+					update.NonActivity = true
+					if err := emitUpdate(update, onUpdate); err != nil {
+						return false, err
+					}
+					return false, finishProviderTurn(update)
+				}
+				continue
+			}
+			if !update.AuxiliaryTurn {
+				if failure := earlyTurnFailure(msg, threadID, turnID); failure != nil && failure.ProviderCode != "other" {
+					return true, failure
+				}
+			}
+		}
 		update.NonActivity = update.ThreadID != threadID || update.TurnID != turnID || !observeTurnActivity(lifetime, update)
 		if err := emitUpdate(update, onUpdate); err != nil {
-			return err
+			return false, err
 		}
 		if update.Type != UpdateTurnCompleted || update.AuxiliaryTurn {
 			continue
 		}
-		return finishProviderTurn(ctx, update, toolLoop)
+		return true, finishProviderTurn(update)
 	}
 }
 

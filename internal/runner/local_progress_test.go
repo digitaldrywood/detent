@@ -93,22 +93,15 @@ func TestSessionLocalCommitProgress(t *testing.T) {
 			}
 			tt.change(t, info.Path, source)
 			started := time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC)
-			ctx, cancel := context.WithCancelCause(t.Context())
-			defer cancel(nil)
-			controller := &sessionBrakeController{
-				startedAt: started, lastProgressAt: started,
-				initial: before, current: before, probe: probe, cancelSession: cancel,
+			controller := &sessionProgressRecorder{
+				lastProgressAt: started, probe: probe,
 				now: func() time.Time { return started.Add(time.Minute) },
 			}
 			observation := sessionProgressObservation(before, started)
 			controller.observation = &observation
-			controller.refreshSnapshot(ctx)
+			controller.refreshSnapshot(t.Context())
 			if got := controller.lastProgressAt.After(started); got != tt.wantProgress {
-				t.Fatalf("progress = %t, want %t; before=%+v after=%+v", got, tt.wantProgress, before, controller.current)
-			}
-			controller.refreshSnapshot(ctx)
-			if controller.breach != nil {
-				t.Fatal("unchanged observation canceled session")
+				t.Fatalf("progress = %t, want %t; before=%+v after=%+v", got, tt.wantProgress, before, controller.observation)
 			}
 		})
 	}

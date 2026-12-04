@@ -17,22 +17,16 @@ session's `total_tokens` divided by the model context window. Thresholds are `no
 derived fields instead of reporting a misleading zero.
 
 Context pressure is a model-window signal, not a Detent stop threshold.
-For Codex, `codex.turn_timeout_ms` is an inter-message liveness bound, despite
-its name. Each stream message starts a new timer. Omitting the key still uses
-the one-hour (`3600000` ms) default, and continuous messages can keep one turn
-alive indefinitely. Lowering this value therefore detects silence sooner but
-does not cap total turn duration. `codex.stall_timeout_ms` is also reset by
-stream activity; when both liveness bounds are enabled, the shorter deadline
-wins for each receive.
+Codex uses `codex.turn_timeout_ms` as a provider deadline with a one-hour
+default. `codex.stall_timeout_ms` measures idle time. Scoped provider activity
+resets the idle timer.
 
-`agent.max_turns` bounds the provider turns reported during one Detent session
-and is also passed to Claude Code's native turn limiter.
-`agent.max_turn_duration_ms` is the total wall-clock bound for each provider
-turn attempt. `agent.max_session_duration_ms` spans the full persisted Detent
-session, including a failed resume attempt and its fresh fallback. The session
-bound defaults to two hours (`7200000` ms); `0` disables it. The per-turn bound
-defaults to `0`. When both are configured, the shorter applicable deadline
-wins.
+Detent accepts legacy `agent.max_turns` values for existing project definitions.
+Implementation and Rework use `agent.max_session_duration_ms` as their outer
+wall-clock ceiling, with a two-hour default for unset or zero values. Native
+implementation uses `agent.max_turn_duration_ms` to override the provider's
+turn deadline when configured. The native round judge handles provider
+timeouts and session expiration under the current lease.
 
 The separate `session_no_progress` timer was removed. A live local validation
 queue wait remains subject to the gate lock deadline and the worker session bound.

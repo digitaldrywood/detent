@@ -112,7 +112,7 @@ func TestWorkerCheckpointHandshake(t *testing.T) {
 			}
 			run := func(ctx context.Context, turn AgentTurnRequest, req RunRequest) agentTurnExecution {
 				calls++
-				if !turn.ReadOnly || !turn.SupplementalTools || req.sessionBrake != nil || turn.MaxDuration != checkpointTimeout {
+				if !turn.ReadOnly || !turn.SupplementalTools || turn.MaxDuration != checkpointTimeout {
 					t.Fatalf("unbounded or writable checkpoint: %+v", turn)
 				}
 				if _, ok := ctx.Deadline(); !ok {
@@ -145,7 +145,7 @@ func TestWorkerCheckpointHandshake(t *testing.T) {
 				}
 				return agentTurnExecution{result: RunResult{FinalState: FinalStateCompleted}}
 			}
-			runner.workerCheckpoint(ctx, checkpoint, SessionBrakeReasonDuration, agent, AgentTurnRequest{}, run)
+			runner.workerCheckpoint(ctx, checkpoint, FinalStateSessionDurationExceeded, agent, AgentTurnRequest{}, run)
 			wantPublished := scenario == "published" || scenario == "duplicate selection"
 			if checkpoint.record == nil || checkpoint.record.Published != wantPublished {
 				t.Fatalf("record = %+v; published = %v", checkpoint.record, wantPublished)
@@ -639,11 +639,11 @@ func TestTerminalCheckpointRetriesUnavailablePeriodicPublication(t *testing.T) {
 	if handshakes != 1 || publication.calls != 1 {
 		t.Fatal("identical periodic work retried")
 	}
-	r.workerCheckpoint(t.Context(), cp, SessionBrakeReasonDuration, checkpointAgentStub{}, AgentTurnRequest{}, run)
+	r.workerCheckpoint(t.Context(), cp, FinalStateSessionDurationExceeded, checkpointAgentStub{}, AgentTurnRequest{}, run)
 	if handshakes != 2 || publication.calls != 2 || !cp.record.Published {
 		t.Fatal("terminal checkpoint did not retry restored delivery")
 	}
-	r.workerCheckpoint(t.Context(), cp, SessionBrakeReasonDuration, checkpointAgentStub{}, AgentTurnRequest{}, run)
+	r.workerCheckpoint(t.Context(), cp, FinalStateSessionDurationExceeded, checkpointAgentStub{}, AgentTurnRequest{}, run)
 	if handshakes != 2 {
 		t.Fatal("published work repeated its checkpoint")
 	}

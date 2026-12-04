@@ -75,7 +75,13 @@ func preTurnFailureClass(event runpkg.Completion, running Running) string {
 			}
 		}
 	}
-	if errors.Is(event.Err, context.Canceled) || running.Cancellation != nil {
+	if running.Cancellation != nil {
+		return ""
+	}
+	if errors.Is(event.Err, runpkg.ErrSessionMemoryCeilingExceeded) || errors.Is(event.Err, runpkg.ErrSessionDurationExceeded) {
+		return workAttemptErrorWorkspace
+	}
+	if errors.Is(event.Err, context.Canceled) {
 		return ""
 	}
 	if capacity, ok := backendcapacity.As(event.Err); ok {
@@ -102,8 +108,11 @@ func (o *Orchestrator) handlePreTurnFailure(ctx context.Context, state *State, e
 		return false
 	}
 	terminal := store.WorkAttemptTerminalFailure
-	if class == backendcapacity.StartupTimeoutErrorClass {
+	switch {
+	case class == backendcapacity.StartupTimeoutErrorClass, errors.Is(event.Err, runpkg.ErrSessionDurationExceeded):
 		terminal = store.WorkAttemptTerminalTimedOut
+	case errors.Is(event.Err, runpkg.ErrSessionMemoryCeilingExceeded):
+		terminal = store.WorkAttemptTerminalMemoryCeiling
 	}
 	metadata := map[string]any{"dispatch_source_state": running.DispatchSourceState}
 	if capacityErr, ok := backendcapacity.As(event.Err); ok {

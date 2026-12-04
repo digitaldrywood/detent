@@ -126,13 +126,12 @@ func RunRound(ctx context.Context, retry func(error) error, verify func(context.
 	}
 }
 
-func ProviderRoundOutcome(err, legacyDeadline error, assessment string) string {
+func ProviderRoundOutcome(err, legacyDeadline, sessionDeadline error, assessment string) string {
 	var timeout *sessiontimeout.Error
-	var noProgress *NoProgressError
 	var outcome string
 	switch {
-	case errors.As(err, &noProgress):
-		outcome = "no_progress"
+	case errors.Is(err, sessionDeadline):
+		outcome = "session_duration_exceeded"
 	case errors.As(err, &timeout):
 		outcome = string(timeout.Kind)
 	case errors.Is(err, legacyDeadline):

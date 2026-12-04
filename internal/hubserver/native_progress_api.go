@@ -220,9 +220,6 @@ func (s *Service) publishNativeProgress(c echo.Context) error {
 		return s.invalidAPIRequest(c, err)
 	}
 	scope := hubscope.NativeRequestScope(c)
-	if input.LoopIntervention != nil {
-		return s.publishLoopIntervention(c, scope, input)
-	}
 	if input.Checklist != nil {
 		return s.publishNativeChecklist(c, scope, input)
 	}

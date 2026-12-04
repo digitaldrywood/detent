@@ -6,12 +6,10 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
-	"strconv"
 
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/hubclient/api"
 	"github.com/digitaldrywood/detent/internal/hubclient/evidence"
-	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/progresscheck"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -333,35 +331,6 @@ func (e *nativeExecution) FreezeExecutionChecklist(ctx context.Context, list tra
 		e.frozenChecklist.Store(&recorded)
 	}
 	return e.executionError(ctx, err)
-}
-
-func (e *nativeExecution) RecordLoopIntervention(ctx context.Context, event tracker.ExecutionLoopIntervention) error {
-	lease := e.claim.lease
-	e.mu.Lock()
-	attempt := e.data.AttemptID
-	e.mu.Unlock()
-	input := progresscheck.Publication{
-		Mutation:  tracker.Mutation{IdempotencyKey: attempt + ":loop:" + policy.Digest([]byte(event.Revision+"\x00"+event.ThreadID+"\x00"+event.TurnID+"\x00"+event.Action+"\x00"+strconv.FormatUint(event.Sequence, 10))), LeaseID: lease.ID, FencingToken: lease.FencingToken},
-		AttemptID: attempt, PolicyID: lease.PolicyID, LoopIntervention: &event,
-	}
-	client := e.claim.source.NativeClient()
-	err := client.PublishLoopIntervention(ctx, lease.WorkItemID, input)
-	if nativeTransportUnavailable(err) && ctx.Err() == nil {
-		err = client.PublishLoopIntervention(ctx, lease.WorkItemID, input)
-	}
-	err = e.executionError(ctx, err)
-	var refusal *APIError
-	if !errors.Is(err, runner.ErrExecutionAuthorityUnavailable) && errors.As(err, &refusal) && refusal.Status >= 400 && refusal.Status < 500 {
-		if refusal.Code == progresscheck.ChecklistSupersededCode {
-			return errors.Join(progresscheck.ErrChecklistSuperseded, err)
-		}
-		switch refusal.Status {
-		case http.StatusRequestTimeout, http.StatusTooEarly, http.StatusTooManyRequests:
-		default:
-			return errors.Join(progresscheck.ErrRoundVerdictRejected, err)
-		}
-	}
-	return err
 }
 
 func (e *nativeExecution) LatestRoundVerdict(ctx context.Context) (*progresscheck.RoundVerdict, error) {
