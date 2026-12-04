@@ -201,9 +201,9 @@ visual-e2e: build
 lint: $(GOLANGCI_LINT_RUN)
 	GOTOOLCHAIN="$(GOLANGCI_LINT_TOOLCHAIN)" "$(GOLANGCI_LINT_RUN)" run --allow-parallel-runners --concurrency=$(TEST_PROCS) --timeout=15m
 
-$(GOLANGCI_LINT_CUSTOM): $(GOLANGCI_LINT) .custom-gcl.yml $(GOLANGCI_LINT_VERSION_FILE)
+$(GOLANGCI_LINT_CUSTOM): .custom-gcl.yml $(GOLANGCI_LINT_VERSION_FILE) scripts/runner-setup.sh Makefile
 	@grep -q '^version: $(GOLANGCI_LINT_VERSION)$$' .custom-gcl.yml || { echo ".custom-gcl.yml version must match $(GOLANGCI_LINT_VERSION_FILE) ($(GOLANGCI_LINT_VERSION))"; exit 1; }
-	GOTOOLCHAIN="$(GOLANGCI_LINT_TOOLCHAIN)" "$(GOLANGCI_LINT)" custom --destination "$(GOLANGCI_LINT_CUSTOM_DIR)" --name golangci-lint-custom
+	@GOTOOLCHAIN="$(GOLANGCI_LINT_TOOLCHAIN)" TEST_PROCS="$(TEST_PROCS)" bash scripts/runner-setup.sh golangci-lint-custom "$(GOLANGCI_LINT_VERSION)" "$(HEFT_VERSION)" "$@"
 
 $(GOLANGCI_LINT):
 	@bash scripts/runner-setup.sh go-tool github.com/golangci/golangci-lint/v2/cmd/golangci-lint $(GOLANGCI_LINT_VERSION) "$(GOLANGCI_LINT)" "$(GOLANGCI_LINT_TOOLCHAIN)"
