@@ -462,21 +462,21 @@ type NativeRecoveryBodyRead struct {
 }
 
 type NativeRecovery struct {
-	HumanDiscussionSequence int64                  `json:"human_discussion_sequence,omitempty"`
-	ContinuationEligible    *bool                  `json:"continuation_eligible,omitempty"`
-	InstanceSuccesses       []FailureStepSuccess   `json:"instance_successes,omitempty"`
-	Read                    *NativeRecoveryRead    `json:"read,omitempty"`
-	Continuation            *NativeRecoveryPage    `json:"continuation,omitempty"`
-	SourceAttemptID         string                 `json:"source_attempt_id,omitempty"`
-	SourceVersionID         string                 `json:"source_version_id,omitempty"`
-	Lease                   NativeLease            `json:"lease"`
-	Issue                   NativeIssue            `json:"issue"`
-	Discussion              []NativeComment        `json:"discussion"`
-	History                 []CollaborationEvent         `json:"history"`
-	Attempts                []NativeAttempt              `json:"attempts"`
-	StartRefusals           []NativeStartRefusalReceipt  `json:"start_refusals,omitempty"`
-	Change                  *NativeChangeReference `json:"change,omitempty"`
-	ChangeDetail            *ChangeDetail          `json:"change_detail,omitempty"`
+	HumanDiscussionSequence int64                       `json:"human_discussion_sequence,omitempty"`
+	ContinuationEligible    *bool                       `json:"continuation_eligible,omitempty"`
+	InstanceSuccesses       []FailureStepSuccess        `json:"instance_successes,omitempty"`
+	Read                    *NativeRecoveryRead         `json:"read,omitempty"`
+	Continuation            *NativeRecoveryPage         `json:"continuation,omitempty"`
+	SourceAttemptID         string                      `json:"source_attempt_id,omitempty"`
+	SourceVersionID         string                      `json:"source_version_id,omitempty"`
+	Lease                   NativeLease                 `json:"lease"`
+	Issue                   NativeIssue                 `json:"issue"`
+	Discussion              []NativeComment             `json:"discussion"`
+	History                 []CollaborationEvent        `json:"history"`
+	Attempts                []NativeAttempt             `json:"attempts"`
+	StartRefusals           []NativeStartRefusalReceipt `json:"start_refusals,omitempty"`
+	Change                  *NativeChangeReference      `json:"change,omitempty"`
+	ChangeDetail            *ChangeDetail               `json:"change_detail,omitempty"`
 }
 
 func (c *NativeCheckpoint) PreservesSource() bool {
