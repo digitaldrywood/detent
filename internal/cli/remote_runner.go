@@ -9,9 +9,11 @@ import (
 	"sync"
 	"syscall"
 
+	"github.com/digitaldrywood/detent/internal/cli/codexprofile"
 	"github.com/digitaldrywood/detent/internal/cli/remoterunner"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
+	"github.com/digitaldrywood/detent/internal/hub"
 	"github.com/digitaldrywood/detent/internal/hubclient/api"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/procgroup"
@@ -132,8 +134,9 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig) error {
 			return update.EnrolledUpdate(ctx, update.RunningBuild(), request)
 		})
 	}
+	projectEvents := hub.New[project.Event](hub.WithBuffer(16))
 	provider := project.Dependencies{
-		Scheduling: scheduling, Logger: logger, GlobalDispatchGate: gate,
+		Scheduling: scheduling, Logger: logger, GlobalDispatchGate: gate, Events: projectEvents,
 		GitHubToken:      runtimeGlobalGitHubToken(cfg.Runtime.GitHubToken),
 		ConnectorFactory: cfg.ConnectorFactory, Runner: cfg.Runner,
 	}
@@ -161,7 +164,7 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig) error {
 			return cache, err
 		}, update.WorkerArtifacts(), usage)
 	manager, err = project.NewManager(project.ManagerConfigFromGlobal(cfg.Global), project.ManagerDependencies{
-		ProjectFactory: factory, Logger: logger,
+		ProjectFactory: factory, Events: projectEvents, Logger: logger,
 	})
 	if err != nil {
 		return fmt.Errorf("create runner project manager: %w", err)
@@ -188,6 +191,11 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig) error {
 	if err := startRunnerProjects(ctx, manager, scheduling); err != nil {
 		return err
 	}
+	credentialWatchDone := codexprofile.StartBackendCredentialWatchers(ctx, manager.Registry(), projectEvents, logger)
+	defer func() {
+		cancel()
+		<-credentialWatchDone
+	}()
 	return runWithShutdown(ctx, runningShutdownConfig{
 		Controller: cfg.Shutdown, Registry: manager.Registry(), Logger: logger,
 	}, func(parent context.Context) error {
