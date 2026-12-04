@@ -105,6 +105,8 @@ func DeleteConversationAttachment(ctx context.Context, tx pgcore.Transaction, ho
 	return nil
 }
 
+const conversationAttachmentReclaimOwnerKind = "conversation-attachment-reclaim"
+
 func reclaimConversationAttachmentRow(ctx context.Context, tx pgcore.Transaction, host AttachmentHost, project tracker.ProjectID, conversationID, id, archiveID string, deleted bool) error {
 	condition := `deleted_at IS NULL`
 	if deleted {
@@ -114,6 +116,11 @@ func reclaimConversationAttachmentRow(ctx context.Context, tx pgcore.Transaction
 	err := tx.DB.QueryRow(ctx, `DELETE FROM conversation_attachments WHERE organization_id=$1 AND project_id=$2 AND conversation_id=$3 AND id=$4 AND message_id IS NULL AND `+condition+` RETURNING collaboration_bytes`, tx.Organization, project, conversationID, id).Scan(&charged)
 	if err != nil {
 		return pgcore.MapError(ctx, err)
+	}
+	if deleted {
+		if err := host.RemoveArchiveOwner(ctx, artifactstore.ArchiveOwner{OrganizationID: tx.Organization, ArchiveID: archiveID, Kind: conversationAttachmentReclaimOwnerKind, ID: id}); err != nil {
+			return err
+		}
 	}
 	if err := host.RemoveArchiveOwner(ctx, artifactstore.ArchiveOwner{OrganizationID: tx.Organization, ArchiveID: archiveID, Kind: "conversation-attachment", ID: id}); err != nil {
 		return err
@@ -135,7 +142,7 @@ func conversationAttachmentCharge(ctx context.Context, tx pgcore.Transaction, pr
 func conversationBlobReferencedOutside(ctx context.Context, tx pgcore.Transaction, host AttachmentHost, archiveID, contentID, attachmentID, objectKey string) (bool, error) {
 	var referenced bool
 	err := tx.DB.QueryRow(ctx, `SELECT
-		EXISTS(SELECT 1 FROM archive_object_owners WHERE organization_id=$1 AND archive_id=$2 AND NOT (owner_kind='conversation-attachment' AND owner_id=$3)) OR
+		EXISTS(SELECT 1 FROM archive_object_owners WHERE organization_id=$1 AND archive_id=$2 AND NOT (owner_kind IN ('conversation-attachment','conversation-attachment-reclaim') AND owner_id=$3)) OR
 		EXISTS(SELECT 1 FROM conversation_attachments WHERE organization_id=$1 AND content_attachment_id=$4 AND id<>$3) OR
 		EXISTS(SELECT 1 FROM conversations WHERE organization_id=$1 AND content_attachment_id=$4) OR
 		EXISTS(SELECT 1 FROM conversation_messages WHERE organization_id=$1 AND content_attachment_id=$4) OR
@@ -194,6 +201,9 @@ func PlanDeletedConversationAttachmentReclaim(ctx context.Context, tx pgcore.Tra
 	}
 	referenced, err := conversationBlobReferencedOutside(ctx, tx, host, object.ArchiveID, a.ContentID, id, object.Reference.Key)
 	if err != nil || referenced {
+		return conversationstore.AttachmentReclaimPlan{}, err
+	}
+	if err := host.AddArchiveOwner(ctx, artifactstore.ArchiveOwner{OrganizationID: tx.Organization, ArchiveID: object.ArchiveID, Kind: conversationAttachmentReclaimOwnerKind, ID: id, CreatedAt: *a.DeletedAt}); err != nil {
 		return conversationstore.AttachmentReclaimPlan{}, err
 	}
 	ref := object.Reference
@@ -346,11 +356,20 @@ func ExpiredConversationAttachments(ctx context.Context, tx pgcore.Transaction, 
 	return items, pgcore.MapError(ctx, rows.Err())
 }
 
-func DeletedConversationAttachments(ctx context.Context, tx pgcore.Transaction, limit int) ([]conversationstore.Attachment, error) {
-	if limit < 1 || limit > corestore.MaxPageSize {
+func DeletedConversationAttachments(ctx context.Context, tx pgcore.Transaction, after conversationstore.AttachmentReclaimCursor, limit int) ([]conversationstore.Attachment, error) {
+	if limit < 1 || limit > corestore.MaxPageSize || after.DeletedAt.IsZero() != (after.ID == "") {
 		return nil, corestore.ErrInvalidPage
 	}
-	rows, err := tx.DB.Query(ctx, `SELECT `+pgConversationAttachmentColumns+` FROM conversation_attachments WHERE organization_id=$1 AND message_id IS NULL AND deleted_at IS NOT NULL AND content_attachment_id IS NOT NULL ORDER BY deleted_at,id LIMIT $2`, tx.Organization, limit)
+	var query string
+	var args []any
+	if after.DeletedAt.IsZero() {
+		query = `SELECT ` + pgConversationAttachmentColumns + ` FROM conversation_attachments WHERE organization_id=$1 AND message_id IS NULL AND deleted_at IS NOT NULL AND content_attachment_id IS NOT NULL ORDER BY deleted_at,id LIMIT $2`
+		args = []any{tx.Organization, limit}
+	} else {
+		query = `SELECT ` + pgConversationAttachmentColumns + ` FROM conversation_attachments WHERE organization_id=$1 AND message_id IS NULL AND deleted_at IS NOT NULL AND content_attachment_id IS NOT NULL AND (deleted_at,id)>($2,$3) ORDER BY deleted_at,id LIMIT $4`
+		args = []any{tx.Organization, after.DeletedAt, after.ID, limit}
+	}
+	rows, err := tx.DB.Query(ctx, query, args...)
 	if err != nil {
 		return nil, pgcore.MapError(ctx, err)
 	}

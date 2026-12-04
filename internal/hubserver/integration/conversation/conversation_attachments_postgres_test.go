@@ -1301,6 +1301,90 @@ func TestConversationAttachmentPostgresReclaim(t *testing.T) {
 	if collab, arch := readCharges(t, fixtures[1].org); collab != sharedSize || arch != obj1.Reference.CompressedSize {
 		t.Fatalf("org 1 charges after retry = (%d, %d); want (%d, %d)", collab, arch, sharedSize, obj1.Reference.CompressedSize)
 	}
+
+	// Concurrent identical-bytes upload during reclaim is fenced so reclaim cannot delete a newly committed blob.
+	racePayload := []byte("concurrent upload during reclaim")
+	raceUpload := uploadConversationAttachmentHTTP(t, h.Handler(), fixtures[0].base, h.AdminToken(), fixtures[0].id, "race.txt", "text/plain", racePayload)
+	hubfixture.RequireStatus(t, h.Request(t, http.MethodDelete, raceUpload.URL, h.AdminToken(), nil), http.StatusNoContent)
+	var concurrentStatus int
+	objects.mu.Lock()
+	objects.onDelete = func(_ string) error {
+		resp := postConversationAttachment(t, h.Handler(), fixtures[0].base, h.AdminToken(), fixtures[0].other, "race-again.txt", "text/plain", racePayload, hubapi.NewID("idem"))
+		concurrentStatus = resp.Code
+		return nil
+	}
+	objects.mu.Unlock()
+	sweptRace, err := sweeper0.SweepAttachments(t.Context())
+	objects.mu.Lock()
+	objects.onDelete = nil
+	objects.mu.Unlock()
+	if err != nil || sweptRace != 1 {
+		t.Fatalf("race reclaim sweep = %d, %v; want 1", sweptRace, err)
+	}
+	if concurrentStatus != http.StatusConflict {
+		t.Fatalf("concurrent upload during reclaim status = %d; want 409", concurrentStatus)
+	}
+	if collab, arch := readCharges(t, fixtures[0].org); collab != 0 || arch != 0 {
+		t.Fatalf("post-race-reclaim charges = (%d, %d); want (0, 0)", collab, arch)
+	}
+	reuploaded := uploadConversationAttachmentHTTP(t, h.Handler(), fixtures[0].base, h.AdminToken(), fixtures[0].other, "race-retry.txt", "text/plain", racePayload)
+	download := h.Request(t, http.MethodGet, reuploaded.URL, h.AdminToken(), nil)
+	hubfixture.RequireStatus(t, download, http.StatusOK)
+	if !bytes.Equal(download.Body.Bytes(), racePayload) {
+		t.Fatalf("reuploaded attachment body = %q; want %q", download.Body.Bytes(), racePayload)
+	}
+	hubfixture.RequireStatus(t, h.Request(t, http.MethodDelete, reuploaded.URL, h.AdminToken(), nil), http.StatusNoContent)
+	if swept, err := sweeper0.SweepAttachments(t.Context()); err != nil || swept != 1 {
+		t.Fatalf("cleanup reuploaded sweep = %d, %v; want 1", swept, err)
+	}
+
+	// Non-reclaimable deleted rows exceeding one batch (200) do not starve newer reclaimable rows.
+	if _, err := admin.ExecContext(t.Context(), `
+		WITH rows AS (
+			SELECT g,
+				'arc_pinned_'||lpad(g::text,4,'0') AS arc_id,
+				'att_pinned_'||lpad(g::text,4,'0') AS att_id,
+				lpad(to_hex(g),64,'0') AS sha,
+				'orgs/'||$1||'/blobs/sha256/00/'||lpad(to_hex(g),64,'0') AS obj_key
+			FROM generate_series(1, 200) AS g
+		),
+		ins_arc AS (
+			INSERT INTO archive_objects(organization_id,id,object_key,sha256,compressed_size,uncompressed_size,codec,schema_version,kind,retention,binding_id,customer_owned,created_at)
+			SELECT $1,arc_id,obj_key,sha,16,16,$8,$9,$10,$11,'',false,$5 FROM rows
+		),
+		ins_own AS (
+			INSERT INTO archive_object_owners(organization_id,archive_id,owner_kind,owner_id,created_at)
+			SELECT $1,arc_id,'conversation-attachment',att_id,$5 FROM rows
+		),
+		ins_cnt AS (
+			INSERT INTO conversation_content_objects(organization_id,id,archive_id,object_key,sha256,compressed_size,uncompressed_size,codec,schema_version,kind,retention,binding_id,customer_owned,created_at)
+			SELECT $1,arc_id,arc_id,obj_key,sha,16,16,$8,$9,$10,$11,'',false,$5 FROM rows
+		),
+		ins_cmt AS (
+			INSERT INTO native_comments(organization_id,id,project_id,work_item_id,sequence,body_object_key,actor_kind,actor_principal_id)
+			SELECT $1,'cmt_pin_'||lpad(g::text,4,'0'),$2,$4,100+g,obj_key,'human',$6 FROM rows
+		)
+		INSERT INTO conversation_attachments(organization_id,project_id,conversation_id,id,principal_id,name,mime,size,artifact_ref,content_attachment_id,created_at,expires_at,deleted_at,collaboration_bytes)
+		SELECT $1,$2,$3,att_id,$6,'pinned.txt','text/plain',16,'ref_pinned_'||g::text,arc_id,$5,$7,$7::timestamptz + (g * interval '1 microsecond'),0 FROM rows`,
+		fixtures[0].org, fixtures[0].project, fixtures[0].id, fixtures[0].itemID, now.Add(-2*time.Hour), hubfixture.AdminCredentialID, now.Add(-time.Hour), obj0.Reference.Codec, obj0.Reference.SchemaVersion, obj0.Reference.Kind, obj0.Reference.Retention); err != nil {
+		t.Fatal(err)
+	}
+	newerPayload := []byte("reclaimable behind 200 pinned rows")
+	newerUpload := uploadConversationAttachmentHTTP(t, h.Handler(), fixtures[0].base, h.AdminToken(), fixtures[0].other, "newer.txt", "text/plain", newerPayload)
+	newerObj := readContentObject(t, fixtures[0], fixtures[0].other, newerUpload.ID)
+	hubfixture.RequireStatus(t, h.Request(t, http.MethodDelete, newerUpload.URL, h.AdminToken(), nil), http.StatusNoContent)
+	if swept, err := sweeper0.SweepAttachments(t.Context()); err != nil || swept != 0 {
+		t.Fatalf("first batch sweep over pinned rows = %d, %v; want 0", swept, err)
+	}
+	if swept, err := sweeper0.SweepAttachments(t.Context()); err != nil || swept != 1 {
+		t.Fatalf("second batch sweep past pinned rows = %d, %v; want 1", swept, err)
+	}
+	if _, err := objects.ReadContent(t.Context(), string(fixtures[0].org), newerObj.Reference); err == nil {
+		t.Fatal("newer reclaimable blob remained after cursor advance")
+	}
+	if collab, _ := readCharges(t, fixtures[0].org); collab != 0 {
+		t.Fatalf("charge after cursor advance reclaim = %d; want 0", collab)
+	}
 }
 
 type countedWriteProbe struct {

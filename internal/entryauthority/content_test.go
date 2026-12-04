@@ -373,3 +373,63 @@ func TestContentFailureReasonAndLog(t *testing.T) {
 		}
 	}
 }
+
+func TestClientDeleteContent(t *testing.T) {
+	t.Parallel()
+	binding := Binding{Issuer: "entry", Organization: "org_delete", Generation: 1}
+	payload := []byte("delete through content rpc")
+	ref, compressed, err := attachment.PrepareArchive(binding.Organization, 1, bytes.NewReader(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	objects := map[string][]byte{ref.Key: compressed}
+	var gotReadID uint64
+	var deleted bool
+	parent, err := Start(t.Context(), binding, time.Second, DefaultTenantRequestBudget, nil, Archives{
+		Content: func(_ context.Context, request ContentRequest) ([]byte, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if request.Delete {
+				gotReadID = request.ReadID
+				deleted = true
+				delete(objects, request.Reference.Key)
+				return nil, nil
+			}
+			if request.Write {
+				objects[request.Reference.Key] = bytes.Clone(request.Data)
+				return nil, nil
+			}
+			data, ok := objects[request.Reference.Key]
+			if !ok {
+				return nil, artifact.ErrMissing
+			}
+			return bytes.Clone(data), nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = parent.Close() })
+	client := &Client{client: rpc.NewClient(channel{reader: parent.Files[0], writer: parent.Files[1], budget: time.Second}), budget: time.Second, organization: binding.Organization}
+	t.Cleanup(func() { _ = client.Close() })
+
+	if _, err := client.Content(t.Context(), ContentRequest{Organization: binding.Organization, Reference: ref, Write: true, Delete: true}); err == nil {
+		t.Fatal("combined write and delete request succeeded")
+	}
+	if err := client.DeleteContent(t.Context(), "org_other", ref); err == nil {
+		t.Fatal("cross-organization delete succeeded")
+	}
+	if err := client.DeleteContent(t.Context(), binding.Organization, ref); err != nil {
+		t.Fatalf("DeleteContent: %v", err)
+	}
+	mu.Lock()
+	wasDeleted, readID, remaining := deleted, gotReadID, len(objects)
+	mu.Unlock()
+	if !wasDeleted || readID != 0 || remaining != 0 {
+		t.Fatalf("delete state = (deleted=%t, readID=%d, remaining=%d); want (true, 0, 0)", wasDeleted, readID, remaining)
+	}
+	if _, err := client.Content(t.Context(), ContentRequest{Organization: binding.Organization, Reference: ref}); !errors.Is(err, artifact.ErrMissing) {
+		t.Fatalf("read after delete = %v; want ErrMissing", err)
+	}
+}

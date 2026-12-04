@@ -454,6 +454,18 @@ func (c *ConversationService) sweepAttachmentsPG(ctx context.Context) (int, erro
 	return swept + reclaimed, err
 }
 
+func (c *ConversationService) getAttachmentReclaimCursor() conversationstore.AttachmentReclaimCursor {
+	c.lifecycleMu.Lock()
+	defer c.lifecycleMu.Unlock()
+	return c.attachmentReclaimCursor
+}
+
+func (c *ConversationService) setAttachmentReclaimCursor(next conversationstore.AttachmentReclaimCursor) {
+	c.lifecycleMu.Lock()
+	defer c.lifecycleMu.Unlock()
+	c.attachmentReclaimCursor = next
+}
+
 func (c *ConversationService) reclaimDeletedAttachmentsPG(ctx context.Context, organization tracker.OrganizationID, alreadyCounted map[string]struct{}) (int, error) {
 	if c.Store == nil || c.Store.Contents == nil {
 		return 0, nil
@@ -462,19 +474,34 @@ func (c *ConversationService) reclaimDeletedAttachmentsPG(ctx context.Context, o
 	if !ok {
 		return 0, nil
 	}
-	var deleted []conversationstore.Attachment
-	if err := c.Server.config().TenantRepository.ReadTenant(ctx, organization, corestore.Background, func(r tenantstore.Reader) error {
-		owner, ok := r.(conversationstore.AttachmentReader)
-		if !ok {
-			return ConversationContentUnavailable()
-		}
-		var err error
-		deleted, err = owner.DeletedConversationAttachments(ctx, conversationAttachmentSweepBatch)
-		return err
-	}); err != nil {
+	cursor := c.getAttachmentReclaimCursor()
+	readBatch := func(after conversationstore.AttachmentReclaimCursor) ([]conversationstore.Attachment, error) {
+		var rows []conversationstore.Attachment
+		err := c.Server.config().TenantRepository.ReadTenant(ctx, organization, corestore.Background, func(r tenantstore.Reader) error {
+			owner, ok := r.(conversationstore.AttachmentReader)
+			if !ok {
+				return ConversationContentUnavailable()
+			}
+			var err error
+			rows, err = owner.DeletedConversationAttachments(ctx, after, conversationAttachmentSweepBatch)
+			return err
+		})
+		return rows, err
+	}
+	deleted, err := readBatch(cursor)
+	if err != nil {
 		return 0, err
 	}
+	if len(deleted) == 0 && !cursor.DeletedAt.IsZero() {
+		cursor = conversationstore.AttachmentReclaimCursor{}
+		c.setAttachmentReclaimCursor(cursor)
+		deleted, err = readBatch(cursor)
+		if err != nil {
+			return 0, err
+		}
+	}
 	reclaimed := 0
+	var lastCursor conversationstore.AttachmentReclaimCursor
 	for _, candidate := range deleted {
 		var plan conversationstore.AttachmentReclaimPlan
 		if err := c.Server.config().TenantRepository.WriteTenant(ctx, organization, corestore.Background, func(w tenantstore.Writer) error {
@@ -517,11 +544,19 @@ func (c *ConversationService) reclaimDeletedAttachmentsPG(ctx context.Context, o
 				return reclaimed, err
 			}
 		}
+		if candidate.DeletedAt != nil {
+			lastCursor = conversationstore.AttachmentReclaimCursor{DeletedAt: *candidate.DeletedAt, ID: candidate.ID}
+		}
 		if done {
 			if _, counted := alreadyCounted[candidate.ID]; !counted {
 				reclaimed++
 			}
 		}
+	}
+	if len(deleted) < conversationAttachmentSweepBatch {
+		c.setAttachmentReclaimCursor(conversationstore.AttachmentReclaimCursor{})
+	} else {
+		c.setAttachmentReclaimCursor(lastCursor)
 	}
 	return reclaimed, nil
 }

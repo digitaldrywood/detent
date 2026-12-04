@@ -13,9 +13,14 @@ type AttachmentReclaimPlan struct {
 	Delete    *attachment.ArchiveReference
 }
 
+type AttachmentReclaimCursor struct {
+	DeletedAt time.Time
+	ID        string
+}
+
 type AttachmentReader interface {
 	ExpiredConversationAttachments(context.Context, time.Time, int) ([]Attachment, error)
-	DeletedConversationAttachments(context.Context, int) ([]Attachment, error)
+	DeletedConversationAttachments(context.Context, AttachmentReclaimCursor, int) ([]Attachment, error)
 	MessageAttachments(context.Context, tracker.ProjectID, string, []string) (map[string][]Attachment, error)
 	MessageSequences(context.Context, string, []string) (map[string]int64, error)
 	AttachmentConversation(context.Context, tracker.ProjectID, string) (Conversation, error)
