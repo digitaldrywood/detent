@@ -390,6 +390,9 @@ func TestConversationUnsentAttachmentReclaimsArchiveCharge(t *testing.T) {
 				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodDelete, upload.URL, f.token, nil), http.StatusNoContent)
 			}
 			want := size
+			if test.expire && !test.shared {
+				want = 0
+			}
 			if test.shared {
 				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodGet, other.URL, f.token, nil), http.StatusOK)
 			}
@@ -398,12 +401,34 @@ func TestConversationUnsentAttachmentReclaimsArchiveCharge(t *testing.T) {
 			}
 			if test.shared {
 				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodDelete, other.URL, f.token, nil), http.StatusNoContent)
+				if got := usage() - before; got != size {
+					t.Fatalf("last charged upload retained charge=%d; want %d", got, size)
+				}
+				if _, err := f.stagedConversationArchive(t.Context(), ref); err != nil {
+					t.Fatalf("last charged upload lost its retained archive: %v", err)
+				}
+				if swept, err := f.service.conversations.SweepAttachments(t.Context()); err != nil || swept != 1 {
+					t.Fatalf("reclaim swept=%d; want 1: %v", swept, err)
+				}
+			} else if !test.expire {
+				if got := usage() - before; got != size {
+					t.Fatalf("last charged upload retained charge=%d; want %d", got, size)
+				}
+				if _, err := f.stagedConversationArchive(t.Context(), ref); err != nil {
+					t.Fatalf("last charged upload lost its retained archive: %v", err)
+				}
+				if swept, err := f.service.conversations.SweepAttachments(t.Context()); err != nil || swept != 1 {
+					t.Fatalf("reclaim swept=%d; want 1: %v", swept, err)
+				}
 			}
-			if got := usage() - before; got != size {
-				t.Fatalf("last charged upload retained charge=%d; want %d", got, size)
+			if got := usage() - before; got != 0 {
+				t.Fatalf("post-reclaim charge=%d; want 0", got)
 			}
-			if _, err := f.stagedConversationArchive(t.Context(), ref); err != nil {
-				t.Fatalf("last charged upload lost its retained archive: %v", err)
+			if _, err := f.stagedConversationArchive(t.Context(), ref); !errors.Is(err, corestore.ErrNotFound) {
+				t.Fatalf("reclaimed archive err=%v; want ErrNotFound", err)
+			}
+			if _, err := objects.ReadContent(t.Context(), string(f.project.OrganizationID), ref); err == nil {
+				t.Fatal("reclaimed blob remained readable")
 			}
 		})
 	}
