@@ -53,6 +53,11 @@ type conversationWorkerFixture struct {
 
 func newConversationWorkerFixture(t *testing.T, contents ...attachment.ArchiveContentStore) *conversationWorkerFixture {
 	t.Helper()
+	return newConversationWorkerFixtureWithAdmin(t, nil, contents...)
+}
+
+func newConversationWorkerFixtureWithAdmin(t *testing.T, admin *sql.DB, contents ...attachment.ArchiveContentStore) *conversationWorkerFixture {
+	t.Helper()
 	fixture := &conversationWorkerFixture{now: time.Now().UTC().Truncate(time.Second)}
 	config := Config{RunDetails: &verifiedAttemptDetails{}, Conversation: &ConversationConfig{Enabled: true, QuestionTimeout: time.Hour}, Clock: func() time.Time {
 		fixture.mu.Lock()
@@ -70,7 +75,12 @@ func newConversationWorkerFixture(t *testing.T, contents ...attachment.ArchiveCo
 	if len(contents) > 0 {
 		config.Conversation.ArchiveContents = contents[0]
 	}
-	f := newDefaultNativeFixture(t, config)
+	var f nativeFixture
+	if admin != nil {
+		f = newNativeFixture(t, newClockedPostgresNativeServiceWithAdmin(t, config, admin), "", "Example project")
+	} else {
+		f = newDefaultNativeFixture(t, config)
+	}
 	f.service.registerConversationRoutes(f.service.echo)
 	fixture.nativeFixture = f
 	fixture.chat = f.service.conversations

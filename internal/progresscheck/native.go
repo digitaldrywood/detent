@@ -138,14 +138,44 @@ func nativeAttemptEntry(a tracker.NativeAttempt, terminal *TerminalEvidence) (At
 	return entry, true
 }
 
-func RepeatedSetupRefusals(attempts []tracker.NativeAttempt, currentHead string) (string, []string) {
-	entries := make([]Attempt, 0, len(attempts))
-	for _, a := range attempts {
+func RepeatedSetupRefusals(recovery tracker.NativeRecovery, currentHead string) (string, []string) {
+	entries := make([]Attempt, 0, len(recovery.Attempts))
+	for _, a := range recovery.Attempts {
 		if entry, ok := nativeAttemptEntry(a, nil); ok {
 			entries = append(entries, entry)
 		}
 	}
-	return unresolvedRepeatedSetupRefusal(entries, nil, currentHead, "")
+	return unresolvedRepeatedSetupRefusal(entries, nativeReviewReceipts(recovery.ChangeDetail), currentHead, "")
+}
+
+func nativeReviewReceipts(detail *tracker.ChangeDetail) []Receipt {
+	if detail == nil || len(detail.Reviews) == 0 {
+		return nil
+	}
+	versionHeads := make(map[string]string, len(detail.Versions))
+	for _, v := range detail.Versions {
+		versionHeads[v.ID] = v.HeadSHA
+	}
+	receipts := make([]Receipt, 0, len(detail.Reviews))
+	for _, review := range detail.Reviews {
+		receipt := Receipt{ID: review.ID, Step: "review", Outcome: review.Decision, HeadSHA: versionHeads[review.VersionID], Detail: bound(review.Body, 512)}
+		if review.SecurityAudit != nil {
+			receipt.Step = "security_audit"
+			receipt.BaseSHA = review.SecurityAudit.Run.BaseSHA
+			receipt.HeadSHA = review.SecurityAudit.Run.HeadSHA
+			receipt.Outcome = review.SecurityAudit.Verdict
+		}
+		if review.Validator != nil {
+			receipt.Step = "validator"
+			receipt.Detail = bound(review.Validator.Summary, 512)
+		}
+		if review.ImplementationReview != nil {
+			receipt.Step = "implementation_review"
+			receipt.Detail = bound(review.ImplementationReview.Summary, 512)
+		}
+		receipts = append(receipts, receipt)
+	}
+	return receipts
 }
 
 func nativeRequest(recovery tracker.NativeRecovery, policy, instance string, terminal *TerminalEvidence) Request {
@@ -205,10 +235,6 @@ func nativeRequest(recovery tracker.NativeRecovery, policy, instance string, ter
 		if detail.Change.CurrentVersion != "" {
 			r.AvailableSteps = append(r.AvailableSteps, "merge")
 		}
-		versionHeads := make(map[string]string, len(detail.Versions))
-		for _, v := range detail.Versions {
-			versionHeads[v.ID] = v.HeadSHA
-		}
 		if len(detail.Versions) > 0 {
 			v := detail.Versions[len(detail.Versions)-1]
 			r.SourceSHA, r.BaseSHA = v.HeadSHA, v.BaseSHA
@@ -235,24 +261,7 @@ func nativeRequest(recovery tracker.NativeRecovery, policy, instance string, ter
 		for _, check := range detail.Checks {
 			r.Receipts = append(r.Receipts, Receipt{ID: check.VersionID + ":" + check.CheckRunID, Step: "check", Outcome: check.Conclusion, HeadSHA: check.HeadSHA})
 		}
-		for _, review := range detail.Reviews {
-			receipt := Receipt{ID: review.ID, Step: "review", Outcome: review.Decision, HeadSHA: versionHeads[review.VersionID], Detail: bound(review.Body, 512)}
-			if review.SecurityAudit != nil {
-				receipt.Step = "security_audit"
-				receipt.BaseSHA = review.SecurityAudit.Run.BaseSHA
-				receipt.HeadSHA = review.SecurityAudit.Run.HeadSHA
-				receipt.Outcome = review.SecurityAudit.Verdict
-			}
-			if review.Validator != nil {
-				receipt.Step = "validator"
-				receipt.Detail = bound(review.Validator.Summary, 512)
-			}
-			if review.ImplementationReview != nil {
-				receipt.Step = "implementation_review"
-				receipt.Detail = bound(review.ImplementationReview.Summary, 512)
-			}
-			r.Receipts = append(r.Receipts, receipt)
-		}
+		r.Receipts = append(r.Receipts, nativeReviewReceipts(detail)...)
 		for _, comment := range detail.Discussion {
 			r.Comments = append(r.Comments, Comment{ID: comment.ID, Human: comment.Actor.Kind == "human", Body: bound(comment.Body, 384)})
 		}
