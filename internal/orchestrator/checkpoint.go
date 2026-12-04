@@ -47,32 +47,7 @@ func (o *Orchestrator) checkpointValidator(issueID string, attemptID int64, gene
 			return runner.ErrExecutionAuthorityUnavailable
 		}
 		if !attempt.LeaseExpiresAt.After(o.clockNow()) {
-			// Runtime ownership and the current lane, not a missed heartbeat, decide
-			// whether this live worker may checkpoint. Renew through the heartbeat
-			// writer, which only updates active attempts.
-			if owned.progress != nil {
-				owned.progress.mu.Lock()
-				defer owned.progress.mu.Unlock()
-				if owned.progress.closed {
-					return runner.ErrExecutionAuthorityUnavailable
-				}
-			}
-			heartbeat := o.runningWorkAttemptHeartbeat(nil, owned.withProgress(), o.clockNow())
-			if err := recordWorkAttemptHeartbeat(ctx, o.workAttempts, heartbeat); err != nil {
-				return err
-			}
-			if owned.progress != nil {
-				owned.progress.persisted.Store(&heartbeat)
-			}
-			// Ownership can change while storage is blocked.
-			current = o.latestRuntimeState.Load()
-			if current == nil {
-				return runner.ErrExecutionAuthorityUnavailable
-			}
-			latest, ok := current.Running[issueID]
-			if !ok || latest.WorkAttemptID != attemptID || latest.Generation != generation || latest.Mode != runner.RunModeImplement {
-				return runner.ErrExecutionAuthorityUnavailable
-			}
+			return runner.ErrExecutionAuthorityUnavailable
 		}
 		return ctx.Err()
 	}

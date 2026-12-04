@@ -63,6 +63,7 @@ var (
 	ErrStateUpdateBlocked            = errors.New("issue state update blocked")
 	ErrPullRequestMergeQueueRequired = errors.New("pull request must use the merge queue")
 	ErrPullRequestBaseOutOfDate      = errors.New("pull request base is out of date")
+	ErrPullRequestMergeRejected      = errors.New("pull request merge was rejected")
 )
 
 type retryableError struct {
@@ -168,7 +169,15 @@ type PullRequestCommenter interface {
 }
 
 type PullRequestMerger interface {
-	MergePullRequest(context.Context, string, int, string, string) error
+	MergePullRequestToBase(context.Context, PullRequestMergeTarget, string) error
+}
+
+type PullRequestMergeTarget struct {
+	Repository     string
+	Number         int
+	HeadSHA        string
+	BaseRepository string
+	BaseRef        string
 }
 
 type PullRequestMergeQueue interface {

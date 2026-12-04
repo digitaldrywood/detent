@@ -28,9 +28,11 @@ const (
 )
 
 type deferredCompletion struct {
+	recoveredLeaseExpiry   time.Time
 	FailureDecision        *tracker.FailureAttribution    `json:"failure_decision,omitempty"`
 	Schema                 int                            `json:"schema"`
 	Running                Running                        `json:"running"`
+	MergeControl           *bool                          `json:"merge_control,omitempty"`
 	Request                deferredCompletionRequest      `json:"request"`
 	Result                 runpkg.RunResult               `json:"result"`
 	Error                  string                         `json:"error,omitempty"`
@@ -121,6 +123,7 @@ func newDeferredCompletion(event runpkg.Completion, running Running, fenceErr er
 		WorkerProcessReap:      errors.Is(event.Err, runpkg.ErrWorkerProcessReap),
 		NativeRecoveryRequired: errors.Is(event.Err, runpkg.ErrNativeRecoveryRequired),
 		Running:                running,
+		MergeControl:           new(running.mergeControl),
 		Request:                deferredCompletionRequestFromRun(event.Request),
 		Result:                 event.Result,
 		Error:                  errorString(event.Err),
@@ -132,6 +135,9 @@ func newDeferredCompletion(event runpkg.Completion, running Running, fenceErr er
 	}
 	if decision, ok := runpkg.FailureDecision(event.Err); ok {
 		record.FailureDecision = &decision
+	}
+	if running.legacyDeferredMerge {
+		record.MergeControl = nil
 	}
 	// Error interfaces do not round-trip through JSON. Retain actual quota
 	// response evidence so completion replay uses the same capacity owner.
@@ -278,6 +284,9 @@ func (o *Orchestrator) deferTrackerUnavailableCompletion(
 	running Running,
 	fenceErr error,
 ) {
+	if running.mergeControl && ctx.Err() != nil {
+		return
+	}
 	// A retired native lease is an obsolete completion, not a tracker outage.
 	// Reuse completion rejection rather than enqueueing the same dead token.
 	if errors.Is(fenceErr, runpkg.ErrExecutionAuthorityUnavailable) {
@@ -432,23 +441,36 @@ func (o *Orchestrator) persistDeferredCompletion(ctx context.Context, state *Sta
 		record.Running.progress.mu.Lock()
 		defer record.Running.progress.mu.Unlock()
 	}
-	if o.heartbeats != nil {
-		o.heartbeats.upsert(heartbeatTarget{
-			progress:             record.Running.progress,
-			issueID:              record.Running.Issue.ID,
-			claimOwner:           firstNonBlank(state.Claimed[record.Running.Issue.ID].Owner, o.claimOwner()),
-			workAttemptHeartbeat: heartbeat,
-			workerProcess:        record.Running.WorkerProcess,
-		})
-	}
 	if err := o.workAttempts.RecordWorkAttemptHeartbeat(ctx, heartbeat); err != nil {
 		if o.logger != nil {
 			o.logger.Error("deferred completion persistence failed", "attempt_id", record.Running.WorkAttemptID, "issue_id", record.Running.Issue.ID, "error", err)
 		}
+		if ctx.Err() == nil && record.recoveredLeaseExpiry.After(o.clockNow()) &&
+			!errors.Is(err, store.ErrNotFound) && !errors.Is(err, store.ErrWorkAttemptTerminal) {
+			heartbeat.LeaseExpiresAt = record.recoveredLeaseExpiry
+			o.trackDeferredCompletionHeartbeat(state, record, heartbeat)
+		}
 		return false
 	}
+	if record.Running.progress != nil {
+		record.Running.progress.persisted.Store(&heartbeat)
+	}
+	o.trackDeferredCompletionHeartbeat(state, record, heartbeat)
 	o.applyWorkAttemptHeartbeatSnapshot(state, record.Running.WorkAttemptID, heartbeat, nil)
 	return true
+}
+
+func (o *Orchestrator) trackDeferredCompletionHeartbeat(state *State, record deferredCompletion, heartbeat store.WorkAttemptHeartbeat) {
+	claim := state.Claimed[record.Running.Issue.ID]
+	o.heartbeats.upsert(heartbeatTarget{
+		progress:             record.Running.progress,
+		issueID:              record.Running.Issue.ID,
+		claimOwner:           firstNonBlank(claim.Owner, o.claimOwner()),
+		localLeaseDeadline:   claimRenewalDeadline(claim),
+		attemptDeadline:      heartbeat.LeaseExpiresAt,
+		workAttemptHeartbeat: heartbeat,
+		workerProcess:        record.Running.WorkerProcess,
+	})
 }
 
 func deferredCompletionMetadataJSON(record deferredCompletion) (string, error) {
@@ -492,7 +514,10 @@ func decodeDeferredCompletion(attempt store.WorkAttempt) (deferredCompletion, er
 		return deferredCompletion{}, fmt.Errorf("deferred completion attempt_id = %d, want %d", record.Running.WorkAttemptID, attempt.ID)
 	}
 	record.Running.CompletionOwnershipReleased = true
+	record.Running.mergeControl = record.MergeControl != nil && *record.MergeControl
+	record.Running.legacyDeferredMerge = record.MergeControl == nil && record.Request.Mode == runpkg.RunModeMerge
 	record.Persisted = true
+	record.recoveredLeaseExpiry = attempt.LeaseExpiresAt
 	return record, nil
 }
 

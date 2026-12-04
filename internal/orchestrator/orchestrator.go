@@ -1602,19 +1602,7 @@ func (o *Orchestrator) abandonClaimWithReason(ctx context.Context, issueID strin
 		}
 		return err
 	}
-	if !o.cfg.Claiming.Enabled || strings.TrimSpace(o.cfg.Claiming.LeaseField) == "" {
-		return nil
-	}
-	if strings.TrimSpace(issueID) == "" || o.connector == nil {
-		return nil
-	}
 	o.heartbeats.remove(issueID)
-	if err := o.connector.SetField(ctx, issueID, o.cfg.Claiming.LeaseField, ""); err != nil {
-		if o.logger != nil {
-			o.logger.Warn("abandon claim lease failed", "issue_id", issueID, "error", err)
-		}
-		return err
-	}
 	return nil
 }
 

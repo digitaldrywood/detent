@@ -99,14 +99,14 @@ func TestCheckpointValidator(t *testing.T) {
 				orch.latestRuntimeState.Store(state)
 			}
 			err := orch.checkpointValidator(issue.ID, 23, 5)(ctx)
-			if (err == nil) != (scenario == "owned" || scenario == "expired lease" || scenario == "lease expires during lookup") {
+			if (err == nil) != (scenario == "owned") {
 				t.Fatalf("checkpoint validation = %v", err)
 			}
 		})
 	}
 }
 
-func TestCheckpointRenewsExpiredLease(t *testing.T) {
+func TestCheckpointRejectsExpiredLease(t *testing.T) {
 	for _, scenario := range []string{"owned", "with progress", "wrong generation", "lane changed"} {
 		t.Run(scenario, func(t *testing.T) {
 			t.Parallel()
@@ -134,20 +134,18 @@ func TestCheckpointRenewsExpiredLease(t *testing.T) {
 				return []connector.Issue{issue}, nil
 			}}
 			err := o.checkpointValidator(issue.ID, id, 5)(t.Context())
-			wantOK := scenario == "owned" || scenario == "with progress"
-			if (err == nil) != wantOK {
-				t.Fatalf("checkpoint: %v", err)
+			if !errors.Is(err, runner.ErrExecutionAuthorityUnavailable) {
+				t.Fatalf("checkpoint = %v, want %v", err, runner.ErrExecutionAuthorityUnavailable)
 			}
 			attempt, err := db.WorkAttempt(t.Context(), id)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if wantOK {
-				if !attempt.LeaseExpiresAt.Equal(o.workAttemptLeaseExpiresAt(now)) || !attempt.HeartbeatAt.Equal(now) {
-					t.Fatalf("lease not renewed: %+v", attempt)
-				}
-			} else if !attempt.LeaseExpiresAt.Equal(expired) {
-				t.Fatalf("unowned lease renewed: %v", attempt.LeaseExpiresAt)
+			if !attempt.LeaseExpiresAt.Equal(expired) {
+				t.Fatalf("expired lease renewed: %v", attempt.LeaseExpiresAt)
+			}
+			if running.progress != nil && running.progress.persisted.Load() != nil {
+				t.Fatalf("expired lease published progress heartbeat: %+v", running.progress.persisted.Load())
 			}
 		})
 	}

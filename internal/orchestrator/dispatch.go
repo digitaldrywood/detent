@@ -27,6 +27,12 @@ func (o *Orchestrator) dispatchPlanner() dispatchPlanner {
 	planner := newDispatchPlanner(o.cfg)
 	planner.nativeWorkflow = o.nativeWorkflow()
 	planner.boundedAdmission = o.scheduling != nil
+	planner.durableWorkAttempts = o.workAttempts != nil
+	_, headOnly := o.connector.(interface {
+		MergePullRequest(context.Context, string, int, string, string) error
+	})
+	_, targetBound := o.connector.(connector.PullRequestMerger)
+	planner.headOnlyMerge = headOnly && !targetBound
 	return planner
 }
 
@@ -628,6 +634,9 @@ func (o *Orchestrator) dispatchIssueWithGlobalGrant(
 	if reason := humanDependencyWaitReason(issue.BlockedBy); reason != "" {
 		return dispatchIssueOutcome{reason: dispatchSkipBlockedByDependency, waitReason: reason}
 	}
+	if planner := o.dispatchPlanner(); !planner.nativeWorkflow && mergeWorkerIssue(issue) && mergeWorkerProgrammaticMergeReady(issue, o.cfg) && !planner.allowsDirectPullRequestMerge() {
+		return dispatchIssueOutcome{reason: dispatchSkipAwaitingGate, waitReason: nativeMergeRequired}
+	}
 	if !o.localIntakeAllows(state, issue) {
 		return dispatchIssueOutcome{reason: dispatchSkipInactiveState, waitReason: "local intake disabled"}
 	}
@@ -773,7 +782,7 @@ func (o *Orchestrator) dispatchIssueWithGlobalGrant(
 		}
 	}()
 	if mergeControl {
-		decision.Reason = mergeControlCheckedHeadOutput
+		decision.Reason = mergeControlCheckedHeadReason
 	}
 	mergeTiming := o.markMergeWorkerSlotAcquired(state, issue, now)
 	o.logSchedulerSlotDecision(issue, "acquired", decision, projectStats)
@@ -977,6 +986,7 @@ func (o *Orchestrator) dispatchIssueWithGlobalGrant(
 		ClaimPolicy:            o.cfg.Policy,
 		Generation:             generation,
 		Mode:                   runMode,
+		mergeControl:           mergeControl,
 		DispatchSourceState:    dispatchStartSourceState,
 		DispatchTargetState:    dispatchStartTargetState,
 		DispatchWorkpadHash:    dispatchWorkpadHash,
@@ -1062,16 +1072,14 @@ func (o *Orchestrator) dispatchIssueWithGlobalGrant(
 	)
 	o.publishRuntimeState(state)
 	running := state.Running[issue.ID]
+	o.trackRunningHeartbeat(state, running, claim, now)
 	if mergeControl {
-		completionCtx, cancelCompletion := context.WithTimeout(ctx, min(o.cfg.MergeWorkerMaxDuration, 30*time.Second))
-		defer cancelCompletion()
-		o.handleRunResult(completionCtx, state, runpkg.Completion{
+		o.handleRunResult(ctx, state, runpkg.Completion{
 			IssueID: issue.ID, Request: request, CompletedAt: now,
-			Result: runpkg.RunResult{FinalState: runpkg.FinalStateCompleted, Output: mergeControlCheckedHeadOutput},
+			Result: runpkg.RunResult{FinalState: runpkg.FinalStateCompleted},
 		})
 		return dispatchIssueOutcome{dispatched: true, mergeControl: true}
 	}
-	o.trackRunningHeartbeat(state, running, claim, now)
 	running.done = o.supervisor.Dispatch(runCtx, request, o.runResults)
 	state.Running[issue.ID] = running
 	durationLimitTransferred = true

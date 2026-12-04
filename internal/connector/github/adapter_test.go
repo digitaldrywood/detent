@@ -1280,6 +1280,7 @@ func TestConnectorMergePullRequestClassifiesBaseRefusal(t *testing.T) {
 		want    bool
 		body    string
 		quota   bool
+		outcome error
 	}{
 		{name: "strict protection", status: 405, message: "Head branch is out of date. Review and try the merge again.", want: true},
 		{name: "base race", status: 405, message: "Base branch was modified. Review and try the merge again.", want: true},
@@ -1294,6 +1295,8 @@ func TestConnectorMergePullRequestClassifiesBaseRefusal(t *testing.T) {
 		{name: "closure mentioning base refusal", status: 405, message: "Pull Request is closed. Base branch was modified."},
 		{name: "malformed JSON cannot supply base refusal", status: 405, body: `{"message":"Base branch was modified"`},
 		{name: "quota precedes base refusal", status: 403, message: "Base branch was modified", quota: true},
+		{name: "explicit rejection", status: 200, body: `{"merged":false}`, outcome: connector.ErrPullRequestMergeRejected},
+		{name: "missing outcome", status: 200, body: `{}`, outcome: ErrInvalidResponse},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -1320,6 +1323,12 @@ func TestConnectorMergePullRequestClassifiesBaseRefusal(t *testing.T) {
 				t.Fatal(err)
 			}
 			err = c.MergePullRequest(t.Context(), "example/repo", 42, "checked-head", "squash")
+			if tt.outcome != nil {
+				if !errors.Is(err, tt.outcome) {
+					t.Fatalf("merge error = %v, want %v", err, tt.outcome)
+				}
+				return
+			}
 			if errors.Is(err, connector.ErrPullRequestBaseOutOfDate) != tt.want {
 				t.Fatalf("error = %v, want base refusal %t", err, tt.want)
 			}
@@ -1440,7 +1449,7 @@ func TestConnectorHydratePullRequestRefreshesCurrentStatus(t *testing.T) {
 		{
 			method: http.MethodGet,
 			path:   "/repos/example/repo/pulls/42",
-			body:   `{"node_id":"PR_42","number":42,"html_url":"https://github.com/example/repo/pull/42","state":"open","mergeable_state":"clean","draft":false,"labels":[{"name":"Ready to Merge"},{"name":"bug"}],"head":{"ref":"detent/example_repo_1","sha":"head-sha"},"base":{"ref":"main","sha":"base-sha"},"updated_at":"2026-06-26T13:00:00Z"}`,
+			body:   `{"node_id":"PR_42","number":42,"html_url":"https://github.com/example/repo/pull/42","state":"open","mergeable_state":"clean","draft":false,"labels":[{"name":"Ready to Merge"},{"name":"bug"}],"head":{"ref":"detent/example_repo_1","sha":"head-sha","repo":{"full_name":"example/fork"}},"base":{"ref":"main","sha":"base-sha","repo":{"full_name":"example/repo"}},"updated_at":"2026-06-26T13:00:00Z"}`,
 		},
 		{
 			method: http.MethodGet,
@@ -1476,7 +1485,7 @@ func TestConnectorHydratePullRequestRefreshesCurrentStatus(t *testing.T) {
 		t.Fatalf("HydratePullRequest().PullRequest = nil, want hydrated pull request")
 	}
 	pr := got.PullRequest
-	if pr.NodeID != "PR_42" || pr.Number != 42 || pr.State != "OPEN" || pr.MergeableState != "clean" || pr.HeadSHA != "head-sha" || pr.BaseRef != "main" || pr.BaseSHA != "base-sha" {
+	if pr.NodeID != "PR_42" || pr.Number != 42 || pr.State != "OPEN" || pr.MergeableState != "clean" || pr.HeadSHA != "head-sha" || pr.BaseRepository != "example/repo" || pr.BaseRef != "main" || pr.BaseSHA != "base-sha" {
 		t.Fatalf("hydrated pull request = %#v, want current clean pull request details", pr)
 	}
 	if pr.CIStatus != "pass" || pr.CheckRunCount != 1 {

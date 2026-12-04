@@ -66,7 +66,7 @@ func (o *Orchestrator) operatorMergeWedgedPullRequests(ctx context.Context, stat
 	return o.runOperatorAction(workflowconfig.OperatorActionMergeWhenWedged, func() map[string]struct{} {
 		transitioned := map[string]struct{}{}
 		merger, ok := o.connector.(connector.PullRequestMerger)
-		if !ok {
+		if !ok || !o.dispatchPlanner().allowsDirectPullRequestMerge() {
 			return transitioned
 		}
 		queueInspector, hasQueueInspector := o.connector.(interface {
@@ -74,6 +74,10 @@ func (o *Orchestrator) operatorMergeWedgedPullRequests(ctx context.Context, stat
 		})
 		for _, issue := range issues {
 			if !operatorMergeWedgedCandidate(issue, state, o.cfg, now) {
+				continue
+			}
+			target, valid := pullRequestMergeTarget(issue)
+			if !valid {
 				continue
 			}
 			if hasQueueInspector {
@@ -88,7 +92,7 @@ func (o *Orchestrator) operatorMergeWedgedPullRequests(ctx context.Context, stat
 					continue
 				}
 			}
-			if err := merger.MergePullRequest(ctx, pullRequestRepository(issue), pullRequestNumber(issue), strings.TrimSpace(issue.PullRequest.HeadSHA), o.cfg.MergeMethod); err != nil {
+			if err := merger.MergePullRequestToBase(ctx, target, o.cfg.MergeMethod); err != nil {
 				if o.logger != nil {
 					o.logger.Warn("operator_merge_when_wedged_failed", mergeWorkerLogAttrs(issue, "error", err)...)
 				}

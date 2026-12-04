@@ -359,6 +359,20 @@ func (c *autoPromoteTickMergeConnector) MergePullRequest(_ context.Context, repo
 	return nil
 }
 
+func (c *autoPromoteTickMergeConnector) MergePullRequestToBase(ctx context.Context, target connector.PullRequestMergeTarget, method string) error {
+	for _, issue := range c.stateIssues {
+		current, ok := pullRequestMergeTarget(issue)
+		if !ok || current.Number != target.Number || !strings.EqualFold(current.Repository, target.Repository) {
+			continue
+		}
+		if current.HeadSHA != target.HeadSHA || current.BaseRef != target.BaseRef || !strings.EqualFold(current.BaseRepository, target.BaseRepository) {
+			return connector.ErrPullRequestMergeRejected
+		}
+		return c.MergePullRequest(ctx, target.Repository, target.Number, target.HeadSHA, method)
+	}
+	return connector.ErrPullRequestMergeRejected
+}
+
 type autoPromoteTickValidator struct {
 	mu       sync.Mutex
 	result   gate.ValidatorResult
