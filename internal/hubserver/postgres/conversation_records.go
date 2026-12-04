@@ -277,8 +277,8 @@ func (s *session) ExpiredConversationAttachments(ctx context.Context, now time.T
 	return conversationrecords.ExpiredConversationAttachments(ctx, s.transactionHandle(), now, limit)
 }
 
-func (s *session) DeletedConversationAttachments(ctx context.Context, limit int) ([]conversationstore.Attachment, error) {
-	return conversationrecords.DeletedConversationAttachments(ctx, s.transactionHandle(), limit)
+func (s *session) DeletedConversationAttachments(ctx context.Context, after conversationstore.AttachmentReclaimCursor, limit int) ([]conversationstore.Attachment, error) {
+	return conversationrecords.DeletedConversationAttachments(ctx, s.transactionHandle(), after, limit)
 }
 
 func (s *session) PlanDeletedConversationAttachmentReclaim(ctx context.Context, project tracker.ProjectID, conversationID, id string) (conversationstore.AttachmentReclaimPlan, error) {
