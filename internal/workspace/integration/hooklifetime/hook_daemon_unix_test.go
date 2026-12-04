@@ -37,6 +37,9 @@ func TestHookDaemonWorkspaceTeardown(t *testing.T) {
 		"failed removal hook",
 		"failed creation quarantine",
 		"fresh checkout quarantine",
+		"stale empty directory",
+		"stale non-directory",
+		"missing workspace path",
 		"stale dirty worktree quarantine",
 		"stale clean worktree removal",
 		"retained worktree retry",
@@ -120,7 +123,7 @@ func TestHookDaemonWorkspaceTeardown(t *testing.T) {
 				if _, err := backend.CleanupIssue(ctx, issue); err != nil {
 					t.Fatalf("cleanup retained worktree = %v", err)
 				}
-			case "stale dirty worktree quarantine", "stale clean worktree removal":
+			case "stale empty directory", "stale non-directory", "missing workspace path", "stale dirty worktree quarantine", "stale clean worktree removal":
 				if err != nil || !daemon.Alive(t) {
 					t.Fatalf("service failed to start: %v", err)
 				}
@@ -141,8 +144,12 @@ func TestHookDaemonWorkspaceTeardown(t *testing.T) {
 						t.Errorf("cleanup retained sibling: %v", err)
 					}
 				})
+				shellDir := info.Path
+				if mode == "stale empty directory" || mode == "stale non-directory" || mode == "missing workspace path" {
+					shellDir = opts.Root
+				}
 				shell := exec.Command("sh", "-c", `read -r reply && test "$reply" = alive`)
-				shell.Dir = info.Path
+				shell.Dir = shellDir
 				shell.Env = []string{"PATH=/usr/bin:/bin"}
 				input, err := shell.StdinPipe()
 				if err != nil {
@@ -157,10 +164,31 @@ func TestHookDaemonWorkspaceTeardown(t *testing.T) {
 						_ = shell.Wait()
 					}
 				})
-				gitfixture.Git(t, info.Path, "checkout", "-b", "stale-other")
-				if mode == "stale dirty worktree quarantine" {
-					if err := os.WriteFile(filepath.Join(info.Path, "evidence"), []byte("stale\n"), 0o600); err != nil {
+				switch mode {
+				case "stale empty directory":
+					if err := os.RemoveAll(info.Path); err != nil {
 						t.Fatal(err)
+					}
+					if err := os.MkdirAll(info.Path, 0o700); err != nil {
+						t.Fatal(err)
+					}
+				case "stale non-directory":
+					if err := os.RemoveAll(info.Path); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(info.Path, []byte("stale-file"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				case "missing workspace path":
+					if err := os.RemoveAll(info.Path); err != nil {
+						t.Fatal(err)
+					}
+				default:
+					gitfixture.Git(t, info.Path, "checkout", "-b", "stale-other")
+					if mode == "stale dirty worktree quarantine" {
+						if err := os.WriteFile(filepath.Join(info.Path, "evidence"), []byte("stale\n"), 0o600); err != nil {
+							t.Fatal(err)
+						}
 					}
 				}
 				opts.Hooks.AfterCreate = ""

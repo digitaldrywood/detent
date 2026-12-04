@@ -1427,6 +1427,8 @@ func (l *LocalGit) ensureWorktree(ctx context.Context, path string, branch strin
 				return false, fmt.Errorf("remove stale workspace path: %w", err)
 			}
 		}
+	} else if err := l.uses.Stop(ctx, path); err != nil {
+		return false, err
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return false, fmt.Errorf("create workspace parent: %w", err)
@@ -2132,6 +2134,16 @@ func nextWorktreeAdminPath(adminRoot string, workspaceBase string) (string, erro
 }
 
 func readLinkedWorktreeGitDir(workspacePath string) (string, bool, error) {
+	wsInfo, err := os.Lstat(workspacePath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("inspect linked worktree path: %w", err)
+	}
+	if !wsInfo.IsDir() {
+		return "", false, nil
+	}
 	path := filepath.Join(workspacePath, ".git")
 	info, err := os.Lstat(path)
 	if errors.Is(err, fs.ErrNotExist) {
