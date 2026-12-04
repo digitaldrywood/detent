@@ -4790,6 +4790,69 @@ type ReportEventFact struct {
 	ActivityNoChangeStatus  string
 }
 
+type ReportHourlyActor struct {
+	OrganizationID tracker.OrganizationID
+	ProjectID      tracker.ProjectID
+	BucketStart    time.Time
+	ActorKind      string
+	ActorID        string
+	ActorName      string
+	CompletedCount int32
+}
+
+type ReportHourlyRollup struct {
+	OrganizationID         tracker.OrganizationID
+	ProjectID              tracker.ProjectID
+	BucketStart            time.Time
+	FiledCount             int32
+	FiledPeople            int32
+	FiledAgents            int32
+	FiledAutomation        int32
+	FiledUnknown           int32
+	CompletedCount         int32
+	CancelledCount         int32
+	ChangesLanded          int32
+	WorkedCount            int32
+	ReworkedCount          int32
+	FailedAttempts         int32
+	FailedInfra            int32
+	FailedIssue            int32
+	Tokens                 int64
+	InputTokens            int64
+	CachedTokens           int64
+	CostMicros             int64
+	UsageComplete          bool
+	CompletionCostMicros   int64
+	CompletionCostComplete bool
+	CycleSecondsSum        float64
+	CycleSecondsCount      int32
+	CycleB0                int32
+	CycleB1                int32
+	CycleB2                int32
+	CycleB3                int32
+	CycleB4                int32
+	CycleB5                int32
+	CycleB6                int32
+	CycleB7                int32
+	CycleB8                int32
+	CycleB9                int32
+	CycleB10               int32
+	CycleB11               int32
+	CycleB12               int32
+	CycleB13               int32
+	CycleB14               int32
+	CycleB15               int32
+	RefreshedAt            time.Time
+}
+
+type ReportRollupCoverage struct {
+	OrganizationID tracker.OrganizationID
+	ProjectID      tracker.ProjectID
+	CoveredFrom    time.Time
+	CoveredTo      time.Time
+	RefreshedAt    time.Time
+}
+
 type ReportShippedRollup struct {
 	OrganizationID tracker.OrganizationID
 	ProjectID      tracker.ProjectID

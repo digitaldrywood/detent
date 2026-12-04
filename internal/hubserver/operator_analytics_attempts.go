@@ -3,7 +3,9 @@ package hubserver
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"slices"
 
 	"github.com/digitaldrywood/detent/internal/artifact"
@@ -99,18 +101,23 @@ func (s *Service) readNativeAnalyticsAttemptPopulationTenant(ctx context.Context
 	}
 	content := eventstore.NewContent(s.runDetailStoreFor(ctx))
 	for index, row := range page.Items {
+		a := nativeAnalyticsAttempt{AttemptID: row.AttemptID, WorkItemID: string(row.WorkItemID), Status: row.Status, StartedAt: row.StartedAt, ObservedAt: row.UpdatedAt, UsageRowsObserved: counts[row.AttemptID], ActivityRaw: "null"}
 		value, malformed, err := content.AnalyticsEvent(ctx, events[index])
 		out.Malformed = out.Malformed || malformed
 		out.Partial = out.Partial || malformed
 		if err != nil {
+			if errors.Is(err, artifact.ErrIntegrity) || errors.Is(err, artifact.ErrMissing) || errors.Is(err, fs.ErrNotExist) {
+				out.Partial = true
+				a.ActivityUnavailable = "attempt_detail_unavailable"
+				out.Items = append(out.Items, a)
+				continue
+			}
 			return out, "", fmt.Errorf("read analytics attempt: %w", err)
 		}
 		if value.Data.Run == nil || value.Data.Run.AttemptID != row.AttemptID || value.OrganizationID != scope.Organization || value.ProjectID != scope.Project || value.AggregateID != row.WorkItemID {
 			return out, "", artifact.ErrIntegrity
 		}
 		run := value.Data.Run
-		a := nativeAnalyticsAttempt{AttemptID: row.AttemptID, WorkItemID: string(row.WorkItemID), Status: row.Status, StartedAt: row.StartedAt, ObservedAt: row.UpdatedAt, UsageRowsObserved: counts[row.AttemptID]}
-		a.ActivityRaw = "null"
 		if run.Runtime != nil {
 			runtime := run.Runtime
 			a.Phases = runtime.Phases

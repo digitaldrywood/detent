@@ -69,6 +69,7 @@ func (s *Service) executeAnalyticsRead(ctx context.Context, call operatortool.Ca
 		}
 		projects, _, err := s.reportsReadableProjects(ctx, credential, reportsAllProjects)
 		if err != nil {
+			s.config.Logger.WarnContext(ctx, "resolve organization report projects", "error", err)
 			return operatortool.Result{}, errHubOperatorUnavailable
 		}
 		if r.ProjectID != "" {
@@ -78,6 +79,7 @@ func (s *Service) executeAnalyticsRead(ctx context.Context, call operatortool.Ca
 		filter := reportsFilter{Labels: r.Labels, Priorities: r.Priorities, Types: r.Types, FiledBy: r.FiledBy, Runners: r.Runners}
 		report, err := s.readOrganizationProductivityPostgres(ctx, credential, projects, w, filter)
 		if err != nil {
+			s.config.Logger.WarnContext(ctx, "read organization productivity report", "error", err)
 			return operatortool.Result{}, errHubOperatorUnavailable
 		}
 		return hubOperatorResult(report)
@@ -87,11 +89,13 @@ func (s *Service) executeAnalyticsRead(ctx context.Context, call operatortool.Ca
 	}
 	report, err := s.readAnalyticsReport(ctx, credential, r, w)
 	if err != nil {
+		s.config.Logger.WarnContext(ctx, "read analytics report", "tool", call.Name, "project_id", r.ProjectID, "error", err)
 		return operatortool.Result{}, errHubOperatorUnavailable
 	}
 	if call.Name == operatortool.Reports {
 		requests, visible, err := s.adminRequestMetrics(ctx)
 		if err != nil {
+			s.config.Logger.WarnContext(ctx, "read admin request metrics", "error", err)
 			return operatortool.Result{}, errHubOperatorUnavailable
 		}
 		if visible {
