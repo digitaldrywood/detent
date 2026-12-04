@@ -880,7 +880,7 @@ func (o *Orchestrator) completeRecordedInstanceBlockers(ctx context.Context, sta
 		running.CompletionLane = issue.State
 	}
 	detail := workpad.Reason(signal)
-	if err := o.retryInstanceFailure(ctx, state, running, event.CompletedAt, detail); err != nil {
+	if err := o.retryInstanceFailure(ctx, state, running, event.CompletedAt, detail, event.Request.Execution); err != nil {
 		o.deferTrackerUnavailableCompletion(ctx, state, event, running, err)
 		return true
 	}

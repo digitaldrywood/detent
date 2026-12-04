@@ -2539,10 +2539,9 @@ func (o *Orchestrator) postValidatedGateStatus(ctx context.Context, hydrator con
 }
 
 func (o *Orchestrator) retryMachineCompletion(ctx context.Context, state *State, event runpkg.Completion, running Running, attempt int, detail string) bool {
-	if err := o.retryMachineFailure(ctx, state, running.Issue, attempt, event.CompletedAt, detail, running.WorkerHost); err != nil {
+	if err := o.retryMachineFailureWithReceipt(ctx, state, running.Issue, attempt, event.CompletedAt, detail, running.WorkerHost, event.Request.Execution); err != nil {
 		o.deferTrackerUnavailableCompletion(ctx, state, event, running, err)
 		return true
 	}
-	o.applyExecutionRetryReceipt(state, running.Issue.ID, event.Request.Execution)
 	return true
 }
