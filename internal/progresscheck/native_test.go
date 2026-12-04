@@ -189,3 +189,191 @@ func TestNativeNoProgressSuccessRequiresCheck(t *testing.T) {
 		})
 	}
 }
+
+func TestNativePreStartAndReviewSetupRefusals(t *testing.T) {
+	t.Parallel()
+	const (
+		baseSHA  = "1111111111111111111111111111111111111111"
+		head1SHA = "2222222222222222222222222222222222222222"
+		head2SHA = "3333333333333333333333333333333333333333"
+		treeSHA  = "4444444444444444444444444444444444444444"
+		policyID = "policy-1"
+	)
+	preStartRefusal := func(id, machine, reason string) tracker.NativeAttempt {
+		return tracker.NativeAttempt{
+			Status: "cancelled",
+			NativeRunData: tracker.NativeRunData{
+				AttemptID: id, MachineID: tracker.MachineID(machine), Outcome: "cancelled",
+				TerminalFailure: &tracker.NativeTerminalFailure{
+					Stage: "pre_provider", ErrorClass: "lease_released", Attribution: "instance",
+					Error: "attempt cancelled before provider start; release reason: " + reason,
+				},
+			},
+		}
+	}
+	reviewSetupCancel := func(id, machine, stage, class, msg string) tracker.NativeAttempt {
+		return tracker.NativeAttempt{
+			Status: "cancelled",
+			NativeRunData: tracker.NativeRunData{
+				AttemptID: id, MachineID: tracker.MachineID(machine), Outcome: "cancelled",
+				TerminalFailure: &tracker.NativeTerminalFailure{
+					Stage: stage, ErrorClass: class, Attribution: "instance", Error: msg,
+				},
+			},
+		}
+	}
+	publishedSuccess := func(id, role, head string) tracker.NativeAttempt {
+		return tracker.NativeAttempt{
+			Status: "succeeded",
+			NativeRunData: tracker.NativeRunData{
+				AttemptID: id, Outcome: "succeeded",
+				Identity:     &tracker.NativeExecutionIdentity{Role: role},
+				Finalization: &tracker.NativeFinalization{Changed: true, BaseSHA: baseSHA, HeadSHA: head},
+			},
+		}
+	}
+	publishedDetail := func(head string, reviews ...tracker.ChangeReview) *tracker.ChangeDetail {
+		return &tracker.ChangeDetail{
+			Change:  tracker.ChangeRequest{CurrentVersion: "ver_1"},
+			Summary: tracker.ChangeSummary{Status: "review_required"},
+			Versions: []tracker.ChangeVersion{{
+				ID: "ver_1",
+				ChangeVersionInput: tracker.ChangeVersionInput{
+					BaseSHA: baseSHA, HeadSHA: head, PolicyID: policyID,
+					Validation: &gate.CommandResult{
+						Stage: gate.StageSourceFinalization, Command: "go test ./example",
+						HeadSHA: head, TreeSHA: treeSHA, ExitCode: 0,
+					},
+				},
+			}},
+			Reviews: reviews,
+		}
+	}
+
+	for _, test := range []struct {
+		name     string
+		recovery tracker.NativeRecovery
+		want     bool
+		wantStep string
+		wantIDs  int
+	}{
+		{
+			name: "ordinary cancellations do not trigger check",
+			recovery: tracker.NativeRecovery{
+				Attempts: []tracker.NativeAttempt{
+					{Status: "cancelled", NativeRunData: tracker.NativeRunData{AttemptID: "att-1", Outcome: "cancelled"}},
+					preStartRefusal("att-2", "machine-a", "cancelled"),
+					preStartRefusal("att-3", "machine-a", "released"),
+				},
+			},
+			want: false, wantIDs: 3,
+		},
+		{
+			name: "single pre-start reservation refusal does not trigger check",
+			recovery: tracker.NativeRecovery{
+				Attempts: []tracker.NativeAttempt{
+					preStartRefusal("att-1", "machine-a", "provider_capacity_unavailable"),
+				},
+			},
+			want: false, wantIDs: 1,
+		},
+		{
+			name: "duplicate delivery of one pre-start refusal does not count as distinct",
+			recovery: tracker.NativeRecovery{
+				Attempts: []tracker.NativeAttempt{
+					preStartRefusal("att-1", "machine-a", "provider_capacity_unavailable"),
+					preStartRefusal("att-1", "machine-a", "provider_capacity_unavailable"),
+				},
+			},
+			want: false, wantIDs: 1,
+		},
+		{
+			name: "repeated distinct pre-start reservation refusals trigger check",
+			recovery: tracker.NativeRecovery{
+				Attempts: []tracker.NativeAttempt{
+					preStartRefusal("att-1", "machine-a", "provider_capacity_unavailable"),
+					preStartRefusal("att-2", "machine-a", "cancelled"),
+					preStartRefusal("att-3", "machine-a", "provider_capacity_unavailable"),
+				},
+			},
+			want: true, wantIDs: 3,
+		},
+		{
+			name: "unchanged published head alternating with review-setup cancellation and rework triggers check",
+			recovery: tracker.NativeRecovery{
+				ChangeDetail: publishedDetail(head1SHA),
+				Attempts: []tracker.NativeAttempt{
+					publishedSuccess("att-1", "implement", head1SHA),
+					reviewSetupCancel("att-2", "machine-a", "validator", "validator", "acceptance review session setup refused"),
+					publishedSuccess("att-3", "rework", head1SHA),
+					reviewSetupCancel("att-4", "machine-b", "validator", "validator", "acceptance review session setup refused"),
+				},
+			},
+			want: true, wantStep: "acceptance", wantIDs: 4,
+		},
+		{
+			name: "rework on unchanged head after repeated review-setup cancellations stays flagged",
+			recovery: tracker.NativeRecovery{
+				ChangeDetail: publishedDetail(head1SHA),
+				Attempts: []tracker.NativeAttempt{
+					publishedSuccess("att-1", "implement", head1SHA),
+					reviewSetupCancel("att-2", "machine-a", "validator", "validator", "acceptance review session setup refused"),
+					reviewSetupCancel("att-3", "machine-b", "validator", "validator", "acceptance review session setup refused"),
+					publishedSuccess("att-4", "rework", head1SHA),
+				},
+			},
+			want: true, wantStep: "acceptance", wantIDs: 4,
+		},
+		{
+			name: "real source repair resets prior review-setup refusal loop",
+			recovery: tracker.NativeRecovery{
+				ChangeDetail: publishedDetail(head2SHA),
+				Attempts: []tracker.NativeAttempt{
+					publishedSuccess("att-1", "implement", head1SHA),
+					reviewSetupCancel("att-2", "machine-a", "validator", "validator", "acceptance review session setup refused"),
+					reviewSetupCancel("att-3", "machine-b", "validator", "validator", "acceptance review session setup refused"),
+					publishedSuccess("att-4", "rework", head2SHA),
+				},
+			},
+			want: false, wantIDs: 4,
+		},
+		{
+			name: "completed review on current head resolves review-setup refusal loop",
+			recovery: tracker.NativeRecovery{
+				ChangeDetail: publishedDetail(head1SHA, tracker.ChangeReview{
+					ID: "rev-1", VersionID: "ver_1", Decision: "approved",
+					Validator: &gate.ValidatorResult{Verdict: gate.ValidatorVerdictPass, Summary: "All criteria verified"},
+				}),
+				Attempts: []tracker.NativeAttempt{
+					publishedSuccess("att-1", "implement", head1SHA),
+					reviewSetupCancel("att-2", "machine-a", "validator", "validator", "acceptance review session setup refused"),
+					reviewSetupCancel("att-3", "machine-b", "validator", "validator", "acceptance review session setup refused"),
+				},
+			},
+			want: false, wantIDs: 3,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			test.recovery.Issue = tracker.NativeIssue{NativeReference: tracker.NativeReference{ProjectID: "example-project", WorkItemID: "example-issue", Revision: 1}}
+			request := NativeRequest(test.recovery, policyID, "machine-a")
+			if len(request.Attempts) != test.wantIDs {
+				t.Fatalf("len(Attempts)=%d, want %d", len(request.Attempts), test.wantIDs)
+			}
+			if got := request.NeedsCheck(); got != test.want {
+				t.Fatalf("NeedsCheck()=%v, want %v", got, test.want)
+			}
+			if test.wantStep != "" {
+				found := false
+				for _, step := range request.AvailableSteps {
+					found = found || step == test.wantStep
+				}
+				if !found {
+					t.Fatalf("AvailableSteps=%v missing %q", request.AvailableSteps, test.wantStep)
+				}
+			}
+			if _, err := request.ID(); err != nil {
+				t.Fatalf("request.ID() error = %v", err)
+			}
+		})
+	}
+}

@@ -1061,3 +1061,229 @@ func TestNativeTerminalProgressPublication(t *testing.T) {
 		})
 	}
 }
+
+func TestNativeProgressRepeatedPreStartAndReviewSetupRefusals(t *testing.T) {
+	t.Parallel()
+	t.Run("fenced pre-start refusals across claims publish one diagnosis and ignore duplicates and ordinary cancellation", func(t *testing.T) {
+		f := newDispatchGuardFixture(t)
+		scope := analyticsTestScope(t, f.nativeFixture)
+		if err := f.service.config.TenantRepository.WriteTenant(t.Context(), scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+			project, err := w.ProjectRecord(t.Context(), scope.Project)
+			if err != nil {
+				return err
+			}
+			project.States = append(project.States, tracker.NativeState{Name: "Backlog", Transitions: []string{"Todo"}})
+			_, err = w.UpdateProjectRecord(t.Context(), project)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		admin := hostedPostgresAdmin(t, f.service)
+		path := f.base + "/work-items/" + string(f.issue.WorkItemID)
+		params := url.Values{"policy": {f.policy}, "instance": {string(f.runner.binding.MachineID)}}
+		readView := func() nativeProgressView {
+			response := performHubAPIRequest(t, f.service, http.MethodGet, path+"/progress?"+params.Encode(), f.worker, nil)
+			requireNativeStatus(t, response, http.StatusOK)
+			var view nativeProgressView
+			decodeHubResponse(t, response, &view)
+			return view
+		}
+		f.release(t)
+		claimUnstarted := func() (tracker.NativeLease, string, string) {
+			f.claim(t, false)
+			return f.lease, f.run, f.attempt
+		}
+		releaseLease := func(_ tracker.NativeLease, _ string) {
+			f.release(t)
+		}
+		refusalEvent := func(lease tracker.NativeLease, runID, attemptID, key, reason string) tracker.NativeRunEvent {
+			return tracker.NativeRunEvent{
+				Mutation:      tracker.Mutation{IdempotencyKey: key},
+				Type:          "run.finished",
+				SchemaVersion: 1,
+				Data: tracker.NativeRunData{
+					Sequence: 1, LeaseID: lease.ID, FencingToken: lease.FencingToken,
+					RunID: runID, AttemptID: attemptID, PolicyID: f.policy, Outcome: "cancelled",
+					TerminalFailure: &tracker.NativeTerminalFailure{
+						ErrorClass: "lease_released", Stage: "pre_provider", ObservedAt: f.now,
+						Error: "attempt cancelled before provider start; release reason: " + reason,
+					},
+				},
+			}
+		}
+
+		lease1, run1, firstAttempt := claimUnstarted()
+		firstEvent := refusalEvent(lease1, run1, firstAttempt, "refusal-1", "provider_capacity_unavailable")
+		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/events", f.worker, firstEvent), http.StatusOK)
+		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/events", f.worker, firstEvent), http.StatusOK)
+		releaseLease(lease1, "provider_capacity_unavailable")
+
+		lease2, run2, ordinaryAttempt := claimUnstarted()
+		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/events", f.worker, refusalEvent(lease2, run2, ordinaryAttempt, "ordinary-cancel", "cancelled")), http.StatusOK)
+		releaseLease(lease2, "cancelled")
+
+		lease3, run3, secondAttempt := claimUnstarted()
+		beforeRepeat := readView()
+		if beforeRepeat.Request.NeedsCheck() {
+			t.Fatalf("single refusal plus duplicate and ordinary cancellation triggered check: %+v", beforeRepeat.Request.Attempts)
+		}
+
+		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/events", f.worker, refusalEvent(lease3, run3, secondAttempt, "refusal-2", "provider_capacity_unavailable")), http.StatusOK)
+		releaseLease(lease3, "provider_capacity_unavailable")
+
+		lease4, _, _ := claimUnstarted()
+		beforeItem := f.reload(t)
+		afterRepeat := readView()
+		if !afterRepeat.Request.NeedsCheck() {
+			t.Fatalf("repeated fenced pre-start refusals did not trigger check: %+v", afterRepeat.Request.Attempts)
+		}
+		reqID, err := afterRepeat.Request.ID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		publication := progresscheck.Publication{
+			Mutation:         tracker.Mutation{LeaseID: lease4.ID, FencingToken: lease4.FencingToken},
+			ExpectedRevision: beforeItem.Revision,
+			RequestID:        reqID,
+			PolicyID:         f.policy,
+			Instance:         string(lease4.MachineID),
+			Decision: progresscheck.Decision{
+				Outcome:     progresscheck.SystemDefect,
+				Reason:      "Repeated fenced pre-start reservation refusals across claims.",
+				Diagnosis:   firstAttempt + " and " + secondAttempt + " recorded identical provider_capacity_unavailable refusals before provider start.",
+				Evidence:    []string{firstAttempt, secondAttempt},
+				DefectKey:   "pre-start-reservation-refusal",
+				DefectTitle: "Investigate repeated pre-start reservation refusals",
+				DefectBody:  issueContractTestSections,
+			},
+		}
+		firstPub := performHubAPIRequest(t, f.service, http.MethodPost, path+"/progress", f.worker, publication)
+		requireNativeStatus(t, firstPub, http.StatusOK)
+		var record progresscheck.Record
+		decodeHubResponse(t, firstPub, &record)
+		if record.CommentID == "" || record.DefectIssueID == "" {
+			t.Fatalf("diagnosis publication missing receipts: %+v", record)
+		}
+		replayPub := performHubAPIRequest(t, f.service, http.MethodPost, path+"/progress", f.worker, publication)
+		requireNativeStatus(t, replayPub, http.StatusOK)
+		var replayed progresscheck.Record
+		decodeHubResponse(t, replayPub, &replayed)
+		if replayed.CommentID != record.CommentID || replayed.DefectIssueID != record.DefectIssueID {
+			t.Fatalf("replay created duplicate receipts: first=%+v replay=%+v", record, replayed)
+		}
+		var commentCount, defectCount int
+		if err := admin.QueryRowContext(t.Context(), "SELECT count(*) FROM native_comments WHERE organization_id=$1 AND project_id=$2 AND work_item_id=$3 AND provenance_provider='progress-check'", f.project.OrganizationID, f.project.ID, f.issue.WorkItemID).Scan(&commentCount); err != nil {
+			t.Fatal(err)
+		}
+		if err := admin.QueryRowContext(t.Context(), "SELECT count(*) FROM issues WHERE organization_id=$1 AND project_id=$2 AND native_source_key='progress-check:pre-start-reservation-refusal'", f.project.OrganizationID, f.project.ID).Scan(&defectCount); err != nil {
+			t.Fatal(err)
+		}
+		if commentCount != 1 || defectCount != 1 {
+			t.Fatalf("publication counts = comments:%d defects:%d, want 1/1", commentCount, defectCount)
+		}
+		afterItem := f.reload(t)
+		if afterItem.State != beforeItem.State {
+			t.Fatalf("diagnosis changed workflow state from %q to %q", beforeItem.State, afterItem.State)
+		}
+	})
+
+	t.Run("unchanged published head alternating with review-setup cancellations and rework reroutes to first unsatisfied step", func(t *testing.T) {
+		f := newDispatchGuardFixture(t)
+		admin := hostedPostgresAdmin(t, f.service)
+		path := f.base + "/work-items/" + string(f.issue.WorkItemID)
+		response := performHubAPIRequest(t, f.service, http.MethodPost, path+"/changes", testHubAdminToken, tracker.CreateChange{Mutation: tracker.Mutation{IdempotencyKey: "review-loop-change"}, Title: "Review setup loop"})
+		requireNativeStatus(t, response, http.StatusOK)
+		var change tracker.ChangeRequest
+		decodeHubResponse(t, response, &change)
+		input := changeTestInput()
+		input.PolicyID = f.policy
+		bundle := changeTestSource(t, &input)
+		response = performHubAPIRequest(t, f.service, http.MethodPost, path+"/changes/"+change.ID+"/versions", testHubAdminToken, tracker.PublishChangeVersion{Mutation: tracker.Mutation{IdempotencyKey: "review-loop-version"}, ChangeVersionInput: input, SourceBundle: bundle})
+		requireNativeStatus(t, response, http.StatusOK)
+
+		postFinished := func(key, outcome, role string, finalization *tracker.NativeFinalization, failure *tracker.NativeTerminalFailure) {
+			event := tracker.NativeRunEvent{
+				Mutation:      tracker.Mutation{IdempotencyKey: key},
+				Type:          "run.finished",
+				SchemaVersion: 1,
+				Data: tracker.NativeRunData{
+					Sequence: 2, LeaseID: f.lease.ID, FencingToken: f.lease.FencingToken,
+					RunID: f.run, AttemptID: f.attempt, PolicyID: f.policy, Outcome: outcome,
+					Identity:        &tracker.NativeExecutionIdentity{Role: role, Backend: "codex", Model: "gpt-6-astra"},
+					Finalization:    finalization,
+					TerminalFailure: failure,
+				},
+			}
+			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/events", f.worker, event), http.StatusOK)
+		}
+
+		postFinished("publish-1", "succeeded", "implement", &tracker.NativeFinalization{Changed: true, Settled: true, BaseSHA: input.BaseSHA, HeadSHA: input.HeadSHA, ObservedAt: f.now}, nil)
+		f.release(t)
+
+		f.claim(t, false)
+		f.startAttempt(t, tracker.NativeExecutionIdentity{Role: "validator", Backend: "codex", Model: "gpt-6-astra"})
+		reviewCancel1 := f.attempt
+		postFinished("review-cancel-1", "cancelled", "validator", nil, &tracker.NativeTerminalFailure{Stage: "validator", ErrorClass: "validator", Attribution: "instance", Error: "acceptance review setup refused", ObservedAt: f.now})
+		f.release(t)
+
+		f.claim(t, false)
+		f.startAttempt(t, tracker.NativeExecutionIdentity{Role: "rework", Backend: "codex", Model: "gpt-6-astra"})
+		postFinished("rework-unchanged", "succeeded", "rework", &tracker.NativeFinalization{Changed: true, Settled: true, BaseSHA: input.BaseSHA, HeadSHA: input.HeadSHA, ObservedAt: f.now}, nil)
+		f.release(t)
+
+		f.claim(t, false)
+		f.startAttempt(t, tracker.NativeExecutionIdentity{Role: "validator", Backend: "codex", Model: "gpt-6-astra"})
+		reviewCancel2 := f.attempt
+		postFinished("review-cancel-2", "cancelled", "validator", nil, &tracker.NativeTerminalFailure{Stage: "validator", ErrorClass: "validator", Attribution: "instance", Error: "acceptance review setup refused", ObservedAt: f.now})
+		f.release(t)
+
+		f.claim(t, false)
+		params := url.Values{"policy": {f.policy}, "instance": {string(f.runner.binding.MachineID)}}
+		getResp := performHubAPIRequest(t, f.service, http.MethodGet, path+"/progress?"+params.Encode(), f.worker, nil)
+		requireNativeStatus(t, getResp, http.StatusOK)
+		var view nativeProgressView
+		decodeHubResponse(t, getResp, &view)
+		if !view.Request.NeedsCheck() {
+			t.Fatalf("alternating review-setup cancellations and unchanged rework did not trigger check: %+v", view.Request.Attempts)
+		}
+		nextStep := ""
+		for _, candidate := range []string{"acceptance", "implementation_review", "security_audit", "project_gate"} {
+			if slices.Contains(view.Request.AvailableSteps, candidate) {
+				nextStep = candidate
+				break
+			}
+		}
+		if nextStep == "" {
+			t.Fatalf("AvailableSteps=%v missing first unsatisfied review step", view.Request.AvailableSteps)
+		}
+		reqID, err := view.Request.ID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		current := f.reload(t)
+		pub := progresscheck.Publication{
+			Mutation:         tracker.Mutation{LeaseID: f.lease.ID, FencingToken: f.lease.FencingToken},
+			ExpectedRevision: current.Revision,
+			RequestID:        reqID,
+			PolicyID:         f.policy,
+			Instance:         string(f.lease.MachineID),
+			Decision: progresscheck.Decision{
+				Outcome:     progresscheck.Reroute,
+				Step:        nextStep,
+				Reason:      "Resume review from the first unsatisfied step on the unchanged head.",
+				Diagnosis:   reviewCancel1 + " and " + reviewCancel2 + " repeatedly cancelled during review setup on the unchanged head.",
+				Instruction: "Prepare the review workspace cleanly and run " + nextStep + " against the published head.",
+				Evidence:    []string{reviewCancel1, reviewCancel2},
+			},
+		}
+		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/progress", f.worker, pub), http.StatusOK)
+		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/progress", f.worker, pub), http.StatusOK)
+		var commentCount int
+		if err := admin.QueryRowContext(t.Context(), "SELECT count(*) FROM native_comments WHERE organization_id=$1 AND project_id=$2 AND work_item_id=$3 AND provenance_provider='progress-check'", f.project.OrganizationID, f.project.ID, f.issue.WorkItemID).Scan(&commentCount); err != nil {
+			t.Fatal(err)
+		}
+		if commentCount != 1 {
+			t.Fatalf("reroute publication count = %d, want 1", commentCount)
+		}
+	})
+}
