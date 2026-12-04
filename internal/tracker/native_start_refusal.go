@@ -70,7 +70,7 @@ func NormalizeStartRefusalSignature(value string) (string, error) {
 	if signature == "" || len(signature) > MaxStartRefusalSignatureBytes {
 		return "", errors.New("pre-start refusal signature is invalid")
 	}
-	for i := 0; i < len(signature); i++ {
+	for i := range len(signature) {
 		c := signature[i]
 		alnum := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
 		if i == 0 && !alnum {
