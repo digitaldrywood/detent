@@ -1,6 +1,7 @@
 package platformstore
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
@@ -15,8 +16,9 @@ import (
 )
 
 const (
-	defaultKeyStreamPollInterval = 200 * time.Millisecond
-	keyStreamPollBatchSize       = 200
+	defaultKeyStreamPollInterval   = 200 * time.Millisecond
+	keyStreamPollBatchSize         = 200
+	keyStreamPollMaxBatchesPerTick = 4
 )
 
 type keyStreamScope struct {
@@ -58,6 +60,7 @@ type keyStreams struct {
 	mu         sync.Mutex
 	watchers   map[*keyStreamWatcher]struct{}
 	mutations  map[keyStreamScope]int
+	pollCursor int
 	pollCancel context.CancelFunc
 	pollDone   chan struct{}
 	pollers    sync.WaitGroup
@@ -156,10 +159,21 @@ func (s *keyStreams) invalidateMatching(ctx context.Context, scope keyStreamScop
 	}
 }
 
-func (s *keyStreams) snapshotScopes() []keyStreamScope {
+func compareKeyStreamScope(a, b keyStreamScope) int {
+	if c := cmp.Compare(a.organization, b.organization); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(a.project, b.project); c != 0 {
+		return c
+	}
+	return cmp.Compare(a.key, b.key)
+}
+
+func (s *keyStreams) nextPollScopes(limit int) []keyStreamScope {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.watchers) == 0 {
+		s.pollCursor = 0
 		return nil
 	}
 	seen := make(map[keyStreamScope]struct{}, len(s.watchers))
@@ -174,7 +188,26 @@ func (s *keyStreams) snapshotScopes() []keyStreamScope {
 		seen[watcher.scope] = struct{}{}
 		scopes = append(scopes, watcher.scope)
 	}
-	return scopes
+	if len(scopes) == 0 {
+		s.pollCursor = 0
+		return nil
+	}
+	slices.SortFunc(scopes, compareKeyStreamScope)
+	if limit <= 0 || len(scopes) <= limit {
+		s.pollCursor = 0
+		return scopes
+	}
+	start := s.pollCursor % len(scopes)
+	selected := make([]keyStreamScope, 0, limit)
+	end := start + limit
+	if end <= len(scopes) {
+		selected = append(selected, scopes[start:end]...)
+	} else {
+		selected = append(selected, scopes[start:]...)
+		selected = append(selected, scopes[:end-len(scopes)]...)
+	}
+	s.pollCursor = end % len(scopes)
+	return selected
 }
 
 func (s *keyStreams) close() {
@@ -223,7 +256,7 @@ func (r *Repository) pollKeyStreams(ctx context.Context, done chan struct{}) {
 }
 
 func (r *Repository) pollKeyStreamsOnce(ctx context.Context) {
-	scopes := r.keyStreams.snapshotScopes()
+	scopes := r.keyStreams.nextPollScopes(keyStreamPollBatchSize * keyStreamPollMaxBatchesPerTick)
 	if len(scopes) == 0 {
 		return
 	}
