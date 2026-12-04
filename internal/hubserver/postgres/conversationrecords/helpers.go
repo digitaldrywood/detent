@@ -27,6 +27,7 @@ type AttachmentHost interface {
 	RemoveArchiveOwner(ctx context.Context, owner artifactstore.ArchiveOwner) error
 	AdjustCollaborationBytes(ctx context.Context, delta, limit int64) (billingstore.UsageResult, error)
 	ArchiveBillingPresent() bool
+	ExternalAttachmentObjectReferenced(ctx context.Context, key string) (bool, error)
 }
 
 type ImportHost interface {

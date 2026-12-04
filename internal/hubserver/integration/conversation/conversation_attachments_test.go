@@ -29,11 +29,14 @@ type conversationContentFixture struct {
 	objects      map[string][]byte
 	publishErr   error
 	readErr      error
+	deleteErr    error
 	fail         bool
 	publications int
 	reads        int
+	deletions    int
 	onIO         func() error
 	beforeWrite  func(string, []byte) error
+	onDelete     func(string) error
 }
 
 func (f *conversationContentFixture) setFail(fail bool) {
@@ -109,9 +112,50 @@ func (f *conversationContentFixture) ReadContent(_ context.Context, organization
 	return bytes.Clone(content), nil
 }
 
+func (f *conversationContentFixture) DeleteContent(_ context.Context, organization string, ref attachment.ArchiveReference) error {
+	if err := ref.Validate(organization); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	onIO := f.onIO
+	onDelete := f.onDelete
+	deleteErr := f.deleteErr
+	fail := f.fail
+	f.mu.Unlock()
+	if onIO != nil {
+		if err := onIO(); err != nil {
+			return err
+		}
+	}
+	if onDelete != nil {
+		if err := onDelete(ref.Key); err != nil {
+			return err
+		}
+	}
+	if deleteErr != nil {
+		return deleteErr
+	}
+	if fail {
+		return errors.New("conversation content delete failed")
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.objects, ref.Key)
+	f.deletions++
+	return nil
+}
+
 func newConversationSweeper(repository tenantstore.Repository, organization tracker.OrganizationID, clock func() time.Time) *conversations.ConversationService {
+	return newConversationSweeperWithContents(repository, organization, clock, nil)
+}
+
+func newConversationSweeperWithContents(repository tenantstore.Repository, organization tracker.OrganizationID, clock func() time.Time, contents attachment.ArchiveContentStore) *conversations.ConversationService {
 	broker := eventbroker.New("sweeper")
-	service := &conversations.ConversationService{Broker: broker, Coordinator: quietPublicationCoordinator{}}
+	var store *conversations.ConversationStore
+	if contents != nil {
+		store = &conversations.ConversationStore{Contents: contents}
+	}
+	service := &conversations.ConversationService{Store: store, Broker: broker, Coordinator: quietPublicationCoordinator{}}
 	service.Server = conversations.NewServer(conversations.Deps{
 		Config: func() conversations.Config {
 			return conversations.Config{TenantRepository: repository, Now: clock}

@@ -25,8 +25,20 @@ func (s *session) ReferencedAttachmentObjects(ctx context.Context, keys []string
 	return result, mapError(ctx, err)
 }
 
-const attachmentReferenced = `EXISTS (SELECT 1 FROM ai_credit_reason_references WHERE organization_id=$1 AND object_key=c.key) OR
-EXISTS (SELECT 1 FROM archive_objects WHERE organization_id=$1 AND object_key=c.key) OR
+func (s *session) ExternalAttachmentObjectReferenced(ctx context.Context, key string) (bool, error) {
+	if key == "" {
+		return false, attachment.ErrInvalid
+	}
+	var exists bool
+	err := s.db.QueryRow(ctx, `SELECT `+externalAttachmentObjectReferenced+` FROM (VALUES ($2::text)) AS c(key)`, s.organization, key).Scan(&exists)
+	return exists, mapError(ctx, err)
+}
+
+const attachmentReferenced = `EXISTS (SELECT 1 FROM archive_objects WHERE organization_id=$1 AND object_key=c.key) OR
+EXISTS (SELECT 1 FROM conversation_content_objects WHERE organization_id=$1 AND object_key=c.key) OR
+` + externalAttachmentObjectReferenced
+
+const externalAttachmentObjectReferenced = `EXISTS (SELECT 1 FROM ai_credit_reason_references WHERE organization_id=$1 AND object_key=c.key) OR
 EXISTS (SELECT 1 FROM attachments WHERE organization_id=$1 AND object_key=c.key AND object_deleted_at IS NULL) OR
 EXISTS (SELECT 1 FROM attempt_diff_body_references WHERE organization_id=$1 AND object_key=c.key) OR
 EXISTS (SELECT 1 FROM change_evidence WHERE organization_id=$1 AND payload_object_key=c.key) OR
@@ -38,7 +50,6 @@ EXISTS (SELECT 1 FROM change_versions WHERE organization_id=$1 AND source_object
 EXISTS (SELECT 1 FROM collaboration_events WHERE organization_id=$1 AND payload_object_key=c.key) OR
 EXISTS (SELECT 1 FROM core_work_events WHERE organization_id=$1 AND payload_object_key=c.key) OR
 EXISTS (SELECT 1 FROM collaboration_versions WHERE organization_id=$1 AND payload_object_key=c.key) OR
-EXISTS (SELECT 1 FROM conversation_content_objects WHERE organization_id=$1 AND object_key=c.key) OR
 EXISTS (SELECT 1 FROM cost_import_rows WHERE organization_id=$1 AND object_key=c.key) OR
 EXISTS (SELECT 1 FROM cost_observation_revisions WHERE organization_id=$1 AND object_key=c.key) OR
 EXISTS (SELECT 1 FROM github_import_records WHERE organization_id=$1 AND payload_object_key=c.key) OR
