@@ -1788,10 +1788,6 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	_, hasPhaseExecution := req.Execution.(PhaseReceiptExecution)
-	if (req.phaseReceipts || req.phaseContinuation != nil) && !hasPhaseExecution {
-		return RunResult{}, ErrExecutionAuthorityUnavailable
-	}
 	workflow, agentRuntime, budgetChecker, dispatchEstimator, runWorkspace := r.runtimeSnapshotWithWorkspace()
 	mode := runworkspace.NormalizeRunMode(req.Mode)
 	if mode == RunModeImplement && spoolsArtifactLog(req.Execution) {
@@ -1832,11 +1828,7 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 		}
 		resumePhase := phaseSource != nil && continuation.NextPhase != RunModeImplement && continuation.NextPhase != RunModePlan
 		publicationRecovery = publicationRecovery && resumePhase
-		if phaseSource != nil && recovery.Change != nil && phaseSource.HeadSHA == recovery.Change.HeadSHA && phaseSource.PolicyID == recovery.Lease.PolicyID &&
-			req.executionRole() != RoleRework && !req.operatorFreshRetry() && !tracker.IsPlanPhase(phaseSource.Phase) {
-			reviewRecovery = nativeReviewResumeAttempt(recovery, gate.Effective(workflow.Config.Gate).Run)
-		}
-		if reviewRecovery == nil && resumePhase && !req.operatorFreshRetry() && !tracker.IsPlanPhase(phaseSource.Phase) {
+		if resumePhase && !req.operatorFreshRetry() && !tracker.IsPlanPhase(phaseSource.Phase) {
 			turnRecovery = nativePhaseTurnResumeAttempt(recovery, *phaseSource)
 		}
 		req.ResumeState = store.AgentResumeState{}
@@ -2356,11 +2348,6 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 		if err := req.Execution.Validate(ctx); err != nil {
 			return RunResult{}, err
 		}
-		if req.phaseReceipts {
-			if err := recoverRunChangeSource(ctx, req, runWorkspace, &workspaceIssue, false, true); err != nil {
-				return RunResult{}, fmt.Errorf("%w: recover native review source: %w", ErrNativeRecoveryRequired, err)
-			}
-		}
 		if !phaserecovery.ReviewMatches(req.Execution.Recovery(), recoveryState, workspaceIssue.Source) {
 			return RunResult{}, fmt.Errorf("%w: review source changed before finalization", ErrNativeRecoveryRequired)
 		}
@@ -2635,8 +2622,8 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 		if reviewRecovery != nil || turnRecovery != nil {
 			sessionErr = r.finishSession(ctx, sessionID, sessionStarted, req.WorkAttemptID, req.Issue, startedAt, r.now(), result, sessionModel, backendConfig.Kind, 0, AgentTurnResult{}, 0)
 		}
-		repair, needsRepair := errors.AsType[*sourceRepair](err)
-		if !needsRepair || sessionErr != nil {
+		var repair *sourceRepair
+		if !errors.As(err, &repair) || sessionErr != nil {
 			return result, errors.Join(err, sessionErr)
 		}
 		if err := errors.Join(executionCancellation(req), context.Cause(ctx), req.Execution.Validate(ctx)); err != nil {
@@ -3182,8 +3169,8 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 			var err error
 			resume := AgentResume{ThreadID: turnResult.ThreadID, SessionID: turnResult.SessionID}
 			cleanupWorkspace, err = r.prepareExecutionCompletion(afterRunCtx, req, runWorkspace, info, workspaceIssue, resume, result.TurnStarted)
-			repair, needsRepair := errors.AsType[*sourceRepair](err)
-			if turnErr == nil && needsRepair && (repair.incomplete == nil || !agentResumeEmpty(resume)) {
+			var repair *sourceRepair
+			if turnErr == nil && errors.As(err, &repair) && (repair.incomplete == nil || !agentResumeEmpty(resume)) {
 				err = errors.Join(executionCancellation(req), context.Cause(ctx), req.Execution.Validate(ctx))
 				if err == nil && repair.incomplete != nil {
 					err = verifyAgentResume(ctx, backend, processRequest, resume)
@@ -3320,7 +3307,6 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 		}
 
 		if turnErr != nil {
-			var incomplete *workspace.SourceFinalizationIncomplete
 			if mode == RunModeImplement && errors.Is(turnErr, ErrNativeRecoveryRequired) {
 				diffCtx, cancelDiff := r.finalizationContext(context.WithoutCancel(ctx), r.afterRunTimeout, NewCancellationCause(context.DeadlineExceeded, "runner.finalization"))
 				if diffStat, err := runWorkspace.DiffStat(diffCtx, info, workspaceIssue); err == nil {
@@ -3331,13 +3317,6 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 					}
 				}
 				cancelDiff()
-			} else if ctx.Err() == nil && errors.As(turnErr, &incomplete) {
-				if recoveryState := r.workspaceRecoveryState(runWorkspace, ctx, info, workspaceIssue, "final"); recoveryState != nil {
-					result.DiffStats = runobserve.DiffStatsFromWorkspace(recoveryState.DiffStat)
-					result.DiffStats.RecoveryStateExpected = true
-					result.DiffStats.ApplyRecoveryState(recoveryState)
-					applyDeliverableState(&result.DiffStats, deliverableState)
-				}
 			}
 			finishedAt := r.now().UTC()
 			result.Tokens.RuntimeSeconds = runtimeSeconds(runStartedAt, finishedAt)

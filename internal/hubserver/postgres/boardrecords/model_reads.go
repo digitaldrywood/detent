@@ -219,7 +219,7 @@ func (r ModelReader) ModelPages(ctx context.Context, tx pgcore.Transaction, sele
 	query = "SELECT * FROM (" + query + ") ordered ORDER BY page_part," + mainOrder + ",CASE WHEN page_part=2 THEN running END DESC,CASE WHEN page_part=2 THEN dispatchable END DESC,CASE WHEN page_part=2 THEN issue_number END DESC,identifier"
 	batch := &pgx.Batch{}
 	if selection.Summary {
-		summarySQL, summaryArgs, err := boardSummaryQuery(tx.Organization, tx.LeaseClock, selection, true)
+		summarySQL, summaryArgs, err := boardSummaryQuery(tx.Organization, selection, true)
 		if err != nil {
 			return result, err
 		}
@@ -250,7 +250,6 @@ func (r ModelReader) ModelPages(ctx context.Context, tx pgcore.Transaction, sele
 			",count(*),count(*) FILTER (WHERE " + boardviewsql.RunningCard + " AND NOT " + boardviewsql.EffectiveDirtyFields("b.terminal") +
 			") FROM native_board_items b LEFT JOIN dirty d ON " + boardviewsql.DirtyItemMatch + " WHERE " +
 			boardviewsql.EffectiveDirtyFields(where) + " GROUP BY 1 ORDER BY 1 LIMIT 201"
-		laneSQL, laneArgs = boardviewsql.WithLeaseObservationTime(laneSQL, tx.LeaseClock, laneArgs...)
 		batch.Queue(laneSQL, laneArgs...).Query(func(rows pgx.Rows) error {
 			defer rows.Close()
 			result.Lanes = []viewstore.BoardLane{}
@@ -267,7 +266,6 @@ func (r ModelReader) ModelPages(ctx context.Context, tx pgcore.Transaction, sele
 			return rows.Err()
 		})
 	}
-	query, args = boardviewsql.WithLeaseObservationTime(query, tx.LeaseClock, args...)
 	batch.Queue(query, args...).Query(func(rows pgx.Rows) error {
 		defer rows.Close()
 		for rows.Next() {

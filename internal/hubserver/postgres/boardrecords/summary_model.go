@@ -4,7 +4,6 @@ import (
 	"context"
 	"slices"
 	"strconv"
-	"time"
 
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/boardviewsql"
@@ -75,7 +74,7 @@ ON CONFLICT(organization_id,project_id,audience,archive_scope,exclude_workspace,
 	return nil
 }
 
-func boardSummaryQuery(organization tracker.OrganizationID, leaseClock func() time.Time, selection viewstore.BoardSelection, includeMetadata bool) (string, []any, error) {
+func boardSummaryQuery(organization tracker.OrganizationID, selection viewstore.BoardSelection, includeMetadata bool) (string, []any, error) {
 	if !selection.SupportsSummary() {
 		return "", nil, corestore.ErrInvalidPage
 	}
@@ -125,12 +124,11 @@ windows AS MATERIALIZED (` + boardviewsql.CompletionCountsSQL("(SELECT $2::text 
 		query += `SELECT * FROM summary
 UNION ALL SELECT '','',0,0,0,0,0,0,0,0,'0001-01-01'::timestamptz,-1 WHERE (SELECT pending FROM metadata)`
 	}
-	query, args := boardviewsql.WithLeaseObservationTime(query, leaseClock, organization, selection.ProjectID, audience, archive, selection.ExcludeWorkspace, selection.WindowAsOf)
-	return query, args, nil
+	return query, []any{organization, selection.ProjectID, audience, archive, selection.ExcludeWorkspace, selection.WindowAsOf}, nil
 }
 
 func SummaryModel(ctx context.Context, tx pgcore.Transaction, selection viewstore.BoardSelection) ([]viewstore.BoardSummaryRecord, error) {
-	query, args, err := boardSummaryQuery(tx.Organization, tx.LeaseClock, selection, false)
+	query, args, err := boardSummaryQuery(tx.Organization, selection, false)
 	if err != nil {
 		return nil, err
 	}
@@ -161,8 +159,7 @@ func StatusModel(ctx context.Context, tx pgcore.Transaction, selection viewstore
 	for index, id := range selection.WorkItemIDs {
 		ids[index] = string(id)
 	}
-	statement, args := boardviewsql.WithLeaseObservationTime("SELECT b.work_item_id,b.page_projected_at,coalesce(seq.sequence,0),b.card_change_principal_id,"+boardModelDisplayColumns+","+boardviewsql.CurrentCardLease+" FROM native_board_items b LEFT JOIN native_board_sequences seq ON seq.organization_id=b.organization_id AND seq.project_id=b.project_id WHERE b.organization_id=$1 AND b.project_id=$2 AND b.work_item_id=ANY($3::text[]) AND b.page_ready AND (NOT $4::boolean OR (b.actor_principal_id=$5 AND EXISTS(SELECT 1 FROM issues i WHERE i.organization_id=b.organization_id AND i.project_id=b.project_id AND i.native_id=b.work_item_id AND i.actor_principal_id=$5))) ORDER BY b.work_item_id", tx.LeaseClock, tx.Organization, selection.ProjectID, ids, selection.Reporter, selection.ReporterPrincipalID)
-	rows, err := tx.DB.Query(ctx, statement, args...)
+	rows, err := tx.DB.Query(ctx, "SELECT b.work_item_id,b.page_projected_at,coalesce(seq.sequence,0),b.card_change_principal_id,"+boardModelDisplayColumns+","+boardviewsql.CurrentCardLease+" FROM native_board_items b LEFT JOIN native_board_sequences seq ON seq.organization_id=b.organization_id AND seq.project_id=b.project_id WHERE b.organization_id=$1 AND b.project_id=$2 AND b.work_item_id=ANY($3::text[]) AND b.page_ready AND (NOT $4::boolean OR (b.actor_principal_id=$5 AND EXISTS(SELECT 1 FROM issues i WHERE i.organization_id=b.organization_id AND i.project_id=b.project_id AND i.native_id=b.work_item_id AND i.actor_principal_id=$5))) ORDER BY b.work_item_id", tx.Organization, selection.ProjectID, ids, selection.Reporter, selection.ReporterPrincipalID)
 	if err != nil {
 		return nil, pgcore.MapError(ctx, err)
 	}

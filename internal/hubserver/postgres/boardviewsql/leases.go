@@ -1,22 +1,6 @@
 package boardviewsql
 
-import (
-	"fmt"
-	"strings"
-	"time"
-)
-
-const LeaseObservationTime = "transaction_timestamp()"
-
-const UnexpiredLease = "l.released_at IS NULL AND l.expires_at>" + LeaseObservationTime
-
-func WithLeaseObservationTime(statement string, clock func() time.Time, args ...any) (string, []any) {
-	if clock == nil || !strings.Contains(statement, LeaseObservationTime) {
-		return statement, args
-	}
-	param := fmt.Sprintf("$%d::timestamptz", len(args)+1)
-	return strings.ReplaceAll(statement, LeaseObservationTime, param), append(args, clock().UTC())
-}
+const UnexpiredLease = "l.released_at IS NULL AND l.expires_at>transaction_timestamp()"
 
 const matchingLease = `EXISTS(
  SELECT 1 FROM issues i JOIN leases l ON l.organization_id=i.organization_id AND l.issue_id=i.id

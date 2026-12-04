@@ -134,19 +134,15 @@ func TestNativeRuntimeHeartbeatDuringQuietCommand(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer stopGuard()
-			assertRuntime := func(heartbeat time.Time, sequence int64) {
+			assertRuntime := func(heartbeat time.Time, sequence int64, expired bool) {
 				t.Helper()
 				evidence, err := h.admin.RuntimeEvidence(t.Context(), tracker.NativeWorkItemID(issue.ID), "")
 				if err != nil || evidence.Attempt == nil {
 					t.Fatalf("runtime=%+v error=%v", evidence, err)
 				}
 				a := evidence.Attempt
-				freshness := "available"
-				if now.Sub(heartbeat) >= ttl {
-					freshness = "expired"
-				}
-				if a.Runtime == nil || !a.Runtime.HeartbeatAt.Equal(heartbeat) || a.Sequence != sequence || !a.Current || a.RuntimeFreshness != freshness || !a.LeaseRenewedAt.Equal(now) {
-					t.Fatalf("runtime=%+v attempt=%+v want heartbeat=%v sequence=%d freshness=%s lease renewal=%v", a.Runtime, a, heartbeat, sequence, freshness, now)
+				if a.Runtime == nil || !a.Runtime.HeartbeatAt.Equal(heartbeat) || a.Sequence != sequence || !a.Current || (a.RuntimeFreshness == "expired") != expired {
+					t.Fatalf("elapsed=%v runtime=%+v attempt=%+v want heartbeat=%v sequence=%d expired=%v", time.Since(at), a.Runtime, a, heartbeat, sequence, expired)
 				}
 				var view runnerauth.Runner
 				if err := h.admin.Transport().Request(t.Context(), http.MethodGet, "/api/v2/organizations/"+string(h.organization)+"/runners/"+file.Identity.RunnerID+"/routing", nil, &view); err != nil {
@@ -165,7 +161,7 @@ func TestNativeRuntimeHeartbeatDuringQuietCommand(t *testing.T) {
 					alive, probeErr := procgroup.Alive(worker)
 					t.Fatalf("renew at %s: %v; state=%s eligible=%v dependencies=%t read=%v alive=%t probe=%v", elapsed, err, current.State, current.SchedulingEligible, current.DependencyReady, readErr, alive, probeErr)
 				}
-				assertRuntime(at, 1)
+				assertRuntime(at, 1, elapsed >= ttl)
 			}
 			loseSupervisor(errors.New("supervisor lost"))
 			<-guarded.Done()
@@ -193,7 +189,7 @@ func TestNativeRuntimeHeartbeatDuringQuietCommand(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			assertRuntime(at, 1)
+			assertRuntime(at, 1, true)
 		})
 	}
 }

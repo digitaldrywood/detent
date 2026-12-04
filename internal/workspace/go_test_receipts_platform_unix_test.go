@@ -16,10 +16,13 @@ import (
 func TestRunReviewCommandReusesGoTestReceiptsAcrossWorkspaces(t *testing.T) {
 
 	t.Setenv("CGO_ENABLED", "0")
-	const runtimeInput = "pkg/testdata/runtime-input.txt"
+	external := filepath.Join(t.TempDir(), "external-input")
+	t.Setenv("DETENT_RECEIPT_FIXTURE", external)
+	if err := os.WriteFile(external, []byte("ready"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	source := initSourceRepo(t)
 	for name, content := range map[string]string{
-		".gitignore":             "/" + runtimeInput + "\n",
 		"go.mod":                 "module example.test/receipts\n\ngo 1.26.0\n",
 		"pkg/testdata/input.txt": "ok",
 		"pkg/pkg_test.go": `package pkg
@@ -27,8 +30,8 @@ import ("os"; "testing")
 func TestInputs(t *testing.T) {
  local, err := os.ReadFile("testdata/input.txt")
  if err != nil || string(local) != "ok" { t.Fatalf("local input: %q %v", local, err) }
- runtimeInput, err := os.ReadFile("testdata/runtime-input.txt")
- if err != nil || string(runtimeInput) != "ready" { t.Fatalf("runtime input: %q %v", runtimeInput, err) }
+ external, err := os.ReadFile(os.Getenv("DETENT_RECEIPT_FIXTURE"))
+ if err != nil || string(external) != "ready" { t.Fatalf("external input: %q %v", external, err) }
 }
 `,
 	} {
@@ -57,14 +60,11 @@ func TestInputs(t *testing.T) {
 	}
 	store := &memoryGoTestReceipts{}
 	ctx := gotestreceipt.WithContext(t.Context(), gotestreceipt.Config{Store: store, Wrapper: wrapper})
-	run := func(identifier, content string) (int, string) {
+	run := func(identifier string) (int, string) {
 		t.Helper()
 		issue := Issue{Identifier: identifier}
 		info, err := backend.Create(ctx, issue)
 		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(info.Path, runtimeInput), []byte(content), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		head, err := backend.Head(ctx, info, issue)
@@ -82,16 +82,19 @@ func TestInputs(t *testing.T) {
 	steps := []struct {
 		name       string
 		identifier string
-		content    string
+		external   string
 		wantCode   int
 		wantOutput string
 	}{
-		{name: "first workspace executes and records", identifier: "receipts-1", content: "ready", wantOutput: "0 of 1 test binaries reused, 1 recorded, 0 not recordable"},
-		{name: "second workspace reuses the receipt", identifier: "receipts-2", content: "ready", wantOutput: "1 of 1 test binaries reused, 0 recorded, 0 not recordable"},
-		{name: "changed runtime input executes again", identifier: "receipts-3", content: "changed", wantCode: 1, wantOutput: "runtime input"},
+		{name: "first workspace executes and records", identifier: "receipts-1", external: "ready", wantOutput: "0 of 1 test binaries reused, 1 recorded, 0 not recordable"},
+		{name: "second workspace reuses the receipt", identifier: "receipts-2", external: "ready", wantOutput: "1 of 1 test binaries reused, 0 recorded, 0 not recordable"},
+		{name: "changed external input executes again", identifier: "receipts-3", external: "changed", wantCode: 1, wantOutput: "external input"},
 	}
 	for _, step := range steps {
-		code, output := run(step.identifier, step.content)
+		if err := os.WriteFile(external, []byte(step.external), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		code, output := run(step.identifier)
 		if code != step.wantCode || !strings.Contains(output, step.wantOutput) {
 			t.Fatalf("%s: exit %d, want %d; output missing %q:\n%s\nreceipt log:\n%s", step.name, code, step.wantCode, step.wantOutput, output, receiptLog.String())
 		}

@@ -66,9 +66,9 @@ var diagnosticFailure = regexp.MustCompile(`(?m)^[\t ]*(?:` +
 	`(?:Type|Syntax|Reference|Range)Error:|npm (?:ERR!|error\b)|(?:pnpm )?ERR_PNPM_[A-Z_]+|ELIFECYCLE\b|` +
 	`[^\n]*(?:build|transform|compilation) failed\b|Failed to compile\b))`)
 
-var goTestFailure = regexp.MustCompile(`^[\t ]*(?:--- FAIL:|FAIL(?:[\t ]|$)|panic:|fatal error:|WARNING: DATA RACE|test timed out)`)
+var diagnosticSummary = regexp.MustCompile(`^[\t ]*(?:--- FAIL|FAIL\t|panic:|fatal error:|test timed out|[^\s:]+:[0-9]+:[0-9]+:)`)
 
-var goDiagnostic = regexp.MustCompile(`^[\t ]*(?:[^\s:]+:[0-9]+(?::[0-9]+)?:|go: |failed go build: |[^\s:]+: fork/exec )`)
+var goTestFailure = regexp.MustCompile(`^[\t ]*(?:--- FAIL:|FAIL(?:[\t ]|$)|panic:|fatal error:|WARNING: DATA RACE|test timed out)|^[\t ]+[^\s:]+\.go:[0-9]+:`)
 
 func Diagnostic(value string, maxBytes int) (string, bool) {
 	value = ansi.Strip(strings.ToValidUTF8(value, "�"))
@@ -78,7 +78,7 @@ func Diagnostic(value string, maxBytes int) (string, bool) {
 	lines := strings.SplitAfter(value, "\n")
 	var failures []int
 	selected := make([]bool, len(lines))
-	primary := make([]bool, len(lines))
+	goFailure := make([]bool, len(lines))
 	timeout, running := false, false
 	previouslyDropped := 0
 	for i, line := range lines {
@@ -98,15 +98,14 @@ func Diagnostic(value string, maxBytes int) (string, bool) {
 			timeout = false
 		}
 		sourcemapFallback := strings.HasSuffix(trimmed, "): Error when using sourcemap for reporting an error: Can't resolve original location of error.")
-		sourceDiagnostic := goDiagnostic.MatchString(line)
-		testFailure := goTestFailure.MatchString(line)
-		if sourceDiagnostic || testFailure || running || !sourcemapFallback && diagnosticFailure.MatchString(line) {
+		isGoFailure := running || goTestFailure.MatchString(line)
+		if isGoFailure || !sourcemapFallback && (diagnosticSummary.MatchString(line) || diagnosticFailure.MatchString(line)) {
 			if !strings.HasSuffix(line, "\n") {
 				lines[i] += "\n"
 			}
 			failures = append(failures, i)
 			selected[i] = true
-			primary[i] = sourceDiagnostic || running || testFailure && !strings.HasSuffix(trimmed, " [build failed]")
+			goFailure[i] = isGoFailure
 		}
 		if strings.Contains(line, "test timed out") {
 			timeout = true
@@ -132,7 +131,7 @@ func Diagnostic(value string, maxBytes int) (string, bool) {
 		kept := make([]bool, len(lines))
 		for _, preferred := range []bool{true, false} {
 			for _, i := range failures {
-				if primary[i] == preferred && len(lines[i]) <= remaining {
+				if goFailure[i] == preferred && len(lines[i]) <= remaining {
 					kept[i] = true
 					remaining -= len(lines[i])
 				}

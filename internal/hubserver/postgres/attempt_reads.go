@@ -45,8 +45,7 @@ func (s *session) AttemptMetadata(ctx context.Context, project tracker.ProjectID
 		return metadata, nil
 	}
 	batch := &pgx.Batch{}
-	leaseSQL, leaseArgs := s.leaseObservationSQL(observedLeaseSQL+"l.lease_id=ANY($2::text[])", s.organization, leases)
-	batch.Queue(leaseSQL, leaseArgs...).Query(func(rows pgx.Rows) error {
+	batch.Queue(observedLeaseSQL+"l.lease_id=ANY($2::text[])", s.organization, leases, s.leaseClockValue()).Query(func(rows pgx.Rows) error {
 		defer rows.Close()
 		for rows.Next() {
 			value, err := scanObservedLease(rows)

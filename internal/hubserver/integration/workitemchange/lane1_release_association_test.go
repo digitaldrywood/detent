@@ -187,19 +187,6 @@ func seedReleaseAssociation(t *testing.T, h *hubfixture.Hosted, verification rel
 	t.Helper()
 	organization, now := h.Primary, h.Now().UTC().Truncate(time.Microsecond)
 	project := hubtest.Project(t, h.Repository, organization, hubtest.ProjectOptions{Name: "Release " + name, RequireDependencies: true})
-	checkout := "example-org/example-" + name
-	if err := h.Repository.WriteTenant(t.Context(), organization, corestore.Serving, func(w tenantstore.Writer) error {
-		record, err := w.ProjectRecord(t.Context(), project.ID)
-		if err != nil {
-			return err
-		}
-		record.Settings.CheckoutRepository = checkout
-		record.Settings.DuplicateChallenge = false
-		_, err = w.UpdateProjectRecord(t.Context(), record)
-		return err
-	}); err != nil {
-		t.Fatal(err)
-	}
 	hubtest.Policy(t, h.Repository, h.Config.RunDetails, project, hubtest.PolicyOptions{Now: now})
 	owner := h.User(t, "release_"+name, "owner", "release-"+name+"@example.test", "", "")
 	base := hubfixture.ProjectBase(organization, project.ID)
@@ -220,6 +207,7 @@ func seedReleaseAssociation(t *testing.T, h *hubfixture.Hosted, verification rel
 	var change tracker.ChangeRequest
 	hubfixture.Decode(t, response, &change)
 	runner := hubtest.Runner(t, h.Repository, organization, hubtest.RunnerOptions{Projects: []tracker.ProjectID{project.ID}, Operations: []string{runnerauth.Read}, Now: now})
+	checkout := "example-org/example-" + name
 	version := tracker.ChangeVersion{ID: hubapi.NewID("version"), ChangeID: change.ID, Number: 1, ChangeVersionInput: tracker.ChangeVersionInput{HeadSHA: strings.Repeat("a", 40), BaseSHA: strings.Repeat("b", 40), Repository: "https://github.com/" + checkout, PolicyID: policyID}, Actor: tracker.Actor{Kind: "human", PrincipalID: "source-author"}, CreatedAt: now}
 	mergeSHA := strings.Repeat("c", 40)
 	content := eventstore.NewContent(h.Config.RunDetails)
@@ -228,7 +216,15 @@ func seedReleaseAssociation(t *testing.T, h *hubfixture.Hosted, verification rel
 		t.Fatal(err)
 	}
 	if err := h.Repository.WriteTenant(t.Context(), organization, corestore.Serving, func(w tenantstore.Writer) error {
-		if err := w.ReplaceRunnerCheckoutReport(t.Context(), runnerstore.CheckoutReport{OrganizationID: organization, RunnerID: runner.Record.RunnerID, ProjectID: project.ID, Repository: checkout, ReportedAt: now}); err != nil {
+		projectRecord, err := w.ProjectRecord(t.Context(), project.ID)
+		if err != nil {
+			return err
+		}
+		projectRecord.Settings.CheckoutRepository = checkout
+		if _, err = w.UpdateProjectRecord(t.Context(), projectRecord); err != nil {
+			return err
+		}
+		if err = w.ReplaceRunnerCheckoutReport(t.Context(), runnerstore.CheckoutReport{OrganizationID: organization, RunnerID: runner.Record.RunnerID, ProjectID: project.ID, Repository: checkout, ReportedAt: now}); err != nil {
 			return err
 		}
 		item, err := w.WorkItem(t.Context(), project.ID, source.WorkItemID)

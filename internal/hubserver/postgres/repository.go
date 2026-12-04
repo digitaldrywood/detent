@@ -279,7 +279,7 @@ type session struct {
 }
 
 func (s *session) transactionHandle() pgcore.Transaction {
-	return pgcore.Transaction{Organization: s.organization, DB: s.db, Queries: s.queries, LeaseClock: s.leaseClock}
+	return pgcore.Transaction{Organization: s.organization, DB: s.db, Queries: s.queries}
 }
 
 func (s *session) checkOrganization(organization tracker.OrganizationID) error {
