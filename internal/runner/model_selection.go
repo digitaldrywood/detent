@@ -19,10 +19,11 @@ import (
 type attemptAgentSelectionKey struct{}
 
 type attemptAgentSelection struct {
-	execution Execution
-	role      string
-	selection agentSelection
-	identity  *tracker.NativeExecutionIdentity
+	execution    Execution
+	role         string
+	selection    agentSelection
+	identity     *tracker.NativeExecutionIdentity
+	requestModel string
 }
 
 func attemptSelectionFromContext(ctx context.Context) *attemptAgentSelection {
@@ -32,21 +33,23 @@ func attemptSelectionFromContext(ctx context.Context) *attemptAgentSelection {
 	return nil
 }
 
-func nativeAttemptIdentity(ctx context.Context, execution Execution, role, backend string, request *AgentTurnRequest) tracker.NativeExecutionIdentity {
-	identity := tracker.NativeExecutionIdentity{Role: role, Backend: backend, Model: effectiveModel("", request.Model, "provider_default"), ReasoningEffort: request.ReasoningEffort}
+func nativeAttemptIdentity(ctx context.Context, execution Execution, role, backendID string, backend AgentBackend, request *AgentTurnRequest) tracker.NativeExecutionIdentity {
+	identity := tracker.NativeExecutionIdentity{
+		Role:            role,
+		Backend:         backendID,
+		Model:           providerCapacityModel(backend, executionProviderModels(execution, backendID), request.Model),
+		ReasoningEffort: request.ReasoningEffort,
+	}
 	current := attemptSelectionFromContext(ctx)
 	if current == nil || execution == nil || current.execution != execution {
 		return identity
 	}
 	if current.identity == nil {
 		current.identity = &identity
+		current.requestModel = request.Model
 	} else {
 		identity = *current.identity
-		if identity.Model != "provider_default" {
-			request.Model = identity.Model
-		} else {
-			request.Model = ""
-		}
+		request.Model = current.requestModel
 		request.ReasoningEffort = identity.ReasoningEffort
 	}
 	return identity
@@ -74,7 +77,7 @@ func hasResumeIdentity(req RunRequest) bool {
 
 func (r agentRuntime) selectRequestBackend(req RunRequest, ctx selector.Context, role string) (RouteSelection, AgentBackend, config.AgentBackend, error) {
 	if !hasResumeIdentity(req) {
-		return r.selectBackendForRole(req.Issue, ctx, r.effectiveRunRole(role))
+		return r.selectBackendForRole(req.Issue, ctx, role)
 	}
 	identity := req.ResumeState.RuntimeIdentity
 	backend, ok := r.backends[identity.BackendID]

@@ -243,7 +243,7 @@ func sshSentinels() []error {
 	return []error{githubconnector.ErrRateLimited, githubconnector.ErrAuthenticationFailed, githubconnector.ErrUnexpectedStatus, context.Canceled, context.DeadlineExceeded, store.ErrNotFound, syscall.ENOSPC, os.ErrNotExist, os.ErrPermission,
 		artifact.ErrInvalid, artifact.ErrIntegrity, artifact.ErrMissing, artifact.ErrStorage, artifact.ErrUnsupported,
 		artifact.ErrConflict, artifact.ErrQuota, artifact.ErrExpired, artifact.ErrDenied, artifact.ErrAuthorization,
-		ErrWorkspacePreparation, ErrWorkspaceBranchHeld, ErrAgentResumeUnsupported,
+		ErrWorkspacePreparation, ErrWorkspaceBranchHeld, ErrAgentResumeUnsupported, ErrReadOnlyUnsupported,
 		ErrWorkerGitHubTokenResolution, ErrWorkerGitHubBudgetMonitor, ErrWorkerGitHubRESTReserved,
 		ErrSessionTokenCeilingExceeded, ErrSessionBudgetProjectionExceeded, ErrSessionMemoryCeilingExceeded,
 		ErrSessionDurationExceeded, ErrTurnDurationExceeded, ErrSessionTurnLimitExceeded,

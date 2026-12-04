@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/progresscheck"
@@ -199,19 +198,13 @@ func (r *Runner) assessRound(ctx context.Context, execution RoundVerdictExecutio
 		result.NativeLanding == nil && implementMode &&
 		phase == "implement" && (feedback == "" || sessionExpired) &&
 		fallback.Action != progresscheck.RoundDone
-	role := runtime.effectiveRunRole(RunModeImplement)
 	selectorCtx := runworkspace.SelectorContext(req.SelectorContext, workflow)
-	selection, agent, backendConfig, err := runtime.selectBackendForRole(req.Issue, selectorCtx, role)
-	if err == nil && backendConfig.Kind == config.AgentBackendAntigravity {
-		if routineSel, routineAgent, routineCfg, routineErr := runtime.selectBackendForRole(req.Issue, selectorCtx, RoleRoutine); routineErr == nil && routineCfg.Kind != config.AgentBackendAntigravity {
-			role, selection, agent, backendConfig = RoleRoutine, routineSel, routineAgent, routineCfg
-		}
-	}
+	role, selection, agent, backendConfig, err := runtime.selectReadOnlyBackend(req.Issue, selectorCtx, RunModeImplement)
 	if err != nil {
 		return progresscheck.RoundAssessment{}, progresscheck.RoundInput{}, err
 	}
 	modelProvider, serviceTier, effort := agentTurnIdentityOptions(backendConfig)
-	request := AgentTurnRequest{Model: effectiveModel("", selection.Model, runtime.defaultModelForRole(role)), ModelProvider: modelProvider, ServiceTier: serviceTier, ReasoningEffort: effort, MaxDuration: progresscheck.MaxDuration}
+	request := AgentTurnRequest{Model: effectiveModel("", selection.Model, runtime.defaultModelForSelection(role, selection)), ModelProvider: modelProvider, ServiceTier: serviceTier, ReasoningEffort: effort, MaxDuration: progresscheck.MaxDuration}
 	generate := r.textGenerator(agent, request, req.Execution, backendConfig.Kind, progresscheck.MaxOutputBytes, "Assess the recorded round evidence. Do not call tools or read files.")
 	var discussion strings.Builder
 	for _, comment := range slices.Backward(req.Execution.Recovery().Discussion) {

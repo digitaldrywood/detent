@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -14,7 +15,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/runner/remotecheck"
 	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
@@ -98,7 +98,7 @@ func (r *Runner) handleRequestReview(ctx context.Context, req *RunRequest, call 
 		return AgentToolResult{Content: fmt.Sprintf("select review backend: %v", err), Success: false}, nil
 	}
 	processReq := AgentProcessRequest{Workspace: workspacePath}
-	baseModel := effectiveModel("", selection.Model, runtime.defaultModelForRole(RoleReview))
+	baseModel := effectiveModel("", selection.Model, runtime.defaultModelForSelection(RoleReview, selection))
 	agentSel := resolveAgentSelection(ctx, req.Issue, processReq, baseModel, RoleReview, workflow.Config, backendCfg, backend)
 	if agentSel.Err != nil {
 		return AgentToolResult{Content: fmt.Sprintf("resolve review model: %v", agentSel.Err), Success: false}, nil
@@ -133,7 +133,7 @@ func (r *Runner) handleRequestReview(ctx context.Context, req *RunRequest, call 
 
 	// Antigravity cannot enforce ReadOnly mode; the standalone snapshot has no .git directory
 	// and is deleted immediately after the turn, protecting the caller's workspace and Git refs.
-	readOnly := backendCfg.Kind != config.AgentBackendAntigravity
+	readOnly := backendSupportsReadOnly(backendCfg)
 	reviewText, err := r.generateTextTurn(reviewCtx, backend, AgentTurnRequest{
 		Workspace:       snapshotDir,
 		TempDir:         os.TempDir(),
@@ -412,7 +412,7 @@ func (r *Runner) handleRunRemoteCheck(ctx context.Context, req *RunRequest, call
 func (r *Runner) runRemoteValidationCommand(ctx context.Context, info workspace.Info, issue workspace.Issue, command string) (gate.CommandResult, error) {
 	head := strings.TrimSpace(issue.PullRequestHeadSHA)
 	if head == "" {
-		return gate.CommandResult{}, fmt.Errorf("remote validation gate requires a head SHA")
+		return gate.CommandResult{}, errors.New("remote validation gate requires a head SHA")
 	}
 	checkCtx, cancel := context.WithTimeout(ctx, runRemoteCheckDefaultTime)
 	defer cancel()
@@ -455,7 +455,7 @@ func (r *Runner) runRemoteValidationCommand(ctx context.Context, info workspace.
 	}
 	redactedOutput := tracker.RedactGateOutput(job.OutputSummary)
 	if job.Status == tracker.RemoteCheckJobStatusCancelled {
-		return gate.CommandResult{}, fmt.Errorf("remote validation gate cancelled")
+		return gate.CommandResult{}, errors.New("remote validation gate cancelled")
 	}
 	if job.Status == tracker.RemoteCheckJobStatusFailed && job.FailureAttribution == tracker.RemoteCheckFailureInstance {
 		return gate.CommandResult{}, fmt.Errorf("remote validation gate instance failure: %s", redactedOutput)

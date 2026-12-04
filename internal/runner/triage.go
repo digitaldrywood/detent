@@ -34,8 +34,7 @@ func (r *Runner) runTriage(ctx context.Context, req RunRequest) (result RunResul
 	// Triage always starts fresh, but still uses the native provider reservation.
 	req.RetryMode = ""
 	req.ResumeState = store.AgentResumeState{}
-	role := runworkspace.RunRole(RunModeImplement, req.Issue)
-	selection, backend, backendConfig, err := runtime.selectRequestBackend(req, runworkspace.SelectorContext(req.SelectorContext, workflow), role)
+	role, selection, backend, backendConfig, err := runtime.selectReadOnlyBackend(req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), runworkspace.RunRole(RunModeImplement, req.Issue))
 	if err != nil {
 		return result, err
 	}
@@ -55,7 +54,7 @@ func (r *Runner) runTriage(ctx context.Context, req RunRequest) (result RunResul
 		}
 	}
 	startedAt := r.now().UTC()
-	model := effectiveModel("", selection.Model, runtime.defaultModelForRole(role))
+	model := effectiveModel("", selection.Model, runtime.defaultModelForSelection(role, selection))
 	environment := r.withGoBudget(ctx, path, workerEnvironment(map[string]string{
 		"GH_TOKEN": "", "GITHUB_TOKEN": "",
 		serviceapi.AddressEnvironment: "", serviceapi.TokenEnvironment: "", serviceapi.DispositionTokenEnvironment: "",
@@ -69,7 +68,7 @@ func (r *Runner) runTriage(ctx context.Context, req RunRequest) (result RunResul
 		return result, err
 	}
 	workflow.Config.Agent = workflow.Config.EffectiveModelSelection().SessionAgent(workflow.Config.Agent, resolved.Selection.Level)
-	model = effectiveModel("", resolved.Model, runtime.defaultModelForRole(role))
+	model = effectiveModel("", resolved.Model, runtime.defaultModelForSelection(role, selection))
 	provider, tier, effort := agentTurnIdentityOptions(backendConfig)
 	if resolved.Effort != "" {
 		effort = resolved.Effort
@@ -87,7 +86,7 @@ func (r *Runner) runTriage(ctx context.Context, req RunRequest) (result RunResul
 	}
 	if req.Execution != nil {
 		turnIdentity := AgentTurnRequest{Model: model, ReasoningEffort: effort}
-		executionIdentity := nativeAttemptIdentity(ctx, req.Execution, role, selection.BackendID, &turnIdentity)
+		executionIdentity := nativeAttemptIdentity(ctx, req.Execution, role, selection.BackendID, backend, &turnIdentity)
 		model, effort = turnIdentity.Model, turnIdentity.ReasoningEffort
 		identity.RequestedModel = agentidentity.NewValue(model, agentidentity.ProvenanceConfigured)
 		identity.ReasoningEffort = agentidentity.NewValue(effort, agentidentity.ProvenanceConfigured)

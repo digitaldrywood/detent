@@ -411,8 +411,8 @@ func TestRestrictedRequestsNeverLaunchAntigravity(t *testing.T) {
 		policy isolation.Policy
 		want   error
 	}{
-		{name: "read only", req: runner.AgentTurnRequest{ReadOnly: true}},
-		{name: "text only", req: runner.AgentTurnRequest{TextOnly: true}},
+		{name: "read only", req: runner.AgentTurnRequest{ReadOnly: true}, want: runner.ErrReadOnlyUnsupported},
+		{name: "text only", req: runner.AgentTurnRequest{TextOnly: true}, want: runner.ErrReadOnlyUnsupported},
 		{name: "sandbox", policy: isolation.Policy{Tier: isolation.Sandbox}, want: isolation.ErrSandboxUnavailable},
 		{name: "resume session", req: runner.AgentTurnRequest{Resume: runner.AgentResume{SessionID: "session"}}, want: runner.ErrAgentResumeUnsupported},
 		{name: "resume thread", req: runner.AgentTurnRequest{Resume: runner.AgentResume{ThreadID: "thread"}}, want: runner.ErrAgentResumeUnsupported},
@@ -450,6 +450,7 @@ func TestInfrastructureClassification(t *testing.T) {
 		{err: &infrastructureError{err: context.DeadlineExceeded}},
 		{err: &infrastructureError{err: context.Canceled}},
 		{err: errors.New("antigravity turn ERROR: quota exhausted")},
+		{err: fmt.Errorf("antigravity %w", runner.ErrReadOnlyUnsupported)},
 	} {
 		details, ok := backend.ClassifyCapacityError(test.err, nil, time.Time{})
 		if ok != test.want || details.Kind != test.kind {

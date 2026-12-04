@@ -94,7 +94,7 @@ func (r *Runner) resolveNativeLanding(ctx context.Context, req RunRequest, sourc
 			}
 		} else {
 			turnIdentity := AgentTurnRequest{Model: model, ReasoningEffort: effort}
-			executionIdentity := nativeAttemptIdentity(ctx, req.Execution, RoleMerge, selection.BackendID, &turnIdentity)
+			executionIdentity := nativeAttemptIdentity(ctx, req.Execution, RoleMerge, selection.BackendID, backend, &turnIdentity)
 			model, effort = turnIdentity.Model, turnIdentity.ReasoningEffort
 			if err := req.Execution.Start(ctx, executionIdentity); err != nil {
 				return err

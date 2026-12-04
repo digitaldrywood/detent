@@ -77,8 +77,7 @@ type CapacityStatusController interface {
 func (r *Runner) CapacityScope(req RunRequest) (backendcapacity.Scope, bool) {
 	workflow, runtime, _, _ := r.runtimeSnapshot()
 	role := req.executionRole()
-	routeRole := runtime.effectiveRunRole(role)
-	selection, _, backendConfig, err := runtime.selectBackendForRole(req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), routeRole)
+	selection, _, backendConfig, err := runtime.selectBackendForRole(req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), role)
 	if err != nil {
 		return backendcapacity.Scope{}, false
 	}
@@ -96,8 +95,7 @@ func (r *Runner) ClassifyCapacityError(
 	}
 	workflow, runtime, _, _ := r.runtimeSnapshot()
 	role := req.executionRole()
-	routeRole := runtime.effectiveRunRole(role)
-	selection, backend, backendConfig, selectionErr := runtime.selectBackendForRole(req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), routeRole)
+	selection, backend, backendConfig, selectionErr := runtime.selectBackendForRole(req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), role)
 	if selectionErr != nil {
 		return nil, false
 	}
