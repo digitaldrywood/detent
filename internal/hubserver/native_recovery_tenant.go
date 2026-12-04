@@ -295,7 +295,7 @@ func (s *Service) readNativeRecoveryFactsTenant(ctx context.Context, scope hubsc
 			for _, attempt := range batch {
 				event, ok := eventsByAttempt[attempt.ID]
 				if !ok {
-					return corestore.ErrNotFound
+					continue
 				}
 				if event.OrganizationID != scope.Organization || event.ProjectID != scope.Project || event.WorkItemID != row.NativeID || event.AttemptID != attempt.ID || event.Type != "run.checkpointed" {
 					return corestore.ErrNotFound
@@ -314,6 +314,9 @@ func (s *Service) readNativeRecoveryFactsTenant(ctx context.Context, scope hubsc
 				}
 			}
 			attempt, err := r.Attempt(ctx, id)
+			if errors.Is(err, corestore.ErrNotFound) {
+				return nil
+			}
 			if err != nil {
 				return err
 			}
@@ -357,6 +360,9 @@ func (s *Service) readNativeRecoveryFactsTenant(ctx context.Context, scope hubsc
 				return corestore.ErrNotFound
 			}
 			lease, err := r.LeaseSnapshot(ctx, attempt.LeaseID)
+			if errors.Is(err, corestore.ErrNotFound) {
+				continue
+			}
 			if err != nil {
 				return err
 			}
@@ -364,6 +370,9 @@ func (s *Service) readNativeRecoveryFactsTenant(ctx context.Context, scope hubsc
 				return corestore.ErrNotFound
 			}
 			event, err := r.LatestRunEvent(ctx, scope.Project, attempt.ID)
+			if errors.Is(err, corestore.ErrNotFound) {
+				continue
+			}
 			if err != nil {
 				return err
 			}
@@ -546,7 +555,7 @@ func (s *Service) readNativeRecoveryFactsTenant(ctx context.Context, scope hubsc
 			for _, attempt := range page.Items {
 				event, ok := eventsByAttempt[attempt.ID]
 				if !ok {
-					return corestore.ErrNotFound
+					continue
 				}
 				if event.OrganizationID != scope.Organization || event.ProjectID != scope.Project || event.WorkItemID != row.NativeID || event.AttemptID != attempt.ID || event.Type != "run.checkpointed" {
 					return corestore.ErrNotFound
