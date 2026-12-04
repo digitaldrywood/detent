@@ -1094,6 +1094,9 @@ func TestOAuthCLISecurityBoundary(t *testing.T) {
 	if consent.StatusCode != http.StatusOK || !strings.Contains(consent.Body, "Connect local CLI") {
 		t.Fatalf("cli consent status=%d body=%s", consent.StatusCode, consent.Body)
 	}
+	if csp := consent.Header.Get("Content-Security-Policy"); !strings.Contains(csp, "form-action ") || !strings.Contains(csp, "http://127.0.0.1:41235") {
+		t.Fatalf("cli consent CSP missing redirect origin: %q", csp)
+	}
 	approval := b.Do(http.MethodPost, consentPath, url.Values{
 		"csrf":         {harness.CSRF(t, consent.Body)},
 		"organization": {"org_alpha"},
