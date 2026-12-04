@@ -4,11 +4,18 @@ import (
 	"context"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
+type AttachmentReclaimPlan struct {
+	Reclaimed bool
+	Delete    *attachment.ArchiveReference
+}
+
 type AttachmentReader interface {
 	ExpiredConversationAttachments(context.Context, time.Time, int) ([]Attachment, error)
+	DeletedConversationAttachments(context.Context, int) ([]Attachment, error)
 	MessageAttachments(context.Context, tracker.ProjectID, string, []string) (map[string][]Attachment, error)
 	MessageSequences(context.Context, string, []string) (map[string]int64, error)
 	AttachmentConversation(context.Context, tracker.ProjectID, string) (Conversation, error)
@@ -26,4 +33,6 @@ type AttachmentWriter interface {
 
 type AttachmentMaintenanceWriter interface {
 	LockRetainedAttachmentConversation(context.Context, tracker.ProjectID, string) (Conversation, error)
+	PlanDeletedConversationAttachmentReclaim(context.Context, tracker.ProjectID, string, string) (AttachmentReclaimPlan, error)
+	FinalizeDeletedConversationAttachmentReclaim(context.Context, tracker.ProjectID, string, string) (bool, error)
 }

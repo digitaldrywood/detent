@@ -176,6 +176,9 @@ func (f *ConversationArchive) HandleContent(ctx context.Context, request entryau
 	if err := request.Reference.Validate(request.Organization); err != nil {
 		return nil, err
 	}
+	if request.Delete {
+		return nil, f.DeleteContent(ctx, request.Organization, request.Reference)
+	}
 	if !request.Write {
 		return f.ReadContent(ctx, request.Organization, request.Reference)
 	}
@@ -186,6 +189,16 @@ func (f *ConversationArchive) HandleContent(ctx context.Context, request entryau
 	}
 	f.Content[request.Reference.Key] = bytes.Clone(request.Data)
 	return nil, nil
+}
+
+func (f *ConversationArchive) DeleteContent(_ context.Context, organization string, ref attachment.ArchiveReference) error {
+	if err := ref.Validate(organization); err != nil {
+		return err
+	}
+	f.Mu.Lock()
+	defer f.Mu.Unlock()
+	delete(f.Content, ref.Key)
+	return nil
 }
 
 func (f *ConversationArchive) PublishContent(_ context.Context, organization string, content []byte) (attachment.ArchiveReference, error) {
