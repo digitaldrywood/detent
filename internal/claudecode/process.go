@@ -517,7 +517,7 @@ func terminateWithCause(cmd *exec.Cmd, processGroupID int, cause error) error {
 func waitAndCleanup(ctx context.Context, cmd *exec.Cmd, processGroupID int, startedAt time.Time) error {
 	return waitAndCleanupWith(cmd, processGroupID, func(groupID int) error {
 		procgroup.RecordUsage(procgroup.UsageHandler(ctx), cmd.ProcessState, startedAt)
-		return procgroup.Cleanup(groupID)
+		return procgroup.ReapedGroupSignalError(cmd.ProcessState, groupID, procgroup.Cleanup(groupID))
 	})
 }
 

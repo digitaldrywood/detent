@@ -100,7 +100,8 @@ func (b *AgentBackend) RunTurn(ctx context.Context, req runner.AgentTurnRequest,
 	waitDone := make(chan error, 1)
 	go func() {
 		waitErr := cmd.Wait()
-		waitDone <- errors.Join(waitErr, runner.NewAgentProcessCleanupError(procgroup.Cleanup(groupID)))
+		cleanupErr := procgroup.ReapedGroupSignalError(cmd.ProcessState, groupID, procgroup.Cleanup(groupID))
+		waitDone <- errors.Join(waitErr, runner.NewAgentProcessCleanupError(cleanupErr))
 	}()
 	records := make(chan scanResult, 16)
 	readerDone := make(chan struct{})
@@ -125,9 +126,11 @@ func (b *AgentBackend) RunTurn(ctx context.Context, req runner.AgentTurnRequest,
 			timer.Stop()
 		}
 		if !waited {
-			turnErr = errors.Join(turnErr, runner.NewAgentProcessCleanupError(procgroup.TerminateTree(cmd, groupID)))
+			terminateErr := procgroup.TerminateTree(cmd, groupID)
 			cancel()
 			waitErr = <-waitDone
+			terminateErr = procgroup.ReapedGroupSignalError(cmd.ProcessState, groupID, terminateErr)
+			turnErr = errors.Join(turnErr, runner.NewAgentProcessCleanupError(terminateErr))
 			if errors.Is(waitErr, runner.ErrAgentTurnCleanup) {
 				turnErr = errors.Join(turnErr, waitErr)
 			}
