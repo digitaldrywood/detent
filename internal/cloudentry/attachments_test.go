@@ -17,6 +17,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/cloudassert"
+	"github.com/digitaldrywood/detent/internal/entryauthority"
 	"github.com/digitaldrywood/detent/internal/hubclient"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -575,6 +576,73 @@ type lockProbeStorage struct {
 	refresh      map[string]func()
 	visits       int
 	blocked      int
+}
+
+type deleteLockProbeStorage struct {
+	attachment.ArchiveStorage
+	locks            *attachmentLocks
+	organization     string
+	deletes          int
+	deleteWriteLocks int
+}
+
+func (s *deleteLockProbeStorage) Delete(ctx context.Context, key string) error {
+	s.deletes++
+	s.locks.mu.Lock()
+	entry := s.locks.entries[s.organization]
+	s.locks.mu.Unlock()
+	if entry != nil {
+		if entry.TryRLock() {
+			entry.RUnlock()
+		} else {
+			s.deleteWriteLocks++
+		}
+	}
+	return s.ArchiveStorage.Delete(ctx, key)
+}
+
+func TestTenantContentDeleteLocking(t *testing.T) {
+	t.Parallel()
+	f := newEntryFixture(t)
+	if err := f.service.closeAllocator(); err != nil {
+		t.Fatal(err)
+	}
+	store := newSpacesFixture(t, false)
+	storage, err := attachment.NewStorage(t.Context(), store.Config(), store.Transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe := &deleteLockProbeStorage{ArchiveStorage: storage.(attachment.ArchiveStorage), locks: &f.service.attachmentLocks, organization: "org_alpha"}
+	f.service.attachments = probe
+	org, err := f.service.readyOrganization(t.Context(), "org_alpha")
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte("tenant content delete payload")
+	ref, compressed, err := attachment.PrepareArchive(org.ID, 1, bytes.NewReader(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.service.tenantContent(t.Context(), org, entryauthority.ContentRequest{Organization: org.ID, Reference: ref, Data: compressed, Write: true}); err != nil {
+		t.Fatalf("write tenant content: %v", err)
+	}
+	if _, err := f.service.tenantContent(t.Context(), org, entryauthority.ContentRequest{Organization: org.ID, Reference: ref, Write: true, Delete: true}); !errors.Is(err, attachment.ErrInvalid) {
+		t.Fatalf("write+delete error = %v; want ErrInvalid", err)
+	}
+	stale := org
+	stale.Generation++
+	if _, err := f.service.tenantContent(t.Context(), stale, entryauthority.ContentRequest{Organization: org.ID, Reference: ref, Delete: true}); !errors.Is(err, attachment.ErrInvalid) {
+		t.Fatalf("stale generation delete error = %v; want ErrInvalid", err)
+	}
+	if _, err := f.service.tenantContent(t.Context(), org, entryauthority.ContentRequest{Organization: org.ID, Reference: ref, Delete: true}); err != nil {
+		t.Fatalf("delete tenant content: %v", err)
+	}
+	if probe.deletes != 1 || probe.deleteWriteLocks != 1 {
+		t.Fatalf("delete lock observations = (deletes=%d, writeLocks=%d); want (1, 1)", probe.deletes, probe.deleteWriteLocks)
+	}
+	if _, err := f.service.tenantContent(t.Context(), org, entryauthority.ContentRequest{Organization: org.ID, Reference: ref}); err == nil {
+		t.Fatal("deleted tenant content remained readable")
+	}
 }
 
 func (s *lockProbeStorage) Walk(ctx context.Context, prefix string, visit func(attachment.Object) error) error {

@@ -182,6 +182,9 @@ func TestArchiveStorageLifecycle(t *testing.T) {
 				if _, err := owner.ReadContent(t.Context(), wrongOrg, ref); err == nil {
 					t.Fatal("cross-organization archive read accepted")
 				}
+				if err := owner.DeleteContent(t.Context(), wrongOrg, ref); !errors.Is(err, ErrInvalid) {
+					t.Fatalf("cross-organization archive delete = %v; want ErrInvalid", err)
+				}
 				encoded, err := json.Marshal(ref)
 				if err != nil || strings.Contains(string(encoded), cfg.SecretAccessKey) || strings.Contains(string(encoded), "X-Amz-") {
 					t.Fatal("credentials leaked into reference")
@@ -189,6 +192,18 @@ func TestArchiveStorageLifecycle(t *testing.T) {
 			}
 			if !test.fail && !test.corrupt && (refs[0].Key == refs[1].Key || refs[0].SHA256 != refs[1].SHA256 || len(objects) != 2) {
 				t.Fatal("content deduplicated across organizations")
+			}
+			if !test.fail && !test.corrupt {
+				owner := ArchiveContents{Storage: store.(ArchiveStorage)}
+				if err := owner.DeleteContent(t.Context(), "org_alpha", refs[0]); err != nil {
+					t.Fatalf("archive content delete: %v", err)
+				}
+				if _, err := owner.ReadContent(t.Context(), "org_alpha", refs[0]); err == nil {
+					t.Fatal("deleted archive content remained readable")
+				}
+				if _, err := owner.ReadContent(t.Context(), "org_beta", refs[1]); err != nil {
+					t.Fatalf("sibling organization archive affected by delete: %v", err)
+				}
 			}
 		})
 	}
