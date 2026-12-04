@@ -430,6 +430,18 @@ func TestAssessRoundParsesFencedJSON(t *testing.T) {
 			wantAction: RoundContinue,
 			wantReason: "Round verdict rejected because the response was not valid JSON.",
 		},
+		{
+			name:       "empty reason rejected",
+			response:   `{"action":"continue","next_phase":"rework","reason":"   "}`,
+			wantAction: RoundContinue,
+			wantReason: "Round verdict rejected because the reason was missing.",
+		},
+		{
+			name:       "long reason truncated to 512 bytes on valid utf8 boundary",
+			response:   `{"action":"blocked","next_phase":"","reason":"` + strings.Repeat("a", 511) + "é" + `"}`,
+			wantAction: RoundBlocked,
+			wantReason: strings.Repeat("a", 511),
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
