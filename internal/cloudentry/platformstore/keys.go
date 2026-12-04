@@ -87,10 +87,17 @@ func (r *Repository) SetPersonalKeyPolicy(ctx context.Context, organization trac
 	if organization == "" || policy != "allowed" && policy != "approval" && policy != "blocked" {
 		return ErrInvalid
 	}
-	return r.transaction(ctx, corestore.Serving, func(tx pgx.Tx) error {
+	if policy == "allowed" {
+		return r.transaction(ctx, corestore.Serving, func(tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, `INSERT INTO platform.organization_key_policy(organization_id,personal_keys) VALUES($1,$2) ON CONFLICT(organization_id) DO UPDATE SET personal_keys=excluded.personal_keys`, organization, policy)
+			return err
+		})
+	}
+	_, err := r.changeKeyStreams(ctx, keyStreamScope{organization: organization}, func(tx pgx.Tx) (bool, error) {
 		_, err := tx.Exec(ctx, `INSERT INTO platform.organization_key_policy(organization_id,personal_keys) VALUES($1,$2) ON CONFLICT(organization_id) DO UPDATE SET personal_keys=excluded.personal_keys`, organization, policy)
-		return err
+		return err == nil, err
 	})
+	return err
 }
 
 func (r *Repository) ApproveKey(ctx context.Context, organization tracker.OrganizationID, id string) error {
@@ -186,6 +193,9 @@ func (r *Repository) changeKeyStreams(ctx context.Context, scope keyStreamScope,
 		}
 		return err
 	})
+	if err == nil && affected {
+		r.keyStreams.invalidateMatching(ctx, scope)
+	}
 	return affected, err
 }
 
