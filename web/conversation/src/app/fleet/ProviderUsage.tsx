@@ -58,15 +58,16 @@ export function UsageWindowCell({ capacity, kind, now }: { readonly capacity: Pr
   if (!window) return <span className="text-muted-foreground/60">–</span>;
   const { stale, unknown, atRisk } = windowStatus(capacity, window, current);
   const percent = window.percent_used;
+  const displayPercent = percent === undefined ? undefined : Math.round(percent);
   const state = percent === undefined ? "normal" : usageMeterState(percent, 100);
   const dimmed = stale || unknown;
-  const usage = `${kind.replaceAll("_", " ")} · ${percent === undefined ? "Usage unknown" : `${percent}% used`}${atRisk ? " · At risk" : stale ? " · Stale" : unknown ? " · Unknown" : ""}`;
+  const usage = `${kind.replaceAll("_", " ")} · ${displayPercent === undefined ? "Usage unknown" : `${displayPercent}% used`}${atRisk ? " · At risk" : stale ? " · Stale" : unknown ? " · Unknown" : ""}`;
   return <span className="inline-grid grid-cols-[4rem_2.75rem_2.75rem] items-center gap-x-2 text-muted-foreground" data-usage-window={window.kind}>
     <Hint label={usage} className="col-span-2 grid grid-cols-subgrid">
-      <span role="meter" aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent ?? 0} aria-label={usage} className={cn("h-1.5 w-16 overflow-hidden rounded-full bg-muted", dimmed && "outline-1 outline-dashed outline-border")}>
+      <span role="meter" aria-valuemin={0} aria-valuemax={100} aria-valuenow={displayPercent ?? 0} aria-label={usage} className={cn("h-1.5 w-16 overflow-hidden rounded-full bg-muted", dimmed && "outline-1 outline-dashed outline-border")}>
         <span className={cn("block h-full rounded-full", dimmed ? "bg-muted-foreground/40" : state === "reached" ? "bg-error" : state === "warning" ? "bg-warning" : "bg-primary")} style={{ width: `${Math.min(100, Math.max(0, percent ?? 0))}%` }} />
       </span>
-      <span className={cn("text-right tabular-nums", !dimmed && (state === "reached" ? "text-error-foreground" : state === "warning" ? "text-warning-foreground" : "text-foreground"))}>{percent === undefined ? "?" : `${percent}%`}</span>
+      <span className={cn("text-right tabular-nums", !dimmed && (state === "reached" ? "text-error-foreground" : state === "warning" ? "text-warning-foreground" : "text-foreground"))}>{displayPercent === undefined ? "?" : `${displayPercent}%`}</span>
     </Hint>
     <Hint label={window.reset_at ? `Resets ${formatLocalTime(window.reset_at)}` : "Reset unknown"} className="justify-end tabular-nums">
       <RotateCwIcon aria-hidden="true" className="size-3" />
@@ -97,7 +98,7 @@ export function ProviderUsage({ capacity, now }: { readonly capacity: ProviderCa
     {capacity.usage_windows.map((window) => {
       const { stale, unknown, atRisk } = windowStatus(capacity, window, current);
       return <li key={window.kind} className="flex flex-wrap items-center gap-x-2 gap-y-1">
-        <span>{window.kind.replaceAll("_", " ")} · {window.percent_used === undefined ? "Usage unknown" : `${window.percent_used}% used`}</span>
+        <span>{window.kind.replaceAll("_", " ")} · {window.percent_used === undefined ? "Usage unknown" : `${Math.round(window.percent_used)}% used`}</span>
         {atRisk ? <Badge variant="warning" size="sm">At risk</Badge> : stale ? <Badge variant="secondary" size="sm">Stale</Badge> : unknown ? <Badge variant="secondary" size="sm">Unknown</Badge> : null}
         <span>{window.reset_at ? <>Resets <time dateTime={window.reset_at}>{formatLocalTime(window.reset_at)}</time></> : "Reset unknown"}</span>
         <span>{window.observed_at ? <>Observed <time dateTime={window.observed_at}>{formatRelativeTime(window.observed_at, current)}</time></> : "Observation unknown"}</span>
