@@ -213,8 +213,16 @@ func TestConversationAttachmentPostgresHTTP(t *testing.T) {
 			var createdResp conversations.ConversationCreatedResponse
 			hubfixture.Decode(t, createResp, &createdResp)
 			created := createdResp.Conversation
-			var want int64
+			var want, baseArchive int64
+			if err := hosted.Repository.ReadTenant(t.Context(), f.org, corestore.Serving, func(r tenantstore.Reader) error {
+				var err error
+				baseArchive, err = r.ArchiveBytes(t.Context())
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
 			charged := map[string]bool{}
+			var objects []conversationstore.ContentObject
 			for _, cycle := range []int{0, 0, 0, 1} {
 				payload := []byte(fmt.Sprintf("retained payload %d", cycle))
 				uploadResp := postHostedConversationAttachment(t, hosted, owner, base, created.ID, "retained.txt", "text/plain", payload, hubapi.NewID("idem"))
@@ -241,6 +249,9 @@ func TestConversationAttachmentPostgresHTTP(t *testing.T) {
 				}); err != nil {
 					t.Fatal(err)
 				}
+				if cycle == 0 && len(objects) == 0 || cycle == 1 {
+					objects = append(objects, object)
+				}
 				hubfixture.RequireStatus(t, hosted.Request(t, owner, http.MethodDelete, upload.URL, nil), http.StatusNoContent)
 				hubfixture.RequireStatus(t, hosted.Request(t, owner, http.MethodGet, upload.URL, nil), http.StatusNotFound)
 				hubfixture.RequireStatus(t, hosted.Request(t, owner, http.MethodDelete, upload.URL, nil), http.StatusNotFound)
@@ -266,6 +277,40 @@ func TestConversationAttachmentPostgresHTTP(t *testing.T) {
 			}
 			response := postHostedConversationAttachment(t, hosted, owner, base, created.ID, "overflow.txt", "text/plain", []byte("overflow"), "overflow")
 			hubfixture.RequireStatus(t, response, http.StatusTooManyRequests)
+
+			sweeper := newConversationSweeperWithContents(hosted.Repository, f.org, hosted.Config.Clock, retainObjects)
+			retainObjects.setFail(true)
+			if swept, err := sweeper.SweepAttachments(t.Context()); err == nil || swept != 0 {
+				t.Fatalf("failed blob delete sweep = %d, %v; want 0 and error", swept, err)
+			}
+			retainObjects.setFail(false)
+			hubfixture.RequireStatus(t, postHostedConversationAttachment(t, hosted, owner, base, created.ID, "overflow.txt", "text/plain", []byte("overflow"), "overflow-still-full"), http.StatusTooManyRequests)
+
+			if swept, err := sweeper.SweepAttachments(t.Context()); err != nil || swept != 2 {
+				t.Fatalf("reclaim sweep = %d, %v; want 2", swept, err)
+			}
+			if swept, err := sweeper.SweepAttachments(t.Context()); err != nil || swept != 0 {
+				t.Fatalf("replayed reclaim sweep = %d, %v; want 0", swept, err)
+			}
+			for _, object := range objects {
+				if _, err := retainObjects.ReadContent(t.Context(), string(f.org), object.Reference); err == nil {
+					t.Fatalf("reclaimed blob %s remained readable", object.Reference.Key)
+				}
+			}
+			if err := hosted.Repository.ReadTenant(t.Context(), f.org, corestore.Serving, func(r tenantstore.Reader) error {
+				used, err := r.CollaborationBytes(t.Context())
+				if err == nil && used != 0 {
+					t.Errorf("post-reclaim collaboration bytes = %d, want 0", used)
+				}
+				stored, err := r.ArchiveBytes(t.Context())
+				if err == nil && stored != baseArchive {
+					t.Errorf("post-reclaim archive bytes = %d, want %d", stored, baseArchive)
+				}
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			hubfixture.RequireStatus(t, postHostedConversationAttachment(t, hosted, owner, base, created.ID, "overflow.txt", "text/plain", []byte("overflow"), "overflow-after-reclaim"), http.StatusCreated)
 		})
 	}
 	for _, f := range fixtures {
@@ -1033,4 +1078,252 @@ func TestConversationAttachmentPostgresSweep(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestConversationAttachmentPostgresReclaim(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	objects := &conversationContentFixture{}
+	h := hubfixture.Open(t, hubfixture.Config{
+		Clock:        func() time.Time { return now },
+		Conversation: &conversations.ConversationConfig{Enabled: true, ControlQueueSize: 100, ArchiveContents: objects},
+	})
+	repository, admin := h.Repository, h.Admin
+	type fixture struct {
+		org             tracker.OrganizationID
+		project         tracker.ProjectID
+		id, other, base string
+		itemID          tracker.NativeWorkItemID
+	}
+	var fixtures []fixture
+	for i := range 2 {
+		org := tracker.OrganizationID(fmt.Sprintf("org_reclaim_%d", i))
+		hubtest.Organization(t, repository, hubtest.OrganizationOptions{ID: org, Name: "Example", Slug: fmt.Sprintf("reclaim-%d", i)})
+		hubfixture.SeedAdmin(t, repository, org, h.AdminToken(), now)
+		f := fixture{org: org, project: tracker.ProjectID(fmt.Sprintf("project_reclaim_%d", i)), id: conversation.NewConversationID(), other: conversation.NewConversationID(), itemID: tracker.NativeWorkItemID(fmt.Sprintf("wi_reclaim_%d", i))}
+		f.base = fmt.Sprintf("/api/v2/organizations/%s/projects/%s", f.org, f.project)
+		if err := repository.WriteTenant(t.Context(), f.org, corestore.Serving, func(w tenantstore.Writer) error {
+			if _, err := w.CreateProjectRecord(t.Context(), projectstore.Record{Core: corestore.Project{OrganizationID: f.org, ID: f.project, Name: "Example", Slug: "example", Profile: "native", CreatedAt: now}, States: hubfixture.States()}); err != nil {
+				return err
+			}
+			for _, id := range []string{f.id, f.other} {
+				if _, err := w.CreateConversation(t.Context(), conversationstore.Conversation{OrganizationID: f.org, ProjectID: f.project, ID: id, OwnerPrincipalID: hubfixture.AdminCredentialID, Origin: conversations.ConversationOriginUser, Title: "Example", Visibility: conversation.VisibilityPrivate, Status: conversation.StatusActive, Revision: 1, Execution: conversation.Execution{Status: conversation.ExecutionIdle, UpdatedAt: now}, Preferences: conversation.DefaultPreferences(), CreatedAt: now, UpdatedAt: now}); err != nil {
+					return err
+				}
+			}
+			if _, err := w.CreateWorkItem(t.Context(), corestore.WorkItem{OrganizationID: f.org, ProjectID: f.project, NativeID: f.itemID, Number: 1, Title: "Example", ActorKind: new("human"), ActorPrincipalID: new(hubfixture.AdminCredentialID), WorkflowStateName: new("Todo"), CreatedAt: now}); err != nil {
+				return err
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := admin.ExecContext(t.Context(), `INSERT INTO hosted_usage_counters(organization_id,name,value) VALUES($1,'collaboration_bytes',0) ON CONFLICT(organization_id,name) DO UPDATE SET value=0`, f.org); err != nil {
+			t.Fatal(err)
+		}
+		fixtures = append(fixtures, f)
+	}
+
+	readContentObject := func(t *testing.T, f fixture, convID, attID string) conversationstore.ContentObject {
+		t.Helper()
+		var object conversationstore.ContentObject
+		if err := repository.ReadTenant(t.Context(), f.org, corestore.Serving, func(r tenantstore.Reader) error {
+			a, err := r.(conversationstore.AttachmentReader).ConversationAttachment(t.Context(), f.project, convID, attID)
+			if err != nil {
+				return err
+			}
+			object, err = r.ConversationContent(t.Context(), a.ContentID)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return object
+	}
+	readCharges := func(t *testing.T, org tracker.OrganizationID) (int64, int64) {
+		t.Helper()
+		var collaboration, archive int64
+		if err := repository.ReadTenant(t.Context(), org, corestore.Serving, func(r tenantstore.Reader) error {
+			var err error
+			collaboration, err = r.CollaborationBytes(t.Context())
+			if err != nil {
+				return err
+			}
+			archive, err = r.ArchiveBytes(t.Context())
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return collaboration, archive
+	}
+	countRefs := func(t *testing.T, org tracker.OrganizationID, contentID, archiveID string) (int, int, int, int) {
+		t.Helper()
+		var attachments, owners, contents, archives int
+		if err := admin.QueryRowContext(t.Context(), `SELECT
+			(SELECT count(*) FROM conversation_attachments WHERE organization_id=$1 AND content_attachment_id=$2),
+			(SELECT count(*) FROM archive_object_owners WHERE organization_id=$1 AND archive_id=$3),
+			(SELECT count(*) FROM conversation_content_objects WHERE organization_id=$1 AND id=$2),
+			(SELECT count(*) FROM archive_objects WHERE organization_id=$1 AND id=$3)`,
+			org, contentID, archiveID).Scan(&attachments, &owners, &contents, &archives); err != nil {
+			t.Fatal(err)
+		}
+		return attachments, owners, contents, archives
+	}
+
+	// Upload identical shared payload in both tenants to prove tenant isolation.
+	sharedPayload := []byte("shared reclaim payload")
+	sharedSize := int64(len(sharedPayload))
+	first0 := uploadConversationAttachmentHTTP(t, h.Handler(), fixtures[0].base, h.AdminToken(), fixtures[0].id, "shared1.txt", "text/plain", sharedPayload)
+	second0 := uploadConversationAttachmentHTTP(t, h.Handler(), fixtures[0].base, h.AdminToken(), fixtures[0].other, "shared2.txt", "text/plain", sharedPayload)
+	tenant1Copy := uploadConversationAttachmentHTTP(t, h.Handler(), fixtures[1].base, h.AdminToken(), fixtures[1].id, "tenant1.txt", "text/plain", sharedPayload)
+	obj0 := readContentObject(t, fixtures[0], fixtures[0].id, first0.ID)
+	obj1 := readContentObject(t, fixtures[1], fixtures[1].id, tenant1Copy.ID)
+
+	sweeper0 := newConversationSweeperWithContents(repository, fixtures[0].org, h.Config.Clock, objects)
+	sweeper1 := newConversationSweeperWithContents(repository, fixtures[1].org, h.Config.Clock, objects)
+
+	// Deleting the first of two shared references refunds one copy and preserves the blob.
+	hubfixture.RequireStatus(t, h.Request(t, http.MethodDelete, first0.URL, h.AdminToken(), nil), http.StatusNoContent)
+	if swept, err := sweeper0.SweepAttachments(t.Context()); err != nil || swept != 0 {
+		t.Fatalf("sweep while shared = %d, %v; want 0", swept, err)
+	}
+	if stored, err := objects.ReadContent(t.Context(), string(fixtures[0].org), obj0.Reference); err != nil || !bytes.Equal(stored, sharedPayload) {
+		t.Fatalf("shared blob missing before final deletion: %q, %v", stored, err)
+	}
+	if collab, arch := readCharges(t, fixtures[0].org); collab != sharedSize || arch != obj0.Reference.CompressedSize {
+		t.Fatalf("shared charges = (%d, %d); want (%d, %d)", collab, arch, sharedSize, obj0.Reference.CompressedSize)
+	}
+	if att, own, cnt, arc := countRefs(t, fixtures[0].org, obj0.ID, obj0.ArchiveID); att != 1 || own != 1 || cnt != 1 || arc != 1 {
+		t.Fatalf("shared refs = (%d,%d,%d,%d); want (1,1,1,1)", att, own, cnt, arc)
+	}
+
+	// Deleting the final reference retains blob and charge until maintenance runs.
+	hubfixture.RequireStatus(t, h.Request(t, http.MethodDelete, second0.URL, h.AdminToken(), nil), http.StatusNoContent)
+	if collab, arch := readCharges(t, fixtures[0].org); collab != sharedSize || arch != obj0.Reference.CompressedSize {
+		t.Fatalf("pre-reclaim charges = (%d, %d); want (%d, %d)", collab, arch, sharedSize, obj0.Reference.CompressedSize)
+	}
+	if swept, err := sweeper0.SweepAttachments(t.Context()); err != nil || swept != 1 {
+		t.Fatalf("final reclaim sweep = %d, %v; want 1", swept, err)
+	}
+	if swept, err := sweeper0.SweepAttachments(t.Context()); err != nil || swept != 0 {
+		t.Fatalf("replayed reclaim sweep = %d, %v; want 0", swept, err)
+	}
+	if _, err := objects.ReadContent(t.Context(), string(fixtures[0].org), obj0.Reference); err == nil {
+		t.Fatal("reclaimed org 0 blob remained readable")
+	}
+	if collab, arch := readCharges(t, fixtures[0].org); collab != 0 || arch != 0 {
+		t.Fatalf("post-reclaim org 0 charges = (%d, %d); want (0, 0)", collab, arch)
+	}
+	if att, own, cnt, arc := countRefs(t, fixtures[0].org, obj0.ID, obj0.ArchiveID); att != 0 || own != 0 || cnt != 0 || arc != 0 {
+		t.Fatalf("post-reclaim org 0 refs = (%d,%d,%d,%d); want (0,0,0,0)", att, own, cnt, arc)
+	}
+	// Org 1's identical payload is completely unaffected.
+	if stored, err := objects.ReadContent(t.Context(), string(fixtures[1].org), obj1.Reference); err != nil || !bytes.Equal(stored, sharedPayload) {
+		t.Fatalf("org 1 blob affected by org 0 reclaim: %q, %v", stored, err)
+	}
+	if collab, arch := readCharges(t, fixtures[1].org); collab != sharedSize || arch != obj1.Reference.CompressedSize {
+		t.Fatalf("org 1 charges = (%d, %d); want (%d, %d)", collab, arch, sharedSize, obj1.Reference.CompressedSize)
+	}
+
+	// Blob referenced by a comment (native_comments.body_object_key) survives until the comment is removed.
+	commentPayload := []byte("comment referenced payload")
+	commentUpload := uploadConversationAttachmentHTTP(t, h.Handler(), fixtures[0].base, h.AdminToken(), fixtures[0].id, "comment.txt", "text/plain", commentPayload)
+	commentObj := readContentObject(t, fixtures[0], fixtures[0].id, commentUpload.ID)
+	if _, err := admin.ExecContext(t.Context(), `INSERT INTO native_comments(organization_id,id,project_id,work_item_id,sequence,body_object_key,actor_kind,actor_principal_id) VALUES($1,'cmt_ref_1',$2,$3,1,$4,'human',$5)`, fixtures[0].org, fixtures[0].project, fixtures[0].itemID, commentObj.Reference.Key, hubfixture.AdminCredentialID); err != nil {
+		t.Fatal(err)
+	}
+	hubfixture.RequireStatus(t, h.Request(t, http.MethodDelete, commentUpload.URL, h.AdminToken(), nil), http.StatusNoContent)
+	if swept, err := sweeper0.SweepAttachments(t.Context()); err != nil || swept != 0 {
+		t.Fatalf("sweep with comment reference = %d, %v; want 0", swept, err)
+	}
+	if stored, err := objects.ReadContent(t.Context(), string(fixtures[0].org), commentObj.Reference); err != nil || !bytes.Equal(stored, commentPayload) {
+		t.Fatalf("comment-referenced blob deleted: %q, %v", stored, err)
+	}
+	if _, err := admin.ExecContext(t.Context(), `DELETE FROM native_comments WHERE organization_id=$1 AND id='cmt_ref_1'`, fixtures[0].org); err != nil {
+		t.Fatal(err)
+	}
+	if swept, err := sweeper0.SweepAttachments(t.Context()); err != nil || swept != 1 {
+		t.Fatalf("sweep after comment removal = %d, %v; want 1", swept, err)
+	}
+	if _, err := objects.ReadContent(t.Context(), string(fixtures[0].org), commentObj.Reference); err == nil {
+		t.Fatal("comment blob remained after comment removal")
+	}
+	if collab, arch := readCharges(t, fixtures[0].org); collab != 0 || arch != 0 {
+		t.Fatalf("post-comment-reclaim charges = (%d, %d); want (0, 0)", collab, arch)
+	}
+
+	// Blob referenced by an ownerless-but-live conversation_messages row survives until removed.
+	messagePayload := []byte("ownerless message payload")
+	messageUpload := uploadConversationAttachmentHTTP(t, h.Handler(), fixtures[0].base, h.AdminToken(), fixtures[0].id, "msg.txt", "text/plain", messagePayload)
+	messageObj := readContentObject(t, fixtures[0], fixtures[0].id, messageUpload.ID)
+	if _, err := admin.ExecContext(t.Context(), `INSERT INTO conversation_messages(organization_id,conversation_id,id,seq,role,kind,delivery,actor_kind,actor_principal_id,content_attachment_id,created_at,updated_at) VALUES($1,$2,'msg_ownerless_1',99,'user','text','saved','human',$3,$4,$5,$5)`, fixtures[0].org, fixtures[0].id, hubfixture.AdminCredentialID, messageObj.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	hubfixture.RequireStatus(t, h.Request(t, http.MethodDelete, messageUpload.URL, h.AdminToken(), nil), http.StatusNoContent)
+	if swept, err := sweeper0.SweepAttachments(t.Context()); err != nil || swept != 0 {
+		t.Fatalf("sweep with ownerless message reference = %d, %v; want 0", swept, err)
+	}
+	if stored, err := objects.ReadContent(t.Context(), string(fixtures[0].org), messageObj.Reference); err != nil || !bytes.Equal(stored, messagePayload) {
+		t.Fatalf("ownerless-referenced blob deleted: %q, %v", stored, err)
+	}
+	if _, err := admin.ExecContext(t.Context(), `DELETE FROM conversation_messages WHERE organization_id=$1 AND id='msg_ownerless_1'`, fixtures[0].org); err != nil {
+		t.Fatal(err)
+	}
+	if swept, err := sweeper0.SweepAttachments(t.Context()); err != nil || swept != 1 {
+		t.Fatalf("sweep after ownerless reference removal = %d, %v; want 1", swept, err)
+	}
+	if collab, arch := readCharges(t, fixtures[0].org); collab != 0 || arch != 0 {
+		t.Fatalf("post-ownerless-reclaim charges = (%d, %d); want (0, 0)", collab, arch)
+	}
+
+	// Retry after finalize write failure preserves idempotent refund.
+	retryPayload := []byte("retry finalize payload")
+	retryUpload := uploadConversationAttachmentHTTP(t, h.Handler(), fixtures[1].base, h.AdminToken(), fixtures[1].other, "retry.txt", "text/plain", retryPayload)
+	hubfixture.RequireStatus(t, h.Request(t, http.MethodDelete, retryUpload.URL, h.AdminToken(), nil), http.StatusNoContent)
+	finalizeErr := errors.New("finalize write unavailable")
+	probeRepo := &countedWriteProbe{Repository: repository, onWrite: func(n int) error {
+		if n == 2 {
+			return finalizeErr
+		}
+		return nil
+	}}
+	if swept, err := newConversationSweeperWithContents(probeRepo, fixtures[1].org, h.Config.Clock, objects).SweepAttachments(t.Context()); !errors.Is(err, finalizeErr) || swept != 0 {
+		t.Fatalf("finalize failure sweep = %d, %v; want 0 and finalizeErr", swept, err)
+	}
+	if collab, _ := readCharges(t, fixtures[1].org); collab != sharedSize+int64(len(retryPayload)) {
+		t.Fatalf("charge after failed finalize = %d; want %d", collab, sharedSize+int64(len(retryPayload)))
+	}
+	if swept, err := sweeper1.SweepAttachments(t.Context()); err != nil || swept != 1 {
+		t.Fatalf("retry sweep = %d, %v; want 1", swept, err)
+	}
+	if swept, err := sweeper1.SweepAttachments(t.Context()); err != nil || swept != 0 {
+		t.Fatalf("second retry sweep = %d, %v; want 0", swept, err)
+	}
+	if collab, arch := readCharges(t, fixtures[1].org); collab != sharedSize || arch != obj1.Reference.CompressedSize {
+		t.Fatalf("org 1 charges after retry = (%d, %d); want (%d, %d)", collab, arch, sharedSize, obj1.Reference.CompressedSize)
+	}
+}
+
+type countedWriteProbe struct {
+	tenantstore.Repository
+	mu      sync.Mutex
+	writes  int
+	onWrite func(int) error
+}
+
+func (r *countedWriteProbe) WriteTenant(ctx context.Context, org tracker.OrganizationID, workload corestore.Workload, write func(tenantstore.Writer) error) error {
+	r.mu.Lock()
+	r.writes++
+	n := r.writes
+	fn := r.onWrite
+	r.mu.Unlock()
+	if fn != nil {
+		if err := fn(n); err != nil {
+			return err
+		}
+	}
+	return r.Repository.WriteTenant(ctx, org, workload, write)
+}
+
+func (r *countedWriteProbe) ReadTenantSnapshot(ctx context.Context, org tracker.OrganizationID, workload corestore.Workload, read func(tenantstore.Reader) error) error {
+	return r.Repository.(tenantstore.SnapshotRepository).ReadTenantSnapshot(ctx, org, workload, read)
 }

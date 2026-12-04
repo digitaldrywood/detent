@@ -46,3 +46,11 @@ func (s ArchiveStore) ReadContent(ctx context.Context, organization string, ref 
 	ctx = context.WithValue(ctx, hubcontent.ChangeContentKey{}, content)
 	return hubcontent.ReadChangeContent(ctx, organization, ref)
 }
+
+func (s ArchiveStore) DeleteContent(ctx context.Context, organization string, ref attachment.ArchiveReference) error {
+	if ref.Validate(organization) != nil {
+		return attachment.ErrInvalid
+	}
+	_, err := s.Call(ctx, entryauthority.ContentRequest{Organization: organization, Reference: ref, Delete: true})
+	return err
+}

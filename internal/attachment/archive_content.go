@@ -15,8 +15,19 @@ type ArchiveContentStore interface {
 	ReadContent(context.Context, string, ArchiveReference) ([]byte, error)
 }
 
+type ArchiveContentDeleter interface {
+	DeleteContent(context.Context, string, ArchiveReference) error
+}
+
 type ArchiveContents struct {
 	Storage ArchiveStorage
+}
+
+func (s ArchiveContents) DeleteContent(ctx context.Context, organization string, ref ArchiveReference) error {
+	if s.Storage == nil || ref.Validate(organization) != nil {
+		return ErrInvalid
+	}
+	return s.Storage.Delete(ctx, ref.Key)
 }
 
 func (s ArchiveContents) PublishContent(ctx context.Context, organization string, content []byte) (ArchiveReference, error) {

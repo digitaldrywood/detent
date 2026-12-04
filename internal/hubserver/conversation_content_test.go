@@ -91,6 +91,29 @@ func (s *conversationContentFixture) ReadContent(ctx context.Context, organizati
 	return bytes.Clone(content), nil
 }
 
+func (s *conversationContentFixture) DeleteContent(ctx context.Context, organization string, ref attachment.ArchiveReference) error {
+	if s.onContextIO != nil {
+		if err := s.onContextIO(ctx); err != nil {
+			return err
+		}
+	}
+	if s.onIO != nil {
+		if err := s.onIO(); err != nil {
+			return err
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ref.Validate(organization) != nil {
+		return attachment.ErrInvalid
+	}
+	if s.fail {
+		return errors.New("object store unavailable")
+	}
+	delete(s.content, ref.Key)
+	return nil
+}
+
 func (s *conversationContentFixture) setFail(fail bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

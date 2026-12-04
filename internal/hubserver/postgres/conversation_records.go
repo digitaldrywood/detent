@@ -277,6 +277,18 @@ func (s *session) ExpiredConversationAttachments(ctx context.Context, now time.T
 	return conversationrecords.ExpiredConversationAttachments(ctx, s.transactionHandle(), now, limit)
 }
 
+func (s *session) DeletedConversationAttachments(ctx context.Context, limit int) ([]conversationstore.Attachment, error) {
+	return conversationrecords.DeletedConversationAttachments(ctx, s.transactionHandle(), limit)
+}
+
+func (s *session) PlanDeletedConversationAttachmentReclaim(ctx context.Context, project tracker.ProjectID, conversationID, id string) (conversationstore.AttachmentReclaimPlan, error) {
+	return conversationrecords.PlanDeletedConversationAttachmentReclaim(ctx, s.transactionHandle(), s, project, conversationID, id)
+}
+
+func (s *session) FinalizeDeletedConversationAttachmentReclaim(ctx context.Context, project tracker.ProjectID, conversationID, id string) (bool, error) {
+	return conversationrecords.FinalizeDeletedConversationAttachmentReclaim(ctx, s.transactionHandle(), s, project, conversationID, id)
+}
+
 func (s *session) CompactionCandidates(ctx context.Context, cursor string, before, now time.Time, limit int) (conversationstore.CompactionPage, error) {
 	return conversationrecords.CompactionCandidates(ctx, s.transactionHandle(), cursor, before, now, limit)
 }
