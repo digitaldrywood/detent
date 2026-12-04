@@ -158,6 +158,7 @@ type Dependencies struct {
 	RefreshGitHubToken        func(context.Context) (string, error)
 	ScheduleStore             coordination.Store
 	ScheduleOwner             string
+	CheckWorkerLoop           func(context.Context) error
 }
 
 type Project struct {
@@ -178,6 +179,7 @@ type Project struct {
 	scheduler                 scheduler.Scheduler
 	schedulerFactory          schedulerFactory
 	scheduleOwner             *scheduleowner.Manager
+	checkWorkerLoop           func(context.Context) error
 	issueCoordinator          *scheduleowner.IssueCoordinator
 	scheduleConfig            scheduleowner.Config
 	scheduleFault             *scheduleFaultState
@@ -393,6 +395,7 @@ func NewContext(ctx context.Context, cfg Config, deps Dependencies) (*Project, e
 		workflow:                  workflow,
 		workflowActiveHours:       workflowActiveHours,
 		githubToken:               strings.TrimSpace(deps.GitHubToken),
+		checkWorkerLoop:           deps.CheckWorkerLoop,
 		connector:                 projectConnector,
 		connectorFactory:          connectorFactory,
 		orchestrator:              orch,
@@ -950,7 +953,12 @@ func (p *Project) run(ctx context.Context, done chan struct{}, orch *orchestrato
 	watcherDone := p.startWorkflowWatcher(watcherCtx)
 
 	runStarted := logProjectShutdownBoundaryBegin(p.logger, "orchestrator_run", "component", "orchestrator", "project_id", p.id)
-	err := orch.Run(ctx)
+	var err error
+	if p.checkWorkerLoop != nil {
+		err = p.checkWorkerLoop(ctx)
+	} else {
+		err = orch.Run(ctx)
+	}
 	if errors.Is(err, context.Canceled) && ctx.Err() != nil {
 		logProjectShutdownBoundaryEndResult(p.logger, "orchestrator_run", runStarted, "canceled", nil, "component", "orchestrator", "project_id", p.id)
 	} else {

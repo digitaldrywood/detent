@@ -253,6 +253,9 @@ func withRunnerFactoryWithProjectTokens(
 				return tokenSource(ctx, cfg, credentialConfig)
 			}
 		}
+		if projectDeps.CheckWorkerLoop == nil {
+			projectDeps.CheckWorkerLoop = projectCheckWorkerLoop(deps.Scheduling, cfg.ID, workflow.Config.Tracker.Repository, deps.Logger)
+		}
 
 		if load != nil {
 			return load(projectDeps)
@@ -330,6 +333,9 @@ func projectGoTestReceipts(scheduling any, projectID string, logger *slog.Logger
 }
 
 func projectRemoteCheckClient(scheduling any, projectID string) remotecheck.Client {
+	if strings.TrimSpace(os.Getenv("DETENT_CHECK_WORKER")) == "1" {
+		return nil
+	}
 	if strings.TrimSpace(os.Getenv("DETENT_REMOTE_CHECKS")) != "1" {
 		return nil
 	}
@@ -340,6 +346,64 @@ func projectRemoteCheckClient(scheduling any, projectID string) remotecheck.Clie
 		return nil
 	}
 	return source.RemoteCheckClient(projectID)
+}
+
+func projectCheckWorkerLoop(scheduling any, projectID, repository string, logger *slog.Logger) func(context.Context) error {
+	if strings.TrimSpace(os.Getenv("DETENT_CHECK_WORKER")) != "1" {
+		return nil
+	}
+	source, ok := scheduling.(interface {
+		RemoteCheckClient(string) remotecheck.Client
+	})
+	if !ok {
+		return nil
+	}
+	client := source.RemoteCheckClient(projectID)
+	if client == nil {
+		return nil
+	}
+	remoteURL := remoteCheckRepoURL(repository)
+	if remoteURL == "" {
+		return nil
+	}
+	runnerID := ""
+	if ident, ok := scheduling.(interface{ RunnerID() string }); ok {
+		runnerID = strings.TrimSpace(ident.RunnerID())
+	}
+	baseTmp := os.TempDir()
+	checkout := &remotecheck.WarmCheckout{
+		Dir:          filepath.Join(baseTmp, "detent-remote-check", projectID),
+		RemoteURL:    remoteURL,
+		CacheBaseDir: filepath.Join(baseTmp, "detent-check-cache", projectID),
+		GoMemLimit:   strings.TrimSpace(os.Getenv("DETENT_CHECK_GOMEMLIMIT")),
+		GoGC:         "30",
+	}
+	worker := &remotecheck.Worker{
+		Client:       client,
+		Checkout:     checkout,
+		RunnerID:     runnerID,
+		Capabilities: []string{"gate", "sprite"},
+	}
+	return func(ctx context.Context) error {
+		if logger != nil {
+			logger.Info("starting remote check-worker loop", "project_id", projectID, "checkout_dir", checkout.Dir)
+		}
+		return worker.RunLoop(ctx, 2*time.Second)
+	}
+}
+
+func remoteCheckRepoURL(repository string) string {
+	trimmed := strings.TrimSpace(repository)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.HasPrefix(trimmed, "https://") || strings.HasPrefix(trimmed, "http://") || strings.HasPrefix(trimmed, "git@") {
+		return trimmed
+	}
+	if strings.Count(trimmed, "/") == 1 && !strings.ContainsAny(trimmed, " \t\r\n") {
+		return "https://github.com/" + trimmed + ".git"
+	}
+	return ""
 }
 
 func goTestReceiptConfig(store gotestreceipt.Store, projectID string, logger *slog.Logger) gotestreceipt.Config {
