@@ -2,6 +2,7 @@ package conversationrecords
 
 import (
 	"context"
+	"errors"
 	"math"
 	"time"
 
@@ -92,7 +93,7 @@ func DeleteConversationAttachment(ctx context.Context, tx pgcore.Transaction, ho
 		return pgcore.MapError(ctx, err)
 	}
 	if host.ArchiveBillingPresent() && shared {
-		return reclaimSharedConversationAttachment(ctx, tx, host, project, conversationID, id, object.ArchiveID)
+		return reclaimConversationAttachmentRow(ctx, tx, host, project, conversationID, id, object.ArchiveID, false)
 	}
 	result, err := tx.DB.Exec(ctx, `UPDATE conversation_attachments SET deleted_at=$5 WHERE organization_id=$1 AND project_id=$2 AND conversation_id=$3 AND id=$4 AND message_id IS NULL AND deleted_at IS NULL`, tx.Organization, project, conversationID, id, at)
 	if err != nil {
@@ -104,9 +105,13 @@ func DeleteConversationAttachment(ctx context.Context, tx pgcore.Transaction, ho
 	return nil
 }
 
-func reclaimSharedConversationAttachment(ctx context.Context, tx pgcore.Transaction, host AttachmentHost, project tracker.ProjectID, conversationID, id, archiveID string) error {
+func reclaimConversationAttachmentRow(ctx context.Context, tx pgcore.Transaction, host AttachmentHost, project tracker.ProjectID, conversationID, id, archiveID string, deleted bool) error {
+	condition := `deleted_at IS NULL`
+	if deleted {
+		condition = `deleted_at IS NOT NULL`
+	}
 	var charged int64
-	err := tx.DB.QueryRow(ctx, `DELETE FROM conversation_attachments WHERE organization_id=$1 AND project_id=$2 AND conversation_id=$3 AND id=$4 AND message_id IS NULL AND deleted_at IS NULL RETURNING collaboration_bytes`, tx.Organization, project, conversationID, id).Scan(&charged)
+	err := tx.DB.QueryRow(ctx, `DELETE FROM conversation_attachments WHERE organization_id=$1 AND project_id=$2 AND conversation_id=$3 AND id=$4 AND message_id IS NULL AND `+condition+` RETURNING collaboration_bytes`, tx.Organization, project, conversationID, id).Scan(&charged)
 	if err != nil {
 		return pgcore.MapError(ctx, err)
 	}
@@ -118,6 +123,123 @@ func reclaimSharedConversationAttachment(ctx context.Context, tx pgcore.Transact
 	}
 	_, err = host.AdjustCollaborationBytes(ctx, -charged, math.MaxInt64)
 	return err
+}
+
+func conversationAttachmentCharge(ctx context.Context, tx pgcore.Transaction, project tracker.ProjectID, conversationID, id string) (conversationstore.Attachment, int64, error) {
+	var a conversationstore.Attachment
+	var charged int64
+	err := tx.DB.QueryRow(ctx, `SELECT `+pgConversationAttachmentColumns+`,collaboration_bytes FROM conversation_attachments WHERE organization_id=$1 AND project_id=$2 AND conversation_id=$3 AND id=$4`, tx.Organization, project, conversationID, id).Scan(&a.OrganizationID, &a.ProjectID, &a.ConversationID, &a.ID, &a.MessageID, &a.PrincipalID, &a.Name, &a.MIME, &a.Size, &a.ArtifactRef, &a.ContentID, &a.CreatedAt, &a.ExpiresAt, &a.DeletedAt, &charged)
+	return a, charged, pgcore.MapError(ctx, err)
+}
+
+func conversationBlobReferencedOutside(ctx context.Context, tx pgcore.Transaction, host AttachmentHost, archiveID, contentID, attachmentID, objectKey string) (bool, error) {
+	var referenced bool
+	err := tx.DB.QueryRow(ctx, `SELECT
+		EXISTS(SELECT 1 FROM archive_object_owners WHERE organization_id=$1 AND archive_id=$2 AND NOT (owner_kind='conversation-attachment' AND owner_id=$3)) OR
+		EXISTS(SELECT 1 FROM conversation_attachments WHERE organization_id=$1 AND content_attachment_id=$4 AND id<>$3) OR
+		EXISTS(SELECT 1 FROM conversations WHERE organization_id=$1 AND content_attachment_id=$4) OR
+		EXISTS(SELECT 1 FROM conversation_messages WHERE organization_id=$1 AND content_attachment_id=$4) OR
+		EXISTS(SELECT 1 FROM conversation_questions WHERE organization_id=$1 AND content_attachment_id=$4) OR
+		EXISTS(SELECT 1 FROM conversation_commands WHERE organization_id=$1 AND content_attachment_id=$4) OR
+		EXISTS(SELECT 1 FROM conversation_events WHERE organization_id=$1 AND content_attachment_id=$4) OR
+		EXISTS(SELECT 1 FROM conversation_tool_revisions WHERE organization_id=$1 AND content_attachment_id=$4) OR
+		EXISTS(SELECT 1 FROM issue_archive_message_payloads WHERE organization_id=$1 AND content_id=$4)`,
+		tx.Organization, archiveID, attachmentID, contentID).Scan(&referenced)
+	if err != nil {
+		return false, pgcore.MapError(ctx, err)
+	}
+	if referenced {
+		return true, nil
+	}
+	return host.ExternalAttachmentObjectReferenced(ctx, objectKey)
+}
+
+func PlanDeletedConversationAttachmentReclaim(ctx context.Context, tx pgcore.Transaction, host AttachmentHost, project tracker.ProjectID, conversationID, id string) (conversationstore.AttachmentReclaimPlan, error) {
+	a, charged, err := conversationAttachmentCharge(ctx, tx, project, conversationID, id)
+	if errors.Is(err, corestore.ErrNotFound) {
+		return conversationstore.AttachmentReclaimPlan{}, nil
+	}
+	if err != nil {
+		return conversationstore.AttachmentReclaimPlan{}, err
+	}
+	if a.DeletedAt == nil || a.MessageID != "" || a.ContentID == "" {
+		return conversationstore.AttachmentReclaimPlan{}, nil
+	}
+	object, err := ConversationContent(ctx, tx, a.ContentID)
+	if errors.Is(err, corestore.ErrNotFound) {
+		return conversationstore.AttachmentReclaimPlan{}, nil
+	}
+	if err != nil {
+		return conversationstore.AttachmentReclaimPlan{}, err
+	}
+	if err := host.LockArchiveAccounting(ctx); err != nil {
+		return conversationstore.AttachmentReclaimPlan{}, err
+	}
+	var shared bool
+	err = tx.DB.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM conversation_attachments c JOIN archive_object_owners o ON o.organization_id=c.organization_id AND o.archive_id=x.id AND o.owner_kind='conversation-attachment' AND o.owner_id=c.id WHERE c.organization_id=x.organization_id AND c.content_attachment_id=$3 AND c.collaboration_bytes>0 AND c.id<>$4) FROM archive_objects x WHERE x.organization_id=$1 AND x.id=$2 FOR UPDATE OF x`, tx.Organization, object.ArchiveID, a.ContentID, id).Scan(&shared)
+	if err != nil {
+		if mapped := pgcore.MapError(ctx, err); errors.Is(mapped, corestore.ErrNotFound) {
+			return conversationstore.AttachmentReclaimPlan{}, nil
+		}
+		return conversationstore.AttachmentReclaimPlan{}, pgcore.MapError(ctx, err)
+	}
+	if host.ArchiveBillingPresent() && shared {
+		if err := reclaimConversationAttachmentRow(ctx, tx, host, project, conversationID, id, object.ArchiveID, true); err != nil {
+			return conversationstore.AttachmentReclaimPlan{}, err
+		}
+		return conversationstore.AttachmentReclaimPlan{Reclaimed: true}, nil
+	}
+	if charged > 0 && !host.ArchiveBillingPresent() {
+		return conversationstore.AttachmentReclaimPlan{}, nil
+	}
+	referenced, err := conversationBlobReferencedOutside(ctx, tx, host, object.ArchiveID, a.ContentID, id, object.Reference.Key)
+	if err != nil || referenced {
+		return conversationstore.AttachmentReclaimPlan{}, err
+	}
+	ref := object.Reference
+	return conversationstore.AttachmentReclaimPlan{Delete: &ref}, nil
+}
+
+func FinalizeDeletedConversationAttachmentReclaim(ctx context.Context, tx pgcore.Transaction, host AttachmentHost, project tracker.ProjectID, conversationID, id string) (bool, error) {
+	a, charged, err := conversationAttachmentCharge(ctx, tx, project, conversationID, id)
+	if errors.Is(err, corestore.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if a.DeletedAt == nil || a.MessageID != "" || a.ContentID == "" {
+		return false, nil
+	}
+	object, err := ConversationContent(ctx, tx, a.ContentID)
+	if errors.Is(err, corestore.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if err := host.LockArchiveAccounting(ctx); err != nil {
+		return false, err
+	}
+	var archiveID string
+	err = tx.DB.QueryRow(ctx, `SELECT id FROM archive_objects WHERE organization_id=$1 AND id=$2 FOR UPDATE`, tx.Organization, object.ArchiveID).Scan(&archiveID)
+	if err != nil {
+		if mapped := pgcore.MapError(ctx, err); errors.Is(mapped, corestore.ErrNotFound) {
+			return false, nil
+		}
+		return false, pgcore.MapError(ctx, err)
+	}
+	if charged > 0 && !host.ArchiveBillingPresent() {
+		return false, nil
+	}
+	referenced, err := conversationBlobReferencedOutside(ctx, tx, host, object.ArchiveID, a.ContentID, id, object.Reference.Key)
+	if err != nil || referenced {
+		return false, err
+	}
+	if err := reclaimConversationAttachmentRow(ctx, tx, host, project, conversationID, id, object.ArchiveID, true); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func AttachmentConversation(ctx context.Context, tx pgcore.Transaction, project tracker.ProjectID, id string) (conversationstore.Conversation, error) {
@@ -209,6 +331,26 @@ func ExpiredConversationAttachments(ctx context.Context, tx pgcore.Transaction, 
 		return nil, corestore.ErrInvalidPage
 	}
 	rows, err := tx.DB.Query(ctx, `SELECT `+pgConversationAttachmentColumns+` FROM conversation_attachments WHERE organization_id=$1 AND message_id IS NULL AND deleted_at IS NULL AND expires_at<=$2 ORDER BY expires_at,id LIMIT $3`, tx.Organization, now, limit)
+	if err != nil {
+		return nil, pgcore.MapError(ctx, err)
+	}
+	defer rows.Close()
+	var items []conversationstore.Attachment
+	for rows.Next() {
+		a, err := scanPGConversationAttachment(rows)
+		if err != nil {
+			return nil, pgcore.MapError(ctx, err)
+		}
+		items = append(items, a)
+	}
+	return items, pgcore.MapError(ctx, rows.Err())
+}
+
+func DeletedConversationAttachments(ctx context.Context, tx pgcore.Transaction, limit int) ([]conversationstore.Attachment, error) {
+	if limit < 1 || limit > corestore.MaxPageSize {
+		return nil, corestore.ErrInvalidPage
+	}
+	rows, err := tx.DB.Query(ctx, `SELECT `+pgConversationAttachmentColumns+` FROM conversation_attachments WHERE organization_id=$1 AND message_id IS NULL AND deleted_at IS NOT NULL AND content_attachment_id IS NOT NULL ORDER BY deleted_at,id LIMIT $2`, tx.Organization, limit)
 	if err != nil {
 		return nil, pgcore.MapError(ctx, err)
 	}

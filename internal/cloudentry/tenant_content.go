@@ -8,10 +8,10 @@ import (
 )
 
 func (s *Service) tenantContent(ctx context.Context, organization Organization, request entryauthority.ContentRequest) ([]byte, error) {
-	if request.Organization != organization.ID || request.Reference.Validate(organization.ID) != nil {
+	if request.Organization != organization.ID || (request.Write && request.Delete) || request.Reference.Validate(organization.ID) != nil {
 		return nil, attachment.ErrInvalid
 	}
-	unlock := s.attachmentLocks.lock(organization.ID, false)
+	unlock := s.attachmentLocks.lock(organization.ID, request.Delete)
 	current, err := s.readyOrganization(ctx, organization.ID)
 	if err != nil || current.Generation != organization.Generation {
 		unlock()
@@ -21,6 +21,10 @@ func (s *Service) tenantContent(ctx context.Context, organization Organization, 
 	if err != nil {
 		unlock()
 		return nil, err
+	}
+	if request.Delete {
+		defer unlock()
+		return nil, storage.Delete(ctx, request.Reference.Key)
 	}
 	if request.Write {
 		defer unlock()
