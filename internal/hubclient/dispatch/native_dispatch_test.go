@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -239,7 +240,7 @@ func TestNativeAcceptedClaimDispatchRefusals(t *testing.T) {
 			if refusal == "work_attempt_start_failed" {
 				wantStage = tracker.StartRefusalStageWorkAttemptStart
 			}
-			wantEvidenceID := tracker.StartRefusalEvidenceID(h.organization, h.project, lease.ID, lease.FencingToken)
+			wantEvidenceID := fmt.Sprintf("dispatch_refusal:%s:%s:%s:%d", h.organization, h.project, lease.ID, lease.FencingToken)
 			if len(candidate.StartRefusals) != 1 {
 				t.Fatalf("start refusals = %+v, want 1 receipt", candidate.StartRefusals)
 			}
@@ -407,7 +408,7 @@ func TestNativePreStartRefusalReceiptsRoundTrip(t *testing.T) {
 		if !ok {
 			t.Fatalf("missing receipt for reservation %s in %+v", want.lease.ID, recovery.StartRefusals)
 		}
-		wantEvidence := tracker.StartRefusalEvidenceID(h.organization, h.project, want.lease.ID, want.lease.FencingToken)
+		wantEvidence := fmt.Sprintf("dispatch_refusal:%s:%s:%s:%d", h.organization, h.project, want.lease.ID, want.lease.FencingToken)
 		if got.RunnerID != file.Identity.RunnerID || got.WorkItemID != item.WorkItemID || got.Generation != want.lease.FencingToken || got.Stage != tracker.StartRefusalStageDispatch || got.Signature != want.signature || got.RefusedAt.Before(want.before) || got.RefusedAt.After(want.after) || got.EvidenceID != wantEvidence {
 			t.Fatalf("receipt mismatch: got=%+v want reservation=%s runner=%s item=%s generation=%d signature=%s refused_at in [%s, %s] evidence=%s", got, want.lease.ID, file.Identity.RunnerID, item.WorkItemID, want.lease.FencingToken, want.signature, want.before, want.after, wantEvidence)
 		}
