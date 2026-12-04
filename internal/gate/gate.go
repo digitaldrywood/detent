@@ -1,9 +1,7 @@
 package gate
 
 import (
-	"encoding/base64"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -30,7 +28,6 @@ const (
 	DefaultSecurityAuditMaxAttempts     = 3
 	DefaultSecurityAuditTurnTimeoutMS   = 20 * 60 * 1000
 	DefaultArtifactStatusField          = "validation_status"
-	DefaultTransientCIRetries           = 2
 	DefaultCITriggerLabelStaggerSeconds = 15
 
 	CIFailureActionSkip   = "skip"
@@ -56,7 +53,6 @@ type Config struct {
 	CITriggerLabel               string   `yaml:"ci_trigger_label"`
 	CITriggerLabelStaggerSeconds *int     `yaml:"ci_trigger_label_stagger_seconds"`
 	CIFailureAction              string   `yaml:"ci_failure_action"`
-	TransientCIRetryLimit        *int     `yaml:"transient_ci_retry_limit"`
 	// LocalStatus is the commit status context Detent posts, with state
 	// success, for a pull request head after it ran the command gate on
 	// exactly that head itself. Empty posts nothing. It must not also be a
@@ -239,7 +235,6 @@ func DefaultConfig() Config {
 		ApprovalLabel:          DefaultApprovalLabel,
 		RequireAutomatedReview: new(true),
 		CIFailureAction:        CIFailureActionRework,
-		TransientCIRetryLimit:  newInt(DefaultTransientCIRetries),
 		Validator:              effectiveValidatorConfig(ValidatorConfig{}),
 		SecurityAudit:          effectiveSecurityAuditConfig(SecurityAuditConfig{Enabled: true}),
 		Artifact:               effectiveArtifactConfig(ArtifactConfig{}),
@@ -272,9 +267,6 @@ func Effective(cfg Config) Config {
 		cfg.CITriggerLabelStaggerSeconds = newInt(DefaultCITriggerLabelStaggerSeconds)
 	}
 	cfg.CIFailureAction = NormalizeCIFailureAction(cfg.CIFailureAction)
-	if cfg.TransientCIRetryLimit == nil {
-		cfg.TransientCIRetryLimit = newInt(DefaultTransientCIRetries)
-	}
 	cfg.Validator = effectiveValidatorConfig(cfg.Validator)
 	cfg.SecurityAudit = effectiveSecurityAuditConfig(cfg.SecurityAudit)
 	cfg.Artifact = effectiveArtifactConfig(cfg.Artifact)
@@ -451,9 +443,6 @@ func Validate(prefix string, cfg Config) []string {
 	default:
 		problems = append(problems, prefix+".automated_review must be one of required, optional, off")
 	}
-	if cfg.TransientCIRetryLimit != nil && *cfg.TransientCIRetryLimit < 0 {
-		problems = append(problems, prefix+".transient_ci_retry_limit must be greater than or equal to 0")
-	}
 	if cfg.CITriggerLabelStaggerSeconds != nil && *cfg.CITriggerLabelStaggerSeconds <= 0 {
 		problems = append(problems, prefix+".ci_trigger_label_stagger_seconds must be greater than 0")
 	}
@@ -518,7 +507,7 @@ func InstructionsForGitHubHost(cfg Config, hostname string) string {
 			"Allowed pass statuses: " + strings.Join(cfg.Artifact.PassStatuses, ", ") + ". Allowed wait statuses: " + strings.Join(cfg.Artifact.WaitStatuses, ", ") + ". Allowed rework statuses: " + strings.Join(cfg.Artifact.ReworkStatuses, ", ") + "."
 	default:
 		instructions := "Run `" + cfg.Run + "` from the workspace root; " +
-			requiredStatusCheckInstructions(cfg.RequiredStatusChecks) + ciTriggerLabelInstructions(cfg, hostname) +
+			requiredStatusCheckInstructions(cfg.RequiredStatusChecks) +
 			"Merging smoke gate requires clean rebase, unchanged source, known current-head validation; otherwise rerun `" + cfg.Run + "`. " +
 			"Use REST backoff for CI. Workpad timings: applicable quiet-window, gate, CI, merge."
 
@@ -538,25 +527,6 @@ func InstructionsForGitHubHost(cfg Config, hostname string) string {
 		}
 		return instructions
 	}
-}
-
-func ciTriggerLabelInstructions(cfg Config, hostname string) string {
-	if cfg.CITriggerLabel == "" {
-		return ""
-	}
-	staggerSeconds := 0
-	if cfg.CITriggerLabelStaggerSeconds != nil {
-		staggerSeconds = *cfg.CITriggerLabelStaggerSeconds
-	}
-	hostnameArgument := ""
-	if hostname = strings.TrimSpace(hostname); hostname != "" {
-		hostnameArgument = " --hostname-base64 " + encodeCITriggerLabelArgument(hostname)
-	}
-	return "This project uses CI trigger label `" + cfg.CITriggerLabel + "`. After every push that changes a pull request head in implementation or rework, run `detent hub ci-trigger-label --repository <owner/repo> --pull-request <number> --label-base64 " + encodeCITriggerLabelArgument(cfg.CITriggerLabel) + hostnameArgument + " --stagger-seconds " + strconv.Itoa(staggerSeconds) + "` before waiting for current-head checks, after any other CI lane labels. Detent records successful worker pushes and reapplies the configured label at completion unless it was the final CI trigger after the latest push; merging workers also reapply it immediately after deterministic head-changing pushes and whenever required checks are missing. The command removes the label if present, adds it again through GitHub's REST issue-label endpoints, and uses a host-wide lock plus persisted timestamp to serialize reapplications at least " + strconv.Itoa(staggerSeconds) + " seconds apart so concurrent workers do not stampede self-hosted CI. "
-}
-
-func encodeCITriggerLabelArgument(value string) string {
-	return base64.RawURLEncoding.EncodeToString([]byte(value))
 }
 
 func requiredStatusCheckInstructions(checks []string) string {

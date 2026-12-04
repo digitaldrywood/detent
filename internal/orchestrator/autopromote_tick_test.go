@@ -66,22 +66,10 @@ type autoPromoteTickMerge struct {
 	method     string
 }
 
-type autoPromoteTickRerun struct {
-	issueID string
-	checks  []connector.PullRequestCheck
-}
-
 type autoPromoteTickHydration struct {
 	issueID    string
 	repository string
 	number     int
-}
-
-type autoPromoteTickRelabel struct {
-	repository string
-	number     int
-	label      string
-	stagger    time.Duration
 }
 
 func autoPromoteReworkEventMetadata(prNumber int, headSHA string, failedChecks ...string) string {
@@ -172,7 +160,6 @@ type autoPromoteTickConnector struct {
 	comments                []autoPromoteTickComment
 	prComments              []autoPromoteTickComment
 	setFields               []autoPromoteTickSetField
-	reruns                  []autoPromoteTickRerun
 	updateErr               error
 	reviewThreadHydrations  []string
 	reviewThreadUnavailable string
@@ -184,9 +171,6 @@ type autoPromoteTickMergeConnector struct {
 	*autoPromoteTickConnector
 	merges         []autoPromoteTickMerge
 	hydrations     []autoPromoteTickHydration
-	relabels       []autoPromoteTickRelabel
-	relabelStarted chan autoPromoteTickRelabel
-	relabelRelease <-chan struct{}
 	hydratedIssues []connector.Issue
 	err            error
 	hydrateErr     error
@@ -276,14 +260,6 @@ func (c *autoPromoteTickConnector) CreatePullRequestComment(_ context.Context, r
 	return nil
 }
 
-func (c *autoPromoteTickConnector) RerunPullRequestChecks(_ context.Context, issue connector.Issue, checks []connector.PullRequestCheck) error {
-	c.reruns = append(c.reruns, autoPromoteTickRerun{
-		issueID: issue.ID,
-		checks:  append([]connector.PullRequestCheck(nil), checks...),
-	})
-	return nil
-}
-
 func (c *autoPromoteTickMergeConnector) HydratePullRequest(_ context.Context, issue connector.Issue) (connector.Issue, error) {
 	if c.afterHydrate != nil {
 		defer c.afterHydrate()
@@ -314,27 +290,6 @@ func (c *autoPromoteTickMergeConnector) HydratePullRequest(_ context.Context, is
 		}
 	}
 	return cloneIssue(issue), nil
-}
-
-func (c *autoPromoteTickMergeConnector) ReapplyPullRequestLabel(ctx context.Context, repository string, number int, label string, stagger time.Duration) error {
-	relabel := autoPromoteTickRelabel{
-		repository: repository,
-		number:     number,
-		label:      label,
-		stagger:    stagger,
-	}
-	c.relabels = append(c.relabels, relabel)
-	if c.relabelStarted != nil {
-		c.relabelStarted <- relabel
-	}
-	if c.relabelRelease != nil {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-c.relabelRelease:
-		}
-	}
-	return nil
 }
 
 func (c *autoPromoteTickMergeConnector) MergePullRequest(_ context.Context, repository string, number int, headSHA string, method string) error {

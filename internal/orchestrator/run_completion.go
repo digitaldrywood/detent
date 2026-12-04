@@ -457,11 +457,6 @@ func (o *Orchestrator) handleRunResult(ctx context.Context, state *State, event 
 			logAttrs = append(logAttrs, "retry_at", event.RetryAt)
 		}
 		o.logWorkerLifecycle(running.Issue, "worker_"+workerOutcome(event.Err, event.Result.FinalState), logAttrs...)
-		if event.Result.PullRequestHeadPushed && !event.Result.CITriggerLabelReapplied {
-			var warning string
-			running.Issue, warning = o.refreshCompletionEvidenceIssue(ctx, running.Issue)
-			o.scheduleCITriggerLabel(ctx, running.Issue, gate.Effective(o.cfg.AutoPromote.Gate).RequiredStatusChecks, running.Attempt, true, warning != "")
-		}
 		if !interrupted && !mergeWorkerIssue(running.Issue) && !event.Result.PullRequestHeadPushed {
 			refreshed, _ := o.refreshCompletionEvidenceIssue(ctx, running.Issue)
 			running.Issue = refreshed
@@ -633,19 +628,6 @@ func (o *Orchestrator) handleRunResult(ctx context.Context, state *State, event 
 	}
 	completionCleanliness := o.evaluateCompletionCleanliness(ctx, running, running.Issue, completionEvidence)
 	completionRejected := completionCleanliness.Attempted && completionCleanliness.Outcome != completionCleanlinessAccepted
-	if event.Result.PullRequestHeadPushed && !event.Result.CITriggerLabelReapplied {
-		forceReapply := false
-		if pullRequestRepository(running.Issue) == "" || pullRequestNumber(running.Issue) <= 0 || running.Issue.PullRequest == nil || strings.TrimSpace(progress.CurrentSignature.HeadSHA) == "" {
-			refreshed, warning := o.refreshCompletionEvidenceIssue(ctx, running.Issue)
-			running.Issue = refreshed
-			progress.Issue = refreshed
-			forceReapply = warning != ""
-			if warning != "" && o.logger != nil {
-				o.logger.Warn("worker push pull request refresh failed", "issue_id", running.Issue.ID, "identifier", running.Issue.Identifier, "warning", warning)
-			}
-		}
-		o.scheduleCITriggerLabel(ctx, running.Issue, gate.Effective(o.cfg.AutoPromote.Gate).RequiredStatusChecks, running.Attempt, true, forceReapply)
-	}
 	o.commentObservedLaneTransition(ctx, dispatchedIssue, running.Issue, event.CompletedAt)
 	if terminalState != store.WorkAttemptTerminalSuccess {
 		progress.Outcome = terminalState
@@ -1087,14 +1069,6 @@ func (o *Orchestrator) completeProgrammaticMergeWorkerResult(
 		len(issue.PullRequest.Checks) == 0 && issue.PullRequest.CheckRunCount == 0 && issue.PullRequest.StatusContextCount == 0
 	if event.Result.PullRequestHeadPushed && (!branchPolicyOnly || !headWithoutCI) {
 		o.recordMergeReservationWait(state, issue, event.CompletedAt)
-		triggerPending := false
-		if !event.Result.CITriggerLabelReapplied {
-			triggerPending = o.scheduleCITriggerLabel(ctx, issue, gate.Effective(o.cfg.AutoPromote.Gate).RequiredStatusChecks, running.Attempt, true, false)
-		}
-		if triggerPending {
-			o.waitForMergeWorkerCITriggerLabel(ctx, state, event, running, issue)
-			return true
-		}
 		o.waitForMergeWorkerCurrentHeadCI(ctx, state, event, running, issue)
 		return true
 	}
@@ -1109,8 +1083,7 @@ func (o *Orchestrator) completeProgrammaticMergeWorkerResult(
 			return true
 		}
 		if len(missingChecks) > 0 {
-			triggerPending := o.scheduleCITriggerLabel(ctx, issue, missingChecks, running.Attempt, false, false)
-			if triggerPending || mergeWorkerMissingRequiredChecksPropagating(issue, running.Attempt, gate.Effective(o.cfg.AutoPromote.Gate).LocalStatus) {
+			if mergeWorkerMissingRequiredChecksPropagating(issue, running.Attempt, gate.Effective(o.cfg.AutoPromote.Gate).LocalStatus) {
 				o.waitForMergeWorkerRequiredCheckPropagation(ctx, state, event, running, issue)
 				return true
 			}
@@ -1472,25 +1445,6 @@ func (o *Orchestrator) waitForMergeWorkerRequiredCheckPropagation(
 	)
 }
 
-func (o *Orchestrator) waitForMergeWorkerCITriggerLabel(
-	ctx context.Context,
-	state *State,
-	event runpkg.Completion,
-	running Running,
-	issue connector.Issue,
-) {
-	o.waitForMergeWorkerRetry(
-		ctx,
-		state,
-		event,
-		running,
-		issue,
-		"waiting for CI trigger label after current-head push",
-		"merge_worker_waiting_ci_trigger_label",
-		"merge worker is waiting for the CI trigger label after pushing ",
-	)
-}
-
 func (o *Orchestrator) waitForMergeWorkerPullRequestHydration(
 	ctx context.Context,
 	state *State,
@@ -1812,143 +1766,6 @@ func mergeWorkerMissingRequiredChecksPropagating(issue connector.Issue, attempt 
 	}
 }
 
-func (o *Orchestrator) scheduleCITriggerLabel(ctx context.Context, issue connector.Issue, checkNames []string, attempt int, afterHeadPush bool, forceReapply bool) bool {
-	cfg := gate.Effective(o.cfg.AutoPromote.Gate)
-	label := strings.TrimSpace(cfg.CITriggerLabel)
-	attrs := mergeWorkerLogAttrs(issue, "required_checks", strings.Join(checkNames, ","))
-	if label == "" {
-		if o.logger != nil {
-			o.logger.Info("ci_trigger_label_skipped", append(attrs, "reason", "not_configured")...)
-		}
-		return false
-	}
-	hydrator, ok := o.connector.(connector.PullRequestHydrator)
-	if !ok {
-		if o.logger != nil {
-			o.logger.Info("ci_trigger_label_skipped", append(attrs, "reason", "hydration_unsupported")...)
-		}
-		return false
-	}
-	refreshed, err := hydrator.HydratePullRequest(ctx, issue)
-	if err != nil {
-		if o.logger != nil {
-			o.logger.Warn("ci_trigger_label_skipped", append(attrs, "reason", "pull_request_refresh_failed", "error", err)...)
-		}
-		return false
-	}
-	issue = refreshed
-	attrs = mergeWorkerLogAttrs(issue, "required_checks", strings.Join(checkNames, ","))
-	if pullRequestHydrationBlocksProgress(issue.PullRequest) {
-		if o.logger != nil {
-			o.logger.Info("ci_trigger_label_skipped", append(attrs, "reason", "pull_request_hydration_unavailable")...)
-		}
-		return false
-	}
-	checkStates, green := ciTriggerRequiredCheckStates(issue.PullRequest, cfg.RequiredStatusChecks)
-	attrs = append(attrs, "required_check_states", checkStates, "force_reapply", forceReapply)
-	if green && !forceReapply {
-		if o.logger != nil {
-			o.logger.Info("ci_trigger_label_skipped", append(attrs, "reason", "required_checks_green")...)
-		}
-		return false
-	}
-	repository := pullRequestRepository(issue)
-	number := pullRequestNumber(issue)
-	headSHA := ""
-	if issue.PullRequest != nil {
-		headSHA = strings.TrimSpace(issue.PullRequest.HeadSHA)
-	}
-	attrs = append(attrs, "label", label)
-	if repository == "" || number <= 0 || headSHA == "" {
-		if o.logger != nil {
-			o.logger.Info("ci_trigger_label_skipped", append(attrs, "reason", "pull_request_identity_incomplete")...)
-		}
-		return false
-	}
-	reapplier, ok := o.connector.(connector.PullRequestLabelReapplier)
-	if !ok {
-		if o.logger != nil {
-			o.logger.Info("ci_trigger_label_skipped", append(attrs, "reason", "connector_unsupported")...)
-		}
-		return false
-	}
-	stagger := time.Duration(gate.DefaultCITriggerLabelStaggerSeconds) * time.Second
-	if cfg.CITriggerLabelStaggerSeconds != nil {
-		stagger = time.Duration(*cfg.CITriggerLabelStaggerSeconds) * time.Second
-	}
-	key := strings.ToLower(repository) + "#" + strconv.Itoa(number) + "|" + strings.ToLower(label)
-	o.ciTriggerLabelMu.Lock()
-	if o.ciTriggerLabelHeads == nil {
-		o.ciTriggerLabelHeads = map[string]ciTriggerLabelHead{}
-	}
-	current, exists := o.ciTriggerLabelHeads[key]
-	if exists {
-		afterHeadPush = current.HeadSHA != headSHA
-	}
-	attrs = append(attrs, "after_head_push", afterHeadPush)
-	if exists && current.HeadSHA == headSHA && (current.Pending || !forceReapply) {
-		o.ciTriggerLabelMu.Unlock()
-		reason := "already_reapplied_for_head"
-		if current.Pending {
-			reason = "reapply_pending_for_head"
-		}
-		if o.logger != nil {
-			o.logger.Info("ci_trigger_label_skipped", append(attrs, "reason", reason)...)
-		}
-		return current.Pending
-	}
-	if !afterHeadPush && attempt >= maxMergeWorkerRunnerFailures {
-		o.ciTriggerLabelMu.Unlock()
-		if o.logger != nil {
-			o.logger.Info("ci_trigger_label_skipped", append(attrs, "reason", "attempt_limit_reached", "attempt", attempt)...)
-		}
-		return false
-	}
-	o.ciTriggerLabelHeads[key] = ciTriggerLabelHead{HeadSHA: headSHA, Pending: true}
-	o.ciTriggerLabelMu.Unlock()
-	if o.logger != nil {
-		reason := "required_checks_not_green"
-		if forceReapply {
-			reason = "forced_reapply"
-		} else if afterHeadPush {
-			reason = "after_head_push"
-		}
-		o.logger.Info("ci_trigger_label_scheduled", append(attrs, "reason", reason, "stagger", stagger, "attempt", attempt)...)
-	}
-	go o.reapplyMergeWorkerCITriggerLabel(ctx, reapplier, key, headSHA, repository, number, label, stagger, attrs)
-	return true
-}
-
-func ciTriggerRequiredCheckStates(pr *connector.PullRequest, required []string) ([]connector.PullRequestCheck, bool) {
-	required = gate.NormalizeRequiredStatusChecks(required)
-	checks := make(map[string]connector.PullRequestCheck)
-	if pr != nil {
-		for _, check := range pr.Checks {
-			checks[strings.TrimSpace(check.Name)] = check
-		}
-		for _, check := range pr.RequiredCheckFailures {
-			checks[strings.TrimSpace(check.Name)] = check
-		}
-	}
-	// Unconfigured checks may be placeholders, so only explicit required
-	// contexts can establish that the label-gated suite is green.
-	states := make([]connector.PullRequestCheck, 0, len(required))
-	green := len(required) > 0
-	for _, name := range required {
-		check, ok := checks[name]
-		if !ok {
-			check = connector.PullRequestCheck{Name: name, Status: "missing", Conclusion: "missing"}
-		}
-		status := strings.ToLower(strings.TrimSpace(check.Status))
-		if !strings.EqualFold(strings.TrimSpace(check.Conclusion), "success") ||
-			(status != "success" && status != "completed") {
-			green = false
-		}
-		states = append(states, check)
-	}
-	return states, green
-}
-
 func (o *Orchestrator) commentObservedLaneTransition(
 	ctx context.Context,
 	before connector.Issue,
@@ -2017,40 +1834,6 @@ func (o *Orchestrator) commentObservedLaneTransition(
 	}
 	if err := o.connector.CreateComment(ctx, after.ID, body.String()); err != nil && o.logger != nil {
 		o.logger.Warn("observed lane transition comment failed", "issue_id", after.ID, "identifier", after.Identifier, "from_state", fromState, "target_state", toState, "reason", reason, "error", err)
-	}
-}
-
-func (o *Orchestrator) reapplyMergeWorkerCITriggerLabel(
-	ctx context.Context,
-	reapplier connector.PullRequestLabelReapplier,
-	key string,
-	headSHA string,
-	repository string,
-	number int,
-	label string,
-	stagger time.Duration,
-	attrs []any,
-) {
-	err := reapplier.ReapplyPullRequestLabel(ctx, repository, number, label, stagger)
-	o.ciTriggerLabelMu.Lock()
-	current, exists := o.ciTriggerLabelHeads[key]
-	if exists && current.HeadSHA == headSHA {
-		if err != nil {
-			delete(o.ciTriggerLabelHeads, key)
-		} else {
-			current.Pending = false
-			o.ciTriggerLabelHeads[key] = current
-		}
-	}
-	o.ciTriggerLabelMu.Unlock()
-	if err != nil {
-		if o.logger != nil {
-			o.logger.Error("ci_trigger_label_failed", append(attrs, "stagger", stagger, "error", err)...)
-		}
-		return
-	}
-	if o.logger != nil {
-		o.logger.Info("ci_trigger_label_reapplied", append(attrs, "stagger", stagger)...)
 	}
 }
 

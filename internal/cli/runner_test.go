@@ -1391,7 +1391,7 @@ func TestPublishSnapshotOnceSurfacesPendingConnectorRetry(t *testing.T) {
 func TestPublishSnapshotOnceIsolatesInvalidWorkflowProject(t *testing.T) {
 	t.Parallel()
 
-	const validationError = "create project pyroapex: validate project workflow: schedule_ownership.enabled must be true when scheduled work is configured"
+	const validationError = "create project pyroapex: validate project workflow: tracker.kind is required"
 	now := time.Date(2026, 9, 3, 14, 0, 0, 0, time.UTC)
 	registry := projectpkg.NewRegistry()
 	healthy := startRefreshProject(t, "detent")

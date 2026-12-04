@@ -287,8 +287,6 @@ func graphQLPurpose(queryType string) string {
 	switch {
 	case strings.Contains(queryType, "coordination_lane"), strings.Contains(queryType, "lane_coordination"):
 		return "lane_coordination"
-	case strings.Contains(queryType, "coordination"), strings.Contains(queryType, "schedule_ownership"):
-		return "schedule_ownership"
 	case strings.Contains(queryType, "question"), strings.Contains(queryType, "comment"):
 		return "questions"
 	case strings.Contains(queryType, "audit"):

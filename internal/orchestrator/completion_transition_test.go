@@ -681,7 +681,7 @@ func TestCompletedReadyPullRequestEntersMergeGate(t *testing.T) {
 			orch.handleRunResult(t.Context(), &state, runpkg.Completion{
 				IssueID: issue.ID, CompletedAt: completedAt,
 				Request: runpkg.RunRequest{Mode: runpkg.RunModeImplement},
-				Result:  runpkg.RunResult{FinalState: FinalStateCompleted, PullRequestUpdated: true, PullRequestHeadPushed: true, CITriggerLabelReapplied: true, DiffStats: DiffStats{Status: "clean"}},
+				Result:  runpkg.RunResult{FinalState: FinalStateCompleted, PullRequestUpdated: true, PullRequestHeadPushed: true, DiffStats: DiffStats{Status: "clean"}},
 			})
 			if len(attempts.completions) != 1 || attempts.completions[0].TerminalState != store.WorkAttemptTerminalSuccess {
 				t.Fatalf("completions = %#v, want one successful attempt", attempts.completions)
@@ -948,11 +948,10 @@ func TestHandleRunResultReleasesClaimWhenReviewThreadsUnavailable(t *testing.T) 
 				CompletedAt: now,
 				Request:     runpkg.RunRequest{Mode: runpkg.RunModeImplement},
 				Result: runpkg.RunResult{
-					FinalState:              FinalStateCompleted,
-					PullRequestHeadPushed:   true,
-					PullRequestUpdated:      true,
-					CITriggerLabelReapplied: true,
-					DiffStats:               DiffStats{Status: "clean"},
+					FinalState:            FinalStateCompleted,
+					PullRequestHeadPushed: true,
+					PullRequestUpdated:    true,
+					DiffStats:             DiffStats{Status: "clean"},
 				},
 			})
 

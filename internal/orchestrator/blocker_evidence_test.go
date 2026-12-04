@@ -520,10 +520,9 @@ func TestSymbolicBlockerCompletion(t *testing.T) {
 				issue.State = "In Progress"
 				issue.AssignedToWorker = true
 				issue.Comments = []connector.IssueComment{{Body: "## Codex Workpad\n```detent-status\nschema: 1\nstatus: blocked\nblockers:\n  - ref: '" + ref + "'\n    reason: tool unavailable\n```"}}
-				tracker := &implementProgressConnector{refreshed: issue, hydrated: issue, relabelStarted: make(chan autoPromoteTickRelabel, 1)}
+				tracker := &implementProgressConnector{refreshed: issue, hydrated: issue}
 				attempts := &implementProgressAttemptStore{}
 				cfg := normalizeConfig(Config{ActiveStates: []string{"In Progress", "Rework"}})
-				cfg.AutoPromote.Gate.CITriggerLabel = "run-ci"
 				cfg.AutoPromote.Gate.RequiredStatusChecks = []string{"new-check"}
 				o := &Orchestrator{cfg: cfg, connector: tracker, workAttempts: attempts}
 				state := newState(cfg)
@@ -533,9 +532,6 @@ func TestSymbolicBlockerCompletion(t *testing.T) {
 				diff := DiffStats{FilesChanged: 2, AddedLines: 12}
 				o.handleRunResult(t.Context(), &state, runpkg.Completion{IssueID: issue.ID, CompletedAt: now, Result: runpkg.RunResult{FinalState: FinalStateCompleted, PullRequestHeadPushed: true, Tokens: tokens, DiffStats: diff}})
 				synctest.Wait()
-				if len(tracker.relabelStarted) != 1 {
-					t.Error("pushed head did not schedule CI label")
-				}
 				if state.TokenTotals != tokens || state.DiffStats[issue.ID].FilesChanged != diff.FilesChanged {
 					t.Errorf("completion usage lost: tokens=%+v diff=%+v", state.TokenTotals, state.DiffStats[issue.ID])
 				}

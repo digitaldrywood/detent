@@ -2,7 +2,6 @@ package orchestrator
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"strconv"
 	"sync"
@@ -10,7 +9,6 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/connector"
-	"github.com/digitaldrywood/detent/internal/coordination"
 	"github.com/digitaldrywood/detent/internal/provenance"
 	runpkg "github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/store"
@@ -81,21 +79,16 @@ func (c ledgerCheckingConnector) UpdateIssueState(ctx context.Context, id, targe
 func TestLaneLedgerClassifiesTransitionsWithoutStoppingWorkers(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct {
-		name            string
-		local           bool
-		peer            bool
-		peerUnavailable bool
-		restart         bool
-		wantOrigin      provenance.Origin
-		wantEvents      int
+		name       string
+		local      bool
+		restart    bool
+		wantOrigin provenance.Origin
+		wantEvents int
 	}{
 		{name: "local", local: true, wantOrigin: provenance.OriginDetent, wantEvents: 2},
 		{name: "local restart", local: true, restart: true, wantOrigin: provenance.OriginDetent, wantEvents: 2},
 		{name: "human", wantOrigin: provenance.OriginHuman, wantEvents: 2},
 		{name: "human restart", restart: true, wantOrigin: provenance.OriginHuman, wantEvents: 2},
-		{name: "peer", peer: true, wantOrigin: provenance.OriginDetent},
-		{name: "peer restart", peer: true, restart: true, wantOrigin: provenance.OriginDetent},
-		{name: "peer lookup unavailable", peerUnavailable: true, wantOrigin: provenance.OriginHuman, wantEvents: 2},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -120,17 +113,6 @@ func TestLaneLedgerClassifiesTransitionsWithoutStoppingWorkers(t *testing.T) {
 			if tt.restart {
 				orch = newLaneMutationTestOrchestrator(cfg, tracker, backend, &recordingWorkAttemptStore{}, at)
 			}
-			if tt.peer {
-				write := coordination.LaneWrite{InstanceIdentity: "peer", Issue: issue.ID, From: issue.State, To: "Todo", Reason: "test_transition", FenceToken: 1, WrittenAt: at.Add(time.Second)}
-				value, err := json.Marshal(map[string]map[string]coordination.LaneWrite{"writers": {"peer": write}})
-				if err != nil {
-					t.Fatal(err)
-				}
-				orch.laneCoordination = lanePeerReader{value: value}
-			}
-			if tt.peerUnavailable {
-				orch.laneCoordination = lanePeerReader{err: errors.New("backend unavailable")}
-			}
 			issue.State = "Todo"
 			for range 3 {
 				_, origin, err := orch.observeLane(t.Context(), &state, issue, at.Add(2*time.Second))
@@ -149,19 +131,6 @@ func TestLaneLedgerClassifiesTransitionsWithoutStoppingWorkers(t *testing.T) {
 			}
 		})
 	}
-}
-
-type lanePeerReader struct {
-	err   error
-	value []byte
-}
-
-func (p lanePeerReader) Get(context.Context, string) (coordination.Record, bool, error) {
-	return coordination.Record{Value: p.value}, p.err == nil, p.err
-}
-
-func (p lanePeerReader) CompareAndSwap(context.Context, string, string, []byte) (coordination.Record, bool, error) {
-	return coordination.Record{}, false, nil
 }
 
 func TestLaneMoveEntryPointsPreserveWorkerCompletionLane(t *testing.T) {
@@ -362,59 +331,40 @@ func TestHumanMoveToMergingDoesNotChangeWorkerMode(t *testing.T) {
 
 func TestLaneAcknowledgementDoesNotHideLaterHumanReentry(t *testing.T) {
 	t.Parallel()
-	for _, peer := range []bool{false, true} {
-		t.Run(strconv.FormatBool(peer), func(t *testing.T) {
-			t.Parallel()
-			at := time.Date(2026, 9, 10, 12, 0, 0, 0, time.UTC)
-			issue := laneRevocationIssue("reentry", "example/repo#8", "Todo")
-			cfg := laneMutationTestConfig()
-			backend, _ := openLaneMutationTestStore(t, t.Context(), cfg.Project.ID, issue, at)
-			tracker := &autoPromoteTickConnector{stateIssues: []connector.Issue{issue}}
-			orch := newLaneMutationTestOrchestrator(cfg, tracker, backend, nil, at)
-			state := newState(cfg)
-			if _, _, err := orch.observeLane(t.Context(), &state, issue, at); err != nil {
-				t.Fatal(err)
-			}
-			var peerStore coordination.Store
-			if peer {
-				write := coordination.LaneWrite{InstanceIdentity: "peer", Issue: issue.ID, From: issue.State, To: "In Progress", Reason: "dispatch", FenceToken: 1, WrittenAt: at.Add(time.Second)}
-				value, err := json.Marshal(map[string]map[string]coordination.LaneWrite{"writers": {"peer": write}})
-				if err != nil {
-					t.Fatal(err)
-				}
-				peerStore = lanePeerReader{value: value}
-				orch.laneCoordination = peerStore
-			} else if err := orch.updateIssueState(t.Context(), &state, issue, "In Progress", at.Add(time.Second), "dispatch"); err != nil {
-				t.Fatal(err)
-			}
-			issue.State = "In Progress"
-			if _, origin, err := orch.observeLane(t.Context(), &state, issue, at.Add(2*time.Second)); err != nil || origin.Origin != provenance.OriginDetent {
-				t.Fatalf("first acknowledgement: origin=%s err=%v", origin.Origin, err)
-			}
-			issue.State = "Blocked"
-			if _, _, err := orch.observeLane(t.Context(), &state, issue, at.Add(3*time.Second)); err != nil {
-				t.Fatal(err)
-			}
-			state.Blocked[issue.ID] = Blocked{Issue: issue, Source: BlockedSourceProjectStatus}
-			orch = newLaneMutationTestOrchestrator(cfg, tracker, backend, nil, at)
-			orch.laneCoordination = peerStore
-			issue.State = "In Progress"
-			for range 2 {
-				if _, origin, err := orch.observeLane(t.Context(), &state, issue, at.Add(4*time.Second)); err != nil || origin.Origin != provenance.OriginHuman {
-					t.Fatalf("human reentry: origin=%s err=%v", origin.Origin, err)
-				}
-			}
-			if _, blocked := state.Blocked[issue.ID]; blocked {
-				t.Fatalf("unexpected state after completion: retry=%+v blocked=%+v", state.Retry, state.Blocked)
-			}
-			timeline, err := backend.IssueWorkflowTimeline(t.Context(), store.IssueIdentity{ProjectID: cfg.Project.ID, IssueID: issue.ID})
-			want := 6
-			if peer {
-				want = 4
-			}
-			if err != nil || len(timeline.Events) != want {
-				t.Fatalf("events=%d want=%d err=%v", len(timeline.Events), want, err)
-			}
-		})
+	at := time.Date(2026, 9, 10, 12, 0, 0, 0, time.UTC)
+	issue := laneRevocationIssue("reentry", "example/repo#8", "Todo")
+	cfg := laneMutationTestConfig()
+	backend, _ := openLaneMutationTestStore(t, t.Context(), cfg.Project.ID, issue, at)
+	tracker := &autoPromoteTickConnector{stateIssues: []connector.Issue{issue}}
+	orch := newLaneMutationTestOrchestrator(cfg, tracker, backend, nil, at)
+	state := newState(cfg)
+	if _, _, err := orch.observeLane(t.Context(), &state, issue, at); err != nil {
+		t.Fatal(err)
+	}
+	if err := orch.updateIssueState(t.Context(), &state, issue, "In Progress", at.Add(time.Second), "dispatch"); err != nil {
+		t.Fatal(err)
+	}
+	issue.State = "In Progress"
+	if _, origin, err := orch.observeLane(t.Context(), &state, issue, at.Add(2*time.Second)); err != nil || origin.Origin != provenance.OriginDetent {
+		t.Fatalf("first acknowledgement: origin=%s err=%v", origin.Origin, err)
+	}
+	issue.State = "Blocked"
+	if _, _, err := orch.observeLane(t.Context(), &state, issue, at.Add(3*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	state.Blocked[issue.ID] = Blocked{Issue: issue, Source: BlockedSourceProjectStatus}
+	orch = newLaneMutationTestOrchestrator(cfg, tracker, backend, nil, at)
+	issue.State = "In Progress"
+	for range 2 {
+		if _, origin, err := orch.observeLane(t.Context(), &state, issue, at.Add(4*time.Second)); err != nil || origin.Origin != provenance.OriginHuman {
+			t.Fatalf("human reentry: origin=%s err=%v", origin.Origin, err)
+		}
+	}
+	if _, blocked := state.Blocked[issue.ID]; blocked {
+		t.Fatalf("unexpected state after completion: retry=%+v blocked=%+v", state.Retry, state.Blocked)
+	}
+	timeline, err := backend.IssueWorkflowTimeline(t.Context(), store.IssueIdentity{ProjectID: cfg.Project.ID, IssueID: issue.ID})
+	if err != nil || len(timeline.Events) != 6 {
+		t.Fatalf("events=%d want=6 err=%v", len(timeline.Events), err)
 	}
 }

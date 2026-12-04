@@ -115,7 +115,7 @@ func TestPushedMergeHeadRequeuesWithoutHoldingSlot(t *testing.T) {
 				IssueID: waiting.ID, CompletedAt: now,
 				Request: runpkg.RunRequest{Mode: runpkg.RunModeMerge},
 				Result: runpkg.RunResult{FinalState: runpkg.FinalStateCompleted, Output: tt.output,
-					PullRequestHeadPushed: true, CITriggerLabelReapplied: true},
+					PullRequestHeadPushed: true},
 			})
 			if _, running := state.Running[waiting.ID]; running {
 				t.Fatal("pushed head retained Merging worker")

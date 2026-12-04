@@ -18,12 +18,10 @@ import (
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	configwatcher "github.com/digitaldrywood/detent/internal/config/watcher"
 	"github.com/digitaldrywood/detent/internal/connector"
-	"github.com/digitaldrywood/detent/internal/coordination"
 	"github.com/digitaldrywood/detent/internal/hub"
 
 	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/project"
-	"github.com/digitaldrywood/detent/internal/scheduleowner"
 	"github.com/digitaldrywood/detent/internal/scheduler"
 	"github.com/digitaldrywood/detent/internal/selector"
 
@@ -127,32 +125,6 @@ func TestNewBuildsProjectLifecycleDependencies(t *testing.T) {
 		}
 	case <-time.After(projectTestWaitTimeout):
 		t.Fatal("timed out waiting for orchestrator dependencies")
-	}
-}
-
-func TestProjectWithDisabledSchedulersDoesNotAcquireOwnership(t *testing.T) {
-	t.Parallel()
-
-	workflowCfg := workflowConfig(workflowconfig.TrackerHubNative)
-	configureTestScheduleOwnership(&workflowCfg)
-	coordinationStore := &projectCoordinationStore{}
-	got, err := projectfixture.New(project.Config{
-		Project:  globalconfig.Project{ID: "detent", Workdir: "/workspace/detent"},
-		Workflow: workflowconfig.Workflow{Config: workflowCfg},
-	}, project.Dependencies{
-		Runner: orchestrator.FakeRunner{}, ScheduleStore: coordinationStore,
-	})
-	if err != nil {
-		t.Fatalf("New() error = %v", err)
-	}
-	if err := got.Start(t.Context()); err != nil {
-		t.Fatalf("Start() error = %v", err)
-	}
-	if err := got.Stop(t.Context()); err != nil {
-		t.Fatalf("Stop() error = %v", err)
-	}
-	if got := coordinationStore.Calls(); got != 0 {
-		t.Fatalf("coordination calls = %d, want 0", got)
 	}
 }
 
@@ -1200,47 +1172,6 @@ func workflowConfig(kind string) workflowconfig.Config {
 		cfg.Tracker.Repository = "example-org/example-project"
 	}
 	return cfg
-}
-
-func configureTestScheduleOwnership(cfg *workflowconfig.Config) {
-	cfg.ScheduleOwnership = scheduleowner.Config{
-		Enabled: true, Backend: scheduleowner.BackendGitHubRef, Key: "example/detent",
-		Repository: "example/coordination", Branch: scheduleowner.DefaultBranch,
-		LeaseSeconds: scheduleowner.DefaultLeaseSeconds, HeartbeatSeconds: scheduleowner.DefaultHeartbeatSeconds,
-		RetrySeconds: scheduleowner.DefaultRetrySeconds, MaxClockSkewSeconds: scheduleowner.DefaultMaxClockSkewSeconds,
-	}
-}
-
-type projectCoordinationStore struct {
-	mu      sync.Mutex
-	calls   int
-	record  coordination.Record
-	version int
-}
-
-func (s *projectCoordinationStore) Get(context.Context, string) (coordination.Record, bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.calls++
-	return s.record, s.record.Version != "", nil
-}
-
-func (s *projectCoordinationStore) CompareAndSwap(_ context.Context, _ string, expected string, value []byte) (coordination.Record, bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.calls++
-	if s.record.Version != expected {
-		return coordination.Record{}, false, nil
-	}
-	s.version++
-	s.record = coordination.Record{Value: append([]byte(nil), value...), Version: fmt.Sprintf("v%d", s.version), ModifiedAt: time.Now().UTC()}
-	return s.record, true, nil
-}
-
-func (s *projectCoordinationStore) Calls() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.calls
 }
 
 type blockingRunner struct{}

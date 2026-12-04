@@ -506,48 +506,6 @@ func workflowLaneMutationAttribution(reason string, metadata workflowLaneMetadat
 	return provenance.Prepare(attribution)
 }
 
-func (o *Orchestrator) recordWorkflowReviewAction(
-	ctx context.Context,
-	issue connector.Issue,
-	phaseName string,
-	reason string,
-	at time.Time,
-	metadata workflowLaneMetadata,
-) {
-	recorder := o.workflowMetrics
-	if recorder == nil {
-		return
-	}
-	phaseName = strings.TrimSpace(phaseName)
-	if phaseName == "" {
-		return
-	}
-	if at.IsZero() {
-		at = time.Now()
-	}
-	reason = strings.TrimSpace(reason)
-	if reason == "" {
-		reason = phaseName
-	}
-	if _, err := recorder.RecordWorkflowPhaseEvent(ctx, store.WorkflowPhaseEvent{
-		ProjectID:      o.workflowMetricsProjectID(),
-		IssueID:        issue.ID,
-		Identifier:     issue.Identifier,
-		IssueURL:       issue.URL,
-		PRNumber:       workflowMetricsPRNumber(issue),
-		PhaseType:      store.WorkflowPhaseTypeReview,
-		PhaseName:      phaseName,
-		Reason:         reason,
-		Status:         "completed",
-		StartedAt:      at,
-		FinishedAt:     at,
-		MetadataJSON:   workflowLaneMetadataJSON(issue, metadata),
-		EndpointFamily: "tracker",
-	}); err != nil && o.logger != nil {
-		o.logger.Warn("record workflow review action metric failed", "issue_id", issue.ID, "identifier", issue.Identifier, "phase_name", phaseName, "reason", reason, "error", err)
-	}
-}
-
 func (o *Orchestrator) workflowMetricsProjectID() string {
 	projectID := strings.TrimSpace(o.cfg.Project.ID)
 	if projectID == "" {

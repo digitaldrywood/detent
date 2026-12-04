@@ -74,10 +74,6 @@ func restCheckRunAnnotationsPath(repo pullRequestRepo, checkRunID int64) string 
 	return "/repos/" + url.PathEscape(repo.Owner) + "/" + url.PathEscape(repo.Name) + "/check-runs/" + strconv.FormatInt(checkRunID, 10) + "/annotations?" + values.Encode()
 }
 
-func restCheckRunRerequestPath(repo pullRequestRepo, checkRunID int64) string {
-	return "/repos/" + url.PathEscape(repo.Owner) + "/" + url.PathEscape(repo.Name) + "/check-runs/" + strconv.FormatInt(checkRunID, 10) + "/rerequest"
-}
-
 func restCreateCommitStatusPath(repo pullRequestRepo, sha string) string {
 	return "/repos/" + url.PathEscape(repo.Owner) + "/" + url.PathEscape(repo.Name) + "/statuses/" + url.PathEscape(sha)
 }
@@ -214,29 +210,12 @@ func actorType(value *actor) string {
 	return strings.TrimSpace(value.TypeName)
 }
 
-func restIssueLabelPath(ref issueRef, label string) string {
-	return restIssueLabelsPath(ref) + "/" + url.PathEscape(label)
-}
-
 func restRepositoryPath(repo string) string {
 	owner, name, ok := splitRepositoryName(repo)
 	if !ok {
 		return "/repos/"
 	}
 	return "/repos/" + url.PathEscape(owner) + "/" + url.PathEscape(name)
-}
-
-func stringSliceContainsFold(values []string, want string) bool {
-	for _, value := range values {
-		if strings.EqualFold(strings.TrimSpace(value), strings.TrimSpace(want)) {
-			return true
-		}
-	}
-	return false
-}
-
-func restIssueLabelsPath(ref issueRef) string {
-	return restIssuePath(ref) + "/labels"
 }
 
 func restRepositoryLabelsListPath(repo pullRequestRepo) string {

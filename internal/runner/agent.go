@@ -2,7 +2,6 @@ package runner
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1501,7 +1500,6 @@ func (r *Runner) runAgentTurn(
 	result.FinalMessage = progress.finalMessage()
 	result.PullRequestUpdated = progress.pullRequestUpdated()
 	result.PullRequestHeadPushed = progress.pullRequestHeadPushed()
-	result.CITriggerLabelReapplied = progress.ciTriggerLabelReapplied()
 	result.ForgeWriteCompleted = progress.forgeWriteCompleted()
 	if turnErr == nil {
 		if deliverableErr := progress.deliverableError(); deliverableErr != nil {
@@ -3596,9 +3594,6 @@ func classifyForgeDeliverableError(err error, fallbackHost string, workProductPu
 		if deliverableErr == nil {
 			continue
 		}
-		if workProductPushed && strings.Contains(strings.ToLower(deliverableErr.Arguments), "ci-trigger-label") {
-			continue
-		}
 		operation := strings.TrimSpace(deliverableErr.Operation)
 		if deliverableErr.OperationClass == "push" && !strings.Contains(strings.ToLower(operation), "git push") {
 			operation = "git push"
@@ -3935,7 +3930,6 @@ func mergeAgentTurnExecutions(initial agentTurnExecution, recovery agentTurnExec
 	result.RateLimits = mergeAgentRateLimits(initial.result.RateLimits, recovery.result.RateLimits)
 	result.PullRequestUpdated = initial.result.PullRequestUpdated || recovery.result.PullRequestUpdated
 	result.PullRequestHeadPushed = initial.result.PullRequestHeadPushed || recovery.result.PullRequestHeadPushed
-	result.CITriggerLabelReapplied = initial.result.CITriggerLabelReapplied || recovery.result.CITriggerLabelReapplied
 	result.ForgeWriteCompleted = initial.result.ForgeWriteCompleted || recovery.result.ForgeWriteCompleted
 	if result.DiffStats.Empty() {
 		result.DiffStats = initial.result.DiffStats
@@ -5819,17 +5813,12 @@ type agentRunProgress struct {
 	toolOutputTails           map[string]string
 	deliverableFailures       map[string]error
 	deliverableSuccesses      map[string]bool
-	ciTriggerLabel            string
-	ciTriggerRepository       string
-	ciTriggerPRNumber         int
 	successfulPushes          int
-	ciTriggerPushSequence     int
-	ciTriggerLabelValid       bool
 	deliverableRecoveryBranch string
 	turnOffset                int
 }
 
-func newAgentRunProgress(outputPolicy runtimeoutput.Policy, ciTriggerLabel string, ciTriggerRepository string, ciTriggerPRNumber int, deliverableRecoveryBranch string, turnOffset int) *agentRunProgress {
+func newAgentRunProgress(outputPolicy runtimeoutput.Policy, _ string, _ string, _ int, deliverableRecoveryBranch string, turnOffset int) *agentRunProgress {
 	return &agentRunProgress{
 		turnIDs:                   map[string]struct{}{},
 		messages:                  map[string]*runtimeoutput.Buffer{},
@@ -5839,9 +5828,6 @@ func newAgentRunProgress(outputPolicy runtimeoutput.Policy, ciTriggerLabel strin
 		toolOutputTails:           map[string]string{},
 		deliverableFailures:       map[string]error{},
 		deliverableSuccesses:      map[string]bool{},
-		ciTriggerLabel:            strings.TrimSpace(ciTriggerLabel),
-		ciTriggerRepository:       strings.TrimSpace(ciTriggerRepository),
-		ciTriggerPRNumber:         ciTriggerPRNumber,
 		deliverableRecoveryBranch: strings.TrimSpace(deliverableRecoveryBranch),
 		turnOffset:                max(turnOffset, 0),
 	}
@@ -5971,13 +5957,11 @@ func (p *agentRunProgress) recordValidationToolOutput(update AgentUpdate) (strin
 }
 
 type deliverableToolInvocation struct {
-	class                 string
-	command               string
-	tool                  string
-	output                string
-	approvalDenied        bool
-	ciTriggerLabelMatches bool
-	ciTriggerAfterPush    bool
+	class          string
+	command        string
+	tool           string
+	output         string
+	approvalDenied bool
 }
 
 func (p *agentRunProgress) recordDeliverableApprovalDecline(update AgentUpdate) {
@@ -5987,7 +5971,7 @@ func (p *agentRunProgress) recordDeliverableApprovalDecline(update AgentUpdate) 
 	key := deliverableToolKey(update)
 	invocation, ok := p.toolInvocations[key]
 	if !ok {
-		invocation = newDeliverableToolInvocation(update.Tool, update.Delta, p.ciTriggerLabel, p.ciTriggerRepository, p.ciTriggerPRNumber, p.deliverableRecoveryBranch)
+		invocation = newDeliverableToolInvocation(update.Tool, update.Delta, p.deliverableRecoveryBranch)
 	}
 	if invocation.class != "pull_request" {
 		return
@@ -6046,7 +6030,7 @@ func (p *agentRunProgress) recordDeliverableToolStart(update AgentUpdate) {
 	if command == "" {
 		command = update.Delta
 	}
-	invocation := newDeliverableToolInvocation(update.Tool, command, p.ciTriggerLabel, p.ciTriggerRepository, p.ciTriggerPRNumber, p.deliverableRecoveryBranch)
+	invocation := newDeliverableToolInvocation(update.Tool, command, p.deliverableRecoveryBranch)
 	if invocation.class == "" {
 		return
 	}
@@ -6061,7 +6045,7 @@ func (p *agentRunProgress) recordDeliverableToolCompletion(update AgentUpdate) {
 		if command == "" {
 			command = update.Delta
 		}
-		invocation = newDeliverableToolInvocation(update.Tool, command, p.ciTriggerLabel, p.ciTriggerRepository, p.ciTriggerPRNumber, p.deliverableRecoveryBranch)
+		invocation = newDeliverableToolInvocation(update.Tool, command, p.deliverableRecoveryBranch)
 	}
 	if invocation.class == "" {
 		return
@@ -6075,24 +6059,7 @@ func (p *agentRunProgress) recordDeliverableToolCompletion(update AgentUpdate) {
 			p.deliverableSuccesses["forge_write"] = true
 			if gitPushChanged(update, invocation.command, invocation.output) {
 				p.successfulPushes++
-				p.ciTriggerLabelValid = false
 			}
-		case "ci_trigger_label":
-			delete(p.deliverableFailures, "ci_trigger_label")
-			p.deliverableSuccesses["ci_trigger_label"] = true
-			p.ciTriggerPushSequence = p.successfulPushes
-			p.ciTriggerLabelValid = invocation.ciTriggerLabelMatches
-		case "push_ci_trigger_label":
-			delete(p.deliverableFailures, "push")
-			delete(p.deliverableFailures, "ci_trigger_label")
-			p.deliverableSuccesses["push"] = true
-			p.deliverableSuccesses["ci_trigger_label"] = true
-			p.deliverableSuccesses["forge_write"] = true
-			if gitPushChanged(update, invocation.command, invocation.output) {
-				p.successfulPushes++
-			}
-			p.ciTriggerPushSequence = p.successfulPushes
-			p.ciTriggerLabelValid = invocation.ciTriggerLabelMatches && invocation.ciTriggerAfterPush
 		case "pull_request":
 			delete(p.deliverableFailures, "pull_request")
 			p.deliverableSuccesses["pull_request"] = true
@@ -6109,16 +6076,10 @@ func (p *agentRunProgress) recordDeliverableToolCompletion(update AgentUpdate) {
 		return
 	}
 	failureClass := invocation.class
-	if invocation.class == "push_ci_trigger_label" {
-		failureClass = "push"
-	}
 	if invocation.class == "pull_request_lookup" {
 		failureClass = "pull_request"
 	}
 	delete(p.deliverableSuccesses, failureClass)
-	if invocation.class == "ci_trigger_label" || invocation.class == "push_ci_trigger_label" {
-		p.ciTriggerLabelValid = false
-	}
 	message := meaningfulDeliverableDetail(invocation.output)
 	if message == "" {
 		message = meaningfulDeliverableDetail(update.BackendErrorMessage)
@@ -6160,10 +6121,6 @@ func (p *agentRunProgress) pullRequestHeadPushed() bool {
 	return p.successfulPushes > 0
 }
 
-func (p *agentRunProgress) ciTriggerLabelReapplied() bool {
-	return p.successfulPushes > 0 && p.ciTriggerLabelValid && p.ciTriggerPushSequence == p.successfulPushes
-}
-
 func (p *agentRunProgress) forgeWriteCompleted() bool {
 	return p.deliverableSuccesses["forge_write"]
 }
@@ -6197,15 +6154,7 @@ func deliverableToolKey(update AgentUpdate) string {
 func deliverableOperationClass(tool string, command string, deliverableRecoveryBranch string) string {
 	lowerTool := strings.ToLower(strings.TrimSpace(tool))
 	lowerCommand := strings.ToLower(strings.TrimSpace(command))
-	push := gitPushCommand(lowerCommand)
-	ciTrigger := ciTriggerLabelCommand(lowerCommand)
-	if push && ciTrigger {
-		return "push_ci_trigger_label"
-	}
-	if ciTrigger {
-		return "ci_trigger_label"
-	}
-	if push {
+	if gitPushCommand(lowerCommand) {
 		return "push"
 	}
 	if pullRequestLookupCommand(lowerTool, lowerCommand, deliverableRecoveryBranch) {
@@ -6219,14 +6168,12 @@ func deliverableOperationClass(tool string, command string, deliverableRecoveryB
 	return ""
 }
 
-func newDeliverableToolInvocation(tool string, command string, ciTriggerLabel string, ciTriggerRepository string, ciTriggerPRNumber int, deliverableRecoveryBranch string) deliverableToolInvocation {
+func newDeliverableToolInvocation(tool string, command string, deliverableRecoveryBranch string) deliverableToolInvocation {
 	command = strings.TrimSpace(command)
 	return deliverableToolInvocation{
-		class:                 deliverableOperationClass(tool, command, deliverableRecoveryBranch),
-		command:               command,
-		tool:                  strings.TrimSpace(tool),
-		ciTriggerLabelMatches: ciTriggerLabelCommandMatches(command, ciTriggerLabel, ciTriggerRepository, ciTriggerPRNumber),
-		ciTriggerAfterPush:    ciTriggerLabelRunsAfterPush(command),
+		class:   deliverableOperationClass(tool, command, deliverableRecoveryBranch),
+		command: command,
+		tool:    strings.TrimSpace(tool),
 	}
 }
 
@@ -6326,7 +6273,7 @@ func deliverableInvocationOperation(invocation deliverableToolInvocation) string
 		return tool
 	}
 	lowerCommand := strings.ToLower(invocation.command)
-	for _, operation := range []string{"gh pr create", "gh pr edit", "gh pr ready", "git push", "detent hub ci-trigger-label"} {
+	for _, operation := range []string{"gh pr create", "gh pr edit", "gh pr ready", "git push"} {
 		if strings.Contains(lowerCommand, operation) {
 			return operation
 		}
@@ -6363,78 +6310,6 @@ func deliverableInvocationArguments(invocation deliverableToolInvocation) string
 		return truncateDeliverableDetail(command)
 	}
 	return deliverableInvocationOperation(invocation)
-}
-
-func ciTriggerLabelCommand(command string) bool {
-	_, ok := ciTriggerLabelCommandFields(command)
-	return ok
-}
-
-func ciTriggerLabelCommandMatches(command string, label string, repository string, pullRequestNumber int) bool {
-	label = strings.TrimSpace(label)
-	repository = strings.TrimSpace(repository)
-	fields, ok := ciTriggerLabelCommandFields(command)
-	if label == "" || repository == "" || pullRequestNumber <= 0 || !ok {
-		return false
-	}
-	encoded := base64.RawURLEncoding.EncodeToString([]byte(label))
-	labelValue, labelPresent := commandFlagValue(fields, "--label")
-	encodedLabelValue, encodedLabelPresent := commandFlagValue(fields, "--label-base64")
-	repositoryValue, repositoryPresent := commandFlagValue(fields, "--repository")
-	pullRequestValue, pullRequestPresent := commandFlagValue(fields, "--pull-request")
-	labelMatches := labelPresent && strings.EqualFold(labelValue, label)
-	if encodedLabelPresent {
-		labelMatches = encodedLabelValue == encoded
-	}
-	return labelMatches &&
-		repositoryPresent && strings.EqualFold(repositoryValue, repository) &&
-		pullRequestPresent && pullRequestValue == strconv.Itoa(pullRequestNumber)
-}
-
-func ciTriggerLabelRunsAfterPush(command string) bool {
-	fields := strings.Fields(command)
-	ciTriggerIndex := ciTriggerLabelCommandIndex(fields)
-	pushIndexes := gitPushCommandIndexes(command)
-	if ciTriggerIndex < 0 || len(pushIndexes) == 0 {
-		return false
-	}
-	pushIndex := pushIndexes[len(pushIndexes)-1]
-	return pushIndex >= 0 && pushIndex < ciTriggerIndex
-}
-
-func ciTriggerLabelCommandFields(command string) ([]string, bool) {
-	fields := strings.Fields(command)
-	index := ciTriggerLabelCommandIndex(fields)
-	if index < 0 {
-		return nil, false
-	}
-	return fields[index+3:], true
-}
-
-func ciTriggerLabelCommandIndex(fields []string) int {
-	index := -1
-	for fieldIndex := 2; fieldIndex < len(fields); fieldIndex++ {
-		executable := strings.ToLower(strings.Trim(fields[fieldIndex-2], "'\";()"))
-		parent := strings.ToLower(strings.Trim(fields[fieldIndex-1], "'\";()"))
-		subcommand := strings.ToLower(strings.Trim(fields[fieldIndex], "'\";()"))
-		if (executable == "detent" || strings.HasSuffix(executable, "/detent")) && parent == "hub" && subcommand == "ci-trigger-label" {
-			index = fieldIndex - 2
-		}
-	}
-	return index
-}
-
-func commandFlagValue(fields []string, flag string) (string, bool) {
-	for index, field := range fields {
-		field = strings.Trim(field, "'\";()")
-		switch {
-		case strings.EqualFold(field, flag) && index+1 < len(fields):
-			return strings.Trim(fields[index+1], "'\";()"), true
-		case strings.HasPrefix(strings.ToLower(field), strings.ToLower(flag)+"="):
-			return strings.Trim(field[len(flag)+1:], "'\";()"), true
-		}
-	}
-	return "", false
 }
 
 func gitPushChanged(update AgentUpdate, command string, streamedOutput string) bool {

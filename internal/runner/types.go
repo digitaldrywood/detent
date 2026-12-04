@@ -832,7 +832,6 @@ type RunResult struct {
 	BudgetRefusal              *BudgetRefusal
 	PullRequestUpdated         bool
 	PullRequestHeadPushed      bool
-	CITriggerLabelReapplied    bool
 	ForgeWriteCompleted        bool
 	DeliverableCommands        []DeliverableCommandEvidence
 	WorkspaceBranch            string

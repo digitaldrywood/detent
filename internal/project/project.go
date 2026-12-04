@@ -4,9 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
-	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -20,8 +18,6 @@ import (
 	configwatcher "github.com/digitaldrywood/detent/internal/config/watcher"
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/connector/factory"
-	ghconnector "github.com/digitaldrywood/detent/internal/connector/github"
-	"github.com/digitaldrywood/detent/internal/coordination"
 	"github.com/digitaldrywood/detent/internal/efficiency"
 	"github.com/digitaldrywood/detent/internal/hub"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
@@ -30,7 +26,6 @@ import (
 	releasepkg "github.com/digitaldrywood/detent/internal/release"
 	runpkg "github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
-	"github.com/digitaldrywood/detent/internal/scheduleowner"
 	"github.com/digitaldrywood/detent/internal/scheduler"
 	"github.com/digitaldrywood/detent/internal/selector"
 	"github.com/digitaldrywood/detent/internal/store"
@@ -156,8 +151,6 @@ type Dependencies struct {
 	Logger                    *slog.Logger
 	GitHubToken               string
 	RefreshGitHubToken        func(context.Context) (string, error)
-	ScheduleStore             coordination.Store
-	ScheduleOwner             string
 	CheckWorkerLoop           func(context.Context) error
 }
 
@@ -178,11 +171,7 @@ type Project struct {
 	runner                    orchestrator.Runner
 	scheduler                 scheduler.Scheduler
 	schedulerFactory          schedulerFactory
-	scheduleOwner             *scheduleowner.Manager
 	checkWorkerLoop           func(context.Context) error
-	issueCoordinator          *scheduleowner.IssueCoordinator
-	scheduleConfig            scheduleowner.Config
-	scheduleFault             *scheduleFaultState
 	events                    *hub.Hub[Event]
 	logger                    *slog.Logger
 	watcher                   WorkflowWatcherFactory
@@ -202,33 +191,6 @@ type Project struct {
 	hubAllowLocalBinding *bool
 	observedPolicy       *policy.Descriptor
 	observedSource       string
-}
-
-type scheduleFaultState struct {
-	mu         sync.Mutex
-	runtimeErr RuntimeError
-}
-
-func (s *scheduleFaultState) record(err error, at time.Time) {
-	if s == nil {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err == nil {
-		s.runtimeErr = RuntimeError{}
-		return
-	}
-	s.runtimeErr = RuntimeError{Message: err.Error(), At: at.UTC()}
-}
-
-func (s *scheduleFaultState) current() RuntimeError {
-	if s == nil {
-		return RuntimeError{}
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.runtimeErr
 }
 
 func Load(cfg globalconfig.Project, deps Dependencies) (*Project, error) {
@@ -310,21 +272,6 @@ func NewContext(ctx context.Context, cfg Config, deps Dependencies) (*Project, e
 	} else if reclaimed > 0 {
 		logger.Info("removed legacy worker caches", "bytes_reclaimed", reclaimed, "workspace_root", resolvedRoot)
 	}
-	scheduleFault := &scheduleFaultState{}
-	projectScheduleOwner, issueCoordinator, scheduleConfig, err := buildScheduleOwnership(workflow.Config, deps, logger, func(err error) {
-		scheduleFault.record(err, time.Now().UTC())
-	})
-	if err != nil {
-		return nil, errors.Join(fmt.Errorf("create project schedule ownership: %w", err), closeConnector(projectConnector))
-	}
-	retainScheduleOwner := false
-	defer func() {
-		if !retainScheduleOwner {
-			if closeErr := closeScheduleOwner(projectScheduleOwner); closeErr != nil {
-				logger.Warn("close unused schedule ownership failed", "project_id", id, "error", closeErr)
-			}
-		}
-	}()
 	var orch *orchestrator.Orchestrator
 	var project *Project
 	releaseBuild, err := buildReleaseCoordinator(workflow.Config, projectConnector)
@@ -352,7 +299,6 @@ func NewContext(ctx context.Context, cfg Config, deps Dependencies) (*Project, e
 	orchConfig := projectOrchestratorConfig(cfg.Project, workflow)
 	orchDeps := orchestrator.Dependencies{
 		TrimHostCache:      deps.TrimHostCache,
-		LaneCoordination:   projectScheduleOwner.CoordinationStore(),
 		Connector:          projectConnector,
 		Scheduling:         projectSchedulingSource(deps.Scheduling, workflow.Config),
 		Runner:             deps.Runner,
@@ -406,10 +352,6 @@ func NewContext(ctx context.Context, cfg Config, deps Dependencies) (*Project, e
 		runner:                    deps.Runner,
 		scheduler:                 projectScheduler,
 		schedulerFactory:          schedulerFactory,
-		scheduleOwner:             projectScheduleOwner,
-		issueCoordinator:          issueCoordinator,
-		scheduleConfig:            scheduleConfig,
-		scheduleFault:             scheduleFault,
 		events:                    projectEvents,
 		logger:                    logger,
 		workflowReconcileInterval: deps.WorkflowReconcileInterval,
@@ -427,7 +369,6 @@ func NewContext(ctx context.Context, cfg Config, deps Dependencies) (*Project, e
 		project.observedPolicy, project.observedSource = &observed, policySourceKind(cfg.Project, workflow)
 	}
 	project.watcher = resolveWorkflowWatcherFactory(ctx, deps, watcherProject, deps.GitHubToken, logger, project.Config)
-	retainScheduleOwner = true
 	return project, nil
 }
 
@@ -589,12 +530,8 @@ func (p *Project) RuntimeError() RuntimeError {
 
 	p.mu.Lock()
 	runtimeErr := p.runtimeErr
-	scheduleFault := p.scheduleFault
 	p.mu.Unlock()
-	if runtimeErr.Message != "" {
-		return runtimeErr
-	}
-	return scheduleFault.current()
+	return runtimeErr
 }
 
 func (p *Project) Running() bool {
@@ -858,10 +795,9 @@ func (p *Project) close(ctx context.Context, publishEvents bool) error {
 func (p *Project) closeConnector() error {
 	p.mu.Lock()
 	projectConnector := p.connector
-	scheduleOwner := p.scheduleOwner
 	p.mu.Unlock()
 
-	return errors.Join(closeConnector(projectConnector), closeScheduleOwner(scheduleOwner))
+	return closeConnector(projectConnector)
 }
 
 func (p *Project) stop(ctx context.Context, publishEvents bool) error {
@@ -1272,7 +1208,6 @@ func (p *Project) applyWorkflowUpdate(ctx context.Context, update configwatcher.
 	runner := p.runner
 	projectOrchestrator := p.orchestrator
 	projectRunning := p.done != nil
-	scheduleConfig := p.scheduleConfig
 	scheduling := p.policyScheduling
 	var hubAllowLocalBinding *bool
 	if p.hubAllowLocalBinding != nil {
@@ -1306,9 +1241,6 @@ func (p *Project) applyWorkflowUpdate(ctx context.Context, update configwatcher.
 	}
 	if err := workflowconfig.ValidateWorkflowAdmission(workflow); err != nil {
 		return p.workflowReloadError("workflow reload validation failed", update.Path, err)
-	}
-	if workflow.Config.ScheduleOwnership != scheduleConfig {
-		return p.workflowReloadError("workflow reload validation failed", update.Path, errors.New("schedule_ownership changes require a Detent restart"))
 	}
 	projectConnector, err := buildConnector(ctx, workflow.Config, connectorFactory, projectConfig.Paused)
 	if err != nil {
@@ -1528,90 +1460,6 @@ func effectiveRateWindowPacing(project globalconfig.Project, workflow workflowco
 	return project.GlobalRateWindowPacing.Normalized()
 }
 
-func buildScheduleOwnership(
-	cfg workflowconfig.Config,
-	deps Dependencies,
-	logger *slog.Logger,
-	state func(error),
-) (*scheduleowner.Manager, *scheduleowner.IssueCoordinator, scheduleowner.Config, error) {
-	if cfg.Tracker.Kind == workflowconfig.TrackerHubNative && cfg.ScheduleOwnership.Enabled && strings.TrimSpace(cfg.ScheduleOwnership.Repository) == "" {
-		return nil, nil, scheduleowner.Config{}, errors.New("native schedule ownership requires an explicit schedule_ownership.repository to opt into GitHub coordination")
-	}
-	ownership := cfg.NormalizedScheduleOwnership()
-	if !ownership.Enabled {
-		return nil, nil, ownership, nil
-	}
-	coordinationStore := deps.ScheduleStore
-	var coordinationCloser io.Closer
-	if coordinationStore == nil {
-		httpClient := ghconnector.NewPooledHTTPClient(ghconnector.HTTPTransportConfig{
-			MaxIdleConns:        cfg.Tracker.HTTPMaxIdleConns,
-			MaxIdleConnsPerHost: cfg.Tracker.HTTPMaxIdleConnsPerHost,
-			IdleConnTimeout:     time.Duration(cfg.Tracker.HTTPIdleConnTimeoutMS) * time.Millisecond,
-		})
-		coordinationToken := strings.TrimSpace(deps.GitHubToken)
-		if coordinationToken == "" {
-			coordinationToken = strings.TrimSpace(cfg.Tracker.APIKey)
-		}
-		var tokenSource ghconnector.TokenSource = ghconnector.NewTokenResolver(ghconnector.TokenResolverConfig{
-			Endpoint:                ownership.Endpoint,
-			APIKey:                  coordinationToken,
-			GitHubAppID:             cfg.Tracker.GitHubAppID,
-			GitHubAppPrivateKey:     cfg.Tracker.GitHubAppPrivateKey,
-			GitHubAppPrivateKeyPath: cfg.Tracker.GitHubAppPrivateKeyPath,
-			GitHubAppInstallationID: cfg.Tracker.GitHubAppInstallationID,
-			HTTPClient:              httpClient,
-		})
-		if deps.RefreshGitHubToken != nil && coordinationToken != "" {
-			tokenSource = ghconnector.NewRefreshableTokenSource(coordinationToken, deps.RefreshGitHubToken)
-		}
-		client, err := ghconnector.NewClient(ghconnector.ClientConfig{
-			Endpoint:    ownership.Endpoint,
-			Project:     ownership.Key,
-			TokenSource: tokenSource,
-			HTTPClient:  httpClient,
-			Logger:      logger,
-		})
-		if err != nil {
-			return nil, nil, ownership, errors.Join(err, httpClient.Close())
-		}
-		githubStore, storeErr := coordination.NewGitHubRefStore(coordination.GitHubRefConfig{
-			Repository: ownership.Repository,
-			Branch:     ownership.Branch,
-			Client:     client,
-		})
-		if storeErr != nil {
-			return nil, nil, ownership, errors.Join(storeErr, client.Close())
-		}
-		coordinationStore = githubStore
-		coordinationCloser = githubStore
-	}
-	owner := strings.TrimSpace(deps.ScheduleOwner)
-	if owner == "" {
-		hostname, hostnameErr := os.Hostname()
-		if hostnameErr != nil {
-			if coordinationCloser != nil {
-				return nil, nil, ownership, errors.Join(hostnameErr, coordinationCloser.Close())
-			}
-			return nil, nil, ownership, hostnameErr
-		}
-		owner = hostname
-		owner = strings.TrimSpace(owner)
-	}
-	manager, err := scheduleowner.New(ownership, owner, coordinationStore, scheduleowner.Dependencies{Closer: coordinationCloser, Logger: logger, State: state})
-	if err != nil {
-		if coordinationCloser != nil {
-			return nil, nil, ownership, errors.Join(err, coordinationCloser.Close())
-		}
-		return nil, nil, ownership, err
-	}
-	coordinator, err := scheduleowner.NewIssueCoordinator(ownership, coordinationStore, scheduleowner.Dependencies{})
-	if err != nil {
-		return nil, nil, ownership, errors.Join(err, manager.Close())
-	}
-	return manager, coordinator, ownership, nil
-}
-
 func EffectiveActiveHours(project globalconfig.Project, workflow activehours.Config) activehours.Config {
 	if project.ActiveHours != nil {
 		return project.ActiveHours.Normalize()
@@ -1808,13 +1656,6 @@ func closeConnector(projectConnector connector.Connector) error {
 		return nil
 	}
 	return closer.Close()
-}
-
-func closeScheduleOwner(owner *scheduleowner.Manager) error {
-	if owner == nil {
-		return nil
-	}
-	return owner.Close()
 }
 
 func resolveSchedulerFactory(deps Dependencies) schedulerFactory {

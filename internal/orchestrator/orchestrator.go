@@ -210,7 +210,6 @@ type Dependencies struct {
 	WorkspaceReaper      WorkspaceReaper
 	WorkflowMetrics      WorkflowMetricsRecorder
 	LaneLedger           store.LaneLedgerStore
-	LaneCoordination     coordination.Store
 	Efficiency           efficiency.Recorder
 	LifecycleExporter    efficiency.LifecycleExporter
 	WorkAttempts         store.WorkAttemptStore
@@ -271,7 +270,6 @@ type Orchestrator struct {
 	scheduling          SchedulingSource
 	workflowMetrics     WorkflowMetricsRecorder
 	laneLedger          store.LaneLedgerStore
-	laneCoordination    coordination.Store
 	laneWriteMu         sync.Mutex
 	laneWrites          map[string]coordination.LaneWrite
 	laneWriteResults    map[string]string
@@ -348,8 +346,6 @@ type Orchestrator struct {
 	projectID               string
 	dispatchGateSampleMu    sync.Mutex
 	dispatchGateSamples     map[dispatchGateSampleKey]time.Time
-	ciTriggerLabelMu        sync.Mutex
-	ciTriggerLabelHeads     map[string]ciTriggerLabelHead
 	initialStateReady       chan struct{}
 	initialStatePublished   sync.Once
 	drainRequests           chan drainRequest
@@ -666,7 +662,6 @@ func New(cfg Config, deps Dependencies) (*Orchestrator, error) {
 		scheduling:          deps.Scheduling,
 		workflowMetrics:     deps.WorkflowMetrics,
 		laneLedger:          laneLedger,
-		laneCoordination:    deps.LaneCoordination,
 		efficiency:          deps.Efficiency,
 		lifecycleExporter:   deps.LifecycleExporter,
 		workAttempts:        deps.WorkAttempts,
@@ -713,7 +708,6 @@ func New(cfg Config, deps Dependencies) (*Orchestrator, error) {
 		githubRESTBudgetProbes:  map[string]time.Time{},
 		now:                     now,
 		dispatchGateSamples:     map[dispatchGateSampleKey]time.Time{},
-		ciTriggerLabelHeads:     map[string]ciTriggerLabelHead{},
 		initialStateReady:       make(chan struct{}),
 		drainRequests:           make(chan drainRequest),
 		forceRequests:           make(chan forceRequest),
@@ -739,11 +733,6 @@ func New(cfg Config, deps Dependencies) (*Orchestrator, error) {
 	orchestrator.setLocalIntakeDisabled(cfg.LocalIntakeDisabled)
 	orchestrator.heartbeats = newHeartbeatManager(cfg, deps.Connector, deps.WorkAttempts, now, logger, deps.Scheduling)
 	return orchestrator, nil
-}
-
-type ciTriggerLabelHead struct {
-	HeadSHA string
-	Pending bool
 }
 
 func (o *Orchestrator) Run(ctx context.Context) error {

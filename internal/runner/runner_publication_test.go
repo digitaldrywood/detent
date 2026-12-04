@@ -72,13 +72,11 @@ func TestRunAgentTurnFailsForUnrecoveredDeliverableCommandError(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name                        string
-		updates                     []AgentUpdate
-		wantErr                     string
-		wantPullRequestUpdated      bool
-		wantPullRequestHeadPushed   bool
-		wantCITriggerLabelReapplied bool
-		ciTriggerRepository         string
+		name                      string
+		updates                   []AgentUpdate
+		wantErr                   string
+		wantPullRequestUpdated    bool
+		wantPullRequestHeadPushed bool
 	}{
 		{
 			name: "push rejected by GitHub rate limit",
@@ -128,129 +126,12 @@ func TestRunAgentTurnFailsForUnrecoveredDeliverableCommandError(t *testing.T) {
 			},
 		},
 		{
-			name: "streamed no-op combined push does not change head",
-			updates: []AgentUpdate{
-				{Type: AgentUpdateToolStarted, ItemID: "push", Tool: "commandExecution", Delta: "git push origin HEAD && detent hub ci-trigger-label --repository digitaldrywood/detent --pull-request 1212 --label ci:ready"},
-				{Type: AgentUpdateToolOutput, ItemID: "push", Tool: "commandExecution", Delta: "Everything up-to-date"},
-				{Type: AgentUpdateToolCompleted, ItemID: "push", Tool: "commandExecution", Status: "completed", Delta: "label reapplied"},
-				{Type: AgentUpdateTurnCompleted, Status: "completed"},
-			},
-		},
-		{
-			name: "CI trigger label after latest push records delivery",
-			updates: []AgentUpdate{
-				{Type: AgentUpdateToolStarted, ItemID: "push", Tool: "commandExecution", Delta: "git push -u origin HEAD"},
-				{Type: AgentUpdateToolCompleted, ItemID: "push", Tool: "commandExecution", Status: "completed", Delta: "branch pushed"},
-				{Type: AgentUpdateToolStarted, ItemID: "relabel", Tool: "commandExecution", Delta: "detent hub ci-trigger-label --repository digitaldrywood/detent --pull-request 1212 --label-base64 Y2k6cmVhZHk"},
-				{Type: AgentUpdateToolCompleted, ItemID: "relabel", Tool: "commandExecution", Status: "completed", Delta: "label reapplied"},
-				{Type: AgentUpdateTurnCompleted, Status: "completed"},
-			},
-			wantPullRequestHeadPushed:   true,
-			wantCITriggerLabelReapplied: true,
-		},
-		{
-			name: "CI trigger label for another pull request is not accepted",
-			updates: []AgentUpdate{
-				{Type: AgentUpdateToolStarted, ItemID: "push", Tool: "commandExecution", Delta: "git push -u origin HEAD"},
-				{Type: AgentUpdateToolCompleted, ItemID: "push", Tool: "commandExecution", Status: "completed", Delta: "branch pushed"},
-				{Type: AgentUpdateToolStarted, ItemID: "relabel", Tool: "commandExecution", Delta: "detent hub ci-trigger-label --repository digitaldrywood/detent --pull-request 9999 --label ci:ready"},
-				{Type: AgentUpdateToolCompleted, ItemID: "relabel", Tool: "commandExecution", Status: "completed", Delta: "label reapplied"},
-				{Type: AgentUpdateTurnCompleted, Status: "completed"},
-			},
-			wantPullRequestHeadPushed: true,
-		},
-		{
-			name: "CI trigger label for another repository is not accepted",
-			updates: []AgentUpdate{
-				{Type: AgentUpdateToolStarted, ItemID: "push", Tool: "commandExecution", Delta: "git push -u origin HEAD"},
-				{Type: AgentUpdateToolCompleted, ItemID: "push", Tool: "commandExecution", Status: "completed", Delta: "branch pushed"},
-				{Type: AgentUpdateToolStarted, ItemID: "relabel", Tool: "commandExecution", Delta: "detent hub ci-trigger-label --repository digitaldrywood/another --pull-request 1212 --label ci:ready"},
-				{Type: AgentUpdateToolCompleted, ItemID: "relabel", Tool: "commandExecution", Status: "completed", Delta: "label reapplied"},
-				{Type: AgentUpdateTurnCompleted, Status: "completed"},
-			},
-			wantPullRequestHeadPushed: true,
-		},
-		{
-			name: "combined push and CI trigger label records both deliveries",
-			updates: []AgentUpdate{
-				{Type: AgentUpdateToolStarted, ItemID: "push-relabel", Tool: "commandExecution", Delta: "git push -u origin HEAD && detent hub ci-trigger-label --repository digitaldrywood/detent --pull-request 1212 --label ci:ready"},
-				{Type: AgentUpdateToolCompleted, ItemID: "push-relabel", Tool: "commandExecution", Status: "completed", Delta: "branch pushed and label reapplied"},
-				{Type: AgentUpdateTurnCompleted, Status: "completed"},
-			},
-			wantPullRequestHeadPushed:   true,
-			wantCITriggerLabelReapplied: true,
-		},
-		{
-			name: "repository push substring does not invalidate combined delivery order",
-			updates: []AgentUpdate{
-				{Type: AgentUpdateToolStarted, ItemID: "push-relabel", Tool: "commandExecution", Delta: "git push -u origin HEAD && detent hub ci-trigger-label --repository acme/push-service --pull-request 1212 --label ci:ready"},
-				{Type: AgentUpdateToolCompleted, ItemID: "push-relabel", Tool: "commandExecution", Status: "completed", Delta: "branch pushed and label reapplied"},
-				{Type: AgentUpdateTurnCompleted, Status: "completed"},
-			},
-			wantPullRequestHeadPushed:   true,
-			wantCITriggerLabelReapplied: true,
-			ciTriggerRepository:         "acme/push-service",
-		},
-		{
-			name: "push after label in combined command requires fresh reapplication",
-			updates: []AgentUpdate{
-				{Type: AgentUpdateToolStarted, ItemID: "push-relabel-push", Tool: "commandExecution", Delta: "git push -u origin HEAD && detent hub ci-trigger-label --repository digitaldrywood/detent --pull-request 1212 --label ci:ready && git push origin HEAD"},
-				{Type: AgentUpdateToolCompleted, ItemID: "push-relabel-push", Tool: "commandExecution", Status: "completed", Delta: "first branch updated; label reapplied; Everything up-to-date"},
-				{Type: AgentUpdateTurnCompleted, Status: "completed"},
-			},
-			wantPullRequestHeadPushed: true,
-		},
-		{
 			name: "successful no-op push does not report a changed head",
 			updates: []AgentUpdate{
 				{Type: AgentUpdateToolStarted, ItemID: "push", Tool: "commandExecution", Delta: "git push -u origin HEAD"},
 				{Type: AgentUpdateToolCompleted, ItemID: "push", Tool: "commandExecution", Status: "completed", Delta: "Everything up-to-date"},
 				{Type: AgentUpdateTurnCompleted, Status: "completed"},
 			},
-		},
-		{
-			name: "combined push and CI trigger failure remains deliverable error",
-			updates: []AgentUpdate{
-				{Type: AgentUpdateToolStarted, ItemID: "push-relabel", Tool: "commandExecution", Delta: "git push -u origin HEAD && detent hub ci-trigger-label --repository digitaldrywood/detent --pull-request 1212 --label ci:ready"},
-				{Type: AgentUpdateToolCompleted, ItemID: "push-relabel", Tool: "commandExecution", Status: "failed", Delta: "remote: push rejected"},
-				{Type: AgentUpdateTurnCompleted, Status: "completed"},
-			},
-			wantErr: "push rejected",
-		},
-		{
-			name: "combined label failure requires target ref evidence",
-			updates: []AgentUpdate{
-				{Type: AgentUpdateToolStarted, ItemID: "push-relabel", Tool: "commandExecution", Delta: "git push -u origin HEAD && detent hub ci-trigger-label --repository digitaldrywood/detent --pull-request 1212 --label ci:ready"},
-				{Type: AgentUpdateToolCompleted, ItemID: "push-relabel", Tool: "commandExecution", Status: "failed", Delta: "branch pushed; ci-trigger-label: HTTP 500"},
-				{Type: AgentUpdateTurnCompleted, Status: "completed"},
-			},
-			wantErr: "HTTP 500",
-		},
-		{
-			name: "later non-gate label requires configured label reapplication",
-			updates: []AgentUpdate{
-				{Type: AgentUpdateToolStarted, ItemID: "push", Tool: "commandExecution", Delta: "git push -u origin HEAD"},
-				{Type: AgentUpdateToolCompleted, ItemID: "push", Tool: "commandExecution", Status: "completed", Delta: "branch pushed"},
-				{Type: AgentUpdateToolStarted, ItemID: "ready", Tool: "commandExecution", Delta: "detent hub ci-trigger-label --repository digitaldrywood/detent --pull-request 1212 --label ci:ready"},
-				{Type: AgentUpdateToolCompleted, ItemID: "ready", Tool: "commandExecution", Status: "completed", Delta: "ready label reapplied"},
-				{Type: AgentUpdateToolStarted, ItemID: "race", Tool: "commandExecution", Delta: "detent hub ci-trigger-label --repository digitaldrywood/detent --pull-request 1212 --label ci:race"},
-				{Type: AgentUpdateToolCompleted, ItemID: "race", Tool: "commandExecution", Status: "completed", Delta: "race label reapplied"},
-				{Type: AgentUpdateTurnCompleted, Status: "completed"},
-			},
-			wantPullRequestHeadPushed: true,
-		},
-		{
-			name: "push after CI trigger label requires fresh reapplication",
-			updates: []AgentUpdate{
-				{Type: AgentUpdateToolStarted, ItemID: "push-1", Tool: "commandExecution", Delta: "git push -u origin HEAD"},
-				{Type: AgentUpdateToolCompleted, ItemID: "push-1", Tool: "commandExecution", Status: "completed", Delta: "branch pushed"},
-				{Type: AgentUpdateToolStarted, ItemID: "relabel", Tool: "commandExecution", Delta: "detent hub ci-trigger-label --repository digitaldrywood/detent --pull-request 1212 --label ci:ready"},
-				{Type: AgentUpdateToolCompleted, ItemID: "relabel", Tool: "commandExecution", Status: "completed", Delta: "label reapplied"},
-				{Type: AgentUpdateToolStarted, ItemID: "push-2", Tool: "commandExecution", Delta: "git push -u origin HEAD"},
-				{Type: AgentUpdateToolCompleted, ItemID: "push-2", Tool: "commandExecution", Status: "completed", Delta: "branch pushed again"},
-				{Type: AgentUpdateTurnCompleted, Status: "completed"},
-			},
-			wantPullRequestHeadPushed: true,
 		},
 		{
 			name: "unrelated failed test command does not fail delivery",
@@ -265,10 +146,6 @@ func TestRunAgentTurnFailsForUnrecoveredDeliverableCommandError(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			ciTriggerRepository := tt.ciTriggerRepository
-			if ciTriggerRepository == "" {
-				ciTriggerRepository = "digitaldrywood/detent"
-			}
 			prNumber := 1212
 
 			r := &Runner{
@@ -279,11 +156,11 @@ func TestRunAgentTurnFailsForUnrecoveredDeliverableCommandError(t *testing.T) {
 				context.Background(),
 				&toolUpdateAgentBackend{updates: tt.updates},
 				AgentTurnRequest{},
-				RunRequest{Issue: connector.Issue{ID: "issue-1211", Identifier: "digitaldrywood/detent#1211", PRNumber: &prNumber, PRRepository: ciTriggerRepository}},
+				RunRequest{Issue: connector.Issue{ID: "issue-1211", Identifier: "digitaldrywood/detent#1211", PRNumber: &prNumber, PRRepository: "digitaldrywood/detent"}},
 				workspace.Info{},
 				workspace.Issue{},
 				config.Agent{},
-				"ci:ready",
+				"",
 				nil,
 				time.Now(),
 				0,
@@ -311,9 +188,6 @@ func TestRunAgentTurnFailsForUnrecoveredDeliverableCommandError(t *testing.T) {
 			}
 			if execution.result.PullRequestHeadPushed != tt.wantPullRequestHeadPushed {
 				t.Fatalf("PullRequestHeadPushed = %v, want %v", execution.result.PullRequestHeadPushed, tt.wantPullRequestHeadPushed)
-			}
-			if execution.result.CITriggerLabelReapplied != tt.wantCITriggerLabelReapplied {
-				t.Fatalf("CITriggerLabelReapplied = %v, want %v", execution.result.CITriggerLabelReapplied, tt.wantCITriggerLabelReapplied)
 			}
 		})
 	}

@@ -80,7 +80,6 @@ type Config struct {
 
 type Connector struct {
 	localStatus         string
-	triggerLabelDir     string
 	branchMergePolicies map[string]branchMergePolicySnapshot
 	client              *Client
 	repository          pullRequestRepo

@@ -1090,10 +1090,6 @@ func gateAssigns(cfg gate.Config) map[string]any {
 	if effective.CITriggerLabelStaggerSeconds != nil {
 		ciTriggerLabelStaggerSeconds = *effective.CITriggerLabelStaggerSeconds
 	}
-	transientCIRetryLimit := 0
-	if effective.TransientCIRetryLimit != nil {
-		transientCIRetryLimit = *effective.TransientCIRetryLimit
-	}
 	return map[string]any{
 		"kind":                             effective.Kind,
 		"run":                              effective.Run,
@@ -1103,7 +1099,6 @@ func gateAssigns(cfg gate.Config) map[string]any {
 		"automated_review":                 effective.AutomatedReview,
 		"require_automated_review":         requireAutomatedReview(effective),
 		"ci_failure_action":                effective.CIFailureAction,
-		"transient_ci_retry_limit":         transientCIRetryLimit,
 		"validator": map[string]any{
 			"enabled":               effective.Validator.Enabled,
 			"model":                 effective.Validator.Model,

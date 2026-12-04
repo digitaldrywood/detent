@@ -1402,46 +1402,6 @@ func TestConnectorMergePullRequestUsesConfiguredMethod(t *testing.T) {
 	}
 }
 
-func TestConnectorReapplyPullRequestLabelRemovesAndAddsExistingLabel(t *testing.T) {
-	t.Parallel()
-
-	server := newGraphQLTestServer(t, []graphqlTestResponse{
-		{
-			method: http.MethodGet,
-			path:   "/repos/example/repo/issues/42",
-			body:   `{"node_id":"PR_42","number":42,"labels":[{"name":"bug"},{"name":"ci:ready"}]}`,
-		},
-		{
-			method: http.MethodDelete,
-			path:   "/repos/example/repo/issues/42/labels/ci:ready",
-			body:   `[{"name":"bug"}]`,
-		},
-		{
-			method: http.MethodPost,
-			path:   "/repos/example/repo/issues/42/labels",
-			body:   `[{"name":"bug"},{"name":"ci:ready"}]`,
-		},
-	})
-	c := newGitHubTestConnector(t, server, Config{})
-	c.triggerLabelDir = t.TempDir()
-
-	if err := c.ReapplyPullRequestLabel(context.Background(), "example/repo", 42, "ci:ready", 15*time.Second); err != nil {
-		t.Fatalf("ReapplyPullRequestLabel() error = %v", err)
-	}
-
-	requests := server.requests()
-	if got := len(requests); got != 3 {
-		t.Fatalf("request count = %d, want 3", got)
-	}
-	if requests[1]["method"] != http.MethodDelete || requests[2]["method"] != http.MethodPost {
-		t.Fatalf("requests = %#v, want GET, DELETE, POST", requests)
-	}
-	body := requests[2]["body"].(map[string]any)
-	if got := body["labels"]; !reflect.DeepEqual(got, []any{"ci:ready"}) {
-		t.Fatalf("labels body = %#v, want ci:ready", got)
-	}
-}
-
 func TestConnectorHydratePullRequestRefreshesCurrentStatus(t *testing.T) {
 	t.Parallel()
 
@@ -2532,68 +2492,6 @@ func TestConnectorHydratePullRequestPropagatesCIDetailThrottles(t *testing.T) {
 			}
 			if requests := server.requests(); len(requests) != test.wantRequests {
 				t.Fatalf("outbound REST requests = %d, want %d; requests = %#v", len(requests), test.wantRequests, requests)
-			}
-		})
-	}
-}
-
-func TestConnectorRerunPullRequestChecksUsesWorkflowRun(t *testing.T) {
-	t.Parallel()
-
-	server := newGraphQLTestServer(t, []graphqlTestResponse{
-		{method: http.MethodGet, path: "/repos/example/repo/actions/runs/8001", body: `{"id":8001,"status":"completed"}`},
-		{
-			method: http.MethodPost,
-			path:   "/repos/example/repo/actions/runs/8001/rerun-failed-jobs",
-			body:   `{}`,
-		},
-	})
-	c := newGitHubTestConnector(t, server, Config{})
-	prNumber := 42
-	issue := connector.Issue{
-		ID:           "I_kw42",
-		Identifier:   "example/repo#1",
-		PRNumber:     &prNumber,
-		PRRepository: "example/repo",
-	}
-
-	err := c.RerunPullRequestChecks(context.Background(), issue, []connector.PullRequestCheck{{
-		ID:            9001,
-		WorkflowRunID: 8001,
-		Name:          "Checks",
-	}})
-	if err != nil {
-		t.Fatalf("RerunPullRequestChecks() error = %v", err)
-	}
-
-	requests := server.requests()
-	if len(requests) != 2 {
-		t.Fatalf("requests len = %d, want 2", len(requests))
-	}
-	if requests[1]["method"] != http.MethodPost || requests[1]["path"] != "/repos/example/repo/actions/runs/8001/rerun-failed-jobs" {
-		t.Fatalf("request = %#v, want workflow rerun", requests[1])
-	}
-}
-
-func TestConnectorRerunPullRequestChecksDefersActiveWorkflow(t *testing.T) {
-	t.Parallel()
-	for _, status := range []string{"queued", "in_progress", "waiting", ""} {
-		t.Run(status, func(t *testing.T) {
-			t.Parallel()
-			server := newGraphQLTestServer(t, []graphqlTestResponse{
-				{method: http.MethodGet, path: "/repos/example/repo/actions/runs/8001", body: `{"id":8001,"status":"completed"}`},
-				{method: http.MethodGet, path: "/repos/example/repo/actions/runs/8002", body: fmt.Sprintf(`{"id":8002,"status":%q}`, status)},
-			})
-			c := newGitHubTestConnector(t, server, Config{})
-			issue := connector.Issue{Identifier: "example/repo#1", PRNumber: new(42), PRRepository: "example/repo"}
-			err := c.RerunPullRequestChecks(t.Context(), issue, []connector.PullRequestCheck{{ID: 9001, WorkflowRunID: 8001}, {ID: 9002, WorkflowRunID: 8001}, {ID: 9003, WorkflowRunID: 8002}})
-			if !connector.IsRetryable(err) {
-				t.Fatalf("RerunPullRequestChecks() = %v, want retryable deferral", err)
-			}
-			for _, request := range server.requests() {
-				if request["method"] != http.MethodGet {
-					t.Fatalf("rerun submitted before all workflows completed: %v", request)
-				}
 			}
 		})
 	}

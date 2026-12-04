@@ -503,7 +503,6 @@ func TestManagerStartIsolatesProjectDefinitionFailures(t *testing.T) {
 			t.Parallel()
 
 			events := hub.New[project.Event](hub.WithBuffer(4))
-			coordinationStore := &projectCoordinationStore{}
 			manager, err := projectfixture.NewManager(project.ManagerConfig{
 				Projects: []globalconfig.Project{
 					{ID: "invalid", Weight: 1},
@@ -515,7 +514,6 @@ func TestManagerStartIsolatesProjectDefinitionFailures(t *testing.T) {
 					if cfg.ID == "invalid" {
 						return tt.invalidProject(t, cfg, project.Dependencies{
 							Events: events, Runner: blockingRunner{},
-							ScheduleStore: coordinationStore,
 						})
 					}
 					return newManagerTestProject(t, cfg, events)
@@ -544,9 +542,6 @@ func TestManagerStartIsolatesProjectDefinitionFailures(t *testing.T) {
 			valid, ok := manager.Registry().Get("valid")
 			if !ok || !valid.Running() {
 				t.Fatalf("Registry().Get(valid) = %#v, %t, want running project", valid, ok)
-			}
-			if calls := coordinationStore.Calls(); calls != 0 {
-				t.Fatalf("schedule ownership coordination calls = %d, want 0", calls)
 			}
 			if err := valid.Close(); err != nil {
 				t.Fatalf("Close() error = %v", err)

@@ -11,7 +11,6 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/backendcapacity"
 	"github.com/digitaldrywood/detent/internal/connector"
-	"github.com/digitaldrywood/detent/internal/gate"
 	runpkg "github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/telemetry"
@@ -870,9 +869,6 @@ func (o *Orchestrator) completeRecordedInstanceBlockers(ctx context.Context, sta
 				return o.parkPermissionWait(ctx, state, event, running, permissionWaitRecord{Question: action, Kind: "approval_or_input", Source: "terminal_detent_status"})
 			}
 		}
-	}
-	if event.Result.PullRequestHeadPushed && !event.Result.CITriggerLabelReapplied {
-		o.scheduleCITriggerLabel(ctx, issue, gate.Effective(o.cfg.AutoPromote.Gate).RequiredStatusChecks, running.Attempt, true, false)
 	}
 	running.Issue = issue
 	running.DispatchSourceState = issue.State

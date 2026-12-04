@@ -109,7 +109,6 @@ type State struct {
 	mergeRecoveryChecked      map[string]bool
 	mergeSlotAcquisitions     []mergeSlotAcquisition
 	mergeSlotWarnings         map[string]time.Time
-	TransientCheckRetries     map[string]TransientCheckRetry
 	DependencyAutoUnblocks    map[string]DependencyAutoUnblockRecord
 	dependencyUnblockCursor   string
 	dependencyUnblockEarly    bool
@@ -361,16 +360,6 @@ type RetryWait struct {
 	WorkspaceDestroyCount int
 }
 
-type TransientCheckRetry struct {
-	IssueID       string
-	HeadSHA       string
-	CheckName     string
-	CheckID       int64
-	WorkflowRunID int64
-	Attempts      int
-	RetriedAt     time.Time
-}
-
 type DependencyAutoUnblockRecord struct {
 	BlockerSet  string
 	UnblockedAt time.Time
@@ -424,7 +413,6 @@ func newState(cfg Config) State {
 		Retry:                    map[string]Retry{},
 		MergeTimings:             map[string]MergeTiming{},
 		mergeSlotWarnings:        map[string]time.Time{},
-		TransientCheckRetries:    map[string]TransientCheckRetry{},
 		DependencyAutoUnblocks:   map[string]DependencyAutoUnblockRecord{},
 		BudgetRefusals:           map[string]BudgetRefusal{},
 		PriorAttempts:            map[string]runpkg.PriorAttempt{},
@@ -528,7 +516,6 @@ func (s State) clone() State {
 		mergeRecoveryChecked:    maps.Clone(s.mergeRecoveryChecked),
 		mergeSlotAcquisitions:   append([]mergeSlotAcquisition(nil), s.mergeSlotAcquisitions...),
 		mergeSlotWarnings:       maps.Clone(s.mergeSlotWarnings),
-		TransientCheckRetries:   maps.Clone(s.TransientCheckRetries),
 		DependencyAutoUnblocks:  maps.Clone(s.DependencyAutoUnblocks),
 		dependencyUnblockCursor: s.dependencyUnblockCursor,
 		dependencyUnblockEarly:  s.dependencyUnblockEarly,
@@ -662,7 +649,6 @@ func cloneAutoPromoteConfig(cfg AutoPromoteConfig) AutoPromoteConfig {
 func cloneGateConfig(cfg gate.Config) gate.Config {
 	cfg.RequiredStatusChecks = append([]string(nil), cfg.RequiredStatusChecks...)
 	cfg.RequireAutomatedReview = cloneBoolPointer(cfg.RequireAutomatedReview)
-	cfg.TransientCIRetryLimit = cloneIntPointer(cfg.TransientCIRetryLimit)
 	cfg.Validator.BlockOn = append([]string(nil), cfg.Validator.BlockOn...)
 	cfg.Validator.MaxInlineDiffBytes = cloneIntPointer(cfg.Validator.MaxInlineDiffBytes)
 	cfg.Artifact.PassStatuses = append([]string(nil), cfg.Artifact.PassStatuses...)
