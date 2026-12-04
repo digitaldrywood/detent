@@ -117,11 +117,11 @@ type ConversationService struct {
 	// conversation. It is woken after a control committed.
 	Controls ConversationControlRouter
 	// settle stops the settle sweep; settled waits for it to exit.
-	Settle           chan struct{}
-	Settled          chan struct{}
-	SettleCancel     context.CancelFunc
-	SettleTicks      <-chan time.Time
-	StopSettleTicker func()
+	Settle                  chan struct{}
+	Settled                 chan struct{}
+	SettleCancel            context.CancelFunc
+	SettleTicks             <-chan time.Time
+	StopSettleTicker        func()
 	lifecycleMu             sync.Mutex
 	lifecycleCursors        map[string]string
 	attachmentReclaimCursor conversationstore.AttachmentReclaimCursor
