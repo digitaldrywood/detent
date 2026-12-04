@@ -2,6 +2,7 @@ package workitemchange
 
 import (
 	"context"
+	"errors"
 
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
@@ -88,6 +89,9 @@ func (s *Service) ReadPage(ctx context.Context, scope hubapi.Scope, issue *track
 			return hubapi.WorkItemStorageUnavailable()
 		}
 		page, err := reader.BoardItem(ctx, scope.Project, issue.WorkItemID)
+		if errors.Is(err, corestore.ErrNotFound) {
+			return hubapi.WorkItemStorageUnavailable()
+		}
 		if err != nil {
 			return err
 		}
