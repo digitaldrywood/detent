@@ -316,7 +316,8 @@ func (m *Maintainer) maintainHealthRunner(ctx context.Context, organization trac
 		return err
 	}
 	projects := []RateProject{}
-	complete := true
+	capacityComplete := true
+	attemptsComplete := true
 	var failures []error
 	for _, id := range runner.Projects {
 		value, err := m.ReadProjectSource(ctx, organization, tracker.ProjectID(id), runner.ID, now)
@@ -325,22 +326,45 @@ func (m *Maintainer) maintainHealthRunner(ctx context.Context, organization trac
 		}
 		if err != nil {
 			failures = append(failures, err)
-			complete = false
+			capacityComplete = false
+			attemptsComplete = false
 			continue
 		}
 		if !value.CapacityKnown || !value.AttemptsKnown || value.Rate.ResidencePartial {
-			complete = false
+			capacityComplete = false
+		}
+		if !value.AttemptsKnown {
+			attemptsComplete = false
 		}
 		value.Rate.Attempts = slices.DeleteFunc(value.Rate.Attempts, func(attempt RateAttempt) bool { return attempt.Runner != runner.ID })
 		value.Rate.Runners = slices.DeleteFunc(value.Rate.Runners, func(selected Runner) bool { return selected.ID != runner.ID })
 		projects = append(projects, value.Rate)
 	}
-	if complete {
-		values := EvaluateRates(now, projects)
-		values = slices.DeleteFunc(values, func(finding Finding) bool {
-			return finding.Subject.Kind != "runner" || finding.Subject.ID != runner.ID
-		})
-		scope.Fingerprints = map[string]bool{healthFingerprint("runner_setup_failures", "runner", runner.ID): true, healthFingerprint("capacity_starvation", "runner", runner.ID): true}
+	setupFingerprint := healthFingerprint("runner_setup_failures", "runner", runner.ID)
+	capacityFingerprint := healthFingerprint("capacity_starvation", "runner", runner.ID)
+	values := []Finding{}
+	fingerprints := map[string]bool{}
+	if capacityComplete {
+		for _, finding := range EvaluateRates(now, projects) {
+			if finding.Subject.Kind == "runner" && finding.Subject.ID == runner.ID {
+				values = append(values, finding)
+			}
+		}
+		fingerprints[setupFingerprint] = true
+		fingerprints[capacityFingerprint] = true
+	} else {
+		for _, finding := range RunnerSetupFindings(now, projects) {
+			if finding.Subject.Kind == "runner" && finding.Subject.ID == runner.ID {
+				values = append(values, finding)
+				fingerprints[setupFingerprint] = true
+			}
+		}
+		if attemptsComplete {
+			fingerprints[setupFingerprint] = true
+		}
+	}
+	if len(fingerprints) > 0 {
+		scope.Fingerprints = fingerprints
 		if err := m.PublishEvaluationScope(ctx, organization, now, values, scope); err != nil {
 			failures = append(failures, err)
 		}
@@ -626,7 +650,7 @@ func (m *Maintainer) ReadProjectSource(ctx context.Context, organization tracker
 		if err := attemptErrors[index]; err != nil {
 			return ProjectSource{}, fmt.Errorf("read health attempt: %w", err)
 		}
-		a := RateAttempt{ID: row.ID, Item: string(row.WorkItemID), Status: row.Status, Started: row.StartedAt, At: row.UpdatedAt, Runner: attemptValues[index].RunnerID, Cost: usage[row.ID]}
+		a := RateAttempt{ID: row.ID, EventID: row.Event.ID, Item: string(row.WorkItemID), Status: row.Status, Started: row.StartedAt, At: row.UpdatedAt, Runner: attemptValues[index].RunnerID, Cost: usage[row.ID]}
 		m.deps.ApplyHealthAttemptData(&a, attemptValues[index])
 		if a.Runner == "" {
 			a.Runner = missingRunner[row.ID]
@@ -821,6 +845,7 @@ func (m *Maintainer) maintainHealthProject(ctx context.Context, organization tra
 			findings = append(findings, finding)
 			scope.Fingerprints[finding.Fingerprint] = true
 		}
+		scope.Fingerprints[healthFingerprint("runner_setup_failures", "project", p.ID)] = true
 		for _, issue := range residence.Issues {
 			for _, signal := range []string{"retry_storm", "recovery_loop", "unproductive_attempts"} {
 				scope.Fingerprints[healthFingerprint(signal, "work_item", string(issue.WorkItemID))] = true
@@ -838,6 +863,12 @@ func (m *Maintainer) maintainHealthProject(ctx context.Context, organization tra
 			}
 		}
 	} else {
+		for _, finding := range RunnerSetupFindings(now, []RateProject{rate}) {
+			if finding.Subject.Kind == "project" && finding.Subject.ID == p.ID {
+				findings = append(findings, finding)
+				scope.Fingerprints[finding.Fingerprint] = true
+			}
+		}
 		for _, signal := range []string{"retry_storm", "recovery_loop", "unproductive_attempts", "activity_without_delivery", "conflict_burn", "throughput_collapse", "stalled_active_item"} {
 			gaps = append(gaps, BaselineUnavailable{Project: p.ID, Signal: signal})
 		}

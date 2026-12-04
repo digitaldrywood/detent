@@ -47,12 +47,12 @@ const (
 )
 
 type RateAttempt struct {
-	ID, Item, Status, Signature, Recovery, LandingKey, Runner string
-	At, Heartbeat, Started                                    time.Time
-	Session, Stage, SourceVersion                             string
-	Cost                                                      float64
-	Landing, Conflict, Landed, InstanceSetupFailure           bool
-	LandingAt                                                 time.Time
+	ID, EventID, Item, Status, Signature, Recovery, LandingKey, Runner string
+	At, Heartbeat, Started                                             time.Time
+	Session, Stage, SourceVersion                                      string
+	Cost                                                               float64
+	Landing, Conflict, Landed, InstanceSetupFailure                    bool
+	LandingAt                                                          time.Time
 }
 
 type ItemCost struct {
@@ -320,39 +320,214 @@ func healthRetryFindings(now time.Time, p RateProject, b RateBaseline) []Finding
 // project it serves. These failures are attributed to the instance and held by
 // the instance cooldown, so they need no baseline: any runner repeating them is
 // unhealthy until its operator repairs the host.
+type setupAttemptEntry struct {
+	project string
+	attempt RateAttempt
+}
+
+func setupFailureStage(stage string) string {
+	switch stage {
+	case "pre_provider", "workspace_preparation", "review", "review_publication":
+		return stage
+	case "":
+		return "pre_provider"
+	default:
+		return healthFailureStage(stage)
+	}
+}
+
+func setupFailureKey(a RateAttempt) string {
+	if a.Signature != "" {
+		return a.Signature
+	}
+	if a.Stage != "" {
+		return a.Stage
+	}
+	return "runner_setup"
+}
+
+func isSetupRecoveryAttempt(a RateAttempt) bool {
+	if a.InstanceSetupFailure {
+		return false
+	}
+	return a.Status == "succeeded" || a.Landed || a.SourceVersion != ""
+}
+
+func qualifyingSetupEntries(entries []setupAttemptEntry, lastRecovery time.Time) []setupAttemptEntry {
+	groups := map[string][]setupAttemptEntry{}
+	keys := []string{}
+	for _, entry := range entries {
+		a := entry.attempt
+		if !a.InstanceSetupFailure || !lastRecovery.IsZero() && !a.At.After(lastRecovery) {
+			continue
+		}
+		key := setupFailureKey(a)
+		if _, seen := groups[key]; !seen {
+			keys = append(keys, key)
+		}
+		groups[key] = append(groups[key], entry)
+	}
+	qualifying := []setupAttemptEntry{}
+	for _, key := range keys {
+		if len(groups[key]) >= healthSetupFailureCount {
+			qualifying = append(qualifying, groups[key]...)
+		}
+	}
+	slices.SortFunc(qualifying, func(a, b setupAttemptEntry) int {
+		if order := a.attempt.At.Compare(b.attempt.At); order != 0 {
+			return order
+		}
+		return cmp.Compare(a.attempt.ID, b.attempt.ID)
+	})
+	return qualifying
+}
+
+func buildSetupFailureEvidence(entries []setupAttemptEntry, extraCounts map[string]int) Evidence {
+	evidence := Evidence{Counts: map[string]int{"failures_1h": len(entries)}}
+	for k, v := range extraCounts {
+		evidence.Counts[k] = v
+	}
+	workItems := []string{}
+	for _, entry := range entries {
+		a := entry.attempt
+		if a.ID != "" {
+			evidence.AttemptIDs = append(evidence.AttemptIDs, a.ID)
+		}
+		if a.EventID != "" {
+			evidence.EventIDs = append(evidence.EventIDs, a.EventID)
+		}
+		if a.Item != "" {
+			workItems = append(workItems, a.Item)
+		}
+		if a.Signature != "" {
+			evidence.Signatures = append(evidence.Signatures, a.Signature)
+		}
+	}
+	slices.Sort(workItems)
+	workItems = slices.Compact(workItems)
+	if len(workItems) > 0 {
+		evidence.WorkItemIDs = workItems
+		evidence.Counts["affected_items"] = len(workItems)
+	}
+	slices.Sort(evidence.Signatures)
+	evidence.Signatures = slices.Compact(evidence.Signatures)
+	if len(entries) > 0 {
+		firstAt := entries[0].attempt.At
+		latest := entries[len(entries)-1].attempt
+		stage := setupFailureStage(latest.Stage)
+		evidence.Reason = stage
+		evidence.Productivity = &ProductivityEvidence{
+			WindowFrom:         firstAt,
+			WindowTo:           latest.At,
+			LatestFailureStage: stage,
+		}
+	}
+	return evidence
+}
+
 func RunnerSetupFindings(now time.Time, projects []RateProject) []Finding {
-	attempts, served := map[string][]RateAttempt{}, map[string][]string{}
+	windowFrom := now.Add(-healthShortWindow)
+	byRunner := map[string][]setupAttemptEntry{}
+	runnerRecovery := map[string]time.Time{}
 	runners := []string{}
 	for _, p := range projects {
 		for _, a := range p.Attempts {
-			if !a.InstanceSetupFailure || a.Runner == "" || !healthInWindow(a.At, now.Add(-healthShortWindow), now) {
+			if a.Runner == "" || !healthInWindow(a.At, windowFrom, now) {
 				continue
 			}
-			if _, seen := attempts[a.Runner]; !seen {
+			if isSetupRecoveryAttempt(a) {
+				if a.At.After(runnerRecovery[a.Runner]) {
+					runnerRecovery[a.Runner] = a.At
+				}
+				continue
+			}
+			if !a.InstanceSetupFailure {
+				continue
+			}
+			if _, seen := byRunner[a.Runner]; !seen {
 				runners = append(runners, a.Runner)
 			}
-			attempts[a.Runner] = append(attempts[a.Runner], a)
-			if !slices.Contains(served[a.Runner], p.ID) {
-				served[a.Runner] = append(served[a.Runner], p.ID)
-			}
+			byRunner[a.Runner] = append(byRunner[a.Runner], setupAttemptEntry{project: p.ID, attempt: a})
 		}
 	}
 	out := []Finding{}
+	reportedRunners := map[string]bool{}
 	for _, runner := range runners {
-		failed := attempts[runner]
-		if len(failed) < healthSetupFailureCount {
+		qualifying := qualifyingSetupEntries(byRunner[runner], runnerRecovery[runner])
+		if len(qualifying) < healthSetupFailureCount {
 			continue
 		}
-		evidence := Evidence{Counts: map[string]int{"failures_1h": len(failed)}}
-		for _, a := range failed {
-			evidence.AttemptIDs = append(evidence.AttemptIDs, a.ID)
-			if a.Signature != "" {
-				evidence.Signatures = append(evidence.Signatures, a.Signature)
+		served := []string{}
+		for _, entry := range qualifying {
+			if !slices.Contains(served, entry.project) {
+				served = append(served, entry.project)
 			}
 		}
-		slices.Sort(evidence.Signatures)
-		evidence.Signatures = slices.Compact(evidence.Signatures)
-		out = append(out, NewFinding("runner_setup_failures", "instance", "runner", runner, "Workspace setup on this runner keeps failing before the provider starts.", "The runner operator checks the workspace hook output and the runner's repository credential.", served[runner], evidence))
+		slices.Sort(served)
+		evidence := buildSetupFailureEvidence(qualifying, nil)
+		out = append(out, NewFinding("runner_setup_failures", "instance", "runner", runner, "Workspace setup on this runner keeps failing before the provider starts.", "The runner operator checks the workspace hook output and the runner's repository credential.", served, evidence))
+		reportedRunners[runner] = true
+	}
+	for _, p := range projects {
+		var projectRecovery time.Time
+		var projectEntries []setupAttemptEntry
+		for _, a := range p.Attempts {
+			if !healthInWindow(a.At, windowFrom, now) {
+				continue
+			}
+			if isSetupRecoveryAttempt(a) {
+				if a.At.After(projectRecovery) {
+					projectRecovery = a.At
+				}
+				continue
+			}
+			if a.InstanceSetupFailure && a.Runner != "" {
+				projectEntries = append(projectEntries, setupAttemptEntry{project: p.ID, attempt: a})
+			}
+		}
+		qualifying := qualifyingSetupEntries(projectEntries, projectRecovery)
+		if len(qualifying) < healthSetupFailureCount {
+			continue
+		}
+		groups := map[string][]setupAttemptEntry{}
+		keys := []string{}
+		for _, entry := range qualifying {
+			key := setupFailureKey(entry.attempt)
+			if _, seen := groups[key]; !seen {
+				keys = append(keys, key)
+			}
+			groups[key] = append(groups[key], entry)
+		}
+		crossMachine := []setupAttemptEntry{}
+		affectedRunners := map[string]bool{}
+		for _, key := range keys {
+			group := groups[key]
+			groupRunners := map[string]bool{}
+			anyReported := false
+			for _, entry := range group {
+				groupRunners[entry.attempt.Runner] = true
+				if reportedRunners[entry.attempt.Runner] {
+					anyReported = true
+				}
+			}
+			if len(groupRunners) >= 2 && !anyReported {
+				crossMachine = append(crossMachine, group...)
+				for r := range groupRunners {
+					affectedRunners[r] = true
+				}
+			}
+		}
+		if len(crossMachine) < healthSetupFailureCount {
+			continue
+		}
+		slices.SortFunc(crossMachine, func(a, b setupAttemptEntry) int {
+			if order := a.attempt.At.Compare(b.attempt.At); order != 0 {
+				return order
+			}
+			return cmp.Compare(a.attempt.ID, b.attempt.ID)
+		})
+		evidence := buildSetupFailureEvidence(crossMachine, map[string]int{"affected_runners": len(affectedRunners)})
+		out = append(out, NewFinding("runner_setup_failures", "instance", "project", p.ID, "Workspace setup keeps failing across runners before the provider starts.", "The runner operator checks the workspace hook output and repository credentials across affected runners.", []string{p.ID}, evidence))
 	}
 	return out
 }
