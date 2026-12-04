@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
@@ -408,5 +409,29 @@ func testRepeatedPreStartAndReviewSetupRefusals(t *testing.T) {
 	}
 	if strings.Contains(agent.prompt, "Repeated fenced pre-start or review-setup refusal") {
 		t.Fatalf("approved validator review on current head should clear review-setup loop summary:\n%s", agent.prompt)
+	}
+
+	refusalTime := time.Date(2026, 12, 4, 15, 0, 0, 0, time.UTC)
+	execution.recovery = tracker.NativeRecovery{
+		StartRefusals: []tracker.NativeStartRefusalReceipt{
+			{EvidenceID: "dispatch_refusal:org_1:prj_1:lease_1:1", RunnerID: "runner_1", Stage: tracker.StartRefusalStageDispatch, Signature: "memory_pressure_high", Generation: 1, RefusedAt: refusalTime},
+			{EvidenceID: "dispatch_refusal:org_1:prj_1:lease_1:1", RunnerID: "runner_1", Stage: tracker.StartRefusalStageDispatch, Signature: "memory_pressure_high", Generation: 1, RefusedAt: refusalTime},
+		},
+	}
+	if _, _, err := r.assessRound(t.Context(), execution, req, ws, workspace.Info{}, workspace.Issue{}, "implement", "", RunResult{}, nil, true); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(agent.prompt, "Repeated fenced pre-start or review-setup refusal") {
+		t.Fatalf("replayed single start refusal should not trigger repeated refusal summary:\n%s", agent.prompt)
+	}
+
+	execution.recovery.StartRefusals = append(execution.recovery.StartRefusals, tracker.NativeStartRefusalReceipt{
+		EvidenceID: "dispatch_refusal:org_1:prj_1:lease_2:2", RunnerID: "runner_1", Stage: tracker.StartRefusalStageDispatch, Signature: "memory_pressure_high", Generation: 2, RefusedAt: refusalTime.Add(time.Minute),
+	})
+	if _, _, err := r.assessRound(t.Context(), execution, req, ws, workspace.Info{}, workspace.Issue{}, "implement", "", RunResult{}, nil, true); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(agent.prompt, "Repeated fenced pre-start or review-setup refusal (dispatch|start_refusal|memory_pressure_high) across 2 distinct attempts (dispatch_refusal:org_1:prj_1:lease_1:1, dispatch_refusal:org_1:prj_1:lease_2:2).") {
+		t.Fatalf("round prompt did not surface repeated zero-attempt start refusals:\n%s", agent.prompt)
 	}
 }

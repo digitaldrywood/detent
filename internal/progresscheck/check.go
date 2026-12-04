@@ -62,6 +62,14 @@ type Receipt struct {
 	Detail  string `json:"detail,omitempty"`
 }
 
+type StartRefusal struct {
+	ID         string `json:"id"`
+	Stage      string `json:"stage"`
+	Signature  string `json:"signature"`
+	Instance   string `json:"instance,omitempty"`
+	Generation int64  `json:"generation,omitempty"`
+}
+
 type Comment struct {
 	ID       string `json:"id"`
 	Revision string `json:"revision"`
@@ -81,6 +89,7 @@ type Request struct {
 	Instance         string            `json:"instance"`
 	InstanceVersion  string            `json:"instance_version,omitempty"`
 	Attempts         []Attempt         `json:"attempts"`
+	StartRefusals    []StartRefusal    `json:"start_refusals,omitempty"`
 	Receipts         []Receipt         `json:"receipts"`
 	Comments         []Comment         `json:"comments"`
 	AvailableSteps   []string          `json:"available_steps"`
@@ -125,6 +134,9 @@ type Record struct {
 }
 
 func (request Request) NeedsCheck() bool {
+	if _, ids := unresolvedRepeatedStartRefusal(request.StartRefusals); len(ids) >= 2 {
+		return true
+	}
 	if len(request.Attempts) == 0 {
 		return false
 	}
@@ -215,12 +227,48 @@ func leaseReleaseReason(errText string) string {
 }
 
 func isOrdinaryReleaseReason(reason string) bool {
-	switch reason {
-	case "", "cancelled", "canceled", "released", "completed", "orchestrator_release", "dispatch_deferred", "waiting", "operator_stop", "shutdown", "checkpointed", "verified recovery source", "source recapture verified":
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case "", "completed", "cancelled", "canceled", "failed", "interrupted", "operator_stopped", "operator_stop", "released", "orchestrator_release", "waiting", "lost", "checkpointed", "dispatch_deferred", "shutdown", "verified recovery source", "source recapture verified":
 		return true
 	default:
 		return false
 	}
+}
+
+func (r StartRefusal) Key() (string, bool) {
+	stage := strings.ToLower(strings.TrimSpace(r.Stage))
+	signature := strings.ToLower(strings.TrimSpace(r.Signature))
+	if stage == "" || signature == "" || isOrdinaryReleaseReason(signature) {
+		return "", false
+	}
+	return stage + "|start_refusal|" + signature, true
+}
+
+func unresolvedRepeatedStartRefusal(refusals []StartRefusal) (string, []string) {
+	seenIDs := make(map[string]bool, len(refusals))
+	counts := make(map[string][]string)
+	var order []string
+	for _, refusal := range refusals {
+		if refusal.ID == "" || seenIDs[refusal.ID] {
+			continue
+		}
+		seenIDs[refusal.ID] = true
+		key, ok := refusal.Key()
+		if !ok {
+			continue
+		}
+		if len(counts[key]) == 0 {
+			order = append(order, key)
+		}
+		counts[key] = append(counts[key], refusal.ID)
+	}
+	for i := len(order) - 1; i >= 0; i-- {
+		key := order[i]
+		if ids := counts[key]; len(ids) >= 2 {
+			return key, ids
+		}
+	}
+	return "", nil
 }
 
 func isPreStartOrReviewSetupStep(step string) bool {
@@ -424,7 +472,7 @@ func encodeRequest(request Request) ([]byte, error) {
 	if request.ProjectID == "" || request.IssueID == "" || request.PolicyID == "" || request.EvidenceRevision == "" {
 		return nil, errors.New("progress request requires project, issue, policy and evidence revision")
 	}
-	if len(request.Attempts) == 0 || len(request.Attempts) > MaxAttempts || len(request.Receipts) > MaxReceipts || len(request.Comments) > MaxComments || len(request.AvailableSteps) == 0 || len(request.AvailableSteps) > MaxReceipts {
+	if (len(request.Attempts) == 0 && len(request.StartRefusals) == 0) || len(request.Attempts) > MaxAttempts || len(request.StartRefusals) > MaxReceipts || len(request.Receipts) > MaxReceipts || len(request.Comments) > MaxComments || len(request.AvailableSteps) == 0 || len(request.AvailableSteps) > MaxReceipts {
 		return nil, errors.New("progress request evidence count outside bounds")
 	}
 	ids := make(map[string]bool)
@@ -438,6 +486,15 @@ func encodeRequest(request Request) ([]byte, error) {
 		default:
 			return nil, errors.New("progress request contains nonterminal attempt")
 		}
+	}
+	for _, refusal := range request.StartRefusals {
+		if refusal.ID == "" || ids[refusal.ID] {
+			return nil, errors.New("progress start refusals require unique evidence IDs")
+		}
+		if strings.TrimSpace(refusal.Stage) == "" || strings.TrimSpace(refusal.Signature) == "" {
+			return nil, errors.New("progress start refusals require stage and signature")
+		}
+		ids[refusal.ID] = true
 	}
 	for _, receipt := range request.Receipts {
 		if receipt.ID == "" || ids[receipt.ID] {
@@ -566,6 +623,9 @@ func (request Request) evidenceIDs() map[string]bool {
 	known := make(map[string]bool)
 	for _, attempt := range request.Attempts {
 		known[attempt.ID] = true
+	}
+	for _, refusal := range request.StartRefusals {
+		known[refusal.ID] = true
 	}
 	for _, receipt := range request.Receipts {
 		known[receipt.ID] = true

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/securityaudit"
@@ -250,12 +251,20 @@ func TestNativePreStartAndReviewSetupRefusals(t *testing.T) {
 		}
 	}
 
+	startRefusal := func(id, runner, stage, sig string, gen tracker.FencingToken, at time.Time) tracker.NativeStartRefusalReceipt {
+		return tracker.NativeStartRefusalReceipt{
+			EvidenceID: id, RunnerID: runner, Stage: stage, Signature: sig, Generation: gen, RefusedAt: at,
+		}
+	}
+	baseTime := time.Date(2026, 12, 4, 15, 0, 0, 0, time.UTC)
+
 	for _, test := range []struct {
-		name     string
-		recovery tracker.NativeRecovery
-		want     bool
-		wantStep string
-		wantIDs  int
+		name             string
+		recovery         tracker.NativeRecovery
+		want             bool
+		wantStep         string
+		wantIDs          int
+		wantStartRefusal int
 	}{
 		{
 			name: "ordinary cancellations and scheduling deferrals do not trigger check",
@@ -269,6 +278,62 @@ func TestNativePreStartAndReviewSetupRefusals(t *testing.T) {
 				},
 			},
 			want: false, wantIDs: 5,
+		},
+		{
+			name: "operator_stopped failed interrupted and lost pre-provider releases do not trigger check",
+			recovery: tracker.NativeRecovery{
+				Attempts: []tracker.NativeAttempt{
+					preStartRefusal("att-1", "machine-a", "operator_stopped"),
+					preStartRefusal("att-2", "machine-a", "operator_stopped"),
+					preStartRefusal("att-3", "machine-a", "failed"),
+					preStartRefusal("att-4", "machine-a", "failed"),
+					preStartRefusal("att-5", "machine-a", "interrupted"),
+					preStartRefusal("att-6", "machine-a", "interrupted"),
+					preStartRefusal("att-7", "machine-a", "lost"),
+					preStartRefusal("att-8", "machine-a", "lost"),
+				},
+			},
+			want: false, wantIDs: 8,
+		},
+		{
+			name: "zero-attempt repeated fenced start refusals trigger check",
+			recovery: tracker.NativeRecovery{
+				StartRefusals: []tracker.NativeStartRefusalReceipt{
+					startRefusal("dispatch_refusal:org_1:prj_1:lease_2:2", "runner_1", tracker.StartRefusalStageDispatch, "memory_pressure_high", 2, baseTime.Add(2*time.Minute)),
+					startRefusal("dispatch_refusal:org_1:prj_1:lease_1:1", "runner_1", tracker.StartRefusalStageDispatch, "memory_pressure_high", 1, baseTime.Add(time.Minute)),
+				},
+			},
+			want: true, wantIDs: 0, wantStartRefusal: 2,
+		},
+		{
+			name: "zero-attempt single or replayed fenced start refusal does not trigger check",
+			recovery: tracker.NativeRecovery{
+				StartRefusals: []tracker.NativeStartRefusalReceipt{
+					startRefusal("dispatch_refusal:org_1:prj_1:lease_1:1", "runner_1", tracker.StartRefusalStageDispatch, "memory_pressure_high", 1, baseTime.Add(time.Minute)),
+					startRefusal("dispatch_refusal:org_1:prj_1:lease_1:1", "runner_1", tracker.StartRefusalStageDispatch, "memory_pressure_high", 1, baseTime.Add(time.Minute)),
+				},
+			},
+			want: false, wantIDs: 0, wantStartRefusal: 1,
+		},
+		{
+			name: "later productive attempt resolves prior fenced start refusals",
+			recovery: tracker.NativeRecovery{
+				StartRefusals: []tracker.NativeStartRefusalReceipt{
+					startRefusal("dispatch_refusal:org_1:prj_1:lease_1:1", "runner_1", tracker.StartRefusalStageDispatch, "memory_pressure_high", 1, baseTime.Add(time.Minute)),
+					startRefusal("dispatch_refusal:org_1:prj_1:lease_2:2", "runner_1", tracker.StartRefusalStageDispatch, "memory_pressure_high", 2, baseTime.Add(2*time.Minute)),
+				},
+				Attempts: []tracker.NativeAttempt{
+					{
+						Status: "succeeded",
+						NativeRunData: tracker.NativeRunData{
+							AttemptID: "att-1", FencingToken: 3, Outcome: "succeeded",
+							Identity:     &tracker.NativeExecutionIdentity{Role: "implement"},
+							Finalization: &tracker.NativeFinalization{Changed: true, BaseSHA: baseSHA, HeadSHA: head1SHA},
+						},
+					},
+				},
+			},
+			want: false, wantIDs: 1, wantStartRefusal: 0,
 		},
 		{
 			name: "single pre-start reservation refusal does not trigger check",
@@ -385,6 +450,9 @@ func TestNativePreStartAndReviewSetupRefusals(t *testing.T) {
 			if len(request.Attempts) != test.wantIDs {
 				t.Fatalf("len(Attempts)=%d, want %d", len(request.Attempts), test.wantIDs)
 			}
+			if len(request.StartRefusals) != test.wantStartRefusal {
+				t.Fatalf("len(StartRefusals)=%d, want %d", len(request.StartRefusals), test.wantStartRefusal)
+			}
 			if got := request.NeedsCheck(); got != test.want {
 				t.Fatalf("NeedsCheck()=%v, want %v", got, test.want)
 			}
@@ -402,4 +470,18 @@ func TestNativePreStartAndReviewSetupRefusals(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("non-terminal request without repeated refusal omits version validation receipt for ID stability", func(t *testing.T) {
+		recovery := tracker.NativeRecovery{
+			Issue:        tracker.NativeIssue{NativeReference: tracker.NativeReference{ProjectID: "example-project", WorkItemID: "example-issue", Revision: 1}},
+			ChangeDetail: publishedDetail(head1SHA),
+			Attempts:     []tracker.NativeAttempt{{Status: "failed", NativeRunData: tracker.NativeRunData{AttemptID: "att-1", Outcome: "failed"}}},
+		}
+		request := NativeRequest(recovery, policyID, "machine-a")
+		for _, receipt := range request.Receipts {
+			if receipt.ID == "ver_1:validation" {
+				t.Fatalf("unexpected version validation receipt on non-refusal request: %+v", request.Receipts)
+			}
+		}
+	})
 }

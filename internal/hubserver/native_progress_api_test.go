@@ -1187,6 +1187,136 @@ func TestNativeProgressRepeatedPreStartAndReviewSetupRefusals(t *testing.T) {
 		}
 	})
 
+	t.Run("zero-attempt fenced reservation refusals publish one diagnosis and ignore replayed receipt or ordinary release", func(t *testing.T) {
+		f := newDispatchGuardFixtureWithAdmin(t, postgresStartupTemplate.Template.Database(t))
+		scope := analyticsTestScope(t, f.nativeFixture)
+		if err := f.service.config.TenantRepository.WriteTenant(t.Context(), scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+			project, err := w.ProjectRecord(t.Context(), scope.Project)
+			if err != nil {
+				return err
+			}
+			project.States = append(project.States, tracker.NativeState{Name: "Backlog", Transitions: []string{"Todo"}})
+			_, err = w.UpdateProjectRecord(t.Context(), project)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		f.release(t)
+		createResp := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items", testHubAdminToken, tracker.CreateIssue{
+			Mutation: tracker.Mutation{IdempotencyKey: "zero-attempt-refusal-item"},
+			Title:    "Zero-attempt refusal target",
+			Body:     issueContractTestSections,
+			State:    "Todo",
+		})
+		requireNativeStatus(t, createResp, http.StatusOK)
+		var fresh tracker.NativeIssue
+		decodeHubResponse(t, createResp, &fresh)
+		f.issue = fresh
+
+		admin := hostedPostgresAdmin(t, f.service)
+		path := f.base + "/work-items/" + string(f.issue.WorkItemID)
+		params := url.Values{"policy": {f.policy}, "instance": {string(f.runner.binding.MachineID)}}
+		readView := func() nativeProgressView {
+			response := performHubAPIRequest(t, f.service, http.MethodGet, path+"/progress?"+params.Encode(), f.worker, nil)
+			requireNativeStatus(t, response, http.StatusOK)
+			var view nativeProgressView
+			decodeHubResponse(t, response, &view)
+			return view
+		}
+		releaseWith := func(lease tracker.NativeLease, reason string, refusal *tracker.NativePreStartRefusal) {
+			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/leases/"+string(lease.ID)+"/release", f.worker, tracker.NativeLeaseMutation{
+				FencingToken: lease.FencingToken, Reason: reason, PreStartRefusal: refusal,
+			}), http.StatusNoContent)
+		}
+
+		f.claim(t, false)
+		lease1 := f.lease
+		refusal1 := &tracker.NativePreStartRefusal{Stage: tracker.StartRefusalStageDispatch, Signature: "memory_pressure_high", RefusedAt: f.now}
+		releaseWith(lease1, "released", refusal1)
+		releaseWith(lease1, "released", refusal1)
+
+		f.claim(t, false)
+		releaseWith(f.lease, "cancelled", nil)
+
+		f.claim(t, false)
+		lease2 := f.lease
+		beforeRepeat := readView()
+		if len(beforeRepeat.Request.Attempts) != 0 {
+			t.Fatalf("expected zero attempts, got %+v", beforeRepeat.Request.Attempts)
+		}
+		if len(beforeRepeat.Request.StartRefusals) != 1 {
+			t.Fatalf("expected 1 distinct start refusal after replay and ordinary release, got %+v", beforeRepeat.Request.StartRefusals)
+		}
+		if beforeRepeat.Request.NeedsCheck() {
+			t.Fatalf("single start refusal plus replay and ordinary release triggered check: %+v", beforeRepeat.Request.StartRefusals)
+		}
+
+		refusal2 := &tracker.NativePreStartRefusal{Stage: tracker.StartRefusalStageDispatch, Signature: "memory_pressure_high", RefusedAt: f.now.Add(time.Minute)}
+		releaseWith(lease2, "released", refusal2)
+
+		f.claim(t, false)
+		lease3 := f.lease
+		beforeItem := f.reload(t)
+		afterRepeat := readView()
+		if len(afterRepeat.Request.Attempts) != 0 {
+			t.Fatalf("expected zero attempts, got %+v", afterRepeat.Request.Attempts)
+		}
+		if len(afterRepeat.Request.StartRefusals) != 2 {
+			t.Fatalf("expected 2 distinct start refusals, got %+v", afterRepeat.Request.StartRefusals)
+		}
+		if !afterRepeat.Request.NeedsCheck() {
+			t.Fatalf("repeated zero-attempt start refusals did not trigger check: %+v", afterRepeat.Request.StartRefusals)
+		}
+		id1, id2 := afterRepeat.Request.StartRefusals[0].ID, afterRepeat.Request.StartRefusals[1].ID
+		reqID, err := afterRepeat.Request.ID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		publication := progresscheck.Publication{
+			Mutation:         tracker.Mutation{LeaseID: lease3.ID, FencingToken: lease3.FencingToken},
+			ExpectedRevision: beforeItem.Revision,
+			RequestID:        reqID,
+			PolicyID:         f.policy,
+			Instance:         string(lease3.MachineID),
+			Decision: progresscheck.Decision{
+				Outcome:     progresscheck.SystemDefect,
+				Reason:      "Repeated fenced pre-start reservation refusals before any attempt started.",
+				Diagnosis:   id1 + " and " + id2 + " recorded identical memory_pressure_high dispatch refusals.",
+				Evidence:    []string{id1, id2},
+				DefectKey:   "zero-attempt-reservation-refusal",
+				DefectTitle: "Investigate repeated zero-attempt reservation refusals",
+				DefectBody:  issueContractTestSections,
+			},
+		}
+		firstPub := performHubAPIRequest(t, f.service, http.MethodPost, path+"/progress", f.worker, publication)
+		requireNativeStatus(t, firstPub, http.StatusOK)
+		var record progresscheck.Record
+		decodeHubResponse(t, firstPub, &record)
+		if record.CommentID == "" || record.DefectIssueID == "" {
+			t.Fatalf("diagnosis publication missing receipts: %+v", record)
+		}
+		replayPub := performHubAPIRequest(t, f.service, http.MethodPost, path+"/progress", f.worker, publication)
+		requireNativeStatus(t, replayPub, http.StatusOK)
+		var replayed progresscheck.Record
+		decodeHubResponse(t, replayPub, &replayed)
+		if replayed.CommentID != record.CommentID || replayed.DefectIssueID != record.DefectIssueID {
+			t.Fatalf("replay created duplicate receipts: first=%+v replay=%+v", record, replayed)
+		}
+		var commentCount, defectCount int
+		if err := admin.QueryRowContext(t.Context(), "SELECT count(*) FROM native_comments WHERE organization_id=$1 AND project_id=$2 AND work_item_id=$3 AND provenance_provider='progress-check'", f.project.OrganizationID, f.project.ID, f.issue.WorkItemID).Scan(&commentCount); err != nil {
+			t.Fatal(err)
+		}
+		if err := admin.QueryRowContext(t.Context(), "SELECT count(*) FROM issues WHERE organization_id=$1 AND project_id=$2 AND native_source_key='progress-check:zero-attempt-reservation-refusal'", f.project.OrganizationID, f.project.ID).Scan(&defectCount); err != nil {
+			t.Fatal(err)
+		}
+		if commentCount != 1 || defectCount != 1 {
+			t.Fatalf("publication counts = comments:%d defects:%d, want 1/1", commentCount, defectCount)
+		}
+		if afterItem := f.reload(t); afterItem.State != beforeItem.State {
+			t.Fatalf("diagnosis changed workflow state from %q to %q", beforeItem.State, afterItem.State)
+		}
+	})
+
 	t.Run("unchanged published head alternating with review-setup cancellations and rework reroutes to first unsatisfied step", func(t *testing.T) {
 		f := newDispatchGuardFixtureWithAdmin(t, postgresStartupTemplate.Template.Database(t))
 		admin := hostedPostgresAdmin(t, f.service)
@@ -1284,10 +1414,11 @@ func TestNativeProgressRepeatedPreStartAndReviewSetupRefusals(t *testing.T) {
 func TestNativeProgressIncidentInstance(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
-		name     string
-		attempts []progresscheck.Attempt
-		evidence []string
-		want     string
+		name          string
+		attempts      []progresscheck.Attempt
+		startRefusals []progresscheck.StartRefusal
+		evidence      []string
+		want          string
 	}{
 		{
 			name: "cancelled pre-start refusals on one runner retain runner attribution",
@@ -1297,6 +1428,24 @@ func TestNativeProgressIncidentInstance(t *testing.T) {
 			},
 			evidence: []string{"att-1", "att-2"},
 			want:     "machine-a",
+		},
+		{
+			name: "start refusal receipts on one runner retain runner attribution",
+			startRefusals: []progresscheck.StartRefusal{
+				{ID: "dispatch_refusal:org:prj:lease-1:1", Stage: "dispatch", Signature: "memory_pressure_high", Instance: "runner-a"},
+				{ID: "dispatch_refusal:org:prj:lease-2:2", Stage: "dispatch", Signature: "memory_pressure_high", Instance: "runner-a"},
+			},
+			evidence: []string{"dispatch_refusal:org:prj:lease-1:1", "dispatch_refusal:org:prj:lease-2:2"},
+			want:     "runner-a",
+		},
+		{
+			name: "start refusal receipts across two runners clear single-instance attribution",
+			startRefusals: []progresscheck.StartRefusal{
+				{ID: "dispatch_refusal:org:prj:lease-1:1", Stage: "dispatch", Signature: "memory_pressure_high", Instance: "runner-a"},
+				{ID: "dispatch_refusal:org:prj:lease-2:2", Stage: "dispatch", Signature: "memory_pressure_high", Instance: "runner-b"},
+			},
+			evidence: []string{"dispatch_refusal:org:prj:lease-1:1", "dispatch_refusal:org:prj:lease-2:2"},
+			want:     "progress-check",
 		},
 		{
 			name: "ordinary cancellation does not count as failure evidence",
@@ -1317,7 +1466,7 @@ func TestNativeProgressIncidentInstance(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			if got := nativeProgressIncidentInstance(test.attempts, test.evidence); got != test.want {
+			if got := nativeProgressIncidentInstance(test.attempts, test.startRefusals, test.evidence); got != test.want {
 				t.Fatalf("nativeProgressIncidentInstance() = %q, want %q", got, test.want)
 			}
 		})

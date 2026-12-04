@@ -1,11 +1,13 @@
 package progresscheck
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/gate"
@@ -145,7 +147,87 @@ func RepeatedSetupRefusals(recovery tracker.NativeRecovery, currentHead string) 
 			entries = append(entries, entry)
 		}
 	}
-	return unresolvedRepeatedSetupRefusal(entries, nativeReviewReceipts(recovery.ChangeDetail), currentHead, "")
+	if key, ids := unresolvedRepeatedSetupRefusal(entries, nativeReviewReceipts(recovery.ChangeDetail), currentHead, ""); len(ids) >= 2 {
+		return key, ids
+	}
+	return unresolvedRepeatedStartRefusal(nativeStartRefusals(recovery))
+}
+
+func nativeStartRefusals(recovery tracker.NativeRecovery) []StartRefusal {
+	if len(recovery.StartRefusals) == 0 {
+		return nil
+	}
+	var resolvedGen tracker.FencingToken
+	var resolvedAt time.Time
+	for _, a := range recovery.Attempts {
+		entry, ok := nativeAttemptEntry(a, nil)
+		if !ok || entry.Outcome != "success" {
+			continue
+		}
+		if entry.FinalizationChanged != nil && !*entry.FinalizationChanged {
+			continue
+		}
+		if entry.LandingRefusal == "nothing_to_land" || entry.RefusalKind == "nothing_to_land" {
+			continue
+		}
+		if entry.Disposition == "blocked" {
+			continue
+		}
+		if a.FencingToken > resolvedGen {
+			resolvedGen = a.FencingToken
+		}
+		if a.UpdatedAt.After(resolvedAt) {
+			resolvedAt = a.UpdatedAt
+		}
+	}
+	ordered := slices.Clone(recovery.StartRefusals)
+	slices.SortFunc(ordered, func(a, b tracker.NativeStartRefusalReceipt) int {
+		if c := a.RefusedAt.Compare(b.RefusedAt); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.Generation, b.Generation); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.EvidenceID, b.EvidenceID)
+	})
+	seen := make(map[string]bool, len(ordered))
+	refusals := make([]StartRefusal, 0, len(ordered))
+	for _, r := range ordered {
+		id := strings.TrimSpace(r.EvidenceID)
+		stage := strings.ToLower(strings.TrimSpace(r.Stage))
+		signature := strings.ToLower(strings.TrimSpace(r.Signature))
+		if id == "" || seen[id] || stage == "" || signature == "" || isOrdinaryReleaseReason(signature) {
+			continue
+		}
+		seen[id] = true
+		if startRefusalResolvedByAttempt(r, resolvedGen, resolvedAt) {
+			continue
+		}
+		refusals = append(refusals, StartRefusal{
+			ID:         id,
+			Stage:      stage,
+			Signature:  signature,
+			Instance:   strings.TrimSpace(r.RunnerID),
+			Generation: int64(r.Generation),
+		})
+	}
+	if len(refusals) > MaxReceipts {
+		refusals = slices.Clone(refusals[len(refusals)-MaxReceipts:])
+	}
+	if len(refusals) == 0 {
+		return nil
+	}
+	return refusals
+}
+
+func startRefusalResolvedByAttempt(refusal tracker.NativeStartRefusalReceipt, resolvedGen tracker.FencingToken, resolvedAt time.Time) bool {
+	if resolvedGen > 0 && refusal.Generation > 0 {
+		return refusal.Generation <= resolvedGen
+	}
+	if !resolvedAt.IsZero() && !refusal.RefusedAt.IsZero() {
+		return !refusal.RefusedAt.After(resolvedAt)
+	}
+	return false
 }
 
 func nativeReviewReceipts(detail *tracker.ChangeDetail) []Receipt {
@@ -186,6 +268,7 @@ func nativeRequest(recovery tracker.NativeRecovery, policy, instance string, ter
 	if len(attempts) > 0 && attempts[len(attempts)-1].Status == "running" {
 		return r
 	}
+	r.StartRefusals = nativeStartRefusals(recovery)
 	seenAttempts := make(map[string]bool, len(attempts))
 	uniqueAttempts := make([]tracker.NativeAttempt, 0, len(attempts))
 	for _, a := range attempts {
@@ -242,11 +325,14 @@ func nativeRequest(recovery tracker.NativeRecovery, policy, instance string, ter
 				r.BaseSHA, r.SourceSHA = terminalSource(recovery.Attempts[len(recovery.Attempts)-1])
 			}
 			r.Receipts = append(r.Receipts, Receipt{ID: v.ID, Step: "source", BaseSHA: v.BaseSHA, HeadSHA: v.HeadSHA})
-			if v.Validation != nil {
+			_, repeatedAttemptIDs := unresolvedRepeatedSetupRefusal(r.Attempts, nativeReviewReceipts(detail), r.SourceSHA, "")
+			_, repeatedStartIDs := unresolvedRepeatedStartRefusal(r.StartRefusals)
+			hasRepeatedRefusal := len(repeatedAttemptIDs) >= 2 || len(repeatedStartIDs) >= 2
+			if (terminal != nil || hasRepeatedRefusal) && v.Validation != nil {
 				validation := v.Validation
 				r.Receipts = append(r.Receipts, Receipt{ID: v.ID + ":validation", Step: validation.Stage, Outcome: strconv.Itoa(validation.ExitCode), BaseSHA: v.BaseSHA, HeadSHA: validation.HeadSHA, Detail: bound(validation.Command, 256)})
 			}
-			if v.ID == detail.Change.CurrentVersion && policy != "" {
+			if hasRepeatedRefusal && v.ID == detail.Change.CurrentVersion && policy != "" {
 				if next := nativeVersionNextStep(recovery, v, policy); next != "" && next != CompleteStep && !slices.Contains(r.AvailableSteps, next) {
 					r.AvailableSteps = append(r.AvailableSteps, next)
 				}
