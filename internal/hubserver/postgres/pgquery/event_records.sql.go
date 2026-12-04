@@ -2474,6 +2474,7 @@ CROSS JOIN LATERAL (
   WHERE organization_id=$2
     AND attempt_id=requested.attempt_id
     AND attempt_id<>''
+    AND run_id<>''
   ORDER BY sequence DESC
   LIMIT 1
 ) latest
