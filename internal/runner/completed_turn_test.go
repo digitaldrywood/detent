@@ -647,6 +647,77 @@ func testRecoveredIncompleteSource(t *testing.T, rebase, lostInspection, retaine
 	}
 }
 
+func TestIncompleteSourceFallsBackToFreshTurnWhenResumeUnsupported(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		status       workspace.MergePrepareStatus
+		wantPrompt   string
+		keepStuck    bool
+		wantRecovery bool
+	}{
+		{name: "unresolved rebase conflict", status: workspace.MergePrepareStatusConflict, wantPrompt: "runner paused the rebase at unresolved conflicts"},
+		{name: "uncommitted changes", status: workspace.MergePrepareStatusDirty, wantPrompt: "stage any remaining issue changes"},
+		{name: "no progress on second turn returns recovery required", status: workspace.MergePrepareStatusConflict, wantPrompt: "runner paused the rebase at unresolved conflicts", keepStuck: true, wantRecovery: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			info := workspace.Info{Path: t.TempDir(), Branch: "native"}
+			dirty := workspace.RecoveryState{HeadSHA: "completed-head", WorkspaceFingerprint: "dirty-digest", TrackedPaths: []string{"example.go"}}
+			backend := &completedExecutionWorkspace{
+				retainedExecutionWorkspace: retainedExecutionWorkspace{
+					fakeWorkspaceBackend: &fakeWorkspaceBackend{info: info, recoveryStates: []workspace.RecoveryState{dirty}},
+				},
+				finalizationErr: &workspace.SourceFinalizationIncomplete{Status: test.status},
+			}
+			message := "```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```"
+			execution := &retryStepExecution{finalizingTestExecution: &finalizingTestExecution{}}
+			agent := &completedTurnBackend{
+				fakeCodexClient: fakeCodexClient{
+					updates: []AgentUpdate{{Type: AgentUpdateMessageDelta, Delta: message}, {Type: AgentUpdateTurnCompleted, Status: "completed"}},
+					result:  AgentTurnResult{ThreadID: "impl-thread", SessionID: "impl-session", TurnID: "turn-1"},
+				},
+				verifyErr: ErrAgentResumeUnsupported,
+			}
+			agent.afterTurn = func() {
+				if agent.calls == 1 {
+					return
+				}
+				if !agentResumeEmpty(agent.request.Resume) {
+					t.Fatalf("fresh correction turn kept unsupported resume = %+v", agent.request.Resume)
+				}
+				if agent.request.Workspace != info.Path || agent.request.ReadOnly || !strings.Contains(agent.request.Prompt, test.wantPrompt) {
+					t.Fatalf("correction turn did not target workspace with finalization prompt: workspace=%q read-only=%t prompt=%q", agent.request.Workspace, agent.request.ReadOnly, agent.request.Prompt)
+				}
+				if test.keepStuck {
+					return
+				}
+				backend.finalizationErr = nil
+				backend.onFinalize = func() {
+					backend.recoveryStates[0] = workspace.RecoveryState{HeadSHA: "finalized-head", WorkspaceFingerprint: "clean-digest"}
+				}
+			}
+			r, err := NewRunner(Dependencies{
+				ProcessSource: emptyProcessSource,
+				Workflow:      config.Workflow{Config: config.Config{}, Prompt: "Complete the native issue"},
+				Workspace:     backend,
+				AgentBackend:  agent,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := r.Run(t.Context(), RunRequest{Execution: execution, Issue: connector.Issue{ID: "native", Identifier: "native#1", State: "Rework"}, Mode: RunModeImplement})
+			if test.wantRecovery {
+				if !errors.Is(err, ErrNativeRecoveryRequired) || execution.published || agent.calls != 2 || backend.finalizationCalls != 2 {
+					t.Fatalf("stuck incomplete source did not stop after unchanged correction turn: error=%v published=%t turns=%d finalizations=%d", err, execution.published, agent.calls, backend.finalizationCalls)
+				}
+				return
+			}
+			if err != nil || result.FinalState != FinalStateCompleted || !execution.published || agent.calls != 2 || backend.finalizationCalls != 2 {
+				t.Fatalf("run did not recover incomplete source with fresh turn: error=%v state=%s published=%t turns=%d finalizations=%d", err, result.FinalState, execution.published, agent.calls, backend.finalizationCalls)
+			}
+		})
+	}
+}
+
 func (b *completedTurnBackend) VerifyResume(ctx context.Context, req AgentProcessRequest, resume AgentResume) error {
 	if b.verifyErr != nil {
 		return b.verifyErr
