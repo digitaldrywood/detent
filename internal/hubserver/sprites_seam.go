@@ -18,8 +18,8 @@ type spritePoolSettings = sprites.PoolSettings
 type spriteScaleInput = sprites.ScaleInput
 
 func validSpritesSlug(slug string) bool { return sprites.ValidSlug(slug) }
-func validateSpritesToken(ctx context.Context, client *http.Client, token []byte) (string, error) {
-	return sprites.ValidateToken(ctx, client, token)
+func validateSpritesToken(ctx context.Context, client *http.Client, token []byte) (string, []byte, func(context.Context), error) {
+	return sprites.ResolveToken(ctx, client, token)
 }
 
 type spriteNameGenerator struct {

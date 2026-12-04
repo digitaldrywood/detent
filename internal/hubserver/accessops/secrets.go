@@ -69,15 +69,23 @@ func (s *Service) SetProjectSecret(c echo.Context, scope hubscope.NativeScope, t
 	}); err != nil {
 		return s.deps.NativeAPIError(c, err)
 	}
-	slug, err := s.deps.ValidateSpritesToken(ctx, s.deps.SpritesHTTPClient, token)
+	slug, resolved, rollback, err := s.deps.ValidateSpritesToken(ctx, s.deps.SpritesHTTPClient, token)
+	clear(token)
 	if err != nil {
+		clear(resolved)
 		return s.deps.HostedJSONError(c, http.StatusUnprocessableEntity, err.Error())
 	}
-	envelope, err := s.deps.SecretKeys.Seal(token, accessstore.SecretAAD(scope.Organization, scope.Project, s.deps.FlySpritesToken))
+	saved := false
+	defer func() {
+		if !saved && rollback != nil {
+			rollback(ctx)
+		}
+	}()
+	envelope, err := s.deps.SecretKeys.Seal(resolved, accessstore.SecretAAD(scope.Organization, scope.Project, s.deps.FlySpritesToken))
+	clear(resolved)
 	if err != nil {
 		return s.deps.NativeAPIError(c, err)
 	}
-	clear(token)
 	secret := accessstore.Secret{OrganizationID: scope.Organization, ProjectID: scope.Project, Kind: s.deps.FlySpritesToken, OrganizationSlug: slug, Envelope: envelope, UpdatedAt: s.deps.Clock()}
 	if err := accessstore.VerifySecret(s.deps.SecretKeys, secret); err != nil {
 		return s.deps.NativeAPIError(c, err)
@@ -98,6 +106,7 @@ func (s *Service) SetProjectSecret(c echo.Context, scope hubscope.NativeScope, t
 	if err != nil {
 		return s.deps.NativeAPIError(c, err)
 	}
+	saved = true
 	return c.JSON(http.StatusOK, statusJSON(secretStatusFor(secret)))
 }
 
