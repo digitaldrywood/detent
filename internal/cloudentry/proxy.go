@@ -300,7 +300,8 @@ func (s *Service) proxy(c echo.Context) error {
 		return c.JSON(http.StatusServiceUnavailable, map[string]string{"code": "unavailable", "message": "Service is temporarily unavailable"})
 	}
 	verification := "machine"
-	var streamChanged func() bool
+	var streamWriter *keyStreamWriter
+	proxyRequest := request
 	if request.Header.Get(echo.HeaderAuthorization) != "" {
 		hash, err := keyBearer(c)
 		if err != nil {
@@ -324,9 +325,13 @@ func (s *Service) proxy(c echo.Context) error {
 		}
 		if err == nil {
 			if project := conversationStreamProject(request, organization.ID); project != "" {
+				streamCtx, cancelStream := context.WithCancel(ctx)
+				defer cancelStream()
+				streamWriter = newKeyStreamWriter(c.Response(), cancelStream)
 				var release func()
-				streamChanged, release = s.auth.store.db.postgres.WatchKeyStream(key.ID, tracker.OrganizationID(organization.ID), project)
+				streamWriter.changed, release = s.auth.store.db.postgres.WatchKeyStream(key.ID, tracker.OrganizationID(organization.ID), project, streamWriter.invalidate)
 				defer release()
+				proxyRequest = request.WithContext(streamCtx)
 			}
 			claims, err = s.keyClaims(ctx, key, organization, request.Method, request.URL.RequestURI(), body)
 			if err != nil {
@@ -405,6 +410,9 @@ func (s *Service) proxy(c echo.Context) error {
 			r.Out.ContentLength = int64(len(body))
 		},
 		ModifyResponse: func(response *http.Response) error {
+			if streamWriter != nil && streamWriter.isRevoked() {
+				return context.Canceled
+			}
 			if response.StatusCode >= http.StatusBadRequest {
 				responseError = http.StatusText(response.StatusCode)
 			}
@@ -453,6 +461,12 @@ func (s *Service) proxy(c echo.Context) error {
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
 			w.Header().Set("Cache-Control", "no-store")
+			if streamWriter != nil && streamWriter.isRevoked() {
+				w.Header().Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"code":"access_denied","message":"Key access is denied"}`))
+				return
+			}
 			s.config.Logger.Warn("shared entry tenant proxy failed", "organization", organization.ID, "error", err)
 			if wantsHTMLNavigation(c) {
 				if err := s.browserUnavailable(c, http.StatusBadGateway); err != nil {
@@ -469,10 +483,13 @@ func (s *Service) proxy(c echo.Context) error {
 		c.Response().Header().Del("Cache-Control")
 	}
 	var response http.ResponseWriter = c.Response()
-	if streamChanged != nil {
-		response = &keyStreamWriter{ResponseWriter: response, changed: streamChanged}
+	if streamWriter != nil {
+		if streamWriter.isRevoked() {
+			return c.JSON(http.StatusForbidden, map[string]string{"code": "access_denied", "message": "Key access is denied"})
+		}
+		response = streamWriter
 	}
-	proxy.ServeHTTP(response, request)
+	proxy.ServeHTTP(response, proxyRequest)
 	return nil
 }
 
