@@ -23,6 +23,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hubcontent"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/policystore"
 	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerfleet"
@@ -66,6 +67,7 @@ func (d AdmissionDeps) ReadRuntimeAdmissionTenant(ctx context.Context, scope hub
 	var currentLease *tracker.NativeLease
 	var observations map[string]tracker.NativeAdmissionObservation
 	var revision policystore.Revision
+	var runnerRetries map[string]leasestore.PreProviderRetryRecord
 	var candidates claimstore.CandidatePage
 	var sourceCandidate claimstore.Candidate
 	var unresolved []tracker.NativeDependency
@@ -187,6 +189,18 @@ func (d AdmissionDeps) ReadRuntimeAdmissionTenant(ctx context.Context, scope hub
 				return rows[0].Err
 			}
 			answeredPlan = NativeClaimPlanFromBatch(hubrecords.NativeClaimPlan{Project: project}, candidates.Items[0], rows[0])
+			if retryReader, ok := r.(leasestore.PreProviderRetryReader); ok && len(ids) > 0 {
+				runnerRetries = make(map[string]leasestore.PreProviderRetryRecord, len(ids))
+				for _, id := range ids {
+					record, found, err := retryReader.PreProviderRetry(ctx, scope.Project, candidates.Items[0].ID, id)
+					if err != nil {
+						return err
+					}
+					if found && record.RetryEligibleAt.After(now) {
+						runnerRetries[id] = record
+					}
+				}
+			}
 		}
 		if project.Core.Profile == "github_compatible" {
 			item, err := r.WorkItem(ctx, scope.Project, issue.WorkItemID)
@@ -312,6 +326,15 @@ func (d AdmissionDeps) ReadRuntimeAdmissionTenant(ctx context.Context, scope hub
 		if err := d.ValidateRunnerVersion(record.MachineVersion); err != nil && !errors.As(err, &versionRefusal) {
 			return err
 		}
+		var runnerRetry *tracker.NativeAnsweredExclusion
+		if record, ok := runnerRetries[runner.RunnerID]; ok && record.RetryEligibleAt.After(now) {
+			eligibleAt := record.RetryEligibleAt
+			runnerRetry = &tracker.NativeAnsweredExclusion{
+				Kind:            "pre_provider_retry",
+				AttemptID:       record.AttemptID,
+				RetryEligibleAt: &eligibleAt,
+			}
+		}
 		switch {
 		case nonExecutable != "":
 			entry.Outcome, entry.ReasonCode, entry.Reason = "skipped", "inactive_state", nonExecutable
@@ -345,6 +368,8 @@ func (d AdmissionDeps) ReadRuntimeAdmissionTenant(ctx context.Context, scope hub
 			entry.Unavailable = append(entry.Unavailable, "other_native_candidate_exclusions")
 		case source.Loaded && claimSourceRefusal(source, runner) != "":
 			entry.Outcome, entry.ReasonCode, entry.Reason = "skipped", "no_claimable_work", claimSourceRefusal(source, runner)
+		case runnerRetry != nil:
+			entry.Outcome, entry.ReasonCode, entry.Reason, entry.AnsweredExclusion = "skipped", "retry_backoff", "Waiting for pre-provider retry deadline", runnerRetry
 		case !found:
 			entry.Unavailable = append(entry.Unavailable, "runner_specific_candidate_selection")
 		case !runtimeAdmissionSelects(selected, candidates.Items[0], historicalLanding):

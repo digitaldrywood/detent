@@ -159,6 +159,27 @@ type AvailabilityExecution interface {
 	AvailabilityDeadline() time.Time
 }
 
+type RetryReceiptExecution interface {
+	RetryReceipt() *tracker.NativeRetryReceipt
+}
+
+type PreProviderRefusalExecution interface {
+	PreProviderRefusal() bool
+}
+
+func ExecutionRetryReceipt(execution Execution) *tracker.NativeRetryReceipt {
+	owner, ok := execution.(RetryReceiptExecution)
+	if !ok {
+		return nil
+	}
+	return owner.RetryReceipt()
+}
+
+func preProviderRefusalExecution(execution Execution) bool {
+	owner, ok := execution.(PreProviderRefusalExecution)
+	return ok && owner.PreProviderRefusal()
+}
+
 func availabilityStopped(execution Execution, err error, now time.Time) bool {
 	availability, ok := execution.(AvailabilityExecution)
 	if !ok || !errors.Is(err, context.Canceled) {
@@ -649,10 +670,15 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 		runErr = errors.Join(runErr, cause)
 		outcome = "interrupted"
 	}
-	if (!req.DeferExecutionFinish || !prepared) && (!sourceUnavailable || executionCancellation(req) != nil || context.Cause(guarded) != nil) {
+	preProviderRefusal := preProviderRefusalExecution(req.Execution)
+	if (!req.DeferExecutionFinish || !prepared || preProviderRefusal) && (!sourceUnavailable || executionCancellation(req) != nil || context.Cause(guarded) != nil) {
 		finalCtx, finalCancel := context.WithTimeout(context.WithoutCancel(guarded), r.afterRunTimeout)
 		defer finalCancel()
-		if err := req.Execution.Finish(finalCtx, outcome); err != nil {
+		finishOutcome := outcome
+		if preProviderRefusal {
+			finishOutcome = "failed"
+		}
+		if err := req.Execution.Finish(finalCtx, finishOutcome); err != nil {
 			runErr = errors.Join(runErr, err)
 		}
 	}

@@ -46,6 +46,7 @@ func (o *Orchestrator) handleWorkspaceResourceExhaustion(ctx context.Context, st
 		o.deferTrackerUnavailableCompletion(ctx, state, event, running, err)
 		return true
 	}
+	o.applyExecutionRetryReceipt(state, issue.ID, event.Request.Execution)
 	eventName := "workspace_host_resource_exhausted"
 	if reason == telemetry.WorkspaceDiskExhaustionMessage {
 		eventName = "workspace_host_disk_full"
@@ -129,6 +130,7 @@ func (o *Orchestrator) handlePreTurnFailure(ctx context.Context, state *State, e
 		o.deferTrackerUnavailableCompletion(ctx, state, event, running, err)
 		return true
 	}
+	o.applyExecutionRetryReceipt(state, running.Issue.ID, event.Request.Execution)
 	if o.nativeWorkflow() {
 		complete()
 	}

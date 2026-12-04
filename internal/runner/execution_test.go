@@ -1769,10 +1769,11 @@ func TestNativeOutagePreservesFailureBudget(t *testing.T) {
 		name            string
 		failure         error
 		parentCancelled bool
+		wantAttempt     int
 	}{
-		{name: "authority unavailable", failure: ErrExecutionAuthorityUnavailable},
-		{name: "ownership stage deadline", failure: errors.Join(ErrWorkspacePreparation, context.DeadlineExceeded)},
-		{name: "genuine parent deadline", failure: errors.Join(ErrWorkspacePreparation, context.DeadlineExceeded), parentCancelled: true},
+		{name: "authority unavailable", failure: ErrExecutionAuthorityUnavailable, wantAttempt: 5},
+		{name: "ownership stage deadline", failure: errors.Join(ErrWorkspacePreparation, context.DeadlineExceeded), wantAttempt: 4},
+		{name: "genuine parent deadline", failure: errors.Join(ErrWorkspacePreparation, context.DeadlineExceeded), parentCancelled: true, wantAttempt: 5},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			supervisor, err := NewSupervisor(executionUnavailableBackend{failure: test.failure}, SupervisorConfig{})
@@ -1785,8 +1786,8 @@ func TestNativeOutagePreservesFailureBudget(t *testing.T) {
 				cancel(context.DeadlineExceeded)
 			}
 			completion := supervisor.Run(ctx, RunRequest{Attempt: 4})
-			if !completion.Retryable || completion.RetryAttempt != 4 || completion.RetryDelay != supervisor.OverloadRetryDelay() {
-				t.Fatalf("outage consumed retry budget: %#v", completion)
+			if !completion.Retryable || completion.RetryAttempt != test.wantAttempt || completion.RetryDelay != supervisor.RetryDelay(5) {
+				t.Fatalf("pre-provider failure did not use machine retry schedule: %#v", completion)
 			}
 			var cause *CancellationCause
 			if errors.As(completion.Err, &cause) != test.parentCancelled {

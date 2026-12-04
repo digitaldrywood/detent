@@ -100,6 +100,8 @@ type nativeExecution struct {
 	preparedDisposition      *tracker.NativeDisposition
 	preparedFailure          *tracker.NativeTerminalFailure
 	preparedRoundVerdict     *progresscheck.RoundInput
+	retryReceipt             *tracker.NativeRetryReceipt
+	preProviderRefusal       error
 	runtimeDirty             bool
 	runtimeSupported         *bool
 	runtimePublishedAt       time.Time
@@ -252,6 +254,73 @@ func (e *nativeExecution) ExecutionAuthorityError() error {
 
 func (e *nativeExecution) RejectMutationAuthority(ctx context.Context, err error) error {
 	return e.unavailable(e.scheduler.nativeClaimError(ctx, string(e.claim.lease.WorkItemID), e.claim.lease.FencingToken, err))
+}
+
+func (e *nativeExecution) recordPreProviderRefusal(err error) {
+	if err == nil {
+		return
+	}
+	e.cancelMu.Lock()
+	if e.preProviderRefusal == nil {
+		e.preProviderRefusal = err
+	}
+	e.cancelMu.Unlock()
+}
+
+func (e *nativeExecution) preProviderRefusalError() error {
+	e.cancelMu.Lock()
+	err := e.preProviderRefusal
+	e.cancelMu.Unlock()
+	return err
+}
+
+func (e *nativeExecution) PreProviderRefusal() bool {
+	if e.preProviderRefusalError() == nil {
+		return false
+	}
+	e.mu.Lock()
+	preProvider := e.data.Identity == nil
+	e.mu.Unlock()
+	return preProvider
+}
+
+func (e *nativeExecution) RetryReceipt() *tracker.NativeRetryReceipt {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.retryReceipt == nil {
+		return nil
+	}
+	receipt := *e.retryReceipt
+	return &receipt
+}
+
+func preProviderRefusalErrorClass(err error) string {
+	code := diagnosticErrorCode(err)
+	if code != "" && code != "unavailable" {
+		return code
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "provider reservation is missing"):
+		return "provider_reservation_missing"
+	case strings.Contains(msg, "provider capacity decreased"):
+		return "provider_capacity_decreased"
+	case strings.Contains(msg, "local provider account or model capability changed"):
+		return "provider_capability_changed"
+	case strings.Contains(msg, "hub returned a different phase provider reservation"):
+		return "provider_phase_reservation_mismatch"
+	default:
+		return "provider_reservation_refused"
+	}
+}
+
+func (e *nativeExecution) fencePreProviderPublication(ctx context.Context) context.Context {
+	return api.WithRequestFence(ctx, nil, func() error {
+		if !e.claimActive() {
+			return runner.ErrExecutionAuthorityUnavailable
+		}
+		return nil
+	})
 }
 
 func (e *nativeExecution) fenceRunPublication(ctx context.Context) context.Context {
@@ -685,11 +754,19 @@ func (e *nativeExecution) PrepareFinish(ctx context.Context, outcome, finalMessa
 }
 
 func (e *nativeExecution) prepareFinish(ctx context.Context, outcome string) error {
+	preProviderRefusal := e.data.Identity == nil && e.preProviderRefusalError() != nil && outcome != "succeeded"
 	if e.data.Outcome == "" {
-		if err := e.ExecutionAuthorityError(); err != nil {
-			return err
+		if preProviderRefusal {
+			if !e.claimActive() {
+				return runner.ErrExecutionAuthorityUnavailable
+			}
+			ctx = e.fencePreProviderPublication(ctx)
+		} else {
+			if err := e.ExecutionAuthorityError(); err != nil {
+				return err
+			}
+			ctx = e.fenceRunPublication(ctx)
 		}
-		ctx = e.fenceRunPublication(ctx)
 	}
 	if err := e.flush(ctx); err != nil {
 		return err
@@ -838,8 +915,34 @@ func (e *nativeExecution) finish(ctx context.Context, outcome string) (err error
 		return preparationErr
 	}
 	if e.data.Identity == nil {
+		if e.preparedFailure == nil && outcome != "succeeded" {
+			if refusal := e.preProviderRefusalError(); refusal != nil {
+				failure := (tracker.NativeTerminalFailure{
+					Stage:       "pre_provider",
+					ErrorClass:  preProviderRefusalErrorClass(refusal),
+					Error:       refusal.Error(),
+					Attribution: "instance",
+					ObservedAt:  e.scheduler.now().UTC(),
+				}).Public()
+				e.preparedFailure = &failure
+			}
+		}
 		if e.preparedFailure == nil || outcome == "succeeded" {
 			return preparationErr
+		}
+		if e.data.Runtime == nil {
+			e.diagnosticMu.Lock()
+			localID, gen := e.diagnostic.LocalAttemptID, e.diagnostic.Generation
+			e.diagnosticMu.Unlock()
+			if gen == 0 {
+				gen = 1
+			}
+			e.data.Runtime = &tracker.NativeRuntimeObservation{
+				LocalAttemptID: localID,
+				Generation:     gen,
+				Phase:          "completed",
+				HeartbeatAt:    e.scheduler.now().UTC(),
+			}
 		}
 		supported, err := e.claim.source.NativeClient().HubFeature(ctx, tracker.NativePreProviderFailureCapability)
 		if err != nil || !supported {
@@ -1353,7 +1456,12 @@ func (e *nativeExecution) flushPending(ctx context.Context) (err error) {
 	if err != nil {
 		return fmt.Errorf("encode pending runtime: %w", err)
 	}
-	if err := e.claim.source.NativeClient().AppendEvent(e.fenceRunPublication(ctx), e.claim.lease.WorkItemID, *e.pending); err != nil {
+	publishCtx := e.fenceRunPublication(ctx)
+	if e.data.Identity == nil && e.preProviderRefusalError() != nil && e.pending.Type == "run.finished" {
+		publishCtx = e.fencePreProviderPublication(ctx)
+	}
+	eventResp, err := e.claim.source.NativeClient().AppendEventReceipt(publishCtx, e.claim.lease.WorkItemID, *e.pending)
+	if err != nil {
 		var refusal *APIError
 		if e.preparedOutcome != "" && errors.As(err, &refusal) && refusal.Status == http.StatusConflict && (refusal.Code == "run_sequence_conflict" || refusal.Code == "idempotency_conflict") {
 			path, pathErr := nativeItemPath(e.claim.lease.WorkItemID)
@@ -1415,6 +1523,10 @@ func (e *nativeExecution) flushPending(ctx context.Context) (err error) {
 			return &nativeCompletionRejection{failure: failure}
 		}
 		return e.executionError(ctx, err)
+	}
+	if eventResp.Retry != nil {
+		receipt := *eventResp.Retry
+		e.retryReceipt = &receipt
 	}
 	checkpoint := e.data.Handoff
 	runtime := e.data.Runtime

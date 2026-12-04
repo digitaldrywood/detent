@@ -72,9 +72,21 @@ type NativeAttemptEvidenceCursor struct {
 	After     string `json:"cursor"`
 }
 
+type NativeRetryReceipt struct {
+	Attempt         int       `json:"attempt"`
+	RetryEligibleAt time.Time `json:"retry_eligible_at"`
+	Signature       string    `json:"signature,omitempty"`
+}
+
+type NativeRunEventResponse struct {
+	Accepted bool                `json:"accepted"`
+	Retry    *NativeRetryReceipt `json:"retry,omitempty"`
+}
+
 type NativeAttempt struct {
 	NativeRunData
-	NextEvidenceAfter           string            `json:"next_evidence_after,omitempty"`
+	Retry                       *NativeRetryReceipt `json:"retry,omitempty"`
+	NextEvidenceAfter           string              `json:"next_evidence_after,omitempty"`
 	LocalAttemptID              int64             `json:"local_attempt_id,omitempty"`
 	Unavailable                 []string          `json:"unavailable,omitempty"`
 	TerminalFailureAvailability string            `json:"terminal_failure_availability"`

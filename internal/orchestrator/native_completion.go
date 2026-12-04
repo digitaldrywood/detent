@@ -202,6 +202,7 @@ func (o *Orchestrator) completeNativeChangeRun(
 			if err := o.retryMachineFailure(ctx, state, issue, nextAttempt(running.Attempt), event.CompletedAt, message, running.WorkerHost); err != nil {
 				return handoff(err)
 			}
+			o.applyExecutionRetryReceipt(state, issue.ID, event.Request.Execution)
 		} else {
 			if err := o.abandonClaim(ctx, issueID); err != nil {
 				return handoff(err)

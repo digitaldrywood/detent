@@ -349,16 +349,24 @@ func (c *NativeClient) History(ctx context.Context, id tracker.NativeWorkItemID,
 }
 
 func (c *NativeClient) AppendEvent(ctx context.Context, id tracker.NativeWorkItemID, request tracker.NativeRunEvent) error {
+	_, err := c.AppendEventReceipt(ctx, id, request)
+	return err
+}
+
+func (c *NativeClient) AppendEventReceipt(ctx context.Context, id tracker.NativeWorkItemID, request tracker.NativeRunEvent) (tracker.NativeRunEventResponse, error) {
+	var response tracker.NativeRunEventResponse
 	path, err := NativeItemPath(id)
 	if err != nil {
-		return err
+		return response, err
 	}
 	if request.Type == "run.finished" {
 		if deadline, ok := ctx.Deadline(); ok {
-			return c.client.requestWithDeadline(ctx, time.Until(deadline), http.MethodPost, c.base()+path+"/events", nil, request, nil)
+			err = c.client.requestWithDeadline(ctx, time.Until(deadline), http.MethodPost, c.base()+path+"/events", nil, request, &response)
+			return response, err
 		}
 	}
-	return c.client.request(ctx, http.MethodPost, c.base()+path+"/events", request, nil)
+	err = c.client.request(ctx, http.MethodPost, c.base()+path+"/events", request, &response)
+	return response, err
 }
 
 func (c *NativeClient) RegisterMachine(ctx context.Context, machine Machine) error {

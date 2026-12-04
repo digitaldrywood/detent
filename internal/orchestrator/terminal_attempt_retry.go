@@ -344,6 +344,23 @@ func (o *Orchestrator) machineRetryDelay(attempt int) time.Duration {
 	return runner.JitteredFailureRetryDelay(o.retryDelay(attempt, false))
 }
 
+func (o *Orchestrator) applyExecutionRetryReceipt(state *State, issueID string, execution runner.Execution) {
+	if state == nil || state.Retry == nil {
+		return
+	}
+	receipt := runner.ExecutionRetryReceipt(execution)
+	if receipt == nil || receipt.RetryEligibleAt.IsZero() {
+		return
+	}
+	retry, ok := state.Retry[issueID]
+	if !ok {
+		return
+	}
+	retry.Attempt = max(receipt.Attempt, 1)
+	retry.DueAt = receipt.RetryEligibleAt
+	state.Retry[issueID] = retry
+}
+
 func (o *Orchestrator) restoreMachineRetry(ctx context.Context, state *State, issue connector.Issue) {
 	if _, exists := state.Retry[issue.ID]; exists {
 		return

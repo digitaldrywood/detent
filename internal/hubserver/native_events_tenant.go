@@ -843,6 +843,7 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 		}
 	}
 	err = writeCommand(ctx, scope, command, func(ctx context.Context, w tenantstore.Writer) error {
+		var retryReceipt *tracker.NativeRetryReceipt
 		if err := s.authorizeAccessScope(ctx, w, scope, true); err != nil {
 			return err
 		}
@@ -1010,6 +1011,77 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 			if err := s.config.NativeRunEvents.ApplyNativeRunEvent(ctx, w, authority); err != nil {
 				return err
 			}
+			if authority.Event.Type == "run.finished" && !authority.Termination && !attemptEvent.UsageCorrection {
+				if retryStore, ok := w.(leasestore.PreProviderRetryWriter); ok {
+					sig := tracker.PreProviderFailureSignature(authority.Event.Data.TerminalFailure)
+					runnerID := scope.Credential.Runner.RunnerID
+					switch {
+					case authority.Event.Data.Outcome == "failed" && sig != "" && runnerID != "":
+						existing, found, err := retryStore.PreProviderRetry(ctx, scope.Project, workItem.ID, runnerID)
+						if err != nil {
+							return err
+						}
+						var streak int
+						var eligibleAt time.Time
+						now := s.config.Clock().UTC().Truncate(time.Microsecond)
+						if found && existing.AttemptID == attempt.ID {
+							streak = existing.Streak
+							eligibleAt = existing.RetryEligibleAt.UTC()
+						} else {
+							streak = 1
+							if found && existing.FailureSignature == sig {
+								streak = existing.Streak + 1
+							}
+							delay := tracker.JitteredFailureRetryDelay(
+								tracker.FailureRetryDelay(streak, s.config.FailureRetryBaseDelay, s.config.MaxRetryBackoff),
+								s.config.RetryJitter,
+							)
+							eligibleAt = now.Add(delay).Truncate(time.Microsecond)
+						}
+						if err := retryStore.RecordPreProviderRetry(ctx, leasestore.PreProviderRetryRecord{
+							OrganizationID:   scope.Organization,
+							ProjectID:        scope.Project,
+							IssueID:          workItem.ID,
+							RunnerID:         runnerID,
+							FailureSignature: sig,
+							Streak:           streak,
+							RetryEligibleAt:  eligibleAt,
+							AttemptID:        attempt.ID,
+							FencingToken:     attempt.FencingToken,
+							UpdatedAt:        now,
+						}); err != nil {
+							return err
+						}
+						retryReceipt = &tracker.NativeRetryReceipt{
+							Attempt:         streak,
+							RetryEligibleAt: eligibleAt,
+							Signature:       sig,
+						}
+					case authority.Event.Data.Outcome == "succeeded",
+						authority.Event.Data.Finalization != nil && authority.Event.Data.Finalization.Changed && authority.Event.Data.Finalization.VersionID != "":
+						if err := retryStore.ClearPreProviderRetries(ctx, scope.Project, workItem.ID); err != nil {
+							return err
+						}
+					}
+				}
+			}
+		}
+		if retryReceipt != nil {
+			encoded, err := json.Marshal(tracker.NativeRunEventResponse{Accepted: true, Retry: retryReceipt})
+			if err != nil {
+				return err
+			}
+			delete(contentRefs, receipt.PayloadObjectKey)
+			updatedReceipt, err := content.PrepareReceipt(ctx, eventstore.Receipt{
+				OrganizationID: scope.Organization, ActorID: actorID, Operation: operation,
+				CommandKey: request.IdempotencyKey, RequestHash: requestHash, CreatedAt: s.config.Clock().UTC(),
+			}, encoded)
+			if err != nil {
+				return err
+			}
+			response = encoded
+			receipt = updatedReceipt
+			contentRefs[receipt.PayloadObjectKey] = eventstore.Reference(receipt.PayloadObjectKey, receipt.PayloadSHA256, receipt.PayloadBytes, receipt.PayloadContentBytes)
 		}
 		if _, err := w.PutReceipt(ctx, receipt); err != nil {
 			return err
