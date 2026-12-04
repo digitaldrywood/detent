@@ -316,7 +316,7 @@ export function WorkBoard({ projectId, savedView }: { projectId: string | null; 
       scopeGroup={projectId === null && workingIds !== undefined}
       completed={noProjects ? null : (
         <div className="flex shrink-0 items-center gap-1">
-          <LiveCounter count={board.resolved ? stats.running : null} loading={board.loading} />
+          <LiveCounter count={board.resolved ? (board.totals?.running ?? stats.running) : null} loading={board.loading} />
           <CompletedCounter
             count={board.totals?.completed ?? null}
             cancelled={board.totals?.cancelled ?? null}
