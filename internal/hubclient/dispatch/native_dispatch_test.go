@@ -19,6 +19,8 @@ import (
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/hostpressure"
+	"github.com/digitaldrywood/detent/internal/hubclient/internal/testsupport"
+	"github.com/digitaldrywood/detent/internal/hubserver"
 	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/runner"
@@ -186,6 +188,7 @@ func TestNativeAcceptedClaimDispatchRefusals(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			beforeRefusal := time.Now().UTC().Truncate(time.Microsecond)
 			ctx, cancel := context.WithCancel(t.Context())
 			done := make(chan error, 1)
 			go func() { done <- orch.Run(ctx) }()
@@ -206,6 +209,7 @@ func TestNativeAcceptedClaimDispatchRefusals(t *testing.T) {
 				}
 				return nil
 			})
+			afterRefusal := time.Now().UTC().Add(time.Microsecond)
 			releaseMu.Lock()
 			releaseCount := len(releases)
 			releaseMu.Unlock()
@@ -240,8 +244,8 @@ func TestNativeAcceptedClaimDispatchRefusals(t *testing.T) {
 				t.Fatalf("start refusals = %+v, want 1 receipt", candidate.StartRefusals)
 			}
 			gotReceipt := candidate.StartRefusals[0]
-			if gotReceipt.Reservation != lease.ID || gotReceipt.RunnerID != file.Identity.RunnerID || gotReceipt.WorkItemID != lease.WorkItemID || gotReceipt.Generation != lease.FencingToken || gotReceipt.Stage != wantStage || gotReceipt.Signature != refusal || gotReceipt.RefusedAt.IsZero() || gotReceipt.EvidenceID != wantEvidenceID {
-				t.Fatalf("start refusal receipt = %+v, want reservation=%s runner=%s item=%s generation=%d stage=%s signature=%s evidence=%s", gotReceipt, lease.ID, file.Identity.RunnerID, lease.WorkItemID, lease.FencingToken, wantStage, refusal, wantEvidenceID)
+			if gotReceipt.Reservation != lease.ID || gotReceipt.RunnerID != file.Identity.RunnerID || gotReceipt.WorkItemID != lease.WorkItemID || gotReceipt.Generation != lease.FencingToken || gotReceipt.Stage != wantStage || gotReceipt.Signature != refusal || gotReceipt.RefusedAt.Before(beforeRefusal) || gotReceipt.RefusedAt.After(afterRefusal) || gotReceipt.EvidenceID != wantEvidenceID {
+				t.Fatalf("start refusal receipt = %+v, want reservation=%s runner=%s item=%s generation=%d stage=%s signature=%s refused_at in [%s, %s] evidence=%s", gotReceipt, lease.ID, file.Identity.RunnerID, lease.WorkItemID, lease.FencingToken, wantStage, refusal, beforeRefusal, afterRefusal, wantEvidenceID)
 			}
 			h.scheduler.mu.Lock()
 			_, stillAccepted := h.scheduler.nativeClaims[issue.ID]
@@ -261,7 +265,8 @@ func TestNativeAcceptedClaimDispatchRefusals(t *testing.T) {
 }
 
 func TestNativePreStartRefusalReceiptsRoundTrip(t *testing.T) {
-	h := newNativeChangeHubTransport(t, "Human Review", hubserverPlanStates(), true)
+	database := testsupport.DispatchPostgresDatabase(t)
+	h := newNativeChangeHubConfigured(t, "Human Review", hubserverPlanStates(), true, false, testsupport.DispatchPostgresOrganizationConfig(t, hubserver.Config{Conversation: &hubserver.ConversationConfig{Enabled: true}}, database))
 	fixtureClient(h.admin.Transport()).baseURL.Scheme = "https"
 	identityPath := filepath.Join(t.TempDir(), "private", "identity.json")
 	file, err := runnerauth.Initialize(identityPath, fixtureClient(h.admin.Transport()).baseURL.String())
@@ -357,7 +362,9 @@ func TestNativePreStartRefusalReceiptsRoundTrip(t *testing.T) {
 	firstIssue := h.claim(t, string(item.WorkItemID))
 	firstLease := h.scheduler.nativeClaims[firstIssue.ID].lease
 	dropNextReleaseResponse.Store(true)
+	beforeFirst := time.Now().UTC().Truncate(time.Microsecond)
 	runRefusedTick(firstIssue, "memory_pressure_high")
+	afterFirst := time.Now().UTC().Add(time.Microsecond)
 	if releaseRequests.Load() < 2 {
 		t.Fatalf("release requests after lost response = %d, want >= 2", releaseRequests.Load())
 	}
@@ -368,7 +375,9 @@ func TestNativePreStartRefusalReceiptsRoundTrip(t *testing.T) {
 	if secondLease.ID == firstLease.ID || secondLease.FencingToken == firstLease.FencingToken {
 		t.Fatalf("second reservation did not advance: first=%+v second=%+v", firstLease, secondLease)
 	}
+	beforeSecond := time.Now().UTC().Truncate(time.Microsecond)
 	runRefusedTick(secondIssue, "worker_host_unavailable")
+	afterSecond := time.Now().UTC().Add(time.Microsecond)
 
 	// Verify exact 2 receipts and 0 provider attempts.
 	recovery, err := h.admin.Recovery(t.Context(), item.WorkItemID)
@@ -388,29 +397,33 @@ func TestNativePreStartRefusalReceiptsRoundTrip(t *testing.T) {
 	for _, want := range []struct {
 		lease     tracker.NativeLease
 		signature string
+		before    time.Time
+		after     time.Time
 	}{
-		{firstLease, "memory_pressure_high"},
-		{secondLease, "worker_host_unavailable"},
+		{firstLease, "memory_pressure_high", beforeFirst, afterFirst},
+		{secondLease, "worker_host_unavailable", beforeSecond, afterSecond},
 	} {
 		got, ok := byReservation[want.lease.ID]
 		if !ok {
 			t.Fatalf("missing receipt for reservation %s in %+v", want.lease.ID, recovery.StartRefusals)
 		}
 		wantEvidence := tracker.StartRefusalEvidenceID(h.organization, h.project, want.lease.ID, want.lease.FencingToken)
-		if got.RunnerID != file.Identity.RunnerID || got.WorkItemID != item.WorkItemID || got.Generation != want.lease.FencingToken || got.Stage != tracker.StartRefusalStageDispatch || got.Signature != want.signature || got.RefusedAt.IsZero() || got.EvidenceID != wantEvidence {
-			t.Fatalf("receipt mismatch: got=%+v want reservation=%s runner=%s item=%s generation=%d signature=%s evidence=%s", got, want.lease.ID, file.Identity.RunnerID, item.WorkItemID, want.lease.FencingToken, want.signature, wantEvidence)
+		if got.RunnerID != file.Identity.RunnerID || got.WorkItemID != item.WorkItemID || got.Generation != want.lease.FencingToken || got.Stage != tracker.StartRefusalStageDispatch || got.Signature != want.signature || got.RefusedAt.Before(want.before) || got.RefusedAt.After(want.after) || got.EvidenceID != wantEvidence {
+			t.Fatalf("receipt mismatch: got=%+v want reservation=%s runner=%s item=%s generation=%d signature=%s refused_at in [%s, %s] evidence=%s", got, want.lease.ID, file.Identity.RunnerID, item.WorkItemID, want.lease.FencingToken, want.signature, want.before, want.after, wantEvidence)
 		}
 	}
+	firstReceipt := byReservation[firstLease.ID]
 
 	// Refusal receipt grants no execution authority.
 	if _, err := h.native.ValidateLease(t.Context(), firstLease); err == nil {
 		t.Fatal("refused reservation still grants lease authority")
 	}
 
-	// 3) Reserve a third start, then simulate a controller restart and repeat report #1.
+	// 3) Reserve a third start, reopen the Hub and controller client, and repeat report #1.
 	h.scheduler.prepareProject = nil
 	thirdIssue := h.claim(t, string(item.WorkItemID))
 	thirdLease := h.scheduler.nativeClaims[thirdIssue.ID].lease
+	reopenedAdmin := h.reopen(t)
 	restartedClient, err := newTestClient(t, Config{URL: file.HubURL, IdentityFile: identityPath, HTTPClient: &http.Client{Transport: h.failChanges}})
 	if err != nil {
 		t.Fatal(err)
@@ -422,13 +435,26 @@ func TestNativePreStartRefusalReceiptsRoundTrip(t *testing.T) {
 	if err := restartedNative.ReleaseWithRefusal(t.Context(), firstLease, "released", &tracker.NativePreStartRefusal{
 		Stage:     tracker.StartRefusalStageDispatch,
 		Signature: "MEMORY_PRESSURE_HIGH",
-		RefusedAt: time.Now().UTC(),
+		RefusedAt: time.Now().UTC().Add(time.Minute),
 	}); err != nil {
-		t.Fatalf("replayed refusal after controller restart failed: %v", err)
+		t.Fatalf("replayed refusal after Hub and controller restart failed: %v", err)
 	}
-	// Duplicate refusal must never release another lease (thirdLease stays valid).
+	// Duplicate refusal must never release another lease (thirdLease stays valid) and must preserve the original receipt.
 	if _, err := restartedNative.ValidateLease(t.Context(), thirdLease); err != nil {
 		t.Fatalf("duplicate refusal released active third lease: %v", err)
+	}
+	afterReplay, err := reopenedAdmin.Recovery(t.Context(), item.WorkItemID)
+	if err != nil || len(afterReplay.StartRefusals) != 2 || len(afterReplay.Attempts) != 0 {
+		t.Fatalf("after replay recovery: refusals=%d attempts=%d err=%v", len(afterReplay.StartRefusals), len(afterReplay.Attempts), err)
+	}
+	var replayedFirst tracker.NativeStartRefusalReceipt
+	for _, receipt := range afterReplay.StartRefusals {
+		if receipt.Reservation == firstLease.ID {
+			replayedFirst = receipt
+		}
+	}
+	if !reflect.DeepEqual(replayedFirst, firstReceipt) {
+		t.Fatalf("first receipt mutated on replay: got=%+v want=%+v", replayedFirst, firstReceipt)
 	}
 	// Conflicting signature replay on firstLease must be rejected.
 	if err := restartedNative.ReleaseWithRefusal(t.Context(), firstLease, "released", &tracker.NativePreStartRefusal{
@@ -453,9 +479,25 @@ func TestNativePreStartRefusalReceiptsRoundTrip(t *testing.T) {
 		t.Fatalf("stale generation refusal affected active third lease: %v", err)
 	}
 
-	// 5) Another tenant has no effect.
-	crossTenantPath := "/api/v2/organizations/org_foreign/projects/" + string(h.project) + "/leases/" + string(thirdLease.ID) + "/release"
-	if err := fixtureRunnerRequest(t, h.admin.Transport(), file.Credential, http.MethodPost, crossTenantPath, tracker.NativeLeaseMutation{
+	// 5) Another populated tenant in the same PostgreSQL database has no effect in either direction.
+	other := newNativeChangeHubConfigured(t, "Human Review", hubserverPlanStates(), true, false, testsupport.DispatchPostgresOrganizationConfig(t, hubserver.Config{Conversation: &hubserver.ConversationConfig{Enabled: true}}, database))
+	fixtureClient(other.admin.Transport()).baseURL.Scheme = "https"
+	otherItem := createIndependentNativeIssue(t, other.admin, tracker.CreateIssue{Mutation: nativeMutationKey(), Title: "Other tenant item", Body: issueContractTestSections, State: "Todo"})
+	otherIdentityPath := filepath.Join(t.TempDir(), "other", "identity.json")
+	otherFile, err := runnerauth.Initialize(otherIdentityPath, fixtureClient(other.admin.Transport()).baseURL.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherEnrollment, err := other.admin.Transport().CreateRunnerEnrollment(t.Context(), other.organization, runnerauth.EnrollmentRequest{Binding: otherFile.Identity.Binding, ProjectIDs: []tracker.ProjectID{other.project}, Operations: []string{runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events, runnerauth.Collaborate}, TTLSeconds: 60})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherRedemption := runnerauth.Redemption{Binding: otherFile.Identity.Binding, Credential: otherFile.Credential, Hostname: "other-example", DisplayName: "Other runner", Capacity: 2, Version: "test", BackendIsolation: isolation.Report{"codex": {isolation.Sandbox, isolation.NativeTrusted}}}
+	if err := fixtureRunnerRequest(t, other.admin.Transport(), otherEnrollment.Token, http.MethodPost, "/api/v2/organizations/"+string(other.organization)+"/runner-enrollments/redeem", otherRedemption, &otherFile.Identity); err != nil {
+		t.Fatal(err)
+	}
+	ownReleasePath := "/api/v2/organizations/" + string(h.organization) + "/projects/" + string(h.project) + "/leases/" + string(thirdLease.ID) + "/release"
+	if err := fixtureRunnerRequest(t, reopenedAdmin.Transport(), otherFile.Credential, http.MethodPost, ownReleasePath, tracker.NativeLeaseMutation{
 		FencingToken: thirdLease.FencingToken,
 		Reason:       "released",
 		PreStartRefusal: &tracker.NativePreStartRefusal{
@@ -464,10 +506,26 @@ func TestNativePreStartRefusalReceiptsRoundTrip(t *testing.T) {
 			RefusedAt: time.Now().UTC(),
 		},
 	}, nil); err == nil {
-		t.Fatal("cross-tenant refusal request succeeded")
+		t.Fatal("other populated tenant runner released first tenant lease")
+	}
+	otherReleasePath := "/api/v2/organizations/" + string(other.organization) + "/projects/" + string(other.project) + "/leases/" + string(thirdLease.ID) + "/release"
+	if err := fixtureRunnerRequest(t, other.admin.Transport(), file.Credential, http.MethodPost, otherReleasePath, tracker.NativeLeaseMutation{
+		FencingToken: thirdLease.FencingToken,
+		Reason:       "released",
+		PreStartRefusal: &tracker.NativePreStartRefusal{
+			Stage:     tracker.StartRefusalStageDispatch,
+			Signature: "cpu_pressure_high",
+			RefusedAt: time.Now().UTC(),
+		},
+	}, nil); err == nil {
+		t.Fatal("cross-tenant refusal request against populated tenant succeeded")
 	}
 	if _, err := restartedNative.ValidateLease(t.Context(), thirdLease); err != nil {
 		t.Fatalf("cross-tenant refusal affected active third lease: %v", err)
+	}
+	otherRecovery, err := other.admin.Recovery(t.Context(), otherItem.WorkItemID)
+	if err != nil || len(otherRecovery.StartRefusals) != 0 || len(otherRecovery.Attempts) != 0 {
+		t.Fatalf("other tenant recovery contaminated: refusals=%+v attempts=%+v err=%v", otherRecovery.StartRefusals, otherRecovery.Attempts, err)
 	}
 
 	// 6) Secrets / command arguments in refusal signature are rejected.
