@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/digitaldrywood/detent/internal/hubclient/api"
+	"github.com/digitaldrywood/detent/internal/hubclient/api/conversationclient"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -14,9 +15,9 @@ type Client = api.Client
 
 type Config = api.Config
 
-type ConversationControl = api.ConversationControl
+type ConversationControl = conversationclient.ConversationControl
 
-type ConversationIdentity = api.ConversationIdentity
+type ConversationIdentity = conversationclient.ConversationIdentity
 
 func EnrollRunner(ctx context.Context, path string, organization tracker.OrganizationID, enrollment string, machine Machine) (identity runnerauth.Identity, resultErr error) {
 	return api.EnrollRunner(ctx, path, organization, enrollment, machine)

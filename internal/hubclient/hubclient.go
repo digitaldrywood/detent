@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/digitaldrywood/detent/internal/hubclient/api"
+	"github.com/digitaldrywood/detent/internal/hubclient/api/conversationclient"
 	"github.com/digitaldrywood/detent/internal/hubclient/dispatch"
 	"github.com/digitaldrywood/detent/internal/hubclient/nativechange"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
@@ -15,15 +16,15 @@ type APIError = api.APIError
 type Client = api.Client
 
 type Config = api.Config
-type ConversationAttachment = api.ConversationAttachment
-type ConversationBindRequest = api.ConversationBindRequest
-type ConversationBindResponse = api.ConversationBindResponse
-type ConversationControl = api.ConversationControl
-type ConversationControlsPage = api.ConversationControlsPage
-type ConversationExpected = api.ConversationExpected
-type ConversationIdentity = api.ConversationIdentity
-type ConversationTurnEventsRequest = api.ConversationTurnEventsRequest
-type ConversationUnbindRequest = api.ConversationUnbindRequest
+type ConversationAttachment = conversationclient.ConversationAttachment
+type ConversationBindRequest = conversationclient.ConversationBindRequest
+type ConversationBindResponse = conversationclient.ConversationBindResponse
+type ConversationControl = conversationclient.ConversationControl
+type ConversationControlsPage = conversationclient.ConversationControlsPage
+type ConversationExpected = conversationclient.ConversationExpected
+type ConversationIdentity = conversationclient.ConversationIdentity
+type ConversationTurnEventsRequest = conversationclient.ConversationTurnEventsRequest
+type ConversationUnbindRequest = conversationclient.ConversationUnbindRequest
 
 func EnrollRunner(ctx context.Context, path string, organization tracker.OrganizationID, enrollment string, machine Machine) (identity runnerauth.Identity, resultErr error) {
 	return api.EnrollRunner(ctx, path, organization, enrollment, machine)
@@ -31,7 +32,7 @@ func EnrollRunner(ctx context.Context, path string, organization tracker.Organiz
 
 var ErrNoClaimableWork = api.ErrNoClaimableWork
 var ErrNoWorkspace = api.ErrNoWorkspace
-var ErrStaleConversation = api.ErrStaleConversation
+var ErrStaleConversation = conversationclient.ErrStaleConversation
 var ErrStaleWorkspace = api.ErrStaleWorkspace
 var ErrUnavailable = api.ErrUnavailable
 var ErrWorkspacesNotServed = api.ErrWorkspacesNotServed

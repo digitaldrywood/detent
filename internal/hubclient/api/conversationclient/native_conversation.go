@@ -1,4 +1,4 @@
-package api
+package conversationclient
 
 import (
 	"context"
@@ -17,9 +17,22 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/digitaldrywood/detent/internal/hubclient/api"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
+
+type Client struct {
+	native *api.NativeClient
+}
+
+func New(native *api.NativeClient) *Client {
+	return &Client{native: native}
+}
+
+func (c *Client) HubFeature(ctx context.Context, feature string) (bool, error) {
+	return c.native.HubFeature(ctx, feature)
+}
 
 // ErrStaleConversation reports that the hub no longer recognises this
 // attempt as the owner of the conversation execution.
@@ -130,32 +143,32 @@ type ConversationUnbindRequest struct {
 }
 
 // BindConversation binds the attempt to the work item's conversation.
-func (c *NativeClient) BindConversation(ctx context.Context, item tracker.NativeWorkItemID, request ConversationBindRequest) (ConversationBindResponse, error) {
+func (c *Client) BindConversation(ctx context.Context, item tracker.NativeWorkItemID, request ConversationBindRequest) (ConversationBindResponse, error) {
 	var response ConversationBindResponse
-	path, err := NativeItemPath(item)
+	path, err := api.NativeItemPath(item)
 	if err != nil {
 		return response, err
 	}
-	err = c.client.request(ctx, http.MethodPost, c.base()+path+"/conversation/bind", request, &response)
+	err = c.native.Transport().Request(ctx, http.MethodPost, c.native.Scope()+path+"/conversation/bind", request, &response)
 	return response, conversationError(err)
 }
 
 // UnbindConversation ends the attempt's binding with the run outcome.
-func (c *NativeClient) UnbindConversation(ctx context.Context, item tracker.NativeWorkItemID, request ConversationUnbindRequest) error {
-	path, err := NativeItemPath(item)
+func (c *Client) UnbindConversation(ctx context.Context, item tracker.NativeWorkItemID, request ConversationUnbindRequest) error {
+	path, err := api.NativeItemPath(item)
 	if err != nil {
 		return err
 	}
-	return conversationError(c.client.request(ctx, http.MethodPost, c.base()+path+"/conversation/unbind", request, nil))
+	return conversationError(c.native.Transport().Request(ctx, http.MethodPost, c.native.Scope()+path+"/conversation/unbind", request, nil))
 }
 
 // ReportConversationTurnEvents posts a batch of turn events and returns the
 // conversation's event sequence after the batch.
-func (c *NativeClient) ReportConversationTurnEvents(ctx context.Context, conversationID string, request ConversationTurnEventsRequest) (int64, error) {
+func (c *Client) ReportConversationTurnEvents(ctx context.Context, conversationID string, request ConversationTurnEventsRequest) (int64, error) {
 	var response struct {
 		EventSeq int64 `json:"event_seq"`
 	}
-	err := c.client.request(ctx, http.MethodPost, c.base()+"/conversations/"+url.PathEscape(conversationID)+"/turn-events", request, &response)
+	err := c.native.Transport().Request(ctx, http.MethodPost, c.native.Scope()+"/conversations/"+url.PathEscape(conversationID)+"/turn-events", request, &response)
 	return response.EventSeq, conversationError(err)
 }
 
@@ -170,7 +183,7 @@ func (c *NativeClient) ReportConversationTurnEvents(ctx context.Context, convers
 // ever reached the bound attempt. This is one request that legitimately
 // outlives an ordinary Hub call; the client's default still bounds every other
 // call.
-func (c *NativeClient) ConversationControls(ctx context.Context, conversationID string, identity ConversationIdentity, after int64, wait time.Duration) (ConversationControlsPage, error) {
+func (c *Client) ConversationControls(ctx context.Context, conversationID string, identity ConversationIdentity, after int64, wait time.Duration) (ConversationControlsPage, error) {
 	page := ConversationControlsPage{Controls: []ConversationControl{}, Cursor: after}
 	query := url.Values{"after": {strconv.FormatInt(after, 10)}, "wait": {strconv.Itoa(int(wait / time.Second))}}
 	headers := http.Header{
@@ -178,7 +191,7 @@ func (c *NativeClient) ConversationControls(ctx context.Context, conversationID 
 		"X-Detent-Fencing-Token": {strconv.FormatInt(int64(identity.FencingToken), 10)},
 		"X-Detent-Attempt":       {identity.AttemptID},
 	}
-	err := c.client.requestWithDeadline(ctx, conversationPollTimeout(wait), http.MethodGet, c.base()+"/conversations/"+url.PathEscape(conversationID)+"/controls?"+query.Encode(), headers, nil, &page)
+	err := c.native.Transport().RequestWithDeadline(ctx, conversationPollTimeout(wait), http.MethodGet, c.native.Scope()+"/conversations/"+url.PathEscape(conversationID)+"/controls?"+query.Encode(), headers, nil, &page)
 	return page, conversationError(err)
 }
 
@@ -194,7 +207,7 @@ func conversationPollTimeout(wait time.Duration) time.Duration {
 
 // conversationError maps hub error codes onto the worker vocabulary.
 func conversationError(err error) error {
-	var apiErr *APIError
+	var apiErr *api.APIError
 	if !errors.As(err, &apiErr) {
 		return err
 	}
@@ -204,7 +217,7 @@ func conversationError(err error) error {
 	case apiErr.Code == "stale_execution":
 		return fmt.Errorf("%w: %w: %w", ErrStaleConversation, runner.ErrExecutionAuthorityUnavailable, err)
 	case apiErr.Code == "revision_conflict":
-		return fmt.Errorf("%w: %w", ErrUnavailable, err)
+		return fmt.Errorf("%w: %w", api.ErrUnavailable, err)
 	default:
 		return err
 	}
@@ -217,8 +230,8 @@ func conversationError(err error) error {
 type conversationSession struct {
 	lifetimeDone  <-chan struct{}
 	lifetimeCause func() error
-	timings       SessionTimings
-	client        *NativeClient
+	timings       api.SessionTimings
+	client        *Client
 	item          tracker.NativeWorkItemID
 	id            string
 	identity      ConversationIdentity
@@ -268,13 +281,13 @@ type conversationSession struct {
 	closeOnce  sync.Once
 }
 
-func newConversationSession(ctx context.Context, client *NativeClient, item tracker.NativeWorkItemID, identity ConversationIdentity, response ConversationBindResponse, leaseCheck func(context.Context) error, logger *slog.Logger, ready <-chan struct{}) *conversationSession {
+func newConversationSession(ctx context.Context, client *Client, item tracker.NativeWorkItemID, identity ConversationIdentity, response ConversationBindResponse, leaseCheck func(context.Context) error, logger *slog.Logger, ready <-chan struct{}) *conversationSession {
 	pollCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	flushCtx, flushCancel := context.WithCancel(context.WithoutCancel(ctx))
 	s := &conversationSession{
 		lifetimeDone:  ctx.Done(),
 		lifetimeCause: func() error { return context.Cause(ctx) },
-		timings:       client.client.sessionTimings.withDefaults(),
+		timings:       sessionTimingsWithDefaults(client.native.Transport().SessionTimings()),
 		client:        client, item: item, id: response.ConversationID, identity: identity, resume: response.Resume.ThreadID,
 		continuation: response.Continuation == nil || *response.Continuation,
 		resumeMode:   conversationResumeMode(response),
@@ -457,7 +470,7 @@ func (s *conversationSession) Report(ctx context.Context, events []runner.Conver
 				return fmt.Errorf("report conversation turn events: %w", ErrStaleConversation)
 			}
 			if len(s.held) > 0 || event.Type == runner.ConversationEventTurnCompleted {
-				if len(s.held) >= conversationMaxBatchEvents || conversationQueuedBytes(s.held)+conversationEventBytes(event) > s.timings.withDefaults().MaxQueuedBytes {
+				if len(s.held) >= conversationMaxBatchEvents || conversationQueuedBytes(s.held)+conversationEventBytes(event) > sessionTimingsWithDefaults(s.timings).MaxQueuedBytes {
 					if len(s.held) == 0 {
 						return errors.New("conversation turn completion exceeds report capacity")
 					}
@@ -466,10 +479,10 @@ func (s *conversationSession) Report(ctx context.Context, events []runner.Conver
 				s.held = append(s.held, event)
 				break
 			}
-			if event.Type == runner.ConversationEventQuestionOpened && (len(s.events)+s.controlResults >= conversationMaxBatchEvents || conversationQueuedBytes(s.events)+s.controlResults*s.controlResultBytes() >= s.timings.withDefaults().MaxQueuedBytes) {
-				return fmt.Errorf("conversation question publication has no report capacity: %w", ErrUnavailable)
+			if event.Type == runner.ConversationEventQuestionOpened && (len(s.events)+s.controlResults >= conversationMaxBatchEvents || conversationQueuedBytes(s.events)+s.controlResults*s.controlResultBytes() >= sessionTimingsWithDefaults(s.timings).MaxQueuedBytes) {
+				return fmt.Errorf("conversation question publication has no report capacity: %w", api.ErrUnavailable)
 			}
-			if len(s.events)+s.controlResults < conversationMaxBatchEvents && (event.Type == runner.ConversationEventDelta || conversationQueuedBytes(s.events)+s.controlResults*s.controlResultBytes() < s.timings.withDefaults().MaxQueuedBytes) {
+			if len(s.events)+s.controlResults < conversationMaxBatchEvents && (event.Type == runner.ConversationEventDelta || conversationQueuedBytes(s.events)+s.controlResults*s.controlResultBytes() < sessionTimingsWithDefaults(s.timings).MaxQueuedBytes) {
 				s.events = append(s.events, event)
 				s.boundQueuedLocked()
 				break
@@ -516,7 +529,7 @@ func (s *conversationSession) Report(ctx context.Context, events []runner.Conver
 // the oldest deltas are dropped. Turn, question, item and control events are
 // never dropped. s.mu is held by the caller.
 func (s *conversationSession) boundQueuedLocked() {
-	limit := max(0, s.timings.withDefaults().MaxQueuedBytes-s.controlResults*s.controlResultBytes())
+	limit := max(0, sessionTimingsWithDefaults(s.timings).MaxQueuedBytes-s.controlResults*s.controlResultBytes())
 	if conversationQueuedBytes(s.events) <= limit {
 		return
 	}
@@ -628,7 +641,7 @@ func (s *conversationSession) pollLoop(ctx context.Context, queued []Conversatio
 		s.mu.Lock()
 		after := s.cursor
 		s.mu.Unlock()
-		page, err := s.client.ConversationControls(ctx, s.id, s.identity, after, s.timings.withDefaults().PollWait)
+		page, err := s.client.ConversationControls(ctx, s.id, s.identity, after, sessionTimingsWithDefaults(s.timings).PollWait)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
@@ -649,7 +662,7 @@ func (s *conversationSession) pollLoop(ctx context.Context, queued []Conversatio
 			} else {
 				suppressed++
 			}
-			if !sleepContext(ctx, s.timings.withDefaults().ReportBackoff*time.Duration(min(failures, 8))) {
+			if !sleepContext(ctx, sessionTimingsWithDefaults(s.timings).ReportBackoff*time.Duration(min(failures, 8))) {
 				return
 			}
 			continue
@@ -669,7 +682,7 @@ func (s *conversationSession) pollLoop(ctx context.Context, queued []Conversatio
 // this runner is. Such a refusal is permanent for the attempt; a rate limit
 // or a server error is not.
 func conversationPollRefused(err error) bool {
-	var apiErr *APIError
+	var apiErr *api.APIError
 	if !errors.As(err, &apiErr) || apiErr == nil {
 		return false
 	}
@@ -727,7 +740,7 @@ func (s *conversationSession) deliver(ctx context.Context, control ConversationC
 }
 
 func (s *conversationSession) controlResultBytes() int {
-	return min(conversationControlErrorBytes, s.timings.withDefaults().MaxQueuedBytes)
+	return min(conversationControlErrorBytes, sessionTimingsWithDefaults(s.timings).MaxQueuedBytes)
 }
 
 func (s *conversationSession) reserveControlResult(ctx context.Context) bool {
@@ -742,7 +755,7 @@ func (s *conversationSession) reserveControlResult(ctx context.Context) bool {
 		if s.closing || ctx.Err() != nil || lifetimeCause() != nil {
 			return false
 		}
-		if len(s.events)+s.controlResults < conversationMaxBatchEvents && conversationQueuedBytes(s.events)+(s.controlResults+1)*s.controlResultBytes() <= s.timings.withDefaults().MaxQueuedBytes {
+		if len(s.events)+s.controlResults < conversationMaxBatchEvents && conversationQueuedBytes(s.events)+(s.controlResults+1)*s.controlResultBytes() <= sessionTimingsWithDefaults(s.timings).MaxQueuedBytes {
 			s.controlResults++
 			return true
 		}
@@ -850,7 +863,7 @@ func (s *conversationSession) reportLoop(ctx context.Context, reportCtx context.
 		case <-s.stop:
 			return
 		}
-		if !sleepContext(ctx, s.timings.withDefaults().FlushInterval) {
+		if !sleepContext(ctx, sessionTimingsWithDefaults(s.timings).FlushInterval) {
 			return
 		}
 		if err := s.flush(reportCtx); err != nil {
@@ -1030,10 +1043,10 @@ func conversationTruncateBytes(value string, limit int) string {
 // it contained. A session the hub no longer owns is not a rejection: every
 // event of the batch would fail the same way.
 func conversationBatchRejected(err error) bool {
-	if errors.Is(err, ErrStaleConversation) || errors.Is(err, runner.ErrNoConversation) || errors.Is(err, ErrUnavailable) {
+	if errors.Is(err, ErrStaleConversation) || errors.Is(err, runner.ErrNoConversation) || errors.Is(err, api.ErrUnavailable) {
 		return false
 	}
-	var apiErr *APIError
+	var apiErr *api.APIError
 	if !errors.As(err, &apiErr) || apiErr == nil {
 		return false
 	}
@@ -1050,7 +1063,7 @@ func (s *conversationSession) postBatch(ctx context.Context, batch []runner.Conv
 		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("report %d conversation turn events: %w", len(batch), errors.Join(lastErr, err))
 		}
-		if attempt > 0 && !sleepContext(ctx, s.timings.withDefaults().ReportBackoff<<uint(min(attempt-1, 3))) {
+		if attempt > 0 && !sleepContext(ctx, sessionTimingsWithDefaults(s.timings).ReportBackoff<<uint(min(attempt-1, 3))) {
 			return fmt.Errorf("report %d conversation turn events: %w", len(batch), errors.Join(lastErr, ctx.Err()))
 		}
 		postCtx, cancel := context.WithTimeout(ctx, conversationReportTimeout)
@@ -1060,7 +1073,7 @@ func (s *conversationSession) postBatch(ctx context.Context, batch []runner.Conv
 			return nil
 		}
 		lastErr = fmt.Errorf("attempt %d: %w", attempt+1, err)
-		if !errors.Is(err, ErrUnavailable) {
+		if !errors.Is(err, api.ErrUnavailable) {
 			return fmt.Errorf("report %d conversation turn events: %w", len(batch), lastErr)
 		}
 		if attempt+1 >= conversationQuestionReportAttempts {
@@ -1116,18 +1129,11 @@ func sleepContext(ctx context.Context, duration time.Duration) bool {
 	}
 }
 
-func NewConversationSession(ctx context.Context, client *NativeClient, item tracker.NativeWorkItemID, identity ConversationIdentity, response ConversationBindResponse, leaseCheck func(context.Context) error, logger *slog.Logger, ready <-chan struct{}) runner.ConversationSession {
+func NewConversationSession(ctx context.Context, client *Client, item tracker.NativeWorkItemID, identity ConversationIdentity, response ConversationBindResponse, leaseCheck func(context.Context) error, logger *slog.Logger, ready <-chan struct{}) runner.ConversationSession {
 	return newConversationSession(ctx, client, item, identity, response, leaseCheck, logger, ready)
 }
 
-type SessionTimings struct {
-	FlushInterval  time.Duration
-	ReportBackoff  time.Duration
-	PollWait       time.Duration
-	MaxQueuedBytes int
-}
-
-func (t SessionTimings) withDefaults() SessionTimings {
+func sessionTimingsWithDefaults(t api.SessionTimings) api.SessionTimings {
 	if t.FlushInterval <= 0 {
 		t.FlushInterval = conversationFlushInterval
 	}

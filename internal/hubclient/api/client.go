@@ -45,6 +45,13 @@ func (e *responseSizeError) Unwrap() error {
 	return ErrUnavailable
 }
 
+type SessionTimings struct {
+	FlushInterval  time.Duration
+	ReportBackoff  time.Duration
+	PollWait       time.Duration
+	MaxQueuedBytes int
+}
+
 type Config struct {
 	Enrollment        *RunnerState
 	ArtifactSettings  func() (string, int64)

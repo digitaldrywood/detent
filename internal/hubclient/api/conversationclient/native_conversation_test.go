@@ -1,4 +1,4 @@
-package api
+package conversationclient
 
 import (
 	"context"
@@ -18,6 +18,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/digitaldrywood/detent/internal/hubclient/api"
+	"github.com/digitaldrywood/detent/internal/hubclient/internal/testsupport"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -53,15 +55,20 @@ type conversationHub struct {
 	controlsWake  chan struct{}
 }
 
-type conversationExecutionFixture struct{ client *NativeClient }
+type conversationExecutionFixture struct{ client *Client }
 
 func newConversationHub(t *testing.T) (*conversationHub, *conversationExecutionFixture) {
+	t.Helper()
+	return newConversationHubWithTimings(t, fastSessionTimings())
+}
+
+func newConversationHubWithTimings(t *testing.T, timings api.SessionTimings) (*conversationHub, *conversationExecutionFixture) {
 	t.Helper()
 	hub := &conversationHub{t: t, bindStatus: http.StatusOK, controlsWake: make(chan struct{}, 16), hangEvents: make(chan struct{})}
 	server := httptest.NewServer(hub)
 	t.Cleanup(server.Close)
 	t.Cleanup(func() { close(hub.hangEvents) })
-	client, err := New(Config{URL: server.URL, TokenSource: func() string { return "test" }, HTTPClient: server.Client(), SessionTimings: fastSessionTimings()})
+	client, err := api.New(api.Config{URL: server.URL, TokenSource: func() string { return "test" }, HTTPClient: server.Client(), SessionTimings: timings})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -69,7 +76,7 @@ func newConversationHub(t *testing.T) (*conversationHub, *conversationExecutionF
 	if err != nil {
 		t.Fatal(err)
 	}
-	return hub, &conversationExecutionFixture{client: native}
+	return hub, &conversationExecutionFixture{client: New(native)}
 }
 func (e *conversationExecutionFixture) BindConversation(ctx context.Context, capabilities runner.ConversationCapabilities, resume string) (runner.ConversationSession, error) {
 	identity := ConversationIdentity{LeaseID: "lease-1", FencingToken: 7, AttemptID: "attempt_1"}
@@ -79,8 +86,8 @@ func (e *conversationExecutionFixture) BindConversation(ctx context.Context, cap
 	}
 	return newConversationSession(ctx, e.client, tracker.NativeWorkItemID("wi_"+strings.Repeat("c", 32)), identity, response, func(context.Context) error { return nil }, slog.Default(), nil), nil
 }
-func fastSessionTimings() SessionTimings {
-	return SessionTimings{FlushInterval: 20 * time.Millisecond, ReportBackoff: 10 * time.Millisecond, PollWait: time.Second}
+func fastSessionTimings() api.SessionTimings {
+	return api.SessionTimings{FlushInterval: 20 * time.Millisecond, ReportBackoff: 10 * time.Millisecond, PollWait: time.Second}
 }
 
 func (h *conversationHub) push(controls ...ConversationControl) {
@@ -487,7 +494,7 @@ func TestNativeConversationReportBatchesAndRetries(t *testing.T) {
 				var requests []ConversationTurnEventsRequest
 				committed := make(map[string]struct{})
 				var accepted []runner.ConversationTurnEvent
-				client, err := New(Config{URL: "https://hub.example", TokenSource: func() string { return "test" }, HTTPClient: &http.Client{Transport: executionRoundTrip(func(request *http.Request) (*http.Response, error) {
+				client, err := api.New(api.Config{URL: "https://hub.example", TokenSource: func() string { return "test" }, HTTPClient: &http.Client{Transport: testsupport.RoundTrip(func(request *http.Request) (*http.Response, error) {
 					var batch ConversationTurnEventsRequest
 					if err := json.NewDecoder(request.Body).Decode(&batch); err != nil {
 						return nil, err
@@ -519,7 +526,7 @@ func TestNativeConversationReportBatchesAndRetries(t *testing.T) {
 				}
 				question := runner.ConversationTurnEvent{Type: runner.ConversationEventQuestionOpened, ThreadID: "thread-1", TurnID: "turn-1", RequestID: "req-1", Prompts: json.RawMessage(`[{"id":"approach","question":"Which?","options":[],"free_text":true}]`)}
 				batch := []runner.ConversationTurnEvent{{Type: runner.ConversationEventTurnStarted, ThreadID: "thread-1", TurnID: "turn-1"}}
-				session := &conversationSession{lifetimeDone: ctx.Done(), lifetimeCause: func() error { return context.Cause(ctx) }, client: native, id: "conv_test", identity: ConversationIdentity{LeaseID: "lease-1", FencingToken: 7, AttemptID: "attempt_1"}, commands: make(chan runner.AgentControl, 64), logger: slog.Default()}
+				session := &conversationSession{lifetimeDone: ctx.Done(), lifetimeCause: func() error { return context.Cause(ctx) }, client: New(native), id: "conv_test", identity: ConversationIdentity{LeaseID: "lease-1", FencingToken: 7, AttemptID: "attempt_1"}, commands: make(chan runner.AgentControl, 64), logger: slog.Default()}
 				if queued {
 					session.events = []runner.ConversationTurnEvent{question}
 				} else {
@@ -585,7 +592,7 @@ func TestNativeConversationReportBatchesAndRetries(t *testing.T) {
 		t.Run(fmt.Sprintf("recover after %d transient responses", failures), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				hub := &conversationHub{t: t, reportFailure: failures}
-				client, err := New(Config{URL: "https://hub.example", TokenSource: func() string { return "test" }, HTTPClient: &http.Client{Transport: executionRoundTrip(func(request *http.Request) (*http.Response, error) {
+				client, err := api.New(api.Config{URL: "https://hub.example", TokenSource: func() string { return "test" }, HTTPClient: &http.Client{Transport: testsupport.RoundTrip(func(request *http.Request) (*http.Response, error) {
 					response := httptest.NewRecorder()
 					hub.ServeHTTP(response, request)
 					return response.Result(), nil
@@ -597,7 +604,7 @@ func TestNativeConversationReportBatchesAndRetries(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				session := &conversationSession{client: native, id: "conv-1", identity: ConversationIdentity{LeaseID: "lease-1", FencingToken: 7, AttemptID: "attempt_1"}}
+				session := &conversationSession{client: New(native), id: "conv-1", identity: ConversationIdentity{LeaseID: "lease-1", FencingToken: 7, AttemptID: "attempt_1"}}
 				events := []runner.ConversationTurnEvent{{Type: runner.ConversationEventTurnStarted, ThreadID: "t", TurnID: "turn-1"}}
 				if err := session.postBatch(t.Context(), events, nil); err != nil {
 					t.Fatalf("discarded a batch before the Hub recovered: %v", err)
@@ -938,7 +945,7 @@ func TestNativeConversationPublicationConflictPreservesBatch(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				var requests []ConversationTurnEventsRequest
-				client, err := New(Config{URL: "http://hub.test", TokenSource: func() string { return "test" }, HTTPClient: &http.Client{Transport: executionRoundTrip(func(request *http.Request) (*http.Response, error) {
+				client, err := api.New(api.Config{URL: "http://hub.test", TokenSource: func() string { return "test" }, HTTPClient: &http.Client{Transport: testsupport.RoundTrip(func(request *http.Request) (*http.Response, error) {
 					var batch ConversationTurnEventsRequest
 					if err := json.NewDecoder(request.Body).Decode(&batch); err != nil {
 						return nil, err
@@ -960,7 +967,7 @@ func TestNativeConversationPublicationConflictPreservesBatch(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				session := &conversationSession{client: native, id: "conv_test", identity: ConversationIdentity{LeaseID: "lease_test", FencingToken: 1, AttemptID: "attempt_test"}}
+				session := &conversationSession{client: New(native), id: "conv_test", identity: ConversationIdentity{LeaseID: "lease_test", FencingToken: 1, AttemptID: "attempt_test"}}
 				batch := []runner.ConversationTurnEvent{{Type: runner.ConversationEventTurnStarted, ThreadID: "thread_test", TurnID: "turn_test"}}
 				if test.multiple {
 					batch = append(batch, runner.ConversationTurnEvent{Type: runner.ConversationEventControlResult, Key: "continue_test", Status: runner.ConversationControlDelivered})
@@ -1166,7 +1173,7 @@ func TestNativeConversationBoundsEventsWhileTheHubStalls(t *testing.T) {
 				var accepted []runner.ConversationTurnEvent
 				attempts := 0
 				receipts := make(map[string]struct{})
-				client, err := New(Config{URL: "https://hub.example", TokenSource: func() string { return "test" }, HTTPClient: &http.Client{Transport: executionRoundTrip(func(request *http.Request) (*http.Response, error) {
+				client, err := api.New(api.Config{URL: "https://hub.example", TokenSource: func() string { return "test" }, HTTPClient: &http.Client{Transport: testsupport.RoundTrip(func(request *http.Request) (*http.Response, error) {
 					var batch ConversationTurnEventsRequest
 					if err := json.NewDecoder(request.Body).Decode(&batch); err != nil {
 						return nil, err
@@ -1200,9 +1207,9 @@ func TestNativeConversationBoundsEventsWhileTheHubStalls(t *testing.T) {
 					t.Fatal(err)
 				}
 				session := &conversationSession{
-					lifetimeDone: ctx.Done(), lifetimeCause: func() error { return context.Cause(ctx) }, client: native, id: "conv_test",
+					lifetimeDone: ctx.Done(), lifetimeCause: func() error { return context.Cause(ctx) }, client: New(native), id: "conv_test",
 					identity: ConversationIdentity{LeaseID: "lease-1", FencingToken: 7, AttemptID: "attempt_1"},
-					timings:  SessionTimings{MaxQueuedBytes: test.bytes}, logger: slog.Default(),
+					timings:  api.SessionTimings{MaxQueuedBytes: test.bytes}, logger: slog.Default(),
 					thread: "thread-1", turn: "turn-1", turnEnded: make(chan struct{}), turnWaiters: &sync.WaitGroup{},
 					commands: make(chan runner.AgentControl, 64), kick: make(chan struct{}, 1), stop: make(chan struct{}), closed: make(chan struct{}),
 				}
@@ -1314,7 +1321,7 @@ func TestNativeConversationBoundsEventsWhileTheHubStalls(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			session := &conversationSession{
-				lifetimeDone: ctx.Done(), lifetimeCause: func() error { return context.Cause(ctx) }, timings: SessionTimings{MaxQueuedBytes: 1000}, logger: slog.Default(),
+				lifetimeDone: ctx.Done(), lifetimeCause: func() error { return context.Cause(ctx) }, timings: api.SessionTimings{MaxQueuedBytes: 1000}, logger: slog.Default(),
 				thread: "thread-1", turn: "turn-1", turnEnded: make(chan struct{}), turnWaiters: &sync.WaitGroup{},
 				commands: make(chan runner.AgentControl, 2), kick: make(chan struct{}, 1), stop: make(chan struct{}),
 			}
@@ -1422,7 +1429,7 @@ func TestNativeConversationBoundsEventsWhileTheHubStalls(t *testing.T) {
 			synctest.Wait()
 			select {
 			case err := <-result:
-				if !errors.Is(err, ErrUnavailable) {
+				if !errors.Is(err, api.ErrUnavailable) {
 					t.Fatalf("full-queue callback lost its infrastructure refusal: %v", err)
 				}
 			default:
@@ -1451,7 +1458,7 @@ func TestNativeConversationBoundsEventsWhileTheHubStalls(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				hub := &conversationHub{t: t, reportFailure: 10000}
 				posted := make(chan struct{}, 1)
-				client, err := New(Config{URL: "https://hub.example", TokenSource: func() string { return "test" }, HTTPClient: &http.Client{Transport: executionRoundTrip(func(request *http.Request) (*http.Response, error) {
+				client, err := api.New(api.Config{URL: "https://hub.example", TokenSource: func() string { return "test" }, HTTPClient: &http.Client{Transport: testsupport.RoundTrip(func(request *http.Request) (*http.Response, error) {
 					if strings.HasSuffix(request.URL.Path, "/controls") {
 						<-request.Context().Done()
 						return nil, request.Context().Err()
@@ -1468,7 +1475,7 @@ func TestNativeConversationBoundsEventsWhileTheHubStalls(t *testing.T) {
 					response := httptest.NewRecorder()
 					hub.ServeHTTP(response, request)
 					return response.Result(), nil
-				})}, SessionTimings: SessionTimings{MaxQueuedBytes: 128}})
+				})}, SessionTimings: api.SessionTimings{MaxQueuedBytes: 128}})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1478,7 +1485,7 @@ func TestNativeConversationBoundsEventsWhileTheHubStalls(t *testing.T) {
 				}
 				lifetime, cancelExecution := context.WithCancel(t.Context())
 				defer cancelExecution()
-				session := newConversationSession(lifetime, native, tracker.NativeWorkItemID("wi_"+strings.Repeat("c", 32)), ConversationIdentity{LeaseID: "lease-1", FencingToken: 7, AttemptID: "attempt_1"}, ConversationBindResponse{ConversationID: "conv_test"}, nil, slog.Default(), nil)
+				session := newConversationSession(lifetime, New(native), tracker.NativeWorkItemID("wi_"+strings.Repeat("c", 32)), ConversationIdentity{LeaseID: "lease-1", FencingToken: 7, AttemptID: "attempt_1"}, ConversationBindResponse{ConversationID: "conv_test"}, nil, slog.Default(), nil)
 				t.Cleanup(func() { _ = session.Close(context.Background(), runner.ConversationOutcomeInterrupted, nil) })
 				events := make([]runner.ConversationTurnEvent, test.events)
 				for i := range events {
@@ -1554,7 +1561,7 @@ func TestNativeConversationBoundsEventsWhileTheHubStalls(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				hub := &conversationHub{t: t}
-				client, err := New(Config{URL: "https://hub.example", TokenSource: func() string { return "test" }, HTTPClient: providerHandlerClient(hub)})
+				client, err := api.New(api.Config{URL: "https://hub.example", TokenSource: func() string { return "test" }, HTTPClient: testsupport.HandlerClient(hub)})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1562,7 +1569,7 @@ func TestNativeConversationBoundsEventsWhileTheHubStalls(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				session := &conversationSession{lifetimeDone: t.Context().Done(), lifetimeCause: func() error { return context.Cause(t.Context()) }, client: native, id: "conv_test", identity: ConversationIdentity{LeaseID: "lease-1", FencingToken: 7, AttemptID: "attempt_1"}, timings: SessionTimings{MaxQueuedBytes: 128}, turnEnded: make(chan struct{}), turnWaiters: &sync.WaitGroup{}, commands: make(chan runner.AgentControl), kick: make(chan struct{}, 1), logger: slog.Default()}
+				session := &conversationSession{lifetimeDone: t.Context().Done(), lifetimeCause: func() error { return context.Cause(t.Context()) }, client: New(native), id: "conv_test", identity: ConversationIdentity{LeaseID: "lease-1", FencingToken: 7, AttemptID: "attempt_1"}, timings: api.SessionTimings{MaxQueuedBytes: 128}, turnEnded: make(chan struct{}), turnWaiters: &sync.WaitGroup{}, commands: make(chan runner.AgentControl), kick: make(chan struct{}, 1), logger: slog.Default()}
 				if !session.reserveControlResult(t.Context()) {
 					t.Fatal("initial control result has no report capacity")
 				}
@@ -1585,7 +1592,7 @@ func TestNativeConversationBoundsEventsWhileTheHubStalls(t *testing.T) {
 					events = append(events, runner.ConversationTurnEvent{Type: runner.ConversationEventItem, ProviderItemID: strconv.Itoa(i), Kind: runner.ConversationItemTool, Summary: test.summary})
 				}
 				err = session.Report(t.Context(), events)
-				if err == nil || errors.Is(err, ErrUnavailable) {
+				if err == nil || errors.Is(err, api.ErrUnavailable) {
 					t.Fatalf("held overflow = %v, want a non-retryable protocol refusal", err)
 				}
 				if !reflect.DeepEqual(session.held, events[:test.wantAccepted]) && (len(session.held) != 0 || test.wantAccepted != 0) {
@@ -1615,8 +1622,9 @@ func TestNativeConversationBoundsEventsWhileTheHubStalls(t *testing.T) {
 		})
 	}
 	const queueLimit = 4096
-	hub, execution := newConversationHub(t)
-	execution.client.client.sessionTimings.MaxQueuedBytes = queueLimit
+	timings := fastSessionTimings()
+	timings.MaxQueuedBytes = queueLimit
+	hub, execution := newConversationHubWithTimings(t, timings)
 	hub.mu.Lock()
 	hub.hangReports = true
 	hub.mu.Unlock()

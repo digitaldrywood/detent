@@ -1,4 +1,4 @@
-package api
+package conversationclient
 
 import (
 	"context"
@@ -27,8 +27,8 @@ type ConversationAttachment struct {
 }
 
 // DownloadConversationAttachment fetches one attachment's bytes.
-func (c *NativeClient) DownloadConversationAttachment(ctx context.Context, path string) ([]byte, error) {
-	content, _, err := c.client.download(ctx, path, maxConversationAttachmentBytes)
+func (c *Client) DownloadConversationAttachment(ctx context.Context, path string) ([]byte, error) {
+	content, _, err := c.native.Transport().Download(ctx, path, maxConversationAttachmentBytes)
 	return content, err
 }
 

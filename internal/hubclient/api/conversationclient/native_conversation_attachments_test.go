@@ -1,4 +1,4 @@
-package api
+package conversationclient
 
 import (
 	"io"
@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/digitaldrywood/detent/internal/hubclient/api"
 	"github.com/digitaldrywood/detent/internal/runner"
 )
 
@@ -16,7 +17,7 @@ import (
 
 // attachmentHub serves the files a test names and refuses everything else,
 // the way the hub refuses an attachment the caller may not read.
-func attachmentHub(t *testing.T, files map[string][]byte) *NativeClient {
+func attachmentHub(t *testing.T, files map[string][]byte) *Client {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer test" {
@@ -33,7 +34,7 @@ func attachmentHub(t *testing.T, files map[string][]byte) *NativeClient {
 		_, _ = w.Write(content)
 	}))
 	t.Cleanup(server.Close)
-	client, err := New(Config{URL: server.URL, TokenSource: func() string { return "test" }, HTTPClient: server.Client()})
+	client, err := api.New(api.Config{URL: server.URL, TokenSource: func() string { return "test" }, HTTPClient: server.Client()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,7 +42,7 @@ func attachmentHub(t *testing.T, files map[string][]byte) *NativeClient {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return native
+	return New(native)
 }
 
 func AttachmentPath(id string) string {

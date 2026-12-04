@@ -19,6 +19,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/conversation"
 	"github.com/digitaldrywood/detent/internal/hubclient/api"
+	"github.com/digitaldrywood/detent/internal/hubclient/api/conversationclient"
 	"github.com/digitaldrywood/detent/internal/hubserver"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/policy"
@@ -205,14 +206,14 @@ func RunConversationRunnerExecutesLiveTurns(t *testing.T, constructors Construct
 		ctx, cancel := context.WithCancel(testenv.WaitContext(t, t.Context()))
 		defer cancel()
 		running, completed, acknowledged := make(chan struct{}), make(chan struct{}), make(chan struct{})
-		handed := make(chan api.ConversationControlsPage, 1)
+		handed := make(chan conversationclient.ConversationControlsPage, 1)
 		release := make(chan struct{})
 		var runningOnce, completedOnce, acknowledgedOnce, releaseOnce sync.Once
 		unblock := func() { releaseOnce.Do(func() { close(release) }) }
 		defer unblock()
 		transport := hub.requests.Load()
 		hub.requests.Store(executionRoundTrip(func(request *http.Request) (*http.Response, error) {
-			var events api.ConversationTurnEventsRequest
+			var events conversationclient.ConversationTurnEventsRequest
 			if strings.HasSuffix(request.URL.Path, "/turn-events") {
 				payload, err := io.ReadAll(request.Body)
 				if err != nil {
@@ -250,7 +251,7 @@ func RunConversationRunnerExecutesLiveTurns(t *testing.T, constructors Construct
 					return nil, err
 				}
 				response.Body = io.NopCloser(bytes.NewReader(payload))
-				var page api.ConversationControlsPage
+				var page conversationclient.ConversationControlsPage
 				if err := json.Unmarshal(payload, &page); err != nil {
 					return nil, err
 				}
@@ -860,7 +861,7 @@ func RunConversationRunnerNegotiatesPreStartBinding(t *testing.T, constructors C
 			mu.Lock()
 			defer mu.Unlock()
 			if test.oldHub && test.advertise {
-				if !errors.Is(outcome.err, api.ErrStaleConversation) || len(backend.requests) != 0 || started || !boundBeforeStart {
+				if !errors.Is(outcome.err, conversationclient.ErrStaleConversation) || len(backend.requests) != 0 || started || !boundBeforeStart {
 					t.Fatalf("rejected bind: error=%v turns=%d started=%t pre-start=%t", outcome.err, len(backend.requests), started, boundBeforeStart)
 				}
 				return

@@ -5,14 +5,14 @@ import (
 	"log/slog"
 	"strings"
 
-	"github.com/digitaldrywood/detent/internal/hubclient/api"
+	"github.com/digitaldrywood/detent/internal/hubclient/api/conversationclient"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 type Client interface {
 	HubFeature(context.Context, string) (bool, error)
-	BindConversation(context.Context, tracker.NativeWorkItemID, api.ConversationBindRequest) (api.ConversationBindResponse, error)
+	BindConversation(context.Context, tracker.NativeWorkItemID, conversationclient.ConversationBindRequest) (conversationclient.ConversationBindResponse, error)
 }
 type Binding struct {
 	Item           tracker.NativeWorkItemID
@@ -27,7 +27,7 @@ type Authority interface {
 	LeaseCheck(context.Context) error
 	Bound(bool)
 }
-type SessionFactory func(context.Context, api.ConversationIdentity, api.ConversationBindResponse, func(context.Context) error, *slog.Logger, <-chan struct{}) runner.ConversationSession
+type SessionFactory func(context.Context, conversationclient.ConversationIdentity, conversationclient.ConversationBindResponse, func(context.Context) error, *slog.Logger, <-chan struct{}) runner.ConversationSession
 
 func SupportsPreStart(ctx context.Context, client Client) (bool, error) {
 	return client.HubFeature(ctx, tracker.NativePreStartConversationBindingCapability)
@@ -36,8 +36,8 @@ func Bind(ctx context.Context, client Client, binding Binding, host Authority, n
 	if binding.AttemptID == "" {
 		return nil, runner.ErrNoConversation
 	}
-	identity := api.ConversationIdentity{LeaseID: binding.Lease.ID, FencingToken: binding.Lease.FencingToken, AttemptID: binding.AttemptID}
-	response, err := client.BindConversation(ctx, binding.Item, api.ConversationBindRequest{ConversationIdentity: identity, RunID: binding.RunID, Capabilities: binding.Capabilities, ThreadID: strings.TrimSpace(binding.ResumeThreadID)})
+	identity := conversationclient.ConversationIdentity{LeaseID: binding.Lease.ID, FencingToken: binding.Lease.FencingToken, AttemptID: binding.AttemptID}
+	response, err := client.BindConversation(ctx, binding.Item, conversationclient.ConversationBindRequest{ConversationIdentity: identity, RunID: binding.RunID, Capabilities: binding.Capabilities, ThreadID: strings.TrimSpace(binding.ResumeThreadID)})
 	if err != nil {
 		return nil, err
 	}

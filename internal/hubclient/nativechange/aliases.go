@@ -5,6 +5,7 @@ import (
 	"log/slog"
 
 	"github.com/digitaldrywood/detent/internal/hubclient/api"
+	"github.com/digitaldrywood/detent/internal/hubclient/api/conversationclient"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -16,14 +17,14 @@ type Client = api.Client
 
 type Config = api.Config
 
-type ConversationBindRequest = api.ConversationBindRequest
-type ConversationBindResponse = api.ConversationBindResponse
-type ConversationControl = api.ConversationControl
-type ConversationControlsPage = api.ConversationControlsPage
-type ConversationExpected = api.ConversationExpected
-type ConversationIdentity = api.ConversationIdentity
-type ConversationTurnEventsRequest = api.ConversationTurnEventsRequest
-type ConversationUnbindRequest = api.ConversationUnbindRequest
+type ConversationBindRequest = conversationclient.ConversationBindRequest
+type ConversationBindResponse = conversationclient.ConversationBindResponse
+type ConversationControl = conversationclient.ConversationControl
+type ConversationControlsPage = conversationclient.ConversationControlsPage
+type ConversationExpected = conversationclient.ConversationExpected
+type ConversationIdentity = conversationclient.ConversationIdentity
+type ConversationTurnEventsRequest = conversationclient.ConversationTurnEventsRequest
+type ConversationUnbindRequest = conversationclient.ConversationUnbindRequest
 
 func EnrollRunner(ctx context.Context, path string, organization tracker.OrganizationID, enrollment string, machine Machine) (identity runnerauth.Identity, resultErr error) {
 	return api.EnrollRunner(ctx, path, organization, enrollment, machine)
@@ -31,7 +32,7 @@ func EnrollRunner(ctx context.Context, path string, organization tracker.Organiz
 
 var ErrNoClaimableWork = api.ErrNoClaimableWork
 
-var ErrStaleConversation = api.ErrStaleConversation
+var ErrStaleConversation = conversationclient.ErrStaleConversation
 
 var ErrUnavailable = api.ErrUnavailable
 
@@ -48,7 +49,7 @@ type NativePullRequestReference = api.NativePullRequestReference
 
 func New(config Config) (*Client, error) { return api.New(config) }
 func NewConversationSession(ctx context.Context, client *NativeClient, item tracker.NativeWorkItemID, identity ConversationIdentity, response ConversationBindResponse, leaseCheck func(context.Context) error, logger *slog.Logger, ready <-chan struct{}) runner.ConversationSession {
-	return api.NewConversationSession(ctx, client, item, identity, response, leaseCheck, logger, ready)
+	return conversationclient.NewConversationSession(ctx, conversationclient.New(client), item, identity, response, leaseCheck, logger, ready)
 }
 func NewFleetClient(client *Client, organization tracker.OrganizationID, projects map[string]tracker.ProjectID) (*FleetClient, error) {
 	return api.NewFleetClient(client, organization, projects)

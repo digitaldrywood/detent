@@ -1,4 +1,4 @@
-package api
+package conversationclient
 
 import (
 	"testing"

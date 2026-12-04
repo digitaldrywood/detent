@@ -45,3 +45,14 @@ func jitteredBackoff(backoff time.Duration) time.Duration {
 	}
 	return backoff/2 + time.Duration(jitter.Int64())
 }
+
+func sleepContext(ctx context.Context, duration time.Duration) bool {
+	timer := time.NewTimer(duration)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
