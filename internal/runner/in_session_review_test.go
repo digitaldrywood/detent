@@ -309,10 +309,11 @@ func TestInSessionRemoteCheckToolSubmitsCleanAndDirtySnapshots(t *testing.T) {
 		{
 			name: "passing gate",
 			job: tracker.RemoteCheckJob{
-				JobID:         "chk_gate_ok",
-				Status:        tracker.RemoteCheckJobStatusCompleted,
-				ExitCode:      &exitZero,
-				OutputSummary: "PASS",
+				JobID:             "chk_gate_ok",
+				Status:            tracker.RemoteCheckJobStatusCompleted,
+				ClaimedByRunnerID: "runner_sprite_1",
+				ExitCode:          &exitZero,
+				OutputSummary:     "PASS",
 			},
 			wantCode: 0,
 		},
@@ -321,6 +322,7 @@ func TestInSessionRemoteCheckToolSubmitsCleanAndDirtySnapshots(t *testing.T) {
 			job: tracker.RemoteCheckJob{
 				JobID:              "chk_gate_src",
 				Status:             tracker.RemoteCheckJobStatusFailed,
+				ClaimedByRunnerID:  "runner_sprite_1",
 				ExitCode:           new(1),
 				FailureAttribution: tracker.RemoteCheckFailureSource,
 				OutputSummary:      "FAIL TestFoo",
@@ -328,10 +330,22 @@ func TestInSessionRemoteCheckToolSubmitsCleanAndDirtySnapshots(t *testing.T) {
 			wantCode: 1,
 		},
 		{
+			name: "non-enrolled runner verdict is rejected",
+			job: tracker.RemoteCheckJob{
+				JobID:             "chk_gate_forged",
+				Status:            tracker.RemoteCheckJobStatusCompleted,
+				ClaimedByRunnerID: "key_standalone",
+				ExitCode:          &exitZero,
+				OutputSummary:     "PASS",
+			},
+			wantError: true,
+		},
+		{
 			name: "instance failure returns error",
 			job: tracker.RemoteCheckJob{
 				JobID:              "chk_gate_inst",
 				Status:             tracker.RemoteCheckJobStatusFailed,
+				ClaimedByRunnerID:  "runner_sprite_1",
 				ExitCode:           new(1),
 				FailureAttribution: tracker.RemoteCheckFailureInstance,
 				OutputSummary:      "read-only file system",

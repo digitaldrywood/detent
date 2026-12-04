@@ -25,6 +25,7 @@ import (
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/connector"
+	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/gobudget"
 	"github.com/digitaldrywood/detent/internal/gotestreceipt"
 	"github.com/digitaldrywood/detent/internal/hub"
@@ -254,7 +255,7 @@ func withRunnerFactoryWithProjectTokens(
 			}
 		}
 		if projectDeps.CheckWorkerLoop == nil {
-			projectDeps.CheckWorkerLoop = projectCheckWorkerLoop(deps.Scheduling, cfg.ID, workflow.Config.Tracker.Repository, cfg.Workdir, isolationPolicy, deps.Logger)
+			projectDeps.CheckWorkerLoop = projectCheckWorkerLoop(deps.Scheduling, cfg.ID, workflow.Config.Tracker.Repository, cfg.Workdir, gate.Effective(workflow.Config.Gate).Run, isolationPolicy, deps.Logger)
 		}
 
 		if load != nil {
@@ -359,8 +360,12 @@ func projectRemoteCheckClient(scheduling any, projectID string, isolationPolicy 
 	return source.RemoteCheckClient(projectID)
 }
 
-func projectCheckWorkerLoop(scheduling any, projectID, repository, projectWorkdir string, isolationPolicy func() (isolation.Policy, error), logger *slog.Logger) func(context.Context) error {
+func projectCheckWorkerLoop(scheduling any, projectID, repository, projectWorkdir, approvedGateCommand string, isolationPolicy func() (isolation.Policy, error), logger *slog.Logger) func(context.Context) error {
 	if strings.TrimSpace(os.Getenv("DETENT_CHECK_WORKER")) != "1" {
+		return nil
+	}
+	approvedGateCommand = strings.TrimSpace(approvedGateCommand)
+	if approvedGateCommand == "" {
 		return nil
 	}
 	if !allowsNativeTrustedRemoteChecks(isolationPolicy) {
@@ -406,10 +411,11 @@ func projectCheckWorkerLoop(scheduling any, projectID, repository, projectWorkdi
 		GoGC:         "30",
 	}
 	worker := &remotecheck.Worker{
-		Client:       client,
-		Checkout:     checkout,
-		RunnerID:     runnerID,
-		Capabilities: []string{"gate", "sprite"},
+		Client:          client,
+		Checkout:        checkout,
+		RunnerID:        runnerID,
+		Capabilities:    []string{"gate", "sprite"},
+		AllowedCommands: []string{approvedGateCommand},
 	}
 	return func(ctx context.Context) error {
 		if logger != nil {
