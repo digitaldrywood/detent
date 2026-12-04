@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -74,6 +75,43 @@ LIMIT $4`, s.organization, string(project), issueID, limit)
 		return nil, mapError(ctx, err)
 	}
 	return results, nil
+}
+
+func (s *session) ListProjectStartRefusals(ctx context.Context, project tracker.ProjectID, from, to time.Time, limit int) ([]leasestore.StartRefusalReceipt, bool, error) {
+	if strings.TrimSpace(string(project)) == "" {
+		return nil, false, corestore.ErrNotFound
+	}
+	if limit <= 0 || limit > 1000 {
+		limit = 1000
+	}
+	rows, err := s.db.Query(ctx, `SELECT organization_id,project_id,lease_id,fencing_token,issue_id,work_item_id,runner_id,stage,signature,refused_at,evidence_id,recorded_at
+FROM lease_start_refusals
+WHERE organization_id=$1 AND project_id=$2 AND refused_at >= $3 AND refused_at < $4
+ORDER BY refused_at DESC, fencing_token DESC
+LIMIT $5`, s.organization, string(project), from.UTC(), to.UTC(), limit+1)
+	if err != nil {
+		return nil, false, mapError(ctx, err)
+	}
+	defer rows.Close()
+	var results []leasestore.StartRefusalReceipt
+	for rows.Next() {
+		var row leasestore.StartRefusalReceipt
+		if err := rows.Scan(
+			&row.OrganizationID, &row.ProjectID, &row.LeaseID, &row.FencingToken, &row.IssueID, &row.WorkItemID,
+			&row.RunnerID, &row.Stage, &row.Signature, &row.RefusedAt, &row.EvidenceID, &row.RecordedAt,
+		); err != nil {
+			return nil, false, mapError(ctx, err)
+		}
+		results = append(results, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, mapError(ctx, err)
+	}
+	partial := len(results) > limit
+	if partial {
+		results = results[:limit]
+	}
+	return results, partial, nil
 }
 
 func (s *session) RecordLeaseStartRefusal(ctx context.Context, receipt leasestore.StartRefusalReceipt) (leasestore.StartRefusalReceipt, bool, error) {

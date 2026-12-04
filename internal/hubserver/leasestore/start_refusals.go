@@ -47,6 +47,10 @@ type StartRefusalReader interface {
 	HasAttemptForLease(ctx context.Context, leaseID string) (bool, error)
 }
 
+type ProjectStartRefusalReader interface {
+	ListProjectStartRefusals(ctx context.Context, project tracker.ProjectID, from, to time.Time, limit int) ([]StartRefusalReceipt, bool, error)
+}
+
 type StartRefusalWriter interface {
 	StartRefusalReader
 	RecordLeaseStartRefusal(ctx context.Context, receipt StartRefusalReceipt) (StartRefusalReceipt, bool, error)

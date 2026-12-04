@@ -135,6 +135,19 @@ func TestLeaseStartRefusalTenantIsolationAndContract(t *testing.T) {
 			if _, err := refusalReader.LeaseStartRefusal(t.Context(), leases[other][1].LeaseID); !errors.Is(err, corestore.ErrNotFound) {
 				t.Fatalf("%s read foreign tenant refusal err = %v, want ErrNotFound", org, err)
 			}
+			projectReader := rd.(leasestore.ProjectStartRefusalReader)
+			windowAll, partial, err := projectReader.ListProjectStartRefusals(t.Context(), projectID, baseAt, baseAt.Add(2*time.Minute), 10)
+			if err != nil || partial || len(windowAll) != 2 || windowAll[0].LeaseID != own[1].LeaseID || windowAll[1].LeaseID != own[0].LeaseID {
+				t.Fatalf("%s project window refusals = %+v partial=%t err=%v", org, windowAll, partial, err)
+			}
+			windowHalfOpen, partial, err := projectReader.ListProjectStartRefusals(t.Context(), projectID, baseAt, baseAt.Add(time.Minute), 10)
+			if err != nil || partial || len(windowHalfOpen) != 1 || windowHalfOpen[0].LeaseID != own[0].LeaseID {
+				t.Fatalf("%s project half-open window refusals = %+v partial=%t err=%v", org, windowHalfOpen, partial, err)
+			}
+			windowPartial, partial, err := projectReader.ListProjectStartRefusals(t.Context(), projectID, baseAt, baseAt.Add(2*time.Minute), 1)
+			if err != nil || !partial || len(windowPartial) != 1 || windowPartial[0].LeaseID != own[1].LeaseID {
+				t.Fatalf("%s project partial window refusals = %+v partial=%t err=%v", org, windowPartial, partial, err)
+			}
 			return nil
 		}); err != nil {
 			t.Fatal(err)
