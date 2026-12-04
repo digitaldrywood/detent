@@ -2,7 +2,8 @@ package platformstore
 
 import (
 	"context"
-	"math/rand/v2"
+	"crypto/rand"
+	"encoding/binary"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -198,7 +199,11 @@ func (r *Repository) keyStreamPollDelay() time.Duration {
 	if jitter <= 0 {
 		return base
 	}
-	return base + time.Duration(rand.Int64N(int64(jitter)))
+	var raw [8]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return base
+	}
+	return base + time.Duration(binary.LittleEndian.Uint64(raw[:])%uint64(jitter))
 }
 
 func (r *Repository) pollKeyStreams(ctx context.Context, done chan struct{}) {
