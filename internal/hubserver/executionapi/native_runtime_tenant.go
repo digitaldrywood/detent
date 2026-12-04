@@ -24,6 +24,7 @@ type nativeRuntimeTenantSnapshot struct {
 	item                 corestore.WorkItem
 	version              eventstore.CollaborationVersion
 	attempt              hubrecords.TenantAttemptSnapshot
+	startRefusals        []leasestore.StartRefusalReceipt
 	currentLease         *leasestore.Lease
 	attemptPolicy        policystore.Revision
 	currentPolicy        policystore.Revision
@@ -61,6 +62,27 @@ func (d RuntimeDeps) ReadNativeRuntimeTenant(ctx context.Context, scope hubscope
 		}
 		if err := d.ReadAdmission(ctx, scope, issue, &evidence, admission); err != nil {
 			return tracker.NativeRuntimeEvidence{}, err
+		}
+		if snapshotRepository, ok := d.Repository.(tenantstore.SnapshotRepository); ok {
+			if err := snapshotRepository.ReadTenantSnapshot(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+				refusalReader, ok := r.(leasestore.StartRefusalReader)
+				if !ok {
+					return nil
+				}
+				rows, err := refusalReader.ListWorkItemStartRefusals(ctx, scope.Project, row.ID, leasestore.MaxStartRefusalsPerRead)
+				if err != nil {
+					return err
+				}
+				if len(rows) > 0 {
+					evidence.StartRefusals = make([]tracker.NativeStartRefusalReceipt, 0, len(rows))
+					for _, receipt := range rows {
+						evidence.StartRefusals = append(evidence.StartRefusals, receipt.TrackerReceipt())
+					}
+				}
+				return nil
+			}); err != nil {
+				return tracker.NativeRuntimeEvidence{}, hubapi.ProjectRecordError(err)
+			}
 		}
 		if evidence.Attempt == nil {
 			if err := d.ReadSourceRecovery(ctx, scope, item, &evidence); err != nil {
@@ -184,6 +206,13 @@ func (d RuntimeDeps) ReadSelectedNativeRuntimeTenant(ctx context.Context, scope 
 			return err
 		}
 		snapshot.project, snapshot.item, snapshot.version, snapshot.boardSequence = project, row, version, board.Sequence
+		if refusalReader, ok := r.(leasestore.StartRefusalReader); ok {
+			refusals, err := refusalReader.ListWorkItemStartRefusals(ctx, scope.Project, row.ID, leasestore.MaxStartRefusalsPerRead)
+			if err != nil {
+				return err
+			}
+			snapshot.startRefusals = refusals
+		}
 		var attempt leasestore.Attempt
 		if selector.Latest {
 			attempt, err = r.LatestAttempt(ctx, row.ID)
@@ -413,6 +442,12 @@ func (d RuntimeDeps) ReadSelectedNativeRuntimeTenant(ctx context.Context, scope 
 		Unavailable: []string{"efficiency_receipt", "source_recovery_projection", "scheduler_history_projection", "change_gate_projection", "runner_capacity_projection", "native_admission_projection"},
 		Capacity:    []tracker.NativeRuntimeCapacity{},
 		Scheduling:  tracker.NativeSchedulerDecision{Source: "native_claim_eligibility", Outcome: "unknown", At: now, WorkItemRevision: issue.Revision, Reason: "Runner capacity and admission projection are not available from this typed read"},
+	}
+	if len(snapshot.startRefusals) > 0 {
+		result.StartRefusals = make([]tracker.NativeStartRefusalReceipt, 0, len(snapshot.startRefusals))
+		for _, receipt := range snapshot.startRefusals {
+			result.StartRefusals = append(result.StartRefusals, receipt.TrackerReceipt())
+		}
 	}
 	if snapshot.transition.ID != "" {
 		transition, err := content.Event(ctx, snapshot.transition)

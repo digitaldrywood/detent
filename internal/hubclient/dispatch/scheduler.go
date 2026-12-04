@@ -16,6 +16,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/hostmetrics"
+	"github.com/digitaldrywood/detent/internal/hubclient/api"
 	"github.com/digitaldrywood/detent/internal/hubclient/claim"
 	isolationpolicy "github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
@@ -388,7 +389,8 @@ func (s *Scheduler) ReleaseClaim(ctx context.Context, issueID string, reason str
 		}
 	}
 	if native.execution == nil {
-		err = native.source.NativeClient().ReleaseTerminal(ctx, native.lease, "released")
+		refusal := api.PreStartRefusalForReason(reason, s.now())
+		err = native.source.NativeClient().ReleaseTerminalWithRefusal(ctx, native.lease, "released", refusal)
 		definitiveFailure = err != nil && !claimLost(err) && definitiveReleaseFailure(err)
 	}
 	var rejection interface{ CompletionRejected() }

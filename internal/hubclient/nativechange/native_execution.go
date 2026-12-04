@@ -35,6 +35,7 @@ type nativeExecution struct {
 	phaseSource       *tracker.NativePhaseReceipt
 	phasePlanDigest   string
 	phaseReservation  atomic.Pointer[providercapacity.Reservation]
+	preStartRefusal   atomic.Pointer[tracker.NativePreStartRefusal]
 	frozenChecklist   atomic.Pointer[tracker.ExecutionChecklist]
 	completionOwner   atomic.Bool
 	preparedPublisher atomic.Bool
@@ -1055,7 +1056,16 @@ func (e *nativeExecution) finishPrepared(ctx context.Context, reason string) (er
 		finalization.VersionError == "" && finalization.Error == ""
 	retain := reason != runner.FinalStateOperatorStopped && reason != "completed" && data.Identity != nil && rejection == nil && e.scheduler.client.Enrolled() && (data.Outcome == "" || data.Outcome == "interrupted" && !completedSource)
 	if !retain {
-		if err := e.claim.source.NativeClient().ReleaseTerminal(ctx, e.claim.lease, "released"); err != nil && !claimLost(err) {
+		var refusal *tracker.NativePreStartRefusal
+		if data.Sequence == 0 && data.Identity == nil && releasedAttempt == nil {
+			if recorded := e.preStartRefusal.Load(); recorded != nil {
+				copied := *recorded
+				refusal = &copied
+			} else {
+				refusal = api.PreStartRefusalForReason(reason, e.scheduler.now())
+			}
+		}
+		if err := e.claim.source.NativeClient().ReleaseTerminalWithRefusal(ctx, e.claim.lease, "released", refusal); err != nil && !claimLost(err) {
 			return errors.Join(finishErr, err)
 		}
 	}

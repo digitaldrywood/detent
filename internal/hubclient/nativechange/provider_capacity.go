@@ -14,7 +14,19 @@ import (
 func (e *nativeExecution) validateProviderStart(identity tracker.NativeExecutionIdentity) error {
 	err := provider.ValidateStart(e.ProviderCapacity(), identity, e.scheduler.providerReports, e.unavailable)
 	if err != nil {
-		e.HostOperation("native.provider_start", e.scheduler.now(), err, false)
+		now := e.scheduler.now().UTC()
+		e.HostOperation("native.provider_start", now, err, false)
+		signature := diagnosticErrorCode(err)
+		if normalized, normErr := tracker.NormalizeStartRefusalSignature(signature); normErr == nil {
+			signature = normalized
+		} else {
+			signature = "provider_start_refused"
+		}
+		e.preStartRefusal.CompareAndSwap(nil, &tracker.NativePreStartRefusal{
+			Stage:     tracker.StartRefusalStageProviderStart,
+			Signature: signature,
+			RefusedAt: now,
+		})
 	}
 	return err
 }

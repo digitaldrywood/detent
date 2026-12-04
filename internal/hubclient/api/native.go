@@ -448,11 +448,15 @@ func (c *NativeClient) renew(ctx context.Context, lease tracker.NativeLease, ttl
 }
 
 func (c *NativeClient) Release(ctx context.Context, lease tracker.NativeLease, reason string) error {
-	return c.release(ctx, lease, reason, false)
+	return c.release(ctx, lease, reason, false, nil)
 }
 
-func (c *NativeClient) release(ctx context.Context, lease tracker.NativeLease, reason string, cancelAttempt bool) error {
-	err := c.client.request(ctx, http.MethodPost, c.base()+"/leases/"+url.PathEscape(string(lease.ID))+"/release", tracker.NativeLeaseMutation{FencingToken: lease.FencingToken, Reason: reason, CancelAttempt: cancelAttempt}, nil)
+func (c *NativeClient) ReleaseWithRefusal(ctx context.Context, lease tracker.NativeLease, reason string, refusal *tracker.NativePreStartRefusal) error {
+	return c.release(ctx, lease, reason, false, refusal)
+}
+
+func (c *NativeClient) release(ctx context.Context, lease tracker.NativeLease, reason string, cancelAttempt bool, refusal *tracker.NativePreStartRefusal) error {
+	err := c.client.request(ctx, http.MethodPost, c.base()+"/leases/"+url.PathEscape(string(lease.ID))+"/release", tracker.NativeLeaseMutation{FencingToken: lease.FencingToken, Reason: reason, CancelAttempt: cancelAttempt, PreStartRefusal: refusal}, nil)
 	if err == nil || ClaimLost(err) {
 		key := c.base() + "/" + string(lease.WorkItemID)
 		if cached, ok := c.client.nativeLeases.Load(key); ok {
