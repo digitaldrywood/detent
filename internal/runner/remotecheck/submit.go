@@ -3,17 +3,16 @@ package remotecheck
 import (
 	"context"
 	"fmt"
-	"math/rand/v2"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 const (
-	defaultPollInitial        = 500 * time.Millisecond
-	defaultPollMax            = 5 * time.Second
-	defaultCancelTimeout      = 10 * time.Second
-	maxConsecutivePollErrors  = 5
+	defaultPollInitial       = 500 * time.Millisecond
+	defaultPollMax           = 5 * time.Second
+	defaultCancelTimeout     = 10 * time.Second
+	maxConsecutivePollErrors = 5
 )
 
 type SubmitOptions struct {
@@ -47,12 +46,14 @@ func SubmitAndWait(ctx context.Context, client Client, req tracker.RemoteCheckJo
 	cancelRemote := func() {
 		cancelCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), defaultCancelTimeout)
 		defer stop()
-		_, _ = client.CancelRemoteCheckJob(cancelCtx, job.JobID)
+		if _, cancelErr := client.CancelRemoteCheckJob(cancelCtx, job.JobID); cancelErr != nil {
+			return
+		}
 	}
 
 	consecutiveErrors := 0
 	for {
-		jittered := pollDelay + time.Duration(rand.Int64N(int64(pollDelay/4+1)))
+		jittered := pollDelay + cryptoJitter(pollDelay/4+1)
 		if err := sleepFn(ctx, jittered); err != nil {
 			cancelRemote()
 			return tracker.RemoteCheckJob{}, err
