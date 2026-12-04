@@ -1095,6 +1095,7 @@ const SelectionLevel = Schema.Struct({
   max_session_duration_ms: Schema.optional(Schema.Number), max_session_tokens: Schema.optional(Schema.Number),
 });
 const SelectionStage = Schema.Struct({
+  backend: Schema.optional(Schema.String),
   model: Schema.optional(Schema.String), effort: Schema.optional(Schema.String),
   level: Schema.optional(Schema.String), issue_complexity: Schema.optional(Schema.Boolean),
 });

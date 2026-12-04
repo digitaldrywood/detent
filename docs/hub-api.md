@@ -830,7 +830,12 @@ Project overrides use `GET`/`PUT`
 `get_project_model_selection` / `update_project_model_selection`.
 Partial project settings override the organization default; a null project
 `selection` restores inheritance. Runners receive the effective selection from
-the Hub.
+the Hub. Each stage entry under `stages` (`plan`, `code`, `rework`, `review`,
+`merge`, `validator`, `routine`, `security_audit`) accepts an optional `backend`
+alongside `model` and `effort`, allowing separate work and review backends;
+setting a non-blank `backend` or `model` on `stages.review` also enables the
+runner's in-session `request_review` tool automatically (see
+[cross-model work and review](cross-model-review.md)).
 
 With no settings configured, every organization, including on a self-hosted
 Hub, uses the seeded Codex selection: Sol (`gpt-6.1-sol`) at `high` for normal
