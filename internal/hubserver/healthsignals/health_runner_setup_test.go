@@ -77,4 +77,54 @@ func TestHealthRunnerSetupFindings(t *testing.T) {
 			t.Fatalf("findings = %#v, want one runner finding covering both projects", matched)
 		}
 	})
+
+	t.Run("unrelated signatures and recovery suppress finding while normal cancel keeps it", func(t *testing.T) {
+		t.Parallel()
+		unrelated := []RateAttempt{
+			{ID: "u1", Item: "item-1", Status: "failed", Runner: "runner-air", Signature: "sig-a", Stage: "pre_provider", InstanceSetupFailure: true, At: now.Add(-15 * time.Minute)},
+			{ID: "u2", Item: "item-2", Status: "failed", Runner: "runner-air", Signature: "sig-b", Stage: "pre_provider", InstanceSetupFailure: true, At: now.Add(-10 * time.Minute)},
+			{ID: "u3", Item: "item-3", Status: "failed", Runner: "runner-air", Signature: "sig-c", Stage: "pre_provider", InstanceSetupFailure: true, At: now.Add(-5 * time.Minute)},
+		}
+		if got := RunnerSetupFindings(now, []RateProject{{ID: "p", Attempts: unrelated}}); len(got) != 0 {
+			t.Fatalf("unrelated signatures raised finding: %#v", got)
+		}
+
+		recovered := append(setup("runner-air", 15*time.Minute, 3, true), RateAttempt{ID: "ok-1", Item: "item-ok", Status: "succeeded", Runner: "runner-air", At: now.Add(-5 * time.Minute)})
+		if got := RunnerSetupFindings(now, []RateProject{{ID: "p", Attempts: recovered}}); len(got) != 0 {
+			t.Fatalf("recovered runner kept finding: %#v", got)
+		}
+
+		progressed := []RateAttempt{
+			{ID: "p1", Item: "item-1", Status: "failed", Runner: "runner-air", Signature: "sig-a", Stage: "pre_provider", InstanceSetupFailure: true, At: now.Add(-20 * time.Minute)},
+			{ID: "p2", Item: "item-1", Status: "failed", Runner: "runner-air", Signature: "sig-a", Stage: "pre_provider", InstanceSetupFailure: true, At: now.Add(-15 * time.Minute)},
+			{ID: "p3", Item: "item-1", Status: "failed", Runner: "runner-air", SourceVersion: "ver_2", At: now.Add(-10 * time.Minute)},
+			{ID: "p4", Item: "item-1", Status: "failed", Runner: "runner-air", Signature: "sig-a", Stage: "pre_provider", InstanceSetupFailure: true, At: now.Add(-5 * time.Minute)},
+		}
+		if got := RunnerSetupFindings(now, []RateProject{{ID: "p", Attempts: progressed}}); len(got) != 0 {
+			t.Fatalf("verified source progress did not reset setup streak: %#v", got)
+		}
+
+		withNormalCancel := append(setup("runner-air", 15*time.Minute, 3, true), RateAttempt{ID: "cancel-1", Item: "item-c", Status: "cancelled", Runner: "runner-air", At: now.Add(-2 * time.Minute)})
+		got := RunnerSetupFindings(now, []RateProject{{ID: "p", Attempts: withNormalCancel}})
+		if len(got) != 1 || got[0].Evidence.Counts["failures_1h"] != 3 || got[0].Evidence.Counts["affected_items"] != 3 || got[0].Evidence.Productivity == nil {
+			t.Fatalf("normal cancellation cleared active setup finding or lost evidence: %#v", got)
+		}
+	})
+
+	t.Run("cross-machine workspace_preparation refusals aggregate at project scope", func(t *testing.T) {
+		t.Parallel()
+		attempts := []RateAttempt{
+			{ID: "w1", EventID: "ev1", Item: "item-1", Status: "failed", Runner: "runner-a", Stage: "workspace_preparation", Signature: "workspace hook after_create failed (exit status <n>)", InstanceSetupFailure: true, At: now.Add(-12 * time.Minute)},
+			{ID: "w2", EventID: "ev2", Item: "item-2", Status: "failed", Runner: "runner-a", Stage: "workspace_preparation", Signature: "workspace hook after_create failed (exit status <n>)", InstanceSetupFailure: true, At: now.Add(-8 * time.Minute)},
+			{ID: "w3", EventID: "ev3", Item: "item-3", Status: "failed", Runner: "runner-b", Stage: "workspace_preparation", Signature: "workspace hook after_create failed (exit status <n>)", InstanceSetupFailure: true, At: now.Add(-4 * time.Minute)},
+		}
+		got := RunnerSetupFindings(now, []RateProject{{ID: "proj-1", Attempts: attempts}})
+		if len(got) != 1 || got[0].Subject.Kind != "project" || got[0].Subject.ID != "proj-1" {
+			t.Fatalf("cross-machine findings = %#v, want 1 project finding", got)
+		}
+		ev := got[0].Evidence
+		if ev.Counts["failures_1h"] != 3 || ev.Counts["affected_runners"] != 2 || ev.Counts["affected_items"] != 3 || len(ev.EventIDs) != 3 || len(ev.WorkItemIDs) != 3 || ev.Productivity == nil || ev.Productivity.LatestFailureStage != "workspace_preparation" {
+			t.Fatalf("cross-machine evidence = %#v", ev)
+		}
+	})
 }

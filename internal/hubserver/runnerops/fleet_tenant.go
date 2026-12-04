@@ -11,6 +11,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/hubserver/changelanding"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/healthstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/projectops"
@@ -153,6 +154,21 @@ func (s *Service) ReadHostedFleetSnapshotTenant(ctx context.Context, credential 
 		if err != nil {
 			return err
 		}
+		setupAttention := map[string]bool{}
+		if healthReader, ok := r.(healthstore.Reader); ok {
+			attentionFindings, err := healthReader.HealthSummaryFindings(ctx, 100)
+			if err != nil {
+				return err
+			}
+			for _, finding := range attentionFindings {
+				if finding.Signal != "runner_setup_failures" || finding.SubjectKind != "runner" {
+					continue
+				}
+				if len(finding.Projects) == 0 || slices.ContainsFunc(finding.Projects, func(project tracker.ProjectID) bool { return visible[project] }) {
+					setupAttention[finding.SubjectID] = true
+				}
+			}
+		}
 		principal := ""
 		if credential.HostedRole == "reporter" {
 			principal = (hubscope.NativeScope{Credential: credential}).Actor().PrincipalID
@@ -195,7 +211,7 @@ func (s *Service) ReadHostedFleetSnapshotTenant(ctx context.Context, credential 
 			})
 			if runner.ConnectionHealth == "online" {
 				runner.Health = "online"
-				if len(runner.Problems) > 0 {
+				if len(runner.Problems) > 0 || setupAttention[identity.RunnerID] {
 					runner.Health = "needs_attention"
 				}
 			}
