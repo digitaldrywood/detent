@@ -233,10 +233,6 @@ func GitDiffStat(ctx context.Context, workspacePath string) (DiffStat, error) {
 	return gitdiff.Stat(ctx, workspacePath)
 }
 
-func gitDiffStat(ctx context.Context, workspacePath string, includeIndex bool) (DiffStat, error) {
-	return gitdiff.StatWithIndex(ctx, workspacePath, includeIndex)
-}
-
 func GitDiff(ctx context.Context, workspacePath string, maxBytes int) (Diff, error) {
 	return gitdiff.Patch(ctx, workspacePath, maxBytes)
 }
@@ -271,8 +267,4 @@ func gitDeliveryState(ctx context.Context, workspacePath string, branch string, 
 
 func gitDiagnosticArgs(args ...string) []string {
 	return gitdiff.DiagnosticArgs(args...)
-}
-
-func workspaceRecoveryFingerprint(parts ...string) string {
-	return gitdiff.RecoveryFingerprint(parts...)
 }
