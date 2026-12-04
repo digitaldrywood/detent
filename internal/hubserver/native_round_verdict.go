@@ -375,7 +375,7 @@ func (o nativeRoundOwner) assess(ctx context.Context, input progresscheck.Public
 	if !exactCommand || command.ReceiptID == "" {
 		if record.FailureSignature != "" && facts.previous.CommandKey != "" {
 			if previous, loadErr := o.load(ctx, facts.previous); loadErr == nil {
-				if previous.TreeSHA == record.TreeSHA {
+				if previous.TreeSHA != "" && previous.TreeSHA == record.TreeSHA {
 					record.RecentFailures = slices.Clone(previous.RecentFailures)
 					if previous.FailureSignature == record.FailureSignature || slices.Contains(record.RecentFailures, record.FailureSignature) {
 						record.CirclingCandidate = true

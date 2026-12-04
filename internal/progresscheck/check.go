@@ -216,7 +216,7 @@ func leaseReleaseReason(errText string) string {
 
 func isOrdinaryReleaseReason(reason string) bool {
 	switch reason {
-	case "", "cancelled", "canceled", "released", "completed", "orchestrator_release", "waiting", "operator_stop", "shutdown", "checkpointed", "verified recovery source", "source recapture verified":
+	case "", "cancelled", "canceled", "released", "completed", "orchestrator_release", "dispatch_deferred", "waiting", "operator_stop", "shutdown", "checkpointed", "verified recovery source", "source recapture verified":
 		return true
 	default:
 		return false
@@ -225,22 +225,23 @@ func isOrdinaryReleaseReason(reason string) bool {
 
 func isPreStartOrReviewSetupStep(step string) bool {
 	switch step {
-	case "pre_provider", "workspace_preparation", "checkpoint_recovery",
-		"review", "review_publication", "validator", "validator_publication",
-		"security_audit", "security_audit_publication", "implementation_review", "acceptance":
+	case "pre_provider", "workspace_preparation", "checkpoint_recovery":
 		return true
 	default:
-		return false
+		return reviewSetupFamily(step) != ""
 	}
 }
 
-func isReviewSetupStep(step string) bool {
+func reviewSetupFamily(step string) string {
 	switch step {
-	case "review", "review_publication", "validator", "validator_publication",
-		"security_audit", "security_audit_publication", "implementation_review", "acceptance":
-		return true
+	case "review", "review_publication", "implementation_review":
+		return "review"
+	case "validator", "validator_publication", "acceptance":
+		return "validator"
+	case "security_audit", "security_audit_publication":
+		return "security_audit"
 	default:
-		return false
+		return ""
 	}
 }
 
@@ -315,17 +316,20 @@ func unresolvedRepeatedSetupRefusal(attempts []Attempt, receipts []Receipt, curr
 			continue
 		}
 		seenIDs[attempt.ID] = true
-		if attempt.SourceSHA != "" && attempt.SourceSHA != activeHead {
-			clear(counts)
-			order = order[:0]
+		if attempt.SourceSHA != "" {
+			if activeHead != "" && attempt.SourceSHA != activeHead {
+				clear(counts)
+				order = order[:0]
+			}
 			activeHead = attempt.SourceSHA
 		}
 		if attempt.Outcome == "success" {
-			if isReviewSetupStep(attempt.Step) {
-				for key := range counts {
-					if strings.HasPrefix(key, attempt.Step+"|") {
-						delete(counts, key)
-					}
+			successFamily := reviewSetupFamily(attempt.Step)
+			for key := range counts {
+				step, _, _ := strings.Cut(key, "|")
+				keyFamily := reviewSetupFamily(step)
+				if keyFamily == "" || keyFamily == successFamily {
+					delete(counts, key)
 				}
 			}
 			continue
