@@ -4739,6 +4739,40 @@ type ReleaseDelivery struct {
 	AssociatedAt   time.Time
 }
 
+type RemoteCheckJob struct {
+	OrganizationID      tracker.OrganizationID
+	ProjectID           tracker.ProjectID
+	JobID               string
+	IdempotencyKey      string
+	WorkItemID          string
+	HeadSHA             string
+	BaseSHA             string
+	GitRef              string
+	Command             string
+	RequiredCapability  string
+	RequiredOs          string
+	RequiredArch        string
+	Status              string
+	RequestedByRunnerID string
+	ClaimedByRunnerID   string
+	LeaseToken          string
+	LeaseExpiresAt      *time.Time
+	Attempt             int32
+	MaxAttempts         int32
+	ExitCode            pgtype.Int4
+	OutputSummary       string
+	OutputTruncated     bool
+	ArtifactID          string
+	RunnerOs            string
+	RunnerArch          string
+	GoVersion           string
+	FailureAttribution  string
+	CreatedAt           time.Time
+	StartedAt           *time.Time
+	FinishedAt          *time.Time
+	UpdatedAt           time.Time
+}
+
 type ReportAttemptFact struct {
 	OrganizationID tracker.OrganizationID
 	AttemptID      string

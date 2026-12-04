@@ -343,6 +343,12 @@ func (s *Service) registerNativeRoutes(e *echo.Echo) {
 	e.POST(hubapi.NativeBase+"/go-test-receipts/attestations", s.attestGoTestReceipts, worker)
 	e.GET(hubapi.NativeBase+"/go-test-receipts", s.lookupGoTestReceipts, worker)
 	e.POST(hubapi.NativeBase+"/go-test-receipts", s.recordGoTestReceipt, worker)
+	e.POST(hubapi.NativeBase+"/check-jobs", s.submitRemoteCheckJob, worker)
+	e.POST(hubapi.NativeBase+"/check-jobs/claim", s.claimRemoteCheckJob, worker)
+	e.GET(hubapi.NativeBase+"/check-jobs/:job", s.getRemoteCheckJob, read)
+	e.POST(hubapi.NativeBase+"/check-jobs/:job/renew", s.renewRemoteCheckJob, worker)
+	e.POST(hubapi.NativeBase+"/check-jobs/:job/complete", s.completeRemoteCheckJob, worker)
+	e.POST(hubapi.NativeBase+"/check-jobs/:job/cancel", s.cancelRemoteCheckJob, worker)
 	// Stored attempt diffs and the pull request panel.
 	// The diff write is a worker endpoint fenced by the
 	// producer's lease; every read follows the issue's read rule.

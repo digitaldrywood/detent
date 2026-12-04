@@ -38,6 +38,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/projectcolor"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 	runnerpkg "github.com/digitaldrywood/detent/internal/runner"
+	"github.com/digitaldrywood/detent/internal/runner/remotecheck"
 	"github.com/digitaldrywood/detent/internal/scheduler"
 	"github.com/digitaldrywood/detent/internal/serviceapi"
 	commandshell "github.com/digitaldrywood/detent/internal/shell"
@@ -205,7 +206,7 @@ func withRunnerFactoryWithProjectTokens(
 			}); ok {
 				identity = reporter.CommitIdentity()
 			}
-			run, err = buildRunnerWithIdentity(ctx, workflow, cfg.ID, cfg.Workdir, cfg.EffectiveMemory(), hostGoBudget(cfg.GlobalCPU.GoBuildBudget, cfg.GlobalJobSlots), projectSessionStore, deps.Logger, projectServiceConnection, identity, buildCache, providerUsage, projectGoTestReceipts(deps.Scheduling, cfg.ID, deps.Logger), isolationPolicy)
+			run, err = buildRunnerWithIdentity(ctx, workflow, cfg.ID, cfg.Workdir, cfg.EffectiveMemory(), hostGoBudget(cfg.GlobalCPU.GoBuildBudget, cfg.GlobalJobSlots), projectSessionStore, deps.Logger, projectServiceConnection, identity, buildCache, providerUsage, projectGoTestReceipts(deps.Scheduling, cfg.ID, deps.Logger), projectRemoteCheckClient(deps.Scheduling, cfg.ID), isolationPolicy)
 			if local, ok := run.(*sshRunner); ok {
 				local.artifacts = artifacts
 			}
@@ -280,7 +281,7 @@ func buildRunner(
 	serviceConnection serviceapi.Connection,
 	isolationPolicies ...func() (isolation.Policy, error),
 ) (orchestrator.Runner, error) {
-	return buildRunnerWithIdentity(context.Background(), workflow, projectID, projectWorkdir, memory, goBudget, sessionStore, logger, serviceConnection, workspace.CommitIdentity{}, nil, nil, gotestreceipt.Config{}, isolationPolicies...)
+	return buildRunnerWithIdentity(context.Background(), workflow, projectID, projectWorkdir, memory, goBudget, sessionStore, logger, serviceConnection, workspace.CommitIdentity{}, nil, nil, gotestreceipt.Config{}, nil, isolationPolicies...)
 }
 
 func buildRunnerWithIdentity(
@@ -297,6 +298,7 @@ func buildRunnerWithIdentity(
 	buildCache *toolcache.Managed,
 	providerUsage *runnerpkg.ProviderUsage,
 	goTestReceipts gotestreceipt.Config,
+	remoteCheckClient remotecheck.Client,
 	isolationPolicies ...func() (isolation.Policy, error),
 ) (orchestrator.Runner, error) {
 	deps, err := buildRunnerDependenciesWithIdentity(ctx, workflow, projectID, projectWorkdir, memory, sessionStore, logger, serviceConnection, commitIdentity, isolationPolicies...)
@@ -307,6 +309,7 @@ func buildRunnerWithIdentity(
 	deps.BuildCache = buildCache
 	deps.ProviderUsage = providerUsage
 	deps.GoTestReceipts = goTestReceipts
+	deps.RemoteCheckClient = remoteCheckClient
 	run, err := runnerpkg.NewRunner(deps)
 	if err != nil {
 		return nil, fmt.Errorf("create runner: %w", err)
@@ -324,6 +327,19 @@ func projectGoTestReceipts(scheduling any, projectID string, logger *slog.Logger
 		return gotestreceipt.Config{}
 	}
 	return goTestReceiptConfig(source.GoTestReceipts(projectID), projectID, logger)
+}
+
+func projectRemoteCheckClient(scheduling any, projectID string) remotecheck.Client {
+	if strings.TrimSpace(os.Getenv("DETENT_REMOTE_CHECKS")) != "1" {
+		return nil
+	}
+	source, ok := scheduling.(interface {
+		RemoteCheckClient(string) remotecheck.Client
+	})
+	if !ok {
+		return nil
+	}
+	return source.RemoteCheckClient(projectID)
 }
 
 func goTestReceiptConfig(store gotestreceipt.Store, projectID string, logger *slog.Logger) gotestreceipt.Config {

@@ -9,7 +9,7 @@ a retired entry; numbers are never reused or renumbered.
 
 ## INV-1 — Lane ownership
 
-The Hub is the source of truth for an item’s lane and grants one fenced, renewable lease per item across its phases. The runner holding that lease moves the item through its lanes as phases complete, and the Hub accepts a move only under a valid lease. Agent sessions report outcomes and never write lanes. Lease loss ends the runner’s authority and makes the item eligible for continuation from its last recorded phase commit.
+The Hub is the source of truth for an item’s lane and grants one fenced, renewable lease per item across its phases. The runner holding that lease moves the item through its lanes as phases complete, and the Hub accepts a move only under a valid lease. Agent sessions report outcomes and never write lanes. The holder may voluntarily release the lease at a phase boundary once the phase commit is pushed and its receipt is recorded. Lease loss or voluntary release ends the runner’s authority and makes the item eligible for continuation from its last recorded phase commit.
 
 Blocked is for an explicit operator stop, a genuine unresolved decision or permission request (recorded as a typed `human_action`), or repeated non-convergence judged by an AI round verdict of `blocked` after inspecting attempt history. Surface the reason durably to the human and release executing capacity. Only authorized human action clears the block. Transient machine failures use the retry loop.
 
@@ -31,7 +31,7 @@ Moved to [Delivery policy](../WORKFLOW.md#delivery-policy).
 
 ## INV-5 — Local validation and release evidence
 
-Acceptance and release decisions require authentic evidence bound to the exact source and relevant inputs. Reuse it only while those inputs remain valid. [WORKFLOW.md](../WORKFLOW.md#evidence-policy) specifies the commands, independent reviews and release authority.
+Acceptance and release decisions require authentic evidence bound to the exact source, platform (`GOOS`/`GOARCH`), toolchain, and relevant inputs. Reuse it only while those inputs remain valid. [WORKFLOW.md](../WORKFLOW.md#evidence-policy) specifies the commands, independent reviews and release authority.
 
 ## INV-6 — Isolated agent home
 
@@ -99,9 +99,9 @@ The Hub carries issue direction, phase receipts, verdicts and findings. Git carr
 
 <a id="inv-17--runners-are-stateless-like-github-actions-runners"></a>
 
-The Hub alone owns assignment and execution authority through one fenced, renewable item lease. The runner retains the same worktree across the item’s phases and retries. Each completed phase pushes ordinary commits and records commit-bound receipts in the Hub. After lease loss, a new runner resumes from the last pushed phase commit at the first phase without a valid receipt, and uncommitted work may be lost.
+The Hub alone owns assignment and execution authority through one fenced, renewable item lease. The runner retains the same worktree across its tenure on the item’s phases and retries. Each completed phase pushes ordinary commits and records commit-bound receipts in the Hub. After lease loss or voluntary phase-boundary handoff, a new runner resumes from the last pushed phase commit at the first phase without a valid receipt, and uncommitted work may be lost.
 
-Runners use their declared install configuration. Keep unrelated jobs independent of machine-local state. Never open a local application database, discover configuration by scanning the machine, route work by where it previously ran, or use local files or queues as execution or recovery authority.
+Runners use their declared install configuration and declared enrollment capabilities (such as platform or compute role). Keep unrelated jobs independent of machine-local state. Never open a local application database, discover configuration by scanning the machine, route work by where it previously ran, or use local files or queues as execution or recovery authority.
 
 ## INV-18 — Hub writes stay small
 

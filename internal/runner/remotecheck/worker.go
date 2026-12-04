@@ -1,0 +1,267 @@
+package remotecheck
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"os/exec"
+	"runtime"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/digitaldrywood/detent/internal/procgroup"
+	"github.com/digitaldrywood/detent/internal/runtimeoutput"
+	"github.com/digitaldrywood/detent/internal/tracker"
+)
+
+const (
+	defaultWorkerLeaseSec       = 120
+	defaultWorkerRenewEvery     = 30 * time.Second
+	defaultWorkerOutputLimit    = 64 << 10
+	defaultWorkerBufferLimit    = 256 << 10
+	defaultCompleteTimeout      = 15 * time.Second
+	maxConsecutiveRenewFailures = 3
+)
+
+const (
+	stopReasonNormal int32 = iota
+	stopReasonCancelled
+	stopReasonLeaseLost
+)
+
+type CommandRunner func(ctx context.Context, dir string, env []string, command string) (exitCode int, output string, err error)
+
+type Worker struct {
+	Client        Client
+	Checkout      *WarmCheckout
+	RunnerID      string
+	RunnerOS      string
+	RunnerArch    string
+	GoVersion     string
+	Capabilities  []string
+	MaxOrgRunning int
+	LeaseSeconds  int
+	RenewInterval time.Duration
+	RunCommand    CommandRunner
+}
+
+func (w *Worker) RunOnce(ctx context.Context) (bool, error) {
+	runnerOS := strings.TrimSpace(w.RunnerOS)
+	if runnerOS == "" {
+		runnerOS = runtime.GOOS
+	}
+	runnerArch := strings.TrimSpace(w.RunnerArch)
+	if runnerArch == "" {
+		runnerArch = runtime.GOARCH
+	}
+	goVersion := strings.TrimSpace(w.GoVersion)
+	if goVersion == "" {
+		goVersion = runtime.Version()
+	}
+	leaseSec := w.LeaseSeconds
+	if leaseSec <= 0 {
+		leaseSec = defaultWorkerLeaseSec
+	}
+
+	job, claimed, err := w.Client.ClaimNextRemoteCheckJob(ctx, tracker.RemoteCheckJobClaimRequest{
+		RunnerID:            w.RunnerID,
+		RunnerOS:            runnerOS,
+		RunnerArch:          runnerArch,
+		Capabilities:        w.Capabilities,
+		LeaseDurationSecond: leaseSec,
+		MaxOrgRunning:       w.MaxOrgRunning,
+	})
+	if err != nil || !claimed {
+		return false, err
+	}
+
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+
+	var stopReason atomic.Int32
+	renewEvery := w.RenewInterval
+	if renewEvery <= 0 {
+		renewEvery = defaultWorkerRenewEvery
+	}
+	renewDone := make(chan struct{})
+	go func() {
+		defer close(renewDone)
+		ticker := time.NewTicker(renewEvery)
+		defer ticker.Stop()
+		consecutiveFailures := 0
+		for {
+			select {
+			case <-runCtx.Done():
+				return
+			case <-ticker.C:
+				resp, renewErr := w.Client.RenewRemoteCheckJobLease(runCtx, job.JobID, tracker.RemoteCheckJobRenewRequest{
+					RunnerID:            w.RunnerID,
+					LeaseToken:          job.LeaseToken,
+					LeaseDurationSecond: leaseSec,
+				})
+				if renewErr != nil {
+					consecutiveFailures++
+					if consecutiveFailures >= maxConsecutiveRenewFailures {
+						stopReason.Store(stopReasonLeaseLost)
+						cancelRun()
+						return
+					}
+					continue
+				}
+				consecutiveFailures = 0
+				if resp.Cancelled {
+					stopReason.Store(stopReasonCancelled)
+					cancelRun()
+					return
+				}
+			}
+		}
+	}()
+
+	var (
+		exitCode    int
+		output      string
+		attribution string
+	)
+	prep, prepErr := w.Checkout.Prepare(runCtx, job.HeadSHA, job.GitRef)
+	if prepErr != nil {
+		exitCode = 1
+		output = prepErr.Error()
+		attribution = tracker.RemoteCheckFailureInstance
+	} else {
+		execFn := w.RunCommand
+		if execFn == nil {
+			execFn = defaultShellCommandRunner
+		}
+		var execErr error
+		exitCode, output, execErr = execFn(runCtx, w.Checkout.Dir, prep.Env, job.Command)
+		if execErr != nil {
+			if output == "" {
+				output = execErr.Error()
+			}
+			if exitCode == 0 {
+				exitCode = 1
+			}
+		}
+		if exitCode != 0 {
+			attribution = classifyCheckFailure(output, execErr)
+		}
+	}
+
+	cancelRun()
+	<-renewDone
+
+	reason := stopReason.Load()
+	if reason == stopReasonCancelled {
+		return true, nil
+	}
+	if reason == stopReasonLeaseLost || ctx.Err() != nil {
+		attribution = tracker.RemoteCheckFailureInstance
+		if exitCode == 0 {
+			exitCode = 1
+		}
+	}
+
+	bounded, truncated := runtimeoutput.Diagnostic(output, defaultWorkerOutputLimit)
+	completeCtx, stopComplete := context.WithTimeout(context.WithoutCancel(ctx), defaultCompleteTimeout)
+	defer stopComplete()
+	_, completeErr := w.Client.CompleteRemoteCheckJob(completeCtx, job.JobID, tracker.RemoteCheckJobCompleteRequest{
+		RunnerID:           w.RunnerID,
+		LeaseToken:         job.LeaseToken,
+		ExitCode:           exitCode,
+		OutputSummary:      bounded,
+		OutputTruncated:    truncated,
+		RunnerOS:           runnerOS,
+		RunnerArch:         runnerArch,
+		GoVersion:          goVersion,
+		FailureAttribution: attribution,
+	})
+	return true, completeErr
+}
+
+func (w *Worker) RunLoop(ctx context.Context, pollInterval time.Duration) error {
+	if pollInterval <= 0 {
+		pollInterval = 2 * time.Second
+	}
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		handled, err := w.RunOnce(ctx)
+		if err != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if handled {
+			continue
+		}
+		jitter := time.Duration(rand.Int64N(int64(pollInterval/4 + 1)))
+		if err := sleepWithContext(ctx, pollInterval+jitter); err != nil {
+			return err
+		}
+	}
+}
+
+type boundedBuffer struct {
+	limit int
+	data  []byte
+}
+
+func (b *boundedBuffer) Write(p []byte) (int, error) {
+	if b.limit <= 0 {
+		return len(p), nil
+	}
+	if len(p) >= b.limit {
+		b.data = append(b.data[:0], p[len(p)-b.limit:]...)
+		return len(p), nil
+	}
+	if overflow := len(b.data) + len(p) - b.limit; overflow > 0 {
+		copy(b.data, b.data[overflow:])
+		b.data = b.data[:len(b.data)-overflow]
+	}
+	b.data = append(b.data, p...)
+	return len(p), nil
+}
+
+func defaultShellCommandRunner(ctx context.Context, dir string, env []string, command string) (int, string, error) {
+	cmd := exec.Command("bash", "-lc", command)
+	cmd.Dir = dir
+	if len(env) > 0 {
+		cmd.Env = env
+	}
+	buf := &boundedBuffer{limit: defaultWorkerBufferLimit}
+	cmd.Stdout = buf
+	cmd.Stderr = buf
+	runErr, cleanupErr := procgroup.RunOwned(ctx, cmd)
+	output := string(buf.data)
+	if runErr == nil {
+		return 0, output, cleanupErr
+	}
+	var exitErr *exec.ExitError
+	if errors.As(runErr, &exitErr) {
+		return exitErr.ExitCode(), output, nil
+	}
+	return 1, output, fmt.Errorf("run check command: %w", runErr)
+}
+
+func classifyCheckFailure(output string, err error) string {
+	lower := strings.ToLower(output)
+	if err != nil {
+		lower += " " + strings.ToLower(err.Error())
+	}
+	for _, marker := range []string{
+		"ext4-fs",
+		"nbd0:",
+		"read-only file system",
+		"storage not ready",
+		"input/output error",
+		"sigbus",
+		"signal: bus error",
+	} {
+		if strings.Contains(lower, marker) {
+			return tracker.RemoteCheckFailureInstance
+		}
+	}
+	return tracker.RemoteCheckFailureSource
+}

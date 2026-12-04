@@ -37,6 +37,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/runner/dispatchctl"
 	"github.com/digitaldrywood/detent/internal/runner/internal/runobserve"
 	"github.com/digitaldrywood/detent/internal/runner/phaserecovery"
+	"github.com/digitaldrywood/detent/internal/runner/remotecheck"
 	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
 	sessionmodel "github.com/digitaldrywood/detent/internal/runnersession/model"
 	"github.com/digitaldrywood/detent/internal/runtimeoutput"
@@ -142,6 +143,7 @@ type Dependencies struct {
 	BudgetChecker          BudgetChecker
 	DispatchEstimator      DispatchEstimator
 	BudgetGuardBuilder     BudgetGuardBuilder
+	RemoteCheckClient      remotecheck.Client
 	Now                    func() time.Time
 	Logger                 *slog.Logger
 	SecurityAuditRoot      string
@@ -180,6 +182,7 @@ type Runner struct {
 	budgetChecker             BudgetChecker
 	dispatchEstimator         DispatchEstimator
 	budgetGuardBuilder        BudgetGuardBuilder
+	remoteCheckClient         remotecheck.Client
 	enforcedBudget            config.Budget
 	enforcedBudgetKnown       bool
 	now                       func() time.Time
@@ -292,6 +295,7 @@ func NewRunner(deps Dependencies) (*Runner, error) {
 		budgetChecker:       budgetChecker,
 		dispatchEstimator:   dispatchEstimator,
 		budgetGuardBuilder:  deps.BudgetGuardBuilder,
+		remoteCheckClient:   deps.RemoteCheckClient,
 		enforcedBudget:      enforcedBudget,
 		enforcedBudgetKnown: enforcedBudgetKnown,
 		now:                 deps.Now,

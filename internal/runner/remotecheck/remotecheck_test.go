@@ -1,0 +1,340 @@
+package remotecheck
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/digitaldrywood/detent/internal/testenv"
+	"github.com/digitaldrywood/detent/internal/tracker"
+)
+
+func TestMain(m *testing.M) {
+	testenv.ClearGitEnvironment()
+	os.Exit(m.Run())
+}
+
+func initTestRepo(t *testing.T) (bareDir, workDir string) {
+	t.Helper()
+	root := t.TempDir()
+	bareDir = filepath.Join(root, "remote.git")
+	workDir = filepath.Join(root, "work")
+	if _, err := runGit(t.Context(), root, nil, "init", "--bare", bareDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(t.Context(), root, nil, "clone", bareDir, workDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(t.Context(), workDir, nil, "config", "user.name", "Test User"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(t.Context(), workDir, nil, "config", "user.email", "test@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "go.sum"), []byte("example v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "main.go"), []byte("package main\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(t.Context(), workDir, nil, "add", "."); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(t.Context(), workDir, nil, "commit", "-m", "initial"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(t.Context(), workDir, nil, "push", "origin", "HEAD:refs/heads/main"); err != nil {
+		t.Fatal(err)
+	}
+	return bareDir, workDir
+}
+
+func TestEphemeralCommitAndWarmCheckoutReuse(t *testing.T) {
+	t.Parallel()
+	bareDir, workDir := initTestRepo(t)
+	spriteDir := filepath.Join(t.TempDir(), "sprite-checkout")
+	if _, err := runGit(t.Context(), filepath.Dir(spriteDir), nil, "clone", bareDir, spriteDir); err != nil {
+		t.Fatal(err)
+	}
+
+	// Dirty worktree with an untracked file and modified file.
+	if err := os.WriteFile(filepath.Join(workDir, "main.go"), []byte("package main\n// updated\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "new_file.txt"), []byte("hello\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	headBefore, err := runGit(t.Context(), workDir, nil, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	snap, err := CreateEphemeralCommit(t.Context(), workDir)
+	if err != nil {
+		t.Fatalf("CreateEphemeralCommit() error = %v", err)
+	}
+	if !snap.Dirty || snap.HeadSHA == headBefore || snap.BaseSHA != headBefore {
+		t.Fatalf("unexpected snapshot: %+v", snap)
+	}
+	// Verify local worktree HEAD was NOT mutated.
+	headAfter, err := runGit(t.Context(), workDir, nil, "rev-parse", "HEAD")
+	if err != nil || headAfter != headBefore {
+		t.Fatalf("local HEAD mutated: before=%s after=%s err=%v", headBefore, headAfter, err)
+	}
+
+	ref := "refs/detent/checks/item-1"
+	if err := PushScratchRef(t.Context(), workDir, "origin", snap.HeadSHA, ref); err != nil {
+		t.Fatalf("PushScratchRef() error = %v", err)
+	}
+
+	warm := &WarmCheckout{
+		Dir:          spriteDir,
+		CacheBaseDir: filepath.Join(t.TempDir(), "sprite-tmp"),
+		GoMemLimit:   "2GiB",
+		GoGC:         "30",
+	}
+	prep1, err := warm.Prepare(t.Context(), snap.HeadSHA, ref)
+	if err != nil {
+		t.Fatalf("Prepare(1) error = %v", err)
+	}
+	if prep1.HeadSHA != snap.HeadSHA || !prep1.LockfilesChanged {
+		t.Fatalf("unexpected prep1: %+v", prep1)
+	}
+	if data, err := os.ReadFile(filepath.Join(spriteDir, "new_file.txt")); err != nil || string(data) != "hello\n" {
+		t.Fatalf("warm checkout missing untracked snapshot file: %q err=%v", data, err)
+	}
+
+	// Second prepare with unchanged lockfile reports LockfilesChanged=false.
+	prep2, err := warm.Prepare(t.Context(), snap.HeadSHA, ref)
+	if err != nil {
+		t.Fatalf("Prepare(2) error = %v", err)
+	}
+	if prep2.LockfilesChanged {
+		t.Fatalf("expected LockfilesChanged=false on second prepare with same go.sum")
+	}
+	hasGoCache := false
+	for _, kv := range prep2.Env {
+		if strings.HasPrefix(kv, "GOCACHE=") {
+			hasGoCache = true
+		}
+	}
+	if !hasGoCache {
+		t.Fatalf("expected GOCACHE in warm checkout env")
+	}
+}
+
+type fakeHubClient struct {
+	mu             sync.Mutex
+	job            tracker.RemoteCheckJob
+	claimed        bool
+	renewCancelled bool
+	getErr         error
+	cancelledIDs   []string
+	completed      []tracker.RemoteCheckJobCompleteRequest
+}
+
+func (f *fakeHubClient) SubmitRemoteCheckJob(_ context.Context, req tracker.RemoteCheckJobSubmitRequest) (tracker.RemoteCheckJob, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.job.JobID == "" {
+		f.job = tracker.RemoteCheckJob{
+			JobID:   "chk_fake",
+			HeadSHA: req.HeadSHA,
+			Command: req.Command,
+			Status:  tracker.RemoteCheckJobStatusQueued,
+		}
+	}
+	return f.job, nil
+}
+
+func (f *fakeHubClient) GetRemoteCheckJob(_ context.Context, _ string) (tracker.RemoteCheckJob, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.getErr != nil {
+		return tracker.RemoteCheckJob{}, f.getErr
+	}
+	return f.job, nil
+}
+
+func (f *fakeHubClient) ClaimNextRemoteCheckJob(_ context.Context, req tracker.RemoteCheckJobClaimRequest) (tracker.RemoteCheckJob, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.claimed {
+		return tracker.RemoteCheckJob{}, false, nil
+	}
+	f.claimed = true
+	f.job.ClaimedByRunnerID = req.RunnerID
+	f.job.LeaseToken = "tok_1"
+	f.job.Status = tracker.RemoteCheckJobStatusRunning
+	return f.job, true, nil
+}
+
+func (f *fakeHubClient) RenewRemoteCheckJobLease(_ context.Context, _ string, _ tracker.RemoteCheckJobRenewRequest) (tracker.RemoteCheckJobRenewResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return tracker.RemoteCheckJobRenewResponse{Cancelled: f.renewCancelled}, nil
+}
+
+func (f *fakeHubClient) CompleteRemoteCheckJob(_ context.Context, _ string, req tracker.RemoteCheckJobCompleteRequest) (tracker.RemoteCheckJob, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.completed = append(f.completed, req)
+	f.job.Status = tracker.RemoteCheckJobStatusCompleted
+	if req.ExitCode != 0 {
+		f.job.Status = tracker.RemoteCheckJobStatusFailed
+	}
+	code := req.ExitCode
+	f.job.ExitCode = &code
+	f.job.FailureAttribution = req.FailureAttribution
+	f.job.OutputSummary = req.OutputSummary
+	return f.job, nil
+}
+
+func (f *fakeHubClient) CancelRemoteCheckJob(_ context.Context, jobID string) (tracker.RemoteCheckJob, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cancelledIDs = append(f.cancelledIDs, jobID)
+	f.job.Status = tracker.RemoteCheckJobStatusCancelled
+	return f.job, nil
+}
+
+func TestWorkerClassifiesSBDStorageFailureAsInstance(t *testing.T) {
+	t.Parallel()
+	bareDir, workDir := initTestRepo(t)
+	spriteDir := filepath.Join(t.TempDir(), "sprite")
+	if _, err := runGit(t.Context(), filepath.Dir(spriteDir), nil, "clone", bareDir, spriteDir); err != nil {
+		t.Fatal(err)
+	}
+	headSHA, err := runGit(t.Context(), workDir, nil, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hub := &fakeHubClient{
+		job: tracker.RemoteCheckJob{
+			JobID:   "chk_sbd",
+			HeadSHA: headSHA,
+			GitRef:  "refs/heads/main",
+			Command: "make check-landing",
+			Status:  tracker.RemoteCheckJobStatusQueued,
+		},
+	}
+	worker := &Worker{
+		Client:     hub,
+		Checkout:   &WarmCheckout{Dir: spriteDir},
+		RunnerID:   "sprite-1",
+		RunnerOS:   "linux",
+		RunnerArch: "amd64",
+		GoVersion:  "go1.27.0",
+		RunCommand: func(context.Context, string, []string, string) (int, string, error) {
+			return 137, "EXT4-fs (nbd0): Remounting filesystem read-only", nil
+		},
+	}
+	handled, err := worker.RunOnce(t.Context())
+	if err != nil || !handled {
+		t.Fatalf("RunOnce() = (%v, %v)", handled, err)
+	}
+	if len(hub.completed) != 1 || hub.completed[0].FailureAttribution != tracker.RemoteCheckFailureInstance {
+		t.Fatalf("expected instance attribution for SBD error, got %+v", hub.completed)
+	}
+}
+
+func TestSubmitAndWaitCancelsRemoteJobOnContextCancel(t *testing.T) {
+	t.Parallel()
+	hub := &fakeHubClient{}
+	ctx, cancel := context.WithCancel(t.Context())
+	_, err := SubmitAndWait(ctx, hub, tracker.RemoteCheckJobSubmitRequest{
+		IdempotencyKey: "idem-cancel",
+		HeadSHA:        strings.Repeat("a", 40),
+		Command:        "go test ./...",
+	}, SubmitOptions{
+		PollInitial: time.Millisecond,
+		Sleep: func(ctx context.Context, _ time.Duration) error {
+			cancel()
+			return ctx.Err()
+		},
+	})
+	if err == nil {
+		t.Fatal("expected context cancel error")
+	}
+	if len(hub.cancelledIDs) != 1 || hub.cancelledIDs[0] != "chk_fake" {
+		t.Fatalf("expected remote job cancellation on caller cancel, got %v", hub.cancelledIDs)
+	}
+}
+
+func TestWorkerDoesNotCompleteCancelledJobAsSourceFailure(t *testing.T) {
+	t.Parallel()
+	bareDir, workDir := initTestRepo(t)
+	spriteDir := filepath.Join(t.TempDir(), "sprite-cancel")
+	if _, err := runGit(t.Context(), filepath.Dir(spriteDir), nil, "clone", bareDir, spriteDir); err != nil {
+		t.Fatal(err)
+	}
+	headSHA, err := runGit(t.Context(), workDir, nil, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hub := &fakeHubClient{
+		job: tracker.RemoteCheckJob{
+			JobID:   "chk_cancel_run",
+			HeadSHA: headSHA,
+			GitRef:  "refs/heads/main",
+			Command: "go test ./...",
+			Status:  tracker.RemoteCheckJobStatusQueued,
+		},
+		renewCancelled: true,
+	}
+	worker := &Worker{
+		Client:        hub,
+		Checkout:      &WarmCheckout{Dir: spriteDir},
+		RunnerID:      "sprite-1",
+		RunnerOS:      "linux",
+		RunnerArch:    "amd64",
+		RenewInterval: 5 * time.Millisecond,
+		RunCommand: func(ctx context.Context, _ string, _ []string, _ string) (int, string, error) {
+			<-ctx.Done()
+			return 137, "killed", ctx.Err()
+		},
+	}
+	handled, err := worker.RunOnce(t.Context())
+	if err != nil || !handled {
+		t.Fatalf("RunOnce() = (%v, %v)", handled, err)
+	}
+	if len(hub.completed) != 0 {
+		t.Fatalf("cancelled job must not call CompleteRemoteCheckJob, got %+v", hub.completed)
+	}
+}
+
+func TestSubmitAndWaitCancelsOnRepeatedPollErrors(t *testing.T) {
+	t.Parallel()
+	hub := &fakeHubClient{getErr: errors.New("hub unavailable")}
+	_, err := SubmitAndWait(t.Context(), hub, tracker.RemoteCheckJobSubmitRequest{
+		IdempotencyKey: "idem-poll-err",
+		HeadSHA:        strings.Repeat("b", 40),
+		Command:        "go test ./...",
+	}, SubmitOptions{
+		PollInitial: time.Millisecond,
+		Sleep:       func(context.Context, time.Duration) error { return nil },
+	})
+	if err == nil {
+		t.Fatal("expected poll error")
+	}
+	if len(hub.cancelledIDs) != 1 || hub.cancelledIDs[0] != "chk_fake" {
+		t.Fatalf("expected remote job cancellation after poll errors, got %v", hub.cancelledIDs)
+	}
+}
+
+func TestBoundedBufferKeepsTail(t *testing.T) {
+	t.Parallel()
+	buf := &boundedBuffer{limit: 10}
+	_, _ = buf.Write([]byte("12345678"))
+	_, _ = buf.Write([]byte("abcdefFAIL"))
+	if got := string(buf.data); got != "abcdefFAIL" {
+		t.Fatalf("boundedBuffer kept %q, want tail %q", got, "abcdefFAIL")
+	}
+}
