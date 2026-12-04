@@ -199,7 +199,7 @@ func (o *Orchestrator) completeNativeChangeRun(
 		message := errorString(event.Err)
 		issue.State = target
 		if dispatchableState(states, target) && running.Cancellation == nil && !errors.Is(event.Err, context.Canceled) {
-			if err := o.retryMachineFailure(ctx, state, issue, nextAttempt(running.Attempt), event.CompletedAt, message, running.WorkerHost); err != nil {
+			if err := o.retryMachineFailureWithReceipt(ctx, state, issue, nextAttempt(running.Attempt), event.CompletedAt, message, running.WorkerHost, event.Request.Execution); err != nil {
 				return handoff(err)
 			}
 		} else {

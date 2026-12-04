@@ -2243,6 +2243,9 @@ type NativeAttempt struct {
 	VerdictNextStep                    *string
 	VerdictDisposition                 *string
 	VerdictRoundID                     *string
+	RetryAttempt                       pgtype.Int4
+	RetryEligibleAt                    *time.Time
+	RetrySignature                     *string
 }
 
 type NativeAttemptEvent struct {
@@ -3157,6 +3160,19 @@ type NativePrPublication struct {
 	Provider          string
 	ExternalID        string
 	ExternalURL       string
+}
+
+type NativePreProviderRetry struct {
+	OrganizationID   tracker.OrganizationID
+	ProjectID        tracker.ProjectID
+	IssueID          int64
+	RunnerID         string
+	FailureSignature string
+	Streak           int32
+	RetryEligibleAt  time.Time
+	AttemptID        string
+	FencingToken     int64
+	UpdatedAt        time.Time
 }
 
 type NativeRelationshipPage struct {

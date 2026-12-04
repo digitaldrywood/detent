@@ -378,6 +378,28 @@ func (o *Orchestrator) rejectUnavailableCompletion(ctx context.Context, state *S
 			o.logger.Warn("release obsolete completion claim failed", "issue_id", event.IssueID, "error", err)
 		}
 	}
+	if receipt := runpkg.ExecutionRetryReceipt(event.Request.Execution); receipt != nil && !receipt.RetryEligibleAt.IsZero() {
+		retry := Retry{
+			Issue:      cloneIssue(running.Issue),
+			Attempt:    max(receipt.Attempt, 1),
+			DueAt:      receipt.RetryEligibleAt,
+			Error:      o.operatorText(cause.Error()),
+			WorkerHost: running.WorkerHost,
+		}
+		if err := o.persistMachineRetry(ctx, event.CompletedAt, retry); err != nil && o.logger != nil {
+			o.logger.Warn("persist pre-provider retry receipt failed", "issue_id", event.IssueID, "error", err)
+		}
+		if state.Retry == nil {
+			state.Retry = make(map[string]Retry)
+		}
+		state.Retry[event.IssueID] = retry
+		o.logWorkerLifecycle(running.Issue, "pre_provider_retry_scheduled",
+			telemetry.WorkAttemptIDKey, running.WorkAttemptID,
+			"retry_attempt", retry.Attempt,
+			"retry_at", retry.DueAt,
+			"retry_delay_seconds", int64(max(0, retry.DueAt.Sub(event.CompletedAt))/time.Second),
+		)
+	}
 }
 
 func (o *Orchestrator) completionFenceRetryAt(state *State, err error, now time.Time, retryDelay time.Duration) time.Time {

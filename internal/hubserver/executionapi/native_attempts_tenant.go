@@ -316,7 +316,7 @@ func (d AttemptDeps) HydrateNativeAttemptTenant(ctx context.Context, snapshot hu
 	if err := hubrecords.NativeAttemptRunMismatch(snapshot, run); err != nil {
 		return tracker.NativeAttempt{}, fmt.Errorf("hydrate attempt identity: %w", err)
 	}
-	result := tracker.NativeAttempt{NativeRunData: run, LocalAttemptID: attempt.LocalAttemptID, Status: attempt.Status, StartedAt: attempt.StartedAt, UpdatedAt: attempt.UpdatedAt,
+	result := tracker.NativeAttempt{NativeRunData: run, Retry: attempt.Retry, LocalAttemptID: attempt.LocalAttemptID, Status: attempt.Status, StartedAt: attempt.StartedAt, UpdatedAt: attempt.UpdatedAt,
 		WorkItemRevision: tracker.Revision(attempt.WorkItemRevision), DispatchGeneration: attempt.DispatchGeneration,
 		LeaseRenewedAt: lease.RenewedAt, LeaseExpiresAt: lease.ExpiresAt, Current: observation.Unexpired && lease.LeaseID == attempt.LeaseID && lease.FencingToken == attempt.FencingToken,
 		Checkpoint: checkpoint, RuntimeFreshness: "unavailable",

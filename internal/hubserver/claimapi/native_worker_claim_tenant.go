@@ -1987,7 +1987,7 @@ func NativeTenantCandidateQuery(scope hubscope.NativeScope, request tracker.Nati
 		States: request.WorkflowStates, Authors: request.Authors, Assignees: request.Assignees,
 		IncludeLabels: request.LabelInclude, ExcludeLabels: request.LabelExclude,
 		WorkspaceLane:   slices.Contains(request.Capabilities, tracker.NativeWorkspaceCapability),
-		RunnerSelection: true, PrioritizeUnblockers: request.PrioritizeUnblockers,
+		RunnerSelection: true, RunnerID: scope.Credential.Runner.RunnerID, PrioritizeUnblockers: request.PrioritizeUnblockers,
 		StatePriority: request.DispatchPriorityByState, LabelPriority: request.DispatchPriorityByLabel,
 		AvailableAt: now, Limit: 1,
 	}

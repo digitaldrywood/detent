@@ -72,25 +72,37 @@ type NativeAttemptEvidenceCursor struct {
 	After     string `json:"cursor"`
 }
 
+type NativeRetryReceipt struct {
+	Attempt         int       `json:"attempt"`
+	RetryEligibleAt time.Time `json:"retry_eligible_at"`
+	Signature       string    `json:"signature,omitempty"`
+}
+
+type NativeRunEventResponse struct {
+	Accepted bool                `json:"accepted"`
+	Retry    *NativeRetryReceipt `json:"retry,omitempty"`
+}
+
 type NativeAttempt struct {
 	NativeRunData
-	NextEvidenceAfter           string            `json:"next_evidence_after,omitempty"`
-	LocalAttemptID              int64             `json:"local_attempt_id,omitempty"`
-	Unavailable                 []string          `json:"unavailable,omitempty"`
-	TerminalFailureAvailability string            `json:"terminal_failure_availability"`
-	FinalizationAvailability    string            `json:"finalization_availability"`
-	ClaimReleasedAt             *time.Time        `json:"claim_released_at,omitempty"`
-	CleanupAcknowledgedAt       *time.Time        `json:"cleanup_acknowledged_at,omitempty"`
-	Status                      string            `json:"status"`
-	StartedAt                   time.Time         `json:"started_at"`
-	UpdatedAt                   time.Time         `json:"updated_at"`
-	Checkpoint                  *NativeCheckpoint `json:"checkpoint,omitempty"`
-	WorkItemRevision            Revision          `json:"work_item_revision,string"`
-	DispatchGeneration          int64             `json:"dispatch_generation,string"`
-	LeaseRenewedAt              time.Time         `json:"lease_renewed_at"`
-	LeaseExpiresAt              time.Time         `json:"lease_expires_at"`
-	Current                     bool              `json:"current"`
-	RuntimeFreshness            string            `json:"runtime_freshness"`
+	Retry                       *NativeRetryReceipt `json:"retry,omitempty"`
+	NextEvidenceAfter           string              `json:"next_evidence_after,omitempty"`
+	LocalAttemptID              int64               `json:"local_attempt_id,omitempty"`
+	Unavailable                 []string            `json:"unavailable,omitempty"`
+	TerminalFailureAvailability string              `json:"terminal_failure_availability"`
+	FinalizationAvailability    string              `json:"finalization_availability"`
+	ClaimReleasedAt             *time.Time          `json:"claim_released_at,omitempty"`
+	CleanupAcknowledgedAt       *time.Time          `json:"cleanup_acknowledged_at,omitempty"`
+	Status                      string              `json:"status"`
+	StartedAt                   time.Time           `json:"started_at"`
+	UpdatedAt                   time.Time           `json:"updated_at"`
+	Checkpoint                  *NativeCheckpoint   `json:"checkpoint,omitempty"`
+	WorkItemRevision            Revision            `json:"work_item_revision,string"`
+	DispatchGeneration          int64               `json:"dispatch_generation,string"`
+	LeaseRenewedAt              time.Time           `json:"lease_renewed_at"`
+	LeaseExpiresAt              time.Time           `json:"lease_expires_at"`
+	Current                     bool                `json:"current"`
+	RuntimeFreshness            string              `json:"runtime_freshness"`
 }
 
 type NativePhase struct {

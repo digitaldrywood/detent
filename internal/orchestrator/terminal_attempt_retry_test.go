@@ -1,6 +1,7 @@
 package orchestrator
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -22,6 +23,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/scheduler"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/telemetry"
+	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workpad"
 )
 
@@ -1806,6 +1808,107 @@ func TestMachineRetrySurvivesStoreRestart(t *testing.T) {
 			t.Fatal("retry escaped cap")
 		}
 		now = got.DueAt
+	}
+}
+
+type stubRetryReceiptExecution struct {
+	runpkg.Execution
+	receipt *tracker.NativeRetryReceipt
+}
+
+func (e stubRetryReceiptExecution) RetryReceipt() *tracker.NativeRetryReceipt {
+	if e.receipt == nil {
+		return nil
+	}
+	copyReceipt := *e.receipt
+	return &copyReceipt
+}
+
+func TestExecutionRetryReceiptSurvivesOrchestratorRestart(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 4, 14, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name      string
+		attempt   int
+		delay     time.Duration
+		reject    bool
+		wantEvent string
+	}{
+		{name: "retry machine failure persists hub receipt", attempt: 3, delay: 36 * time.Second},
+		{name: "reject unavailable completion persists hub receipt", attempt: 4, delay: 72 * time.Second, reject: true, wantEvent: "pre_provider_retry_scheduled"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			db := newRuntimeFixture()
+			issue := terminalRetryTestIssue("receipt-restart")
+			cfg := normalizeConfig(Config{
+				ActiveStates:          []string{"Todo", "In Progress", "Rework"},
+				FailureRetryBaseDelay: time.Second,
+				MaxRetryBackoff:       5 * time.Minute,
+			})
+			conn := &terminalRetryConnector{issues: map[string]connector.Issue{issue.ID: issue}}
+			var logs bytes.Buffer
+			o := &Orchestrator{
+				cfg:             cfg,
+				connector:       conn,
+				workflowMetrics: db,
+				workAttempts:    db,
+				logger:          slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
+			}
+			state := newState(cfg)
+			completedAt := now.Add(time.Second)
+			wantDueAt := completedAt.Add(tt.delay)
+			exec := stubRetryReceiptExecution{
+				receipt: &tracker.NativeRetryReceipt{
+					Attempt:         tt.attempt,
+					RetryEligibleAt: wantDueAt,
+					Signature:       "pre_provider:provider_identity_mismatch_model",
+				},
+			}
+			running := Running{
+				Issue:      issue,
+				Attempt:    1,
+				StartedAt:  now,
+				WorkerHost: "studio",
+			}
+			event := runpkg.Completion{
+				IssueID:     issue.ID,
+				CompletedAt: completedAt,
+				Err:         runpkg.ErrExecutionAuthorityUnavailable,
+				Request:     runpkg.RunRequest{Issue: issue, Execution: exec},
+			}
+			if tt.reject {
+				o.rejectUnavailableCompletion(ctx, &state, event, running, runpkg.ErrExecutionAuthorityUnavailable, false)
+			} else {
+				o.retryMachineCompletion(ctx, &state, event, running, 1, "pre-provider refusal")
+			}
+			inMemory, ok := state.Retry[issue.ID]
+			if !ok || inMemory.Attempt != tt.attempt || !inMemory.DueAt.Equal(wantDueAt) {
+				t.Fatalf("in-memory retry = %+v (ok=%t), want attempt %d due %s", inMemory, ok, tt.attempt, wantDueAt)
+			}
+			if tt.wantEvent != "" {
+				logOutput := logs.String()
+				for _, want := range []string{
+					tt.wantEvent,
+					fmt.Sprintf("retry_attempt=%d", tt.attempt),
+					fmt.Sprintf("retry_delay_seconds=%d", int64(tt.delay/time.Second)),
+				} {
+					if !strings.Contains(logOutput, want) {
+						t.Fatalf("logs missing %q:\n%s", want, logOutput)
+					}
+				}
+			}
+
+			restarted := &Orchestrator{cfg: cfg, connector: conn, workflowMetrics: db, workAttempts: db}
+			restored := newState(cfg)
+			restarted.restoreWorkAttemptRetryIntents(ctx, &restored, []connector.Issue{issue}, completedAt)
+			got, ok := restored.Retry[issue.ID]
+			if !ok || got.Attempt != tt.attempt || !got.DueAt.Equal(wantDueAt) || got.WorkerHost != running.WorkerHost {
+				t.Fatalf("restored retry after restart = %+v (ok=%t), want attempt %d due %s host %q", got, ok, tt.attempt, wantDueAt, running.WorkerHost)
+			}
+		})
 	}
 }
 

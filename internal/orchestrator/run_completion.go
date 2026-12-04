@@ -439,16 +439,24 @@ func (o *Orchestrator) handleRunResult(ctx context.Context, state *State, event 
 
 	if event.Err != nil {
 		interrupted := runpkg.IsAvailabilityInterruption(event.Err)
-		o.logWorkerLifecycle(running.Issue, "worker_"+workerOutcome(event.Err, event.Result.FinalState),
+		retryDelay := event.RetryDelay
+		if !event.RetryAt.IsZero() {
+			retryDelay = max(0, event.RetryAt.Sub(event.CompletedAt))
+		}
+		logAttrs := []any{
 			telemetry.WorkAttemptIDKey, running.WorkAttemptID,
 			telemetry.DetentSessionIDKey, running.DetentSessionID,
 			telemetry.ProviderSessionIDKey, running.SessionID,
 			"attempt", running.Attempt,
 			"worker_host", strings.TrimSpace(running.WorkerHost),
 			"retry_attempt", event.RetryAttempt,
-			"retry_delay_seconds", int64(event.RetryDelay/time.Second),
+			"retry_delay_seconds", int64(retryDelay / time.Second),
 			"error", event.Err,
-		)
+		}
+		if !event.RetryAt.IsZero() {
+			logAttrs = append(logAttrs, "retry_at", event.RetryAt)
+		}
+		o.logWorkerLifecycle(running.Issue, "worker_"+workerOutcome(event.Err, event.Result.FinalState), logAttrs...)
 		if event.Result.PullRequestHeadPushed && !event.Result.CITriggerLabelReapplied {
 			var warning string
 			running.Issue, warning = o.refreshCompletionEvidenceIssue(ctx, running.Issue)
@@ -2531,8 +2539,9 @@ func (o *Orchestrator) postValidatedGateStatus(ctx context.Context, hydrator con
 }
 
 func (o *Orchestrator) retryMachineCompletion(ctx context.Context, state *State, event runpkg.Completion, running Running, attempt int, detail string) bool {
-	if err := o.retryMachineFailure(ctx, state, running.Issue, attempt, event.CompletedAt, detail, running.WorkerHost); err != nil {
+	if err := o.retryMachineFailureWithReceipt(ctx, state, running.Issue, attempt, event.CompletedAt, detail, running.WorkerHost, event.Request.Execution); err != nil {
 		o.deferTrackerUnavailableCompletion(ctx, state, event, running, err)
+		return true
 	}
 	return true
 }

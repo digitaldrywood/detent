@@ -14,6 +14,7 @@ import (
 func (e *nativeExecution) validateProviderStart(identity tracker.NativeExecutionIdentity) error {
 	err := provider.ValidateStart(e.ProviderCapacity(), identity, e.scheduler.providerReports, e.unavailable)
 	if err != nil {
+		e.recordPreProviderRefusal(err)
 		e.HostOperation("native.provider_start", e.scheduler.now(), err, false)
 	}
 	return err
@@ -58,7 +59,9 @@ func (e *nativeExecution) SetPhaseProvider(ctx context.Context, requirement prov
 		return e.unavailable(err)
 	}
 	if current.ID != lease.ID || current.FencingToken != lease.FencingToken || current.ProviderReservation == nil || current.ProviderReservation.Requirement != requirement {
-		return e.unavailable(errors.New("hub returned a different phase provider reservation"))
+		err := e.unavailable(errors.New("hub returned a different phase provider reservation"))
+		e.recordPreProviderRefusal(err)
+		return err
 	}
 	e.phaseReservation.Store(current.ProviderReservation)
 	return e.validateProviderStart(identity)

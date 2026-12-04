@@ -223,6 +223,53 @@ func (f *Session) SetAttemptClaimFacts(_ context.Context, facts leasestore.Attem
 	return nil
 }
 
+func (f *Session) PreProviderRetry(ctx context.Context, project tracker.ProjectID, issueID int64, runnerID string) (leasestore.PreProviderRetryRecord, bool, error) {
+	reader, ok := f.Writer.(leasestore.PreProviderRetryReader)
+	if !ok {
+		return leasestore.PreProviderRetryRecord{}, false, nil
+	}
+	return reader.PreProviderRetry(ctx, project, issueID, runnerID)
+}
+
+func (f *Session) RecordPreProviderRetry(_ context.Context, record leasestore.PreProviderRetryRecord) error {
+	org := f.host.Organization()
+	eligible := record.RetryEligibleAt.UTC()
+	updated := record.UpdatedAt.UTC()
+	f.pending.Queue(`INSERT INTO native_pre_provider_retries (
+    organization_id,project_id,issue_id,runner_id,failure_signature,streak,retry_eligible_at,attempt_id,fencing_token,updated_at
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+ON CONFLICT (organization_id,project_id,issue_id,runner_id) DO UPDATE SET
+    failure_signature=EXCLUDED.failure_signature,
+    streak=EXCLUDED.streak,
+    retry_eligible_at=EXCLUDED.retry_eligible_at,
+    attempt_id=EXCLUDED.attempt_id,
+    fencing_token=EXCLUDED.fencing_token,
+    updated_at=EXCLUDED.updated_at
+WHERE native_pre_provider_retries.fencing_token < EXCLUDED.fencing_token
+   OR native_pre_provider_retries.attempt_id = EXCLUDED.attempt_id`,
+		org, record.ProjectID, record.IssueID, record.RunnerID,
+		record.FailureSignature, record.Streak, pgtransport.Timestamp(eligible),
+		record.AttemptID, record.FencingToken, pgtransport.Timestamp(updated),
+	)
+	f.pending.Queue(`UPDATE native_attempts SET retry_attempt=$3,retry_eligible_at=$4,retry_signature=$5 WHERE organization_id=$1 AND id=$2`,
+		org, record.AttemptID, record.Streak, pgtransport.Timestamp(eligible), record.FailureSignature,
+	)
+	if f.attempt.err == nil && f.attempt.value.ID == record.AttemptID {
+		sig := record.FailureSignature
+		f.attempt.value.RetryAttempt = pgtype.Int4{Int32: int32(record.Streak), Valid: true}
+		f.attempt.value.RetryEligibleAt = &eligible
+		f.attempt.value.RetrySignature = &sig
+	}
+	return nil
+}
+
+func (f *Session) ClearPreProviderRetries(_ context.Context, project tracker.ProjectID, issueID int64) error {
+	f.pending.Queue(`DELETE FROM native_pre_provider_retries WHERE organization_id=$1 AND project_id=$2 AND issue_id=$3`,
+		f.host.Organization(), project, issueID,
+	)
+	return nil
+}
+
 func (f *Session) ArchiveObjectByKey(ctx context.Context, key string) (artifactstore.ArchiveObject, error) {
 	return f.host.ArchiveObjectByKey(ctx, key)
 }
