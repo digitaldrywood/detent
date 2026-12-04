@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 
 	"github.com/google/uuid"
 
 	"github.com/digitaldrywood/detent/internal/gate"
+	"github.com/digitaldrywood/detent/internal/markdownfence"
 	"github.com/digitaldrywood/detent/internal/runtimeoutput"
 	"github.com/digitaldrywood/detent/internal/sessiontimeout"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -106,7 +108,7 @@ func AssessRound(ctx context.Context, e RoundEvidence, fallback RoundAssessment,
 		if err != nil {
 			return RoundAssessment{}, RoundInput{}, fmt.Errorf("judge item round: %w", err)
 		}
-		if err := json.Unmarshal([]byte(raw), &assessment); err != nil {
+		if err := unmarshalRoundAssessment(raw, &assessment); err != nil {
 			assessment = fallback
 			assessment.Reason = "Round verdict rejected because the response was not valid JSON."
 		} else if rejection := assessment.validate(fallback, phases, canAskHuman); rejection != "" {
@@ -176,4 +178,64 @@ func (v *RoundAssessment) validate(fallback RoundAssessment, phases []string, ca
 	default:
 		return "Round verdict rejected because the action was unsupported."
 	}
+}
+
+func unmarshalRoundAssessment(raw string, out *RoundAssessment) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return errors.New("empty round verdict")
+	}
+	if err := decodeSingleRoundAssessment(trimmed, out); err == nil {
+		return nil
+	}
+	var fence markdownfence.Fence
+	var blocks []string
+	var current strings.Builder
+	for _, line := range strings.Split(trimmed, "\n") {
+		wasOpen := fence != ""
+		if fence.Consume(line) {
+			if wasOpen && fence == "" {
+				blocks = append(blocks, strings.TrimSpace(current.String()))
+				current.Reset()
+			}
+			continue
+		}
+		if fence != "" {
+			if current.Len() > 0 {
+				current.WriteByte('\n')
+			}
+			current.WriteString(line)
+		}
+	}
+	var matched RoundAssessment
+	matches := 0
+	for _, block := range blocks {
+		var candidate RoundAssessment
+		if decodeSingleRoundAssessment(block, &candidate) == nil {
+			matched = candidate
+			matches++
+		}
+	}
+	if matches == 1 {
+		*out = matched
+		return nil
+	}
+	if matches > 1 {
+		return errors.New("multiple JSON objects in fenced blocks")
+	}
+	return errors.New("no valid JSON object found")
+}
+
+func decodeSingleRoundAssessment(text string, out *RoundAssessment) error {
+	dec := json.NewDecoder(strings.NewReader(text))
+	var candidate RoundAssessment
+	if err := dec.Decode(&candidate); err != nil {
+		return err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return errors.New("trailing content after JSON object")
+	}
+	*out = candidate
+	return nil
 }
