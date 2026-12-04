@@ -12,12 +12,13 @@ import (
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/isolation"
+	"github.com/digitaldrywood/detent/internal/runner/internal/gitfixture"
 	"github.com/digitaldrywood/detent/internal/toolcache"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
 func TestRunnerSandboxValidationHonorsWorkflowAllowLocalBindingDarwin(t *testing.T) {
-	source := initRunnerSourceRepo(t)
+	source := gitfixture.SourceRepo(t, runRunnerGit)
 	base := strings.TrimSpace(runRunnerGit(t, source, "rev-parse", "HEAD"))
 	attemptDiffFile(t, source, "go.mod", "module example.invalid/sandboxloopback\n\ngo 1.24\n")
 	attemptDiffFile(t, source, "loopback_test.go", `package sandboxloopback
