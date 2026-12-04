@@ -4218,6 +4218,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		return gate.ValidatorResult{}, err
 	}
 	workflow, agentRuntime, _, _, runWorkspace := r.runtimeSnapshotWithWorkspace()
+	ctx = r.withIsolationPolicy(ctx, req.Issue.IsolationPolicy, workflow)
 	if req.implementationReview {
 		role = agentRuntime.effectiveRunRole(RoleReview)
 	}
