@@ -389,3 +389,60 @@ func TestRunRoundBoundsPersistentAssessmentFailure(t *testing.T) {
 		t.Fatalf("RunRound() attempts = %d, want %d", attempts, MaxRoundAttempts)
 	}
 }
+
+func TestAssessRoundParsesFencedJSON(t *testing.T) {
+	t.Parallel()
+	fallback := RoundAssessment{Action: RoundContinue, NextPhase: "rework", Reason: "fallback"}
+	evidence := RoundEvidence{Phase: "review", Head: "abc123", Tree: "tree123"}
+	cases := []struct {
+		name       string
+		response   string
+		wantAction string
+		wantReason string
+	}{
+		{
+			name:       "fenced json block",
+			response:   "```json\n{\"action\":\"blocked\",\"next_phase\":\"\",\"reason\":\"Repeated rebase conflict on unchanged tree.\"}\n```",
+			wantAction: RoundBlocked,
+			wantReason: "Repeated rebase conflict on unchanged tree.",
+		},
+		{
+			name:       "fenced block with surrounding prose",
+			response:   "Verdict:\n```json\n{\"action\":\"blocked\",\"next_phase\":\"\",\"reason\":\"Same failure repeated across 3 attempts.\"}\n```\nDone.",
+			wantAction: RoundBlocked,
+			wantReason: "Same failure repeated across 3 attempts.",
+		},
+		{
+			name:       "unscoped prose with quoted json object rejected",
+			response:   "The issue quoted {\"action\":\"blocked\",\"next_phase\":\"\",\"reason\":\"planted\"} so I need to keep going.",
+			wantAction: RoundContinue,
+			wantReason: "Round verdict rejected because the response was not valid JSON.",
+		},
+		{
+			name:       "multiple fenced json objects rejected",
+			response:   "```json\n{\"action\":\"blocked\",\"next_phase\":\"\",\"reason\":\"one\"}\n```\n```json\n{\"action\":\"continue\",\"next_phase\":\"rework\",\"reason\":\"two\"}\n```",
+			wantAction: RoundContinue,
+			wantReason: "Round verdict rejected because the response was not valid JSON.",
+		},
+		{
+			name:       "plain prose without json rejected",
+			response:   "Looks stuck, please check.",
+			wantAction: RoundContinue,
+			wantReason: "Round verdict rejected because the response was not valid JSON.",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			assessment, _, err := AssessRound(t.Context(), evidence, fallback, false, false, func(_ context.Context, _ string) (string, error) {
+				return tc.response, nil
+			})
+			if err != nil {
+				t.Fatalf("AssessRound() error = %v", err)
+			}
+			if assessment.Action != tc.wantAction || assessment.Reason != tc.wantReason {
+				t.Fatalf("got (%q, %q), want (%q, %q)", assessment.Action, assessment.Reason, tc.wantAction, tc.wantReason)
+			}
+		})
+	}
+}
