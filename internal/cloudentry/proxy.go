@@ -335,7 +335,7 @@ func (s *Service) proxy(c echo.Context) error {
 			if project := conversationStreamProject(request, organization.ID); project != "" {
 				streamCtx, cancelStream := context.WithCancel(ctx)
 				defer cancelStream()
-				streamWriter = newKeyStreamWriter(c.Response(), cancelStream)
+				streamWriter = newKeyStreamWriter(c.Response(), cancelStream, s.config.Logger)
 				var release func()
 				streamWriter.changed, release = s.auth.store.db.postgres.WatchKeyStream(key.ID, tracker.OrganizationID(organization.ID), project, streamWriter.invalidate)
 				defer release()
