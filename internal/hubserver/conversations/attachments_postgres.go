@@ -16,6 +16,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubauth"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 func ConversationAttachmentFromStore(a conversationstore.Attachment) ConversationAttachmentRecord {
@@ -407,6 +408,7 @@ func (c *ConversationService) sweepAttachmentsPG(ctx context.Context) (int, erro
 		return 0, err
 	}
 	swept := 0
+	expiredIDs := make(map[string]struct{}, len(candidates))
 	for _, candidate := range candidates {
 		removed := false
 		err := c.Server.config().TenantRepository.WriteTenant(ctx, organization, corestore.Background, func(w tenantstore.Writer) error {
@@ -445,7 +447,81 @@ func (c *ConversationService) sweepAttachmentsPG(ctx context.Context) (int, erro
 		}
 		if removed {
 			swept++
+			expiredIDs[candidate.ID] = struct{}{}
 		}
 	}
-	return swept, nil
+	reclaimed, err := c.reclaimDeletedAttachmentsPG(ctx, organization, expiredIDs)
+	return swept + reclaimed, err
+}
+
+func (c *ConversationService) reclaimDeletedAttachmentsPG(ctx context.Context, organization tracker.OrganizationID, alreadyCounted map[string]struct{}) (int, error) {
+	if c.Store == nil || c.Store.Contents == nil {
+		return 0, nil
+	}
+	deleter, ok := c.Store.Contents.(attachment.ArchiveContentDeleter)
+	if !ok {
+		return 0, nil
+	}
+	var deleted []conversationstore.Attachment
+	if err := c.Server.config().TenantRepository.ReadTenant(ctx, organization, corestore.Background, func(r tenantstore.Reader) error {
+		owner, ok := r.(conversationstore.AttachmentReader)
+		if !ok {
+			return ConversationContentUnavailable()
+		}
+		var err error
+		deleted, err = owner.DeletedConversationAttachments(ctx, conversationAttachmentSweepBatch)
+		return err
+	}); err != nil {
+		return 0, err
+	}
+	reclaimed := 0
+	for _, candidate := range deleted {
+		var plan conversationstore.AttachmentReclaimPlan
+		if err := c.Server.config().TenantRepository.WriteTenant(ctx, organization, corestore.Background, func(w tenantstore.Writer) error {
+			maintenance, ok := w.(conversationstore.AttachmentMaintenanceWriter)
+			if !ok {
+				return ConversationContentUnavailable()
+			}
+			if _, err := maintenance.LockRetainedAttachmentConversation(ctx, candidate.ProjectID, candidate.ConversationID); err != nil {
+				if errors.Is(err, corestore.ErrNotFound) {
+					return nil
+				}
+				return err
+			}
+			var err error
+			plan, err = maintenance.PlanDeletedConversationAttachmentReclaim(ctx, candidate.ProjectID, candidate.ConversationID, candidate.ID)
+			return err
+		}); err != nil {
+			return reclaimed, err
+		}
+		done := plan.Reclaimed
+		if plan.Delete != nil {
+			if err := deleter.DeleteContent(ctx, string(organization), *plan.Delete); err != nil {
+				return reclaimed, err
+			}
+			if err := c.Server.config().TenantRepository.WriteTenant(ctx, organization, corestore.Background, func(w tenantstore.Writer) error {
+				maintenance, ok := w.(conversationstore.AttachmentMaintenanceWriter)
+				if !ok {
+					return ConversationContentUnavailable()
+				}
+				if _, err := maintenance.LockRetainedAttachmentConversation(ctx, candidate.ProjectID, candidate.ConversationID); err != nil {
+					if errors.Is(err, corestore.ErrNotFound) {
+						return nil
+					}
+					return err
+				}
+				var err error
+				done, err = maintenance.FinalizeDeletedConversationAttachmentReclaim(ctx, candidate.ProjectID, candidate.ConversationID, candidate.ID)
+				return err
+			}); err != nil {
+				return reclaimed, err
+			}
+		}
+		if done {
+			if _, counted := alreadyCounted[candidate.ID]; !counted {
+				reclaimed++
+			}
+		}
+	}
+	return reclaimed, nil
 }
