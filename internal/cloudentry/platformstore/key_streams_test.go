@@ -2,6 +2,8 @@ package platformstore
 
 import (
 	"context"
+	"fmt"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -36,6 +38,51 @@ func TestKeyStreamWatchDuringMutation(t *testing.T) {
 	}
 	if got := len(repository.keyStreams.mutations); got != 0 {
 		t.Fatalf("idle mutations retained = %d, want 0", got)
+	}
+}
+
+func TestKeyStreamPollBudgetBoundsAndRotatesScopes(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		total int
+		limit int
+		ticks int
+	}{
+		{name: "within_budget", total: 3, limit: 5, ticks: 1},
+		{name: "exceeds_budget_rotates", total: 5, limit: 3, ticks: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repository := &Repository{}
+			var want []keyStreamScope
+			for i := range tc.total {
+				scope := keyStreamScope{
+					key:          fmt.Sprintf("key_%02d", i),
+					organization: tracker.OrganizationID(fmt.Sprintf("org_%02d", i%2)),
+					project:      tracker.ProjectID(fmt.Sprintf("project_%02d", i)),
+				}
+				want = append(want, scope)
+				_, release := repository.WatchKeyStream(scope.key, scope.organization, scope.project, nil)
+				t.Cleanup(release)
+			}
+			slices.SortFunc(want, compareKeyStreamScope)
+
+			visited := make(map[keyStreamScope]struct{}, tc.total)
+			for range tc.ticks {
+				got := repository.keyStreams.nextPollScopes(tc.limit)
+				if len(got) > tc.limit {
+					t.Fatalf("poll tick selected %d scopes, want at most %d", len(got), tc.limit)
+				}
+				for _, scope := range got {
+					visited[scope] = struct{}{}
+				}
+			}
+			for _, scope := range want {
+				if _, ok := visited[scope]; !ok {
+					t.Fatalf("scope %+v was not visited within %d bounded ticks", scope, tc.ticks)
+				}
+			}
+		})
 	}
 }
 
