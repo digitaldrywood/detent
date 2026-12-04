@@ -11,6 +11,8 @@ import (
 	"strings"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/digitaldrywood/detent/internal/isolation"
 )
 
 func buildCacheSandbox(ctx context.Context, cmd *exec.Cmd, boundaries []buildCacheBoundary, writable, readOnly []string, _ string) (func() error, error) {
@@ -33,6 +35,9 @@ func buildCacheSandbox(ctx context.Context, cmd *exec.Cmd, boundaries []buildCac
 		 "com.apple.trustd" "com.apple.trustd.agent" "com.apple.TrustEvaluationAgent"))
 		(deny network-outbound network-bind network-inbound)`)
 	profile.WriteString("(allow network-outbound network-bind network-inbound (subpath " + strconv.Quote(writable[0]) + "))")
+	if policy, ok := isolation.FromContext(ctx); ok && policy.Tier == isolation.Sandbox && policy.AllowLocalBinding {
+		profile.WriteString(`(allow network-bind (local ip "localhost:*"))(allow network-inbound (local ip "localhost:*"))(allow network-outbound (remote ip "localhost:*"))`)
+	}
 	metadata := make(map[string]struct{})
 	allowTraversal := func(path string) {
 		for parent := filepath.Dir(path); ; parent = filepath.Dir(parent) {
