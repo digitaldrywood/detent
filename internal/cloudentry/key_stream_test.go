@@ -187,7 +187,7 @@ func TestKeyStreamWriterInterruptsBlockedWriteOnRevocation(t *testing.T) {
 
 	streamCtx, cancelStream := context.WithCancel(t.Context())
 	defer cancelStream()
-	writer := newKeyStreamWriter(downstream, cancelStream)
+	writer := newKeyStreamWriter(downstream, cancelStream, nil)
 
 	writeDone := make(chan error, 1)
 	go func() {
