@@ -510,8 +510,7 @@ func (s *Service) organizationKeyPolicy(c echo.Context) error {
 		if input.Policy != "allowed" && input.Policy != "approval" && input.Policy != "blocked" {
 			return c.NoContent(http.StatusUnprocessableEntity)
 		}
-		_, err = s.auth.store.db.ExecContext(c.Request().Context(), "INSERT INTO platform.organization_key_policy(organization_id,personal_keys) VALUES($1,$2) ON CONFLICT(organization_id) DO UPDATE SET personal_keys=excluded.personal_keys", org.ID, input.Policy)
-		if err != nil {
+		if err := s.auth.store.db.postgres.SetPersonalKeyPolicy(c.Request().Context(), tracker.OrganizationID(org.ID), input.Policy); err != nil {
 			return keyError(c, err)
 		}
 		if err := s.keyAudit(c.Request().Context(), org, "", session.Subject, "external_key_policy_changed"); err != nil {
