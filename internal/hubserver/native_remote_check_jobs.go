@@ -47,6 +47,14 @@ func authenticatedRemoteCheckRunnerID(scope hubscope.NativeScope) string {
 	return strings.TrimSpace(scope.Credential.ID)
 }
 
+func enrolledRemoteCheckRunnerID(scope hubscope.NativeScope) string {
+	return strings.TrimSpace(scope.Credential.Runner.RunnerID)
+}
+
+func remoteCheckForbidden(message string) error {
+	return &hubapi.NativeError{Code: "forbidden", Message: message, Status: http.StatusForbidden, PublicMessage: true}
+}
+
 func redactRemoteCheckLeaseToken(job tracker.RemoteCheckJob) tracker.RemoteCheckJob {
 	job.LeaseToken = ""
 	return job
@@ -152,11 +160,14 @@ func (s *Service) claimRemoteCheckJob(c echo.Context) error {
 		return s.invalidAPIRequest(c, err)
 	}
 	scope := hubscope.NativeRequestScope(c)
-	input.RunnerID = authenticatedRemoteCheckRunnerID(scope)
+	input.RunnerID = enrolledRemoteCheckRunnerID(scope)
 	input.RunnerOS = strings.TrimSpace(input.RunnerOS)
 	input.RunnerArch = strings.TrimSpace(input.RunnerArch)
-	if input.RunnerID == "" || input.RunnerOS == "" || input.RunnerArch == "" {
-		return s.nativeAPIError(c, hubapi.NativePublicInvalid("Remote check job claim requires an authenticated runner credential, runner_os, and runner_arch"))
+	if input.RunnerID == "" {
+		return s.nativeAPIError(c, remoteCheckForbidden("Remote check job claim requires an enrolled runner identity"))
+	}
+	if input.RunnerOS == "" || input.RunnerArch == "" {
+		return s.nativeAPIError(c, hubapi.NativePublicInvalid("Remote check job claim requires runner_os and runner_arch"))
 	}
 	if input.LeaseDurationSecond > remoteCheckMaxLeaseSec {
 		input.LeaseDurationSecond = remoteCheckMaxLeaseSec
@@ -202,10 +213,13 @@ func (s *Service) renewRemoteCheckJob(c echo.Context) error {
 		return s.invalidAPIRequest(c, err)
 	}
 	scope := hubscope.NativeRequestScope(c)
-	input.RunnerID = authenticatedRemoteCheckRunnerID(scope)
+	input.RunnerID = enrolledRemoteCheckRunnerID(scope)
 	input.LeaseToken = strings.TrimSpace(input.LeaseToken)
-	if jobID == "" || input.RunnerID == "" || input.LeaseToken == "" {
-		return s.nativeAPIError(c, hubapi.NativePublicInvalid("Remote check job renew requires job ID, authenticated runner, and lease_token"))
+	if input.RunnerID == "" {
+		return s.nativeAPIError(c, remoteCheckForbidden("Remote check job renew requires an enrolled runner identity"))
+	}
+	if jobID == "" || input.LeaseToken == "" {
+		return s.nativeAPIError(c, hubapi.NativePublicInvalid("Remote check job renew requires job ID and lease_token"))
 	}
 	if input.LeaseDurationSecond > remoteCheckMaxLeaseSec {
 		input.LeaseDurationSecond = remoteCheckMaxLeaseSec
@@ -246,13 +260,16 @@ func (s *Service) completeRemoteCheckJob(c echo.Context) error {
 		return s.invalidAPIRequest(c, err)
 	}
 	scope := hubscope.NativeRequestScope(c)
-	input.RunnerID = authenticatedRemoteCheckRunnerID(scope)
+	input.RunnerID = enrolledRemoteCheckRunnerID(scope)
 	input.LeaseToken = strings.TrimSpace(input.LeaseToken)
 	input.RunnerOS = strings.TrimSpace(input.RunnerOS)
 	input.RunnerArch = strings.TrimSpace(input.RunnerArch)
 	input.GoVersion = strings.TrimSpace(input.GoVersion)
 	input.FailureAttribution = strings.TrimSpace(input.FailureAttribution)
-	if jobID == "" || input.RunnerID == "" || input.LeaseToken == "" || input.RunnerOS == "" || input.RunnerArch == "" {
+	if input.RunnerID == "" {
+		return s.nativeAPIError(c, remoteCheckForbidden("Remote check job completion requires an enrolled runner identity"))
+	}
+	if jobID == "" || input.LeaseToken == "" || input.RunnerOS == "" || input.RunnerArch == "" {
 		return s.nativeAPIError(c, hubapi.NativePublicInvalid("Remote check job completion requires job ID, authenticated runner, lease_token, runner_os, and runner_arch"))
 	}
 	if input.FailureAttribution != tracker.RemoteCheckFailureNone && input.FailureAttribution != tracker.RemoteCheckFailureSource && input.FailureAttribution != tracker.RemoteCheckFailureInstance {

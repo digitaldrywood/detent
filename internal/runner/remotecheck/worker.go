@@ -38,9 +38,10 @@ type Worker struct {
 	RunnerID      string
 	RunnerOS      string
 	RunnerArch    string
-	GoVersion     string
-	Capabilities  []string
-	MaxOrgRunning int
+	GoVersion       string
+	Capabilities    []string
+	AllowedCommands []string
+	MaxOrgRunning   int
 	LeaseSeconds  int
 	RenewInterval time.Duration
 	RunCommand    CommandRunner
@@ -124,8 +125,11 @@ func (w *Worker) RunOnce(ctx context.Context) (bool, error) {
 		output      string
 		attribution string
 	)
-	prep, prepErr := w.Checkout.Prepare(runCtx, job.HeadSHA, job.GitRef)
-	if prepErr != nil {
+	if !w.commandAllowed(job.Command) {
+		exitCode = 1
+		output = "refused unapproved check command"
+		attribution = tracker.RemoteCheckFailureSource
+	} else if prep, prepErr := w.Checkout.Prepare(runCtx, job.HeadSHA, job.GitRef); prepErr != nil {
 		exitCode = 1
 		output = prepErr.Error()
 		attribution = tracker.RemoteCheckFailureInstance
@@ -224,9 +228,22 @@ func (b *boundedBuffer) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+func (w *Worker) commandAllowed(command string) bool {
+	if len(w.AllowedCommands) == 0 {
+		return true
+	}
+	trimmed := strings.TrimSpace(command)
+	for _, allowed := range w.AllowedCommands {
+		if trimmed != "" && trimmed == strings.TrimSpace(allowed) {
+			return true
+		}
+	}
+	return false
+}
+
 func defaultShellCommandRunner(ctx context.Context, dir string, env []string, command string) (int, string, error) {
-	// #nosec G204 -- check command is operator/workflow-configured shell check run in isolated warm checkout
-	cmd := exec.CommandContext(ctx, "bash", "-lc", command)
+	// #nosec G204 -- check command is allowlisted against the project's approved workflow gate and run in an isolated warm checkout
+	cmd := exec.CommandContext(ctx, "bash", "--noprofile", "--norc", "-c", command)
 	cmd.Dir = dir
 	if len(env) > 0 {
 		cmd.Env = env

@@ -460,6 +460,9 @@ func (r *Runner) runRemoteValidationCommand(ctx context.Context, info workspace.
 	if job.Status == tracker.RemoteCheckJobStatusFailed && job.FailureAttribution == tracker.RemoteCheckFailureInstance {
 		return gate.CommandResult{}, fmt.Errorf("remote validation gate instance failure: %s", redactedOutput)
 	}
+	if !job.ReusedReceipt && !strings.HasPrefix(strings.TrimSpace(job.ClaimedByRunnerID), "runner_") {
+		return gate.CommandResult{}, fmt.Errorf("remote validation gate completed without an enrolled runner identity")
+	}
 	exitCode := 1
 	if job.ExitCode != nil {
 		exitCode = *job.ExitCode

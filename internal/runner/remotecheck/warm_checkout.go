@@ -153,7 +153,7 @@ func (w *WarmCheckout) computeLockfileDigest() (string, error) {
 }
 
 func (w *WarmCheckout) buildEnv() ([]string, error) {
-	env := scrubbedEnv(os.Environ())
+	env := allowlistedEnv(os.Environ())
 	if base := strings.TrimSpace(w.CacheBaseDir); base != "" {
 		goTmp := filepath.Join(base, "gotmp")
 		goCache := filepath.Join(base, "gocache")
@@ -181,11 +181,11 @@ func (w *WarmCheckout) buildEnv() ([]string, error) {
 	return env, nil
 }
 
-func scrubbedEnv(environ []string) []string {
+func allowlistedEnv(environ []string) []string {
 	out := make([]string, 0, len(environ))
 	for _, entry := range environ {
 		key, _, ok := strings.Cut(entry, "=")
-		if !ok || isSensitiveEnvKey(key) {
+		if !ok || !isAllowedCheckEnvKey(key) {
 			continue
 		}
 		out = append(out, entry)
@@ -193,41 +193,17 @@ func scrubbedEnv(environ []string) []string {
 	return out
 }
 
-func isSensitiveEnvKey(key string) bool {
+func isAllowedCheckEnvKey(key string) bool {
 	upper := strings.ToUpper(strings.TrimSpace(key))
-	if upper == "" {
-		return true
-	}
 	switch upper {
-	case "GITHUB_TOKEN", "GH_TOKEN", "GH_ENTERPRISE_TOKEN", "GIT_ASKPASS":
+	case "PATH", "HOME", "USER", "LOGNAME", "LANG", "TERM", "TZ",
+		"GOPATH", "GOROOT", "GOMODCACHE", "GOCACHE", "GOTMPDIR",
+		"GOMEMLIMIT", "GOGC", "GOFLAGS", "GOMAXPROCS", "GOLANGCI_LINT_CACHE",
+		"TMPDIR", "TMP", "TEMP", "CI", "NO_COLOR":
 		return true
 	}
-	for _, prefix := range []string{
-		"GIT_CONFIG_",
-		"OPENAI_",
-		"ANTHROPIC_",
-		"GEMINI_",
-		"FLY_",
-		"SPRITES_",
-		"AWS_",
-		"STRIPE_",
-		"WORKOS_",
-		"SSH_",
-	} {
+	for _, prefix := range []string{"LC_", "XDG_", "DETENT_GO_"} {
 		if strings.HasPrefix(upper, prefix) {
-			return true
-		}
-	}
-	if strings.HasPrefix(upper, "DETENT_") && !strings.HasPrefix(upper, "DETENT_GO_") {
-		return true
-	}
-	for _, marker := range []string{"SECRET", "PASSWORD", "PRIVATE_KEY", "CREDENTIAL"} {
-		if strings.Contains(upper, marker) {
-			return true
-		}
-	}
-	for _, suffix := range []string{"_TOKEN", "_API_KEY", "_AUTH"} {
-		if strings.HasSuffix(upper, suffix) {
 			return true
 		}
 	}
