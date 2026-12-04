@@ -451,7 +451,6 @@ func RunnerSetupFindings(now time.Time, projects []RateProject) []Finding {
 		}
 	}
 	out := []Finding{}
-	reportedRunners := map[string]bool{}
 	for _, runner := range runners {
 		qualifying := qualifyingSetupEntries(byRunner[runner], runnerRecovery[runner])
 		if len(qualifying) < healthSetupFailureCount {
@@ -466,7 +465,6 @@ func RunnerSetupFindings(now time.Time, projects []RateProject) []Finding {
 		slices.Sort(served)
 		evidence := buildSetupFailureEvidence(qualifying, nil)
 		out = append(out, NewFinding("runner_setup_failures", "instance", "runner", runner, "Workspace setup on this runner keeps failing before the provider starts.", "The runner operator checks the workspace hook output and the runner's repository credential.", served, evidence))
-		reportedRunners[runner] = true
 	}
 	for _, p := range projects {
 		var projectRecovery time.Time
@@ -503,14 +501,10 @@ func RunnerSetupFindings(now time.Time, projects []RateProject) []Finding {
 		for _, key := range keys {
 			group := groups[key]
 			groupRunners := map[string]bool{}
-			anyReported := false
 			for _, entry := range group {
 				groupRunners[entry.attempt.Runner] = true
-				if reportedRunners[entry.attempt.Runner] {
-					anyReported = true
-				}
 			}
-			if len(groupRunners) >= 2 && !anyReported {
+			if len(groupRunners) >= 2 {
 				crossMachine = append(crossMachine, group...)
 				for r := range groupRunners {
 					affectedRunners[r] = true

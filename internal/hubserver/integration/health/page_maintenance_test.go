@@ -855,7 +855,49 @@ func TestHealthPageSchedulerAndLiveRoute(t *testing.T) {
 	t.Run("project-scoped cross-runner workspace_preparation refusals publish on partial pages and resolve after recovery", func(t *testing.T) {
 		clock := hubtest.NewClock(time.Date(2026, 12, 4, 16, 0, 0, 0, time.UTC))
 		details := newCountingDetails()
+		var deliveryMu sync.Mutex
+		deliveries := []string{}
+		webhookPath := "/services/T00000001/B00000003/crossrunnerwebhooksecret003"
+		slackClient := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			body, err := io.ReadAll(req.Body)
+			if err != nil {
+				return nil, err
+			}
+			deliveryMu.Lock()
+			if req.URL.Path == webhookPath {
+				deliveries = append(deliveries, string(body))
+			}
+			deliveryMu.Unlock()
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("ok")), Header: make(http.Header)}, nil
+		})}
 		current := hubfixture.Open(t, hubfixture.Config{RunDetails: details, Clock: clock.Now})
+		slackDeliverer := operatorcommands.SlackDeliveryDeps{
+			Store: current.Repository,
+			AccessRead: func(ctx context.Context, org tracker.OrganizationID, fn func(tenantstore.Reader) error) error {
+				return current.Repository.ReadTenant(ctx, org, corestore.Background, fn)
+			},
+			AccessWrite: func(ctx context.Context, org tracker.OrganizationID, fn func(tenantstore.Writer) error) error {
+				return current.Repository.WriteTenant(ctx, org, corestore.Background, fn)
+			},
+			Now:         clock.Now,
+			BasePath:    func() string { return "" },
+			PublicURL:   func() string { return "https://example.detent.test" },
+			Keyring:     current.Config.SecretKeys,
+			HTTPClient:  slackClient,
+			BusyTimeout: 5 * time.Second,
+		}
+		envelope, err := current.Config.SecretKeys.Seal([]byte("https://hooks.slack.com"+webhookPath), accessstore.SecretAAD(hubfixture.Primary, "", operatorcommands.SlackWebhookSecret))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := current.Repository.WriteSlack(t.Context(), hubfixture.Primary, corestore.Serving, func(w postgres.SlackWriter) error {
+			if _, err := w.CreateSlackIntegration(t.Context(), postgres.CreateSlackIntegrationInput{OrganizationID: hubfixture.Primary, ChannelName: "health", Enabled: true, UpdatedAt: clock.Now()}); err != nil {
+				return err
+			}
+			return w.StoreAccessSecret(t.Context(), accessstore.Secret{OrganizationID: hubfixture.Primary, Kind: operatorcommands.SlackWebhookSecret, Envelope: envelope, UpdatedAt: clock.Now()}, accessstore.SecretAudit{OrganizationID: hubfixture.Primary, Kind: operatorcommands.SlackWebhookSecret, Actor: "fixture", Event: "create", KeyVersion: envelope.Version, RecordedAt: clock.Now()})
+		}); err != nil {
+			t.Fatal(err)
+		}
 		fixture := hubfixture.NewNative(t, current, hubfixture.Primary, "Example cross-runner setup refusals")
 		runnerA := hubfixture.PrepareRunner(t, fixture, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events)
 		runnerA.Enroll(t)
@@ -942,7 +984,7 @@ func TestHealthPageSchedulerAndLiveRoute(t *testing.T) {
 		clock.Advance(5 * time.Second)
 		partialEvent := recordAttempt(runnerB, partialIssue, "running", nil, false)
 
-		feature := testHealthMaintainer(current).Feature()
+		feature := testHealthMaintainerWithSlack(current, slackDeliverer.Process).Feature()
 		budget := hubmaintenance.Budget{Items: hubmaintenance.ItemLimit, Bytes: hubmaintenance.ByteLimit}
 		stepPrimary := func(count int) {
 			t.Helper()
@@ -952,6 +994,22 @@ func TestHealthPageSchedulerAndLiveRoute(t *testing.T) {
 					t.Fatalf("health step: %v", err)
 				}
 			}
+		}
+		countDeliveries := func() (opened, resolved int) {
+			deliveryMu.Lock()
+			defer deliveryMu.Unlock()
+			for _, body := range deliveries {
+				if !strings.Contains(body, "runner_setup_failures") {
+					continue
+				}
+				if strings.Contains(body, "Opened") {
+					opened++
+				}
+				if strings.Contains(body, "Resolved") {
+					resolved++
+				}
+			}
+			return opened, resolved
 		}
 
 		clock.Advance(healthsignals.Interval)
@@ -976,6 +1034,9 @@ func TestHealthPageSchedulerAndLiveRoute(t *testing.T) {
 		if !slices.ContainsFunc(openPage.BaselineUnavailable, func(gap healthsignals.BaselineUnavailable) bool { return gap.Signal == "runner_setup_failures" }) {
 			t.Fatalf("partial attempt page lost project runner_setup_failures uncertainty: %+v", openPage.BaselineUnavailable)
 		}
+		if opened, resolved := countDeliveries(); opened != 1 || resolved != 0 {
+			t.Fatalf("cross-runner open deliveries = (%d,%d), want (1,0)", opened, resolved)
+		}
 
 		if err := current.Repository.WriteTenant(t.Context(), hubfixture.Primary, corestore.Serving, func(writer tenantstore.Writer) error {
 			_, err := writer.AppendEvent(t.Context(), partialEvent)
@@ -984,7 +1045,46 @@ func TestHealthPageSchedulerAndLiveRoute(t *testing.T) {
 			t.Fatal(err)
 		}
 		clock.Advance(10 * time.Second)
-		recordAttempt(runnerB, fixture.Create(t, "Example recovered workspace preparation item"), "succeeded", nil, true)
+		recordAttempt(runnerA, fixture.Create(t, "Example shared workspace hook failure 4"), "failed", &tracker.NativeTerminalFailure{
+			ObservedAt:  clock.Now(),
+			Stage:       "workspace_preparation",
+			Attribution: "instance",
+			ErrorClass:  "workspace_hook",
+			Error:       "workspace hook after_create failed (exit status 1)",
+		}, true)
+		clock.Advance(healthsignals.Interval)
+		runnerA.ReportCapacity(t)
+		runnerB.ReportCapacity(t)
+		stepPrimary(6)
+
+		escalatedPage := readHealthFindingsHTTP(t, current.Handler(), fixture.Base, "all")
+		var projectFinding, runnerFinding *healthsignals.Finding
+		for i := range escalatedPage.Items {
+			finding := &escalatedPage.Items[i]
+			if finding.Signal != "runner_setup_failures" {
+				continue
+			}
+			switch finding.Subject.Kind {
+			case "project":
+				projectFinding = finding
+			case "runner":
+				runnerFinding = finding
+			}
+		}
+		if projectFinding == nil || projectFinding.ResolvedAt != nil || projectFinding.Evidence.Counts["failures_1h"] != 4 || projectFinding.Evidence.Counts["affected_runners"] != 2 {
+			t.Fatalf("project runner_setup_failures after runner escalation = %+v, want open project finding with 4 failures across 2 runners", projectFinding)
+		}
+		if runnerFinding == nil || runnerFinding.ResolvedAt != nil || runnerFinding.Subject.ID != runnerA.Binding.RunnerID || runnerFinding.Evidence.Counts["failures_1h"] != 3 {
+			t.Fatalf("runner runner_setup_failures after escalation = %+v, want open runner finding for %s", runnerFinding, runnerA.Binding.RunnerID)
+		}
+		if opened, resolved := countDeliveries(); opened != 2 || resolved != 0 {
+			t.Fatalf("deliveries after project-to-runner escalation = (%d,%d), want (2,0) with no false Resolved delivery", opened, resolved)
+		}
+
+		clock.Advance(10 * time.Second)
+		recordAttempt(runnerB, fixture.Create(t, "Example recovered workspace preparation item B"), "succeeded", nil, true)
+		clock.Advance(10 * time.Second)
+		recordAttempt(runnerA, fixture.Create(t, "Example recovered workspace preparation item A"), "succeeded", nil, true)
 		clock.Advance(healthsignals.Interval)
 		runnerA.ReportCapacity(t)
 		runnerB.ReportCapacity(t)
@@ -1001,8 +1101,11 @@ func TestHealthPageSchedulerAndLiveRoute(t *testing.T) {
 				setupFindings = append(setupFindings, finding)
 			}
 		}
-		if len(setupFindings) != 1 || setupFindings[0].ResolvedAt == nil {
-			t.Fatalf("project runner_setup_failures did not resolve after recovery: %+v", setupFindings)
+		if len(setupFindings) != 2 || setupFindings[0].ResolvedAt == nil || setupFindings[1].ResolvedAt == nil {
+			t.Fatalf("runner_setup_failures did not resolve after recovery: %+v", setupFindings)
+		}
+		if opened, resolved := countDeliveries(); opened != 2 || resolved != 2 {
+			t.Fatalf("deliveries after cross-runner recovery = (%d,%d), want (2,2)", opened, resolved)
 		}
 	})
 }

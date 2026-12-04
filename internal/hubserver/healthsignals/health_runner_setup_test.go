@@ -36,10 +36,10 @@ func TestHealthRunnerSetupFindings(t *testing.T) {
 			t.Parallel()
 			got := map[string]int{}
 			for _, f := range EvaluateRates(now, []RateProject{{ID: "project", Attempts: test.attempts}}) {
-				if f.Signal != "runner_setup_failures" {
+				if f.Signal != "runner_setup_failures" || f.Subject.Kind != "runner" {
 					continue
 				}
-				if f.Class != "instance" || f.Subject.Kind != "runner" || len(f.Evidence.AttemptIDs) == 0 || len(f.Evidence.Signatures) != 1 {
+				if f.Class != "instance" || len(f.Evidence.AttemptIDs) == 0 || len(f.Evidence.Signatures) != 1 {
 					t.Fatalf("finding = %#v, want an instance runner finding with attempt and signature evidence", f)
 				}
 				got[f.Subject.ID] = f.Evidence.Counts["failures_1h"]
@@ -125,6 +125,25 @@ func TestHealthRunnerSetupFindings(t *testing.T) {
 		ev := got[0].Evidence
 		if ev.Counts["failures_1h"] != 3 || ev.Counts["affected_runners"] != 2 || ev.Counts["affected_items"] != 3 || len(ev.EventIDs) != 3 || len(ev.WorkItemIDs) != 3 || ev.Productivity == nil || ev.Productivity.LatestFailureStage != "workspace_preparation" {
 			t.Fatalf("cross-machine evidence = %#v", ev)
+		}
+
+		escalated := append(attempts, RateAttempt{ID: "w4", EventID: "ev4", Item: "item-4", Status: "failed", Runner: "runner-a", Stage: "workspace_preparation", Signature: "workspace hook after_create failed (exit status <n>)", InstanceSetupFailure: true, At: now.Add(-2 * time.Minute)})
+		afterEscalation := RunnerSetupFindings(now, []RateProject{{ID: "proj-1", Attempts: escalated}})
+		var projectFinding, runnerFinding *Finding
+		for i := range afterEscalation {
+			f := &afterEscalation[i]
+			switch f.Subject.Kind {
+			case "project":
+				projectFinding = f
+			case "runner":
+				runnerFinding = f
+			}
+		}
+		if projectFinding == nil || projectFinding.Subject.ID != "proj-1" || projectFinding.Evidence.Counts["failures_1h"] != 4 || projectFinding.Evidence.Counts["affected_runners"] != 2 {
+			t.Fatalf("escalated cross-machine findings dropped project finding: %#v", afterEscalation)
+		}
+		if runnerFinding == nil || runnerFinding.Subject.ID != "runner-a" || runnerFinding.Evidence.Counts["failures_1h"] != 3 {
+			t.Fatalf("escalated cross-machine findings missing runner finding: %#v", afterEscalation)
 		}
 	})
 }
