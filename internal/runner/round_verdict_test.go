@@ -359,4 +359,54 @@ func testRepeatedPreStartAndReviewSetupRefusals(t *testing.T) {
 	if strings.Contains(agent.prompt, "Repeated fenced pre-start or review-setup refusal") {
 		t.Fatalf("real source repair should clear prior refusal loop summary:\n%s", agent.prompt)
 	}
+
+	reviewAttempts := []tracker.NativeAttempt{
+		{
+			Status: "cancelled",
+			NativeRunData: tracker.NativeRunData{
+				AttemptID: "att-val-1", MachineID: "machine-a", Outcome: "cancelled",
+				Identity:        &tracker.NativeExecutionIdentity{Role: "validator"},
+				TerminalFailure: &tracker.NativeTerminalFailure{Stage: "validator", ErrorClass: "validator", Error: "acceptance review setup refused"},
+			},
+		},
+		{
+			Status: "succeeded",
+			NativeRunData: tracker.NativeRunData{
+				AttemptID:    "att-rework-same",
+				Outcome:      "succeeded",
+				Identity:     &tracker.NativeExecutionIdentity{Role: "rework"},
+				Finalization: &tracker.NativeFinalization{Changed: true, HeadSHA: head1},
+			},
+		},
+		{
+			Status: "cancelled",
+			NativeRunData: tracker.NativeRunData{
+				AttemptID: "att-val-2", MachineID: "machine-a", Outcome: "cancelled",
+				Identity:        &tracker.NativeExecutionIdentity{Role: "validator"},
+				TerminalFailure: &tracker.NativeTerminalFailure{Stage: "validator", ErrorClass: "validator", Error: "acceptance review setup refused"},
+			},
+		},
+	}
+	execution.recovery = tracker.NativeRecovery{Attempts: reviewAttempts}
+	ws.head = head1
+	if _, _, err := r.assessRound(t.Context(), execution, req, ws, workspace.Info{}, workspace.Issue{}, "implement", "", RunResult{}, nil, true); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(agent.prompt, "Repeated fenced pre-start or review-setup refusal (validator|validator|acceptance review setup refused) across 2 distinct attempts (att-val-1, att-val-2).") {
+		t.Fatalf("round prompt did not surface alternating review-setup refusal summary:\n%s", agent.prompt)
+	}
+
+	execution.recovery.ChangeDetail = &tracker.ChangeDetail{
+		Versions: []tracker.ChangeVersion{{ID: "ver-1", ChangeVersionInput: tracker.ChangeVersionInput{HeadSHA: head1}}},
+		Reviews: []tracker.ChangeReview{{
+			ID: "rev-1", VersionID: "ver-1", Decision: "approved",
+			Validator: &gate.ValidatorResult{Summary: "ok"},
+		}},
+	}
+	if _, _, err := r.assessRound(t.Context(), execution, req, ws, workspace.Info{}, workspace.Issue{}, "implement", "", RunResult{}, nil, true); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(agent.prompt, "Repeated fenced pre-start or review-setup refusal") {
+		t.Fatalf("approved validator review on current head should clear review-setup loop summary:\n%s", agent.prompt)
+	}
 }

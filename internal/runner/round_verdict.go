@@ -230,7 +230,7 @@ func (r *Runner) assessRound(ctx context.Context, execution RoundVerdictExecutio
 		}
 	}
 	attemptHistory := formatAttemptHistory(req.Execution.Recovery().Attempts)
-	if key, ids := progresscheck.RepeatedSetupRefusals(req.Execution.Recovery().Attempts, head); len(ids) >= 2 {
+	if key, ids := progresscheck.RepeatedSetupRefusals(req.Execution.Recovery(), head); len(ids) >= 2 {
 		attemptHistory = fmt.Sprintf("Repeated fenced pre-start or review-setup refusal (%s) across %d distinct attempts (%s).\n%s", key, len(ids), strings.Join(ids, ", "), attemptHistory)
 	}
 	if staleNoChange {
