@@ -55,7 +55,7 @@ func (w *WarmCheckout) ensureInitialized(ctx context.Context, remote string) err
 	if _, err := os.Stat(filepath.Join(w.Dir, ".git")); err == nil {
 		return nil
 	}
-	if err := os.MkdirAll(w.Dir, 0o750); err != nil {
+	if err := os.MkdirAll(w.Dir, 0o700); err != nil {
 		return fmt.Errorf("create warm checkout dir: %w", err)
 	}
 	if _, err := runGit(ctx, w.Dir, nil, "init", "-q"); err != nil {
@@ -153,13 +153,13 @@ func (w *WarmCheckout) computeLockfileDigest() (string, error) {
 }
 
 func (w *WarmCheckout) buildEnv() ([]string, error) {
-	env := os.Environ()
+	env := scrubbedEnv(os.Environ())
 	if base := strings.TrimSpace(w.CacheBaseDir); base != "" {
 		goTmp := filepath.Join(base, "gotmp")
 		goCache := filepath.Join(base, "gocache")
 		lintCache := filepath.Join(base, "golangci-lint-cache")
 		for _, dir := range []string{goTmp, goCache, lintCache} {
-			if err := os.MkdirAll(dir, 0o750); err != nil {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
 				return nil, fmt.Errorf("create cache dir %s: %w", dir, err)
 			}
 		}
@@ -179,4 +179,57 @@ func (w *WarmCheckout) buildEnv() ([]string, error) {
 		env = append(env, "GOFLAGS="+v)
 	}
 	return env, nil
+}
+
+func scrubbedEnv(environ []string) []string {
+	out := make([]string, 0, len(environ))
+	for _, entry := range environ {
+		key, _, ok := strings.Cut(entry, "=")
+		if !ok || isSensitiveEnvKey(key) {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+func isSensitiveEnvKey(key string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(key))
+	if upper == "" {
+		return true
+	}
+	switch upper {
+	case "GITHUB_TOKEN", "GH_TOKEN", "GH_ENTERPRISE_TOKEN", "GIT_ASKPASS":
+		return true
+	}
+	for _, prefix := range []string{
+		"GIT_CONFIG_",
+		"OPENAI_",
+		"ANTHROPIC_",
+		"GEMINI_",
+		"FLY_",
+		"SPRITES_",
+		"AWS_",
+		"STRIPE_",
+		"WORKOS_",
+		"SSH_",
+	} {
+		if strings.HasPrefix(upper, prefix) {
+			return true
+		}
+	}
+	if strings.HasPrefix(upper, "DETENT_") && !strings.HasPrefix(upper, "DETENT_GO_") {
+		return true
+	}
+	for _, marker := range []string{"SECRET", "PASSWORD", "PRIVATE_KEY", "CREDENTIAL"} {
+		if strings.Contains(upper, marker) {
+			return true
+		}
+	}
+	for _, suffix := range []string{"_TOKEN", "_API_KEY", "_AUTH"} {
+		if strings.HasSuffix(upper, suffix) {
+			return true
+		}
+	}
+	return false
 }

@@ -163,7 +163,8 @@ func (w *Worker) RunOnce(ctx context.Context) (bool, error) {
 		}
 	}
 
-	bounded, truncated := runtimeoutput.Diagnostic(output, defaultWorkerOutputLimit)
+	redacted := tracker.RedactGateOutput(output)
+	bounded, truncated := runtimeoutput.Diagnostic(redacted, defaultWorkerOutputLimit)
 	completeCtx, stopComplete := context.WithTimeout(context.WithoutCancel(ctx), defaultCompleteTimeout)
 	defer stopComplete()
 	_, completeErr := w.Client.CompleteRemoteCheckJob(completeCtx, job.JobID, tracker.RemoteCheckJobCompleteRequest{
