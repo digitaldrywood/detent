@@ -121,6 +121,9 @@ func (f *Filesystem) Create(ctx context.Context, issue Issue) (Info, error) {
 	}
 	info.Created = !exists
 	if info.Created {
+		if err := f.uses.Stop(ctx, info.Path); err != nil {
+			return Info{}, err
+		}
 		if err := hookproc.MarkWorkspaceSetupPending(f.root, info.Path, f.hooks.AfterCreate); err != nil {
 			return Info{}, err
 		}
