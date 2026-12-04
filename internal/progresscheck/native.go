@@ -81,6 +81,73 @@ func NativeTerminalRequest(recovery tracker.NativeRecovery, attempt tracker.Nati
 	return nativeRequest(recovery, policy, string(attempt.MachineID), &terminal)
 }
 
+func nativeAttemptEntry(a tracker.NativeAttempt, terminal *TerminalEvidence) (Attempt, bool) {
+	outcome := a.Outcome
+	if outcome == "" {
+		outcome = a.Status
+	}
+	if outcome == "succeeded" {
+		outcome = "success"
+	}
+	if outcome == "interrupted" {
+		outcome = "abandoned"
+	}
+	if !Failed(outcome) && outcome != "success" && outcome != "cancelled" {
+		return Attempt{}, false
+	}
+	entry := Attempt{ID: a.AttemptID, Outcome: outcome, Instance: string(a.MachineID), WorkProduct: len(a.ArtifactIDs) > 0}
+	if a.Disposition != nil {
+		entry.Disposition, entry.ReasonCode = a.Disposition.Status, a.Disposition.ReasonCode
+	}
+	if a.Runtime != nil && a.Runtime.Landing != nil {
+		landing := a.Runtime.Landing
+		entry.RefusalKind, entry.RefusalBaseSHA, entry.RefusalHeadSHA = landing.RefusalKind, landing.BaseSHA, landing.HeadSHA
+	}
+	if a.Runtime != nil && a.Runtime.WorkerLaunch != nil {
+		entry.InstanceVersion = a.Runtime.WorkerLaunch.ExecutionVersion
+	}
+	if a.Identity != nil {
+		entry.Step = a.Identity.Role
+	}
+	if a.TerminalFailure != nil {
+		if a.TerminalFailure.Stage != "" {
+			entry.Step = a.TerminalFailure.Stage
+		}
+		entry.Error, entry.FailureClass, entry.Attribution = bound(a.TerminalFailure.Error, 768), a.TerminalFailure.ErrorClass, a.TerminalFailure.Attribution
+	}
+	if a.Checkpoint != nil {
+		entry.SourceSHA, entry.BaseSHA, entry.CheckpointSHA = a.Checkpoint.HeadSHA, a.Checkpoint.BaseSHA, a.Checkpoint.CommitSHA
+	}
+	if a.Finalization != nil {
+		changed := a.Finalization.Changed
+		entry.FinalizationChanged = &changed
+		entry.WorkProduct = entry.WorkProduct || changed || a.Finalization.VersionID != ""
+		if a.Finalization.HeadSHA != "" {
+			entry.SourceSHA = a.Finalization.HeadSHA
+		}
+		if a.Finalization.BaseSHA != "" {
+			entry.BaseSHA = a.Finalization.BaseSHA
+		}
+	}
+	if a.Runtime != nil && a.Runtime.Landing != nil {
+		entry.LandingRefusal = a.Runtime.Landing.RefusalKind
+		if entry.LandingRefusal == "nothing_to_land" && (terminal == nil || a.TerminalFailure == nil) {
+			entry.Error = bound(a.Runtime.Landing.Refusal, 768)
+		}
+	}
+	return entry, true
+}
+
+func RepeatedSetupRefusals(attempts []tracker.NativeAttempt, currentHead string) (string, []string) {
+	entries := make([]Attempt, 0, len(attempts))
+	for _, a := range attempts {
+		if entry, ok := nativeAttemptEntry(a, nil); ok {
+			entries = append(entries, entry)
+		}
+	}
+	return unresolvedRepeatedSetupRefusal(entries, nil, currentHead, "")
+}
+
 func nativeRequest(recovery tracker.NativeRecovery, policy, instance string, terminal *TerminalEvidence) Request {
 	r := Request{ProjectID: string(recovery.Issue.ProjectID), IssueID: string(recovery.Issue.WorkItemID), PolicyID: policy,
 		EvidenceRevision: strconv.FormatInt(int64(recovery.Issue.Revision), 10), Instance: instance,
@@ -89,64 +156,28 @@ func nativeRequest(recovery tracker.NativeRecovery, policy, instance string, ter
 	if len(attempts) > 0 && attempts[len(attempts)-1].Status == "running" {
 		return r
 	}
+	seenAttempts := make(map[string]bool, len(attempts))
+	uniqueAttempts := make([]tracker.NativeAttempt, 0, len(attempts))
+	for _, a := range attempts {
+		if a.AttemptID != "" {
+			if seenAttempts[a.AttemptID] {
+				continue
+			}
+			seenAttempts[a.AttemptID] = true
+		}
+		uniqueAttempts = append(uniqueAttempts, a)
+	}
+	attempts = uniqueAttempts
 	if len(attempts) > MaxAttempts {
 		attempts = attempts[len(attempts)-MaxAttempts:]
 	}
 	for _, a := range attempts {
-		outcome := a.Outcome
-		if outcome == "" {
-			outcome = a.Status
-		}
-		if outcome == "succeeded" {
-			outcome = "success"
-		}
-		if outcome == "interrupted" {
-			outcome = "abandoned"
-		}
-		if !Failed(outcome) && outcome != "success" && outcome != "cancelled" {
+		entry, ok := nativeAttemptEntry(a, terminal)
+		if !ok {
 			continue
 		}
-		entry := Attempt{ID: a.AttemptID, Outcome: outcome, Instance: string(a.MachineID), WorkProduct: len(a.ArtifactIDs) > 0}
-		if a.Disposition != nil {
-			entry.Disposition, entry.ReasonCode = a.Disposition.Status, a.Disposition.ReasonCode
-		}
-		if a.Runtime != nil && a.Runtime.Landing != nil {
-			landing := a.Runtime.Landing
-			entry.RefusalKind, entry.RefusalBaseSHA, entry.RefusalHeadSHA = landing.RefusalKind, landing.BaseSHA, landing.HeadSHA
-		}
-		if a.Runtime != nil && a.Runtime.WorkerLaunch != nil {
-			entry.InstanceVersion = a.Runtime.WorkerLaunch.ExecutionVersion
-		}
-		if a.Identity != nil {
-			entry.Step = a.Identity.Role
-		}
-		if a.TerminalFailure != nil {
-			if a.TerminalFailure.Stage != "" {
-				entry.Step = a.TerminalFailure.Stage
-			}
-			entry.Error, entry.FailureClass, entry.Attribution = bound(a.TerminalFailure.Error, 768), a.TerminalFailure.ErrorClass, a.TerminalFailure.Attribution
-		}
-		if a.Checkpoint != nil {
-			entry.SourceSHA, entry.BaseSHA, entry.CheckpointSHA = a.Checkpoint.HeadSHA, a.Checkpoint.BaseSHA, a.Checkpoint.CommitSHA
+		if entry.SourceSHA != "" || entry.BaseSHA != "" {
 			r.SourceSHA, r.BaseSHA = entry.SourceSHA, entry.BaseSHA
-		}
-		if a.Finalization != nil {
-			changed := a.Finalization.Changed
-			entry.FinalizationChanged = &changed
-			entry.WorkProduct = entry.WorkProduct || changed || a.Finalization.VersionID != ""
-			if a.Finalization.HeadSHA != "" {
-				entry.SourceSHA = a.Finalization.HeadSHA
-			}
-			if a.Finalization.BaseSHA != "" {
-				entry.BaseSHA = a.Finalization.BaseSHA
-			}
-			r.SourceSHA, r.BaseSHA = entry.SourceSHA, entry.BaseSHA
-		}
-		if a.Runtime != nil && a.Runtime.Landing != nil {
-			entry.LandingRefusal = a.Runtime.Landing.RefusalKind
-			if entry.LandingRefusal == "nothing_to_land" && (terminal == nil || a.TerminalFailure == nil) {
-				entry.Error = bound(a.Runtime.Landing.Refusal, 768)
-			}
 		}
 		r.Attempts = append(r.Attempts, entry)
 		for i, step := range a.Steps {
@@ -174,6 +205,10 @@ func nativeRequest(recovery tracker.NativeRecovery, policy, instance string, ter
 		if detail.Change.CurrentVersion != "" {
 			r.AvailableSteps = append(r.AvailableSteps, "merge")
 		}
+		versionHeads := make(map[string]string, len(detail.Versions))
+		for _, v := range detail.Versions {
+			versionHeads[v.ID] = v.HeadSHA
+		}
 		if len(detail.Versions) > 0 {
 			v := detail.Versions[len(detail.Versions)-1]
 			r.SourceSHA, r.BaseSHA = v.HeadSHA, v.BaseSHA
@@ -181,9 +216,14 @@ func nativeRequest(recovery tracker.NativeRecovery, policy, instance string, ter
 				r.BaseSHA, r.SourceSHA = terminalSource(recovery.Attempts[len(recovery.Attempts)-1])
 			}
 			r.Receipts = append(r.Receipts, Receipt{ID: v.ID, Step: "source", BaseSHA: v.BaseSHA, HeadSHA: v.HeadSHA})
-			if terminal != nil && v.Validation != nil {
+			if v.Validation != nil {
 				validation := v.Validation
 				r.Receipts = append(r.Receipts, Receipt{ID: v.ID + ":validation", Step: validation.Stage, Outcome: strconv.Itoa(validation.ExitCode), BaseSHA: v.BaseSHA, HeadSHA: validation.HeadSHA, Detail: bound(validation.Command, 256)})
+			}
+			if v.ID == detail.Change.CurrentVersion && policy != "" {
+				if next := nativeVersionNextStep(recovery, v, policy); next != "" && next != CompleteStep && !slices.Contains(r.AvailableSteps, next) {
+					r.AvailableSteps = append(r.AvailableSteps, next)
+				}
 			}
 			if v.ID == detail.Change.CurrentVersion && v.Source != nil && v.Source.DiffSHA256 == tracker.ChangeSourceDigest(nil) {
 				r.EmptyDelta = true
@@ -196,7 +236,7 @@ func nativeRequest(recovery tracker.NativeRecovery, policy, instance string, ter
 			r.Receipts = append(r.Receipts, Receipt{ID: check.VersionID + ":" + check.CheckRunID, Step: "check", Outcome: check.Conclusion, HeadSHA: check.HeadSHA})
 		}
 		for _, review := range detail.Reviews {
-			receipt := Receipt{ID: review.ID, Step: "review", Outcome: review.Decision, Detail: bound(review.Body, 512)}
+			receipt := Receipt{ID: review.ID, Step: "review", Outcome: review.Decision, HeadSHA: versionHeads[review.VersionID], Detail: bound(review.Body, 512)}
 			if review.SecurityAudit != nil {
 				receipt.Step = "security_audit"
 				receipt.BaseSHA = review.SecurityAudit.Run.BaseSHA

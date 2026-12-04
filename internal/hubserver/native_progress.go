@@ -680,7 +680,7 @@ func (o nativeProgressOwner) publishTenantOnce(ctx context.Context, record progr
 func nativeProgressIncidentInstance(attempts []progresscheck.Attempt, evidence []string) string {
 	var instance string
 	for _, attempt := range attempts {
-		if !progresscheck.Failed(attempt.Outcome) || !slices.Contains(evidence, attempt.ID) {
+		if !attempt.IsFailureEvidence() || !slices.Contains(evidence, attempt.ID) {
 			continue
 		}
 		if attempt.Attribution != "instance" || attempt.Instance == "" || (instance != "" && instance != attempt.Instance) {
