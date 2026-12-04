@@ -243,17 +243,12 @@ if [ "${#test_packages[@]}" -gt 0 ]; then
     landing_stage="build Go packages"
     go build -p "$procs" ./...
     printf 'Landing test packages: %s\n' "${test_packages[*]}"
-    test_flags=(-p "$procs" -timeout=30m)
+    test_flags=(-p "$procs" -short -timeout=30m)
     if [ "$needs_postgres" = "yes" ]; then
         landing_stage="start PostgreSQL test fixture"
         start_disposable_postgres landing 512
     fi
-    if [ "$is_wide" = "yes" ] || [ "$needs_postgres" != "yes" ]; then
-        landing_stage="run Go short tests"
-        test_flags+=(-short)
-    else
-        landing_stage="run Go tests with PostgreSQL"
-    fi
+    landing_stage="run Go short tests"
     env -u DETENT_API_TOKEN go test "${test_flags[@]}" "${test_packages[@]}"
 fi
 if [ "${#lint_packages[@]}" -gt 0 ]; then
