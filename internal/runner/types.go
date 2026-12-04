@@ -86,6 +86,7 @@ var (
 	ErrWorkspacePreparation            = errors.New("workspace preparation failed")
 	ErrWorkspaceBranchHeld             = errors.New("workspace branch held by worktree")
 	ErrAgentResumeUnsupported          = errors.New("agent backend does not support resume verification")
+	ErrReadOnlyUnsupported             = errors.New("backend cannot enforce read-only execution")
 	ErrDeliverableRecoveryExhausted    = errors.New("deliverable recovery exhausted")
 	ErrSubscriptionAuthRequired        = errors.New("ChatGPT subscription authentication is required")
 	ErrSecurityAuditToolUse            = errors.New("security audit attempted to use a tool")

@@ -65,7 +65,7 @@ func (r *Runner) planPhaseAgent(ctx context.Context, req RunRequest, workflow co
 	if err != nil {
 		return nil, RunResult{}, err
 	}
-	base := effectiveModel("", selection.Model, runtime.defaultModelForRole(RolePlan))
+	base := effectiveModel("", selection.Model, runtime.defaultModelForSelection(RolePlan, selection))
 	selected := resolveAttemptAgentSelection(ctx, req, process, base, RolePlan, workflow.Config, provider, backend)
 	if err := errors.Join(selected.Err, cleanup()); err != nil {
 		return nil, RunResult{}, err
@@ -75,13 +75,11 @@ func (r *Runner) planPhaseAgent(ctx context.Context, req RunRequest, workflow co
 		effort = selected.Effort
 	}
 	model := effectiveModel("", selected.Model, base)
-	requirement := providercapacity.Requirement{Role: RolePlan, Backend: selection.BackendID, Model: model}
-	if requirement.Model == "" {
-		requirement.Model = "provider_default"
-	}
+	requirement := providercapacity.Requirement{Role: RolePlan, Backend: selection.BackendID, Model: providerCapacityModel(backend, executionProviderModels(req.Execution, selection.BackendID), model)}
+	budgetModel := effectiveModel("", model, "provider_default")
 	var projection *dispatchBudgetProjection
 	if workflow.Config.Budget.EffectiveBillingMode() != config.BillingModeSubscription {
-		admission, refused, err := r.checkDispatchBudget(ctx, checker, estimator, req.Issue, requirement.Model, r.now())
+		admission, refused, err := r.checkDispatchBudget(ctx, checker, estimator, req.Issue, budgetModel, r.now())
 		if err != nil {
 			return nil, RunResult{}, err
 		}
@@ -119,11 +117,11 @@ func (r *Runner) planPhaseAgent(ctx context.Context, req RunRequest, workflow co
 			if err := r.enforceSessionTokenCeiling(agentConfig, req.Issue, update); err != nil {
 				return err
 			}
-			return r.enforceSessionBudgetProjection(projection, totalCost, requirement.Model, provider.Kind, update)
+			return r.enforceSessionBudgetProjection(projection, totalCost, budgetModel, provider.Kind, update)
 		})
 		totalTokens += turnTokens.TotalTokens
 		if projection != nil {
-			totalCost += r.usageCostUSD(requirement.Model, turnTokens.InputTokens, turnTokens.CachedInputTokens, turnTokens.OutputTokens, provider.Kind)
+			totalCost += r.usageCostUSD(budgetModel, turnTokens.InputTokens, turnTokens.CachedInputTokens, turnTokens.OutputTokens, provider.Kind)
 		}
 		return text, err
 	}

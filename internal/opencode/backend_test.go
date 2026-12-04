@@ -313,8 +313,17 @@ func TestUnsupportedRequestsDoNotLaunch(t *testing.T) {
 			case "sandbox":
 				b.options.IsolationPolicy = func() (isolation.Policy, error) { return isolation.Policy{Tier: isolation.Sandbox}, nil }
 			}
-			if _, err := b.RunTurn(t.Context(), req, nil); err == nil {
+			_, err := b.RunTurn(t.Context(), req, nil)
+			if err == nil {
 				t.Fatal("unsupported request accepted")
+			}
+			if name == "readonly" || name == "textonly" {
+				if !errors.Is(err, runner.ErrReadOnlyUnsupported) {
+					t.Fatalf("error = %v, want ErrReadOnlyUnsupported", err)
+				}
+				if details, ok := b.ClassifyCapacityError(err, nil, time.Time{}); ok {
+					t.Fatalf("read-only refusal classified as capacity error: %+v", details)
+				}
 			}
 		})
 	}

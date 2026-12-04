@@ -35,17 +35,27 @@ func isImplementationRole(role string) bool {
 func (r *Runner) DispatchCapacity(_ context.Context, req RunRequest) (providercapacity.Requirement, error) {
 	workflow, runtime, _, _ := r.runtimeSnapshot()
 	role := req.executionRole()
-	selection, backend, backendConfig, err := runtime.selectRequestBackend(req, runworkspace.SelectorContext(req.SelectorContext, workflow), role)
+	var (
+		selection     RouteSelection
+		backend       AgentBackend
+		backendConfig config.AgentBackend
+		err           error
+	)
+	if runworkspace.NormalizeRunMode(req.Mode) == RunModeTriage {
+		role, selection, backend, backendConfig, err = runtime.selectReadOnlyBackend(req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), role)
+	} else {
+		selection, backend, backendConfig, err = runtime.selectRequestBackend(req, runworkspace.SelectorContext(req.SelectorContext, workflow), role)
+	}
 	if err != nil {
 		return providercapacity.Requirement{}, err
 	}
-	baseModel := effectiveModel("", selection.Model, runtime.defaultModelForRole(role))
+	baseModel := effectiveModel("", selection.Model, runtime.defaultModelForSelection(role, selection))
 	model := baseModel
 	// Capacity is resolved before a claim or workspace exists. Use the same
 	// configured selection as the worker and the provider's advertised models;
 	// catalog discovery belongs to the attempt, after workspace preparation.
 	policy := workflow.Config.EffectiveModelSelection()
-	automatic := policy.Active() && policy.BackendKinds != nil && slices.Contains(*policy.BackendKinds, backendConfig.Kind)
+	automatic := modelSelectionAppliesToBackend(policy, role, backendConfig.Kind)
 	override, _, overrideErr := selectionIssueOverride(req.Issue, role)
 	explicitModel, _ := override.ModelForRole(role)
 	var models []string
@@ -64,24 +74,24 @@ func (r *Runner) DispatchCapacity(_ context.Context, req RunRequest) (providerca
 		return providercapacity.Requirement{}, errors.New("selected provider backend is absent from the current runner report")
 	}
 	if !hasResumeIdentity(req) {
+		_, hasCatalog := backend.(AgentModelCatalogProvider)
 		if automatic {
-			if _, ok := backend.(AgentModelCatalogProvider); !ok {
-				return providercapacity.Requirement{}, errors.New("automatic model selection requires a backend model catalog; configure an eligible backend or disable the policy")
-			}
 			requested := configuredAutomaticSelection(req.Issue, baseModel, role, workflow.Config, backendConfig)
 			if requested.Err != nil {
 				return providercapacity.Requirement{}, requested.Err
 			}
-			// Remove unavailable issue models using the existing provider report;
-			// the attempt publishes the rejection after catalog validation.
-			for models != nil && explicitModel != "" && !slices.Contains(models, explicitModel) {
-				_, field := override.ModelForRole(role)
-				override = clearAgentOverrideField(override, field)
-				explicitModel, _ = override.ModelForRole(role)
-				requested = configuredOverrideSelection(req.Issue, baseModel, role, workflow.Config, backendConfig, override)
+			if hasCatalog {
+				// Remove unavailable issue models using the existing provider report;
+				// the attempt publishes the rejection after catalog validation.
+				for models != nil && explicitModel != "" && !slices.Contains(models, explicitModel) {
+					_, field := override.ModelForRole(role)
+					override = clearAgentOverrideField(override, field)
+					explicitModel, _ = override.ModelForRole(role)
+					requested = configuredOverrideSelection(req.Issue, baseModel, role, workflow.Config, backendConfig, override)
+				}
 			}
 			model = requested.Model
-			if models != nil && !slices.Contains(models, model) && baseModel == "" && explicitModel == "" && policy.Unavailable != nil && *policy.Unavailable == "fallback" && policy.FallbackOrder != nil {
+			if hasCatalog && models != nil && !slices.Contains(models, model) && baseModel == "" && explicitModel == "" && policy.Unavailable != nil && *policy.Unavailable == "fallback" && policy.FallbackOrder != nil {
 				for _, candidate := range *policy.FallbackOrder {
 					if fallback := policy.Model(candidate); slices.Contains(models, fallback) {
 						model = fallback
@@ -90,17 +100,39 @@ func (r *Runner) DispatchCapacity(_ context.Context, req RunRequest) (providerca
 				}
 			}
 		} else if overrideErr == nil && explicitModel != "" && (models == nil || slices.Contains(models, explicitModel)) {
-			if _, ok := backend.(AgentModelCatalogProvider); ok {
+			if hasCatalog {
 				model = explicitModel
 			}
 		}
 	}
-	model = strings.TrimSpace(model)
-	if model == "" {
-		model = "provider_default"
-	}
+	model = providerCapacityModel(backend, models, model)
 	result := providercapacity.Requirement{Role: role, Backend: selection.BackendID, Model: model}
 	return result, result.Validate()
+}
+
+func providerCapacityModel(backend AgentBackend, models []string, model string) string {
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return "provider_default"
+	}
+	if models != nil {
+		if _, hasCatalog := backend.(AgentModelCatalogProvider); !hasCatalog && !slices.Contains(models, model) {
+			return "provider_default"
+		}
+	}
+	return model
+}
+
+func executionProviderModels(execution Execution, backendID string) []string {
+	if owner, ok := execution.(ProviderCapacityExecution); ok {
+		if reservation := owner.ProviderCapacity(); reservation != nil {
+			if reservation.Report.Backend == backendID {
+				return reservation.Report.Models
+			}
+			return []string{}
+		}
+	}
+	return nil
 }
 
 // ProviderCapacityExecution exposes the existing reservation to model selection,

@@ -168,7 +168,7 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest, ver
 	execution.StartedAt = startedAt
 	baseModel := selection.Model
 	if reservation == nil {
-		baseModel = effectiveModel("", baseModel, agentRuntime.defaultModelForRole(RoleSecurityAudit))
+		baseModel = effectiveModel("", baseModel, agentRuntime.defaultModelForSelection(RoleSecurityAudit, selection))
 		if verification {
 			baseModel = workflow.Config.EffectiveModelSelection().Model("complex")
 			if baseModel == "" {
@@ -218,7 +218,7 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest, ver
 	selectedModel := resolvedSelection.Model
 	sessionModel := selectedModel
 	if reservation == nil {
-		sessionModel = effectiveModel("", selectedModel, agentRuntime.defaultModelForRole(RoleSecurityAudit))
+		sessionModel = effectiveModel("", selectedModel, agentRuntime.defaultModelForSelection(RoleSecurityAudit, selection))
 	}
 	runtimeIdentity := configuredRuntimeIdentity(selection, backendConfig, RoleSecurityAudit, sessionModel, startedAt)
 	runtimeIdentity.Selection = resolvedSelection.Selection

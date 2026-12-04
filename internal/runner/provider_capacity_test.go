@@ -251,3 +251,191 @@ func (e *capacityTestExecution) ProviderCapacity() *providercapacity.Reservation
 func (b *workspaceDependentCatalogBackend) RunTurn(context.Context, AgentTurnRequest, AgentUpdateHandler) (AgentTurnResult, error) {
 	return AgentTurnResult{}, b.turnErr
 }
+
+func TestDispatchCapacityCrossModelNonCatalogBackends(t *testing.T) {
+	t.Parallel()
+	newCrossModelRunner := func(t *testing.T, enabled bool, codeRouteModel string) (*Runner, []providercapacity.Report) {
+		t.Helper()
+		cfg := config.Default()
+		cfg.Agents.Backends = []config.AgentBackend{
+			{ID: "antigravity", Kind: config.AgentBackendAntigravity, Protocol: "stream-json", Command: "agy"},
+			{ID: "claude", Kind: config.AgentBackendClaudeCode, Protocol: "headless", Command: "claude"},
+		}
+		if codeRouteModel != "" {
+			cfg.Agents.Routes = []config.AgentRoute{{Name: "default", Backend: "antigravity", Model: codeRouteModel, Default: true}}
+		}
+		selection := config.SolFirstModelSelection()
+		selection.Enabled = new(enabled)
+		selection.BackendKinds = &[]string{config.AgentBackendAntigravity, config.AgentBackendClaudeCode}
+		selection.Stages = map[string]config.ModelSelectionStage{
+			RoleCode:          {Backend: new("antigravity"), Model: new("gemini-4-neon-medium"), Effort: new("medium"), IssueComplexity: new(false)},
+			RoleRework:        {Backend: new("antigravity"), Model: new("gemini-4-neon-medium"), Effort: new("medium"), IssueComplexity: new(false)},
+			RoleMerge:         {Backend: new("antigravity"), Model: new("gemini-4-neon-medium"), Effort: new("medium"), IssueComplexity: new(false)},
+			RolePlan:          {Backend: new("claude_code"), Model: new("claude-fable-5-2"), Effort: new("high"), IssueComplexity: new(false)},
+			RoleReview:        {Backend: new("claude_code"), Model: new("claude-fable-5-2"), Effort: new("high"), IssueComplexity: new(false)},
+			RoleValidator:     {Backend: new("claude_code"), Model: new("claude-fable-5-2"), Effort: new("high"), IssueComplexity: new(false)},
+			RoleSecurityAudit: {Backend: new("claude_code"), Model: new("claude-fable-5-2"), Effort: new("high"), IssueComplexity: new(false)},
+			RoleRoutine:       {Backend: new("claude_code"), Model: new("claude-fable-5-2"), Effort: new("medium"), IssueComplexity: new(false)},
+		}
+		cfg.Agents.ModelSelection = selection
+		staticBackends := map[string]AgentBackend{
+			"antigravity": nonCatalogAgentBackend{},
+			"claude":      nonCatalogAgentBackend{},
+		}
+		r, err := NewRunner(Dependencies{
+			ProcessSource: emptyProcessSource,
+			Workflow:      config.Workflow{Config: cfg},
+			Workspace:     &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir()}},
+			AgentBackends: staticBackends,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		reports := []providercapacity.Report{
+			{Backend: "antigravity", Models: []string{"provider_default"}},
+			{Backend: "claude", Models: []string{"provider_default"}},
+		}
+		return r, reports
+	}
+
+	t.Run("explicit stages with non-catalog backend_kinds", func(t *testing.T) {
+		t.Parallel()
+		r, reports := newCrossModelRunner(t, true, "")
+		workflow, rt, _, _ := r.runtimeSnapshot()
+		for _, test := range []struct {
+			name, mode, state, wantRole, wantBackend, wantAttemptModel string
+		}{
+			{name: "code", mode: RunModeImplement, state: "Todo", wantRole: RoleCode, wantBackend: "antigravity", wantAttemptModel: "gemini-4-neon-medium"},
+			{name: "rework", mode: RunModeImplement, state: "Rework", wantRole: RoleRework, wantBackend: "antigravity", wantAttemptModel: "gemini-4-neon-medium"},
+			{name: "merge", mode: RunModeMerge, state: "Merging", wantRole: RoleMerge, wantBackend: "antigravity", wantAttemptModel: "gemini-4-neon-medium"},
+			{name: "plan", mode: RunModePlan, state: "Todo", wantRole: RolePlan, wantBackend: "claude", wantAttemptModel: "claude-fable-5-2"},
+			{name: "routine", mode: RunModeRoutine, state: "Todo", wantRole: RoleRoutine, wantBackend: "claude", wantAttemptModel: "claude-fable-5-2"},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				req := RunRequest{Issue: connector.Issue{State: test.state}, Mode: test.mode, ProviderReports: reports}
+				got, err := r.DispatchCapacity(t.Context(), req)
+				if err != nil {
+					t.Fatalf("DispatchCapacity(%s) error = %v", test.name, err)
+				}
+				if got.Role != test.wantRole || got.Backend != test.wantBackend || got.Model != "provider_default" {
+					t.Fatalf("DispatchCapacity(%s) = %+v, want role=%s backend=%s model=provider_default", test.name, got, test.wantRole, test.wantBackend)
+				}
+				supported := false
+				for _, report := range reports {
+					if report.Supports(got) {
+						supported = true
+						break
+					}
+				}
+				if !supported {
+					t.Fatalf("provider reports do not support %+v", got)
+				}
+				sel, backend, backendCfg, err := rt.selectRequestBackend(req, selector.Context{}, got.Role)
+				if err != nil || sel.BackendID != test.wantBackend {
+					t.Fatalf("selectRequestBackend(%s) = %+v, %v", test.name, sel, err)
+				}
+				selected := resolveRequestAgentSelection(t.Context(), req, AgentProcessRequest{Workspace: t.TempDir()}, sel.Model, got.Role, workflow.Config, backendCfg, backend)
+				if selected.Err != nil || selected.Model != test.wantAttemptModel {
+					t.Fatalf("attempt selection(%s) = %+v, want model=%s", test.name, selected, test.wantAttemptModel)
+				}
+				var report providercapacity.Report
+				for _, candidate := range reports {
+					if candidate.Backend == got.Backend {
+						report = candidate
+						break
+					}
+				}
+				exec := &capacityTestExecution{reservation: &providercapacity.Reservation{Requirement: got, Report: report}}
+				attemptCtx := context.WithValue(t.Context(), attemptAgentSelectionKey{}, &attemptAgentSelection{execution: exec, role: got.Role})
+				turn := AgentTurnRequest{Model: selected.Model, ReasoningEffort: selected.Effort}
+				firstID := nativeAttemptIdentity(attemptCtx, exec, got.Role, sel.BackendID, backend, &turn)
+				if firstID.Role != got.Role || firstID.Backend != got.Backend || firstID.Model != got.Model || turn.Model != test.wantAttemptModel {
+					t.Fatalf("first nativeAttemptIdentity(%s) = %+v turn.Model=%q, want reservation %+v and turn.Model=%q", test.name, firstID, turn.Model, got, test.wantAttemptModel)
+				}
+				turn.Model = ""
+				reusedID := nativeAttemptIdentity(attemptCtx, exec, got.Role, sel.BackendID, backend, &turn)
+				if reusedID != firstID || turn.Model != test.wantAttemptModel {
+					t.Fatalf("reused nativeAttemptIdentity(%s) = %+v turn.Model=%q, want %+v and turn.Model=%q", test.name, reusedID, turn.Model, firstID, test.wantAttemptModel)
+				}
+			})
+		}
+		triageReq := RunRequest{Issue: connector.Issue{State: "Todo"}, Mode: RunModeTriage, ProviderReports: reports}
+		triageGot, err := r.DispatchCapacity(t.Context(), triageReq)
+		if err != nil || triageGot.Role != RoleRoutine || triageGot.Backend != "claude" || triageGot.Model != "provider_default" {
+			t.Fatalf("DispatchCapacity(triage) = %+v, %v, want routine/claude/provider_default", triageGot, err)
+		}
+	})
+
+	t.Run("unstaged rework inherits code stage backend", func(t *testing.T) {
+		t.Parallel()
+		cfg := config.Default()
+		cfg.Agents.Backends = []config.AgentBackend{
+			{ID: "claude", Kind: config.AgentBackendClaudeCode, Protocol: "headless", Command: "claude"},
+			{ID: "antigravity", Kind: config.AgentBackendAntigravity, Protocol: "stream-json", Command: "agy"},
+		}
+		selection := config.SolFirstModelSelection()
+		selection.Enabled = new(true)
+		selection.Stages = map[string]config.ModelSelectionStage{
+			RoleCode: {Backend: new("antigravity"), Model: new("gemini-4-neon-medium"), Effort: new("medium"), IssueComplexity: new(false)},
+		}
+		cfg.Agents.ModelSelection = selection
+		r, err := NewRunner(Dependencies{
+			ProcessSource: emptyProcessSource,
+			Workflow:      config.Workflow{Config: cfg},
+			Workspace:     &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir()}},
+			AgentBackends: map[string]AgentBackend{"claude": nonCatalogAgentBackend{}, "antigravity": nonCatalogAgentBackend{}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		reports := []providercapacity.Report{
+			{Backend: "claude", Models: []string{"provider_default"}},
+			{Backend: "antigravity", Models: []string{"provider_default"}},
+		}
+		got, err := r.DispatchCapacity(t.Context(), RunRequest{Issue: connector.Issue{State: "Rework"}, Mode: RunModeImplement, ProviderReports: reports})
+		if err != nil || got.Backend != "antigravity" || got.Role != RoleRework {
+			t.Fatalf("DispatchCapacity(rework) = %+v, %v, want antigravity/rework", got, err)
+		}
+		planGot, err := r.DispatchCapacity(t.Context(), RunRequest{Issue: connector.Issue{State: "Todo"}, Mode: RunModePlan, ProviderReports: reports})
+		if err != nil || planGot.Backend != "claude" || planGot.Role != RolePlan {
+			t.Fatalf("DispatchCapacity(plan) = %+v, %v, want claude/plan", planGot, err)
+		}
+	})
+
+	t.Run("disabled model_selection skips non-read-only backend for read-only roles without leaking code model", func(t *testing.T) {
+		t.Parallel()
+		r, reports := newCrossModelRunner(t, false, "gemini-4-neon-medium")
+		reports[0].Models = []string{"gemini-4-neon-medium", "provider_default"}
+		for _, test := range []struct {
+			name, mode, state, wantRole, wantBackend, wantModel string
+		}{
+			{name: "code stays on antigravity", mode: RunModeImplement, state: "Todo", wantRole: RoleCode, wantBackend: "antigravity", wantModel: "gemini-4-neon-medium"},
+			{name: "plan falls back to claude", mode: RunModePlan, state: "Todo", wantRole: RolePlan, wantBackend: "claude", wantModel: "provider_default"},
+			{name: "routine falls back to claude", mode: RunModeRoutine, state: "Todo", wantRole: RoleRoutine, wantBackend: "claude", wantModel: "provider_default"},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				req := RunRequest{Issue: connector.Issue{State: test.state}, Mode: test.mode, ProviderReports: reports}
+				got, err := r.DispatchCapacity(t.Context(), req)
+				if err != nil {
+					t.Fatalf("DispatchCapacity(%s) error = %v", test.name, err)
+				}
+				if got.Role != test.wantRole || got.Backend != test.wantBackend || got.Model != test.wantModel {
+					t.Fatalf("DispatchCapacity(%s) = %+v, want role=%s backend=%s model=%s", test.name, got, test.wantRole, test.wantBackend, test.wantModel)
+				}
+			})
+		}
+		_, rt, _, _ := r.runtimeSnapshot()
+		for _, role := range []string{RolePlan, RoleReview, RoleValidator, RoleSecurityAudit, RoleRoutine} {
+			sel, _, cfg, err := rt.selectBackendForRole(connector.Issue{}, selector.Context{}, role)
+			if err != nil {
+				t.Fatalf("selectBackendForRole(%s) error = %v", role, err)
+			}
+			if sel.BackendID != "claude" || cfg.Kind != config.AgentBackendClaudeCode || sel.Model != "" {
+				t.Fatalf("selectBackendForRole(%s) = sel %+v kind %q, want claude with empty model", role, sel, cfg.Kind)
+			}
+			if leaked := rt.defaultModelForSelection(role, sel); leaked != "" {
+				t.Fatalf("defaultModelForSelection(%s, %+v) = %q, want empty", role, sel, leaked)
+			}
+		}
+	})
+}
