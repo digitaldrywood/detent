@@ -18,8 +18,10 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -30,6 +32,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	servicepkg "github.com/digitaldrywood/detent/internal/service"
+	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 const defaultCloudURL = "https://cloud.detent.build"
@@ -63,6 +66,7 @@ type connectDeps struct {
 	probe        func(context.Context, globalconfig.Config) (isolation.Report, []runnerauth.Problem)
 	register     func(*cobra.Command, connectRegisterInput) error
 	interactive  func(io.Reader) bool
+	resolvePaths func(configPath, workspaceRoot string) (runnerPaths, error)
 }
 
 type connectRegisterInput struct {
@@ -90,20 +94,23 @@ func newConnectCommand(version string, lookupEnv func(string) string, startServi
 		checkCommand: commandSucceeds,
 		probe:        probeRunnerIsolation,
 		interactive:  readerIsTerminal,
+		resolvePaths: func(configPath, workspaceRoot string) (runnerPaths, error) {
+			return resolveRunnerPaths(configPath, workspaceRoot, runnerPrivateLocation)
+		},
 	})
 }
 
 func newConnectCommandWithDeps(deps connectDeps) *cobra.Command {
 	var hubURL, name, isolationTier, configPath, workspaceRoot, projectName, provider string
 	var capacity int
-	var service, noBrowser, noProject, yes bool
+	var service, noBrowser, noProject, yes, force bool
 
 	cmd := &cobra.Command{
 		Use:   "connect",
 		Short: "Sign in to Detent Cloud, enroll this computer as a runner, and optionally link this repository",
 		Long: "Checks local coding tools, signs in to Detent Cloud in your browser without copy-pasting tokens, " +
 			"enrolls this computer as a background runner, and offers to link the current Git repository as a project.",
-		Example:      "detent connect\ndetent connect --no-browser\ndetent connect --yes --name \"Build host\"",
+		Example:      "detent connect\ndetent connect --no-browser\ndetent connect --force\ndetent connect --yes --name \"Build host\"",
 		Args:         NoArgs,
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -120,6 +127,7 @@ func newConnectCommandWithDeps(deps connectDeps) *cobra.Command {
 				noBrowser:     noBrowser,
 				noProject:     noProject,
 				yes:           yes,
+				force:         force,
 			})
 		},
 	}
@@ -136,6 +144,7 @@ func newConnectCommandWithDeps(deps connectDeps) *cobra.Command {
 	cmd.Flags().StringVar(&projectName, "project", "", "project name to create or link for the current repository")
 	cmd.Flags().BoolVar(&noProject, "no-project", false, "skip linking the current Git repository")
 	cmd.Flags().BoolVar(&yes, "yes", false, "accept defaults without prompting")
+	cmd.Flags().BoolVar(&force, "force", false, "replace any existing local runner identity without prompting")
 	return cmd
 }
 
@@ -152,6 +161,7 @@ type connectOptions struct {
 	noBrowser     bool
 	noProject     bool
 	yes           bool
+	force         bool
 }
 
 func runConnect(cmd *cobra.Command, deps connectDeps, opts connectOptions) error {
@@ -239,37 +249,58 @@ func runConnect(cmd *cobra.Command, deps connectDeps, opts connectOptions) error
 	}
 	orgURL := strings.TrimRight(firstNonBlankString(tokenResp.OrganizationURL, baseURL+"/organizations/"+tokenResp.OrganizationID), "/")
 
-	enrollmentToken, err := createConnectEnrollment(ctx, client, orgURL, tokenResp.OrganizationID, tokenResp.AccessToken)
+	action, existingReg, existingWarnings, err := prepareConnectExistingRunner(
+		ctx,
+		client,
+		deps,
+		opts,
+		orgURL,
+		tokenResp.OrganizationID,
+		tokenResp.OrganizationName,
+		runnerName,
+		cmd.InOrStdin(),
+		errOut,
+	)
 	if err != nil {
-		return fmt.Errorf("create runner enrollment: %w", err)
+		return err
 	}
-
-	installService := opts.service && deps.startService != nil
-	if opts.service && deps.startService == nil && deps.register == nil {
-		warnings = append(warnings, fmt.Sprintf("Background service installation is unavailable (%v); start the runner manually.", servicepkg.ErrUnsupported))
-	}
-
-	regInput := connectRegisterInput{
-		hubURL:        orgURL,
-		organization:  tokenResp.OrganizationID,
-		token:         enrollmentToken,
-		name:          runnerName,
-		capacity:      opts.capacity,
-		isolationTier: tier,
-		configPath:    opts.configPath,
-		workspaceRoot: opts.workspaceRoot,
-		service:       installService,
-	}
+	warnings = append(warnings, existingWarnings...)
 
 	var registration runnerRegistration
-	if deps.register != nil {
-		if err := deps.register(cmd, regInput); err != nil {
-			return err
-		}
+	if action == existingRunnerKeep {
+		registration = existingReg
 	} else {
-		registration, err = executeConnectRegistration(cmd, deps, regInput)
+		enrollmentToken, err := createConnectEnrollment(ctx, client, orgURL, tokenResp.OrganizationID, tokenResp.AccessToken)
 		if err != nil {
-			return err
+			return fmt.Errorf("create runner enrollment: %w", err)
+		}
+
+		installService := opts.service && deps.startService != nil
+		if opts.service && deps.startService == nil && deps.register == nil {
+			warnings = append(warnings, fmt.Sprintf("Background service installation is unavailable (%v); start the runner manually.", servicepkg.ErrUnsupported))
+		}
+
+		regInput := connectRegisterInput{
+			hubURL:        orgURL,
+			organization:  tokenResp.OrganizationID,
+			token:         enrollmentToken,
+			name:          runnerName,
+			capacity:      opts.capacity,
+			isolationTier: tier,
+			configPath:    opts.configPath,
+			workspaceRoot: opts.workspaceRoot,
+			service:       installService,
+		}
+
+		if deps.register != nil {
+			if err := deps.register(cmd, regInput); err != nil {
+				return err
+			}
+		} else {
+			registration, err = executeConnectRegistration(cmd, deps, regInput)
+			if err != nil {
+				return err
+			}
 		}
 	}
 
@@ -604,6 +635,226 @@ func exchangeConnectOAuthCode(ctx context.Context, client *http.Client, baseURL,
 		return oauth.TokenResponse{}, fmt.Errorf("decode oauth token response: %w", err)
 	}
 	return out, nil
+}
+
+type existingRunnerAction int
+
+const (
+	existingRunnerProceed existingRunnerAction = iota
+	existingRunnerKeep
+)
+
+type existingRunnerProbeState int
+
+const (
+	existingRunnerUnknown existingRunnerProbeState = iota
+	existingRunnerActive
+	existingRunnerExpiredOrRevoked
+)
+
+func prepareConnectExistingRunner(
+	ctx context.Context,
+	client *http.Client,
+	deps connectDeps,
+	opts connectOptions,
+	orgURL, orgID, orgName, runnerName string,
+	in io.Reader,
+	errOut io.Writer,
+) (existingRunnerAction, runnerRegistration, []string, error) {
+	if deps.resolvePaths == nil {
+		return existingRunnerProceed, runnerRegistration{}, nil, nil
+	}
+	paths, err := deps.resolvePaths(opts.configPath, opts.workspaceRoot)
+	if err != nil {
+		return existingRunnerProceed, runnerRegistration{}, nil, err
+	}
+
+	_, idStatErr := os.Lstat(paths.identity)
+	identityExists := idStatErr == nil
+	if idStatErr != nil && !errors.Is(idStatErr, os.ErrNotExist) {
+		return existingRunnerProceed, runnerRegistration{}, nil, idStatErr
+	}
+
+	_, cfgStatErr := os.Lstat(paths.config)
+	configExists := cfgStatErr == nil
+	if cfgStatErr != nil && !errors.Is(cfgStatErr, os.ErrNotExist) {
+		return existingRunnerProceed, runnerRegistration{}, nil, cfgStatErr
+	}
+
+	org := tracker.OrganizationID(orgID)
+	configMismatch := false
+	if configExists {
+		wantCfg := runnerConfig(orgURL, org, runnerName, opts.capacity, paths)
+		configMismatch = existingRunnerConfigMatches(paths.config, wantCfg) != nil
+	}
+
+	if !identityExists {
+		if !configMismatch {
+			return existingRunnerProceed, runnerRegistration{}, nil, nil
+		}
+		return handleConnectConfigMismatchOnly(paths, opts, deps, in, errOut)
+	}
+
+	isInteractive := deps.interactive != nil && deps.interactive(in)
+	backupAndProceed := func(backupConfig bool) (existingRunnerAction, runnerRegistration, []string, error) {
+		idBackup, err := backupConnectFile(paths.identity)
+		if err != nil {
+			return existingRunnerProceed, runnerRegistration{}, nil, fmt.Errorf("back up previous runner identity: %w", err)
+		}
+		if idBackup != "" {
+			fmt.Fprintf(errOut, "  Backed up previous runner identity to %s\n", idBackup)
+		}
+		if backupConfig && configExists {
+			cfgBackup, err := backupConnectFile(paths.config)
+			if err != nil {
+				return existingRunnerProceed, runnerRegistration{}, nil, fmt.Errorf("back up previous runner config: %w", err)
+			}
+			if cfgBackup != "" {
+				fmt.Fprintf(errOut, "  Backed up previous runner config to %s\n", cfgBackup)
+			}
+		}
+		return existingRunnerProceed, runnerRegistration{}, nil, nil
+	}
+
+	file, loadErr := runnerauth.Load(paths.identity)
+	if loadErr != nil || strings.TrimSpace(file.Identity.RunnerID) == "" || strings.TrimSpace(file.Credential) == "" {
+		if opts.force || opts.yes {
+			return backupAndProceed(configMismatch)
+		}
+		if isInteractive {
+			if confirmConnectPrompt(in, errOut, "This computer has an unreadable runner identity. Re-register as a fresh runner? [Y/n] ") {
+				return backupAndProceed(configMismatch)
+			}
+			return existingRunnerProceed, runnerRegistration{}, nil, errors.New("cancelled: existing runner identity was left unchanged")
+		}
+		return existingRunnerProceed, runnerRegistration{}, nil, errors.New("existing runner identity is unreadable; re-run with detent connect --force to re-register")
+	}
+
+	sameOrg := (file.Identity.OrganizationID == "" || file.Identity.OrganizationID == org) &&
+		runnerHubMatches(file.HubURL, orgURL, org)
+	if !sameOrg {
+		existingTarget := firstNonBlankString(string(file.Identity.OrganizationID), file.HubURL)
+		newTarget := firstNonBlankString(orgName, orgID)
+		if opts.force {
+			return backupAndProceed(true)
+		}
+		if isInteractive && !opts.yes {
+			prompt := fmt.Sprintf("This computer is currently registered to %s (%s). Replace it and connect to %s? [y/N] ", existingTarget, file.Identity.RunnerID, newTarget)
+			if confirmConnectPromptDefaultNo(in, errOut, prompt) {
+				return backupAndProceed(true)
+			}
+			return existingRunnerProceed, runnerRegistration{}, nil, errors.New("cancelled: existing runner registration was left unchanged")
+		}
+		return existingRunnerProceed, runnerRegistration{}, nil, fmt.Errorf("this computer is already registered to %s (%s); re-run with detent connect --force to replace it, or pass --config with another path", existingTarget, file.Identity.RunnerID)
+	}
+
+	state := probeExistingRunnerIdentity(ctx, client, orgURL, orgID, file)
+	switch state {
+	case existingRunnerExpiredOrRevoked:
+		if opts.force || opts.yes {
+			return backupAndProceed(configMismatch)
+		}
+		if isInteractive {
+			prompt := fmt.Sprintf("This computer has an expired or revoked runner identity (%s). Re-register as a fresh runner? [Y/n] ", file.Identity.RunnerID)
+			if confirmConnectPrompt(in, errOut, prompt) {
+				return backupAndProceed(configMismatch)
+			}
+			return existingRunnerProceed, runnerRegistration{}, nil, errors.New("cancelled: existing runner identity was left unchanged")
+		}
+		return existingRunnerProceed, runnerRegistration{}, nil, fmt.Errorf("existing runner identity %s is expired or revoked; re-run with detent connect --force to re-register", file.Identity.RunnerID)
+
+	case existingRunnerActive:
+		if opts.force {
+			return backupAndProceed(configMismatch)
+		}
+		if isInteractive && !opts.yes {
+			prompt := fmt.Sprintf("This computer is already connected to %s (%s). Re-register as a fresh runner? [y/N] ", firstNonBlankString(orgName, orgID), file.Identity.RunnerID)
+			if confirmConnectPromptDefaultNo(in, errOut, prompt) {
+				return backupAndProceed(configMismatch)
+			}
+			return existingRunnerKeep, runnerRegistration{
+				RunnerID:  file.Identity.RunnerID,
+				MachineID: file.Identity.MachineID,
+				Config:    paths.config,
+				Identity:  paths.identity,
+			}, nil, nil
+		}
+		return existingRunnerKeep, runnerRegistration{
+			RunnerID:  file.Identity.RunnerID,
+			MachineID: file.Identity.MachineID,
+			Config:    paths.config,
+			Identity:  paths.identity,
+		}, []string{fmt.Sprintf("Already connected as %s; pass --force to re-register as a fresh runner.", file.Identity.RunnerID)}, nil
+
+	default:
+		if opts.force {
+			return backupAndProceed(configMismatch)
+		}
+		return existingRunnerProceed, runnerRegistration{}, nil, nil
+	}
+}
+
+func handleConnectConfigMismatchOnly(
+	paths runnerPaths,
+	opts connectOptions,
+	deps connectDeps,
+	in io.Reader,
+	errOut io.Writer,
+) (existingRunnerAction, runnerRegistration, []string, error) {
+	isInteractive := deps.interactive != nil && deps.interactive(in)
+	if opts.force || (isInteractive && !opts.yes && confirmConnectPromptDefaultNo(in, errOut, fmt.Sprintf("%s points to a different runner configuration. Replace it? [y/N] ", paths.config))) {
+		cfgBackup, err := backupConnectFile(paths.config)
+		if err != nil {
+			return existingRunnerProceed, runnerRegistration{}, nil, fmt.Errorf("back up previous runner config: %w", err)
+		}
+		if cfgBackup != "" {
+			fmt.Fprintf(errOut, "  Backed up previous runner config to %s\n", cfgBackup)
+		}
+		return existingRunnerProceed, runnerRegistration{}, nil, nil
+	}
+	if isInteractive && !opts.yes {
+		return existingRunnerProceed, runnerRegistration{}, nil, errors.New("cancelled: existing runner configuration was left unchanged")
+	}
+	return existingRunnerProceed, runnerRegistration{}, nil, fmt.Errorf("%s points to a different runner configuration; re-run with detent connect --force to replace it, or pass --config with another path", paths.config)
+}
+
+func probeExistingRunnerIdentity(ctx context.Context, client *http.Client, orgURL, orgID string, file runnerauth.File) existingRunnerProbeState {
+	endpoint := fmt.Sprintf("%s/api/v2/organizations/%s/runners/%s", strings.TrimRight(orgURL, "/"), url.PathEscape(orgID), url.PathEscape(file.Identity.RunnerID))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return existingRunnerUnknown
+	}
+	req.Header.Set("Authorization", "Bearer "+file.Credential)
+	resp, err := client.Do(req)
+	if err != nil {
+		return existingRunnerUnknown
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusOK:
+		return existingRunnerActive
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return existingRunnerExpiredOrRevoked
+	default:
+		return existingRunnerUnknown
+	}
+}
+
+func backupConnectFile(path string) (string, error) {
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	} else if err != nil {
+		return "", err
+	}
+	candidate := path + ".bak"
+	if _, err := os.Lstat(candidate); err == nil {
+		candidate = filepath.Join(filepath.Dir(path), filepath.Base(path)+".bak."+strconv.FormatInt(time.Now().UTC().UnixNano(), 10))
+	}
+	if err := os.Rename(path, candidate); err != nil {
+		return "", err
+	}
+	return candidate, nil
 }
 
 func createConnectEnrollment(ctx context.Context, client *http.Client, orgURL, orgID, accessToken string) (string, error) {
