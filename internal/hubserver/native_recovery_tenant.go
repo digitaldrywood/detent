@@ -112,6 +112,7 @@ func (s *Service) readNativeRecoveryFactsTenant(ctx context.Context, scope hubsc
 	var latestAttemptID string
 	var events []eventstore.Event
 	var mergeHistoryTruncated bool
+	var startRefusals []leasestore.StartRefusalReceipt
 	var projectSequence int64
 	var continuationEligible *bool
 	var ownsLiveLease bool
@@ -136,6 +137,12 @@ func (s *Service) readNativeRecoveryFactsTenant(ctx context.Context, scope hubsc
 		}
 		if !scope.ReporterOwns(tracker.Actor{PrincipalID: hubapi.StringValue(row.ActorPrincipalID)}) {
 			return corestore.ErrNotFound
+		}
+		if refusalReader, ok := r.(leasestore.StartRefusalReader); ok {
+			startRefusals, err = refusalReader.ListWorkItemStartRefusals(ctx, scope.Project, row.ID, leasestore.MaxStartRefusalsPerRead)
+			if err != nil {
+				return err
+			}
 		}
 		eligible, known, err := readRunnerRecoveryEligibility(ctx, r, scope, row.NativeID)
 		if err != nil {
@@ -416,6 +423,12 @@ func (s *Service) readNativeRecoveryFactsTenant(ctx context.Context, scope hubsc
 	})
 	if err != nil {
 		return result, fmt.Errorf("read PostgreSQL recovery facts: %w", hubapi.ProjectRecordError(err))
+	}
+	if len(startRefusals) > 0 {
+		result.StartRefusals = make([]tracker.NativeStartRefusalReceipt, 0, len(startRefusals))
+		for _, receipt := range startRefusals {
+			result.StartRefusals = append(result.StartRefusals, receipt.TrackerReceipt())
+		}
 	}
 	result.Issue, err = s.hydrateWorkItemRecord(ctx, row, version)
 	if err != nil {

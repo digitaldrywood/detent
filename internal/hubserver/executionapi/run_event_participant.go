@@ -294,7 +294,48 @@ func (d RunEventDeps) ValidateLeaseMutation(ctx context.Context, reader tenantst
 			return tracker.ErrMachineNotFound
 		}
 	}
-	if lease.IssueID != item.ID || lease.FencingToken != authority.Lease.FencingToken || lease.MachineID != authority.Lease.MachineID || lease.SessionID != authority.Lease.SessionID || (lease.ReleasedAt != nil || !lease.ExpiresAt.After(now) && (authority.Operation != "renew" || authority.Request.LandingCapacity <= 0 && lease.LandingCapacity <= 0)) || int64(authority.Request.FencingToken) != lease.FencingToken {
+	if lease.IssueID != item.ID || lease.FencingToken != authority.Lease.FencingToken || lease.MachineID != authority.Lease.MachineID || lease.SessionID != authority.Lease.SessionID || int64(authority.Request.FencingToken) != lease.FencingToken {
+		return tracker.ErrStaleFencingToken
+	}
+	if authority.Request.PreStartRefusal != nil {
+		if human || authority.Operation != "release" || authority.Request.CancelAttempt || authority.Request.Reason != "released" {
+			return tracker.ErrInvalidLeaseRequest
+		}
+		normalized, err := tracker.NormalizeStartRefusal(*authority.Request.PreStartRefusal)
+		if err != nil {
+			return tracker.ErrInvalidLeaseRequest
+		}
+		if lease.ReleasedAt != nil {
+			refusalReader, ok := reader.(leasestore.StartRefusalReader)
+			if !ok {
+				return tracker.ErrStaleFencingToken
+			}
+			existing, err := refusalReader.LeaseStartRefusal(ctx, lease.LeaseID)
+			if err == nil && existing.FencingToken == lease.FencingToken && existing.MatchesNormalized(normalized) {
+				return nil
+			}
+			if err != nil && !errors.Is(err, corestore.ErrNotFound) {
+				return err
+			}
+			return tracker.ErrStaleFencingToken
+		}
+		if !lease.ExpiresAt.After(now) {
+			return tracker.ErrStaleFencingToken
+		}
+		refusalReader, ok := reader.(leasestore.StartRefusalReader)
+		if !ok {
+			return hubapi.NativeRunEventStorageUnavailable()
+		}
+		hasAttempt, err := refusalReader.HasAttemptForLease(ctx, lease.LeaseID)
+		if err != nil {
+			return err
+		}
+		if hasAttempt {
+			return leasestore.ErrAttemptConflict
+		}
+		return nil
+	}
+	if lease.ReleasedAt != nil || !lease.ExpiresAt.After(now) && (authority.Operation != "renew" || authority.Request.LandingCapacity <= 0 && lease.LandingCapacity <= 0) {
 		return tracker.ErrStaleFencingToken
 	}
 	if human {

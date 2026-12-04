@@ -163,7 +163,10 @@ func normalizeWorkerHosts(hosts []string) []string {
 }
 
 func (o *Orchestrator) dispatchReadyIssues(ctx context.Context, state *State, issues []connector.Issue, now time.Time, maintenanceIssues ...connector.Issue) {
-	defer o.releaseDeferredSchedulingClaims(context.WithoutCancel(ctx), state, issues)
+	refusalReasons := make(map[string]string, len(issues))
+	defer func() {
+		o.releaseDeferredSchedulingClaimsWithReasons(context.WithoutCancel(ctx), state, issues, refusalReasons)
+	}()
 	for _, issue := range issues {
 		if stateIn(issue.State, o.cfg.ActiveStates) && !o.currentBlockedHumanIntent(ctx, state, issue) && !o.currentBlockedOperatorStop(ctx, state, issue) {
 			clearBlockedStatusIssue(state, issue)
@@ -173,11 +176,15 @@ func (o *Orchestrator) dispatchReadyIssues(ctx context.Context, state *State, is
 	defer o.endGlobalProjectCycle()
 	if state.Draining || o.dispatchQuiesced() {
 		o.cancelPendingGlobalDispatches()
+		for _, issue := range issues {
+			refusalReasons[issue.ID] = dispatchIssueFailureDraining
+		}
 		return
 	}
 	if err := o.prepareDispatchProject(ctx); err != nil {
 		o.cancelPendingGlobalDispatches()
 		for _, issue := range issues {
+			refusalReasons[issue.ID] = dispatchIssueFailureWorkerHostUnavailable
 			o.recordPostSelectionDispatchRefusal(ctx, state, now, dispatchPlanDecision{Issue: issue}, dispatchIssueOutcome{reason: dispatchIssueFailureWorkerHostUnavailable, waitReason: err.Error()})
 		}
 		return
@@ -225,8 +232,12 @@ func (o *Orchestrator) dispatchReadyIssues(ctx context.Context, state *State, is
 			}
 			if !outcome.dispatched {
 				lastDispatchFailure = outcome.reason
+				if outcome.reason != "" {
+					refusalReasons[action.issue.ID] = outcome.reason
+				}
 			} else {
 				lastDispatchFailure = ""
+				delete(refusalReasons, action.issue.ID)
 			}
 			return outcome.dispatched
 		},
@@ -274,6 +285,8 @@ func (o *Orchestrator) dispatchReadyIssues(ctx context.Context, state *State, is
 				if identity := workflowIssueIdentityKey(decision.Issue); identity != "" {
 					selections[identity] = decision
 				}
+			} else if decision.SkipReason != "" && refusalReasons[decision.Issue.ID] == "" {
+				refusalReasons[decision.Issue.ID] = decision.SkipReason
 			}
 		},
 	})
@@ -324,6 +337,10 @@ func (o *Orchestrator) refillProjectSlotsExcluding(ctx context.Context, state *S
 }
 
 func (o *Orchestrator) releaseDeferredSchedulingClaims(ctx context.Context, state *State, issues []connector.Issue) {
+	o.releaseDeferredSchedulingClaimsWithReasons(ctx, state, issues, nil)
+}
+
+func (o *Orchestrator) releaseDeferredSchedulingClaimsWithReasons(ctx context.Context, state *State, issues []connector.Issue, reasons map[string]string) {
 	if o.scheduling == nil {
 		return
 	}
@@ -331,7 +348,11 @@ func (o *Orchestrator) releaseDeferredSchedulingClaims(ctx context.Context, stat
 		if _, running := state.Running[issue.ID]; running {
 			continue
 		}
-		if err := o.releaseClaimWithRetry(ctx, state, issue, issue.ID, "dispatch_deferred"); err != nil && o.logger != nil {
+		reason := "dispatch_deferred"
+		if reasons != nil && strings.TrimSpace(reasons[issue.ID]) != "" {
+			reason = reasons[issue.ID]
+		}
+		if err := o.releaseClaimWithRetry(ctx, state, issue, issue.ID, reason); err != nil && o.logger != nil {
 			o.logger.Warn("release deferred Hub claim failed", "issue_id", issue.ID, "error", err)
 		}
 	}
@@ -852,7 +873,7 @@ func (o *Orchestrator) dispatchIssueWithGlobalGrant(
 			"worker_host", strings.TrimSpace(workerHost),
 			"reason", dispatchIssueFailureWorkAttemptStart,
 		)
-		if abandonErr := o.releaseClaimWithRetry(ctx, state, issue, issue.ID, "orchestrator_release"); abandonErr != nil && o.logger != nil {
+		if abandonErr := o.releaseClaimWithRetry(ctx, state, issue, issue.ID, dispatchIssueFailureWorkAttemptStart); abandonErr != nil && o.logger != nil {
 			o.logger.Warn("abandon claim after work attempt start failed", "issue_id", issue.ID, "error", abandonErr)
 		}
 		o.logMergeWorkerFailure(issue, "work_attempt_start_failed", nil)
@@ -885,7 +906,7 @@ func (o *Orchestrator) dispatchIssueWithGlobalGrant(
 				"worker_host", strings.TrimSpace(workerHost),
 				"reason", dispatchIssueFailureStartStateTransition,
 			)
-			if abandonErr := o.releaseClaimWithRetry(ctx, state, issue, issue.ID, "orchestrator_release"); abandonErr != nil && o.logger != nil {
+			if abandonErr := o.releaseClaimWithRetry(ctx, state, issue, issue.ID, dispatchIssueFailureStartStateTransition); abandonErr != nil && o.logger != nil {
 				o.logger.Warn("abandon claim after start state transition failed", "issue_id", issue.ID, "error", abandonErr)
 			}
 			if o.logger != nil {

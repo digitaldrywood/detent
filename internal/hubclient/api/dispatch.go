@@ -158,5 +158,5 @@ func (c *NativeClient) RenewCapacity(ctx context.Context, lease tracker.NativeLe
 	return c.renew(ctx, lease, ttl, landingCapacity)
 }
 func (c *NativeClient) ReleaseAttempt(ctx context.Context, lease tracker.NativeLease, reason string, cancelAttempt bool) error {
-	return c.release(ctx, lease, reason, cancelAttempt)
+	return c.release(ctx, lease, reason, cancelAttempt, nil)
 }

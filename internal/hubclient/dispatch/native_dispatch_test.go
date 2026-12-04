@@ -231,6 +231,18 @@ func TestNativeAcceptedClaimDispatchRefusals(t *testing.T) {
 			if err != nil || len(candidate.Attempts) != 0 || len(state.Running) != 0 {
 				t.Fatalf("refusal started an unexpected execution: attempts=%+v running=%+v error=%v", candidate.Attempts, state.Running, err)
 			}
+			wantStage := tracker.StartRefusalStageDispatch
+			if refusal == "work_attempt_start_failed" {
+				wantStage = tracker.StartRefusalStageWorkAttemptStart
+			}
+			wantEvidenceID := tracker.StartRefusalEvidenceID(h.organization, h.project, lease.ID, lease.FencingToken)
+			if len(candidate.StartRefusals) != 1 {
+				t.Fatalf("start refusals = %+v, want 1 receipt", candidate.StartRefusals)
+			}
+			gotReceipt := candidate.StartRefusals[0]
+			if gotReceipt.Reservation != lease.ID || gotReceipt.RunnerID != file.Identity.RunnerID || gotReceipt.WorkItemID != lease.WorkItemID || gotReceipt.Generation != lease.FencingToken || gotReceipt.Stage != wantStage || gotReceipt.Signature != refusal || gotReceipt.RefusedAt.IsZero() || gotReceipt.EvidenceID != wantEvidenceID {
+				t.Fatalf("start refusal receipt = %+v, want reservation=%s runner=%s item=%s generation=%d stage=%s signature=%s evidence=%s", gotReceipt, lease.ID, file.Identity.RunnerID, lease.WorkItemID, lease.FencingToken, wantStage, refusal, wantEvidenceID)
+			}
 			h.scheduler.mu.Lock()
 			_, stillAccepted := h.scheduler.nativeClaims[issue.ID]
 			h.scheduler.mu.Unlock()
@@ -245,5 +257,257 @@ func TestNativeAcceptedClaimDispatchRefusals(t *testing.T) {
 				t.Fatalf("unrelated lease lost: %v", err)
 			}
 		})
+	}
+}
+
+func TestNativePreStartRefusalReceiptsRoundTrip(t *testing.T) {
+	h := newNativeChangeHubTransport(t, "Human Review", hubserverPlanStates(), true)
+	fixtureClient(h.admin.Transport()).baseURL.Scheme = "https"
+	identityPath := filepath.Join(t.TempDir(), "private", "identity.json")
+	file, err := runnerauth.Initialize(identityPath, fixtureClient(h.admin.Transport()).baseURL.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	enrollment, err := h.admin.Transport().CreateRunnerEnrollment(t.Context(), h.organization, runnerauth.EnrollmentRequest{Binding: file.Identity.Binding, ProjectIDs: []tracker.ProjectID{h.project}, Operations: []string{runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events, runnerauth.Collaborate}, TTLSeconds: 60})
+	if err != nil {
+		t.Fatal(err)
+	}
+	redemption := runnerauth.Redemption{Binding: file.Identity.Binding, Credential: file.Credential, Hostname: "example", DisplayName: "Example runner", Capacity: 2, Version: "test", BackendIsolation: isolation.Report{"codex": {isolation.Sandbox, isolation.NativeTrusted}}}
+	if err := fixtureRunnerRequest(t, h.admin.Transport(), enrollment.Token, http.MethodPost, "/api/v2/organizations/"+string(h.organization)+"/runner-enrollments/redeem", redemption, &file.Identity); err != nil {
+		t.Fatal(err)
+	}
+	if err := runnerauth.Save(identityPath, file); err != nil {
+		t.Fatal(err)
+	}
+
+	var dropNextReleaseResponse atomic.Bool
+	var releaseRequests atomic.Int64
+	client, err := newTestClient(t, Config{URL: file.HubURL, IdentityFile: identityPath, HTTPClient: &http.Client{Transport: h.failChanges}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixtureClient(client).requests.Store(executionRoundTrip(func(request *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(request.URL.Path, "/release") {
+			releaseRequests.Add(1)
+			resp, err := h.failChanges.RoundTrip(request)
+			if err == nil && dropNextReleaseResponse.CompareAndSwap(true, false) {
+				_ = resp.Body.Close()
+				return nil, io.ErrUnexpectedEOF
+			}
+			return resp, err
+		}
+		return h.failChanges.RoundTrip(request)
+	}))
+	h.native, err = client.Native(h.organization, h.project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.scheduler, err = newTestScheduler(client, SchedulerConfig{OrganizationID: h.organization, NativeProjects: map[string]tracker.ProjectID{"local": h.project}, Machine: Machine{ID: file.Identity.MachineID, Hostname: redemption.Hostname, Capacity: 2, Version: "test", BackendIsolation: redemption.BackendIsolation}, HeartbeatInterval: 30 * time.Second, LeaseTTL: 90 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	item := createIndependentNativeIssue(t, h.admin, tracker.CreateIssue{Mutation: nativeMutationKey(), Title: "Pre-start refusal target", Body: issueContractTestSections, State: "Todo"})
+
+	runRefusedTick := func(issue connector.Issue, refusal string) {
+		t.Helper()
+		if refusal == "worker_host_unavailable" {
+			h.scheduler.prepareProject = func(context.Context, string) error { return errors.New("execution artifact unavailable") }
+		} else {
+			h.scheduler.prepareProject = nil
+		}
+		readPressure := func(kind string) func(context.Context) (hostpressure.Sample, error) {
+			return func(context.Context) (hostpressure.Sample, error) {
+				sample := hostpressure.Sample{ObservedAt: time.Now()}
+				if refusal == kind {
+					sample.Some.Avg10, sample.Some.Avg60, sample.Full.Avg10 = 99, 99, 99
+				}
+				return sample, nil
+			}
+		}
+		var providerStarts atomic.Int64
+		attempts := &refusedDispatchAttempts{beforeStart: func() { providerStarts.Add(1) }}
+		orch, err := orchestrator.New(orchestrator.Config{Project: scheduler.ProjectCandidate{ID: "local"}, Policy: h.descriptor, Plan: gate.PlanConfig{Enabled: true, Review: gate.PlanReviewAutomated}, PollInterval: time.Hour, MaxConcurrentAgents: 2, ActiveStates: []string{"Todo", "In Progress"}, TerminalStates: []string{"Done"}, MemoryPressureSomeAvg60Max: 1, IOPressureFullAvg10Max: 1, CPUPressureSomeAvg10Max: 1}, orchestrator.Dependencies{Connector: h.connector, Scheduling: &acceptedDispatchScheduling{Scheduler: h.scheduler, candidates: []connector.Issue{issue}}, Runner: orchestrator.FakeRunner{}, WorkAttempts: attempts, ReadMemoryPressure: readPressure("memory_pressure_high"), ReadIOPressure: readPressure("io_pressure_high"), ReadCPUPressure: readPressure("cpu_pressure_high"), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() { done <- orch.Run(ctx) }()
+		testenv.WaitUntil(t, t.Context(), func() error {
+			state, err := orch.State(t.Context())
+			if err != nil {
+				return err
+			}
+			if state.LastRefreshAt.IsZero() {
+				return errors.New("dispatch tick has not finished")
+			}
+			return nil
+		})
+		cancel()
+		if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+		if providerStarts.Load() != 0 || attempts.starts.Load() != 0 {
+			t.Fatalf("refusal %q started provider: provider=%d attempts=%d", refusal, providerStarts.Load(), attempts.starts.Load())
+		}
+	}
+
+	// 1) First reserved start denied before provider creation with a lost HTTP response.
+	firstIssue := h.claim(t, string(item.WorkItemID))
+	firstLease := h.scheduler.nativeClaims[firstIssue.ID].lease
+	dropNextReleaseResponse.Store(true)
+	runRefusedTick(firstIssue, "memory_pressure_high")
+	if releaseRequests.Load() < 2 {
+		t.Fatalf("release requests after lost response = %d, want >= 2", releaseRequests.Load())
+	}
+
+	// 2) Second reserved start denied before provider creation with a different signature.
+	secondIssue := h.claim(t, string(item.WorkItemID))
+	secondLease := h.scheduler.nativeClaims[secondIssue.ID].lease
+	if secondLease.ID == firstLease.ID || secondLease.FencingToken == firstLease.FencingToken {
+		t.Fatalf("second reservation did not advance: first=%+v second=%+v", firstLease, secondLease)
+	}
+	runRefusedTick(secondIssue, "worker_host_unavailable")
+
+	// Verify exact 2 receipts and 0 provider attempts.
+	recovery, err := h.admin.Recovery(t.Context(), item.WorkItemID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recovery.Attempts) != 0 {
+		t.Fatalf("pre-start refusals invented attempts: %+v", recovery.Attempts)
+	}
+	if len(recovery.StartRefusals) != 2 {
+		t.Fatalf("start refusals = %+v, want exactly 2", recovery.StartRefusals)
+	}
+	byReservation := map[tracker.LeaseID]tracker.NativeStartRefusalReceipt{}
+	for _, receipt := range recovery.StartRefusals {
+		byReservation[receipt.Reservation] = receipt
+	}
+	for _, want := range []struct {
+		lease     tracker.NativeLease
+		signature string
+	}{
+		{firstLease, "memory_pressure_high"},
+		{secondLease, "worker_host_unavailable"},
+	} {
+		got, ok := byReservation[want.lease.ID]
+		if !ok {
+			t.Fatalf("missing receipt for reservation %s in %+v", want.lease.ID, recovery.StartRefusals)
+		}
+		wantEvidence := tracker.StartRefusalEvidenceID(h.organization, h.project, want.lease.ID, want.lease.FencingToken)
+		if got.RunnerID != file.Identity.RunnerID || got.WorkItemID != item.WorkItemID || got.Generation != want.lease.FencingToken || got.Stage != tracker.StartRefusalStageDispatch || got.Signature != want.signature || got.RefusedAt.IsZero() || got.EvidenceID != wantEvidence {
+			t.Fatalf("receipt mismatch: got=%+v want reservation=%s runner=%s item=%s generation=%d signature=%s evidence=%s", got, want.lease.ID, file.Identity.RunnerID, item.WorkItemID, want.lease.FencingToken, want.signature, wantEvidence)
+		}
+	}
+
+	// Refusal receipt grants no execution authority.
+	if _, err := h.native.ValidateLease(t.Context(), firstLease); err == nil {
+		t.Fatal("refused reservation still grants lease authority")
+	}
+
+	// 3) Reserve a third start, then simulate a controller restart and repeat report #1.
+	h.scheduler.prepareProject = nil
+	thirdIssue := h.claim(t, string(item.WorkItemID))
+	thirdLease := h.scheduler.nativeClaims[thirdIssue.ID].lease
+	restartedClient, err := newTestClient(t, Config{URL: file.HubURL, IdentityFile: identityPath, HTTPClient: &http.Client{Transport: h.failChanges}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	restartedNative, err := restartedClient.Native(h.organization, h.project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := restartedNative.ReleaseWithRefusal(t.Context(), firstLease, "released", &tracker.NativePreStartRefusal{
+		Stage:     tracker.StartRefusalStageDispatch,
+		Signature: "MEMORY_PRESSURE_HIGH",
+		RefusedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("replayed refusal after controller restart failed: %v", err)
+	}
+	// Duplicate refusal must never release another lease (thirdLease stays valid).
+	if _, err := restartedNative.ValidateLease(t.Context(), thirdLease); err != nil {
+		t.Fatalf("duplicate refusal released active third lease: %v", err)
+	}
+	// Conflicting signature replay on firstLease must be rejected.
+	if err := restartedNative.ReleaseWithRefusal(t.Context(), firstLease, "released", &tracker.NativePreStartRefusal{
+		Stage:     tracker.StartRefusalStageDispatch,
+		Signature: "cpu_pressure_high",
+		RefusedAt: time.Now().UTC(),
+	}); err == nil {
+		t.Fatal("conflicting refusal replay succeeded")
+	}
+
+	// 4) Stale generation has no effect.
+	staleLease := thirdLease
+	staleLease.FencingToken = thirdLease.FencingToken - 1
+	if err := restartedNative.ReleaseWithRefusal(t.Context(), staleLease, "released", &tracker.NativePreStartRefusal{
+		Stage:     tracker.StartRefusalStageDispatch,
+		Signature: "cpu_pressure_high",
+		RefusedAt: time.Now().UTC(),
+	}); err == nil {
+		t.Fatal("stale generation refusal succeeded")
+	}
+	if _, err := restartedNative.ValidateLease(t.Context(), thirdLease); err != nil {
+		t.Fatalf("stale generation refusal affected active third lease: %v", err)
+	}
+
+	// 5) Another tenant has no effect.
+	crossTenantPath := "/api/v2/organizations/org_foreign/projects/" + string(h.project) + "/leases/" + string(thirdLease.ID) + "/release"
+	if err := fixtureRunnerRequest(t, h.admin.Transport(), file.Credential, http.MethodPost, crossTenantPath, tracker.NativeLeaseMutation{
+		FencingToken: thirdLease.FencingToken,
+		Reason:       "released",
+		PreStartRefusal: &tracker.NativePreStartRefusal{
+			Stage:     tracker.StartRefusalStageDispatch,
+			Signature: "cpu_pressure_high",
+			RefusedAt: time.Now().UTC(),
+		},
+	}, nil); err == nil {
+		t.Fatal("cross-tenant refusal request succeeded")
+	}
+	if _, err := restartedNative.ValidateLease(t.Context(), thirdLease); err != nil {
+		t.Fatalf("cross-tenant refusal affected active third lease: %v", err)
+	}
+
+	// 6) Secrets / command arguments in refusal signature are rejected.
+	if err := restartedNative.ReleaseWithRefusal(t.Context(), thirdLease, "released", &tracker.NativePreStartRefusal{
+		Stage:     tracker.StartRefusalStageDispatch,
+		Signature: "exec --token=secret123",
+		RefusedAt: time.Now().UTC(),
+	}); err == nil {
+		t.Fatal("refusal containing command arguments/secrets was accepted")
+	}
+	if _, err := restartedNative.ValidateLease(t.Context(), thirdLease); err != nil {
+		t.Fatalf("invalid signature refusal affected active third lease: %v", err)
+	}
+
+	// Still exact 2 receipts and 0 attempts before healthy start.
+	beforeHealthy, err := h.admin.Recovery(t.Context(), item.WorkItemID)
+	if err != nil || len(beforeHealthy.StartRefusals) != 2 || len(beforeHealthy.Attempts) != 0 {
+		t.Fatalf("before healthy start: refusals=%d attempts=%d err=%v", len(beforeHealthy.StartRefusals), len(beforeHealthy.Attempts), err)
+	}
+
+	// 7) Healthy start remains distinguishable and cannot record a pre-start refusal once started.
+	exec := h.scheduler.RunExecution(thirdIssue.ID).(fixtureLifecycle)
+	if err := exec.Start(t.Context(), tracker.NativeExecutionIdentity{Role: runner.RoleCode, Backend: "codex", Model: "test"}); err != nil {
+		t.Fatalf("healthy start failed: %v", err)
+	}
+	if err := restartedNative.ReleaseWithRefusal(t.Context(), thirdLease, "released", &tracker.NativePreStartRefusal{
+		Stage:     tracker.StartRefusalStageDispatch,
+		Signature: "memory_pressure_high",
+		RefusedAt: time.Now().UTC(),
+	}); err == nil {
+		t.Fatal("pre-start refusal succeeded after healthy attempt started")
+	}
+	afterHealthy, err := h.admin.Recovery(t.Context(), item.WorkItemID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(afterHealthy.Attempts) != 1 || len(afterHealthy.StartRefusals) != 2 {
+		t.Fatalf("after healthy start: attempts=%d refusals=%d, want 1 attempt and 2 refusals", len(afterHealthy.Attempts), len(afterHealthy.StartRefusals))
+	}
+	if afterHealthy.Attempts[0].LeaseID != thirdLease.ID {
+		t.Fatalf("healthy attempt lease = %s, want %s", afterHealthy.Attempts[0].LeaseID, thirdLease.ID)
 	}
 }

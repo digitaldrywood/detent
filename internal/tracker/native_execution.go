@@ -399,6 +399,7 @@ type NativeRuntimeEvidence struct {
 	CurrentLease             *NativeLease                 `json:"current_lease,omitempty"`
 	Issue                    NativeIssue                  `json:"issue"`
 	Attempt                  *NativeAttempt               `json:"attempt,omitempty"`
+	StartRefusals            []NativeStartRefusalReceipt  `json:"start_refusals,omitempty"`
 	Selection                string                       `json:"selection"`
 	LatestTransition         *CollaborationEvent          `json:"latest_transition,omitempty"`
 	LatestDecision           *CollaborationEvent          `json:"latest_decision,omitempty"`
@@ -471,8 +472,9 @@ type NativeRecovery struct {
 	Lease                   NativeLease            `json:"lease"`
 	Issue                   NativeIssue            `json:"issue"`
 	Discussion              []NativeComment        `json:"discussion"`
-	History                 []CollaborationEvent   `json:"history"`
-	Attempts                []NativeAttempt        `json:"attempts"`
+	History                 []CollaborationEvent         `json:"history"`
+	Attempts                []NativeAttempt              `json:"attempts"`
+	StartRefusals           []NativeStartRefusalReceipt  `json:"start_refusals,omitempty"`
 	Change                  *NativeChangeReference `json:"change,omitempty"`
 	ChangeDetail            *ChangeDetail          `json:"change_detail,omitempty"`
 }
