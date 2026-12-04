@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/digitaldrywood/detent/internal/tracker"
+	"github.com/digitaldrywood/detent/internal/workspace"
 
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
@@ -296,5 +297,67 @@ func TestInSessionRemoteCheckToolSubmitsCleanAndDirtySnapshots(t *testing.T) {
 	}
 	if client.lastSubmit.AllowReceiptReuse {
 		t.Fatalf("dirty snapshot must not allow receipt reuse: %+v", client.lastSubmit)
+	}
+
+	headSHA := client.lastSubmit.HeadSHA
+	for _, tc := range []struct {
+		name      string
+		job       tracker.RemoteCheckJob
+		wantCode  int
+		wantError bool
+	}{
+		{
+			name: "passing gate",
+			job: tracker.RemoteCheckJob{
+				JobID:         "chk_gate_ok",
+				Status:        tracker.RemoteCheckJobStatusCompleted,
+				ExitCode:      &exitZero,
+				OutputSummary: "PASS",
+			},
+			wantCode: 0,
+		},
+		{
+			name: "source failure returns nonzero receipt without instance error",
+			job: tracker.RemoteCheckJob{
+				JobID:              "chk_gate_src",
+				Status:             tracker.RemoteCheckJobStatusFailed,
+				ExitCode:           new(1),
+				FailureAttribution: tracker.RemoteCheckFailureSource,
+				OutputSummary:      "FAIL TestFoo",
+			},
+			wantCode: 1,
+		},
+		{
+			name: "instance failure returns error",
+			job: tracker.RemoteCheckJob{
+				JobID:              "chk_gate_inst",
+				Status:             tracker.RemoteCheckJobStatusFailed,
+				ExitCode:           new(1),
+				FailureAttribution: tracker.RemoteCheckFailureInstance,
+				OutputSummary:      "read-only file system",
+			},
+			wantError: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client.result = tc.job
+			receipt, runErr := r.runRemoteValidationCommand(t.Context(), workspace.Info{Path: work}, workspace.Issue{
+				ID:                 "item_1",
+				Identifier:         "example#42",
+				PullRequestHeadSHA: headSHA,
+			}, "make pr-gate")
+			if tc.wantError {
+				if runErr == nil {
+					t.Fatalf("expected error, got receipt %+v", receipt)
+				}
+				return
+			}
+			if runErr != nil {
+				t.Fatalf("unexpected error: %v", runErr)
+			}
+			if receipt.ExitCode != tc.wantCode || receipt.HeadSHA != headSHA || !client.lastSubmit.AllowReceiptReuse || client.lastSubmit.RequiredCapability != "gate" {
+				t.Fatalf("unexpected receipt=%+v submit=%+v", receipt, client.lastSubmit)
+			}
+		})
 	}
 }

@@ -22,6 +22,7 @@ type WarmCheckout struct {
 	mu                 sync.Mutex
 	Dir                string
 	Remote             string
+	RemoteURL          string
 	Lockfiles          []string
 	CacheBaseDir       string
 	GoMemLimit         string
@@ -46,6 +47,26 @@ func validFetchTarget(target string) bool {
 	return true
 }
 
+func (w *WarmCheckout) ensureInitialized(ctx context.Context, remote string) error {
+	remoteURL := strings.TrimSpace(w.RemoteURL)
+	if remoteURL == "" {
+		return nil
+	}
+	if _, err := os.Stat(filepath.Join(w.Dir, ".git")); err == nil {
+		return nil
+	}
+	if err := os.MkdirAll(w.Dir, 0o750); err != nil {
+		return fmt.Errorf("create warm checkout dir: %w", err)
+	}
+	if _, err := runGit(ctx, w.Dir, nil, "init", "-q"); err != nil {
+		return fmt.Errorf("init warm checkout: %w", err)
+	}
+	if _, err := runGit(ctx, w.Dir, nil, "remote", "add", remote, remoteURL); err != nil {
+		return fmt.Errorf("add remote %s: %w", remote, err)
+	}
+	return nil
+}
+
 func (w *WarmCheckout) Prepare(ctx context.Context, headSHA, gitRef string) (PrepareResult, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -53,6 +74,9 @@ func (w *WarmCheckout) Prepare(ctx context.Context, headSHA, gitRef string) (Pre
 	remote := strings.TrimSpace(w.Remote)
 	if remote == "" {
 		remote = "origin"
+	}
+	if err := w.ensureInitialized(ctx, remote); err != nil {
+		return PrepareResult{}, err
 	}
 	fetchTarget := strings.TrimSpace(gitRef)
 	if fetchTarget == "" {

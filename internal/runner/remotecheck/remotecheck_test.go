@@ -329,6 +329,28 @@ func TestSubmitAndWaitCancelsOnRepeatedPollErrors(t *testing.T) {
 	}
 }
 
+func TestWarmCheckoutInitializesFromRemoteURL(t *testing.T) {
+	t.Parallel()
+	bareDir, workDir := initTestRepo(t)
+	headSHA, err := runGit(t.Context(), workDir, nil, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	freshDir := filepath.Join(t.TempDir(), "fresh-sprite-checkout")
+	wc := &WarmCheckout{
+		Dir:       freshDir,
+		RemoteURL: bareDir,
+	}
+	res, err := wc.Prepare(t.Context(), headSHA, "refs/heads/main")
+	if err != nil {
+		t.Fatalf("Prepare on uninitialized dir failed: %v", err)
+	}
+	if res.HeadSHA != headSHA {
+		t.Fatalf("HeadSHA = %q, want %q", res.HeadSHA, headSHA)
+	}
+}
+
 func TestBoundedBufferKeepsTail(t *testing.T) {
 	t.Parallel()
 	buf := &boundedBuffer{limit: 10}

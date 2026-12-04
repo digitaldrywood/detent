@@ -14,12 +14,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/digitaldrywood/detent/internal/runner/remotecheck"
-	"github.com/digitaldrywood/detent/internal/tracker"
-
 	"github.com/digitaldrywood/detent/internal/config"
+	"github.com/digitaldrywood/detent/internal/gate"
+	"github.com/digitaldrywood/detent/internal/runner/remotecheck"
 	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
 	"github.com/digitaldrywood/detent/internal/runtimeoutput"
+	"github.com/digitaldrywood/detent/internal/tracker"
+	"github.com/digitaldrywood/detent/internal/workspace"
 	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
 )
 
@@ -406,4 +407,70 @@ func (r *Runner) handleRunRemoteCheck(ctx context.Context, req *RunRequest, call
 		return AgentToolResult{Content: fmt.Sprintf("encode remote check response: %v", err), Success: false}, nil
 	}
 	return AgentToolResult{Content: string(encoded), Success: true}, nil
+}
+
+func (r *Runner) runRemoteValidationCommand(ctx context.Context, info workspace.Info, issue workspace.Issue, command string) (gate.CommandResult, error) {
+	head := strings.TrimSpace(issue.PullRequestHeadSHA)
+	if head == "" {
+		return gate.CommandResult{}, fmt.Errorf("remote validation gate requires a head SHA")
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, runRemoteCheckDefaultTime)
+	defer cancel()
+
+	refID := scratchRefUnsafe.ReplaceAllString(strings.TrimSpace(issue.Identifier), "-")
+	if refID == "" {
+		refID = "gate"
+	}
+	shortSHA := head
+	if len(shortSHA) > 12 {
+		shortSHA = shortSHA[:12]
+	}
+	scratchRef := "refs/detent/checks/" + refID + "-" + shortSHA
+	if err := remotecheck.PushScratchRef(checkCtx, info.Path, "origin", head, scratchRef); err != nil {
+		return gate.CommandResult{}, fmt.Errorf("push remote validation ref: %w", err)
+	}
+
+	var nonce [12]byte
+	_, _ = rand.Read(nonce[:])
+	startedAt := time.Now().UTC()
+	job, err := remotecheck.SubmitAndWait(checkCtx, r.remoteCheckClient, tracker.RemoteCheckJobSubmitRequest{
+		IdempotencyKey:     "rgate-" + shortSHA + "-" + hex.EncodeToString(nonce[:]),
+		WorkItemID:         issue.ID,
+		HeadSHA:            head,
+		BaseSHA:            strings.TrimSpace(issue.BaseRef),
+		GitRef:             scratchRef,
+		Command:            command,
+		RequiredCapability: "gate",
+		AllowReceiptReuse:  true,
+	}, remotecheck.SubmitOptions{})
+	if err != nil {
+		return gate.CommandResult{}, fmt.Errorf("remote validation gate: %w", err)
+	}
+	finishedAt := time.Now().UTC()
+	if job.StartedAt != nil {
+		startedAt = *job.StartedAt
+	}
+	if job.FinishedAt != nil {
+		finishedAt = *job.FinishedAt
+	}
+	if job.Status == tracker.RemoteCheckJobStatusCancelled {
+		return gate.CommandResult{}, fmt.Errorf("remote validation gate cancelled")
+	}
+	if job.Status == tracker.RemoteCheckJobStatusFailed && job.FailureAttribution == tracker.RemoteCheckFailureInstance {
+		return gate.CommandResult{}, fmt.Errorf("remote validation gate instance failure: %s", job.OutputSummary)
+	}
+	exitCode := 1
+	if job.ExitCode != nil {
+		exitCode = *job.ExitCode
+	} else if job.Status == tracker.RemoteCheckJobStatusCompleted {
+		exitCode = 0
+	}
+	return gate.CommandResult{
+		Command:    command,
+		ExitCode:   exitCode,
+		Output:     job.OutputSummary,
+		HeadSHA:    head,
+		StartedAt:  startedAt,
+		FinishedAt: finishedAt,
+	}, nil
 }
