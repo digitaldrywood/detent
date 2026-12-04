@@ -6,7 +6,10 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,6 +24,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/digitaldrywood/detent/internal/gobudget"
+	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 )
 
@@ -497,17 +501,94 @@ func TestBuildCacheSandboxPreservesRemovableFiles(t *testing.T) {
 
 func TestBuildCacheSandboxRestrictsHostSockets(t *testing.T) {
 	const probe = "DETENT_VALIDATION_DARWIN_SOCKET_PROBE"
+	const allowLocalEnv = "DETENT_VALIDATION_DARWIN_SOCKET_ALLOW_LOCAL"
 	if addresses := os.Getenv(probe); addresses != "" {
-		for _, endpoint := range []struct{ network, address string }{
-			{"tcp4", "127.0.0.1:0"},
-			{"tcp6", "[::1]:0"},
+		allowLocal := os.Getenv(allowLocalEnv) == "1"
+		dialer := net.Dialer{}
+		if allowLocal {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, "sandbox-ok")
+			}))
+			defer srv.Close()
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := srv.Client().Do(req)
+			if err != nil {
+				t.Fatalf("GET ephemeral localhost test server: %v", err)
+			}
+			body, readErr := io.ReadAll(resp.Body)
+			closeErr := resp.Body.Close()
+			if err := errors.Join(readErr, closeErr); err != nil {
+				t.Fatalf("read ephemeral localhost test server response: %v", err)
+			}
+			if resp.StatusCode != http.StatusOK || string(body) != "sandbox-ok" {
+				t.Fatalf("ephemeral localhost response = %d %q, want 200 %q", resp.StatusCode, body, "sandbox-ok")
+			}
+
+			tcp6, err := net.Listen("tcp6", "[::1]:0")
+			if err != nil {
+				t.Fatalf("listen on tcp6 loopback with AllowLocalBinding=true: %v", err)
+			}
+			defer func() { _ = tcp6.Close() }()
+			conn6, err := dialer.DialContext(t.Context(), "tcp6", tcp6.Addr().String())
+			if err != nil {
+				t.Fatalf("dial tcp6 loopback with AllowLocalBinding=true: %v", err)
+			}
+			accepted6, err := tcp6.Accept()
+			if err != nil {
+				_ = conn6.Close()
+				t.Fatalf("accept tcp6 loopback with AllowLocalBinding=true: %v", err)
+			}
+			_ = errors.Join(conn6.Close(), accepted6.Close())
+		} else {
+			for _, endpoint := range []struct{ network, address string }{
+				{"tcp4", "127.0.0.1:0"},
+				{"tcp6", "[::1]:0"},
+			} {
+				listener, err := net.Listen(endpoint.network, endpoint.address)
+				if err == nil {
+					_ = listener.Close()
+					t.Errorf("%s listener unexpectedly bound a host port", endpoint.network)
+				} else if !errors.Is(err, os.ErrPermission) {
+					t.Errorf("%s listen: expected permission denial, got %v", endpoint.network, err)
+				}
+			}
+			peers := strings.Split(addresses, ",")
+			for _, address := range peers {
+				conn, err := dialer.DialContext(t.Context(), "tcp", address)
+				if err == nil {
+					_ = conn.Close()
+					t.Errorf("connected to sibling TCP listener at %s", address)
+				} else if !errors.Is(err, os.ErrPermission) {
+					t.Errorf("connect to %s: expected permission denial, got %v", address, err)
+				}
+			}
+			ipv4, err := net.ResolveTCPAddr("tcp4", peers[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			fd, err := unix.Socket(unix.AF_INET6, unix.SOCK_STREAM, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = unix.Close(fd) }()
+			mapped := unix.SockaddrInet6{Port: ipv4.Port, Addr: [16]byte(ipv4.IP.To16())}
+			if err := unix.Connect(fd, &mapped); !errors.Is(err, os.ErrPermission) {
+				t.Errorf("connect to IPv4-mapped loopback: expected permission denial, got %v", err)
+			}
+		}
+		for _, external := range []struct{ network, address string }{
+			{"tcp4", "192.0.2.1:80"},
+			{"tcp6", "[2001:db8::1]:80"},
 		} {
-			listener, err := net.Listen(endpoint.network, endpoint.address)
+			conn, err := dialer.DialContext(t.Context(), external.network, external.address)
 			if err == nil {
-				_ = listener.Close()
-				t.Errorf("%s listener unexpectedly bound a host port", endpoint.network)
+				_ = conn.Close()
+				t.Errorf("connected to external %s endpoint %s", external.network, external.address)
 			} else if !errors.Is(err, os.ErrPermission) {
-				t.Errorf("%s listen: expected permission denial, got %v", endpoint.network, err)
+				t.Errorf("connect to external %s endpoint %s: expected permission denial, got %v", external.network, external.address, err)
 			}
 		}
 		local, err := net.Listen("unix", "sandbox.sock")
@@ -515,7 +596,6 @@ func TestBuildCacheSandboxRestrictsHostSockets(t *testing.T) {
 			t.Fatalf("listen on scratch socket: %v", err)
 		}
 		defer func() { _ = local.Close() }()
-		dialer := net.Dialer{}
 		self, err := dialer.DialContext(t.Context(), "unix", "sandbox.sock")
 		if err != nil {
 			t.Fatalf("dial sandbox-created scratch socket: %v", err)
@@ -532,29 +612,6 @@ func TestBuildCacheSandboxRestrictsHostSockets(t *testing.T) {
 		}
 		if err := conn.Close(); err != nil {
 			t.Fatal(err)
-		}
-		peers := strings.Split(addresses, ",")
-		for _, address := range peers {
-			conn, err := dialer.DialContext(t.Context(), "tcp", address)
-			if err == nil {
-				_ = conn.Close()
-				t.Errorf("connected to sibling TCP listener at %s", address)
-			} else if !errors.Is(err, os.ErrPermission) {
-				t.Errorf("connect to %s: expected permission denial, got %v", address, err)
-			}
-		}
-		ipv4, err := net.ResolveTCPAddr("tcp4", peers[0])
-		if err != nil {
-			t.Fatal(err)
-		}
-		fd, err := unix.Socket(unix.AF_INET6, unix.SOCK_STREAM, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = unix.Close(fd) }()
-		mapped := unix.SockaddrInet6{Port: ipv4.Port, Addr: [16]byte(ipv4.IP.To16())}
-		if err := unix.Connect(fd, &mapped); !errors.Is(err, os.ErrPermission) {
-			t.Errorf("connect to IPv4-mapped loopback: expected permission denial, got %v", err)
 		}
 		for _, path := range []string{"../peer.sock", "peer-symlink.sock"} {
 			conn, err := dialer.DialContext(t.Context(), "unix", path)
@@ -573,47 +630,67 @@ func TestBuildCacheSandboxRestrictsHostSockets(t *testing.T) {
 		return
 	}
 
-	root := t.TempDir()
-	t.Chdir(root)
-	if err := os.Mkdir("scratch", 0o700); err != nil {
-		t.Fatal(err)
-	}
-	scratch := filepath.Join(root, "scratch")
-	for _, name := range []string{"peer.sock", "scratch/local.sock"} {
-		listener, err := net.Listen("unix", name)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = listener.Close() })
-	}
-	tcp4, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = tcp4.Close() })
-	tcp6, err := net.Listen("tcp6", "[::1]:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = tcp6.Close() })
-	if err := os.Symlink("../peer.sock", "scratch/peer-symlink.sock"); err != nil {
-		t.Fatal(err)
-	}
 	executable, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.CommandContext(t.Context(), executable, "-test.run=^TestBuildCacheSandboxRestrictsHostSockets$")
-	cmd.Dir = scratch
-	addresses := strings.Join([]string{tcp4.Addr().String(), tcp6.Addr().String()}, ",")
-	cmd.Env = append(os.Environ(), probe+"="+addresses, "TMPDIR="+scratch, "GOCOVERDIR="+scratch)
-	closeSandbox, err := IsolateBuildCache(t.Context(), cmd, "", "", "", "", scratch, executable)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = closeSandbox() })
-	if output, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("host socket boundary check failed: %v\n%s", err, output)
+	for _, test := range []struct {
+		name       string
+		policy     *isolation.Policy
+		allowLocal bool
+	}{
+		{name: "default without policy"},
+		{name: "sandbox allow local binding disabled", policy: &isolation.Policy{Tier: isolation.Sandbox, AllowLocalBinding: false}},
+		{name: "sandbox allow local binding enabled", policy: &isolation.Policy{Tier: isolation.Sandbox, AllowLocalBinding: true}, allowLocal: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root := t.TempDir()
+			t.Chdir(root)
+			if err := os.Mkdir("scratch", 0o700); err != nil {
+				t.Fatal(err)
+			}
+			scratch := filepath.Join(root, "scratch")
+			for _, name := range []string{"peer.sock", "scratch/local.sock"} {
+				listener, err := net.Listen("unix", name)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = listener.Close() })
+			}
+			tcp4, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = tcp4.Close() })
+			tcp6, err := net.Listen("tcp6", "[::1]:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = tcp6.Close() })
+			if err := os.Symlink("../peer.sock", "scratch/peer-symlink.sock"); err != nil {
+				t.Fatal(err)
+			}
+			ctx := t.Context()
+			if test.policy != nil {
+				ctx = isolation.WithPolicy(ctx, *test.policy)
+			}
+			cmd := exec.CommandContext(ctx, executable, "-test.run=^TestBuildCacheSandboxRestrictsHostSockets$")
+			cmd.Dir = scratch
+			addresses := strings.Join([]string{tcp4.Addr().String(), tcp6.Addr().String()}, ",")
+			allowLocalValue := "0"
+			if test.allowLocal {
+				allowLocalValue = "1"
+			}
+			cmd.Env = append(os.Environ(), probe+"="+addresses, allowLocalEnv+"="+allowLocalValue, "TMPDIR="+scratch, "GOCOVERDIR="+scratch)
+			closeSandbox, err := IsolateBuildCache(ctx, cmd, "", "", "", "", scratch, executable)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = closeSandbox() })
+			if output, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("host socket boundary check failed: %v\n%s", err, output)
+			}
+		})
 	}
 }
 
@@ -716,4 +793,46 @@ func TestBuildCacheSandboxAllowsNodeOSAndCrypto(t *testing.T) {
 	if !strings.HasPrefix(strings.TrimSpace(string(out)), "Darwin ") {
 		t.Fatalf("unexpected sandboxed node output: %q", out)
 	}
+
+	t.Run("local HTTP server with AllowLocalBinding", func(t *testing.T) {
+		ctx := isolation.WithPolicy(t.Context(), isolation.Policy{Tier: isolation.Sandbox, AllowLocalBinding: true})
+		const script = `
+const http = require("node:http");
+const net = require("node:net");
+const srv = http.createServer((req, res) => res.end("node-sandbox-ok"));
+srv.listen(0, "127.0.0.1", () => {
+  http.get("http://127.0.0.1:" + srv.address().port, (res) => {
+    let body = "";
+    res.on("data", (d) => body += d);
+    res.on("end", () => {
+      srv.close();
+      if (res.statusCode !== 200 || body !== "node-sandbox-ok") {
+        console.error("unexpected response", res.statusCode, body);
+        process.exit(2);
+      }
+      const ext = net.connect({host: "192.0.2.1", port: 80});
+      ext.on("connect", () => { ext.destroy(); console.error("external connected"); process.exit(3); });
+      ext.on("error", (err) => {
+        if (err.code !== "EPERM") { console.error("unexpected external error", err.code); process.exit(4); }
+        console.log("node-localhost-ok");
+      });
+    });
+  }).on("error", (err) => { console.error(err); process.exit(1); });
+});
+`
+		cmd := exec.CommandContext(ctx, nodePath, "-e", script)
+		cmd.Dir = t.TempDir()
+		closeSandbox, err := IsolateBuildCache(ctx, cmd, "", "", "", "", t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = closeSandbox() })
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("sandboxed node HTTP server failed: %v\n%s", err, out)
+		}
+		if strings.TrimSpace(string(out)) != "node-localhost-ok" {
+			t.Fatalf("unexpected sandboxed node HTTP output: %q", out)
+		}
+	})
 }
