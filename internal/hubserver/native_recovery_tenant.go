@@ -600,6 +600,14 @@ func (s *Service) readNativeRecoveryFactsTenant(ctx context.Context, scope hubsc
 		}
 		snapshot, err := s.readNativeRecoveryAttemptSnapshot(ctx, scope, item, row.ID, id)
 		if err != nil {
+			var nativeErr *hubapi.NativeError
+			if errors.As(err, &nativeErr) && nativeErr.Status == http.StatusNotFound {
+				delete(selected, id)
+				if result.SourceAttemptID == id {
+					result.SourceAttemptID = ""
+				}
+				continue
+			}
 			return result, fmt.Errorf("read selected recovery attempt metadata: %w", err)
 		}
 		snapshots = append(snapshots, snapshot)
