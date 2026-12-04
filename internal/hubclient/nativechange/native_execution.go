@@ -930,7 +930,7 @@ func (e *nativeExecution) finish(ctx context.Context, outcome string) (err error
 		if e.preparedFailure == nil || outcome == "succeeded" {
 			return preparationErr
 		}
-		if e.data.Runtime == nil {
+		if e.data.Runtime == nil && (outcome != "cancelled" || e.preparedFailure.ErrorClass != "lease_released") {
 			e.diagnosticMu.Lock()
 			localID, gen := e.diagnostic.LocalAttemptID, e.diagnostic.Generation
 			e.diagnosticMu.Unlock()

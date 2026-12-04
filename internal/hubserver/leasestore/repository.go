@@ -219,7 +219,7 @@ type Attempt struct {
 	CheckpointObjectKey       *string
 	CheckpointPreservesSource *bool `json:"-"`
 	ArtifactsObjectKey        *string
-	FailureSequence           *int64          `json:"-"`
+	FailureSequence           *int64                      `json:"-"`
 	IdentitySequence          int64                       `json:"-"`
 	Identity                  AttemptIdentity             `json:"-"`
 	Retry                     *tracker.NativeRetryReceipt `json:"-"`

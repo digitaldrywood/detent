@@ -450,7 +450,7 @@ func (o *Orchestrator) handleRunResult(ctx context.Context, state *State, event 
 			"attempt", running.Attempt,
 			"worker_host", strings.TrimSpace(running.WorkerHost),
 			"retry_attempt", event.RetryAttempt,
-			"retry_delay_seconds", int64(retryDelay/time.Second),
+			"retry_delay_seconds", int64(retryDelay / time.Second),
 			"error", event.Err,
 		}
 		if !event.RetryAt.IsZero() {
