@@ -526,7 +526,7 @@ func testLocalWorkerScenario(t *testing.T, scenario string) {
 	ctx, cancel := context.WithCancel(testenv.WaitContext(t, t.Context()))
 	defer cancel()
 	scheduler, native, connection, workflow, create, revoke := localWorkerHub(t)
-	scratch := t.TempDir()
+	scratch := testenv.TempDir(t)
 	for _, name := range []string{"TMPDIR", "TMP", "TEMP"} {
 		t.Setenv(name, scratch)
 	}
@@ -536,7 +536,7 @@ func testLocalWorkerScenario(t *testing.T, scenario string) {
 	}
 	t.Setenv("HOME", home)
 	t.Setenv("DETENT_TEST_REQUIRE_PIN_ROOT", filepath.Join(home, ".detent-worker-scratch", "execution"))
-	workflow.Config.Workspace.Root = t.TempDir()
+	workflow.Config.Workspace.Root = testenv.TempDir(t)
 	descriptor := workflow.Config.Policy
 	artifacts, publish, cacheRoot := localWorkerArtifacts(t)
 	publishRelease := publish
@@ -1066,7 +1066,7 @@ func testFencedLaunchAcknowledgement(t *testing.T, scenario string) {
 			}
 		}
 	}, intercept)
-	workspaceRoot := t.TempDir()
+	workspaceRoot := testenv.TempDir(t)
 	workflow.Config.Workspace.Root = workspaceRoot
 	artifacts, publish, _ := localWorkerArtifacts(t)
 	publish("1.0.0")

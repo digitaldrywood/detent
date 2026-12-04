@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/digitaldrywood/detent/internal/cli/codexprofile"
 	"github.com/digitaldrywood/detent/internal/cli/remoterunner"
@@ -27,7 +28,8 @@ import (
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
-func startRemoteRunner(ctx context.Context, cfg BootConfig) error {
+func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(context.Context, globalconfig.Config, string, ...hubSchedulingOptions) (orchestrator.SchedulingSource, error)) error {
+	startedAt := time.Now().UTC()
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -49,7 +51,7 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig) error {
 			logger.Warn("close released scratch scans", "error", err)
 		}
 	}()
-	scheduling, err = newHubScheduling(ctx, cfg.Global, cfg.Version, hubSchedulingOptions{
+	scheduling, err = newScheduling(ctx, cfg.Global, cfg.Version, hubSchedulingOptions{
 		hubProcessReceipts: true,
 		applyProjectConfiguration: func(ctx context.Context, id string, desired runnerauth.ProjectConfiguration) runnerauth.ProjectConfiguration {
 			if manager == nil {
@@ -206,6 +208,18 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig) error {
 			workers.Wait()
 		}()
 		workers.Go(func() { update.Run(runCtx) })
+		if observer, ok := scheduling.(interface {
+			RunHostMetrics(context.Context, string, time.Time)
+		}); ok {
+			root := ""
+			for _, runtimeProject := range manager.Registry().List() {
+				root = runtimeProject.Workflow().Config.Workspace.Root
+				if root != "" {
+					break
+				}
+			}
+			workers.Go(func() { observer.RunHostMetrics(runCtx, root, startedAt) })
+		}
 		if heartbeat, ok := scheduling.(remoterunner.Heartbeater); ok {
 			workers.Go(func() { remoterunner.RunHeartbeats(runCtx, heartbeat, cfg.remoteHeartbeatTicker, logger) })
 		}
