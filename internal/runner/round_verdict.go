@@ -230,6 +230,9 @@ func (r *Runner) assessRound(ctx context.Context, execution RoundVerdictExecutio
 		}
 	}
 	attemptHistory := formatAttemptHistory(req.Execution.Recovery().Attempts)
+	if key, ids := progresscheck.RepeatedSetupRefusals(req.Execution.Recovery().Attempts, head); len(ids) >= 2 {
+		attemptHistory = fmt.Sprintf("Repeated fenced pre-start or review-setup refusal (%s) across %d distinct attempts (%s).\n%s", key, len(ids), strings.Join(ids, ", "), attemptHistory)
+	}
 	if staleNoChange {
 		findings += "\nThis round lost base freshness after no-change verification. A different base SHA or tree does not show progress when the same freshness refusal recurs. Use prior verdicts and attempt history to distinguish an isolated race from repeated non-convergence."
 	}
@@ -254,13 +257,25 @@ func formatAttemptHistory(attempts []tracker.NativeAttempt) string {
 	var history strings.Builder
 	const maxEntries = 10
 	count := 0
+	seen := make(map[string]bool, len(attempts))
 	for _, attempt := range slices.Backward(attempts) {
 		if count >= maxEntries || history.Len() >= 8<<10 {
 			break
 		}
+		if attempt.AttemptID != "" {
+			if seen[attempt.AttemptID] {
+				continue
+			}
+			seen[attempt.AttemptID] = true
+		}
 		line := fmt.Sprintf("- attempt=%s status=%s outcome=%s", attempt.AttemptID, attempt.Status, attempt.Outcome)
+		if attempt.MachineID != "" {
+			line += fmt.Sprintf(" machine=%s", attempt.MachineID)
+		}
 		if attempt.Checkpoint != nil && attempt.Checkpoint.TreeSHA != "" {
 			line += fmt.Sprintf(" head=%s tree=%s", attempt.Checkpoint.HeadSHA, attempt.Checkpoint.TreeSHA)
+		} else if attempt.Finalization != nil && attempt.Finalization.HeadSHA != "" {
+			line += fmt.Sprintf(" head=%s", attempt.Finalization.HeadSHA)
 		}
 		if attempt.TerminalFailure != nil && (attempt.TerminalFailure.Stage != "" || attempt.TerminalFailure.Error != "") {
 			detail, _ := runtimeoutput.Diagnostic(attempt.TerminalFailure.Error, 256)

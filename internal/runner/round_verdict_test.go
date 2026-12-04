@@ -236,6 +236,7 @@ func TestRoundVerdict(t *testing.T) {
 	t.Run("is_source_fixable_finalization_error", testIsSourceFixableFinalizationError)
 	t.Run("format_attempt_history_and_blocked_detail", testFormatAttemptHistoryAndBlockedDetail)
 	t.Run("repeated_no_change_refusal_across_base_updates", testRepeatedNoChangeRefusalAcrossBaseUpdates)
+	t.Run("repeated_pre_start_and_review_setup_refusals", testRepeatedPreStartAndReviewSetupRefusals)
 }
 
 func testRepeatedNoChangeRefusalAcrossBaseUpdates(t *testing.T) {
@@ -282,5 +283,80 @@ func testRepeatedNoChangeRefusalAcrossBaseUpdates(t *testing.T) {
 	}
 	if !strings.Contains(agent.prompt, "Repeated no-change base freshness refusal.") || assessment.Action != progresscheck.RoundBlocked || later.Action != progresscheck.RoundBlocked {
 		t.Fatalf("judge did not receive repeated refusal evidence or could not stop the round: %+v\n%s", later, agent.prompt)
+	}
+}
+
+func testRepeatedPreStartAndReviewSetupRefusals(t *testing.T) {
+	const (
+		head1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		head2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		tree1 = "cccccccccccccccccccccccccccccccccccccccc"
+	)
+	agent := &roundVerdictTestAgent{response: `{"action":"continue","next_phase":"implement","reason":"Retry after diagnosing repeated setup refusal."}`}
+	ws := roundVerdictTestWorkspace{fakeWorkspaceBackend: &fakeWorkspaceBackend{}, head: head1, tree: tree1}
+	r, err := NewRunner(Dependencies{
+		Workflow:  config.Workflow{Config: config.Default(), Prompt: "Complete the issue"},
+		Workspace: ws, AgentBackend: agent,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	attempts := []tracker.NativeAttempt{
+		{
+			Status: "cancelled",
+			NativeRunData: tracker.NativeRunData{
+				AttemptID: "att-1", MachineID: "machine-a", Outcome: "cancelled",
+				TerminalFailure: &tracker.NativeTerminalFailure{Stage: "pre_provider", ErrorClass: "lease_released", Error: "attempt cancelled before provider start; release reason: provider_capacity_unavailable"},
+			},
+		},
+		{
+			Status: "cancelled",
+			NativeRunData: tracker.NativeRunData{
+				AttemptID: "att-1", MachineID: "machine-a", Outcome: "cancelled",
+				TerminalFailure: &tracker.NativeTerminalFailure{Stage: "pre_provider", ErrorClass: "lease_released", Error: "attempt cancelled before provider start; release reason: provider_capacity_unavailable"},
+			},
+		},
+		{
+			Status: "cancelled",
+			NativeRunData: tracker.NativeRunData{
+				AttemptID: "att-ordinary", MachineID: "machine-a", Outcome: "cancelled",
+				TerminalFailure: &tracker.NativeTerminalFailure{Stage: "pre_provider", ErrorClass: "lease_released", Error: "attempt cancelled before provider start; release reason: cancelled"},
+			},
+		},
+		{
+			Status: "cancelled",
+			NativeRunData: tracker.NativeRunData{
+				AttemptID: "att-2", MachineID: "machine-a", Outcome: "cancelled",
+				TerminalFailure: &tracker.NativeTerminalFailure{Stage: "pre_provider", ErrorClass: "lease_released", Error: "attempt cancelled before provider start; release reason: provider_capacity_unavailable"},
+			},
+		},
+	}
+	execution := &roundVerdictTestExecution{testExecution: &testExecution{recovery: tracker.NativeRecovery{Attempts: attempts}}}
+	req := RunRequest{Mode: RunModeImplement, Execution: execution, phaseReceipts: true}
+	if _, _, err := r.assessRound(t.Context(), execution, req, ws, workspace.Info{}, workspace.Issue{}, "implement", "", RunResult{}, nil, true); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(agent.prompt, "Repeated fenced pre-start or review-setup refusal (pre_provider|lease_released|provider_capacity_unavailable) across 2 distinct attempts (att-1, att-2).") {
+		t.Fatalf("round prompt did not surface deduplicated repeated refusal summary:\n%s", agent.prompt)
+	}
+	if strings.Count(agent.prompt, "- attempt=att-1 ") != 1 {
+		t.Fatalf("duplicate attempt ID appeared more than once in round history:\n%s", agent.prompt)
+	}
+
+	repaired := append(append([]tracker.NativeAttempt(nil), attempts...), tracker.NativeAttempt{
+		Status: "succeeded",
+		NativeRunData: tracker.NativeRunData{
+			AttemptID:    "att-repaired",
+			Outcome:      "succeeded",
+			Finalization: &tracker.NativeFinalization{Changed: true, HeadSHA: head2},
+		},
+	})
+	execution.recovery = tracker.NativeRecovery{Attempts: repaired}
+	ws.head = head2
+	if _, _, err := r.assessRound(t.Context(), execution, req, ws, workspace.Info{}, workspace.Issue{}, "implement", "", RunResult{}, nil, true); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(agent.prompt, "Repeated fenced pre-start or review-setup refusal") {
+		t.Fatalf("real source repair should clear prior refusal loop summary:\n%s", agent.prompt)
 	}
 }

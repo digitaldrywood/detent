@@ -129,8 +129,19 @@ func (request Request) NeedsCheck() bool {
 		return false
 	}
 	last := request.Attempts[len(request.Attempts)-1]
+	if Failed(last.Outcome) {
+		return true
+	}
+	if last.Outcome == "cancelled" {
+		key, ok := last.SetupRefusalKey()
+		if !ok {
+			return false
+		}
+		_, ids := unresolvedRepeatedSetupRefusal(request.Attempts, request.Receipts, request.SourceSHA, key)
+		return len(ids) >= 2
+	}
 	if last.Outcome != "success" {
-		return last.Outcome != "cancelled"
+		return true
 	}
 	if last.Disposition == "blocked" && last.ReasonCode == "source_recovery_required" {
 		return true
@@ -144,11 +155,206 @@ func (request Request) NeedsCheck() bool {
 	if last.LandingRefusal == "nothing_to_land" || last.RefusalKind == "nothing_to_land" {
 		return true
 	}
+	if _, ids := unresolvedRepeatedSetupRefusal(request.Attempts, request.Receipts, request.SourceSHA, ""); len(ids) >= 2 {
+		return true
+	}
 	if last.RefusalKind == "" || last.RefusalBaseSHA == "" || last.RefusalHeadSHA == "" || len(request.Attempts) < 2 {
 		return false
 	}
 	previous := request.Attempts[len(request.Attempts)-2]
 	return last.RefusalKind == previous.RefusalKind && last.RefusalBaseSHA == previous.RefusalBaseSHA && last.RefusalHeadSHA == previous.RefusalHeadSHA
+}
+
+func (a Attempt) IsFailureEvidence() bool {
+	if Failed(a.Outcome) {
+		return true
+	}
+	_, ok := a.SetupRefusalKey()
+	return ok
+}
+
+func (a Attempt) SetupRefusalKey() (string, bool) {
+	if a.Outcome == "success" {
+		return "", false
+	}
+	if a.FailureClass == "lease_released" {
+		reason := leaseReleaseReason(a.Error)
+		if isOrdinaryReleaseReason(reason) {
+			return "", false
+		}
+		if a.Step != "" && !isPreStartOrReviewSetupStep(a.Step) {
+			return "", false
+		}
+		step := a.Step
+		if step == "" {
+			step = "pre_provider"
+		}
+		return step + "|lease_released|" + reason, true
+	}
+	if !Failed(a.Outcome) && a.Outcome != "cancelled" {
+		return "", false
+	}
+	if a.FailureClass == "" || !isPreStartOrReviewSetupFailure(a.Step, a.FailureClass) {
+		return "", false
+	}
+	step := a.Step
+	if step == "" {
+		step = a.FailureClass
+	}
+	return step + "|" + a.FailureClass + "|" + normalizeRefusalText(a.Error), true
+}
+
+func leaseReleaseReason(errText string) string {
+	lower := strings.ToLower(strings.TrimSpace(errText))
+	const marker = "release reason: "
+	idx := strings.Index(lower, marker)
+	if idx < 0 {
+		return ""
+	}
+	return strings.TrimSpace(lower[idx+len(marker):])
+}
+
+func isOrdinaryReleaseReason(reason string) bool {
+	switch reason {
+	case "", "cancelled", "canceled", "released", "completed", "orchestrator_release", "waiting", "operator_stop", "shutdown", "checkpointed", "verified recovery source", "source recapture verified":
+		return true
+	default:
+		return false
+	}
+}
+
+func isPreStartOrReviewSetupStep(step string) bool {
+	switch step {
+	case "pre_provider", "workspace_preparation", "checkpoint_recovery",
+		"review", "review_publication", "validator", "validator_publication",
+		"security_audit", "security_audit_publication", "implementation_review", "acceptance":
+		return true
+	default:
+		return false
+	}
+}
+
+func isReviewSetupStep(step string) bool {
+	switch step {
+	case "review", "review_publication", "validator", "validator_publication",
+		"security_audit", "security_audit_publication", "implementation_review", "acceptance":
+		return true
+	default:
+		return false
+	}
+}
+
+func isPreStartOrReviewSetupFailure(step, class string) bool {
+	if isPreStartOrReviewSetupStep(step) {
+		return true
+	}
+	switch class {
+	case "workspace_hook", "workspace_disk_full", "workspace_shared_memory_exhausted",
+		"workspace_file_descriptors_exhausted", "workspace_port_unavailable",
+		"source_recovery", "issue_configuration", "backend_startup", "protocol",
+		"provider_refusal", "review", "review_publication", "validator",
+		"validator_publication", "security_audit", "security_audit_publication",
+		"checkpoint_recovery":
+		return true
+	default:
+		return false
+	}
+}
+
+func normalizeRefusalText(text string) string {
+	return strings.ToLower(strings.Join(strings.Fields(text), " "))
+}
+
+func reviewCompletedSteps(receipts []Receipt, head string) map[string]bool {
+	completed := make(map[string]bool)
+	for _, receipt := range receipts {
+		if receipt.HeadSHA != "" && head != "" && receipt.HeadSHA != head {
+			continue
+		}
+		switch receipt.Outcome {
+		case "approved", "pass", "passed":
+		default:
+			continue
+		}
+		switch receipt.Step {
+		case "review":
+			completed["review"] = true
+			completed["review_publication"] = true
+		case "implementation_review":
+			completed["implementation_review"] = true
+			completed["review"] = true
+			completed["review_publication"] = true
+		case "validator":
+			completed["validator"] = true
+			completed["validator_publication"] = true
+			completed["acceptance"] = true
+		case "security_audit":
+			completed["security_audit"] = true
+			completed["security_audit_publication"] = true
+		}
+	}
+	return completed
+}
+
+func unresolvedRepeatedSetupRefusal(attempts []Attempt, receipts []Receipt, currentHead, wantKey string) (string, []string) {
+	if currentHead == "" {
+		for i := len(attempts) - 1; i >= 0; i-- {
+			if attempts[i].SourceSHA != "" {
+				currentHead = attempts[i].SourceSHA
+				break
+			}
+		}
+	}
+	completed := reviewCompletedSteps(receipts, currentHead)
+	seenIDs := make(map[string]bool, len(attempts))
+	counts := make(map[string][]string)
+	var order []string
+	activeHead := ""
+	for _, attempt := range attempts {
+		if attempt.ID == "" || seenIDs[attempt.ID] {
+			continue
+		}
+		seenIDs[attempt.ID] = true
+		if attempt.SourceSHA != "" && attempt.SourceSHA != activeHead {
+			clear(counts)
+			order = order[:0]
+			activeHead = attempt.SourceSHA
+		}
+		if attempt.Outcome == "success" {
+			if isReviewSetupStep(attempt.Step) {
+				for key := range counts {
+					if strings.HasPrefix(key, attempt.Step+"|") {
+						delete(counts, key)
+					}
+				}
+			}
+			continue
+		}
+		key, ok := attempt.SetupRefusalKey()
+		if !ok {
+			continue
+		}
+		if completed[attempt.Step] {
+			continue
+		}
+		if len(counts[key]) == 0 {
+			order = append(order, key)
+		}
+		counts[key] = append(counts[key], attempt.ID)
+	}
+	if wantKey != "" {
+		if ids := counts[wantKey]; len(ids) >= 2 {
+			return wantKey, ids
+		}
+		return "", nil
+	}
+	for i := len(order) - 1; i >= 0; i-- {
+		key := order[i]
+		if ids := counts[key]; len(ids) >= 2 {
+			return key, ids
+		}
+	}
+	return "", nil
 }
 
 func Failed(outcome string) bool {
