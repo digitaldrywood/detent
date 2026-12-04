@@ -979,31 +979,33 @@ func runAgentBackendTurnWithToolsUsingLimitPreservingScratch(
 	onUpdate agentContextUpdateHandler,
 	turnLimit durationLimitContextFactory,
 ) (AgentTurnResult, func() error, error) {
-	if budget, ok := ctx.Value(sourceTurnBudgetKey{}).(*sourceTurnBudget); ok && !request.DetectToolLoops && !request.UncappedTurns {
+	if budget, ok := ctx.Value(sourceTurnBudgetKey{}).(*sourceTurnBudget); ok && !request.DetectToolLoops {
 		remaining := budget.remaining
 		if remaining == 0 {
 			return AgentTurnResult{}, nil, ErrSessionTurnLimitExceeded
 		}
-		if request.MaxTurns <= 0 || request.MaxTurns > remaining {
+		if !request.UncappedTurns && (request.MaxTurns <= 0 || request.MaxTurns > remaining) {
 			request.MaxTurns = remaining
 		}
 		budget.remaining--
-		previous := onUpdate
-		turns := make(map[string]bool)
-		onUpdate = func(ctx context.Context, update AgentUpdate) error {
-			if !update.AuxiliaryTurn && update.Type == AgentUpdateTurnStarted && !turns[update.TurnID] {
-				if len(turns) > 0 {
-					if budget.remaining == 0 {
-						return ErrSessionTurnLimitExceeded
+		if !request.UncappedTurns {
+			previous := onUpdate
+			turns := make(map[string]bool)
+			onUpdate = func(ctx context.Context, update AgentUpdate) error {
+				if !update.AuxiliaryTurn && update.Type == AgentUpdateTurnStarted && !turns[update.TurnID] {
+					if len(turns) > 0 {
+						if budget.remaining == 0 {
+							return ErrSessionTurnLimitExceeded
+						}
+						budget.remaining--
 					}
-					budget.remaining--
+					turns[update.TurnID] = true
 				}
-				turns[update.TurnID] = true
+				if previous != nil {
+					return previous(ctx, update)
+				}
+				return nil
 			}
-			if previous != nil {
-				return previous(ctx, update)
-			}
-			return nil
 		}
 	}
 	if turnLimit == nil {
@@ -2822,10 +2824,11 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 	ctx = r.withCacheWaitObserver(ctx, req)
 	capable, supportsLoopDetection := backend.(interface{ SupportsToolLoopDetection() bool })
 	nativeImplement := req.phaseReceipts && mode == RunModeImplement
+	uncapImplementTurns := nativeImplement || (req.Execution != nil && mode == RunModeImplement)
 	detectToolLoops := nativeImplement && supportsLoopDetection && capable.SupportsToolLoopDetection()
 	sessionDuration := durationFromMillis(workflow.Config.Agent.MaxSessionDurationMS)
 	sessionMaxTurns := workflow.Config.Agent.MaxTurns
-	if nativeImplement {
+	if uncapImplementTurns {
 		if sessionDuration <= 0 {
 			sessionDuration = durationFromMillis(config.DefaultMaxSessionDurationMS)
 		}
@@ -2921,7 +2924,7 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 		turnRequest.TurnTimeout = turnRequest.MaxDuration
 		turnRequest.MaxDuration = 0
 		turnRequest.MaxTurns = 0
-	} else if nativeImplement {
+	} else if uncapImplementTurns {
 		turnRequest.UncappedTurns = true
 		turnRequest.MaxTurns = 0
 		if turnRequest.MaxDuration <= 0 {
