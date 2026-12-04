@@ -3,7 +3,9 @@ package cloudentry
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
@@ -40,16 +42,20 @@ type keyStreamWriter struct {
 	changed    func() bool
 	cancel     context.CancelFunc
 	interrupt  func()
+	logger     *slog.Logger
 	trailingLF bool
 }
 
-func newKeyStreamWriter(w http.ResponseWriter, cancel context.CancelFunc) *keyStreamWriter {
+func newKeyStreamWriter(w http.ResponseWriter, cancel context.CancelFunc, logger *slog.Logger) *keyStreamWriter {
 	controller := http.NewResponseController(w)
 	return &keyStreamWriter{
 		ResponseWriter: w,
 		cancel:         cancel,
+		logger:         logger,
 		interrupt: func() {
-			_ = controller.SetWriteDeadline(time.Unix(1, 0))
+			if err := controller.SetWriteDeadline(time.Unix(1, 0)); err != nil && !errors.Is(err, http.ErrNotSupported) && logger != nil {
+				logger.Debug("interrupt key stream write deadline", "error", err)
+			}
 		},
 	}
 }
@@ -134,7 +140,9 @@ func (w *keyStreamWriter) Flush() {
 		return
 	}
 	defer w.endIO()
-	_ = http.NewResponseController(w.ResponseWriter).Flush()
+	if err := http.NewResponseController(w.ResponseWriter).Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) && w.logger != nil {
+		w.logger.Debug("flush key stream", "error", err)
+	}
 }
 
 func (w *keyStreamWriter) Write(data []byte) (int, error) {
