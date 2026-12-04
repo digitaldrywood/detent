@@ -21,29 +21,29 @@ type SettlementChecks struct {
 	HasDiffSource     func(runner.Execution) bool
 }
 
-func FixtureHead(label string) string { return nativeChangeFixtureHead(label) }
+func FixtureHead(label string) string { return NativeChangeFixtureHead(label) }
 func FixtureDiff(head string, files ...string) runner.AttemptDiffSource {
-	return nativeChangeDiff(head, files...)
+	return NativeChangeDiff(head, files...)
 }
-func (e *ownedExecution) finalizationSource() *tracker.NativeChangeReference {
+func (e *OwnedExecution) finalizationSource() *tracker.NativeChangeReference {
 	if v := e.CompletionSnapshot().PreparedFinalization; v != nil {
 		return v.SourceVersion
 	}
 	return nil
 }
 
-type executionTransport struct {
-	next http.RoundTripper
-	drop atomic.Bool
+type ExecutionTransport struct {
+	Next http.RoundTripper
+	Drop atomic.Bool
 	down atomic.Bool
 }
 
-func (t *executionTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+func (t *ExecutionTransport) RoundTrip(request *http.Request) (*http.Response, error) {
 	if t.down.Load() {
 		return nil, errors.New("injected Hub outage")
 	}
-	response, err := t.next.RoundTrip(request)
-	if err == nil && strings.HasSuffix(request.URL.Path, "/events") && t.drop.Swap(false) {
+	response, err := t.Next.RoundTrip(request)
+	if err == nil && strings.HasSuffix(request.URL.Path, "/events") && t.Drop.Swap(false) {
 		if closeErr := response.Body.Close(); closeErr != nil {
 			return nil, closeErr
 		}

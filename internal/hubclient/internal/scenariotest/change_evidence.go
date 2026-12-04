@@ -33,7 +33,7 @@ import (
 )
 
 func RunNativeChangeLargeValidationFinalization(t *testing.T, factories Constructors) {
-	h := newNativeChangeHubConfigured(t, "In Review", []tracker.NativeState{{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress", "Done"}}, {Name: "In Progress", Dispatchable: true, Transitions: []string{"In Review", "Done", "Todo"}}, {Name: "In Review", Transitions: []string{"In Progress", "Done"}}, {Name: "Done", Terminal: true, Transitions: []string{"Todo"}}}, false, false, hubserver.Config{InitialAdminToken: []byte(nativeChangeAdminToken), Hosted: &hostedplans.HostedConfig{OrganizationID: artifact.NewID("org"), WorkOSOrganizationID: "provider_example", PublicURL: "https://hub.example.test", Provider: hubclientIdentityProvider{}}}, factories)
+	h := NewNativeChangeHubConfigured(t, "In Review", []tracker.NativeState{{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress", "Done"}}, {Name: "In Progress", Dispatchable: true, Transitions: []string{"In Review", "Done", "Todo"}}, {Name: "In Review", Transitions: []string{"In Progress", "Done"}}, {Name: "Done", Terminal: true, Transitions: []string{"Todo"}}}, false, false, hubserver.Config{InitialAdminToken: []byte(NativeChangeAdminToken), Hosted: &hostedplans.HostedConfig{OrganizationID: artifact.NewID("org"), WorkOSOrganizationID: "provider_example", PublicURL: "https://hub.example.test", Provider: HubclientIdentityProvider{}}}, factories)
 	store, publisher := changeEvidenceArtifactService(t, h)
 	for _, test := range []struct {
 		name   string
@@ -46,20 +46,20 @@ func RunNativeChangeLargeValidationFinalization(t *testing.T, factories Construc
 		t.Run(test.name, func(t *testing.T) {
 			timings, lines := 1024, 20000
 			if test.inline {
-				serviceID, artifactBytes := h.scheduler.Transport().ArtifactConfiguration()
-				t.Cleanup(func() { fixtureArtifactConfiguration(t, h.scheduler, serviceID, artifactBytes) })
-				fixtureArtifactConfiguration(t, h.scheduler, "", 0)
+				serviceID, artifactBytes := h.Scheduler.Transport().ArtifactConfiguration()
+				t.Cleanup(func() { FixtureArtifactConfiguration(t, h.Scheduler, serviceID, artifactBytes) })
+				FixtureArtifactConfiguration(t, h.Scheduler, "", 0)
 				timings, lines = 180, 1
 			}
-			issue := h.createInProgress(t, "Large validated change")
-			h.claim(t, issue.ID)
-			e := h.scheduler.RunExecution(issue.ID).(*ownedExecution)
+			issue := h.CreateInProgress(t, "Large validated change")
+			h.Claim(t, issue.ID)
+			e := h.Scheduler.RunExecution(issue.ID).(*OwnedExecution)
 			ctx, stop, err := e.Guard(t.Context())
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer stop()
-			directory := nativeChangeSourceRepo(t)
+			directory := NativeChangeSourceRepo(t)
 			readHead := func() string {
 				output, err := exec.CommandContext(ctx, "git", "-C", directory, "rev-parse", "HEAD").Output()
 				if err != nil {
@@ -74,10 +74,10 @@ func RunNativeChangeLargeValidationFinalization(t *testing.T, factories Construc
 			if err := os.WriteFile(filepath.Join(directory, "README.md"), []byte(strings.Repeat("validated change 世界\n", lines)), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			nativeChangeGit(t, directory, "add", "README.md")
-			nativeChangeGit(t, directory, "commit", "-m", "large change")
+			NativeChangeGit(t, directory, "add", "README.md")
+			NativeChangeGit(t, directory, "commit", "-m", "large change")
 			head := readHead()
-			e.SetRepository(nativeChangeRepository)
+			e.SetRepository(NativeChangeRepository)
 			e.SetDiffSource(func(ctx context.Context) (tracker.AttemptDiffRequest, bool) {
 				diff, err := workspace.GitFileDiffs(ctx, directory, base, tracker.MaxDiffBytes)
 				request := tracker.AttemptDiffRequest{BaseSHA: diff.BaseSHA, HeadSHA: diff.HeadSHA}
@@ -115,7 +115,7 @@ func RunNativeChangeLargeValidationFinalization(t *testing.T, factories Construc
 			if change == nil || change.VersionID == "" || change.Error != "" || change.VersionError != "" || change.VersionCode != "" {
 				t.Fatalf("large validated change failed finalization: %+v", change)
 			}
-			detail, err := h.native.RuntimeChange(ctx, tracker.NativeWorkItemID(issue.ID), change.ChangeID)
+			detail, err := h.Native.RuntimeChange(ctx, tracker.NativeWorkItemID(issue.ID), change.ChangeID)
 			if err != nil {
 				t.Fatalf("finalized change is unreadable: %v", err)
 			}
@@ -132,7 +132,7 @@ func RunNativeChangeLargeValidationFinalization(t *testing.T, factories Construc
 				if !reflect.DeepEqual(*compact, expected) {
 					t.Fatal("inline receipt lost validation evidence")
 				}
-				h.complete(t, issue.ID, change)
+				h.Complete(t, issue.ID, change)
 				return
 			}
 			reference := compact.EvidenceArtifact
@@ -142,7 +142,7 @@ func RunNativeChangeLargeValidationFinalization(t *testing.T, factories Construc
 			if err := store.PublishPending(ctx, publisher); err != nil {
 				t.Fatal(err)
 			}
-			refs, err := h.native.Artifacts(ctx, tracker.NativeWorkItemID(issue.ID))
+			refs, err := h.Native.Artifacts(ctx, tracker.NativeWorkItemID(issue.ID))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -158,7 +158,7 @@ func RunNativeChangeLargeValidationFinalization(t *testing.T, factories Construc
 			if !foundValidation || !foundDiff {
 				t.Fatalf("missing large artifact references: %+v", refs)
 			}
-			retained := readChangeEvidenceArtifact(t, h.native, tracker.NativeWorkItemID(issue.ID), *reference)
+			retained := readChangeEvidenceArtifact(t, h.Native, tracker.NativeWorkItemID(issue.ID), *reference)
 			fullRaw, err := json.Marshal(validation)
 			if err != nil {
 				t.Fatal(err)
@@ -182,13 +182,13 @@ func RunNativeChangeLargeValidationFinalization(t *testing.T, factories Construc
 					command.EvidenceArtifact = &altered
 					candidate := input
 					candidate.Validation = &command
-					_, err := h.admin.PublishChangeVersion(ctx, tracker.NativeWorkItemID(issue.ID), change.ChangeID, tracker.PublishChangeVersion{Mutation: api.NativeMutationKey(), ExpectedVersionID: previous, ChangeVersionInput: candidate})
+					_, err := h.Admin.PublishChangeVersion(ctx, tracker.NativeWorkItemID(issue.ID), change.ChangeID, tracker.PublishChangeVersion{Mutation: api.NativeMutationKey(), ExpectedVersionID: previous, ChangeVersionInput: candidate})
 					if err == nil || api.HubErrorCode(err) != "invalid_request" {
 						t.Fatalf("invalid artifact was not refused: %v", err)
 					}
 				})
 			}
-			h.complete(t, issue.ID, change)
+			h.Complete(t, issue.ID, change)
 		})
 	}
 }
@@ -228,7 +228,7 @@ func (s *changeEvidenceStorage) Delete(_ context.Context, key, _ string) error {
 	return nil
 }
 
-func changeEvidenceArtifactService(t *testing.T, h *nativeChangeHub) (*artifact.Service, *artifact.RemoteHub) {
+func changeEvidenceArtifactService(t *testing.T, h *NativeChangeHub) (*artifact.Service, *artifact.RemoteHub) {
 	t.Helper()
 	var publisher struct {
 		ID    string `json:"id"`
@@ -240,17 +240,17 @@ func changeEvidenceArtifactService(t *testing.T, h *nativeChangeHub) (*artifact.
 	if err != nil {
 		t.Fatal(err)
 	}
-	h.seed(func(w tenantstore.Writer) error {
-		now := h.clock().UTC()
-		if err := w.CreateAccessCredential(t.Context(), accessstore.Credential{OrganizationID: h.organization, ID: publisher.ID, Name: "Example publisher", Hash: apikey.HashToken(publisher.Token), Scope: "worker", NativeOnly: true, ProjectAccess: "selected", Kind: "service", CreatedAt: now, UpdatedAt: now}); err != nil {
+	h.Seed(func(w tenantstore.Writer) error {
+		now := h.Clock().UTC()
+		if err := w.CreateAccessCredential(t.Context(), accessstore.Credential{OrganizationID: h.Organization, ID: publisher.ID, Name: "Example publisher", Hash: apikey.HashToken(publisher.Token), Scope: "worker", NativeOnly: true, ProjectAccess: "selected", Kind: "service", CreatedAt: now, UpdatedAt: now}); err != nil {
 			return err
 		}
-		return w.CreateAccessTokenGrant(t.Context(), accessstore.TokenGrant{OrganizationID: h.organization, TokenID: publisher.ID, ProjectID: h.project})
+		return w.CreateAccessTokenGrant(t.Context(), accessstore.TokenGrant{OrganizationID: h.Organization, TokenID: publisher.ID, ProjectID: h.Project})
 	})
 	serviceID := artifact.NewID("service")
 	transport := &http.Transport{}
 	t.Cleanup(transport.CloseIdleConnections)
-	remote := &artifact.RemoteHub{Client: &http.Client{Transport: transport}, Origin: fixtureClient(h.admin.Transport()).baseURL.String(), ServiceID: serviceID, OrganizationID: string(h.organization), ProjectID: string(h.project), PublisherToken: func() string { return publisher.Token }}
+	remote := &artifact.RemoteHub{Client: &http.Client{Transport: transport}, Origin: FixtureClient(h.Admin.Transport()).BaseURL.String(), ServiceID: serviceID, OrganizationID: string(h.Organization), ProjectID: string(h.Project), PublisherToken: func() string { return publisher.Token }}
 	var active atomic.Pointer[artifact.HTTPServer]
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		handler := active.Load()
@@ -262,14 +262,14 @@ func changeEvidenceArtifactService(t *testing.T, h *nativeChangeHub) (*artifact.
 	}))
 	t.Cleanup(server.Close)
 	binding := artifact.Binding{ServiceID: serviceID, Origin: server.URL, Mode: "customer", PublisherTokenID: publisher.ID}
-	if err := h.admin.Transport().Request(t.Context(), http.MethodPut, h.admin.Scope()+"/artifact-services/"+binding.ServiceID, binding, nil); err != nil {
+	if err := h.Admin.Transport().Request(t.Context(), http.MethodPut, h.Admin.Scope()+"/artifact-services/"+binding.ServiceID, binding, nil); err != nil {
 		t.Fatal(err)
 	}
 	policy := artifact.Policy{ID: "test", Limits: artifact.Limits{RetainedBytes: 64 << 20, ReservedBytes: 32 << 20, ArtifactBytes: 8 << 20, UploadBytes: artifact.MaxChunkBytes, RetentionSeconds: 3600}, AbandonedUploadSeconds: 600, DeletionRecordSeconds: 7200, BackupSeconds: 3600}
-	if err := h.admin.Transport().Request(t.Context(), http.MethodPut, h.admin.Scope()+"/artifact-services/"+binding.ServiceID+"/catalog-policy", policy, nil); err != nil {
+	if err := h.Admin.Transport().Request(t.Context(), http.MethodPut, h.Admin.Scope()+"/artifact-services/"+binding.ServiceID+"/catalog-policy", policy, nil); err != nil {
 		t.Fatal(err)
 	}
-	store, err := artifact.NewService(t.Context(), artifact.Config{ServiceID: serviceID, OrganizationID: string(h.organization), ProjectID: string(h.project), Mode: "customer", Policy: policy, Catalog: &artifact.RemoteCatalog{Hub: remote}}, &changeEvidenceStorage{objects: map[string][]byte{}}, nil, artifact.ServiceOptions{Now: h.clock})
+	store, err := artifact.NewService(t.Context(), artifact.Config{ServiceID: serviceID, OrganizationID: string(h.Organization), ProjectID: string(h.Project), Mode: "customer", Policy: policy, Catalog: &artifact.RemoteCatalog{Hub: remote}}, &changeEvidenceStorage{objects: map[string][]byte{}}, nil, artifact.ServiceOptions{Now: h.Clock})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -283,7 +283,7 @@ func changeEvidenceArtifactService(t *testing.T, h *nativeChangeHub) (*artifact.
 		t.Fatal(err)
 	}
 	active.Store(handler)
-	fixtureArtifactConfiguration(t, h.scheduler, binding.ServiceID, 4<<20)
+	FixtureArtifactConfiguration(t, h.Scheduler, binding.ServiceID, 4<<20)
 	return store, remote
 }
 

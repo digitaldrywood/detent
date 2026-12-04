@@ -15,7 +15,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/hubclient/api"
-	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/policy"
@@ -24,76 +23,76 @@ import (
 )
 
 func RunNativeExecutionLandingTargetRefusesUnreviewed(t *testing.T, factories Constructors) {
-	repositoryRootOnce.Do(func() { nativeChangeFixtureRoot = os.Getenv("TMPDIR") })
+	RepositoryRootOnce.Do(func() { NativeChangeFixtureRoot = os.Getenv("TMPDIR") })
 	t.Parallel()
-	h := newPlannerHub(t, "Human Review", []tracker.NativeState{
+	h := NewPlannerHub(t, "Human Review", []tracker.NativeState{
 		{Name: "Todo", Dispatchable: true, Transitions: []string{"Merging", "Done"}},
 		{Name: "Merging", Dispatchable: true, Transitions: []string{"Done", "Todo"}},
 		{Name: "Done", Terminal: true, Transitions: []string{"Todo"}},
 	}, factories)
-	issue, err := h.connector.CreateIssue(t.Context(), connector.IssueDraft{Title: "No change", Body: "Nothing to land." + issueContractTestSections})
+	issue, err := h.Connector.CreateIssue(t.Context(), connector.IssueDraft{Title: "No change", Body: "Nothing to land." + IssueContractTestSections})
 	if err != nil {
 		t.Fatal(err)
 	}
-	confirmIssueContract(t, h.admin, issue.ID)
-	if err := h.connector.UpdateIssueState(t.Context(), issue.ID, "Merging"); err != nil {
+	ConfirmIssueContract(t, h.Admin, issue.ID)
+	if err := h.Connector.UpdateIssueState(t.Context(), issue.ID, "Merging"); err != nil {
 		t.Fatal(err)
 	}
 	// Missing reviewed evidence is refused at admission, before any lease.
-	if candidates := h.candidatesIn(t, "Merging"); len(candidates) != 0 || len(h.scheduler.ActiveExecutions()) != 0 {
-		t.Fatalf("unreviewed landing dispatched: candidates=%v claims=%d", candidates, len(h.scheduler.ActiveExecutions()))
+	if candidates := h.CandidatesIn(t, "Merging"); len(candidates) != 0 || len(h.Scheduler.ActiveExecutions()) != 0 {
+		t.Fatalf("unreviewed landing dispatched: candidates=%v claims=%d", candidates, len(h.Scheduler.ActiveExecutions()))
 	}
 	// Adopt an eligible coding claim, then move the item while that claim is
 	// held. The landing reader must independently refuse the missing evidence.
-	if err := h.connector.UpdateIssueState(t.Context(), issue.ID, "Todo"); err != nil {
+	if err := h.Connector.UpdateIssueState(t.Context(), issue.ID, "Todo"); err != nil {
 		t.Fatal(err)
 	}
-	h.claim(t, issue.ID)
-	if err := h.connector.UpdateIssueState(t.Context(), issue.ID, "Merging"); err != nil {
+	h.Claim(t, issue.ID)
+	if err := h.Connector.UpdateIssueState(t.Context(), issue.ID, "Merging"); err != nil {
 		t.Fatal(err)
 	}
-	execution := h.scheduler.RunExecution(issue.ID).(runner.LandingExecution)
+	execution := h.Scheduler.RunExecution(issue.ID).(runner.LandingExecution)
 	if _, err := execution.LandingTarget(t.Context()); !errors.Is(err, runner.ErrLandingNotReviewed) {
 		t.Fatalf("landing target = %v, want %v", err, runner.ErrLandingNotReviewed)
 	}
 }
 
 func RunNativeExecutionOperatorLandingTarget(t *testing.T, factories Constructors) {
-	repositoryRootOnce.Do(func() { nativeChangeFixtureRoot = os.Getenv("TMPDIR") })
+	RepositoryRootOnce.Do(func() { NativeChangeFixtureRoot = os.Getenv("TMPDIR") })
 	t.Parallel()
-	h := newPlannerHub(t, "Human Review", []tracker.NativeState{
+	h := NewPlannerHub(t, "Human Review", []tracker.NativeState{
 		{Name: "Todo", Dispatchable: true, Transitions: []string{"Human Review", "Merging"}},
 		{Name: "Human Review", Transitions: []string{"Merging"}},
 		{Name: "Merging", Dispatchable: true, Transitions: []string{"Done", "Human Review", "Rework"}},
 		{Name: "Rework", Dispatchable: true, Transitions: []string{"Human Review", "Merging"}},
 		{Name: "Done", Terminal: true},
 	}, factories)
-	next := h.descriptor
+	next := h.Descriptor
 	next.Gates.GitHubPullRequest = true
 	next = next.WithID()
-	if _, err := h.admin.ApproveProjectPolicy(t.Context(), policy.Change{ExpectedID: h.descriptor.ID, Policy: next}); err != nil {
+	if _, err := h.Admin.ApproveProjectPolicy(t.Context(), policy.Change{ExpectedID: h.Descriptor.ID, Policy: next}); err != nil {
 		t.Fatal(err)
 	}
-	h.descriptor = next
-	if _, err := h.admin.ApproveChangeReviewPolicy(t.Context(), tracker.ApproveChangeReviewPolicy{Mutation: api.NativeMutationKey(), Policy: tracker.ChangeReviewPolicy{PolicyID: h.descriptor.ID, RequireReview: true, RequiredChecks: []tracker.ChangeCheckSpec{}}}); err != nil {
+	h.Descriptor = next
+	if _, err := h.Admin.ApproveChangeReviewPolicy(t.Context(), tracker.ApproveChangeReviewPolicy{Mutation: api.NativeMutationKey(), Policy: tracker.ChangeReviewPolicy{PolicyID: h.Descriptor.ID, RequireReview: true, RequiredChecks: []tracker.ChangeCheckSpec{}}}); err != nil {
 		t.Fatal(err)
 	}
-	issue, err := h.connector.CreateIssue(t.Context(), connector.IssueDraft{Title: "Operator source", Body: issueContractTestSections})
+	issue, err := h.Connector.CreateIssue(t.Context(), connector.IssueDraft{Title: "Operator source", Body: IssueContractTestSections})
 	if err != nil {
 		t.Fatal(err)
 	}
 	item := tracker.NativeWorkItemID(issue.ID)
-	change, err := h.admin.CreateChange(t.Context(), item, tracker.CreateChange{Mutation: api.NativeMutationKey(), Title: "Operator source"})
+	change, err := h.Admin.CreateChange(t.Context(), item, tracker.CreateChange{Mutation: api.NativeMutationKey(), Title: "Operator source"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	head := nativeChangeFixtureHead("c")
-	external := &tracker.ChangeExternalReference{Provider: "github", ID: "7", URL: nativeChangeRepository + "/pull/7"}
-	capture := nativeChangeSourceFixture(t.Context(), t, nativeChangeFixtureHead("a"), head)
-	version, err := h.admin.PublishChangeVersion(t.Context(), item, change.ID, tracker.PublishChangeVersion{
+	head := NativeChangeFixtureHead("c")
+	external := &tracker.ChangeExternalReference{Provider: "github", ID: "7", URL: NativeChangeRepository + "/pull/7"}
+	capture := NativeChangeSourceFixture(t.Context(), t, NativeChangeFixtureHead("a"), head)
+	version, err := h.Admin.PublishChangeVersion(t.Context(), item, change.ID, tracker.PublishChangeVersion{
 		Mutation: api.NativeMutationKey(), SourceBundle: capture.Bundle,
-		ChangeVersionInput: tracker.ChangeVersionInput{Source: &capture.Source, BaseSHA: nativeChangeFixtureHead("a"), HeadSHA: head, MergeBaseSHA: nativeChangeFixtureHead("a"), Repository: nativeChangeRepository,
-			Code: tracker.ChangeArtifact{Kind: "code", URI: nativeChangeRepository + "/commit/" + head, SHA256: policy.Digest([]byte(head)), Availability: "unverified"}, PolicyID: h.descriptor.ID, External: external},
+		ChangeVersionInput: tracker.ChangeVersionInput{Source: &capture.Source, BaseSHA: NativeChangeFixtureHead("a"), HeadSHA: head, MergeBaseSHA: NativeChangeFixtureHead("a"), Repository: NativeChangeRepository,
+			Code: tracker.ChangeArtifact{Kind: "code", URI: NativeChangeRepository + "/commit/" + head, SHA256: policy.Digest([]byte(head)), Availability: "unverified"}, PolicyID: h.Descriptor.ID, External: external},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -101,29 +100,29 @@ func RunNativeExecutionOperatorLandingTarget(t *testing.T, factories Constructor
 	if version.RunID != "" || version.AttemptID != "" || version.Actor.Kind != "human" {
 		t.Fatalf("operator version = %#v", version)
 	}
-	if err := h.connector.UpdateIssueState(t.Context(), issue.ID, "Human Review"); err != nil {
+	if err := h.Connector.UpdateIssueState(t.Context(), issue.ID, "Human Review"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.admin.ReviewChange(t.Context(), item, change.ID, version.ID, tracker.ReviewChange{Mutation: api.NativeMutationKey(), Decision: "approved"}); err != nil {
+	if _, err := h.Admin.ReviewChange(t.Context(), item, change.ID, version.ID, tracker.ReviewChange{Mutation: api.NativeMutationKey(), Decision: "approved"}); err != nil {
 		t.Fatal(err)
 	}
-	candidates := h.candidatesIn(t, "Merging")
+	candidates := h.CandidatesIn(t, "Merging")
 	if len(candidates) != 1 {
 		t.Fatalf("candidates = %#v", candidates)
 	}
-	if _, err := h.scheduler.AdoptClaim(t.Context(), candidates[0], time.Now()); err != nil {
+	if _, err := h.Scheduler.AdoptClaim(t.Context(), candidates[0], time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	execution := h.scheduler.RunExecution(issue.ID).(runner.LandingExecution)
-	h.configureProjectCheckout(t, "")
+	execution := h.Scheduler.RunExecution(issue.ID).(runner.LandingExecution)
+	h.ConfigureProjectCheckout(t, "")
 	if _, err := execution.LandingTarget(t.Context()); err == nil || !strings.Contains(err.Error(), "landing requires a configured project repository") {
 		t.Fatalf("missing project repository: %v", err)
 	}
-	h.configureProjectCheckout(t, "example/other")
+	h.ConfigureProjectCheckout(t, "example/other")
 	if _, err := execution.LandingTarget(t.Context()); err == nil || !strings.Contains(err.Error(), "reviewed GitHub repository differs") {
 		t.Fatalf("different project repository: %v", err)
 	}
-	h.configureProjectCheckout(t, nativeChangeRepository)
+	h.ConfigureProjectCheckout(t, NativeChangeRepository)
 	checkReviewedRepositoryAdmission(t, h, candidates[0], change.ID, execution)
 	target, err := execution.LandingTarget(t.Context())
 	if err != nil {
@@ -142,58 +141,58 @@ func RunNativeExecutionOperatorLandingTarget(t *testing.T, factories Constructor
 	if transported.External == nil || *transported.External != *external {
 		t.Fatalf("landing dropped operator external PR: %s", raw)
 	}
-	remote, closeRemote := nativeSSHExecution(t, t.Context(), h.scheduler.RunExecution(issue.ID), t.TempDir())
+	remote, closeRemote := NativeSSHExecution(t, t.Context(), h.Scheduler.RunExecution(issue.ID), t.TempDir())
 	remoteTarget, err := remote.(runner.LandingExecution).LandingTarget(t.Context())
 	closeRemote()
 	if err != nil || remoteTarget.External == nil || *remoteTarget.External != *external || remoteTarget.HeadSHA != head {
 		t.Fatalf("remote landing target = %#v, error = %v", remoteTarget, err)
 	}
 	secondInput := version.ChangeVersionInput
-	secondInput.HeadSHA = nativeChangeFixtureHead("d")
-	secondInput.Code.URI = nativeChangeRepository + "/commit/" + secondInput.HeadSHA
+	secondInput.HeadSHA = NativeChangeFixtureHead("d")
+	secondInput.Code.URI = NativeChangeRepository + "/commit/" + secondInput.HeadSHA
 	secondInput.Code.SHA256 = policy.Digest([]byte(secondInput.HeadSHA))
-	secondCapture := nativeChangeSourceFixture(t.Context(), t, secondInput.BaseSHA, secondInput.HeadSHA)
+	secondCapture := NativeChangeSourceFixture(t.Context(), t, secondInput.BaseSHA, secondInput.HeadSHA)
 	secondInput.Source = &secondCapture.Source
-	second, err := h.admin.PublishChangeVersion(t.Context(), item, change.ID, tracker.PublishChangeVersion{Mutation: api.NativeMutationKey(), ExpectedVersionID: version.ID, ChangeVersionInput: secondInput, SourceBundle: secondCapture.Bundle})
+	second, err := h.Admin.PublishChangeVersion(t.Context(), item, change.ID, tracker.PublishChangeVersion{Mutation: api.NativeMutationKey(), ExpectedVersionID: version.ID, ChangeVersionInput: secondInput, SourceBundle: secondCapture.Bundle})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := execution.LandingTarget(t.Context()); !errors.Is(err, runner.ErrLandingNotReviewed) {
 		t.Fatalf("unreviewed replacement target error = %v", err)
 	}
-	if _, err := h.admin.ReviewChange(t.Context(), item, change.ID, second.ID, tracker.ReviewChange{Mutation: api.NativeMutationKey(), Decision: "approved"}); err != nil {
+	if _, err := h.Admin.ReviewChange(t.Context(), item, change.ID, second.ID, tracker.ReviewChange{Mutation: api.NativeMutationKey(), Decision: "approved"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.scheduler.ReleaseClaim(t.Context(), issue.ID, "released"); err != nil {
+	if err := h.Scheduler.ReleaseClaim(t.Context(), issue.ID, "released"); err != nil {
 		t.Fatal(err)
 	}
-	next = h.descriptor
+	next = h.Descriptor
 	next.Gates.Validator = true
 	next = next.WithID()
-	if _, err := h.admin.ApproveProjectPolicy(t.Context(), policy.Change{ExpectedID: h.descriptor.ID, Policy: next}); err != nil {
+	if _, err := h.Admin.ApproveProjectPolicy(t.Context(), policy.Change{ExpectedID: h.Descriptor.ID, Policy: next}); err != nil {
 		t.Fatal(err)
 	}
-	h.descriptor = next
+	h.Descriptor = next
 	if _, err := execution.LandingTarget(t.Context()); !errors.Is(err, runner.ErrLandingNotReviewed) {
 		t.Fatalf("stale policy target error = %v", err)
 	}
 }
 
-func checkReviewedRepositoryAdmission(t *testing.T, h *nativeChangeHub, issue connector.Issue, changeID string, execution runner.LandingExecution) {
+func checkReviewedRepositoryAdmission(t *testing.T, h *NativeChangeHub, issue connector.Issue, changeID string, execution runner.LandingExecution) {
 	t.Helper()
 	agent, err := runner.NewRunner(runner.Dependencies{
-		ProcessSource: emptyProcessSource,
-		Store:         api.NewRunnerSessions(h.native), ProjectID: "local", Workspace: &conversationStubWorkspace{}, AgentBackend: NewReviewAgent(),
-		Workflow: config.Workflow{Config: config.Config{Policy: h.descriptor, Tracker: config.Tracker{Kind: config.TrackerHubNative}}, Prompt: "Complete the issue"},
+		ProcessSource: EmptyProcessSource,
+		Store:         api.NewRunnerSessions(h.Native), ProjectID: "local", Workspace: &ConversationStubWorkspace{}, AgentBackend: NewReviewAgent(),
+		Workflow: config.Workflow{Config: config.Config{Policy: h.Descriptor, Tracker: config.Tracker{Kind: config.TrackerHubNative}}, Prompt: "Complete the issue"},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, test := range []struct{ name, repository string }{
 		{"percent escaped", "https://github.com/%65xample/native-change"},
-		{"trailing slash", nativeChangeRepository + "/"},
-		{"git suffix", nativeChangeRepository + ".git"},
-		{"Unicode case fold", nativeChangeRepository + "ſ"},
+		{"trailing slash", NativeChangeRepository + "/"},
+		{"git suffix", NativeChangeRepository + ".git"},
+		{"Unicode case fold", NativeChangeRepository + "ſ"},
 		{"host case", "https://GitHub.com/example/native-change"},
 		{"explicit HTTPS port", "https://github.com:443/example/native-change"},
 		{"HTTPS userinfo", "https://example@github.com/example/native-change"},
@@ -202,12 +201,12 @@ func checkReviewedRepositoryAdmission(t *testing.T, h *nativeChangeHub, issue co
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			if test.name == "Unicode case fold" {
-				h.configureProjectCheckout(t, "example/native-changes")
-				defer h.configureProjectCheckout(t, nativeChangeRepository)
+				h.ConfigureProjectCheckout(t, "example/native-changes")
+				defer h.ConfigureProjectCheckout(t, NativeChangeRepository)
 			}
-			requests := fixtureClient(h.native.Transport()).requests
+			requests := FixtureClient(h.Native.Transport()).Requests
 			original := requests.Load()
-			requests.Store(executionRoundTrip(func(request *http.Request) (*http.Response, error) {
+			requests.Store(ExecutionRoundTrip(func(request *http.Request) (*http.Response, error) {
 				response, err := original.RoundTrip(request)
 				if err != nil || request.URL.Query().Get("view") != "bounded" || !strings.HasSuffix(request.URL.Path, "/changes/"+changeID) || response.StatusCode != http.StatusOK {
 					return response, err
@@ -229,7 +228,7 @@ func checkReviewedRepositoryAdmission(t *testing.T, h *nativeChangeHub, issue co
 				return response, nil
 			}))
 			defer requests.Store(original)
-			probe := &landingAdmissionExecution{Execution: h.scheduler.RunExecution(issue.ID), LandingExecution: execution}
+			probe := &landingAdmissionExecution{Execution: h.Scheduler.RunExecution(issue.ID), LandingExecution: execution}
 			_, err := agent.Run(t.Context(), runner.RunRequest{Execution: probe, ProjectID: "local", Issue: issue, Mode: runner.RunModeMerge})
 			if probe.starts != 0 || err == nil || !strings.Contains(err.Error(), "reviewed GitHub repository differs") {
 				t.Fatalf("landing admission for %q returned %v after %d starts", test.repository, err, probe.starts)
@@ -256,70 +255,57 @@ func (*landingAdmissionExecution) ObserveLanding(context.Context, runner.NativeL
 func (*landingAdmissionExecution) Finish(context.Context, string) error { return nil }
 
 func RunReviewedItemsUseOneLeaseSlot(t *testing.T, factories Constructors) {
-	repositoryRootOnce.Do(func() { nativeChangeFixtureRoot = os.Getenv("TMPDIR") })
+	RepositoryRootOnce.Do(func() { NativeChangeFixtureRoot = os.Getenv("TMPDIR") })
 	t.Parallel()
-	h := newPlannerHub(t, "Human Review", []tracker.NativeState{
+	h := NewPlannerHub(t, "Human Review", []tracker.NativeState{
 		{Name: "Todo", Dispatchable: true, Transitions: []string{"Human Review", "Merging", "In Progress"}},
 		{Name: "In Progress", Dispatchable: true, Transitions: []string{"Human Review"}},
 		{Name: "Human Review", Transitions: []string{"Merging"}},
 		{Name: "Merging", Dispatchable: true, Transitions: []string{"Done", "Human Review"}},
 		{Name: "Done", Terminal: true},
 	}, factories)
-	h.configureProjectCheckout(t, nativeChangeRepository)
-	if _, err := h.admin.ApproveChangeReviewPolicy(t.Context(), tracker.ApproveChangeReviewPolicy{Mutation: api.NativeMutationKey(), Policy: tracker.ChangeReviewPolicy{PolicyID: h.descriptor.ID, RequireReview: true, RequiredChecks: []tracker.ChangeCheckSpec{}}}); err != nil {
+	h.ConfigureProjectCheckout(t, NativeChangeRepository)
+	if _, err := h.Admin.ApproveChangeReviewPolicy(t.Context(), tracker.ApproveChangeReviewPolicy{Mutation: api.NativeMutationKey(), Policy: tracker.ChangeReviewPolicy{PolicyID: h.Descriptor.ID, RequireReview: true, RequiredChecks: []tracker.ChangeCheckSpec{}}}); err != nil {
 		t.Fatal(err)
 	}
 	for range 4 {
-		issue := createIndependentNativeIssue(t, h.admin, tracker.CreateIssue{Mutation: api.NativeMutationKey(), Title: "Reviewed source", Body: issueContractTestSections, State: "Todo"})
+		issue := CreateIndependentNativeIssue(t, h.Admin, tracker.CreateIssue{Mutation: api.NativeMutationKey(), Title: "Reviewed source", Body: IssueContractTestSections, State: "Todo"})
 		item := issue.WorkItemID
-		change, err := h.admin.CreateChange(t.Context(), item, tracker.CreateChange{Mutation: api.NativeMutationKey(), Title: "Reviewed source"})
+		change, err := h.Admin.CreateChange(t.Context(), item, tracker.CreateChange{Mutation: api.NativeMutationKey(), Title: "Reviewed source"})
 		if err != nil {
 			t.Fatal(err)
 		}
-		head := nativeChangeFixtureHead("c")
-		capture := nativeChangeSourceFixture(t.Context(), t, nativeChangeFixtureHead("a"), head)
-		version, err := h.admin.PublishChangeVersion(t.Context(), item, change.ID, tracker.PublishChangeVersion{Mutation: api.NativeMutationKey(), SourceBundle: capture.Bundle, ChangeVersionInput: tracker.ChangeVersionInput{Source: &capture.Source, BaseSHA: nativeChangeFixtureHead("a"), HeadSHA: head, MergeBaseSHA: nativeChangeFixtureHead("a"), Repository: nativeChangeRepository, Code: tracker.ChangeArtifact{Kind: "code", URI: nativeChangeRepository + "/commit/" + head, SHA256: policy.Digest([]byte(head)), Availability: "unverified"}, PolicyID: h.descriptor.ID}})
+		head := NativeChangeFixtureHead("c")
+		capture := NativeChangeSourceFixture(t.Context(), t, NativeChangeFixtureHead("a"), head)
+		version, err := h.Admin.PublishChangeVersion(t.Context(), item, change.ID, tracker.PublishChangeVersion{Mutation: api.NativeMutationKey(), SourceBundle: capture.Bundle, ChangeVersionInput: tracker.ChangeVersionInput{Source: &capture.Source, BaseSHA: NativeChangeFixtureHead("a"), HeadSHA: head, MergeBaseSHA: NativeChangeFixtureHead("a"), Repository: NativeChangeRepository, Code: tracker.ChangeArtifact{Kind: "code", URI: NativeChangeRepository + "/commit/" + head, SHA256: policy.Digest([]byte(head)), Availability: "unverified"}, PolicyID: h.Descriptor.ID}})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := h.connector.UpdateIssueState(t.Context(), string(issue.WorkItemID), "Human Review"); err != nil {
+		if err := h.Connector.UpdateIssueState(t.Context(), string(issue.WorkItemID), "Human Review"); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := h.admin.ReviewChange(t.Context(), item, change.ID, version.ID, tracker.ReviewChange{Mutation: api.NativeMutationKey(), Decision: "approved"}); err != nil {
+		if _, err := h.Admin.ReviewChange(t.Context(), item, change.ID, version.ID, tracker.ReviewChange{Mutation: api.NativeMutationKey(), Decision: "approved"}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	request := orchestrator.SchedulingRequest{ProjectID: "local", WorkflowStates: []string{"Todo", "In Progress"}, Policy: h.descriptor, AdmissionLimit: 1, CandidateLimit: 10, CandidateReady: func(context.Context, connector.Issue) bool { return true }}
-	candidates, err := h.scheduler.FetchCandidateIssues(t.Context(), request)
+	request := orchestrator.SchedulingRequest{ProjectID: "local", WorkflowStates: []string{"Todo", "In Progress"}, Policy: h.Descriptor, AdmissionLimit: 1, CandidateLimit: 10, CandidateReady: func(context.Context, connector.Issue) bool { return true }}
+	candidates, err := h.Scheduler.FetchCandidateIssues(t.Context(), request)
 	if err != nil || len(candidates) != 1 {
 		t.Fatalf("reviewed claims = %d, %v", len(candidates), err)
 	}
 	candidate := candidates[0]
-	if candidate.State != "Merging" || candidate.NativeLandingHeadSHA != nativeChangeFixtureHead("c") {
+	if candidate.State != "Merging" || candidate.NativeLandingHeadSHA != NativeChangeFixtureHead("c") {
 		t.Fatalf("claim omitted reviewed landing evidence: %+v", candidate)
 	}
-	if _, err := h.scheduler.AdoptClaim(t.Context(), candidate, time.Now()); err != nil {
+	if _, err := h.Scheduler.AdoptClaim(t.Context(), candidate, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	target, err := h.scheduler.RunExecution(candidate.ID).(runner.LandingExecution).LandingTarget(t.Context())
+	target, err := h.Scheduler.RunExecution(candidate.ID).(runner.LandingExecution).LandingTarget(t.Context())
 	if err != nil || target.HeadSHA != candidate.NativeLandingHeadSHA {
 		t.Fatalf("target = %#v, %v", target, err)
 	}
-	candidates, err = h.scheduler.FetchCandidateIssues(t.Context(), request)
+	candidates, err = h.Scheduler.FetchCandidateIssues(t.Context(), request)
 	if err != nil || len(candidates) != 0 {
 		t.Fatalf("claimed beside the active lease: %v, %v", candidates, err)
 	}
-}
-
-func (h *nativeChangeHub) configureProjectCheckout(t *testing.T, repository string) {
-	t.Helper()
-	h.seed(func(w tenantstore.Writer) error {
-		project, err := w.ProjectRecord(t.Context(), h.project)
-		if err != nil {
-			return err
-		}
-		project.Settings.CheckoutRepository = strings.TrimPrefix(repository, "https://github.com/")
-		_, err = w.UpdateProjectRecord(t.Context(), project)
-		return err
-	})
 }

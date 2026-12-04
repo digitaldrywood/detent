@@ -107,8 +107,8 @@ func (f *releaseStatusTransport) RESTPage(ctx context.Context, path string, out 
 }
 
 func RunReleaseDeliveryReconciliation(t *testing.T, factories Constructors) {
-	repositoryRootOnce.Do(func() { nativeChangeFixtureRoot = os.Getenv("TMPDIR") })
-	isolateNativeChangeGit(t)
+	RepositoryRootOnce.Do(func() { NativeChangeFixtureRoot = os.Getenv("TMPDIR") })
+	IsolateNativeChangeGit(t)
 	for _, test := range []struct {
 		name                                                                            string
 		delivered, closed, noTrailer, wrongPatch, moved, truncated, badFrozen, unmerged bool
@@ -163,30 +163,30 @@ func RunReleaseDeliveryReconciliation(t *testing.T, factories Constructors) {
 			for _, args := range [][]string{{"init", "--bare", "-b", "develop", remote}, {"remote", "add", "origin", remote}, {"push", "origin", "--all"}, {"config", "url." + remote + ".insteadOf", f.input.Repository + ".git"}} {
 				f.git(t.Context(), args...)
 			}
-			h := newPlannerHub(t, "Blocked", []tracker.NativeState{
+			h := NewPlannerHub(t, "Blocked", []tracker.NativeState{
 				{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress", "Done"}},
 				{Name: "In Progress", Dispatchable: true, Transitions: []string{"Rework", "Done"}},
 				{Name: "Rework", Dispatchable: true, Transitions: []string{"In Progress", "Blocked", "Done"}},
 				{Name: "Blocked", Transitions: []string{"Rework"}}, {Name: "Done", Terminal: true},
 			}, factories)
-			h.configureCloneURL(remote)
-			issue := h.createInProgress(t, "release repair")
-			if err := h.connector.UpdateIssueState(t.Context(), issue.ID, "Rework"); err != nil {
+			h.ConfigureCloneURL(remote)
+			issue := h.CreateInProgress(t, "release repair")
+			if err := h.Connector.UpdateIssueState(t.Context(), issue.ID, "Rework"); err != nil {
 				t.Fatal(err)
 			}
-			candidates := h.candidatesIn(t, "Rework")
+			candidates := h.CandidatesIn(t, "Rework")
 			if len(candidates) != 1 {
 				t.Fatalf("candidates=%+v", candidates)
 			}
-			claimed, err := h.scheduler.AdoptClaim(t.Context(), candidates[0], h.scheduler.Now())
+			claimed, err := h.Scheduler.AdoptClaim(t.Context(), candidates[0], h.Scheduler.Now())
 			if err != nil {
 				t.Fatal(err)
 			}
 			issue = claimed.Issue
-			execution := replaceRecovery(t, h, h.scheduler.RunExecution(issue.ID), &tracker.ReleaseDelivery{ReleasePickInput: f.input, ChangeID: "change_delivery"}, factories)
+			execution := ReplaceRecovery(t, h, h.Scheduler.RunExecution(issue.ID), &tracker.ReleaseDelivery{ReleasePickInput: f.input, ChangeID: "change_delivery"}, factories)
 			var terminalRenewal atomic.Bool
-			transport := fixtureClient(h.native.Transport()).requests.Load()
-			fixtureClient(h.native.Transport()).requests.Store(executionRoundTrip(func(request *http.Request) (*http.Response, error) {
+			transport := FixtureClient(h.Native.Transport()).Requests.Load()
+			FixtureClient(h.Native.Transport()).Requests.Store(ExecutionRoundTrip(func(request *http.Request) (*http.Response, error) {
 				if request.Method == http.MethodGet && strings.HasSuffix(request.URL.Path, "/release-pick") {
 					status, err := hubgithub.NewReconciler(f).ReleaseDeliveryStatus(request.Context(), f.input)
 					if err != nil {
@@ -208,7 +208,7 @@ func RunReleaseDeliveryReconciliation(t *testing.T, factories Constructors) {
 						return nil, err
 					}
 					if current.Terminal && terminalRenewal.CompareAndSwap(false, true) {
-						_, renewErr := h.scheduler.RenewClaimHeartbeat(request.Context(), issue.ID, h.scheduler.Now())
+						_, renewErr := h.Scheduler.RenewClaimHeartbeat(request.Context(), issue.ID, h.Scheduler.Now())
 						var refusal *APIError
 						if !errors.As(renewErr, &refusal) || refusal.Code != "stale_fencing_token" {
 							t.Errorf("terminal renewal did not refuse execution authority: %v", renewErr)
@@ -217,14 +217,14 @@ func RunReleaseDeliveryReconciliation(t *testing.T, factories Constructors) {
 				}
 				return response, err
 			}))
-			provider := &committingAgent{}
+			provider := &CommittingAgent{}
 			cfg := config.Config{}
 			cfg.Tracker.Kind = config.TrackerHubNative
-			backend, err := workspace.NewLocalGit(workspace.LocalGitOptions{ProcessSource: emptyProcessSource, Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: f.directory, AutoBranch: true})
+			backend, err := workspace.NewLocalGit(workspace.LocalGitOptions{ProcessSource: EmptyProcessSource, Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: f.directory, AutoBranch: true})
 			if err != nil {
 				t.Fatal(err)
 			}
-			agent, err := runner.NewRunner(runner.Dependencies{ProcessSource: emptyProcessSource, ProjectID: "local", Workflow: config.Workflow{Config: cfg, Prompt: "Complete release repair"}, Workspace: backend, AgentBackend: provider, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+			agent, err := runner.NewRunner(runner.Dependencies{ProcessSource: EmptyProcessSource, ProjectID: "local", Workflow: config.Workflow{Config: cfg, Prompt: "Complete release repair"}, Workspace: backend, AgentBackend: provider, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -232,10 +232,10 @@ func RunReleaseDeliveryReconciliation(t *testing.T, factories Constructors) {
 			if test.wrongPatch || test.moved || test.truncated || test.badFrozen || test.unmerged || !test.delivered && !test.closed {
 				result, err := agent.Run(t.Context(), request)
 				if test.moved || test.truncated || test.badFrozen || test.unmerged {
-					if err == nil || provider.calls != 0 || result.TurnStarted {
-						t.Fatalf("unsafe verification: %+v calls=%d error=%v", result, provider.calls, err)
+					if err == nil || provider.Calls != 0 || result.TurnStarted {
+						t.Fatalf("unsafe verification: %+v calls=%d error=%v", result, provider.Calls, err)
 					}
-				} else if provider.calls == 0 || h.state(t, issue.ID) == "Done" || result.NativeLanding != nil {
+				} else if provider.Calls == 0 || h.State(t, issue.ID) == "Done" || result.NativeLanding != nil {
 					t.Fatalf("missing source completed: %+v error=%v", result, err)
 				}
 				return
@@ -244,9 +244,9 @@ func RunReleaseDeliveryReconciliation(t *testing.T, factories Constructors) {
 			if !test.delivered {
 				target = "Blocked"
 			}
-			result, err := runNativeCompletionOrchestrator(t, h, agent, request, target)
-			if err != nil || provider.calls != 0 || result.TurnStarted {
-				t.Fatalf("reconciliation ran provider: %+v calls=%d error=%v", result, provider.calls, err)
+			result, err := RunNativeCompletionOrchestrator(t, h, agent, request, target)
+			if err != nil || provider.Calls != 0 || result.TurnStarted {
+				t.Fatalf("reconciliation ran provider: %+v calls=%d error=%v", result, provider.Calls, err)
 			}
 			if test.delivered && (result.NativeLanding == nil || result.NativeLanding.MergeSHA == deliveryHead || result.NativeLanding.HeadSHA != source) {
 				t.Fatalf("delivery did not reconcile the alternate source pick: %+v", result.NativeLanding)
@@ -260,14 +260,14 @@ func RunReleaseDeliveryReconciliation(t *testing.T, factories Constructors) {
 					t.Fatalf("missing human action: %+v", disposition)
 				}
 			}
-			current, err := h.admin.Issue(t.Context(), tracker.NativeWorkItemID(issue.ID))
+			current, err := h.Admin.Issue(t.Context(), tracker.NativeWorkItemID(issue.ID))
 			if err != nil || current.Terminal != test.delivered {
 				t.Fatalf("delivery terminal=%t error=%v", current.Terminal, err)
 			}
-			if candidates := h.candidatesIn(t, "Rework", "In Progress", "Todo"); len(candidates) != 0 {
+			if candidates := h.CandidatesIn(t, "Rework", "In Progress", "Todo"); len(candidates) != 0 {
 				t.Fatalf("delivery redispatched: %+v", candidates)
 			}
-			attempts, err := h.admin.AttemptsDetailPage(t.Context(), tracker.NativeWorkItemID(issue.ID), "", 100)
+			attempts, err := h.Admin.AttemptsDetailPage(t.Context(), tracker.NativeWorkItemID(issue.ID), "", 100)
 			if err != nil || len(attempts.Items) != 1 || attempts.Items[0].Runtime == nil || attempts.Items[0].Runtime.Identity.BackendKind != "git" {
 				t.Fatalf("unexpected provider attempt: %+v error=%v", attempts, err)
 			}

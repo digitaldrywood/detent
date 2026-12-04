@@ -25,15 +25,15 @@ import (
 )
 
 func RunNoChangeCompletion(t *testing.T, factories Constructors) {
-	repositoryRootOnce.Do(func() { nativeChangeFixtureRoot = os.Getenv("TMPDIR") })
+	RepositoryRootOnce.Do(func() { NativeChangeFixtureRoot = os.Getenv("TMPDIR") })
 	for _, reported := range []string{"current", "stale", "empty Change already integrated", "restored without verification target"} {
 		t.Run(reported, func(t *testing.T) {
-			h := newPlannerHub(t, "In Review", []tracker.NativeState{{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress", "Done"}}, {Name: "In Progress", Dispatchable: true, Transitions: []string{"In Review", "Done", "Todo"}}, {Name: "In Review", Transitions: []string{"In Progress", "Done"}}, {Name: "Done", Terminal: true, Transitions: []string{"Todo"}}}, factories)
-			issue := h.createInProgress(t, "Verify existing behavior")
-			h.claim(t, issue.ID)
-			e := h.scheduler.RunExecution(issue.ID).(*ownedExecution)
-			e.SetRepository(nativeChangeRepository)
-			base := nativeChangeFixtureHead("b")
+			h := NewPlannerHub(t, "In Review", []tracker.NativeState{{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress", "Done"}}, {Name: "In Progress", Dispatchable: true, Transitions: []string{"In Review", "Done", "Todo"}}, {Name: "In Review", Transitions: []string{"In Progress", "Done"}}, {Name: "Done", Terminal: true, Transitions: []string{"Todo"}}}, factories)
+			issue := h.CreateInProgress(t, "Verify existing behavior")
+			h.Claim(t, issue.ID)
+			e := h.Scheduler.RunExecution(issue.ID).(*OwnedExecution)
+			e.SetRepository(NativeChangeRepository)
+			base := NativeChangeFixtureHead("b")
 			e.SetDiffSource(func(context.Context) (tracker.AttemptDiffRequest, bool) {
 				return tracker.AttemptDiffRequest{BaseSHA: base, HeadSHA: base}, true
 			})
@@ -49,13 +49,13 @@ func RunNoChangeCompletion(t *testing.T, factories Constructors) {
 			}
 			if reported == "empty Change already integrated" {
 				item := tracker.NativeWorkItemID(issue.ID)
-				change, err := h.admin.CreateChange(t.Context(), item, tracker.CreateChange{Mutation: api.NativeMutationKey(), Title: "Already integrated behavior"})
+				change, err := h.Admin.CreateChange(t.Context(), item, tracker.CreateChange{Mutation: api.NativeMutationKey(), Title: "Already integrated behavior"})
 				if err != nil {
 					t.Fatal(err)
 				}
-				capture := nativeChangeSourceFixture(t.Context(), t, nativeChangeFixtureHead("a"), nativeChangeFixtureHead("c"))
+				capture := NativeChangeSourceFixture(t.Context(), t, NativeChangeFixtureHead("a"), NativeChangeFixtureHead("c"))
 				capture.Source.DiffSHA256 = tracker.ChangeSourceDigest(nil)
-				version := h.publishCaptured(t, item, change.ID, nativeChangeFixtureHead("c"), &capture)
+				version := h.PublishCaptured(t, item, change.ID, NativeChangeFixtureHead("c"), &capture)
 				if version.Source == nil || version.Source.DiffSHA256 != tracker.ChangeSourceDigest(nil) {
 					t.Fatal("fixture must have an empty published source delta")
 				}
@@ -132,7 +132,7 @@ func RunNoChangeCompletion(t *testing.T, factories Constructors) {
 	}
 }
 
-type noChangeEvidenceAgent struct{ committingAgent }
+type noChangeEvidenceAgent struct{ CommittingAgent }
 
 func (a *noChangeEvidenceAgent) RunTurn(ctx context.Context, request runner.AgentTurnRequest, update runner.AgentUpdateHandler) (runner.AgentTurnResult, error) {
 	return a.RunTurnWithTools(ctx, request, nil, nil, update)
@@ -140,8 +140,8 @@ func (a *noChangeEvidenceAgent) RunTurn(ctx context.Context, request runner.Agen
 
 func (a *noChangeEvidenceAgent) RunTurnWithTools(ctx context.Context, request runner.AgentTurnRequest, tools []runner.AgentTool, handler runner.AgentToolHandler, update runner.AgentUpdateHandler) (runner.AgentTurnResult, error) {
 	if strings.Contains(request.Prompt, "Detent's independent security auditor") {
-		a.calls++
-		if request.Workspace == a.workspace || request.Resume.ThreadID != "" {
+		a.Calls++
+		if request.Workspace == a.Workspace || request.Resume.ThreadID != "" {
 			return runner.AgentTurnResult{}, errors.New("audit reused implementation workspace or session")
 		}
 		if err := update(runner.AgentUpdate{Type: runner.AgentUpdateProcessStarted, WorkerProcess: procgroup.Identity{PID: 1 << 30, GroupID: 1 << 30, StartedAt: time.Now()}}); err != nil {
@@ -152,13 +152,13 @@ func (a *noChangeEvidenceAgent) RunTurnWithTools(ctx context.Context, request ru
 		}
 		return runner.AgentTurnResult{ThreadID: "thread-audit", TurnID: "audit-turn", AuthenticationMode: "api_key"}, nil
 	}
-	return a.committingAgent.RunTurnWithTools(ctx, request, tools, handler, update)
+	return a.CommittingAgent.RunTurnWithTools(ctx, request, tools, handler, update)
 }
 
 func RunNoChangeRequiredGates(t *testing.T, factories Constructors) {
 	const reviewAdvances = 2
-	repositoryRootOnce.Do(func() { nativeChangeFixtureRoot = os.Getenv("TMPDIR") })
-	isolateNativeChangeGit(t)
+	RepositoryRootOnce.Do(func() { NativeChangeFixtureRoot = os.Getenv("TMPDIR") })
+	IsolateNativeChangeGit(t)
 	for _, test := range []struct {
 		name                string
 		audit               bool
@@ -178,50 +178,50 @@ func RunNoChangeRequiredGates(t *testing.T, factories Constructors) {
 		{name: "base moves during restart", restart: true, advanceAfterRun: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			h := newPlannerHub(t, "In Review", []tracker.NativeState{{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress", "Done"}}, {Name: "In Progress", Dispatchable: true, Transitions: []string{"In Review", "Done", "Todo"}}, {Name: "In Review", Transitions: []string{"In Progress", "Done"}}, {Name: "Done", Terminal: true, Transitions: []string{"Todo"}}}, factories)
+			h := NewPlannerHub(t, "In Review", []tracker.NativeState{{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress", "Done"}}, {Name: "In Progress", Dispatchable: true, Transitions: []string{"In Review", "Done", "Todo"}}, {Name: "In Review", Transitions: []string{"In Progress", "Done"}}, {Name: "Done", Terminal: true, Transitions: []string{"Todo"}}}, factories)
 			gateCfg := gate.Config{Run: "git status --porcelain", SecurityAudit: gate.SecurityAuditConfig{Enabled: test.audit}, AutomatedReview: gate.AutomatedReviewRequired, Validator: gate.ValidatorConfig{Enabled: true}}
 			workflow := config.Workflow{Config: config.Default(), Prompt: "Complete the issue"}
 			if test.advanceDuringReview {
 				workflow.Config.Agent.MaxRetryBackoffMS = 1
 			}
 			workflow.Config.Gate = gateCfg
-			workflow.Config.Tracker.Kind, workflow.Config.Tracker.Repository = config.TrackerHubNative, nativeChangeRepository
+			workflow.Config.Tracker.Kind, workflow.Config.Tracker.Repository = config.TrackerHubNative, NativeChangeRepository
 			next, err := config.ResolvePolicy(workflow)
 			if err != nil {
 				t.Fatal(err)
 			}
 			workflow.Config.Policy = next
-			if _, err := h.admin.ApproveProjectPolicy(t.Context(), policy.Change{ExpectedID: h.descriptor.ID, Policy: next}); err != nil {
+			if _, err := h.Admin.ApproveProjectPolicy(t.Context(), policy.Change{ExpectedID: h.Descriptor.ID, Policy: next}); err != nil {
 				t.Fatal(err)
 			}
-			h.descriptor = next
-			issue := h.createInProgress(t, "Complete the requested work")
-			candidate := h.claim(t, issue.ID)
-			execution := h.scheduler.RunExecution(issue.ID)
-			source := nativeChangeSourceRepo(t)
+			h.Descriptor = next
+			issue := h.CreateInProgress(t, "Complete the requested work")
+			candidate := h.Claim(t, issue.ID)
+			execution := h.Scheduler.RunExecution(issue.ID)
+			source := NativeChangeSourceRepo(t)
 			baseOutput, err := exec.CommandContext(t.Context(), "git", "-C", source, "rev-parse", "HEAD").Output()
 			if err != nil {
 				t.Fatal(err)
 			}
 			base := strings.TrimSpace(string(baseOutput))
 			remote := filepath.Join(t.TempDir(), "origin.git")
-			h.configureCloneURL(remote)
-			nativeChangeGit(t, source, "init", "--bare", "-b", "main", remote)
-			nativeChangeGit(t, source, "remote", "add", "origin", nativeChangeRepository)
-			nativeChangeGit(t, source, "config", "url."+remote+".insteadOf", nativeChangeRepository)
-			nativeChangeGit(t, source, "push", "-u", "origin", "main")
+			h.ConfigureCloneURL(remote)
+			NativeChangeGit(t, source, "init", "--bare", "-b", "main", remote)
+			NativeChangeGit(t, source, "remote", "add", "origin", NativeChangeRepository)
+			NativeChangeGit(t, source, "config", "url."+remote+".insteadOf", NativeChangeRepository)
+			NativeChangeGit(t, source, "push", "-u", "origin", "main")
 			gitConfig := filepath.Join(t.TempDir(), "gitconfig")
 			t.Setenv("GIT_CONFIG_GLOBAL", gitConfig)
-			nativeChangeGit(t, source, "config", "--global", "url."+remote+".insteadOf", nativeChangeRepository)
-			backend, err := workspace.NewBackend(workspace.KindLocalGit, workspace.LocalGitOptions{ProcessSource: emptyProcessSource, Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: source, AutoBranch: true})
+			NativeChangeGit(t, source, "config", "--global", "url."+remote+".insteadOf", NativeChangeRepository)
+			backend, err := workspace.NewBackend(workspace.KindLocalGit, workspace.LocalGitOptions{ProcessSource: EmptyProcessSource, Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: source, AutoBranch: true})
 			if err != nil {
 				t.Fatal(err)
 			}
-			sessions := api.NewRunnerSessions(h.native)
+			sessions := api.NewRunnerSessions(h.Native)
 			message := "```detent-status\nschema: 1\nstatus: no_change_needed\nfields:\n  completion_verified_sha: " + strings.Repeat("a", 40) + "\n  completion_evidence: Inspect README.md and run git status --porcelain on current base\n```"
-			provider := &noChangeEvidenceAgent{committingAgent: committingAgent{finalMessage: message, validator: "pass"}}
+			provider := &noChangeEvidenceAgent{CommittingAgent: CommittingAgent{FinalMessage: message, Validator: "pass"}}
 			if test.advanceDuringReview {
-				provider.verifyResume = func(_ runner.AgentProcessRequest, resume runner.AgentResume) error {
+				provider.OnVerifyResume = func(_ runner.AgentProcessRequest, resume runner.AgentResume) error {
 					if resume.ThreadID != "thread-native" {
 						return errors.New("no-change correction did not resume the original implementation session")
 					}
@@ -243,9 +243,9 @@ func RunNoChangeRequiredGates(t *testing.T, factories Constructors) {
 					if err := os.WriteFile(filepath.Join(source, "LATEST.md"), []byte(base+"\n"), 0o600); err != nil {
 						t.Fatal(err)
 					}
-					nativeChangeGit(t, source, "add", "LATEST.md")
-					nativeChangeGit(t, source, "commit", "-m", "advance current base")
-					nativeChangeGit(t, source, "push", "origin", "main")
+					NativeChangeGit(t, source, "add", "LATEST.md")
+					NativeChangeGit(t, source, "commit", "-m", "advance current base")
+					NativeChangeGit(t, source, "push", "origin", "main")
 					output, err := exec.CommandContext(t.Context(), "git", "-C", source, "rev-parse", "HEAD").Output()
 					if err != nil {
 						t.Fatal(err)
@@ -253,28 +253,28 @@ func RunNoChangeRequiredGates(t *testing.T, factories Constructors) {
 					base = strings.TrimSpace(string(output))
 				}
 				if test.advance {
-					provider.duringTurn = advance
+					provider.DuringTurn = advance
 				} else {
-					provider.duringValidation = func(runner.AgentTurnRequest) { advance() }
+					provider.DuringValidation = func(runner.AgentTurnRequest) { advance() }
 				}
 			}
 
-			agent, err := runner.NewRunner(runner.Dependencies{ProcessSource: emptyProcessSource, Store: sessions, ProjectID: "local", Workflow: workflow, Workspace: backend, AgentBackend: provider, ReapWorkspaceProcesses: func(context.Context, string, time.Duration) (int, error) { return 0, nil }})
+			agent, err := runner.NewRunner(runner.Dependencies{ProcessSource: EmptyProcessSource, Store: sessions, ProjectID: "local", Workflow: workflow, Workspace: backend, AgentBackend: provider, ReapWorkspaceProcesses: func(context.Context, string, time.Duration) (int, error) { return 0, nil }})
 			if err != nil {
 				t.Fatal(err)
 			}
 			runExecution := execution
 			closePeers := func() {}
 			if test.ssh {
-				runExecution, closePeers = nativeSSHExecution(t, t.Context(), execution, t.TempDir())
+				runExecution, closePeers = NativeSSHExecution(t, t.Context(), execution, t.TempDir())
 				defer closePeers()
 			}
 			result, err := agent.Run(t.Context(), runner.RunRequest{Execution: runExecution, ProjectID: "local", Issue: candidate, Mode: runner.RunModeImplement, DeferExecutionFinish: test.restart || test.advanceDuringReview})
 			if err != nil {
 				t.Fatal(err)
 			}
-			owner := execution.(*ownedExecution)
-			checklist, err := h.admin.ExecutionChecklist(t.Context(), tracker.NativeWorkItemID(issue.ID), owner.CompletionData().AttemptID)
+			owner := execution.(*OwnedExecution)
+			checklist, err := h.Admin.ExecutionChecklist(t.Context(), tracker.NativeWorkItemID(issue.ID), owner.CompletionData().AttemptID)
 			if err != nil || checklist == nil || checklist.PolicyID != next.ID || checklist.FrozenAt.IsZero() {
 				t.Fatalf("runner did not report the frozen checklist: %+v, %v", checklist, err)
 			}
@@ -283,8 +283,8 @@ func RunNoChangeRequiredGates(t *testing.T, factories Constructors) {
 			if test.advanceDuringReview {
 				wantCalls *= reviewAdvances + 1
 			}
-			if change == nil || !change.NoChangeAccepted(gateCfg) || change.HeadSHA != base || change.ChangeID != "" || change.VersionID != "" || change.Landing != nil || provider.calls != wantCalls {
-				t.Fatalf("no-change gates did not accept current base without publication: change=%+v calls=%d", change, provider.calls)
+			if change == nil || !change.NoChangeAccepted(gateCfg) || change.HeadSHA != base || change.ChangeID != "" || change.VersionID != "" || change.Landing != nil || provider.Calls != wantCalls {
+				t.Fatalf("no-change gates did not accept current base without publication: change=%+v calls=%d", change, provider.Calls)
 			}
 			if owner.CompletionSnapshot().WorktreeHead != base {
 				t.Fatalf("no-change completion created a commit instead of verifying base: head=%s base=%s", owner.CompletionSnapshot().WorktreeHead, base)
@@ -302,7 +302,7 @@ func RunNoChangeRequiredGates(t *testing.T, factories Constructors) {
 			if len(owner.CompletionData().Steps) < 4 {
 				t.Fatalf("gate receipts were not retained: %+v", owner.CompletionData().Steps)
 			}
-			current, err := h.native.CurrentChange(t.Context(), tracker.NativeWorkItemID(issue.ID))
+			current, err := h.Native.CurrentChange(t.Context(), tracker.NativeWorkItemID(issue.ID))
 			if err != nil || current.Change.ID != "" {
 				t.Fatalf("no-change run published a Change: %+v, %v", current, err)
 			}
@@ -311,38 +311,38 @@ func RunNoChangeRequiredGates(t *testing.T, factories Constructors) {
 				return
 			}
 			if test.restart {
-				client := owner.claim.source.NativeClient().Transport()
-				transport := fixtureClient(client).requests.Load()
+				client := owner.Claim.Source.NativeClient().Transport()
+				transport := FixtureClient(client).Requests.Load()
 				transitionAttempts := 0
-				fixtureClient(client).requests.Store(executionRoundTrip(func(request *http.Request) (*http.Response, error) {
+				FixtureClient(client).Requests.Store(ExecutionRoundTrip(func(request *http.Request) (*http.Response, error) {
 					if request.Method == http.MethodPost && strings.HasSuffix(request.URL.Path, "/workflow") {
 						transitionAttempts++
 						return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("completion unavailable")), Request: request}, nil
 					}
 					return transport.RoundTrip(request)
 				}))
-				if err := h.connector.UpdateIssueState(t.Context(), issue.ID, "Done"); err == nil || transitionAttempts == 0 {
+				if err := h.Connector.UpdateIssueState(t.Context(), issue.ID, "Done"); err == nil || transitionAttempts == 0 {
 					t.Fatalf("completion transition was not deferred: requests=%d error=%v", transitionAttempts, err)
 				}
-				fixtureClient(client).requests.Store(transport)
+				FixtureClient(client).Requests.Store(transport)
 				owner.RetainCompletion()
 				saved := owner.CompletionState()
-				h.scheduler, err = newTestScheduler(h.native.Transport(), SchedulerConfig{OrganizationID: h.organization, NativeProjects: map[string]tracker.ProjectID{"local": h.project}, Machine: fixtureSchedulerMachine(h.scheduler), HeartbeatInterval: time.Second, LeaseTTL: 90 * time.Second, LeaseHold: h.leaseHold})
+				h.Scheduler, err = NewTestScheduler(h.Native.Transport(), SchedulerConfig{OrganizationID: h.Organization, NativeProjects: map[string]tracker.ProjectID{"local": h.Project}, Machine: FixtureSchedulerMachine(h.Scheduler), HeartbeatInterval: time.Second, LeaseTTL: 90 * time.Second, LeaseHold: h.LeaseHold})
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err := h.scheduler.RestoreCompletion(t.Context(), orchestrator.SchedulingRequest{ProjectID: "local", Policy: h.descriptor, Repository: nativeChangeRepository}, candidate, saved); err != nil {
+				if _, err := h.Scheduler.RestoreCompletion(t.Context(), orchestrator.SchedulingRequest{ProjectID: "local", Policy: h.Descriptor, Repository: NativeChangeRepository}, candidate, saved); err != nil {
 					t.Fatal(err)
 				}
-				owner = h.scheduler.RunExecution(issue.ID).(*ownedExecution)
+				owner = h.Scheduler.RunExecution(issue.ID).(*OwnedExecution)
 			}
 			if test.advanceAfterRun {
 				if err := os.WriteFile(filepath.Join(source, "README.md"), []byte("changed verification input after worker exit\n"), 0o600); err != nil {
 					t.Fatal(err)
 				}
-				nativeChangeGit(t, source, "add", "README.md")
-				nativeChangeGit(t, source, "commit", "-m", "advance after worker exit")
-				nativeChangeGit(t, source, "push", "origin", "main")
+				NativeChangeGit(t, source, "add", "README.md")
+				NativeChangeGit(t, source, "commit", "-m", "advance after worker exit")
+				NativeChangeGit(t, source, "push", "origin", "main")
 			}
 			verified, err := owner.SourceReview(t.Context())
 			if err != nil {
@@ -358,7 +358,7 @@ func RunNoChangeRequiredGates(t *testing.T, factories Constructors) {
 				t.Fatalf("completion lost accepted gate receipts: %+v", verified)
 			}
 			item := tracker.NativeWorkItemID(issue.ID)
-			verdict, err := h.native.LatestRoundVerdict(t.Context(), item)
+			verdict, err := h.Native.LatestRoundVerdict(t.Context(), item)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -371,26 +371,26 @@ func RunNoChangeRequiredGates(t *testing.T, factories Constructors) {
 				t.Fatalf("no-change verdict was published before authoritative acceptance: %+v, %v", verdict, err)
 			}
 			if test.restart {
-				if err := h.connector.UpdateIssueState(t.Context(), issue.ID, "Done"); err != nil {
+				if err := h.Connector.UpdateIssueState(t.Context(), issue.ID, "Done"); err != nil {
 					t.Fatal(err)
 				}
 				at := time.Now().UTC()
 				if err := owner.ObserveRuntime(t.Context(), tracker.NativeRuntimeObservation{Phase: "completed", HeartbeatAt: at, Completion: &tracker.NativeCompletionObservation{AcceptanceRecorded: true, ObservedAt: at}}); err != nil {
 					t.Fatal(err)
 				}
-				if err := h.scheduler.ReleaseClaim(t.Context(), issue.ID, "completed"); err != nil {
+				if err := h.Scheduler.ReleaseClaim(t.Context(), issue.ID, "completed"); err != nil {
 					t.Fatal(err)
 				}
 				if err := owner.Validate(t.Context()); !errors.Is(err, runner.ErrExecutionAuthorityUnavailable) {
 					t.Fatalf("restored completion retained execution authority: %v", err)
 				}
-				if state := h.state(t, issue.ID); state != "Done" || provider.calls != 3+boolCount(test.audit) {
-					t.Fatalf("restored completion did not finish without another worker turn: state=%s calls=%d", state, provider.calls)
+				if state := h.State(t, issue.ID); state != "Done" || provider.Calls != 3+boolCount(test.audit) {
+					t.Fatalf("restored completion did not finish without another worker turn: state=%s calls=%d", state, provider.Calls)
 				}
 			} else {
-				runNativeCompletionBackend(t, h, &nativeCompletionRunner{Runner: agent, prepared: &result, gate: gateCfg, completed: make(chan nativeCompletionRun, 1)}, runner.RunRequest{Execution: owner, ProjectID: "local", Issue: candidate, Mode: runner.RunModeImplement}, "Done")
+				RunNativeCompletionBackend(t, h, &NativeCompletionRunner{Runner: agent, Prepared: &result, Gate: gateCfg, Completed: make(chan NativeCompletionRun, 1)}, runner.RunRequest{Execution: owner, ProjectID: "local", Issue: candidate, Mode: runner.RunModeImplement}, "Done")
 			}
-			verdict, err = h.native.LatestRoundVerdict(t.Context(), item)
+			verdict, err = h.Native.LatestRoundVerdict(t.Context(), item)
 			if err != nil || verdict == nil || verdict.Action != progresscheck.RoundDone || verdict.Disposition != progresscheck.NoChangeDisposition || verdict.HeadSHA != base || verdict.AttemptID != owner.CompletionData().AttemptID || verdict.LeaseID != owner.Recovery().Lease.ID {
 				t.Fatalf("no-change completion has no verified verdict for the original claim: %+v, %v", verdict, err)
 			}

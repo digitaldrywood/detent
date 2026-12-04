@@ -24,7 +24,7 @@ import (
 )
 
 type nativeCurrentClaimRunner struct {
-	started chan nativeCompletionRun
+	started chan NativeCompletionRun
 	checked bool
 }
 
@@ -35,34 +35,34 @@ func (r *nativeCurrentClaimRunner) CheckProgress(context.Context, runner.RunRequ
 
 func (r *nativeCurrentClaimRunner) Run(ctx context.Context, req runner.RunRequest) (runner.RunResult, error) {
 	err := req.Execution.Start(ctx, tracker.NativeExecutionIdentity{Role: runner.RoleCode, Backend: "codex", Model: "test"})
-	r.started <- nativeCompletionRun{request: req, err: err}
+	r.started <- NativeCompletionRun{Request: req, Err: err}
 	<-ctx.Done()
 	return runner.RunResult{}, ctx.Err()
 }
 
 func RunNativeRetryUsesCurrentClaim(t *testing.T, factories Constructors) {
 	t.Parallel()
-	h := newNativeChangeHubConfigured(t, "In Review", []tracker.NativeState{
+	h := NewNativeChangeHubConfigured(t, "In Review", []tracker.NativeState{
 		{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress"}},
 		{Name: "In Progress", Dispatchable: true, Transitions: []string{"Done", "Todo"}},
 		{Name: "Done", Terminal: true},
-	}, true, false, hubserver.Config{InitialAdminToken: []byte(nativeChangeAdminToken)}, factories)
-	issue := h.createInProgress(t, "Retry under the admitted lease")
-	h.claim(t, issue.ID)
-	prior := h.scheduler.RunExecution(issue.ID)
+	}, true, false, hubserver.Config{InitialAdminToken: []byte(NativeChangeAdminToken)}, factories)
+	issue := h.CreateInProgress(t, "Retry under the admitted lease")
+	h.Claim(t, issue.ID)
+	prior := h.Scheduler.RunExecution(issue.ID)
 	if err := prior.Start(t.Context(), tracker.NativeExecutionIdentity{Role: runner.RoleCode, Backend: "codex", Model: "test"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := prior.Finish(t.Context(), "failed"); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.scheduler.ReleaseClaim(t.Context(), issue.ID, "failed"); err != nil {
+	if err := h.Scheduler.ReleaseClaim(t.Context(), issue.ID, "failed"); err != nil {
 		t.Fatal(err)
 	}
-	requests := fixtureClient(h.scheduler.Transport()).requests
+	requests := FixtureClient(h.Scheduler.Transport()).Requests
 	transport := requests.Load()
 	var investigations atomic.Int64
-	requests.Store(executionRoundTrip(func(request *http.Request) (*http.Response, error) {
+	requests.Store(ExecutionRoundTrip(func(request *http.Request) (*http.Response, error) {
 		if !strings.HasSuffix(request.URL.Path, "/progress") {
 			return transport.RoundTrip(request)
 		}
@@ -92,11 +92,11 @@ func RunNativeRetryUsesCurrentClaim(t *testing.T, factories Constructors) {
 		}
 		return transport.RoundTrip(request)
 	}))
-	issue = h.claim(t, issue.ID)
-	original := h.scheduler.RunExecution(issue.ID).(*ownedExecution)
-	backend := &nativeCurrentClaimRunner{started: make(chan nativeCompletionRun, 1)}
-	source := &nativeCompletionScheduling{Scheduler: h.scheduler, issue: issue, released: make(chan error, 1)}
-	orch, err := orchestrator.New(orchestrator.Config{Project: scheduler.ProjectCandidate{ID: "local"}, Policy: h.descriptor, PollInterval: time.Hour, MaxConcurrentAgents: 1, ActiveStates: []string{"Todo", "In Progress"}, TerminalStates: []string{"Done"}}, orchestrator.Dependencies{Connector: h.connector, Scheduling: source, Runner: backend, Logger: slog.New(slog.NewTextHandler(t.Output(), nil))})
+	issue = h.Claim(t, issue.ID)
+	original := h.Scheduler.RunExecution(issue.ID).(*OwnedExecution)
+	backend := &nativeCurrentClaimRunner{started: make(chan NativeCompletionRun, 1)}
+	source := &NativeCompletionScheduling{Scheduler: h.Scheduler, Issue: issue, Released: make(chan error, 1)}
+	orch, err := orchestrator.New(orchestrator.Config{Project: scheduler.ProjectCandidate{ID: "local"}, Policy: h.Descriptor, PollInterval: time.Hour, MaxConcurrentAgents: 1, ActiveStates: []string{"Todo", "In Progress"}, TerminalStates: []string{"Done"}}, orchestrator.Dependencies{Connector: h.Connector, Scheduling: source, Runner: backend, Logger: slog.New(slog.NewTextHandler(t.Output(), nil))})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,8 +114,8 @@ func RunNativeRetryUsesCurrentClaim(t *testing.T, factories Constructors) {
 	}()
 	select {
 	case started := <-backend.started:
-		if started.err != nil || started.request.Execution != original || backend.checked {
-			t.Fatalf("retry did not start on the admitted execution: check=%t error=%v", backend.checked, started.err)
+		if started.Err != nil || started.Request.Execution != original || backend.checked {
+			t.Fatalf("retry did not start on the admitted execution: check=%t error=%v", backend.checked, started.Err)
 		}
 	case <-testenv.WaitContext(t, ctx).Done():
 		t.Fatal("retry did not start")

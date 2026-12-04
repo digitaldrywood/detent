@@ -27,14 +27,14 @@ func RunNativeRuntimeCheckpointsDoNotGrowHistory(t *testing.T, factories Constru
 		view.Lease.RunDetailBatching = false
 		return construct(host, view)
 	}
-	h := newNativeChangeHubConfigured(t, "In Review", []tracker.NativeState{
+	h := NewNativeChangeHubConfigured(t, "In Review", []tracker.NativeState{
 		{Name: "In Progress", Dispatchable: true, Transitions: []string{"Done"}},
 		{Name: "Done", Terminal: true},
-	}, true, false, hubserver.Config{InitialAdminToken: []byte(nativeChangeAdminToken)}, factories)
-	issue := h.createInProgress(t, "Activity checkpoints")
+	}, true, false, hubserver.Config{InitialAdminToken: []byte(NativeChangeAdminToken)}, factories)
+	issue := h.CreateInProgress(t, "Activity checkpoints")
 	item := tracker.NativeWorkItemID(issue.ID)
-	h.claim(t, issue.ID)
-	execution := h.scheduler.RunExecution(issue.ID).(*ownedExecution)
+	h.Claim(t, issue.ID)
+	execution := h.Scheduler.RunExecution(issue.ID).(*OwnedExecution)
 	at := time.Now().UTC()
 	timing := (gate.CommandResult{Command: "make check-land", HeadSHA: strings.Repeat("a", 40), TreeSHA: strings.Repeat("b", 40), StartedAt: at, FinishedAt: at.Add(time.Second)}).PipelineTiming("worker_check_land")
 	execution.RecordPipelineTiming(timing)
@@ -50,7 +50,7 @@ func RunNativeRuntimeCheckpointsDoNotGrowHistory(t *testing.T, factories Constru
 	}
 	assertProgress := func(sequence int64, history int) tracker.NativeRuntimeEvidence {
 		t.Helper()
-		evidence, err := h.admin.RuntimeEvidence(t.Context(), item, "")
+		evidence, err := h.Admin.RuntimeEvidence(t.Context(), item, "")
 		if err != nil || evidence.Attempt == nil || evidence.Attempt.Sequence != sequence {
 			t.Fatalf("attempt=%+v, err=%v, want sequence=%d", evidence.Attempt, err, sequence)
 		}
@@ -63,7 +63,7 @@ func RunNativeRuntimeCheckpointsDoNotGrowHistory(t *testing.T, factories Constru
 		if evidence.Attempt.Runtime.GitHub == nil || evidence.Attempt.Runtime.GitHub.Scope != "native_landing" || evidence.Attempt.Runtime.GitHub.ObservedAt != at {
 			t.Fatalf("runtime update lost GitHub observation: %#v", evidence.Attempt.Runtime)
 		}
-		events, err := h.admin.History(t.Context(), item, "")
+		events, err := h.Admin.History(t.Context(), item, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -81,7 +81,7 @@ func RunNativeRuntimeCheckpointsDoNotGrowHistory(t *testing.T, factories Constru
 	for i := range 128 {
 		// Exercise normal lease renewal while writing repeated runtime checkpoints.
 		if i%16 == 0 {
-			if _, err := h.scheduler.RenewClaim(t.Context(), issue.ID, time.Now()); err != nil {
+			if _, err := h.Scheduler.RenewClaim(t.Context(), issue.ID, time.Now()); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -98,8 +98,8 @@ func RunNativeRuntimeCheckpointsDoNotGrowHistory(t *testing.T, factories Constru
 	}
 	assertProgress(5, 1)
 	profile.Spans = []workflowmetrics.ActivitySpan{{ID: "tool", Kind: "context_read", Evidence: "read_tool", StartedAt: at, Outcome: "running", Attribution: "observed_read_request"}}
-	transport := &executionTransport{next: fixtureClient(h.native.Transport()).requests.Load()}
-	fixtureClient(h.native.Transport()).requests.Store(transport)
+	transport := &ExecutionTransport{Next: FixtureClient(h.Native.Transport()).Requests.Load()}
+	FixtureClient(h.Native.Transport()).Requests.Store(transport)
 	for i := range 32 {
 		profile.Dropped = uint64(i)
 		profile.Unpaired = uint64(i)
@@ -107,7 +107,7 @@ func RunNativeRuntimeCheckpointsDoNotGrowHistory(t *testing.T, factories Constru
 			t.Fatal(err)
 		}
 		if i == 0 {
-			transport.drop.Store(true)
+			transport.Drop.Store(true)
 			if err := execution.FlushRuntime(t.Context()); err == nil {
 				t.Fatal("runtime acknowledgment loss was not injected")
 			}
@@ -144,7 +144,7 @@ func RunNativeRuntimeCheckpointsDoNotGrowHistory(t *testing.T, factories Constru
 	for i := range 128 {
 		// Exercise normal lease renewal while writing repeated runtime checkpoints.
 		if i%16 == 0 {
-			if _, err := h.scheduler.RenewClaim(t.Context(), issue.ID, time.Now()); err != nil {
+			if _, err := h.Scheduler.RenewClaim(t.Context(), issue.ID, time.Now()); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -178,26 +178,26 @@ func RunNativeRuntimeCheckpointsDoNotGrowHistory(t *testing.T, factories Constru
 	}
 	state := execution.CompletionSnapshot()
 	state.PreparedFinalization = &tracker.NativeFinalization{Error: "recorded refusal: /private/source/main.go token=private-secret " + strings.Repeat("é", 4096) + "\nprivate source content"}
-	view, ok := h.scheduler.ExecutionClaim(issue.ID)
+	view, ok := h.Scheduler.ExecutionClaim(issue.ID)
 	if !ok {
 		t.Fatal("fixture lost runtime claim")
 	}
-	saved, ok := schedulerFixtures.Load(h.scheduler)
+	saved, ok := SchedulerFixtures.Load(h.Scheduler)
 	if !ok {
 		t.Fatal("fixture lost runtime scheduler")
 	}
-	replacementHost, err := newTestScheduler(h.scheduler.Transport(), saved.(*schedulerFixture).config)
+	replacementHost, err := NewTestScheduler(h.Scheduler.Transport(), saved.(*SchedulerFixture).Config)
 	if err != nil {
 		t.Fatal(err)
 	}
-	h.scheduler = replacementHost
-	view.Source = h.scheduler.ExecutionSource("local")
-	recovered, err := factories.Recovered(h.scheduler, t.Context(), view, state)
+	h.Scheduler = replacementHost
+	view.Source = h.Scheduler.ExecutionSource("local")
+	recovered, err := factories.Recovered(h.Scheduler, t.Context(), view, state)
 	if err != nil {
 		t.Fatal(err)
 	}
-	execution = wrap(recovered, view)
-	if err := h.scheduler.RegisterExecution(t.Context(), orchestrator.SchedulingRequest{ProjectID: "local", Policy: h.descriptor}, connector.Issue{ID: issue.ID}, view, execution); err != nil {
+	execution = Wrap(recovered, view)
+	if err := h.Scheduler.RegisterExecution(t.Context(), orchestrator.SchedulingRequest{ProjectID: "local", Policy: h.Descriptor}, connector.Issue{ID: issue.ID}, view, execution); err != nil {
 		t.Fatal(err)
 	}
 	if err := execution.Finish(t.Context(), "failed"); err != nil {
@@ -216,7 +216,7 @@ func RunNativeRuntimeCheckpointsDoNotGrowHistory(t *testing.T, factories Constru
 	if evidence.Attempt.Status != "failed" || evidence.Attempt.Runtime.Activity.Status != "completed" || evidence.Attempt.Runtime.Activity.Spans[0].Outcome != "completed" {
 		t.Fatalf("final activity=%+v", evidence.Attempt)
 	}
-	final, err := h.admin.History(t.Context(), item, "")
+	final, err := h.Admin.History(t.Context(), item, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -247,18 +247,18 @@ func RunNativeAttemptTerminalActivityReceipts(t *testing.T, factories Constructo
 		{name: "merge", outcome: "failed", duration: 20 * time.Second, merge: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			h := newNativeChangeHubConfigured(t, "In Review", []tracker.NativeState{
+			h := NewNativeChangeHubConfigured(t, "In Review", []tracker.NativeState{
 				{Name: "In Progress", Dispatchable: true, Transitions: []string{"Done"}},
 				{Name: "Done", Terminal: true},
-			}, true, false, hubserver.Config{InitialAdminToken: []byte(nativeChangeAdminToken)}, factories)
-			issue := h.createInProgress(t, tt.name)
-			h.claim(t, issue.ID)
-			execution := h.scheduler.RunExecution(issue.ID).(*ownedExecution)
+			}, true, false, hubserver.Config{InitialAdminToken: []byte(NativeChangeAdminToken)}, factories)
+			issue := h.CreateInProgress(t, tt.name)
+			h.Claim(t, issue.ID)
+			execution := h.Scheduler.RunExecution(issue.ID).(*OwnedExecution)
 			at := time.Now().UTC().Add(-time.Minute)
 			clock := at
-			SetSchedulerNow(h.scheduler, clock)
+			SetSchedulerNow(h.Scheduler, clock)
 			if tt.preProvider {
-				before, err := h.admin.RuntimeEvidence(t.Context(), tracker.NativeWorkItemID(issue.ID), "")
+				before, err := h.Admin.RuntimeEvidence(t.Context(), tracker.NativeWorkItemID(issue.ID), "")
 				if err != nil || before.Attempt != nil {
 					t.Fatalf("no-attempt evidence=%+v err=%v", before, err)
 				}
@@ -283,14 +283,14 @@ func RunNativeAttemptTerminalActivityReceipts(t *testing.T, factories Constructo
 				t.Fatal(err)
 			}
 			clock = at.Add(tt.duration)
-			SetSchedulerNow(h.scheduler, clock)
+			SetSchedulerNow(h.Scheduler, clock)
 			if tt.olderHub {
-				fixtureWithoutFeature(t, execution.claim.source.NativeClient(), tracker.NativePreProviderFailureCapability)
+				fixtureWithoutFeature(t, execution.Claim.Source.NativeClient(), tracker.NativePreProviderFailureCapability)
 			}
 			if err := execution.Finish(t.Context(), tt.outcome); err != nil {
 				t.Fatal(err)
 			}
-			evidence, err := h.admin.RuntimeEvidence(t.Context(), tracker.NativeWorkItemID(issue.ID), "")
+			evidence, err := h.Admin.RuntimeEvidence(t.Context(), tracker.NativeWorkItemID(issue.ID), "")
 			if tt.olderHub {
 				if err != nil || evidence.Attempt != nil || !slices.Contains(evidence.Unavailable, "native_attempt") {
 					t.Fatalf("older Hub fabricated setup history: %+v err=%v", evidence, err)
@@ -335,14 +335,14 @@ func RunNativeAttemptTerminalActivityReceipts(t *testing.T, factories Constructo
 func fixtureWithoutFeature(t testing.TB, native *NativeClient, feature string) {
 	t.Helper()
 	client := native.Transport()
-	fixture := fixtureClient(client)
-	next := fixture.requests.Load()
-	fixture.requests.Store(executionRoundTrip(func(request *http.Request) (*http.Response, error) {
+	fixture := FixtureClient(client)
+	next := fixture.Requests.Load()
+	fixture.Requests.Store(ExecutionRoundTrip(func(request *http.Request) (*http.Response, error) {
 		response, err := next.RoundTrip(request)
 		if err != nil || response == nil || !strings.HasSuffix(request.URL.Path, "/capabilities") {
 			return response, err
 		}
-		var capabilities nativeCapabilities
+		var capabilities NativeCapabilities
 		if err := json.NewDecoder(response.Body).Decode(&capabilities); err != nil {
 			return nil, err
 		}
@@ -361,5 +361,5 @@ func fixtureWithoutFeature(t testing.TB, native *NativeClient, feature string) {
 		return response, nil
 	}))
 	native.ApplyHeartbeatChanges(nil)
-	fixture.offset.Add(int64(2 * time.Hour))
+	fixture.Offset.Add(int64(2 * time.Hour))
 }

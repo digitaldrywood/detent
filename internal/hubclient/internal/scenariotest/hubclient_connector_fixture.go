@@ -9,22 +9,22 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-type hubclientFixtureConnector struct {
+type HubclientFixtureConnector struct {
 	*NativeConnector
 	admin              *NativeClient
-	worker             *NativeConnector
-	afterCurrentReview func(context.Context, string)
+	Worker             *NativeConnector
+	AfterCurrentReview func(context.Context, string)
 }
 
-func (c *hubclientFixtureConnector) UpdateIssueState(ctx context.Context, id, state string) error {
+func (c *HubclientFixtureConnector) UpdateIssueState(ctx context.Context, id, state string) error {
 	reason := strings.ReplaceAll(connector.LaneTransitionReasonDetail(ctx), " ", "_")
 	if reason == "recorded_blocker_recovery" || reason == "dependency_auto_unblock" {
-		return c.worker.SetIntakeIssueState(ctx, id, state)
+		return c.Worker.SetIntakeIssueState(ctx, id, state)
 	}
 	mutation := tracker.MutationForContext(ctx, api.NativeMutationKey().IdempotencyKey)
-	mutation = c.worker.NativeClient().FencedMutation(ctx, tracker.NativeWorkItemID(id), mutation)
+	mutation = c.Worker.NativeClient().FencedMutation(ctx, tracker.NativeWorkItemID(id), mutation)
 	if mutation.LeaseID != "" {
-		return c.worker.SetIntakeIssueState(ctx, id, state)
+		return c.Worker.SetIntakeIssueState(ctx, id, state)
 	}
 	item, err := c.admin.Issue(ctx, tracker.NativeWorkItemID(id))
 	if err != nil || item.State == state {
@@ -34,10 +34,10 @@ func (c *hubclientFixtureConnector) UpdateIssueState(ctx context.Context, id, st
 	return err
 }
 
-func (c *hubclientFixtureConnector) ReadChangeReview(ctx context.Context, id, change, version, head string) (connector.ChangeReview, error) {
+func (c *HubclientFixtureConnector) ReadChangeReview(ctx context.Context, id, change, version, head string) (connector.ChangeReview, error) {
 	review, err := c.NativeConnector.ReadChangeReview(ctx, id, change, version, head)
-	if err == nil && review.Current && c.afterCurrentReview != nil {
-		c.afterCurrentReview(ctx, id)
+	if err == nil && review.Current && c.AfterCurrentReview != nil {
+		c.AfterCurrentReview(ctx, id)
 	}
 	return review, err
 }

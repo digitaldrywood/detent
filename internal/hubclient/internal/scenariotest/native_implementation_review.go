@@ -23,7 +23,7 @@ import (
 )
 
 func RunNativeImplementationReviewIsRecordedSeparately(t *testing.T, factories Constructors) {
-	repositoryRootOnce.Do(func() { nativeChangeFixtureRoot = os.Getenv("TMPDIR") })
+	RepositoryRootOnce.Do(func() { NativeChangeFixtureRoot = os.Getenv("TMPDIR") })
 	t.Parallel()
 	for _, test := range []struct {
 		name              string
@@ -56,34 +56,34 @@ func RunNativeImplementationReviewIsRecordedSeparately(t *testing.T, factories C
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			var h *nativeChangeHub
+			var h *NativeChangeHub
 			if test.technicalResume {
-				h = newPlannerHub(t, "In Review", []tracker.NativeState{{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress", "Done"}}, {Name: "In Progress", Dispatchable: true, Transitions: []string{"Blocked", "In Review", "Done"}}, {Name: "Blocked", Transitions: []string{"In Progress"}}, {Name: "In Review", Transitions: []string{"In Progress", "Done"}}, {Name: "Done", Terminal: true}}, factories)
+				h = NewPlannerHub(t, "In Review", []tracker.NativeState{{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress", "Done"}}, {Name: "In Progress", Dispatchable: true, Transitions: []string{"Blocked", "In Review", "Done"}}, {Name: "Blocked", Transitions: []string{"In Progress"}}, {Name: "In Review", Transitions: []string{"In Progress", "Done"}}, {Name: "Done", Terminal: true}}, factories)
 			} else {
-				h = newPlannerHub(t, "In Review", []tracker.NativeState{{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress", "Done"}}, {Name: "In Progress", Dispatchable: true, Transitions: []string{"In Review", "Done", "Todo"}}, {Name: "In Review", Transitions: []string{"In Progress", "Done"}}, {Name: "Done", Terminal: true, Transitions: []string{"Todo"}}}, factories)
+				h = NewPlannerHub(t, "In Review", []tracker.NativeState{{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress", "Done"}}, {Name: "In Progress", Dispatchable: true, Transitions: []string{"In Review", "Done", "Todo"}}, {Name: "In Review", Transitions: []string{"In Progress", "Done"}}, {Name: "Done", Terminal: true, Transitions: []string{"Todo"}}}, factories)
 			}
-			next := h.descriptor
+			next := h.Descriptor
 			next.Gates.AutomatedReview = gate.AutomatedReviewRequired
 			next.Gates.Validator = test.validator
 			next = next.WithID()
-			if _, err := h.admin.ApproveProjectPolicy(t.Context(), policy.Change{ExpectedID: h.descriptor.ID, Policy: next}); err != nil {
+			if _, err := h.Admin.ApproveProjectPolicy(t.Context(), policy.Change{ExpectedID: h.Descriptor.ID, Policy: next}); err != nil {
 				t.Fatal(err)
 			}
-			h.descriptor = next
-			issue := h.createInProgress(t, "Review source before acceptance")
-			h.claim(t, issue.ID)
-			execution := h.scheduler.RunExecution(issue.ID)
+			h.Descriptor = next
+			issue := h.CreateInProgress(t, "Review source before acceptance")
+			h.Claim(t, issue.ID)
+			execution := h.Scheduler.RunExecution(issue.ID)
 			ctx, stop, err := execution.Guard(t.Context())
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer stop()
-			head := nativeChangeFixtureHead("c")
-			execution.(runner.DiffExecution).SetDiffSource(nativeChangeDiff(head, "README.md"))
+			head := NativeChangeFixtureHead("c")
+			execution.(runner.DiffExecution).SetDiffSource(NativeChangeDiff(head, "README.md"))
 			execution.(runner.ChangeSourceExecution).SetChangeSource(func(ctx context.Context, base, head string) (tracker.ChangeSourceCapture, error) {
-				return nativeChangeSourceFixture(ctx, t, base, head), nil
+				return NativeChangeSourceFixture(ctx, t, base, head), nil
 			})
-			execution.(runner.RepositoryExecution).SetRepository(nativeChangeRepository)
+			execution.(runner.RepositoryExecution).SetRepository(NativeChangeRepository)
 			if err := execution.Start(ctx, tracker.NativeExecutionIdentity{Role: runner.RoleCode, Backend: "codex", Model: "test"}); err != nil {
 				t.Fatal(err)
 			}
@@ -115,9 +115,9 @@ func RunNativeImplementationReviewIsRecordedSeparately(t *testing.T, factories C
 				t.Fatal("moved review head was recorded")
 			}
 			if test.summaryFailure {
-				next := fixtureClient(h.native.Transport()).requests.Load()
+				next := FixtureClient(h.Native.Transport()).Requests.Load()
 				posted := false
-				fixtureClient(h.native.Transport()).requests.Store(executionRoundTrip(func(request *http.Request) (*http.Response, error) {
+				FixtureClient(h.Native.Transport()).Requests.Store(ExecutionRoundTrip(func(request *http.Request) (*http.Response, error) {
 					if posted && request.Method == http.MethodGet && strings.Contains(request.URL.Path, "/changes/") {
 						return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("summary unavailable")), Request: request}, nil
 					}
@@ -128,7 +128,7 @@ func RunNativeImplementationReviewIsRecordedSeparately(t *testing.T, factories C
 					return response, err
 				}))
 				err = reviewer.RecordReview(ctx, result)
-				fixtureClient(h.native.Transport()).requests.Store(next)
+				FixtureClient(h.Native.Transport()).Requests.Store(next)
 				if !posted || (err != nil) != (test.verdict == "pass") {
 					t.Fatalf("acknowledged review summary failure mishandled: posted=%v error=%v", posted, err)
 				}
@@ -136,7 +136,7 @@ func RunNativeImplementationReviewIsRecordedSeparately(t *testing.T, factories C
 				t.Fatal(err)
 			}
 			change := execution.(runner.ChangeExecution).NativeChange()
-			detail, err := h.admin.RuntimeChange(ctx, tracker.NativeWorkItemID(issue.ID), change.ChangeID)
+			detail, err := h.Admin.RuntimeChange(ctx, tracker.NativeWorkItemID(issue.ID), change.ChangeID)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -156,7 +156,7 @@ func RunNativeImplementationReviewIsRecordedSeparately(t *testing.T, factories C
 			}
 			if test.feedback != "" {
 				if test.feedback == "bot" {
-					if _, err := h.native.CreateComment(ctx, tracker.NativeWorkItemID(issue.ID), tracker.CreateComment{Mutation: api.NativeMutationKey(), Body: "Latest bot completion: source complete."}); err != nil {
+					if _, err := h.Native.CreateComment(ctx, tracker.NativeWorkItemID(issue.ID), tracker.CreateComment{Mutation: api.NativeMutationKey(), Body: "Latest bot completion: source complete."}); err != nil {
 						t.Fatal(err)
 					}
 				} else {
@@ -165,8 +165,8 @@ func RunNativeImplementationReviewIsRecordedSeparately(t *testing.T, factories C
 						comment.VersionID = "version_previous"
 						comment.CreatedAt = comment.CreatedAt.Add(time.Hour)
 					}
-					next := fixtureClient(h.native.Transport()).requests.Load()
-					fixtureClient(h.native.Transport()).requests.Store(executionRoundTrip(func(request *http.Request) (*http.Response, error) {
+					next := FixtureClient(h.Native.Transport()).Requests.Load()
+					FixtureClient(h.Native.Transport()).Requests.Store(ExecutionRoundTrip(func(request *http.Request) (*http.Response, error) {
 						response, err := next.RoundTrip(request)
 						if err == nil && request.Method == http.MethodGet && strings.Contains(request.URL.Path, "/changes/") && response.StatusCode == http.StatusOK {
 							var current operatortool.ChangeResult
@@ -183,7 +183,7 @@ func RunNativeImplementationReviewIsRecordedSeparately(t *testing.T, factories C
 						}
 						return response, err
 					}))
-					t.Cleanup(func() { fixtureClient(h.native.Transport()).requests.Store(next) })
+					t.Cleanup(func() { FixtureClient(h.Native.Transport()).Requests.Store(next) })
 				}
 				fresh, err := reviewer.ReviewVersion(ctx)
 				wantFresh := test.feedback == "equal" || test.verdict == "wait"
@@ -199,60 +199,60 @@ func RunNativeImplementationReviewIsRecordedSeparately(t *testing.T, factories C
 				return
 			}
 			if test.technicalResume {
-				if err := h.connector.UpdateIssueState(ctx, issue.ID, "Blocked"); err != nil {
+				if err := h.Connector.UpdateIssueState(ctx, issue.ID, "Blocked"); err != nil {
 					t.Fatal(err)
 				}
-				if err := h.scheduler.ReleaseClaim(t.Context(), issue.ID, "completed"); err != nil {
+				if err := h.Scheduler.ReleaseClaim(t.Context(), issue.ID, "completed"); err != nil {
 					t.Fatal(err)
 				}
-				if got := h.candidates(t); len(got) != 0 {
+				if got := h.Candidates(t); len(got) != 0 {
 					t.Fatalf("technical hold redispatched: %+v", got)
 				}
-				other := h.createInProgress(t, "Independent ready work")
-				h.claim(t, other.ID)
-				otherExecution := h.scheduler.RunExecution(other.ID)
+				other := h.CreateInProgress(t, "Independent ready work")
+				h.Claim(t, other.ID)
+				otherExecution := h.Scheduler.RunExecution(other.ID)
 				if err := otherExecution.Start(t.Context(), tracker.NativeExecutionIdentity{Role: runner.RoleCode, Backend: "codex", Model: "test"}); err != nil {
 					t.Fatal(err)
 				}
 				if err := otherExecution.Finish(t.Context(), "cancelled"); err != nil {
 					t.Fatal(err)
 				}
-				if err := h.connector.UpdateIssueState(t.Context(), other.ID, "Done"); err != nil {
+				if err := h.Connector.UpdateIssueState(t.Context(), other.ID, "Done"); err != nil {
 					t.Fatal(err)
 				}
-				if err := h.scheduler.ReleaseClaim(t.Context(), other.ID, "completed"); err != nil {
+				if err := h.Scheduler.ReleaseClaim(t.Context(), other.ID, "completed"); err != nil {
 					t.Fatal(err)
 				}
-				current, err := h.admin.Issue(t.Context(), tracker.NativeWorkItemID(issue.ID))
+				current, err := h.Admin.Issue(t.Context(), tracker.NativeWorkItemID(issue.ID))
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err := h.admin.CreateComment(t.Context(), current.WorkItemID, tracker.CreateComment{Mutation: api.NativeMutationKey(), Body: "Unrelated context must preserve the technical hold."}); err != nil {
+				if _, err := h.Admin.CreateComment(t.Context(), current.WorkItemID, tracker.CreateComment{Mutation: api.NativeMutationKey(), Body: "Unrelated context must preserve the technical hold."}); err != nil {
 					t.Fatal(err)
 				}
-				h.restart()
-				if got := h.candidates(t); len(got) != 0 {
+				h.Restart()
+				if got := h.Candidates(t); len(got) != 0 {
 					t.Fatalf("restart or comment redispatched held review: %+v", got)
 				}
 				wrong := tracker.Transition{Mutation: api.NativeMutationKey(), ExpectedRevision: current.Revision - 1, State: "In Progress", Reason: "user_requested"}
-				if _, err := h.admin.Transition(t.Context(), current.WorkItemID, wrong); err == nil {
+				if _, err := h.Admin.Transition(t.Context(), current.WorkItemID, wrong); err == nil {
 					t.Fatal("stale operator revision resumed review")
 				}
-				if _, err := h.admin.Transition(t.Context(), current.WorkItemID, tracker.Transition{Mutation: api.NativeMutationKey(), ExpectedRevision: current.Revision, State: "In Progress", Reason: "user_requested"}); err != nil {
+				if _, err := h.Admin.Transition(t.Context(), current.WorkItemID, tracker.Transition{Mutation: api.NativeMutationKey(), ExpectedRevision: current.Revision, State: "In Progress", Reason: "user_requested"}); err != nil {
 					t.Fatal(err)
 				}
-				h.claim(t, issue.ID)
-				execution = h.scheduler.RunExecution(issue.ID)
+				h.Claim(t, issue.ID)
+				execution = h.Scheduler.RunExecution(issue.ID)
 				ctx, stop, err = execution.Guard(t.Context())
 				if err != nil {
 					t.Fatal(err)
 				}
 				defer stop()
-				execution.(runner.DiffExecution).SetDiffSource(nativeChangeDiff(head, "README.md"))
+				execution.(runner.DiffExecution).SetDiffSource(NativeChangeDiff(head, "README.md"))
 				execution.(runner.ChangeSourceExecution).SetChangeSource(func(ctx context.Context, base, head string) (tracker.ChangeSourceCapture, error) {
-					return nativeChangeSourceFixture(ctx, t, base, head), nil
+					return NativeChangeSourceFixture(ctx, t, base, head), nil
 				})
-				execution.(runner.RepositoryExecution).SetRepository(nativeChangeRepository)
+				execution.(runner.RepositoryExecution).SetRepository(NativeChangeRepository)
 				if err := execution.Start(ctx, tracker.NativeExecutionIdentity{Role: runner.RoleCode, Backend: "codex", Model: "test"}); err != nil {
 					t.Fatal(err)
 				}
@@ -296,7 +296,7 @@ func RunNativeImplementationReviewIsRecordedSeparately(t *testing.T, factories C
 					if err := validator.RecordValidator(ctx, result); !errors.As(err, &rejection) || rejection.Rejection == nil || rejection.Rejection.Category != "acceptance_validation" || rejection.Rejection.Field != "validator.session_id" {
 						t.Fatalf("source-review session could also authorize acceptance: %v", err)
 					}
-					remote, _ := nativeSSHExecution(t, ctx, execution, t.TempDir())
+					remote, _ := NativeSSHExecution(t, ctx, execution, t.TempDir())
 					err = remote.(runner.NativeValidatorExecution).RecordValidator(ctx, result)
 					var carrier interface {
 						NativeTerminalFailure() tracker.NativeTerminalFailure
@@ -320,7 +320,7 @@ func RunNativeImplementationReviewIsRecordedSeparately(t *testing.T, factories C
 						if err := validator.RecordValidator(ctx, result); err != nil {
 							t.Fatal(err)
 						}
-						detail, err := h.admin.RuntimeChange(ctx, tracker.NativeWorkItemID(issue.ID), change.ChangeID)
+						detail, err := h.Admin.RuntimeChange(ctx, tracker.NativeWorkItemID(issue.ID), change.ChangeID)
 						completion := execution.(runner.ChangeExecution).NativeChange()
 						if err != nil || len(detail.Reviews) != 2 || detail.Reviews[1].Decision != "commented" || completion.Validator == nil || completion.Validator.Verdict != gate.ValidatorVerdictWait || !reflect.DeepEqual(completion.Validator.UnsatisfiableCriteria(), []string{"Complete the requested work."}) || completion.Reviewed {
 							t.Fatalf("unsatisfiable publication lost wait or criterion class: reviews=%+v completion=%+v error=%v", detail.Reviews, completion, err)
@@ -351,8 +351,8 @@ func RunNativeImplementationReviewIsRecordedSeparately(t *testing.T, factories C
 					publicationCtx, cancelPublication := context.WithCancel(ctx)
 					defer cancelPublication()
 					if test.acceptanceFailure != "" {
-						transport := fixtureClient(h.native.Transport()).requests.Load()
-						fixtureClient(h.native.Transport()).requests.Store(executionRoundTrip(func(request *http.Request) (*http.Response, error) {
+						transport := FixtureClient(h.Native.Transport()).Requests.Load()
+						FixtureClient(h.Native.Transport()).Requests.Store(ExecutionRoundTrip(func(request *http.Request) (*http.Response, error) {
 							if publicationCalls > 0 && request.Method == http.MethodGet && strings.HasSuffix(request.URL.Path, "/"+change.ChangeID) {
 								reconciliationReads++
 								if test.acceptanceFailure == "unreadable" {
@@ -429,7 +429,7 @@ func RunNativeImplementationReviewIsRecordedSeparately(t *testing.T, factories C
 						t.Fatalf("independent acceptance retry was refused: %v", publicationErr)
 					}
 					if test.technicalResume {
-						detail, err := h.admin.RuntimeChange(ctx, tracker.NativeWorkItemID(issue.ID), change.ChangeID)
+						detail, err := h.Admin.RuntimeChange(ctx, tracker.NativeWorkItemID(issue.ID), change.ChangeID)
 						if err != nil || detail.Change.CurrentVersion != input.Version.ID || detail.Summary.Status != "reviewed" || len(detail.Reviews) != 4 {
 							t.Fatalf("resumed review did not retain ordered authority: %+v, %v", detail.Summary, err)
 						}

@@ -19,37 +19,37 @@ import (
 
 func OpenPlannerAdmission(t *testing.T, factories Constructors, reports func() ([]providercapacity.Report, error)) (policy.Descriptor, *Scheduler, *Scheduler, func(string) string, *NativeClient) {
 	t.Helper()
-	h := newPlannerHub(t, "Human Review", hubserverPlanStates(), factories)
-	previous := h.descriptor.ID
-	h.descriptor.Gates.PlanEnabled, h.descriptor.Gates.PlanReview = true, gate.PlanReviewAutomated
-	h.descriptor = h.descriptor.WithID()
-	if _, err := h.admin.ApproveProjectPolicy(t.Context(), policy.Change{ExpectedID: previous, Policy: h.descriptor}); err != nil {
+	h := NewPlannerHub(t, "Human Review", hubserverPlanStates(), factories)
+	previous := h.Descriptor.ID
+	h.Descriptor.Gates.PlanEnabled, h.Descriptor.Gates.PlanReview = true, gate.PlanReviewAutomated
+	h.Descriptor = h.Descriptor.WithID()
+	if _, err := h.Admin.ApproveProjectPolicy(t.Context(), policy.Change{ExpectedID: previous, Policy: h.Descriptor}); err != nil {
 		t.Fatal(err)
 	}
-	base, _ := schedulerFixtures.Load(h.scheduler)
-	cfg := base.(*schedulerFixture).config
+	base, _ := SchedulerFixtures.Load(h.Scheduler)
+	cfg := base.(*SchedulerFixture).Config
 	cfg.ProviderReports = reports
-	local, err := newTestScheduler(h.native.Transport(), cfg)
+	local, err := NewTestScheduler(h.Native.Transport(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	competitor := h.otherWorker(t)
+	competitor := h.OtherWorker(t)
 	identity, err := competitor.Transport().RunnerIdentity(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
 	cfg.Machine.ID, cfg.Machine.Hostname = identity.MachineID, "competing-worker"
-	other, err := newTestScheduler(competitor.Transport(), cfg)
+	other, err := NewTestScheduler(competitor.Transport(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	create := func(title string) string {
 		t.Helper()
-		issue := createIndependentNativeIssue(t, h.admin, tracker.CreateIssue{Mutation: api.NativeMutationKey(), Title: title, Body: title + "." + issueContractTestSections, State: "Todo"})
-		confirmIssueContract(t, h.admin, string(issue.WorkItemID))
+		issue := CreateIndependentNativeIssue(t, h.Admin, tracker.CreateIssue{Mutation: api.NativeMutationKey(), Title: title, Body: title + "." + IssueContractTestSections, State: "Todo"})
+		ConfirmIssueContract(t, h.Admin, string(issue.WorkItemID))
 		return string(issue.WorkItemID)
 	}
-	return h.descriptor, local, other, create, h.admin
+	return h.Descriptor, local, other, create, h.Admin
 }
 
 func hubserverPlanStates() []tracker.NativeState {
@@ -73,9 +73,9 @@ func assertSetupRefusalReceipt(t *testing.T, attempts []tracker.NativeAttempt) {
 	}
 }
 
-func assertInstanceRecoveryRetry(t *testing.T, h *nativeChangeHub, orch *orchestrator.Orchestrator, issueID string) {
+func assertInstanceRecoveryRetry(t *testing.T, h *NativeChangeHub, orch *orchestrator.Orchestrator, issueID string) {
 	t.Helper()
-	if candidates := h.candidates(t); len(candidates) != 1 || candidates[0].ID != issueID {
+	if candidates := h.Candidates(t); len(candidates) != 1 || candidates[0].ID != issueID {
 		t.Errorf("instance recovery refusal not reclaimable in its lane: candidates=%d", len(candidates))
 	}
 	testenv.WaitUntil(t, t.Context(), func() error {
@@ -95,14 +95,14 @@ func assertInstanceRecoveryRetry(t *testing.T, h *nativeChangeHub, orch *orchest
 	}
 }
 
-func newPlannerHub(t *testing.T, review string, states []tracker.NativeState, factories Constructors, repositoryBackend ...hubserver.ReconcileBackend) *nativeChangeHub {
+func NewPlannerHub(t *testing.T, review string, states []tracker.NativeState, factories Constructors, repositoryBackend ...hubserver.ReconcileBackend) *NativeChangeHub {
 	t.Helper()
-	return newNativeChangeHubConfigured(t, review, states, true, false, hubserver.Config{InitialAdminToken: []byte(nativeChangeAdminToken), Conversation: &hubserver.ConversationConfig{Enabled: true}}, factories, repositoryBackend...)
+	return NewNativeChangeHubConfigured(t, review, states, true, false, hubserver.Config{InitialAdminToken: []byte(NativeChangeAdminToken), Conversation: &hubserver.ConversationConfig{Enabled: true}}, factories, repositoryBackend...)
 }
 
-func nativeChangeDiff(head string, files ...string) runner.AttemptDiffSource {
+func NativeChangeDiff(head string, files ...string) runner.AttemptDiffSource {
 	return func(context.Context) (tracker.AttemptDiffRequest, bool) {
-		request := tracker.AttemptDiffRequest{BaseSHA: nativeChangeFixtureHead("a"), HeadSHA: head, Files: []tracker.AttemptDiffFile{}, CommitBound: true}
+		request := tracker.AttemptDiffRequest{BaseSHA: NativeChangeFixtureHead("a"), HeadSHA: head, Files: []tracker.AttemptDiffFile{}, CommitBound: true}
 		for _, file := range files {
 			request.Files = append(request.Files, tracker.AttemptDiffFile{Path: file, Status: tracker.DiffStatusModified, Additions: 1, Patch: "@@ -1 +1 @@"})
 		}

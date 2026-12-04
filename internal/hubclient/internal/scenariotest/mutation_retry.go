@@ -16,13 +16,13 @@ import (
 // These are application effects persisted in native_commands, not a transport
 // dedup map. The lost response occurs after the real hub commits the resource.
 func RunNativeMutationRetryAfterResponseLoss(t *testing.T) {
-	h := newScenarioHub(t, Constructors{})
+	h := NewScenarioHub(t, Constructors{})
 	var drop atomic.Bool
-	original := fixtureClient(h.admin.Transport()).requests.Load()
+	original := FixtureClient(h.Admin.Transport()).Requests.Load()
 	if original == nil {
 		original = http.DefaultTransport
 	}
-	fixtureClient(h.admin.Transport()).requests.Store(executionRoundTrip(func(req *http.Request) (*http.Response, error) {
+	FixtureClient(h.Admin.Transport()).Requests.Store(ExecutionRoundTrip(func(req *http.Request) (*http.Response, error) {
 		response, err := original.RoundTrip(req)
 		if err == nil && req.Method == http.MethodPost && drop.Swap(false) {
 			if err := response.Body.Close(); err != nil {
@@ -32,23 +32,23 @@ func RunNativeMutationRetryAfterResponseLoss(t *testing.T) {
 		}
 		return response, err
 	}))
-	source, err := NewNativeConnector(h.admin)
+	source, err := NewNativeConnector(h.Admin)
 	if err != nil {
 		t.Fatal(err)
 	}
-	metadata := mutation.Metadata{PrincipalID: "operator", OrganizationID: string(h.organization), ProjectID: string(h.project), Action: "file_issue", Source: "mcp", Confirmation: "none", CorrelationID: "first-call"}
+	metadata := mutation.Metadata{PrincipalID: "operator", OrganizationID: string(h.Organization), ProjectID: string(h.Project), Action: "file_issue", Source: "mcp", Confirmation: "none", CorrelationID: "first-call"}
 	metadata, err = metadata.Bind("reconnect-key", map[string]string{"title": "issue", "body": "sensitive-body-sentinel"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx := mutation.WithContext(t.Context(), metadata)
 	drop.Store(true)
-	draft := connector.IssueDraft{Title: "issue", Body: "sensitive-body-sentinel" + issueContractTestSections}
+	draft := connector.IssueDraft{Title: "issue", Body: "sensitive-body-sentinel" + IssueContractTestSections}
 	if _, err := source.CreateIssue(ctx, draft); err == nil {
 		t.Fatal("response loss not injected")
 	}
 	// Reconstruct the adapter, retaining business identity while correlation changes.
-	source, err = NewNativeConnector(h.admin)
+	source, err = NewNativeConnector(h.Admin)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,7 +68,7 @@ func RunNativeMutationRetryAfterResponseLoss(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	issues, err := h.admin.Issues(t.Context(), nil)
+	issues, err := h.Admin.Issues(t.Context(), nil)
 	if err != nil || len(issues.Items) != 1 {
 		t.Fatalf("duplicate issues=%+v %v", issues, err)
 	}
@@ -96,7 +96,7 @@ func RunNativeMutationRetryAfterResponseLoss(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	comments, err := h.admin.Comments(t.Context(), tracker.NativeWorkItemID(issue.ID), "")
+	comments, err := h.Admin.Comments(t.Context(), tracker.NativeWorkItemID(issue.ID), "")
 	if err != nil || len(comments.Items) != 1 {
 		t.Fatalf("duplicate comments=%+v %v", comments, err)
 	}
@@ -105,9 +105,9 @@ func RunNativeMutationRetryAfterResponseLoss(t *testing.T) {
 	}
 	// Revocation/grant checks still precede a durable replay.
 	ctx = mutation.WithContext(t.Context(), issueMetadata)
-	adminFixture := fixtureClient(h.admin.Transport())
+	adminFixture := FixtureClient(h.Admin.Transport())
 	adminFixture.mu.Lock()
-	adminFixture.config.TokenSource = func() string { return "revoked-credential-sentinel" }
+	adminFixture.Config.TokenSource = func() string { return "revoked-credential-sentinel" }
 	adminFixture.mu.Unlock()
 	if _, err := source.CreateIssue(ctx, draft); err == nil {
 		t.Fatal("replay ignored current authority")

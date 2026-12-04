@@ -25,7 +25,7 @@ import (
 )
 
 type sourceRepairAgent struct {
-	committingAgent
+	CommittingAgent
 	auditRework    bool
 	requests       []runner.AgentTurnRequest
 	workspaceHooks *sourceLoopWorkspace
@@ -91,11 +91,11 @@ func (a *sourceRepairAgent) RunTurnWithTools(ctx context.Context, request runner
 		switch {
 		case index < len(a.roundChoices):
 			body = a.roundChoices[index]
-		case a.deadlineRound != "" && a.writableCalls == 0:
+		case a.deadlineRound != "" && a.WritableCalls == 0:
 			body = fmt.Sprintf(`{"action":"continue","next_phase":"implement","reason":"Fixture evaluated the timed-out round %d."}`, a.roundVerdicts)
 		case strings.Contains(request.Prompt, "\nPhase: merge\n"):
 			body = `{"action":"done","reason":"The reviewed source landed."}`
-		case a.validator == "pass" && (!a.gateRepair || index != 0) && (!a.auditRework || index != 0) && a.sourceVerdict != "rework":
+		case a.Validator == "pass" && (!a.gateRepair || index != 0) && (!a.auditRework || index != 0) && a.SourceVerdict != "rework":
 			body = `{"action":"continue","next_phase":"merge","reason":"The independent checks passed for the current source."}`
 		}
 		return runner.AgentTurnResult{}, update(runner.AgentUpdate{Type: runner.AgentUpdateMessageDelta, Delta: body})
@@ -105,7 +105,7 @@ func (a *sourceRepairAgent) RunTurnWithTools(ctx context.Context, request runner
 		return runner.AgentTurnResult{}, errors.New("source workspace hooks ran outside the enclosing execution lifecycle")
 	}
 	review := strings.Contains(request.Prompt, "Detent validator-agent") || strings.Contains(request.Prompt, "independent Detent implementation reviewer")
-	if !review && a.deadlineRound != "" && a.writableCalls == 0 {
+	if !review && a.deadlineRound != "" && a.WritableCalls == 0 {
 		if a.oldWait != nil {
 			if alive, err := procgroup.Alive(a.oldWriter); alive || err != nil {
 				return runner.AgentTurnResult{}, fmt.Errorf("replacement started while the prior writer could still run: alive=%t error=%v", alive, err)
@@ -173,16 +173,16 @@ func (a *sourceRepairAgent) RunTurnWithTools(ctx context.Context, request runner
 			return runner.AgentTurnResult{}, fmt.Errorf("stage the reviewed edits: %w: %s", err, output)
 		}
 	}
-	if review && (!request.ReadOnly || request.Workspace != a.workspace) {
+	if review && (!request.ReadOnly || request.Workspace != a.Workspace) {
 		return runner.AgentTurnResult{}, errors.New("independent reviewer did not receive the retained source with read-only access")
 	}
 	if strings.Contains(request.Prompt, "Detent's independent security auditor") {
-		a.calls++
-		if request.Resume.ThreadID != "" || request.Resume.SessionID != "" || request.Workspace == a.workspace {
+		a.Calls++
+		if request.Resume.ThreadID != "" || request.Resume.SessionID != "" || request.Workspace == a.Workspace {
 			return runner.AgentTurnResult{}, errors.New("audit reused implementer session or workspace")
 		}
 		body := `{"verdict":"pass","summary":"Checked security","findings":[]}`
-		if a.writableCalls == 1 && a.auditRework {
+		if a.WritableCalls == 1 && a.auditRework {
 			body = `{"verdict":"fail","summary":"Checked authorization","findings":[{"id":"auth","certainty":"confirmed","severity":"p1","body":"Missing authorization","status":"unresolved"}]}`
 		}
 		if err := update(runner.AgentUpdate{Type: runner.AgentUpdateProcessStarted, WorkerProcess: procgroup.Identity{PID: 1 << 30, GroupID: 1 << 30, StartedAt: time.Now()}}); err != nil {
@@ -193,8 +193,8 @@ func (a *sourceRepairAgent) RunTurnWithTools(ctx context.Context, request runner
 		}
 		return runner.AgentTurnResult{ThreadID: "thread-audit", TurnID: "audit-turn", AuthenticationMode: "api_key"}, nil
 	}
-	if !review && a.writableCalls > 0 {
-		if request.Workspace != a.workspace || request.Resume.ThreadID != "thread-native" ||
+	if !review && a.WritableCalls > 0 {
+		if request.Workspace != a.Workspace || request.Resume.ThreadID != "thread-native" ||
 			(!strings.Contains(request.Prompt, "Checked") && !strings.Contains(request.Prompt, "Exercise the missing acceptance case.") && (!a.gateRepair || !strings.Contains(request.Prompt, "repair required"))) {
 			return runner.AgentTurnResult{}, errors.New("repair lost implementation resume or review findings")
 		}
@@ -207,13 +207,13 @@ func (a *sourceRepairAgent) RunTurnWithTools(ctx context.Context, request runner
 		if err := update(runner.AgentUpdate{Type: runner.AgentUpdateTurnCompleted, ThreadID: "thread-native", TurnID: "repair-checkpoint", Status: "completed"}); err != nil {
 			return runner.AgentTurnResult{}, err
 		}
-		a.validator, a.sourceVerdict = "pass", "pass"
+		a.Validator, a.SourceVerdict = "pass", "pass"
 	}
-	return a.committingAgent.RunTurnWithTools(ctx, request, tools, handler, update)
+	return a.CommittingAgent.RunTurnWithTools(ctx, request, tools, handler, update)
 }
 
 func RunNativeSourceReviewLoop(t *testing.T, factories Constructors) {
-	repositoryRootOnce.Do(func() { nativeChangeFixtureRoot = os.Getenv("TMPDIR") })
+	RepositoryRootOnce.Do(func() { NativeChangeFixtureRoot = os.Getenv("TMPDIR") })
 	t.Parallel()
 	for _, test := range []struct {
 		name           string
@@ -248,41 +248,41 @@ func RunNativeSourceReviewLoop(t *testing.T, factories Constructors) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			h := newPlannerHub(t, "In Review", []tracker.NativeState{{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress", "Done"}}, {Name: "In Progress", Dispatchable: true, Transitions: []string{"In Review", "Done", "Todo"}}, {Name: "In Review", Transitions: []string{"In Progress", "Done"}}, {Name: "Done", Terminal: true, Transitions: []string{"Todo"}}}, factories)
-			next := h.descriptor
+			h := NewPlannerHub(t, "In Review", []tracker.NativeState{{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress", "Done"}}, {Name: "In Progress", Dispatchable: true, Transitions: []string{"In Review", "Done", "Todo"}}, {Name: "In Review", Transitions: []string{"In Progress", "Done"}}, {Name: "Done", Terminal: true, Transitions: []string{"Todo"}}}, factories)
+			next := h.Descriptor
 			next.Gates.Validator = true
 			next.Gates.SecurityAudit = test.audit
 			if test.sourceReview {
 				next.Gates.AutomatedReview = gate.AutomatedReviewRequired
 			}
 			next = next.WithID()
-			if _, err := h.admin.ApproveProjectPolicy(t.Context(), policy.Change{ExpectedID: h.descriptor.ID, Policy: next}); err != nil {
+			if _, err := h.Admin.ApproveProjectPolicy(t.Context(), policy.Change{ExpectedID: h.Descriptor.ID, Policy: next}); err != nil {
 				t.Fatal(err)
 			}
-			h.descriptor = next
-			issue := h.createInProgress(t, "Repair review findings")
-			candidate := h.claim(t, issue.ID)
-			execution := h.scheduler.RunExecution(issue.ID)
+			h.Descriptor = next
+			issue := h.CreateInProgress(t, "Repair review findings")
+			candidate := h.Claim(t, issue.ID)
+			execution := h.Scheduler.RunExecution(issue.ID)
 			lease := execution.Recovery().Lease
-			phasesSupported, err := h.native.PhaseReceiptRoute(t.Context(), tracker.NativeWorkItemID(issue.ID))
+			phasesSupported, err := h.Native.PhaseReceiptRoute(t.Context(), tracker.NativeWorkItemID(issue.ID))
 			if err != nil {
 				t.Fatal(err)
 			}
-			h.failChanges.dropPhaseReceipt.Store(phasesSupported && test.loseReceipt)
-			source := nativeChangeSourceRepo(t)
+			h.FailChanges.dropPhaseReceipt.Store(phasesSupported && test.loseReceipt)
+			source := NativeChangeSourceRepo(t)
 			remote := filepath.Join(t.TempDir(), "origin.git")
-			nativeChangeGit(t, source, "init", "--bare", "-b", "main", remote)
-			h.configureCloneURL(remote)
-			nativeChangeGit(t, source, "remote", "add", "origin", remote)
-			testenv.UseGitHubFixtureRemote(t, source, remote, nativeChangeRepository)
-			nativeChangeGit(t, source, "push", "-u", "origin", "main")
-			backend, err := workspace.NewBackend(workspace.KindLocalGit, workspace.LocalGitOptions{ProcessSource: emptyProcessSource, Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: source, AutoBranch: true})
+			NativeChangeGit(t, source, "init", "--bare", "-b", "main", remote)
+			h.ConfigureCloneURL(remote)
+			NativeChangeGit(t, source, "remote", "add", "origin", remote)
+			testenv.UseGitHubFixtureRemote(t, source, remote, NativeChangeRepository)
+			NativeChangeGit(t, source, "push", "-u", "origin", "main")
+			backend, err := workspace.NewBackend(workspace.KindLocalGit, workspace.LocalGitOptions{ProcessSource: EmptyProcessSource, Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: source, AutoBranch: true})
 			if err != nil {
 				t.Fatal(err)
 			}
 			loopWorkspace := &sourceLoopWorkspace{LocalGit: backend.(*workspace.LocalGit)}
-			sessions := api.NewRunnerSessions(h.native)
-			provider := &sourceRepairAgent{deadlineRound: test.deadlineRound, deadlineRounds: test.deadlineRounds, gateRepair: test.gateRepair, workspaceHooks: loopWorkspace, auditRework: test.auditRework, committingAgent: committingAgent{staged: true, complete: true, validator: test.verdict}}
+			sessions := api.NewRunnerSessions(h.Native)
+			provider := &sourceRepairAgent{deadlineRound: test.deadlineRound, deadlineRounds: test.deadlineRounds, gateRepair: test.gateRepair, workspaceHooks: loopWorkspace, auditRework: test.auditRework, CommittingAgent: CommittingAgent{Staged: true, Complete: true, Validator: test.verdict}}
 			t.Cleanup(func() {
 				if provider.oldWait != nil {
 					if err := provider.oldInput.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
@@ -295,20 +295,20 @@ func RunNativeSourceReviewLoop(t *testing.T, factories Constructors) {
 				provider.roundChoices = []string{test.roundChoice}
 			}
 			if test.sourceReview {
-				provider.sourceVerdict = "rework"
+				provider.SourceVerdict = "rework"
 			}
 			gateRuns := filepath.Join(t.TempDir(), "gate-runs")
 			command := "printf '%s\\n' checked >> '" + strings.ReplaceAll(gateRuns, "'", "'\\''") + "'"
 			if test.gateRepair {
 				command += " && { test -f REPAIR.md || { printf '%s\\n' 'repair required'; exit 1; }; }"
 			}
-			agent, err := runner.NewRunner(runner.Dependencies{ProcessSource: emptyProcessSource, Store: sessions, ProjectID: "local", Workflow: config.Workflow{Config: config.Config{Agent: config.Agent{MaxTurns: 1, MaxRetryBackoffMS: 1}, Gate: gate.Config{Run: command, SecurityAudit: gate.SecurityAuditConfig{Enabled: test.audit}, AutomatedReview: next.Gates.AutomatedReview, Validator: gate.ValidatorConfig{Enabled: true}}}, Prompt: "Complete the issue"}, Workspace: loopWorkspace, AgentBackend: provider, ReapWorkspaceProcesses: func(context.Context, string, time.Duration) (int, error) { return 0, nil }})
+			agent, err := runner.NewRunner(runner.Dependencies{ProcessSource: EmptyProcessSource, Store: sessions, ProjectID: "local", Workflow: config.Workflow{Config: config.Config{Agent: config.Agent{MaxTurns: 1, MaxRetryBackoffMS: 1}, Gate: gate.Config{Run: command, SecurityAudit: gate.SecurityAuditConfig{Enabled: test.audit}, AutomatedReview: next.Gates.AutomatedReview, Validator: gate.ValidatorConfig{Enabled: true}}}, Prompt: "Complete the issue"}, Workspace: loopWorkspace, AgentBackend: provider, ReapWorkspaceProcesses: func(context.Context, string, time.Duration) (int, error) { return 0, nil }})
 			if err != nil {
 				t.Fatal(err)
 			}
 			runExecution := execution
 			if test.ssh {
-				remote, closePeers := nativeSSHExecution(t, t.Context(), execution, t.TempDir())
+				remote, closePeers := NativeSSHExecution(t, t.Context(), execution, t.TempDir())
 				defer closePeers()
 				runExecution = remote
 			}
@@ -335,12 +335,12 @@ func RunNativeSourceReviewLoop(t *testing.T, factories Constructors) {
 				t.Errorf("gate ran %d times across %d checked heads, want %d", n, test.wantVersions, wantGateRuns)
 			}
 			if phasesSupported && test.loseReceipt {
-				branch := sourceLoopGitOutput(t, provider.workspace, "branch", "--show-current")
+				branch := sourceLoopGitOutput(t, provider.Workspace, "branch", "--show-current")
 				if branch == "" {
 					t.Fatal("implementation lost its item branch")
 				}
-				want := sourceLoopGitOutput(t, provider.workspace, "rev-parse", "HEAD")
-				if got := sourceLoopGitOutput(t, provider.workspace, "ls-remote", "origin", "refs/heads/"+branch); !strings.HasPrefix(got, want+"\t") {
+				want := sourceLoopGitOutput(t, provider.Workspace, "rev-parse", "HEAD")
+				if got := sourceLoopGitOutput(t, provider.Workspace, "ls-remote", "origin", "refs/heads/"+branch); !strings.HasPrefix(got, want+"\t") {
 					t.Errorf("item branch on origin = %q, want head %s", got, want)
 				}
 			}
@@ -349,14 +349,14 @@ func RunNativeSourceReviewLoop(t *testing.T, factories Constructors) {
 					t.Fatalf("phase %d inherited the legacy session turn cap: %d", index, request.MaxTurns)
 				}
 			}
-			if phasesSupported && test.loseReceipt && h.failChanges.phaseReceiptDrops.Load() != 1 {
+			if phasesSupported && test.loseReceipt && h.FailChanges.phaseReceiptDrops.Load() != 1 {
 				t.Error("runner never reconciled the lost response after recording a pushed phase")
 			}
 			if phasesSupported && (test.gateRepair || test.loseReceipt || test.deadlineRound != "") {
 				if want := max(2, test.deadlineRounds+1); provider.roundVerdicts != want {
 					t.Errorf("runner asked for %d verdicts, want %d", provider.roundVerdicts, want)
 				}
-				receipt, err := h.native.LatestRoundVerdict(t.Context(), tracker.NativeWorkItemID(issue.ID))
+				receipt, err := h.Native.LatestRoundVerdict(t.Context(), tracker.NativeWorkItemID(issue.ID))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -365,8 +365,8 @@ func RunNativeSourceReviewLoop(t *testing.T, factories Constructors) {
 				}
 			}
 			if test.roundChoice != "" {
-				if provider.writableCalls != 2 || len(provider.roundPrompts) != 2 {
-					t.Fatalf("round decision did not drive a second implementation turn: writable=%d verdicts=%d", provider.writableCalls, len(provider.roundPrompts))
+				if provider.WritableCalls != 2 || len(provider.roundPrompts) != 2 {
+					t.Fatalf("round decision did not drive a second implementation turn: writable=%d verdicts=%d", provider.WritableCalls, len(provider.roundPrompts))
 				}
 				_, prior, ok := strings.Cut(provider.roundPrompts[1], "\nPrior verdict:\n")
 				if !ok || !strings.Contains(prior, `"next_phase":"implement"`) || !strings.Contains(prior, test.wantReason) {
@@ -374,17 +374,17 @@ func RunNativeSourceReviewLoop(t *testing.T, factories Constructors) {
 				}
 			}
 			change := result.NativeChange
-			if change == nil || change.Reviewed != test.wantReviewed || provider.calls != test.wantCalls || execution.Recovery().Lease.ID != lease.ID || execution.Recovery().Lease.FencingToken != lease.FencingToken {
-				t.Fatalf("loop lost result or lease: change=%+v calls=%d lease=%+v", change, provider.calls, execution.Recovery().Lease)
+			if change == nil || change.Reviewed != test.wantReviewed || provider.Calls != test.wantCalls || execution.Recovery().Lease.ID != lease.ID || execution.Recovery().Lease.FencingToken != lease.FencingToken {
+				t.Fatalf("loop lost result or lease: change=%+v calls=%d lease=%+v", change, provider.Calls, execution.Recovery().Lease)
 			}
-			detail, err := h.admin.Change(t.Context(), tracker.NativeWorkItemID(issue.ID), change.ChangeID)
+			detail, err := h.Admin.Change(t.Context(), tracker.NativeWorkItemID(issue.ID), change.ChangeID)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if len(detail.Versions) != test.wantVersions {
 				t.Fatalf("versions=%d want=%d", len(detail.Versions), test.wantVersions)
 			}
-			owner := execution.(*ownedExecution)
+			owner := execution.(*OwnedExecution)
 			reviewSessions := map[int64]bool{}
 			for _, review := range detail.Reviews {
 				session := int64(0)
@@ -464,7 +464,7 @@ func RunNativeSourceReviewLoop(t *testing.T, factories Constructors) {
 					t.Fatal("landing changed execution ownership or workspace lifecycle")
 				}
 				if phasesSupported {
-					receipt, err := h.native.LatestRoundVerdict(t.Context(), tracker.NativeWorkItemID(issue.ID))
+					receipt, err := h.Native.LatestRoundVerdict(t.Context(), tracker.NativeWorkItemID(issue.ID))
 					if err != nil || receipt == nil || receipt.Action != "done" || receipt.Disposition != "landed" || receipt.PreviousRoundID == "" || provider.roundVerdicts != 1 {
 						t.Fatalf("landing did not record one verified completion verdict: %+v %v", receipt, err)
 					}
@@ -474,13 +474,13 @@ func RunNativeSourceReviewLoop(t *testing.T, factories Constructors) {
 			if test.land {
 				wantLane = "Done"
 			}
-			if state := h.state(t, issue.ID); state != wantLane {
+			if state := h.State(t, issue.ID); state != wantLane {
 				t.Fatalf("item lane = %s, want %s", state, wantLane)
 			}
-			if err := h.scheduler.ReleaseClaim(t.Context(), issue.ID, "completed"); err != nil {
+			if err := h.Scheduler.ReleaseClaim(t.Context(), issue.ID, "completed"); err != nil {
 				t.Fatal(err)
 			}
-			runtime, err := h.admin.RuntimeEvidence(t.Context(), tracker.NativeWorkItemID(issue.ID), owner.CompletionData().AttemptID)
+			runtime, err := h.Admin.RuntimeEvidence(t.Context(), tracker.NativeWorkItemID(issue.ID), owner.CompletionData().AttemptID)
 			if err != nil || runtime.Attempt == nil || runtime.Attempt.LeaseID != lease.ID || runtime.Attempt.Status != "succeeded" {
 				t.Fatalf("single run did not finish under original lease: %+v %v", runtime.Attempt, err)
 			}
@@ -500,7 +500,7 @@ func sourceLoopGitOutput(t *testing.T, dir string, args ...string) string {
 }
 
 type phaseRecoveryAgent struct {
-	committingAgent
+	CommittingAgent
 	head       string
 	gateRuns   string
 	workspace  string
@@ -543,7 +543,7 @@ func (a *phaseRecoveryAgent) RunTurn(ctx context.Context, request runner.AgentTu
 			return runner.AgentTurnResult{}, err
 		}
 		a.writeTurns++
-		return a.committingAgent.RunTurn(ctx, request, update)
+		return a.CommittingAgent.RunTurn(ctx, request, update)
 	}
 	if (strings.TrimSpace(string(head)) == a.head) == a.repair {
 		return runner.AgentTurnResult{}, errors.New("replacement reviewed a different commit")
@@ -557,7 +557,7 @@ func (a *phaseRecoveryAgent) RunTurn(ctx context.Context, request runner.AgentTu
 		return runner.AgentTurnResult{}, errors.Join(err, errors.New("replacement did not start at the project gate"))
 	}
 	a.workspace = request.Workspace
-	return a.committingAgent.RunTurn(ctx, request, update)
+	return a.CommittingAgent.RunTurn(ctx, request, update)
 }
 
 func RunNativeReplacementResumesProjectGate(t *testing.T, factories Constructors) {
@@ -578,33 +578,33 @@ func RunNativeReplacementResumesProjectGate(t *testing.T, factories Constructors
 
 func runNativeReplacementProjectGate(t *testing.T, factories Constructors, repair bool) {
 	t.Helper()
-	h := newPlannerHub(t, "In Review", []tracker.NativeState{
+	h := NewPlannerHub(t, "In Review", []tracker.NativeState{
 		{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress"}},
 		{Name: "In Progress", Dispatchable: true, Transitions: []string{"In Review", "Done", "Todo"}},
 		{Name: "In Review", Transitions: []string{"In Progress", "Done"}},
 		{Name: "Done", Terminal: true},
 	}, factories)
-	next := h.descriptor
+	next := h.Descriptor
 	next.Gates.Validator = true
 	next = next.WithID()
-	if _, err := h.admin.ApproveProjectPolicy(t.Context(), policy.Change{ExpectedID: h.descriptor.ID, Policy: next}); err != nil {
+	if _, err := h.Admin.ApproveProjectPolicy(t.Context(), policy.Change{ExpectedID: h.Descriptor.ID, Policy: next}); err != nil {
 		t.Fatal(err)
 	}
-	h.descriptor = next
-	issue := h.createInProgress(t, "Resume source at the first missing gate")
-	candidate := h.claim(t, issue.ID)
-	owner := h.scheduler.RunExecution(issue.ID).(*ownedExecution)
+	h.Descriptor = next
+	issue := h.CreateInProgress(t, "Resume source at the first missing gate")
+	candidate := h.Claim(t, issue.ID)
+	owner := h.Scheduler.RunExecution(issue.ID).(*OwnedExecution)
 	oldLease := owner.Recovery().Lease
 	if err := owner.Start(t.Context(), tracker.NativeExecutionIdentity{Role: runner.RoleCode, Backend: "codex", Model: "test"}); err != nil {
 		t.Fatal(err)
 	}
-	origin := nativeChangeSourceRepo(t)
+	origin := NativeChangeSourceRepo(t)
 	remote := filepath.Join(t.TempDir(), "origin.git")
-	nativeChangeGit(t, origin, "init", "--bare", "-b", "main", remote)
-	h.configureCloneURL(remote)
-	nativeChangeGit(t, origin, "remote", "add", "origin", remote)
-	testenv.UseGitHubFixtureRemote(t, origin, remote, nativeChangeRepository)
-	nativeChangeGit(t, origin, "push", "-u", "origin", "main")
+	NativeChangeGit(t, origin, "init", "--bare", "-b", "main", remote)
+	h.ConfigureCloneURL(remote)
+	NativeChangeGit(t, origin, "remote", "add", "origin", remote)
+	testenv.UseGitHubFixtureRemote(t, origin, remote, NativeChangeRepository)
+	NativeChangeGit(t, origin, "push", "-u", "origin", "main")
 	first, err := workspace.NewLocalGit(workspace.LocalGitOptions{Root: filepath.Join(t.TempDir(), "first"), SourceRoot: origin, AutoBranch: true})
 	if err != nil {
 		t.Fatal(err)
@@ -617,8 +617,8 @@ func runNativeReplacementProjectGate(t *testing.T, factories Constructors, repai
 	if err := os.WriteFile(filepath.Join(info.Path, "CHANGE.md"), []byte("recorded implementation\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	nativeChangeGit(t, info.Path, "add", "CHANGE.md")
-	nativeChangeGit(t, info.Path, "commit", "-m", "Record implementation")
+	NativeChangeGit(t, info.Path, "add", "CHANGE.md")
+	NativeChangeGit(t, info.Path, "commit", "-m", "Record implementation")
 	workspaceIssue.PublicationRepository = remote
 	branch, head, tree, err := first.PushItemPhase(t.Context(), info, workspaceIssue, owner.VerifyPhaseAuthority)
 	if err != nil {
@@ -639,20 +639,20 @@ func runNativeReplacementProjectGate(t *testing.T, factories Constructors, repai
 	if err := owner.Finish(t.Context(), "failed"); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.scheduler.ReleaseClaim(t.Context(), issue.ID, "failed"); err != nil {
+	if err := h.Scheduler.ReleaseClaim(t.Context(), issue.ID, "failed"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.native.ValidateLease(t.Context(), oldLease); err == nil {
+	if _, err := h.Native.ValidateLease(t.Context(), oldLease); err == nil {
 		t.Fatal("original owner still holds the lease")
 	}
-	candidate = h.claim(t, issue.ID)
-	execution := h.scheduler.RunExecution(issue.ID).(*ownedExecution)
+	candidate = h.Claim(t, issue.ID)
+	execution := h.Scheduler.RunExecution(issue.ID).(*OwnedExecution)
 	if lease := execution.Recovery().Lease; lease.ID == oldLease.ID || lease.FencingToken <= oldLease.FencingToken {
 		t.Fatalf("replacement did not obtain a new fence: %+v", lease)
 	}
 	checkout := filepath.Join(t.TempDir(), "replacement")
-	nativeChangeGit(t, origin, "clone", "--", remote, checkout)
-	testenv.UseGitHubFixtureRemote(t, checkout, remote, nativeChangeRepository)
+	NativeChangeGit(t, origin, "clone", "--", remote, checkout)
+	testenv.UseGitHubFixtureRemote(t, checkout, remote, NativeChangeRepository)
 	backend, err := workspace.NewLocalGit(workspace.LocalGitOptions{Root: filepath.Join(t.TempDir(), "second"), SourceRoot: checkout, AutoBranch: true})
 	if err != nil {
 		t.Fatal(err)
@@ -666,9 +666,9 @@ func runNativeReplacementProjectGate(t *testing.T, factories Constructors, repai
 	if err != nil || continuation == nil || continuation.NextPhase != "project_gate" || continuation.LastPushed == nil || continuation.LastPushed.HeadSHA != head {
 		t.Fatalf("replacement lost the phase pointer: %+v %v", continuation, err)
 	}
-	provider := &phaseRecoveryAgent{head: head, gateRuns: gateRuns, repair: repair, committingAgent: committingAgent{validator: "pass", complete: true}}
+	provider := &phaseRecoveryAgent{head: head, gateRuns: gateRuns, repair: repair, CommittingAgent: CommittingAgent{Validator: "pass", Complete: true}}
 	workflow := config.Workflow{Config: config.Config{Gate: gate.Config{Run: command, Validator: gate.ValidatorConfig{Enabled: true}}}, Prompt: "Complete the issue"}
-	agent, err := runner.NewRunner(runner.Dependencies{ProcessSource: emptyProcessSource, Store: api.NewRunnerSessions(h.native), ProjectID: "local", Workflow: workflow, Workspace: backend, AgentBackend: provider})
+	agent, err := runner.NewRunner(runner.Dependencies{ProcessSource: EmptyProcessSource, Store: api.NewRunnerSessions(h.Native), ProjectID: "local", Workflow: workflow, Workspace: backend, AgentBackend: provider})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -676,7 +676,7 @@ func runNativeReplacementProjectGate(t *testing.T, factories Constructors, repai
 	if err != nil || result.NativeChange == nil || !result.NativeChange.Reviewed || (result.NativeChange.HeadSHA == head) == repair || provider.workspace == "" || provider.workspace == info.Path {
 		t.Fatalf("replacement failed to resume at the gate: %+v %v", result.NativeChange, err)
 	}
-	receipts, err := h.native.ItemPhaseReceipts(t.Context(), tracker.NativeWorkItemID(issue.ID))
+	receipts, err := h.Native.ItemPhaseReceipts(t.Context(), tracker.NativeWorkItemID(issue.ID))
 	if err != nil {
 		t.Fatal(err)
 	}
