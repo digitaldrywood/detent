@@ -1,4 +1,4 @@
-package searchrecords_test
+package healthrecords_test
 
 import (
 	"fmt"

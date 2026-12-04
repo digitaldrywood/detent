@@ -1,4 +1,4 @@
-package postgres
+package healthrecords
 
 import (
 	"context"
@@ -7,15 +7,23 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/healthstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgcore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgquery"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
+
+func checkPage(limit int) error {
+	if limit < 1 || limit > corestore.MaxPageSize {
+		return corestore.ErrInvalidPage
+	}
+	return nil
+}
 
 func healthRecord(row pgquery.HealthFinding) healthstore.Finding {
 	return healthstore.Finding{Sequence: row.Sequence.Int64, ID: row.ID, Fingerprint: row.Fingerprint, Signal: row.Signal, Class: row.Class, SubjectKind: row.SubjectKind, SubjectID: row.SubjectID, OpenedAt: row.OpenedAt, LastSeenAt: row.LastSeenAt, ResolvedAt: row.ResolvedAt, Severity: row.Severity, Summary: row.Summary, NextAction: row.NextAction, Evidence: eventstore.Reference(row.EvidenceObjectKey, row.EvidenceSha256, row.EvidenceBytes, row.EvidenceContentBytes), EmailUnavailable: row.EmailUnavailable, SlackUnavailableAt: row.SlackUnavailableAt, SlackStatusCode: int(row.SlackStatusCode)}
 }
 
-func (s *session) healthRecords(ctx context.Context, rows []pgquery.HealthFinding) ([]healthstore.Finding, error) {
+func healthRecords(ctx context.Context, tx pgcore.Transaction, rows []pgquery.HealthFinding) ([]healthstore.Finding, error) {
 	result := make([]healthstore.Finding, len(rows))
 	ids := make([]string, len(rows))
 	positions := make(map[string]int, len(rows))
@@ -24,9 +32,9 @@ func (s *session) healthRecords(ctx context.Context, rows []pgquery.HealthFindin
 		ids[i] = row.ID
 		positions[row.ID] = i
 	}
-	projects, err := s.queries.HealthFindingProjects(ctx, pgquery.HealthFindingProjectsParams{OrganizationID: s.organization, FindingIds: ids})
+	projects, err := tx.Queries.HealthFindingProjects(ctx, pgquery.HealthFindingProjectsParams{OrganizationID: tx.Organization, FindingIds: ids})
 	if err != nil {
-		return nil, mapError(ctx, err)
+		return nil, pgcore.MapError(ctx, err)
 	}
 	if len(projects) > 10000 {
 		return nil, corestore.ErrInvalidPage
@@ -38,50 +46,50 @@ func (s *session) healthRecords(ctx context.Context, rows []pgquery.HealthFindin
 	return result, nil
 }
 
-func (s *session) HealthSummaryFindings(ctx context.Context, limit int) ([]healthstore.Finding, error) {
+func SummaryFindings(ctx context.Context, tx pgcore.Transaction, limit int) ([]healthstore.Finding, error) {
 	if limit < 1 || limit > 100 {
 		return nil, corestore.ErrInvalidPage
 	}
-	rows, err := s.queries.HealthSummaryFindings(ctx, pgquery.HealthSummaryFindingsParams{OrganizationID: s.organization, Limit: int32(limit)})
+	rows, err := tx.Queries.HealthSummaryFindings(ctx, pgquery.HealthSummaryFindingsParams{OrganizationID: tx.Organization, Limit: int32(limit)})
 	if err != nil {
-		return nil, mapError(ctx, err)
+		return nil, pgcore.MapError(ctx, err)
 	}
-	return s.healthRecords(ctx, rows)
+	return healthRecords(ctx, tx, rows)
 }
 
-func (s *session) OpenHealthFindingsByFingerprints(ctx context.Context, fingerprints []string) ([]healthstore.Finding, error) {
+func OpenFindingsByFingerprints(ctx context.Context, tx pgcore.Transaction, fingerprints []string) ([]healthstore.Finding, error) {
 	if len(fingerprints) == 0 {
 		return nil, nil
 	}
 	if len(fingerprints) > 10000 {
 		return nil, corestore.ErrInvalidPage
 	}
-	rows, err := s.queries.OpenHealthFindingsByFingerprints(ctx, pgquery.OpenHealthFindingsByFingerprintsParams{OrganizationID: s.organization, Fingerprints: fingerprints})
+	rows, err := tx.Queries.OpenHealthFindingsByFingerprints(ctx, pgquery.OpenHealthFindingsByFingerprintsParams{OrganizationID: tx.Organization, Fingerprints: fingerprints})
 	if err != nil {
-		return nil, mapError(ctx, err)
+		return nil, pgcore.MapError(ctx, err)
 	}
 	if len(rows) > 10000 {
 		return nil, corestore.ErrInvalidPage
 	}
-	return s.healthRecords(ctx, rows)
+	return healthRecords(ctx, tx, rows)
 }
 
-func (s *session) HealthFindings(ctx context.Context, project tracker.ProjectID, state string, since *time.Time, after int64, reporter string, limit int) (healthstore.Page, error) {
-	return s.healthFindings(ctx, project, state, since, after, reporter, limit, true)
+func Findings(ctx context.Context, tx pgcore.Transaction, project tracker.ProjectID, state string, since *time.Time, after int64, reporter string, limit int) (healthstore.Page, error) {
+	return findings(ctx, tx, project, state, since, after, reporter, limit, true)
 }
 
-func (s *session) healthFindings(ctx context.Context, project tracker.ProjectID, state string, since *time.Time, after int64, reporter string, limit int, projected bool) (healthstore.Page, error) {
+func findings(ctx context.Context, tx pgcore.Transaction, project tracker.ProjectID, state string, since *time.Time, after int64, reporter string, limit int, projected bool) (healthstore.Page, error) {
 	page := healthstore.Page{Findings: []healthstore.Finding{}, Baselines: []healthstore.Baseline{}}
 	if project == "" || limit < 1 || limit > 101 || after < 0 || (state != "all" && state != "open" && state != "resolved") {
 		return page, corestore.ErrInvalidPage
 	}
-	header, err := s.db.Query(ctx, `SELECT COALESCE(c.sequence,0),t.last_tick_at,b.signal,b.lane,EXISTS(SELECT 1 FROM health_finding_projects cold WHERE cold.organization_id=p.organization_id AND cold.project_id=p.id AND cold.page_sequence=0)
+	header, err := tx.DB.Query(ctx, `SELECT COALESCE(c.sequence,0),t.last_tick_at,b.signal,b.lane,EXISTS(SELECT 1 FROM health_finding_projects cold WHERE cold.organization_id=p.organization_id AND cold.project_id=p.id AND cold.page_sequence=0)
  FROM projects p LEFT JOIN native_board_sequences c ON c.organization_id=p.organization_id AND c.project_id=p.id
  LEFT JOIN health_detector_ticks t ON t.organization_id=p.organization_id
  LEFT JOIN health_baseline_unavailable b ON b.organization_id=p.organization_id AND b.project_id=p.id
- WHERE p.organization_id=$1 AND p.id=$2 AND p.deleted_at IS NULL ORDER BY b.signal,b.lane LIMIT 10001`, s.organization, project)
+ WHERE p.organization_id=$1 AND p.id=$2 AND p.deleted_at IS NULL ORDER BY b.signal,b.lane LIMIT 10001`, tx.Organization, project)
 	if err != nil {
-		return page, mapError(ctx, err)
+		return page, pgcore.MapError(ctx, err)
 	}
 	found := false
 	for header.Next() {
@@ -90,7 +98,7 @@ func (s *session) healthFindings(ctx context.Context, project tracker.ProjectID,
 		var pending bool
 		if err := header.Scan(&page.ChangeSequence, &page.LastTickAt, &signal, &lane, &pending); err != nil {
 			header.Close()
-			return page, mapError(ctx, err)
+			return page, pgcore.MapError(ctx, err)
 		}
 		if pending && projected {
 			header.Close()
@@ -103,7 +111,7 @@ func (s *session) healthFindings(ctx context.Context, project tracker.ProjectID,
 	err = header.Err()
 	header.Close()
 	if err != nil {
-		return page, mapError(ctx, err)
+		return page, pgcore.MapError(ctx, err)
 	}
 	if !found {
 		return page, corestore.ErrNotFound
@@ -118,7 +126,7 @@ func (s *session) healthFindings(ctx context.Context, project tracker.ProjectID,
 		candidates = `SELECT id AS finding_id,sequence AS page_sequence FROM health_findings
  WHERE organization_id=$1 AND sequence>$5 ORDER BY sequence LIMIT ($7::int+1)`
 	}
-	rows, err := s.db.Query(ctx, `WITH candidates AS MATERIALIZED (`+candidates+`
+	rows, err := tx.DB.Query(ctx, `WITH candidates AS MATERIALIZED (`+candidates+`
  ), selected AS MATERIALIZED (
  SELECT f.* FROM candidates p CROSS JOIN LATERAL (
  SELECT * FROM health_findings WHERE organization_id=$1 AND id=p.finding_id OFFSET 0
@@ -139,9 +147,9 @@ func (s *session) healthFindings(ctx context.Context, project tracker.ProjectID,
  AND ($6='' OR EXISTS(SELECT 1 FROM authorized a WHERE a.finding_id=f.id)),false),
  (SELECT count(*)>10000 FROM links),(SELECT count(*)>$7 FROM candidates)
  FROM selected f LEFT JOIN authorized l ON l.finding_id=f.id
- ORDER BY f.sequence,l.work_item_id LIMIT 10102`, s.organization, project, state, since, after, reporter, limit)
+ ORDER BY f.sequence,l.work_item_id LIMIT 10102`, tx.Organization, project, state, since, after, reporter, limit)
 	if err != nil {
-		return page, mapError(ctx, err)
+		return page, pgcore.MapError(ctx, err)
 	}
 	defer rows.Close()
 	count := 0
@@ -154,7 +162,7 @@ func (s *session) healthFindings(ctx context.Context, project tracker.ProjectID,
 		var matches, overflow, more bool
 		row, checkpoint, err := scanHealthPage(rows, &item, &matches, &overflow, &more)
 		if err != nil {
-			return page, mapError(ctx, err)
+			return page, pgcore.MapError(ctx, err)
 		}
 		if overflow {
 			return page, corestore.ErrInvalidPage
@@ -179,16 +187,16 @@ func (s *session) healthFindings(ctx context.Context, project tracker.ProjectID,
 			last.Issues = append(last.Issues, healthstore.Issue{ProjectID: project, WorkItemID: tracker.NativeWorkItemID(*item)})
 		}
 	}
-	return page, mapError(ctx, rows.Err())
+	return page, pgcore.MapError(ctx, rows.Err())
 }
 
-func (s *session) HealthSourceItems(ctx context.Context, project tracker.ProjectID, state string, after int64, limit int) ([]healthstore.ItemSource, error) {
+func SourceItems(ctx context.Context, tx pgcore.Transaction, project tracker.ProjectID, state string, after int64, limit int) ([]healthstore.ItemSource, error) {
 	if err := checkPage(limit); err != nil {
 		return nil, err
 	}
-	rows, err := s.queries.HealthSourceItems(ctx, pgquery.HealthSourceItemsParams{OrganizationID: s.organization, ProjectID: project, StateName: new(state), AfterID: after, Limit: int32(limit)})
+	rows, err := tx.Queries.HealthSourceItems(ctx, pgquery.HealthSourceItemsParams{OrganizationID: tx.Organization, ProjectID: project, StateName: new(state), AfterID: after, Limit: int32(limit)})
 	if err != nil {
-		return nil, mapError(ctx, err)
+		return nil, pgcore.MapError(ctx, err)
 	}
 	out := make([]healthstore.ItemSource, len(rows))
 	for index, row := range rows {
@@ -196,13 +204,14 @@ func (s *session) HealthSourceItems(ctx context.Context, project tracker.Project
 	}
 	return out, nil
 }
-func (s *session) HealthSourceQuestions(ctx context.Context, afterConversation, afterQuestion string, limit int) ([]healthstore.QuestionSource, error) {
+
+func SourceQuestions(ctx context.Context, tx pgcore.Transaction, afterConversation, afterQuestion string, limit int) ([]healthstore.QuestionSource, error) {
 	if err := checkPage(limit); err != nil {
 		return nil, err
 	}
-	rows, err := s.queries.HealthSourceQuestions(ctx, pgquery.HealthSourceQuestionsParams{OrganizationID: s.organization, AfterConversationID: afterConversation, AfterQuestionID: afterQuestion, Limit: int32(limit)})
+	rows, err := tx.Queries.HealthSourceQuestions(ctx, pgquery.HealthSourceQuestionsParams{OrganizationID: tx.Organization, AfterConversationID: afterConversation, AfterQuestionID: afterQuestion, Limit: int32(limit)})
 	if err != nil {
-		return nil, mapError(ctx, err)
+		return nil, pgcore.MapError(ctx, err)
 	}
 	out := make([]healthstore.QuestionSource, len(rows))
 	for index, row := range rows {
@@ -215,13 +224,13 @@ func (s *session) HealthSourceQuestions(ctx context.Context, afterConversation, 
 	return out, nil
 }
 
-func (s *session) HealthSourceConversationQuestions(ctx context.Context, conversation, afterQuestion string, limit int) ([]healthstore.QuestionSource, error) {
+func SourceConversationQuestions(ctx context.Context, tx pgcore.Transaction, conversation, afterQuestion string, limit int) ([]healthstore.QuestionSource, error) {
 	if err := checkPage(limit); err != nil {
 		return nil, err
 	}
-	rows, err := s.queries.HealthSourceConversationQuestions(ctx, pgquery.HealthSourceConversationQuestionsParams{OrganizationID: s.organization, ConversationID: conversation, AfterQuestionID: afterQuestion, Limit: int32(limit)})
+	rows, err := tx.Queries.HealthSourceConversationQuestions(ctx, pgquery.HealthSourceConversationQuestionsParams{OrganizationID: tx.Organization, ConversationID: conversation, AfterQuestionID: afterQuestion, Limit: int32(limit)})
 	if err != nil {
-		return nil, mapError(ctx, err)
+		return nil, pgcore.MapError(ctx, err)
 	}
 	out := make([]healthstore.QuestionSource, len(rows))
 	for index, row := range rows {
@@ -234,10 +243,10 @@ func (s *session) HealthSourceConversationQuestions(ctx context.Context, convers
 	return out, nil
 }
 
-func (s *session) HealthSourceBaselines(ctx context.Context, project tracker.ProjectID) ([]healthstore.Baseline, error) {
-	rows, err := s.queries.HealthBaselines(ctx, pgquery.HealthBaselinesParams{OrganizationID: s.organization, ProjectID: project})
+func SourceBaselines(ctx context.Context, tx pgcore.Transaction, project tracker.ProjectID) ([]healthstore.Baseline, error) {
+	rows, err := tx.Queries.HealthBaselines(ctx, pgquery.HealthBaselinesParams{OrganizationID: tx.Organization, ProjectID: project})
 	if err != nil {
-		return nil, mapError(ctx, err)
+		return nil, pgcore.MapError(ctx, err)
 	}
 	if len(rows) > 10000 {
 		return nil, corestore.ErrInvalidPage
