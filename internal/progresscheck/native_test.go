@@ -258,15 +258,17 @@ func TestNativePreStartAndReviewSetupRefusals(t *testing.T) {
 		wantIDs  int
 	}{
 		{
-			name: "ordinary cancellations do not trigger check",
+			name: "ordinary cancellations and scheduling deferrals do not trigger check",
 			recovery: tracker.NativeRecovery{
 				Attempts: []tracker.NativeAttempt{
 					{Status: "cancelled", NativeRunData: tracker.NativeRunData{AttemptID: "att-1", Outcome: "cancelled"}},
 					preStartRefusal("att-2", "machine-a", "cancelled"),
 					preStartRefusal("att-3", "machine-a", "released"),
+					preStartRefusal("att-4", "machine-a", "dispatch_deferred"),
+					preStartRefusal("att-5", "machine-a", "dispatch_deferred"),
 				},
 			},
-			want: false, wantIDs: 3,
+			want: false, wantIDs: 5,
 		},
 		{
 			name: "single pre-start reservation refusal does not trigger check",
@@ -348,6 +350,30 @@ func TestNativePreStartAndReviewSetupRefusals(t *testing.T) {
 					publishedSuccess("att-1", "implement", head1SHA),
 					reviewSetupCancel("att-2", "machine-a", "validator", "validator", "acceptance review session setup refused"),
 					reviewSetupCancel("att-3", "machine-b", "validator", "validator", "acceptance review session setup refused"),
+				},
+			},
+			want: false, wantIDs: 3,
+		},
+		{
+			name: "later successful attempt on unchanged head clears prior pre-start refusals",
+			recovery: tracker.NativeRecovery{
+				ChangeDetail: publishedDetail(head1SHA),
+				Attempts: []tracker.NativeAttempt{
+					publishedSuccess("att-1", "implement", head1SHA),
+					preStartRefusal("att-2", "machine-a", "provider_capacity_unavailable"),
+					preStartRefusal("att-3", "machine-b", "provider_capacity_unavailable"),
+					publishedSuccess("att-4", "validator", head1SHA),
+				},
+			},
+			want: false, wantIDs: 4,
+		},
+		{
+			name: "later successful attempt clears prior setup-class failures",
+			recovery: tracker.NativeRecovery{
+				Attempts: []tracker.NativeAttempt{
+					{Status: "failed", NativeRunData: tracker.NativeRunData{AttemptID: "att-1", Outcome: "failed", Identity: &tracker.NativeExecutionIdentity{Role: "code"}, TerminalFailure: &tracker.NativeTerminalFailure{Stage: "code", ErrorClass: "protocol", Error: "stream reset"}}},
+					{Status: "failed", NativeRunData: tracker.NativeRunData{AttemptID: "att-2", Outcome: "failed", Identity: &tracker.NativeExecutionIdentity{Role: "code"}, TerminalFailure: &tracker.NativeTerminalFailure{Stage: "code", ErrorClass: "protocol", Error: "stream reset"}}},
+					publishedSuccess("att-3", "code", head1SHA),
 				},
 			},
 			want: false, wantIDs: 3,
