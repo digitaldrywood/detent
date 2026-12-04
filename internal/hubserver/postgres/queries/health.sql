@@ -12,6 +12,11 @@ ORDER BY f.sequence LIMIT sqlc.arg(page_limit);
 SELECT * FROM health_findings WHERE organization_id=$1 AND resolved_at IS NULL AND severity='attention'
 ORDER BY opened_at,id LIMIT $2;
 
+-- name: OpenHealthFindingsByFingerprints :many
+SELECT * FROM health_findings
+WHERE organization_id=$1 AND resolved_at IS NULL AND fingerprint=ANY(sqlc.arg(fingerprints)::text[])
+ORDER BY id LIMIT 10001;
+
 -- name: HealthFindingProjects :many
 SELECT finding_id,project_id FROM health_finding_projects
 WHERE organization_id=$1 AND finding_id=ANY(sqlc.arg(finding_ids)::text[]) ORDER BY finding_id,project_id LIMIT 10001;

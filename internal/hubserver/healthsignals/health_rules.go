@@ -1,8 +1,6 @@
 package healthsignals
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
@@ -185,12 +183,11 @@ type Snapshot struct {
 }
 
 func NewFinding(signal, class, kind, id, summary, action string, projects []string, evidence Evidence) Finding {
-	sum := sha256.Sum256([]byte(signal + "\x00" + kind + "\x00" + id))
 	evidence.Signatures = slices.Clone(evidence.Signatures[:min(len(evidence.Signatures), EvidenceLimit)])
 	evidence.EventIDs = slices.Clone(evidence.EventIDs[:min(len(evidence.EventIDs), EvidenceLimit)])
 	evidence.AttemptIDs = slices.Clone(evidence.AttemptIDs[:min(len(evidence.AttemptIDs), EvidenceLimit)])
 	evidence.WorkItemIDs = slices.Clone(evidence.WorkItemIDs[:min(len(evidence.WorkItemIDs), EvidenceLimit)])
-	return Finding{Fingerprint: hex.EncodeToString(sum[:]), Signal: signal, Class: class, Subject: Subject{kind, id}, Projects: slices.Clone(projects), Severity: "attention", Summary: summary, NextAction: action, Evidence: evidence}
+	return Finding{Fingerprint: healthstore.FindingFingerprint(signal, kind, id), Signal: signal, Class: class, Subject: Subject{kind, id}, Projects: slices.Clone(projects), Severity: "attention", Summary: summary, NextAction: action, Evidence: evidence}
 }
 
 func HeartbeatFinding(now time.Time, r Runner) (Finding, bool) {
