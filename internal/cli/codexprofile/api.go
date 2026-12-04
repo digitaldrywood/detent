@@ -3,10 +3,13 @@ package codexprofile
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"os/exec"
 
 	"github.com/digitaldrywood/detent/internal/codex"
+	"github.com/digitaldrywood/detent/internal/hub"
 	"github.com/digitaldrywood/detent/internal/procgroup"
+	"github.com/digitaldrywood/detent/internal/project"
 	commandshell "github.com/digitaldrywood/detent/internal/shell"
 )
 
@@ -30,6 +33,15 @@ func CredentialPath(
 	userHomeDir func() (string, error),
 ) (string, error) {
 	return codexCredentialPath(command, lookupEnv, userHomeDir)
+}
+
+func StartBackendCredentialWatchers(
+	ctx context.Context,
+	registry *project.Registry,
+	events *hub.Hub[project.Event],
+	logger *slog.Logger,
+) <-chan struct{} {
+	return startBackendCredentialWatchers(ctx, registry, events, logger)
 }
 
 func NewTransportFactory(
