@@ -14,13 +14,19 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/apikey"
+	"github.com/digitaldrywood/detent/internal/attachment"
+	"github.com/digitaldrywood/detent/internal/hubsecrets"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/artifactstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
 	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/testenv"
@@ -610,4 +616,229 @@ func TestWakeManagedSpriteMembers(t *testing.T) {
 			}
 		})
 	}
+}
+
+func placementFixtureScope(t *testing.T, f nativeFixture) hubscope.NativeScope {
+	t.Helper()
+	credential, status, err := f.service.authenticateTenantAPIHash(t.Context(), f.project.OrganizationID, apikey.HashToken(testHubAdminToken), "", "")
+	if err != nil || status != http.StatusOK {
+		t.Fatalf("placement administration status%d: %v", status, err)
+	}
+	return hubscope.NativeScope{Organization: f.project.OrganizationID, Project: f.project.ID, Credential: credential}
+}
+
+func placementFixtureWrite(t *testing.T, f nativeFixture, write func(tenantstore.Writer) error) {
+	t.Helper()
+	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, write); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func setPlacementFixture(t *testing.T, f nativeFixture, placement policy.Placement, ceiling int) hubscope.NativeScope {
+	t.Helper()
+	scope := placementFixtureScope(t, f)
+	found := false
+	if err := f.service.config.TenantRepository.ReadTenant(t.Context(), scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+		_, err := r.(postgres.SpriteReader).SpritePool(t.Context())
+		if errors.Is(err, corestore.ErrNotFound) {
+			return nil
+		}
+		found = err == nil
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var bootstrap attachment.ArchiveReference
+	if !found {
+		ref, err := prepareChangeContent(f.service.contentContext(t.Context()), string(scope.Organization), []byte("true"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		bootstrap = ref
+	}
+	bootstrapKey := bootstrap.Key
+	placementFixtureWrite(t, f, func(w tenantstore.Writer) error {
+		owner := w.(postgres.SpriteWriter)
+		row, err := owner.SpritePool(t.Context())
+		created := errors.Is(err, corestore.ErrNotFound)
+		if created {
+			if bootstrapKey == "" {
+				return corestore.ErrRevisionConflict
+			}
+			row = postgres.SpritePool{OrganizationID: scope.Organization, IdleSeconds: 300, IsolationTier: isolation.NativeTrusted, ConfiguredBy: scope.Credential.ID, BootstrapObjectKey: new(bootstrapKey)}
+		} else if err != nil {
+			return err
+		}
+		expected := row.Revision
+		row.MaxRunners, row.PlacementMode, row.TodoThreshold, row.OverflowSlots, row.MaxSpriteSlots = int32(ceiling), placement.Mode, int32(placement.TodoThreshold), int32(placement.OverflowSlots), int32(placement.MaxSpriteSlots)
+		if created {
+			if err := w.LockArchiveAccounting(t.Context()); err != nil {
+				return err
+			}
+		}
+		if _, err := owner.PutSpritePool(t.Context(), row, expected); err != nil {
+			return err
+		}
+		if !created {
+			return nil
+		}
+		object, err := w.ArchiveObjectByReference(t.Context(), bootstrap)
+		if err != nil {
+			return err
+		}
+		return w.AddArchiveOwner(t.Context(), artifactstore.ArchiveOwner{OrganizationID: scope.Organization, ArchiveID: object.ID, Kind: "sprite-pool", ID: string(scope.Organization), CreatedAt: f.service.config.Clock()})
+	})
+	return scope
+}
+
+func placementFixtureHeartbeat(t *testing.T, f nativeFixture, runner string, at time.Time) {
+	t.Helper()
+	placementFixtureWrite(t, f, func(w tenantstore.Writer) error {
+		row, err := w.RunnerIdentity(t.Context(), runner)
+		if err != nil {
+			return err
+		}
+		row.LastHeartbeatAt = at
+		return w.UpdateRunnerIdentity(t.Context(), row)
+	})
+}
+
+func placementFixtureRunner(t *testing.T, f nativeFixture, name, account string, sprite bool, capacity int, models ...string) runnerFixture {
+	t.Helper()
+	return placementFixtureRunnerWithScope(t, f, name, account, sprite, capacity, "projects", models...)
+}
+
+func placementFixtureRunnerWithScope(t *testing.T, f nativeFixture, name, account string, sprite bool, capacity int, scope string, models ...string) runnerFixture {
+	t.Helper()
+	r := prepareRunnerForScope(t, f, scope, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events)
+	r.redemption.Hostname, r.redemption.Capacity = name, capacity
+	if sprite {
+		r.redemption.SpriteName = name
+	}
+	r.enroll(t)
+	report := capacityReport(f.service.config.Clock())
+	report.Models, report.MaxConcurrent, report.SharedAccountAlias = models, capacity, account
+	publishCapacity(t, f, r, report)
+	placementFixtureWrite(t, f, func(w tenantstore.Writer) error {
+		return w.UpdateRunnerCapacityConfig(t.Context(), r.binding.RunnerID, runnerauth.CapacityConfig{Revision: strings.Repeat("c", 64), LocalLimit: capacity, ClientLimit: capacity, RuntimeLimit: capacity, Manageable: true, ObservedAt: f.service.config.Clock()})
+	})
+	return r
+}
+
+func spriteFixtureExec(t *testing.T, f nativeFixture, query string, args ...any) {
+	t.Helper()
+	if _, err := nativeAttemptTestDatabase(t, f).ExecContext(t.Context(), query, args...); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func createSpriteMemberFixture(t *testing.T, f nativeFixture, member runnerstore.SpriteMembership) {
+	t.Helper()
+	now := f.service.config.Clock()
+	member.OrganizationID, member.IdleSince, member.CreatedAt = f.project.OrganizationID, now, now
+	placementFixtureWrite(t, f, func(w tenantstore.Writer) error {
+		return w.CreateRunnerSpriteMembership(t.Context(), member)
+	})
+}
+
+func setSpriteAllocationFixture(t *testing.T, f nativeFixture, desired int, revision tracker.Revision) projectSpriteAllocation {
+	t.Helper()
+	scope := hubscope.NativeScope{Organization: f.project.OrganizationID, Project: f.project.ID}
+	var result projectSpriteAllocation
+	placementFixtureWrite(t, f, func(w tenantstore.Writer) error {
+		owner := w.(postgres.SpriteWriter)
+		if _, err := owner.SpritePool(t.Context()); err != nil {
+			return err
+		}
+		credential, err := w.CredentialByHash(t.Context(), apikey.HashToken(testHubAdminToken))
+		if err != nil {
+			return err
+		}
+		if err := w.LockWorkItemProject(t.Context(), scope.Project); err != nil {
+			return err
+		}
+		current, row, err := projectSpriteAllocationRecord(t.Context(), w, scope)
+		if err != nil {
+			return err
+		}
+		if current.Revision != revision {
+			return hubapi.NativeConflict(current.Revision)
+		}
+		row.OrganizationID, row.ProjectID, row.DesiredCount, row.ConfiguredBy = scope.Organization, scope.Project, int32(desired), credential.ID
+		if row.RequestedAt.IsZero() || desired >= current.AllocatedCount {
+			row.RequestedAt = f.service.config.Clock()
+		}
+		if _, err := owner.PutSpriteAllocation(t.Context(), row, int64(revision)); err != nil {
+			return err
+		}
+		result, _, err = projectSpriteAllocationRecord(t.Context(), w, scope)
+		return err
+	})
+	return result
+}
+
+func readSpriteAllocationFixture(t *testing.T, f nativeFixture, scope hubscope.NativeScope) (projectSpriteAllocation, error) {
+	t.Helper()
+	var result projectSpriteAllocation
+	err := f.service.accessRead(t.Context(), scope.Organization, func(r tenantstore.Reader) error {
+		var err error
+		result, _, err = projectSpriteAllocationRecord(t.Context(), r, scope)
+		return err
+	})
+	return result, err
+}
+
+func readSpritePoolFixture(t *testing.T, service *Service, organization tracker.OrganizationID) postgres.SpritePool {
+	t.Helper()
+	var pool postgres.SpritePool
+	if err := service.accessRead(t.Context(), organization, func(r tenantstore.Reader) error {
+		var err error
+		pool, err = r.(postgres.SpriteReader).SpritePool(t.Context())
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return pool
+}
+
+func setSpriteRunnerChecksFixture(t *testing.T, f nativeFixture, runner string, project tracker.ProjectID, checks runnerauth.LocalChecks) {
+	t.Helper()
+	checks.ObservedAt = f.service.config.Clock()
+	placementFixtureWrite(t, f, func(w tenantstore.Writer) error {
+		return w.ReplaceRunnerLocalChecks(t.Context(), runner, project, checks)
+	})
+}
+
+func setSpriteMemberChecks(t *testing.T, f nativeFixture, checks runnerauth.LocalChecks) {
+	t.Helper()
+	checks.ObservedAt = f.service.config.Clock()
+	placementFixtureWrite(t, f, func(w tenantstore.Writer) error {
+		members, err := w.(postgres.SpriteReader).SpritePoolMembers(t.Context())
+		if err != nil {
+			return err
+		}
+		for _, member := range members {
+			if member.AllocationProjectID != string(f.project.ID) || member.RunnerID == "" {
+				continue
+			}
+			if err := w.ReplaceRunnerLocalChecks(t.Context(), member.RunnerID, f.project.ID, checks); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+var spriteMemberReady = runnerauth.LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "passed", ProviderKinds: []string{"codex"}}
+
+func (s *Service) readSpriteMachineFacts(ctx context.Context, organization tracker.OrganizationID, machine tracker.MachineID) (machineSpriteFacts, error) {
+	return s.projectSpriteOps().ReadSpriteMachineFacts(ctx, organization, machine)
+}
+
+func (s *Service) spriteWakeSecret(ctx context.Context, q hubapi.NativeQueryer, scope hubscope.NativeScope, name string) (hubscope.NativeScope, hubsecrets.Envelope, error) {
+	return s.projectSpriteOps().SpriteWakeSecret(ctx, q, scope, name)
+}
+
+func (s *Service) readSpritePoolSnapshot(ctx context.Context, scope hubscope.NativeScope, members bool, authorize func(tenantstore.Reader) error) (spritePoolView, postgres.SpritePool, error) {
+	return s.projectSpriteOps().ReadSpritePoolSnapshot(ctx, scope, members, authorize)
 }

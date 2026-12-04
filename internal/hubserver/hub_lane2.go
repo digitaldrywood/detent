@@ -592,8 +592,6 @@ func (s *Service) runnerClaimDeps() claimapi.Deps {
 	}
 }
 
-const nativeClaimCandidatePageSize = claimapi.NativeClaimCandidatePageSize
-
 type nativeClaimCandidateScan struct {
 	plans    []hubrecords.NativeClaimPlan
 	replay   *hubrecords.NativeClaimPlan

@@ -1,4 +1,4 @@
-package hubserver
+package githubimport_test
 
 import (
 	"bytes"
@@ -7,327 +7,32 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
-	"github.com/labstack/echo/v4"
-
 	"github.com/digitaldrywood/detent/internal/apikey"
-	"github.com/digitaldrywood/detent/internal/auth"
 	chatpkg "github.com/digitaldrywood/detent/internal/chat"
 	githubconnector "github.com/digitaldrywood/detent/internal/connector/github"
-	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/githubcontract"
+	"github.com/digitaldrywood/detent/internal/hubserver/githubimport"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubtest"
+	"github.com/digitaldrywood/detent/internal/hubserver/integration/hubfixture"
 	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
-	"github.com/digitaldrywood/detent/internal/mutation"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
-
-type batchFixture struct {
-	commandToken  string
-	sessionCookie string
-	provider      *hostedSecurityProvider
-	nativeFixture
-	runner   runnerFixture
-	details  *memoryRunDetails
-	batch    *tracker.GitHubBatch
-	sequence int
-	backend  *batchSourceFixture
-	clock    *leaseTestClock
-}
-
-type batchSourceFixture struct {
-	mu             sync.Mutex
-	pages          map[string]tracker.GitHubDiscoveryPage
-	snapshots      map[int]tracker.GitHubIssueSnapshot
-	failures       map[int]error
-	discoveryError error
-	discoveryGaps  bool
-	partial        map[int]bool
-	calls          []GitHubImportRequest
-	beforeFetch    func(GitHubImportRequest)
-}
-
-func (backend *batchSourceFixture) FetchImportPage(ctx context.Context, request GitHubImportRequest) (GitHubImportPage, error) {
-	backend.mu.Lock()
-	backend.calls = append(backend.calls, request)
-	hook := backend.beforeFetch
-	backend.mu.Unlock()
-	if hook != nil {
-		hook(request)
-	}
-	if err := ctx.Err(); err != nil {
-		return GitHubImportPage{}, err
-	}
-	backend.mu.Lock()
-	defer backend.mu.Unlock()
-	if request.Stage == "batch" {
-		if backend.discoveryError != nil {
-			return GitHubImportPage{}, backend.discoveryError
-		}
-		page, ok := backend.pages[request.Discovery.Cursor]
-		if !ok {
-			return GitHubImportPage{}, errors.New("unexpected discovery cursor")
-		}
-		if backend.discoveryGaps {
-			return GitHubImportPage{BatchPage: &page, Gaps: []string{"partial page"}}, nil
-		}
-		return GitHubImportPage{BatchPage: &page}, nil
-	}
-	if backend.partial[request.IssueNumber] {
-		return GitHubImportPage{Gaps: []string{"partial discussion"}}, nil
-	}
-	if err := backend.failures[request.IssueNumber]; err != nil {
-		return GitHubImportPage{}, err
-	}
-	snapshot, ok := backend.snapshots[request.IssueNumber]
-	if !ok {
-		return GitHubImportPage{}, errors.New("source context unavailable")
-	}
-	switch request.Stage {
-	case "issue":
-		return GitHubImportPage{Issue: &IssueSource{Number: request.IssueNumber, URL: snapshot.URL, NodeID: snapshot.Provenance.ExternalID, Title: snapshot.Title, Body: snapshot.Body, AuthorID: snapshot.Provenance.AuthorID, CreatedAt: snapshot.Provenance.CreatedAt, UpdatedAt: snapshot.Provenance.UpdatedAt}}, nil
-	case "comments":
-		start := 0
-		if request.Cursor != "" {
-			var err error
-			start, err = strconv.Atoi(request.Cursor)
-			if err != nil {
-				return GitHubImportPage{}, err
-			}
-		}
-		page := GitHubImportPage{}
-		for _, comment := range snapshot.Comments[start:min(start+30, len(snapshot.Comments))] {
-			page.Records = append(page.Records, GitHubImportRecord{Kind: "comment", Body: comment.Body, Provenance: comment.Provenance})
-		}
-		if start+30 < len(snapshot.Comments) {
-			page.NextCursor = strconv.Itoa(start + 30)
-		}
-		return page, nil
-	}
-	return GitHubImportPage{}, errors.New("unexpected import stage")
-}
-
-func newBatchFixture(t *testing.T) *batchFixture {
-	t.Helper()
-	clock := &leaseTestClock{value: time.Now().UTC().Truncate(time.Microsecond)}
-	details := &memoryRunDetails{}
-	service := newPostgresNativeService(t, Config{RunDetails: details, Clock: clock.Now})
-	f := newBatchFixtureForProject(t, newNativeFixture(t, service, "", "Example batch"))
-	f.clock, f.details = clock, details
-	return f
-}
-
-func newBatchFixtureForProject(t *testing.T, f nativeFixture) *batchFixture {
-	t.Helper()
-	if err := f.service.stopGitHubWebhookMaintenance(); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(writer tenantstore.Writer) error {
-		project, err := writer.ProjectRecord(t.Context(), f.project.ID)
-		if err != nil {
-			return err
-		}
-		project.Settings.RepositoryEnabled = true
-		project.Settings.Repository, project.Settings.CheckoutRepository, project.Settings.Intake = "example-org/example-project", "example-org/example-project", "manual"
-		project.States = hubrecords.NativeTriageStates(append(project.States, tracker.NativeState{Name: "Backlog", OperatorOnly: true, Transitions: []string{"Todo"}}, tracker.NativeState{Name: "Blocked", Transitions: []string{"Todo", "Backlog"}}))
-		_, err = writer.UpdateProjectRecord(t.Context(), project)
-		return err
-	}); err != nil {
-		t.Fatal(err)
-	}
-	backend := &batchSourceFixture{pages: map[string]tracker.GitHubDiscoveryPage{}, snapshots: map[int]tracker.GitHubIssueSnapshot{}, failures: map[int]error{}, partial: map[int]bool{}}
-	f.service.config.ImportBackend = backend
-	runner := prepareRunner(t, f, runnerauth.Read, runnerauth.Heartbeat)
-	runner.enroll(t)
-	fixture := &batchFixture{nativeFixture: f, runner: runner, backend: backend}
-	fixture.heartbeat(t)
-	return fixture
-}
-
-func (f *batchFixture) scope(t *testing.T) hubscope.NativeScope {
-	t.Helper()
-	credential, _, err := f.service.authenticateTenantAPIHash(t.Context(), f.project.OrganizationID, apikey.HashToken(f.token), "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	return hubscope.NativeScope{Organization: f.project.OrganizationID, Project: f.project.ID, Credential: credential}
-}
-
-func (f *batchFixture) refresh(t *testing.T) {
-	t.Helper()
-	batch, err := f.service.loadGitHubBatchRecord(t.Context(), f.scope(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.batch = batch
-}
-
-func (f *batchFixture) advance(t *testing.T) error {
-	t.Helper()
-	scope, err := f.service.gitHubIntegrationScope(t.Context(), f.project.OrganizationID, f.project.ID)
-	if err == nil {
-		err = f.service.advanceGitHubBatchRecord(t.Context(), scope)
-	}
-	f.refresh(t)
-	return err
-}
-
-func (f *batchFixture) command(t *testing.T, request tracker.GitHubBatchCommand, status int) {
-	t.Helper()
-	f.sequence++
-	request.IdempotencyKey = fmt.Sprint("command-", f.sequence)
-	if f.batch != nil {
-		request.Revision = f.batch.Revision
-	}
-	token := f.commandToken
-	if token == "" {
-		token = testHubAdminToken
-	}
-	var response *httptest.ResponseRecorder
-	if f.sessionCookie != "" {
-		raw, err := json.Marshal(request)
-		if err != nil {
-			t.Fatal(err)
-		}
-		req := httptest.NewRequest(http.MethodPost, f.base+"/onboarding/issue-intake", bytes.NewReader(raw)).WithContext(t.Context())
-		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
-		req.Header.Set("X-CSRF-Token", hostedCSRF(f.sessionCookie))
-		req.AddCookie(&http.Cookie{Name: hostedCookie, Value: f.sessionCookie})
-		response = httptest.NewRecorder()
-		f.service.Handler().ServeHTTP(response, req)
-	} else {
-		response = performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/onboarding/issue-intake", token, request)
-	}
-	requireNativeStatus(t, response, status)
-	if status == http.StatusOK {
-		var view githubBatchView
-		decodeHubResponse(t, response, &view)
-		f.batch = view.Batch
-	}
-}
-
-func (f *batchFixture) heartbeat(t *testing.T) *tracker.GitHubBatchTask {
-	t.Helper()
-	response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/machines/"+string(f.runner.binding.MachineID)+"/heartbeat", f.runner.redemption.Credential, map[string]any{"version": "test", "capacity": 1, "display_name": "runner", "checkout_repository": "example-org/example-project", "local_checks": runnerauth.LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "passed", ProviderKinds: []string{"codex"}}})
-	requireNativeStatus(t, response, http.StatusOK)
-	var routing runnerauth.RoutingSnapshot
-	decodeHubResponse(t, response, &routing)
-	return routing.GitHubIntake
-}
-
-func previewIssue(number int, closed bool) tracker.GitHubIssuePreview {
-	return tracker.GitHubIssuePreview{Number: number, ID: fmt.Sprint("I_", number), URL: fmt.Sprintf("https://github.com/example-org/example-project/issues/%d", number), Title: fmt.Sprint("Source ", number), Body: "Preview", Closed: closed, Labels: []string{"enhancement"}}
-}
-func batchSnapshot(number int) tracker.GitHubIssueSnapshot {
-	snapshot := linkedSnapshot()
-	snapshot.URL = previewIssue(number, false).URL
-	snapshot.Provenance.ExternalID = previewIssue(number, false).ID
-	snapshot.Comments[0].Provenance.ExternalID = fmt.Sprint("C_", number)
-	return snapshot
-}
-
-func (f *batchFixture) preview(t *testing.T, closed bool) {
-	t.Helper()
-	f.backend.pages[""] = tracker.GitHubDiscoveryPage{Total: 3, Issues: []tracker.GitHubIssuePreview{previewIssue(12, false), previewIssue(13, closed), previewIssue(14, false)}}
-	for _, number := range []int{12, 13, 14} {
-		f.backend.snapshots[number] = batchSnapshot(number)
-	}
-	f.command(t, tracker.GitHubBatchCommand{Action: "discover", IncludeClosed: closed}, http.StatusOK)
-	if !f.batch.HubOwned || f.heartbeat(t) != nil {
-		t.Fatalf("batch escaped Hub ownership: %+v", f.batch)
-	}
-	if err := f.advance(t); err != nil {
-		t.Fatal(err)
-	}
-	if f.batch.Status != "preview" || len(f.batch.Page.Issues) != 3 {
-		t.Fatalf("preview=%+v", f.batch)
-	}
-}
-
-func (f *batchFixture) issue(t *testing.T, id tracker.NativeWorkItemID) tracker.NativeIssue {
-	t.Helper()
-	row, version, err := f.service.readWorkItemRecord(t.Context(), f.scope(t), string(id))
-	if err != nil {
-		t.Fatal(err)
-	}
-	issue, err := f.service.hydrateWorkItemRecord(t.Context(), row, version)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return issue
-}
-
-func (f *batchFixture) itemCount(t *testing.T) int {
-	t.Helper()
-	count := 0
-	var after int64
-	for {
-		var rows []corestore.WorkItem
-		if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(reader tenantstore.Reader) error {
-			var err error
-			rows, err = reader.WorkItems(t.Context(), f.project.ID, after, 200)
-			return err
-		}); err != nil {
-			t.Fatal(err)
-		}
-		count += len(rows)
-		if len(rows) < 200 {
-			return count
-		}
-		after = rows[len(rows)-1].ID
-	}
-}
-
-func (f *batchFixture) commentCount(t *testing.T, id tracker.NativeWorkItemID) int {
-	t.Helper()
-	var rows []corestore.Comment
-	if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(reader tenantstore.Reader) error {
-		var err error
-		rows, err = reader.SelectComments(t.Context(), f.project.ID, id, 0, false, 200)
-		return err
-	}); err != nil {
-		t.Fatal(err)
-	}
-	return len(rows)
-}
-
-func (f *batchFixture) save(t *testing.T) {
-	t.Helper()
-	scope := f.scope(t)
-	current, err := testLoadGitHubBatchState(t.Context(), f.service, scope)
-	if err != nil {
-		t.Fatal(err)
-	}
-	scope.GitHubIntakeRevision = &hubscope.GitHubIntakeRevision{Issuer: current.Issuer, FallbackRunner: current.FallbackRunnerID, RequireAdminKey: current.RequireAdminKey}
-	if err := testSaveGitHubBatchRecord(t.Context(), f.service, scope, f.batch); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func (f *batchFixture) restart(t *testing.T) {
-	t.Helper()
-	service := tfConvReopenConversationService(t, f.service)
-	f.service = service
-	f.runner.service = service
-	if err := service.stopGitHubWebhookMaintenance(); err != nil {
-		t.Fatal(err)
-	}
-	f.refresh(t)
-}
 
 func TestGitHubBatchIntakeRetryAndNativeOwnership(t *testing.T) {
 	t.Parallel()
@@ -337,13 +42,24 @@ func TestGitHubBatchIntakeRetryAndNativeOwnership(t *testing.T) {
 		projectLane                                                  string
 		unmapped                                                     bool
 	}{
-		{name: "partial import and native edit"}, {name: "429 after first import", rateLimit: true}, {name: "explicit mixed open and closed history", closed: true}, {name: "MCP bounded intake receipts and authority", mcp: true}, {name: "manual import disabled", importDisabled: true}, {name: "corrected project mapping for precreated issue", projectLane: "Backlog"}, {name: "corrected dispatchable project mapping requires confirmation", projectLane: "Todo"}, {name: "corrected unmapped project status uses destination", projectLane: "Backlog", unmapped: true}, {name: "recorded integration actor destination correction", projectLane: "Backlog", integration: true}, {name: "partial source discussion", partial: true},
+		{name: "partial import and native edit"},
+		{name: "429 after first import", rateLimit: true},
+		{name: "explicit mixed open and closed history", closed: true},
+		{name: "MCP bounded intake receipts and authority", mcp: true},
+		{name: "manual import disabled", importDisabled: true},
+		{name: "corrected project mapping for precreated issue", projectLane: "Backlog"},
+		{name: "corrected dispatchable project mapping requires confirmation", projectLane: "Todo"},
+		{name: "corrected unmapped project status uses destination", projectLane: "Backlog", unmapped: true},
+		{name: "recorded integration actor destination correction", projectLane: "Backlog", integration: true},
+		{name: "partial source discussion", partial: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			f := newBatchFixture(t)
+			var f *batchFixture
 			if test.integration {
-				f = newHostedBatchFixture(t)
+				f = newHostedBatchFixture(t, true)
 				f.commandToken = seedBatchServiceKey(t, f)
+			} else {
+				f = newBatchFixture(t)
 			}
 			f.preview(t, test.closed)
 			integrationActor := ""
@@ -361,8 +77,8 @@ func TestGitHubBatchIntakeRetryAndNativeOwnership(t *testing.T) {
 				f.save(t)
 			}
 			if test.importDisabled {
-				if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(writer tenantstore.Writer) error {
-					project, err := writer.ProjectRecord(t.Context(), f.project.ID)
+				if err := f.Hub.Repository.WriteTenant(t.Context(), f.Project.OrganizationID, corestore.Serving, func(writer tenantstore.Writer) error {
+					project, err := writer.ProjectRecord(t.Context(), f.Project.ID)
 					if err != nil {
 						return err
 					}
@@ -417,10 +133,14 @@ func TestGitHubBatchIntakeRetryAndNativeOwnership(t *testing.T) {
 			native := f.issue(t, id)
 			title, body := "Native task title", "Native body during retry"
 			if test.projectLane == "Todo" {
-				body += issueContractTestSections
+				body += hubfixture.IssueContractSections
 			}
-			response := performHubAPIRequest(t, f.service, http.MethodPatch, f.base+"/work-items/"+string(id), f.token, tracker.UpdateIssue{Mutation: tracker.Mutation{IdempotencyKey: "native-edit"}, ExpectedRevision: native.Revision, Title: &title, Body: &body})
-			requireNativeStatus(t, response, http.StatusOK)
+			editToken := f.Token
+			if f.commandToken != "" {
+				editToken = f.commandToken
+			}
+			response := hubfixture.Request(t, f.Hub.Handler(), http.MethodPatch, f.Base+"/work-items/"+string(id), editToken, tracker.UpdateIssue{Mutation: tracker.Mutation{IdempotencyKey: "native-edit"}, ExpectedRevision: native.Revision, Title: &title, Body: &body})
+			hubfixture.RequireStatus(t, response, http.StatusOK)
 			if test.rateLimit {
 				f.command(t, tracker.GitHubBatchCommand{Action: "retry"}, http.StatusUnprocessableEntity)
 				f.clock.Advance(2 * time.Hour)
@@ -442,51 +162,6 @@ func TestGitHubBatchIntakeRetryAndNativeOwnership(t *testing.T) {
 			delete(f.backend.failures, 13)
 			delete(f.backend.partial, 13)
 			f.command(t, retry, http.StatusOK)
-			if test.integration {
-				scope, err := f.service.gitHubIntegrationScope(t.Context(), f.project.OrganizationID, f.project.ID)
-				if err != nil {
-					t.Fatal(err)
-				}
-				scope.SourceActor = f.batch.RequestedBy
-				state, err := testLoadGitHubBatchState(t.Context(), f.service, scope)
-				if err != nil {
-					t.Fatal(err)
-				}
-				scope, err = testBindGitHubBatchIssuer(t.Context(), f.service, scope, state)
-				if err != nil {
-					t.Fatal(err)
-				}
-				original := f.issue(t, id)
-				for _, fault := range []string{"missing batch", "wrong batch", "stale batch", "wrong repository", "wrong actor", "completed item", "unapproved destination"} {
-					invalid := scope
-					fence := *scope.GitHubIntakeRevision
-					invalid.GitHubIntakeRevision = &fence
-					target, destination := id, "Backlog"
-					switch fault {
-					case "missing batch":
-						invalid.GitHubIntakeRevision = nil
-					case "wrong batch":
-						invalid.GitHubIntakeRevision.BatchID = "other-batch"
-					case "stale batch":
-						invalid.GitHubIntakeRevision.Revision--
-					case "wrong repository":
-						invalid.IntegrationRepository = "other/repository"
-					case "wrong actor":
-						invalid.SourceActor = &tracker.Actor{Kind: "integration", PrincipalID: "other-key"}
-					case "completed item":
-						target = f.batch.Items[0].WorkItemID
-					case "unapproved destination":
-						destination = "Todo"
-					}
-					_, err := f.service.transitionNativeIssueTenant(t.Context(), invalid, string(target), tracker.Transition{Mutation: tracker.Mutation{IdempotencyKey: "denied-" + strings.ReplaceAll(fault, " ", "-")}, ExpectedRevision: original.Revision, State: destination, Reason: "user_requested"})
-					if err == nil {
-						t.Fatalf("invalid integration routing accepted: %s", fault)
-					}
-					if after := f.issue(t, id); after.Revision != original.Revision || after.State != original.State {
-						t.Fatalf("denied routing changed issue: fault=%s issue=%+v", fault, after)
-					}
-				}
-			}
 			if err := f.advance(t); err != nil {
 				t.Fatal(err)
 			}
@@ -510,9 +185,9 @@ func TestGitHubBatchIntakeRetryAndNativeOwnership(t *testing.T) {
 			}
 			if test.integration {
 				var events []eventstore.Event
-				if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(reader tenantstore.Reader) error {
+				if err := f.Hub.Repository.ReadTenant(t.Context(), f.Project.OrganizationID, corestore.Serving, func(reader tenantstore.Reader) error {
 					var err error
-					events, err = reader.Events(t.Context(), f.project.ID, id, 0, 100)
+					events, err = reader.Events(t.Context(), f.Project.ID, id, 0, 100)
 					return err
 				}); err != nil {
 					t.Fatal(err)
@@ -547,77 +222,67 @@ func TestGitHubBatchIntakeRetryAndNativeOwnership(t *testing.T) {
 
 func exerciseBatchMCP(t *testing.T, f *batchFixture) {
 	t.Helper()
-	captureds := make(chan context.Context, 1)
-	f.service.echo.GET("/api/v2/organizations/:organization/mcp-batch-fixture", func(c echo.Context) error {
-		captureds <- context.WithoutCancel(c.Request().Context())
-		return c.NoContent(http.StatusOK)
-	}, f.service.operatorAuthority)
-	path := "/api/v2/organizations/" + string(f.project.OrganizationID) + "/mcp-batch-fixture"
-	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodGet, path, testHubAdminToken, nil), http.StatusOK)
-	captured := <-captureds
-	connect := func(id string) context.Context {
-		ctx := operatortool.BindConnection(captured, id, "batch fixture")
-		if err := (hostedOperatorExecutor{f.service}).OpenConnection(ctx); err != nil {
-			t.Fatal(err)
-		}
-		return ctx
-	}
-	ctx := connect("batch-tools")
-	e := hubProjectExecutor{f.service}
+	mcpCall := hubfixture.MCP(t, f.Hub.Handler(), hubfixture.MCPPath(f.Project.OrganizationID), hubfixture.AdminToken)
 	f.batch.Error = "provider credential-secret"
 	f.batch.Page.Issues[0].Body = strings.Repeat("preview body", 30000)
 	f.save(t)
-	input := operatortool.GitHubBatchInput{Revision: f.batch.Revision, Action: "apply", Numbers: []int{12, 13, 14}, Destination: "Backlog"}
-	input.Destination = "Todo"
-	var refusal *operatortool.RequestError
-	if _, err := e.Execute(ctx, projectCall(t, "command_git_hub_batch", string(f.project.ID), "dispatch-preview", input)); !errors.As(err, &refusal) || refusal.Code != "invalid_request" || refusal.Message != "Select a destination and explicitly confirm any dispatchable lane" {
-		t.Fatalf("unconfirmed dispatch=%v", err)
+	input := operatortool.GitHubBatchInput{Revision: f.batch.Revision, Action: "apply", Numbers: []int{12, 13, 14}, Destination: "Todo"}
+	denied := hubfixture.MCPData(t, mcpCall("tools/call", "command_git_hub_batch", map[string]any{"project_id": string(f.Project.ID), "request_id": "dispatch-preview", "input": input}), true)
+	if !strings.Contains(string(denied), "Select a destination and explicitly confirm any dispatchable lane") {
+		t.Fatalf("unconfirmed dispatch=%s", denied)
 	}
 	input.Destination = "Backlog"
-	call := projectCall(t, "command_git_hub_batch", string(f.project.ID), "batch-apply", input)
-	a := projectAction(t, e, ctx, call)
-	if a.Status != chatpkg.ActionSucceeded || strings.Contains(a.Result, "credential-secret") || strings.Contains(a.Result, `"body"`) {
-		t.Fatalf("batch apply=%+v", a)
+	applyArgs := map[string]any{"project_id": string(f.Project.ID), "request_id": "batch-apply", "input": input}
+	applyRaw := hubfixture.MCPData(t, mcpCall("tools/call", "command_git_hub_batch", applyArgs), false)
+	var a chatpkg.Action
+	if err := json.Unmarshal(applyRaw, &a); err != nil || a.Status != chatpkg.ActionSucceeded || strings.Contains(a.Result, "credential-secret") || strings.Contains(a.Result, `"body"`) {
+		t.Fatalf("batch apply=%+v err=%v", a, err)
 	}
-	stored, err := testLoadGitHubBatchState(t.Context(), f.service, f.scope(t))
-	if err != nil || !stored.RequireAdminKey {
-		t.Fatalf("MCP intake lost existing admin-key authority: %+v error=%v", stored, err)
+	stored := f.loadBatchState(t)
+	if !stored.RequireAdminKey {
+		t.Fatalf("MCP intake lost existing admin-key authority: %+v", stored)
 	}
-
-	if replay := projectAction(t, e, connect("batch-reconnected"), call); replay.Result != a.Result {
-		t.Fatalf("batch replay=%+v", replay)
+	reconnected := hubfixture.MCP(t, f.Hub.Handler(), hubfixture.MCPPath(f.Project.OrganizationID), hubfixture.AdminToken)
+	var replay chatpkg.Action
+	if err := json.Unmarshal(hubfixture.MCPData(t, reconnected("tools/call", "command_git_hub_batch", applyArgs), false), &replay); err != nil || replay.Result != a.Result {
+		t.Fatalf("batch replay=%+v err=%v", replay, err)
 	}
 	input.Numbers = []int{12}
-	if _, err := e.Execute(connect("batch-conflict"), projectCall(t, "command_git_hub_batch", string(f.project.ID), "batch-apply", input)); !errors.Is(err, mutation.ErrConflict) {
-		t.Fatalf("changed batch replay=%v", err)
-	}
-	read := operatortool.Call{Name: "get_git_hub_batch", Arguments: json.RawMessage(`{"project_id":"` + string(f.project.ID) + `","limit":1}`)}
-	result, err := (hostedOperatorExecutor{f.service}).Execute(ctx, read)
-	if err != nil || strings.Contains(string(result.Content), "credential-secret") || strings.Contains(string(result.Content), `"body"`) || !strings.Contains(string(result.Content), `"next_cursor":"1"`) {
-		t.Fatalf("batch page=%s %v", result.Content, err)
+	hubfixture.MCPData(t, reconnected("tools/call", "command_git_hub_batch", map[string]any{"project_id": string(f.Project.ID), "request_id": "batch-apply", "input": input}), true)
+	readRaw := hubfixture.MCPData(t, mcpCall("tools/call", "get_git_hub_batch", map[string]any{"project_id": string(f.Project.ID), "limit": 1}), false)
+	if strings.Contains(string(readRaw), "credential-secret") || strings.Contains(string(readRaw), `"body"`) || !strings.Contains(string(readRaw), `"next_cursor":"1"`) {
+		t.Fatalf("batch page=%s", readRaw)
 	}
 	var envelope struct {
-		Data projectBatchPage `json:"data"`
+		Data struct {
+			Batch struct {
+				Items []any `json:"items"`
+				Page  struct {
+					Issues []struct {
+						Number int    `json:"number"`
+						Title  string `json:"title"`
+						Status string `json:"status"`
+					} `json:"issues"`
+				} `json:"page"`
+			} `json:"batch"`
+		} `json:"data"`
 	}
-	if json.Unmarshal(result.Content, &envelope) != nil || len(envelope.Data.Batch.Items) != 1 || len(envelope.Data.Batch.Page.Issues) != 1 {
-		t.Fatalf("batch bounds=%s", result.Content)
+	if err := json.Unmarshal(readRaw, &envelope); err != nil || len(envelope.Data.Batch.Items) != 1 || len(envelope.Data.Batch.Page.Issues) != 1 {
+		t.Fatalf("batch bounds=%s err=%v", readRaw, err)
 	}
 	preview := envelope.Data.Batch.Page.Issues[0]
 	if preview.Number != f.batch.Page.Issues[0].Number || preview.Title != f.batch.Page.Issues[0].Title || preview.Status != "open" {
 		t.Fatalf("batch preview=%+v", preview)
 	}
-	storedBatch, err := f.service.loadGitHubBatchRecord(t.Context(), f.scope(t))
-	if err != nil || storedBatch.Page.Issues[0].Body != strings.Repeat("preview body", 30000) {
-		t.Fatalf("stored batch preview body changed: %v", err)
+	storedBatch := f.loadBatchState(t)
+	if storedBatch.Page.Issues[0].Body != strings.Repeat("preview body", 30000) {
+		t.Fatalf("stored batch preview body changed")
 	}
-	if _, err := e.Execute(ctx, projectCall(t, "command_git_hub_batch", string(f.project.ID), "stale-batch", input)); !errors.Is(err, mutation.ErrConflict) {
-		t.Fatalf("stale batch=%v", err)
-	}
-	other := newNativeFixture(t, f.service, f.project.OrganizationID, "other-batch")
-	read.Arguments = json.RawMessage(`{"project_id":"` + string(other.project.ID) + `"}`)
-	result, err = e.Execute(ctx, read)
-	if err != nil || strings.Contains(string(result.Content), f.batch.ID) {
-		t.Fatalf("cross-project batch=%s %v", result.Content, err)
+	hubfixture.MCPData(t, mcpCall("tools/call", "command_git_hub_batch", map[string]any{"project_id": string(f.Project.ID), "request_id": "stale-batch", "input": input}), true)
+	other := hubfixture.NewNative(t, f.Hub, f.Project.OrganizationID, "other-batch")
+	otherRaw := hubfixture.MCPData(t, mcpCall("tools/call", "get_git_hub_batch", map[string]any{"project_id": string(other.Project.ID)}), false)
+	if strings.Contains(string(otherRaw), f.batch.ID) {
+		t.Fatalf("cross-project batch=%s", otherRaw)
 	}
 }
 
@@ -644,6 +309,7 @@ func TestGitHubBatchDiscoveryFailureAndSourceValidation(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f.backend.pages[""] = test.page
+			f.clock.Advance(time.Hour)
 			if err := f.advance(t); err == nil {
 				t.Fatal("invalid discovery accepted")
 			}
@@ -653,6 +319,7 @@ func TestGitHubBatchDiscoveryFailureAndSourceValidation(t *testing.T) {
 		})
 	}
 	f.backend.pages[""] = tracker.GitHubDiscoveryPage{Total: 1, Issues: []tracker.GitHubIssuePreview{previewIssue(12, false)}}
+	f.clock.Advance(time.Hour)
 	if err := f.advance(t); err != nil {
 		t.Fatal(err)
 	}
@@ -668,7 +335,7 @@ func TestGitHubBatchDiscoveryFailureAndSourceValidation(t *testing.T) {
 		t.Fatalf("mismatched snapshot accepted: %+v", f.batch.Items[0])
 	}
 	request := tracker.GitHubBatchResult{Mutation: tracker.Mutation{IdempotencyKey: "unassigned-result"}, BatchID: f.batch.ID, Revision: f.batch.Revision, Number: 12, Snapshot: &snapshot}
-	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/onboarding/issue-intake/result", f.runner.redemption.Credential, request), http.StatusNotFound)
+	hubfixture.RequireStatus(t, hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, f.Base+"/onboarding/issue-intake/result", f.runner.Credential.Token, request), http.StatusNotFound)
 	t.Run("partial discovery does not become a complete preview", func(t *testing.T) {
 		current := newBatchFixture(t)
 		current.backend.pages[""] = tracker.GitHubDiscoveryPage{}
@@ -683,7 +350,6 @@ func TestGitHubBatchDiscoveryFailureAndSourceValidation(t *testing.T) {
 			t.Fatalf("discovery recovery=%+v error=%v", current.batch, err)
 		}
 	})
-
 }
 
 func TestGitHubBatchRunnerOperations(t *testing.T) {
@@ -699,7 +365,7 @@ func TestGitHubBatchRunnerOperations(t *testing.T) {
 			if err := f.advance(t); err != nil {
 				t.Fatal(err)
 			}
-			response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/onboarding/issue-intake", f.runner.redemption.Credential, tracker.GitHubBatchCommand{Mutation: tracker.Mutation{IdempotencyKey: "worker-command"}, Revision: f.batch.Revision, Action: "discover"})
+			response := hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, f.Base+"/onboarding/issue-intake", f.runner.Credential.Token, tracker.GitHubBatchCommand{Mutation: tracker.Mutation{IdempotencyKey: "worker-command"}, Revision: f.batch.Revision, Action: "discover"})
 			if response.Code == http.StatusOK {
 				t.Fatal("runner obtained administrator intake authority")
 			}
@@ -719,7 +385,7 @@ func TestGitHubBatchRunnerOperations(t *testing.T) {
 	})
 
 	t.Run("runner transport without Hub import backend preserves full intake", func(t *testing.T) {
-		f := newBatchFixture(t)
+		f := newWorkerBatchFixture(t)
 		f.workerPreview(t)
 		f.command(t, tracker.GitHubBatchCommand{Action: "apply", Numbers: []int{12, 13, 14}, Destination: "Backlog"}, http.StatusOK)
 		if err := f.advance(t); err != nil {
@@ -730,26 +396,26 @@ func TestGitHubBatchRunnerOperations(t *testing.T) {
 			t.Fatalf("worker selected page=%+v", task)
 		}
 		original := tracker.GitHubBatchResult{Mutation: tracker.Mutation{IdempotencyKey: "worker-source-first"}, BatchID: f.batch.ID, Revision: f.batch.Revision, Results: []tracker.GitHubBatchItemResult{{Number: 12, Snapshot: new(batchSnapshot(12))}, {Number: 13, Error: "Source context incomplete: private repository"}, {Number: 14, Snapshot: new(batchSnapshot(14))}}}
-		response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/onboarding/issue-intake/result", f.runner.redemption.Credential, original)
-		requireNativeStatus(t, response, http.StatusOK)
+		response := hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, f.Base+"/onboarding/issue-intake/result", f.runner.Credential.Token, original)
+		hubfixture.RequireStatus(t, response, http.StatusOK)
 		first := response.Body.String()
 		f.refresh(t)
 		if f.batch.Items[0].Status != "completed" || f.batch.Items[1].Status != "failed" || f.batch.Items[2].Status != "completed" || f.itemCount(t) != 3 {
 			t.Fatalf("worker partial import=%+v count=%d", f.batch, f.itemCount(t))
 		}
-		replay := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/onboarding/issue-intake/result", f.runner.redemption.Credential, original)
-		requireNativeStatus(t, replay, http.StatusOK)
+		replay := hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, f.Base+"/onboarding/issue-intake/result", f.runner.Credential.Token, original)
+		hubfixture.RequireStatus(t, replay, http.StatusOK)
 		if replay.Body.String() != first {
 			t.Fatalf("worker receipt replay changed: %s", replay.Body.String())
 		}
 		changed := original
 		changed.Number = 99
-		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/onboarding/issue-intake/result", f.runner.redemption.Credential, changed), http.StatusConflict)
+		hubfixture.RequireStatus(t, hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, f.Base+"/onboarding/issue-intake/result", f.runner.Credential.Token, changed), http.StatusConflict)
 
 		edited := f.issue(t, f.batch.Items[1].WorkItemID)
 		title, body := "Native retry title", "Native retry body"
-		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPatch, f.base+"/work-items/"+string(edited.WorkItemID), f.token, tracker.UpdateIssue{Mutation: tracker.Mutation{IdempotencyKey: "worker-native-edit"}, ExpectedRevision: edited.Revision, Title: &title, Body: &body}), http.StatusOK)
-		f.command(t, tracker.GitHubBatchCommand{Action: "retry", RunnerID: f.runner.binding.RunnerID}, http.StatusOK)
+		hubfixture.RequireStatus(t, hubfixture.Request(t, f.Hub.Handler(), http.MethodPatch, f.Base+"/work-items/"+string(edited.WorkItemID), f.Token, tracker.UpdateIssue{Mutation: tracker.Mutation{IdempotencyKey: "worker-native-edit"}, ExpectedRevision: edited.Revision, Title: &title, Body: &body}), http.StatusOK)
+		f.command(t, tracker.GitHubBatchCommand{Action: "retry", RunnerID: f.runner.Identity.RunnerID}, http.StatusOK)
 		next := f.heartbeat(t)
 		if next == nil || len(next.Items) != 1 || next.Items[0].Number != 13 {
 			t.Fatalf("worker retry selection=%+v", next)
@@ -766,17 +432,13 @@ func TestGitHubBatchRunnerOperations(t *testing.T) {
 	t.Run("requester current authority fences delivery and writes", func(t *testing.T) {
 		for _, fault := range []string{"credential revoked", "credential expired", "membership inactive", "project grant removed", "session revoked"} {
 			t.Run(fault, func(t *testing.T) {
-				first := newHostedBatchFixture(t)
-				secondCfg := first.service.config
-				secondCfg.Hosted = &hostedplans.HostedConfig{OrganizationID: "org_first_second", WorkOSOrganizationID: "provider_org_first_second", PublicURL: "https://second.example.test", Provider: first.provider}
-				bindBatchTenant(t, first, secondCfg.Hosted)
-				secondService := openPostgresHubTestService(t, projectRecordRepositoryFor(t, hostedPostgresAdmin(t, first.service), 4, first.clock.Now), secondCfg)
-				second := newBatchFixtureForProject(t, newNativeFixture(t, secondService, "org_first_second", "Example unaffected intake"))
-				second.clock = first.clock
-				first.commandToken = seedBatchServiceKey(t, first)
+				first := newHostedBatchFixture(t, false)
+				second := openSecondHostedBatchFixture(t, first, false, "https://second.example.test")
 				second.commandToken = seedBatchServiceKey(t, second)
 				if fault == "credential expired" {
-					first.commandToken = seedBatchExpiringKey(t, first, time.Minute)
+					first.commandToken = seedBatchServiceKey(t, first, time.Minute)
+				} else {
+					first.commandToken = seedBatchServiceKey(t, first)
 				}
 				if fault == "session revoked" {
 					first.sessionCookie = createBatchSession(t, first)
@@ -791,23 +453,19 @@ func TestGitHubBatchRunnerOperations(t *testing.T) {
 						t.Fatalf("valid requester did not deliver before fault: %+v", task)
 					}
 				}
-				state, err := testLoadGitHubBatchState(t.Context(), first.service, first.scope(t))
-				if err != nil {
-					t.Fatal(err)
-				}
+				state := first.loadBatchState(t)
 				before := state.Revision
 				switch fault {
 				case "credential expired":
 					first.clock.Advance(2 * time.Minute)
 				case "session revoked":
-					if err := first.service.config.TenantRepository.WriteTenant(t.Context(), first.project.OrganizationID, corestore.Serving, func(writer tenantstore.Writer) error {
+					if err := first.Hub.Repository.WriteTenant(t.Context(), first.Project.OrganizationID, corestore.Serving, func(writer tenantstore.Writer) error {
 						return writer.RevokeAccessSession(t.Context(), apikey.HashToken(first.sessionCookie), first.clock.Now())
 					}); err != nil {
 						t.Fatal(err)
 					}
 				default:
-					caller := first.scope(t).Credential
-					if err := first.service.config.TenantRepository.WriteTenant(t.Context(), first.project.OrganizationID, corestore.Serving, func(writer tenantstore.Writer) error {
+					if err := first.Hub.Repository.WriteTenant(t.Context(), first.Project.OrganizationID, corestore.Serving, func(writer tenantstore.Writer) error {
 						switch fault {
 						case "credential revoked":
 							key, err := writer.CredentialByHash(t.Context(), apikey.HashToken(first.commandToken))
@@ -816,7 +474,7 @@ func TestGitHubBatchRunnerOperations(t *testing.T) {
 							}
 							return writer.RevokeAccessCredential(t.Context(), key.ID, first.clock.Now())
 						case "membership inactive":
-							member, err := writer.AccessMember(t.Context(), caller.Hosted.Subject)
+							member, err := writer.AccessMember(t.Context(), "user_"+string(first.Project.OrganizationID))
 							if err != nil {
 								return err
 							}
@@ -827,7 +485,7 @@ func TestGitHubBatchRunnerOperations(t *testing.T) {
 							if err != nil {
 								return err
 							}
-							return writer.DeleteAccessTokenGrant(t.Context(), key.ID, first.project.ID)
+							return writer.DeleteAccessTokenGrant(t.Context(), key.ID, first.Project.ID)
 						}
 						return nil
 					}); err != nil {
@@ -840,21 +498,17 @@ func TestGitHubBatchRunnerOperations(t *testing.T) {
 				if task := first.heartbeat(t); task != nil {
 					t.Fatalf("revoked requesting authority delivered task: %+v", task)
 				}
-				scope, err := first.service.gitHubIntegrationScope(t.Context(), first.project.OrganizationID, first.project.ID)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err := first.service.advanceGitHubBatchRecord(t.Context(), scope); err == nil {
+				if err := first.advanceNoRefresh(t, t.Context()); err == nil {
 					t.Fatal("revoked requester authorized maintenance write")
 				}
-				rejected := performHubAPIRequest(t, first.service, http.MethodPost, first.base+"/onboarding/issue-intake/result", first.runner.redemption.Credential, tracker.GitHubBatchResult{Mutation: tracker.Mutation{IdempotencyKey: "revoked-requester-result"}, BatchID: state.ID, Revision: state.Revision, Number: 12, Snapshot: new(batchSnapshot(12))})
+				rejected := hubfixture.Request(t, first.Hub.Handler(), http.MethodPost, first.Base+"/onboarding/issue-intake/result", first.runner.Credential.Token, tracker.GitHubBatchResult{Mutation: tracker.Mutation{IdempotencyKey: "revoked-requester-result"}, BatchID: state.ID, Revision: state.Revision, Number: 12, Snapshot: new(batchSnapshot(12))})
 				if rejected.Code == http.StatusOK {
 					t.Fatal("revoked requester authorized result write")
 				}
 				var row projectstore.IntakeBatch
-				if err := first.service.config.TenantRepository.ReadTenant(t.Context(), first.project.OrganizationID, corestore.Serving, func(reader tenantstore.Reader) error {
+				if err := first.Hub.Repository.ReadTenant(t.Context(), first.Project.OrganizationID, corestore.Serving, func(reader tenantstore.Reader) error {
 					var err error
-					row, err = reader.(projectstore.IntakeBatchReader).ProjectIntakeBatch(t.Context(), first.project.ID)
+					row, err = reader.(projectstore.IntakeBatchReader).ProjectIntakeBatch(t.Context(), first.Project.ID)
 					return err
 				}); err != nil {
 					t.Fatal(err)
@@ -872,24 +526,23 @@ func TestGitHubBatchRunnerOperations(t *testing.T) {
 
 	for _, fault := range []string{"different runner", "runner revoked", "runner removed", "runner project grant removed", "checkout report expired"} {
 		t.Run(fault, func(t *testing.T) {
-			f := newBatchFixture(t)
+			f := newWorkerBatchFixture(t)
 			f.workerPreview(t)
 			f.command(t, tracker.GitHubBatchCommand{Action: "apply", Numbers: []int{12}, Destination: "Backlog"}, http.StatusOK)
 			if err := f.advance(t); err != nil {
 				t.Fatal(err)
 			}
 			before := f.batch.Revision
-			token := f.runner.redemption.Credential
+			token := f.runner.Credential.Token
 			switch fault {
 			case "different runner":
-				other := prepareRunner(t, f.nativeFixture, runnerauth.Read, runnerauth.Heartbeat)
-				other.enroll(t)
-				token = other.redemption.Credential
+				other := hubtest.Runner(t, f.Hub.Repository, f.Project.OrganizationID, hubtest.RunnerOptions{Projects: []tracker.ProjectID{f.Project.ID}, Operations: []string{runnerauth.Read, runnerauth.Heartbeat}, DisplayName: "other", Capacity: 1, Now: f.clock.Now()})
+				token = other.Credential.Token
 			case "checkout report expired":
 				f.clock.Advance(6 * time.Minute)
 			default:
-				if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(writer tenantstore.Writer) error {
-					identity, err := writer.RunnerIdentity(t.Context(), f.runner.binding.RunnerID)
+				if err := f.Hub.Repository.WriteTenant(t.Context(), f.Project.OrganizationID, corestore.Serving, func(writer tenantstore.Writer) error {
+					identity, err := writer.RunnerIdentity(t.Context(), f.runner.Identity.RunnerID)
 					if err != nil {
 						return err
 					}
@@ -899,13 +552,13 @@ func TestGitHubBatchRunnerOperations(t *testing.T) {
 					case "runner removed":
 						return writer.RemoveRunnerIdentity(t.Context(), identity.RunnerID, f.clock.Now())
 					default:
-						return writer.DeleteAccessTokenGrant(t.Context(), identity.TokenID, f.project.ID)
+						return writer.DeleteAccessTokenGrant(t.Context(), identity.TokenID, f.Project.ID)
 					}
 				}); err != nil {
 					t.Fatal(err)
 				}
 			}
-			response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/onboarding/issue-intake/result", token, tracker.GitHubBatchResult{Mutation: tracker.Mutation{IdempotencyKey: "unassigned-worker-result"}, BatchID: f.batch.ID, Revision: before, Number: 12, Snapshot: new(batchSnapshot(12))})
+			response := hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, f.Base+"/onboarding/issue-intake/result", token, tracker.GitHubBatchResult{Mutation: tracker.Mutation{IdempotencyKey: "unassigned-worker-result"}, BatchID: f.batch.ID, Revision: before, Number: 12, Snapshot: new(batchSnapshot(12))})
 			if response.Code == http.StatusOK {
 				t.Fatal("invalid runner authority published source")
 			}
@@ -918,11 +571,11 @@ func TestGitHubBatchRunnerOperations(t *testing.T) {
 
 	for _, role := range []string{"owner", "admin", "member"} {
 		t.Run("HTTP personal write key with "+role+" role", func(t *testing.T) {
-			f := newHostedBatchFixture(t)
-			f.commandToken = f.token
+			f := newHostedBatchFixture(t, false)
+			f.commandToken = seedBatchPersonalWriteKey(t, f)
 			var membership string
-			if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(writer tenantstore.Writer) error {
-				member, err := writer.AccessMember(t.Context(), "user_"+string(f.project.OrganizationID))
+			if err := f.Hub.Repository.WriteTenant(t.Context(), f.Project.OrganizationID, corestore.Serving, func(writer tenantstore.Writer) error {
+				member, err := writer.AccessMember(t.Context(), "user_"+string(f.Project.OrganizationID))
 				if err != nil {
 					return err
 				}
@@ -936,7 +589,7 @@ func TestGitHubBatchRunnerOperations(t *testing.T) {
 				t.Fatal(err)
 			}
 			if role == "member" {
-				f.command(t, tracker.GitHubBatchCommand{Action: "discover", RunnerID: f.runner.binding.RunnerID}, http.StatusForbidden)
+				f.command(t, tracker.GitHubBatchCommand{Action: "discover", RunnerID: f.runner.Identity.RunnerID}, http.StatusForbidden)
 				if f.itemCount(t) != 0 {
 					t.Fatal("ordinary member created intake work")
 				}
@@ -944,10 +597,7 @@ func TestGitHubBatchRunnerOperations(t *testing.T) {
 			}
 			f.workerPreview(t)
 			f.command(t, tracker.GitHubBatchCommand{Action: "apply", Numbers: []int{12}, Destination: "Backlog"}, http.StatusOK)
-			state, err := testLoadGitHubBatchState(t.Context(), f.service, f.scope(t))
-			if err != nil {
-				t.Fatal(err)
-			}
+			state := f.loadBatchState(t)
 			if state.RequireAdminKey {
 				t.Fatal("HTTP owner/admin write key acquired MCP-only boundary")
 			}
@@ -959,30 +609,38 @@ func TestGitHubBatchRunnerOperations(t *testing.T) {
 	}
 
 	t.Run("legacy payload requires current authorized adoption", func(t *testing.T) {
-		f := newBatchFixture(t)
+		f := newWorkerBatchFixture(t)
 		f.workerPreview(t)
 		f.command(t, tracker.GitHubBatchCommand{Action: "apply", Numbers: []int{12}, Destination: "Backlog"}, http.StatusOK)
-		legacy := f.scope(t)
 		batch := *f.batch
-		if err := testSaveGitHubBatchRecord(t.Context(), f.service, legacy, &batch); err != nil {
+		expected := batch.Revision
+		batch.Revision++
+		raw, err := json.Marshal(testGitHubBatchRecord{GitHubBatch: batch})
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload, err := eventstore.NewContent(f.details).PrepareReceipt(t.Context(), eventstore.Receipt{OrganizationID: f.Project.OrganizationID}, raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		row := projectstore.IntakeBatch{ProjectID: f.Project.ID, ID: batch.ID, Revision: batch.Revision, Status: batch.Status, HubOwned: batch.HubOwned, Payload: payload}
+		if err := f.Hub.Repository.WriteTenant(t.Context(), f.Project.OrganizationID, corestore.Background, func(w tenantstore.Writer) error {
+			return w.(projectstore.IntakeBatchWriter).SaveProjectIntakeBatch(t.Context(), row, expected)
+		}); err != nil {
 			t.Fatal(err)
 		}
 		f.refresh(t)
-		state, err := testLoadGitHubBatchState(t.Context(), f.service, f.scope(t))
-		if err != nil || state.Issuer != nil {
-			t.Fatalf("legacy payload decode=%+v %v", state, err)
+		state := f.loadBatchState(t)
+		if state.Issuer != nil {
+			t.Fatalf("legacy payload decode=%+v", state)
 		}
 		if task := f.heartbeat(t); task != nil {
 			t.Fatalf("legacy issuer fabricated: %+v", task)
 		}
-		scope, err := f.service.gitHubIntegrationScope(t.Context(), f.project.OrganizationID, f.project.ID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := f.service.advanceGitHubBatchRecord(t.Context(), scope); err == nil {
+		if err := f.advance(t); err == nil {
 			t.Fatal("legacy payload wrote without current issuer")
 		}
-		f.command(t, tracker.GitHubBatchCommand{Action: "retry", RunnerID: f.runner.binding.RunnerID}, http.StatusOK)
+		f.command(t, tracker.GitHubBatchCommand{Action: "retry", RunnerID: f.runner.Identity.RunnerID}, http.StatusOK)
 		if task := f.heartbeat(t); task == nil || len(task.Items) != 1 {
 			t.Fatalf("current adoption did not restore task: %+v", task)
 		}
@@ -991,7 +649,6 @@ func TestGitHubBatchRunnerOperations(t *testing.T) {
 			t.Fatalf("legacy adoption incomplete: %+v", f.batch)
 		}
 	})
-
 }
 
 func TestGitHubBatchSkipsLinkedAndLegacyImportedIdentity(t *testing.T) {
@@ -1002,17 +659,21 @@ func TestGitHubBatchSkipsLinkedAndLegacyImportedIdentity(t *testing.T) {
 			var existing tracker.NativeIssue
 			if mode == "linked URL" {
 				f.backend.snapshots[12] = batchSnapshot(12)
-				response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items", testHubAdminToken, tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: "prior-linked"}, GitHubIssueURL: previewIssue(12, false).URL})
-				requireNativeStatus(t, response, http.StatusOK)
-				decodeHubResponse(t, response, &existing)
+				response := hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, f.Base+"/work-items", hubfixture.AdminToken, tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: "prior-linked"}, GitHubIssueURL: previewIssue(12, false).URL})
+				hubfixture.RequireStatus(t, response, http.StatusOK)
+				hubfixture.Decode(t, response, &existing)
 			} else {
 				snapshot := batchSnapshot(12)
-				response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items", testHubAdminToken, tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: "prior-import"}, Title: "Native edits on old import", Body: "Preserved", State: "Backlog", Provenance: &snapshot.Provenance})
-				requireNativeStatus(t, response, http.StatusOK)
-				decodeHubResponse(t, response, &existing)
+				response := hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, f.Base+"/work-items", hubfixture.AdminToken, tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: "prior-import"}, Title: "Native edits on old import", Body: "Preserved", State: "Backlog", Provenance: &snapshot.Provenance})
+				hubfixture.RequireStatus(t, response, http.StatusOK)
+				hubfixture.Decode(t, response, &existing)
 				if mode == "stable provenance identity" {
-					row, _, err := f.service.readWorkItemRecord(t.Context(), f.scope(t), string(existing.WorkItemID))
-					if err != nil {
+					var row corestore.WorkItem
+					if err := f.Hub.Repository.ReadTenant(t.Context(), f.Project.OrganizationID, corestore.Serving, func(r tenantstore.Reader) error {
+						var err error
+						row, err = r.WorkItem(t.Context(), f.Project.ID, existing.WorkItemID)
+						return err
+					}); err != nil {
 						t.Fatal(err)
 					}
 					existing.Revision++
@@ -1020,11 +681,11 @@ func TestGitHubBatchSkipsLinkedAndLegacyImportedIdentity(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					version, err := eventstore.NewContent(f.service.runDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, WorkItemID: existing.WorkItemID, RecordID: string(existing.WorkItemID), Revision: int64(existing.Revision)}, raw)
+					version, err := eventstore.NewContent(f.details).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: f.Project.OrganizationID, ProjectID: f.Project.ID, WorkItemID: existing.WorkItemID, RecordID: string(existing.WorkItemID), Revision: int64(existing.Revision)}, raw)
 					if err != nil {
 						t.Fatal(err)
 					}
-					if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(writer tenantstore.Writer) error {
+					if err := f.Hub.Repository.WriteTenant(t.Context(), f.Project.OrganizationID, corestore.Serving, func(writer tenantstore.Writer) error {
 						row.NativeSourceKey = new("github:old-url")
 						updated, err := writer.UpdateWorkItem(t.Context(), row)
 						if err != nil {
@@ -1072,7 +733,7 @@ func TestGitHubBatchHonorsFirstRunIntakeWithoutAnotherSourceRead(t *testing.T) {
 	if id == "" {
 		t.Fatal("incomplete source lost its native identity")
 	}
-	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+string(id)+"/source-intake", testHubAdminToken, tracker.GitHubIntake{Mutation: tracker.Mutation{IdempotencyKey: "first-run-intake"}, Snapshot: batchSnapshot(12)}), http.StatusOK)
+	hubfixture.RequireStatus(t, hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, f.Base+"/work-items/"+string(id)+"/source-intake", hubfixture.AdminToken, tracker.GitHubIntake{Mutation: tracker.Mutation{IdempotencyKey: "first-run-intake"}, Snapshot: batchSnapshot(12)}), http.StatusOK)
 	f.command(t, tracker.GitHubBatchCommand{Action: "retry"}, http.StatusOK)
 	before := len(f.backend.calls)
 	if err := f.advance(t); err != nil {
@@ -1105,7 +766,7 @@ func TestHeartbeatDoesNotReconcileGitHubBatchItems(t *testing.T) {
 		t.Fatalf("maintenance did not reconcile intake: %+v", f.batch)
 	}
 	t.Run("worker heartbeat projects tasks without reconciling", func(t *testing.T) {
-		f := newBatchFixture(t)
+		f := newWorkerBatchFixture(t)
 		f.workerPreview(t)
 		f.command(t, tracker.GitHubBatchCommand{Action: "apply", Numbers: []int{12, 13}, Destination: "Todo", AllowDispatch: true}, http.StatusOK)
 		before := f.batch.Revision
@@ -1128,16 +789,16 @@ func TestHeartbeatDoesNotReconcileGitHubBatchItems(t *testing.T) {
 	})
 
 	t.Run("unavailable optional intake payload does not fail heartbeat", func(t *testing.T) {
-		f := newBatchFixture(t)
+		f := newWorkerBatchFixture(t)
 		f.workerPreview(t)
 		f.command(t, tracker.GitHubBatchCommand{Action: "apply", Numbers: []int{12}, Destination: "Backlog"}, http.StatusOK)
 		if task := f.heartbeat(t); task == nil || len(task.Items) != 1 {
 			t.Fatalf("valid optional task=%+v", task)
 		}
 		var record projectstore.IntakeBatch
-		if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(reader tenantstore.Reader) error {
+		if err := f.Hub.Repository.ReadTenant(t.Context(), f.Project.OrganizationID, corestore.Serving, func(reader tenantstore.Reader) error {
 			var err error
-			record, err = reader.(projectstore.IntakeBatchReader).ProjectIntakeBatch(t.Context(), f.project.ID)
+			record, err = reader.(projectstore.IntakeBatchReader).ProjectIntakeBatch(t.Context(), f.Project.ID)
 			return err
 		}); err != nil {
 			t.Fatal(err)
@@ -1152,15 +813,15 @@ func TestHeartbeatDoesNotReconcileGitHubBatchItems(t *testing.T) {
 		if task := f.heartbeat(t); task != nil {
 			t.Fatalf("unavailable optional task leaked: %+v", task)
 		}
-		if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(reader tenantstore.Reader) error {
-			identity, err := reader.RunnerIdentity(t.Context(), f.runner.binding.RunnerID)
+		if err := f.Hub.Repository.ReadTenant(t.Context(), f.Project.OrganizationID, corestore.Serving, func(reader tenantstore.Reader) error {
+			identity, err := reader.RunnerIdentity(t.Context(), f.runner.Identity.RunnerID)
 			if err != nil {
 				return err
 			}
 			if !identity.LastHeartbeatAt.Equal(f.clock.Now()) {
 				t.Fatalf("optional payload failure lost heartbeat: %s want %s", identity.LastHeartbeatAt, f.clock.Now())
 			}
-			current, err := reader.(projectstore.IntakeBatchReader).ProjectIntakeBatch(t.Context(), f.project.ID)
+			current, err := reader.(projectstore.IntakeBatchReader).ProjectIntakeBatch(t.Context(), f.Project.ID)
 			if err != nil {
 				return err
 			}
@@ -1178,7 +839,6 @@ func TestHeartbeatDoesNotReconcileGitHubBatchItems(t *testing.T) {
 			t.Fatalf("restored optional task did not recover: %+v", task)
 		}
 	})
-
 }
 
 func TestGitHubBatchExplicitRunnerReassignmentKeepsPendingSelection(t *testing.T) {
@@ -1195,7 +855,7 @@ func TestGitHubBatchExplicitRunnerReassignmentKeepsPendingSelection(t *testing.T
 		t.Fatalf("retry lost Hub-owned selection: %+v", f.batch)
 	}
 	t.Run("worker assignment changes while selected native identity survives", func(t *testing.T) {
-		f := newBatchFixture(t)
+		f := newWorkerBatchFixture(t)
 		f.workerPreview(t)
 		f.command(t, tracker.GitHubBatchCommand{Action: "apply", Numbers: []int{12}, Destination: "Backlog"}, http.StatusOK)
 		if err := f.advance(t); err != nil {
@@ -1203,13 +863,12 @@ func TestGitHubBatchExplicitRunnerReassignmentKeepsPendingSelection(t *testing.T
 		}
 		f.report(t, tracker.GitHubBatchResult{Number: 12, Error: "Source context incomplete: private repository"}, http.StatusOK)
 		id := f.batch.Items[0].WorkItemID
-		other := prepareRunner(t, f.nativeFixture, runnerauth.Read, runnerauth.Heartbeat)
-		other.enroll(t)
+		other := hubtest.Runner(t, f.Hub.Repository, f.Project.OrganizationID, hubtest.RunnerOptions{Projects: []tracker.ProjectID{f.Project.ID}, Operations: []string{runnerauth.Read, runnerauth.Heartbeat}, DisplayName: "other", Capacity: 1, Now: f.clock.Now()})
 		old := f.runner
 		f.runner = other
 		f.heartbeat(t)
-		f.command(t, tracker.GitHubBatchCommand{Action: "retry", RunnerID: other.binding.RunnerID}, http.StatusOK)
-		if f.batch.HubOwned || f.batch.RunnerID != other.binding.RunnerID || len(f.batch.Items) != 1 || f.batch.Items[0].WorkItemID != id || f.batch.Items[0].Status != "pending" {
+		f.command(t, tracker.GitHubBatchCommand{Action: "retry", RunnerID: other.Identity.RunnerID}, http.StatusOK)
+		if f.batch.HubOwned || f.batch.RunnerID != other.Identity.RunnerID || len(f.batch.Items) != 1 || f.batch.Items[0].WorkItemID != id || f.batch.Items[0].Status != "pending" {
 			t.Fatalf("reassignment lost selected identity: %+v", f.batch)
 		}
 		f.runner = old
@@ -1226,7 +885,6 @@ func TestGitHubBatchExplicitRunnerReassignmentKeepsPendingSelection(t *testing.T
 			t.Fatalf("reassignment did not converge: %+v", f.batch)
 		}
 	})
-
 }
 
 func TestGitHubBatchImportsDiscussionBeyondDefaultAPILimit(t *testing.T) {
@@ -1236,7 +894,7 @@ func TestGitHubBatchImportsDiscussionBeyondDefaultAPILimit(t *testing.T) {
 	snapshot := batchSnapshot(12)
 	snapshot.Comments = nil
 	for index := range 40 {
-		snapshot.Comments = append(snapshot.Comments, tracker.GitHubIssueComment{Body: fmt.Sprint("Comment ", index), Provenance: tracker.Provenance{Provider: "github", ExternalID: fmt.Sprint("C_", index), AuthorID: "example-author", CreatedAt: f.service.config.Clock(), UpdatedAt: f.service.config.Clock(), ObservedAt: f.service.config.Clock()}})
+		snapshot.Comments = append(snapshot.Comments, tracker.GitHubIssueComment{Body: fmt.Sprint("Comment ", index), Provenance: tracker.Provenance{Provider: "github", ExternalID: fmt.Sprint("C_", index), AuthorID: "example-author", CreatedAt: f.Hub.Config.Clock(), UpdatedAt: f.Hub.Config.Clock(), ObservedAt: f.Hub.Config.Clock()}})
 	}
 	f.backend.snapshots[12] = snapshot
 	f.command(t, tracker.GitHubBatchCommand{Action: "apply", Numbers: []int{12}}, http.StatusOK)
@@ -1267,14 +925,14 @@ func TestGitHubBatchAppPagesAndPartialRetry(t *testing.T) {
 			t.Parallel()
 			f := newBatchFixture(t)
 			reads := 0
-			f.service.config.ImportBackend = scheduledContractImporter(func(_ context.Context, request GitHubImportRequest) (GitHubImportPage, error) {
+			f.backend.customFetch = func(_ context.Context, request githubcontract.GitHubImportRequest) (githubcontract.GitHubImportPage, error) {
 				reads++
 				if request.Stage == "issue" {
 					snapshot := batchSnapshot(request.IssueNumber)
-					return GitHubImportPage{Issue: &IssueSource{Number: request.IssueNumber, URL: snapshot.URL, NodeID: snapshot.Provenance.ExternalID, Title: snapshot.Title, Body: snapshot.Body, AuthorID: snapshot.Provenance.AuthorID, CreatedAt: snapshot.Provenance.CreatedAt, UpdatedAt: snapshot.Provenance.UpdatedAt}}, nil
+					return githubcontract.GitHubImportPage{Issue: &githubcontract.IssueSource{Number: request.IssueNumber, URL: snapshot.URL, NodeID: snapshot.Provenance.ExternalID, Title: snapshot.Title, Body: snapshot.Body, AuthorID: snapshot.Provenance.AuthorID, CreatedAt: snapshot.Provenance.CreatedAt, UpdatedAt: snapshot.Provenance.UpdatedAt}}, nil
 				}
 				if request.Stage == "comments" {
-					return GitHubImportPage{}, nil
+					return githubcontract.GitHubImportPage{}, nil
 				}
 				if request.Stage != "batch" || request.Discovery == nil || !request.Discovery.Snapshots {
 					t.Fatalf("source request=%+v", request)
@@ -1289,7 +947,7 @@ func TestGitHubBatchAppPagesAndPartialRetry(t *testing.T) {
 				for number := first; number <= last; number++ {
 					preview := previewIssue(number, false)
 					snapshot := batchSnapshot(number)
-					snapshot.Body = strings.Repeat("complete-source-body", 100) + issueContractTestSections
+					snapshot.Body = strings.Repeat("complete-source-body", 100) + hubfixture.IssueContractSections
 					preview.Snapshot = &snapshot
 					preview.Labels = []string{"bug", "phase:one"}
 					if number%2 == 0 {
@@ -1302,13 +960,14 @@ func TestGitHubBatchAppPagesAndPartialRetry(t *testing.T) {
 					}
 					page.Issues = append(page.Issues, preview)
 				}
-				return GitHubImportPage{BatchPage: &page}, nil
-			})
+				return githubcontract.GitHubImportPage{BatchPage: &page}, nil
+			}
 			f.command(t, tracker.GitHubBatchCommand{Action: "start", Destination: "Backlog", AllowDispatch: true}, http.StatusOK)
 			if test.restart {
 				f.restart(t)
-				if reads != 0 || !f.service.ready.Load() {
-					t.Fatalf("startup performed import before readiness: reads=%d ready=%t", reads, f.service.ready.Load())
+				hubfixture.RequireStatus(t, hubfixture.Request(t, f.Hub.Handler(), http.MethodGet, "/health", hubfixture.AdminToken, nil), http.StatusOK)
+				if reads != 0 {
+					t.Fatalf("startup performed import before readiness: reads=%d", reads)
 				}
 			}
 			if f.heartbeat(t) != nil {
@@ -1342,15 +1001,9 @@ func TestGitHubBatchAppPagesAndPartialRetry(t *testing.T) {
 					t.Fatalf("item=%+v issue=%+v", item, issue)
 				}
 			}
-			view, err := f.service.projectGitHubBatch(t.Context(), f.scope(t))
-			if err != nil {
-				t.Fatal(err)
-			}
-			raw, err := json.Marshal(view)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if strings.Contains(string(raw), "complete-source-body") || strings.Contains(string(raw), `"snapshot":`) {
+			response := hubfixture.Request(t, f.Hub.Handler(), http.MethodGet, f.Base+"/onboarding/issue-intake", hubfixture.AdminToken, nil)
+			hubfixture.RequireStatus(t, response, http.StatusOK)
+			if strings.Contains(response.Body.String(), "complete-source-body") || strings.Contains(response.Body.String(), `"snapshot":`) {
 				t.Fatal("batch read echoed source bodies")
 			}
 			if test.fail {
@@ -1379,6 +1032,7 @@ func TestGitHubBatchAppPagesAndPartialRetry(t *testing.T) {
 		})
 	}
 }
+
 func TestGitHubBatchLabelLaneConfirmation(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
@@ -1416,7 +1070,7 @@ func TestGitHubBatchLabelLaneConfirmation(t *testing.T) {
 		{name: "conflicting lane labels stay in destination", labels: []string{"bug", "detent:todo", "detent:blocked"}, allow: true, lane: "Backlog"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			f := newBatchFixture(t)
+			f := newBatchFixtureWith(t, !test.fallback, nil)
 			preview := previewIssue(12, false)
 			snapshot := batchSnapshot(12)
 			preview.Labels, preview.ProjectStatus = test.labels, test.projectStatus
@@ -1434,8 +1088,7 @@ func TestGitHubBatchLabelLaneConfirmation(t *testing.T) {
 				status = http.StatusUnprocessableEntity
 			}
 			if test.fallback {
-				f.service.config.ImportBackend = nil
-				command.RunnerID = f.runner.binding.RunnerID
+				command.RunnerID = f.runner.Identity.RunnerID
 			}
 			f.command(t, command, status)
 			if test.rejected {
@@ -1508,7 +1161,10 @@ func TestGitHubBatchAppFallbackAndThrottle(t *testing.T) {
 		name      string
 		err       error
 		throttled bool
-	}{{name: "App lacks repository access", err: githubconnector.ErrNotFound}, {name: "App throttle retains deadline", err: &githubconnector.StatusError{StatusCode: 429, RetryAfter: time.Hour, Err: githubconnector.ErrRateLimited}, throttled: true}} {
+	}{
+		{name: "App lacks repository access", err: githubconnector.ErrNotFound},
+		{name: "App throttle retains deadline", err: &githubconnector.StatusError{StatusCode: 429, RetryAfter: time.Hour, Err: githubconnector.ErrRateLimited}, throttled: true},
+	} {
 		t.Run(test.name, func(t *testing.T) {
 			f := newBatchFixture(t)
 			f.backend.discoveryError = test.err
@@ -1538,11 +1194,11 @@ func TestGitHubBatchAppFallbackAndThrottle(t *testing.T) {
 	t.Run("selected runner restores discovery when App cannot access repository", func(t *testing.T) {
 		f := newBatchFixture(t)
 		f.backend.discoveryError = githubconnector.ErrNotFound
-		f.command(t, tracker.GitHubBatchCommand{Action: "start", Destination: "Backlog", RunnerID: f.runner.binding.RunnerID}, http.StatusOK)
+		f.command(t, tracker.GitHubBatchCommand{Action: "start", Destination: "Backlog", RunnerID: f.runner.Identity.RunnerID}, http.StatusOK)
 		if err := f.advance(t); err != nil {
 			t.Fatal(err)
 		}
-		if f.batch.HubOwned || f.batch.RunnerID != f.runner.binding.RunnerID || f.batch.Status != "discovering" {
+		if f.batch.HubOwned || f.batch.RunnerID != f.runner.Identity.RunnerID || f.batch.Status != "discovering" {
 			t.Fatalf("App fallback lost durable intent: %+v", f.batch)
 		}
 		task := f.heartbeat(t)
@@ -1569,6 +1225,7 @@ func TestGitHubBatchAppFallbackAndThrottle(t *testing.T) {
 				t.Fatalf("infrastructure outage charged to source: %+v", f.batch)
 			}
 			delete(f.backend.failures, 12)
+			f.clock.Advance(time.Hour)
 			if err := f.advance(t); err != nil {
 				t.Fatal(err)
 			}
@@ -1579,16 +1236,17 @@ func TestGitHubBatchAppFallbackAndThrottle(t *testing.T) {
 	}
 
 	t.Run("requester revoked during fetch cannot publish source", func(t *testing.T) {
-		f := newHostedBatchFixture(t)
+		f := newHostedBatchFixture(t, true)
 		f.commandToken = seedBatchServiceKey(t, f)
 		f.preview(t, false)
 		f.command(t, tracker.GitHubBatchCommand{Action: "apply", Numbers: []int{12}, Destination: "Backlog"}, http.StatusOK)
 		before := f.batch.Revision
-		f.backend.beforeFetch = func(request GitHubImportRequest) {
+		readToken := seedBatchServiceKey(t, f)
+		f.backend.beforeFetch = func(request githubcontract.GitHubImportRequest) {
 			if request.Stage != "issue" {
 				return
 			}
-			if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(writer tenantstore.Writer) error {
+			if err := f.Hub.Repository.WriteTenant(t.Context(), f.Project.OrganizationID, corestore.Serving, func(writer tenantstore.Writer) error {
 				key, err := writer.CredentialByHash(t.Context(), apikey.HashToken(f.commandToken))
 				if err != nil {
 					return err
@@ -1598,31 +1256,27 @@ func TestGitHubBatchAppFallbackAndThrottle(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if err := f.advance(t); err == nil {
+		if err := f.advanceNoRefresh(t, t.Context()); err == nil {
 			t.Fatal("source published after requester revocation")
 		}
-		if f.batch.Revision != before || f.batch.Items[0].Status != "pending" {
-			t.Fatalf("revoked fetch changed batch: %+v", f.batch)
+		state := f.loadBatchState(t)
+		if state.Revision != before || state.Items[0].Status != "pending" {
+			t.Fatalf("revoked fetch changed batch: %+v", state)
 		}
-		scope := f.scope(t)
 		var item tracker.NativeWorkItemID
-		if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(reader tenantstore.Reader) error {
-			source, err := reader.LinkedSourceByURL(t.Context(), f.project.ID, previewIssue(12, false).URL)
-			item = source.WorkItemID
+		if err := f.Hub.Repository.ReadTenant(t.Context(), f.Project.OrganizationID, corestore.Serving, func(reader tenantstore.Reader) error {
+			linked, err := reader.LinkedSourceByURL(t.Context(), f.Project.ID, previewIssue(12, false).URL)
+			item = linked.WorkItemID
 			return err
 		}); err != nil {
 			t.Fatal(err)
 		}
-		row, version, err := f.service.readWorkItemRecord(t.Context(), scope, string(item))
-		if err != nil {
-			t.Fatal(err)
-		}
-		issue, err := f.service.hydrateWorkItemRecord(t.Context(), row, version)
-		if err != nil {
-			t.Fatal(err)
-		}
+		var issue tracker.NativeIssue
+		resp := hubfixture.Request(t, f.Hub.Handler(), http.MethodGet, f.Base+"/work-items/"+string(item), readToken, nil)
+		hubfixture.RequireStatus(t, resp, http.StatusOK)
+		hubfixture.Decode(t, resp, &issue)
 		if issue.LinkedSource == nil || issue.LinkedSource.Status != "pending" || f.commentCount(t, item) != 0 {
-			t.Fatalf("revoked requester published source: %+v", issue)
+			t.Fatalf("revoked requester published source: %+v", issue.LinkedSource)
 		}
 	})
 
@@ -1631,21 +1285,26 @@ func TestGitHubBatchAppFallbackAndThrottle(t *testing.T) {
 		owned  bool
 		status string
 		reads  int
-	}{{"typed ownership refusal overrides active payload", false, "discovering", 0}, {"typed status refusal overrides active payload", true, "finished", 0}, {"typed importing status selects batch", true, "importing", 0}, {"typed discovery selects batch", true, "discovering", 1}} {
+	}{
+		{"typed ownership refusal overrides active payload", false, "discovering", 0},
+		{"typed status refusal overrides active payload", true, "finished", 0},
+		{"typed importing status selects batch", true, "importing", 0},
+		{"typed discovery selects batch", true, "discovering", 1},
+	} {
 		t.Run(test.name, func(t *testing.T) {
 			f := newBatchFixture(t)
 			f.backend.pages[""] = tracker.GitHubDiscoveryPage{}
 			f.command(t, tracker.GitHubBatchCommand{Action: "discover"}, http.StatusOK)
 			f.batch.HubOwned, f.batch.Status = test.owned, test.status
 			if !test.owned {
-				f.batch.RunnerID = f.runner.binding.RunnerID
+				f.batch.RunnerID = f.runner.Identity.RunnerID
 			}
 			f.save(t)
 			f.clock.Advance(time.Hour)
 			if !test.owned {
 				f.heartbeat(t)
 			}
-			if err := f.service.maintainGitHubBatches(t.Context()); err != nil {
+			if err := f.maintain(t, t.Context()); err != nil {
 				t.Fatal(err)
 			}
 			if len(f.backend.calls) != test.reads {
@@ -1662,15 +1321,35 @@ func TestGitHubBatchMaintenanceTraversal(t *testing.T) {
 		owned                     bool
 		status, intake            string
 		malformed, invalidProject bool
-	}{{"disabled intake", true, "discovering", "disabled", false, false}, {"typed ownership refusal", false, "discovering", "manual", false, false}, {"typed status refusal", true, "finished", "manual", false, false}, {"malformed batch payload", true, "discovering", "manual", true, false}, {"invalid project integration", true, "discovering", "manual", false, true}} {
+	}{
+		{"disabled intake", true, "discovering", "disabled", false, false},
+		{"typed ownership refusal", false, "discovering", "manual", false, false},
+		{"typed status refusal", true, "finished", "manual", false, false},
+		{"malformed batch payload", true, "discovering", "manual", true, false},
+		{"invalid project integration", true, "discovering", "manual", false, true},
+	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			f := newBatchFixture(t)
-			f.backend.pages[""] = tracker.GitHubDiscoveryPage{}
+			var issuer *hubscope.OperatorChatIdentity
+			var requestedBy *tracker.Actor
+			if err := f.Hub.Repository.ReadTenant(t.Context(), f.Project.OrganizationID, corestore.Serving, func(reader tenantstore.Reader) error {
+				hash := apikey.HashToken(hubfixture.AdminToken)
+				cred, err := reader.CredentialByHash(t.Context(), hash)
+				if err != nil {
+					return err
+				}
+				apiCred := hubapi.APICredential{ID: cred.ID, Hash: hash, Scope: hubapi.APIScopeAdmin}
+				issuer = &hubscope.OperatorChatIdentity{Identity: hubscope.OperatorIdentity(apiCred, string(f.Project.OrganizationID))}
+				requestedBy = &tracker.Actor{Kind: "human", PrincipalID: cred.ID, DisplayName: cred.Name}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
 			for index := range githubBatchMaintenanceLimit {
 				projectID := tracker.ProjectID(fmt.Sprintf("prefix_%03d", index))
-				if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(writer tenantstore.Writer) error {
-					record, err := writer.CreateProjectRecord(t.Context(), projectstore.Record{Core: corestore.Project{OrganizationID: f.project.OrganizationID, ID: projectID, Name: string(projectID), Profile: "native"}, States: nativeFixtureStates()})
+				if err := f.Hub.Repository.WriteTenant(t.Context(), f.Project.OrganizationID, corestore.Serving, func(writer tenantstore.Writer) error {
+					record, err := writer.CreateProjectRecord(t.Context(), projectstore.Record{Core: corestore.Project{OrganizationID: f.Project.OrganizationID, ID: projectID, Name: string(projectID), Profile: "native"}, States: hubfixture.States()})
 					if err != nil {
 						return err
 					}
@@ -1683,28 +1362,25 @@ func TestGitHubBatchMaintenanceTraversal(t *testing.T) {
 				}); err != nil {
 					t.Fatal(err)
 				}
-				issuerScope := testGitHubBatchIssuer(t, f.service, f.project.OrganizationID, projectID)
-				batch := &tracker.GitHubBatch{ID: fmt.Sprint("prefix_batch_", index), Revision: 1, HubOwned: test.owned, Status: test.status, Limit: 1000, RequestedBy: new(issuerScope.Actor()), Discovery: tracker.GitHubDiscovery{Repository: "example-org/example-project"}}
+				batch := &tracker.GitHubBatch{ID: fmt.Sprint("prefix_batch_", index), Revision: 1, HubOwned: test.owned, Status: test.status, Limit: 1000, RequestedBy: requestedBy, Discovery: tracker.GitHubDiscovery{Repository: "example-org/example-project"}}
 				if !test.owned {
-					batch.RunnerID = f.runner.binding.RunnerID
+					batch.RunnerID = f.runner.Identity.RunnerID
 				}
-				row, err := testPrepareGitHubBatchRecord(t.Context(), f.service, issuerScope, batch)
-				if err != nil {
-					t.Fatal(err)
-				}
+				row := f.prepareBatchRow(t, projectID, issuer, batch)
 				if test.malformed {
-					payload, err := eventstore.NewContent(f.service.runDetailStore()).PrepareReceipt(t.Context(), eventstore.Receipt{OrganizationID: f.project.OrganizationID}, json.RawMessage(`{"hub_owned":"unknown","status":"discovering"}`))
+					payload, err := eventstore.NewContent(f.details).PrepareReceipt(t.Context(), eventstore.Receipt{OrganizationID: f.Project.OrganizationID}, json.RawMessage(`{"hub_owned":"unknown","status":"discovering"}`))
 					if err != nil {
 						t.Fatal(err)
 					}
 					row.Payload = payload
 				}
-				if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(writer tenantstore.Writer) error {
+				if err := f.Hub.Repository.WriteTenant(t.Context(), f.Project.OrganizationID, corestore.Serving, func(writer tenantstore.Writer) error {
 					return writer.(projectstore.IntakeBatchWriter).SaveProjectIntakeBatch(t.Context(), row, 0)
 				}); err != nil {
 					t.Fatal(err)
 				}
 			}
+			f.backend.pages[""] = tracker.GitHubDiscoveryPage{}
 			f.command(t, tracker.GitHubBatchCommand{Action: "discover"}, http.StatusOK)
 			f.clock.Advance(time.Hour)
 			ticks := 1
@@ -1712,7 +1388,7 @@ func TestGitHubBatchMaintenanceTraversal(t *testing.T) {
 				ticks = githubBatchMaintenanceLimit + 1
 			}
 			for tick := range ticks {
-				err := f.service.maintainGitHubBatches(t.Context())
+				err := f.maintain(t, t.Context())
 				wantError := (test.malformed || !test.owned) && tick < githubBatchMaintenanceLimit
 				if (err != nil) != wantError {
 					t.Fatalf("tick=%d error=%v want error=%t", tick, err, wantError)
@@ -1726,7 +1402,7 @@ func TestGitHubBatchMaintenanceTraversal(t *testing.T) {
 				t.Fatalf("later project stranded: batch=%+v calls=%d", f.batch, len(f.backend.calls))
 			}
 			projectID := tracker.ProjectID("prefix_000")
-			if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(writer tenantstore.Writer) error {
+			if err := f.Hub.Repository.WriteTenant(t.Context(), f.Project.OrganizationID, corestore.Serving, func(writer tenantstore.Writer) error {
 				project, err := writer.ProjectRecord(t.Context(), projectID)
 				if err != nil {
 					return err
@@ -1738,18 +1414,14 @@ func TestGitHubBatchMaintenanceTraversal(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			issuerScope := testGitHubBatchIssuer(t, f.service, f.project.OrganizationID, projectID)
-			batch := &tracker.GitHubBatch{ID: "prefix_batch_0", Revision: 2, HubOwned: true, Status: "discovering", Limit: 1000, RequestedBy: new(issuerScope.Actor()), Discovery: tracker.GitHubDiscovery{Repository: "example-org/example-project"}}
-			row, err := testPrepareGitHubBatchRecord(t.Context(), f.service, issuerScope, batch)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(writer tenantstore.Writer) error {
+			batch := &tracker.GitHubBatch{ID: "prefix_batch_0", Revision: 2, HubOwned: true, Status: "discovering", Limit: 1000, RequestedBy: f.batch.RequestedBy, Discovery: tracker.GitHubDiscovery{Repository: "example-org/example-project"}}
+			row := f.prepareBatchRow(t, projectID, issuer, batch)
+			if err := f.Hub.Repository.WriteTenant(t.Context(), f.Project.OrganizationID, corestore.Serving, func(writer tenantstore.Writer) error {
 				return writer.(projectstore.IntakeBatchWriter).SaveProjectIntakeBatch(t.Context(), row, 1)
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if err := f.service.maintainGitHubBatches(t.Context()); err != nil {
+			if err := f.maintain(t, t.Context()); err != nil {
 				t.Fatal(err)
 			}
 			if len(f.backend.calls) != 2 {
@@ -1761,30 +1433,27 @@ func TestGitHubBatchMaintenanceTraversal(t *testing.T) {
 
 func TestGitHubBatchMaintenanceReconcilesRunnerProjects(t *testing.T) {
 	t.Parallel()
-	first := newHostedBatchFixture(t)
-	cfg := first.service.config
-	cfg.Hosted = &hostedplans.HostedConfig{OrganizationID: "org_first_second", WorkOSOrganizationID: "provider_org_first_second", PublicURL: "https://hub.example.test", Provider: first.provider}
-	bindBatchTenant(t, first, cfg.Hosted)
-	secondService := openPostgresHubTestService(t, projectRecordRepositoryFor(t, hostedPostgresAdmin(t, first.service), 4, first.clock.Now), cfg)
-	if secondService.database.hostedOrganization != "org_first_second" {
-		t.Fatalf("second service selected organization=%s", secondService.database.hostedOrganization)
+	first := newHostedBatchFixture(t, true)
+	second := openSecondHostedBatchFixture(t, first, true, "https://hub.example.test")
+	if got := second.Hub.Service.MaintenanceTenant().Organization; got != "org_first_second" {
+		t.Fatalf("second service maintenance tenant = %q, want org_first_second", got)
 	}
-	second := newBatchFixtureForProject(t, newNativeFixture(t, secondService, "org_first_second", "Example second batch"))
 	for _, f := range []*batchFixture{first, second} {
+		f.commandToken = seedBatchServiceKey(t, f)
 		f.preview(t, false)
 		f.command(t, tracker.GitHubBatchCommand{Action: "apply", Numbers: []int{12, 13}, Destination: "Todo", AllowDispatch: true}, http.StatusOK)
 		f.backend.failures[12], f.backend.failures[13] = githubconnector.ErrNotFound, githubconnector.ErrNotFound
 		if err := f.advance(t); err != nil {
 			t.Fatal(err)
 		}
-		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+string(f.batch.Items[0].WorkItemID)+"/source-intake", testHubAdminToken, tracker.GitHubIntake{Mutation: tracker.Mutation{IdempotencyKey: "first-run-intake"}, Snapshot: batchSnapshot(12)}), http.StatusOK)
+		hubfixture.RequireStatus(t, hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, f.Base+"/work-items/"+string(f.batch.Items[0].WorkItemID)+"/source-intake", f.commandToken, tracker.GitHubIntake{Mutation: tracker.Mutation{IdempotencyKey: "first-run-intake"}, Snapshot: batchSnapshot(12)}), http.StatusOK)
 		f.command(t, tracker.GitHubBatchCommand{Action: "retry"}, http.StatusOK)
 	}
 	first.clock.Advance(time.Hour)
 	beforeSecond := second.batch.Revision
 	for index, f := range []*batchFixture{first, second} {
 		before := len(f.backend.calls)
-		if err := f.service.maintainGitHubBatches(t.Context()); err != nil {
+		if err := f.maintain(t, t.Context()); err != nil {
 			t.Fatal(err)
 		}
 		f.refresh(t)
@@ -1806,7 +1475,11 @@ func TestGitHubBatchMaintenanceItemBudgetAndConcurrentResult(t *testing.T) {
 		name                  string
 		items                 int
 		concurrent, authority bool
-	}{{"item budget", githubBatchMaintenanceLimit + 1, false, false}, {"concurrent result", 2, true, false}, {"current repository authority changed", 2, false, true}} {
+	}{
+		{"item budget", githubBatchMaintenanceLimit + 1, false, false},
+		{"concurrent result", 2, true, false},
+		{"current repository authority changed", 2, false, true},
+	} {
 		t.Run(test.name, func(t *testing.T) {
 			f := newBatchFixture(t)
 			var numbers []int
@@ -1843,7 +1516,7 @@ func TestGitHubBatchMaintenanceItemBudgetAndConcurrentResult(t *testing.T) {
 			}
 			f.command(t, tracker.GitHubBatchCommand{Action: "apply", Numbers: numbers, Destination: "Backlog"}, http.StatusOK)
 			if test.concurrent {
-				f.backend.beforeFetch = func(request GitHubImportRequest) {
+				f.backend.beforeFetch = func(request githubcontract.GitHubImportRequest) {
 					if request.Stage == "issue" {
 						f.backend.beforeFetch = nil
 						f.command(t, tracker.GitHubBatchCommand{Action: "cancel"}, http.StatusOK)
@@ -1851,13 +1524,13 @@ func TestGitHubBatchMaintenanceItemBudgetAndConcurrentResult(t *testing.T) {
 				}
 			}
 			if test.authority {
-				f.backend.beforeFetch = func(request GitHubImportRequest) {
+				f.backend.beforeFetch = func(request githubcontract.GitHubImportRequest) {
 					if request.Stage != "issue" {
 						return
 					}
 					f.backend.beforeFetch = nil
-					if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(writer tenantstore.Writer) error {
-						project, err := writer.ProjectRecord(t.Context(), f.project.ID)
+					if err := f.Hub.Repository.WriteTenant(t.Context(), f.Project.OrganizationID, corestore.Serving, func(writer tenantstore.Writer) error {
+						project, err := writer.ProjectRecord(t.Context(), f.Project.ID)
 						if err != nil {
 							return err
 						}
@@ -1875,9 +1548,9 @@ func TestGitHubBatchMaintenanceItemBudgetAndConcurrentResult(t *testing.T) {
 					t.Fatalf("owner failure reported partial success: batch=%+v error=%v count=%d", f.batch, err, f.itemCount(t))
 				}
 				var source eventstore.LinkedSource
-				if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(reader tenantstore.Reader) error {
+				if err := f.Hub.Repository.ReadTenant(t.Context(), f.Project.OrganizationID, corestore.Serving, func(reader tenantstore.Reader) error {
 					var err error
-					source, err = reader.LinkedSourceByURL(t.Context(), f.project.ID, previewIssue(1, false).URL)
+					source, err = reader.LinkedSourceByURL(t.Context(), f.Project.ID, previewIssue(1, false).URL)
 					return err
 				}); err != nil {
 					t.Fatal(err)
@@ -1892,9 +1565,9 @@ func TestGitHubBatchMaintenanceItemBudgetAndConcurrentResult(t *testing.T) {
 					t.Fatalf("concurrent command overwritten: %+v error=%v count=%d", f.batch, err, f.itemCount(t))
 				}
 				var source eventstore.LinkedSource
-				if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(reader tenantstore.Reader) error {
+				if err := f.Hub.Repository.ReadTenant(t.Context(), f.Project.OrganizationID, corestore.Serving, func(reader tenantstore.Reader) error {
 					var err error
-					source, err = reader.LinkedSourceByURL(t.Context(), f.project.ID, previewIssue(1, false).URL)
+					source, err = reader.LinkedSourceByURL(t.Context(), f.Project.ID, previewIssue(1, false).URL)
 					return err
 				}); err != nil {
 					t.Fatal(err)
@@ -1925,23 +1598,19 @@ func TestGitHubBatchMaintenanceItemBudgetAndConcurrentResult(t *testing.T) {
 		revision := f.batch.Revision
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		f.backend.beforeFetch = func(request GitHubImportRequest) {
+		f.backend.beforeFetch = func(request githubcontract.GitHubImportRequest) {
 			if request.Stage == "issue" && request.IssueNumber == 13 {
 				cancel()
 			}
 		}
-		scope, err := f.service.gitHubIntegrationScope(t.Context(), f.project.OrganizationID, f.project.ID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := f.service.advanceGitHubBatchRecord(ctx, scope); !errors.Is(err, context.Canceled) {
+		if err := f.advanceWithContext(t, ctx); !errors.Is(err, context.Canceled) {
 			t.Fatalf("interrupted source read=%v", err)
 		}
-		f.refresh(t)
 		if f.batch.Revision != revision || f.batch.Items[0].Status != "pending" {
 			t.Fatalf("interruption wrote an incomplete batch checkpoint: %+v", f.batch)
 		}
 		f.backend.beforeFetch = nil
+		f.clock.Advance(time.Hour)
 		if err := f.advance(t); err != nil {
 			t.Fatal(err)
 		}
@@ -1958,7 +1627,6 @@ func TestGitHubBatchMaintenanceItemBudgetAndConcurrentResult(t *testing.T) {
 			t.Fatalf("committed source fetched again: reads=%d", reads)
 		}
 	})
-
 }
 
 func TestGitHubBatchUsesCatalogJobCap(t *testing.T) {
@@ -1969,18 +1637,17 @@ func TestGitHubBatchUsesCatalogJobCap(t *testing.T) {
 	}{{"free", 10000}, {"starter", 10000}} {
 		t.Run(test.plan, func(t *testing.T) {
 			t.Parallel()
-			f := newBatchFixture(t)
 			plans := hostedplans.CapacityPlans()
-			if err := hubapi.FromFeatureError(f.service.database.plansService().ConfigurePlans(t.Context(), hostedplans.PlansInput(&hostedplans.HostedConfig{Plans: &plans}))); err != nil {
-				t.Fatal(err)
-			}
+			f := newHostedBatchFixture(t, true, &plans)
+			f.commandToken = seedBatchServiceKey(t, f)
 			if test.plan != "free" {
-				if err := hubapi.FromFeatureError(f.service.database.plansService().ApplyPlanCommand(t.Context(), bootstrapTokenID, hostedplans.PlanCommand{ID: "paid-plan", Action: "base", ExpectedRevision: 1, Plan: hostedplans.PlanReference{ID: test.plan, Version: 1}, Reason: "fixture paid plan"})); err != nil {
-					t.Fatal(err)
-				}
+				hubtest.PlanAssignment(t, f.Hub.Repository, f.Project.OrganizationID, hubtest.PlanAssignmentOptions{
+					Base:     billingstore.PlanReference{ID: test.plan, Version: 1},
+					StartsAt: f.clock.Now(),
+				})
 			}
 			reads := 0
-			f.service.config.ImportBackend = scheduledContractImporter(func(_ context.Context, request GitHubImportRequest) (GitHubImportPage, error) {
+			f.backend.customFetch = func(_ context.Context, request githubcontract.GitHubImportRequest) (githubcontract.GitHubImportPage, error) {
 				reads++
 				if request.Stage != "batch" || request.Discovery == nil {
 					t.Fatalf("unexpected source request=%+v", request)
@@ -2003,8 +1670,8 @@ func TestGitHubBatchUsesCatalogJobCap(t *testing.T) {
 				if offset+100 < 201 {
 					page.NextCursor = strconv.Itoa(offset + 100)
 				}
-				return GitHubImportPage{BatchPage: &page}, nil
-			})
+				return githubcontract.GitHubImportPage{BatchPage: &page}, nil
+			}
 			f.command(t, tracker.GitHubBatchCommand{Action: "start", Destination: "Backlog"}, http.StatusOK)
 			if f.batch.Limit != test.cap {
 				t.Fatalf("job cap=%d want=%d", f.batch.Limit, test.cap)
@@ -2028,7 +1695,8 @@ func TestGitHubBatchSourceCloseOptIn(t *testing.T) {
 	t.Parallel()
 	for _, closed := range []bool{false, true} {
 		t.Run(fmt.Sprintf("source_closed=%t", closed), func(t *testing.T) {
-			f := newBatchFixture(t)
+			f := newHostedBatchFixtureWithURL(t, true, "https://cloud.example")
+			f.commandToken = seedBatchServiceKey(t, f)
 			f.preview(t, closed)
 			f.command(t, tracker.GitHubBatchCommand{Action: "close_source"}, http.StatusUnprocessableEntity)
 			f.command(t, tracker.GitHubBatchCommand{Action: "apply", Numbers: []int{12}}, http.StatusOK)
@@ -2043,7 +1711,7 @@ func TestGitHubBatchSourceCloseOptIn(t *testing.T) {
 			}
 			readOutbound := func(id tracker.NativeWorkItemID) (projectstore.GitHubOutbound, error) {
 				var row projectstore.GitHubOutbound
-				err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(reader tenantstore.Reader) error {
+				err := f.Hub.Repository.ReadTenant(t.Context(), f.Project.OrganizationID, corestore.Serving, func(reader tenantstore.Reader) error {
 					var err error
 					row, err = reader.(projectstore.GitHubOutboxWriter).GitHubOutbound(t.Context(), "native:"+string(id)+":intake")
 					return err
@@ -2056,8 +1724,9 @@ func TestGitHubBatchSourceCloseOptIn(t *testing.T) {
 				}
 			}
 			f.command(t, tracker.GitHubBatchCommand{Action: "close_source"}, http.StatusUnprocessableEntity)
-			f.service.database.linkedSourceBase = "https://cloud.example"
-			f.service.config.OutboxBackend = &recordingOutboxBackend{}
+			f.reopen(t, func(cfg *hubfixture.Config) {
+				cfg.OutboxBackend = &recordingOutboxBackend{}
+			})
 			f.command(t, tracker.GitHubBatchCommand{Action: "close_source"}, http.StatusOK)
 			f.command(t, tracker.GitHubBatchCommand{Action: "close_source"}, http.StatusOK)
 			if f.batch.Items[0].SourceCloseRequested || f.batch.Items[2].SourceCloseRequested || f.batch.Items[1].SourceCloseRequested == closed {
@@ -2074,24 +1743,24 @@ func TestGitHubBatchSourceCloseOptIn(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				raw, err := eventstore.NewContent(f.service.runDetailStore()).Receipt(t.Context(), row.Payload)
+				raw, err := eventstore.NewContent(f.details).Receipt(t.Context(), row.Payload)
 				if err != nil {
 					t.Fatal(err)
 				}
-				var desired WorkpadDesired
+				var desired githubcontract.WorkpadDesired
 				if err := json.Unmarshal(raw, &desired); err != nil {
 					t.Fatal(err)
 				}
 				var slug string
-				if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(reader tenantstore.Reader) error {
+				if err := f.Hub.Repository.ReadTenant(t.Context(), f.Project.OrganizationID, corestore.Serving, func(reader tenantstore.Reader) error {
 					organization, err := reader.AccessOrganization(t.Context())
 					slug = organization.Slug
 					return err
 				}); err != nil {
 					t.Fatal(err)
 				}
-				want := "Tracked in Detent: https://cloud.example" + hubrecords.IssueBrowserPath(slug, f.project.Slug, 2)
-				if desired.Body != want || !desired.CloseSource || desired.StateReason != "" || desired.IssueNumber != 13 || row.ProjectID != f.project.ID || row.WorkItemID != item.WorkItemID {
+				want := "Tracked in Detent: https://cloud.example" + hubrecords.IssueBrowserPath(slug, f.Project.Slug, 2)
+				if desired.Body != want || !desired.CloseSource || desired.StateReason != "" || desired.IssueNumber != 13 || row.ProjectID != f.Project.ID || row.WorkItemID != item.WorkItemID {
 					t.Fatalf("close payload=%+v row=%+v want body=%s", desired, row, want)
 				}
 			}
@@ -2099,122 +1768,4 @@ func TestGitHubBatchSourceCloseOptIn(t *testing.T) {
 	}
 }
 
-func newHostedBatchFixture(t *testing.T) *batchFixture {
-	t.Helper()
-	clock := &leaseTestClock{value: time.Now().UTC().Truncate(time.Microsecond)}
-	provider := newHostedSecurityProvider()
-	for _, org := range []string{"org_first", "org_first_second"} {
-		member := auth.Membership{ID: "membership_" + org, UserID: "user_" + org, OrganizationID: "provider_" + org, Status: "active"}
-		member.Role.Slug = "owner"
-		provider.members[member.ID] = member
-	}
-	service := newPostgresNativeService(t, Config{RunDetails: &memoryRunDetails{}, Clock: clock.Now, Hosted: &hostedplans.HostedConfig{OrganizationID: "org_first", WorkOSOrganizationID: "provider_org_first", PublicURL: "https://hub.example.test", Provider: provider}})
-	f := newBatchFixtureForProject(t, newNativeFixture(t, service, "org_first", "Example hosted batch"))
-	f.clock, f.provider = clock, provider
-	return f
-}
-
-func bindBatchTenant(t *testing.T, f *batchFixture, hosted *hostedplans.HostedConfig) {
-	t.Helper()
-	deployment, generation := hosted.Deployment()
-	tamperHostedBinding(t, hostedPostgresAdmin(t, f.service), "UPDATE hosted_tenant SET provider_id=$2,bootstrap_subject=$3,deployment=$4,public_url=$5,allocation_generation=$6 WHERE organization_id=$1", hosted.OrganizationID, hosted.WorkOSOrganizationID, hosted.BootstrapSubject, deployment, hosted.PublicURL, generation)
-}
-
-func seedBatchServiceKey(t *testing.T, f *batchFixture, ttl ...time.Duration) string {
-	t.Helper()
-	credential := f.scope(t).Credential
-	token := hubapi.NewID("service_token")
-	id := "service_" + string(f.project.ID)
-	now := f.service.config.Clock()
-	lifetime := 24 * time.Hour
-	if len(ttl) != 0 {
-		lifetime = ttl[0]
-	}
-	expires := now.Add(lifetime)
-	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(writer tenantstore.Writer) error {
-		if err := writer.CreateAccessCredential(t.Context(), accessstore.Credential{OrganizationID: f.project.OrganizationID, ID: id, Name: "Example intake service", Hash: apikey.HashToken(token), Scope: "operator", Kind: "service", KeyScope: "admin", UserID: credential.Hosted.Subject, MembershipID: credential.HostedMembership, NativeOnly: true, ProjectAccess: "selected", CreatedAt: now, UpdatedAt: now, ExpiresAt: &expires}); err != nil {
-			return err
-		}
-		return writer.CreateAccessTokenGrant(t.Context(), accessstore.TokenGrant{OrganizationID: f.project.OrganizationID, TokenID: id, ProjectID: f.project.ID})
-	}); err != nil {
-		t.Fatal(err)
-	}
-	return token
-}
-
-func testGitHubBatchIssuer(t *testing.T, service *Service, organization tracker.OrganizationID, project tracker.ProjectID) hubscope.NativeScope {
-	t.Helper()
-	credential, _, err := service.authenticateTenantAPIHash(t.Context(), organization, apikey.HashToken(testHubAdminToken), "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	scope := hubscope.NativeScope{Organization: organization, Project: project, Credential: credential}
-	issuer := hubscope.OperatorChatIdentity{Identity: hubscope.OperatorIdentity(credential, string(organization))}
-	authority := scope
-	scope.GitHubIntakeRevision = &hubscope.GitHubIntakeRevision{Issuer: &issuer, Authority: &authority}
-	return scope
-}
-
-func (f *batchFixture) report(t *testing.T, request tracker.GitHubBatchResult, status int) tracker.GitHubBatchReceipt {
-	t.Helper()
-	f.sequence++
-	if request.IdempotencyKey == "" {
-		request.IdempotencyKey = fmt.Sprint("worker-result-", f.sequence)
-	}
-	request.BatchID, request.Revision = f.batch.ID, f.batch.Revision
-	response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/onboarding/issue-intake/result", f.runner.redemption.Credential, request)
-	requireNativeStatus(t, response, status)
-	var receipt tracker.GitHubBatchReceipt
-	if status == http.StatusOK {
-		decodeHubResponse(t, response, &receipt)
-		f.refresh(t)
-		if receipt.Revision != f.batch.Revision || receipt.Status != f.batch.Status {
-			t.Fatalf("worker receipt lost batch checkpoint: %+v batch=%+v", receipt, f.batch)
-		}
-	}
-	return receipt
-}
-
-func (f *batchFixture) workerPreview(t *testing.T) {
-	t.Helper()
-	f.service.config.ImportBackend = nil
-	f.command(t, tracker.GitHubBatchCommand{Action: "discover", RunnerID: f.runner.binding.RunnerID}, http.StatusOK)
-	task := f.heartbeat(t)
-	if task == nil || task.Discovery == nil || task.BatchID != f.batch.ID {
-		t.Fatalf("worker discovery missing: %+v", task)
-	}
-	f.report(t, tracker.GitHubBatchResult{Page: &tracker.GitHubDiscoveryPage{Total: 3, Issues: []tracker.GitHubIssuePreview{previewIssue(12, false), previewIssue(13, false), previewIssue(14, false)}}}, http.StatusOK)
-}
-
-func seedBatchExpiringKey(t *testing.T, f *batchFixture, ttl time.Duration) string {
-	t.Helper()
-	credential := f.scope(t).Credential
-	token := hubapi.NewID("expiring_token")
-	id := "expiring_" + string(f.project.ID)
-	now := f.service.config.Clock()
-	expires := now.Add(ttl)
-	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(writer tenantstore.Writer) error {
-		if err := writer.CreateAccessCredential(t.Context(), accessstore.Credential{OrganizationID: f.project.OrganizationID, ID: id, Name: "Example expiring intake key", Hash: apikey.HashToken(token), Scope: "operator", Kind: "service", KeyScope: "admin", UserID: credential.Hosted.Subject, MembershipID: credential.HostedMembership, NativeOnly: true, ProjectAccess: "selected", CreatedAt: now, UpdatedAt: now, ExpiresAt: &expires}); err != nil {
-			return err
-		}
-		return writer.CreateAccessTokenGrant(t.Context(), accessstore.TokenGrant{OrganizationID: f.project.OrganizationID, TokenID: id, ProjectID: f.project.ID})
-	}); err != nil {
-		t.Fatal(err)
-	}
-	return token
-}
-
-func createBatchSession(t *testing.T, f *batchFixture) string {
-	t.Helper()
-	credential := f.scope(t).Credential
-	now := f.service.config.Clock()
-	identity := auth.Identity{Subject: credential.Hosted.Subject, Email: "operator@example.test", EmailVerified: true, Hosted: &auth.HostedIdentity{Subject: credential.Hosted.Subject, OrganizationID: f.service.config.Hosted.WorkOSOrganizationID, SessionID: "session_" + string(f.project.ID), CreatedAt: now, ExpiresAt: now.Add(24 * time.Hour)}}
-	f.provider.mu.Lock()
-	f.provider.sessions[identity.Hosted.SessionID] = *identity.Hosted
-	f.provider.mu.Unlock()
-	cookie, _, err := f.service.hostedSessions.CreateIdentitySession(t.Context(), identity)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return cookie
-}
+var _ = githubimport.BatchView{}

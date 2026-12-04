@@ -3,6 +3,7 @@ package hubserver
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"time"
 
 	"github.com/labstack/echo/v4"
@@ -60,11 +61,12 @@ const (
 )
 
 var (
+	errSpritesTokenRejected            = sprites.ErrTokenRejected
+	errSpritesBilling                  = sprites.ErrBilling
 	errActionRunClaimed                = projectops.ErrActionRunClaimed
 	actionRunReasonFor                 = projectops.ActionRunReasonFor
 	validActionRunReason               = projectops.ValidActionRunReason
 	forwardRunStatus                   = projectops.ForwardRunStatus
-	readPlacementSpriteUsage           = projectops.ReadPlacementSpriteUsage
 	placementRunnerCompatible          = projectops.PlacementRunnerCompatible
 	errClaimPlacementSnapshotRequired  = projectops.ErrClaimPlacementSnapshotRequired
 	pruneExpiredProjectDiagnostics     = projectops.PruneExpiredProjectDiagnostics
@@ -74,6 +76,13 @@ var (
 	spriteAllocationRunnerAllowedFacts = projectops.SpriteAllocationRunnerAllowedFacts
 	projectSpriteAllocationRecord      = projectops.ProjectSpriteAllocationRecord
 )
+
+type spritePoolSettings = sprites.PoolSettings
+
+func validSpritesSlug(slug string) bool { return sprites.ValidSlug(slug) }
+func validateSpritesToken(ctx context.Context, client *http.Client, token []byte) (string, []byte, func(context.Context), error) {
+	return sprites.ResolveToken(ctx, client, token)
+}
 
 func (s *Service) projectAdminOps() *projectops.Admin {
 	return projectops.NewAdmin(projectops.AdminDeps{
@@ -578,10 +587,6 @@ func (s *Service) executeSpritePoolSettingsCommand(ctx context.Context, scope hu
 	return s.projectSpriteOps().ExecuteSpritePoolSettingsCommand(ctx, scope, command, input, resolve)
 }
 
-func (s *Service) updateSpritePool(ctx context.Context, scope hubscope.NativeScope, settings spritePoolSettings, tier *string) error {
-	return s.projectSpriteOps().UpdateSpritePool(ctx, scope, settings, tier)
-}
-
 func (s *Service) scaleSpritePool(ctx context.Context, scope hubscope.NativeScope, allowCreate bool) error {
 	return s.projectSpriteOps().ScaleSpritePool(ctx, scope, allowCreate)
 }
@@ -600,15 +605,4 @@ func (s *Service) readProjectSpriteAllocation(ctx context.Context, scope hubscop
 
 func (s *Service) setProjectSpriteAllocationRecord(ctx context.Context, scope hubscope.NativeScope, operation string, request projectSpriteAllocationRequest) (json.RawMessage, error) {
 	return s.projectSpriteOps().SetProjectSpriteAllocationRecord(ctx, scope, operation, request)
-}
-
-func (s *Service) createPoolSpriteWithNames(ctx context.Context, scope hubscope.NativeScope, settings spritePoolSettings, allowOrganization bool, names *spriteNameGenerator) (bool, error) {
-	if names.generator == nil {
-		names.generator = sprites.NewNameGenerator(names.intN)
-	}
-	return s.projectSpriteOps().CreatePoolSpriteWithNames(ctx, scope, settings, allowOrganization, names.generator)
-}
-
-func (s *Service) deletePoolSprite(ctx context.Context, scope hubscope.NativeScope, member spritePoolMember) error {
-	return s.projectSpriteOps().DeletePoolSprite(ctx, scope, member)
 }

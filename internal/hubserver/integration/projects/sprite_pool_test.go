@@ -1,4 +1,4 @@
-package hubserver
+package projects_test
 
 import (
 	"bufio"
@@ -17,19 +17,23 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/labstack/echo/v4"
 
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/budget"
 	chatpkg "github.com/digitaldrywood/detent/internal/chat"
-	"github.com/digitaldrywood/detent/internal/hubsecrets"
+	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/integration/hubfixture"
+	"github.com/digitaldrywood/detent/internal/hubserver/internal/hubdeps"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
+	"github.com/digitaldrywood/detent/internal/hubserver/projectops"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/sprites"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/mutation"
 	"github.com/digitaldrywood/detent/internal/operatortool"
@@ -55,27 +59,21 @@ func TestSpritePoolPlacement(t *testing.T) {
 		{"blended subtracts local slots", "blended", 3, 0, 2, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			f, scope, provider := newSpritePoolFixture(t, "")
-			keys := f.service.config.SecretKeys
-			hosted := f.service.config.Hosted
-			f.service.config.SecretKeys = nil
-			f.service.config.Hosted = nil
+			f, scope, provider, ops := newSpritePoolFixture(t, "")
 			local := placementFixtureRunner(t, f, "local-runner", "local", false, 1, "gpt-6.1-sol", "test-model")
 			if !test.localFree {
-				busy := f.create(t, "already running")
-				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", local.redemption.Credential, providerClaim(local, busy, "busy")), http.StatusOK)
+				busy := f.Create(t, "already running")
+				hubfixture.RequireStatus(t, hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, f.Base+"/claims", local.Redemption.Credential, hubfixture.ProviderClaim(local, busy, "busy")), http.StatusOK)
 			}
 			for i := 2; i < test.depth; i++ {
-				f.create(t, fmt.Sprintf("extra %d", i))
+				f.Create(t, fmt.Sprintf("extra %d", i))
 			}
 			placement := policy.Placement{Mode: test.mode, OverflowSlots: test.overflow}
 			if test.mode == "local_first" {
 				placement.TodoThreshold = 3
 			}
 			setPlacementFixture(t, f, placement, 2)
-			f.service.config.SecretKeys = keys
-			f.service.config.Hosted = hosted
-			if err := f.service.scaleSpritePool(t.Context(), scope, true); err != nil {
+			if err := ops.ScaleSpritePool(t.Context(), scope, true); err != nil {
 				t.Fatal(err)
 			}
 			if len(provider.created) != test.wantCreated {
@@ -87,7 +85,7 @@ func TestSpritePoolPlacement(t *testing.T) {
 
 type spritePoolProvider struct {
 	mu               sync.Mutex
-	f                nativeFixture
+	f                hubfixture.Native
 	token            string
 	tokens           []string
 	fail             string
@@ -95,7 +93,7 @@ type spritePoolProvider struct {
 	conflictStatus   int
 	created, deleted []string
 	runners          []runnerauth.Redemption
-	manual           []runnerFixture
+	manual           []hubfixture.Runner
 	checkpoint       int
 	started          chan struct{}
 	deleteStarted    chan struct{}
@@ -114,7 +112,7 @@ func (p *spritePoolProvider) scriptToken(script string) string {
 	return ""
 }
 
-func newSpritePoolFixture(t *testing.T, failure string) (nativeFixture, hubscope.NativeScope, *spritePoolProvider) {
+func newSpritePoolFixture(t *testing.T, failure string) (hubfixture.Native, hubscope.NativeScope, *spritePoolProvider, *projectops.SpriteService) {
 	t.Helper()
 	provider := &spritePoolProvider{fail: failure}
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -253,7 +251,7 @@ func newSpritePoolFixture(t *testing.T, failure string) (nativeFixture, hubscope
 			t.Error("registration must carry pool access tier")
 		}
 		redemption := runnerauth.Redemption{IsolationTier: tier, Binding: binding, Credential: credential, Hostname: name, SpriteName: name, DisplayName: name, Capacity: 1, Version: "fixture"}
-		response := performHubAPIRequest(t, provider.f.service, http.MethodPost, "/api/v2/organizations/"+string(provider.f.project.OrganizationID)+"/runner-enrollments/redeem", token, redemption)
+		response := hubfixture.Request(t, provider.f.Hub.Handler(), http.MethodPost, "/api/v2/organizations/"+string(provider.f.Project.OrganizationID)+"/runner-enrollments/redeem", token, redemption)
 		if response.Code != http.StatusCreated {
 			t.Errorf("bootstrap enrollment = %d: %s", response.Code, response.Body.String())
 			return
@@ -289,18 +287,7 @@ func newSpritePoolFixture(t *testing.T, failure string) (nativeFixture, hubscope
 		response.Body = &spritePipeBody{Conn: local, reader: reader}
 		return response, nil
 	})}
-	f, scope, _ := newSpriteWakeFixture(t, client, false, 0)
-	storeOrganizationSpritesSecret(t, f, spritesSecretSentinel)
-	approveHubTestPolicy(t, f.service, f.base+"/policy", hubTestPolicy())
-	f.create(t, "first")
-	f.create(t, "second")
-	f.service.spriteWakeWork.Wait()
-	if failure == "installer" {
-		provider.manual = enrollSpriteWakeRunners(t, f, time.Hour, "existing-one", "existing-two")
-	}
-	f.service.config.Hosted = &hostedplans.HostedConfig{OrganizationID: string(f.project.OrganizationID), PublicURL: "https://hub.example.test"}
-	f.service.config.Version = "v0.117.99"
-	f.service.config.Deps().GenerateToken = func() (string, error) {
+	generateToken := func() (string, error) {
 		token, err := apikey.GenerateToken()
 		provider.mu.Lock()
 		provider.token = token
@@ -308,12 +295,53 @@ func newSpritePoolFixture(t *testing.T, failure string) (nativeFixture, hubscope
 		provider.mu.Unlock()
 		return token, err
 	}
-	provider.f = f
-	hosted := f.service.config.Hosted
-	f.service.config.Hosted = nil
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	keys := hubfixture.SecretKeys(t)
+	h := hubfixture.OpenDeps(t, hubfixture.Config{
+		Clock: func() time.Time { return now },
+	}, hubdeps.Deps{GenerateToken: generateToken})
+	f := hubfixture.NewNative(t, h, h.Primary, "Example sprite pool")
+	scope := placementFixtureScope(t, f)
+	envelope, err := keys.Seal([]byte(spritesSecretSentinel), accessstore.SecretAAD(scope.Organization, "", flySpritesToken))
+	if err != nil {
+		t.Fatal(err)
+	}
+	placementFixtureWrite(t, f, func(w tenantstore.Writer) error {
+		return w.StoreAccessSecret(t.Context(), accessstore.Secret{
+			OrganizationID:   scope.Organization,
+			Kind:             flySpritesToken,
+			OrganizationSlug: "detent-test",
+			Envelope:         envelope,
+			UpdatedAt:        now,
+		}, accessstore.SecretAudit{
+			OrganizationID: scope.Organization,
+			Actor:          scope.Credential.ID,
+			Kind:           flySpritesToken,
+			Event:          "set",
+			KeyVersion:     envelope.Version,
+			RecordedAt:     now,
+		})
+	})
+	hubfixture.ApprovePolicy(t, f.Hub, f.Base+"/policy", hubfixture.Policy())
+	f.Create(t, "first")
+	f.Create(t, "second")
+	if failure == "installer" {
+		for _, name := range []string{"existing-one", "existing-two"} {
+			r := hubfixture.PrepareRunner(t, f, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat)
+			r.Redemption.Hostname, r.Redemption.SpriteName, r.Redemption.DisplayName = name, name, name
+			r.Enroll(t)
+			placementFixtureHeartbeat(t, f, r.Binding.RunnerID, now.Add(-time.Hour))
+			provider.manual = append(provider.manual, r)
+		}
+	}
 	setPlacementFixture(t, f, policy.Placement{Mode: "blended"}, 2)
-	f.service.config.Hosted = hosted
-	return f, scope, provider
+	f.Hub.Config.SecretKeys = keys
+	f.Hub.Config.SpritesHTTPClient = client
+	f.Hub.Config.Version = "v0.117.99"
+	f.Hub.Config.Hosted = &hostedplans.HostedConfig{OrganizationID: string(f.Project.OrganizationID), PublicURL: "https://hub.example.test"}
+	provider.f = f
+	ops := testSpriteOpsWith(f.Hub, generateToken)
+	return f, scope, provider, ops
 }
 
 type spritePipeListener struct{ conn net.Conn }
@@ -361,7 +389,7 @@ func TestSpritePoolLifecycle(t *testing.T) {
 		{"legacy hex names survive reconciliation and retirement", "", 2, 2, 2, false, nil, false, "", []string{"detent-0123456789abcdef0123456789abcdef", "detent-fedcba9876543210fedcba9876543210"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			f, scope, provider := newSpritePoolFixture(t, test.failure)
+			f, scope, provider, ops := newSpritePoolFixture(t, test.failure)
 			if test.tier != "" {
 				spriteFixtureExec(t, f, `UPDATE organization_sprite_pools SET isolation_tier=$1 WHERE organization_id=$2`, test.tier, scope.Organization)
 			}
@@ -370,34 +398,31 @@ func TestSpritePoolLifecycle(t *testing.T) {
 			}
 			var err error
 			if test.names != nil {
-				view, readErr := f.service.readSpritePool(t.Context(), scope)
+				view, readErr := ops.ReadSpritePool(t.Context(), scope)
 				if readErr != nil {
 					t.Fatal(readErr)
 				}
 				for _, name := range test.names {
-					created, createErr := f.service.createPoolSpriteNamed(t.Context(), scope, view.PoolSettings, true, name)
+					created, createErr := ops.CreatePoolSpriteNamed(t.Context(), scope, view.PoolSettings, true, name)
 					if !created || createErr != nil {
 						t.Fatalf("legacy member: created=%t err=%v", created, createErr)
 					}
 				}
-				if err = f.service.scaleSpritePool(t.Context(), scope, false); err != nil {
+				if err = ops.ScaleSpritePool(t.Context(), scope, false); err != nil {
 					t.Fatal(err)
 				}
-			} else if test.failure == "" {
-				f.service.wakeSpriteRunnersAfter(t.Context(), scope, json.RawMessage(`{"state":"Todo"}`))
-				f.service.spriteWakeWork.Wait()
 			} else {
-				err = f.service.scaleSpritePool(t.Context(), scope, true)
+				err = ops.ScaleSpritePool(t.Context(), scope, true)
 			}
 			if (err != nil) != (test.failure != "") {
 				t.Fatalf("scale error = %v", err)
 			}
-			view, err := f.service.readSpritePool(t.Context(), scope)
+			view, err := ops.ReadSpritePool(t.Context(), scope)
 			if err != nil {
 				t.Fatal(err)
 			}
 			for _, member := range view.Members {
-				if test.names == nil && !strings.HasPrefix(member.Name, "sprite-") || !validSpritesSlug(member.Name) {
+				if test.names == nil && !strings.HasPrefix(member.Name, "sprite-") || !sprites.ValidSlug(member.Name) {
 					t.Fatalf("invalid new member name %q", member.Name)
 				}
 				if strings.Contains(member.BootstrapLog, provider.token) || strings.Contains(member.BootstrapLog, "private-provider-secret") || strings.Contains(member.BootstrapLog, spritesSecretSentinel) {
@@ -417,7 +442,7 @@ func TestSpritePoolLifecycle(t *testing.T) {
 					}
 				}
 				if test.failure == "" {
-					token, tokenErr := f.service.poolSpriteToken(t.Context(), scope, member.Name)
+					token, tokenErr := ops.PoolSpriteToken(t.Context(), scope, member.Name)
 					if tokenErr != nil || string(token) != spritesSecretSentinel {
 						t.Fatalf("member token lookup failed: %v", tokenErr)
 					}
@@ -434,65 +459,72 @@ func TestSpritePoolLifecycle(t *testing.T) {
 			if test.setup != nil {
 				for _, runner := range provider.runners {
 					checks := runnerauth.LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "passed", RunnerSetupDeclared: test.setup}
-					response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/machines/"+string(runner.MachineID)+"/heartbeat", runner.Credential, map[string]any{"display_name": runner.DisplayName, "capacity": runner.Capacity, "version": runner.Version, "sprite_name": runner.SpriteName, "local_checks": checks})
-					requireNativeStatus(t, response, http.StatusOK)
+					response := hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, f.Base+"/machines/"+string(runner.MachineID)+"/heartbeat", runner.Credential, map[string]any{"display_name": runner.DisplayName, "capacity": runner.Capacity, "version": runner.Version, "sprite_name": runner.SpriteName, "local_checks": checks})
+					hubfixture.RequireStatus(t, response, http.StatusOK)
 				}
-				f.service.spriteWakeWork.Wait()
 			}
-			view.Bootstrap = "private-saved-bootstrap"
-			status, err := f.service.coordinatorSpritePoolStatus(t.Context(), scope, view, "/settings/integrations#sprites", scope.Project)
+			responseView, err := ops.SpritePoolResponse(t.Context(), scope)
 			if err != nil {
 				t.Fatal(err)
 			}
-			encoded, err := json.Marshal(status)
+			encoded, err := json.Marshal(responseView)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if strings.Contains(string(encoded), "private-saved-bootstrap") || strings.Contains(string(encoded), spritesSecretSentinel) || strings.Contains(string(encoded), "private-provider-secret") {
-				t.Fatal("onboarding status exposed private setup or credentials")
+			if strings.Contains(string(encoded), spritesSecretSentinel) || strings.Contains(string(encoded), "private-provider-secret") {
+				t.Fatal("sprite pool response exposed private setup or credentials")
 			}
-			projection := status.(map[string]any)
-			declaration := projection["runner_setup_declared"].(*bool)
+			declaration := responseView.RunnerSetupDeclared
 			if (declaration == nil) != (test.setup == nil) || declaration != nil && *declaration != *test.setup {
 				t.Fatalf("setup declaration = %v, want %v", declaration, test.setup)
+			}
+			connected := 0
+			for _, member := range responseView.Members {
+				if member.RunnerID != "" && member.State == "enrolled" {
+					r, err := ops.SpritePoolRunner(t.Context(), scope, member.RunnerID)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if r.State == "active" && r.ConnectionHealth == "online" {
+						connected++
+					}
+					if len(r.ProviderCapacity) != 0 {
+						t.Fatal("enrollment without provider reports was claimed ready")
+					}
+				}
 			}
 			wantConnected := 0
 			if test.failure == "" {
 				wantConnected = 2
 			}
-			if projection["connected_runners"] != wantConnected {
-				t.Fatalf("connected=%v, want %d", projection["connected_runners"], wantConnected)
-			}
-			for _, member := range projection["members"].([]map[string]any) {
-				if member["provider_readiness"] != "unavailable" {
-					t.Fatal("enrollment without provider reports was claimed ready")
-				}
+			if connected != wantConnected {
+				t.Fatalf("connected=%v, want %d", connected, wantConnected)
 			}
 			if test.failure == "" {
 				setSpriteIssuesArchived(t, f, true)
-				setSpriteMembersIdleSince(t, f, f.service.config.Clock().Add(-time.Hour))
+				setSpriteMembersIdleSince(t, f, f.Hub.Config.Clock().Add(-time.Hour))
 				if test.heartbeat {
 					runner := provider.runners[0]
-					response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/machines/"+string(runner.MachineID)+"/heartbeat", runner.Credential, map[string]any{"display_name": runner.DisplayName, "capacity": runner.Capacity, "version": runner.Version, "sprite_name": runner.SpriteName})
-					requireNativeStatus(t, response, http.StatusOK)
-				} else {
-					f.service.startSpriteLifecycle(t.Context(), scope, "")
+					response := hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, f.Base+"/machines/"+string(runner.MachineID)+"/heartbeat", runner.Credential, map[string]any{"display_name": runner.DisplayName, "capacity": runner.Capacity, "version": runner.Version, "sprite_name": runner.SpriteName})
+					hubfixture.RequireStatus(t, response, http.StatusOK)
 				}
-				f.service.spriteWakeWork.Wait()
+				if err := ops.ScaleSpritePool(t.Context(), scope, false); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if len(provider.created) != test.wantCreated || len(provider.deleted) != test.wantDeleted || provider.checkpoint != test.wantCheckpoint {
 				t.Fatalf("provider created=%d deleted=%d checkpoint=%d", len(provider.created), len(provider.deleted), provider.checkpoint)
 			}
 			for _, runner := range provider.manual {
 				for _, deleted := range provider.deleted {
-					if deleted == runner.redemption.SpriteName {
+					if deleted == runner.Redemption.SpriteName {
 						t.Fatal("failed provisioning deleted a preexisting Sprite")
 					}
 				}
-				response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/machines/"+string(runner.binding.MachineID)+"/heartbeat", runner.redemption.Credential, map[string]any{"display_name": runner.redemption.Hostname, "capacity": 1, "version": "fixture"})
-				requireNativeStatus(t, response, http.StatusOK)
+				response := hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, f.Base+"/machines/"+string(runner.Binding.MachineID)+"/heartbeat", runner.Redemption.Credential, map[string]any{"display_name": runner.Redemption.Hostname, "capacity": 1, "version": "fixture"})
+				hubfixture.RequireStatus(t, response, http.StatusOK)
 			}
-			view, err = f.service.readSpritePool(t.Context(), scope)
+			view, err = ops.ReadSpritePool(t.Context(), scope)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -503,7 +535,7 @@ func TestSpritePoolLifecycle(t *testing.T) {
 			}
 			if test.failure != "" {
 				provider.fail = ""
-				if err := f.service.scaleSpritePool(context.Background(), scope, true); err != nil {
+				if err := ops.ScaleSpritePool(context.Background(), scope, true); err != nil {
 					t.Fatalf("next native scale-up cannot replace failure: %v", err)
 				}
 				if len(provider.created) != 3 {
@@ -532,45 +564,42 @@ func TestSpritePoolNameCollisions(t *testing.T) {
 		{"provider collisions are bounded", 10, http.StatusBadRequest, false, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			f, scope, provider := newSpritePoolFixture(t, "")
+			f, scope, provider, ops := newSpritePoolFixture(t, "")
 			provider.nameConflicts, provider.conflictStatus = test.conflicts, test.status
 			if test.retired {
 				provider.stage = func(stage string) {
 					if stage == "create conflict" {
 						name := provider.created[len(provider.created)-1]
-						if err := f.service.retirePoolSpriteReservation(t.Context(), scope, name, "reservation retired\n", false); err != nil {
+						if err := ops.RetirePoolSpriteReservation(t.Context(), scope, name, "reservation retired\n", false); err != nil {
 							t.Error(err)
 						}
 					}
 				}
 			}
 			if test.stored {
-				hosted := f.service.config.Hosted
-				f.service.config.Hosted = nil
-				historical := prepareRunner(t, f, runnerauth.Read)
-				f.service.config.Hosted = hosted
-				createSpriteMemberFixture(t, f, runnerstore.SpriteMembership{Name: "sprite-bright-badger", ProviderOrganization: "detent-test", EnrollmentID: historical.enrollment.ID, State: "deleted"})
+				historical := hubfixture.PrepareRunner(t, f, runnerauth.Read)
+				createSpriteMemberFixture(t, f, runnerstore.SpriteMembership{Name: "sprite-bright-badger", ProviderOrganization: "detent-test", EnrollmentID: historical.Enrollment.ID, State: "deleted"})
 			}
-			view, err := f.service.readSpritePool(t.Context(), scope)
+			view, err := ops.ReadSpritePool(t.Context(), scope)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if test.stored {
-				created, err := f.service.createPoolSpriteNamed(t.Context(), scope, view.PoolSettings, true, "sprite-bright-badger")
-				if created || !errors.Is(err, errSpriteNameTaken) || len(provider.created) != 0 {
+				created, err := ops.CreatePoolSpriteNamed(t.Context(), scope, view.PoolSettings, true, "sprite-bright-badger")
+				if created || !errors.Is(err, sprites.ErrNameTaken) || len(provider.created) != 0 {
 					t.Fatalf("insert collision was not retried: created=%t err=%v", created, err)
 				}
 			}
 			draws := 0
-			names := spriteNameGenerator{intN: func(n int) int {
+			names := sprites.NewNameGenerator(func(n int) int {
 				value := draws / 2
 				draws++
 				return value % n
-			}}
+			})
 			for range 2 {
-				created, err := f.service.createPoolSpriteWithNames(t.Context(), scope, view.PoolSettings, true, &names)
+				created, err := ops.CreatePoolSpriteWithNames(t.Context(), scope, view.PoolSettings, true, names)
 				if test.conflicts == 10 {
-					if !created || !errors.Is(err, errSpriteNamesExhausted) || len(provider.created) != 10 {
+					if !created || !errors.Is(err, sprites.ErrNamesExhausted) || len(provider.created) != 10 {
 						t.Fatalf("unbounded conflict handling: created=%t err=%v calls=%d", created, err, len(provider.created))
 					}
 					break
@@ -591,7 +620,7 @@ func TestSpritePoolNameCollisions(t *testing.T) {
 				if i < test.conflicts {
 					var state string
 					var revoked bool
-					if err := nativeAttemptTestDatabase(t, f).QueryRowContext(t.Context(), `SELECT m.state,e.revoked_at IS NOT NULL FROM runner_sprite_memberships m JOIN runner_enrollments e ON e.organization_id=m.organization_id AND e.id=m.enrollment_id WHERE m.organization_id=$1 AND m.name=$2`, scope.Organization, name).Scan(&state, &revoked); err != nil {
+					if err := f.Hub.Admin.QueryRowContext(t.Context(), `SELECT m.state,e.revoked_at IS NOT NULL FROM runner_sprite_memberships m JOIN runner_enrollments e ON e.organization_id=m.organization_id AND e.id=m.enrollment_id WHERE m.organization_id=$1 AND m.name=$2`, scope.Organization, name).Scan(&state, &revoked); err != nil {
 						t.Fatal(err)
 					}
 					if state != "deleted" || !revoked {
@@ -627,38 +656,35 @@ func TestSpritePoolCapacity(t *testing.T) {
 		{name: "waking a paused member avoids creating a replacement", runners: 1, reports: true, paused: true, wake: true, wantPending: 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			f, scope, _ := newSpritePoolFixture(t, "")
-			hosted := f.service.config.Hosted
-			f.service.config.Hosted = nil
+			f, scope, _, ops := newSpritePoolFixture(t, "")
 			for i := range test.runners {
-				r := prepareRunner(t, f, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat)
-				r.redemption.SpriteName = r.redemption.Hostname
-				r.enroll(t)
+				r := hubfixture.PrepareRunner(t, f, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat)
+				r.Redemption.SpriteName = r.Redemption.Hostname
+				r.Enroll(t)
 				if test.reports {
-					report := capacityReport(f.service.config.Clock())
+					report := hubfixture.CapacityReport(f.Hub.Config.Clock())
 					report.Models = []string{"gpt-6.1-sol"}
 					if test.separate {
 						report.SharedAccountAlias = string(rune('a' + i))
 					}
 					placementFixtureWrite(t, f, func(w tenantstore.Writer) error {
-						return w.ReplaceRunnerProviderReports(t.Context(), r.binding.RunnerID, []providercapacity.Report{report})
+						return w.ReplaceRunnerProviderReports(t.Context(), r.Binding.RunnerID, []providercapacity.Report{report})
 					})
 				}
 				if test.paused {
-					placementFixtureHeartbeat(t, f, r.binding.RunnerID, f.service.config.Clock().Add(-time.Minute))
+					placementFixtureHeartbeat(t, f, r.Binding.RunnerID, f.Hub.Config.Clock().Add(-time.Minute))
 				}
 			}
-			f.service.config.Hosted = hosted
 			if test.wake {
-				if _, err := f.service.wakeSpriteRunners(t.Context(), scope, "Todo"); err != nil {
+				if _, err := ops.WakeSpriteRunners(t.Context(), scope, "Todo"); err != nil {
 					t.Fatal(err)
 				}
 			}
-			view, err := f.service.readSpritePool(t.Context(), scope)
+			view, err := ops.ReadSpritePool(t.Context(), scope)
 			if err != nil {
 				t.Fatal(err)
 			}
-			input, _, err := f.service.spritePoolSnapshot(t.Context(), scope, view)
+			input, _, err := ops.SpritePoolSnapshot(t.Context(), scope, view)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -681,7 +707,7 @@ func TestSpritePoolFreshAuthority(t *testing.T) {
 		{"project boundary", "project", false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			f, scope, provider := newSpritePoolFixture(t, "")
+			f, scope, provider, ops := newSpritePoolFixture(t, "")
 			switch test.change {
 			case "secret":
 				spriteFixtureExec(t, f, `DELETE FROM organization_secrets WHERE organization_id=$1`, scope.Organization)
@@ -691,14 +717,14 @@ func TestSpritePoolFreshAuthority(t *testing.T) {
 					if err != nil {
 						return err
 					}
-					return w.RevokeAccessCredential(t.Context(), pool.ConfiguredBy, f.service.config.Clock())
+					return w.RevokeAccessCredential(t.Context(), pool.ConfiguredBy, f.Hub.Config.Clock())
 				})
 			case "disable":
 				spriteFixtureExec(t, f, `UPDATE organization_sprite_pools SET max_runners=0 WHERE organization_id=$1`, scope.Organization)
 			case "project":
 				scope.Organization = "org_foreign"
 			}
-			err := f.service.scaleSpritePool(t.Context(), scope, true)
+			err := ops.ScaleSpritePool(t.Context(), scope, true)
 			if (err != nil) != test.wantError {
 				t.Fatalf("scale error=%v", err)
 			}
@@ -711,13 +737,17 @@ func TestSpritePoolFreshAuthority(t *testing.T) {
 
 func TestSpritePoolCancelledBootstrap(t *testing.T) {
 	t.Parallel()
-	f, scope, provider := newSpritePoolFixture(t, "cancel")
+	_, scope, provider, ops := newSpritePoolFixture(t, "cancel")
 	provider.started = make(chan struct{})
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
 	done := make(chan error, 1)
-	go func() { done <- f.service.scaleSpritePool(ctx, scope, true) }()
-	waitSpriteWake(t, provider.started)
+	go func() { done <- ops.ScaleSpritePool(ctx, scope, true) }()
+	select {
+	case <-provider.started:
+	case <-testenv.WaitContext(t, t.Context()).Done():
+		t.Fatal("bootstrap did not start")
+	}
 	cancel()
 	select {
 	case err := <-done:
@@ -727,7 +757,7 @@ func TestSpritePoolCancelledBootstrap(t *testing.T) {
 	case <-testenv.WaitContext(t, t.Context()).Done():
 		t.Fatal("cancelled bootstrap did not join")
 	}
-	view, err := f.service.readSpritePool(t.Context(), scope)
+	view, err := ops.ReadSpritePool(t.Context(), scope)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -735,7 +765,7 @@ func TestSpritePoolCancelledBootstrap(t *testing.T) {
 		t.Fatalf("cancelled lifecycle=%+v deleted=%d", view.Members, len(provider.deleted))
 	}
 	provider.fail = ""
-	if err := f.service.scaleSpritePool(t.Context(), scope, false); err != nil {
+	if err := ops.ScaleSpritePool(t.Context(), scope, false); err != nil {
 		t.Fatal(err)
 	}
 	if len(provider.deleted) != 1 {
@@ -762,15 +792,15 @@ func TestSpritePoolDeletionBoundaries(t *testing.T) {
 		{"retiring members do not cause excess retirement", "retiring", 0, false, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			f, scope, provider := newSpritePoolFixture(t, "")
+			f, scope, provider, ops := newSpritePoolFixture(t, "")
 			if test.managed {
 				setSpriteAllocationFixture(t, f, 2, 0)
 			}
-			if err := f.service.scaleSpritePool(t.Context(), scope, true); err != nil {
+			if err := ops.ScaleSpritePool(t.Context(), scope, true); err != nil {
 				t.Fatal(err)
 			}
 			setSpriteIssuesArchived(t, f, true)
-			setSpriteMembersIdleSince(t, f, f.service.config.Clock().Add(-time.Hour))
+			setSpriteMembersIdleSince(t, f, f.Hub.Config.Clock().Add(-time.Hour))
 			if test.managed && test.change != "busy ceiling" && test.change != "retiring" {
 				setSpriteAllocationFixture(t, f, 0, 1)
 			}
@@ -779,7 +809,7 @@ func TestSpritePoolDeletionBoundaries(t *testing.T) {
 				if test.change == "busy ceiling" {
 					spriteFixtureExec(t, f, `UPDATE organization_sprite_pools SET max_runners=0 WHERE organization_id=$1`, scope.Organization)
 				}
-				now := f.service.config.Clock()
+				now := f.Hub.Config.Clock()
 				insertSpriteLeaseFixture(t, f, "lease-busy", "session-busy", "", now, now.Add(time.Hour))
 			case "floor":
 				if test.managed {
@@ -788,23 +818,23 @@ func TestSpritePoolDeletionBoundaries(t *testing.T) {
 				}
 				spriteFixtureExec(t, f, `UPDATE organization_sprite_pools SET min_runners=1 WHERE organization_id=$1`, scope.Organization)
 			case "recent":
-				setSpriteMembersIdleSince(t, f, f.service.config.Clock())
+				setSpriteMembersIdleSince(t, f, f.Hub.Config.Clock())
 			case "expired":
 				spriteFixtureExec(t, f, `UPDATE runner_sprite_memberships SET state='bootstrapping' WHERE organization_id=$1`, scope.Organization)
-				spriteFixtureExec(t, f, `UPDATE runner_enrollments SET created_at=LEAST(created_at,$1::timestamptz-interval '1 hour'),expires_at=$1 WHERE organization_id=$2 AND id IN (SELECT enrollment_id FROM runner_sprite_memberships WHERE organization_id=$2)`, f.service.config.Clock().Add(-time.Minute), scope.Organization)
+				spriteFixtureExec(t, f, `UPDATE runner_enrollments SET created_at=LEAST(created_at,$1::timestamptz-interval '1 hour'),expires_at=$1 WHERE organization_id=$2 AND id IN (SELECT enrollment_id FROM runner_sprite_memberships WHERE organization_id=$2)`, f.Hub.Config.Clock().Add(-time.Minute), scope.Organization)
 			case "organization":
 				spriteFixtureExec(t, f, `UPDATE organization_secrets SET organization_slug='another-org' WHERE organization_id=$1`, scope.Organization)
 			case "retiring":
 				spriteFixtureExec(t, f, `UPDATE organization_sprite_pools SET max_runners=1 WHERE organization_id=$1`, scope.Organization)
-				view, err := f.service.readSpritePool(t.Context(), scope)
+				view, err := ops.ReadSpritePool(t.Context(), scope)
 				if err != nil {
 					t.Fatal(err)
 				}
 				spriteFixtureExec(t, f, `UPDATE runner_sprite_memberships SET state='deleting' WHERE organization_id=$1 AND name=$2`, scope.Organization, view.Members[0].Name)
-				if err := f.service.deletePoolSprite(t.Context(), scope, view.Members[1]); err != nil {
+				if err := ops.DeletePoolSprite(t.Context(), scope, view.Members[1]); err != nil {
 					t.Fatal(err)
 				}
-				created, err := f.service.createPoolSprite(t.Context(), scope, view.PoolSettings, true)
+				created, err := ops.CreatePoolSprite(t.Context(), scope, view.PoolSettings, true)
 				if err != nil || created {
 					t.Fatalf("retiring member released paid capacity: created=%t err=%v", created, err)
 				}
@@ -813,7 +843,7 @@ func TestSpritePoolDeletionBoundaries(t *testing.T) {
 				}
 				return
 			}
-			err := f.service.scaleSpritePool(t.Context(), scope, false)
+			err := ops.ScaleSpritePool(t.Context(), scope, false)
 			if (err != nil) != test.wantError {
 				t.Fatalf("deletion error=%v", err)
 			}
@@ -826,24 +856,33 @@ func TestSpritePoolDeletionBoundaries(t *testing.T) {
 
 func TestSpritePoolMutationDuringDeletion(t *testing.T) {
 	t.Parallel()
-	f, scope, provider := newSpritePoolFixture(t, "")
-	if err := f.service.scaleSpritePool(t.Context(), scope, true); err != nil {
+	f, scope, provider, ops := newSpritePoolFixture(t, "")
+	if err := ops.ScaleSpritePool(t.Context(), scope, true); err != nil {
 		t.Fatal(err)
 	}
 	setSpriteIssuesArchived(t, f, true)
-	setSpriteMembersIdleSince(t, f, f.service.config.Clock().Add(-time.Hour))
+	setSpriteMembersIdleSince(t, f, f.Hub.Config.Clock().Add(-time.Hour))
 	provider.deleteStarted = make(chan struct{})
 	provider.releaseDelete = make(chan struct{})
-	f.service.startSpriteLifecycle(t.Context(), scope, "")
-	waitSpriteWake(t, provider.deleteStarted)
+	done := make(chan error, 1)
+	go func() { done <- ops.ScaleSpritePool(t.Context(), scope, false) }()
+	select {
+	case <-provider.deleteStarted:
+	case <-testenv.WaitContext(t, t.Context()).Done():
+		t.Fatal("deletion did not start")
+	}
 	setSpriteIssuesArchived(t, f, false)
-	f.service.wakeSpriteRunnersAfter(t.Context(), scope, json.RawMessage(`{"state":"Todo"}`))
 	close(provider.releaseDelete)
-	f.service.spriteWakeWork.Wait()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if err := ops.ScaleSpritePool(t.Context(), scope, true); err != nil {
+		t.Fatal(err)
+	}
 	if len(provider.created) != 4 || len(provider.deleted) != 2 {
 		t.Fatalf("coalesced mutation created=%d deleted=%d", len(provider.created), len(provider.deleted))
 	}
-	view, err := f.service.readSpritePool(t.Context(), scope)
+	view, err := ops.ReadSpritePool(t.Context(), scope)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -858,24 +897,24 @@ func TestSpritePoolMutationDuringDeletion(t *testing.T) {
 	}
 }
 
-func spriteFixtureExec(t *testing.T, f nativeFixture, query string, args ...any) {
+func spriteFixtureExec(t *testing.T, f hubfixture.Native, query string, args ...any) {
 	t.Helper()
-	if _, err := nativeAttemptTestDatabase(t, f).ExecContext(t.Context(), query, args...); err != nil {
+	if _, err := f.Hub.Admin.ExecContext(t.Context(), query, args...); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func setSpriteIssuesArchived(t *testing.T, f nativeFixture, archived bool) {
+func setSpriteIssuesArchived(t *testing.T, f hubfixture.Native, archived bool) {
 	t.Helper()
-	spriteFixtureExec(t, f, `UPDATE issues SET archived=$1 WHERE organization_id=$2 AND project_id=$3`, archived, f.project.OrganizationID, f.project.ID)
+	spriteFixtureExec(t, f, `UPDATE issues SET archived=$1 WHERE organization_id=$2 AND project_id=$3`, archived, f.Project.OrganizationID, f.Project.ID)
 }
 
-func setSpriteMembersIdleSince(t *testing.T, f nativeFixture, at time.Time) {
+func setSpriteMembersIdleSince(t *testing.T, f hubfixture.Native, at time.Time) {
 	t.Helper()
-	spriteFixtureExec(t, f, `UPDATE runner_sprite_memberships SET idle_since=$1 WHERE organization_id=$2`, at, f.project.OrganizationID)
+	spriteFixtureExec(t, f, `UPDATE runner_sprite_memberships SET idle_since=$1 WHERE organization_id=$2`, at, f.Project.OrganizationID)
 }
 
-func insertSpriteLeaseFixture(t *testing.T, f nativeFixture, lease, session, runner string, acquired, expires time.Time) {
+func insertSpriteLeaseFixture(t *testing.T, f hubfixture.Native, lease, session, runner string, acquired, expires time.Time) {
 	t.Helper()
 	if !expires.After(acquired) {
 		acquired = expires.Add(-time.Hour)
@@ -884,7 +923,7 @@ func insertSpriteLeaseFixture(t *testing.T, f nativeFixture, lease, session, run
 SELECT i.organization_id,$1::text,i.id,r.machine_id,$2::text,i.revision,$3::timestamptz,$3::timestamptz,$4::timestamptz
 FROM issues i JOIN runner_identities r ON r.organization_id=i.organization_id
 WHERE i.organization_id=$5 AND i.project_id=$6`
-	args := []any{lease, session, acquired, expires, f.project.OrganizationID, f.project.ID}
+	args := []any{lease, session, acquired, expires, f.Project.OrganizationID, f.Project.ID}
 	if runner != "" {
 		query += ` AND r.runner_id=$7`
 		args = append(args, runner)
@@ -892,84 +931,61 @@ WHERE i.organization_id=$5 AND i.project_id=$6`
 	spriteFixtureExec(t, f, query+` LIMIT 1`, args...)
 }
 
-func createSpriteMemberFixture(t *testing.T, f nativeFixture, member runnerstore.SpriteMembership) {
+func createSpriteMemberFixture(t *testing.T, f hubfixture.Native, member runnerstore.SpriteMembership) {
 	t.Helper()
-	now := f.service.config.Clock()
-	member.OrganizationID, member.IdleSince, member.CreatedAt = f.project.OrganizationID, now, now
+	now := f.Hub.Config.Clock()
+	member.OrganizationID, member.IdleSince, member.CreatedAt = f.Project.OrganizationID, now, now
 	placementFixtureWrite(t, f, func(w tenantstore.Writer) error {
 		return w.CreateRunnerSpriteMembership(t.Context(), member)
 	})
 }
 
-func setSpriteAllocationFixture(t *testing.T, f nativeFixture, desired int, revision tracker.Revision) projectSpriteAllocation {
+func setSpriteAllocationFixture(t *testing.T, f hubfixture.Native, desired int, revision tracker.Revision) projectops.ProjectSpriteAllocation {
 	t.Helper()
-	scope := hubscope.NativeScope{Organization: f.project.OrganizationID, Project: f.project.ID}
-	var result projectSpriteAllocation
+	scope := placementFixtureScope(t, f)
 	placementFixtureWrite(t, f, func(w tenantstore.Writer) error {
 		owner := w.(postgres.SpriteWriter)
 		if _, err := owner.SpritePool(t.Context()); err != nil {
 			return err
 		}
-		credential, err := w.CredentialByHash(t.Context(), apikey.HashToken(testHubAdminToken))
-		if err != nil {
-			return err
-		}
 		if err := w.LockWorkItemProject(t.Context(), scope.Project); err != nil {
 			return err
 		}
-		current, row, err := projectSpriteAllocationRecord(t.Context(), w, scope)
-		if err != nil {
+		row, err := owner.SpriteAllocation(t.Context(), scope.Project)
+		if err != nil && !errors.Is(err, corestore.ErrNotFound) {
 			return err
 		}
-		if current.Revision != revision {
-			return hubapi.NativeConflict(current.Revision)
+		if tracker.Revision(row.Revision) != revision {
+			return hubapi.NativeConflict(tracker.Revision(row.Revision))
 		}
-		row.OrganizationID, row.ProjectID, row.DesiredCount, row.ConfiguredBy = scope.Organization, scope.Project, int32(desired), credential.ID
-		if row.RequestedAt.IsZero() || desired >= current.AllocatedCount {
-			row.RequestedAt = f.service.config.Clock()
+		row.OrganizationID, row.ProjectID, row.DesiredCount, row.ConfiguredBy = scope.Organization, scope.Project, int32(desired), scope.Credential.ID
+		if row.RequestedAt.IsZero() {
+			row.RequestedAt = f.Hub.Config.Clock()
 		}
-		if _, err := owner.PutSpriteAllocation(t.Context(), row, int64(revision)); err != nil {
-			return err
-		}
-		result, _, err = projectSpriteAllocationRecord(t.Context(), w, scope)
+		_, err = owner.PutSpriteAllocation(t.Context(), row, int64(revision))
 		return err
 	})
+	result, err := readSpriteAllocationFixture(t, f, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
 	return result
 }
 
-func readSpriteAllocationFixture(t *testing.T, f nativeFixture, scope hubscope.NativeScope) (projectSpriteAllocation, error) {
+func readSpriteAllocationFixture(t *testing.T, f hubfixture.Native, scope hubscope.NativeScope) (projectops.ProjectSpriteAllocation, error) {
 	t.Helper()
-	var result projectSpriteAllocation
-	err := f.service.accessRead(t.Context(), scope.Organization, func(r tenantstore.Reader) error {
-		var err error
-		result, _, err = projectSpriteAllocationRecord(t.Context(), r, scope)
-		return err
-	})
-	return result, err
+	return testSpriteOps(f.Hub).ReadProjectSpriteAllocation(t.Context(), scope)
 }
 
-func readSpritePoolFixture(t *testing.T, service *Service, organization tracker.OrganizationID) postgres.SpritePool {
-	t.Helper()
-	var pool postgres.SpritePool
-	if err := service.accessRead(t.Context(), organization, func(r tenantstore.Reader) error {
-		var err error
-		pool, err = r.(postgres.SpriteReader).SpritePool(t.Context())
-		return err
-	}); err != nil {
-		t.Fatal(err)
-	}
-	return pool
-}
-
-func readSpriteRunnerFixture(t *testing.T, f nativeFixture, id string) (runnerauth.Runner, error) {
+func readSpriteRunnerFixture(t *testing.T, f hubfixture.Native, id string) (runnerauth.Runner, error) {
 	t.Helper()
 	var result runnerauth.Runner
-	err := f.service.accessRead(t.Context(), f.project.OrganizationID, func(r tenantstore.Reader) error {
+	err := f.Hub.Repository.ReadTenant(t.Context(), f.Project.OrganizationID, corestore.Serving, func(r tenantstore.Reader) error {
 		owner, ok := r.(runnerstore.RoutingReader)
 		if !ok {
 			return hubapi.NativeWorkItemStorageUnavailable()
 		}
-		now := f.service.config.Clock()
+		now := f.Hub.Config.Clock()
 		record, err := owner.RunnerRoutingRecord(t.Context(), id, now)
 		if err != nil {
 			return err
@@ -978,16 +994,16 @@ func readSpriteRunnerFixture(t *testing.T, f nativeFixture, id string) (runnerau
 		if err != nil {
 			return err
 		}
-		result = runnerFromRoutingRecord(record, now, urgent)
+		result = testRunnerFromRoutingRecord(record, now, urgent)
 		return nil
 	})
 	return result, err
 }
 
-func readSpriteRunnerIdentityFixture(t *testing.T, f nativeFixture, id string) (runnerstore.Identity, error) {
+func readSpriteRunnerIdentityFixture(t *testing.T, f hubfixture.Native, id string) (runnerstore.Identity, error) {
 	t.Helper()
 	var result runnerstore.Identity
-	err := f.service.accessRead(t.Context(), f.project.OrganizationID, func(r tenantstore.Reader) error {
+	err := f.Hub.Repository.ReadTenant(t.Context(), f.Project.OrganizationID, corestore.Serving, func(r tenantstore.Reader) error {
 		var err error
 		result, err = r.RunnerIdentity(t.Context(), id)
 		return err
@@ -995,27 +1011,19 @@ func readSpriteRunnerIdentityFixture(t *testing.T, f nativeFixture, id string) (
 	return result, err
 }
 
-func setSpriteRunnerChecksFixture(t *testing.T, f nativeFixture, runner string, project tracker.ProjectID, checks runnerauth.LocalChecks) {
+func setSpriteMemberChecks(t *testing.T, f hubfixture.Native, checks runnerauth.LocalChecks) {
 	t.Helper()
-	checks.ObservedAt = f.service.config.Clock()
-	placementFixtureWrite(t, f, func(w tenantstore.Writer) error {
-		return w.ReplaceRunnerLocalChecks(t.Context(), runner, project, checks)
-	})
-}
-
-func setSpriteMemberChecks(t *testing.T, f nativeFixture, checks runnerauth.LocalChecks) {
-	t.Helper()
-	checks.ObservedAt = f.service.config.Clock()
+	checks.ObservedAt = f.Hub.Config.Clock()
 	placementFixtureWrite(t, f, func(w tenantstore.Writer) error {
 		members, err := w.(postgres.SpriteReader).SpritePoolMembers(t.Context())
 		if err != nil {
 			return err
 		}
 		for _, member := range members {
-			if member.AllocationProjectID != string(f.project.ID) || member.RunnerID == "" {
+			if member.AllocationProjectID != string(f.Project.ID) || member.RunnerID == "" {
 				continue
 			}
-			if err := w.ReplaceRunnerLocalChecks(t.Context(), member.RunnerID, f.project.ID, checks); err != nil {
+			if err := w.ReplaceRunnerLocalChecks(t.Context(), member.RunnerID, f.Project.ID, checks); err != nil {
 				return err
 			}
 		}
@@ -1023,62 +1031,47 @@ func setSpriteMemberChecks(t *testing.T, f nativeFixture, checks runnerauth.Loca
 	})
 }
 
-var spriteMemberReady = runnerauth.LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "passed", ProviderKinds: []string{"codex"}}
-
 func TestSpritePoolOperatorTools(t *testing.T) {
 	t.Parallel()
-	f := newDefaultNativeFixture(t, Config{})
-	captured := make(chan context.Context, 1)
-	f.service.echo.GET("/api/v2/organizations/:organization/sprite-tools-test", func(c echo.Context) error {
-		captured <- context.WithoutCancel(c.Request().Context())
-		return c.NoContent(http.StatusOK)
-	}, f.service.operatorAuthority)
-	executor := hubProjectExecutor{f.service}
-	connect := func(name, token string) context.Context {
-		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodGet, "/api/v2/organizations/"+string(f.project.OrganizationID)+"/sprite-tools-test", token, nil), http.StatusOK)
-		ctx := operatortool.BindConnection(<-captured, "sprite-tools-"+name, "sprite fixture")
-		if err := executor.OpenConnection(ctx); err != nil {
-			t.Fatal(err)
-		}
-		return ctx
-	}
-	contexts := map[string]context.Context{"admin": connect("admin", testHubAdminToken), "operator": connect("operator", f.token)}
-	project := string(f.project.ID)
+	f := hubfixture.NewDefaultNative(t, hubfixture.Config{})
+	adminMCP := hubfixture.MCP(t, f.Hub.Handler(), hubfixture.MCPPath(f.Project.OrganizationID), hubfixture.AdminToken)
+	operatorMCP := hubfixture.MCP(t, f.Hub.Handler(), hubfixture.MCPPath(f.Project.OrganizationID), f.Token)
+	callers := map[string]func(string, string, any) hubfixture.MCPReply{"admin": adminMCP, "operator": operatorMCP}
+	project := string(f.Project.ID)
 	for _, test := range []struct {
 		name, caller, tool, arguments string
-		refusal                       error
+		wantErr                       error
 		message                       string
 		revision                      int64
 		desired                       int
 	}{
 		{name: "organization pool read", caller: "admin", tool: operatortool.GetSpritePool, arguments: `{}`},
-		{name: "operator cannot configure", caller: "operator", tool: operatortool.UpdateSpritePool, arguments: `{"project_id":"` + project + `","request_id":"operator","input":{"min_runners":0,"max_runners":0,"revision":0}}`, refusal: operatortool.ErrAccessDenied},
-		{name: "sandbox refused with reason", caller: "admin", tool: operatortool.UpdateSpritePool, arguments: `{"request_id":"sandbox","input":{"min_runners":0,"max_runners":0,"revision":0,"isolation_tier":"sandbox"}}`, message: spriteSandboxUnavailableReason},
+		{name: "operator cannot configure", caller: "operator", tool: operatortool.UpdateSpritePool, arguments: `{"project_id":"` + project + `","request_id":"operator","input":{"min_runners":0,"max_runners":0,"revision":0}}`, wantErr: operatortool.ErrAccessDenied},
+		{name: "sandbox refused with reason", caller: "admin", tool: operatortool.UpdateSpritePool, arguments: `{"request_id":"sandbox","input":{"min_runners":0,"max_runners":0,"revision":0,"isolation_tier":"sandbox"}}`, message: sprites.SandboxUnavailableReason},
 		{name: "configure organization pool", caller: "admin", tool: operatortool.UpdateSpritePool, arguments: `{"request_id":"configure","input":{"min_runners":0,"max_runners":0,"idle_seconds":600,"revision":0}}`, revision: 1},
-		{name: "stale pool revision", caller: "admin", tool: operatortool.UpdateSpritePool, arguments: `{"request_id":"stale","input":{"min_runners":0,"max_runners":0,"revision":0}}`, refusal: mutation.ErrConflict},
+		{name: "stale pool revision", caller: "admin", tool: operatortool.UpdateSpritePool, arguments: `{"request_id":"stale","input":{"min_runners":0,"max_runners":0,"revision":0}}`, wantErr: mutation.ErrConflict},
 		{name: "project pool read", caller: "operator", tool: operatortool.GetSpritePool, arguments: `{"project_id":"` + project + `"}`, revision: 1},
-		{name: "operator cannot allocate", caller: "operator", tool: operatortool.UpdateProjectSpriteAllocation, arguments: `{"project_id":"` + project + `","request_id":"operator","input":{"expected_revision":"0","desired_count":2}}`, refusal: operatortool.ErrAccessDenied},
+		{name: "operator cannot allocate", caller: "operator", tool: operatortool.UpdateProjectSpriteAllocation, arguments: `{"project_id":"` + project + `","request_id":"operator","input":{"expected_revision":"0","desired_count":2}}`, wantErr: operatortool.ErrAccessDenied},
 		{name: "allocate project Sprites", caller: "admin", tool: operatortool.UpdateProjectSpriteAllocation, arguments: `{"project_id":"` + project + `","request_id":"allocate","input":{"expected_revision":"0","desired_count":2}}`, revision: 1, desired: 2},
 		{name: "project allocation read", caller: "operator", tool: operatortool.GetProjectSpriteAllocation, arguments: `{"project_id":"` + project + `"}`, revision: 1, desired: 2},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			result, err := executor.Execute(contexts[test.caller], operatortool.Call{Name: test.tool, Arguments: json.RawMessage(test.arguments)})
-			var request *operatortool.RequestError
-			switch {
-			case test.refusal != nil:
-				if !errors.Is(err, test.refusal) {
-					t.Fatalf("error = %v, want %v", err, test.refusal)
-				}
-				return
-			case test.message != "":
-				if !errors.As(err, &request) || request.Message != test.message {
-					t.Fatalf("error = %v, want %q", err, test.message)
-				}
-				return
-			case err != nil:
+			var args map[string]any
+			if err := json.Unmarshal([]byte(test.arguments), &args); err != nil {
 				t.Fatal(err)
 			}
-			raw := result.Content
+			reply := callers[test.caller]("tools/call", test.tool, args)
+			if test.wantErr != nil || test.message != "" {
+				raw := hubfixture.MCPData(t, reply, true)
+				if test.wantErr != nil && !strings.Contains(string(reply.Result), test.wantErr.Error()) {
+					t.Fatalf("refusal = %s, want %q", reply.Result, test.wantErr.Error())
+				}
+				if test.message != "" && !strings.Contains(string(raw), test.message) {
+					t.Fatalf("refusal = %s, want %q", raw, test.message)
+				}
+				return
+			}
+			raw := hubfixture.MCPData(t, reply, false)
 			if test.tool == operatortool.UpdateSpritePool || test.tool == operatortool.UpdateProjectSpriteAllocation {
 				var action chatpkg.Action
 				if err := json.Unmarshal(raw, &action); err != nil || action.Status != chatpkg.ActionSucceeded {
@@ -1111,8 +1104,8 @@ func TestSpritePoolOperatorTools(t *testing.T) {
 			}
 		})
 	}
-	var browser spritePoolView
-	decodeHubResponse(t, performHubAPIRequest(t, f.service, http.MethodGet, f.base+"/sprite-pool", testHubAdminToken, nil), &browser)
+	var browser projectops.SpritePoolView
+	hubfixture.Decode(t, hubfixture.Request(t, f.Hub.Handler(), http.MethodGet, f.Base+"/sprite-pool", hubfixture.AdminToken, nil), &browser)
 	if browser.Revision != 1 || browser.IdleSeconds != 600 {
 		t.Fatalf("Settings view after MCP update = %+v", browser.PoolSettings)
 	}
@@ -1122,28 +1115,26 @@ func TestProjectSpriteAllocationLifecycle(t *testing.T) {
 	t.Parallel()
 	for _, order := range []string{"oldest", "project ID tie"} {
 		t.Run(order, func(t *testing.T) {
-			f, scope, provider := newSpritePoolFixture(t, "")
-			hosted := f.service.config.Hosted
-			f.service.config.Hosted = nil
-			later := newNativeFixture(t, f.service, f.project.OrganizationID, "later")
-			f.service.config.Hosted = hosted
+			f, scope, provider, ops := newSpritePoolFixture(t, "")
+			later := hubfixture.NewNative(t, f.Hub, f.Project.OrganizationID, "later")
 			setSpriteAllocationFixture(t, f, 3, 0)
 			setSpriteAllocationFixture(t, later, 3, 0)
 			first, second := f, later
 			if order == "oldest" {
-				spriteFixtureExec(t, f, `UPDATE project_sprite_allocations SET requested_at=$1 WHERE organization_id=$2 AND project_id=$3`, f.service.config.Clock().Add(-time.Hour), scope.Organization, later.project.ID)
+				spriteFixtureExec(t, f, `UPDATE project_sprite_allocations SET requested_at=$1 WHERE organization_id=$2 AND project_id=$3`, f.Hub.Config.Clock().Add(-time.Hour), scope.Organization, later.Project.ID)
 				first, second = later, f
 			} else {
-				spriteFixtureExec(t, f, `UPDATE project_sprite_allocations SET requested_at=$1 WHERE organization_id=$2`, f.service.config.Clock(), scope.Organization)
-				if later.project.ID < f.project.ID {
+				spriteFixtureExec(t, f, `UPDATE project_sprite_allocations SET requested_at=$1 WHERE organization_id=$2`, f.Hub.Config.Clock(), scope.Organization)
+				if later.Project.ID < f.Project.ID {
 					first, second = later, f
 				}
 			}
-			f.service.startSpriteLifecycle(t.Context(), scope, "")
-			f.service.spriteWakeWork.Wait()
-			read := func(project nativeFixture) projectSpriteAllocation {
+			if err := ops.ScaleSpritePool(t.Context(), scope, false); err != nil {
+				t.Fatal(err)
+			}
+			read := func(project hubfixture.Native) projectops.ProjectSpriteAllocation {
 				t.Helper()
-				allocation, err := readSpriteAllocationFixture(t, f, hubscope.NativeScope{Organization: scope.Organization, Project: project.project.ID})
+				allocation, err := readSpriteAllocationFixture(t, f, hubscope.NativeScope{Organization: scope.Organization, Project: project.Project.ID})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1157,10 +1148,10 @@ func TestProjectSpriteAllocationLifecycle(t *testing.T) {
 			}
 			setSpriteMemberChecks(t, first, spriteMemberReady)
 			for _, runner := range provider.runners {
-				for _, project := range []nativeFixture{first, second} {
-					allowed, err := f.service.spriteAllocationRunnerAllowed(t.Context(), hubscope.NativeScope{Organization: scope.Organization, Project: project.project.ID}, runner.RunnerID)
-					if err != nil || allowed != (project.project.ID == first.project.ID) {
-						t.Fatalf("claim project=%s allowed=%t err=%v", project.project.ID, allowed, err)
+				for _, project := range []hubfixture.Native{first, second} {
+					allowed, err := ops.SpriteAllocationRunnerAllowed(t.Context(), hubscope.NativeScope{Organization: scope.Organization, Project: project.Project.ID}, runner.RunnerID)
+					if err != nil || allowed != (project.Project.ID == first.Project.ID) {
+						t.Fatalf("claim project=%s allowed=%t err=%v", project.Project.ID, allowed, err)
 					}
 				}
 				identity, err := readSpriteRunnerIdentityFixture(t, f, runner.RunnerID)
@@ -1169,8 +1160,8 @@ func TestProjectSpriteAllocationLifecycle(t *testing.T) {
 				}
 			}
 			setSpriteAllocationFixture(t, first, 1, 1)
-			setSpriteMembersIdleSince(t, f, f.service.config.Clock().Add(-time.Hour))
-			if err := f.service.scaleSpritePool(t.Context(), scope, true); err != nil {
+			setSpriteMembersIdleSince(t, f, f.Hub.Config.Clock().Add(-time.Hour))
+			if err := ops.ScaleSpritePool(t.Context(), scope, true); err != nil {
 				t.Fatal(err)
 			}
 			if a, b := read(first), read(second); a.AllocatedCount != 1 || b.AllocatedCount != 1 || b.Shortfall != 2 {
@@ -1180,9 +1171,10 @@ func TestProjectSpriteAllocationLifecycle(t *testing.T) {
 				t.Fatalf("created=%d deleted=%d", len(provider.created), len(provider.deleted))
 			}
 			spriteFixtureExec(t, f, `UPDATE organization_sprite_pools SET max_runners=1 WHERE organization_id=$1`, scope.Organization)
-			setSpriteMembersIdleSince(t, f, f.service.config.Clock().Add(-time.Hour))
-			f.service.startSpriteLifecycle(t.Context(), scope, "")
-			f.service.spriteWakeWork.Wait()
+			setSpriteMembersIdleSince(t, f, f.Hub.Config.Clock().Add(-time.Hour))
+			if err := ops.ScaleSpritePool(t.Context(), scope, false); err != nil {
+				t.Fatal(err)
+			}
 			if a, b := read(first), read(second); a.AllocatedCount != 1 || b.AllocatedCount != 0 || b.Shortfall != 3 || a.DesiredCount != 1 || b.DesiredCount != 3 {
 				t.Fatalf("lowered shared ceiling first=%+v second=%+v", a, b)
 			}
@@ -1201,35 +1193,39 @@ func TestProjectSpriteBudgetSelection(t *testing.T) {
 			name = "eligible project request"
 		}
 		t.Run(name, func(t *testing.T) {
-			f, scope, provider := newSpritePoolFixture(t, "")
-			hosted, keys := f.service.config.Hosted, f.service.config.SecretKeys
-			f.service.config.Hosted, f.service.config.SecretKeys = nil, nil
-			later := newNativeFixture(t, f.service, f.project.OrganizationID, "later")
+			f, scope, provider, ops := newSpritePoolFixture(t, "")
+			later := hubfixture.NewNative(t, f.Hub, f.Project.OrganizationID, "later")
 			setSpriteAllocationFixture(t, f, 2, 0)
-			setMonthlyBudgetFixture(t, f, false, budget.MonthlyPolicy{Enabled: true, Mode: budget.HardStop, SpriteMicros: new(int64)})
+			placementFixtureWrite(t, f, func(w tenantstore.Writer) error {
+				return w.SetBillingMonthlyPolicy(t.Context(), billingstore.MonthlyPolicy{
+					OrganizationID: scope.Organization,
+					ProjectID:      f.Project.ID,
+					Policy:         budget.MonthlyPolicy{Enabled: true, Mode: budget.HardStop, SpriteMicros: new(int64)},
+					UpdatedAt:      f.Hub.Config.Clock(),
+				}, 0)
+			})
 			if managed {
 				setSpriteAllocationFixture(t, later, 2, 0)
 			} else {
-				approveHubTestPolicy(t, f.service, later.base+"/policy", hubTestPolicy())
-				later.create(t, "later first")
-				later.create(t, "later second")
+				hubfixture.ApprovePolicy(t, f.Hub, later.Base+"/policy", hubfixture.Policy())
+				later.Create(t, "later first")
+				later.Create(t, "later second")
 			}
-			spriteFixtureExec(t, f, `UPDATE project_sprite_allocations SET requested_at=$1 WHERE organization_id=$2 AND project_id=$3`, f.service.config.Clock().Add(-time.Hour), scope.Organization, f.project.ID)
-			f.service.config.Hosted, f.service.config.SecretKeys = hosted, keys
-			if err := f.service.scaleSpritePool(t.Context(), scope, true); err != nil {
+			spriteFixtureExec(t, f, `UPDATE project_sprite_allocations SET requested_at=$1 WHERE organization_id=$2 AND project_id=$3`, f.Hub.Config.Clock().Add(-time.Hour), scope.Organization, f.Project.ID)
+			if err := ops.ScaleSpritePool(t.Context(), scope, true); err != nil {
 				t.Fatal(err)
 			}
 			oldest, err := readSpriteAllocationFixture(t, f, scope)
 			if err != nil || oldest.AllocatedCount != 0 || oldest.Shortfall != 2 {
 				t.Fatalf("budget-blocked allocation=%+v err=%v", oldest, err)
 			}
-			view, err := f.service.readSpritePoolController(t.Context(), scope)
+			view, err := ops.ReadSpritePoolController(t.Context(), scope)
 			if err != nil {
 				t.Fatal(err)
 			}
 			owner := tracker.ProjectID("")
 			if managed {
-				owner = later.project.ID
+				owner = later.Project.ID
 			}
 			for _, member := range view.Members {
 				if member.AllocationProjectID != owner {
@@ -1244,13 +1240,13 @@ func TestProjectSpriteBudgetSelection(t *testing.T) {
 }
 
 func TestProjectSpriteConcurrentReservations(t *testing.T) {
-	f, scope, provider := newSpritePoolFixture(t, "")
+	f, scope, provider, ops := newSpritePoolFixture(t, "")
 	setSpriteAllocationFixture(t, f, 4, 0)
 	spriteFixtureExec(t, f, `UPDATE organization_sprite_pools SET max_runners=1 WHERE organization_id=$1`, scope.Organization)
 	start := make(chan struct{})
 	results := make(chan error, 4)
 	for range 4 {
-		go func() { <-start; results <- f.service.scaleSpritePool(t.Context(), scope, true) }()
+		go func() { <-start; results <- ops.ScaleSpritePool(t.Context(), scope, true) }()
 	}
 	close(start)
 	for range 4 {
@@ -1266,7 +1262,7 @@ func TestProjectSpriteConcurrentReservations(t *testing.T) {
 		t.Fatalf("allocation=%+v", allocation)
 	}
 	for _, runner := range provider.runners {
-		allowed, err := f.service.spriteAllocationRunnerAllowed(t.Context(), scope, runner.RunnerID)
+		allowed, err := ops.SpriteAllocationRunnerAllowed(t.Context(), scope, runner.RunnerID)
 		if err != nil || allowed {
 			t.Fatalf("desired zero allowed=%t err=%v", allowed, err)
 		}
@@ -1283,29 +1279,26 @@ func TestProjectSpriteAllocationLimits(t *testing.T) {
 		{"reported provider limit includes every reservation", 0, 2, 2},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			f, scope, provider := newSpritePoolFixture(t, "")
+			f, scope, provider, ops := newSpritePoolFixture(t, "")
 			spriteFixtureExec(t, f, `UPDATE organization_sprite_pools SET min_runners=$1,max_runners=3 WHERE organization_id=$2`, test.organizationMembers, scope.Organization)
 			if test.organizationMembers > 0 {
-				if err := f.service.scaleSpritePool(t.Context(), scope, true); err != nil {
+				if err := ops.ScaleSpritePool(t.Context(), scope, true); err != nil {
 					t.Fatal(err)
 				}
 			}
-			var manual runnerFixture
+			var manual hubfixture.Runner
 			if test.providerLimit > 0 {
-				hosted, keys := f.service.config.Hosted, f.service.config.SecretKeys
-				f.service.config.Hosted, f.service.config.SecretKeys = nil, nil
 				manual = placementFixtureRunner(t, f, "manual-sprite", "sprite", true, test.providerLimit, "gpt-6.1-sol")
-				f.service.config.Hosted, f.service.config.SecretKeys = hosted, keys
 			}
 			setSpriteAllocationFixture(t, f, 4, 0)
-			if err := f.service.scaleSpritePool(t.Context(), scope, true); err != nil {
+			if err := ops.ScaleSpritePool(t.Context(), scope, true); err != nil {
 				t.Fatal(err)
 			}
 			allocation, err := readSpriteAllocationFixture(t, f, scope)
 			if err != nil || allocation.AllocatedCount != test.wantAllocated || allocation.Shortfall != 4-test.wantAllocated {
 				t.Fatalf("allocation=%+v err=%v", allocation, err)
 			}
-			view, err := f.service.readSpritePool(t.Context(), scope)
+			view, err := ops.ReadSpritePool(t.Context(), scope)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1319,7 +1312,7 @@ func TestProjectSpriteAllocationLimits(t *testing.T) {
 				t.Fatalf("organization allocation changed to %d", organizationCount)
 			}
 			if test.providerLimit > 0 {
-				allowed, err := f.service.spriteAllocationRunnerAllowed(t.Context(), scope, manual.binding.RunnerID)
+				allowed, err := ops.SpriteAllocationRunnerAllowed(t.Context(), scope, manual.Binding.RunnerID)
 				if err != nil || !allowed {
 					t.Fatalf("manual runner allowed=%t err=%v", allowed, err)
 				}
@@ -1333,10 +1326,11 @@ func TestProjectSpriteAllocationLimits(t *testing.T) {
 
 func TestHostedProjectSpriteAllocationAuthority(t *testing.T) {
 	t.Parallel()
-	f := newBrowserHostedFixtureServing(t, true, "org_browser_preview", false)
-	const organization = tracker.OrganizationID("org_browser_preview")
-	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), organization, corestore.Serving, func(w tenantstore.Writer) error {
-		member, err := w.AccessMember(t.Context(), "user_browser_owner")
+	h, project, _ := hubfixture.OpenHostedSecurity(t)
+	organization := h.Primary
+	owner := h.User(t, "owner", "owner", "owner@example.test", "write", "")
+	if err := h.Repository.WriteTenant(t.Context(), organization, corestore.Serving, func(w tenantstore.Writer) error {
+		member, err := w.AccessMember(t.Context(), owner.Identity.Subject)
 		if err != nil {
 			return err
 		}
@@ -1345,18 +1339,20 @@ func TestHostedProjectSpriteAllocationAuthority(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	cookie := f.cookies["owner"]
-	if cookie == nil {
-		t.Fatal("missing owner session")
-	}
-	response := f.rawAPI(t, "owner", http.MethodPut, "/api/v2/organizations/org_browser_preview/projects/"+f.project+"/sprite-pool/allocation", `{"idempotency_key":"allocate","expected_revision":"0","desired_count":2}`, map[string]string{"X-CSRF-Token": hostedCSRF(cookie.Value)})
-	browserHostedStatus(t, response, http.StatusOK)
-	scope := hubscope.NativeScope{Organization: organization, Project: tracker.ProjectID(f.project)}
+	req := httptest.NewRequest(http.MethodPut, "/api/v2/organizations/"+string(organization)+"/projects/"+string(project)+"/sprite-pool/allocation", strings.NewReader(`{"idempotency_key":"allocate","expected_revision":"0","desired_count":2}`)).WithContext(t.Context())
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-CSRF-Token", hubfixture.HostedCSRF(owner.Token))
+	req.AddCookie(&http.Cookie{Name: hubfixture.HostedCookie, Value: owner.Token})
+	response := httptest.NewRecorder()
+	h.Handler().ServeHTTP(response, req)
+	hubfixture.RequireStatus(t, response, http.StatusOK)
+	scope := hubscope.NativeScope{Organization: organization, Project: project}
+	ops := testSpriteOps(h.Hub)
 	authority := func() (bool, error) {
 		var allowed bool
-		err := f.service.accessRead(t.Context(), organization, func(r tenantstore.Reader) error {
+		err := h.Repository.ReadTenant(t.Context(), organization, corestore.Serving, func(r tenantstore.Reader) error {
 			var err error
-			allowed, err = f.service.projectSpriteAllocationAuthority(t.Context(), r, scope)
+			allowed, err = ops.ProjectSpriteAllocationAuthority(t.Context(), r, scope)
 			return err
 		})
 		return allowed, err
@@ -1365,7 +1361,7 @@ func TestHostedProjectSpriteAllocationAuthority(t *testing.T) {
 	if err != nil || !allowed {
 		t.Fatalf("configuring owner allowed=%t err=%v", allowed, err)
 	}
-	if _, err := hostedPostgresAdmin(t, f.service).ExecContext(t.Context(), `UPDATE hosted_members SET role='member' WHERE organization_id=$1 AND user_id='user_browser_owner' AND $2::text<>''`, organization, f.project); err != nil {
+	if _, err := h.Admin.ExecContext(t.Context(), `UPDATE hosted_members SET role='member' WHERE organization_id=$1 AND user_id=$2 AND $3::text<>''`, organization, owner.Identity.Subject, project); err != nil {
 		t.Fatal(err)
 	}
 	allowed, err = authority()
@@ -1374,18 +1370,18 @@ func TestHostedProjectSpriteAllocationAuthority(t *testing.T) {
 	}
 }
 
-func projectSpriteMembers(t *testing.T, f nativeFixture, scope hubscope.NativeScope) []spritePoolMember {
+func projectSpriteMembers(t *testing.T, f hubfixture.Native, ops *projectops.SpriteService, scope hubscope.NativeScope) []projectops.SpritePoolMember {
 	t.Helper()
-	view, err := f.service.readSpritePool(t.Context(), scope)
+	view, err := ops.ReadSpritePool(t.Context(), scope)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := f.service.describeSpritePoolMembers(t.Context(), scope, view.Members); err != nil {
+	if err := ops.DescribeSpritePoolMembers(t.Context(), scope, view.Members); err != nil {
 		t.Fatal(err)
 	}
-	var members []spritePoolMember
+	var members []projectops.SpritePoolMember
 	for _, member := range view.Members {
-		if member.AllocationProjectID == f.project.ID && member.State != "deleted" {
+		if member.AllocationProjectID == f.Project.ID && member.State != "deleted" {
 			members = append(members, member)
 		}
 	}
@@ -1394,15 +1390,15 @@ func projectSpriteMembers(t *testing.T, f nativeFixture, scope hubscope.NativeSc
 
 func TestProjectSpriteScaleSequence(t *testing.T) {
 	t.Parallel()
-	f, scope, provider := newSpritePoolFixture(t, "")
+	f, scope, provider, ops := newSpritePoolFixture(t, "")
 	spriteFixtureExec(t, f, `UPDATE organization_sprite_pools SET max_runners=3 WHERE organization_id=$1`, scope.Organization)
 	revision := tracker.Revision(0)
 	for _, step := range []struct{ desired, created, deleted int }{{1, 1, 0}, {3, 3, 0}, {1, 3, 2}, {0, 3, 3}, {2, 5, 3}} {
 		revision = setSpriteAllocationFixture(t, f, step.desired, revision).Revision
-		if err := f.service.scaleSpritePool(t.Context(), scope, false); err != nil {
+		if err := ops.ScaleSpritePool(t.Context(), scope, false); err != nil {
 			t.Fatal(err)
 		}
-		members := projectSpriteMembers(t, f, scope)
+		members := projectSpriteMembers(t, f, ops, scope)
 		for _, member := range members {
 			if member.State != "enrolled" || member.Status != "awaiting_login" {
 				t.Fatalf("desired %d left member %+v", step.desired, member)
@@ -1431,26 +1427,26 @@ func TestProjectSpriteLateProvisioning(t *testing.T) {
 		{"checkpoint", 1},
 	} {
 		t.Run(test.stage, func(t *testing.T) {
-			f, scope, provider := newSpritePoolFixture(t, "")
+			f, scope, provider, ops := newSpritePoolFixture(t, "")
 			setSpriteAllocationFixture(t, f, 1, 0)
 			provider.stage = func(stage string) {
 				if stage == test.stage {
 					setSpriteAllocationFixture(t, f, 0, 1)
 				}
 			}
-			if err := f.service.scaleSpritePool(t.Context(), scope, false); err != nil {
+			if err := ops.ScaleSpritePool(t.Context(), scope, false); err != nil {
 				t.Fatal(err)
 			}
 			provider.stage = nil
 			if len(provider.created) != 1 || len(provider.deleted) != 1 || provider.checkpoint != test.checkpoint || len(provider.runners) != 1 {
 				t.Fatalf("created=%d deleted=%d checkpoint=%d runners=%d", len(provider.created), len(provider.deleted), provider.checkpoint, len(provider.runners))
 			}
-			if members := projectSpriteMembers(t, f, scope); len(members) != 0 {
+			if members := projectSpriteMembers(t, f, ops, scope); len(members) != 0 {
 				t.Fatalf("late completion retained %+v", members)
 			}
 			setSpriteAllocationFixture(t, f, 1, 2)
 			setSpriteMemberChecks(t, f, spriteMemberReady)
-			allowed, err := f.service.spriteAllocationRunnerAllowed(t.Context(), scope, provider.runners[0].RunnerID)
+			allowed, err := ops.SpriteAllocationRunnerAllowed(t.Context(), scope, provider.runners[0].RunnerID)
 			if err != nil || allowed {
 				t.Fatalf("late member allowed=%t err=%v", allowed, err)
 			}
@@ -1467,28 +1463,25 @@ func TestProjectSpriteDrain(t *testing.T) {
 	for _, test := range []struct {
 		name    string
 		expired bool
-		retire  func(t *testing.T, f nativeFixture, runner string)
+		retire  func(t *testing.T, f hubfixture.Native, runner string)
 	}{
-		{name: "active work publishes before deletion", retire: func(t *testing.T, f nativeFixture, _ string) {
-			spriteFixtureExec(t, f, `UPDATE leases SET released_at=$1 WHERE organization_id=$2 AND lease_id='lease-drain'`, f.service.config.Clock(), f.project.OrganizationID)
+		{name: "active work publishes before deletion", retire: func(t *testing.T, f hubfixture.Native, _ string) {
+			spriteFixtureExec(t, f, `UPDATE leases SET released_at=$1 WHERE organization_id=$2 AND lease_id='lease-drain'`, f.Hub.Config.Clock(), f.Project.OrganizationID)
 		}},
-		{name: "expired lease on an offline member waits for audited retirement", expired: true, retire: func(t *testing.T, f nativeFixture, runner string) {
-			hosted := f.service.config.Hosted
-			f.service.config.Hosted = nil
-			response := performHubAPIRequest(t, f.service, http.MethodDelete, "/api/v2/organizations/"+string(f.project.OrganizationID)+"/runners/"+runner, testHubAdminToken, nil)
-			f.service.config.Hosted = hosted
-			requireNativeStatus(t, response, http.StatusNoContent)
+		{name: "expired lease on an offline member waits for audited retirement", expired: true, retire: func(t *testing.T, f hubfixture.Native, runner string) {
+			response := hubfixture.Request(t, f.Hub.Handler(), http.MethodDelete, "/api/v2/organizations/"+string(f.Project.OrganizationID)+"/runners/"+runner, hubfixture.AdminToken, nil)
+			hubfixture.RequireStatus(t, response, http.StatusNoContent)
 		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			f, scope, provider := newSpritePoolFixture(t, "")
+			f, scope, provider, ops := newSpritePoolFixture(t, "")
 			setSpriteAllocationFixture(t, f, 1, 0)
-			if err := f.service.scaleSpritePool(t.Context(), scope, false); err != nil {
+			if err := ops.ScaleSpritePool(t.Context(), scope, false); err != nil {
 				t.Fatal(err)
 			}
 			setSpriteMemberChecks(t, f, spriteMemberReady)
-			member := projectSpriteMembers(t, f, scope)[0]
-			now := f.service.config.Clock()
+			member := projectSpriteMembers(t, f, ops, scope)[0]
+			now := f.Hub.Config.Clock()
 			expires := now.Add(time.Hour)
 			if test.expired {
 				expires = now.Add(-time.Hour)
@@ -1500,11 +1493,11 @@ func TestProjectSpriteDrain(t *testing.T) {
 			})
 			setSpriteAllocationFixture(t, f, 0, 1)
 			for range 2 {
-				if err := f.service.scaleSpritePool(t.Context(), scope, false); err != nil {
+				if err := ops.ScaleSpritePool(t.Context(), scope, false); err != nil {
 					t.Fatal(err)
 				}
 			}
-			members := projectSpriteMembers(t, f, scope)
+			members := projectSpriteMembers(t, f, ops, scope)
 			if len(members) != 1 || members[0].State != "deleting" || members[0].Status != "draining" || len(provider.deleted) != 0 {
 				t.Fatalf("draining members=%+v deleted=%d", members, len(provider.deleted))
 			}
@@ -1513,10 +1506,10 @@ func TestProjectSpriteDrain(t *testing.T) {
 				t.Fatalf("runner state=%q err=%v", identity.State, err)
 			}
 			test.retire(t, f, member.RunnerID)
-			if err := f.service.scaleSpritePool(t.Context(), scope, false); err != nil {
+			if err := ops.ScaleSpritePool(t.Context(), scope, false); err != nil {
 				t.Fatal(err)
 			}
-			if members := projectSpriteMembers(t, f, scope); len(members) != 0 || len(provider.deleted) != 1 {
+			if members := projectSpriteMembers(t, f, ops, scope); len(members) != 0 || len(provider.deleted) != 1 {
 				t.Fatalf("after durable recovery members=%+v deleted=%d", members, len(provider.deleted))
 			}
 		})
@@ -1533,7 +1526,7 @@ func TestProjectSpriteProvisioningRecovery(t *testing.T) {
 		{"a rewrite during an attempt preserves current failures", true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			f, scope, provider := newSpritePoolFixture(t, "bootstrap")
+			f, scope, provider, ops := newSpritePoolFixture(t, "bootstrap")
 			allocation := setSpriteAllocationFixture(t, f, 1, 0)
 			if test.rewrite {
 				var rewrite sync.Once
@@ -1542,7 +1535,7 @@ func TestProjectSpriteProvisioningRecovery(t *testing.T) {
 						rewrite.Do(func() { setSpriteAllocationFixture(t, f, 1, allocation.Revision) })
 					}
 				}
-				_ = f.service.scaleSpritePool(t.Context(), scope, false)
+				_ = ops.ScaleSpritePool(t.Context(), scope, false)
 				provider.stage = nil
 				rewritten, err := readSpriteAllocationFixture(t, f, scope)
 				if err != nil || rewritten.Revision != 2 || rewritten.ProvisionFailures != 0 {
@@ -1551,10 +1544,10 @@ func TestProjectSpriteProvisioningRecovery(t *testing.T) {
 			}
 			const failedAttempts = 5
 			for range failedAttempts {
-				_ = f.service.scaleSpritePool(t.Context(), scope, false)
+				_ = ops.ScaleSpritePool(t.Context(), scope, false)
 			}
 			provider.fail = ""
-			if err := f.service.scaleSpritePool(t.Context(), scope, false); err != nil {
+			if err := ops.ScaleSpritePool(t.Context(), scope, false); err != nil {
 				t.Fatal(err)
 			}
 			held, err := readSpriteAllocationFixture(t, f, scope)
@@ -1562,27 +1555,27 @@ func TestProjectSpriteProvisioningRecovery(t *testing.T) {
 				t.Fatalf("allocation=%+v created=%d deleted=%d err=%v", held, len(provider.created), len(provider.deleted), err)
 			}
 			setSpriteAllocationFixture(t, f, 1, held.Revision)
-			if err := f.service.scaleSpritePool(t.Context(), scope, false); err != nil {
+			if err := ops.ScaleSpritePool(t.Context(), scope, false); err != nil {
 				t.Fatal(err)
 			}
-			if members := projectSpriteMembers(t, f, scope); len(members) != 1 || members[0].State != "enrolled" || len(provider.created) != failedAttempts+1+map[bool]int{true: 1}[test.rewrite] {
+			if members := projectSpriteMembers(t, f, ops, scope); len(members) != 1 || members[0].State != "enrolled" || len(provider.created) != failedAttempts+1+map[bool]int{true: 1}[test.rewrite] {
 				t.Fatalf("successful allocation survives rewrite members=%+v created=%d", members, len(provider.created))
 			}
 		})
 	}
 	t.Run("Hub restart releases an interrupted reservation", func(t *testing.T) {
-		f, scope, provider := newSpritePoolFixture(t, "")
+		f, scope, provider, ops := newSpritePoolFixture(t, "")
 		setSpriteAllocationFixture(t, f, 1, 0)
-		if err := f.service.scaleSpritePool(t.Context(), scope, false); err != nil {
+		if err := ops.ScaleSpritePool(t.Context(), scope, false); err != nil {
 			t.Fatal(err)
 		}
-		interrupted := projectSpriteMembers(t, f, scope)[0]
+		interrupted := projectSpriteMembers(t, f, ops, scope)[0]
 		spriteFixtureExec(t, f, `UPDATE runner_sprite_memberships SET state='bootstrapping' WHERE organization_id=$1 AND name=$2`, scope.Organization, interrupted.Name)
-		spriteFixtureExec(t, f, `UPDATE runner_enrollments SET created_at=LEAST(created_at,$1::timestamptz-interval '1 hour'),expires_at=$1 WHERE organization_id=$2 AND id=$3`, f.service.config.Clock().Add(-time.Minute), scope.Organization, interrupted.EnrollmentID)
-		if err := f.service.scaleSpritePool(t.Context(), scope, false); err != nil {
+		spriteFixtureExec(t, f, `UPDATE runner_enrollments SET created_at=LEAST(created_at,$1::timestamptz-interval '1 hour'),expires_at=$1 WHERE organization_id=$2 AND id=$3`, f.Hub.Config.Clock().Add(-time.Minute), scope.Organization, interrupted.EnrollmentID)
+		if err := ops.ScaleSpritePool(t.Context(), scope, false); err != nil {
 			t.Fatal(err)
 		}
-		members := projectSpriteMembers(t, f, scope)
+		members := projectSpriteMembers(t, f, ops, scope)
 		if len(members) != 1 || members[0].Name == interrupted.Name || members[0].State != "enrolled" || len(provider.created) != 2 || len(provider.deleted) != 1 || provider.deleted[0] != interrupted.Name {
 			t.Fatalf("members=%+v created=%v deleted=%v", members, provider.created, provider.deleted)
 		}
@@ -1614,33 +1607,29 @@ func TestProjectSpriteLoginReadiness(t *testing.T) {
 		{name: "failed wake is unreachable", checks: &spriteMemberReady, heartbeatAgo: time.Minute, wakeFailed: true, allowed: true, status: "unreachable"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			f, scope, provider := newSpritePoolFixture(t, "")
+			f, scope, provider, ops := newSpritePoolFixture(t, "")
 			setSpriteAllocationFixture(t, f, 1, 0)
-			if err := f.service.scaleSpritePool(t.Context(), scope, false); err != nil {
+			if err := ops.ScaleSpritePool(t.Context(), scope, false); err != nil {
 				t.Fatal(err)
 			}
 			runner := provider.runners[0]
 			if test.checks != nil {
-				response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/machines/"+string(runner.MachineID)+"/heartbeat", runner.Credential, map[string]any{"display_name": runner.DisplayName, "capacity": runner.Capacity, "version": runner.Version, "sprite_name": runner.SpriteName, "local_checks": test.checks})
-				requireNativeStatus(t, response, http.StatusOK)
-				f.service.spriteWakeWork.Wait()
+				response := hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, f.Base+"/machines/"+string(runner.MachineID)+"/heartbeat", runner.Credential, map[string]any{"display_name": runner.DisplayName, "capacity": runner.Capacity, "version": runner.Version, "sprite_name": runner.SpriteName, "local_checks": test.checks})
+				hubfixture.RequireStatus(t, response, http.StatusOK)
 			}
-			heartbeat := f.service.config.Clock().Add(-test.heartbeatAgo)
+			heartbeat := f.Hub.Config.Clock().Add(-test.heartbeatAgo)
 			spriteFixtureExec(t, f, `UPDATE runner_identities SET last_heartbeat_at=$1 WHERE organization_id=$2 AND machine_id=$3`, heartbeat, scope.Organization, runner.MachineID)
 			if test.wakeFailed {
 				spriteFixtureExec(t, f, `UPDATE machines SET sprite_wake_failed_at=$1 WHERE organization_id=$2 AND id=$3`, heartbeat.Add(time.Second), scope.Organization, runner.MachineID)
 			}
-			allowed, err := f.service.spriteAllocationRunnerAllowed(t.Context(), scope, runner.RunnerID)
+			allowed, err := ops.SpriteAllocationRunnerAllowed(t.Context(), scope, runner.RunnerID)
 			if err != nil || allowed != test.allowed {
 				t.Fatalf("allowed=%t err=%v, want %t", allowed, err, test.allowed)
 			}
-			hosted := f.service.config.Hosted
-			f.service.config.Hosted = nil
-			response := performHubAPIRequest(t, f.service, http.MethodGet, f.base+"/sprite-pool", testHubAdminToken, nil)
-			f.service.config.Hosted = hosted
-			requireNativeStatus(t, response, http.StatusOK)
-			var view spritePoolView
-			decodeHubResponse(t, response, &view)
+			response := hubfixture.Request(t, f.Hub.Handler(), http.MethodGet, f.Base+"/sprite-pool", hubfixture.AdminToken, nil)
+			hubfixture.RequireStatus(t, response, http.StatusOK)
+			var view projectops.SpritePoolView
+			hubfixture.Decode(t, response, &view)
 			if len(view.Members) != 1 || view.Members[0].Status != test.status {
 				t.Fatalf("members=%+v, want status %s", view.Members, test.status)
 			}
@@ -1670,32 +1659,34 @@ func (c *countedRunDetails) ReadDetail(ctx context.Context, organization string,
 
 func TestSpriteLifecycleReadsArchivedRunDetails(t *testing.T) {
 	t.Parallel()
-	f, scope, provider := newSpritePoolFixture(t, "")
-	if err := f.service.stopGitHubWebhookMaintenance(); err != nil {
-		t.Fatal(err)
-	}
-	f.service.outbox.stop()
-	keys, hosted := f.service.config.SecretKeys, f.service.config.Hosted
-	f.service.config.SecretKeys, f.service.config.Hosted = nil, nil
-	store := &countedRunDetails{DetailStore: f.service.config.RunDetails}
-	f.service.config.RunDetails = store
+	f, scope, provider, _ := newSpritePoolFixture(t, "")
+	store := &countedRunDetails{DetailStore: f.Hub.Config.RunDetails}
+	f.Hub.Config.RunDetails = store
 	r := placementFixtureRunner(t, f, "archive-worker", "local", false, 1, "gpt-6.1-sol", "test-model")
-	issue := f.create(t, "Archived execution")
-	response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", r.redemption.Credential, providerClaim(r, issue, "archived-run"))
-	requireNativeStatus(t, response, http.StatusOK)
+	issue := f.Create(t, "Archived execution")
+	response := hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, f.Base+"/claims", r.Redemption.Credential, hubfixture.ProviderClaim(r, issue, "archived-run"))
+	hubfixture.RequireStatus(t, response, http.StatusOK)
 	var lease tracker.NativeLease
-	decodeHubResponse(t, response, &lease)
-	event := nativeStartedEvent(lease)
-	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+string(issue.WorkItemID)+"/events", r.redemption.Credential, event), http.StatusOK)
-	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/leases/"+string(lease.ID)+"/release", r.redemption.Credential, tracker.NativeLeaseMutation{FencingToken: lease.FencingToken, Reason: "released"}), http.StatusNoContent)
+	hubfixture.Decode(t, response, &lease)
+	event := hubfixture.StartedEvent(lease)
+	hubfixture.RequireStatus(t, hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, f.Base+"/work-items/"+string(issue.WorkItemID)+"/events", r.Redemption.Credential, event), http.StatusOK)
+	hubfixture.RequireStatus(t, hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, f.Base+"/leases/"+string(lease.ID)+"/release", r.Redemption.Credential, tracker.NativeLeaseMutation{FencingToken: lease.FencingToken, Reason: "released"}), http.StatusNoContent)
 	spriteFixtureExec(t, f, `UPDATE native_attempts SET status='succeeded' WHERE organization_id=$1 AND id=$2`, scope.Organization, event.Data.AttemptID)
 	setPlacementFixture(t, f, policy.Placement{Mode: "sprites_only"}, 2)
-	f.service.config.SecretKeys, f.service.config.Hosted = keys, hosted
 	store.mu.Lock()
 	store.reads = 0
 	store.mu.Unlock()
-	f.service.scheduleSpriteLifecycle(t.Context(), t.Context(), scope, "Todo")
-	f.service.spriteWakeWork.Wait()
+	ops := testSpriteOpsWith(f.Hub, func() (string, error) {
+		token, err := apikey.GenerateToken()
+		provider.mu.Lock()
+		provider.token = token
+		provider.tokens = append(provider.tokens, token)
+		provider.mu.Unlock()
+		return token, err
+	})
+	if err := ops.ScaleSpritePool(t.Context(), scope, true); err != nil {
+		t.Fatal(err)
+	}
 	store.mu.Lock()
 	reads := store.reads
 	store.mu.Unlock()
@@ -1706,61 +1697,18 @@ func TestSpriteLifecycleReadsArchivedRunDetails(t *testing.T) {
 
 func TestZZSpriteBootstrapProbe(t *testing.T) {
 	t.Parallel()
-	f := newDefaultNativeFixture(t, Config{})
-	f.service.config.Hosted = &hostedplans.HostedConfig{OrganizationID: string(f.project.OrganizationID), PublicURL: "https://hub.example.test"}
+	f := hubfixture.NewDefaultNative(t, hubfixture.Config{})
+	f.Hub.Config.Hosted = &hostedplans.HostedConfig{OrganizationID: string(f.Project.OrganizationID), PublicURL: "https://hub.example.test"}
 	scope := placementFixtureScope(t, f)
 	scope.Project = ""
-	if err := f.service.updateSpritePool(t.Context(), scope, spritePoolSettings{MaxRunners: 1, Bootstrap: "true"}, nil); err != nil {
+	ops := testSpriteOps(f.Hub)
+	if err := ops.UpdateSpritePool(t.Context(), scope, sprites.PoolSettings{MaxRunners: 1, Bootstrap: "true"}, nil); err != nil {
 		t.Fatalf("write: %v", err)
 	}
-	view, err := f.service.readSpritePool(t.Context(), scope)
+	view, err := ops.ReadSpritePool(t.Context(), scope)
 	t.Logf("read after production write: bootstrap=%q revision=%d err=%v", view.Bootstrap, view.Revision, err)
-	err = f.service.updateSpritePool(t.Context(), scope, spritePoolSettings{MaxRunners: 1, Bootstrap: "false", Revision: 1}, nil)
+	err = ops.UpdateSpritePool(t.Context(), scope, sprites.PoolSettings{MaxRunners: 1, Bootstrap: "false", Revision: 1}, nil)
 	t.Logf("replace bootstrap err=%v", err)
-	_, err = f.service.readSpritePoolController(t.Context(), scope)
+	_, err = ops.ReadSpritePoolController(t.Context(), scope)
 	t.Logf("controller read err=%v", err)
-}
-
-func (s *Service) readSpriteMachineFacts(ctx context.Context, organization tracker.OrganizationID, machine tracker.MachineID) (machineSpriteFacts, error) {
-	return s.projectSpriteOps().ReadSpriteMachineFacts(ctx, organization, machine)
-}
-
-func (s *Service) spriteWakeSecret(ctx context.Context, q hubapi.NativeQueryer, scope hubscope.NativeScope, name string) (hubscope.NativeScope, hubsecrets.Envelope, error) {
-	return s.projectSpriteOps().SpriteWakeSecret(ctx, q, scope, name)
-}
-
-func (s *Service) readSpritePoolSnapshot(ctx context.Context, scope hubscope.NativeScope, members bool, authorize func(tenantstore.Reader) error) (spritePoolView, postgres.SpritePool, error) {
-	return s.projectSpriteOps().ReadSpritePoolSnapshot(ctx, scope, members, authorize)
-}
-
-func (s *Service) readSpritePoolController(ctx context.Context, scope hubscope.NativeScope) (spritePoolView, error) {
-	return s.projectSpriteOps().ReadSpritePoolController(ctx, scope)
-}
-
-func (s *Service) spritePoolSnapshot(ctx context.Context, scope hubscope.NativeScope, view spritePoolView) (spriteScaleInput, []spritePoolMember, error) {
-	return s.projectSpriteOps().SpritePoolSnapshot(ctx, scope, view)
-}
-
-func (s *Service) createPoolSprite(ctx context.Context, scope hubscope.NativeScope, settings spritePoolSettings, allowOrganization bool) (bool, error) {
-	return s.projectSpriteOps().CreatePoolSprite(ctx, scope, settings, allowOrganization)
-}
-
-func (s *Service) createPoolSpriteNamed(ctx context.Context, scope hubscope.NativeScope, settings spritePoolSettings, allowOrganization bool, name string) (bool, error) {
-	return s.projectSpriteOps().CreatePoolSpriteNamed(ctx, scope, settings, allowOrganization, name)
-}
-
-func (s *Service) poolSpriteToken(ctx context.Context, scope hubscope.NativeScope, name string) ([]byte, error) {
-	return s.projectSpriteOps().PoolSpriteToken(ctx, scope, name)
-}
-
-func (s *Service) retirePoolSpriteReservation(ctx context.Context, scope hubscope.NativeScope, name, log string, failed bool) error {
-	return s.projectSpriteOps().RetirePoolSpriteReservation(ctx, scope, name, log, failed)
-}
-
-func (s *Service) spriteAllocationRunnerAllowed(ctx context.Context, scope hubscope.NativeScope, runnerID string) (bool, error) {
-	return s.projectSpriteOps().SpriteAllocationRunnerAllowed(ctx, scope, runnerID)
-}
-
-func (s *Service) projectSpriteAllocationAuthority(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope) (bool, error) {
-	return s.projectSpriteOps().ProjectSpriteAllocationAuthority(ctx, r, scope)
 }
