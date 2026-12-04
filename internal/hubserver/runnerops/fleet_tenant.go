@@ -155,15 +155,20 @@ func (s *Service) ReadHostedFleetSnapshotTenant(ctx context.Context, credential 
 			return err
 		}
 		setupAttention := map[string]bool{}
-		if healthReader, ok := r.(healthstore.Reader); ok {
-			attentionFindings, err := healthReader.HealthSummaryFindings(ctx, 100)
+		if len(records) > 0 {
+			healthReader, ok := r.(healthstore.Reader)
+			if !ok {
+				return errors.New("health findings reader unavailable")
+			}
+			fingerprints := make([]string, 0, len(records))
+			for _, record := range records {
+				fingerprints = append(fingerprints, healthstore.FindingFingerprint("runner_setup_failures", "runner", record.Identity.RunnerID))
+			}
+			attentionFindings, err := healthReader.OpenHealthFindingsByFingerprints(ctx, fingerprints)
 			if err != nil {
 				return err
 			}
 			for _, finding := range attentionFindings {
-				if finding.Signal != "runner_setup_failures" || finding.SubjectKind != "runner" {
-					continue
-				}
 				if len(finding.Projects) == 0 || slices.ContainsFunc(finding.Projects, func(project tracker.ProjectID) bool { return visible[project] }) {
 					setupAttention[finding.SubjectID] = true
 				}

@@ -71,16 +71,45 @@ func TestApplyHealthAttemptDataSetupRefusalClassification(t *testing.T) {
 			wantSig:   true,
 		},
 		{
-			name:   "review preparation cancellation with failure detail",
+			name:   "review preparation cancellation with instance attribution",
 			status: "cancelled",
 			data: tracker.NativeRunData{
 				TerminalFailure: &tracker.NativeTerminalFailure{
-					Stage: "review",
-					Error: "review preparation failed: worktree sync refused",
+					Stage:       "review",
+					Attribution: "instance",
+					ErrorClass:  "workspace_hook",
+					Error:       "review preparation failed: worktree sync refused",
 				},
 			},
 			wantSetup: true,
 			wantSig:   true,
+		},
+		{
+			name:   "review cancellation with error unrelated to setup is not a setup refusal",
+			status: "cancelled",
+			data: tracker.NativeRunData{
+				TerminalFailure: &tracker.NativeTerminalFailure{
+					Stage: "review",
+					Error: "review cancelled by operator",
+				},
+			},
+			wantSetup: false,
+			wantSig:   false,
+		},
+		{
+			name:   "review cancellation after provider start is not a setup refusal",
+			status: "cancelled",
+			data: tracker.NativeRunData{
+				Identity: &tracker.NativeExecutionIdentity{Role: "review"},
+				TerminalFailure: &tracker.NativeTerminalFailure{
+					Stage:       "review",
+					Attribution: "instance",
+					ErrorClass:  "workspace_hook",
+					Error:       "review cancelled after provider start",
+				},
+			},
+			wantSetup: false,
+			wantSig:   false,
 		},
 		{
 			name:      "normal cancellation without terminal failure",

@@ -49,6 +49,23 @@ func (s *session) HealthSummaryFindings(ctx context.Context, limit int) ([]healt
 	return s.healthRecords(ctx, rows)
 }
 
+func (s *session) OpenHealthFindingsByFingerprints(ctx context.Context, fingerprints []string) ([]healthstore.Finding, error) {
+	if len(fingerprints) == 0 {
+		return nil, nil
+	}
+	if len(fingerprints) > 10000 {
+		return nil, corestore.ErrInvalidPage
+	}
+	rows, err := s.queries.OpenHealthFindingsByFingerprints(ctx, pgquery.OpenHealthFindingsByFingerprintsParams{OrganizationID: s.organization, Fingerprints: fingerprints})
+	if err != nil {
+		return nil, mapError(ctx, err)
+	}
+	if len(rows) > 10000 {
+		return nil, corestore.ErrInvalidPage
+	}
+	return s.healthRecords(ctx, rows)
+}
+
 func (s *session) HealthFindings(ctx context.Context, project tracker.ProjectID, state string, since *time.Time, after int64, reporter string, limit int) (healthstore.Page, error) {
 	return s.healthFindings(ctx, project, state, since, after, reporter, limit, true)
 }

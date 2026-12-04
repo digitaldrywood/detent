@@ -98,9 +98,6 @@ func isInstanceSetupRefusal(status string, data tracker.NativeRunData) bool {
 	case "pre_provider", "workspace_preparation":
 		return f.Attribution == "instance" || isRunnerSetupRefusalClass(f.ErrorClass)
 	case "review":
-		if status == "cancelled" && (f.Attribution == "instance" || isRunnerSetupRefusalClass(f.ErrorClass) || f.Error != "" || f.ErrorClass != "") {
-			return true
-		}
 		return data.Identity == nil && (f.Attribution == "instance" || isRunnerSetupRefusalClass(f.ErrorClass))
 	default:
 		return false
