@@ -372,21 +372,6 @@ func (s *authorityServer) ReadContent(request ContentRequest, content *[]byte) e
 	*content = result
 	return nil
 }
-func (s *authorityServer) DeleteContent(request ContentRequest, _ *struct{}) error {
-	deleter, ok := s.contents.(attachment.ArchiveContentDeleter)
-	if !ok || request.Organization != s.binding.Organization || request.Deadline.IsZero() || request.Reference.Validate(s.binding.Organization) != nil {
-		return cloudassert.ErrInvalid
-	}
-	ctx, cancel := s.contentContext(request.Deadline)
-	defer cancel()
-	if ctx.Err() != nil {
-		return cloudassert.ErrInvalid
-	}
-	if err := deleter.DeleteContent(ctx, s.binding.Organization, request.Reference); err != nil {
-		return errors.New("archive deletion unavailable")
-	}
-	return nil
-}
 func (c *Client) PublishContent(ctx context.Context, organization string, content []byte) (attachment.ArchiveReference, error) {
 	ctx, cancel := context.WithTimeout(ctx, c.budget)
 	defer cancel()
@@ -394,10 +379,7 @@ func (c *Client) PublishContent(ctx context.Context, organization string, conten
 	return callAuthority[attachment.ArchiveReference](ctx, c, "PublishContent", ContentRequest{Organization: organization, Content: content, Deadline: deadline})
 }
 func (c *Client) DeleteContent(ctx context.Context, organization string, ref attachment.ArchiveReference) error {
-	ctx, cancel := context.WithTimeout(ctx, c.budget)
-	defer cancel()
-	deadline, _ := ctx.Deadline()
-	_, err := callAuthority[struct{}](ctx, c, "DeleteContent", ContentRequest{Organization: organization, Reference: ref, Delete: true, Deadline: deadline})
+	_, err := c.Content(ctx, ContentRequest{Organization: organization, Reference: ref, Delete: true})
 	return err
 }
 func (c *Client) ReadContent(ctx context.Context, organization string, ref attachment.ArchiveReference) ([]byte, error) {
