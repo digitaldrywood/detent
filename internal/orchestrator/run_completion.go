@@ -1027,6 +1027,14 @@ func (o *Orchestrator) completeProgrammaticMergeWorkerResult(
 		o.deferTrackerUnavailableCompletion(ctx, state, event, running, errors.New("merge completion pull request is unavailable"))
 		return true
 	}
+	if revisionBound && !sameMergeRevision(event.Request.Issue, refreshedIssue) {
+		if !mergeWorkerIssue(refreshedIssue) {
+			return false
+		}
+		running.Issue = refreshedIssue
+		o.waitForMergeWorkerCurrentHeadCI(ctx, state, event, running, refreshedIssue)
+		return true
+	}
 	issue, err = o.postValidatedGateStatus(ctx, hydrator, event, refreshedIssue)
 	if err != nil {
 		running.Issue = refreshedIssue
