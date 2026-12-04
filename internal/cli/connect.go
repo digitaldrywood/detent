@@ -1117,6 +1117,7 @@ func writeConnectResult(cmd *cobra.Command, result connectResult) error {
 		} else {
 			lines = append(lines, "Open: "+result.OrganizationURL+"/work")
 		}
+		lines = append(lines, "Manage model routing and runner capacity in Detent Cloud: "+result.OrganizationURL+"/fleet")
 		for _, step := range result.Registration.NextSteps {
 			lines = append(lines, "Next: "+step)
 		}
