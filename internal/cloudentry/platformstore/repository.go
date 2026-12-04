@@ -29,11 +29,12 @@ var (
 )
 
 type Config struct {
-	Pool       PoolConfig
-	SigningKey ed25519.PrivateKey
-	Keys       *hubsecrets.Keyring
-	Now        func() time.Time
-	Migrations fs.FS
+	Pool                  PoolConfig
+	SigningKey            ed25519.PrivateKey
+	Keys                  *hubsecrets.Keyring
+	Now                   func() time.Time
+	Migrations            fs.FS
+	KeyStreamPollInterval time.Duration
 }
 
 type PoolConfig struct {
@@ -43,12 +44,13 @@ type PoolConfig struct {
 }
 
 type Repository struct {
-	pool       *pgxpool.Pool
-	serving    chan struct{}
-	background chan struct{}
-	secrets    *secretCipher
-	now        func() time.Time
-	keyStreams keyStreams
+	pool                  *pgxpool.Pool
+	serving               chan struct{}
+	background            chan struct{}
+	secrets               *secretCipher
+	now                   func() time.Time
+	keyStreamPollInterval time.Duration
+	keyStreams            keyStreams
 }
 
 func New(ctx context.Context, pool *pgxpool.Pool, config Config) (*Repository, error) {
@@ -99,10 +101,14 @@ func New(ctx context.Context, pool *pgxpool.Pool, config Config) (*Repository, e
 	if config.Now == nil {
 		config.Now = time.Now
 	}
-	return &Repository{pool: pool, serving: make(chan struct{}, limits.ServingConnections), background: make(chan struct{}, limits.BackgroundConnections), secrets: secrets, now: config.Now}, nil
+	return &Repository{pool: pool, serving: make(chan struct{}, limits.ServingConnections), background: make(chan struct{}, limits.BackgroundConnections), secrets: secrets, now: config.Now, keyStreamPollInterval: config.KeyStreamPollInterval}, nil
 }
 
-func (r *Repository) Close() error { r.pool.Close(); return nil }
+func (r *Repository) Close() error {
+	r.keyStreams.close()
+	r.pool.Close()
+	return nil
+}
 
 func (r *Repository) Ping(ctx context.Context) error { return mapError(ctx, r.pool.Ping(ctx)) }
 
