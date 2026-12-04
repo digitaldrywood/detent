@@ -85,13 +85,14 @@ func (w *WarmCheckout) Prepare(ctx context.Context, headSHA, gitRef string) (Pre
 	if !validFetchTarget(fetchTarget) || !validFetchTarget(strings.TrimSpace(headSHA)) {
 		return PrepareResult{}, fmt.Errorf("invalid fetch target %q or head %q", fetchTarget, headSHA)
 	}
-	if _, err := runGit(ctx, w.Dir, nil, "fetch", "--no-tags", "--", remote, fetchTarget); err != nil {
+	_ = os.RemoveAll(filepath.Join(w.Dir, ".git", "hooks"))
+	if _, err := runGit(ctx, w.Dir, nil, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "fetch", "--no-tags", "--", remote, fetchTarget); err != nil {
 		return PrepareResult{}, fmt.Errorf("fetch %s: %w", fetchTarget, err)
 	}
-	if _, err := runGit(ctx, w.Dir, nil, "checkout", "--force", "--detach", headSHA); err != nil {
+	if _, err := runGit(ctx, w.Dir, nil, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "checkout", "--force", "--detach", headSHA); err != nil {
 		return PrepareResult{}, fmt.Errorf("checkout %s: %w", headSHA, err)
 	}
-	actualHead, err := runGit(ctx, w.Dir, nil, "rev-parse", "HEAD")
+	actualHead, err := runGit(ctx, w.Dir, nil, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "rev-parse", "HEAD")
 	if err != nil {
 		return PrepareResult{}, fmt.Errorf("verify HEAD: %w", err)
 	}
@@ -104,7 +105,7 @@ func (w *WarmCheckout) Prepare(ctx context.Context, headSHA, gitRef string) (Pre
 	}
 	changed := w.lastLockDigest == "" || digest != w.lastLockDigest
 
-	cleanArgs := []string{"clean", "-fdx", "-e", ".cache"}
+	cleanArgs := []string{"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "clean", "-fdx", "-e", ".cache"}
 	if !changed || w.OnLockfilesChanged != nil {
 		cleanArgs = append(cleanArgs, "-e", "node_modules")
 	}
@@ -158,12 +159,20 @@ func (w *WarmCheckout) buildEnv() ([]string, error) {
 		goTmp := filepath.Join(base, "gotmp")
 		goCache := filepath.Join(base, "gocache")
 		lintCache := filepath.Join(base, "golangci-lint-cache")
-		for _, dir := range []string{goTmp, goCache, lintCache} {
+		isolatedHome := filepath.Join(base, "home")
+		xdgConfig := filepath.Join(isolatedHome, ".config")
+		xdgCache := filepath.Join(isolatedHome, ".cache")
+		xdgData := filepath.Join(isolatedHome, ".local", "share")
+		for _, dir := range []string{goTmp, goCache, lintCache, isolatedHome, xdgConfig, xdgCache, xdgData} {
 			if err := os.MkdirAll(dir, 0o700); err != nil {
 				return nil, fmt.Errorf("create cache dir %s: %w", dir, err)
 			}
 		}
 		env = append(env,
+			"HOME="+isolatedHome,
+			"XDG_CONFIG_HOME="+xdgConfig,
+			"XDG_CACHE_HOME="+xdgCache,
+			"XDG_DATA_HOME="+xdgData,
 			"GOTMPDIR="+goTmp,
 			"GOCACHE="+goCache,
 			"GOLANGCI_LINT_CACHE="+lintCache,
@@ -196,13 +205,13 @@ func allowlistedEnv(environ []string) []string {
 func isAllowedCheckEnvKey(key string) bool {
 	upper := strings.ToUpper(strings.TrimSpace(key))
 	switch upper {
-	case "PATH", "HOME", "USER", "LOGNAME", "LANG", "TERM", "TZ",
+	case "PATH", "USER", "LOGNAME", "LANG", "TERM", "TZ",
 		"GOPATH", "GOROOT", "GOMODCACHE", "GOCACHE", "GOTMPDIR",
 		"GOMEMLIMIT", "GOGC", "GOFLAGS", "GOMAXPROCS", "GOLANGCI_LINT_CACHE",
 		"TMPDIR", "TMP", "TEMP", "CI", "NO_COLOR":
 		return true
 	}
-	for _, prefix := range []string{"LC_", "XDG_", "DETENT_GO_"} {
+	for _, prefix := range []string{"LC_", "DETENT_GO_"} {
 		if strings.HasPrefix(upper, prefix) {
 			return true
 		}
