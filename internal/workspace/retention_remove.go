@@ -2,10 +2,13 @@ package workspace
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+
+	"github.com/digitaldrywood/detent/internal/workspace/hookproc"
 )
 
 // Completed work is published to the Hub before its item reaches a terminal
@@ -40,10 +43,17 @@ func (l *LocalGit) removeExpiredWorkspaceLocked(ctx context.Context, root *os.Ro
 			return false, fmt.Errorf("cannot remove unmanaged workspace %s", record.Path)
 		}
 	}
+	if err := l.uses.CheckWorkspaceSetupRemoval(l.root, record.Path); err != nil {
+		return false, err
+	}
 	if err := l.removePath(ctx, record.Path); err != nil {
 		return false, err
 	}
+	l.uses.SetSetupFailed(record.Path, false)
 	total.Count++
 	total.Bytes += size
-	return true, removeRetentionPath(root, cleanupOwnershipRecordRelativePath(record.Path), ownership)
+	return true, errors.Join(
+		removeRetentionPath(root, cleanupOwnershipRecordRelativePath(record.Path), ownership),
+		hookproc.ClearWorkspaceSetupPending(l.root, record.Path),
+	)
 }

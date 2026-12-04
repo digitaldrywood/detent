@@ -1162,7 +1162,8 @@ func (l *LocalGit) cleanupWorkspace(ctx context.Context, info Info, issue Issue)
 			return result, err
 		}
 		l.deleteCheckpointRef(ctx, issue)
-		return result, nil
+		l.uses.SetSetupFailed(info.Path, false)
+		return result, hookproc.ClearWorkspaceSetupPending(l.root, info.Path)
 	}
 	if err := errors.Join(l.uses.CheckRemoval(ctx, info.Path), l.uses.CheckWorkspaceSetupRemoval(l.root, info.Path)); err != nil {
 		return result, err
@@ -1197,7 +1198,8 @@ func (l *LocalGit) cleanupWorkspace(ctx context.Context, info Info, issue Issue)
 		return result, err
 	}
 	l.deleteCheckpointRef(ctx, issue)
-	return result, nil
+	l.uses.SetSetupFailed(info.Path, false)
+	return result, hookproc.ClearWorkspaceSetupPending(l.root, info.Path)
 }
 
 func (l *LocalGit) BeforeRun(ctx context.Context, info Info, issue Issue) error {
@@ -1418,6 +1420,9 @@ func (l *LocalGit) ensureWorktree(ctx context.Context, path string, branch strin
 			}
 		}
 		if exists {
+			if err := l.uses.Stop(ctx, path); err != nil {
+				return false, err
+			}
 			if err := removeWorkspacePath(l.root, path); err != nil {
 				return false, fmt.Errorf("remove stale workspace path: %w", err)
 			}
@@ -1835,7 +1840,8 @@ func (l *LocalGit) removeCleanWorktree(ctx context.Context, path string) error {
 	}
 	_, err := l.runGit(ctx, "worktree", "remove", path)
 	if err == nil {
-		return nil
+		l.uses.SetSetupFailed(path, false)
+		return hookproc.ClearWorkspaceSetupPending(l.root, path)
 	}
 	removeErr := fmt.Errorf("remove stale clean worktree: %w", err)
 	if cleanupErr := removeWorkspacePath(l.root, path); cleanupErr != nil {
@@ -1845,7 +1851,8 @@ func (l *LocalGit) removeCleanWorktree(ctx context.Context, path string) error {
 		return errors.Join(removeErr, fmt.Errorf("prune partially recovered workspace registration: %w", withCommandOutput(pruneErr)))
 	}
 	l.logger.Warn("removed partially recovered clean workspace", slog.String("path", path), slog.Any("git_remove_error", err))
-	return nil
+	l.uses.SetSetupFailed(path, false)
+	return hookproc.ClearWorkspaceSetupPending(l.root, path)
 }
 
 func (l *LocalGit) quarantineWorktree(ctx context.Context, path string) (string, error) {
@@ -1885,10 +1892,12 @@ func (l *LocalGit) quarantineWorktree(ctx context.Context, path string) (string,
 		}
 		return "", fmt.Errorf("release quarantined worktree admin name: %w", err)
 	}
+	l.uses.SetSetupFailed(path, false)
+	clearErr := hookproc.ClearWorkspaceSetupPending(l.root, path)
 	if err := detachWorktreeHead(ctx, quarantinePath); err != nil {
-		return quarantinePath, fmt.Errorf("workspace quarantined at %q: %w", quarantinePath, err)
+		return quarantinePath, errors.Join(fmt.Errorf("workspace quarantined at %q: %w", quarantinePath, err), clearErr)
 	}
-	return quarantinePath, nil
+	return quarantinePath, clearErr
 }
 
 func (l *LocalGit) preserveFailedWorkspace(ctx context.Context, path string, cause error) error {
