@@ -436,3 +436,49 @@ func testRunnerEventActivityDelivery(t *testing.T, repository *postgres.Reposito
 		t.Fatal(err)
 	}
 }
+
+func TestRunnerEventRegisterArchiveObjectReclaimFence(t *testing.T) {
+	t.Parallel()
+	admin := pgstoretest.Template.Database(t)
+	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
+	ctx := t.Context()
+	now := pgstoretest.HistoryAt()
+	for _, org := range []tracker.OrganizationID{"org_first", "org_second"} {
+		t.Run(string(org), func(t *testing.T) {
+			pgstoretest.SeedLeaseFamily(t, repository, org)
+			pgstoretest.SeedRunnerIdentity(t, repository, org, "runner_shared", "machine_1", now, true)
+			lease := pgstoretest.ClaimLease(t, repository, org, pgstoretest.LeaseClaim(1))
+			ref, err := pgstoretest.NewHistoryObjects().StoreDetail(ctx, string(org), []byte(`{"reclaim":"fenced"}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			archiveID := "archive_" + ref.SHA256
+			if err := repository.WriteTenant(ctx, org, corestore.Serving, func(w tenantstore.Writer) error {
+				if _, err := w.RegisterArchiveObject(ctx, artifactstore.ArchiveObject{OrganizationID: org, ID: archiveID, Reference: ref, CreatedAt: now}); err != nil {
+					return err
+				}
+				return w.AddArchiveOwner(ctx, artifactstore.ArchiveOwner{OrganizationID: org, ArchiveID: archiveID, Kind: "conversation-attachment-reclaim", ID: "att_reclaim_fence", CreatedAt: now})
+			}); err != nil {
+				t.Fatal(err)
+			}
+			err = repository.WriteRunnerEventCommand(ctx, org, "runner_shared", "runner_shared", eventstore.RunCommand{Project: "prj_1", WorkItem: "wi_1", LeaseID: lease.LeaseID}, func(ctx context.Context, w tenantstore.Writer) error {
+				_, err := w.RegisterArchiveObject(ctx, artifactstore.ArchiveObject{OrganizationID: org, ID: archiveID, Reference: ref, CreatedAt: now})
+				return err
+			})
+			if !errors.Is(err, corestore.ErrRevisionConflict) {
+				t.Fatalf("runner event register during reclaim=%v, want %v", err, corestore.ErrRevisionConflict)
+			}
+			if err := repository.WriteTenant(ctx, org, corestore.Serving, func(w tenantstore.Writer) error {
+				return w.RemoveArchiveOwner(ctx, artifactstore.ArchiveOwner{OrganizationID: org, ArchiveID: archiveID, Kind: "conversation-attachment-reclaim", ID: "att_reclaim_fence"})
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := repository.WriteRunnerEventCommand(ctx, org, "runner_shared", "runner_shared", eventstore.RunCommand{Project: "prj_1", WorkItem: "wi_1", LeaseID: lease.LeaseID}, func(ctx context.Context, w tenantstore.Writer) error {
+				_, err := w.RegisterArchiveObject(ctx, artifactstore.ArchiveObject{OrganizationID: org, ID: archiveID, Reference: ref, CreatedAt: now})
+				return err
+			}); err != nil {
+				t.Fatalf("runner event register after reclaim cleared=%v", err)
+			}
+		})
+	}
+}
