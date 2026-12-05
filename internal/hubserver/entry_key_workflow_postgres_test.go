@@ -555,7 +555,7 @@ func TestPostgresEntryKeyMoveItem(t *testing.T) {
 						BackfillCurrentChangeReviews(context.Context, tracker.OrganizationID, *eventstore.Content, int) (int, error)
 					})
 					for range 32 {
-						n, err := owner.BackfillCurrentChangeReviews(t.Context(), target.issue.OrganizationID, eventstore.NewContent(target.service.runDetailStore()), corestore.MaxPageSize)
+						n, err := owner.BackfillCurrentChangeReviews(t.Context(), target.issue.OrganizationID, eventstore.NewContent(target.service.RunDetailStore()), corestore.MaxPageSize)
 						if err != nil {
 							t.Fatal(err)
 						}

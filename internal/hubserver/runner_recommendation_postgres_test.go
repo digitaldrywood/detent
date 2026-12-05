@@ -74,7 +74,7 @@ func TestRunnerCapacityRecommendationReadOnly(t *testing.T) {
 		organization := tracker.OrganizationID(org)
 		events[org] = map[string]eventstore.Event{}
 		repository := service.database.postgres
-		content := eventstore.NewContent(service.runDetailStore())
+		content := eventstore.NewContent(service.RunDetailStore())
 		receipt := func(operation, key string) eventstore.Receipt {
 			t.Helper()
 			r, err := content.PrepareReceipt(t.Context(), eventstore.Receipt{OrganizationID: organization, ActorID: "production-import", Operation: operation, CommandKey: key, RequestHash: artifact.Digest([]byte(operation + key)), CreatedAt: now}, []byte(`{}`))
@@ -191,7 +191,7 @@ func TestRunnerCapacityRecommendationReadOnly(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				ref, err := service.runDetailStore().StoreDetail(t.Context(), org, raw)
+				ref, err := service.RunDetailStore().StoreDetail(t.Context(), org, raw)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -233,7 +233,7 @@ func TestRunnerCapacityRecommendationReadOnly(t *testing.T) {
 			for index := range 2 {
 				t.Run(fmt.Sprintf("%s/%d/%d", org, index, pass), func(t *testing.T) {
 					runner := fmt.Sprintf("runner_%d", index)
-					guard := &capacityObjectReadGuard{DetailStore: service.runDetailStore()}
+					guard := &capacityObjectReadGuard{DetailStore: service.RunDetailStore()}
 					wrapped := cloneServiceWithConfig(t, service, func(cfg *Config) {
 						cfg.RunDetails = guard
 					})

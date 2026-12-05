@@ -153,7 +153,7 @@ func (a hubAdministration) Authorize(ctx context.Context, name string, in operat
 			if resource != "" && (name == operatortool.CredentialCreate || name == operatortool.CredentialRotate) {
 				id = resource
 			}
-			if err := s.accessRead(ctx, tracker.OrganizationID(operatortool.ConnectionIdentity(ctx).OrganizationID), func(r tenantstore.Reader) error {
+			if err := s.AccessRead(ctx, tracker.OrganizationID(operatortool.ConnectionIdentity(ctx).OrganizationID), func(r tenantstore.Reader) error {
 				row, err := r.AccessCredential(ctx, id)
 				if err != nil {
 					return err
@@ -236,7 +236,7 @@ func (a hubAdministration) Authorize(ctx context.Context, name string, in operat
 			}
 			return nil
 		}
-		if err := s.accessRead(ctx, s.accessOrganization(), func(r tenantstore.Reader) error {
+		if err := s.AccessRead(ctx, s.accessOrganization(), func(r tenantstore.Reader) error {
 			members, err := r.AccessMembers(ctx, "", 1)
 			count = len(members)
 			return err
@@ -260,7 +260,7 @@ func (a hubAdministration) Authorize(ctx context.Context, name string, in operat
 			return operatortool.ErrAccessDenied
 		}
 		var count int
-		invitationErr := s.accessRead(ctx, s.accessOrganization(), func(r tenantstore.Reader) error {
+		invitationErr := s.AccessRead(ctx, s.accessOrganization(), func(r tenantstore.Reader) error {
 			row, err := r.AccessInvitation(ctx, in.InvitationID)
 			if err != nil || row.AcceptedUserID != "" && row.AcceptedUserID != credential.Hosted.Subject {
 				return operatortool.ErrAccessDenied
@@ -328,7 +328,7 @@ func (a hubAdministration) Authorize(ctx context.Context, name string, in operat
 	}
 	if invitation != "" {
 		var count int
-		invitationErr := s.accessRead(ctx, s.accessOrganization(), func(r tenantstore.Reader) error {
+		invitationErr := s.AccessRead(ctx, s.accessOrganization(), func(r tenantstore.Reader) error {
 			row, err := r.AccessInvitation(ctx, invitation)
 			if err != nil || row.AcceptedUserID != "" || !row.ExpiresAt.After(s.config.Clock()) {
 				return operatortool.ErrAccessDenied
@@ -471,7 +471,7 @@ func (a hubAdministration) Preview(ctx context.Context, name string, in operator
 				return preview, err
 			}
 			var org nativeOrganization
-			err := s.accessRead(ctx, organization, func(r tenantstore.Reader) error {
+			err := s.AccessRead(ctx, organization, func(r tenantstore.Reader) error {
 				row, err := r.AccessOrganization(ctx)
 				if err != nil {
 					return err
@@ -493,7 +493,7 @@ func (a hubAdministration) Preview(ctx context.Context, name string, in operator
 		// The ID identifies the provider invitation, not an identity exchange token.
 		var id, email, role string
 		var err error
-		err = s.accessRead(ctx, s.accessOrganization(), func(r tenantstore.Reader) error {
+		err = s.AccessRead(ctx, s.accessOrganization(), func(r tenantstore.Reader) error {
 			row, err := r.AccessInvitation(ctx, in.InvitationID)
 			if err != nil || row.AcceptedUserID != "" && row.AcceptedUserID != credential.Hosted.Subject {
 				return hubapi.NativeNotFound()
@@ -758,9 +758,9 @@ func (s *Service) operatorOrganizationMetadata(ctx context.Context, credential h
 		limit = operatortool.DefaultItemLimit
 	}
 	result := operatoradmin.PageResult[nativeOrganization]{Items: []nativeOrganization{}}
-	err := s.accessRead(ctx, organization, func(r tenantstore.Reader) error {
+	err := s.AccessRead(ctx, organization, func(r tenantstore.Reader) error {
 		if credential.NativeOnly {
-			if err := s.authorizeAccessScope(ctx, r, hubscope.NativeScope{Organization: organization, Credential: credential}, false); err != nil {
+			if err := s.AuthorizeAccessScope(ctx, r, hubscope.NativeScope{Organization: organization, Credential: credential}, false); err != nil {
 				return hubscope.OperatorAuthorizationError(err)
 			}
 			if _, err := r.RunnerIdentityByCredential(ctx, credential.ID); !errors.Is(err, corestore.ErrNotFound) {
@@ -821,7 +821,7 @@ func (s *Service) tokenMetadata(ctx context.Context, credential hubapi.APICreden
 		if current.Scope != string(hubapi.APIScopeAdmin) || current.NativeOnly {
 			return operatortool.ErrAccessDenied
 		}
-		if err := s.authorizeAccessScope(ctx, r, hubscope.NativeScope{Organization: organization, Credential: credential, RequireHostedAdmin: true}, false); err != nil {
+		if err := s.AuthorizeAccessScope(ctx, r, hubscope.NativeScope{Organization: organization, Credential: credential, RequireHostedAdmin: true}, false); err != nil {
 			return err
 		}
 		if _, err := r.RunnerIdentityByCredential(ctx, credential.ID); !errors.Is(err, corestore.ErrNotFound) {
@@ -857,7 +857,7 @@ func (s *Service) tokenMetadataByID(ctx context.Context, id string) (hubapi.Toke
 
 func (s *Service) tokenMetadataByIDFor(ctx context.Context, organization tracker.OrganizationID, id string) (hubapi.TokenResponse, error) {
 	var view hubapi.TokenResponse
-	err := s.accessRead(ctx, organization, func(r tenantstore.Reader) error {
+	err := s.AccessRead(ctx, organization, func(r tenantstore.Reader) error {
 		row, err := r.AccessCredential(ctx, id)
 		if err != nil {
 			return err

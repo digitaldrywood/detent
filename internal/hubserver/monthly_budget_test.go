@@ -118,7 +118,7 @@ func monthlyBudgetState(t *testing.T, f nativeFixture, item tracker.NativeWorkIt
 	if err != nil {
 		t.Fatal(err)
 	}
-	version, err := eventstore.NewContent(f.service.runDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, WorkItemID: item, RecordID: string(item), Revision: updated.Revision}, raw)
+	version, err := eventstore.NewContent(f.service.RunDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, WorkItemID: item, RecordID: string(item), Revision: updated.Revision}, raw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -776,7 +776,7 @@ func TestMonthlyBudgetClaimsApplyCorrectionsAcrossTenants(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			version, err := eventstore.NewContent(f.service.runDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, WorkItemID: issue.WorkItemID, RecordID: string(issue.WorkItemID), Revision: 1}, raw)
+			version, err := eventstore.NewContent(f.service.RunDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, WorkItemID: issue.WorkItemID, RecordID: string(issue.WorkItemID), Revision: 1}, raw)
 			if err != nil {
 				t.Fatal(err)
 			}

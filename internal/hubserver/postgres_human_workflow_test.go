@@ -164,13 +164,13 @@ func verifyPostgresHumanWorkflow(t *testing.T, service *Service, admin *sql.DB, 
 		}); err != nil {
 			t.Fatal(err)
 		}
-		descriptor, err := eventstore.NewContent(service.runDetailStore()).ProjectPolicy(t.Context(), previous)
+		descriptor, err := eventstore.NewContent(service.RunDetailStore()).ProjectPolicy(t.Context(), previous)
 		if err != nil {
 			t.Fatal(err)
 		}
 		descriptor.Configuration = &policy.Configuration{Behavior: json.RawMessage(`{"BacklogAdmission":{"Sources":{"States":["Backlog"]},"TargetState":"Todo"},"Agent":{"StopRun":{"TargetState":"Needs input"}}}`), Prompt: "Follow the approved workflow"}
 		descriptor = descriptor.WithID()
-		approved, err := eventstore.NewContent(service.runDetailStore()).PrepareProjectPolicy(t.Context(), project.OrganizationID, descriptor)
+		approved, err := eventstore.NewContent(service.RunDetailStore()).PrepareProjectPolicy(t.Context(), project.OrganizationID, descriptor)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -390,7 +390,7 @@ func verifyPostgresHumanWorkflow(t *testing.T, service *Service, admin *sql.DB, 
 				if err != nil {
 					return err
 				}
-				stored, err := eventstore.NewContent(service.runDetailStore()).Event(t.Context(), event)
+				stored, err := eventstore.NewContent(service.RunDetailStore()).Event(t.Context(), event)
 				if err != nil {
 					return err
 				}
@@ -480,7 +480,7 @@ func verifyPostgresHumanWorkflow(t *testing.T, service *Service, admin *sql.DB, 
 		if err != nil {
 			return err
 		}
-		stored, err := eventstore.NewContent(service.runDetailStore()).Event(t.Context(), event)
+		stored, err := eventstore.NewContent(service.RunDetailStore()).Event(t.Context(), event)
 		if err != nil {
 			return err
 		}
@@ -613,7 +613,7 @@ func verifyPostgresHumanTenantIsolation(t *testing.T, first *Service, admin *sql
 	}
 	now := cfg.Clock()
 	descriptor := configuredHumanWorkflowPolicy(hubTestPolicy(), humanWorkflowFixtureStates())
-	approved, err := eventstore.NewContent(first.runDetailStore()).PrepareProjectPolicy(t.Context(), organization, descriptor)
+	approved, err := eventstore.NewContent(first.RunDetailStore()).PrepareProjectPolicy(t.Context(), organization, descriptor)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -49,12 +49,12 @@ func (s *Service) syncOrganizationSlug(ctx context.Context, slug string) error {
 func (s *Service) slugSettings(c echo.Context) error {
 	credential, _, err := s.appCredential(c)
 	if err != nil {
-		return s.nativeAPIError(c, hubapi.NativeNotFound())
+		return s.NativeAPIError(c, hubapi.NativeNotFound())
 	}
 	project := c.Param("project")
 	scope := hubscope.NativeScope{Organization: tracker.OrganizationID(s.appOrganizationID()), Project: tracker.ProjectID(project), Credential: credential}
 	if s.config.TenantRepository == nil {
-		return s.nativeAPIError(c, hubapi.NativeWorkItemStorageUnavailable())
+		return s.NativeAPIError(c, hubapi.NativeWorkItemStorageUnavailable())
 	}
 	if project != "" {
 		return s.projectRecordSlugSettings(c, scope)
@@ -127,7 +127,7 @@ func (s *Service) canonicalBrowserLink(ctx context.Context, link string) (string
 func (s *Service) resolveReadablePage(c echo.Context) error {
 	credential, _, err := s.appCredential(c)
 	if err != nil {
-		return s.nativeAPIError(c, hubapi.NativeNotFound())
+		return s.NativeAPIError(c, hubapi.NativeNotFound())
 	}
 	path := "/" + c.Param("project_slug")
 	if number := c.Param("number"); number != "" {
@@ -135,7 +135,7 @@ func (s *Service) resolveReadablePage(c echo.Context) error {
 	}
 	project, id, _, err := s.readablePage(c.Request().Context(), credential, path)
 	if err != nil {
-		return s.nativeAPIError(c, hubapi.NativeNotFound())
+		return s.NativeAPIError(c, hubapi.NativeNotFound())
 	}
 	return c.JSON(http.StatusOK, map[string]string{"project_id": project, "work_item_id": id})
 }

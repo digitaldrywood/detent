@@ -314,7 +314,7 @@ func TestWorkItemRecordBackendParity(t *testing.T) {
 						}); err != nil {
 							t.Fatal(err)
 						}
-						raw, err := eventstore.NewContent(service.runDetailStore()).CollaborationVersion(t.Context(), historicalVersion)
+						raw, err := eventstore.NewContent(service.RunDetailStore()).CollaborationVersion(t.Context(), historicalVersion)
 						if err != nil {
 							t.Fatal(err)
 						}
@@ -518,7 +518,7 @@ func TestPostgresWorkItemRelationshipsAndLabels(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	content := eventstore.NewContent(service.runDetailStore())
+	content := eventstore.NewContent(service.RunDetailStore())
 	targetRaw, err := content.CollaborationVersion(t.Context(), targetVersion)
 	if err != nil {
 		t.Fatal(err)
@@ -760,7 +760,7 @@ func TestPostgresWorkItemRelationshipsAndLabels(t *testing.T) {
 			if !slices.Contains(granted.Dependencies, visible.WorkItemID) || !slices.Contains(granted.Dependencies, hidden.WorkItemID) {
 				t.Fatalf("initial authorized dependency read=%+v", granted.Dependencies)
 			}
-			content := eventstore.NewContent(service.runDetailStore())
+			content := eventstore.NewContent(service.RunDetailStore())
 			grantRevoked := false
 			var finalMethod, finalPath string
 			var finalInput any
@@ -790,7 +790,7 @@ func TestPostgresWorkItemRelationshipsAndLabels(t *testing.T) {
 						input, command = request, request.Mutation
 						method, resource, selected = http.MethodPost, f.base+"/work-items", ""
 					} else {
-						row, _, err := service.readWorkItemRecord(t.Context(), legacyScope, selected)
+						row, _, err := service.ReadWorkItemRecord(t.Context(), legacyScope, selected)
 						if err != nil {
 							t.Fatal(err)
 						}
@@ -869,7 +869,7 @@ func TestPostgresWorkItemRelationshipsAndLabels(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					fields, err := service.prepareWorkItemFields(t.Context(), organization.ID, plan)
+					fields, err := service.PrepareWorkItemFields(t.Context(), organization.ID, plan)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -1215,7 +1215,7 @@ func TestWorkItemRecordBodyEditClearsReturnedIssueAction(t *testing.T) {
 	issue.IssueContract = &issuecontract.State{HumanAction: "Complete the issue contract", ReturnState: "Todo"}
 	issue.Revision++
 	plan := hubrecords.WorkItemRecordPlan{Issue: issue}
-	fields, err := service.prepareWorkItemFields(t.Context(), organization.ID, plan)
+	fields, err := service.PrepareWorkItemFields(t.Context(), organization.ID, plan)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1223,7 +1223,7 @@ func TestWorkItemRecordBodyEditClearsReturnedIssueAction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	version, err := eventstore.NewContent(service.runDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: issue.OrganizationID, ProjectID: issue.ProjectID, WorkItemID: issue.WorkItemID, RecordID: string(issue.WorkItemID), Revision: int64(issue.Revision)}, raw)
+	version, err := eventstore.NewContent(service.RunDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: issue.OrganizationID, ProjectID: issue.ProjectID, WorkItemID: issue.WorkItemID, RecordID: string(issue.WorkItemID), Revision: int64(issue.Revision)}, raw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1262,11 +1262,11 @@ func TestWorkItemRecordBodyEditClearsReturnedIssueAction(t *testing.T) {
 	if edited.State != "Blocked" || edited.IssueContract == nil || edited.IssueContract.ReturnState != "Todo" || edited.IssueContract.HumanAction != "" {
 		t.Fatalf("body edit did not clear recovery action while preserving return state: %+v", edited.IssueContract)
 	}
-	row, storedVersion, err := service.readWorkItemRecord(t.Context(), hubscope.NativeScope{Organization: organization.ID, Project: issue.ProjectID}, string(issue.WorkItemID))
+	row, storedVersion, err := service.ReadWorkItemRecord(t.Context(), hubscope.NativeScope{Organization: organization.ID, Project: issue.ProjectID}, string(issue.WorkItemID))
 	if err != nil {
 		t.Fatal(err)
 	}
-	stored, err := service.hydrateWorkItemRecord(t.Context(), row, storedVersion)
+	stored, err := service.HydrateWorkItemRecord(t.Context(), row, storedVersion)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1361,7 +1361,7 @@ func TestWorkItemRecordCommentEditConflictAfterConcurrentWrite(t *testing.T) {
 				if err != nil {
 					return err
 				}
-				version, err := eventstore.NewContent(service.runDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: competing.OrganizationID, ProjectID: competing.ProjectID, WorkItemID: competing.WorkItemID, RecordID: competing.ID, Revision: int64(competing.Revision)}, raw)
+				version, err := eventstore.NewContent(service.RunDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: competing.OrganizationID, ProjectID: competing.ProjectID, WorkItemID: competing.WorkItemID, RecordID: competing.ID, Revision: int64(competing.Revision)}, raw)
 				if err != nil {
 					return err
 				}
@@ -1585,7 +1585,7 @@ func verifyWorkItemMaximumCommentPage(t *testing.T, service *Service, repository
 	t.Helper()
 	var comments []corestore.Comment
 	var versions []eventstore.CollaborationVersion
-	content := eventstore.NewContent(service.runDetailStore())
+	content := eventstore.NewContent(service.RunDetailStore())
 	for index := range 198 {
 		comment := tracker.NativeComment{OrganizationID: issue.OrganizationID, ProjectID: issue.ProjectID, WorkItemID: issue.WorkItemID, ID: fmt.Sprintf("%s-page-boundary-%d", issue.WorkItemID, index), Revision: 1, Sequence: int64(index + 10), Body: "Boundary comment", Actor: issue.Actor, CreatedAt: issue.CreatedAt, UpdatedAt: issue.CreatedAt}
 		raw, err := json.Marshal(comment)

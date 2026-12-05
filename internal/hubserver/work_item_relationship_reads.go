@@ -174,16 +174,16 @@ func (s *Service) continueRelationshipPage(page *workItemRelationshipPage, query
 func (s *Service) GetWorkItemRelationships(c echo.Context) error {
 	params, err := nativeReadQuery(c)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	if err := hubapi.ValidateNativeQuery(params); err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	limit := 0
 	if raw := params.Get("limit"); raw != "" {
 		limit, err = strconv.Atoi(raw)
 		if err != nil || limit < 1 || limit > hubapi.MaxAPIPageLimit {
-			return s.nativeAPIError(c, hubapi.NativePublicInvalid("Page limit is invalid"))
+			return s.NativeAPIError(c, hubapi.NativePublicInvalid("Page limit is invalid"))
 		}
 	}
 	scope := hubscope.NativeRequestScope(c)
@@ -198,7 +198,7 @@ func (s *Service) GetWorkItemRelationships(c echo.Context) error {
 		return err
 	})
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSON(http.StatusOK, page)
 }

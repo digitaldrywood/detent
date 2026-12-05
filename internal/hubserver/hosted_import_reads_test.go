@@ -348,11 +348,11 @@ func TestHostedImportTypedReads(t *testing.T) {
 		}
 		f.service.config.ImportBackend = staticImportPageBackend{page: &GitHubImportPage{BatchPage: &tracker.GitHubDiscoveryPage{Total: len(previews), Issues: previews}}}
 		f.command(t, tracker.GitHubBatchCommand{Action: "start", Destination: "Backlog"}, http.StatusOK)
-		bg, err := f.service.gitHubIntegrationScope(t.Context(), f.project.OrganizationID, f.project.ID)
+		bg, err := f.service.githubImportService().IntegrationScope(t.Context(), f.project.OrganizationID, f.project.ID)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := f.service.advanceGitHubBatchRecord(t.Context(), bg); err != nil {
+		if err := f.service.githubImportService().AdvanceBatchRecord(t.Context(), bg); err != nil {
 			t.Fatal(err)
 		}
 		f.refresh(t)
@@ -369,7 +369,7 @@ func TestHostedImportTypedReads(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := f.service.loadGitHubBatchRecord(t.Context(), scope); !errors.Is(err, accessstore.ErrDenied) {
+		if _, err := f.service.githubImportService().LoadBatchRecord(t.Context(), scope); !errors.Is(err, accessstore.ErrDenied) {
 			t.Fatalf("stale authorization evaluated identity: %v", err)
 		}
 	})
@@ -571,7 +571,7 @@ func TestHostedImportReplaySurvivesLegacyEvaluationFailure(t *testing.T) {
 	if err := json.Unmarshal(first, &changed); err != nil || changed.Title != title || changed.Revision != issue.Revision+1 {
 		t.Fatalf("mutation response=%s error=%v", first, err)
 	}
-	row, version, err := f.service.readWorkItemRecord(t.Context(), scope, string(issue.WorkItemID))
+	row, version, err := f.service.ReadWorkItemRecord(t.Context(), scope, string(issue.WorkItemID))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -656,13 +656,13 @@ func TestGitHubBatchIntegrationRoutingRefusals(t *testing.T) {
 	}
 	f := &batchFixture{nativeFixture: native, details: details, clock: clock}
 	f.command(t, tracker.GitHubBatchCommand{Action: "discover"}, http.StatusOK)
-	if err := f.service.maintainGitHubBatches(t.Context()); err != nil {
+	if err := f.service.githubImportService().MaintainBatches(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	f.refresh(t)
 	f.command(t, tracker.GitHubBatchCommand{Action: "apply", Numbers: []int{12, 13}, Destination: "Backlog", AllowDispatch: true}, http.StatusOK)
 	for range 4 {
-		if err := f.service.maintainGitHubBatches(t.Context()); err != nil {
+		if err := f.service.githubImportService().MaintainBatches(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 		f.refresh(t)
@@ -691,7 +691,7 @@ func TestGitHubBatchIntegrationRoutingRefusals(t *testing.T) {
 		return item
 	}
 	id := f.batch.Items[1].WorkItemID
-	scope, err := f.service.gitHubIntegrationScope(t.Context(), f.project.OrganizationID, f.project.ID)
+	scope, err := f.service.githubImportService().IntegrationScope(t.Context(), f.project.OrganizationID, f.project.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -726,7 +726,7 @@ func TestGitHubBatchIntegrationRoutingRefusals(t *testing.T) {
 		case "unapproved destination":
 			destination = "Todo"
 		}
-		_, err := f.service.transitionNativeIssueTenant(t.Context(), invalid, string(target), tracker.Transition{Mutation: tracker.Mutation{IdempotencyKey: "denied-" + strings.ReplaceAll(fault, " ", "-")}, ExpectedRevision: tracker.Revision(original.Revision), State: destination, Reason: "user_requested"})
+		_, err := f.service.TransitionNativeIssueTenant(t.Context(), invalid, string(target), tracker.Transition{Mutation: tracker.Mutation{IdempotencyKey: "denied-" + strings.ReplaceAll(fault, " ", "-")}, ExpectedRevision: tracker.Revision(original.Revision), State: destination, Reason: "user_requested"})
 		if err == nil {
 			t.Fatalf("invalid integration routing accepted: %s", fault)
 		}

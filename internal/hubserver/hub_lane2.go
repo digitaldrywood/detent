@@ -39,11 +39,11 @@ func (s *Service) runnerRoutingDeps() runnerfleet.RoutingDeps {
 		LandingCapacityKey:  landingCapacityKey,
 		Repository:          s.config.TenantRepository,
 		Now:                 s.config.Clock,
-		HTTPError:           s.nativeAPIError,
-		InvalidRequest:      s.invalidAPIRequest,
-		Details:             s.runDetailStore,
+		HTTPError:           s.NativeAPIError,
+		InvalidRequest:      s.InvalidAPIRequest,
+		Details:             s.RunDetailStore,
 		NotifyDispatch:      s.runnerNotifyDispatch(),
-		AuthorizeAccess:     s.authorizeAccessScope,
+		AuthorizeAccess:     s.AuthorizeAccessScope,
 		ManagementProjects:  runnerManagementProjects,
 		FleetRecord:         runnerFromFleetRecord,
 		AllRunnerGrants:     s.appAllRunnerGrants,
@@ -153,9 +153,9 @@ func (s *Service) runnerCapacityDeps() runnerfleet.CapacityDeps {
 	return runnerfleet.CapacityDeps{
 		Repository:        s.config.TenantRepository,
 		Now:               s.config.Clock,
-		HTTPError:         s.nativeAPIError,
-		InvalidRequest:    s.invalidAPIRequest,
-		Details:           s.runDetailStore,
+		HTTPError:         s.NativeAPIError,
+		InvalidRequest:    s.InvalidAPIRequest,
+		Details:           s.RunDetailStore,
 		ReadRouting:       s.readRunnerRouting,
 		AuthorizeCapacity: s.authorizeRunnerCapacity,
 		PlansEnabled:      func() bool { return s.database.plansService().Plans() != nil },
@@ -183,10 +183,10 @@ func (s *Service) runnerIdentityDeps() runnerfleet.IdentityDeps {
 	return runnerfleet.IdentityDeps{
 		Repository:            s.config.TenantRepository,
 		Now:                   s.config.Clock,
-		HTTPError:             s.nativeAPIError,
-		InvalidRequest:        s.invalidAPIRequest,
+		HTTPError:             s.NativeAPIError,
+		InvalidRequest:        s.InvalidAPIRequest,
 		NotifyDispatch:        s.runnerNotifyDispatch(),
-		ApplyUsage:            s.applyRunnerTenantUsage,
+		ApplyUsage:            s.ApplyRunnerTenantUsage,
 		Heartbeat:             s.heartbeatNativeMachineTenant,
 		RequireAdministration: s.requireRunnerAdministrationTenant,
 	}
@@ -216,10 +216,6 @@ func (s *Service) revokeRunnerIdentityCommand(ctx context.Context, scope hubscop
 	return s.runnerIdentityDeps().RevokeRunnerIdentityCommand(ctx, scope, resource)
 }
 
-func (s *Service) revokeRunnerIdentityTenant(ctx context.Context, w tenantstore.Writer, organization tracker.OrganizationID, resource, actorID string, clock func() time.Time) error {
-	return s.runnerIdentityDeps().RevokeRunnerIdentityTenant(ctx, w, organization, resource, actorID, clock)
-}
-
 type nativeMachineHeartbeatRequest = runnerfleet.NativeMachineHeartbeatRequest
 
 func (s *Service) heartbeatNativeMachine(c echo.Context) error {
@@ -234,8 +230,8 @@ func (s *Service) runnerDiagnosticDeps() runnerfleet.DiagnosticDeps {
 	return runnerfleet.DiagnosticDeps{
 		Repository:      s.config.TenantRepository,
 		Now:             s.config.Clock,
-		HTTPError:       s.nativeAPIError,
-		AuthorizeAccess: s.authorizeAccessScope,
+		HTTPError:       s.NativeAPIError,
+		AuthorizeAccess: s.AuthorizeAccessScope,
 		DetailsFor:      s.runDetailStoreFor,
 	}
 }
@@ -262,9 +258,9 @@ func (s *Service) runnerDiffDeps() executionapi.DiffDeps {
 	return executionapi.DiffDeps{
 		Repository:     s.config.TenantRepository,
 		Now:            s.config.Clock,
-		HTTPError:      s.nativeAPIError,
-		InvalidRequest: s.invalidAPIRequest,
-		Details:        s.runDetailStore,
+		HTTPError:      s.NativeAPIError,
+		InvalidRequest: s.InvalidAPIRequest,
+		Details:        s.RunDetailStore,
 		Unavailable:    nativeUnavailable,
 		ArchiveJSON:    nativeArchiveJSON,
 		HostedShared:   s.hostedShared,
@@ -368,10 +364,10 @@ func (s *Service) runnerSessionDeps() executionapi.SessionDeps {
 		ValidateDetailReference: validateNativeDetailReference,
 		RegisterWorkerProcess:   registerSessionWorkerProcess,
 		Repository:              s.config.TenantRepository,
-		HTTPError:               s.nativeAPIError,
-		InvalidRequest:          s.invalidAPIRequest,
-		Details:                 s.runDetailStore,
-		AuthorizeAccess:         s.authorizeAccessScope,
+		HTTPError:               s.NativeAPIError,
+		InvalidRequest:          s.InvalidAPIRequest,
+		Details:                 s.RunDetailStore,
+		AuthorizeAccess:         s.AuthorizeAccessScope,
 		ReadCommand:             s.readNativeRunCommand,
 		WriteCommand:            s.writeNativeRunCommand,
 	}
@@ -435,12 +431,12 @@ func runnerSessionProcessAuthority(key string) string {
 func (s *Service) runnerDependencyDeps() executionapi.DependencyDeps {
 	return executionapi.DependencyDeps{
 		Repository:      s.config.TenantRepository,
-		Details:         s.runDetailStore,
-		AuthorizeAccess: s.authorizeAccessScope,
+		Details:         s.RunDetailStore,
+		AuthorizeAccess: s.AuthorizeAccessScope,
 		WriteClaim:      s.writeNativeClaimCommand,
 		LoadPlan:        s.loadWorkItemPlan,
 		PlanWorkItem:    s.planWorkItemRecord,
-		PrepareFields:   s.prepareWorkItemFields,
+		PrepareFields:   s.PrepareWorkItemFields,
 	}
 }
 
@@ -473,8 +469,8 @@ func applyRunnerDependencies(ctx context.Context, w tenantstore.Writer, dependen
 func (s *Service) runnerSpendDeps() executionapi.SpendDeps {
 	return executionapi.SpendDeps{
 		Repository:      s.config.TenantRepository,
-		HTTPError:       s.nativeAPIError,
-		AuthorizeAccess: s.authorizeAccessScope,
+		HTTPError:       s.NativeAPIError,
+		AuthorizeAccess: s.AuthorizeAccessScope,
 	}
 }
 
@@ -489,8 +485,8 @@ func (s *Service) getRunnerModelQuantiles(c echo.Context) error {
 func (s *Service) runnerUsageDeps() executionapi.UsageDeps {
 	return executionapi.UsageDeps{
 		Repository:       s.config.TenantRepository,
-		HTTPError:        s.nativeAPIError,
-		AuthorizeAccess:  s.authorizeAccessScope,
+		HTTPError:        s.NativeAPIError,
+		AuthorizeAccess:  s.AuthorizeAccessScope,
 		ReadAttempt:      s.readNativeAttemptTenant,
 		Plans:            func() *hostedplans.HostedPlansConfig { return s.database.plansService().Plans() },
 		Entitlement:      s.runnerUsageEntitlement,
@@ -502,7 +498,7 @@ func (s *Service) accountRunnerUsage(c echo.Context) error {
 	return s.runnerUsageDeps().AccountRunnerUsage(c)
 }
 
-func (s *Service) applyRunnerTenantUsage(ctx context.Context, writer billingstore.Writer, now time.Time, receiptID string, completion, heartbeat bool) error {
+func (s *Service) ApplyRunnerTenantUsage(ctx context.Context, writer billingstore.Writer, now time.Time, receiptID string, completion, heartbeat bool) error {
 	return s.runnerUsageDeps().ApplyRunnerTenantUsage(ctx, writer, now, receiptID, completion, heartbeat)
 }
 
@@ -564,8 +560,8 @@ func (s *Service) runnerClaimDeps() claimapi.Deps {
 	return claimapi.Deps{
 		Repository:                       s.config.TenantRepository,
 		Now:                              s.config.Clock,
-		Details:                          s.runDetailStore,
-		AuthorizeAccess:                  s.authorizeAccessScope,
+		Details:                          s.RunDetailStore,
+		AuthorizeAccess:                  s.AuthorizeAccessScope,
 		Logger:                           s.config.Logger,
 		RunEventsEnabled:                 func() bool { return s.config.NativeRunEvents != nil },
 		ReadRecoveryIntent:               s.readClaimRecoveryIntent,
@@ -582,7 +578,7 @@ func (s *Service) runnerClaimDeps() claimapi.Deps {
 		AnsweredExclusion:                s.nativeClaimAnsweredExclusion,
 		CurrentChangeDetail:              s.nativeClaimCurrentChangeDetail,
 		ReadCheckpoint:                   s.readNativeAttemptCheckpointTenant,
-		ReadPlacementSnapshot:            s.readPlacementSnapshot,
+		ReadPlacementSnapshot:            s.ReadPlacementSnapshot,
 		IssueResponse:                    s.nativeIssueResponse,
 		ProjectModel:                     s.projectRecordModel,
 		PlacementAllowed:                 claimPlacementAllowed,
@@ -596,7 +592,7 @@ func (s *Service) runnerClaimDeps() claimapi.Deps {
 		ReadReleaseDeliveryFacts:         readNativeClaimReleaseDeliveryFacts,
 		ReadReleaseDeliveryContractFacts: readReleaseDeliveryContractFacts,
 		SpriteAllocationAllowed:          spriteAllocationRunnerAllowedFacts,
-		RefusedAPIError:                  s.refusedAPIError,
+		RefusedAPIError:                  s.RefusedAPIError,
 	}
 }
 
@@ -734,9 +730,9 @@ func (s *Service) runnerAttemptDeps() executionapi.AttemptDeps {
 	return executionapi.AttemptDeps{
 		Repository:             s.config.TenantRepository,
 		Now:                    s.config.Clock,
-		HTTPError:              s.nativeAPIError,
-		Details:                s.runDetailStore,
-		AuthorizeAccess:        s.authorizeAccessScope,
+		HTTPError:              s.NativeAPIError,
+		Details:                s.RunDetailStore,
+		AuthorizeAccess:        s.AuthorizeAccessScope,
 		Logger:                 s.config.Logger,
 		ReadQuery:              nativeReadQuery,
 		ArchiveJSON:            nativeArchiveJSON,
@@ -861,18 +857,18 @@ func (s *Service) runnerRuntimeDeps() executionapi.RuntimeDeps {
 	return executionapi.RuntimeDeps{
 		Repository:           s.config.TenantRepository,
 		Now:                  s.config.Clock,
-		HTTPError:            s.nativeAPIError,
-		AuthorizeAccess:      s.authorizeAccessScope,
+		HTTPError:            s.NativeAPIError,
+		AuthorizeAccess:      s.AuthorizeAccessScope,
 		DetailContext:        s.runDetailContext,
 		RequestDetails:       s.withRequestDetails,
 		DetailsFor:           s.runDetailStoreFor,
 		HydrateAttempt:       s.hydrateNativeAttemptTenant,
 		HydrateChange:        s.hydrateCurrentChangeDetail,
-		HydrateWorkItem:      s.hydrateWorkItemRecord,
+		HydrateWorkItem:      s.HydrateWorkItemRecord,
 		HydrateRelationships: s.hydrateWorkItemRelationshipFacts,
 		ReadAdmission:        s.readRuntimeAdmissionTenant,
 		ReadSourceRecovery:   s.readRuntimeSourceRecoveryTenant,
-		ReadWorkItem:         s.readWorkItemRecord,
+		ReadWorkItem:         s.ReadWorkItemRecord,
 		AttachChange:         attachRuntimeChangeDetail,
 		Explain:              boundedNativeExplanation,
 		ArchiveJSON:          nativeArchiveJSON,
@@ -892,7 +888,7 @@ func (s *Service) getNativeRuntime(c echo.Context) error {
 	return s.runnerRuntimeDeps().GetNativeRuntime(c)
 }
 
-func (s *Service) readNativeRuntime(ctx context.Context, scope hubscope.NativeScope, item, attemptID string, admission ...tracker.NativeAdmissionContext) (tracker.NativeRuntimeEvidence, error) {
+func (s *Service) ReadNativeRuntime(ctx context.Context, scope hubscope.NativeScope, item, attemptID string, admission ...tracker.NativeAdmissionContext) (tracker.NativeRuntimeEvidence, error) {
 	return s.runnerRuntimeDeps().ReadNativeRuntime(ctx, scope, item, attemptID, admission...)
 }
 
@@ -936,12 +932,12 @@ func (s *Service) runnerHeartbeatDeps() runnerfleet.HeartbeatDeps {
 	return runnerfleet.HeartbeatDeps{
 		Repository:                  s.config.TenantRepository,
 		Now:                         s.config.Clock,
-		HTTPError:                   s.nativeAPIError,
+		HTTPError:                   s.NativeAPIError,
 		NotifyDispatch:              s.runnerNotifyDispatch(),
 		CheckAdmission:              s.checkRunnerAdmission,
-		ApplyUsage:                  s.applyRunnerTenantUsage,
+		ApplyUsage:                  s.ApplyRunnerTenantUsage,
 		ReadPage:                    s.readNativePage,
-		ReadGitHubTask:              s.readGitHubBatchTaskRecord,
+		ReadGitHubTask:              s.githubImportService().ReadBatchTaskRecord,
 		ReleasePublished:            s.runnerReleasePublished,
 		StoreUpdateObservation:      s.storeRunnerUpdateObservationTenant,
 		ValidateConfigurationRunner: validateConfigurationRunner,
@@ -991,7 +987,7 @@ func nativeRunCleanupRequired(run tracker.NativeRunData) bool {
 func (s *Service) runnerHeartbeatCapabilitiesDigest(c echo.Context) (string, bool, error) {
 	capabilities, err := s.readNativeCapabilities(c.Request().Context())
 	if err != nil {
-		return "", false, s.nativeAPIError(c, err)
+		return "", false, s.NativeAPIError(c, err)
 	}
 	digest, err := capabilitiesDigest(capabilities)
 	return digest, true, err
@@ -1029,9 +1025,9 @@ func (s *Service) runnerClaimHTTPDeps() claimapi.HTTPDeps {
 	return claimapi.HTTPDeps{
 		Repository:        s.config.TenantRepository,
 		Now:               s.config.Clock,
-		HTTPError:         s.nativeAPIError,
-		InvalidRequest:    s.invalidAPIRequest,
-		AuthorizeAccess:   s.authorizeAccessScope,
+		HTTPError:         s.NativeAPIError,
+		InvalidRequest:    s.InvalidAPIRequest,
+		AuthorizeAccess:   s.AuthorizeAccessScope,
 		NotifyDispatch:    s.runnerNotifyDispatch(),
 		TTL:               apiTTL,
 		Claim:             s.claimNativeIssueTenant,
@@ -1039,7 +1035,7 @@ func (s *Service) runnerClaimHTTPDeps() claimapi.HTTPDeps {
 		RespondLease:      s.respondNativeLeaseTenant,
 		RenewLease:        s.renewNativeLeaseTenant,
 		ReleaseLease:      s.releaseNativeLeaseTenant,
-		ApplyUsage:        s.applyRunnerTenantUsage,
+		ApplyUsage:        s.ApplyRunnerTenantUsage,
 		ReadClaimState:    s.readRegistrationClaimStateTenant,
 		ValidateCheckout:  validateRunnerCheckoutReport,
 	}
@@ -1069,8 +1065,8 @@ func (s *Service) runnerWaitDeps() claimapi.WaitDeps {
 	return claimapi.WaitDeps{
 		Repository:      s.config.TenantRepository,
 		Now:             s.config.Clock,
-		HTTPError:       s.nativeAPIError,
-		AuthorizeAccess: s.authorizeAccessScope,
+		HTTPError:       s.NativeAPIError,
+		AuthorizeAccess: s.AuthorizeAccessScope,
 		Cursor:          s.notifications.Cursor,
 		Subscribe:       func(key string) (*eventbroker.Subscription, func()) { return s.notifications.Subscribe(key) },
 	}
@@ -1085,8 +1081,8 @@ func (s *Service) runnerAdmissionDeps() claimapi.AdmissionDeps {
 		RuntimeRunners:         runtimeRunnersFromSnapshot,
 		Repository:             s.config.TenantRepository,
 		Now:                    s.config.Clock,
-		Details:                s.runDetailStore,
-		AuthorizeAccess:        s.authorizeAccessScope,
+		Details:                s.RunDetailStore,
+		AuthorizeAccess:        s.AuthorizeAccessScope,
 		DetailsFor:             s.runDetailStoreFor,
 		ReadCheckpoint:         s.readNativeAttemptCheckpointTenant,
 		AnsweredExclusion:      s.nativeClaimAnsweredExclusion,

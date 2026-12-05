@@ -26,7 +26,7 @@ func (s *Service) getMonthlyBudget(c echo.Context) error {
 	result, err = readBillingMonthlySettings(ctx, s.database.billingRepository, scope)
 
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	c.Response().Header().Set("Cache-Control", "no-store")
 	return c.JSON(http.StatusOK, result)
@@ -35,16 +35,16 @@ func (s *Service) getMonthlyBudget(c echo.Context) error {
 func (s *Service) updateMonthlyBudget(c echo.Context) error {
 	var request monthlyBudgetRequest
 	if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
-		return s.invalidAPIRequest(c, err)
+		return s.InvalidAPIRequest(c, err)
 	}
 	scope := hubscope.NativeRequestScope(c)
 	if !hubscope.CanManageProjectSecrets(scope.Credential) {
-		return s.refusedAPIError(c, http.StatusForbidden, "forbidden", "Monthly budgets require owner or admin access", hubapi.APIErrorResponse{Code: "forbidden", Message: "Monthly budgets require owner or admin access"})
+		return s.RefusedAPIError(c, http.StatusForbidden, "forbidden", "Monthly budgets require owner or admin access", hubapi.APIErrorResponse{Code: "forbidden", Message: "Monthly budgets require owner or admin access"})
 	}
 	scope.RequireHostedAdmin = true
 	c.Set("native_scope", scope)
 	if s.database == nil || s.database.billingRepository == nil {
-		return s.nativeAPIError(c, hubapi.NativeWorkItemStorageUnavailable())
+		return s.NativeAPIError(c, hubapi.NativeWorkItemStorageUnavailable())
 	}
 	return s.updateMonthlyBudgetRecord(c, scope, request)
 }
@@ -64,7 +64,7 @@ func (s *Service) organizationMonthlyBudgetScope(c echo.Context) error {
 func (s *Service) instanceMonthlyBudgetScope(c echo.Context) error {
 	credential, ok := c.Get("hub_api_credential").(hubapi.APICredential)
 	if !ok {
-		return s.nativeAPIError(c, hubapi.NativeNotFound())
+		return s.NativeAPIError(c, hubapi.NativeNotFound())
 	}
 	scope := hubscope.NativeScope{Organization: tracker.OrganizationID(c.Param("organization")), Credential: credential}
 	c.Set("native_scope", scope)

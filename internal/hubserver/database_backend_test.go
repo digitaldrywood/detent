@@ -544,7 +544,7 @@ func TestPostgresSharedEntryHealthAndOwnerBootstrap(t *testing.T) {
 		}
 		seedBoard := func(project tracker.ProjectID, item tracker.NativeWorkItemID, number int, actor string) {
 			card := tracker.NativeBoardCard{Issue: tracker.NativeIssue{NativeReference: tracker.NativeReference{OrganizationID: "org_startup", ProjectID: project, WorkItemID: item, Number: number, Revision: 1}, Title: "Example issue", State: "Todo", Actor: tracker.Actor{PrincipalID: actor}}}
-			ref, err := viewstore.NewContent(service.runDetailStore()).PrepareBoard(t.Context(), card)
+			ref, err := viewstore.NewContent(service.RunDetailStore()).PrepareBoard(t.Context(), card)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -774,7 +774,7 @@ func TestPostgresSharedEntryHealthAndOwnerBootstrap(t *testing.T) {
 					t.Fatal(err)
 				}
 				card := tracker.NativeBoardCard{Issue: tracker.NativeIssue{NativeReference: tracker.NativeReference{OrganizationID: "org_startup", ProjectID: "project_first", WorkItemID: "wi_owned", Number: 2, Revision: tracker.Revision(item.Revision)}, Title: "Owned example", State: "Todo", Actor: tracker.Actor{PrincipalID: actor}}}
-				ref, err := viewstore.NewContent(service.runDetailStore()).PrepareBoard(t.Context(), card)
+				ref, err := viewstore.NewContent(service.RunDetailStore()).PrepareBoard(t.Context(), card)
 				if err != nil {
 					t.Fatal(err)
 				}

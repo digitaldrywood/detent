@@ -154,7 +154,7 @@ func seedPostgresSearchIssue(t *testing.T, f postgresWorkViewFixture, number int
 	t.Helper()
 	id := tracker.NativeWorkItemID(fmt.Sprintf("wi_search_%d", number))
 	issue := tracker.NativeIssue{NativeReference: tracker.NativeReference{OrganizationID: "org_security", ProjectID: f.project, WorkItemID: id, Number: number, Revision: 1}, Title: title, Body: body, State: "Todo", Actor: tracker.Actor{Kind: "human", PrincipalID: "example"}, CreatedAt: at, UpdatedAt: at}
-	payload, err := viewstore.NewContent(f.service.runDetailStore()).PrepareBoard(t.Context(), tracker.NativeBoardCard{Issue: issue})
+	payload, err := viewstore.NewContent(f.service.RunDetailStore()).PrepareBoard(t.Context(), tracker.NativeBoardCard{Issue: issue})
 	if err != nil {
 		t.Fatal(err)
 	}

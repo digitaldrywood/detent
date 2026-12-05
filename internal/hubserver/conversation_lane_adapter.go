@@ -44,12 +44,12 @@ import (
 )
 
 func (s *Service) registerArtifactRoutes(e *echo.Echo) {
-	read := s.requireNativeScope(hubapi.APIScopeOperator, hubapi.APIScopeWorker)
-	e.PUT(hubapi.NativeBase+"/artifact-services/:service", s.bindArtifactService, s.requireNativeScope(hubapi.APIScopeAdmin))
+	read := s.RequireNativeScope(hubapi.APIScopeOperator, hubapi.APIScopeWorker)
+	e.PUT(hubapi.NativeBase+"/artifact-services/:service", s.bindArtifactService, s.RequireNativeScope(hubapi.APIScopeAdmin))
 	e.GET(hubapi.NativeBase+"/artifact-services", s.artifactServices, read)
 	e.POST(hubapi.NativeBase+"/artifact-services/:service/receipts", s.artifactReceipt, read)
 	e.POST(hubapi.NativeBase+"/artifact-services/:service/authorize", s.authorizeArtifactRead, read)
-	e.POST(hubapi.NativeBase+"/work-items/:item/artifact-authority", s.authorizeArtifactUpload, s.requireNativeScope(hubapi.APIScopeWorker))
+	e.POST(hubapi.NativeBase+"/work-items/:item/artifact-authority", s.authorizeArtifactUpload, s.RequireNativeScope(hubapi.APIScopeWorker))
 	e.GET(hubapi.NativeBase+"/work-items/:item/artifacts", s.artifactReferences, read)
 	e.GET(hubapi.NativeBase+"/work-items/:item/artifacts/:artifact/revisions/:revision", s.getArtifactReference, read)
 	e.POST(hubapi.NativeBase+"/work-items/:item/artifacts/:artifact/access", s.artifactReadGrant, read)
@@ -71,7 +71,7 @@ func (s *Service) readArtifactReferences(ctx context.Context, scope hubscope.Nat
 	if s.config.TenantRepository == nil {
 		return nil, hubapi.NativeWorkItemStorageUnavailable()
 	}
-	row, _, err := s.readWorkItemRecord(ctx, scope, item)
+	row, _, err := s.ReadWorkItemRecord(ctx, scope, item)
 	if err != nil {
 		return nil, err
 	}
@@ -141,7 +141,7 @@ func (s *Service) hostedArtifactReader(c echo.Context, principal, sessionHash st
 		return hubapi.APICredential{}, hubapi.NativeWorkItemStorageUnavailable()
 	}
 	if err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		return s.authorizeAccessScope(ctx, r, scope, false)
+		return s.AuthorizeAccessScope(ctx, r, scope, false)
 	}); err != nil {
 		return hubapi.APICredential{}, err
 	}
@@ -174,7 +174,7 @@ func (s *Service) artifactReferenceCommand(ctx context.Context, scope hubscope.N
 	if s.config.TenantRepository == nil {
 		return result, hubapi.NativeWorkItemStorageUnavailable()
 	}
-	row, _, err := s.readWorkItemRecord(ctx, scope, item)
+	row, _, err := s.ReadWorkItemRecord(ctx, scope, item)
 	if err != nil {
 		return result, err
 	}
@@ -240,9 +240,9 @@ func (s *Service) artifactHTTP() conversations.ArtifactHTTP {
 		StorageAvailable: s.config.TenantRepository != nil,
 		Hosted:           s.config.Hosted != nil,
 		Now:              s.config.Clock,
-		APIError:         s.nativeAPIError,
-		InvalidRequest:   s.invalidAPIRequest,
-		Refused:          s.refusedAPIError,
+		APIError:         s.NativeAPIError,
+		InvalidRequest:   s.InvalidAPIRequest,
+		Refused:          s.RefusedAPIError,
 		Bind: func(ctx context.Context, scope hubscope.NativeScope, options hubapi.NativeCommandOptions, req conversations.BindArtifactServiceRequest) (json.RawMessage, error) {
 			return s.executeProjectRecordMutation(ctx, scope, options, req.Mutation, req)
 		},
@@ -263,14 +263,14 @@ func (s *Service) registerCloudAttachmentRoutes(e *echo.Echo) {
 		return
 	}
 	s.registerAttachmentArchiveRoutes(e)
-	read := s.requireNativeScope(hubapi.APIScopeWorker, hubapi.APIScopeOperator)
-	write := s.requireNativeScope(hubapi.APIScopeWorker, hubapi.APIScopeOperator)
+	read := s.RequireNativeScope(hubapi.APIScopeWorker, hubapi.APIScopeOperator)
+	write := s.RequireNativeScope(hubapi.APIScopeWorker, hubapi.APIScopeOperator)
 	e.POST(attachmentMetadataBase+"/check", s.checkCloudAttachment, write)
 	e.POST(attachmentMetadataBase, s.recordCloudAttachment, write)
-	e.POST(hubapi.NativeBase+"/attempts/:attempt/evidence/check", s.checkCloudAttachment, s.requireNativeScope(hubapi.APIScopeWorker))
-	e.POST(hubapi.NativeBase+"/attempts/:attempt/evidence", s.recordCloudAttachment, s.requireNativeScope(hubapi.APIScopeWorker))
+	e.POST(hubapi.NativeBase+"/attempts/:attempt/evidence/check", s.checkCloudAttachment, s.RequireNativeScope(hubapi.APIScopeWorker))
+	e.POST(hubapi.NativeBase+"/attempts/:attempt/evidence", s.recordCloudAttachment, s.RequireNativeScope(hubapi.APIScopeWorker))
 	e.GET(attachmentMetadataBase+"/:attachment", s.getCloudAttachment, read)
-	e.DELETE(attachmentMetadataBase+"/:attachment", s.deleteCloudAttachment, s.requireNativeScope(hubapi.APIScopeOperator))
+	e.DELETE(attachmentMetadataBase+"/:attachment", s.deleteCloudAttachment, s.RequireNativeScope(hubapi.APIScopeOperator))
 	e.POST(attachmentMetadataBase+"/:attachment/reference", s.referenceCloudAttachment, write)
 	e.POST("/internal/v1/attachments/expired", s.expiredCloudAttachments)
 	e.POST("/internal/v1/attachments/deleted", s.finishCloudAttachmentDeletion)
@@ -322,9 +322,9 @@ func (s *Service) registerAttachmentArchiveRoutes(e *echo.Echo) {
 		return
 	}
 	base := attachmentMetadataBase + "/archives/:item"
-	e.POST(base+"/check", s.checkAttachmentArchive, s.requireNativeScope(hubapi.APIScopeWorker, hubapi.APIScopeOperator))
-	e.POST(base, s.recordAttachmentArchive, s.requireNativeScope(hubapi.APIScopeWorker, hubapi.APIScopeOperator))
-	e.GET(base+"/:digest", s.readAttachmentArchive, s.requireNativeScope(hubapi.APIScopeWorker, hubapi.APIScopeOperator))
+	e.POST(base+"/check", s.checkAttachmentArchive, s.RequireNativeScope(hubapi.APIScopeWorker, hubapi.APIScopeOperator))
+	e.POST(base, s.recordAttachmentArchive, s.RequireNativeScope(hubapi.APIScopeWorker, hubapi.APIScopeOperator))
+	e.GET(base+"/:digest", s.readAttachmentArchive, s.RequireNativeScope(hubapi.APIScopeWorker, hubapi.APIScopeOperator))
 }
 
 func (s *Service) checkAttachmentArchive(c echo.Context) error {
@@ -350,9 +350,9 @@ func (s *Service) updateCloudContentSettings(c echo.Context) error {
 func (s *Service) attachmentHTTP() conversations.AttachmentHTTP {
 	return conversations.NewAttachmentHTTP(conversations.AttachmentHTTPDeps{
 		StorageAvailable:  s.config.TenantRepository != nil,
-		APIError:          s.nativeAPIError,
+		APIError:          s.NativeAPIError,
 		CheckEvidence:     s.checkAttachmentEvidence,
-		Authorize:         s.authorizeAccessScope,
+		Authorize:         s.AuthorizeAccessScope,
 		QuotaLimit:        s.attachmentQuotaLimit,
 		ReadTenant:        s.readConversationTenant,
 		SharedClaims:      hostedSharedClaims,
@@ -369,15 +369,15 @@ func (s *Service) attachmentHTTP() conversations.AttachmentHTTP {
 func (s *Service) attachmentArchiveHTTP() conversations.AttachmentArchiveHTTP {
 	return conversations.NewAttachmentArchiveHTTP(conversations.AttachmentArchiveHTTPDeps{
 		Now:                   s.config.Clock,
-		APIError:              s.nativeAPIError,
-		InvalidRequest:        s.invalidAPIRequest,
-		ReadWorkItem:          s.readWorkItemRecord,
+		APIError:              s.NativeAPIError,
+		InvalidRequest:        s.InvalidAPIRequest,
+		ReadWorkItem:          s.ReadWorkItemRecord,
 		RequireReporterTriage: requireReporterTriage,
 		WriteAuthority:        s.attachmentWriteAuthority,
-		AuthorizeFence:        s.authorizeAttachmentCommentLease,
+		AuthorizeFence:        s.AuthorizeAttachmentCommentLease,
 		QuotaLimit:            s.attachmentQuotaLimit,
 		ReadConversation:      s.readPGConversation,
-		Authorize:             s.authorizeAccessScope,
+		Authorize:             s.AuthorizeAccessScope,
 		ReadTenant:            s.readConversationTenant,
 		WriteTenant:           s.writeConversationTenant,
 	})
@@ -386,9 +386,9 @@ func (s *Service) attachmentArchiveHTTP() conversations.AttachmentArchiveHTTP {
 func (s *Service) contentSettingsHTTP() conversations.ContentSettingsHTTP {
 	return conversations.NewContentSettingsHTTP(conversations.ContentSettingsHTTPDeps{
 		StorageAvailable: s.config.TenantRepository != nil,
-		APIError:         s.nativeAPIError,
-		InvalidRequest:   s.invalidAPIRequest,
-		ReadProject:      s.readProjectMetadata,
+		APIError:         s.NativeAPIError,
+		InvalidRequest:   s.InvalidAPIRequest,
+		ReadProject:      s.ReadProjectMetadata,
 		MutationFeature:  hostedMutationFeature,
 		UpdateProject: func(ctx context.Context, scope hubscope.NativeScope, options hubapi.NativeCommandOptions, req conversations.ContentSettingsRequest) (json.RawMessage, error) {
 			return s.executeProjectRecordMutation(ctx, scope, options, req.Mutation, req)
@@ -430,10 +430,10 @@ func (s *Service) artifactCatalogHTTP() conversations.ArtifactCatalogHTTP {
 		Hosted:           s.config.Hosted != nil,
 		Now:              s.config.Clock,
 		Organization:     s.artifactCatalogOrganization,
-		APIError:         s.nativeAPIError,
-		InvalidRequest:   s.invalidAPIRequest,
+		APIError:         s.NativeAPIError,
+		InvalidRequest:   s.InvalidAPIRequest,
 		Authenticate:     s.authenticateAPIRequest,
-		Authorize:        s.authorizeAccessScope,
+		Authorize:        s.AuthorizeAccessScope,
 		NewCatalog: func(policy cataloghub.PolicyResolver, options cataloghub.Options) (*cataloghub.Catalog, error) {
 			return cataloghub.New(s.database.postgres, policy, options)
 		},
@@ -481,7 +481,7 @@ func (s *Service) coordinatorRunnerDeps() coordinator.RunnerDeps {
 		ReadSnapshot: func(ctx context.Context, org tracker.OrganizationID, read func(tenantstore.Reader) error) error {
 			return repository.ReadTenantSnapshot(ctx, org, corestore.Serving, read)
 		},
-		Authorize: s.authorizeAccessScope,
+		Authorize: s.AuthorizeAccessScope,
 		View:      runnerFromRoutingRecord,
 		Scope:     s.coordinatorScope,
 		Now:       s.config.Clock,
@@ -541,7 +541,7 @@ func (s *Service) resolveCoordinatorIssue(ctx context.Context, scope hubscope.Na
 
 func (s *Service) readCoordinatorStopRunLease(ctx context.Context, scope hubscope.NativeScope, item tracker.NativeWorkItemID) (lease leasestore.Lease, err error) {
 	err = s.readConversationTenant(ctx, scope.Organization, func(r tenantstore.Reader) error {
-		lease, err = coordinator.ReadStopRunLease(ctx, r, scope, item, s.authorizeAccessScope)
+		lease, err = coordinator.ReadStopRunLease(ctx, r, scope, item, s.AuthorizeAccessScope)
 		return err
 	})
 	return lease, err
@@ -595,7 +595,7 @@ func (s *Service) authorizeWorkerItemFence(ctx context.Context, w tenantstore.Wr
 	return s.attachmentRecords().AuthorizeWorkerItemFence(ctx, w, scope, row, command)
 }
 
-func (s *Service) authorizeAttachmentCommentLease(ctx context.Context, w tenantstore.Writer, scope hubscope.NativeScope, row corestore.WorkItem, command tracker.Mutation) error {
+func (s *Service) AuthorizeAttachmentCommentLease(ctx context.Context, w tenantstore.Writer, scope hubscope.NativeScope, row corestore.WorkItem, command tracker.Mutation) error {
 	return s.attachmentRecords().AuthorizeAttachmentCommentLease(ctx, w, scope, row, command)
 }
 
@@ -644,21 +644,21 @@ func (s *Service) attachmentRecords() contentrecords.AttachmentRecords {
 		Now:                   s.config.Clock,
 		ReadTenant:            s.readConversationTenantWorkload,
 		WriteTenant:           s.writeConversationTenantWorkload,
-		Authorize:             s.authorizeAccessScope,
+		Authorize:             s.AuthorizeAccessScope,
 		CheckEvidence:         s.checkAttachmentEvidence,
-		APIError:              s.nativeAPIError,
+		APIError:              s.NativeAPIError,
 		SharedClaims:          hostedSharedClaims,
 		Plans:                 s.database.plansService,
 		Charge:                s.database.chargeAttachmentAPIMutationsPostgres,
 		LeaseMatches:          runnerIdentityMatchesHeldLease,
 		RequireReporterTriage: requireReporterTriage,
 		EscapeEvidenceCaption: escapeEvidenceCaption,
-		ReadWorkItem:          s.readWorkItemRecord,
-		Hydrate:               s.hydrateWorkItemRecord,
-		HydrateCanonical:      s.hydrateCanonicalWorkItemRecord,
-		PrepareFields:         s.prepareWorkItemFields,
+		ReadWorkItem:          s.ReadWorkItemRecord,
+		Hydrate:               s.HydrateWorkItemRecord,
+		HydrateCanonical:      s.HydrateCanonicalWorkItemRecord,
+		PrepareFields:         s.PrepareWorkItemFields,
 		Receipt:               s.workItemRecordReceipt,
-		Details:               s.runDetailStore,
+		Details:               s.RunDetailStore,
 	})
 }
 
@@ -673,10 +673,10 @@ func (s *Service) artifactRecords() contentrecords.ArtifactRecords {
 		RefuseStaffSession: func(session auth.Session) bool {
 			return s.config.Hosted.SharedEntry == nil && hostedplans.EmailListed(s.config.Hosted.StaffEmails, session.Email) && (session.Identity == nil || session.Identity.SupportActor == "")
 		},
-		Authorize:      s.authorizeAccessScope,
+		Authorize:      s.AuthorizeAccessScope,
 		LeasePolicy:    s.dependencyReasonPolicy,
 		AuthorizeLease: s.authorizeDependencyReasonLease,
-		Charge:         s.applyRunnerTenantUsage,
+		Charge:         s.ApplyRunnerTenantUsage,
 	})
 }
 
@@ -685,12 +685,12 @@ func (s *Service) preferenceIssueDeps() contentrecords.PreferenceIssueDeps {
 		LoadPlan: s.loadWorkItemPlan,
 		Authorize: func(ctx context.Context, scope hubscope.NativeScope) error {
 			return s.readConversationTenant(ctx, scope.Organization, func(reader tenantstore.Reader) error {
-				return s.authorizeWorkItemRecordScope(ctx, reader, scope)
+				return s.AuthorizeWorkItemRecordScope(ctx, reader, scope)
 			})
 		},
 		Now:           s.config.Clock,
-		PrepareFields: s.prepareWorkItemFields,
-		Details:       s.runDetailStore,
+		PrepareFields: s.PrepareWorkItemFields,
+		Details:       s.RunDetailStore,
 	}
 }
 
@@ -719,12 +719,12 @@ func (s *Service) issueCommandDeps() coordinator.IssueCommandDeps {
 		WriteTenant:      s.writeConversationTenantWorkload,
 		Now:              s.config.Clock,
 		Operation:        nativeOperation,
-		HydrateIssue:     s.hydrateWorkItemRecord,
-		ReadWorkItem:     s.readWorkItemRecord,
-		ReadProject:      s.readProjectRecord,
+		HydrateIssue:     s.HydrateWorkItemRecord,
+		ReadWorkItem:     s.ReadWorkItemRecord,
+		ReadProject:      s.ReadProjectRecord,
 		BeginAuthority:   s.beginProjectRecordAuthority,
-		RecheckMutation:  s.recheckProjectRecordMutation,
-		Authorize:        s.authorizeWorkItemRecordScope,
+		RecheckMutation:  s.RecheckProjectRecordMutation,
+		Authorize:        s.AuthorizeWorkItemRecordScope,
 		LoadArchivePlan: func(ctx context.Context, scope hubscope.NativeScope, item string, revision tracker.Revision) (hubrecords.WorkItemRecordPlan, error) {
 			input := workItemArchive{archiveIssueRequest: archiveIssueRequest{ExpectedRevision: revision}, Archived: true}
 			return s.loadWorkItemPlan(ctx, scope, item, "", input)
@@ -735,15 +735,15 @@ func (s *Service) issueCommandDeps() coordinator.IssueCommandDeps {
 		},
 		LoadPlan:           s.loadWorkItemPlan,
 		PlanWorkItem:       s.planWorkItemRecord,
-		PrepareFields:      s.prepareWorkItemFields,
+		PrepareFields:      s.PrepareWorkItemFields,
 		IssueResponse:      s.nativeIssueResponse,
 		Receipt:            s.workItemRecordReceipt,
 		RecordEntryAudit:   s.recordEntryAccessKeyAuditWith,
 		SignalDispatch:     s.signalNativeDispatch,
-		Details:            s.runDetailStore,
+		Details:            s.RunDetailStore,
 		Plans:              s.database.plansService,
 		ValidateCreate:     validateWorkItemRecordCreateInput,
-		ValidateFiling:     s.validateWorkItemRecordFilingTenant,
+		ValidateFiling:     s.ValidateWorkItemRecordFilingTenant,
 		PrepareAttachments: s.prepareWorkItemAttachmentReferences,
 		AttachmentQuota:    s.attachmentQuotaLimit,
 		WakeSpriteRunners:  s.wakeSpriteRunnersAfter,
@@ -810,7 +810,7 @@ func (s *Service) spriteCommandDeps() coordinator.SpriteCommandDeps {
 			return status.Present, err
 		},
 		ReadPool: func(ctx context.Context, scope hubscope.NativeScope) (coordinator.SpritePool, error) {
-			view, err := s.readSpritePool(ctx, scope)
+			view, err := s.projectSpriteOps().ReadSpritePool(ctx, scope)
 			if err != nil {
 				return coordinator.SpritePool{}, err
 			}
@@ -826,17 +826,17 @@ func (s *Service) spriteCommandDeps() coordinator.SpriteCommandDeps {
 			}
 			return result, nil
 		},
-		RecordAuthority: s.spritePoolRecordAuthority,
+		RecordAuthority: s.projectSpriteOps().SpritePoolRecordAuthority,
 		Update: func(ctx context.Context, scope hubscope.NativeScope, command tracker.Mutation, change coordinator.SpriteChange, resolve func(sprites.PoolSettings) (sprites.PoolSettings, *string, error)) error {
-			return s.executeSpritePoolSettingsCommand(ctx, scope, command, change, resolve)
+			return s.projectSpriteOps().ExecuteSpritePoolSettingsCommand(ctx, scope, command, change, resolve)
 		},
-		RecheckMutation: s.recheckProjectRecordMutation,
+		RecheckMutation: s.RecheckProjectRecordMutation,
 		StartPool:       s.startSpritePoolForQueue,
 	}
 }
 
 func (s *Service) coordinatorAllowedProjects(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope, ids []tracker.ProjectID) ([]tracker.ProjectID, error) {
-	return coordinator.AllowedProjects(ctx, r, scope, ids, s.authorizeAccessScope)
+	return coordinator.AllowedProjects(ctx, r, scope, ids, s.AuthorizeAccessScope)
 }
 
 type coordinatorIssue = coordinator.IssueExplanation
@@ -897,7 +897,7 @@ func (s *Service) postConversationAction(c echo.Context) error {
 }
 
 func (s *Service) prepareCoordinatorAnswerComment(ctx context.Context, scope hubscope.NativeScope, item corestore.WorkItem, conversationID string, request tracker.Transition, now time.Time) (*coordinatorAnswerComment, error) {
-	comment, err := coordinator.PrepareAnswerComment(ctx, scope, item, conversationID, request, now, s.runDetailStore())
+	comment, err := coordinator.PrepareAnswerComment(ctx, scope, item, conversationID, request, now, s.RunDetailStore())
 	if err != nil {
 		return nil, err
 	}
@@ -940,8 +940,8 @@ func (s *Service) moveAnswerDeps() coordinator.MoveAnswerDeps {
 
 func (s *Service) actionHTTPDeps() coordinator.ActionHTTPDeps {
 	return coordinator.ActionHTTPDeps{
-		InvalidRequest:   s.invalidAPIRequest,
-		APIError:         s.nativeAPIError,
+		InvalidRequest:   s.InvalidAPIRequest,
+		APIError:         s.NativeAPIError,
 		ReadConversation: s.readPGConversation,
 		Authorize:        s.authorizeConversationScopePG,
 		CatalogWrite:     coordinatorCatalogWrite,
@@ -998,7 +998,7 @@ func (s *Service) coordinatorDeps() coordinator.Deps {
 		ReadObject: func(ctx context.Context, org string, ref attachment.ArchiveReference, target *conversations.ConversationContent) error {
 			return s.readConversationObject(ctx, org, ref, target)
 		},
-		Authorize:        s.authorizeAccessScope,
+		Authorize:        s.AuthorizeAccessScope,
 		RunDetailContext: s.runDetailContext,
 		Admission: coordinator.TurnAdmissionDeps{
 			RequireExecution: func(ctx context.Context, r tenantstore.Reader, now time.Time) error {
@@ -1070,11 +1070,11 @@ func (s *Service) coordinatorDeps() coordinator.Deps {
 		},
 		SlashAction: coordinator.SlashActionDeps{
 			ResolveIssue: s.resolveCoordinatorIssue,
-			ReadProject:  s.readProjectRecord,
+			ReadProject:  s.ReadProjectRecord,
 		},
 		StopRunPreview: coordinator.StopRunPreviewDeps{
 			ResolveIssue: s.resolveCoordinatorIssue,
-			ReadProject:  s.readProjectRecord,
+			ReadProject:  s.ReadProjectRecord,
 			ActiveLease:  s.readCoordinatorStopRunLease,
 			Now:          now,
 		},
@@ -1108,20 +1108,20 @@ func (s *Service) coordinatorDeps() coordinator.Deps {
 		WorkTool: coordinator.WorkToolDeps{
 			Operator:        currentHubOperator,
 			ReadTenant:      s.readConversationTenant,
-			Authorize:       s.authorizeAccessScope,
+			Authorize:       s.AuthorizeAccessScope,
 			AllowedProjects: s.coordinatorAllowedProjects,
 			Now:             now,
 			ResolveIssue:    s.resolveCoordinatorIssue,
-			ReadWorkItem:    s.readWorkItemRecord,
-			HydrateIssue:    s.hydrateWorkItemRecord,
+			ReadWorkItem:    s.ReadWorkItemRecord,
+			HydrateIssue:    s.HydrateWorkItemRecord,
 			ReadAttempt:     s.readNativeAttemptTenant,
 			ReadComments:    s.readCommentRecords,
 		},
 		ProjectAction: func() coordinator.ProjectActionDeps {
 			return coordinator.ProjectActionDeps{
 				GitHubAvailable: s.config.ReconcileBackend != nil,
-				ReadProject:     s.readProjectRecord,
-				ReadWorkflow:    s.projectRecordWorkflow,
+				ReadProject:     s.ReadProjectRecord,
+				ReadWorkflow:    s.ProjectRecordWorkflow,
 				PreviewCommand: func(ctx context.Context, call operatortool.Call) (json.RawMessage, error) {
 					return projectExecutor.command(ctx, call, projectCommandPreview)
 				},

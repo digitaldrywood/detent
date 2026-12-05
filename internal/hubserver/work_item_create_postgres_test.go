@@ -749,7 +749,7 @@ func TestPostgresConfiguredCreateAndDuplicateChallenge(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			stored, err := service.hydrateWorkItemRecord(t.Context(), storedRow, storedVersion)
+			stored, err := service.HydrateWorkItemRecord(t.Context(), storedRow, storedVersion)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -957,11 +957,11 @@ func TestPostgresConfiguredCreateAndDuplicateChallenge(t *testing.T) {
 				}
 				read := func() tracker.NativeIssue {
 					t.Helper()
-					row, version, err := service.readWorkItemRecord(t.Context(), hubscope.NativeScope{Organization: org, Project: project}, string(issue.WorkItemID))
+					row, version, err := service.ReadWorkItemRecord(t.Context(), hubscope.NativeScope{Organization: org, Project: project}, string(issue.WorkItemID))
 					if err != nil {
 						t.Fatal(err)
 					}
-					stored, err := service.hydrateWorkItemRecord(t.Context(), row, version)
+					stored, err := service.HydrateWorkItemRecord(t.Context(), row, version)
 					if err != nil {
 						t.Fatal(err)
 					}

@@ -51,7 +51,7 @@ func TestReportsShippedPopulation(t *testing.T) {
 		created := from.Add(-time.Hour)
 		service := newPostgresNativeService(t, Config{RunDetails: &memoryRunDetails{}, Clock: func() time.Time { return to }})
 		repository := service.config.TenantRepository
-		content := eventstore.NewContent(service.runDetailStore())
+		content := eventstore.NewContent(service.RunDetailStore())
 		for _, org := range []tracker.OrganizationID{"org_first", "org_first_second"} {
 			t.Run(string(org), func(t *testing.T) {
 				ctx := t.Context()
@@ -159,7 +159,7 @@ func TestReportsShippedPopulation(t *testing.T) {
 		w := operatortool.AnalyticsWindow{From: to.Add(-48 * time.Hour), To: to, Bucket: time.Hour}
 		service := newPostgresNativeService(t, Config{RunDetails: &memoryRunDetails{}, Clock: func() time.Time { return to }})
 		repository := service.config.TenantRepository
-		content := eventstore.NewContent(service.runDetailStore())
+		content := eventstore.NewContent(service.RunDetailStore())
 		for _, org := range []tracker.OrganizationID{"org_first", "org_first_second"} {
 			t.Run(string(org), func(t *testing.T) {
 				ctx := t.Context()
@@ -293,7 +293,7 @@ func TestReportsShippedPopulation(t *testing.T) {
 					var cost billingstore.CostObservation
 					if amount != nil {
 						observation := usagecost.Observation{Provider: "example", ProviderAccount: "example", SourceID: name, ResourceID: name, AttemptID: name, WorkItemID: string(id), Model: "example-model", Bucket: "runner_api", Metric: "tokens", Unit: "tokens", Currency: "USD", Revision: 1, From: at.Add(-time.Minute), To: at, AmountMicros: amount, Coverage: "complete"}
-						costRef, err := service.runDetailStore().StoreDetail(ctx, string(org), encode(observation))
+						costRef, err := service.RunDetailStore().StoreDetail(ctx, string(org), encode(observation))
 						if err != nil {
 							t.Fatal(err)
 						}
@@ -407,7 +407,7 @@ func TestReportsFirstTryHistory(t *testing.T) {
 	now := time.Date(2026, time.November, 6, 18, 0, 0, 0, time.UTC)
 	service := newPostgresNativeService(t, Config{RunDetails: &memoryRunDetails{}, Clock: func() time.Time { return now.Add(-96 * time.Hour) }})
 	repository := service.config.TenantRepository
-	content := eventstore.NewContent(service.runDetailStore())
+	content := eventstore.NewContent(service.RunDetailStore())
 	encode := func(value any) []byte {
 		raw, err := json.Marshal(value)
 		if err != nil {

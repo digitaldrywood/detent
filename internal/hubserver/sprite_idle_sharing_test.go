@@ -323,7 +323,7 @@ func TestProjectSpriteIdleSharingClaims(t *testing.T) {
 			}
 			if test.status == http.StatusOK && !test.managed && test.name != "shared rework beats own todo" {
 				spriteFixtureExec(t, f, `UPDATE leases SET released_at=$1 WHERE organization_id=$2 AND machine_id=$3`, f.service.config.Clock(), f.project.OrganizationID, r.binding.MachineID)
-				placement, err := f.service.readOrganizationPlacementSnapshot(t.Context(), hubscope.NativeScope{Organization: f.project.OrganizationID}, f.service.config.Clock())
+				placement, err := f.service.ReadOrganizationPlacementSnapshot(t.Context(), hubscope.NativeScope{Organization: f.project.OrganizationID}, f.service.config.Clock())
 				if err != nil || placement.SpriteFree != 1 || placement.Provisionable != 0 {
 					t.Fatalf("idle sharing provisioned extra capacity: %+v %v", placement, err)
 				}

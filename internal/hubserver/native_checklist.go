@@ -21,13 +21,13 @@ import (
 
 func (s *Service) publishNativeChecklist(c echo.Context, scope hubscope.NativeScope, input progresscheck.Publication) error {
 	if input.AttemptID == "" || input.LeaseID == "" || input.FencingToken <= 0 || input.PolicyID == "" || input.RoundID != "" || len(input.Checklist.Checks) > progresscheck.MaxChecklistEntries {
-		return s.nativeAPIError(c, hubapi.NativePublicInvalid("Checklist publication requires a fenced running attempt and bounded checks"))
+		return s.NativeAPIError(c, hubapi.NativePublicInvalid("Checklist publication requires a fenced running attempt and bounded checks"))
 	}
-	ctx := s.runDetailContext(s.contentContext(c.Request().Context()))
+	ctx := s.runDetailContext(s.ContentContext(c.Request().Context()))
 	id := tracker.NativeWorkItemID(c.Param("item"))
 	list, err := s.freezeNativeChecklist(ctx, scope, id, input)
 	if err != nil {
-		return s.nativeAPIError(c, hubapi.ProjectRecordError(err))
+		return s.NativeAPIError(c, hubapi.ProjectRecordError(err))
 	}
 	return c.JSON(http.StatusOK, list)
 }

@@ -161,7 +161,7 @@ func TestRunnerCompletionRecordsDependencyEdgesAtomically(t *testing.T) {
 			t.Fatal(err)
 		}
 		var err error
-		plan.Issue, err = f.service.hydrateCanonicalWorkItemRecord(t.Context(), plan.Current, version)
+		plan.Issue, err = f.service.HydrateCanonicalWorkItemRecord(t.Context(), plan.Current, version)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -186,7 +186,7 @@ func TestRunnerCompletionRecordsDependencyEdgesAtomically(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				version, err := eventstore.NewContent(f.service.runDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: "org_startup", ProjectID: "prj_runner", WorkItemID: blocker.WorkItemID, RecordID: string(blocker.WorkItemID), Revision: 1}, raw)
+				version, err := eventstore.NewContent(f.service.RunDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: "org_startup", ProjectID: "prj_runner", WorkItemID: blocker.WorkItemID, RecordID: string(blocker.WorkItemID), Revision: 1}, raw)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -257,7 +257,7 @@ func TestRunnerCompletionRecordsDependencyEdgesAtomically(t *testing.T) {
 				}
 				now := time.Now().UTC()
 				comment := tracker.NativeComment{OrganizationID: "org_startup", ProjectID: "prj_runner", WorkItemID: lease.WorkItemID, ID: hubapi.NewID("cmt"), Revision: 1, Sequence: source.EventSequence + 1, Body: "Example feedback", Actor: scope.Actor(), CreatedAt: now, UpdatedAt: now}
-				fields, err := f.service.prepareWorkItemFields(t.Context(), "org_startup", hubrecords.WorkItemRecordPlan{Comment: comment})
+				fields, err := f.service.PrepareWorkItemFields(t.Context(), "org_startup", hubrecords.WorkItemRecordPlan{Comment: comment})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -265,7 +265,7 @@ func TestRunnerCompletionRecordsDependencyEdgesAtomically(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				content := eventstore.NewContent(f.service.runDetailStore())
+				content := eventstore.NewContent(f.service.RunDetailStore())
 				version, err := content.PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: "org_startup", ProjectID: "prj_runner", WorkItemID: lease.WorkItemID, RecordID: comment.ID, Revision: 1}, raw)
 				if err != nil {
 					t.Fatal(err)

@@ -35,7 +35,7 @@ func (s *Service) createHostedOrganizationFor(ctx context.Context, credential hu
 		return "", operatortool.ErrAccessDenied
 	}
 	var members []accessstore.Member
-	if err := s.accessRead(ctx, s.accessOrganization(), func(r tenantstore.Reader) error {
+	if err := s.AccessRead(ctx, s.accessOrganization(), func(r tenantstore.Reader) error {
 		var err error
 		members, err = r.AccessMembers(ctx, "", 1)
 		return err

@@ -103,7 +103,7 @@ func TestIssueFilterValues(t *testing.T) {
 	}
 	bundle := mergeCoreNeutralProjectSources(t, projectSources...).Write()
 	for index, fixture := range []nativeFixture{f, other} {
-		input := coreimport.CoreWorkItemImportSource{BundlePath: bundle, OrganizationID: fixture.project.OrganizationID, ProjectID: fixture.project.ID, Objects: f.service.runDetailStore()}
+		input := coreimport.CoreWorkItemImportSource{BundlePath: bundle, OrganizationID: fixture.project.OrganizationID, ProjectID: fixture.project.ID, Objects: f.service.RunDetailStore()}
 		if count, err := coreimport.ImportCoreWorkItems(t.Context(), f.service.database.postgres, input); err != nil || count != 2 {
 			t.Fatalf("filter source import count=%d error=%v", count, err)
 		}

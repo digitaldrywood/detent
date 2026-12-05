@@ -27,7 +27,7 @@ func (s *Service) reportsService() *reports.Service {
 		Clock:                 s.config.Clock,
 		Organization:          func() tracker.OrganizationID { return tracker.OrganizationID(s.appOrganizationID()) },
 		RunDetailContext:      s.runDetailContext,
-		RunDetailStore:        s.runDetailStore,
+		RunDetailStore:        s.RunDetailStore,
 		GrantedAccessProjects: s.grantedAccessProjects,
 		RequestMetrics:        s.diagnosticsRequestMetrics,
 	})
@@ -41,7 +41,7 @@ func (s *Service) hostedDiagnostics(c echo.Context) error {
 	}
 	window, err := usageRangeWindow(c.QueryParam("range"), s.config.Clock())
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	w := operatortool.AnalyticsWindow{From: window.From, To: window.To, Bucket: time.Hour}
 	report, err := s.readCloudDiagnostics(ctx, credential, w)

@@ -71,7 +71,7 @@ func TestHostedProjectDeletion(t *testing.T) {
 			at := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
 			seedAnalyticsTestAttempt(t, db, f.service, scope, tracker.NativeWorkItemID(item), "deletion-attempt", "succeeded", at, at.Add(time.Minute), tracker.NativeRunData{})
 			seedAnalyticsTestChange(t, f.service, scope, tracker.NativeWorkItemID(item), "deletion-change", at, nil)
-			command, err := eventstore.NewContent(f.service.runDetailStore()).PreparePayload(t.Context(), organization, []byte("go test"))
+			command, err := eventstore.NewContent(f.service.RunDetailStore()).PreparePayload(t.Context(), organization, []byte("go test"))
 			if err != nil {
 				t.Fatal(err)
 			}

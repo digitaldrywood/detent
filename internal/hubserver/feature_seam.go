@@ -5,5 +5,5 @@ import (
 )
 
 func (s *Service) authorization() hubscope.Authorization {
-	return hubscope.Authorization{Access: s.authorizeAccessScope, WorkItem: s.authorizeWorkItemRecordScope}
+	return hubscope.Authorization{Access: s.AuthorizeAccessScope, WorkItem: s.AuthorizeWorkItemRecordScope}
 }

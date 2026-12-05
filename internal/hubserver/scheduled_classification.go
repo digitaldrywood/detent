@@ -24,8 +24,8 @@ func (s *Service) classifyScheduledFailure(c echo.Context) error {
 		Repository: s.config.TenantRepository,
 		Now:        s.config.Clock,
 		Text:       text,
-		Error:      func(c echo.Context, err error) error { return s.nativeAPIError(c, err) },
-		Invalid:    s.invalidAPIRequest,
+		Error:      func(c echo.Context, err error) error { return s.NativeAPIError(c, err) },
+		Invalid:    s.InvalidAPIRequest,
 	}
 	return deps.Classify(c)
 }

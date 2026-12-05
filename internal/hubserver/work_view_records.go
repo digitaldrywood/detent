@@ -53,14 +53,14 @@ func (s *Service) viewRecordScope(c echo.Context) (hubscope.NativeScope, error) 
 func (s *Service) workViewPreferenceRecord(c echo.Context) error {
 	scope, err := s.viewRecordScope(c)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	ctx := c.Request().Context()
 	user := appSubject(scope.Credential)
 	value := workViewPreference{}
 	if c.Request().Method == http.MethodGet {
 		err = s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-			if err := s.authorizeAccessScope(ctx, r, scope, false); err != nil {
+			if err := s.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 				return err
 			}
 			query, err := r.WorkViewPreference(ctx, user, string(scope.Project))
@@ -76,24 +76,24 @@ func (s *Service) workViewPreferenceRecord(c echo.Context) error {
 	} else {
 		if c.Request().Method == http.MethodPut {
 			if err := hubapi.DecodeAPIJSON(c, &value); err != nil {
-				return s.invalidAPIRequest(c, err)
+				return s.InvalidAPIRequest(c, err)
 			}
 			if value.Query == nil || len(*value.Query) > 8192 {
-				return s.nativeAPIError(c, hubapi.NativePublicInvalid("A view query of at most 8192 bytes is required"))
+				return s.NativeAPIError(c, hubapi.NativePublicInvalid("A view query of at most 8192 bytes is required"))
 			}
 			if _, err := url.ParseQuery(*value.Query); err != nil {
-				return s.nativeAPIError(c, hubapi.NativePublicInvalid("The view query is invalid"))
+				return s.NativeAPIError(c, hubapi.NativePublicInvalid("The view query is invalid"))
 			}
 		}
 		err = s.config.TenantRepository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
-			if err := s.authorizeAccessScope(ctx, w, scope, false); err != nil {
+			if err := s.AuthorizeAccessScope(ctx, w, scope, false); err != nil {
 				return err
 			}
 			return w.SetWorkViewPreference(ctx, user, string(scope.Project), value.Query)
 		})
 	}
 	if err != nil {
-		return s.nativeAPIError(c, hubapi.ProjectRecordError(err))
+		return s.NativeAPIError(c, hubapi.ProjectRecordError(err))
 	}
 	return c.JSON(http.StatusOK, value)
 }
@@ -101,7 +101,7 @@ func (s *Service) workViewPreferenceRecord(c echo.Context) error {
 func (s *Service) savedWorkViewsRecord(c echo.Context) error {
 	scope, err := s.viewRecordScope(c)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	ctx := c.Request().Context()
 	user, id := appSubject(scope.Credential), c.Param("view")
@@ -113,11 +113,11 @@ func (s *Service) savedWorkViewsRecord(c echo.Context) error {
 	var v savedWorkView
 	if c.Request().Method != http.MethodDelete {
 		if err := hubapi.DecodeAPIJSON(c, &v); err != nil {
-			return s.invalidAPIRequest(c, err)
+			return s.InvalidAPIRequest(c, err)
 		}
 		v.Name = strings.TrimSpace(v.Name)
 		if !favorite && !validSavedWorkView(v) {
-			return s.nativeAPIError(c, hubapi.NativePublicInvalid("The view name, scope or display state is invalid"))
+			return s.NativeAPIError(c, hubapi.NativePublicInvalid("The view name, scope or display state is invalid"))
 		}
 	}
 	create := id == ""
@@ -127,7 +127,7 @@ func (s *Service) savedWorkViewsRecord(c echo.Context) error {
 	v.ID, v.OwnerID = id, user
 	var result viewstore.Record
 	err = s.config.TenantRepository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
-		if err := s.authorizeAccessScope(ctx, w, scope, false); err != nil {
+		if err := s.AuthorizeAccessScope(ctx, w, scope, false); err != nil {
 			return err
 		}
 		switch {
@@ -141,7 +141,7 @@ func (s *Service) savedWorkViewsRecord(c echo.Context) error {
 			for _, project := range v.ProjectIDs {
 				projectScope := scope
 				projectScope.Project = tracker.ProjectID(project)
-				if err := s.authorizeAccessScope(ctx, w, projectScope, false); err != nil {
+				if err := s.AuthorizeAccessScope(ctx, w, projectScope, false); err != nil {
 					return err
 				}
 			}
@@ -160,7 +160,7 @@ func (s *Service) savedWorkViewsRecord(c echo.Context) error {
 		err = hubapi.NativePublicInvalid("The saved view limit for this organization has been reached")
 	}
 	if err != nil {
-		return s.nativeAPIError(c, hubapi.ProjectRecordError(err))
+		return s.NativeAPIError(c, hubapi.ProjectRecordError(err))
 	}
 	if c.Request().Method == http.MethodDelete {
 		return c.NoContent(http.StatusNoContent)
@@ -174,14 +174,14 @@ func (s *Service) readSavedWorkViewsRecord(c echo.Context, scope hubscope.Native
 	if id == "" {
 		for key, values := range params {
 			if key != "cursor" || len(values) != 1 || len(values[0]) > 100 {
-				return s.nativeAPIError(c, hubapi.NativePublicInvalid("Invalid saved views cursor"))
+				return s.NativeAPIError(c, hubapi.NativePublicInvalid("Invalid saved views cursor"))
 			}
 		}
 	}
 	page := savedWorkViewsPage{Views: []savedWorkView{}}
 	var single savedWorkView
 	err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		if err := s.authorizeAccessScope(ctx, r, scope, false); err != nil {
+		if err := s.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 			return err
 		}
 		ids := []string{id}
@@ -223,7 +223,7 @@ func (s *Service) readSavedWorkViewsRecord(c echo.Context, scope hubscope.Native
 		return nil
 	})
 	if err != nil {
-		return s.nativeAPIError(c, hubapi.ProjectRecordError(err))
+		return s.NativeAPIError(c, hubapi.ProjectRecordError(err))
 	}
 	if id != "" {
 		return c.JSON(http.StatusOK, single)

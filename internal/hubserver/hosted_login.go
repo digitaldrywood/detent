@@ -248,7 +248,7 @@ func (s *Service) bootstrapHostedMember(ctx context.Context, identity auth.Ident
 		return err
 	}
 	var existing []accessstore.Member
-	if err := s.accessRead(ctx, s.accessOrganization(), func(r tenantstore.Reader) error {
+	if err := s.AccessRead(ctx, s.accessOrganization(), func(r tenantstore.Reader) error {
 		var err error
 		existing, err = r.AccessMembers(ctx, "", 1)
 		return err
@@ -303,7 +303,7 @@ func (s *Service) logoutHosted(c echo.Context) error {
 		hash = apikey.HashToken(cookie.Value)
 	}
 	if sessionErr != nil && hash != "" {
-		err := s.accessRead(ctx, s.accessOrganization(), func(r tenantstore.Reader) error {
+		err := s.AccessRead(ctx, s.accessOrganization(), func(r tenantstore.Reader) error {
 			row, err := r.AccessSession(ctx, hash)
 			if err != nil {
 				return err
@@ -435,7 +435,7 @@ func (s *Service) startHostedInvitation(c echo.Context) error {
 	var accepted string
 	readCtx := c.Request().Context()
 
-	err = s.accessRead(readCtx, s.accessOrganization(), func(r tenantstore.Reader) error {
+	err = s.AccessRead(readCtx, s.accessOrganization(), func(r tenantstore.Reader) error {
 		row, err := r.AccessInvitation(readCtx, invitation.ID)
 		if err != nil || !strings.EqualFold(row.Email, invitation.Email) || !row.ExpiresAt.After(s.config.Clock()) {
 			return auth.ErrHostedIdentity

@@ -54,7 +54,7 @@ func (s *Service) maintainWorkItemPage(ctx context.Context, organization tracker
 	if err := hubmaintenance.RequireAllowance(ctx, string(organization), hubmaintenance.ByteLimit); err != nil {
 		return false, err
 	}
-	if _, ok := s.runDetailStore().(*hubmaintenance.Details); !ok {
+	if _, ok := s.RunDetailStore().(*hubmaintenance.Details); !ok {
 		return false, errors.New("maintenance requires byte-limited payload storage")
 	}
 	complete := *backfilled
@@ -186,7 +186,7 @@ func (s *Service) maintainWorkItemPage(ctx context.Context, organization tracker
 	var commentPage *viewstore.CommentPageRecord
 	if !missing {
 		if candidate.Kind == "item" {
-			value, err := s.hydrateWorkItemRecord(ctx, item, version)
+			value, err := s.HydrateWorkItemRecord(ctx, item, version)
 			if err != nil {
 				return false, err
 			}

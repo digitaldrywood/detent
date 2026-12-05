@@ -28,7 +28,7 @@ func (s *Service) projectOnboardingRecord(ctx context.Context, scope hubscope.Na
 	var projectCount int
 	now := s.config.Clock().UTC()
 	err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		if err := s.authorizeAccessScope(ctx, r, scope, false); err != nil {
+		if err := s.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 			return err
 		}
 		reader, ok := r.(runnerstore.OnboardingReader)
@@ -93,7 +93,7 @@ func (s *Service) projectOnboardingRecord(ctx context.Context, scope hubscope.Na
 	if result.Repository == "" {
 		result.RepositoryBindingReason = &onboarding.RepositoryBindingReason{Code: "repository_binding_required", Message: "Choose and connect a repository in the Repository step before retrying checkout."}
 	}
-	approval, err := s.readTenantProjectPolicy(ctx, scope.Organization, scope.Project)
+	approval, err := s.ReadTenantProjectPolicy(ctx, scope.Organization, scope.Project)
 	if err != nil {
 		return result, err
 	}

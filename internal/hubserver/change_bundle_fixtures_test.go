@@ -75,7 +75,7 @@ func publishReviewVersion(t *testing.T, f changeFixture, key, expected string) t
 		}
 	}()
 	data := tracker.NativeRunData{AttemptID: input.AttemptID, RunID: input.RunID, LeaseID: tracker.LeaseID(lease.LeaseID), FencingToken: tracker.FencingToken(lease.FencingToken), Sequence: 1, Outcome: "succeeded", PolicyID: input.PolicyID, MachineID: tracker.MachineID(lease.MachineID), SessionID: lease.SessionID, RunnerID: credential.Runner.RunnerID, Identity: &tracker.NativeExecutionIdentity{Role: "code", Backend: "codex", Model: "example-model"}}
-	content := eventstore.NewContent(f.service.runDetailStore())
+	content := eventstore.NewContent(f.service.RunDetailStore())
 	payload, err := content.PreparePayload(t.Context(), f.project.OrganizationID, historyTestJSON(t, data))
 	if err != nil {
 		t.Fatal(err)

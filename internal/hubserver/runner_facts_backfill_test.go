@@ -33,7 +33,7 @@ func TestRunnerCommandFacts(t *testing.T) {
 			t.Fatal(err)
 		}
 		scope := hubscope.NativeScope{Organization: f.project.OrganizationID, Project: f.project.ID, Credential: credential}
-		content := eventstore.NewContent(f.service.runDetailStore())
+		content := eventstore.NewContent(f.service.RunDetailStore())
 		now := f.service.config.Clock().UTC().Truncate(time.Microsecond)
 		store := func(key, operation, raw string, typed, referenced, pending bool, request string) eventstore.Receipt {
 			t.Helper()
@@ -43,7 +43,7 @@ func TestRunnerCommandFacts(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				historical, err = f.service.runDetailStore().ReadDetail(t.Context(), string(f.project.OrganizationID), ref)
+				historical, err = f.service.RunDetailStore().ReadDetail(t.Context(), string(f.project.OrganizationID), ref)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -189,7 +189,7 @@ func TestConfigurationReceiptsExcludeExpiredHistory(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				content := eventstore.NewContent(f.service.runDetailStore())
+				content := eventstore.NewContent(f.service.RunDetailStore())
 				receipt, err := content.PrepareReceipt(t.Context(), eventstore.Receipt{OrganizationID: f.project.OrganizationID, ActorID: credential.ID, Operation: "configuration result " + operation, CommandKey: "live-done", RequestHash: artifact.Digest([]byte(operation)), CreatedAt: now.Add(-2 * time.Hour), ResponseReplayUntilNs: now.Add(time.Hour).UnixNano()}, raw)
 				if err != nil {
 					t.Fatal(err)

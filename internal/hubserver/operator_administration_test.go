@@ -143,7 +143,7 @@ func TestNativeCredentialAdministration(t *testing.T) {
 	if err := f.service.grantNativeTokenFor(t.Context(), token.ID, string(f.project.OrganizationID), string(f.project.ID)); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.service.accessRead(t.Context(), f.project.OrganizationID, func(r tenantstore.Reader) error {
+	if err := f.service.AccessRead(t.Context(), f.project.OrganizationID, func(r tenantstore.Reader) error {
 		row, err := r.AccessCredential(t.Context(), token.ID)
 		if err != nil {
 			return err
@@ -260,7 +260,7 @@ func TestNativeCredentialAdministration(t *testing.T) {
 			runner := prepareRunner(t, fixture, runnerauth.Read, runnerauth.Heartbeat)
 			runner.enroll(t)
 			var runnerCredential string
-			if err := f.service.accessRead(t.Context(), scope.organization, func(r tenantstore.Reader) error {
+			if err := f.service.AccessRead(t.Context(), scope.organization, func(r tenantstore.Reader) error {
 				identity, err := r.RunnerIdentity(t.Context(), runner.binding.RunnerID)
 				runnerCredential = identity.TokenID
 				return err

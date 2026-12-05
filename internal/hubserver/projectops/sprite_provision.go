@@ -71,10 +71,10 @@ func (s *SpriteService) PoolSpriteToken(ctx context.Context, scope hubscope.Nati
 	if err != nil {
 		return nil, err
 	}
-	if err := s.deps.AuditSecretUse(ctx, scope, secret.Envelope.Version); err != nil {
+	if err := s.deps.Secrets.AuditSecretUse(ctx, scope, secret.Envelope.Version); err != nil {
 		return nil, err
 	}
-	return s.deps.SecretKeys.Open(secret.Envelope, s.deps.SecretAAD(string(scope.Organization), string(scope.Project), flySpritesToken))
+	return s.deps.SecretKeys.Open(secret.Envelope, accessstore.SecretAAD(scope.Organization, scope.Project, flySpritesToken))
 }
 
 func (s *SpriteService) spritePoolClient() *http.Client {
@@ -102,12 +102,12 @@ func (s *SpriteService) poolSpriteHTTPRequest(ctx context.Context, scope hubscop
 		return nil, sprites.ErrDeleteForbidden
 	}
 	if method != http.MethodGet {
-		allowed, err := s.deps.MonthlySpriteAllowed(ctx, scope, s.deps.Clock())
+		allowed, err := s.deps.Budget.MonthlySpriteAllowed(ctx, scope, s.deps.Clock())
 		if err != nil {
 			return nil, err
 		}
 		if !allowed {
-			return nil, s.deps.ProviderWait("provider_capacity", "Monthly Sprite budget is exhausted")
+			return nil, s.deps.Runtime.ProviderWait("provider_capacity", "Monthly Sprite budget is exhausted")
 		}
 	}
 	token, err := s.PoolSpriteToken(ctx, scope, name)
@@ -149,7 +149,7 @@ func (s *SpriteService) CreatePoolSpriteWithNames(ctx context.Context, scope hub
 	for {
 		name, err := names.Next(func(name string) (bool, error) {
 			var exists bool
-			err := s.deps.AccessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
+			err := s.accessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
 				owner, ok := r.(postgres.SpriteReader)
 				if !ok {
 					return hubapi.NativeWorkItemStorageUnavailable()
@@ -177,7 +177,7 @@ func (s *SpriteService) CreatePoolSpriteWithNames(ctx context.Context, scope hub
 func (s *SpriteService) CreatePoolSpriteNamed(ctx context.Context, scope hubscope.NativeScope, settings sprites.PoolSettings, allowOrganization bool, name string) (bool, error) {
 	scope.Project = ""
 	now := s.deps.Clock()
-	placement, err := s.deps.ReadOrganizationPlacementSnapshot(ctx, scope, now)
+	placement, err := s.deps.Placement.ReadOrganizationPlacementSnapshot(ctx, scope, now)
 	if err != nil {
 		return false, err
 	}
@@ -197,7 +197,7 @@ func (s *SpriteService) CreatePoolSpriteNamed(ctx context.Context, scope hubscop
 			continue
 		}
 		valid := false
-		err = s.deps.AccessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
+		err = s.accessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
 			var err error
 			valid, err = s.ProjectSpriteAllocationAuthority(ctx, r, selected)
 			return err
@@ -208,7 +208,7 @@ func (s *SpriteService) CreatePoolSpriteNamed(ctx context.Context, scope hubscop
 		if !valid {
 			continue
 		}
-		decision, err := s.deps.CheckMonthlyBudgetTenant(ctx, selected, budget.CostExposure{SpriteInfrastructure: true}, false, now)
+		decision, err := s.deps.Budget.CheckMonthlyBudgetTenant(ctx, selected, budget.CostExposure{SpriteInfrastructure: true}, false, now)
 		if err != nil {
 			return false, err
 		}
@@ -223,7 +223,7 @@ func (s *SpriteService) CreatePoolSpriteNamed(ctx context.Context, scope hubscop
 	if scope.Project == "" && !allowOrganization {
 		return false, nil
 	}
-	token, err := s.deps.GenerateToken()
+	token, err := s.deps.Runtime.GenerateToken()
 	if err != nil {
 		return false, err
 	}
@@ -344,7 +344,7 @@ func (s *SpriteService) CreatePoolSpriteNamed(ctx context.Context, scope hubscop
 		} else if err != nil {
 			return err
 		}
-		if err := s.deps.ApplyRunnerTenantUsage(ctx, w, now, enrollment.ID, false, false); err != nil {
+		if err := s.deps.Runtime.ApplyRunnerTenantUsage(ctx, w, now, enrollment.ID, false, false); err != nil {
 			return err
 		}
 		reserved = true
@@ -388,7 +388,7 @@ func (s *SpriteService) CreatePoolSpriteNamed(ctx context.Context, scope hubscop
 
 func (s *SpriteService) requireSpriteMemberWanted(ctx context.Context, scope hubscope.NativeScope, name string) error {
 	var wanted bool
-	err := s.deps.AccessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
+	err := s.accessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
 		var err error
 		wanted, err = spriteMemberWantedRecord(ctx, r, name)
 		return err
@@ -477,7 +477,7 @@ func (s *SpriteService) RetirePoolSpriteReservation(ctx context.Context, scope h
 }
 
 func (s *SpriteService) poolSpriteTokenAvailable(ctx context.Context, scope hubscope.NativeScope) (bool, error) {
-	err := s.deps.AccessRead(ctx, scope.Organization, func(r tenantstore.Reader) error { _, err := r.AccessSecret(ctx, "", flySpritesToken); return err })
+	err := s.accessRead(ctx, scope.Organization, func(r tenantstore.Reader) error { _, err := r.AccessSecret(ctx, "", flySpritesToken); return err })
 	return err == nil, err
 }
 
@@ -708,7 +708,7 @@ func (s *SpriteService) bootstrapPoolSprite(ctx context.Context, scope hubscope.
 	if execErr != nil {
 		return execErr
 	}
-	if err := s.deps.AccessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
+	if err := s.accessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
 		enrollment, err := r.RunnerEnrollment(ctx, member.EnrollmentID)
 		if err != nil {
 			return err
@@ -898,7 +898,7 @@ func spriteMembershipRecord(row postgres.SpriteMember) runnerstore.SpriteMembers
 }
 
 func (s *SpriteService) spriteMonthlyDecisionRecord(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope, admitted bool, now time.Time) (budget.MonthlyDecision, error) {
-	input, err := s.deps.ReadBillingMonthlyBudgetInput(ctx, r, scope, now)
+	input, err := s.deps.Budget.ReadBillingMonthlyBudgetInput(ctx, r, scope, now)
 	if err != nil {
 		return budget.MonthlyDecision{}, err
 	}

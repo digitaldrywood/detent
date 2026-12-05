@@ -748,7 +748,7 @@ SELECT count(*),count(*) FILTER (WHERE EXISTS (
 	if err != nil {
 		t.Fatal(err)
 	}
-	currentWorkItem, _, err := service.readWorkItemRecord(t.Context(), hubscope.NativeScope{Organization: "org_startup", Project: project.ID, Credential: ownerCredential}, string(issue.WorkItemID))
+	currentWorkItem, _, err := service.ReadWorkItemRecord(t.Context(), hubscope.NativeScope{Organization: "org_startup", Project: project.ID, Credential: ownerCredential}, string(issue.WorkItemID))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -784,7 +784,7 @@ SELECT count(*),count(*) FILTER (WHERE EXISTS (
 				t.Fatal(err)
 			}
 			requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodPost, path, workerToken, input), http.StatusConflict)
-			row, _, err := service.readWorkItemRecord(t.Context(), hubscope.NativeScope{Organization: "org_startup", Project: project.ID, Credential: ownerCredential}, string(issue.WorkItemID))
+			row, _, err := service.ReadWorkItemRecord(t.Context(), hubscope.NativeScope{Organization: "org_startup", Project: project.ID, Credential: ownerCredential}, string(issue.WorkItemID))
 			if err != nil || row.EventSequence != currentWorkItem.EventSequence {
 				t.Fatalf("rejected execution binding changed issue evidence: sequence=%d want=%d error=%v", row.EventSequence, currentWorkItem.EventSequence, err)
 			}
@@ -1210,7 +1210,7 @@ SELECT count(*),count(*) FILTER (WHERE EXISTS (
 		if len(seen) != runnerstore.SourceRecoveryPageLimit+1 || pageCalls != 2 {
 			t.Fatalf("project destination pagination: runners=%d pages=%d", len(seen), pageCalls)
 		}
-		secondary, _, err := service.readWorkItemRecord(t.Context(), hubscope.NativeScope{Organization: "org_startup", Project: project.ID, Credential: ownerCredential}, string(secondIssue.WorkItemID))
+		secondary, _, err := service.ReadWorkItemRecord(t.Context(), hubscope.NativeScope{Organization: "org_startup", Project: project.ID, Credential: ownerCredential}, string(secondIssue.WorkItemID))
 		if err != nil {
 			t.Fatal(err)
 		}

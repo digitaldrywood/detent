@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/hubsecrets"
+	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/claimstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
@@ -26,17 +27,17 @@ import (
 )
 
 func (s *SpriteService) CheckProjectSprites(ctx context.Context, scope hubscope.NativeScope) (string, error) {
-	scope, _, envelope, err := s.deps.ResolveSpritesSecret(ctx, nil, scope)
+	scope, _, envelope, err := s.deps.Secrets.ResolveSpritesSecret(ctx, nil, scope)
 	if errors.Is(err, sql.ErrNoRows) || errors.Is(err, corestore.ErrNotFound) {
 		return "", err
 	}
 	if err != nil {
 		return "", err
 	}
-	if err := s.deps.AuditSecretUse(ctx, scope, envelope.Version); err != nil {
+	if err := s.deps.Secrets.AuditSecretUse(ctx, scope, envelope.Version); err != nil {
 		return "", err
 	}
-	token, err := s.deps.SecretKeys.Open(envelope, s.deps.SecretAAD(string(scope.Organization), string(scope.Project), flySpritesToken))
+	token, err := s.deps.SecretKeys.Open(envelope, accessstore.SecretAAD(scope.Organization, scope.Project, flySpritesToken))
 	if err != nil {
 		return "", err
 	}
@@ -46,7 +47,7 @@ func (s *SpriteService) CheckProjectSprites(ctx context.Context, scope hubscope.
 
 func (s *SpriteService) SpriteWakeDispatchable(ctx context.Context, scope hubscope.NativeScope, state string) (bool, error) {
 	dispatchable := false
-	err := s.deps.AccessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
+	err := s.accessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
 		project, err := r.ProjectRecord(ctx, scope.Project)
 		if err != nil {
 			return err
@@ -111,7 +112,7 @@ func (s *SpriteService) nextSpriteWakeCandidate(ctx context.Context, scope hubsc
 	now := s.deps.Clock()
 	configured := false
 	var runners []hubrecords.PlacementRunner
-	err = s.deps.AccessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
+	err = s.accessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
 		owner, ok := r.(postgres.SpriteReader)
 		if !ok {
 			return hubapi.NativeWorkItemStorageUnavailable()
@@ -121,7 +122,7 @@ func (s *SpriteService) nextSpriteWakeCandidate(ctx context.Context, scope hubsc
 		if err != nil && !errors.Is(err, corestore.ErrNotFound) {
 			return err
 		}
-		runners, err = s.deps.ReadPlacementRunners(ctx, r, scope, now)
+		runners, err = s.deps.Placement.ReadPlacementRunners(ctx, r, scope, now)
 		return err
 	})
 	if err != nil {
@@ -129,7 +130,7 @@ func (s *SpriteService) nextSpriteWakeCandidate(ctx context.Context, scope hubsc
 	}
 	var placement hubrecords.PlacementSnapshot
 	if configured {
-		placement, err = s.deps.ReadPlacementSnapshot(ctx, scope, now, nil)
+		placement, err = s.deps.Placement.ReadPlacementSnapshot(ctx, scope, now, nil)
 		if err != nil {
 			return spriteWakeCandidate{}, false, err
 		}
@@ -186,7 +187,7 @@ func (s *SpriteService) nextSpriteWakeCandidate(ctx context.Context, scope hubsc
 func (s *SpriteService) SpriteWakeSecret(ctx context.Context, _ hubapi.NativeQueryer, scope hubscope.NativeScope, name string) (hubscope.NativeScope, hubsecrets.Envelope, error) {
 	var provider string
 	managed := false
-	err := s.deps.AccessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
+	err := s.accessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
 		owner, ok := r.(postgres.SpriteReader)
 		if !ok {
 			return hubapi.NativeWorkItemStorageUnavailable()
@@ -208,7 +209,7 @@ func (s *SpriteService) SpriteWakeSecret(ctx context.Context, _ hubapi.NativeQue
 	if err != nil {
 		return hubscope.NativeScope{}, hubsecrets.Envelope{}, err
 	}
-	secretScope, slug, envelope, err := s.deps.ResolveSpritesSecret(ctx, nil, scope)
+	secretScope, slug, envelope, err := s.deps.Secrets.ResolveSpritesSecret(ctx, nil, scope)
 	if err != nil {
 		return hubscope.NativeScope{}, hubsecrets.Envelope{}, err
 	}
@@ -219,14 +220,14 @@ func (s *SpriteService) SpriteWakeSecret(ctx context.Context, _ hubapi.NativeQue
 }
 
 func (s *SpriteService) wakeSpriteRunnerWithSecret(ctx context.Context, scope, secretScope hubscope.NativeScope, client *http.Client, name string, envelope hubsecrets.Envelope) (bool, error) {
-	allowed, err := s.deps.MonthlySpriteAllowed(ctx, scope, s.deps.Clock())
+	allowed, err := s.deps.Budget.MonthlySpriteAllowed(ctx, scope, s.deps.Clock())
 	if err != nil || !allowed {
 		return false, err
 	}
-	if err := s.deps.AuditSecretUse(ctx, secretScope, envelope.Version); err != nil {
+	if err := s.deps.Secrets.AuditSecretUse(ctx, secretScope, envelope.Version); err != nil {
 		return false, err
 	}
-	token, err := s.deps.SecretKeys.Open(envelope, s.deps.SecretAAD(string(secretScope.Organization), string(secretScope.Project), flySpritesToken))
+	token, err := s.deps.SecretKeys.Open(envelope, accessstore.SecretAAD(secretScope.Organization, secretScope.Project, flySpritesToken))
 	if err != nil {
 		return false, err
 	}
@@ -253,7 +254,7 @@ func (s *SpriteService) WakeOrganizationSpriteRunners(ctx context.Context, scope
 		rank    int64
 	}
 	var targets []target
-	err := s.deps.AccessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
+	err := s.accessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
 		after := tracker.ProjectID("")
 		for {
 			page, err := r.Projects(ctx, after, corestore.MaxPageSize)
@@ -351,7 +352,7 @@ func SpriteFactsForMachine(machine leasestore.Machine) runnerfleet.MachineSprite
 
 func (s *SpriteService) ReadSpriteMachineFacts(ctx context.Context, organization tracker.OrganizationID, machine tracker.MachineID) (runnerfleet.MachineSpriteFacts, error) {
 	var result runnerfleet.MachineSpriteFacts
-	err := s.deps.AccessRead(ctx, organization, func(r tenantstore.Reader) error {
+	err := s.accessRead(ctx, organization, func(r tenantstore.Reader) error {
 		row, err := r.Machine(ctx, string(machine))
 		if err == nil {
 			result = SpriteFactsForMachine(row)

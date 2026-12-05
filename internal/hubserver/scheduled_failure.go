@@ -15,10 +15,10 @@ import (
 func (s *Service) attributeScheduledFailure(ctx context.Context, scope hubscope.NativeScope, request tracker.CreateIssue) (json.RawMessage, error) {
 	deps := operatorcommands.ScheduledAttributionDeps{
 		Repository: s.config.TenantRepository, Importer: s.config.ImportBackend,
-		Details: s.runDetailStore, Now: s.config.Clock, Operation: nativeOperation,
-		RecheckProject: s.recheckProjectRecordMutation, Receipt: s.authorizedChangeRecordReceipt,
+		Details: s.RunDetailStore, Now: s.config.Clock, Operation: nativeOperation,
+		RecheckProject: s.RecheckProjectRecordMutation, Receipt: s.AuthorizedChangeRecordReceipt,
 		LoadWorkItemPlan: s.loadWorkItemPlan, PlanWorkItemRecord: s.planWorkItemRecord,
-		PrepareFields: s.prepareWorkItemFields, AuthorizeWorkItem: s.authorizeWorkItemRecordScope,
+		PrepareFields: s.PrepareWorkItemFields, AuthorizeWorkItem: s.AuthorizeWorkItemRecordScope,
 		ProjectActor: projectRecordActor,
 		RequireCollaboration: func(ctx context.Context, w tenantstore.Writer, now time.Time) error {
 			if s.config.Hosted == nil {

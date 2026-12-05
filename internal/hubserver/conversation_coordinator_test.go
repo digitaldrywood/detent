@@ -166,9 +166,9 @@ func newConfiguredCoordinatorFixture(t *testing.T, name string, configure ...fun
 	service := newPostgresNativeService(t, config)
 	service.registerConversationRoutes(service.echo)
 	service.registerCostUsageRoutes(service.echo)
-	service.operatorChat = chat.NewService(nil, nil, hostedOperatorExecutor{service}, chat.WithClock(service.config.Clock), chat.WithSessionStore(operatorChatStore{service.database}, service.resolveOperatorChatAuthority))
+	service.operatorChat = chat.NewService(nil, nil, hostedOperatorExecutor{service}, chat.WithClock(service.config.Clock), chat.WithSessionStore(operatorChatStore{service.database}, service.ResolveOperatorChatAuthority))
 	if service.database.billingAuditStore == nil {
-		service.database.billingAuditStore = service.runDetailStore()
+		service.database.billingAuditStore = service.RunDetailStore()
 	}
 	organization := service.accessOrganization()
 	states := []tracker.NativeState{
@@ -2239,7 +2239,7 @@ func reopenCoordinatorService(t *testing.T, original *Service, configure ...func
 	} else {
 		service = openPostgresHubTestService(t, repository, cfg)
 	}
-	service.operatorChat = chat.NewService(nil, nil, hostedOperatorExecutor{service}, chat.WithClock(service.config.Clock), chat.WithSessionStore(operatorChatStore{service.database}, service.resolveOperatorChatAuthority))
+	service.operatorChat = chat.NewService(nil, nil, hostedOperatorExecutor{service}, chat.WithClock(service.config.Clock), chat.WithSessionStore(operatorChatStore{service.database}, service.ResolveOperatorChatAuthority))
 	service.database.hostedOrganization = organization
 	service.localOrganization = local
 	service.requestMetrics.Organization = organization

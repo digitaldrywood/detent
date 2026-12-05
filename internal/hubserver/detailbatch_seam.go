@@ -8,7 +8,7 @@ import (
 )
 
 func (s *Service) detailBatchService() *detailbatch.Service {
-	return detailbatch.New(detailbatch.Deps{Store: s.runDetailStore})
+	return detailbatch.New(detailbatch.Deps{Store: s.RunDetailStore})
 }
 func (s *Service) withRequestDetails(ctx context.Context) context.Context {
 	return s.detailBatchService().WithRequest(ctx)

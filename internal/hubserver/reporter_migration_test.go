@@ -55,17 +55,17 @@ func importHistoricalWorkflowSource(t *testing.T, service *Service, organization
 		return err
 	}
 	repository := service.config.TenantRepository.(*postgres.Repository)
-	access := postgres.AccessCopyImportSource{BundlePath: path, OrganizationID: organization, Catalog: catalog, Objects: service.runDetailStore()}
+	access := postgres.AccessCopyImportSource{BundlePath: path, OrganizationID: organization, Catalog: catalog, Objects: service.RunDetailStore()}
 	if err := repository.InitializeAccessCopyOrganization(t.Context(), access); err != nil {
 		return err
 	}
-	if _, err := repository.ImportCoreProjects(t.Context(), postgres.CoreProjectImportSource{BundlePath: path, OrganizationID: organization, Objects: service.runDetailStore()}); err != nil {
+	if _, err := repository.ImportCoreProjects(t.Context(), postgres.CoreProjectImportSource{BundlePath: path, OrganizationID: organization, Objects: service.RunDetailStore()}); err != nil {
 		return err
 	}
 	if _, err := repository.ImportAccessCopy(t.Context(), access); err != nil {
 		return err
 	}
-	_, err = repository.ImportCorePolicies(t.Context(), postgres.CorePolicyImportSource{BundlePath: path, OrganizationID: organization, Objects: service.runDetailStore()})
+	_, err = repository.ImportCorePolicies(t.Context(), postgres.CorePolicyImportSource{BundlePath: path, OrganizationID: organization, Objects: service.RunDetailStore()})
 	return err
 }
 
@@ -79,7 +79,7 @@ func readHistoricalWorkflowProject(t *testing.T, service *Service, organization 
 	}); err != nil {
 		t.Fatal(err)
 	}
-	markdown, err := service.projectRecordWorkflow(t.Context(), record)
+	markdown, err := service.ProjectRecordWorkflow(t.Context(), record)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +96,7 @@ func readHistoricalWorkflowOriginal(t *testing.T, service *Service, organization
 	}); err != nil {
 		t.Fatal(err)
 	}
-	raw, err := eventstore.NewContent(service.runDetailStore()).Receipt(t.Context(), receipt)
+	raw, err := eventstore.NewContent(service.RunDetailStore()).Receipt(t.Context(), receipt)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -318,7 +318,7 @@ func (f hostedSecurityFixture) seedIssue(t *testing.T, number int) tracker.Nativ
 	organization := f.service.accessOrganization()
 	now := f.service.config.Clock()
 	issue := tracker.NativeIssue{NativeReference: tracker.NativeReference{OrganizationID: organization, ProjectID: f.project, WorkItemID: tracker.NativeWorkItemID(hubapi.NewID("wi")), Number: number, Revision: 1, Profile: "native"}, State: "Todo", Title: "private-issue-sentinel", Body: "private-body-sentinel", CreatedAt: now, UpdatedAt: now, LastActivityAt: now}
-	fields, err := f.service.prepareWorkItemFields(t.Context(), organization, hubrecords.WorkItemRecordPlan{Issue: issue, Create: true})
+	fields, err := f.service.PrepareWorkItemFields(t.Context(), organization, hubrecords.WorkItemRecordPlan{Issue: issue, Create: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -326,7 +326,7 @@ func (f hostedSecurityFixture) seedIssue(t *testing.T, number int) tracker.Nativ
 	if err != nil {
 		t.Fatal(err)
 	}
-	version, err := eventstore.NewContent(f.service.runDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: organization, ProjectID: f.project, WorkItemID: issue.WorkItemID, RecordID: string(issue.WorkItemID), Revision: 1}, raw)
+	version, err := eventstore.NewContent(f.service.RunDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: organization, ProjectID: f.project, WorkItemID: issue.WorkItemID, RecordID: string(issue.WorkItemID), Revision: 1}, raw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -805,7 +805,7 @@ func TestHostedSecurityLogsExcludeCustomerContent(t *testing.T) {
 	service.echo.GET("/security/error", func(c echo.Context) error {
 		failure := fmt.Errorf("load work item: token=%s: %w", sentinel, errors.New("bearer "+sentinel))
 		service.config.Logger.Error("security probe failed", "title", sentinel, "body", sentinel, "api_token", sentinel, "error", failure)
-		return service.nativeAPIError(c, failure)
+		return service.NativeAPIError(c, failure)
 	})
 	response := httptest.NewRecorder()
 	service.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/security/error", nil))

@@ -31,7 +31,7 @@ func (s *Service) RequireBatchRunner(ctx context.Context, reader tenantstore.Rea
 
 func (s *Service) batchRequestAuthority(ctx context.Context, reader tenantstore.Reader, scope hubscope.NativeScope, requireAdminKey bool) error {
 	if requireAdminKey {
-		return s.deps.ConfigurationRequestAuthority(ctx, reader, scope, s.deps.Now(), "github_intake")
+		return s.deps.Auth.ConfigurationRequestAuthority(ctx, reader, scope, s.deps.Now(), "github_intake")
 	}
 	if scope.Credential.Runner.RunnerID != "" {
 		return hubapi.NativeNotFound()
@@ -44,14 +44,14 @@ func (s *Service) batchRequestAuthority(ctx context.Context, reader tenantstore.
 		return hubapi.NativeNotFound()
 	}
 	scope.RequireHostedAdmin = false
-	return s.deps.AuthorizeWorkItemScope(ctx, reader, scope)
+	return s.deps.Auth.AuthorizeWorkItemRecordScope(ctx, reader, scope)
 }
 
 func (s *Service) bindBatchIssuer(ctx context.Context, scope hubscope.NativeScope, record *batchRecord) (hubscope.NativeScope, error) {
 	if record.Issuer == nil || !record.Issuer.Valid() || record.Issuer.OrganizationID != string(scope.Organization) || record.RequestedBy == nil {
 		return scope, &hubapi.NativeError{Code: "intake_authority_unavailable", Message: "Confirm the intake with current operator authority before continuing", Status: http.StatusConflict, PublicMessage: true}
 	}
-	authority, err := s.deps.ResolveOperatorAuth(ctx, record.Issuer.Identity, record.Issuer.Origin)
+	authority, err := s.deps.Auth.ResolveOperatorChatAuthority(ctx, record.Issuer.Identity, record.Issuer.Origin)
 	if err != nil {
 		return scope, err
 	}
@@ -62,7 +62,7 @@ func (s *Service) bindBatchIssuer(ctx context.Context, scope hubscope.NativeScop
 	if err := authority.Check(ctx, operatortool.Requirement{Scope: required, OrganizationID: string(scope.Organization), ProjectID: string(scope.Project)}); err != nil {
 		return scope, err
 	}
-	issuer, err := s.deps.ProjectScopeFromContext(authority.BindContext(ctx))
+	issuer, err := s.deps.Auth.ProjectScopeFromContext(authority.BindContext(ctx))
 	if err != nil {
 		return scope, err
 	}
@@ -81,7 +81,7 @@ func (s *Service) requireBatchRunner(ctx context.Context, reader tenantstore.Rea
 	if runner == "" {
 		return intakeInvalid("Select an active enrolled runner with a recent matching checkout report")
 	}
-	if err := s.deps.AuthorizeAccessScope(ctx, reader, scope, true); err != nil {
+	if err := s.deps.Auth.AuthorizeAccessScope(ctx, reader, scope, true); err != nil {
 		return err
 	}
 	identity, err := reader.RunnerIdentity(ctx, runner)
@@ -184,7 +184,7 @@ func (s *Service) ReadBatchTaskRecord(ctx context.Context, scope hubscope.Native
 }
 
 func (s *Service) reconcileRunnerBatch(ctx context.Context, scope hubscope.NativeScope, batch *tracker.GitHubBatch) error {
-	project, err := s.deps.ReadProjectRecord(ctx, scope)
+	project, err := s.deps.Projects.ReadProjectRecord(ctx, scope)
 	if err != nil {
 		return err
 	}
@@ -266,13 +266,13 @@ func (s *Service) ReportBatchRecord(ctx context.Context, scope hubscope.NativeSc
 	}); err != nil {
 		return nil, err
 	}
-	if raw, found, err := s.deps.ReadReceipt(ctx, scope, operation, request.IdempotencyKey, hash); found || err != nil {
+	if raw, found, err := s.deps.Auth.AuthorizedChangeRecordReceipt(ctx, scope, operation, request.IdempotencyKey, hash); found || err != nil {
 		return raw, err
 	}
 	if batch.Revision != request.Revision {
 		return nil, hubapi.NativeConflict(tracker.Revision(batch.Revision))
 	}
-	project, err := s.deps.ReadProjectRecord(ctx, background)
+	project, err := s.deps.Projects.ReadProjectRecord(ctx, background)
 	if err != nil {
 		return nil, err
 	}
@@ -393,7 +393,7 @@ func (s *Service) ReportBatchRecord(ctx context.Context, scope hubscope.NativeSc
 		return nil, err
 	}
 	receipt := tracker.GitHubBatchReceipt{Revision: batch.Revision, Status: batch.Status, Next: next}
-	return s.deps.Mutate(ctx, scope, operation, request.Mutation, request, receipt, func(writer tenantstore.Writer) error {
+	return s.deps.Auth.TenantReceiptMutation(ctx, scope, operation, request.Mutation, request, receipt, func(writer tenantstore.Writer) error {
 		if err := s.requireBatchRunner(ctx, writer, scope, batch.RunnerID, batch.Discovery.Repository, s.deps.Now()); err != nil {
 			return err
 		}

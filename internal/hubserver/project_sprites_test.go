@@ -98,7 +98,7 @@ func TestWakeSpriteRunners(t *testing.T) {
 				t.Fatalf("fixture project has no state with dispatchable=%t", tt.dispatchable)
 			}
 			beforeWake := f.service.config.Clock()
-			woken, err := f.service.wakeSpriteRunners(t.Context(), scope, state)
+			woken, err := f.service.projectSpriteOps().WakeSpriteRunners(t.Context(), scope, state)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -305,7 +305,7 @@ func TestWakeSpriteRunnersFreshAuthority(t *testing.T) {
 			}
 			result := make(chan outcome, 1)
 			go func() {
-				woken, err := f.service.wakeSpriteRunners(t.Context(), scope, "Todo")
+				woken, err := f.service.projectSpriteOps().WakeSpriteRunners(t.Context(), scope, "Todo")
 				result <- outcome{woken, err}
 			}()
 			waitSpriteWake(t, started)
@@ -383,7 +383,7 @@ func TestWakeSpriteRunnersCancellation(t *testing.T) {
 				done := make(chan struct{})
 				go func() {
 					defer close(done)
-					_, err := f.service.wakeSpriteRunners(ctx, scope, "Todo")
+					_, err := f.service.projectSpriteOps().WakeSpriteRunners(ctx, scope, "Todo")
 					if !errors.Is(err, context.Canceled) {
 						t.Errorf("wake cancellation error=%v", err)
 					}
@@ -610,7 +610,7 @@ func TestWakeManagedSpriteMembers(t *testing.T) {
 			}
 			placementFixtureHeartbeat(t, f, sprite.binding.RunnerID, f.service.config.Clock().Add(-time.Minute))
 			f.service.config.SecretKeys = keys
-			woken, err := f.service.wakeOrganizationSpriteRunners(t.Context(), hubscope.NativeScope{Organization: scope.Organization})
+			woken, err := f.service.projectSpriteOps().WakeOrganizationSpriteRunners(t.Context(), hubscope.NativeScope{Organization: scope.Organization})
 			if err != nil || woken != test.want || int(calls.Load()) != test.want {
 				t.Fatalf("woken=%d calls=%d err=%v, want %d", woken, calls.Load(), err, test.want)
 			}
@@ -650,7 +650,7 @@ func setPlacementFixture(t *testing.T, f nativeFixture, placement policy.Placeme
 	}
 	var bootstrap attachment.ArchiveReference
 	if !found {
-		ref, err := prepareChangeContent(f.service.contentContext(t.Context()), string(scope.Organization), []byte("true"))
+		ref, err := prepareChangeContent(f.service.ContentContext(t.Context()), string(scope.Organization), []byte("true"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -780,7 +780,7 @@ func setSpriteAllocationFixture(t *testing.T, f nativeFixture, desired int, revi
 func readSpriteAllocationFixture(t *testing.T, f nativeFixture, scope hubscope.NativeScope) (projectSpriteAllocation, error) {
 	t.Helper()
 	var result projectSpriteAllocation
-	err := f.service.accessRead(t.Context(), scope.Organization, func(r tenantstore.Reader) error {
+	err := f.service.AccessRead(t.Context(), scope.Organization, func(r tenantstore.Reader) error {
 		var err error
 		result, _, err = projectSpriteAllocationRecord(t.Context(), r, scope)
 		return err
@@ -791,7 +791,7 @@ func readSpriteAllocationFixture(t *testing.T, f nativeFixture, scope hubscope.N
 func readSpritePoolFixture(t *testing.T, service *Service, organization tracker.OrganizationID) postgres.SpritePool {
 	t.Helper()
 	var pool postgres.SpritePool
-	if err := service.accessRead(t.Context(), organization, func(r tenantstore.Reader) error {
+	if err := service.AccessRead(t.Context(), organization, func(r tenantstore.Reader) error {
 		var err error
 		pool, err = r.(postgres.SpriteReader).SpritePool(t.Context())
 		return err

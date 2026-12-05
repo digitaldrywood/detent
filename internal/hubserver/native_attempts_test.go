@@ -97,7 +97,7 @@ func nativeAttemptTestDatabase(t *testing.T, f nativeFixture) *sql.DB {
 func nativeAttemptListingPayload(t *testing.T, f nativeFixture, id string, raw []byte) {
 	t.Helper()
 	organization := f.project.OrganizationID
-	ref, err := f.service.runDetailStore().StoreDetail(t.Context(), string(organization), raw)
+	ref, err := f.service.RunDetailStore().StoreDetail(t.Context(), string(organization), raw)
 	if err != nil {
 		t.Fatalf("store listing payload: %v", err)
 	}
@@ -192,7 +192,7 @@ func appendNativeAttemptHistoryFixture(t *testing.T, f nativeFixture, value trac
 	if err != nil {
 		t.Fatal(err)
 	}
-	prepared, err := eventstore.NewContent(f.service.runDetailStore()).PrepareEvent(t.Context(), f.project.OrganizationID, raw)
+	prepared, err := eventstore.NewContent(f.service.RunDetailStore()).PrepareEvent(t.Context(), f.project.OrganizationID, raw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -251,7 +251,7 @@ func copyNativeAttemptFixture(t *testing.T, f nativeFixture, worker string, issu
 		if err != nil {
 			t.Fatal(err)
 		}
-		ref, err := f.service.runDetailStore().StoreDetail(t.Context(), string(f.project.OrganizationID), raw)
+		ref, err := f.service.RunDetailStore().StoreDetail(t.Context(), string(f.project.OrganizationID), raw)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -273,7 +273,7 @@ func copyNativeAttemptFixture(t *testing.T, f nativeFixture, worker string, issu
 			if err != nil {
 				t.Fatal(err)
 			}
-			prepared, err := eventstore.NewContent(f.service.runDetailStore()).PrepareEvent(t.Context(), f.project.OrganizationID, raw)
+			prepared, err := eventstore.NewContent(f.service.RunDetailStore()).PrepareEvent(t.Context(), f.project.OrganizationID, raw)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1246,7 +1246,7 @@ func TestNativeAttemptPageBounds(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	historySource, err := eventstore.NewContent(f.service.runDetailStore()).Event(t.Context(), historyRecord)
+	historySource, err := eventstore.NewContent(f.service.RunDetailStore()).Event(t.Context(), historyRecord)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1628,7 +1628,7 @@ func TestExpiredLeaseCancellationWithoutRunEvent(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		stored, err := eventstore.NewContent(f.service.runDetailStore()).Event(t.Context(), event)
+		stored, err := eventstore.NewContent(f.service.RunDetailStore()).Event(t.Context(), event)
 		if err != nil {
 			return err
 		}

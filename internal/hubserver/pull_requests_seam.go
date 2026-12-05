@@ -41,7 +41,7 @@ func (s *Service) pullRequestService(scope hubscope.NativeScope) *pullrequests.S
 			return s.verifiedProjectCheckout(ctx, nil, scope, repository, now)
 		},
 		ReadItem: func(ctx context.Context, item string) error {
-			_, _, err := s.readWorkItemRecord(ctx, scope, item)
+			_, _, err := s.ReadWorkItemRecord(ctx, scope, item)
 			return err
 		},
 		ChangeDetail: func(ctx context.Context, item, id string, now time.Time) (tracker.ChangeDetail, error) {

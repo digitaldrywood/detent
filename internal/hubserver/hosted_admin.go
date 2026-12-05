@@ -45,47 +45,47 @@ func (s *Service) requireHostedAdministration(next echo.HandlerFunc) echo.Handle
 	return func(c echo.Context) error {
 		credential, status, err := s.authenticateAPIRequest(c)
 		if err != nil && status >= http.StatusInternalServerError {
-			return s.nativeAPIError(c, errors.Join(tenantauth.ErrUnavailable, err))
+			return s.NativeAPIError(c, errors.Join(tenantauth.ErrUnavailable, err))
 		}
 		if err == nil && credential.HostedRole == "reporter" && !hubscope.HostedReadRequest(c) {
-			return s.nativeAPIError(c, operatortool.ErrAccessDenied)
+			return s.NativeAPIError(c, operatortool.ErrAccessDenied)
 		}
 		if err != nil || credential.Hosted == nil || c.Param("organization") != s.config.Hosted.OrganizationID {
-			return s.nativeAPIError(c, hubapi.NativeNotFound())
+			return s.NativeAPIError(c, hubapi.NativeNotFound())
 		}
 		switch {
 		case c.Path() == "/api/v2/organizations/:organization/usage/monthly" && c.Request().Method == http.MethodGet:
 			if credential.HostedRole != "owner" && credential.HostedRole != "admin" {
-				return s.nativeAPIError(c, hubapi.NativeNotFound())
+				return s.NativeAPIError(c, hubapi.NativeNotFound())
 			}
 			if err := s.requireHostedUsageGrants(c.Request().Context(), credential); err != nil {
 				if !errors.Is(hubscope.OperatorAuthorizationError(err), operatortool.ErrAccessDenied) {
-					return s.nativeAPIError(c, hubscope.OperatorAuthorizationError(err))
+					return s.NativeAPIError(c, hubscope.OperatorAuthorizationError(err))
 				}
-				return s.nativeAPIError(c, hubapi.NativeNotFound())
+				return s.NativeAPIError(c, hubapi.NativeNotFound())
 			}
 		case c.Path() == "/api/v2/organizations/:organization/projects" && c.Request().Method == http.MethodPost:
 			if credential.HostedRole != "owner" && credential.HostedRole != "admin" {
-				return s.nativeAPIError(c, hubapi.NativeNotFound())
+				return s.NativeAPIError(c, hubapi.NativeNotFound())
 			}
 		case c.Path() == "/api/v2/organizations/:organization/runners/:runner/routing":
 			if c.Request().Method == http.MethodGet {
 				c.Set("hub_api_credential", credential)
 				if err := s.hostedAudit(c.Request().Context(), credential.Hosted, "administration", c.Request().Method+" "+c.Path(), "", 0); err != nil {
-					return s.nativeAPIError(c, err)
+					return s.NativeAPIError(c, err)
 				}
 				return next(c)
 			}
 			runner, err := s.readRunnerRouting(c.Request().Context(), hubscope.NativeScope{Organization: tracker.OrganizationID(c.Param("organization")), Credential: credential}, c.Param("runner"))
 			if err != nil {
-				return s.nativeAPIError(c, err)
+				return s.NativeAPIError(c, err)
 			}
 			if err := s.requireHostedRunnerProjects(c.Request().Context(), credential, runnerManagementProjects(runner)); err != nil {
 				if !errors.Is(hubscope.OperatorAuthorizationError(err), operatortool.ErrAccessDenied) {
-					return s.nativeAPIError(c, hubscope.OperatorAuthorizationError(err))
+					return s.NativeAPIError(c, hubscope.OperatorAuthorizationError(err))
 				}
 				if c.Request().Method == http.MethodGet {
-					return s.nativeAPIError(c, hubapi.NativeNotFound())
+					return s.NativeAPIError(c, hubapi.NativeNotFound())
 				}
 				return c.JSON(http.StatusNotFound, hubapi.APIErrorResponse{Code: "not_found", Message: err.Error()})
 			}
@@ -93,17 +93,17 @@ func (s *Service) requireHostedAdministration(next echo.HandlerFunc) echo.Handle
 		case strings.HasPrefix(c.Path(), enrollmentBase) || strings.HasPrefix(c.Path(), runnerBase) || c.Path() == "/api/v2/organizations/:organization/machines/:machine/routing":
 			if err := s.requireHostedRunnerAdministration(c.Request().Context(), credential); err != nil {
 				if !errors.Is(hubscope.OperatorAuthorizationError(err), operatortool.ErrAccessDenied) {
-					return s.nativeAPIError(c, hubscope.OperatorAuthorizationError(err))
+					return s.NativeAPIError(c, hubscope.OperatorAuthorizationError(err))
 				}
 				return c.JSON(http.StatusNotFound, hubapi.APIErrorResponse{Code: "not_found", Message: err.Error()})
 			}
 			credential.ManageRunners = true
 		default:
-			return s.nativeAPIError(c, hubapi.NativeNotFound())
+			return s.NativeAPIError(c, hubapi.NativeNotFound())
 		}
 		c.Set("hub_api_credential", credential)
 		if err := s.hostedAudit(c.Request().Context(), credential.Hosted, "administration", c.Request().Method+" "+c.Path(), "", 0); err != nil {
-			return s.nativeAPIError(c, err)
+			return s.NativeAPIError(c, err)
 		}
 		return next(c)
 	}
@@ -114,7 +114,7 @@ func (s *Service) requireHostedUsageGrants(ctx context.Context, credential hubap
 		return operatortool.ErrAccessDenied
 	}
 	var missing bool
-	err := s.accessRead(ctx, s.accessOrganization(), func(r tenantstore.Reader) error {
+	err := s.AccessRead(ctx, s.accessOrganization(), func(r tenantstore.Reader) error {
 		var err error
 		missing, err = r.AccessMissingUsageGrant(ctx, credential.Hosted.Subject, credential.HostedRole)
 		return err

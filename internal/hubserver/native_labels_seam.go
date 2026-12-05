@@ -22,7 +22,7 @@ func (s *Service) registerNativeLabelRoutes(e *echo.Echo, read echo.MiddlewareFu
 		Scope:         func(c echo.Context) hubapi.Scope { return s.authorization().Scope(hubscope.NativeRequestScope(c)) },
 		Read:          read,
 		ValidateQuery: hubapi.ValidateNativeQuery,
-		Error:         func(c echo.Context, err error) error { return s.nativeAPIError(c, hubapi.FromFeatureError(err)) },
+		Error:         func(c echo.Context, err error) error { return s.NativeAPIError(c, hubapi.FromFeatureError(err)) },
 	})
 }
 

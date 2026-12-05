@@ -59,7 +59,7 @@ func (s *Service) readHistoryTenant(ctx context.Context, scope hubscope.NativeSc
 	var records []eventstore.Event
 	var hasMore bool
 	err = s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		if err := s.authorizeAccessScope(ctx, r, scope, false); err != nil {
+		if err := s.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 			return err
 		}
 		project, err := r.Project(ctx, scope.Project)
@@ -210,7 +210,7 @@ func (s *Service) hydrateTenantHistoryRelatedIssues(ctx context.Context, scope h
 			}
 			targetScope := scope
 			targetScope.Project = item.ProjectID
-			if err := s.authorizeAccessScope(ctx, r, targetScope, false); err != nil {
+			if err := s.AuthorizeAccessScope(ctx, r, targetScope, false); err != nil {
 				if errors.Is(err, auth.ErrHostedIdentity) || errors.Is(err, accessstore.ErrDenied) || hubapi.IsNativeNotFound(err) {
 					clearTenantHistoryRelation(events, positions)
 					continue
@@ -254,7 +254,7 @@ func (s *Service) readTenantCollaborationEvent(ctx context.Context, record event
 }
 
 func (s *Service) readTenantCollaborationEventWithDetail(ctx context.Context, record eventstore.Event, decodeRunDetail bool) (tracker.CollaborationEvent, []byte, error) {
-	store := s.runDetailStore()
+	store := s.RunDetailStore()
 	if store == nil {
 		return tracker.CollaborationEvent{}, nil, hubapi.NativeRunEventStorageUnavailable()
 	}

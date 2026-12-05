@@ -672,7 +672,7 @@ func (s *Service) ReadModelMaintenanceFeatures() []hubmaintenance.Feature {
 			if err := hubmaintenance.RequireTenant(ctx, selected); err != nil {
 				return hubmaintenance.Outcome{}, err
 			}
-			return hubmaintenance.Outcome{Progress: s.config.ImportBackend != nil, Items: 1}, s.maintainGitHubBatches(ctx)
+			return hubmaintenance.Outcome{Progress: s.config.ImportBackend != nil, Items: 1}, s.githubImportService().MaintainBatches(ctx)
 		}},
 		s.GitHubReconciliationMaintenanceFeature(),
 		{Name: "github-webhooks", Bytes: 4 << 20, Step: func(ctx context.Context, selected hubmaintenance.Tenant, _ hubmaintenance.Budget) (hubmaintenance.Outcome, error) {

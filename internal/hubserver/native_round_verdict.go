@@ -74,13 +74,13 @@ func validRoundPublication(input progresscheck.Publication) bool {
 
 func (s *Service) publishNativeRoundVerdict(c echo.Context, scope hubscope.NativeScope, input progresscheck.Publication) error {
 	if !validRoundPublication(input) {
-		return s.nativeAPIError(c, hubapi.NativePublicInvalid("Round verdict requires the current attempt, a phase and a valid action with any required source"))
+		return s.NativeAPIError(c, hubapi.NativePublicInvalid("Round verdict requires the current attempt, a phase and a valid action with any required source"))
 	}
 	owner := nativeRoundOwner{s, scope, tracker.NativeWorkItemID(c.Param("item"))}
-	ctx := s.runDetailContext(s.contentContext(c.Request().Context()))
+	ctx := s.runDetailContext(s.ContentContext(c.Request().Context()))
 	record, err := owner.publish(ctx, input)
 	if err != nil {
-		return s.nativeAPIError(c, hubapi.ProjectRecordError(err))
+		return s.NativeAPIError(c, hubapi.ProjectRecordError(err))
 	}
 	return c.JSON(http.StatusOK, record)
 }
@@ -107,10 +107,10 @@ func (o nativeRoundOwner) load(ctx context.Context, row eventstore.Receipt) (pro
 
 func (s *Service) getNativeRoundVerdict(c echo.Context, scope hubscope.NativeScope, round string) error {
 	owner := nativeRoundOwner{s, scope, tracker.NativeWorkItemID(c.Param("item"))}
-	ctx := s.runDetailContext(s.contentContext(c.Request().Context()))
+	ctx := s.runDetailContext(s.ContentContext(c.Request().Context()))
 	repository, ok := s.config.TenantRepository.(tenantstore.SnapshotRepository)
 	if !ok {
-		return s.nativeAPIError(c, hubapi.NativeWorkItemStorageUnavailable())
+		return s.NativeAPIError(c, hubapi.NativeWorkItemStorageUnavailable())
 	}
 	var row eventstore.Receipt
 	err := repository.ReadTenantSnapshot(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
@@ -135,14 +135,14 @@ func (s *Service) getNativeRoundVerdict(c echo.Context, scope hubscope.NativeSco
 		return err
 	})
 	if err != nil {
-		return s.nativeAPIError(c, hubapi.ProjectRecordError(err))
+		return s.NativeAPIError(c, hubapi.ProjectRecordError(err))
 	}
 	if row.CommandKey == "" {
 		return c.JSON(http.StatusOK, nil)
 	}
 	record, err := owner.load(ctx, row)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSON(http.StatusOK, record)
 }

@@ -52,11 +52,11 @@ func (s *Service) listNativeIssues(c echo.Context) error {
 	scope := hubscope.NativeRequestScope(c)
 	params, err := nativeReadQuery(c)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	page, err := s.readIssues(ctx, scope, params)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	if params.Get("fields") == workpage.PickerFields {
 		return c.JSON(http.StatusOK, workpage.ProjectPickerPage(page))
@@ -77,11 +77,11 @@ func (s *Service) listNativeComments(c echo.Context) error {
 	scope := hubscope.NativeRequestScope(c)
 	params, err := nativeReadQuery(c)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	page, err := s.readComments(ctx, scope, c.Param("item"), params)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSON(http.StatusOK, page)
 }
@@ -95,11 +95,11 @@ func (s *Service) listNativeHistory(c echo.Context) error {
 	scope := hubscope.NativeRequestScope(c)
 	params, err := nativeReadQuery(c)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	page, err := s.readHistory(ctx, scope, c.Param("item"), params)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return nativeArchiveJSON(c, http.StatusOK, page)
 }

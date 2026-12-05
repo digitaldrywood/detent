@@ -88,7 +88,7 @@ func TestOperatorChangePublication(t *testing.T) {
 			snapshot := f.issue
 			snapshot.State = "Human Review"
 			snapshot.Revision++
-			revision, err := eventstore.NewContent(f.service.runDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, WorkItemID: f.issue.WorkItemID, RecordID: string(f.issue.WorkItemID), Revision: int64(snapshot.Revision)}, historyTestJSON(t, snapshot))
+			revision, err := eventstore.NewContent(f.service.RunDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, WorkItemID: f.issue.WorkItemID, RecordID: string(f.issue.WorkItemID), Revision: int64(snapshot.Revision)}, historyTestJSON(t, snapshot))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -481,7 +481,7 @@ func TestOperatorChangeCommands(t *testing.T) {
 				})
 				var stored tracker.NativeLandingReceipt
 				if err == nil {
-					stored, err = eventstore.NewContent(f.service.runDetailStore()).LandingReceipt(t.Context(), storedRow)
+					stored, err = eventstore.NewContent(f.service.RunDetailStore()).LandingReceipt(t.Context(), storedRow)
 				}
 				if err != nil || !reflect.DeepEqual(stored.Gate, receipt.Gate) {
 					t.Fatalf("bounded landing read changed canonical output: %v", err)
@@ -684,7 +684,7 @@ func TestOperatorChangeCommands(t *testing.T) {
 		version := f.publish(t, "malformed-version-source", "")
 		ctx := changeOperatorContext(t, f.service, f.token, string(f.project.OrganizationID))
 		base := operatortool.ChangeArguments{ProjectID: string(f.project.ID), ItemID: string(f.issue.WorkItemID), ChangeID: f.change.ID}
-		content := eventstore.NewContent(f.service.runDetailStore())
+		content := eventstore.NewContent(f.service.RunDetailStore())
 		ref, err := content.PreparePayload(t.Context(), f.project.OrganizationID, []byte(`["tenant content sentinel"]`))
 		if err != nil {
 			t.Fatal(err)
@@ -823,7 +823,7 @@ func TestOperatorChangeCommands(t *testing.T) {
 		}
 		insert := func(ctx context.Context, kind, versionID string, record any) {
 			t.Helper()
-			row, err := eventstore.NewContent(f.service.runDetailStore()).PrepareEvidence(ctx, eventstore.Evidence{OrganizationID: f.project.OrganizationID, ChangeID: f.change.ID, Kind: kind, VersionID: new(versionID)}, historyTestJSON(t, record))
+			row, err := eventstore.NewContent(f.service.RunDetailStore()).PrepareEvidence(ctx, eventstore.Evidence{OrganizationID: f.project.OrganizationID, ChangeID: f.change.ID, Kind: kind, VersionID: new(versionID)}, historyTestJSON(t, record))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1296,7 +1296,7 @@ func TestOperatorArtifactResults(t *testing.T) {
 				t.Fatal(err)
 			}
 			receiptRow.OrganizationID = org
-			receiptBytes, err := eventstore.NewContent(f.service.runDetailStore()).Receipt(t.Context(), receiptRow)
+			receiptBytes, err := eventstore.NewContent(f.service.RunDetailStore()).Receipt(t.Context(), receiptRow)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1488,7 +1488,7 @@ func operatorChangeLandingAttempt(t *testing.T, f changeFixture, version tracker
 	if validation {
 		data.Runtime.Validation = receipt.Gate
 	}
-	content := eventstore.NewContent(f.service.runDetailStore())
+	content := eventstore.NewContent(f.service.RunDetailStore())
 	ref, err := content.PreparePayload(t.Context(), f.project.OrganizationID, historyTestJSON(t, data))
 	if err != nil {
 		t.Fatal(err)

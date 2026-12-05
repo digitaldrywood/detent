@@ -667,7 +667,7 @@ func TestPostgresOrganizationVisibleRoutes(t *testing.T) {
 			if !stored.ResponseExpired || stored.RequestHash != original.RequestHash || stored.PayloadObjectKey != original.PayloadObjectKey || stored.PayloadSHA256 != original.PayloadSHA256 || stored.ResponseReplayUntilNs != original.ResponseReplayUntilNs {
 				t.Fatal("expired replay changed tombstone or recreated payload")
 			}
-			if _, err := eventstore.NewContent(service.runDetailStore()).Receipt(t.Context(), stored); !errors.Is(err, receiptstore.ErrExpired) {
+			if _, err := eventstore.NewContent(service.RunDetailStore()).Receipt(t.Context(), stored); !errors.Is(err, receiptstore.ErrExpired) {
 				t.Fatalf("expired content read: %v", err)
 			}
 			if _, err := r.ArchiveObjectByReference(t.Context(), originalObject.Reference); !errors.Is(err, corestore.ErrNotFound) {

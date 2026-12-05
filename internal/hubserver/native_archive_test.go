@@ -29,7 +29,7 @@ import (
 func seedArchiveIssues(t *testing.T, service *Service, scope hubscope.NativeScope, count int, state string) []tracker.NativeIssue {
 	t.Helper()
 	seedNativeFixturePolicy(t, service, string(scope.Organization)+"/"+string(scope.Project))
-	project, err := service.readProjectRecord(t.Context(), scope)
+	project, err := service.ReadProjectRecord(t.Context(), scope)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,7 +44,7 @@ func seedArchiveIssues(t *testing.T, service *Service, scope hubscope.NativeScop
 	if actor.PrincipalID == "" {
 		actor = tracker.Actor{Kind: "human", PrincipalID: "example-owner"}
 	}
-	content := eventstore.NewContent(service.runDetailStore())
+	content := eventstore.NewContent(service.RunDetailStore())
 	issues := make([]tracker.NativeIssue, 0, count)
 	for index := range count {
 		var number int64
@@ -65,7 +65,7 @@ func seedArchiveIssues(t *testing.T, service *Service, scope hubscope.NativeScop
 		if issue.Terminal {
 			issue.ClosedAt = &now
 		}
-		fields, err := service.prepareWorkItemFields(t.Context(), scope.Organization, hubrecords.WorkItemRecordPlan{Issue: issue, Create: true})
+		fields, err := service.PrepareWorkItemFields(t.Context(), scope.Organization, hubrecords.WorkItemRecordPlan{Issue: issue, Create: true})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -153,7 +153,7 @@ func TestNativeArchiveLifecycle(t *testing.T) {
 			scope := analyticsTestScope(t, f)
 			var ids []tracker.NativeWorkItemID
 			if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(r tenantstore.Reader) error {
-				if err := f.service.authorizeAccessScope(t.Context(), r, scope, false); err != nil {
+				if err := f.service.AuthorizeAccessScope(t.Context(), r, scope, false); err != nil {
 					return err
 				}
 				page, err := r.CandidatePage(t.Context(), claimstore.CandidateQuery{ProjectID: f.project.ID, Scope: string(f.project.ID), AvailableAt: f.service.config.Clock(), Limit: corestore.MaxPageSize})

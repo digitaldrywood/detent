@@ -9,7 +9,7 @@ import (
 
 func (s *Service) slackDelivery() operatorcommands.SlackDeliveryDeps {
 	deps := operatorcommands.SlackDeliveryDeps{
-		AccessRead: s.accessRead, AccessWrite: s.accessWrite, IssuePath: s.readIssueBrowserPath,
+		AccessRead: s.AccessRead, AccessWrite: s.accessWrite, IssuePath: s.readIssueBrowserPath,
 		Now: s.config.Clock, BasePath: s.hostedBase, Keyring: s.config.SecretKeys,
 		HTTPClient: s.config.SlackHTTPClient, BusyTimeout: s.config.BusyTimeout,
 		PublicURL: func() string {

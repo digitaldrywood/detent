@@ -545,7 +545,7 @@ func (f *browserHostedFixture) seedBoardDefaults(t *testing.T) {
 	for _, project := range []string{f.project, f.privateProject} {
 		projectID := tracker.ProjectID(project)
 		issues := seeded[projectID]
-		input := coreimport.CoreWorkItemImportSource{BundlePath: bundlePath, OrganizationID: organization, ProjectID: projectID, Objects: f.service.runDetailStore()}
+		input := coreimport.CoreWorkItemImportSource{BundlePath: bundlePath, OrganizationID: organization, ProjectID: projectID, Objects: f.service.RunDetailStore()}
 		if count, err := coreimport.ImportCoreWorkItems(t.Context(), f.service.database.postgres, input); err != nil || count != int64(len(issues)) {
 			t.Fatalf("historical page import count=%d error=%v", count, err)
 		}

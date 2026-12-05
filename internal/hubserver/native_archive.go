@@ -21,11 +21,11 @@ func (s *Service) restoreNativeIssue(c echo.Context) error { return s.setNativeA
 func (s *Service) setNativeArchive(c echo.Context, archived bool) error {
 	var request archiveIssueRequest
 	if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
-		return s.invalidAPIRequest(c, err)
+		return s.InvalidAPIRequest(c, err)
 	}
 	result, err := s.setNativeArchiveCommand(c.Request().Context(), hubscope.NativeRequestScope(c), c.Param("item"), request, archived)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSONBlob(http.StatusOK, result)
 }

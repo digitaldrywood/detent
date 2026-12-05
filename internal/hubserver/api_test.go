@@ -332,12 +332,12 @@ func newRetainedWorkListFixtureWith(t *testing.T, objects *memoryRunDetails) (na
 			}
 		}
 	}
-	count, err := coreimport.ImportCoreWorkItems(t.Context(), f.service.config.TenantRepository.(*postgres.Repository), coreimport.CoreWorkItemImportSource{BundlePath: source.Write(), OrganizationID: organization, ProjectID: project, Objects: f.service.runDetailStore()})
+	count, err := coreimport.ImportCoreWorkItems(t.Context(), f.service.config.TenantRepository.(*postgres.Repository), coreimport.CoreWorkItemImportSource{BundlePath: source.Write(), OrganizationID: organization, ProjectID: project, Objects: f.service.RunDetailStore()})
 	if err != nil || count != 4 {
 		t.Fatalf("retained work list import=%d error=%v", count, err)
 	}
 	descriptor := hubTestPolicy()
-	approved, err := eventstore.NewContent(f.service.runDetailStore()).PrepareProjectPolicy(t.Context(), organization, descriptor)
+	approved, err := eventstore.NewContent(f.service.RunDetailStore()).PrepareProjectPolicy(t.Context(), organization, descriptor)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -418,7 +418,7 @@ func TestWorkItemAPIUsesStableFilteredCursorsAndDetailTimeline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	payload, err := eventstore.NewContent(f.service.runDetailStore()).PrepareReceipt(t.Context(), eventstore.Receipt{OrganizationID: f.project.OrganizationID}, encoded)
+	payload, err := eventstore.NewContent(f.service.RunDetailStore()).PrepareReceipt(t.Context(), eventstore.Receipt{OrganizationID: f.project.OrganizationID}, encoded)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -722,16 +722,16 @@ func TestOperatorMutationsAreTypedAuditedAndScoped(t *testing.T) {
 		source.Add("collaboration_events", map[string]any{"id": "event_" + string(id), "project_id": project, "work_item_id": id, "sequence": 1, "type": "issue.created", "schema_version": 1, "actor_json": string(historyTestJSON(t, actor)), "data_json": string(historyTestJSON(t, tracker.CollaborationData{Revision: 1})), "event_revision": 1, "recorded_at": stamp})
 	}
 	bundle := source.Write()
-	count, err := coreimport.ImportCoreWorkItems(t.Context(), service.config.TenantRepository.(*postgres.Repository), coreimport.CoreWorkItemImportSource{BundlePath: bundle, OrganizationID: organization, ProjectID: project, Objects: service.runDetailStore()})
+	count, err := coreimport.ImportCoreWorkItems(t.Context(), service.config.TenantRepository.(*postgres.Repository), coreimport.CoreWorkItemImportSource{BundlePath: bundle, OrganizationID: organization, ProjectID: project, Objects: service.RunDetailStore()})
 	if err != nil || count != int64(2+len(automated)) {
 		t.Fatalf("retained compatible import=%d error=%v", count, err)
 	}
-	if count, err := coreimport.ImportCoreWorkItems(t.Context(), service.config.TenantRepository.(*postgres.Repository), coreimport.CoreWorkItemImportSource{BundlePath: bundle, OrganizationID: organization, ProjectID: project, Objects: service.runDetailStore()}); err != nil || count != int64(2+len(automated)) {
+	if count, err := coreimport.ImportCoreWorkItems(t.Context(), service.config.TenantRepository.(*postgres.Repository), coreimport.CoreWorkItemImportSource{BundlePath: bundle, OrganizationID: organization, ProjectID: project, Objects: service.RunDetailStore()}); err != nil || count != int64(2+len(automated)) {
 		t.Fatalf("same-source import retry=%d error=%v", count, err)
 	}
 	other := newCoreNeutralFixture(t, organization, "issues", "workflow_states", "repositories", "queue_entries", "native_comments", "collaboration_versions", "collaboration_events", "issue_dependencies", "change_content_objects", "attachments")
 	other.Add("workflow_states", map[string]any{"id": 1, "project_id": project, "detent_state": "Todo"})
-	if _, err := coreimport.ImportCoreWorkItems(t.Context(), service.config.TenantRepository.(*postgres.Repository), coreimport.CoreWorkItemImportSource{BundlePath: other.Write(), OrganizationID: organization, ProjectID: project, Objects: service.runDetailStore()}); !errors.Is(err, mutation.ErrConflict) {
+	if _, err := coreimport.ImportCoreWorkItems(t.Context(), service.config.TenantRepository.(*postgres.Repository), coreimport.CoreWorkItemImportSource{BundlePath: other.Write(), OrganizationID: organization, ProjectID: project, Objects: service.RunDetailStore()}); !errors.Is(err, mutation.ErrConflict) {
 		t.Fatalf("different core import source for the organization error=%v, want conflict", err)
 	}
 	seedHubAPIToken(t, service, "operator-token", "operator-secret-token", hubapi.APIScopeOperator)
@@ -742,7 +742,7 @@ func TestOperatorMutationsAreTypedAuditedAndScoped(t *testing.T) {
 	descriptor := hubTestPolicy()
 	descriptor.Configuration = &policy.Configuration{Behavior: json.RawMessage(`{"StateMap":{"IsMap":true,"Map":{"In Progress":"detent:in-progress","Done":"detent:done","Cancelled":"detent:cancelled","Human Review":"detent:review","Merging":"detent:merging"}}}`), Prompt: "Follow the approved workflow"}
 	descriptor = descriptor.WithID()
-	approved, err := eventstore.NewContent(service.runDetailStore()).PrepareProjectPolicy(t.Context(), organization, descriptor)
+	approved, err := eventstore.NewContent(service.RunDetailStore()).PrepareProjectPolicy(t.Context(), organization, descriptor)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -902,7 +902,7 @@ func TestOperatorMutationsAreTypedAuditedAndScoped(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		encoded, err := eventstore.NewContent(service.runDetailStore()).Receipt(t.Context(), outbound.Payload)
+		encoded, err := eventstore.NewContent(service.RunDetailStore()).Receipt(t.Context(), outbound.Payload)
 		var desired WorkflowLabelDesired
 		if err != nil || json.Unmarshal(encoded, &desired) != nil || outbound.Repository != "example-org/example-project" || outbound.IssueNumber != 1 || desired.Clear {
 			t.Fatalf("workflow/priority outbound target=%+v desired=%s error=%v", outbound, encoded, err)
@@ -1121,7 +1121,7 @@ func TestOperatorMutationsAreTypedAuditedAndScoped(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		encoded, err := eventstore.NewContent(service.runDetailStore()).Receipt(t.Context(), outbound.Payload)
+		encoded, err := eventstore.NewContent(service.RunDetailStore()).Receipt(t.Context(), outbound.Payload)
 		var desired WorkflowLabelDesired
 		if err != nil || json.Unmarshal(encoded, &desired) != nil || desired.ManagedPrefix != "detent:" || desired.Label != "detent:merging" || desired.Clear || outbound.Repository != "example-org/example-project" || outbound.IssueNumber != 1 {
 			t.Fatalf("change workflow persisted label=%s target=%+v error=%v", encoded, outbound, err)
@@ -1145,7 +1145,7 @@ func TestOperatorMutationsAreTypedAuditedAndScoped(t *testing.T) {
 				selectedPolicy.Configuration = &policy.Configuration{Behavior: json.RawMessage(`{"StateMap":{"IsMap":true,"Map":{"In Progress":"detent:in-progress","Done":"detent:done","Cancelled":"detent:cancelled","Human Review":"detent:review"}}}`), Prompt: "Follow the approved workflow"}
 				selectedPolicy = selectedPolicy.WithID()
 			}
-			revision, err := eventstore.NewContent(service.runDetailStore()).PrepareProjectPolicy(t.Context(), organization, selectedPolicy)
+			revision, err := eventstore.NewContent(service.RunDetailStore()).PrepareProjectPolicy(t.Context(), organization, selectedPolicy)
 			if err != nil {
 				t.Fatal(err)
 			}

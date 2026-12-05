@@ -63,7 +63,7 @@ func TestRunnerEventSubmissionPublishesAndRollsBackAtomically(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					event, err := eventstore.NewContent(fixture.service.runDetailStore()).PrepareEvent(t.Context(), org, raw)
+					event, err := eventstore.NewContent(fixture.service.RunDetailStore()).PrepareEvent(t.Context(), org, raw)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -234,7 +234,7 @@ func newRunnerEventFixtures(t *testing.T) (runnerPGFixture, runnerPGFixture, *po
 	f.service.database.postgres = repository
 
 	apiLog := new(bytes.Buffer)
-	localService := openLocalPostgresHubTestService(t, repository, Config{RunDetails: f.service.runDetailStore(), SecretKeys: secretTestKeys(t, "1", "1"), Logger: slog.New(slog.NewTextHandler(apiLog, nil))})
+	localService := openLocalPostgresHubTestService(t, repository, Config{RunDetails: f.service.RunDetailStore(), SecretKeys: secretTestKeys(t, "1", "1"), Logger: slog.New(slog.NewTextHandler(apiLog, nil))})
 	first := f
 	first.service = localService
 	second := seedRunnerEventTenant(t, localService, f, "org_second")

@@ -452,7 +452,7 @@ func TestHostedAPIKeyCurrentAuthority(t *testing.T) {
 									if err != nil {
 										return err
 									}
-									descriptor, err := eventstore.NewContent(f.service.runDetailStore()).ProjectPolicy(t.Context(), revision)
+									descriptor, err := eventstore.NewContent(f.service.RunDetailStore()).ProjectPolicy(t.Context(), revision)
 									expected = defaultChangeReviewPolicy(descriptor)
 									return err
 								}); err != nil {

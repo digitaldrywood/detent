@@ -66,15 +66,15 @@ func (s *Service) hostedSharedEntry(next echo.HandlerFunc) echo.HandlerFunc {
 		request := c.Request()
 		entry := s.config.Hosted.SharedEntry
 		if !cloudassert.CanonicalPath(request.URL) {
-			return s.nativeAPIError(c, hubapi.NativeNotFound())
+			return s.NativeAPIError(c, hubapi.NativeNotFound())
 		}
 		limit := hubapi.SharedEntryRequestBodyLimit(request.Method, request.URL.Path)
 		body, err := io.ReadAll(io.LimitReader(request.Body, limit+1))
 		if err != nil {
-			return s.refusedAPIError(c, http.StatusBadRequest, "invalid_request", "Request body could not be read", hubapi.APIErrorResponse{Code: "invalid_request", Message: "Request body could not be read"})
+			return s.RefusedAPIError(c, http.StatusBadRequest, "invalid_request", "Request body could not be read", hubapi.APIErrorResponse{Code: "invalid_request", Message: "Request body could not be read"})
 		}
 		if int64(len(body)) > limit {
-			return s.refusedAPIError(c, http.StatusRequestEntityTooLarge, "payload_too_large", "Request body is too large", hubapi.APIErrorResponse{Code: "payload_too_large", Message: "Request body is too large"})
+			return s.RefusedAPIError(c, http.StatusRequestEntityTooLarge, "payload_too_large", "Request body is too large", hubapi.APIErrorResponse{Code: "payload_too_large", Message: "Request body is too large"})
 		}
 		request.Body = io.NopCloser(bytes.NewReader(body))
 		claims, err := entry.Verifier().Verify(request.Header.Get(cloudassert.Header), request.Method, request.URL.RequestURI(), body)
@@ -103,18 +103,18 @@ func (s *Service) hostedSharedEntry(next echo.HandlerFunc) echo.HandlerFunc {
 			path = strings.TrimPrefix(path, "/"+first)
 			c.Set("readable_organization_slug", first)
 		default:
-			return s.nativeAPIError(c, hubapi.NativeNotFound())
+			return s.NativeAPIError(c, hubapi.NativeNotFound())
 		}
 		if path != request.URL.Path {
 			if strings.HasPrefix(path, "/organizations/") || strings.HasPrefix(path, "/internal/") || hostedSharedEntryRoutes[path] {
-				return s.nativeAPIError(c, hubapi.NativeNotFound())
+				return s.NativeAPIError(c, hubapi.NativeNotFound())
 			}
 			request.URL.Path, request.URL.RawPath = path, ""
 		}
 		internal := strings.HasPrefix(path, "/internal/")
 		keyInternal := claims.Kind == cloudassert.KindKey && (path == "/internal/v1/keys/catalog" || path == "/internal/v1/keys/call")
 		if internal != (claims.Kind == cloudassert.KindService || keyInternal) {
-			return s.nativeAPIError(c, hubapi.NativeNotFound())
+			return s.NativeAPIError(c, hubapi.NativeNotFound())
 		}
 		c.Set(hostedSharedClaimsKey, claims)
 		if claims.Kind == cloudassert.KindKey && claims.Key != nil && !bearer {
@@ -135,14 +135,14 @@ func (s *Service) hostedSharedAccess(next echo.HandlerFunc) echo.HandlerFunc {
 	return func(c echo.Context) error {
 		claims, ok := hostedSharedClaims(c)
 		if !ok {
-			return s.nativeAPIError(c, hubapi.NativeNotFound())
+			return s.NativeAPIError(c, hubapi.NativeNotFound())
 		}
 		request := c.Request()
 		path := request.URL.Path
 		healthProbe := claims.Kind == cloudassert.KindService && request.Method == http.MethodPost && path == "/internal/v1/health"
 		if !healthProbe {
 			if err := s.syncOrganizationSlug(request.Context(), claims.OrganizationSlug); err != nil {
-				return s.nativeAPIError(c, err)
+				return s.NativeAPIError(c, err)
 			}
 		}
 		if claims.Kind == cloudassert.KindKey {
@@ -248,7 +248,7 @@ type hostedSharedBillingQuery struct {
 
 func (s *Service) hostedSharedBillingBinding(c echo.Context) error {
 	if claims, ok := hostedSharedClaims(c); !ok || claims.Kind != cloudassert.KindService {
-		return s.nativeAPIError(c, hubapi.NativeNotFound())
+		return s.NativeAPIError(c, hubapi.NativeNotFound())
 	}
 	ctx := c.Request().Context()
 	cfg := s.hostedBillingConfig()
@@ -272,7 +272,7 @@ func (s *Service) hostedSharedBillingBinding(c echo.Context) error {
 		result.CustomerID = binding.CustomerID
 		var query hostedSharedBillingQuery
 		if err := hubapi.DecodeAPIJSON(c, &query); err != nil {
-			return s.invalidAPIRequest(c, err)
+			return s.InvalidAPIRequest(c, err)
 		}
 		if query.Reconcile && binding.CustomerID != "" && s.billing != nil {
 			s.billing.mu.Lock()
@@ -319,19 +319,19 @@ type hostedSharedBillingEventRequest struct {
 
 func (s *Service) hostedSharedBillingEvent(c echo.Context) error {
 	if claims, ok := hostedSharedClaims(c); !ok || claims.Kind != cloudassert.KindService {
-		return s.nativeAPIError(c, hubapi.NativeNotFound())
+		return s.NativeAPIError(c, hubapi.NativeNotFound())
 	}
 	cfg := s.hostedBillingConfig()
 	var request hostedSharedBillingEventRequest
 	if err := hubapi.DecodeAPIJSON(c, &request); err != nil || cfg == nil || !strings.HasPrefix(request.EventID, "evt_") || !hostedplans.SafeID(request.EventID) || request.EventType == "" || len(request.EventType) > 128 {
-		return s.invalidAPIRequest(c, errors.New("invalid billing event"))
+		return s.InvalidAPIRequest(c, errors.New("invalid billing event"))
 	}
 	binding, err := hubapi.FeatureResult(s.database.plansService().BillingBinding(c.Request().Context(), cfg))
 	if err != nil && !errors.Is(err, hostedplans.ErrBillingUnbound) {
-		return s.nativeAPIError(c, hubscope.OperatorAuthorizationError(err))
+		return s.NativeAPIError(c, hubscope.OperatorAuthorizationError(err))
 	}
 	if err != nil || binding.CustomerID != request.CustomerID {
-		return s.refusedAPIError(c, http.StatusConflict, "customer_mismatch", "The event customer is not bound to this organization", hubapi.APIErrorResponse{Code: "customer_mismatch", Message: "The event customer is not bound to this organization"})
+		return s.RefusedAPIError(c, http.StatusConflict, "customer_mismatch", "The event customer is not bound to this organization", hubapi.APIErrorResponse{Code: "customer_mismatch", Message: "The event customer is not bound to this organization"})
 	}
 	err = hubapi.FromFeatureError(s.database.plansService().WriteBillingTenant(c.Request().Context(), func(writer tenantstore.Writer) error {
 		_, err := writer.CreateBillingEvent(c.Request().Context(), billingstore.Event{OrganizationID: s.database.hostedOrganization, ID: request.EventID, Type: request.EventType, ReceivedAt: s.config.Clock().UTC()})
@@ -359,7 +359,7 @@ type hostedSharedOwner struct {
 func (s *Service) bootstrapHostedSharedOwner(c echo.Context) error {
 	claims, ok := hostedSharedClaims(c)
 	if !ok || claims.Kind != cloudassert.KindService {
-		return s.nativeAPIError(c, hubapi.NativeNotFound())
+		return s.NativeAPIError(c, hubapi.NativeNotFound())
 	}
 	var request hostedSharedOwner
 	name := ""
@@ -367,22 +367,22 @@ func (s *Service) bootstrapHostedSharedOwner(c echo.Context) error {
 		name = strings.TrimSpace(request.OrganizationName)
 	}
 	if claims.Subject == "" || claims.Email == "" || name == "" || len(name) > 120 {
-		return s.invalidAPIRequest(c, errors.New("invalid owner bootstrap"))
+		return s.InvalidAPIRequest(c, errors.New("invalid owner bootstrap"))
 	}
 	ctx := c.Request().Context()
 	provider, err := s.hostedProviderOrganization(ctx)
 	if err != nil && !errors.Is(hubscope.OperatorAuthorizationError(err), operatortool.ErrAccessDenied) {
-		return s.nativeAPIError(c, hubscope.OperatorAuthorizationError(err))
+		return s.NativeAPIError(c, hubscope.OperatorAuthorizationError(err))
 	}
 	if err != nil || provider == "" {
-		return s.refusedAPIError(c, http.StatusConflict, "unallocated", "The tenant has no provider organization", hubapi.APIErrorResponse{Code: "unallocated", Message: "The tenant has no provider organization"})
+		return s.RefusedAPIError(c, http.StatusConflict, "unallocated", "The tenant has no provider organization", hubapi.APIErrorResponse{Code: "unallocated", Message: "The tenant has no provider organization"})
 	}
 	membership, err := s.hostedMembership(ctx, &auth.HostedIdentity{Subject: claims.Subject, OrganizationID: provider})
 	if err != nil && !errors.Is(hubscope.OperatorAuthorizationError(err), operatortool.ErrAccessDenied) {
-		return s.nativeAPIError(c, hubscope.OperatorAuthorizationError(err))
+		return s.NativeAPIError(c, hubscope.OperatorAuthorizationError(err))
 	}
 	if err != nil || membership.Role.Slug != "owner" {
-		return s.refusedAPIError(c, http.StatusForbidden, "owner_unverified", "The provider does not report this identity as an owner", hubapi.APIErrorResponse{Code: "owner_unverified", Message: "The provider does not report this identity as an owner"})
+		return s.RefusedAPIError(c, http.StatusForbidden, "owner_unverified", "The provider does not report this identity as an owner", hubapi.APIErrorResponse{Code: "owner_unverified", Message: "The provider does not report this identity as an owner"})
 	}
 	if s.config.TenantRepository == nil {
 		return s.internalAPIError(c, "bootstrap_unavailable", "Owner bootstrap is unavailable", hubapi.NativeRunEventStorageUnavailable())
@@ -390,23 +390,23 @@ func (s *Service) bootstrapHostedSharedOwner(c echo.Context) error {
 	identity := auth.Identity{Subject: claims.Subject, Email: claims.Email, EmailVerified: true}
 	var prepared accessMemberPreparation
 	var members []accessstore.Member
-	err = s.accessRead(ctx, s.accessOrganization(), func(r tenantstore.Reader) error {
+	err = s.AccessRead(ctx, s.accessOrganization(), func(r tenantstore.Reader) error {
 		var err error
 		members, err = r.AccessMembers(ctx, "", 2)
 		return err
 	})
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	if len(members) > 0 {
 		if len(members) == 1 && members[0].UserID == claims.Subject && members[0].Role == "owner" && members[0].Active {
 			return c.NoContent(http.StatusNoContent)
 		}
-		return s.refusedAPIError(c, http.StatusConflict, "already_bootstrapped", "This organization already has members", hubapi.APIErrorResponse{Code: "already_bootstrapped", Message: "This organization already has members"})
+		return s.RefusedAPIError(c, http.StatusConflict, "already_bootstrapped", "This organization already has members", hubapi.APIErrorResponse{Code: "already_bootstrapped", Message: "This organization already has members"})
 	}
 	prepared, err = s.prepareAccessMember(ctx, identity)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	err = s.config.TenantRepository.WriteTenant(ctx, tracker.OrganizationID(s.config.Hosted.OrganizationID), corestore.Serving, func(w tenantstore.Writer) error {
 		if err := w.LockAccessOrganization(ctx); err != nil {
@@ -431,13 +431,13 @@ func (s *Service) bootstrapHostedSharedOwner(c echo.Context) error {
 		return w.UpdateAccessOrganizationName(ctx, name)
 	})
 	if errors.Is(err, tenantauth.ErrUnavailable) {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	if errors.Is(err, errHostedOwnerAlreadyBootstrapped) {
-		return s.refusedAPIError(c, http.StatusConflict, "already_bootstrapped", "This organization already has members", hubapi.APIErrorResponse{Code: "already_bootstrapped", Message: "This organization already has members"})
+		return s.RefusedAPIError(c, http.StatusConflict, "already_bootstrapped", "This organization already has members", hubapi.APIErrorResponse{Code: "already_bootstrapped", Message: "This organization already has members"})
 	}
 	if err != nil {
-		return s.nativeAPIError(c, hubscope.OperatorAuthorizationError(err))
+		return s.NativeAPIError(c, hubscope.OperatorAuthorizationError(err))
 	}
 	return c.NoContent(http.StatusNoContent)
 }
@@ -448,17 +448,17 @@ type hostedSharedRevocation struct {
 
 func (s *Service) revokeHostedSharedSessions(c echo.Context) error {
 	if claims, ok := hostedSharedClaims(c); !ok || claims.Kind != cloudassert.KindService {
-		return s.nativeAPIError(c, hubapi.NativeNotFound())
+		return s.NativeAPIError(c, hubapi.NativeNotFound())
 	}
 	var request hostedSharedRevocation
 	if err := hubapi.DecodeAPIJSON(c, &request); err != nil || len(request.Bindings) == 0 || len(request.Bindings) > 100 {
-		return s.invalidAPIRequest(c, errors.New("invalid revocation"))
+		return s.InvalidAPIRequest(c, errors.New("invalid revocation"))
 	}
 	ctx := c.Request().Context()
 	now := hubapi.FormatHubTime(s.config.Clock())
 	for _, binding := range request.Bindings {
 		if len(binding) != 64 {
-			return s.invalidAPIRequest(c, errors.New("invalid binding"))
+			return s.InvalidAPIRequest(c, errors.New("invalid binding"))
 		}
 		if err := s.revokeHostedSharedBinding(ctx, binding, now); err != nil {
 			return s.internalAPIError(c, "revocation_unavailable", "Sessions could not be revoked", err)
@@ -484,7 +484,7 @@ func (s *Service) revokeHostedSharedBinding(ctx context.Context, binding, now st
 
 func (s *Service) acceptHostedSharedInvitation(c echo.Context) error {
 	claims, ok := hostedSharedClaims(c)
-	return s.accessInvitesService().AcceptHTTP(c, claims, ok, accessinvites.HTTPOptions{Error: func(c echo.Context, err error) error { return s.nativeAPIError(c, hubapi.FromFeatureError(err)) }, Invalid: s.invalidAPIRequest, Refuse: func(c echo.Context, status int, code, message string, response any) error {
-		return s.refusedAPIError(c, status, code, message, response)
+	return s.accessInvitesService().AcceptHTTP(c, claims, ok, accessinvites.HTTPOptions{Error: func(c echo.Context, err error) error { return s.NativeAPIError(c, hubapi.FromFeatureError(err)) }, Invalid: s.InvalidAPIRequest, Refuse: func(c echo.Context, status int, code, message string, response any) error {
+		return s.RefusedAPIError(c, status, code, message, response)
 	}})
 }

@@ -77,7 +77,7 @@ func TestCloudVisualReferenceWrites(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		current, err := f.service.hydrateCanonicalWorkItemRecord(t.Context(), row, version)
+		current, err := f.service.HydrateCanonicalWorkItemRecord(t.Context(), row, version)
 		if err != nil {
 			t.Fatal(err)
 		}

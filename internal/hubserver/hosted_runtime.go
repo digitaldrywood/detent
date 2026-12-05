@@ -23,8 +23,8 @@ func (s *Service) hostedPlansHTTPDeps() hostedplans.HTTPDeps {
 		Logger:         func() *slog.Logger { return s.config.Logger },
 		Now:            func() time.Time { return s.config.Clock() },
 		RuntimeMu:      &s.runtimeMu,
-		Error:          func(c echo.Context, err error) error { return s.nativeAPIError(c, err) },
-		InvalidRequest: s.invalidAPIRequest,
+		Error:          func(c echo.Context, err error) error { return s.NativeAPIError(c, err) },
+		InvalidRequest: s.InvalidAPIRequest,
 		JSONError:      s.hostedJSONError,
 		Administrator: func(c echo.Context) (string, error) {
 			credential, err := s.hostedAdministrator(c)

@@ -237,7 +237,7 @@ func TestLocalAppAuthentication(t *testing.T) {
 		}
 		for _, identity := range []struct{ id, token string }{{bootstrapTokenID, testHubAdminToken}, {other.ID, other.Token}} {
 			var before, after accessstore.Member
-			if err := f.service.accessRead(t.Context(), f.project.OrganizationID, func(r tenantstore.Reader) error {
+			if err := f.service.AccessRead(t.Context(), f.project.OrganizationID, func(r tenantstore.Reader) error {
 				var err error
 				before, err = r.AccessMember(t.Context(), "local_"+identity.id)
 				return err
@@ -248,7 +248,7 @@ func TestLocalAppAuthentication(t *testing.T) {
 				t.Fatalf("local administrator membership = %+v", before)
 			}
 			request(identity.token, http.MethodPut, base+"/work-view-preference", `{"query":"view=list"}`)
-			if err := f.service.accessRead(t.Context(), f.project.OrganizationID, func(r tenantstore.Reader) error {
+			if err := f.service.AccessRead(t.Context(), f.project.OrganizationID, func(r tenantstore.Reader) error {
 				var err error
 				after, err = r.AccessMember(t.Context(), "local_"+identity.id)
 				return err

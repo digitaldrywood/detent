@@ -250,7 +250,7 @@ func seedScaleSoakAttempts(t *testing.T, seed *scaleSoakSeed, config scaleSoakCo
 			if err != nil {
 				t.Fatal(err)
 			}
-			history, err := eventstore.NewContent(seed.service.runDetailStore()).PrepareEvent(t.Context(), item.OrganizationID, raw)
+			history, err := eventstore.NewContent(seed.service.RunDetailStore()).PrepareEvent(t.Context(), item.OrganizationID, raw)
 			if err != nil {
 				t.Fatal(err)
 			}

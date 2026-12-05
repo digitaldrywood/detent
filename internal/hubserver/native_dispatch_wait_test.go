@@ -641,13 +641,13 @@ func prepareDispatchIssuesFixture(t *testing.T, f nativeFixture, requests []trac
 	}
 	prepared := make([]preparedIssue, 0, len(requests))
 	issues := make([]tracker.NativeIssue, 0, len(requests))
-	content := eventstore.NewContent(f.service.runDetailStore())
+	content := eventstore.NewContent(f.service.RunDetailStore())
 	for index, request := range requests {
 		plan, err := f.service.planWorkItemRecord(t.Context(), scope, hubrecords.WorkItemRecordPlan{Project: project, Issue: tracker.NativeIssue{NativeReference: tracker.NativeReference{Number: index + 1}}}, request)
 		if err != nil {
 			t.Fatal(err)
 		}
-		fields, err := f.service.prepareWorkItemFields(t.Context(), scope.Organization, plan)
+		fields, err := f.service.PrepareWorkItemFields(t.Context(), scope.Organization, plan)
 		if err != nil {
 			t.Fatal(err)
 		}

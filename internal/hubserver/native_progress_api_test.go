@@ -489,7 +489,7 @@ func TestNativeProgressRequestReplayAndFencing(t *testing.T) {
 				actor := scope.Actor()
 				actor.Kind, actor.Agent = "machine", "progress-check"
 				incidentScope.SourceActor = &actor
-				raw, err := f.service.createNativeIssueCommand(t.Context(), incidentScope, tracker.CreateIssue{
+				raw, err := f.service.CreateNativeIssueCommand(t.Context(), incidentScope, tracker.CreateIssue{
 					Mutation: tracker.Mutation{IdempotencyKey: "legacy-incident"}, Title: "Backend protocol unavailable", Body: issueContractTestSections, State: "Backlog",
 					Provenance: &tracker.Provenance{Provider: "progress-check", ExternalID: defectKey},
 				})
@@ -853,7 +853,7 @@ func TestNativeTerminalProgressPublication(t *testing.T) {
 					var version tracker.ChangeVersion
 					decodeHubResponse(t, response, &version)
 					payload := tracker.NativeLandingReceipt{ChangeID: change.ID, VersionID: version.ID, HeadSHA: version.HeadSHA, MergeSHA: strings.Repeat("d", 40), BaseRef: "develop", Landed: true, ObservedAt: fixture.now}
-					row, err := eventstore.NewContent(fixture.service.runDetailStore()).PrepareLandingReceipt(t.Context(), eventstore.LandingReceipt{OrganizationID: fixture.project.OrganizationID, AttemptID: attemptID, VersionID: version.ID, Repository: version.Repository, BaseRef: payload.BaseRef}, payload)
+					row, err := eventstore.NewContent(fixture.service.RunDetailStore()).PrepareLandingReceipt(t.Context(), eventstore.LandingReceipt{OrganizationID: fixture.project.OrganizationID, AttemptID: attemptID, VersionID: version.ID, Repository: version.Repository, BaseRef: payload.BaseRef}, payload)
 					if err != nil {
 						t.Fatal(err)
 					}

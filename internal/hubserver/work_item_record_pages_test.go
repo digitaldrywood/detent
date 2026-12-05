@@ -75,8 +75,8 @@ func TestCommentPagesPreserveOrderingAndEdits(t *testing.T) {
 	repository, _ := projectRecordPostgresWithAdmin(t, 3)
 	objects := &pageObjectProbe{DetailStore: &memoryRunDetails{}, t: t, repository: repository}
 	service := openLocalPostgresHubTestService(t, repository, Config{RunDetails: hubmaintenance.LimitDetails(objects)})
-	service.echo.GET(hubapi.NativeBase+"/work-items/:item/relationships", service.GetWorkItemRelationships, service.requireNativeScope(hubapi.APIScopeWorker, hubapi.APIScopeOperator))
-	service.echo.GET(hubapi.NativeBase+"/work-items/:item/references", service.GetWorkItemReferences, service.requireNativeScope(hubapi.APIScopeWorker, hubapi.APIScopeOperator))
+	service.echo.GET(hubapi.NativeBase+"/work-items/:item/relationships", service.GetWorkItemRelationships, service.RequireNativeScope(hubapi.APIScopeWorker, hubapi.APIScopeOperator))
+	service.echo.GET(hubapi.NativeBase+"/work-items/:item/references", service.GetWorkItemReferences, service.RequireNativeScope(hubapi.APIScopeWorker, hubapi.APIScopeOperator))
 	for _, name := range []string{"First organization", "Second organization"} {
 		objects.forbidden = false
 		org, err := service.createNativeOrganizationFor(t.Context(), name)
@@ -282,7 +282,7 @@ func TestCommentPagesPreserveOrderingAndEdits(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				event, err := eventstore.NewContent(service.runDetailStore()).PrepareEvent(t.Context(), org.ID, eventRaw)
+				event, err := eventstore.NewContent(service.RunDetailStore()).PrepareEvent(t.Context(), org.ID, eventRaw)
 				if err != nil {
 					t.Fatal(err)
 				}

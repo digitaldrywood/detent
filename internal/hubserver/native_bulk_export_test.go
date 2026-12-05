@@ -234,7 +234,7 @@ func seedExportComment(t *testing.T, repository tenantstore.Repository, service 
 	if err != nil {
 		t.Fatal(err)
 	}
-	version, err := eventstore.NewContent(service.runDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: comment.OrganizationID, ProjectID: project, WorkItemID: item, RecordID: comment.ID, Revision: 1}, raw)
+	version, err := eventstore.NewContent(service.RunDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: comment.OrganizationID, ProjectID: project, WorkItemID: item, RecordID: comment.ID, Revision: 1}, raw)
 	if err != nil {
 		t.Fatal(err)
 	}

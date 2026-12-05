@@ -62,7 +62,7 @@ func (p tenantProjectParticipants) CreateProject(ctx context.Context, w tenantst
 	if err := w.InitializeProjectAccess(ctx, record.Core.ID, actor.CredentialID); err != nil {
 		return err
 	}
-	if err := s.applyRunnerTenantUsage(ctx, w, now, "project-create/"+string(record.Core.ID), false, false); err != nil {
+	if err := s.ApplyRunnerTenantUsage(ctx, w, now, "project-create/"+string(record.Core.ID), false, false); err != nil {
 		return err
 	}
 	audit := actor.Audit
@@ -85,7 +85,7 @@ func (p tenantProjectParticipants) UpdateProject(ctx context.Context, w tenantst
 			return err
 		}
 	}
-	if err := s.applyRunnerTenantUsage(ctx, w, now, "project-update/"+string(after.Core.ID)+"/"+strconv.FormatInt(after.Settings.Revision, 10), false, false); err != nil {
+	if err := s.ApplyRunnerTenantUsage(ctx, w, now, "project-update/"+string(after.Core.ID)+"/"+strconv.FormatInt(after.Settings.Revision, 10), false, false); err != nil {
 		return err
 	}
 	audit := actor.Audit
@@ -108,7 +108,7 @@ func (p tenantProjectParticipants) RetireProject(ctx context.Context, w tenantst
 			return err
 		}
 	}
-	if err := s.applyRunnerTenantUsage(ctx, w, now, "project-retire/"+string(record.Core.ID)+"/"+strconv.FormatInt(record.Settings.Revision, 10), false, false); err != nil {
+	if err := s.ApplyRunnerTenantUsage(ctx, w, now, "project-retire/"+string(record.Core.ID)+"/"+strconv.FormatInt(record.Settings.Revision, 10), false, false); err != nil {
 		return err
 	}
 	cleaner, ok := w.(accessstore.ProjectAccessCleaner)

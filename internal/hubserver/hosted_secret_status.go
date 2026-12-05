@@ -31,13 +31,13 @@ func (s *Service) hostedSecretStatus(c echo.Context) error {
 		var err error
 		limit, err = strconv.Atoi(raw)
 		if err != nil || limit < 1 || limit > 200 {
-			return s.nativeAPIError(c, hubapi.NativePublicInvalid("Invalid secret status page limit"))
+			return s.NativeAPIError(c, hubapi.NativePublicInvalid("Invalid secret status page limit"))
 		}
 	}
 	ctx := c.Request().Context()
 	status := HostedSecretStatus{OrganizationID: scope.Organization, Counts: []SecretVersionCount{}, Problems: []SecretRowProblem{}}
 	err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		if err := s.authorizeAccessScope(ctx, r, scope, false); err != nil {
+		if err := s.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 			return err
 		}
 		rows, err := r.AccessSecrets(ctx, tracker.ProjectID(c.QueryParam("after_project")), c.QueryParam("after_kind"), limit)
@@ -69,7 +69,7 @@ func (s *Service) hostedSecretStatus(c echo.Context) error {
 		return nil
 	})
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSON(http.StatusOK, status)
 }
@@ -79,12 +79,12 @@ func (s *Service) hostedSecretStatusAuthority(next echo.HandlerFunc) echo.Handle
 		credential, status, err := s.authenticateAPIRequest(c)
 		if err != nil {
 			if status >= http.StatusInternalServerError {
-				return s.nativeAPIError(c, err)
+				return s.NativeAPIError(c, err)
 			}
-			return s.refusedAPIError(c, status, "unauthorized", "Valid scoped API token is required", nil)
+			return s.RefusedAPIError(c, status, "unauthorized", "Valid scoped API token is required", nil)
 		}
 		if credential.Scope != hubapi.APIScopeAdmin || credential.Hosted != nil && credential.HostedRole != "owner" && credential.HostedRole != "admin" {
-			return s.nativeAPIError(c, hubapi.NativeNotFound())
+			return s.NativeAPIError(c, hubapi.NativeNotFound())
 		}
 		c.Set("native_scope", hubscope.NativeScope{Organization: tracker.OrganizationID(c.Param("organization")), Credential: credential, RequireHostedAdmin: true})
 		c.Response().Header().Set("Cache-Control", "no-store")

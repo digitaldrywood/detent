@@ -298,11 +298,11 @@ func TestHostedMetadataExcludesCustomerContent(t *testing.T) {
 	organization := service.accessOrganization()
 	at := expectedActivity.Add(-500 * time.Millisecond)
 	issue := tracker.NativeIssue{NativeReference: tracker.NativeReference{OrganizationID: organization, ProjectID: project.Core.ID, WorkItemID: "wi_metadata", Number: 1, Revision: 1}, State: "Todo", Title: sentinel, Body: sentinel, WebURL: "https://private.example.test/" + sentinel, CreatedAt: at, UpdatedAt: at, LastActivityAt: at}
-	fields, err := service.prepareWorkItemFields(t.Context(), organization, hubrecords.WorkItemRecordPlan{Issue: issue, Create: true})
+	fields, err := service.PrepareWorkItemFields(t.Context(), organization, hubrecords.WorkItemRecordPlan{Issue: issue, Create: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	content := eventstore.NewContent(service.runDetailStore())
+	content := eventstore.NewContent(service.RunDetailStore())
 	version, err := content.PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: organization, ProjectID: project.Core.ID, WorkItemID: issue.WorkItemID, RecordID: string(issue.WorkItemID), Revision: 1}, historyTestJSON(t, issue))
 	if err != nil {
 		t.Fatal(err)

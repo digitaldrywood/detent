@@ -149,11 +149,11 @@ func TestIssuePageFactsUseTypedPostgresOwners(t *testing.T) {
 			}
 		}
 		reporter := hubscope.NativeScope{Organization: fixture.project.OrganizationID, Project: fixture.project.ID, SourceActor: &issue.Actor, Credential: hubapi.APICredential{HostedRole: "reporter"}}
-		if _, _, err := fixture.service.readWorkItemRecord(t.Context(), reporter, string(issue.WorkItemID)); err != nil {
+		if _, _, err := fixture.service.ReadWorkItemRecord(t.Context(), reporter, string(issue.WorkItemID)); err != nil {
 			t.Fatalf("filer denied own item: %v", err)
 		}
 		reporter.SourceActor = &tracker.Actor{Kind: "human", PrincipalID: "another-actor"}
-		_, _, err := fixture.service.readWorkItemRecord(t.Context(), reporter, string(issue.WorkItemID))
+		_, _, err := fixture.service.ReadWorkItemRecord(t.Context(), reporter, string(issue.WorkItemID))
 		var denied *hubapi.NativeError
 		if !errors.As(err, &denied) || denied.Status != http.StatusNotFound {
 			t.Fatalf("foreign reporter item authorization=%v want not found", err)
@@ -174,7 +174,7 @@ func TestBlockerHistoryUsesTypedPostgresFacts(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			record, err := eventstore.NewContent(f.service.runDetailStore()).PrepareEvent(t.Context(), f.project.OrganizationID, raw)
+			record, err := eventstore.NewContent(f.service.RunDetailStore()).PrepareEvent(t.Context(), f.project.OrganizationID, raw)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -304,7 +304,7 @@ func TestIssuePageHistoryReadsPastStorageConversionBudget(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				record, err := eventstore.NewContent(f.service.runDetailStore()).PrepareEvent(t.Context(), f.project.OrganizationID, raw)
+				record, err := eventstore.NewContent(f.service.RunDetailStore()).PrepareEvent(t.Context(), f.project.OrganizationID, raw)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -437,7 +437,7 @@ func assertIssuePageNotificationParticipants(t *testing.T, f nativeFixture, issu
 		if err != nil {
 			t.Fatal(err)
 		}
-		record, err := eventstore.NewContent(f.service.runDetailStore()).PrepareEvent(t.Context(), f.project.OrganizationID, raw)
+		record, err := eventstore.NewContent(f.service.RunDetailStore()).PrepareEvent(t.Context(), f.project.OrganizationID, raw)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -547,7 +547,7 @@ func TestBlockerHistoryUsesTypedPageFacts(t *testing.T) {
 				source.Add("collaboration_events", fields)
 				source.Set("issues", map[string]string{"native_id": item}, map[string]any{"event_sequence": 3})
 			}
-			count, err := coreimport.ImportCoreWorkItems(t.Context(), f.service.database.postgres, coreimport.CoreWorkItemImportSource{BundlePath: source.Write(), OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, Objects: f.service.runDetailStore()})
+			count, err := coreimport.ImportCoreWorkItems(t.Context(), f.service.database.postgres, coreimport.CoreWorkItemImportSource{BundlePath: source.Write(), OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, Objects: f.service.RunDetailStore()})
 			if err != nil || count != 2 {
 				t.Fatalf("historical blocker source import count=%d error=%v", count, err)
 			}
@@ -632,7 +632,7 @@ func TestIssuePagePullRequestBackfill(t *testing.T) {
 				input := changeTestInput()
 				input.Repository = "https://github.com/example-org/example-project"
 				input.External = &tracker.ChangeExternalReference{Provider: "github", ID: fmt.Sprint(canonicalNumber), URL: fmt.Sprintf("https://github.com/example-org/example-project/pull/%d", canonicalNumber)}
-				content := eventstore.NewContent(f.service.runDetailStore())
+				content := eventstore.NewContent(f.service.RunDetailStore())
 				source, err := content.PrepareSourceBundle(t.Context(), f.project.OrganizationID, changeTestSource(t, &input))
 				if err != nil {
 					t.Fatal(err)
@@ -834,7 +834,7 @@ func TestIssuePagePullRequestBackfill(t *testing.T) {
 					}); err != nil {
 						t.Fatal(err)
 					}
-					card, err := viewstore.NewContent(f.service.runDetailStore()).BoardRecord(t.Context(), board)
+					card, err := viewstore.NewContent(f.service.RunDetailStore()).BoardRecord(t.Context(), board)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -911,7 +911,7 @@ func TestLegacyPageEventsReadPastConversionBudget(t *testing.T) {
 		}
 		source.Set("issues", map[string]string{"native_id": item}, map[string]any{"event_sequence": 3 + 3*(storageConversionRows+3), "workflow_state_id": 2})
 	}
-	input := coreimport.CoreWorkItemImportSource{BundlePath: source.Write(), OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, Objects: f.service.runDetailStore()}
+	input := coreimport.CoreWorkItemImportSource{BundlePath: source.Write(), OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, Objects: f.service.RunDetailStore()}
 	if count, err := coreimport.ImportCoreWorkItems(t.Context(), f.service.database.postgres, input); err != nil || count != 2 {
 		t.Fatalf("past-budget historical source import count=%d error=%v", count, err)
 	}
@@ -927,7 +927,7 @@ func TestLegacyPageEventsReadPastConversionBudget(t *testing.T) {
 				t.Fatalf("late historical edits lost ownership: %+v", linked)
 			}
 			if itemIndex == 0 {
-				snapshot, err := eventstore.NewContent(f.service.runDetailStore()).LinkedIssueSnapshot(t.Context(), f.project.OrganizationID, eventstore.Reference(linked.SnapshotObjectKey, linked.SnapshotSHA256, linked.SnapshotBytes, linked.SnapshotContentBytes))
+				snapshot, err := eventstore.NewContent(f.service.RunDetailStore()).LinkedIssueSnapshot(t.Context(), f.project.OrganizationID, eventstore.Reference(linked.SnapshotObjectKey, linked.SnapshotSHA256, linked.SnapshotBytes, linked.SnapshotContentBytes))
 				if err != nil || snapshot.URL != linked.URL || snapshot.Title != "Historical source title" || snapshot.Body != "Historical source body" {
 					t.Fatalf("historical snapshot lost: %+v error=%v", snapshot, err)
 				}
@@ -1063,7 +1063,7 @@ func TestLegacyPageEventsReadPastConversionBudget(t *testing.T) {
 	issue := readWorkItem(t, f, id, "")
 	body := "Current native body" + issueContractTestSections
 	snapshot := tracker.GitHubIssueSnapshot{URL: "https://github.com/example-org/example-project/issues/2", Title: "Newer source title", Body: "Newer source body", Provenance: tracker.Provenance{Provider: "github", ExternalID: "newer-source", AuthorID: "source-author", CreatedAt: closed, UpdatedAt: closed.Add(time.Hour), ObservedAt: closed.Add(time.Hour)}}
-	ref, err := eventstore.NewContent(f.service.runDetailStore()).PrepareLinkedIssueSnapshot(t.Context(), f.project.OrganizationID, snapshot)
+	ref, err := eventstore.NewContent(f.service.RunDetailStore()).PrepareLinkedIssueSnapshot(t.Context(), f.project.OrganizationID, snapshot)
 	if err != nil {
 		t.Fatal(err)
 	}

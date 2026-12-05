@@ -98,7 +98,7 @@ func TestHostedChangePolicyAuthorization(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			stored, err := eventstore.NewContent(f.service.runDetailStore()).ReviewPolicy(t.Context(), record)
+			stored, err := eventstore.NewContent(f.service.RunDetailStore()).ReviewPolicy(t.Context(), record)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -414,7 +414,7 @@ func TestHostedChangePolicyRevocation(t *testing.T) {
 				}); err != nil {
 					t.Fatal(err)
 				}
-				stored, err := eventstore.NewContent(f.service.runDetailStore()).ReviewPolicy(t.Context(), record)
+				stored, err := eventstore.NewContent(f.service.RunDetailStore()).ReviewPolicy(t.Context(), record)
 				if err != nil {
 					t.Fatal(err)
 				}

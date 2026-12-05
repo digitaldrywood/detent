@@ -67,7 +67,7 @@ func (s *Service) IntegrationScope(ctx context.Context, organization tracker.Org
 		Organization:     organization,
 		Project:          project,
 		Credential:       hubapi.APICredential{ID: "github", Scope: hubapi.APIScopeAdmin},
-		SourceActor:      s.deps.NativeIntegrationActor("github"),
+		SourceActor:      nativeIntegrationActor("github"),
 	}
 	err := s.deps.Repository.ReadTenant(ctx, organization, corestore.Background, func(r tenantstore.Reader) error {
 		p, err := r.ProjectMetadata(ctx, project)

@@ -139,7 +139,7 @@ func TestWorkViewRecordsUseCurrentPostgresAuthority(t *testing.T) {
 		card := tracker.NativeBoardCard{Issue: tracker.NativeIssue{NativeReference: tracker.NativeReference{OrganizationID: org, ProjectID: f.project, WorkItemID: id, Number: 42 + index, Revision: 1}, Title: searchText.Title, Body: searchText.Body, Labels: searchText.Labels, State: "Todo", Actor: tracker.Actor{PrincipalID: "owner"}}}
 		cards = append(cards, card.Issue)
 		seedBoard = append(seedBoard, func() {
-			ref, err := viewstore.NewContent(f.service.runDetailStore()).PrepareBoard(t.Context(), card)
+			ref, err := viewstore.NewContent(f.service.RunDetailStore()).PrepareBoard(t.Context(), card)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -397,12 +397,12 @@ func TestWorkViewRecordsUseCurrentPostgresAuthority(t *testing.T) {
 				if err != nil {
 					return err
 				}
-				card, err := viewstore.NewContent(f.service.runDetailStore()).BoardRecord(ctx, record)
+				card, err := viewstore.NewContent(f.service.RunDetailStore()).BoardRecord(ctx, record)
 				if err != nil {
 					return err
 				}
 				card.Issue.Labels = slices.Clone(labels)
-				ref, err := viewstore.NewContent(f.service.runDetailStore()).PrepareBoard(ctx, card)
+				ref, err := viewstore.NewContent(f.service.RunDetailStore()).PrepareBoard(ctx, card)
 				if err != nil {
 					return err
 				}
@@ -538,7 +538,7 @@ func TestWorkViewRecordsUseCurrentPostgresAuthority(t *testing.T) {
 		for index := 0; index < count; index++ {
 			id := tracker.NativeWorkItemID(fmt.Sprintf("wi_window_%03d", index))
 			issue := tracker.NativeIssue{NativeReference: tracker.NativeReference{OrganizationID: org, ProjectID: f.project, WorkItemID: id, Number: 1000 + index, Revision: 1}, Title: "Windowmatch", State: "Todo", Actor: tracker.Actor{PrincipalID: "owner"}}
-			ref, err := viewstore.NewContent(f.service.runDetailStore()).PrepareBoard(t.Context(), tracker.NativeBoardCard{Issue: issue})
+			ref, err := viewstore.NewContent(f.service.RunDetailStore()).PrepareBoard(t.Context(), tracker.NativeBoardCard{Issue: issue})
 			if err != nil {
 				t.Fatal(err)
 			}

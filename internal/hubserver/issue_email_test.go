@@ -143,7 +143,7 @@ func TestIssueEmailKeepsNoticeWhenVerificationIsUnreadable(t *testing.T) {
 	if err := v.service.collectIssueEmails(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	details := &unreadableDetails{DetailStore: v.service.runDetailStore(), unreadable: true}
+	details := &unreadableDetails{DetailStore: v.service.RunDetailStore(), unreadable: true}
 	v.service.config.RunDetails = details
 	due := time.Now().Add(2 * time.Minute)
 	if err := v.service.deliverIssueEmails(t.Context(), t.Context(), due); err == nil || requests != 0 {
@@ -392,7 +392,7 @@ func TestIssueEmailReachesRecipientBehindFailingSubscriptions(t *testing.T) {
 	if _, err := admin.ExecContext(t.Context(), `UPDATE issue_notification_notices SET verify=false,due_at=$3 WHERE organization_id=$1 AND work_item_id=$2`, organization, last.WorkItemID, due); err != nil {
 		t.Fatal(err)
 	}
-	v.service.config.RunDetails = &unreadableDetails{DetailStore: v.service.runDetailStore(), unreadable: true}
+	v.service.config.RunDetails = &unreadableDetails{DetailStore: v.service.RunDetailStore(), unreadable: true}
 	if err := v.service.deliverIssueEmails(t.Context(), t.Context(), due); err == nil || len(delivered) != 0 {
 		t.Fatalf("first run error=%v delivered=%v, want 100 unreadable subscriptions and nothing sent", err, delivered)
 	}

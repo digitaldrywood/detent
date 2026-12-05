@@ -284,7 +284,7 @@ func maintenanceCredential(t *testing.T, s *Service, id, secret string, administ
 func maintenanceReadCredential(t *testing.T, s *Service, id string) accessstore.Credential {
 	t.Helper()
 	var row accessstore.Credential
-	if err := s.accessRead(t.Context(), s.accessOrganization(), func(r tenantstore.Reader) error {
+	if err := s.AccessRead(t.Context(), s.accessOrganization(), func(r tenantstore.Reader) error {
 		var err error
 		row, err = r.AccessCredential(t.Context(), id)
 		return err
@@ -393,7 +393,7 @@ func testMaintenanceCurrentIssuer(t *testing.T, f *browserHostedFixture) {
 				if err := hostedPostgresAdmin(t, s).QueryRowContext(t.Context(), "SELECT count(*) FROM api_tokens WHERE organization_id=$1 AND name=$2", s.accessOrganization(), "new_"+id).Scan(&created); err != nil || created != 0 {
 					t.Fatalf("refused create rows=%d error=%v", created, err)
 				}
-				if err := s.accessRead(t.Context(), s.accessOrganization(), func(r tenantstore.Reader) error {
+				if err := s.AccessRead(t.Context(), s.accessOrganization(), func(r tenantstore.Reader) error {
 					_, err := r.AccessTokenGrant(t.Context(), target.ID, tracker.ProjectID(f.project), accessstore.NoRoleCeiling)
 					return err
 				}); !errors.Is(err, corestore.ErrNotFound) {
@@ -449,13 +449,13 @@ func testMaintenanceTenantIsolation(t *testing.T, f *browserHostedFixture) {
 			otherOrg, otherProject = first.accessOrganization(), f.project
 		}
 		requireNativeStatus(t, performHubAPIRequest(t, current.s, http.MethodPost, path, current.secret, map[string]string{"organization_id": string(otherOrg), "project_id": otherProject}), http.StatusForbidden)
-		if err := current.s.accessRead(t.Context(), otherOrg, func(r tenantstore.Reader) error {
+		if err := current.s.AccessRead(t.Context(), otherOrg, func(r tenantstore.Reader) error {
 			_, err := r.AccessTokenGrant(t.Context(), token.ID, tracker.ProjectID(otherProject), accessstore.NoRoleCeiling)
 			return err
 		}); !errors.Is(err, corestore.ErrNotFound) {
 			t.Fatalf("foreign grant error=%v", err)
 		}
-		if err := current.s.accessRead(t.Context(), current.s.accessOrganization(), func(r tenantstore.Reader) error {
+		if err := current.s.AccessRead(t.Context(), current.s.accessOrganization(), func(r tenantstore.Reader) error {
 			_, err := r.AccessTokenGrant(t.Context(), token.ID, tracker.ProjectID(current.project), accessstore.NoRoleCeiling)
 			return err
 		}); err != nil {
@@ -491,7 +491,7 @@ func testMaintenanceSelfTarget(t *testing.T, f *browserHostedFixture) {
 	if err := hostedPostgresAdmin(t, s).QueryRowContext(t.Context(), "SELECT count(*) FROM hosted_audit WHERE organization_id=$1 AND actual_actor=$2 AND effective_user=$2 AND event='credential_maintenance' AND status IN (200,204)", s.accessOrganization(), row.ID).Scan(&audits); err != nil || audits != 2 {
 		t.Fatalf("self-target completion audits=%d error=%v", audits, err)
 	}
-	if err := s.accessRead(t.Context(), s.accessOrganization(), func(r tenantstore.Reader) error {
+	if err := s.AccessRead(t.Context(), s.accessOrganization(), func(r tenantstore.Reader) error {
 		_, err := r.AccessTokenGrant(t.Context(), row.ID, tracker.ProjectID(f.project), accessstore.NoRoleCeiling)
 		return err
 	}); err != nil {
@@ -685,7 +685,7 @@ func testMaintenanceLockOrder(t *testing.T) {
 				normal := f.service
 				maintenance := maintenanceOpen(t, normal)
 				var member accessstore.Member
-				if err := normal.accessRead(t.Context(), normal.accessOrganization(), func(r tenantstore.Reader) error {
+				if err := normal.AccessRead(t.Context(), normal.accessOrganization(), func(r tenantstore.Reader) error {
 					var err error
 					member, err = r.AccessMember(t.Context(), "user_browser_owner")
 					return err
@@ -1073,7 +1073,7 @@ func testMaintenanceInvitationOrder(t *testing.T) {
 			var invitation hostedInvitationView
 			decodeHubResponse(t, response, &invitation)
 			var editor accessstore.Member
-			if err := normal.accessRead(t.Context(), normal.accessOrganization(), func(r tenantstore.Reader) error {
+			if err := normal.AccessRead(t.Context(), normal.accessOrganization(), func(r tenantstore.Reader) error {
 				var err error
 				editor, err = r.AccessMember(t.Context(), "user_browser_owner")
 				return err
@@ -1325,10 +1325,10 @@ func testMaintenanceMemberPreparation(t *testing.T) {
 				if provider.accepts != 0 {
 					t.Fatal("preparation failure issued external acceptance")
 				}
-				if err := s.accessRead(t.Context(), s.accessOrganization(), func(r tenantstore.Reader) error { _, err := r.AccessMember(t.Context(), identity.Subject); return err }); !errors.Is(err, corestore.ErrNotFound) {
+				if err := s.AccessRead(t.Context(), s.accessOrganization(), func(r tenantstore.Reader) error { _, err := r.AccessMember(t.Context(), identity.Subject); return err }); !errors.Is(err, corestore.ErrNotFound) {
 					t.Fatalf("preparation failure wrote member: %v", err)
 				}
-				if err := s.accessRead(t.Context(), s.accessOrganization(), func(r tenantstore.Reader) error { _, err := r.AccessCredential(t.Context(), principal); return err }); !errors.Is(err, corestore.ErrNotFound) {
+				if err := s.AccessRead(t.Context(), s.accessOrganization(), func(r tenantstore.Reader) error { _, err := r.AccessCredential(t.Context(), principal); return err }); !errors.Is(err, corestore.ErrNotFound) {
 					t.Fatalf("preparation failure wrote principal: %v", err)
 				}
 				if scenario != "accepted random failure reconciliation" {

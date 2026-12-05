@@ -207,12 +207,12 @@ func TestPostgresSourceTransferSelectionWithoutLegacyDatabase(t *testing.T) {
 				}); err != nil {
 					t.Fatal(err)
 				}
-				content := eventstore.NewContent(service.runDetailStore())
+				content := eventstore.NewContent(service.RunDetailStore())
 				raw, err := json.Marshal(checkpointPayload{Checkpoint: &checkpoint})
 				if err != nil {
 					t.Fatal(err)
 				}
-				checkpointRef, err := service.runDetailStore().StoreDetail(t.Context(), string(org), raw)
+				checkpointRef, err := service.RunDetailStore().StoreDetail(t.Context(), string(org), raw)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -231,7 +231,7 @@ func TestPostgresSourceTransferSelectionWithoutLegacyDatabase(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					ref, err := service.runDetailStore().StoreDetail(t.Context(), string(org), raw)
+					ref, err := service.RunDetailStore().StoreDetail(t.Context(), string(org), raw)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -452,7 +452,7 @@ const (
 func seedSourceTransferAttempt(t *testing.T, s *Service, org tracker.OrganizationID) leasestore.Lease {
 	t.Helper()
 	now := s.config.Clock()
-	content := eventstore.NewContent(s.runDetailStore())
+	content := eventstore.NewContent(s.RunDetailStore())
 	marshal := func(value any) []byte {
 		t.Helper()
 		raw, err := json.Marshal(value)
@@ -507,7 +507,7 @@ func seedSourceTransferAttempt(t *testing.T, s *Service, org tracker.Organizatio
 		if err != nil {
 			return err
 		}
-		canonical, err := s.runDetailStore().StoreDetail(t.Context(), string(org), marshal(run))
+		canonical, err := s.RunDetailStore().StoreDetail(t.Context(), string(org), marshal(run))
 		if err != nil {
 			return err
 		}
@@ -518,7 +518,7 @@ func seedSourceTransferAttempt(t *testing.T, s *Service, org tracker.Organizatio
 		if org == "org_second" {
 			run.Outcome = "failed"
 		}
-		canonical, err = s.runDetailStore().StoreDetail(t.Context(), string(org), marshal(run))
+		canonical, err = s.RunDetailStore().StoreDetail(t.Context(), string(org), marshal(run))
 		if err != nil {
 			return err
 		}

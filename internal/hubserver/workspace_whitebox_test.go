@@ -595,7 +595,7 @@ func TestWorkspaceRelayTerminalRecordingTeardownCorrection(t *testing.T) {
 		readUsage := func() int64 {
 			t.Helper()
 			var used int64
-			if err := f.service.accessRead(t.Context(), f.project.OrganizationID, func(reader tenantstore.Reader) error {
+			if err := f.service.AccessRead(t.Context(), f.project.OrganizationID, func(reader tenantstore.Reader) error {
 				var err error
 				used, err = reader.CollaborationBytes(t.Context())
 				return err
@@ -626,7 +626,7 @@ func TestWorkspaceRelayTerminalRecordingTeardownCorrection(t *testing.T) {
 		if !reflect.DeepEqual(again, corrected) {
 			t.Fatalf("shorter teardown replaced complete recording: got=%+v want=%+v", again, corrected)
 		}
-		if err := f.service.accessRead(t.Context(), f.project.OrganizationID, func(reader tenantstore.Reader) error {
+		if err := f.service.AccessRead(t.Context(), f.project.OrganizationID, func(reader tenantstore.Reader) error {
 			row, err := reader.(postgres.RelayActionReader).TerminalRecording(t.Context(), f.project.ID, state.ID)
 			if err != nil {
 				return err
@@ -665,7 +665,7 @@ func withGit(fixture *relayFixture) { fixture.git = true }
 func (f *relayFixture) record(t *testing.T) workspaceRecord {
 	t.Helper()
 	var row postgres.WorkspaceSession
-	if err := f.service.accessRead(t.Context(), f.project.OrganizationID, func(reader tenantstore.Reader) error {
+	if err := f.service.AccessRead(t.Context(), f.project.OrganizationID, func(reader tenantstore.Reader) error {
 		var err error
 		row, err = reader.(postgres.WorkspaceReader).WorkspaceSession(t.Context(), f.project.ID, f.workspace)
 		return err
@@ -1407,7 +1407,7 @@ func TestWorkspaceRelayRevalidationFencesStoredAuthority(t *testing.T) {
 					activity := &workspaceService{server: value.server, logger: value.server.config.Logger}
 					readWorkspace := func() (postgres.WorkspaceSession, error) {
 						var row postgres.WorkspaceSession
-						err := value.server.accessRead(t.Context(), value.scope.Organization, func(r tenantstore.Reader) error {
+						err := value.server.AccessRead(t.Context(), value.scope.Organization, func(r tenantstore.Reader) error {
 							var err error
 							row, err = r.(postgres.WorkspaceReader).WorkspaceSession(t.Context(), value.scope.Project, value.record.ID)
 							return err
@@ -1452,7 +1452,7 @@ func TestWorkspaceRelayRevalidationFencesStoredAuthority(t *testing.T) {
 						}
 						readAudit := func() (postgres.RelaySession, error) {
 							var row postgres.RelaySession
-							err := value.server.accessRead(t.Context(), value.scope.Organization, func(r tenantstore.Reader) error {
+							err := value.server.AccessRead(t.Context(), value.scope.Organization, func(r tenantstore.Reader) error {
 								rows, err := r.(postgres.RelayActionReader).RelaySessions(t.Context(), postgres.RelaySessionsInput{OrganizationID: value.scope.Organization, ProjectID: value.scope.Project, WorkspaceID: value.record.ID, Limit: 2})
 								if err != nil {
 									return err
@@ -1546,7 +1546,7 @@ func TestWorkspaceRelayTicketNeedsOnlyRead(t *testing.T) {
 	var session workspacesession.Session
 	decodeHubResponse(t, response, &session)
 	var stored postgres.WorkspaceSession
-	if err := f.service.accessRead(t.Context(), tracker.OrganizationID(f.service.config.Hosted.OrganizationID), func(reader tenantstore.Reader) error {
+	if err := f.service.AccessRead(t.Context(), tracker.OrganizationID(f.service.config.Hosted.OrganizationID), func(reader tenantstore.Reader) error {
 		var err error
 		stored, err = reader.(postgres.WorkspaceReader).WorkspaceSession(t.Context(), f.project, session.ID)
 		return err
@@ -1657,7 +1657,7 @@ func TestWorkspaceRelayBeginExecRunRequiresTheServingRunner(t *testing.T) {
 	t.Run("PostgreSQL runtime owner preserves claim and output", func(t *testing.T) {
 		fixture := newPostgresRelayRuntimeFixture(t, false)
 		for _, v := range fixture.tenants {
-			command, err := fixture.server.runDetailStore().StoreDetail(t.Context(), string(v.record.OrganizationID), []byte("printf example"))
+			command, err := fixture.server.RunDetailStore().StoreDetail(t.Context(), string(v.record.OrganizationID), []byte("printf example"))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1690,7 +1690,7 @@ func TestWorkspaceRelayBeginExecRunRequiresTheServingRunner(t *testing.T) {
 			fixture.service.recordExecFrame(t.Context(), v.runner, stream, execOutputFrame(stream.ID, workspacesession.ExecOutput{Data: "example output"}))
 			fixture.service.recordExecFrame(t.Context(), v.runner, stream, execExitedFrame(stream.ID, 0))
 			var row postgres.ActionRun
-			if err := fixture.server.accessRead(t.Context(), v.record.OrganizationID, func(reader tenantstore.Reader) error {
+			if err := fixture.server.AccessRead(t.Context(), v.record.OrganizationID, func(reader tenantstore.Reader) error {
 				var err error
 				row, err = reader.(postgres.RelayActionReader).ActionRun(t.Context(), postgres.ActionRunInput{OrganizationID: v.record.OrganizationID, ProjectID: v.record.ProjectID, ID: "actionrun_relay"})
 				return err
@@ -1701,12 +1701,12 @@ func TestWorkspaceRelayBeginExecRunRequiresTheServingRunner(t *testing.T) {
 				t.Fatalf("real runtime receipt=%+v", row)
 			}
 			ref := attachment.ArchiveReference{Key: *row.OutputObjectKey, SHA256: row.OutputSha256, CompressedSize: row.OutputBytes, UncompressedSize: row.OutputContentBytes, Codec: "gzip", SchemaVersion: 1, Kind: "archive", Retention: attachment.ArchiveRetention}
-			stored, err := hubcontent.ReadChangeContent(fixture.server.contentContext(t.Context()), string(v.record.OrganizationID), ref)
+			stored, err := hubcontent.ReadChangeContent(fixture.server.ContentContext(t.Context()), string(v.record.OrganizationID), ref)
 			if err != nil || string(stored) != "example output" {
 				t.Fatalf("stored runtime output=%q error=%v", stored, err)
 			}
 			fixture.service.recordExecFrame(t.Context(), v.runner, stream, execExitedFrame(stream.ID, 7))
-			if err := fixture.server.accessRead(t.Context(), v.record.OrganizationID, func(reader tenantstore.Reader) error {
+			if err := fixture.server.AccessRead(t.Context(), v.record.OrganizationID, func(reader tenantstore.Reader) error {
 				got, err := reader.(postgres.RelayActionReader).ActionRun(t.Context(), postgres.ActionRunInput{OrganizationID: v.record.OrganizationID, ProjectID: v.record.ProjectID, ID: "actionrun_relay"})
 				if err == nil && !reflect.DeepEqual(got, row) {
 					t.Fatalf("late exit overwrote first terminal response: got=%+v want=%+v", got, row)
@@ -1715,7 +1715,7 @@ func TestWorkspaceRelayBeginExecRunRequiresTheServingRunner(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if err := fixture.server.accessRead(t.Context(), v.record.OrganizationID, func(reader tenantstore.Reader) error {
+			if err := fixture.server.AccessRead(t.Context(), v.record.OrganizationID, func(reader tenantstore.Reader) error {
 				object, err := reader.ArchiveObjectByReference(t.Context(), ref)
 				if err != nil {
 					return err
@@ -1755,7 +1755,7 @@ func TestWorkspaceRelayBeginExecRunRequiresTheServingRunner(t *testing.T) {
 			}
 			fixture.service.recordExecFrame(t.Context(), v.runner, recoveryStream, execOutputFrame(recoveryStream.ID, workspacesession.ExecOutput{Data: "retained during recovery"}))
 			fixture.service.recordExecFrame(t.Context(), v.runner, recoveryStream, execExitedFrame(recoveryStream.ID, 17))
-			if err := fixture.server.accessRead(t.Context(), v.record.OrganizationID, func(reader tenantstore.Reader) error {
+			if err := fixture.server.AccessRead(t.Context(), v.record.OrganizationID, func(reader tenantstore.Reader) error {
 				got, err := reader.(postgres.RelayActionReader).ActionRun(t.Context(), postgres.ActionRunInput{OrganizationID: v.record.OrganizationID, ProjectID: v.record.ProjectID, ID: "actionrun_recovery_exit"})
 				if err == nil && (got.Status != "failed" || !got.ExitCode.Valid || got.ExitCode.Int32 != 17 || got.Reason != "" || got.LeaseID != v.lease.LeaseID || got.OutputContentBytes != int64(len("retained during recovery"))) {
 					t.Fatalf("cleared workspace binding lost actual exit facts=%+v", got)
@@ -1797,7 +1797,7 @@ func TestWorkspaceRelayBeginExecRunRequiresTheServingRunner(t *testing.T) {
 				t.Fatal(err)
 			}
 			fixture.service.recordExecFrame(t.Context(), v.runner, removedStream, execExitedFrame(removedStream.ID, 0))
-			if err := fixture.server.accessRead(t.Context(), v.record.OrganizationID, func(reader tenantstore.Reader) error {
+			if err := fixture.server.AccessRead(t.Context(), v.record.OrganizationID, func(reader tenantstore.Reader) error {
 				got, err := reader.(postgres.RelayActionReader).ActionRun(t.Context(), postgres.ActionRunInput{OrganizationID: v.record.OrganizationID, ProjectID: v.record.ProjectID, ID: "actionrun_removed"})
 				if err == nil && (got.Status != "failed" || got.Reason != "stream_closed" || got.ExitCode.Valid || got.OutputContentBytes != int64(len("retained after removal"))) {
 					t.Fatalf("removed runner lost failure/output=%+v", got)
@@ -1825,7 +1825,7 @@ func TestWorkspaceRelayBeginExecRunRequiresTheServingRunner(t *testing.T) {
 			if services[index].server.appOrganizationID() != string(value.record.OrganizationID) {
 				t.Fatalf("configured maintenance organization=%s want=%s", services[index].server.appOrganizationID(), value.record.OrganizationID)
 			}
-			command, err := fixture.server.runDetailStore().StoreDetail(t.Context(), string(value.record.OrganizationID), []byte("printf maintenance"))
+			command, err := fixture.server.RunDetailStore().StoreDetail(t.Context(), string(value.record.OrganizationID), []byte("printf maintenance"))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1856,7 +1856,7 @@ func TestWorkspaceRelayBeginExecRunRequiresTheServingRunner(t *testing.T) {
 		assertCounts := func(tenant int, queued, running, failed, tickets int) {
 			t.Helper()
 			value := fixture.tenants[tenant]
-			if err := fixture.server.accessRead(t.Context(), value.record.OrganizationID, func(reader tenantstore.Reader) error {
+			if err := fixture.server.AccessRead(t.Context(), value.record.OrganizationID, func(reader tenantstore.Reader) error {
 				owner := reader.(postgres.RelayActionReader)
 				rows, err := owner.RecentActionRuns(t.Context(), value.record.ProjectID, "action_maintenance", nil, actionRunDispatchBatch+1)
 				if err != nil {

@@ -303,7 +303,7 @@ func TestOrganizationProductivity(t *testing.T) {
 			if err != nil {
 				t.Fatalf("owner credential status=%d: %v", status, err)
 			}
-			raw, err := service.transitionNativeIssueTenant(t.Context(), hubscope.NativeScope{Organization: org, Project: projects[0], Credential: owner}, string(id), tracker.Transition{Mutation: tracker.Mutation{IdempotencyKey: "filer-transition-" + string(id)}, ExpectedRevision: 1, State: "Done", Reason: "user_requested"})
+			raw, err := service.TransitionNativeIssueTenant(t.Context(), hubscope.NativeScope{Organization: org, Project: projects[0], Credential: owner}, string(id), tracker.Transition{Mutation: tracker.Mutation{IdempotencyKey: "filer-transition-" + string(id)}, ExpectedRevision: 1, State: "Done", Reason: "user_requested"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -672,7 +672,7 @@ func TestOrganizationProductivityTenant(t *testing.T) {
 	foreign := newNativeFixture(t, f.service, f.project.OrganizationID+"_second", "foreign")
 	now := f.service.config.Clock().UTC().Truncate(time.Microsecond)
 	for _, fixture := range []nativeFixture{f, foreign} {
-		productivitySeedItem(t.Context(), t, f.service.config.TenantRepository, eventstore.NewContent(f.service.runDetailStore()), fixture.project.OrganizationID, fixture.project.ID, tracker.NativeWorkItemID("wi_"+string(fixture.project.ID)), 1, fixture.project.Name, "Todo", "", nil, tracker.Actor{Kind: "human", PrincipalID: "person_one"}, now, nil)
+		productivitySeedItem(t.Context(), t, f.service.config.TenantRepository, eventstore.NewContent(f.service.RunDetailStore()), fixture.project.OrganizationID, fixture.project.ID, tracker.NativeWorkItemID("wi_"+string(fixture.project.ID)), 1, fixture.project.Name, "Todo", "", nil, tracker.Actor{Kind: "human", PrincipalID: "person_one"}, now, nil)
 	}
 
 	f.service.config.Hosted = &hostedplans.HostedConfig{OrganizationID: string(f.project.OrganizationID)}

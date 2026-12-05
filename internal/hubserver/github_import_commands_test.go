@@ -59,7 +59,7 @@ func TestPostgresImportStarts(t *testing.T) {
 		if err := json.Unmarshal(raw, &job); err != nil {
 			t.Fatal(err)
 		}
-		got, err := service.readGitHubImportRecord(t.Context(), scope, job.ID)
+		got, err := service.githubImportService().ReadImportRecord(t.Context(), scope, job.ID)
 		if err != nil || got.ID != job.ID || got.Revision != 1 {
 			t.Fatalf("job=%+v err=%v", got, err)
 		}
@@ -71,7 +71,7 @@ func TestPostgresImportStarts(t *testing.T) {
 		for index, stage := range []string{"comments", "timeline", "dependencies", "edits", "edits", "edits", "finished"} {
 			expected := job.Revision
 			key := fmt.Sprintf("advance-%d", index)
-			advanced, err := service.advanceGitHubImportCommand(t.Context(), scope, job.ID, expected, key)
+			advanced, err := service.githubImportService().AdvanceImportRecord(t.Context(), scope, job.ID, expected, key)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -81,7 +81,7 @@ func TestPostgresImportStarts(t *testing.T) {
 			if job.Stage != stage || job.Revision != expected+1 {
 				t.Fatalf("advanced=%+v want stage=%s", job, stage)
 			}
-			replay, err := service.advanceGitHubImportCommand(t.Context(), scope, job.ID, expected, key)
+			replay, err := service.githubImportService().AdvanceImportRecord(t.Context(), scope, job.ID, expected, key)
 			if err != nil || string(replay) != string(advanced) {
 				t.Fatalf("advance replay=%s err=%v", replay, err)
 			}
@@ -109,7 +109,7 @@ func TestPostgresImportStarts(t *testing.T) {
 		if issue.Title != "Source title" || issue.Body != "Complete source body" || issue.Provenance == nil || issue.Provenance.ExternalID != "I_source" {
 			t.Fatalf("imported=%+v", issue)
 		}
-		records, err := service.readGitHubImportRecords(t.Context(), scope, job.ID, 0, 10)
+		records, err := service.githubImportService().ListImportRecords(t.Context(), scope, job.ID, 0, 10)
 		if err != nil || len(records) != 3 {
 			t.Fatalf("records=%+v err=%v", records, err)
 		}
@@ -146,7 +146,7 @@ func TestPostgresImportStarts(t *testing.T) {
 		} {
 			t.Run(string(project)+"/"+test.name, func(t *testing.T) {
 				err := repository.ReadTenant(t.Context(), scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-					return service.authorizeAccessScope(t.Context(), r, test.scope, true)
+					return service.AuthorizeAccessScope(t.Context(), r, test.scope, true)
 				})
 				if !errors.Is(err, test.want) {
 					t.Fatalf("authority error=%v want=%v", err, test.want)
@@ -177,7 +177,7 @@ func TestPostgresImportStarts(t *testing.T) {
 		backgroundScope.IntegrationOwned = true
 		backgroundScope.GitHubIntakeRevision = &hubscope.GitHubIntakeRevision{BatchID: batch.ID, Revision: 1}
 		if err := repository.ReadTenant(t.Context(), scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-			return service.authorizeAccessScope(t.Context(), r, backgroundScope, true)
+			return service.AuthorizeAccessScope(t.Context(), r, backgroundScope, true)
 		}); !errors.Is(err, corestore.ErrRevisionConflict) {
 			t.Fatalf("cancelled batch authorization=%v", err)
 		}
@@ -276,14 +276,14 @@ func TestPostgresImportStarts(t *testing.T) {
 					page.Issue.UpdatedAt = page.Issue.UpdatedAt.Add(24 * time.Hour)
 					page.Issue.Body = "Delayed historical edit"
 				}
-				raw, err := service.startGitHubImportRecord(t.Context(), scope, projectOperationID(scope, "POST", "/imports"), startGitHubImportRequest{Mutation: tracker.Mutation{IdempotencyKey: fmt.Sprintf("hist-start-%d", index)}, IssueNumber: 1, Restart: index == 1, ExpectedRevision: job.Revision})
+				raw, err := service.githubImportService().StartImportRecord(t.Context(), scope, projectOperationID(scope, "POST", "/imports"), startGitHubImportRequest{Mutation: tracker.Mutation{IdempotencyKey: fmt.Sprintf("hist-start-%d", index)}, IssueNumber: 1, Restart: index == 1, ExpectedRevision: job.Revision})
 				if err != nil {
 					t.Fatal(err)
 				}
 				if err := json.Unmarshal(raw, &job); err != nil {
 					t.Fatal(err)
 				}
-				advanced, err := service.advanceGitHubImportCommand(t.Context(), scope, job.ID, job.Revision, fmt.Sprintf("hist-advance-%d", index))
+				advanced, err := service.githubImportService().AdvanceImportRecord(t.Context(), scope, job.ID, job.Revision, fmt.Sprintf("hist-advance-%d", index))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -291,11 +291,11 @@ func TestPostgresImportStarts(t *testing.T) {
 					t.Fatal(err)
 				}
 				itemID = tracker.NativeWorkItemID(job.WorkItemID)
-				workItemRow, version, err := service.readWorkItemRecord(t.Context(), scope, string(itemID))
+				workItemRow, version, err := service.ReadWorkItemRecord(t.Context(), scope, string(itemID))
 				if err != nil {
 					t.Fatal(err)
 				}
-				hydrated, err := service.hydrateCanonicalWorkItemRecord(t.Context(), workItemRow, version)
+				hydrated, err := service.HydrateCanonicalWorkItemRecord(t.Context(), workItemRow, version)
 				if err != nil {
 					t.Fatal(err)
 				}

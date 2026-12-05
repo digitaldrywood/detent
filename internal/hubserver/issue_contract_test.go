@@ -39,19 +39,19 @@ import (
 const nativeContractTestBody = "## Acceptance criteria\nThe change works.\n## Must not break\nExisting behavior.\n## How we know it worked\nThe focused tests pass."
 
 func nativeIssueContractEvaluationForTest(ctx context.Context, service *Service, scope hubscope.NativeScope, item tracker.NativeWorkItemID) (nativeContractEvaluation, error) {
-	row, version, err := service.readWorkItemRecord(ctx, scope, string(item))
+	row, version, err := service.ReadWorkItemRecord(ctx, scope, string(item))
 	if err != nil {
 		return nativeContractEvaluation{}, err
 	}
-	issue, err := service.hydrateWorkItemRecord(ctx, row, version)
+	issue, err := service.HydrateWorkItemRecord(ctx, row, version)
 	if err != nil {
 		return nativeContractEvaluation{}, err
 	}
-	approval, err := service.readTenantProjectPolicy(ctx, scope.Organization, scope.Project)
+	approval, err := service.ReadTenantProjectPolicy(ctx, scope.Organization, scope.Project)
 	if err != nil {
 		return nativeContractEvaluation{}, err
 	}
-	project, err := service.readProjectRecord(ctx, scope)
+	project, err := service.ReadProjectRecord(ctx, scope)
 	if err != nil {
 		return nativeContractEvaluation{}, err
 	}
@@ -82,7 +82,7 @@ func TestNativeIssueContractPolicyDriftKeepsCurrentAuthority(t *testing.T) {
 	drifted := descriptor
 	drifted.SourceRevision = strings.Repeat("b", 64)
 	drifted = drifted.WithID()
-	prepared, err := eventstore.NewContent(f.service.runDetailStore()).PrepareProjectPolicy(t.Context(), f.project.OrganizationID, drifted)
+	prepared, err := eventstore.NewContent(f.service.RunDetailStore()).PrepareProjectPolicy(t.Context(), f.project.OrganizationID, drifted)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -723,7 +723,7 @@ func TestNativeIssueContractWriteBoundaries(t *testing.T) {
 			if test.configError {
 				descriptor.Configuration = &policy.Configuration{Behavior: json.RawMessage(`{"Unknown":true}`)}
 				descriptor = descriptor.WithID()
-				prepared, err := eventstore.NewContent(f.service.runDetailStore()).PrepareProjectPolicy(t.Context(), f.project.OrganizationID, descriptor)
+				prepared, err := eventstore.NewContent(f.service.RunDetailStore()).PrepareProjectPolicy(t.Context(), f.project.OrganizationID, descriptor)
 				if err != nil {
 					t.Fatal(err)
 				}

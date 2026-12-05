@@ -28,11 +28,11 @@ import (
 func (s *Service) exportNativeWorkItems(c echo.Context) error {
 	params, err := nativeReadQuery(c)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	page, err := s.readBulkExport(c.Request().Context(), hubscope.NativeRequestScope(c), params)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSON(http.StatusOK, page)
 }
@@ -75,7 +75,7 @@ func (s *Service) readBulkExport(ctx context.Context, scope hubscope.NativeScope
 		batchLimit := batchSize + 1
 		var rows []corestore.WorkItem
 		err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-			if err := s.authorizeAccessScope(ctx, r, scope, false); err != nil {
+			if err := s.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 				return err
 			}
 			project, err := r.Project(ctx, scope.Project)
@@ -225,7 +225,7 @@ func (s *Service) readBulkExportItem(ctx context.Context, scope hubscope.NativeS
 	}
 }
 func (s *Service) authorizeBulkExportItem(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope, item tracker.NativeWorkItemID) error {
-	if err := s.authorizeAccessScope(ctx, r, scope, false); err != nil {
+	if err := s.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 		return err
 	}
 	if scope.Credential.Hosted != nil {

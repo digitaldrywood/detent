@@ -229,10 +229,10 @@ func (s *Service) readWorkItemPageModel(ctx context.Context, scope hubscope.Nati
 func (s *Service) GetWorkItemReferences(c echo.Context) error {
 	params, err := nativeReadQuery(c)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	if len(params) != 0 {
-		return s.nativeAPIError(c, hubapi.NativePublicInvalid("References do not accept query parameters"))
+		return s.NativeAPIError(c, hubapi.NativePublicInvalid("References do not accept query parameters"))
 	}
 	scope := hubscope.NativeRequestScope(c)
 	var references []tracker.ExternalReference
@@ -254,7 +254,7 @@ func (s *Service) GetWorkItemReferences(c echo.Context) error {
 		})
 	})
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSON(http.StatusOK, references)
 }
@@ -393,11 +393,11 @@ func (s *Service) readWorkItemSourcePage(ctx context.Context, scope hubscope.Nat
 	var source eventstore.LinkedSource
 	err := repository.ReadRequest(ctx, scope.Organization, func(ctx context.Context) error {
 		return s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-			if err := s.authorizeAccessScope(ctx, r, scope, false); err != nil {
+			if err := s.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 				return err
 			}
 			var err error
-			row, version, err = s.readWorkItemRecord(ctx, scope, id)
+			row, version, err = s.ReadWorkItemRecord(ctx, scope, id)
 			if err != nil {
 				return err
 			}
@@ -412,7 +412,7 @@ func (s *Service) readWorkItemSourcePage(ctx context.Context, scope hubscope.Nat
 	if err != nil {
 		return tracker.NativeIssue{}, hubapi.ProjectRecordError(err)
 	}
-	issue, err := s.hydrateCanonicalWorkItemRecord(ctx, row, version)
+	issue, err := s.HydrateCanonicalWorkItemRecord(ctx, row, version)
 	if err != nil {
 		return tracker.NativeIssue{}, err
 	}
@@ -425,7 +425,7 @@ func (s *Service) readWorkItemSourcePage(ctx context.Context, scope hubscope.Nat
 	}
 	err = repository.ReadRequest(ctx, scope.Organization, func(ctx context.Context) error {
 		if err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-			if err := s.authorizeAccessScope(ctx, r, scope, false); err != nil {
+			if err := s.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 				return err
 			}
 			project, err := r.Project(ctx, scope.Project)
@@ -498,7 +498,7 @@ func (s *Service) readWorkItemSourcePage(ctx context.Context, scope hubscope.Nat
 func (s *Service) hydrateWorkItemWorkpad(ctx context.Context, scope hubscope.NativeScope, issue *tracker.NativeIssue) error {
 	var outbound projectstore.GitHubOutbound
 	err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		if err := s.authorizeAccessScope(ctx, r, scope, false); err != nil {
+		if err := s.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 			return err
 		}
 		item, err := r.WorkItem(ctx, scope.Project, issue.WorkItemID)
@@ -527,7 +527,7 @@ func (s *Service) hydrateWorkItemWorkpad(ctx context.Context, scope hubscope.Nat
 	if outbound.ID == 0 {
 		return nil
 	}
-	raw, err := eventstore.NewContent(s.runDetailStore()).Receipt(ctx, outbound.Payload)
+	raw, err := eventstore.NewContent(s.RunDetailStore()).Receipt(ctx, outbound.Payload)
 	if err != nil {
 		return err
 	}
@@ -536,7 +536,7 @@ func (s *Service) hydrateWorkItemWorkpad(ctx context.Context, scope hubscope.Nat
 		return err
 	}
 	if err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		if err := s.authorizeAccessScope(ctx, r, scope, false); err != nil {
+		if err := s.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 			return err
 		}
 		item, err := r.WorkItem(ctx, scope.Project, issue.WorkItemID)

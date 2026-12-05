@@ -56,14 +56,14 @@ func (e hubProjectExecutor) read(ctx context.Context, call operatortool.Call) (o
 			value, err = s.projectRecordNative(ctx, record)
 		}
 	case operatortool.GetSpritePool:
-		value, err = s.spritePoolResponse(ctx, scope)
+		value, err = s.projectSpriteOps().SpritePoolResponse(ctx, scope)
 	case operatortool.GetProjectSpriteAllocation:
-		value, err = s.readProjectSpriteAllocation(ctx, scope)
+		value, err = s.projectSpriteOps().ReadProjectSpriteAllocation(ctx, scope)
 	case "get_onboarding":
 		value, err = s.projectOnboarding(ctx, scope)
 	case "get_git_hub_batch":
 		var view githubBatchView
-		view, err = s.projectGitHubBatch(ctx, scope)
+		view, err = s.githubImportService().ProjectBatch(ctx, scope)
 		if err == nil {
 			value, err = boundedProjectBatch(view, r)
 		}
@@ -79,7 +79,7 @@ func (e hubProjectExecutor) read(ctx context.Context, call operatortool.Call) (o
 			return operatortool.Result{}, operatortool.ErrInvalidArguments
 		}
 		var job GitHubImport
-		job, err = s.readGitHubImportRecord(ctx, scope, r.ImportID)
+		job, err = s.githubImportService().ReadImportRecord(ctx, scope, r.ImportID)
 		if job.LastError != "" {
 			job.LastError = "Import transport is unavailable"
 		}
@@ -94,7 +94,7 @@ func (e hubProjectExecutor) read(ctx context.Context, call operatortool.Call) (o
 		}
 		if err == nil {
 			var approval policy.Approval
-			approval, err = s.readTenantProjectPolicy(ctx, scope.Organization, scope.Project)
+			approval, err = s.ReadTenantProjectPolicy(ctx, scope.Organization, scope.Project)
 			if err == nil {
 				value, err = s.tenantProjectPolicyRead(ctx, scope.Organization, scope.Project, approval, r.Limit, r.After)
 			}
@@ -322,7 +322,7 @@ func (s *Service) grantedAccessProjects(ctx context.Context, r accessstore.Reade
 	}
 	granted := make([]accessstore.ProjectAccess, 0, len(projects))
 	for _, project := range projects {
-		err := s.authorizeAccessScope(ctx, r, hubscope.NativeScope{Organization: organization, Project: project.ProjectID, Credential: credential}, false)
+		err := s.AuthorizeAccessScope(ctx, r, hubscope.NativeScope{Organization: organization, Project: project.ProjectID, Credential: credential}, false)
 		if errors.Is(err, accessstore.ErrDenied) || hubapi.IsNativeNotFound(err) {
 			continue
 		}
@@ -426,7 +426,7 @@ func (s *Service) readCutoverReceipt(ctx context.Context, scope hubscope.NativeS
 	}
 	var row postgres.CutoverReceipt
 	err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		if err := s.authorizeAccessScope(ctx, r, scope, false); err != nil {
+		if err := s.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 			return err
 		}
 		if _, err := r.ProjectVersion(ctx, scope.Project); err != nil {
@@ -443,7 +443,7 @@ func (s *Service) readCutoverReceipt(ctx context.Context, scope hubscope.NativeS
 	if err != nil {
 		return CutoverReceipt{}, err
 	}
-	raw, err := eventstore.NewContent(s.runDetailStore()).Receipt(ctx, eventstore.Receipt{OrganizationID: scope.Organization, PayloadObjectKey: row.ReceiptObjectKey, PayloadSHA256: row.ReceiptSha256, PayloadBytes: row.ReceiptBytes, PayloadContentBytes: row.ReceiptContentBytes})
+	raw, err := eventstore.NewContent(s.RunDetailStore()).Receipt(ctx, eventstore.Receipt{OrganizationID: scope.Organization, PayloadObjectKey: row.ReceiptObjectKey, PayloadSHA256: row.ReceiptSha256, PayloadBytes: row.ReceiptBytes, PayloadContentBytes: row.ReceiptContentBytes})
 	if err != nil {
 		return CutoverReceipt{}, err
 	}
@@ -467,7 +467,7 @@ func (s *Service) readProjectImportRecords(ctx context.Context, scope hubscope.N
 	if r.ImportID == "" {
 		return result, operatortool.ErrInvalidArguments
 	}
-	if _, err := s.readGitHubImportRecord(ctx, scope, r.ImportID); err != nil {
+	if _, err := s.githubImportService().ReadImportRecord(ctx, scope, r.ImportID); err != nil {
 		return result, err
 	}
 	after := int64(0)
@@ -482,7 +482,7 @@ func (s *Service) readProjectImportRecords(ctx context.Context, scope hubscope.N
 	if limit == 0 {
 		limit = 100
 	}
-	rows, err := s.readGitHubImportRecords(ctx, scope, r.ImportID, after, limit)
+	rows, err := s.githubImportService().ListImportRecords(ctx, scope, r.ImportID, after, limit)
 	if err != nil {
 		return result, err
 	}
@@ -492,7 +492,7 @@ func (s *Service) readProjectImportRecords(ctx context.Context, scope hubscope.N
 			result.NextCursor = strconv.FormatInt(last, 10)
 			break
 		}
-		record, err := s.decodeGitHubImportRecord(ctx, row)
+		record, err := s.githubImportService().DecodeImportRecord(ctx, row)
 		if err != nil {
 			return result, err
 		}
@@ -502,7 +502,7 @@ func (s *Service) readProjectImportRecords(ctx context.Context, scope hubscope.N
 	return result, nil
 }
 func (s *Service) projectRepositoryFreshness(ctx context.Context, scope hubscope.NativeScope) (repositoryFreshnessResponse, error) {
-	record, err := s.readProjectMetadata(ctx, scope)
+	record, err := s.ReadProjectMetadata(ctx, scope)
 	if err != nil {
 		return repositoryFreshnessResponse{}, err
 	}

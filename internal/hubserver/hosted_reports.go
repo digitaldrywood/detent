@@ -110,11 +110,11 @@ func (s *Service) hostedReportShippedPostgres(c echo.Context) error {
 		return s.usageCredentialError(c, err)
 	}
 	if !found {
-		return s.nativeAPIError(c, hubapi.NativeNotFound())
+		return s.NativeAPIError(c, hubapi.NativeNotFound())
 	}
 	selected := reportsQueryValues(c.QueryParams(), "projects")
 	if len(selected) > reportsMaxFilterValues {
-		return s.nativeAPIError(c, hubapi.NativePublicInvalid("Report project filter accepts at most 32 values"))
+		return s.NativeAPIError(c, hubapi.NativePublicInvalid("Report project filter accepts at most 32 values"))
 	}
 	projects = filterProductivityProjects(projects, selected)
 	resp, err := s.readReportShippedPostgres(ctx, tracker.OrganizationID(s.config.Hosted.OrganizationID), projects)

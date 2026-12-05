@@ -61,7 +61,7 @@ func (s *Service) ApplyScheduledRepair(ctx context.Context, scope hubscope.Nativ
 	if !verified.Trusted() {
 		return nil
 	}
-	approval, err := s.deps.ReadTenantProjectPolicy(ctx, scope.Organization, scope.Project)
+	approval, err := s.deps.Projects.ReadTenantProjectPolicy(ctx, scope.Organization, scope.Project)
 	if err != nil {
 		return err
 	}
@@ -80,7 +80,7 @@ func (s *Service) ApplyScheduledRepair(ctx context.Context, scope hubscope.Nativ
 	}
 	body := contract.ScheduledRepairBody()
 	if verified.ImportURL != "" {
-		project, err := s.deps.ReadProjectRecord(ctx, scope)
+		project, err := s.deps.Projects.ReadProjectRecord(ctx, scope)
 		if err != nil {
 			return err
 		}
@@ -98,7 +98,7 @@ func (s *Service) ApplyScheduledRepair(ctx context.Context, scope hubscope.Nativ
 		return nil
 	}
 	if verified.ImportURL == "" {
-		project, err := s.deps.ReadProjectRecord(ctx, scope)
+		project, err := s.deps.Projects.ReadProjectRecord(ctx, scope)
 		if err != nil {
 			return err
 		}

@@ -17,16 +17,16 @@ const integrationPageMaintenanceBytes = integrationpage.MaintenanceBytes
 
 func (s *Service) integrationPageService() *integrationpage.Service {
 	return integrationpage.New(integrationpage.Deps{
-		Repository: s.config.TenantRepository, Details: s.runDetailStore(), Now: s.config.Clock, Logger: s.config.Logger,
-		Workflow: s.projectRecordWorkflow, RecordError: hubapi.ProjectRecordError,
+		Repository: s.config.TenantRepository, Details: s.RunDetailStore(), Now: s.config.Clock, Logger: s.config.Logger,
+		Workflow: s.ProjectRecordWorkflow, RecordError: hubapi.ProjectRecordError,
 		Resolve: s.resolveNativeRequestScope, Scope: func(c echo.Context) hubapi.Scope { return s.authorization().Scope(hubscope.NativeRequestScope(c)) },
 		ReadProject: func(ctx context.Context, scope hubapi.Scope) (projectstore.Record, error) {
-			return s.readProjectRecord(ctx, hubscope.NativeScope{Organization: scope.Organization, Project: scope.Project})
+			return s.ReadProjectRecord(ctx, hubscope.NativeScope{Organization: scope.Organization, Project: scope.Project})
 		},
 		Live: func(ctx context.Context, c echo.Context, value *projectstore.Integration) error {
 			return s.applyProjectIntegrationLive(ctx, hubscope.NativeRequestScope(c), value)
 		},
-		Error: func(c echo.Context, err error) error { return s.nativeAPIError(c, hubapi.FromFeatureError(err)) },
+		Error: func(c echo.Context, err error) error { return s.NativeAPIError(c, hubapi.FromFeatureError(err)) },
 		Audit: func(ctx context.Context, c echo.Context, _ hubapi.Scope) error {
 			scope := hubscope.NativeRequestScope(c)
 			if scope.Credential.Hosted != nil && (!hubscope.HostedReadRequest(c) || scope.Credential.Hosted.SupportActor != "") {

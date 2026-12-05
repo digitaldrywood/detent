@@ -25,43 +25,43 @@ func (s *Service) hostedReportsDetailPostgres(c echo.Context, credential hubapi.
 	params := c.QueryParams()
 	project := params.Get("project")
 	if params.Get("scope") != "" || project == "" {
-		return s.nativeAPIError(c, hubapi.NativePublicInvalid("Project report scope requires a project"))
+		return s.NativeAPIError(c, hubapi.NativePublicInvalid("Project report scope requires a project"))
 	}
 	projects, found, err := s.reportsReadableProjects(ctx, credential, project)
 	if err != nil {
 		return s.usageCredentialError(c, err)
 	}
 	if !found {
-		return s.nativeAPIError(c, hubapi.NativeNotFound())
+		return s.NativeAPIError(c, hubapi.NativeNotFound())
 	}
 	if project != reportsAllProjects {
 		if _, err := operatortool.AuthorizeCurrent(ctx, operatortool.Requirement{Scope: apikey.ScopeRead, ProjectID: projects[0]}); err != nil {
-			return s.nativeAPIError(c, hubapi.NativeNotFound())
+			return s.NativeAPIError(c, hubapi.NativeNotFound())
 		}
 	}
 	w, err := reportsWindow(params, s.config.Clock())
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	filter, err := parseReportsFilter(params)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	compare := params.Get("compare")
 	if compare != "" && compare != "prior" && compare != "off" {
-		return s.nativeAPIError(c, hubapi.NativePublicInvalid("compare must be prior or off"))
+		return s.NativeAPIError(c, hubapi.NativePublicInvalid("compare must be prior or off"))
 	}
 	selectedProjects := reportsQueryValues(params, "projects")
 	if len(selectedProjects) > reportsMaxFilterValues {
-		return s.nativeAPIError(c, hubapi.NativePublicInvalid("Report project filter accepts at most 32 values"))
+		return s.NativeAPIError(c, hubapi.NativePublicInvalid("Report project filter accepts at most 32 values"))
 	}
 	projects = filterProductivityProjects(projects, selectedProjects)
 	if len(projects) == 0 {
-		return s.nativeAPIError(c, hubapi.NativeNotFound())
+		return s.NativeAPIError(c, hubapi.NativeNotFound())
 	}
 	report, err := s.readPostgresHostedReport(ctx, credential, projects, w, filter, compare != "off")
 	if errors.Is(err, reportstore.ErrPopulationExceeded) {
-		return s.nativeAPIError(c, &hubapi.NativeError{Code: "report_population_too_large", Message: "Report population exceeds its bounded read limit; narrow the range or project", Status: http.StatusUnprocessableEntity, PublicMessage: true})
+		return s.NativeAPIError(c, &hubapi.NativeError{Code: "report_population_too_large", Message: "Report population exceeds its bounded read limit; narrow the range or project", Status: http.StatusUnprocessableEntity, PublicMessage: true})
 	}
 	if err != nil {
 		s.config.Logger.Warn("read PostgreSQL report", "error", err)

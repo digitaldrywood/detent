@@ -16,13 +16,13 @@ import (
 
 func (s *Service) validationServiceForScope(caller hubscope.NativeScope) *validation.Service {
 	return validation.New(validation.Deps{
-		Details: s.runDetailStoreFor, HydrateWorkItem: s.hydrateCanonicalWorkItemRecord,
+		Details: s.runDetailStoreFor, HydrateWorkItem: s.HydrateCanonicalWorkItemRecord,
 		FilterChange: func(ctx context.Context, scope hubapi.Scope, change tracker.ChangeRequest) (tracker.ChangeRequest, bool, error) {
 			return s.filterChangeRecord(ctx, caller, change)
 		},
 		RecordError: hubapi.ProjectRecordError, OriginMatches: hubrecords.ScheduledRepairOriginMatches,
 
-		InvalidRequest: s.invalidAPIRequest,
+		InvalidRequest: s.InvalidAPIRequest,
 		Repository:     s.config.TenantRepository, Now: s.config.Clock, SecretKeys: s.config.SecretKeys,
 		Organization: func() tracker.OrganizationID {
 			if s.config.Hosted == nil {
@@ -32,7 +32,7 @@ func (s *Service) validationServiceForScope(caller hubscope.NativeScope) *valida
 		},
 		Scope:     func(c echo.Context) hubauth.Input { return s.authInput(hubscope.NativeRequestScope(c)) },
 		Authorize: s.authorization().AuthorizeInput,
-		Error:     func(c echo.Context, err error) error { return s.nativeAPIError(c, hubapi.FromFeatureError(err)) },
+		Error:     func(c echo.Context, err error) error { return s.NativeAPIError(c, hubapi.FromFeatureError(err)) },
 	})
 }
 

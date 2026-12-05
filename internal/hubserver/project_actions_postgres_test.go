@@ -136,7 +136,7 @@ func TestPostgresProjectActionsUseTenantOwner(t *testing.T) {
 					if !owned {
 						t.Fatal("current command has no archive owner")
 					}
-					raw, err := service.runDetailStore().ReadDetail(t.Context(), string(organization), record.Command)
+					raw, err := service.RunDetailStore().ReadDetail(t.Context(), string(organization), record.Command)
 					if err != nil {
 						return err
 					}
@@ -264,7 +264,7 @@ func TestPostgresProjectActionsUseTenantOwner(t *testing.T) {
 					if !stored.ResponseExpired || stored.RequestHash != receipt.RequestHash {
 						t.Fatal("expiry lost idempotency tombstone")
 					}
-					_, err = eventstore.NewContent(service.runDetailStore()).Receipt(t.Context(), stored)
+					_, err = eventstore.NewContent(service.RunDetailStore()).Receipt(t.Context(), stored)
 					if !errors.Is(err, receiptstore.ErrExpired) {
 						t.Fatalf("expired content read: %v", err)
 					}

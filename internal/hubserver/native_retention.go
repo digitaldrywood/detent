@@ -44,7 +44,7 @@ func (s *Service) populateClaimRecoveryProjections(ctx context.Context) error {
 	if !ok {
 		return hubapi.NativeWorkItemStorageUnavailable()
 	}
-	_, err := owner.BackfillChangeRecoveryProjections(ctx, tracker.OrganizationID(s.appOrganizationID()), eventstore.NewContent(s.runDetailStore()), corestore.MaxPageSize)
+	_, err := owner.BackfillChangeRecoveryProjections(ctx, tracker.OrganizationID(s.appOrganizationID()), eventstore.NewContent(s.RunDetailStore()), corestore.MaxPageSize)
 	return err
 }
 

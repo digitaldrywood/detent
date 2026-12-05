@@ -44,10 +44,10 @@ func (s *Service) hostedBillingCheckout(c echo.Context) error {
 	}
 	if api {
 		if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
-			return s.invalidAPIRequest(c, err)
+			return s.InvalidAPIRequest(c, err)
 		}
 		if err := request.validate(true); err != nil {
-			return s.nativeAPIError(c, err)
+			return s.NativeAPIError(c, err)
 		}
 	}
 	if !api {
@@ -70,7 +70,7 @@ func (s *Service) hostedBillingCheckout(c echo.Context) error {
 		case errors.As(err, &failure):
 			return s.hostedBillingFailure(c, api, failure.Status, failure.Message)
 		default:
-			return s.nativeAPIError(c, err)
+			return s.NativeAPIError(c, err)
 		}
 	}
 	if api {
@@ -138,10 +138,10 @@ func (s *Service) hostedBillingPortal(c echo.Context) error {
 	var request struct{ hostedIdempotent }
 	if api {
 		if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
-			return s.invalidAPIRequest(c, err)
+			return s.InvalidAPIRequest(c, err)
 		}
 		if err := request.validate(true); err != nil {
-			return s.nativeAPIError(c, err)
+			return s.NativeAPIError(c, err)
 		}
 	}
 
@@ -162,7 +162,7 @@ func (s *Service) hostedBillingPortal(c echo.Context) error {
 		case errors.As(err, &failure):
 			return s.hostedBillingFailure(c, api, failure.Status, failure.Message)
 		default:
-			return s.nativeAPIError(c, err)
+			return s.NativeAPIError(c, err)
 		}
 	}
 	if api {
@@ -296,7 +296,7 @@ func (s *Service) hostedBillingFailure(c echo.Context, api bool, status int, mes
 	if code == "" {
 		code = "billing_failed"
 	}
-	return s.refusedAPIError(c, status, code, message, hubapi.APIErrorResponse{Code: code, Message: message})
+	return s.RefusedAPIError(c, status, code, message, hubapi.APIErrorResponse{Code: code, Message: message})
 }
 
 func (s *Service) hostedBillingDestination(c echo.Context, api bool, url string) error {

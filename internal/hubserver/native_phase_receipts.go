@@ -41,7 +41,7 @@ func validNativePhaseBranch(branch string) bool {
 }
 
 func (s *Service) nativeExecutionItem(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope, id tracker.NativeWorkItemID, write bool) (corestore.WorkItem, error) {
-	if err := s.authorizeAccessScope(ctx, r, scope, write); err != nil {
+	if err := s.AuthorizeAccessScope(ctx, r, scope, write); err != nil {
 		return corestore.WorkItem{}, err
 	}
 	project, err := r.Project(ctx, scope.Project)
@@ -104,12 +104,12 @@ func (s *Service) nativeExecutionAttempt(ctx context.Context, r tenantstore.Read
 func (s *Service) publishNativePhaseReceipt(c echo.Context) error {
 	var input tracker.NativePhaseReceipt
 	if err := hubapi.DecodeAPIJSON(c, &input); err != nil {
-		return s.invalidAPIRequest(c, err)
+		return s.InvalidAPIRequest(c, err)
 	}
 	if strings.TrimSpace(input.IdempotencyKey) == "" || len(input.IdempotencyKey) > 256 || input.LeaseID == "" ||
 		input.FencingToken <= 0 || input.AttemptID == "" || input.PolicyID == "" || !nativePhaseName.MatchString(input.Phase) ||
 		!validNativePhaseBranch(input.Branch) || !validNativeGitSource(input.HeadSHA, input.TreeSHA) || !changerequest.ValidHash(input.InputDigest, 64) {
-		return s.nativeAPIError(c, hubapi.NativePublicInvalid("Phase receipt requires the lease, attempt, phase, branch, commit, tree, policy and input digest"))
+		return s.NativeAPIError(c, hubapi.NativePublicInvalid("Phase receipt requires the lease, attempt, phase, branch, commit, tree, policy and input digest"))
 	}
 	scope := hubscope.NativeRequestScope(c)
 	ctx := c.Request().Context()
@@ -142,7 +142,7 @@ func (s *Service) publishNativePhaseReceipt(c echo.Context) error {
 		return err
 	})
 	if err != nil {
-		return s.nativeAPIError(c, hubapi.ProjectRecordError(err))
+		return s.NativeAPIError(c, hubapi.ProjectRecordError(err))
 	}
 	return c.JSON(http.StatusOK, recorded)
 }
@@ -151,12 +151,12 @@ func (s *Service) getNativePhaseReceipts(c echo.Context) error {
 	params := c.QueryParams()
 	phases, digests, policyID := params["phase"], params["input_digest"], c.QueryParam("policy_id")
 	if len(phases) != len(digests) || len(phases) > 64 || (len(phases) > 0 && (policyID == "" || len(policyID) > 256)) {
-		return s.nativeAPIError(c, hubapi.NativePublicInvalid("Phase continuation requires a policy and an input digest for each requested phase"))
+		return s.NativeAPIError(c, hubapi.NativePublicInvalid("Phase continuation requires a policy and an input digest for each requested phase"))
 	}
 	seen := make(map[string]bool, len(phases))
 	for i, phase := range phases {
 		if seen[phase] || !nativePhaseName.MatchString(phase) || !changerequest.ValidHash(digests[i], 64) {
-			return s.nativeAPIError(c, hubapi.NativePublicInvalid("Phase continuation has an invalid or repeated phase or input digest"))
+			return s.NativeAPIError(c, hubapi.NativePublicInvalid("Phase continuation has an invalid or repeated phase or input digest"))
 		}
 		seen[phase] = true
 	}
@@ -184,7 +184,7 @@ func (s *Service) getNativePhaseReceipts(c echo.Context) error {
 		return err
 	})
 	if err != nil {
-		return s.nativeAPIError(c, hubapi.ProjectRecordError(err))
+		return s.NativeAPIError(c, hubapi.ProjectRecordError(err))
 	}
 	return c.JSON(http.StatusOK, response)
 }

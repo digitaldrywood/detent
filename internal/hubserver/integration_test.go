@@ -536,7 +536,7 @@ func TestCutoverSourceClosureAndProjectionCoalescing(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			raw, err := eventstore.NewContent(f.service.runDetailStore()).Receipt(t.Context(), pending.Payload)
+			raw, err := eventstore.NewContent(f.service.RunDetailStore()).Receipt(t.Context(), pending.Payload)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -650,7 +650,7 @@ func TestCutoverRefusesChangedAuthoritySourcesAndRollsBack(t *testing.T) {
 				finishImportFixture(t, f, startImportFixture(t, f, 1, true, first.Revision))
 				status = http.StatusUnprocessableEntity
 			case "uncertain compatibility write":
-				payload, err := eventstore.NewContent(f.service.runDetailStore()).PrepareReceipt(t.Context(), eventstore.Receipt{OrganizationID: f.project.OrganizationID}, []byte(`{"state":"Todo"}`))
+				payload, err := eventstore.NewContent(f.service.RunDetailStore()).PrepareReceipt(t.Context(), eventstore.Receipt{OrganizationID: f.project.OrganizationID}, []byte(`{"state":"Todo"}`))
 				if err != nil {
 					t.Fatal(err)
 				}

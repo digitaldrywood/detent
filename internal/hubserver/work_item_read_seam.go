@@ -12,22 +12,22 @@ import (
 )
 
 func (s *Service) workItemReader() workitemread.Reader {
-	deps := workitemread.Deps{Tenants: s.config.TenantRepository, Access: s.config.AccessRepository, Details: s.detailBatchService().Contextual(), Now: s.config.Clock, Organization: s.accessOrganization(), Authority: s.accessAuthority, Authorize: s.authorizeAccessScope}
+	deps := workitemread.Deps{Tenants: s.config.TenantRepository, Access: s.config.AccessRepository, Details: s.detailBatchService().Contextual(), Now: s.config.Clock, Organization: s.accessOrganization(), Authority: s.accessAuthority, Authorize: s.AuthorizeAccessScope}
 	if s.config.Hosted != nil {
 		deps.Hosted, deps.PublicURL = true, s.config.Hosted.PublicURL
 	}
 	return workitemread.New(deps)
 }
 
-func (s *Service) readWorkItemRecord(ctx context.Context, scope hubscope.NativeScope, id string) (corestore.WorkItem, eventstore.CollaborationVersion, error) {
+func (s *Service) ReadWorkItemRecord(ctx context.Context, scope hubscope.NativeScope, id string) (corestore.WorkItem, eventstore.CollaborationVersion, error) {
 	return s.workItemReader().Record(ctx, scope, id)
 }
 
-func (s *Service) hydrateWorkItemRecord(ctx context.Context, row corestore.WorkItem, version eventstore.CollaborationVersion) (tracker.NativeIssue, error) {
+func (s *Service) HydrateWorkItemRecord(ctx context.Context, row corestore.WorkItem, version eventstore.CollaborationVersion) (tracker.NativeIssue, error) {
 	return s.workItemReader().Hydrate(ctx, row, version)
 }
 
-func (s *Service) hydrateCanonicalWorkItemRecord(ctx context.Context, row corestore.WorkItem, version eventstore.CollaborationVersion) (tracker.NativeIssue, error) {
+func (s *Service) HydrateCanonicalWorkItemRecord(ctx context.Context, row corestore.WorkItem, version eventstore.CollaborationVersion) (tracker.NativeIssue, error) {
 	return s.workItemReader().HydrateCanonical(ctx, row, version)
 }
 
@@ -60,7 +60,7 @@ func (s *Service) nativeIssueResponse(issue tracker.NativeIssue) tracker.NativeI
 }
 
 func (s *Service) duplicateDeps() workduplicates.Deps {
-	return workduplicates.Deps{Tenants: s.config.TenantRepository, Details: s.runDetailStore(), Now: s.config.Clock, Logger: s.config.Logger, AuthorizeRecord: s.authorizeWorkItemRecordScope, Read: s.readWorkItem}
+	return workduplicates.Deps{Tenants: s.config.TenantRepository, Details: s.RunDetailStore(), Now: s.config.Clock, Logger: s.config.Logger, AuthorizeRecord: s.AuthorizeWorkItemRecordScope, Read: s.readWorkItem}
 }
 
 func (s *Service) prepareWorkItemDuplicates(ctx context.Context, scope hubscope.NativeScope, request tracker.CreateIssue, machine bool) (*workduplicates.Search, error) {

@@ -12,6 +12,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/budget"
 	"github.com/digitaldrywood/detent/internal/hubmaintenance"
 	"github.com/digitaldrywood/detent/internal/hubserver/actionstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
@@ -50,7 +51,6 @@ type (
 	projectSpriteAllocation        = projectops.ProjectSpriteAllocation
 	projectSpriteAllocationRequest = projectops.ProjectSpriteAllocationRequest
 	spritePoolCommand              = projectops.SpritePoolCommand
-	spritePoolMember               = projectops.SpritePoolMember
 	spritePoolView                 = projectops.SpritePoolView
 )
 
@@ -91,8 +91,8 @@ func (s *Service) projectAdminOps() *projectops.Admin {
 		AppCredential:     s.appCredential,
 		AppAdministrator:  s.appAdministrator,
 		HostedAPIError:    s.hostedAPIError,
-		InvalidAPIRequest: s.invalidAPIRequest,
-		NativeAPIError:    s.nativeAPIError,
+		InvalidAPIRequest: s.InvalidAPIRequest,
+		NativeAPIError:    s.NativeAPIError,
 		NativeMutationStatus: func(c echo.Context, status int, mutation tracker.Mutation, input any) error {
 			return s.nativeMutationStatus(c, status, mutation, input, nil)
 		},
@@ -107,8 +107,8 @@ func (s *Service) deleteCloudProject(c echo.Context) error {
 
 func (s *Service) renameProject(c echo.Context) error {
 	return projectadmin.Rename(c, projectadmin.RenameDeps{
-		InvalidRequest: s.invalidAPIRequest,
-		APIError:       s.nativeAPIError,
+		InvalidRequest: s.InvalidAPIRequest,
+		APIError:       s.NativeAPIError,
 		Mutate: func(c echo.Context, request projectadmin.RenameRequest) error {
 			return s.nativeMutation(c, request.Mutation, request, nil)
 		},
@@ -137,19 +137,19 @@ func (s *Service) projectIconOps() *projectops.IconService {
 		Repository:          s.config.TenantRepository,
 		Clock:               s.config.Clock,
 		Icons:               icons,
-		InvalidAPIRequest:   s.invalidAPIRequest,
-		NativeAPIError:      s.nativeAPIError,
+		InvalidAPIRequest:   s.InvalidAPIRequest,
+		NativeAPIError:      s.NativeAPIError,
 		OperationID:         projectOperationID,
 		NativeCommandReplay: s.nativeCommandReplay,
-		ReadProjectRecord:   s.readProjectRecord,
+		ReadProjectRecord:   s.ReadProjectRecord,
 		ProjectIntegrationRecord: func(record projectstore.Record) any {
 			return projectIntegrationRecord(record)
 		},
 		RequireFeatureRecord: func(ctx context.Context, w tenantstore.Writer, feature string, now time.Time) error {
 			return s.database.plansService().RequireFeatureRecord(ctx, w, feature, now)
 		},
-		TenantReceiptMutation: s.tenantReceiptMutation,
-		AuthorizeAccessScope:  s.authorizeAccessScope,
+		TenantReceiptMutation: s.TenantReceiptMutation,
+		AuthorizeAccessScope:  s.AuthorizeAccessScope,
 		AttachmentQuotaLimit:  s.attachmentQuotaLimit,
 	})
 }
@@ -191,19 +191,19 @@ func (s *Service) projectActionOps() *projectops.ActionService {
 		Repository:                   s.config.TenantRepository,
 		AccessRepository:             s.config.AccessRepository,
 		Clock:                        s.config.Clock,
-		RunDetailStore:               s.runDetailStore,
-		ContentContext:               s.contentContext,
-		InvalidAPIRequest:            s.invalidAPIRequest,
-		NativeAPIError:               s.nativeAPIError,
-		AuthorizeAccessScope:         s.authorizeAccessScope,
-		RecheckProjectRecordMutation: s.recheckProjectRecordMutation,
+		RunDetailStore:               s.RunDetailStore,
+		ContentContext:               s.ContentContext,
+		InvalidAPIRequest:            s.InvalidAPIRequest,
+		NativeAPIError:               s.NativeAPIError,
+		AuthorizeAccessScope:         s.AuthorizeAccessScope,
+		RecheckProjectRecordMutation: s.RecheckProjectRecordMutation,
 		NativeOperation:              nativeOperation,
 		WorkItemRecordReceipt:        s.workItemRecordReceipt,
 		RequireFeatureRecord: func(ctx context.Context, w tenantstore.Writer, feature string, now time.Time) error {
 			return s.database.plansService().RequireFeatureRecord(ctx, w, feature, now)
 		},
 		ChargeProjectCommand:  s.chargeProjectCommand,
-		AccessRead:            s.accessRead,
+		AccessRead:            s.AccessRead,
 		AccessWrite:           s.accessWrite,
 		RelayArchiveReference: s.relayArchiveReference,
 		RetainRelayArchive:    s.retainRelayArchive,
@@ -289,48 +289,46 @@ func (s *Service) queueActionRunRecord(ctx context.Context, scope hubscope.Nativ
 func (s *Service) projectPlacementOps() *projectops.PlacementService {
 	return projectops.NewPlacement(projectops.PlacementDeps{
 		Repository:                     s.config.TenantRepository,
-		RunDetailStore:                 s.runDetailStore,
-		AccessRead:                     s.accessRead,
+		RunDetailStore:                 s.RunDetailStore,
+		AccessRead:                     s.AccessRead,
 		RunnerFromRoutingRecord:        runnerFromRoutingRecord,
 		ProjectRecordModel:             s.projectRecordModel,
-		HydrateCanonicalWorkItemRecord: s.hydrateCanonicalWorkItemRecord,
+		HydrateCanonicalWorkItemRecord: s.HydrateCanonicalWorkItemRecord,
 		CheckMonthlyBudget: func(ctx context.Context, scope hubscope.NativeScope, exposure budget.CostExposure, admitted bool, now time.Time) (budget.MonthlyDecision, error) {
 			return checkMonthlyBudget(ctx, nil, scope, exposure, admitted, now, s.config.TenantRepository)
 		},
 	})
 }
 
-func readPlacementRunners(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope, now time.Time) ([]hubrecords.PlacementRunner, error) {
-	return projectops.NewPlacement(projectops.PlacementDeps{
-		RunnerFromRoutingRecord: runnerFromRoutingRecord,
-	}).ReadPlacementRunners(ctx, r, scope, now)
-}
-
 func claimPlacementAllowed(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope, identity runnerstore.Identity, machine leasestore.Machine, plan hubrecords.NativeClaimPlan, overrides []tracker.NativeCapacityCandidate, workspace bool, now time.Time, snapshot *hubrecords.PlacementSnapshot) (bool, string, error) {
 	return projectops.NewPlacement(projectops.PlacementDeps{}).ClaimPlacementAllowed(ctx, r, scope, identity, machine, plan, overrides, workspace, now, snapshot)
 }
 
-func (s *Service) readPlacementSnapshot(ctx context.Context, scope hubscope.NativeScope, now time.Time, overrides []tracker.NativeCapacityCandidate) (hubrecords.PlacementSnapshot, error) {
+func (s *Service) ReadPlacementSnapshot(ctx context.Context, scope hubscope.NativeScope, now time.Time, overrides []tracker.NativeCapacityCandidate) (hubrecords.PlacementSnapshot, error) {
 	return s.projectPlacementOps().ReadPlacementSnapshot(ctx, scope, now, overrides)
 }
 
-func (s *Service) readOrganizationPlacementSnapshot(ctx context.Context, scope hubscope.NativeScope, now time.Time) (hubrecords.PlacementSnapshot, error) {
+func (s *Service) ReadOrganizationPlacementSnapshot(ctx context.Context, scope hubscope.NativeScope, now time.Time) (hubrecords.PlacementSnapshot, error) {
 	return s.projectPlacementOps().ReadOrganizationPlacementSnapshot(ctx, scope, now)
+}
+
+func (s *Service) ReadPlacementRunners(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope, now time.Time) ([]hubrecords.PlacementRunner, error) {
+	return s.projectPlacementOps().ReadPlacementRunners(ctx, r, scope, now)
 }
 
 func (s *Service) projectConfigurationOps() *projectops.ConfigurationService {
 	return projectops.NewConfiguration(projectops.ConfigurationDeps{
 		Repository:                               s.config.TenantRepository,
 		Clock:                                    s.config.Clock,
-		RunDetailStore:                           s.runDetailStore,
+		RunDetailStore:                           s.RunDetailStore,
 		ProjectScope:                             (hubProjectExecutor{s}).projectScope,
-		AuthorizeAccessScope:                     s.authorizeAccessScope,
-		AuthorizeWorkItemRecordScope:             s.authorizeWorkItemRecordScope,
-		RecheckProjectRecordMutation:             s.recheckProjectRecordMutation,
-		ReadTenantProjectPolicy:                  s.readTenantProjectPolicy,
+		AuthorizeAccessScope:                     s.AuthorizeAccessScope,
+		AuthorizeWorkItemRecordScope:             s.AuthorizeWorkItemRecordScope,
+		RecheckProjectRecordMutation:             s.RecheckProjectRecordMutation,
+		ReadTenantProjectPolicy:                  s.ReadTenantProjectPolicy,
 		DecodeTenantProjectPolicy:                s.decodeTenantProjectPolicy,
 		RegisterConfigurationContent:             s.registerConfigurationContent,
-		ResolveOperatorChatAuthority:             s.resolveOperatorChatAuthority,
+		ResolveOperatorChatAuthority:             s.ResolveOperatorChatAuthority,
 		TenantProjectPolicyRevisionForDescriptor: s.tenantProjectPolicyRevisionForDescriptor,
 	})
 }
@@ -343,7 +341,7 @@ func (e hubProjectExecutor) projectConfigurationCommand(ctx context.Context, nam
 	return e.service.projectConfigurationOps().ProjectConfigurationCommand(ctx, name, args, preview)
 }
 
-func (s *Service) configurationRequestAuthority(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope, now time.Time, operation string) error {
+func (s *Service) ConfigurationRequestAuthority(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope, now time.Time, operation string) error {
 	return s.projectConfigurationOps().ConfigurationRequestAuthority(ctx, r, scope, now, operation)
 }
 
@@ -359,74 +357,62 @@ func (s *Service) recordConfigurationPolicyObservation(ctx context.Context, scop
 	return s.projectConfigurationOps().RecordConfigurationPolicyObservation(ctx, scope, observation)
 }
 
+func (s *Service) RequireFeatureRecord(ctx context.Context, w tenantstore.Writer, feature string, now time.Time) error {
+	return s.database.plansService().RequireFeatureRecord(ctx, w, feature, now)
+}
+func (s *Service) ProjectRecordActor(scope hubscope.NativeScope) tenantstore.ProjectActor {
+	return projectRecordActor(scope)
+}
+func (s *Service) MonthlySpriteAllowed(ctx context.Context, scope hubscope.NativeScope, now time.Time) (bool, error) {
+	return monthlySpriteAllowed(ctx, nil, scope, now, s.database.billingRepository)
+}
+func (s *Service) CheckMonthlyBudgetBilling(ctx context.Context, scope hubscope.NativeScope, exposure budget.CostExposure, admitted bool, now time.Time) (budget.MonthlyDecision, error) {
+	return checkMonthlyBudget(ctx, nil, scope, exposure, admitted, now, s.database.billingRepository)
+}
+func (s *Service) CheckMonthlyBudgetTenant(ctx context.Context, scope hubscope.NativeScope, exposure budget.CostExposure, admitted bool, now time.Time) (budget.MonthlyDecision, error) {
+	return checkMonthlyBudget(ctx, nil, scope, exposure, admitted, now, s.config.TenantRepository)
+}
+func (s *Service) MonthlyBudgetRetainsRunner(ctx context.Context, scope hubscope.NativeScope, machine tracker.MachineID) (bool, error) {
+	return monthlyBudgetRetainsRunner(ctx, nil, scope, machine, s.database.billingRepository)
+}
+func (s *Service) ReadBillingMonthlyBudgetInput(ctx context.Context, reader billingstore.Reader, scope hubscope.NativeScope, now time.Time) (billingstore.MonthlyBudgetInput, error) {
+	return readBillingMonthlyBudgetInput(ctx, reader, scope, now)
+}
+func (s *Service) GenerateToken() (string, error) { return s.config.Deps().GenerateToken() }
+func (s *Service) PrepareChangeContent(ctx context.Context, organization string, data []byte) (attachment.ArchiveReference, error) {
+	return prepareChangeContent(ctx, organization, data)
+}
+func (s *Service) RunnerFromRoutingRecord(record runnerstore.RoutingRecord, now time.Time, urgent runnerstore.UrgentUpdate) runnerauth.Runner {
+	return runnerFromRoutingRecord(record, now, urgent)
+}
+func (s *Service) ProviderWait(code, message string) error { return providerWait(code, message) }
+func (s *Service) StartSpritePoolForQueue(ctx context.Context, scope hubscope.NativeScope) {
+	if s.startSpritePoolForQueue != nil {
+		s.startSpritePoolForQueue(ctx, scope)
+	}
+}
+
 func (s *Service) projectSpriteOps() *projectops.SpriteService {
 	publicURL := ""
 	if s.config.Hosted != nil {
 		publicURL = s.config.Hosted.PublicURL
 	}
 	return projectops.NewSprites(projectops.SpriteDeps{
-		Repository:            s.config.TenantRepository,
-		AccessRepository:      s.config.AccessRepository,
-		Clock:                 s.config.Clock,
-		Logger:                s.config.Logger,
-		Version:               s.config.Version,
-		BusyTimeout:           s.config.BusyTimeout,
-		HostedEnabled:         s.config.Hosted != nil,
-		HostedPublicURL:       publicURL,
-		SecretKeys:            s.config.SecretKeys,
-		SpritesHTTPClient:     s.config.SpritesHTTPClient,
-		WorkerCancel:          s.workerCancel,
-		GenerateToken:         func() (string, error) { return s.config.Deps().GenerateToken() },
-		RunDetailStore:        s.runDetailStore,
-		ContentContext:        s.contentContext,
-		FreshRunDetailContext: s.freshRunDetailContext,
-		AccessRead:            s.accessRead,
-		AuthorizeAccessScope:  s.authorizeAccessScope,
-		RequireNativeScope:    s.requireNativeScope,
-		NativeAPIError:        s.nativeAPIError,
-		InvalidAPIRequest:     s.invalidAPIRequest,
-		RefusedAPIError: func(c echo.Context, status int, code, message string, body hubapi.APIErrorResponse) error {
-			return s.refusedAPIError(c, status, code, message, body)
-		},
-		RecheckProjectRecordMutation:  s.recheckProjectRecordMutation,
-		AuthorizedChangeRecordReceipt: s.authorizedChangeRecordReceipt,
-		TenantReceiptMutation:         s.tenantReceiptMutation,
-		RequireFeatureRecord: func(ctx context.Context, w tenantstore.Writer, feature string, now time.Time) error {
-			return s.database.plansService().RequireFeatureRecord(ctx, w, feature, now)
-		},
-		ApplyRunnerTenantUsage: func(ctx context.Context, w tenantstore.Writer, now time.Time, usageID string, create, failOnLimit bool) error {
-			return s.applyRunnerTenantUsage(ctx, w, now, usageID, create, failOnLimit)
-		},
-		RevokeRunnerIdentityTenant:    s.revokeRunnerIdentityTenant,
-		ProjectRunnerSetupDeclaration: s.projectRunnerSetupDeclaration,
-		ProjectRecordActor:            projectRecordActor,
-		RunnerFromRoutingRecord:       runnerFromRoutingRecord,
-		PrepareChangeContent:          prepareChangeContent,
-		ProviderWait:                  providerWait,
-		SecretAAD:                     secretAAD,
-		ResolveSpritesSecret:          s.resolveSpritesSecret,
-		AuditSecretUse:                s.auditSecretUse,
-		MonthlySpriteAllowed: func(ctx context.Context, scope hubscope.NativeScope, now time.Time) (bool, error) {
-			return monthlySpriteAllowed(ctx, nil, scope, now, s.database.billingRepository)
-		},
-		CheckMonthlyBudgetBilling: func(ctx context.Context, scope hubscope.NativeScope, exposure budget.CostExposure, admitted bool, now time.Time) (budget.MonthlyDecision, error) {
-			return checkMonthlyBudget(ctx, nil, scope, exposure, admitted, now, s.database.billingRepository)
-		},
-		CheckMonthlyBudgetTenant: func(ctx context.Context, scope hubscope.NativeScope, exposure budget.CostExposure, admitted bool, now time.Time) (budget.MonthlyDecision, error) {
-			return checkMonthlyBudget(ctx, nil, scope, exposure, admitted, now, s.config.TenantRepository)
-		},
-		MonthlyBudgetRetainsRunner: func(ctx context.Context, scope hubscope.NativeScope, machine tracker.MachineID) (bool, error) {
-			return monthlyBudgetRetainsRunner(ctx, nil, scope, machine, s.database.billingRepository)
-		},
-		ReadBillingMonthlyBudgetInput:     readBillingMonthlyBudgetInput,
-		ReadPlacementSnapshot:             s.readPlacementSnapshot,
-		ReadOrganizationPlacementSnapshot: s.readOrganizationPlacementSnapshot,
-		ReadPlacementRunners:              readPlacementRunners,
-		StartSpritePoolForQueue: func(ctx context.Context, scope hubscope.NativeScope) {
-			if s.startSpritePoolForQueue != nil {
-				s.startSpritePoolForQueue(ctx, scope)
-			}
-		},
+		Repository:        s.config.TenantRepository,
+		AccessRepository:  s.config.AccessRepository,
+		Clock:             s.config.Clock,
+		Logger:            s.config.Logger,
+		Version:           s.config.Version,
+		HostedEnabled:     s.config.Hosted != nil,
+		HostedPublicURL:   publicURL,
+		SecretKeys:        s.config.SecretKeys,
+		SpritesHTTPClient: s.config.SpritesHTTPClient,
+		API:               s,
+		Auth:              s,
+		Secrets:           s,
+		Budget:            s,
+		Placement:         s,
+		Runtime:           s,
 	})
 }
 
@@ -523,14 +509,14 @@ func (s *Service) startSpriteLifecyclePass(ctx context.Context, scope hubscope.N
 			if recheckBudget && !s.spriteLifecycleBudgetAllowed(wakeContext, scope.Organization) {
 				return
 			}
-			if _, err := s.wakeOrganizationSpriteRunners(wakeContext, scope); err != nil {
+			if _, err := s.projectSpriteOps().WakeOrganizationSpriteRunners(wakeContext, scope); err != nil {
 				if wakeContext.Err() == nil {
 					s.config.Logger.Warn("sprite runners could not be woken", "error", err)
 				}
 				return
 			}
 		}
-		if err := s.scaleSpritePool(wakeContext, scope, state != ""); err != nil && wakeContext.Err() == nil {
+		if err := s.projectSpriteOps().ScaleSpritePool(wakeContext, scope, state != ""); err != nil && wakeContext.Err() == nil {
 			s.config.Logger.Warn("Sprite pool lifecycle failed", "organization", scope.Organization, "project", scope.Project, "error", err)
 		}
 	}()
@@ -543,66 +529,10 @@ func (s *Service) stopSpriteRunners() {
 	s.spriteWakeWork.Wait()
 }
 
-func (s *Service) checkProjectSprites(ctx context.Context, scope hubscope.NativeScope) (string, error) {
-	return s.projectSpriteOps().CheckProjectSprites(ctx, scope)
-}
-
-func (s *Service) wakeSpriteRunners(ctx context.Context, scope hubscope.NativeScope, state string) (int, error) {
-	return s.projectSpriteOps().WakeSpriteRunners(ctx, scope, state)
-}
-
-func (s *Service) wakeOrganizationSpriteRunners(ctx context.Context, scope hubscope.NativeScope) (int, error) {
-	return s.projectSpriteOps().WakeOrganizationSpriteRunners(ctx, scope)
-}
-
-func (s *Service) registerSpritePoolRoutes(e *echo.Echo) {
-	s.projectSpriteOps().RegisterSpritePoolRoutes(e)
-}
-
 func (s *Service) getSpritePool(c echo.Context) error {
 	return s.projectSpriteOps().GetSpritePool(c)
 }
 
 func (s *Service) setSpritePool(c echo.Context) error {
 	return s.projectSpriteOps().SetSpritePool(c)
-}
-
-func (s *Service) describeSpritePoolMembers(ctx context.Context, scope hubscope.NativeScope, members []spritePoolMember) error {
-	return s.projectSpriteOps().DescribeSpritePoolMembers(ctx, scope, members)
-}
-
-func (s *Service) spritePoolResponse(ctx context.Context, scope hubscope.NativeScope) (spritePoolView, error) {
-	return s.projectSpriteOps().SpritePoolResponse(ctx, scope)
-}
-
-func (s *Service) readSpritePool(ctx context.Context, scope hubscope.NativeScope) (spritePoolView, error) {
-	return s.projectSpriteOps().ReadSpritePool(ctx, scope)
-}
-
-func (s *Service) setSpritePoolCommand(ctx context.Context, scope hubscope.NativeScope, input spritePoolCommand) (spritePoolView, error) {
-	return s.projectSpriteOps().SetSpritePoolCommand(ctx, scope, input)
-}
-
-func (s *Service) executeSpritePoolSettingsCommand(ctx context.Context, scope hubscope.NativeScope, command tracker.Mutation, input any, resolve func(spritePoolSettings) (spritePoolSettings, *string, error)) error {
-	return s.projectSpriteOps().ExecuteSpritePoolSettingsCommand(ctx, scope, command, input, resolve)
-}
-
-func (s *Service) scaleSpritePool(ctx context.Context, scope hubscope.NativeScope, allowCreate bool) error {
-	return s.projectSpriteOps().ScaleSpritePool(ctx, scope, allowCreate)
-}
-
-func (s *Service) spritePoolRecordAuthority(ctx context.Context, scope hubscope.NativeScope, revision *int64) (string, error) {
-	return s.projectSpriteOps().SpritePoolRecordAuthority(ctx, scope, revision)
-}
-
-func (s *Service) spritePoolRunner(ctx context.Context, scope hubscope.NativeScope, id string) (runnerauth.Runner, error) {
-	return s.projectSpriteOps().SpritePoolRunner(ctx, scope, id)
-}
-
-func (s *Service) readProjectSpriteAllocation(ctx context.Context, scope hubscope.NativeScope) (projectSpriteAllocation, error) {
-	return s.projectSpriteOps().ReadProjectSpriteAllocation(ctx, scope)
-}
-
-func (s *Service) setProjectSpriteAllocationRecord(ctx context.Context, scope hubscope.NativeScope, operation string, request projectSpriteAllocationRequest) (json.RawMessage, error) {
-	return s.projectSpriteOps().SetProjectSpriteAllocationRecord(ctx, scope, operation, request)
 }

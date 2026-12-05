@@ -84,7 +84,7 @@ func (f dispatchGuardFixture) candidate(t *testing.T) bool {
 	now := f.service.config.Clock()
 	var plan hubrecords.NativeClaimPlan
 	err := f.service.config.TenantRepository.(tenantstore.SnapshotRepository).ReadTenantSnapshot(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		if err := f.service.authorizeAccessScope(ctx, r, scope, true); err != nil {
+		if err := f.service.AuthorizeAccessScope(ctx, r, scope, true); err != nil {
 			return err
 		}
 		query := nativeTenantCandidateQuery(scope, request, f.issue.WorkItemID, now)
@@ -259,11 +259,11 @@ func rewriteDispatchAttemptFixture(t *testing.T, f dispatchGuardFixture, mutate 
 	if err != nil {
 		t.Fatal(err)
 	}
-	ref, err := f.service.runDetailStore().StoreDetail(ctx, string(scope.Organization), raw)
+	ref, err := f.service.RunDetailStore().StoreDetail(ctx, string(scope.Organization), raw)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := validateNativeDetailReference(ctx, f.service.runDetailStore(), scope.Organization, ref, raw); err != nil {
+	if err := validateNativeDetailReference(ctx, f.service.RunDetailStore(), scope.Organization, ref, raw); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.service.config.TenantRepository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
@@ -544,7 +544,7 @@ func TestClaimCandidatesRequireUnansweredWorkItem(t *testing.T) {
 						if err != nil {
 							t.Fatal(err)
 						}
-						row, err := eventstore.NewContent(f.service.runDetailStore()).PrepareEvidence(t.Context(), eventstore.Evidence{OrganizationID: f.project.OrganizationID, ChangeID: change.ID, Kind: "review"}, raw)
+						row, err := eventstore.NewContent(f.service.RunDetailStore()).PrepareEvidence(t.Context(), eventstore.Evidence{OrganizationID: f.project.OrganizationID, ChangeID: change.ID, Kind: "review"}, raw)
 						if err != nil {
 							t.Fatal(err)
 						}
@@ -769,7 +769,7 @@ func TestClaimCandidatesRequireUnansweredWorkItem(t *testing.T) {
 					decision = "changes_requested"
 				}
 				request := tracker.ReviewChange{Mutation: tracker.Mutation{IdempotencyKey: "review-after-wait"}, Decision: decision, Body: "Review current source"}
-				if _, err := f.service.config.TenantRepository.(*postgres.Repository).BackfillCurrentChangeReviews(t.Context(), f.project.OrganizationID, eventstore.NewContent(f.service.runDetailStore()), corestore.MaxPageSize); err != nil {
+				if _, err := f.service.config.TenantRepository.(*postgres.Repository).BackfillCurrentChangeReviews(t.Context(), f.project.OrganizationID, eventstore.NewContent(f.service.RunDetailStore()), corestore.MaxPageSize); err != nil {
 					t.Fatal(err)
 				}
 				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, changePath+"/reviews", f.token, request), http.StatusOK)
@@ -1042,7 +1042,7 @@ func TestNativeRecordedDependencyUsesCurrentEdges(t *testing.T) {
 		t.Helper()
 		found := false
 		if err := f.service.config.TenantRepository.ReadTenant(t.Context(), scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-			if err := f.service.authorizeAccessScope(t.Context(), r, scope, false); err != nil {
+			if err := f.service.AuthorizeAccessScope(t.Context(), r, scope, false); err != nil {
 				return err
 			}
 			page, err := r.CandidatePage(t.Context(), claimstore.CandidateQuery{ProjectID: scope.Project, Scope: string(scope.Project), WorkItemID: f.issue.WorkItemID, AvailableAt: f.service.config.Clock(), Limit: 1})
@@ -1086,11 +1086,11 @@ func TestNativeRecordedDependencyUsesCurrentEdges(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ref, err := f.service.runDetailStore().StoreDetail(t.Context(), string(scope.Organization), raw)
+	ref, err := f.service.RunDetailStore().StoreDetail(t.Context(), string(scope.Organization), raw)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := validateNativeDetailReference(t.Context(), f.service.runDetailStore(), scope.Organization, ref, raw); err != nil {
+	if err := validateNativeDetailReference(t.Context(), f.service.RunDetailStore(), scope.Organization, ref, raw); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
@@ -1175,7 +1175,7 @@ func seedHubOwnedBlockedRecovery(t *testing.T, f nativeFixture, issue tracker.Na
 	from := issue.State
 	issue.State = "Blocked"
 	issue.Revision++
-	content := eventstore.NewContent(f.service.runDetailStore())
+	content := eventstore.NewContent(f.service.RunDetailStore())
 	raw, err := json.Marshal(issue)
 	if err != nil {
 		t.Fatal(err)
@@ -1347,7 +1347,7 @@ func TestHubOwnedBlockedRecoveryVerifiesCurrentBase(t *testing.T) {
 		ChangeVersionInput: tracker.ChangeVersionInput{HeadSHA: strings.Repeat("b", 40), BaseSHA: strings.Repeat("a", 40), PolicyID: f.policy, Repository: repository, AttemptID: f.attempt},
 	}
 	change := tracker.ChangeRequest{ID: changeID, OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, WorkItemID: f.issue.WorkItemID, CurrentVersion: version.ID, Revision: 1, Title: "Source change", CreatedAt: f.now, UpdatedAt: f.now}
-	content := eventstore.NewContent(f.service.runDetailStore())
+	content := eventstore.NewContent(f.service.RunDetailStore())
 	changeRow, err := content.PrepareChange(t.Context(), f.project.OrganizationID, historyTestJSON(t, change))
 	if err != nil {
 		t.Fatal(err)

@@ -341,7 +341,7 @@ func TestEventCompactionRollback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	row, err := eventstore.NewContent(a.service.runDetailStore()).PrepareEvent(t.Context(), a.scope.Organization, raw)
+	row, err := eventstore.NewContent(a.service.RunDetailStore()).PrepareEvent(t.Context(), a.scope.Organization, raw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -376,7 +376,7 @@ func TestEventCompactionRollback(t *testing.T) {
 	}
 	spans := 0
 	for _, row := range stored {
-		event, err := eventstore.NewContent(a.service.runDetailStore()).Event(t.Context(), row)
+		event, err := eventstore.NewContent(a.service.RunDetailStore()).Event(t.Context(), row)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -535,11 +535,11 @@ func (a *terminalAttemptFixture) canonicalEvents(t *testing.T) ([]eventstore.Eve
 	payloads := map[string][]byte{}
 	for _, row := range rows {
 		ref := eventstore.Reference(row.PayloadObjectKey, row.PayloadSHA256, row.PayloadBytes, row.PayloadContentBytes)
-		raw, err := a.service.runDetailStore().ReadDetail(t.Context(), string(a.scope.Organization), ref)
+		raw, err := a.service.RunDetailStore().ReadDetail(t.Context(), string(a.scope.Organization), ref)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := eventstore.NewContent(a.service.runDetailStore()).Event(t.Context(), row); err != nil {
+		if _, err := eventstore.NewContent(a.service.RunDetailStore()).Event(t.Context(), row); err != nil {
 			t.Fatal(err)
 		}
 		payloads[row.ID] = bytes.Clone(raw)

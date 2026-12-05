@@ -483,7 +483,7 @@ func TestNativeSourceTransfer(t *testing.T) {
 					}
 					response = httptest.NewRecorder()
 					hosted := &Service{config: Config{Hosted: &hostedplans.HostedConfig{}, Logger: discardLogger()}}
-					if err := hosted.nativeAPIError(echo.New().NewContext(httptest.NewRequest(http.MethodPost, itemPath+"/source-recovery", nil), response), refusal); err != nil {
+					if err := hosted.NativeAPIError(echo.New().NewContext(httptest.NewRequest(http.MethodPost, itemPath+"/source-recovery", nil), response), refusal); err != nil {
 						t.Fatal(err)
 					}
 					failure := requireNativeCode(t, response, test.status, "invalid_request")
@@ -527,7 +527,7 @@ func TestNativeSourceTransfer(t *testing.T) {
 			}
 			audited := 0
 			after := int64(0)
-			content := eventstore.NewContent(f.service.runDetailStore())
+			content := eventstore.NewContent(f.service.RunDetailStore())
 			for {
 				var events []eventstore.Event
 				if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(reader tenantstore.Reader) error {

@@ -19,7 +19,7 @@ import (
 
 func (s *Service) changeFilesService(caller hubscope.NativeScope) *changefiles.Service {
 	return changefiles.New(changefiles.Deps{
-		Repository: s.config.TenantRepository, Details: s.runDetailStore, CurrentTime: s.database.currentTime,
+		Repository: s.config.TenantRepository, Details: s.RunDetailStore, CurrentTime: s.database.currentTime,
 		Context: func(ctx context.Context) context.Context {
 			return hubcontent.IsolateContentContext(s.runDetailContext(ctx))
 		},
@@ -34,7 +34,7 @@ func (s *Service) changeFilesService(caller hubscope.NativeScope) *changefiles.S
 			return s.changeRecordReceipt(ctx, caller, operation, key, hash)
 		},
 		RecordError: hubapi.ProjectRecordError, Scope: func(c echo.Context) hubapi.Scope { return s.authorization().Scope(hubscope.NativeRequestScope(c)) },
-		Error: func(c echo.Context, err error) error { return s.nativeAPIError(c, hubapi.FromFeatureError(err)) }, InvalidRequest: s.invalidAPIRequest,
+		Error: func(c echo.Context, err error) error { return s.NativeAPIError(c, hubapi.FromFeatureError(err)) }, InvalidRequest: s.InvalidAPIRequest,
 	})
 }
 

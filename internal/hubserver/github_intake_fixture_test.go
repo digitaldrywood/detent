@@ -47,7 +47,7 @@ func testPrepareGitHubBatchRecord(ctx context.Context, s *Service, scope hubscop
 	if err != nil {
 		return projectstore.IntakeBatch{}, err
 	}
-	payload, err := eventstore.NewContent(s.runDetailStore()).PrepareReceipt(ctx, eventstore.Receipt{OrganizationID: scope.Organization}, raw)
+	payload, err := eventstore.NewContent(s.RunDetailStore()).PrepareReceipt(ctx, eventstore.Receipt{OrganizationID: scope.Organization}, raw)
 	return projectstore.IntakeBatch{ProjectID: scope.Project, ID: batch.ID, Revision: batch.Revision, Status: batch.Status, HubOwned: batch.HubOwned, Payload: payload}, err
 }
 
@@ -71,7 +71,7 @@ func gitHubWebhookRecordFixture(t *testing.T) (*Service, *time.Time, map[tracker
 		}); err != nil {
 			t.Fatal(err)
 		}
-		scope, err := service.gitHubIntegrationScope(t.Context(), "org", project)
+		scope, err := service.githubImportService().IntegrationScope(t.Context(), "org", project)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -80,7 +80,7 @@ func gitHubWebhookRecordFixture(t *testing.T) (*Service, *time.Time, map[tracker
 			t.Fatal(err)
 		}
 		snapshot := linkedSnapshotFromSource(*page.Issue, now.Add(-time.Hour))
-		issue, err := service.importGitHubSnapshotRecord(t.Context(), scope, "seed:"+string(project), tracker.GitHubIssuePreview{URL: page.Issue.URL, Number: 1}, snapshot, "Triage", nil)
+		issue, err := service.githubImportService().ImportSnapshotRecord(t.Context(), scope, "seed:"+string(project), tracker.GitHubIssuePreview{URL: page.Issue.URL, Number: 1}, snapshot, "Triage", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -138,7 +138,7 @@ func (f *batchFixture) scope(t *testing.T) hubscope.NativeScope {
 
 func (f *batchFixture) refresh(t *testing.T) {
 	t.Helper()
-	batch, err := f.service.loadGitHubBatchRecord(t.Context(), f.scope(t))
+	batch, err := f.service.githubImportService().LoadBatchRecord(t.Context(), f.scope(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -201,7 +201,7 @@ func testLoadGitHubBatchState(ctx context.Context, s *Service, scope hubscope.Na
 	}
 	var row projectstore.IntakeBatch
 	err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		if err := s.authorizeAccessScope(ctx, r, scope, false); err != nil {
+		if err := s.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 			return err
 		}
 		reader, ok := r.(projectstore.IntakeBatchReader)
@@ -215,7 +215,7 @@ func testLoadGitHubBatchState(ctx context.Context, s *Service, scope hubscope.Na
 	if err != nil {
 		return nil, err
 	}
-	raw, err := eventstore.NewContent(s.runDetailStore()).Receipt(ctx, row.Payload)
+	raw, err := eventstore.NewContent(s.RunDetailStore()).Receipt(ctx, row.Payload)
 	if err != nil {
 		return nil, err
 	}
@@ -231,7 +231,7 @@ func testBindGitHubBatchIssuer(ctx context.Context, s *Service, scope hubscope.N
 	if record.Issuer == nil || !record.Issuer.Valid() || record.Issuer.OrganizationID != string(scope.Organization) || record.RequestedBy == nil {
 		return scope, &hubapi.NativeError{Code: "intake_authority_unavailable", Message: "Confirm the intake with current operator authority before continuing", Status: http.StatusConflict, PublicMessage: true}
 	}
-	authority, err := s.resolveOperatorChatAuthority(ctx, record.Issuer.Identity, record.Issuer.Origin)
+	authority, err := s.ResolveOperatorChatAuthority(ctx, record.Issuer.Identity, record.Issuer.Origin)
 	if err != nil {
 		return scope, err
 	}

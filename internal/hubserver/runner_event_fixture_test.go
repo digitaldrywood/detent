@@ -33,7 +33,7 @@ func seedRunnerEventTenant(t *testing.T, service *Service, template runnerPGFixt
 	descriptor := hubTestPolicy()
 	policy := descriptor.WithID()
 	var err error
-	f.policy, err = eventstore.NewContent(service.runDetailStore()).PrepareProjectPolicy(t.Context(), org, policy)
+	f.policy, err = eventstore.NewContent(service.RunDetailStore()).PrepareProjectPolicy(t.Context(), org, policy)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,7 +88,7 @@ func seedRunnerEventTenant(t *testing.T, service *Service, template runnerPGFixt
 			if err != nil {
 				return err
 			}
-			itemVersion, err := eventstore.NewContent(service.runDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: org, ProjectID: "prj_runner", WorkItemID: item.NativeID, RecordID: string(item.NativeID), Revision: item.Revision}, itemRaw)
+			itemVersion, err := eventstore.NewContent(service.RunDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: org, ProjectID: "prj_runner", WorkItemID: item.NativeID, RecordID: string(item.NativeID), Revision: item.Revision}, itemRaw)
 			if err != nil {
 				return err
 			}
@@ -132,7 +132,7 @@ func seedRunnerCommandHistory(t *testing.T, fixture runnerPGFixture, org tracker
 		if err != nil {
 			t.Fatal(err)
 		}
-		event, err := eventstore.NewContent(fixture.service.runDetailStore()).PrepareEvent(t.Context(), org, raw)
+		event, err := eventstore.NewContent(fixture.service.RunDetailStore()).PrepareEvent(t.Context(), org, raw)
 		if err != nil {
 			t.Fatal(err)
 		}

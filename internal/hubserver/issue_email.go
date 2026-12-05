@@ -221,7 +221,7 @@ func (s *Service) issueVerificationPending(ctx context.Context, project tracker.
 	if err != nil {
 		return false, 0, fmt.Errorf("read notification work item: %w", err)
 	}
-	issue, err := s.hydrateCanonicalWorkItemRecord(ctx, row, version)
+	issue, err := s.HydrateCanonicalWorkItemRecord(ctx, row, version)
 	if err != nil {
 		return false, 0, fmt.Errorf("read notification verification: %w", err)
 	}

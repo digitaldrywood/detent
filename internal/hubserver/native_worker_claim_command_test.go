@@ -44,7 +44,7 @@ func TestNativeClaimAndReleaseCheckRunnerAuthority(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		content := eventstore.NewContent(f.service.runDetailStore())
+		content := eventstore.NewContent(f.service.RunDetailStore())
 		raw, err := content.CollaborationVersion(t.Context(), version)
 		if err != nil {
 			t.Fatal(err)

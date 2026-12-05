@@ -55,7 +55,7 @@ func historyRepairSource(t *testing.T, f changeFixture, base tracker.ChangeVersi
 		if err != nil {
 			t.Fatal(err)
 		}
-		bundle, err = eventstore.NewContent(f.service.runDetailStore()).SourceBundle(t.Context(), f.project.OrganizationID, row, *base.Source)
+		bundle, err = eventstore.NewContent(f.service.RunDetailStore()).SourceBundle(t.Context(), f.project.OrganizationID, row, *base.Source)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -72,7 +72,7 @@ func historyRepairSource(t *testing.T, f changeFixture, base tracker.ChangeVersi
 
 func historyRepairImportSource(t *testing.T, target changeFixture, fixture *neutralimporttest.Fixture) coreimport.CoreChangeImportSource {
 	t.Helper()
-	objects := target.service.runDetailStore()
+	objects := target.service.RunDetailStore()
 	return coreimport.CoreChangeImportSource{BundlePath: fixture.Write(), OrganizationID: target.project.OrganizationID, SourceObjects: objects, Objects: objects}
 }
 

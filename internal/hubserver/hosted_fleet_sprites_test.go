@@ -76,7 +76,7 @@ func TestHostedFleetSprites(t *testing.T) {
 						break
 					}
 				}
-				if _, err := f.service.wakeSpriteRunners(t.Context(), scope, state); err != nil {
+				if _, err := f.service.projectSpriteOps().WakeSpriteRunners(t.Context(), scope, state); err != nil {
 					t.Fatal(err)
 				}
 			}

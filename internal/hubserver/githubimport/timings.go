@@ -23,7 +23,7 @@ func (s *Service) ReadNativeGitHubTimings(ctx context.Context, scope hubscope.Na
 	if scope.Credential.Runner.RunnerID != "" && scope.Credential.Runner.RunnerID != runner {
 		return tracker.NativeGitHubTimingEvidence{}, hubapi.NativeNotFound()
 	}
-	evidence, err := s.deps.ReadNativeRuntime(ctx, scope, item, attempt)
+	evidence, err := s.deps.WorkItems.ReadNativeRuntime(ctx, scope, item, attempt)
 	if err != nil {
 		return tracker.NativeGitHubTimingEvidence{}, err
 	}

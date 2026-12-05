@@ -79,8 +79,8 @@ func (s *Service) getSlackIntegration(c echo.Context) error {
 		return s.hostedAPIError(c, err)
 	}
 	var result slackIntegrationStatus
-	err = s.accessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
-		if err := s.authorizeAccessScope(ctx, r, scope, false); err != nil {
+	err = s.AccessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
+		if err := s.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 			return err
 		}
 		owner, ok := r.(postgres.SlackReader)
@@ -92,7 +92,7 @@ func (s *Service) getSlackIntegration(c echo.Context) error {
 		return err
 	})
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	c.Response().Header().Set("Cache-Control", "no-store")
 	return c.JSON(http.StatusOK, result)
@@ -184,7 +184,7 @@ func (s *Service) setSlackIntegration(c echo.Context) error {
 		return err
 	})
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSON(http.StatusOK, result)
 }
@@ -214,7 +214,7 @@ func (s *Service) testSlackIntegration(c echo.Context) error {
 		return nil
 	})
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	if revision == 0 {
 		return s.hostedJSONError(c, http.StatusUnprocessableEntity, "Save a Slack webhook before sending a test message")
@@ -245,7 +245,7 @@ func (s *Service) testSlackIntegration(c echo.Context) error {
 		return err
 	})
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSON(http.StatusOK, status)
 }

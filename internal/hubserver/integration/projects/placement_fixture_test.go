@@ -219,9 +219,161 @@ func testSpriteOps(h *hubfixture.Hub) *projectops.SpriteService {
 	return testSpriteOpsWith(h, nil)
 }
 
+type testSpriteHost struct {
+	projectops.SpriteAuthorizer
+	hub           *hubfixture.Hub
+	placement     *projectops.PlacementService
+	clock         func() time.Time
+	generateToken func() (string, error)
+}
+
+func (t testSpriteHost) AuthorizeAccessScope(_ context.Context, _ accessstore.Reader, _ hubscope.NativeScope, _ bool) error {
+	return nil
+}
+func (t testSpriteHost) RecheckProjectRecordMutation(_ context.Context, _ hubscope.NativeScope) error {
+	return nil
+}
+func (t testSpriteHost) RequireFeatureRecord(_ context.Context, _ tenantstore.Writer, _ string, _ time.Time) error {
+	return nil
+}
+func (t testSpriteHost) ProjectRecordActor(scope hubscope.NativeScope) tenantstore.ProjectActor {
+	actor := scope.Actor()
+	return tenantstore.ProjectActor{CredentialID: scope.Credential.ID, PrincipalID: actor.PrincipalID}
+}
+func (t testSpriteHost) ResolveSpritesSecret(ctx context.Context, _ hubapi.NativeQueryer, scope hubscope.NativeScope) (hubscope.NativeScope, string, hubsecrets.Envelope, error) {
+	var secret accessstore.Secret
+	err := t.hub.Repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+		var err error
+		secret, err = r.AccessSecret(ctx, scope.Project, flySpritesToken)
+		if errors.Is(err, corestore.ErrNotFound) && scope.Project != "" {
+			secret, err = r.AccessSecret(ctx, "", flySpritesToken)
+		}
+		return err
+	})
+	if err != nil {
+		return scope, "", hubsecrets.Envelope{}, err
+	}
+	resolved := scope
+	resolved.Project = secret.ProjectID
+	return resolved, secret.OrganizationSlug, secret.Envelope, nil
+}
+func (t testSpriteHost) AuditSecretUse(_ context.Context, _ hubscope.NativeScope, _ int) error {
+	return nil
+}
+func (t testSpriteHost) MonthlySpriteAllowed(_ context.Context, _ hubscope.NativeScope, _ time.Time) (bool, error) {
+	return true, nil
+}
+func (t testSpriteHost) checkMonthlyBudget(ctx context.Context, scope hubscope.NativeScope, exposure budget.CostExposure, admitted bool, now time.Time) (budget.MonthlyDecision, error) {
+	var decision budget.MonthlyDecision
+	err := t.hub.Repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(reader tenantstore.Reader) error {
+		input, err := readTestMonthlyBudgetInput(ctx, reader, scope, now)
+		if err != nil {
+			return err
+		}
+		input.Exposure, input.Admitted = exposure, admitted
+		decision, err = billingstore.EvaluateMonthlyBudget(input)
+		return err
+	})
+	return decision, err
+}
+func (t testSpriteHost) CheckMonthlyBudgetBilling(ctx context.Context, scope hubscope.NativeScope, exposure budget.CostExposure, admitted bool, now time.Time) (budget.MonthlyDecision, error) {
+	return t.checkMonthlyBudget(ctx, scope, exposure, admitted, now)
+}
+func (t testSpriteHost) CheckMonthlyBudgetTenant(ctx context.Context, scope hubscope.NativeScope, exposure budget.CostExposure, admitted bool, now time.Time) (budget.MonthlyDecision, error) {
+	return t.checkMonthlyBudget(ctx, scope, exposure, admitted, now)
+}
+func (t testSpriteHost) MonthlyBudgetRetainsRunner(_ context.Context, _ hubscope.NativeScope, _ tracker.MachineID) (bool, error) {
+	return false, nil
+}
+func (t testSpriteHost) ReadBillingMonthlyBudgetInput(ctx context.Context, reader billingstore.Reader, scope hubscope.NativeScope, now time.Time) (billingstore.MonthlyBudgetInput, error) {
+	return readTestMonthlyBudgetInput(ctx, reader, scope, now)
+}
+func (t testSpriteHost) AccessRead(ctx context.Context, organization tracker.OrganizationID, fn func(tenantstore.Reader) error) error {
+	return t.hub.Repository.ReadTenant(ctx, organization, corestore.Serving, fn)
+}
+func (t testSpriteHost) GenerateToken() (string, error)         { return t.generateToken() }
+func (t testSpriteHost) RunDetailStore() attachment.DetailStore { return t.hub.Config.RunDetails }
+func (t testSpriteHost) StartSpritePoolForQueue(context.Context, hubscope.NativeScope) {
+}
+func (t testSpriteHost) ApplyRunnerTenantUsage(_ context.Context, _ billingstore.Writer, _ time.Time, _ string, _, _ bool) error {
+	return nil
+}
+func (t testSpriteHost) RunnerFromRoutingRecord(record runnerstore.RoutingRecord, now time.Time, urgent runnerstore.UrgentUpdate) runnerauth.Runner {
+	return testRunnerFromRoutingRecord(record, now, urgent)
+}
+func (t testSpriteHost) ProviderWait(code, message string) error {
+	return &hubapi.NativeError{Status: http.StatusServiceUnavailable, Code: code, Message: message}
+}
+func (t testSpriteHost) ContentContext(ctx context.Context) context.Context {
+	if ctx.Value(hubcontent.ChangeContentKey{}) != nil {
+		return ctx
+	}
+	return context.WithValue(ctx, hubcontent.ChangeContentKey{}, &hubcontent.ChangeContent{
+		Store:            t.hub.Config.RunDetails,
+		ReadOrganization: string(t.hub.Primary),
+		ReadReference: func(ctx context.Context, key string) (attachment.ArchiveReference, error) {
+			var ref attachment.ArchiveReference
+			err := t.hub.Repository.ReadTenant(ctx, t.hub.Primary, corestore.Serving, func(r tenantstore.Reader) error {
+				obj, err := r.ArchiveObject(ctx, key)
+				if err != nil {
+					return err
+				}
+				ref = obj.Reference
+				return nil
+			})
+			return ref, err
+		},
+	})
+}
+func (t testSpriteHost) PrepareChangeContent(ctx context.Context, organization string, data []byte) (attachment.ArchiveReference, error) {
+	ref, err := t.hub.Config.RunDetails.StoreDetail(ctx, organization, data)
+	if err != nil {
+		return ref, err
+	}
+	err = t.hub.Repository.WriteTenant(ctx, tracker.OrganizationID(organization), corestore.Serving, func(w tenantstore.Writer) error {
+		_, err := w.RegisterArchiveObject(ctx, artifactstore.ArchiveObject{
+			OrganizationID: tracker.OrganizationID(organization),
+			ID:             hubapi.NewID("arc"),
+			Reference:      ref,
+			CreatedAt:      t.clock(),
+		})
+		return err
+	})
+	return ref, err
+}
+func (t testSpriteHost) ProjectRunnerSetupDeclaration(ctx context.Context, scope hubscope.NativeScope) (*bool, error) {
+	var declared *bool
+	err := t.hub.Repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+		runners, err := t.placement.ReadPlacementRunners(ctx, r, scope, t.clock())
+		if err != nil {
+			return err
+		}
+		for _, runner := range runners {
+			if runner.State != "active" || runner.ConnectionHealth != "online" {
+				continue
+			}
+			checks, err := r.RunnerLocalChecks(ctx, runner.RunnerID, scope.Project)
+			if errors.Is(err, corestore.ErrNotFound) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if checks.Checkout != "passed" || checks.RunnerSetupDeclared == nil {
+				continue
+			}
+			declared = checks.RunnerSetupDeclared
+			if !*declared {
+				break
+			}
+		}
+		return nil
+	})
+	return declared, err
+}
+
 func testSpriteOpsWith(h *hubfixture.Hub, generateToken func() (string, error)) *projectops.SpriteService {
 	placement := testPlacementOps(h)
-	details := func() attachment.DetailStore { return h.Config.RunDetails }
 	publicURL := ""
 	if h.Config.Hosted != nil {
 		publicURL = h.Config.Hosted.PublicURL
@@ -233,173 +385,22 @@ func testSpriteOpsWith(h *hubfixture.Hub, generateToken func() (string, error)) 
 	if generateToken == nil {
 		generateToken = apikey.GenerateToken
 	}
-	busyTimeout := h.Config.BusyTimeout
-	if busyTimeout <= 0 {
-		busyTimeout = 30 * time.Second
-	}
+	host := testSpriteHost{hub: h, placement: placement, clock: clock, generateToken: generateToken}
 	return projectops.NewSprites(projectops.SpriteDeps{
 		Repository:        h.Repository,
 		AccessRepository:  h.Repository,
 		Clock:             clock,
 		Logger:            hubfixture.DiscardLogger(),
 		Version:           h.Config.Version,
-		BusyTimeout:       busyTimeout,
 		HostedEnabled:     h.Config.Hosted != nil,
 		HostedPublicURL:   publicURL,
 		SecretKeys:        h.Config.SecretKeys,
 		SpritesHTTPClient: h.Config.SpritesHTTPClient,
-		GenerateToken:     generateToken,
-		RunDetailStore:    details,
-		ContentContext: func(ctx context.Context) context.Context {
-			if ctx.Value(hubcontent.ChangeContentKey{}) != nil {
-				return ctx
-			}
-			return context.WithValue(ctx, hubcontent.ChangeContentKey{}, &hubcontent.ChangeContent{
-				Store:            details(),
-				ReadOrganization: string(h.Primary),
-				ReadReference: func(ctx context.Context, key string) (attachment.ArchiveReference, error) {
-					var ref attachment.ArchiveReference
-					err := h.Repository.ReadTenant(ctx, h.Primary, corestore.Serving, func(r tenantstore.Reader) error {
-						obj, err := r.ArchiveObject(ctx, key)
-						if err != nil {
-							return err
-						}
-						ref = obj.Reference
-						return nil
-					})
-					return ref, err
-				},
-			})
-		},
-		FreshRunDetailContext: func(ctx context.Context) context.Context {
-			return ctx
-		},
-		AccessRead: func(ctx context.Context, organization tracker.OrganizationID, fn func(tenantstore.Reader) error) error {
-			return h.Repository.ReadTenant(ctx, organization, corestore.Serving, fn)
-		},
-		AuthorizeAccessScope: func(_ context.Context, _ accessstore.Reader, _ hubscope.NativeScope, _ bool) error {
-			return nil
-		},
-		RecheckProjectRecordMutation: func(_ context.Context, _ hubscope.NativeScope) error { return nil },
-		RequireFeatureRecord:         func(_ context.Context, _ tenantstore.Writer, _ string, _ time.Time) error { return nil },
-		ApplyRunnerTenantUsage:       func(_ context.Context, _ tenantstore.Writer, _ time.Time, _ string, _, _ bool) error { return nil },
-		StartSpritePoolForQueue:      func(context.Context, hubscope.NativeScope) {},
-		RevokeRunnerIdentityTenant: func(ctx context.Context, w tenantstore.Writer, organization tracker.OrganizationID, runnerID, actorID string, now func() time.Time) error {
-			return (runnerfleet.IdentityDeps{
-				ApplyUsage: func(context.Context, billingstore.Writer, time.Time, string, bool, bool) error { return nil },
-			}).RevokeRunnerIdentityTenant(ctx, w, organization, runnerID, actorID, now)
-		},
-		ProjectRunnerSetupDeclaration: func(ctx context.Context, scope hubscope.NativeScope) (*bool, error) {
-			var declared *bool
-			err := h.Repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-				runners, err := placement.ReadPlacementRunners(ctx, r, scope, clock())
-				if err != nil {
-					return err
-				}
-				for _, runner := range runners {
-					if runner.State != "active" || runner.ConnectionHealth != "online" {
-						continue
-					}
-					checks, err := r.RunnerLocalChecks(ctx, runner.RunnerID, scope.Project)
-					if errors.Is(err, corestore.ErrNotFound) {
-						continue
-					}
-					if err != nil {
-						return err
-					}
-					if checks.Checkout != "passed" || checks.RunnerSetupDeclared == nil {
-						continue
-					}
-					declared = checks.RunnerSetupDeclared
-					if !*declared {
-						break
-					}
-				}
-				return nil
-			})
-			return declared, err
-		},
-		RunnerFromRoutingRecord: testRunnerFromRoutingRecord,
-		PrepareChangeContent: func(ctx context.Context, organization string, data []byte) (attachment.ArchiveReference, error) {
-			ref, err := details().StoreDetail(ctx, organization, data)
-			if err != nil {
-				return ref, err
-			}
-			err = h.Repository.WriteTenant(ctx, tracker.OrganizationID(organization), corestore.Serving, func(w tenantstore.Writer) error {
-				_, err := w.RegisterArchiveObject(ctx, artifactstore.ArchiveObject{
-					OrganizationID: tracker.OrganizationID(organization),
-					ID:             hubapi.NewID("arc"),
-					Reference:      ref,
-					CreatedAt:      clock(),
-				})
-				return err
-			})
-			return ref, err
-		},
-		ProviderWait: func(code, message string) error {
-			return &hubapi.NativeError{Status: http.StatusServiceUnavailable, Code: code, Message: message}
-		},
-		SecretAAD: func(organization, project, kind string) []byte {
-			return accessstore.SecretAAD(tracker.OrganizationID(organization), tracker.ProjectID(project), kind)
-		},
-		ResolveSpritesSecret: func(ctx context.Context, _ hubapi.NativeQueryer, scope hubscope.NativeScope) (hubscope.NativeScope, string, hubsecrets.Envelope, error) {
-			var secret accessstore.Secret
-			err := h.Repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-				var err error
-				secret, err = r.AccessSecret(ctx, scope.Project, flySpritesToken)
-				if errors.Is(err, corestore.ErrNotFound) && scope.Project != "" {
-					secret, err = r.AccessSecret(ctx, "", flySpritesToken)
-				}
-				return err
-			})
-			if err != nil {
-				return scope, "", hubsecrets.Envelope{}, err
-			}
-			resolved := scope
-			resolved.Project = secret.ProjectID
-			return resolved, secret.OrganizationSlug, secret.Envelope, nil
-		},
-		AuditSecretUse: func(_ context.Context, _ hubscope.NativeScope, _ int) error { return nil },
-		MonthlySpriteAllowed: func(_ context.Context, _ hubscope.NativeScope, _ time.Time) (bool, error) {
-			return true, nil
-		},
-		CheckMonthlyBudgetBilling: func(ctx context.Context, scope hubscope.NativeScope, exposure budget.CostExposure, admitted bool, now time.Time) (budget.MonthlyDecision, error) {
-			var decision budget.MonthlyDecision
-			err := h.Repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(reader tenantstore.Reader) error {
-				input, err := readTestMonthlyBudgetInput(ctx, reader, scope, now)
-				if err != nil {
-					return err
-				}
-				input.Exposure, input.Admitted = exposure, admitted
-				decision, err = billingstore.EvaluateMonthlyBudget(input)
-				return err
-			})
-			return decision, err
-		},
-		CheckMonthlyBudgetTenant: func(ctx context.Context, scope hubscope.NativeScope, exposure budget.CostExposure, admitted bool, now time.Time) (budget.MonthlyDecision, error) {
-			var decision budget.MonthlyDecision
-			err := h.Repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(reader tenantstore.Reader) error {
-				input, err := readTestMonthlyBudgetInput(ctx, reader, scope, now)
-				if err != nil {
-					return err
-				}
-				input.Exposure, input.Admitted = exposure, admitted
-				decision, err = billingstore.EvaluateMonthlyBudget(input)
-				return err
-			})
-			return decision, err
-		},
-		MonthlyBudgetRetainsRunner: func(_ context.Context, _ hubscope.NativeScope, _ tracker.MachineID) (bool, error) {
-			return false, nil
-		},
-		ReadBillingMonthlyBudgetInput:     readTestMonthlyBudgetInput,
-		ReadPlacementSnapshot:             placement.ReadPlacementSnapshot,
-		ReadOrganizationPlacementSnapshot: placement.ReadOrganizationPlacementSnapshot,
-		ReadPlacementRunners:              placement.ReadPlacementRunners,
-		ProjectRecordActor: func(scope hubscope.NativeScope) tenantstore.ProjectActor {
-			actor := scope.Actor()
-			return tenantstore.ProjectActor{CredentialID: scope.Credential.ID, PrincipalID: actor.PrincipalID}
-		},
+		Auth:              host,
+		Secrets:           host,
+		Budget:            host,
+		Placement:         placement,
+		Runtime:           host,
 	})
 }
 

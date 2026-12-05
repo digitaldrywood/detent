@@ -15,7 +15,7 @@ type nativeBoardResult = operatorcommands.NativeBoardResult
 
 func (s *Service) executeBoardRead(ctx context.Context, call operatortool.Call) (operatortool.Result, error) {
 	deps := operatorcommands.BoardDeps{
-		Now: s.config.Clock, ReadProject: s.readProjectRecord, ReadIssues: s.readIssues,
+		Now: s.config.Clock, ReadProject: s.ReadProjectRecord, ReadIssues: s.readIssues,
 		NativeProject: func(ctx context.Context, record projectstore.Record) (tracker.NativeProject, error) {
 			return s.projectRecordNative(ctx, record)
 		},

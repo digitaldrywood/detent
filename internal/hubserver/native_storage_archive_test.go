@@ -621,7 +621,7 @@ SELECT entry FROM (
 		if version.OrganizationID != f.project.OrganizationID || version.ProjectID != f.project.ID || version.WorkItemID != issue.WorkItemID || version.RecordID != comment.ID || version.Revision < 1 || version.Revision > 40 || seen[version.Revision] {
 			t.Fatalf("wrong immutable version=%+v", version)
 		}
-		raw, err := eventstore.NewContent(service.runDetailStore()).CollaborationVersion(t.Context(), version)
+		raw, err := eventstore.NewContent(service.RunDetailStore()).CollaborationVersion(t.Context(), version)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -997,7 +997,7 @@ func TestNativeStorageArchiveRunTimeline(t *testing.T) {
 		}
 		return nil
 	}
-	observer := &storageArchiveDetailObserver{DetailStore: a.service.runDetailStore(), check: check}
+	observer := &storageArchiveDetailObserver{DetailStore: a.service.RunDetailStore(), check: check}
 	a.service.config.RunDetails = observer
 	var mu sync.Mutex
 	objects := map[string][]byte{}

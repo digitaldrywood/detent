@@ -555,7 +555,7 @@ func testPostgresAttemptEvidence(t *testing.T, service *Service, admin *sql.DB, 
 			if err != nil {
 				return err
 			}
-			raw, err := eventstore.NewContent(service.runDetailStore()).Receipt(t.Context(), receipt)
+			raw, err := eventstore.NewContent(service.RunDetailStore()).Receipt(t.Context(), receipt)
 			if err != nil {
 				return err
 			}

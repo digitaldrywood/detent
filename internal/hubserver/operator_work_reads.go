@@ -105,7 +105,7 @@ func (r operatorWorkReads) ReadWork(ctx context.Context, name string, request op
 		if err := s.authorizeProjectRecord(ctx, scope, false); err != nil {
 			return operatortool.Result{}, hubapi.SafeWorkReadError(err)
 		}
-		record, err := s.readProjectRecord(ctx, scope)
+		record, err := s.ReadProjectRecord(ctx, scope)
 		if err != nil {
 			return operatortool.Result{}, hubapi.SafeWorkReadError(err)
 		}
@@ -113,7 +113,7 @@ func (r operatorWorkReads) ReadWork(ctx context.Context, name string, request op
 		if err != nil {
 			return operatortool.Result{}, hubapi.SafeWorkReadError(err)
 		}
-		approval, err := s.readTenantProjectPolicy(ctx, scope.Organization, scope.Project)
+		approval, err := s.ReadTenantProjectPolicy(ctx, scope.Organization, scope.Project)
 		if err != nil {
 			return operatortool.Result{}, hubapi.SafeWorkReadError(err)
 		}
@@ -184,7 +184,7 @@ func (r operatorWorkReads) ReadWork(ctx context.Context, name string, request op
 		if request.AttemptID > 0 {
 			selector = strconv.FormatInt(request.AttemptID, 10)
 		}
-		evidence, err := s.readNativeRuntime(ctx, scope, request.Reference, selector)
+		evidence, err := s.ReadNativeRuntime(ctx, scope, request.Reference, selector)
 		if err != nil {
 			return operatortool.Result{}, hubapi.SafeWorkReadError(err)
 		}
@@ -427,7 +427,7 @@ func (s *Service) readOperatorAttemptSnapshots(ctx context.Context, scope hubsco
 	var sequence int64
 	var partial bool
 	err := repository.ReadTenantSnapshot(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		if err := s.authorizeAccessScope(ctx, r, scope, false); err != nil {
+		if err := s.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 			return err
 		}
 		project, err := r.Project(ctx, scope.Project)
@@ -504,7 +504,7 @@ func (s *Service) projectReporterTemplates(ctx context.Context, scope hubscope.N
 		}
 		return templates, nil
 	}
-	approval, err := s.readTenantProjectPolicy(ctx, scope.Organization, scope.Project)
+	approval, err := s.ReadTenantProjectPolicy(ctx, scope.Organization, scope.Project)
 	if err != nil {
 		return nil, err
 	}

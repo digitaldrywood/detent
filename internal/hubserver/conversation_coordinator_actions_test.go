@@ -281,7 +281,7 @@ func TestCoordinatorProjectActions(t *testing.T) {
 						clock.Add(int64(time.Minute))
 					}
 					waitCoordinatorIdle(t, t.Context(), f.service)
-					f.service.operatorChat = chat.NewService(nil, nil, hostedOperatorExecutor{f.service}, chat.WithClock(f.service.config.Clock), chat.WithSessionStore(operatorChatStore{f.service.database}, f.service.resolveOperatorChatAuthority))
+					f.service.operatorChat = chat.NewService(nil, nil, hostedOperatorExecutor{f.service}, chat.WithClock(f.service.config.Clock), chat.WithSessionStore(operatorChatStore{f.service.database}, f.service.ResolveOperatorChatAuthority))
 				}
 				tools := coordinator.NewToolset(c, record.ID, []conversationMessageRecord{user})
 				if mcpPost {
@@ -355,7 +355,7 @@ func TestCoordinatorProjectActions(t *testing.T) {
 						f.grant(t, u, false, false)
 					}
 					if sharedEntry {
-						f.service.operatorChat = chat.NewService(nil, nil, hostedOperatorExecutor{f.service}, chat.WithClock(f.service.config.Clock), chat.WithSessionStore(operatorChatStore{f.service.database}, f.service.resolveOperatorChatAuthority))
+						f.service.operatorChat = chat.NewService(nil, nil, hostedOperatorExecutor{f.service}, chat.WithClock(f.service.config.Clock), chat.WithSessionStore(operatorChatStore{f.service.database}, f.service.ResolveOperatorChatAuthority))
 					}
 					if outcome == "shared entry rotated" || outcome == "shared entry absent channel" || outcome == "shared entry expired" || outcome == "shared entry mismatched principal" || outcome == "shared entry revoked" || outcome == "shared entry changed issuer" || outcome == "shared entry changed generation" || outcome == "shared entry no write grant" {
 						for _, section := range []string{"work_item", "work_runs"} {
@@ -1585,7 +1585,7 @@ func assertCoordinatorSplitPostgresEffect(t *testing.T, f hostedSecurityFixture,
 		}); err != nil {
 			t.Fatal(err)
 		}
-		issue, err := f.service.hydrateWorkItemRecord(ctx, child, version)
+		issue, err := f.service.HydrateWorkItemRecord(ctx, child, version)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1662,7 +1662,7 @@ func coordinatorActionIssue(ctx context.Context, s *Service, organization tracke
 	if err != nil {
 		return tracker.NativeIssue{}, err
 	}
-	return s.hydrateCanonicalWorkItemRecord(ctx, row, version)
+	return s.HydrateCanonicalWorkItemRecord(ctx, row, version)
 }
 
 func coordinatorActionWriteIssue(t *testing.T, s *Service, organization tracker.OrganizationID, project tracker.ProjectID, id tracker.NativeWorkItemID, change func(*tracker.NativeIssue)) {
@@ -1679,7 +1679,7 @@ func coordinatorActionWriteIssue(t *testing.T, s *Service, organization tracker.
 	if err != nil {
 		t.Fatal(err)
 	}
-	version, err := eventstore.NewContent(s.runDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: organization, ProjectID: project, WorkItemID: id, RecordID: string(id), Revision: int64(issue.Revision)}, raw)
+	version, err := eventstore.NewContent(s.RunDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: organization, ProjectID: project, WorkItemID: id, RecordID: string(id), Revision: int64(issue.Revision)}, raw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1760,7 +1760,7 @@ func coordinatorActionParkAttempt(t *testing.T, s *Service, organization tracker
 	if err != nil {
 		t.Fatal(err)
 	}
-	ref, err := eventstore.NewContent(s.runDetailStore()).PreparePayload(t.Context(), organization, raw)
+	ref, err := eventstore.NewContent(s.RunDetailStore()).PreparePayload(t.Context(), organization, raw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1768,7 +1768,7 @@ func coordinatorActionParkAttempt(t *testing.T, s *Service, organization tracker
 	if err != nil {
 		t.Fatal(err)
 	}
-	event, err := eventstore.NewContent(s.runDetailStore()).PrepareEvent(t.Context(), organization, eventRaw)
+	event, err := eventstore.NewContent(s.RunDetailStore()).PrepareEvent(t.Context(), organization, eventRaw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1816,7 +1816,7 @@ func coordinatorActionEvents(t *testing.T, s *Service, organization tracker.Orga
 	}
 	result := make([]tracker.CollaborationEvent, 0, len(rows))
 	for _, row := range rows {
-		value, err := eventstore.NewContent(s.runDetailStore()).Event(t.Context(), row)
+		value, err := eventstore.NewContent(s.RunDetailStore()).Event(t.Context(), row)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1895,7 +1895,7 @@ func coordinatorActionSpriteSeed(t *testing.T, f hostedSecurityFixture, u hosted
 	if err != nil {
 		t.Fatal(err)
 	}
-	ref, err := prepareChangeContent(s.contentContext(t.Context()), string(organization), []byte("private-provider-secret"))
+	ref, err := prepareChangeContent(s.ContentContext(t.Context()), string(organization), []byte("private-provider-secret"))
 	if err != nil {
 		t.Fatal(err)
 	}

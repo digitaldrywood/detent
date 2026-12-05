@@ -21,7 +21,7 @@ import (
 )
 
 func (s *Service) authorizeNativeWorkflowScope(ctx context.Context, reader accessstore.Reader, scope hubscope.NativeScope) error {
-	if err := s.authorizeAccessScope(ctx, reader, scope, true); err != nil {
+	if err := s.AuthorizeAccessScope(ctx, reader, scope, true); err != nil {
 		return err
 	}
 	if scope.Credential.Hosted == nil {

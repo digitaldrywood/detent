@@ -70,7 +70,7 @@ func (s *Service) ProjectBatch(ctx context.Context, scope hubscope.NativeScope) 
 	var record projectstore.IntakeBatch
 	found := false
 	err := s.deps.Repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		if err := s.deps.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
+		if err := s.deps.Auth.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 			return err
 		}
 		var err error
@@ -95,7 +95,7 @@ func (s *Service) ProjectBatch(ctx context.Context, scope hubscope.NativeScope) 
 	if !found {
 		return projectBatchView(project.States, nil), nil
 	}
-	raw, err := eventstore.NewContent(s.deps.Details()).Receipt(ctx, record.Payload)
+	raw, err := eventstore.NewContent(s.deps.WorkItems.RunDetailStore()).Receipt(ctx, record.Payload)
 	if err != nil {
 		return BatchView{}, err
 	}

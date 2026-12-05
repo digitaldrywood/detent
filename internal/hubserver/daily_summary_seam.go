@@ -45,7 +45,7 @@ func (w dailySummaryWorkItems) Attempt(ctx context.Context, snapshot any, now ti
 }
 
 func (w dailySummaryWorkItems) Issue(ctx context.Context, row corestore.WorkItem, version eventstore.CollaborationVersion) (tracker.NativeIssue, error) {
-	return w.service.hydrateWorkItemRecord(ctx, row, version)
+	return w.service.HydrateWorkItemRecord(ctx, row, version)
 }
 
 func (s *Service) dailySummaryService() *dailysummary.Service {
@@ -75,8 +75,8 @@ func (s *Service) deliverDailySummaries(ctx context.Context, now time.Time) erro
 
 func (s *Service) dailySummaryHTTPDeps() dailysummary.HTTPDeps {
 	return dailysummary.HTTPDeps{Service: s.dailySummaryService, Auth: s.requestAuth,
-		Error:       func(c echo.Context, err error) error { return s.nativeAPIError(c, hubapi.FromFeatureError(err)) },
-		HostedError: s.hostedAPIError, JSONError: s.hostedJSONError, InvalidRequest: s.invalidAPIRequest,
+		Error:       func(c echo.Context, err error) error { return s.NativeAPIError(c, hubapi.FromFeatureError(err)) },
+		HostedError: s.hostedAPIError, JSONError: s.hostedJSONError, InvalidRequest: s.InvalidAPIRequest,
 		ValidToken: func(token string) bool { return hubapi.ValidID(token, "unsub") }, Session: s.hostedSessionOnly,
 	}
 }

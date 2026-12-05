@@ -15,9 +15,9 @@ func changeCheckRequest(c echo.Context) bool {
 }
 
 func (s *Service) registerChangeRoutes(e *echo.Echo) {
-	read := s.requireNativeScope(hubapi.APIScopeWorker, hubapi.APIScopeOperator)
-	write := s.requireNativeScope(hubapi.APIScopeWorker, hubapi.APIScopeOperator)
-	operator := s.requireNativeScope(hubapi.APIScopeOperator)
+	read := s.RequireNativeScope(hubapi.APIScopeWorker, hubapi.APIScopeOperator)
+	write := s.RequireNativeScope(hubapi.APIScopeWorker, hubapi.APIScopeOperator)
+	operator := s.RequireNativeScope(hubapi.APIScopeOperator)
 	e.GET(hubapi.NativeBase+"/change-review-policy", s.getChangeReviewPolicy, read)
 	e.PUT(hubapi.NativeBase+"/change-review-policy", s.approveChangeReviewPolicy, s.requireChangeReviewPolicyAdmin())
 	e.GET(changeBase, s.listChanges, read)

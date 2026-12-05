@@ -201,32 +201,32 @@ func analyticsTestScope(t *testing.T, f nativeFixture) hubscope.NativeScope {
 
 func prepareAnalyticsTestWorkItem(t *testing.T, service *Service, organization tracker.OrganizationID, project tracker.ProjectID, id string, number int, title, state string, at time.Time) (tracker.NativeIssue, func(tenantstore.Writer) error, func(tenantstore.Writer) error) {
 	t.Helper()
-	return hubtest.PrepareAnalyticsWorkItem(t, service.runDetailStore(), organization, project, id, number, title, nativeContractTestBody, state, at)
+	return hubtest.PrepareAnalyticsWorkItem(t, service.RunDetailStore(), organization, project, id, number, title, nativeContractTestBody, state, at)
 }
 
 func seedAnalyticsTestWorkItem(t *testing.T, service *Service, organization tracker.OrganizationID, project tracker.ProjectID, id string, number int, title, state string, at time.Time) tracker.NativeIssue {
 	t.Helper()
-	return hubtest.SeedAnalyticsWorkItem(t, service.config.TenantRepository, service.runDetailStore(), organization, project, id, number, title, nativeContractTestBody, state, at)
+	return hubtest.SeedAnalyticsWorkItem(t, service.config.TenantRepository, service.RunDetailStore(), organization, project, id, number, title, nativeContractTestBody, state, at)
 }
 
 func seedAnalyticsTestChange(t *testing.T, service *Service, scope hubscope.NativeScope, item tracker.NativeWorkItemID, id string, at time.Time, landing *tracker.ChangeLanding) (tracker.ChangeRequest, tracker.ChangeVersion) {
 	t.Helper()
-	return hubtest.SeedAnalyticsChange(t, service.config.TenantRepository, service.runDetailStore(), scope.Organization, scope.Project, item, id, at, landing)
+	return hubtest.SeedAnalyticsChange(t, service.config.TenantRepository, service.RunDetailStore(), scope.Organization, scope.Project, item, id, at, landing)
 }
 
 func seedAnalyticsTestAttempt(t *testing.T, db *sql.DB, service *Service, scope hubscope.NativeScope, item tracker.NativeWorkItemID, id, status string, started, recorded time.Time, data tracker.NativeRunData, malformedPhases ...bool) eventstore.Event {
 	t.Helper()
-	return hubtest.SeedAnalyticsAttempt(t, db, service.config.TenantRepository, service.runDetailStore(), scope.Organization, scope.Project, item, id, status, started, recorded, data, malformedPhases...)
+	return hubtest.SeedAnalyticsAttempt(t, db, service.config.TenantRepository, service.RunDetailStore(), scope.Organization, scope.Project, item, id, status, started, recorded, data, malformedPhases...)
 }
 
 func appendAnalyticsTestEvent(t *testing.T, service *Service, scope hubscope.NativeScope, item tracker.NativeWorkItemID, kind string, data tracker.CollaborationData, at time.Time) eventstore.Event {
 	t.Helper()
-	return hubtest.AppendAnalyticsEvent(t, service.config.TenantRepository, service.runDetailStore(), scope.Organization, scope.Project, item, kind, data, at)
+	return hubtest.AppendAnalyticsEvent(t, service.config.TenantRepository, service.RunDetailStore(), scope.Organization, scope.Project, item, kind, data, at)
 }
 
 func transitionAnalyticsTestWorkItem(t *testing.T, service *Service, scope hubscope.NativeScope, item tracker.NativeWorkItemID, target string, at time.Time) {
 	t.Helper()
-	hubtest.TransitionAnalyticsWorkItem(t, service.config.TenantRepository, service.runDetailStore(), scope.Organization, scope.Project, item, target, at)
+	hubtest.TransitionAnalyticsWorkItem(t, service.config.TenantRepository, service.RunDetailStore(), scope.Organization, scope.Project, item, target, at)
 }
 
 func replaceAnalyticsTestIssueBody(t *testing.T, service *Service, scope hubscope.NativeScope, item tracker.NativeWorkItemID, body string) {
@@ -244,18 +244,18 @@ func replaceAnalyticsTestIssueBody(t *testing.T, service *Service, scope hubscop
 	}); err != nil {
 		t.Fatal(err)
 	}
-	issue, err := service.hydrateCanonicalWorkItemRecord(t.Context(), row, version)
+	issue, err := service.HydrateCanonicalWorkItemRecord(t.Context(), row, version)
 	if err != nil {
 		t.Fatal(err)
 	}
 	issue.Body = body
 	issue.Revision++
 	issue.UpdatedAt = service.config.Clock().UTC().Truncate(time.Microsecond)
-	fields, err := service.prepareWorkItemFields(t.Context(), scope.Organization, hubrecords.WorkItemRecordPlan{Issue: issue})
+	fields, err := service.PrepareWorkItemFields(t.Context(), scope.Organization, hubrecords.WorkItemRecordPlan{Issue: issue})
 	if err != nil {
 		t.Fatal(err)
 	}
-	content := eventstore.NewContent(service.runDetailStore())
+	content := eventstore.NewContent(service.RunDetailStore())
 	version, err = content.PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: scope.Organization, ProjectID: scope.Project, WorkItemID: item, RecordID: string(item), Revision: int64(issue.Revision)}, historyTestJSON(t, issue))
 	if err != nil {
 		t.Fatal(err)

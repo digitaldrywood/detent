@@ -105,10 +105,10 @@ func (s *Service) conversationDeps() conversations.Deps {
 		Organization:    s.appOrganizationID,
 		Authorization: hubscope.Authorization{
 			Access: func(ctx context.Context, reader accessstore.Reader, scope hubscope.NativeScope, write bool) error {
-				return toFeatureError(s.authorizeAccessScope(ctx, reader, scope, write))
+				return toFeatureError(s.AuthorizeAccessScope(ctx, reader, scope, write))
 			},
 			WorkItem: func(ctx context.Context, reader accessstore.Reader, scope hubscope.NativeScope) error {
-				return toFeatureError(s.authorizeWorkItemRecordScope(ctx, reader, scope))
+				return toFeatureError(s.AuthorizeWorkItemRecordScope(ctx, reader, scope))
 			},
 		},
 		BrowserLink: func(ctx context.Context, link string) (string, error) {
@@ -133,7 +133,7 @@ func (s *Service) conversationDeps() conversations.Deps {
 			return &hostedplans.LimitError{Resource: resource, Allowance: allowance, Consumption: consumption}
 		},
 		ReadProject: func(ctx context.Context, scope hubauth.Input) (tracker.NativeProject, error) {
-			record, err := s.readProjectRecord(ctx, hubscope.ScopeFromAuthInput(scope))
+			record, err := s.ReadProjectRecord(ctx, hubscope.ScopeFromAuthInput(scope))
 			if err != nil {
 				return tracker.NativeProject{}, toFeatureError(err)
 			}
@@ -145,7 +145,7 @@ func (s *Service) conversationDeps() conversations.Deps {
 			return issue, toFeatureError(err)
 		},
 		ReadNativeRuntime: func(ctx context.Context, scope hubauth.Input, item string) (tracker.NativeRuntimeEvidence, error) {
-			runtime, err := s.readNativeRuntime(ctx, hubscope.ScopeFromAuthInput(scope), item, "")
+			runtime, err := s.ReadNativeRuntime(ctx, hubscope.ScopeFromAuthInput(scope), item, "")
 			return runtime, toFeatureError(err)
 		},
 		WorkItemReceipt: func(ctx context.Context, scope hubauth.Input, operation, key, hash string) (bool, error) {
@@ -187,9 +187,9 @@ func (s *Service) conversationDeps() conversations.Deps {
 			return resolveConversationWorkItems(ctx, query, records)
 		},
 		APIError: func(c echo.Context, err error) error {
-			return s.nativeAPIError(c, err)
+			return s.NativeAPIError(c, err)
 		},
-		InvalidRequest: s.invalidAPIRequest,
+		InvalidRequest: s.InvalidAPIRequest,
 	}
 	if s.notifications != nil {
 		deps.Broker = s.notifications.Broker

@@ -83,7 +83,7 @@ func seedRunnerPGFixture(t *testing.T, admin *sql.DB, service *Service, organiza
 		edit(&descriptor)
 	}
 	policy := descriptor.WithID()
-	f.policy, err = eventstore.NewContent(service.runDetailStore()).PrepareProjectPolicy(t.Context(), organization, policy)
+	f.policy, err = eventstore.NewContent(service.RunDetailStore()).PrepareProjectPolicy(t.Context(), organization, policy)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +138,7 @@ func seedRunnerPGFixture(t *testing.T, admin *sql.DB, service *Service, organiza
 			if err != nil {
 				return err
 			}
-			itemVersion, err := eventstore.NewContent(service.runDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: organization, ProjectID: "prj_runner", WorkItemID: item.NativeID, RecordID: string(item.NativeID), Revision: item.Revision}, itemRaw)
+			itemVersion, err := eventstore.NewContent(service.RunDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: organization, ProjectID: "prj_runner", WorkItemID: item.NativeID, RecordID: string(item.NativeID), Revision: item.Revision}, itemRaw)
 			if err != nil {
 				return err
 			}

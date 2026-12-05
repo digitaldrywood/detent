@@ -170,7 +170,7 @@ func TestSelectedProjectPolicyRoundTrip(t *testing.T) {
 			if approved.Status != chatpkg.ActionSucceeded {
 				t.Fatalf("selected policy approval=%+v", approved)
 			}
-			stored, err := f.service.readTenantProjectPolicy(t.Context(), f.project.OrganizationID, f.project.ID)
+			stored, err := f.service.ReadTenantProjectPolicy(t.Context(), f.project.OrganizationID, f.project.ID)
 			if err != nil || stored.Policy.ID != selected.ID {
 				t.Fatalf("approved policy=%+v %v", stored, err)
 			}
@@ -222,7 +222,7 @@ func TestCloudProjectConfigurationOwner(t *testing.T) {
 		t.Run(scenario, func(t *testing.T) {
 			t.Parallel()
 			f := newNativeFixture(t, nil, "", "project-configuration")
-			details := &configurationDetailCounter{DetailStore: f.service.runDetailStore()}
+			details := &configurationDetailCounter{DetailStore: f.service.RunDetailStore()}
 			f.service.config.RunDetails = details
 			f.service.echo.Use(func(next echo.HandlerFunc) echo.HandlerFunc {
 				return func(c echo.Context) error {
@@ -839,7 +839,7 @@ func TestCloudProjectConfigurationOwner(t *testing.T) {
 				f.service.config.Hosted = &hostedplans.HostedConfig{}
 				f.service.config.Hosted.OrganizationID = string(f.project.OrganizationID)
 				configurationTestStorageLimit(t, f, 1)
-				_, storageErr := prepareChangeContent(f.service.contentContext(t.Context()), string(f.project.OrganizationID), []byte(strings.Repeat("ordinary billable storage probe", 80)))
+				_, storageErr := prepareChangeContent(f.service.ContentContext(t.Context()), string(f.project.OrganizationID), []byte(strings.Repeat("ordinary billable storage probe", 80)))
 				var quota *hostedplans.LimitError
 				if !errors.As(storageErr, &quota) || quota.Resource != "collaboration_bytes" || quota.Allowance != 1 {
 					t.Fatalf("one-byte storage allowance did not refuse an ordinary write: %v", storageErr)
@@ -940,7 +940,7 @@ func TestConfigurationPayloadsCountWithoutExhaustingStorage(t *testing.T) {
 	f.service.config.Hosted = nil
 	ordinaryUploadRefused := func(t *testing.T) {
 		t.Helper()
-		_, err := prepareChangeContent(f.service.contentContext(t.Context()), string(f.project.OrganizationID), []byte(strings.Repeat("ordinary billable storage probe", 80)))
+		_, err := prepareChangeContent(f.service.ContentContext(t.Context()), string(f.project.OrganizationID), []byte(strings.Repeat("ordinary billable storage probe", 80)))
 		var quota *hostedplans.LimitError
 		if !errors.As(err, &quota) || quota.Resource != "collaboration_bytes" || quota.Allowance != 1 {
 			t.Fatalf("ordinary upload at the exhausted allowance = %v, want collaboration_bytes refusal", err)
@@ -1110,7 +1110,7 @@ func configurationTestStorageLimit(t *testing.T, f nativeFixture, limit int64) {
 	plans.Base = selected.PlanReference
 	cfg := *f.service.config.Hosted
 	cfg.Plans = &plans
-	f.service.database.billingAuditStore = f.service.runDetailStore()
+	f.service.database.billingAuditStore = f.service.RunDetailStore()
 	f.service.database.hostedOrganization = f.project.OrganizationID
 	if err := hubapi.FromFeatureError(f.service.database.plansService().ConfigurePlans(t.Context(), hostedplans.PlansInput(&cfg))); err != nil {
 		t.Fatal(err)

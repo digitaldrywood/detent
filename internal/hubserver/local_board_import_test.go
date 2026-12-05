@@ -122,7 +122,7 @@ func seedLocalBoardIntake(t *testing.T, f nativeFixture, records []localboard.Re
 		requireNativeStatus(t, response, http.StatusOK)
 		var issue tracker.NativeIssue
 		decodeHubResponse(t, response, &issue)
-		ref, err := eventstore.NewContent(f.service.runDetailStore()).PrepareLinkedIssueSnapshot(t.Context(), f.project.OrganizationID, snapshot)
+		ref, err := eventstore.NewContent(f.service.RunDetailStore()).PrepareLinkedIssueSnapshot(t.Context(), f.project.OrganizationID, snapshot)
 		if err != nil {
 			t.Fatal(err)
 		}

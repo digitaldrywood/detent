@@ -289,7 +289,7 @@ func TestVersionSourceAndDiffPayloadObjects(t *testing.T) {
 					var version tracker.ChangeVersion
 					decodeHubResponse(t, response, &version)
 					expectedVersion = version.ID
-					ctx := f.service.contentContext(t.Context())
+					ctx := f.service.ContentContext(t.Context())
 					row, err := f.service.readChangeVersionRecord(ctx, f.project.OrganizationID, f.change.ID, version.ID)
 					if err != nil {
 						t.Fatal(err)
@@ -297,7 +297,7 @@ func TestVersionSourceAndDiffPayloadObjects(t *testing.T) {
 					if row.PayloadObjectKey == "" || row.SourceObjectKey == "" || len(row.PayloadSHA256) != 64 || len(row.SourceSHA256) != 64 {
 						t.Fatal("version/source content remained inline or lost its immutable reference")
 					}
-					content := eventstore.NewContent(f.service.runDetailStore())
+					content := eventstore.NewContent(f.service.RunDetailStore())
 					restored, err := content.Version(ctx, row)
 					if err != nil {
 						t.Fatal(err)
@@ -615,7 +615,7 @@ func TestLandingReceiptPayloadReferencesAndConversion(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				bundle, err = eventstore.NewContent(f.service.runDetailStore()).SourceBundle(t.Context(), f.project.OrganizationID, row, *version.Source)
+				bundle, err = eventstore.NewContent(f.service.RunDetailStore()).SourceBundle(t.Context(), f.project.OrganizationID, row, *version.Source)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -634,7 +634,7 @@ func TestLandingReceiptPayloadReferencesAndConversion(t *testing.T) {
 				receipt.Gate = new(*receipt.Gate)
 				receipt.Gate.Output = "historical receipt"
 			}
-			content := eventstore.NewContent(f.service.runDetailStore())
+			content := eventstore.NewContent(f.service.RunDetailStore())
 			var row eventstore.LandingReceipt
 			if test.legacy {
 				fixture := newCoreNeutralFixture(t, scope.Organization, "change_requests", "change_issue_links", "change_versions", "change_evidence", "change_sources", "change_landing_receipts", "quality_landings", "change_viewed_files", "policy_revisions", "change_command_outputs", "change_finding_attributions", "change_content_objects", "attachments", "native_pr_publications", "release_deliveries")
@@ -648,7 +648,7 @@ func TestLandingReceiptPayloadReferencesAndConversion(t *testing.T) {
 					fixture.Add("change_sources", map[string]any{"version_id": version.ID, "bundle": bundle, "object_key": "", "object_sha256": "", "object_bytes": 0, "content_bytes": 0})
 				}
 				fixture.Add("change_landing_receipts", map[string]any{"attempt_id": attempt.ID, "version_id": version.ID, "record_json": string(historyTestJSON(t, receipt))})
-				objects := f.service.runDetailStore()
+				objects := f.service.RunDetailStore()
 				source := coreimport.CoreChangeImportSource{BundlePath: fixture.Write(), OrganizationID: scope.Organization, SourceObjects: objects, Objects: objects}
 				var first eventstore.LandingReceipt
 				for pass := range 2 {
@@ -702,7 +702,7 @@ func TestLandingReceiptPayloadReferencesAndConversion(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			sourceRaw, err := f.service.runDetailStore().ReadDetail(t.Context(), string(scope.Organization), sourceRef)
+			sourceRaw, err := f.service.RunDetailStore().ReadDetail(t.Context(), string(scope.Organization), sourceRef)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -916,7 +916,7 @@ func payloadAssertHistoricalVersion(t *testing.T, f changeFixture, version track
 	}
 	fixture.Add("change_versions", map[string]any{"id": legacy.ID, "change_id": change.ID, "number": legacy.Number, "record_json": string(historyTestJSON(t, legacy)), "policy_revision_id": legacy.PolicyID})
 	fixture.Add("change_sources", map[string]any{"version_id": legacy.ID, "bundle": bundle, "object_key": "", "object_sha256": "", "object_bytes": 0, "content_bytes": 0})
-	objects := f.service.runDetailStore()
+	objects := f.service.RunDetailStore()
 	source := coreimport.CoreChangeImportSource{BundlePath: fixture.Write(), OrganizationID: f.project.OrganizationID, SourceObjects: objects, Objects: objects}
 	repository := f.service.config.TenantRepository.(*postgres.Repository)
 	var before tracker.ChangeVersion
@@ -991,7 +991,7 @@ func payloadAssertHistoricalDiff(t *testing.T, patch string) {
 
 func payloadSeedRecoveryEdits(t *testing.T, f nativeFixture, issue tracker.NativeIssue, count int) tracker.NativeIssue {
 	t.Helper()
-	content := eventstore.NewContent(f.service.runDetailStore())
+	content := eventstore.NewContent(f.service.RunDetailStore())
 	events := make([]eventstore.Event, 0, count+1)
 	for index := range count + 1 {
 		actor := tracker.Actor{Kind: "human", PrincipalID: "example-editor"}
@@ -1148,7 +1148,7 @@ func payloadSeedLandingAttempt(t *testing.T, f changeFixture, receipt tracker.Na
 	leaseID := hubapi.NewID("lease")
 	lease := coordinatorActionLease(t, f.service, f.project.OrganizationID, f.issue.WorkItemID, leaseID)
 	data := tracker.NativeRunData{AttemptID: hubapi.NewID("attempt"), RunID: hubapi.NewID("run"), LeaseID: tracker.LeaseID(leaseID), FencingToken: tracker.FencingToken(lease.FencingToken), Sequence: 1, Outcome: "succeeded", Runtime: &tracker.NativeRuntimeObservation{Landing: &receipt}}
-	content := eventstore.NewContent(f.service.runDetailStore())
+	content := eventstore.NewContent(f.service.RunDetailStore())
 	ref, err := content.PreparePayload(t.Context(), f.project.OrganizationID, historyTestJSON(t, data))
 	if err != nil {
 		t.Fatal(err)

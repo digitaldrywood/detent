@@ -47,7 +47,7 @@ func TestBoardProjectionDropsObsoleteCardsPostgres(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				version, err := eventstore.NewContent(service.runDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: org, ProjectID: project, WorkItemID: id, RecordID: string(id), Revision: 1}, raw)
+				version, err := eventstore.NewContent(service.RunDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: org, ProjectID: project, WorkItemID: id, RecordID: string(id), Revision: 1}, raw)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -61,7 +61,7 @@ func TestBoardProjectionDropsObsoleteCardsPostgres(t *testing.T) {
 						return err
 					}
 					card := tracker.NativeBoardCard{Issue: issue}
-					payload, err := viewstore.NewContent(service.runDetailStore()).PrepareBoard(t.Context(), card)
+					payload, err := viewstore.NewContent(service.RunDetailStore()).PrepareBoard(t.Context(), card)
 					if err != nil {
 						return err
 					}

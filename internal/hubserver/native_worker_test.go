@@ -140,7 +140,7 @@ func TestNativeClaimsEventsAndRestartWithoutGitHub(t *testing.T) {
 	if afterRefusal.ReplayFloor > beforeRefusal.Sequence || afterRefusal.Sequence != beforeRefusal.Sequence+2 || len(deltas) != 2 || deltas[0].Topic != "activity" || deltas[0].RelatedID != string(issue.WorkItemID) || deltas[1].Topic != "card" || deltas[1].Current == nil {
 		t.Fatalf("claim refusal sequence=%#v deltas=%#v response=%s", afterRefusal, deltas, refusal.Body.String())
 	}
-	card, err := viewstore.NewContent(f.service.runDetailStore()).Board(t.Context(), f.project.OrganizationID, *deltas[1].Current)
+	card, err := viewstore.NewContent(f.service.RunDetailStore()).Board(t.Context(), f.project.OrganizationID, *deltas[1].Current)
 	if err != nil {
 		t.Fatal(err)
 	}

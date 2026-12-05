@@ -22,14 +22,14 @@ import (
 // (the conversation contract). Hosted sessions authenticate as operator credentials.
 //
 // The project routes use requireConversationScope rather than
-// requireNativeScope: the native middleware turns a hosted read-only grant
+// RequireNativeScope: the native middleware turns a hosted read-only grant
 // into an opaque 404 on every mutation, while the conversation contract
 // distinguishes "cannot see" (404) from "can read but cannot control" (403).
 // Write capability is therefore checked per handler by authorizeWrite.
 
 // requireConversationScope authenticates an operator or admin credential
 // for a project route and requires read access to the project. It mirrors
-// requireNativeScope except that hosted write capability is left to the
+// RequireNativeScope except that hosted write capability is left to the
 // handlers so that a read-only member receives 403 instead of 404. Extra
 // scopes widen the credential set; the per-handler authorization is
 // unchanged, so a wider route is still bounded by the conversation's own
@@ -40,7 +40,7 @@ func (s *Service) requireConversationScope(extra ...hubapi.APIScope) echo.Middle
 		return s.requireAPIScope(allowed...)(func(c echo.Context) error {
 			credential, ok := c.Get("hub_api_credential").(hubapi.APICredential)
 			if !ok {
-				return s.nativeAPIError(c, hubapi.NativeNotFound())
+				return s.NativeAPIError(c, hubapi.NativeNotFound())
 			}
 			ctx := c.Request().Context()
 			scope := hubscope.NativeScope{Organization: tracker.OrganizationID(c.Param("organization")), Project: tracker.ProjectID(c.Param("project")), Credential: credential}
@@ -49,17 +49,17 @@ func (s *Service) requireConversationScope(extra ...hubapi.APIScope) echo.Middle
 				if c.Param("conversation") != "" {
 					var denied *hubapi.NativeError
 					if errors.Is(err, accessstore.ErrDenied) || errors.As(err, &denied) && denied.Status == http.StatusForbidden {
-						return s.nativeAPIError(c, hubapi.NativeNotFound())
+						return s.NativeAPIError(c, hubapi.NativeNotFound())
 					}
 				}
-				return s.nativeAPIError(c, err)
+				return s.NativeAPIError(c, err)
 			}
 			if err := s.requestAuth().RequireActiveProject(ctx, s.authInput(scope)); err != nil {
-				return s.nativeAPIError(c, hubapi.FromFeatureError(err))
+				return s.NativeAPIError(c, hubapi.FromFeatureError(err))
 			}
 			if item := c.Param("item"); item != "" {
-				if _, _, err := s.readWorkItemRecord(ctx, scope, item); err != nil {
-					return s.nativeAPIError(c, err)
+				if _, _, err := s.ReadWorkItemRecord(ctx, scope, item); err != nil {
+					return s.NativeAPIError(c, err)
 				}
 			}
 
@@ -70,7 +70,7 @@ func (s *Service) requireConversationScope(extra ...hubapi.APIScope) echo.Middle
 			c.Response().Header().Set("Cache-Control", "no-store")
 			if credential.Hosted != nil {
 				if err := s.hostedAudit(ctx, credential.Hosted, "action", c.Request().Method+" "+c.Path(), string(scope.Project), 0); err != nil {
-					return s.nativeAPIError(c, err)
+					return s.NativeAPIError(c, err)
 				}
 			}
 			return next(c)
@@ -87,25 +87,25 @@ func (s *Service) requireConversationOrganization() echo.MiddlewareFunc {
 		return func(c echo.Context) error {
 			credential, status, err := s.authenticateAPIRequest(c)
 			if err != nil {
-				return s.refusedAPIError(c, status, "unauthorized", "Valid scoped API token is required", hubapi.APIErrorResponse{Code: "unauthorized", Message: "Valid scoped API token is required"})
+				return s.RefusedAPIError(c, status, "unauthorized", "Valid scoped API token is required", hubapi.APIErrorResponse{Code: "unauthorized", Message: "Valid scoped API token is required"})
 			}
 			if s.config.Hosted != nil && credential.Hosted == nil {
-				return s.nativeAPIError(c, hubapi.NativeNotFound())
+				return s.NativeAPIError(c, hubapi.NativeNotFound())
 			}
 			if credential.Scope != hubapi.APIScopeOperator && credential.Scope != hubapi.APIScopeAdmin {
-				return s.refusedAPIError(c, http.StatusForbidden, "insufficient_scope", "API token scope does not permit this operation", hubapi.APIErrorResponse{Code: "insufficient_scope", Message: "API token scope does not permit this operation"})
+				return s.RefusedAPIError(c, http.StatusForbidden, "insufficient_scope", "API token scope does not permit this operation", hubapi.APIErrorResponse{Code: "insufficient_scope", Message: "API token scope does not permit this operation"})
 			}
 			ctx := c.Request().Context()
 			scope := hubscope.NativeScope{Organization: tracker.OrganizationID(c.Param("organization")), Credential: credential}
 			if err := s.authorizeConversationOrganization(ctx, scope); err != nil {
-				return s.nativeAPIError(c, err)
+				return s.NativeAPIError(c, err)
 			}
 			c.Set("hub_api_credential", credential)
 			c.Set("native_scope", scope)
 			c.Response().Header().Set("Cache-Control", "no-store")
 			if credential.Hosted != nil {
 				if err := s.hostedAudit(ctx, credential.Hosted, "action", c.Request().Method+" "+c.Path(), "", 0); err != nil {
-					return s.nativeAPIError(c, err)
+					return s.NativeAPIError(c, err)
 				}
 			}
 			return next(c)
@@ -130,10 +130,10 @@ func (s *Service) conversationHTTPDeps() conversations.HTTPDeps {
 		Scope:           s.requireConversationScope,
 		Organization:    s.requireConversationOrganization(),
 		Operator:        s.operatorAuthority,
-		Worker:          s.requireNativeScope(hubapi.APIScopeWorker),
+		Worker:          s.RequireNativeScope(hubapi.APIScopeWorker),
 		Action:          s.postConversationAction,
-		Error:           func(c echo.Context, err error) error { return s.nativeAPIError(c, err) },
-		InvalidRequest:  s.invalidAPIRequest,
+		Error:           func(c echo.Context, err error) error { return s.NativeAPIError(c, err) },
+		InvalidRequest:  s.InvalidAPIRequest,
 		RefreshStream:   s.refreshConversationStream,
 		StreamHeartbeat: s.streamHeartbeat,
 		StreamAuthorize: s.streamAuthorize,

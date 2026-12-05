@@ -53,7 +53,7 @@ func TestGitHubDiscoveryFailureBackoff(t *testing.T) {
 			for attempt, delay := range test.delays {
 				*now = now.Add(10 * time.Minute)
 				for _, project := range []tracker.ProjectID{"first", "second"} {
-					err := service.maintainGitHubBatches(t.Context())
+					err := service.githubImportService().MaintainBatches(t.Context())
 					if !errors.Is(err, errGitHubDiscoveryFailure) {
 						t.Fatalf("failed discovery=%v", err)
 					}
@@ -72,7 +72,7 @@ func TestGitHubDiscoveryFailureBackoff(t *testing.T) {
 			backend.available = true
 			*now = now.Add(10 * time.Minute)
 			for _, project := range []tracker.ProjectID{"first", "second"} {
-				if err := service.maintainGitHubBatches(t.Context()); err != nil {
+				if err := service.githubImportService().MaintainBatches(t.Context()); err != nil {
 					t.Fatal(err)
 				}
 				if err := service.config.TenantRepository.ReadTenant(t.Context(), "org", corestore.Serving, func(r tenantstore.Reader) error {
@@ -93,7 +93,7 @@ func TestGitHubBatchMissingTransportReturnsError(t *testing.T) {
 	t.Parallel()
 	service, _, _ := gitHubWebhookRecordFixture(t)
 	for _, project := range []tracker.ProjectID{"first", "second"} {
-		scope, err := service.gitHubIntegrationScope(t.Context(), "org", project)
+		scope, err := service.githubImportService().IntegrationScope(t.Context(), "org", project)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -106,7 +106,7 @@ func TestGitHubBatchMissingTransportReturnsError(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if err := service.advanceGitHubBatchRecord(t.Context(), scope); err == nil {
+		if err := service.githubImportService().AdvanceBatchRecord(t.Context(), scope); err == nil {
 			t.Fatal("discovery accepted an unavailable transport")
 		}
 	}

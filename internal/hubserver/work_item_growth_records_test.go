@@ -55,7 +55,7 @@ func TestWorkItemContentChargesCollaborationBytesPerTenant(t *testing.T) {
 		}
 		seedNativeFixturePolicy(t, service, string(organization)+"/"+string(project(organization)))
 	}
-	content := eventstore.NewContent(service.runDetailStore())
+	content := eventstore.NewContent(service.RunDetailStore())
 	counter := func(organization tracker.OrganizationID) int64 {
 		t.Helper()
 		var used int64

@@ -37,14 +37,14 @@ func (s *Service) localBoardDeps() coreimport.LocalBoardDeps {
 		Repository:                    s.config.TenantRepository,
 		Clock:                         s.config.Clock,
 		Plans:                         s.database.plansService,
-		InvalidAPIRequest:             s.invalidAPIRequest,
-		NativeAPIError:                s.nativeAPIError,
-		AuthorizeWorkItemRecordScope:  s.authorizeWorkItemRecordScope,
-		HydrateWorkItemRecord:         s.hydrateWorkItemRecord,
+		InvalidAPIRequest:             s.InvalidAPIRequest,
+		NativeAPIError:                s.NativeAPIError,
+		AuthorizeWorkItemRecordScope:  s.AuthorizeWorkItemRecordScope,
+		HydrateWorkItemRecord:         s.HydrateWorkItemRecord,
 		PlanWorkItemRecord:            s.planWorkItemRecord,
-		PrepareWorkItemFields:         s.prepareWorkItemFields,
-		RunDetailStore:                s.runDetailStore,
-		RecheckProjectRecordMutation:  s.recheckProjectRecordMutation,
+		PrepareWorkItemFields:         s.PrepareWorkItemFields,
+		RunDetailStore:                s.RunDetailStore,
+		RecheckProjectRecordMutation:  s.RecheckProjectRecordMutation,
 		BeginProjectRecordAuthority:   s.beginProjectRecordAuthority,
 		RecordEntryAccessKeyAuditWith: s.recordEntryAccessKeyAuditWith,
 		ValidateWorkItemCreate:        validateWorkItemRecordCreateInput,
@@ -72,7 +72,7 @@ const storageConversionRows = storageconversion.MaxRows
 
 func (s *Service) convertPostgresStorage(ctx context.Context, tenant hubmaintenance.Tenant, limit int) (int, error) {
 	return storageconversion.ConvertTenant(ctx, tenant, limit, func(organization tracker.OrganizationID) storageconversion.Storage {
-		return postgres.NewConversionStorage(s.database.postgres, organization, s.runDetailStore(), func(ctx context.Context, _ storageconversion.Candidate, raw []byte) ([]byte, error) {
+		return postgres.NewConversionStorage(s.database.postgres, organization, s.RunDetailStore(), func(ctx context.Context, _ storageconversion.Candidate, raw []byte) ([]byte, error) {
 			return hubcontent.ResolveStorageJSON(s.freshRunDetailContext(ctx), raw)
 		})
 	})
@@ -105,10 +105,10 @@ func relayRunnerDeps() workspacerelay.HTTPDeps {
 func (s *Service) relayHTTP(w *workspaceService) *workspacerelay.HTTP {
 	deps := relayRunnerDeps()
 	deps.RequestBudget = s.config.RequestBudget
-	deps.AccessRead = s.accessRead
+	deps.AccessRead = s.AccessRead
 	deps.AccessWrite = s.accessWrite
 	deps.AuthInput = s.authInput
-	deps.AuthorizeAccessScope = s.authorizeAccessScope
+	deps.AuthorizeAccessScope = s.AuthorizeAccessScope
 	deps.ReadOperatorWorkspace = func(ctx context.Context, scope hubscope.NativeScope, id string) (workspacehub.Record, error) {
 		return s.workspaceOperations(nil).ReadOperatorWorkspace(ctx, scope, id)
 	}
@@ -116,7 +116,7 @@ func (s *Service) relayHTTP(w *workspaceService) *workspacerelay.HTTP {
 		_, err := s.requireWorkspaces()
 		return err
 	}
-	deps.NativeAPIError = s.nativeAPIError
+	deps.NativeAPIError = s.NativeAPIError
 	deps.Repository = func() tenantstore.Repository { return s.config.TenantRepository }
 	deps.Clock = func() time.Time { return s.config.Clock() }
 	deps.ActorLogger = func() *slog.Logger { return s.config.Logger }
@@ -132,8 +132,8 @@ func (s *Service) relayHTTP(w *workspaceService) *workspacerelay.HTTP {
 	deps.HostedSessionCredential = s.hostedSessionCredential
 	deps.AppOrganizationID = s.relayTicketOrganization
 	deps.AuthorityTicker = newRelayAuthorityTicker
-	deps.ContentContext = s.contentContext
-	deps.RunDetailStore = s.runDetailStore
+	deps.ContentContext = s.ContentContext
+	deps.RunDetailStore = s.RunDetailStore
 	deps.PrepareMeteredContent = prepareMeteredContent
 	deps.ActionRunReason = actionRunReasonFor
 	deps.ActionRunClaimed = errActionRunClaimed
@@ -162,7 +162,7 @@ func (w *workspaceService) relayHTTP() *workspacerelay.HTTP { return w.server.re
 func (s *Service) openWorkspaceRelay(c echo.Context) error {
 	w, err := s.requireWorkspaces()
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return w.relayHTTP().OpenWorkspaceRelay(c)
 }
@@ -194,7 +194,7 @@ func (w *workspaceService) touchWorkspace(ctx context.Context, record workspaceR
 func (s *Service) openWorkspaceWorkerRelay(c echo.Context) error {
 	w, err := s.requireWorkspaces()
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return w.relayHTTP().OpenWorkspaceWorkerRelay(c)
 }
@@ -268,7 +268,7 @@ func relayTicketRequest(c echo.Context) bool {
 func (s *Service) mintWorkspaceRelayTicket(c echo.Context) error {
 	w, err := s.requireWorkspaces()
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return w.relayHTTP().MintWorkspaceRelayTicket(c)
 }
@@ -343,25 +343,25 @@ func (s *Service) workspaceOperations(w *workspaceService) *workspacehub.Operati
 		AccessRepository:                    func() tenantstore.Repository { return s.config.AccessRepository },
 		Clock:                               func() time.Time { return s.config.Clock() },
 		Plans:                               s.database.plansService,
-		InvalidAPIRequest:                   s.invalidAPIRequest,
-		NativeAPIError:                      s.nativeAPIError,
+		InvalidAPIRequest:                   s.InvalidAPIRequest,
+		NativeAPIError:                      s.NativeAPIError,
 		ReadNativeAttemptTenant:             s.readNativeAttemptTenant,
 		HydrateActionRecord:                 s.hydrateActionRecord,
-		RecheckProjectRecordMutation:        s.recheckProjectRecordMutation,
-		AuthorizeWorkItemRecordScope:        s.authorizeWorkItemRecordScope,
+		RecheckProjectRecordMutation:        s.RecheckProjectRecordMutation,
+		AuthorizeWorkItemRecordScope:        s.AuthorizeWorkItemRecordScope,
 		LoadWorkItemPlan:                    s.loadWorkItemPlan,
 		PlanWorkItemRecord:                  s.planWorkItemRecord,
-		ValidateWorkItemRecordFilingTenant:  s.validateWorkItemRecordFilingTenant,
+		ValidateWorkItemRecordFilingTenant:  s.ValidateWorkItemRecordFilingTenant,
 		PrepareWorkItemAttachmentReferences: s.prepareWorkItemAttachmentReferences,
-		PrepareWorkItemFields:               s.prepareWorkItemFields,
-		RunDetailStore:                      s.runDetailStore,
-		ReadProjectRecord:                   s.readProjectRecord,
+		PrepareWorkItemFields:               s.PrepareWorkItemFields,
+		RunDetailStore:                      s.RunDetailStore,
+		ReadProjectRecord:                   s.ReadProjectRecord,
 		RecordEntryAccessKeyAuditWith:       s.recordEntryAccessKeyAuditWith,
 		ChargeProjectCommand:                s.chargeProjectCommand,
 		BeginProjectRecordAuthority:         s.beginProjectRecordAuthority,
-		AccessRead:                          s.accessRead,
+		AccessRead:                          s.AccessRead,
 		AccessWrite:                         s.accessWrite,
-		AuthorizeAccessScope:                s.authorizeAccessScope,
+		AuthorizeAccessScope:                s.AuthorizeAccessScope,
 		FirstDispatchableState:              firstDispatchableState,
 		ReadRunnerAuthority:                 readRelayRunnerAuthority,
 		UpdateWorkspaceState:                updateWorkspaceState,

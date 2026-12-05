@@ -466,7 +466,7 @@ func (e hubProjectExecutor) command(ctx context.Context, call operatortool.Call,
 			raw, _, err := s.nativeCommandReplay(ctx, scope, "set_sprite_pool", r.RequestID, command)
 			return raw, err
 		}
-		view, err := s.setSpritePoolCommand(ctx, scope, command)
+		view, err := s.projectSpriteOps().SetSpritePoolCommand(ctx, scope, command)
 		if err != nil {
 			return nil, err
 		}
@@ -489,7 +489,7 @@ func (e hubProjectExecutor) command(ctx context.Context, call operatortool.Call,
 			raw, _, err := s.nativeCommandReplay(ctx, scope, options.OperationID, r.RequestID, request)
 			return raw, err
 		}
-		raw, err := s.setProjectSpriteAllocationRecord(ctx, scope, options.OperationID, request)
+		raw, err := s.projectSpriteOps().SetProjectSpriteAllocationRecord(ctx, scope, options.OperationID, request)
 		if err != nil {
 			return nil, err
 		}
@@ -655,7 +655,7 @@ func (e hubProjectExecutor) command(ctx context.Context, call operatortool.Call,
 			return nil, err
 		}
 		operation := projectOperationID(scope, "PUT", "/policy")
-		raw, found, err := s.authorizedChangeRecordReceipt(ctx, scope, operation, r.RequestID, hash)
+		raw, found, err := s.AuthorizedChangeRecordReceipt(ctx, scope, operation, r.RequestID, hash)
 		if err != nil || found {
 			return raw, err
 		}
@@ -665,7 +665,7 @@ func (e hubProjectExecutor) command(ctx context.Context, call operatortool.Call,
 		if r.Input.RepositoryPolicy {
 			var record projectstore.Metadata
 			err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(reader tenantstore.Reader) error {
-				if err := s.authorizeAccessScope(ctx, reader, scope, false); err != nil {
+				if err := s.AuthorizeAccessScope(ctx, reader, scope, false); err != nil {
 					return err
 				}
 				var err error
@@ -767,7 +767,7 @@ func (e hubProjectExecutor) command(ctx context.Context, call operatortool.Call,
 			raw, _, err := s.nativeCommandReplay(ctx, scope, projectOperationID(scope, "POST", "/imports/"+r.Input.ImportID+"/advance"), r.RequestID, input)
 			return raw, err
 		}
-		return s.advanceGitHubImportCommand(ctx, scope, r.Input.ImportID, r.Input.ExpectedRevision, r.RequestID)
+		return s.githubImportService().AdvanceImportRecord(ctx, scope, r.Input.ImportID, r.Input.ExpectedRevision, r.RequestID)
 	default:
 		return nil, hubapi.ErrProjectServiceUnavailable
 	}
@@ -792,13 +792,13 @@ func (e hubProjectExecutor) command(ctx context.Context, call operatortool.Call,
 	}
 	operation := projectOperationID(scope, method, suffix)
 	if call.Name == "revoke_project_policy" {
-		if err := s.recheckProjectRecordMutation(ctx, scope); err != nil {
+		if err := s.RecheckProjectRecordMutation(ctx, scope); err != nil {
 			return nil, err
 		}
 		return nil, &hubapi.NativeError{Code: "operation_retired", Message: "Repository configuration does not require execution approval; pause the runner or remove project access to stop work", Status: http.StatusGone, PublicMessage: true}
 	}
 	if call.Name == "remove_project_secret" {
-		return s.tenantReceiptMutation(ctx, scope, operation, tracker.Mutation{IdempotencyKey: requestID}, input, projectSecretStatus{Kind: flySpritesToken}, func(w tenantstore.Writer) error {
+		return s.TenantReceiptMutation(ctx, scope, operation, tracker.Mutation{IdempotencyKey: requestID}, input, projectSecretStatus{Kind: flySpritesToken}, func(w tenantstore.Writer) error {
 			old, err := w.AccessSecret(ctx, scope.Project, flySpritesToken)
 			if errors.Is(err, corestore.ErrNotFound) {
 				return nil

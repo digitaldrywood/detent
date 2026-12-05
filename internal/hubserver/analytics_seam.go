@@ -28,7 +28,7 @@ func (s *Service) analyticsService() *analytics.Service {
 		UnavailableError:             errHubOperatorUnavailable,
 		CurrentOperator:              currentHubOperator,
 		OperatorResult:               hubOperatorResult,
-		AuthorizeAccessScope:         s.authorizeAccessScope,
+		AuthorizeAccessScope:         s.AuthorizeAccessScope,
 		AccessAuthority:              s.accessAuthority,
 		ReadPageLimit:                s.readNativePageLimit,
 		RunDetailContext:             s.runDetailContext,

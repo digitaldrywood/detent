@@ -1431,7 +1431,7 @@ func TestNativeClaimContractRefusalDoesNotFailCandidateScan(t *testing.T) {
 				t.Fatalf("targeted no-dispatch claim error = %v, want no claimable work", err)
 			}
 			refused := httptest.NewRecorder()
-			if err := service.nativeAPIError(echo.New().NewContext(httptest.NewRequest(http.MethodPost, itemsPath, nil), refused), err); err != nil {
+			if err := service.NativeAPIError(echo.New().NewContext(httptest.NewRequest(http.MethodPost, itemsPath, nil), refused), err); err != nil {
 				t.Fatal(err)
 			}
 			requireNativeError(t, refused, http.StatusConflict, "no_claimable_work")
@@ -1638,7 +1638,7 @@ func TestNativeClaimPreviewOmitsPrivateHistoricalRelationships(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	stored, err := eventstore.NewContent(f.service.runDetailStore()).CollaborationVersion(t.Context(), version)
+	stored, err := eventstore.NewContent(f.service.RunDetailStore()).CollaborationVersion(t.Context(), version)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1649,7 +1649,7 @@ func TestNativeClaimPreviewOmitsPrivateHistoricalRelationships(t *testing.T) {
 
 func storeClaimPreviewRevision(t *testing.T, f nativeFixture, issue tracker.NativeIssue, raw []byte) {
 	t.Helper()
-	version, err := eventstore.NewContent(f.service.runDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{
+	version, err := eventstore.NewContent(f.service.RunDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{
 		OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, WorkItemID: issue.WorkItemID, RecordID: string(issue.WorkItemID), Revision: int64(issue.Revision),
 	}, raw)
 	if err != nil {

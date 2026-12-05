@@ -26,16 +26,16 @@ func (s *Service) hostedArtifactAllowances(c echo.Context) error {
 	}
 	var usage artifact.Usage
 	if err := hubapi.DecodeAPIJSON(c, &usage); err != nil {
-		return s.invalidAPIRequest(c, err)
+		return s.InvalidAPIRequest(c, err)
 	}
 	now := s.config.Clock()
 	for _, amount := range []int64{usage.RetainedBytes, usage.ReservedBytes, usage.RelayBytes, usage.StorageRequests} {
 		if amount < 0 || amount > 1<<50 {
-			return s.nativeAPIError(c, hubapi.NativePublicInvalid("Artifact usage is invalid"))
+			return s.NativeAPIError(c, hubapi.NativePublicInvalid("Artifact usage is invalid"))
 		}
 	}
 	if usage.ObservedAt.After(now.Add(time.Minute)) {
-		return s.nativeAPIError(c, hubapi.NativePublicInvalid("Artifact usage clock is invalid"))
+		return s.NativeAPIError(c, hubapi.NativePublicInvalid("Artifact usage clock is invalid"))
 	}
 	ctx := c.Request().Context()
 	var entitlement hostedplans.HostedEntitlement
@@ -57,10 +57,10 @@ func (s *Service) hostedArtifactAllowances(c echo.Context) error {
 		return s.hostedJSONError(c, http.StatusForbidden, "Artifact publisher is not bound to this service")
 	}
 	if errors.Is(err, artifact.ErrQuota) {
-		return s.nativeAPIError(c, &hostedplans.LimitError{Resource: "hosted_artifact_services", Allowance: 1, Consumption: 1})
+		return s.NativeAPIError(c, &hostedplans.LimitError{Resource: "hosted_artifact_services", Allowance: 1, Consumption: 1})
 	}
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	limits := artifact.Limits{RelayBytes: entitlement.Allowances["relay_bytes"], WindowSeconds: runtimePlans.WindowSeconds, TelemetrySeconds: runtimePlans.WindowSeconds * runtimePlans.RetentionWindows}
 	if slices.Contains(entitlement.Features, "hosted_artifacts") {

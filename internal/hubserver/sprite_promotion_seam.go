@@ -16,8 +16,8 @@ func (s *Service) spritePromotionService(scope hubscope.NativeScope) *spriteprom
 	return spritepromotion.New(spritepromotion.Deps{
 		Organization: scope.Organization, Keys: s.config.SecretKeys, Now: s.config.Clock, Decode: decodeCoordinatorArguments,
 		Read: func(ctx context.Context, read func(tenantstore.Reader) error) error {
-			return s.accessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
-				if err := s.authorizeAccessScope(ctx, r, scope, false); err != nil {
+			return s.AccessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
+				if err := s.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 					return err
 				}
 				return read(r)

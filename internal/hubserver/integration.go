@@ -28,18 +28,18 @@ func (s *Service) githubRequestCounts(c echo.Context) error {
 func (s *Service) getCutoverReceipt(c echo.Context) error {
 	result, err := s.readCutoverReceipt(c.Request().Context(), hubscope.NativeRequestScope(c))
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSON(http.StatusOK, result)
 }
 
 func (s *Service) projectIntegration(ctx context.Context, scope hubscope.NativeScope) (ProjectIntegration, error) {
-	record, err := s.readProjectRecord(ctx, scope)
+	record, err := s.ReadProjectRecord(ctx, scope)
 	if err != nil {
 		return ProjectIntegration{}, err
 	}
 	result := projectIntegrationRecord(record)
-	result.WorkflowMarkdown, err = s.projectRecordWorkflow(ctx, record)
+	result.WorkflowMarkdown, err = s.ProjectRecordWorkflow(ctx, record)
 	if err != nil {
 		return result, err
 	}
@@ -51,7 +51,7 @@ func (s *Service) projectIntegration(ctx context.Context, scope hubscope.NativeS
 
 func (s *Service) authorizeProjectIntegrationLive(ctx context.Context, scope hubscope.NativeScope) error {
 	return hubapi.ProjectRecordError(s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		return s.authorizeAccessScope(ctx, r, scope, false)
+		return s.AuthorizeAccessScope(ctx, r, scope, false)
 	}))
 }
 
@@ -97,7 +97,7 @@ type updateProjectIntegrationRequest struct {
 func (s *Service) updateProjectIntegration(c echo.Context) error {
 	var request updateProjectIntegrationRequest
 	if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
-		return s.invalidAPIRequest(c, err)
+		return s.InvalidAPIRequest(c, err)
 	}
 	scope := hubscope.NativeRequestScope(c)
 	scope.RequireHostedAdmin = true
@@ -130,13 +130,13 @@ func (s *Service) registerIntegrationRoutes(e *echo.Echo) {
 		e.PUT(hostedOrganizationBase+"/model-selection", s.updateOrganizationModelSelection, operator)
 	}
 	e.GET("/api/v2/github/requests", s.githubRequestCounts, s.requireInstanceAdmin())
-	e.GET(hubapi.NativeBase+"/model-selection", s.getCloudModelSelection, s.requireNativeScope(hubapi.APIScopeWorker, hubapi.APIScopeOperator))
-	e.PUT(hubapi.NativeBase+"/model-selection", s.updateCloudModelSelection, s.requireNativeScope(hubapi.APIScopeOperator, hubapi.APIScopeAdmin))
-	e.GET(hubapi.NativeBase+"/content-settings", s.getCloudContentSettings, s.requireNativeScope(hubapi.APIScopeWorker, hubapi.APIScopeOperator))
-	e.PUT(hubapi.NativeBase+"/content-settings", s.updateCloudContentSettings, s.requireNativeScope(hubapi.APIScopeOperator, hubapi.APIScopeAdmin))
-	read := s.requireNativeScope(hubapi.APIScopeWorker, hubapi.APIScopeOperator)
-	operator := s.requireNativeScope(hubapi.APIScopeOperator)
-	admin := s.requireNativeScope(hubapi.APIScopeAdmin)
+	e.GET(hubapi.NativeBase+"/model-selection", s.getCloudModelSelection, s.RequireNativeScope(hubapi.APIScopeWorker, hubapi.APIScopeOperator))
+	e.PUT(hubapi.NativeBase+"/model-selection", s.updateCloudModelSelection, s.RequireNativeScope(hubapi.APIScopeOperator, hubapi.APIScopeAdmin))
+	e.GET(hubapi.NativeBase+"/content-settings", s.getCloudContentSettings, s.RequireNativeScope(hubapi.APIScopeWorker, hubapi.APIScopeOperator))
+	e.PUT(hubapi.NativeBase+"/content-settings", s.updateCloudContentSettings, s.RequireNativeScope(hubapi.APIScopeOperator, hubapi.APIScopeAdmin))
+	read := s.RequireNativeScope(hubapi.APIScopeWorker, hubapi.APIScopeOperator)
+	operator := s.RequireNativeScope(hubapi.APIScopeOperator)
+	admin := s.RequireNativeScope(hubapi.APIScopeAdmin)
 	e.GET(hubapi.NativeBase+"/integration", s.getProjectIntegrationPage, s.requireAPIScope(hubapi.APIScopeWorker, hubapi.APIScopeOperator))
 	e.PUT(hubapi.NativeBase+"/integration", s.updateProjectIntegration, admin)
 	e.POST(hubapi.NativeBase+"/integration/repository", s.bindNativeRepository, admin)

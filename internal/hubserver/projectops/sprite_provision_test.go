@@ -77,6 +77,39 @@ func (r *fakeSpriteSnapshotReader) AccessSecret(context.Context, tracker.Project
 	return r.secret, nil
 }
 
+type fakeSpriteDeps struct {
+	SpriteSecrets
+	SpriteBudget
+	SpritePlacement
+	SpriteRuntime
+	accessRead    func(context.Context, tracker.OrganizationID, func(tenantstore.Reader) error) error
+	generateToken func() (string, error)
+}
+
+func (f fakeSpriteDeps) AccessRead(ctx context.Context, org tracker.OrganizationID, fn func(tenantstore.Reader) error) error {
+	return f.accessRead(ctx, org, fn)
+}
+
+func (fakeSpriteDeps) AuditSecretUse(context.Context, hubscope.NativeScope, int) error { return nil }
+func (fakeSpriteDeps) MonthlySpriteAllowed(context.Context, hubscope.NativeScope, time.Time) (bool, error) {
+	return true, nil
+}
+func (fakeSpriteDeps) ReadBillingMonthlyBudgetInput(context.Context, billingstore.Reader, hubscope.NativeScope, time.Time) (billingstore.MonthlyBudgetInput, error) {
+	return billingstore.MonthlyBudgetInput{}, nil
+}
+func (fakeSpriteDeps) ReadOrganizationPlacementSnapshot(context.Context, hubscope.NativeScope, time.Time) (hubrecords.PlacementSnapshot, error) {
+	return hubrecords.PlacementSnapshot{}, nil
+}
+func (fakeSpriteDeps) ReadPlacementRunners(context.Context, tenantstore.Reader, hubscope.NativeScope, time.Time) ([]hubrecords.PlacementRunner, error) {
+	return nil, nil
+}
+func (fakeSpriteDeps) ApplyRunnerTenantUsage(context.Context, billingstore.Writer, time.Time, string, bool, bool) error {
+	return nil
+}
+func (f fakeSpriteDeps) GenerateToken() (string, error) {
+	return f.generateToken()
+}
+
 func newTestSpriteProvisionService(t *testing.T, memberName string, rt roundTripFunc) (*SpriteService, hubscope.NativeScope) {
 	t.Helper()
 	keys, err := hubsecrets.FromEnvironment(func(name string) string {
@@ -92,10 +125,7 @@ func newTestSpriteProvisionService(t *testing.T, memberName string, rt roundTrip
 		t.Fatal(err)
 	}
 	orgID := tracker.OrganizationID("org_test")
-	aad := func(org, project, kind string) []byte {
-		return accessstore.SecretAAD(tracker.OrganizationID(org), tracker.ProjectID(project), kind)
-	}
-	envelope, err := keys.Seal([]byte("org-sprites-token"), aad(string(orgID), "", flySpritesToken))
+	envelope, err := keys.Seal([]byte("org-sprites-token"), accessstore.SecretAAD(orgID, "", flySpritesToken))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,16 +142,14 @@ func newTestSpriteProvisionService(t *testing.T, memberName string, rt roundTrip
 			ProviderOrganization: "example-org",
 		},
 	}
+	fakeDeps := fakeSpriteDeps{}
 	svc := &SpriteService{deps: SpriteDeps{
 		Repository:        &fakeSpriteSnapshotRepo{reader: reader},
 		SecretKeys:        keys,
 		SpritesHTTPClient: &http.Client{Transport: rt},
 		Clock:             func() time.Time { return time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC) },
-		MonthlySpriteAllowed: func(context.Context, hubscope.NativeScope, time.Time) (bool, error) {
-			return true, nil
-		},
-		AuditSecretUse: func(context.Context, hubscope.NativeScope, int) error { return nil },
-		SecretAAD:      aad,
+		Budget:            fakeDeps,
+		Secrets:           fakeDeps,
 	}}
 	return svc, hubscope.NativeScope{Organization: orgID}
 }
@@ -419,6 +447,10 @@ type fakeSpriteProvisionStore struct {
 	runners     map[string]runnerstore.Identity
 	credentials map[string]accessstore.Credential
 	machines    map[string]leasestore.Machine
+}
+
+func (s *fakeSpriteProvisionStore) ReadTenant(_ context.Context, _ tracker.OrganizationID, _ corestore.Workload, fn func(tenantstore.Reader) error) error {
+	return fn(s)
 }
 
 func (s *fakeSpriteProvisionStore) ReadTenantSnapshot(_ context.Context, _ tracker.OrganizationID, _ corestore.Workload, fn func(tenantstore.Reader) error) error {
@@ -748,40 +780,30 @@ func TestCreatePoolSpriteNamedForkDistinctEnrollments(t *testing.T) {
 		return resp, nil
 	})}
 
+	fakeDeps := fakeSpriteDeps{
+		accessRead: func(_ context.Context, _ tracker.OrganizationID, fn func(tenantstore.Reader) error) error {
+			return fn(store)
+		},
+		generateToken: func() (string, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			tokenSeq++
+			return fmt.Sprintf("enroll-token-%d", tokenSeq), nil
+		},
+	}
 	svc := &SpriteService{deps: SpriteDeps{
 		Repository:        store,
+		AccessRepository:  store,
 		SecretKeys:        keys,
 		SpritesHTTPClient: client,
 		Logger:            slog.New(slog.DiscardHandler),
 		Version:           "v0.117.99",
 		HostedPublicURL:   "https://hub.example.test",
 		Clock:             func() time.Time { return now },
-		GenerateToken: func() (string, error) {
-			mu.Lock()
-			defer mu.Unlock()
-			tokenSeq++
-			return fmt.Sprintf("enroll-token-%d", tokenSeq), nil
-		},
-		AccessRead: func(_ context.Context, _ tracker.OrganizationID, fn func(tenantstore.Reader) error) error {
-			return fn(store)
-		},
-		ReadOrganizationPlacementSnapshot: func(context.Context, hubscope.NativeScope, time.Time) (hubrecords.PlacementSnapshot, error) {
-			return hubrecords.PlacementSnapshot{}, nil
-		},
-		ReadBillingMonthlyBudgetInput: func(context.Context, billingstore.Reader, hubscope.NativeScope, time.Time) (billingstore.MonthlyBudgetInput, error) {
-			return billingstore.MonthlyBudgetInput{}, nil
-		},
-		ReadPlacementRunners: func(context.Context, tenantstore.Reader, hubscope.NativeScope, time.Time) ([]hubrecords.PlacementRunner, error) {
-			return nil, nil
-		},
-		ApplyRunnerTenantUsage: func(context.Context, tenantstore.Writer, time.Time, string, bool, bool) error {
-			return nil
-		},
-		MonthlySpriteAllowed: func(context.Context, hubscope.NativeScope, time.Time) (bool, error) {
-			return true, nil
-		},
-		AuditSecretUse: func(context.Context, hubscope.NativeScope, int) error { return nil },
-		SecretAAD:      aad,
+		Secrets:           fakeDeps,
+		Budget:            fakeDeps,
+		Placement:         fakeDeps,
+		Runtime:           fakeDeps,
 	}}
 	scope := hubscope.NativeScope{Organization: orgID}
 	forkSettings := sprites.PoolSettings{

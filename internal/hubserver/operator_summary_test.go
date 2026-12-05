@@ -25,21 +25,21 @@ import (
 
 func updateOperatorSummaryFixtureIssue(t *testing.T, service *Service, scope hubscope.NativeScope, id tracker.NativeWorkItemID, update func(*tracker.NativeIssue)) tracker.NativeIssue {
 	t.Helper()
-	row, version, err := service.readWorkItemRecord(t.Context(), scope, string(id))
+	row, version, err := service.ReadWorkItemRecord(t.Context(), scope, string(id))
 	if err != nil {
 		t.Fatal(err)
 	}
-	issue, err := service.hydrateCanonicalWorkItemRecord(t.Context(), row, version)
+	issue, err := service.HydrateCanonicalWorkItemRecord(t.Context(), row, version)
 	if err != nil {
 		t.Fatal(err)
 	}
 	update(&issue)
 	issue.Revision++
-	fields, err := service.prepareWorkItemFields(t.Context(), scope.Organization, hubrecords.WorkItemRecordPlan{Issue: issue})
+	fields, err := service.PrepareWorkItemFields(t.Context(), scope.Organization, hubrecords.WorkItemRecordPlan{Issue: issue})
 	if err != nil {
 		t.Fatal(err)
 	}
-	version, err = eventstore.NewContent(service.runDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: scope.Organization, ProjectID: scope.Project, WorkItemID: id, RecordID: string(id), Revision: int64(issue.Revision)}, historyTestJSON(t, issue))
+	version, err = eventstore.NewContent(service.RunDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: scope.Organization, ProjectID: scope.Project, WorkItemID: id, RecordID: string(id), Revision: int64(issue.Revision)}, historyTestJSON(t, issue))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,7 +62,7 @@ func updateOperatorSummaryFixtureIssue(t *testing.T, service *Service, scope hub
 
 func appendOperatorSummaryFixtureTransition(t *testing.T, service *Service, scope hubscope.NativeScope, id tracker.NativeWorkItemID, data tracker.CollaborationData, at time.Time) {
 	t.Helper()
-	row, err := eventstore.NewContent(service.runDetailStore()).PrepareEvent(t.Context(), scope.Organization, historyTestJSON(t, tracker.CollaborationEvent{ID: hubapi.NewID("event"), OrganizationID: scope.Organization, ProjectID: scope.Project, AggregateID: id, Type: "workflow.transitioned", SchemaVersion: 1, Actor: tracker.Actor{Kind: "human", PrincipalID: "example-owner"}, RecordedAt: at, Data: data}))
+	row, err := eventstore.NewContent(service.RunDetailStore()).PrepareEvent(t.Context(), scope.Organization, historyTestJSON(t, tracker.CollaborationEvent{ID: hubapi.NewID("event"), OrganizationID: scope.Organization, ProjectID: scope.Project, AggregateID: id, Type: "workflow.transitioned", SchemaVersion: 1, Actor: tracker.Actor{Kind: "human", PrincipalID: "example-owner"}, RecordedAt: at, Data: data}))
 	if err != nil {
 		t.Fatal(err)
 	}
