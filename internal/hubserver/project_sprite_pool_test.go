@@ -30,6 +30,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/sprites"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/mutation"
 	"github.com/digitaldrywood/detent/internal/operatortool"
@@ -93,6 +94,7 @@ type spritePoolProvider struct {
 	fail             string
 	nameConflicts    int
 	conflictStatus   int
+	deleteStatus     int
 	created, deleted []string
 	runners          []runnerauth.Redemption
 	manual           []runnerFixture
@@ -173,7 +175,11 @@ func newSpritePoolFixture(t *testing.T, failure string) (nativeFixture, hubscope
 					return
 				}
 			}
-			w.WriteHeader(http.StatusNoContent)
+			status := http.StatusNoContent
+			if provider.deleteStatus != 0 {
+				status = provider.deleteStatus
+			}
+			w.WriteHeader(status)
 			return
 		}
 		if strings.HasSuffix(r.URL.Path, "/checkpoint") {
@@ -340,25 +346,25 @@ func (b *spritePipeBody) Read(data []byte) (int, error) { return b.reader.Read(d
 func TestSpritePoolLifecycle(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
-		name, failure                            string
-		wantCreated, wantDeleted, wantCheckpoint int
-		heartbeat                                bool
-		setup                                    *bool
-		emptyBootstrap                           bool
-		tier                                     string
-		names                                    []string
+		name, failure               string
+		wantCreated, wantCheckpoint int
+		heartbeat                   bool
+		setup                       *bool
+		emptyBootstrap              bool
+		tier                        string
+		names                       []string
 	}{
-		{"sandbox pool", "", 2, 2, 2, false, nil, false, "sandbox", nil},
-		{"two independent connected members then idle deletion", "", 2, 2, 2, false, nil, false, "", nil},
-		{"project heartbeat triggers idle cleanup", "", 2, 2, 2, true, nil, false, "", nil},
-		{"bootstrap failure deletes only its member", "bootstrap", 1, 1, 0, false, nil, false, "", nil},
-		{"installer failure retains bounded safe diagnostics", "installer", 1, 1, 0, false, nil, false, "", nil},
-		{"checkpoint failure deletes enrolled member", "checkpoint", 1, 1, 1, false, nil, false, "", nil},
-		{"billing failure is retained for onboarding", "billing", 1, 1, 0, false, nil, false, "", nil},
-		{"token rejection is retained for onboarding", "invalid token", 1, 1, 0, false, nil, false, "", nil},
-		{"empty bootstrap with declared setup", "", 2, 2, 2, false, new(true), true, "", nil},
-		{"empty bootstrap without setup", "", 2, 2, 2, false, new(false), true, "", nil},
-		{"legacy hex names survive reconciliation and retirement", "", 2, 2, 2, false, nil, false, "", []string{"detent-0123456789abcdef0123456789abcdef", "detent-fedcba9876543210fedcba9876543210"}},
+		{"sandbox pool", "", 2, 2, false, nil, false, "sandbox", nil},
+		{"two independent connected members survive idle sweep", "", 2, 2, false, nil, false, "", nil},
+		{"project heartbeat preserves idle members", "", 2, 2, true, nil, false, "", nil},
+		{"bootstrap failure never deletes provider Sprite", "bootstrap", 1, 0, false, nil, false, "", nil},
+		{"installer failure retains bounded safe diagnostics", "installer", 1, 0, false, nil, false, "", nil},
+		{"checkpoint failure never deletes provider Sprite", "checkpoint", 1, 1, false, nil, false, "", nil},
+		{"billing failure is retained for onboarding", "billing", 1, 0, false, nil, false, "", nil},
+		{"token rejection is retained for onboarding", "invalid token", 1, 0, false, nil, false, "", nil},
+		{"empty bootstrap with declared setup", "", 2, 2, false, new(true), true, "", nil},
+		{"empty bootstrap without setup", "", 2, 2, false, new(false), true, "", nil},
+		{"legacy hex names survive reconciliation", "", 2, 2, false, nil, false, "", []string{"detent-0123456789abcdef0123456789abcdef", "detent-fedcba9876543210fedcba9876543210"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f, scope, provider := newSpritePoolFixture(t, test.failure)
@@ -480,15 +486,10 @@ func TestSpritePoolLifecycle(t *testing.T) {
 				}
 				f.service.spriteWakeWork.Wait()
 			}
-			if len(provider.created) != test.wantCreated || len(provider.deleted) != test.wantDeleted || provider.checkpoint != test.wantCheckpoint {
+			if len(provider.created) != test.wantCreated || len(provider.deleted) != 0 || provider.checkpoint != test.wantCheckpoint {
 				t.Fatalf("provider created=%d deleted=%d checkpoint=%d", len(provider.created), len(provider.deleted), provider.checkpoint)
 			}
 			for _, runner := range provider.manual {
-				for _, deleted := range provider.deleted {
-					if deleted == runner.redemption.SpriteName {
-						t.Fatal("failed provisioning deleted a preexisting Sprite")
-					}
-				}
 				response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/machines/"+string(runner.binding.MachineID)+"/heartbeat", runner.redemption.Credential, map[string]any{"display_name": runner.redemption.Hostname, "capacity": 1, "version": "fixture"})
 				requireNativeStatus(t, response, http.StatusOK)
 			}
@@ -496,18 +497,22 @@ func TestSpritePoolLifecycle(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			wantState := "enrolled"
+			if test.failure != "" {
+				wantState = "deleting"
+			}
 			for _, member := range view.Members {
-				if member.State != "deleted" {
-					t.Fatalf("final member state = %s", member.State)
+				if member.State != wantState {
+					t.Fatalf("final member state = %s, want %s", member.State, wantState)
 				}
 			}
 			if test.failure != "" {
 				provider.fail = ""
 				if err := f.service.scaleSpritePool(context.Background(), scope, true); err != nil {
-					t.Fatalf("next native scale-up cannot replace failure: %v", err)
+					t.Fatalf("next native scale-up failed: %v", err)
 				}
-				if len(provider.created) != 3 {
-					t.Fatalf("next scale-up created %d total members, want 3", len(provider.created))
+				if len(provider.created) != 2 || len(provider.deleted) != 0 {
+					t.Fatalf("next scale-up created=%d deleted=%d, want 2/0", len(provider.created), len(provider.deleted))
 				}
 			}
 		})
@@ -738,8 +743,15 @@ func TestSpritePoolCancelledBootstrap(t *testing.T) {
 	if err := f.service.scaleSpritePool(t.Context(), scope, false); err != nil {
 		t.Fatal(err)
 	}
-	if len(provider.deleted) != 1 {
-		t.Fatal("existing lifecycle did not delete the cancelled member")
+	if len(provider.deleted) != 0 {
+		t.Fatalf("reconciler auto-deleted cancelled member: %v", provider.deleted)
+	}
+	view, err = f.service.readSpritePool(t.Context(), scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(view.Members) != 1 || view.Members[0].State != "deleting" {
+		t.Fatalf("reconciler mutated previously queued deleting member: %+v", view.Members)
 	}
 }
 
@@ -747,19 +759,17 @@ func TestSpritePoolDeletionBoundaries(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
 		name, change string
-		wantDeleted  int
-		wantError    bool
 		managed      bool
 	}{
-		{"active host lease survives", "busy", 1, false, false},
-		{"updated floor is preserved", "floor", 1, false, false},
-		{"idle threshold is respected", "recent", 0, false, false},
-		{"expired interrupted bootstrap is deleted by the existing lifecycle", "expired", 2, false, false},
-		{"token from another provider organization cannot delete members", "organization", 0, true, false},
-		{"project host lease survives desired zero", "busy", 1, false, true},
-		{"updated project desired count is preserved", "floor", 1, false, true},
-		{"lower shared ceiling preserves a busy project member", "busy ceiling", 1, false, true},
-		{"retiring members do not cause excess retirement", "retiring", 0, false, true},
+		{"active host lease survives", "busy", false},
+		{"updated floor is preserved", "floor", false},
+		{"idle threshold is respected", "recent", false},
+		{"expired interrupted bootstrap never calls provider DELETE", "expired", false},
+		{"token from another provider organization never deletes members", "organization", false},
+		{"project host lease survives desired zero", "busy", true},
+		{"updated project desired count is preserved", "floor", true},
+		{"lower shared ceiling preserves project members", "busy ceiling", true},
+		{"direct DeletePoolSprite is forbidden", "retiring", true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f, scope, provider := newSpritePoolFixture(t, "")
@@ -801,61 +811,139 @@ func TestSpritePoolDeletionBoundaries(t *testing.T) {
 					t.Fatal(err)
 				}
 				spriteFixtureExec(t, f, `UPDATE runner_sprite_memberships SET state='deleting' WHERE organization_id=$1 AND name=$2`, scope.Organization, view.Members[0].Name)
-				if err := f.service.deletePoolSprite(t.Context(), scope, view.Members[1]); err != nil {
-					t.Fatal(err)
-				}
-				created, err := f.service.createPoolSprite(t.Context(), scope, view.PoolSettings, true)
-				if err != nil || created {
-					t.Fatalf("retiring member released paid capacity: created=%t err=%v", created, err)
+				if err := f.service.deletePoolSprite(t.Context(), scope, view.Members[1]); !errors.Is(err, sprites.ErrDeleteForbidden) {
+					t.Fatalf("deletePoolSprite err=%v, want %v", err, sprites.ErrDeleteForbidden)
 				}
 				if len(provider.deleted) != 0 {
-					t.Fatal("retired another member while the shared reduction was already reserved")
+					t.Fatal("DeletePoolSprite issued provider DELETE")
 				}
 				return
 			}
-			err := f.service.scaleSpritePool(t.Context(), scope, false)
-			if (err != nil) != test.wantError {
-				t.Fatalf("deletion error=%v", err)
+			if err := f.service.scaleSpritePool(t.Context(), scope, false); err != nil {
+				t.Fatalf("scale error=%v", err)
 			}
-			if len(provider.deleted) != test.wantDeleted {
-				t.Fatalf("deleted=%d, want %d", len(provider.deleted), test.wantDeleted)
+			if len(provider.deleted) != 0 {
+				t.Fatalf("deleted=%d, want 0 (%v)", len(provider.deleted), provider.deleted)
 			}
 		})
 	}
 }
 
-func TestSpritePoolMutationDuringDeletion(t *testing.T) {
+func TestSpriteNoAutomaticDeletion(t *testing.T) {
 	t.Parallel()
-	f, scope, provider := newSpritePoolFixture(t, "")
-	if err := f.service.scaleSpritePool(t.Context(), scope, true); err != nil {
-		t.Fatal(err)
-	}
-	setSpriteIssuesArchived(t, f, true)
-	setSpriteMembersIdleSince(t, f, f.service.config.Clock().Add(-time.Hour))
-	provider.deleteStarted = make(chan struct{})
-	provider.releaseDelete = make(chan struct{})
-	f.service.startSpriteLifecycle(t.Context(), scope, "")
-	waitSpriteWake(t, provider.deleteStarted)
-	setSpriteIssuesArchived(t, f, false)
-	f.service.wakeSpriteRunnersAfter(t.Context(), scope, json.RawMessage(`{"state":"Todo"}`))
-	close(provider.releaseDelete)
-	f.service.spriteWakeWork.Wait()
-	if len(provider.created) != 4 || len(provider.deleted) != 2 {
-		t.Fatalf("coalesced mutation created=%d deleted=%d", len(provider.created), len(provider.deleted))
-	}
-	view, err := f.service.readSpritePool(t.Context(), scope)
-	if err != nil {
-		t.Fatal(err)
-	}
-	active := 0
-	for _, member := range view.Members {
-		if member.State == "enrolled" {
-			active++
+	t.Run("2 to 0 count reduction preserves named Sprites enrollments and runner state", func(t *testing.T) {
+		f, scope, provider := newSpritePoolFixture(t, "")
+		setSpriteAllocationFixture(t, f, 2, 0)
+		if err := f.service.scaleSpritePool(t.Context(), scope, false); err != nil {
+			t.Fatal(err)
 		}
-	}
-	if active != 2 {
-		t.Fatalf("active members=%d, want 2", active)
-	}
+		initial := projectSpriteMembers(t, f, scope)
+		if len(initial) != 2 {
+			t.Fatalf("initial members=%d, want 2", len(initial))
+		}
+		setSpriteMembersIdleSince(t, f, f.service.config.Clock().Add(-2*time.Hour))
+		setSpriteAllocationFixture(t, f, 0, 1)
+		for range 2 {
+			if err := f.service.scaleSpritePool(t.Context(), scope, false); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if len(provider.deleted) != 0 {
+			t.Fatalf("2->0 issued provider DELETE: %v", provider.deleted)
+		}
+		preserved := projectSpriteMembers(t, f, scope)
+		if len(preserved) != 2 {
+			t.Fatalf("preserved members=%d, want 2", len(preserved))
+		}
+		for i, member := range preserved {
+			if member.Name != initial[i].Name || member.EnrollmentID != initial[i].EnrollmentID || member.State != "enrolled" {
+				t.Fatalf("member %d mutated: got %+v, want %+v", i, member, initial[i])
+			}
+			identity, err := readSpriteRunnerIdentityFixture(t, f, member.RunnerID)
+			if err != nil || identity.State != "active" {
+				t.Fatalf("runner %s state=%q err=%v, want active", member.RunnerID, identity.State, err)
+			}
+			allowed, err := f.service.spriteAllocationRunnerAllowed(t.Context(), scope, member.RunnerID)
+			if err != nil || allowed {
+				t.Fatalf("desired=0 allowed=%t err=%v, want false", allowed, err)
+			}
+		}
+		setSpriteAllocationFixture(t, f, 2, 2)
+		if err := f.service.scaleSpritePool(t.Context(), scope, false); err != nil {
+			t.Fatal(err)
+		}
+		if len(provider.created) != 2 || len(provider.deleted) != 0 {
+			t.Fatalf("0->2 created=%d deleted=%d, want 2/0", len(provider.created), len(provider.deleted))
+		}
+	})
+
+	t.Run("reconcile never finalizes previously queued deleting rows or deletes on 404", func(t *testing.T) {
+		f, scope, provider := newSpritePoolFixture(t, "")
+		setSpriteAllocationFixture(t, f, 1, 0)
+		if err := f.service.scaleSpritePool(t.Context(), scope, false); err != nil {
+			t.Fatal(err)
+		}
+		member := projectSpriteMembers(t, f, scope)[0]
+		spriteFixtureExec(t, f, `UPDATE runner_sprite_memberships SET state='deleting' WHERE organization_id=$1 AND name=$2`, scope.Organization, member.Name)
+		provider.deleteStatus = http.StatusNotFound
+		for range 2 {
+			if err := f.service.scaleSpritePool(t.Context(), scope, false); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if len(provider.deleted) != 0 {
+			t.Fatalf("reconcile issued provider DELETE for queued deleting row: %v", provider.deleted)
+		}
+		view, err := f.service.readSpritePool(t.Context(), scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var queued *spritePoolMember
+		for i := range view.Members {
+			if view.Members[i].Name == member.Name {
+				queued = &view.Members[i]
+				break
+			}
+		}
+		if queued == nil || queued.State != "deleting" {
+			t.Fatalf("queued deleting row transitioned unexpectedly: %+v", queued)
+		}
+		identity, err := readSpriteRunnerIdentityFixture(t, f, member.RunnerID)
+		if err != nil || identity.State != "active" {
+			t.Fatalf("runner identity revoked or drained: state=%q err=%v", identity.State, err)
+		}
+	})
+
+	t.Run("auth boundary denies nonhuman and implicit deletion calls", func(t *testing.T) {
+		f, scope, provider := newSpritePoolFixture(t, "")
+		setSpriteAllocationFixture(t, f, 1, 0)
+		if err := f.service.scaleSpritePool(t.Context(), scope, false); err != nil {
+			t.Fatal(err)
+		}
+		member := projectSpriteMembers(t, f, scope)[0]
+		for _, caller := range []struct {
+			name  string
+			scope hubscope.NativeScope
+		}{
+			{"controller", scope},
+			{"api key", hubscope.NativeScope{Organization: scope.Organization, Project: scope.Project, Credential: hubapi.APICredential{ID: "key_1", HostedKeyKind: "api_key"}}},
+			{"mcp key", hubscope.NativeScope{Organization: scope.Organization, Project: scope.Project, Credential: hubapi.APICredential{ID: "mcp_1", HostedKeyKind: "mcp"}}},
+			{"agent", hubscope.NativeScope{Organization: scope.Organization, Project: scope.Project, Credential: hubapi.APICredential{ID: "agent_1", Agent: "worker-agent"}}},
+			{"runner", hubscope.NativeScope{Organization: scope.Organization, Project: scope.Project, Credential: hubapi.APICredential{ID: "run_1", Runner: runnerauth.Identity{Binding: runnerauth.Binding{RunnerID: member.RunnerID}}}}},
+		} {
+			err := f.service.deletePoolSprite(t.Context(), caller.scope, member)
+			if !errors.Is(err, sprites.ErrDeleteForbidden) {
+				t.Fatalf("%s: err=%v, want %v", caller.name, err, sprites.ErrDeleteForbidden)
+			}
+		}
+		if len(provider.deleted) != 0 {
+			t.Fatalf("forbidden callers issued provider DELETE: %v", provider.deleted)
+		}
+		after := projectSpriteMembers(t, f, scope)
+		if len(after) != 1 || after[0].State != "enrolled" {
+			t.Fatalf("member mutated after forbidden delete: %+v", after)
+		}
+	})
 }
 
 func spriteFixtureExec(t *testing.T, f nativeFixture, query string, args ...any) {
@@ -1173,20 +1261,20 @@ func TestProjectSpriteAllocationLifecycle(t *testing.T) {
 			if err := f.service.scaleSpritePool(t.Context(), scope, true); err != nil {
 				t.Fatal(err)
 			}
-			if a, b := read(first), read(second); a.AllocatedCount != 1 || b.AllocatedCount != 1 || b.Shortfall != 2 {
-				t.Fatalf("after freeing first=%+v second=%+v", a, b)
+			if a, b := read(first), read(second); a.AllocatedCount != 2 || b.AllocatedCount != 0 || b.Shortfall != 3 {
+				t.Fatalf("after lowering first desired count first=%+v second=%+v", a, b)
 			}
-			if len(provider.created) != 3 || len(provider.deleted) != 1 {
+			if len(provider.created) != 2 || len(provider.deleted) != 0 {
 				t.Fatalf("created=%d deleted=%d", len(provider.created), len(provider.deleted))
 			}
 			spriteFixtureExec(t, f, `UPDATE organization_sprite_pools SET max_runners=1 WHERE organization_id=$1`, scope.Organization)
 			setSpriteMembersIdleSince(t, f, f.service.config.Clock().Add(-time.Hour))
 			f.service.startSpriteLifecycle(t.Context(), scope, "")
 			f.service.spriteWakeWork.Wait()
-			if a, b := read(first), read(second); a.AllocatedCount != 1 || b.AllocatedCount != 0 || b.Shortfall != 3 || a.DesiredCount != 1 || b.DesiredCount != 3 {
+			if a, b := read(first), read(second); a.AllocatedCount != 2 || b.AllocatedCount != 0 || b.Shortfall != 3 || a.DesiredCount != 1 || b.DesiredCount != 3 {
 				t.Fatalf("lowered shared ceiling first=%+v second=%+v", a, b)
 			}
-			if len(provider.created) != 3 || len(provider.deleted) != 2 {
+			if len(provider.created) != 2 || len(provider.deleted) != 0 {
 				t.Fatalf("lowered ceiling created=%d deleted=%d", len(provider.created), len(provider.deleted))
 			}
 		})
@@ -1397,7 +1485,7 @@ func TestProjectSpriteScaleSequence(t *testing.T) {
 	f, scope, provider := newSpritePoolFixture(t, "")
 	spriteFixtureExec(t, f, `UPDATE organization_sprite_pools SET max_runners=3 WHERE organization_id=$1`, scope.Organization)
 	revision := tracker.Revision(0)
-	for _, step := range []struct{ desired, created, deleted int }{{1, 1, 0}, {3, 3, 0}, {1, 3, 2}, {0, 3, 3}, {2, 5, 3}} {
+	for _, step := range []struct{ desired, members, created int }{{1, 1, 1}, {3, 3, 3}, {1, 3, 3}, {0, 3, 3}, {2, 3, 3}} {
 		revision = setSpriteAllocationFixture(t, f, step.desired, revision).Revision
 		if err := f.service.scaleSpritePool(t.Context(), scope, false); err != nil {
 			t.Fatal(err)
@@ -1408,7 +1496,7 @@ func TestProjectSpriteScaleSequence(t *testing.T) {
 				t.Fatalf("desired %d left member %+v", step.desired, member)
 			}
 		}
-		if len(members) != step.desired || len(provider.created) != step.created || len(provider.deleted) != step.deleted {
+		if len(members) != step.members || len(provider.created) != step.created || len(provider.deleted) != 0 {
 			t.Fatalf("desired %d: members=%d created=%d deleted=%d", step.desired, len(members), len(provider.created), len(provider.deleted))
 		}
 	}
@@ -1442,11 +1530,11 @@ func TestProjectSpriteLateProvisioning(t *testing.T) {
 				t.Fatal(err)
 			}
 			provider.stage = nil
-			if len(provider.created) != 1 || len(provider.deleted) != 1 || provider.checkpoint != test.checkpoint || len(provider.runners) != 1 {
+			if len(provider.created) != 1 || len(provider.deleted) != 0 || provider.checkpoint != test.checkpoint || len(provider.runners) != 1 {
 				t.Fatalf("created=%d deleted=%d checkpoint=%d runners=%d", len(provider.created), len(provider.deleted), provider.checkpoint, len(provider.runners))
 			}
-			if members := projectSpriteMembers(t, f, scope); len(members) != 0 {
-				t.Fatalf("late completion retained %+v", members)
+			if members := projectSpriteMembers(t, f, scope); len(members) != 1 || members[0].State != "deleting" {
+				t.Fatalf("late completion state=%+v", members)
 			}
 			setSpriteAllocationFixture(t, f, 1, 2)
 			setSpriteMemberChecks(t, f, spriteMemberReady)
@@ -1505,19 +1593,19 @@ func TestProjectSpriteDrain(t *testing.T) {
 				}
 			}
 			members := projectSpriteMembers(t, f, scope)
-			if len(members) != 1 || members[0].State != "deleting" || members[0].Status != "draining" || len(provider.deleted) != 0 {
-				t.Fatalf("draining members=%+v deleted=%d", members, len(provider.deleted))
+			if len(members) != 1 || members[0].State != "enrolled" || len(provider.deleted) != 0 {
+				t.Fatalf("desired zero mutated member=%+v deleted=%d", members, len(provider.deleted))
 			}
 			identity, err := readSpriteRunnerIdentityFixture(t, f, member.RunnerID)
-			if err != nil || identity.State != "draining" {
+			if err != nil || identity.State != "active" {
 				t.Fatalf("runner state=%q err=%v", identity.State, err)
 			}
 			test.retire(t, f, member.RunnerID)
 			if err := f.service.scaleSpritePool(t.Context(), scope, false); err != nil {
 				t.Fatal(err)
 			}
-			if members := projectSpriteMembers(t, f, scope); len(members) != 0 || len(provider.deleted) != 1 {
-				t.Fatalf("after durable recovery members=%+v deleted=%d", members, len(provider.deleted))
+			if len(provider.deleted) != 0 {
+				t.Fatalf("after recovery auto-deleted member: deleted=%v", provider.deleted)
 			}
 		})
 	}
@@ -1549,24 +1637,24 @@ func TestProjectSpriteProvisioningRecovery(t *testing.T) {
 					t.Fatalf("old attempt charged the rewritten request: %+v err=%v", rewritten, err)
 				}
 			}
-			const failedAttempts = 5
-			for range failedAttempts {
+			for range 5 {
 				_ = f.service.scaleSpritePool(t.Context(), scope, false)
 			}
 			provider.fail = ""
 			if err := f.service.scaleSpritePool(t.Context(), scope, false); err != nil {
 				t.Fatal(err)
 			}
+			wantFailures := 1
+			if test.rewrite {
+				wantFailures = 0
+			}
 			held, err := readSpriteAllocationFixture(t, f, scope)
-			if err != nil || held.ProvisionFailures != failedAttempts || held.Shortfall != 0 || len(provider.created) != failedAttempts+1+map[bool]int{true: 1}[test.rewrite] || len(provider.deleted) != failedAttempts+map[bool]int{true: 1}[test.rewrite] {
+			if err != nil || held.ProvisionFailures != wantFailures || held.Shortfall != 0 || len(provider.created) != 1 || len(provider.deleted) != 0 {
 				t.Fatalf("allocation=%+v created=%d deleted=%d err=%v", held, len(provider.created), len(provider.deleted), err)
 			}
-			setSpriteAllocationFixture(t, f, 1, held.Revision)
-			if err := f.service.scaleSpritePool(t.Context(), scope, false); err != nil {
-				t.Fatal(err)
-			}
-			if members := projectSpriteMembers(t, f, scope); len(members) != 1 || members[0].State != "enrolled" || len(provider.created) != failedAttempts+1+map[bool]int{true: 1}[test.rewrite] {
-				t.Fatalf("successful allocation survives rewrite members=%+v created=%d", members, len(provider.created))
+			members := projectSpriteMembers(t, f, scope)
+			if len(members) != 1 || members[0].State != "deleting" {
+				t.Fatalf("failed reservation was mutated or duplicated: %+v", members)
 			}
 		})
 	}
@@ -1583,7 +1671,7 @@ func TestProjectSpriteProvisioningRecovery(t *testing.T) {
 			t.Fatal(err)
 		}
 		members := projectSpriteMembers(t, f, scope)
-		if len(members) != 1 || members[0].Name == interrupted.Name || members[0].State != "enrolled" || len(provider.created) != 2 || len(provider.deleted) != 1 || provider.deleted[0] != interrupted.Name {
+		if len(members) != 1 || members[0].Name != interrupted.Name || members[0].State != "deleting" || len(provider.created) != 1 || len(provider.deleted) != 0 {
 			t.Fatalf("members=%+v created=%v deleted=%v", members, provider.created, provider.deleted)
 		}
 		allocation, err := readSpriteAllocationFixture(t, f, scope)
