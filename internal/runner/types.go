@@ -669,6 +669,9 @@ type RunRequest struct {
 	deliverableRecoveryBranch string
 	sessionTurnOffset         int
 	sessionTokenOffset        int64
+	sessionUsageTurn          int
+	sessionPriorTokens        TokenTotals
+	resumedThreadBaseline     *AgentTokenCounts
 	retainCheckpoint          bool
 	finalizeNativeWork        bool
 	reviewOnly                bool

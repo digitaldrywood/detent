@@ -2223,14 +2223,20 @@ func Run(t *testing.T, scenarios []Scenario, factories Constructors, checks Chec
 				if transcript.Conversation.Execution.AttemptID == nil || *transcript.Conversation.Execution.AttemptID != attemptID {
 					t.Fatalf("conversation lost attempt identity: %+v", transcript)
 				}
-				found := false
+				wantTurns := []string{"turn-1"}
+				if test.Dirty {
+					wantTurns = []string{"turn-1", "turn-2"}
+				}
+				matchedTurns := make(map[string]bool, len(wantTurns))
 				for _, message := range transcript.Messages {
-					if message.Text == "Finished the native work" {
-						found = message.AttemptID != nil && *message.AttemptID == attemptID && message.TurnID != nil && *message.TurnID == "turn-1" && message.Actor.Kind == "runner"
+					if message.Text == "Finished the native work" && message.AttemptID != nil && *message.AttemptID == attemptID && message.TurnID != nil && message.Actor.Kind == "runner" {
+						matchedTurns[*message.TurnID] = true
 					}
 				}
-				if !found {
-					t.Fatalf("conversation lost authenticated worker events: %+v", transcript.Messages)
+				for _, wantTurn := range wantTurns {
+					if !matchedTurns[wantTurn] {
+						t.Fatalf("conversation lost authenticated worker events for %s: %+v", wantTurn, transcript.Messages)
+					}
 				}
 			}
 			change := result.NativeChange
@@ -2616,7 +2622,7 @@ func Run(t *testing.T, scenarios []Scenario, factories Constructors, checks Chec
 					calls++
 				}
 				if test.LateConflict {
-					calls = 2
+					calls = 3
 				}
 				content, err := exec.CommandContext(t.Context(), "git", "--git-dir", remote, "show", "main:"+path).Output()
 				if err != nil || string(content) != expectedContent || provider.Calls != calls {
@@ -2666,6 +2672,7 @@ type CommittingAgent struct {
 	prompt           string
 	Workspace        string
 	WritableCalls    int
+	attemptTurn      int
 	Calls            int
 	PlanCalls        int
 	bound            bool
@@ -2987,10 +2994,16 @@ func (a *CommittingAgent) RunTurn(ctx context.Context, request runner.AgentTurnR
 		return runner.AgentTurnResult{ThreadID: "thread-validator", TurnID: "validator-turn"}, nil
 	}
 	a.WritableCalls++
+	if a.attemptTurn > 0 && (strings.Contains(request.Prompt, "stage any remaining issue changes") || strings.Contains(request.Prompt, "runner paused the rebase at unresolved conflicts")) {
+		a.attemptTurn++
+	} else {
+		a.attemptTurn = 1
+	}
+	turnID := fmt.Sprintf("turn-%d", a.attemptTurn)
 	a.prompt = request.Prompt
 	a.Workspace = request.Workspace
 	a.bound = request.ConversationControl != nil
-	if err := onUpdate(runner.AgentUpdate{Type: runner.AgentUpdateTurnStarted, ThreadID: "thread-native", TurnID: "turn-1"}); err != nil {
+	if err := onUpdate(runner.AgentUpdate{Type: runner.AgentUpdateTurnStarted, ThreadID: "thread-native", TurnID: turnID}); err != nil {
 		return runner.AgentTurnResult{}, err
 	}
 	if a.DuringTurn != nil {
@@ -3004,7 +3017,7 @@ func (a *CommittingAgent) RunTurn(ctx context.Context, request runner.AgentTurnR
 			return runner.AgentTurnResult{}, err
 		}
 	}
-	if a.commit || a.Staged {
+	if (a.commit || a.Staged) && (!a.InProgress || !strings.Contains(request.Prompt, "unresolved conflicts")) {
 		if err := os.WriteFile(filepath.Join(request.Workspace, "CHANGE.md"), []byte("changed\n"), 0o600); err != nil {
 			return runner.AgentTurnResult{}, err
 		}
@@ -3042,13 +3055,17 @@ func (a *CommittingAgent) RunTurn(ctx context.Context, request runner.AgentTurnR
 	if a.FinalMessage != "" {
 		message = a.FinalMessage
 	}
-	if err := onUpdate(runner.AgentUpdate{Type: runner.AgentUpdateMessageDelta, ThreadID: "thread-native", TurnID: "turn-1", Delta: message, ItemID: "result"}); err != nil {
+	itemID := "result"
+	if a.attemptTurn > 1 {
+		itemID = fmt.Sprintf("result-%d", a.attemptTurn)
+	}
+	if err := onUpdate(runner.AgentUpdate{Type: runner.AgentUpdateMessageDelta, ThreadID: "thread-native", TurnID: turnID, Delta: message, ItemID: itemID}); err != nil {
 		return runner.AgentTurnResult{}, err
 	}
-	if err := onUpdate(runner.AgentUpdate{Type: runner.AgentUpdateTurnCompleted, ThreadID: "thread-native", TurnID: "turn-1", Status: "completed"}); err != nil {
+	if err := onUpdate(runner.AgentUpdate{Type: runner.AgentUpdateTurnCompleted, ThreadID: "thread-native", TurnID: turnID, Status: "completed"}); err != nil {
 		return runner.AgentTurnResult{}, err
 	}
-	return runner.AgentTurnResult{ThreadID: "thread-native", TurnID: "turn-1"}, nil
+	return runner.AgentTurnResult{ThreadID: "thread-native", TurnID: turnID}, nil
 }
 
 func IsolateNativeChangeGit(t *testing.T) {

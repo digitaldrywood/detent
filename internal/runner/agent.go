@@ -800,12 +800,13 @@ func (r *Runner) publishWorkspaceCreateStarted(req RunRequest) error {
 }
 
 type agentTurnExecution struct {
-	turnResult  AgentTurnResult
-	result      RunResult
-	err         error
-	cleanupErr  error
-	turnStarted bool
-	turnCount   int
+	turnResult      AgentTurnResult
+	result          RunResult
+	err             error
+	cleanupErr      error
+	turnStarted     bool
+	turnCount       int
+	lastThreadTotal *runobserve.AgentTokenCounts
 }
 
 func runAgentBackendTurn(
@@ -1132,8 +1133,8 @@ func (r *Runner) runAgentTurn(
 	}
 	turnRequest.reserveScratch = r.reserveSessionWorkerScratch(detentSessionID, info.Path, "")
 	providerResume := turnRequest.Resume
-	usage := runobserve.NewSessionTokenUsage(!agentResumeEmpty(providerResume))
-	usageReport := &turnUsageReporter{startedAt: r.now(), sourceID: "session_" + strconv.FormatInt(detentSessionID, 10)}
+	usage := runobserve.NewSessionTokenUsageWithBaseline(!agentResumeEmpty(providerResume), runRequest.resumedThreadBaseline)
+	usageReport := &turnUsageReporter{startedAt: r.now(), sourceID: sessionUsageSourceID(detentSessionID, runRequest.sessionUsageTurn)}
 	activityProfile := runRequest.activityProfile
 	stopCompute := r.meterCompute(runRequest.WorkerHost)
 	worker := &sessionWorkerRegistration{sessionID: detentSessionID, cleanupRoot: info.Path}
@@ -1331,12 +1332,13 @@ func (r *Runner) runAgentTurn(
 	turnErr = errors.Join(turnErr, usageReport.report(usageCtx, runRequest.Execution, result, sessionModel, backendKind, r.usageCostUSD, true))
 	usageCancel()
 	return agentTurnExecution{
-		turnResult:  turnResult,
-		result:      result,
-		err:         turnErr,
-		cleanupErr:  cleanupErr,
-		turnStarted: turnStarted,
-		turnCount:   progress.turnCount(),
+		turnResult:      turnResult,
+		result:          result,
+		err:             turnErr,
+		cleanupErr:      cleanupErr,
+		turnStarted:     turnStarted,
+		turnCount:       progress.turnCount(),
+		lastThreadTotal: usage.LastThreadTotal(),
 	}
 }
 
@@ -2731,13 +2733,50 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 			turnRequest.ToolInstructions = admissionToolInstructions
 		}
 	}
+	sessionUsageTurn := 0
+	var sessionPriorTokens TokenTotals
+	threadTokens := map[string]runobserve.AgentTokenCounts{}
+	threadKey := func(resume AgentResume) string {
+		return strings.TrimSpace(resume.ThreadID) + "\x00" + strings.TrimSpace(resume.SessionID)
+	}
 	runWithCheckpoint := func(request AgentTurnRequest, runReq RunRequest, identity agentidentity.Identity, costOffsetUSD float64) agentTurnExecution {
 		if cause := context.Cause(sessionCtx); cause != nil {
 			return agentTurnExecution{err: cause, result: RunResult{FinalState: finalStateForTurnError(cause)}}
 		}
 		return r.runCheckpointedTurn(ctx, sessionCtx, checkpoint, workflow.Config.Agent, backend, request, runReq, func(turnCtx context.Context, request AgentTurnRequest, runReq RunRequest) agentTurnExecution {
+			sessionUsageTurn++
+			runReq.sessionUsageTurn = sessionUsageTurn
+			runReq.sessionPriorTokens = sessionPriorTokens
+			runReq.resumedThreadBaseline = nil
+			if !agentResumeEmpty(request.Resume) {
+				if prior, ok := threadTokens[threadKey(request.Resume)]; ok {
+					runReq.resumedThreadBaseline = &prior
+				}
+			}
 			execution := r.runAgentTurn(turnCtx, backend, request, runReq, info, workspaceIssue, workflow.Config.Agent, workflow.Config.Gate.CITriggerLabel, targetRefObserver, runStartedAt, sessionID, identity, budgetProjection, costOffsetUSD, sessionModel, backendConfig.Kind)
 			costOffsetUSD += r.usageCostUSD(sessionModel, execution.result.Tokens.InputTokens, execution.result.Tokens.CachedInputTokens, execution.result.Tokens.OutputTokens, backendConfig.Kind)
+			sessionPriorTokens = addAgentTokenTotals(sessionPriorTokens, execution.result.Tokens)
+			completedResume := AgentResume{ThreadID: execution.turnResult.ThreadID, SessionID: execution.turnResult.SessionID}
+			if !agentResumeEmpty(completedResume) {
+				key := threadKey(completedResume)
+				var acc runobserve.AgentTokenCounts
+				if !agentResumeEmpty(request.Resume) && key == threadKey(request.Resume) {
+					acc = threadTokens[key]
+				}
+				acc.InputTokens += execution.result.Tokens.InputTokens
+				acc.CachedInputTokens += execution.result.Tokens.CachedInputTokens
+				acc.OutputTokens += execution.result.Tokens.OutputTokens
+				acc.ReasoningOutputTokens += execution.result.Tokens.ReasoningOutputTokens
+				acc.TotalTokens += execution.result.Tokens.TotalTokens
+				if execution.lastThreadTotal != nil {
+					acc.InputTokens = max(acc.InputTokens, execution.lastThreadTotal.InputTokens)
+					acc.CachedInputTokens = max(acc.CachedInputTokens, execution.lastThreadTotal.CachedInputTokens)
+					acc.OutputTokens = max(acc.OutputTokens, execution.lastThreadTotal.OutputTokens)
+					acc.ReasoningOutputTokens = max(acc.ReasoningOutputTokens, execution.lastThreadTotal.ReasoningOutputTokens)
+					acc.TotalTokens = max(acc.TotalTokens, execution.lastThreadTotal.TotalTokens)
+				}
+				threadTokens[key] = acc
+			}
 			return execution
 		})
 	}
@@ -6287,7 +6326,11 @@ func (r *Runner) publishRunUpdate(
 		return nil
 	}
 
-	result.Tokens.RuntimeSeconds = runtimeSeconds(runStartedAt, eventAt)
+	tokens := result.Tokens
+	if req.sessionPriorTokens != (TokenTotals{}) {
+		tokens = addAgentTokenTotals(req.sessionPriorTokens, result.Tokens)
+	}
+	tokens.RuntimeSeconds = runtimeSeconds(runStartedAt, eventAt)
 	usage := UsageUpdate{
 		DetentSessionID:       detentSessionID,
 		ProviderThreadID:      progress.providerThreadID,
@@ -6305,7 +6348,7 @@ func (r *Runner) publishRunUpdate(
 		RuntimeIdentity:       result.RuntimeIdentity,
 		WorkerGitHubActor:     req.workerGitHubActor,
 		WorkProductPushed:     progress.pullRequestHeadPushed() || progress.pullRequestUpdated(),
-		Tokens:                result.Tokens,
+		Tokens:                tokens,
 		RateLimits:            result.RateLimits,
 		RSSBytes:              progress.rssBytes,
 		RSSCeilingBytes:       progress.rssCeilingBytes,

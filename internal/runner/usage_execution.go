@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"reflect"
+	"strconv"
 	"strings"
 	"time"
 
@@ -80,6 +81,14 @@ type turnUsageReporter struct {
 	revision  int64
 	startedAt time.Time
 	published *tracker.NativeUsage
+}
+
+func sessionUsageSourceID(sessionID int64, turn int) string {
+	base := "session_" + strconv.FormatInt(sessionID, 10)
+	if turn <= 1 {
+		return base
+	}
+	return base + "_turn_" + strconv.Itoa(turn)
 }
 
 func (u *turnUsageReporter) report(ctx context.Context, execution Execution, result RunResult, model, backend string, price usagePricer, finished bool) error {
