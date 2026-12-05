@@ -214,6 +214,38 @@ func BuildSpriteSpendReport(organization, scope, projectID, windowName string, n
 	return report, nil
 }
 
+func UnavailableSpriteSpendReport(organization, scope, projectID, windowName string, now time.Time, reason string) (SpriteSpendReport, error) {
+	specs, _, err := ParseSpriteSpendWindows(windowName, now)
+	if err != nil {
+		return SpriteSpendReport{}, err
+	}
+	if strings.TrimSpace(reason) == "" {
+		reason = "sprite_spend_unavailable"
+	}
+	nowUTC := now.UTC()
+	report := SpriteSpendReport{
+		OrganizationID: organization,
+		Scope:          scope,
+		ProjectID:      projectID,
+		Timezone:       "UTC",
+		GeneratedAt:    nowUTC,
+		Windows:        make([]SpriteSpendWindow, 0, len(specs)),
+	}
+	for _, spec := range specs {
+		report.Windows = append(report.Windows, SpriteSpendWindow{
+			Window:      spec.Name,
+			Granularity: spec.Granularity,
+			Period:      spec.Period,
+			Currency:    DefaultCurrency,
+			Coverage:    "unknown",
+			Unavailable: []string{reason},
+			ByProject:   []SpriteProjectSpend{},
+			Buckets:     spriteWindowBuckets(spec),
+		})
+	}
+	return report, nil
+}
+
 func buildSpriteSpendWindow(spec spriteWindowSpec, nowUTC time.Time, observations []AttributedObservation, resources []Resource) (SpriteSpendWindow, error) {
 	win := SpriteSpendWindow{
 		Window:      spec.Name,

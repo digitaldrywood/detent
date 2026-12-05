@@ -1,11 +1,16 @@
 // @vitest-environment jsdom
 import { cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { ReportsView } from "../../src/app/reports/ReportsPage.tsx";
+import { parseReportsSearch } from "../../src/app/reports/model.ts";
 import { SpriteSpendPanel } from "../../src/app/reports/SpriteSpendPanel.tsx";
+import { UsageView } from "../../src/app/usage/UsagePage.tsx";
+import { toMergedUsage } from "../../src/app/usage/adapter.ts";
 import type { BootstrapProject } from "../../src/contracts/index.ts";
-import type { SpriteSpendReport } from "../../src/contracts/usage.ts";
+import { decodeUsageReport, type SpriteSpendReport } from "../../src/contracts/usage.ts";
+import dailyFixture from "../../src/contracts/fixtures/usage-30d.json";
 
 afterEach(() => {
   cleanup();
@@ -207,5 +212,119 @@ describe("SpriteSpendPanel", () => {
     });
     render(<SpriteSpendPanel report={awaitingReport} projects={PROJECTS} />);
     expect(screen.getByText(/Sprites are configured, but no Sprite usage records have been imported for this window yet\./)).toBeTruthy();
+  });
+
+  it("renders unavailable state when backend reports unavailable or report is null", () => {
+    const unavailableReport = makeReport({
+      windows: [
+        {
+          window: "24h",
+          granularity: "hour",
+          period: { from: "2026-03-17T15:00:00Z", to: "2026-03-18T15:00:00Z" },
+          currency: "USD",
+          coverage: "unknown",
+          unavailable: ["sprite_spend_unavailable"],
+          has_data: false,
+          known_micros: null,
+          estimated_micros: null,
+          billed_micros: null,
+          unknown_observations: 0,
+          stale_observations: 0,
+          source_count: 0,
+          gap_count: 0,
+          by_project: [],
+          buckets: [],
+        },
+      ],
+    });
+    const { rerender } = render(<SpriteSpendPanel report={unavailableReport} projects={PROJECTS} />);
+    expect(screen.getByText("Unavailable")).toBeTruthy();
+    expect(screen.getByText(/Sprite spend is temporarily unavailable\./)).toBeTruthy();
+
+    rerender(<SpriteSpendPanel report={null} unavailableMessage="Sprite spend is temporarily unavailable." projects={PROJECTS} />);
+    expect(screen.getByText("Unavailable")).toBeTruthy();
+    expect(screen.getByText(/Sprite spend is temporarily unavailable\./)).toBeTruthy();
+  });
+
+  it("mounts inside UsageView with resolved project names on cost metric only", () => {
+    const merged = { ...toMergedUsage(decodeUsageReport(dailyFixture)), spriteSpend: makeReport() };
+    const onPreferencesChange = vi.fn();
+    const onRefresh = vi.fn(async () => undefined);
+    const { rerender } = render(
+      <UsageView
+        merged={merged}
+        isPending={false}
+        errorMessage={null}
+        scope="Example org"
+        projects={PROJECTS}
+        preferences={{ metric: "cost", windowDays: 30 }}
+        onPreferencesChange={onPreferencesChange}
+        onRefresh={onRefresh}
+      />,
+    );
+
+    const panel = screen.getByTestId("sprite-spend-panel");
+    expect(within(panel).getByText("example-org/alpha")).toBeTruthy();
+    expect(within(panel).getByText("example-org/beta")).toBeTruthy();
+    expect(within(panel).queryByText("prj_alpha")).toBeNull();
+
+    rerender(
+      <UsageView
+        merged={merged}
+        isPending={false}
+        errorMessage={null}
+        scope="Example org"
+        projects={PROJECTS}
+        preferences={{ metric: "tokens", windowDays: 30 }}
+        onPreferencesChange={onPreferencesChange}
+        onRefresh={onRefresh}
+      />,
+    );
+    expect(screen.queryByTestId("sprite-spend-panel")).toBeNull();
+  });
+
+  it("mounts inside ReportsView on overview and cost tabs and shows unavailable state on error", () => {
+    const onNavigate = vi.fn();
+    const onRefresh = vi.fn();
+    const { rerender } = render(
+      <ReportsView
+        report={null}
+        spriteSpend={makeReport()}
+        orgScope
+        pending={false}
+        refreshing={false}
+        error={null}
+        projects={PROJECTS}
+        project={null}
+        tab="overview"
+        search={parseReportsSearch({})}
+        onNavigate={onNavigate}
+        onRefresh={onRefresh}
+      />,
+    );
+
+    expect(screen.getByTestId("sprite-spend-panel")).toBeTruthy();
+    expect(within(screen.getByTestId("sprite-spend-panel")).getByText("example-org/alpha")).toBeTruthy();
+
+    rerender(
+      <ReportsView
+        report={null}
+        spriteSpend={null}
+        spriteSpendError
+        orgScope
+        pending={false}
+        refreshing={false}
+        error={null}
+        projects={PROJECTS}
+        project={null}
+        tab="cost"
+        search={parseReportsSearch({})}
+        onNavigate={onNavigate}
+        onRefresh={onRefresh}
+      />,
+    );
+
+    expect(screen.getByTestId("sprite-spend-panel")).toBeTruthy();
+    expect(screen.getByText(/Sprite spend is temporarily unavailable\./)).toBeTruthy();
   });
 });

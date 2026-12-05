@@ -120,6 +120,7 @@ export function ReportsRoute(): React.ReactElement {
       organizationReport={organization.report}
       shippedSummary={shipped.summary}
       spriteSpend={spriteSpend.report}
+      spriteSpendError={spriteSpend.error}
       orgScope={orgScope}
       options={options}
       pending={orgScope ? tab === "overview" && organization.pending : projectId !== null && reports.pending}
@@ -165,6 +166,7 @@ export function ReportsView({
   organizationReport = null,
   shippedSummary = null,
   spriteSpend = null,
+  spriteSpendError = false,
   orgScope = false,
   options,
   pending,
@@ -182,6 +184,7 @@ export function ReportsView({
   readonly organizationReport?: OrganizationReports | null;
   readonly shippedSummary?: ReportShippedSummary | null;
   readonly spriteSpend?: SpriteSpendReport | null;
+  readonly spriteSpendError?: boolean;
   readonly orgScope?: boolean;
   readonly options?: ReportsFacets | undefined;
   readonly pending: boolean;
@@ -391,8 +394,12 @@ export function ReportsView({
               {tab === "overview" && shippedSummary !== null ? (
                 <ShippedSummary summary={shippedSummary} projects={projects} />
               ) : null}
-              {(tab === "overview" || tab === "cost") && spriteSpend !== null ? (
-                <SpriteSpendPanel report={spriteSpend} projects={projects} />
+              {(tab === "overview" || tab === "cost") && (spriteSpend !== null || spriteSpendError) ? (
+                <SpriteSpendPanel
+                  report={spriteSpend}
+                  unavailableMessage={spriteSpend === null && spriteSpendError ? "Sprite spend is temporarily unavailable." : undefined}
+                  projects={projects}
+                />
               ) : null}
               {pending ? (
                 <div role="status" aria-label="Loading reports" className="flex flex-col gap-6">
