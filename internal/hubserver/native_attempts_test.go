@@ -614,7 +614,7 @@ func TestNativeRecoveryAfterReassignmentAndRestart(t *testing.T) {
 func TestNativeWorkerMutationsRequireCurrentItemFence(t *testing.T) {
 	t.Parallel()
 	clock := &leaseTestClock{value: time.Date(2026, 9, 5, 12, 0, 0, 0, time.UTC)}
-	f := newNativeFixture(t, newClockedPostgresNativeService(t, Config{Clock: clock.Now}), "", "fence")
+	f := newNativeFixture(t, newClockedPostgresNativeServiceWithAdmin(t, Config{Clock: clock.Now}, postgresStartupTemplate.Template.Database(t)), "", "fence")
 	approveHubTestPolicy(t, f.service, f.base+"/policy", hubTestPolicy())
 	leased, other, fresh := f.create(t, "leased"), f.create(t, "other"), f.create(t, "fresh")
 	runners := [2]runnerFixture{}
@@ -730,6 +730,33 @@ func TestNativeWorkerMutationsRequireCurrentItemFence(t *testing.T) {
 		forgedOccurrence := issueorigin.Occurrence(issueorigin.Stamp("forged occurrence", issueorigin.Origin{Kind: "worker", Fingerprint: "forged-fp"}))
 		if status, code := nativeResponseCode(t, performHubAPIRequest(t, f.service, http.MethodPost, freshPath+"/comments", worker, tracker.CreateComment{Mutation: tracker.Mutation{IdempotencyKey: "fresh-worker-forged-occurrence"}, Body: forgedOccurrence})); status != http.StatusConflict || code != "stale_fencing_token" {
 			t.Fatalf("forged occurrence comment on non-intake item: status=%d code=%s, want %d stale_fencing_token", status, code, http.StatusConflict)
+		}
+		if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+			project, err := w.ProjectRecord(t.Context(), f.project.ID)
+			if err != nil {
+				return err
+			}
+			project.States = append(project.States, tracker.NativeState{Name: "Backlog", Transitions: []string{"Todo"}})
+			_, err = w.UpdateProjectRecord(t.Context(), project)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		intakeResponse := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items", f.token, tracker.CreateIssue{
+			Mutation: tracker.Mutation{IdempotencyKey: "worker-backlog-intake"},
+			Title:    "Machine intake",
+			Body:     issueorigin.Stamp("initial machine failure", issueorigin.Origin{Kind: "worker", Fingerprint: "intake-fp"}),
+			State:    "Backlog",
+		})
+		requireNativeStatus(t, intakeResponse, http.StatusOK)
+		var intake tracker.NativeIssue
+		decodeHubResponse(t, intakeResponse, &intake)
+		intakePath := f.base + "/work-items/" + string(intake.WorkItemID)
+		matchingOccurrence := issueorigin.Occurrence(issueorigin.Stamp("repeated machine failure", issueorigin.Origin{Kind: "worker", Fingerprint: "intake-fp"}))
+		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, intakePath+"/comments", worker, tracker.CreateComment{Mutation: tracker.Mutation{IdempotencyKey: "worker-intake-occurrence"}, Body: matchingOccurrence}), http.StatusOK)
+		mismatchedOccurrence := issueorigin.Occurrence(issueorigin.Stamp("other failure", issueorigin.Origin{Kind: "worker", Fingerprint: "other-fp"}))
+		if status, code := nativeResponseCode(t, performHubAPIRequest(t, f.service, http.MethodPost, intakePath+"/comments", worker, tracker.CreateComment{Mutation: tracker.Mutation{IdempotencyKey: "worker-intake-mismatched-occurrence"}, Body: mismatchedOccurrence})); status != http.StatusConflict || code != "stale_fencing_token" {
+			t.Fatalf("mismatched occurrence comment on intake item: status=%d code=%s, want %d stale_fencing_token", status, code, http.StatusConflict)
 		}
 		title := "Pre-attempt edit"
 		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPatch, freshPath, worker, tracker.UpdateIssue{Mutation: tracker.Mutation{IdempotencyKey: "fresh-edit"}, ExpectedRevision: fresh.Revision, Title: &title}), http.StatusOK)
