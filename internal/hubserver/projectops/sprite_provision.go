@@ -88,7 +88,10 @@ func (s *SpriteService) spritePoolClient() *http.Client {
 }
 
 func (s *SpriteService) poolSpriteRequest(ctx context.Context, scope hubscope.NativeScope, name, method, path string, body []byte) (*http.Response, error) {
-	if method != http.MethodDelete && method != http.MethodGet {
+	if method == http.MethodDelete {
+		return nil, sprites.ErrDeleteForbidden
+	}
+	if method != http.MethodGet {
 		allowed, err := s.deps.MonthlySpriteAllowed(ctx, scope, s.deps.Clock())
 		if err != nil {
 			return nil, err
@@ -365,10 +368,7 @@ func (s *SpriteService) CreatePoolSpriteNamed(ctx context.Context, scope hubscop
 	if stale {
 		err = nil
 	}
-	if ctx.Err() != nil {
-		return true, errors.Join(err, markErr)
-	}
-	return true, errors.Join(err, markErr, s.DeletePoolSprite(ctx, scope, member))
+	return true, errors.Join(err, markErr)
 }
 
 func (s *SpriteService) requireSpriteMemberWanted(ctx context.Context, scope hubscope.NativeScope, name string) error {
@@ -435,7 +435,7 @@ func (s *SpriteService) RetirePoolSpriteReservation(ctx context.Context, scope h
 		if err != nil {
 			return err
 		}
-		if row.State != "bootstrapping" && row.State != "enrolled" {
+		if row.State != "bootstrapping" {
 			return nil
 		}
 		updated := spriteMembershipRecord(row)
@@ -708,153 +708,8 @@ func (s *SpriteService) execPoolSprite(ctx context.Context, scope hubscope.Nativ
 	}
 }
 
-func (s *SpriteService) DeletePoolSprite(ctx context.Context, scope hubscope.NativeScope, member SpritePoolMember) error {
-	ready := false
-	actor := ""
-	err := s.deps.Repository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
-		if err := w.LockAccessOrganization(ctx); err != nil {
-			return err
-		}
-		owner, ok := w.(postgres.SpriteWriter)
-		if !ok {
-			return hubapi.NativeWorkItemStorageUnavailable()
-		}
-		var err error
-		actor, err = owner.SpritePoolAuthority(ctx, s.deps.Clock())
-		if err != nil {
-			return err
-		}
-		current, err := owner.SpriteMember(ctx, member.Name)
-		if err != nil {
-			return err
-		}
-		if current.EnrollmentID != member.EnrollmentID || current.AllocationProjectID != string(scope.Project) {
-			return corestore.ErrRevisionConflict
-		}
-		if current.State == "deleted" {
-			return nil
-		}
-		enrollment, err := w.RunnerEnrollment(ctx, current.EnrollmentID)
-		if err != nil {
-			return err
-		}
-		var identity runnerstore.Identity
-		if enrollment.RunnerID != "" {
-			identity, err = w.RunnerIdentity(ctx, enrollment.RunnerID)
-			if err != nil && !errors.Is(err, corestore.ErrNotFound) {
-				return err
-			}
-		}
-		now := s.deps.Clock()
-		if current.State == "enrolled" {
-			pool, err := owner.SpritePool(ctx)
-			if err != nil {
-				return err
-			}
-			count, others, _, err := owner.SpriteMemberPlacementCounts(ctx, current.Name)
-			if err != nil {
-				return err
-			}
-			floor, threshold := int(pool.MinRunners), time.Duration(pool.IdleSeconds)*time.Second
-			busy := false
-			if identity.RunnerID != "" {
-				usage, err := w.ClaimCapacityUsage(ctx, string(identity.MachineID), identity.RunnerID, scope.Project, now)
-				if err != nil {
-					return err
-				}
-				busy = usage.Host > 0
-			}
-			if scope.Project != "" {
-				allocation, _, err := ProjectSpriteAllocationRecord(ctx, w, scope)
-				if err != nil {
-					return err
-				}
-				floor, threshold, busy = allocation.DesiredCount, 0, false
-			}
-			floor = min(floor, max(int(pool.MaxRunners)-others, 0))
-			if busy || count <= floor || now.Sub(current.IdleSince) < threshold {
-				return nil
-			}
-		}
-		if identity.RunnerID != "" && identity.State == "active" {
-			identity.State = "draining"
-			if err := w.UpdateRunnerRouting(ctx, identity.Revision, identity); err != nil {
-				return err
-			}
-		}
-		if enrollment.RevokedAt == nil && enrollment.RedeemedAt == nil {
-			if err := w.RevokeRunnerEnrollment(ctx, enrollment.ID, now); err != nil {
-				return err
-			}
-		}
-		replacement := spriteMembershipRecord(current)
-		replacement.State = "deleting"
-		if err := w.UpdateRunnerSpriteMembership(ctx, replacement); err != nil {
-			return err
-		}
-		held, err := owner.SpriteMemberHoldsWork(ctx, current.EnrollmentID)
-		if err != nil {
-			return err
-		}
-		ready = !held
-		return nil
-	})
-	if err != nil || !ready {
-		return err
-	}
-	response, err := s.poolSpriteRequest(ctx, scope, member.Name, http.MethodDelete, "/"+member.Name, nil)
-	if err != nil {
-		return err
-	}
-	_, readErr := io.Copy(io.Discard, io.LimitReader(response.Body, 1<<20))
-	_ = response.Body.Close()
-	if readErr != nil || response.StatusCode != http.StatusNotFound && (response.StatusCode < 200 || response.StatusCode > 299) {
-		return sprites.ErrValidation
-	}
-	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.deps.BusyTimeout)
-	defer cancel()
-	return s.deps.Repository.WriteTenant(cleanup, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
-		if err := w.LockAccessOrganization(cleanup); err != nil {
-			return err
-		}
-		owner, ok := w.(postgres.SpriteWriter)
-		if !ok {
-			return hubapi.NativeWorkItemStorageUnavailable()
-		}
-		currentActor, err := owner.SpritePoolAuthority(cleanup, s.deps.Clock())
-		if err != nil {
-			return err
-		}
-		if currentActor != actor {
-			return corestore.ErrRevisionConflict
-		}
-		current, err := owner.SpriteMember(cleanup, member.Name)
-		if err != nil {
-			return err
-		}
-		if current.EnrollmentID != member.EnrollmentID || current.AllocationProjectID != string(scope.Project) {
-			return corestore.ErrRevisionConflict
-		}
-		held, err := owner.SpriteMemberHoldsWork(cleanup, current.EnrollmentID)
-		if err != nil {
-			return err
-		}
-		if held {
-			return tracker.ErrLeaseConflict
-		}
-		enrollment, err := w.RunnerEnrollment(cleanup, current.EnrollmentID)
-		if err != nil {
-			return err
-		}
-		if enrollment.RunnerID != "" {
-			if err := s.deps.RevokeRunnerIdentityTenant(cleanup, w, scope.Organization, enrollment.RunnerID, actor, s.deps.Clock); err != nil {
-				return err
-			}
-		}
-		replacement := spriteMembershipRecord(current)
-		replacement.State = "deleted"
-		return w.UpdateRunnerSpriteMembership(cleanup, replacement)
-	})
+func (s *SpriteService) DeletePoolSprite(_ context.Context, _ hubscope.NativeScope, _ SpritePoolMember) error {
+	return sprites.ErrDeleteForbidden
 }
 
 func spriteMembershipRecord(row postgres.SpriteMember) runnerstore.SpriteMembership {

@@ -19,13 +19,13 @@ func TestSpriteScaleDecision(t *testing.T) {
 		{"ceiling already reached", ScaleInput{Depth: 2, Count: 2, Ceiling: 2}, ScaleDecision{}},
 		{"floor keeps warm members without work", ScaleInput{Floor: 1, Ceiling: 2}, ScaleDecision{Create: 1}},
 		{"pending bootstrap or wake absorbs demand", ScaleInput{Depth: 2, Pending: 2, Count: 2, Ceiling: 3}, ScaleDecision{}},
-		{"idle pool scales to zero", ScaleInput{Count: 2, Idle: 2, Ceiling: 2}, ScaleDecision{Delete: 2}},
-		{"floor survives idle deletion", ScaleInput{Count: 2, Idle: 2, Floor: 1, Ceiling: 2}, ScaleDecision{Delete: 1}},
+		{"idle pool never auto-deletes", ScaleInput{Count: 2, Idle: 2, Ceiling: 2}, ScaleDecision{}},
+		{"floor with idle members never auto-deletes", ScaleInput{Count: 2, Idle: 2, Floor: 1, Ceiling: 2}, ScaleDecision{}},
 		{"busy or recently idle members stay", ScaleInput{Count: 2, Ceiling: 2}, ScaleDecision{}},
 		{"queued demand keeps needed idle capacity", ScaleInput{Depth: 1, Free: 1, Count: 1, Idle: 1, Ceiling: 1}, ScaleDecision{}},
-		{"surplus idle capacity is removed", ScaleInput{Depth: 1, Free: 2, Count: 2, Idle: 2, Ceiling: 2}, ScaleDecision{Delete: 1}},
+		{"surplus idle capacity is preserved", ScaleInput{Depth: 1, Free: 2, Count: 2, Idle: 2, Ceiling: 2}, ScaleDecision{}},
 		{"disabled pool never provisions", ScaleInput{Depth: 2}, ScaleDecision{}},
-		{"shared ceiling reduction overrides queued demand", ScaleInput{Depth: 3, Count: 2, Idle: 2, Floor: 1, Ceiling: 1}, ScaleDecision{Delete: 1}},
+		{"shared ceiling reduction never auto-deletes", ScaleInput{Depth: 3, Count: 2, Idle: 2, Floor: 1, Ceiling: 1}, ScaleDecision{}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			if got := DecideScale(test.input); got != test.want {

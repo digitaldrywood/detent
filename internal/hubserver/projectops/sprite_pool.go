@@ -512,43 +512,12 @@ func (s *SpriteService) ScaleSpritePool(ctx context.Context, scope hubscope.Nati
 				if err := s.RetirePoolSpriteReservation(ctx, scope, member.Name, "Sprite provisioning did not finish before its enrollment expired\n", true); err != nil {
 					return err
 				}
-				member.State = "deleting"
 			}
 		}
-		if member.State == "deleting" {
-			if err := s.DeletePoolSprite(ctx, hubscope.NativeScope{Organization: scope.Organization, Project: member.AllocationProjectID}, member); err != nil {
-				return err
-			}
-		}
-	}
-	view, err = s.ReadSpritePoolController(ctx, scope)
-	if err != nil {
-		return err
 	}
 	projects, err := s.readSpriteAllocationProjects(ctx, scope)
 	if err != nil {
 		return err
-	}
-	retirement := append([]tracker.ProjectID{""}, projects...)
-	slices.Reverse(retirement[1:])
-	for _, project := range retirement {
-		owner := scope
-		owner.Project = project
-		input, idle, err := s.SpritePoolSnapshot(ctx, owner, view)
-		if err != nil {
-			return err
-		}
-		decision := sprites.DecideScale(input)
-		for i := range decision.Delete {
-			if err := s.DeletePoolSprite(ctx, owner, idle[i]); err != nil {
-				return err
-			}
-		}
-		if decision.Delete > 0 {
-			if view, err = s.ReadSpritePoolController(ctx, scope); err != nil {
-				return err
-			}
-		}
 	}
 	if !allowCreate && len(projects) == 0 {
 		return nil

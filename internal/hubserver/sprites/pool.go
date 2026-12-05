@@ -1,10 +1,14 @@
 package sprites
 
 import (
+	"errors"
+
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/policy"
 )
+
+var ErrDeleteForbidden = errors.New("sprite deletion requires an explicit authenticated human action")
 
 const SandboxUnavailableReason = "Sandbox on a Fly Sprite needs a passing isolation probe on that runner: update the runner, then switch it to Sandbox once it reports sandbox support."
 
@@ -36,11 +40,7 @@ func DecideScale(input ScaleInput) ScaleDecision {
 	if create > 0 {
 		return ScaleDecision{Create: create}
 	}
-	surplus := max(input.Free+input.Pending-input.Depth, 0)
-	if input.Depth == 0 {
-		surplus = input.Idle
-	}
-	return ScaleDecision{Delete: min(input.Idle, max(input.Count-input.Floor, 0), max(surplus, input.Count-input.Ceiling))}
+	return ScaleDecision{}
 }
 
 func ValidatePoolAccess(tier *string) error {
