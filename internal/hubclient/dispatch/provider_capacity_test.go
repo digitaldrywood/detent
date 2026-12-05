@@ -391,7 +391,7 @@ func testProviderSchedulerEndToEnd(t *testing.T, unavailable string) {
 		commands := []string{"codex app-server", "/usr/bin/env GOFLAGS=-p=6 GOMAXPROCS=6 codex --config shell_environment_policy.inherit=all app-server"}
 		canonical := config.Default()
 		canonical.Codex.Command = commands[0]
-		report.LocalBackendIdentity = config.ProviderIdentity(canonical.AgentBackendConfigs()[0])
+		report.LocalBackends = []providercapacity.LocalBackend{{Identity: config.ProviderIdentity(canonical.AgentBackendConfigs()[0]), Models: append([]string(nil), report.Models...)}}
 		for i, selected := range []struct {
 			name   string
 			client *NativeClient

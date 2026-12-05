@@ -439,3 +439,117 @@ func TestDispatchCapacityCrossModelNonCatalogBackends(t *testing.T) {
 		}
 	})
 }
+
+func TestDispatchCapacityMultiProjectDistinctIdentities(t *testing.T) {
+	t.Parallel()
+
+	defaultAntigravity := config.AgentBackend{
+		ID:       "antigravity",
+		Kind:     config.AgentBackendAntigravity,
+		Protocol: "stream-json",
+		Command:  "agy",
+	}
+	customCfg, err := config.ParseWorkflow([]byte("---\nagents:\n  backends:\n    - id: antigravity\n      kind: antigravity\n      command: agy\n      provider: google\n      options:\n        home: /var/tmp/example-agy-home\n        effort: medium\n    - id: claude-design\n      kind: claude_code\n  routes:\n    - name: design\n      backend: claude-design\n      selector:\n        labels:\n          include: [agent:claude-design]\n    - name: default\n      default: true\n      backend: antigravity\n      model: gemini-4-neon-medium\n---\nWork on the issue.\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	customAntigravity := customCfg.Config.AgentBackendConfigs()[0]
+	claudeDesign := customCfg.Config.AgentBackendConfigs()[1]
+
+	reports := []providercapacity.Report{
+		{
+			Backend:  "antigravity",
+			Provider: "antigravity",
+			Models:   []string{"gemini-4-neon-high", "gemini-4-neon-medium", "provider_default"},
+			LocalBackends: []providercapacity.LocalBackend{
+				{Identity: config.ProviderIdentity(defaultAntigravity), Models: []string{"gemini-4-neon-high", "provider_default"}},
+				{Identity: config.ProviderIdentity(customAntigravity), Models: []string{"gemini-4-neon-medium", "provider_default"}},
+			},
+		},
+		{
+			Backend:  "claude-design",
+			Provider: "anthropic",
+			Models:   []string{"provider_default"},
+			LocalBackends: []providercapacity.LocalBackend{
+				{Identity: config.ProviderIdentity(claudeDesign), Models: []string{"provider_default"}},
+			},
+		},
+	}
+
+	defaultCfg := config.Default()
+	defaultCfg.Agents.Backends = []config.AgentBackend{defaultAntigravity}
+	defaultCfg.Agents.Routes = []config.AgentRoute{{Name: "default", Backend: "antigravity", Model: "gemini-4-neon-high", Default: true}}
+
+	unreportedAntigravity := config.AgentBackend{
+		ID:       "antigravity",
+		Kind:     config.AgentBackendAntigravity,
+		Protocol: "stream-json",
+		Command:  "/opt/example/agy",
+	}
+	unreportedCfg := config.Default()
+	unreportedCfg.Agents.Backends = []config.AgentBackend{unreportedAntigravity}
+	unreportedCfg.Agents.Routes = []config.AgentRoute{{Name: "default", Backend: "antigravity", Model: "gemini-4-neon-high", Default: true}}
+
+	for _, test := range []struct {
+		name        string
+		cfg         config.Config
+		issue       connector.Issue
+		wantBackend string
+		wantModel   string
+		wantErr     bool
+	}{
+		{
+			name:        "first project identity resolves its own model scope",
+			cfg:         defaultCfg,
+			issue:       connector.Issue{State: "Todo"},
+			wantBackend: "antigravity",
+			wantModel:   "gemini-4-neon-high",
+		},
+		{
+			name:        "second project distinct identity resolves without cross-project conflict",
+			cfg:         customCfg.Config,
+			issue:       connector.Issue{State: "Todo"},
+			wantBackend: "antigravity",
+			wantModel:   "gemini-4-neon-medium",
+		},
+		{
+			name:        "non-catalog claude-design candidate resolves to provider_default",
+			cfg:         customCfg.Config,
+			issue:       connector.Issue{State: "Todo", Labels: []string{"agent:claude-design"}},
+			wantBackend: "claude-design",
+			wantModel:   "provider_default",
+		},
+		{
+			name:    "absent distinct identity fails only that candidate",
+			cfg:     unreportedCfg,
+			issue:   connector.Issue{State: "Todo"},
+			wantErr: true,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			r, err := NewRunner(Dependencies{
+				ProcessSource: emptyProcessSource,
+				Workflow:      config.Workflow{Config: test.cfg},
+				Workspace:     &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir()}},
+				AgentBackends: map[string]AgentBackend{
+					"antigravity":   nonCatalogAgentBackend{},
+					"claude-design": nonCatalogAgentBackend{},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := r.DispatchCapacity(t.Context(), RunRequest{Issue: test.issue, ProviderReports: reports})
+			if test.wantErr {
+				if err == nil {
+					t.Fatalf("DispatchCapacity(%s) = %+v, want error", test.name, got)
+				}
+				return
+			}
+			if err != nil || got.Backend != test.wantBackend || got.Model != test.wantModel {
+				t.Fatalf("DispatchCapacity(%s) = %+v, %v, want backend=%s model=%s", test.name, got, err, test.wantBackend, test.wantModel)
+			}
+		})
+	}
+}
