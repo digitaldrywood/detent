@@ -125,6 +125,15 @@ to `detent_migration_v2` before running the new migration as that role. Migratio
 through a dedicated connection, with no runtime or platform role membership.
 The migration login needs no superuser or `BYPASSRLS` attribute.
 
+For automated CI deploys (`deploy/hub/deploy-from-ci.sh`), provision the separate
+migration login in a root-only (`0600`, non-symlink) `/etc/<service>/migration.env`
+file (or `POSTGRES_MIGRATION_ENV`) defining `DETENT_MIGRATION_HOST`,
+`DETENT_MIGRATION_PORT`, `DETENT_MIGRATION_DATABASE`, `DETENT_MIGRATION_USER`,
+`DETENT_MIGRATION_PASSWORD` and `DETENT_MIGRATION_SSLMODE`; when the candidate
+schema differs from the running Hub, the deploy script runs `hub migrate-postgres`
+as the unprivileged service user before activation and refuses activation if the
+file is absent or migration fails.
+
 Construct `NewRuntime(ctx, reader, writer)` from runtime-only reader and writer
 pools. Construction rejects privileged identities, reachable elevated roles,
 platform or migration membership, table ownership, and disabled or unforced

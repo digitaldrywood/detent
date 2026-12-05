@@ -157,6 +157,7 @@ def uses_postgres(package):
 
 needs_postgres = wide or any(uses_postgres(packages[name]) for name in selected)
 needs_app_test = any(path.startswith("web/conversation/") for path in changed)
+needs_deploy_hub_test = wide or any(path.startswith("deploy/hub/") for path in changed)
 
 if wide:
     print("wide\t./...")
@@ -164,6 +165,8 @@ if needs_assets:
     print("meta\tassets")
 if needs_app_test:
     print("meta\tapp_test")
+if needs_deploy_hub_test:
+    print("meta\tdeploy_hub_test")
 if needs_docs:
     print("meta\tdocs")
 if needs_postgres:
@@ -180,6 +183,7 @@ lint_scope=(--new-from-rev="$base" --whole-files)
 is_wide="no"
 needs_assets="no"
 needs_app_test="no"
+needs_deploy_hub_test="no"
 needs_docs="no"
 needs_postgres="no"
 while IFS=$'\t' read -r scope package; do
@@ -191,6 +195,7 @@ while IFS=$'\t' read -r scope package; do
             case "$package" in
                 assets) needs_assets="yes" ;;
                 app_test) needs_app_test="yes" ;;
+                deploy_hub_test) needs_deploy_hub_test="yes" ;;
                 docs) needs_docs="yes" ;;
                 postgres) needs_postgres="yes" ;;
             esac
@@ -238,6 +243,10 @@ fi
 if [ "$needs_app_test" = "yes" ]; then
     landing_stage="run web conversation tests"
     make -j1 app-test APP_PREPARED=true TEST_PROCS="$procs"
+fi
+if [ "$needs_deploy_hub_test" = "yes" ]; then
+    landing_stage="run deploy/hub tests"
+    python3 -m unittest discover -s deploy/hub -p '*_test.py' -v
 fi
 if [ "${#test_packages[@]}" -gt 0 ]; then
     landing_stage="build Go packages"

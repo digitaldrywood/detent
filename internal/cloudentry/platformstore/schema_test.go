@@ -2,9 +2,12 @@ package platformstore
 
 import (
 	"errors"
+	"fmt"
+	"io/fs"
 	"slices"
 	"strings"
 	"testing"
+	"testing/fstest"
 
 	"github.com/jackc/pgx/v5"
 
@@ -160,6 +163,75 @@ func TestPlatformConstructorRejectsCombinedAuthority(t *testing.T) {
 			}
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("constructor: %v", err)
+			}
+		})
+	}
+}
+
+func TestPlatformConstructorRejectsSchemaMismatch(t *testing.T) {
+	embedded, err := postgres.MigrationFiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	withPending := fstest.MapFS{}
+	if err := fs.WalkDir(embedded, ".", func(path string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil || entry.IsDir() {
+			return walkErr
+		}
+		data, err := fs.ReadFile(embedded, path)
+		if err != nil {
+			return err
+		}
+		withPending[path] = &fstest.MapFile{Data: data}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	latestVersion, err := postgres.LatestSchemaVersion()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pendingVersion := latestVersion + 1
+	unexpectedVersion := latestVersion + 2
+	withPending[fmt.Sprintf("%d_platform_pending.sql", pendingVersion)] = &fstest.MapFile{Data: []byte("-- +goose Up\nSELECT 1;\n")}
+
+	db := template.Template.Database(t)
+	pool := rolePool(t, db, postgres.PlatformRoleName, "")
+	for _, tc := range []struct {
+		name       string
+		migrations fs.FS
+		mutateSQL  string
+		cleanupSQL string
+	}{
+		{name: "pending migration", migrations: withPending},
+		{
+			name:       "unexpected newer ledger row",
+			mutateSQL:  fmt.Sprintf(`INSERT INTO public.goose_db_version(version_id,is_applied) VALUES(%d,true)`, unexpectedVersion),
+			cleanupSQL: fmt.Sprintf(`DELETE FROM public.goose_db_version WHERE version_id = %d`, unexpectedVersion),
+		},
+		{name: "missing applied migration", mutateSQL: `DELETE FROM public.goose_db_version WHERE version_id = (SELECT MAX(version_id) FROM public.goose_db_version WHERE is_applied)`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.mutateSQL != "" {
+				if _, err := db.ExecContext(t.Context(), tc.mutateSQL); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.cleanupSQL != "" {
+				defer func() {
+					if _, err := db.ExecContext(t.Context(), tc.cleanupSQL); err != nil {
+						t.Error(err)
+					}
+				}()
+			}
+			cfg := testConfig(t)
+			cfg.Migrations = tc.migrations
+			r, err := New(t.Context(), pool, cfg)
+			if r != nil {
+				defer r.Close()
+			}
+			if !errors.Is(err, postgres.ErrSchema) {
+				t.Fatalf("constructor error = %v, want ErrSchema", err)
 			}
 		})
 	}
