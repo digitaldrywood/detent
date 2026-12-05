@@ -163,7 +163,9 @@ func runnerProviderConfigs(ctx context.Context, cfg globalconfig.Config) ([]work
 			if route.Disabled || route.Model == "" {
 				continue
 			}
-			local := slices.IndexFunc(configured, func(backend workflowconfig.AgentBackend) bool { return backend.ID == route.Backend && !backend.Disabled })
+			local := slices.IndexFunc(configured, func(backend workflowconfig.AgentBackend) bool {
+				return backend.ID == route.Backend && !backend.Disabled
+			})
 			if local >= 0 {
 				routes = append(routes, runnerProviderRoute{
 					BackendID: route.Backend,
