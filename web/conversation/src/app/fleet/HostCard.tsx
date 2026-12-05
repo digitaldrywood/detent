@@ -9,6 +9,7 @@ import { RunnerStatusDot } from "../../components/RunnerStatusDot.tsx";
 import type { RunnerProject } from "./RunnerDetailPage.tsx";
 import { runnerReason, runnerUpdateFailed } from "./runnerPresentation.ts";
 import { RunnerCapacity } from "./RunnerCapacity.tsx";
+import { SpriteAttentionBadge } from "./SpriteSetupActions.tsx";
 import { formatRelativeTime } from "./format.ts";
 
 export function HostCard({ runner, now, projects = [], onOpen, onRemove }: {
@@ -34,6 +35,7 @@ export function HostCard({ runner, now, projects = [], onOpen, onRemove }: {
     <div className="col-start-1 flex flex-wrap items-center gap-1.5 @[48rem]/runner-list:col-auto" title={`Last check-in ${formatRelativeTime(runner.last_heartbeat_at, now)}`}>
       <Badge variant="outline" size="sm">{version || "Version unknown"}</Badge>
       {runnerUpdateFailed(runner) ? <Badge variant="warning" size="sm">Update failed</Badge> : null}
+      <SpriteAttentionBadge runner={runner} />
     </div>
     <div className="col-start-1 min-w-0 text-xs @[48rem]/runner-list:col-auto">
       <RunnerCapacity runner={runner} />

@@ -47,6 +47,7 @@ func (s *Service) hostedFleetSprite(ctx, statusContext context.Context, credenti
 			if err != nil {
 				return err
 			}
+			view.Sprite.Organization = organization
 			view.Sprite.CanWake = true
 			if runner.ConnectionHealth == "online" {
 				view.Sprite.Status = "running"
@@ -56,7 +57,7 @@ func (s *Service) hostedFleetSprite(ctx, statusContext context.Context, credenti
 			if err != nil {
 				continue
 			}
-			view.Sprite = &HostedFleetSprite{Name: runner.Hostname, Status: status, CanWake: true}
+			view.Sprite = &HostedFleetSprite{Name: runner.Hostname, Organization: organization, Status: status, CanWake: true}
 			break
 		}
 	}
