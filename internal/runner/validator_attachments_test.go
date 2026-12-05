@@ -410,7 +410,7 @@ func TestNativeValidatorReceivesScopedEvidenceReads(t *testing.T) {
 
 func TestValidatorEvidenceToolsExcludeWrites(t *testing.T) {
 	t.Parallel()
-	available := []AgentTool{{Name: operatortool.WorkItem}, {Name: operatortool.WorkComments}, {Name: operatortool.ReadAttachment}, {Name: operatortool.ReadAttachmentMetadata}, {Name: operatortool.WorkAttemptReceipt}, {Name: "attach_evidence"}, {Name: "move_item"}, {Name: operatortool.RunnerProjectDiagnostics}}
+	available := []AgentTool{{Name: operatortool.WorkItem}, {Name: operatortool.WorkComments}, {Name: operatortool.ReadAttachment}, {Name: operatortool.ReadAttachmentMetadata}, {Name: operatortool.WorkAttemptReceipt}, {Name: "attach_evidence"}, {Name: operatortool.AddComment}, {Name: "move_item"}, {Name: operatortool.RunnerProjectDiagnostics}}
 	for _, paged := range []bool{false, true} {
 		expected := []string{operatortool.WorkItem, operatortool.WorkComments, operatortool.ReadAttachment, operatortool.ReadAttachmentMetadata}
 		if paged {

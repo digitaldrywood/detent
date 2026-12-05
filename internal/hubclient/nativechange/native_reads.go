@@ -12,5 +12,11 @@ func (e *nativeExecution) AgentTools() ([]runner.AgentTool, runner.AgentToolHand
 	if e.claim.source != nil {
 		reader = e.claim.source.NativeClient()
 	}
-	return readtools.Tools(reader, e, func() time.Time { return e.scheduler.now() }, evidenceTool(), e.attachEvidence)
+	return readtools.Tools(
+		reader,
+		e,
+		func() time.Time { return e.scheduler.now() },
+		readtools.ScopedTool{Tool: evidenceTool(), Handle: e.attachEvidence},
+		readtools.ScopedTool{Tool: commentTool(), Handle: e.addComment},
+	)
 }

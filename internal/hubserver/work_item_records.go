@@ -624,7 +624,7 @@ func (s *Service) runWorkItemRecordMutation(ctx context.Context, scope hubscope.
 		return nil, hubapi.NativePublicInvalid("An idempotency key of at most 128 bytes is required")
 	}
 	if scope.Credential.Scope == hubapi.APIScopeWorker {
-		_, comment := input.(tracker.CreateComment)
+		commentInput, comment := input.(tracker.CreateComment)
 		_, editComment := input.(tracker.UpdateComment)
 		_, edit := input.(tracker.UpdateIssue)
 		request, defect := input.(tracker.CreateIssue)
@@ -652,7 +652,8 @@ func (s *Service) runWorkItemRecordMutation(ctx context.Context, scope hubscope.
 			}
 			return nil, hubapi.NativePublicInvalid("Runner credentials cannot perform this work item mutation")
 		}
-		if !options.RequireLease || command.LeaseID != "" || command.FencingToken != 0 {
+		unboundOccurrenceComment := comment && command.LeaseID == "" && command.FencingToken == 0 && isWorkerOccurrenceCommentBody(commentInput.Body)
+		if (comment && !unboundOccurrenceComment) || !options.RequireLease || command.LeaseID != "" || command.FencingToken != 0 {
 			if command.LeaseID == "" || command.FencingToken <= 0 {
 				return nil, tracker.ErrStaleFencingToken
 			}
@@ -1208,8 +1209,12 @@ func (s *Service) runWorkItemRecordMutation(ctx context.Context, scope hubscope.
 				}
 			}
 			if !plan.Existing {
-				if _, comment := input.(tracker.CreateComment); comment && scope.Credential.Scope == hubapi.APIScopeWorker {
-					if err := s.authorizeWorkerItemFence(ctx, w, scope, plan.Current, command); err != nil {
+				if commentInput, comment := input.(tracker.CreateComment); comment && scope.Credential.Scope == hubapi.APIScopeWorker {
+					if command.LeaseID == "" && command.FencingToken == 0 && isWorkerMachineOccurrenceComment(commentInput.Body, plan.Issue) {
+						if err := s.authorizeWorkerItemFence(ctx, w, scope, plan.Current, command); err != nil {
+							return err
+						}
+					} else if err := s.authorizeAttachmentCommentLease(ctx, w, scope, plan.Current, command); err != nil {
 						return err
 					}
 				}
@@ -1660,4 +1665,24 @@ func workItemMutationGrowth(plan hubrecords.WorkItemRecordPlan, valueRaw, eventR
 		growth.events++
 	}
 	return growth, nil
+}
+
+func isWorkerOccurrenceCommentBody(body string) bool {
+	if !strings.HasPrefix(body, "## New machine occurrence\n\n") {
+		return false
+	}
+	origin, ok := issueorigin.Parse(body)
+	return ok && origin.Kind == "worker"
+}
+
+func isWorkerMachineOccurrenceComment(body string, issue tracker.NativeIssue) bool {
+	if !isWorkerOccurrenceCommentBody(body) || issue.Terminal || issue.State != "Backlog" {
+		return false
+	}
+	commentOrigin, ok := issueorigin.Parse(body)
+	if !ok {
+		return false
+	}
+	issueOrigin, issueMachine := issueorigin.Parse(issue.Body)
+	return issueMachine && issueOrigin.Kind == commentOrigin.Kind && issueOrigin.Fingerprint == commentOrigin.Fingerprint
 }
