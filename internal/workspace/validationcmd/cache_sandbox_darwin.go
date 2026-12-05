@@ -60,11 +60,13 @@ func buildCacheSandbox(ctx context.Context, cmd *exec.Cmd, boundaries []buildCac
 	}
 	readOnlyDirs = append(readOnlyDirs, darwinDeveloperDirs("/private/var/select/developer_dir", "/private/var/db/xcode_select_link")...)
 	seenDirs := make(map[string]struct{}, len(readOnlyDirs))
+	allowedExecDirs := make([]string, 0, len(readOnlyDirs)+len(readOnly)+len(writable)+4)
 	for _, dir := range readOnlyDirs {
 		if _, seen := seenDirs[dir]; seen {
 			continue
 		}
 		seenDirs[dir] = struct{}{}
+		allowedExecDirs = append(allowedExecDirs, dir)
 		allowTraversal(dir)
 		profile.WriteString("(allow file-read* file-map-executable (subpath " + strconv.Quote(dir) + "))")
 	}
@@ -86,6 +88,7 @@ func buildCacheSandbox(ctx context.Context, cmd *exec.Cmd, boundaries []buildCac
 	if home, err := os.UserHomeDir(); err == nil {
 		for _, root := range []string{".local/share/detent/toolchains", ".local/share/detent-toolchains", "go/bin"} {
 			dir := filepath.Join(home, root)
+			allowedExecDirs = append(allowedExecDirs, dir)
 			allowTraversal(dir)
 			profile.WriteString("(allow file-read* file-map-executable (subpath " + strconv.Quote(dir) + "))")
 		}
@@ -95,10 +98,12 @@ func buildCacheSandbox(ctx context.Context, cmd *exec.Cmd, boundaries []buildCac
 		if err != nil {
 			return nil, err
 		}
+		allowedExecDirs = append(allowedExecDirs, dir)
 		allowTraversal(dir)
 		profile.WriteString("(allow file-read* file-map-executable (subpath " + strconv.Quote(dir) + "))")
 	}
 	for _, dir := range writable {
+		allowedExecDirs = append(allowedExecDirs, dir)
 		allowTraversal(dir)
 		profile.WriteString("(allow file-read* file-write* file-map-executable (subpath " + strconv.Quote(dir) + "))")
 	}
@@ -127,7 +132,9 @@ func buildCacheSandbox(ctx context.Context, cmd *exec.Cmd, boundaries []buildCac
 			}
 		}
 	}
-	if goroot := darwinCommandGOROOT(cmd.Environ()); goroot != "" {
+	goroot := darwinCommandGOROOT(cmd.Environ())
+	if goroot != "" {
+		allowedExecDirs = append(allowedExecDirs, goroot)
 		for parent := filepath.Dir(goroot); ; parent = filepath.Dir(parent) {
 			profile.WriteString("(allow file-read-metadata (literal " + strconv.Quote(parent) + "))")
 			if filepath.Dir(parent) == parent {
@@ -136,6 +143,7 @@ func buildCacheSandbox(ctx context.Context, cmd *exec.Cmd, boundaries []buildCac
 		}
 		profile.WriteString("(allow file-read* file-map-executable (subpath " + strconv.Quote(goroot) + "))")
 	}
+	filterDarwinSandboxPATH(cmd, allowedExecDirs, boundaries, goroot)
 	profile.WriteString("(deny syscall-unix (syscall-number SYS_setrlimit))")
 	const commandLineToolsDir = "/Library/Developer/CommandLineTools"
 	if info, err := os.Stat(commandLineToolsDir); err == nil && info.IsDir() {
@@ -209,4 +217,78 @@ func darwinCommandGOROOT(env []string) string {
 		}
 	}
 	return resolved
+}
+
+func filterDarwinSandboxPATH(cmd *exec.Cmd, allowedDirs []string, boundaries []buildCacheBoundary, goroot string) {
+	env := cmd.Env
+	if env == nil {
+		env = os.Environ()
+	}
+	pathIdx := -1
+	var rawPath string
+	for i, entry := range env {
+		if value, ok := strings.CutPrefix(entry, "PATH="); ok {
+			pathIdx = i
+			rawPath = value
+		}
+	}
+	if pathIdx < 0 || rawPath == "" {
+		return
+	}
+	parts := filepath.SplitList(rawPath)
+	filtered := make([]string, 0, len(parts))
+	for _, entry := range parts {
+		if entry == "" || !filepath.IsAbs(entry) {
+			continue
+		}
+		if darwinSandboxPathAllowed(entry, allowedDirs, boundaries, goroot) {
+			filtered = append(filtered, entry)
+		}
+	}
+	nextPath := strings.Join(filtered, string(os.PathListSeparator))
+	if nextPath == rawPath {
+		return
+	}
+	updated := make([]string, len(env))
+	copy(updated, env)
+	updated[pathIdx] = "PATH=" + nextPath
+	cmd.Env = updated
+}
+
+func darwinSandboxPathAllowed(entry string, allowedDirs []string, boundaries []buildCacheBoundary, goroot string) bool {
+	cleaned := filepath.Clean(entry)
+	candidates := []string{cleaned}
+	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil && resolved != cleaned {
+		candidates = append(candidates, resolved)
+	}
+	allowed := false
+	for _, dir := range allowedDirs {
+		for _, candidate := range candidates {
+			if containsPath(dir, candidate) {
+				allowed = true
+				break
+			}
+		}
+		if allowed {
+			break
+		}
+	}
+	if !allowed {
+		return false
+	}
+	for _, boundary := range boundaries {
+		for _, candidate := range candidates {
+			if !containsPath(boundary.namespace, candidate) {
+				continue
+			}
+			if boundary.scratch != "" && containsPath(boundary.scratch, candidate) {
+				continue
+			}
+			if goroot != "" && containsPath(goroot, candidate) {
+				continue
+			}
+			return false
+		}
+	}
+	return true
 }

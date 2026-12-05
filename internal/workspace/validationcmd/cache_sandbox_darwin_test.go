@@ -826,7 +826,7 @@ func TestBuildCacheSandboxAllowsActiveXcodeSelect(t *testing.T) {
 func TestBuildCacheSandboxAllowsNodeOSAndCrypto(t *testing.T) {
 	nodePath, err := exec.LookPath("node")
 	if err != nil {
-		t.Skip("node unavailable")
+		t.Fatalf("node unavailable: %v", err)
 	}
 
 	cmd := exec.CommandContext(t.Context(), nodePath, "-e", `const os = require("node:os"); const crypto = require("node:crypto"); console.log(os.type(), os.release(), crypto.createHash("sha256").update("ok").digest("hex"));`)
@@ -844,9 +844,7 @@ func TestBuildCacheSandboxAllowsNodeOSAndCrypto(t *testing.T) {
 		t.Fatalf("unexpected sandboxed node output: %q", out)
 	}
 
-	t.Run("local HTTP server with AllowLocalBinding", func(t *testing.T) {
-		ctx := isolation.WithPolicy(t.Context(), isolation.Policy{Tier: isolation.Sandbox, AllowLocalBinding: true})
-		const script = `
+	const loopbackScript = `
 const http = require("node:http");
 const net = require("node:net");
 const srv = http.createServer((req, res) => res.end("node-sandbox-ok"));
@@ -870,7 +868,10 @@ srv.listen(0, "127.0.0.1", () => {
   }).on("error", (err) => { console.error(err); process.exit(1); });
 });
 `
-		cmd := exec.CommandContext(ctx, nodePath, "-e", script)
+
+	t.Run("local HTTP server with AllowLocalBinding", func(t *testing.T) {
+		ctx := isolation.WithPolicy(t.Context(), isolation.Policy{Tier: isolation.Sandbox, AllowLocalBinding: true})
+		cmd := exec.CommandContext(ctx, nodePath, "-e", loopbackScript)
 		cmd.Dir = t.TempDir()
 		closeSandbox, err := IsolateBuildCache(ctx, cmd, "", "", "", "", t.TempDir())
 		if err != nil {
@@ -885,4 +886,54 @@ srv.listen(0, "127.0.0.1", () => {
 			t.Fatalf("unexpected sandboxed node HTTP output: %q", out)
 		}
 	})
+
+	t.Run("npm test with AllowLocalBinding", func(t *testing.T) {
+		npmPath, err := exec.LookPath("npm")
+		if err != nil {
+			t.Fatalf("npm unavailable: %v", err)
+		}
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "server.js"), []byte(loopbackScript), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "package.json"), []byte(`{"name":"sandbox-loopback-test","version":"1.0.0","scripts":{"test":"node server.js"}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		scratch := t.TempDir()
+		blockedBin := t.TempDir()
+		ctx := isolation.WithPolicy(t.Context(), isolation.Policy{Tier: isolation.Sandbox, AllowLocalBinding: true})
+		cmd := exec.CommandContext(ctx, npmPath, "test")
+		cmd.Dir = dir
+		cmd.Env = append(RestrictedEnvironment(os.Environ(), scratch), "PATH="+blockedBin+string(os.PathListSeparator)+os.Getenv("PATH"), "TMPDIR="+scratch)
+		PrepareBuildCacheEnvironment(cmd, scratch, false)
+		closeSandbox, err := IsolateBuildCache(ctx, cmd, "", "", "", "", scratch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = closeSandbox() })
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("sandboxed npm test failed: %v\n%s", err, out)
+		}
+		if !strings.Contains(string(out), "node-localhost-ok") {
+			t.Fatalf("unexpected sandboxed npm test output: %q", out)
+		}
+	})
+}
+
+func TestValidationcmdCompilesForLinux(t *testing.T) {
+	goPath, err := exec.LookPath("go")
+	if err != nil {
+		t.Fatalf("go unavailable: %v", err)
+	}
+	outBin := filepath.Join(t.TempDir(), "validationcmd.linux.test")
+	cmd := exec.CommandContext(t.Context(), goPath, "test", "-c", "-o", outBin, "./...")
+	cmd.Env = append(os.Environ(), "GOOS=linux")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("GOOS=linux go test -c ./internal/workspace/validationcmd/... failed: %v\n%s", err, out)
+	}
+	info, err := os.Stat(outBin)
+	if err != nil || info.Size() == 0 {
+		t.Fatalf("expected non-empty compiled Linux test binary at %s: err=%v", outBin, err)
+	}
 }
