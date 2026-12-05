@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -89,7 +88,9 @@ func (c *NativeClient) ResolveProjectWorkflow(ctx context.Context, workflow work
 	}
 	var selection workflowconfig.ModelSelection
 	if len(project.ModelSelection) > 0 {
-		if err := json.Unmarshal(project.ModelSelection, &selection); err != nil {
+		var err error
+		selection, err = workflowconfig.UnmarshalStoredModelSelection(project.ModelSelection)
+		if err != nil {
 			return workflowconfig.Workflow{}, fmt.Errorf("decode Cloud model selection: %w", err)
 		}
 	}

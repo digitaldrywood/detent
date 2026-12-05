@@ -51,7 +51,7 @@ func TestExecutionConfigurationProtocol(t *testing.T) {
 			if _, err := config.ApplyNativePolicy(config.Workflow{Config: config.Default()}, descriptor); err == nil {
 				t.Fatal("fixture must reject authored policy resolution")
 			}
-			selection := config.ResolveCloudModelSelection(config.ModelSelection{}, config.ModelSelection{NormalModel: new("server-model"), Stages: map[string]config.ModelSelectionStage{"code": {Effort: new("medium")}}})
+			selection := config.ResolveCloudModelSelection(config.ModelSelection{}, config.ModelSelection{Enabled: new(true), Stages: map[string]config.ModelSelectionStage{"code": {Model: new("server-model"), Effort: new("medium")}}})
 			execution, err := config.NewExecutionConfiguration(shared, descriptor, selection)
 			if err != nil {
 				t.Fatal(err)
@@ -98,7 +98,7 @@ func TestExecutionConfigurationProtocol(t *testing.T) {
 			if resolved.Config.Gate.Run != "printf server-command" || !resolved.Config.Gate.Validator.Enabled || !resolved.Config.Gate.SecurityAudit.Enabled || resolved.Config.Agent.MaxTurns != 23 || !resolved.Config.Worker.EffectiveAllowLocalBinding() || !reflect.DeepEqual(resolved.Config.Worker.ExtraNetworkDomains, []string{"example.test"}) || resolved.Prompt != "Server instructions." {
 				t.Fatal("runner replaced server execution values")
 			}
-			if resolved.Config.EffectiveModelSelection().Model("normal") != "server-model" || *resolved.Config.EffectiveModelSelection().Stages["code"].Effort != "medium" {
+			if resolved.Config.EffectiveModelSelection().Stages["code"].Model == nil || *resolved.Config.EffectiveModelSelection().Stages["code"].Model != "server-model" || *resolved.Config.EffectiveModelSelection().Stages["code"].Effort != "medium" {
 				t.Fatal("runner replaced server model or effort")
 			}
 			if resolved.Config.Worker.GitHubToken != "local-credential" || resolved.Config.Workspace.Root != "local-workspaces" || resolved.Config.Hooks.BeforeRun != "local-hook" || resolved.Config.Agent.MaxConcurrentAgents != 7 {
@@ -121,16 +121,16 @@ func TestExecutionConfigurationProtocol(t *testing.T) {
 			state.approval, state.approvalSet = approval, true
 			state.mu.Unlock()
 			shared.Config.Gate.Run = "printf updated-command"
-			nextSelection := config.ResolveCloudModelSelection(config.ModelSelection{}, config.ModelSelection{NormalModel: new("updated-model")})
+			nextSelection := config.ResolveCloudModelSelection(config.ModelSelection{}, config.ModelSelection{Enabled: new(true), Stages: map[string]config.ModelSelectionStage{"code": {Model: new("updated-model")}}})
 			approval.ExecutionConfiguration, err = config.NewExecutionConfiguration(shared, descriptor, nextSelection)
 			if err != nil {
 				t.Fatal(err)
 			}
 			updated, err := native.ResolveProjectWorkflow(t.Context(), local, nil)
-			if err != nil || updated.Config.EffectiveModelSelection().Model("normal") != "updated-model" || updated.Config.Gate.Run != "printf updated-command" {
+			if err != nil || updated.Config.EffectiveModelSelection().Stages["code"].Model == nil || *updated.Config.EffectiveModelSelection().Stages["code"].Model != "updated-model" || updated.Config.Gate.Run != "printf updated-command" {
 				t.Fatalf("new execution reused cached configuration: %v", err)
 			}
-			if resolved.Config.EffectiveModelSelection().Model("normal") != "server-model" || resolved.Config.Gate.Run != "printf server-command" {
+			if resolved.Config.EffectiveModelSelection().Stages["code"].Model == nil || *resolved.Config.EffectiveModelSelection().Stages["code"].Model != "server-model" || resolved.Config.Gate.Run != "printf server-command" {
 				t.Fatal("configuration refresh changed a running attempt")
 			}
 		})
