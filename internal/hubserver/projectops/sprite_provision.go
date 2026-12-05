@@ -657,15 +657,10 @@ func (s *SpriteService) forkPoolSprite(ctx context.Context, scope hubscope.Nativ
 	data, readErr := io.ReadAll(io.LimitReader(response.Body, 1<<20))
 	_ = response.Body.Close()
 	if response.StatusCode == http.StatusConflict {
-		if readErr == nil && !isSpriteNameTakenPayload(data) {
-			var failure struct {
-				Code string `json:"code"`
-			}
-			if json.Unmarshal(data, &failure) == nil && strings.EqualFold(strings.TrimSpace(failure.Code), "ephemeral_disk") {
-				return sprites.ResponseError(http.StatusConflict)
-			}
+		if readErr == nil && isSpriteNameTakenPayload(data) {
+			return sprites.ErrNameTaken
 		}
-		return sprites.ErrNameTaken
+		return sprites.ResponseError(http.StatusConflict)
 	}
 	if response.StatusCode == http.StatusBadRequest && readErr == nil && isSpriteNameTakenPayload(data) {
 		return sprites.ErrNameTaken
