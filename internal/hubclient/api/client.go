@@ -226,6 +226,13 @@ func New(config Config) (*Client, error) {
 	return client, nil
 }
 
+func (c *Client) IsolationTier() string {
+	if c == nil || c.runner == nil {
+		return ""
+	}
+	return c.runner.IsolationTier()
+}
+
 func (c *Client) request(ctx context.Context, method string, path string, input any, output any) error {
 	return c.requestWithHeaders(ctx, method, path, nil, input, output)
 }
