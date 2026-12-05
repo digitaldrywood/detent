@@ -390,11 +390,15 @@ func (s *Service) revokeAccountKey(c echo.Context) error {
 	if err != nil {
 		return keyError(c, err)
 	}
-	found, err := s.auth.store.db.postgres.RevokePersonalKey(c.Request().Context(), session.Subject, c.Param("key"))
+	result, err := s.auth.store.db.ExecContext(c.Request().Context(), "UPDATE platform.access_keys SET revoked_at=COALESCE(revoked_at,$1) WHERE id=$2 AND owner_subject=$3 AND kind='personal'", formatTime(s.config.Now()), c.Param("key"), session.Subject)
 	if err != nil {
 		return keyError(c, err)
 	}
-	if !found {
+	count, err := result.RowsAffected()
+	if err != nil {
+		return keyError(c, err)
+	}
+	if count != 1 {
 		return c.NoContent(http.StatusNotFound)
 	}
 	return c.NoContent(http.StatusNoContent)
@@ -470,11 +474,15 @@ func (s *Service) revokeServiceKey(c echo.Context) error {
 	if err != nil {
 		return keyError(c, err)
 	}
-	found, err := s.auth.store.db.postgres.RevokeServiceKey(c.Request().Context(), tracker.OrganizationID(org.ID), c.Param("key"))
+	result, err := s.auth.store.db.ExecContext(c.Request().Context(), "UPDATE platform.access_keys SET revoked_at=COALESCE(revoked_at,$1) WHERE id=$2 AND kind='service' AND service_organization_id=$3", formatTime(s.config.Now()), c.Param("key"), org.ID)
 	if err != nil {
 		return keyError(c, err)
 	}
-	if !found {
+	count, err := result.RowsAffected()
+	if err != nil {
+		return keyError(c, err)
+	}
+	if count != 1 {
 		return c.NoContent(http.StatusNotFound)
 	}
 	return c.NoContent(http.StatusNoContent)
@@ -510,7 +518,8 @@ func (s *Service) organizationKeyPolicy(c echo.Context) error {
 		if input.Policy != "allowed" && input.Policy != "approval" && input.Policy != "blocked" {
 			return c.NoContent(http.StatusUnprocessableEntity)
 		}
-		if err := s.auth.store.db.postgres.SetPersonalKeyPolicy(c.Request().Context(), tracker.OrganizationID(org.ID), input.Policy); err != nil {
+		_, err = s.auth.store.db.ExecContext(c.Request().Context(), "INSERT INTO platform.organization_key_policy(organization_id,personal_keys) VALUES($1,$2) ON CONFLICT(organization_id) DO UPDATE SET personal_keys=excluded.personal_keys", org.ID, input.Policy)
+		if err != nil {
 			return keyError(c, err)
 		}
 		if err := s.keyAudit(c.Request().Context(), org, "", session.Subject, "external_key_policy_changed"); err != nil {
