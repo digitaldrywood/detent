@@ -91,10 +91,11 @@ type HostedFleetRunner struct {
 }
 
 type HostedFleetSprite struct {
-	Name       string `json:"name"`
-	Status     string `json:"status"`
-	CanWake    bool   `json:"can_wake"`
-	WakeFailed bool   `json:"wake_failed"`
+	Name         string `json:"name"`
+	Organization string `json:"organization,omitempty"`
+	Status       string `json:"status"`
+	CanWake      bool   `json:"can_wake"`
+	WakeFailed   bool   `json:"wake_failed"`
 }
 
 type HostedFleetAllowance struct {

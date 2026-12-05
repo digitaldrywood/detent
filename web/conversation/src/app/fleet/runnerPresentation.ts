@@ -80,13 +80,24 @@ export function spriteStatusBadge(runner?: FleetRunner, member?: SpritePoolMembe
 }
 
 export function runnerProblemLabel(problem: NonNullable<FleetRunner["problems"]>[number]): string {
+  if (problem.code === "settings_invalid" && problem.check === "commit_signing") {
+    return "Commit signing unavailable";
+  }
+  if (problem.code === "backend_missing") {
+    if (problem.check === "provider sign-in" || problem.message === "not signed in") {
+      return "Provider sign-in needed";
+    }
+    if (problem.check?.endsWith(" --version") || problem.message.toLowerCase().includes("missing from path")) {
+      return "Provider CLI missing";
+    }
+    return "Provider sign-in or setup needed";
+  }
   const labels: Record<string, string> = {
     backend_probe_failed: "Backend probe failed",
     host_service_unreachable: "Host service unavailable",
     keep_awake_failed: "Could not keep this runner awake",
     settings_rejected: "Runner settings rejected",
     version_unsupported: "Runner update needed",
-    backend_missing: "Provider sign-in or setup needed",
     backend_probe_timeout: "Backend probe timed out",
     tier_unavailable: "Agent access unavailable",
     policy_mismatch: "Project policy needs approval",

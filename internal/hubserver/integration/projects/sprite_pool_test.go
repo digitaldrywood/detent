@@ -1742,9 +1742,10 @@ func TestProjectSpriteLoginReadiness(t *testing.T) {
 		status             string
 		commands           []string
 	}{
-		{name: "no setup observation", status: "awaiting_login", commands: []string{"codex login --device-auth", "gh auth login", "gh auth setup-git"}},
+		{name: "no setup observation", status: "awaiting_login", commands: []string{"codex login --device-auth", "gh auth login --hostname github.com --git-protocol https", "gh auth setup-git"}},
 		{name: "provider sign-in pending", checks: &runnerauth.LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "failed", ProviderKinds: []string{"claude_code"}}, status: "awaiting_login", commands: []string{"claude auth login"}},
-		{name: "GitHub sign-in pending", checks: &runnerauth.LocalChecks{Checkout: "failed", Doctor: "pending", Provider: "passed", ProviderKinds: []string{"codex"}}, status: "awaiting_login", commands: []string{"gh auth login", "gh auth setup-git"}},
+		{name: "antigravity sign-in pending with configured home", checks: &runnerauth.LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "failed", ProviderKinds: []string{"antigravity"}, BackendSignIn: []runnerauth.BackendSignIn{{ID: "antigravity", Kind: "antigravity", Status: runnerauth.BackendSignInFailed, Home: "/var/tmp/detent-agy-home"}}}, status: "awaiting_login", commands: []string{"HOME=/var/tmp/detent-agy-home agy"}},
+		{name: "GitHub sign-in pending", checks: &runnerauth.LocalChecks{Checkout: "failed", Doctor: "pending", Provider: "passed", ProviderKinds: []string{"codex"}}, status: "awaiting_login", commands: []string{"gh auth login --hostname github.com --git-protocol https", "gh auth setup-git"}},
 		{name: "doctor failure after logins", checks: &runnerauth.LocalChecks{Checkout: "passed", Doctor: "failed", Provider: "passed", ProviderKinds: []string{"codex"}}, status: "awaiting_setup"},
 		{name: "verified logins", checks: &spriteMemberReady, allowed: true, status: "ready"},
 		{name: "Pi backend without authentication status", checks: &runnerauth.LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "pending", ProviderKinds: []string{"pi_agent"}}, allowed: true, status: "ready"},

@@ -103,6 +103,9 @@ func TestHostedFleetSprites(t *testing.T) {
 				if tt.wakeFailure && !candidate.Sprite.WakeFailed {
 					t.Fatal("failed provider wake was not preserved in the fleet read")
 				}
+				if tt.known && tt.token && !tt.hidden && candidate.Sprite.Organization != "detent-test" {
+					t.Fatalf("sprite organization = %q, want %q", candidate.Sprite.Organization, "detent-test")
+				}
 			}
 			if !listed {
 				t.Fatalf("fleet view omitted the runner: %+v", fleet.Runners)
