@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
@@ -17,7 +18,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/runner"
 )
 
-func runnerProviderReports(ctx context.Context, configuration func() globalconfig.Config, account string, now func() time.Time, models func(context.Context, workflowconfig.AgentBackend) ([]runner.AgentModel, error), billing func(context.Context, workflowconfig.AgentBackend) (string, error), usage ...*runner.ProviderUsage) func() ([]providercapacity.Report, error) {
+func runnerProviderReports(ctx context.Context, configuration func() globalconfig.Config, account string, now func() time.Time, models func(context.Context, workflowconfig.AgentBackend) ([]runner.AgentModel, error), status func(context.Context, workflowconfig.AgentBackend) (runner.AgentProviderStatus, error), usage ...*runner.ProviderUsage) func() ([]providercapacity.Report, error) {
 	account = strings.Map(func(r rune) rune {
 		if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '_' || r == '.' || r == '-' {
 			return r
@@ -54,7 +55,7 @@ func runnerProviderReports(ctx context.Context, configuration func() globalconfi
 					})
 				}
 			}
-			reports = withProviderBilling(ctx, reports, backends, billing, usage)
+			reports = withProviderStatus(ctx, reports, backends, now().UTC(), status, usage)
 			reports = withProviderUsage(reports, usage)
 			return reports, providercapacity.Validate(reports)
 		}
@@ -112,7 +113,7 @@ func runnerProviderReports(ctx context.Context, configuration func() globalconfi
 		if len(reports) == 0 && len(catalogErrors) > 0 {
 			return nil, fmt.Errorf("%w: %w", providercapacity.ErrCatalogUnavailable, errors.Join(catalogErrors...))
 		}
-		reports = withProviderBilling(ctx, reports, backends, billing, usage)
+		reports = withProviderStatus(ctx, reports, backends, now().UTC(), status, usage)
 		reports = withProviderUsage(reports, usage)
 		return reports, providercapacity.Validate(reports)
 	}
@@ -193,6 +194,9 @@ func withProviderUsage(reports []providercapacity.Report, usage []*runner.Provid
 	for i := range reports {
 		if len(usage) > 0 && usage[0] != nil {
 			reports[i].Billing = usage[0].Billing(reports[i].Backend)
+			if identity := usage[0].AccountIdentity(reports[i].Backend); identity != "" {
+				reports[i].AccountIdentity = identity
+			}
 			if windows := usage[0].Windows(reports[i].Backend); len(windows) > 0 {
 				reports[i].UsageWindows = windows
 			}
@@ -205,35 +209,82 @@ func withProviderUsage(reports []providercapacity.Report, usage []*runner.Provid
 	return reports
 }
 
-func runnerProviderBilling(ctx context.Context, cfg workflowconfig.AgentBackend) (string, error) {
+func runnerProviderStatus(ctx context.Context, cfg workflowconfig.AgentBackend) (runner.AgentProviderStatus, error) {
 	backend, err := buildAgentBackend(cfg)
 	if err != nil {
-		return "unknown", err
+		return runner.AgentProviderStatus{Billing: "unknown"}, err
+	}
+	if provider, ok := backend.(runner.AgentStatusProvider); ok {
+		return provider.ProviderStatus(ctx, runner.AgentProcessRequest{})
 	}
 	if provider, ok := backend.(runner.AgentBillingProvider); ok {
-		return provider.BillingBasis(ctx, runner.AgentProcessRequest{})
+		billing, err := provider.BillingBasis(ctx, runner.AgentProcessRequest{})
+		return runner.AgentProviderStatus{Billing: billing}, err
 	}
-	return "unknown", nil
+	return runner.AgentProviderStatus{Billing: "unknown"}, nil
 }
 
-func withProviderBilling(ctx context.Context, reports []providercapacity.Report, backends []workflowconfig.AgentBackend, billing func(context.Context, workflowconfig.AgentBackend) (string, error), usage []*runner.ProviderUsage) []providercapacity.Report {
-	if billing == nil {
+func withProviderStatus(ctx context.Context, reports []providercapacity.Report, backends []workflowconfig.AgentBackend, now time.Time, probe func(context.Context, workflowconfig.AgentBackend) (runner.AgentProviderStatus, error), usage []*runner.ProviderUsage) []providercapacity.Report {
+	if probe == nil {
 		return reports
 	}
+	var tracker *runner.ProviderUsage
+	if len(usage) > 0 {
+		tracker = usage[0]
+	}
+	type probeResult struct {
+		status runner.AgentProviderStatus
+		ok     bool
+	}
+	results := make([]probeResult, len(reports))
+	var wg sync.WaitGroup
 	for i := range reports {
-		reports[i].Billing = "unknown"
-		for _, backend := range backends {
-			if backend.ID != reports[i].Backend || backend.Disabled {
-				continue
-			}
-			observed, err := billing(ctx, backend)
-			if err == nil && providercapacity.ValidBilling(observed) && observed != "" {
-				reports[i].Billing = observed
-			}
-			break
+		if tracker != nil && tracker.StatusProbeFresh(reports[i].Backend, now) {
+			continue
 		}
-		if len(usage) > 0 {
-			usage[0].ObserveBilling(reports[i].Backend, reports[i].Billing)
+		var matched *workflowconfig.AgentBackend
+		for j := range backends {
+			if backends[j].ID == reports[i].Backend && !backends[j].Disabled {
+				matched = &backends[j]
+				break
+			}
+		}
+		if matched == nil {
+			continue
+		}
+		wg.Add(1)
+		go func(index int, backend workflowconfig.AgentBackend) {
+			defer wg.Done()
+			observed, err := probe(ctx, backend)
+			if err == nil {
+				results[index] = probeResult{status: observed, ok: true}
+			}
+		}(i, *matched)
+	}
+	wg.Wait()
+	for i := range reports {
+		if !results[i].ok {
+			if tracker == nil {
+				reports[i].Billing = reports[i].BillingBasis()
+			}
+			continue
+		}
+		observed := results[i].status
+		if !providercapacity.ValidBilling(observed.Billing) || observed.Billing == "" {
+			observed.Billing = "unknown"
+		}
+		observed.AccountIdentity = providercapacity.SanitizeAccountIdentity(observed.AccountIdentity)
+		if tracker != nil {
+			tracker.ObserveStatus(reports[i].Backend, observed)
+			tracker.MarkStatusProbed(reports[i].Backend, now)
+			continue
+		}
+		reports[i].Billing = observed.Billing
+		reports[i].AccountIdentity = observed.AccountIdentity
+		if observed.RateLimits != nil {
+			tmp := &runner.ProviderUsage{}
+			tmp.Observe(reports[i].Backend, observed.RateLimits)
+			reports[i].UsageWindows = tmp.Windows(reports[i].Backend)
 		}
 	}
 	return reports
