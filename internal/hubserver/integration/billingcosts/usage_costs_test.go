@@ -256,4 +256,33 @@ func TestHostedMonthlyCostsAccess(t *testing.T) {
 		t.Fatalf("viewer hosted sprite spend: %+v", viewerSpriteSpend)
 	}
 	f.usage(t, "viewer", browserHostedOrganizationBase+"/reports/sprite-spend?project="+f.privateProject, http.StatusNotFound)
+
+	// Verify /usage degrades gracefully when 12-week Sprite spend read fails (e.g. an older-month revision fails)
+	// without breaking the existing Usage dashboard or calendar-month read.
+	priorFrom := window.From.AddDate(0, 0, -10)
+	priorTo := priorFrom.Add(time.Hour)
+	priorObs := costTestObservation("cpu", priorFrom, priorTo)
+	priorObs.ResourceID = "prior-month-sprite"
+	priorObs.SourceID = "prior-month-source"
+	if _, err := recordPostgresTestCost(t, f.service.database, f.service.config.Hosted.OrganizationID, f.project, priorObs, now); err != nil {
+		t.Fatal(err)
+	}
+	admin := usagePostgresAdmin(t, f.service)
+	if _, err := admin.ExecContext(t.Context(), `UPDATE cost_sources SET payload_hash = 'corrupted' WHERE organization_id = $1 AND metric = 'cpu'`, f.service.config.Hosted.OrganizationID); err != nil {
+		t.Fatal(err)
+	}
+	var degraded struct {
+		usageReport
+		SpriteSpend *usagecosts.SpriteSpendReport `json:"sprite_spend"`
+	}
+	degradedResp := f.usage(t, "owner", browserHostedOrganizationBase+"/usage?range=month:"+now.UTC().Format("2006-01"), http.StatusOK)
+	if err := json.Unmarshal(degradedResp.Body.Bytes(), &degraded); err != nil {
+		t.Fatal(err)
+	}
+	if degraded.MonthlyCosts == nil || *degraded.MonthlyCosts.Totals[0].KnownMicros != 30_000 {
+		t.Fatalf("expected monthly_costs intact on degraded /usage, got %+v", degraded.MonthlyCosts)
+	}
+	if degraded.SpriteSpend == nil || len(degraded.SpriteSpend.Windows) != 4 || degraded.SpriteSpend.Windows[0].Coverage != "unknown" || len(degraded.SpriteSpend.Windows[0].Unavailable) == 0 || degraded.SpriteSpend.Windows[0].Unavailable[0] != "sprite_spend_unavailable" {
+		t.Fatalf("expected degraded unavailable sprite_spend on /usage, got %+v", degraded.SpriteSpend)
+	}
 }

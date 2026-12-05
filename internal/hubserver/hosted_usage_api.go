@@ -279,12 +279,28 @@ func (s *Service) readHostedUsage(ctx context.Context, credential hubapi.APICred
 		spriteScope = "organization"
 		spriteProjects = nil
 	}
+	now := s.config.Clock()
 	if spriteProjects == nil || len(spriteProjects) > 0 {
-		spriteSpend, err := s.database.spriteSpend(ctx, s.config.Hosted.OrganizationID, spriteScope, spriteProjectID, usagecosts.SpriteSpendWindowAll, spriteProjects, s.config.Clock())
+		spriteSpend, err := s.database.spriteSpend(ctx, s.config.Hosted.OrganizationID, spriteScope, spriteProjectID, usagecosts.SpriteSpendWindowAll, spriteProjects, now)
 		if err != nil {
-			return usageReport{}, err
+			if ctx.Err() != nil {
+				return usageReport{}, err
+			}
+			if s.config.Logger != nil {
+				s.config.Logger.WarnContext(ctx, "hosted usage sprite spend unavailable", "organization_id", s.config.Hosted.OrganizationID, "scope", spriteScope, "error", err)
+			}
+			reason := "sprite_spend_unavailable"
+			if errors.Is(err, reportstore.ErrPopulationExceeded) {
+				reason = "sprite_population_exceeded"
+			}
+			if fallback, fallbackErr := usagecosts.UnavailableSpriteSpendReport(s.config.Hosted.OrganizationID, spriteScope, spriteProjectID, usagecosts.SpriteSpendWindowAll, now, reason); fallbackErr == nil {
+				report.SpriteSpend = &fallback
+			}
+		} else {
+			report.SpriteSpend = &spriteSpend
 		}
-		report.SpriteSpend = &spriteSpend
+	} else if empty, emptyErr := usagecosts.BuildSpriteSpendReport(s.config.Hosted.OrganizationID, spriteScope, spriteProjectID, usagecosts.SpriteSpendWindowAll, now, nil, nil); emptyErr == nil {
+		report.SpriteSpend = &empty
 	}
 	return report, nil
 }

@@ -5,10 +5,14 @@ import { Chart, ChartPanel } from "../../components/ui/chart.tsx";
 import { MetricTile, MetricTileGroup } from "../../components/ui/metric-tile.tsx";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../../components/ui/table.tsx";
 import { Toggle, ToggleGroup } from "../../components/ui/toggle-group.tsx";
-import type { BootstrapProject } from "../../contracts/index.ts";
 import type { SpriteSpendReport, SpriteSpendWindow } from "../../contracts/usage.ts";
 import { formatDayShort, formatHourShort, formatUsd } from "../usage/usageFormat.ts";
 import { Dash, Muted } from "./parts.tsx";
+
+export interface SpriteSpendProjectOption {
+  readonly id: string;
+  readonly name: string;
+}
 
 export type SpriteSpendWindowKey = "24h" | "7d" | "30d" | "12w";
 
@@ -27,14 +31,23 @@ function microsToUsd(micros: number | null): number | null {
   return micros === null ? null : micros / 1_000_000;
 }
 
+function isUnavailableReason(window: SpriteSpendWindow): boolean {
+  return (
+    window.unavailable.includes("sprite_spend_unavailable") ||
+    window.unavailable.includes("sprite_population_exceeded")
+  );
+}
+
 function coverageBadge(window: SpriteSpendWindow): { label: string; variant: "secondary" | "warning" | "outline" } {
   if (window.coverage === "complete") return { label: "Complete coverage", variant: "secondary" };
   if (window.coverage === "partial") return { label: "Partial coverage", variant: "warning" };
+  if (isUnavailableReason(window)) return { label: "Unavailable", variant: "outline" };
   return { label: "No data", variant: "outline" };
 }
 
 function windowDetail(window: SpriteSpendWindow): string {
   if (!window.has_data || window.known_micros === null) {
+    if (isUnavailableReason(window)) return "temporarily unavailable";
     if (window.unavailable.includes("sprite_usage_missing")) return "awaiting usage import";
     return "no Sprite usage recorded";
   }
@@ -58,6 +71,12 @@ function bucketLabel(granularity: string, from: string): string {
 }
 
 function emptyStateCopy(report: SpriteSpendReport, window: SpriteSpendWindow): string {
+  if (window.unavailable.includes("sprite_population_exceeded")) {
+    return "Sprite spend is temporarily unavailable for this window because the observation volume exceeds the read limit.";
+  }
+  if (window.unavailable.includes("sprite_spend_unavailable")) {
+    return "Sprite spend is temporarily unavailable.";
+  }
   if (window.unavailable.includes("sprite_usage_missing") || report.configured_sprites > 0) {
     return "Sprites are configured, but no Sprite usage records have been imported for this window yet.";
   }
@@ -76,43 +95,46 @@ function unavailableSummary(window: SpriteSpendWindow): string | null {
 
 export function SpriteSpendPanel({
   report,
+  unavailableMessage,
   projects = [],
   defaultWindow = "24h",
 }: {
-  readonly report: SpriteSpendReport;
-  readonly projects?: readonly BootstrapProject[];
+  readonly report: SpriteSpendReport | null;
+  readonly unavailableMessage?: string | undefined;
+  readonly projects?: readonly SpriteSpendProjectOption[];
   readonly defaultWindow?: SpriteSpendWindowKey;
 }): React.ReactElement {
+  const windows = report?.windows ?? [];
   const initialWindow = React.useMemo<SpriteSpendWindowKey>(() => {
-    if (report.windows.some((w) => w.window === defaultWindow)) return defaultWindow;
-    const first = report.windows[0]?.window;
+    if (windows.some((w) => w.window === defaultWindow)) return defaultWindow;
+    const first = windows[0]?.window;
     return isSpriteSpendWindowKey(first) ? first : "24h";
-  }, [defaultWindow, report.windows]);
+  }, [defaultWindow, windows]);
 
   const [selectedWindow, setSelectedWindow] = React.useState<SpriteSpendWindowKey>(initialWindow);
 
   React.useEffect(() => {
-    if (!report.windows.some((w) => w.window === selectedWindow)) {
+    if (windows.length > 0 && !windows.some((w) => w.window === selectedWindow)) {
       setSelectedWindow(initialWindow);
     }
-  }, [initialWindow, report.windows, selectedWindow]);
+  }, [initialWindow, windows, selectedWindow]);
 
   const byKey = React.useMemo(() => {
     const map = new Map<string, SpriteSpendWindow>();
-    for (const win of report.windows) map.set(win.window, win);
+    for (const win of windows) map.set(win.window, win);
     return map;
-  }, [report.windows]);
+  }, [windows]);
 
-  const active = byKey.get(selectedWindow) ?? report.windows[0] ?? null;
+  const active = byKey.get(selectedWindow) ?? windows[0] ?? null;
   const availableTabs = WINDOW_TABS.filter((tab) => byKey.has(tab.value));
   const projectName = (id: string) => {
     if (id === "") return "Organization pool";
     return projects.find((project) => project.id === id)?.name ?? id;
   };
 
-  const badge = active ? coverageBadge(active) : null;
+  const badge = active ? coverageBadge(active) : unavailableMessage ? { label: "Unavailable", variant: "outline" as const } : null;
   const partialNote = active ? unavailableSummary(active) : null;
-  const showProjectBreakdown = report.scope !== "project" && active !== null && active.by_project.length > 0;
+  const showProjectBreakdown = report !== null && report.scope !== "project" && active !== null && active.by_project.length > 0;
   const categories = active
     ? active.buckets.map((bucket) => ({
         key: bucket.from,
@@ -173,7 +195,7 @@ export function SpriteSpendPanel({
 
         {active === null || !active.has_data ? (
           <Muted>
-            <Dash /> {active ? emptyStateCopy(report, active) : "No Sprite usage recorded yet."}
+            <Dash /> {report !== null && active ? emptyStateCopy(report, active) : (unavailableMessage ?? "No Sprite usage recorded yet.")}
           </Muted>
         ) : (
           <Chart

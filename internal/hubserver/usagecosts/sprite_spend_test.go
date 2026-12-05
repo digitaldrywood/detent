@@ -274,6 +274,149 @@ func TestBuildSpriteSpendReportWindowsAndCoverage(t *testing.T) {
 	}
 }
 
+func TestBuildSpriteSpendReportBucketAllocationAndUTCBoundaries(t *testing.T) {
+	t.Parallel()
+	// Non-UTC local clock: 2026-03-18 08:30:00 -0600 == 2026-03-18 14:30:00 UTC (Wednesday).
+	denver := time.FixedZone("America/Denver", -6*3600)
+	nowLocal := time.Date(2026, 3, 18, 8, 30, 0, 0, denver)
+	nowUTC := nowLocal.UTC()
+
+	int64Ptr := func(v int64) *int64 { return &v }
+	makeObs := func(project, metric string, from, to time.Time, micros int64, basis string) AttributedObservation {
+		q := 1.0
+		r := micros
+		return AttributedObservation{
+			ProjectID: project,
+			Observation: Observation{
+				Provider:        "fly_sprites",
+				ProviderAccount: "acct_1",
+				ResourceID:      "spr_boundary",
+				Bucket:          SpriteBucket,
+				Metric:          metric,
+				SourceID:        metric + ":" + from.UTC().Format(time.RFC3339),
+				Revision:        1,
+				From:            from,
+				To:              to,
+				Quantity:        &q,
+				Unit:            "CPU-hour",
+				QuantityBasis:   "provider_reported",
+				AmountMicros:    int64Ptr(micros),
+				Currency:        "USD",
+				Basis:           basis,
+				UnitPriceMicros: &r,
+				RateSource:      "fly_published",
+				RateEffectiveAt: from,
+				EvidenceSource:  "fly_usage_api",
+				ObservedAt:      nowUTC,
+				FreshUntil:      nowUTC.Add(time.Hour),
+				Coverage:        "complete",
+			},
+		}
+	}
+
+	tests := []struct {
+		name           string
+		window         string
+		obs            []AttributedObservation
+		wantBuckets    map[time.Time]int64
+		wantProratedAt []time.Time
+	}{
+		{
+			name:   "hourly 3h span splits across exact 11:00, 12:00, 13:00 UTC buckets",
+			window: SpriteSpendWindow24h,
+			obs: []AttributedObservation{
+				makeObs("prj_a", "cpu", time.Date(2026, 3, 18, 11, 0, 0, 0, time.UTC), time.Date(2026, 3, 18, 14, 0, 0, 0, time.UTC), 100_000, "provider_billed"),
+			},
+			wantBuckets: map[time.Time]int64{
+				time.Date(2026, 3, 18, 11, 0, 0, 0, time.UTC): 33_333,
+				time.Date(2026, 3, 18, 12, 0, 0, 0, time.UTC): 33_333,
+				time.Date(2026, 3, 18, 13, 0, 0, 0, time.UTC): 33_334,
+			},
+			wantProratedAt: []time.Time{
+				time.Date(2026, 3, 18, 11, 0, 0, 0, time.UTC),
+				time.Date(2026, 3, 18, 12, 0, 0, 0, time.UTC),
+				time.Date(2026, 3, 18, 13, 0, 0, 0, time.UTC),
+			},
+		},
+		{
+			name:   "span crossing UTC midnight splits evenly across two daily buckets",
+			window: SpriteSpendWindow7d,
+			obs: []AttributedObservation{
+				makeObs("prj_a", "ram", time.Date(2026, 3, 17, 22, 0, 0, 0, time.UTC), time.Date(2026, 3, 18, 2, 0, 0, 0, time.UTC), 40_000, "provider_billed"),
+			},
+			wantBuckets: map[time.Time]int64{
+				time.Date(2026, 3, 17, 0, 0, 0, 0, time.UTC): 20_000,
+				time.Date(2026, 3, 18, 0, 0, 0, 0, time.UTC): 20_000,
+			},
+			wantProratedAt: []time.Time{
+				time.Date(2026, 3, 17, 0, 0, 0, 0, time.UTC),
+				time.Date(2026, 3, 18, 0, 0, 0, 0, time.UTC),
+			},
+		},
+		{
+			name:   "span crossing Monday UTC week boundary splits across prior and current weeks",
+			window: SpriteSpendWindow12w,
+			obs: []AttributedObservation{
+				makeObs("prj_a", "storage_hot", time.Date(2026, 3, 15, 0, 0, 0, 0, time.UTC), time.Date(2026, 3, 17, 0, 0, 0, 0, time.UTC), 60_000, "estimated"),
+			},
+			wantBuckets: map[time.Time]int64{
+				time.Date(2026, 3, 9, 0, 0, 0, 0, time.UTC):  30_000,
+				time.Date(2026, 3, 16, 0, 0, 0, 0, time.UTC): 30_000,
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			report, err := BuildSpriteSpendReport("org_example", "organization", "", tt.window, nowLocal, tt.obs, nil)
+			if err != nil {
+				t.Fatalf("BuildSpriteSpendReport() error = %v", err)
+			}
+			if report.Timezone != "UTC" || !report.GeneratedAt.Equal(nowUTC) {
+				t.Fatalf("generated_at/timezone = %s / %q, want %s / UTC", report.GeneratedAt, report.Timezone, nowUTC)
+			}
+			win := report.Windows[0]
+			matched := 0
+			for _, b := range win.Buckets {
+				want, expected := tt.wantBuckets[b.From]
+				if !expected {
+					if b.KnownMicros != nil {
+						t.Fatalf("bucket %s unexpectedly received %d micros", b.From, *b.KnownMicros)
+					}
+					continue
+				}
+				matched++
+				if b.KnownMicros == nil || *b.KnownMicros != want {
+					t.Fatalf("bucket %s known_micros = %v, want %d", b.From, b.KnownMicros, want)
+				}
+				if slices.ContainsFunc(tt.wantProratedAt, func(ts time.Time) bool { return ts.Equal(b.From) }) {
+					if b.BilledMicros != nil || b.EstimatedMicros == nil || *b.EstimatedMicros != want {
+						t.Fatalf("prorated bucket %s should be estimated=%d billed=nil, got est=%v billed=%v", b.From, want, b.EstimatedMicros, b.BilledMicros)
+					}
+				}
+			}
+			if matched != len(tt.wantBuckets) {
+				t.Fatalf("matched %d expected buckets, want %d", matched, len(tt.wantBuckets))
+			}
+		})
+	}
+
+	t.Run("unavailable fallback report marks all windows unknown with reason", func(t *testing.T) {
+		report, err := UnavailableSpriteSpendReport("org_example", "organization", "", SpriteSpendWindowAll, nowLocal, "sprite_population_exceeded")
+		if err != nil {
+			t.Fatalf("UnavailableSpriteSpendReport() error = %v", err)
+		}
+		if len(report.Windows) != 4 || report.Timezone != "UTC" {
+			t.Fatalf("unexpected unavailable report: %+v", report)
+		}
+		for _, win := range report.Windows {
+			if win.HasData || win.Coverage != "unknown" || !slices.Equal(win.Unavailable, []string{"sprite_population_exceeded"}) {
+				t.Fatalf("window %s = %+v, want unknown/sprite_population_exceeded", win.Window, win)
+			}
+		}
+	})
+}
+
 func TestPostgresSpriteSpendMultiTenantAndProjects(t *testing.T) {
 	repo := hubtest.Repository(t)
 	objects := &memoryRunDetails{}

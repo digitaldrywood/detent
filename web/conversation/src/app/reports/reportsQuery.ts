@@ -105,6 +105,7 @@ export function useReportShipped(api: AccountApi, enabled = true): {
 
 export function useReportSpriteSpend(api: AccountApi, projectId: string | null, enabled = true): {
   readonly report: SpriteSpendReport | null;
+  readonly error: boolean;
   readonly refresh: () => Promise<void>;
 } {
   const reader = api.reportSpriteSpend;
@@ -115,6 +116,7 @@ export function useReportSpriteSpend(api: AccountApi, projectId: string | null, 
   );
   return {
     report: query.error === null ? query.data ?? null : null,
+    error: query.error !== null,
     refresh: query.refresh,
   };
 }
