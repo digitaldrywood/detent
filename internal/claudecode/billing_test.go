@@ -87,6 +87,8 @@ func TestClaudeProviderStatusOAuthUsage(t *testing.T) {
 		authStatus        map[string]any
 		envToken          string
 		writeCredsFile    bool
+		omitStatusConfig  bool
+		commandTemplate   string
 		httpStatus        int
 		httpBody          string
 		wantCalls         int32
@@ -111,6 +113,38 @@ func TestClaudeProviderStatusOAuthUsage(t *testing.T) {
 			wantPrimaryPct:    22.5,
 			wantSecondaryKind: "seven_day",
 			wantSecondaryPct:  49.0,
+			wantSecondaryRst:  true,
+		},
+		{
+			name:              "second backend derives config dir from command CLAUDE_CONFIG_DIR without status configDirectory",
+			authStatus:        map[string]any{"loggedIn": true, "authMethod": "claude.ai", "apiKeySource": "none", "email": "design@example.com"},
+			writeCredsFile:    true,
+			omitStatusConfig:  true,
+			commandTemplate:   `env CLAUDE_CONFIG_DIR='{{CONFIG_DIR}}' claude`,
+			httpStatus:        http.StatusOK,
+			httpBody:          `{"five_hour":{"utilization":12.0},"seven_day":{"utilization":35.0,"resets_at":"2026-12-09T00:00:00Z"}}`,
+			wantCalls:         1,
+			wantBilling:       "subscription",
+			wantIdentity:      "design@example.com",
+			wantPrimaryKind:   "five_hour",
+			wantPrimaryPct:    12.0,
+			wantSecondaryKind: "seven_day",
+			wantSecondaryPct:  35.0,
+			wantSecondaryRst:  true,
+		},
+		{
+			name:              "second backend derives config dir from command HOME without status configDirectory",
+			authStatus:        map[string]any{"loggedIn": true, "authMethod": "claude.ai", "apiKeySource": "none", "email": "design-home@example.com"},
+			writeCredsFile:    true,
+			omitStatusConfig:  true,
+			commandTemplate:   `HOME="{{ALT_HOME}}" claude`,
+			httpStatus:        http.StatusOK,
+			httpBody:          `{"five_hour":null,"seven_day":{"utilization":41.0,"resets_at":"2026-12-09T00:00:00Z"}}`,
+			wantCalls:         1,
+			wantBilling:       "subscription",
+			wantIdentity:      "design-home@example.com",
+			wantSecondaryKind: "seven_day",
+			wantSecondaryPct:  41.0,
 			wantSecondaryRst:  true,
 		},
 		{
@@ -149,7 +183,23 @@ func TestClaudeProviderStatusOAuthUsage(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
+			defaultHome := t.TempDir()
+			defaultClaudeDir := filepath.Join(defaultHome, ".claude")
+			if err := os.MkdirAll(defaultClaudeDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(defaultClaudeDir, ".credentials.json"), []byte(`{"claudeAiOauth":{"accessToken":"sk-ant-oat01-wrong-default-account"}}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			altHome := t.TempDir()
 			configDir := t.TempDir()
+			if strings.Contains(test.commandTemplate, "{{ALT_HOME}}") {
+				configDir = filepath.Join(altHome, ".claude")
+				if err := os.MkdirAll(configDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
 			wantToken := test.envToken
 			if test.writeCredsFile {
 				if wantToken == "" {
@@ -181,7 +231,9 @@ func TestClaudeProviderStatusOAuthUsage(t *testing.T) {
 			for k, v := range test.authStatus {
 				payload[k] = v
 			}
-			payload["configDirectory"] = configDir
+			if !test.omitStatusConfig {
+				payload["configDirectory"] = configDir
+			}
 			rawAuth, err := json.Marshal(payload)
 			if err != nil {
 				t.Fatal(err)
@@ -190,15 +242,22 @@ func TestClaudeProviderStatusOAuthUsage(t *testing.T) {
 			if err := os.WriteFile(statusPath, rawAuth, 0o600); err != nil {
 				t.Fatal(err)
 			}
+			optionConfigDir := ""
+			if test.commandTemplate != "" {
+				cmd := strings.ReplaceAll(test.commandTemplate, "{{CONFIG_DIR}}", configDir)
+				cmd = strings.ReplaceAll(cmd, "{{ALT_HOME}}", altHome)
+				optionConfigDir = ConfigDirFromCommand(cmd)
+			}
 			backend, err := NewAgentBackend(Options{
 				CommandFactory: catCommand(statusPath, "", 0),
+				ConfigDir:      optionConfigDir,
 				UsageEndpoint:  server.URL,
 				HTTPClient:     server.Client(),
 			})
 			if err != nil {
 				t.Fatal(err)
 			}
-			env := map[string]string{"HOME": t.TempDir()}
+			env := map[string]string{"HOME": defaultHome}
 			if test.envToken != "" {
 				env["CLAUDE_CODE_OAUTH_TOKEN"] = test.envToken
 			}

@@ -43,6 +43,7 @@ type Options struct {
 	StallTimeout           time.Duration
 	MaxScanTokenSize       int
 	StderrTailBytes        int
+	ConfigDir              string
 	UsageEndpoint          string
 	HTTPClient             *http.Client
 }

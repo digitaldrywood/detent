@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -89,7 +90,7 @@ func (b *AgentBackend) ProviderStatus(ctx context.Context, process runner.AgentP
 		AccountIdentity: identity,
 	}
 	if billing == "subscription" {
-		if token := resolveClaudeOAuthToken(ctx, status.ConfigDirectory, process); token != "" {
+		if token := resolveClaudeOAuthToken(ctx, status.ConfigDirectory, b.options.ConfigDir, process); token != "" {
 			if limits := b.fetchOAuthUsage(ctx, token); limits != nil {
 				result.RateLimits = limits
 			}
@@ -104,11 +105,39 @@ type claudeCredentialsFile struct {
 	} `json:"claudeAiOauth"`
 }
 
-func resolveClaudeOAuthToken(ctx context.Context, configDir string, process runner.AgentProcessRequest) string {
+var (
+	claudeConfigDirAssignmentPattern = regexp.MustCompile(`(?:^|[[:space:];])CLAUDE_CONFIG_DIR=(?:"([^"]*)"|'([^']*)'|([^[:space:];|&]+))`)
+	claudeHomeAssignmentPattern      = regexp.MustCompile(`(?:^|[[:space:];])HOME=(?:"([^"]*)"|'([^']*)'|([^[:space:];|&]+))`)
+)
+
+func ConfigDirFromCommand(command string) string {
+	if dir := envAssignmentFromCommand(claudeConfigDirAssignmentPattern, command); dir != "" {
+		return dir
+	}
+	if home := envAssignmentFromCommand(claudeHomeAssignmentPattern, command); home != "" {
+		return filepath.Join(home, ".claude")
+	}
+	return ""
+}
+
+func envAssignmentFromCommand(pattern *regexp.Regexp, command string) string {
+	match := pattern.FindStringSubmatch(command)
+	if len(match) == 0 {
+		return ""
+	}
+	for _, value := range match[1:] {
+		if trimmed := strings.TrimSpace(value); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+func resolveClaudeOAuthToken(ctx context.Context, statusConfigDir, optionConfigDir string, process runner.AgentProcessRequest) string {
 	if token := strings.TrimSpace(process.Environment.Variables["CLAUDE_CODE_OAUTH_TOKEN"]); token != "" {
 		return token
 	}
-	dir := resolveClaudeConfigDir(configDir, process)
+	dir := resolveClaudeConfigDir(statusConfigDir, optionConfigDir, process)
 	if dir != "" {
 		if token := readClaudeCredentialsFile(filepath.Join(dir, ".credentials.json")); token != "" {
 			return token
@@ -122,24 +151,60 @@ func resolveClaudeOAuthToken(ctx context.Context, configDir string, process runn
 	return ""
 }
 
-func resolveClaudeConfigDir(configDir string, process runner.AgentProcessRequest) string {
-	if dir := strings.TrimSpace(configDir); dir != "" {
+func resolveClaudeConfigDir(statusConfigDir, optionConfigDir string, process runner.AgentProcessRequest) string {
+	lookupEnv := func(name string) (string, bool) {
+		if value, ok := process.Environment.Variables[name]; ok {
+			return value, true
+		}
+		return os.LookupEnv(name)
+	}
+	resolveHome := func() string {
+		if home := strings.TrimSpace(process.Environment.Variables["HOME"]); home != "" {
+			return home
+		}
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return ""
+		}
+		return strings.TrimSpace(home)
+	}
+	expandDir := func(raw string) string {
+		expanded := strings.TrimSpace(os.Expand(strings.TrimSpace(raw), func(name string) string {
+			value, _ := lookupEnv(name)
+			return value
+		}))
+		if expanded == "" {
+			return ""
+		}
+		if expanded == "~" || strings.HasPrefix(expanded, "~/") {
+			home := resolveHome()
+			if home == "" {
+				return ""
+			}
+			expanded = filepath.Join(home, strings.TrimPrefix(strings.TrimPrefix(expanded, "~"), "/"))
+		}
+		return filepath.Clean(expanded)
+	}
+	if dir := expandDir(statusConfigDir); dir != "" {
 		return dir
 	}
-	if dir := strings.TrimSpace(process.Environment.Variables["CLAUDE_CONFIG_DIR"]); dir != "" {
+	if dir := expandDir(process.Environment.Variables["CLAUDE_CONFIG_DIR"]); dir != "" {
+		return dir
+	}
+	if dir := expandDir(optionConfigDir); dir != "" {
 		return dir
 	}
 	if home := strings.TrimSpace(process.Environment.Variables["HOME"]); home != "" {
-		return filepath.Join(home, ".claude")
+		return filepath.Join(filepath.Clean(home), ".claude")
 	}
-	if dir := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")); dir != "" {
+	if dir := expandDir(os.Getenv("CLAUDE_CONFIG_DIR")); dir != "" {
 		return dir
 	}
-	home, err := os.UserHomeDir()
-	if err != nil || strings.TrimSpace(home) == "" {
+	home := resolveHome()
+	if home == "" {
 		return ""
 	}
-	return filepath.Join(home, ".claude")
+	return filepath.Join(filepath.Clean(home), ".claude")
 }
 
 func readClaudeCredentialsFile(path string) string {

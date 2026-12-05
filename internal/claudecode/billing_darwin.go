@@ -16,9 +16,21 @@ import (
 )
 
 func readClaudeKeychainToken(ctx context.Context, configDir string) string {
-	service := claudeKeychainService(configDir)
+	return readClaudeKeychainTokenWith(ctx, configDir, defaultClaudeKeychainCommand)
+}
+
+func defaultClaudeKeychainCommand(ctx context.Context, service string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "security")
 	cmd.Args = append(cmd.Args, "find-generic-password", "-s", service, "-w")
+	return cmd
+}
+
+func readClaudeKeychainTokenWith(ctx context.Context, configDir string, makeCmd func(context.Context, string) *exec.Cmd) string {
+	service := claudeKeychainService(configDir)
+	cmd := makeCmd(ctx, service)
+	if cmd == nil {
+		return ""
+	}
 	procgroup.Configure(ctx, cmd)
 	output := newTailBuffer(32 * 1024)
 	cmd.Stdout = output
