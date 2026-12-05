@@ -17,6 +17,13 @@ func (s *Scheduler) RemoteCheckClient(project string) remotecheck.Client {
 	return schedulerRemoteCheckClient{scheduler: s, project: project}
 }
 
+func (s *Scheduler) IsolationTier() string {
+	if s == nil || s.client == nil {
+		return ""
+	}
+	return s.client.IsolationTier()
+}
+
 func (s schedulerRemoteCheckClient) native() (*NativeClient, error) {
 	connector := s.scheduler.nativeProject(s.project)
 	if connector == nil || connector.NativeClient() == nil {

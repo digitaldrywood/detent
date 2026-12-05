@@ -193,3 +193,56 @@ func TestProbeRunnerIsolationWorkflowFailures(t *testing.T) {
 		})
 	}
 }
+
+type stubIsolationTierScheduling string
+
+func (s stubIsolationTierScheduling) IsolationTier() string { return string(s) }
+
+func TestAllowsNativeTrustedRemoteChecks(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name       string
+		scheduling any
+		policy     func() (isolation.Policy, error)
+		want       bool
+	}{
+		{
+			name:       "explicit native-trusted policy allows",
+			scheduling: stubIsolationTierScheduling(isolation.Sandbox),
+			policy:     func() (isolation.Policy, error) { return isolation.Policy{Tier: isolation.NativeTrusted}, nil },
+			want:       true,
+		},
+		{
+			name:       "explicit sandbox policy denies even if scheduling reports native-trusted",
+			scheduling: stubIsolationTierScheduling(isolation.NativeTrusted),
+			policy:     func() (isolation.Policy, error) { return isolation.Policy{Tier: isolation.Sandbox}, nil },
+			want:       false,
+		},
+		{
+			name:       "enrolled runner stub falls back to scheduling native-trusted tier",
+			scheduling: stubIsolationTierScheduling(isolation.NativeTrusted),
+			policy:     runnerIsolationPolicy("/tmp/identity.json"),
+			want:       true,
+		},
+		{
+			name:       "enrolled runner stub denies scheduling sandbox tier",
+			scheduling: stubIsolationTierScheduling(isolation.Sandbox),
+			policy:     runnerIsolationPolicy("/tmp/identity.json"),
+			want:       false,
+		},
+		{
+			name:       "enrolled runner stub denies missing tier",
+			scheduling: stubIsolationTierScheduling(""),
+			policy:     runnerIsolationPolicy("/tmp/identity.json"),
+			want:       false,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := allowsNativeTrustedRemoteChecks(tc.scheduling, tc.policy); got != tc.want {
+				t.Fatalf("allowsNativeTrustedRemoteChecks() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

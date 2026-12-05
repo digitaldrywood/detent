@@ -333,12 +333,16 @@ func projectGoTestReceipts(scheduling any, projectID string, logger *slog.Logger
 	return goTestReceiptConfig(source.GoTestReceipts(projectID), projectID, logger)
 }
 
-func allowsNativeTrustedRemoteChecks(isolationPolicy func() (isolation.Policy, error)) bool {
-	if isolationPolicy == nil {
-		return false
+func allowsNativeTrustedRemoteChecks(scheduling any, isolationPolicy func() (isolation.Policy, error)) bool {
+	if isolationPolicy != nil {
+		if policy, err := isolationPolicy(); err == nil {
+			return policy.Tier == isolation.NativeTrusted
+		}
 	}
-	policy, err := isolationPolicy()
-	return err == nil && policy.Tier == isolation.NativeTrusted
+	if tiered, ok := scheduling.(interface{ IsolationTier() string }); ok {
+		return strings.TrimSpace(tiered.IsolationTier()) == isolation.NativeTrusted
+	}
+	return false
 }
 
 func projectRemoteCheckClient(scheduling any, projectID string, isolationPolicy func() (isolation.Policy, error)) remotecheck.Client {
@@ -348,7 +352,7 @@ func projectRemoteCheckClient(scheduling any, projectID string, isolationPolicy 
 	if strings.TrimSpace(os.Getenv("DETENT_REMOTE_CHECKS")) != "1" {
 		return nil
 	}
-	if !allowsNativeTrustedRemoteChecks(isolationPolicy) {
+	if !allowsNativeTrustedRemoteChecks(scheduling, isolationPolicy) {
 		return nil
 	}
 	source, ok := scheduling.(interface {
@@ -368,7 +372,7 @@ func projectCheckWorkerLoop(scheduling any, projectID, repository, projectWorkdi
 	if approvedGateCommand == "" {
 		return nil
 	}
-	if !allowsNativeTrustedRemoteChecks(isolationPolicy) {
+	if !allowsNativeTrustedRemoteChecks(scheduling, isolationPolicy) {
 		if logger != nil {
 			logger.Warn("refusing remote check-worker loop outside native-trusted isolation tier", "project_id", projectID)
 		}
