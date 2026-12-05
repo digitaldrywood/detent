@@ -746,15 +746,18 @@ func TestProviderUsageHeartbeatRoundTrip(t *testing.T) {
 			t.Fatalf("API capacity = %+v", r.ProviderCapacity)
 		}
 		want := 85.0
+		wantBilling := "subscription"
+		wantIdentity := "operator@example.com"
 		if r.ProviderCapacity[0].Backend == "codex" {
 			want = 40
-		}
-		wantBilling := "subscription"
-		if r.ProviderCapacity[0].Backend == "codex" {
 			wantBilling = "api_key"
+			wantIdentity = "unauthenticated"
 		}
 		if r.ProviderCapacity[0].Billing != wantBilling {
 			t.Fatalf("API billing = %q, want %q", r.ProviderCapacity[0].Billing, wantBilling)
+		}
+		if r.ProviderCapacity[0].AccountIdentity != wantIdentity {
+			t.Fatalf("API account identity = %q, want %q", r.ProviderCapacity[0].AccountIdentity, wantIdentity)
 		}
 		if *r.ProviderCapacity[0].UsageWindows[0].PercentUsed != want {
 			t.Fatalf("API usage = %+v, want %v", r.ProviderCapacity, want)

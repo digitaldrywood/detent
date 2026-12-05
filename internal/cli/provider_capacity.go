@@ -224,10 +224,17 @@ func runnerProviderStatus(ctx context.Context, cfg workflowconfig.AgentBackend) 
 	return runner.AgentProviderStatus{Billing: "unknown"}, nil
 }
 
+const providerStatusProbeTimeout = 10 * time.Second
+
 func withProviderStatus(ctx context.Context, reports []providercapacity.Report, backends []workflowconfig.AgentBackend, now time.Time, probe func(context.Context, workflowconfig.AgentBackend) (runner.AgentProviderStatus, error), usage []*runner.ProviderUsage) []providercapacity.Report {
 	if probe == nil {
 		return reports
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, providerStatusProbeTimeout)
+	defer cancel()
 	var tracker *runner.ProviderUsage
 	if len(usage) > 0 {
 		tracker = usage[0]
@@ -256,7 +263,7 @@ func withProviderStatus(ctx context.Context, reports []providercapacity.Report, 
 		wg.Add(1)
 		go func(index int, backend workflowconfig.AgentBackend) {
 			defer wg.Done()
-			observed, err := probe(ctx, backend)
+			observed, err := probe(probeCtx, backend)
 			if err == nil {
 				results[index] = probeResult{status: observed, probed: true, ok: true}
 			} else if ctx.Err() == nil {

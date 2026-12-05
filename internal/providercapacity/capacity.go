@@ -371,22 +371,42 @@ func looksLikeSecretIdentity(identity string) bool {
 	}
 	for _, word := range strings.Fields(identity) {
 		if strings.Contains(word, "@") {
-			continue
-		}
-		lowerWord := strings.ToLower(word)
-		if strings.HasPrefix(lowerWord, "eyj") && strings.Count(word, ".") == 2 && len(word) >= 20 {
-			return true
-		}
-		if len(word) >= 12 {
-			for _, prefix := range secretIdentityPrefixes {
-				if strings.HasPrefix(lowerWord, prefix) {
+			if strings.Contains(word, "://") || strings.Contains(word, ":") {
+				return true
+			}
+			local, domain, ok := strings.Cut(word, "@")
+			if ok && local != "" && domain != "" && !strings.ContainsAny(domain, "@/:") && strings.Contains(domain, ".") {
+				if looksLikeSecretWord(local) {
 					return true
 				}
+				continue
 			}
+			if looksLikeSecretWord(local) || looksLikeSecretWord(domain) || looksLikeSecretWord(word) {
+				return true
+			}
+			continue
 		}
-		if opaqueSecretToken.MatchString(word) {
+		if looksLikeSecretWord(word) {
 			return true
 		}
 	}
 	return false
+}
+
+func looksLikeSecretWord(word string) bool {
+	if word == "" {
+		return false
+	}
+	lowerWord := strings.ToLower(word)
+	if strings.HasPrefix(lowerWord, "eyj") && strings.Count(word, ".") == 2 && len(word) >= 20 {
+		return true
+	}
+	if len(word) >= 12 {
+		for _, prefix := range secretIdentityPrefixes {
+			if strings.HasPrefix(lowerWord, prefix) {
+				return true
+			}
+		}
+	}
+	return opaqueSecretToken.MatchString(word)
 }

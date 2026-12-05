@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
@@ -653,4 +654,43 @@ func TestWithProviderStatusPropagatesRateLimitsAndRunsConcurrently(t *testing.T)
 	if len(direct[0].UsageWindows) != 2 || len(direct[1].UsageWindows) != 1 || len(direct[2].UsageWindows) != 2 || len(direct[3].UsageWindows) != 1 {
 		t.Fatalf("direct probe without tracker did not propagate UsageWindows: %+v", direct)
 	}
+}
+
+func TestWithProviderStatusBoundsProbeDeadline(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		now := time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC)
+		backends := []workflowconfig.AgentBackend{
+			{ID: "codex", Kind: workflowconfig.AgentBackendCodex},
+			{ID: "claude", Kind: workflowconfig.AgentBackendClaudeCode},
+		}
+		reports := []providercapacity.Report{
+			{Provider: "openai", Backend: "codex", AccountAlias: "runner", Models: []string{"provider_default"}, Availability: "unknown", ObservedAt: now},
+			{Provider: "anthropic", Backend: "claude", AccountAlias: "runner", Models: []string{"provider_default"}, Availability: "unknown", ObservedAt: now},
+		}
+		usage := &runner.ProviderUsage{}
+		start := time.Now()
+		got := withProviderUsage(withProviderStatus(t.Context(), reports, backends, now, func(ctx context.Context, backend workflowconfig.AgentBackend) (runner.AgentProviderStatus, error) {
+			if backend.ID == "codex" {
+				<-ctx.Done()
+				return runner.AgentProviderStatus{}, ctx.Err()
+			}
+			return runner.AgentProviderStatus{
+				Billing:         "subscription",
+				AccountIdentity: "claude@example.com",
+			}, nil
+		}, []*runner.ProviderUsage{usage}), []*runner.ProviderUsage{usage})
+		if elapsed := time.Since(start); elapsed != providerStatusProbeTimeout {
+			t.Fatalf("elapsed = %v, want %v", elapsed, providerStatusProbeTimeout)
+		}
+		if got[0].Billing != "unknown" || got[0].AccountIdentity != "" {
+			t.Fatalf("timed-out codex report = %+v, want unknown billing and empty identity", got[0])
+		}
+		if !usage.StatusProbeFresh("codex", now) {
+			t.Fatal("timed-out codex backend was not marked probed")
+		}
+		if got[1].Billing != "subscription" || got[1].AccountIdentity != "claude@example.com" {
+			t.Fatalf("healthy claude report = %+v, want subscription and claude@example.com", got[1])
+		}
+	})
 }
