@@ -70,6 +70,10 @@ func Main(m *testing.M) {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+	if err := testenv.ClearManagedGoCacheEnvironment(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 	code := m.Run()
 	if err := template.Close(ctx); err != nil {
 		fmt.Fprintln(os.Stderr, err)

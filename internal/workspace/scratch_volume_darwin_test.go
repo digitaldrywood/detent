@@ -14,6 +14,37 @@ import (
 	"github.com/digitaldrywood/detent/internal/toolcache"
 )
 
+type cancelAfterMountContext struct {
+	context.Context
+	scratch   string
+	triggered bool
+}
+
+func (c *cancelAfterMountContext) Err() error {
+	if err := c.Context.Err(); err != nil {
+		return err
+	}
+	if isMountedDirectory(c.scratch, filepath.Join(c.scratch, scratchVolumeMount)) {
+		c.triggered = true
+		return context.Canceled
+	}
+	return nil
+}
+
+func isMountedDirectory(parent, mount string) bool {
+	parentInfo, err := os.Lstat(parent)
+	if err != nil {
+		return false
+	}
+	mountInfo, err := os.Lstat(mount)
+	if err != nil {
+		return false
+	}
+	parentStat, okParent := parentInfo.Sys().(*syscall.Stat_t)
+	mountStat, okMount := mountInfo.Sys().(*syscall.Stat_t)
+	return okParent && okMount && parentStat.Dev != mountStat.Dev
+}
+
 func registerScratchVolumeCleanup(t testing.TB, root string) {
 	t.Helper()
 	t.Cleanup(func() {
@@ -205,15 +236,23 @@ func TestScratchVolumeLifecycleCleanup(t *testing.T) {
 				if err := os.WriteFile(filepath.Join(orphanDir, scratchVolumeImage), []byte("unmounted-orphan"), 0o600); err != nil {
 					t.Fatal(err)
 				}
-				cancelledCtx, cancel := context.WithCancel(ctx)
-				cancel()
-				cancelledOuter, err := owner.PrepareScratch(canonicalRoot)
+				failRoot, err := filepath.EvalSymlinks(t.TempDir())
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err := prepareIsolatedScratchVolume(cancelledCtx, canonicalRoot, cancelledOuter, budget); err == nil {
-					t.Fatal("prepareIsolatedScratchVolume with cancelled context succeeded, want error")
+				registerScratchVolumeCleanup(t, failRoot)
+				failOuter, err := owner.PrepareScratch(failRoot)
+				if err != nil {
+					t.Fatal(err)
 				}
+				failCtx := &cancelAfterMountContext{Context: ctx, scratch: failOuter}
+				if _, err := prepareIsolatedScratchVolume(failCtx, failRoot, failOuter, budget); !errors.Is(err, context.Canceled) {
+					t.Fatalf("prepareIsolatedScratchVolume post-attach cancel error = %v, want %v", err, context.Canceled)
+				}
+				if !failCtx.triggered {
+					t.Fatal("post-attach cancellation did not observe mounted scratch volume")
+				}
+				assertNoScratchVolumesUnder(t, failRoot)
 			}
 
 			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)

@@ -202,15 +202,8 @@ func TestMain(m *testing.M) {
 		}
 	}
 	if os.Getenv("DETENT_TEST_REQUIRE_PIN_ROOT") == "" {
-		for _, name := range []string{
-			toolcache.BuildCacheNamespaceEnvironment,
-			toolcache.PinScratchRootEnvironment,
-			toolcache.PinScratchEnvironment,
-			"GOCACHEPROG",
-		} {
-			if err := os.Unsetenv(name); err != nil {
-				panic("clear " + name + ": " + err.Error())
-			}
+		if err := testenv.ClearManagedGoCacheEnvironment(); err != nil {
+			panic(err)
 		}
 	}
 	defaultInspectCaches = func(context.Context) toolcache.Report { return toolcache.Report{} }
