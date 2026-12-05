@@ -315,3 +315,43 @@ func TestReportBilling(t *testing.T) {
 		})
 	}
 }
+
+func TestAccountIdentityValidationAndSanitization(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name      string
+		raw       string
+		valid     bool
+		sanitized string
+	}{
+		{"empty", "", true, ""},
+		{"email", "operator@example.com", true, "operator@example.com"},
+		{"handle", "example-org", true, "example-org"},
+		{"org label", "Example Consulting", true, "Example Consulting"},
+		{"org label starting with basic", "Basic Fit", true, "Basic Fit"},
+		{"email starting with ant-", "ant-farm@example.com", true, "ant-farm@example.com"},
+		{"unauthenticated", AccountIdentityUnauthenticated, true, AccountIdentityUnauthenticated},
+		{"trimmed whitespace", "  operator@example.com  ", false, "operator@example.com"},
+		{"control char", "operator@example.com\nsecret", false, ""},
+		{"too long", strings.Repeat("a", MaxAccountIdentityLength+1), false, ""},
+		{"openai api key", "sk-proj-1234567890abcdef", false, ""},
+		{"anthropic api key", "sk-ant-api03-1234567890", false, ""},
+		{"google oauth token", "ya29.a0AfH6SMBx1234567890", false, ""},
+		{"jwt token", "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload.sig", false, ""},
+		{"bearer header", "Bearer secret-value", false, ""},
+		{"basic auth header", "Basic dXNlcjpwYXNzd29yZA==", false, ""},
+		{"cookie header", "cookie=session123", false, ""},
+		{"opaque high entropy token", strings.Repeat("Ab12", 12), false, ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			report := testReport()
+			report.AccountIdentity = test.raw
+			if err := Validate([]Report{report}); (err == nil) != test.valid {
+				t.Fatalf("Validate(%q) = %v, want valid=%v", test.raw, err, test.valid)
+			}
+			if got := SanitizeAccountIdentity(test.raw); got != test.sanitized {
+				t.Fatalf("SanitizeAccountIdentity(%q) = %q, want %q", test.raw, got, test.sanitized)
+			}
+		})
+	}
+}

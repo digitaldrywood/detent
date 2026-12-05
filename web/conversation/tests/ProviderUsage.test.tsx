@@ -1,8 +1,14 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
-import { ProviderUsage, UsageWindowCell } from "../src/app/fleet/ProviderUsage";
-import type { ProviderCapacity } from "../src/contracts/account";
+import React from "react";
+import { cleanup, render, screen, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { CapacityPanel } from "../src/app/fleet/CapacityPanel";
+import { ProviderAccountCell, ProviderUsage, UsageWindowCell } from "../src/app/fleet/ProviderUsage";
+import type { FleetRunner, ProviderCapacity } from "../src/contracts/account";
+
+vi.mock("@tanstack/react-router", () => ({
+  Link: ({ to, children, ...props }: { to: string; children: React.ReactNode }) => <a href={to} {...props}>{children}</a>,
+}));
 
 afterEach(() => {
   cleanup();
@@ -10,7 +16,7 @@ afterEach(() => {
 
 const now = Date.parse("2026-12-04T21:00:00Z");
 
-function makeCapacity(percentUsed: number | undefined): ProviderCapacity {
+function makeCapacity(percentUsed: number | undefined, overrides: Partial<ProviderCapacity> = {}): ProviderCapacity {
   return {
     provider: "anthropic",
     backend: "claude-design",
@@ -28,6 +34,7 @@ function makeCapacity(percentUsed: number | undefined): ProviderCapacity {
         reset_at: "2026-12-09T15:00:00Z",
       },
     ],
+    ...overrides,
   };
 }
 
@@ -45,5 +52,85 @@ describe("ProviderUsage percentage formatting", () => {
 
     render(<ProviderUsage capacity={capacity} now={now} />);
     expect(screen.getByText(wantDetail)).toBeTruthy();
+  });
+});
+
+describe("ProviderAccountCell and CapacityPanel account display", () => {
+  it.each([
+    { identity: "operator@example.com", wantText: "operator@example.com", wantState: "known" },
+    { identity: "unauthenticated", wantText: "Not signed in", wantState: "unauthenticated" },
+    { identity: undefined, wantText: "Unknown", wantState: "unknown" },
+  ])("renders account identity state $wantState", ({ identity, wantText, wantState }) => {
+    render(<ProviderAccountCell capacity={makeCapacity(10, { account_identity: identity })} />);
+    const el = screen.getByText(wantText);
+    expect(el.getAttribute("data-account-identity")).toBe(wantState);
+  });
+
+  it("renders logged-in account identity and usage windows for all configured backends", () => {
+    const runner: FleetRunner = {
+      id: "runner_one",
+      machine_id: "machine_one",
+      display_name: "Example Studio",
+      hostname: "example-studio",
+      health: "online",
+      state: "active",
+      os: "darwin",
+      architecture: "arm64",
+      host_capacity: 8,
+      host_used: 2,
+      capacity_limit: 8,
+      reported_capacity: 8,
+      last_heartbeat_at: "2026-12-04T20:59:30Z",
+      leases: [],
+      provider_capacity: [
+        makeCapacity(84, {
+          provider: "google",
+          backend: "antigravity",
+          account_identity: "gemini-ops@example.com",
+          usage_windows: [
+            { kind: "five_hour", percent_used: 28, observed_at: "2026-12-04T20:59:00Z", reset_at: "2026-12-05T00:00:00Z" },
+            { kind: "weekly", percent_used: 84, observed_at: "2026-12-04T20:59:00Z", reset_at: "2026-12-08T23:00:00Z" },
+          ],
+        }),
+        makeCapacity(32, {
+          provider: "anthropic",
+          backend: "claude",
+          account_identity: "claude-ops@example.com",
+          usage_windows: [
+            { kind: "five_hour", percent_used: 12, observed_at: "2026-12-04T20:59:00Z", reset_at: "2026-12-05T00:00:00Z" },
+            { kind: "seven_day", percent_used: 32, observed_at: "2026-12-04T20:59:00Z", reset_at: "2026-12-09T15:00:00Z" },
+          ],
+        }),
+        makeCapacity(45, {
+          provider: "anthropic",
+          backend: "claude-design",
+          account_identity: "design@example.com",
+          usage_windows: [
+            { kind: "seven_day", percent_used: 45, observed_at: "2026-12-04T20:59:00Z", reset_at: "2026-12-09T15:00:00Z" },
+          ],
+        }),
+        makeCapacity(18, {
+          provider: "openai",
+          backend: "codex",
+          account_identity: "codex@example.com",
+          usage_windows: [
+            { kind: "five_hour", percent_used: 15, observed_at: "2026-12-04T20:59:00Z", reset_at: "2026-12-05T00:00:00Z" },
+            { kind: "weekly", percent_used: 18, observed_at: "2026-12-04T20:59:00Z", reset_at: "2026-12-09T15:00:00Z" },
+          ],
+        }),
+      ],
+    };
+    render(<CapacityPanel runners={[runner]} now={now} />);
+    expect(screen.getByRole("columnheader", { name: "Account" })).toBeTruthy();
+    for (const [backend, email, pct] of [
+      ["antigravity", "gemini-ops@example.com", "84%"],
+      ["claude", "claude-ops@example.com", "32%"],
+      ["claude-design", "design@example.com", "45%"],
+      ["codex", "codex@example.com", "18%"],
+    ] as const) {
+      const row = screen.getByRole("row", { name: `Example Studio ${backend} provider capacity` });
+      expect(within(row).getByText(email)).toBeTruthy();
+      expect(within(row).getByText(pct)).toBeTruthy();
+    }
   });
 });

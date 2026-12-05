@@ -275,6 +275,16 @@ type AgentBillingProvider interface {
 	BillingBasis(context.Context, AgentProcessRequest) (string, error)
 }
 
+type AgentProviderStatus struct {
+	Billing         string
+	AccountIdentity string
+	RateLimits      *telemetry.RateLimits
+}
+
+type AgentStatusProvider interface {
+	ProviderStatus(context.Context, AgentProcessRequest) (AgentProviderStatus, error)
+}
+
 type AgentDefaultModelProvider = agentselect.DefaultModelProvider[AgentProcessRequest]
 
 type AgentProcessRequest struct {

@@ -678,14 +678,15 @@ func TestProviderUsageHeartbeatRoundTrip(t *testing.T) {
 			report := hubfixture.CapacityReport(now)
 			report.Backend = backend
 			report.Billing = []string{"subscription", "api_key"}[index]
+			report.AccountIdentity = []string{"operator@example.com", "unauthenticated"}[index]
 			percent := []float64{85, 40}[index]
 			report.UsageWindows = []providercapacity.UsageWindow{{Kind: "five_hour", PercentUsed: &percent, ObservedAt: now.Add(-30 * time.Second), ResetAt: now.Add(time.Hour)}, {Kind: "weekly"}}
 			hubfixture.PublishCapacity(t, f, r, report)
 			check := func(want []providercapacity.UsageWindow) {
 				t.Helper()
 				stored, err := readRunnerRouting(t, f.Hub, f.Project.OrganizationID, r.Binding.RunnerID)
-				if err != nil || len(stored.ProviderCapacity) != 1 || !reflect.DeepEqual(stored.ProviderCapacity[0].UsageWindows, want) || stored.ProviderCapacity[0].Billing != report.BillingBasis() {
-					t.Fatalf("runner = %+v, err = %v, want windows = %+v", stored.ProviderCapacity, err, want)
+				if err != nil || len(stored.ProviderCapacity) != 1 || !reflect.DeepEqual(stored.ProviderCapacity[0].UsageWindows, want) || stored.ProviderCapacity[0].Billing != report.BillingBasis() || stored.ProviderCapacity[0].AccountIdentity != report.AccountIdentity {
+					t.Fatalf("runner = %+v, err = %v, want windows = %+v, identity = %q", stored.ProviderCapacity, err, want, report.AccountIdentity)
 				}
 				reports, err := []providercapacity.Report(nil), error(nil)
 				err = f.Hub.Config.TenantRepository.ReadTenant(t.Context(), f.Project.OrganizationID, corestore.Serving, func(reader tenantstore.Reader) error {
@@ -693,8 +694,8 @@ func TestProviderUsageHeartbeatRoundTrip(t *testing.T) {
 					reports, readErr = reader.RunnerProviderReports(t.Context(), r.Binding.RunnerID)
 					return readErr
 				})
-				if err != nil || len(reports) != 1 || !reflect.DeepEqual(reports[0].UsageWindows, want) || reports[0].Billing != stored.ProviderCapacity[0].Billing {
-					t.Fatalf("typed provider rows lost usage or billing: %+v, %v", reports, err)
+				if err != nil || len(reports) != 1 || !reflect.DeepEqual(reports[0].UsageWindows, want) || reports[0].Billing != stored.ProviderCapacity[0].Billing || reports[0].AccountIdentity != report.AccountIdentity {
+					t.Fatalf("typed provider rows lost usage, billing, or account identity: %+v, %v", reports, err)
 				}
 			}
 			check(report.UsageWindows)
@@ -702,7 +703,7 @@ func TestProviderUsageHeartbeatRoundTrip(t *testing.T) {
 			hubfixture.RequireStatus(t, response, http.StatusOK)
 			var capacity runneradvice.CapacityRead
 			hubfixture.Decode(t, response, &capacity)
-			if len(capacity.ProviderCapacity) != 1 || !reflect.DeepEqual(capacity.ProviderCapacity[0].UsageWindows, report.UsageWindows) || capacity.ProviderCapacity[0].Billing != report.Billing {
+			if len(capacity.ProviderCapacity) != 1 || !reflect.DeepEqual(capacity.ProviderCapacity[0].UsageWindows, report.UsageWindows) || capacity.ProviderCapacity[0].Billing != report.Billing || capacity.ProviderCapacity[0].AccountIdentity != report.AccountIdentity {
 				t.Fatalf("capacity API = %+v", capacity)
 			}
 			report.ObservedAt = now.Add(time.Second)
@@ -716,6 +717,11 @@ func TestProviderUsageHeartbeatRoundTrip(t *testing.T) {
 			check(report.UsageWindows)
 			malformed = report
 			malformed.UsageWindows = []providercapacity.UsageWindow{{Kind: "private-account@example.com"}}
+			response = f.Hub.Request(t, http.MethodPost, f.Base+"/machines/"+string(r.Binding.MachineID)+"/heartbeat", r.Redemption.Credential, map[string]any{"backend_isolation": r.Redemption.BackendIsolation, "display_name": "runner", "capacity": 8, "version": "test", "provider_reports": []providercapacity.Report{malformed}})
+			hubfixture.RequireStatus(t, response, http.StatusUnprocessableEntity)
+			check(report.UsageWindows)
+			malformed = report
+			malformed.AccountIdentity = "sk-ant-api03-secret-token"
 			response = f.Hub.Request(t, http.MethodPost, f.Base+"/machines/"+string(r.Binding.MachineID)+"/heartbeat", r.Redemption.Credential, map[string]any{"backend_isolation": r.Redemption.BackendIsolation, "display_name": "runner", "capacity": 8, "version": "test", "provider_reports": []providercapacity.Report{malformed}})
 			hubfixture.RequireStatus(t, response, http.StatusUnprocessableEntity)
 			check(report.UsageWindows)
