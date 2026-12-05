@@ -91,7 +91,7 @@ describe("runner rows", () => {
     expect(screen.queryByRole("list", { name: `${capacity.backend} subscription usage` })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: `Manage ${RUNNER.display_name}` }));
     const row = within(screen.getByRole("list", { name: `${capacity.backend} subscription usage` }));
-    expect(row.getByText(percent === undefined ? /Usage unknown/ : new RegExp(`${percent}% used`))).toBeTruthy();
+    expect(row.getByText(percent === undefined ? /Usage unknown/ : new RegExp(`${Math.round(percent)}% used`))).toBeTruthy();
     expect(row.getByText(/Resets/)).toBeTruthy();
     expect(row.getByText(age === undefined ? "Observation unknown" : /Observed/)).toBeTruthy();
     if (status) expect(row.getByText(status)).toBeTruthy();
