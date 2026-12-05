@@ -79,34 +79,41 @@ func TestModelSelectionPartialOverrides(t *testing.T) {
 		name, raw string
 		check     func(ModelSelection) bool
 	}{
-		{"only complex model", "complex_model: special", func(p ModelSelection) bool {
-			return p.Model("complex") == "special" && p.Model("normal") == "host-normal"
+		{"override stage model", "stages: {code: {model: special}}", func(p ModelSelection) bool {
+			return selectionString(p.Stages["code"].Model) == "special" && selectionString(p.Stages["code"].Effort) == "high" && selectionString(p.Stages["plan"].Model) == "gpt-6-astra"
 		}},
-		{"only effort", "levels: {complex: {effort: high}}", func(p ModelSelection) bool {
-			return *p.Levels["complex"].Effort == "high" && *p.Levels["complex"].Model == "complex"
+		{"override stage backend", "stages: {review: {backend: claude_code, model: claude-fable-5-2}}", func(p ModelSelection) bool {
+			return selectionString(p.Stages["review"].Backend) == AgentBackendClaudeCode && selectionString(p.Stages["review"].Model) == "claude-fable-5-2"
 		}},
-		{"clear backends", "backend_kinds: []", func(p ModelSelection) bool { return p.BackendKinds != nil && len(*p.BackendKinds) == 0 }},
-		{"clear fallback", "fallback_order: []", func(p ModelSelection) bool { return len(*p.FallbackOrder) == 0 }},
-		{"clear rules", "rules: []", func(p ModelSelection) bool { return len(*p.Rules) == 0 }},
-		{"disable rule", "rules: [{name: complex, disabled: true}]", func(p ModelSelection) bool { return len(*p.Rules) == 2 && (*p.Rules)[1].Disabled }},
+		{"override stage effort", "stages: {code: {effort: low}}", func(p ModelSelection) bool {
+			return selectionString(p.Stages["code"].Effort) == "low" && selectionString(p.Stages["code"].Model) == "host-normal"
+		}},
 		{"clear stages", "stages: {}", func(p ModelSelection) bool { return p.Stages != nil && len(p.Stages) == 0 }},
-		{"one stage field", "stages: {merge: {model: complex}}", func(p ModelSelection) bool {
-			return *p.Stages["merge"].Model == "complex" && !*p.Stages["merge"].IssueComplexity
-		}},
-		{"fail", "unavailable: fail", func(p ModelSelection) bool { return *p.Unavailable == "fail" && len(*p.FallbackOrder) == 1 }},
+		{"disable selection", "enabled: false", func(p ModelSelection) bool { return p.Enabled != nil && !*p.Enabled }},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var project ModelSelection
 			if err := yaml.Unmarshal([]byte(tt.raw), &project); err != nil {
 				t.Fatal(err)
 			}
-			host := ModelSelection{Preset: new("sol_first"), NormalModel: new("host-normal")}
+			host := ModelSelection{
+				Enabled: new(true),
+				Stages: map[string]ModelSelectionStage{
+					"code": {Model: new("host-normal"), Effort: new("high")},
+					"plan": {Model: new("gpt-6-astra"), Effort: new("low")},
+				},
+			}
 			got := ResolveModelSelection(host, project)
 			if !tt.check(got) {
 				t.Fatalf("policy = %+v", got)
 			}
-			other := ResolveModelSelection(ModelSelection{Preset: new("sol_first"), NormalModel: new("other-instance")}, ModelSelection{})
-			if other.Model("normal") != "other-instance" || got.Model("normal") != "host-normal" {
+			other := ResolveModelSelection(ModelSelection{
+				Enabled: new(true),
+				Stages: map[string]ModelSelectionStage{
+					"code": {Model: new("other-instance"), Effort: new("high")},
+				},
+			}, ModelSelection{})
+			if selectionString(other.Stages["code"].Model) != "other-instance" {
 				t.Fatal("instance defaults leaked")
 			}
 		})
@@ -165,7 +172,7 @@ func TestInheritedPricingAndClearing(t *testing.T) {
 }
 
 func TestPolicyMarshalPreservesClearing(t *testing.T) {
-	for _, raw := range []string{"stages: {}", "levels: {}", "rules: []", "backend_kinds: []", "enabled: false", "preset: ''"} {
+	for _, raw := range []string{"stages: {}", "enabled: false"} {
 		t.Run(raw, func(t *testing.T) {
 			var before, after ModelSelection
 			if err := yaml.Unmarshal([]byte(raw), &before); err != nil {

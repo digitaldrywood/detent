@@ -13,7 +13,7 @@ import (
 func TestManagerReloadsInheritedAgentSelection(t *testing.T) {
 	ctx := context.Background()
 	global := globalconfig.Config{
-		Global:   globalconfig.Settings{Agents: workflowconfig.Agents{ModelSelection: workflowconfig.ModelSelection{Preset: new("sol_first")}}},
+		Global:   globalconfig.Settings{Agents: workflowconfig.Agents{ModelSelection: workflowconfig.ModelSelection{Enabled: new(true), Stages: map[string]workflowconfig.ModelSelectionStage{"code": {Model: new("gpt-6.1-sol"), Effort: new("high")}}}}},
 		Projects: []globalconfig.Project{{ID: "alpha", Weight: 1}, {ID: "beta", Weight: 1}},
 	}
 	created := 0
@@ -22,7 +22,7 @@ func TestManagerReloadsInheritedAgentSelection(t *testing.T) {
 			created++
 			workflow := workflowConfig(workflowconfig.TrackerHubNative)
 			if cfg.ID == "beta" {
-				workflow.Agents.ModelSelection.ComplexModel = new("beta-complex")
+				workflow.Agents.ModelSelection.Stages = map[string]workflowconfig.ModelSelectionStage{"plan": {Model: new("beta-complex")}}
 			}
 			return projectfixture.New(project.Config{Project: cfg, Workflow: workflowconfig.Workflow{Config: workflow}}, project.Dependencies{Runner: blockingRunner{}})
 		},
@@ -47,7 +47,7 @@ func TestManagerReloadsInheritedAgentSelection(t *testing.T) {
 	}{{name: "valid reload"}, {name: "invalid reference", invalid: true}, {name: "future registration"}, {name: "database selection"}} {
 		t.Run(tt.name, func(t *testing.T) {
 			next := global
-			next.Global.Agents.ModelSelection.NormalModel = new("host-normal")
+			next.Global.Agents.ModelSelection.Stages = map[string]workflowconfig.ModelSelectionStage{"code": {Model: new("host-normal"), Effort: new("high")}}
 			if tt.invalid {
 				next.Global.Agents.Routes = []workflowconfig.AgentRoute{{Name: "broken", Backend: "missing"}}
 			}
@@ -61,9 +61,9 @@ func TestManagerReloadsInheritedAgentSelection(t *testing.T) {
 				for i := range next.Projects {
 					override := workflowconfig.ModelSelection{}
 					if next.Projects[i].ID == "beta" {
-						override.ComplexModel = new("beta-complex")
+						override.Stages = map[string]workflowconfig.ModelSelectionStage{"plan": {Model: new("beta-complex")}}
 					}
-					next.Projects[i].ModelSelection = new(workflowconfig.ResolveCloudModelSelection(workflowconfig.ModelSelection{Preset: new("sol_first"), NormalModel: new(wantNormal)}, override))
+					next.Projects[i].ModelSelection = new(workflowconfig.ResolveCloudModelSelection(workflowconfig.ModelSelection{Enabled: new(true), Stages: map[string]workflowconfig.ModelSelectionStage{"code": {Model: new(wantNormal), Effort: new("high")}}}, override))
 					next.Projects[i].Priority = i
 				}
 			}
@@ -79,19 +79,19 @@ func TestManagerReloadsInheritedAgentSelection(t *testing.T) {
 			if before != after {
 				t.Fatal("host policy reload restarted project")
 			}
-			if model := after.Workflow().Config.EffectiveModelSelection().Model("normal"); model != wantNormal {
-				t.Fatalf("normal = %s", model)
+			if model := after.Workflow().Config.EffectiveModelSelection().Stages["code"].Model; model == nil || *model != wantNormal {
+				t.Fatalf("code model = %v, want %s", model, wantNormal)
 			}
 			beta, _ := manager.Registry().Get("beta")
-			if model := beta.Workflow().Config.EffectiveModelSelection().Model("complex"); model != "beta-complex" {
-				t.Fatalf("complex = %s", model)
+			if model := beta.Workflow().Config.EffectiveModelSelection().Stages["plan"].Model; model == nil || *model != "beta-complex" {
+				t.Fatalf("plan model = %v, want beta-complex", model)
 			}
 			if tt.name == "database selection" && after.DispatchCandidate().Rank != 0 {
 				t.Fatalf("rank=%d", after.DispatchCandidate().Rank)
 			}
 			if tt.name == "future registration" {
 				future, ok := manager.Registry().Get("future")
-				if !ok || future.Workflow().Config.EffectiveModelSelection().Model("normal") != "host-normal" {
+				if !ok || future.Workflow().Config.EffectiveModelSelection().Stages["code"].Model == nil || *future.Workflow().Config.EffectiveModelSelection().Stages["code"].Model != "host-normal" {
 					t.Fatal("future project did not inherit")
 				}
 			}

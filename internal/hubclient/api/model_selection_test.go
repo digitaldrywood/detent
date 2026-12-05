@@ -28,7 +28,7 @@ func TestCloudModelSelectionDelivery(t *testing.T) {
 		wantError, wantRetry bool
 	}{
 		{name: "organization default", model: "gpt-6.1-sol", source: "organization"},
-		{name: "project override", model: "gpt-6-astra", source: "project", override: config.ModelSelection{NormalModel: new("gpt-6-astra")}},
+		{name: "project override", model: "gpt-6-astra", source: "project", override: config.ModelSelection{Stages: map[string]config.ModelSelectionStage{"code": {Model: new("gpt-6-astra")}}}},
 		{name: "transport deadline", transportError: context.DeadlineExceeded, wantError: true, wantRetry: true},
 		{name: "interrupted response", transportError: io.ErrUnexpectedEOF, wantError: true, wantRetry: true},
 		{name: "unavailable server", status: http.StatusServiceUnavailable, wantError: true, wantRetry: true},
@@ -43,7 +43,7 @@ func TestCloudModelSelectionDelivery(t *testing.T) {
 		{name: "expired parent", expired: true, transportError: context.DeadlineExceeded, wantError: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			selection := config.ResolveCloudModelSelection(config.ModelSelection{Preset: new("sol_first"), NormalModel: new("gpt-6.1-sol")}, test.override)
+			selection := config.ResolveCloudModelSelection(config.ModelSelection{Enabled: new(true), Stages: map[string]config.ModelSelectionStage{"code": {Model: new("gpt-6.1-sol"), Effort: new("high")}}}, test.override)
 			raw, err := json.Marshal(selection)
 			if err != nil {
 				t.Fatal(err)
@@ -82,7 +82,7 @@ func TestCloudModelSelectionDelivery(t *testing.T) {
 				t.Fatal(err)
 			}
 			workflow := config.Workflow{Config: config.Default(), Definition: config.ProjectDefinition{Layout: config.ProjectDefinitionSplit}, Prompt: "Keep instructions."}
-			workflow.Config.Agents.ModelSelection = config.ModelSelection{Preset: new("sol_first"), NormalModel: new("legacy-project")}
+			workflow.Config.Agents.ModelSelection = config.ModelSelection{Enabled: new(true), Stages: map[string]config.ModelSelectionStage{"code": {Model: new("legacy-project")}}}
 			ctx := t.Context()
 			if test.canceled {
 				canceled, cancel := context.WithCancel(ctx)
@@ -107,8 +107,8 @@ func TestCloudModelSelectionDelivery(t *testing.T) {
 			if test.wantError {
 				return
 			}
-			resolved.Config = resolved.Config.WithAgentDefaults(config.Agents{ModelSelection: config.ModelSelection{Preset: new("sol_first"), NormalModel: new("legacy-global")}}, config.AgentBudgetDefaults{})
-			if resolved.Config.EffectiveModelSelection().Model("normal") != test.model || resolved.Config.EffectiveModelSelection().Sources["normal_model"] != test.source || resolved.Prompt != workflow.Prompt {
+			resolved.Config = resolved.Config.WithAgentDefaults(config.Agents{ModelSelection: config.ModelSelection{Enabled: new(true), Stages: map[string]config.ModelSelectionStage{"code": {Model: new("legacy-global")}}}}, config.AgentBudgetDefaults{})
+			if resolved.Config.EffectiveModelSelection().Stages["code"].Model == nil || *resolved.Config.EffectiveModelSelection().Stages["code"].Model != test.model || resolved.Config.EffectiveModelSelection().Sources["stages.code.model"] != test.source || resolved.Prompt != workflow.Prompt {
 				t.Fatalf("resolved workflow = %+v", resolved)
 			}
 		})
