@@ -53,7 +53,7 @@ import { Skeleton } from "../../components/ui/skeleton.tsx";
 import { SettingsHelp } from "./SettingsHelp.tsx";
 import { cn } from "../../lib/utils.ts";
 import { formatCount, formatUsd } from "../usage/usageFormat.ts";
-import { SettingsPageContainer, SettingsRow, SettingsSection } from "./settingsLayout.tsx";
+import { SETTINGS_HEADER_LINK_CLASSNAME, SettingsPageContainer, SettingsRow, SettingsSection } from "./settingsLayout.tsx";
 import { ProjectsSettings } from "./ProjectsSettings.tsx";
 export { ProjectsSettings } from "./ProjectsSettings.tsx";
 import { SpritesCard } from "../account/SpritesCard.tsx";
@@ -239,7 +239,7 @@ export function IntegrationsSettings(): React.ReactElement {
         <Link
           to="/settings/runners"
           hash="settings-sprites"
-          className="inline-flex items-center gap-1 rounded-sm text-xs text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+          className={SETTINGS_HEADER_LINK_CLASSNAME}
         >
           Manage Fly Sprites <ArrowRightIcon aria-hidden="true" className="size-3.5" />
         </Link>
