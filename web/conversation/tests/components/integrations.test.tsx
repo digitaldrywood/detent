@@ -184,6 +184,7 @@ it("keeps Integrations organization-only and search destinations anchored to its
   await act(async () => { render(<RouterProvider router={router} />); });
   await screen.findByRole("heading", { name: "Organization notifications" });
   expect(screen.getByRole("heading", { name: "Organization Sprites" })).toBeTruthy();
+  expect(screen.getByRole("link", { name: "Manage Fly Sprites" }).getAttribute("href")).toBe("/settings/runners#settings-sprites");
   expect(screen.queryByRole("combobox")).toBeNull();
   expect(screen.queryByText("Example project")).toBeNull();
   expect(screen.queryByText("Sprites project override")).toBeNull();

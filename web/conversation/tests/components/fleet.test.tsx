@@ -324,6 +324,105 @@ describe("runner rows", () => {
     expect(screen.queryByTestId("runner-capacity")).toBeNull();
     expect(screen.queryAllByRole("heading", { level: 1 })).toHaveLength(0);
   });
+
+  it("groups local runners and Fly Sprites with counts, status badges, project allocation, and Sprites token link", () => {
+    const localRunner = { ...RUNNER, id: "rnr_local", display_name: "Studio Mac", sprite: undefined };
+    const onlineSprite = {
+      ...RUNNER,
+      id: "rnr_sprite_online",
+      display_name: "sprite-online",
+      health: "healthy",
+      connection_health: "online",
+      routing: { ...ROUTING, project_ids: ["prj_known"] },
+      sprite: { name: "sprite-online", status: "running", can_wake: true, wake_failed: false },
+    };
+    const sleepingSprite = {
+      ...RUNNER,
+      id: "rnr_sprite_sleep",
+      display_name: "sprite-sleep",
+      health: "asleep",
+      connection_health: "offline",
+      routing: undefined,
+      sprite: { name: "sprite-sleep", status: "warm", can_wake: true, wake_failed: false },
+    };
+    const awaitingLoginMember = {
+      name: "sprite-login",
+      allocation_project_id: "prj_second",
+      state: "enrolled",
+      status: "awaiting_login",
+      bootstrap_log: "",
+      runner_id: "",
+      idle_since: "",
+    };
+    const matchedSleepMember = {
+      name: "sprite-sleep",
+      allocation_project_id: "prj_known",
+      state: "enrolled",
+      status: "sleeping",
+      bootstrap_log: "",
+      runner_id: "rnr_sprite_sleep",
+      idle_since: "",
+    };
+    const onOpenSpritesToken = vi.fn();
+    render(
+      <RunnersList
+        fleet={{ ...FLEET, runners: [localRunner, onlineSprite, sleepingSprite] }}
+        projects={PROJECTS}
+        spritePoolMembers={[matchedSleepMember, awaitingLoginMember]}
+        spritesTokenHref="/example-org/settings/integrations#sprites"
+        onOpenSpritesToken={onOpenSpritesToken}
+      />,
+    );
+
+    expect(screen.getByRole("link", { name: "All 4" })).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Needs attention 1" })).toBeTruthy();
+
+    const localSection = within(screen.getByTestId("local-runners-section"));
+    expect(localSection.getByRole("heading", { name: /Local runners\s*1/ })).toBeTruthy();
+    expect(localSection.getAllByTestId("host-card")).toHaveLength(1);
+    expect(localSection.getByRole("heading", { name: "Studio Mac" })).toBeTruthy();
+
+    const spritesSection = within(screen.getByTestId("fly-sprites-section"));
+    expect(spritesSection.getByRole("heading", { name: /Fly Sprites\s*3/ })).toBeTruthy();
+    expect(spritesSection.getAllByTestId("host-card")).toHaveLength(2);
+    expect(spritesSection.getAllByTestId("sprite-member-row")).toHaveLength(1);
+    expect(spritesSection.getByText("Online")).toBeTruthy();
+    expect(spritesSection.getByText("Sleeping")).toBeTruthy();
+    expect(spritesSection.getByText("Awaiting login")).toBeTruthy();
+    expect(spritesSection.getByText("Second project")).toBeTruthy();
+    expect(spritesSection.getAllByText(/Known project/).length).toBeGreaterThanOrEqual(2);
+
+    const tokenLink = spritesSection.getByRole("link", { name: "Sprites token" });
+    expect(tokenLink.getAttribute("href")).toBe("/example-org/settings/integrations#sprites");
+    fireEvent.click(tokenLink);
+    expect(onOpenSpritesToken).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("link", { name: "Needs attention 1" }));
+    expect(localSection.getByText("No local runners need attention.")).toBeTruthy();
+    expect(spritesSection.queryAllByTestId("host-card")).toHaveLength(0);
+    expect(spritesSection.getAllByTestId("sprite-member-row")).toHaveLength(1);
+    expect(spritesSection.getByText("Awaiting login")).toBeTruthy();
+  });
+
+  it("renders clear empty states for local-only, sprites-only, and empty fleets", () => {
+    const localOnly = { ...FLEET, runners: [{ ...RUNNER, sprite: undefined }] };
+    const spriteOnly = {
+      ...FLEET,
+      runners: [{ ...RUNNER, id: "rnr_sprite", display_name: "sprite-1", sprite: { name: "sprite-1", status: "running", can_wake: true, wake_failed: false } }],
+    };
+
+    const { rerender } = render(<RunnersList fleet={localOnly} projects={PROJECTS} />);
+    expect(within(screen.getByTestId("local-runners-section")).getAllByTestId("host-card")).toHaveLength(1);
+    expect(within(screen.getByTestId("fly-sprites-section")).getByText("No Fly Sprites running yet.")).toBeTruthy();
+
+    rerender(<RunnersList fleet={spriteOnly} projects={PROJECTS} />);
+    expect(within(screen.getByTestId("local-runners-section")).getByText(/No local runners enrolled/)).toBeTruthy();
+    expect(within(screen.getByTestId("fly-sprites-section")).getAllByTestId("host-card")).toHaveLength(1);
+
+    rerender(<RunnersList fleet={EMPTY} projects={PROJECTS} />);
+    expect(screen.getByText("No runners yet. Add a runner manually or let Luna help you set one up.")).toBeTruthy();
+    expect(within(screen.getByTestId("fly-sprites-section")).getByText("No Fly Sprites running yet.")).toBeTruthy();
+  });
 });
 
 describe("shared host capacity", () => {
