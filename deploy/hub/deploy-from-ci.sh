@@ -20,6 +20,38 @@ postgres_cutover_active() {
 	sudo -n test -f "$STATE/POSTGRES_CUTOVER"
 }
 
+prepare_postgres_schema() {
+	if ! postgres_cutover_active; then
+		return 0
+	fi
+	local candidate_supported candidate_hub candidate_registry candidate_auth candidate_platform candidate_hub_fingerprint candidate_registry_fingerprint candidate_auth_fingerprint candidate_platform_fingerprint candidate_postgres_supported migration_env
+	candidate_supported=$(binary_schema "$release") || {
+		echo "candidate binary schema metadata is unavailable; previous service remains selected" >&2
+		return 1
+	}
+	read -r candidate_hub candidate_registry candidate_auth candidate_platform candidate_hub_fingerprint candidate_registry_fingerprint candidate_auth_fingerprint candidate_platform_fingerprint candidate_postgres_supported <<<"$candidate_supported"
+	if [ "$candidate_postgres_supported" != true ]; then
+		echo "candidate binary does not declare PostgreSQL storage support; previous service remains selected" >&2
+		return 1
+	fi
+	if [ "${rollback_schema_known:-false}" = true ] \
+		&& [ "${rollback_platform_applicable:-false}" = true ] \
+		&& [ "$rollback_platform_schema_version" = "$candidate_platform" ] \
+		&& [ "$rollback_platform_schema_fingerprint" = "$candidate_platform_fingerprint" ] \
+		&& { [ "${rollback_hub_applicable:-false}" != true ] || { [ "$rollback_schema_version" = "$candidate_hub" ] && [ "$rollback_schema_fingerprint" = "$candidate_hub_fingerprint" ]; }; }; then
+		return 0
+	fi
+	migration_env="${POSTGRES_MIGRATION_ENV:-/etc/$NAME/migration.env}"
+	if ! sudo -n test -f "$migration_env" || sudo -n test -L "$migration_env"; then
+		echo "candidate $short requires PostgreSQL schema $candidate_platform ($candidate_platform_fingerprint); migration configuration $migration_env is absent; refusing activation before traffic switches" >&2
+		return 1
+	fi
+	if ! sudo -n sh -c 'set -eu; umask 077; . "$1"; : "${DETENT_MIGRATION_HOST:?}" "${DETENT_MIGRATION_PORT:?}" "${DETENT_MIGRATION_DATABASE:?}" "${DETENT_MIGRATION_USER:?}" "${DETENT_MIGRATION_PASSWORD:?}" "${DETENT_MIGRATION_SSLMODE:?}"; export DETENT_MIGRATION_PASSWORD; exec "$2" hub migrate-postgres --host "$DETENT_MIGRATION_HOST" --port "$DETENT_MIGRATION_PORT" --database "$DETENT_MIGRATION_DATABASE" --user "$DETENT_MIGRATION_USER" --password-env DETENT_MIGRATION_PASSWORD --sslmode "$DETENT_MIGRATION_SSLMODE"' _ "$migration_env" "$release"; then
+		echo "PostgreSQL schema migration failed for $short; refusing activation before traffic switches" >&2
+		return 1
+	fi
+}
+
 binary_postgres_supported() {
 	sudo -n -u "$NAME" "$1" version --format json 2>/dev/null | python3 -c 'import json,sys; v=json.load(sys.stdin); sys.exit(0 if v.get("postgres_storage_supported") is True else 1)'
 }
@@ -126,6 +158,7 @@ wait_healthy() {
 	applied_registry_applicable=false
 	applied_auth_applicable=false
 	applied_platform_applicable=false
+	local deadline=$((SECONDS + ${DEPLOY_HEALTH_TIMEOUT_SECONDS:-300}))
 	while :; do
 		local pid
 		sample_valid=false
@@ -177,6 +210,10 @@ wait_healthy() {
 	    if [[ "$status" = ok && "$running" = false && "$facts_complete" = true && "$sample_valid" = true ]]; then return 0; fi
     if [[ "$running" = true && "$observed" = "$short"* ]]; then
       echo "startup migrations running; applied schema $applied" >&2
+      deadline=$((SECONDS + ${DEPLOY_HEALTH_TIMEOUT_SECONDS:-300}))
+    elif (( SECONDS >= deadline )); then
+      echo "health check timed out waiting for $short" >&2
+      return 1
     fi
     sleep 2
 	done
@@ -603,6 +640,9 @@ if [ -n "$previous" ]; then
 fi
 release=$candidate_release
 short=$candidate_short
+if ! prepare_postgres_schema; then
+	exit 1
+fi
 if ! prepare_socket_activation; then
 	if [ -n "$previous" ]; then sudo -n ln -sfn "$previous" "$OPT/detent"; fi
 	echo "socket activation configuration could not be prepared; previous service remains selected" >&2
