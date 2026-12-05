@@ -521,7 +521,14 @@ func (b *AgentBackend) BillingBasis(ctx context.Context, process runner.AgentPro
 	return account.BillingBasis(), nil
 }
 
+const providerStatusTimeout = 10 * time.Second
+
 func (b *AgentBackend) ProviderStatus(ctx context.Context, process runner.AgentProcessRequest) (runner.AgentProviderStatus, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(ctx, providerStatusTimeout)
+	defer cancel()
 	launch, finish := process.OwnProviderLaunch(ctx)
 	status, err := b.client.ProviderStatus(withAgentProcess(launch, process))
 	err = finish(err)
