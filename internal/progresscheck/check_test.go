@@ -10,6 +10,7 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+	"unicode/utf8"
 
 	"github.com/digitaldrywood/detent/internal/gate"
 )
@@ -432,9 +433,27 @@ func TestAssessRoundParsesFencedJSON(t *testing.T) {
 		},
 		{
 			name:       "empty reason rejected",
+			response:   `{"action":"continue","next_phase":"rework","reason":""}`,
+			wantAction: RoundContinue,
+			wantReason: "Round verdict rejected because the reason was missing.",
+		},
+		{
+			name:       "whitespace-only reason rejected",
 			response:   `{"action":"continue","next_phase":"rework","reason":"   "}`,
 			wantAction: RoundContinue,
 			wantReason: "Round verdict rejected because the reason was missing.",
+		},
+		{
+			name:       "512-byte reason accepted unchanged",
+			response:   `{"action":"blocked","next_phase":"","reason":"` + strings.Repeat("a", 512) + `"}`,
+			wantAction: RoundBlocked,
+			wantReason: strings.Repeat("a", 512),
+		},
+		{
+			name:       "over-512-byte ascii reason truncated to 512 bytes",
+			response:   `{"action":"blocked","next_phase":"","reason":"` + strings.Repeat("a", 520) + `"}`,
+			wantAction: RoundBlocked,
+			wantReason: strings.Repeat("a", 512),
 		},
 		{
 			name:       "long reason truncated to 512 bytes on valid utf8 boundary",
@@ -451,6 +470,9 @@ func TestAssessRoundParsesFencedJSON(t *testing.T) {
 			})
 			if err != nil {
 				t.Fatalf("AssessRound() error = %v", err)
+			}
+			if !utf8.ValidString(assessment.Reason) || len(assessment.Reason) > 512 {
+				t.Fatalf("invalid or oversized reason: len=%d valid=%t", len(assessment.Reason), utf8.ValidString(assessment.Reason))
 			}
 			if assessment.Action != tc.wantAction || assessment.Reason != tc.wantReason {
 				t.Fatalf("got (%q, %q), want (%q, %q)", assessment.Action, assessment.Reason, tc.wantAction, tc.wantReason)
