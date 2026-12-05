@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
+	"github.com/digitaldrywood/detent/internal/runner/workergithub"
 
 	"github.com/digitaldrywood/detent/internal/agentidentity"
 	"github.com/digitaldrywood/detent/internal/config"
@@ -385,7 +386,7 @@ func TestCheckpointPublicationCredentialIsolation(t *testing.T) {
 		t.Run(strconv.FormatBool(unavailable), func(t *testing.T) {
 			t.Parallel()
 			r, checkpoint, publication := checkpointRunnerFixture(t)
-			turn := AgentTurnRequest{workerGitHub: workerGitHubPolicy{Token: "selected-credential"}}
+			turn := AgentTurnRequest{workerGitHub: workergithub.Policy{Token: "selected-credential"}}
 			run := func(ctx context.Context, _ AgentTurnRequest, req RunRequest) agentTurnExecution {
 				submitCheckpoint(t, ctx, req)
 				if unavailable {

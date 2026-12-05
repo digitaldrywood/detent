@@ -81,7 +81,7 @@ func withValidationProcessOwner(ctx context.Context, sessions SessionStore, proj
 	})
 }
 
-func (p *hostValidationProcess) reserveScratch(ctx context.Context) error {
+func (p *hostValidationProcess) ReserveScratch(ctx context.Context) error {
 	if p.root == "" || p.scratch == "" {
 		return nil
 	}

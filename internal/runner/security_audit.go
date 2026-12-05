@@ -19,6 +19,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/runner/agentselect"
 	"github.com/digitaldrywood/detent/internal/runner/internal/runobserve"
 	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
+	"github.com/digitaldrywood/detent/internal/runner/workergithub"
 	"github.com/digitaldrywood/detent/internal/securityaudit"
 	"github.com/digitaldrywood/detent/internal/serviceapi"
 	"github.com/digitaldrywood/detent/internal/store"
@@ -189,7 +190,7 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest, ver
 	processRequest, cleanupPreflight, err := prepareAgentProcessRequest(ctx, AgentProcessRequest{
 		Workspace:   auditWorkspace,
 		Environment: baseEnvironment,
-	}, workerGitHubPolicy{})
+	}, workergithub.Policy{})
 	if err != nil {
 		return execution, err
 	}
@@ -259,7 +260,7 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest, ver
 				err = errors.New("security audit chunk conversation identity is unavailable")
 				break
 			}
-			resumeProcess, cleanupResume, prepareErr := prepareAgentProcessRequest(ctx, AgentProcessRequest{Workspace: auditWorkspace, Environment: baseEnvironment}, workerGitHubPolicy{})
+			resumeProcess, cleanupResume, prepareErr := prepareAgentProcessRequest(ctx, AgentProcessRequest{Workspace: auditWorkspace, Environment: baseEnvironment}, workergithub.Policy{})
 			if prepareErr != nil {
 				err = prepareErr
 				break

@@ -12,6 +12,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
+	"github.com/digitaldrywood/detent/internal/runner/workergithub"
 	"github.com/digitaldrywood/detent/internal/securityaudit"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/toolcache"
@@ -25,7 +26,7 @@ func TestPreflightCleanupFailurePrecedence(t *testing.T) {
 			t.Fatal("native external fallback created an unrecoverable workspace reservation")
 			return nil, errors.New("unreachable")
 		})
-		process, cleanup, err := prepareAgentProcessRequest(ctx, AgentProcessRequest{Workspace: filepath.Join(t.TempDir(), "missing")}, workerGitHubPolicy{})
+		process, cleanup, err := prepareAgentProcessRequest(ctx, AgentProcessRequest{Workspace: filepath.Join(t.TempDir(), "missing")}, workergithub.Policy{})
 		if err != nil {
 			t.Fatal(err)
 		}

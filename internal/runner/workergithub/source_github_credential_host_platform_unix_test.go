@@ -1,6 +1,6 @@
 //go:build !windows
 
-package runner
+package workergithub
 
 import (
 	"os"
@@ -12,7 +12,6 @@ import (
 )
 
 func TestHostGitHubTokenLookupIgnoresPrivateWorkerConfig(t *testing.T) {
-
 	hostConfig := t.TempDir()
 	bin := t.TempDir()
 	script := "#!/bin/sh\n[ \"$GH_CONFIG_DIR\" = \"" + hostConfig + "\" ] || { echo \"no oauth token found for github.com\" >&2; exit 1; }\necho host-token\n"
@@ -24,10 +23,10 @@ func TestHostGitHubTokenLookupIgnoresPrivateWorkerConfig(t *testing.T) {
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("GH_CONFIG_DIR", hostConfig)
-	saved := hostGitHubCLI.values
-	savedCaptured := hostGitHubCLI.captured
-	hostGitHubCLI.values, hostGitHubCLI.captured = nil, false
-	t.Cleanup(func() { hostGitHubCLI.values, hostGitHubCLI.captured = saved, savedCaptured })
+	saved := hostCLI.values
+	savedCaptured := hostCLI.captured
+	hostCLI.values, hostCLI.captured = nil, false
+	t.Cleanup(func() { hostCLI.values, hostCLI.captured = saved, savedCaptured })
 
 	cfg := config.Default()
 	cfg.Tracker.Kind = config.TrackerHubNative
@@ -39,7 +38,7 @@ func TestHostGitHubTokenLookupIgnoresPrivateWorkerConfig(t *testing.T) {
 	if got := os.Getenv("GH_CONFIG_DIR"); got != filepath.Join(scratch, "github-cli") {
 		t.Fatalf("worker GH_CONFIG_DIR = %q, want private worker config", got)
 	}
-	token, err := defaultWorkerGitHubToken(t.Context())
+	token, err := DefaultToken(t.Context())
 	if err != nil || token != "host-token" {
 		t.Fatalf("host token lookup = %q, %v; want the host gh login", token, err)
 	}

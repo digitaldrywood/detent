@@ -11,6 +11,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/runner/agentselect"
 	"github.com/digitaldrywood/detent/internal/runner/planphase"
 	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
+	"github.com/digitaldrywood/detent/internal/runner/workergithub"
 	"github.com/digitaldrywood/detent/internal/serviceapi"
 	"github.com/digitaldrywood/detent/internal/sessiontimeout"
 	"github.com/digitaldrywood/detent/internal/store"
@@ -62,7 +63,7 @@ func (r *Runner) planPhaseAgent(ctx context.Context, req RunRequest, workflow co
 	}
 	environment := procgroup.Environment{Variables: serviceapi.RestrictedEnvironment()}
 	process := AgentProcessRequest{Workspace: info.Path, Environment: environment}
-	process, cleanup, err := prepareAgentProcessRequest(ctx, process, workerGitHubPolicy{})
+	process, cleanup, err := prepareAgentProcessRequest(ctx, process, workergithub.Policy{})
 	if err != nil {
 		return nil, RunResult{}, err
 	}

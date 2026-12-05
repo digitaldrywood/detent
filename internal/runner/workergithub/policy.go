@@ -1,4 +1,4 @@
-package runner
+package workergithub
 
 import (
 	"context"
@@ -32,56 +32,56 @@ import (
 )
 
 const (
-	workerGitHubRateLimitBodyMaxBytes            = 64 * 1024
-	workerGitHubProbeTimeout                     = 10 * time.Second
-	workerGitHubTokenResolutionDefaultTimeout    = 15 * time.Second
-	workerGitHubTokenResolutionDefaultAttempts   = 3
-	workerGitHubTokenResolutionDefaultRetryDelay = 250 * time.Millisecond
+	rateLimitBodyMaxBytes            = 64 * 1024
+	probeTimeout                     = 10 * time.Second
+	TokenResolutionDefaultTimeout    = 15 * time.Second
+	TokenResolutionDefaultAttempts   = 3
+	TokenResolutionDefaultRetryDelay = 250 * time.Millisecond
 )
 
 var (
-	ErrWorkerGitHubSharedReserve   = errors.New("worker github shared-budget reserve must be above the orchestrator dispatch floor")
-	ErrWorkerGitHubRESTReserved    = errors.New("worker github REST budget reached reserved headroom")
-	ErrWorkerGitHubBudgetMonitor   = errors.New("worker github REST budget monitor failed")
-	ErrWorkerGitHubTokenResolution = errors.New("worker github token resolution unavailable")
-	workerGitHubEnvNamePattern     = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	ErrSharedReserve   = errors.New("worker github shared-budget reserve must be above the orchestrator dispatch floor")
+	ErrRESTReserved    = errors.New("worker github REST budget reached reserved headroom")
+	ErrBudgetMonitor   = errors.New("worker github REST budget monitor failed")
+	ErrTokenResolution = errors.New("worker github token resolution unavailable")
+	envNamePattern     = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 )
 
-type workerGitHubCredentialMode string
+type CredentialMode string
 
 const (
-	workerGitHubCredentialDisabled     workerGitHubCredentialMode = "isolated_disabled"
-	workerGitHubCredentialUnclassified workerGitHubCredentialMode = "unclassified"
-	workerGitHubCredentialShared       workerGitHubCredentialMode = "shared_budget"
-	workerGitHubCredentialDistinct     workerGitHubCredentialMode = "distinct_principal"
+	CredentialDisabled     CredentialMode = "isolated_disabled"
+	CredentialUnclassified CredentialMode = "unclassified"
+	CredentialShared       CredentialMode = "shared_budget"
+	CredentialDistinct     CredentialMode = "distinct_principal"
 )
 
-type workerGitHubHTTPClient interface {
+type HTTPClient interface {
 	Do(*http.Request) (*http.Response, error)
 }
 
-type workerGitHubProbeContextFactory func(context.Context) (context.Context, context.CancelFunc)
+type ProbeContextFactory func(context.Context) (context.Context, context.CancelFunc)
 
-type workerGitHubTokenResolver func(context.Context) (string, error)
+type TokenResolver func(context.Context) (string, error)
 
-type workerGitHubTokenResolutionSleeper func(context.Context, time.Duration) error
+type TokenResolutionSleeper func(context.Context, time.Duration) error
 
-type workerGitHubTokenResolutionOptions struct {
+type TokenResolutionOptions struct {
 	Timeout      time.Duration
 	MaxAttempts  int
 	RetryBackoff time.Duration
-	Sleep        workerGitHubTokenResolutionSleeper
+	Sleep        TokenResolutionSleeper
 }
 
-type WorkerGitHubTokenResolutionError struct {
+type TokenResolutionError struct {
 	Attempts int
 	Timeout  time.Duration
 	Err      error
 }
 
-func (e *WorkerGitHubTokenResolutionError) Error() string {
+func (e *TokenResolutionError) Error() string {
 	if e == nil {
-		return ErrWorkerGitHubTokenResolution.Error()
+		return ErrTokenResolution.Error()
 	}
 	message := fmt.Sprintf("resolve worker.github_token via gh auth token after %d attempts", e.Attempts)
 	if e.Timeout > 0 {
@@ -93,24 +93,98 @@ func (e *WorkerGitHubTokenResolutionError) Error() string {
 	return message
 }
 
-func (e *WorkerGitHubTokenResolutionError) Unwrap() []error {
+func (e *TokenResolutionError) Unwrap() []error {
 	if e == nil || e.Err == nil {
-		return []error{ErrWorkerGitHubTokenResolution}
+		return []error{ErrTokenResolution}
 	}
-	return []error{ErrWorkerGitHubTokenResolution, e.Err}
+	return []error{ErrTokenResolution, e.Err}
 }
 
-func AsWorkerGitHubTokenResolutionError(err error) (*WorkerGitHubTokenResolutionError, bool) {
-	var resolutionErr *WorkerGitHubTokenResolutionError
+func AsTokenResolutionError(err error) (*TokenResolutionError, bool) {
+	var resolutionErr *TokenResolutionError
 	if !errors.As(err, &resolutionErr) || resolutionErr == nil {
 		return nil, false
 	}
 	return resolutionErr, true
 }
 
-type workerGitHubPolicy struct {
+type Provider struct {
+	Logger    *slog.Logger
+	LookupEnv func(string) string
+	ProjectID string
+	Workflow  func() config.Workflow
+	LogEvent  func(level slog.Level, issue connector.Issue, event string, attrs ...any)
+}
+
+func (p Provider) Policy(ctx context.Context, cfg config.Config, issueIdentifier string) (Policy, error) {
+	policy, err := NewPolicy(ctx, cfg, p.ProjectID, issueIdentifier, p.LookupEnv, nil, nil, p.Logger)
+	if err != nil {
+		return Policy{}, err
+	}
+	return policy.ClassifyCredential(ctx)
+}
+
+func (p Provider) LogPolicyError(issue connector.Issue, err error, attrs ...any) {
+	if p.LogEvent == nil {
+		return
+	}
+	attrs = append(attrs, "scope", "instance")
+	resolutionErr, ok := AsTokenResolutionError(err)
+	if !ok {
+		p.LogEvent(slog.LevelDebug, issue, "worker_github_credential_refused", append(attrs, "error", err)...)
+		return
+	}
+	attrs = append(attrs,
+		"attempts", resolutionErr.Attempts,
+		"timeout_ms", resolutionErr.Timeout.Milliseconds(),
+		"error", err,
+	)
+	p.LogEvent(slog.LevelWarn, issue, "worker_github_token_resolution_unavailable", attrs...)
+}
+
+func (p Provider) ProbeRESTBudget(ctx context.Context, issue connector.Issue) (telemetry.RESTBudget, bool, error) {
+	var cfg config.Config
+	if p.Workflow != nil {
+		cfg = p.Workflow().Config
+	}
+	policy, err := NewPolicy(ctx, cfg, p.ProjectID, issue.Identifier, p.LookupEnv, nil, nil, p.Logger)
+	if err != nil {
+		return telemetry.RESTBudget{}, true, err
+	}
+	if !policy.Enabled {
+		return telemetry.RESTBudget{}, false, nil
+	}
+	if policy.CredentialMode == CredentialShared {
+		policy, err = policy.validateSharedCredential()
+	} else {
+		policy, err = policy.ClassifyCredential(ctx)
+	}
+	if err != nil {
+		return telemetry.RESTBudget{}, true, err
+	}
+	budget, err := policy.probe(ctx)
+	if err != nil {
+		return telemetry.RESTBudget{}, true, policy.monitorError("recovery_probe", err)
+	}
+	return policy.restBudget(budget), true, nil
+}
+
+func (p Provider) PreflightError(preflightErr, cleanupErr error) error {
+	if cleanupErr == nil {
+		return preflightErr
+	}
+	// Cleanup failures belong to the instance. Keep the preceding error in
+	// logs only: joining it or embedding its message can classify the cleanup
+	// failure as issue configuration in the orchestrator.
+	if preflightErr != nil && p.Logger != nil {
+		p.Logger.Warn("agent preflight failed before scratch cleanup", "error", preflightErr, "cleanup_error", cleanupErr)
+	}
+	return cleanupErr
+}
+
+type Policy struct {
 	Enabled              bool
-	CredentialMode       workerGitHubCredentialMode
+	CredentialMode       CredentialMode
 	Token                string
 	OrchestratorToken    string
 	CredentialIdentity   string
@@ -121,8 +195,8 @@ type workerGitHubPolicy struct {
 	MinRemaining         int64
 	OrchestratorFloor    int64
 	PollInterval         time.Duration
-	HTTPClient           workerGitHubHTTPClient
-	ProbeContext         workerGitHubProbeContextFactory
+	HTTPClient           HTTPClient
+	ProbeContext         ProbeContextFactory
 	Poll                 <-chan time.Time
 	Logger               *slog.Logger
 	ProjectID            string
@@ -130,7 +204,7 @@ type workerGitHubPolicy struct {
 	classificationLogged bool
 }
 
-type workerGitHubBudget struct {
+type budgetSnapshot struct {
 	Limit      int64
 	Used       int64
 	Remaining  int64
@@ -138,18 +212,18 @@ type workerGitHubBudget struct {
 	ObservedAt time.Time
 }
 
-type WorkerGitHubBudgetMonitorError struct {
+type BudgetMonitorError struct {
 	CredentialIdentity string
 	Consumer           string
 	Operation          string
 	Err                error
 }
 
-func (e *WorkerGitHubBudgetMonitorError) Error() string {
+func (e *BudgetMonitorError) Error() string {
 	if e == nil {
-		return ErrWorkerGitHubBudgetMonitor.Error()
+		return ErrBudgetMonitor.Error()
 	}
-	message := ErrWorkerGitHubBudgetMonitor.Error()
+	message := ErrBudgetMonitor.Error()
 	if operation := strings.TrimSpace(e.Operation); operation != "" {
 		message += ": operation=" + operation
 	}
@@ -165,85 +239,38 @@ func (e *WorkerGitHubBudgetMonitorError) Error() string {
 	return message
 }
 
-func (e *WorkerGitHubBudgetMonitorError) Unwrap() []error {
+func (e *BudgetMonitorError) Unwrap() []error {
 	if e == nil || e.Err == nil {
-		return []error{ErrWorkerGitHubBudgetMonitor}
+		return []error{ErrBudgetMonitor}
 	}
-	return []error{ErrWorkerGitHubBudgetMonitor, e.Err}
+	return []error{ErrBudgetMonitor, e.Err}
 }
 
-func AsWorkerGitHubBudgetMonitorError(err error) (*WorkerGitHubBudgetMonitorError, bool) {
-	var monitorErr *WorkerGitHubBudgetMonitorError
+func AsBudgetMonitorError(err error) (*BudgetMonitorError, bool) {
+	var monitorErr *BudgetMonitorError
 	if !errors.As(err, &monitorErr) || monitorErr == nil {
 		return nil, false
 	}
 	return monitorErr, true
 }
 
-func (r *Runner) workerGitHubPolicy(ctx context.Context, cfg config.Config, issueIdentifier string) (workerGitHubPolicy, error) {
-	policy, err := newWorkerGitHubPolicy(ctx, cfg, r.projectID, issueIdentifier, r.lookupEnv, nil, nil, r.logger)
-	if err != nil {
-		return workerGitHubPolicy{}, err
-	}
-	return policy.classifyCredential(ctx)
-}
-
-func (r *Runner) logWorkerGitHubPolicyError(issue connector.Issue, err error, attrs ...any) {
-	attrs = append(attrs, "scope", "instance")
-	resolutionErr, ok := AsWorkerGitHubTokenResolutionError(err)
-	if !ok {
-		r.logWorkerEvent(issue, "worker_github_credential_refused", append(attrs, "error", err)...)
-		return
-	}
-	attrs = append(attrs,
-		"attempts", resolutionErr.Attempts,
-		"timeout_ms", resolutionErr.Timeout.Milliseconds(),
-		"error", err,
-	)
-	r.logWorkerEventLevel(slog.LevelWarn, issue, "worker_github_token_resolution_unavailable", attrs...)
-}
-
-func (r *Runner) ProbeGitHubRESTBudget(ctx context.Context, issue connector.Issue) (telemetry.RESTBudget, bool, error) {
-	workflow, _, _, _ := r.runtimeSnapshot()
-	policy, err := newWorkerGitHubPolicy(ctx, workflow.Config, r.projectID, issue.Identifier, r.lookupEnv, nil, nil, r.logger)
-	if err != nil {
-		return telemetry.RESTBudget{}, true, err
-	}
-	if !policy.Enabled {
-		return telemetry.RESTBudget{}, false, nil
-	}
-	if policy.CredentialMode == workerGitHubCredentialShared {
-		policy, err = policy.validateSharedCredential()
-	} else {
-		policy, err = policy.classifyCredential(ctx)
-	}
-	if err != nil {
-		return telemetry.RESTBudget{}, true, err
-	}
-	budget, err := policy.probe(ctx)
-	if err != nil {
-		return telemetry.RESTBudget{}, true, policy.monitorError("recovery_probe", err)
-	}
-	return policy.restBudget(budget), true, nil
-}
-
-func workerGitHubPolicyName(policy workerGitHubPolicy) string {
+func PolicyName(policy Policy) string {
 	if policy.CredentialMode != "" {
 		return string(policy.CredentialMode)
 	}
 	if policy.Enabled {
-		return string(workerGitHubCredentialUnclassified)
+		return string(CredentialUnclassified)
 	}
-	return string(workerGitHubCredentialDisabled)
+	return string(CredentialDisabled)
 }
 
-func mergeAgentRateLimits(current *telemetry.RateLimits, incoming *telemetry.RateLimits) *telemetry.RateLimits {
+func MergeRateLimits(current *telemetry.RateLimits, incoming *telemetry.RateLimits) *telemetry.RateLimits {
 	if incoming == nil {
 		return current
 	}
 	if current == nil {
 		cloned := *incoming
-		cloned.GitHubRESTBudgets = mergeAgentRESTBudgets(nil, incoming.GitHubRESTBudgets)
+		cloned.GitHubRESTBudgets = mergeRESTBudgets(nil, incoming.GitHubRESTBudgets)
 		return &cloned
 	}
 	merged := *current
@@ -271,7 +298,7 @@ func mergeAgentRateLimits(current *telemetry.RateLimits, incoming *telemetry.Rat
 	if incoming.GitHubREST != nil {
 		merged.GitHubREST = incoming.GitHubREST
 	}
-	merged.GitHubRESTBudgets = mergeAgentRESTBudgets(current.GitHubRESTBudgets, incoming.GitHubRESTBudgets)
+	merged.GitHubRESTBudgets = mergeRESTBudgets(current.GitHubRESTBudgets, incoming.GitHubRESTBudgets)
 	if incoming.GraphQLCost != nil {
 		merged.GraphQLCost = incoming.GraphQLCost
 	}
@@ -281,7 +308,7 @@ func mergeAgentRateLimits(current *telemetry.RateLimits, incoming *telemetry.Rat
 	return &merged
 }
 
-func mergeAgentRESTBudgets(current []telemetry.RESTBudget, incoming []telemetry.RESTBudget) []telemetry.RESTBudget {
+func mergeRESTBudgets(current []telemetry.RESTBudget, incoming []telemetry.RESTBudget) []telemetry.RESTBudget {
 	budgets := make(map[string]telemetry.RESTBudget, len(current)+len(incoming))
 	for _, budget := range append(append([]telemetry.RESTBudget(nil), current...), incoming...) {
 		consumer := strings.TrimSpace(budget.Consumer)
@@ -306,7 +333,7 @@ func mergeAgentRESTBudgets(current []telemetry.RESTBudget, incoming []telemetry.
 	return out
 }
 
-func newWorkerGitHubPolicy(ctx context.Context, cfg config.Config, projectID string, issueIdentifier string, lookupEnv func(string) string, resolveGHAuthToken workerGitHubTokenResolver, httpClient workerGitHubHTTPClient, logger *slog.Logger) (workerGitHubPolicy, error) {
+func NewPolicy(ctx context.Context, cfg config.Config, projectID string, issueIdentifier string, lookupEnv func(string) string, resolveGHAuthToken TokenResolver, httpClient HTTPClient, logger *slog.Logger) (Policy, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -314,7 +341,7 @@ func newWorkerGitHubPolicy(ctx context.Context, cfg config.Config, projectID str
 		lookupEnv = os.Getenv
 	}
 	if resolveGHAuthToken == nil {
-		resolveGHAuthToken = defaultWorkerGitHubToken
+		resolveGHAuthToken = DefaultToken
 	}
 	if httpClient == nil {
 		httpClient = http.DefaultClient
@@ -325,8 +352,8 @@ func newWorkerGitHubPolicy(ctx context.Context, cfg config.Config, projectID str
 
 	rawWorkerToken := strings.TrimSpace(cfg.Worker.GitHubToken)
 	if rawWorkerToken == "" {
-		return workerGitHubPolicy{
-			CredentialMode:    workerGitHubCredentialDisabled,
+		return Policy{
+			CredentialMode:    CredentialDisabled,
 			MinRemaining:      int64(cfg.Worker.GitHubRESTMinReserve),
 			OrchestratorFloor: int64(cfg.Tracker.GitHubRESTMinReserve),
 			PollInterval:      time.Duration(cfg.Worker.GitHubRESTPollIntervalMS) * time.Millisecond,
@@ -337,32 +364,32 @@ func newWorkerGitHubPolicy(ctx context.Context, cfg config.Config, projectID str
 		}, nil
 	}
 
-	workerToken, err := resolveWorkerGitHubSecret(ctx, rawWorkerToken, lookupEnv, resolveGHAuthToken, workerGitHubTokenResolutionOptions{
+	workerToken, err := ResolveSecret(ctx, rawWorkerToken, lookupEnv, resolveGHAuthToken, TokenResolutionOptions{
 		Timeout: time.Duration(cfg.Worker.GitHubTokenResolutionTimeoutMS) * time.Millisecond,
 	})
 	if err != nil {
-		return workerGitHubPolicy{}, err
+		return Policy{}, err
 	}
 	orchestratorCredential := ""
 	if cfg.Tracker.Kind == config.TrackerGitHub {
 		orchestratorCredential = cfg.Tracker.APIKey
 	}
-	orchestratorToken, err := resolveWorkerGitHubSecretReference(strings.TrimSpace(orchestratorCredential), lookupEnv)
+	orchestratorToken, err := ResolveSecretReference(strings.TrimSpace(orchestratorCredential), lookupEnv)
 	if err != nil {
-		return workerGitHubPolicy{}, fmt.Errorf("resolve orchestrator github credential for worker isolation: %w", err)
+		return Policy{}, fmt.Errorf("resolve orchestrator github credential for worker isolation: %w", err)
 	}
-	rateLimitURL, graphQLURL, endpointIdentity, err := workerGitHubEndpoints(cfg)
+	rateLimitURL, graphQLURL, endpointIdentity, err := Endpoints(cfg)
 	if err != nil {
-		return workerGitHubPolicy{}, err
+		return Policy{}, err
 	}
 	sum := sha256.Sum256([]byte(endpointIdentity + "\x00" + workerToken))
-	credentialMode := workerGitHubCredentialUnclassified
+	credentialMode := CredentialUnclassified
 	if orchestratorToken != "" && workerToken == orchestratorToken {
-		credentialMode = workerGitHubCredentialShared
+		credentialMode = CredentialShared
 	} else if orchestratorToken == "" {
-		credentialMode = workerGitHubCredentialDistinct
+		credentialMode = CredentialDistinct
 	}
-	return workerGitHubPolicy{
+	return Policy{
 		Enabled:            true,
 		CredentialMode:     credentialMode,
 		Token:              workerToken,
@@ -374,50 +401,50 @@ func newWorkerGitHubPolicy(ctx context.Context, cfg config.Config, projectID str
 		OrchestratorFloor:  int64(cfg.Tracker.GitHubRESTMinReserve),
 		PollInterval:       time.Duration(cfg.Worker.GitHubRESTPollIntervalMS) * time.Millisecond,
 		HTTPClient:         httpClient,
-		ProbeContext:       withWorkerGitHubProbeTimeout,
+		ProbeContext:       withProbeTimeout,
 		Logger:             logger,
 		ProjectID:          strings.TrimSpace(projectID),
 		IssueIdentifier:    strings.TrimSpace(issueIdentifier),
 	}, nil
 }
 
-func withWorkerGitHubProbeTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(ctx, workerGitHubProbeTimeout)
+func withProbeTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, probeTimeout)
 }
 
-func resolveWorkerGitHubSecret(
+func ResolveSecret(
 	ctx context.Context,
 	value string,
 	lookupEnv func(string) string,
-	resolveGHAuthToken workerGitHubTokenResolver,
-	options workerGitHubTokenResolutionOptions,
+	resolveGHAuthToken TokenResolver,
+	options TokenResolutionOptions,
 ) (string, error) {
 	value = strings.TrimSpace(value)
 	if value == "" {
 		return "", nil
 	}
 	if config.IsGitHubTokenSentinel(value) {
-		return resolveWorkerGitHubToken(ctx, resolveGHAuthToken, options)
+		return ResolveToken(ctx, resolveGHAuthToken, options)
 	}
-	return resolveWorkerGitHubSecretReference(value, lookupEnv)
+	return ResolveSecretReference(value, lookupEnv)
 }
 
-func resolveWorkerGitHubToken(
+func ResolveToken(
 	ctx context.Context,
-	resolve workerGitHubTokenResolver,
-	options workerGitHubTokenResolutionOptions,
+	resolve TokenResolver,
+	options TokenResolutionOptions,
 ) (string, error) {
 	if options.Timeout <= 0 {
-		options.Timeout = workerGitHubTokenResolutionDefaultTimeout
+		options.Timeout = TokenResolutionDefaultTimeout
 	}
 	if options.MaxAttempts <= 0 {
-		options.MaxAttempts = workerGitHubTokenResolutionDefaultAttempts
+		options.MaxAttempts = TokenResolutionDefaultAttempts
 	}
 	if options.RetryBackoff <= 0 {
-		options.RetryBackoff = workerGitHubTokenResolutionDefaultRetryDelay
+		options.RetryBackoff = TokenResolutionDefaultRetryDelay
 	}
 	if options.Sleep == nil {
-		options.Sleep = sleepWorkerGitHubTokenResolution
+		options.Sleep = sleepTokenResolution
 	}
 	var lastErr error
 	for attempt := 1; attempt <= options.MaxAttempts; attempt++ {
@@ -449,14 +476,14 @@ func resolveWorkerGitHubToken(
 			return "", err
 		}
 	}
-	return "", &WorkerGitHubTokenResolutionError{
+	return "", &TokenResolutionError{
 		Attempts: options.MaxAttempts,
 		Timeout:  options.Timeout,
 		Err:      lastErr,
 	}
 }
 
-func sleepWorkerGitHubTokenResolution(ctx context.Context, delay time.Duration) error {
+func sleepTokenResolution(ctx context.Context, delay time.Duration) error {
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	select {
@@ -467,13 +494,13 @@ func sleepWorkerGitHubTokenResolution(ctx context.Context, delay time.Duration) 
 	}
 }
 
-func resolveWorkerGitHubSecretReference(value string, lookupEnv func(string) string) (string, error) {
+func ResolveSecretReference(value string, lookupEnv func(string) string) (string, error) {
 	value = strings.TrimSpace(value)
 	if value == "" {
 		return "", nil
 	}
 	name, referenced := strings.CutPrefix(value, "$")
-	if !referenced || !workerGitHubEnvNamePattern.MatchString(name) {
+	if !referenced || !envNamePattern.MatchString(name) {
 		return value, nil
 	}
 	resolved := strings.TrimSpace(lookupEnv(name))
@@ -483,13 +510,13 @@ func resolveWorkerGitHubSecretReference(value string, lookupEnv func(string) str
 	return resolved, nil
 }
 
-func defaultWorkerGitHubToken(ctx context.Context) (string, error) {
+func DefaultToken(ctx context.Context) (string, error) {
 	path, err := exec.LookPath("gh")
 	if err != nil {
 		return "", errors.New("gh was not found on PATH")
 	}
 	cmd := exec.CommandContext(ctx, path, "auth", "token") // #nosec G204 -- gh path is PATH-resolved and arguments are fixed.
-	cmd.Env = hostGitHubCLIEnviron()
+	cmd.Env = HostCLIEnviron()
 	output, err := commandshell.CommandOutput(ctx, cmd, true)
 	if ctx.Err() != nil {
 		return "", ctx.Err()
@@ -507,54 +534,54 @@ func defaultWorkerGitHubToken(ctx context.Context) (string, error) {
 	return token, nil
 }
 
-var hostGitHubCLIVariables = []string{"GH_CONFIG_DIR", "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"}
+var hostCLIVariables = []string{"GH_CONFIG_DIR", "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"}
 
-var hostGitHubCLI struct {
+var hostCLI struct {
 	mu       sync.Mutex
 	captured bool
 	values   map[string]*string
 }
 
-func captureHostGitHubCLIEnvironment() {
-	hostGitHubCLI.mu.Lock()
-	defer hostGitHubCLI.mu.Unlock()
-	if hostGitHubCLI.captured {
+func CaptureHostCLIEnvironment() {
+	hostCLI.mu.Lock()
+	defer hostCLI.mu.Unlock()
+	if hostCLI.captured {
 		return
 	}
-	hostGitHubCLI.values = make(map[string]*string, len(hostGitHubCLIVariables))
-	for _, name := range hostGitHubCLIVariables {
+	hostCLI.values = make(map[string]*string, len(hostCLIVariables))
+	for _, name := range hostCLIVariables {
 		if value, ok := os.LookupEnv(name); ok {
-			hostGitHubCLI.values[name] = &value
+			hostCLI.values[name] = &value
 		} else {
-			hostGitHubCLI.values[name] = nil
+			hostCLI.values[name] = nil
 		}
 	}
-	hostGitHubCLI.captured = true
+	hostCLI.captured = true
 }
 
-func hostGitHubCLIEnviron() []string {
-	hostGitHubCLI.mu.Lock()
-	defer hostGitHubCLI.mu.Unlock()
+func HostCLIEnviron() []string {
+	hostCLI.mu.Lock()
+	defer hostCLI.mu.Unlock()
 	environ := os.Environ()
-	if !hostGitHubCLI.captured {
+	if !hostCLI.captured {
 		return environ
 	}
 	result := make([]string, 0, len(environ))
 	for _, entry := range environ {
 		name, _, _ := strings.Cut(entry, "=")
-		if _, overridden := hostGitHubCLI.values[name]; !overridden {
+		if _, overridden := hostCLI.values[name]; !overridden {
 			result = append(result, entry)
 		}
 	}
-	for _, name := range hostGitHubCLIVariables {
-		if value := hostGitHubCLI.values[name]; value != nil {
+	for _, name := range hostCLIVariables {
+		if value := hostCLI.values[name]; value != nil {
 			result = append(result, name+"="+*value)
 		}
 	}
 	return result
 }
 
-func workerGitHubEndpoints(cfg config.Config) (string, string, string, error) {
+func Endpoints(cfg config.Config) (string, string, string, error) {
 	graphQLEndpoint := ""
 	if cfg.Tracker.Kind == config.TrackerGitHub {
 		graphQLEndpoint = strings.TrimSpace(cfg.Tracker.Endpoint)
@@ -576,16 +603,16 @@ func workerGitHubEndpoints(cfg config.Config) (string, string, string, error) {
 	return rateLimitURL, graphQLURL, endpointIdentity, nil
 }
 
-func configureWorkerGitHubEnvironment(request *AgentTurnRequest) error {
-	if request == nil || strings.TrimSpace(request.TempDir) == "" {
+func ConfigureEnvironment(tempDir string, env *procgroup.Environment, policy Policy) error {
+	if env == nil || strings.TrimSpace(tempDir) == "" {
 		return nil
 	}
-	configDir := filepath.Join(request.TempDir, "github-cli")
+	configDir := filepath.Join(tempDir, "github-cli")
 	if err := os.MkdirAll(configDir, 0o700); err != nil {
 		return fmt.Errorf("create worker github config directory: %w", err)
 	}
-	variables := make(map[string]string, len(request.Environment.Variables)+5)
-	for key, value := range request.Environment.Variables {
+	variables := make(map[string]string, len(env.Variables)+5)
+	for key, value := range env.Variables {
 		variables[key] = value
 	}
 	variables["GH_CONFIG_DIR"] = configDir
@@ -594,18 +621,18 @@ func configureWorkerGitHubEnvironment(request *AgentTurnRequest) error {
 	variables["GITHUB_TOKEN"] = ""
 	variables["GH_ENTERPRISE_TOKEN"] = ""
 	variables["GITHUB_ENTERPRISE_TOKEN"] = ""
-	request.Environment.Variables = variables
+	env.Variables = variables
 	hostsPath := filepath.Join(configDir, "hosts.yml")
-	if request.workerGitHub.Token == "" {
+	if policy.Token == "" {
 		if err := os.Remove(hostsPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("remove worker github credentials: %w", err)
 		}
 		return nil
 	}
 	// JSON is valid YAML and quotes credentials and host names without interpolation.
-	hosts := map[string]map[string]string{request.workerGitHub.cliHost(): {
-		"oauth_token":  request.workerGitHub.Token,
-		"user":         request.workerGitHub.Principal.Login,
+	hosts := map[string]map[string]string{policy.cliHost(): {
+		"oauth_token":  policy.Token,
+		"user":         policy.Principal.Login,
 		"git_protocol": "https",
 	}}
 	data, err := json.Marshal(hosts)
@@ -618,7 +645,7 @@ func configureWorkerGitHubEnvironment(request *AgentTurnRequest) error {
 	return nil
 }
 
-func (p workerGitHubPolicy) cliHost() string {
+func (p Policy) cliHost() string {
 	endpoint, err := url.Parse(p.GraphQLURL)
 	if err != nil || endpoint.Host == "" || endpoint.Host == "api.github.com" {
 		return "github.com"
@@ -628,11 +655,11 @@ func (p workerGitHubPolicy) cliHost() string {
 
 // Verify the file handoff without a network request or token-bearing diagnostics.
 // API validity is already checked by the worker credential policy.
-func (p workerGitHubPolicy) verifyCLIAuthentication(ctx context.Context, environment procgroup.Environment) error {
+func (p Policy) verifyCLIAuthentication(ctx context.Context, environment procgroup.Environment) error {
 	if p.Token == "" {
 		return nil
 	}
-	probeCtx, cancel := context.WithTimeout(ctx, workerGitHubProbeTimeout)
+	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(probeCtx, "gh", "auth", "token", "--hostname", p.cliHost()) // #nosec G204 -- fixed executable/subcommand; configured host is a separate flag value, never shell code.
 	procgroup.SetEnvironment(cmd, environment)
@@ -643,21 +670,8 @@ func (p workerGitHubPolicy) verifyCLIAuthentication(ctx context.Context, environ
 	return nil
 }
 
-func (r *Runner) agentPreflightError(preflightErr, cleanupErr error) error {
-	if cleanupErr == nil {
-		return preflightErr
-	}
-	// Cleanup failures belong to the instance. Keep the preceding error in
-	// logs only: joining it or embedding its message can classify the cleanup
-	// failure as issue configuration in the orchestrator.
-	if preflightErr != nil {
-		r.logger.Warn("agent preflight failed before scratch cleanup", "error", preflightErr, "cleanup_error", cleanupErr)
-	}
-	return cleanupErr
-}
-
-func prepareAgentProcessRequest(ctx context.Context, process AgentProcessRequest, policy workerGitHubPolicy) (AgentProcessRequest, func() error, error) {
-	tempDir, err := workspace.PrepareWorkerScratch(ctx, process.Workspace)
+func PrepareProcessEnvironment(ctx context.Context, workspacePath string, env procgroup.Environment, policy Policy) (string, procgroup.Environment, func() error, error) {
+	tempDir, err := workspace.PrepareWorkerScratch(ctx, workspacePath)
 	var owner workspace.ValidationProcessOwner
 	if workspace.AttemptWorkspaceFromContext(ctx).Key() == "" {
 		owner = workspace.ValidationProcessOwnerFromContext(ctx)
@@ -667,10 +681,10 @@ func prepareAgentProcessRequest(ctx context.Context, process AgentProcessRequest
 		cleanupCtx := context.WithoutCancel(ctx)
 		var cleanupErr error
 		if reservation != nil {
-			_, cleanupErr = workspace.ReapWorkerArtifactPathProcesses(cleanupCtx, process.Workspace, tempDir, procgroup.DefaultTerminationGrace)
+			_, cleanupErr = workspace.ReapWorkerArtifactPathProcesses(cleanupCtx, workspacePath, tempDir, procgroup.DefaultTerminationGrace)
 		}
 		if cleanupErr == nil {
-			cleanupErr = workspace.CleanupWorkerScratch(cleanupCtx, process.Workspace, tempDir)
+			cleanupErr = workspace.CleanupWorkerScratch(cleanupCtx, workspacePath, tempDir)
 		}
 		var finishErr error
 		if reservation != nil {
@@ -692,40 +706,33 @@ func prepareAgentProcessRequest(ctx context.Context, process AgentProcessRequest
 		}
 	}
 	if err != nil {
-		return AgentProcessRequest{}, nil, fmt.Errorf("prepare agent preflight scratch: %w", err)
+		return "", procgroup.Environment{}, nil, fmt.Errorf("prepare agent preflight scratch: %w", err)
 	}
 	if owner != nil {
-		reservation, err = owner(ctx, workspace.Info{Path: process.Workspace}, workspace.Issue{}, tempDir)
+		reservation, err = owner(ctx, workspace.Info{Path: workspacePath}, workspace.Issue{}, tempDir)
 		if err == nil {
-			if reserver, ok := reservation.(interface{ reserveScratch(context.Context) error }); ok {
-				err = reserver.reserveScratch(ctx)
+			if reserver, ok := reservation.(interface{ ReserveScratch(context.Context) error }); ok {
+				err = reserver.ReserveScratch(ctx)
 			}
 		}
 		if err != nil {
-			return AgentProcessRequest{}, nil, errors.Join(fmt.Errorf("reserve agent preflight scratch: %w", err), cleanup())
+			return "", procgroup.Environment{}, nil, errors.Join(fmt.Errorf("reserve agent preflight scratch: %w", err), cleanup())
 		}
 	}
-	turn := AgentTurnRequest{
-		TempDir:      tempDir,
-		Environment:  process.Environment,
-		workerGitHub: policy,
+	if err := ConfigureEnvironment(tempDir, &env, policy); err != nil {
+		return "", procgroup.Environment{}, nil, errors.Join(fmt.Errorf("prepare agent preflight github environment: %w", err), cleanup())
 	}
-	if err := configureWorkerGitHubEnvironment(&turn); err != nil {
-		return AgentProcessRequest{}, nil, errors.Join(fmt.Errorf("prepare agent preflight github environment: %w", err), cleanup())
+	if err := policy.verifyCLIAuthentication(ctx, env); err != nil {
+		return "", procgroup.Environment{}, nil, errors.Join(err, cleanup())
 	}
-	if err := policy.verifyCLIAuthentication(ctx, turn.Environment); err != nil {
-		return AgentProcessRequest{}, nil, errors.Join(err, cleanup())
-	}
-	process.TempDir = tempDir
-	process.Environment = turn.Environment
-	return process, cleanup, nil
+	return tempDir, env, cleanup, nil
 }
 
-func startWorkerGitHubGovernor(ctx context.Context, policy workerGitHubPolicy, onUpdate AgentUpdateHandler) (context.Context, func() error, error) {
+func StartGovernor(ctx context.Context, policy Policy, onRateLimits func(*telemetry.RateLimits) error) (context.Context, func() error, error) {
 	if !policy.Enabled {
 		return ctx, func() error { return nil }, nil
 	}
-	classified, err := policy.classifyCredential(ctx)
+	classified, err := policy.ClassifyCredential(ctx)
 	if err != nil {
 		return ctx, func() error { return nil }, err
 	}
@@ -734,7 +741,7 @@ func startWorkerGitHubGovernor(ctx context.Context, policy workerGitHubPolicy, o
 	if err != nil {
 		policy.logProbeFailure("launch_probe", err)
 	} else {
-		if err := policy.observe(budget, onUpdate); err != nil {
+		if err := policy.observe(budget, onRateLimits); err != nil {
 			policy.logProbeFailure("launch_observation", err)
 		}
 		if err := policy.reserveError(budget); err != nil {
@@ -770,7 +777,7 @@ func startWorkerGitHubGovernor(ctx context.Context, policy workerGitHubPolicy, o
 					}
 					continue
 				}
-				if observeErr := policy.observe(budget, onUpdate); observeErr != nil {
+				if observeErr := policy.observe(budget, onRateLimits); observeErr != nil {
 					policy.logProbeFailure("periodic_observation", observeErr)
 				}
 				if reserveErr := policy.reserveError(budget); reserveErr != nil {
@@ -785,7 +792,7 @@ func startWorkerGitHubGovernor(ctx context.Context, policy workerGitHubPolicy, o
 		cause := context.Cause(governedCtx)
 		cancel(context.Canceled)
 		<-done
-		if errors.Is(cause, ErrWorkerGitHubRESTReserved) {
+		if errors.Is(cause, ErrRESTReserved) {
 			return cause
 		}
 		return nil
@@ -793,7 +800,7 @@ func startWorkerGitHubGovernor(ctx context.Context, policy workerGitHubPolicy, o
 	return governedCtx, stop, nil
 }
 
-func (p workerGitHubPolicy) logProbeFailure(operation string, err error) {
+func (p Policy) logProbeFailure(operation string, err error) {
 	if p.Logger == nil {
 		return
 	}
@@ -806,51 +813,51 @@ func (p workerGitHubPolicy) logProbeFailure(operation string, err error) {
 	)
 }
 
-func (p workerGitHubPolicy) classifyCredential(ctx context.Context) (workerGitHubPolicy, error) {
+func (p Policy) ClassifyCredential(ctx context.Context) (Policy, error) {
 	if !p.Enabled {
-		p.CredentialMode = workerGitHubCredentialDisabled
+		p.CredentialMode = CredentialDisabled
 		return p, nil
 	}
 	if p.CredentialMode == "" {
-		p.CredentialMode = workerGitHubCredentialUnclassified
+		p.CredentialMode = CredentialUnclassified
 	}
 	if p.PrincipalID <= 0 || strings.TrimSpace(p.Principal.Login) == "" {
 		principalID, principal, err := p.authenticatedPrincipal(ctx, p.Token)
 		if err != nil {
 			if ctx.Err() != nil {
-				return workerGitHubPolicy{}, ctx.Err()
+				return Policy{}, ctx.Err()
 			}
-			return workerGitHubPolicy{}, p.monitorError("credential_classification_worker", err)
+			return Policy{}, p.monitorError("credential_classification_worker", err)
 		}
 		p.PrincipalID = principalID
 		p.Principal = principal
 	}
-	if p.CredentialMode == workerGitHubCredentialUnclassified && strings.TrimSpace(p.OrchestratorToken) == "" {
-		p.CredentialMode = workerGitHubCredentialDistinct
+	if p.CredentialMode == CredentialUnclassified && strings.TrimSpace(p.OrchestratorToken) == "" {
+		p.CredentialMode = CredentialDistinct
 	}
-	if p.CredentialMode == workerGitHubCredentialUnclassified {
+	if p.CredentialMode == CredentialUnclassified {
 		orchestratorID, _, err := p.authenticatedPrincipal(ctx, p.OrchestratorToken)
 		if err != nil {
 			if ctx.Err() != nil {
-				return workerGitHubPolicy{}, ctx.Err()
+				return Policy{}, ctx.Err()
 			}
-			return workerGitHubPolicy{}, p.monitorError("credential_classification_orchestrator", err)
+			return Policy{}, p.monitorError("credential_classification_orchestrator", err)
 		}
 		if p.PrincipalID == orchestratorID {
-			p.CredentialMode = workerGitHubCredentialShared
+			p.CredentialMode = CredentialShared
 		} else {
-			p.CredentialMode = workerGitHubCredentialDistinct
+			p.CredentialMode = CredentialDistinct
 		}
 	}
 	return p.validateSharedCredential()
 }
 
-func (p workerGitHubPolicy) validateSharedCredential() (workerGitHubPolicy, error) {
-	if p.CredentialMode != workerGitHubCredentialShared {
+func (p Policy) validateSharedCredential() (Policy, error) {
+	if p.CredentialMode != CredentialShared {
 		return p, nil
 	}
 	if p.MinRemaining <= p.OrchestratorFloor {
-		return workerGitHubPolicy{}, fmt.Errorf("%w: worker reserve=%d orchestrator floor=%d", ErrWorkerGitHubSharedReserve, p.MinRemaining, p.OrchestratorFloor)
+		return Policy{}, fmt.Errorf("%w: worker reserve=%d orchestrator floor=%d", ErrSharedReserve, p.MinRemaining, p.OrchestratorFloor)
 	}
 	if !p.classificationLogged {
 		if p.Logger == nil {
@@ -871,7 +878,7 @@ func (p workerGitHubPolicy) validateSharedCredential() (workerGitHubPolicy, erro
 	return p, nil
 }
 
-func (p workerGitHubPolicy) authenticatedPrincipal(ctx context.Context, token string) (int64, connector.IssueActor, error) {
+func (p Policy) authenticatedPrincipal(ctx context.Context, token string) (int64, connector.IssueActor, error) {
 	client, err := githubconnector.NewClient(githubconnector.ClientConfig{
 		Endpoint:    p.GraphQLURL,
 		Project:     "worker",
@@ -902,7 +909,7 @@ func (p workerGitHubPolicy) authenticatedPrincipal(ctx context.Context, token st
 		if errors.As(err, &statusErr) && statusErr.RetryAfter > 0 {
 			delay = statusErr.RetryAfter
 		}
-		if err := sleepWorkerGitHubTokenResolution(ctx, delay); err != nil {
+		if err := sleepTokenResolution(ctx, delay); err != nil {
 			return 0, connector.IssueActor{}, err
 		}
 	}
@@ -918,12 +925,12 @@ func (p workerGitHubPolicy) authenticatedPrincipal(ctx context.Context, token st
 	}, nil
 }
 
-func (p workerGitHubPolicy) probe(ctx context.Context) (workerGitHubBudget, error) {
+func (p Policy) probe(ctx context.Context) (budgetSnapshot, error) {
 	ctx, cancel := p.probeContext(ctx)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.RateLimitURL, nil)
 	if err != nil {
-		return workerGitHubBudget{}, err
+		return budgetSnapshot{}, err
 	}
 	req.Header.Set("Authorization", "Bearer "+p.Token)
 	req.Header.Set("Accept", "application/vnd.github+json")
@@ -931,15 +938,15 @@ func (p workerGitHubPolicy) probe(ctx context.Context) (workerGitHubBudget, erro
 	req.Header.Set("User-Agent", "detent-worker-github-governor")
 	resp, err := p.HTTPClient.Do(req)
 	if err != nil {
-		return workerGitHubBudget{}, err
+		return budgetSnapshot{}, err
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, workerGitHubRateLimitBodyMaxBytes))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, rateLimitBodyMaxBytes))
 	if err != nil {
-		return workerGitHubBudget{}, err
+		return budgetSnapshot{}, err
 	}
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return workerGitHubBudget{}, fmt.Errorf("github rate limit probe returned HTTP %d", resp.StatusCode)
+		return budgetSnapshot{}, fmt.Errorf("github rate limit probe returned HTTP %d", resp.StatusCode)
 	}
 	var payload struct {
 		Resources struct {
@@ -952,12 +959,12 @@ func (p workerGitHubPolicy) probe(ctx context.Context) (workerGitHubBudget, erro
 		} `json:"resources"`
 	}
 	if err := json.Unmarshal(raw, &payload); err != nil {
-		return workerGitHubBudget{}, fmt.Errorf("decode github rate limit probe: %w", err)
+		return budgetSnapshot{}, fmt.Errorf("decode github rate limit probe: %w", err)
 	}
 	if payload.Resources.Core.Limit <= 0 {
-		return workerGitHubBudget{}, errors.New("github rate limit probe omitted the core budget")
+		return budgetSnapshot{}, errors.New("github rate limit probe omitted the core budget")
 	}
-	return workerGitHubBudget{
+	return budgetSnapshot{
 		Limit:      payload.Resources.Core.Limit,
 		Used:       payload.Resources.Core.Used,
 		Remaining:  payload.Resources.Core.Remaining,
@@ -966,51 +973,50 @@ func (p workerGitHubPolicy) probe(ctx context.Context) (workerGitHubBudget, erro
 	}, nil
 }
 
-func (p workerGitHubPolicy) probeContext(ctx context.Context) (context.Context, context.CancelFunc) {
+func (p Policy) probeContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	if p.ProbeContext != nil {
 		return p.ProbeContext(ctx)
 	}
-	return withWorkerGitHubProbeTimeout(ctx)
+	return withProbeTimeout(ctx)
 }
 
-func (p workerGitHubPolicy) observe(budget workerGitHubBudget, onUpdate AgentUpdateHandler) error {
+func (p Policy) observe(budget budgetSnapshot, onRateLimits func(*telemetry.RateLimits) error) error {
 	consumer := telemetry.RESTConsumerWorker
 	usageAttribution := "worker"
-	if p.CredentialMode == workerGitHubCredentialShared {
+	if p.CredentialMode == CredentialShared {
 		consumer = telemetry.RESTConsumerSharedPool
 		usageAttribution = "indeterminate"
 	}
-	p.Logger.Info(
-		"github rest budget summary",
-		"consumer", consumer,
-		"project_id", p.ProjectID,
-		"issue_identifier", p.IssueIdentifier,
-		"credential_identity", p.CredentialIdentity,
-		"remaining", budget.Remaining,
-		"used", budget.Used,
-		"limit", budget.Limit,
-		"reserve", p.MinRemaining,
-		"usage_attribution", usageAttribution,
-		"reset_at", budget.ResetAt,
-	)
-	if onUpdate == nil {
+	if p.Logger != nil {
+		p.Logger.Info(
+			"github rest budget summary",
+			"consumer", consumer,
+			"project_id", p.ProjectID,
+			"issue_identifier", p.IssueIdentifier,
+			"credential_identity", p.CredentialIdentity,
+			"remaining", budget.Remaining,
+			"used", budget.Used,
+			"limit", budget.Limit,
+			"reserve", p.MinRemaining,
+			"usage_attribution", usageAttribution,
+			"reset_at", budget.ResetAt,
+		)
+	}
+	if onRateLimits == nil {
 		return nil
 	}
-	return onUpdate(AgentUpdate{
-		Type:       AgentUpdateRateLimits,
-		RateLimits: &telemetry.RateLimits{GitHubRESTBudgets: []telemetry.RESTBudget{p.restBudget(budget)}},
-	})
+	return onRateLimits(&telemetry.RateLimits{GitHubRESTBudgets: []telemetry.RESTBudget{p.restBudget(budget)}})
 }
 
-func (p workerGitHubPolicy) restBudget(budget workerGitHubBudget) telemetry.RESTBudget {
+func (p Policy) restBudget(budget budgetSnapshot) telemetry.RESTBudget {
 	resetAt := budget.ResetAt
 	observedAt := budget.ObservedAt
 	endpointFamily := "worker credential"
-	if p.CredentialMode == workerGitHubCredentialShared {
+	if p.CredentialMode == CredentialShared {
 		endpointFamily = "shared credential pool"
 	}
 	return telemetry.RESTBudget{
-		Consumer:            p.budgetConsumer(),
+		Consumer:            p.BudgetConsumer(),
 		CredentialIdentity:  p.CredentialIdentity,
 		EndpointFamily:      endpointFamily,
 		Resource:            "core",
@@ -1023,26 +1029,28 @@ func (p workerGitHubPolicy) restBudget(budget workerGitHubBudget) telemetry.REST
 	}
 }
 
-func (p workerGitHubPolicy) reserveError(budget workerGitHubBudget) error {
+func (p Policy) reserveError(budget budgetSnapshot) error {
 	if p.MinRemaining <= 0 || budget.Remaining > p.MinRemaining {
 		return nil
 	}
-	p.Logger.Warn(
-		"worker github rest budget reached reserved headroom",
-		"consumer", p.budgetConsumer(),
-		"project_id", p.ProjectID,
-		"issue_identifier", p.IssueIdentifier,
-		"credential_identity", p.CredentialIdentity,
-		"remaining", budget.Remaining,
-		"worker_reserved_headroom", p.MinRemaining,
-		"orchestrator_dispatch_floor", p.OrchestratorFloor,
-		"limit", budget.Limit,
-		"reset_at", budget.ResetAt,
-	)
+	if p.Logger != nil {
+		p.Logger.Warn(
+			"worker github rest budget reached reserved headroom",
+			"consumer", p.BudgetConsumer(),
+			"project_id", p.ProjectID,
+			"issue_identifier", p.IssueIdentifier,
+			"credential_identity", p.CredentialIdentity,
+			"remaining", budget.Remaining,
+			"worker_reserved_headroom", p.MinRemaining,
+			"orchestrator_dispatch_floor", p.OrchestratorFloor,
+			"limit", budget.Limit,
+			"reset_at", budget.ResetAt,
+		)
+	}
 	return fmt.Errorf(
 		"%w: consumer=%s credential_identity=%s remaining=%s reserve=%s reset_at=%s",
-		ErrWorkerGitHubRESTReserved,
-		p.budgetConsumer(),
+		ErrRESTReserved,
+		p.BudgetConsumer(),
 		p.CredentialIdentity,
 		strconv.FormatInt(budget.Remaining, 10),
 		strconv.FormatInt(p.MinRemaining, 10),
@@ -1050,17 +1058,17 @@ func (p workerGitHubPolicy) reserveError(budget workerGitHubBudget) error {
 	)
 }
 
-func (p workerGitHubPolicy) budgetConsumer() string {
-	if p.CredentialMode == workerGitHubCredentialShared {
+func (p Policy) BudgetConsumer() string {
+	if p.CredentialMode == CredentialShared {
 		return telemetry.RESTConsumerSharedPool
 	}
 	return telemetry.RESTConsumerWorker
 }
 
-func (p workerGitHubPolicy) monitorError(operation string, err error) error {
-	return &WorkerGitHubBudgetMonitorError{
+func (p Policy) monitorError(operation string, err error) error {
+	return &BudgetMonitorError{
 		CredentialIdentity: strings.TrimSpace(p.CredentialIdentity),
-		Consumer:           p.budgetConsumer(),
+		Consumer:           p.BudgetConsumer(),
 		Operation:          strings.TrimSpace(operation),
 		Err:                err,
 	}

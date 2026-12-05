@@ -1,4 +1,4 @@
-package runner
+package workergithub
 
 import (
 	"encoding/json"
@@ -73,18 +73,18 @@ func TestWorkerGitCredentialHelperFollowsTokenHandoff(t *testing.T) {
 		{name: "worker token with host directory", token: "worker-token", hostConfigured: true, hostDir: "/configured/host gh", want: "!gh auth git-credential"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			hostGitHubCLI.mu.Lock()
-			captured, values := hostGitHubCLI.captured, hostGitHubCLI.values
-			hostGitHubCLI.captured = true
-			hostGitHubCLI.values = map[string]*string{"GH_CONFIG_DIR": nil}
+			hostCLI.mu.Lock()
+			captured, values := hostCLI.captured, hostCLI.values
+			hostCLI.captured = true
+			hostCLI.values = map[string]*string{"GH_CONFIG_DIR": nil}
 			if test.hostConfigured {
-				hostGitHubCLI.values["GH_CONFIG_DIR"] = &test.hostDir
+				hostCLI.values["GH_CONFIG_DIR"] = &test.hostDir
 			}
-			hostGitHubCLI.mu.Unlock()
+			hostCLI.mu.Unlock()
 			t.Cleanup(func() {
-				hostGitHubCLI.mu.Lock()
-				hostGitHubCLI.captured, hostGitHubCLI.values = captured, values
-				hostGitHubCLI.mu.Unlock()
+				hostCLI.mu.Lock()
+				hostCLI.captured, hostCLI.values = captured, values
+				hostCLI.mu.Unlock()
 			})
 			got := gitCredentialHelperEnvironment(test.token)
 			if got["GIT_CONFIG_VALUE_1"] != test.want || got["GIT_CONFIG_COUNT"] != "2" || got["GIT_CONFIG_KEY_0"] != "credential.helper" || got["GIT_CONFIG_KEY_1"] != "credential.helper" || got["GIT_CONFIG_VALUE_0"] != "" {
@@ -114,18 +114,18 @@ func TestPrepareSSHSourceConfiguresGitExecCredentialHelper(t *testing.T) {
 			for _, key := range []string{"GH_CONFIG_DIR", "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GIT_TERMINAL_PROMPT", "GIT_ASKPASS", "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0", "GIT_CONFIG_KEY_1", "GIT_CONFIG_VALUE_1"} {
 				t.Setenv(key, os.Getenv(key))
 			}
-			hostGitHubCLI.mu.Lock()
-			captured, values := hostGitHubCLI.captured, hostGitHubCLI.values
-			hostGitHubCLI.captured = true
-			hostGitHubCLI.values = map[string]*string{"GH_CONFIG_DIR": nil}
+			hostCLI.mu.Lock()
+			captured, values := hostCLI.captured, hostCLI.values
+			hostCLI.captured = true
+			hostCLI.values = map[string]*string{"GH_CONFIG_DIR": nil}
 			if tc.hostConfigured {
-				hostGitHubCLI.values["GH_CONFIG_DIR"] = &tc.hostDir
+				hostCLI.values["GH_CONFIG_DIR"] = &tc.hostDir
 			}
-			hostGitHubCLI.mu.Unlock()
+			hostCLI.mu.Unlock()
 			t.Cleanup(func() {
-				hostGitHubCLI.mu.Lock()
-				hostGitHubCLI.captured, hostGitHubCLI.values = captured, values
-				hostGitHubCLI.mu.Unlock()
+				hostCLI.mu.Lock()
+				hostCLI.captured, hostCLI.values = captured, values
+				hostCLI.mu.Unlock()
 			})
 
 			cfg := config.Default()

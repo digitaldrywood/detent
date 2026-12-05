@@ -1,4 +1,4 @@
-package runner
+package workergithub
 
 import (
 	"context"
@@ -20,16 +20,16 @@ import (
 // PrepareSSHSource uses the same private GitHub config as local agent turns.
 // The worker never writes a token to its persistent checkout or Git config.
 func PrepareSSHSource(ctx context.Context, cfg config.Config, workdir, repository, scratch string) error {
-	_, graphQL, _, err := workerGitHubEndpoints(cfg)
+	_, graphQL, _, err := Endpoints(cfg)
 	if err != nil {
 		return err
 	}
-	turn := AgentTurnRequest{TempDir: scratch, workerGitHub: workerGitHubPolicy{Token: cfg.Worker.GitHubToken, GraphQLURL: graphQL}}
-	if err := configureWorkerGitHubEnvironment(&turn); err != nil {
+	var env procgroup.Environment
+	if err := ConfigureEnvironment(scratch, &env, Policy{Token: cfg.Worker.GitHubToken, GraphQLURL: graphQL}); err != nil {
 		return err
 	}
-	captureHostGitHubCLIEnvironment()
-	for name, value := range turn.Environment.Variables {
+	CaptureHostCLIEnvironment()
+	for name, value := range env.Variables {
 		if err := os.Setenv(name, value); err != nil {
 			return err
 		}
@@ -64,7 +64,7 @@ func PrepareSSHSource(ctx context.Context, cfg config.Config, workdir, repositor
 	}
 	cmd := exec.CommandContext(ctx, "git", "clone", "--", strings.TrimRight(repository, "/")+".git", source) // #nosec G204 -- fixed executable/subcommand; validated HTTPS origin and source follow -- as separate arguments.
 	cmd.WaitDelay = time.Second
-	procgroup.SetEnvironment(cmd, procgroup.Environment{Variables: turn.Environment.Variables})
+	procgroup.SetEnvironment(cmd, procgroup.Environment{Variables: env.Variables})
 	// Clone diagnostics are intentionally omitted: transport URLs and credential
 	// helpers can include secrets. The failure stays instance-owned.
 	if err := commandshell.RunCommand(ctx, cmd); err != nil {
@@ -77,7 +77,7 @@ func gitCredentialHelperEnvironment(token string) map[string]string {
 	helper := "!gh auth git-credential"
 	if strings.TrimSpace(token) == "" {
 		helper = "!env -u GH_CONFIG_DIR gh auth git-credential"
-		for _, entry := range hostGitHubCLIEnviron() {
+		for _, entry := range HostCLIEnviron() {
 			if value, ok := strings.CutPrefix(entry, "GH_CONFIG_DIR="); ok {
 				helper = "!env GH_CONFIG_DIR='" + strings.ReplaceAll(value, "'", "'\\''") + "' gh auth git-credential"
 				break

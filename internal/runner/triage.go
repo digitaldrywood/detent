@@ -12,6 +12,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/runner/agentselect"
 	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
+	"github.com/digitaldrywood/detent/internal/runner/workergithub"
 	"github.com/digitaldrywood/detent/internal/serviceapi"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/toolcache"
@@ -60,7 +61,7 @@ func (r *Runner) runTriage(ctx context.Context, req RunRequest) (result RunResul
 		"GH_TOKEN": "", "GITHUB_TOKEN": "",
 		serviceapi.AddressEnvironment: "", serviceapi.TokenEnvironment: "", serviceapi.DispositionTokenEnvironment: "",
 	}, workspace.Info{Path: path}, runworkspace.Issue(r.projectID, req.Issue)))
-	process, cleanup, err := prepareAgentProcessRequest(ctx, AgentProcessRequest{Workspace: path, Environment: environment}, workerGitHubPolicy{})
+	process, cleanup, err := prepareAgentProcessRequest(ctx, AgentProcessRequest{Workspace: path, Environment: environment}, workergithub.Policy{})
 	if err != nil {
 		return result, err
 	}

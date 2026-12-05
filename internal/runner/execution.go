@@ -24,6 +24,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/runner/internal/runobserve"
 	"github.com/digitaldrywood/detent/internal/runner/phaserecovery"
 	"github.com/digitaldrywood/detent/internal/runner/prompt"
+	"github.com/digitaldrywood/detent/internal/runner/workergithub"
 	sessionmodel "github.com/digitaldrywood/detent/internal/runnersession/model"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -909,7 +910,7 @@ func (r *Runner) prepareExecutionCompletion(ctx context.Context, req RunRequest,
 					opts.GitHubClient = issue.Landing.GitHubClient
 				}
 				if opts.GitHubClient == nil {
-					client, _, err := r.nativeLandingGitHubClient(ctx, req, workerGitHubPolicy{})
+					client, _, err := r.nativeLandingGitHubClient(ctx, req, workergithub.Policy{})
 					if err != nil {
 						return opts, fmt.Errorf("prepare required GitHub PR; verify runner authentication and retry with retained source: %w", err)
 					}

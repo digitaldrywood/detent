@@ -39,6 +39,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/runner/phaserecovery"
 	"github.com/digitaldrywood/detent/internal/runner/remotecheck"
 	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
+	"github.com/digitaldrywood/detent/internal/runner/workergithub"
 	sessionmodel "github.com/digitaldrywood/detent/internal/runnersession/model"
 	"github.com/digitaldrywood/detent/internal/runtimeoutput"
 	"github.com/digitaldrywood/detent/internal/serviceapi"
@@ -1003,7 +1004,7 @@ func runAgentBackendTurnWithToolsUsingLimitPreservingScratch(
 			return AgentTurnResult{}, cleanupScratch, err
 		}
 	}
-	if err := configureWorkerGitHubEnvironment(&request); err != nil {
+	if err := workergithub.ConfigureEnvironment(request.TempDir, &request.Environment, request.workerGitHub); err != nil {
 		return AgentTurnResult{}, cleanupScratch, fmt.Errorf("prepare worker github environment: %w", err)
 	}
 	result, runErr := run(ctx, request)
@@ -1758,7 +1759,7 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 			Output:     RunOutputMergeFastPathCheckedHead,
 		}, nil
 	}
-	var workerGitHub workerGitHubPolicy
+	var workerGitHub workergithub.Policy
 	var err error
 	if !nativeLanding {
 		workerGitHub, err = r.workerGitHubPolicy(ctx, workflow.Config, req.Issue.Identifier)
@@ -1877,7 +1878,7 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 			defer func() {
 				usage := client.FlushRESTRateLimitUsage()
 				returnValue.GitHubRESTUsage = &usage
-				returnValue.GitHubRESTConsumer = policy.budgetConsumer()
+				returnValue.GitHubRESTConsumer = policy.BudgetConsumer()
 			}()
 		}
 	}
@@ -2658,7 +2659,7 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 		"work_attempt_id", req.WorkAttemptID,
 		"detent_session_id", sessionID,
 		"mode", mode,
-		"github_credential_policy", workerGitHubPolicyName(workerGitHub),
+		"github_credential_policy", workergithub.PolicyName(workerGitHub),
 		"github_credential_identity", workerGitHub.CredentialIdentity,
 	}
 	commandStartedAttrs = append(commandStartedAttrs, runtimeIdentityLogAttrs(runtimeIdentity)...)
@@ -3729,7 +3730,7 @@ func mergeAgentTurnExecutions(initial agentTurnExecution, recovery agentTurnExec
 	result.Tokens = addAgentTokenTotals(initial.result.Tokens, recovery.result.Tokens)
 	result.Compute = compute.Add(initial.result.Compute, recovery.result.Compute)
 	result.TurnStartRefused = initial.result.TurnStartRefused && recovery.result.TurnStartRefused
-	result.RateLimits = mergeAgentRateLimits(initial.result.RateLimits, recovery.result.RateLimits)
+	result.RateLimits = workergithub.MergeRateLimits(initial.result.RateLimits, recovery.result.RateLimits)
 	result.PullRequestUpdated = initial.result.PullRequestUpdated || recovery.result.PullRequestUpdated
 	result.PullRequestHeadPushed = initial.result.PullRequestHeadPushed || recovery.result.PullRequestHeadPushed
 	result.ForgeWriteCompleted = initial.result.ForgeWriteCompleted || recovery.result.ForgeWriteCompleted
@@ -4335,7 +4336,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 	checkStartedAttrs := []any{
 		"workspace_path", info.Path,
 		"detent_session_id", sessionID,
-		"github_credential_policy", workerGitHubPolicyName(workerGitHub),
+		"github_credential_policy", workergithub.PolicyName(workerGitHub),
 		"github_credential_identity", workerGitHub.CredentialIdentity,
 	}
 	checkStartedAttrs = append(checkStartedAttrs, runtimeIdentityLogAttrs(runtimeIdentity)...)
@@ -5571,7 +5572,7 @@ func applyAgentUpdate(result *RunResult, update AgentUpdate) {
 		result.Tokens.Last = runobserve.CloneAgentTokenCounts(update.Tokens.Last)
 		result.Tokens.ModelContextWindow = update.Tokens.ModelContextWindow
 	case AgentUpdateRateLimits:
-		result.RateLimits = mergeAgentRateLimits(result.RateLimits, update.RateLimits)
+		result.RateLimits = workergithub.MergeRateLimits(result.RateLimits, update.RateLimits)
 	}
 }
 
@@ -6839,4 +6840,56 @@ func (r *Runner) meterCompute(host string) func() *compute.Usage {
 		return r.startCompute(rates)
 	}
 	return compute.Start(rates)
+}
+
+func (r *Runner) workerGitHubProvider() workergithub.Provider {
+	return workergithub.Provider{
+		Logger:    r.logger,
+		LookupEnv: r.lookupEnv,
+		ProjectID: r.projectID,
+		Workflow: func() config.Workflow {
+			workflow, _, _, _ := r.runtimeSnapshot()
+			return workflow
+		},
+		LogEvent: r.logWorkerEventLevel,
+	}
+}
+
+func (r *Runner) workerGitHubPolicy(ctx context.Context, cfg config.Config, issueIdentifier string) (workergithub.Policy, error) {
+	return r.workerGitHubProvider().Policy(ctx, cfg, issueIdentifier)
+}
+
+func (r *Runner) logWorkerGitHubPolicyError(issue connector.Issue, err error, attrs ...any) {
+	r.workerGitHubProvider().LogPolicyError(issue, err, attrs...)
+}
+
+func (r *Runner) ProbeGitHubRESTBudget(ctx context.Context, issue connector.Issue) (telemetry.RESTBudget, bool, error) {
+	return r.workerGitHubProvider().ProbeRESTBudget(ctx, issue)
+}
+
+func (r *Runner) agentPreflightError(preflightErr, cleanupErr error) error {
+	return r.workerGitHubProvider().PreflightError(preflightErr, cleanupErr)
+}
+
+func prepareAgentProcessRequest(ctx context.Context, process AgentProcessRequest, policy workergithub.Policy) (AgentProcessRequest, func() error, error) {
+	tempDir, env, cleanup, err := workergithub.PrepareProcessEnvironment(ctx, process.Workspace, process.Environment, policy)
+	if err != nil {
+		return AgentProcessRequest{}, nil, err
+	}
+	process.TempDir = tempDir
+	process.Environment = env
+	return process, cleanup, nil
+}
+
+func startWorkerGitHubGovernor(ctx context.Context, policy workergithub.Policy, onUpdate AgentUpdateHandler) (context.Context, func() error, error) {
+	var onRateLimits func(*telemetry.RateLimits) error
+	if onUpdate != nil {
+		onRateLimits = func(rateLimits *telemetry.RateLimits) error {
+			return onUpdate(AgentUpdate{
+				Type:       AgentUpdateRateLimits,
+				RateLimits: rateLimits,
+			})
+		}
+	}
+	return workergithub.StartGovernor(ctx, policy, onRateLimits)
 }

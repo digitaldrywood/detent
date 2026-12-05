@@ -14,6 +14,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
+	"github.com/digitaldrywood/detent/internal/runner/workergithub"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workpad"
 	"github.com/digitaldrywood/detent/internal/workspace"
@@ -242,7 +243,7 @@ func TestNativeLandingMergeResolution(t *testing.T) {
 			req.AcquireModelPermit = func(context.Context) error { permits++; return nil }
 			target := execution.target
 			if !test.direct {
-				first, err := r.landNativeChange(commandCtx, req, execution, backend, info, work, workerGitHubPolicy{}, nil)
+				first, err := r.landNativeChange(commandCtx, req, execution, backend, info, work, workergithub.Policy{}, nil)
 				if err != nil || first.NativeLanding == nil || first.NativeLanding.Path != "merge_resolution_pending" || first.NativeLanding.RefusalKind != workspace.LandRefusalConflict || provider.calls != 0 {
 					t.Fatalf("initial conflict did not request merge resolution: %#v, %v, calls %d", first, err, provider.calls)
 				}
@@ -279,7 +280,7 @@ func TestNativeLandingMergeResolution(t *testing.T) {
 			if test.direct || test.changed {
 				result, err = r.Run(t.Context(), req)
 			} else {
-				result, err = r.landNativeChange(t.Context(), req, execution, backend, info, work, workerGitHubPolicy{}, nil)
+				result, err = r.landNativeChange(t.Context(), req, execution, backend, info, work, workergithub.Policy{}, nil)
 			}
 			if err != nil {
 				t.Fatal(err)

@@ -28,6 +28,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/gobudget"
 	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
+	"github.com/digitaldrywood/detent/internal/runner/workergithub"
 	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
@@ -482,7 +483,7 @@ func TestLandNativeChange(t *testing.T) {
 			r := &Runner{workflow: config.Workflow{Config: config.Config{Gate: gate.Config{RequiredStatusChecks: []string{"Full CI"}, CITriggerLabel: "run-full-ci"}}}}
 			stub, backend := test.stub, test.backend
 			reset := time.Now().Add(time.Hour).Truncate(time.Second)
-			policy := workerGitHubPolicy{Token: fmt.Sprintf("%s-%d", test.name, nextLandingTestToken.Add(1)), HTTPClient: workerGitHubHTTPClientFunc(func(*http.Request) (*http.Response, error) {
+			policy := workergithub.Policy{Token: fmt.Sprintf("%s-%d", test.name, nextLandingTestToken.Add(1)), HTTPClient: workerGitHubHTTPClientFunc(func(*http.Request) (*http.Response, error) {
 				headers := make(http.Header)
 				headers.Set("X-RateLimit-Remaining", "0")
 				headers.Set("X-RateLimit-Reset", strconv.FormatInt(reset.Unix(), 10))
@@ -715,7 +716,7 @@ func TestLandNativeChangeKeepsAnUnreportedLanding(t *testing.T) {
 			}
 			var logs bytes.Buffer
 			r := &Runner{workflow: config.Workflow{Config: config.Config{Gate: gate.Config{Run: "git status --porcelain"}}}, logger: slog.New(slog.NewTextHandler(&logs, nil))}
-			result, err := r.landNativeChange(t.Context(), RunRequest{Execution: &testExecution{}}, &stub, backend, info, issue, workerGitHubPolicy{}, nil)
+			result, err := r.landNativeChange(t.Context(), RunRequest{Execution: &testExecution{}}, &stub, backend, info, issue, workergithub.Policy{}, nil)
 			if cleanupErr := backend.CleanupLanding(t.Context(), info, issue); cleanupErr != nil {
 				t.Fatal(cleanupErr)
 			}
@@ -739,7 +740,7 @@ func TestLandNativeChangeKeepsAnUnreportedLanding(t *testing.T) {
 					t.Fatal(err)
 				}
 				previousRequests := requests
-				result, err = r.landNativeChange(t.Context(), RunRequest{Execution: &testExecution{}}, &stub, backend, info, issue, workerGitHubPolicy{}, nil)
+				result, err = r.landNativeChange(t.Context(), RunRequest{Execution: &testExecution{}}, &stub, backend, info, issue, workergithub.Policy{}, nil)
 				if requests != previousRequests {
 					t.Fatalf("second landing called the forge: requests=%d want=%d", requests, previousRequests)
 				}

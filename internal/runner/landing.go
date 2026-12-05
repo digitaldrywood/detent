@@ -21,6 +21,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/runner/internal/runobserve"
 	"github.com/digitaldrywood/detent/internal/runner/phaserecovery"
+	"github.com/digitaldrywood/detent/internal/runner/workergithub"
 	"github.com/digitaldrywood/detent/internal/telemetry"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workpad"
@@ -40,7 +41,7 @@ func NativeLandingIdentity(at time.Time) agentidentity.Identity {
 // base branch the forge protects) is reported on the run for the
 // orchestrator to hand back to review with its reason; only an
 // infrastructure failure fails the run.
-func (r *Runner) landNativeChange(ctx context.Context, req RunRequest, landing LandingExecution, backend workspace.Backend, info workspace.Info, issue workspace.Issue, policy workerGitHubPolicy, prepared *NativeLandingTarget) (runResult RunResult, runErr error) {
+func (r *Runner) landNativeChange(ctx context.Context, req RunRequest, landing LandingExecution, backend workspace.Backend, info workspace.Info, issue workspace.Issue, policy workergithub.Policy, prepared *NativeLandingTarget) (runResult RunResult, runErr error) {
 	if req.Execution != nil {
 		if err := req.Execution.Validate(ctx); err != nil {
 			return RunResult{}, err
@@ -275,7 +276,7 @@ func (r *Runner) landNativeChange(ctx context.Context, req RunRequest, landing L
 				defer func() {
 					usage := client.FlushRESTRateLimitUsage()
 					runResult.GitHubRESTUsage = &usage
-					runResult.GitHubRESTConsumer = resolvedPolicy.budgetConsumer()
+					runResult.GitHubRESTConsumer = resolvedPolicy.BudgetConsumer()
 				}()
 			}
 			result, err = githubLander.LandChangeViaGitHub(ctx, info, issue, options)
@@ -465,7 +466,7 @@ func (r *Runner) refusedLanding(_ RunRequest, target NativeLandingTarget, kind, 
 	}}
 }
 
-func newNativeLandingGitHubClient(policy workerGitHubPolicy, token string) (*github.Client, error) {
+func newNativeLandingGitHubClient(policy workergithub.Policy, token string) (*github.Client, error) {
 	return github.NewClient(github.ClientConfig{
 		Endpoint:                   policy.GraphQLURL,
 		TokenSource:                github.StaticTokenSource(token),
@@ -475,18 +476,18 @@ func newNativeLandingGitHubClient(policy workerGitHubPolicy, token string) (*git
 	})
 }
 
-func (r *Runner) nativeLandingGitHubClient(ctx context.Context, req RunRequest, policy workerGitHubPolicy) (*github.Client, workerGitHubPolicy, error) {
+func (r *Runner) nativeLandingGitHubClient(ctx context.Context, req RunRequest, policy workergithub.Policy) (*github.Client, workergithub.Policy, error) {
 	var err error
 	if policy.Token == "" {
 		workflow, _, _, _ := r.runtimeSnapshot()
-		policy, err = newWorkerGitHubPolicy(ctx, workflow.Config, r.projectID, req.Issue.Identifier, r.lookupEnv, nil, nil, r.logger)
+		policy, err = workergithub.NewPolicy(ctx, workflow.Config, r.projectID, req.Issue.Identifier, r.lookupEnv, nil, nil, r.logger)
 		if err != nil {
 			return nil, policy, err
 		}
 	}
 	token := policy.Token
 	if token == "" {
-		token, err = resolveWorkerGitHubToken(ctx, defaultWorkerGitHubToken, workerGitHubTokenResolutionOptions{})
+		token, err = workergithub.ResolveToken(ctx, workergithub.DefaultToken, workergithub.TokenResolutionOptions{})
 		if err != nil {
 			return nil, policy, err
 		}
@@ -551,7 +552,7 @@ func (r *Runner) nativeReviewThreadTools(req RunRequest) ([]AgentTool, AgentTool
 			}
 		}
 
-		client, _, err := r.nativeLandingGitHubClient(ctx, req, workerGitHubPolicy{})
+		client, _, err := r.nativeLandingGitHubClient(ctx, req, workergithub.Policy{})
 		if err != nil {
 			return AgentToolResult{}, err
 		}
@@ -615,7 +616,7 @@ func (r *Runner) nativeReviewConversationsCleared(ctx context.Context, req RunRe
 	if !target.GitHubPullRequest || target.External == nil {
 		return false, nil
 	}
-	client, _, err := r.nativeLandingGitHubClient(ctx, req, workerGitHubPolicy{})
+	client, _, err := r.nativeLandingGitHubClient(ctx, req, workergithub.Policy{})
 	if err != nil {
 		return false, err
 	}

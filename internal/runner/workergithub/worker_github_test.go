@@ -1,4 +1,4 @@
-package runner
+package workergithub
 
 import (
 	"bytes"
@@ -25,7 +25,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
 	githubconnector "github.com/digitaldrywood/detent/internal/connector/github"
-	"github.com/digitaldrywood/detent/internal/forgeavailability"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/telemetry"
 	"github.com/digitaldrywood/detent/internal/testenv"
@@ -39,19 +38,19 @@ func TestNewWorkerGitHubPolicy(t *testing.T) {
 		workerToken       string
 		orchestratorToken string
 		environment       map[string]string
-		resolveGH         workerGitHubTokenResolver
+		resolveGH         TokenResolver
 		wantEnabled       bool
-		wantMode          workerGitHubCredentialMode
+		wantMode          CredentialMode
 		wantToken         string
 		wantErrText       string
 	}{
-		{name: "unset remains disabled", wantMode: workerGitHubCredentialDisabled},
-		{name: "dedicated literal", workerToken: "worker-token", orchestratorToken: "orchestrator-token", wantEnabled: true, wantMode: workerGitHubCredentialUnclassified, wantToken: "worker-token"},
-		{name: "dedicated environment reference", workerToken: "$WORKER_TOKEN", orchestratorToken: "orchestrator-token", environment: map[string]string{"WORKER_TOKEN": "worker-token"}, wantEnabled: true, wantMode: workerGitHubCredentialUnclassified, wantToken: "worker-token"},
-		{name: "exact token classifies shared", workerToken: "$WORKER_TOKEN", orchestratorToken: "shared-token", environment: map[string]string{"WORKER_TOKEN": "shared-token"}, wantEnabled: true, wantMode: workerGitHubCredentialShared, wantToken: "shared-token"},
-		{name: "gh sentinel resolves", workerToken: "gh", orchestratorToken: "ambient-token", resolveGH: func(context.Context) (string, error) { return " ambient-token\n", nil }, wantEnabled: true, wantMode: workerGitHubCredentialShared, wantToken: "ambient-token"},
-		{name: "gh sentinel without orchestrator user token is distinct", workerToken: "gh", resolveGH: func(context.Context) (string, error) { return "ambient-token", nil }, wantEnabled: true, wantMode: workerGitHubCredentialDistinct, wantToken: "ambient-token"},
-		{name: "gh sentinel with different orchestrator token needs principal classification", workerToken: "gh", orchestratorToken: "orchestrator-token", resolveGH: func(context.Context) (string, error) { return "ambient-token", nil }, wantEnabled: true, wantMode: workerGitHubCredentialUnclassified, wantToken: "ambient-token"},
+		{name: "unset remains disabled", wantMode: CredentialDisabled},
+		{name: "dedicated literal", workerToken: "worker-token", orchestratorToken: "orchestrator-token", wantEnabled: true, wantMode: CredentialUnclassified, wantToken: "worker-token"},
+		{name: "dedicated environment reference", workerToken: "$WORKER_TOKEN", orchestratorToken: "orchestrator-token", environment: map[string]string{"WORKER_TOKEN": "worker-token"}, wantEnabled: true, wantMode: CredentialUnclassified, wantToken: "worker-token"},
+		{name: "exact token classifies shared", workerToken: "$WORKER_TOKEN", orchestratorToken: "shared-token", environment: map[string]string{"WORKER_TOKEN": "shared-token"}, wantEnabled: true, wantMode: CredentialShared, wantToken: "shared-token"},
+		{name: "gh sentinel resolves", workerToken: "gh", orchestratorToken: "ambient-token", resolveGH: func(context.Context) (string, error) { return " ambient-token\n", nil }, wantEnabled: true, wantMode: CredentialShared, wantToken: "ambient-token"},
+		{name: "gh sentinel without orchestrator user token is distinct", workerToken: "gh", resolveGH: func(context.Context) (string, error) { return "ambient-token", nil }, wantEnabled: true, wantMode: CredentialDistinct, wantToken: "ambient-token"},
+		{name: "gh sentinel with different orchestrator token needs principal classification", workerToken: "gh", orchestratorToken: "orchestrator-token", resolveGH: func(context.Context) (string, error) { return "ambient-token", nil }, wantEnabled: true, wantMode: CredentialUnclassified, wantToken: "ambient-token"},
 		{name: "gh sentinel resolution failure", workerToken: "gh", resolveGH: func(context.Context) (string, error) { return "", errors.New("not logged in") }, wantErrText: "resolve worker.github_token via gh auth token after 3 attempts"},
 		{name: "missing referenced credential", workerToken: "$WORKER_TOKEN", orchestratorToken: "orchestrator-token", wantErrText: "WORKER_TOKEN is empty"},
 	}
@@ -65,17 +64,17 @@ func TestNewWorkerGitHubPolicy(t *testing.T) {
 			cfg.Tracker.APIKey = tt.orchestratorToken
 			cfg.Worker.GitHubToken = tt.workerToken
 			var logs bytes.Buffer
-			policy, err := newWorkerGitHubPolicy(context.Background(), cfg, "detent", "digitaldrywood/detent#1724", func(key string) string {
+			policy, err := NewPolicy(context.Background(), cfg, "detent", "digitaldrywood/detent#1724", func(key string) string {
 				return tt.environment[key]
 			}, tt.resolveGH, nil, slog.New(slog.NewTextHandler(&logs, nil)))
 			if tt.wantErrText != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErrText) {
-					t.Fatalf("newWorkerGitHubPolicy() error = %v, want containing %q", err, tt.wantErrText)
+					t.Fatalf("NewPolicy() error = %v, want containing %q", err, tt.wantErrText)
 				}
 				return
 			}
 			if err != nil {
-				t.Fatalf("newWorkerGitHubPolicy() error = %v", err)
+				t.Fatalf("NewPolicy() error = %v", err)
 			}
 			if policy.Enabled != tt.wantEnabled {
 				t.Fatalf("Enabled = %t, want %t", policy.Enabled, tt.wantEnabled)
@@ -83,12 +82,12 @@ func TestNewWorkerGitHubPolicy(t *testing.T) {
 			if policy.CredentialMode != tt.wantMode {
 				t.Fatalf("CredentialMode = %q, want %q", policy.CredentialMode, tt.wantMode)
 			}
-			if tt.wantMode == workerGitHubCredentialShared {
+			if tt.wantMode == CredentialShared {
 				policy.Principal.Login = "detent-worker[bot]"
 				policy.PrincipalID = 42
-				classified, classifyErr := policy.classifyCredential(context.Background())
+				classified, classifyErr := policy.ClassifyCredential(context.Background())
 				if classifyErr != nil {
-					t.Fatalf("classifyCredential() error = %v", classifyErr)
+					t.Fatalf("ClassifyCredential() error = %v", classifyErr)
 				}
 				policy = classified
 				if !strings.Contains(logs.String(), "worker github credential uses shared REST budget") {
@@ -115,7 +114,7 @@ func TestResolveWorkerGitHubSecretRetries(t *testing.T) {
 
 	tests := []struct {
 		name         string
-		resolve      workerGitHubTokenResolver
+		resolve      TokenResolver
 		wantToken    string
 		wantCalls    int
 		wantSleeps   []time.Duration
@@ -124,7 +123,7 @@ func TestResolveWorkerGitHubSecretRetries(t *testing.T) {
 	}{
 		{
 			name: "transient failures recover",
-			resolve: func() workerGitHubTokenResolver {
+			resolve: func() TokenResolver {
 				calls := 0
 				return func(context.Context) (string, error) {
 					calls++
@@ -159,7 +158,7 @@ func TestResolveWorkerGitHubSecretRetries(t *testing.T) {
 				calls++
 				return tt.resolve(ctx)
 			}
-			token, err := resolveWorkerGitHubSecret(t.Context(), "gh", nil, resolver, workerGitHubTokenResolutionOptions{
+			token, err := ResolveSecret(t.Context(), "gh", nil, resolver, TokenResolutionOptions{
 				Timeout:      5 * time.Millisecond,
 				MaxAttempts:  3,
 				RetryBackoff: 10 * time.Millisecond,
@@ -169,7 +168,7 @@ func TestResolveWorkerGitHubSecretRetries(t *testing.T) {
 				},
 			})
 			if token != tt.wantToken || (err != nil) != tt.wantErr {
-				t.Fatalf("resolveWorkerGitHubSecret() = %q, %v; want %q, error %t", token, err, tt.wantToken, tt.wantErr)
+				t.Fatalf("ResolveSecret() = %q, %v; want %q, error %t", token, err, tt.wantToken, tt.wantErr)
 			}
 			if calls != tt.wantCalls {
 				t.Fatalf("resolver calls = %d, want %d", calls, tt.wantCalls)
@@ -180,7 +179,7 @@ func TestResolveWorkerGitHubSecretRetries(t *testing.T) {
 			if !tt.wantErr {
 				return
 			}
-			resolutionErr, ok := AsWorkerGitHubTokenResolutionError(err)
+			resolutionErr, ok := AsTokenResolutionError(err)
 			if !ok || resolutionErr.Attempts != 3 || resolutionErr.Timeout != 5*time.Millisecond {
 				t.Fatalf("error = %#v, want typed resolution error with retry evidence", err)
 			}
@@ -197,15 +196,15 @@ func TestResolveWorkerGitHubSecretHonorsParentCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	calls := 0
-	_, err := resolveWorkerGitHubSecret(ctx, "gh", nil, func(context.Context) (string, error) {
+	_, err := ResolveSecret(ctx, "gh", nil, func(context.Context) (string, error) {
 		calls++
 		return "", errors.New("unexpected call")
-	}, workerGitHubTokenResolutionOptions{})
+	}, TokenResolutionOptions{})
 	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("resolveWorkerGitHubSecret() error = %v, want context canceled", err)
+		t.Fatalf("ResolveSecret() error = %v, want context canceled", err)
 	}
-	if errors.Is(err, ErrWorkerGitHubTokenResolution) {
-		t.Fatalf("resolveWorkerGitHubSecret() error = %v, parent cancellation classified as infrastructure", err)
+	if errors.Is(err, ErrTokenResolution) {
+		t.Fatalf("ResolveSecret() error = %v, parent cancellation classified as infrastructure", err)
 	}
 	if calls != 0 {
 		t.Fatalf("resolver calls = %d, want 0", calls)
@@ -216,13 +215,17 @@ func TestLogWorkerGitHubPolicyErrorUsesResolutionEvent(t *testing.T) {
 	t.Parallel()
 
 	var logs bytes.Buffer
-	runner := &Runner{
-		projectID: "detent",
-		logger:    slog.New(slog.NewTextHandler(&logs, nil)),
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	provider := Provider{
+		ProjectID: "detent",
+		Logger:    logger,
+		LogEvent: func(level slog.Level, issue connector.Issue, event string, attrs ...any) {
+			logger.Log(context.Background(), level, event, append([]any{"issue_id", issue.ID, "issue_identifier", issue.Identifier}, attrs...)...)
+		},
 	}
-	runner.logWorkerGitHubPolicyError(connector.Issue{
+	provider.LogPolicyError(connector.Issue{
 		ID: "issue-worker-github-token", Identifier: "digitaldrywood/detent#2055",
-	}, &WorkerGitHubTokenResolutionError{
+	}, &TokenResolutionError{
 		Attempts: 3,
 		Timeout:  15 * time.Second,
 		Err:      context.DeadlineExceeded,
@@ -236,58 +239,6 @@ func TestLogWorkerGitHubPolicyErrorUsesResolutionEvent(t *testing.T) {
 	}
 }
 
-func TestWorkerCredentialBlockerError(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name               string
-		message            string
-		want               bool
-		wantApprovalDenied bool
-	}{
-		{name: "reported missing authentication", message: "Blocked by missing GitHub authentication.\n\n`gh issue view` and `gh pr view` fail.", want: true},
-		{name: "credential detail after generic blocker heading", message: "Blocked.\n\nGitHub authentication is unavailable, so `gh issue view` fails.", want: true},
-		{name: "reported disabled credential policy", message: "Work is blocked: GitHub credential injection is disabled for this worker.", want: true},
-		{name: "reported git credential failure", message: "Blocked because git push failed: could not read username for HTTPS remote.", want: true},
-		{name: "budget scheduler question", message: "Should we replace project timers with a credential-scoped scheduler using GitHub's rate-budget reset window?"},
-		{name: "would enable", message: "Would you enable GitHub connector write access?", want: true, wantApprovalDenied: true},
-		{name: "manually open", message: "Could you manually open the PR?", want: true, wantApprovalDenied: true},
-		{name: "can I open manually", message: "Can I open the PR manually?", want: true, wantApprovalDenied: true},
-		{name: "manual design", message: "Should workers manually open the PR?"},
-		{name: "enable design", message: "Should we enable GitHub connector write access?"},
-		{name: "credential design question", message: "Should GitHub authentication use one credential per project?"},
-		{name: "authentication support question", message: "GitHub authentication failed; can you repair it?", want: true, wantApprovalDenied: true},
-		{name: "missing credential support question", message: "GitHub credentials are unavailable; can you restore worker access?", want: true, wantApprovalDenied: true},
-		{name: "connector write question", message: "Could you enable GitHub connector write access or open the PR manually?", want: true, wantApprovalDenied: true},
-		{name: "successful fix mentioning incident", message: "Fixed the path that previously reported Blocked by missing GitHub authentication."},
-		{name: "unrelated blocker", message: "Blocked by an ambiguous product decision."},
-		{name: "unrelated authentication blocker", message: "Blocked because authentication is required for the private package registry."},
-		{name: "credential diagnosis without blocker", message: "GitHub authentication was missing, so I configured the worker and completed the change."},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			err := workerCredentialBlockerError(tt.message)
-			if (err != nil) != tt.want {
-				t.Fatalf("workerCredentialBlockerError() = %v, want error %t", err, tt.want)
-			}
-			if err != nil && !IsDeliverableConfigurationError(err) {
-				t.Fatalf("IsDeliverableConfigurationError(%v) = false, want true", err)
-			}
-			if err != nil {
-				var deliverableErr *DeliverableCommandError
-				if !errors.As(err, &deliverableErr) || !forgeavailability.WriteOperation(deliverableErr.Operation) {
-					t.Fatalf("workerCredentialBlockerError() = %#v, want classified write operation", err)
-				}
-				if deliverableErr.ApprovalDenied != tt.wantApprovalDenied {
-					t.Fatalf("ApprovalDenied = %t, want %t", deliverableErr.ApprovalDenied, tt.wantApprovalDenied)
-				}
-			}
-		})
-	}
-}
-
 func TestNewWorkerGitHubPolicyUsesGitHubEndpointForNonGitHubTracker(t *testing.T) {
 	t.Parallel()
 
@@ -296,9 +247,9 @@ func TestNewWorkerGitHubPolicyUsesGitHubEndpointForNonGitHubTracker(t *testing.T
 	cfg.Tracker.Endpoint = "https://api.linear.app/graphql"
 	cfg.Tracker.APIKey = "linear-secret"
 	cfg.Worker.GitHubToken = "worker-token"
-	policy, err := newWorkerGitHubPolicy(context.Background(), cfg, "detent", "digitaldrywood/detent#1724", func(string) string { return "" }, nil, nil, nil)
+	policy, err := NewPolicy(context.Background(), cfg, "detent", "digitaldrywood/detent#1724", func(string) string { return "" }, nil, nil, nil)
 	if err != nil {
-		t.Fatalf("newWorkerGitHubPolicy() error = %v", err)
+		t.Fatalf("NewPolicy() error = %v", err)
 	}
 	if policy.GraphQLURL != "https://api.github.com/graphql" {
 		t.Fatalf("GraphQLURL = %q, want public GitHub API", policy.GraphQLURL)
@@ -326,32 +277,29 @@ func TestConfigureWorkerGitHubEnvironment(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			tempDir := t.TempDir()
-			request := AgentTurnRequest{
-				TempDir: tempDir,
-				Environment: procgroup.Environment{Variables: map[string]string{
-					"GH_TOKEN":                "ambient-gh",
-					"GITHUB_TOKEN":            "ambient-github",
-					"GH_ENTERPRISE_TOKEN":     "ambient-gh-enterprise",
-					"GITHUB_ENTERPRISE_TOKEN": "ambient-github-enterprise",
-					"EXISTING":                "value",
-				}},
-				workerGitHub: workerGitHubPolicy{Token: tt.token},
+			env := procgroup.Environment{Variables: map[string]string{
+				"GH_TOKEN":                "ambient-gh",
+				"GITHUB_TOKEN":            "ambient-github",
+				"GH_ENTERPRISE_TOKEN":     "ambient-gh-enterprise",
+				"GITHUB_ENTERPRISE_TOKEN": "ambient-github-enterprise",
+				"EXISTING":                "value",
+			}}
+			policy := Policy{Token: tt.token}
+			if err := ConfigureEnvironment(tempDir, &env, policy); err != nil {
+				t.Fatalf("ConfigureEnvironment() error = %v", err)
 			}
-			if err := configureWorkerGitHubEnvironment(&request); err != nil {
-				t.Fatalf("configureWorkerGitHubEnvironment() error = %v", err)
-			}
-			if request.Environment.Variables["GH_TOKEN"] != "" || request.Environment.Variables["GITHUB_TOKEN"] != "" {
+			if env.Variables["GH_TOKEN"] != "" || env.Variables["GITHUB_TOKEN"] != "" {
 				t.Fatal("worker token environment was not cleared")
 			}
-			if request.Environment.Variables["GH_ENTERPRISE_TOKEN"] != "" || request.Environment.Variables["GITHUB_ENTERPRISE_TOKEN"] != "" {
+			if env.Variables["GH_ENTERPRISE_TOKEN"] != "" || env.Variables["GITHUB_ENTERPRISE_TOKEN"] != "" {
 				t.Fatal("worker enterprise token environment was not cleared")
 			}
-			if request.Environment.Variables["EXISTING"] != "value" {
-				t.Fatalf("EXISTING = %q, want value", request.Environment.Variables["EXISTING"])
+			if env.Variables["EXISTING"] != "value" {
+				t.Fatalf("EXISTING = %q, want value", env.Variables["EXISTING"])
 			}
 			configDir := filepath.Join(tempDir, "github-cli")
-			if request.Environment.Variables["GH_CONFIG_DIR"] != configDir {
-				t.Fatalf("GH_CONFIG_DIR = %q, want %q", request.Environment.Variables["GH_CONFIG_DIR"], configDir)
+			if env.Variables["GH_CONFIG_DIR"] != configDir {
+				t.Fatalf("GH_CONFIG_DIR = %q, want %q", env.Variables["GH_CONFIG_DIR"], configDir)
 			}
 			if info, err := os.Stat(configDir); err != nil || !info.IsDir() {
 				t.Fatalf("worker github config directory = %v, %v", info, err)
@@ -381,8 +329,8 @@ func TestConfigureWorkerGitHubEnvironment(t *testing.T) {
 			if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 				t.Fatalf("credential permissions = %o", info.Mode().Perm())
 			}
-			request.workerGitHub.Token = ""
-			if err := configureWorkerGitHubEnvironment(&request); err != nil {
+			policy.Token = ""
+			if err := ConfigureEnvironment(tempDir, &env, policy); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := os.Stat(hostsPath); !errors.Is(err, os.ErrNotExist) {
@@ -407,70 +355,24 @@ func TestWorkerGitHubSentinelResolvesAndInjects(t *testing.T) {
 			t.Parallel()
 			cfg := config.Default()
 			cfg.Worker.GitHubToken = tt.sentinel
-			policy, err := newWorkerGitHubPolicy(context.Background(), cfg, "detent", "digitaldrywood/detent#1796", nil, func(context.Context) (string, error) {
+			policy, err := NewPolicy(context.Background(), cfg, "detent", "digitaldrywood/detent#1796", nil, func(context.Context) (string, error) {
 				return "resolved-token", nil
 			}, nil, nil)
 			if err != nil {
-				t.Fatalf("newWorkerGitHubPolicy() error = %v", err)
+				t.Fatalf("NewPolicy() error = %v", err)
 			}
-			request := AgentTurnRequest{
-				TempDir: t.TempDir(),
-				Environment: procgroup.Environment{Variables: map[string]string{
-					"GH_CONFIG_DIR": "/ambient/config",
-					"GH_TOKEN":      "ambient-token",
-				}},
-				workerGitHub: policy,
+			env := procgroup.Environment{Variables: map[string]string{
+				"GH_CONFIG_DIR": "/ambient/config",
+				"GH_TOKEN":      "ambient-token",
+			}}
+			if err := ConfigureEnvironment(t.TempDir(), &env, policy); err != nil {
+				t.Fatalf("ConfigureEnvironment() error = %v", err)
 			}
-			if err := configureWorkerGitHubEnvironment(&request); err != nil {
-				t.Fatalf("configureWorkerGitHubEnvironment() error = %v", err)
-			}
-			if request.Environment.Variables["GH_TOKEN"] != "" || request.Environment.Variables["GITHUB_TOKEN"] != "" {
+			if env.Variables["GH_TOKEN"] != "" || env.Variables["GITHUB_TOKEN"] != "" {
 				t.Fatal("worker token environment was not cleared")
 			}
-			if request.Environment.Variables["GH_CONFIG_DIR"] == "/ambient/config" {
+			if env.Variables["GH_CONFIG_DIR"] == "/ambient/config" {
 				t.Fatal("GH_CONFIG_DIR preserved ambient GitHub CLI configuration")
-			}
-		})
-	}
-}
-
-func TestRunAgentBackendTurnAppliesWorkerGitHubPolicy(t *testing.T) {
-	t.Parallel()
-
-	server := workerGitHubRateLimitServer(t, func(int64) int64 { return 4200 })
-	t.Cleanup(server.Close)
-	tests := []struct {
-		name   string
-		policy workerGitHubPolicy
-		token  string
-	}{
-		{name: "disabled"},
-		{name: "dedicated", policy: workerGitHubTestPolicy(server, new(bytes.Buffer)), token: "worker-token"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			backend := &workerGitHubCaptureBackend{}
-			_, runErr, cleanupErr := runAgentBackendTurn(context.Background(), backend, AgentTurnRequest{
-				Workspace: t.TempDir(),
-				Environment: procgroup.Environment{Variables: map[string]string{
-					"GH_TOKEN":     "ambient-gh",
-					"GITHUB_TOKEN": "ambient-github",
-				}},
-				workerGitHub: tt.policy,
-			}, nil)
-			if runErr != nil || cleanupErr != nil {
-				t.Fatalf("runAgentBackendTurn() errors = %v, %v", runErr, cleanupErr)
-			}
-			variables := backend.request.Environment.Variables
-			if variables["GH_TOKEN"] != "" || variables["GITHUB_TOKEN"] != "" {
-				t.Fatal("worker token environment was not cleared")
-			}
-			if variables["GH_ENTERPRISE_TOKEN"] != "" || variables["GITHUB_ENTERPRISE_TOKEN"] != "" {
-				t.Fatal("worker enterprise token environment was not cleared")
-			}
-			if variables["GH_CONFIG_DIR"] != filepath.Join(backend.request.TempDir, "github-cli") {
-				t.Fatalf("GH_CONFIG_DIR = %q, want isolated worker scratch", variables["GH_CONFIG_DIR"])
 			}
 		})
 	}
@@ -481,14 +383,14 @@ func TestWorkerGitHubGovernorPublishesBudgetAttribution(t *testing.T) {
 
 	tests := []struct {
 		name            string
-		mode            workerGitHubCredentialMode
+		mode            CredentialMode
 		reserve         int64
 		wantConsumer    string
 		wantFamily      string
 		wantAttribution string
 	}{
-		{name: "distinct principal attributes worker pool", mode: workerGitHubCredentialDistinct, reserve: 1000, wantConsumer: telemetry.RESTConsumerWorker, wantFamily: "worker credential", wantAttribution: "worker"},
-		{name: "shared principal leaves pool attribution indeterminate", mode: workerGitHubCredentialShared, reserve: 1250, wantConsumer: telemetry.RESTConsumerSharedPool, wantFamily: "shared credential pool", wantAttribution: "indeterminate"},
+		{name: "distinct principal attributes worker pool", mode: CredentialDistinct, reserve: 1000, wantConsumer: telemetry.RESTConsumerWorker, wantFamily: "worker credential", wantAttribution: "worker"},
+		{name: "shared principal leaves pool attribution indeterminate", mode: CredentialShared, reserve: 1250, wantConsumer: telemetry.RESTConsumerSharedPool, wantFamily: "shared credential pool", wantAttribution: "indeterminate"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -499,13 +401,13 @@ func TestWorkerGitHubGovernorPublishesBudgetAttribution(t *testing.T) {
 			policy := workerGitHubTestPolicy(server, &logs)
 			policy.CredentialMode = tt.mode
 			policy.MinRemaining = tt.reserve
-			var update AgentUpdate
-			governedCtx, stop, err := startWorkerGitHubGovernor(context.Background(), policy, func(got AgentUpdate) error {
-				update = got
+			var rateLimits *telemetry.RateLimits
+			governedCtx, stop, err := StartGovernor(context.Background(), policy, func(got *telemetry.RateLimits) error {
+				rateLimits = got
 				return nil
 			})
 			if err != nil {
-				t.Fatalf("startWorkerGitHubGovernor() error = %v", err)
+				t.Fatalf("StartGovernor() error = %v", err)
 			}
 			if governedCtx == nil {
 				t.Fatal("governed context is nil")
@@ -513,10 +415,10 @@ func TestWorkerGitHubGovernorPublishesBudgetAttribution(t *testing.T) {
 			if err := stop(); err != nil {
 				t.Fatalf("stop governor error = %v", err)
 			}
-			if update.RateLimits == nil || len(update.RateLimits.GitHubRESTBudgets) != 1 {
-				t.Fatalf("RateLimits = %#v, want one governed budget", update.RateLimits)
+			if rateLimits == nil || len(rateLimits.GitHubRESTBudgets) != 1 {
+				t.Fatalf("RateLimits = %#v, want one governed budget", rateLimits)
 			}
-			budget := update.RateLimits.GitHubRESTBudgets[0]
+			budget := rateLimits.GitHubRESTBudgets[0]
 			if budget.Consumer != tt.wantConsumer || budget.EndpointFamily != tt.wantFamily || budget.Remaining != 4200 || budget.MinRemainingReserve != tt.reserve {
 				t.Fatalf("budget = %#v, want consumer %q family %q reserve %d", budget, tt.wantConsumer, tt.wantFamily, tt.reserve)
 			}
@@ -542,20 +444,20 @@ func TestWorkerGitHubGovernorStopsAtReserve(t *testing.T) {
 	var logs bytes.Buffer
 	poll := make(chan time.Time, 1)
 	policy := workerGitHubTestPolicy(server, &logs)
-	policy.CredentialMode = workerGitHubCredentialShared
+	policy.CredentialMode = CredentialShared
 	policy.MinRemaining = 1250
 	policy.Poll = poll
-	governedCtx, stop, err := startWorkerGitHubGovernor(context.Background(), policy, nil)
+	governedCtx, stop, err := StartGovernor(context.Background(), policy, nil)
 	if err != nil {
-		t.Fatalf("startWorkerGitHubGovernor() error = %v", err)
+		t.Fatalf("StartGovernor() error = %v", err)
 	}
 	poll <- time.Now()
 	<-governedCtx.Done()
-	if !errors.Is(context.Cause(governedCtx), ErrWorkerGitHubRESTReserved) {
-		t.Fatalf("context cause = %v, want ErrWorkerGitHubRESTReserved", context.Cause(governedCtx))
+	if !errors.Is(context.Cause(governedCtx), ErrRESTReserved) {
+		t.Fatalf("context cause = %v, want ErrRESTReserved", context.Cause(governedCtx))
 	}
-	if err := stop(); !errors.Is(err, ErrWorkerGitHubRESTReserved) {
-		t.Fatalf("stop governor error = %v, want ErrWorkerGitHubRESTReserved", err)
+	if err := stop(); !errors.Is(err, ErrRESTReserved) {
+		t.Fatalf("stop governor error = %v, want ErrRESTReserved", err)
 	}
 	for _, want := range []string{"consumer=shared_pool", "credential_identity=github-rest:worker"} {
 		if !strings.Contains(context.Cause(governedCtx).Error(), want) {
@@ -576,9 +478,9 @@ func TestWorkerGitHubGovernorRefusesLaunchAtReserve(t *testing.T) {
 	defer server.Close()
 	var logs bytes.Buffer
 	policy := workerGitHubTestPolicy(server, &logs)
-	_, _, err := startWorkerGitHubGovernor(context.Background(), policy, nil)
-	if !errors.Is(err, ErrWorkerGitHubRESTReserved) {
-		t.Fatalf("startWorkerGitHubGovernor() error = %v, want ErrWorkerGitHubRESTReserved", err)
+	_, _, err := StartGovernor(context.Background(), policy, nil)
+	if !errors.Is(err, ErrRESTReserved) {
+		t.Fatalf("StartGovernor() error = %v, want ErrRESTReserved", err)
 	}
 	if !strings.Contains(logs.String(), "worker_reserved_headroom=1000") {
 		t.Fatalf("logs = %q, want reserved headroom warning", logs.String())
@@ -591,11 +493,11 @@ func TestWorkerGitHubCredentialPrincipalClassification(t *testing.T) {
 	tests := []struct {
 		name               string
 		orchestratorUserID int64
-		wantMode           workerGitHubCredentialMode
+		wantMode           CredentialMode
 		wantWarning        bool
 	}{
-		{name: "same principal uses shared budget", orchestratorUserID: 42, wantMode: workerGitHubCredentialShared, wantWarning: true},
-		{name: "distinct principal remains isolated", orchestratorUserID: 84, wantMode: workerGitHubCredentialDistinct},
+		{name: "same principal uses shared budget", orchestratorUserID: 42, wantMode: CredentialShared, wantWarning: true},
+		{name: "distinct principal remains isolated", orchestratorUserID: 84, wantMode: CredentialDistinct},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -604,12 +506,12 @@ func TestWorkerGitHubCredentialPrincipalClassification(t *testing.T) {
 			t.Cleanup(server.Close)
 			var logs bytes.Buffer
 			policy := workerGitHubTestPolicy(server, &logs)
-			policy.CredentialMode = workerGitHubCredentialUnclassified
+			policy.CredentialMode = CredentialUnclassified
 			policy.OrchestratorToken = "orchestrator-token"
 			policy.MinRemaining = 1250
-			classified, err := policy.classifyCredential(context.Background())
+			classified, err := policy.ClassifyCredential(context.Background())
 			if err != nil {
-				t.Fatalf("classifyCredential() error = %v", err)
+				t.Fatalf("ClassifyCredential() error = %v", err)
 			}
 			if classified.CredentialMode != tt.wantMode {
 				t.Fatalf("CredentialMode = %q, want %q", classified.CredentialMode, tt.wantMode)
@@ -657,21 +559,24 @@ func TestRunnerWorkerGitHubBudgetRecoveryOwnership(t *testing.T) {
 	cfg.Worker.GitHubToken = "shared-token"
 	cfg.Worker.GitHubRESTMinReserve = 500
 	cfg.Worker.GitHubRESTPollIntervalMS = 3600000
-	r := &Runner{workflow: config.Workflow{Config: cfg}}
+	currentWorkflow := config.Workflow{Config: cfg}
+	provider := Provider{
+		Workflow: func() config.Workflow { return currentWorkflow },
+	}
 	for _, phase := range []string{"cold", "warm"} {
 		beforeIdentity, beforeBudget := identityReads.Load(), budgetReads.Load()
 		for number := range 10 {
 			identifier := fmt.Sprintf("fixture/detent#%d", number+1)
-			observed, supported, err := r.ProbeGitHubRESTBudget(t.Context(), connector.Issue{Identifier: identifier})
+			observed, supported, err := provider.ProbeRESTBudget(t.Context(), connector.Issue{Identifier: identifier})
 			if err != nil || !supported || observed.Remaining != 4900 || observed.Consumer != telemetry.RESTConsumerSharedPool {
 				t.Fatalf("current shared budget = %+v, supported=%t, error=%v", observed, supported, err)
 			}
 			actor.Add(1)
-			policy, err := r.workerGitHubPolicy(t.Context(), cfg, identifier)
+			policy, err := provider.Policy(t.Context(), cfg, identifier)
 			if err != nil || policy.PrincipalID != 42 || policy.Principal.Login != fmt.Sprintf("current-user-%d", actor.Load()) {
 				t.Fatalf("renamed launch principal = %+v, error=%v", policy.Principal, err)
 			}
-			_, stop, err := startWorkerGitHubGovernor(t.Context(), policy, nil)
+			_, stop, err := StartGovernor(t.Context(), policy, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -687,7 +592,7 @@ func TestRunnerWorkerGitHubBudgetRecoveryOwnership(t *testing.T) {
 	results := make(chan error, 10)
 	for range 10 {
 		go func() {
-			_, _, err := r.ProbeGitHubRESTBudget(t.Context(), connector.Issue{Identifier: "fixture/detent#1"})
+			_, _, err := provider.ProbeRESTBudget(t.Context(), connector.Issue{Identifier: "fixture/detent#1"})
 			results <- err
 		}()
 	}
@@ -700,25 +605,25 @@ func TestRunnerWorkerGitHubBudgetRecoveryOwnership(t *testing.T) {
 		t.Fatal("parallel recovery retained duplicate identity reads or lost current budgets")
 	}
 	cfg.Worker.GitHubToken = "other-token"
-	r.workflow.Config = cfg
+	currentWorkflow.Config = cfg
 	beforeIdentity = identityReads.Load()
-	if budget, _, err := r.ProbeGitHubRESTBudget(t.Context(), connector.Issue{}); err != nil || budget.Consumer != telemetry.RESTConsumerSharedPool || identityReads.Load()-beforeIdentity != 2 {
+	if budget, _, err := provider.ProbeRESTBudget(t.Context(), connector.Issue{}); err != nil || budget.Consumer != telemetry.RESTConsumerSharedPool || identityReads.Load()-beforeIdentity != 2 {
 		t.Fatalf("different tokens for same principal: budget=%+v error=%v", budget, err)
 	}
 	cfg.Worker.GitHubToken = "shared-token"
 	cfg.Worker.GitHubRESTMinReserve = 300
-	r.workflow.Config = cfg
-	if _, _, err := r.ProbeGitHubRESTBudget(t.Context(), connector.Issue{}); !errors.Is(err, ErrWorkerGitHubSharedReserve) {
+	currentWorkflow.Config = cfg
+	if _, _, err := provider.ProbeRESTBudget(t.Context(), connector.Issue{}); !errors.Is(err, ErrSharedReserve) {
 		t.Fatalf("changed shared reserve = %v", err)
 	}
 	cfg.Worker.GitHubRESTMinReserve = 500
 	cfg.Worker.GitHubToken, cfg.Tracker.APIKey = "revoked-token", "revoked-token"
-	r.workflow.Config = cfg
-	var monitorErr *WorkerGitHubBudgetMonitorError
-	if _, supported, err := r.ProbeGitHubRESTBudget(t.Context(), connector.Issue{}); !supported || !errors.As(err, &monitorErr) || monitorErr.Operation != "recovery_probe" {
+	currentWorkflow.Config = cfg
+	var monitorErr *BudgetMonitorError
+	if _, supported, err := provider.ProbeRESTBudget(t.Context(), connector.Issue{}); !supported || !errors.As(err, &monitorErr) || monitorErr.Operation != "recovery_probe" {
 		t.Fatalf("revoked recovery token: supported=%t error=%v", supported, err)
 	}
-	if _, err := r.workerGitHubPolicy(t.Context(), cfg, "fixture/detent#1"); !errors.As(err, &monitorErr) || monitorErr.Operation != "credential_classification_worker" {
+	if _, err := provider.Policy(t.Context(), cfg, "fixture/detent#1"); !errors.As(err, &monitorErr) || monitorErr.Operation != "credential_classification_worker" {
 		t.Fatalf("revoked launch token = %v", err)
 	}
 }
@@ -728,18 +633,18 @@ func TestWorkerGitHubSharedReserveValidation(t *testing.T) {
 
 	tests := []struct {
 		name      string
-		mode      workerGitHubCredentialMode
+		mode      CredentialMode
 		reserve   int64
 		wantError bool
 	}{
-		{name: "shared reserve above floor", mode: workerGitHubCredentialShared, reserve: 1250},
-		{name: "shared reserve equal to floor", mode: workerGitHubCredentialShared, reserve: 1000, wantError: true},
-		{name: "distinct reserve equal to floor remains valid", mode: workerGitHubCredentialDistinct, reserve: 1000},
+		{name: "shared reserve above floor", mode: CredentialShared, reserve: 1250},
+		{name: "shared reserve equal to floor", mode: CredentialShared, reserve: 1000, wantError: true},
+		{name: "distinct reserve equal to floor remains valid", mode: CredentialDistinct, reserve: 1000},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			policy := workerGitHubPolicy{
+			policy := Policy{
 				Enabled:           true,
 				CredentialMode:    tt.mode,
 				PrincipalID:       42,
@@ -747,9 +652,9 @@ func TestWorkerGitHubSharedReserveValidation(t *testing.T) {
 				OrchestratorFloor: 1000,
 			}
 			policy.Principal.Login = "detent-worker[bot]"
-			_, err := policy.classifyCredential(context.Background())
-			if got := errors.Is(err, ErrWorkerGitHubSharedReserve); got != tt.wantError {
-				t.Fatalf("classifyCredential() error = %v, shared reserve error=%t, want %t", err, got, tt.wantError)
+			_, err := policy.ClassifyCredential(context.Background())
+			if got := errors.Is(err, ErrSharedReserve); got != tt.wantError {
+				t.Fatalf("ClassifyCredential() error = %v, shared reserve error=%t, want %t", err, got, tt.wantError)
 			}
 		})
 	}
@@ -760,9 +665,9 @@ func TestWorkerGitHubGovernorBoundsStalledProbe(t *testing.T) {
 
 	requestStarted := make(chan struct{}, 1)
 	cancelProbe := make(chan context.CancelFunc, 1)
-	policy := workerGitHubPolicy{
+	policy := Policy{
 		Enabled:            true,
-		CredentialMode:     workerGitHubCredentialDistinct,
+		CredentialMode:     CredentialDistinct,
 		Token:              "worker-token",
 		CredentialIdentity: "github-rest:worker",
 		GraphQLURL:         "https://api.github.test/graphql",
@@ -786,7 +691,7 @@ func TestWorkerGitHubGovernorBoundsStalledProbe(t *testing.T) {
 	}
 	result := make(chan governorResult, 1)
 	go func() {
-		ctx, stop, err := startWorkerGitHubGovernor(context.Background(), policy, nil)
+		ctx, stop, err := StartGovernor(context.Background(), policy, nil)
 		result <- governorResult{ctxErr: ctx.Err(), stop: stop, err: err}
 	}()
 
@@ -825,8 +730,8 @@ func TestWorkerGitHubProbeFailureIsInstanceDiagnostic(t *testing.T) {
 				poll := make(chan time.Time, 1)
 				observed := make(chan struct{}, 1)
 				var calls atomic.Int64
-				policy := workerGitHubPolicy{
-					Enabled: true, CredentialMode: workerGitHubCredentialDistinct,
+				policy := Policy{
+					Enabled: true, CredentialMode: CredentialDistinct,
 					Token: "worker-token", CredentialIdentity: "github-rest:worker",
 					RateLimitURL: "https://api.github.test/rate_limit",
 					MinRemaining: 1000, Poll: poll,
@@ -848,7 +753,7 @@ func TestWorkerGitHubProbeFailureIsInstanceDiagnostic(t *testing.T) {
 					Logger: slog.New(slog.NewTextHandler(&logs, nil)),
 				}
 				preclassifyWorkerGitHubPolicy(&policy)
-				governedCtx, stop, err := startWorkerGitHubGovernor(t.Context(), policy, nil)
+				governedCtx, stop, err := StartGovernor(t.Context(), policy, nil)
 				if err != nil || governedCtx.Err() != nil {
 					t.Fatalf("launch: error=%v context=%v", err, governedCtx.Err())
 				}
@@ -877,61 +782,12 @@ func TestWorkerGitHubProbeFailureIsInstanceDiagnostic(t *testing.T) {
 	}
 }
 
-func TestWorkerGitHubPeriodicMonitorFailureThroughSupervisor(t *testing.T) {
-	t.Parallel()
-
-	poll := make(chan time.Time, 1)
-	probeDone := make(chan struct{})
-	var calls atomic.Int64
-	policy := workerGitHubPolicy{
-		Enabled:            true,
-		CredentialMode:     workerGitHubCredentialDistinct,
-		Token:              "worker-token",
-		CredentialIdentity: "github-rest:worker",
-		RateLimitURL:       "https://api.github.test/rate_limit",
-		GraphQLURL:         "https://api.github.test/graphql",
-		MinRemaining:       1000,
-		OrchestratorFloor:  1000,
-		Poll:               poll,
-		HTTPClient: workerGitHubHTTPClientFunc(func(*http.Request) (*http.Response, error) {
-			if calls.Add(1) > 1 {
-				close(probeDone)
-				return nil, errors.New("periodic DNS failure")
-			}
-			return workerGitHubRateLimitResponse(), nil
-		}),
-		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-	}
-	preclassifyWorkerGitHubPolicy(&policy)
-	backend := workerGitHubGovernorBackend{
-		policy:    policy,
-		poll:      poll,
-		result:    RunResult{FinalState: FinalStateCompleted, TurnStarted: true, Tokens: TokenTotals{InputTokens: 2_000_000, OutputTokens: 1_000_000, TotalTokens: 3_000_000}},
-		probeDone: probeDone,
-	}
-	supervisor, err := NewSupervisor(backend, SupervisorConfig{})
-	if err != nil {
-		t.Fatalf("NewSupervisor() error = %v", err)
-	}
-	completion := supervisor.Run(t.Context(), RunRequest{Issue: connector.Issue{ID: "issue-2028"}, Attempt: 4})
-
-	if completion.Err != nil || completion.Result.FinalState != FinalStateCompleted {
-		t.Fatalf("completion = %#v, want successful active turn after probe failure", completion)
-	}
-	if completion.Retryable || completion.RetryAttempt != 0 || completion.RetryDelay != 0 {
-		t.Fatalf("generic retry state = %v, %d, %s; want completed turn", completion.Retryable, completion.RetryAttempt, completion.RetryDelay)
-	}
-	if completion.Result.Tokens.TotalTokens != 3_000_000 {
-		t.Fatalf("tokens = %#v, want actual usage intact", completion.Result.Tokens)
-	}
-}
-
 func TestMergeAgentRateLimitsPreservesWorkerAndProviderBudgets(t *testing.T) {
 	t.Parallel()
 
 	worker := &telemetry.RateLimits{GitHubRESTBudgets: []telemetry.RESTBudget{{Consumer: telemetry.RESTConsumerWorker, CredentialIdentity: "worker", Remaining: 4000}}}
 	provider := &telemetry.RateLimits{LimitID: "codex", Primary: &telemetry.RateLimitBucket{Remaining: 50}}
-	merged := mergeAgentRateLimits(worker, provider)
+	merged := MergeRateLimits(worker, provider)
 	if merged.LimitID != "codex" || merged.Primary == nil || merged.Primary.Remaining != 50 {
 		t.Fatalf("merged provider rate limits = %#v", merged)
 	}
@@ -988,10 +844,10 @@ func workerGitHubPrincipalServer(t *testing.T, orchestratorUserID int64) *httpte
 	}))
 }
 
-func workerGitHubTestPolicy(server *httptest.Server, logs *bytes.Buffer) workerGitHubPolicy {
-	return workerGitHubPolicy{
+func workerGitHubTestPolicy(server *httptest.Server, logs *bytes.Buffer) Policy {
+	return Policy{
 		Enabled:            true,
-		CredentialMode:     workerGitHubCredentialDistinct,
+		CredentialMode:     CredentialDistinct,
 		Token:              "worker-token",
 		CredentialIdentity: "github-rest:worker",
 		RateLimitURL:       server.URL + "/rate_limit",
@@ -1006,38 +862,10 @@ func workerGitHubTestPolicy(server *httptest.Server, logs *bytes.Buffer) workerG
 	}
 }
 
-type workerGitHubCaptureBackend struct {
-	request AgentTurnRequest
-}
-
-type workerGitHubGovernorBackend struct {
-	policy    workerGitHubPolicy
-	poll      chan<- time.Time
-	result    RunResult
-	probeDone <-chan struct{}
-}
-
 type workerGitHubHTTPClientFunc func(*http.Request) (*http.Response, error)
 
 func (f workerGitHubHTTPClientFunc) Do(request *http.Request) (*http.Response, error) {
 	return f(request)
-}
-
-func (b workerGitHubGovernorBackend) Run(ctx context.Context, _ RunRequest) (RunResult, error) {
-	governedCtx, stop, err := startWorkerGitHubGovernor(ctx, b.policy, nil)
-	if err != nil {
-		return b.result, err
-	}
-	b.poll <- time.Now()
-	select {
-	case <-b.probeDone:
-	case <-ctx.Done():
-		return b.result, ctx.Err()
-	}
-	if governedCtx.Err() != nil {
-		return b.result, context.Cause(governedCtx)
-	}
-	return b.result, stop()
 }
 
 func workerGitHubRateLimitResponse() *http.Response {
@@ -1058,14 +886,9 @@ func workerGitHubPrincipalResponse() *http.Response {
 	}
 }
 
-func preclassifyWorkerGitHubPolicy(policy *workerGitHubPolicy) {
+func preclassifyWorkerGitHubPolicy(policy *Policy) {
 	policy.PrincipalID = 42
 	policy.Principal.Login = "detent-worker[bot]"
-}
-
-func (b *workerGitHubCaptureBackend) RunTurn(_ context.Context, request AgentTurnRequest, _ AgentUpdateHandler) (AgentTurnResult, error) {
-	b.request = request
-	return AgentTurnResult{}, nil
 }
 
 func TestWorkerGitHubFilteredEnvironment(t *testing.T) {
@@ -1076,16 +899,18 @@ func TestWorkerGitHubFilteredEnvironment(t *testing.T) {
 	}
 	for _, host := range []string{"github.com", "github.example.com"} {
 		t.Run(host, func(t *testing.T) {
-			request := AgentTurnRequest{TempDir: t.TempDir(), workerGitHub: workerGitHubPolicy{Token: "test-worker-token", Principal: connector.IssueActor{Login: "worker"}, GraphQLURL: "https://" + host + "/api/graphql"}}
-			if err := configureWorkerGitHubEnvironment(&request); err != nil {
+			tempDir := t.TempDir()
+			var env procgroup.Environment
+			policy := Policy{Token: "test-worker-token", Principal: connector.IssueActor{Login: "worker"}, GraphQLURL: "https://" + host + "/api/graphql"}
+			if err := ConfigureEnvironment(tempDir, &env, policy); err != nil {
 				t.Fatal(err)
 			}
 			cmd := exec.CommandContext(t.Context(), gh, "auth", "token", "--hostname", host)
-			cmd.Dir = request.TempDir
+			cmd.Dir = tempDir
 			cmd.Env = []string{
-				"GH_CONFIG_DIR=" + request.Environment.Variables["GH_CONFIG_DIR"],
-				"HOME=" + request.TempDir,
-				"XDG_STATE_HOME=" + filepath.Join(request.TempDir, "state"),
+				"GH_CONFIG_DIR=" + env.Variables["GH_CONFIG_DIR"],
+				"HOME=" + tempDir,
+				"XDG_STATE_HOME=" + filepath.Join(tempDir, "state"),
 				"PATH=" + os.Getenv("PATH"),
 			}
 			output, err := cmd.Output()
@@ -1117,11 +942,11 @@ func TestWorkerGitHubCLIAuthenticationPreflight(t *testing.T) {
 		{name: "disabled"}, {name: "configured", token: "test-worker-token"}, {name: "missing config", token: "test-worker-token", remove: true, wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			policy := workerGitHubPolicy{Token: tc.token, Principal: connector.IssueActor{Login: "worker"}}
+			policy := Policy{Token: tc.token, Principal: connector.IssueActor{Login: "worker"}}
 			if tc.inherit {
 				cfg := config.Default().WithRuntimeGitHubToken(tc.token)
 				var err error
-				policy, err = newWorkerGitHubPolicy(t.Context(), cfg, "example", "#2794", func(string) string { return "" }, nil, nil, nil)
+				policy, err = NewPolicy(t.Context(), cfg, "example", "#2794", func(string) string { return "" }, nil, nil, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1130,20 +955,21 @@ func TestWorkerGitHubCLIAuthenticationPreflight(t *testing.T) {
 				}
 			}
 			policy.Principal = connector.IssueActor{Login: "worker"}
-			request := AgentTurnRequest{TempDir: t.TempDir(), workerGitHub: policy}
-			if err := configureWorkerGitHubEnvironment(&request); err != nil {
+			tempDir := t.TempDir()
+			var env procgroup.Environment
+			if err := ConfigureEnvironment(tempDir, &env, policy); err != nil {
 				t.Fatal(err)
 			}
 			if tc.remove {
-				if err := os.Remove(filepath.Join(request.TempDir, "github-cli", "hosts.yml")); err != nil {
+				if err := os.Remove(filepath.Join(tempDir, "github-cli", "hosts.yml")); err != nil {
 					t.Fatal(err)
 				}
 			}
-			err := policy.verifyCLIAuthentication(t.Context(), request.Environment)
+			err := policy.verifyCLIAuthentication(t.Context(), env)
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("preflight error = %v", err)
 			}
-			if tc.wantErr && (!errors.Is(err, ErrWorkerGitHubBudgetMonitor) || !strings.Contains(err.Error(), "instance") || strings.Contains(err.Error(), tc.token)) {
+			if tc.wantErr && (!errors.Is(err, ErrBudgetMonitor) || !strings.Contains(err.Error(), "instance") || strings.Contains(err.Error(), tc.token)) {
 				t.Fatalf("unclassified or unsafe error: %v", err)
 			}
 		})
@@ -1160,13 +986,13 @@ func TestWorkerGitHubClassificationSecondaryCooldown(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			policy := workerGitHubTestPolicy(server, new(bytes.Buffer))
-			policy.CredentialMode = workerGitHubCredentialUnclassified
+			policy.CredentialMode = CredentialUnclassified
 			policy.HTTPClient = workerGitHubHTTPClientFunc(func(*http.Request) (*http.Response, error) {
 				cancel()
 				return &http.Response{StatusCode: status, Header: http.Header{"Retry-After": []string{"60"}}, Body: io.NopCloser(strings.NewReader(`{"message":"You have exceeded a secondary rate limit"}`))}, nil
 			})
-			_, _, err := startWorkerGitHubGovernor(ctx, policy, nil)
-			if errors.Is(err, ErrWorkerGitHubBudgetMonitor) {
+			_, _, err := StartGovernor(ctx, policy, nil)
+			if errors.Is(err, ErrBudgetMonitor) {
 				t.Fatalf("secondary throttle registered monitor failure: %v", err)
 			}
 			if !errors.Is(err, context.Canceled) {
@@ -1205,7 +1031,7 @@ func TestWorkerGitHubClassificationWaitsForSharedCooldown(t *testing.T) {
 					}
 					return workerGitHubPrincipalResponse(), nil
 				})
-				policy := workerGitHubPolicy{Enabled: true, CredentialMode: workerGitHubCredentialUnclassified, Token: token, GraphQLURL: "https://github.test/graphql", HTTPClient: client}
+				policy := Policy{Enabled: true, CredentialMode: CredentialUnclassified, Token: token, GraphQLURL: "https://github.test/graphql", HTTPClient: client}
 				if tt.existing {
 					shared, err := githubconnector.NewClient(githubconnector.ClientConfig{Endpoint: policy.GraphQLURL, TokenSource: githubconnector.StaticTokenSource(policy.Token), HTTPClient: client})
 					if err != nil {
@@ -1215,7 +1041,7 @@ func TestWorkerGitHubClassificationWaitsForSharedCooldown(t *testing.T) {
 						t.Fatalf("seed cooldown: %v", err)
 					}
 				}
-				classified, err := policy.classifyCredential(t.Context())
+				classified, err := policy.ClassifyCredential(t.Context())
 				if err != nil {
 					t.Fatal(err)
 				}

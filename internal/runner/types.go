@@ -22,6 +22,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/runner/internal/runobserve"
 	"github.com/digitaldrywood/detent/internal/runner/prompt"
 	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
+	"github.com/digitaldrywood/detent/internal/runner/workergithub"
 	sessionmodel "github.com/digitaldrywood/detent/internal/runnersession/model"
 	"github.com/digitaldrywood/detent/internal/runtimeoutput"
 	"github.com/digitaldrywood/detent/internal/securityaudit"
@@ -403,7 +404,7 @@ type AgentTurnRequest struct {
 	Environment             procgroup.Environment
 	MaxRSSBytes             uint64
 	RSSPollInterval         time.Duration
-	workerGitHub            workerGitHubPolicy
+	workerGitHub            workergithub.Policy
 	processRSS              func(context.Context, procgroup.Identity) (uint64, error)
 	reserveScratch          func(context.Context, string) error
 }
@@ -1086,4 +1087,17 @@ var (
 	issueFieldValue         = dispatchctl.IssueFieldValue
 	removePathWithRetry     = dispatchctl.RemovePathWithRetry
 	waitForPathRemovalRetry = dispatchctl.WaitForPathRemovalRetry
+
+	ErrWorkerGitHubSharedReserve       = workergithub.ErrSharedReserve
+	ErrWorkerGitHubRESTReserved        = workergithub.ErrRESTReserved
+	ErrWorkerGitHubBudgetMonitor       = workergithub.ErrBudgetMonitor
+	ErrWorkerGitHubTokenResolution     = workergithub.ErrTokenResolution
+	AsWorkerGitHubTokenResolutionError = workergithub.AsTokenResolutionError
+	AsWorkerGitHubBudgetMonitorError   = workergithub.AsBudgetMonitorError
+	PrepareSSHSource                   = workergithub.PrepareSSHSource
+)
+
+type (
+	WorkerGitHubTokenResolutionError = workergithub.TokenResolutionError
+	WorkerGitHubBudgetMonitorError   = workergithub.BudgetMonitorError
 )

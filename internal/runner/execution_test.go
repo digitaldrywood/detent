@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,8 +23,10 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/runner/conversation"
 	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
+	"github.com/digitaldrywood/detent/internal/runner/workergithub"
 
 	"github.com/digitaldrywood/detent/internal/agentidentity"
 	"github.com/digitaldrywood/detent/internal/config"
@@ -3370,5 +3373,192 @@ func TestRunConversationBindingOrder(t *testing.T) {
 				t.Fatalf("legacy bind named an unverified thread: %s", execution.resumeThread)
 			}
 		})
+	}
+}
+
+type workerGitHubHTTPClientFunc func(*http.Request) (*http.Response, error)
+
+func (f workerGitHubHTTPClientFunc) Do(request *http.Request) (*http.Response, error) {
+	return f(request)
+}
+
+func workerGitHubRateLimitResponse() *http.Response {
+	resetAt := time.Now().Add(time.Hour).Unix()
+	body := fmt.Sprintf(`{"resources":{"core":{"limit":5000,"used":800,"remaining":4200,"reset":%d}}}`, resetAt)
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     make(http.Header),
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+}
+
+func workerGitHubPrincipalResponse() *http.Response {
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     make(http.Header),
+		Body:       io.NopCloser(strings.NewReader(`{"data":{"viewer":{"databaseId":42,"login":"detent-worker[bot]","__typename":"Bot"}}}`)),
+	}
+}
+
+type workerGitHubCaptureBackend struct {
+	request AgentTurnRequest
+}
+
+func (b *workerGitHubCaptureBackend) RunTurn(_ context.Context, request AgentTurnRequest, _ AgentUpdateHandler) (AgentTurnResult, error) {
+	b.request = request
+	return AgentTurnResult{}, nil
+}
+
+func TestRunAgentBackendTurnAppliesWorkerGitHubPolicy(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/graphql":
+			_, _ = w.Write([]byte(`{"data":{"viewer":{"databaseId":42,"login":"detent-worker[bot]","__typename":"Bot"}}}`))
+		case "/rate_limit":
+			_, _ = fmt.Fprintf(w, `{"resources":{"core":{"limit":5000,"used":800,"remaining":4200,"reset":%d}}}`, time.Now().Add(time.Hour).Unix())
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+	dedicated := workergithub.Policy{
+		Enabled:            true,
+		CredentialMode:     workergithub.CredentialDistinct,
+		Token:              "worker-token",
+		CredentialIdentity: "github-rest:worker",
+		RateLimitURL:       server.URL + "/rate_limit",
+		GraphQLURL:         server.URL + "/graphql",
+		MinRemaining:       1000,
+		OrchestratorFloor:  1000,
+		PollInterval:       time.Hour,
+		HTTPClient:         server.Client(),
+		Logger:             slog.New(slog.NewTextHandler(io.Discard, nil)),
+		ProjectID:          "detent",
+		IssueIdentifier:    "example-org/example-project#1724",
+	}
+	tests := []struct {
+		name   string
+		policy workergithub.Policy
+	}{
+		{name: "disabled"},
+		{name: "dedicated", policy: dedicated},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			backend := &workerGitHubCaptureBackend{}
+			var rateLimitUpdates int
+			_, runErr, cleanupErr := runAgentBackendTurn(context.Background(), backend, AgentTurnRequest{
+				Workspace: t.TempDir(),
+				Environment: procgroup.Environment{Variables: map[string]string{
+					"GH_TOKEN":     "ambient-gh",
+					"GITHUB_TOKEN": "ambient-github",
+				}},
+				workerGitHub: tt.policy,
+			}, func(update AgentUpdate) error {
+				if update.Type == AgentUpdateRateLimits && update.RateLimits != nil && len(update.RateLimits.GitHubRESTBudgets) == 1 {
+					rateLimitUpdates++
+				}
+				return nil
+			})
+			if runErr != nil || cleanupErr != nil {
+				t.Fatalf("runAgentBackendTurn() errors = %v, %v", runErr, cleanupErr)
+			}
+			if tt.policy.Enabled && rateLimitUpdates != 1 {
+				t.Fatalf("rateLimitUpdates = %d, want 1", rateLimitUpdates)
+			}
+			variables := backend.request.Environment.Variables
+			if variables["GH_TOKEN"] != "" || variables["GITHUB_TOKEN"] != "" {
+				t.Fatal("worker token environment was not cleared")
+			}
+			if variables["GH_ENTERPRISE_TOKEN"] != "" || variables["GITHUB_ENTERPRISE_TOKEN"] != "" {
+				t.Fatal("worker enterprise token environment was not cleared")
+			}
+			if variables["GH_CONFIG_DIR"] != filepath.Join(backend.request.TempDir, "github-cli") {
+				t.Fatalf("GH_CONFIG_DIR = %q, want isolated worker scratch", variables["GH_CONFIG_DIR"])
+			}
+		})
+	}
+}
+
+func TestRunnerWorkerGitHubBridgeWiring(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/graphql":
+			_, _ = w.Write([]byte(`{"data":{"viewer":{"databaseId":42,"login":"detent-worker[bot]","__typename":"Bot"}}}`))
+		case "/rate_limit":
+			_, _ = fmt.Fprintf(w, `{"resources":{"core":{"limit":5000,"used":100,"remaining":4900,"reset":%d}}}`, time.Now().Add(time.Hour).Unix())
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	var logs bytes.Buffer
+	cfg := config.Default()
+	cfg.Tracker.Kind = config.TrackerGitHub
+	cfg.Tracker.Endpoint = server.URL + "/graphql"
+	cfg.Tracker.APIKey = "shared-token"
+	cfg.Tracker.GitHubRESTMinReserve = 300
+	cfg.Worker.GitHubToken = "$WORKER_GH_TOKEN"
+	cfg.Worker.GitHubRESTMinReserve = 500
+	cfg.Worker.GitHubRESTPollIntervalMS = 3600000
+
+	r := &Runner{
+		projectID: "proj-bridge",
+		logger:    slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
+		lookupEnv: func(key string) string {
+			if key == "WORKER_GH_TOKEN" {
+				return "shared-token"
+			}
+			return ""
+		},
+		workflow: config.Workflow{Config: cfg},
+	}
+
+	policy, err := r.workerGitHubPolicy(t.Context(), cfg, "example-org/example-project#1")
+	if err != nil {
+		t.Fatalf("workerGitHubPolicy() error = %v", err)
+	}
+	if policy.ProjectID != "proj-bridge" || policy.Token != "shared-token" || policy.PrincipalID != 42 {
+		t.Fatalf("policy = %+v, want projectID/token/principal wired from Runner", policy)
+	}
+
+	budget, supported, err := r.ProbeGitHubRESTBudget(t.Context(), connector.Issue{Identifier: "example-org/example-project#1"})
+	if err != nil || !supported || budget.Remaining != 4900 || budget.Consumer != telemetry.RESTConsumerSharedPool {
+		t.Fatalf("ProbeGitHubRESTBudget() = %+v, %t, %v", budget, supported, err)
+	}
+
+	r.logWorkerGitHubPolicyError(connector.Issue{ID: "issue-1", Identifier: "example-org/example-project#1"}, &WorkerGitHubTokenResolutionError{
+		Attempts: 3,
+		Timeout:  15 * time.Second,
+		Err:      context.DeadlineExceeded,
+	}, telemetry.WorkAttemptIDKey, int64(2055))
+	r.logWorkerGitHubPolicyError(connector.Issue{ID: "issue-1", Identifier: "example-org/example-project#1"}, errors.New("refused"))
+
+	preflightErr := errors.New("preflight failed")
+	cleanupErr := errors.New("cleanup failed")
+	if got := r.agentPreflightError(preflightErr, cleanupErr); !errors.Is(got, cleanupErr) || errors.Is(got, preflightErr) {
+		t.Fatalf("agentPreflightError() = %v, want cleanupErr only", got)
+	}
+
+	output := logs.String()
+	for _, want := range []string{
+		"worker_github_token_resolution_unavailable",
+		"attempts=3",
+		"timeout_ms=15000",
+		"worker_github_credential_refused",
+		"agent preflight failed before scratch cleanup",
+		"project_id=proj-bridge",
+	} {
+		if !strings.Contains(output, want) {
+			t.Fatalf("logs = %q, want containing %q", output, want)
+		}
 	}
 }

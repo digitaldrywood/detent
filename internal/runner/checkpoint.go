@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
+	"github.com/digitaldrywood/detent/internal/runner/workergithub"
 
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/procgroup"
@@ -173,7 +174,7 @@ func (r *Runner) workerCheckpoint(ctx context.Context, c *workerCheckpoint, reas
 		}
 	}()
 	turn.TempDir = tempDir
-	if err := configureWorkerGitHubEnvironment(&turn); err != nil {
+	if err := workergithub.ConfigureEnvironment(turn.TempDir, &turn.Environment, turn.workerGitHub); err != nil {
 		finish("Checkpoint credentials were unavailable. Publication was not attempted; inspect retained local work.")
 		return execution
 	}

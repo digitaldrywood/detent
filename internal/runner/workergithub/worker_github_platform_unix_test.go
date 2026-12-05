@@ -1,6 +1,6 @@
 //go:build !windows
 
-package runner
+package workergithub
 
 import (
 	"io"
@@ -14,10 +14,10 @@ import (
 	"testing"
 
 	"github.com/digitaldrywood/detent/internal/connector"
+	"github.com/digitaldrywood/detent/internal/procgroup"
 )
 
 func TestWorkerGitHubCLIAuthStatus(t *testing.T) {
-
 	gh, err := exec.LookPath("gh")
 	if err != nil {
 		t.Fatal("GitHub CLI is required for the local CLI integration fixture")
@@ -49,16 +49,16 @@ func TestWorkerGitHubCLIAuthStatus(t *testing.T) {
 	server.Listener = listener
 	server.Start()
 	t.Cleanup(server.Close)
-	policy := workerGitHubPolicy{Token: "test-worker-token", Principal: connector.IssueActor{Login: "worker"}, GraphQLURL: "https://github.com/graphql"}
-	request := AgentTurnRequest{TempDir: dir, workerGitHub: policy}
-	if err := configureWorkerGitHubEnvironment(&request); err != nil {
+	policy := Policy{Token: "test-worker-token", Principal: connector.IssueActor{Login: "worker"}, GraphQLURL: "https://github.com/graphql"}
+	var env procgroup.Environment
+	if err := ConfigureEnvironment(dir, &env, policy); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "github-cli", "config.yml"), []byte("http_unix_socket: gh.sock\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	cmd := exec.CommandContext(t.Context(), gh, "auth", "status", "--hostname", policy.cliHost())
-	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "GH_CONFIG_DIR=" + request.Environment.Variables["GH_CONFIG_DIR"], "HOME=" + dir}
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "GH_CONFIG_DIR=" + env.Variables["GH_CONFIG_DIR"], "HOME=" + dir}
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("gh auth status: %v: %s", err, output)
 	}

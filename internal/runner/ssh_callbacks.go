@@ -14,6 +14,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runner/sshexec"
+	"github.com/digitaldrywood/detent/internal/runner/workergithub"
 	sessionmodel "github.com/digitaldrywood/detent/internal/runnersession/model"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -314,12 +315,12 @@ type SSHBudgetGuard = sshexec.BudgetGuard
 // before crossing SSH. Configuration and secrets are sent only over stdin.
 func ResolveSSHWorkflow(ctx context.Context, workflow config.Workflow) (config.Workflow, error) {
 	cfg := &workflow.Config
-	token, err := resolveWorkerGitHubSecret(ctx, cfg.Worker.GitHubToken, os.Getenv, defaultWorkerGitHubToken, workerGitHubTokenResolutionOptions{Timeout: time.Duration(cfg.Worker.GitHubTokenResolutionTimeoutMS) * time.Millisecond, MaxAttempts: workerGitHubTokenResolutionDefaultAttempts, RetryBackoff: workerGitHubTokenResolutionDefaultRetryDelay})
+	token, err := workergithub.ResolveSecret(ctx, cfg.Worker.GitHubToken, os.Getenv, workergithub.DefaultToken, workergithub.TokenResolutionOptions{Timeout: time.Duration(cfg.Worker.GitHubTokenResolutionTimeoutMS) * time.Millisecond, MaxAttempts: workergithub.TokenResolutionDefaultAttempts, RetryBackoff: workergithub.TokenResolutionDefaultRetryDelay})
 	if err != nil {
 		return config.Workflow{}, err
 	}
 	cfg.Worker.GitHubToken = token
-	credential, err := resolveWorkerGitHubSecretReference(cfg.Tracker.APIKey, os.Getenv)
+	credential, err := workergithub.ResolveSecretReference(cfg.Tracker.APIKey, os.Getenv)
 	if err != nil {
 		return config.Workflow{}, err
 	}
