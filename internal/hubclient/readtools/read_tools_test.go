@@ -1,4 +1,4 @@
-package scenariotest
+package readtools_test
 
 import (
 	"context"
@@ -19,6 +19,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/hubclient/api"
 	executioncontract "github.com/digitaldrywood/detent/internal/hubclient/execution"
+	"github.com/digitaldrywood/detent/internal/hubclient/internal/scenariotest"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/isolation"
@@ -31,9 +32,9 @@ import (
 	"github.com/digitaldrywood/detent/internal/workflowmetrics"
 )
 
-func RunNativeCommentReadFallback(t *testing.T, factories Constructors) {
-	RepositoryRootOnce.Do(func() { NativeChangeFixtureRoot = os.Getenv("TMPDIR") })
-	h := NewPlannerHub(t, "In Review", []tracker.NativeState{{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress", "Done"}}, {Name: "In Progress", Dispatchable: true, Transitions: []string{"In Review", "Done", "Todo"}}, {Name: "In Review", Transitions: []string{"In Progress", "Done"}}, {Name: "Done", Terminal: true, Transitions: []string{"Todo"}}}, factories)
+func runNativeCommentReadFallback(t *testing.T, factories scenariotest.Constructors) {
+	scenariotest.RepositoryRootOnce.Do(func() { scenariotest.NativeChangeFixtureRoot = os.Getenv("TMPDIR") })
+	h := scenariotest.NewPlannerHub(t, "In Review", []tracker.NativeState{{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress", "Done"}}, {Name: "In Progress", Dispatchable: true, Transitions: []string{"In Review", "Done", "Todo"}}, {Name: "In Review", Transitions: []string{"In Progress", "Done"}}, {Name: "Done", Terminal: true, Transitions: []string{"Todo"}}}, factories)
 	issue := h.CreateInProgress(t, "Oversized comment history")
 	h.Claim(t, issue.ID)
 	item := tracker.NativeWorkItemID(issue.ID)
@@ -49,7 +50,7 @@ func RunNativeCommentReadFallback(t *testing.T, factories Constructors) {
 		}
 		expected[index] = comment
 	}
-	execution := h.Scheduler.RunExecution(issue.ID).(*OwnedExecution)
+	execution := h.Scheduler.RunExecution(issue.ID).(*scenariotest.OwnedExecution)
 	if err := execution.Start(t.Context(), tracker.NativeExecutionIdentity{Role: "code", Backend: "codex", Model: "test"}); err != nil {
 		t.Fatal(err)
 	}
@@ -111,9 +112,9 @@ func RunNativeCommentReadFallback(t *testing.T, factories Constructors) {
 			if test.name == "over byte budget" {
 				payload = append(payload, strings.Repeat(" ", operatortool.WorkBulkExportMaxBytes+1-len(payload))...)
 			}
-			client := FixtureClient(execution.Claim.Source.NativeClient().Transport()).Requests
+			client := scenariotest.FixtureClient(execution.Claim.Source.NativeClient().Transport()).Requests
 			transport := client.Load()
-			client.Store(ExecutionRoundTrip(func(request *http.Request) (*http.Response, error) {
+			client.Store(scenariotest.ExecutionRoundTrip(func(request *http.Request) (*http.Response, error) {
 				if request.Method == http.MethodGet && strings.HasSuffix(request.URL.Path, "/work-items/export") {
 					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(string(payload))), Request: request}, nil
 				}
@@ -138,28 +139,28 @@ func RunNativeCommentReadFallback(t *testing.T, factories Constructors) {
 	}
 }
 
-func RunNativeExecutionReadToolsKeepHostAuthority(t *testing.T, factories Constructors) {
+func runNativeExecutionReadToolsKeepHostAuthority(t *testing.T, factories scenariotest.Constructors) {
 	originalNew := factories.New
 	factories.New = func(host executioncontract.ExecutionHost, claim executioncontract.ExecutionClaim) executioncontract.Execution {
 		claim.Lease.RunDetailBatching = false
 		return originalNew(host, claim)
 	}
 
-	RepositoryRootOnce.Do(func() { NativeChangeFixtureRoot = os.Getenv("TMPDIR") })
-	h := NewPlannerHub(t, "In Review", []tracker.NativeState{{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress", "Done"}}, {Name: "In Progress", Dispatchable: true, Transitions: []string{"In Review", "Done", "Todo"}}, {Name: "In Review", Transitions: []string{"In Progress", "Done"}}, {Name: "Done", Terminal: true, Transitions: []string{"Todo"}}}, factories)
-	FixtureClient(h.Admin.Transport()).BaseURL.Scheme = "https"
-	transport := ExecutionRoundTrip(func(request *http.Request) (*http.Response, error) {
-		if request.URL.Host != FixtureClient(h.Admin.Transport()).BaseURL.Host {
+	scenariotest.RepositoryRootOnce.Do(func() { scenariotest.NativeChangeFixtureRoot = os.Getenv("TMPDIR") })
+	h := scenariotest.NewPlannerHub(t, "In Review", []tracker.NativeState{{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress", "Done"}}, {Name: "In Progress", Dispatchable: true, Transitions: []string{"In Review", "Done", "Todo"}}, {Name: "In Review", Transitions: []string{"In Progress", "Done"}}, {Name: "Done", Terminal: true, Transitions: []string{"Todo"}}}, factories)
+	scenariotest.FixtureClient(h.Admin.Transport()).BaseURL.Scheme = "https"
+	transport := scenariotest.ExecutionRoundTrip(func(request *http.Request) (*http.Response, error) {
+		if request.URL.Host != scenariotest.FixtureClient(h.Admin.Transport()).BaseURL.Host {
 			return nil, errors.New("unexpected native read destination")
 		}
-		return FixtureClient(h.Admin.Transport()).Requests.Load().RoundTrip(request)
+		return scenariotest.FixtureClient(h.Admin.Transport()).Requests.Load().RoundTrip(request)
 	})
 	previousTransport := http.DefaultTransport
 	http.DefaultTransport = transport
 	t.Cleanup(func() { http.DefaultTransport = previousTransport })
 	issue := h.CreateInProgress(t, "Read current native evidence")
 	identityPath := filepath.Join(t.TempDir(), "private", "identity.json")
-	file, err := runnerauth.Initialize(identityPath, FixtureClient(h.Admin.Transport()).BaseURL.String())
+	file, err := runnerauth.Initialize(identityPath, scenariotest.FixtureClient(h.Admin.Transport()).BaseURL.String())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,22 +168,22 @@ func RunNativeExecutionReadToolsKeepHostAuthority(t *testing.T, factories Constr
 	if err != nil {
 		t.Fatal(err)
 	}
-	machine := Machine{BackendIsolation: isolation.Report{"codex": {isolation.Sandbox, isolation.NativeTrusted}}, ID: file.Identity.MachineID, Hostname: "read-tools", DisplayName: "Read tool runner", Capacity: 1, Version: "test"}
+	machine := scenariotest.Machine{BackendIsolation: isolation.Report{"codex": {isolation.Sandbox, isolation.NativeTrusted}}, ID: file.Identity.MachineID, Hostname: "read-tools", DisplayName: "Read tool runner", Capacity: 1, Version: "test"}
 	if _, err := api.EnrollRunner(t.Context(), identityPath, h.Organization, enrollment.Token, machine); err != nil {
 		t.Fatal(err)
 	}
-	client, err := CreateTestClient(t, Config{URL: file.HubURL, IdentityFile: identityPath, HTTPClient: &http.Client{Transport: transport}}, factories)
+	client, err := scenariotest.CreateTestClient(t, scenariotest.Config{URL: file.HubURL, IdentityFile: identityPath, HTTPClient: &http.Client{Transport: transport}}, factories)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if h.Native, err = client.Native(h.Organization, h.Project); err != nil {
 		t.Fatal(err)
 	}
-	h.Scheduler, err = NewTestScheduler(client, SchedulerConfig{OrganizationID: h.Organization, NativeProjects: map[string]tracker.ProjectID{"local": h.Project}, Machine: machine, HeartbeatInterval: time.Nanosecond, LeaseTTL: 90 * time.Second})
+	h.Scheduler, err = scenariotest.NewTestScheduler(client, scenariotest.SchedulerConfig{OrganizationID: h.Organization, NativeProjects: map[string]tracker.ProjectID{"local": h.Project}, Machine: machine, HeartbeatInterval: time.Nanosecond, LeaseTTL: 90 * time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
-	selected := CreateIndependentNativeIssue(t, h.Admin, tracker.CreateIssue{Mutation: api.NativeMutationKey(), Title: "Runner admission context", Body: "private-admission-body" + IssueContractTestSections, State: "Todo", Labels: []string{"selected-label"}})
+	selected := scenariotest.CreateIndependentNativeIssue(t, h.Admin, tracker.CreateIssue{Mutation: api.NativeMutationKey(), Title: "Runner admission context", Body: "private-admission-body" + scenariotest.IssueContractTestSections, State: "Todo", Labels: []string{"selected-label"}})
 	largeSelectors := make([]string, 33)
 	for i := range largeSelectors {
 		largeSelectors[i] = "label-" + strconv.Itoa(i)
@@ -238,12 +239,12 @@ func RunNativeExecutionReadToolsKeepHostAuthority(t *testing.T, factories Constr
 	if err != nil {
 		t.Fatal(err)
 	}
-	version := h.Publish(t, item, change.ID, NativeChangeFixtureHead("b"))
+	version := h.Publish(t, item, change.ID, scenariotest.NativeChangeFixtureHead("b"))
 	if _, err := h.Admin.DiscussChange(t.Context(), item, change.ID, tracker.DiscussChange{Mutation: api.NativeMutationKey(), VersionID: version.ID, Body: "Current version finding"}); err != nil {
 		t.Fatal(err)
 	}
 	for _, label := range []string{"c", "d", "e", "f", "g", "h"} {
-		version = h.Publish(t, item, change.ID, NativeChangeFixtureHead(label), version.ID)
+		version = h.Publish(t, item, change.ID, scenariotest.NativeChangeFixtureHead(label), version.ID)
 	}
 	for range 9 {
 		if _, err := h.Admin.DiscussChange(t.Context(), item, change.ID, tracker.DiscussChange{Mutation: api.NativeMutationKey(), VersionID: version.ID, Body: strings.Repeat("é<\n", 5000)}); err != nil {
@@ -280,12 +281,12 @@ func RunNativeExecutionReadToolsKeepHostAuthority(t *testing.T, factories Constr
 	}
 	discovered := make(map[tracker.NativeWorkItemID]string)
 	for i, fingerprint := range []string{"native-search-existing-one", "native-search-existing-two"} {
-		body := issueorigin.Stamp("Authoritative existing problem"+IssueContractTestSections, issueorigin.Origin{Kind: "worker", Source: "existing-owner", Fingerprint: fingerprint})
-		item := CreateIndependentNativeIssue(t, h.Admin, tracker.CreateIssue{Mutation: api.NativeMutationKey(), Title: "Search fixture " + strconv.Itoa(i), Body: body, State: "Todo", Priority: new(0), Labels: []string{"search-fixture"}, Assignees: []string{"operator"}})
+		body := issueorigin.Stamp("Authoritative existing problem"+scenariotest.IssueContractTestSections, issueorigin.Origin{Kind: "worker", Source: "existing-owner", Fingerprint: fingerprint})
+		item := scenariotest.CreateIndependentNativeIssue(t, h.Admin, tracker.CreateIssue{Mutation: api.NativeMutationKey(), Title: "Search fixture " + strconv.Itoa(i), Body: body, State: "Todo", Priority: new(0), Labels: []string{"search-fixture"}, Assignees: []string{"operator"}})
 		discovered[item.WorkItemID] = fingerprint
 	}
 	execution := h.Scheduler.RunExecution(issue.ID)
-	owner := execution.(*OwnedExecution)
+	owner := execution.(*scenariotest.OwnedExecution)
 	if err := owner.Start(t.Context(), tracker.NativeExecutionIdentity{Role: "merge", Backend: "git", Model: "none"}); err != nil {
 		t.Fatal(err)
 	}
@@ -302,15 +303,15 @@ func RunNativeExecutionReadToolsKeepHostAuthority(t *testing.T, factories Constr
 		t.Fatal(err)
 	}
 	writes := 0
-	nativeTransport := FixtureClient(h.Scheduler.Transport()).Requests.Load()
-	FixtureClient(h.Scheduler.Transport()).Requests.Store(ExecutionRoundTrip(func(request *http.Request) (*http.Response, error) {
+	nativeTransport := scenariotest.FixtureClient(h.Scheduler.Transport()).Requests.Load()
+	scenariotest.FixtureClient(h.Scheduler.Transport()).Requests.Store(scenariotest.ExecutionRoundTrip(func(request *http.Request) (*http.Response, error) {
 		if request.Method != http.MethodGet {
 			writes++
 		}
 		return nativeTransport.RoundTrip(request)
 	}))
 	diagnosticResult, diagnosticErr := handler(t.Context(), runner.AgentToolCall{Name: operatortool.RunnerProjectDiagnostics, Arguments: diagnosticArgs})
-	FixtureClient(h.Scheduler.Transport()).Requests.Store(nativeTransport)
+	scenariotest.FixtureClient(h.Scheduler.Transport()).Requests.Store(nativeTransport)
 	var diagnosticPage runnerauth.DiagnosticPage
 	if diagnosticErr != nil || !diagnosticResult.Success || json.Unmarshal([]byte(diagnosticResult.Content), &diagnosticPage) != nil || diagnosticPage.ProjectID != string(h.Project) || diagnosticPage.RunnerID != file.Identity.RunnerID || writes != 0 {
 		t.Fatalf("worker diagnostic=%s error=%v writes=%d", diagnosticResult.Content, diagnosticErr, writes)
@@ -372,7 +373,7 @@ func RunNativeExecutionReadToolsKeepHostAuthority(t *testing.T, factories Constr
 				t.Fatal(err)
 			}
 		}
-		if _, err := h.Admin.Change(t.Context(), item, change.ID); !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), "response exceeds 1048576 bytes") {
+		if _, err := h.Admin.Change(t.Context(), item, change.ID); !errors.Is(err, scenariotest.ErrUnavailable) || !strings.Contains(err.Error(), "response exceeds 1048576 bytes") {
 			t.Fatalf("canonical aggregate did not reproduce the runtime transport limit: %v", err)
 		}
 		runtime, err := h.Native.CurrentChange(t.Context(), item)
@@ -467,7 +468,7 @@ func RunNativeExecutionReadToolsKeepHostAuthority(t *testing.T, factories Constr
 	if err := owner.FlushRuntime(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	other := CreateIndependentNativeIssue(t, h.Admin, tracker.CreateIssue{Mutation: api.NativeMutationKey(), Title: "Another item", Body: IssueContractTestSections, State: "Todo"})
+	other := scenariotest.CreateIndependentNativeIssue(t, h.Admin, tracker.CreateIssue{Mutation: api.NativeMutationKey(), Title: "Another item", Body: scenariotest.IssueContractTestSections, State: "Todo"})
 	for _, tool := range tools {
 		if tool.Name == operatortool.WorkList && (!strings.Contains(tool.Description, "Use cursor, not offset") || strings.Contains(tool.Description, "reference must")) {
 			t.Fatal("project search advertised an unsupported paging or reference contract")
@@ -510,7 +511,7 @@ func RunNativeExecutionReadToolsKeepHostAuthority(t *testing.T, factories Constr
 			if err != nil || !result.Success || !strings.Contains(result.Content, test.want) {
 				t.Fatalf("read success=%t error=%v, expected genuine evidence %q", result.Success, err, test.want)
 			}
-			if strings.Contains(result.Content, NativeChangeAdminToken) || strings.Contains(result.Content, file.Credential) || strings.Contains(result.Content, "Bearer ") {
+			if strings.Contains(result.Content, scenariotest.NativeChangeAdminToken) || strings.Contains(result.Content, file.Credential) || strings.Contains(result.Content, "Bearer ") {
 				t.Fatal("read exposed a host credential")
 			}
 			if test.name == operatortool.WorkRuns {
@@ -638,9 +639,9 @@ func RunNativeExecutionReadToolsKeepHostAuthority(t *testing.T, factories Constr
 	}
 }
 
-func RunNativeChangeOversizedReviewRecovery(t *testing.T, factories Constructors) {
-	RepositoryRootOnce.Do(func() { NativeChangeFixtureRoot = os.Getenv("TMPDIR") })
-	h := NewPlannerHub(t, "In Review", []tracker.NativeState{{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress", "Done"}}, {Name: "In Progress", Dispatchable: true, Transitions: []string{"In Review", "Done", "Todo"}}, {Name: "In Review", Transitions: []string{"In Progress", "Done"}}, {Name: "Done", Terminal: true, Transitions: []string{"Todo"}}}, factories)
+func runNativeChangeOversizedReviewRecovery(t *testing.T, factories scenariotest.Constructors) {
+	scenariotest.RepositoryRootOnce.Do(func() { scenariotest.NativeChangeFixtureRoot = os.Getenv("TMPDIR") })
+	h := scenariotest.NewPlannerHub(t, "In Review", []tracker.NativeState{{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress", "Done"}}, {Name: "In Progress", Dispatchable: true, Transitions: []string{"In Review", "Done", "Todo"}}, {Name: "In Review", Transitions: []string{"In Progress", "Done"}}, {Name: "Done", Terminal: true, Transitions: []string{"Todo"}}}, factories)
 	type evidence struct {
 		name    string
 		item    tracker.NativeWorkItemID
@@ -656,7 +657,7 @@ func RunNativeChangeOversizedReviewRecovery(t *testing.T, factories Constructors
 		if err != nil {
 			t.Fatal(err)
 		}
-		version := h.Publish(t, item, change.ID, NativeChangeFixtureHead([]string{"b", "c", "d", "e"}[i]))
+		version := h.Publish(t, item, change.ID, scenariotest.NativeChangeFixtureHead([]string{"b", "c", "d", "e"}[i]))
 		reviews := []tracker.ChangeReview{
 			{ID: fmt.Sprintf("review_small_%d", i), VersionID: version.ID, Decision: "approved", Body: "Initial review"},
 			{ID: fmt.Sprintf("review_large_%d", i), VersionID: version.ID, Decision: "changes_requested"},
@@ -718,8 +719,8 @@ func RunNativeChangeOversizedReviewRecovery(t *testing.T, factories Constructors
 		return nil
 	})
 	h.Restart()
-	nativeTransport := FixtureClient(h.Native.Transport()).Requests.Load()
-	FixtureClient(h.Native.Transport()).Requests.Store(ExecutionRoundTrip(func(request *http.Request) (*http.Response, error) {
+	nativeTransport := scenariotest.FixtureClient(h.Native.Transport()).Requests.Load()
+	scenariotest.FixtureClient(h.Native.Transport()).Requests.Store(scenariotest.ExecutionRoundTrip(func(request *http.Request) (*http.Response, error) {
 		response, err := nativeTransport.RoundTrip(request)
 		if err != nil {
 			return nil, err
@@ -735,7 +736,7 @@ func RunNativeChangeOversizedReviewRecovery(t *testing.T, factories Constructors
 		response.Body = io.NopCloser(strings.NewReader(string(data)))
 		return response, nil
 	}))
-	t.Cleanup(func() { FixtureClient(h.Native.Transport()).Requests.Store(nativeTransport) })
+	t.Cleanup(func() { scenariotest.FixtureClient(h.Native.Transport()).Requests.Store(nativeTransport) })
 	for _, fixture := range fixtures {
 		t.Run(fixture.name, func(t *testing.T) {
 			path, err := api.ChangePath(fixture.item, fixture.change.ID, "")
@@ -758,7 +759,7 @@ func RunNativeChangeOversizedReviewRecovery(t *testing.T, factories Constructors
 			if err != nil {
 				t.Fatal(err)
 			}
-			newerVersion := h.Publish(t, fixture.item, newer.ID, NativeChangeFixtureHead("f"))
+			newerVersion := h.Publish(t, fixture.item, newer.ID, scenariotest.NativeChangeFixtureHead("f"))
 			latest, err := h.Native.CurrentChange(t.Context(), fixture.item)
 			if err != nil || latest.Change.ID != newer.ID || latest.Change.CurrentVersion != newerVersion.ID {
 				t.Fatalf("newer Change is not independently usable: %v", err)
