@@ -18,6 +18,9 @@ func TestMain(m *testing.M) {
 	if err := testenv.ClearGitEnvironment(); err != nil {
 		panic(err)
 	}
+	if err := testenv.ClearManagedGoCacheEnvironment(); err != nil {
+		panic(err)
+	}
 	os.Exit(m.Run())
 }
 

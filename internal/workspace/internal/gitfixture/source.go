@@ -48,6 +48,11 @@ func RunTests(m *testing.M) int {
 	if err := testenv.ClearGitEnvironment(); err != nil {
 		panic(err)
 	}
+	if os.Getenv("EXAMPLE_VALIDATION_PIN_FIXTURE") == "" {
+		if err := testenv.ClearManagedGoCacheEnvironment(); err != nil {
+			panic(err)
+		}
+	}
 	if err := os.Unsetenv("GOFLAGS"); err != nil {
 		panic(err)
 	}
