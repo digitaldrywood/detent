@@ -44,6 +44,7 @@ import {
   formatUsd,
 } from "./usageFormat.ts";
 import { UsageLimitsSection } from "./UsageLimits.tsx";
+import { SpriteSpendPanel } from "../reports/SpriteSpendPanel.tsx";
 import { UsageProviderChart, type UsageChartMetric } from "./UsageProviderChart.tsx";
 import { PROVIDER_ORDER, presentationFor, providersWithUsage } from "./usageProviders.ts";
 import {
@@ -584,6 +585,10 @@ export function UsageView({
                   </table>
                 )}
               </section>
+
+              {metric === "cost" && merged.spriteSpend !== undefined && merged.spriteSpend !== null ? (
+                <SpriteSpendPanel report={merged.spriteSpend} />
+              ) : null}
             </>
           )}
         </WorkspacePageContainer>

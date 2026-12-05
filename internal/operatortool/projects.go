@@ -204,6 +204,7 @@ func ProjectCatalog() []Definition {
 	}
 	out = append(out,
 		Definition{Name: "monthly_usage_costs", Description: "Read UTC monthly infrastructure cost totals and coverage. Project totals are a breakdown of organization totals, never an additional charge.", InputSchema: json.RawMessage(`{"type":"object","properties":{"project_id":{"type":"string","maxLength":256},"month":{"type":"string","pattern":"^[0-9]{4}-[0-9]{2}$"},"scope":{"type":"string","enum":["project","organization"]}},"additionalProperties":false}`), Annotations: Annotations{ReadOnly: true, Idempotent: true}, Meta: ToolMetadata{Toolset: "projects"}},
+		Definition{Name: "sprite_usage_costs", Description: "Read bounded UTC hourly (24h), daily (7d, 30d), and weekly (12w) Sprite infrastructure spend totals, time-series buckets, and coverage metadata. Project totals are a breakdown of organization totals, never an additional charge.", InputSchema: json.RawMessage(`{"type":"object","properties":{"project_id":{"type":"string","maxLength":256},"scope":{"type":"string","enum":["project","organization"]},"window":{"type":"string","enum":["24h","7d","30d","12w","all"]}},"additionalProperties":false}`), Annotations: Annotations{ReadOnly: true, Idempotent: true}, Meta: ToolMetadata{Toolset: "projects"}},
 		projectWrite[ProjectCreateInput]("create_native_project", false, false),
 		projectWrite[HostedProjectCreateInput]("create_hosted_project", true, false),
 		projectWrite[OnboardingInput]("save_onboarding", false, false),
