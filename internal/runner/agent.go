@@ -567,7 +567,7 @@ func (r agentRuntime) backendSet() agentselect.BackendSet[AgentBackend] {
 		Backends:       r.backends,
 		BackendConfigs: r.backendConfigs,
 		BackendOrder:   r.backendOrder,
-		Router:         r.router,
+		Router:         agentSelectRouter{r.router},
 		ModelSelection: r.modelSelection,
 	}
 }
@@ -2166,7 +2166,7 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 			returnErr = r.agentPreflightError(returnErr, cleanupPreflight())
 		}
 	}()
-	resolvedOverride := agentselect.ResolveRequestAgentSelection(ctx, req.selectionRequest(), processRequest, baseModel, role, workflow.Config, backendConfig, backend)
+	resolvedOverride := agentselect.Resolve(ctx, agentselect.ResolveRequest[AgentProcessRequest]{SelectionRequest: req.selectionRequest(), Process: processRequest, BaseModel: baseModel, Role: role, Config: workflow.Config, BackendConfig: backendConfig, Backend: backend, CacheAttempt: true})
 	if resolvedOverride.CatalogError != "" && resolvedOverride.Err == nil {
 		r.logger.Warn("agent model catalog discovery failed", "issue_id", req.Issue.ID, "identifier", req.Issue.Identifier, "error", resolvedOverride.CatalogError)
 	}
@@ -4323,7 +4323,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 	if err != nil {
 		return gate.ValidatorResult{}, err
 	}
-	resolvedSelection := agentselect.ResolveAgentSelection(ctx, req.Issue, processRequest, baseModel, role, workflow.Config, backendConfig, backend)
+	resolvedSelection := agentselect.Resolve(ctx, agentselect.ResolveRequest[AgentProcessRequest]{SelectionRequest: agentselect.SelectionRequest{Issue: req.Issue}, Process: processRequest, BaseModel: baseModel, Role: role, Config: workflow.Config, BackendConfig: backendConfig, Backend: backend})
 	if err := r.agentPreflightError(resolvedSelection.Err, cleanupPreflight()); err != nil {
 		return gate.ValidatorResult{}, err
 	}

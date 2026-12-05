@@ -167,7 +167,7 @@ func TestDispatchCapacityMatchesAttemptModelScope(t *testing.T) {
 				t.Fatal("dispatch launched catalog")
 			}
 			req.Execution = &capacityTestExecution{reservation: &providercapacity.Reservation{Requirement: capacity, Report: report}}
-			selected := agentselect.ResolveRequestAgentSelection(t.Context(), req.selectionRequest(), AgentProcessRequest{Workspace: t.TempDir()}, test.base, RoleCode, cfg, backendConfig, backend)
+			selected := agentselect.Resolve(t.Context(), agentselect.ResolveRequest[AgentProcessRequest]{SelectionRequest: req.selectionRequest(), Process: AgentProcessRequest{Workspace: t.TempDir()}, BaseModel: test.base, Role: RoleCode, Config: cfg, BackendConfig: backendConfig, Backend: backend, CacheAttempt: true})
 			if selected.Err != nil || selected.Model != capacity.Model {
 				t.Fatalf("attempt = %+v, reservation = %+v", selected, capacity)
 			}
@@ -335,7 +335,7 @@ func TestDispatchCapacityCrossModelNonCatalogBackends(t *testing.T) {
 				if err != nil || sel.BackendID != test.wantBackend {
 					t.Fatalf("SelectRequestBackend(%s) = %+v, %v", test.name, sel, err)
 				}
-				selected := agentselect.ResolveRequestAgentSelection(t.Context(), req.selectionRequest(), AgentProcessRequest{Workspace: t.TempDir()}, sel.Model, got.Role, workflow.Config, backendCfg, backend)
+				selected := agentselect.Resolve(t.Context(), agentselect.ResolveRequest[AgentProcessRequest]{SelectionRequest: req.selectionRequest(), Process: AgentProcessRequest{Workspace: t.TempDir()}, BaseModel: sel.Model, Role: got.Role, Config: workflow.Config, BackendConfig: backendCfg, Backend: backend, CacheAttempt: true})
 				if selected.Err != nil || selected.Model != test.wantAttemptModel {
 					t.Fatalf("attempt selection(%s) = %+v, want model=%s", test.name, selected, test.wantAttemptModel)
 				}

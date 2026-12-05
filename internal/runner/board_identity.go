@@ -1,7 +1,6 @@
 package runner
 
 import (
-	"slices"
 	"strings"
 	"time"
 
@@ -9,7 +8,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
 
 	"github.com/digitaldrywood/detent/internal/agentidentity"
-	"github.com/digitaldrywood/detent/internal/agentoverride"
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gate"
@@ -61,33 +59,22 @@ func (r *BoardIdentityResolver) IdentityForRole(issue connector.Issue, role stri
 		if role == RoleValidator {
 			baseModel = agentselect.EffectiveModel(gate.Effective(cfg.Gate).Validator.Model, baseModel)
 		}
-		policy := cfg.EffectiveModelSelection()
-		var selected agentselect.Selection
-		if policy.Active() && policy.BackendKinds != nil && slices.Contains(*policy.BackendKinds, backend.Kind) {
-			selected = agentselect.ConfiguredAutomaticSelection(issue, baseModel, role, cfg, backend)
-		} else {
-			// Preview configured candidates only; dispatch validates against the
-			// backend catalog before accepting issue overrides.
-			override, _, err := agentoverride.FromIssueBody(issue.Description)
-			if err != nil {
-				override = agentoverride.Override{}
-			}
-			model, _ := override.ModelForRole(role)
-			selected.Model = agentselect.EffectiveModel(model, baseModel)
-			effort, field := cfg.Agent.Effort.Resolve(role)
-			efforts := agentselect.EffortCandidates(override, role, agentselect.EffortCandidate{Field: field, Effort: effort})
-			if len(efforts) > 0 {
-				selected.Effort = efforts[0].Effort
-			}
-		}
+		selected := agentselect.PreviewSelection(agentselect.ConfiguredRequest{Issue: issue, BaseModel: baseModel, Role: role, Config: cfg, BackendConfig: backend})
 		if selected.Err != nil {
 			return agentidentity.Identity{}, selected.Err
 		}
-		identity := agentselect.ConfiguredRuntimeIdentity(route, backend, role, selected.Model, time.Time{})
+		identity := agentselect.ConfiguredRuntimeIdentity(agentselect.RouteSelection(route), backend, role, selected.Model, time.Time{})
 		if selected.Effort != "" {
 			identity.ReasoningEffort = agentidentity.NewValue(selected.Effort, agentidentity.ProvenanceConfigured)
 		}
 		return identity, nil
 	}
 	return agentidentity.Identity{}, ErrMissingAgentBackend
+}
+
+type agentSelectRouter struct{ *Router }
+
+func (r agentSelectRouter) RouteForRole(issue connector.Issue, ctx selector.Context, role string) (agentselect.RouteSelection, error) {
+	sel, err := r.Router.RouteForRole(issue, ctx, role)
+	return agentselect.RouteSelection(sel), err
 }

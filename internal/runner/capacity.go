@@ -48,7 +48,7 @@ func (r *Runner) ReadBackendCapacity(ctx context.Context, scope backendcapacity.
 		return CapacityObservation{}, nil
 	}
 	cfg := runtime.backendConfigs[scope.BackendID]
-	configured := configuredCapacityScope(RouteSelection{BackendID: scope.BackendID}, cfg, agentidentity.Identity{})
+	configured := configuredCapacityScope(agentselect.RouteSelection{BackendID: scope.BackendID}, cfg, agentidentity.Identity{})
 	if !configured.Matches(scope) || !scope.Hosted() {
 		return CapacityObservation{}, nil
 	}
@@ -137,7 +137,7 @@ func (r *Runner) BackendCapacityStatus(
 
 func classifyAgentCapacityError(
 	backend AgentBackend,
-	selection RouteSelection,
+	selection agentselect.RouteSelection,
 	backendConfig config.AgentBackend,
 	identity agentidentity.Identity,
 	err error,
@@ -164,7 +164,7 @@ func classifyAgentCapacityError(
 	return err
 }
 
-func configuredCapacityScope(selection RouteSelection, backend config.AgentBackend, identity agentidentity.Identity) backendcapacity.Scope {
+func configuredCapacityScope(selection agentselect.RouteSelection, backend config.AgentBackend, identity agentidentity.Identity) backendcapacity.Scope {
 	provider := strings.TrimSpace(backend.Provider)
 	if provider == "" && backend.Kind == config.AgentBackendCodex {
 		provider = strings.TrimSpace(backend.CodexOptions().ModelProvider)

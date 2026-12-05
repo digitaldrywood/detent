@@ -608,7 +608,7 @@ Prompt
 		t.Fatalf("ParseWorkflow() error = %v", err)
 	}
 	backend := workflow.Config.AgentBackendConfigs()[0]
-	identity := agentselect.ConfiguredRuntimeIdentity(RouteSelection{BackendID: "claude-local", RouteName: "local"}, backend, RoleCode, "fable", time.Time{})
+	identity := agentselect.ConfiguredRuntimeIdentity(agentselect.RouteSelection{BackendID: "claude-local", RouteName: "local"}, backend, RoleCode, "fable", time.Time{})
 	if identity.Provider != (agentidentity.Value{Value: "ollama", Provenance: agentidentity.ProvenanceConfigured}) {
 		t.Fatalf("Provider = %#v, want configured ollama", identity.Provider)
 	}

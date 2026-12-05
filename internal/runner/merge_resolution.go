@@ -21,7 +21,7 @@ func (r *Runner) resolveNativeLanding(ctx context.Context, req RunRequest, sourc
 	resolved, err := source.ResolveLandingConflict(ctx, info, issue, opts, func(ctx context.Context, path string, files []string) (turnErr error) {
 		workflow, runtime, budgetChecker, estimator := r.runtimeSnapshot()
 		reservation := landingProviderReservation(req.Execution)
-		var selection RouteSelection
+		var selection agentselect.RouteSelection
 		var backend AgentBackend
 		var backendConfig config.AgentBackend
 		var err error
@@ -53,7 +53,7 @@ func (r *Runner) resolveNativeLanding(ctx context.Context, req RunRequest, sourc
 		var selected agentselect.Selection
 		if reservation == nil {
 			model = agentselect.EffectiveModel("", model, agentselect.DefaultModelForRole(runtime.router, RoleMerge))
-			selected = agentselect.ResolveRequestAgentSelection(ctx, req.selectionRequest(), process, model, RoleMerge, workflow.Config, backendConfig, backend)
+			selected = agentselect.Resolve(ctx, agentselect.ResolveRequest[AgentProcessRequest]{SelectionRequest: req.selectionRequest(), Process: process, BaseModel: model, Role: RoleMerge, Config: workflow.Config, BackendConfig: backendConfig, Backend: backend, CacheAttempt: true})
 			if selected.Err != nil {
 				return selected.Err
 			}

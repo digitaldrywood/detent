@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"github.com/digitaldrywood/detent/internal/connector"
-	"github.com/digitaldrywood/detent/internal/runner/dispatchctl"
 )
 
 type testProcessRequest struct {
@@ -25,7 +24,7 @@ func TestResolveAgentOverride(t *testing.T) {
 		defaultModelErr   error
 		baseModel         string
 		role              string
-		projectEffort     EffortCandidate
+		projectEffort     effortCandidate
 		wantModel         string
 		wantEffort        string
 		wantRejectedField string
@@ -67,8 +66,8 @@ func TestResolveAgentOverride(t *testing.T) {
 			name:             "issue role effort wins",
 			issue:            connector.Issue{Description: "```detent-agent\nschema: 1\neffort: high\nmerge:\n  effort: low\n```"},
 			baseModel:        "gpt-default",
-			role:             dispatchctl.RoleMerge,
-			projectEffort:    EffortCandidate{Field: "agent.effort.merge", Effort: "high"},
+			role:             "merge",
+			projectEffort:    effortCandidate{Field: "agent.effort.merge", Effort: "high"},
 			wantModel:        "gpt-default",
 			wantEffort:       "low",
 			wantCatalogCalls: 1,
@@ -77,8 +76,8 @@ func TestResolveAgentOverride(t *testing.T) {
 			name:             "issue effort wins over project role effort",
 			issue:            connector.Issue{Description: "```detent-agent\nschema: 1\neffort: high\n```"},
 			baseModel:        "gpt-default",
-			role:             dispatchctl.RoleMerge,
-			projectEffort:    EffortCandidate{Field: "agent.effort.merge", Effort: "low"},
+			role:             "merge",
+			projectEffort:    effortCandidate{Field: "agent.effort.merge", Effort: "low"},
 			wantModel:        "gpt-default",
 			wantEffort:       "high",
 			wantCatalogCalls: 1,
@@ -87,8 +86,8 @@ func TestResolveAgentOverride(t *testing.T) {
 			name:             "project role effort wins over backend default",
 			issue:            connector.Issue{Description: "Ship it."},
 			baseModel:        "gpt-default",
-			role:             dispatchctl.RoleMerge,
-			projectEffort:    EffortCandidate{Field: "agent.effort.merge", Effort: "low"},
+			role:             "merge",
+			projectEffort:    effortCandidate{Field: "agent.effort.merge", Effort: "low"},
 			wantModel:        "gpt-default",
 			wantEffort:       "low",
 			wantCatalogCalls: 1,
@@ -97,7 +96,7 @@ func TestResolveAgentOverride(t *testing.T) {
 			name:              "invalid role effort falls back to issue effort",
 			issue:             connector.Issue{Description: "```detent-agent\nschema: 1\neffort: high\nmerge:\n  effort: impossible\n```"},
 			baseModel:         "gpt-default",
-			role:              dispatchctl.RoleMerge,
+			role:              "merge",
 			wantModel:         "gpt-default",
 			wantEffort:        "high",
 			wantRejectedField: "merge.effort",
@@ -150,7 +149,7 @@ func TestResolveAgentOverride(t *testing.T) {
 			issue:            connector.Issue{Description: "```detent-agent\nschema: 1\nunknown: value\n```"},
 			catalogErr:       errors.New("offline"),
 			baseModel:        "gpt-default",
-			projectEffort:    EffortCandidate{Field: "agent.effort.code", Effort: "high"},
+			projectEffort:    effortCandidate{Field: "agent.effort.code", Effort: "high"},
 			wantModel:        "gpt-default",
 			wantError:        "offline",
 			wantCatalogCalls: 1,
@@ -188,17 +187,17 @@ func TestResolveAgentOverride(t *testing.T) {
 			}
 			role := tt.role
 			if role == "" {
-				role = dispatchctl.RoleCode
+				role = roleCode
 			}
-			got, err := ResolveAgentOverride(context.Background(), tt.issue, testProcessRequest{Workspace: "/tmp/workspace"}, tt.baseModel, role, tt.projectEffort, backend)
+			got, err := resolveAgentOverride(context.Background(), tt.issue, testProcessRequest{Workspace: "/tmp/workspace"}, tt.baseModel, role, tt.projectEffort, backend)
 			if tt.wantError == "" && err != nil {
-				t.Fatalf("ResolveAgentOverride() error = %v", err)
+				t.Fatalf("resolveAgentOverride() error = %v", err)
 			}
 			if tt.wantError != "" && (err == nil || !strings.Contains(err.Error(), tt.wantError)) {
-				t.Fatalf("ResolveAgentOverride() error = %v, want containing %q", err, tt.wantError)
+				t.Fatalf("resolveAgentOverride() error = %v, want containing %q", err, tt.wantError)
 			}
 			if tt.catalogErr != nil && !errors.Is(err, tt.catalogErr) {
-				t.Fatalf("ResolveAgentOverride() error = %v, want wrapping %v", err, tt.catalogErr)
+				t.Fatalf("resolveAgentOverride() error = %v, want wrapping %v", err, tt.catalogErr)
 			}
 			if got.Model != tt.wantModel || got.Effort != tt.wantEffort {
 				t.Fatalf("resolved override = %#v, want model %q effort %q", got, tt.wantModel, tt.wantEffort)
@@ -247,17 +246,17 @@ func TestResolveAgentOverrideAppliesProjectEffortWithoutCatalog(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			got, err := ResolveAgentOverride(
+			got, err := resolveAgentOverride(
 				context.Background(),
 				tt.issue,
 				testProcessRequest{Workspace: "/tmp/workspace"},
 				"",
-				dispatchctl.RoleMerge,
-				EffortCandidate{Field: "agent.effort.merge", Effort: tt.projectEffort},
+				"merge",
+				effortCandidate{Field: "agent.effort.merge", Effort: tt.projectEffort},
 				nonCatalogAgentBackend{},
 			)
 			if err != nil {
-				t.Fatalf("ResolveAgentOverride() error = %v", err)
+				t.Fatalf("resolveAgentOverride() error = %v", err)
 			}
 			if got.Effort != tt.wantEffort {
 				t.Fatalf("Effort = %q, want %q", got.Effort, tt.wantEffort)

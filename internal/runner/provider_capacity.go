@@ -36,7 +36,7 @@ func (r *Runner) DispatchCapacity(_ context.Context, req RunRequest) (providerca
 	workflow, runtime, _, _ := r.runtimeSnapshot()
 	role := req.executionRole()
 	var (
-		selection     RouteSelection
+		selection     agentselect.RouteSelection
 		backend       AgentBackend
 		backendConfig config.AgentBackend
 		err           error
@@ -85,7 +85,8 @@ func (r *Runner) DispatchCapacity(_ context.Context, req RunRequest) (providerca
 	if !agentselect.HasResumeIdentity(req.RetryMode == RetryModeResume, req.ResumeState) {
 		_, hasCatalog := backend.(AgentModelCatalogProvider)
 		if automatic {
-			requested := agentselect.ConfiguredAutomaticSelection(req.Issue, baseModel, role, workflow.Config, backendConfig)
+			cfgReq := agentselect.ConfiguredRequest{Issue: req.Issue, BaseModel: baseModel, Role: role, Config: workflow.Config, BackendConfig: backendConfig}
+			requested := agentselect.ConfiguredSelection(cfgReq)
 			if requested.Err != nil {
 				return providercapacity.Requirement{}, requested.Err
 			}
@@ -96,7 +97,8 @@ func (r *Runner) DispatchCapacity(_ context.Context, req RunRequest) (providerca
 					_, field := override.ModelForRole(role)
 					override = agentselect.ClearAgentOverrideField(override, field)
 					explicitModel, _ = override.ModelForRole(role)
-					requested = agentselect.ConfiguredOverrideSelection(req.Issue, baseModel, role, workflow.Config, backendConfig, override)
+					cfgReq.Override = &override
+					requested = agentselect.ConfiguredSelection(cfgReq)
 				}
 			}
 			model = requested.Model
@@ -132,10 +134,10 @@ func landingProviderReservation(execution Execution) *providercapacity.Reservati
 	return nil
 }
 
-func (r agentRuntime) selectReservedLandingBackend(reservation *providercapacity.Reservation) (RouteSelection, AgentBackend, config.AgentBackend, error) {
+func (r agentRuntime) selectReservedLandingBackend(reservation *providercapacity.Reservation) (agentselect.RouteSelection, AgentBackend, config.AgentBackend, error) {
 	model := reservation.Model
 	if model == "provider_default" {
 		model = ""
 	}
-	return agentselect.BackendForSelection(r.backendSet(), RouteSelection{BackendID: reservation.Backend, Model: model})
+	return agentselect.BackendForSelection(r.backendSet(), agentselect.RouteSelection{BackendID: reservation.Backend, Model: model})
 }

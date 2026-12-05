@@ -101,7 +101,7 @@ func TestSelectionReloadAndResume(t *testing.T) {
 		t.Fatal("active snapshot changed")
 	}
 	backend.err = errors.New("catalog unavailable")
-	got := agentselect.ResolveRequestAgentSelection(context.Background(), resume.selectionRequest(), AgentProcessRequest{}, "gpt-6-astra", RoleCode, cfg, config.AgentBackend{Kind: config.AgentBackendCodex}, backend)
+	got := agentselect.Resolve(context.Background(), agentselect.ResolveRequest[AgentProcessRequest]{SelectionRequest: resume.selectionRequest(), BaseModel: "gpt-6-astra", Role: RoleCode, Config: cfg, BackendConfig: config.AgentBackend{Kind: config.AgentBackendCodex}, Backend: backend, CacheAttempt: true})
 	if got.Err != nil || got.Model != "gpt-5.6-sol" || got.Effort != "medium" {
 		t.Fatalf("resume = %+v", got)
 	}
@@ -292,7 +292,7 @@ func testIssueEffortUsesComplexityCeiling(t *testing.T) {
 			if tt.body != "" {
 				issue.Description = "```detent-agent\nschema: 1\n" + tt.body + "\n```"
 			}
-			got := agentselect.ResolveAgentSelection(t.Context(), issue, AgentProcessRequest{}, "", RoleCode, cfg, config.AgentBackend{Kind: config.AgentBackendCodex}, &catalogAgentBackend{models: selectionCatalog()})
+			got := agentselect.Resolve(t.Context(), agentselect.ResolveRequest[AgentProcessRequest]{SelectionRequest: agentselect.SelectionRequest{Issue: issue}, Role: RoleCode, Config: cfg, BackendConfig: config.AgentBackend{Kind: config.AgentBackendCodex}, Backend: &catalogAgentBackend{models: selectionCatalog()}})
 			if got.Err != nil || got.Effort != tt.want {
 				t.Fatalf("selection=%+v, want effort %s", got, tt.want)
 			}
@@ -394,7 +394,7 @@ func testStageBackendRoutingAndNonCatalogBackend(t *testing.T) {
 	if sel.BackendID != "agy-review" || backend != agyBackend || backendCfg.Kind != config.AgentBackendAntigravity || sel.Model != "gemini-4-neon-high" {
 		t.Fatalf("review selection = %+v backendCfg=%+v", sel, backendCfg)
 	}
-	agentSel := agentselect.ResolveAgentSelection(t.Context(), connector.Issue{}, AgentProcessRequest{}, "", RoleReview, cfg, backendCfg, agyBackend)
+	agentSel := agentselect.Resolve(t.Context(), agentselect.ResolveRequest[AgentProcessRequest]{Role: RoleReview, Config: cfg, BackendConfig: backendCfg, Backend: agyBackend})
 	if agentSel.Err != nil || agentSel.Model != "gemini-4-neon-high" {
 		t.Fatalf("ResolveAgentSelection(review, antigravity) = %+v", agentSel)
 	}

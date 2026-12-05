@@ -10,6 +10,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/agentidentity"
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
+	"github.com/digitaldrywood/detent/internal/runner/agentselect"
 	"github.com/digitaldrywood/detent/internal/telemetry"
 )
 
@@ -43,7 +44,7 @@ func (u *ProviderUsage) RefreshCapacity(ctx context.Context, cfg config.AgentBac
 	if !ok {
 		return CapacityObservation{}, ErrCapacityReadUnsupported
 	}
-	provider := configuredCapacityScope(RouteSelection{BackendID: cfg.ID}, cfg, agentidentity.Identity{}).Provider
+	provider := configuredCapacityScope(agentselect.RouteSelection{BackendID: cfg.ID}, cfg, agentidentity.Identity{}).Provider
 	if cfg.Kind == config.AgentBackendCodex && provider != "" && provider != "openai" {
 		return CapacityObservation{}, ErrCapacityReadUnsupported
 	}

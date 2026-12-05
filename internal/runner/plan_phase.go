@@ -68,7 +68,7 @@ func (r *Runner) planPhaseAgent(ctx context.Context, req RunRequest, workflow co
 		return nil, RunResult{}, err
 	}
 	base := agentselect.EffectiveModel("", selection.Model, agentselect.DefaultModelForSelection(runtime.router, RolePlan, selection))
-	selected := agentselect.ResolveAttemptAgentSelection(ctx, req.selectionRequest(), process, base, RolePlan, workflow.Config, provider, backend)
+	selected := agentselect.Resolve(ctx, agentselect.ResolveRequest[AgentProcessRequest]{SelectionRequest: req.selectionRequest(), Process: process, BaseModel: base, Role: RolePlan, Config: workflow.Config, BackendConfig: provider, Backend: backend})
 	if err := errors.Join(selected.Err, cleanup()); err != nil {
 		return nil, RunResult{}, err
 	}

@@ -11,7 +11,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/agentidentity"
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
-	"github.com/digitaldrywood/detent/internal/runner/dispatchctl"
 	"github.com/digitaldrywood/detent/internal/selector"
 	"github.com/digitaldrywood/detent/internal/store"
 )
@@ -35,11 +34,11 @@ func TestCustomSelectionSettings(t *testing.T) {
 		{name: "custom backend excluded", kind: config.AgentBackendClaudeCode, model: "", effort: ""},
 		{name: "cleared fallback", mutate: func(p *config.ModelSelection) { p.FallbackOrder = &[]string{} }, model: "gpt-5.6-sol", effort: "medium"},
 		{name: "stage defaults", mutate: func(p *config.ModelSelection) {
-			p.Stages = map[string]config.ModelSelectionStage{dispatchctl.RoleMerge: {Model: new("complex"), Effort: new("high")}}
-		}, role: dispatchctl.RoleMerge, model: "gpt-6-astra", effort: "high"},
+			p.Stages = map[string]config.ModelSelectionStage{"merge": {Model: new("complex"), Effort: new("high")}}
+		}, role: "merge", model: "gpt-6-astra", effort: "high"},
 		{name: "role rule", mutate: func(p *config.ModelSelection) {
-			p.Rules = &[]config.ModelSelectionRule{{Name: "merge-complex", Roles: []string{dispatchctl.RoleMerge}, Level: "complex", Selector: selector.Selector{Fields: []selector.FieldEquals{{Name: "Complex", Value: "yes"}}}}}
-		}, role: dispatchctl.RoleMerge, model: "gpt-6-astra", effort: "medium"},
+			p.Rules = &[]config.ModelSelectionRule{{Name: "merge-complex", Roles: []string{"merge"}, Level: "complex", Selector: selector.Selector{Fields: []selector.FieldEquals{{Name: "Complex", Value: "yes"}}}}}
+		}, role: "merge", model: "gpt-6-astra", effort: "medium"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := config.Default()
@@ -52,10 +51,16 @@ func TestCustomSelectionSettings(t *testing.T) {
 				kind = config.AgentBackendCodex
 			}
 			if role == "" {
-				role = dispatchctl.RoleCode
+				role = roleCode
 			}
 			backend := &catalogAgentBackend{models: selectionCatalog()}
-			got := ResolveAgentSelection(context.Background(), connector.Issue{Fields: map[string]string{"Complex": "yes"}}, testProcessRequest{}, "", role, cfg, config.AgentBackend{Kind: kind}, backend)
+			got := Resolve(context.Background(), ResolveRequest[testProcessRequest]{
+				SelectionRequest: SelectionRequest{Issue: connector.Issue{Fields: map[string]string{"Complex": "yes"}}},
+				Role:             role,
+				Config:           cfg,
+				BackendConfig:    config.AgentBackend{Kind: kind},
+				Backend:          backend,
+			})
 			if got.Err != nil || got.Model != tt.model || got.Effort != tt.effort {
 				t.Fatalf("selection=%+v", got)
 			}
@@ -69,8 +74,8 @@ func TestAutomaticModelSelection(t *testing.T) {
 		cloud                                                       bool
 	}{
 		{name: "cloud code high", cloud: true, body: "effort: high", model: "gpt-6.1-sol", effort: "high"},
-		{name: "cloud plan clamps high", cloud: true, role: dispatchctl.RolePlan, body: "effort: high", model: "gpt-6-astra", effort: "low"},
-		{name: "cloud validator clamps high", cloud: true, role: dispatchctl.RoleValidator, body: "effort: high", model: "gpt-6-astra", effort: "medium"},
+		{name: "cloud plan clamps high", cloud: true, role: rolePlan, body: "effort: high", model: "gpt-6-astra", effort: "low"},
+		{name: "cloud validator clamps high", cloud: true, role: roleValidator, body: "effort: high", model: "gpt-6-astra", effort: "medium"},
 		{name: "cloud complex stays sol", cloud: true, label: "complexity:complex", body: "effort: high", model: "gpt-6.1-sol", effort: "high"},
 		{name: "cloud very complex clamps high", cloud: true, label: "complexity:very-complex", body: "effort: high", model: "gpt-6-astra", effort: "medium"},
 		{name: "missing metadata", model: "gpt-5.6-sol", effort: "medium"},
@@ -86,12 +91,12 @@ func TestAutomaticModelSelection(t *testing.T) {
 		{name: "role fields", body: "model: gpt-6-astra\neffort: high\ncode:\n  model: gpt-5.6-sol\n  effort: low", model: "gpt-5.6-sol", effort: "low"},
 		{name: "role model issue effort", body: "effort: xhigh\ncode:\n  model: gpt-5.6-sol", model: "gpt-5.6-sol", effort: "medium"},
 		{name: "role effort issue model", body: "model: gpt-5.6-sol\ncode:\n  effort: xhigh", model: "gpt-5.6-sol", effort: "medium"},
-		{name: "code inherited in rework", role: dispatchctl.RoleRework, body: "code:\n  model: gpt-6-astra\n  effort: low", model: "gpt-6-astra", effort: "low"},
-		{name: "entering rework", role: dispatchctl.RoleRework, model: "gpt-5.6-sol", effort: "medium"},
-		{name: "routine stays normal", role: dispatchctl.RoleRoutine, label: "complexity:very-complex", body: "effort: xhigh", model: "gpt-5.6-sol", effort: "medium"},
-		{name: "merge stays normal", role: dispatchctl.RoleMerge, label: "complexity:very-complex", model: "gpt-5.6-sol", effort: "medium"},
-		{name: "validator stays normal", role: dispatchctl.RoleValidator, label: "complexity:complex", model: "gpt-5.6-sol", effort: "medium"},
-		{name: "role specific merge signal", role: dispatchctl.RoleMerge, body: "merge:\n  effort: xhigh", model: "gpt-5.6-sol", effort: "medium"},
+		{name: "code inherited in rework", role: "rework", body: "code:\n  model: gpt-6-astra\n  effort: low", model: "gpt-6-astra", effort: "low"},
+		{name: "entering rework", role: "rework", model: "gpt-5.6-sol", effort: "medium"},
+		{name: "routine stays normal", role: roleRoutine, label: "complexity:very-complex", body: "effort: xhigh", model: "gpt-5.6-sol", effort: "medium"},
+		{name: "merge stays normal", role: "merge", label: "complexity:very-complex", model: "gpt-5.6-sol", effort: "medium"},
+		{name: "validator stays normal", role: roleValidator, label: "complexity:complex", model: "gpt-5.6-sol", effort: "medium"},
+		{name: "role specific merge signal", role: "merge", body: "merge:\n  effort: xhigh", model: "gpt-5.6-sol", effort: "medium"},
 		{name: "route pin", base: "gpt-5.6-sol", label: "complexity:very-complex", model: "gpt-5.6-sol", effort: "high"},
 		{name: "issue wins route", base: "gpt-6-astra", body: "model: gpt-5.6-sol", model: "gpt-5.6-sol", effort: "medium"},
 		{name: "project effort not complexity", projectEffort: "xhigh", model: "gpt-5.6-sol", effort: "medium"},
@@ -104,7 +109,7 @@ func TestAutomaticModelSelection(t *testing.T) {
 				cfg.Agents.ModelSelection = config.ResolveCloudModelSelection(config.ModelSelection{Preset: new("sol_first"), NormalModel: new("gpt-6.1-sol"), Levels: map[string]config.ModelSelectionDefaults{
 					"normal": {Effort: new("high")}, "complex": {Model: new("normal"), Effort: new("high")}, "very_complex": {Effort: new("medium")},
 				}, Stages: map[string]config.ModelSelectionStage{
-					dispatchctl.RolePlan: {Model: new("complex"), Effort: new("low"), IssueComplexity: new(false)}, dispatchctl.RoleValidator: {Model: new("complex"), Effort: new("medium")},
+					rolePlan: {Model: new("complex"), Effort: new("low"), IssueComplexity: new(false)}, roleValidator: {Model: new("complex"), Effort: new("medium")},
 				}}, config.ModelSelection{})
 			}
 			cfg.Agent.Effort.Code = tt.projectEffort
@@ -118,9 +123,17 @@ func TestAutomaticModelSelection(t *testing.T) {
 			backend := &catalogAgentBackend{models: selectionCatalog(), defaultModel: "gpt-6-astra"}
 			role := tt.role
 			if role == "" {
-				role = dispatchctl.RoleCode
+				role = roleCode
 			}
-			got := ResolveAgentSelection(context.Background(), issue, testProcessRequest{Workspace: t.TempDir()}, tt.base, role, cfg, config.AgentBackend{Kind: config.AgentBackendCodex}, backend)
+			got := Resolve(context.Background(), ResolveRequest[testProcessRequest]{
+				SelectionRequest: SelectionRequest{Issue: issue},
+				Process:          testProcessRequest{Workspace: t.TempDir()},
+				BaseModel:        tt.base,
+				Role:             role,
+				Config:           cfg,
+				BackendConfig:    config.AgentBackend{Kind: config.AgentBackendCodex},
+				Backend:          backend,
+			})
 			if got.Err != nil || got.Model != tt.model || got.Effort != tt.effort {
 				t.Fatalf("selection = %+v, want %s %s", got, tt.model, tt.effort)
 			}
@@ -171,7 +184,13 @@ func TestAutomaticModelSelectionFailures(t *testing.T) {
 				issue.Description = "```detent-agent\nschema: 1\n" + tt.body + "\n```"
 			}
 			backend := &catalogAgentBackend{models: tt.catalog, err: tt.catalogErr}
-			got := ResolveAgentSelection(context.Background(), issue, testProcessRequest{}, "", dispatchctl.RoleCode, cfg, config.AgentBackend{Kind: config.AgentBackendCodex}, backend)
+			got := Resolve(context.Background(), ResolveRequest[testProcessRequest]{
+				SelectionRequest: SelectionRequest{Issue: issue},
+				Role:             roleCode,
+				Config:           cfg,
+				BackendConfig:    config.AgentBackend{Kind: config.AgentBackendCodex},
+				Backend:          backend,
+			})
 			if (got.Err != nil) != tt.failure || (len(got.Rejections) > 0) != tt.rejected {
 				t.Fatalf("selection = %+v", got)
 			}
@@ -265,12 +284,19 @@ func TestConfiguredEffortCeiling(t *testing.T) {
 			cfg.Agents.ModelSelection = config.ModelSelection{Preset: new("sol_first"), NormalModel: new("gpt-6-astra"), Levels: map[string]config.ModelSelectionDefaults{"normal": {Effort: new("low")}}}
 			req := SelectionRequest{Issue: connector.Issue{Description: "```detent-agent\nschema: 1\neffort: " + test.effort + "\n```"}}
 			if test.resume {
-				identity := agentidentity.Configured("codex", "codex", "default", dispatchctl.RoleCode, "gpt-6-astra", "", "xhigh", "", time.Now())
+				identity := agentidentity.Configured("codex", "codex", "default", roleCode, "gpt-6-astra", "", "xhigh", "", time.Now())
 				req.Resume = true
 				req.ResumeState = store.AgentResumeState{ProviderThreadID: "thread-1", RuntimeIdentity: identity}
 			}
 			backend := &catalogAgentBackend{models: selectionCatalog()}
-			got := ResolveRequestAgentSelection(t.Context(), req, testProcessRequest{}, "", dispatchctl.RoleCode, cfg, config.AgentBackend{Kind: config.AgentBackendCodex}, backend)
+			got := Resolve(t.Context(), ResolveRequest[testProcessRequest]{
+				SelectionRequest: req,
+				Role:             roleCode,
+				Config:           cfg,
+				BackendConfig:    config.AgentBackend{Kind: config.AgentBackendCodex},
+				Backend:          backend,
+				CacheAttempt:     true,
+			})
 			if got.Err != nil || got.Model != "gpt-6-astra" || got.Effort != test.want {
 				t.Fatalf("selection = %+v, want Astra effort %s", got, test.want)
 			}
@@ -282,14 +308,21 @@ func TestResumeCatalogFailureDoesNotCreateIssueRejection(t *testing.T) {
 	t.Parallel()
 	cfg := config.Default()
 	cfg.Agents.ModelSelection = config.ModelSelection{Preset: new("sol_first")}
-	identity := agentidentity.Configured("codex", "codex", "default", dispatchctl.RoleCode, "gpt-6-astra", "", "xhigh", "", time.Now())
+	identity := agentidentity.Configured("codex", "codex", "default", roleCode, "gpt-6-astra", "", "xhigh", "", time.Now())
 	req := SelectionRequest{
 		Issue:       connector.Issue{Description: "```detent-agent\nschema: 1\neffort: medium\n```"},
 		Resume:      true,
 		ResumeState: store.AgentResumeState{ProviderThreadID: "thread-1", RuntimeIdentity: identity},
 	}
 	diagnostic := errors.New("stderr: failed to initialize sqlite state runtime")
-	got := ResolveRequestAgentSelection(t.Context(), req, testProcessRequest{}, "", dispatchctl.RoleCode, cfg, config.AgentBackend{Kind: config.AgentBackendCodex}, &catalogAgentBackend{err: diagnostic})
+	got := Resolve(t.Context(), ResolveRequest[testProcessRequest]{
+		SelectionRequest: req,
+		Role:             roleCode,
+		Config:           cfg,
+		BackendConfig:    config.AgentBackend{Kind: config.AgentBackendCodex},
+		Backend:          &catalogAgentBackend{err: diagnostic},
+		CacheAttempt:     true,
+	})
 	if got.Err == nil || !strings.Contains(got.Err.Error(), diagnostic.Error()) {
 		t.Fatalf("attempt error = %v, want diagnostic %q", got.Err, diagnostic)
 	}
@@ -307,11 +340,18 @@ func TestUltracodeEffortCeiling(t *testing.T) {
 		req := SelectionRequest{}
 		if resume {
 			req.Resume = true
-			req.ResumeState = store.AgentResumeState{ProviderThreadID: "thread-1", RuntimeIdentity: agentidentity.Configured("codex", "codex", "default", dispatchctl.RoleCode, "gpt-5.6-sol", "", "ultracode", "", time.Now())}
+			req.ResumeState = store.AgentResumeState{ProviderThreadID: "thread-1", RuntimeIdentity: agentidentity.Configured("codex", "codex", "default", roleCode, "gpt-5.6-sol", "", "ultracode", "", time.Now())}
 		}
 		catalog := selectionCatalog()
 		catalog[0].SupportedReasoningEfforts = append(catalog[0].SupportedReasoningEfforts, "ultracode")
-		got := ResolveRequestAgentSelection(t.Context(), req, testProcessRequest{}, "", dispatchctl.RoleCode, cfg, config.AgentBackend{Kind: config.AgentBackendCodex}, &catalogAgentBackend{models: catalog})
+		got := Resolve(t.Context(), ResolveRequest[testProcessRequest]{
+			SelectionRequest: req,
+			Role:             roleCode,
+			Config:           cfg,
+			BackendConfig:    config.AgentBackend{Kind: config.AgentBackendCodex},
+			Backend:          &catalogAgentBackend{models: catalog},
+			CacheAttempt:     true,
+		})
 		if got.Err != nil || got.Effort != "medium" {
 			t.Fatalf("resume=%t selection=%+v, want medium effort", resume, got)
 		}
@@ -338,10 +378,10 @@ func TestEffortCeilingPolicyBoundaries(t *testing.T) {
 			p.Levels = map[string]config.ModelSelectionDefaults{"normal": {Effort: new("xhigh")}}
 		}, body: "effort: xhigh", want: "xhigh"},
 		{name: "stage permits xhigh", mutate: func(p *config.ModelSelection) {
-			p.Stages = map[string]config.ModelSelectionStage{dispatchctl.RoleMerge: {Effort: new("xhigh")}}
-		}, role: dispatchctl.RoleMerge, body: "effort: xhigh", want: "xhigh"},
+			p.Stages = map[string]config.ModelSelectionStage{"merge": {Effort: new("xhigh")}}
+		}, role: "merge", body: "effort: xhigh", want: "xhigh"},
 		{name: "other stage does not raise ceiling", mutate: func(p *config.ModelSelection) {
-			p.Stages = map[string]config.ModelSelectionStage{dispatchctl.RoleMerge: {Effort: new("xhigh")}}
+			p.Stages = map[string]config.ModelSelectionStage{"merge": {Effort: new("xhigh")}}
 		}, body: "effort: xhigh", want: "medium"},
 		{name: "disabled", mutate: func(p *config.ModelSelection) { p.Enabled = new(false) }, body: "model: gpt-6-astra\neffort: max", want: "max"},
 		{name: "disabled catalog unavailable", mutate: func(p *config.ModelSelection) { p.Enabled = new(false) }, body: "model: gpt-6-astra", catalogErr: errors.New("initialize failed without automatic selection"), wantDetail: "initialize failed without automatic selection", wantError: true, wantNoRejection: true},
@@ -366,7 +406,7 @@ func TestEffortCeilingPolicyBoundaries(t *testing.T) {
 			}
 			if test.resume {
 				req.Resume = true
-				req.ResumeState = store.AgentResumeState{ProviderThreadID: "thread-1", RuntimeIdentity: agentidentity.Configured("codex", "codex", "default", dispatchctl.RoleCode, "gpt-6-astra", "", "xhigh", "", time.Now())}
+				req.ResumeState = store.AgentResumeState{ProviderThreadID: "thread-1", RuntimeIdentity: agentidentity.Configured("codex", "codex", "default", roleCode, "gpt-6-astra", "", "xhigh", "", time.Now())}
 			}
 			catalog := test.catalog
 			if catalog == nil {
@@ -374,13 +414,20 @@ func TestEffortCeilingPolicyBoundaries(t *testing.T) {
 			}
 			role, kind := test.role, test.kind
 			if role == "" {
-				role = dispatchctl.RoleCode
+				role = roleCode
 			}
 			if kind == "" {
 				kind = config.AgentBackendCodex
 			}
 			backend := &catalogAgentBackend{models: catalog, err: test.catalogErr}
-			got := ResolveRequestAgentSelection(t.Context(), req, testProcessRequest{}, "", role, cfg, config.AgentBackend{Kind: kind}, backend)
+			got := Resolve(t.Context(), ResolveRequest[testProcessRequest]{
+				SelectionRequest: req,
+				Role:             role,
+				Config:           cfg,
+				BackendConfig:    config.AgentBackend{Kind: kind},
+				Backend:          backend,
+				CacheAttempt:     true,
+			})
 			if (got.Err != nil) != test.wantError || !test.wantError && got.Effort != test.want {
 				t.Fatalf("selection=%+v want effort=%s error=%v", got, test.want, test.wantError)
 			}
@@ -412,7 +459,14 @@ func testIssueConfigurationErrorClassification(t *testing.T) {
 			cfg.Agents.ModelSelection.Preset = new("sol_first")
 			backend := &catalogAgentBackend{models: selectionCatalog(), err: tc.catalogError}
 			issue := connector.Issue{Description: "```detent-agent\nschema: 1\neffort: " + tc.effort + "\n```"}
-			selection := ResolveRequestAgentSelection(t.Context(), SelectionRequest{Issue: issue}, testProcessRequest{}, "", dispatchctl.RoleCode, cfg, config.AgentBackend{Kind: config.AgentBackendCodex}, backend)
+			selection := Resolve(t.Context(), ResolveRequest[testProcessRequest]{
+				SelectionRequest: SelectionRequest{Issue: issue},
+				Role:             roleCode,
+				Config:           cfg,
+				BackendConfig:    config.AgentBackend{Kind: config.AgentBackendCodex},
+				Backend:          backend,
+				CacheAttempt:     true,
+			})
 			var invalid *IssueConfigurationError
 			if errors.As(selection.Err, &invalid) != tc.wantConfiguration || (selection.Err != nil) != tc.wantError {
 				t.Fatalf("classification = %T (%v), want configuration %v, error %v", selection.Err, selection.Err, tc.wantConfiguration, tc.wantError)
@@ -435,15 +489,28 @@ func testResumeEffortClampProvenance(t *testing.T) {
 			cfg.Agents.ModelSelection = config.ModelSelection{Preset: new("sol_first"), NormalModel: new("gpt-6-astra"), Levels: map[string]config.ModelSelectionDefaults{"normal": {Effort: new("low")}, "very_complex": {Effort: new("high")}}, Rules: &[]config.ModelSelectionRule{{Name: "custom_effort", Level: "very_complex", Efforts: []string{"xhigh"}}}}
 			backend := &catalogAgentBackend{models: selectionCatalog()}
 			issue := connector.Issue{Description: "```detent-agent\nschema: 1\neffort: xhigh\n```"}
-			fresh := ResolveAgentSelection(t.Context(), issue, testProcessRequest{}, "", dispatchctl.RoleCode, cfg, config.AgentBackend{Kind: config.AgentBackendCodex}, backend)
+			fresh := Resolve(t.Context(), ResolveRequest[testProcessRequest]{
+				SelectionRequest: SelectionRequest{Issue: issue},
+				Role:             roleCode,
+				Config:           cfg,
+				BackendConfig:    config.AgentBackend{Kind: config.AgentBackendCodex},
+				Backend:          backend,
+			})
 			if fresh.Err != nil || fresh.Effort != "high" || fresh.Selection.EffortClampedFrom != "xhigh" {
 				t.Fatalf("fresh selection = %+v", fresh)
 			}
-			identity := agentidentity.Configured("codex", "codex", "default", dispatchctl.RoleCode, fresh.Model, "", fresh.Effort, "", time.Now())
+			identity := agentidentity.Configured("codex", "codex", "default", roleCode, fresh.Model, "", fresh.Effort, "", time.Now())
 			identity.Selection = fresh.Selection
 			issue.Description = "```detent-agent\nschema: 1\n" + tt.body + "\n```"
 			req := SelectionRequest{Issue: issue, Resume: true, ResumeState: store.AgentResumeState{ProviderThreadID: "thread-1", RuntimeIdentity: identity}}
-			got := ResolveRequestAgentSelection(t.Context(), req, testProcessRequest{}, "", dispatchctl.RoleCode, cfg, config.AgentBackend{Kind: config.AgentBackendCodex}, backend)
+			got := Resolve(t.Context(), ResolveRequest[testProcessRequest]{
+				SelectionRequest: req,
+				Role:             roleCode,
+				Config:           cfg,
+				BackendConfig:    config.AgentBackend{Kind: config.AgentBackendCodex},
+				Backend:          backend,
+				CacheAttempt:     true,
+			})
 			if got.Err != nil || got.Effort != tt.want || got.Selection.EffortClampedFrom != tt.clamped {
 				t.Fatalf("resumed selection = %+v, want effort %s, clamped from %q", got, tt.want, tt.clamped)
 			}
@@ -465,7 +532,13 @@ func testUnknownOverrideFallsBack(t *testing.T) {
 			cfg.Agents.ModelSelection = config.ModelSelection{Preset: new("sol_first"), NormalModel: new("gpt-6-astra"), Levels: map[string]config.ModelSelectionDefaults{"normal": {Effort: new("low")}}}
 			backend := &catalogAgentBackend{models: selectionCatalog()}
 			issue := connector.Issue{Description: "```detent-agent\nschema: 1\n" + tt.body + "\n```"}
-			got := ResolveAgentSelection(t.Context(), issue, testProcessRequest{}, "", dispatchctl.RoleCode, cfg, config.AgentBackend{Kind: config.AgentBackendCodex}, backend)
+			got := Resolve(t.Context(), ResolveRequest[testProcessRequest]{
+				SelectionRequest: SelectionRequest{Issue: issue},
+				Role:             roleCode,
+				Config:           cfg,
+				BackendConfig:    config.AgentBackend{Kind: config.AgentBackendCodex},
+				Backend:          backend,
+			})
 			if got.Err != nil || got.Model != "gpt-6-astra" || got.Effort != "low" {
 				t.Fatalf("selection = %+v; want Astra low without terminal error", got)
 			}
@@ -486,9 +559,16 @@ func testInvalidOverrideSchemaRemainsTerminal(t *testing.T) {
 				req := SelectionRequest{Issue: connector.Issue{Description: "```detent-agent\n" + body + "\n```"}}
 				if resume {
 					req.Resume = true
-					req.ResumeState = store.AgentResumeState{ProviderThreadID: "thread", RuntimeIdentity: agentidentity.Configured("codex", "codex", "default", dispatchctl.RoleCode, "gpt-6-astra", "", "low", "", time.Now())}
+					req.ResumeState = store.AgentResumeState{ProviderThreadID: "thread", RuntimeIdentity: agentidentity.Configured("codex", "codex", "default", roleCode, "gpt-6-astra", "", "low", "", time.Now())}
 				}
-				got := ResolveRequestAgentSelection(t.Context(), req, testProcessRequest{}, "", dispatchctl.RoleCode, cfg, config.AgentBackend{Kind: config.AgentBackendCodex}, &catalogAgentBackend{models: selectionCatalog()})
+				got := Resolve(t.Context(), ResolveRequest[testProcessRequest]{
+					SelectionRequest: req,
+					Role:             roleCode,
+					Config:           cfg,
+					BackendConfig:    config.AgentBackend{Kind: config.AgentBackendCodex},
+					Backend:          &catalogAgentBackend{models: selectionCatalog()},
+					CacheAttempt:     true,
+				})
 				var configurationErr *IssueConfigurationError
 				if !errors.As(got.Err, &configurationErr) || configurationErr.Field != "block" {
 					t.Fatalf("selection = %+v", got)
@@ -503,19 +583,19 @@ func testStageBackendRoutingAndNonCatalogBackend(t *testing.T) {
 	orgPolicy := config.ModelSelection{
 		Preset: new("sol_first"),
 		Stages: map[string]config.ModelSelectionStage{
-			dispatchctl.RoleReview: {Backend: new(config.AgentBackendAntigravity), Model: new("gemini-4-neon")},
+			roleReview: {Backend: new(config.AgentBackendAntigravity), Model: new("gemini-4-neon")},
 		},
 	}
 	projectOverride := config.ModelSelection{
 		Stages: map[string]config.ModelSelectionStage{
-			dispatchctl.RoleReview: {Model: new("gemini-4-neon-high")},
+			roleReview: {Model: new("gemini-4-neon-high")},
 		},
 	}
 	resolved := config.ResolveModelSelection(orgPolicy, projectOverride)
-	if got := *resolved.Stages[dispatchctl.RoleReview].Backend; got != config.AgentBackendAntigravity {
+	if got := *resolved.Stages[roleReview].Backend; got != config.AgentBackendAntigravity {
 		t.Fatalf("resolved review backend = %q, want %q", got, config.AgentBackendAntigravity)
 	}
-	if got := *resolved.Stages[dispatchctl.RoleReview].Model; got != "gemini-4-neon-high" {
+	if got := *resolved.Stages[roleReview].Model; got != "gemini-4-neon-high" {
 		t.Fatalf("resolved review model = %q, want %q", got, "gemini-4-neon-high")
 	}
 
@@ -525,16 +605,11 @@ func testStageBackendRoutingAndNonCatalogBackend(t *testing.T) {
 		{ID: "agy-review", Kind: config.AgentBackendAntigravity},
 	}
 	cfg.Agents.Routes = []config.AgentRoute{
-		{Name: "default", Role: dispatchctl.RoleCode, Backend: "codex-main", Default: true},
+		{Name: "default", Role: roleCode, Backend: "codex-main", Default: true},
 	}
 	cfg.Agents.ModelSelection = resolved
 
-	router, err := dispatchctl.NewRouter([]dispatchctl.Route{
-		{Name: "default", Role: dispatchctl.RoleCode, BackendID: "codex-main", Default: true},
-	})
-	if err != nil {
-		t.Fatalf("NewRouter() error = %v", err)
-	}
+	router := testRouter{defaultSel: RouteSelection{BackendID: "codex-main", RouteName: "default"}}
 	codexBackend := &nonCatalogAgentBackend{}
 	agyBackend := &nonCatalogAgentBackend{}
 	set := BackendSet[any]{
@@ -550,14 +625,19 @@ func testStageBackendRoutingAndNonCatalogBackend(t *testing.T) {
 		Router:         router,
 		ModelSelection: cfg.EffectiveModelSelection(),
 	}
-	sel, backend, backendCfg, err := SelectBackendForRole(set, connector.Issue{}, selector.Context{}, dispatchctl.RoleReview)
+	sel, backend, backendCfg, err := SelectBackendForRole(set, connector.Issue{}, selector.Context{}, roleReview)
 	if err != nil {
 		t.Fatalf("SelectBackendForRole(review) error = %v", err)
 	}
 	if sel.BackendID != "agy-review" || backend != agyBackend || backendCfg.Kind != config.AgentBackendAntigravity || sel.Model != "gemini-4-neon-high" {
 		t.Fatalf("review selection = %+v backendCfg=%+v", sel, backendCfg)
 	}
-	agentSel := ResolveAgentSelection(t.Context(), connector.Issue{}, testProcessRequest{}, "", dispatchctl.RoleReview, cfg, backendCfg, agyBackend)
+	agentSel := Resolve(t.Context(), ResolveRequest[testProcessRequest]{
+		Role:          roleReview,
+		Config:        cfg,
+		BackendConfig: backendCfg,
+		Backend:       agyBackend,
+	})
 	if agentSel.Err != nil || agentSel.Model != "gemini-4-neon-high" {
 		t.Fatalf("ResolveAgentSelection(review, antigravity) = %+v", agentSel)
 	}
@@ -570,4 +650,11 @@ func TestModelSelectionOverridesAndRouting(t *testing.T) {
 	t.Run("unknown_override_falls_back", testUnknownOverrideFallsBack)
 	t.Run("invalid_override_schema_remains_terminal", testInvalidOverrideSchemaRemainsTerminal)
 	t.Run("stage_backend_routing_and_non_catalog_backend", testStageBackendRoutingAndNonCatalogBackend)
+}
+
+type testRouter struct{ defaultSel RouteSelection }
+
+func (r testRouter) HasRole(role string) bool { return normalizeRole(role) == roleCode }
+func (r testRouter) RouteForRole(connector.Issue, selector.Context, string) (RouteSelection, error) {
+	return r.defaultSel, nil
 }

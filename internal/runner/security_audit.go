@@ -119,7 +119,7 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest, ver
 	if !req.landing {
 		reservation = nil
 	}
-	var selection RouteSelection
+	var selection agentselect.RouteSelection
 	var backend AgentBackend
 	var backendConfig config.AgentBackend
 	if reservation != nil {
@@ -196,7 +196,7 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest, ver
 	}
 	resolvedSelection := agentselect.Selection{ResolvedOverride: agentselect.ResolvedOverride{Model: baseModel}}
 	if reservation == nil {
-		resolvedSelection = agentselect.ResolveAgentSelection(ctx, selectionIssue, processRequest, baseModel, RoleSecurityAudit, workflow.Config, backendConfig, backend)
+		resolvedSelection = agentselect.Resolve(ctx, agentselect.ResolveRequest[AgentProcessRequest]{SelectionRequest: agentselect.SelectionRequest{Issue: selectionIssue}, Process: processRequest, BaseModel: baseModel, Role: RoleSecurityAudit, Config: workflow.Config, BackendConfig: backendConfig, Backend: backend})
 	}
 	if reservation == nil && verification && resolvedSelection.Err == nil {
 		provider, ok := backend.(AgentModelCatalogProvider)

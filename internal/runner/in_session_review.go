@@ -100,7 +100,7 @@ func (r *Runner) handleRequestReview(ctx context.Context, req *RunRequest, call 
 	}
 	processReq := AgentProcessRequest{Workspace: workspacePath}
 	baseModel := agentselect.EffectiveModel("", selection.Model, agentselect.DefaultModelForSelection(runtime.router, RoleReview, selection))
-	agentSel := agentselect.ResolveAgentSelection(ctx, req.Issue, processReq, baseModel, RoleReview, workflow.Config, backendCfg, backend)
+	agentSel := agentselect.Resolve(ctx, agentselect.ResolveRequest[AgentProcessRequest]{SelectionRequest: agentselect.SelectionRequest{Issue: req.Issue}, Process: processReq, BaseModel: baseModel, Role: RoleReview, Config: workflow.Config, BackendConfig: backendCfg, Backend: backend})
 	if agentSel.Err != nil {
 		return AgentToolResult{Content: fmt.Sprintf("resolve review model: %v", agentSel.Err), Success: false}, nil
 	}

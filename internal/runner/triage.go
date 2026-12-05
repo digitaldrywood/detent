@@ -65,7 +65,7 @@ func (r *Runner) runTriage(ctx context.Context, req RunRequest) (result RunResul
 	if err != nil {
 		return result, err
 	}
-	resolved := agentselect.ResolveRequestAgentSelection(ctx, req.selectionRequest(), process, model, role, workflow.Config, backendConfig, backend)
+	resolved := agentselect.Resolve(ctx, agentselect.ResolveRequest[AgentProcessRequest]{SelectionRequest: req.selectionRequest(), Process: process, BaseModel: model, Role: role, Config: workflow.Config, BackendConfig: backendConfig, Backend: backend, CacheAttempt: true})
 	if err := r.agentPreflightError(resolved.Err, cleanup()); err != nil {
 		return result, err
 	}

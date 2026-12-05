@@ -126,11 +126,11 @@ func TestResumedSelectionKeepsSessionLevel(t *testing.T) {
 			cfg := config.Default()
 			cfg.Agents.ModelSelection = config.ModelSelection{Preset: new("sol_first")}
 			backend := &fakeCodexClient{models: selectionCatalog()}
-			selected := agentselect.ResolveAgentSelection(t.Context(), connector.Issue{}, AgentProcessRequest{}, "", RoleCode, cfg, config.AgentBackend{Kind: config.AgentBackendCodex}, backend)
-			identity := agentselect.ConfiguredRuntimeIdentity(RouteSelection{}, config.AgentBackend{}, RoleCode, selected.Model, time.Now())
+			selected := agentselect.Resolve(t.Context(), agentselect.ResolveRequest[AgentProcessRequest]{Role: RoleCode, Config: cfg, BackendConfig: config.AgentBackend{Kind: config.AgentBackendCodex}, Backend: backend})
+			identity := agentselect.ConfiguredRuntimeIdentity(agentselect.RouteSelection{}, config.AgentBackend{}, RoleCode, selected.Model, time.Now())
 			identity.Selection = selected.Selection
 			req := RunRequest{Issue: connector.Issue{Labels: []string{label}}, Attempt: 4, WorkAttemptID: 5602, RetryMode: RetryModeResume, ResumeState: store.AgentResumeState{ProviderThreadID: "thread", RuntimeIdentity: identity}, sessionTokenOffset: 80, sessionTurnOffset: 3}
-			got := agentselect.ResolveRequestAgentSelection(t.Context(), req.selectionRequest(), AgentProcessRequest{}, "", RoleCode, cfg, config.AgentBackend{Kind: config.AgentBackendCodex}, backend)
+			got := agentselect.Resolve(t.Context(), agentselect.ResolveRequest[AgentProcessRequest]{SelectionRequest: req.selectionRequest(), Role: RoleCode, Config: cfg, BackendConfig: config.AgentBackend{Kind: config.AgentBackendCodex}, Backend: backend, CacheAttempt: true})
 			if got.Err != nil || got.Selection.Level != "normal" {
 				t.Fatalf("resumed selection = %+v", got)
 			}
