@@ -234,6 +234,7 @@ func withProviderStatus(ctx context.Context, reports []providercapacity.Report, 
 	}
 	type probeResult struct {
 		status runner.AgentProviderStatus
+		probed bool
 		ok     bool
 	}
 	results := make([]probeResult, len(reports))
@@ -257,12 +258,17 @@ func withProviderStatus(ctx context.Context, reports []providercapacity.Report, 
 			defer wg.Done()
 			observed, err := probe(ctx, backend)
 			if err == nil {
-				results[index] = probeResult{status: observed, ok: true}
+				results[index] = probeResult{status: observed, probed: true, ok: true}
+			} else if ctx.Err() == nil {
+				results[index] = probeResult{probed: true}
 			}
 		}(i, *matched)
 	}
 	wg.Wait()
 	for i := range reports {
+		if results[i].probed && tracker != nil {
+			tracker.MarkStatusProbed(reports[i].Backend, now)
+		}
 		if !results[i].ok {
 			if tracker == nil {
 				reports[i].Billing = reports[i].BillingBasis()
@@ -276,7 +282,6 @@ func withProviderStatus(ctx context.Context, reports []providercapacity.Report, 
 		observed.AccountIdentity = providercapacity.SanitizeAccountIdentity(observed.AccountIdentity)
 		if tracker != nil {
 			tracker.ObserveStatus(reports[i].Backend, observed)
-			tracker.MarkStatusProbed(reports[i].Backend, now)
 			continue
 		}
 		reports[i].Billing = observed.Billing
