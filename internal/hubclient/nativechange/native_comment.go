@@ -21,7 +21,7 @@ const maxWorkerCommentBytes = 32768
 func commentTool() runner.AgentTool {
 	return runner.AgentTool{
 		Name:        operatortool.AddComment,
-		Description: "Post a human-readable verification or evidence comment on the currently leased native work item. Scoped strictly to this attempt's active fenced lease; cannot target other work items or projects. Never use comments as a machine execution-state bus or for Workpad updates. Maximum body length is 32768 bytes; attach larger diagnostic files with attach_evidence.",
+		Description: "Post a human-readable verification or evidence comment on the currently leased native work item. Scoped strictly to this attempt's active fenced lease; cannot target other work items or projects. Identical comment bodies within the same attempt replay idempotently. Never use comments as a machine execution-state bus or for Workpad updates. Maximum body length is 32768 bytes; attach larger diagnostic files with attach_evidence.",
 		InputSchema: json.RawMessage(`{"type":"object","properties":{"body":{"type":"string","minLength":1,"maxLength":32768}},"required":["body"],"additionalProperties":false}`),
 	}
 }
@@ -36,6 +36,9 @@ func (e *nativeExecution) addComment(ctx context.Context, raw json.RawMessage) (
 }
 
 func (e *nativeExecution) postComment(ctx context.Context, raw json.RawMessage) (tracker.NativeComment, error) {
+	if !utf8.Valid(raw) {
+		return tracker.NativeComment{}, operatortool.ErrInvalidArguments
+	}
 	var args struct {
 		Body string `json:"body"`
 	}
@@ -44,7 +47,7 @@ func (e *nativeExecution) postComment(ctx context.Context, raw json.RawMessage) 
 	if err := decoder.Decode(&args); err != nil {
 		return tracker.NativeComment{}, err
 	}
-	if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) || strings.TrimSpace(args.Body) == "" || len(args.Body) > maxWorkerCommentBytes || !utf8.ValidString(args.Body) || strings.ContainsRune(args.Body, 0) {
+	if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) || strings.TrimSpace(args.Body) == "" || len(args.Body) > maxWorkerCommentBytes || strings.ContainsRune(args.Body, 0) {
 		return tracker.NativeComment{}, operatortool.ErrInvalidArguments
 	}
 	e.mu.Lock()
