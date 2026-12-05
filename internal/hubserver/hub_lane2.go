@@ -138,7 +138,15 @@ func (s *Service) runnerNotifyDispatch() func(tracker.OrganizationID) {
 	if s.notifications == nil {
 		return nil
 	}
-	return func(org tracker.OrganizationID) { s.notifications.notify(dispatchNotificationKey(org)) }
+	return func(org tracker.OrganizationID) { s.notifications.notify(claimapi.DispatchNotificationKey(org)) }
+}
+
+func (s *Service) signalNativeDispatch(scope hubscope.NativeScope) {
+	s.notifications.notify(claimapi.DispatchNotificationKey(scope.Organization))
+	select {
+	case s.boardRefresh <- struct{}{}:
+	default:
+	}
 }
 
 func (s *Service) runnerCapacityDeps() runnerfleet.CapacityDeps {
@@ -1062,13 +1070,11 @@ func (s *Service) registerNativeMachine(c echo.Context) error {
 
 func (s *Service) runnerWaitDeps() claimapi.WaitDeps {
 	return claimapi.WaitDeps{
-		NewTimer:        newDispatchWaitTimer,
 		Repository:      s.config.TenantRepository,
 		Now:             s.config.Clock,
 		HTTPError:       s.nativeAPIError,
 		AuthorizeAccess: s.authorizeAccessScope,
-		Cursor:          s.notifications.dispatchCursor,
-		NotificationKey: dispatchNotificationKey,
+		Cursor:          s.notifications.Cursor,
 		Subscribe:       func(key string) (*eventbroker.Subscription, func()) { return s.notifications.Subscribe(key) },
 	}
 }

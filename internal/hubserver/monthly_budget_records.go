@@ -12,6 +12,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/claimapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
@@ -176,6 +177,9 @@ func (s *Service) updateMonthlyBudgetRecord(c echo.Context, scope hubscope.Nativ
 	if err != nil {
 		return s.nativeAPIError(c, err)
 	}
-	s.notifyNativeDispatch(ctx, scope, request)
+	s.notifications.notify(claimapi.DispatchNotificationKey(scope.Organization))
+	s.stopMonthlyBudgetTurns(ctx, scope.Organization)
+	s.stopMonthlyBudgetSpritePasses(ctx, scope.Organization)
+	s.resumeMonthlyBudgetWork(ctx, scope)
 	return respond(receipt)
 }

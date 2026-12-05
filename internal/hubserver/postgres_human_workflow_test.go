@@ -16,6 +16,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/claimapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
@@ -239,11 +240,11 @@ func verifyPostgresHumanWorkflow(t *testing.T, service *Service, admin *sql.DB, 
 	if oldAttempt.WorkItemRevision != int64(issue.Revision) {
 		t.Fatal("succeeded attempt must cover the pre-command current revision")
 	}
-	dispatchCursor := service.notifications.dispatchCursor(dispatchNotificationKey(project.OrganizationID))
+	dispatchCursor := service.notifications.Cursor(claimapi.DispatchNotificationKey(project.OrganizationID))
 	request := transition(issue, "human-rework", "Rework")
 	response := performHubAPIRequest(t, service, http.MethodPost, workflow(issue), owner, request)
 	requireNativeStatus(t, response, http.StatusOK)
-	if service.notifications.dispatchCursor(dispatchNotificationKey(project.OrganizationID)) == dispatchCursor {
+	if service.notifications.Cursor(claimapi.DispatchNotificationKey(project.OrganizationID)) == dispatchCursor {
 		t.Fatal("human Rework did not wake dispatch waiters")
 	}
 	var changed tracker.NativeIssue

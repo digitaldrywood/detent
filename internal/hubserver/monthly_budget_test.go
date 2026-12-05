@@ -20,6 +20,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/conversation"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/claimapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/claimstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
@@ -880,10 +881,10 @@ func TestMonthlyBudgetLunaQueueAndHardStop(t *testing.T) {
 			f := newCoordinatorFixture(t, fmt.Sprint("monthly-luna-", hardStop))
 			record := f.seed(t, "budget Luna", nil)
 			setBudget := func(policy budget.MonthlyPolicy) {
-				key := dispatchNotificationKey(f.organization)
-				before := f.service.notifications.dispatchCursor(key)
+				key := claimapi.DispatchNotificationKey(f.organization)
+				before := f.service.notifications.Cursor(key)
 				setMonthlyBudgetFixture(t, f.nativeFixture, false, policy)
-				if after := f.service.notifications.dispatchCursor(key); after == before {
+				if after := f.service.notifications.Cursor(key); after == before {
 					t.Fatal("budget update did not notify dispatch")
 				}
 			}

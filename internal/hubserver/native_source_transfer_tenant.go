@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 
+	"github.com/digitaldrywood/detent/internal/hubserver/claimapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
@@ -213,6 +214,6 @@ func (s *Service) transferNativeSourceCommand(ctx context.Context, scope hubscop
 	if replay != nil {
 		return content.Receipt(ctx, *replay)
 	}
-	s.notifications.notify(dispatchNotificationKey(scope.Organization))
+	s.notifications.notify(claimapi.DispatchNotificationKey(scope.Organization))
 	return raw, nil
 }
