@@ -421,12 +421,14 @@ func TestWithProviderStatusCachesAndDegrades(t *testing.T) {
 		}
 	}
 	calls := make(map[string]int)
+	failCodex := false
 	var mu sync.Mutex
 	probe := func(_ context.Context, backend workflowconfig.AgentBackend) (runner.AgentProviderStatus, error) {
 		mu.Lock()
 		calls[backend.ID]++
+		shouldFailCodex := failCodex
 		mu.Unlock()
-		if backend.ID == "antigravity" {
+		if backend.ID == "antigravity" || (backend.ID == "codex" && shouldFailCodex) {
 			return runner.AgentProviderStatus{}, errors.New("probe failed")
 		}
 		return runner.AgentProviderStatus{
@@ -447,6 +449,16 @@ func TestWithProviderStatusCachesAndDegrades(t *testing.T) {
 	}
 	if calls["codex"] != 1 || calls["antigravity"] != 1 {
 		t.Fatalf("probes called codex=%d antigravity=%d within cache window, want 1 each", calls["codex"], calls["antigravity"])
+	}
+	mu.Lock()
+	failCodex = true
+	mu.Unlock()
+	third := withProviderUsage(withProviderStatus(t.Context(), baseReports(), backends, now.Add(61*time.Second), probe, []*runner.ProviderUsage{usage}), []*runner.ProviderUsage{usage})
+	if third[0].Billing != "unknown" || third[0].AccountIdentity != "" {
+		t.Fatalf("subsequently failed codex probe should clear stale billing/identity: %+v", third[0])
+	}
+	if calls["codex"] != 2 || calls["antigravity"] != 2 {
+		t.Fatalf("probes called codex=%d antigravity=%d after cache expiry, want 2 each", calls["codex"], calls["antigravity"])
 	}
 }
 
