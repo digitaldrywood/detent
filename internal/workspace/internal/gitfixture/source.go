@@ -48,6 +48,18 @@ func RunTests(m *testing.M) int {
 	if err := testenv.ClearGitEnvironment(); err != nil {
 		panic(err)
 	}
+	if os.Getenv("EXAMPLE_VALIDATION_PIN_FIXTURE") == "" {
+		for _, key := range []string{
+			toolcache.BuildCacheNamespaceEnvironment,
+			toolcache.PinScratchRootEnvironment,
+			toolcache.PinScratchEnvironment,
+			"GOCACHEPROG",
+		} {
+			if err := os.Unsetenv(key); err != nil {
+				panic(err)
+			}
+		}
+	}
 	if err := os.Unsetenv("GOFLAGS"); err != nil {
 		panic(err)
 	}

@@ -9,8 +9,66 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/digitaldrywood/detent/internal/toolcache"
 )
+
+func registerScratchVolumeCleanup(t testing.TB, root string) {
+	t.Helper()
+	t.Cleanup(func() {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), time.Minute)
+		defer cancel()
+		if err := CleanupScratchVolumes(cleanup, root); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
+func assertNoScratchVolumesUnder(t testing.TB, root string) {
+	t.Helper()
+	canonical, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatalf("resolve scratch root %s: %v", root, err)
+	}
+	var remainingImages []string
+	if err := filepath.WalkDir(canonical, func(path string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if !entry.IsDir() && entry.Name() == scratchVolumeImage {
+			remainingImages = append(remainingImages, path)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("walk scratch root %s: %v", canonical, err)
+	}
+	if len(remainingImages) != 0 {
+		t.Fatalf("remaining %s files under %s: %v", scratchVolumeImage, canonical, remainingImages)
+	}
+	count, err := unix.Getfsstat(nil, unix.MNT_NOWAIT)
+	if err != nil {
+		t.Fatalf("count mounts: %v", err)
+	}
+	mounts := make([]unix.Statfs_t, count+16)
+	listed, err := unix.Getfsstat(mounts, unix.MNT_NOWAIT)
+	if err != nil {
+		t.Fatalf("list mounts: %v", err)
+	}
+	var lingering []string
+	for _, mount := range mounts[:listed] {
+		path := unix.ByteSliceToString(mount.Mntonname[:])
+		if pathWithin(canonical, path) && path != canonical {
+			lingering = append(lingering, path)
+		}
+	}
+	if len(lingering) != 0 {
+		t.Fatalf("lingering mounts under %s: %v", canonical, lingering)
+	}
+	if has, err := hasScratchVolume(canonical); err != nil || has {
+		t.Fatalf("hasScratchVolume(%s) = %t, %v; want false, nil", canonical, has, err)
+	}
+}
 
 func TestReleasedScratchVolumePreservesIndependentAllocation(t *testing.T) {
 	root, err := filepath.EvalSymlinks(t.TempDir())
@@ -18,13 +76,7 @@ func TestReleasedScratchVolumePreservesIndependentAllocation(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := WithProcessSource(t.Context(), func(context.Context, string) ([]int, error) { return nil, nil })
-	t.Cleanup(func() {
-		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
-		defer cancel()
-		if err := detachScratchVolumes(cleanup, root); err != nil {
-			t.Error(err)
-		}
-	})
+	registerScratchVolumeCleanup(t, root)
 	const budget = 64 << 20
 	volumes := make(map[AttemptWorkspace]string)
 	first := AttemptWorkspace{Organization: "org_example", Project: "prj_example", Attempt: "attempt_11111111111111111111111111111111"}
@@ -71,5 +123,113 @@ func TestReleasedScratchVolumePreservesIndependentAllocation(t *testing.T) {
 	}
 	if data, err := os.ReadFile(version); err != nil || string(data) != body {
 		t.Fatalf("other scratch volume lost its export: %q, %v", data, err)
+	}
+}
+
+func TestScratchVolumeLifecycleCleanup(t *testing.T) {
+	const budget = 64 << 20
+	tests := []struct {
+		name            string
+		simulateFailure bool
+		useRawTempDir   bool
+		preserveSibling bool
+	}{
+		{
+			name:          "normal completion detaches and removes image via raw tempdir",
+			useRawTempDir: true,
+		},
+		{
+			name:            "simulated failure path detaches mounted volume and removes orphan image",
+			simulateFailure: true,
+		},
+		{
+			name:            "cleanup stays scoped to its own scratch root",
+			preserveSibling: true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rawRoot := t.TempDir()
+			canonicalRoot, err := filepath.EvalSymlinks(rawRoot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cleanupRoot := canonicalRoot
+			if tc.useRawTempDir {
+				cleanupRoot = rawRoot
+			}
+			registerScratchVolumeCleanup(t, cleanupRoot)
+
+			ctx := t.Context()
+			owner := AttemptWorkspace{Organization: "org_example", Project: "prj_example", Attempt: "attempt_33333333333333333333333333333333"}
+			outer, err := owner.PrepareScratch(canonicalRoot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mount, err := prepareIsolatedScratchVolume(ctx, canonicalRoot, outer, budget)
+			if err != nil {
+				t.Fatal(err)
+			}
+			marker := filepath.Join(mount, "marker")
+			if err := os.WriteFile(marker, []byte("active"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			var siblingRoot, siblingMarker string
+			if tc.preserveSibling {
+				siblingRoot, err = filepath.EvalSymlinks(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				registerScratchVolumeCleanup(t, siblingRoot)
+				siblingOwner := AttemptWorkspace{Organization: "org_example", Project: "prj_example", Attempt: "attempt_44444444444444444444444444444444"}
+				siblingOuter, err := siblingOwner.PrepareScratch(siblingRoot)
+				if err != nil {
+					t.Fatal(err)
+				}
+				siblingMount, err := prepareIsolatedScratchVolume(ctx, siblingRoot, siblingOuter, budget)
+				if err != nil {
+					t.Fatal(err)
+				}
+				siblingMarker = filepath.Join(siblingMount, "marker")
+				if err := os.WriteFile(siblingMarker, []byte("sibling"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			if tc.simulateFailure {
+				orphanDir := filepath.Join(canonicalRoot, "aborted-attempt")
+				if err := os.Mkdir(orphanDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(orphanDir, scratchVolumeImage), []byte("unmounted-orphan"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				cancelledCtx, cancel := context.WithCancel(ctx)
+				cancel()
+				cancelledOuter, err := owner.PrepareScratch(canonicalRoot)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := prepareIsolatedScratchVolume(cancelledCtx, canonicalRoot, cancelledOuter, budget); err == nil {
+					t.Fatal("prepareIsolatedScratchVolume with cancelled context succeeded, want error")
+				}
+			}
+
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+			defer cancel()
+			if err := CleanupScratchVolumes(cleanupCtx, cleanupRoot); err != nil {
+				t.Fatalf("CleanupScratchVolumes(%s) error = %v", cleanupRoot, err)
+			}
+
+			assertNoScratchVolumesUnder(t, canonicalRoot)
+
+			if tc.preserveSibling {
+				data, err := os.ReadFile(siblingMarker)
+				if err != nil || string(data) != "sibling" {
+					t.Fatalf("sibling scratch volume affected by cleanup: %q, %v", data, err)
+				}
+			}
+		})
 	}
 }
