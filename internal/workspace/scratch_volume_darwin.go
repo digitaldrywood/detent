@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -135,11 +137,11 @@ func allocateScratchVolume(ctx context.Context, scratch string, size uint64) err
 	return nil
 }
 
-func CleanupScratchVolumes(ctx context.Context, root string) error {
+func CleanupScratchVolumes(ctx context.Context, root string) (err error) {
 	if strings.TrimSpace(root) == "" {
 		return nil
 	}
-	root, err := canonicalExistingPath(root)
+	root, err = canonicalExistingPath(root)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -147,20 +149,25 @@ func CleanupScratchVolumes(ctx context.Context, root string) error {
 		return err
 	}
 	cleanupErr := detachScratchVolumes(ctx, root)
-	walkErr := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
-		if errors.Is(err, os.ErrNotExist) {
+	dir, openErr := os.OpenRoot(root)
+	if errors.Is(openErr, os.ErrNotExist) {
+		return cleanupErr
+	}
+	if openErr != nil {
+		return errors.Join(cleanupErr, openErr)
+	}
+	defer func() { err = errors.Join(err, dir.Close()) }()
+	walkErr := fs.WalkDir(dir.FS(), ".", func(rel string, entry fs.DirEntry, walkErr error) error {
+		if errors.Is(walkErr, os.ErrNotExist) {
 			return nil
 		}
-		if err != nil {
-			return err
+		if walkErr != nil {
+			return walkErr
 		}
-		if entry.IsDir() {
+		if entry.IsDir() || entry.Name() != scratchVolumeImage {
 			return nil
 		}
-		if entry.Name() != scratchVolumeImage || !pathWithin(root, path) {
-			return nil
-		}
-		info, lstatErr := os.Lstat(path)
+		info, lstatErr := dir.Lstat(rel)
 		if errors.Is(lstatErr, os.ErrNotExist) {
 			return nil
 		}
@@ -171,14 +178,12 @@ func CleanupScratchVolumes(ctx context.Context, root string) error {
 		if !info.Mode().IsRegular() {
 			return nil
 		}
-		if removeErr := os.Remove(path); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+		if removeErr := dir.Remove(rel); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
 			cleanupErr = errors.Join(cleanupErr, removeErr)
 		}
-		mount := filepath.Join(filepath.Dir(path), scratchVolumeMount)
-		if pathWithin(root, mount) {
-			if removeErr := os.Remove(mount); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) && !errors.Is(removeErr, syscall.ENOTEMPTY) {
-				cleanupErr = errors.Join(cleanupErr, removeErr)
-			}
+		mount := path.Join(path.Dir(rel), scratchVolumeMount)
+		if removeErr := dir.Remove(mount); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) && !errors.Is(removeErr, syscall.ENOTEMPTY) {
+			cleanupErr = errors.Join(cleanupErr, removeErr)
 		}
 		return nil
 	})
