@@ -625,7 +625,7 @@ func TestAppServerAccountReadsResolvedAuthentication(t *testing.T) {
 		{
 			name:             "flat ChatGPT plan is subscription based",
 			response:         `{"account":{"type":"chatgpt","email":"operator@example.com","planType":"pro"},"requiresOpenaiAuth":true}`,
-			want:             Account{Type: "chatgpt", PlanType: "pro", RequiresOpenAIAuth: true},
+			want:             Account{Type: "chatgpt", Email: "operator@example.com", PlanType: "pro", RequiresOpenAIAuth: true},
 			wantSubscription: true,
 		},
 		{
@@ -636,7 +636,7 @@ func TestAppServerAccountReadsResolvedAuthentication(t *testing.T) {
 		{
 			name:     "usage based ChatGPT plan is metered",
 			response: `{"account":{"type":"chatgpt","email":"operator@example.com","planType":"self_serve_business_usage_based"},"requiresOpenaiAuth":true}`,
-			want:     Account{Type: "chatgpt", PlanType: "self_serve_business_usage_based", RequiresOpenAIAuth: true},
+			want:     Account{Type: "chatgpt", Email: "operator@example.com", PlanType: "self_serve_business_usage_based", RequiresOpenAIAuth: true},
 		},
 	}
 
