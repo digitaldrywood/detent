@@ -7,7 +7,7 @@ import { Menu, MenuTrigger, MenuPopup, MenuItem } from "../../components/ui/menu
 import type { FleetRunner } from "../../contracts/account.ts";
 import { RunnerStatusDot } from "../../components/RunnerStatusDot.tsx";
 import type { RunnerProject } from "./RunnerDetailPage.tsx";
-import { RUNNER_LIST_ROW_GRID_CLASSNAME, runnerReason, runnerUpdateFailed, spriteStatusBadge, type SpritePoolMember } from "./runnerPresentation.ts";
+import { RUNNER_LIST_ROW_GRID_CLASSNAME, runnerReason, runnerUpdateFailed, spriteBadgeDotTone, spriteMemberNeedsAttention, spriteStatusBadge, type SpritePoolMember } from "./runnerPresentation.ts";
 import { RunnerCapacity } from "./RunnerCapacity.tsx";
 import { formatRelativeTime } from "./format.ts";
 
@@ -22,6 +22,9 @@ export function HostCard({ runner, now, projects = [], spriteMember, onOpen, onR
   const reason = runnerReason(runner);
   const version = runner.has_heartbeat === false ? undefined : runner.version?.trim();
   const spriteBadge = runner.sprite ? spriteStatusBadge(runner, spriteMember) : null;
+  const spriteAttentionDot = spriteBadge && spriteMember && spriteMemberNeedsAttention(spriteMember)
+    ? { label: spriteBadge.label, tone: spriteBadgeDotTone(spriteBadge.variant) }
+    : undefined;
   const allocatedProject = spriteMember?.allocation_project_id
     ? projects.find((project) => project.id === spriteMember.allocation_project_id) ?? { id: spriteMember.allocation_project_id, name: "Unavailable project" }
     : null;
@@ -34,7 +37,7 @@ export function HostCard({ runner, now, projects = [], spriteMember, onOpen, onR
       || (runner.sprite ? "Organization pool" : "No projects reported");
   return <article id={`runner-${runner.id}`} data-testid="host-card" className={RUNNER_LIST_ROW_GRID_CLASSNAME}>
     <div className="flex min-w-0 items-start gap-2.5">
-      <RunnerStatusDot runner={runner} className="mt-1.5" />
+      <RunnerStatusDot runner={runner} status={spriteAttentionDot} className="mt-1.5" />
       <div className="min-w-0 space-y-1">
         <div className="flex flex-wrap items-center gap-1.5">
           <h3 className="truncate text-sm font-medium" title={runner.display_name}>{runner.display_name}</h3>

@@ -28,7 +28,7 @@ import { HostCard } from "./HostCard.tsx";
 import { RunnerDetailPage, type RunnerProject } from "./RunnerDetailPage.tsx";
 import { NativeSelect } from "../account/controls.tsx";
 import { RunnerStatusDot } from "../../components/RunnerStatusDot.tsx";
-import { RUNNER_LIST_HEADER_GRID_CLASSNAME, RUNNER_LIST_ROW_GRID_CLASSNAME, runnerNeedsAttention, spriteMemberNeedsAttention, spriteStatusBadge, type SpritePoolMember } from "./runnerPresentation.ts";
+import { RUNNER_LIST_HEADER_GRID_CLASSNAME, RUNNER_LIST_ROW_GRID_CLASSNAME, runnerNeedsAttention, spriteBadgeDotTone, spriteMemberNeedsAttention, spriteStatusBadge, type SpritePoolMember } from "./runnerPresentation.ts";
 import { RunnerRemoval } from "./RunnerRemoval.tsx";
 
 function SpritePoolMemberRow({ member, projects }: {
@@ -36,9 +36,7 @@ function SpritePoolMemberRow({ member, projects }: {
   readonly projects: readonly RunnerProject[];
 }): React.ReactElement {
   const badge = spriteStatusBadge(undefined, member);
-  const dotTone = badge.variant === "success" || badge.variant === "warning" || badge.variant === "error" || badge.variant === "info"
-    ? badge.variant
-    : "muted";
+  const dotTone = spriteBadgeDotTone(badge.variant);
   const projectLabel = member.allocation_project_id
     ? projects.find((project) => project.id === member.allocation_project_id)?.name ?? "Unavailable project"
     : "Organization pool";
