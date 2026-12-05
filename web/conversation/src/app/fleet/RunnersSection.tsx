@@ -92,8 +92,6 @@ export function RunnersSectionView({
   readonly onRemoveRunner?: (runner: FleetRunner) => Promise<void>;
 }): React.ReactElement {
   const [attentionOnly, setAttentionOnly] = React.useState(() => new URLSearchParams(window.location.search).get("health") === "needs_attention");
-  const localRunners = fleet.runners.filter((runner) => !runner.sprite);
-  const spriteRunners = fleet.runners.filter((runner) => Boolean(runner.sprite));
   const activePoolMembers = spritePoolMembers.filter((member) => member.state !== "deleted");
   const memberByRunnerId = new Map<string, SpritePoolMember>();
   const memberByName = new Map<string, SpritePoolMember>();
@@ -102,12 +100,19 @@ export function RunnersSectionView({
     memberByName.set(member.name, member);
   }
   const matchedPoolMembers = new Set<SpritePoolMember>();
-  const spriteMemberFor = (runner: FleetRunner): SpritePoolMember | undefined => {
-    const matched = memberByRunnerId.get(runner.id) ?? (runner.sprite ? memberByName.get(runner.sprite.name) : undefined);
-    if (matched) matchedPoolMembers.add(matched);
-    return matched;
-  };
-  const spriteEntries = spriteRunners.map((runner) => ({ runner, member: spriteMemberFor(runner) }));
+  const localRunners: FleetRunner[] = [];
+  const spriteEntries: { readonly runner: FleetRunner; readonly member: SpritePoolMember | undefined }[] = [];
+  for (const runner of fleet.runners) {
+    const member = memberByRunnerId.get(runner.id) ?? (runner.sprite ? memberByName.get(runner.sprite.name) : undefined);
+    if (member) {
+      matchedPoolMembers.add(member);
+      spriteEntries.push({ runner, member });
+    } else if (runner.sprite) {
+      spriteEntries.push({ runner, member: undefined });
+    } else {
+      localRunners.push(runner);
+    }
+  }
   const unenrolledSpriteMembers = activePoolMembers.filter((member) => !matchedPoolMembers.has(member));
   const totalSpriteCount = spriteEntries.length + unenrolledSpriteMembers.length;
   const totalRunnerCount = localRunners.length + totalSpriteCount;
