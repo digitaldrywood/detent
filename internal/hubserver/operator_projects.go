@@ -453,9 +453,13 @@ func (e hubProjectExecutor) command(ctx context.Context, call operatortool.Call,
 		}
 		scope.Project = tracker.ProjectID(r.ProjectID)
 		command := spritePoolCommand{
-			Mutation:     tracker.Mutation{IdempotencyKey: r.RequestID},
-			PoolSettings: spritePoolSettings{Placement: r.Input.Placement, MinRunners: r.Input.MinRunners, MaxRunners: r.Input.MaxRunners, IdleSeconds: r.Input.IdleSeconds, Revision: r.Input.Revision},
-			Bootstrap:    r.Input.Bootstrap, IsolationTier: r.Input.IsolationTier, ShareIdleCapacity: r.Input.ShareIdleCapacity,
+			Mutation:           tracker.Mutation{IdempotencyKey: r.RequestID},
+			PoolSettings:       spritePoolSettings{Placement: r.Input.Placement, MinRunners: r.Input.MinRunners, MaxRunners: r.Input.MaxRunners, IdleSeconds: r.Input.IdleSeconds, Revision: r.Input.Revision},
+			Bootstrap:          r.Input.Bootstrap,
+			IsolationTier:      r.Input.IsolationTier,
+			ShareIdleCapacity:  r.Input.ShareIdleCapacity,
+			TemplateSprite:     r.Input.TemplateSprite,
+			SourceCheckpointID: r.Input.SourceCheckpointID,
 		}
 		if mode == projectCommandReplay {
 			scope.Project, scope.RequireHostedAdmin = "", true

@@ -33,9 +33,11 @@ import (
 type SpritePoolCommand struct {
 	tracker.Mutation
 	sprites.PoolSettings
-	Bootstrap         *string `json:"bootstrap"`
-	IsolationTier     *string `json:"isolation_tier"`
-	ShareIdleCapacity *bool   `json:"share_idle_capacity"`
+	Bootstrap          *string `json:"bootstrap"`
+	IsolationTier      *string `json:"isolation_tier"`
+	ShareIdleCapacity  *bool   `json:"share_idle_capacity"`
+	TemplateSprite     *string `json:"template_sprite"`
+	SourceCheckpointID *string `json:"source_checkpoint_id"`
 }
 
 type SpritePoolMember struct {
@@ -141,11 +143,26 @@ func (s *SpriteService) SetSpritePoolCommand(ctx context.Context, scope hubscope
 	} else {
 		settings.Bootstrap = view.Bootstrap
 	}
+	applyTemplateOverrides(&settings, view.PoolSettings, input.TemplateSprite, input.SourceCheckpointID)
 	if err := s.UpdateSpritePool(ctx, scope, settings, input.IsolationTier); err != nil {
 		return view, err
 	}
 	s.deps.StartSpritePoolForQueue(ctx, scope)
 	return s.SpritePoolResponse(ctx, scope)
+}
+
+func applyTemplateOverrides(settings *sprites.PoolSettings, current sprites.PoolSettings, templateSprite, sourceCheckpointID *string) {
+	settings.TemplateSprite = current.TemplateSprite
+	settings.SourceCheckpointID = current.SourceCheckpointID
+	if templateSprite != nil {
+		settings.TemplateSprite = *templateSprite
+		if *templateSprite == "" && sourceCheckpointID == nil {
+			settings.SourceCheckpointID = ""
+		}
+	}
+	if sourceCheckpointID != nil {
+		settings.SourceCheckpointID = *sourceCheckpointID
+	}
 }
 
 func (s *SpriteService) executeSpritePoolCommand(ctx context.Context, scope hubscope.NativeScope, command SpritePoolCommand) error {
@@ -158,6 +175,7 @@ func (s *SpriteService) executeSpritePoolCommand(ctx context.Context, scope hubs
 		if command.ShareIdleCapacity != nil {
 			settings.ShareIdleCapacity = *command.ShareIdleCapacity
 		}
+		applyTemplateOverrides(&settings, current, command.TemplateSprite, command.SourceCheckpointID)
 		return settings, command.IsolationTier, nil
 	})
 }
@@ -239,6 +257,7 @@ func (s *SpriteService) ExecuteSpritePoolSettingsCommand(ctx context.Context, sc
 	row.OrganizationID = scope.Organization
 	row.MinRunners, row.MaxRunners, row.IdleSeconds = int32(settings.MinRunners), int32(settings.MaxRunners), int32(settings.IdleSeconds)
 	row.IsolationTier, row.ShareIdleCapacity = settings.IsolationTier, settings.ShareIdleCapacity
+	row.TemplateSprite, row.SourceCheckpointID = settings.TemplateSprite, settings.SourceCheckpointID
 	row.ConfiguredBy = scope.Credential.ID
 	if scope.Credential.HostedPrincipal != "" {
 		row.ConfiguredBy = scope.Credential.HostedPrincipal
@@ -736,7 +755,7 @@ func (s *SpriteService) ReadSpritePoolSnapshot(ctx context.Context, scope hubsco
 		return view, row, hubapi.ProjectRecordError(err)
 	}
 	placement := policy.Placement{Mode: row.PlacementMode, TodoThreshold: int(row.TodoThreshold), OverflowSlots: int(row.OverflowSlots), MaxSpriteSlots: int(row.MaxSpriteSlots)}.Resolved()
-	view.PoolSettings = sprites.PoolSettings{MinRunners: int(row.MinRunners), MaxRunners: int(row.MaxRunners), IdleSeconds: int(row.IdleSeconds), Revision: row.Revision, IsolationTier: row.IsolationTier, ShareIdleCapacity: row.ShareIdleCapacity, Placement: &placement}
+	view.PoolSettings = sprites.PoolSettings{MinRunners: int(row.MinRunners), MaxRunners: int(row.MaxRunners), IdleSeconds: int(row.IdleSeconds), Revision: row.Revision, IsolationTier: row.IsolationTier, ShareIdleCapacity: row.ShareIdleCapacity, Placement: &placement, TemplateSprite: row.TemplateSprite, SourceCheckpointID: row.SourceCheckpointID}
 	if row.IsolationTier == isolation.Sandbox {
 		view.IsolationTierUnavailableReason = sprites.SandboxUnavailableReason
 	}

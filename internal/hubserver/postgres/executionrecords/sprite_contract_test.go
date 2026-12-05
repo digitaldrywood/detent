@@ -30,13 +30,13 @@ func TestSpriteContractPersistsScopedAllocationsAndLifecycleReceipts(t *testing.
 			pgstoretest.SeedRunnerIdentity(t, repository, org, id, "machine_"+id, now, true)
 		}
 		err := repository.WriteSprite(t.Context(), org, corestore.Serving, func(w postgres.SpriteWriter) error {
-			settings := postgres.SpritePool{OrganizationID: org, MaxRunners: 10, IdleSeconds: 300, ConfiguredBy: "admin", IsolationTier: "native-trusted", PlacementMode: "blended", BootstrapObjectKey: new("objects/bootstrap/" + string(org))}
+			settings := postgres.SpritePool{OrganizationID: org, MaxRunners: 10, IdleSeconds: 300, ConfiguredBy: "admin", IsolationTier: "native-trusted", PlacementMode: "blended", BootstrapObjectKey: new("objects/bootstrap/" + string(org)), TemplateSprite: "template-" + string(org), SourceCheckpointID: "cp-" + string(org)}
 			got, err := w.PutSpritePool(t.Context(), settings, 0)
 			if err != nil {
 				return err
 			}
-			if got.Revision != 1 {
-				t.Fatalf("initial revision=%d", got.Revision)
+			if got.Revision != 1 || got.TemplateSprite != settings.TemplateSprite || got.SourceCheckpointID != settings.SourceCheckpointID {
+				t.Fatalf("initial pool=%+v", got)
 			}
 			for i, id := range []string{"first", "second"} {
 				allocation := postgres.SpriteAllocation{OrganizationID: org, ProjectID: tracker.ProjectID("prj_" + id), DesiredCount: int32(i + 1), RequestedAt: now.Add(time.Duration(i) * time.Second), ConfiguredBy: "admin"}
@@ -87,6 +87,16 @@ func TestSpriteContractPersistsScopedAllocationsAndLifecycleReceipts(t *testing.
 			_, err = w.PutSpritePool(t.Context(), row, 4)
 			return err
 		}, corestore.ErrRevisionConflict},
+		{"checkpoint without template", "org_first", func(w postgres.SpriteWriter) error {
+			row, err := w.SpritePool(t.Context())
+			if err != nil {
+				return err
+			}
+			row.TemplateSprite = ""
+			row.SourceCheckpointID = "cp-only"
+			_, err = w.PutSpritePool(t.Context(), row, row.Revision)
+			return err
+		}, corestore.ErrInvalidPage},
 		{"stale allocation", "org_first", func(w postgres.SpriteWriter) error {
 			row, err := w.SpriteAllocation(t.Context(), "prj_first")
 			if err != nil {
