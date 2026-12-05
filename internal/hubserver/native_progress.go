@@ -420,6 +420,7 @@ func (o nativeProgressOwner) publishTenantOnce(ctx context.Context, record progr
 		return retained, nil
 	}
 	attempts := slices.Clip(o.request.Attempts)
+	startRefusals := slices.Clip(o.request.StartRefusals)
 	for _, reference := range record.Decision.RetrievedEvidence {
 		if reference.SourceSHA != "" && reference.SourceReceipt == nil {
 			return progresscheck.Record{}, hubapi.NativeInvalid("Retrieved source receipt is unavailable")
@@ -500,7 +501,7 @@ func (o nativeProgressOwner) publishTenantOnce(ctx context.Context, record progr
 	var defectMutation preparedWorkItemRecordMutation
 	body := nativeProgressCommentBody(record)
 	if record.Decision.Outcome == progresscheck.SystemDefect {
-		defectBody := issueorigin.Stamp(record.Decision.DefectBody, issueorigin.Origin{Kind: "worker", Instance: nativeProgressIncidentInstance(attempts, record.Decision.Evidence), Source: record.RequestID, Fingerprint: issueorigin.Fingerprint("progress-check:" + record.Decision.DefectKey)})
+		defectBody := issueorigin.Stamp(record.Decision.DefectBody, issueorigin.Origin{Kind: "worker", Instance: nativeProgressIncidentInstance(attempts, startRefusals, record.Decision.Evidence), Source: record.RequestID, Fingerprint: issueorigin.Fingerprint("progress-check:" + record.Decision.DefectKey)})
 		defectScope := commentScope
 		defectScope.ProgressOrigin = &o
 		defectScope.Action, defectScope.ActionItem = operatortool.FileIssue, ""
@@ -677,16 +678,25 @@ func (o nativeProgressOwner) publishTenantOnce(ctx context.Context, record progr
 	return record, nil
 }
 
-func nativeProgressIncidentInstance(attempts []progresscheck.Attempt, evidence []string) string {
+func nativeProgressIncidentInstance(attempts []progresscheck.Attempt, startRefusals []progresscheck.StartRefusal, evidence []string) string {
 	var instance string
 	for _, attempt := range attempts {
-		if !progresscheck.Failed(attempt.Outcome) || !slices.Contains(evidence, attempt.ID) {
+		if !attempt.IsFailureEvidence() || !slices.Contains(evidence, attempt.ID) {
 			continue
 		}
 		if attempt.Attribution != "instance" || attempt.Instance == "" || (instance != "" && instance != attempt.Instance) {
 			return "progress-check"
 		}
 		instance = attempt.Instance
+	}
+	for _, refusal := range startRefusals {
+		if !slices.Contains(evidence, refusal.ID) {
+			continue
+		}
+		if refusal.Instance == "" || (instance != "" && instance != refusal.Instance) {
+			return "progress-check"
+		}
+		instance = refusal.Instance
 	}
 	if instance == "" {
 		return "progress-check"
