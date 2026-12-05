@@ -1,17 +1,21 @@
 package orgsettings_test
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/integration/hubfixture"
 	"github.com/digitaldrywood/detent/internal/hubserver/orgsettings"
+	"github.com/digitaldrywood/detent/internal/hubserver/policystore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/projectsettings"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -36,7 +40,7 @@ func TestCloudModelSelection(t *testing.T) {
 	api(t, "viewer", http.MethodGet, project, nil, http.StatusOK)
 	var initial projectsettings.ModelSelection
 	hubfixture.Decode(t, api(t, "owner", http.MethodGet, org, nil, http.StatusOK), &initial)
-	if initial.Effective.Model("normal") != "gpt-6.1-sol" || initial.Effective.Model("complex") != "gpt-6-astra" || *initial.Effective.Levels["complex"].Model != "normal" || *initial.Effective.Stages["plan"].Effort != "low" || *initial.Effective.Stages["validator"].Effort != "medium" {
+	if initial.Effective.Stages["code"].Model == nil || *initial.Effective.Stages["code"].Model != "gpt-6.1-sol" || initial.Effective.Stages["plan"].Model == nil || *initial.Effective.Stages["plan"].Model != "gpt-6-astra" || *initial.Effective.Stages["plan"].Effort != "low" || *initial.Effective.Stages["validator"].Effort != "medium" {
 		t.Fatalf("migration default = %+v", initial.Effective)
 	}
 	for _, test := range []struct {
@@ -49,10 +53,10 @@ func TestCloudModelSelection(t *testing.T) {
 		{"invalid org rejected", org, "owner", &config.ModelSelection{Enabled: new(true)}, http.StatusUnprocessableEntity},
 		{"organization default", org, "owner", func() *config.ModelSelection {
 			p := *initial.Selection
-			p.NormalModel = new("organization-model")
+			p.Stages = map[string]config.ModelSelectionStage{"code": {Model: new("organization-model"), Effort: new("high")}}
 			return &p
 		}(), http.StatusOK},
-		{"partial project override", project, "owner", &config.ModelSelection{NormalModel: new("project-model")}, http.StatusOK},
+		{"partial project override", project, "owner", &config.ModelSelection{Stages: map[string]config.ModelSelectionStage{"code": {Model: new("project-model")}}}, http.StatusOK},
 		{"remove override", project, "owner", nil, http.StatusOK},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -82,7 +86,7 @@ func TestCloudModelSelection(t *testing.T) {
 				ModelSelection config.ModelSelection `json:"model_selection"`
 			}
 			hubfixture.Decode(t, api(t, "owner", http.MethodGet, h.Base, nil, http.StatusOK), &delivered)
-			if delivered.ModelSelection.Model("normal") != want || delivered.ModelSelection.Stages["plan"].Effort == nil || *delivered.ModelSelection.Stages["plan"].Effort != "low" {
+			if delivered.ModelSelection.Stages["code"].Model == nil || *delivered.ModelSelection.Stages["code"].Model != want || delivered.ModelSelection.Stages["plan"].Effort == nil || *delivered.ModelSelection.Stages["plan"].Effort != "low" {
 				t.Fatalf("runner delivery = %+v", delivered.ModelSelection)
 			}
 			api(t, "owner", http.MethodPut, test.path, body, http.StatusOK)
@@ -94,6 +98,105 @@ func TestCloudModelSelection(t *testing.T) {
 	hubfixture.Decode(t, api(t, "owner", http.MethodGet, project, nil, http.StatusOK), &current)
 	if current.Selection != nil {
 		t.Fatal("project did not restore org inheritance")
+	}
+}
+
+func TestCloudModelSelectionLegacyReadAndStrictMutation(t *testing.T) {
+	t.Parallel()
+	h := hubfixture.NewHostedSecurity(t)
+	owner := h.User(t, "owner", "owner", "owner@example.test", "", "")
+
+	orgPayload := []byte(`{
+		"enabled": true,
+		"normal_model": "gpt-6.1-sol",
+		"complex_model": "gpt-6-astra",
+		"default_level": "normal",
+		"levels": {"normal": {"model": "normal", "effort": "high"}},
+		"stages": {
+			"plan": {"model": "complex", "effort": "low", "issue_complexity": false},
+			"code": {"issue_complexity": true}
+		}
+	}`)
+	projectPayload := []byte(`{"stages":{"plan":{"model":"complex"}}}`)
+
+	content := eventstore.NewContent(h.Config.RunDetails)
+	orgReceipt, err := content.PrepareReceipt(t.Context(), eventstore.Receipt{OrganizationID: h.Primary}, orgPayload)
+	if err != nil {
+		t.Fatalf("PrepareReceipt(org) error = %v", err)
+	}
+	projectReceipt, err := content.PrepareReceipt(t.Context(), eventstore.Receipt{OrganizationID: h.Primary}, projectPayload)
+	if err != nil {
+		t.Fatalf("PrepareReceipt(project) error = %v", err)
+	}
+	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+		if err := w.SetOrganizationModels(t.Context(), policystore.OrganizationModels{
+			OrganizationID: h.Primary,
+			Revision:       1,
+			Payload:        eventstore.Reference(orgReceipt.PayloadObjectKey, orgReceipt.PayloadSHA256, orgReceipt.PayloadBytes, orgReceipt.PayloadContentBytes),
+		}, 0); err != nil {
+			return err
+		}
+		rec, err := w.ProjectRecord(t.Context(), h.Project)
+		if err != nil {
+			return err
+		}
+		rec.Settings.ModelKey = projectReceipt.PayloadObjectKey
+		rec.Settings.ModelSHA256 = projectReceipt.PayloadSHA256
+		rec.Settings.ModelBytes = projectReceipt.PayloadBytes
+		rec.Settings.ModelContentBytes = projectReceipt.PayloadContentBytes
+		_, err = w.UpdateProjectRecord(t.Context(), rec)
+		return err
+	}); err != nil {
+		t.Fatalf("seed legacy model selection: %v", err)
+	}
+
+	orgPath := hubfixture.OrganizationBase(h.Primary) + "/model-selection"
+	projectPath := h.Base + "/model-selection"
+
+	var orgGot projectsettings.ModelSelection
+	orgRes := h.Request(t, owner, http.MethodGet, orgPath, nil)
+	hubfixture.RequireStatus(t, orgRes, http.StatusOK)
+	hubfixture.Decode(t, orgRes, &orgGot)
+	if orgGot.Effective.Stages["code"].Model == nil || *orgGot.Effective.Stages["code"].Model != "gpt-6.1-sol" || orgGot.Effective.Stages["code"].Effort == nil || *orgGot.Effective.Stages["code"].Effort != "high" {
+		t.Fatalf("org legacy code stage = %+v", orgGot.Effective.Stages["code"])
+	}
+
+	var projectGot projectsettings.ModelSelection
+	projectRes := h.Request(t, owner, http.MethodGet, projectPath, nil)
+	hubfixture.RequireStatus(t, projectRes, http.StatusOK)
+	hubfixture.Decode(t, projectRes, &projectGot)
+	if projectGot.Selection == nil || projectGot.Selection.Stages["plan"].Model == nil || *projectGot.Selection.Stages["plan"].Model != "gpt-6-astra" {
+		t.Fatalf("project legacy override plan stage = %+v, want resolved gpt-6-astra", projectGot.Selection)
+	}
+	if projectGot.Effective.Stages["plan"].Model == nil || *projectGot.Effective.Stages["plan"].Model != "gpt-6-astra" || projectGot.Effective.Stages["plan"].Effort == nil || *projectGot.Effective.Stages["plan"].Effort != "low" {
+		t.Fatalf("project legacy effective plan stage = %+v, want gpt-6-astra/low", projectGot.Effective.Stages["plan"])
+	}
+
+	// Current HTTP mutations reject legacy ladder fields without advancing revision.
+	for _, tc := range []struct {
+		name string
+		path string
+		rev  tracker.Revision
+	}{
+		{"org mutation rejects legacy preset", orgPath, orgGot.Revision},
+		{"project mutation rejects legacy preset", projectPath, projectGot.Revision},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reqBody := map[string]any{
+				"idempotency_key":   "legacy-reject-" + tc.name,
+				"expected_revision": strconv.FormatInt(int64(tc.rev), 10),
+				"selection":         json.RawMessage(`{"enabled":true,"preset":"sol_first"}`),
+			}
+			res := h.Request(t, owner, http.MethodPut, tc.path, reqBody)
+			hubfixture.RequireStatus(t, res, http.StatusBadRequest)
+			var after projectsettings.ModelSelection
+			afterRes := h.Request(t, owner, http.MethodGet, tc.path, nil)
+			hubfixture.RequireStatus(t, afterRes, http.StatusOK)
+			hubfixture.Decode(t, afterRes, &after)
+			if after.Revision != tc.rev {
+				t.Fatalf("revision advanced on rejected legacy mutation: got %d, want %d", after.Revision, tc.rev)
+			}
+		})
 	}
 }
 
@@ -124,7 +227,7 @@ func TestSelfHostedModelSelection(t *testing.T) {
 	}
 	initial := read(t, org, f.Hub.AdminToken())
 	selection := *initial.Selection
-	selection.NormalModel = new("organization-model")
+	selection.Stages["code"] = config.ModelSelectionStage{Model: new("organization-model"), Effort: new("high")}
 	request := orgsettings.ModelRequest{ExpectedRevision: initial.Revision, Selection: &selection}
 	request.IdempotencyKey = "organization-default"
 	worker := modelSelectionTestCredential(t, f.Hub, f.Organization(), "worker")
@@ -147,14 +250,14 @@ func TestSelfHostedModelSelection(t *testing.T) {
 			}
 		})
 	}
-	if saved := read(t, org, f.Hub.AdminToken()); saved.Revision != initial.Revision+1 || saved.Effective.Model("normal") != "organization-model" {
+	if saved := read(t, org, f.Hub.AdminToken()); saved.Revision != initial.Revision+1 || saved.Effective.Stages["code"].Model == nil || *saved.Effective.Stages["code"].Model != "organization-model" {
 		t.Fatalf("organization default = %+v", saved)
 	}
 	for _, test := range []struct {
 		name, model string
 		selection   *config.ModelSelection
 	}{
-		{"override", "project-model", &config.ModelSelection{NormalModel: new("project-model")}},
+		{"override", "project-model", &config.ModelSelection{Stages: map[string]config.ModelSelectionStage{"code": {Model: new("project-model")}}}},
 		{"inherit", "organization-model", nil},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -172,7 +275,7 @@ func TestSelfHostedModelSelection(t *testing.T) {
 					ModelSelection config.ModelSelection `json:"model_selection"`
 				}
 				hubfixture.Decode(t, response, &delivered)
-				if delivered.ModelSelection.Model("normal") != project.model || delivered.ModelSelection.Stages["plan"].Effort == nil || delivered.ModelSelection.Stages["validator"].Effort == nil || *delivered.ModelSelection.Stages["plan"].Effort != "low" || *delivered.ModelSelection.Stages["validator"].Effort != "medium" {
+				if delivered.ModelSelection.Stages["code"].Model == nil || *delivered.ModelSelection.Stages["code"].Model != project.model || delivered.ModelSelection.Stages["plan"].Effort == nil || delivered.ModelSelection.Stages["validator"].Effort == nil || *delivered.ModelSelection.Stages["plan"].Effort != "low" || *delivered.ModelSelection.Stages["validator"].Effort != "medium" {
 					t.Fatalf("runner selection = %+v", delivered.ModelSelection)
 				}
 			}

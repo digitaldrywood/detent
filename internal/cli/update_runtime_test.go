@@ -682,14 +682,14 @@ func TestRequestUpdateRestartRacesManualDrainWithoutOverwritingOwner(t *testing.
 	}
 }
 
-func TestDrainCeilingIncludesSelectedSessionLevels(t *testing.T) {
+func TestDrainCeilingIncludesConfiguredSessionDuration(t *testing.T) {
 	t.Parallel()
 	for _, hours := range []int{12, 24} {
 		t.Run((time.Duration(hours) * time.Hour).String(), func(t *testing.T) {
 			cfg := workflowconfig.Default()
 			cfg.Tracker.Kind = workflowconfig.TrackerHubNative
 			duration := hours * 60 * 60 * 1000
-			cfg.Agents.ModelSelection.Levels = map[string]workflowconfig.ModelSelectionDefaults{"high": {MaxSessionDurationMS: &duration}}
+			cfg.Agent.MaxSessionDurationMS = duration
 			tracked := newShutdownRuntimeProjectWithConfig(t, "fixture", cfg, orchestrator.FakeRunner{})
 			registry := project.NewRegistry()
 			if err := registry.Set(tracked); err != nil {
