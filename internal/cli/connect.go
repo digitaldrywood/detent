@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -237,7 +238,11 @@ func runConnect(cmd *cobra.Command, deps connectDeps, opts connectOptions) error
 
 	client := deps.httpClient
 	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second, Transport: http.DefaultTransport.(*http.Transport).Clone()}
+		var transport http.RoundTripper
+		if defaultTransport, ok := http.DefaultTransport.(*http.Transport); ok {
+			transport = defaultTransport.Clone()
+		}
+		client = &http.Client{Timeout: 30 * time.Second, Transport: transport}
 	}
 
 	tokenResp, err := connectOAuthLogin(ctx, client, baseURL, runnerName, opts.noBrowser || isHeadlessSession(deps.lookupEnv), deps.openBrowser, errOut)
@@ -383,7 +388,9 @@ func selectConnectProvider(requested string, available []string, interactive boo
 		}
 		fmt.Fprintf(out, "  [%d] %s%s\n", i+1, name, suffix)
 	}
-	_, _ = io.WriteString(out, "Choose one [1]: ")
+	if _, err := io.WriteString(out, "Choose one [1]: "); err != nil {
+		return available[0]
+	}
 	scanner := bufio.NewScanner(in)
 	if !scanner.Scan() {
 		return available[0]
@@ -393,7 +400,7 @@ func selectConnectProvider(requested string, available []string, interactive boo
 		return available[0]
 	}
 	for i, name := range available {
-		if strings.EqualFold(choice, name) || choice == fmt.Sprintf("%d", i+1) {
+		if strings.EqualFold(choice, name) || choice == strconv.Itoa(i+1) {
 			return name
 		}
 	}
@@ -446,11 +453,19 @@ func connectOAuthLogin(
 	openBrowser func(context.Context, string) error,
 	statusOut io.Writer,
 ) (oauth.TokenResponse, error) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	var lc net.ListenConfig
+	listener, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
 	if err != nil {
 		return oauth.TokenResponse{}, fmt.Errorf("listen for sign-in callback: %w", err)
 	}
-	defer func() { _ = listener.Close() }()
+	serverStarted := false
+	defer func() {
+		if !serverStarted {
+			if closeErr := listener.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+				slog.Warn("close oauth callback listener", "error", closeErr)
+			}
+		}
+	}()
 
 	redirectURI := fmt.Sprintf("http://%s/callback", listener.Addr().String())
 	registered, err := registerConnectOAuthClient(ctx, client, baseURL, runnerName, redirectURI)
@@ -502,7 +517,9 @@ func connectOAuthLogin(
 		if errCode := q.Get("error"); errCode != "" {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.WriteHeader(http.StatusOK)
-			_, _ = io.WriteString(w, "<!doctype html><html><body><h1>Sign-in cancelled</h1><p>You can close this tab and return to your terminal.</p></body></html>")
+			if _, err := io.WriteString(w, "<!doctype html><html><body><h1>Sign-in cancelled</h1><p>You can close this tab and return to your terminal.</p></body></html>"); err != nil {
+				slog.Warn("write oauth callback response", "error", err)
+			}
 			select {
 			case results <- callbackResult{err: fmt.Errorf("sign-in cancelled (%s)", errCode)}:
 			default:
@@ -516,7 +533,9 @@ func connectOAuthLogin(
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, "<!doctype html><html><body><h1>Detent CLI connected</h1><p>You can close this tab and return to your terminal.</p></body></html>")
+		if _, err := io.WriteString(w, "<!doctype html><html><body><h1>Detent CLI connected</h1><p>You can close this tab and return to your terminal.</p></body></html>"); err != nil {
+			slog.Warn("write oauth callback response", "error", err)
+		}
 		select {
 		case results <- callbackResult{code: code}:
 		default:
@@ -525,14 +544,20 @@ func connectOAuthLogin(
 
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	serveDone := make(chan struct{})
+	serveErrCh := make(chan error, 1)
+	serverStarted = true
 	go func() {
 		defer close(serveDone)
-		_ = server.Serve(listener)
+		if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serveErrCh <- err
+		}
 	}()
 	defer func() {
 		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		defer cancel()
-		_ = server.Shutdown(shutdownCtx)
+		if err := server.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			slog.Warn("shutdown oauth callback server", "error", err)
+		}
 		<-serveDone
 	}()
 
@@ -552,6 +577,8 @@ func connectOAuthLogin(
 	var cb callbackResult
 	select {
 	case cb = <-results:
+	case serveErr := <-serveErrCh:
+		return oauth.TokenResponse{}, fmt.Errorf("serve sign-in callback: %w", serveErr)
 	case <-waitTimer.C:
 		return oauth.TokenResponse{}, errors.New("timed out waiting for browser sign-in approval")
 	case <-ctx.Done():
@@ -802,7 +829,7 @@ func handleConnectConfigMismatchOnly(
 	errOut io.Writer,
 ) (existingRunnerAction, runnerRegistration, []string, error) {
 	isInteractive := deps.interactive != nil && deps.interactive(in)
-	if opts.force || (isInteractive && !opts.yes && confirmConnectPromptDefaultNo(in, errOut, fmt.Sprintf("%s points to a different runner configuration. Replace it? [y/N] ", paths.config))) {
+	if opts.force || (isInteractive && !opts.yes && confirmConnectPromptDefaultNo(in, errOut, paths.config+" points to a different runner configuration. Replace it? [y/N] ")) {
 		cfgBackup, err := backupConnectFile(paths.config)
 		if err != nil {
 			return existingRunnerProceed, runnerRegistration{}, nil, fmt.Errorf("back up previous runner config: %w", err)
@@ -829,7 +856,9 @@ func probeExistingRunnerIdentity(ctx context.Context, client *http.Client, orgUR
 	if err != nil {
 		return existingRunnerUnknown
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	if _, drainErr := io.Copy(io.Discard, io.LimitReader(resp.Body, 4096)); drainErr != nil {
+		slog.Warn("drain runner identity probe response", "error", drainErr)
+	}
 	_ = resp.Body.Close()
 	switch resp.StatusCode {
 	case http.StatusOK:
@@ -910,7 +939,7 @@ func executeConnectRegistration(cmd *cobra.Command, deps connectDeps, input conn
 		"--organization", input.organization,
 		"--enrollment-token-stdin",
 		"--name", input.name,
-		"--capacity", fmt.Sprintf("%d", input.capacity),
+		"--capacity", strconv.Itoa(input.capacity),
 		"--isolation-tier", input.isolationTier,
 		"--format", "json",
 	}
@@ -1030,12 +1059,15 @@ func linkConnectProject(ctx context.Context, client *http.Client, orgURL, orgID,
 	if err != nil {
 		return projectID, err
 	}
-	bindBody, _ := io.ReadAll(io.LimitReader(bindResp.Body, 64<<10))
-	_ = bindResp.Body.Close()
-	if bindResp.StatusCode != http.StatusOK && bindResp.StatusCode != http.StatusCreated {
-		return projectID, fmt.Errorf("bind repository: %s", formatConnectHTTPError(bindResp.StatusCode, bindBody))
+	defer func() { _ = bindResp.Body.Close() }()
+	if bindResp.StatusCode == http.StatusOK || bindResp.StatusCode == http.StatusCreated {
+		return projectID, nil
 	}
-	return projectID, nil
+	bindBody, readErr := io.ReadAll(io.LimitReader(bindResp.Body, 64<<10))
+	if readErr != nil {
+		return projectID, fmt.Errorf("bind repository: server returned %d (read response: %w)", bindResp.StatusCode, readErr)
+	}
+	return projectID, fmt.Errorf("bind repository: %s", formatConnectHTTPError(bindResp.StatusCode, bindBody))
 }
 
 func findExistingConnectProject(ctx context.Context, client *http.Client, projectsURL, accessToken, projectName, repository string) string {
@@ -1174,15 +1206,26 @@ func commandSucceeds(ctx context.Context, name string, args ...string) bool {
 }
 
 func openSystemBrowser(ctx context.Context, rawURL string) error {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" {
+		return errors.New("refusing to open non-http(s) URL in browser")
+	}
+	if port := parsed.Port(); port != "" {
+		n, portErr := strconv.Atoi(port)
+		if portErr != nil || n < 0 || n > 65535 {
+			return errors.New("refusing to open URL with invalid port in browser")
+		}
+	}
+	targetURL := parsed.String()
 	var name string
 	var args []string
 	switch runtime.GOOS {
 	case "darwin":
-		name, args = "open", []string{rawURL}
+		name, args = "open", []string{targetURL}
 	case "windows":
-		name, args = "rundll32", []string{"url.dll,FileProtocolHandler", rawURL}
+		name, args = "rundll32", []string{"url.dll,FileProtocolHandler", targetURL}
 	default:
-		name, args = "xdg-open", []string{rawURL}
+		name, args = "xdg-open", []string{targetURL}
 	}
 	return exec.CommandContext(ctx, name, args...).Start()
 }
@@ -1207,7 +1250,9 @@ func readerIsTerminal(r io.Reader) bool {
 }
 
 func confirmConnectPrompt(in io.Reader, out io.Writer, prompt string) bool {
-	_, _ = io.WriteString(out, prompt)
+	if _, err := io.WriteString(out, prompt); err != nil {
+		return false
+	}
 	scanner := bufio.NewScanner(in)
 	if !scanner.Scan() {
 		return false
@@ -1217,7 +1262,9 @@ func confirmConnectPrompt(in io.Reader, out io.Writer, prompt string) bool {
 }
 
 func confirmConnectPromptDefaultNo(in io.Reader, out io.Writer, prompt string) bool {
-	_, _ = io.WriteString(out, prompt)
+	if _, err := io.WriteString(out, prompt); err != nil {
+		return false
+	}
 	scanner := bufio.NewScanner(in)
 	if !scanner.Scan() {
 		return false

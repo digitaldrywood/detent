@@ -89,6 +89,25 @@ func TestNormalizeCloudBaseURL(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("openSystemBrowser_rejects_non_http_schemes", func(t *testing.T) {
+		t.Parallel()
+		for _, badURL := range []string{
+			"",
+			"   ",
+			"file:///etc/passwd",
+			"javascript:alert(1)",
+			"ftp://example.com/resource",
+			"https:///missing-host",
+			"https://:443/path",
+			"https://example.org:65536/path",
+			"://bad-url",
+		} {
+			if err := openSystemBrowser(t.Context(), badURL); err == nil {
+				t.Fatalf("openSystemBrowser(%q) = nil, want error", badURL)
+			}
+		}
+	})
 }
 
 func TestDefaultConnectIsolationTier(t *testing.T) {
@@ -340,6 +359,44 @@ func TestLinkConnectProjectReusesExisting(t *testing.T) {
 	if createCalled {
 		t.Fatal("POST /projects was called when matching project already existed")
 	}
+
+	t.Run("bind_200_with_truncated_body_succeeds", func(t *testing.T) {
+		bindServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/organizations/org_example/api/v2/organizations/org_example/projects":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"projects": []map[string]string{
+						{"id": "prj_existing", "name": "example-repo"},
+					},
+				})
+			case r.Method == http.MethodGet && r.URL.Path == "/organizations/org_example/api/v2/organizations/org_example/projects/prj_existing/integration":
+				_ = json.NewEncoder(w).Encode(map[string]string{"revision": "2"})
+			case r.Method == http.MethodPost && r.URL.Path == "/organizations/org_example/api/v2/organizations/org_example/projects/prj_existing/onboarding/repository":
+				w.Header().Set("Content-Length", "1024")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("{"))
+				if flusher, ok := w.(http.Flusher); ok {
+					flusher.Flush()
+				}
+				if hijacker, ok := w.(http.Hijacker); ok {
+					if conn, _, err := hijacker.Hijack(); err == nil {
+						_ = conn.Close()
+					}
+				}
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer bindServer.Close()
+
+		gotID, err := linkConnectProject(t.Context(), bindServer.Client(), bindServer.URL+"/organizations/org_example", "org_example", "oauth_access_test", "example-repo", "example-org/example-repo")
+		if err != nil {
+			t.Fatalf("linkConnectProject() error = %v, want nil on 200 response", err)
+		}
+		if gotID != "prj_existing" {
+			t.Fatalf("project id = %q, want prj_existing", gotID)
+		}
+	})
 }
 
 func TestDetectAndSelectConnectProviders(t *testing.T) {
@@ -625,4 +682,47 @@ func TestPrepareConnectExistingRunner(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("probe_200_with_truncated_body_stays_active", func(t *testing.T) {
+		probeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", "1024")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("{"))
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
+			if hijacker, ok := w.(http.Hijacker); ok {
+				if conn, _, err := hijacker.Hijack(); err == nil {
+					_ = conn.Close()
+				}
+			}
+		}))
+		defer probeServer.Close()
+
+		state := probeExistingRunnerIdentity(
+			t.Context(),
+			probeServer.Client(),
+			probeServer.URL+"/organizations/org_example",
+			"org_example",
+			runnerauth.File{
+				Identity:   runnerauth.Identity{Binding: runnerauth.Binding{RunnerID: "rnr_active"}},
+				Credential: "cred_test",
+			},
+		)
+		if state != existingRunnerActive {
+			t.Fatalf("probeExistingRunnerIdentity() = %v, want existingRunnerActive", state)
+		}
+	})
+
+	t.Run("confirm_prompt_write_failure_returns_false", func(t *testing.T) {
+		if confirmConnectPrompt(strings.NewReader("\n"), errWriter{}, "Continue? [Y/n] ") {
+			t.Fatal("confirmConnectPrompt() = true on prompt write error, want false")
+		}
+	})
+}
+
+type errWriter struct{}
+
+func (errWriter) Write([]byte) (int, error) {
+	return 0, io.ErrClosedPipe
 }
