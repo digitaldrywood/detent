@@ -720,6 +720,7 @@ func buildClaudeAgentBackend(command string, cfg workflowconfig.ClaudeCodeOption
 		CommandFactoryWithArgs: func(ctx context.Context, args []string) *exec.Cmd {
 			return buildClaudeCommandFromConfig(ctx, command, cfg.Shell, args)
 		},
+		ConfigDir:              claudecode.ConfigDirFromCommand(command),
 		PermissionMode:         cfg.PermissionMode,
 		Effort:                 cfg.Effort,
 		AllowedTools:           cfg.AllowedTools,
