@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1666,24 +1667,127 @@ func TestProjectSpriteProvisioningRecovery(t *testing.T) {
 
 func TestProjectSpriteLoginReadiness(t *testing.T) {
 	t.Parallel()
+	commitSigningProblem := runnerauth.Problem{
+		Code:    "settings_invalid",
+		Check:   "commit_signing",
+		Message: "Commit signing unavailable; runner commits are unsigned.",
+		FixHint: "Restore a signing key usable without pinentry; startup-unavailable signing requires a runner restart.",
+	}
 	for _, test := range []struct {
 		name         string
 		checks       *runnerauth.LocalChecks
+		problems     []runnerauth.Problem
+		unallocated  bool
 		heartbeatAgo time.Duration
 		wakeFailed   bool
 		allowed      bool
 		status       string
-		commands     []string
+		wantSteps    []projectops.SpriteLoginStep
 	}{
-		{name: "no setup observation", status: "awaiting_login", commands: []string{"codex login --device-auth", "gh auth login --hostname github.com --git-protocol https", "gh auth setup-git"}},
-		{name: "provider sign-in pending", checks: &runnerauth.LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "failed", ProviderKinds: []string{"claude_code"}}, status: "awaiting_login", commands: []string{"claude auth login"}},
-		{name: "antigravity sign-in pending with configured home", checks: &runnerauth.LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "failed", ProviderKinds: []string{"antigravity"}, BackendSignIn: []runnerauth.BackendSignIn{{ID: "antigravity", Kind: "antigravity", Status: runnerauth.BackendSignInFailed, Home: "/var/tmp/detent-agy-home"}}}, status: "awaiting_login", commands: []string{"HOME=/var/tmp/detent-agy-home agy"}},
-		{name: "GitHub sign-in pending", checks: &runnerauth.LocalChecks{Checkout: "failed", Doctor: "pending", Provider: "passed", ProviderKinds: []string{"codex"}}, status: "awaiting_login", commands: []string{"gh auth login --hostname github.com --git-protocol https", "gh auth setup-git"}},
-		{name: "doctor failure after logins", checks: &runnerauth.LocalChecks{Checkout: "passed", Doctor: "failed", Provider: "passed", ProviderKinds: []string{"codex"}}, status: "awaiting_setup"},
-		{name: "verified logins", checks: &spriteMemberReady, allowed: true, status: "ready"},
-		{name: "Pi backend without authentication status", checks: &runnerauth.LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "pending", ProviderKinds: []string{"pi_agent"}}, allowed: true, status: "ready"},
-		{name: "verified sleeping member", checks: &spriteMemberReady, heartbeatAgo: time.Minute, allowed: true, status: "sleeping"},
-		{name: "failed wake is unreachable", checks: &spriteMemberReady, heartbeatAgo: time.Minute, wakeFailed: true, allowed: true, status: "unreachable"},
+		{
+			name:   "no setup observation",
+			status: "awaiting_login",
+			wantSteps: []projectops.SpriteLoginStep{
+				{Check: "provider", Command: "codex login --device-auth"},
+				{Check: "github", Command: "gh auth login --hostname github.com --git-protocol https"},
+				{Check: "github", Command: "gh auth setup-git"},
+			},
+		},
+		{
+			name:   "provider sign-in pending",
+			checks: &runnerauth.LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "failed", ProviderKinds: []string{"claude_code"}},
+			status: "awaiting_login",
+			wantSteps: []projectops.SpriteLoginStep{
+				{Check: "provider", Command: "claude auth login"},
+			},
+		},
+		{
+			name:   "antigravity sign-in pending with configured home",
+			checks: &runnerauth.LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "failed", ProviderKinds: []string{"antigravity"}, BackendSignIn: []runnerauth.BackendSignIn{{ID: "antigravity", Kind: "antigravity", Status: runnerauth.BackendSignInFailed, Home: "/var/tmp/detent-agy-home"}}},
+			status: "awaiting_login",
+			wantSteps: []projectops.SpriteLoginStep{
+				{Check: "provider", Command: "HOME=/var/tmp/detent-agy-home agy"},
+			},
+		},
+		{
+			name:   "GitHub sign-in pending",
+			checks: &runnerauth.LocalChecks{Checkout: "failed", Doctor: "pending", Provider: "passed", ProviderKinds: []string{"codex"}},
+			status: "awaiting_login",
+			wantSteps: []projectops.SpriteLoginStep{
+				{Check: "github", Command: "gh auth login --hostname github.com --git-protocol https"},
+				{Check: "github", Command: "gh auth setup-git"},
+			},
+		},
+		{
+			name:   "doctor failure after logins",
+			checks: &runnerauth.LocalChecks{Checkout: "passed", Doctor: "failed", Provider: "passed", ProviderKinds: []string{"codex"}},
+			status: "awaiting_setup",
+		},
+		{
+			name:    "verified logins",
+			checks:  &spriteMemberReady,
+			allowed: true,
+			status:  "ready",
+		},
+		{
+			name:     "commit signing unavailable while logins ready",
+			checks:   &spriteMemberReady,
+			problems: []runnerauth.Problem{commitSigningProblem},
+			allowed:  true,
+			status:   "ready",
+			wantSteps: []projectops.SpriteLoginStep{
+				{Check: "commit_signing"},
+			},
+		},
+		{
+			name:     "login and commit signing both pending",
+			checks:   &runnerauth.LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "failed", ProviderKinds: []string{"codex"}},
+			problems: []runnerauth.Problem{commitSigningProblem},
+			status:   "awaiting_login",
+			wantSteps: []projectops.SpriteLoginStep{
+				{Check: "provider", Command: "codex login --device-auth"},
+				{Check: "commit_signing"},
+			},
+		},
+		{
+			name:        "unallocated member with provider sign-in problem",
+			unallocated: true,
+			checks:      &runnerauth.LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "failed", ProviderKinds: []string{"claude_code"}, BackendSignIn: []runnerauth.BackendSignIn{{ID: "claude", Kind: "claude_code", Status: runnerauth.BackendSignInFailed}}},
+			status:      "awaiting_login",
+			wantSteps: []projectops.SpriteLoginStep{
+				{Check: "provider", Command: "claude auth login"},
+			},
+		},
+		{
+			name:        "unallocated member with commit signing unavailable",
+			unallocated: true,
+			problems:    []runnerauth.Problem{commitSigningProblem},
+			status:      "ready",
+			wantSteps: []projectops.SpriteLoginStep{
+				{Check: "commit_signing"},
+			},
+		},
+		{
+			name:    "Pi backend without authentication status",
+			checks:  &runnerauth.LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "pending", ProviderKinds: []string{"pi_agent"}},
+			allowed: true,
+			status:  "ready",
+		},
+		{
+			name:         "verified sleeping member",
+			checks:       &spriteMemberReady,
+			heartbeatAgo: time.Minute,
+			allowed:      true,
+			status:       "sleeping",
+		},
+		{
+			name:         "failed wake is unreachable",
+			checks:       &spriteMemberReady,
+			heartbeatAgo: time.Minute,
+			wakeFailed:   true,
+			allowed:      true,
+			status:       "unreachable",
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f, scope, provider, ops := newSpritePoolFixture(t, "")
@@ -1692,18 +1796,30 @@ func TestProjectSpriteLoginReadiness(t *testing.T) {
 				t.Fatal(err)
 			}
 			runner := provider.runners[0]
-			if test.checks != nil {
-				response := hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, f.Base+"/machines/"+string(runner.MachineID)+"/heartbeat", runner.Credential, map[string]any{"display_name": runner.DisplayName, "capacity": runner.Capacity, "version": runner.Version, "sprite_name": runner.SpriteName, "local_checks": test.checks})
+			if test.checks != nil || len(test.problems) > 0 {
+				payload := map[string]any{"display_name": runner.DisplayName, "capacity": runner.Capacity, "version": runner.Version, "sprite_name": runner.SpriteName}
+				if test.checks != nil {
+					payload["local_checks"] = test.checks
+				}
+				if len(test.problems) > 0 {
+					payload["problems"] = test.problems
+				}
+				response := hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, f.Base+"/machines/"+string(runner.MachineID)+"/heartbeat", runner.Credential, payload)
 				hubfixture.RequireStatus(t, response, http.StatusOK)
+			}
+			if test.unallocated {
+				spriteFixtureExec(t, f, `UPDATE runner_sprite_memberships SET allocation_project_id='' WHERE organization_id=$1 AND name=$2`, scope.Organization, runner.SpriteName)
 			}
 			heartbeat := f.Hub.Config.Clock().Add(-test.heartbeatAgo)
 			spriteFixtureExec(t, f, `UPDATE runner_identities SET last_heartbeat_at=$1 WHERE organization_id=$2 AND machine_id=$3`, heartbeat, scope.Organization, runner.MachineID)
 			if test.wakeFailed {
 				spriteFixtureExec(t, f, `UPDATE machines SET sprite_wake_failed_at=$1 WHERE organization_id=$2 AND id=$3`, heartbeat.Add(time.Second), scope.Organization, runner.MachineID)
 			}
-			allowed, err := ops.SpriteAllocationRunnerAllowed(t.Context(), scope, runner.RunnerID)
-			if err != nil || allowed != test.allowed {
-				t.Fatalf("allowed=%t err=%v, want %t", allowed, err, test.allowed)
+			if !test.unallocated {
+				allowed, err := ops.SpriteAllocationRunnerAllowed(t.Context(), scope, runner.RunnerID)
+				if err != nil || allowed != test.allowed {
+					t.Fatalf("allowed=%t err=%v, want %t", allowed, err, test.allowed)
+				}
 			}
 			response := hubfixture.Request(t, f.Hub.Handler(), http.MethodGet, f.Base+"/sprite-pool", hubfixture.AdminToken, nil)
 			hubfixture.RequireStatus(t, response, http.StatusOK)
@@ -1712,12 +1828,8 @@ func TestProjectSpriteLoginReadiness(t *testing.T) {
 			if len(view.Members) != 1 || view.Members[0].Status != test.status {
 				t.Fatalf("members=%+v, want status %s", view.Members, test.status)
 			}
-			var commands []string
-			for _, step := range view.Members[0].WaitingFor {
-				commands = append(commands, step.Command)
-			}
-			if strings.Join(commands, "\n") != strings.Join(test.commands, "\n") {
-				t.Fatalf("waiting for %q, want %q", commands, test.commands)
+			if !slices.Equal(view.Members[0].WaitingFor, test.wantSteps) {
+				t.Fatalf("waiting for %+v, want %+v", view.Members[0].WaitingFor, test.wantSteps)
 			}
 		})
 	}

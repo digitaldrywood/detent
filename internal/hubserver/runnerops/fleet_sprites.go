@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/hubsecrets"
@@ -25,18 +27,17 @@ func spriteFactValue(value *string) string {
 	return *value
 }
 
-func (s *Service) hostedFleetSprite(ctx, statusContext context.Context, credential hubapi.APICredential, view *HostedFleetRunner, runner runnerauth.Runner, facts runnerfleet.MachineSpriteFacts, visible map[tracker.ProjectID]bool) error {
+func (s *Service) hostedFleetSprite(ctx, statusContext context.Context, credential hubapi.APICredential, view *HostedFleetRunner, runner runnerauth.Runner, facts runnerfleet.MachineSpriteFacts, storedOrganization string, visible map[tracker.ProjectID]bool) error {
 	name, failed := spriteFactValue(facts.Name), spriteFactValue(facts.WakeFailedAt)
 	if name == "" || name != runner.Hostname || !sprites.ValidSlug(name) {
 		return nil
 	}
-	view.Sprite = &HostedFleetSprite{Name: name, Status: "unknown"}
+	view.Sprite = &HostedFleetSprite{Name: name, Organization: storedOrganization, Status: "unknown"}
 	if s.deps.SecretKeys != nil && runner.State == "active" && runner.ConnectionHealth != "revoked" && runner.ConnectionHealth != "expired" {
-		for project := range visible {
-			if !runner.AllowsProject(project) {
-				continue
-			}
-			if !visible[project] {
+		onlineOrganization := ""
+		onlineOrganizationAmbiguous := false
+		for _, project := range slices.Sorted(maps.Keys(visible)) {
+			if !runner.AllowsProject(project) || !visible[project] {
 				continue
 			}
 			scope := hubscope.NativeScope{Organization: runner.OrganizationID, Project: project, Credential: credential}
@@ -47,11 +48,23 @@ func (s *Service) hostedFleetSprite(ctx, statusContext context.Context, credenti
 			if err != nil {
 				return err
 			}
-			view.Sprite.Organization = organization
+			if storedOrganization != "" && organization != storedOrganization {
+				continue
+			}
 			view.Sprite.CanWake = true
 			if runner.ConnectionHealth == "online" {
 				view.Sprite.Status = "running"
-				break
+				if storedOrganization != "" {
+					break
+				}
+				if organization != "" {
+					if onlineOrganization == "" {
+						onlineOrganization = organization
+					} else if onlineOrganization != organization {
+						onlineOrganizationAmbiguous = true
+					}
+				}
+				continue
 			}
 			status, err := s.readSpriteStatus(statusContext, scope, runner.Hostname, organization, envelope)
 			if err != nil {
@@ -59,6 +72,9 @@ func (s *Service) hostedFleetSprite(ctx, statusContext context.Context, credenti
 			}
 			view.Sprite = &HostedFleetSprite{Name: runner.Hostname, Organization: organization, Status: status, CanWake: true}
 			break
+		}
+		if runner.ConnectionHealth == "online" && storedOrganization == "" && !onlineOrganizationAmbiguous {
+			view.Sprite.Organization = onlineOrganization
 		}
 	}
 	failedAt, parseErr := hubapi.ParseTimeValue(failed)

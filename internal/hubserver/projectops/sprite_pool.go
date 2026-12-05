@@ -631,7 +631,7 @@ func (s *SpriteService) DescribeSpritePoolMembers(ctx context.Context, scope hub
 			member.WaitingFor = spriteSigningSteps(runner.Problems, member.AllocationProjectID)
 		} else {
 			member.WaitingFor = spriteProblemSteps(runner.Problems)
-			if slices.ContainsFunc(member.WaitingFor, func(step SpriteLoginStep) bool { return step.Check == "provider" || step.Check == "github" }) {
+			if slices.ContainsFunc(member.WaitingFor, func(step SpriteLoginStep) bool { return step.Check == "provider" }) {
 				member.Status = "awaiting_login"
 				continue
 			}
@@ -687,17 +687,10 @@ func spriteSigningSteps(problems []runnerauth.Problem, project tracker.ProjectID
 
 func spriteProblemSteps(problems []runnerauth.Problem) []SpriteLoginStep {
 	var steps []SpriteLoginStep
-	needsGitHub := false
 	for _, problem := range problems {
 		if problem.Message == "not signed in" && problem.FixCommand != "" && !slices.ContainsFunc(steps, func(step SpriteLoginStep) bool { return step.Command == problem.FixCommand }) {
 			steps = append(steps, SpriteLoginStep{Check: "provider", Command: problem.FixCommand})
 		}
-		if problem.Code == "checkout_missing" {
-			needsGitHub = true
-		}
-	}
-	if needsGitHub {
-		steps = append(steps, SpriteLoginStep{Check: "github", Command: spriteGitHubLoginCommand}, SpriteLoginStep{Check: "github", Command: "gh auth setup-git"})
 	}
 	steps = append(steps, spriteSigningSteps(problems, "")...)
 	return steps

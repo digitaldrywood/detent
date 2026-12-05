@@ -14,6 +14,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/healthstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
 	"github.com/digitaldrywood/detent/internal/hubserver/projectops"
 	"github.com/digitaldrywood/detent/internal/hubserver/runneradvice"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerfleet"
@@ -98,8 +99,9 @@ func (s *Service) ReadHostedFleetSnapshotTenant(ctx context.Context, credential 
 	}
 	reservations := []runnerfleet.ProviderAccount{}
 	type fleetSpriteSource struct {
-		runner runnerauth.Runner
-		facts  runnerfleet.MachineSpriteFacts
+		runner       runnerauth.Runner
+		facts        runnerfleet.MachineSpriteFacts
+		organization string
 	}
 	sprites := []fleetSpriteSource{}
 	result := HostedFleetResponse{Runners: []HostedFleetRunner{}, RunnerNames: map[string]HostedRunnerName{}, Current: s.deps.DetentVersion(s.deps.Version), MinimumRunnerVersion: runnerupdate.MinimumVersion(s.deps.Version)}
@@ -155,7 +157,19 @@ func (s *Service) ReadHostedFleetSnapshotTenant(ctx context.Context, credential 
 			return err
 		}
 		setupAttention := map[string]bool{}
+		spriteOrganizations := map[string]string{}
 		if len(records) > 0 {
+			if owner, ok := r.(postgres.SpriteReader); ok {
+				members, err := owner.SpritePoolMembers(ctx)
+				if err != nil {
+					return err
+				}
+				for _, member := range members {
+					if member.RunnerID != "" && member.ProviderOrganization != "" {
+						spriteOrganizations[member.RunnerID] = member.ProviderOrganization
+					}
+				}
+			}
 			healthReader, ok := r.(healthstore.Reader)
 			if !ok {
 				return errors.New("health findings reader unavailable")
@@ -315,7 +329,7 @@ func (s *Service) ReadHostedFleetSnapshotTenant(ctx context.Context, credential 
 				view.ProjectCheckouts[project] = HostedRunnerCheckout{Status: status, Message: checks.CheckoutMessage, FixCommand: checks.CheckoutFix}
 			}
 			result.Runners = append(result.Runners, view)
-			sprites = append(sprites, fleetSpriteSource{runner: runner, facts: projectops.SpriteFactsForMachine(machine)})
+			sprites = append(sprites, fleetSpriteSource{runner: runner, facts: projectops.SpriteFactsForMachine(machine), organization: spriteOrganizations[runner.RunnerID]})
 		}
 		return nil
 	}
@@ -334,7 +348,7 @@ func (s *Service) ReadHostedFleetSnapshotTenant(ctx context.Context, credential 
 	spriteContext, cancelSprites := context.WithTimeout(ctx, 5*time.Second)
 	defer cancelSprites()
 	for index, source := range sprites {
-		if err := s.hostedFleetSprite(ctx, spriteContext, credential, &result.Runners[index], source.runner, source.facts, visible); err != nil {
+		if err := s.hostedFleetSprite(ctx, spriteContext, credential, &result.Runners[index], source.runner, source.facts, source.organization, visible); err != nil {
 			return HostedFleetResponse{}, nil, fmt.Errorf("read runner sprite: %w", err)
 		}
 	}

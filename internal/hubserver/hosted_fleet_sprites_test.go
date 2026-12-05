@@ -19,20 +19,21 @@ func TestHostedFleetSprites(t *testing.T) {
 		organization string
 		wantHealth   string
 		wantSprite   bool
+		wantOrg      string
 		wantCalls    int
 	}{
-		{name: "warm Sprite", status: "warm", known: true, token: true, wantHealth: "asleep", wantSprite: true, wantCalls: 1},
-		{name: "cold Sprite", status: "cold", known: true, token: true, wantHealth: "asleep", wantSprite: true, wantCalls: 1},
+		{name: "warm Sprite", status: "warm", known: true, token: true, wantHealth: "asleep", wantSprite: true, wantOrg: "detent-test", wantCalls: 1},
+		{name: "cold Sprite", status: "cold", known: true, token: true, wantHealth: "asleep", wantSprite: true, wantOrg: "detent-test", wantCalls: 1},
 		{name: "ordinary host sharing a Sprite name", status: "warm", token: true, wantHealth: "offline"},
-		{name: "running Sprite with missing heartbeat", status: "running", known: true, token: true, wantHealth: "needs_attention", wantSprite: true, wantCalls: 1},
+		{name: "running Sprite with missing heartbeat", status: "running", known: true, token: true, wantHealth: "needs_attention", wantSprite: true, wantOrg: "detent-test", wantCalls: 1},
 		{name: "missing token", known: true, wantHealth: "needs_attention", wantSprite: true},
 		{name: "hidden project token", known: true, token: true, hidden: true, wantHealth: "needs_attention", wantSprite: true},
 		{name: "ordinary offline host", wantHealth: "offline"},
 		{name: "known Sprite cannot be found", known: true, token: true, status: "missing", wantHealth: "needs_attention", wantSprite: true, wantCalls: 1},
 		{name: "provider redirect", known: true, token: true, status: "redirect", wantHealth: "needs_attention", wantSprite: true, wantCalls: 1},
 		{name: "provider reports another organization", known: true, token: true, status: "warm", organization: "other", wantHealth: "needs_attention", wantSprite: true, wantCalls: 1},
-		{name: "failed wake", known: true, token: true, status: "warm", wakeFailure: true, wantHealth: "needs_attention", wantSprite: true, wantCalls: 1},
-		{name: "heartbeat supersedes wake failure", known: true, token: true, status: "warm", oldFailure: true, wantHealth: "asleep", wantSprite: true, wantCalls: 1},
+		{name: "failed wake", known: true, token: true, status: "warm", wakeFailure: true, wantHealth: "needs_attention", wantSprite: true, wantOrg: "detent-test", wantCalls: 1},
+		{name: "heartbeat supersedes wake failure", known: true, token: true, status: "warm", oldFailure: true, wantHealth: "asleep", wantSprite: true, wantOrg: "detent-test", wantCalls: 1},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -103,8 +104,8 @@ func TestHostedFleetSprites(t *testing.T) {
 				if tt.wakeFailure && !candidate.Sprite.WakeFailed {
 					t.Fatal("failed provider wake was not preserved in the fleet read")
 				}
-				if tt.known && tt.token && !tt.hidden && candidate.Sprite.Organization != "detent-test" {
-					t.Fatalf("sprite organization = %q, want %q", candidate.Sprite.Organization, "detent-test")
+				if candidate.Sprite != nil && candidate.Sprite.Organization != tt.wantOrg {
+					t.Fatalf("sprite organization = %q, want %q", candidate.Sprite.Organization, tt.wantOrg)
 				}
 			}
 			if !listed {
