@@ -142,11 +142,11 @@ func AssessRound(ctx context.Context, e RoundEvidence, fallback RoundAssessment,
 func (v *RoundAssessment) validate(fallback RoundAssessment, phases []string, canAskHuman bool) string {
 	v.Reason = strings.TrimSpace(tracker.RedactGateOutput(v.Reason))
 	v.HumanAction = strings.TrimSpace(tracker.RedactGateOutput(v.HumanAction))
-	if v.Reason == "" {
-		return "Round verdict rejected because the reason was missing."
-	}
 	if len(v.Reason) > 512 {
 		v.Reason = strings.TrimSpace(strings.ToValidUTF8(v.Reason[:512], ""))
+	}
+	if v.Reason == "" {
+		return "Round verdict rejected because the reason was missing."
 	}
 	if fallback.Action == RoundHumanAction && (v.Action != fallback.Action || v.HumanAction != fallback.HumanAction) {
 		return "Round verdict rejected because an explicit human question is still open."
