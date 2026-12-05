@@ -445,8 +445,8 @@ func TestWithProviderStatusCachesAndDegrades(t *testing.T) {
 	if second[0].AccountIdentity != "operator@example.com" {
 		t.Fatalf("cached codex report = %+v", second[0])
 	}
-	if calls["codex"] != 1 {
-		t.Fatalf("codex probe called %d times within cache window, want 1", calls["codex"])
+	if calls["codex"] != 1 || calls["antigravity"] != 1 {
+		t.Fatalf("probes called codex=%d antigravity=%d within cache window, want 1 each", calls["codex"], calls["antigravity"])
 	}
 }
 
