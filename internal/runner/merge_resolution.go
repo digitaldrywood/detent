@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/digitaldrywood/detent/internal/runner/agentselect"
 	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
 
 	"github.com/digitaldrywood/detent/internal/agentidentity"
@@ -27,7 +28,7 @@ func (r *Runner) resolveNativeLanding(ctx context.Context, req RunRequest, sourc
 		if reservation != nil {
 			selection, backend, backendConfig, err = runtime.selectReservedLandingBackend(reservation)
 		} else {
-			selection, backend, backendConfig, err = runtime.selectRequestBackend(req, runworkspace.SelectorContext(req.SelectorContext, workflow), RoleMerge)
+			selection, backend, backendConfig, err = agentselect.SelectRequestBackend(runtime.backendSet(), req.selectionRequest(), runworkspace.SelectorContext(req.SelectorContext, workflow), RoleMerge)
 		}
 		if err != nil {
 			return err
@@ -49,14 +50,14 @@ func (r *Runner) resolveNativeLanding(ctx context.Context, req RunRequest, sourc
 			}()
 		}
 		model := selection.Model
-		var selected agentSelection
+		var selected agentselect.Selection
 		if reservation == nil {
-			model = effectiveModel("", model, runtime.defaultModelForRole(RoleMerge))
-			selected = resolveRequestAgentSelection(ctx, req, process, model, RoleMerge, workflow.Config, backendConfig, backend)
+			model = agentselect.EffectiveModel("", model, agentselect.DefaultModelForRole(runtime.router, RoleMerge))
+			selected = agentselect.ResolveRequestAgentSelection(ctx, req.selectionRequest(), process, model, RoleMerge, workflow.Config, backendConfig, backend)
 			if selected.Err != nil {
 				return selected.Err
 			}
-			model = effectiveModel("", selected.Model, model, "provider_default")
+			model = agentselect.EffectiveModel("", selected.Model, model, "provider_default")
 		} else {
 			selected.Effort, _ = workflow.Config.Agent.Effort.Resolve(RoleMerge)
 		}
@@ -69,7 +70,7 @@ func (r *Runner) resolveNativeLanding(ctx context.Context, req RunRequest, sourc
 		}
 		var projection *dispatchBudgetProjection
 		if workflow.Config.Budget.EffectiveBillingMode() != config.BillingModeSubscription {
-			admission, refused, err := r.checkDispatchBudget(ctx, budgetChecker, estimator, req.Issue, effectiveModel("", model, "provider_default"), r.now())
+			admission, refused, err := r.checkDispatchBudget(ctx, budgetChecker, estimator, req.Issue, agentselect.EffectiveModel("", model, "provider_default"), r.now())
 			if err != nil {
 				return err
 			}
@@ -84,7 +85,7 @@ func (r *Runner) resolveNativeLanding(ctx context.Context, req RunRequest, sourc
 				return err
 			}
 		}
-		provider, tier, effort := agentTurnIdentityOptions(backendConfig)
+		provider, tier, effort := agentselect.AgentTurnIdentityOptions(backendConfig)
 		if selected.Effort != "" {
 			effort = selected.Effort
 		}
@@ -93,14 +94,12 @@ func (r *Runner) resolveNativeLanding(ctx context.Context, req RunRequest, sourc
 				return err
 			}
 		} else {
-			turnIdentity := AgentTurnRequest{Model: model, ReasoningEffort: effort}
-			executionIdentity := nativeAttemptIdentity(ctx, req.Execution, RoleMerge, selection.BackendID, backend, &turnIdentity)
-			model, effort = turnIdentity.Model, turnIdentity.ReasoningEffort
+			executionIdentity := agentselect.NativeAttemptIdentity[AgentProcessRequest](ctx, req.Execution, RoleMerge, selection.BackendID, backend, &model, &effort)
 			if err := req.Execution.Start(ctx, executionIdentity); err != nil {
 				return err
 			}
 		}
-		identity := configuredRuntimeIdentity(selection, backendConfig, RoleMerge, model, r.now())
+		identity := agentselect.ConfiguredRuntimeIdentity(selection, backendConfig, RoleMerge, model, r.now())
 		identity.Selection = selected.Selection
 		identity.ReasoningEffort = agentidentity.NewValue(effort, agentidentity.ProvenanceConfigured)
 		started := r.now()
@@ -149,7 +148,7 @@ func (r *Runner) resolveNativeLanding(ctx context.Context, req RunRequest, sourc
 		execution := r.runAgentTurn(turnCtx, backend, request, req, turnInfo, issue, workflow.Config.Agent, "", nil, started, sessionID, identity, projection, 0, model, backendConfig.Kind)
 		execution.err = classifyAgentCapacityError(backend, selection, backendConfig, execution.result.RuntimeIdentity, execution.err, execution.result.RateLimits, started)
 		result = execution.result
-		result.TokenUSD = r.usageCostUSD(effectiveModel(result.RuntimeIdentity.ResolvedModel.Value, result.Model, model), result.Tokens.InputTokens, result.Tokens.CachedInputTokens, result.Tokens.OutputTokens, backendConfig.Kind)
+		result.TokenUSD = r.usageCostUSD(agentselect.EffectiveModel(result.RuntimeIdentity.ResolvedModel.Value, result.Model, model), result.Tokens.InputTokens, result.Tokens.CachedInputTokens, result.Tokens.OutputTokens, backendConfig.Kind)
 		if execution.err != nil {
 			result.FinalState = finalStateForTurnError(execution.err)
 		}

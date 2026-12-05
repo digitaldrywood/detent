@@ -10,6 +10,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/agentidentity"
 	"github.com/digitaldrywood/detent/internal/config"
+	"github.com/digitaldrywood/detent/internal/runner/agentselect"
 	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
 	"github.com/digitaldrywood/detent/internal/serviceapi"
 	"github.com/digitaldrywood/detent/internal/store"
@@ -34,7 +35,7 @@ func (r *Runner) runTriage(ctx context.Context, req RunRequest) (result RunResul
 	// Triage always starts fresh, but still uses the native provider reservation.
 	req.RetryMode = ""
 	req.ResumeState = store.AgentResumeState{}
-	role, selection, backend, backendConfig, err := runtime.selectReadOnlyBackend(req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), runworkspace.RunRole(RunModeImplement, req.Issue))
+	role, selection, backend, backendConfig, err := agentselect.SelectReadOnlyBackend(runtime.backendSet(), req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), runworkspace.RunRole(RunModeImplement, req.Issue))
 	if err != nil {
 		return result, err
 	}
@@ -54,7 +55,7 @@ func (r *Runner) runTriage(ctx context.Context, req RunRequest) (result RunResul
 		}
 	}
 	startedAt := r.now().UTC()
-	model := effectiveModel("", selection.Model, runtime.defaultModelForSelection(role, selection))
+	model := agentselect.EffectiveModel("", selection.Model, agentselect.DefaultModelForSelection(runtime.router, role, selection))
 	environment := r.withGoBudget(ctx, path, workerEnvironment(map[string]string{
 		"GH_TOKEN": "", "GITHUB_TOKEN": "",
 		serviceapi.AddressEnvironment: "", serviceapi.TokenEnvironment: "", serviceapi.DispositionTokenEnvironment: "",
@@ -63,17 +64,17 @@ func (r *Runner) runTriage(ctx context.Context, req RunRequest) (result RunResul
 	if err != nil {
 		return result, err
 	}
-	resolved := resolveRequestAgentSelection(ctx, req, process, model, role, workflow.Config, backendConfig, backend)
+	resolved := agentselect.ResolveRequestAgentSelection(ctx, req.selectionRequest(), process, model, role, workflow.Config, backendConfig, backend)
 	if err := r.agentPreflightError(resolved.Err, cleanup()); err != nil {
 		return result, err
 	}
 	workflow.Config.Agent = workflow.Config.EffectiveModelSelection().SessionAgent(workflow.Config.Agent, resolved.Selection.Level)
-	model = effectiveModel("", resolved.Model, runtime.defaultModelForSelection(role, selection))
-	provider, tier, effort := agentTurnIdentityOptions(backendConfig)
+	model = agentselect.EffectiveModel("", resolved.Model, agentselect.DefaultModelForSelection(runtime.router, role, selection))
+	provider, tier, effort := agentselect.AgentTurnIdentityOptions(backendConfig)
 	if resolved.Effort != "" {
 		effort = resolved.Effort
 	}
-	identity := configuredRuntimeIdentity(selection, backendConfig, role, model, startedAt)
+	identity := agentselect.ConfiguredRuntimeIdentity(selection, backendConfig, role, model, startedAt)
 	identity.Selection = resolved.Selection
 	identity.ReasoningEffort = agentidentity.NewValue(effort, agentidentity.ProvenanceConfigured)
 	var budgetProjection *dispatchBudgetProjection
@@ -85,9 +86,7 @@ func (r *Runner) runTriage(ctx context.Context, req RunRequest) (result RunResul
 		budgetProjection = admission.budgetProjection
 	}
 	if req.Execution != nil {
-		turnIdentity := AgentTurnRequest{Model: model, ReasoningEffort: effort}
-		executionIdentity := nativeAttemptIdentity(ctx, req.Execution, role, selection.BackendID, backend, &turnIdentity)
-		model, effort = turnIdentity.Model, turnIdentity.ReasoningEffort
+		executionIdentity := agentselect.NativeAttemptIdentity[AgentProcessRequest](ctx, req.Execution, role, selection.BackendID, backend, &model, &effort)
 		identity.RequestedModel = agentidentity.NewValue(model, agentidentity.ProvenanceConfigured)
 		identity.ReasoningEffort = agentidentity.NewValue(effort, agentidentity.ProvenanceConfigured)
 		if runtime, ok := req.Execution.(RuntimeExecution); ok {
@@ -148,7 +147,7 @@ func (r *Runner) runTriage(ctx context.Context, req RunRequest) (result RunResul
 		if err := r.enforceSessionTokenCeiling(workflow.Config.Agent, req.Issue, update); err != nil {
 			return err
 		}
-		observedModel := effectiveModel(result.RuntimeIdentity.ResolvedModel.Value, result.Model, model)
+		observedModel := agentselect.EffectiveModel(result.RuntimeIdentity.ResolvedModel.Value, result.Model, model)
 		return r.enforceSessionBudgetProjection(budgetProjection, 0, observedModel, backendConfig.Kind, update)
 	}, r.turnLimit)
 	if cause := context.Cause(sessionCtx); durationLimitError(cause) {

@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/runner/agentselect"
 	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
 
 	"github.com/digitaldrywood/detent/internal/agentidentity"
@@ -47,8 +48,7 @@ func (r *BoardIdentityResolver) IdentityForMode(issue connector.Issue, mode stri
 // IdentityForRole previews the same stage-specific selection used by workers.
 func (r *BoardIdentityResolver) IdentityForRole(issue connector.Issue, role string) (agentidentity.Identity, error) {
 	cfg := r.cfg
-	runtime := agentRuntime{router: r.router}
-	routeRole := runtime.effectiveRunRole(role)
+	routeRole := agentselect.EffectiveRunRole(r.router, config.ModelSelection{}, role)
 	route, err := r.router.RouteForRole(issue, r.ctx, routeRole)
 	if err != nil {
 		return agentidentity.Identity{}, err
@@ -57,14 +57,14 @@ func (r *BoardIdentityResolver) IdentityForRole(issue connector.Issue, role stri
 		if backend.ID != route.BackendID {
 			continue
 		}
-		baseModel := effectiveModel(route.Model, runtime.defaultModelForRole(role))
+		baseModel := agentselect.EffectiveModel(route.Model, agentselect.DefaultModelForRole(r.router, role))
 		if role == RoleValidator {
-			baseModel = effectiveModel(gate.Effective(cfg.Gate).Validator.Model, baseModel)
+			baseModel = agentselect.EffectiveModel(gate.Effective(cfg.Gate).Validator.Model, baseModel)
 		}
 		policy := cfg.EffectiveModelSelection()
-		var selected agentSelection
+		var selected agentselect.Selection
 		if policy.Active() && policy.BackendKinds != nil && slices.Contains(*policy.BackendKinds, backend.Kind) {
-			selected = configuredAutomaticSelection(issue, baseModel, role, cfg, backend)
+			selected = agentselect.ConfiguredAutomaticSelection(issue, baseModel, role, cfg, backend)
 		} else {
 			// Preview configured candidates only; dispatch validates against the
 			// backend catalog before accepting issue overrides.
@@ -73,9 +73,9 @@ func (r *BoardIdentityResolver) IdentityForRole(issue connector.Issue, role stri
 				override = agentoverride.Override{}
 			}
 			model, _ := override.ModelForRole(role)
-			selected.Model = effectiveModel(model, baseModel)
+			selected.Model = agentselect.EffectiveModel(model, baseModel)
 			effort, field := cfg.Agent.Effort.Resolve(role)
-			efforts := agentEffortCandidates(override, role, agentEffortCandidate{Field: field, Effort: effort})
+			efforts := agentselect.EffortCandidates(override, role, agentselect.EffortCandidate{Field: field, Effort: effort})
 			if len(efforts) > 0 {
 				selected.Effort = efforts[0].Effort
 			}
@@ -83,7 +83,7 @@ func (r *BoardIdentityResolver) IdentityForRole(issue connector.Issue, role stri
 		if selected.Err != nil {
 			return agentidentity.Identity{}, selected.Err
 		}
-		identity := configuredRuntimeIdentity(route, backend, role, selected.Model, time.Time{})
+		identity := agentselect.ConfiguredRuntimeIdentity(route, backend, role, selected.Model, time.Time{})
 		if selected.Effort != "" {
 			identity.ReasoningEffort = agentidentity.NewValue(selected.Effort, agentidentity.ProvenanceConfigured)
 		}

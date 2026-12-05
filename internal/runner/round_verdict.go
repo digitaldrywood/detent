@@ -12,6 +12,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/progresscheck"
+	"github.com/digitaldrywood/detent/internal/runner/agentselect"
 	"github.com/digitaldrywood/detent/internal/runner/phaserecovery"
 	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
 	"github.com/digitaldrywood/detent/internal/runtimeoutput"
@@ -199,12 +200,12 @@ func (r *Runner) assessRound(ctx context.Context, execution RoundVerdictExecutio
 		phase == "implement" && (feedback == "" || sessionExpired) &&
 		fallback.Action != progresscheck.RoundDone
 	selectorCtx := runworkspace.SelectorContext(req.SelectorContext, workflow)
-	role, selection, agent, backendConfig, err := runtime.selectReadOnlyBackend(req.Issue, selectorCtx, RunModeImplement)
+	role, selection, agent, backendConfig, err := agentselect.SelectReadOnlyBackend(runtime.backendSet(), req.Issue, selectorCtx, RunModeImplement)
 	if err != nil {
 		return progresscheck.RoundAssessment{}, progresscheck.RoundInput{}, err
 	}
-	modelProvider, serviceTier, effort := agentTurnIdentityOptions(backendConfig)
-	request := AgentTurnRequest{Model: effectiveModel("", selection.Model, runtime.defaultModelForSelection(role, selection)), ModelProvider: modelProvider, ServiceTier: serviceTier, ReasoningEffort: effort, MaxDuration: progresscheck.MaxDuration}
+	modelProvider, serviceTier, effort := agentselect.AgentTurnIdentityOptions(backendConfig)
+	request := AgentTurnRequest{Model: agentselect.EffectiveModel("", selection.Model, agentselect.DefaultModelForSelection(runtime.router, role, selection)), ModelProvider: modelProvider, ServiceTier: serviceTier, ReasoningEffort: effort, MaxDuration: progresscheck.MaxDuration}
 	generate := r.textGenerator(agent, request, req.Execution, backendConfig.Kind, progresscheck.MaxOutputBytes, "Assess the recorded round evidence. Do not call tools or read files.")
 	var discussion strings.Builder
 	for _, comment := range slices.Backward(req.Execution.Recovery().Discussion) {

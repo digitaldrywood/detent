@@ -8,6 +8,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
+	"github.com/digitaldrywood/detent/internal/runner/agentselect"
 	"github.com/digitaldrywood/detent/internal/runner/planphase"
 	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
 	"github.com/digitaldrywood/detent/internal/serviceapi"
@@ -55,7 +56,7 @@ func (req RunRequest) setPhaseProvider(ctx context.Context, requirement provider
 
 func (r *Runner) planPhaseAgent(ctx context.Context, req RunRequest, workflow config.Workflow, runtime agentRuntime, info workspace.Info, checker BudgetChecker, estimator DispatchEstimator) (func(context.Context, string) (string, error), RunResult, error) {
 	req.Mode, req.ResumeState = RunModePlan, store.AgentResumeState{}
-	selection, backend, provider, err := runtime.selectRequestBackend(req, runworkspace.SelectorContext(req.SelectorContext, workflow), RolePlan)
+	selection, backend, provider, err := agentselect.SelectRequestBackend(runtime.backendSet(), req.selectionRequest(), runworkspace.SelectorContext(req.SelectorContext, workflow), RolePlan)
 	if err != nil {
 		return nil, RunResult{}, err
 	}
@@ -65,18 +66,18 @@ func (r *Runner) planPhaseAgent(ctx context.Context, req RunRequest, workflow co
 	if err != nil {
 		return nil, RunResult{}, err
 	}
-	base := effectiveModel("", selection.Model, runtime.defaultModelForSelection(RolePlan, selection))
-	selected := resolveAttemptAgentSelection(ctx, req, process, base, RolePlan, workflow.Config, provider, backend)
+	base := agentselect.EffectiveModel("", selection.Model, agentselect.DefaultModelForSelection(runtime.router, RolePlan, selection))
+	selected := agentselect.ResolveAttemptAgentSelection(ctx, req.selectionRequest(), process, base, RolePlan, workflow.Config, provider, backend)
 	if err := errors.Join(selected.Err, cleanup()); err != nil {
 		return nil, RunResult{}, err
 	}
-	modelProvider, tier, effort := agentTurnIdentityOptions(provider)
+	modelProvider, tier, effort := agentselect.AgentTurnIdentityOptions(provider)
 	if selected.Effort != "" {
 		effort = selected.Effort
 	}
-	model := effectiveModel("", selected.Model, base)
-	requirement := providercapacity.Requirement{Role: RolePlan, Backend: selection.BackendID, Model: providerCapacityModel(backend, executionProviderModels(req.Execution, selection.BackendID), model)}
-	budgetModel := effectiveModel("", model, "provider_default")
+	model := agentselect.EffectiveModel("", selected.Model, base)
+	requirement := providercapacity.Requirement{Role: RolePlan, Backend: selection.BackendID, Model: agentselect.ProviderCapacityModel[AgentProcessRequest](backend, agentselect.ExecutionProviderModels(req.Execution, selection.BackendID), model)}
+	budgetModel := agentselect.EffectiveModel("", model, "provider_default")
 	var projection *dispatchBudgetProjection
 	if workflow.Config.Budget.EffectiveBillingMode() != config.BillingModeSubscription {
 		admission, refused, err := r.checkDispatchBudget(ctx, checker, estimator, req.Issue, budgetModel, r.now())

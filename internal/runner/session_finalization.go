@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/connector"
+	"github.com/digitaldrywood/detent/internal/runner/agentselect"
 	sessionmodel "github.com/digitaldrywood/detent/internal/runnersession/model"
 	"github.com/digitaldrywood/detent/internal/store"
 )
@@ -18,8 +19,8 @@ func (r *Runner) sessionFinalization(sessionID int64, issue connector.Issue, sta
 		result.FinalState = FinalStateCompleted
 	}
 	requestedModel := strings.TrimSpace(model)
-	resolvedModel := effectiveModel(result.RuntimeIdentity.ResolvedModel.Value, result.Model)
-	usageModel := effectiveModel(resolvedModel, requestedModel)
+	resolvedModel := agentselect.EffectiveModel(result.RuntimeIdentity.ResolvedModel.Value, result.Model)
+	usageModel := agentselect.EffectiveModel(resolvedModel, requestedModel)
 	actualCostUSD := r.usageCostUSD(usageModel, result.Tokens.InputTokens, result.Tokens.CachedInputTokens, result.Tokens.OutputTokens, backendKind)
 	projectedCostUSD, projectionOvershootUSD := budgetProjectionCosts(result.budgetProjection, actualCostUSD)
 

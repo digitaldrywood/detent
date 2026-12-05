@@ -33,6 +33,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/progresscheck"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
+	"github.com/digitaldrywood/detent/internal/runner/agentselect"
 	"github.com/digitaldrywood/detent/internal/runner/dispatchctl"
 	"github.com/digitaldrywood/detent/internal/runner/internal/runobserve"
 	"github.com/digitaldrywood/detent/internal/runner/phaserecovery"
@@ -40,7 +41,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
 	sessionmodel "github.com/digitaldrywood/detent/internal/runnersession/model"
 	"github.com/digitaldrywood/detent/internal/runtimeoutput"
-	"github.com/digitaldrywood/detent/internal/selector"
 	"github.com/digitaldrywood/detent/internal/serviceapi"
 	"github.com/digitaldrywood/detent/internal/sessiontimeout"
 	"github.com/digitaldrywood/detent/internal/store"
@@ -64,7 +64,7 @@ const (
 
 var (
 	ErrMissingWorkspace        = errors.New("runner workspace backend is required")
-	ErrMissingAgentBackend     = errors.New("runner agent backend is required")
+	ErrMissingAgentBackend     = agentselect.ErrMissingAgentBackend
 	ErrValidatorInfrastructure = errors.New("validator infrastructure failure")
 	// ErrReviewConversationsUnavailable reports that the host could not read
 	// whether the review conversations that refused a landing are resolved.
@@ -561,211 +561,13 @@ func routesFromConfig(routes []config.AgentRoute) []Route {
 	return out
 }
 
-func backendSupportsReadOnly(cfg config.AgentBackend) bool {
-	switch cfg.Kind {
-	case config.AgentBackendAntigravity, config.AgentBackendOpenCode, config.AgentBackendPiAgent:
-		return false
-	default:
-		return true
-	}
-}
-
-func isReadOnlyRole(role string) bool {
-	switch normalizeRole(role) {
-	case RolePlan, RoleReview, RoleValidator, RoleSecurityAudit, RoleRoutine:
-		return true
-	default:
-		return false
-	}
-}
-
-func (r agentRuntime) hasExplicitStageBackend(role string) bool {
-	if !r.modelSelection.Active() {
-		return false
-	}
-	stage, ok := r.modelSelection.Stages[normalizeRole(role)]
-	return ok && stage.Backend != nil && strings.TrimSpace(*stage.Backend) != ""
-}
-
-func (r agentRuntime) selectReadOnlyFallback(selection RouteSelection, backend AgentBackend, backendConfig config.AgentBackend) (RouteSelection, AgentBackend, config.AgentBackend) {
-	if backendSupportsReadOnly(backendConfig) {
-		return selection, backend, backendConfig
-	}
-	ids := r.backendOrder
-	if len(ids) == 0 {
-		ids = make([]string, 0, len(r.backendConfigs))
-		for id := range r.backendConfigs {
-			ids = append(ids, id)
-		}
-		slices.Sort(ids)
-	}
-	for _, id := range ids {
-		cfg, ok := r.backendConfigs[id]
-		if !ok || !backendSupportsReadOnly(cfg) {
-			continue
-		}
-		if candidate, ok := r.backends[id]; ok {
-			return RouteSelection{BackendID: id}, candidate, cfg
-		}
-	}
-	return selection, backend, backendConfig
-}
-
-func (r agentRuntime) selectReadOnlyBackend(issue connector.Issue, ctx selector.Context, role string) (string, RouteSelection, AgentBackend, config.AgentBackend, error) {
-	selection, backend, backendConfig, err := r.selectBackendForRole(issue, ctx, role)
-	if err != nil || backendSupportsReadOnly(backendConfig) {
-		return role, selection, backend, backendConfig, err
-	}
-	if routineSel, routineBackend, routineCfg, routineErr := r.selectBackendForRole(issue, ctx, RoleRoutine); routineErr == nil && backendSupportsReadOnly(routineCfg) {
-		return RoleRoutine, routineSel, routineBackend, routineCfg, nil
-	}
-	selection, backend, backendConfig = r.selectReadOnlyFallback(selection, backend, backendConfig)
-	return role, selection, backend, backendConfig, nil
-}
-
-func (r agentRuntime) selectBackendForRole(issue connector.Issue, ctx selector.Context, role string) (RouteSelection, AgentBackend, config.AgentBackend, error) {
-	effectiveRole := r.effectiveRunRole(role)
-	explicitStage := r.hasExplicitStageBackend(role)
-	explicitRole := r.router != nil && r.router.HasRole(role)
-	var (
-		selection     RouteSelection
-		backend       AgentBackend
-		backendConfig config.AgentBackend
-		err           error
-	)
-	if s, b, cfg, ok := r.stageBackendSelection(effectiveRole); ok {
-		selection, backend, backendConfig = s, b, cfg
-	} else {
-		selection, err = r.router.RouteForRole(issue, ctx, effectiveRole)
-		if err != nil {
-			return RouteSelection{}, nil, config.AgentBackend{}, err
-		}
-		selection, backend, backendConfig, err = r.backendForSelection(selection)
-		if err != nil {
-			return RouteSelection{}, nil, config.AgentBackend{}, err
-		}
-	}
-	if !explicitStage && !explicitRole && isReadOnlyRole(role) {
-		selection, backend, backendConfig = r.selectReadOnlyFallback(selection, backend, backendConfig)
-	}
-	return selection, backend, backendConfig, nil
-}
-
-func (r agentRuntime) stageBackendSelection(role string) (RouteSelection, AgentBackend, config.AgentBackend, bool) {
-	if !r.modelSelection.Active() {
-		return RouteSelection{}, nil, config.AgentBackend{}, false
-	}
-	normalized := normalizeRole(role)
-	stage, ok := r.modelSelection.Stages[normalized]
-	if !ok || stage.Backend == nil {
-		return RouteSelection{}, nil, config.AgentBackend{}, false
-	}
-	target := strings.TrimSpace(*stage.Backend)
-	if target == "" {
-		return RouteSelection{}, nil, config.AgentBackend{}, false
-	}
-	stageModel := ""
-	if stage.Model != nil {
-		stageModel = r.modelSelection.Model(strings.TrimSpace(*stage.Model))
-	}
-	if backend, ok := r.backends[target]; ok {
-		if cfg, ok := r.backendConfigs[target]; ok {
-			return RouteSelection{BackendID: target, Model: stageModel, RouteName: "model_selection." + normalized}, backend, cfg, true
-		}
-	}
-	ids := make([]string, 0, len(r.backendConfigs))
-	for id := range r.backendConfigs {
-		ids = append(ids, id)
-	}
-	slices.Sort(ids)
-	for _, id := range ids {
-		cfg := r.backendConfigs[id]
-		if strings.EqualFold(strings.TrimSpace(cfg.Kind), target) {
-			if backend, ok := r.backends[id]; ok {
-				return RouteSelection{BackendID: id, Model: stageModel, RouteName: "model_selection." + normalized}, backend, cfg, true
-			}
-		}
-	}
-	return RouteSelection{}, nil, config.AgentBackend{}, false
-}
-
-func (r agentRuntime) backendForSelection(selection RouteSelection) (RouteSelection, AgentBackend, config.AgentBackend, error) {
-	backend, ok := r.backends[selection.BackendID]
-	if !ok {
-		return RouteSelection{}, nil, config.AgentBackend{}, fmt.Errorf("%w: %s", ErrMissingAgentBackend, selection.BackendID)
-	}
-	backendConfig, ok := r.backendConfigs[selection.BackendID]
-	if !ok {
-		return RouteSelection{}, nil, config.AgentBackend{}, fmt.Errorf("agent backend config not found: %s", selection.BackendID)
-	}
-	return selection, backend, backendConfig, nil
-}
-
-func (r agentRuntime) defaultModelForRole(role string) string {
-	return r.router.DefaultModelForRole(role)
-}
-
-func (r agentRuntime) defaultModelForSelection(role string, selection RouteSelection) string {
-	return r.router.DefaultModelForRoleBackend(role, selection.BackendID)
-}
-
-func (r agentRuntime) effectiveRunRole(role string) string {
-	role = normalizeRole(role)
-	if role == RoleCode || r.router.HasRole(role) {
-		return role
-	}
-	if r.modelSelection.Active() {
-		if stage, ok := r.modelSelection.Stages[role]; ok && stage.Backend != nil && strings.TrimSpace(*stage.Backend) != "" {
-			return role
-		}
-	}
-	return RoleCode
-}
-
-func configuredRuntimeIdentity(selection RouteSelection, backend config.AgentBackend, role string, requestedModel string, observedAt time.Time) agentidentity.Identity {
-	provider := strings.TrimSpace(backend.Provider)
-	effort := ""
-	serviceTier := ""
-	switch backend.Kind {
-	case config.AgentBackendCodex:
-		options := backend.CodexOptions()
-		if provider == "" {
-			provider = options.ModelProvider
-		}
-		serviceTier = options.ServiceTier
-	case config.AgentBackendPiAgent:
-		effort = backend.PiAgentOptions().ThinkingLevel
-	case config.AgentBackendAntigravity:
-		effort = backend.AntigravityOptions().Effort
-	case config.AgentBackendClaudeCode:
-		effort = backend.ClaudeCodeOptions().Effort
-	}
-	return agentidentity.Configured(
-		selection.BackendID,
-		backend.Kind,
-		selection.RouteName,
-		role,
-		requestedModel,
-		provider,
-		effort,
-		serviceTier,
-		observedAt,
-	)
-}
-
-func agentTurnIdentityOptions(backend config.AgentBackend) (modelProvider string, serviceTier string, effort string) {
-	switch backend.Kind {
-	case config.AgentBackendCodex:
-		options := backend.CodexOptions()
-		return options.ModelProvider, options.ServiceTier, ""
-	case config.AgentBackendPiAgent:
-		return backend.Provider, "", backend.PiAgentOptions().ThinkingLevel
-	case config.AgentBackendAntigravity:
-		return backend.Provider, "", backend.AntigravityOptions().Effort
-	case config.AgentBackendClaudeCode:
-		return "", "", backend.ClaudeCodeOptions().Effort
-	default:
-		return "", "", ""
+func (r agentRuntime) backendSet() agentselect.BackendSet[AgentBackend] {
+	return agentselect.BackendSet[AgentBackend]{
+		Backends:       r.backends,
+		BackendConfigs: r.backendConfigs,
+		BackendOrder:   r.backendOrder,
+		Router:         r.router,
+		ModelSelection: r.modelSelection,
 	}
 }
 
@@ -1462,7 +1264,7 @@ func (r *Runner) runAgentTurn(
 		if err := r.enforceSessionTokenCeiling(agentConfig, runRequest.Issue, ceilingUpdate); err != nil {
 			return err
 		}
-		observedModel := effectiveModel(result.RuntimeIdentity.ResolvedModel.Value, result.Model, sessionModel)
+		observedModel := agentselect.EffectiveModel(result.RuntimeIdentity.ResolvedModel.Value, result.Model, sessionModel)
 		if err := r.enforceSessionBudgetProjection(budgetProjection, budgetCostOffsetUSD, observedModel, backendKind, update); err != nil {
 			return err
 		}
@@ -2336,7 +2138,7 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 		promptOptions.ReviewConversationRefusal = NativeReviewConversationRefusal(req.Execution.Recovery())
 	}
 	role := req.executionRole()
-	selection, backend, backendConfig, err := agentRuntime.selectRequestBackend(req, runworkspace.SelectorContext(req.SelectorContext, workflow), role)
+	selection, backend, backendConfig, err := agentselect.SelectRequestBackend(agentRuntime.backendSet(), req.selectionRequest(), runworkspace.SelectorContext(req.SelectorContext, workflow), role)
 	if err != nil {
 		return RunResult{}, err
 	}
@@ -2346,8 +2148,8 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 		startedAt = r.now().UTC()
 	}
 	runStartedAt := r.now()
-	modelProvider, serviceTier, configuredEffort := agentTurnIdentityOptions(backendConfig)
-	baseModel := effectiveModel("", selection.Model, agentRuntime.defaultModelForSelection(role, selection))
+	modelProvider, serviceTier, configuredEffort := agentselect.AgentTurnIdentityOptions(backendConfig)
+	baseModel := agentselect.EffectiveModel("", selection.Model, agentselect.DefaultModelForSelection(agentRuntime.router, role, selection))
 	baseEnvironment := r.withGoBudget(ctx, info.Path, workerServiceEnvironment(mode, r.serviceConnection, info, workspaceIssue))
 	if mergeFallback {
 		baseEnvironment.Variables["GIT_CONFIG_PARAMETERS"] = strings.TrimSpace(r.lookupEnv("GIT_CONFIG_PARAMETERS") + " 'merge.conflictStyle'='zdiff3'")
@@ -2364,7 +2166,7 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 			returnErr = r.agentPreflightError(returnErr, cleanupPreflight())
 		}
 	}()
-	resolvedOverride := resolveRequestAgentSelection(ctx, req, processRequest, baseModel, role, workflow.Config, backendConfig, backend)
+	resolvedOverride := agentselect.ResolveRequestAgentSelection(ctx, req.selectionRequest(), processRequest, baseModel, role, workflow.Config, backendConfig, backend)
 	if resolvedOverride.CatalogError != "" && resolvedOverride.Err == nil {
 		r.logger.Warn("agent model catalog discovery failed", "issue_id", req.Issue.ID, "identifier", req.Issue.Identifier, "error", resolvedOverride.CatalogError)
 	}
@@ -2386,15 +2188,15 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 	}
 	planWorkflow := workflow
 	workflow.Config.Agent = workflow.Config.EffectiveModelSelection().SessionAgent(workflow.Config.Agent, resolvedOverride.Selection.Level)
-	sessionModel := effectiveModel("", selectedModel, agentRuntime.defaultModelForSelection(role, selection))
-	runtimeIdentity := configuredRuntimeIdentity(selection, backendConfig, role, sessionModel, startedAt)
+	sessionModel := agentselect.EffectiveModel("", selectedModel, agentselect.DefaultModelForSelection(agentRuntime.router, role, selection))
+	runtimeIdentity := agentselect.ConfiguredRuntimeIdentity(selection, backendConfig, role, sessionModel, startedAt)
 	runtimeIdentity.Selection = resolvedOverride.Selection
 	runtimeIdentity.Selection.BackendSource = workflow.Config.Agents.Sources["backends."+selection.BackendID]
 	runtimeIdentity.Selection.RouteSource = workflow.Config.Agents.Sources["routes."+selection.RouteName]
 	if effort != "" {
 		runtimeIdentity.ReasoningEffort = agentidentity.NewValue(effort, agentidentity.ProvenanceConfigured)
 	}
-	if hasResumeIdentity(req) {
+	if agentselect.HasResumeIdentity(req.RetryMode == RetryModeResume, req.ResumeState) {
 		runtimeIdentity = req.ResumeState.RuntimeIdentity.ObserveAt(startedAt)
 		runtimeIdentity.Selection = resolvedOverride.Selection
 		if effort != runtimeIdentity.ReasoningEffort.Value {
@@ -2474,7 +2276,7 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 		}
 		executionIdentity = tracker.NativeExecutionIdentity{Role: role, Backend: selection.BackendID, Model: sessionModel, ReasoningEffort: turnRequest.ReasoningEffort}
 		if !preStartBinding {
-			executionIdentity = nativeAttemptIdentity(ctx, req.Execution, role, selection.BackendID, backend, &turnRequest)
+			executionIdentity = agentselect.NativeAttemptIdentity[AgentProcessRequest](ctx, req.Execution, role, selection.BackendID, backend, &turnRequest.Model, &turnRequest.ReasoningEffort)
 			if err := start(ctx, executionIdentity); err != nil {
 				return RunResult{}, err
 			}
@@ -2502,7 +2304,7 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 			}
 		}
 		if preStartBinding {
-			executionIdentity = nativeAttemptIdentity(ctx, req.Execution, role, selection.BackendID, backend, &turnRequest)
+			executionIdentity = agentselect.NativeAttemptIdentity[AgentProcessRequest](ctx, req.Execution, role, selection.BackendID, backend, &turnRequest.Model, &turnRequest.ReasoningEffort)
 		}
 		if !planPending && reviewRecovery == nil && turnRecovery == nil {
 			resumeState, err = r.nativeResume(ctx, &req, backend, processRequest, recoveryState, resumeState, executionIdentity, preStartBinding, runWorkspace, info, workspaceIssue)
@@ -2573,7 +2375,7 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 			afterRunPending = false
 			return admission, err
 		}
-		if err := req.setPhaseProvider(ctx, providercapacity.Requirement{Role: role, Backend: selection.BackendID, Model: providerCapacityModel(backend, executionProviderModels(req.Execution, selection.BackendID), sessionModel)}); err != nil {
+		if err := req.setPhaseProvider(ctx, providercapacity.Requirement{Role: role, Backend: selection.BackendID, Model: agentselect.ProviderCapacityModel[AgentProcessRequest](backend, agentselect.ExecutionProviderModels(req.Execution, selection.BackendID), sessionModel)}); err != nil {
 			afterRunPending = false
 			return RunResult{}, err
 		}
@@ -3133,7 +2935,7 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 		turnErr := execution.err
 		cleanupErr := execution.cleanupErr
 		result := execution.result
-		result.TokenUSD = r.usageCostUSD(effectiveModel(result.RuntimeIdentity.ResolvedModel.Value, result.Model, sessionModel), result.Tokens.InputTokens, result.Tokens.CachedInputTokens, result.Tokens.OutputTokens, backendConfig.Kind)
+		result.TokenUSD = r.usageCostUSD(agentselect.EffectiveModel(result.RuntimeIdentity.ResolvedModel.Value, result.Model, sessionModel), result.Tokens.InputTokens, result.Tokens.CachedInputTokens, result.Tokens.OutputTokens, backendConfig.Kind)
 		result.TurnCount = execution.turnCount
 		result.TurnStarted = execution.turnStarted
 		result.TurnStartRefused = result.TurnStartRefused && !execution.turnStarted && turns == 0
@@ -3922,7 +3724,7 @@ func forgeRetryPrompt(retry ForgeRetry, issue connector.Issue) string {
 func mergeAgentTurnExecutions(initial agentTurnExecution, recovery agentTurnExecution) agentTurnExecution {
 	result := recovery.result
 	result.Output = joinAgentOutputs(initial.result.Output, recovery.result.Output)
-	result.Model = effectiveModel(recovery.result.Model, initial.result.Model)
+	result.Model = agentselect.EffectiveModel(recovery.result.Model, initial.result.Model)
 	result.RuntimeIdentity = initial.result.RuntimeIdentity.Merge(recovery.result.RuntimeIdentity)
 	result.Tokens = addAgentTokenTotals(initial.result.Tokens, recovery.result.Tokens)
 	result.Compute = compute.Add(initial.result.Compute, recovery.result.Compute)
@@ -4448,7 +4250,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		promptOptions.DiffTruncated = promptOptions.DiffTruncated || req.Diff.Patch == ""
 	}
 	prompt := BuildValidatorPrompt(workflow, req.Issue, promptOptions)
-	selection, backend, backendConfig, err := agentRuntime.selectBackendForRole(req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), role)
+	selection, backend, backendConfig, err := agentselect.SelectBackendForRole(agentRuntime.backendSet(), req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), role)
 	if err != nil {
 		return gate.ValidatorResult{}, err
 	}
@@ -4474,7 +4276,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 	if override := strings.TrimSpace(validator.Model); override != "" && !req.implementationReview {
 		selectedModel = override
 	}
-	baseModel := effectiveModel("", selectedModel, agentRuntime.defaultModelForRole(role))
+	baseModel := agentselect.EffectiveModel("", selectedModel, agentselect.DefaultModelForRole(agentRuntime.router, role))
 	baseEnvironment := r.withGoBudget(ctx, info.Path, workerEnvironment(serviceapi.RestrictedEnvironment(), info, workspaceIssue))
 	processRequest, cleanupPreflight, err := prepareAgentProcessRequest(ctx, AgentProcessRequest{
 		Workspace:   info.Path,
@@ -4483,20 +4285,20 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 	if err != nil {
 		return gate.ValidatorResult{}, err
 	}
-	resolvedSelection := resolveAgentSelection(ctx, req.Issue, processRequest, baseModel, role, workflow.Config, backendConfig, backend)
+	resolvedSelection := agentselect.ResolveAgentSelection(ctx, req.Issue, processRequest, baseModel, role, workflow.Config, backendConfig, backend)
 	if err := r.agentPreflightError(resolvedSelection.Err, cleanupPreflight()); err != nil {
 		return gate.ValidatorResult{}, err
 	}
 	workflow.Config.Agent = workflow.Config.EffectiveModelSelection().SessionAgent(workflow.Config.Agent, resolvedSelection.Selection.Level)
 	selectedModel = resolvedSelection.Model
-	sessionModel := effectiveModel("", selectedModel, agentRuntime.defaultModelForSelection(role, selection))
+	sessionModel := agentselect.EffectiveModel("", selectedModel, agentselect.DefaultModelForSelection(agentRuntime.router, role, selection))
 
 	startedAt := req.StartedAt
 	if startedAt.IsZero() {
 		startedAt = r.now().UTC()
 	}
 	runStartedAt := r.now()
-	runtimeIdentity := configuredRuntimeIdentity(selection, backendConfig, role, sessionModel, startedAt)
+	runtimeIdentity := agentselect.ConfiguredRuntimeIdentity(selection, backendConfig, role, sessionModel, startedAt)
 	runtimeIdentity.Selection = resolvedSelection.Selection
 	runtimeIdentity.Selection.BackendSource = workflow.Config.Agents.Sources["backends."+selection.BackendID]
 	runtimeIdentity.Selection.RouteSource = workflow.Config.Agents.Sources["routes."+selection.RouteName]
@@ -4549,7 +4351,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 	usage := runobserve.NewSessionTokenUsage(false)
 	usageReport := &turnUsageReporter{startedAt: r.now(), sourceID: "session_" + strconv.FormatInt(sessionID, 10)}
 	workerProcessObserved := false
-	modelProvider, serviceTier, effort := agentTurnIdentityOptions(backendConfig)
+	modelProvider, serviceTier, effort := agentselect.AgentTurnIdentityOptions(backendConfig)
 	if resolvedSelection.Effort != "" {
 		effort = resolvedSelection.Effort
 	}
@@ -4581,7 +4383,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 	}
 	turnWorkspace := info.Path
 	turnReadOnly := req.NativeVersion != nil
-	if req.NativeVersion != nil && !backendSupportsReadOnly(backendConfig) {
+	if req.NativeVersion != nil && !agentselect.BackendSupportsReadOnly(backendConfig) {
 		snapshotDir, cleanupSnapshot, snapErr := createStandaloneReviewSnapshot(turnCtx, info.Path)
 		if snapErr != nil {
 			return gate.ValidatorResult{}, fmt.Errorf("%w: prepare antigravity review snapshot: %w", ErrValidatorInfrastructure, snapErr)
@@ -5747,16 +5549,6 @@ func durationFromMillis(ms int) time.Duration {
 		return 0
 	}
 	return time.Duration(ms) * time.Millisecond
-}
-
-func effectiveModel(values ...string) string {
-	for _, value := range values {
-		value = strings.TrimSpace(value)
-		if value != "" {
-			return value
-		}
-	}
-	return ""
 }
 
 func applyAgentUpdate(result *RunResult, update AgentUpdate) {

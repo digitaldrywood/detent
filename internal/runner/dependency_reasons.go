@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/runner/agentselect"
 	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
 
 	"github.com/digitaldrywood/detent/internal/procgroup"
@@ -136,12 +137,12 @@ func (r *Runner) installDependencyReasonGenerator(ctx context.Context, req RunRe
 		ctx = workspace.WithAttemptWorkspace(ctx, attempt)
 		ctx = workspace.WithValidationProcessOwner(ctx, owner)
 		workflow, runtime, _, _ := r.runtimeSnapshot()
-		role, selection, backend, backendConfig, err := runtime.selectReadOnlyBackend(req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), req.executionRole())
+		role, selection, backend, backendConfig, err := agentselect.SelectReadOnlyBackend(runtime.backendSet(), req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), req.executionRole())
 		if err != nil {
 			return "", err
 		}
-		modelProvider, serviceTier, effort := agentTurnIdentityOptions(backendConfig)
-		request := AgentTurnRequest{Model: effectiveModel("", selection.Model, runtime.defaultModelForSelection(role, selection)), ModelProvider: modelProvider, ServiceTier: serviceTier, ReasoningEffort: effort, MaxDuration: durationFromMillis(workflow.Config.Agent.MaxTurnDurationMS), MaxRSSBytes: r.maxAgentRSSBytes, RSSPollInterval: r.rssPollInterval, processRSS: r.processRSS}
+		modelProvider, serviceTier, effort := agentselect.AgentTurnIdentityOptions(backendConfig)
+		request := AgentTurnRequest{Model: agentselect.EffectiveModel("", selection.Model, agentselect.DefaultModelForSelection(runtime.router, role, selection)), ModelProvider: modelProvider, ServiceTier: serviceTier, ReasoningEffort: effort, MaxDuration: durationFromMillis(workflow.Config.Agent.MaxTurnDurationMS), MaxRSSBytes: r.maxAgentRSSBytes, RSSPollInterval: r.rssPollInterval, processRSS: r.processRSS}
 		return r.dependencyReasonGenerator(backend, request, req.Execution, backendConfig.Kind)(ctx, prompt)
 	}
 	source.SetDependencyReasonGenerator(generate)

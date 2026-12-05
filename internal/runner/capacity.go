@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/runner/agentselect"
 	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
 
 	"github.com/digitaldrywood/detent/internal/agentidentity"
@@ -77,7 +78,7 @@ type CapacityStatusController interface {
 func (r *Runner) CapacityScope(req RunRequest) (backendcapacity.Scope, bool) {
 	workflow, runtime, _, _ := r.runtimeSnapshot()
 	role := req.executionRole()
-	selection, _, backendConfig, err := runtime.selectBackendForRole(req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), role)
+	selection, _, backendConfig, err := agentselect.SelectBackendForRole(runtime.backendSet(), req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), role)
 	if err != nil {
 		return backendcapacity.Scope{}, false
 	}
@@ -95,7 +96,7 @@ func (r *Runner) ClassifyCapacityError(
 	}
 	workflow, runtime, _, _ := r.runtimeSnapshot()
 	role := req.executionRole()
-	selection, backend, backendConfig, selectionErr := runtime.selectBackendForRole(req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), role)
+	selection, backend, backendConfig, selectionErr := agentselect.SelectBackendForRole(runtime.backendSet(), req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), role)
 	if selectionErr != nil {
 		return nil, false
 	}
@@ -106,7 +107,8 @@ func (r *Runner) ClassifyCapacityError(
 
 func (r *Runner) ValidatorCapacityScope(req ValidatorRequest) (backendcapacity.Scope, bool) {
 	workflow, runtime, _, _ := r.runtimeSnapshot()
-	selection, _, backendConfig, err := runtime.selectBackendForRole(
+	selection, _, backendConfig, err := agentselect.SelectBackendForRole(
+		runtime.backendSet(),
 		req.Issue,
 		runworkspace.SelectorContext(req.SelectorContext, workflow),
 		RoleValidator,

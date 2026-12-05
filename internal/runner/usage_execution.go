@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/procgroup"
+	"github.com/digitaldrywood/detent/internal/runner/agentselect"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -31,8 +32,8 @@ type usagePricer func(model string, input, cachedInput, output int64, backendKin
 const usageCurrency = "USD"
 
 func turnUsageEntry(result RunResult, sessionModel, backendKind string, price usagePricer, includeSession bool) (tracker.NativeUsage, bool) {
-	model := strings.TrimSpace(effectiveModel(
-		effectiveModel(result.RuntimeIdentity.ResolvedModel.Value, result.Model),
+	model := strings.TrimSpace(agentselect.EffectiveModel(
+		agentselect.EffectiveModel(result.RuntimeIdentity.ResolvedModel.Value, result.Model),
 		strings.TrimSpace(sessionModel),
 	))
 	if model == "" {

@@ -17,6 +17,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
+	"github.com/digitaldrywood/detent/internal/runner/agentselect"
 	"github.com/digitaldrywood/detent/internal/runner/dispatchctl"
 	"github.com/digitaldrywood/detent/internal/runner/internal/runobserve"
 	"github.com/digitaldrywood/detent/internal/runner/prompt"
@@ -350,17 +351,13 @@ type AgentResumeVerifier interface {
 	VerifyResume(context.Context, AgentProcessRequest, AgentResume) error
 }
 
-type AgentModelCatalogProvider interface {
-	ListModels(context.Context, AgentProcessRequest) ([]AgentModel, error)
-}
+type AgentModelCatalogProvider = agentselect.ModelCatalogProvider[AgentProcessRequest]
 
 type AgentBillingProvider interface {
 	BillingBasis(context.Context, AgentProcessRequest) (string, error)
 }
 
-type AgentDefaultModelProvider interface {
-	DefaultModel(context.Context, AgentProcessRequest) (string, error)
-}
+type AgentDefaultModelProvider = agentselect.DefaultModelProvider[AgentProcessRequest]
 
 type AgentProcessRequest struct {
 	Workspace   string
@@ -368,13 +365,7 @@ type AgentProcessRequest struct {
 	Environment procgroup.Environment
 }
 
-type AgentModel struct {
-	ID                        string
-	Model                     string
-	Default                   bool
-	Upgrade                   string
-	SupportedReasoningEfforts []string
-}
+type AgentModel = agentselect.AgentModel
 
 type AgentTurnRequest struct {
 	acknowledgeProcess  func(context.Context, procgroup.Identity, string) error
@@ -732,10 +723,17 @@ type AdmissionDependency = prompt.AdmissionDependency
 
 type AgentOverrideRejectionHandler func([]AgentOverrideRejection) error
 
-type AgentOverrideRejection struct {
-	Field  string
-	Value  string
-	Reason string
+type AgentOverrideRejection = agentselect.AgentOverrideRejection
+
+type IssueConfigurationError = agentselect.IssueConfigurationError
+
+func (req RunRequest) selectionRequest() agentselect.SelectionRequest {
+	return agentselect.SelectionRequest{
+		Issue:       req.Issue,
+		Execution:   req.Execution,
+		Resume:      req.RetryMode == RetryModeResume,
+		ResumeState: req.ResumeState,
+	}
 }
 
 type RetryMode string
@@ -1078,13 +1076,13 @@ const (
 var (
 	ErrMissingAgentRoutes   = dispatchctl.ErrMissingAgentRoutes
 	ErrNoMatchingRoute      = dispatchctl.ErrNoMatchingRoute
+	CatalogErrorDiagnostic  = agentselect.CatalogErrorDiagnostic
 	NewStartupDispatchPacer = dispatchctl.NewStartupDispatchPacer
 	NewRouter               = dispatchctl.NewRouter
 	SpriteSocketPresent     = dispatchctl.SpriteSocketPresent
 	HoldSpriteTask          = dispatchctl.HoldSpriteTask
 	spriteSocketPresent     = dispatchctl.SpriteSocketPresent
 	holdSpriteTask          = dispatchctl.HoldSpriteTask
-	normalizeRole           = dispatchctl.NormalizeRole
 	issueFieldValue         = dispatchctl.IssueFieldValue
 	removePathWithRetry     = dispatchctl.RemovePathWithRetry
 	waitForPathRemovalRetry = dispatchctl.WaitForPathRemovalRetry

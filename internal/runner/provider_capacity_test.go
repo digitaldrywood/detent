@@ -12,6 +12,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
+	"github.com/digitaldrywood/detent/internal/runner/agentselect"
 	"github.com/digitaldrywood/detent/internal/selector"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -166,7 +167,7 @@ func TestDispatchCapacityMatchesAttemptModelScope(t *testing.T) {
 				t.Fatal("dispatch launched catalog")
 			}
 			req.Execution = &capacityTestExecution{reservation: &providercapacity.Reservation{Requirement: capacity, Report: report}}
-			selected := resolveRequestAgentSelection(t.Context(), req, AgentProcessRequest{Workspace: t.TempDir()}, test.base, RoleCode, cfg, backendConfig, backend)
+			selected := agentselect.ResolveRequestAgentSelection(t.Context(), req.selectionRequest(), AgentProcessRequest{Workspace: t.TempDir()}, test.base, RoleCode, cfg, backendConfig, backend)
 			if selected.Err != nil || selected.Model != capacity.Model {
 				t.Fatalf("attempt = %+v, reservation = %+v", selected, capacity)
 			}
@@ -330,11 +331,11 @@ func TestDispatchCapacityCrossModelNonCatalogBackends(t *testing.T) {
 				if !supported {
 					t.Fatalf("provider reports do not support %+v", got)
 				}
-				sel, backend, backendCfg, err := rt.selectRequestBackend(req, selector.Context{}, got.Role)
+				sel, backend, backendCfg, err := agentselect.SelectRequestBackend(rt.backendSet(), req.selectionRequest(), selector.Context{}, got.Role)
 				if err != nil || sel.BackendID != test.wantBackend {
-					t.Fatalf("selectRequestBackend(%s) = %+v, %v", test.name, sel, err)
+					t.Fatalf("SelectRequestBackend(%s) = %+v, %v", test.name, sel, err)
 				}
-				selected := resolveRequestAgentSelection(t.Context(), req, AgentProcessRequest{Workspace: t.TempDir()}, sel.Model, got.Role, workflow.Config, backendCfg, backend)
+				selected := agentselect.ResolveRequestAgentSelection(t.Context(), req.selectionRequest(), AgentProcessRequest{Workspace: t.TempDir()}, sel.Model, got.Role, workflow.Config, backendCfg, backend)
 				if selected.Err != nil || selected.Model != test.wantAttemptModel {
 					t.Fatalf("attempt selection(%s) = %+v, want model=%s", test.name, selected, test.wantAttemptModel)
 				}
@@ -346,16 +347,16 @@ func TestDispatchCapacityCrossModelNonCatalogBackends(t *testing.T) {
 					}
 				}
 				exec := &capacityTestExecution{reservation: &providercapacity.Reservation{Requirement: got, Report: report}}
-				attemptCtx := context.WithValue(t.Context(), attemptAgentSelectionKey{}, &attemptAgentSelection{execution: exec, role: got.Role})
+				attemptCtx := agentselect.WithAttemptSelectionFor(t.Context(), exec, got.Role)
 				turn := AgentTurnRequest{Model: selected.Model, ReasoningEffort: selected.Effort}
-				firstID := nativeAttemptIdentity(attemptCtx, exec, got.Role, sel.BackendID, backend, &turn)
+				firstID := agentselect.NativeAttemptIdentity[AgentProcessRequest](attemptCtx, exec, got.Role, sel.BackendID, backend, &turn.Model, &turn.ReasoningEffort)
 				if firstID.Role != got.Role || firstID.Backend != got.Backend || firstID.Model != got.Model || turn.Model != test.wantAttemptModel {
-					t.Fatalf("first nativeAttemptIdentity(%s) = %+v turn.Model=%q, want reservation %+v and turn.Model=%q", test.name, firstID, turn.Model, got, test.wantAttemptModel)
+					t.Fatalf("first NativeAttemptIdentity(%s) = %+v turn.Model=%q, want reservation %+v and turn.Model=%q", test.name, firstID, turn.Model, got, test.wantAttemptModel)
 				}
 				turn.Model = ""
-				reusedID := nativeAttemptIdentity(attemptCtx, exec, got.Role, sel.BackendID, backend, &turn)
+				reusedID := agentselect.NativeAttemptIdentity[AgentProcessRequest](attemptCtx, exec, got.Role, sel.BackendID, backend, &turn.Model, &turn.ReasoningEffort)
 				if reusedID != firstID || turn.Model != test.wantAttemptModel {
-					t.Fatalf("reused nativeAttemptIdentity(%s) = %+v turn.Model=%q, want %+v and turn.Model=%q", test.name, reusedID, turn.Model, firstID, test.wantAttemptModel)
+					t.Fatalf("reused NativeAttemptIdentity(%s) = %+v turn.Model=%q, want %+v and turn.Model=%q", test.name, reusedID, turn.Model, firstID, test.wantAttemptModel)
 				}
 			})
 		}
@@ -426,15 +427,15 @@ func TestDispatchCapacityCrossModelNonCatalogBackends(t *testing.T) {
 		}
 		_, rt, _, _ := r.runtimeSnapshot()
 		for _, role := range []string{RolePlan, RoleReview, RoleValidator, RoleSecurityAudit, RoleRoutine} {
-			sel, _, cfg, err := rt.selectBackendForRole(connector.Issue{}, selector.Context{}, role)
+			sel, _, cfg, err := agentselect.SelectBackendForRole(rt.backendSet(), connector.Issue{}, selector.Context{}, role)
 			if err != nil {
-				t.Fatalf("selectBackendForRole(%s) error = %v", role, err)
+				t.Fatalf("SelectBackendForRole(%s) error = %v", role, err)
 			}
 			if sel.BackendID != "claude" || cfg.Kind != config.AgentBackendClaudeCode || sel.Model != "" {
-				t.Fatalf("selectBackendForRole(%s) = sel %+v kind %q, want claude with empty model", role, sel, cfg.Kind)
+				t.Fatalf("SelectBackendForRole(%s) = sel %+v kind %q, want claude with empty model", role, sel, cfg.Kind)
 			}
-			if leaked := rt.defaultModelForSelection(role, sel); leaked != "" {
-				t.Fatalf("defaultModelForSelection(%s, %+v) = %q, want empty", role, sel, leaked)
+			if leaked := agentselect.DefaultModelForSelection(rt.router, role, sel); leaked != "" {
+				t.Fatalf("DefaultModelForSelection(%s, %+v) = %q, want empty", role, sel, leaked)
 			}
 		}
 	})

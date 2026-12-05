@@ -1,4 +1,4 @@
-package runner
+package agentselect
 
 import (
 	"context"
@@ -9,29 +9,51 @@ import (
 	"github.com/digitaldrywood/detent/internal/connector"
 )
 
-type resolvedAgentOverride struct {
+type ModelCatalogProvider[P any] interface {
+	ListModels(context.Context, P) ([]AgentModel, error)
+}
+
+type DefaultModelProvider[P any] interface {
+	DefaultModel(context.Context, P) (string, error)
+}
+
+type AgentModel struct {
+	ID                        string
+	Model                     string
+	Default                   bool
+	Upgrade                   string
+	SupportedReasoningEfforts []string
+}
+
+type AgentOverrideRejection struct {
+	Field  string
+	Value  string
+	Reason string
+}
+
+type ResolvedOverride struct {
 	Model      string
 	Effort     string
 	Rejections []AgentOverrideRejection
 }
 
-type agentEffortCandidate struct {
+type EffortCandidate struct {
 	Field           string
 	Effort          string
 	RequiresCatalog bool
 }
 
-func resolveAgentOverride(
+func ResolveAgentOverride[P any](
 	ctx context.Context,
 	issue connector.Issue,
-	process AgentProcessRequest,
+	process P,
 	baseModel string,
 	role string,
-	projectEffort agentEffortCandidate,
-	backend AgentBackend,
-) (resolvedAgentOverride, error) {
+	projectEffort EffortCandidate,
+	backend any,
+) (ResolvedOverride, error) {
 	baseModel = strings.TrimSpace(baseModel)
-	result := resolvedAgentOverride{Model: baseModel}
+	result := ResolvedOverride{Model: baseModel}
 	override, found, err := agentoverride.FromIssueBody(issue.Description)
 	if found && err != nil {
 		result.Rejections = append(result.Rejections, AgentOverrideRejection{
@@ -41,12 +63,12 @@ func resolveAgentOverride(
 		override = agentoverride.Override{}
 	}
 	override.Model, _ = override.ModelForRole(role)
-	efforts := agentEffortCandidates(override, role, projectEffort)
+	efforts := EffortCandidates(override, role, projectEffort)
 	if override.Model == "" && len(efforts) == 0 {
 		return result, nil
 	}
 
-	provider, ok := backend.(AgentModelCatalogProvider)
+	provider, ok := backend.(ModelCatalogProvider[P])
 	if !ok {
 		return resolveWithoutAgentCatalog(result, override.Model, efforts, "selected backend does not advertise a model catalog"), nil
 	}
@@ -59,11 +81,11 @@ func resolveAgentOverride(
 	var effectiveModel AgentModel
 	modelFound := false
 	if override.Model != "" {
-		requested, ok := findAgentModel(models, override.Model)
+		requested, ok := FindAgentModel(models, override.Model)
 		if ok && strings.TrimSpace(requested.Upgrade) == "" {
 			effectiveModel = requested
 			modelFound = true
-			result.Model = canonicalAgentModel(requested, override.Model)
+			result.Model = CanonicalAgentModel(requested, override.Model)
 		} else {
 			reason := "model is not available from the selected backend"
 			if ok {
@@ -83,7 +105,7 @@ func resolveAgentOverride(
 	if !modelFound {
 		effectiveBaseModel := baseModel
 		if effectiveBaseModel == "" {
-			defaultProvider, ok := backend.(AgentDefaultModelProvider)
+			defaultProvider, ok := backend.(DefaultModelProvider[P])
 			if !ok {
 				rejectEffortCandidates(&result, efforts, "selected backend does not advertise its effective default model")
 				return result, nil
@@ -94,7 +116,7 @@ func resolveAgentOverride(
 				return result, nil
 			}
 		}
-		effectiveModel, modelFound = findAgentModel(models, effectiveBaseModel)
+		effectiveModel, modelFound = FindAgentModel(models, effectiveBaseModel)
 	}
 	if !modelFound {
 		rejectEffortCandidates(&result, efforts, "effective model is not available in the selected backend catalog")
@@ -102,26 +124,26 @@ func resolveAgentOverride(
 	}
 
 	for _, candidate := range efforts {
-		if effort, ok := supportedAgentEffort(effectiveModel, candidate.Effort); ok {
+		if effort, ok := SupportedAgentEffort(effectiveModel, candidate.Effort); ok {
 			result.Effort = effort
 			return result, nil
 		}
 		result.Rejections = append(result.Rejections, AgentOverrideRejection{
 			Field:  candidate.Field,
 			Value:  candidate.Effort,
-			Reason: unsupportedAgentEffortReason(effectiveModel, candidate.Effort),
+			Reason: UnsupportedAgentEffortReason(effectiveModel, candidate.Effort),
 		})
 	}
 	return result, nil
 }
 
-func agentEffortCandidates(override agentoverride.Override, role string, project agentEffortCandidate) []agentEffortCandidate {
-	candidates := make([]agentEffortCandidate, 0, 3)
+func EffortCandidates(override agentoverride.Override, role string, project EffortCandidate) []EffortCandidate {
+	candidates := make([]EffortCandidate, 0, 3)
 	if effort, field := override.EffortForRole(role); effort != "" {
-		candidates = append(candidates, agentEffortCandidate{Field: field, Effort: effort, RequiresCatalog: true})
+		candidates = append(candidates, EffortCandidate{Field: field, Effort: effort, RequiresCatalog: true})
 	}
 	if override.Effort != "" {
-		candidates = append(candidates, agentEffortCandidate{Field: "effort", Effort: override.Effort, RequiresCatalog: true})
+		candidates = append(candidates, EffortCandidate{Field: "effort", Effort: override.Effort, RequiresCatalog: true})
 	}
 	project.Effort = strings.TrimSpace(project.Effort)
 	if project.Effort != "" {
@@ -130,7 +152,7 @@ func agentEffortCandidates(override agentoverride.Override, role string, project
 	return candidates
 }
 
-func resolveWithoutAgentCatalog(result resolvedAgentOverride, model string, efforts []agentEffortCandidate, reason string) resolvedAgentOverride {
+func resolveWithoutAgentCatalog(result ResolvedOverride, model string, efforts []EffortCandidate, reason string) ResolvedOverride {
 	if model != "" {
 		result.Rejections = append(result.Rejections, AgentOverrideRejection{
 			Field:  "model",
@@ -153,7 +175,7 @@ func resolveWithoutAgentCatalog(result resolvedAgentOverride, model string, effo
 	return result
 }
 
-func rejectEffortCandidates(result *resolvedAgentOverride, efforts []agentEffortCandidate, reason string) {
+func rejectEffortCandidates(result *ResolvedOverride, efforts []EffortCandidate, reason string) {
 	for _, effort := range efforts {
 		result.Rejections = append(result.Rejections, AgentOverrideRejection{
 			Field:  effort.Field,
@@ -163,7 +185,7 @@ func rejectEffortCandidates(result *resolvedAgentOverride, efforts []agentEffort
 	}
 }
 
-func findAgentModel(models []AgentModel, want string) (AgentModel, bool) {
+func FindAgentModel(models []AgentModel, want string) (AgentModel, bool) {
 	want = strings.TrimSpace(want)
 	if want == "" {
 		for _, model := range models {
@@ -181,7 +203,7 @@ func findAgentModel(models []AgentModel, want string) (AgentModel, bool) {
 	return AgentModel{}, false
 }
 
-func canonicalAgentModel(model AgentModel, fallback string) string {
+func CanonicalAgentModel(model AgentModel, fallback string) string {
 	if value := strings.TrimSpace(model.Model); value != "" {
 		return value
 	}
@@ -191,7 +213,7 @@ func canonicalAgentModel(model AgentModel, fallback string) string {
 	return strings.TrimSpace(fallback)
 }
 
-func supportedAgentEffort(model AgentModel, want string) (string, bool) {
+func SupportedAgentEffort(model AgentModel, want string) (string, bool) {
 	want = strings.TrimSpace(want)
 	for _, effort := range model.SupportedReasoningEfforts {
 		if strings.EqualFold(strings.TrimSpace(effort), want) {
@@ -201,8 +223,7 @@ func supportedAgentEffort(model AgentModel, want string) (string, bool) {
 	return "", false
 }
 
-// clearAgentOverrideField removes a rejected value so normal inheritance applies.
-func clearAgentOverrideField(override agentoverride.Override, field string) agentoverride.Override {
+func ClearAgentOverrideField(override agentoverride.Override, field string) agentoverride.Override {
 	role, key, scoped := strings.Cut(field, ".")
 	if !scoped {
 		if field == "model" {
@@ -227,6 +248,6 @@ func clearAgentOverrideField(override agentoverride.Override, field string) agen
 	return override
 }
 
-func unsupportedAgentEffortReason(model AgentModel, effort string) string {
-	return fmt.Sprintf("effort %q is not one of %s for model %q", effort, strings.Join(model.SupportedReasoningEfforts, ", "), canonicalAgentModel(model, ""))
+func UnsupportedAgentEffortReason(model AgentModel, effort string) string {
+	return fmt.Sprintf("effort %q is not one of %s for model %q", effort, strings.Join(model.SupportedReasoningEfforts, ", "), CanonicalAgentModel(model, ""))
 }

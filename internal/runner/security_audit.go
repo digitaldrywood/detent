@@ -16,6 +16,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/procgroup"
+	"github.com/digitaldrywood/detent/internal/runner/agentselect"
 	"github.com/digitaldrywood/detent/internal/runner/internal/runobserve"
 	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
 	"github.com/digitaldrywood/detent/internal/securityaudit"
@@ -123,7 +124,7 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest, ver
 	if reservation != nil {
 		selection, backend, backendConfig, err = agentRuntime.selectReservedLandingBackend(reservation)
 	} else {
-		selection, backend, backendConfig, err = agentRuntime.selectBackendForRole(req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), RoleSecurityAudit)
+		selection, backend, backendConfig, err = agentselect.SelectBackendForRole(agentRuntime.backendSet(), req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), RoleSecurityAudit)
 	}
 	if err != nil {
 		return execution, err
@@ -168,7 +169,7 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest, ver
 	execution.StartedAt = startedAt
 	baseModel := selection.Model
 	if reservation == nil {
-		baseModel = effectiveModel("", baseModel, agentRuntime.defaultModelForSelection(RoleSecurityAudit, selection))
+		baseModel = agentselect.EffectiveModel("", baseModel, agentselect.DefaultModelForSelection(agentRuntime.router, RoleSecurityAudit, selection))
 		if verification {
 			baseModel = workflow.Config.EffectiveModelSelection().Model("complex")
 			if baseModel == "" {
@@ -192,9 +193,9 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest, ver
 	if err != nil {
 		return execution, err
 	}
-	resolvedSelection := agentSelection{resolvedAgentOverride: resolvedAgentOverride{Model: baseModel}}
+	resolvedSelection := agentselect.Selection{ResolvedOverride: agentselect.ResolvedOverride{Model: baseModel}}
 	if reservation == nil {
-		resolvedSelection = resolveAgentSelection(ctx, selectionIssue, processRequest, baseModel, RoleSecurityAudit, workflow.Config, backendConfig, backend)
+		resolvedSelection = agentselect.ResolveAgentSelection(ctx, selectionIssue, processRequest, baseModel, RoleSecurityAudit, workflow.Config, backendConfig, backend)
 	}
 	if reservation == nil && verification && resolvedSelection.Err == nil {
 		provider, ok := backend.(AgentModelCatalogProvider)
@@ -204,11 +205,11 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest, ver
 			models, catalogErr := provider.ListModels(ctx, processRequest)
 			if catalogErr != nil {
 				resolvedSelection.Err = fmt.Errorf("security audit verification model catalog: %w", catalogErr)
-			} else if model, available := availableSelectionModel(models, baseModel); !available {
+			} else if model, available := agentselect.AvailableSelectionModel(models, baseModel); !available {
 				resolvedSelection.Err = errors.New("security audit complex model is unavailable or retired")
 			} else {
-				resolvedSelection.Model = canonicalAgentModel(model, baseModel)
-				resolvedSelection.Selection.ModelSource = selectionSource(workflow.Config.EffectiveModelSelection(), "complex_model", "complex")
+				resolvedSelection.Model = agentselect.CanonicalAgentModel(model, baseModel)
+				resolvedSelection.Selection.ModelSource = agentselect.SelectionSource(workflow.Config.EffectiveModelSelection(), "complex_model", "complex")
 			}
 		}
 	}
@@ -218,9 +219,9 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest, ver
 	selectedModel := resolvedSelection.Model
 	sessionModel := selectedModel
 	if reservation == nil {
-		sessionModel = effectiveModel("", selectedModel, agentRuntime.defaultModelForSelection(RoleSecurityAudit, selection))
+		sessionModel = agentselect.EffectiveModel("", selectedModel, agentselect.DefaultModelForSelection(agentRuntime.router, RoleSecurityAudit, selection))
 	}
-	runtimeIdentity := configuredRuntimeIdentity(selection, backendConfig, RoleSecurityAudit, sessionModel, startedAt)
+	runtimeIdentity := agentselect.ConfiguredRuntimeIdentity(selection, backendConfig, RoleSecurityAudit, sessionModel, startedAt)
 	runtimeIdentity.Selection = resolvedSelection.Selection
 	if resolvedSelection.Effort != "" {
 		runtimeIdentity.ReasoningEffort = agentidentity.NewValue(resolvedSelection.Effort, agentidentity.ProvenanceConfigured)
@@ -237,7 +238,7 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest, ver
 	}
 
 	runResult := RunResult{FinalState: FinalStateCompleted, RuntimeIdentity: runtimeIdentity}
-	modelProvider, serviceTier, effort := agentTurnIdentityOptions(backendConfig)
+	modelProvider, serviceTier, effort := agentselect.AgentTurnIdentityOptions(backendConfig)
 	if resolvedSelection.Effort != "" {
 		effort = resolvedSelection.Effort
 	}

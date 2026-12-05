@@ -1,4 +1,4 @@
-package runner
+package agentselect
 
 import (
 	"context"
@@ -12,18 +12,29 @@ import (
 	"github.com/digitaldrywood/detent/internal/agentoverride"
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
+	"github.com/digitaldrywood/detent/internal/providercapacity"
+	"github.com/digitaldrywood/detent/internal/runner/dispatchctl"
 	"github.com/digitaldrywood/detent/internal/selector"
+	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 type attemptAgentSelectionKey struct{}
 
 type attemptAgentSelection struct {
-	execution    Execution
+	execution    any
 	role         string
-	selection    agentSelection
+	selection    Selection
 	identity     *tracker.NativeExecutionIdentity
 	requestModel string
+}
+
+func WithAttemptSelection(ctx context.Context) context.Context {
+	return context.WithValue(ctx, attemptAgentSelectionKey{}, &attemptAgentSelection{})
+}
+
+func WithAttemptSelectionFor(ctx context.Context, execution any, role string) context.Context {
+	return context.WithValue(ctx, attemptAgentSelectionKey{}, &attemptAgentSelection{execution: execution, role: role})
 }
 
 func attemptSelectionFromContext(ctx context.Context) *attemptAgentSelection {
@@ -33,12 +44,37 @@ func attemptSelectionFromContext(ctx context.Context) *attemptAgentSelection {
 	return nil
 }
 
-func nativeAttemptIdentity(ctx context.Context, execution Execution, role, backendID string, backend AgentBackend, request *AgentTurnRequest) tracker.NativeExecutionIdentity {
+func ProviderCapacityModel[P any](backend any, models []string, model string) string {
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return "provider_default"
+	}
+	if models != nil {
+		if _, hasCatalog := backend.(ModelCatalogProvider[P]); !hasCatalog && !slices.Contains(models, model) {
+			return "provider_default"
+		}
+	}
+	return model
+}
+
+func ExecutionProviderModels(execution any, backendID string) []string {
+	if owner, ok := execution.(providerCapacityExecution); ok {
+		if reservation := owner.ProviderCapacity(); reservation != nil {
+			if reservation.Report.Backend == backendID {
+				return reservation.Report.Models
+			}
+			return []string{}
+		}
+	}
+	return nil
+}
+
+func NativeAttemptIdentity[P any](ctx context.Context, execution any, role, backendID string, backend any, model, reasoningEffort *string) tracker.NativeExecutionIdentity {
 	identity := tracker.NativeExecutionIdentity{
 		Role:            role,
 		Backend:         backendID,
-		Model:           providerCapacityModel(backend, executionProviderModels(execution, backendID), request.Model),
-		ReasoningEffort: request.ReasoningEffort,
+		Model:           ProviderCapacityModel[P](backend, ExecutionProviderModels(execution, backendID), *model),
+		ReasoningEffort: *reasoningEffort,
 	}
 	current := attemptSelectionFromContext(ctx)
 	if current == nil || execution == nil || current.execution != execution {
@@ -46,20 +82,27 @@ func nativeAttemptIdentity(ctx context.Context, execution Execution, role, backe
 	}
 	if current.identity == nil {
 		current.identity = &identity
-		current.requestModel = request.Model
+		current.requestModel = *model
 	} else {
 		identity = *current.identity
-		request.Model = current.requestModel
-		request.ReasoningEffort = identity.ReasoningEffort
+		*model = current.requestModel
+		*reasoningEffort = identity.ReasoningEffort
 	}
 	return identity
 }
 
-type agentSelection struct {
-	resolvedAgentOverride
+type Selection struct {
+	ResolvedOverride
 	Selection    agentidentity.Selection
 	CatalogError string
 	Err          error
+}
+
+type SelectionRequest struct {
+	Issue       connector.Issue
+	Execution   any
+	Resume      bool
+	ResumeState store.AgentResumeState
 }
 
 type IssueConfigurationError struct {
@@ -71,59 +114,41 @@ func (e *IssueConfigurationError) Error() string {
 	return fmt.Sprintf("agent override rejected: %s: %s", e.Field, e.Reason)
 }
 
-func hasResumeIdentity(req RunRequest) bool {
-	return req.RetryMode == RetryModeResume && !agentResumeStateEmpty(req.ResumeState) && !req.ResumeState.RuntimeIdentity.IsZero()
-}
-
-func (r agentRuntime) selectRequestBackend(req RunRequest, ctx selector.Context, role string) (RouteSelection, AgentBackend, config.AgentBackend, error) {
-	if !hasResumeIdentity(req) {
-		return r.selectBackendForRole(req.Issue, ctx, role)
-	}
-	identity := req.ResumeState.RuntimeIdentity
-	backend, ok := r.backends[identity.BackendID]
-	backendConfig := r.backendConfigs[identity.BackendID]
-	if !ok || backendConfig.Kind != identity.BackendKind {
-		return RouteSelection{}, nil, config.AgentBackend{}, errors.New("resumed agent backend is no longer configured; restore the established backend or start a fresh attempt")
-	}
-	model := effectiveModel("", identity.RequestedModel.Value, identity.ResolvedModel.Value)
-	return RouteSelection{BackendID: identity.BackendID, Model: model, RouteName: identity.Route}, backend, backendConfig, nil
-}
-
-func resolveRequestAgentSelection(ctx context.Context, req RunRequest, process AgentProcessRequest, baseModel, role string, cfg config.Config, backendConfig config.AgentBackend, backend AgentBackend) agentSelection {
+func ResolveRequestAgentSelection[P any](ctx context.Context, req SelectionRequest, process P, baseModel, role string, cfg config.Config, backendConfig config.AgentBackend, backend any) Selection {
 	current := attemptSelectionFromContext(ctx)
 	if current != nil && req.Execution != nil && current.execution == req.Execution && current.role == role {
 		return current.selection
 	}
-	selected := resolveAttemptAgentSelection(ctx, req, process, baseModel, role, cfg, backendConfig, backend)
+	selected := ResolveAttemptAgentSelection(ctx, req, process, baseModel, role, cfg, backendConfig, backend)
 	if current != nil && req.Execution != nil && selected.Err == nil {
 		if selected.Effort == "" {
-			_, _, selected.Effort = agentTurnIdentityOptions(backendConfig)
+			_, _, selected.Effort = AgentTurnIdentityOptions(backendConfig)
 		}
 		*current = attemptAgentSelection{execution: req.Execution, role: role, selection: selected}
 	}
 	return selected
 }
 
-func resolveAttemptAgentSelection(ctx context.Context, req RunRequest, process AgentProcessRequest, baseModel, role string, cfg config.Config, backendConfig config.AgentBackend, backend AgentBackend) agentSelection {
-	backend = capacitySelectionBackend(req, role, backend)
-	if hasResumeIdentity(req) {
+func ResolveAttemptAgentSelection[P any](ctx context.Context, req SelectionRequest, process P, baseModel, role string, cfg config.Config, backendConfig config.AgentBackend, backend any) Selection {
+	backend = capacitySelectionBackend[P](req.Execution, role, backend)
+	if HasResumeIdentity(req.Resume, req.ResumeState) {
 		identity := req.ResumeState.RuntimeIdentity
-		model := effectiveModel("", identity.RequestedModel.Value, identity.ResolvedModel.Value)
+		model := EffectiveModel("", identity.RequestedModel.Value, identity.ResolvedModel.Value)
 		if req.Execution != nil {
-			result := resolveAgentSelection(ctx, req.Issue, process, model, role, cfg, backendConfig, backend)
+			result := ResolveAgentSelection(ctx, req.Issue, process, model, role, cfg, backendConfig, backend)
 			projectEffort, _ := cfg.Agent.Effort.Resolve(role)
-			_, _, backendEffort := agentTurnIdentityOptions(backendConfig)
+			_, _, backendEffort := AgentTurnIdentityOptions(backendConfig)
 			if result.Effort == "" && result.Model == model && projectEffort == "" && backendEffort == "" && len(result.Rejections) == 0 && result.Err == nil {
 				result.Effort = identity.ReasoningEffort.Value
 			}
 			return result
 		}
-		result := agentSelection{resolvedAgentOverride: resolvedAgentOverride{Model: model, Effort: identity.ReasoningEffort.Value}, Selection: identity.Selection}
+		result := Selection{ResolvedOverride: ResolvedOverride{Model: model, Effort: identity.ReasoningEffort.Value}, Selection: identity.Selection}
 		policy := cfg.EffectiveModelSelection()
-		if !modelSelectionAppliesToBackend(policy, role, backendConfig.Kind) {
+		if !ModelSelectionAppliesToBackend(policy, role, backendConfig.Kind) {
 			return result
 		}
-		override, rejections, err := selectionIssueOverride(req.Issue, role)
+		override, rejections, err := SelectionIssueOverride(req.Issue, role)
 		result.Rejections = rejections
 		if err != nil {
 			return result.rejectIssue("block", "", err.Error())
@@ -147,7 +172,7 @@ func resolveAttemptAgentSelection(ctx context.Context, req RunRequest, process A
 		if result.Effort == identity.ReasoningEffort.Value {
 			return result
 		}
-		provider, ok := backend.(AgentModelCatalogProvider)
+		provider, ok := backend.(ModelCatalogProvider[P])
 		if !ok {
 			return result.reject("effort", result.Effort, "changed resume effort requires a backend model catalog")
 		}
@@ -156,46 +181,94 @@ func resolveAttemptAgentSelection(ctx context.Context, req RunRequest, process A
 			result.Err = fmt.Errorf("changed resume effort validation: model catalog unavailable: %w", err)
 			return result
 		}
-		selected, ok := findAgentModel(models, model)
+		selected, ok := FindAgentModel(models, model)
 		if !ok {
 			return result.reject("model", model, "resumed model is unavailable while validating changed effort")
 		}
-		if effort, ok := supportedAgentEffort(selected, result.Effort); ok {
+		if effort, ok := SupportedAgentEffort(selected, result.Effort); ok {
 			result.Effort = effort
 		} else {
 			return result.reject("effort", result.Effort, "changed resume effort is unsupported by the resumed model")
 		}
 		return result
 	}
-	return resolveAgentSelection(ctx, req.Issue, process, baseModel, role, cfg, backendConfig, backend)
+	return ResolveAgentSelection(ctx, req.Issue, process, baseModel, role, cfg, backendConfig, backend)
 }
 
-func modelSelectionAppliesToBackend(policy config.ModelSelection, role string, backendKind string) bool {
+type providerCapacityExecution interface {
+	ProviderCapacity() *providercapacity.Reservation
+}
+
+func capacitySelectionBackend[P any](execution any, role string, backend any) any {
+	owner, ok := execution.(providerCapacityExecution)
+	if !ok {
+		return backend
+	}
+	reservation := owner.ProviderCapacity()
+	if reservation == nil || reservation.Role != role {
+		return backend
+	}
+	provider, ok := backend.(ModelCatalogProvider[P])
+	if !ok {
+		return backend
+	}
+	catalog := &capacityModelCatalog[P]{provider: provider, models: reservation.Report.Models}
+	if defaults, ok := backend.(DefaultModelProvider[P]); ok {
+		return &capacityDefaultModelCatalog[P]{capacityModelCatalog: catalog, DefaultModelProvider: defaults}
+	}
+	return catalog
+}
+
+type capacityModelCatalog[P any] struct {
+	provider ModelCatalogProvider[P]
+	models   []string
+}
+
+func (c *capacityModelCatalog[P]) ListModels(ctx context.Context, process P) ([]AgentModel, error) {
+	models, err := c.provider.ListModels(ctx, process)
+	if err != nil {
+		return nil, err
+	}
+	available := make([]AgentModel, 0, len(models))
+	for _, model := range models {
+		if slices.Contains(c.models, CanonicalAgentModel(model, model.ID)) {
+			available = append(available, model)
+		}
+	}
+	return available, nil
+}
+
+type capacityDefaultModelCatalog[P any] struct {
+	*capacityModelCatalog[P]
+	DefaultModelProvider[P]
+}
+
+func ModelSelectionAppliesToBackend(policy config.ModelSelection, role string, backendKind string) bool {
 	if !policy.Active() {
 		return false
 	}
-	if stage, ok := policy.Stages[normalizeRole(role)]; ok && stage.Backend != nil && strings.TrimSpace(*stage.Backend) != "" {
+	if stage, ok := policy.Stages[dispatchctl.NormalizeRole(role)]; ok && stage.Backend != nil && strings.TrimSpace(*stage.Backend) != "" {
 		return true
 	}
 	return policy.BackendKinds != nil && slices.Contains(*policy.BackendKinds, backendKind)
 }
 
-func resolveAgentSelection(ctx context.Context, issue connector.Issue, process AgentProcessRequest, baseModel, role string, cfg config.Config, backendConfig config.AgentBackend, backend AgentBackend) agentSelection {
+func ResolveAgentSelection[P any](ctx context.Context, issue connector.Issue, process P, baseModel, role string, cfg config.Config, backendConfig config.AgentBackend, backend any) Selection {
 	policy := cfg.EffectiveModelSelection()
 	projectEffort, field := cfg.Agent.Effort.Resolve(role)
-	if !modelSelectionAppliesToBackend(policy, role, backendConfig.Kind) {
-		resolved, err := resolveAgentOverride(ctx, issue, process, baseModel, role, agentEffortCandidate{Field: field, Effort: projectEffort}, backend)
-		return agentSelection{resolvedAgentOverride: resolved, Err: err}
+	if !ModelSelectionAppliesToBackend(policy, role, backendConfig.Kind) {
+		resolved, err := ResolveAgentOverride(ctx, issue, process, baseModel, role, EffortCandidate{Field: field, Effort: projectEffort}, backend)
+		return Selection{ResolvedOverride: resolved, Err: err}
 	}
-	override, rejections, err := selectionIssueOverride(issue, role)
+	override, rejections, err := SelectionIssueOverride(issue, role)
 	if err != nil {
-		return (agentSelection{}).rejectIssue("block", "", err.Error())
+		return (Selection{}).rejectIssue("block", "", err.Error())
 	}
-	result := configuredOverrideSelection(issue, baseModel, role, cfg, backendConfig, override)
+	result := ConfiguredOverrideSelection(issue, baseModel, role, cfg, backendConfig, override)
 	result.Rejections = rejections
 	explicitModel, _ := override.ModelForRole(role)
 	automaticModel := strings.TrimSpace(baseModel) == "" && explicitModel == ""
-	provider, ok := backend.(AgentModelCatalogProvider)
+	provider, ok := backend.(ModelCatalogProvider[P])
 	if !ok {
 		return result
 	}
@@ -208,28 +281,28 @@ func resolveAgentSelection(ctx context.Context, issue connector.Issue, process A
 			return result
 		}
 		result.Model = policy.Model("normal")
-		result.Selection.ModelSource = selectionSource(policy, "normal_model", "")
+		result.Selection.ModelSource = SelectionSource(policy, "normal_model", "")
 		result.Selection.FallbackReason = "automatic model selection: model catalog unavailable: " + result.CatalogError
 		return result
 	}
 	for {
-		result = configuredOverrideSelection(issue, baseModel, role, cfg, backendConfig, override)
+		result = ConfiguredOverrideSelection(issue, baseModel, role, cfg, backendConfig, override)
 		result.Rejections = rejections
 		explicitModel, modelField := override.ModelForRole(role)
 		explicitEffort, effortField := override.EffortForRole(role)
 		if explicitEffort == "" {
 			explicitEffort, effortField = override.Effort, "effort"
 		}
-		model, available := availableSelectionModel(models, result.Model)
+		model, available := AvailableSelectionModel(models, result.Model)
 		if !available && explicitModel != "" {
 			accepted := make([]string, 0, len(models))
 			for _, candidate := range models {
 				if strings.TrimSpace(candidate.Upgrade) == "" {
-					accepted = append(accepted, canonicalAgentModel(candidate, ""))
+					accepted = append(accepted, CanonicalAgentModel(candidate, ""))
 				}
 			}
 			rejections = append(rejections, AgentOverrideRejection{Field: modelField, Value: explicitModel, Reason: fmt.Sprintf("model %q is unavailable or retired; available models: %s", explicitModel, strings.Join(accepted, ", "))})
-			override = clearAgentOverrideField(override, modelField)
+			override = ClearAgentOverrideField(override, modelField)
 			continue
 		}
 		if !available && strings.TrimSpace(baseModel) != "" {
@@ -238,7 +311,7 @@ func resolveAgentSelection(ctx context.Context, issue connector.Issue, process A
 		}
 		if !available && policy.Unavailable != nil && *policy.Unavailable == "fallback" && policy.FallbackOrder != nil {
 			for _, candidate := range *policy.FallbackOrder {
-				if fallback, ok := availableSelectionModel(models, policy.Model(candidate)); ok {
+				if fallback, ok := AvailableSelectionModel(models, policy.Model(candidate)); ok {
 					model, available = fallback, true
 					result.Selection.FallbackReason = "automatic model unavailable or retired"
 					break
@@ -249,8 +322,8 @@ func resolveAgentSelection(ctx context.Context, issue connector.Issue, process A
 			result.Err = errors.New("automatic model selection: no configured model is available; update agents.model_selection models or fallback_order after checking the backend catalog")
 			return result
 		}
-		result.Model = canonicalAgentModel(model, result.Model)
-		if effort, ok := supportedAgentEffort(model, result.Effort); ok {
+		result.Model = CanonicalAgentModel(model, result.Model)
+		if effort, ok := SupportedAgentEffort(model, result.Effort); ok {
 			result.Effort = effort
 			return result
 		}
@@ -258,27 +331,25 @@ func resolveAgentSelection(ctx context.Context, issue connector.Issue, process A
 			result.Err = fmt.Errorf("automatic model selection: effort default %q is unsupported by model %q; configure a supported effort", result.Effort, result.Model)
 			return result
 		}
-		rejections = append(rejections, AgentOverrideRejection{Field: effortField, Value: explicitEffort, Reason: unsupportedAgentEffortReason(model, explicitEffort)})
-		override = clearAgentOverrideField(override, effortField)
+		rejections = append(rejections, AgentOverrideRejection{Field: effortField, Value: explicitEffort, Reason: UnsupportedAgentEffortReason(model, explicitEffort)})
+		override = ClearAgentOverrideField(override, effortField)
 	}
 }
 
-// configuredAutomaticSelection chooses requested model and effort without launching a
-// backend. Availability and effort support are validated in the attempt workspace.
-func configuredAutomaticSelection(issue connector.Issue, baseModel, role string, cfg config.Config, backendConfig config.AgentBackend) agentSelection {
-	override, rejections, err := selectionIssueOverride(issue, role)
+func ConfiguredAutomaticSelection(issue connector.Issue, baseModel, role string, cfg config.Config, backendConfig config.AgentBackend) Selection {
+	override, rejections, err := SelectionIssueOverride(issue, role)
 	if err != nil {
-		return (agentSelection{}).rejectIssue("block", "", err.Error())
+		return (Selection{}).rejectIssue("block", "", err.Error())
 	}
-	result := configuredOverrideSelection(issue, baseModel, role, cfg, backendConfig, override)
+	result := ConfiguredOverrideSelection(issue, baseModel, role, cfg, backendConfig, override)
 	result.Rejections = rejections
 	return result
 }
 
-func configuredOverrideSelection(issue connector.Issue, baseModel, role string, cfg config.Config, backendConfig config.AgentBackend, override agentoverride.Override) agentSelection {
+func ConfiguredOverrideSelection(issue connector.Issue, baseModel, role string, cfg config.Config, backendConfig config.AgentBackend, override agentoverride.Override) Selection {
 	policy := cfg.EffectiveModelSelection()
 	projectEffort, field := cfg.Agent.Effort.Resolve(role)
-	result := agentSelection{Selection: agentidentity.Selection{Policy: "automatic", PolicySource: policy.Sources["enabled"]}}
+	result := Selection{Selection: agentidentity.Selection{Policy: "automatic", PolicySource: policy.Sources["enabled"]}}
 	if policy.Preset != nil && *policy.Preset != "" {
 		result.Selection.Policy = *policy.Preset
 	}
@@ -308,7 +379,7 @@ func configuredOverrideSelection(issue connector.Issue, baseModel, role string, 
 			result.Selection.ModelSource = "stages." + role + ".model"
 		}
 		result.Model = policy.Model(selectionValue(model))
-		result.Selection.ModelSource = selectionSource(policy, result.Selection.ModelSource, selectionValue(model))
+		result.Selection.ModelSource = SelectionSource(policy, result.Selection.ModelSource, selectionValue(model))
 	}
 	result.Effort = explicitEffort
 	result.Selection.EffortSource = "issue." + effortField
@@ -317,15 +388,15 @@ func configuredOverrideSelection(issue connector.Issue, baseModel, role string, 
 		result.Selection.EffortSource = field
 	}
 	if result.Effort == "" {
-		_, _, result.Effort = agentTurnIdentityOptions(backendConfig)
+		_, _, result.Effort = AgentTurnIdentityOptions(backendConfig)
 		result.Selection.EffortSource = "backend"
 	}
 	if result.Effort == "" {
 		result.Effort = selectionValue(defaults.Effort)
-		result.Selection.EffortSource = selectionSource(policy, "levels."+level+".effort", "")
+		result.Selection.EffortSource = SelectionSource(policy, "levels."+level+".effort", "")
 		if stage.Effort != nil && *stage.Effort != "" {
 			result.Effort = *stage.Effort
-			result.Selection.EffortSource = selectionSource(policy, "stages."+role+".effort", "")
+			result.Selection.EffortSource = SelectionSource(policy, "stages."+role+".effort", "")
 		}
 	}
 	result = boundSelectionEffort(result, policy, level, role)
@@ -343,8 +414,6 @@ func normalModelFallbackConfigured(policy config.ModelSelection) bool {
 	})
 }
 
-// CatalogErrorDiagnostic returns a bounded operator-facing catalog error that
-// omits backend response bodies when the backend exposes a separate message.
 func CatalogErrorDiagnostic(err error) string {
 	const maxDiagnosticBytes = 512
 	parts := catalogErrorDiagnosticParts(err)
@@ -413,19 +482,19 @@ func boundCatalogErrorDiagnostic(message string, maxBytes int) string {
 	return message[:end] + "..."
 }
 
-func (s agentSelection) reject(field, value, reason string) agentSelection {
+func (s Selection) reject(field, value, reason string) Selection {
 	s.Rejections = append(s.Rejections, AgentOverrideRejection{Field: field, Value: value, Reason: reason})
 	s.Err = fmt.Errorf("agent override rejected: %s: %s", field, reason)
 	return s
 }
 
-func (s agentSelection) rejectIssue(field, value, reason string) agentSelection {
+func (s Selection) rejectIssue(field, value, reason string) Selection {
 	s = s.reject(field, value, reason)
 	s.Err = &IssueConfigurationError{Field: field, Reason: reason}
 	return s
 }
 
-func boundSelectionEffort(result agentSelection, policy config.ModelSelection, level, role string) agentSelection {
+func boundSelectionEffort(result Selection, policy config.ModelSelection, level, role string) Selection {
 	result.Selection.EffortClampedFrom = ""
 	limit := selectionValue(policy.Levels[level].Effort)
 	if stage := policy.Stages[role]; selectionValue(stage.Effort) != "" {
@@ -454,15 +523,15 @@ func selectionValue(value *string) string {
 	return strings.TrimSpace(*value)
 }
 
-func availableSelectionModel(models []AgentModel, name string) (AgentModel, bool) {
+func AvailableSelectionModel(models []AgentModel, name string) (AgentModel, bool) {
 	if strings.TrimSpace(name) == "" {
 		return AgentModel{}, false
 	}
-	model, found := findAgentModel(models, name)
+	model, found := FindAgentModel(models, name)
 	return model, found && strings.TrimSpace(model.Upgrade) == ""
 }
 
-func selectionSource(policy config.ModelSelection, field, model string) string {
+func SelectionSource(policy config.ModelSelection, field, model string) string {
 	if model == "normal" || model == "complex" {
 		field = model + "_model"
 	}
@@ -501,9 +570,7 @@ func selectionComplexity(policy config.ModelSelection, issue connector.Issue, ro
 	return level, "default_complexity"
 }
 
-// Unknown effort words cannot influence policy selection, including catalog-outage
-// fallback and resumed attempts. Model-specific support is checked with the catalog.
-func selectionIssueOverride(issue connector.Issue, role string) (agentoverride.Override, []AgentOverrideRejection, error) {
+func SelectionIssueOverride(issue connector.Issue, role string) (agentoverride.Override, []AgentOverrideRejection, error) {
 	override, _, err := agentoverride.FromIssueBody(issue.Description)
 	if err != nil {
 		return override, nil, err
@@ -518,6 +585,6 @@ func selectionIssueOverride(issue connector.Issue, role string) (agentoverride.O
 			return override, rejections, nil
 		}
 		rejections = append(rejections, AgentOverrideRejection{Field: field, Value: effort, Reason: fmt.Sprintf("effort %q is not one of low, medium, high, xhigh, max", effort)})
-		override = clearAgentOverrideField(override, field)
+		override = ClearAgentOverrideField(override, field)
 	}
 }

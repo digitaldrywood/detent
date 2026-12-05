@@ -1,4 +1,4 @@
-package runner
+package agentselect
 
 import (
 	"context"
@@ -7,7 +7,12 @@ import (
 	"testing"
 
 	"github.com/digitaldrywood/detent/internal/connector"
+	"github.com/digitaldrywood/detent/internal/runner/dispatchctl"
 )
+
+type testProcessRequest struct {
+	Workspace string
+}
 
 func TestResolveAgentOverride(t *testing.T) {
 	t.Parallel()
@@ -20,7 +25,7 @@ func TestResolveAgentOverride(t *testing.T) {
 		defaultModelErr   error
 		baseModel         string
 		role              string
-		projectEffort     agentEffortCandidate
+		projectEffort     EffortCandidate
 		wantModel         string
 		wantEffort        string
 		wantRejectedField string
@@ -62,8 +67,8 @@ func TestResolveAgentOverride(t *testing.T) {
 			name:             "issue role effort wins",
 			issue:            connector.Issue{Description: "```detent-agent\nschema: 1\neffort: high\nmerge:\n  effort: low\n```"},
 			baseModel:        "gpt-default",
-			role:             RoleMerge,
-			projectEffort:    agentEffortCandidate{Field: "agent.effort.merge", Effort: "high"},
+			role:             dispatchctl.RoleMerge,
+			projectEffort:    EffortCandidate{Field: "agent.effort.merge", Effort: "high"},
 			wantModel:        "gpt-default",
 			wantEffort:       "low",
 			wantCatalogCalls: 1,
@@ -72,8 +77,8 @@ func TestResolveAgentOverride(t *testing.T) {
 			name:             "issue effort wins over project role effort",
 			issue:            connector.Issue{Description: "```detent-agent\nschema: 1\neffort: high\n```"},
 			baseModel:        "gpt-default",
-			role:             RoleMerge,
-			projectEffort:    agentEffortCandidate{Field: "agent.effort.merge", Effort: "low"},
+			role:             dispatchctl.RoleMerge,
+			projectEffort:    EffortCandidate{Field: "agent.effort.merge", Effort: "low"},
 			wantModel:        "gpt-default",
 			wantEffort:       "high",
 			wantCatalogCalls: 1,
@@ -82,8 +87,8 @@ func TestResolveAgentOverride(t *testing.T) {
 			name:             "project role effort wins over backend default",
 			issue:            connector.Issue{Description: "Ship it."},
 			baseModel:        "gpt-default",
-			role:             RoleMerge,
-			projectEffort:    agentEffortCandidate{Field: "agent.effort.merge", Effort: "low"},
+			role:             dispatchctl.RoleMerge,
+			projectEffort:    EffortCandidate{Field: "agent.effort.merge", Effort: "low"},
 			wantModel:        "gpt-default",
 			wantEffort:       "low",
 			wantCatalogCalls: 1,
@@ -92,7 +97,7 @@ func TestResolveAgentOverride(t *testing.T) {
 			name:              "invalid role effort falls back to issue effort",
 			issue:             connector.Issue{Description: "```detent-agent\nschema: 1\neffort: high\nmerge:\n  effort: impossible\n```"},
 			baseModel:         "gpt-default",
-			role:              RoleMerge,
+			role:              dispatchctl.RoleMerge,
 			wantModel:         "gpt-default",
 			wantEffort:        "high",
 			wantRejectedField: "merge.effort",
@@ -145,7 +150,7 @@ func TestResolveAgentOverride(t *testing.T) {
 			issue:            connector.Issue{Description: "```detent-agent\nschema: 1\nunknown: value\n```"},
 			catalogErr:       errors.New("offline"),
 			baseModel:        "gpt-default",
-			projectEffort:    agentEffortCandidate{Field: "agent.effort.code", Effort: "high"},
+			projectEffort:    EffortCandidate{Field: "agent.effort.code", Effort: "high"},
 			wantModel:        "gpt-default",
 			wantError:        "offline",
 			wantCatalogCalls: 1,
@@ -183,17 +188,17 @@ func TestResolveAgentOverride(t *testing.T) {
 			}
 			role := tt.role
 			if role == "" {
-				role = RoleCode
+				role = dispatchctl.RoleCode
 			}
-			got, err := resolveAgentOverride(context.Background(), tt.issue, AgentProcessRequest{Workspace: "/tmp/workspace"}, tt.baseModel, role, tt.projectEffort, backend)
+			got, err := ResolveAgentOverride(context.Background(), tt.issue, testProcessRequest{Workspace: "/tmp/workspace"}, tt.baseModel, role, tt.projectEffort, backend)
 			if tt.wantError == "" && err != nil {
-				t.Fatalf("resolveAgentOverride() error = %v", err)
+				t.Fatalf("ResolveAgentOverride() error = %v", err)
 			}
 			if tt.wantError != "" && (err == nil || !strings.Contains(err.Error(), tt.wantError)) {
-				t.Fatalf("resolveAgentOverride() error = %v, want containing %q", err, tt.wantError)
+				t.Fatalf("ResolveAgentOverride() error = %v, want containing %q", err, tt.wantError)
 			}
 			if tt.catalogErr != nil && !errors.Is(err, tt.catalogErr) {
-				t.Fatalf("resolveAgentOverride() error = %v, want wrapping %v", err, tt.catalogErr)
+				t.Fatalf("ResolveAgentOverride() error = %v, want wrapping %v", err, tt.catalogErr)
 			}
 			if got.Model != tt.wantModel || got.Effort != tt.wantEffort {
 				t.Fatalf("resolved override = %#v, want model %q effort %q", got, tt.wantModel, tt.wantEffort)
@@ -242,17 +247,17 @@ func TestResolveAgentOverrideAppliesProjectEffortWithoutCatalog(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			got, err := resolveAgentOverride(
+			got, err := ResolveAgentOverride(
 				context.Background(),
 				tt.issue,
-				AgentProcessRequest{Workspace: "/tmp/workspace"},
+				testProcessRequest{Workspace: "/tmp/workspace"},
 				"",
-				RoleMerge,
-				agentEffortCandidate{Field: "agent.effort.merge", Effort: tt.projectEffort},
+				dispatchctl.RoleMerge,
+				EffortCandidate{Field: "agent.effort.merge", Effort: tt.projectEffort},
 				nonCatalogAgentBackend{},
 			)
 			if err != nil {
-				t.Fatalf("resolveAgentOverride() error = %v", err)
+				t.Fatalf("ResolveAgentOverride() error = %v", err)
 			}
 			if got.Effort != tt.wantEffort {
 				t.Fatalf("Effort = %q, want %q", got.Effort, tt.wantEffort)
@@ -272,10 +277,6 @@ func TestResolveAgentOverrideAppliesProjectEffortWithoutCatalog(t *testing.T) {
 
 type nonCatalogAgentBackend struct{}
 
-func (nonCatalogAgentBackend) RunTurn(context.Context, AgentTurnRequest, AgentUpdateHandler) (AgentTurnResult, error) {
-	return AgentTurnResult{}, nil
-}
-
 type catalogAgentBackend struct {
 	models          []AgentModel
 	err             error
@@ -285,16 +286,12 @@ type catalogAgentBackend struct {
 	defaultCalls    int
 }
 
-func (*catalogAgentBackend) RunTurn(context.Context, AgentTurnRequest, AgentUpdateHandler) (AgentTurnResult, error) {
-	return AgentTurnResult{}, nil
-}
-
-func (b *catalogAgentBackend) ListModels(context.Context, AgentProcessRequest) ([]AgentModel, error) {
+func (b *catalogAgentBackend) ListModels(context.Context, testProcessRequest) ([]AgentModel, error) {
 	b.calls++
 	return b.models, b.err
 }
 
-func (b *catalogAgentBackend) DefaultModel(_ context.Context, process AgentProcessRequest) (string, error) {
+func (b *catalogAgentBackend) DefaultModel(_ context.Context, process testProcessRequest) (string, error) {
 	b.defaultCalls++
 	if process.Workspace != "/tmp/workspace" {
 		return "", errors.New("unexpected workspace")

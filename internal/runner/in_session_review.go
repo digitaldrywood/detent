@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/gate"
+	"github.com/digitaldrywood/detent/internal/runner/agentselect"
 	"github.com/digitaldrywood/detent/internal/runner/remotecheck"
 	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
 	"github.com/digitaldrywood/detent/internal/runtimeoutput"
@@ -93,18 +94,18 @@ func (r *Runner) handleRequestReview(ctx context.Context, req *RunRequest, call 
 
 	workflow, runtime, _, _ := r.runtimeSnapshot()
 	selectorCtx := runworkspace.SelectorContext(req.SelectorContext, workflow)
-	selection, backend, backendCfg, err := runtime.selectBackendForRole(req.Issue, selectorCtx, RoleReview)
+	selection, backend, backendCfg, err := agentselect.SelectBackendForRole(runtime.backendSet(), req.Issue, selectorCtx, RoleReview)
 	if err != nil {
 		return AgentToolResult{Content: fmt.Sprintf("select review backend: %v", err), Success: false}, nil
 	}
 	processReq := AgentProcessRequest{Workspace: workspacePath}
-	baseModel := effectiveModel("", selection.Model, runtime.defaultModelForSelection(RoleReview, selection))
-	agentSel := resolveAgentSelection(ctx, req.Issue, processReq, baseModel, RoleReview, workflow.Config, backendCfg, backend)
+	baseModel := agentselect.EffectiveModel("", selection.Model, agentselect.DefaultModelForSelection(runtime.router, RoleReview, selection))
+	agentSel := agentselect.ResolveAgentSelection(ctx, req.Issue, processReq, baseModel, RoleReview, workflow.Config, backendCfg, backend)
 	if agentSel.Err != nil {
 		return AgentToolResult{Content: fmt.Sprintf("resolve review model: %v", agentSel.Err), Success: false}, nil
 	}
-	model := effectiveModel("", agentSel.Model, baseModel)
-	modelProvider, serviceTier, effort := agentTurnIdentityOptions(backendCfg)
+	model := agentselect.EffectiveModel("", agentSel.Model, baseModel)
+	modelProvider, serviceTier, effort := agentselect.AgentTurnIdentityOptions(backendCfg)
 	if agentSel.Effort != "" {
 		effort = agentSel.Effort
 	}
@@ -133,7 +134,7 @@ func (r *Runner) handleRequestReview(ctx context.Context, req *RunRequest, call 
 
 	// Antigravity cannot enforce ReadOnly mode; the standalone snapshot has no .git directory
 	// and is deleted immediately after the turn, protecting the caller's workspace and Git refs.
-	readOnly := backendSupportsReadOnly(backendCfg)
+	readOnly := agentselect.BackendSupportsReadOnly(backendCfg)
 	reviewText, err := r.generateTextTurn(reviewCtx, backend, AgentTurnRequest{
 		Workspace:       snapshotDir,
 		TempDir:         os.TempDir(),
@@ -461,7 +462,7 @@ func (r *Runner) runRemoteValidationCommand(ctx context.Context, info workspace.
 		return gate.CommandResult{}, fmt.Errorf("remote validation gate instance failure: %s", redactedOutput)
 	}
 	if !job.ReusedReceipt && !strings.HasPrefix(strings.TrimSpace(job.ClaimedByRunnerID), "runner_") {
-		return gate.CommandResult{}, fmt.Errorf("remote validation gate completed without an enrolled runner identity")
+		return gate.CommandResult{}, errors.New("remote validation gate completed without an enrolled runner identity")
 	}
 	exitCode := 1
 	if job.ExitCode != nil {

@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/runner/agentselect"
 	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
 
 	"github.com/digitaldrywood/detent/internal/agentidentity"
@@ -607,7 +608,7 @@ Prompt
 		t.Fatalf("ParseWorkflow() error = %v", err)
 	}
 	backend := workflow.Config.AgentBackendConfigs()[0]
-	identity := configuredRuntimeIdentity(RouteSelection{BackendID: "claude-local", RouteName: "local"}, backend, RoleCode, "fable", time.Time{})
+	identity := agentselect.ConfiguredRuntimeIdentity(RouteSelection{BackendID: "claude-local", RouteName: "local"}, backend, RoleCode, "fable", time.Time{})
 	if identity.Provider != (agentidentity.Value{Value: "ollama", Provenance: agentidentity.ProvenanceConfigured}) {
 		t.Fatalf("Provider = %#v, want configured ollama", identity.Provider)
 	}
@@ -617,7 +618,7 @@ Prompt
 	if identity.ReasoningEffort != (agentidentity.Value{Value: "high", Provenance: agentidentity.ProvenanceConfigured}) {
 		t.Fatalf("ReasoningEffort = %#v, want configured high", identity.ReasoningEffort)
 	}
-	_, _, effort := agentTurnIdentityOptions(backend)
+	_, _, effort := agentselect.AgentTurnIdentityOptions(backend)
 	if effort != "high" {
 		t.Fatalf("turn effort = %q, want high", effort)
 	}

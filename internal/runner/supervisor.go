@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/backendcapacity"
+	"github.com/digitaldrywood/detent/internal/runner/agentselect"
 	"github.com/digitaldrywood/detent/internal/telemetry"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -252,7 +253,7 @@ func (s *Supervisor) Run(ctx context.Context, request RunRequest) (completion Co
 
 	var result RunResult
 	var err error
-	ctx = context.WithValue(ctx, attemptAgentSelectionKey{}, &attemptAgentSelection{})
+	ctx = agentselect.WithAttemptSelection(ctx)
 	if request.PrepareRun != nil {
 		prepare := request.PrepareRun
 		request.PrepareRun = nil

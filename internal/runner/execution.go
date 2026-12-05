@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/runner/agentselect"
 	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
 
 	"github.com/digitaldrywood/detent/internal/artifact"
@@ -610,7 +611,7 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 		if outcome == "succeeded" {
 			workflow, runtime, _, _ := r.runtimeSnapshot()
 			role := req.executionRole()
-			_, _, backend, routeErr := runtime.selectRequestBackend(req, runworkspace.SelectorContext(req.SelectorContext, workflow), role)
+			_, _, backend, routeErr := agentselect.SelectRequestBackend(runtime.backendSet(), req.selectionRequest(), runworkspace.SelectorContext(req.SelectorContext, workflow), role)
 			if routeErr != nil {
 				runErr = errors.Join(runErr, routeErr)
 				outcome = "failed"
@@ -1254,7 +1255,7 @@ func (r *Runner) lookupNativeResumeState(ctx context.Context, req RunRequest, ru
 	identity := previous.Identity
 	model := identity.Model
 	if previous.Runtime != nil {
-		model = effectiveModel(previous.Runtime.Identity.RequestedModel.Value, previous.Runtime.Identity.ResolvedModel.Value, model)
+		model = agentselect.EffectiveModel(previous.Runtime.Identity.RequestedModel.Value, previous.Runtime.Identity.ResolvedModel.Value, model)
 	}
 	state, err := resumeStore.LatestAgentResumeState(ctx, store.AgentResumeLookup{
 		NativeAttemptID:  previous.AttemptID,
@@ -1277,7 +1278,7 @@ func (r *Runner) lookupNativeResumeState(ctx context.Context, req RunRequest, ru
 	if capacity, ok := req.Execution.(ProviderCapacityExecution); ok && req.RecoveryAttemptID == 0 && !state.RuntimeIdentity.IsZero() {
 		reserved := capacity.ProviderCapacity()
 		saved := state.RuntimeIdentity
-		savedModel := effectiveModel(saved.RequestedModel.Value, saved.ResolvedModel.Value, model)
+		savedModel := agentselect.EffectiveModel(saved.RequestedModel.Value, saved.ResolvedModel.Value, model)
 		if reserved != nil && (reserved.Role != state.AgentRole || reserved.Backend != saved.BackendID || reserved.Model != savedModel) {
 			return store.AgentResumeState{}, nil
 		}
@@ -1589,7 +1590,7 @@ func (r *Runner) validateNativeChange(ctx context.Context, req RunRequest) (err 
 	if !cfg.Enabled {
 		return nil
 	}
-	_, _, backend, routeErr := runtime.selectBackendForRole(req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), RoleValidator)
+	_, _, backend, routeErr := agentselect.SelectBackendForRole(runtime.backendSet(), req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), RoleValidator)
 	ctx, cancel := r.finalizationContext(ctx, r.nativeWorkTimeout(workflow.Config, backend, durationFromMillis(cfg.TurnTimeoutMS)), NewCancellationCause(context.DeadlineExceeded, "runner.finalization"))
 	defer cancel()
 	input, err := execution.ValidatorVersion(ctx)
@@ -1663,7 +1664,7 @@ func (r *Runner) reviewNativeChange(ctx context.Context, req RunRequest) (approv
 	if !ok {
 		return false, errors.New("required native implementation review producer is unavailable")
 	}
-	_, _, backend, routeErr := runtime.selectBackendForRole(req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), RoleReview)
+	_, _, backend, routeErr := agentselect.SelectBackendForRole(runtime.backendSet(), req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), RoleReview)
 	ctx, cancel := r.finalizationContext(ctx, r.nativeWorkTimeout(workflow.Config, backend, 0), NewCancellationCause(context.DeadlineExceeded, "runner.finalization"))
 	defer cancel()
 	input, err := execution.ReviewVersion(ctx)
