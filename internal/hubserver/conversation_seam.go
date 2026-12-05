@@ -96,7 +96,7 @@ func (s *Service) conversationDeps() conversations.Deps {
 		Logger:        s.config.Logger,
 		Contents:      s.conversationContents,
 		NewCoordinator: func(service *conversationService) conversationCoordinator {
-			return newConversationCoordinator(s, service)
+			return newConversationCoordinator(s.coordinatorDeps(), service)
 		},
 		NewControls:     conversations.NewControlRouter,
 		NewControlTimer: s.config.Deps().NewConversationControlTimer,

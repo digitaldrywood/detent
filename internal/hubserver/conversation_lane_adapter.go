@@ -449,11 +449,20 @@ var decodeCoordinatorArguments = coordinator.DecodeArguments
 var escapeCoordinatorData = coordinator.EscapeData
 
 func (t *coordinatorToolset) workflowTool(ctx context.Context, record conversationRecord, call runner.AgentToolCall) (any, error) {
-	return coordinator.PreviewWorkflow(ctx, record, call, t.workflowPreviewDeps())
+	deps := t.coordinator.deps.WorkflowPreview
+	deps.ProposalDeps = t.proposalDeps()
+	return coordinator.PreviewWorkflow(ctx, record, call, deps)
 }
 
 func (s *Service) executeCoordinatorWorkflowAction(ctx context.Context, action chat.Action) (chat.ActionExecution, error) {
-	return coordinator.ExecuteWorkflow(ctx, action, s.workflowExecutionDeps())
+	executor := hubProjectExecutor{s}
+	return coordinator.ExecuteWorkflow(ctx, action, coordinator.WorkflowExecutionDeps{
+		LocalConfiguration: executor.localProjectConfiguration,
+		Approve: func(ctx context.Context, call operatortool.Call) (json.RawMessage, error) {
+			return executor.command(ctx, call, projectCommandExecute)
+		},
+		Audit: executor.AuditAction,
+	})
 }
 
 func (t *coordinatorToolset) issueContext(ctx context.Context, record conversationRecord) (operatortool.IssueContext, error) {
@@ -474,41 +483,11 @@ func (t *coordinatorToolset) proposalDeps() coordinator.ProposalDeps {
 	}
 }
 
-func (t *coordinatorToolset) workflowPreviewDeps() coordinator.WorkflowPreviewDeps {
-	executor := hubProjectExecutor{t.coordinator.server}
-	return coordinator.WorkflowPreviewDeps{
-		ProposalDeps:       t.proposalDeps(),
-		ProjectScope:       projectToolScope,
-		LocalConfiguration: executor.localProjectConfiguration,
-		ReadConfiguration:  executor.Execute,
-		ReadPolicy:         executor.read,
-		PreviewApproval: func(ctx context.Context, call operatortool.Call) (json.RawMessage, error) {
-			return executor.command(ctx, call, projectCommandPreview)
-		},
-		PreviewConfiguration: func(ctx context.Context, name string, args operatortool.LocalProjectArguments) (operatortool.Result, error) {
-			return executor.projectConfigurationCommand(ctx, name, args, true)
-		},
-	}
-}
-
-func (s *Service) workflowExecutionDeps() coordinator.WorkflowExecutionDeps {
-	executor := hubProjectExecutor{s}
-	return coordinator.WorkflowExecutionDeps{
-		LocalConfiguration: executor.localProjectConfiguration,
-		Approve: func(ctx context.Context, call operatortool.Call) (json.RawMessage, error) {
-			return executor.command(ctx, call, projectCommandExecute)
-		},
-		Audit: executor.AuditAction,
-	}
-}
-
 func (t *coordinatorToolset) issueContextDeps() coordinator.IssueContextDeps {
 	return coordinator.IssueContextDeps{
 		ActionContext:    t.actionContext,
 		ResolveReference: t.resolveIssueReference,
-		WorkReader: func(scope hubscope.NativeScope) operatortool.WorkReader {
-			return operatorWorkReads{service: t.coordinator.server, scope: scope}
-		},
+		WorkReader:       t.coordinator.deps.WorkReader,
 	}
 }
 
@@ -521,7 +500,11 @@ func (s *Service) coordinatorRunner(ctx context.Context, scope hubscope.NativeSc
 }
 
 func (t *coordinatorToolset) runnerTool(ctx context.Context, record conversationRecord, call runner.AgentToolCall) (any, error) {
-	return coordinator.PreviewRunner(ctx, record, call, t.runnerPreviewDeps())
+	return coordinator.PreviewRunner(ctx, record, call, coordinator.RunnerPreviewDeps{
+		ProposalDeps:     t.proposalDeps(),
+		Runners:          t.coordinator.deps.RunnerDeps(),
+		ReadableProjects: t.readableProjects,
+	})
 }
 
 func (s *Service) executeCoordinatorRunnerAction(ctx context.Context, action chat.Action) (chat.ActionExecution, error) {
@@ -533,7 +516,9 @@ func coordinatorSettingsRequirement(name, project string) operatortool.Requireme
 }
 
 func (t *coordinatorToolset) settingsTool(ctx context.Context, record conversationRecord, call runner.AgentToolCall) (any, error) {
-	return coordinator.PreviewSettings(ctx, record, call, t.settingsPreviewDeps())
+	deps := t.coordinator.deps.SettingsPreview
+	deps.ProposalDeps = t.proposalDeps()
+	return coordinator.PreviewSettings(ctx, record, call, deps)
 }
 
 func (s *Service) executeCoordinatorSettingsAction(ctx context.Context, action chat.Action) (chat.ActionExecution, error) {
@@ -555,14 +540,6 @@ func (s *Service) coordinatorRunnerDeps() coordinator.RunnerDeps {
 			_, err := s.updateRunnerRoutingCommand(ctx, scope, id, runnerRoutingRequest{RoutingChange: change, IsolationTier: tier})
 			return err
 		},
-	}
-}
-
-func (t *coordinatorToolset) runnerPreviewDeps() coordinator.RunnerPreviewDeps {
-	return coordinator.RunnerPreviewDeps{
-		ProposalDeps:     t.proposalDeps(),
-		Runners:          t.coordinator.server.coordinatorRunnerDeps(),
-		ReadableProjects: t.readableProjects,
 	}
 }
 
@@ -593,26 +570,18 @@ func (s *Service) coordinatorSettingsDeps() coordinator.SettingsDeps {
 	}
 }
 
-func (t *coordinatorToolset) settingsPreviewDeps() coordinator.SettingsPreviewDeps {
-	s := t.coordinator.server
-	return coordinator.SettingsPreviewDeps{
-		ProposalDeps: t.proposalDeps(),
-		Settings:     s.coordinatorSettingsDeps(),
-		Requirement:  coordinatorSettingsRequirement,
-		PreviewFleet: (hubFleetExecutor{s}).proposal,
-		PreviewProject: func(ctx context.Context, call operatortool.Call) (json.RawMessage, error) {
-			return (hubProjectExecutor{s}).command(ctx, call, projectCommandPreview)
-		},
-		ProjectError: projectToolError,
-	}
-}
-
 func (t *coordinatorToolset) slashAction(ctx context.Context, record conversationRecord, call runner.AgentToolCall) (any, error) {
-	return coordinator.PreviewSlashAction(ctx, record, call, t.slashActionDeps())
+	deps := t.coordinator.deps.SlashAction
+	deps.ProposalDeps = t.proposalDeps()
+	deps.ProjectAction = t.projectAction
+	return coordinator.PreviewSlashAction(ctx, record, call, deps)
 }
 
 func (t *coordinatorToolset) proposeStopRun(ctx context.Context, record conversationRecord, call runner.AgentToolCall) (any, error) {
-	return coordinator.PreviewStopRun(ctx, record, call, t.stopRunPreviewDeps())
+	deps := t.coordinator.deps.StopRunPreview
+	deps.ActionContext = t.actionContext
+	deps.Submit = t.submitCoordinatorAction
+	return coordinator.PreviewStopRun(ctx, record, call, deps)
 }
 
 func (s *Service) executeCoordinatorStopRun(ctx context.Context, scope hubscope.NativeScope, action chat.Action) (chat.ActionExecution, error) {
@@ -643,28 +612,6 @@ func (s *Service) resolveCoordinatorIssue(ctx context.Context, scope hubscope.Na
 	return s.resolveOperatorNativeItem(ctx, nil, scope, reference)
 }
 
-func (t *coordinatorToolset) slashActionDeps() coordinator.SlashActionDeps {
-	s := t.coordinator.server
-	return coordinator.SlashActionDeps{
-		ProposalDeps:  t.proposalDeps(),
-		ResolveIssue:  s.resolveCoordinatorIssue,
-		ReadProject:   s.readProjectRecord,
-		ProjectAction: t.projectAction,
-	}
-}
-
-func (t *coordinatorToolset) stopRunPreviewDeps() coordinator.StopRunPreviewDeps {
-	s := t.coordinator.server
-	return coordinator.StopRunPreviewDeps{
-		ActionContext: t.actionContext,
-		Submit:        t.submitCoordinatorAction,
-		ResolveIssue:  s.resolveCoordinatorIssue,
-		ReadProject:   s.readProjectRecord,
-		ActiveLease:   s.readCoordinatorStopRunLease,
-		Now:           s.config.Clock,
-	}
-}
-
 func (s *Service) readCoordinatorStopRunLease(ctx context.Context, scope hubscope.NativeScope, item tracker.NativeWorkItemID) (lease leasestore.Lease, err error) {
 	err = s.readConversationTenant(ctx, scope.Organization, func(r tenantstore.Reader) error {
 		lease, err = coordinator.ReadStopRunLease(ctx, r, scope, item, s.authorizeAccessScope)
@@ -674,15 +621,9 @@ func (s *Service) readCoordinatorStopRunLease(ctx context.Context, scope hubscop
 }
 
 func (t *coordinatorToolset) catalogToolDeps() coordinator.CatalogToolDeps {
-	s := t.coordinator.server
-	return coordinator.CatalogToolDeps{
-		ProposalDeps: t.proposalDeps(),
-		Operator:     currentHubOperator,
-		WithOperator: s.withOperatorCatalog,
-		Catalog:      s.coordinatorCatalog,
-		Execute:      (hostedOperatorExecutor{service: s}).Execute,
-		Excluded:     coordinator.CatalogExcluded,
-	}
+	deps := t.coordinator.deps.CatalogTool
+	deps.ProposalDeps = t.proposalDeps()
+	return deps
 }
 
 func (s *Service) catalogExecutionDeps() coordinator.CatalogExecutionDeps {
@@ -840,13 +781,6 @@ func (s *Service) writeConversationTenantWorkload(ctx context.Context, org track
 	return s.config.TenantRepository.WriteTenant(ctx, org, workload, write)
 }
 
-func (c *conversationTurnCoordinator) modelChoiceGranted(ctx context.Context, r tenantstore.Reader, organization tracker.OrganizationID, now time.Time) (bool, error) {
-	return c.server.conversationModelChoiceGranted(ctx, r, organization, now)
-}
-
-func (c *conversationTurnCoordinator) modelChoices(ctx context.Context, r tenantstore.Reader, project tracker.ProjectID, now time.Time) ([]conversationModel, error) {
-	return c.server.conversationModelChoices(ctx, r, []tracker.ProjectID{project}, now)
-}
 func (c *conversationTurnCoordinator) appendMessage(ctx context.Context, w tenantstore.Writer, record *conversationRecord, message *conversationMessageRecord, now time.Time) error {
 	return coordinator.AppendMessage(ctx, w, record, message, now)
 }
@@ -876,14 +810,12 @@ var appendCoordinatorEvent = coordinator.AppendEvent
 func (c *conversationTurnCoordinator) recordDeps() coordinator.RecordDeps {
 	return coordinator.RecordDeps{
 		Service:     c.service,
-		ReadTenant:  c.server.readConversationTenant,
-		WriteTenant: c.server.writeConversationTenant,
-		ReadObject: func(ctx context.Context, org string, ref attachment.ArchiveReference, target *conversations.ConversationContent) error {
-			return c.server.readConversationObject(ctx, org, ref, target)
-		},
-		Authorize: c.server.authorizeAccessScope,
-		Now:       func() time.Time { return c.server.config.Clock() },
-		Cancel:    c.cancelRecordedTurn,
+		ReadTenant:  c.deps.ReadTenant,
+		WriteTenant: c.deps.WriteTenant,
+		ReadObject:  c.deps.ReadObject,
+		Authorize:   c.deps.Authorize,
+		Now:         c.deps.Now,
+		Cancel:      c.cancelRecordedTurn,
 	}
 }
 
@@ -904,7 +836,7 @@ func (s *Service) executeCoordinatorIssueSplit(ctx context.Context, action chat.
 }
 
 func (t *coordinatorToolset) issueProposalDeps() coordinator.IssueProposalDeps {
-	return coordinator.IssueProposalDeps{ProposalDeps: t.proposalDeps(), Commands: t.coordinator.server.issueCommandDeps()}
+	return coordinator.IssueProposalDeps{ProposalDeps: t.proposalDeps(), Commands: t.coordinator.deps.IssueCommands()}
 }
 
 func (s *Service) issueCommandDeps() coordinator.IssueCommandDeps {
@@ -946,7 +878,7 @@ func (s *Service) issueCommandDeps() coordinator.IssueCommandDeps {
 }
 
 func (c *conversationTurnCoordinator) write(ctx context.Context, conversationID string, fn func(ctx context.Context, tx tenantstore.Writer, record *conversationRecord, now time.Time) error, preparations ...func(context.Context, *conversationPublicationPlan) error) error {
-	return c.turnWriteDeps().Write(ctx, conversationID, fn, preparations...)
+	return (coordinator.TurnWriteDeps{Service: c.service, Now: c.deps.Now, WriteTenant: c.deps.WriteTenant}).Write(ctx, conversationID, fn, preparations...)
 }
 
 var coordinatorHandles = coordinator.Handles
@@ -966,14 +898,6 @@ type coordinatorAttachment = coordinator.TextAttachment
 var appendCoordinatorData = coordinator.AppendData
 var coordinatorAttachmentBlock = coordinator.AttachmentBlock
 
-func (c *conversationTurnCoordinator) turnWriteDeps() coordinator.TurnWriteDeps {
-	return coordinator.TurnWriteDeps{
-		Service:     c.service,
-		Now:         func() time.Time { return c.server.config.Clock() },
-		WriteTenant: c.server.writeConversationTenant,
-	}
-}
-
 func (s *Service) coordinatorProposalAgent(ctx context.Context, action chat.Action) (string, error) {
 	return s.readCoordinatorProposalAgent(ctx, action)
 }
@@ -990,7 +914,11 @@ func (s *Service) readCoordinatorProposalAgent(ctx context.Context, action chat.
 var coordinatorScreenRead = coordinator.ScreenRead
 
 func (t *coordinatorToolset) screenRead(ctx context.Context, record conversationRecord, call runner.AgentToolCall) (any, error) {
-	return t.screenReadDeps().Read(ctx, record, call)
+	deps := t.coordinator.deps.ScreenRead
+	deps.ActionContext = t.actionContext
+	deps.AuthorizeRecord = t.coordinator.authorizeRecord
+	deps.RestrictAudience = t.restrictReadAudience
+	return deps.Read(ctx, record, call)
 }
 
 func (s *Service) coordinatorRunnerAttached(ctx context.Context, record conversationRecord, id string) (bool, error) {
@@ -1002,11 +930,13 @@ func (s *Service) coordinatorScreenReport(ctx context.Context, record conversati
 }
 
 func (t *coordinatorToolset) restrictReadAudience(ctx context.Context, record conversationRecord, credential hubapi.APICredential) error {
-	return t.readAudienceDeps().Restrict(ctx, record, credential)
+	return (coordinator.ReadAudienceDeps{ReadTenant: t.coordinator.deps.ReadTenant, Write: t.coordinator.write}).Restrict(ctx, record, credential)
 }
 
 func (t *coordinatorToolset) spriteTool(ctx context.Context, record conversationRecord, call runner.AgentToolCall) (any, error) {
-	return t.spritePreviewDeps().Preview(ctx, record, call)
+	deps := t.coordinator.deps.SpritePreview()
+	deps.ProposalDeps = t.proposalDeps()
+	return deps.Preview(ctx, record, call)
 }
 
 func (s *Service) coordinatorScope(ctx context.Context, project tracker.ProjectID, manage bool) (hubscope.NativeScope, error) {
@@ -1023,29 +953,6 @@ var coordinatorSpriteMutation = coordinator.SpriteMutation
 
 type coordinatorSpriteChange = coordinator.SpriteChange
 
-func (t *coordinatorToolset) screenReadDeps() coordinator.ScreenReadDeps {
-	s := t.coordinator.server
-	return coordinator.ScreenReadDeps{
-		ActionContext:    t.actionContext,
-		Operator:         currentHubOperator,
-		AuthorizeRecord:  t.coordinator.authorizeRecord,
-		RestrictAudience: t.restrictReadAudience,
-		ReadSlack: func(ctx context.Context, org tracker.OrganizationID) (any, error) {
-			return s.coordinatorSlackIntegration(ctx, org)
-		},
-		ReadBudget: func(ctx context.Context, scope hubscope.NativeScope) (any, error) {
-			return readBillingMonthlySettings(ctx, s.config.TenantRepository, scope)
-		},
-		ReadRunners:      s.coordinatorProjectRunners,
-		AllRunnerGrants:  s.hostedAllRunnerGrants,
-		ReadReport:       s.coordinatorScreenReport,
-		FleetRequirement: hubFleetRequirement,
-		RunnerAttached:   s.coordinatorRunnerAttached,
-		ExecuteOperator:  (hostedOperatorExecutor{service: s}).Execute,
-		ProjectMembers:   coordinatorProjectMembers,
-	}
-}
-
 func (s *Service) screenReportDeps() coordinator.ScreenReportDeps {
 	return coordinator.ScreenReportDeps{
 		Now:            s.config.Clock,
@@ -1060,13 +967,6 @@ func (s *Service) screenReportDeps() coordinator.ScreenReportDeps {
 		ReadDiagnostics: func(ctx context.Context, credential hubapi.APICredential, window operatortool.AnalyticsWindow, project tracker.ProjectID) (any, error) {
 			return s.readDiagnosticsTenant(ctx, credential, window, project)
 		},
-	}
-}
-
-func (t *coordinatorToolset) readAudienceDeps() coordinator.ReadAudienceDeps {
-	return coordinator.ReadAudienceDeps{
-		ReadTenant: t.coordinator.server.readConversationTenant,
-		Write:      t.coordinator.write,
 	}
 }
 
@@ -1101,11 +1001,6 @@ func (s *Service) spriteCommandDeps() coordinator.SpriteCommandDeps {
 		RecheckMutation: s.recheckProjectRecordMutation,
 		StartPool:       s.startSpritePoolForQueue,
 	}
-}
-
-func (t *coordinatorToolset) spritePreviewDeps() coordinator.SpritePreviewDeps {
-	s := t.coordinator.server
-	return coordinator.SpritePreviewDeps{ProposalDeps: t.proposalDeps(), Commands: s.spriteCommandDeps(), HostedPath: s.hostedPath}
 }
 
 func (t *coordinatorToolset) tools() []runner.AgentTool {
@@ -1155,7 +1050,7 @@ func (t *coordinatorToolset) toolDeps() coordinator.ToolDeps {
 			return t.coordinator.readConversation(ctx, nil, t.state.conversationID)
 		},
 		ActionContext:           t.actionContext,
-		Operator:                currentHubOperator,
+		Operator:                t.coordinator.deps.Operator,
 		AuthorizeRecord:         t.coordinator.authorizeRecord,
 		ReadableProjects:        t.readableProjects,
 		PostActionRefusal:       t.postActionRefusal,
@@ -1180,36 +1075,25 @@ func (t *coordinatorToolset) toolDeps() coordinator.ToolDeps {
 		ListAttention:           t.listAttention,
 		ExplainIssue:            t.explainIssue,
 		ProposeIssue:            t.proposeIssue,
-	}
-	if t.coordinator.server != nil {
-		deps.RunDetailContext = t.coordinator.server.runDetailContext
+		RunDetailContext:        t.coordinator.deps.RunDetailContext,
 	}
 	return deps
 }
 
 func (t *coordinatorToolset) workToolDeps() coordinator.WorkToolDeps {
-	s := t.coordinator.server
-	return coordinator.WorkToolDeps{
-		ActionContext:   t.actionContext,
-		WorkReadContext: t.workReadContext,
-		Operator:        currentHubOperator,
-		ReadTenant:      s.readConversationTenant,
-		Authorize:       s.authorizeAccessScope,
-		AllowedProjects: s.coordinatorAllowedProjects,
-		Now:             s.config.Clock,
-		ResolveIssue:    s.resolveCoordinatorIssue,
-		ReadWorkItem:    s.readWorkItemRecord,
-		HydrateIssue:    s.hydrateWorkItemRecord,
-		ReadAttempt:     s.readNativeAttemptTenant,
-		ReadComments:    s.readCommentRecords,
-	}
+	deps := t.coordinator.deps.WorkTool
+	deps.ActionContext = t.actionContext
+	deps.WorkReadContext = t.workReadContext
+	return deps
 }
 
 func (t *coordinatorToolset) publishIssueProposal(ctx context.Context, id string, message conversationMessageRecord) error {
 	return t.state.output.AppendThreadMessage(ctx, id, message, t.coordinator.appendPreparedMessage)
 }
 func (t *coordinatorToolset) projectAction(ctx context.Context, record conversationRecord, call runner.AgentToolCall, requireConfirmation ...bool) (any, error) {
-	return t.projectActionDeps().Preview(ctx, record, call, requireConfirmation...)
+	deps := t.coordinator.deps.ProjectAction()
+	deps.ProposalDeps = t.proposalDeps()
+	return deps.Preview(ctx, record, call, requireConfirmation...)
 }
 
 func (t *coordinatorToolset) submitCoordinatorAction(ctx context.Context, record conversationRecord, call runner.AgentToolCall, action chat.Action) (any, error) {
@@ -1226,21 +1110,6 @@ func (s *Service) authorizeCoordinatorAction(ctx context.Context, action chat.Ac
 
 func (t *coordinatorToolset) postActionRefusal(ctx context.Context, name string, failure error) error {
 	return coordinator.PostRefusal(ctx, t.state.conversationID, name, failure, t.coordinator.appendPreparedMessage)
-}
-
-func (t *coordinatorToolset) projectActionDeps() coordinator.ProjectActionDeps {
-	s := t.coordinator.server
-	return coordinator.ProjectActionDeps{
-		ProposalDeps:    t.proposalDeps(),
-		GitHubAvailable: s.config.ReconcileBackend != nil,
-		ReadProject:     s.readProjectRecord,
-		ReadWorkflow:    s.projectRecordWorkflow,
-		PreviewCommand: func(ctx context.Context, call operatortool.Call) (json.RawMessage, error) {
-			return (hubProjectExecutor{s}).command(ctx, call, projectCommandPreview)
-		},
-		ObserveIssue:       s.nativeWorkObservation,
-		ValidateMoveAnswer: s.validateCoordinatorMoveAnswer,
-	}
 }
 
 func (s *Service) actionDispatchDeps() coordinator.ActionDispatchDeps {
@@ -1282,7 +1151,7 @@ func (s *Service) bindCoordinatorConnection(ctx context.Context, key string) (co
 }
 
 func (t *coordinatorToolset) actionContext(ctx context.Context, record conversationRecord) (context.Context, error) {
-	return t.actionContextDeps().Context(ctx, record, t.state.users)
+	return t.coordinator.deps.ActionContext.Context(ctx, record, t.state.users)
 }
 
 func (s *Service) checkCoordinatorMoveAnswer(ctx context.Context, scope hubscope.NativeScope, issue tracker.NativeIssue, target, answer string) (coordinatorMoveAnswerAttempt, error) {
@@ -1330,25 +1199,6 @@ func (s *Service) attachCoordinatorConnection(ctx context.Context) error {
 		return fmt.Errorf("bind coordinator connection: %w", chat.ErrUnavailable)
 	}
 	return s.operatorChat.AttachConnection(ctx)
-}
-
-func (t *coordinatorToolset) actionContextDeps() coordinator.ActionContextDeps {
-	return coordinator.ActionContextDeps{
-		Now:         func() time.Time { return t.coordinator.server.config.Clock() },
-		TurnTimeout: coordinatorTurnTimeout,
-		AccessTime: func(ctx context.Context, at time.Time) context.Context {
-			return context.WithValue(ctx, operatorAccessTimeKey{}, at)
-		},
-		Organization: func(ctx context.Context, org tracker.OrganizationID) context.Context {
-			return context.WithValue(ctx, operatorChatOrganizationKey{}, org)
-		},
-		RestoreConnection: func(ctx context.Context, id string) error {
-			return t.coordinator.server.operatorChat.RestoreConnection(ctx, id)
-		},
-		OriginatingContext: func(ctx context.Context, id, principal, org string) (context.Context, error) {
-			return t.coordinator.server.operatorChat.OriginatingContext(ctx, id, principal, org)
-		},
-	}
 }
 
 func (s *Service) moveAnswerDeps() coordinator.MoveAnswerDeps {
@@ -1402,39 +1252,163 @@ func withCoordinatorAgent(ctx context.Context, agent string) context.Context {
 
 var errCoordinatorNothingPending = coordinator.ErrNothingPending
 
-func (c *conversationTurnCoordinator) turnAdmissionDeps() coordinator.TurnAdmissionDeps {
-	s := c.server
-	return coordinator.TurnAdmissionDeps{
-		RequireExecution: func(ctx context.Context, r tenantstore.Reader, now time.Time) error {
-			return hubapi.FromFeatureError(s.database.plansService().RequireFeatureRecord(ctx, r, "native_execution", now))
-		},
-		HasLuna:    s.hasLunaCoordinator,
-		CreditMode: func() string { return s.database.aiCreditMode },
-		IncludedCredits: func(ctx context.Context, r tenantstore.Reader, now time.Time) (int64, error) {
-			included, err := s.database.includedAICreditsFromReader(ctx, r, now)
-			if err != nil {
-				return 0, err
-			}
-			return included.remaining(), nil
-		},
-		ModelChoice: c.modelChoiceGranted,
-		Models:      c.modelChoices,
-	}
-}
-
 func (s *coordinatorTurnState) finish(ctx context.Context, outcome conversation.Delivery, runErr error, usage *ConversationUsage) error {
 	deps := coordinator.TurnFinishDeps{
 		PrepareContents: s.coordinator.service.PrepareConversationContents,
+		PrepareUsage:    s.coordinator.deps.PrepareUsage,
+		Write:           s.coordinator.write,
+	}
+	return s.output.Finish(ctx, deps, s.users, s.budgetStopped, outcome, runErr, usage)
+}
+
+func (s *Service) coordinatorDeps() coordinator.Deps {
+	now := func() time.Time { return s.config.Clock() }
+	projectExecutor := hubProjectExecutor{s}
+	operatorExecutor := hostedOperatorExecutor{service: s}
+	return coordinator.Deps{
+		Hosted: func() bool { return s.config.Hosted != nil },
+		IsDurableUsageSink: func(sink conversations.ConversationUsageSink) bool {
+			return sink != nil && sink == s.database
+		},
+		StopMonthlyBudgetTurns: s.stopMonthlyBudgetTurns,
+		Now:                    now,
+		Operator:               currentHubOperator,
+		ReadTenant:             s.readConversationTenant,
+		WriteTenant:            s.writeConversationTenant,
+		ReadObject: func(ctx context.Context, org string, ref attachment.ArchiveReference, target *conversations.ConversationContent) error {
+			return s.readConversationObject(ctx, org, ref, target)
+		},
+		Authorize:        s.authorizeAccessScope,
+		RunDetailContext: s.runDetailContext,
+		Admission: coordinator.TurnAdmissionDeps{
+			RequireExecution: func(ctx context.Context, r tenantstore.Reader, now time.Time) error {
+				return hubapi.FromFeatureError(s.database.plansService().RequireFeatureRecord(ctx, r, "native_execution", now))
+			},
+			HasLuna:    s.hasLunaCoordinator,
+			CreditMode: func() string { return s.database.aiCreditMode },
+			IncludedCredits: func(ctx context.Context, r tenantstore.Reader, now time.Time) (int64, error) {
+				included, err := s.database.includedAICreditsFromReader(ctx, r, now)
+				if err != nil {
+					return 0, err
+				}
+				return included.remaining(), nil
+			},
+			ModelChoice: s.conversationModelChoiceGranted,
+			Models: func(ctx context.Context, r tenantstore.Reader, project tracker.ProjectID, now time.Time) ([]conversationModel, error) {
+				return s.conversationModelChoices(ctx, r, []tracker.ProjectID{project}, now)
+			},
+		},
 		PrepareUsage: func(ctx context.Context, usage ConversationUsage) (func(context.Context, tenantstore.Writer) error, error) {
-			prepared, err := hubapi.FeatureResult(s.coordinator.server.database.creditsService().PrepareUsage(ctx, credits.Usage(usage)))
+			prepared, err := hubapi.FeatureResult(s.database.creditsService().PrepareUsage(ctx, credits.Usage(usage)))
 			if err != nil {
 				return nil, err
 			}
 			return func(ctx context.Context, writer tenantstore.Writer) error {
-				return hubapi.FromFeatureError(s.coordinator.server.database.creditsService().WriteUsage(ctx, writer, prepared))
+				return hubapi.FromFeatureError(s.database.creditsService().WriteUsage(ctx, writer, prepared))
 			}, nil
 		},
-		Write: s.coordinator.write,
+		ActionContext: coordinator.ActionContextDeps{
+			Now:         now,
+			TurnTimeout: coordinatorTurnTimeout,
+			AccessTime: func(ctx context.Context, at time.Time) context.Context {
+				return context.WithValue(ctx, operatorAccessTimeKey{}, at)
+			},
+			Organization: func(ctx context.Context, org tracker.OrganizationID) context.Context {
+				return context.WithValue(ctx, operatorChatOrganizationKey{}, org)
+			},
+			RestoreConnection: func(ctx context.Context, id string) error {
+				return s.operatorChat.RestoreConnection(ctx, id)
+			},
+			OriginatingContext: func(ctx context.Context, id, principal, org string) (context.Context, error) {
+				return s.operatorChat.OriginatingContext(ctx, id, principal, org)
+			},
+		},
+		WorkflowPreview: coordinator.WorkflowPreviewDeps{
+			ProjectScope:       projectToolScope,
+			LocalConfiguration: projectExecutor.localProjectConfiguration,
+			ReadConfiguration:  projectExecutor.Execute,
+			ReadPolicy:         projectExecutor.read,
+			PreviewApproval: func(ctx context.Context, call operatortool.Call) (json.RawMessage, error) {
+				return projectExecutor.command(ctx, call, projectCommandPreview)
+			},
+			PreviewConfiguration: func(ctx context.Context, name string, args operatortool.LocalProjectArguments) (operatortool.Result, error) {
+				return projectExecutor.projectConfigurationCommand(ctx, name, args, true)
+			},
+		},
+		WorkReader: func(scope hubscope.NativeScope) operatortool.WorkReader {
+			return operatorWorkReads{service: s, scope: scope}
+		},
+		RunnerDeps: s.coordinatorRunnerDeps,
+		SettingsPreview: coordinator.SettingsPreviewDeps{
+			Settings:     s.coordinatorSettingsDeps(),
+			Requirement:  coordinatorSettingsRequirement,
+			PreviewFleet: (hubFleetExecutor{s}).proposal,
+			PreviewProject: func(ctx context.Context, call operatortool.Call) (json.RawMessage, error) {
+				return projectExecutor.command(ctx, call, projectCommandPreview)
+			},
+			ProjectError: projectToolError,
+		},
+		SlashAction: coordinator.SlashActionDeps{
+			ResolveIssue: s.resolveCoordinatorIssue,
+			ReadProject:  s.readProjectRecord,
+		},
+		StopRunPreview: coordinator.StopRunPreviewDeps{
+			ResolveIssue: s.resolveCoordinatorIssue,
+			ReadProject:  s.readProjectRecord,
+			ActiveLease:  s.readCoordinatorStopRunLease,
+			Now:          now,
+		},
+		CatalogTool: coordinator.CatalogToolDeps{
+			Operator:     currentHubOperator,
+			WithOperator: s.withOperatorCatalog,
+			Catalog:      s.coordinatorCatalog,
+			Execute:      operatorExecutor.Execute,
+			Excluded:     coordinator.CatalogExcluded,
+		},
+		IssueCommands: s.issueCommandDeps,
+		ScreenRead: coordinator.ScreenReadDeps{
+			Operator: currentHubOperator,
+			ReadSlack: func(ctx context.Context, org tracker.OrganizationID) (any, error) {
+				return s.coordinatorSlackIntegration(ctx, org)
+			},
+			ReadBudget: func(ctx context.Context, scope hubscope.NativeScope) (any, error) {
+				return readBillingMonthlySettings(ctx, s.config.TenantRepository, scope)
+			},
+			ReadRunners:      s.coordinatorProjectRunners,
+			AllRunnerGrants:  s.hostedAllRunnerGrants,
+			ReadReport:       s.coordinatorScreenReport,
+			FleetRequirement: hubFleetRequirement,
+			RunnerAttached:   s.coordinatorRunnerAttached,
+			ExecuteOperator:  operatorExecutor.Execute,
+			ProjectMembers:   coordinatorProjectMembers,
+		},
+		SpritePreview: func() coordinator.SpritePreviewDeps {
+			return coordinator.SpritePreviewDeps{Commands: s.spriteCommandDeps(), HostedPath: s.hostedPath}
+		},
+		WorkTool: coordinator.WorkToolDeps{
+			Operator:        currentHubOperator,
+			ReadTenant:      s.readConversationTenant,
+			Authorize:       s.authorizeAccessScope,
+			AllowedProjects: s.coordinatorAllowedProjects,
+			Now:             now,
+			ResolveIssue:    s.resolveCoordinatorIssue,
+			ReadWorkItem:    s.readWorkItemRecord,
+			HydrateIssue:    s.hydrateWorkItemRecord,
+			ReadAttempt:     s.readNativeAttemptTenant,
+			ReadComments:    s.readCommentRecords,
+		},
+		ProjectAction: func() coordinator.ProjectActionDeps {
+			return coordinator.ProjectActionDeps{
+				GitHubAvailable: s.config.ReconcileBackend != nil,
+				ReadProject:     s.readProjectRecord,
+				ReadWorkflow:    s.projectRecordWorkflow,
+				PreviewCommand: func(ctx context.Context, call operatortool.Call) (json.RawMessage, error) {
+					return projectExecutor.command(ctx, call, projectCommandPreview)
+				},
+				ObserveIssue:       s.nativeWorkObservation,
+				ValidateMoveAnswer: s.validateCoordinatorMoveAnswer,
+			}
+		},
+		PromoteSpritesToken: s.previewPromoteSpritesToken,
 	}
-	return s.output.Finish(ctx, deps, s.users, s.budgetStopped, outcome, runErr, usage)
 }

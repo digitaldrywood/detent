@@ -39,7 +39,7 @@ const (
 )
 
 type conversationTurnCoordinator struct {
-	server  *Service
+	deps    coordinator.Deps
 	service *conversationService
 	logger  *slog.Logger
 	stop    chan struct{}
@@ -75,13 +75,13 @@ type coordinatorTurn struct {
 	done          chan struct{}
 }
 
-func newConversationCoordinator(server *Service, service *conversationService) conversationCoordinator {
+func newConversationCoordinator(deps coordinator.Deps, service *conversationService) conversationCoordinator {
 	logger := slog.Default()
 	if service != nil && service.Logger != nil {
 		logger = service.Logger.With("component", "conversation.coordinator")
 	}
 	return &conversationTurnCoordinator{
-		server:  server,
+		deps:    deps,
 		service: service,
 		logger:  logger,
 		stop:    make(chan struct{}),
@@ -342,7 +342,7 @@ func (c *conversationTurnCoordinator) runTurn(conversationID string) (bool, erro
 	if err != nil {
 		return false, fmt.Errorf("prepare coordinator assistant: %w", err)
 	}
-	start := coordinator.TurnStartDeps{Write: c.write, Records: c.recordDeps(), Admission: c.turnAdmissionDeps()}
+	start := coordinator.TurnStartDeps{Write: c.write, Records: c.recordDeps(), Admission: c.deps.Admission}
 	started, err := start.Start(turnCtx, conversationID, func(id string) {
 		c.mu.Lock()
 		turn.id = id
@@ -381,18 +381,19 @@ func (c *conversationTurnCoordinator) runTurn(conversationID string) (bool, erro
 
 	tools := newCoordinatorToolset(c, state)
 	promptDeps := coordinator.TurnPromptDeps{
-		Hosted:            c.server.config.Hosted != nil,
+		Hosted:            c.deps.Hosted != nil && c.deps.Hosted(),
 		AttachmentContent: c.attachmentContent,
 		ReadConversation:  c.service.ReadPublicationConversation,
 		ActionContext:     tools.actionContext,
-		Operator:          currentHubOperator,
+		Operator:          c.deps.Operator,
 		AuthorizeRecord:   c.authorizeRecord,
 		RestrictAudience:  tools.restrictReadAudience,
 		WorkflowEvidence:  tools.workflowEvidence,
 		IssueContext:      tools.issueContext,
 	}
 	prompt, runErr := promptDeps.Assemble(turnCtx, conversationID, started.Transcript, state.users)
-	request, backend, runErr := coordinator.TurnRequest(c.service.Config, c.server.hasLunaCoordinator(), state.modelChoice, state.preferences, started.ThreadID, prompt, runErr)
+	hasLuna := c.deps.Admission.HasLuna != nil && c.deps.Admission.HasLuna()
+	request, backend, runErr := coordinator.TurnRequest(c.service.Config, hasLuna, state.modelChoice, state.preferences, started.ThreadID, prompt, runErr)
 	_, genkit := backend.(*genkitbackend.Backend)
 	state.output.ConfigureModel(request.Model, runner.NewTokenUsageNormalizer(request.Resume.ThreadID != "" && !genkit))
 	var result runner.AgentTurnResult
@@ -431,14 +432,18 @@ func (c *conversationTurnCoordinator) runTurn(conversationID string) (bool, erro
 		usage = &ConversationUsage{OrganizationID: state.organizationID, ProjectID: state.projectID, ConversationID: conversationID, TurnID: assistant.ID, Provider: provider, Model: model, Tokens: tokens, Outcome: outcome, OccurredAt: assistant.CreatedAt}
 	}
 	var durableUsage *ConversationUsage
-	if c.service.Config.UsageSink == c.server.database {
+	sink := c.service.Config.UsageSink
+	durableSink := sink != nil && c.deps.IsDurableUsageSink != nil && c.deps.IsDurableUsageSink(sink)
+	if durableSink {
 		durableUsage = usage
 	}
 	if err := state.finish(writeCtx, outcome, runErr, durableUsage); err != nil {
 		return true, fmt.Errorf("finish coordinator turn: %w", err)
 	}
-	c.server.stopMonthlyBudgetTurns(writeCtx, state.organizationID)
-	if sink := c.service.Config.UsageSink; sink != nil && sink != c.server.database && usage != nil {
+	if c.deps.StopMonthlyBudgetTurns != nil {
+		c.deps.StopMonthlyBudgetTurns(writeCtx, state.organizationID)
+	}
+	if sink != nil && !durableSink && usage != nil {
 		if err := sink.RecordConversationUsage(writeCtx, *usage); err != nil {
 			c.logger.Warn("coordinator usage report failed", "conversation_id", conversationID, "error", err)
 		}

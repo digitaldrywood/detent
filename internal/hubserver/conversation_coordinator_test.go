@@ -24,6 +24,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/genkitbackend"
 	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/conversationstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/coordinator"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
@@ -563,7 +564,7 @@ func TestConversationCoordinatorAvailability(t *testing.T) {
 		t.Fatal("Available() = false with a backend configured")
 	}
 	without := &conversationService{Config: ConversationConfig{}, Logger: discardLogger()}
-	if newConversationCoordinator(nil, without).Available() {
+	if newConversationCoordinator(coordinator.Deps{}, without).Available() {
 		t.Fatal("Available() = true without a backend")
 	}
 }

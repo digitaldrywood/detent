@@ -6,16 +6,48 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/apikey"
+	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/chat"
+	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/conversations"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
+
+type Deps struct {
+	Hosted                 func() bool
+	IsDurableUsageSink     func(conversations.ConversationUsageSink) bool
+	StopMonthlyBudgetTurns func(context.Context, tracker.OrganizationID)
+	Now                    func() time.Time
+	Operator               func(context.Context) (hubapi.APICredential, error)
+	ReadTenant             func(context.Context, tracker.OrganizationID, func(tenantstore.Reader) error) error
+	WriteTenant            func(context.Context, tracker.OrganizationID, func(tenantstore.Writer) error) error
+	ReadObject             func(context.Context, string, attachment.ArchiveReference, *conversations.ConversationContent) error
+	Authorize              func(context.Context, accessstore.Reader, hubscope.NativeScope, bool) error
+	RunDetailContext       func(context.Context) context.Context
+	Admission              TurnAdmissionDeps
+	PrepareUsage           func(context.Context, conversations.ConversationUsage) (func(context.Context, tenantstore.Writer) error, error)
+	ActionContext          ActionContextDeps
+	WorkflowPreview        WorkflowPreviewDeps
+	WorkReader             func(hubscope.NativeScope) operatortool.WorkReader
+	RunnerDeps             func() RunnerDeps
+	SettingsPreview        SettingsPreviewDeps
+	SlashAction            SlashActionDeps
+	StopRunPreview         StopRunPreviewDeps
+	CatalogTool            CatalogToolDeps
+	IssueCommands          func() IssueCommandDeps
+	ScreenRead             ScreenReadDeps
+	SpritePreview          func() SpritePreviewDeps
+	WorkTool               WorkToolDeps
+	ProjectAction          func() ProjectActionDeps
+	PromoteSpritesToken    func(context.Context) (string, json.RawMessage, error)
+}
 
 type ProposalDeps struct {
 	ActionContext func(context.Context, conversations.ConversationRecord) (context.Context, error)

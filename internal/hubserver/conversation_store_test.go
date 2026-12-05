@@ -773,7 +773,7 @@ func (f conversationFixture) appendMessage(t *testing.T, ctx context.Context, me
 
 func (f conversationFixture) listMessages(ctx context.Context, id string, before int64, limit int) ([]conversationMessageRecord, error) {
 	server := f.recordServer(f.organization)
-	return (&conversationTurnCoordinator{server: server, service: server.conversations}).coordinatorMessages(ctx, conversationstore.MessageFilter{ConversationID: id, BeforeSequence: before, Limit: limit})
+	return (&conversationTurnCoordinator{deps: server.coordinatorDeps(), service: server.conversations}).coordinatorMessages(ctx, conversationstore.MessageFilter{ConversationID: id, BeforeSequence: before, Limit: limit})
 }
 
 func (f conversationFixture) updateMessage(t *testing.T, ctx context.Context, message conversationMessageRecord) error {

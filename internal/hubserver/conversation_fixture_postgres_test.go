@@ -54,7 +54,7 @@ func (f conversationFixture) recordServer(organization tracker.OrganizationID) *
 
 func (f conversationFixture) publishedRecordMessages(ctx context.Context, record conversationRecord) ([]conversationMessageRecord, error) {
 	server := f.recordServer(record.OrganizationID)
-	return (&conversationTurnCoordinator{server: server, service: server.conversations}).coordinatorMessages(ctx, conversationstore.MessageFilter{ConversationID: record.ID, Limit: 100})
+	return (&conversationTurnCoordinator{deps: server.coordinatorDeps(), service: server.conversations}).coordinatorMessages(ctx, conversationstore.MessageFilter{ConversationID: record.ID, Limit: 100})
 }
 
 func (f conversationFixture) publishedRecordEvents(ctx context.Context, record conversationRecord, after int64) ([]conversation.Event, error) {

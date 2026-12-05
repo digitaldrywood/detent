@@ -36,6 +36,22 @@ func (s *Service) spritePromotionService(scope hubscope.NativeScope) *spriteprom
 	})
 }
 
+func (s *Service) previewPromoteSpritesToken(ctx context.Context) (string, json.RawMessage, error) {
+	scope, err := s.coordinatorScope(ctx, "", true)
+	if err != nil {
+		return "", nil, err
+	}
+	change, err := s.spritePromotionService(scope).Preview(ctx)
+	if err != nil {
+		return "", nil, hubapi.FromFeatureError(err)
+	}
+	raw, err := json.Marshal(change)
+	if err != nil {
+		return "", nil, err
+	}
+	return string(change.ProjectID), raw, nil
+}
+
 func (t *coordinatorToolset) promoteSpritesTokenTool(ctx context.Context, record conversationRecord, call runner.AgentToolCall) (any, error) {
 	var args struct{}
 	if decodeCoordinatorArguments(call.Arguments, &args) != nil {
@@ -49,20 +65,11 @@ func (t *coordinatorToolset) promoteSpritesTokenTool(ctx context.Context, record
 	if err != nil {
 		return nil, err
 	}
-	s := t.coordinator.server
-	scope, err := s.coordinatorScope(ctx, "", true)
+	projectID, raw, err := t.coordinator.deps.PromoteSpritesToken(ctx)
 	if err != nil {
 		return nil, err
 	}
-	change, err := s.spritePromotionService(scope).Preview(ctx)
-	if err != nil {
-		return nil, hubapi.FromFeatureError(err)
-	}
-	raw, err := json.Marshal(change)
-	if err != nil {
-		return nil, err
-	}
-	return t.submitCoordinatorAction(ctx, record, call, chat.Action{Kind: chat.ActionKind(call.Name), Title: "Use existing Sprites token for the organization", Description: fmt.Sprintf("Use the Sprites token from project %s as the organization default. Every project token stays as an override. The token remains write-only. Confirm this organization-wide credential change.", change.ProjectID), ProjectID: string(record.ProjectID), Arguments: raw, Material: true})
+	return t.submitCoordinatorAction(ctx, record, call, chat.Action{Kind: chat.ActionKind(call.Name), Title: "Use existing Sprites token for the organization", Description: fmt.Sprintf("Use the Sprites token from project %s as the organization default. Every project token stays as an override. The token remains write-only. Confirm this organization-wide credential change.", projectID), ProjectID: string(record.ProjectID), Arguments: raw, Material: true})
 }
 
 func (s *Service) executePromoteSpritesToken(ctx context.Context, action chat.Action) (chat.ActionExecution, error) {
