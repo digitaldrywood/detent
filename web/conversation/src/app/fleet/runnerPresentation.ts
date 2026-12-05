@@ -1,11 +1,60 @@
-import type { FleetRunner } from "../../contracts/account.ts";
+import type { FleetRunner, SpritePool } from "../../contracts/account.ts";
+
+export type SpritePoolMember = (typeof SpritePool.Type)["members"][number];
+
+export type SpriteStatusBadgeVariant = "success" | "warning" | "secondary" | "info" | "error" | "outline";
+
+export interface SpriteStatusBadge {
+  readonly label: string;
+  readonly variant: SpriteStatusBadgeVariant;
+}
 
 export function runnerUpdateFailed(runner: FleetRunner): boolean {
   return runner.update?.status === "refused" || runner.update?.status === "uncertain";
 }
 
-export function runnerNeedsAttention(runner: FleetRunner): boolean {
-  return runner.health === "needs_attention" || runnerUpdateFailed(runner);
+export function spriteMemberNeedsAttention(member: SpritePoolMember): boolean {
+  return member.status === "awaiting_login" || member.status === "awaiting_setup" || member.status === "unreachable";
+}
+
+export function runnerNeedsAttention(runner: FleetRunner, spriteMember?: SpritePoolMember): boolean {
+  return runner.health === "needs_attention" || runnerUpdateFailed(runner) || (spriteMember !== undefined && spriteMemberNeedsAttention(spriteMember));
+}
+
+export function spriteStatusBadge(runner?: FleetRunner, member?: SpritePoolMember): SpriteStatusBadge {
+  const status = member?.status;
+  if (status === "awaiting_login") return { label: "Awaiting login", variant: "warning" };
+  if (status === "awaiting_setup") return { label: "Awaiting setup", variant: "warning" };
+  if (status === "provisioning") return { label: "Provisioning", variant: "info" };
+  if (status === "sleeping") return { label: "Sleeping", variant: "secondary" };
+  if (status === "unreachable") return { label: "Unreachable", variant: "error" };
+  if (status === "draining") return { label: "Draining", variant: "warning" };
+  if (status === "deleting") return { label: "Deleting", variant: "secondary" };
+  if (status === "ready") return { label: runner?.connection_health === "online" ? "Online" : "Ready", variant: "success" };
+
+  if (runner) {
+    if (runner.problems?.some((problem) => problem.code === "backend_missing")) return { label: "Awaiting login", variant: "warning" };
+    if (runner.state === "draining") return { label: "Draining", variant: "warning" };
+    if (runner.state === "disabled") return { label: "Disabled", variant: "secondary" };
+    if (runner.state === "paused") return { label: "Paused", variant: "secondary" };
+    if (runner.health === "asleep") return { label: "Sleeping", variant: "secondary" };
+    if (runner.connection_health === "online" || runner.health === "healthy" || runner.health === "online" || runner.sprite?.status === "running") {
+      return { label: "Online", variant: "success" };
+    }
+    if (runner.sprite?.can_wake && !runner.sprite.wake_failed && (runner.sprite.status === "warm" || runner.sprite.status === "cold")) {
+      return { label: "Sleeping", variant: "secondary" };
+    }
+    if (runner.connection_health === "offline" || ["offline", "stale", "revoked", "expired"].includes(runner.health)) {
+      return { label: "Offline", variant: "outline" };
+    }
+    return { label: "Needs attention", variant: "warning" };
+  }
+
+  if (member?.state === "provisioning") return { label: "Provisioning", variant: "info" };
+  if (member?.state === "draining") return { label: "Draining", variant: "warning" };
+  if (member?.state === "deleting") return { label: "Deleting", variant: "secondary" };
+  if (member?.state === "active" || member?.state === "enrolled") return { label: "Online", variant: "success" };
+  return { label: "Provisioning", variant: "outline" };
 }
 
 export function runnerProblemLabel(problem: NonNullable<FleetRunner["problems"]>[number]): string {
