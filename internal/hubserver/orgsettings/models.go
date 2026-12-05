@@ -23,6 +23,11 @@ type ModelRequest struct {
 }
 
 func (s *Service) ReadModels(ctx context.Context, organization tracker.OrganizationID) (projectsettings.ModelSelection, error) {
+	value, _, err := s.ReadModelsRaw(ctx, organization)
+	return value, err
+}
+
+func (s *Service) ReadModelsRaw(ctx context.Context, organization tracker.OrganizationID) (projectsettings.ModelSelection, []byte, error) {
 	var row policystore.OrganizationModels
 	err := s.deps.Repository.ReadTenant(ctx, organization, corestore.Serving, func(r tenantstore.Reader) error {
 		var err error
@@ -30,39 +35,48 @@ func (s *Service) ReadModels(ctx context.Context, organization tracker.Organizat
 		return err
 	})
 	if err != nil {
-		return projectsettings.ModelSelection{}, s.deps.RecordError(err)
+		return projectsettings.ModelSelection{}, nil, s.deps.RecordError(err)
 	}
-	return s.ModelsFromRecord(ctx, organization, row)
+	return s.ModelsFromRecordRaw(ctx, organization, row)
 }
 
 func (s *Service) ModelsFromRecord(ctx context.Context, organization tracker.OrganizationID, row policystore.OrganizationModels) (projectsettings.ModelSelection, error) {
+	value, _, err := s.ModelsFromRecordRaw(ctx, organization, row)
+	return value, err
+}
+
+func (s *Service) ModelsFromRecordRaw(ctx context.Context, organization tracker.OrganizationID, row policystore.OrganizationModels) (projectsettings.ModelSelection, []byte, error) {
 	selection := ModelDefaults()
+	var raw []byte
 	if row.Revision > 0 {
-		raw, err := eventstore.NewContent(s.deps.Details).Receipt(ctx, eventstore.Receipt{OrganizationID: organization, PayloadObjectKey: row.Payload.Key, PayloadSHA256: row.Payload.SHA256, PayloadBytes: row.Payload.CompressedSize, PayloadContentBytes: row.Payload.UncompressedSize})
+		var err error
+		raw, err = eventstore.NewContent(s.deps.Details).Receipt(ctx, eventstore.Receipt{OrganizationID: organization, PayloadObjectKey: row.Payload.Key, PayloadSHA256: row.Payload.SHA256, PayloadBytes: row.Payload.CompressedSize, PayloadContentBytes: row.Payload.UncompressedSize})
 		if err != nil {
-			return projectsettings.ModelSelection{}, err
+			return projectsettings.ModelSelection{}, nil, err
 		}
-		selection = config.ModelSelection{}
-		if err := json.Unmarshal(raw, &selection); err != nil {
-			return projectsettings.ModelSelection{}, err
+		selection, err = config.UnmarshalStoredModelSelection(raw)
+		if err != nil {
+			return projectsettings.ModelSelection{}, nil, err
 		}
 	}
 	effective := config.ResolveModelSelection(ModelDefaults(), selection)
-	return projectsettings.ModelSelection{Revision: tracker.Revision(row.Revision), Selection: &selection, Effective: config.ResolveCloudModelSelection(effective, config.ModelSelection{})}, nil
+	return projectsettings.ModelSelection{Revision: tracker.Revision(row.Revision), Selection: &selection, Effective: config.ResolveCloudModelSelection(effective, config.ModelSelection{})}, raw, nil
 }
 
 func ModelDefaults() config.ModelSelection {
-	selection := config.SolFirstModelSelection()
-	selection.Preset = nil
-	selection.NormalModel = new("gpt-6.1-sol")
-	selection.Levels = map[string]config.ModelSelectionDefaults{
-		"normal":       {Model: new("normal"), Effort: new("high")},
-		"complex":      {Model: new("normal"), Effort: new("high")},
-		"very_complex": {Model: new("complex"), Effort: new("medium")},
+	return config.ModelSelection{
+		Enabled: new(true),
+		Stages: map[string]config.ModelSelectionStage{
+			"plan":           {Model: new("gpt-6-astra"), Effort: new("low")},
+			"code":           {Model: new("gpt-6.1-sol"), Effort: new("high")},
+			"rework":         {Model: new("gpt-6.1-sol"), Effort: new("high")},
+			"merge":          {Model: new("gpt-6.1-sol"), Effort: new("high")},
+			"review":         {Effort: new("high")},
+			"validator":      {Model: new("gpt-6-astra"), Effort: new("medium")},
+			"routine":        {Model: new("gpt-6.1-sol"), Effort: new("high")},
+			"security_audit": {Model: new("gpt-6.1-sol"), Effort: new("high")},
+		},
 	}
-	selection.Stages["plan"] = config.ModelSelectionStage{IssueComplexity: new(false), Model: new("complex"), Effort: new("low")}
-	selection.Stages["validator"] = config.ModelSelectionStage{IssueComplexity: new(false), Model: new("complex"), Effort: new("medium")}
-	return selection
 }
 
 func (s *Service) UpdateModels(ctx context.Context, scope hubapi.Scope, operation string, request ModelRequest) (json.RawMessage, error) {

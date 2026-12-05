@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -8,47 +9,257 @@ import (
 	"strings"
 
 	"gopkg.in/yaml.v3"
-
-	"github.com/digitaldrywood/detent/internal/selector"
 )
 
 type ModelSelection struct {
-	Enabled       *bool                             `yaml:"enabled,omitempty" json:"enabled,omitempty"`
-	Preset        *string                           `yaml:"preset,omitempty" json:"preset,omitempty"`
-	NormalModel   *string                           `yaml:"normal_model,omitempty" json:"normal_model,omitempty"`
-	ComplexModel  *string                           `yaml:"complex_model,omitempty" json:"complex_model,omitempty"`
-	BackendKinds  *[]string                         `yaml:"backend_kinds,omitempty" json:"backend_kinds,omitempty"`
-	DefaultLevel  *string                           `yaml:"default_level,omitempty" json:"default_level,omitempty"`
-	Levels        map[string]ModelSelectionDefaults `yaml:"levels,omitempty" json:"levels,omitempty"`
-	Stages        map[string]ModelSelectionStage    `yaml:"stages,omitempty" json:"stages,omitempty"`
-	Rules         *[]ModelSelectionRule             `yaml:"rules,omitempty" json:"rules,omitempty"`
-	Unavailable   *string                           `yaml:"unavailable,omitempty" json:"unavailable,omitempty"`
-	FallbackOrder *[]string                         `yaml:"fallback_order,omitempty" json:"fallback_order,omitempty"`
-	Sources       map[string]string                 `yaml:"-" json:"sources,omitempty"`
-}
-
-type ModelSelectionDefaults struct {
-	Model                *string `yaml:"model,omitempty" json:"model,omitempty"`
-	Effort               *string `yaml:"effort,omitempty" json:"effort,omitempty"`
-	MaxSessionDurationMS *int    `yaml:"max_session_duration_ms,omitempty" json:"max_session_duration_ms,omitempty"`
-	MaxSessionTokens     *int64  `yaml:"max_session_tokens,omitempty" json:"max_session_tokens,omitempty"`
+	Enabled *bool                          `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	Stages  map[string]ModelSelectionStage `yaml:"stages,omitempty" json:"stages,omitempty"`
+	Sources map[string]string              `yaml:"-" json:"sources,omitempty"`
 }
 
 type ModelSelectionStage struct {
-	Backend         *string `yaml:"backend,omitempty" json:"backend,omitempty"`
-	Model           *string `yaml:"model,omitempty" json:"model,omitempty"`
-	Effort          *string `yaml:"effort,omitempty" json:"effort,omitempty"`
-	Level           *string `yaml:"level,omitempty" json:"level,omitempty"`
-	IssueComplexity *bool   `yaml:"issue_complexity,omitempty" json:"issue_complexity,omitempty"`
+	Backend *string `yaml:"backend,omitempty" json:"backend,omitempty"`
+	Model   *string `yaml:"model,omitempty" json:"model,omitempty"`
+	Effort  *string `yaml:"effort,omitempty" json:"effort,omitempty"`
 }
 
-type ModelSelectionRule struct {
-	Name     string            `yaml:"name" json:"name"`
-	Disabled bool              `yaml:"disabled,omitempty" json:"disabled,omitempty"`
-	Level    string            `yaml:"level" json:"level"`
-	Roles    []string          `yaml:"roles,omitempty" json:"roles,omitempty"`
-	Selector selector.Selector `yaml:"selector,omitempty" json:"selector,omitempty"`
-	Efforts  []string          `yaml:"efforts,omitempty" json:"efforts,omitempty"`
+type legacyModelSelectionDefaults struct {
+	Model                *string `json:"model,omitempty"`
+	Effort               *string `json:"effort,omitempty"`
+	MaxSessionDurationMS *int    `json:"max_session_duration_ms,omitempty"`
+	MaxSessionTokens     *int64  `json:"max_session_tokens,omitempty"`
+}
+
+type legacyModelSelectionStage struct {
+	Backend         *string `json:"backend,omitempty"`
+	Model           *string `json:"model,omitempty"`
+	Effort          *string `json:"effort,omitempty"`
+	Level           *string `json:"level,omitempty"`
+	IssueComplexity *bool   `json:"issue_complexity,omitempty"`
+}
+
+type legacyModelSelection struct {
+	Enabled       *bool                                   `json:"enabled,omitempty"`
+	Preset        *string                                 `json:"preset,omitempty"`
+	NormalModel   *string                                 `json:"normal_model,omitempty"`
+	ComplexModel  *string                                 `json:"complex_model,omitempty"`
+	BackendKinds  *[]string                               `json:"backend_kinds,omitempty"`
+	DefaultLevel  *string                                 `json:"default_level,omitempty"`
+	Levels        map[string]legacyModelSelectionDefaults `json:"levels,omitempty"`
+	Stages        map[string]legacyModelSelectionStage    `json:"stages,omitempty"`
+	Rules         json.RawMessage                         `json:"rules,omitempty"`
+	Unavailable   *string                                 `json:"unavailable,omitempty"`
+	FallbackOrder *[]string                               `json:"fallback_order,omitempty"`
+	Sources       map[string]string                       `json:"sources,omitempty"`
+}
+
+func decodeLegacyModelSelection(data []byte) (legacyModelSelection, error) {
+	var raw legacyModelSelection
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&raw); err != nil {
+		return legacyModelSelection{}, err
+	}
+	return raw, nil
+}
+
+func UnmarshalStoredModelSelection(data []byte) (ModelSelection, error) {
+	return UnmarshalStoredModelSelectionWithBase(data, nil)
+}
+
+func UnmarshalStoredModelSelectionWithBase(data, baseData []byte) (ModelSelection, error) {
+	raw, err := decodeLegacyModelSelection(data)
+	if err != nil {
+		return ModelSelection{}, err
+	}
+	var base *legacyModelSelection
+	if len(bytes.TrimSpace(baseData)) > 0 {
+		decodedBase, err := decodeLegacyModelSelection(baseData)
+		if err != nil {
+			return ModelSelection{}, err
+		}
+		base = &decodedBase
+	}
+	return flattenLegacyModelSelection(raw, base), nil
+}
+
+func flattenLegacyModelSelection(raw legacyModelSelection, base *legacyModelSelection) ModelSelection {
+	p := ModelSelection{
+		Enabled: raw.Enabled,
+		Sources: raw.Sources,
+	}
+
+	rawPresetSolFirst := selectionString(raw.Preset) == "sol_first"
+	basePresetSolFirst := base != nil && selectionString(base.Preset) == "sol_first"
+	presetSolFirst := rawPresetSolFirst || basePresetSolFirst
+
+	normalModel := selectionString(raw.NormalModel)
+	if normalModel == "" && base != nil {
+		normalModel = selectionString(base.NormalModel)
+	}
+	if normalModel == "" && presetSolFirst {
+		normalModel = "gpt-5.6-sol"
+	}
+	if normalModel == "" && base != nil {
+		if st, ok := base.Stages["code"]; ok {
+			if candidate := selectionString(st.Model); candidate != "" && candidate != "normal" && candidate != "complex" {
+				normalModel = candidate
+			}
+		}
+	}
+
+	complexModel := selectionString(raw.ComplexModel)
+	if complexModel == "" && base != nil {
+		complexModel = selectionString(base.ComplexModel)
+	}
+	if complexModel == "" && presetSolFirst {
+		complexModel = "gpt-6-astra"
+	}
+	if complexModel == "" && base != nil {
+		if st, ok := base.Stages["plan"]; ok {
+			if candidate := selectionString(st.Model); candidate != "" && candidate != "normal" && candidate != "complex" {
+				complexModel = candidate
+			}
+		}
+	}
+
+	defaultLevel := selectionString(raw.DefaultLevel)
+	if defaultLevel == "" && base != nil {
+		defaultLevel = selectionString(base.DefaultLevel)
+	}
+	if defaultLevel == "" && presetSolFirst {
+		defaultLevel = "normal"
+	}
+
+	resolveAlias := func(value string) string {
+		value = strings.TrimSpace(value)
+		switch value {
+		case "normal":
+			if normalModel != "" {
+				return normalModel
+			}
+		case "complex":
+			if complexModel != "" {
+				return complexModel
+			}
+		}
+		return value
+	}
+
+	levelDef := func(name string) (string, string) {
+		var model, effort string
+		if base != nil {
+			if def, ok := base.Levels[name]; ok {
+				model = resolveAlias(selectionString(def.Model))
+				effort = selectionString(def.Effort)
+			}
+		}
+		if def, ok := raw.Levels[name]; ok {
+			if m := resolveAlias(selectionString(def.Model)); m != "" {
+				model = m
+			}
+			if e := selectionString(def.Effort); e != "" {
+				effort = e
+			}
+		}
+		if model != "" || effort != "" {
+			return model, effort
+		}
+		if presetSolFirst {
+			switch name {
+			case "normal":
+				return normalModel, "medium"
+			case "complex":
+				return complexModel, "medium"
+			case "very_complex":
+				return complexModel, "high"
+			}
+		}
+		return "", ""
+	}
+
+	rawHasLegacyLadder := rawPresetSolFirst || raw.NormalModel != nil || raw.ComplexModel != nil || raw.DefaultLevel != nil || len(raw.Levels) > 0
+
+	if raw.Stages != nil {
+		p.Stages = make(map[string]ModelSelectionStage, len(raw.Stages))
+		for name, st := range raw.Stages {
+			stage := ModelSelectionStage{
+				Backend: st.Backend,
+				Effort:  st.Effort,
+			}
+			explicitLevel := selectionString(st.Level)
+			inheritLevelDefaults := base == nil || explicitLevel != "" || rawHasLegacyLadder
+			lvl := explicitLevel
+			if lvl == "" && inheritLevelDefaults {
+				lvl = defaultLevel
+			}
+			var lvlModel, lvlEffort string
+			if lvl != "" {
+				lvlModel, lvlEffort = levelDef(lvl)
+			}
+			if st.Model != nil {
+				resolved := resolveAlias(*st.Model)
+				stage.Model = &resolved
+			} else if inheritLevelDefaults && (name != "review" || selectionString(st.Backend) != "") {
+				if lvlModel != "" {
+					stage.Model = new(lvlModel)
+				}
+			}
+			if stage.Effort == nil && inheritLevelDefaults && lvlEffort != "" {
+				stage.Effort = new(lvlEffort)
+			}
+			p.Stages[name] = stage
+		}
+		return p
+	}
+
+	if rawHasLegacyLadder {
+		if base != nil && base.Stages != nil {
+			merged := raw
+			merged.Stages = base.Stages
+			return flattenLegacyModelSelection(merged, base)
+		}
+		stages := map[string]ModelSelectionStage{}
+		lvlModel, lvlEffort := levelDef(defaultLevel)
+		if lvlModel == "" {
+			lvlModel = normalModel
+		}
+		for _, name := range []string{"code", "rework", "merge", "routine", "security_audit"} {
+			var st ModelSelectionStage
+			if lvlModel != "" {
+				st.Model = new(lvlModel)
+			}
+			if lvlEffort != "" {
+				st.Effort = new(lvlEffort)
+			}
+			if st.Model != nil || st.Effort != nil {
+				stages[name] = st
+			}
+		}
+		for _, name := range []string{"plan", "validator"} {
+			var st ModelSelectionStage
+			if presetSolFirst {
+				if lvlModel != "" {
+					st.Model = new(lvlModel)
+				}
+				if lvlEffort != "" {
+					st.Effort = new(lvlEffort)
+				}
+			} else if complexModel != "" {
+				st.Model = new(complexModel)
+			}
+			if st.Model != nil || st.Effort != nil {
+				stages[name] = st
+			}
+		}
+		if presetSolFirst && lvlEffort != "" {
+			stages["review"] = ModelSelectionStage{Effort: new(lvlEffort)}
+		}
+		if len(stages) > 0 {
+			p.Stages = stages
+		}
+	}
+	return p
 }
 
 func (p ModelSelection) MarshalYAML() (any, error) {
@@ -57,13 +268,8 @@ func (p ModelSelection) MarshalYAML() (any, error) {
 	if err := node.Encode(plain(p)); err != nil {
 		return nil, err
 	}
-	for _, field := range []struct {
-		name  string
-		empty bool
-	}{{"levels", p.Levels != nil && len(p.Levels) == 0}, {"stages", p.Stages != nil && len(p.Stages) == 0}} {
-		if field.empty {
-			node.Content = append(node.Content, &yaml.Node{Kind: yaml.ScalarNode, Value: field.name}, &yaml.Node{Kind: yaml.MappingNode})
-		}
+	if p.Stages != nil && len(p.Stages) == 0 {
+		node.Content = append(node.Content, &yaml.Node{Kind: yaml.ScalarNode, Value: "stages"}, &yaml.Node{Kind: yaml.MappingNode})
 	}
 	return &node, nil
 }
@@ -74,45 +280,15 @@ func (p ModelSelection) MarshalJSON() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	fields := make(map[string]json.RawMessage)
-	if err := json.Unmarshal(raw, &fields); err != nil {
-		return nil, err
-	}
-	if p.Levels != nil && len(p.Levels) == 0 {
-		fields["levels"] = json.RawMessage(`{}`)
-	}
 	if p.Stages != nil && len(p.Stages) == 0 {
+		fields := make(map[string]json.RawMessage)
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			return nil, err
+		}
 		fields["stages"] = json.RawMessage(`{}`)
+		return json.Marshal(fields)
 	}
-	return json.Marshal(fields)
-}
-
-func SolFirstModelSelection() ModelSelection {
-	return ModelSelection{
-		Enabled: new(true), Preset: new("sol_first"),
-		NormalModel: new("gpt-5.6-sol"), ComplexModel: new("gpt-6-astra"),
-		BackendKinds: &[]string{AgentBackendCodex}, DefaultLevel: new("normal"),
-		Levels: map[string]ModelSelectionDefaults{
-			"normal":       {Model: new("normal"), Effort: new("medium")},
-			"complex":      {Model: new("complex"), Effort: new("medium")},
-			"very_complex": {Model: new("complex"), Effort: new("high")},
-		},
-		Stages: map[string]ModelSelectionStage{
-			"code":           {IssueComplexity: new(true)},
-			"plan":           {IssueComplexity: new(true)},
-			"rework":         {IssueComplexity: new(true)},
-			"merge":          {IssueComplexity: new(false)},
-			"routine":        {IssueComplexity: new(false)},
-			"review":         {IssueComplexity: new(false)},
-			"validator":      {IssueComplexity: new(false)},
-			"security_audit": {IssueComplexity: new(false)},
-		},
-		Rules: &[]ModelSelectionRule{
-			{Name: "very_complex", Level: "very_complex", Selector: selector.Selector{Labels: selector.Labels{Include: []string{"complexity:very-complex"}}}},
-			{Name: "complex", Level: "complex", Selector: selector.Selector{Labels: selector.Labels{Include: []string{"complexity:complex"}}}},
-		},
-		Unavailable: new("fallback"), FallbackOrder: &[]string{"normal"},
-	}
+	return raw, nil
 }
 
 func (p ModelSelection) Active() bool {
@@ -120,18 +296,7 @@ func (p ModelSelection) Active() bool {
 }
 
 func (p ModelSelection) Configured() bool {
-	return p.Enabled != nil || p.Preset != nil || p.NormalModel != nil || p.ComplexModel != nil || p.BackendKinds != nil || p.DefaultLevel != nil || p.Levels != nil || p.Stages != nil || p.Rules != nil || p.Unavailable != nil || p.FallbackOrder != nil
-}
-
-func (p ModelSelection) Model(value string) string {
-	switch value {
-	case "normal":
-		return selectionString(p.NormalModel)
-	case "complex":
-		return selectionString(p.ComplexModel)
-	default:
-		return strings.TrimSpace(value)
-	}
+	return p.Enabled != nil || p.Stages != nil
 }
 
 func selectionString(value *string) string {
@@ -142,14 +307,7 @@ func selectionString(value *string) string {
 }
 
 func ResolveModelSelection(instance, project ModelSelection) ModelSelection {
-	preset := instance.Preset
-	if project.Preset != nil {
-		preset = project.Preset
-	}
 	result := ModelSelection{Sources: map[string]string{}}
-	if selectionString(preset) == "sol_first" {
-		result.overlay(SolFirstModelSelection(), "preset")
-	}
 	result.overlay(instance, "instance")
 	result.overlay(project, "project")
 	return result
@@ -164,29 +322,6 @@ func selectionOverride[T any](target **T, value *T, sources map[string]string, k
 
 func (p *ModelSelection) overlay(v ModelSelection, source string) {
 	selectionOverride(&p.Enabled, v.Enabled, p.Sources, "enabled", source)
-	selectionOverride(&p.Preset, v.Preset, p.Sources, "preset", source)
-	selectionOverride(&p.NormalModel, v.NormalModel, p.Sources, "normal_model", source)
-	selectionOverride(&p.ComplexModel, v.ComplexModel, p.Sources, "complex_model", source)
-	selectionOverride(&p.BackendKinds, v.BackendKinds, p.Sources, "backend_kinds", source)
-	selectionOverride(&p.DefaultLevel, v.DefaultLevel, p.Sources, "default_level", source)
-	selectionOverride(&p.Unavailable, v.Unavailable, p.Sources, "unavailable", source)
-	selectionOverride(&p.FallbackOrder, v.FallbackOrder, p.Sources, "fallback_order", source)
-	if v.Levels != nil {
-		p.Levels = maps.Clone(p.Levels)
-		if len(v.Levels) == 0 || p.Levels == nil {
-			p.Levels = map[string]ModelSelectionDefaults{}
-			maps.DeleteFunc(p.Sources, func(key, _ string) bool { return strings.HasPrefix(key, "levels.") })
-		}
-		p.Sources["levels"] = source
-		for name, value := range v.Levels {
-			level := p.Levels[name]
-			selectionOverride(&level.Model, value.Model, p.Sources, "levels."+name+".model", source)
-			selectionOverride(&level.Effort, value.Effort, p.Sources, "levels."+name+".effort", source)
-			selectionOverride(&level.MaxSessionDurationMS, value.MaxSessionDurationMS, p.Sources, "levels."+name+".max_session_duration_ms", source)
-			selectionOverride(&level.MaxSessionTokens, value.MaxSessionTokens, p.Sources, "levels."+name+".max_session_tokens", source)
-			p.Levels[name] = level
-		}
-	}
 	if v.Stages != nil {
 		p.Stages = maps.Clone(p.Stages)
 		if len(v.Stages) == 0 || p.Stages == nil {
@@ -199,104 +334,59 @@ func (p *ModelSelection) overlay(v ModelSelection, source string) {
 			selectionOverride(&stage.Backend, value.Backend, p.Sources, "stages."+name+".backend", source)
 			selectionOverride(&stage.Model, value.Model, p.Sources, "stages."+name+".model", source)
 			selectionOverride(&stage.Effort, value.Effort, p.Sources, "stages."+name+".effort", source)
-			selectionOverride(&stage.Level, value.Level, p.Sources, "stages."+name+".level", source)
-			selectionOverride(&stage.IssueComplexity, value.IssueComplexity, p.Sources, "stages."+name+".issue_complexity", source)
 			p.Stages[name] = stage
 		}
 	}
-	if v.Rules != nil {
-		if len(*v.Rules) == 0 {
-			maps.DeleteFunc(p.Sources, func(key, _ string) bool { return strings.HasPrefix(key, "rules.") })
-		}
-		rules := []ModelSelectionRule{}
-		if p.Rules != nil && len(*v.Rules) > 0 {
-			rules = slices.Clone(*p.Rules)
-		}
-		for _, rule := range *v.Rules {
-			index := slices.IndexFunc(rules, func(existing ModelSelectionRule) bool { return existing.Name == rule.Name })
-			if index < 0 {
-				rules = append(rules, rule)
-			} else {
-				rules[index] = rule
-			}
-			p.Sources["rules."+rule.Name] = source
-		}
-		p.Rules = &rules
-		p.Sources["rules"] = source
+}
+
+func validModelSelectionStage(name string) bool {
+	switch name {
+	case "plan", "code", "rework", "review", "merge", "validator", "routine", "security_audit":
+		return true
+	default:
+		return false
+	}
+}
+
+func validModelSelectionBackend(value string) bool {
+	switch value {
+	case AgentBackendCodex, AgentBackendClaudeCode, AgentBackendAntigravity, AgentBackendOpenCode, AgentBackendPiAgent:
+		return true
+	default:
+		return false
+	}
+}
+
+func validModelSelectionEffort(value string) bool {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "none", "minimal", "low", "medium", "high", "xhigh":
+		return true
+	default:
+		return false
 	}
 }
 
 func (p ModelSelection) Validate() []string {
 	var problems []string
 	add := func(field, reason string) { problems = append(problems, "agents.model_selection."+field+" "+reason) }
-	if preset := selectionString(p.Preset); preset != "" && preset != "sol_first" {
-		add("preset", "must be sol_first or empty")
-	}
 	if !p.Active() {
 		return problems
 	}
-	for _, field := range []struct {
-		name  string
-		value *string
-	}{
-		{"normal_model", p.NormalModel}, {"complex_model", p.ComplexModel}, {"default_level", p.DefaultLevel},
-	} {
-		if selectionString(field.value) == "" {
-			add(field.name, "is required when enabled")
-		}
-	}
-	if p.Unavailable == nil || (*p.Unavailable != "fallback" && *p.Unavailable != "fail") {
-		add("unavailable", "must be fallback or fail")
-	}
-	if _, ok := p.Levels[selectionString(p.DefaultLevel)]; !ok {
-		add("default_level", "must reference a configured level")
-	}
-	for name, level := range p.Levels {
-		if level.MaxSessionDurationMS != nil && *level.MaxSessionDurationMS < 0 {
-			add("levels."+name+".max_session_duration_ms", "must be non-negative")
-		}
-		if level.MaxSessionTokens != nil && *level.MaxSessionTokens < 0 {
-			add("levels."+name+".max_session_tokens", "must be non-negative")
-		}
-		if p.Model(selectionString(level.Model)) == "" {
-			add("levels."+name+".model", "is required")
-		}
-		if selectionString(level.Effort) == "" {
-			add("levels."+name+".effort", "is required")
-		}
-		if selectionString(level.Effort) == "max" {
-			add("levels."+name+".effort", "must not automatically assign max")
-		}
+	if len(p.Stages) == 0 {
+		add("stages", "is required when enabled")
 	}
 	for name, stage := range p.Stages {
-		if stage.Level != nil && *stage.Level != "" {
-			if _, ok := p.Levels[*stage.Level]; !ok {
-				add("stages."+name+".level", "must reference a configured level")
-			}
+		if !validModelSelectionStage(name) {
+			add("stages."+name, "is not a supported stage")
 		}
-		if selectionString(stage.Effort) == "max" {
-			add("stages."+name+".effort", "must not automatically assign max")
+		if backend := selectionString(stage.Backend); backend != "" && !validModelSelectionBackend(backend) {
+			add("stages."+name+".backend", "must be one of codex, claude_code, antigravity, opencode, pi_agent")
 		}
-	}
-	if p.Rules != nil {
-		seen := map[string]bool{}
-		for _, rule := range *p.Rules {
-			if len(rule.Name) > 80 || !validAgentIdentityLabel(rule.Name) {
-				add("rules", "names must be sanitized labels of at most 80 characters")
-			}
-			if rule.Name == "" || seen[rule.Name] {
-				add("rules", "must have unique nonempty names")
-			}
-			seen[rule.Name] = true
-			if rule.Disabled {
-				continue
-			}
-			if _, ok := p.Levels[rule.Level]; !ok {
-				add("rules."+rule.Name+".level", "must reference a configured level")
-			}
-			problems = append(problems, rule.Selector.Validate("agents.model_selection.rules."+rule.Name+".selector")...)
-			if !rule.Selector.Configured() && len(rule.Efforts) == 0 {
-				add("rules."+rule.Name, "requires a selector or explicit efforts")
+		if effort := selectionString(stage.Effort); effort != "" {
+			if strings.EqualFold(effort, "max") {
+				add("stages."+name+".effort", "must not automatically assign max")
+			} else if !validModelSelectionEffort(effort) {
+				add("stages."+name+".effort", "must be one of none, minimal, low, medium, high, xhigh")
 			}
 		}
 	}
@@ -318,24 +408,6 @@ func (a Agents) ValidateDefaults() error {
 		return fmt.Errorf("invalid agent defaults: %s", strings.Join(problems, "; "))
 	}
 	return nil
-}
-
-// SessionAgent snapshots the selected level's limits over the project guards.
-// An omitted limit inherits the project value; explicit zero disables that limit.
-// The caller passes the level already selected for the session (empty when the
-// backend does not participate in automatic selection).
-func (p ModelSelection) SessionAgent(agent Agent, level string) Agent {
-	if !p.Active() || level == "" {
-		return agent
-	}
-	defaults := p.Levels[level]
-	if defaults.MaxSessionDurationMS != nil {
-		agent.MaxSessionDurationMS = *defaults.MaxSessionDurationMS
-	}
-	if defaults.MaxSessionTokens != nil {
-		agent.MaxSessionTokens = *defaults.MaxSessionTokens
-	}
-	return agent
 }
 
 func ResolveCloudModelSelection(organization, project ModelSelection) ModelSelection {
