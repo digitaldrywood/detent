@@ -9,7 +9,9 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"strings"
 	"time"
+	"unicode"
 )
 
 const MaxAge = 2 * time.Minute
@@ -55,6 +57,8 @@ type ModelDetail struct {
 }
 
 const MaxUsageWindows = 8
+const MaxAccountIdentityLength = 128
+const AccountIdentityUnauthenticated = "unauthenticated"
 
 type UsageWindow struct {
 	Kind        string    `json:"kind"`
@@ -80,6 +84,7 @@ type Report struct {
 	Backend            string         `json:"backend"`
 	AccountAlias       string         `json:"account_alias"`
 	SharedAccountAlias string         `json:"shared_account_alias,omitempty"`
+	AccountIdentity    string         `json:"account_identity,omitempty"`
 	Models             []string       `json:"models"`
 	ModelDetails       []ModelDetail  `json:"model_details,omitempty"`
 	MaxConcurrent      int            `json:"max_concurrent,omitempty"`
@@ -131,6 +136,9 @@ func Validate(reports []Report) error {
 		}
 		if !ValidBilling(r.Billing) {
 			return errors.New("provider billing must be subscription, api_key or unknown")
+		}
+		if !ValidAccountIdentity(r.AccountIdentity) {
+			return errors.New("provider account identity must be a bounded non-secret identifier")
 		}
 		if err := validateUsageWindows(r.UsageWindows); err != nil {
 			return err
@@ -276,4 +284,104 @@ func (r Report) BillingBasis() string {
 		return "unknown"
 	}
 	return r.Billing
+}
+
+var secretIdentityPrefixes = []string{
+	"sk-",
+	"sk_",
+	"pk-",
+	"pk_",
+	"ghp_",
+	"gho_",
+	"ghu_",
+	"ghs_",
+	"ghr_",
+	"github_pat_",
+	"ya29.",
+	"aiza",
+	"akia",
+	"eyj",
+	"xoxb-",
+	"xoxp-",
+	"sess-",
+	"ant-",
+	"dt_",
+}
+
+var basicAuthCredential = regexp.MustCompile(`^[A-Za-z0-9+/]{12,}={0,2}$`)
+
+var secretIdentityFragments = []string{
+	"token=",
+	"secret=",
+	"password=",
+	"apikey=",
+	"api_key=",
+	"cookie=",
+	"authorization:",
+}
+
+var opaqueSecretToken = regexp.MustCompile(`^[A-Za-z0-9+/=_-]{40,}$`)
+
+func SanitizeAccountIdentity(raw string) string {
+	for _, r := range raw {
+		if unicode.IsControl(r) {
+			return ""
+		}
+	}
+	fields := strings.Fields(strings.TrimSpace(raw))
+	if len(fields) == 0 {
+		return ""
+	}
+	candidate := strings.Join(fields, " ")
+	if !ValidAccountIdentity(candidate) {
+		return ""
+	}
+	return candidate
+}
+
+func ValidAccountIdentity(identity string) bool {
+	if identity == "" {
+		return true
+	}
+	if strings.TrimSpace(identity) != identity {
+		return false
+	}
+	if len([]rune(identity)) > MaxAccountIdentityLength {
+		return false
+	}
+	for _, r := range identity {
+		if unicode.IsControl(r) {
+			return false
+		}
+	}
+	if looksLikeSecretIdentity(identity) {
+		return false
+	}
+	return true
+}
+
+func looksLikeSecretIdentity(identity string) bool {
+	lower := strings.ToLower(identity)
+	if strings.HasPrefix(lower, "bearer ") {
+		return true
+	}
+	if strings.HasPrefix(lower, "basic ") && basicAuthCredential.MatchString(strings.TrimSpace(identity[len("basic "):])) {
+		return true
+	}
+	if !strings.ContainsAny(identity, "@ ") {
+		for _, prefix := range secretIdentityPrefixes {
+			if strings.HasPrefix(lower, prefix) {
+				return true
+			}
+		}
+		if opaqueSecretToken.MatchString(identity) {
+			return true
+		}
+	}
+	for _, fragment := range secretIdentityFragments {
+		if strings.Contains(lower, fragment) {
+			return true
+		}
+	}
+	return false
 }

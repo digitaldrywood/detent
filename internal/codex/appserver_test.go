@@ -3457,21 +3457,50 @@ func mustMarshalJSON(t *testing.T, value any) string {
 func TestAccountBillingBasis(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
-		account Account
-		want    string
+		account      Account
+		want         string
+		wantIdentity string
 	}{
-		{Account{Type: "chatgpt", PlanType: "pro"}, "subscription"},
-		{Account{Type: "chatgpt", PlanType: "plus"}, "subscription"},
-		{Account{Type: "apiKey"}, "api_key"},
-		{Account{Type: "chatgpt", PlanType: "self_serve_business_usage_based"}, "api_key"},
-		{Account{Type: "chatgpt", PlanType: "enterprise_cbp_usage_based"}, "api_key"},
-		{Account{}, "unknown"},
-		{Account{Type: "future"}, "unknown"},
+		{Account{Type: "chatgpt", Email: "operator@example.com", PlanType: "pro"}, "subscription", "operator@example.com"},
+		{Account{Type: "chatgpt", WorkspaceName: "Example Workspace", PlanType: "plus"}, "subscription", "Example Workspace"},
+		{Account{Type: "chatgpt", Email: "sk-proj-secret", PlanType: "pro"}, "subscription", ""},
+		{Account{Type: "apiKey"}, "api_key", ""},
+		{Account{Type: "chatgpt", PlanType: "self_serve_business_usage_based"}, "api_key", ""},
+		{Account{Type: "chatgpt", PlanType: "enterprise_cbp_usage_based"}, "api_key", ""},
+		{Account{RequiresOpenAIAuth: true}, "unknown", "unauthenticated"},
+		{Account{}, "unknown", ""},
+		{Account{Type: "future"}, "unknown", ""},
 	} {
 		t.Run(test.account.Type+"/"+test.account.PlanType, func(t *testing.T) {
 			if got := test.account.BillingBasis(); got != test.want {
 				t.Fatalf("billing = %q, want %q", got, test.want)
 			}
+			if got := test.account.Identity(); got != test.wantIdentity {
+				t.Fatalf("identity = %q, want %q", got, test.wantIdentity)
+			}
 		})
+	}
+}
+
+func TestAppServerProviderStatus(t *testing.T) {
+	t.Parallel()
+	transport := newFakeAppServerTransport([]Message{
+		responseMessage(t, initializeRequestID, `{}`),
+		responseMessage(t, accountReadRequestID, `{"account":{"type":"chatgpt","email":"operator@example.com","planType":"pro"},"requiresOpenaiAuth":true}`),
+		responseMessage(t, rateLimitsReadRequestID, `{"rateLimits":{"limitId":"codex","primary":{"usedPercent":15,"windowDurationMins":300},"secondary":{"usedPercent":32,"windowDurationMins":10080}}}`),
+	})
+	server, err := NewAppServer(staticTransportFactory{transport: transport})
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, err := server.ProviderStatus(t.Context())
+	if err != nil {
+		t.Fatalf("ProviderStatus() err = %v", err)
+	}
+	if status.Billing != "subscription" || status.AccountIdentity != "operator@example.com" {
+		t.Fatalf("status = %+v", status)
+	}
+	if status.RateLimits == nil || status.RateLimits.Primary == nil || status.RateLimits.Primary.WindowKind != "five_hour" || status.RateLimits.Secondary == nil || status.RateLimits.Secondary.WindowKind != "weekly" {
+		t.Fatalf("rate limits = %+v", status.RateLimits)
 	}
 }

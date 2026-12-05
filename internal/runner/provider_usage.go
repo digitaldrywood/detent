@@ -18,6 +18,8 @@ type ProviderUsage struct {
 	mu               sync.Mutex
 	windows          map[string][]providercapacity.UsageWindow
 	billing          map[string]string
+	accountIdentity  map[string]string
+	statusProbedAt   map[string]time.Time
 	capacityMu       sync.Mutex
 	capacity         map[capacityReadKey]*capacityRead
 	capacityAccounts map[capacityReadKey]capacityReadKey
@@ -202,4 +204,67 @@ func (u *ProviderUsage) Billing(backend string) string {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	return (providercapacity.Report{Billing: u.billing[backend]}).BillingBasis()
+}
+
+func (u *ProviderUsage) ObserveAccountIdentity(backend, identity string) {
+	if u == nil || backend == "" {
+		return
+	}
+	sanitized := providercapacity.SanitizeAccountIdentity(identity)
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.accountIdentity == nil {
+		u.accountIdentity = make(map[string]string)
+	}
+	if _, exists := u.accountIdentity[backend]; !exists && len(u.accountIdentity) >= 32 {
+		return
+	}
+	if sanitized == "" {
+		delete(u.accountIdentity, backend)
+		return
+	}
+	u.accountIdentity[backend] = sanitized
+}
+
+func (u *ProviderUsage) AccountIdentity(backend string) string {
+	if u == nil {
+		return ""
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.accountIdentity[backend]
+}
+
+func (u *ProviderUsage) ObserveStatus(backend string, status AgentProviderStatus) {
+	if u == nil || backend == "" {
+		return
+	}
+	u.ObserveBilling(backend, status.Billing)
+	u.ObserveAccountIdentity(backend, status.AccountIdentity)
+	u.Observe(backend, status.RateLimits)
+}
+
+func (u *ProviderUsage) StatusProbeFresh(backend string, now time.Time) bool {
+	if u == nil || backend == "" || now.IsZero() {
+		return false
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	last, ok := u.statusProbedAt[backend]
+	return ok && !now.Before(last) && now.Before(last.Add(time.Minute))
+}
+
+func (u *ProviderUsage) MarkStatusProbed(backend string, now time.Time) {
+	if u == nil || backend == "" || now.IsZero() {
+		return
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.statusProbedAt == nil {
+		u.statusProbedAt = make(map[string]time.Time)
+	}
+	if _, exists := u.statusProbedAt[backend]; !exists && len(u.statusProbedAt) >= 32 {
+		return
+	}
+	u.statusProbedAt[backend] = now
 }

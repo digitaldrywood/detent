@@ -30,8 +30,8 @@ function countdown(iso: string, current: number): string {
   return hours < 48 ? `${hours}h` : `${Math.round(hours / 24)}d`;
 }
 
-const WINDOW_ORDER = ["five_hour", "weekly"];
-const WINDOW_LABELS: Record<string, string> = { five_hour: "5-hour", weekly: "Weekly" };
+const WINDOW_ORDER = ["five_hour", "weekly", "seven_day"];
+const WINDOW_LABELS: Record<string, string> = { five_hour: "5-hour", weekly: "Weekly", seven_day: "Seven day" };
 
 export function usageWindowKinds(capacities: readonly ProviderCapacity[]): string[] {
   const kinds = new Set(capacities.filter((capacity) => capacity.billing !== "api_key").flatMap((capacity) => capacity.usage_windows?.map((window) => window.kind) ?? []));
@@ -109,4 +109,25 @@ export function ProviderUsage({ capacity, now }: { readonly capacity: ProviderCa
 
 export function billingLabel(capacity: ProviderCapacity): string {
   return capacity.billing === "subscription" ? "Subscription" : capacity.billing === "api_key" ? "API key" : "Billing unknown";
+}
+
+export function accountIdentityLabel(capacity: ProviderCapacity): { readonly label: string; readonly state: "known" | "unauthenticated" | "unknown" } {
+  const identity = capacity.account_identity?.trim() ?? "";
+  if (identity === "unauthenticated") return { label: "Not signed in", state: "unauthenticated" };
+  if (identity !== "") return { label: identity, state: "known" };
+  return { label: "Unknown", state: "unknown" };
+}
+
+export function ProviderAccountCell({ capacity }: { readonly capacity: ProviderCapacity }): React.ReactElement {
+  const { label, state } = accountIdentityLabel(capacity);
+  if (state === "unauthenticated") {
+    return <span data-account-identity="unauthenticated" className="text-warning-foreground">{label}</span>;
+  }
+  if (state === "unknown") {
+    return <span data-account-identity="unknown" className="text-muted-foreground/60">{label}</span>;
+  }
+  return <Tooltip>
+    <TooltipTrigger render={<span tabIndex={0} data-account-identity="known" aria-label={`Signed in as ${label}`} className="inline-block max-w-44 truncate align-bottom text-foreground" />}>{label}</TooltipTrigger>
+    <TooltipPopup side="top">{label}</TooltipPopup>
+  </Tooltip>;
 }

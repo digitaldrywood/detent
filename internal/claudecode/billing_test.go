@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runner"
 )
 
@@ -33,16 +34,18 @@ func TestInitBillingObservation(t *testing.T) {
 func TestNativeClaudeBilling(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
-		name, raw, want string
-		fails           bool
+		name, raw, want, wantIdentity string
+		fails                         bool
 	}{
-		{"subscription", `{"loggedIn":true,"authMethod":"claude.ai","apiKeySource":"none","email":"private@example.com"}`, "subscription", false},
-		{"oauth token", `{"loggedIn":true,"authMethod":"oauth_token"}`, "subscription", false},
-		{"key overrides login", `{"loggedIn":true,"authMethod":"claude.ai","apiKeySource":"ANTHROPIC_API_KEY"}`, "api_key", false},
-		{"third party", `{"loggedIn":true,"authMethod":"third_party"}`, "api_key", false},
-		{"not signed in", `{"loggedIn":false,"authMethod":"none"}`, "unknown", false},
-		{"old client", `{}`, "unknown", false},
-		{"invalid", `private@example.com`, "unknown", true},
+		{"subscription", `{"loggedIn":true,"authMethod":"claude.ai","apiKeySource":"none","email":"private@example.com"}`, "subscription", "private@example.com", false},
+		{"org fallback", `{"loggedIn":true,"authMethod":"claude.ai","orgName":"Example Org"}`, "subscription", "Example Org", false},
+		{"secret redacted", `{"loggedIn":true,"authMethod":"claude.ai","email":"sk-ant-api03-secret"}`, "subscription", "", false},
+		{"oauth token", `{"loggedIn":true,"authMethod":"oauth_token"}`, "subscription", "", false},
+		{"key overrides login", `{"loggedIn":true,"authMethod":"claude.ai","apiKeySource":"ANTHROPIC_API_KEY"}`, "api_key", "", false},
+		{"third party", `{"loggedIn":true,"authMethod":"third_party"}`, "api_key", "", false},
+		{"not signed in", `{"loggedIn":false,"authMethod":"none"}`, "unknown", providercapacity.AccountIdentityUnauthenticated, false},
+		{"old client", `{}`, "unknown", "", false},
+		{"invalid", `private@example.com`, "unknown", "", true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "status.json")
@@ -53,9 +56,9 @@ func TestNativeClaudeBilling(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, err := backend.BillingBasis(t.Context(), runner.AgentProcessRequest{})
-			if got != test.want || (err != nil) != test.fails {
-				t.Fatalf("billing = %q, err = %v, want %q", got, err, test.want)
+			status, err := backend.ProviderStatus(t.Context(), runner.AgentProcessRequest{})
+			if status.Billing != test.want || status.AccountIdentity != test.wantIdentity || (err != nil) != test.fails {
+				t.Fatalf("status = %+v, err = %v, want billing=%q identity=%q", status, err, test.want, test.wantIdentity)
 			}
 			if err != nil && strings.Contains(err.Error(), "private@example.com") {
 				t.Fatal("native content leaked into error")

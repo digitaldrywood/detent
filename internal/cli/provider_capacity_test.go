@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -70,16 +71,16 @@ func TestRunnerProviderReports(t *testing.T) {
 				usage.Observe("codex", &telemetry.RateLimits{Primary: &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: &percent, ObservedAt: &observed}})
 				explicit.UsageWindows = []providercapacity.UsageWindow{{Kind: "five_hour", PercentUsed: &percent, ObservedAt: observed}}
 			}
-			var billing func(context.Context, workflowconfig.AgentBackend) (string, error)
+			var billing func(context.Context, workflowconfig.AgentBackend) (runner.AgentProviderStatus, error)
 			if test.billing != "" || test.billingFail {
-				billing = func(_ context.Context, backend workflowconfig.AgentBackend) (string, error) {
+				billing = func(_ context.Context, backend workflowconfig.AgentBackend) (runner.AgentProviderStatus, error) {
 					if backend.ID != "codex" {
 						t.Fatalf("billing backend = %q", backend.ID)
 					}
 					if test.billingFail {
-						return "subscription", errors.New("native auth unavailable")
+						return runner.AgentProviderStatus{Billing: "subscription"}, errors.New("native auth unavailable")
 					}
-					return test.billing, nil
+					return runner.AgentProviderStatus{Billing: test.billing}, nil
 				}
 				if !test.billingFail {
 					explicit.Billing = test.billing
@@ -405,6 +406,50 @@ func TestAPIKeyReportSuppressesQuota(t *testing.T) {
 	}
 }
 
+func TestWithProviderStatusCachesAndDegrades(t *testing.T) {
+	t.Parallel()
+	usage := &runner.ProviderUsage{}
+	now := time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC)
+	backends := []workflowconfig.AgentBackend{
+		{ID: "codex", Kind: workflowconfig.AgentBackendCodex},
+		{ID: "antigravity", Kind: workflowconfig.AgentBackendAntigravity},
+	}
+	baseReports := func() []providercapacity.Report {
+		return []providercapacity.Report{
+			{Provider: "openai", Backend: "codex", AccountAlias: "runner", Models: []string{"provider_default"}, Availability: "unknown", ObservedAt: now},
+			{Provider: "google", Backend: "antigravity", AccountAlias: "runner", Models: []string{"provider_default"}, Availability: "unknown", ObservedAt: now},
+		}
+	}
+	calls := make(map[string]int)
+	var mu sync.Mutex
+	probe := func(_ context.Context, backend workflowconfig.AgentBackend) (runner.AgentProviderStatus, error) {
+		mu.Lock()
+		calls[backend.ID]++
+		mu.Unlock()
+		if backend.ID == "antigravity" {
+			return runner.AgentProviderStatus{}, errors.New("probe failed")
+		}
+		return runner.AgentProviderStatus{
+			Billing:         "subscription",
+			AccountIdentity: "operator@example.com",
+		}, nil
+	}
+	first := withProviderUsage(withProviderStatus(t.Context(), baseReports(), backends, now, probe, []*runner.ProviderUsage{usage}), []*runner.ProviderUsage{usage})
+	if first[0].Billing != "subscription" || first[0].AccountIdentity != "operator@example.com" {
+		t.Fatalf("first codex report = %+v", first[0])
+	}
+	if first[1].Billing != "unknown" || first[1].AccountIdentity != "" {
+		t.Fatalf("failed probe should degrade cleanly: %+v", first[1])
+	}
+	second := withProviderUsage(withProviderStatus(t.Context(), baseReports(), backends, now.Add(30*time.Second), probe, []*runner.ProviderUsage{usage}), []*runner.ProviderUsage{usage})
+	if second[0].AccountIdentity != "operator@example.com" {
+		t.Fatalf("cached codex report = %+v", second[0])
+	}
+	if calls["codex"] != 1 {
+		t.Fatalf("codex probe called %d times within cache window, want 1", calls["codex"])
+	}
+}
+
 func TestRunnerProviderCommandIdentity(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
@@ -485,5 +530,84 @@ func TestRunnerProviderMultiProjectAntigravity(t *testing.T) {
 		if err != nil || requirement.Backend != "antigravity" || requirement.Model != want.model || !reports[0].Supports(requirement) {
 			t.Fatalf("project %s DispatchCapacity = %+v, %v, want antigravity/%s", want.project.ID, requirement, err, want.model)
 		}
+	}
+}
+
+func TestWithProviderStatusPropagatesRateLimitsAndRunsConcurrently(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC)
+	resetAt := now.Add(4 * time.Hour)
+	fiveHourPct := 24.0
+	weeklyPct := 61.0
+	backends := []workflowconfig.AgentBackend{
+		{ID: "codex", Kind: workflowconfig.AgentBackendCodex},
+		{ID: "antigravity", Kind: workflowconfig.AgentBackendAntigravity},
+	}
+	baseReports := func() []providercapacity.Report {
+		return []providercapacity.Report{
+			{Provider: "openai", Backend: "codex", AccountAlias: "runner", Models: []string{"provider_default"}, Availability: "unknown", ObservedAt: now},
+			{Provider: "google", Backend: "antigravity", AccountAlias: "runner", Models: []string{"provider_default"}, Availability: "unknown", ObservedAt: now},
+		}
+	}
+
+	started := make(chan string, 2)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+
+	probe := func(ctx context.Context, backend workflowconfig.AgentBackend) (runner.AgentProviderStatus, error) {
+		started <- backend.ID
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return runner.AgentProviderStatus{}, ctx.Err()
+		}
+		if backend.ID == "codex" {
+			return runner.AgentProviderStatus{
+				Billing:         "subscription",
+				AccountIdentity: "codex@example.com",
+				RateLimits: &telemetry.RateLimits{
+					Primary:   &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: &fiveHourPct, ObservedAt: &now, ResetAt: &resetAt},
+					Secondary: &telemetry.RateLimitBucket{WindowKind: "weekly", PercentUsed: &weeklyPct, ObservedAt: &now},
+				},
+			}, nil
+		}
+		return runner.AgentProviderStatus{
+			Billing:         "subscription",
+			AccountIdentity: "agy@example.com",
+			RateLimits: &telemetry.RateLimits{
+				Secondary: &telemetry.RateLimitBucket{WindowKind: "weekly", PercentUsed: &weeklyPct, ObservedAt: &now},
+			},
+		}, nil
+	}
+
+	usage := &runner.ProviderUsage{}
+	done := make(chan []providercapacity.Report, 1)
+	go func() {
+		done <- withProviderUsage(withProviderStatus(t.Context(), baseReports(), backends, now, probe, []*runner.ProviderUsage{usage}), []*runner.ProviderUsage{usage})
+	}()
+
+	seen := map[string]bool{}
+	for range 2 {
+		select {
+		case id := <-started:
+			seen[id] = true
+		case <-t.Context().Done():
+			t.Fatalf("probes did not start concurrently: started=%v", seen)
+		}
+	}
+	releaseOnce.Do(func() { close(release) })
+	reports := <-done
+
+	if len(reports[0].UsageWindows) != 2 || reports[0].UsageWindows[0].Kind != "five_hour" || *reports[0].UsageWindows[0].PercentUsed != 24 || reports[0].UsageWindows[1].Kind != "weekly" || *reports[0].UsageWindows[1].PercentUsed != 61 {
+		t.Fatalf("codex UsageWindows = %+v, want five_hour=24 and weekly=61", reports[0].UsageWindows)
+	}
+	if len(reports[1].UsageWindows) != 1 || reports[1].UsageWindows[0].Kind != "weekly" || *reports[1].UsageWindows[0].PercentUsed != 61 {
+		t.Fatalf("antigravity UsageWindows = %+v, want weekly=61", reports[1].UsageWindows)
+	}
+
+	direct := withProviderStatus(t.Context(), baseReports(), backends, now, probe, nil)
+	if len(direct[0].UsageWindows) != 2 || len(direct[1].UsageWindows) != 1 {
+		t.Fatalf("direct probe without tracker did not propagate UsageWindows: %+v", direct)
 	}
 }

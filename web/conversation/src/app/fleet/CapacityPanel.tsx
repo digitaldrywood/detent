@@ -6,7 +6,7 @@ import { cn } from "../../lib/utils.ts";
 import { runnerUpdateStatusLabel } from "./format.ts";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../../components/ui/table.tsx";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../../components/ui/tooltip.tsx";
-import { billingLabel, ProviderFreshness, UsageWindowCell, usageWindowKinds, usageWindowLabel } from "./ProviderUsage.tsx";
+import { billingLabel, ProviderAccountCell, ProviderFreshness, UsageWindowCell, usageWindowKinds, usageWindowLabel } from "./ProviderUsage.tsx";
 import { fleetHosts } from "./capacity.ts";
 
 const SLOT_TONES = {
@@ -81,6 +81,7 @@ export function CapacityPanel({ runners, appUpdates, onOpen, showProviders = tru
               <TableHead>Slots</TableHead>
               {showProviders ? <>
                 <TableHead>Provider</TableHead>
+                <TableHead>Account</TableHead>
                 {kinds.map((kind) => <TableHead key={kind}>{usageWindowLabel(kind)}</TableHead>)}
                 <TableHead className="sr-only">Freshness</TableHead>
               </> : null}
@@ -130,7 +131,7 @@ export function CapacityPanel({ runners, appUpdates, onOpen, showProviders = tru
                 </div>
               </TableCell>
             </>;
-            const empty = showProviders ? <TableCell colSpan={kinds.length + 2} /> : null;
+            const empty = showProviders ? <TableCell colSpan={kinds.length + 3} /> : null;
             return <TableBody key={host.runner.machine_id} data-testid="runner-capacity" className="border-b border-border last:border-0 [&_tr]:border-0">
               {providers.length === 0 ? <TableRow className="hover:bg-transparent">{hostCells}{empty}</TableRow> : providers.map(({ runner, capacity }, index) => <TableRow key={runner.id + capacity.backend} className="hover:bg-transparent" aria-label={`${runner.display_name || runner.hostname} ${capacity.backend} provider capacity`}>
                 {index === 0 ? hostCells : null}
@@ -139,6 +140,9 @@ export function CapacityPanel({ runners, appUpdates, onOpen, showProviders = tru
                     <TooltipTrigger render={<span tabIndex={0} aria-label={`${capacity.backend} · ${billingLabel(capacity)}`} className="font-medium" />}>{host.runners.length > 1 ? `${runner.display_name || runner.hostname} · ` : ""}{capacity.backend}</TooltipTrigger>
                     <TooltipPopup side="top">{billingLabel(capacity)}</TooltipPopup>
                   </Tooltip>
+                </TableCell>
+                <TableCell>
+                  <ProviderAccountCell capacity={capacity} />
                 </TableCell>
                 {capacity.billing === "api_key"
                   ? <TableCell colSpan={kinds.length + 1}><Link to="/usage" className="text-muted-foreground hover:underline">View runner-reported API spend in Usage</Link></TableCell>

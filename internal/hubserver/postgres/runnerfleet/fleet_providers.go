@@ -32,7 +32,7 @@ AND (($5<>'' AND p.shared_account_alias=$5) OR ($5='' AND p.runner_id=$4 AND p.a
 }
 
 func fleetProviderRecords(ctx context.Context, tx pgcore.Transaction, records []runnerstore.FleetRecord, runnerIndices map[string]int, ids []string) error {
-	rows, err := tx.DB.Query(ctx, `SELECT runner_id,backend,provider,account_alias,shared_account_alias,billing,max_concurrent,availability,observed_at,reset_at FROM runner_provider_reports WHERE organization_id=$1 AND runner_id=ANY($2) ORDER BY runner_id, backend`, tx.Organization, ids)
+	rows, err := tx.DB.Query(ctx, `SELECT runner_id,backend,provider,account_alias,shared_account_alias,account_identity,billing,max_concurrent,availability,observed_at,reset_at FROM runner_provider_reports WHERE organization_id=$1 AND runner_id=ANY($2) ORDER BY runner_id, backend`, tx.Organization, ids)
 	if err != nil {
 		return pgcore.MapError(ctx, err)
 	}
@@ -43,7 +43,7 @@ func fleetProviderRecords(ctx context.Context, tx pgcore.Transaction, records []
 		var runnerID string
 		var report providercapacity.Report
 		var resetAt pgtype.Timestamptz
-		if err := rows.Scan(&runnerID, &report.Backend, &report.Provider, &report.AccountAlias, &report.SharedAccountAlias, &report.Billing, &report.MaxConcurrent, &report.Availability, &report.ObservedAt, &resetAt); err != nil {
+		if err := rows.Scan(&runnerID, &report.Backend, &report.Provider, &report.AccountAlias, &report.SharedAccountAlias, &report.AccountIdentity, &report.Billing, &report.MaxConcurrent, &report.Availability, &report.ObservedAt, &resetAt); err != nil {
 			return pgcore.MapError(ctx, err)
 		}
 		if resetAt.Valid {
