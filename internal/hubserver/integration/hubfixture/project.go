@@ -7,9 +7,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubtest"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -69,6 +73,105 @@ func OrganizationBase(organization tracker.OrganizationID) string {
 func IssueBody() string { return strings.Repeat("Full issue content. ", 80) + IssueContractSections }
 
 func (p Native) Organization() tracker.OrganizationID { return p.Project.OrganizationID }
+
+func (p Native) AdminScope() hubscope.NativeScope {
+	return hubscope.NativeScope{
+		Organization: p.Project.OrganizationID,
+		Project:      p.Project.ID,
+		Credential: hubapi.APICredential{
+			ID:    AdminCredentialID,
+			Name:  "Hub admin",
+			Scope: hubapi.APIScopeAdmin,
+			Hash:  apikey.HashToken(AdminToken),
+		},
+	}
+}
+
+func (p Native) ReadTenant(t *testing.T, read func(tenantstore.Reader) error) {
+	t.Helper()
+	if err := p.Hub.Repository.ReadTenant(t.Context(), p.Project.OrganizationID, corestore.Serving, read); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (p Native) WriteTenant(t *testing.T, write func(tenantstore.Writer) error) {
+	t.Helper()
+	if err := p.Hub.Repository.WriteTenant(t.Context(), p.Project.OrganizationID, corestore.Serving, write); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type MemberCredentialOptions struct {
+	Kind        string
+	KeyScope    string
+	Name        string
+	NamePrefix  string
+	TokenPrefix string
+	IDPrefix    string
+	TTL         *time.Duration
+}
+
+func (p Native) SeedMemberCredential(t *testing.T, subject string, opts MemberCredentialOptions) string {
+	t.Helper()
+	if opts.Kind == "" {
+		opts.Kind = "service"
+	}
+	if opts.KeyScope == "" {
+		opts.KeyScope = "admin"
+	}
+	if opts.TokenPrefix == "" {
+		opts.TokenPrefix = opts.Kind + "_token"
+	}
+	if opts.IDPrefix == "" {
+		opts.IDPrefix = opts.Kind
+	}
+	lifetime := 24 * time.Hour
+	if opts.TTL != nil {
+		lifetime = *opts.TTL
+	}
+	token := hubapi.NewID(opts.TokenPrefix)
+	id := hubapi.NewID(opts.IDPrefix)
+	name := opts.Name
+	if name == "" {
+		prefix := opts.NamePrefix
+		if prefix == "" {
+			prefix = "Example " + opts.Kind + " "
+		}
+		name = prefix + id
+	}
+	now := p.Hub.Now()
+	expires := now.Add(lifetime)
+	p.WriteTenant(t, func(writer tenantstore.Writer) error {
+		member, err := writer.AccessMember(t.Context(), subject)
+		if err != nil {
+			return err
+		}
+		if err := writer.CreateAccessCredential(t.Context(), accessstore.Credential{
+			OrganizationID: p.Project.OrganizationID,
+			ID:             id,
+			Name:           name,
+			Hash:           apikey.HashToken(token),
+			Scope:          "operator",
+			Kind:           opts.Kind,
+			KeyScope:       opts.KeyScope,
+			UserID:         member.UserID,
+			MembershipID:   member.MembershipID,
+			NativeOnly:     true,
+			ProjectAccess:  "selected",
+			CreatedAt:      now,
+			UpdatedAt:      now,
+			ExpiresAt:      &expires,
+		}); err != nil {
+			return err
+		}
+		return writer.CreateAccessTokenGrant(t.Context(), accessstore.TokenGrant{
+			OrganizationID: p.Project.OrganizationID,
+			TokenID:        id,
+			ProjectID:      p.Project.ID,
+		})
+	})
+	return token
+}
 
 func (p Native) Request(t *testing.T, method, path string, payload any) *httptest.ResponseRecorder {
 	t.Helper()

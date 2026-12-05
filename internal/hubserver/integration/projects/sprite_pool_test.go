@@ -1486,13 +1486,7 @@ func TestHostedProjectSpriteAllocationAuthority(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	req := httptest.NewRequest(http.MethodPut, "/api/v2/organizations/"+string(organization)+"/projects/"+string(project)+"/sprite-pool/allocation", strings.NewReader(`{"idempotency_key":"allocate","expected_revision":"0","desired_count":2}`)).WithContext(t.Context())
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-CSRF-Token", hubfixture.HostedCSRF(owner.Token))
-	req.AddCookie(&http.Cookie{Name: hubfixture.HostedCookie, Value: owner.Token})
-	response := httptest.NewRecorder()
-	h.Handler().ServeHTTP(response, req)
-	hubfixture.RequireStatus(t, response, http.StatusOK)
+	hubfixture.RequireStatus(t, h.Request(t, owner, http.MethodPut, "/api/v2/organizations/"+string(organization)+"/projects/"+string(project)+"/sprite-pool/allocation", map[string]any{"idempotency_key": "allocate", "expected_revision": "0", "desired_count": 2}), http.StatusOK)
 	scope := hubscope.NativeScope{Organization: organization, Project: project}
 	ops := testSpriteOps(h.Hub)
 	authority := func() (bool, error) {

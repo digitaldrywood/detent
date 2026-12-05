@@ -1,7 +1,6 @@
 package githubimport_test
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,26 +12,17 @@ import (
 	"testing"
 	"time"
 
-	"github.com/labstack/echo/v4"
-
-	"github.com/digitaldrywood/detent/internal/apikey"
-	"github.com/digitaldrywood/detent/internal/artifact"
-	"github.com/digitaldrywood/detent/internal/attachment"
-	"github.com/digitaldrywood/detent/internal/auth"
 	"github.com/digitaldrywood/detent/internal/hubmaintenance"
 	"github.com/digitaldrywood/detent/internal/hubserver"
-	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/githubcontract"
 	"github.com/digitaldrywood/detent/internal/hubserver/githubimport"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
-	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubtest"
 	"github.com/digitaldrywood/detent/internal/hubserver/integration/hubfixture"
-	"github.com/digitaldrywood/detent/internal/hubserver/internal/hubdeps"
 	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
@@ -40,38 +30,6 @@ import (
 )
 
 const githubBatchMaintenanceLimit = 100
-
-type memoryRunDetails struct {
-	mu   sync.Mutex
-	data map[string][]byte
-}
-
-func (m *memoryRunDetails) StoreDetail(_ context.Context, organization string, data []byte) (attachment.ArchiveReference, error) {
-	ref, _, err := attachment.PrepareArchive(organization, 1, bytes.NewReader(data))
-	if err != nil {
-		return ref, err
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.data == nil {
-		m.data = map[string][]byte{}
-	}
-	m.data[ref.Key] = bytes.Clone(data)
-	return ref, nil
-}
-
-func (m *memoryRunDetails) ReadDetail(_ context.Context, organization string, ref attachment.ArchiveReference) ([]byte, error) {
-	if ref.Validate(organization) != nil {
-		return nil, attachment.ErrInvalid
-	}
-	m.mu.Lock()
-	data, ok := m.data[ref.Key]
-	m.mu.Unlock()
-	if !ok {
-		return nil, artifact.ErrMissing
-	}
-	return bytes.Clone(data), nil
-}
 
 type recordingOutboxBackend struct {
 	mu    sync.Mutex
@@ -103,7 +61,7 @@ type batchFixture struct {
 	hosted        *hubfixture.Hosted
 	hubfixture.Native
 	runner   hubtest.SeededRunner
-	details  *memoryRunDetails
+	details  *hubfixture.MemoryDetails
 	batch    *tracker.GitHubBatch
 	sequence int
 	backend  *batchSourceFixture
@@ -206,16 +164,10 @@ func newWorkerBatchFixture(t *testing.T) *batchFixture {
 	return newBatchFixtureWith(t, false, nil)
 }
 
-func noBackgroundMaintenanceDeps() hubdeps.Deps {
-	return hubdeps.Deps{
-		RunMaintenance: func(context.Context, *hubmaintenance.Scheduler, func(error)) error { return nil },
-	}
-}
-
 func newBatchFixtureWith(t *testing.T, withBackend bool, configure func(*hubfixture.Config)) *batchFixture {
 	t.Helper()
 	clock := hubtest.NewClock(time.Now().UTC().Add(24 * time.Hour).Truncate(time.Microsecond))
-	details := &memoryRunDetails{}
+	details := hubfixture.NewMemoryDetails()
 	backend := newBatchSourceFixture()
 	cfg := hubfixture.Config{
 		RunDetails: details,
@@ -227,15 +179,14 @@ func newBatchFixtureWith(t *testing.T, withBackend bool, configure func(*hubfixt
 	if configure != nil {
 		configure(&cfg)
 	}
-	h := hubfixture.OpenDeps(t, cfg, noBackgroundMaintenanceDeps())
+	h := hubfixture.OpenDeps(t, cfg, hubfixture.NoBackgroundMaintenance())
 	native := hubfixture.NewNative(t, h, h.Primary, "Example batch")
-	f := configureBatchFixture(t, native, backend, details, clock)
-	return f
+	return configureBatchFixture(t, native, backend, details, clock)
 }
 
-func configureBatchFixture(t *testing.T, native hubfixture.Native, backend *batchSourceFixture, details *memoryRunDetails, clock *hubtest.Clock) *batchFixture {
+func configureBatchFixture(t *testing.T, native hubfixture.Native, backend *batchSourceFixture, details *hubfixture.MemoryDetails, clock *hubtest.Clock) *batchFixture {
 	t.Helper()
-	if err := native.Hub.Repository.WriteTenant(t.Context(), native.Project.OrganizationID, corestore.Serving, func(writer tenantstore.Writer) error {
+	native.WriteTenant(t, func(writer tenantstore.Writer) error {
 		project, err := writer.ProjectRecord(t.Context(), native.Project.ID)
 		if err != nil {
 			return err
@@ -245,9 +196,7 @@ func configureBatchFixture(t *testing.T, native hubfixture.Native, backend *batc
 		project.States = hubrecords.NativeTriageStates(append(project.States, tracker.NativeState{Name: "Backlog", OperatorOnly: true, Transitions: []string{"Todo"}}, tracker.NativeState{Name: "Blocked", Transitions: []string{"Todo", "Backlog"}}))
 		_, err = writer.UpdateProjectRecord(t.Context(), project)
 		return err
-	}); err != nil {
-		t.Fatal(err)
-	}
+	})
 	runner := hubtest.Runner(t, native.Hub.Repository, native.Project.OrganizationID, hubtest.RunnerOptions{
 		Projects:    []tracker.ProjectID{native.Project.ID},
 		Operations:  []string{runnerauth.Read, runnerauth.Heartbeat},
@@ -268,7 +217,7 @@ func newHostedBatchFixture(t *testing.T, withBackend bool, plans ...*hostedplans
 func newHostedBatchFixtureWithURL(t *testing.T, withBackend bool, publicURL string, plans ...*hostedplans.HostedPlansConfig) *batchFixture {
 	t.Helper()
 	clock := hubtest.NewClock(time.Now().UTC().Add(24 * time.Hour).Truncate(time.Microsecond))
-	details := &memoryRunDetails{}
+	details := hubfixture.NewMemoryDetails()
 	backend := newBatchSourceFixture()
 	provider := hubfixture.NewHostedSecurityProvider()
 	hostedCfg := &hostedplans.HostedConfig{
@@ -289,7 +238,7 @@ func newHostedBatchFixtureWithURL(t *testing.T, withBackend bool, publicURL stri
 	if withBackend {
 		cfg.ImportBackend = backend
 	}
-	h := hubfixture.OpenHosted(t, hubserver.WithDeps(cfg, noBackgroundMaintenanceDeps()))
+	h := hubfixture.OpenHosted(t, hubfixture.WithoutBackgroundMaintenance(cfg))
 	owner := h.User(t, "org_first", "owner", "owner@example.test", "", "")
 	native := hubfixture.NewNative(t, h.Hub, h.Primary, "Example hosted batch")
 	h.Grant(t, owner, native.Project.ID, true, false)
@@ -318,25 +267,23 @@ func runGitHubIntakeMaintenance(t *testing.T, service *hubserver.Service, ctx co
 	return nil
 }
 
-func (f *batchFixture) refresh(t *testing.T) {
+func (f *batchFixture) authRequest(t *testing.T, method, path string, payload any) *httptest.ResponseRecorder {
 	t.Helper()
+	if f.sessionCookie != "" {
+		return hubfixture.SessionRequest(t, f.Hub.Handler(), method, path, f.sessionCookie, payload)
+	}
 	token := f.commandToken
 	if token == "" {
 		token = hubfixture.AdminToken
 	}
-	var response *httptest.ResponseRecorder
-	if f.sessionCookie != "" {
-		req := httptest.NewRequest(http.MethodGet, f.Base+"/onboarding/issue-intake", nil).WithContext(t.Context())
-		req.AddCookie(&http.Cookie{Name: hubfixture.HostedCookie, Value: f.sessionCookie})
-		response = httptest.NewRecorder()
-		f.Hub.Handler().ServeHTTP(response, req)
-	} else {
-		response = hubfixture.Request(t, f.Hub.Handler(), http.MethodGet, f.Base+"/onboarding/issue-intake", token, nil)
-	}
+	return hubfixture.Request(t, f.Hub.Handler(), method, path, token, payload)
+}
+
+func (f *batchFixture) refresh(t *testing.T) {
+	t.Helper()
+	response := f.authRequest(t, http.MethodGet, f.Base+"/onboarding/issue-intake", nil)
 	hubfixture.RequireStatus(t, response, http.StatusOK)
-	var view githubimport.BatchView
-	hubfixture.Decode(t, response, &view)
-	f.batch = view.Batch
+	f.batch = hubfixture.DecodeJSON[githubimport.BatchView](t, response).Batch
 }
 
 func (f *batchFixture) advanceNoRefresh(t *testing.T, ctx context.Context) error {
@@ -375,39 +322,16 @@ func (f *batchFixture) command(t *testing.T, request tracker.GitHubBatchCommand,
 	if f.batch != nil {
 		request.Revision = f.batch.Revision
 	}
-	token := f.commandToken
-	if token == "" {
-		token = hubfixture.AdminToken
-	}
-	var response *httptest.ResponseRecorder
-	if f.sessionCookie != "" {
-		raw, err := json.Marshal(request)
-		if err != nil {
-			t.Fatal(err)
-		}
-		req := httptest.NewRequest(http.MethodPost, f.Base+"/onboarding/issue-intake", bytes.NewReader(raw)).WithContext(t.Context())
-		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
-		req.Header.Set("X-CSRF-Token", hubfixture.HostedCSRF(f.sessionCookie))
-		req.AddCookie(&http.Cookie{Name: hubfixture.HostedCookie, Value: f.sessionCookie})
-		response = httptest.NewRecorder()
-		f.Hub.Handler().ServeHTTP(response, req)
-	} else {
-		response = hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, f.Base+"/onboarding/issue-intake", token, request)
-	}
+	response := f.authRequest(t, http.MethodPost, f.Base+"/onboarding/issue-intake", request)
 	hubfixture.RequireStatus(t, response, status)
 	if status == http.StatusOK {
-		var view githubimport.BatchView
-		hubfixture.Decode(t, response, &view)
-		f.batch = view.Batch
+		f.batch = hubfixture.DecodeJSON[githubimport.BatchView](t, response).Batch
 	}
 }
 
 func (f *batchFixture) heartbeat(t *testing.T) *tracker.GitHubBatchTask {
 	t.Helper()
-	response := hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, f.Base+"/machines/"+string(f.runner.Identity.MachineID)+"/heartbeat", f.runner.Credential.Token, map[string]any{"version": "test", "capacity": 1, "display_name": "runner", "checkout_repository": "example-org/example-project", "local_checks": runnerauth.LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "passed", ProviderKinds: []string{"codex"}}})
-	hubfixture.RequireStatus(t, response, http.StatusOK)
-	var routing runnerauth.RoutingSnapshot
-	hubfixture.Decode(t, response, &routing)
+	routing := hubfixture.RequestJSON[runnerauth.RoutingSnapshot](t, f.Hub.Handler(), http.MethodPost, f.Base+"/machines/"+string(f.runner.Identity.MachineID)+"/heartbeat", f.runner.Credential.Token, map[string]any{"version": "test", "capacity": 1, "display_name": "runner", "checkout_repository": "example-org/example-project", "local_checks": runnerauth.LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "passed", ProviderKinds: []string{"codex"}}}, http.StatusOK)
 	return routing.GitHubIntake
 }
 
@@ -476,11 +400,7 @@ func (f *batchFixture) issue(t *testing.T, id tracker.NativeWorkItemID) tracker.
 	if f.commandToken != "" {
 		token = f.commandToken
 	}
-	response := hubfixture.Request(t, f.Hub.Handler(), http.MethodGet, f.Base+"/work-items/"+string(id), token, nil)
-	hubfixture.RequireStatus(t, response, http.StatusOK)
-	var issue tracker.NativeIssue
-	hubfixture.Decode(t, response, &issue)
-	return issue
+	return hubfixture.RequestJSON[tracker.NativeIssue](t, f.Hub.Handler(), http.MethodGet, f.Base+"/work-items/"+string(id), token, nil, http.StatusOK)
 }
 
 func (f *batchFixture) itemCount(t *testing.T) int {
@@ -489,13 +409,11 @@ func (f *batchFixture) itemCount(t *testing.T) int {
 	var after int64
 	for {
 		var rows []corestore.WorkItem
-		if err := f.Hub.Repository.ReadTenant(t.Context(), f.Project.OrganizationID, corestore.Serving, func(reader tenantstore.Reader) error {
+		f.ReadTenant(t, func(reader tenantstore.Reader) error {
 			var err error
 			rows, err = reader.WorkItems(t.Context(), f.Project.ID, after, 200)
 			return err
-		}); err != nil {
-			t.Fatal(err)
-		}
+		})
 		count += len(rows)
 		if len(rows) < 200 {
 			return count
@@ -507,26 +425,22 @@ func (f *batchFixture) itemCount(t *testing.T) int {
 func (f *batchFixture) commentCount(t *testing.T, id tracker.NativeWorkItemID) int {
 	t.Helper()
 	var rows []corestore.Comment
-	if err := f.Hub.Repository.ReadTenant(t.Context(), f.Project.OrganizationID, corestore.Serving, func(reader tenantstore.Reader) error {
+	f.ReadTenant(t, func(reader tenantstore.Reader) error {
 		var err error
 		rows, err = reader.SelectComments(t.Context(), f.Project.ID, id, 0, false, 200)
 		return err
-	}); err != nil {
-		t.Fatal(err)
-	}
+	})
 	return len(rows)
 }
 
 func (f *batchFixture) loadBatchState(t *testing.T) *testGitHubBatchRecord {
 	t.Helper()
 	var row projectstore.IntakeBatch
-	if err := f.Hub.Repository.ReadTenant(t.Context(), f.Project.OrganizationID, corestore.Serving, func(r tenantstore.Reader) error {
+	f.ReadTenant(t, func(r tenantstore.Reader) error {
 		var err error
 		row, err = r.(projectstore.IntakeBatchReader).ProjectIntakeBatch(t.Context(), f.Project.ID)
 		return err
-	}); err != nil {
-		t.Fatal(err)
-	}
+	})
 	raw, err := eventstore.NewContent(f.details).Receipt(t.Context(), row.Payload)
 	if err != nil {
 		t.Fatal(err)
@@ -579,7 +493,7 @@ func (f *batchFixture) reopen(t *testing.T, mutateCfg func(*hubfixture.Config)) 
 	if mutateCfg != nil {
 		mutateCfg(&cfg)
 	}
-	service, err := hubserver.Open(t.Context(), hubserver.WithDeps(cfg, noBackgroundMaintenanceDeps()))
+	service, err := hubserver.Open(t.Context(), hubfixture.WithoutBackgroundMaintenance(cfg))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -626,120 +540,46 @@ func (f *batchFixture) workerPreview(t *testing.T) {
 
 func seedBatchServiceKey(t *testing.T, f *batchFixture, ttl ...time.Duration) string {
 	t.Helper()
-	token := hubapi.NewID("service_token")
-	id := hubapi.NewID("service")
-	now := f.Hub.Config.Clock()
-	lifetime := 24 * time.Hour
+	opts := hubfixture.MemberCredentialOptions{Kind: "service", KeyScope: "admin", NamePrefix: "Example intake service "}
 	if len(ttl) != 0 {
-		lifetime = ttl[0]
+		opts.TTL = &ttl[0]
 	}
-	expires := now.Add(lifetime)
-	if err := f.Hub.Repository.WriteTenant(t.Context(), f.Project.OrganizationID, corestore.Serving, func(writer tenantstore.Writer) error {
-		member, err := writer.AccessMember(t.Context(), "user_"+string(f.Project.OrganizationID))
-		if err != nil {
-			return err
-		}
-		if err := writer.CreateAccessCredential(t.Context(), accessstore.Credential{OrganizationID: f.Project.OrganizationID, ID: id, Name: "Example intake service " + id, Hash: apikey.HashToken(token), Scope: "operator", Kind: "service", KeyScope: "admin", UserID: member.UserID, MembershipID: member.MembershipID, NativeOnly: true, ProjectAccess: "selected", CreatedAt: now, UpdatedAt: now, ExpiresAt: &expires}); err != nil {
-			return err
-		}
-		return writer.CreateAccessTokenGrant(t.Context(), accessstore.TokenGrant{OrganizationID: f.Project.OrganizationID, TokenID: id, ProjectID: f.Project.ID})
-	}); err != nil {
-		t.Fatal(err)
-	}
-	return token
+	return f.SeedMemberCredential(t, "user_"+string(f.Project.OrganizationID), opts)
 }
 
 func seedBatchPersonalWriteKey(t *testing.T, f *batchFixture) string {
 	t.Helper()
-	token := hubapi.NewID("personal_token")
-	id := hubapi.NewID("personal")
-	now := f.Hub.Config.Clock()
-	expires := now.Add(24 * time.Hour)
-	if err := f.Hub.Repository.WriteTenant(t.Context(), f.Project.OrganizationID, corestore.Serving, func(writer tenantstore.Writer) error {
-		member, err := writer.AccessMember(t.Context(), "user_"+string(f.Project.OrganizationID))
-		if err != nil {
-			return err
-		}
-		if err := writer.CreateAccessCredential(t.Context(), accessstore.Credential{OrganizationID: f.Project.OrganizationID, ID: id, Name: "Example personal write key", Hash: apikey.HashToken(token), Scope: "operator", Kind: "personal", KeyScope: "write", UserID: member.UserID, MembershipID: member.MembershipID, NativeOnly: true, ProjectAccess: "selected", CreatedAt: now, UpdatedAt: now, ExpiresAt: &expires}); err != nil {
-			return err
-		}
-		return writer.CreateAccessTokenGrant(t.Context(), accessstore.TokenGrant{OrganizationID: f.Project.OrganizationID, TokenID: id, ProjectID: f.Project.ID})
-	}); err != nil {
-		t.Fatal(err)
-	}
-	return token
+	return f.SeedMemberCredential(t, "user_"+string(f.Project.OrganizationID), hubfixture.MemberCredentialOptions{
+		Kind:     "personal",
+		KeyScope: "write",
+		Name:     "Example personal write key",
+	})
 }
 
 func createBatchSession(t *testing.T, f *batchFixture) string {
 	t.Helper()
-	now := f.Hub.Config.Clock()
-	subject := "user_" + string(f.Project.OrganizationID)
-	identity := auth.Identity{
-		Subject:       subject,
-		Email:         "operator@example.test",
-		EmailVerified: true,
-		Hosted: &auth.HostedIdentity{
-			Subject:        subject,
-			OrganizationID: f.Hub.Config.Hosted.WorkOSOrganizationID,
-			SessionID:      "session_" + string(f.Project.ID),
-			CreatedAt:      now,
-			ExpiresAt:      now.Add(24 * time.Hour),
-		},
-	}
-	return f.hosted.Session(t, identity)
+	return f.hosted.SessionAt(t, "user_"+string(f.Project.OrganizationID), "operator@example.test", "session_"+string(f.Project.ID), 24*time.Hour)
 }
 
 func openSecondHostedBatchFixture(t *testing.T, first *batchFixture, withBackend bool, publicURL string) *batchFixture {
 	t.Helper()
 	const org = tracker.OrganizationID("org_first_second")
-	const providerOrg = "provider_org_first_second"
-	hosted := &hostedplans.HostedConfig{
+	backend := newBatchSourceFixture()
+	cfg := first.Hub.Config
+	cfg.Hosted = &hostedplans.HostedConfig{
 		OrganizationID:       string(org),
-		WorkOSOrganizationID: providerOrg,
+		WorkOSOrganizationID: "provider_org_first_second",
 		PublicURL:            publicURL,
 		Provider:             first.provider,
 	}
-	now := first.clock.Now().UTC().Truncate(time.Microsecond)
-	deployment, generation := hosted.Deployment()
-	repo := hubtest.RepositoryOn(t, first.Hub.Admin, hubtest.WithClock(first.clock.Now))
-	if err := repo.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
-		if err := w.CreateAccessOrganization(t.Context(), accessstore.Organization{OrganizationID: org, Name: "Second hosted organization", Slug: "second-hosted-org", CreatedAt: now}); err != nil {
-			return err
-		}
-		if err := w.AddAccessOrganizationSlug(t.Context(), "second-hosted-org"); err != nil {
-			return err
-		}
-		return w.CreateAccessTenant(t.Context(), accessstore.Tenant{OrganizationID: org, ProviderID: providerOrg, BootstrapSubject: hosted.BootstrapSubject, Deployment: deployment, PublicURL: publicURL, AllocationGeneration: generation})
-	}); err != nil {
-		t.Fatal(err)
-	}
-	hubfixture.SeedAdmin(t, repo, org, hubfixture.AdminToken, now)
-	backend := newBatchSourceFixture()
-	cfg := first.Hub.Config
-	cfg.Hosted = hosted
-	cfg.TenantRepository = repo
-	cfg.AccessRepository = repo
-	cfg.BillingRepository = repo
 	if withBackend {
 		cfg.ImportBackend = backend
 	} else {
 		cfg.ImportBackend = nil
 	}
-	service, err := hubserver.Open(t.Context(), hubserver.WithDeps(cfg, noBackgroundMaintenanceDeps()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = service.Close() })
-	secondHub := &hubfixture.Hub{
-		Service:    service,
-		Config:     cfg,
-		Admin:      first.Hub.Admin,
-		Repository: repo,
-		Primary:    org,
-	}
-	secondHosted := &hubfixture.Hosted{Hub: secondHub, Provider: first.provider}
-	owner := secondHosted.User(t, "org_first_second", "owner", "owner2@example.test", "", "")
-	native := hubfixture.NewNative(t, secondHub, org, "Example second batch")
+	secondHosted := first.hosted.OpenSibling(t, hubfixture.WithoutBackgroundMaintenance(cfg), "Second hosted organization", "second-hosted-org")
+	owner := secondHosted.User(t, string(org), "owner", "owner2@example.test", "", "")
+	native := hubfixture.NewNative(t, secondHosted.Hub, org, "Example second batch")
 	secondHosted.Grant(t, owner, native.Project.ID, true, false)
 	f := configureBatchFixture(t, native, backend, first.details, first.clock)
 	f.provider = first.provider

@@ -1,7 +1,6 @@
 package githubimport_test
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -804,11 +803,8 @@ func TestHeartbeatDoesNotReconcileGitHubBatchItems(t *testing.T) {
 			t.Fatal(err)
 		}
 		details := f.details
-		details.mu.Lock()
-		raw := bytes.Clone(details.data[record.Payload.PayloadObjectKey])
-		delete(details.data, record.Payload.PayloadObjectKey)
-		details.mu.Unlock()
-		t.Cleanup(func() { details.mu.Lock(); details.data[record.Payload.PayloadObjectKey] = raw; details.mu.Unlock() })
+		raw := details.Take(record.Payload.PayloadObjectKey)
+		t.Cleanup(func() { details.Set(record.Payload.PayloadObjectKey, raw) })
 		f.clock.Advance(time.Minute)
 		if task := f.heartbeat(t); task != nil {
 			t.Fatalf("unavailable optional task leaked: %+v", task)
@@ -832,9 +828,7 @@ func TestHeartbeatDoesNotReconcileGitHubBatchItems(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		details.mu.Lock()
-		details.data[record.Payload.PayloadObjectKey] = raw
-		details.mu.Unlock()
+		details.Set(record.Payload.PayloadObjectKey, raw)
 		if task := f.heartbeat(t); task == nil || len(task.Items) != 1 {
 			t.Fatalf("restored optional task did not recover: %+v", task)
 		}

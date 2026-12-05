@@ -1,7 +1,6 @@
 package projects_test
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -14,8 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/digitaldrywood/detent/internal/artifact"
-	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/claimapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
@@ -34,45 +31,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
-
-type memoryRunDetails struct {
-	mu         sync.Mutex
-	data       map[string][]byte
-	beforeRead func(context.Context) error
-}
-
-func (m *memoryRunDetails) StoreDetail(_ context.Context, organization string, data []byte) (attachment.ArchiveReference, error) {
-	ref, _, err := attachment.PrepareArchive(organization, 1, bytes.NewReader(data))
-	if err != nil {
-		return ref, err
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.data == nil {
-		m.data = map[string][]byte{}
-	}
-	m.data[ref.Key] = bytes.Clone(data)
-	return ref, nil
-}
-
-func (m *memoryRunDetails) ReadDetail(ctx context.Context, organization string, ref attachment.ArchiveReference) ([]byte, error) {
-	if ref.Validate(organization) != nil {
-		return nil, attachment.ErrInvalid
-	}
-	m.mu.Lock()
-	hook := m.beforeRead
-	data, ok := m.data[ref.Key]
-	m.mu.Unlock()
-	if hook != nil {
-		if err := hook(ctx); err != nil {
-			return nil, err
-		}
-	}
-	if !ok {
-		return nil, artifact.ErrMissing
-	}
-	return bytes.Clone(data), nil
-}
 
 func TestPlacementClaims(t *testing.T) {
 	t.Parallel()
@@ -937,42 +895,50 @@ func TestClaimScanSkipsUnreadableSourceCheckpoint(t *testing.T) {
 	for _, test := range []struct {
 		name   string
 		bad    int
-		damage func(*testing.T, *sql.DB, *memoryRunDetails, leasestore.Attempt)
+		damage func(*testing.T, *sql.DB, *hubfixture.MemoryDetails, []leasestore.Attempt)
 		status int
 	}{
-		{"missing across a page boundary", claimapi.NativeClaimCandidatePageSize, func(_ *testing.T, _ *sql.DB, objects *memoryRunDetails, attempt leasestore.Attempt) {
-			delete(objects.data, *attempt.CheckpointObjectKey)
+		{"missing across a page boundary", claimapi.NativeClaimCandidatePageSize, func(_ *testing.T, _ *sql.DB, objects *hubfixture.MemoryDetails, attempts []leasestore.Attempt) {
+			keys := make([]string, 0, len(attempts))
+			for _, attempt := range attempts {
+				keys = append(keys, *attempt.CheckpointObjectKey)
+			}
+			objects.Delete(keys...)
 		}, http.StatusConflict},
-		{"corrupt", 1, func(_ *testing.T, _ *sql.DB, objects *memoryRunDetails, attempt leasestore.Attempt) {
-			objects.data[*attempt.CheckpointObjectKey] = []byte(`{"resume":`)
-		}, http.StatusConflict},
-		{"run events missing", 1, func(t *testing.T, admin *sql.DB, _ *memoryRunDetails, attempt leasestore.Attempt) {
-			tx, err := admin.BeginTx(t.Context(), nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = tx.Rollback() }()
-			if _, err := tx.ExecContext(t.Context(), "SET LOCAL session_replication_role=replica"); err != nil {
-				t.Fatal(err)
-			}
-			result, err := tx.ExecContext(t.Context(), `DELETE FROM collaboration_events WHERE organization_id=$1 AND attempt_id=$2`, attempt.OrganizationID, attempt.ID)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if count, err := result.RowsAffected(); err != nil || count == 0 {
-				t.Fatalf("deleted run events=%d error=%v", count, err)
-			}
-			if err := tx.Commit(); err != nil {
-				t.Fatal(err)
+		{"corrupt", 1, func(_ *testing.T, _ *sql.DB, objects *hubfixture.MemoryDetails, attempts []leasestore.Attempt) {
+			for _, attempt := range attempts {
+				objects.Set(*attempt.CheckpointObjectKey, []byte(`{"resume":`))
 			}
 		}, http.StatusConflict},
-		{"storage outage", 1, func(_ *testing.T, _ *sql.DB, objects *memoryRunDetails, _ leasestore.Attempt) {
-			objects.beforeRead = func(context.Context) error { return errors.New("object store unavailable") }
+		{"run events missing", 1, func(t *testing.T, admin *sql.DB, _ *hubfixture.MemoryDetails, attempts []leasestore.Attempt) {
+			for _, attempt := range attempts {
+				tx, err := admin.BeginTx(t.Context(), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = tx.Rollback() }()
+				if _, err := tx.ExecContext(t.Context(), "SET LOCAL session_replication_role=replica"); err != nil {
+					t.Fatal(err)
+				}
+				result, err := tx.ExecContext(t.Context(), `DELETE FROM collaboration_events WHERE organization_id=$1 AND attempt_id=$2`, attempt.OrganizationID, attempt.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if count, err := result.RowsAffected(); err != nil || count == 0 {
+					t.Fatalf("deleted run events=%d error=%v", count, err)
+				}
+				if err := tx.Commit(); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}, http.StatusConflict},
+		{"storage outage", 1, func(_ *testing.T, _ *sql.DB, objects *hubfixture.MemoryDetails, _ []leasestore.Attempt) {
+			objects.SetBeforeRead(func(context.Context) error { return errors.New("object store unavailable") })
 		}, http.StatusServiceUnavailable},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			objects := &memoryRunDetails{}
+			objects := hubfixture.NewMemoryDetails()
 			f := placementNativeFixture(t, hubfixture.Config{RunDetails: objects})
 			hubfixture.ApprovePolicy(t, f.Hub, f.Base+"/policy", hubfixture.Policy())
 			runner := hubfixture.PrepareRunnerForScope(t, f, "projects", runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events)
@@ -1025,11 +991,7 @@ func TestClaimScanSkipsUnreadableSourceCheckpoint(t *testing.T) {
 				}
 				return nil
 			})
-			objects.mu.Lock()
-			for _, attempt := range attempts {
-				test.damage(t, f.Hub.Admin, objects, attempt)
-			}
-			objects.mu.Unlock()
+			test.damage(t, f.Hub.Admin, objects, attempts)
 			if test.status == http.StatusConflict {
 				hubfixture.RequireCode(t, hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, f.Base+"/claims", runner.Redemption.Credential, request("explicit-damaged", items[0])), http.StatusConflict, "no_claimable_work")
 			}
