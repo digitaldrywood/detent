@@ -2595,6 +2595,13 @@ func TestValidationUsesFreshManagedGoCache(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			t.Cleanup(func() {
+				cleanup, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), time.Minute)
+				defer cancel()
+				if err := CleanupScratchVolumes(cleanup, pinRoot); err != nil {
+					t.Error(err)
+				}
+			})
 			ownScratch := filepath.Join(pinRoot, "own")
 			peerScratch := filepath.Join(pinRoot, "peer")
 			for _, dir := range []string{ownScratch, peerScratch} {
