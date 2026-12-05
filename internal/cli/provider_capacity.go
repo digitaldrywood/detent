@@ -270,7 +270,14 @@ func withProviderStatus(ctx context.Context, reports []providercapacity.Report, 
 			tracker.MarkStatusProbed(reports[i].Backend, now)
 		}
 		if !results[i].ok {
-			if tracker == nil {
+			if results[i].probed {
+				if tracker != nil {
+					tracker.ObserveStatus(reports[i].Backend, runner.AgentProviderStatus{Billing: "unknown"})
+				} else {
+					reports[i].Billing = "unknown"
+					reports[i].AccountIdentity = ""
+				}
+			} else if tracker == nil {
 				reports[i].Billing = reports[i].BillingBasis()
 			}
 			continue
