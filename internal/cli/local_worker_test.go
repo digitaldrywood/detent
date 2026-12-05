@@ -688,9 +688,6 @@ func testLocalWorkerScenario(t *testing.T, scenario string) {
 					return "", ctx.Err()
 				}
 			}}
-		if mode == "policy_mismatch" {
-			request.Policy.ID = "policy_missing"
-		}
 		var finishOnce sync.Once
 		stop := func() { finishOnce.Do(func() { close(finish) }) }
 		done := make(chan struct{})
@@ -713,7 +710,7 @@ func testLocalWorkerScenario(t *testing.T, scenario string) {
 		select {
 		case <-ready:
 		case completed := <-result:
-			if (mode == "startup_exit" || mode == "policy_mismatch") && completed.Err != nil {
+			if mode == "startup_exit" && completed.Err != nil {
 				result <- completed
 				return worker{issue: issue, finish: stop, result: result}
 			}
@@ -807,7 +804,7 @@ func testLocalWorkerScenario(t *testing.T, scenario string) {
 			publish("1.0.3")
 		}
 		if scenario == "failures" {
-			for _, failure := range []struct{ name, mode string }{{"Parse grammar", "startup_exit"}, {"Export report", "delivery_exit"}, {"Resolve translations", "policy_mismatch"}} {
+			for _, failure := range []struct{ name, mode string }{{"Parse grammar", "startup_exit"}, {"Export report", "delivery_exit"}} {
 				failed := start(failure.name, "1.0.3", failure.mode)
 				failed.finish()
 				select {

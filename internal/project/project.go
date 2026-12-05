@@ -1180,12 +1180,16 @@ func (p *Project) configureRepositoryPolicy(ctx context.Context, cfg globalconfi
 	}
 	p.mu.Lock()
 	p.observedPolicy, p.observedSource = &descriptor, policySourceKind(cfg, *workflow)
-	owned := p.hubPolicyID
 	p.mu.Unlock()
-	if owned != "" && descriptor.ID != owned {
-		return true, nil
+	if err := checkProjectPolicy(ctx, cfg, workflow, scheduling, descriptor, provenance); err != nil {
+		return false, err
 	}
-	return false, checkProjectPolicy(ctx, cfg, workflow, scheduling, descriptor, provenance)
+	p.mu.Lock()
+	if p.hubPolicyID != "" {
+		p.hubPolicyID = descriptor.ID
+	}
+	p.mu.Unlock()
+	return false, nil
 }
 
 func (p *Project) handleWorkflowUpdate(ctx context.Context, update configwatcher.Update) error {

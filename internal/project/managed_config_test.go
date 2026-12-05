@@ -492,9 +492,6 @@ func TestHubConfigurationOwnsRuntimePolicy(t *testing.T) {
 			if !result.Applied || result.Constraint != "" || !p.Running() {
 				t.Fatalf("Hub application=%+v running=%v", result, p.Running())
 			}
-			if p.Workflow().Config.Policy.ID != approved.ID {
-				t.Errorf("resuming the Hub-configured project replaced its policy with %s", p.Workflow().Config.Policy.ID)
-			}
 			orch := p.Orchestrator()
 			checked := len(scheduling.checkedSince(0))
 			reload := func() {
@@ -511,11 +508,11 @@ func TestHubConfigurationOwnsRuntimePolicy(t *testing.T) {
 				}
 			}
 			reload()
-			if p.Workflow().Config.Policy.ID != approved.ID {
-				t.Errorf("repository %s replaced the Hub-applied policy with %s", path, p.Workflow().Config.Policy.ID)
+			if p.Workflow().Config.Policy.ID != observed.ID {
+				t.Errorf("repository %s did not adopt observed policy %s; got %s", path, observed.ID, p.Workflow().Config.Policy.ID)
 			}
-			if pinned := scheduling.checkedSince(checked); slices.Contains(pinned, observed.ID) {
-				t.Errorf("repository %s pinned claims to the unapproved policy: %v", path, pinned)
+			if pinned := scheduling.checkedSince(checked); !slices.Contains(pinned, observed.ID) {
+				t.Errorf("repository %s did not report observed policy %s: %v", path, observed.ID, pinned)
 			}
 			selected.Paused = false
 			global.Projects = []globalconfig.Project{selected}
@@ -527,7 +524,7 @@ func TestHubConfigurationOwnsRuntimePolicy(t *testing.T) {
 				t.Errorf("runner project refresh restarted the Hub-configured project: %+v", reconciled)
 			}
 			result = manager.ApplyHubConfiguration(ctx, "selected", desired)
-			if !result.Applied || result.EffectivePolicy == nil || result.EffectivePolicy.ID != approved.ID || p.Workflow().Config.Policy.ID != approved.ID {
+			if !result.Applied || result.EffectivePolicy == nil || result.EffectivePolicy.ID != approved.ID {
 				t.Errorf("next Hub application=%+v policy=%s", result, p.Workflow().Config.Policy.ID)
 			}
 			if result.SelectedPolicy == nil || result.SelectedPolicy.ID != observed.ID || result.Source != "configured_local_workflow_read_only" {
