@@ -75,6 +75,12 @@ const SETTINGS_INDEX: readonly IndexEntry[] = [
     keywords: "fleet agent capacity busy host",
   },
   {
+    section: "runners",
+    title: "Fly Sprites",
+    targetId: "settings-sprites",
+    keywords: "sprite pool cloud runner",
+  },
+  {
     section: "plan",
     title: "Allowances",
     targetId: "settings-plan",
