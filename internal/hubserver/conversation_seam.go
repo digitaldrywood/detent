@@ -13,6 +13,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/conversations"
 	"github.com/digitaldrywood/detent/internal/hubserver/conversationstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/coordinator"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubauth"
@@ -96,7 +97,7 @@ func (s *Service) conversationDeps() conversations.Deps {
 		Logger:        s.config.Logger,
 		Contents:      s.conversationContents,
 		NewCoordinator: func(service *conversationService) conversationCoordinator {
-			return newConversationCoordinator(s.coordinatorDeps(), service)
+			return coordinator.New(s.coordinatorDeps(), service)
 		},
 		NewControls:     conversations.NewControlRouter,
 		NewControlTimer: s.config.Deps().NewConversationControlTimer,
@@ -257,10 +258,6 @@ func conversationRecordToStore(p0 conversations.ConversationRecord) conversation
 	return conversations.ConversationRecordToStore(p0)
 }
 
-func conversationStale(p0 string) error {
-	return hubapi.FromFeatureError(conversations.ConversationStale(p0))
-}
-
 func firstDispatchableState(p0 tracker.NativeProject) (string, bool) {
 	return conversations.FirstDispatchableState(p0)
 }
@@ -399,4 +396,4 @@ func (s *Service) readableConversationProjects(ctx context.Context, scope hubsco
 	return r0, r1, hubapi.FromFeatureError(r2)
 }
 
-var _ conversations.CommandDeliverer = (*conversationTurnCoordinator)(nil)
+var _ conversations.CommandDeliverer = (*coordinator.Coordinator)(nil)

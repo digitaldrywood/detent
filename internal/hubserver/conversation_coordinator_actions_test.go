@@ -23,6 +23,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/artifactstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/claimstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/conversationstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/coordinator"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
@@ -260,12 +261,12 @@ func TestCoordinatorProjectActions(t *testing.T) {
 						t.Fatalf("MCP post=%s", result.Content)
 					}
 				}
-				c := f.service.conversations.Coordinator.(*conversationTurnCoordinator)
-				record, err := c.service.ReadPublicationConversation(t.Context(), created.Conversation.ID)
+				c := f.service.conversations.Coordinator.(*coordinator.Coordinator)
+				record, err := c.ReadConversation(t.Context(), created.Conversation.ID)
 				if err != nil {
 					t.Fatal(err)
 				}
-				messages, err := c.coordinatorMessages(t.Context(), conversationstore.MessageFilter{ConversationID: record.ID, Limit: 100})
+				messages, err := c.Messages(t.Context(), conversationstore.MessageFilter{ConversationID: record.ID, Limit: 100})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -282,13 +283,12 @@ func TestCoordinatorProjectActions(t *testing.T) {
 					waitCoordinatorIdle(t, t.Context(), f.service)
 					f.service.operatorChat = chat.NewService(nil, nil, hostedOperatorExecutor{f.service}, chat.WithClock(f.service.config.Clock), chat.WithSessionStore(operatorChatStore{f.service.database}, f.service.resolveOperatorChatAuthority))
 				}
-				state := &coordinatorTurnState{coordinator: c, conversationID: record.ID, users: []conversationMessageRecord{user}}
-				tools := newCoordinatorToolset(c, state)
+				tools := coordinator.NewToolset(c, record.ID, []conversationMessageRecord{user})
 				if mcpPost {
 					if record.OwnerSubject != u.identity.Subject || record.Visibility != conversation.VisibilityPrivate || record.WorkItemID != "" {
 						t.Fatalf("MCP coordinator=%+v", record)
 					}
-					ctx, err := tools.actionContext(t.Context(), record)
+					ctx, err := tools.ActionContext(t.Context(), record)
 					if err != nil {
 						t.Fatalf("MCP origin binding: %v", err)
 					}
@@ -327,7 +327,7 @@ func TestCoordinatorProjectActions(t *testing.T) {
 					}
 					for _, section := range []string{"work_item", "work_runs"} {
 						raw := json.RawMessage(fmt.Sprintf(`{"work_item_id":%q,"section":%q}`, id, section))
-						result, err := tools.handle(t.Context(), runner.AgentToolCall{Name: "read_issue_history", Arguments: raw})
+						result, err := tools.Handle(t.Context(), runner.AgentToolCall{Name: "read_issue_history", Arguments: raw})
 						if err != nil || !result.Success || !strings.Contains(result.Content, string(id)) {
 							t.Fatalf("MCP coordinator %s=%+v error=%v", section, result, err)
 						}
@@ -342,7 +342,7 @@ func TestCoordinatorProjectActions(t *testing.T) {
 						f.service.config.Hosted.SharedEntry.ResolveKey = nil
 					case "shared entry mismatched principal":
 						user.Data = json.RawMessage(fmt.Sprintf(`{"operator_connection":%q,"operator_principal":"foreign"}`, operatortool.CurrentConnection(ctx).ID))
-						state.users = []conversationMessageRecord{user}
+						tools = coordinator.NewToolset(c, record.ID, []conversationMessageRecord{user})
 					case "shared entry revoked":
 						coordinatorFixtureWrite(t, f.service, "org_security", func(w tenantstore.Writer) error {
 							return w.RevokeAccessMember(t.Context(), u.identity.Subject, f.service.config.Clock())
@@ -360,7 +360,7 @@ func TestCoordinatorProjectActions(t *testing.T) {
 					if outcome == "shared entry rotated" || outcome == "shared entry absent channel" || outcome == "shared entry expired" || outcome == "shared entry mismatched principal" || outcome == "shared entry revoked" || outcome == "shared entry changed issuer" || outcome == "shared entry changed generation" || outcome == "shared entry no write grant" {
 						for _, section := range []string{"work_item", "work_runs"} {
 							raw := json.RawMessage(fmt.Sprintf(`{"work_item_id":%q,"section":%q}`, id, section))
-							result, err := tools.handle(t.Context(), runner.AgentToolCall{Name: "read_issue_history", Arguments: raw})
+							result, err := tools.Handle(t.Context(), runner.AgentToolCall{Name: "read_issue_history", Arguments: raw})
 							if err != nil || result.Success {
 								t.Fatalf("changed MCP authority %s=%+v error=%v", section, result, err)
 							}
@@ -372,14 +372,14 @@ func TestCoordinatorProjectActions(t *testing.T) {
 					coordinatorActionSpriteSeed(t, f, u)
 					if outcome == "execute" {
 						for _, name := range []string{"get_sprite_pool", "set_sprites_token", "get_sprite_bootstrap_log"} {
-							result, err := tools.handle(t.Context(), runner.AgentToolCall{Name: name, Arguments: json.RawMessage(`{}`)})
+							result, err := tools.Handle(t.Context(), runner.AgentToolCall{Name: name, Arguments: json.RawMessage(`{}`)})
 							if err != nil || !result.Success || strings.Contains(result.Content, spritesSecretSentinel) || strings.Contains(result.Content, "private-provider-secret") {
 								t.Fatalf("unsafe or unavailable Sprite read %s: %+v, %v", name, result, err)
 							}
 						}
 					}
 					if outcome == "intake preview" {
-						result, err := tools.handle(t.Context(), runner.AgentToolCall{Name: "get_sprite_pool", Arguments: json.RawMessage(`{}`)})
+						result, err := tools.Handle(t.Context(), runner.AgentToolCall{Name: "get_sprite_pool", Arguments: json.RawMessage(`{}`)})
 						if err != nil || !result.Success {
 							t.Fatalf("read intake state: %+v, %v", result, err)
 						}
@@ -421,7 +421,7 @@ func TestCoordinatorProjectActions(t *testing.T) {
 							}
 							coordinatorActionWriteIssue(t, f.service, "org_security", f.project, tracker.NativeWorkItemID(workItemID), func(issue *tracker.NativeIssue) { issue.State = state })
 							raw := json.RawMessage(fmt.Sprintf(`{"work_item_id":"#%d"}`, number))
-							result, err := tools.handle(t.Context(), runner.AgentToolCall{Name: coordinatorToolExplainIssue, Arguments: raw})
+							result, err := tools.Handle(t.Context(), runner.AgentToolCall{Name: coordinator.ToolExplainIssue, Arguments: raw})
 							if err != nil || !result.Success {
 								t.Fatalf("resolve #%d: %+v, %v", number, result, err)
 							}
@@ -543,13 +543,13 @@ func TestCoordinatorProjectActions(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					result, err := tools.handle(t.Context(), runner.AgentToolCall{Name: tool, Arguments: arguments})
+					result, err := tools.Handle(t.Context(), runner.AgentToolCall{Name: tool, Arguments: arguments})
 					if err != nil || result.Success || !strings.Contains(result.Content, "Each child requires a bounded title, description and target state") {
 						t.Fatalf("validation feedback = %+v, error=%v", result, err)
 					}
 					assertCoordinatorEffect(t, f, id, tool, false)
 				}
-				result, err := tools.handle(t.Context(), runner.AgentToolCall{Name: tool, Arguments: raw})
+				result, err := tools.Handle(t.Context(), runner.AgentToolCall{Name: tool, Arguments: raw})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -589,7 +589,7 @@ func TestCoordinatorProjectActions(t *testing.T) {
 					return
 				}
 				if tool == string(chat.ActionArchiveItems) && result.Success && outcome != "number resolution" {
-					replay, err := tools.handle(t.Context(), runner.AgentToolCall{Name: tool, Arguments: raw})
+					replay, err := tools.Handle(t.Context(), runner.AgentToolCall{Name: tool, Arguments: raw})
 					if err != nil || replay.Content != result.Content {
 						t.Fatalf("proposal replay=%+v error=%v, want %s", replay, err, result.Content)
 					}
@@ -607,12 +607,12 @@ func TestCoordinatorProjectActions(t *testing.T) {
 				if err := json.Unmarshal([]byte(result.Content), &preview); err != nil || preview.Status != "proposed" {
 					t.Fatalf("preview=%s error=%v", result.Content, err)
 				}
-				ctx, err := tools.actionContext(t.Context(), record)
+				ctx, err := tools.ActionContext(t.Context(), record)
 				if err != nil {
 					t.Fatal(err)
 				}
 				connectionID := operatortool.CurrentConnection(ctx).ID
-				messages, err = c.coordinatorMessages(t.Context(), conversationstore.MessageFilter{ConversationID: record.ID, Limit: 100})
+				messages, err = c.Messages(t.Context(), conversationstore.MessageFilter{ConversationID: record.ID, Limit: 100})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -866,7 +866,7 @@ func TestCoordinatorProjectActions(t *testing.T) {
 					}
 				}
 				if tool == "scale_up_sprite_pool" && changed {
-					result, err := tools.handle(t.Context(), runner.AgentToolCall{Name: "get_sprite_bootstrap_log", Arguments: json.RawMessage(`{}`)})
+					result, err := tools.Handle(t.Context(), runner.AgentToolCall{Name: "get_sprite_bootstrap_log", Arguments: json.RawMessage(`{}`)})
 					if err != nil || !result.Success || !strings.Contains(result.Content, "billing enabled") || !strings.Contains(result.Content, "scale_up_sprite_pool") || strings.Contains(result.Content, spritesSecretSentinel) {
 						t.Fatalf("unsafe or missing bootstrap failure/retry: %+v, %v", result, err)
 					}
@@ -876,7 +876,7 @@ func TestCoordinatorProjectActions(t *testing.T) {
 					assertCoordinatorArchiveEffect(t, f, true)
 					drainTestNativeBoard(t, f.service)
 					for _, archived := range []string{"", "true"} {
-						readCtx, readScope, err := tools.workReadContext(t.Context(), record)
+						readCtx, readScope, err := tools.WorkReadContext(t.Context(), record)
 						if err != nil {
 							t.Fatal(err)
 						}
@@ -898,7 +898,7 @@ func TestCoordinatorProjectActions(t *testing.T) {
 					}
 				}
 				if changed {
-					messages, err = c.coordinatorMessages(t.Context(), conversationstore.MessageFilter{ConversationID: record.ID, Limit: 100})
+					messages, err = c.Messages(t.Context(), conversationstore.MessageFilter{ConversationID: record.ID, Limit: 100})
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -1233,16 +1233,16 @@ func runCoordinatorIssueSplitPostgresCases(t *testing.T) {
 						} `json:"conversation"`
 					}
 					decodeHubResponse(t, response, &created)
-					coordinator := service.conversations.Coordinator.(*conversationTurnCoordinator)
-					record, err := coordinator.readConversation(t.Context(), nil, created.Conversation.ID)
+					runtime := service.conversations.Coordinator.(*coordinator.Coordinator)
+					record, err := runtime.ReadConversation(t.Context(), created.Conversation.ID)
 					if err != nil {
 						t.Fatal(err)
 					}
-					messages, err := coordinator.coordinatorMessages(t.Context(), conversationstore.MessageFilter{ConversationID: record.ID, Role: conversation.RoleUser, Limit: 100, Oldest: true})
+					messages, err := runtime.Messages(t.Context(), conversationstore.MessageFilter{ConversationID: record.ID, Role: conversation.RoleUser, Limit: 100, Oldest: true})
 					if err != nil || len(messages) != 1 {
 						t.Fatalf("split user messages=%d err=%v", len(messages), err)
 					}
-					tools := newCoordinatorToolset(coordinator, &coordinatorTurnState{coordinator: coordinator, conversationID: record.ID, users: messages})
+					tools := coordinator.NewToolset(runtime, record.ID, messages)
 					priority := 1
 					split := chat.IssueSplit{ParentID: string(parent.WorkItemID), Children: []chat.IssueSplitChild{
 						{Title: "Split storage", Description: "Create storage" + issueContractTestSections, Priority: &priority, State: "Todo"},
@@ -1304,13 +1304,13 @@ func runCoordinatorIssueSplitPostgresCases(t *testing.T) {
 						if err != nil {
 							t.Fatal(err)
 						}
-						result, err := tools.handle(t.Context(), runner.AgentToolCall{Name: string(chat.ActionIssueSplit), Arguments: raw})
+						result, err := tools.Handle(t.Context(), runner.AgentToolCall{Name: string(chat.ActionIssueSplit), Arguments: raw})
 						if err != nil || result.Success || !strings.Contains(result.Content, "Each child requires a bounded title, description and target state") {
 							t.Fatalf("validation feedback=%+v error=%v", result, err)
 						}
 						assertCoordinatorSplitPostgresEffect(t, f, organization, parent.WorkItemID, sourceSequence, split.Edges, false)
 					}
-					result, err := tools.handle(t.Context(), runner.AgentToolCall{Name: string(chat.ActionIssueSplit), Arguments: arguments})
+					result, err := tools.Handle(t.Context(), runner.AgentToolCall{Name: string(chat.ActionIssueSplit), Arguments: arguments})
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -1324,7 +1324,7 @@ func runCoordinatorIssueSplitPostgresCases(t *testing.T) {
 					if !result.Success {
 						t.Fatalf("preview=%s", result.Content)
 					}
-					replay, err := tools.handle(t.Context(), runner.AgentToolCall{Name: string(chat.ActionIssueSplit), Arguments: arguments})
+					replay, err := tools.Handle(t.Context(), runner.AgentToolCall{Name: string(chat.ActionIssueSplit), Arguments: arguments})
 					if err != nil || replay.Content != result.Content {
 						t.Fatalf("proposal replay=%+v error=%v, want %s", replay, err, result.Content)
 					}
@@ -1335,7 +1335,7 @@ func runCoordinatorIssueSplitPostgresCases(t *testing.T) {
 					if err := json.Unmarshal([]byte(result.Content), &preview); err != nil || preview.Status != "proposed" {
 						t.Fatalf("preview=%s error=%v", result.Content, err)
 					}
-					allMessages, err := coordinator.coordinatorMessages(t.Context(), conversationstore.MessageFilter{ConversationID: record.ID, Limit: 100, Oldest: true})
+					allMessages, err := runtime.Messages(t.Context(), conversationstore.MessageFilter{ConversationID: record.ID, Limit: 100, Oldest: true})
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -2023,12 +2023,11 @@ func TestBindCoordinatorConnectionPerOrganization(t *testing.T) {
 
 func waitCoordinatorIdle(t *testing.T, ctx context.Context, service *Service) {
 	t.Helper()
-	coordinator := service.conversations.Coordinator.(*conversationTurnCoordinator)
+	runtime := service.conversations.Coordinator.(*coordinator.Coordinator)
 	testenv.WaitUntil(t, ctx, func() error {
-		coordinator.mu.Lock()
-		defer coordinator.mu.Unlock()
-		if coordinator.workers != 0 || len(coordinator.queue) != 0 {
-			return fmt.Errorf("coordinator workers=%d queued=%d", coordinator.workers, len(coordinator.queue))
+		state := runtime.State()
+		if state.Workers != 0 || state.Queued != 0 {
+			return fmt.Errorf("coordinator workers=%d queued=%d", state.Workers, state.Queued)
 		}
 		return nil
 	})

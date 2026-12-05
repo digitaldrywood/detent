@@ -22,6 +22,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/claimapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/claimstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/coordinator"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
@@ -891,7 +892,7 @@ func TestMonthlyBudgetLunaQueueAndHardStop(t *testing.T) {
 			if !hardStop {
 				setBudget(budget.MonthlyPolicy{Enabled: true, LunaMicros: new(int64)})
 				f.history(t, &record, conversation.RoleUser, "wait for budget", conversation.DeliverySaved)
-				ran, err := f.coordinator().(*conversationTurnCoordinator).pass(record.ID)
+				ran, err := f.coordinator().(*coordinator.Coordinator).Pass(record.ID)
 				if err != nil || ran {
 					t.Fatalf("exhausted Luna started=%t err=%v", ran, err)
 				}

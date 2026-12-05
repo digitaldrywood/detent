@@ -192,7 +192,7 @@ func TestOperatorBillingUsagePostgres(t *testing.T) {
 			if f.service.database.postgres == nil || f.service.config.TenantRepository == nil {
 				t.Fatal("required PostgreSQL fixture owners are not configured")
 			}
-			value, err := tools.screenRead(ctx, record, call)
+			value, err := tools.ScreenRead(ctx, record, call)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -288,12 +288,12 @@ func TestOperatorBillingUsagePostgres(t *testing.T) {
 			for _, role := range []string{"admin", "member", "viewer"} {
 				u := coordinatorBudgetUser(t, f, "billing-"+role, role, false)
 				deniedTools, deniedContext, deniedRecord := coordinatorBudgetTools(t, f, u)
-				if _, err := deniedTools.screenRead(deniedContext, deniedRecord, call); !errors.Is(err, operatortool.ErrAccessDenied) {
+				if _, err := deniedTools.ScreenRead(deniedContext, deniedRecord, call); !errors.Is(err, operatortool.ErrAccessDenied) {
 					t.Fatalf("%s read owner billing: %v", role, err)
 				}
 			}
 			for _, arguments := range []string{`{"organization_id":"org_foreign"}`, `{"customer_id":"cus_foreign"}`, `{"account_id":"acct_foreign"}`} {
-				if _, err := tools.screenRead(ctx, record, runner.AgentToolCall{Name: call.Name, Arguments: json.RawMessage(arguments)}); err == nil {
+				if _, err := tools.ScreenRead(ctx, record, runner.AgentToolCall{Name: call.Name, Arguments: json.RawMessage(arguments)}); err == nil {
 					t.Fatalf("caller selected billing account: %s", arguments)
 				}
 			}

@@ -22,6 +22,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/budget"
 	"github.com/digitaldrywood/detent/internal/conversation"
 	"github.com/digitaldrywood/detent/internal/hubserver/conversationstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/coordinator"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
@@ -256,7 +257,6 @@ func (f *conversationWorkerFixture) queue(t *testing.T, kind conversation.Messag
 		}
 	}
 	ctx = plan.Context(t.Context())
-	coordinator := f.chat.Coordinator.(*conversationTurnCoordinator)
 	f.writeTenant(t, func(w tenantstore.Writer) error {
 		if err := registerPreparedConversationObjects(ctx, w, f.project.OrganizationID, plan.Prepared, now); err != nil {
 			return err
@@ -264,7 +264,7 @@ func (f *conversationWorkerFixture) queue(t *testing.T, kind conversation.Messag
 		if _, _, err := w.ReserveCommand(ctx, conversationstore.Command{OrganizationID: f.project.OrganizationID, ConversationID: record.ID, Key: key, Kind: commandKind, RequestHash: "hash-" + key, Receipt: conversation.Receipt{Key: key, Kind: commandKind, Status: conversation.DeliverySaved, UpdatedAt: now}, CreatedAt: now, UpdatedAt: now}); err != nil {
 			return err
 		}
-		if err := coordinator.appendMessage(ctx, w, &record, &message, now); err != nil {
+		if err := coordinator.AppendMessage(ctx, w, &record, &message, now); err != nil {
 			return err
 		}
 		receipt := conversation.Receipt{Key: key, Kind: commandKind, Status: conversation.DeliveryQueued, MessageID: message.ID, UpdatedAt: now}
@@ -277,7 +277,7 @@ func (f *conversationWorkerFixture) queue(t *testing.T, kind conversation.Messag
 		if err := appendCoordinatorEvent(ctx, w, f.project.OrganizationID, record.ID, conversation.EventCommandReceipt, receipt, now); err != nil {
 			return err
 		}
-		return coordinator.saveConversation(ctx, w, &record, now)
+		return coordinator.SaveConversation(ctx, w, &record, now)
 	})
 	f.chat.Committed(record)
 	return message
@@ -296,7 +296,7 @@ func (f *conversationWorkerFixture) load(t *testing.T) conversationRecord {
 
 func (f *conversationWorkerFixture) messages(t *testing.T) map[string]conversationMessageRecord {
 	t.Helper()
-	list, err := f.chat.Coordinator.(*conversationTurnCoordinator).coordinatorMessages(t.Context(), conversationstore.MessageFilter{ConversationID: f.record.ID, Limit: 200})
+	list, err := f.chat.Coordinator.(*coordinator.Coordinator).Messages(t.Context(), conversationstore.MessageFilter{ConversationID: f.record.ID, Limit: 200})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -905,7 +905,7 @@ func TestConversationWorkerTurnEvents(t *testing.T) {
 		if response.Code != http.StatusAccepted {
 			t.Fatalf("turn response=%d logs=%s", response.Code, logs.String())
 		}
-		messages, err := f.chat.Coordinator.(*conversationTurnCoordinator).coordinatorMessages(t.Context(), conversationstore.MessageFilter{ConversationID: f.record.ID, Limit: 200})
+		messages, err := f.chat.Coordinator.(*coordinator.Coordinator).Messages(t.Context(), conversationstore.MessageFilter{ConversationID: f.record.ID, Limit: 200})
 		if err != nil {
 			t.Fatal(err)
 		}
