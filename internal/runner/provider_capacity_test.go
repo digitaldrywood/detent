@@ -131,9 +131,9 @@ func (b *workspaceDependentCatalogBackend) ListModels(_ context.Context, process
 func TestDispatchCapacityMatchesAttemptModelScope(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
-		name        string
-		automatic   bool
-		body, base  string
+		name       string
+		automatic  bool
+		body, base string
 	}{
 		{name: "automatic unknown model", automatic: true, body: "```detent-agent\nschema: 1\nmodel: absent\n```"},
 		{name: "automatic unknown role and global models", automatic: true, body: "```detent-agent\nschema: 1\nmodel: absent\ncode:\n  model: missing\n```"},
