@@ -338,13 +338,17 @@ func (f *Session) RegisterArchiveObject(_ context.Context, object artifactstore.
 		f.host.SetArchiveCounterLocked(true)
 	}
 	f.pending.Queue(`INSERT INTO archive_objects(organization_id,id,object_key,sha256,compressed_size,uncompressed_size,codec,schema_version,kind,retention,binding_id,customer_owned,created_at)VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT(organization_id,object_key,sha256) DO NOTHING`, object.OrganizationID, object.ID, ref.Key, ref.SHA256, ref.CompressedSize, ref.UncompressedSize, ref.Codec, ref.SchemaVersion, ref.Kind, ref.Retention, ref.BindingID, ref.CustomerOwned, object.CreatedAt)
-	f.pending.Queue(`SELECT object_key,sha256,compressed_size,uncompressed_size,codec,schema_version,kind,retention,binding_id,customer_owned FROM archive_objects WHERE organization_id=$1 AND object_key=$2 AND sha256=$3`, object.OrganizationID, ref.Key, ref.SHA256).QueryRow(func(row pgx.Row) error {
+	f.pending.Queue(`SELECT object_key,sha256,compressed_size,uncompressed_size,codec,schema_version,kind,retention,binding_id,customer_owned,EXISTS(SELECT 1 FROM archive_object_owners WHERE organization_id=archive_objects.organization_id AND archive_id=archive_objects.id AND owner_kind='conversation-attachment-reclaim') FROM archive_objects WHERE organization_id=$1 AND object_key=$2 AND sha256=$3 FOR UPDATE OF archive_objects`, object.OrganizationID, ref.Key, ref.SHA256).QueryRow(func(row pgx.Row) error {
 		var actual attachment.ArchiveReference
-		if err := row.Scan(&actual.Key, &actual.SHA256, &actual.CompressedSize, &actual.UncompressedSize, &actual.Codec, &actual.SchemaVersion, &actual.Kind, &actual.Retention, &actual.BindingID, &actual.CustomerOwned); err != nil {
+		var reclaiming bool
+		if err := row.Scan(&actual.Key, &actual.SHA256, &actual.CompressedSize, &actual.UncompressedSize, &actual.Codec, &actual.SchemaVersion, &actual.Kind, &actual.Retention, &actual.BindingID, &actual.CustomerOwned, &reclaiming); err != nil {
 			return err
 		}
 		if actual != ref {
 			return corestore.ErrUniqueViolation
+		}
+		if reclaiming {
+			return corestore.ErrRevisionConflict
 		}
 		return nil
 	})
