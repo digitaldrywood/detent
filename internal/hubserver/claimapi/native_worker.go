@@ -27,20 +27,21 @@ import (
 )
 
 type HTTPDeps struct {
-	Repository       tenantstore.Repository
-	Now              func() time.Time
-	HTTPError        func(echo.Context, error, ...any) error
-	InvalidRequest   func(echo.Context, error) error
-	AuthorizeAccess  func(context.Context, accessstore.Reader, hubscope.NativeScope, bool) error
-	NotifyDispatch   func(tracker.OrganizationID)
-	TTL              func(seconds int64) (time.Duration, error)
-	Claim            func(ctx context.Context, scope hubscope.NativeScope, request tracker.NativeClaim, ttl time.Duration) (leasestore.Lease, error)
-	RespondLease     func(c echo.Context, scope hubscope.NativeScope, leaseID string) error
-	RenewLease       func(c echo.Context) error
-	ReleaseLease     func(c echo.Context) error
-	ApplyUsage       func(ctx context.Context, writer billingstore.Writer, now time.Time, receiptID string, completion, heartbeat bool) error
-	ReadClaimState   func(ctx context.Context, scope hubscope.NativeScope, snapshot *runnerauth.RoutingSnapshot) error
-	ValidateCheckout func(scope hubscope.NativeScope, report *string) error
+	Repository        tenantstore.Repository
+	Now               func() time.Time
+	HTTPError         func(echo.Context, error, ...any) error
+	InvalidRequest    func(echo.Context, error) error
+	AuthorizeAccess   func(context.Context, accessstore.Reader, hubscope.NativeScope, bool) error
+	NotifyDispatch    func(tracker.OrganizationID)
+	TTL               func(seconds int64) (time.Duration, error)
+	Claim             func(ctx context.Context, scope hubscope.NativeScope, request tracker.NativeClaim, ttl time.Duration) (leasestore.Lease, error)
+	PreviewCandidates func(ctx context.Context, scope hubscope.NativeScope, request tracker.NativeCapacityPreview, now time.Time) ([]byte, error)
+	RespondLease      func(c echo.Context, scope hubscope.NativeScope, leaseID string) error
+	RenewLease        func(c echo.Context) error
+	ReleaseLease      func(c echo.Context) error
+	ApplyUsage        func(ctx context.Context, writer billingstore.Writer, now time.Time, receiptID string, completion, heartbeat bool) error
+	ReadClaimState    func(ctx context.Context, scope hubscope.NativeScope, snapshot *runnerauth.RoutingSnapshot) error
+	ValidateCheckout  func(scope hubscope.NativeScope, report *string) error
 }
 
 func (d HTTPDeps) ClaimNativeIssue(c echo.Context) error {

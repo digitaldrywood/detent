@@ -583,7 +583,7 @@ func (s *Service) runnerClaimDeps() claimapi.Deps {
 		CurrentChangeDetail:              s.nativeClaimCurrentChangeDetail,
 		ReadCheckpoint:                   s.readNativeAttemptCheckpointTenant,
 		ReadPlacementSnapshot:            s.readPlacementSnapshot,
-		LandingCapacityAvailable:         s.nativeClaimLandingCapacityAvailable,
+		IssueResponse:                    s.nativeIssueResponse,
 		ProjectModel:                     s.projectRecordModel,
 		PlacementAllowed:                 claimPlacementAllowed,
 		CutoverSourceReference:           cutoverSourceReference,
@@ -616,8 +616,8 @@ func (s *Service) readNativeClaimCandidates(ctx context.Context, scope hubscope.
 	return nativeClaimCandidateScan{plans: scan.Plans, replay: scan.Replay, pageNext: scan.PageNext, cursor: scan.Cursor}, err
 }
 
-func nativeClaimPlanFromBatch(shared hubrecords.NativeClaimPlan, candidate claimstore.Candidate, row tenantstore.ClaimPreviewPlanRow) hubrecords.NativeClaimPlan {
-	return claimapi.NativeClaimPlanFromBatch(shared, candidate, row)
+func (s *Service) previewProviderCandidatesTenant(ctx context.Context, scope hubscope.NativeScope, request tracker.NativeCapacityPreview, now time.Time) ([]byte, error) {
+	return s.runnerClaimDeps().PreviewProviderCandidatesTenant(ctx, scope, request, now)
 }
 
 func (s *Service) claimNativeIssueTenantWithPlan(ctx context.Context, scope hubscope.NativeScope, request tracker.NativeClaim, ttl time.Duration, now time.Time, plan hubrecords.NativeClaimPlan, cursor *claimstore.SelectionCursor) (leasestore.Lease, error) {
@@ -646,10 +646,6 @@ func (s *Service) readNativeClaimPlanRows(ctx context.Context, scope hubscope.Na
 
 func (s *Service) prepareNativeClaimApprovals(ctx context.Context, scope hubscope.NativeScope, plans []hubrecords.NativeClaimPlan) error {
 	return s.runnerClaimDeps().PrepareNativeClaimApprovals(ctx, scope, plans)
-}
-
-func validateClaimSnapshotPolicy(scope hubscope.NativeScope, plan hubrecords.NativeClaimPlan) error {
-	return claimapi.ValidateClaimSnapshotPolicy(scope, plan)
 }
 
 func (s *Service) hydrateNativeClaimPlan(ctx context.Context, scope hubscope.NativeScope, request tracker.NativeClaim, now time.Time, plan hubrecords.NativeClaimPlan, descriptor *policy.Descriptor) (hubrecords.NativeClaimPlan, error) {
@@ -690,10 +686,6 @@ func runnerIdentityClaimRefusal(identity runnerstore.Identity, scope hubscope.Na
 
 func runnerIdentityCanClaim(identity runnerstore.Identity, scope hubscope.NativeScope, machine tracker.MachineID, now time.Time) bool {
 	return claimapi.RunnerIdentityCanClaim(identity, scope, machine, now)
-}
-
-func nativeClaimProjectEnabled(project projectstore.Record) bool {
-	return claimapi.NativeClaimProjectEnabled(project)
 }
 
 func readNativeClaimChangeFacts(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope, plans []hubrecords.NativeClaimPlan) error {
@@ -1035,25 +1027,30 @@ func runtimeRunnersFromSnapshot(snapshot runnerstore.RuntimeCapacitySnapshot, _ 
 
 func (s *Service) runnerClaimHTTPDeps() claimapi.HTTPDeps {
 	return claimapi.HTTPDeps{
-		Repository:       s.config.TenantRepository,
-		Now:              s.config.Clock,
-		HTTPError:        s.nativeAPIError,
-		InvalidRequest:   s.invalidAPIRequest,
-		AuthorizeAccess:  s.authorizeAccessScope,
-		NotifyDispatch:   s.runnerNotifyDispatch(),
-		TTL:              apiTTL,
-		Claim:            s.claimNativeIssueTenant,
-		RespondLease:     s.respondNativeLeaseTenant,
-		RenewLease:       s.renewNativeLeaseTenant,
-		ReleaseLease:     s.releaseNativeLeaseTenant,
-		ApplyUsage:       s.applyRunnerTenantUsage,
-		ReadClaimState:   s.readRegistrationClaimStateTenant,
-		ValidateCheckout: validateRunnerCheckoutReport,
+		Repository:        s.config.TenantRepository,
+		Now:               s.config.Clock,
+		HTTPError:         s.nativeAPIError,
+		InvalidRequest:    s.invalidAPIRequest,
+		AuthorizeAccess:   s.authorizeAccessScope,
+		NotifyDispatch:    s.runnerNotifyDispatch(),
+		TTL:               apiTTL,
+		Claim:             s.claimNativeIssueTenant,
+		PreviewCandidates: s.previewProviderCandidatesTenant,
+		RespondLease:      s.respondNativeLeaseTenant,
+		RenewLease:        s.renewNativeLeaseTenant,
+		ReleaseLease:      s.releaseNativeLeaseTenant,
+		ApplyUsage:        s.applyRunnerTenantUsage,
+		ReadClaimState:    s.readRegistrationClaimStateTenant,
+		ValidateCheckout:  validateRunnerCheckoutReport,
 	}
 }
 
 func (s *Service) claimNativeIssue(c echo.Context) error {
 	return s.runnerClaimHTTPDeps().ClaimNativeIssue(c)
+}
+
+func (s *Service) previewProviderCandidates(c echo.Context) error {
+	return s.runnerClaimHTTPDeps().PreviewProviderCandidates(c)
 }
 
 func (s *Service) renewNativeLease(c echo.Context) error {

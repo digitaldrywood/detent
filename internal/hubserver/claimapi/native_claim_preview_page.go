@@ -1,4 +1,4 @@
-package hubserver
+package claimapi
 
 import (
 	"bytes"

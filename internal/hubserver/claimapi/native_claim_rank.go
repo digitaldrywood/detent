@@ -453,7 +453,7 @@ func (d Deps) nativeClaimRankProviderAvailable(ctx context.Context, org tracker.
 
 func (d Deps) nativeClaimForeignLandingAvailable(ctx context.Context, scope hubscope.NativeScope, request tracker.NativeClaim, now time.Time) (bool, string, error) {
 	if request.LandingCapacity <= 0 && !slices.Contains(request.Capabilities, tracker.NativeLandingCapacityCapability) {
-		available, err := d.LandingCapacityAvailable(ctx, scope.Organization, scope.Project, 0, now)
+		available, err := d.NativeClaimLandingCapacityAvailable(ctx, scope.Organization, scope.Project, 0, now)
 		return available, "", err
 	}
 	var usage claimstore.LandingCapacityUsage

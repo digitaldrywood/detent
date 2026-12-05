@@ -1,4 +1,4 @@
-package hubserver
+package claimapi
 
 import (
 	"context"
@@ -11,9 +11,9 @@ import (
 	"github.com/labstack/echo/v4"
 
 	"github.com/digitaldrywood/detent/internal/attachment"
-	"github.com/digitaldrywood/detent/internal/hubserver/claimapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/claimstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/detailbatch"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
@@ -26,31 +26,32 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-func (s *Service) previewProviderCandidates(c echo.Context) error {
+func (d HTTPDeps) PreviewProviderCandidates(c echo.Context) error {
 	var request tracker.NativeCapacityPreview
 	if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
-		return s.invalidAPIRequest(c, err)
+		return d.InvalidRequest(c, err)
 	}
 	if request.Limit < 0 || request.Limit > 100 {
-		return s.nativeAPIError(c, hubapi.NativePublicInvalid("Candidate limit must be between 1 and 100"))
+		return d.HTTPError(c, hubapi.NativePublicInvalid("Candidate limit must be between 1 and 100"))
 	}
 	if request.LandingCapacity < 0 {
-		return s.nativeAPIError(c, hubapi.NativePublicInvalid("Landing capacity must be non-negative"))
+		return d.HTTPError(c, hubapi.NativePublicInvalid("Landing capacity must be non-negative"))
 	}
-	if err := claimapi.ValidateProviderCandidates(request.ProviderCandidates); err != nil {
-		return s.nativeAPIError(c, err)
+	if err := ValidateProviderCandidates(request.ProviderCandidates); err != nil {
+		return d.HTTPError(c, err)
 	}
 	ctx := c.Request().Context()
-	page, err := s.previewProviderCandidatesTenant(ctx, hubscope.NativeRequestScope(c), request, s.config.Clock().UTC())
+	page, err := d.PreviewCandidates(ctx, hubscope.NativeRequestScope(c), request, d.Now().UTC())
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return d.HTTPError(c, err)
 	}
 	c.Response().Header().Set("Cache-Control", "no-store")
 	return c.JSONBlob(http.StatusOK, page)
 }
 
-func (s *Service) previewProviderCandidatesTenant(ctx context.Context, scope hubscope.NativeScope, request tracker.NativeCapacityPreview, now time.Time) (nativeClaimPreviewPage, error) {
-	ctx = s.withRequestDetails(ctx)
+func (d Deps) PreviewProviderCandidatesTenant(ctx context.Context, scope hubscope.NativeScope, request tracker.NativeCapacityPreview, now time.Time) ([]byte, error) {
+	batch := detailbatch.New(detailbatch.Deps{Store: d.Details})
+	ctx = batch.WithRequest(ctx)
 	limit := request.Limit
 	if limit == 0 {
 		limit = 100
@@ -62,12 +63,12 @@ func (s *Service) previewProviderCandidatesTenant(ctx context.Context, scope hub
 	var identity runnerstore.Identity
 	var checks runnerauth.LocalChecks
 	var capacityFull bool
-	snapshotRepository, ok := s.config.TenantRepository.(tenantstore.SnapshotRepository)
+	snapshotRepository, ok := d.Repository.(tenantstore.SnapshotRepository)
 	if !ok {
 		return nil, hubapi.NativeRunEventStorageUnavailable()
 	}
 	err := snapshotRepository.ReadTenantSnapshot(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		if err := s.authorizeAccessScope(ctx, r, scope, false); err != nil {
+		if err := d.AuthorizeAccess(ctx, r, scope, false); err != nil {
 			return err
 		}
 		var err error
@@ -75,7 +76,7 @@ func (s *Service) previewProviderCandidatesTenant(ctx context.Context, scope hub
 		if err != nil {
 			return err
 		}
-		if !runnerIdentityCanClaim(identity, scope, request.MachineID, now) {
+		if !RunnerIdentityCanClaim(identity, scope, request.MachineID, now) {
 			return tracker.ErrMachineNotFound
 		}
 		allowed, err := r.RunnerProjectAuthorized(ctx, identity.RunnerID, scope.Project, now)
@@ -86,7 +87,7 @@ func (s *Service) previewProviderCandidatesTenant(ctx context.Context, scope hub
 			return tracker.ErrMachineNotFound
 		}
 		if len(request.ProviderCandidates) > 0 && !slices.Contains(request.Capabilities, tracker.NativeWorkspaceCapability) {
-			checks, err = claimapi.ReadRunnerLocalChecks(ctx, r, identity.RunnerID, scope.Project)
+			checks, err = ReadRunnerLocalChecks(ctx, r, identity.RunnerID, scope.Project)
 			if err != nil {
 				return err
 			}
@@ -101,7 +102,7 @@ func (s *Service) previewProviderCandidatesTenant(ctx context.Context, scope hub
 		if err != nil {
 			return err
 		}
-		if !nativeClaimProjectEnabled(project) {
+		if !NativeClaimProjectEnabled(project) {
 			return ErrNoClaimableWork
 		}
 		projectPolicy, err = r.ProjectPolicy(ctx, scope.Project)
@@ -111,7 +112,7 @@ func (s *Service) previewProviderCandidatesTenant(ctx context.Context, scope hub
 		if projectPolicy.PolicyID != request.PolicyID {
 			return hubapi.PolicyMismatch("Claim configuration changed; load the current project policy before previewing candidates")
 		}
-		query := nativeTenantCandidateQuery(scope, request.NativeClaim, "", now)
+		query := NativeTenantCandidateQuery(scope, request.NativeClaim, "", now)
 		query.IncludeRecordedRecovery = true
 		query.Limit = limit
 		if request.After > 0 {
@@ -123,7 +124,7 @@ func (s *Service) previewProviderCandidatesTenant(ctx context.Context, scope hub
 		}
 		page, err := r.CandidatePage(ctx, query)
 		if errors.Is(err, corestore.ErrInvalidCursor) && query.AfterWorkItemID != "" {
-			return providerWait("provider_candidate_changed", "Work item changed after local model selection; refresh before claiming")
+			return ProviderWait("provider_candidate_changed", "Work item changed after local model selection; refresh before claiming")
 		}
 		if err != nil {
 			return err
@@ -142,7 +143,7 @@ func (s *Service) previewProviderCandidatesTenant(ctx context.Context, scope hub
 			for index, row := range rows {
 				candidate := candidates[index]
 				if errors.Is(row.Err, corestore.ErrNotFound) {
-					s.reportIncompletePreviewCandidate(ctx, scope, candidate, row.Err)
+					d.reportIncompletePreviewCandidate(ctx, scope, candidate, row.Err)
 					continue
 				}
 				if row.Err != nil {
@@ -151,25 +152,25 @@ func (s *Service) previewProviderCandidatesTenant(ctx context.Context, scope hub
 				if row.Item.Revision != candidate.Revision || row.Item.Archived {
 					continue
 				}
-				plan := nativeClaimPlanFromBatch(shared, candidate, row)
-				if err := validateClaimSnapshotPolicy(scope, plan); err != nil {
+				plan := NativeClaimPlanFromBatch(shared, candidate, row)
+				if err := ValidateClaimSnapshotPolicy(scope, plan); err != nil {
 					return err
 				}
 				plans = append(plans, plan)
 			}
-			if err := readNativeClaimChangeFacts(ctx, r, scope, plans); err != nil {
+			if err := ReadNativeClaimChangeFacts(ctx, r, scope, plans); err != nil {
 				return err
 			}
-			if err := readNativeClaimReleaseDeliveryFacts(ctx, r, scope, plans); err != nil {
+			if err := d.ReadReleaseDeliveryFacts(ctx, r, scope, plans); err != nil {
 				return err
 			}
 		} else {
 			for _, candidate := range candidates {
 				claim := request.NativeClaim
 				claim.WorkItemID = candidate.WorkItemID
-				plan, err := s.readNativeClaimPlanRows(ctx, scope, claim, now, r, &candidate, shared)
+				plan, err := d.ReadNativeClaimPlanRows(ctx, scope, claim, now, r, &candidate, shared)
 				if errors.Is(err, corestore.ErrNotFound) {
-					s.reportIncompletePreviewCandidate(ctx, scope, candidate, err)
+					d.reportIncompletePreviewCandidate(ctx, scope, candidate, err)
 					continue
 				}
 				if errors.Is(err, ErrNoClaimableWork) {
@@ -197,10 +198,10 @@ func (s *Service) previewProviderCandidatesTenant(ctx context.Context, scope hub
 	if capacityFull {
 		return nativeClaimPreviewPage(`{"items":[],"capacity_full":true}`), nil
 	}
-	if err := s.prepareNativeClaimLegacyAuditFacts(ctx, scope, plans); err != nil {
+	if err := d.PrepareNativeClaimLegacyAuditFacts(ctx, scope, plans); err != nil {
 		return nil, err
 	}
-	if err := s.prepareNativeClaimApprovals(ctx, scope, plans); err != nil {
+	if err := d.PrepareNativeClaimApprovals(ctx, scope, plans); err != nil {
 		return nil, err
 	}
 	refs := []attachment.ArchiveReference{}
@@ -222,10 +223,10 @@ func (s *Service) previewProviderCandidatesTenant(ctx context.Context, scope hub
 			}
 		}
 	}
-	s.prefetchDetails(ctx, string(scope.Organization), refs)
+	batch.Prefetch(ctx, string(scope.Organization), refs)
 	var descriptor *policy.Descriptor
 	if len(plans) > 0 {
-		loaded, err := eventstore.NewContent(s.runDetailStoreFor(ctx)).ProjectPolicy(ctx, projectPolicy)
+		loaded, err := eventstore.NewContent(d.DetailsFor(ctx)).ProjectPolicy(ctx, projectPolicy)
 		if err != nil {
 			return nil, err
 		}
@@ -239,7 +240,7 @@ func (s *Service) previewProviderCandidatesTenant(ctx context.Context, scope hub
 		claim.WorkItemID = plans[index].Candidate.WorkItemID
 		rows := plans[index]
 		if rows.Replay == nil && rows.Project.Core.Profile == "native" && strings.EqualFold(rows.Candidate.State, "Blocked") {
-			recovered, err := s.runnerClaimDeps().PlanNativeClaimRecovery(ctx, scope, claim, rows)
+			recovered, err := d.PlanNativeClaimRecovery(ctx, scope, claim, rows)
 			if errors.Is(err, ErrNoClaimableWork) {
 				plans[index] = hubrecords.NativeClaimPlan{}
 				continue
@@ -249,7 +250,7 @@ func (s *Service) previewProviderCandidatesTenant(ctx context.Context, scope hub
 			}
 			rows = recovered
 		}
-		plan, err := s.hydrateNativeClaimPlan(ctx, scope, claim, now, rows, descriptor)
+		plan, err := d.HydrateNativeClaimPlan(ctx, scope, claim, now, rows, descriptor)
 		if errors.Is(err, ErrNoClaimableWork) {
 			plans[index] = hubrecords.NativeClaimPlan{}
 			continue
@@ -267,7 +268,7 @@ func (s *Service) previewProviderCandidatesTenant(ctx context.Context, scope hub
 		if plan.Candidate.WorkItemID == "" {
 			continue
 		}
-		if !nativeClaimIssueContractAllowed(plan) || hubapi.StringsEqualFold(plan.Candidate.State, "Merging") && !plan.ChangeReady {
+		if !d.nativeClaimIssueContractAllowed(plan) || hubapi.StringsEqualFold(plan.Candidate.State, "Merging") && !plan.ChangeReady {
 			continue
 		}
 		if plan.LandingPending && !plan.ChangeReady {
@@ -280,7 +281,7 @@ func (s *Service) previewProviderCandidatesTenant(ctx context.Context, scope hub
 		}
 		if plan.LandingRequired || request.LandingCapacity > 0 {
 			if !landingCapacityChecked {
-				landingCapacityAvailable, err = s.nativeClaimLandingCapacityAvailable(ctx, scope.Organization, scope.Project, request.LandingCapacity, now)
+				landingCapacityAvailable, err = d.NativeClaimLandingCapacityAvailable(ctx, scope.Organization, scope.Project, request.LandingCapacity, now)
 				if err != nil {
 					return nil, err
 				}
@@ -309,7 +310,7 @@ func (s *Service) previewProviderCandidatesTenant(ctx context.Context, scope hub
 		}
 		cursor := tracker.WorkItemID(plan.Candidate.ID)
 		var added bool
-		page, added, err = page.add(nativeClaimPreviewIssue{NativeIssue: s.nativeIssueResponse(issue), Blockers: summary.Blockers})
+		page, added, err = page.add(nativeClaimPreviewIssue{NativeIssue: d.IssueResponse(issue), Blockers: summary.Blockers})
 		if err != nil {
 			return nil, err
 		}
@@ -325,7 +326,7 @@ func (s *Service) previewProviderCandidatesTenant(ctx context.Context, scope hub
 }
 
 func nativeClaimPreviewCapacityFull(ctx context.Context, r tenantstore.Reader, identity runnerstore.Identity, project tracker.ProjectID, now time.Time) (bool, error) {
-	runnerLimit, projectLimit, projectConfigured, err := claimapi.RunnerClaimCapacity(identity, project, now)
+	runnerLimit, projectLimit, projectConfigured, err := RunnerClaimCapacity(identity, project, now)
 	if err != nil {
 		return false, err
 	}
@@ -346,9 +347,9 @@ func nativeClaimPreviewCapacityFull(ctx context.Context, r tenantstore.Reader, i
 	return usage.Host >= machine.Capacity || usage.Runner >= int64(runnerLimit) || projectConfigured && usage.Project >= int64(projectLimit), nil
 }
 
-func (s *Service) nativeClaimLandingCapacityAvailable(ctx context.Context, organization tracker.OrganizationID, project tracker.ProjectID, requested int, now time.Time) (bool, error) {
+func (d Deps) NativeClaimLandingCapacityAvailable(ctx context.Context, organization tracker.OrganizationID, project tracker.ProjectID, requested int, now time.Time) (bool, error) {
 	allowed := false
-	err := s.config.TenantRepository.ReadTenant(ctx, organization, corestore.Serving, func(r tenantstore.Reader) error {
+	err := d.Repository.ReadTenant(ctx, organization, corestore.Serving, func(r tenantstore.Reader) error {
 		usage, err := r.LandingCapacityUsage(ctx, project, now)
 		if err != nil {
 			return err
@@ -363,6 +364,6 @@ func (s *Service) nativeClaimLandingCapacityAvailable(ctx context.Context, organ
 	return allowed, err
 }
 
-func (s *Service) reportIncompletePreviewCandidate(ctx context.Context, scope hubscope.NativeScope, candidate claimstore.Candidate, err error) {
-	s.config.Logger.WarnContext(ctx, "skip incomplete preview candidate", "organization_id", scope.Organization, "project_id", scope.Project, "work_item_id", candidate.WorkItemID, "error", err)
+func (d Deps) reportIncompletePreviewCandidate(ctx context.Context, scope hubscope.NativeScope, candidate claimstore.Candidate, err error) {
+	d.Logger.WarnContext(ctx, "skip incomplete preview candidate", "organization_id", scope.Organization, "project_id", scope.Project, "work_item_id", candidate.WorkItemID, "error", err)
 }
