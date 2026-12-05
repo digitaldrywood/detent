@@ -32,7 +32,7 @@ Nothing else is normative. Other reference pages under `docs/` describe the prod
 - Work in a Detent-created worktree branch, never on a checkout of `develop` or `main`. Branch from `develop`; `main` is production. Landing follows [WORKFLOW.md](WORKFLOW.md#branching-and-landing).
 - Before implementation, confirm the issue's dependencies are merged into `origin/develop`. Keep changes scoped to the active issue.
 - Keep generated files and runtime output inside the current worktree. Workers use their provided `TMPDIR`, `TMP` or `TEMP`, never host scratch space.
-- Do not bind development or tests to `127.0.0.1:4000`; tests that start servers use port 0 and an isolated database and config. Never stop, restart or signal a live Detent service.
+- Do not bind development or tests to `127.0.0.1:4000`; tests that start servers use port 0 and an isolated database and config. Only stop, restart or signal a live Detent service when a human directs it.
 - Read instructions and files in bounded pieces: headings first, then the sections that govern the change; use `rg -n` lookups instead of rereading.
 - Commit only when the workflow or a human asks, with conventional commits: `<type>(<scope>): <subject>`, imperative, about 50 characters, no trailing period.
 - No project uses pull requests. Land work as Detent native Changes or signed direct pushes.
