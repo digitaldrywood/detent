@@ -7,27 +7,39 @@ import { Menu, MenuTrigger, MenuPopup, MenuItem } from "../../components/ui/menu
 import type { FleetRunner } from "../../contracts/account.ts";
 import { RunnerStatusDot } from "../../components/RunnerStatusDot.tsx";
 import type { RunnerProject } from "./RunnerDetailPage.tsx";
-import { runnerReason, runnerUpdateFailed } from "./runnerPresentation.ts";
+import { runnerReason, runnerUpdateFailed, spriteStatusBadge, type SpritePoolMember } from "./runnerPresentation.ts";
 import { RunnerCapacity } from "./RunnerCapacity.tsx";
 import { formatRelativeTime } from "./format.ts";
 
-export function HostCard({ runner, now, projects = [], onOpen, onRemove }: {
+export function HostCard({ runner, now, projects = [], spriteMember, onOpen, onRemove }: {
   readonly runner: FleetRunner;
   readonly now?: number;
   readonly projects?: readonly RunnerProject[];
+  readonly spriteMember?: SpritePoolMember;
   readonly onOpen: () => void;
   readonly onRemove?: () => void;
 }): React.ReactElement {
   const reason = runnerReason(runner);
   const version = runner.has_heartbeat === false ? undefined : runner.version?.trim();
+  const spriteBadge = runner.sprite ? spriteStatusBadge(runner, spriteMember) : null;
+  const allocatedProject = spriteMember?.allocation_project_id
+    ? projects.find((project) => project.id === spriteMember.allocation_project_id) ?? { id: spriteMember.allocation_project_id, name: "Unavailable project" }
+    : null;
   const runnerProjects = runner.routing?.scope === "organization" ? projects
     : runner.routing?.project_ids.map((id) => projects.find((project) => project.id === id) ?? { id, name: "Unavailable project" }) ?? [];
-  const projectNames = runner.routing?.scope === "organization" ? "All projects" : runner.routing?.project_ids.map((id) => projects.find((project) => project.id === id)?.name ?? "Unavailable project").join(", ") || "No projects reported";
+  const projectNames = runner.routing?.scope === "organization"
+    ? "All projects"
+    : runner.routing?.project_ids.map((id) => projects.find((project) => project.id === id)?.name ?? "Unavailable project").join(", ")
+      || allocatedProject?.name
+      || (runner.sprite ? "Organization pool" : "No projects reported");
   return <article id={`runner-${runner.id}`} data-testid="host-card" className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-3 px-4 py-3 @[48rem]/runner-list:grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)_minmax(0,1.4fr)_minmax(0,1fr)_7rem] @[48rem]/runner-list:gap-4">
     <div className="flex min-w-0 items-start gap-2.5">
       <RunnerStatusDot runner={runner} className="mt-1.5" />
       <div className="min-w-0 space-y-1">
-        <h3 className="truncate text-sm font-medium" title={runner.display_name}>{runner.display_name}</h3>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <h3 className="truncate text-sm font-medium" title={runner.display_name}>{runner.display_name}</h3>
+          {spriteBadge ? <Badge variant={spriteBadge.variant} size="sm">{spriteBadge.label}</Badge> : null}
+        </div>
         {reason ? <p className="truncate text-xs text-muted-foreground" title={reason}>{reason}</p> : null}
       </div>
     </div>

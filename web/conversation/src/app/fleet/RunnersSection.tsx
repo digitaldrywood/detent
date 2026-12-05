@@ -1,7 +1,9 @@
-import { ChevronDownIcon, ServerIcon } from "lucide-react";
+import { ArrowRightIcon, ChevronDownIcon, CloudIcon, ServerIcon } from "lucide-react";
 import React from "react";
 import { useNavigate } from "@tanstack/react-router";
+import { Badge } from "../../components/ui/badge.tsx";
 import { Menu, MenuTrigger, MenuPopup, MenuItem } from "../../components/ui/menu.tsx";
+import { basePath } from "../../runtime/basePath.ts";
 import { useOptionalShell } from "../App.tsx";
 import { accountKey, readLastChatProject, useClient } from "../client.ts";
 import { SpritePoolCard } from "../account/SpritePoolCard.tsx";
@@ -26,16 +28,71 @@ import { HostCard } from "./HostCard.tsx";
 import { RunnerDetailPage, type RunnerProject } from "./RunnerDetailPage.tsx";
 import { NativeSelect } from "../account/controls.tsx";
 import { RunnerStatusDot } from "../../components/RunnerStatusDot.tsx";
-import { runnerNeedsAttention } from "./runnerPresentation.ts";
+import { runnerNeedsAttention, spriteMemberNeedsAttention, spriteStatusBadge, type SpritePoolMember } from "./runnerPresentation.ts";
 import { RunnerRemoval } from "./RunnerRemoval.tsx";
 
+function SpritePoolMemberRow({ member, projects }: {
+  readonly member: SpritePoolMember;
+  readonly projects: readonly RunnerProject[];
+}): React.ReactElement {
+  const badge = spriteStatusBadge(undefined, member);
+  const dotTone = badge.variant === "success"
+    ? "bg-success"
+    : badge.variant === "warning"
+      ? "bg-warning"
+      : badge.variant === "error"
+        ? "bg-error"
+        : badge.variant === "info"
+          ? "bg-info"
+          : "bg-muted-foreground";
+  const projectLabel = member.allocation_project_id
+    ? projects.find((project) => project.id === member.allocation_project_id)?.name ?? "Unavailable project"
+    : "Organization pool";
+  const detail = member.status === "awaiting_login"
+    ? "Sign-in required in Sprite console"
+    : member.status === "awaiting_setup"
+      ? "Project setup required"
+      : member.status === "unreachable"
+        ? "Unreachable · recovery needed"
+        : member.runner_id === ""
+          ? "Not enrolled yet"
+          : "Pool member";
+  return <article data-testid="sprite-member-row" className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-3 px-4 py-3 @[48rem]/runner-list:grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)_minmax(0,1.4fr)_minmax(0,1fr)_7rem] @[48rem]/runner-list:gap-4">
+    <div className="flex min-w-0 items-start gap-2.5">
+      <span role="img" aria-label={badge.label} title={badge.label} className="mt-1.5 inline-flex shrink-0 items-center">
+        <span aria-hidden="true" className={cn("size-2 shrink-0 rounded-full", dotTone)} />
+      </span>
+      <div className="min-w-0 space-y-1">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <h3 className="truncate text-sm font-medium" title={member.name}>{member.name}</h3>
+          <Badge variant={badge.variant} size="sm">{badge.label}</Badge>
+        </div>
+        <p className="truncate text-xs text-muted-foreground" title={detail}>{detail}</p>
+      </div>
+    </div>
+    <div className="col-start-1 flex flex-wrap items-center gap-1.5 @[48rem]/runner-list:col-auto">
+      <Badge variant="outline" size="sm">Pool member</Badge>
+    </div>
+    <div className="col-start-1 min-w-0 text-xs text-muted-foreground @[48rem]/runner-list:col-auto">
+      {member.runner_id === "" ? "Pending enrollment" : "Managed by pool"}
+    </div>
+    <div className="col-start-1 min-w-0 break-words text-xs text-muted-foreground @[48rem]/runner-list:col-auto">
+      <p>{projectLabel}</p>
+    </div>
+    <div className="col-start-2 row-start-1 flex items-center justify-end gap-1 @[48rem]/runner-list:col-auto @[48rem]/runner-list:row-auto" />
+  </article>;
+}
+
 export function RunnersSectionView({
-  fleet, now, organizationName = "this organization", onEnroll, enrollments = [], projects = [], onOpenRunner, onRemoveRunner, onAssist, spritePools, spritePoolAttentionCount = 0,
+  fleet, now, organizationName = "this organization", onEnroll, enrollments = [], projects = [], onOpenRunner, onRemoveRunner, onAssist, spritePools, spritePoolAttentionCount = 0, spritePoolMembers = [], spritesTokenHref, onOpenSpritesToken,
 }: {
   readonly fleet: FleetResponse;
   readonly onAssist?: () => void;
   readonly spritePools?: (attentionOnly: boolean) => React.ReactNode;
   readonly spritePoolAttentionCount?: number;
+  readonly spritePoolMembers?: readonly SpritePoolMember[];
+  readonly spritesTokenHref?: string;
+  readonly onOpenSpritesToken?: () => void;
   readonly projects?: readonly RunnerProject[];
   readonly now?: number;
   readonly organizationName?: string;
@@ -45,8 +102,52 @@ export function RunnersSectionView({
   readonly onRemoveRunner?: (runner: FleetRunner) => Promise<void>;
 }): React.ReactElement {
   const [attentionOnly, setAttentionOnly] = React.useState(() => new URLSearchParams(window.location.search).get("health") === "needs_attention");
-  const attentionCount = fleet.runners.filter((runner) => runnerNeedsAttention(runner)).length + spritePoolAttentionCount;
-  const runners = attentionOnly ? fleet.runners.filter((runner) => runnerNeedsAttention(runner)) : fleet.runners;
+  const localRunners = fleet.runners.filter((runner) => !runner.sprite);
+  const spriteRunners = fleet.runners.filter((runner) => Boolean(runner.sprite));
+  const activePoolMembers = spritePoolMembers.filter((member) => member.state !== "deleted");
+  const memberByRunnerId = new Map<string, SpritePoolMember>();
+  const memberByName = new Map<string, SpritePoolMember>();
+  for (const member of activePoolMembers) {
+    if (member.runner_id) memberByRunnerId.set(member.runner_id, member);
+    memberByName.set(member.name, member);
+  }
+  const matchedPoolMembers = new Set<SpritePoolMember>();
+  const spriteMemberFor = (runner: FleetRunner): SpritePoolMember | undefined => {
+    const matched = memberByRunnerId.get(runner.id) ?? (runner.sprite ? memberByName.get(runner.sprite.name) : undefined);
+    if (matched) matchedPoolMembers.add(matched);
+    return matched;
+  };
+  const spriteEntries = spriteRunners.map((runner) => ({ runner, member: spriteMemberFor(runner) }));
+  const unenrolledSpriteMembers = activePoolMembers.filter((member) => !matchedPoolMembers.has(member));
+  const totalSpriteCount = spriteEntries.length + unenrolledSpriteMembers.length;
+  const totalRunnerCount = localRunners.length + totalSpriteCount;
+
+  const localAttention = localRunners.filter((runner) => runnerNeedsAttention(runner));
+  const spriteAttentionEntries = spriteEntries.filter(({ runner, member }) => runnerNeedsAttention(runner, member));
+  const unenrolledAttentionMembers = unenrolledSpriteMembers.filter((member) => spriteMemberNeedsAttention(member));
+  const attentionCount = localAttention.length + spriteAttentionEntries.length + unenrolledAttentionMembers.length + spritePoolAttentionCount;
+
+  const visibleLocalRunners = attentionOnly ? localAttention : localRunners;
+  const visibleSpriteEntries = attentionOnly ? spriteAttentionEntries : spriteEntries;
+  const visibleUnenrolledSprites = attentionOnly ? unenrolledAttentionMembers : unenrolledSpriteMembers;
+  const visibleSpriteCount = visibleSpriteEntries.length + visibleUnenrolledSprites.length;
+
+  const tokenHref = spritesTokenHref ?? `${basePath()}/settings/integrations#sprites`;
+  function openSpritesToken(event: React.MouseEvent<HTMLAnchorElement>): void {
+    if (!onOpenSpritesToken || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    onOpenSpritesToken();
+  }
+  const spritesHeaderAction = (
+    <a
+      href={tokenHref}
+      onClick={openSpritesToken}
+      className="inline-flex items-center gap-1 rounded-sm text-xs text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+    >
+      Sprites token <ArrowRightIcon aria-hidden="true" className="size-3.5" />
+    </a>
+  );
+
   function filterUrl(only: boolean): string {
     const url = new URL(window.location.href);
     if (only) url.searchParams.set("health", "needs_attention");
@@ -81,30 +182,71 @@ export function RunnersSectionView({
           </MenuPopup>
         </Menu>}
       </header>
-      {fleet.runners.length === 0 ? (
-        <div className="flex flex-col items-start gap-4 rounded-xl border border-border/60 bg-card/40 p-6">
-          <p className="text-sm">No runners yet. Add a runner manually or let Luna help you set one up.</p>
-        </div>
-      ) : (
-        <>
-          <SettingsSection id="settings-runners" title="Runner list" variant="plain" hideTitle>
-            <nav aria-label="Filter runners" className="mb-3 flex w-fit max-w-full rounded-lg border border-border/60 bg-muted/40 p-1 text-xs">
-              {([[false, "All " + fleet.runners.length], [true, "Needs attention " + attentionCount]] as const).map(([only, label]) => (
-                <a key={label} href={filterUrl(only)} aria-current={attentionOnly === only ? "true" : undefined} onClick={(event) => selectAttentionFilter(event, only)} className={cn("rounded-md px-3 py-1.5 outline-none focus-visible:ring-2 focus-visible:ring-ring", attentionOnly === only ? "bg-background text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground")}>{label}</a>
-              ))}
-            </nav>
-            <div className="@container/runner-list overflow-hidden rounded-xl border border-border/60 bg-card/40">
-              <div aria-hidden="true" className="hidden grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)_minmax(0,1.4fr)_minmax(0,1fr)_7rem] gap-4 border-b border-border/50 px-4 py-3 text-xs text-muted-foreground @[48rem]/runner-list:grid"><span>Runner</span><span>Version</span><span>Total slots</span><span>Projects</span><span /></div>
-              <div className="divide-y divide-border/50">
-                {runners.map((runner) => <HostCard key={runner.id} runner={runner} now={now} projects={projects} onOpen={() => onOpenRunner?.(runner)} {...(fleet.editable !== false && onRemoveRunner ? { onRemove: () => { setRunnerToRemove(runner); } } : {})} />)}
-                {runners.length === 0 ? <p className="px-4 py-6 text-[13px] text-muted-foreground">No runners need attention.</p> : null}
-              </div>
-              {spritePools?.(attentionOnly)}
+      {totalRunnerCount === 0 ? (
+        <div id="settings-runners" className="space-y-6">
+          <div className="flex flex-col items-start gap-4 rounded-xl border border-border/60 bg-card/40 p-6">
+            <p className="text-sm">No runners yet. Add a runner manually or let Luna help you set one up.</p>
+          </div>
+          <SettingsSection
+            id="settings-sprites"
+            data-testid="fly-sprites-section"
+            title={<><span>Fly Sprites</span><Badge variant="secondary" size="sm" className="tabular-nums">0</Badge></>}
+            icon={<CloudIcon className="size-3.5" />}
+            headerAction={spritesHeaderAction}
+            variant="plain"
+          >
+            <div className="overflow-hidden rounded-xl border border-border/60 bg-card/40 divide-y divide-border/50">
+              <p className="px-4 py-4 text-[13px] text-muted-foreground">No Fly Sprites running yet.</p>
+              {spritePools?.(false)}
             </div>
           </SettingsSection>
-        </>
+        </div>
+      ) : (
+        <div id="settings-runners" className="space-y-6">
+          <nav aria-label="Filter runners" className="flex w-fit max-w-full rounded-lg border border-border/60 bg-muted/40 p-1 text-xs">
+            {([[false, "All " + totalRunnerCount], [true, "Needs attention " + attentionCount]] as const).map(([only, label]) => (
+              <a key={label} href={filterUrl(only)} aria-current={attentionOnly === only ? "true" : undefined} onClick={(event) => selectAttentionFilter(event, only)} className={cn("rounded-md px-3 py-1.5 outline-none focus-visible:ring-2 focus-visible:ring-ring", attentionOnly === only ? "bg-background text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground")}>{label}</a>
+            ))}
+          </nav>
+          <SettingsSection
+            id="settings-local-runners"
+            data-testid="local-runners-section"
+            title={<><span>Local runners</span><Badge variant="secondary" size="sm" className="tabular-nums">{attentionOnly ? visibleLocalRunners.length : localRunners.length}</Badge></>}
+            icon={<ServerIcon className="size-3.5" />}
+            variant="plain"
+          >
+            <div className="@container/runner-list overflow-hidden rounded-xl border border-border/60 bg-card/40">
+              {visibleLocalRunners.length > 0 ? (
+                <div aria-hidden="true" className="hidden grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)_minmax(0,1.4fr)_minmax(0,1fr)_7rem] gap-4 border-b border-border/50 px-4 py-3 text-xs text-muted-foreground @[48rem]/runner-list:grid"><span>Runner</span><span>Version</span><span>Total slots</span><span>Projects</span><span /></div>
+              ) : null}
+              <div className="divide-y divide-border/50">
+                {visibleLocalRunners.map((runner) => <HostCard key={runner.id} runner={runner} now={now} projects={projects} onOpen={() => onOpenRunner?.(runner)} {...(fleet.editable !== false && onRemoveRunner ? { onRemove: () => { setRunnerToRemove(runner); } } : {})} />)}
+                {visibleLocalRunners.length === 0 ? <p className="px-4 py-6 text-[13px] text-muted-foreground">{attentionOnly ? "No local runners need attention." : "No local runners enrolled. Add a runner manually or with Luna."}</p> : null}
+              </div>
+            </div>
+          </SettingsSection>
+          <SettingsSection
+            id="settings-sprites"
+            data-testid="fly-sprites-section"
+            title={<><span>Fly Sprites</span><Badge variant="secondary" size="sm" className="tabular-nums">{attentionOnly ? visibleSpriteCount : totalSpriteCount}</Badge></>}
+            icon={<CloudIcon className="size-3.5" />}
+            headerAction={spritesHeaderAction}
+            variant="plain"
+          >
+            <div className="@container/runner-list overflow-hidden rounded-xl border border-border/60 bg-card/40">
+              {visibleSpriteCount > 0 ? (
+                <div aria-hidden="true" className="hidden grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)_minmax(0,1.4fr)_minmax(0,1fr)_7rem] gap-4 border-b border-border/50 px-4 py-3 text-xs text-muted-foreground @[48rem]/runner-list:grid"><span>Sprite</span><span>Version</span><span>Total slots</span><span>Projects</span><span /></div>
+              ) : null}
+              <div className="divide-y divide-border/50">
+                {visibleSpriteEntries.map(({ runner, member }) => <HostCard key={runner.id} runner={runner} now={now} projects={projects} spriteMember={member} onOpen={() => onOpenRunner?.(runner)} {...(fleet.editable !== false && onRemoveRunner ? { onRemove: () => { setRunnerToRemove(runner); } } : {})} />)}
+                {visibleUnenrolledSprites.map((member) => <SpritePoolMemberRow key={member.name} member={member} projects={projects} />)}
+                {visibleSpriteCount === 0 && (!attentionOnly || spritePoolAttentionCount === 0) ? <p className="px-4 py-6 text-[13px] text-muted-foreground">{attentionOnly ? "No Fly Sprites need attention." : "No Fly Sprites running yet."}</p> : null}
+                {spritePools?.(attentionOnly)}
+              </div>
+            </div>
+          </SettingsSection>
+        </div>
       )}
-      {fleet.runners.length === 0 ? spritePools?.(false) : null}
       {enrollments.length === 0 ? null : (
         <SettingsSection id="settings-enrollments" title="Waiting to connect" icon={<ServerIcon className="size-3.5" />} headerAction={<span className="text-xs text-muted-foreground">Created in this session</span>}>
           <PendingEnrollments enrollments={enrollments} onRenew={onEnroll} />
@@ -126,6 +268,7 @@ export function RunnersSettings({ runnerId, onNavigate, onRunnerName }: { readon
   const navigate = useNavigate();
   const [assistOpen, setAssistOpen] = React.useState(false);
   const [poolAttention, setPoolAttention] = React.useState<Readonly<Record<string, boolean>>>({});
+  const [spritePoolMembers, setSpritePoolMembers] = React.useState<readonly SpritePoolMember[]>([]);
   const onPoolAttentionChange = React.useCallback((projectId: string, needsAttention: boolean) => {
     setPoolAttention((current) => current[projectId] === needsAttention ? current : { ...current, [projectId]: needsAttention });
   }, []);
@@ -223,7 +366,13 @@ export function RunnersSettings({ runnerId, onNavigate, onRunnerName }: { readon
           projects={bootstrap?.projects ?? []}
           onOpenRunner={(runner) => onNavigate?.(`/settings/runners/${encodeURIComponent(runner.id)}`)}
           spritePoolAttentionCount={poolAttention[""] ? 1 : 0}
-          spritePools={(attentionOnly) => bootstrap ? <SpritePoolCard compact projectId="" canManage={bootstrap.actor.can_manage} attentionOnly={attentionOnly} onAttentionChange={onPoolAttentionChange} /> : null}
+          spritePoolMembers={spritePoolMembers}
+          spritesTokenHref={`${bootstrap?.base_path ?? basePath()}/settings/integrations#sprites`}
+          onOpenSpritesToken={() => {
+            if (onNavigate) onNavigate("/settings/integrations#sprites");
+            else void navigate({ to: "/settings/integrations", hash: "sprites" });
+          }}
+          spritePools={(attentionOnly) => bootstrap ? <SpritePoolCard compact projectId="" canManage={bootstrap.actor.can_manage} attentionOnly={attentionOnly} onAttentionChange={onPoolAttentionChange} onMembersChange={setSpritePoolMembers} /> : null}
           {...(canEnroll ? { onAssist: () => {
             setAssistProject("");
             setAssistOpen(true);
