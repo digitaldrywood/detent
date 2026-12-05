@@ -232,7 +232,7 @@ func TestHostOverridesApplyWithoutPolicyConfiguration(t *testing.T) {
 			case "active hours":
 				changed.ActiveHours = &activehours.Config{Timezone: "UTC", Windows: []string{"Mon-Fri 09:00-17:00"}}
 			case "model selection":
-				changed.ModelSelection = &workflowconfig.ModelSelection{NormalModel: new("gpt-6.1-sol")}
+				changed.ModelSelection = &workflowconfig.ModelSelection{Enabled: new(true), Stages: map[string]workflowconfig.ModelSelectionStage{"code": {Model: new("gpt-6.1-sol")}}}
 			case "pricing path":
 				changed.GlobalBudget.PricingPath = new(filepath.Join(cfg.Workdir, "pricing.json"))
 			case "job slots":
@@ -251,7 +251,7 @@ func TestHostOverridesApplyWithoutPolicyConfiguration(t *testing.T) {
 					t.Fatalf("active hours not applied: %+v", current.Config.ActiveHours)
 				}
 			case "model selection":
-				if current.Config.EffectiveModelSelection().Model("normal") != "gpt-6.1-sol" {
+				if current.Config.EffectiveModelSelection().Stages["code"].Model == nil || *current.Config.EffectiveModelSelection().Stages["code"].Model != "gpt-6.1-sol" {
 					t.Fatalf("model selection not applied: %+v", current.Config.Agents.ModelSelection)
 				}
 			case "pricing path":
@@ -449,13 +449,13 @@ func TestNativeSharedPolicyReloadsRunningProject(t *testing.T) {
 		t.Fatal(err)
 	}
 	scheduling.mu.Lock()
-	scheduling.modelSelection = workflowconfig.ResolveCloudModelSelection(workflowconfig.ModelSelection{Preset: new("sol_first"), NormalModel: new("gpt-6.1-sol")}, workflowconfig.ModelSelection{})
+	scheduling.modelSelection = workflowconfig.ResolveCloudModelSelection(workflowconfig.ModelSelection{Enabled: new(true), Stages: map[string]workflowconfig.ModelSelectionStage{"code": {Model: new("gpt-6.1-sol")}}}, workflowconfig.ModelSelection{})
 	scheduling.mu.Unlock()
 	if err := p.reconcileWorkflow(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	current = p.Workflow()
-	if current.SourceHash != workflow.SourceHash || current.Config.Policy.ID != replacement.ID || current.Config.EffectiveModelSelection().Model("normal") != "gpt-6.1-sol" {
+	if current.SourceHash != workflow.SourceHash || current.Config.Policy.ID != replacement.ID || current.Config.EffectiveModelSelection().Stages["code"].Model == nil || *current.Config.EffectiveModelSelection().Stages["code"].Model != "gpt-6.1-sol" {
 		t.Fatalf("Cloud selection did not reload without a source or policy change: %+v", current.Config.Agents.ModelSelection)
 	}
 
@@ -465,7 +465,7 @@ func TestNativeSharedPolicyReloadsRunningProject(t *testing.T) {
 	if err := p.updateLiveConfig(t.Context(), host); err != nil {
 		t.Fatal(err)
 	}
-	if p.Workflow().Config.Policy.ID != replacement.ID || p.Workflow().Config.Worker.EffectiveAllowLocalBinding() || p.Workflow().Config.EffectiveModelSelection().Model("normal") != "gpt-6.1-sol" {
+	if p.Workflow().Config.Policy.ID != replacement.ID || p.Workflow().Config.Worker.EffectiveAllowLocalBinding() || p.Workflow().Config.EffectiveModelSelection().Stages["code"].Model == nil || *p.Workflow().Config.EffectiveModelSelection().Stages["code"].Model != "gpt-6.1-sol" {
 		t.Fatal("host reload changed shared permissions or policy identity")
 	}
 }

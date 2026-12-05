@@ -221,7 +221,7 @@ func TestPostgresEntryKeyProjectCatalog(t *testing.T) {
 			if err := json.Unmarshal(call(t, operatortool.GetProjectModelSelection, fmt.Sprintf(`{"project_id":%q}`, project), org+"_catalog"), &selection); err != nil {
 				t.Fatal(err)
 			}
-			if selection.Data.Effective.Model("normal") != org+"_model" || selection.Data.Revision != 2 {
+			if selection.Data.Effective.Stages["code"].Model == nil || *selection.Data.Effective.Stages["code"].Model != org+"_model" || selection.Data.Revision != 2 {
 				t.Fatalf("saved tenant model selection=%+v", selection.Data)
 			}
 		})

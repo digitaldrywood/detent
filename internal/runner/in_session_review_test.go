@@ -89,7 +89,7 @@ func TestInSessionRequestReviewSnapshotsWorkingTreeWithoutGitDir(t *testing.T) {
 		{Name: "default", Role: RoleCode, Backend: "codex-main", Default: true},
 	}
 	cfg.Agents.ModelSelection = config.ResolveModelSelection(config.ModelSelection{
-		Preset: new("sol_first"),
+		Enabled: new(true),
 		Stages: map[string]config.ModelSelectionStage{
 			RoleReview: {Backend: new(config.AgentBackendAntigravity), Model: new("gemini-4-neon")},
 		},
