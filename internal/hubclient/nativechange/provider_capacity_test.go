@@ -60,8 +60,8 @@ func TestLocalProviderRevalidation(t *testing.T) {
 		{"shared pool change", func(r *providercapacity.Report) { r.SharedAccountAlias = "other" }, selected, "unavailable"},
 		{"role changed", func(*providercapacity.Report) {}, tracker.NativeExecutionIdentity{Role: "rework", Backend: "codex", Model: "sol"}, "provider_identity_mismatch_role"},
 		{"backend changed", func(*providercapacity.Report) {}, tracker.NativeExecutionIdentity{Role: "code", Backend: "other", Model: "sol"}, "provider_identity_mismatch_backend"},
-		{"model changed", func(*providercapacity.Report) {}, tracker.NativeExecutionIdentity{Role: "code", Backend: "codex", Model: "astra"}, "provider_identity_mismatch_model"},
-		{"all changed", func(*providercapacity.Report) {}, tracker.NativeExecutionIdentity{Role: "rework", Backend: "other", Model: "private model"}, "provider_identity_mismatch_role_backend_model"},
+		{"model changed", func(*providercapacity.Report) {}, tracker.NativeExecutionIdentity{Role: "code", Backend: "codex", Model: "astra"}, ""},
+		{"role and backend changed", func(*providercapacity.Report) {}, tracker.NativeExecutionIdentity{Role: "rework", Backend: "other", Model: "private model"}, "provider_identity_mismatch_role_backend"},
 		{"missing report source", nil, selected, "provider_report_source_missing"},
 		{"removed account limit", func(r *providercapacity.Report) { r.MaxConcurrent = 0 }, selected, ""},
 		{"invalid report", func(r *providercapacity.Report) { r.MaxConcurrent = -1 }, selected, "unavailable"},
@@ -337,7 +337,7 @@ func testReviewedMergingClaimReservesProvider(t *testing.T, conflict, accountCha
 		AttemptWorkspace: execution.AttemptWorkspace(), WorkAttemptID: observation.LocalAttemptID, Generation: observation.Generation, DeferExecutionFinish: true,
 	})
 	if accountChanged {
-		if !errors.Is(err, runner.ErrExecutionAuthorityUnavailable) || !strings.Contains(err.Error(), "local provider account or model capability changed after dispatch") ||
+		if !errors.Is(err, runner.ErrExecutionAuthorityUnavailable) || !strings.Contains(err.Error(), "local provider account or backend capability changed after dispatch") ||
 			result.TurnStarted || provider.calls != 0 || headAt(remote, "refs/heads/main") != headAt(source, "HEAD") {
 			t.Fatalf("conflict resolution did not refuse the changed account before its first turn: turns=%d error=%v", provider.calls, err)
 		}
@@ -628,7 +628,7 @@ func TestPreProviderRefusalRecordsFencedRetryReceipt(t *testing.T) {
 				Retry: &tracker.NativeRetryReceipt{
 					Attempt:         2,
 					RetryEligibleAt: wantDueAt,
-					Signature:       "pre_provider:provider_identity_mismatch_model",
+					Signature:       "pre_provider:provider_identity_mismatch_backend",
 				},
 			})
 		case req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/validate"):
@@ -674,7 +674,7 @@ func TestPreProviderRefusalRecordsFencedRetryReceipt(t *testing.T) {
 
 	var logs bytes.Buffer
 	sup, err := runner.NewSupervisor(funcBackend(func(ctx context.Context, req runner.RunRequest) (runner.RunResult, error) {
-		err := req.Execution.Start(ctx, tracker.NativeExecutionIdentity{Role: "code", Backend: "codex", Model: "other-model"})
+		err := req.Execution.Start(ctx, tracker.NativeExecutionIdentity{Role: "code", Backend: "other-backend", Model: "sol"})
 		if err == nil {
 			return runner.RunResult{}, errors.New("expected mismatch refusal")
 		}
@@ -704,7 +704,7 @@ func TestPreProviderRefusalRecordsFencedRetryReceipt(t *testing.T) {
 	if !errors.Is(completion.Err, runner.ErrExecutionAuthorityUnavailable) {
 		t.Fatalf("completion.Err = %v, want ErrExecutionAuthorityUnavailable", completion.Err)
 	}
-	if received.Type != "run.finished" || received.Data.Outcome != "failed" || received.Data.FencingToken != 7 || received.Data.TerminalFailure == nil || received.Data.TerminalFailure.Stage != "pre_provider" || received.Data.TerminalFailure.ErrorClass != "provider_identity_mismatch_model" {
+	if received.Type != "run.finished" || received.Data.Outcome != "failed" || received.Data.FencingToken != 7 || received.Data.TerminalFailure == nil || received.Data.TerminalFailure.Stage != "pre_provider" || received.Data.TerminalFailure.ErrorClass != "provider_identity_mismatch_backend" {
 		t.Fatalf("fenced run.finished = %+v", received)
 	}
 	if !completion.Retryable || completion.RetryAttempt != 2 || !completion.RetryAt.Equal(wantDueAt) || completion.RetryDelay != 18*time.Second {

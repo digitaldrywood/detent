@@ -77,7 +77,7 @@ func (r *Runner) planPhaseAgent(ctx context.Context, req RunRequest, workflow co
 		effort = selected.Effort
 	}
 	model := agentselect.EffectiveModel("", selected.Model, base)
-	requirement := providercapacity.Requirement{Role: RolePlan, Backend: selection.BackendID, Model: agentselect.ProviderCapacityModel[AgentProcessRequest](backend, agentselect.ExecutionProviderModels(req.Execution, selection.BackendID), model)}
+	requirement := providercapacity.Requirement{Role: RolePlan, Backend: selection.BackendID, Model: agentselect.ProviderCapacityModel(model)}
 	budgetModel := agentselect.EffectiveModel("", model, "provider_default")
 	var projection *dispatchBudgetProjection
 	if workflow.Config.Budget.EffectiveBillingMode() != config.BillingModeSubscription {

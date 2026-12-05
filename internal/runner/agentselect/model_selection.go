@@ -43,36 +43,19 @@ func attemptSelectionFromContext(ctx context.Context) *attemptAgentSelection {
 	return nil
 }
 
-func ProviderCapacityModel[P any](backend any, models []string, model string) string {
+func ProviderCapacityModel(model string) string {
 	model = strings.TrimSpace(model)
 	if model == "" {
 		return "provider_default"
 	}
-	if models != nil {
-		if _, hasCatalog := backend.(ModelCatalogProvider[P]); !hasCatalog && !slices.Contains(models, model) {
-			return "provider_default"
-		}
-	}
 	return model
 }
 
-func ExecutionProviderModels(execution any, backendID string) []string {
-	if owner, ok := execution.(providerCapacityExecution); ok {
-		if reservation := owner.ProviderCapacity(); reservation != nil {
-			if reservation.Report.Backend == backendID {
-				return reservation.Report.Models
-			}
-			return []string{}
-		}
-	}
-	return nil
-}
-
-func NativeAttemptIdentity[P any](ctx context.Context, execution any, role, backendID string, backend any, model, reasoningEffort *string) tracker.NativeExecutionIdentity {
+func NativeAttemptIdentity(ctx context.Context, execution any, role, backendID string, model, reasoningEffort *string) tracker.NativeExecutionIdentity {
 	identity := tracker.NativeExecutionIdentity{
 		Role:            role,
 		Backend:         backendID,
-		Model:           ProviderCapacityModel[P](backend, ExecutionProviderModels(execution, backendID), *model),
+		Model:           ProviderCapacityModel(*model),
 		ReasoningEffort: *reasoningEffort,
 	}
 	current := attemptSelectionFromContext(ctx)

@@ -2556,7 +2556,7 @@ func (s *runnerRun) bindNativeConversation(ctx context.Context) (context.Context
 	}
 	s.executionIdentity = tracker.NativeExecutionIdentity{Role: s.role, Backend: s.selection.BackendID, Model: s.sessionModel, ReasoningEffort: s.turnRequest.ReasoningEffort}
 	if !s.preStartBinding {
-		s.executionIdentity = agentselect.NativeAttemptIdentity[AgentProcessRequest](ctx, s.req.Execution, s.role, s.selection.BackendID, s.backend, &s.turnRequest.Model, &s.turnRequest.ReasoningEffort)
+		s.executionIdentity = agentselect.NativeAttemptIdentity(ctx, s.req.Execution, s.role, s.selection.BackendID, &s.turnRequest.Model, &s.turnRequest.ReasoningEffort)
 		if err := start(ctx, s.executionIdentity); err != nil {
 			return ctx, err
 		}
@@ -2594,7 +2594,7 @@ func (s *runnerRun) finishNativeExecutionSetup(ctx context.Context) error {
 		}
 	}
 	if s.preStartBinding {
-		s.executionIdentity = agentselect.NativeAttemptIdentity[AgentProcessRequest](ctx, s.req.Execution, s.role, s.selection.BackendID, s.backend, &s.turnRequest.Model, &s.turnRequest.ReasoningEffort)
+		s.executionIdentity = agentselect.NativeAttemptIdentity(ctx, s.req.Execution, s.role, s.selection.BackendID, &s.turnRequest.Model, &s.turnRequest.ReasoningEffort)
 	}
 	if !s.planPending && s.reviewRecovery == nil && s.turnRecovery == nil {
 		s.resumeState, err = s.r.nativeResume(ctx, &s.req, s.backend, s.processRequest, s.recoveryState, s.resumeState, s.executionIdentity, s.preStartBinding, s.runWorkspace, s.info, s.workspaceIssue)
@@ -2667,7 +2667,7 @@ func (s *runnerRun) executePlanPhase(ctx context.Context) (RunResult, bool, erro
 		s.afterRunPending = false
 		return admission, refused, err
 	}
-	if err := s.req.setPhaseProvider(ctx, providercapacity.Requirement{Role: s.role, Backend: s.selection.BackendID, Model: agentselect.ProviderCapacityModel[AgentProcessRequest](s.backend, agentselect.ExecutionProviderModels(s.req.Execution, s.selection.BackendID), s.sessionModel)}); err != nil {
+	if err := s.req.setPhaseProvider(ctx, providercapacity.Requirement{Role: s.role, Backend: s.selection.BackendID, Model: agentselect.ProviderCapacityModel(s.sessionModel)}); err != nil {
 		s.afterRunPending = false
 		return RunResult{}, false, err
 	}

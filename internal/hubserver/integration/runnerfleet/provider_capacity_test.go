@@ -180,9 +180,9 @@ func TestProviderCapacityClaimObservations(t *testing.T) {
 			r.ResetAt = r.ObservedAt
 			r.ObservedAt = r.ObservedAt.Add(-time.Minute)
 		}, http.StatusOK, ""},
-		{"explicit model unavailable", func(_ *providercapacity.Report, c *tracker.NativeClaim) {
+		{"explicit model on same backend", func(_ *providercapacity.Report, c *tracker.NativeClaim) {
 			c.ProviderCandidates[0].Requirement.Model = "expensive"
-		}, http.StatusConflict, "provider_incompatible"},
+		}, http.StatusOK, ""},
 		{"wrong backend", func(_ *providercapacity.Report, c *tracker.NativeClaim) {
 			c.ProviderCandidates[0].Requirement.Backend = "other"
 		}, http.StatusConflict, "provider_incompatible"},
@@ -247,7 +247,7 @@ func TestProviderCapacityClaimObservations(t *testing.T) {
 			}
 			var lease tracker.NativeLease
 			hubfixture.Decode(t, response, &lease)
-			if lease.WorkItemID != issue.WorkItemID || count != 1 || lease.ProviderReservation == nil || lease.ProviderReservation.Model != "test-model" {
+			if lease.WorkItemID != issue.WorkItemID || count != 1 || lease.ProviderReservation == nil || lease.ProviderReservation.Model != claim.ProviderCandidates[0].Requirement.Model {
 				t.Fatalf("lease = %+v", lease)
 			}
 			assertRunnerAdmissionFacts(t, f, r)
@@ -264,6 +264,26 @@ func TestProviderCapacityClaimObservations(t *testing.T) {
 			hubfixture.Decode(t, response, &repeated)
 			if repeated.ID != lease.ID || repeated.ProviderReservation.Model != lease.ProviderReservation.Model {
 				t.Fatal("idempotent claim changed reservation")
+			}
+			modelReplayClaim := claim
+			modelReplayClaim.ProviderCandidates = slices.Clone(claim.ProviderCandidates)
+			for i := range modelReplayClaim.ProviderCandidates {
+				if modelReplayClaim.ProviderCandidates[i].WorkItemID == issue.WorkItemID {
+					modelReplayClaim.ProviderCandidates[i].Requirement.Model = "different-model"
+				}
+			}
+			response = f.Hub.Request(t, http.MethodPost, f.Base+"/claims", r.Redemption.Credential, modelReplayClaim)
+			hubfixture.RequireStatus(t, response, http.StatusOK)
+			var modelRepeated tracker.NativeLease
+			hubfixture.Decode(t, response, &modelRepeated)
+			if modelRepeated.ID != lease.ID || modelRepeated.FencingToken != lease.FencingToken || modelRepeated.ProviderReservation == nil || modelRepeated.ProviderReservation.Backend != lease.ProviderReservation.Backend || modelRepeated.ProviderReservation.Report.AccountAlias != lease.ProviderReservation.Report.AccountAlias {
+				t.Fatalf("model-changed replay changed lease or reservation: got=%+v want=%+v", modelRepeated, lease)
+			}
+			if err := f.Hub.Admin.QueryRowContext(t.Context(), "SELECT count(*) FROM provider_reservations").Scan(&count); err != nil {
+				t.Fatal(err)
+			}
+			if count != 1 {
+				t.Fatalf("model-changed replay consumed %d slots, want 1", count)
 			}
 		})
 	}

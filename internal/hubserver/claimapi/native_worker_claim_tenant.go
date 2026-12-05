@@ -1268,7 +1268,7 @@ func (d Deps) ClaimNativeIssueTenantWithPlan(ctx context.Context, scope hubscope
 			}
 			if !workspaceItem && (len(request.ProviderCandidates) > 0 || slices.Contains(request.Capabilities, tracker.NativeProviderCapacityCapability)) {
 				candidate := nativeClaimProviderCandidate(request, item.NativeID)
-				if !foundReservation || candidate == nil || reservation.Reservation.Requirement != candidate.Requirement {
+				if !foundReservation || candidate == nil || reservation.Reservation.Role != candidate.Requirement.Role || reservation.Reservation.Backend != candidate.Requirement.Backend {
 					return tracker.ErrLeaseConflict
 				}
 			}
@@ -1448,14 +1448,14 @@ func SelectTenantProviderRequirement(ctx context.Context, w tenantstore.Writer, 
 		}
 	}
 	if selected == nil {
-		return providercapacity.Reservation{}, ProviderWait("provider_incompatible", "Runner does not advertise the selected backend and model")
+		return providercapacity.Reservation{}, ProviderWait("provider_incompatible", "Runner does not advertise the selected backend")
 	}
 	capacity, err := w.LockRunnerProviderAccount(ctx, runnerstore.ProviderAccountKey{RunnerID: runnerID, Provider: selected.Provider, Backend: selected.Backend, AccountAlias: selected.AccountAlias, SharedAccountAlias: selected.SharedAccountAlias}, now)
 	if err != nil {
 		return providercapacity.Reservation{}, err
 	}
 	if !capacity.SelectedReport {
-		return providercapacity.Reservation{}, ProviderWait("provider_incompatible", "Runner no longer advertises the selected backend and model")
+		return providercapacity.Reservation{}, ProviderWait("provider_incompatible", "Runner no longer advertises the selected backend")
 	}
 	used, err := w.ProviderReservationUsage(ctx, *selected, runnerID, "", now)
 	if err != nil {

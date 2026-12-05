@@ -49,7 +49,7 @@ func ValidateTenantProviderAttempt(ctx context.Context, reader tenantstore.Reade
 	}
 	reservation := stored.Reservation
 	if data.Identity == nil {
-		return ProviderWait("provider_incompatible", "Execution identity must match the reserved role, backend and model")
+		return ProviderWait("provider_incompatible", "Execution identity must match the reserved role and backend")
 	}
 	requirement := providercapacity.Requirement{Role: data.Identity.Role, Backend: data.Identity.Backend, Model: data.Identity.Model}
 	bootstrap := *data.Identity == tracker.WorkerBootstrapIdentity() && data.Runtime != nil && data.Runtime.WorkerLaunch != nil && data.Runtime.WorkerLaunch.Bootstrap
@@ -66,8 +66,8 @@ func ValidateTenantProviderAttempt(ctx context.Context, reader tenantstore.Reade
 			requirement = reservation.Requirement
 		}
 	}
-	if reservation.Requirement != requirement {
-		return ProviderWait("provider_incompatible", "Execution identity must match the reserved role, backend and model")
+	if reservation.Role != requirement.Role || reservation.Backend != requirement.Backend {
+		return ProviderWait("provider_incompatible", "Execution identity must match the reserved role and backend")
 	}
 	reports, err := reader.RunnerProviderReports(ctx, runnerID)
 	if err != nil {
