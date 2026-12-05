@@ -473,6 +473,73 @@ describe("runner rows", () => {
     expect(spritesSection.getAllByTestId("host-card")).toHaveLength(1);
     expect(spritesSection.queryAllByTestId("sprite-member-row")).toHaveLength(0);
   });
+
+  it("matches a Sprite pool member by runner ID before partitioning when runner.sprite is omitted", () => {
+    const onOpenRunner = vi.fn();
+    const runnerWithoutSpriteField = {
+      ...RUNNER,
+      id: "rnr_pool_only_id",
+      display_name: "sprite-no-metadata",
+      health: "healthy",
+      connection_health: "online",
+      routing: undefined,
+      sprite: undefined,
+    };
+    const activeMember = {
+      name: "sprite-no-metadata",
+      allocation_project_id: "prj_known",
+      state: "active",
+      status: "ready",
+      bootstrap_log: "",
+      runner_id: "rnr_pool_only_id",
+      idle_since: "",
+    };
+
+    render(
+      <RunnersList
+        fleet={{ ...FLEET, runners: [runnerWithoutSpriteField] }}
+        projects={PROJECTS}
+        spritePoolMembers={[activeMember]}
+        onOpenRunner={onOpenRunner}
+      />,
+    );
+
+    expect(screen.getByRole("link", { name: "All 1" })).toBeTruthy();
+
+    const localSection = within(screen.getByTestId("local-runners-section"));
+    expect(localSection.getByRole("heading", { name: /Local runners\s*0/ })).toBeTruthy();
+    expect(localSection.queryAllByTestId("host-card")).toHaveLength(0);
+
+    const spritesSection = within(screen.getByTestId("fly-sprites-section"));
+    expect(spritesSection.getByRole("heading", { name: /Fly Sprites\s*1/ })).toBeTruthy();
+    expect(spritesSection.queryAllByTestId("sprite-member-row")).toHaveLength(0);
+    const spriteCards = spritesSection.getAllByTestId("host-card");
+    expect(spriteCards).toHaveLength(1);
+    const card = within(spriteCards[0]!);
+    expect(card.getByText("Online")).toBeTruthy();
+    expect(card.getByText("Known project")).toBeTruthy();
+    fireEvent.click(card.getByRole("button", { name: "Manage sprite-no-metadata" }));
+    expect(onOpenRunner).toHaveBeenCalledWith(runnerWithoutSpriteField);
+  });
+
+  it("gives explicit offline connection health precedence over running Fly machine status", () => {
+    const disconnectedSprite = {
+      ...RUNNER,
+      id: "rnr_sprite_disconnected",
+      display_name: "sprite-disconnected",
+      health: "healthy",
+      connection_health: "offline",
+      sprite: { name: "sprite-disconnected", status: "running", can_wake: true, wake_failed: false },
+    };
+
+    render(<RunnersList fleet={{ ...FLEET, runners: [disconnectedSprite] }} projects={PROJECTS} />);
+
+    const spritesSection = within(screen.getByTestId("fly-sprites-section"));
+    const card = within(spritesSection.getByTestId("host-card"));
+    expect(card.getByRole("img", { name: "Offline" })).toBeTruthy();
+    expect(card.getAllByText("Offline").length).toBeGreaterThanOrEqual(1);
+    expect(card.queryByText("Online")).toBeNull();
+  });
 });
 
 describe("shared host capacity", () => {
