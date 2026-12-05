@@ -539,18 +539,24 @@ func TestWithProviderStatusPropagatesRateLimitsAndRunsConcurrently(t *testing.T)
 	resetAt := now.Add(4 * time.Hour)
 	fiveHourPct := 24.0
 	weeklyPct := 61.0
+	claudeSevenDayPct := 49.0
+	claudeDesignSevenDayPct := 35.0
 	backends := []workflowconfig.AgentBackend{
 		{ID: "codex", Kind: workflowconfig.AgentBackendCodex},
 		{ID: "antigravity", Kind: workflowconfig.AgentBackendAntigravity},
+		{ID: "claude", Kind: workflowconfig.AgentBackendClaudeCode},
+		{ID: "claude-design", Kind: workflowconfig.AgentBackendClaudeCode},
 	}
 	baseReports := func() []providercapacity.Report {
 		return []providercapacity.Report{
 			{Provider: "openai", Backend: "codex", AccountAlias: "runner", Models: []string{"provider_default"}, Availability: "unknown", ObservedAt: now},
 			{Provider: "google", Backend: "antigravity", AccountAlias: "runner", Models: []string{"provider_default"}, Availability: "unknown", ObservedAt: now},
+			{Provider: "anthropic", Backend: "claude", AccountAlias: "runner", Models: []string{"provider_default"}, Availability: "unknown", ObservedAt: now},
+			{Provider: "anthropic", Backend: "claude-design", AccountAlias: "runner", Models: []string{"provider_default"}, Availability: "unknown", ObservedAt: now},
 		}
 	}
 
-	started := make(chan string, 2)
+	started := make(chan string, len(backends))
 	release := make(chan struct{})
 	var releaseOnce sync.Once
 	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
@@ -562,7 +568,8 @@ func TestWithProviderStatusPropagatesRateLimitsAndRunsConcurrently(t *testing.T)
 		case <-ctx.Done():
 			return runner.AgentProviderStatus{}, ctx.Err()
 		}
-		if backend.ID == "codex" {
+		switch backend.ID {
+		case "codex":
 			return runner.AgentProviderStatus{
 				Billing:         "subscription",
 				AccountIdentity: "codex@example.com",
@@ -571,14 +578,32 @@ func TestWithProviderStatusPropagatesRateLimitsAndRunsConcurrently(t *testing.T)
 					Secondary: &telemetry.RateLimitBucket{WindowKind: "weekly", PercentUsed: &weeklyPct, ObservedAt: &now},
 				},
 			}, nil
+		case "claude":
+			return runner.AgentProviderStatus{
+				Billing:         "subscription",
+				AccountIdentity: "claude@example.com",
+				RateLimits: &telemetry.RateLimits{
+					Primary:   &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: &fiveHourPct, ObservedAt: &now, ResetAt: &resetAt},
+					Secondary: &telemetry.RateLimitBucket{WindowKind: "seven_day", PercentUsed: &claudeSevenDayPct, ObservedAt: &now},
+				},
+			}, nil
+		case "claude-design":
+			return runner.AgentProviderStatus{
+				Billing:         "subscription",
+				AccountIdentity: "design@example.com",
+				RateLimits: &telemetry.RateLimits{
+					Secondary: &telemetry.RateLimitBucket{WindowKind: "seven_day", PercentUsed: &claudeDesignSevenDayPct, ObservedAt: &now},
+				},
+			}, nil
+		default:
+			return runner.AgentProviderStatus{
+				Billing:         "subscription",
+				AccountIdentity: "agy@example.com",
+				RateLimits: &telemetry.RateLimits{
+					Secondary: &telemetry.RateLimitBucket{WindowKind: "weekly", PercentUsed: &weeklyPct, ObservedAt: &now},
+				},
+			}, nil
 		}
-		return runner.AgentProviderStatus{
-			Billing:         "subscription",
-			AccountIdentity: "agy@example.com",
-			RateLimits: &telemetry.RateLimits{
-				Secondary: &telemetry.RateLimitBucket{WindowKind: "weekly", PercentUsed: &weeklyPct, ObservedAt: &now},
-			},
-		}, nil
 	}
 
 	usage := &runner.ProviderUsage{}
@@ -588,7 +613,7 @@ func TestWithProviderStatusPropagatesRateLimitsAndRunsConcurrently(t *testing.T)
 	}()
 
 	seen := map[string]bool{}
-	for range 2 {
+	for range len(backends) {
 		select {
 		case id := <-started:
 			seen[id] = true
@@ -605,9 +630,15 @@ func TestWithProviderStatusPropagatesRateLimitsAndRunsConcurrently(t *testing.T)
 	if len(reports[1].UsageWindows) != 1 || reports[1].UsageWindows[0].Kind != "weekly" || *reports[1].UsageWindows[0].PercentUsed != 61 {
 		t.Fatalf("antigravity UsageWindows = %+v, want weekly=61", reports[1].UsageWindows)
 	}
+	if reports[2].AccountIdentity != "claude@example.com" || len(reports[2].UsageWindows) != 2 || reports[2].UsageWindows[0].Kind != "five_hour" || *reports[2].UsageWindows[0].PercentUsed != 24 || reports[2].UsageWindows[1].Kind != "seven_day" || *reports[2].UsageWindows[1].PercentUsed != 49 {
+		t.Fatalf("claude report = %+v, want identity=claude@example.com five_hour=24 seven_day=49", reports[2])
+	}
+	if reports[3].AccountIdentity != "design@example.com" || len(reports[3].UsageWindows) != 1 || reports[3].UsageWindows[0].Kind != "seven_day" || *reports[3].UsageWindows[0].PercentUsed != 35 {
+		t.Fatalf("claude-design report = %+v, want identity=design@example.com seven_day=35", reports[3])
+	}
 
 	direct := withProviderStatus(t.Context(), baseReports(), backends, now, probe, nil)
-	if len(direct[0].UsageWindows) != 2 || len(direct[1].UsageWindows) != 1 {
+	if len(direct[0].UsageWindows) != 2 || len(direct[1].UsageWindows) != 1 || len(direct[2].UsageWindows) != 2 || len(direct[3].UsageWindows) != 1 {
 		t.Fatalf("direct probe without tracker did not propagate UsageWindows: %+v", direct)
 	}
 }

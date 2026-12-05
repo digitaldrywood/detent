@@ -300,7 +300,6 @@ var secretIdentityPrefixes = []string{
 	"ya29.",
 	"aiza",
 	"akia",
-	"eyj",
 	"xoxb-",
 	"xoxp-",
 	"sess-",
@@ -365,18 +364,27 @@ func looksLikeSecretIdentity(identity string) bool {
 	if strings.HasPrefix(lower, "basic ") && basicAuthCredential.MatchString(strings.TrimSpace(identity[len("basic "):])) {
 		return true
 	}
-	if !strings.ContainsAny(identity, "@ ") {
-		for _, prefix := range secretIdentityPrefixes {
-			if strings.HasPrefix(lower, prefix) {
-				return true
-			}
-		}
-		if opaqueSecretToken.MatchString(identity) {
+	for _, fragment := range secretIdentityFragments {
+		if strings.Contains(lower, fragment) {
 			return true
 		}
 	}
-	for _, fragment := range secretIdentityFragments {
-		if strings.Contains(lower, fragment) {
+	for _, word := range strings.Fields(identity) {
+		if strings.Contains(word, "@") {
+			continue
+		}
+		lowerWord := strings.ToLower(word)
+		if strings.HasPrefix(lowerWord, "eyj") && strings.Count(word, ".") == 2 && len(word) >= 20 {
+			return true
+		}
+		if len(word) >= 12 {
+			for _, prefix := range secretIdentityPrefixes {
+				if strings.HasPrefix(lowerWord, prefix) {
+					return true
+				}
+			}
+		}
+		if opaqueSecretToken.MatchString(word) {
 			return true
 		}
 	}

@@ -3,6 +3,7 @@ package claudecode
 import (
 	"context"
 	"errors"
+	"net/http"
 	"os/exec"
 	"time"
 
@@ -42,6 +43,8 @@ type Options struct {
 	StallTimeout           time.Duration
 	MaxScanTokenSize       int
 	StderrTailBytes        int
+	UsageEndpoint          string
+	HTTPClient             *http.Client
 }
 
 type AgentBackend struct {

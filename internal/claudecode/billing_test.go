@@ -1,11 +1,17 @@
 package claudecode
 
 import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runner"
 )
@@ -56,12 +62,184 @@ func TestNativeClaudeBilling(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			status, err := backend.ProviderStatus(t.Context(), runner.AgentProcessRequest{})
+			status, err := backend.ProviderStatus(t.Context(), runner.AgentProcessRequest{
+				Environment: procgroup.Environment{Variables: map[string]string{"HOME": t.TempDir()}},
+			})
 			if status.Billing != test.want || status.AccountIdentity != test.wantIdentity || (err != nil) != test.fails {
 				t.Fatalf("status = %+v, err = %v, want billing=%q identity=%q", status, err, test.want, test.wantIdentity)
 			}
 			if err != nil && strings.Contains(err.Error(), "private@example.com") {
 				t.Fatal("native content leaked into error")
+			}
+		})
+	}
+}
+
+func TestClaudeProviderStatusOAuthUsage(t *testing.T) {
+	t.Parallel()
+	const wantReset = "2026-12-09T00:00:00Z"
+	wantResetTime, err := time.Parse(time.RFC3339, wantReset)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name              string
+		authStatus        map[string]any
+		envToken          string
+		writeCredsFile    bool
+		httpStatus        int
+		httpBody          string
+		wantCalls         int32
+		wantBilling       string
+		wantIdentity      string
+		wantPrimaryKind   string
+		wantPrimaryPct    float64
+		wantSecondaryKind string
+		wantSecondaryPct  float64
+		wantSecondaryRst  bool
+	}{
+		{
+			name:              "five hour and seven day from credentials file",
+			authStatus:        map[string]any{"loggedIn": true, "authMethod": "claude.ai", "apiKeySource": "none", "email": "claude@example.com"},
+			writeCredsFile:    true,
+			httpStatus:        http.StatusOK,
+			httpBody:          `{"five_hour":{"utilization":22.5,"resets_at":"2026-12-05T12:00:00Z"},"seven_day":{"utilization":49.0,"resets_at":"2026-12-09T00:00:00Z"}}`,
+			wantCalls:         1,
+			wantBilling:       "subscription",
+			wantIdentity:      "claude@example.com",
+			wantPrimaryKind:   "five_hour",
+			wantPrimaryPct:    22.5,
+			wantSecondaryKind: "seven_day",
+			wantSecondaryPct:  49.0,
+			wantSecondaryRst:  true,
+		},
+		{
+			name:              "seven day only when five hour is null",
+			authStatus:        map[string]any{"loggedIn": true, "authMethod": "claude.ai", "email": "design@example.com"},
+			envToken:          "sk-ant-oat01-env-secret-token",
+			httpStatus:        http.StatusOK,
+			httpBody:          `{"five_hour":null,"seven_day":{"utilization":48.2,"resets_at":"2026-12-09T00:00:00Z"}}`,
+			wantCalls:         1,
+			wantBilling:       "subscription",
+			wantIdentity:      "design@example.com",
+			wantSecondaryKind: "seven_day",
+			wantSecondaryPct:  48.2,
+			wantSecondaryRst:  true,
+		},
+		{
+			name:           "rate limited usage endpoint degrades cleanly",
+			authStatus:     map[string]any{"loggedIn": true, "authMethod": "claude.ai", "email": "claude@example.com"},
+			writeCredsFile: true,
+			httpStatus:     http.StatusTooManyRequests,
+			httpBody:       `{"error":"rate_limited"}`,
+			wantCalls:      1,
+			wantBilling:    "subscription",
+			wantIdentity:   "claude@example.com",
+		},
+		{
+			name:           "api key billing skips oauth usage probe",
+			authStatus:     map[string]any{"loggedIn": true, "authMethod": "claude.ai", "apiKeySource": "ANTHROPIC_API_KEY", "email": "claude@example.com"},
+			writeCredsFile: true,
+			httpStatus:     http.StatusOK,
+			httpBody:       `{"seven_day":{"utilization":50.0}}`,
+			wantCalls:      0,
+			wantBilling:    "api_key",
+			wantIdentity:   "claude@example.com",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			configDir := t.TempDir()
+			wantToken := test.envToken
+			if test.writeCredsFile {
+				if wantToken == "" {
+					wantToken = "sk-ant-oat01-file-secret-token"
+				}
+				credsPath := filepath.Join(configDir, ".credentials.json")
+				if err := os.WriteFile(credsPath, []byte(`{"claudeAiOauth":{"accessToken":"`+wantToken+`"}}`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				if r.Header.Get("Authorization") != "Bearer "+wantToken {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				if r.Header.Get("anthropic-beta") != claudeOAuthBetaHeader {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(test.httpStatus)
+				_, _ = w.Write([]byte(test.httpBody))
+			}))
+			t.Cleanup(server.Close)
+
+			payload := make(map[string]any, len(test.authStatus)+1)
+			for k, v := range test.authStatus {
+				payload[k] = v
+			}
+			payload["configDirectory"] = configDir
+			rawAuth, err := json.Marshal(payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			statusPath := filepath.Join(t.TempDir(), "status.json")
+			if err := os.WriteFile(statusPath, rawAuth, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			backend, err := NewAgentBackend(Options{
+				CommandFactory: catCommand(statusPath, "", 0),
+				UsageEndpoint:  server.URL,
+				HTTPClient:     server.Client(),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			env := map[string]string{"HOME": t.TempDir()}
+			if test.envToken != "" {
+				env["CLAUDE_CODE_OAUTH_TOKEN"] = test.envToken
+			}
+			got, err := backend.ProviderStatus(t.Context(), runner.AgentProcessRequest{
+				Environment: procgroup.Environment{Variables: env},
+			})
+			if err != nil {
+				t.Fatalf("ProviderStatus() err = %v", err)
+			}
+			if calls.Load() != test.wantCalls {
+				t.Fatalf("usage endpoint calls = %d, want %d", calls.Load(), test.wantCalls)
+			}
+			if got.Billing != test.wantBilling || got.AccountIdentity != test.wantIdentity {
+				t.Fatalf("status = %+v, want billing=%q identity=%q", got, test.wantBilling, test.wantIdentity)
+			}
+			if strings.Contains(got.AccountIdentity, wantToken) && wantToken != "" {
+				t.Fatal("oauth token leaked into account identity")
+			}
+			if test.wantPrimaryKind == "" && test.wantSecondaryKind == "" {
+				if got.RateLimits != nil {
+					t.Fatalf("RateLimits = %+v, want nil", got.RateLimits)
+				}
+				return
+			}
+			if got.RateLimits == nil {
+				t.Fatal("RateLimits = nil, want populated")
+			}
+			if test.wantPrimaryKind != "" {
+				if got.RateLimits.Primary == nil || got.RateLimits.Primary.WindowKind != test.wantPrimaryKind || got.RateLimits.Primary.PercentUsed == nil || *got.RateLimits.Primary.PercentUsed != test.wantPrimaryPct {
+					t.Fatalf("Primary = %+v, want kind=%q pct=%v", got.RateLimits.Primary, test.wantPrimaryKind, test.wantPrimaryPct)
+				}
+			} else if got.RateLimits.Primary != nil {
+				t.Fatalf("Primary = %+v, want nil", got.RateLimits.Primary)
+			}
+			if test.wantSecondaryKind != "" {
+				if got.RateLimits.Secondary == nil || got.RateLimits.Secondary.WindowKind != test.wantSecondaryKind || got.RateLimits.Secondary.PercentUsed == nil || *got.RateLimits.Secondary.PercentUsed != test.wantSecondaryPct {
+					t.Fatalf("Secondary = %+v, want kind=%q pct=%v", got.RateLimits.Secondary, test.wantSecondaryKind, test.wantSecondaryPct)
+				}
+				if test.wantSecondaryRst && (got.RateLimits.Secondary.ResetAt == nil || !got.RateLimits.Secondary.ResetAt.Equal(wantResetTime)) {
+					t.Fatalf("Secondary.ResetAt = %v, want %v", got.RateLimits.Secondary.ResetAt, wantResetTime)
+				}
 			}
 		})
 	}

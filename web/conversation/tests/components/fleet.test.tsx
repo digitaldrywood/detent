@@ -802,9 +802,16 @@ describe("runner details", () => {
   };
 
   it.each([["v1.2.3", "1.2.3", "same as the Hub"], ["1.2.2", "1.2.3", "Hub is 1.2.3"]])("compares the reported version %s with Hub %s", (version, currentVersion, label) => {
-    render(<RunnerDetailPage runner={{ ...RUNNER, version }} currentVersion={currentVersion} projects={PROJECTS} editable onSave={vi.fn()} onClose={vi.fn()} />);
+    const provider_capacity = [
+      { ...RUNNER.provider_capacity[0]!, account_identity: "operator@example.com" },
+      { ...RUNNER.provider_capacity[0]!, backend: "claude", provider: "anthropic", account_identity: "unauthenticated" },
+    ];
+    render(<RunnerDetailPage runner={{ ...RUNNER, version, provider_capacity }} currentVersion={currentVersion} projects={PROJECTS} editable onSave={vi.fn()} onClose={vi.fn()} />);
     expect(screen.getByText(label!)).toBeTruthy();
     expect(screen.getByText(`Shared machine: ${RUNNER.host_used} of ${RUNNER.host_capacity} slots in use across runner identities`)).toBeTruthy();
+    const accounts = screen.getByRole("region", { name: "Provider accounts" });
+    expect(within(accounts).getByText(/operator@example\.com/)).toBeTruthy();
+    expect(within(accounts).getByText(/Not signed in/)).toBeTruthy();
   });
 
   it("fills only the draft from the suggestion until Save runner", async () => {
