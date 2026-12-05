@@ -472,8 +472,14 @@ func (s *SpriteService) bootstrapPoolSprite(ctx context.Context, scope hubscope.
 		return hubapi.NativePublicInvalid("Sprite provisioning requires a Hub built from a pinned release")
 	}
 	body, err := json.Marshal(struct {
-		Name string `json:"name"`
-	}{Name: member.Name})
+		Name               string `json:"name"`
+		TemplateSprite     string `json:"template_sprite,omitempty"`
+		SourceCheckpointID string `json:"source_checkpoint_id,omitempty"`
+	}{
+		Name:               member.Name,
+		TemplateSprite:     settings.TemplateSprite,
+		SourceCheckpointID: settings.SourceCheckpointID,
+	})
 	if err != nil {
 		return err
 	}
@@ -510,7 +516,12 @@ func (s *SpriteService) bootstrapPoolSprite(ctx context.Context, scope hubscope.
 		return err
 	}
 	command := "detent hub runner register --url " + sprites.ShellQuote(s.deps.HostedPublicURL) + " --organization " + sprites.ShellQuote(string(scope.Organization)) + " --name " + sprites.ShellQuote(member.Name) + " --capacity 1 --isolation-tier " + sprites.ShellQuote(settings.IsolationTier) + " --token " + sprites.ShellQuote(enrollment.Token)
-	script := sprites.BootstrapScript(scope.Organization, s.deps.HostedPublicURL, settings.Bootstrap, command, version)
+	var script string
+	if settings.TemplateSprite != "" {
+		script = sprites.ForkBootstrapScript(scope.Organization, s.deps.HostedPublicURL, settings.Bootstrap, command, version)
+	} else {
+		script = sprites.BootstrapScript(scope.Organization, s.deps.HostedPublicURL, settings.Bootstrap, command, version)
+	}
 	log, execErr := s.execPoolSprite(ctx, scope, member.Name, []byte(script))
 	if execErr != nil {
 		log += "Bootstrap did not complete\n"

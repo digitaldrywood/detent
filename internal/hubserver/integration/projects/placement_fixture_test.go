@@ -283,6 +283,7 @@ func testSpriteOpsWith(h *hubfixture.Hub, generateToken func() (string, error)) 
 		RecheckProjectRecordMutation: func(_ context.Context, _ hubscope.NativeScope) error { return nil },
 		RequireFeatureRecord:         func(_ context.Context, _ tenantstore.Writer, _ string, _ time.Time) error { return nil },
 		ApplyRunnerTenantUsage:       func(_ context.Context, _ tenantstore.Writer, _ time.Time, _ string, _, _ bool) error { return nil },
+		StartSpritePoolForQueue:      func(context.Context, hubscope.NativeScope) {},
 		RevokeRunnerIdentityTenant: func(ctx context.Context, w tenantstore.Writer, organization tracker.OrganizationID, runnerID, actorID string, now func() time.Time) error {
 			return (runnerfleet.IdentityDeps{
 				ApplyUsage: func(context.Context, billingstore.Writer, time.Time, string, bool, bool) error { return nil },

@@ -51,6 +51,14 @@ func TestSpritePoolSettingsValidation(t *testing.T) {
 		{"idle too small", PoolSettings{MaxRunners: 1, IdleSeconds: 29}, false},
 		{"idle too large", PoolSettings{MaxRunners: 1, IdleSeconds: 86401}, false},
 		{"negative revision", PoolSettings{MaxRunners: 1, Revision: -1}, false},
+		{"template sprite without checkpoint", PoolSettings{MaxRunners: 1, TemplateSprite: "golden-runner"}, true},
+		{"template sprite with checkpoint", PoolSettings{MaxRunners: 1, TemplateSprite: "golden-runner", SourceCheckpointID: "v1-ready"}, true},
+		{"checkpoint without template sprite", PoolSettings{MaxRunners: 1, SourceCheckpointID: "v1-ready"}, false},
+		{"invalid template sprite uppercase", PoolSettings{MaxRunners: 1, TemplateSprite: "Golden-Runner"}, false},
+		{"invalid template sprite slash", PoolSettings{MaxRunners: 1, TemplateSprite: "org/golden"}, false},
+		{"invalid checkpoint slash", PoolSettings{MaxRunners: 1, TemplateSprite: "golden-runner", SourceCheckpointID: "cp/1"}, false},
+		{"invalid checkpoint whitespace", PoolSettings{MaxRunners: 1, TemplateSprite: "golden-runner", SourceCheckpointID: "cp 1"}, false},
+		{"invalid checkpoint too long", PoolSettings{MaxRunners: 1, TemplateSprite: "golden-runner", SourceCheckpointID: strings.Repeat("a", 129)}, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			if err := ValidatePoolSettings(&test.settings); (err == nil) != test.valid {

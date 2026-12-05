@@ -3477,6 +3477,8 @@ type OrganizationSpritePool struct {
 	TodoThreshold      int32
 	OverflowSlots      int32
 	MaxSpriteSlots     int32
+	TemplateSprite     string
+	SourceCheckpointID string
 }
 
 type PlatformAccessKey struct {
