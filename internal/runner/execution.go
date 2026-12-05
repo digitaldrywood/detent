@@ -342,10 +342,27 @@ func attemptDiffRequest(diffs workspace.FileDiffs) tracker.AttemptDiffRequest {
 	return request
 }
 
-func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, error) {
-	if req.Issue.IsolationPolicy != nil {
-		ctx = isolation.WithPolicy(ctx, *req.Issue.IsolationPolicy)
+func (r *Runner) withIsolationPolicy(ctx context.Context, issuePolicy *isolation.Policy, workflow config.Workflow) context.Context {
+	var policy isolation.Policy
+	switch {
+	case issuePolicy != nil:
+		policy = *issuePolicy
+	default:
+		existing, ok := isolation.FromContext(ctx)
+		if !ok {
+			return ctx
+		}
+		policy = existing
 	}
+	if policy.Tier == isolation.Sandbox {
+		policy.AllowLocalBinding = policy.AllowLocalBinding || workflow.Config.Worker.EffectiveAllowLocalBinding()
+	}
+	return isolation.WithPolicy(ctx, policy)
+}
+
+func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, error) {
+	workflow, _, _, _ := r.runtimeSnapshot()
+	ctx = r.withIsolationPolicy(ctx, req.Issue.IsolationPolicy, workflow)
 
 	release := r.keepAwake(ctx)
 	defer release()

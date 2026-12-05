@@ -4117,6 +4117,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		return gate.ValidatorResult{}, err
 	}
 	workflow, agentRuntime, _, _, runWorkspace := r.runtimeSnapshotWithWorkspace()
+	ctx = r.withIsolationPolicy(ctx, req.Issue.IsolationPolicy, workflow)
 	contract, contractErr := config.ResolveIssueContract(workflow.SharedPrompt)
 	if contractErr != nil {
 		return gate.ValidatorResult{}, fmt.Errorf("%w: resolve validator issue contract: %w", ErrValidatorInfrastructure, contractErr)
