@@ -1128,7 +1128,7 @@ func (r *Runner) runAgentTurn(
 	workerProcessObserved := false
 	conversation := conversationRunFromContext(ctx)
 	freshNativeTurn := runRequest.Execution != nil && runRequest.RetryMode == RetryModeFresh && agentResumeEmpty(turnRequest.Resume)
-	turnRequest = conversation.prepareTurn(turnRequest)
+	turnRequest = prepareConversationTurn(conversation, turnRequest)
 	if freshNativeTurn {
 		turnRequest.Resume = AgentResume{}
 	}
@@ -1184,7 +1184,7 @@ func (r *Runner) runAgentTurn(
 			return nil
 		}
 	}
-	turnResult, cleanupScratch, turnErr := runAgentBackendTurnWithToolsUsingLimitPreservingScratch(turnCtx, backend, turnRequest, runRequest.AgentTools, runRequest.AgentToolHandler, conversation.wrapUpdates(func(updateCtx context.Context, update AgentUpdate) error {
+	turnResult, cleanupScratch, turnErr := runAgentBackendTurnWithToolsUsingLimitPreservingScratch(turnCtx, backend, turnRequest, runRequest.AgentTools, runRequest.AgentToolHandler, wrapConversationUpdates(conversation, func(updateCtx context.Context, update AgentUpdate) error {
 		eventAt := r.now()
 		r.providerUsage.ObserveUpdate(initialIdentity.BackendID, update)
 		head, headObservedAt := progress.diffStats.HeadSHA, progress.diffStatsHeadObservedAt
@@ -1284,7 +1284,7 @@ func (r *Runner) runAgentTurn(
 		turnResult.SessionID = providerResume.SessionID
 	}
 	result.Compute = stopCompute()
-	conversation.finishTurn(ctx, turnResult, turnErr)
+	finishConversationTurn(conversation, ctx, turnResult, turnErr)
 	workerReapErr := r.reapSessionWorkerProcessWithWorkspace(
 		ctx,
 		detentSessionID,
@@ -2290,11 +2290,11 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 		if err != nil && !errors.Is(err, ErrNoConversation) {
 			return RunResult{}, err
 		}
-		ctx = conversation.attach(ctx)
-		defer func() { conversation.close(ctx, returnValue, returnErr) }()
+		ctx = conversation.Attach(ctx)
+		defer func() { closeConversationRun(conversation, ctx, returnValue, returnErr) }()
 		if conversation := conversationRunFromContext(ctx); conversation != nil {
-			turnRequest = applyConversationPreferences(turnRequest, conversation.session.Preferences())
-			if (reviewRecovery != nil || turnRecovery != nil) && conversation.session.Continuation() {
+			turnRequest = applyConversationPreferences(turnRequest, conversation.Session().Preferences())
+			if (reviewRecovery != nil || turnRecovery != nil) && conversation.Session().Continuation() {
 				reviewRecovery = nil
 				turnRecovery = nil
 				resumeState, err = r.runRequestResumeState(ctx, workflow.Config.Agent, req, turnRequest.Model, selection.BackendID, backendConfig.Kind, role)

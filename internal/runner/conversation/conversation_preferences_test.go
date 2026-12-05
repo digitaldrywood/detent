@@ -1,4 +1,4 @@
-package runner
+package conversation
 
 import "testing"
 
@@ -10,7 +10,7 @@ func TestPrepareTurnAppliesPreferences(t *testing.T) {
 	tests := []struct {
 		name        string
 		preferences ConversationPreferences
-		request     AgentTurnRequest
+		request     TurnRequest[testAttachment]
 		wantModel   string
 		wantEffort  string
 		wantRead    bool
@@ -18,34 +18,34 @@ func TestPrepareTurnAppliesPreferences(t *testing.T) {
 		{
 			name:        "auto leaves the run's selection alone",
 			preferences: ConversationPreferences{Model: "auto", ReasoningEffort: "auto", Access: "auto"},
-			request:     AgentTurnRequest{Model: "gpt-6-astra", ReasoningEffort: "low"},
+			request:     TurnRequest[testAttachment]{Model: "gpt-6-astra", ReasoningEffort: "low"},
 			wantModel:   "gpt-6-astra",
 			wantEffort:  "low",
 		},
 		{
 			name:       "an empty preference set leaves the run's selection alone",
-			request:    AgentTurnRequest{Model: "gpt-6-astra", ReasoningEffort: "low"},
+			request:    TurnRequest[testAttachment]{Model: "gpt-6-astra", ReasoningEffort: "low"},
 			wantModel:  "gpt-6-astra",
 			wantEffort: "low",
 		},
 		{
 			name:        "explicit model and effort override the run",
 			preferences: ConversationPreferences{Model: "claude-opus-5", ReasoningEffort: "high", Access: "full"},
-			request:     AgentTurnRequest{Model: "gpt-6-astra", ReasoningEffort: "low"},
+			request:     TurnRequest[testAttachment]{Model: "gpt-6-astra", ReasoningEffort: "low"},
 			wantModel:   "claude-opus-5",
 			wantEffort:  "high",
 		},
 		{
 			name:        "read only access forbids writes",
 			preferences: ConversationPreferences{Access: "read_only"},
-			request:     AgentTurnRequest{Model: "gpt-6-astra"},
+			request:     TurnRequest[testAttachment]{Model: "gpt-6-astra"},
 			wantModel:   "gpt-6-astra",
 			wantRead:    true,
 		},
 		{
 			name:        "full access never re-enables writes the run forbade",
 			preferences: ConversationPreferences{Access: "full"},
-			request:     AgentTurnRequest{Model: "gpt-6-astra", ReadOnly: true},
+			request:     TurnRequest[testAttachment]{Model: "gpt-6-astra", ReadOnly: true},
 			wantModel:   "gpt-6-astra",
 			wantRead:    true,
 		},
@@ -55,8 +55,8 @@ func TestPrepareTurnAppliesPreferences(t *testing.T) {
 			t.Parallel()
 			session := newFakeConversationSession()
 			session.preferences = test.preferences
-			run := &conversationRun{session: session}
-			got := run.prepareTurn(test.request)
+			run := &Run[testAttachment]{session: session}
+			got := run.PrepareTurn(test.request)
 			if got.Model != test.wantModel {
 				t.Fatalf("Model = %q, want %q", got.Model, test.wantModel)
 			}

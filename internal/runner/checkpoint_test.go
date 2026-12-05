@@ -331,7 +331,7 @@ func TestFreshNativeCheckpointResumesCurrentThread(t *testing.T) {
 				request.RetryMode = RetryModeFresh
 				conversation := newFakeConversationSession()
 				conversation.resume = "historical-thread"
-				ctx := (&conversationRun{session: conversation}).attach(t.Context())
+				ctx := newTestConversationRun(conversation).Attach(t.Context())
 				current := AgentResume{ThreadID: "new-thread", SessionID: "new-session"}
 				var requests []AgentTurnRequest
 				agent := checkpointAgentStub{run: func(ctx context.Context, turn AgentTurnRequest, _ AgentUpdateHandler) (AgentTurnResult, error) {

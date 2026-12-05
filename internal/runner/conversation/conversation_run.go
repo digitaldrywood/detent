@@ -1,4 +1,4 @@
-package runner
+package conversation
 
 import (
 	"context"
@@ -21,12 +21,60 @@ const conversationSummaryLimit = 2000
 // conversationCloseTimeout bounds the final flush and unbind of a run.
 const conversationCloseTimeout = 15 * time.Second
 
-// conversationRun is a run's binding to its issue conversation. A nil
+type UpdateType string
+
+const (
+	UpdateMessageDelta  UpdateType = "agent_message_delta"
+	UpdateTurnStarted   UpdateType = "turn_started"
+	UpdateTurnCompleted UpdateType = "turn_completed"
+	UpdateToolStarted   UpdateType = "tool_started"
+	UpdateToolCompleted UpdateType = "tool_completed"
+)
+
+type Update struct {
+	Type                UpdateType
+	AuxiliaryTurn       bool
+	ThreadID            string
+	TurnID              string
+	ItemID              string
+	Delta               string
+	Tool                string
+	Command             string
+	Status              string
+	BackendErrorMessage string
+}
+
+type TurnRequest[A any] struct {
+	Prompt              string
+	Model               string
+	ReasoningEffort     string
+	ReadOnly            bool
+	ResumeThreadID      string
+	ResumeSessionID     string
+	Attachments         []A
+	ConversationControl *AgentConversationControl[A]
+}
+
+type BindParams[A any] struct {
+	Execution         any
+	Backend           any
+	ResumeThreadID    string
+	Issue             connector.Issue
+	WorkAttemptID     int64
+	Logger            *slog.Logger
+	LogWorkerEvent    func(level slog.Level, issue connector.Issue, event string, attrs ...any)
+	FormatAttachments func([]A) string
+	IsCooperativeStop func(error) bool
+}
+
+// Run is a run's binding to its issue conversation. A nil
 // receiver is safe everywhere so the turn path needs no session checks.
-type conversationRun struct {
-	session ConversationSession
-	logger  *slog.Logger
-	issue   connector.Issue
+type Run[A any] struct {
+	session           ConversationSession[A]
+	logger            *slog.Logger
+	issue             connector.Issue
+	formatAttachments func([]A) string
+	isCooperativeStop func(error) bool
 
 	mu               sync.Mutex
 	pendingDelivered bool
@@ -38,30 +86,50 @@ type conversationRun struct {
 	turnCompleted bool
 }
 
-type conversationRunContextKey struct{}
+type runContextKey[A any] struct{}
 
-func (r *Runner) bindConversation(ctx context.Context, req RunRequest, backend AgentBackend, resumeThreadID string) (*conversationRun, error) {
-	execution, ok := req.Execution.(ConversationExecution)
+func NewRun[A any](session ConversationSession[A], logger *slog.Logger, issue connector.Issue, formatAttachments func([]A) string, isCooperativeStop func(error) bool) *Run[A] {
+	return &Run[A]{
+		session:           session,
+		logger:            logger,
+		issue:             issue,
+		formatAttachments: formatAttachments,
+		isCooperativeStop: isCooperativeStop,
+	}
+}
+
+func Bind[A any](ctx context.Context, params BindParams[A]) (*Run[A], error) {
+	execution, ok := params.Execution.(ConversationExecution[A])
 	if !ok {
 		return nil, ErrNoConversation
 	}
-	live, ok := backend.(AgentLiveBackend)
+	live, ok := params.Backend.(AgentLiveBackend)
 	if !ok || !live.SupportsLiveControl() {
 		return nil, ErrNoConversation
 	}
-	session, err := execution.BindConversation(ctx, ConversationCapabilities{Steer: true, Interrupt: true, Answer: true, Continue: true}, resumeThreadID)
+	session, err := execution.BindConversation(ctx, ConversationCapabilities{Steer: true, Interrupt: true, Answer: true, Continue: true}, params.ResumeThreadID)
 	if err != nil {
 		if !errors.Is(err, ErrNoConversation) {
 			return nil, fmt.Errorf("bind conversation: %w", err)
 		}
-		r.logWorkerEventLevel(slog.LevelDebug, req.Issue, "worker_conversation_bind_skipped", telemetry.WorkAttemptIDKey, req.WorkAttemptID, "error", errorString(err))
+		if params.LogWorkerEvent != nil {
+			params.LogWorkerEvent(slog.LevelDebug, params.Issue, "worker_conversation_bind_skipped", telemetry.WorkAttemptIDKey, params.WorkAttemptID, "error", errorString(err))
+		}
 		return nil, ErrNoConversation
 	}
 	if session == nil {
 		return nil, ErrNoConversation
 	}
-	r.logWorkerEvent(req.Issue, "worker_conversation_bound", telemetry.WorkAttemptIDKey, req.WorkAttemptID, "conversation_id", session.ConversationID(), "thread_id", session.ResumeThreadID(), "resume", session.ResumeMode(), "thread_origin", conversationThreadOrigin(session))
-	return &conversationRun{session: session, logger: r.logger, issue: req.Issue}, nil
+	if params.LogWorkerEvent != nil {
+		params.LogWorkerEvent(slog.LevelDebug, params.Issue, "worker_conversation_bound", telemetry.WorkAttemptIDKey, params.WorkAttemptID, "conversation_id", session.ConversationID(), "thread_id", session.ResumeThreadID(), "resume", session.ResumeMode(), "thread_origin", conversationThreadOrigin(session))
+	}
+	return &Run[A]{
+		session:           session,
+		logger:            params.Logger,
+		issue:             params.Issue,
+		formatAttachments: params.FormatAttachments,
+		isCooperativeStop: params.IsCooperativeStop,
+	}, nil
 }
 
 // conversationThreadOrigin reports the kind of turn the bound thread belongs
@@ -69,7 +137,7 @@ func (r *Runner) bindConversation(ctx context.Context, req RunRequest, backend A
 // the origin is recorded on the run so a thread of
 // another kind is visible in the log rather than only in the answer the model
 // gives.
-func conversationThreadOrigin(session ConversationSession) string {
+func conversationThreadOrigin[A any](session ConversationSession[A]) string {
 	origin, ok := session.(interface{ ThreadOrigin() string })
 	if !ok {
 		return ""
@@ -77,30 +145,37 @@ func conversationThreadOrigin(session ConversationSession) string {
 	return origin.ThreadOrigin()
 }
 
-// attach stores the run on the context so turns started under it find it.
-func (c *conversationRun) attach(ctx context.Context) context.Context {
+func (c *Run[A]) Session() ConversationSession[A] {
+	if c == nil {
+		return nil
+	}
+	return c.session
+}
+
+// Attach stores the run on the context so turns started under it find it.
+func (c *Run[A]) Attach(ctx context.Context) context.Context {
 	if c == nil {
 		return ctx
 	}
-	return context.WithValue(ctx, conversationRunContextKey{}, c)
+	return context.WithValue(ctx, runContextKey[A]{}, c)
 }
 
-func conversationRunFromContext(ctx context.Context) *conversationRun {
+func FromContext[A any](ctx context.Context) *Run[A] {
 	if ctx == nil {
 		return nil
 	}
-	run, ok := ctx.Value(conversationRunContextKey{}).(*conversationRun)
+	run, ok := ctx.Value(runContextKey[A]{}).(*Run[A])
 	if !ok {
 		return nil
 	}
 	return run
 }
 
-// prepareTurn wires the conversation into a turn request: the control
+// PrepareTurn wires the conversation into a turn request: the control
 // object, the conversation's thread when the run has no resume state, and
 // the queued user messages until a turn has delivered them. Instructions come
 // first: the conversation's data blocks are appended after the built prompt.
-func (c *conversationRun) prepareTurn(request AgentTurnRequest) AgentTurnRequest {
+func (c *Run[A]) PrepareTurn(request TurnRequest[A]) TurnRequest[A] {
 	if c == nil {
 		return request
 	}
@@ -113,9 +188,9 @@ func (c *conversationRun) prepareTurn(request AgentTurnRequest) AgentTurnRequest
 	if request.ConversationControl != nil {
 		request.ConversationControl.TranslateAnswers = c.translateAnswers
 	}
-	request = applyConversationPreferences(request, c.session.Preferences())
-	if request.Resume.ThreadID == "" && request.Resume.SessionID == "" {
-		request.Resume.ThreadID = c.session.ResumeThreadID()
+	request = ApplyPreferences(request, c.session.Preferences())
+	if request.ResumeThreadID == "" && request.ResumeSessionID == "" {
+		request.ResumeThreadID = c.session.ResumeThreadID()
 	}
 	if pendingDelivered {
 		return request
@@ -127,29 +202,19 @@ func (c *conversationRun) prepareTurn(request AgentTurnRequest) AgentTurnRequest
 	// provider image input, text files as a data block after the prompt.
 	if attachments := c.session.PendingAttachments(); len(attachments) > 0 {
 		request.Attachments = append(request.Attachments, attachments...)
-		request.Prompt = conversation.AppendData(request.Prompt, attachmentDataBlock(attachments))
+		if c.formatAttachments != nil {
+			request.Prompt = conversation.AppendData(request.Prompt, c.formatAttachments(attachments))
+		}
 	}
 	return request
 }
 
-// wrapUpdates translates provider updates into turn events before handing
-// them to the run's own handler.
-func (c *conversationRun) wrapUpdates(handler agentContextUpdateHandler) agentContextUpdateHandler {
-	if c == nil {
-		return handler
-	}
-	return func(ctx context.Context, update AgentUpdate) error {
-		c.observe(ctx, update)
-		return handler(ctx, update)
-	}
-}
-
-func (c *conversationRun) observe(ctx context.Context, update AgentUpdate) {
-	if update.AuxiliaryTurn {
+func (c *Run[A]) Observe(ctx context.Context, update Update) {
+	if c == nil || update.AuxiliaryTurn {
 		return
 	}
 	switch update.Type {
-	case AgentUpdateTurnStarted:
+	case UpdateTurnStarted:
 		c.mu.Lock()
 		c.threadID, c.turnID, c.turnCompleted = update.ThreadID, update.TurnID, false
 		deliver := !c.pendingDelivered
@@ -163,14 +228,14 @@ func (c *conversationRun) observe(ctx context.Context, update AgentUpdate) {
 			}
 		}
 		c.report(ctx, events...)
-	case AgentUpdateMessageDelta:
+	case UpdateMessageDelta:
 		if update.ItemID == "" || update.Delta == "" {
 			return
 		}
 		c.report(ctx, ConversationTurnEvent{Type: ConversationEventDelta, ThreadID: update.ThreadID, TurnID: update.TurnID, ProviderItemID: update.ItemID, Text: update.Delta})
-	case AgentUpdateToolStarted, AgentUpdateToolCompleted:
-		c.report(ctx, ConversationTurnEvent{Type: ConversationEventItem, ThreadID: update.ThreadID, TurnID: update.TurnID, ProviderItemID: update.ItemID, Kind: ConversationItemTool, Summary: conversationItemSummary(update)})
-	case AgentUpdateTurnCompleted:
+	case UpdateToolStarted, UpdateToolCompleted:
+		c.report(ctx, ConversationTurnEvent{Type: ConversationEventItem, ThreadID: update.ThreadID, TurnID: update.TurnID, ProviderItemID: update.ItemID, Kind: ConversationItemTool, Summary: ItemSummary(update)})
+	case UpdateTurnCompleted:
 		c.mu.Lock()
 		turnID := c.turnID
 		if update.TurnID != "" {
@@ -195,7 +260,7 @@ func (c *conversationRun) observe(ctx context.Context, update AgentUpdate) {
 }
 
 // inputRequested publishes a provider question to the conversation.
-func (c *conversationRun) inputRequested(request AgentInputRequest) error {
+func (c *Run[A]) inputRequested(request AgentInputRequest) error {
 	prompts, generated := conversation.ProviderPrompts(request.Questions)
 	if len(generated) > 0 {
 		c.mu.Lock()
@@ -211,7 +276,7 @@ func (c *conversationRun) inputRequested(request AgentInputRequest) error {
 
 // translateAnswers rewrites the prompt ids of an answer the runner generated
 // back to the ids the provider asked with, so the provider can match them.
-func (c *conversationRun) translateAnswers(requestID string, answers map[string][]string) map[string][]string {
+func (c *Run[A]) translateAnswers(requestID string, answers map[string][]string) map[string][]string {
 	c.mu.Lock()
 	generated := c.promptIDs[requestID]
 	c.mu.Unlock()
@@ -228,55 +293,56 @@ func (c *conversationRun) translateAnswers(requestID string, answers map[string]
 	return translated
 }
 
-// finishTurn reports the turn's end when the provider did not, and releases
+// FinishTurn reports the turn's end when the provider did not, and releases
 // controls still queued for it.
-func (c *conversationRun) finishTurn(ctx context.Context, result AgentTurnResult, turnErr error) {
+func (c *Run[A]) FinishTurn(ctx context.Context, threadID, turnID string, turnErr error) {
 	if c == nil {
 		return
 	}
 	c.mu.Lock()
-	turnID := c.turnID
-	if turnID == "" {
-		turnID = result.TurnID
+	activeTurnID := c.turnID
+	if activeTurnID == "" {
+		activeTurnID = turnID
 	}
 	completed := c.turnCompleted
 	c.turnCompleted = true
 	c.mu.Unlock()
-	if !completed && turnID != "" {
-		c.report(ctx, ConversationTurnEvent{Type: ConversationEventTurnCompleted, ThreadID: result.ThreadID, TurnID: turnID, Status: conversationTurnStatus(ctx, turnErr), Error: errorString(turnErr)})
+	if !completed && activeTurnID != "" {
+		c.report(ctx, ConversationTurnEvent{Type: ConversationEventTurnCompleted, ThreadID: threadID, TurnID: activeTurnID, Status: TurnStatus(ctx, turnErr, c.isCooperativeStop), Error: errorString(turnErr)})
 	}
 	c.session.FinishTurn()
 }
 
-// close unbinds the run with its outcome.
-func (c *conversationRun) close(ctx context.Context, result RunResult, runErr error) {
+// Close unbinds the run with its outcome.
+func (c *Run[A]) Close(ctx context.Context, completed bool, runErr error) {
 	if c == nil {
 		return
 	}
-	outcome := conversationOutcome(ctx, result, runErr, c.session.LastTurnStatus())
+	outcome := Outcome(ctx, completed, runErr, c.session.LastTurnStatus(), c.isCooperativeStop)
 	closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), conversationCloseTimeout)
 	defer cancel()
-	if err := c.session.Close(closeCtx, outcome, runErr); err != nil {
+	if err := c.session.Close(closeCtx, outcome, runErr); err != nil && c.logger != nil {
 		c.logger.Warn("conversation unbind failed", "issue_id", c.issue.ID, "conversation_id", c.session.ConversationID(), "outcome", outcome, "error", err)
 	}
 }
 
-func (c *conversationRun) report(ctx context.Context, events ...ConversationTurnEvent) {
-	if err := c.session.Report(ctx, events); err != nil {
+func (c *Run[A]) report(ctx context.Context, events ...ConversationTurnEvent) {
+	if err := c.session.Report(ctx, events); err != nil && c.logger != nil {
 		c.logger.Warn("conversation turn events not queued", "issue_id", c.issue.ID, "conversation_id", c.session.ConversationID(), "error", err)
 	}
 }
 
-// conversationOutcome maps the run result onto the unbind outcome. A turn the
+// Outcome maps the run result onto the unbind outcome. A turn the
 // provider reported as interrupted or failed keeps that outcome even when the
 // backend then returned without an error.
-func conversationOutcome(ctx context.Context, result RunResult, runErr error, lastTurnStatus string) string {
+func Outcome(ctx context.Context, completed bool, runErr error, lastTurnStatus string, isCooperativeStop func(error) bool) string {
+	cooperativeStop := isCooperativeStop != nil && isCooperativeStop(runErr)
 	switch {
 	case ctx != nil && ctx.Err() != nil:
 		return ConversationOutcomeInterrupted
-	case errors.Is(runErr, context.Canceled) || cooperativeStopError(runErr):
+	case errors.Is(runErr, context.Canceled) || cooperativeStop:
 		return ConversationOutcomeCancelled
-	case runErr != nil || result.FinalState != FinalStateCompleted:
+	case runErr != nil || !completed:
 		return ConversationOutcomeFailed
 	}
 	switch strings.ToLower(strings.TrimSpace(lastTurnStatus)) {
@@ -289,21 +355,22 @@ func conversationOutcome(ctx context.Context, result RunResult, runErr error, la
 	}
 }
 
-// conversationTurnStatus maps a turn error onto the turn_completed status.
-func conversationTurnStatus(ctx context.Context, turnErr error) string {
+// TurnStatus maps a turn error onto the turn_completed status.
+func TurnStatus(ctx context.Context, turnErr error, isCooperativeStop func(error) bool) string {
+	cooperativeStop := isCooperativeStop != nil && isCooperativeStop(turnErr)
 	switch {
 	case turnErr == nil:
 		return ConversationTurnCompleted
-	case ctx != nil && ctx.Err() != nil, errors.Is(turnErr, context.Canceled), cooperativeStopError(turnErr):
+	case ctx != nil && ctx.Err() != nil, errors.Is(turnErr, context.Canceled), cooperativeStop:
 		return ConversationTurnInterrupted
 	default:
 		return ConversationTurnFailed
 	}
 }
 
-// conversationItemSummary renders a bounded, single-line summary of a tool
+// ItemSummary renders a bounded, single-line summary of a tool
 // update for the conversation timeline.
-func conversationItemSummary(update AgentUpdate) string {
+func ItemSummary(update Update) string {
 	tool := strings.TrimSpace(update.Tool)
 	if tool == "" {
 		tool = "tool"
@@ -313,7 +380,7 @@ func conversationItemSummary(update AgentUpdate) string {
 		detail = strings.TrimSpace(update.Delta)
 	}
 	summary := tool
-	if update.Type == AgentUpdateToolCompleted {
+	if update.Type == UpdateToolCompleted {
 		status := strings.TrimSpace(update.Status)
 		if status == "" {
 			status = "completed"
@@ -329,12 +396,12 @@ func conversationItemSummary(update AgentUpdate) string {
 	return conversation.TruncateBytes(summary, conversationSummaryLimit)
 }
 
-// applyConversationPreferences applies the conversation's turn preferences
+// ApplyPreferences applies the conversation's turn preferences
 // to the request the run built. An explicit model or effort replaces the
 // run's own selection; "auto" leaves it alone. Access only ever tightens:
 // read_only forbids writes, and full never re-enables what the run already
 // forbade, because a routine run is read-only by its mode.
-func applyConversationPreferences(request AgentTurnRequest, preferences ConversationPreferences) AgentTurnRequest {
+func ApplyPreferences[A any](request TurnRequest[A], preferences ConversationPreferences) TurnRequest[A] {
 	if model := preferences.ModelValue(); model != "" {
 		request.Model = model
 	}
@@ -345,4 +412,11 @@ func applyConversationPreferences(request AgentTurnRequest, preferences Conversa
 		request.ReadOnly = true
 	}
 	return request
+}
+
+func errorString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return strings.TrimSpace(err.Error())
 }

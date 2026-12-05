@@ -1,4 +1,4 @@
-package runner
+package conversation
 
 import (
 	"context"
@@ -113,19 +113,19 @@ type PreStartConversationExecution interface {
 
 // ConversationExecution is an optional Execution extension: executions that
 // can bind the running attempt to the issue's conversation implement it.
-type ConversationExecution interface {
+type ConversationExecution[A any] interface {
 	// BindConversation binds the current attempt to the issue's conversation
 	// and returns the session that feeds live controls into turns. It returns
 	// ErrNoConversation when the issue has none.
 	// resumeThreadID is the provider thread the run itself resumes, empty
 	// when it starts fresh, so the hub's resume decision matches the run's.
-	BindConversation(ctx context.Context, capabilities ConversationCapabilities, resumeThreadID string) (ConversationSession, error)
+	BindConversation(ctx context.Context, capabilities ConversationCapabilities, resumeThreadID string) (ConversationSession[A], error)
 }
 
 // ConversationSession is one attempt's binding to a conversation. It owns the
 // transport that fetches controls from the hub and reports turn events back.
 // Report and Control never block on the network; Close flushes and unbinds.
-type ConversationSession interface {
+type ConversationSession[A any] interface {
 	// ConversationID identifies the bound conversation.
 	ConversationID() string
 	Continuation() bool
@@ -149,11 +149,11 @@ type ConversationSession interface {
 	PendingPrompt() (text string, keys []string)
 	// PendingAttachments are the files attached to those queued messages,
 	// already fetched, for the first turn's provider input.
-	PendingAttachments() []AgentAttachment
+	PendingAttachments() []A
 	// Control returns the per-turn control object wired to the session's
 	// command queue. Every control the hub hands over is answered with a
 	// control_result event once its Reply resolves or the turn ends.
-	Control(turn ConversationTurnHooks) *AgentConversationControl
+	Control(turn ConversationTurnHooks) *AgentConversationControl[A]
 	// FinishTurn signals that the turn returned by the last Control ended and
 	// its transport is closed: controls still queued are reported unknown.
 	FinishTurn()

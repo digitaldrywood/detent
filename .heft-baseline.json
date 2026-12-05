@@ -34,10 +34,10 @@
       "test-funcs": 971
     },
     "github.com/digitaldrywood/detent/internal/runner": {
-      "files": 59,
-      "loc": 19026,
-      "test-files": 78,
-      "test-funcs": 413
+      "files": 57,
+      "loc": 18652,
+      "test-files": 76,
+      "test-funcs": 406
     },
     "github.com/digitaldrywood/detent/internal/workspace": {
       "loc": 10819

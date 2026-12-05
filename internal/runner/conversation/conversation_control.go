@@ -1,4 +1,4 @@
-package runner
+package conversation
 
 import (
 	"context"
@@ -52,7 +52,7 @@ type AgentLiveBackend interface{ SupportsLiveControl() bool }
 // rejected. An empty TurnID means the control was accepted before any turn of
 // the attempt started; the transport addresses it to the turn that is live
 // when it consumes it.
-type AgentControl struct {
+type AgentControl[A any] struct {
 	Kind      AgentControlKind
 	ThreadID  string
 	TurnID    string
@@ -60,7 +60,7 @@ type AgentControl struct {
 	Text      string
 	// Attachments are the files the user attached to this message, already
 	// fetched.
-	Attachments []AgentAttachment
+	Attachments []A
 	RequestID   string
 	Answers     map[string][]string
 	Check       func(context.Context) error
@@ -68,7 +68,7 @@ type AgentControl struct {
 }
 
 // Validate reports whether the control satisfies its delivery preconditions.
-func (c AgentControl) Validate() error {
+func (c AgentControl[A]) Validate() error {
 	switch c.Kind {
 	case AgentControlMessage, AgentControlInterrupt, AgentControlAnswer:
 	default:
@@ -104,8 +104,8 @@ type AgentInputRequest struct {
 // QuestionTimeout bounds the wait for an answer (default 24 hours).
 // TranslateAnswers, when set, rewrites an answer's prompt ids back to the ids
 // the provider asked with before the answer is written.
-type AgentConversationControl struct {
-	Commands         <-chan AgentControl
+type AgentConversationControl[A any] struct {
+	Commands         <-chan AgentControl[A]
 	InputRequested   func(AgentInputRequest) error
 	QuestionTimeout  time.Duration
 	TranslateAnswers func(requestID string, answers map[string][]string) map[string][]string
@@ -113,7 +113,7 @@ type AgentConversationControl struct {
 
 // EffectiveQuestionTimeout returns QuestionTimeout, or the default when unset
 // or non-positive. It is safe to call on a nil receiver.
-func (c *AgentConversationControl) EffectiveQuestionTimeout() time.Duration {
+func (c *AgentConversationControl[A]) EffectiveQuestionTimeout() time.Duration {
 	if c == nil || c.QuestionTimeout <= 0 {
 		return DefaultConversationQuestionTimeout
 	}
