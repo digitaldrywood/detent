@@ -81,8 +81,8 @@ export function SpritePoolCard({ projectId, canManage, compact = false, attentio
     if (compact) onAttentionChange?.(projectId, needsAttention);
   }, [compact, projectId, needsAttention, onAttentionChange]);
   React.useEffect(() => {
-    if (compact) onMembersChange?.(visibleMembers);
-  }, [compact, visibleMembers, onMembersChange]);
+    if (compact && pool.value !== undefined) onMembersChange?.(visibleMembers);
+  }, [compact, pool.value, visibleMembers, onMembersChange]);
   const status = unavailable ? "Could not load the pool." : pool.value === undefined ? (forbidden ? "Owner or admin access required." : "Loading…") : notSetUp ? "Not set up." : `${visibleMembers.length} members`;
   const content = <div className="w-full space-y-4 py-4">
       <p className="text-sm text-muted-foreground">{context}</p>
