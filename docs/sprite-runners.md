@@ -577,7 +577,7 @@ checkpoint. Save the ready checkpoint only after the real task below completes. 
 `sprite-env checkpoints restore CHECKPOINT_ID` rewinds the same Sprite's files,
 including credentials; it does not renew credentials that have since expired.
 This checkpoint holds the runner identity and logins, so restoring it directly is for recovering
-this Sprite only. To provision multiple organization pool Sprites from one shared login and toolchain setup, use [Template Sprite checkpoint forking](#template-sprite-checkpoint-forking-organization-pools), which resets inherited runner identity and workspaces on every fork before enrolling a fresh runner.
+this Sprite only. To provision multiple organization pool Sprites from one shared login and toolchain setup, use [Template Sprite checkpoint forking](#10-template-sprite-checkpoint-forking-organization-pools), which resets inherited runner identity and workspaces on every fork before enrolling a fresh runner.
 
 Check **Settings > Runners** for its connection, provider, and project readiness.
 Resolve any remaining policy or authentication requirements before testing wake.
@@ -636,8 +636,8 @@ sprite-env checkpoints create --comment 'template ready'
 
 Set `template_sprite` (and optionally `source_checkpoint_id` to pin a specific checkpoint) on the organization Sprite pool through `PUT /api/v2/organizations/:organization/sprite-pool` or the `update_sprite_pool` operator tool:
 
-- `template_sprite`: Name of the template Sprite in the same Fly organization. Required when `source_checkpoint_id` is set.
-- `source_checkpoint_id`: Optional immutable checkpoint ID on `template_sprite` to fork from. When omitted or empty while `template_sprite` is set, Fly forks from the template Sprite's latest checkpoint.
+- `template_sprite`: Name of the template Sprite in the same Fly Sprites 2 organization (with a durable disk). Required when `source_checkpoint_id` is set.
+- `source_checkpoint_id`: Optional immutable checkpoint ID on `template_sprite` to fork from. When omitted or empty while `template_sprite` is set, Detent lists checkpoints via `GET https://api.sprites.dev/v1/sprites/{template_sprite}/checkpoints` (`Sprites-Api-Beta: 2026-12-01`), selects the checkpoint with the latest `create_time`, and forks from it via `POST https://api.sprites.dev/v1/sprites/{template_sprite}/fork` (`{"id": "<checkpoint_id>", "new_sprite_name": "<member_name>"}`) per the [Sprites 2 overview](https://docs.fly.io/sprites/sprites-2/overview) and [Sprites 2 OpenAPI specification](https://api.sprites.dev/openapi.json?version=beta-2026-12-01). Detent reads the returned `application/x-ndjson` stream to completion and fails provisioning if an `{"type": "error"}` event arrives or no matching `{"type": "fork"}` event is observed.
 
 Behavior when updating pool settings:
 

@@ -176,7 +176,15 @@ func (d SpritePreviewDeps) Preview(ctx context.Context, record conversations.Con
 	if err != nil {
 		return nil, err
 	}
-	action := chat.Action{ConversationID: record.ID, Kind: chat.ActionKind(call.Name), ProjectID: string(record.ProjectID), Title: strings.ReplaceAll(call.Name, "_", " "), Description: fmt.Sprintf("Sprite pool access %s, floor %d, ceiling %d, idle threshold %d seconds (revision %d). Customer setup runs inside new Sprites; Fly usage is billed to your organization. Share idle project capacity: %t.", settings.IsolationTier, settings.MinRunners, settings.MaxRunners, settings.IdleSeconds, settings.Revision, settings.ShareIdleCapacity), Arguments: raw, Material: true}
+	templateSummary := "Provisioning: from scratch."
+	if settings.TemplateSprite != "" {
+		if settings.SourceCheckpointID != "" {
+			templateSummary = fmt.Sprintf("Provisioning: fork template Sprite %s at checkpoint %s.", settings.TemplateSprite, settings.SourceCheckpointID)
+		} else {
+			templateSummary = fmt.Sprintf("Provisioning: fork template Sprite %s at latest checkpoint.", settings.TemplateSprite)
+		}
+	}
+	action := chat.Action{ConversationID: record.ID, Kind: chat.ActionKind(call.Name), ProjectID: string(record.ProjectID), Title: strings.ReplaceAll(call.Name, "_", " "), Description: fmt.Sprintf("Sprite pool access %s, floor %d, ceiling %d, idle threshold %d seconds (revision %d). %s Customer setup runs inside new Sprites; Fly usage is billed to your organization. Share idle project capacity: %t.", settings.IsolationTier, settings.MinRunners, settings.MaxRunners, settings.IdleSeconds, settings.Revision, templateSummary, settings.ShareIdleCapacity), Arguments: raw, Material: true}
 	return d.Submit(ctx, record, call, action)
 }
 

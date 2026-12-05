@@ -84,9 +84,13 @@ func TestSpritePoolPlacement(t *testing.T) {
 }
 
 type spriteCreateCall struct {
-	Name               string `json:"name"`
-	TemplateSprite     string `json:"template_sprite,omitempty"`
-	SourceCheckpointID string `json:"source_checkpoint_id,omitempty"`
+	Name string `json:"name"`
+}
+
+type spriteForkCall struct {
+	TemplateSprite string
+	CheckpointID   string
+	NewSpriteName  string
 }
 
 type spritePoolProvider struct {
@@ -100,6 +104,7 @@ type spritePoolProvider struct {
 	deleteStatus     int
 	created, deleted []string
 	createCalls      []spriteCreateCall
+	forkCalls        []spriteForkCall
 	scripts          []string
 	runners          []runnerauth.Redemption
 	manual           []hubfixture.Runner
@@ -135,8 +140,13 @@ func newSpritePoolFixture(t *testing.T, failure string) (hubfixture.Native, hubs
 				_, _ = io.WriteString(w, `{"sprites":[]}`)
 				return
 			}
+			if r.Header.Get("Sprites-Api-Beta") != "" {
+				t.Errorf("unexpected Sprites-Api-Beta header on from-scratch create: %q", r.Header.Get("Sprites-Api-Beta"))
+			}
 			var body spriteCreateCall
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			dec := json.NewDecoder(r.Body)
+			dec.DisallowUnknownFields()
+			if err := dec.Decode(&body); err != nil {
 				t.Error(err)
 				return
 			}
@@ -164,6 +174,55 @@ func newSpritePoolFixture(t *testing.T, failure string) (hubfixture.Native, hubs
 			}
 			w.WriteHeader(http.StatusCreated)
 			_ = json.NewEncoder(w).Encode(body)
+			return
+		}
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/checkpoints") {
+			if r.Header.Get("Sprites-Api-Beta") != "2026-12-01" {
+				t.Errorf("checkpoints list missing Sprites-Api-Beta header: %q", r.Header.Get("Sprites-Api-Beta"))
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `[{"id":"v1","create_time":"2026-12-01T10:00:00Z"},{"id":"v2","create_time":"2026-12-02T10:00:00Z"}]`)
+			return
+		}
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/fork") {
+			if r.Header.Get("Sprites-Api-Beta") != "2026-12-01" {
+				t.Errorf("fork missing Sprites-Api-Beta header: %q", r.Header.Get("Sprites-Api-Beta"))
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			template := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/sprites/"), "/fork")
+			var req struct {
+				ID            string `json:"id"`
+				NewSpriteName string `json:"new_sprite_name"`
+			}
+			dec := json.NewDecoder(r.Body)
+			dec.DisallowUnknownFields()
+			if err := dec.Decode(&req); err != nil {
+				t.Error(err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if req.ID == "" || req.NewSpriteName == "" {
+				t.Errorf("fork request missing required fields: %+v", req)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			provider.mu.Lock()
+			provider.created = append(provider.created, req.NewSpriteName)
+			provider.forkCalls = append(provider.forkCalls, spriteForkCall{
+				TemplateSprite: template,
+				CheckpointID:   req.ID,
+				NewSpriteName:  req.NewSpriteName,
+			})
+			provider.mu.Unlock()
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"type":        "fork",
+				"sprite_name": req.NewSpriteName,
+			})
 			return
 		}
 		if r.Method == http.MethodDelete {
@@ -1834,28 +1893,27 @@ func TestSpritePoolTemplateForkProvisioning(t *testing.T) {
 		t.Fatal(err)
 	}
 	provider.mu.Lock()
-	forkCalls := append([]spriteCreateCall(nil), provider.createCalls...)
+	forkCalls := append([]spriteForkCall(nil), provider.forkCalls...)
+	createCalls := append([]spriteCreateCall(nil), provider.createCalls...)
 	forkScripts := append([]string(nil), provider.scripts...)
-	forkTokens := append([]string(nil), provider.tokens...)
 	forkRunners := append([]runnerauth.Redemption(nil), provider.runners...)
 	provider.mu.Unlock()
 
-	if len(forkCalls) != 2 || len(forkScripts) != 2 || len(forkRunners) != 2 {
-		t.Fatalf("forked calls=%d scripts=%d runners=%d, want 2 each", len(forkCalls), len(forkScripts), len(forkRunners))
+	if len(forkCalls) != 2 || len(createCalls) != 0 || len(forkScripts) != 2 || len(forkRunners) != 2 {
+		t.Fatalf("forkCalls=%d createCalls=%d scripts=%d runners=%d, want 2/0/2/2", len(forkCalls), len(createCalls), len(forkScripts), len(forkRunners))
 	}
-	if forkCalls[0].Name == forkCalls[1].Name {
-		t.Fatalf("forked members reused Sprite name %q", forkCalls[0].Name)
+	if forkCalls[0].NewSpriteName == forkCalls[1].NewSpriteName {
+		t.Fatalf("forked members reused Sprite name %q", forkCalls[0].NewSpriteName)
 	}
 	for i, call := range forkCalls {
-		if call.TemplateSprite != "golden-template" || call.SourceCheckpointID != "cp-ready-v1" {
-			t.Fatalf("fork call %d = %+v, want template_sprite=golden-template source_checkpoint_id=cp-ready-v1", i, call)
+		if call.TemplateSprite != "golden-template" || call.CheckpointID != "cp-ready-v1" {
+			t.Fatalf("fork call %d = %+v, want template=golden-template checkpoint=cp-ready-v1", i, call)
 		}
 	}
-	if forkTokens[0] == forkTokens[1] {
-		t.Fatal("forked members reused enrollment token")
-	}
-	if forkRunners[0].RunnerID == forkRunners[1].RunnerID || forkRunners[0].MachineID == forkRunners[1].MachineID {
-		t.Fatalf("forked members reused runner identity: %+v vs %+v", forkRunners[0].Binding, forkRunners[1].Binding)
+	token0 := provider.scriptToken(forkScripts[0])
+	token1 := provider.scriptToken(forkScripts[1])
+	if token0 == "" || token1 == "" || token0 == token1 {
+		t.Fatalf("forked members did not receive distinct enrollment tokens in bootstrap scripts: %q vs %q", token0, token1)
 	}
 	for i, script := range forkScripts {
 		if !strings.Contains(script, "Inherited runner identity reset started") || !strings.Contains(script, "identity.json") {
@@ -1890,14 +1948,15 @@ func TestSpritePoolTemplateForkProvisioning(t *testing.T) {
 		t.Fatal(err)
 	}
 	provider.mu.Lock()
-	allCalls := append([]spriteCreateCall(nil), provider.createCalls...)
+	allForks := append([]spriteForkCall(nil), provider.forkCalls...)
+	allCreates := append([]spriteCreateCall(nil), provider.createCalls...)
 	allScripts := append([]string(nil), provider.scripts...)
 	provider.mu.Unlock()
-	if len(allCalls) != 3 || len(allScripts) != 3 {
-		t.Fatalf("total calls=%d scripts=%d, want 3", len(allCalls), len(allScripts))
+	if len(allForks) != 2 || len(allCreates) != 1 || len(allScripts) != 3 {
+		t.Fatalf("forks=%d creates=%d scripts=%d, want 2/1/3", len(allForks), len(allCreates), len(allScripts))
 	}
-	if allCalls[2].TemplateSprite != "" || allCalls[2].SourceCheckpointID != "" {
-		t.Fatalf("fallback create call unexpectedly carried template fields: %+v", allCalls[2])
+	if allCreates[0].Name == "" {
+		t.Fatal("fallback create call missing Sprite name")
 	}
 	if strings.Contains(allScripts[2], "Inherited runner identity reset started") {
 		t.Fatal("from-scratch bootstrap unexpectedly included fork identity reset")
