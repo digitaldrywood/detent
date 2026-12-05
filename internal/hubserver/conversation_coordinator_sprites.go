@@ -72,7 +72,7 @@ func (s *Service) coordinatorSpritePoolStatus(ctx context.Context, scope hubscop
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"share_idle_capacity": view.ShareIdleCapacity, "runner_setup_declared": declared, "token": secret, "token_validation": validation, "connector_url": connector, "isolation_tier": view.IsolationTier, "isolation_tier_unavailable_reason": view.IsolationTierUnavailableReason, "min_runners": view.MinRunners, "max_runners": view.MaxRunners, "idle_seconds": view.IdleSeconds, "revision": view.Revision, "bootstrap_configured": strings.TrimSpace(view.Bootstrap) != "", "connected_runners": connected, "members": members, "login_guide": "https://github.com/digitaldrywood/detent/blob/develop/docs/sprite-runners.md#6-sign-in-to-your-agents"}, nil
+	return map[string]any{"share_idle_capacity": view.ShareIdleCapacity, "runner_setup_declared": declared, "token": secret, "token_validation": validation, "connector_url": connector, "isolation_tier": view.IsolationTier, "isolation_tier_unavailable_reason": view.IsolationTierUnavailableReason, "min_runners": view.MinRunners, "max_runners": view.MaxRunners, "idle_seconds": view.IdleSeconds, "revision": view.Revision, "bootstrap_configured": strings.TrimSpace(view.Bootstrap) != "", "template_sprite": view.TemplateSprite, "source_checkpoint_id": view.SourceCheckpointID, "connected_runners": connected, "members": members, "login_guide": "https://github.com/digitaldrywood/detent/blob/develop/docs/sprite-runners.md#6-sign-in-to-your-agents"}, nil
 }
 
 func (s *Service) projectRunnerSetupDeclaration(ctx context.Context, scope hubscope.NativeScope) (*bool, error) {

@@ -576,8 +576,8 @@ inspect the runner log if it exits. The bootstrap checkpoint is an installation
 checkpoint. Save the ready checkpoint only after the real task below completes. Restoring with
 `sprite-env checkpoints restore CHECKPOINT_ID` rewinds the same Sprite's files,
 including credentials; it does not renew credentials that have since expired.
-This checkpoint holds the runner identity and logins, so it is for recovering
-this Sprite only, never a reusable setup for another Sprite.
+This checkpoint holds the runner identity and logins, so restoring it directly is for recovering
+this Sprite only. To provision multiple organization pool Sprites from one shared login and toolchain setup, use [Template Sprite checkpoint forking](#10-template-sprite-checkpoint-forking-organization-pools), which resets inherited runner identity and workspaces on every fork before enrolling a fresh runner.
 
 Check **Settings > Runners** for its connection, provider, and project readiness.
 Resolve any remaining policy or authentication requirements before testing wake.
@@ -608,7 +608,59 @@ not verify this loop. A connected runner alone is not proof that it can claim
 and land work. Fly explains Service and task behavior in
 [Keeping a Sprite running](https://docs.fly.io/sprites/keeping-sprites-running).
 
-## 10. Updating, costs, and troubleshooting
+## 10. Template Sprite checkpoint forking (organization pools)
+
+Instead of signing in to `gh`, `codex`, `claude`, and other tools on every newly scaled pool Sprite, an organization owner or admin can maintain one **template Sprite** in the same Fly organization and configure the organization Sprite pool to fork new members from its checkpoint.
+
+### Create and checkpoint a template Sprite
+
+1. Create a dedicated template Sprite in the same Fly organization as your saved Sprites token:
+
+```sh
+SPRITE_ORG='example-org'
+TEMPLATE_SPRITE='example-template-runner'
+sprite create -o "$SPRITE_ORG" "$TEMPLATE_SPRITE"
+sprite console -o "$SPRITE_ORG" -s "$TEMPLATE_SPRITE"
+```
+
+2. Inside the template Sprite, install the standard toolchain (or run your organization's base setup) and complete each required provider and Git sign-in (`codex login --device-auth`, `claude auth login`, `gh auth login`, `gh auth setup-git`, and `git config --global user.name` / `user.email`).
+3. Keep the template Sprite dedicated to checkpointing rather than active job execution. Take a checkpoint and record its ID:
+
+```sh
+sprite-env checkpoints create --comment 'template ready'
+```
+
+4. Exit the template console.
+
+### Configure the organization Sprite pool
+
+Set `template_sprite` (and optionally `source_checkpoint_id` to pin a specific checkpoint) on the organization Sprite pool through `PUT /api/v2/organizations/:organization/sprite-pool` or the `update_sprite_pool` operator tool:
+
+- `template_sprite`: Name of the template Sprite in the same Fly Sprites 2 organization (with a durable disk). Required when `source_checkpoint_id` is set.
+- `source_checkpoint_id`: Optional immutable checkpoint ID on `template_sprite` to fork from. When omitted or empty while `template_sprite` is set, Detent lists checkpoints via `GET https://api.sprites.dev/v1/sprites/{template_sprite}/checkpoints` (`Sprites-Api-Beta: 2026-12-01`), selects the checkpoint with the latest `create_time`, and forks from it via `POST https://api.sprites.dev/v1/sprites/{template_sprite}/fork` (`{"id": "<checkpoint_id>", "new_sprite_name": "<member_name>"}`) per the [Sprites 2 overview](https://docs.fly.io/sprites/sprites-2/overview) and [Sprites 2 OpenAPI specification](https://api.sprites.dev/openapi.json?version=beta-2026-12-01). Detent reads the returned `application/x-ndjson` stream to completion and fails provisioning if an `{"type": "error"}` event arrives or no matching `{"type": "fork"}` event is observed.
+
+Behavior when updating pool settings:
+
+- Omitting `template_sprite` and `source_checkpoint_id` on later pool updates preserves the saved values.
+- Setting `template_sprite` to `""` disables forking, clears `source_checkpoint_id`, and restores default from-scratch Sprite provisioning.
+- When no `template_sprite` is configured, Detent provisions fresh Sprites from scratch using the standard bootstrap flow.
+
+### Refresh the template checkpoint
+
+When provider logins expire or you want to update base tools:
+
+1. Open `sprite console -o "$SPRITE_ORG" -s "$TEMPLATE_SPRITE"`.
+2. Update tools or re-authenticate (`codex login status`, `claude auth status`, `gh auth status`).
+3. Create a new checkpoint with `sprite-env checkpoints create --comment 'template refreshed'`.
+4. If you pinned `source_checkpoint_id`, update the organization Sprite pool with the new checkpoint ID. Newly provisioned pool members fork from the updated checkpoint.
+
+### Security and credential boundary
+
+- **Fresh per-runner Detent identity (INV-17):** Every forked Sprite receives its own single-use enrollment token and unique Detent runner identity. Keep the template Sprite unregistered (or using the default Detent runner config and workspace paths); before enrolling a forked Sprite, Detent's fork bootstrap stops any inherited `detent-runner` Service, removes inherited `~/.config/detent-runner/identity.json`, `~/.config/detent-runner/global.yaml`, `~/.config/detent-runner/detent.log`, `~/.local/lib/detent-sprite-runner/start`, and clears stale workspace and worktree directories (`~/detent-runner` and `/tmp/detent-runner/work`). Forked Sprites never reuse the template Sprite's runner identity, credentials, lease tokens, or worktrees.
+- **Shared operator logins stay organization-scoped:** Provider and Git credentials stored in the template checkpoint are inherited by every pool member forked from that checkpoint. Use a dedicated Fly organization and least-privilege accounts matching the organization pool's project access, and never share a template Sprite across organizations.
+- **Token scoping:** The Hub uses the organization's validated `FlyV1` / Sprites token for every fork request, preserving organization scoping.
+
+## 11. Updating, costs, and troubleshooting
 
 ### Updating
 

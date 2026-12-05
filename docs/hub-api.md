@@ -313,7 +313,10 @@ Hosted organizations expose `GET` and `PUT`
 There is one pool for all current and future projects; writes require owner/admin authority and the current
 `revision` (zero for initial configuration). Settings are `min_runners` (default
 zero), `max_runners` (default zero, disabled; at least the floor), `idle_seconds` (default
-300; range 30–86400), and `bootstrap`. Enabling requires nonempty customer
+300; range 30–86400), `bootstrap`, and optional `template_sprite` and `source_checkpoint_id`
+for Sprites 2 checkpoint forking (`source_checkpoint_id` requires `template_sprite`;
+omitting them on updates preserves saved values, and setting `template_sprite` to `""`
+clears both and restores from-scratch provisioning). Enabling requires nonempty customer
 bootstrap steps, hosted configuration and the organization secret store.
 The response includes current settings, every active member and the most recent
 20 deleted members, with lifecycle state, ordinary runner ID and last safe

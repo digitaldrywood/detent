@@ -78,3 +78,114 @@ func TestSpritePoolBootstrapShell(t *testing.T) {
 		})
 	}
 }
+
+func TestSpritePoolForkBootstrapShell(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	localWork := filepath.Join(t.TempDir(), "local-work")
+
+	staleFiles := []string{
+		filepath.Join(root, ".config", "detent-runner", "identity.json"),
+		filepath.Join(root, ".config", "detent-runner", "global.yaml"),
+		filepath.Join(root, ".config", "detent-runner", "detent.log"),
+		filepath.Join(root, ".local", "lib", "detent-sprite-runner", "start"),
+		filepath.Join(root, "detent-runner", "prj_stale", ".detent", "workspaces", "stale-wt", "dirty.txt"),
+		filepath.Join(localWork, "prj_stale", ".detent", "workspaces", "stale-wt", "dirty.txt"),
+	}
+	for _, path := range staleFiles {
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("inherited-template-state"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	preservedAuth := []string{
+		filepath.Join(root, ".config", "gh", "hosts.yml"),
+		filepath.Join(root, ".claude", "credentials.json"),
+		filepath.Join(root, ".codex", "auth.json"),
+	}
+	for _, path := range preservedAuth {
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("operator-login"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	stopMarker := filepath.Join(root, "sprite-env-stopped")
+	spriteEnv := "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" > " + ShellQuote(stopMarker) + "\n"
+	if err := os.WriteFile(filepath.Join(root, "sprite-env"), []byte(spriteEnv), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	installer := filepath.Join(root, "installer")
+	installerScript := `#!/usr/bin/env bash
+set -euo pipefail
+IFS= read -r cmd
+if [[ -e "$HOME/.config/detent-runner/identity.json" || -e "$HOME/.config/detent-runner/global.yaml" ]]; then
+  printf 'inherited runner identity was not removed before installer ran\n' >&2
+  exit 91
+fi
+if [[ -e "$HOME/detent-runner/prj_stale" || -e "$DETENT_LOCAL_WORKSPACE_ROOT/prj_stale" ]]; then
+  printf 'stale worktrees were not cleared before installer ran\n' >&2
+  exit 92
+fi
+if [[ "$cmd" != "enrollment-secret" ]]; then
+  printf 'unexpected enrollment command\n' >&2
+  exit 93
+fi
+`
+	if err := os.WriteFile(installer, []byte(installerScript), 0700); err != nil {
+		t.Fatal(err)
+	}
+	curl := "#!/usr/bin/env bash\nwhile [[ $1 != --output ]]; do shift; done\ncp -- \"$FIXTURE_INSTALLER\" \"$2\"\n"
+	if err := os.WriteFile(filepath.Join(root, "curl"), []byte(curl), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	script := ForkBootstrapScript("org_example", "https://example.com", "", "enrollment-secret", "v0.1.0")
+	cmd := exec.CommandContext(t.Context(), "bash", "-s")
+	cmd.Env = append(os.Environ(),
+		"HOME="+root,
+		"PATH="+root+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"FIXTURE_INSTALLER="+installer,
+		"DETENT_LOCAL_WORKSPACE_ROOT="+localWork,
+	)
+	cmd.Stdin = strings.NewReader(script)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("fork bootstrap failed: %v\noutput=%s", err, output)
+	}
+	if strings.Contains(string(output), "enrollment-secret") {
+		t.Fatal("fork bootstrap exposed enrollment secret")
+	}
+	for _, path := range staleFiles {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("stale template file %s still exists (err=%v)", path, err)
+		}
+	}
+	for _, path := range preservedAuth {
+		data, err := os.ReadFile(path)
+		if err != nil || string(data) != "operator-login" {
+			t.Fatalf("preserved auth file %s lost or modified: %q err=%v", path, string(data), err)
+		}
+	}
+	stopped, err := os.ReadFile(stopMarker)
+	if err != nil || !strings.Contains(string(stopped), "/v1/services/detent-runner/stop") {
+		t.Fatalf("expected sprite-env stop call, got %q err=%v", string(stopped), err)
+	}
+	var log strings.Builder
+	for _, line := range strings.Split(string(output), "\n") {
+		if safe := BootstrapDiagnostic(line); safe != "" {
+			log.WriteString(safe + "\n")
+		}
+	}
+	for _, want := range []string{"Inherited runner identity reset started", "Inherited runner identity reset completed", "Runner bootstrap completed"} {
+		if !strings.Contains(log.String(), want) {
+			t.Fatalf("diagnostic log missing %q:\n%s", want, log.String())
+		}
+	}
+}
