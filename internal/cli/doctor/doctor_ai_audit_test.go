@@ -12,7 +12,7 @@ func TestCheckHarnessHygieneDetectsLoopDirectivesAndMissingBackend(t *testing.T)
 	t.Parallel()
 	cfg := workflowconfig.Default()
 	cfg.Agents.ModelSelection = workflowconfig.ResolveModelSelection(workflowconfig.ModelSelection{
-		Preset: new("sol_first"),
+		Enabled: new(true),
 		Stages: map[string]workflowconfig.ModelSelectionStage{
 			"review": {Backend: new(workflowconfig.AgentBackendAntigravity), Model: new("gemini-4-neon")},
 		},

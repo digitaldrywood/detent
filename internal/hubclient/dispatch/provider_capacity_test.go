@@ -362,12 +362,13 @@ func testProviderSchedulerEndToEnd(t *testing.T, unavailable string) {
 	}
 	backend, launches := providerWorkspaceWrapper(t)
 	cfg := config.Default()
-	cfg.Agents.ModelSelection.Preset = new("sol_first")
-	modelUnavailable := "fallback"
-	if unavailable == "fail" {
-		modelUnavailable = "fail"
+	cfg.Agents.ModelSelection = config.ModelSelection{
+		Enabled: new(true),
+		Stages: map[string]config.ModelSelectionStage{
+			runner.RoleCode:   {Model: new("gpt-5.6-sol"), Effort: new("medium")},
+			runner.RoleRework: {Model: new("gpt-5.6-sol"), Effort: new("medium")},
+		},
 	}
-	cfg.Agents.ModelSelection.Unavailable = &modelUnavailable
 	localRunner, err := runner.NewRunner(runner.Dependencies{ProcessSource: emptyProcessSource, Workflow: config.Workflow{Config: cfg}, Workspace: &providerPreviewWorkspace{}, AgentBackend: backend})
 	if err != nil {
 		t.Fatal(err)
