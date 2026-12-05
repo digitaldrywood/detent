@@ -535,7 +535,15 @@ func testLocalWorkerScenario(t *testing.T, scenario string) {
 		t.Fatal(err)
 	}
 	t.Setenv("HOME", home)
-	t.Setenv("DETENT_TEST_REQUIRE_PIN_ROOT", filepath.Join(home, ".detent-worker-scratch", "execution"))
+	pinRoot := filepath.Join(home, ".detent-worker-scratch", "execution")
+	t.Setenv("DETENT_TEST_REQUIRE_PIN_ROOT", pinRoot)
+	t.Cleanup(func() {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), time.Minute)
+		defer cancel()
+		if err := workspace.CleanupScratchVolumes(cleanup, pinRoot); err != nil {
+			t.Error(err)
+		}
+	})
 	workflow.Config.Workspace.Root = testenv.TempDir(t)
 	descriptor := workflow.Config.Policy
 	artifacts, publish, cacheRoot := localWorkerArtifacts(t)
