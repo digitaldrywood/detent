@@ -16,7 +16,6 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/agentidentity"
 	"github.com/digitaldrywood/detent/internal/connector"
-	"github.com/digitaldrywood/detent/internal/coordination"
 	"github.com/digitaldrywood/detent/internal/scheduler"
 	"github.com/digitaldrywood/detent/internal/store"
 )
@@ -88,7 +87,7 @@ type runtimeFixtureAttempts struct {
 
 type runtimeFixtureLaneWrite struct {
 	project string
-	write   coordination.LaneWrite
+	write   store.LaneWrite
 	result  string
 	origin  string
 	kind    string
@@ -608,15 +607,15 @@ func (f *runtimeFixture) LatestIssueAgentResumeState(ctx context.Context, identi
 
 func (f *runtimeFixture) LaneWriteLock() sync.Locker { return &f.ledger.lock }
 
-func (f *runtimeFixture) PrepareLaneWrite(ctx context.Context, project string, write coordination.LaneWrite) (coordination.LaneWrite, error) {
+func (f *runtimeFixture) PrepareLaneWrite(ctx context.Context, project string, write store.LaneWrite) (store.LaneWrite, error) {
 	if err := ctx.Err(); err != nil {
-		return coordination.LaneWrite{}, err
+		return store.LaneWrite{}, err
 	}
 	if strings.TrimSpace(project) == "" || strings.TrimSpace(write.Issue) == "" || strings.TrimSpace(write.To) == "" || strings.TrimSpace(write.Reason) == "" {
-		return coordination.LaneWrite{}, errors.New("lane write project, issue, target and reason are required")
+		return store.LaneWrite{}, errors.New("lane write project, issue, target and reason are required")
 	}
 	if write.WrittenAt.IsZero() {
-		return coordination.LaneWrite{}, errors.New("written_at is required")
+		return store.LaneWrite{}, errors.New("written_at is required")
 	}
 	f.ledger.mu.Lock()
 	defer f.ledger.mu.Unlock()
@@ -668,9 +667,9 @@ func (f *runtimeFixture) RecordLaneWriteAction(ctx context.Context, token uint64
 	return nil
 }
 
-func (f *runtimeFixture) LatestLaneWrite(ctx context.Context, issue store.IssueIdentity) (coordination.LaneWrite, string, error) {
+func (f *runtimeFixture) LatestLaneWrite(ctx context.Context, issue store.IssueIdentity) (store.LaneWrite, string, error) {
 	if err := ctx.Err(); err != nil {
-		return coordination.LaneWrite{}, "", err
+		return store.LaneWrite{}, "", err
 	}
 	f.ledger.mu.Lock()
 	defer f.ledger.mu.Unlock()
@@ -679,7 +678,7 @@ func (f *runtimeFixture) LatestLaneWrite(ctx context.Context, issue store.IssueI
 			return write.write, write.result, nil
 		}
 	}
-	return coordination.LaneWrite{}, "", store.ErrNotFound
+	return store.LaneWrite{}, "", store.ErrNotFound
 }
 
 func (f *runtimeFixture) LaneObservation(ctx context.Context, issue store.IssueIdentity) (store.LaneObservation, error) {

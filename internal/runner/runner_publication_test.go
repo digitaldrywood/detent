@@ -196,7 +196,7 @@ func TestRunAgentTurnFailsForUnrecoveredDeliverableCommandError(t *testing.T) {
 func TestAgentRunProgressUsesStreamedCommandErrorInsteadOfCommandPayload(t *testing.T) {
 	t.Parallel()
 
-	progress := newAgentRunProgress(runtimeoutput.Policy{}, "", "", 0, "", 0)
+	progress := newAgentRunProgress(runtimeoutput.Policy{}, "", 0)
 	command := "git push origin HEAD\n" + strings.Repeat("workspace instructions must not be logged ", 300)
 	progress.apply(AgentUpdate{
 		Type:   AgentUpdateToolStarted,
@@ -241,7 +241,7 @@ func TestAgentRunProgressClassifiesPullRequestApprovalDecline(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			progress := newAgentRunProgress(runtimeoutput.Policy{}, "", "", 0, "", 0)
+			progress := newAgentRunProgress(runtimeoutput.Policy{}, "", 0)
 			eventAt := time.Now()
 			progress.apply(AgentUpdate{
 				Type:   AgentUpdateToolStarted,
@@ -287,7 +287,7 @@ func TestAgentRunProgressClassifiesPullRequestApprovalDecline(t *testing.T) {
 func TestAgentRunProgressExcludesAuxiliaryTurnsFromRootAccounting(t *testing.T) {
 	t.Parallel()
 
-	progress := newAgentRunProgress(runtimeoutput.Policy{}, "", "", 0, "", 0)
+	progress := newAgentRunProgress(runtimeoutput.Policy{}, "", 0)
 	eventAt := time.Now()
 	progress.apply(AgentUpdate{
 		Type:     AgentUpdateTurnStarted,
@@ -1035,7 +1035,7 @@ func TestAgentRunProgressRetainsLastCommand(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			progress := newAgentRunProgress(runtimeoutput.Policy{}, "", "", 0, "", 0)
+			progress := newAgentRunProgress(runtimeoutput.Policy{}, "", 0)
 			for _, update := range tt.updates {
 				progress.apply(update, time.Now())
 			}

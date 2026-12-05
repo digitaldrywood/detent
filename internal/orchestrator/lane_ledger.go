@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/connector"
-	"github.com/digitaldrywood/detent/internal/coordination"
 	"github.com/digitaldrywood/detent/internal/provenance"
 	runpkg "github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/store"
@@ -91,7 +90,7 @@ func (o *Orchestrator) writeTrackerLane(ctx context.Context, issueID, target str
 	return o.connector.UpdateIssueState(ctx, issueID, target)
 }
 
-func (o *Orchestrator) prepareLaneWrite(ctx context.Context, issue connector.Issue, target, reason string, at time.Time) (coordination.LaneWrite, error) {
+func (o *Orchestrator) prepareLaneWrite(ctx context.Context, issue connector.Issue, target, reason string, at time.Time) (store.LaneWrite, error) {
 	if at.IsZero() {
 		at = o.clockNow().UTC()
 	}
@@ -100,19 +99,19 @@ func (o *Orchestrator) prepareLaneWrite(ctx context.Context, issue connector.Iss
 			o.laneLedger = ledger
 		}
 	}
-	write := coordination.LaneWrite{Issue: issue.ID, From: issue.State, To: target, Reason: reason, WrittenAt: at}
+	write := store.LaneWrite{Issue: issue.ID, From: issue.State, To: target, Reason: reason, WrittenAt: at}
 	if o.laneLedger != nil {
 		var err error
 		write, err = o.laneLedger.PrepareLaneWrite(ctx, o.workflowMetricsProjectID(), write)
 		if err != nil {
-			return coordination.LaneWrite{}, err
+			return store.LaneWrite{}, err
 		}
 	} else {
 		write.InstanceIdentity = "local"
 		write.FenceToken = o.laneWrites[issue.ID].FenceToken + 1
 	}
 	if o.laneWrites == nil {
-		o.laneWrites = make(map[string]coordination.LaneWrite)
+		o.laneWrites = make(map[string]store.LaneWrite)
 		o.laneWriteResults = make(map[string]string)
 	}
 	o.laneWrites[issue.ID] = write
@@ -120,7 +119,7 @@ func (o *Orchestrator) prepareLaneWrite(ctx context.Context, issue connector.Iss
 	return write, nil
 }
 
-func (o *Orchestrator) resolveLaneWrite(ctx context.Context, write coordination.LaneWrite, result string) error {
+func (o *Orchestrator) resolveLaneWrite(ctx context.Context, write store.LaneWrite, result string) error {
 	o.laneWriteResults[write.Issue] = result
 	if o.laneLedger == nil {
 		return nil

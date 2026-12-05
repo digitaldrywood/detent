@@ -13,7 +13,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/activity"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
-	"github.com/digitaldrywood/detent/internal/coordination"
 	"github.com/digitaldrywood/detent/internal/efficiency"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/hostpressure"
@@ -271,7 +270,7 @@ type Orchestrator struct {
 	workflowMetrics     WorkflowMetricsRecorder
 	laneLedger          store.LaneLedgerStore
 	laneWriteMu         sync.Mutex
-	laneWrites          map[string]coordination.LaneWrite
+	laneWrites          map[string]store.LaneWrite
 	laneWriteResults    map[string]string
 	laneWriteOrigin     string
 	laneWriteAction     string

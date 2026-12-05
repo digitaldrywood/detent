@@ -51,7 +51,7 @@ func TestValidationToolOutputReachesUsageTelemetry(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			progress := newAgentRunProgress(runtimeoutput.Policy{}, "", "", 0, "", 0)
+			progress := newAgentRunProgress(runtimeoutput.Policy{}, "", 0)
 			at := time.Now()
 			progress.apply(AgentUpdate{Type: AgentUpdateMessageDelta, ItemID: "prose", Delta: "implementing"}, at)
 			for _, update := range tt.updates {

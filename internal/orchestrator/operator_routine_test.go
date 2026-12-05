@@ -10,7 +10,6 @@ import (
 
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
-	"github.com/digitaldrywood/detent/internal/coordination"
 	"github.com/digitaldrywood/detent/internal/store"
 )
 
@@ -20,12 +19,12 @@ type recordingLaneLedger struct {
 }
 
 func (l *recordingLaneLedger) LaneWriteLock() sync.Locker { return &l.mu }
-func (l *recordingLaneLedger) PrepareLaneWrite(_ context.Context, _ string, write coordination.LaneWrite) (coordination.LaneWrite, error) {
+func (l *recordingLaneLedger) PrepareLaneWrite(_ context.Context, _ string, write store.LaneWrite) (store.LaneWrite, error) {
 	return write, nil
 }
 func (l *recordingLaneLedger) ResolveLaneWrite(context.Context, uint64, string) error { return nil }
-func (l *recordingLaneLedger) LatestLaneWrite(context.Context, store.IssueIdentity) (coordination.LaneWrite, string, error) {
-	return coordination.LaneWrite{}, "", store.ErrNotFound
+func (l *recordingLaneLedger) LatestLaneWrite(context.Context, store.IssueIdentity) (store.LaneWrite, string, error) {
+	return store.LaneWrite{}, "", store.ErrNotFound
 }
 func (l *recordingLaneLedger) LaneObservation(context.Context, store.IssueIdentity) (store.LaneObservation, error) {
 	return store.LaneObservation{}, store.ErrNotFound
@@ -68,10 +67,10 @@ func TestRunOperatorActionStampsAppliedLaneWrites(t *testing.T) {
 	ran := false
 	orch.runOperatorAction(workflowconfig.OperatorActionRestoreStuckMerging, func() map[string]struct{} {
 		ran = true
-		if err := orch.resolveLaneWrite(t.Context(), coordination.LaneWrite{Issue: "i", FenceToken: 7}, "applied"); err != nil {
+		if err := orch.resolveLaneWrite(t.Context(), store.LaneWrite{Issue: "i", FenceToken: 7}, "applied"); err != nil {
 			t.Fatal(err)
 		}
-		if err := orch.resolveLaneWrite(t.Context(), coordination.LaneWrite{Issue: "j", FenceToken: 8}, "failed"); err != nil {
+		if err := orch.resolveLaneWrite(t.Context(), store.LaneWrite{Issue: "j", FenceToken: 8}, "failed"); err != nil {
 			t.Fatal(err)
 		}
 		return nil
@@ -82,7 +81,7 @@ func TestRunOperatorActionStampsAppliedLaneWrites(t *testing.T) {
 	if orch.laneWriteOrigin != "" || orch.laneWriteAction != "" {
 		t.Fatalf("origin not cleared: %q/%q", orch.laneWriteOrigin, orch.laneWriteAction)
 	}
-	if err := orch.resolveLaneWrite(t.Context(), coordination.LaneWrite{Issue: "k", FenceToken: 9}, "applied"); err != nil || len(ledger.actions) != 1 {
+	if err := orch.resolveLaneWrite(t.Context(), store.LaneWrite{Issue: "k", FenceToken: 9}, "applied"); err != nil || len(ledger.actions) != 1 {
 		t.Fatalf("write outside the routine was stamped: %v %v", err, ledger.actions)
 	}
 	orch.runOperatorAction(workflowconfig.OperatorActionMergeWhenWedged, func() map[string]struct{} {

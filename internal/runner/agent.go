@@ -1112,9 +1112,6 @@ func (r *Runner) runAgentTurn(
 	}
 	progress := newAgentRunProgress(
 		runtimeoutput.Policy{MaxBytes: agentConfig.OutputTruncation.MaxBytes},
-		ciTriggerLabel,
-		strings.TrimSpace(runRequest.Issue.PRRepository),
-		ciTriggerPullRequestNumber(runRequest.Issue),
 		runRequest.deliverableRecoveryBranch,
 		runRequest.sessionTurnOffset,
 	)
@@ -4343,7 +4340,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 	checkStartedAttrs = append(checkStartedAttrs, runtimeIdentityLogAttrs(runtimeIdentity)...)
 	r.logWorkerEvent(req.Issue, "worker_check_started", checkStartedAttrs...)
 	runResult := RunResult{FinalState: FinalStateCompleted, RuntimeIdentity: runtimeIdentity}
-	progress := newAgentRunProgress(runtimeoutput.Policy{MaxBytes: workflow.Config.Agent.OutputTruncation.MaxBytes}, "", "", 0, "", 0)
+	progress := newAgentRunProgress(runtimeoutput.Policy{MaxBytes: workflow.Config.Agent.OutputTruncation.MaxBytes}, "", 0)
 	eventAt := r.now()
 	progress.apply(AgentUpdate{Type: AgentUpdateRuntimeIdentity, RuntimeIdentity: runtimeIdentity}, eventAt)
 	if err := r.publishRunUpdate(sessionCtx, runReq, info, workspaceIssue, progress, runResult, eventAt, runStartedAt, sessionID, false, false); err != nil {
@@ -5612,7 +5609,7 @@ type agentRunProgress struct {
 	turnOffset                int
 }
 
-func newAgentRunProgress(outputPolicy runtimeoutput.Policy, _ string, _ string, _ int, deliverableRecoveryBranch string, turnOffset int) *agentRunProgress {
+func newAgentRunProgress(outputPolicy runtimeoutput.Policy, deliverableRecoveryBranch string, turnOffset int) *agentRunProgress {
 	return &agentRunProgress{
 		turnIDs:                   map[string]struct{}{},
 		messages:                  map[string]*runtimeoutput.Buffer{},

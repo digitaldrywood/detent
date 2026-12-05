@@ -4,15 +4,23 @@ import (
 	"context"
 	"sync"
 	"time"
-
-	"github.com/digitaldrywood/detent/internal/coordination"
 )
+
+type LaneWrite struct {
+	InstanceIdentity string    `json:"instance_identity"`
+	Issue            string    `json:"issue"`
+	From             string    `json:"from"`
+	To               string    `json:"to"`
+	Reason           string    `json:"reason"`
+	FenceToken       uint64    `json:"fence_token"`
+	WrittenAt        time.Time `json:"written_at"`
+}
 
 type LaneLedgerStore interface {
 	LaneWriteLock() sync.Locker
-	PrepareLaneWrite(context.Context, string, coordination.LaneWrite) (coordination.LaneWrite, error)
+	PrepareLaneWrite(context.Context, string, LaneWrite) (LaneWrite, error)
 	ResolveLaneWrite(context.Context, uint64, string) error
-	LatestLaneWrite(context.Context, IssueIdentity) (coordination.LaneWrite, string, error)
+	LatestLaneWrite(context.Context, IssueIdentity) (LaneWrite, string, error)
 	LaneObservation(context.Context, IssueIdentity) (LaneObservation, error)
 	SaveLaneObservation(context.Context, IssueIdentity, LaneObservation) error
 }
