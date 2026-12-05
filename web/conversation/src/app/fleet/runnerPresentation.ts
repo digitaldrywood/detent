@@ -1,5 +1,8 @@
 import type { FleetRunner, SpritePool } from "../../contracts/account.ts";
 
+export const RUNNER_LIST_HEADER_GRID_CLASSNAME = "hidden grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)_minmax(0,1.4fr)_minmax(0,1fr)_7rem] gap-4 border-b border-border/50 px-4 py-3 text-xs text-muted-foreground @[48rem]/runner-list:grid";
+export const RUNNER_LIST_ROW_GRID_CLASSNAME = "grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-3 px-4 py-3 @[48rem]/runner-list:grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)_minmax(0,1.4fr)_minmax(0,1fr)_7rem] @[48rem]/runner-list:gap-4";
+
 export type SpritePoolMember = (typeof SpritePool.Type)["members"][number];
 
 export type SpriteStatusBadgeVariant = "success" | "warning" | "secondary" | "info" | "error" | "outline";
@@ -53,7 +56,9 @@ export function spriteStatusBadge(runner?: FleetRunner, member?: SpritePoolMembe
   if (member?.state === "provisioning") return { label: "Provisioning", variant: "info" };
   if (member?.state === "draining") return { label: "Draining", variant: "warning" };
   if (member?.state === "deleting") return { label: "Deleting", variant: "secondary" };
-  if (member?.state === "active" || member?.state === "enrolled") return { label: "Online", variant: "success" };
+  if (member?.state === "active" || member?.state === "enrolled") {
+    return member.runner_id === "" ? { label: "Provisioning", variant: "outline" } : { label: "Offline", variant: "outline" };
+  }
   return { label: "Provisioning", variant: "outline" };
 }
 
