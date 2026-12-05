@@ -1,3 +1,4 @@
+import type { RunnerStatusDotTone } from "../../components/RunnerStatusDot.tsx";
 import type { FleetRunner, SpritePool } from "../../contracts/account.ts";
 
 export const RUNNER_LIST_HEADER_GRID_CLASSNAME = "hidden grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)_minmax(0,1.4fr)_minmax(0,1fr)_7rem] gap-4 border-b border-border/50 px-4 py-3 text-xs text-muted-foreground @[48rem]/runner-list:grid";
@@ -10,6 +11,12 @@ export type SpriteStatusBadgeVariant = "success" | "warning" | "secondary" | "in
 export interface SpriteStatusBadge {
   readonly label: string;
   readonly variant: SpriteStatusBadgeVariant;
+}
+
+export function spriteBadgeDotTone(variant: SpriteStatusBadgeVariant): RunnerStatusDotTone {
+  return variant === "success" || variant === "warning" || variant === "error" || variant === "info"
+    ? variant
+    : "muted";
 }
 
 export function runnerUpdateFailed(runner: FleetRunner): boolean {

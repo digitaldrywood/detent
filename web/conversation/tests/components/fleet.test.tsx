@@ -461,7 +461,10 @@ describe("runner rows", () => {
     );
 
     const spritesSection = within(screen.getByTestId("fly-sprites-section"));
-    expect(within(spritesSection.getByTestId("host-card")).getByText("Awaiting login")).toBeTruthy();
+    const matchedCard = within(spritesSection.getByTestId("host-card"));
+    expect(matchedCard.getByText("Awaiting login")).toBeTruthy();
+    expect(matchedCard.getByRole("img", { name: "Awaiting login" })).toBeTruthy();
+    expect(matchedCard.queryByRole("img", { name: "Healthy" })).toBeNull();
     const absentRow = within(spritesSection.getByTestId("sprite-member-row"));
     expect(absentRow.getByText("Offline")).toBeTruthy();
     expect(absentRow.queryByText("Online")).toBeNull();
