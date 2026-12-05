@@ -15,6 +15,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/agentidentity"
 	"github.com/digitaldrywood/detent/internal/backendcapacity"
 	"github.com/digitaldrywood/detent/internal/procgroup"
+	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/sessiontimeout"
 )
@@ -277,8 +278,20 @@ type Model struct {
 
 type Account struct {
 	Type               string
+	Email              string
 	PlanType           string
+	WorkspaceName      string
 	RequiresOpenAIAuth bool
+}
+
+func (a Account) Identity() string {
+	if a.Type == "" && a.Email == "" && a.WorkspaceName == "" && a.RequiresOpenAIAuth {
+		return providercapacity.AccountIdentityUnauthenticated
+	}
+	if email := providercapacity.SanitizeAccountIdentity(a.Email); email != "" {
+		return email
+	}
+	return providercapacity.SanitizeAccountIdentity(a.WorkspaceName)
 }
 
 func (a Account) SubscriptionBased() bool {
@@ -754,6 +767,52 @@ func (s *AppServer) ReadCapacity(ctx context.Context) (observation runner.Capaci
 	return observation, nil
 }
 
+func (s *AppServer) ProviderStatus(ctx context.Context) (status runner.AgentProviderStatus, err error) {
+	ctx = contextOrBackground(ctx)
+	transport, err := s.transportFactory.NewTransport(ctx)
+	if err != nil {
+		return status, fmt.Errorf("start codex app-server transport: %w", err)
+	}
+	defer func() {
+		err = errors.Join(err, closeTransport(ctx, transport, s.readTimeout))
+	}()
+	if err := s.initialize(ctx, transport, nil); err != nil {
+		return status, err
+	}
+	account, err := s.account(ctx, transport)
+	if err != nil {
+		return status, err
+	}
+	status.Billing = account.BillingBasis()
+	status.AccountIdentity = account.Identity()
+	if !account.SubscriptionBased() {
+		return status, nil
+	}
+	if err := sendRequest(ctx, transport, rateLimitsReadRequestID, "account/rateLimits/read", nil); err != nil {
+		return status, nil
+	}
+	result, err := s.awaitResponse(ctx, transport, rateLimitsReadRequestID, "", nil, nil, nil)
+	if err != nil {
+		return status, nil
+	}
+	var response struct {
+		RateLimits          *rateLimitSnapshotPayload           `json:"rateLimits"`
+		RateLimitsByLimitID map[string]rateLimitSnapshotPayload `json:"rateLimitsByLimitId"`
+	}
+	if err := json.Unmarshal(result, &response); err != nil {
+		return status, nil
+	}
+	if limits, ok := response.RateLimitsByLimitID["codex"]; ok {
+		response.RateLimits = &limits
+	} else if len(response.RateLimitsByLimitID) > 0 || (response.RateLimits != nil && response.RateLimits.LimitID != "" && response.RateLimits.LimitID != "codex") {
+		return status, nil
+	}
+	if response.RateLimits != nil {
+		status.RateLimits = rateLimitsFromCodex(response.RateLimits.snapshot())
+	}
+	return status, nil
+}
+
 func (s *AppServer) account(ctx context.Context, transport Transport) (account Account, err error) {
 	if err := sendRequest(ctx, transport, accountReadRequestID, "account/read", map[string]any{"refreshToken": false}); err != nil {
 		return Account{}, err
@@ -764,8 +823,10 @@ func (s *AppServer) account(ctx context.Context, transport Transport) (account A
 	}
 	var response struct {
 		Account *struct {
-			Type     string `json:"type"`
-			PlanType string `json:"planType"`
+			Type          string `json:"type"`
+			Email         string `json:"email"`
+			PlanType      string `json:"planType"`
+			WorkspaceName string `json:"workspaceName"`
 		} `json:"account"`
 		RequiresOpenAIAuth bool `json:"requiresOpenaiAuth"`
 	}
@@ -775,7 +836,9 @@ func (s *AppServer) account(ctx context.Context, transport Transport) (account A
 	account.RequiresOpenAIAuth = response.RequiresOpenAIAuth
 	if response.Account != nil {
 		account.Type = strings.TrimSpace(response.Account.Type)
+		account.Email = strings.TrimSpace(response.Account.Email)
 		account.PlanType = strings.TrimSpace(response.Account.PlanType)
+		account.WorkspaceName = strings.TrimSpace(response.Account.WorkspaceName)
 	}
 	return account, nil
 }
