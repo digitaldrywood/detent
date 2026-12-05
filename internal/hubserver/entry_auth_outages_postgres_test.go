@@ -119,9 +119,12 @@ func TestPostgresEntryMembershipOutages(t *testing.T) {
 					{"denied", accessstore.ErrDenied, http.StatusForbidden},
 				} {
 					t.Run(org+"/"+route+"/"+stage+"/"+fault.name, func(t *testing.T) {
-						service.config.AccessRepository = entryAuthFaultRepository{Repository: repository, stage: stage, err: fault.err}
-						defer func() { service.config.AccessRepository = repository }()
-						response := f.request(t, org, "/internal/v1/keys/"+route, `{}`, nil)
+						wrapped := cloneServiceWithConfig(t, service, func(cfg *Config) {
+							cfg.AccessRepository = entryAuthFaultRepository{Repository: repository, stage: stage, err: fault.err}
+						})
+						wrappedFixture := f
+						wrappedFixture.services = map[string]*Service{org: wrapped}
+						response := wrappedFixture.request(t, org, "/internal/v1/keys/"+route, `{}`, nil)
 						requireEntryAuthResponse(t, response.Code, response.Body.String(), fault.want)
 					})
 				}
@@ -174,7 +177,6 @@ func TestPostgresOwnerBootstrapOutages(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		service.config.Hosted.Provider = provider
 		for _, test := range []struct {
 			name, stage, role string
 			err               error
@@ -190,20 +192,25 @@ func TestPostgresOwnerBootstrapOutages(t *testing.T) {
 			{"owner", "", "owner", nil, http.StatusNoContent},
 		} {
 			t.Run(org+"/"+test.name, func(t *testing.T) {
-				service.config.AccessRepository = entryAuthFaultRepository{Repository: repository, stage: test.stage, err: test.err}
-				defer func() { service.config.AccessRepository = repository }()
 				tenantRepository := service.config.TenantRepository
-				if test.stage == "write" {
-					service.config.TenantRepository = entryAuthFaultRepository{Repository: tenantRepository, stage: test.stage, err: test.err}
-					defer func() { service.config.TenantRepository = tenantRepository }()
-				}
+				wrapped := cloneServiceWithConfig(t, service, func(cfg *Config) {
+					cfg.AccessRepository = entryAuthFaultRepository{Repository: repository, stage: test.stage, err: test.err}
+					if test.stage == "write" {
+						cfg.TenantRepository = entryAuthFaultRepository{Repository: tenantRepository, stage: test.stage, err: test.err}
+					}
+					hosted := *cfg.Hosted
+					hosted.Provider = provider
+					cfg.Hosted = &hosted
+				})
+				wrappedFixture := f
+				wrappedFixture.services = map[string]*Service{org: wrapped}
 				provider.membershipErr = nil
 				if test.stage == "provider" {
 					provider.membershipErr = test.err
 				}
 				member.Role.Slug = test.role
 				provider.members[member.ID] = member
-				response := f.request(t, org, "/internal/v1/owner/bootstrap", `{"organization_name":"Example"}`, func(c *cloudassert.Claims) { c.Subject = org + "_owner" })
+				response := wrappedFixture.request(t, org, "/internal/v1/owner/bootstrap", `{"organization_name":"Example"}`, func(c *cloudassert.Claims) { c.Subject = org + "_owner" })
 				requireEntryAuthResponse(t, response.Code, response.Body.String(), test.want)
 			})
 		}

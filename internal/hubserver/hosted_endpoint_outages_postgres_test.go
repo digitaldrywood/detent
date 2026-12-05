@@ -71,7 +71,6 @@ func TestPostgresHostedMemberProviderOutages(t *testing.T) {
 	for org, service := range f.services {
 		t.Run(org+"/browser membership lookup", func(t *testing.T) {
 			repository := service.config.AccessRepository
-			defer func() { service.config.AccessRepository = repository }()
 			path := "/api/v2/organizations/" + org + "/api-keys"
 			for _, test := range []struct {
 				err  error
@@ -80,13 +79,23 @@ func TestPostgresHostedMemberProviderOutages(t *testing.T) {
 				{errors.Join(errors.New("private-outage-sentinel"), tenantauth.ErrUnavailable, accessstore.ErrDenied), http.StatusServiceUnavailable},
 				{corestore.ErrNotFound, http.StatusForbidden},
 			} {
-				service.config.AccessRepository = entryAuthFaultRepository{Repository: repository, stage: "member", err: test.err}
-				response := hostedOutageRequest(t, f, org, http.MethodGet, path, "", "application/json")
+				wrapped := cloneServiceWithConfig(t, service, func(cfg *Config) {
+					cfg.AccessRepository = entryAuthFaultRepository{Repository: repository, stage: "member", err: test.err}
+				})
+				wrappedFixture := f
+				wrappedFixture.services = map[string]*Service{org: wrapped}
+				response := hostedOutageRequest(t, wrappedFixture, org, http.MethodGet, path, "", "application/json")
 				requireEntryAuthResponse(t, response.Code, response.Body.String(), test.want)
 			}
 		})
 		provider := &entryAuthProvider{browserHostedProvider: &browserHostedProvider{members: map[string]auth.Membership{}}}
-		service.config.Hosted.Provider = provider
+		wrappedProviderService := cloneServiceWithConfig(t, service, func(cfg *Config) {
+			hosted := *cfg.Hosted
+			hosted.Provider = provider
+			cfg.Hosted = &hosted
+		})
+		wrappedProviderFixture := f
+		wrappedProviderFixture.services = map[string]*Service{org: wrappedProviderService}
 		base := "/api/v2/organizations/" + org + "/members/missing"
 		for _, route := range []struct{ method, path, body, contentType string }{
 			{http.MethodDelete, base, "", "application/json"},
@@ -106,7 +115,7 @@ func TestPostgresHostedMemberProviderOutages(t *testing.T) {
 			} {
 				t.Run(org+"/"+route.method+route.path+"/"+fault.name, func(t *testing.T) {
 					provider.membershipErr = fault.err
-					response := hostedOutageRequest(t, f, org, route.method, route.path, route.body, route.contentType)
+					response := hostedOutageRequest(t, wrappedProviderFixture, org, route.method, route.path, route.body, route.contentType)
 					want := fault.want
 					if strings.HasSuffix(route.path, "/grants") && fault.err == nil {
 						want = http.StatusNotFound

@@ -345,7 +345,13 @@ func TestPostgresSharedSessionLifecycleRoutes(t *testing.T) {
 		id, subject := "invitation_"+org, "invitee_"+org
 		email := subject + "@example.test"
 		provider := &browserHostedProvider{members: map[string]auth.Membership{}, invitations: map[string]auth.Invitation{id: {ID: id, Email: email, OrganizationID: "provider_" + org, State: "pending", ExpiresAt: time.Now().Add(time.Hour)}}, inviteRoles: map[string]string{id: "member"}}
-		service.config.Hosted.Provider = provider
+		wrapped := cloneServiceWithConfig(t, service, func(cfg *Config) {
+			hosted := *cfg.Hosted
+			hosted.Provider = provider
+			cfg.Hosted = &hosted
+		})
+		wrappedFixture := f
+		wrappedFixture.services = map[string]*Service{org: wrapped}
 		if err := service.config.TenantRepository.WriteTenant(t.Context(), tracker.OrganizationID(org), corestore.Serving, func(w tenantstore.Writer) error {
 			return w.CreateAccessInvitation(t.Context(), accessstore.Invitation{OrganizationID: tracker.OrganizationID(org), ID: id, Email: email, Role: "member", CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour)})
 		}); err != nil {
@@ -356,12 +362,12 @@ func TestPostgresSharedSessionLifecycleRoutes(t *testing.T) {
 			{"/internal/v1/sessions/revoke", `{"bindings":["` + strings.Repeat("d", 64) + `"]}`},
 		} {
 			for _, change := range []func(*cloudassert.Claims){sharedRouteBrowserClaims, func(c *cloudassert.Claims) { c.Audience = "org_foreign" }} {
-				response := f.request(t, org, route.path, route.body, change)
+				response := wrappedFixture.request(t, org, route.path, route.body, change)
 				if response.Code != http.StatusNotFound && response.Code != http.StatusUnauthorized {
 					t.Fatalf("%s refused=%d %s", org, response.Code, response.Body)
 				}
 			}
-			response := f.request(t, org, route.path, route.body, func(c *cloudassert.Claims) { c.Subject, c.Email = subject, email })
+			response := wrappedFixture.request(t, org, route.path, route.body, func(c *cloudassert.Claims) { c.Subject, c.Email = subject, email })
 			if response.Code != http.StatusNoContent {
 				t.Fatalf("%s allowed=%d %s", org, response.Code, response.Body)
 			}
@@ -405,10 +411,16 @@ func TestPostgresEntryAuthRoutesRespectTenantAuthority(t *testing.T) {
 				t.Error(err)
 			}
 		})
-		originalAccess, originalTenant := service.config.AccessRepository, service.config.TenantRepository
-		service.config.AccessRepository, service.config.TenantRepository = measured, measured
 		provider := &browserHostedProvider{members: map[string]auth.Membership{}, invitations: map[string]auth.Invitation{}, inviteRoles: map[string]string{}}
-		service.config.Hosted.Provider = provider
+		wrapped := cloneServiceWithConfig(t, service, func(cfg *Config) {
+			cfg.AccessRepository = measured
+			cfg.TenantRepository = measured
+			hosted := *cfg.Hosted
+			hosted.Provider = provider
+			cfg.Hosted = &hosted
+		})
+		wrappedFixture := f
+		wrappedFixture.services = map[string]*Service{org: wrapped}
 		if _, err := provider.CreateMembership(t.Context(), org+"_owner", "provider_"+org, "owner"); err != nil {
 			t.Fatal(err)
 		}
@@ -449,11 +461,10 @@ func TestPostgresEntryAuthRoutesRespectTenantAuthority(t *testing.T) {
 					}
 					body = `{"invitation_id":"` + id + `"}`
 				}
-				response := f.request(t, org, route.path, body, func(c *cloudassert.Claims) { c.Subject, c.Email = subject, email })
+				response := wrappedFixture.request(t, org, route.path, body, func(c *cloudassert.Claims) { c.Subject, c.Email = subject, email })
 				requireEntryAuthResponse(t, response.Code, response.Body.String(), route.want)
 			}
 		}
-		service.config.AccessRepository, service.config.TenantRepository = originalAccess, originalTenant
 		if err := measured.Close(); err != nil {
 			t.Fatal(err)
 		}

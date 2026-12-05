@@ -28,13 +28,16 @@ func TestPostgresHostedUsageAuthorityOutages(t *testing.T) {
 			{"denial", operatortool.ErrAccessDenied.Error(), accessstore.ErrDenied},
 		} {
 			t.Run(org+"/"+fault.name, func(t *testing.T) {
-				service.config.AccessRepository = hostedUsageFaultRepository{Repository: repository, err: fault.err}
-				defer func() { service.config.AccessRepository = repository }()
+				wrapped := cloneServiceWithConfig(t, service, func(cfg *Config) {
+					cfg.AccessRepository = hostedUsageFaultRepository{Repository: repository, err: fault.err}
+				})
+				wrappedFixture := f
+				wrappedFixture.services = map[string]*Service{org: wrapped}
 				body, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": "monthly_usage_costs", "arguments": map[string]string{"scope": "organization", "month": time.Now().UTC().Format("2006-01")}, "_meta": json.RawMessage(fleetProtocolMeta)}})
 				if err != nil {
 					t.Fatal(err)
 				}
-				response := hostedOutageRequest(t, f, org, http.MethodPost, "/api/v2/organizations/"+org+"/mcp", string(body), "application/json")
+				response := hostedOutageRequest(t, wrappedFixture, org, http.MethodPost, "/api/v2/organizations/"+org+"/mcp", string(body), "application/json")
 				requireEntryAuthResponse(t, response.Code, response.Body.String(), http.StatusOK)
 				var envelope struct {
 					Result struct {
@@ -69,9 +72,10 @@ func TestPostgresHostedProjectWriteOutages(t *testing.T) {
 			{"denial", accessstore.ErrDenied, http.StatusForbidden},
 		} {
 			t.Run(org+"/"+fault.name, func(t *testing.T) {
-				service.config.TenantRepository = entryAuthFaultRepository{Repository: repository, stage: "write", err: fault.err}
-				defer func() { service.config.TenantRepository = repository }()
-				response := hostedOutageRequest(t, f, org, http.MethodPost, "/organizations/"+org+"/projects", "name=Example&grant_access=true", "application/x-www-form-urlencoded")
+				wrapped := cloneServiceWithTenantRepository(t, service, entryAuthFaultRepository{Repository: repository, stage: "write", err: fault.err})
+				wrappedFixture := f
+				wrappedFixture.services = map[string]*Service{org: wrapped}
+				response := hostedOutageRequest(t, wrappedFixture, org, http.MethodPost, "/organizations/"+org+"/projects", "name=Example&grant_access=true", "application/x-www-form-urlencoded")
 				requireEntryAuthResponse(t, response.Code, response.Body.String(), fault.want)
 			})
 		}

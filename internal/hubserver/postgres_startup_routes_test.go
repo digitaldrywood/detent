@@ -840,12 +840,12 @@ SELECT count(*),count(*) FILTER (WHERE EXISTS (
 		})
 	}
 	t.Run("receipt cannot mask denied publication", func(t *testing.T) {
-		original := service.config.TenantRepository
-		service.config.TenantRepository = &postgresProgressReceiptRepository{Repository: original, hideReceipt: true}
-		defer func() { service.config.TenantRepository = original }()
+		wrapped := cloneServiceWithTenantRepository(t, service, &postgresProgressReceiptRepository{Repository: service.config.TenantRepository, hideReceipt: true})
+		owner := progressOwner
+		owner.service = wrapped
 		candidate := publishedProgress
 		candidate.CommentID = ""
-		if _, err := progressOwner.Publish(context.WithValue(t.Context(), postgresFixtureWrapScope{}, true), candidate); !errors.Is(err, accessstore.ErrDenied) {
+		if _, err := owner.Publish(context.WithValue(t.Context(), postgresFixtureWrapScope{}, true), candidate); !errors.Is(err, accessstore.ErrDenied) {
 			t.Fatalf("denied publication replayed another publisher's receipt: %v", err)
 		}
 	})
@@ -1178,15 +1178,14 @@ SELECT count(*),count(*) FILTER (WHERE EXISTS (
 		}
 		original := service.config.TenantRepository
 		pageCalls := 0
-		service.config.TenantRepository = postgresSourceRecoveryRepository{Repository: original, pageCalls: &pageCalls}
-		defer func() { service.config.TenantRepository = original }()
+		wrapped := cloneServiceWithTenantRepository(t, service, postgresSourceRecoveryRepository{Repository: original, pageCalls: &pageCalls})
 		seen := map[string]bool{}
 		after := ""
 		for range 3 {
 			path := itemsPath + "/" + string(issue.WorkItemID) + "/source-recovery?destinations_after=" + url.QueryEscape(after)
 			request := newHubAPIRequest(t, http.MethodGet, path, ownerToken, nil)
 			response := httptest.NewRecorder()
-			service.Handler().ServeHTTP(response, request.WithContext(context.WithValue(request.Context(), postgresFixtureWrapScope{}, true)))
+			wrapped.Handler().ServeHTTP(response, request.WithContext(context.WithValue(request.Context(), postgresFixtureWrapScope{}, true)))
 			requireNativeStatus(t, response, http.StatusOK)
 			var view sourceRecoveryView
 			decodeHubResponse(t, response, &view)

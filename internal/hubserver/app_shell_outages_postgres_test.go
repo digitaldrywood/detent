@@ -24,13 +24,14 @@ func TestPostgresAppShellAuthorityOutages(t *testing.T) {
 				if stage == "readable member" {
 					faultStage = "member"
 				}
-				service.config.AccessRepository = entryAuthFaultRepository{Repository: repository, stage: faultStage, err: errors.New("private-outage-sentinel")}
-				defer func() { service.config.AccessRepository = repository }()
-				if stage == "project" {
-					tenantRepository := service.config.TenantRepository
-					service.config.TenantRepository = runnerGrantOutageRepository{Repository: tenantRepository, err: errors.New("private-outage-sentinel")}
-					defer func() { service.config.TenantRepository = tenantRepository }()
-				}
+				wrapped := cloneServiceWithConfig(t, service, func(cfg *Config) {
+					cfg.AccessRepository = entryAuthFaultRepository{Repository: repository, stage: faultStage, err: errors.New("private-outage-sentinel")}
+					if stage == "project" {
+						cfg.TenantRepository = runnerGrantOutageRepository{Repository: cfg.TenantRepository, err: errors.New("private-outage-sentinel")}
+					}
+				})
+				wrappedFixture := f
+				wrappedFixture.services = map[string]*Service{org: wrapped}
 				path := "/projects/missing"
 				switch stage {
 				case "slug":
@@ -38,7 +39,7 @@ func TestPostgresAppShellAuthorityOutages(t *testing.T) {
 				case "readable member":
 					path = "/example"
 				}
-				response := f.request(t, org, "/organizations/"+org+path, "", func(c *cloudassert.Claims) {
+				response := wrappedFixture.request(t, org, "/organizations/"+org+path, "", func(c *cloudassert.Claims) {
 					sharedRouteBrowserClaims(c)
 					c.Method = http.MethodGet
 				})
@@ -59,9 +60,10 @@ func TestPostgresAppRunnerGrantOutages(t *testing.T) {
 		repository := service.config.TenantRepository
 		for _, fault := range []error{errors.New("private-outage-sentinel"), errors.Join(tenantauth.ErrUnavailable, accessstore.ErrDenied)} {
 			t.Run(org+"/"+fault.Error(), func(t *testing.T) {
-				service.config.TenantRepository = runnerGrantOutageRepository{Repository: repository, err: fault}
-				defer func() { service.config.TenantRepository = repository }()
-				response := f.request(t, org, "/organizations/"+org+"/app/updates", "", func(c *cloudassert.Claims) {
+				wrapped := cloneServiceWithTenantRepository(t, service, runnerGrantOutageRepository{Repository: repository, err: fault})
+				wrappedFixture := f
+				wrappedFixture.services = map[string]*Service{org: wrapped}
+				response := wrappedFixture.request(t, org, "/organizations/"+org+"/app/updates", "", func(c *cloudassert.Claims) {
 					sharedRouteBrowserClaims(c)
 					c.Method, c.Role = http.MethodGet, "member"
 					c.SessionCreatedAt = time.Now().Add(-time.Minute)

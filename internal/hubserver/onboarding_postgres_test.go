@@ -204,11 +204,11 @@ func TestPostgresOnboardingPreservesImportedProgressAndRetries(t *testing.T) {
 	request.Progress.Doctor, request.Progress.Provider = false, true
 	repository := service.config.TenantRepository
 	gate := &onboardingReplayRepository{Repository: repository, ready: make(chan struct{}, 2), release: make(chan struct{})}
+	wrapped := cloneServiceWithTenantRepository(t, service, gate)
 	var releaseOnce sync.Once
 	release := func() { releaseOnce.Do(func() { close(gate.release) }) }
 	var requests sync.WaitGroup
 	t.Cleanup(func() { release(); requests.Wait() })
-	service.config.TenantRepository = gate
 	responses := make(chan *httptest.ResponseRecorder, 2)
 	for range 2 {
 		req := newHubAPIRequest(t, http.MethodPut, path, ownerToken, request)
@@ -216,7 +216,7 @@ func TestPostgresOnboardingPreservesImportedProgressAndRetries(t *testing.T) {
 		go func() {
 			defer requests.Done()
 			response := httptest.NewRecorder()
-			service.Handler().ServeHTTP(response, req)
+			wrapped.Handler().ServeHTTP(response, req)
 			responses <- response
 		}()
 	}
@@ -239,7 +239,6 @@ func TestPostgresOnboardingPreservesImportedProgressAndRetries(t *testing.T) {
 			t.Fatalf("saved retry progress=%+v", saved)
 		}
 	}
-	service.config.TenantRepository = repository
 	if actual := read("project_second"); actual != records[1].Progress {
 		t.Fatalf("retry changed another project's progress: %+v", actual)
 	}
