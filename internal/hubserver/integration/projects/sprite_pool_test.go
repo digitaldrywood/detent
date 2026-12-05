@@ -1854,7 +1854,7 @@ func TestSpritePoolTemplateForkProvisioning(t *testing.T) {
 	if forkTokens[0] == forkTokens[1] {
 		t.Fatal("forked members reused enrollment token")
 	}
-	if forkRunners[0].Binding.RunnerID == forkRunners[1].Binding.RunnerID || forkRunners[0].Binding.MachineID == forkRunners[1].Binding.MachineID {
+	if forkRunners[0].RunnerID == forkRunners[1].RunnerID || forkRunners[0].MachineID == forkRunners[1].MachineID {
 		t.Fatalf("forked members reused runner identity: %+v vs %+v", forkRunners[0].Binding, forkRunners[1].Binding)
 	}
 	for i, script := range forkScripts {
