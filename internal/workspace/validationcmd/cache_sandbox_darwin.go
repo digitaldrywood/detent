@@ -127,6 +127,15 @@ func buildCacheSandbox(ctx context.Context, cmd *exec.Cmd, boundaries []buildCac
 			}
 		}
 	}
+	if goroot := darwinCommandGOROOT(cmd.Environ()); goroot != "" {
+		for parent := filepath.Dir(goroot); ; parent = filepath.Dir(parent) {
+			profile.WriteString("(allow file-read-metadata (literal " + strconv.Quote(parent) + "))")
+			if filepath.Dir(parent) == parent {
+				break
+			}
+		}
+		profile.WriteString("(allow file-read* file-map-executable (subpath " + strconv.Quote(goroot) + "))")
+	}
 	profile.WriteString("(deny syscall-unix (syscall-number SYS_setrlimit))")
 	const commandLineToolsDir = "/Library/Developer/CommandLineTools"
 	if info, err := os.Stat(commandLineToolsDir); err == nil && info.IsDir() {
@@ -177,4 +186,27 @@ func darwinDeveloperDirs(links ...string) []string {
 		dirs = append(dirs, target)
 	}
 	return dirs
+}
+
+func darwinCommandGOROOT(env []string) string {
+	var raw string
+	for _, entry := range env {
+		if value, ok := strings.CutPrefix(entry, "GOROOT="); ok {
+			raw = strings.TrimSpace(value)
+		}
+	}
+	if raw == "" || !filepath.IsAbs(raw) {
+		return ""
+	}
+	resolved, err := filepath.EvalSymlinks(raw)
+	if err != nil {
+		return ""
+	}
+	for _, rel := range []string{"VERSION", filepath.Join("bin", "go")} {
+		info, err := os.Stat(filepath.Join(resolved, rel))
+		if err != nil || !info.Mode().IsRegular() {
+			return ""
+		}
+	}
+	return resolved
 }
