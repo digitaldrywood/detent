@@ -1,11 +1,7 @@
 package validation_test
 
-import (
-	"testing"
-
-	"github.com/digitaldrywood/detent/internal/hubclient/internal/scenariotest"
-)
+import "testing"
 
 func TestNativeSecurityAuditCapturesBeyondStoredDiff(t *testing.T) {
-	scenariotest.RunNativeSecurityAuditCapturesBeyondStoredDiff(t)
+	runNativeSecurityAuditCapturesBeyondStoredDiff(t)
 }

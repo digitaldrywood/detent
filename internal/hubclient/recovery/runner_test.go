@@ -17,7 +17,7 @@ func TestRunnerHistory(t *testing.T) {
 }
 
 func TestNativeRunnerReconnectsRetainedAttempt(t *testing.T) {
-	scenariotest.RunNativeRunnerReconnectsRetainedAttempt(t, scenariotest.Constructors{New: nativechange.NewExecution, Recovered: nativechange.NewRecoveredExecution})
+	runNativeRunnerReconnectsRetainedAttempt(t, scenariotest.Constructors{New: nativechange.NewExecution, Recovered: nativechange.NewRecoveredExecution})
 }
 
 func TestRunnerReconnection(t *testing.T) {

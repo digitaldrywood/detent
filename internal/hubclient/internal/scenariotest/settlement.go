@@ -591,7 +591,7 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 				t.Fatal(err)
 			}
 			if test.IntegrateAudit {
-				sessionID := h.completedSession(t, guarded, execution, "code")
+				sessionID := h.CompletedSession(t, guarded, execution, "code")
 				if err := execution.(runner.RuntimeExecution).ObserveRuntime(guarded, tracker.NativeRuntimeObservation{Phase: "implementation", Activity: &workflowmetrics.ActivityProfile{Schema: 1, SessionID: sessionID}}); err != nil {
 					t.Fatal(err)
 				}
@@ -1144,7 +1144,7 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 				owner := execution.(*OwnedExecution)
 				change := owner.NativeChange()
 				now := time.Now().UTC()
-				sessionID := h.completedSession(t, guarded, execution, "security_audit")
+				sessionID := h.CompletedSession(t, guarded, execution, "security_audit")
 				audit := tracker.SecurityAuditReview{VersionID: change.VersionID, SessionID: sessionID, DiffDigest: policy.Digest([]byte("diff")), Verdict: "pass", Run: securityaudit.Run{ID: sessionID, InvocationID: "integration-audit", ProjectID: string(h.Project), IssueID: string(item), Repository: NativeChangeRepository, BaseSHA: change.BaseSHA, HeadSHA: change.HeadSHA, ReviewerVersion: securityaudit.ReviewerVersion, ReviewerDigest: securityaudit.ReviewerDigest(), WorkerPID: 1, WorkerPGID: 1, WorkerStartedAt: now, StartedAt: now, CompletedAt: now, ExitStatus: securityaudit.ExitStatusSuccess, OutputBytes: 1, OutputDigest: securityaudit.OutputDigest("result"), Verdict: "pass", Summary: "No findings"}}
 				audit.DiffDigest = retainedCapture.Source.DiffSHA256
 				if err := owner.RecordSecurityAudit(guarded, audit); err != nil {

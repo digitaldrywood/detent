@@ -2733,9 +2733,9 @@ func (t *ChangeFailingTransport) RoundTrip(request *http.Request) (*http.Respons
 		response.Body.Close()
 		return nil, errors.New("version acknowledgment lost")
 	}
-	if err == nil && response.StatusCode == http.StatusOK && request.Method == http.MethodPost && strings.HasSuffix(request.URL.Path, "/phases") && t.dropPhaseReceipt.Swap(false) {
+	if err == nil && response.StatusCode == http.StatusOK && request.Method == http.MethodPost && strings.HasSuffix(request.URL.Path, "/phases") && t.DropPhaseReceipt.Swap(false) {
 		response.Body.Close()
-		t.phaseReceiptDrops.Add(1)
+		t.PhaseReceiptDrops.Add(1)
 		return nil, errors.New("phase acknowledgment lost after persistence")
 	}
 	return response, err
@@ -3157,8 +3157,8 @@ type ChangeFailingTransport struct {
 	failDetails       atomic.Bool
 	failVersions      atomic.Bool
 	DropVersions      atomic.Bool
-	dropPhaseReceipt  atomic.Bool
-	phaseReceiptDrops atomic.Int32
+	DropPhaseReceipt  atomic.Bool
+	PhaseReceiptDrops atomic.Int32
 	controlFailures   atomic.Int32
 	controlsFailed    chan int
 }
@@ -3437,7 +3437,7 @@ func (h *NativeChangeHub) latestRuntimeEvidence(t *testing.T, item tracker.Nativ
 	return evidence, nil
 }
 
-func (h *NativeChangeHub) completedSession(t *testing.T, ctx context.Context, execution runner.Execution, role string) int64 {
+func (h *NativeChangeHub) CompletedSession(t *testing.T, ctx context.Context, execution runner.Execution, role string) int64 {
 	t.Helper()
 	sessions := api.NewRunnerSessions(h.Native)
 	ctx = sessions.BindExecution(ctx, execution)

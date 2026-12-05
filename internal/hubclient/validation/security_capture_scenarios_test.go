@@ -1,4 +1,4 @@
-package scenariotest
+package validation_test
 
 import (
 	"github.com/digitaldrywood/detent/internal/hubclient/changesource"
@@ -17,6 +17,7 @@ import (
 	"testing"
 
 	"github.com/digitaldrywood/detent/internal/connector"
+	"github.com/digitaldrywood/detent/internal/hubclient/internal/scenariotest"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/runner"
@@ -24,15 +25,15 @@ import (
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
-func RunNativeSecurityAuditCapturesBeyondStoredDiff(t *testing.T) {
-	RepositoryRootOnce.Do(func() { NativeChangeFixtureRoot = os.Getenv("TMPDIR") })
+func runNativeSecurityAuditCapturesBeyondStoredDiff(t *testing.T) {
+	scenariotest.RepositoryRootOnce.Do(func() { scenariotest.NativeChangeFixtureRoot = os.Getenv("TMPDIR") })
 	if testing.Short() {
 		t.Skip("git subprocess integration")
 	}
 	t.Parallel()
 	for _, size := range []int{0, 300 << 10, 21 << 20, tracker.MaxChangeDiffBytes} {
 		t.Run(strconv.Itoa(size), func(t *testing.T) {
-			directory := NativeChangeSourceRepo(t)
+			directory := scenariotest.NativeChangeSourceRepo(t)
 			gitOutput := func(args ...string) string {
 				data, err := exec.CommandContext(t.Context(), "git", append([]string{"-C", directory}, args...)...).Output()
 				if err != nil {
@@ -49,8 +50,8 @@ func RunNativeSecurityAuditCapturesBeyondStoredDiff(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			NativeChangeGit(t, directory, "add", ".")
-			NativeChangeGit(t, directory, "commit", "--allow-empty", "-m", "audit source")
+			scenariotest.NativeChangeGit(t, directory, "add", ".")
+			scenariotest.NativeChangeGit(t, directory, "commit", "--allow-empty", "-m", "audit source")
 			head := strings.TrimSpace(gitOutput("rev-parse", "HEAD"))
 			var original string
 			var expected [sha256.Size]byte
@@ -84,7 +85,7 @@ func RunNativeSecurityAuditCapturesBeyondStoredDiff(t *testing.T) {
 			}
 			detail := tracker.ChangeDetail{Change: tracker.ChangeRequest{ID: "change_example", ProjectID: "prj_example", WorkItemID: "wi_example", CurrentVersion: version.ID}, Versions: []tracker.ChangeVersion{version}}
 			runtime := tracker.NativeRuntimeEvidence{Issue: tracker.NativeIssue{NativeReference: tracker.NativeReference{OrganizationID: "org_example", ProjectID: "prj_example", WorkItemID: "wi_example"}}, Attempt: &tracker.NativeAttempt{NativeRunData: tracker.NativeRunData{AttemptID: "attempt_example", PolicyID: version.PolicyID}}}
-			client, err := CreateTestClient(t, Config{URL: "http://native-hub.test", TokenSource: func() string { return "token" }, HTTPClient: testsupport.HandlerClient(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			client, err := scenariotest.CreateTestClient(t, scenariotest.Config{URL: "http://native-hub.test", TokenSource: func() string { return "token" }, HTTPClient: testsupport.HandlerClient(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				var value any
 				switch {
 				case strings.HasSuffix(r.URL.Path, "/capabilities"):

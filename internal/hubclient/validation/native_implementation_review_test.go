@@ -1,4 +1,4 @@
-package scenariotest
+package validation_test
 
 import (
 	"bytes"
@@ -15,6 +15,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/hubclient/api"
+	"github.com/digitaldrywood/detent/internal/hubclient/internal/scenariotest"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/runner"
@@ -22,8 +23,8 @@ import (
 	"github.com/digitaldrywood/detent/internal/workflowmetrics"
 )
 
-func RunNativeImplementationReviewIsRecordedSeparately(t *testing.T, factories Constructors) {
-	RepositoryRootOnce.Do(func() { NativeChangeFixtureRoot = os.Getenv("TMPDIR") })
+func runNativeImplementationReviewIsRecordedSeparately(t *testing.T, factories scenariotest.Constructors) {
+	scenariotest.RepositoryRootOnce.Do(func() { scenariotest.NativeChangeFixtureRoot = os.Getenv("TMPDIR") })
 	t.Parallel()
 	for _, test := range []struct {
 		name              string
@@ -56,11 +57,11 @@ func RunNativeImplementationReviewIsRecordedSeparately(t *testing.T, factories C
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			var h *NativeChangeHub
+			var h *scenariotest.NativeChangeHub
 			if test.technicalResume {
-				h = NewPlannerHub(t, "In Review", []tracker.NativeState{{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress", "Done"}}, {Name: "In Progress", Dispatchable: true, Transitions: []string{"Blocked", "In Review", "Done"}}, {Name: "Blocked", Transitions: []string{"In Progress"}}, {Name: "In Review", Transitions: []string{"In Progress", "Done"}}, {Name: "Done", Terminal: true}}, factories)
+				h = scenariotest.NewPlannerHub(t, "In Review", []tracker.NativeState{{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress", "Done"}}, {Name: "In Progress", Dispatchable: true, Transitions: []string{"Blocked", "In Review", "Done"}}, {Name: "Blocked", Transitions: []string{"In Progress"}}, {Name: "In Review", Transitions: []string{"In Progress", "Done"}}, {Name: "Done", Terminal: true}}, factories)
 			} else {
-				h = NewPlannerHub(t, "In Review", []tracker.NativeState{{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress", "Done"}}, {Name: "In Progress", Dispatchable: true, Transitions: []string{"In Review", "Done", "Todo"}}, {Name: "In Review", Transitions: []string{"In Progress", "Done"}}, {Name: "Done", Terminal: true, Transitions: []string{"Todo"}}}, factories)
+				h = scenariotest.NewPlannerHub(t, "In Review", []tracker.NativeState{{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress", "Done"}}, {Name: "In Progress", Dispatchable: true, Transitions: []string{"In Review", "Done", "Todo"}}, {Name: "In Review", Transitions: []string{"In Progress", "Done"}}, {Name: "Done", Terminal: true, Transitions: []string{"Todo"}}}, factories)
 			}
 			next := h.Descriptor
 			next.Gates.AutomatedReview = gate.AutomatedReviewRequired
@@ -78,16 +79,16 @@ func RunNativeImplementationReviewIsRecordedSeparately(t *testing.T, factories C
 				t.Fatal(err)
 			}
 			defer stop()
-			head := NativeChangeFixtureHead("c")
-			execution.(runner.DiffExecution).SetDiffSource(NativeChangeDiff(head, "README.md"))
+			head := scenariotest.NativeChangeFixtureHead("c")
+			execution.(runner.DiffExecution).SetDiffSource(scenariotest.NativeChangeDiff(head, "README.md"))
 			execution.(runner.ChangeSourceExecution).SetChangeSource(func(ctx context.Context, base, head string) (tracker.ChangeSourceCapture, error) {
-				return NativeChangeSourceFixture(ctx, t, base, head), nil
+				return scenariotest.NativeChangeSourceFixture(ctx, t, base, head), nil
 			})
-			execution.(runner.RepositoryExecution).SetRepository(NativeChangeRepository)
+			execution.(runner.RepositoryExecution).SetRepository(scenariotest.NativeChangeRepository)
 			if err := execution.Start(ctx, tracker.NativeExecutionIdentity{Role: runner.RoleCode, Backend: "codex", Model: "test"}); err != nil {
 				t.Fatal(err)
 			}
-			implementationSession := h.completedSession(t, ctx, execution, runner.RoleCode)
+			implementationSession := h.CompletedSession(t, ctx, execution, runner.RoleCode)
 			if err := execution.(runner.RuntimeExecution).ObserveRuntime(ctx, tracker.NativeRuntimeObservation{Phase: "implementation", Activity: &workflowmetrics.ActivityProfile{Schema: 1, SessionID: implementationSession}}); err != nil {
 				t.Fatal(err)
 			}
@@ -108,16 +109,16 @@ func RunNativeImplementationReviewIsRecordedSeparately(t *testing.T, factories C
 			if err != nil || input.Version == nil {
 				t.Fatalf("required current-head review unavailable: %+v, %v", input, err)
 			}
-			result := gate.ValidatorResult{VersionID: input.Version.ID, HeadSHA: input.Version.HeadSHA, BaseSHA: input.Version.BaseSHA, Repository: input.Version.Repository, DiffDigest: input.Diff.Digest, Verdict: test.verdict, Summary: "Independent source result", SessionID: h.completedSession(t, ctx, execution, "review"), Submitted: true, Score: 1, Commands: []gate.CommandResult{receipt}, CriteriaEvidence: []gate.CriterionEvidence{{Criterion: "Complete the requested work.", Kind: gate.EvidenceReceipt, Reference: "make check", Behavior: "The source command passes for the reviewed head and tree.", ReceiptIDs: []string{receipt.ReceiptID}}}}
+			result := gate.ValidatorResult{VersionID: input.Version.ID, HeadSHA: input.Version.HeadSHA, BaseSHA: input.Version.BaseSHA, Repository: input.Version.Repository, DiffDigest: input.Diff.Digest, Verdict: test.verdict, Summary: "Independent source result", SessionID: h.CompletedSession(t, ctx, execution, "review"), Submitted: true, Score: 1, Commands: []gate.CommandResult{receipt}, CriteriaEvidence: []gate.CriterionEvidence{{Criterion: "Complete the requested work.", Kind: gate.EvidenceReceipt, Reference: "make check", Behavior: "The source command passes for the reviewed head and tree.", ReceiptIDs: []string{receipt.ReceiptID}}}}
 			wrong := result
 			wrong.HeadSHA = strings.Repeat("d", 40)
 			if err := reviewer.RecordReview(ctx, wrong); err == nil {
 				t.Fatal("moved review head was recorded")
 			}
 			if test.summaryFailure {
-				next := FixtureClient(h.Native.Transport()).Requests.Load()
+				next := scenariotest.FixtureClient(h.Native.Transport()).Requests.Load()
 				posted := false
-				FixtureClient(h.Native.Transport()).Requests.Store(ExecutionRoundTrip(func(request *http.Request) (*http.Response, error) {
+				scenariotest.FixtureClient(h.Native.Transport()).Requests.Store(scenariotest.ExecutionRoundTrip(func(request *http.Request) (*http.Response, error) {
 					if posted && request.Method == http.MethodGet && strings.Contains(request.URL.Path, "/changes/") {
 						return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("summary unavailable")), Request: request}, nil
 					}
@@ -128,7 +129,7 @@ func RunNativeImplementationReviewIsRecordedSeparately(t *testing.T, factories C
 					return response, err
 				}))
 				err = reviewer.RecordReview(ctx, result)
-				FixtureClient(h.Native.Transport()).Requests.Store(next)
+				scenariotest.FixtureClient(h.Native.Transport()).Requests.Store(next)
 				if !posted || (err != nil) != (test.verdict == "pass") {
 					t.Fatalf("acknowledged review summary failure mishandled: posted=%v error=%v", posted, err)
 				}
@@ -165,8 +166,8 @@ func RunNativeImplementationReviewIsRecordedSeparately(t *testing.T, factories C
 						comment.VersionID = "version_previous"
 						comment.CreatedAt = comment.CreatedAt.Add(time.Hour)
 					}
-					next := FixtureClient(h.Native.Transport()).Requests.Load()
-					FixtureClient(h.Native.Transport()).Requests.Store(ExecutionRoundTrip(func(request *http.Request) (*http.Response, error) {
+					next := scenariotest.FixtureClient(h.Native.Transport()).Requests.Load()
+					scenariotest.FixtureClient(h.Native.Transport()).Requests.Store(scenariotest.ExecutionRoundTrip(func(request *http.Request) (*http.Response, error) {
 						response, err := next.RoundTrip(request)
 						if err == nil && request.Method == http.MethodGet && strings.Contains(request.URL.Path, "/changes/") && response.StatusCode == http.StatusOK {
 							var current operatortool.ChangeResult
@@ -183,7 +184,7 @@ func RunNativeImplementationReviewIsRecordedSeparately(t *testing.T, factories C
 						}
 						return response, err
 					}))
-					t.Cleanup(func() { FixtureClient(h.Native.Transport()).Requests.Store(next) })
+					t.Cleanup(func() { scenariotest.FixtureClient(h.Native.Transport()).Requests.Store(next) })
 				}
 				fresh, err := reviewer.ReviewVersion(ctx)
 				wantFresh := test.feedback == "equal" || test.verdict == "wait"
@@ -248,15 +249,15 @@ func RunNativeImplementationReviewIsRecordedSeparately(t *testing.T, factories C
 					t.Fatal(err)
 				}
 				defer stop()
-				execution.(runner.DiffExecution).SetDiffSource(NativeChangeDiff(head, "README.md"))
+				execution.(runner.DiffExecution).SetDiffSource(scenariotest.NativeChangeDiff(head, "README.md"))
 				execution.(runner.ChangeSourceExecution).SetChangeSource(func(ctx context.Context, base, head string) (tracker.ChangeSourceCapture, error) {
-					return NativeChangeSourceFixture(ctx, t, base, head), nil
+					return scenariotest.NativeChangeSourceFixture(ctx, t, base, head), nil
 				})
-				execution.(runner.RepositoryExecution).SetRepository(NativeChangeRepository)
+				execution.(runner.RepositoryExecution).SetRepository(scenariotest.NativeChangeRepository)
 				if err := execution.Start(ctx, tracker.NativeExecutionIdentity{Role: runner.RoleCode, Backend: "codex", Model: "test"}); err != nil {
 					t.Fatal(err)
 				}
-				implementationSession = h.completedSession(t, ctx, execution, runner.RoleCode)
+				implementationSession = h.CompletedSession(t, ctx, execution, runner.RoleCode)
 				if err := execution.(runner.RuntimeExecution).ObserveRuntime(ctx, tracker.NativeRuntimeObservation{Phase: "implementation", Activity: &workflowmetrics.ActivityProfile{Schema: 1, SessionID: implementationSession}}); err != nil {
 					t.Fatal(err)
 				}
@@ -272,7 +273,7 @@ func RunNativeImplementationReviewIsRecordedSeparately(t *testing.T, factories C
 					t.Fatalf("operator resume changed version: %+v, %v", resumed, err)
 				}
 				result.Verdict = gate.ValidatorVerdictPass
-				result.SessionID = h.completedSession(t, ctx, execution, "review")
+				result.SessionID = h.CompletedSession(t, ctx, execution, "review")
 				if err := reviewer.RecordReview(ctx, result); err != nil {
 					t.Fatal(err)
 				}
@@ -292,11 +293,11 @@ func RunNativeImplementationReviewIsRecordedSeparately(t *testing.T, factories C
 						t.Fatalf("fresh acceptance did not receive source-review command evidence: %+v", acceptance.Commands)
 					}
 					validator := execution.(runner.NativeValidatorExecution)
-					var rejection *APIError
+					var rejection *scenariotest.APIError
 					if err := validator.RecordValidator(ctx, result); !errors.As(err, &rejection) || rejection.Rejection == nil || rejection.Rejection.Category != "acceptance_validation" || rejection.Rejection.Field != "validator.session_id" {
 						t.Fatalf("source-review session could also authorize acceptance: %v", err)
 					}
-					remote, _ := NativeSSHExecution(t, ctx, execution, t.TempDir())
+					remote, _ := scenariotest.NativeSSHExecution(t, ctx, execution, t.TempDir())
 					err = remote.(runner.NativeValidatorExecution).RecordValidator(ctx, result)
 					var carrier interface {
 						NativeTerminalFailure() tracker.NativeTerminalFailure
@@ -309,7 +310,7 @@ func RunNativeImplementationReviewIsRecordedSeparately(t *testing.T, factories C
 						t.Fatalf("worker acceptance failure = %+v", failure)
 					}
 					if test.unsatisfiable {
-						result.SessionID = h.completedSession(t, ctx, execution, runner.RoleValidator)
+						result.SessionID = h.CompletedSession(t, ctx, execution, runner.RoleValidator)
 						result.CriteriaEvidence = []gate.CriterionEvidence{{Criterion: "Complete the requested work.", Kind: gate.EvidenceNotVerified, UnverifiedClass: gate.CriterionUnsatisfiable, Reference: "Requires production"}}
 						gate.NormalizeCriterionEvidence(&result, []string{"Complete the requested work."}, receipt.TreeSHA)
 						cfg := gate.ValidatorConfig{Enabled: true}
@@ -327,7 +328,7 @@ func RunNativeImplementationReviewIsRecordedSeparately(t *testing.T, factories C
 						}
 						return
 					}
-					result.SessionID = h.completedSession(t, ctx, execution, runner.RoleValidator)
+					result.SessionID = h.CompletedSession(t, ctx, execution, runner.RoleValidator)
 					result.Verdict = gate.ValidatorVerdictRework
 					failed := receipt
 					failed.ExitCode, failed.StartedAt = 7, receipt.StartedAt.Add(-2*time.Hour)
@@ -342,7 +343,7 @@ func RunNativeImplementationReviewIsRecordedSeparately(t *testing.T, factories C
 					if err != nil || retry.Version == nil || !reflect.DeepEqual(retry.Commands, append(expectedCommands, failed)) {
 						t.Fatalf("acceptance retry lost trusted review order under runner clock skew: %+v, %v", retry, err)
 					}
-					result.SessionID = h.completedSession(t, ctx, execution, runner.RoleValidator)
+					result.SessionID = h.CompletedSession(t, ctx, execution, runner.RoleValidator)
 					result.Verdict = gate.ValidatorVerdictPass
 					result.Commands = []gate.CommandResult{receipt}
 					publicationCalls := 0
@@ -351,8 +352,8 @@ func RunNativeImplementationReviewIsRecordedSeparately(t *testing.T, factories C
 					publicationCtx, cancelPublication := context.WithCancel(ctx)
 					defer cancelPublication()
 					if test.acceptanceFailure != "" {
-						transport := FixtureClient(h.Native.Transport()).Requests.Load()
-						FixtureClient(h.Native.Transport()).Requests.Store(ExecutionRoundTrip(func(request *http.Request) (*http.Response, error) {
+						transport := scenariotest.FixtureClient(h.Native.Transport()).Requests.Load()
+						scenariotest.FixtureClient(h.Native.Transport()).Requests.Store(scenariotest.ExecutionRoundTrip(func(request *http.Request) (*http.Response, error) {
 							if publicationCalls > 0 && request.Method == http.MethodGet && strings.HasSuffix(request.URL.Path, "/"+change.ChangeID) {
 								reconciliationReads++
 								if test.acceptanceFailure == "unreadable" {
@@ -399,7 +400,7 @@ func RunNativeImplementationReviewIsRecordedSeparately(t *testing.T, factories C
 						t.Fatalf("acceptance mutation calls = %d, want %d", publicationCalls, wantCalls)
 					}
 					if test.acceptanceFailure == "refused" {
-						var refusal *APIError
+						var refusal *scenariotest.APIError
 						if !errors.As(publicationErr, &refusal) || refusal.Status != http.StatusUnprocessableEntity || reconciliationReads != 0 {
 							t.Fatalf("explicit refusal was reconciled: %v, %d reads", publicationErr, reconciliationReads)
 						}
@@ -409,18 +410,18 @@ func RunNativeImplementationReviewIsRecordedSeparately(t *testing.T, factories C
 						wantReads := 0
 						if test.acceptanceFailure == "unreadable" {
 							wantReads = 1
-							var refusal *APIError
+							var refusal *scenariotest.APIError
 							if !errors.As(publicationErr, &refusal) || refusal.Status != http.StatusForbidden {
 								t.Fatalf("proof read failure lost: %v", publicationErr)
 							}
 						}
-						if !errors.Is(publicationErr, ErrUnavailable) || reconciliationReads != wantReads || execution.(runner.ChangeExecution).NativeChange().Reviewed {
+						if !errors.Is(publicationErr, scenariotest.ErrUnavailable) || reconciliationReads != wantReads || execution.(runner.ChangeExecution).NativeChange().Reviewed {
 							t.Fatalf("unavailable acceptance became reviewed: %v, %d reads", publicationErr, reconciliationReads)
 						}
 						return
 					}
 					if test.acceptanceFailure == "uncommitted" {
-						if !errors.Is(publicationErr, ErrUnavailable) || execution.(runner.ChangeExecution).NativeChange().Reviewed {
+						if !errors.Is(publicationErr, scenariotest.ErrUnavailable) || execution.(runner.ChangeExecution).NativeChange().Reviewed {
 							t.Fatalf("uncommitted acceptance became reviewed: %v", publicationErr)
 						}
 						return

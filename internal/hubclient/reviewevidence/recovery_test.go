@@ -12,5 +12,5 @@ import (
 func TestMain(m *testing.M) { os.Exit(testsupport.RunMain(m)) }
 
 func TestNativeReviewProducerRecoversAfterTemporaryFailure(t *testing.T) {
-	scenariotest.RunReviewRecovery(t, scenariotest.Constructors{New: nativechange.NewExecution, Recovered: nativechange.NewRecoveredExecution})
+	runReviewRecovery(t, scenariotest.Constructors{New: nativechange.NewExecution, Recovered: nativechange.NewRecoveredExecution})
 }

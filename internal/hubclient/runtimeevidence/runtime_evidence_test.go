@@ -1,4 +1,4 @@
-package scenariotest
+package runtimeevidence_test
 
 import (
 	"encoding/json"
@@ -14,27 +14,28 @@ import (
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gate"
 	executioncontract "github.com/digitaldrywood/detent/internal/hubclient/execution"
+	"github.com/digitaldrywood/detent/internal/hubclient/internal/scenariotest"
 	"github.com/digitaldrywood/detent/internal/hubserver"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workflowmetrics"
 )
 
-func RunNativeRuntimeCheckpointsDoNotGrowHistory(t *testing.T, factories Constructors) {
+func runNativeRuntimeCheckpointsDoNotGrowHistory(t *testing.T, factories scenariotest.Constructors) {
 	t.Parallel()
 	construct := factories.New
 	factories.New = func(host executioncontract.ExecutionHost, view executioncontract.ExecutionClaim) executioncontract.Execution {
 		view.Lease.RunDetailBatching = false
 		return construct(host, view)
 	}
-	h := NewNativeChangeHubConfigured(t, "In Review", []tracker.NativeState{
+	h := scenariotest.NewNativeChangeHubConfigured(t, "In Review", []tracker.NativeState{
 		{Name: "In Progress", Dispatchable: true, Transitions: []string{"Done"}},
 		{Name: "Done", Terminal: true},
-	}, true, false, hubserver.Config{InitialAdminToken: []byte(NativeChangeAdminToken)}, factories)
+	}, true, false, hubserver.Config{InitialAdminToken: []byte(scenariotest.NativeChangeAdminToken)}, factories)
 	issue := h.CreateInProgress(t, "Activity checkpoints")
 	item := tracker.NativeWorkItemID(issue.ID)
 	h.Claim(t, issue.ID)
-	execution := h.Scheduler.RunExecution(issue.ID).(*OwnedExecution)
+	execution := h.Scheduler.RunExecution(issue.ID).(*scenariotest.OwnedExecution)
 	at := time.Now().UTC()
 	timing := (gate.CommandResult{Command: "make check-land", HeadSHA: strings.Repeat("a", 40), TreeSHA: strings.Repeat("b", 40), StartedAt: at, FinishedAt: at.Add(time.Second)}).PipelineTiming("worker_check_land")
 	execution.RecordPipelineTiming(timing)
@@ -98,8 +99,8 @@ func RunNativeRuntimeCheckpointsDoNotGrowHistory(t *testing.T, factories Constru
 	}
 	assertProgress(5, 1)
 	profile.Spans = []workflowmetrics.ActivitySpan{{ID: "tool", Kind: "context_read", Evidence: "read_tool", StartedAt: at, Outcome: "running", Attribution: "observed_read_request"}}
-	transport := &ExecutionTransport{Next: FixtureClient(h.Native.Transport()).Requests.Load()}
-	FixtureClient(h.Native.Transport()).Requests.Store(transport)
+	transport := &scenariotest.ExecutionTransport{Next: scenariotest.FixtureClient(h.Native.Transport()).Requests.Load()}
+	scenariotest.FixtureClient(h.Native.Transport()).Requests.Store(transport)
 	for i := range 32 {
 		profile.Dropped = uint64(i)
 		profile.Unpaired = uint64(i)
@@ -182,11 +183,11 @@ func RunNativeRuntimeCheckpointsDoNotGrowHistory(t *testing.T, factories Constru
 	if !ok {
 		t.Fatal("fixture lost runtime claim")
 	}
-	saved, ok := SchedulerFixtures.Load(h.Scheduler)
+	saved, ok := scenariotest.SchedulerFixtures.Load(h.Scheduler)
 	if !ok {
 		t.Fatal("fixture lost runtime scheduler")
 	}
-	replacementHost, err := NewTestScheduler(h.Scheduler.Transport(), saved.(*SchedulerFixture).Config)
+	replacementHost, err := scenariotest.NewTestScheduler(h.Scheduler.Transport(), saved.(*scenariotest.SchedulerFixture).Config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -196,7 +197,7 @@ func RunNativeRuntimeCheckpointsDoNotGrowHistory(t *testing.T, factories Constru
 	if err != nil {
 		t.Fatal(err)
 	}
-	execution = Wrap(recovered, view)
+	execution = scenariotest.Wrap(recovered, view)
 	if err := h.Scheduler.RegisterExecution(t.Context(), orchestrator.SchedulingRequest{ProjectID: "local", Policy: h.Descriptor}, connector.Issue{ID: issue.ID}, view, execution); err != nil {
 		t.Fatal(err)
 	}
@@ -227,7 +228,7 @@ func RunNativeRuntimeCheckpointsDoNotGrowHistory(t *testing.T, factories Constru
 	}
 }
 
-func RunNativeAttemptTerminalActivityReceipts(t *testing.T, factories Constructors) {
+func runNativeAttemptTerminalActivityReceipts(t *testing.T, factories scenariotest.Constructors) {
 	for _, tt := range []struct {
 		name, outcome string
 		duration      time.Duration
@@ -247,16 +248,16 @@ func RunNativeAttemptTerminalActivityReceipts(t *testing.T, factories Constructo
 		{name: "merge", outcome: "failed", duration: 20 * time.Second, merge: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			h := NewNativeChangeHubConfigured(t, "In Review", []tracker.NativeState{
+			h := scenariotest.NewNativeChangeHubConfigured(t, "In Review", []tracker.NativeState{
 				{Name: "In Progress", Dispatchable: true, Transitions: []string{"Done"}},
 				{Name: "Done", Terminal: true},
-			}, true, false, hubserver.Config{InitialAdminToken: []byte(NativeChangeAdminToken)}, factories)
+			}, true, false, hubserver.Config{InitialAdminToken: []byte(scenariotest.NativeChangeAdminToken)}, factories)
 			issue := h.CreateInProgress(t, tt.name)
 			h.Claim(t, issue.ID)
-			execution := h.Scheduler.RunExecution(issue.ID).(*OwnedExecution)
+			execution := h.Scheduler.RunExecution(issue.ID).(*scenariotest.OwnedExecution)
 			at := time.Now().UTC().Add(-time.Minute)
 			clock := at
-			SetSchedulerNow(h.Scheduler, clock)
+			scenariotest.SetSchedulerNow(h.Scheduler, clock)
 			if tt.preProvider {
 				before, err := h.Admin.RuntimeEvidence(t.Context(), tracker.NativeWorkItemID(issue.ID), "")
 				if err != nil || before.Attempt != nil {
@@ -283,7 +284,7 @@ func RunNativeAttemptTerminalActivityReceipts(t *testing.T, factories Constructo
 				t.Fatal(err)
 			}
 			clock = at.Add(tt.duration)
-			SetSchedulerNow(h.Scheduler, clock)
+			scenariotest.SetSchedulerNow(h.Scheduler, clock)
 			if tt.olderHub {
 				fixtureWithoutFeature(t, execution.Claim.Source.NativeClient(), tracker.NativePreProviderFailureCapability)
 			}
@@ -332,17 +333,17 @@ func RunNativeAttemptTerminalActivityReceipts(t *testing.T, factories Constructo
 	}
 }
 
-func fixtureWithoutFeature(t testing.TB, native *NativeClient, feature string) {
+func fixtureWithoutFeature(t testing.TB, native *scenariotest.NativeClient, feature string) {
 	t.Helper()
 	client := native.Transport()
-	fixture := FixtureClient(client)
+	fixture := scenariotest.FixtureClient(client)
 	next := fixture.Requests.Load()
-	fixture.Requests.Store(ExecutionRoundTrip(func(request *http.Request) (*http.Response, error) {
+	fixture.Requests.Store(scenariotest.ExecutionRoundTrip(func(request *http.Request) (*http.Response, error) {
 		response, err := next.RoundTrip(request)
 		if err != nil || response == nil || !strings.HasSuffix(request.URL.Path, "/capabilities") {
 			return response, err
 		}
-		var capabilities NativeCapabilities
+		var capabilities scenariotest.NativeCapabilities
 		if err := json.NewDecoder(response.Body).Decode(&capabilities); err != nil {
 			return nil, err
 		}

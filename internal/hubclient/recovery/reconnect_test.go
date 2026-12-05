@@ -1,4 +1,4 @@
-package scenariotest
+package recovery_test
 
 import (
 	"bufio"
@@ -25,6 +25,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/hubclient/api"
 	"github.com/digitaldrywood/detent/internal/hubclient/changecreation"
+	"github.com/digitaldrywood/detent/internal/hubclient/internal/scenariotest"
 	"github.com/digitaldrywood/detent/internal/hubclient/recovery"
 	"github.com/digitaldrywood/detent/internal/hubserver"
 	"github.com/digitaldrywood/detent/internal/isolation"
@@ -38,15 +39,17 @@ import (
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
-func RunNativeRunnerReconnectsRetainedAttempt(t *testing.T, factories Constructors) {
-	RepositoryRootOnce.Do(func() { NativeChangeFixtureRoot = os.Getenv("TMPDIR") })
-	newTestClient := func(t testing.TB, config Config) (*Client, error) { return CreateTestClient(t, config, factories) }
-	schedulerFixturesValue := func(scheduler *Scheduler) SchedulerConfig {
-		value, ok := SchedulerFixtures.Load(scheduler)
+func runNativeRunnerReconnectsRetainedAttempt(t *testing.T, factories scenariotest.Constructors) {
+	scenariotest.RepositoryRootOnce.Do(func() { scenariotest.NativeChangeFixtureRoot = os.Getenv("TMPDIR") })
+	newTestClient := func(t testing.TB, config scenariotest.Config) (*scenariotest.Client, error) {
+		return scenariotest.CreateTestClient(t, config, factories)
+	}
+	schedulerFixturesValue := func(scheduler *scenariotest.Scheduler) scenariotest.SchedulerConfig {
+		value, ok := scenariotest.SchedulerFixtures.Load(scheduler)
 		if !ok {
 			t.Fatal("fixture lost recovery scheduler")
 		}
-		return value.(*SchedulerFixture).Config
+		return value.(*scenariotest.SchedulerFixture).Config
 	}
 	t.Parallel()
 	for _, test := range []struct {
@@ -88,17 +91,17 @@ func RunNativeRunnerReconnectsRetainedAttempt(t *testing.T, factories Constructo
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			h := NewNativeChangeHubConfigured(t, "In Review", []tracker.NativeState{
+			h := scenariotest.NewNativeChangeHubConfigured(t, "In Review", []tracker.NativeState{
 				{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress", "Done"}},
 				{Name: "In Progress", Dispatchable: true, Transitions: []string{"In Review", "Done", "Todo", "Blocked"}},
 				{Name: "Blocked", Transitions: []string{"In Progress"}},
 				{Name: "In Review", Transitions: []string{"In Progress", "Done"}},
 				{Name: "Done", Terminal: true, Transitions: []string{"Todo"}},
-			}, true, true, hubserver.Config{InitialAdminToken: []byte(NativeChangeAdminToken)}, factories)
-			FixtureClient(h.Admin.Transport()).BaseURL.Scheme = "https"
+			}, true, true, hubserver.Config{InitialAdminToken: []byte(scenariotest.NativeChangeAdminToken)}, factories)
+			scenariotest.FixtureClient(h.Admin.Transport()).BaseURL.Scheme = "https"
 			issue := h.CreateInProgress(t, "Retained execution")
 			path := filepath.Join(t.TempDir(), "private", "identity.json")
-			identityURL := *FixtureClient(h.Admin.Transport()).BaseURL
+			identityURL := *scenariotest.FixtureClient(h.Admin.Transport()).BaseURL
 			identityURL.Scheme = "https"
 			file, err := runnerauth.Initialize(path, identityURL.String())
 			if err != nil {
@@ -113,7 +116,7 @@ func RunNativeRunnerReconnectsRetainedAttempt(t *testing.T, factories Constructo
 			}
 			redemption := runnerauth.Redemption{Binding: file.Identity.Binding, Credential: file.Credential, Hostname: "retained", DisplayName: "Retained", Capacity: 1, Version: "test", OS: "darwin", Architecture: "arm64", BackendIsolation: isolation.Report{"codex": {isolation.Sandbox, isolation.NativeTrusted}}}
 			var identity runnerauth.Identity
-			if err := FixtureRunnerRequest(t, h.Admin.Transport(), enrollment.Token, http.MethodPost, "/api/v2/organizations/"+string(h.Organization)+"/runner-enrollments/redeem", redemption, &identity); err != nil {
+			if err := scenariotest.FixtureRunnerRequest(t, h.Admin.Transport(), enrollment.Token, http.MethodPost, "/api/v2/organizations/"+string(h.Organization)+"/runner-enrollments/redeem", redemption, &identity); err != nil {
 				t.Fatal(err)
 			}
 			file.Identity = identity
@@ -127,12 +130,12 @@ func RunNativeRunnerReconnectsRetainedAttempt(t *testing.T, factories Constructo
 				scratchRoot = t.TempDir()
 				configuredRoot = scratchRoot
 			}
-			newScheduler := func() *Scheduler {
+			newScheduler := func() *scenariotest.Scheduler {
 				t.Helper()
 				var held atomic.Bool
-				httpClient := *FixtureClient(h.Admin.Transport()).HTTPClient
+				httpClient := *scenariotest.FixtureClient(h.Admin.Transport()).HTTPClient
 				transport := httpClient.Transport
-				httpClient.Transport = ExecutionRoundTrip(func(request *http.Request) (*http.Response, error) {
+				httpClient.Transport = scenariotest.ExecutionRoundTrip(func(request *http.Request) (*http.Response, error) {
 					if test.incompatibleArchive && request.Method == http.MethodGet && strings.Contains(request.URL.Path, "/attempts/") && request.URL.Query().Get("view") != "cleanup" {
 						return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"code":"archive_incompatible","message":"archive section incompatible"}`))}, nil
 					}
@@ -141,11 +144,11 @@ func RunNativeRunnerReconnectsRetainedAttempt(t *testing.T, factories Constructo
 					}
 					return transport.RoundTrip(request)
 				})
-				client, err := newTestClient(t, Config{URL: file.HubURL, IdentityFile: path, HTTPClient: &httpClient})
+				client, err := newTestClient(t, scenariotest.Config{URL: file.HubURL, IdentityFile: path, HTTPClient: &httpClient})
 				if err != nil {
 					t.Fatal(err)
 				}
-				scheduler, err := NewTestScheduler(client, SchedulerConfig{OrganizationID: h.Organization, NativeProjects: map[string]tracker.ProjectID{"local": h.Project}, Machine: Machine{ID: identity.MachineID, Hostname: redemption.Hostname, Capacity: 1, Version: "test", BackendIsolation: redemption.BackendIsolation}, HeartbeatInterval: 30 * time.Second, LeaseTTL: 10 * time.Minute, LeaseHold: func(context.Context) (func(), error) {
+				scheduler, err := scenariotest.NewTestScheduler(client, scenariotest.SchedulerConfig{OrganizationID: h.Organization, NativeProjects: map[string]tracker.ProjectID{"local": h.Project}, Machine: scenariotest.Machine{ID: identity.MachineID, Hostname: redemption.Hostname, Capacity: 1, Version: "test", BackendIsolation: redemption.BackendIsolation}, HeartbeatInterval: 30 * time.Second, LeaseTTL: 10 * time.Minute, LeaseHold: func(context.Context) (func(), error) {
 					held.Store(true)
 					return func() { held.Store(false) }, nil
 				}})
@@ -175,7 +178,7 @@ func RunNativeRunnerReconnectsRetainedAttempt(t *testing.T, factories Constructo
 							return owner.RetireReleasedScratch(ctx, launchRoot)
 						}
 					}
-					scheduler, err = NewTestScheduler(client, config)
+					scheduler, err = scenariotest.NewTestScheduler(client, config)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -185,7 +188,7 @@ func RunNativeRunnerReconnectsRetainedAttempt(t *testing.T, factories Constructo
 			otherScheduler := h.Scheduler
 			h.Scheduler = newScheduler()
 			h.Claim(t, issue.ID)
-			execution := h.Scheduler.RunExecution(issue.ID).(*OwnedExecution)
+			execution := h.Scheduler.RunExecution(issue.ID).(*scenariotest.OwnedExecution)
 			executionIdentity := tracker.NativeExecutionIdentity{Role: runner.RoleCode, Backend: "codex", Model: "test", ReasoningEffort: test.effort}
 			if err := execution.Start(t.Context(), executionIdentity); err != nil {
 				t.Fatal(err)
@@ -289,13 +292,13 @@ func RunNativeRunnerReconnectsRetainedAttempt(t *testing.T, factories Constructo
 
 			var retained tracker.ChangeDetail
 			if test.released {
-				execution.SetRepository(NativeChangeRepository)
-				diff, _ := NativeChangeDiff(NativeChangeFixtureHead("b"), "README.md")(t.Context())
-				execution.SetDiffSource(NativeChangeDiff(diff.HeadSHA, "README.md"))
+				execution.SetRepository(scenariotest.NativeChangeRepository)
+				diff, _ := scenariotest.NativeChangeDiff(scenariotest.NativeChangeFixtureHead("b"), "README.md")(t.Context())
+				execution.SetDiffSource(scenariotest.NativeChangeDiff(diff.HeadSHA, "README.md"))
 				checkpoint.HeadSHA = diff.HeadSHA
 				checkpoint.WorktreeState = "clean"
 				execution.SetChangeSource(func(ctx context.Context, base, head string) (tracker.ChangeSourceCapture, error) {
-					return NativeChangeSourceFixture(ctx, t, base, head), nil
+					return scenariotest.NativeChangeSourceFixture(ctx, t, base, head), nil
 				})
 				if err := execution.Checkpoint(t.Context(), checkpoint); err != nil {
 					t.Fatal(err)
@@ -304,14 +307,14 @@ func RunNativeRunnerReconnectsRetainedAttempt(t *testing.T, factories Constructo
 				if err != nil {
 					t.Fatal(err)
 				}
-				captured := NativeChangeSourceFixture(t.Context(), t, diff.BaseSHA, diff.HeadSHA)
+				captured := scenariotest.NativeChangeSourceFixture(t.Context(), t, diff.BaseSHA, diff.HeadSHA)
 				data := execution.CompletionData()
 				published, err := execution.Claim.Source.NativeClient().PublishChangeVersion(t.Context(), execution.Claim.Lease.WorkItemID, change, tracker.PublishChangeVersion{
 					Mutation:     tracker.Mutation{IdempotencyKey: "seed-version-" + data.AttemptID, LeaseID: execution.Claim.Lease.ID, FencingToken: execution.Claim.Lease.FencingToken},
 					SourceBundle: captured.Bundle,
 					ChangeVersionInput: tracker.ChangeVersionInput{
-						BaseSHA: diff.BaseSHA, HeadSHA: diff.HeadSHA, MergeBaseSHA: diff.BaseSHA, Repository: NativeChangeRepository,
-						Code:      tracker.ChangeArtifact{Kind: "code", URI: NativeChangeRepository + "/commit/" + diff.HeadSHA, SHA256: policy.Digest([]byte(diff.HeadSHA)), Availability: "unverified"},
+						BaseSHA: diff.BaseSHA, HeadSHA: diff.HeadSHA, MergeBaseSHA: diff.BaseSHA, Repository: scenariotest.NativeChangeRepository,
+						Code:      tracker.ChangeArtifact{Kind: "code", URI: scenariotest.NativeChangeRepository + "/commit/" + diff.HeadSHA, SHA256: policy.Digest([]byte(diff.HeadSHA)), Availability: "unverified"},
 						Artifacts: []tracker.ChangeArtifact{}, RunID: data.RunID, AttemptID: data.AttemptID, PolicyID: data.PolicyID, Source: &captured.Source,
 					},
 				})
@@ -341,7 +344,7 @@ func RunNativeRunnerReconnectsRetainedAttempt(t *testing.T, factories Constructo
 				}
 				h.Scheduler = newScheduler()
 				h.Claim(t, issue.ID)
-				newer := h.Scheduler.RunExecution(issue.ID).(*OwnedExecution)
+				newer := h.Scheduler.RunExecution(issue.ID).(*scenariotest.OwnedExecution)
 				if err := newer.Start(t.Context(), executionIdentity); err != nil {
 					t.Fatal(err)
 				}
@@ -395,10 +398,10 @@ func RunNativeRunnerReconnectsRetainedAttempt(t *testing.T, factories Constructo
 
 			if test.released {
 				var replacement tracker.NativeLease
-				var successor *OwnedExecution
+				var successor *scenariotest.OwnedExecution
 				if test.replacement {
 					h.Claim(t, issue.ID)
-					successor = h.Scheduler.RunExecution(issue.ID).(*OwnedExecution)
+					successor = h.Scheduler.RunExecution(issue.ID).(*scenariotest.OwnedExecution)
 					if err := successor.Start(t.Context(), executionIdentity); err != nil {
 						t.Fatal(err)
 					}
@@ -465,7 +468,7 @@ func RunNativeRunnerReconnectsRetainedAttempt(t *testing.T, factories Constructo
 					survivingDescendant.Store(false)
 				}
 				h.Scheduler = newScheduler()
-				if err := h.Scheduler.CheckProjectPolicyWithSource(t.Context(), "local", NativeChangeRepository, h.Descriptor, nil); err != nil {
+				if err := h.Scheduler.CheckProjectPolicyWithSource(t.Context(), "local", scenariotest.NativeChangeRepository, h.Descriptor, nil); err != nil {
 					t.Fatal(err)
 				}
 				after, err := h.Admin.Recovery(t.Context(), current.WorkItemID)
@@ -530,7 +533,7 @@ func RunNativeRunnerReconnectsRetainedAttempt(t *testing.T, factories Constructo
 						t.Fatal(err)
 					}
 				}
-				var independent *OwnedExecution
+				var independent *scenariotest.OwnedExecution
 				candidates, err := h.Scheduler.FetchCandidateIssues(t.Context(), orchestrator.SchedulingRequest{
 					Policy: h.Descriptor, ProjectID: "local", WorkflowStates: []string{"Todo", "In Progress"},
 					CandidateReady: func(_ context.Context, candidate connector.Issue) bool { return candidate.ID == unrelated.ID },
@@ -545,7 +548,7 @@ func RunNativeRunnerReconnectsRetainedAttempt(t *testing.T, factories Constructo
 					if _, err := h.Scheduler.AdoptClaim(t.Context(), candidate, time.Now()); err != nil {
 						t.Fatal(err)
 					}
-					independent = h.Scheduler.RunExecution(unrelated.ID).(*OwnedExecution)
+					independent = h.Scheduler.RunExecution(unrelated.ID).(*scenariotest.OwnedExecution)
 				}
 				if independent == nil {
 					t.Fatal("released reconciliation prevented unrelated dispatch")
@@ -589,7 +592,7 @@ func RunNativeRunnerReconnectsRetainedAttempt(t *testing.T, factories Constructo
 					if _, err := h.Scheduler.AdoptClaim(t.Context(), candidates[0], h.Clock()); err != nil {
 						t.Fatal(err)
 					}
-					resumed := h.Scheduler.RunExecution(issue.ID).(*OwnedExecution)
+					resumed := h.Scheduler.RunExecution(issue.ID).(*scenariotest.OwnedExecution)
 					recovered := resumed.Recovery().SourceAttempt()
 					if recovered == nil || recovered.AttemptID != execution.CompletionData().AttemptID || recovered.Checkpoint.Change.VersionID != retained.Change.CurrentVersion || resumed.Claim.Lease.FencingToken <= original.FencingToken {
 						t.Fatalf("ordinary claim lost retained source: %+v", recovered)
@@ -601,8 +604,8 @@ func RunNativeRunnerReconnectsRetainedAttempt(t *testing.T, factories Constructo
 				return
 			}
 			var dropped atomic.Bool
-			baseTransport := FixtureClient(h.Admin.Transport()).Requests.Load()
-			FixtureClient(h.Admin.Transport()).Requests.Store(ExecutionRoundTrip(func(request *http.Request) (*http.Response, error) {
+			baseTransport := scenariotest.FixtureClient(h.Admin.Transport()).Requests.Load()
+			scenariotest.FixtureClient(h.Admin.Transport()).Requests.Store(scenariotest.ExecutionRoundTrip(func(request *http.Request) (*http.Response, error) {
 				if (test.hold || test.hiddenDependency) && strings.HasSuffix(request.URL.Path, "/events") {
 					return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"code":"unavailable"}`)), Request: request}, nil
 				}
@@ -655,8 +658,8 @@ func RunNativeRunnerReconnectsRetainedAttempt(t *testing.T, factories Constructo
 				return
 			}
 			h.Claim(t, issue.ID)
-			resumed := h.Scheduler.RunExecution(issue.ID).(*OwnedExecution)
-			if !SameCompletionLease(resumed.Claim.Lease, original) || resumed.CompletionData().Sequence != sequence || resumed.CompletionSnapshot().WorktreeState != "dirty" || resumed.CompletionSnapshot().WorktreeHead != checkpoint.HeadSHA {
+			resumed := h.Scheduler.RunExecution(issue.ID).(*scenariotest.OwnedExecution)
+			if !scenariotest.SameCompletionLease(resumed.Claim.Lease, original) || resumed.CompletionData().Sequence != sequence || resumed.CompletionSnapshot().WorktreeState != "dirty" || resumed.CompletionSnapshot().WorktreeHead != checkpoint.HeadSHA {
 				t.Fatalf("reconnect replaced authority or checkpoint: lease=%s original=%s sequence=%d want=%d", resumed.Claim.Lease.ID, original.ID, resumed.CompletionData().Sequence, sequence)
 			}
 			retainedAttempt, found := recovery.ActiveAttempt(resumed.Recovery().Attempts, original)
