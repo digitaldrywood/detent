@@ -14,8 +14,12 @@ function makeCapacity(percentUsed: number | undefined): ProviderCapacity {
   return {
     provider: "anthropic",
     backend: "claude-design",
+    account_alias: "local",
     billing: "subscription",
     availability: "unknown",
+    observed_at: "2026-12-04T20:55:00Z",
+    used: 0,
+    state: "ok",
     usage_windows: [
       {
         kind: "seven_day",
