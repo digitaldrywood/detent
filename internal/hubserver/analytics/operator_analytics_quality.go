@@ -1,4 +1,4 @@
-package hubserver
+package analytics
 
 import (
 	"context"
@@ -13,26 +13,27 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/reportdata"
 	"github.com/digitaldrywood/detent/internal/hubserver/reportstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-func (s *Service) readAnalyticsLandingPopulationTenant(ctx context.Context, scope hubscope.NativeScope, w operatortool.AnalyticsWindow, name string, reopened []tracker.NativeWorkItemID, escaped []string) (analyticsLandingPopulation, error) {
-	out := analyticsLandingPopulation{Items: []nativeAnalyticsLanding{}}
-	after, cursor, key, err := s.analyticsFactSeek(ctx, scope, w, name)
+func (s *Service) ReadLandingPopulation(ctx context.Context, scope hubscope.NativeScope, w operatortool.AnalyticsWindow, name string, reopened []tracker.NativeWorkItemID, escaped []string) (LandingPopulation, error) {
+	out := LandingPopulation{Items: []reportdata.NativeAnalyticsLanding{}}
+	after, cursor, key, err := s.FactSeek(ctx, scope, w, name)
 	if err != nil {
 		return out, err
 	}
 	defer clear(key)
-	repository, ok := s.config.TenantRepository.(tenantstore.SnapshotRepository)
+	repository, ok := s.deps.TenantRepository.(tenantstore.SnapshotRepository)
 	if !ok {
 		return out, hubapi.NativeWorkItemStorageUnavailable()
 	}
 	var page eventstore.AnalyticsLandingPage
 	err = repository.ReadTenantSnapshot(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		principal, err := s.analyticsSnapshotPrincipal(ctx, r, scope)
+		principal, err := s.SnapshotPrincipal(ctx, r, scope)
 		if err != nil {
 			return err
 		}
@@ -40,19 +41,19 @@ func (s *Service) readAnalyticsLandingPopulationTenant(ctx context.Context, scop
 		if !ok {
 			return hubapi.NativeWorkItemStorageUnavailable()
 		}
-		page, err = owner.ReadAnalyticsLandingPage(ctx, eventstore.AnalyticsLandingQuery{ProjectID: scope.Project, Principal: principal, From: w.From, To: w.To, Limit: maxAnalyticsPopulation, AllVersions: name == "quality_landings", After: after.Landing, ReopenedItems: reopened, EscapedVersions: escaped})
+		page, err = owner.ReadAnalyticsLandingPage(ctx, eventstore.AnalyticsLandingQuery{ProjectID: scope.Project, Principal: principal, From: w.From, To: w.To, Limit: reportdata.MaxAnalyticsPopulation, AllVersions: name == "quality_landings", After: after.Landing, ReopenedItems: reopened, EscapedVersions: escaped})
 		return err
 	})
 	if err != nil {
 		return out, err
 	}
 	out.Partial, out.HistoryUnknown = page.Partial, page.HistoryUnknown
-	content := eventstore.NewContent(s.runDetailStoreFor(ctx))
+	content := eventstore.NewContent(s.deps.RunDetailStoreFor(ctx))
 	for _, row := range page.Items {
 		if row.OrganizationID != scope.Organization || row.ProjectID != scope.Project {
 			return out, artifact.ErrIntegrity
 		}
-		if !analyticsCohortAllows(ctx, row.WorkItemID) {
+		if !CohortAllows(ctx, row.WorkItemID) {
 			continue
 		}
 		value, err := content.VersionLanding(ctx, row)
@@ -62,18 +63,18 @@ func (s *Service) readAnalyticsLandingPopulationTenant(ctx context.Context, scop
 		if name == "landings" {
 			value.Quality = nil
 		}
-		out.Items = append(out.Items, nativeAnalyticsLanding{ChangeID: row.ChangeID, WorkItemID: row.WorkItemID, Landing: value})
+		out.Items = append(out.Items, reportdata.NativeAnalyticsLanding{ChangeID: row.ChangeID, WorkItemID: row.WorkItemID, Landing: value})
 	}
 	if page.Next.ChangeID != "" {
 		if len(key) == 0 {
 			out.Partial = true
 			out.ContinuationUnavailable = true
 		} else {
-			token, err := s.encodeAnalyticsFactCursor(cursor, key, analyticsFactCursor{Landing: page.Next}, name)
+			token, err := s.EncodeFactCursor(cursor, key, FactCursor{Landing: page.Next}, name)
 			if err != nil {
 				return out, err
 			}
-			if paging := analyticsPagingFromContext(ctx); paging != nil {
+			if paging := PagingFromContext(ctx); paging != nil {
 				paging.Next[name] = token
 			}
 		}
@@ -81,22 +82,22 @@ func (s *Service) readAnalyticsLandingPopulationTenant(ctx context.Context, scop
 	return out, nil
 }
 
-func (s *Service) readAnalyticsQualityInputsTenant(ctx context.Context, scope hubscope.NativeScope, w operatortool.AnalyticsWindow) (analyticsQualityInputs, error) {
-	out := analyticsQualityInputs{Landings: []nativeAnalyticsLanding{}, Events: []qualityHistoryEvent{}, Discussions: []qualityDiscussion{}}
-	ctx, _, err := analyticsPagingContext(ctx, "")
+func (s *Service) ReadQualityInputs(ctx context.Context, scope hubscope.NativeScope, w operatortool.AnalyticsWindow) (reportdata.AnalyticsQualityInputs, error) {
+	out := reportdata.AnalyticsQualityInputs{Landings: []reportdata.NativeAnalyticsLanding{}, Events: []reportdata.QualityHistoryEvent{}, Discussions: []reportdata.QualityDiscussion{}}
+	ctx, _, err := PagingContext(ctx, "")
 	if err != nil {
 		return out, err
 	}
-	repository, ok := s.config.TenantRepository.(tenantstore.SnapshotRepository)
+	repository, ok := s.deps.TenantRepository.(tenantstore.SnapshotRepository)
 	if !ok {
 		return out, hubapi.NativeWorkItemStorageUnavailable()
 	}
-	after, eventCursor, eventKey, err := s.analyticsFactSeek(ctx, scope, w, "quality_events")
+	after, eventCursor, eventKey, err := s.FactSeek(ctx, scope, w, "quality_events")
 	if err != nil {
 		return out, err
 	}
 	defer clear(eventKey)
-	evidenceAfter, evidenceCursor, evidenceKey, err := s.analyticsFactSeek(ctx, scope, w, "quality_evidence")
+	evidenceAfter, evidenceCursor, evidenceKey, err := s.FactSeek(ctx, scope, w, "quality_evidence")
 	if err != nil {
 		return out, err
 	}
@@ -104,7 +105,7 @@ func (s *Service) readAnalyticsQualityInputsTenant(ctx context.Context, scope hu
 	var workflow eventstore.AnalyticsWorkflowPage
 	var evidence eventstore.AnalyticsEvidencePage
 	err = repository.ReadTenantSnapshot(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		principal, err := s.analyticsSnapshotPrincipal(ctx, r, scope)
+		principal, err := s.SnapshotPrincipal(ctx, r, scope)
 		if err != nil {
 			return err
 		}
@@ -116,18 +117,18 @@ func (s *Service) readAnalyticsQualityInputsTenant(ctx context.Context, scope hu
 		if !ok {
 			return hubapi.NativeWorkItemStorageUnavailable()
 		}
-		workflow, err = workflowOwner.ReadAnalyticsWorkflowPage(ctx, eventstore.AnalyticsWorkflowQuery{ProjectID: scope.Project, Principal: principal, From: w.From, To: w.To, Limit: maxAnalyticsPopulation, After: after.Workflow})
+		workflow, err = workflowOwner.ReadAnalyticsWorkflowPage(ctx, eventstore.AnalyticsWorkflowQuery{ProjectID: scope.Project, Principal: principal, From: w.From, To: w.To, Limit: reportdata.MaxAnalyticsPopulation, After: after.Workflow})
 		if err != nil {
 			return err
 		}
-		evidence, err = evidenceOwner.ReadAnalyticsEvidencePage(ctx, eventstore.AnalyticsEvidenceQuery{ProjectID: scope.Project, Principal: principal, From: w.From, To: w.To, Limit: maxAnalyticsPopulation, After: evidenceAfter.Evidence})
+		evidence, err = evidenceOwner.ReadAnalyticsEvidencePage(ctx, eventstore.AnalyticsEvidenceQuery{ProjectID: scope.Project, Principal: principal, From: w.From, To: w.To, Limit: reportdata.MaxAnalyticsPopulation, After: evidenceAfter.Evidence})
 		return err
 	})
 	if err != nil {
 		return out, err
 	}
 	out.Partial = workflow.Partial || evidence.Partial
-	content := eventstore.NewContent(s.runDetailStoreFor(ctx))
+	content := eventstore.NewContent(s.deps.RunDetailStoreFor(ctx))
 	reopened := []tracker.NativeWorkItemID{}
 	seenReopened := map[tracker.NativeWorkItemID]bool{}
 	escaped := []string{}
@@ -136,14 +137,14 @@ func (s *Service) readAnalyticsQualityInputsTenant(ctx context.Context, scope hu
 		if row.Event.OrganizationID != scope.Organization || row.Event.ProjectID != scope.Project {
 			return out, artifact.ErrIntegrity
 		}
-		if !analyticsCohortAllows(ctx, row.Event.WorkItemID) {
+		if !CohortAllows(ctx, row.Event.WorkItemID) {
 			continue
 		}
 		value, err := content.Event(ctx, row.Event)
 		if err != nil {
 			return out, err
 		}
-		out.Events = append(out.Events, qualityHistoryEvent{ID: value.ID, Item: string(value.AggregateID), Kind: value.Type, ToTerminal: row.ToTerminal, At: value.RecordedAt, Data: value.Data})
+		out.Events = append(out.Events, reportdata.QualityHistoryEvent{ID: value.ID, Item: string(value.AggregateID), Kind: value.Type, ToTerminal: row.ToTerminal, At: value.RecordedAt, Data: value.Data})
 		if strings.EqualFold(value.Data.FromState, "Done") && !seenReopened[value.AggregateID] {
 			seenReopened[value.AggregateID] = true
 			reopened = append(reopened, value.AggregateID)
@@ -153,7 +154,7 @@ func (s *Service) readAnalyticsQualityInputsTenant(ctx context.Context, scope hu
 		if row.Evidence.OrganizationID != scope.Organization {
 			return out, artifact.ErrIntegrity
 		}
-		if !analyticsCohortAllows(ctx, row.WorkItemID) {
+		if !CohortAllows(ctx, row.WorkItemID) {
 			continue
 		}
 		raw, err := content.Evidence(ctx, row.Evidence)
@@ -165,7 +166,7 @@ func (s *Service) readAnalyticsQualityInputsTenant(ctx context.Context, scope hu
 			if err != nil {
 				return out, err
 			}
-			out.Events = append(out.Events, qualityHistoryEvent{ID: review.ID, Item: string(row.WorkItemID), Kind: "changes_requested", VersionID: review.VersionID, At: review.CreatedAt})
+			out.Events = append(out.Events, reportdata.QualityHistoryEvent{ID: review.ID, Item: string(row.WorkItemID), Kind: "changes_requested", VersionID: review.VersionID, At: review.CreatedAt})
 		} else {
 			var value tracker.ChangeDiscussion
 			version := ""
@@ -176,7 +177,7 @@ func (s *Service) readAnalyticsQualityInputsTenant(ctx context.Context, scope hu
 				return out, artifact.ErrIntegrity
 			}
 			value.Escape.Kind, value.Escape.Cause, value.Escape.ObservedAt, value.Escape.InstanceID, value.Escape.HumanOverride = row.Escape.Kind, row.Escape.Cause, row.Escape.ObservedAt, row.Escape.InstanceID, row.Escape.HumanOverride
-			out.Discussions = append(out.Discussions, qualityDiscussion{ChangeID: row.Evidence.ChangeID, ChangeDiscussion: value})
+			out.Discussions = append(out.Discussions, reportdata.QualityDiscussion{ChangeID: row.Evidence.ChangeID, ChangeDiscussion: value})
 			identity := row.Evidence.ChangeID + "/" + value.VersionID
 			if !seenEscaped[identity] {
 				seenEscaped[identity] = true
@@ -184,13 +185,13 @@ func (s *Service) readAnalyticsQualityInputsTenant(ctx context.Context, scope hu
 			}
 		}
 	}
-	paging := analyticsPagingFromContext(ctx)
+	paging := PagingFromContext(ctx)
 	if workflow.Next.ID != "" {
 		if len(eventKey) == 0 {
 			out.Partial = true
 			out.Unavailable = append(out.Unavailable, "quality_events_continuation_requires_secret_keys")
 		} else {
-			token, err := s.encodeAnalyticsFactCursor(eventCursor, eventKey, analyticsFactCursor{Workflow: workflow.Next}, "quality_events")
+			token, err := s.EncodeFactCursor(eventCursor, eventKey, FactCursor{Workflow: workflow.Next}, "quality_events")
 			if err != nil {
 				return out, err
 			}
@@ -202,14 +203,14 @@ func (s *Service) readAnalyticsQualityInputsTenant(ctx context.Context, scope hu
 			out.Partial = true
 			out.Unavailable = append(out.Unavailable, "quality_evidence_continuation_requires_secret_keys")
 		} else {
-			token, err := s.encodeAnalyticsFactCursor(evidenceCursor, evidenceKey, analyticsFactCursor{Evidence: evidence.Next}, "quality_evidence")
+			token, err := s.EncodeFactCursor(evidenceCursor, evidenceKey, FactCursor{Evidence: evidence.Next}, "quality_evidence")
 			if err != nil {
 				return out, err
 			}
 			paging.Next["quality_evidence"] = token
 		}
 	}
-	landings, err := s.readAnalyticsLandingPopulationTenant(ctx, scope, w, "quality_landings", reopened, escaped)
+	landings, err := s.ReadLandingPopulation(ctx, scope, w, "quality_landings", reopened, escaped)
 	if err != nil {
 		return out, err
 	}
@@ -221,7 +222,7 @@ func (s *Service) readAnalyticsQualityInputsTenant(ctx context.Context, scope hu
 	if landings.ContinuationUnavailable {
 		out.Unavailable = append(out.Unavailable, "quality_landings_continuation_requires_secret_keys")
 	}
-	worked, partial, unavailable, err := s.readAnalyticsWorkedPopulationTenant(ctx, scope, w)
+	worked, partial, unavailable, err := s.ReadWorkedPopulation(ctx, scope, w)
 	if err != nil {
 		return out, err
 	}
@@ -231,22 +232,22 @@ func (s *Service) readAnalyticsQualityInputsTenant(ctx context.Context, scope hu
 	return out, nil
 }
 
-func (s *Service) readAnalyticsWorkedPopulationTenant(ctx context.Context, scope hubscope.NativeScope, w operatortool.AnalyticsWindow) ([]qualityHistoryEvent, bool, []string, error) {
-	out := []qualityHistoryEvent{}
+func (s *Service) ReadWorkedPopulation(ctx context.Context, scope hubscope.NativeScope, w operatortool.AnalyticsWindow) ([]reportdata.QualityHistoryEvent, bool, []string, error) {
+	out := []reportdata.QualityHistoryEvent{}
 	unavailable := []string{}
-	after, cursor, key, err := s.analyticsAttemptCursor(ctx, scope, w, "", "quality_worked")
+	after, cursor, key, err := s.AttemptCursor(ctx, scope, w, "", "quality_worked")
 	if err != nil {
 		return out, false, nil, err
 	}
 	defer clear(key)
-	repository, ok := s.config.TenantRepository.(tenantstore.SnapshotRepository)
+	repository, ok := s.deps.TenantRepository.(tenantstore.SnapshotRepository)
 	if !ok {
 		return out, false, nil, hubapi.NativeWorkItemStorageUnavailable()
 	}
 	var page reportstore.AnalyticsAttemptPage
 	unknownEvents := map[string]eventstore.Event{}
 	err = repository.ReadTenantSnapshot(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		principal, err := s.analyticsSnapshotPrincipal(ctx, r, scope)
+		principal, err := s.SnapshotPrincipal(ctx, r, scope)
 		if err != nil {
 			return err
 		}
@@ -254,13 +255,13 @@ func (s *Service) readAnalyticsWorkedPopulationTenant(ctx context.Context, scope
 		if !ok {
 			return hubapi.NativeWorkItemStorageUnavailable()
 		}
-		page, err = owner.ReadAnalyticsAttemptPage(ctx, reportstore.AnalyticsAttemptQuery{ProjectID: scope.Project, Principal: principal, RunnerIDs: analyticsCohortRunners(ctx), From: w.From, To: w.To, Limit: maxAnalyticsPopulation, After: after, StartedInWindow: true, OldestFirst: true})
+		page, err = owner.ReadAnalyticsAttemptPage(ctx, reportstore.AnalyticsAttemptQuery{ProjectID: scope.Project, Principal: principal, RunnerIDs: CohortRunners(ctx), From: w.From, To: w.To, Limit: reportdata.MaxAnalyticsPopulation, After: after, StartedInWindow: true, OldestFirst: true})
 		if err != nil {
 			return err
 		}
 		unknown := []string{}
 		for _, row := range page.Items {
-			if analyticsCohortAllows(ctx, row.WorkItemID) && (row.Role == nil || *row.Role == "") {
+			if CohortAllows(ctx, row.WorkItemID) && (row.Role == nil || *row.Role == "") {
 				unknown = append(unknown, row.AttemptID)
 			}
 		}
@@ -294,7 +295,7 @@ func (s *Service) readAnalyticsWorkedPopulationTenant(ctx context.Context, scope
 		if row.ProjectID != scope.Project {
 			return out, false, nil, artifact.ErrIntegrity
 		}
-		if !analyticsCohortAllows(ctx, row.WorkItemID) {
+		if !CohortAllows(ctx, row.WorkItemID) {
 			continue
 		}
 		role := hubapi.StringValue(row.Role)
@@ -308,7 +309,7 @@ func (s *Service) readAnalyticsWorkedPopulationTenant(ctx context.Context, scope
 			if event.WorkItemID != row.WorkItemID {
 				return out, false, nil, artifact.ErrIntegrity
 			}
-			value, _, err := eventstore.NewContent(s.runDetailStoreFor(ctx)).AnalyticsEvent(ctx, event)
+			value, _, err := eventstore.NewContent(s.deps.RunDetailStoreFor(ctx)).AnalyticsEvent(ctx, event)
 			if errors.Is(err, artifact.ErrMissing) {
 				partial = true
 				unavailable = append(unavailable, "quality_worked_role_unavailable")
@@ -333,7 +334,7 @@ func (s *Service) readAnalyticsWorkedPopulationTenant(ctx context.Context, scope
 			}
 		}
 		if role == "code" || role == "rework" {
-			out = append(out, qualityHistoryEvent{Item: string(row.WorkItemID), Kind: "worked", At: row.StartedAt})
+			out = append(out, reportdata.QualityHistoryEvent{Item: string(row.WorkItemID), Kind: "worked", At: row.StartedAt})
 		}
 	}
 	if page.Next.ID != "" {
@@ -341,11 +342,11 @@ func (s *Service) readAnalyticsWorkedPopulationTenant(ctx context.Context, scope
 			partial = true
 			unavailable = append(unavailable, "quality_worked_continuation_requires_secret_keys")
 		} else {
-			token, err := s.encodeAnalyticsAttemptCursor(cursor, key, page.Next, "quality_worked")
+			token, err := s.EncodeAttemptCursor(cursor, key, page.Next, "quality_worked")
 			if err != nil {
 				return out, false, nil, err
 			}
-			if paging := analyticsPagingFromContext(ctx); paging != nil {
+			if paging := PagingFromContext(ctx); paging != nil {
 				paging.Next["quality_worked"] = token
 			}
 		}
@@ -353,10 +354,10 @@ func (s *Service) readAnalyticsWorkedPopulationTenant(ctx context.Context, scope
 	return out, partial, slices.Compact(unavailable), nil
 }
 
-func (s *Service) readAnalyticsQualityTenant(ctx context.Context, scope hubscope.NativeScope, r operatortool.AnalyticsRequest, w operatortool.AnalyticsWindow) (analyticsQuality, error) {
-	inputs, err := s.readAnalyticsQualityInputsTenant(ctx, scope, w)
+func (s *Service) ReadQuality(ctx context.Context, scope hubscope.NativeScope, r operatortool.AnalyticsRequest, w operatortool.AnalyticsWindow) (reportdata.AnalyticsQuality, error) {
+	inputs, err := s.ReadQualityInputs(ctx, scope, w)
 	if err != nil {
-		return analyticsQuality{}, err
+		return reportdata.AnalyticsQuality{}, err
 	}
-	return projectAnalyticsQualityInputs(inputs, r, w)
+	return reportdata.ProjectAnalyticsQualityInputs(inputs, r, w)
 }

@@ -1,4 +1,4 @@
-package hubserver
+package analytics
 
 import (
 	"context"
@@ -10,28 +10,29 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/reportdata"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-func (s *Service) projectNativeAnalyticsResidenceTenant(ctx context.Context, scope hubscope.NativeScope, r operatortool.AnalyticsRequest, out *nativeAnalyticsProject) error {
+func (s *Service) ProjectResidence(ctx context.Context, scope hubscope.NativeScope, r operatortool.AnalyticsRequest, out *reportdata.NativeAnalyticsProject) error {
 	var live bool
-	if value, ok := ctx.Value(analyticsLiveIssuesKey{}).(bool); ok {
+	if value, ok := ctx.Value(reportdata.AnalyticsLiveIssuesKey{}).(bool); ok {
 		live = value
 	}
-	after, cursor, key, err := s.analyticsResidenceSeek(ctx, scope, out.Window, live)
+	after, cursor, key, err := s.ResidenceSeek(ctx, scope, out.Window, live)
 	if err != nil {
 		return err
 	}
 	defer clear(key)
-	repository, ok := s.config.TenantRepository.(tenantstore.SnapshotRepository)
+	repository, ok := s.deps.TenantRepository.(tenantstore.SnapshotRepository)
 	if !ok {
 		return hubapi.NativeWorkItemStorageUnavailable()
 	}
 	var page eventstore.AnalyticsResidencePage
 	err = repository.ReadTenantSnapshot(ctx, scope.Organization, corestore.Serving, func(reader tenantstore.Reader) error {
-		principal, err := s.analyticsSnapshotPrincipal(ctx, reader, scope)
+		principal, err := s.SnapshotPrincipal(ctx, reader, scope)
 		if err != nil {
 			return err
 		}
@@ -39,21 +40,21 @@ func (s *Service) projectNativeAnalyticsResidenceTenant(ctx context.Context, sco
 		if !ok {
 			return hubapi.NativeWorkItemStorageUnavailable()
 		}
-		page, err = owner.ReadAnalyticsResidencePage(ctx, eventstore.AnalyticsResidenceQuery{ProjectID: scope.Project, Principal: principal, From: out.Window.From, To: out.Window.To, Limit: maxAnalyticsPopulation, Live: live, IssuesAfter: after.IssuesAfter, EventsAfterItem: after.EventItem, EventsAfterSequence: after.EventSequence})
+		page, err = owner.ReadAnalyticsResidencePage(ctx, eventstore.AnalyticsResidenceQuery{ProjectID: scope.Project, Principal: principal, From: out.Window.From, To: out.Window.To, Limit: reportdata.MaxAnalyticsPopulation, Live: live, IssuesAfter: after.IssuesAfter, EventsAfterItem: after.EventItem, EventsAfterSequence: after.EventSequence})
 		return err
 	})
 	if err != nil {
 		return err
 	}
-	page.Issues = slices.DeleteFunc(page.Issues, func(row eventstore.AnalyticsResidenceIssue) bool { return !analyticsCohortAllows(ctx, row.WorkItemID) })
+	page.Issues = slices.DeleteFunc(page.Issues, func(row eventstore.AnalyticsResidenceIssue) bool { return !CohortAllows(ctx, row.WorkItemID) })
 	states := map[string]tracker.NativeState{}
 	for _, state := range page.States {
 		states[state.Name] = state
 	}
-	issues := make([]analyticsResidenceIssue, len(page.Issues))
+	issues := make([]reportdata.AnalyticsResidenceIssue, len(page.Issues))
 	byID := map[tracker.NativeWorkItemID]int{}
 	for i, issue := range page.Issues {
-		issues[i] = analyticsResidenceIssue{Id: string(issue.WorkItemID), Created: issue.CreatedAt, Initial: issue.InitialState, Partial: after.EventItem != ""}
+		issues[i] = reportdata.AnalyticsResidenceIssue{Id: string(issue.WorkItemID), Created: issue.CreatedAt, Initial: issue.InitialState, Partial: after.EventItem != ""}
 		byID[issue.WorkItemID] = i
 		if after.EventItem != "" {
 			issues[i].Initial = ""
@@ -62,12 +63,12 @@ func (s *Service) projectNativeAnalyticsResidenceTenant(ctx context.Context, sco
 			issues[i].Partial = true
 		}
 	}
-	content := eventstore.NewContent(s.runDetailStoreFor(ctx))
+	content := eventstore.NewContent(s.deps.RunDetailStoreFor(ctx))
 	for _, row := range page.Events {
 		if row.OrganizationID != scope.Organization || row.ProjectID != scope.Project {
 			return artifact.ErrIntegrity
 		}
-		if !analyticsCohortAllows(ctx, row.WorkItemID) {
+		if !CohortAllows(ctx, row.WorkItemID) {
 			continue
 		}
 		i, ok := byID[row.WorkItemID]
@@ -86,21 +87,21 @@ func (s *Service) projectNativeAnalyticsResidenceTenant(ctx context.Context, sco
 				continue
 			}
 		}
-		issues[i].Events = append(issues[i].Events, analyticsResidenceEvent{At: value.RecordedAt, Kind: value.Type, Data: value.Data})
+		issues[i].Events = append(issues[i].Events, reportdata.AnalyticsResidenceEvent{At: value.RecordedAt, Kind: value.Type, Data: value.Data})
 	}
-	paging := analyticsPagingFromContext(ctx)
+	paging := PagingFromContext(ctx)
 	if paging == nil {
 		return errors.New("analytics residence paging context unavailable")
 	}
 	if page.IssuesMore && len(key) > 0 {
-		token, err := s.encodeAnalyticsResidenceCursor(cursor, key, analyticsResidenceCursor{IssuesAfter: page.IssuesAfter}, "residence_issues")
+		token, err := s.EncodeResidenceCursor(cursor, key, ResidenceCursor{IssuesAfter: page.IssuesAfter}, "residence_issues")
 		if err != nil {
 			return err
 		}
 		paging.Next["residence_issues"] = token
 	}
 	if page.EventsMore && len(key) > 0 {
-		token, err := s.encodeAnalyticsResidenceCursor(cursor, key, analyticsResidenceCursor{IssuesAfter: after.IssuesAfter, EventItem: page.EventsAfterItem, EventSequence: page.EventsAfterSequence}, "residence_events")
+		token, err := s.EncodeResidenceCursor(cursor, key, ResidenceCursor{IssuesAfter: after.IssuesAfter, EventItem: page.EventsAfterItem, EventSequence: page.EventsAfterSequence}, "residence_events")
 		if err != nil {
 			return err
 		}
@@ -110,5 +111,5 @@ func (s *Service) projectNativeAnalyticsResidenceTenant(ctx context.Context, sco
 	if (page.IssuesMore || page.EventsMore) && len(key) == 0 {
 		out.Unavailable = append(out.Unavailable, "residence_continuation_requires_secret_keys")
 	}
-	return projectAnalyticsResidencePopulation(states, issues, clipped, r, out)
+	return reportdata.ProjectAnalyticsResidencePopulation(states, issues, clipped, r, out)
 }

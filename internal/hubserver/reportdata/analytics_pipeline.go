@@ -1,4 +1,4 @@
-package reports
+package reportdata
 
 import (
 	"crypto/sha256"
@@ -8,12 +8,10 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/gate"
-	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
-	"github.com/digitaldrywood/detent/internal/hubserver/reportdata"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 )
 
-type pipelineStage struct {
+type PipelineStage struct {
 	Stage    string                         `json:"stage"`
 	Duration operatortool.AnalyticsDuration `json:"duration"`
 	Executed int                            `json:"executed"`
@@ -22,15 +20,15 @@ type pipelineStage struct {
 }
 
 type PipelineReport struct {
-	Stages  []pipelineStage `json:"stages"`
+	Stages  []PipelineStage `json:"stages"`
 	Partial bool            `json:"partial"`
 	Source  string          `json:"source"`
 }
 
 func SummarizePipelineTimings(timings []gate.PipelineTiming, w operatortool.AnalyticsWindow) PipelineReport {
-	out := PipelineReport{Stages: []pipelineStage{}, Source: "recorded_receipts_and_workflow_timestamps; intervals_clipped_to_window; unique_receipts; quantiles_linear_interpolation; reused_duration_excluded"}
+	out := PipelineReport{Stages: []PipelineStage{}, Source: "recorded_receipts_and_workflow_timestamps; intervals_clipped_to_window; unique_receipts; quantiles_linear_interpolation; reused_duration_excluded"}
 	seen := map[string]bool{}
-	stages := map[string]*pipelineStage{}
+	stages := map[string]*PipelineStage{}
 	durations := map[string][]float64{}
 	for _, timing := range timings {
 		if timing.Execution != "" && (timing.HeadSHA == "" || timing.TreeSHA == "") {
@@ -46,7 +44,7 @@ func SummarizePipelineTimings(timings []gate.PipelineTiming, w operatortool.Anal
 		seen[timing.ReceiptID] = true
 		stage := stages[timing.Stage]
 		if stage == nil {
-			stage = &pipelineStage{Stage: timing.Stage, Outcomes: map[string]int{}}
+			stage = &PipelineStage{Stage: timing.Stage, Outcomes: map[string]int{}}
 			stages[timing.Stage] = stage
 		}
 		if timing.Execution == "reused" {
@@ -59,11 +57,11 @@ func SummarizePipelineTimings(timings []gate.PipelineTiming, w operatortool.Anal
 		if timing.Outcome != "" {
 			stage.Outcomes[timing.Outcome]++
 		}
-		seconds := max(0, hubapi.MinTime(timing.FinishedAt, w.To).Sub(hubapi.MaxTime(timing.StartedAt, w.From)).Seconds())
+		seconds := max(0, minTime(timing.FinishedAt, w.To).Sub(maxTime(timing.StartedAt, w.From)).Seconds())
 		durations[timing.Stage] = append(durations[timing.Stage], seconds)
 	}
 	for name, stage := range stages {
-		stage.Duration = reportdata.Duration(durations[name])
+		stage.Duration = Duration(durations[name])
 		out.Stages = append(out.Stages, *stage)
 	}
 	sort.Slice(out.Stages, func(i, j int) bool { return out.Stages[i].Stage < out.Stages[j].Stage })
@@ -89,7 +87,7 @@ func UniquePipelineTimings(timings []gate.PipelineTiming, w operatortool.Analyti
 	return out
 }
 
-func residencePipelineTimings(timeline AnalyticsResidenceTimeline, attempts []NativeAnalyticsAttempt) []gate.PipelineTiming {
+func ResidencePipelineTimings(timeline AnalyticsResidenceTimeline, attempts []NativeAnalyticsAttempt) []gate.PipelineTiming {
 	out := []gate.PipelineTiming{}
 	if timeline.Issue.Partial {
 		return out

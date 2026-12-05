@@ -100,7 +100,7 @@ func TestReportReworkClassTotals(t *testing.T) {
 		{AttemptID: "after_squash", WorkItemID: "wi_b", StartedAt: at(6)},
 	}
 	usage := map[string][]usagereport.Row{"before": {{Cost: 100}}, "after_conflict": {{Cost: 1}}, "after_protected": {{Cost: 2}, {Cost: 3}}, "after_squash": {{Cost: 4}}}
-	got := reportReworkClasses(quality.returns, attempts, usage)
+	got := reportReworkClasses(quality.Returns, attempts, usage)
 	want := []ReportClassTotal{
 		{Class: "Conflict on landing", Kind: reportKindIssue, Count: 2, Issues: 2, Cost: 5},
 		{Class: "Landing refused: protected base", Kind: reportKindInfrastructure, Count: 1, Issues: 1, Cost: 5},

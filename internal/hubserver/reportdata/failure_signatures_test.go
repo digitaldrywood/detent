@@ -1,4 +1,4 @@
-package reports
+package reportdata
 
 import (
 	"encoding/json"

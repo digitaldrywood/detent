@@ -148,12 +148,12 @@ func ApplyPostgresReportHistory(out *HostedReportsReport, history []reportstore.
 	postgresReportTiming(&out.Completion, mergeReportsCompletion(current))
 	postgresReportTiming(&out.Previous, mergeReportsCompletion(previous))
 	out.Rework = postgresReportClasses(reworks)
-	out.Analytics.Quality.returns = nil
+	out.Analytics.Quality.Returns = nil
 	issueReturns := map[string]bool{}
 	out.Analytics.Quality.InfraReturns = 0
 	out.Analytics.Quality.Causes = map[string]int{}
 	for _, event := range reworks {
-		out.Analytics.Quality.returns = append(out.Analytics.Quality.returns, qualityReturn{item: event.item, at: event.at, class: event.class})
+		out.Analytics.Quality.Returns = append(out.Analytics.Quality.Returns, qualityReturn{Item: event.item, At: event.at, Class: event.class})
 		out.Analytics.Quality.Causes[event.class.Name]++
 		if event.class.Kind == reportKindInfrastructure {
 			out.Analytics.Quality.InfraReturns++

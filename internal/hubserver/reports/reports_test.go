@@ -64,8 +64,8 @@ func TestReportsCompletionPopulation(t *testing.T) {
 		claim := func(hour int) AnalyticsResidenceEvent {
 			return AnalyticsResidenceEvent{At: at(hour), Kind: "scheduler.decision"}
 		}
-		todo := analyticsResidenceSpan{Lane: "Todo", From: base, To: at(2), queueTo: at(2)}
-		rework := analyticsResidenceSpan{Lane: "Rework", From: at(2), To: at(5), queueTo: at(3)}
+		todo := analyticsResidenceSpan{Lane: "Todo", From: base, To: at(2), QueueTo: at(2)}
+		rework := analyticsResidenceSpan{Lane: "Rework", From: at(2), To: at(5), QueueTo: at(3)}
 		for _, check := range []struct {
 			name    string
 			events  []AnalyticsResidenceEvent
@@ -82,25 +82,25 @@ func TestReportsCompletionPopulation(t *testing.T) {
 				var spans []analyticsResidenceSpan
 				done, reworked := 0, 0
 				for _, event := range check.events {
-					delta := fold.append(event)
-					if delta.hasSpan {
-						spans = append(spans, delta.span)
+					delta := fold.Append(event)
+					if delta.HasSpan {
+						spans = append(spans, delta.Span)
 					}
 					if delta.Done {
 						done++
 					}
-					if delta.rework {
+					if delta.Rework {
 						reworked++
 					}
 				}
 				if !reflect.DeepEqual(spans, check.spans) || fold.Issue.Partial != check.partial || fold.State != "Done" || fold.Entered != at(5) || fold.Started == nil || *fold.Started != base || done != 1 || reworked != 1 {
 					t.Fatalf("incremental residence spans=%+v partial=%t state=%q entered=%v started=%v done=%d reworked=%d", spans, fold.Issue.Partial, fold.State, fold.Entered, fold.Started, done, reworked)
 				}
-				final, ok := fold.finish()
+				final, ok := fold.Finish()
 				if ok == check.partial {
 					t.Fatalf("partial=%t final residence available=%t", check.partial, ok)
 				}
-				if ok && final != (analyticsResidenceSpan{Lane: "Done", From: at(5), To: at(8), queueTo: at(8)}) {
+				if ok && final != (analyticsResidenceSpan{Lane: "Done", From: at(5), To: at(8), QueueTo: at(8)}) {
 					t.Fatalf("final residence=%+v", final)
 				}
 			})
@@ -304,9 +304,9 @@ func TestReportsSeriesBuckets(t *testing.T) {
 		})
 	}
 	returns := []qualityReturn{
-		{item: "open", at: at(day(7, 13)), class: classifyReworkReason("Merging", "conflict on landing")},
-		{item: "shipped", at: at(day(8, 2)), class: classifyReworkReason("Merging", "conflict on landing")},
-		{item: "open", at: at(day(8, 4)), class: classifyReworkReason("Merging", "base protected")},
+		{Item: "open", At: at(day(7, 13)), Class: classifyReworkReason("Merging", "conflict on landing")},
+		{Item: "shipped", At: at(day(8, 2)), Class: classifyReworkReason("Merging", "conflict on landing")},
+		{Item: "open", At: at(day(8, 4)), Class: classifyReworkReason("Merging", "base protected")},
 	}
 	failures := []NativeFailure{
 		{WorkItem: "open", At: at(day(8, 3)), Example: "hub request timed out"},

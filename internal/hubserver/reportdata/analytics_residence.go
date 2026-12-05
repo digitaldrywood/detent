@@ -1,12 +1,10 @@
-package reports
+package reportdata
 
 import (
 	"context"
 	"sort"
 	"time"
 
-	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
-	"github.com/digitaldrywood/detent/internal/hubserver/reportdata"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -25,21 +23,21 @@ type AnalyticsResidenceEvent struct {
 	Data tracker.CollaborationData `json:"-"`
 }
 
-type analyticsResidenceSpan struct {
+type AnalyticsResidenceSpan struct {
 	Lane    string    `json:"-"`
 	From    time.Time `json:"-"`
 	To      time.Time `json:"-"`
-	queueTo time.Time
+	QueueTo time.Time `json:"-"`
 }
 
 type AnalyticsResidenceTimeline struct {
-	Issue   AnalyticsResidenceIssue  `json:"-"`
-	Started *time.Time               `json:"-"`
-	Spans   []analyticsResidenceSpan `json:"-"`
-	State   string                   `json:"-"`
-	Entered time.Time                `json:"-"`
-	Done    []time.Time              `json:"-"`
-	rework  []AnalyticsResidenceEvent
+	Issue   AnalyticsResidenceIssue   `json:"-"`
+	Started *time.Time                `json:"-"`
+	Spans   []AnalyticsResidenceSpan  `json:"-"`
+	State   string                    `json:"-"`
+	Entered time.Time                 `json:"-"`
+	Done    []time.Time               `json:"-"`
+	Rework  []AnalyticsResidenceEvent `json:"-"`
 }
 
 func ProjectAnalyticsResidencePopulation(states map[string]tracker.NativeState, issues []AnalyticsResidenceIssue, clipped bool, r operatortool.AnalyticsRequest, out *NativeAnalyticsProject) error {
@@ -64,10 +62,10 @@ func ProjectAnalyticsResidencePopulation(states map[string]tracker.NativeState, 
 		timeline := BuildAnalyticsResidenceTimeline(issue, states, out.Window.To)
 		clipped = clipped || timeline.Issue.Partial
 		timelines = append(timelines, timeline)
-		out.PipelineTimings = append(out.PipelineTimings, residencePipelineTimings(timeline, out.AllAttempts)...)
+		out.PipelineTimings = append(out.PipelineTimings, ResidencePipelineTimings(timeline, out.AllAttempts)...)
 	}
 	var items []operatortool.AnalyticsIssueResidence
-	residence.AnalyticsResidenceSummary, items = summarizeAnalyticsResidence(timelines, states, out.Window.From, out.Window.To)
+	residence.AnalyticsResidenceSummary, items = SummarizeAnalyticsResidence(timelines, states, out.Window.From, out.Window.To)
 	residence.Partial = clipped
 	residence.Issues = operatortool.OffsetPage(items, r.RowOffset, r.Limit)
 	aging := []operatortool.AnalyticsAging{}
@@ -94,7 +92,7 @@ func ProjectAnalyticsResidencePopulation(states map[string]tracker.NativeState, 
 	out.Partial = out.Partial || clipped
 	for i := range out.Digest {
 		bucket := &out.Digest[i]
-		bucket.LaneResidence, _ = summarizeAnalyticsResidence(timelines, states, bucket.From, bucket.To)
+		bucket.LaneResidence, _ = SummarizeAnalyticsResidence(timelines, states, bucket.From, bucket.To)
 		bucket.LaneResidence.Partial = clipped
 		bucket.QueueSeconds = bucket.LaneResidence.QueueTotal.Seconds
 	}
@@ -120,7 +118,7 @@ func WithAnalyticsLiveIssues(ctx context.Context) context.Context {
 	return context.WithValue(ctx, AnalyticsLiveIssuesKey{}, true)
 }
 
-type analyticsResidenceFold struct {
+type AnalyticsResidenceFold struct {
 	Issue   AnalyticsResidenceIssue `json:"-"`
 	states  map[string]tracker.NativeState
 	To      time.Time `json:"-"`
@@ -131,27 +129,27 @@ type analyticsResidenceFold struct {
 	Entered time.Time  `json:"-"`
 }
 
-type analyticsResidenceDelta struct {
-	span    analyticsResidenceSpan
-	hasSpan bool
-	Done    bool `json:"-"`
-	rework  bool
+type AnalyticsResidenceDelta struct {
+	Span    AnalyticsResidenceSpan `json:"-"`
+	HasSpan bool                   `json:"-"`
+	Done    bool                   `json:"-"`
+	Rework  bool                   `json:"-"`
 }
 
-func newAnalyticsResidenceFold(issue AnalyticsResidenceIssue, states map[string]tracker.NativeState, to time.Time) analyticsResidenceFold {
-	fold := analyticsResidenceFold{Issue: issue, states: states, To: to, queueTo: to, last: issue.Created, State: issue.Initial, Entered: issue.Created}
+func NewAnalyticsResidenceFold(issue AnalyticsResidenceIssue, states map[string]tracker.NativeState, to time.Time) AnalyticsResidenceFold {
+	fold := AnalyticsResidenceFold{Issue: issue, states: states, To: to, queueTo: to, last: issue.Created, State: issue.Initial, Entered: issue.Created}
 	if issue.Initial == "" {
 		fold.Issue.Partial = true
 	}
-	if states[issue.Initial].Dispatchable && analyticsResidenceGroup(issue.Initial, states) == "system" {
+	if states[issue.Initial].Dispatchable && AnalyticsResidenceGroup(issue.Initial, states) == "system" {
 		at := issue.Created
 		fold.Started = &at
 	}
 	return fold
 }
 
-func (fold *analyticsResidenceFold) append(event AnalyticsResidenceEvent) analyticsResidenceDelta {
-	delta := analyticsResidenceDelta{}
+func (fold *AnalyticsResidenceFold) Append(event AnalyticsResidenceEvent) AnalyticsResidenceDelta {
+	delta := AnalyticsResidenceDelta{}
 	if event.At.Before(fold.last) {
 		fold.Issue.Partial = true
 		return delta
@@ -166,53 +164,53 @@ func (fold *analyticsResidenceFold) append(event AnalyticsResidenceEvent) analyt
 	if event.Data.FromState != fold.State || event.Data.ToState == "" {
 		fold.Issue.Partial = true
 	} else if event.Data.ToState != fold.State && fold.Started != nil {
-		delta.span = analyticsResidenceSpan{Lane: fold.State, From: hubapi.MaxTime(fold.Entered, *fold.Started), To: event.At, queueTo: hubapi.MinTime(fold.queueTo, event.At)}
-		delta.hasSpan = true
+		delta.Span = AnalyticsResidenceSpan{Lane: fold.State, From: maxTime(fold.Entered, *fold.Started), To: event.At, QueueTo: minTime(fold.queueTo, event.At)}
+		delta.HasSpan = true
 	}
 	if event.Data.ToState == "" || event.Data.ToState == fold.State {
 		return delta
 	}
 	fold.State, fold.Entered = event.Data.ToState, event.At
 	fold.queueTo = fold.To
-	if fold.Started == nil && fold.states[fold.State].Dispatchable && analyticsResidenceGroup(fold.State, fold.states) == "system" {
+	if fold.Started == nil && fold.states[fold.State].Dispatchable && AnalyticsResidenceGroup(fold.State, fold.states) == "system" {
 		at := event.At
 		fold.Started = &at
 	}
 	delta.Done = fold.State == "Done"
-	delta.rework = fold.State == "Rework"
+	delta.Rework = fold.State == "Rework"
 	return delta
 }
 
-func (fold *analyticsResidenceFold) finish() (analyticsResidenceSpan, bool) {
+func (fold *AnalyticsResidenceFold) Finish() (AnalyticsResidenceSpan, bool) {
 	if fold.Started == nil || fold.Issue.Partial {
-		return analyticsResidenceSpan{}, false
+		return AnalyticsResidenceSpan{}, false
 	}
-	return analyticsResidenceSpan{Lane: fold.State, From: hubapi.MaxTime(fold.Entered, *fold.Started), To: fold.To, queueTo: fold.queueTo}, true
+	return AnalyticsResidenceSpan{Lane: fold.State, From: maxTime(fold.Entered, *fold.Started), To: fold.To, QueueTo: fold.queueTo}, true
 }
 
 func BuildAnalyticsResidenceTimeline(issue AnalyticsResidenceIssue, states map[string]tracker.NativeState, to time.Time) AnalyticsResidenceTimeline {
-	fold := newAnalyticsResidenceFold(issue, states, to)
+	fold := NewAnalyticsResidenceFold(issue, states, to)
 	timeline := AnalyticsResidenceTimeline{}
 	for _, event := range issue.Events {
-		delta := fold.append(event)
-		if delta.hasSpan {
-			timeline.Spans = append(timeline.Spans, delta.span)
+		delta := fold.Append(event)
+		if delta.HasSpan {
+			timeline.Spans = append(timeline.Spans, delta.Span)
 		}
 		if delta.Done {
 			timeline.Done = append(timeline.Done, event.At)
 		}
-		if delta.rework {
-			timeline.rework = append(timeline.rework, event)
+		if delta.Rework {
+			timeline.Rework = append(timeline.Rework, event)
 		}
 	}
-	if span, ok := fold.finish(); ok {
+	if span, ok := fold.Finish(); ok {
 		timeline.Spans = append(timeline.Spans, span)
 	}
 	timeline.Issue, timeline.Started, timeline.State, timeline.Entered = fold.Issue, fold.Started, fold.State, fold.Entered
 	return timeline
 }
 
-func analyticsResidenceGroup(lane string, states map[string]tracker.NativeState) string {
+func AnalyticsResidenceGroup(lane string, states map[string]tracker.NativeState) string {
 	if lane == "Backlog" || lane == "Triage" || lane == "Done" || lane == "Cancelled" || states[lane].Terminal {
 		return "excluded"
 	}
@@ -222,7 +220,7 @@ func analyticsResidenceGroup(lane string, states map[string]tracker.NativeState)
 	return "system"
 }
 
-func summarizeAnalyticsResidence(timelines []AnalyticsResidenceTimeline, states map[string]tracker.NativeState, from, to time.Time) (operatortool.AnalyticsResidenceSummary, []operatortool.AnalyticsIssueResidence) {
+func SummarizeAnalyticsResidence(timelines []AnalyticsResidenceTimeline, states map[string]tracker.NativeState, from, to time.Time) (operatortool.AnalyticsResidenceSummary, []operatortool.AnalyticsIssueResidence) {
 	summary := operatortool.AnalyticsResidenceSummary{Lanes: []operatortool.AnalyticsLaneDuration{}, ReworkCauses: []operatortool.AnalyticsReworkCause{}}
 	items := []operatortool.AnalyticsIssueResidence{}
 	lanes := map[string][]float64{}
@@ -231,8 +229,8 @@ func summarizeAnalyticsResidence(timelines []AnalyticsResidenceTimeline, states 
 	for _, timeline := range timelines {
 		item := operatortool.AnalyticsIssueResidence{WorkItemID: timeline.Issue.Id, SystemStartedAt: timeline.Started, LaneSeconds: map[string]float64{}, Partial: timeline.Issue.Partial}
 		for _, span := range timeline.Spans {
-			group := analyticsResidenceGroup(span.Lane, states)
-			seconds := hubapi.MinTime(span.To, to).Sub(hubapi.MaxTime(span.From, from)).Seconds()
+			group := AnalyticsResidenceGroup(span.Lane, states)
+			seconds := minTime(span.To, to).Sub(maxTime(span.From, from)).Seconds()
 			if seconds <= 0 || group == "excluded" {
 				continue
 			}
@@ -245,9 +243,9 @@ func summarizeAnalyticsResidence(timelines []AnalyticsResidenceTimeline, states 
 			if span.Lane == "Todo" || span.Lane == "Rework" {
 				end := span.To
 				if span.Lane == "Rework" {
-					end = span.queueTo
+					end = span.QueueTo
 				}
-				item.QueueSeconds += max(0, hubapi.MinTime(end, to).Sub(hubapi.MaxTime(span.From, from)).Seconds())
+				item.QueueSeconds += max(0, minTime(end, to).Sub(maxTime(span.From, from)).Seconds())
 			}
 		}
 		for _, done := range timeline.Done {
@@ -271,7 +269,7 @@ func summarizeAnalyticsResidence(timelines []AnalyticsResidenceTimeline, states 
 		if item.LeadSeconds != nil {
 			lead = append(lead, *item.LeadSeconds)
 		}
-		for _, event := range timeline.rework {
+		for _, event := range timeline.Rework {
 			if event.At.Before(from) || !event.At.Before(to) {
 				continue
 			}
@@ -284,7 +282,7 @@ func summarizeAnalyticsResidence(timelines []AnalyticsResidenceTimeline, states 
 		items = append(items, item)
 	}
 	for lane, values := range lanes {
-		summary.Lanes = append(summary.Lanes, operatortool.AnalyticsLaneDuration{Lane: lane, Group: analyticsResidenceGroup(lane, states), AnalyticsDuration: reportdata.SampledDuration(values)})
+		summary.Lanes = append(summary.Lanes, operatortool.AnalyticsLaneDuration{Lane: lane, Group: AnalyticsResidenceGroup(lane, states), AnalyticsDuration: SampledDuration(values)})
 	}
 	sort.Slice(summary.Lanes, func(i, j int) bool { return summary.Lanes[i].Lane < summary.Lanes[j].Lane })
 	for _, cause := range causes {
@@ -297,7 +295,7 @@ func summarizeAnalyticsResidence(timelines []AnalyticsResidenceTimeline, states 
 		}
 		return a.ReasonDetail < b.ReasonDetail
 	})
-	summary.SystemTotal, summary.HeldTotal = reportdata.SampledDuration(system), reportdata.SampledDuration(held)
-	summary.LeadTotal, summary.QueueTotal = reportdata.SampledDuration(lead), reportdata.SampledDuration(queue)
+	summary.SystemTotal, summary.HeldTotal = SampledDuration(system), SampledDuration(held)
+	summary.LeadTotal, summary.QueueTotal = SampledDuration(lead), SampledDuration(queue)
 	return summary, items
 }

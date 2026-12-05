@@ -5,14 +5,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/usagereport"
 )
 
-type NativeAnalyticsAttemptPopulation struct {
-	Items                   []NativeAnalyticsAttempt
-	Partial                 bool
-	Malformed               bool
-	Clipped                 bool
-	ContinuationUnavailable bool
-}
-
 func reportsAttemptTotals(attempts []NativeAnalyticsAttempt, usage map[string][]usagereport.Row) ([]reportdata.Stage, []reportdata.Spend) {
 	values := make([]reportdata.AttemptTiming, len(attempts))
 	for n, a := range attempts {

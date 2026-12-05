@@ -18,7 +18,6 @@ type tenantRequestMetrics = requestmetrics.Service
 type requestMetricKey = requestmetrics.Key
 type requestLatency = requestmetrics.Latency
 type requestMetricsReport = requestmetrics.Report
-type routeLatencyBucket = requestmetrics.Bucket
 type routeLatencyHistory = requestmetrics.History
 type hostedRequestUsage = requestmetrics.Usage
 type runnerRequestBudgetContext = requestmetrics.RunnerBudgetContext

@@ -1,4 +1,4 @@
-package hubserver
+package analytics
 
 import (
 	"context"
@@ -9,14 +9,15 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/reportdata"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-func (s *Service) readAnalyticsSchedulerPopulationTenant(ctx context.Context, scope hubscope.NativeScope, w operatortool.AnalyticsWindow, name string) (nativeAnalyticsSchedulerPopulation, error) {
-	out := nativeAnalyticsSchedulerPopulation{Events: []tracker.CollaborationEvent{}, Prior: map[string]tracker.CollaborationEvent{}}
-	after, cursor, key, err := s.analyticsSchedulerCursor(ctx, scope, w, name)
+func (s *Service) ReadSchedulerPopulation(ctx context.Context, scope hubscope.NativeScope, w operatortool.AnalyticsWindow, name string) (SchedulerPopulation, error) {
+	out := SchedulerPopulation{Events: []tracker.CollaborationEvent{}, Prior: map[string]tracker.CollaborationEvent{}}
+	after, cursor, key, err := s.SchedulerCursor(ctx, scope, w, name)
 	if err != nil {
 		return out, err
 	}
@@ -25,13 +26,13 @@ func (s *Service) readAnalyticsSchedulerPopulationTenant(ctx context.Context, sc
 	if name == "capacity" {
 		outcome = "claimed"
 	}
-	repository, ok := s.config.TenantRepository.(tenantstore.SnapshotRepository)
+	repository, ok := s.deps.TenantRepository.(tenantstore.SnapshotRepository)
 	if !ok {
 		return out, hubapi.NativeWorkItemStorageUnavailable()
 	}
 	var page eventstore.AnalyticsSchedulerPage
 	err = repository.ReadTenantSnapshot(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		principal, err := s.analyticsSnapshotPrincipal(ctx, r, scope)
+		principal, err := s.SnapshotPrincipal(ctx, r, scope)
 		if err != nil {
 			return err
 		}
@@ -39,19 +40,19 @@ func (s *Service) readAnalyticsSchedulerPopulationTenant(ctx context.Context, sc
 		if !ok {
 			return hubapi.NativeWorkItemStorageUnavailable()
 		}
-		page, err = owner.ReadAnalyticsSchedulerPage(ctx, eventstore.AnalyticsSchedulerQuery{ProjectID: scope.Project, Principal: principal, From: w.From, To: w.To, Outcome: outcome, After: after, Limit: maxAnalyticsPopulation})
+		page, err = owner.ReadAnalyticsSchedulerPage(ctx, eventstore.AnalyticsSchedulerQuery{ProjectID: scope.Project, Principal: principal, From: w.From, To: w.To, Outcome: outcome, After: after, Limit: reportdata.MaxAnalyticsPopulation})
 		return err
 	})
 	if err != nil {
 		return out, err
 	}
 	out.Partial = page.Partial
-	content := eventstore.NewContent(s.runDetailStoreFor(ctx))
+	content := eventstore.NewContent(s.deps.RunDetailStoreFor(ctx))
 	for _, row := range page.Events {
 		if row.OrganizationID != scope.Organization || row.ProjectID != scope.Project || row.Type != "scheduler.decision" || row.SchedulerOutcome != outcome {
 			return out, artifact.ErrIntegrity
 		}
-		if !analyticsCohortAllows(ctx, row.WorkItemID) {
+		if !CohortAllows(ctx, row.WorkItemID) {
 			continue
 		}
 		event, err := content.Event(ctx, row)
@@ -75,11 +76,11 @@ func (s *Service) readAnalyticsSchedulerPopulationTenant(ctx context.Context, sc
 			out.Partial = true
 			out.ContinuationUnavailable = true
 		} else {
-			token, err := s.encodeAnalyticsSchedulerCursor(cursor, key, page.Next, name)
+			token, err := s.EncodeSchedulerCursor(cursor, key, page.Next, name)
 			if err != nil {
 				return out, err
 			}
-			if paging := analyticsPagingFromContext(ctx); paging != nil {
+			if paging := PagingFromContext(ctx); paging != nil {
 				paging.Next[name] = token
 			}
 		}
@@ -87,8 +88,8 @@ func (s *Service) readAnalyticsSchedulerPopulationTenant(ctx context.Context, sc
 	return out, nil
 }
 
-func (s *Service) projectNativeAnalyticsSkipsTenant(ctx context.Context, scope hubscope.NativeScope, out *nativeAnalyticsProject) error {
-	population, err := s.readAnalyticsSchedulerPopulationTenant(ctx, scope, out.Window, "decisions")
+func (s *Service) ProjectSkips(ctx context.Context, scope hubscope.NativeScope, out *reportdata.NativeAnalyticsProject) error {
+	population, err := s.ReadSchedulerPopulation(ctx, scope, out.Window, "decisions")
 	if err != nil {
 		return err
 	}
@@ -96,7 +97,7 @@ func (s *Service) projectNativeAnalyticsSkipsTenant(ctx context.Context, scope h
 	if population.ContinuationUnavailable {
 		out.Unavailable = append(out.Unavailable, "decisions_continuation_requires_secret_keys")
 	}
-	skips := map[string]nativeAnalyticsSkip{}
+	skips := map[string]reportdata.NativeAnalyticsSkip{}
 	for _, event := range population.Events {
 		decision := event.Data.Decision
 		if decision == nil {
@@ -126,8 +127,8 @@ func (s *Service) projectNativeAnalyticsSkipsTenant(ctx context.Context, scope h
 	return nil
 }
 
-func (s *Service) projectNativeAnalyticsCapacityWaitTenant(ctx context.Context, scope hubscope.NativeScope, out *nativeAnalyticsProject) error {
-	population, err := s.readAnalyticsSchedulerPopulationTenant(ctx, scope, out.Window, "capacity")
+func (s *Service) ProjectCapacityWait(ctx context.Context, scope hubscope.NativeScope, out *reportdata.NativeAnalyticsProject) error {
+	population, err := s.ReadSchedulerPopulation(ctx, scope, out.Window, "capacity")
 	if err != nil {
 		return err
 	}
@@ -135,7 +136,7 @@ func (s *Service) projectNativeAnalyticsCapacityWaitTenant(ctx context.Context, 
 	if population.ContinuationUnavailable {
 		out.Unavailable = append(out.Unavailable, "capacity_continuation_requires_secret_keys")
 	}
-	queue := nativeAnalyticsCapacityWait{Source: "native_scheduler_decisions", Coverage: "recorded_provider_capacity_wait_to_claim; claimed_in_window; clipped_to_window", Partial: true}
+	queue := reportdata.NativeAnalyticsCapacityWait{Source: "native_scheduler_decisions", Coverage: "recorded_provider_capacity_wait_to_claim; claimed_in_window; clipped_to_window", Partial: true}
 	for _, event := range population.Events {
 		claim := event.Data.Decision
 		if claim == nil {
@@ -151,7 +152,7 @@ func (s *Service) projectNativeAnalyticsCapacityWaitTenant(ctx context.Context, 
 		}
 		prior, ok := population.Prior[event.ID]
 		start := prior.RecordedAt
-		if !ok || !nativeAnalyticsCapacityInterval(prior.Data.Decision, claim, start, finish) {
+		if !ok || !CapacityInterval(prior.Data.Decision, claim, start, finish) {
 			queue.IntervalsUnavailable++
 			continue
 		}

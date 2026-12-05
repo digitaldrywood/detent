@@ -1,4 +1,4 @@
-package reports
+package reportdata
 
 import (
 	"encoding/json"
@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/reportstore"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -25,7 +25,7 @@ type AnalyticsQualityCounts struct {
 	Causes          map[string]int `json:"causes"`
 }
 
-type analyticsQualityBucket struct {
+type AnalyticsQualityBucket struct {
 	AnalyticsQualityCounts
 	From time.Time `json:"from"`
 	To   time.Time `json:"to"`
@@ -50,15 +50,15 @@ type AnalyticsQuality struct {
 	Coverage    string                                        `json:"coverage"`
 	Partial     bool                                          `json:"partial"`
 	Unavailable []string                                      `json:"unavailable"`
-	Buckets     []analyticsQualityBucket                      `json:"buckets"`
+	Buckets     []AnalyticsQualityBucket                      `json:"buckets"`
 	Occurrences operatortool.ReadPage[AnalyticsQualityEscape] `json:"occurrences"`
-	returns     []qualityReturn
+	Returns     []QualityReturn                               `json:"-"`
 }
 
-type qualityReturn struct {
-	item  string
-	at    time.Time
-	class ReportClass
+type QualityReturn struct {
+	Item  string
+	At    time.Time
+	Class reportstore.Class
 }
 
 type QualityHistoryEvent struct {
@@ -112,7 +112,7 @@ func ProjectAnalyticsQualityInputs(inputs AnalyticsQualityInputs, r operatortool
 }
 
 func SummarizeAnalyticsQuality(landings []NativeAnalyticsLanding, events []QualityHistoryEvent, discussions []QualityDiscussion, w operatortool.AnalyticsWindow) AnalyticsQuality {
-	out := AnalyticsQuality{Source: "native_landing_workflow_review_and_escape_evidence", Coverage: "rework: unique_items_returned_before_landing / unique_items_worked_in_window; escape: unique_landed_versions_in_window_with_non_infrastructure_escape_by_window_end / versions_landed_in_window; buckets_use_landing_cohorts; occurrences_and_causes_use_detection_time; pending_classifications_count_as_escapes; infrastructure_excluded_from_escape_rate; infrastructure_returns_excluded_from_rework_rate", Unavailable: []string{}, Buckets: []analyticsQualityBucket{}}
+	out := AnalyticsQuality{Source: "native_landing_workflow_review_and_escape_evidence", Coverage: "rework: unique_items_returned_before_landing / unique_items_worked_in_window; escape: unique_landed_versions_in_window_with_non_infrastructure_escape_by_window_end / versions_landed_in_window; buckets_use_landing_cohorts; occurrences_and_causes_use_detection_time; pending_classifications_count_as_escapes; infrastructure_excluded_from_escape_rate; infrastructure_returns_excluded_from_rework_rate", Unavailable: []string{}, Buckets: []AnalyticsQualityBucket{}}
 	byVersion := map[string]NativeAnalyticsLanding{}
 	byItem := map[string][]NativeAnalyticsLanding{}
 	for _, landing := range landings {
@@ -163,12 +163,12 @@ func SummarizeAnalyticsQuality(landings []NativeAnalyticsLanding, events []Quali
 	out.AnalyticsQualityCounts = QualityCounts(landings, events, items, w.From, w.To, w.To)
 	for _, event := range events {
 		if event.Kind == "workflow.transitioned" && event.Data.ToState == "Rework" && qualityReturnedBeforeLanding(landings, event) && NativeAnalyticsBucketIndex(event.At, w) >= 0 {
-			out.returns = append(out.returns, qualityReturn{item: event.Item, at: event.At, class: classifyReworkReason(event.Data.FromState, event.Data.ReasonDetail)})
+			out.Returns = append(out.Returns, QualityReturn{Item: event.Item, At: event.At, Class: reportstore.ClassifyReworkReason(event.Data.FromState, event.Data.ReasonDetail)})
 		}
 	}
 	for from := w.From; from.Before(w.To); from = from.Add(w.Bucket) {
-		to := hubapi.MinTime(from.Add(w.Bucket), w.To)
-		out.Buckets = append(out.Buckets, analyticsQualityBucket{From: from, To: to, AnalyticsQualityCounts: QualityCounts(landings, events, items, from, to, w.To)})
+		to := minTime(from.Add(w.Bucket), w.To)
+		out.Buckets = append(out.Buckets, AnalyticsQualityBucket{From: from, To: to, AnalyticsQualityCounts: QualityCounts(landings, events, items, from, to, w.To)})
 	}
 	return out
 }
@@ -205,7 +205,7 @@ func QualityCounts(landings []NativeAnalyticsLanding, events []QualityHistoryEve
 			continue
 		}
 		returned := (event.Kind == "changes_requested" || event.Data.ToState == "Rework") && qualityReturnedBeforeLanding(landings, event)
-		if returned && event.Kind != "changes_requested" && classifyReworkReason(event.Data.FromState, event.Data.ReasonDetail).Kind == reportKindInfrastructure {
+		if returned && event.Kind != "changes_requested" && reportstore.ClassifyReworkReason(event.Data.FromState, event.Data.ReasonDetail).Kind == "infrastructure" {
 			out.InfraReturns++
 		} else if returned {
 			reworked[event.Item] = true
@@ -243,9 +243,4 @@ func QualityCounts(landings []NativeAnalyticsLanding, events []QualityHistoryEve
 		out.EscapePercent = new(100 * float64(out.EscapedVersions) / float64(out.LandedVersions))
 	}
 	return out
-}
-
-type AnalyticsLandingPopulation struct {
-	Items                                            []NativeAnalyticsLanding
-	Partial, HistoryUnknown, ContinuationUnavailable bool
 }

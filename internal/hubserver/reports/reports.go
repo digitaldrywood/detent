@@ -77,13 +77,13 @@ func reportReworkClasses(returns []qualityReturn, attempts []NativeAnalyticsAtte
 	classes := newReportClassAccumulator()
 	byItem := map[string][]qualityReturn{}
 	for _, r := range returns {
-		classes.add(r.class, r.item, 0)
-		byItem[r.item] = append(byItem[r.item], r)
+		classes.add(r.Class, r.Item, 0)
+		byItem[r.Item] = append(byItem[r.Item], r)
 	}
 	for _, a := range attempts {
 		var latest *qualityReturn
 		for i, r := range byItem[a.WorkItemID] {
-			if !r.at.After(a.StartedAt) && (latest == nil || r.at.After(latest.at)) {
+			if !r.At.After(a.StartedAt) && (latest == nil || r.At.After(latest.At)) {
 				latest = &byItem[a.WorkItemID][i]
 			}
 		}
@@ -91,7 +91,7 @@ func reportReworkClasses(returns []qualityReturn, attempts []NativeAnalyticsAtte
 			continue
 		}
 		for _, u := range usage[a.AttemptID] {
-			classes.addCost(latest.class, u.Cost)
+			classes.addCost(latest.Class, u.Cost)
 		}
 	}
 	return classes.result()

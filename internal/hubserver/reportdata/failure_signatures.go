@@ -1,4 +1,4 @@
-package reports
+package reportdata
 
 import (
 	"encoding/json"
@@ -11,7 +11,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/explain"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/hubserver/diagnosticstore"
-	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -91,7 +90,7 @@ func NormalizeFailureSignature(value string) string {
 			value = replacement.pattern.ReplaceAllString(value, replacement.value)
 		}
 	}
-	return hubapi.BoundedFailureText(value, maxFailureSignatureLength)
+	return boundedFailureText(value, maxFailureSignatureLength)
 }
 
 func FailureFromAttempt(a tracker.NativeRunData, status string) (string, string) {
@@ -169,7 +168,7 @@ func GroupNativeFailures(failures []NativeFailure) []NativeFailureSignature {
 		if f.At.Before(v.FirstSeen) {
 			v.FirstSeen = f.At
 		}
-		example := hubapi.BoundedFailureText(FailureFirstLine(f.Example), MaxFailureExampleLength)
+		example := boundedFailureText(FailureFirstLine(f.Example), MaxFailureExampleLength)
 		if f.At.After(v.LastSeen) || f.At.Equal(v.LastSeen) && (v.Example == "" || example < v.Example) {
 			v.LastSeen, v.Example = f.At, example
 		}

@@ -1,4 +1,4 @@
-package hubserver
+package analytics
 
 import (
 	"context"
@@ -13,28 +13,29 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/reportdata"
 	"github.com/digitaldrywood/detent/internal/hubserver/reportstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-func (s *Service) readNativeFailuresTenant(ctx context.Context, scope hubscope.NativeScope, item tracker.NativeWorkItemID, w operatortool.AnalyticsWindow) ([]nativeFailure, bool, []string, error) {
-	out := []nativeFailure{}
+func (s *Service) ReadNativeFailures(ctx context.Context, scope hubscope.NativeScope, item tracker.NativeWorkItemID, w operatortool.AnalyticsWindow) ([]reportdata.NativeFailure, bool, []string, error) {
+	out := []reportdata.NativeFailure{}
 	unavailable := []string{}
-	after, cursor, key, err := s.analyticsFactSeek(ctx, scope, w, "failures")
+	after, cursor, key, err := s.FactSeek(ctx, scope, w, "failures")
 	if err != nil {
 		return out, false, nil, err
 	}
 	defer clear(key)
-	repository, ok := s.config.TenantRepository.(tenantstore.SnapshotRepository)
+	repository, ok := s.deps.TenantRepository.(tenantstore.SnapshotRepository)
 	if !ok {
 		return out, false, nil, hubapi.NativeWorkItemStorageUnavailable()
 	}
 	var page diagnosticstore.AnalyticsFailurePage
 	var usage reportstore.AnalyticsUsagePage
 	err = repository.ReadTenantSnapshot(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		principal, err := s.analyticsSnapshotPrincipal(ctx, r, scope)
+		principal, err := s.SnapshotPrincipal(ctx, r, scope)
 		if err != nil {
 			return err
 		}
@@ -46,17 +47,17 @@ func (s *Service) readNativeFailuresTenant(ctx context.Context, scope hubscope.N
 		if !ok {
 			return hubapi.NativeWorkItemStorageUnavailable()
 		}
-		page, err = owner.ReadAnalyticsFailurePage(ctx, diagnosticstore.AnalyticsFailureQuery{ProjectID: scope.Project, WorkItemID: item, Principal: principal, From: w.From, To: w.To, Limit: maxAnalyticsPopulation, After: after.Failure})
+		page, err = owner.ReadAnalyticsFailurePage(ctx, diagnosticstore.AnalyticsFailureQuery{ProjectID: scope.Project, WorkItemID: item, Principal: principal, From: w.From, To: w.To, Limit: reportdata.MaxAnalyticsPopulation, After: after.Failure})
 		if err != nil {
 			return err
 		}
 		page.Attempts = slices.DeleteFunc(page.Attempts, func(row diagnosticstore.Attempt) bool {
-			return !analyticsCohortAllows(ctx, row.WorkItemID) || !analyticsCohortRunnerAllows(ctx, row.RunnerID)
+			return !CohortAllows(ctx, row.WorkItemID) || !CohortRunnerAllows(ctx, row.RunnerID)
 		})
 		if len(page.Attempts) == 0 {
 			return nil
 		}
-		usage, err = usageOwner.ReadAnalyticsUsagePage(ctx, reportstore.AnalyticsUsageQuery{ProjectID: scope.Project, Principal: principal, From: time.Time{}, To: time.Date(9999, 12, 31, 23, 59, 59, 999999000, time.UTC), Limit: maxAnalyticsPopulation})
+		usage, err = usageOwner.ReadAnalyticsUsagePage(ctx, reportstore.AnalyticsUsageQuery{ProjectID: scope.Project, Principal: principal, From: time.Time{}, To: time.Date(9999, 12, 31, 23, 59, 59, 999999000, time.UTC), Limit: reportdata.MaxAnalyticsPopulation})
 		return err
 	})
 	if err != nil {
@@ -76,7 +77,7 @@ func (s *Service) readNativeFailuresTenant(ctx context.Context, scope hubscope.N
 		sum.Tokens += row.Input + row.Output
 		totals[row.AttemptID] = sum
 	}
-	content := eventstore.NewContent(s.runDetailStoreFor(ctx))
+	content := eventstore.NewContent(s.deps.RunDetailStoreFor(ctx))
 	for _, attempt := range page.Attempts {
 		if attempt.Event.ID == "" {
 			partial = true
@@ -94,7 +95,7 @@ func (s *Service) readNativeFailuresTenant(ctx context.Context, scope hubscope.N
 		if value.Data.Run == nil || value.Data.Run.AttemptID != attempt.ID || value.ProjectID != scope.Project || value.AggregateID != attempt.WorkItemID {
 			return out, false, nil, artifact.ErrIntegrity
 		}
-		example, class := failureFromAttempt(*value.Data.Run, attempt.Status)
+		example, class := reportdata.FailureFromAttempt(*value.Data.Run, attempt.Status)
 		if example == "" {
 			partial = true
 			unavailable = append(unavailable, "recorded_failure_reason_unavailable")
@@ -108,18 +109,18 @@ func (s *Service) readNativeFailuresTenant(ctx context.Context, scope hubscope.N
 			continue
 		}
 		cost := totals[attempt.ID]
-		out = append(out, nativeFailure{Signature: strings.Clone(normalizeFailureSignature(example)), AttemptID: attempt.ID, WorkItem: string(attempt.WorkItemID), At: at, Started: attempt.StartedAt, Finished: attempt.UpdatedAt, Example: strings.Clone(hubapi.BoundedFailureText(failureFirstLine(example), maxFailureExampleLength)), Class: class, Cost: cost.Cost, Tokens: cost.Tokens})
+		out = append(out, reportdata.NativeFailure{Signature: strings.Clone(reportdata.NormalizeFailureSignature(example)), AttemptID: attempt.ID, WorkItem: string(attempt.WorkItemID), At: at, Started: attempt.StartedAt, Finished: attempt.UpdatedAt, Example: strings.Clone(hubapi.BoundedFailureText(reportdata.FailureFirstLine(example), reportdata.MaxFailureExampleLength)), Class: class, Cost: cost.Cost, Tokens: cost.Tokens})
 	}
 	if page.Next.ID != "" {
 		if len(key) == 0 {
 			partial = true
 			unavailable = append(unavailable, "failures_continuation_requires_secret_keys")
 		} else {
-			token, err := s.encodeAnalyticsFactCursor(cursor, key, analyticsFactCursor{Failure: page.Next}, "failures")
+			token, err := s.EncodeFactCursor(cursor, key, FactCursor{Failure: page.Next}, "failures")
 			if err != nil {
 				return out, false, nil, err
 			}
-			if paging := analyticsPagingFromContext(ctx); paging != nil {
+			if paging := PagingFromContext(ctx); paging != nil {
 				paging.Next["failures"] = token
 			}
 		}

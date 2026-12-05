@@ -530,10 +530,6 @@ func (s *Service) changeContent() *changefiles.Content {
 	})
 }
 
-func validateQualityBasis(snapshot *tracker.LandingQualitySnapshot, escape tracker.QualityEscape) error {
-	return changerules.ValidateQualityBasis(snapshot, escape)
-}
-
 type preparedTenantQualityEscape = changerules.PreparedQualityEscape
 
 func (s *Service) prepareQualityEscapeTenant(ctx context.Context, scope hubscope.NativeScope, change tracker.ChangeRequest, request tracker.DiscussChange, now time.Time) (*preparedTenantQualityEscape, bool, error) {

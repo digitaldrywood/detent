@@ -1,22 +1,20 @@
-package hubserver
+package analytics
 
 import (
 	"context"
-	"encoding/json"
 	"math"
-	"net/http"
 	"reflect"
 	"slices"
 	"strconv"
 	"testing"
 	"time"
 
-	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
-	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubtest"
+	"github.com/digitaldrywood/detent/internal/hubserver/reportdata"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -26,31 +24,30 @@ func TestNativeAnalyticsLaneResidence(t *testing.T) {
 	t.Parallel()
 	base := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
 	at := func(hour int) time.Time { return base.Add(time.Duration(hour) * time.Hour) }
-	transition := func(hour int, from, to, detail string) analyticsResidenceEvent {
-		return analyticsResidenceEvent{At: at(hour), Kind: "workflow.transitioned", Data: tracker.CollaborationData{FromState: from, ToState: to, ReasonDetail: detail}}
+	transition := func(hour int, from, to, detail string) reportdata.AnalyticsResidenceEvent {
+		return reportdata.AnalyticsResidenceEvent{At: at(hour), Kind: "workflow.transitioned", Data: tracker.CollaborationData{FromState: from, ToState: to, ReasonDetail: detail}}
 	}
-	claim := func(hour int) analyticsResidenceEvent {
-		return analyticsResidenceEvent{At: at(hour), Kind: "scheduler.decision", Data: tracker.CollaborationData{Decision: &tracker.NativeSchedulerDecision{Source: "native_claim", Outcome: "claimed", At: at(hour)}}}
+	claim := func(hour int) reportdata.AnalyticsResidenceEvent {
+		return reportdata.AnalyticsResidenceEvent{At: at(hour), Kind: "scheduler.decision", Data: tracker.CollaborationData{Decision: &tracker.NativeSchedulerDecision{Source: "native_claim", Outcome: "claimed", At: at(hour)}}}
 	}
-	fixtures := []analyticsResidenceIssue{
-		{Id: "a", Created: base, Initial: "Backlog", Events: []analyticsResidenceEvent{
+	fixtures := []reportdata.AnalyticsResidenceIssue{
+		{Id: "a", Created: base, Initial: "Backlog", Events: []reportdata.AnalyticsResidenceEvent{
 			transition(2, "Backlog", "Todo", ""), transition(4, "Todo", "In Progress", ""),
 			transition(6, "In Progress", "Blocked", ""), transition(8, "Blocked", "In Progress", ""),
 			transition(8, "In Progress", "Rework", "tests"), claim(9), transition(10, "Rework", "In Progress", ""),
 			transition(12, "In Progress", "Human Review", ""), transition(14, "Human Review", "Rework", "review"),
 			transition(16, "Rework", "Merging", ""), transition(18, "Merging", "Done", ""),
 		}},
-		{Id: "b", Created: base, Initial: "Todo", Events: []analyticsResidenceEvent{
+		{Id: "b", Created: base, Initial: "Todo", Events: []reportdata.AnalyticsResidenceEvent{
 			transition(4, "Todo", "In Progress", ""), transition(8, "In Progress", "Rework", "tests"), claim(10), transition(14, "Rework", "Done", ""),
 		}},
-		{Id: "c", Created: base, Initial: "Backlog", Events: []analyticsResidenceEvent{
+		{Id: "c", Created: base, Initial: "Backlog", Events: []reportdata.AnalyticsResidenceEvent{
 			transition(1, "Backlog", "Blocked", ""), transition(3, "Blocked", "Todo", ""),
 		}},
 		{Id: "d", Created: base, Initial: "Triage"},
 	}
-	details := &memoryRunDetails{}
-	f := newPostgresDefaultNativeFixture(t, Config{Clock: func() time.Time { return base }, RunDetails: details})
-	scope := analyticsResidenceTestScope(t, f)
+	f := newAnalyticsTestFixture(t, base, nil, nil)
+	scope := f.scope()
 	ids := map[string]string{}
 	for _, fixture := range fixtures {
 		id := seedAnalyticsResidenceIssue(t, f, fixture.Id, fixture.Initial, fixture.Created, false)
@@ -76,7 +73,7 @@ func TestNativeAnalyticsLaneResidence(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			window := operatortool.AnalyticsWindow{From: at(test.from), To: at(test.to), Bucket: 12 * time.Hour}
-			report, err := readAnalyticsResidenceTestReport(t, t.Context(), f, details, scope, operatortool.AnalyticsRequest{Limit: 10}, window)
+			report, err := readAnalyticsResidenceTestReport(t, t.Context(), f, scope, operatortool.AnalyticsRequest{Limit: 10}, window)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -147,7 +144,7 @@ func TestNativeAnalyticsLaneResidence(t *testing.T) {
 		offset, limit int
 	}{{"first page", 0, 2}, {"second page", 2, 2}} {
 		t.Run(test.name, func(t *testing.T) {
-			report, err := readAnalyticsResidenceTestReport(t, t.Context(), f, details, scope, operatortool.AnalyticsRequest{Limit: test.limit, RowOffset: test.offset}, operatortool.AnalyticsWindow{From: base, To: at(24), Bucket: 12 * time.Hour})
+			report, err := readAnalyticsResidenceTestReport(t, t.Context(), f, scope, operatortool.AnalyticsRequest{Limit: test.limit, RowOffset: test.offset}, operatortool.AnalyticsWindow{From: base, To: at(24), Bucket: 12 * time.Hour})
 			if err != nil || len(report.LaneResidence.Issues.Items) != 2 || report.LaneResidence.Issues.Offset != test.offset || (report.LaneResidence.Issues.NextOffset != nil) != (test.offset == 0) || report.LaneResidence.SystemTotal.Seconds != 47*3600 {
 				t.Fatalf("page %#v error=%v", report.LaneResidence, err)
 			}
@@ -160,13 +157,12 @@ func TestNativeAnalyticsResidencePopulation(t *testing.T) {
 	base := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
 	for _, kind := range []string{"issues", "events", "missing history", "archived live filter"} {
 		t.Run(kind, func(t *testing.T) {
-			details := &memoryRunDetails{}
-			f := newPostgresDefaultNativeFixture(t, Config{Clock: func() time.Time { return base }, RunDetails: details})
-			scope := analyticsResidenceTestScope(t, f)
+			f := newAnalyticsTestFixture(t, base, nil, nil)
+			scope := f.scope()
 			window := operatortool.AnalyticsWindow{From: base, To: base.Add(time.Hour), Bucket: time.Hour}
 			if kind == "missing history" {
 				seedAnalyticsResidenceIssue(t, f, "unrecorded", "Todo", base, true)
-				report, err := readAnalyticsResidenceTestReport(t, t.Context(), f, details, scope, operatortool.AnalyticsRequest{Limit: 1}, window)
+				report, err := readAnalyticsResidenceTestReport(t, t.Context(), f, scope, operatortool.AnalyticsRequest{Limit: 1}, window)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -178,7 +174,7 @@ func TestNativeAnalyticsResidencePopulation(t *testing.T) {
 			issue := seedAnalyticsResidenceIssue(t, f, "population", "Todo", base, false)
 			if kind == "archived live filter" {
 				gated := seedAnalyticsResidenceIssue(t, f, "gated", "Human Review", base, false)
-				if err := f.service.config.TenantRepository.WriteTenant(t.Context(), scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+				if err := f.repo.WriteTenant(t.Context(), scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
 					row, err := w.WorkItem(t.Context(), scope.Project, issue)
 					if err != nil {
 						return err
@@ -192,9 +188,9 @@ func TestNativeAnalyticsResidencePopulation(t *testing.T) {
 				for _, live := range []bool{false, true} {
 					ctx := t.Context()
 					if live {
-						ctx = withAnalyticsLiveIssues(ctx)
+						ctx = reportdata.WithAnalyticsLiveIssues(ctx)
 					}
-					report, err := readAnalyticsResidenceTestReport(t, ctx, f, details, scope, operatortool.AnalyticsRequest{Limit: 10}, window)
+					report, err := readAnalyticsResidenceTestReport(t, ctx, f, scope, operatortool.AnalyticsRequest{Limit: 10}, window)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -205,7 +201,7 @@ func TestNativeAnalyticsResidencePopulation(t *testing.T) {
 				}
 				return
 			}
-			for i := range maxAnalyticsPopulation {
+			for i := range reportdata.MaxAnalyticsPopulation {
 				if kind == "issues" {
 					seedAnalyticsResidenceIssue(t, f, "population-"+strconv.Itoa(i), "Todo", base, false)
 				} else {
@@ -213,13 +209,13 @@ func TestNativeAnalyticsResidencePopulation(t *testing.T) {
 					if i%2 == 1 {
 						from, to = to, from
 					}
-					appendAnalyticsResidenceTestEvent(t, f, issue, analyticsResidenceEvent{At: base.Add(time.Duration(i+1) * time.Second), Kind: "workflow.transitioned", Data: tracker.CollaborationData{FromState: from, ToState: to}})
+					appendAnalyticsResidenceTestEvent(t, f, issue, reportdata.AnalyticsResidenceEvent{At: base.Add(time.Duration(i+1) * time.Second), Kind: "workflow.transitioned", Data: tracker.CollaborationData{FromState: from, ToState: to}})
 				}
 			}
 			if kind == "events" {
-				appendAnalyticsResidenceTestEvent(t, f, issue, analyticsResidenceEvent{At: base.Add(1001 * time.Second), Kind: "workflow.transitioned", Data: tracker.CollaborationData{FromState: "Todo", ToState: "In Progress"}})
+				appendAnalyticsResidenceTestEvent(t, f, issue, reportdata.AnalyticsResidenceEvent{At: base.Add(1001 * time.Second), Kind: "workflow.transitioned", Data: tracker.CollaborationData{FromState: "Todo", ToState: "In Progress"}})
 			}
-			report, err := readAnalyticsResidenceTestReport(t, t.Context(), f, details, scope, operatortool.AnalyticsRequest{Limit: 1}, window)
+			report, err := readAnalyticsResidenceTestReport(t, t.Context(), f, scope, operatortool.AnalyticsRequest{Limit: 1}, window)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -229,7 +225,7 @@ func TestNativeAnalyticsResidencePopulation(t *testing.T) {
 			if cursor == "" {
 				t.Fatal("missing residence continuation")
 			}
-			next, err := readAnalyticsResidenceTestReport(t, t.Context(), f, details, scope, operatortool.AnalyticsRequest{Limit: 1, PopulationCursor: cursor}, window)
+			next, err := readAnalyticsResidenceTestReport(t, t.Context(), f, scope, operatortool.AnalyticsRequest{Limit: 1, PopulationCursor: cursor}, window)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -252,46 +248,23 @@ func TestNativeAnalyticsResidencePopulation(t *testing.T) {
 	}
 }
 
-func analyticsResidenceTestScope(t *testing.T, f nativeFixture) hubscope.NativeScope {
-	t.Helper()
-	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
-		project, err := w.ProjectRecord(t.Context(), f.project.ID)
-		if err != nil {
-			return err
-		}
-		project.States = nil
-		for _, name := range []string{"Backlog", "Triage", "Todo", "In Progress", "Blocked", "Rework", "Human Review", "Merging", "Done"} {
-			project.States = append(project.States, tracker.NativeState{Name: name, Terminal: name == "Done", Dispatchable: name == "Todo" || name == "In Progress" || name == "Rework" || name == "Merging"})
-		}
-		_, err = w.UpdateProjectRecord(t.Context(), project)
-		return err
-	}); err != nil {
-		t.Fatal(err)
-	}
-	credential, status, err := f.service.authenticateTenantAPIHash(t.Context(), f.project.OrganizationID, apikey.HashToken(f.token), "", "")
-	if err != nil || status != http.StatusOK {
-		t.Fatalf("analytics authority status=%d error=%v", status, err)
-	}
-	return hubscope.NativeScope{Organization: f.project.OrganizationID, Project: f.project.ID, Credential: credential}
-}
-
-func seedAnalyticsResidenceIssue(t *testing.T, f nativeFixture, id, state string, at time.Time, unrecorded bool) tracker.NativeWorkItemID {
+func seedAnalyticsResidenceIssue(t *testing.T, f *analyticsTestFixture, id, state string, at time.Time, unrecorded bool) tracker.NativeWorkItemID {
 	t.Helper()
 	item := tracker.NativeWorkItemID("residence-" + id)
 	var event eventstore.Event
 	if !unrecorded {
 		var err error
-		event, err = eventstore.NewContent(f.service.runDetailStore()).PrepareEvent(t.Context(), f.project.OrganizationID, historyTestJSON(t, tracker.CollaborationEvent{ID: hubapi.NewID("event"), OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, AggregateType: "issue", AggregateID: item, Type: "issue.created", SchemaVersion: 1, Actor: tracker.Actor{Kind: "human", PrincipalID: "example"}, RecordedAt: at, Data: tracker.CollaborationData{Revision: 1}}))
+		event, err = eventstore.NewContent(f.details).PrepareEvent(t.Context(), f.org, hubtest.HistoryJSON(t, tracker.CollaborationEvent{ID: hubapi.NewID("event"), OrganizationID: f.org, ProjectID: f.project.ID, AggregateType: "issue", AggregateID: item, Type: "issue.created", SchemaVersion: 1, Actor: tracker.Actor{Kind: "human", PrincipalID: "example"}, RecordedAt: at, Data: tracker.CollaborationData{Revision: 1}}))
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
-	err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+	err := f.repo.WriteTenant(t.Context(), f.org, corestore.Serving, func(w tenantstore.Writer) error {
 		number, err := w.NextWorkItemNumber(t.Context(), f.project.ID)
 		if err != nil {
 			return err
 		}
-		_, err = w.CreateWorkItem(t.Context(), corestore.WorkItem{OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, NativeID: item, Number: number, Revision: 1, Title: id, WorkflowStateName: &state, CreatedAt: at, UpdatedAt: at, NativeCreatedAt: at, NativeUpdatedAt: at, LastActivityAt: at})
+		_, err = w.CreateWorkItem(t.Context(), corestore.WorkItem{OrganizationID: f.org, ProjectID: f.project.ID, NativeID: item, Number: number, Revision: 1, Title: id, WorkflowStateName: &state, CreatedAt: at, UpdatedAt: at, NativeCreatedAt: at, NativeUpdatedAt: at, LastActivityAt: at})
 		if err != nil {
 			return err
 		}
@@ -307,14 +280,14 @@ func seedAnalyticsResidenceIssue(t *testing.T, f nativeFixture, id, state string
 	return item
 }
 
-func appendAnalyticsResidenceTestEvent(t *testing.T, f nativeFixture, id tracker.NativeWorkItemID, event analyticsResidenceEvent) {
+func appendAnalyticsResidenceTestEvent(t *testing.T, f *analyticsTestFixture, id tracker.NativeWorkItemID, event reportdata.AnalyticsResidenceEvent) {
 	t.Helper()
-	content := eventstore.NewContent(f.service.runDetailStore())
-	row, err := content.PrepareEvent(t.Context(), f.project.OrganizationID, historyTestJSON(t, tracker.CollaborationEvent{ID: hubapi.NewID("event"), OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, AggregateType: "issue", AggregateID: id, Type: event.Kind, SchemaVersion: 1, Actor: tracker.Actor{Kind: "human", PrincipalID: "example"}, RecordedAt: event.At, Data: event.Data}))
+	content := eventstore.NewContent(f.details)
+	row, err := content.PrepareEvent(t.Context(), f.org, hubtest.HistoryJSON(t, tracker.CollaborationEvent{ID: hubapi.NewID("event"), OrganizationID: f.org, ProjectID: f.project.ID, AggregateType: "issue", AggregateID: id, Type: event.Kind, SchemaVersion: 1, Actor: tracker.Actor{Kind: "human", PrincipalID: "example"}, RecordedAt: event.At, Data: event.Data}))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+	if err := f.repo.WriteTenant(t.Context(), f.org, corestore.Serving, func(w tenantstore.Writer) error {
 		current, err := w.WorkItem(t.Context(), f.project.ID, id)
 		if err != nil {
 			return err
@@ -334,34 +307,24 @@ func appendAnalyticsResidenceTestEvent(t *testing.T, f nativeFixture, id tracker
 	}
 }
 
-func historyTestJSON(t *testing.T, value any) []byte {
+func readAnalyticsResidenceTestReport(t *testing.T, ctx context.Context, f *analyticsTestFixture, scope hubscope.NativeScope, request operatortool.AnalyticsRequest, window operatortool.AnalyticsWindow) (reportdata.NativeAnalyticsProject, error) {
 	t.Helper()
-	raw, err := json.Marshal(value)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return raw
-}
-
-func readAnalyticsResidenceTestReport(t *testing.T, ctx context.Context, f nativeFixture, details *memoryRunDetails, scope hubscope.NativeScope, request operatortool.AnalyticsRequest, window operatortool.AnalyticsWindow) (nativeAnalyticsProject, error) {
-	t.Helper()
-	previous := details.beforeRead
-	details.beforeRead = func(context.Context) error {
-		if held := f.service.config.TenantRepository.(*postgres.Repository).Stats().AcquiredConns(); held != 0 {
+	f.details.setBeforeRead(func(context.Context) error {
+		if held := f.repo.Stats().AcquiredConns(); held != 0 {
 			t.Fatalf("residence object read held %d database connections", held)
 		}
 		return nil
-	}
-	defer func() { details.beforeRead = previous }()
-	ctx, paging, err := analyticsPagingContext(ctx, request.PopulationCursor)
+	})
+	defer f.details.setBeforeRead(nil)
+	ctx, paging, err := PagingContext(ctx, request.PopulationCursor)
 	if err != nil {
-		return nativeAnalyticsProject{}, err
+		return reportdata.NativeAnalyticsProject{}, err
 	}
-	out := nativeAnalyticsProject{ProjectID: string(scope.Project), Window: window, Unavailable: []string{}}
+	out := reportdata.NativeAnalyticsProject{ProjectID: string(scope.Project), Window: window, Unavailable: []string{}}
 	for from := window.From; from.Before(window.To); from = from.Add(window.Bucket) {
-		out.Digest = append(out.Digest, nativeAnalyticsBucket{From: from, To: hubapi.MinTime(from.Add(window.Bucket), window.To)})
+		out.Digest = append(out.Digest, reportdata.NativeAnalyticsBucket{From: from, To: hubapi.MinTime(from.Add(window.Bucket), window.To)})
 	}
-	err = f.service.projectNativeAnalyticsResidenceTenant(ctx, scope, request, &out)
+	err = f.service.ProjectResidence(ctx, scope, request, &out)
 	out.PopulationCursors = paging.Next
 	return out, err
 }

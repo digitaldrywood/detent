@@ -1,4 +1,4 @@
-package reports
+package reportdata
 
 import (
 	"encoding/json"
@@ -6,13 +6,12 @@ import (
 	"slices"
 	"time"
 
-	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workflowmetrics"
 )
 
-type nativeAnalyticsActivityTiming struct {
+type NativeAnalyticsActivityTiming struct {
 	ProfilesObserved    int                               `json:"profiles_observed"`
 	ProfilesUnavailable int                               `json:"profiles_unavailable"`
 	Timing              workflowmetrics.ActivityBreakdown `json:"timing"`
@@ -20,8 +19,8 @@ type nativeAnalyticsActivityTiming struct {
 	Partial             bool                              `json:"partial"`
 }
 
-type nativeAnalyticsActivity struct {
-	nativeAnalyticsActivityTiming
+type NativeAnalyticsActivity struct {
+	NativeAnalyticsActivityTiming
 	DroppedEvents     uint64 `json:"dropped_events"`
 	UnpairedEvents    uint64 `json:"unpaired_events"`
 	DetailOmitted     uint64 `json:"detail_omitted"`
@@ -33,11 +32,11 @@ func ProjectNativeAnalyticsActivity(out *NativeAnalyticsProject, a *NativeAnalyt
 	var p workflowmetrics.ActivityProfile
 	if raw == "null" {
 		a.ActivityUnavailable = "missing_receipt"
-	} else if json.Unmarshal([]byte(raw), &p) != nil || !validAnalyticsActivity(p) {
+	} else if json.Unmarshal([]byte(raw), &p) != nil || !ValidAnalyticsActivity(p) {
 		a.ActivityUnavailable = "malformed_receipt"
 	} else if !a.publicActivity {
 		p = workflowmetrics.PublicActivityProfile(p)
-		if !validAnalyticsActivity(p) {
+		if !ValidAnalyticsActivity(p) {
 			a.ActivityUnavailable = "malformed_receipt"
 		}
 	}
@@ -54,14 +53,14 @@ func ProjectNativeAnalyticsActivity(out *NativeAnalyticsProject, a *NativeAnalyt
 		return
 	}
 	out.Activity.OmissionCoverage = "cumulative_selected_attempt_receipts; hourly_timing_when_retained; omission_counts_not_hourly_attributed"
-	addNativeAnalyticsActivity(&out.Activity.nativeAnalyticsActivityTiming, p, out.Window.From, out.Window.To)
+	AddNativeAnalyticsActivity(&out.Activity.NativeAnalyticsActivityTiming, p, out.Window.From, out.Window.To)
 	out.Activity.DroppedEvents += p.Dropped
 	out.Activity.UnpairedEvents += p.Unpaired
 	out.Activity.DetailOmitted += p.DetailOmitted
 	out.Activity.ProjectionOmitted += p.ProjectionOmitted
 	for i := range out.Digest {
 		bucket := &out.Digest[i]
-		addNativeAnalyticsActivity(&bucket.Activity, p, bucket.From, bucket.To)
+		AddNativeAnalyticsActivity(&bucket.Activity, p, bucket.From, bucket.To)
 	}
 	if p.AsOf.After(out.SourceAt) {
 		out.SourceAt = p.AsOf
@@ -72,12 +71,12 @@ func ProjectNativeAnalyticsActivity(out *NativeAnalyticsProject, a *NativeAnalyt
 	}
 }
 
-func addNativeAnalyticsActivity(out *nativeAnalyticsActivityTiming, p workflowmetrics.ActivityProfile, from, to time.Time) {
+func AddNativeAnalyticsActivity(out *NativeAnalyticsActivityTiming, p workflowmetrics.ActivityProfile, from, to time.Time) {
 	end := p.AsOf
 	if !p.FinishedAt.IsZero() {
 		end = p.FinishedAt
 	}
-	start, finish := hubapi.MaxTime(p.StartedAt, from), hubapi.MinTime(end, to)
+	start, finish := maxTime(p.StartedAt, from), minTime(end, to)
 	if !finish.After(start) {
 		return
 	}
@@ -98,7 +97,7 @@ func addNativeAnalyticsActivity(out *nativeAnalyticsActivityTiming, p workflowme
 	}
 }
 
-func validAnalyticsActivity(p workflowmetrics.ActivityProfile) bool {
+func ValidAnalyticsActivity(p workflowmetrics.ActivityProfile) bool {
 	end := p.AsOf
 	if !p.FinishedAt.IsZero() {
 		end = p.FinishedAt

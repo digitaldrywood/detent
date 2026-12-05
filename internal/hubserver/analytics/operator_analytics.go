@@ -1,27 +1,29 @@
-package hubserver
+package analytics
 
 import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"net/url"
 	"slices"
 	"sort"
+	"strconv"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/reportdata"
 	"github.com/digitaldrywood/detent/internal/hubserver/reportstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/requesttiming"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-func (s *Service) executeAnalyticsRead(ctx context.Context, call operatortool.Call) (operatortool.Result, error) {
-	r, w, err := operatortool.DecodeAnalytics(call.Name, call.Arguments, s.config.Clock().UTC())
+func (s *Service) ExecuteRead(ctx context.Context, call operatortool.Call) (operatortool.Result, error) {
+	r, w, err := operatortool.DecodeAnalytics(call.Name, call.Arguments, s.deps.Clock().UTC())
 	if err != nil {
 		return operatortool.Result{}, err
 	}
@@ -29,102 +31,57 @@ func (s *Service) executeAnalyticsRead(ctx context.Context, call operatortool.Ca
 	if err != nil {
 		return operatortool.Result{}, err
 	}
-	credential, err := currentHubOperator(ctx)
+	credential, err := s.deps.CurrentOperator(ctx)
 	if err != nil {
 		return operatortool.Result{}, operatortool.ErrAccessDenied
 	}
-	if s.database == nil || s.config.Hosted == nil {
-		return operatortool.Result{}, errHubOperatorUnavailable
+	if s.deps.Available == nil || !s.deps.Available() {
+		return operatortool.Result{}, s.deps.UnavailableError
 	}
-	if s.config.TenantRepository != nil && call.Name == operatortool.Reports && r.Scope == "organization" {
-		projects, _, err := s.reportsReadableProjects(ctx, credential, reportsAllProjects)
-		if err != nil {
-			return operatortool.Result{}, err
-		}
-		if r.ProjectID != "" {
-			projects = filterProductivityProjects(projects, []string{r.ProjectID})
-		}
-		projects = filterProductivityProjects(projects, r.Projects)
-		if r.Range != "" {
-			w, err = reportsWindow(url.Values{"range": {r.Range}}, s.config.Clock())
-			if err != nil {
-				return operatortool.Result{}, err
-			}
-		}
-		filter := reportsFilter{Labels: r.Labels, Priorities: r.Priorities, Types: r.Types, FiledBy: r.FiledBy, Runners: r.Runners}
-		if r.Scope == "organization" {
-			report, err := s.readOrganizationProductivityPostgres(ctx, credential, projects, w, filter)
-			if err != nil {
-				return operatortool.Result{}, err
-			}
-			return hubOperatorResult(report)
-		}
+	if call.Name == operatortool.Reports && r.Scope == "organization" && s.deps.ReadOrganizationProductivity != nil {
+		return s.deps.ReadOrganizationProductivity(ctx, credential, r, w)
 	}
-	if call.Name == operatortool.Reports && r.Scope == "organization" {
-		if r.Range != "" {
-			w, err = reportsWindow(url.Values{"range": {r.Range}}, s.config.Clock())
-			if err != nil {
-				return operatortool.Result{}, operatortool.ErrInvalidArguments
-			}
-		}
-		projects, _, err := s.reportsReadableProjects(ctx, credential, reportsAllProjects)
-		if err != nil {
-			s.config.Logger.WarnContext(ctx, "resolve organization report projects", "error", err)
-			return operatortool.Result{}, errHubOperatorUnavailable
-		}
-		if r.ProjectID != "" {
-			projects = filterProductivityProjects(projects, []string{r.ProjectID})
-		}
-		projects = filterProductivityProjects(projects, r.Projects)
-		filter := reportsFilter{Labels: r.Labels, Priorities: r.Priorities, Types: r.Types, FiledBy: r.FiledBy, Runners: r.Runners}
-		report, err := s.readOrganizationProductivityPostgres(ctx, credential, projects, w, filter)
-		if err != nil {
-			s.config.Logger.WarnContext(ctx, "read organization productivity report", "error", err)
-			return operatortool.Result{}, errHubOperatorUnavailable
-		}
-		return hubOperatorResult(report)
-	}
-	if _, _, cursorErr := analyticsPagingContext(ctx, r.PopulationCursor); cursorErr != nil {
+	if _, _, cursorErr := PagingContext(ctx, r.PopulationCursor); cursorErr != nil {
 		return operatortool.Result{}, operatortool.ErrInvalidArguments
 	}
-	report, err := s.readAnalyticsReport(ctx, credential, r, w)
+	report, err := s.ReadReport(ctx, credential, r, w)
 	if err != nil {
-		s.config.Logger.WarnContext(ctx, "read analytics report", "tool", call.Name, "project_id", r.ProjectID, "error", err)
-		return operatortool.Result{}, errHubOperatorUnavailable
+		s.deps.Logger.WarnContext(ctx, "read analytics report", "tool", call.Name, "project_id", r.ProjectID, "error", err)
+		return operatortool.Result{}, s.deps.UnavailableError
 	}
-	if call.Name == operatortool.Reports {
-		requests, visible, err := s.adminRequestMetrics(ctx)
+	if call.Name == operatortool.Reports && s.deps.AdminRequestMetrics != nil {
+		requests, visible, err := s.deps.AdminRequestMetrics(ctx)
 		if err != nil {
-			s.config.Logger.WarnContext(ctx, "read admin request metrics", "error", err)
-			return operatortool.Result{}, errHubOperatorUnavailable
+			s.deps.Logger.WarnContext(ctx, "read admin request metrics", "error", err)
+			return operatortool.Result{}, s.deps.UnavailableError
 		}
 		if visible {
 			report.Requests = &requests
 		}
 	}
-	if call.Name == operatortool.TimeSeries {
-		history, visible, err := s.adminRouteLatency(ctx, w.From, w.To, w.Bucket)
+	if call.Name == operatortool.TimeSeries && s.deps.AdminRouteLatency != nil {
+		history, visible, err := s.deps.AdminRouteLatency(ctx, w.From, w.To, w.Bucket)
 		if err != nil {
-			s.config.Logger.Warn("read route latency history", "error", err)
-			return operatortool.Result{}, errHubOperatorUnavailable
+			s.deps.Logger.Warn("read route latency history", "error", err)
+			return operatortool.Result{}, s.deps.UnavailableError
 		}
 		if visible {
 			report.RouteLatency = &history
 		}
 	}
-	return hubOperatorResult(report)
+	return s.deps.OperatorResult(report)
 }
 
-func (s *Service) readAnalyticsReport(ctx context.Context, credential hubapi.APICredential, r operatortool.AnalyticsRequest, w operatortool.AnalyticsWindow) (nativeAnalyticsReport, error) {
-	projects, err := s.analyticsReadableProjects(ctx, credential, r)
+func (s *Service) ReadReport(ctx context.Context, credential hubapi.APICredential, r operatortool.AnalyticsRequest, w operatortool.AnalyticsWindow) (NativeAnalyticsReport, error) {
+	projects, err := s.ReadableProjects(ctx, credential, r)
 	if err != nil {
-		return nativeAnalyticsReport{}, err
+		return NativeAnalyticsReport{}, err
 	}
-	return s.readAnalyticsReportFor(ctx, credential, r, w, projects)
+	return s.ReadReportFor(ctx, credential, r, w, projects)
 }
 
-func (s *Service) analyticsReadableProjects(ctx context.Context, credential hubapi.APICredential, r operatortool.AnalyticsRequest) ([]string, error) {
-	projects, err := s.usageReadableProjects(ctx, credential)
+func (s *Service) ReadableProjects(ctx context.Context, credential hubapi.APICredential, r operatortool.AnalyticsRequest) ([]string, error) {
+	projects, err := s.deps.UsageReadableProjects(ctx, credential)
 	if err != nil {
 		return nil, err
 	}
@@ -135,18 +92,21 @@ func (s *Service) analyticsReadableProjects(ctx context.Context, credential huba
 		_, err := operatortool.AuthorizeCurrent(ctx, operatortool.Requirement{Scope: apikey.ScopeRead, ProjectID: id})
 		return err != nil
 	})
-	return filterProductivityProjects(projects, r.Projects), nil
+	if len(r.Projects) == 0 {
+		return projects, nil
+	}
+	return slices.DeleteFunc(slices.Clone(projects), func(id string) bool { return !slices.Contains(r.Projects, id) }), nil
 }
 
-func (s *Service) readAnalyticsReportFor(ctx context.Context, credential hubapi.APICredential, r operatortool.AnalyticsRequest, w operatortool.AnalyticsWindow, projects []string) (nativeAnalyticsReport, error) {
-	if s.config.TenantRepository == nil {
-		return nativeAnalyticsReport{}, hubapi.NativeWorkItemStorageUnavailable()
+func (s *Service) ReadReportFor(ctx context.Context, credential hubapi.APICredential, r operatortool.AnalyticsRequest, w operatortool.AnalyticsWindow, projects []string) (NativeAnalyticsReport, error) {
+	if s.deps.TenantRepository == nil {
+		return NativeAnalyticsReport{}, hubapi.NativeWorkItemStorageUnavailable()
 	}
-	_, _, err := analyticsPagingContext(ctx, r.PopulationCursor)
+	_, _, err := PagingContext(ctx, r.PopulationCursor)
 	if err != nil {
-		return nativeAnalyticsReport{}, err
+		return NativeAnalyticsReport{}, err
 	}
-	report := nativeAnalyticsReport{OrganizationID: s.config.Hosted.OrganizationID, Projects: []nativeAnalyticsProject{}, ObservedAt: s.config.Clock().UTC(), Window: w}
+	report := NativeAnalyticsReport{OrganizationID: s.deps.OrganizationID, Projects: []reportdata.NativeAnalyticsProject{}, ObservedAt: s.deps.Clock().UTC(), Window: w}
 	sort.Strings(projects)
 	end := min(len(projects), r.Offset+r.Limit)
 	if end < len(projects) {
@@ -157,12 +117,12 @@ func (s *Service) readAnalyticsReportFor(ctx context.Context, credential hubapi.
 		return report, operatortool.ErrInvalidArguments
 	}
 	for _, id := range selected {
-		scope := hubscope.NativeScope{Organization: tracker.OrganizationID(s.config.Hosted.OrganizationID), Project: tracker.ProjectID(id), Credential: credential}
-		projectCtx, _, err := analyticsPagingContext(context.WithValue(ctx, analyticsPagingKey{}, nil), r.PopulationCursor)
+		scope := hubscope.NativeScope{Organization: tracker.OrganizationID(s.deps.OrganizationID), Project: tracker.ProjectID(id), Credential: credential}
+		projectCtx, _, err := PagingContext(context.WithValue(ctx, PagingKey{}, nil), r.PopulationCursor)
 		if err != nil {
 			return report, err
 		}
-		value, err := s.readNativeAnalyticsTenant(projectCtx, scope, r, w)
+		value, err := s.ReadTenant(projectCtx, scope, r, w)
 		if err != nil {
 			return report, err
 		}
@@ -171,19 +131,21 @@ func (s *Service) readAnalyticsReportFor(ctx context.Context, credential hubapi.
 	return report, nil
 }
 
-func (s *Service) readNativeAnalyticsTenant(ctx context.Context, scope hubscope.NativeScope, r operatortool.AnalyticsRequest, w operatortool.AnalyticsWindow) (nativeAnalyticsProject, error) {
-	ctx, paging, err := analyticsPagingContext(ctx, r.PopulationCursor)
+func (s *Service) ReadTenant(ctx context.Context, scope hubscope.NativeScope, r operatortool.AnalyticsRequest, w operatortool.AnalyticsWindow) (reportdata.NativeAnalyticsProject, error) {
+	ctx, paging, err := PagingContext(ctx, r.PopulationCursor)
 	if err != nil {
-		return nativeAnalyticsProject{}, err
+		return reportdata.NativeAnalyticsProject{}, err
 	}
-	ctx, err = s.analyticsCohortContext(ctx, scope, r, w)
+	ctx, err = s.cohortContext(ctx, scope, r, w)
 	if err != nil {
-		return nativeAnalyticsProject{}, err
+		return reportdata.NativeAnalyticsProject{}, err
 	}
-	ctx = s.runDetailContext(ctx)
-	out := nativeAnalyticsProject{ProjectID: string(scope.Project), Source: "native_change_landing_and_recorded_runtime", Window: w, PopulationLimit: maxAnalyticsPopulation, Unavailable: []string{"private_instruction_causality", "receipt_efficiency_quantiles"}, Digest: []nativeAnalyticsBucket{}, Efficiency: []nativeAnalyticsPhase{}, SkipReasons: []nativeAnalyticsSkip{}}
-	usageDone := timeSpan(ctx, "analytics_usage")
-	usagePage, _, err := s.readNativeAnalyticsUsagePopulationTenant(ctx, scope, w)
+	if s.deps.RunDetailContext != nil {
+		ctx = s.deps.RunDetailContext(ctx)
+	}
+	out := reportdata.NativeAnalyticsProject{ProjectID: string(scope.Project), Source: "native_change_landing_and_recorded_runtime", Window: w, PopulationLimit: reportdata.MaxAnalyticsPopulation, Unavailable: []string{"private_instruction_causality", "receipt_efficiency_quantiles"}, Digest: []reportdata.NativeAnalyticsBucket{}, Efficiency: []reportdata.NativeAnalyticsPhase{}, SkipReasons: []reportdata.NativeAnalyticsSkip{}}
+	usageDone := requesttiming.TimeSpan(ctx, "analytics_usage")
+	usagePage, _, err := s.ReadUsagePopulation(ctx, scope, w)
 	usageDone()
 	if err != nil {
 		return out, err
@@ -193,14 +155,14 @@ func (s *Service) readNativeAnalyticsTenant(ctx context.Context, scope hubscope.
 	if usagePage.ContinuationUnavailable {
 		out.Unavailable = append(out.Unavailable, "usage_continuation_requires_secret_keys")
 	}
-	done := timeSpan(ctx, "analytics_failures")
-	failures, partial, failureUnavailable, err := s.readNativeFailuresTenant(ctx, scope, "", w)
+	done := requesttiming.TimeSpan(ctx, "analytics_failures")
+	failures, partial, failureUnavailable, err := s.ReadNativeFailures(ctx, scope, "", w)
 	done()
 	if err != nil {
 		return out, err
 	}
 	out.Failures = failures
-	out.FailureSignatures = nativeFailureSignaturePage(groupNativeFailures(failures), r.RowOffset, r.Limit)
+	out.FailureSignatures = reportdata.NativeFailureSignaturePage(reportdata.GroupNativeFailures(failures), r.RowOffset, r.Limit)
 	out.Partial = out.Partial || partial
 	out.Unavailable = append(out.Unavailable, failureUnavailable...)
 	if partial {
@@ -216,10 +178,10 @@ func (s *Service) readNativeAnalyticsTenant(ctx context.Context, scope hubscope.
 		if to.After(w.To) {
 			to = w.To
 		}
-		out.Digest = append(out.Digest, nativeAnalyticsBucket{From: from, To: to})
+		out.Digest = append(out.Digest, reportdata.NativeAnalyticsBucket{From: from, To: to})
 	}
-	done = timeSpan(ctx, "analytics_landings")
-	landingPopulation, err := s.readAnalyticsLandingPopulationTenant(ctx, scope, w, "landings", nil, nil)
+	done = requesttiming.TimeSpan(ctx, "analytics_landings")
+	landingPopulation, err := s.ReadLandingPopulation(ctx, scope, w, "landings", nil, nil)
 	done()
 	if err != nil {
 		return out, err
@@ -235,7 +197,7 @@ func (s *Service) readNativeAnalyticsTenant(ctx context.Context, scope hubscope.
 	out.AllLandings = landings
 	out.CostPerOutcome.Shipped = len(landings)
 	for _, l := range landings {
-		if i := nativeAnalyticsBucketIndex(l.Landing.LandedAt, w); i >= 0 {
+		if i := reportdata.NativeAnalyticsBucketIndex(l.Landing.LandedAt, w); i >= 0 {
 			out.Digest[i].Shipped++
 		}
 		if l.Landing.LandedAt.After(out.SourceAt) {
@@ -243,8 +205,8 @@ func (s *Service) readNativeAnalyticsTenant(ctx context.Context, scope hubscope.
 		}
 	}
 	out.Landings = operatortool.OffsetPage(landings, r.RowOffset, r.Limit)
-	done = timeSpan(ctx, "analytics_attempts")
-	population, _, err := s.readNativeAnalyticsAttemptPopulationTenant(ctx, scope, w, "", usagePage.Items, usagePage.Partial)
+	done = requesttiming.TimeSpan(ctx, "analytics_attempts")
+	population, _, err := s.ReadAttemptPopulation(ctx, scope, w, "", usagePage.Items, usagePage.Partial)
 	done()
 	if err != nil {
 		return out, err
@@ -264,7 +226,7 @@ func (s *Service) readNativeAnalyticsTenant(ctx context.Context, scope hubscope.
 			out.Digest[i].Activity.Partial = true
 		}
 	}
-	phases := map[string]nativeAnalyticsPhase{}
+	phases := map[string]reportdata.NativeAnalyticsPhase{}
 	for i := range attempts {
 		a := &attempts[i]
 		for _, p := range a.Phases {
@@ -301,16 +263,16 @@ func (s *Service) readNativeAnalyticsTenant(ctx context.Context, scope hubscope.
 				}
 			}
 		}
-		projectNativeAnalyticsActivity(&out, a, a.ActivityRaw)
+		reportdata.ProjectNativeAnalyticsActivity(&out, a, a.ActivityRaw)
 	}
 	out.AttemptsObserved = len(attempts)
 	for _, a := range attempts {
-		if i := nativeAnalyticsBucketIndex(a.StartedAt, w); i >= 0 {
+		if i := reportdata.NativeAnalyticsBucketIndex(a.StartedAt, w); i >= 0 {
 			out.Digest[i].Sessions++
 		}
 	}
 	out.AllAttempts = attempts
-	out.Attempts = nativeAnalyticsAttemptPage(attempts, r.RowOffset, r.Limit)
+	out.Attempts = reportdata.NativeAnalyticsAttemptPage(attempts, r.RowOffset, r.Limit)
 	if out.Activity.ProfilesObserved == 0 {
 		out.Unavailable = append(out.Unavailable, "instruction_activity")
 	}
@@ -325,20 +287,20 @@ func (s *Service) readNativeAnalyticsTenant(ctx context.Context, scope hubscope.
 	if len(phases) == 0 {
 		out.Unavailable = append(out.Unavailable, "recorded_phases")
 	}
-	done = timeSpan(ctx, "analytics_skips")
-	err = s.projectNativeAnalyticsSkipsTenant(ctx, scope, &out)
+	done = requesttiming.TimeSpan(ctx, "analytics_skips")
+	err = s.ProjectSkips(ctx, scope, &out)
 	done()
 	if err != nil {
 		return out, err
 	}
-	done = timeSpan(ctx, "analytics_capacity_wait")
-	err = s.projectNativeAnalyticsCapacityWaitTenant(ctx, scope, &out)
+	done = requesttiming.TimeSpan(ctx, "analytics_capacity_wait")
+	err = s.ProjectCapacityWait(ctx, scope, &out)
 	done()
 	if err != nil {
 		return out, err
 	}
-	done = timeSpan(ctx, "analytics_residence")
-	err = s.projectNativeAnalyticsResidenceTenant(ctx, scope, r, &out)
+	done = requesttiming.TimeSpan(ctx, "analytics_residence")
+	err = s.ProjectResidence(ctx, scope, r, &out)
 	done()
 	if err != nil {
 		return out, err
@@ -346,15 +308,15 @@ func (s *Service) readNativeAnalyticsTenant(ctx context.Context, scope hubscope.
 	out.PopulationCursors = paging.Next
 	out.Partial = out.Partial || paging.Name != ""
 	pipelinePartial := out.Pipeline.Partial
-	out.Pipeline = summarizePipelineTimings(out.PipelineTimings, w)
+	out.Pipeline = reportdata.SummarizePipelineTimings(out.PipelineTimings, w)
 	out.Pipeline.Partial = out.Pipeline.Partial || pipelinePartial || population.Partial || out.LaneResidence.Partial || out.Partial
 	if len(out.Pipeline.Stages) == 0 {
 		out.Pipeline.Partial = true
 		out.Unavailable = append(out.Unavailable, "recorded_pipeline_timings")
 	}
-	out.PipelineReceipts = pipelineTimingPage(uniquePipelineTimings(out.PipelineTimings, w), r.RowOffset, r.Limit)
-	done = timeSpan(ctx, "analytics_quality")
-	out.Quality, err = s.readAnalyticsQualityTenant(ctx, scope, r, w)
+	out.PipelineReceipts = reportdata.PipelineTimingPage(reportdata.UniquePipelineTimings(out.PipelineTimings, w), r.RowOffset, r.Limit)
+	done = requesttiming.TimeSpan(ctx, "analytics_quality")
+	out.Quality, err = s.ReadQuality(ctx, scope, r, w)
 	done()
 	if err != nil {
 		return out, err
@@ -372,7 +334,7 @@ func (s *Service) readNativeAnalyticsTenant(ctx context.Context, scope hubscope.
 		cost += row.Cost
 		tokens += row.Input + row.Output
 		sessions[row.AttemptID] = true
-		if index := nativeAnalyticsBucketIndex(row.Period, w); index >= 0 {
+		if index := reportdata.NativeAnalyticsBucketIndex(row.Period, w); index >= 0 {
 			out.Digest[index].Cost += row.Cost
 			out.Digest[index].Tokens += row.Input + row.Output
 		}
@@ -406,11 +368,11 @@ func (s *Service) readNativeAnalyticsTenant(ctx context.Context, scope hubscope.
 	return out, nil
 }
 
-func (s *Service) analyticsSnapshotPrincipal(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope) (string, error) {
-	if err := s.authorizeAccessScope(ctx, r, scope, false); err != nil {
+func (s *Service) SnapshotPrincipal(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope) (string, error) {
+	if err := s.deps.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 		return "", err
 	}
-	member, err := r.AuthorizeAccess(ctx, s.accessAuthority(scope, false), s.config.Clock())
+	member, err := r.AuthorizeAccess(ctx, s.deps.AccessAuthority(scope, false), s.deps.Clock())
 	if err != nil {
 		return "", err
 	}
@@ -427,13 +389,17 @@ func (s *Service) analyticsSnapshotPrincipal(ctx context.Context, r tenantstore.
 	return principal, nil
 }
 
-func (s *Service) analyticsCohortContext(ctx context.Context, scope hubscope.NativeScope, r operatortool.AnalyticsRequest, w operatortool.AnalyticsWindow) (context.Context, error) {
+func (s *Service) cohortContext(ctx context.Context, scope hubscope.NativeScope, r operatortool.AnalyticsRequest, w operatortool.AnalyticsWindow) (context.Context, error) {
 	if len(r.Labels)+len(r.Priorities)+len(r.Types)+len(r.FiledBy)+len(r.Runners) == 0 {
 		return ctx, nil
 	}
 	filter := reportstore.Filter{Labels: slices.Clone(r.Labels), Types: slices.Clone(r.Types), FiledBy: slices.Clone(r.FiledBy), Runners: slices.Clone(r.Runners)}
 	for _, value := range r.Priorities {
-		filter.Priorities = append(filter.Priorities, mustAtoi(value))
+		priority := 0
+		if parsed, err := strconv.Atoi(value); err == nil {
+			priority = parsed
+		}
+		filter.Priorities = append(filter.Priorities, priority)
 	}
 	slices.Sort(filter.Labels)
 	filter.Labels = slices.Compact(filter.Labels)
@@ -450,13 +416,13 @@ func (s *Service) analyticsCohortContext(ctx context.Context, scope hubscope.Nat
 		return ctx, err
 	}
 	digest := sha256.Sum256(raw)
-	selection := &analyticsCohortSelection{Runners: slices.Clone(filter.Runners), Items: map[tracker.NativeWorkItemID]bool{}, Fingerprint: hex.EncodeToString(digest[:])}
-	repository, ok := s.config.TenantRepository.(tenantstore.SnapshotRepository)
+	selection := &CohortSelection{Runners: slices.Clone(filter.Runners), Items: map[tracker.NativeWorkItemID]bool{}, Fingerprint: hex.EncodeToString(digest[:])}
+	repository, ok := s.deps.TenantRepository.(tenantstore.SnapshotRepository)
 	if !ok {
 		return ctx, hubapi.NativeWorkItemStorageUnavailable()
 	}
 	err = repository.ReadTenantSnapshot(ctx, scope.Organization, corestore.Serving, func(reader tenantstore.Reader) error {
-		principal, err := s.analyticsSnapshotPrincipal(ctx, reader, scope)
+		principal, err := s.SnapshotPrincipal(ctx, reader, scope)
 		if err != nil {
 			return err
 		}
@@ -476,5 +442,5 @@ func (s *Service) analyticsCohortContext(ctx context.Context, scope hubscope.Nat
 	if err != nil {
 		return ctx, err
 	}
-	return context.WithValue(ctx, analyticsCohortKey{}, selection), nil
+	return context.WithValue(ctx, CohortKey{}, selection), nil
 }
