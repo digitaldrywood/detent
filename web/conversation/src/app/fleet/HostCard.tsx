@@ -21,7 +21,8 @@ export function HostCard({ runner, now, projects = [], spriteMember, onOpen, onR
 }): React.ReactElement {
   const reason = runnerReason(runner);
   const version = runner.has_heartbeat === false ? undefined : runner.version?.trim();
-  const spriteBadge = runner.sprite ? spriteStatusBadge(runner, spriteMember) : null;
+  const isSprite = Boolean(runner.sprite || spriteMember);
+  const spriteBadge = isSprite ? spriteStatusBadge(runner, spriteMember) : null;
   const spriteAttentionDot = spriteBadge && spriteMember && spriteMemberNeedsAttention(spriteMember)
     ? { label: spriteBadge.label, tone: spriteBadgeDotTone(spriteBadge.variant) }
     : undefined;
@@ -34,7 +35,7 @@ export function HostCard({ runner, now, projects = [], spriteMember, onOpen, onR
     ? "All projects"
     : runner.routing?.project_ids.map((id) => projects.find((project) => project.id === id)?.name ?? "Unavailable project").join(", ")
       || allocatedProject?.name
-      || (runner.sprite ? "Organization pool" : "No projects reported");
+      || (isSprite ? "Organization pool" : "No projects reported");
   return <article id={`runner-${runner.id}`} data-testid="host-card" className={RUNNER_LIST_ROW_GRID_CLASSNAME}>
     <div className="flex min-w-0 items-start gap-2.5">
       <RunnerStatusDot runner={runner} status={spriteAttentionDot} className="mt-1.5" />

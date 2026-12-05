@@ -48,14 +48,15 @@ export function spriteStatusBadge(runner?: FleetRunner, member?: SpritePoolMembe
     if (runner.state === "disabled") return { label: "Disabled", variant: "secondary" };
     if (runner.state === "paused") return { label: "Paused", variant: "secondary" };
     if (runner.health === "asleep") return { label: "Sleeping", variant: "secondary" };
-    if (runner.connection_health === "online" || runner.health === "healthy" || runner.health === "online" || runner.sprite?.status === "running") {
-      return { label: "Online", variant: "success" };
-    }
+    if (runner.connection_health === "online") return { label: "Online", variant: "success" };
     if (runner.sprite?.can_wake && !runner.sprite.wake_failed && (runner.sprite.status === "warm" || runner.sprite.status === "cold")) {
       return { label: "Sleeping", variant: "secondary" };
     }
-    if (runner.connection_health === "offline" || ["offline", "stale", "revoked", "expired"].includes(runner.health)) {
+    if (["offline", "stale", "revoked", "expired"].includes(runner.connection_health ?? "") || ["offline", "stale", "revoked", "expired"].includes(runner.health)) {
       return { label: "Offline", variant: "outline" };
+    }
+    if (runner.health === "healthy" || runner.health === "online" || runner.sprite?.status === "running") {
+      return { label: "Online", variant: "success" };
     }
     return { label: "Needs attention", variant: "warning" };
   }
