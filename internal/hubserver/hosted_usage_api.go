@@ -14,8 +14,10 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/reportstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/usagecosts"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -27,6 +29,49 @@ func (s *Service) registerHostedUsageRoutes(e *echo.Echo) {
 	e.GET("/api/v2/organizations/:organization/reports", s.hostedReports, s.usageSessionOnly, s.operatorAuthority)
 	e.GET("/api/v2/organizations/:organization/reports/options", s.hostedReportOptions, s.usageSessionOnly, s.operatorAuthority)
 	e.GET("/api/v2/organizations/:organization/reports/shipped", s.hostedReportShipped, s.usageSessionOnly, s.operatorAuthority)
+	e.GET("/api/v2/organizations/:organization/reports/sprite-spend", s.hostedReportSpriteSpend, s.usageSessionOnly, s.operatorAuthority)
+}
+
+func (s *Service) hostedReportSpriteSpend(c echo.Context) error {
+	ctx := c.Request().Context()
+	credential, _, err := s.hostedCredential(ctx, c)
+	if err != nil {
+		return s.usageCredentialError(c, err)
+	}
+	readable, err := s.usageReadableProjects(ctx, credential)
+	if err != nil {
+		return s.usageCredentialError(c, err)
+	}
+	requested := strings.TrimSpace(c.QueryParam("project"))
+	windowName := strings.TrimSpace(c.QueryParam("window"))
+	var queryProjects []string
+	costScope := "readable_projects"
+	projectID := ""
+	if requested != "" && requested != reportsAllProjects {
+		if !slices.Contains(readable, requested) {
+			return s.nativeAPIError(c, hubapi.NativeNotFound())
+		}
+		costScope = "project"
+		projectID = requested
+		queryProjects = []string{requested}
+	} else if !credential.EntryKey.RestrictsProjects() && hubscope.CanManageProjectSecrets(credential) {
+		costScope = "organization"
+		queryProjects = nil
+	} else {
+		queryProjects = readable
+	}
+	now := s.config.Clock()
+	var report usagecosts.SpriteSpendReport
+	if queryProjects != nil && len(queryProjects) == 0 {
+		report, err = usagecosts.BuildSpriteSpendReport(s.config.Hosted.OrganizationID, costScope, projectID, windowName, now, nil, nil)
+		err = hubapi.FromFeatureError(err)
+	} else {
+		report, err = s.database.spriteSpend(ctx, s.config.Hosted.OrganizationID, costScope, projectID, windowName, queryProjects, now)
+	}
+	if err != nil {
+		return s.nativeAPIError(c, err)
+	}
+	return c.JSON(http.StatusOK, report)
 }
 
 func (s *Service) usageSessionOnly(next echo.HandlerFunc) echo.HandlerFunc {
@@ -229,5 +274,17 @@ func (s *Service) readHostedUsage(ctx context.Context, credential hubapi.APICred
 		return usageReport{}, err
 	}
 	report.MonthlyCosts = &costs
+	spriteScope, spriteProjectID, spriteProjects := costScope, strings.TrimSpace(project), projects
+	if spriteProjectID == "" && !credential.EntryKey.RestrictsProjects() && hubscope.CanManageProjectSecrets(credential) {
+		spriteScope = "organization"
+		spriteProjects = nil
+	}
+	if spriteProjects == nil || len(spriteProjects) > 0 {
+		spriteSpend, err := s.database.spriteSpend(ctx, s.config.Hosted.OrganizationID, spriteScope, spriteProjectID, usagecosts.SpriteSpendWindowAll, spriteProjects, s.config.Clock())
+		if err != nil {
+			return usageReport{}, err
+		}
+		report.SpriteSpend = &spriteSpend
+	}
 	return report, nil
 }

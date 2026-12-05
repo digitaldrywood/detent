@@ -1,0 +1,390 @@
+package usagecosts
+
+import (
+	"encoding/json"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubtest"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/tracker"
+)
+
+func TestBuildSpriteSpendReportWindowsAndCoverage(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 3, 18, 14, 30, 0, 0, time.UTC) // Wednesday 14:30 UTC
+	hourEnd := time.Date(2026, 3, 18, 15, 0, 0, 0, time.UTC)
+	dayEnd := time.Date(2026, 3, 19, 0, 0, 0, 0, time.UTC)
+	// Week of 2026-03-18 (Wed) starts Monday 2026-03-16 00:00 UTC, ends Monday 2026-03-23 00:00 UTC.
+	weekEnd := time.Date(2026, 3, 23, 0, 0, 0, 0, time.UTC)
+
+	makeObs := func(project, resource, metric string, from, to time.Time, micros *int64, basis, coverage string, freshUntil time.Time) AttributedObservation {
+		q := 1.0
+		unit := "GB-hour"
+		if metric == "cpu" {
+			unit = "CPU-hour"
+		}
+		var rate *int64
+		if micros != nil {
+			r := *micros
+			rate = &r
+		}
+		return AttributedObservation{
+			ProjectID: project,
+			Observation: Observation{
+				Provider:        "fly_sprites",
+				ProviderAccount: "acct_1",
+				ResourceID:      resource,
+				Bucket:          SpriteBucket,
+				Metric:          metric,
+				SourceID:        resource + ":" + metric + ":" + from.Format(time.RFC3339),
+				Revision:        1,
+				From:            from,
+				To:              to,
+				Quantity:        &q,
+				Unit:            unit,
+				QuantityBasis:   "provider_reported",
+				AmountMicros:    micros,
+				Currency:        "USD",
+				Basis:           basis,
+				UnitPriceMicros: rate,
+				RateSource:      "fly_published",
+				RateEffectiveAt: from,
+				EvidenceSource:  "fly_usage_api",
+				ObservedAt:      now,
+				FreshUntil:      freshUntil,
+				Coverage:        coverage,
+			},
+		}
+	}
+
+	int64Ptr := func(v int64) *int64 { return &v }
+
+	// Build a complete 24h observation set across all 4 Sprite metrics for one sprite.
+	complete24hObs := make([]AttributedObservation, 0, 4)
+	for _, m := range SpriteMetrics() {
+		complete24hObs = append(complete24hObs, makeObs("prj_a", "spr_1", m, hourEnd.Add(-24*time.Hour), now, int64Ptr(25_000), "provider_billed", "complete", now.Add(time.Hour)))
+	}
+
+	// Build a multi-project, cross-boundary dataset:
+	// - prj_a: 3 hours spanning 11:00..14:00 UTC today (100_000 micros -> 33_333 + 33_333 + 33_334)
+	// - prj_b: 2 days ago (50_000 micros) + 3 weeks ago (75_000 micros)
+	// - non-sprite observation in runner_api (must be ignored)
+	multiObs := []AttributedObservation{
+		makeObs("prj_a", "spr_a", "cpu", time.Date(2026, 3, 18, 11, 0, 0, 0, time.UTC), time.Date(2026, 3, 18, 14, 0, 0, 0, time.UTC), int64Ptr(100_000), "provider_billed", "complete", now.Add(time.Hour)),
+		makeObs("prj_b", "spr_b", "ram", time.Date(2026, 3, 16, 10, 0, 0, 0, time.UTC), time.Date(2026, 3, 16, 12, 0, 0, 0, time.UTC), int64Ptr(50_000), "estimated", "complete", now.Add(time.Hour)),
+		makeObs("prj_b", "spr_b", "storage_hot", time.Date(2026, 2, 25, 0, 0, 0, 0, time.UTC), time.Date(2026, 2, 26, 0, 0, 0, 0, time.UTC), int64Ptr(75_000), "provider_billed", "complete", now.Add(time.Hour)),
+		{
+			ProjectID: "prj_a",
+			Observation: Observation{
+				Provider:        "openai",
+				ProviderAccount: "acct_1",
+				ResourceID:      "att_1",
+				Bucket:          RunnerBucket,
+				Metric:          "tokens",
+				From:            time.Date(2026, 3, 18, 12, 0, 0, 0, time.UTC),
+				To:              time.Date(2026, 3, 18, 13, 0, 0, 0, time.UTC),
+				AmountMicros:    int64Ptr(999_999),
+				Currency:        "USD",
+				Basis:           "estimated",
+				Coverage:        "complete",
+				FreshUntil:      now.Add(time.Hour),
+			},
+		},
+	}
+
+	staleAndUnknownObs := []AttributedObservation{
+		makeObs("prj_a", "spr_a", "cpu", time.Date(2026, 3, 18, 12, 0, 0, 0, time.UTC), time.Date(2026, 3, 18, 13, 0, 0, 0, time.UTC), nil, "unknown", "partial", now.Add(-time.Minute)),
+	}
+
+	tests := []struct {
+		name              string
+		window            string
+		obs               []AttributedObservation
+		resources         []Resource
+		wantErr           bool
+		wantWindowCount   int
+		wantBuckets       map[string]int
+		wantKnown         map[string]*int64
+		wantCoverage      map[string]string
+		wantUnavailable   map[string][]string
+		wantByProject     map[string]map[string]int64
+		wantConfiguredCnt int
+	}{
+		{
+			name:              "empty org with no sprites configured",
+			window:            "all",
+			wantWindowCount:   4,
+			wantBuckets:       map[string]int{"24h": 24, "7d": 7, "30d": 30, "12w": 12},
+			wantKnown:         map[string]*int64{"24h": nil, "7d": nil, "30d": nil, "12w": nil},
+			wantCoverage:      map[string]string{"24h": "unknown", "7d": "unknown", "30d": "unknown", "12w": "unknown"},
+			wantUnavailable:   map[string][]string{"24h": {"no_sprite_usage_recorded"}, "7d": {"no_sprite_usage_recorded"}, "30d": {"no_sprite_usage_recorded"}, "12w": {"no_sprite_usage_recorded"}},
+			wantConfiguredCnt: 0,
+		},
+		{
+			name:              "configured sprite with no usage records",
+			window:            "24h",
+			resources:         []Resource{{ProjectID: "prj_a", Provider: "fly_sprites", ProviderAccount: "acct_1", ResourceName: "worker-1"}},
+			wantWindowCount:   1,
+			wantBuckets:       map[string]int{"24h": 24},
+			wantKnown:         map[string]*int64{"24h": nil},
+			wantCoverage:      map[string]string{"24h": "unknown"},
+			wantUnavailable:   map[string][]string{"24h": {"sprite_usage_missing"}},
+			wantConfiguredCnt: 1,
+		},
+		{
+			name:            "complete 24h coverage across all 4 sprite metrics",
+			window:          "24h",
+			obs:             complete24hObs,
+			wantWindowCount: 1,
+			wantBuckets:     map[string]int{"24h": 24},
+			wantKnown:       map[string]*int64{"24h": int64Ptr(100_000)},
+			wantCoverage:    map[string]string{"24h": "complete"},
+			wantUnavailable: map[string][]string{"24h": {}},
+			wantByProject:   map[string]map[string]int64{"24h": {"prj_a": 100_000}},
+		},
+		{
+			name:            "multi-project totals across 24h, 7d, 30d, and 12w without double counting",
+			window:          "all",
+			obs:             multiObs,
+			wantWindowCount: 4,
+			wantBuckets:     map[string]int{"24h": 24, "7d": 7, "30d": 30, "12w": 12},
+			wantKnown: map[string]*int64{
+				"24h": int64Ptr(100_000),
+				"7d":  int64Ptr(150_000),
+				"30d": int64Ptr(225_000),
+				"12w": int64Ptr(225_000),
+			},
+			wantCoverage: map[string]string{"24h": "partial", "7d": "partial", "30d": "partial", "12w": "partial"},
+			wantByProject: map[string]map[string]int64{
+				"24h": {"prj_a": 100_000},
+				"7d":  {"prj_a": 100_000, "prj_b": 50_000},
+				"30d": {"prj_a": 100_000, "prj_b": 125_000},
+				"12w": {"prj_a": 100_000, "prj_b": 125_000},
+			},
+		},
+		{
+			name:            "stale and unknown observations report partial coverage with reasons",
+			window:          "24h",
+			obs:             staleAndUnknownObs,
+			wantWindowCount: 1,
+			wantBuckets:     map[string]int{"24h": 24},
+			wantKnown:       map[string]*int64{"24h": nil},
+			wantCoverage:    map[string]string{"24h": "partial"},
+			wantUnavailable: map[string][]string{"24h": {"sprite_coverage_gaps", "unknown_cost_observations", "stale_observations"}},
+		},
+		{
+			name:    "invalid window rejected",
+			window:  "90d",
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			report, err := BuildSpriteSpendReport("org_example", "organization", "", tt.window, now, tt.obs, tt.resources)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("expected error, got nil")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("BuildSpriteSpendReport() error = %v", err)
+			}
+			if report.Timezone != "UTC" {
+				t.Fatalf("timezone = %q, want UTC", report.Timezone)
+			}
+			if report.ConfiguredSprites != tt.wantConfiguredCnt {
+				t.Fatalf("configured_sprites = %d, want %d", report.ConfiguredSprites, tt.wantConfiguredCnt)
+			}
+			if len(report.Windows) != tt.wantWindowCount {
+				t.Fatalf("len(windows) = %d, want %d", len(report.Windows), tt.wantWindowCount)
+			}
+			for _, win := range report.Windows {
+				if wantB := tt.wantBuckets[win.Window]; len(win.Buckets) != wantB {
+					t.Fatalf("window %s buckets = %d, want %d", win.Window, len(win.Buckets), wantB)
+				}
+				switch win.Window {
+				case "24h":
+					if !win.Period.To.Equal(hourEnd) || !win.Period.From.Equal(hourEnd.Add(-24*time.Hour)) {
+						t.Fatalf("24h period = [%s, %s), want [%s, %s)", win.Period.From, win.Period.To, hourEnd.Add(-24*time.Hour), hourEnd)
+					}
+				case "7d":
+					if !win.Period.To.Equal(dayEnd) || !win.Period.From.Equal(dayEnd.AddDate(0, 0, -7)) {
+						t.Fatalf("7d period = [%s, %s), want [%s, %s)", win.Period.From, win.Period.To, dayEnd.AddDate(0, 0, -7), dayEnd)
+					}
+				case "30d":
+					if !win.Period.To.Equal(dayEnd) || !win.Period.From.Equal(dayEnd.AddDate(0, 0, -30)) {
+						t.Fatalf("30d period = [%s, %s), want [%s, %s)", win.Period.From, win.Period.To, dayEnd.AddDate(0, 0, -30), dayEnd)
+					}
+				case "12w":
+					if !win.Period.To.Equal(weekEnd) || !win.Period.From.Equal(weekEnd.AddDate(0, 0, -12*7)) {
+						t.Fatalf("12w period = [%s, %s), want [%s, %s)", win.Period.From, win.Period.To, weekEnd.AddDate(0, 0, -12*7), weekEnd)
+					}
+				}
+				wantK := tt.wantKnown[win.Window]
+				if (wantK == nil) != (win.KnownMicros == nil) || (wantK != nil && *wantK != *win.KnownMicros) {
+					t.Fatalf("window %s known_micros = %v, want %v", win.Window, win.KnownMicros, wantK)
+				}
+				if win.KnownMicros != nil {
+					var bucketSum int64
+					for _, b := range win.Buckets {
+						if b.KnownMicros != nil {
+							bucketSum += *b.KnownMicros
+						}
+					}
+					if bucketSum != *win.KnownMicros {
+						t.Fatalf("window %s bucket sum %d != window total %d", win.Window, bucketSum, *win.KnownMicros)
+					}
+					var projectSum int64
+					for _, p := range win.ByProject {
+						if p.KnownMicros != nil {
+							projectSum += *p.KnownMicros
+						}
+					}
+					if projectSum != *win.KnownMicros {
+						t.Fatalf("window %s project breakdown sum %d != org total %d", win.Window, projectSum, *win.KnownMicros)
+					}
+				}
+				if wantCov := tt.wantCoverage[win.Window]; wantCov != "" && win.Coverage != wantCov {
+					t.Fatalf("window %s coverage = %q, want %q", win.Window, win.Coverage, wantCov)
+				}
+				if wantUnavail, ok := tt.wantUnavailable[win.Window]; ok {
+					if !slices.Equal(win.Unavailable, wantUnavail) {
+						t.Fatalf("window %s unavailable = %v, want %v", win.Window, win.Unavailable, wantUnavail)
+					}
+				}
+				if wantProjects, ok := tt.wantByProject[win.Window]; ok {
+					if len(win.ByProject) != len(wantProjects) {
+						t.Fatalf("window %s by_project len = %d, want %d", win.Window, len(win.ByProject), len(wantProjects))
+					}
+					for _, proj := range win.ByProject {
+						if proj.KnownMicros == nil || *proj.KnownMicros != wantProjects[proj.ProjectID] {
+							t.Fatalf("window %s project %s known_micros = %v, want %d", win.Window, proj.ProjectID, proj.KnownMicros, wantProjects[proj.ProjectID])
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestPostgresSpriteSpendMultiTenantAndProjects(t *testing.T) {
+	repo := hubtest.Repository(t)
+	objects := &memoryRunDetails{}
+	now := time.Date(2026, 3, 18, 14, 30, 0, 0, time.UTC)
+	recentFrom := time.Date(2026, 3, 18, 12, 0, 0, 0, time.UTC)
+	recentTo := time.Date(2026, 3, 18, 13, 0, 0, 0, time.UTC)
+	olderFrom := time.Date(2026, 3, 10, 0, 0, 0, 0, time.UTC)
+	olderTo := time.Date(2026, 3, 10, 2, 0, 0, 0, time.UTC)
+
+	seedOrg := func(org tracker.OrganizationID, alphaCost, betaCost int64) {
+		t.Helper()
+		err := repo.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
+			if err := w.CreateAccessOrganization(t.Context(), accessstore.Organization{OrganizationID: org, Name: string(org), CreatedAt: olderFrom}); err != nil {
+				return err
+			}
+			for _, prj := range []tracker.ProjectID{"prj_alpha", "prj_beta"} {
+				if _, err := w.CreateProject(t.Context(), corestore.Project{OrganizationID: org, ID: prj, Name: string(prj), Profile: "native"}); err != nil {
+					return err
+				}
+			}
+			for _, entry := range []struct {
+				project tracker.ProjectID
+				from    time.Time
+				to      time.Time
+				rate    int64
+				source  string
+			}{
+				{project: "prj_alpha", from: recentFrom, to: recentTo, rate: alphaCost, source: "alpha-recent"},
+				{project: "prj_beta", from: olderFrom, to: olderTo, rate: betaCost, source: "beta-older"},
+			} {
+				obs := costTestObservation("cpu", entry.from, entry.to)
+				obs.SourceID = entry.source
+				obs.ResourceID = string(entry.project) + "-sprite"
+				q := 1.0
+				obs.Quantity = &q
+				r := entry.rate
+				obs.UnitPriceMicros = &r
+				obs.AmountMicros = nil
+				obs.ObservedAt = now
+				obs.FreshUntil = now.Add(time.Hour)
+				if err := Normalize(&obs, now); err != nil {
+					return err
+				}
+				raw, err := json.Marshal(obs)
+				if err != nil {
+					return err
+				}
+				ref, err := objects.StoreDetail(t.Context(), string(org), raw)
+				if err != nil {
+					return err
+				}
+				if _, err := w.RecordBillingCost(t.Context(), billingstore.CostObservation{
+					OrganizationID: org,
+					ProjectID:      entry.project,
+					Observation:    obs,
+					Reference:      billingstore.AuditReferenceFromArchive(ref),
+					ReceivedAt:     now,
+				}); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	seedOrg("org_first", 30_000, 70_000)
+	seedOrg("org_second", 120_000, 80_000)
+
+	svc := New(Deps{Repository: repo, Details: objects})
+	for _, tc := range []struct {
+		org          string
+		want24h      int64
+		want30d      int64
+		wantAlpha30d int64
+		wantBeta30d  int64
+	}{
+		{org: "org_first", want24h: 30_000, want30d: 100_000, wantAlpha30d: 30_000, wantBeta30d: 70_000},
+		{org: "org_second", want24h: 120_000, want30d: 200_000, wantAlpha30d: 120_000, wantBeta30d: 80_000},
+	} {
+		orgReport, err := svc.SpriteSpend(t.Context(), tc.org, "organization", "", SpriteSpendWindowAll, nil, now)
+		if err != nil {
+			t.Fatalf("%s org SpriteSpend() error = %v", tc.org, err)
+		}
+		if len(orgReport.Windows) != 4 {
+			t.Fatalf("%s windows = %d, want 4", tc.org, len(orgReport.Windows))
+		}
+		if orgReport.Windows[0].KnownMicros == nil || *orgReport.Windows[0].KnownMicros != tc.want24h {
+			t.Fatalf("%s 24h known = %v, want %d", tc.org, orgReport.Windows[0].KnownMicros, tc.want24h)
+		}
+		if orgReport.Windows[2].KnownMicros == nil || *orgReport.Windows[2].KnownMicros != tc.want30d {
+			t.Fatalf("%s 30d known = %v, want %d", tc.org, orgReport.Windows[2].KnownMicros, tc.want30d)
+		}
+		if len(orgReport.Windows[2].ByProject) != 2 {
+			t.Fatalf("%s 30d by_project = %+v", tc.org, orgReport.Windows[2].ByProject)
+		}
+		alphaReport, err := svc.SpriteSpend(t.Context(), tc.org, "project", "prj_alpha", SpriteSpendWindow30d, []string{"prj_alpha"}, now)
+		if err != nil {
+			t.Fatalf("%s prj_alpha SpriteSpend() error = %v", tc.org, err)
+		}
+		if len(alphaReport.Windows) != 1 || alphaReport.Windows[0].KnownMicros == nil || *alphaReport.Windows[0].KnownMicros != tc.wantAlpha30d {
+			t.Fatalf("%s prj_alpha 30d = %+v, want %d", tc.org, alphaReport.Windows, tc.wantAlpha30d)
+		}
+		betaReport, err := svc.SpriteSpend(t.Context(), tc.org, "project", "prj_beta", SpriteSpendWindow30d, []string{"prj_beta"}, now)
+		if err != nil {
+			t.Fatalf("%s prj_beta SpriteSpend() error = %v", tc.org, err)
+		}
+		if len(betaReport.Windows) != 1 || betaReport.Windows[0].KnownMicros == nil || *betaReport.Windows[0].KnownMicros != tc.wantBeta30d {
+			t.Fatalf("%s prj_beta 30d = %+v, want %d", tc.org, betaReport.Windows, tc.wantBeta30d)
+		}
+	}
+}

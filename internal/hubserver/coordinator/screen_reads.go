@@ -21,7 +21,7 @@ import (
 )
 
 func ScreenReadNames() []string {
-	return []string{"get_native_project", "get_onboarding", "project_setup", "get_project_policy", operatortool.GetProjectModelSelection, operatortool.GetOrganizationModelSelection, operatortool.BoardActivity, "project_secret_metadata", "monthly_usage_costs", operatortool.WorkList, operatortool.HealthFindings, operatortool.BoardState, operatortool.TimeSeries, operatortool.AnalyticsDashboard, operatortool.Reports, "get_project_usage", "get_organization_plan", "get_billing_status", "get_billing_usage", "get_project_members", operatortool.MembershipList, operatortool.GetRunnerCapacity, operatortool.GetRunnerUpdate}
+	return []string{"get_native_project", "get_onboarding", "project_setup", "get_project_policy", operatortool.GetProjectModelSelection, operatortool.GetOrganizationModelSelection, operatortool.BoardActivity, "project_secret_metadata", "monthly_usage_costs", "sprite_usage_costs", operatortool.WorkList, operatortool.HealthFindings, operatortool.BoardState, operatortool.TimeSeries, operatortool.AnalyticsDashboard, operatortool.Reports, "get_project_usage", "get_organization_plan", "get_billing_status", "get_billing_usage", "get_project_members", operatortool.MembershipList, operatortool.GetRunnerCapacity, operatortool.GetRunnerUpdate}
 }
 
 func ScreenTools() []runner.AgentTool {
@@ -147,7 +147,7 @@ func (d ScreenReadDeps) Read(ctx context.Context, record conversations.Conversat
 		if ProjectReadScoped(call.Name) {
 			fields["project_id"], err = json.Marshal(record.ProjectID)
 		}
-		if err == nil && call.Name == "monthly_usage_costs" {
+		if err == nil && (call.Name == "monthly_usage_costs" || call.Name == "sprite_usage_costs") {
 			fields["scope"] = json.RawMessage(`"project"`)
 		}
 		if err == nil && target == operatortool.HostedUsage {
