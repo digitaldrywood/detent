@@ -60,15 +60,24 @@ func (r *Runner) DispatchCapacity(_ context.Context, req RunRequest) (providerca
 	explicitModel, _ := override.ModelForRole(role)
 	var models []string
 	found := false
+	wantIdentity := config.ProviderIdentity(backendConfig)
 	for _, report := range req.ProviderReports {
-		if report.Backend == selection.BackendID {
-			if report.LocalBackendIdentity != "" && config.ProviderIdentity(backendConfig) != report.LocalBackendIdentity {
-				return providercapacity.Requirement{}, errors.New("local provider backend identity conflicts across projects")
+		if report.Backend != selection.BackendID {
+			continue
+		}
+		if len(report.LocalBackends) > 0 {
+			for _, local := range report.LocalBackends {
+				if local.Identity == wantIdentity {
+					found = true
+					models = local.Models
+					break
+				}
 			}
-			found = true
-			models = report.Models
 			break
 		}
+		found = true
+		models = report.Models
+		break
 	}
 	if !found {
 		return providercapacity.Requirement{}, errors.New("selected provider backend is absent from the current runner report")

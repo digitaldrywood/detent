@@ -41,10 +41,17 @@ func runnerProviderReports(ctx context.Context, configuration func() globalconfi
 			}
 			for i := range reports {
 				for _, backend := range backends {
-					if backend.ID == reports[i].Backend {
-						reports[i].LocalBackendIdentity = workflowconfig.ProviderIdentity(backend)
-						break
+					if backend.ID != reports[i].Backend {
+						continue
 					}
+					identity := workflowconfig.ProviderIdentity(backend)
+					if slices.ContainsFunc(reports[i].LocalBackends, func(existing providercapacity.LocalBackend) bool { return existing.Identity == identity }) {
+						continue
+					}
+					reports[i].LocalBackends = append(reports[i].LocalBackends, providercapacity.LocalBackend{
+						Identity: identity,
+						Models:   slices.Clone(reports[i].Models),
+					})
 				}
 			}
 			reports = withProviderBilling(ctx, reports, backends, billing, usage)
@@ -53,42 +60,48 @@ func runnerProviderReports(ctx context.Context, configuration func() globalconfi
 		}
 		var reports []providercapacity.Report
 		var catalogErrors []error
-		var selected []workflowconfig.AgentBackend
 		for _, backend := range backends {
-			index := slices.IndexFunc(selected, func(other workflowconfig.AgentBackend) bool { return other.ID == backend.ID })
-			if index >= 0 && !runnerProviderCompatible(selected[index], backend) {
-				slog.Warn("Runner provider backend identity conflicts across projects", "backend", backend.ID)
-				continue
-			}
-			if index < 0 {
-				selected = append(selected, backend)
-			}
-			report := providercapacity.Report{Provider: runnerProviderName(backend), Backend: backend.ID, AccountAlias: account, Availability: "unknown"}
-			index = slices.IndexFunc(reports, func(existing providercapacity.Report) bool { return existing.Backend == backend.ID })
-			if index >= 0 {
-				report = reports[index]
-			}
 			catalog, err := models(ctx, backend)
 			if err != nil {
 				catalogErrors = append(catalogErrors, fmt.Errorf("provider models for backend %s: %w", backend.ID, err))
 				continue
 			}
+			identity := workflowconfig.ProviderIdentity(backend)
+			report := providercapacity.Report{Provider: runnerProviderName(backend), Backend: backend.ID, AccountAlias: account, Availability: "unknown"}
+			index := slices.IndexFunc(reports, func(existing providercapacity.Report) bool { return existing.Backend == backend.ID })
+			if index >= 0 {
+				report = reports[index]
+			}
+			localIndex := slices.IndexFunc(report.LocalBackends, func(existing providercapacity.LocalBackend) bool { return existing.Identity == identity })
+			local := providercapacity.LocalBackend{Identity: identity}
+			if localIndex >= 0 {
+				local = report.LocalBackends[localIndex]
+			}
 			for _, model := range catalog {
 				for _, id := range []string{model.ID, model.Model} {
-					if id != "" && !slices.Contains(report.Models, id) {
-						report.Models = append(report.Models, id)
+					if id != "" && !slices.Contains(local.Models, id) {
+						local.Models = append(local.Models, id)
 					}
 				}
 			}
 			for _, route := range routes {
-				if !route.Disabled && route.Backend == backend.ID && route.Model != "" && !slices.Contains(report.Models, route.Model) {
-					report.Models = append(report.Models, route.Model)
+				if route.BackendID == backend.ID && route.Identity == identity && !slices.Contains(local.Models, route.Model) {
+					local.Models = append(local.Models, route.Model)
 				}
 			}
-			if !slices.Contains(report.Models, "provider_default") {
-				report.Models = append(report.Models, "provider_default")
+			if !slices.Contains(local.Models, "provider_default") {
+				local.Models = append(local.Models, "provider_default")
 			}
-			report.LocalBackendIdentity = workflowconfig.ProviderIdentity(backend)
+			for _, id := range local.Models {
+				if !slices.Contains(report.Models, id) {
+					report.Models = append(report.Models, id)
+				}
+			}
+			if localIndex >= 0 {
+				report.LocalBackends[localIndex] = local
+			} else {
+				report.LocalBackends = append(report.LocalBackends, local)
+			}
 			report.ObservedAt = now().UTC()
 			if index >= 0 {
 				reports[index] = report
@@ -115,7 +128,13 @@ func runnerProviderCommandIdentity(backend workflowconfig.AgentBackend) string {
 	return workflowconfig.ProviderCommandIdentity(backend)
 }
 
-func runnerProviderConfigs(ctx context.Context, cfg globalconfig.Config) ([]workflowconfig.AgentBackend, []workflowconfig.AgentRoute) {
+type runnerProviderRoute struct {
+	BackendID string
+	Identity  string
+	Model     string
+}
+
+func runnerProviderConfigs(ctx context.Context, cfg globalconfig.Config) ([]workflowconfig.AgentBackend, []runnerProviderRoute) {
 	var workflows []workflowconfig.Config
 	if len(cfg.Projects) == 0 {
 		workflows = append(workflows, workflowconfig.Default().WithAgentDefaults(cfg.Global.Agents, cfg.Global.Budget))
@@ -129,7 +148,7 @@ func runnerProviderConfigs(ctx context.Context, cfg globalconfig.Config) ([]work
 		workflows = append(workflows, workflow.Config)
 	}
 	var backends []workflowconfig.AgentBackend
-	var routes []workflowconfig.AgentRoute
+	var routes []runnerProviderRoute
 	for _, workflow := range workflows {
 		configured := workflow.AgentBackendConfigs()
 		for _, backend := range configured {
@@ -141,10 +160,16 @@ func runnerProviderConfigs(ctx context.Context, cfg globalconfig.Config) ([]work
 			}
 		}
 		for _, route := range workflow.AgentRouteConfigs() {
-			local := slices.IndexFunc(configured, func(backend workflowconfig.AgentBackend) bool { return backend.ID == route.Backend })
-			canonical := slices.IndexFunc(backends, func(backend workflowconfig.AgentBackend) bool { return backend.ID == route.Backend })
-			if local >= 0 && canonical >= 0 && runnerProviderCompatible(configured[local], backends[canonical]) {
-				routes = append(routes, route)
+			if route.Disabled || route.Model == "" {
+				continue
+			}
+			local := slices.IndexFunc(configured, func(backend workflowconfig.AgentBackend) bool { return backend.ID == route.Backend && !backend.Disabled })
+			if local >= 0 {
+				routes = append(routes, runnerProviderRoute{
+					BackendID: route.Backend,
+					Identity:  workflowconfig.ProviderIdentity(configured[local]),
+					Model:     route.Model,
+				})
 			}
 		}
 	}
