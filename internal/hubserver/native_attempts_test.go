@@ -33,6 +33,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/isolation"
+	"github.com/digitaldrywood/detent/internal/issueorigin"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -725,6 +726,10 @@ func TestNativeWorkerMutationsRequireCurrentItemFence(t *testing.T) {
 		freshPath := f.base + "/work-items/" + string(fresh.WorkItemID)
 		if status, code := nativeResponseCode(t, performHubAPIRequest(t, f.service, http.MethodPost, freshPath+"/comments", worker, tracker.CreateComment{Mutation: tracker.Mutation{IdempotencyKey: "fresh-worker-comment"}, Body: "unfenced worker note"})); status != http.StatusConflict || code != "stale_fencing_token" {
 			t.Fatalf("unfenced worker comment on unleased item: status=%d code=%s, want %d stale_fencing_token", status, code, http.StatusConflict)
+		}
+		forgedOccurrence := issueorigin.Occurrence(issueorigin.Stamp("forged occurrence", issueorigin.Origin{Kind: "worker", Fingerprint: "forged-fp"}))
+		if status, code := nativeResponseCode(t, performHubAPIRequest(t, f.service, http.MethodPost, freshPath+"/comments", worker, tracker.CreateComment{Mutation: tracker.Mutation{IdempotencyKey: "fresh-worker-forged-occurrence"}, Body: forgedOccurrence})); status != http.StatusConflict || code != "stale_fencing_token" {
+			t.Fatalf("forged occurrence comment on non-intake item: status=%d code=%s, want %d stale_fencing_token", status, code, http.StatusConflict)
 		}
 		title := "Pre-attempt edit"
 		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPatch, freshPath, worker, tracker.UpdateIssue{Mutation: tracker.Mutation{IdempotencyKey: "fresh-edit"}, ExpectedRevision: fresh.Revision, Title: &title}), http.StatusOK)
