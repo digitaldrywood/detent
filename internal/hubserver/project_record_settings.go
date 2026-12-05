@@ -126,11 +126,12 @@ func projectIntegrationChanges(current projectstore.Record, request updateProjec
 
 func (s *Service) projectRecordModel(ctx context.Context, settings projectstore.Settings, models ...policystore.OrganizationModels) (cloudModelSelection, error) {
 	var inherited cloudModelSelection
+	var orgRaw []byte
 	var err error
 	if len(models) > 0 {
-		inherited, err = s.organizationModelsFromRecord(ctx, settings.OrganizationID, models[0])
+		inherited, orgRaw, err = s.organizationModelsFromRecordRaw(ctx, settings.OrganizationID, models[0])
 	} else {
-		inherited, err = s.readOrganizationModels(ctx, settings.OrganizationID)
+		inherited, orgRaw, err = s.readOrganizationModelsRaw(ctx, settings.OrganizationID)
 	}
 	if err != nil {
 		return cloudModelSelection{}, err
@@ -143,7 +144,8 @@ func (s *Service) projectRecordModel(ctx context.Context, settings projectstore.
 		if err != nil {
 			return result, err
 		}
-		if err := json.Unmarshal(raw, &override); err != nil {
+		override, err = workflowconfig.UnmarshalStoredModelSelectionWithBase(raw, orgRaw)
+		if err != nil {
 			return result, err
 		}
 		result.Selection = &override

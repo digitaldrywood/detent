@@ -77,13 +77,13 @@ func TestHostedModelSelectionTools(t *testing.T) {
 			var replayProjectAction chatpkg.Action
 			initial := read("")
 			selection := *initial.Selection
-			selection.NormalModel = new("organization-model")
+			selection.Stages["code"] = config.ModelSelectionStage{Model: new("organization-model"), Effort: new("high")}
 			for _, test := range []struct {
 				name, project, model string
 				selection            *config.ModelSelection
 			}{
 				{"organization", "", "organization-model", &selection},
-				{"override", string(f.project), "project-model", &config.ModelSelection{NormalModel: new("project-model")}},
+				{"override", string(f.project), "project-model", &config.ModelSelection{Stages: map[string]config.ModelSelectionStage{"code": {Model: new("project-model")}}}},
 				{"inherit", string(f.project), "organization-model", nil},
 			} {
 				t.Run(test.name, func(t *testing.T) {
@@ -111,7 +111,7 @@ func TestHostedModelSelectionTools(t *testing.T) {
 						replayProjectCall, replayProjectAction = call, action
 					}
 					saved := read(test.project)
-					if saved.Revision != current.Revision+1 || saved.Effective.Model("normal") != test.model || *saved.Effective.Stages["plan"].Effort != "low" || (saved.Selection == nil) != (test.selection == nil) {
+					if saved.Revision != current.Revision+1 || saved.Effective.Stages["code"].Model == nil || *saved.Effective.Stages["code"].Model != test.model || *saved.Effective.Stages["plan"].Effort != "low" || (saved.Selection == nil) != (test.selection == nil) {
 						t.Fatalf("saved=%+v", saved)
 					}
 					for _, retryCtx := range []context.Context{ctx, operatortool.BindConnection(ctx, "reconnect-"+test.name, "test")} {
@@ -133,7 +133,7 @@ func TestHostedModelSelectionTools(t *testing.T) {
 					if _, err := executor.Execute(ctx, modelSelectionCall(t, name, test.project, test.name+"-stale", input)); !errors.Is(err, mutation.ErrConflict) {
 						t.Fatalf("stale revision=%v", err)
 					}
-					input.Selection = &config.ModelSelection{NormalModel: new("changed")}
+					input.Selection = &config.ModelSelection{Stages: map[string]config.ModelSelectionStage{"code": {Model: new("changed")}}}
 					if _, err := executor.Execute(operatortool.BindConnection(ctx, "changed-"+test.name, "test"), modelSelectionCall(t, name, test.project, test.name, input)); !errors.Is(err, mutation.ErrConflict) {
 						t.Fatalf("changed retry=%v", err)
 					}
@@ -160,7 +160,7 @@ func TestHostedModelSelectionTools(t *testing.T) {
 					project = string(f.project)
 				}
 				current := read(project)
-				_, err := executor.Execute(ctx, modelSelectionCall(t, name, project, "invalid-"+name, operatortool.ModelSelectionInput{ExpectedRevision: current.Revision, Selection: &config.ModelSelection{Enabled: new(true), DefaultLevel: new("missing")}}))
+				_, err := executor.Execute(ctx, modelSelectionCall(t, name, project, "invalid-"+name, operatortool.ModelSelectionInput{ExpectedRevision: current.Revision, Selection: &config.ModelSelection{Enabled: new(true), Stages: map[string]config.ModelSelectionStage{"unknown_stage": {Model: new("m")}}}}))
 				if err == nil || read(project).Revision != current.Revision {
 					t.Fatalf("invalid effective selection saved: %v", err)
 				}
@@ -306,7 +306,7 @@ func TestNativeModelSelectionTools(t *testing.T) {
 			t.Fatalf("project=%s error=%v", project, err)
 		}
 	}
-	call := modelSelectionCall(t, operatortool.UpdateProjectModelSelection, string(f.project.ID), "native-selection", operatortool.ModelSelectionInput{ExpectedRevision: 1, Selection: &config.ModelSelection{NormalModel: new("native-model")}})
+	call := modelSelectionCall(t, operatortool.UpdateProjectModelSelection, string(f.project.ID), "native-selection", operatortool.ModelSelectionInput{ExpectedRevision: 1, Selection: &config.ModelSelection{Stages: map[string]config.ModelSelectionStage{"code": {Model: new("native-model")}}}})
 	result, err := executor.Execute(ctx, call)
 	if err != nil {
 		t.Fatal(err)
@@ -319,7 +319,7 @@ func TestNativeModelSelectionTools(t *testing.T) {
 	if err := json.Unmarshal([]byte(action.Result), &saved); err != nil {
 		t.Fatal(err)
 	}
-	if action.Status != chatpkg.ActionSucceeded || saved.Revision != 2 || saved.Effective.Model("normal") != "native-model" {
+	if action.Status != chatpkg.ActionSucceeded || saved.Revision != 2 || saved.Effective.Stages["code"].Model == nil || *saved.Effective.Stages["code"].Model != "native-model" {
 		t.Fatalf("saved=%+v action=%+v", saved, action)
 	}
 	operator, err := f.service.createAPITokenFor(t.Context(), hubapi.TokenRequest{Name: "organization-operator", Scope: hubapi.APIScopeOperator})
@@ -356,7 +356,7 @@ func TestNativeModelSelectionTools(t *testing.T) {
 		t.Fatal(err)
 	}
 	selection := *organization.Data.Selection
-	selection.NormalModel = new("organization-model")
+	selection.Stages["code"] = config.ModelSelectionStage{Model: new("organization-model"), Effort: new("high")}
 	call = modelSelectionCall(t, operatortool.UpdateOrganizationModelSelection, "", "native-organization-selection", operatortool.ModelSelectionInput{ExpectedRevision: organization.Data.Revision, Selection: &selection})
 	result, err = executor.Execute(ctx, call)
 	if err != nil {
@@ -368,13 +368,13 @@ func TestNativeModelSelectionTools(t *testing.T) {
 	if err := json.Unmarshal([]byte(action.Result), &saved); err != nil {
 		t.Fatal(err)
 	}
-	if action.Status != chatpkg.ActionSucceeded || saved.Revision != organization.Data.Revision+1 || saved.Effective.Model("normal") != "organization-model" {
+	if action.Status != chatpkg.ActionSucceeded || saved.Revision != organization.Data.Revision+1 || saved.Effective.Stages["code"].Model == nil || *saved.Effective.Stages["code"].Model != "organization-model" {
 		t.Fatalf("organization saved=%+v action=%+v", saved, action)
 	}
 	response := performHubAPIRequest(t, f.service, http.MethodGet, f.base+"/model-selection", f.token, nil)
 	requireNativeStatus(t, response, http.StatusOK)
 	decodeHubResponse(t, response, &saved)
-	if saved.Effective.Model("normal") != "native-model" {
+	if saved.Effective.Stages["code"].Model == nil || *saved.Effective.Stages["code"].Model != "native-model" {
 		t.Fatalf("organization update replaced project override: %+v", saved)
 	}
 	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodGet, path, f.token, nil), http.StatusOK)

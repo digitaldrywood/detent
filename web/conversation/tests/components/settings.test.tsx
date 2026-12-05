@@ -1772,7 +1772,7 @@ describe("organization settings pages", () => {
       if (input.endsWith("/members")) return Response.json({ roles: membersFixture.roles, member_count: removed ? 2 : 3, members: options.removableMember && !removed ? [{ id: "mem_example", user_id: "user_example", email: "member@example.test", role: "member", status: "active", grants: [] }] : [], invitations: [] });
       if (input.endsWith("/members/mem_example") && init?.method === "DELETE") { removed = true; return Response.json({}); }
       if (input.endsWith("/slug")) return Response.json({ slug: "example-team" });
-      if (input.endsWith("/model-selection")) return Response.json({ revision: "1", selection: null, effective: { enabled: true, normal_model: "gpt-6.1-sol" } });
+      if (input.endsWith("/model-selection")) return Response.json({ revision: "1", selection: null, effective: { enabled: true, stages: { code: { model: "gpt-6.1-sol", effort: "high" } } } });
       if (input.endsWith("/name")) { renameAttempts++; return options.renameRetry && renameAttempts === 1 ? Response.json({ code: "unavailable", message: "Try again" }, { status: 503 }) : Response.json({ name: "Renamed team" }); }
       if (input.endsWith("/switch")) return Response.json({ next: "/auth/oidc/start?organization=org_second" });
       if (input.endsWith("/api/v2/organizations") && init?.method === "POST") return Response.json({ organization: { id: "org_new", name: "New team", public_url: "" }, next: "/auth/oidc/start?organization=org_new" });

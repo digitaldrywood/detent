@@ -5,35 +5,24 @@ import (
 	"testing"
 
 	"github.com/digitaldrywood/detent/internal/config"
-	"github.com/digitaldrywood/detent/internal/selector"
 )
 
 func TestModelPartsRejectOversizedPage(t *testing.T) {
-	for _, kind := range []string{"levels", "selector tree"} {
-		t.Run(kind, func(t *testing.T) {
-			m := config.ModelSelection{}
-			if kind == "levels" {
-				m.Levels = map[string]config.ModelSelectionDefaults{}
-				for i := 0; i < PagePartLimit; i++ {
-					m.Levels[fmt.Sprint(i)] = config.ModelSelectionDefaults{}
-				}
-			} else {
-				children := make([]selector.Selector, PagePartLimit)
-				m.Rules = &[]config.ModelSelectionRule{{Selector: selector.Selector{Or: children}}}
-			}
-			if _, err := ModelParts(m); err == nil {
-				t.Fatal("unbounded model page accepted")
-			}
-		})
+	m := config.ModelSelection{Stages: map[string]config.ModelSelectionStage{}}
+	for i := 0; i < PagePartLimit; i++ {
+		m.Stages[fmt.Sprint(i)] = config.ModelSelectionStage{}
+	}
+	if _, err := ModelParts(m); err == nil {
+		t.Fatal("unbounded model page accepted")
 	}
 }
 
 func TestModelPartsRoundTripStageBackend(t *testing.T) {
 	t.Parallel()
 	in := config.ResolveModelSelection(config.ModelSelection{
-		Preset: new("sol_first"),
+		Enabled: new(true),
 		Stages: map[string]config.ModelSelectionStage{
-			"review": {Backend: new(config.AgentBackendAntigravity), Model: new("gemini-4-neon")},
+			"review": {Backend: new(config.AgentBackendAntigravity), Model: new("gemini-4-neon"), Effort: new("high")},
 		},
 	}, config.ModelSelection{})
 	parts, err := ModelParts(in)
@@ -50,5 +39,32 @@ func TestModelPartsRoundTripStageBackend(t *testing.T) {
 	}
 	if stage.Model == nil || *stage.Model != "gemini-4-neon" {
 		t.Fatalf("round-tripped review model = %v, want %q", stage.Model, "gemini-4-neon")
+	}
+	if stage.Effort == nil || *stage.Effort != "high" {
+		t.Fatalf("round-tripped review effort = %v, want %q", stage.Effort, "high")
+	}
+
+	// Legacy parts with level/rule/selector rows still decode cleanly and recover level-inherited stage defaults.
+	legacyParts := []ModelPart{
+		{Kind: "model", Enabled: new(true), NormalModel: new("gpt-6.1-sol"), ComplexModel: new("gpt-6-astra"), DefaultLevel: new("normal"), StagesPresent: true, LevelsPresent: true, RulesPresent: true},
+		{Kind: "level", Name: "normal", Model: new("normal"), Effort: new("high")},
+		{Kind: "stage", Name: "code", IssueComplexity: new(true)},
+		{Kind: "stage", Name: "plan", Model: new("complex"), Effort: new("low")},
+		{Kind: "stage", Name: "review", IssueComplexity: new(false)},
+		{Kind: "rule", Name: "complex", Level: new("complex")},
+		{Kind: "selector", Parent: 3, Edge: "root"},
+	}
+	legacyOut, err := ModelFromParts(legacyParts)
+	if err != nil {
+		t.Fatalf("ModelFromParts(legacy) error = %v", err)
+	}
+	if legacyOut.Stages["plan"].Model == nil || *legacyOut.Stages["plan"].Model != "gpt-6-astra" {
+		t.Fatalf("legacy plan stage = %+v, want gpt-6-astra", legacyOut.Stages["plan"])
+	}
+	if legacyOut.Stages["code"].Model == nil || *legacyOut.Stages["code"].Model != "gpt-6.1-sol" || legacyOut.Stages["code"].Effort == nil || *legacyOut.Stages["code"].Effort != "high" {
+		t.Fatalf("legacy code stage = %+v, want inherited gpt-6.1-sol/high", legacyOut.Stages["code"])
+	}
+	if legacyOut.Stages["review"].Model != nil || legacyOut.Stages["review"].Effort == nil || *legacyOut.Stages["review"].Effort != "high" {
+		t.Fatalf("legacy review stage = %+v, want nil model and inherited high effort", legacyOut.Stages["review"])
 	}
 }
