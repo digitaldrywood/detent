@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/digitaldrywood/detent/internal/procstart"
 	"github.com/digitaldrywood/detent/internal/testenv"
@@ -535,6 +536,18 @@ func TestManagedHookServiceLivesThroughWork(t *testing.T) {
 		{"hook process group", "TEST_HOOK_KEEP_GROUP=1 "},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			pinRoot, err := workspace.PrepareExecutionScratchRoot()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				cleanup, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), time.Minute)
+				defer cancel()
+				if err := workspace.CleanupScratchVolumes(cleanup, pinRoot); err != nil {
+					t.Error(err)
+				}
+			})
 			daemon := detachedHook(t)
 			useDaemonCandidates(t, daemon)
 			cacheRoot := t.TempDir()

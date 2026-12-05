@@ -22,11 +22,20 @@ import (
 )
 
 func TestLocalGitCleanupChecksRemovalHooks(t *testing.T) {
-	t.Parallel()
-
 	for _, dirty := range []bool{false, true} {
 		t.Run(strconv.FormatBool(dirty), func(t *testing.T) {
-			t.Parallel()
+			t.Setenv("HOME", t.TempDir())
+			pinRoot, err := PrepareExecutionScratchRoot()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				cleanup, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), time.Minute)
+				defer cancel()
+				if err := CleanupScratchVolumes(cleanup, pinRoot); err != nil {
+					t.Error(err)
+				}
+			})
 			source := initSourceRepo(t)
 			publishCleanupSource(t, source)
 			trace := filepath.Join(t.TempDir(), "hook-ran")

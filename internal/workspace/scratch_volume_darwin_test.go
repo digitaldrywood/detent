@@ -253,6 +253,15 @@ func TestScratchVolumeLifecycleCleanup(t *testing.T) {
 					t.Fatal("post-attach cancellation did not observe mounted scratch volume")
 				}
 				assertNoScratchVolumesUnder(t, failRoot)
+
+				canceledCtx, cancelNow := context.WithCancel(ctx)
+				cancelNow()
+				if err := CleanupScratchVolumes(canceledCtx, cleanupRoot); !errors.Is(err, context.Canceled) {
+					t.Fatalf("CleanupScratchVolumes(canceled) error = %v, want %v", err, context.Canceled)
+				}
+				if _, err := os.Lstat(filepath.Join(outer, scratchVolumeImage)); err != nil {
+					t.Fatalf("failed detach removed backing image: %v", err)
+				}
 			}
 
 			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)

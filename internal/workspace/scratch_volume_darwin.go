@@ -148,7 +148,11 @@ func CleanupScratchVolumes(ctx context.Context, root string) (err error) {
 	if err != nil {
 		return err
 	}
-	cleanupErr := detachScratchVolumes(ctx, root)
+	failed := make(map[string]struct{})
+	cleanupErr := detachScratchVolumesWithFailures(ctx, root, failed)
+	if cleanupErr != nil && len(failed) == 0 {
+		return cleanupErr
+	}
 	dir, openErr := os.OpenRoot(root)
 	if errors.Is(openErr, os.ErrNotExist) {
 		return cleanupErr
@@ -165,6 +169,9 @@ func CleanupScratchVolumes(ctx context.Context, root string) (err error) {
 			return walkErr
 		}
 		if entry.IsDir() || entry.Name() != scratchVolumeImage {
+			return nil
+		}
+		if _, skip := failed[filepath.Join(root, filepath.FromSlash(rel))]; skip {
 			return nil
 		}
 		info, lstatErr := dir.Lstat(rel)
@@ -191,6 +198,10 @@ func CleanupScratchVolumes(ctx context.Context, root string) (err error) {
 }
 
 func detachScratchVolumes(ctx context.Context, root string) error {
+	return detachScratchVolumesWithFailures(ctx, root, nil)
+}
+
+func detachScratchVolumesWithFailures(ctx context.Context, root string, failed map[string]struct{}) error {
 	root, err := canonicalExistingPath(root)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -222,6 +233,11 @@ func detachScratchVolumes(ctx context.Context, root string) error {
 	if err := json.Unmarshal(data, &result); err != nil {
 		return fmt.Errorf("read attached scratch volumes: %w", err)
 	}
+	markFailed := func(imagePath string) {
+		if failed != nil {
+			failed[imagePath] = struct{}{}
+		}
+	}
 	var detachErrors error
 	for _, image := range result.Images {
 		if filepath.Base(image.Path) != scratchVolumeImage || !pathWithin(root, image.Path) {
@@ -230,21 +246,25 @@ func detachScratchVolumes(ctx context.Context, root string) error {
 		parent := filepath.Dir(image.Path)
 		canonical, err := filepath.EvalSymlinks(parent)
 		if err != nil || canonical != parent {
+			markFailed(image.Path)
 			detachErrors = errors.Join(detachErrors, err, errors.New("attached scratch image parent changed"))
 			continue
 		}
 		info, err := os.Lstat(image.Path)
 		if err != nil || !info.Mode().IsRegular() {
+			markFailed(image.Path)
 			detachErrors = errors.Join(detachErrors, err, errors.New("attached scratch image backing file changed"))
 			continue
 		}
 		if len(image.Entities) == 0 || !validScratchDisk(image.Entities[0].Device) {
+			markFailed(image.Path)
 			detachErrors = errors.Join(detachErrors, errors.New("attached scratch image has no valid disk identity"))
 			continue
 		}
 		outsideMount := false
 		for _, entity := range image.Entities {
 			if entity.Mount != "" && entity.Mount != filepath.Join(parent, scratchVolumeMount) {
+				markFailed(image.Path)
 				detachErrors = errors.Join(detachErrors, errors.New("attached scratch image mounted outside its owned directory"))
 				outsideMount = true
 				break
@@ -253,15 +273,17 @@ func detachScratchVolumes(ctx context.Context, root string) error {
 		if outsideMount {
 			continue
 		}
-		detachCtx, detachCancel := context.WithTimeout(ctx, 4*time.Second)
+		detachCtx, detachCancel := context.WithTimeout(ctx, 10*time.Second)
 		_, detachErr := scratchImageCommand(detachCtx, nil, "detach", "-quiet", image.Entities[0].Device)
 		detachCancel()
 		if detachErr != nil {
 			if ctx.Err() != nil {
+				markFailed(image.Path)
 				detachErrors = errors.Join(detachErrors, fmt.Errorf("detach scratch volume: %w", detachErr))
 				continue
 			}
 			if _, forceErr := scratchImageCommand(ctx, nil, "detach", "-force", "-quiet", image.Entities[0].Device); forceErr != nil {
+				markFailed(image.Path)
 				detachErrors = errors.Join(detachErrors, fmt.Errorf("detach scratch volume: %w", errors.Join(detachErr, forceErr)))
 			}
 		}
