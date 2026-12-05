@@ -318,8 +318,8 @@ func TestDispatchCapacityCrossModelNonCatalogBackends(t *testing.T) {
 				if err != nil {
 					t.Fatalf("DispatchCapacity(%s) error = %v", test.name, err)
 				}
-				if got.Role != test.wantRole || got.Backend != test.wantBackend || got.Model != "provider_default" {
-					t.Fatalf("DispatchCapacity(%s) = %+v, want role=%s backend=%s model=provider_default", test.name, got, test.wantRole, test.wantBackend)
+				if got.Role != test.wantRole || got.Backend != test.wantBackend || got.Model != test.wantAttemptModel {
+					t.Fatalf("DispatchCapacity(%s) = %+v, want role=%s backend=%s model=%s", test.name, got, test.wantRole, test.wantBackend, test.wantAttemptModel)
 				}
 				supported := false
 				for _, report := range reports {
@@ -349,12 +349,12 @@ func TestDispatchCapacityCrossModelNonCatalogBackends(t *testing.T) {
 				exec := &capacityTestExecution{reservation: &providercapacity.Reservation{Requirement: got, Report: report}}
 				attemptCtx := agentselect.WithAttemptSelectionFor(t.Context(), exec, got.Role)
 				turn := AgentTurnRequest{Model: selected.Model, ReasoningEffort: selected.Effort}
-				firstID := agentselect.NativeAttemptIdentity[AgentProcessRequest](attemptCtx, exec, got.Role, sel.BackendID, backend, &turn.Model, &turn.ReasoningEffort)
-				if firstID.Role != got.Role || firstID.Backend != got.Backend || firstID.Model != got.Model || turn.Model != test.wantAttemptModel {
+				firstID := agentselect.NativeAttemptIdentity(attemptCtx, exec, got.Role, sel.BackendID, &turn.Model, &turn.ReasoningEffort)
+				if firstID.Role != got.Role || firstID.Backend != got.Backend || firstID.Model != test.wantAttemptModel || turn.Model != test.wantAttemptModel {
 					t.Fatalf("first NativeAttemptIdentity(%s) = %+v turn.Model=%q, want reservation %+v and turn.Model=%q", test.name, firstID, turn.Model, got, test.wantAttemptModel)
 				}
 				turn.Model = ""
-				reusedID := agentselect.NativeAttemptIdentity[AgentProcessRequest](attemptCtx, exec, got.Role, sel.BackendID, backend, &turn.Model, &turn.ReasoningEffort)
+				reusedID := agentselect.NativeAttemptIdentity(attemptCtx, exec, got.Role, sel.BackendID, &turn.Model, &turn.ReasoningEffort)
 				if reusedID != firstID || turn.Model != test.wantAttemptModel {
 					t.Fatalf("reused NativeAttemptIdentity(%s) = %+v turn.Model=%q, want %+v and turn.Model=%q", test.name, reusedID, turn.Model, firstID, test.wantAttemptModel)
 				}
@@ -362,8 +362,8 @@ func TestDispatchCapacityCrossModelNonCatalogBackends(t *testing.T) {
 		}
 		triageReq := RunRequest{Issue: connector.Issue{State: "Todo"}, Mode: RunModeTriage, ProviderReports: reports}
 		triageGot, err := r.DispatchCapacity(t.Context(), triageReq)
-		if err != nil || triageGot.Role != RoleRoutine || triageGot.Backend != "claude" || triageGot.Model != "provider_default" {
-			t.Fatalf("DispatchCapacity(triage) = %+v, %v, want routine/claude/provider_default", triageGot, err)
+		if err != nil || triageGot.Role != RoleRoutine || triageGot.Backend != "claude" || triageGot.Model != "claude-fable-5-2" {
+			t.Fatalf("DispatchCapacity(triage) = %+v, %v, want routine/claude/claude-fable-5-2", triageGot, err)
 		}
 	})
 

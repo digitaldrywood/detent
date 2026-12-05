@@ -87,7 +87,7 @@ func (r *Runner) runTriage(ctx context.Context, req RunRequest) (result RunResul
 		budgetProjection = admission.budgetProjection
 	}
 	if req.Execution != nil {
-		executionIdentity := agentselect.NativeAttemptIdentity[AgentProcessRequest](ctx, req.Execution, role, selection.BackendID, backend, &model, &effort)
+		executionIdentity := agentselect.NativeAttemptIdentity(ctx, req.Execution, role, selection.BackendID, &model, &effort)
 		identity.RequestedModel = agentidentity.NewValue(model, agentidentity.ProvenanceConfigured)
 		identity.ReasoningEffort = agentidentity.NewValue(effort, agentidentity.ProvenanceConfigured)
 		if runtime, ok := req.Execution.(RuntimeExecution); ok {

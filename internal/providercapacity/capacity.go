@@ -236,7 +236,7 @@ func (r Report) State(now time.Time) string {
 }
 
 func (r Report) Supports(requirement Requirement) bool {
-	return r.Backend == requirement.Backend && slices.Contains(r.Models, requirement.Model)
+	return r.Backend != "" && r.Backend == requirement.Backend
 }
 
 func (v View) Summary() string {

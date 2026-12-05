@@ -94,7 +94,7 @@ func (r *Runner) resolveNativeLanding(ctx context.Context, req RunRequest, sourc
 				return err
 			}
 		} else {
-			executionIdentity := agentselect.NativeAttemptIdentity[AgentProcessRequest](ctx, req.Execution, RoleMerge, selection.BackendID, backend, &model, &effort)
+			executionIdentity := agentselect.NativeAttemptIdentity(ctx, req.Execution, RoleMerge, selection.BackendID, &model, &effort)
 			if err := req.Execution.Start(ctx, executionIdentity); err != nil {
 				return err
 			}

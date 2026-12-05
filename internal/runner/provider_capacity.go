@@ -114,7 +114,7 @@ func (r *Runner) DispatchCapacity(_ context.Context, req RunRequest) (providerca
 			}
 		}
 	}
-	model = agentselect.ProviderCapacityModel[AgentProcessRequest](backend, models, model)
+	model = agentselect.ProviderCapacityModel(model)
 	result := providercapacity.Requirement{Role: role, Backend: selection.BackendID, Model: model}
 	return result, result.Validate()
 }

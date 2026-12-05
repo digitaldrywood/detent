@@ -2277,7 +2277,7 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 		}
 		executionIdentity = tracker.NativeExecutionIdentity{Role: role, Backend: selection.BackendID, Model: sessionModel, ReasoningEffort: turnRequest.ReasoningEffort}
 		if !preStartBinding {
-			executionIdentity = agentselect.NativeAttemptIdentity[AgentProcessRequest](ctx, req.Execution, role, selection.BackendID, backend, &turnRequest.Model, &turnRequest.ReasoningEffort)
+			executionIdentity = agentselect.NativeAttemptIdentity(ctx, req.Execution, role, selection.BackendID, &turnRequest.Model, &turnRequest.ReasoningEffort)
 			if err := start(ctx, executionIdentity); err != nil {
 				return RunResult{}, err
 			}
@@ -2305,7 +2305,7 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 			}
 		}
 		if preStartBinding {
-			executionIdentity = agentselect.NativeAttemptIdentity[AgentProcessRequest](ctx, req.Execution, role, selection.BackendID, backend, &turnRequest.Model, &turnRequest.ReasoningEffort)
+			executionIdentity = agentselect.NativeAttemptIdentity(ctx, req.Execution, role, selection.BackendID, &turnRequest.Model, &turnRequest.ReasoningEffort)
 		}
 		if !planPending && reviewRecovery == nil && turnRecovery == nil {
 			resumeState, err = r.nativeResume(ctx, &req, backend, processRequest, recoveryState, resumeState, executionIdentity, preStartBinding, runWorkspace, info, workspaceIssue)
@@ -2376,7 +2376,7 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 			afterRunPending = false
 			return admission, err
 		}
-		if err := req.setPhaseProvider(ctx, providercapacity.Requirement{Role: role, Backend: selection.BackendID, Model: agentselect.ProviderCapacityModel[AgentProcessRequest](backend, agentselect.ExecutionProviderModels(req.Execution, selection.BackendID), sessionModel)}); err != nil {
+		if err := req.setPhaseProvider(ctx, providercapacity.Requirement{Role: role, Backend: selection.BackendID, Model: agentselect.ProviderCapacityModel(sessionModel)}); err != nil {
 			afterRunPending = false
 			return RunResult{}, err
 		}

@@ -180,9 +180,9 @@ func TestProviderCapacityClaimObservations(t *testing.T) {
 			r.ResetAt = r.ObservedAt
 			r.ObservedAt = r.ObservedAt.Add(-time.Minute)
 		}, http.StatusOK, ""},
-		{"explicit model unavailable", func(_ *providercapacity.Report, c *tracker.NativeClaim) {
+		{"explicit model on same backend", func(_ *providercapacity.Report, c *tracker.NativeClaim) {
 			c.ProviderCandidates[0].Requirement.Model = "expensive"
-		}, http.StatusConflict, "provider_incompatible"},
+		}, http.StatusOK, ""},
 		{"wrong backend", func(_ *providercapacity.Report, c *tracker.NativeClaim) {
 			c.ProviderCandidates[0].Requirement.Backend = "other"
 		}, http.StatusConflict, "provider_incompatible"},
@@ -247,7 +247,7 @@ func TestProviderCapacityClaimObservations(t *testing.T) {
 			}
 			var lease tracker.NativeLease
 			hubfixture.Decode(t, response, &lease)
-			if lease.WorkItemID != issue.WorkItemID || count != 1 || lease.ProviderReservation == nil || lease.ProviderReservation.Model != "test-model" {
+			if lease.WorkItemID != issue.WorkItemID || count != 1 || lease.ProviderReservation == nil || lease.ProviderReservation.Model != claim.ProviderCandidates[0].Requirement.Model {
 				t.Fatalf("lease = %+v", lease)
 			}
 			assertRunnerAdmissionFacts(t, f, r)
