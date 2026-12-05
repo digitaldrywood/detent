@@ -1,8 +1,12 @@
 package usagecosts
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -10,6 +14,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubtest"
+	"github.com/digitaldrywood/detent/internal/hubserver/reportstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -529,5 +534,120 @@ func TestPostgresSpriteSpendMultiTenantAndProjects(t *testing.T) {
 		if len(betaReport.Windows) != 1 || betaReport.Windows[0].KnownMicros == nil || *betaReport.Windows[0].KnownMicros != tc.wantBeta30d {
 			t.Fatalf("%s prj_beta 30d = %+v, want %d", tc.org, betaReport.Windows, tc.wantBeta30d)
 		}
+	}
+}
+
+type fakeSpriteCostRepo struct {
+	tenantstore.Repository
+	read func(billingstore.MonthlyCostQuery) (billingstore.SpriteCostSnapshot, error)
+}
+
+func (f fakeSpriteCostRepo) ReadTenant(_ context.Context, _ tracker.OrganizationID, _ corestore.Workload, fn func(tenantstore.Reader) error) error {
+	return fn(fakeSpriteCostReader{read: f.read})
+}
+
+type fakeSpriteCostReader struct {
+	tenantstore.Reader
+	read func(billingstore.MonthlyCostQuery) (billingstore.SpriteCostSnapshot, error)
+}
+
+func (f fakeSpriteCostReader) ReadSpriteCosts(_ context.Context, q billingstore.MonthlyCostQuery) (billingstore.SpriteCostSnapshot, error) {
+	return f.read(q)
+}
+
+func TestSpriteSpendPopulationExceededFallback(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 3, 18, 14, 30, 0, 0, time.UTC)
+	from := time.Date(2026, 3, 18, 12, 0, 0, 0, time.UTC)
+	to := time.Date(2026, 3, 18, 13, 0, 0, 0, time.UTC)
+
+	obs := costTestObservation("cpu", from, to)
+	obs.SourceID = "fallback-cpu"
+	obs.ResourceID = "spr_1"
+	q := 1.0
+	rate := int64(42_000)
+	obs.Quantity = &q
+	obs.UnitPriceMicros = &rate
+	obs.AmountMicros = nil
+	obs.ObservedAt = now
+	obs.FreshUntil = now.Add(time.Hour)
+	if err := Normalize(&obs, now); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(obs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	objects := &memoryRunDetails{}
+	ref, err := objects.StoreDetail(t.Context(), "org_example", raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var identity []byte
+	for _, value := range []string{obs.Provider, obs.ProviderAccount, obs.SourceID, obs.From.UTC().Format(TimeLayout), obs.To.UTC().Format(TimeLayout)} {
+		identity = strconv.AppendInt(identity, int64(len(value)), 10)
+		identity = append(identity, ':')
+		identity = append(identity, value...)
+	}
+	sum := sha256.Sum256(identity)
+	snapshot := billingstore.SpriteCostSnapshot{
+		Revisions: []billingstore.MonthlyCostRevision{{
+			SourceKey: hex.EncodeToString(sum[:]),
+			CostRevision: billingstore.CostRevision{
+				ProjectID:  "prj_alpha",
+				Revision:   obs.Revision,
+				ReceivedAt: now,
+				Reference:  billingstore.AuditReferenceFromArchive(ref),
+			},
+		}},
+		Resources: []billingstore.MonthlyCostResource{{
+			ProjectID:       "prj_alpha",
+			ProviderAccount: obs.ProviderAccount,
+			Name:            "spr_1",
+		}},
+	}
+
+	var queriedSpans []time.Duration
+	svc := New(Deps{
+		Repository: fakeSpriteCostRepo{
+			read: func(query billingstore.MonthlyCostQuery) (billingstore.SpriteCostSnapshot, error) {
+				span := query.To.Sub(query.From)
+				queriedSpans = append(queriedSpans, span)
+				if span > 30*24*time.Hour {
+					return billingstore.SpriteCostSnapshot{}, reportstore.ErrPopulationExceeded
+				}
+				return snapshot, nil
+			},
+		},
+		Details: objects,
+	})
+
+	report, err := svc.SpriteSpend(t.Context(), "org_example", "organization", "", SpriteSpendWindowAll, nil, now)
+	if err != nil {
+		t.Fatalf("SpriteSpend(all) error = %v", err)
+	}
+	if len(queriedSpans) != 2 {
+		t.Fatalf("queried %d spans (%v), want 2 (12w overflow then 30d reuse)", len(queriedSpans), queriedSpans)
+	}
+	if report.ConfiguredSprites != 1 || len(report.Windows) != 4 {
+		t.Fatalf("report metadata = configured:%d windows:%d, want 1 / 4", report.ConfiguredSprites, len(report.Windows))
+	}
+	for _, idx := range []int{0, 1, 2} {
+		win := report.Windows[idx]
+		if !win.HasData || win.KnownMicros == nil || *win.KnownMicros != 42_000 {
+			t.Fatalf("window %s = %+v, want known_micros=42000", win.Window, win)
+		}
+	}
+	win12w := report.Windows[3]
+	if win12w.Window != SpriteSpendWindow12w || win12w.HasData || win12w.Coverage != "unknown" || !slices.Equal(win12w.Unavailable, []string{"sprite_population_exceeded"}) {
+		t.Fatalf("12w window = %+v, want unknown/sprite_population_exceeded", win12w)
+	}
+
+	single, err := svc.SpriteSpend(t.Context(), "org_example", "organization", "", SpriteSpendWindow12w, nil, now)
+	if err != nil {
+		t.Fatalf("SpriteSpend(12w) error = %v", err)
+	}
+	if len(single.Windows) != 1 || single.Windows[0].Coverage != "unknown" || !slices.Equal(single.Windows[0].Unavailable, []string{"sprite_population_exceeded"}) {
+		t.Fatalf("single 12w report = %+v, want unknown/sprite_population_exceeded", single.Windows)
 	}
 }

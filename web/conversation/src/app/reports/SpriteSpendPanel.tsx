@@ -47,6 +47,7 @@ function coverageBadge(window: SpriteSpendWindow): { label: string; variant: "se
 
 function windowDetail(window: SpriteSpendWindow): string {
   if (!window.has_data || window.known_micros === null) {
+    if (window.unavailable.includes("sprite_population_exceeded")) return "exceeds read limit";
     if (isUnavailableReason(window)) return "temporarily unavailable";
     if (window.unavailable.includes("sprite_usage_missing")) return "awaiting usage import";
     return "no Sprite usage recorded";
@@ -72,7 +73,7 @@ function bucketLabel(granularity: string, from: string): string {
 
 function emptyStateCopy(report: SpriteSpendReport, window: SpriteSpendWindow): string {
   if (window.unavailable.includes("sprite_population_exceeded")) {
-    return "Sprite spend is temporarily unavailable for this window because the observation volume exceeds the read limit.";
+    return "Sprite spend is unavailable for this window because the observation volume exceeds the read limit.";
   }
   if (window.unavailable.includes("sprite_spend_unavailable")) {
     return "Sprite spend is temporarily unavailable.";
@@ -141,6 +142,14 @@ export function SpriteSpendPanel({
         label: bucketLabel(active.granularity, bucket.from),
       }))
     : [];
+  const unknownMarker =
+    active && active.buckets.some((bucket) => bucket.unknown_observations > 0)
+      ? {
+          label: "Unknown cost",
+          color: "var(--warning)",
+          at: active.buckets.map((bucket) => bucket.unknown_observations > 0),
+        }
+      : undefined;
 
   const footnoteParts = ["All buckets are in UTC."];
   if (showProjectBreakdown) {
@@ -203,13 +212,14 @@ export function SpriteSpendPanel({
             categories={categories}
             height={200}
             formatValue={(value) => formatUsd(value)}
+            marker={unknownMarker}
             series={[
               {
                 id: "sprite-spend",
                 label: "Sprite spend",
                 color: "var(--info)",
                 kind: "bar",
-                values: active.buckets.map((bucket) => microsToUsd(bucket.known_micros) ?? 0),
+                values: active.buckets.map((bucket) => microsToUsd(bucket.known_micros)),
               },
             ]}
           />

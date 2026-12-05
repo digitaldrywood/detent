@@ -14,6 +14,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/reportstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -214,13 +215,26 @@ func BuildSpriteSpendReport(organization, scope, projectID, windowName string, n
 	return report, nil
 }
 
+func unavailableSpriteSpendWindow(spec spriteWindowSpec, reason string) SpriteSpendWindow {
+	if strings.TrimSpace(reason) == "" {
+		reason = "sprite_spend_unavailable"
+	}
+	return SpriteSpendWindow{
+		Window:      spec.Name,
+		Granularity: spec.Granularity,
+		Period:      spec.Period,
+		Currency:    DefaultCurrency,
+		Coverage:    "unknown",
+		Unavailable: []string{reason},
+		ByProject:   []SpriteProjectSpend{},
+		Buckets:     spriteWindowBuckets(spec),
+	}
+}
+
 func UnavailableSpriteSpendReport(organization, scope, projectID, windowName string, now time.Time, reason string) (SpriteSpendReport, error) {
 	specs, _, err := ParseSpriteSpendWindows(windowName, now)
 	if err != nil {
 		return SpriteSpendReport{}, err
-	}
-	if strings.TrimSpace(reason) == "" {
-		reason = "sprite_spend_unavailable"
 	}
 	nowUTC := now.UTC()
 	report := SpriteSpendReport{
@@ -232,16 +246,7 @@ func UnavailableSpriteSpendReport(organization, scope, projectID, windowName str
 		Windows:        make([]SpriteSpendWindow, 0, len(specs)),
 	}
 	for _, spec := range specs {
-		report.Windows = append(report.Windows, SpriteSpendWindow{
-			Window:      spec.Name,
-			Granularity: spec.Granularity,
-			Period:      spec.Period,
-			Currency:    DefaultCurrency,
-			Coverage:    "unknown",
-			Unavailable: []string{reason},
-			ByProject:   []SpriteProjectSpend{},
-			Buckets:     spriteWindowBuckets(spec),
-		})
+		report.Windows = append(report.Windows, unavailableSpriteSpendWindow(spec, reason))
 	}
 	return report, nil
 }
@@ -477,13 +482,37 @@ func (s *Service) SpriteRecords(ctx context.Context, organization string, projec
 }
 
 func (s *Service) SpriteSpend(ctx context.Context, organization, scope, projectID, windowName string, projects []string, now time.Time) (SpriteSpendReport, error) {
-	_, union, err := ParseSpriteSpendWindows(windowName, now)
+	specs, _, err := ParseSpriteSpendWindows(windowName, now)
 	if err != nil {
 		return SpriteSpendReport{}, err
 	}
-	observations, resources, err := s.SpriteRecords(ctx, organization, projects, union)
-	if err != nil {
-		return SpriteSpendReport{}, err
+	nowUTC := now.UTC()
+	report := SpriteSpendReport{
+		OrganizationID: organization,
+		Scope:          scope,
+		ProjectID:      projectID,
+		Timezone:       "UTC",
+		GeneratedAt:    nowUTC,
+		Windows:        make([]SpriteSpendWindow, len(specs)),
 	}
-	return BuildSpriteSpendReport(organization, scope, projectID, windowName, now, observations, resources)
+	for i := len(specs) - 1; i >= 0; i-- {
+		observations, resources, err := s.SpriteRecords(ctx, organization, projects, specs[i].Period)
+		if errors.Is(err, reportstore.ErrPopulationExceeded) {
+			report.Windows[i] = unavailableSpriteSpendWindow(specs[i], "sprite_population_exceeded")
+			continue
+		}
+		if err != nil {
+			return SpriteSpendReport{}, err
+		}
+		report.ConfiguredSprites = len(resources)
+		for j := 0; j <= i; j++ {
+			win, err := buildSpriteSpendWindow(specs[j], nowUTC, observations, resources)
+			if err != nil {
+				return SpriteSpendReport{}, err
+			}
+			report.Windows[j] = win
+		}
+		break
+	}
+	return report, nil
 }

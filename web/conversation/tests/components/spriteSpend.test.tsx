@@ -244,6 +244,60 @@ describe("SpriteSpendPanel", () => {
     rerender(<SpriteSpendPanel report={null} unavailableMessage="Sprite spend is temporarily unavailable." projects={PROJECTS} />);
     expect(screen.getByText("Unavailable")).toBeTruthy();
     expect(screen.getByText(/Sprite spend is temporarily unavailable\./)).toBeTruthy();
+
+    const overflowReport = makeReport({
+      windows: [
+        {
+          window: "12w",
+          granularity: "week",
+          period: { from: "2025-12-29T00:00:00Z", to: "2026-03-23T00:00:00Z" },
+          currency: "USD",
+          coverage: "unknown",
+          unavailable: ["sprite_population_exceeded"],
+          has_data: false,
+          known_micros: null,
+          estimated_micros: null,
+          billed_micros: null,
+          unknown_observations: 0,
+          stale_observations: 0,
+          source_count: 0,
+          gap_count: 0,
+          by_project: [],
+          buckets: [],
+        },
+      ],
+    });
+    rerender(<SpriteSpendPanel report={overflowReport} projects={PROJECTS} />);
+    expect(screen.getByText("exceeds read limit")).toBeTruthy();
+    expect(screen.getByText(/observation volume exceeds the read limit\./)).toBeTruthy();
+  });
+
+  it("marks unknown-cost buckets as unknown in the chart readout instead of $0", async () => {
+    const user = userEvent.setup();
+    const report = makeReport({
+      windows: [
+        {
+          ...makeReport().windows[0]!,
+          coverage: "partial",
+          unavailable: ["unknown_cost_observations"],
+          unknown_observations: 1,
+          buckets: [
+            { from: "2026-03-18T12:00:00Z", to: "2026-03-18T13:00:00Z", known_micros: null, estimated_micros: null, billed_micros: null, unknown_observations: 1, stale_observations: 0 },
+            { from: "2026-03-18T13:00:00Z", to: "2026-03-18T14:00:00Z", known_micros: 7_500_000, estimated_micros: 2_500_000, billed_micros: 5_000_000, unknown_observations: 0, stale_observations: 0 },
+          ],
+        },
+      ],
+    });
+    render(<SpriteSpendPanel report={report} projects={PROJECTS} />);
+
+    const chart = screen.getByRole("img", { name: "Sprite spend per hour (24h)" });
+    chart.focus();
+    await user.keyboard("{ArrowRight}");
+
+    const readout = screen.getByRole("status");
+    expect(within(readout).getByText("Unknown cost")).toBeTruthy();
+    expect(within(readout).getByText("—")).toBeTruthy();
+    expect(within(readout).queryByText("$0.00")).toBeNull();
   });
 
   it("mounts inside UsageView with resolved project names on cost metric only", () => {
