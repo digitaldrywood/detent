@@ -520,3 +520,13 @@ func (b *AgentBackend) BillingBasis(ctx context.Context, process runner.AgentPro
 	}
 	return account.BillingBasis(), nil
 }
+
+func (b *AgentBackend) ProviderStatus(ctx context.Context, process runner.AgentProcessRequest) (runner.AgentProviderStatus, error) {
+	launch, finish := process.OwnProviderLaunch(ctx)
+	status, err := b.client.ProviderStatus(withAgentProcess(launch, process))
+	err = finish(err)
+	if err != nil {
+		return runner.AgentProviderStatus{Billing: "unknown"}, err
+	}
+	return status, nil
+}

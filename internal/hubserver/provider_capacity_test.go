@@ -1092,6 +1092,7 @@ func TestProviderUsageHeartbeatRoundTrip(t *testing.T) {
 			report := capacityReport(now)
 			report.Backend = backend
 			report.Billing = []string{"subscription", "api_key"}[index]
+			report.AccountIdentity = []string{"operator@example.com", "unauthenticated"}[index]
 			percent := []float64{85, 40}[index]
 			report.UsageWindows = []providercapacity.UsageWindow{{Kind: "five_hour", PercentUsed: &percent, ObservedAt: now.Add(-30 * time.Second), ResetAt: now.Add(time.Hour)}, {Kind: "weekly"}}
 			publishCapacity(t, f, r, report)
@@ -1102,8 +1103,8 @@ func TestProviderUsageHeartbeatRoundTrip(t *testing.T) {
 					t.Fatalf("routing reader status=%d error=%v", routingStatus0, routingError0)
 				}
 				stored, err := f.service.readRunnerRouting(t.Context(), hubscope.NativeScope{Organization: f.project.OrganizationID, Credential: routingCredential0}, r.binding.RunnerID)
-				if err != nil || len(stored.ProviderCapacity) != 1 || !reflect.DeepEqual(stored.ProviderCapacity[0].UsageWindows, want) || stored.ProviderCapacity[0].Billing != report.BillingBasis() {
-					t.Fatalf("runner = %+v, err = %v, want windows = %+v", stored.ProviderCapacity, err, want)
+				if err != nil || len(stored.ProviderCapacity) != 1 || !reflect.DeepEqual(stored.ProviderCapacity[0].UsageWindows, want) || stored.ProviderCapacity[0].Billing != report.BillingBasis() || stored.ProviderCapacity[0].AccountIdentity != report.AccountIdentity {
+					t.Fatalf("runner = %+v, err = %v, want windows = %+v, identity = %q", stored.ProviderCapacity, err, want, report.AccountIdentity)
 				}
 				reports, err := []providercapacity.Report(nil), error(nil)
 				err = f.service.config.TenantRepository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(reader tenantstore.Reader) error {
@@ -1111,8 +1112,8 @@ func TestProviderUsageHeartbeatRoundTrip(t *testing.T) {
 					reports, readErr = reader.RunnerProviderReports(t.Context(), r.binding.RunnerID)
 					return readErr
 				})
-				if err != nil || len(reports) != 1 || !reflect.DeepEqual(reports[0].UsageWindows, want) || reports[0].Billing != stored.ProviderCapacity[0].Billing {
-					t.Fatalf("typed provider rows lost usage or billing: %+v, %v", reports, err)
+				if err != nil || len(reports) != 1 || !reflect.DeepEqual(reports[0].UsageWindows, want) || reports[0].Billing != stored.ProviderCapacity[0].Billing || reports[0].AccountIdentity != report.AccountIdentity {
+					t.Fatalf("typed provider rows lost usage, billing, or account identity: %+v, %v", reports, err)
 				}
 			}
 			check(report.UsageWindows)
@@ -1120,7 +1121,7 @@ func TestProviderUsageHeartbeatRoundTrip(t *testing.T) {
 			requireNativeStatus(t, response, http.StatusOK)
 			var capacity runnerCapacityRead
 			decodeHubResponse(t, response, &capacity)
-			if len(capacity.ProviderCapacity) != 1 || !reflect.DeepEqual(capacity.ProviderCapacity[0].UsageWindows, report.UsageWindows) || capacity.ProviderCapacity[0].Billing != report.Billing {
+			if len(capacity.ProviderCapacity) != 1 || !reflect.DeepEqual(capacity.ProviderCapacity[0].UsageWindows, report.UsageWindows) || capacity.ProviderCapacity[0].Billing != report.Billing || capacity.ProviderCapacity[0].AccountIdentity != report.AccountIdentity {
 				t.Fatalf("capacity API = %+v", capacity)
 			}
 			report.ObservedAt = now.Add(time.Second)
@@ -1134,6 +1135,11 @@ func TestProviderUsageHeartbeatRoundTrip(t *testing.T) {
 			check(report.UsageWindows)
 			malformed = report
 			malformed.UsageWindows = []providercapacity.UsageWindow{{Kind: "private-account@example.com"}}
+			response = performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/machines/"+string(r.binding.MachineID)+"/heartbeat", r.redemption.Credential, map[string]any{"backend_isolation": r.redemption.BackendIsolation, "display_name": "runner", "capacity": 8, "version": "test", "provider_reports": []providercapacity.Report{malformed}})
+			requireNativeStatus(t, response, http.StatusUnprocessableEntity)
+			check(report.UsageWindows)
+			malformed = report
+			malformed.AccountIdentity = "sk-ant-api03-secret-token"
 			response = performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/machines/"+string(r.binding.MachineID)+"/heartbeat", r.redemption.Credential, map[string]any{"backend_isolation": r.redemption.BackendIsolation, "display_name": "runner", "capacity": 8, "version": "test", "provider_reports": []providercapacity.Report{malformed}})
 			requireNativeStatus(t, response, http.StatusUnprocessableEntity)
 			check(report.UsageWindows)

@@ -1,6 +1,6 @@
 import { projectSettingsPath } from "../settings/projectSettings.ts";
 import { hubPath } from "../../runtime/basePath.ts";
-import { billingLabel, ProviderUsage } from "./ProviderUsage.tsx";
+import { accountIdentityLabel, billingLabel, ProviderUsage } from "./ProviderUsage.tsx";
 import React from "react";
 
 import { Button } from "../../components/ui/button.tsx";
@@ -263,7 +263,7 @@ export function RunnerDetailPage({ runner, projects, editable, now, onClose, onS
                 </div>
                 {!canEdit && runner.routing === undefined ? <p className="text-xs text-muted-foreground">Project access is not reported.</p> : null}
               </Section>
-            <Section title="Provider accounts"><ul className="space-y-2 text-xs text-muted-foreground">{runner.provider_capacity.map((capacity) => <li key={`${capacity.backend}-${capacity.account_alias}`} className="min-w-0 space-y-2 rounded-lg border border-border/60 bg-card/40 p-3">{capacity.provider} · {capacity.backend} · {billingLabel(capacity)} · {capacity.account_alias} · {capacity.availability} · {capacity.state} · {capacity.used} of {capacity.max_concurrent}<ProviderUsage capacity={capacity} now={now} /></li>)}</ul></Section>
+            <Section title="Provider accounts"><ul className="space-y-2 text-xs text-muted-foreground">{runner.provider_capacity.map((capacity) => <li key={`${capacity.backend}-${capacity.account_alias}`} className="min-w-0 space-y-2 rounded-lg border border-border/60 bg-card/40 p-3">{capacity.provider} · {capacity.backend} · {billingLabel(capacity)} · {accountIdentityLabel(capacity).label} · {capacity.account_alias} · {capacity.availability} · {capacity.state} · {capacity.used} of {capacity.max_concurrent}<ProviderUsage capacity={capacity} now={now} /></li>)}</ul></Section>
               <div className="grid min-w-0 gap-6 lg:grid-cols-2">
               <Section title="Agent access">
                 {canEdit ? <RadioGroup className="grid sm:grid-cols-2" aria-label="Agent access" value={draft.isolation_tier} onValueChange={(value) => update({ isolation_tier: String(value) })}>{runnerAccessOptions.map(({ tier, label, hint }) => (

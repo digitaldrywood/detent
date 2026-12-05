@@ -499,7 +499,7 @@ func runtimeProviderSnapshot(ctx context.Context, tx pgcore.Transaction, now tim
  JOIN api_tokens t ON t.organization_id=r.organization_id AND t.id=r.token_id
  WHERE r.organization_id=$1 AND r.runner_id=ANY($4) AND NOT EXISTS(SELECT 1 FROM provider_owners o WHERE o.runner_id=r.runner_id)
 )
-SELECT r.runner_id,r.machine_id,r.ordinal,r.revoked_at IS NOT NULL,r.created_at<=$2,r.expires_at,p.backend,p.provider,p.account_alias,p.shared_account_alias,p.billing,p.max_concurrent,p.availability,p.observed_at,p.reset_at,
+SELECT r.runner_id,r.machine_id,r.ordinal,r.revoked_at IS NOT NULL,r.created_at<=$2,r.expires_at,p.backend,p.provider,p.account_alias,p.shared_account_alias,p.account_identity,p.billing,p.max_concurrent,p.availability,p.observed_at,p.reset_at,
 ARRAY(SELECT model_id FROM runner_provider_report_models m WHERE m.organization_id=$1 AND m.runner_id=p.runner_id AND m.backend=p.backend ORDER BY position)
 FROM provider_runners r LEFT JOIN runner_provider_reports p ON p.organization_id=$1 AND p.runner_id=r.runner_id ORDER BY r.runner_id,p.backend`, tx.Organization, now, explanation, selected, limit+1)
 	if err != nil {
@@ -512,10 +512,10 @@ FROM provider_runners r LEFT JOIN runner_provider_reports p ON p.organization_id
 		var revoked, started bool
 		var ordinal int64
 		var expires, observed, reset pgtype.Timestamptz
-		var backend, provider, alias, shared, billing, state pgtype.Text
+		var backend, provider, alias, shared, accountIdentity, billing, state pgtype.Text
 		var concurrent pgtype.Int8
 		var models []string
-		if err := rows.Scan(&id, &machine, &ordinal, &revoked, &started, &expires, &backend, &provider, &alias, &shared, &billing, &concurrent, &state, &observed, &reset, &models); err != nil {
+		if err := rows.Scan(&id, &machine, &ordinal, &revoked, &started, &expires, &backend, &provider, &alias, &shared, &accountIdentity, &billing, &concurrent, &state, &observed, &reset, &models); err != nil {
 			rows.Close()
 			return snapshot, pgcore.MapError(ctx, err)
 		}
@@ -528,7 +528,7 @@ FROM provider_runners r LEFT JOIN runner_provider_reports p ON p.organization_id
 		if ordinal > int64(limit) && !slices.Contains(selected, id) || !backend.Valid {
 			continue
 		}
-		report := providercapacity.Report{Backend: backend.String, Provider: provider.String, AccountAlias: alias.String, SharedAccountAlias: shared.String, Billing: billing.String, MaxConcurrent: int(concurrent.Int64), Availability: state.String, ObservedAt: observed.Time, Models: models, ModelDetails: []providercapacity.ModelDetail{}, UsageWindows: []providercapacity.UsageWindow{}}
+		report := providercapacity.Report{Backend: backend.String, Provider: provider.String, AccountAlias: alias.String, SharedAccountAlias: shared.String, AccountIdentity: accountIdentity.String, Billing: billing.String, MaxConcurrent: int(concurrent.Int64), Availability: state.String, ObservedAt: observed.Time, Models: models, ModelDetails: []providercapacity.ModelDetail{}, UsageWindows: []providercapacity.UsageWindow{}}
 		if reset.Valid {
 			report.ResetAt = reset.Time
 		}
