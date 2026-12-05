@@ -118,6 +118,56 @@ exec "$@"
 	if output, err := cmd.CombinedOutput(); err != nil || !bytes.Contains(output, []byte(`"ImportPath": "example.test/validation"`)) {
 		t.Fatalf("list packages with managed Go budget: %v\n%s", err, output)
 	}
+
+	t.Run("downloaded GOROOT inside denied module cache stays read-only", func(t *testing.T) {
+		modCache := t.TempDir()
+		goroot := filepath.Join(modCache, "golang.org", "toolchain@v0.0.1-go1.27.3.darwin-arm64")
+		if err := os.MkdirAll(filepath.Join(goroot, "bin"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(goroot, "VERSION"), []byte("go1.27.3\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(goroot, "bin", "go"), []byte("#!/bin/sh\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		secret := filepath.Join(modCache, "secret.txt")
+		if err := os.WriteFile(secret, []byte("denied\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		subScratch := t.TempDir()
+		const script = `set -eu
+cat "$GOROOT/VERSION"
+if touch "$GOROOT/write-attempt" 2>/dev/null; then
+  echo "unexpected write to GOROOT" >&2
+  exit 2
+fi
+if cat "$SECRET_PATH" 2>/dev/null; then
+  echo "unexpected read of sibling module cache file" >&2
+  exit 3
+fi
+`
+		subCmd := exec.CommandContext(t.Context(), "/bin/sh", "-c", script)
+		subCmd.Dir = checkout
+		subCmd.Env = append(RestrictedEnvironment(os.Environ(), subScratch), "GOROOT="+goroot, "SECRET_PATH="+secret)
+		closeSub, err := IsolateBuildCache(t.Context(), subCmd, "", "", "", modCache, subScratch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := closeSub(); err != nil {
+				t.Error(err)
+			}
+		})
+		out, err := subCmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("GOROOT boundary check failed: %v\n%s", err, out)
+		}
+		if strings.TrimSpace(string(out)) != "go1.27.3" {
+			t.Fatalf("GOROOT VERSION output = %q, want %q", strings.TrimSpace(string(out)), "go1.27.3")
+		}
+	})
 }
 
 func TestBuildCacheSandboxRestrictsSignalTargets(t *testing.T) {
