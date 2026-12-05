@@ -26,6 +26,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/progresscheck"
+	"github.com/digitaldrywood/detent/internal/runtimeoutput"
 	"github.com/digitaldrywood/detent/internal/shell"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/testenv"
@@ -761,7 +762,7 @@ func TestSSHDisconnectKeepsLatestSessionObservation(t *testing.T) {
 		{"current", at, 73},
 		{"stale", at.Add(-time.Second), 12},
 	} {
-		progress := &agentRunProgress{turnIDs: make(map[string]struct{}), turnOffset: 1}
+		progress := newAgentRunProgress(runtimeoutput.Policy{}, "", 1)
 		progress.apply(AgentUpdate{Type: AgentUpdateTurnStarted, ThreadID: observation.thread, TurnID: "turn-2"}, observation.at)
 		if err := r.publishRunUpdate(t.Context(), request, workspace.Info{}, workspace.Issue{}, progress,
 			RunResult{Tokens: TokenTotals{TotalTokens: observation.tokens}}, observation.at, observation.at, 41, false, false); err != nil {

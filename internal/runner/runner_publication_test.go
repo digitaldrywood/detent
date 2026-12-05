@@ -305,11 +305,11 @@ func TestAgentRunProgressExcludesAuxiliaryTurnsFromRootAccounting(t *testing.T) 
 	if progress.turnCount() != 1 {
 		t.Fatalf("turnCount() = %d, want 1", progress.turnCount())
 	}
-	if progress.sessionID != "thread-root-turn-root" {
-		t.Fatalf("sessionID = %q, want root provider session", progress.sessionID)
+	if progress.SessionID != "thread-root-turn-root" {
+		t.Fatalf("sessionID = %q, want root provider session", progress.SessionID)
 	}
-	if progress.lastEvent != string(AgentUpdateTurnCompleted) || progress.lastMessage != "turn completed" {
-		t.Fatalf("child telemetry = event %q message %q, want completed turn activity", progress.lastEvent, progress.lastMessage)
+	if progress.LastEvent != string(AgentUpdateTurnCompleted) || progress.LastMessage != "turn completed" {
+		t.Fatalf("child telemetry = event %q message %q, want completed turn activity", progress.LastEvent, progress.LastMessage)
 	}
 }
 
