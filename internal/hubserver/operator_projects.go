@@ -132,6 +132,9 @@ func (e hubProjectExecutor) Execute(ctx context.Context, call operatortool.Call)
 	if call.Name == "monthly_usage_costs" {
 		return e.monthlyUsageCosts(ctx, call.Arguments)
 	}
+	if call.Name == "sprite_usage_costs" {
+		return e.spriteUsageCosts(ctx, call.Arguments)
+	}
 	if d.Annotations.ReadOnly {
 		return e.read(ctx, call)
 	}

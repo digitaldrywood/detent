@@ -112,8 +112,9 @@ type usageRunner struct {
 }
 
 type Report struct {
-	MonthlyCosts *usagecosts.Report `json:"monthly_costs,omitempty"`
-	Chat         ChatSummary        `json:"chat"`
+	MonthlyCosts *usagecosts.Report            `json:"monthly_costs,omitempty"`
+	SpriteSpend  *usagecosts.SpriteSpendReport `json:"sprite_spend,omitempty"`
+	Chat         ChatSummary                   `json:"chat"`
 	Range        usagecosts.Window  `json:"range"`
 	Total        usageTotal         `json:"total"`
 	Providers    []usageProvider    `json:"providers"`
