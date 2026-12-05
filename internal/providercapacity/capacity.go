@@ -354,10 +354,7 @@ func ValidAccountIdentity(identity string) bool {
 			return false
 		}
 	}
-	if looksLikeSecretIdentity(identity) {
-		return false
-	}
-	return true
+	return !looksLikeSecretIdentity(identity)
 }
 
 func looksLikeSecretIdentity(identity string) bool {
