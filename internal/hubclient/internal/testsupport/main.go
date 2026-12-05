@@ -23,6 +23,9 @@ func RunMain(m *testing.M, cleanups ...func() error) int {
 	if err := testenv.ClearGitEnvironment(); err != nil {
 		panic(err)
 	}
+	if err := testenv.ClearManagedGoCacheEnvironment(); err != nil {
+		panic(err)
+	}
 	scratch, err := os.MkdirTemp("", "h")
 	if err != nil {
 		panic(err)

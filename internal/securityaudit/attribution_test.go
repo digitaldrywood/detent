@@ -17,6 +17,9 @@ func TestMain(m *testing.M) {
 	if err := testenv.ClearGitEnvironment(); err != nil {
 		panic(err)
 	}
+	if err := testenv.ClearManagedGoCacheEnvironment(); err != nil {
+		panic(err)
+	}
 	for _, key := range []string{"GH_TOKEN", "GITHUB_TOKEN", "GITHUB_API_TOKEN", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "CODEX_API_KEY"} {
 		if err := os.Unsetenv(key); err != nil {
 			panic(err)
