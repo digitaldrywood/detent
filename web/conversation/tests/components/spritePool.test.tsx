@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ClientContext } from "../../src/app/client.ts";
 import { RunnersSettings } from "../../src/app/fleet/RunnersSection.tsx";
+import { searchSettings, settingsSearchItems } from "../../src/components/settings/settingsSearch.ts";
 import type { ConversationClient } from "../../src/runtime/bootstrap.ts";
 import type { SpritePool, ProjectSpriteAllocation } from "../../src/contracts/account.ts";
 import { ProjectSpriteControls } from "../../src/app/account/ProjectSpriteControls.tsx";
@@ -363,8 +364,12 @@ describe("Sprite pool setup and attention", () => {
     expect(screen.getByTestId("sprite-member-row")).toBeDefined();
   });
 
-  it("navigates from Sprites token to /settings/integrations#sprites and handles #settings-runners search target", async () => {
-    const scrollIntoView = vi.fn();
+  it.each([
+    { query: "Runners", targetId: "settings-runners" },
+    { query: "Fly Sprites", targetId: "settings-sprites" },
+  ])("navigates from Sprites token to /settings/integrations#sprites and handles #$targetId search target", async ({ query, targetId }) => {
+    const scrolled: Element[] = [];
+    const scrollIntoView = vi.fn(function (this: Element) { scrolled.push(this); });
     Object.defineProperty(HTMLElement.prototype, "scrollIntoView", { configurable: true, value: scrollIntoView });
     vi.stubGlobal("matchMedia", vi.fn(() => ({ matches: true })));
     vi.stubGlobal("fetch", vi.fn(async (input: string) => {
@@ -395,10 +400,16 @@ describe("Sprite pool setup and attention", () => {
     });
     const router = createRouter({
       routeTree: rootRoute.addChildren([runnersRoute, integrationsRoute]),
-      history: createMemoryHistory({ initialEntries: ["/settings/runners#settings-runners"] }),
+      history: createMemoryHistory({ initialEntries: [`/settings/runners#${targetId}`] }),
     });
     render(<ClientContext.Provider value={client}><RouterProvider router={router as never} /></ClientContext.Provider>);
     await waitFor(() => expect(scrollIntoView).toHaveBeenCalled());
+    const hit = searchSettings(query, settingsSearchItems(["runners"]))[0];
+    expect(hit?.to).toBe("/settings/runners");
+    expect(hit?.targetId).toBe(targetId);
+    const targetElement = document.getElementById(targetId);
+    expect(targetElement).toBeTruthy();
+    expect(scrolled.some((element) => targetElement!.contains(element))).toBe(true);
     await waitFor(() => expect(router.state.location.hash).toBe(""));
     const tokenLink = await screen.findByRole("link", { name: "Sprites token" });
     fireEvent.click(tokenLink);
