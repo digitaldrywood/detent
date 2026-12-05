@@ -1,4 +1,4 @@
-package scenariotest
+package conversation_test
 
 import (
 	"bytes"
@@ -20,6 +20,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/conversation"
 	"github.com/digitaldrywood/detent/internal/hubclient/api"
 	"github.com/digitaldrywood/detent/internal/hubclient/api/conversationclient"
+	"github.com/digitaldrywood/detent/internal/hubclient/internal/scenariotest"
 	"github.com/digitaldrywood/detent/internal/hubserver"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/policy"
@@ -35,7 +36,7 @@ import (
 // backend. The first attempt asks a question the operator answers and is
 // steered mid-turn; the second attempt continues the conversation and is
 // interrupted.
-func RunConversationRunnerExecutesLiveTurns(t *testing.T, constructors Constructors) {
+func runConversationRunnerExecutesLiveTurns(t *testing.T, constructors scenariotest.Constructors) {
 	newConversationRunnerHub := func(t *testing.T) *conversationRunnerHub {
 		h := newConversationRunnerHub(t)
 		h.constructors = constructors
@@ -49,7 +50,7 @@ func RunConversationRunnerExecutesLiveTurns(t *testing.T, constructors Construct
 			var id, issueID string
 			if ordinary {
 				var issue tracker.NativeIssue
-				hub.expect(t, http.MethodPost, "/work-items", map[string]any{"idempotency_key": "ordinary-1", "title": "Rewrite the parser", "body": "Split the parser into a lexer and a parser." + IssueContractTestSections, "state": "Todo"}, http.StatusOK, &issue)
+				hub.expect(t, http.MethodPost, "/work-items", map[string]any{"idempotency_key": "ordinary-1", "title": "Rewrite the parser", "body": "Split the parser into a lexer and a parser." + scenariotest.IssueContractTestSections, "state": "Todo"}, http.StatusOK, &issue)
 				issueID = string(issue.WorkItemID)
 				hub.expect(t, http.MethodPost, "/work-items/"+issueID+"/comments", map[string]any{"idempotency_key": "comment-1", "body": "Historical issue comment: do not steer this turn."}, http.StatusOK, nil)
 			} else {
@@ -67,7 +68,7 @@ func RunConversationRunnerExecutesLiveTurns(t *testing.T, constructors Construct
 				}
 				hub.expect(t, http.MethodPost, "/conversations/"+id+"/link", map[string]any{
 					"key": "link-1", "share_history": true,
-					"issue": map[string]any{"title": "Rewrite the parser", "description": "Split the parser into a lexer and a parser." + IssueContractTestSections},
+					"issue": map[string]any{"title": "Rewrite the parser", "description": "Split the parser into a lexer and a parser." + scenariotest.IssueContractTestSections},
 				}, http.StatusOK, &link)
 				issueID = link.Issue.ID
 				if receipt := hub.command(t, id, conversation.Command{Key: "follow-up", Kind: conversation.CommandMessage, Text: "Keep the public API stable."}); receipt.Status != conversation.DeliveryQueued {
@@ -83,7 +84,7 @@ func RunConversationRunnerExecutesLiveTurns(t *testing.T, constructors Construct
 			case <-testenv.WaitContext(t, t.Context()).Done():
 				t.Fatal("worker did not start a provider turn")
 			}
-			var canonical RunnerSnapshot
+			var canonical scenariotest.RunnerSnapshot
 			hub.expect(t, http.MethodGet, "/work-items/"+issueID+"/conversation", nil, http.StatusOK, &canonical)
 			if ordinary {
 				id = canonical.Conversation.ID
@@ -91,7 +92,7 @@ func RunConversationRunnerExecutesLiveTurns(t *testing.T, constructors Construct
 				t.Fatal("conversation-origin worker lost its canonical conversation")
 			}
 
-			waiting := hub.await(t, id, "the first question", func(s RunnerSnapshot) bool {
+			waiting := hub.await(t, id, "the first question", func(s scenariotest.RunnerSnapshot) bool {
 				return s.Conversation.Execution.Status == conversation.ExecutionWaitingInput && pendingQuestion(s) != ""
 			})
 			firstAttempt := waiting.Attempt()
@@ -118,20 +119,20 @@ func RunConversationRunnerExecutesLiveTurns(t *testing.T, constructors Construct
 				Key: "answer-1", Kind: conversation.CommandAnswer, QuestionID: pendingQuestion(waiting),
 				Answers: map[string][]string{"approach": {"Incremental"}}, Expected: conversation.Expected{AttemptID: firstAttempt},
 			})
-			hub.await(t, id, "the answered turn to continue", func(s RunnerSnapshot) bool {
+			hub.await(t, id, "the answered turn to continue", func(s scenariotest.RunnerSnapshot) bool {
 				return strings.Contains(s.AssistantText(), "Taking the Incremental approach.") && s.Conversation.Execution.Status == conversation.ExecutionRunning
 			})
 			hub.command(t, id, conversation.Command{Key: "steer-1", Kind: conversation.CommandMessage, Text: "Also update the changelog.", Expected: conversation.Expected{AttemptID: firstAttempt, TurnID: "turn-1"}})
 			if outcome := awaitRunnerAttempt(t, first); outcome.err != nil || outcome.result.FinalState != runner.FinalStateCompleted {
 				t.Fatalf("first attempt = %#v, error = %v", outcome.result.FinalState, outcome.err)
 			}
-			if got := scheduler.RunExecution(issueID).(*OwnedExecution).CompletionSnapshot().ConversationContinuation; got == ordinary {
+			if got := scheduler.RunExecution(issueID).(*scenariotest.OwnedExecution).CompletionSnapshot().ConversationContinuation; got == ordinary {
 				t.Fatalf("initial continuation owner = %t, ordinary = %t", got, ordinary)
 			}
 			if err := scheduler.ReleaseClaim(t.Context(), issueID, "completed"); err != nil {
 				t.Fatal(err)
 			}
-			completed := hub.await(t, id, "the first execution to complete", func(s RunnerSnapshot) bool {
+			completed := hub.await(t, id, "the first execution to complete", func(s scenariotest.RunnerSnapshot) bool {
 				return s.Conversation.Execution.Status == conversation.ExecutionCompleted
 			})
 			if text := completed.AssistantText(); !strings.Contains(text, "Noted: Also update the changelog.") {
@@ -148,7 +149,7 @@ func RunConversationRunnerExecutesLiveTurns(t *testing.T, constructors Construct
 				t.Fatalf("continue receipt = %#v, want saved", receipt)
 			}
 			second := hub.startAttempt(t, scheduler, backend, issueID)
-			running := hub.await(t, id, "the continuation to stream", func(s RunnerSnapshot) bool {
+			running := hub.await(t, id, "the continuation to stream", func(s scenariotest.RunnerSnapshot) bool {
 				return s.Conversation.Execution.Status == conversation.ExecutionRunning && strings.Contains(s.AssistantText(), "Drafting the release notes.")
 			})
 			secondAttempt := running.Attempt()
@@ -159,13 +160,13 @@ func RunConversationRunnerExecutesLiveTurns(t *testing.T, constructors Construct
 			if outcome := awaitRunnerAttempt(t, second); outcome.err != nil {
 				t.Fatalf("second attempt error = %v", outcome.err)
 			}
-			if !scheduler.RunExecution(issueID).(*OwnedExecution).CompletionSnapshot().ConversationContinuation {
+			if !scheduler.RunExecution(issueID).(*scenariotest.OwnedExecution).CompletionSnapshot().ConversationContinuation {
 				t.Fatal("explicit continuation lost its completion owner")
 			}
 			if err := scheduler.ReleaseClaim(t.Context(), issueID, "interrupted"); err != nil {
 				t.Fatal(err)
 			}
-			interrupted := hub.await(t, id, "the interrupted execution", func(s RunnerSnapshot) bool {
+			interrupted := hub.await(t, id, "the interrupted execution", func(s scenariotest.RunnerSnapshot) bool {
 				return s.Conversation.Execution.Status == conversation.ExecutionInterrupted && s.Attempt() == secondAttempt
 			})
 			if delivery := interrupted.Delivery("interrupt-1"); delivery != conversation.DeliveryDelivered {
@@ -212,7 +213,7 @@ func RunConversationRunnerExecutesLiveTurns(t *testing.T, constructors Construct
 		unblock := func() { releaseOnce.Do(func() { close(release) }) }
 		defer unblock()
 		transport := hub.requests.Load()
-		hub.requests.Store(ExecutionRoundTrip(func(request *http.Request) (*http.Response, error) {
+		hub.requests.Store(scenariotest.ExecutionRoundTrip(func(request *http.Request) (*http.Response, error) {
 			var events conversationclient.ConversationTurnEventsRequest
 			if strings.HasSuffix(request.URL.Path, "/turn-events") {
 				payload, err := io.ReadAll(request.Body)
@@ -280,7 +281,7 @@ func RunConversationRunnerExecutesLiveTurns(t *testing.T, constructors Construct
 			}
 		}
 		var issue tracker.NativeIssue
-		hub.expect(t, http.MethodPost, "/work-items", map[string]any{"idempotency_key": "handoff-issue", "title": "Preserve the parser API", "body": "Keep the parser interface stable." + IssueContractTestSections, "state": "Todo"}, http.StatusOK, &issue)
+		hub.expect(t, http.MethodPost, "/work-items", map[string]any{"idempotency_key": "handoff-issue", "title": "Preserve the parser API", "body": "Keep the parser interface stable." + scenariotest.IssueContractTestSections, "state": "Todo"}, http.StatusOK, &issue)
 		scheduler := hub.scheduler(t)
 		candidates, err := scheduler.FetchCandidateIssues(ctx, orchestrator.SchedulingRequest{Policy: hub.descriptor, ProjectID: "local", WorkflowStates: []string{"Todo"}})
 		if err != nil || len(candidates) != 1 {
@@ -289,7 +290,7 @@ func RunConversationRunnerExecutesLiveTurns(t *testing.T, constructors Construct
 		if _, err := scheduler.AdoptClaim(ctx, candidates[0], time.Now()); err != nil {
 			t.Fatal(err)
 		}
-		execution := scheduler.RunExecution(string(issue.WorkItemID)).(*OwnedExecution)
+		execution := scheduler.RunExecution(string(issue.WorkItemID)).(*scenariotest.OwnedExecution)
 		if err := execution.Start(ctx, tracker.NativeExecutionIdentity{Role: "implement", Backend: "codex", Model: "test"}); err != nil {
 			t.Fatal(err)
 		}
@@ -309,13 +310,13 @@ func RunConversationRunnerExecutesLiveTurns(t *testing.T, constructors Construct
 		}
 		wait(running)
 		id := session.ConversationID()
-		var before RunnerSnapshot
+		var before scenariotest.RunnerSnapshot
 		hub.expect(t, http.MethodGet, "/conversations/"+id, nil, http.StatusOK, &before)
 		if before.Conversation.Execution.Status != conversation.ExecutionRunning || before.Conversation.Execution.TurnID != nil {
 			t.Fatalf("initial execution = %#v", before.Conversation.Execution)
 		}
 		t.Logf("before acceptance: running, turn_id absent, steer=%t", before.Conversation.Execution.Capabilities.Steer)
-		operator, err := CreateTestClient(t, Config{URL: "http://hub.test", TokenSource: func() string { return hub.operator }, HTTPClient: hub.httpClient})
+		operator, err := scenariotest.CreateTestClient(t, scenariotest.Config{URL: "http://hub.test", TokenSource: func() string { return hub.operator }, HTTPClient: hub.httpClient})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -336,7 +337,7 @@ func RunConversationRunnerExecutesLiveTurns(t *testing.T, constructors Construct
 			}
 			t.Log("message accepted as queued; controls response held before reaching the turn")
 		} else {
-			var failure *APIError
+			var failure *scenariotest.APIError
 			if !errors.As(commandErr, &failure) || failure.Code != "stale_execution" || before.Conversation.Execution.Capabilities.Steer {
 				t.Fatalf("steering refusal = %v, capabilities = %#v", commandErr, before.Conversation.Execution.Capabilities)
 			}
@@ -359,7 +360,7 @@ func RunConversationRunnerExecutesLiveTurns(t *testing.T, constructors Construct
 		if err := session.Close(ctx, runner.ConversationOutcomeSucceeded, nil); err != nil {
 			t.Fatal(err)
 		}
-		var after RunnerSnapshot
+		var after scenariotest.RunnerSnapshot
 		hub.expect(t, http.MethodGet, "/conversations/"+id, nil, http.StatusOK, &after)
 		if after.Conversation.Execution.Status != conversation.ExecutionCompleted {
 			t.Fatalf("terminal execution = %#v", after.Conversation.Execution)
@@ -378,15 +379,15 @@ func RunConversationRunnerExecutesLiveTurns(t *testing.T, constructors Construct
 }
 
 type conversationRunnerHub struct {
-	constructors Constructors
+	constructors scenariotest.Constructors
 	requests     *testsupport.Transport
 	httpClient   *http.Client
 	organization tracker.OrganizationID
 	project      tracker.ProjectID
 	base         string
 	operator     string
-	workerConfig Config
-	machine      Machine
+	workerConfig scenariotest.Config
+	machine      scenariotest.Machine
 	descriptor   policy.Descriptor
 }
 
@@ -397,10 +398,10 @@ func newConversationRunnerHub(t *testing.T) *conversationRunnerHub {
 		{Name: "In Progress", Dispatchable: true, Transitions: []string{"Done"}},
 		{Name: "Done", Terminal: true},
 	}
-	owner := NewNativeChangeHubConfigured(t, "Done", states, true, false, hubserver.Config{InitialAdminToken: []byte(NativeChangeAdminToken), Conversation: &hubserver.ConversationConfig{Enabled: true}}, Constructors{})
-	transport := FixtureClient(owner.Admin.Transport()).HTTPClient.Transport
+	owner := scenariotest.NewNativeChangeHubConfigured(t, "Done", states, true, false, hubserver.Config{InitialAdminToken: []byte(scenariotest.NativeChangeAdminToken), Conversation: &hubserver.ConversationConfig{Enabled: true}}, scenariotest.Constructors{})
+	transport := scenariotest.FixtureClient(owner.Admin.Transport()).HTTPClient.Transport
 	requests := testsupport.NewTransport(transport)
-	return &conversationRunnerHub{requests: requests, httpClient: &http.Client{Transport: requests}, organization: owner.Organization, project: owner.Project, base: owner.Admin.Scope(), operator: NativeChangeAdminToken, descriptor: owner.Descriptor, workerConfig: FixtureClient(owner.Native.Transport()).Config, machine: FixtureSchedulerMachine(owner.Scheduler)}
+	return &conversationRunnerHub{requests: requests, httpClient: &http.Client{Transport: requests}, organization: owner.Organization, project: owner.Project, base: owner.Admin.Scope(), operator: scenariotest.NativeChangeAdminToken, descriptor: owner.Descriptor, workerConfig: scenariotest.FixtureClient(owner.Native.Transport()).Config, machine: scenariotest.FixtureSchedulerMachine(owner.Scheduler)}
 }
 
 // expect performs one operator request over real HTTP, requires the status
@@ -450,7 +451,7 @@ func (h *conversationRunnerHub) command(t *testing.T, id string, command convers
 	return receipt
 }
 
-func pendingQuestion(s RunnerSnapshot) string {
+func pendingQuestion(s scenariotest.RunnerSnapshot) string {
 	for _, question := range s.Questions {
 		if question.Status == conversation.QuestionPending {
 			return question.ID
@@ -459,7 +460,7 @@ func pendingQuestion(s RunnerSnapshot) string {
 	return ""
 }
 
-func questionStatus(s RunnerSnapshot, id string) conversation.QuestionStatus {
+func questionStatus(s scenariotest.RunnerSnapshot, id string) conversation.QuestionStatus {
 	for _, question := range s.Questions {
 		if question.ID == id {
 			return question.Status
@@ -468,11 +469,11 @@ func questionStatus(s RunnerSnapshot, id string) conversation.QuestionStatus {
 	return ""
 }
 
-func (h *conversationRunnerHub) await(t *testing.T, id, reason string, want func(RunnerSnapshot) bool) RunnerSnapshot {
+func (h *conversationRunnerHub) await(t *testing.T, id, reason string, want func(scenariotest.RunnerSnapshot) bool) scenariotest.RunnerSnapshot {
 	t.Helper()
-	var last RunnerSnapshot
+	var last scenariotest.RunnerSnapshot
 	testenv.WaitUntil(t, t.Context(), func() error {
-		last = RunnerSnapshot{}
+		last = scenariotest.RunnerSnapshot{}
 		h.expect(t, http.MethodGet, "/conversations/"+id, nil, http.StatusOK, &last)
 		if want(last) {
 			return nil
@@ -482,15 +483,15 @@ func (h *conversationRunnerHub) await(t *testing.T, id, reason string, want func
 	return last
 }
 
-func (h *conversationRunnerHub) scheduler(t *testing.T) *Scheduler {
+func (h *conversationRunnerHub) scheduler(t *testing.T) *scenariotest.Scheduler {
 	t.Helper()
 	workerConfig := h.workerConfig
 	workerConfig.HTTPClient = h.httpClient
-	client, err := CreateTestClient(t, workerConfig, h.constructors)
+	client, err := scenariotest.CreateTestClient(t, workerConfig, h.constructors)
 	if err != nil {
 		t.Fatal(err)
 	}
-	scheduler, err := NewTestScheduler(client, SchedulerConfig{
+	scheduler, err := scenariotest.NewTestScheduler(client, scenariotest.SchedulerConfig{
 		OrganizationID:    h.organization,
 		NativeProjects:    map[string]tracker.ProjectID{"local": h.project},
 		Machine:           h.machine,
@@ -509,7 +510,7 @@ type runnerAttemptOutcome struct {
 
 // startAttempt claims the linked issue and runs it through the production
 // runner in the background, as the orchestrator's dispatch path does.
-func (h *conversationRunnerHub) startAttempt(t *testing.T, scheduler *Scheduler, backend runner.AgentBackend, issueID string, workflows ...config.Workflow) <-chan runnerAttemptOutcome {
+func (h *conversationRunnerHub) startAttempt(t *testing.T, scheduler *scenariotest.Scheduler, backend runner.AgentBackend, issueID string, workflows ...config.Workflow) <-chan runnerAttemptOutcome {
 	t.Helper()
 	candidates, err := scheduler.FetchCandidateIssues(t.Context(), orchestrator.SchedulingRequest{Policy: h.descriptor, ProjectID: "local", WorkflowStates: []string{"Todo"}})
 	if err != nil {
@@ -535,9 +536,9 @@ func (h *conversationRunnerHub) startAttempt(t *testing.T, scheduler *Scheduler,
 	}
 	agent, err := runner.NewRunner(runner.Dependencies{
 		Store:         api.NewRunnerSessions(native),
-		ProcessSource: EmptyProcessSource,
+		ProcessSource: scenariotest.EmptyProcessSource,
 		Workflow:      workflow,
-		Workspace:     &ConversationStubWorkspace{Info: workspace.Info{Path: t.TempDir(), Key: "native", Branch: "native"}},
+		Workspace:     &scenariotest.ConversationStubWorkspace{Info: workspace.Info{Path: t.TempDir(), Key: "native", Branch: "native"}},
 		AgentBackend:  backend,
 	})
 	if err != nil {
@@ -732,7 +733,7 @@ func (b *conversationBindingBackend) RunTurn(_ context.Context, request runner.A
 	return runner.AgentTurnResult{ThreadID: "fresh-thread", TurnID: "fresh-turn"}, nil
 }
 
-func RunConversationRunnerNegotiatesPreStartBinding(t *testing.T, constructors Constructors) {
+func runConversationRunnerNegotiatesPreStartBinding(t *testing.T, constructors scenariotest.Constructors) {
 	newConversationRunnerHub := func(t *testing.T) *conversationRunnerHub {
 		h := newConversationRunnerHub(t)
 		h.constructors = constructors
@@ -763,13 +764,13 @@ func RunConversationRunnerNegotiatesPreStartBinding(t *testing.T, constructors C
 					ID string `json:"id"`
 				} `json:"issue"`
 			}
-			hub.expect(t, http.MethodPost, "/conversations/"+id+"/link", map[string]any{"key": "link-binding", "share_history": true, "issue": map[string]string{"title": "Example", "description": "Complete the requested work." + IssueContractTestSections}}, http.StatusOK, &linked)
+			hub.expect(t, http.MethodPost, "/conversations/"+id+"/link", map[string]any{"key": "link-binding", "share_history": true, "issue": map[string]string{"title": "Example", "description": "Complete the requested work." + scenariotest.IssueContractTestSections}}, http.StatusOK, &linked)
 			hub.command(t, id, conversation.Command{Key: "pending-binding", Kind: conversation.CommandMessage, Text: "Keep these additional instructions."})
 			next := hub.requests.Load()
 			var mu sync.Mutex
 			started, bound, boundBeforeStart := false, false, false
 			var registered tracker.NativeExecutionIdentity
-			hub.requests.Store(ExecutionRoundTrip(func(request *http.Request) (*http.Response, error) {
+			hub.requests.Store(scenariotest.ExecutionRoundTrip(func(request *http.Request) (*http.Response, error) {
 				var event tracker.NativeRunEvent
 				if request.Method == http.MethodPost && strings.HasSuffix(request.URL.Path, "/events") {
 					body, err := io.ReadAll(request.Body)
@@ -803,7 +804,7 @@ func RunConversationRunnerNegotiatesPreStartBinding(t *testing.T, constructors C
 					mu.Unlock()
 				}
 				if request.URL.Path == "/api/v2/capabilities" {
-					var capabilities NativeCapabilities
+					var capabilities scenariotest.NativeCapabilities
 					if err := json.NewDecoder(response.Body).Decode(&capabilities); err != nil {
 						return nil, err
 					}

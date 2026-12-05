@@ -20,11 +20,11 @@ func TestMain(m *testing.M) {
 	}))
 }
 func TestConversationRunnerExecutesLiveTurns(t *testing.T) {
-	scenariotest.RunConversationRunnerExecutesLiveTurns(t, scenariotest.Constructors{New: nativechange.NewExecution, Recovered: nativechange.NewRecoveredExecution})
+	runConversationRunnerExecutesLiveTurns(t, scenariotest.Constructors{New: nativechange.NewExecution, Recovered: nativechange.NewRecoveredExecution})
 }
 
 func TestConversationRunnerNegotiatesPreStartBinding(t *testing.T) {
-	scenariotest.RunConversationRunnerNegotiatesPreStartBinding(t, scenariotest.Constructors{New: nativechange.NewExecution, Recovered: nativechange.NewRecoveredExecution})
+	runConversationRunnerNegotiatesPreStartBinding(t, scenariotest.Constructors{New: nativechange.NewExecution, Recovered: nativechange.NewRecoveredExecution})
 }
 
 func TestRunnerContinuation(t *testing.T) {

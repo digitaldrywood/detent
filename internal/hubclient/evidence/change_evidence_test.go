@@ -1,4 +1,4 @@
-package scenariotest
+package evidence_test
 
 import (
 	"bytes"
@@ -22,6 +22,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/hubclient/api"
+	"github.com/digitaldrywood/detent/internal/hubclient/internal/scenariotest"
 	"github.com/digitaldrywood/detent/internal/hubserver"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
@@ -32,8 +33,8 @@ import (
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
-func RunNativeChangeLargeValidationFinalization(t *testing.T, factories Constructors) {
-	h := NewNativeChangeHubConfigured(t, "In Review", []tracker.NativeState{{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress", "Done"}}, {Name: "In Progress", Dispatchable: true, Transitions: []string{"In Review", "Done", "Todo"}}, {Name: "In Review", Transitions: []string{"In Progress", "Done"}}, {Name: "Done", Terminal: true, Transitions: []string{"Todo"}}}, false, false, hubserver.Config{InitialAdminToken: []byte(NativeChangeAdminToken), Hosted: &hostedplans.HostedConfig{OrganizationID: artifact.NewID("org"), WorkOSOrganizationID: "provider_example", PublicURL: "https://hub.example.test", Provider: HubclientIdentityProvider{}}}, factories)
+func runNativeChangeLargeValidationFinalization(t *testing.T, factories scenariotest.Constructors) {
+	h := scenariotest.NewNativeChangeHubConfigured(t, "In Review", []tracker.NativeState{{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress", "Done"}}, {Name: "In Progress", Dispatchable: true, Transitions: []string{"In Review", "Done", "Todo"}}, {Name: "In Review", Transitions: []string{"In Progress", "Done"}}, {Name: "Done", Terminal: true, Transitions: []string{"Todo"}}}, false, false, hubserver.Config{InitialAdminToken: []byte(scenariotest.NativeChangeAdminToken), Hosted: &hostedplans.HostedConfig{OrganizationID: artifact.NewID("org"), WorkOSOrganizationID: "provider_example", PublicURL: "https://hub.example.test", Provider: scenariotest.HubclientIdentityProvider{}}}, factories)
 	store, publisher := changeEvidenceArtifactService(t, h)
 	for _, test := range []struct {
 		name   string
@@ -47,19 +48,19 @@ func RunNativeChangeLargeValidationFinalization(t *testing.T, factories Construc
 			timings, lines := 1024, 20000
 			if test.inline {
 				serviceID, artifactBytes := h.Scheduler.Transport().ArtifactConfiguration()
-				t.Cleanup(func() { FixtureArtifactConfiguration(t, h.Scheduler, serviceID, artifactBytes) })
-				FixtureArtifactConfiguration(t, h.Scheduler, "", 0)
+				t.Cleanup(func() { scenariotest.FixtureArtifactConfiguration(t, h.Scheduler, serviceID, artifactBytes) })
+				scenariotest.FixtureArtifactConfiguration(t, h.Scheduler, "", 0)
 				timings, lines = 180, 1
 			}
 			issue := h.CreateInProgress(t, "Large validated change")
 			h.Claim(t, issue.ID)
-			e := h.Scheduler.RunExecution(issue.ID).(*OwnedExecution)
+			e := h.Scheduler.RunExecution(issue.ID).(*scenariotest.OwnedExecution)
 			ctx, stop, err := e.Guard(t.Context())
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer stop()
-			directory := NativeChangeSourceRepo(t)
+			directory := scenariotest.NativeChangeSourceRepo(t)
 			readHead := func() string {
 				output, err := exec.CommandContext(ctx, "git", "-C", directory, "rev-parse", "HEAD").Output()
 				if err != nil {
@@ -74,10 +75,10 @@ func RunNativeChangeLargeValidationFinalization(t *testing.T, factories Construc
 			if err := os.WriteFile(filepath.Join(directory, "README.md"), []byte(strings.Repeat("validated change 世界\n", lines)), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			NativeChangeGit(t, directory, "add", "README.md")
-			NativeChangeGit(t, directory, "commit", "-m", "large change")
+			scenariotest.NativeChangeGit(t, directory, "add", "README.md")
+			scenariotest.NativeChangeGit(t, directory, "commit", "-m", "large change")
 			head := readHead()
-			e.SetRepository(NativeChangeRepository)
+			e.SetRepository(scenariotest.NativeChangeRepository)
 			e.SetDiffSource(func(ctx context.Context) (tracker.AttemptDiffRequest, bool) {
 				diff, err := workspace.GitFileDiffs(ctx, directory, base, tracker.MaxDiffBytes)
 				request := tracker.AttemptDiffRequest{BaseSHA: diff.BaseSHA, HeadSHA: diff.HeadSHA}
@@ -228,7 +229,7 @@ func (s *changeEvidenceStorage) Delete(_ context.Context, key, _ string) error {
 	return nil
 }
 
-func changeEvidenceArtifactService(t *testing.T, h *NativeChangeHub) (*artifact.Service, *artifact.RemoteHub) {
+func changeEvidenceArtifactService(t *testing.T, h *scenariotest.NativeChangeHub) (*artifact.Service, *artifact.RemoteHub) {
 	t.Helper()
 	var publisher struct {
 		ID    string `json:"id"`
@@ -250,7 +251,7 @@ func changeEvidenceArtifactService(t *testing.T, h *NativeChangeHub) (*artifact.
 	serviceID := artifact.NewID("service")
 	transport := &http.Transport{}
 	t.Cleanup(transport.CloseIdleConnections)
-	remote := &artifact.RemoteHub{Client: &http.Client{Transport: transport}, Origin: FixtureClient(h.Admin.Transport()).BaseURL.String(), ServiceID: serviceID, OrganizationID: string(h.Organization), ProjectID: string(h.Project), PublisherToken: func() string { return publisher.Token }}
+	remote := &artifact.RemoteHub{Client: &http.Client{Transport: transport}, Origin: scenariotest.FixtureClient(h.Admin.Transport()).BaseURL.String(), ServiceID: serviceID, OrganizationID: string(h.Organization), ProjectID: string(h.Project), PublisherToken: func() string { return publisher.Token }}
 	var active atomic.Pointer[artifact.HTTPServer]
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		handler := active.Load()
@@ -283,11 +284,11 @@ func changeEvidenceArtifactService(t *testing.T, h *NativeChangeHub) (*artifact.
 		t.Fatal(err)
 	}
 	active.Store(handler)
-	FixtureArtifactConfiguration(t, h.Scheduler, binding.ServiceID, 4<<20)
+	scenariotest.FixtureArtifactConfiguration(t, h.Scheduler, binding.ServiceID, 4<<20)
 	return store, remote
 }
 
-func readChangeEvidenceArtifact(t *testing.T, client *NativeClient, item tracker.NativeWorkItemID, ref artifact.Reference) []byte {
+func readChangeEvidenceArtifact(t *testing.T, client *scenariotest.NativeClient, item tracker.NativeWorkItemID, ref artifact.Reference) []byte {
 	t.Helper()
 	grant, err := client.ArtifactGrant(t.Context(), item, ref.ArtifactID, ref.Revision)
 	if err != nil {

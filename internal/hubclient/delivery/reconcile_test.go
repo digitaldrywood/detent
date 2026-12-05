@@ -11,7 +11,7 @@ import (
 
 func TestMain(m *testing.M) { os.Exit(testsupport.RunMain(m)) }
 func TestNativeReleaseDeliveryReconciliation(t *testing.T) {
-	scenariotest.RunReleaseDeliveryReconciliation(t, scenariotest.Constructors{New: nativechange.NewExecution, Recovered: nativechange.NewRecoveredExecution})
+	runReleaseDeliveryReconciliation(t, scenariotest.Constructors{New: nativechange.NewExecution, Recovered: nativechange.NewRecoveredExecution})
 }
 
 func TestRunnerDeliveredCompletion(t *testing.T) {

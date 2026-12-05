@@ -1,4 +1,4 @@
-package scenariotest
+package delivery_test
 
 import (
 	"context"
@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	"github.com/digitaldrywood/detent/internal/config"
+	"github.com/digitaldrywood/detent/internal/hubclient/internal/scenariotest"
 	"github.com/digitaldrywood/detent/internal/hubgithub"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -106,9 +107,9 @@ func (f *releaseStatusTransport) RESTPage(ctx context.Context, path string, out 
 	return "", err
 }
 
-func RunReleaseDeliveryReconciliation(t *testing.T, factories Constructors) {
-	RepositoryRootOnce.Do(func() { NativeChangeFixtureRoot = os.Getenv("TMPDIR") })
-	IsolateNativeChangeGit(t)
+func runReleaseDeliveryReconciliation(t *testing.T, factories scenariotest.Constructors) {
+	scenariotest.RepositoryRootOnce.Do(func() { scenariotest.NativeChangeFixtureRoot = os.Getenv("TMPDIR") })
+	scenariotest.IsolateNativeChangeGit(t)
 	for _, test := range []struct {
 		name                                                                            string
 		delivered, closed, noTrailer, wrongPatch, moved, truncated, badFrozen, unmerged bool
@@ -163,7 +164,7 @@ func RunReleaseDeliveryReconciliation(t *testing.T, factories Constructors) {
 			for _, args := range [][]string{{"init", "--bare", "-b", "develop", remote}, {"remote", "add", "origin", remote}, {"push", "origin", "--all"}, {"config", "url." + remote + ".insteadOf", f.input.Repository + ".git"}} {
 				f.git(t.Context(), args...)
 			}
-			h := NewPlannerHub(t, "Blocked", []tracker.NativeState{
+			h := scenariotest.NewPlannerHub(t, "Blocked", []tracker.NativeState{
 				{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress", "Done"}},
 				{Name: "In Progress", Dispatchable: true, Transitions: []string{"Rework", "Done"}},
 				{Name: "Rework", Dispatchable: true, Transitions: []string{"In Progress", "Blocked", "Done"}},
@@ -183,10 +184,10 @@ func RunReleaseDeliveryReconciliation(t *testing.T, factories Constructors) {
 				t.Fatal(err)
 			}
 			issue = claimed.Issue
-			execution := ReplaceRecovery(t, h, h.Scheduler.RunExecution(issue.ID), &tracker.ReleaseDelivery{ReleasePickInput: f.input, ChangeID: "change_delivery"}, factories)
+			execution := scenariotest.ReplaceRecovery(t, h, h.Scheduler.RunExecution(issue.ID), &tracker.ReleaseDelivery{ReleasePickInput: f.input, ChangeID: "change_delivery"}, factories)
 			var terminalRenewal atomic.Bool
-			transport := FixtureClient(h.Native.Transport()).Requests.Load()
-			FixtureClient(h.Native.Transport()).Requests.Store(ExecutionRoundTrip(func(request *http.Request) (*http.Response, error) {
+			transport := scenariotest.FixtureClient(h.Native.Transport()).Requests.Load()
+			scenariotest.FixtureClient(h.Native.Transport()).Requests.Store(scenariotest.ExecutionRoundTrip(func(request *http.Request) (*http.Response, error) {
 				if request.Method == http.MethodGet && strings.HasSuffix(request.URL.Path, "/release-pick") {
 					status, err := hubgithub.NewReconciler(f).ReleaseDeliveryStatus(request.Context(), f.input)
 					if err != nil {
@@ -209,7 +210,7 @@ func RunReleaseDeliveryReconciliation(t *testing.T, factories Constructors) {
 					}
 					if current.Terminal && terminalRenewal.CompareAndSwap(false, true) {
 						_, renewErr := h.Scheduler.RenewClaimHeartbeat(request.Context(), issue.ID, h.Scheduler.Now())
-						var refusal *APIError
+						var refusal *scenariotest.APIError
 						if !errors.As(renewErr, &refusal) || refusal.Code != "stale_fencing_token" {
 							t.Errorf("terminal renewal did not refuse execution authority: %v", renewErr)
 						}
@@ -217,14 +218,14 @@ func RunReleaseDeliveryReconciliation(t *testing.T, factories Constructors) {
 				}
 				return response, err
 			}))
-			provider := &CommittingAgent{}
+			provider := &scenariotest.CommittingAgent{}
 			cfg := config.Config{}
 			cfg.Tracker.Kind = config.TrackerHubNative
-			backend, err := workspace.NewLocalGit(workspace.LocalGitOptions{ProcessSource: EmptyProcessSource, Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: f.directory, AutoBranch: true})
+			backend, err := workspace.NewLocalGit(workspace.LocalGitOptions{ProcessSource: scenariotest.EmptyProcessSource, Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: f.directory, AutoBranch: true})
 			if err != nil {
 				t.Fatal(err)
 			}
-			agent, err := runner.NewRunner(runner.Dependencies{ProcessSource: EmptyProcessSource, ProjectID: "local", Workflow: config.Workflow{Config: cfg, Prompt: "Complete release repair"}, Workspace: backend, AgentBackend: provider, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+			agent, err := runner.NewRunner(runner.Dependencies{ProcessSource: scenariotest.EmptyProcessSource, ProjectID: "local", Workflow: config.Workflow{Config: cfg, Prompt: "Complete release repair"}, Workspace: backend, AgentBackend: provider, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -244,7 +245,7 @@ func RunReleaseDeliveryReconciliation(t *testing.T, factories Constructors) {
 			if !test.delivered {
 				target = "Blocked"
 			}
-			result, err := RunNativeCompletionOrchestrator(t, h, agent, request, target)
+			result, err := scenariotest.RunNativeCompletionOrchestrator(t, h, agent, request, target)
 			if err != nil || provider.Calls != 0 || result.TurnStarted {
 				t.Fatalf("reconciliation ran provider: %+v calls=%d error=%v", result, provider.Calls, err)
 			}

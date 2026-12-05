@@ -11,7 +11,7 @@ import (
 
 func TestMain(m *testing.M) { os.Exit(testsupport.RunMain(m)) }
 func TestNativeChangeLargeValidationFinalization(t *testing.T) {
-	scenariotest.RunNativeChangeLargeValidationFinalization(t, scenariotest.Constructors{New: nativechange.NewExecution, Recovered: nativechange.NewRecoveredExecution})
+	runNativeChangeLargeValidationFinalization(t, scenariotest.Constructors{New: nativechange.NewExecution, Recovered: nativechange.NewRecoveredExecution})
 }
 
 func TestRunnerFeedback(t *testing.T) {
