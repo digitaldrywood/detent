@@ -28,7 +28,7 @@ import { HostCard } from "./HostCard.tsx";
 import { RunnerDetailPage, type RunnerProject } from "./RunnerDetailPage.tsx";
 import { NativeSelect } from "../account/controls.tsx";
 import { RunnerStatusDot } from "../../components/RunnerStatusDot.tsx";
-import { runnerNeedsAttention, spriteMemberNeedsAttention, spriteStatusBadge, type SpritePoolMember } from "./runnerPresentation.ts";
+import { RUNNER_LIST_HEADER_GRID_CLASSNAME, RUNNER_LIST_ROW_GRID_CLASSNAME, runnerNeedsAttention, spriteMemberNeedsAttention, spriteStatusBadge, type SpritePoolMember } from "./runnerPresentation.ts";
 import { RunnerRemoval } from "./RunnerRemoval.tsx";
 
 function SpritePoolMemberRow({ member, projects }: {
@@ -51,7 +51,7 @@ function SpritePoolMemberRow({ member, projects }: {
         : member.runner_id === ""
           ? "Not enrolled yet"
           : "Pool member";
-  return <article data-testid="sprite-member-row" className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-3 px-4 py-3 @[48rem]/runner-list:grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)_minmax(0,1.4fr)_minmax(0,1fr)_7rem] @[48rem]/runner-list:gap-4">
+  return <article data-testid="sprite-member-row" className={RUNNER_LIST_ROW_GRID_CLASSNAME}>
     <div className="flex min-w-0 items-start gap-2.5">
       <RunnerStatusDot status={{ label: badge.label, tone: dotTone }} className="mt-1.5" />
       <div className="min-w-0 space-y-1">
@@ -195,7 +195,7 @@ export function RunnersSectionView({
             >
               <div className="@container/runner-list overflow-hidden rounded-xl border border-border/60 bg-card/40">
                 {visibleLocalRunners.length > 0 ? (
-                  <div aria-hidden="true" className="hidden grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)_minmax(0,1.4fr)_minmax(0,1fr)_7rem] gap-4 border-b border-border/50 px-4 py-3 text-xs text-muted-foreground @[48rem]/runner-list:grid"><span>Runner</span><span>Version</span><span>Total slots</span><span>Projects</span><span /></div>
+                  <div aria-hidden="true" className={RUNNER_LIST_HEADER_GRID_CLASSNAME}><span>Runner</span><span>Version</span><span>Total slots</span><span>Projects</span><span /></div>
                 ) : null}
                 <div className="divide-y divide-border/50">
                   {visibleLocalRunners.map((runner) => <HostCard key={runner.id} runner={runner} now={now} projects={projects} onOpen={() => onOpenRunner?.(runner)} {...(fleet.editable !== false && onRemoveRunner ? { onRemove: () => { setRunnerToRemove(runner); } } : {})} />)}
@@ -215,7 +215,7 @@ export function RunnersSectionView({
         >
           <div className="@container/runner-list overflow-hidden rounded-xl border border-border/60 bg-card/40">
             {totalRunnerCount > 0 && visibleSpriteCount > 0 ? (
-              <div aria-hidden="true" className="hidden grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)_minmax(0,1.4fr)_minmax(0,1fr)_7rem] gap-4 border-b border-border/50 px-4 py-3 text-xs text-muted-foreground @[48rem]/runner-list:grid"><span>Sprite</span><span>Version</span><span>Total slots</span><span>Projects</span><span /></div>
+              <div aria-hidden="true" className={RUNNER_LIST_HEADER_GRID_CLASSNAME}><span>Sprite</span><span>Version</span><span>Total slots</span><span>Projects</span><span /></div>
             ) : null}
             <div className="divide-y divide-border/50">
               {visibleSpriteEntries.map(({ runner, member }) => <HostCard key={runner.id} runner={runner} now={now} projects={projects} spriteMember={member} onOpen={() => onOpenRunner?.(runner)} {...(fleet.editable !== false && onRemoveRunner ? { onRemove: () => { setRunnerToRemove(runner); } } : {})} />)}
