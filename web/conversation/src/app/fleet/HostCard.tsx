@@ -7,7 +7,7 @@ import { Menu, MenuTrigger, MenuPopup, MenuItem } from "../../components/ui/menu
 import type { FleetRunner } from "../../contracts/account.ts";
 import { RunnerStatusDot } from "../../components/RunnerStatusDot.tsx";
 import type { RunnerProject } from "./RunnerDetailPage.tsx";
-import { runnerReason, runnerUpdateFailed, spriteStatusBadge, type SpritePoolMember } from "./runnerPresentation.ts";
+import { RUNNER_LIST_ROW_GRID_CLASSNAME, runnerReason, runnerUpdateFailed, spriteStatusBadge, type SpritePoolMember } from "./runnerPresentation.ts";
 import { RunnerCapacity } from "./RunnerCapacity.tsx";
 import { formatRelativeTime } from "./format.ts";
 
@@ -32,7 +32,7 @@ export function HostCard({ runner, now, projects = [], spriteMember, onOpen, onR
     : runner.routing?.project_ids.map((id) => projects.find((project) => project.id === id)?.name ?? "Unavailable project").join(", ")
       || allocatedProject?.name
       || (runner.sprite ? "Organization pool" : "No projects reported");
-  return <article id={`runner-${runner.id}`} data-testid="host-card" className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-3 px-4 py-3 @[48rem]/runner-list:grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)_minmax(0,1.4fr)_minmax(0,1fr)_7rem] @[48rem]/runner-list:gap-4">
+  return <article id={`runner-${runner.id}`} data-testid="host-card" className={RUNNER_LIST_ROW_GRID_CLASSNAME}>
     <div className="flex min-w-0 items-start gap-2.5">
       <RunnerStatusDot runner={runner} className="mt-1.5" />
       <div className="min-w-0 space-y-1">

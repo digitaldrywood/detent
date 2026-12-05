@@ -423,6 +423,53 @@ describe("runner rows", () => {
     expect(screen.getByText("No runners yet. Add a runner manually or let Luna help you set one up.")).toBeTruthy();
     expect(within(screen.getByTestId("fly-sprites-section")).getByText("No Fly Sprites running yet.")).toBeTruthy();
   });
+
+  it("shows Awaiting login on matched Sprite HostCards and Offline for enrolled pool members absent from fleet", () => {
+    const matchedRunner = {
+      ...RUNNER,
+      id: "rnr_sprite_auth",
+      display_name: "sprite-auth",
+      health: "healthy",
+      connection_health: "online",
+      sprite: { name: "sprite-auth", status: "running", can_wake: true, wake_failed: false },
+    };
+    const matchedAwaitingLogin = {
+      name: "sprite-auth",
+      allocation_project_id: "prj_known",
+      state: "enrolled",
+      status: "awaiting_login",
+      bootstrap_log: "",
+      runner_id: "rnr_sprite_auth",
+      idle_since: "",
+    };
+    const absentEnrolledMember = {
+      name: "sprite-absent",
+      allocation_project_id: "",
+      state: "enrolled",
+      status: "enrolled",
+      bootstrap_log: "",
+      runner_id: "rnr_absent",
+      idle_since: "",
+    };
+
+    render(
+      <RunnersList
+        fleet={{ ...FLEET, runners: [matchedRunner] }}
+        projects={PROJECTS}
+        spritePoolMembers={[matchedAwaitingLogin, absentEnrolledMember]}
+      />,
+    );
+
+    const spritesSection = within(screen.getByTestId("fly-sprites-section"));
+    expect(within(spritesSection.getByTestId("host-card")).getByText("Awaiting login")).toBeTruthy();
+    const absentRow = within(spritesSection.getByTestId("sprite-member-row"));
+    expect(absentRow.getByText("Offline")).toBeTruthy();
+    expect(absentRow.queryByText("Online")).toBeNull();
+
+    fireEvent.click(screen.getByRole("link", { name: "Needs attention 1" }));
+    expect(spritesSection.getAllByTestId("host-card")).toHaveLength(1);
+    expect(spritesSection.queryAllByTestId("sprite-member-row")).toHaveLength(0);
+  });
 });
 
 describe("shared host capacity", () => {
