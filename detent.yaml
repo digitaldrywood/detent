@@ -81,6 +81,10 @@ agents:
       kind: antigravity
       protocol: stream-json
       command: agy
+      provider: google
+      options:
+        home: /var/tmp/detent-agy-home
+        effort: medium
     - id: claude
       kind: claude_code
       protocol: headless
