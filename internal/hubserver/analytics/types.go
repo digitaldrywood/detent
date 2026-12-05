@@ -91,7 +91,7 @@ type SchedulerPopulation struct {
 }
 
 func CapacityInterval(prior, claim *tracker.NativeSchedulerDecision, start, finish time.Time) bool {
-	return prior != nil && claim != nil && prior.Source == "native_provider_capacity" && prior.Outcome == "skipped" && claim.Source == "native_claim" && claim.Outcome == "claimed" && prior.RunnerID == claim.RunnerID && prior.WorkItemRevision > 0 && prior.WorkItemRevision == claim.WorkItemRevision && prior.At.Equal(start) && claim.At.Equal(finish) && finish.After(start)
+	return reportdata.CapacityInterval(prior, claim, start, finish)
 }
 
 type CohortKey struct{}

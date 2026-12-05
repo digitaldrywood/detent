@@ -1,8 +1,11 @@
 package hubtest
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +14,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -251,5 +255,76 @@ func TransitionAnalyticsWorkItem(t *testing.T, repository tenantstore.Repository
 		return err
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func SeedDiagnosticAttempts(ctx context.Context, t testing.TB, repository tenantstore.Repository, admin *sql.DB, details attachment.DetailStore, organization tracker.OrganizationID, project tracker.ProjectID, item tracker.NativeWorkItemID, prefix string, population, objects int, started, updated time.Time, data tracker.NativeRunData) {
+	t.Helper()
+	if err := repository.WriteTenant(ctx, organization, corestore.Serving, func(w tenantstore.Writer) error {
+		if _, err := w.Project(ctx, project); errors.Is(err, corestore.ErrNotFound) {
+			if _, err := w.CreateProjectRecord(ctx, projectstore.Record{Core: corestore.Project{OrganizationID: organization, ID: project, Name: "Other project", Profile: "native"}, States: States()}); err != nil {
+				return err
+			}
+		} else if err != nil {
+			return err
+		}
+		state := "Todo"
+		number, err := w.NextWorkItemNumber(ctx, project)
+		if err != nil {
+			return err
+		}
+		_, err = w.CreateWorkItem(ctx, corestore.WorkItem{OrganizationID: organization, ProjectID: project, NativeID: item, Number: number, Title: "Diagnostic source", WorkflowStateName: &state, NativeCreatedAt: started, NativeUpdatedAt: updated, CreatedAt: started, UpdatedAt: updated})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	statements := []string{
+		`INSERT INTO machines(organization_id,id,hostname,capacity,version,last_heartbeat_at,registered_at,updated_at) VALUES($1,'diagnostics-machine','example',1,'example',$6,$6,$6) ON CONFLICT DO NOTHING`,
+		`INSERT INTO native_attempt_runs(organization_id,run_id,issue_id) SELECT $1,$4||'-run-'||n,i.id FROM generate_series(1,$5::integer)n JOIN issues i ON i.organization_id=$1 AND i.project_id=$2 AND i.native_id=$3`,
+		`INSERT INTO leases(organization_id,lease_id,issue_id,machine_id,session_id,work_item_revision,acquired_at,renewed_at,expires_at,released_at) SELECT $1,$4||'-lease-'||n,i.id,'diagnostics-machine',$4||'-session-'||n,1,$6,$6,greatest($6::timestamptz,$7::timestamptz)+interval '1 hour',greatest($6::timestamptz,$7::timestamptz) FROM generate_series(1,$5::integer)n JOIN issues i ON i.organization_id=$1 AND i.project_id=$2 AND i.native_id=$3`,
+		`INSERT INTO native_attempts(organization_id,id,issue_id,lease_id,fencing_token,run_id,sequence,status,work_item_revision,dispatch_generation,payload_object_key,started_at,updated_at,project_id) SELECT $1,$4||'-attempt-'||n,i.id,l.lease_id,l.fencing_token,$4||'-run-'||n,1,'failed',1,1,'fixture/payload',$6,$7,i.project_id FROM generate_series(1,$5::integer)n JOIN issues i ON i.organization_id=$1 AND i.project_id=$2 AND i.native_id=$3 JOIN leases l ON l.organization_id=$1 AND l.lease_id=$4||'-lease-'||n`,
+	}
+	for index, statement := range statements {
+		args := []any{organization, project, item, prefix, population, started, updated}
+		if index == 1 {
+			args = args[:5]
+		}
+		if index == 0 {
+			statement = `INSERT INTO machines(organization_id,id,hostname,capacity,version,last_heartbeat_at,registered_at,updated_at) VALUES($1,'diagnostics-machine','example',1,'example',$2,$2,$2) ON CONFLICT DO NOTHING`
+			args = []any{organization, started}
+		}
+		if _, err := admin.ExecContext(ctx, statement, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	content := eventstore.NewContent(details)
+	events := make([]eventstore.Event, 0, objects)
+	for index := 1; index <= objects; index++ {
+		value := data
+		value.AttemptID, value.RunID, value.Sequence = fmt.Sprintf("%s-attempt-%d", prefix, index), fmt.Sprintf("%s-run-%d", prefix, index), 1
+		raw, err := json.Marshal(tracker.CollaborationEvent{ID: fmt.Sprintf("%s-event-%d", prefix, index), OrganizationID: organization, ProjectID: project, AggregateID: item, Type: "run.finished", SchemaVersion: 1, Actor: tracker.Actor{Kind: "runner", PrincipalID: "example-runner"}, RecordedAt: updated, Data: tracker.CollaborationData{Run: &value}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		event, err := content.PrepareEvent(ctx, organization, raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		events = append(events, event)
+	}
+	if len(events) > 0 {
+		if _, err := admin.ExecContext(ctx, `UPDATE native_attempts SET updated_at=$5::timestamptz-(split_part(id,'-attempt-',2)::integer)*interval '1 microsecond' WHERE organization_id=$1 AND issue_id=(SELECT id FROM issues WHERE organization_id=$1 AND project_id=$2 AND native_id=$3) AND id LIKE $4||'-attempt-%'`, organization, project, item, prefix, updated); err != nil {
+			t.Fatal(err)
+		}
+		if err := repository.WriteTenant(ctx, organization, corestore.Serving, func(w tenantstore.Writer) error {
+			for _, event := range events {
+				if _, err := w.AppendEvent(ctx, event); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

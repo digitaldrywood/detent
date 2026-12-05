@@ -4,11 +4,14 @@ import (
 	"context"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/auth"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -93,4 +96,15 @@ func TestReportObjectDownloadsReleaseReaders(t *testing.T) {
 			})
 		}
 	})
+}
+
+type diagnosticsSnapshotGuard struct {
+	tenantstore.Repository
+	active atomic.Int64
+}
+
+func (g *diagnosticsSnapshotGuard) ReadTenantSnapshot(ctx context.Context, organization tracker.OrganizationID, workload corestore.Workload, read func(tenantstore.Reader) error) error {
+	g.active.Add(1)
+	defer g.active.Add(-1)
+	return g.Repository.(tenantstore.SnapshotRepository).ReadTenantSnapshot(ctx, organization, workload, read)
 }

@@ -1,4 +1,4 @@
-package hubserver
+package reports
 
 import (
 	"context"
@@ -8,35 +8,58 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-
-	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
-	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
-	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"time"
 
 	"github.com/digitaldrywood/detent/internal/artifact"
+	"github.com/digitaldrywood/detent/internal/attachment"
+	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/diagnosticstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubauth"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/policystore"
+	"github.com/digitaldrywood/detent/internal/hubserver/reportdata"
+	"github.com/digitaldrywood/detent/internal/hubserver/requestmetrics"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-func (s *Service) readCloudDiagnosticsTenant(ctx context.Context, credential hubapi.APICredential, w operatortool.AnalyticsWindow) (diagnosticsReport, error) {
-	return s.readDiagnosticsTenant(ctx, credential, w, "")
+type Deps struct {
+	TenantRepository      tenantstore.Repository
+	Clock                 func() time.Time
+	Organization          func() tracker.OrganizationID
+	RunDetailContext      func(context.Context) context.Context
+	RunDetailStore        func() attachment.DetailStore
+	GrantedAccessProjects func(context.Context, accessstore.Reader, tracker.OrganizationID, hubapi.APICredential, []accessstore.ProjectAccess) ([]accessstore.ProjectAccess, error)
+	RequestMetrics        func(context.Context) (*requestmetrics.Report, error)
 }
 
-func (s *Service) readDiagnosticsTenant(ctx context.Context, credential hubapi.APICredential, w operatortool.AnalyticsWindow, requested tracker.ProjectID) (diagnosticsReport, error) {
-	return s.diagnosticsTenantReport(ctx, credential, w, requested)
+type Service struct {
+	deps Deps
 }
 
-func (s *Service) diagnosticsTenantReport(ctx context.Context, credential hubapi.APICredential, w operatortool.AnalyticsWindow, requested tracker.ProjectID) (diagnosticsReport, error) {
-	if s.config.TenantRepository == nil {
-		return diagnosticsReport{}, hubapi.NativeWorkItemStorageUnavailable()
+func New(deps Deps) *Service {
+	return &Service{deps: deps}
+}
+
+func (s *Service) ReadCloudDiagnostics(ctx context.Context, credential hubapi.APICredential, w operatortool.AnalyticsWindow) (DiagnosticsReport, error) {
+	if s.deps.TenantRepository == nil {
+		return DiagnosticsReport{}, hubapi.NativeWorkItemStorageUnavailable()
 	}
-	ctx = s.runDetailContext(ctx)
+	return s.ReadDiagnosticsTenant(ctx, credential, w, "")
+}
+
+func (s *Service) ReadDiagnosticsTenant(ctx context.Context, credential hubapi.APICredential, w operatortool.AnalyticsWindow, requested tracker.ProjectID) (DiagnosticsReport, error) {
+	if s.deps.TenantRepository == nil {
+		return DiagnosticsReport{}, hubapi.NativeWorkItemStorageUnavailable()
+	}
+	if s.deps.RunDetailContext != nil {
+		ctx = s.deps.RunDetailContext(ctx)
+	}
 	var ids []tracker.ProjectID
 	var err error
 	projectPartial := false
@@ -44,11 +67,18 @@ func (s *Service) diagnosticsTenantReport(ctx context.Context, credential hubapi
 	if credential.HostedRole == "reporter" {
 		principal = (hubscope.NativeScope{Credential: credential}).Actor().PrincipalID
 		if principal == "" {
-			return diagnosticsReport{}, hubapi.NativeNotFound()
+			return DiagnosticsReport{}, hubapi.NativeNotFound()
 		}
 	}
 
-	organization := tracker.OrganizationID(s.appOrganizationID())
+	now := time.Now
+	if s.deps.Clock != nil {
+		now = s.deps.Clock
+	}
+	var organization tracker.OrganizationID
+	if s.deps.Organization != nil {
+		organization = s.deps.Organization()
+	}
 	var snapshot diagnosticstore.Snapshot
 	policies := []policystore.Revision{}
 	read := func(r tenantstore.Reader) error {
@@ -60,7 +90,7 @@ func (s *Service) diagnosticsTenantReport(ctx context.Context, credential hubapi
 		if !ok {
 			return hubapi.ErrProjectParticipants
 		}
-		projects, err := projectReader.ProjectAccessPage(ctx, projectAccessFilter(credential, requested, "", 100))
+		projects, err := projectReader.ProjectAccessPage(ctx, hubauth.ProjectFilter(hubscope.AuthCredential(credential), requested, "", 100))
 		if err != nil {
 			return err
 		}
@@ -68,9 +98,11 @@ func (s *Service) diagnosticsTenantReport(ctx context.Context, credential hubapi
 			projectPartial = true
 			projects = projects[:100]
 		}
-		projects, err = s.grantedAccessProjects(ctx, r, organization, credential, projects)
-		if err != nil {
-			return err
+		if s.deps.GrantedAccessProjects != nil {
+			projects, err = s.deps.GrantedAccessProjects(ctx, r, organization, credential, projects)
+			if err != nil {
+				return err
+			}
 		}
 		for _, project := range projects {
 			ids = append(ids, project.ProjectID)
@@ -78,19 +110,19 @@ func (s *Service) diagnosticsTenantReport(ctx context.Context, credential hubapi
 		if requested != "" && (len(ids) != 1 || ids[0] != requested) {
 			return operatortool.ErrAccessDenied
 		}
-		snapshot, err = reader.DiagnosticsSnapshot(ctx, ids, w.From, w.To, s.config.Clock().UTC(), principal)
+		snapshot, err = reader.DiagnosticsSnapshot(ctx, ids, w.From, w.To, now().UTC(), principal)
 		if err != nil {
 			return err
 		}
 		for _, project := range ids[:min(len(ids), diagnosticstore.ObjectLimit)] {
-			policy, err := r.ProjectPolicy(ctx, project)
+			policyRow, err := r.ProjectPolicy(ctx, project)
 			if errors.Is(err, corestore.ErrNotFound) {
 				continue
 			}
 			if err != nil {
 				return err
 			}
-			policies = append(policies, policy)
+			policies = append(policies, policyRow)
 		}
 		if len(ids) > diagnosticstore.ObjectLimit {
 			snapshot.Partial = true
@@ -98,22 +130,26 @@ func (s *Service) diagnosticsTenantReport(ctx context.Context, credential hubapi
 
 		return nil
 	}
-	if repository, ok := s.config.TenantRepository.(tenantstore.SnapshotRepository); ok {
+	if repository, ok := s.deps.TenantRepository.(tenantstore.SnapshotRepository); ok {
 		err = repository.ReadTenantSnapshot(ctx, organization, corestore.Serving, read)
 	} else {
-		err = s.config.TenantRepository.ReadTenant(ctx, organization, corestore.Serving, read)
+		err = s.deps.TenantRepository.ReadTenant(ctx, organization, corestore.Serving, read)
 	}
 	if err != nil {
-		return diagnosticsReport{}, err
+		return DiagnosticsReport{}, err
 	}
 	snapshot.Partial = snapshot.Partial || projectPartial
 	if projectPartial {
 		snapshot.ResidencePartial = true
 	}
-	report := projectTenantDiagnostics(snapshot, w)
-	content := eventstore.NewContent(s.runDetailStore())
+	report := ProjectTenantDiagnostics(snapshot, w)
+	var detailStore attachment.DetailStore
+	if s.deps.RunDetailStore != nil {
+		detailStore = s.deps.RunDetailStore()
+	}
+	content := eventstore.NewContent(detailStore)
 
-	attemptValues, attemptErrors := readDiagnosticObjects(snapshot.AttemptRecords, func(attempt diagnosticstore.Attempt) (tracker.NativeRunData, error) {
+	attemptValues, attemptErrors := reportdata.ReadObjects(snapshot.AttemptRecords, func(attempt diagnosticstore.Attempt) (tracker.NativeRunData, error) {
 		if attempt.Event.ID == "" {
 			return tracker.NativeRunData{}, artifact.ErrMissing
 		}
@@ -132,22 +168,22 @@ func (s *Service) diagnosticsTenantReport(ctx context.Context, credential hubapi
 			report.Partial = true
 			continue
 		} else if err != nil {
-			return diagnosticsReport{}, fmt.Errorf("read diagnostic attempt: %w", err)
+			return DiagnosticsReport{}, fmt.Errorf("read diagnostic attempt: %w", err)
 		}
 		valuesByAttempt[snapshot.AttemptRecords[index].ID] = value
 	}
-	planning, validation := populateTenantAttemptDiagnostics(&report, snapshot, valuesByAttempt, w)
-	failures := diagnosticNativeFailures(snapshot, valuesByAttempt, w)
-	failurePage := nativeFailureSignaturePage(groupNativeFailures(failures), 0, 100)
+	planning, validation := PopulateTenantAttemptDiagnostics(&report, snapshot, valuesByAttempt, w)
+	failures := DiagnosticNativeFailures(snapshot, valuesByAttempt, w)
+	failurePage := NativeFailureSignaturePage(GroupNativeFailures(failures), 0, 100)
 	report.Partial = report.Partial || failurePage.NextOffset != nil
 	refusalCount := 0
 	for _, failure := range failurePage.Items {
 		if reason, ok := strings.CutPrefix(failure.Signature, "landing refused: "); ok {
-			report.Refused = append(report.Refused, diagnosticsRefusal{Reason: reason, Count: failure.Count})
+			report.Refused = append(report.Refused, DiagnosticsRefusal{Reason: reason, Count: failure.Count})
 			refusalCount += failure.Count
 		}
 	}
-	slices.SortFunc(report.Refused, func(a, b diagnosticsRefusal) int { return strings.Compare(a.Reason, b.Reason) })
+	slices.SortFunc(report.Refused, func(a, b DiagnosticsRefusal) int { return strings.Compare(a.Reason, b.Reason) })
 	for index := range report.Coverage {
 		if report.Coverage[index].Source == "Landing refusal reason" && refusalCount > 0 {
 			report.Coverage[index].Observed = &refusalCount
@@ -161,7 +197,7 @@ func (s *Service) diagnosticsTenantReport(ctx context.Context, credential hubapi
 		}
 	}
 	missingDecision := snapshot.SchedulerPartial
-	skips := map[string]nativeAnalyticsSkip{}
+	skips := map[string]NativeAnalyticsSkip{}
 	decisions := []eventstore.Event{}
 	for _, event := range snapshot.Events {
 		if event.Type == "scheduler.decision" && event.RecordedAt.Before(w.To) {
@@ -169,7 +205,7 @@ func (s *Service) diagnosticsTenantReport(ctx context.Context, credential hubapi
 		}
 	}
 	readDecision := func(event eventstore.Event) (tracker.CollaborationEvent, error) { return content.Event(ctx, event) }
-	decisionValues, decisionErrors := readDiagnosticObjects(decisions, readDecision)
+	decisionValues, decisionErrors := reportdata.ReadObjects(decisions, readDecision)
 	decisionPayloads := make(map[string]tracker.CollaborationEvent, len(decisionValues))
 	for index, value := range decisionValues {
 		if decisionErrors[index] == nil {
@@ -190,7 +226,7 @@ func (s *Service) diagnosticsTenantReport(ctx context.Context, credential hubapi
 		queuedPriors[prior.ID] = true
 		priorObjects = append(priorObjects, prior)
 	}
-	priorValues, priorErrors := readDiagnosticObjects(priorObjects, readDecision)
+	priorValues, priorErrors := reportdata.ReadObjects(priorObjects, readDecision)
 	for index, value := range priorValues {
 		if priorErrors[index] == nil {
 			decisionPayloads[priorObjects[index].ID] = value
@@ -200,7 +236,7 @@ func (s *Service) diagnosticsTenantReport(ctx context.Context, credential hubapi
 		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, artifact.ErrMissing) {
 			report.Partial = true
 		} else if err != nil {
-			return diagnosticsReport{}, fmt.Errorf("read diagnostic scheduler event: %w", err)
+			return DiagnosticsReport{}, fmt.Errorf("read diagnostic scheduler event: %w", err)
 		}
 	}
 	for index, value := range decisionValues {
@@ -211,7 +247,7 @@ func (s *Service) diagnosticsTenantReport(ctx context.Context, credential hubapi
 			continue
 		}
 		if err != nil {
-			return diagnosticsReport{}, fmt.Errorf("read diagnostic scheduler event: %w", err)
+			return DiagnosticsReport{}, fmt.Errorf("read diagnostic scheduler event: %w", err)
 		}
 		if decision := value.Data.Decision; decision != nil {
 			switch decision.Outcome {
@@ -241,7 +277,7 @@ func (s *Service) diagnosticsTenantReport(ctx context.Context, credential hubapi
 			report.Partial = true
 			continue
 		}
-		if nativeAnalyticsCapacityInterval(previous.Data.Decision, value.Data.Decision, prior.RecordedAt, event.RecordedAt) {
+		if reportdata.CapacityInterval(previous.Data.Decision, value.Data.Decision, prior.RecordedAt, event.RecordedAt) {
 			queue++
 		}
 	}
@@ -269,7 +305,7 @@ func (s *Service) diagnosticsTenantReport(ctx context.Context, credential hubapi
 	for _, skip := range skips {
 		report.SkipReasons = append(report.SkipReasons, skip)
 	}
-	slices.SortFunc(report.SkipReasons, func(a, b nativeAnalyticsSkip) int {
+	slices.SortFunc(report.SkipReasons, func(a, b NativeAnalyticsSkip) int {
 		if c := strings.Compare(a.Source, b.Source); c != 0 {
 			return c
 		}
@@ -277,7 +313,7 @@ func (s *Service) diagnosticsTenantReport(ctx context.Context, credential hubapi
 	})
 	values := map[string]map[string]bool{}
 
-	policyValues, policyErrors := readDiagnosticObjects(policies, func(row policystore.Revision) (policy.Descriptor, error) { return content.ProjectPolicy(ctx, row) })
+	policyValues, policyErrors := reportdata.ReadObjects(policies, func(row policystore.Revision) (policy.Descriptor, error) { return content.ProjectPolicy(ctx, row) })
 	for index, descriptor := range policyValues {
 		err := policyErrors[index]
 		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, artifact.ErrMissing) {
@@ -285,7 +321,7 @@ func (s *Service) diagnosticsTenantReport(ctx context.Context, credential hubapi
 			continue
 		}
 		if err != nil {
-			return diagnosticsReport{}, err
+			return DiagnosticsReport{}, err
 		}
 		for name, value := range map[string]string{"Plan gate": strconv.FormatBool(descriptor.Gates.PlanEnabled), "Validator gate": strconv.FormatBool(descriptor.Gates.Validator), "Gate kind": descriptor.Gates.Kind, "Merge method": descriptor.Gates.MergeMethod} {
 			if values[name] == nil {
@@ -296,7 +332,7 @@ func (s *Service) diagnosticsTenantReport(ctx context.Context, credential hubapi
 	}
 
 	for _, name := range []string{"Plan gate", "Validator gate", "Gate kind", "Merge method"} {
-		row := diagnosticsConfiguration{Name: name}
+		row := DiagnosticsConfiguration{Name: name}
 		if len(values[name]) > 1 {
 			value := "Varies by project"
 			row.Value = &value
@@ -321,6 +357,8 @@ func (s *Service) diagnosticsTenantReport(ctx context.Context, credential hubapi
 		}
 		report.Configuration = append(report.Configuration, row)
 	}
-	report.Requests, err = s.diagnosticsRequestMetrics(ctx)
+	if s.deps.RequestMetrics != nil {
+		report.Requests, err = s.deps.RequestMetrics(ctx)
+	}
 	return report, err
 }
