@@ -92,6 +92,7 @@ func TestAuthorizeWorkerItemFenceCommentLeaseMatrix(t *testing.T) {
 
 	leasedItem := corestore.WorkItem{ID: 101, ProjectID: project, NativeID: "wi_leased", Revision: 3, EventSequence: 4}
 	siblingItem := corestore.WorkItem{ID: 102, ProjectID: project, NativeID: "wi_sibling", Revision: 2, EventSequence: 1}
+	freshItem := corestore.WorkItem{ID: 104, ProjectID: project, NativeID: "wi_fresh", Revision: 1, EventSequence: 0}
 	otherProjectItem := corestore.WorkItem{ID: 103, ProjectID: otherProject, NativeID: "wi_other_project", Revision: 1, EventSequence: 1}
 
 	baseScope := hubscope.NativeScope{
@@ -123,7 +124,7 @@ func TestAuthorizeWorkerItemFenceCommentLeaseMatrix(t *testing.T) {
 		}
 		return &stubCommentFenceWriter{
 			items: map[tracker.ProjectID]map[tracker.NativeWorkItemID]corestore.WorkItem{
-				project:      {leasedItem.NativeID: leasedItem, siblingItem.NativeID: siblingItem},
+				project:      {leasedItem.NativeID: leasedItem, siblingItem.NativeID: siblingItem, freshItem.NativeID: freshItem},
 				otherProject: {otherProjectItem.NativeID: otherProjectItem},
 			},
 			attempts:          map[int64]leasestore.Attempt{leasedItem.ID: {ID: "attempt_1", IssueID: leasedItem.ID}},
@@ -163,7 +164,7 @@ func TestAuthorizeWorkerItemFenceCommentLeaseMatrix(t *testing.T) {
 			name: "active fenced lease on target item allowed",
 			checkErr: func(t *testing.T, err error) {
 				if err != nil {
-					t.Fatalf("AuthorizeWorkerItemFence = %v, want nil", err)
+					t.Fatalf("AuthorizeAttachmentCommentLease = %v, want nil", err)
 				}
 			},
 		},
@@ -175,6 +176,18 @@ func TestAuthorizeWorkerItemFenceCommentLeaseMatrix(t *testing.T) {
 			checkErr: func(t *testing.T, err error) {
 				if !errors.Is(err, tracker.ErrStaleFencingToken) {
 					t.Fatalf("sibling item err = %v, want ErrStaleFencingToken", err)
+				}
+			},
+		},
+		{
+			name: "real lease used against another project item rejected",
+			mutate: func(_ *stubCommentFenceWriter, scope *hubscope.NativeScope, row *corestore.WorkItem, _ *tracker.Mutation) {
+				scope.Project = otherProject
+				*row = otherProjectItem
+			},
+			checkErr: func(t *testing.T, err error) {
+				if !errors.Is(err, tracker.ErrStaleFencingToken) {
+					t.Fatalf("cross-project real lease err = %v, want ErrStaleFencingToken", err)
 				}
 			},
 		},
@@ -267,6 +280,19 @@ func TestAuthorizeWorkerItemFenceCommentLeaseMatrix(t *testing.T) {
 			},
 		},
 		{
+			name: "leaseless comment on never-attempted unleased item rejected",
+			mutate: func(_ *stubCommentFenceWriter, _ *hubscope.NativeScope, row *corestore.WorkItem, cmd *tracker.Mutation) {
+				*row = freshItem
+				cmd.LeaseID = ""
+				cmd.FencingToken = 0
+			},
+			checkErr: func(t *testing.T, err error) {
+				if !errors.Is(err, tracker.ErrStaleFencingToken) {
+					t.Fatalf("leaseless comment on unleased item err = %v, want ErrStaleFencingToken", err)
+				}
+			},
+		},
+		{
 			name: "runner without collaborate permission rejected",
 			mutate: func(w *stubCommentFenceWriter, _ *hubscope.NativeScope, _ *corestore.WorkItem, _ *tracker.Mutation) {
 				identity := w.runners[string(leaseID)]
@@ -289,7 +315,7 @@ func TestAuthorizeWorkerItemFenceCommentLeaseMatrix(t *testing.T) {
 			if tc.mutate != nil {
 				tc.mutate(w, &scope, &row, &cmd)
 			}
-			err := records.AuthorizeWorkerItemFence(t.Context(), w, scope, row, cmd)
+			err := records.AuthorizeAttachmentCommentLease(t.Context(), w, scope, row, cmd)
 			tc.checkErr(t, err)
 		})
 	}

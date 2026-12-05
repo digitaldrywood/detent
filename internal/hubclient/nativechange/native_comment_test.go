@@ -355,6 +355,12 @@ func TestNativeExecutionLeaseScopedComment(t *testing.T) {
 	}); !errors.Is(err, runner.ErrExecutionAuthorityUnavailable) {
 		t.Fatalf("cross-item comment with leased item's fence = %v, want ErrExecutionAuthorityUnavailable", err)
 	}
+	if _, err := h.native.CreateComment(t.Context(), other.WorkItemID, tracker.CreateComment{
+		Mutation: tracker.Mutation{IdempotencyKey: "leaseless-other-comment"},
+		Body:     "Leaseless comment on unleased item",
+	}); !errors.Is(err, runner.ErrExecutionAuthorityUnavailable) {
+		t.Fatalf("leaseless comment on unleased item = %v, want ErrExecutionAuthorityUnavailable", err)
+	}
 	if _, err := h.native.CreateComment(t.Context(), activeLease.WorkItemID, tracker.CreateComment{
 		Mutation: tracker.Mutation{IdempotencyKey: "wrong-fence-comment", LeaseID: activeLease.ID, FencingToken: activeLease.FencingToken + 1},
 		Body:     "Wrong fencing token attempt",

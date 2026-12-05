@@ -669,6 +669,9 @@ func (s AttachmentRecords) AuthorizeWorkerItemFence(ctx context.Context, w tenan
 }
 
 func (s AttachmentRecords) AuthorizeAttachmentCommentLease(ctx context.Context, w tenantstore.Writer, scope hubscope.NativeScope, row corestore.WorkItem, command tracker.Mutation) error {
+	if command.LeaseID == "" || command.FencingToken <= 0 {
+		return tracker.ErrStaleFencingToken
+	}
 	current, err := w.LockWorkItem(ctx, scope.Project, row.NativeID)
 	if err != nil {
 		return err

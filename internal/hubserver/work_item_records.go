@@ -652,7 +652,7 @@ func (s *Service) runWorkItemRecordMutation(ctx context.Context, scope hubscope.
 			}
 			return nil, hubapi.NativePublicInvalid("Runner credentials cannot perform this work item mutation")
 		}
-		if !options.RequireLease || command.LeaseID != "" || command.FencingToken != 0 {
+		if comment || !options.RequireLease || command.LeaseID != "" || command.FencingToken != 0 {
 			if command.LeaseID == "" || command.FencingToken <= 0 {
 				return nil, tracker.ErrStaleFencingToken
 			}
@@ -1209,7 +1209,7 @@ func (s *Service) runWorkItemRecordMutation(ctx context.Context, scope hubscope.
 			}
 			if !plan.Existing {
 				if _, comment := input.(tracker.CreateComment); comment && scope.Credential.Scope == hubapi.APIScopeWorker {
-					if err := s.authorizeWorkerItemFence(ctx, w, scope, plan.Current, command); err != nil {
+					if err := s.authorizeAttachmentCommentLease(ctx, w, scope, plan.Current, command); err != nil {
 						return err
 					}
 				}

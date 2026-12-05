@@ -723,11 +723,9 @@ func TestNativeWorkerMutationsRequireCurrentItemFence(t *testing.T) {
 	})
 	t.Run("worker on item without attempts or lease", func(t *testing.T) {
 		freshPath := f.base + "/work-items/" + string(fresh.WorkItemID)
-		response := performHubAPIRequest(t, f.service, http.MethodPost, freshPath+"/comments", worker, tracker.CreateComment{Mutation: tracker.Mutation{IdempotencyKey: "fresh-comment"}, Body: "pre-attempt note"})
-		requireNativeStatus(t, response, http.StatusOK)
-		var comment tracker.NativeComment
-		decodeHubResponse(t, response, &comment)
-		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPatch, freshPath+"/comments/"+comment.ID, worker, tracker.UpdateComment{Mutation: tracker.Mutation{IdempotencyKey: "fresh-comment-edit"}, ExpectedRevision: comment.Revision, Body: "edited pre-attempt note"}), http.StatusOK)
+		if status, code := nativeResponseCode(t, performHubAPIRequest(t, f.service, http.MethodPost, freshPath+"/comments", worker, tracker.CreateComment{Mutation: tracker.Mutation{IdempotencyKey: "fresh-worker-comment"}, Body: "unfenced worker note"})); status != http.StatusConflict || code != "stale_fencing_token" {
+			t.Fatalf("unfenced worker comment on unleased item: status=%d code=%s, want %d stale_fencing_token", status, code, http.StatusConflict)
+		}
 		title := "Pre-attempt edit"
 		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPatch, freshPath, worker, tracker.UpdateIssue{Mutation: tracker.Mutation{IdempotencyKey: "fresh-edit"}, ExpectedRevision: fresh.Revision, Title: &title}), http.StatusOK)
 		if err := f.service.referenceCloudAttachmentCommand(t.Context(), workerScope, attachmentID, attachment.SourceReference{WorkItemID: string(fresh.WorkItemID)}, tracker.Mutation{}); err != nil {
