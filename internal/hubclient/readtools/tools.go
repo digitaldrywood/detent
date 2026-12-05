@@ -15,7 +15,12 @@ type Reader interface {
 }
 type Authority interface{ Validate(context.Context) error }
 
-func Tools(reader Reader, host Authority, now func() time.Time, evidence runner.AgentTool, attach func(context.Context, json.RawMessage) (runner.AgentToolResult, error)) ([]runner.AgentTool, runner.AgentToolHandler) {
+type ScopedTool struct {
+	Tool   runner.AgentTool
+	Handle func(context.Context, json.RawMessage) (runner.AgentToolResult, error)
+}
+
+func Tools(reader Reader, host Authority, now func() time.Time, scoped ...ScopedTool) ([]runner.AgentTool, runner.AgentToolHandler) {
 	var tools []runner.AgentTool
 	definitions := append(operatortool.WorkReadCatalog(), operatortool.ChangeCatalog()...)
 	definitions = append(definitions, operatortool.AttachmentCatalog()...)
@@ -43,7 +48,14 @@ func Tools(reader Reader, host Authority, now func() time.Time, evidence runner.
 			tools = append(tools, runner.AgentTool{Name: definition.Name, Description: definition.Description, InputSchema: definition.InputSchema})
 		}
 	}
-	tools = append(tools, evidence)
+	scopedHandlers := make(map[string]func(context.Context, json.RawMessage) (runner.AgentToolResult, error), len(scoped))
+	for _, item := range scoped {
+		if item.Tool.Name == "" || item.Handle == nil {
+			continue
+		}
+		tools = append(tools, item.Tool)
+		scopedHandlers[item.Tool.Name] = item.Handle
+	}
 	return tools, func(ctx context.Context, call runner.AgentToolCall) (runner.AgentToolResult, error) {
 		if call.Name == operatortool.RunnerProjectDiagnostics {
 			result, err := reader.ReadAgentTool(ctx, call, now())
@@ -55,8 +67,8 @@ func Tools(reader Reader, host Authority, now func() time.Time, evidence runner.
 		if err := host.Validate(ctx); err != nil {
 			return runner.AgentToolResult{Content: "Native execution authority is unavailable"}, err
 		}
-		if call.Name == "attach_evidence" {
-			return attach(ctx, call.Arguments)
+		if handle, ok := scopedHandlers[call.Name]; ok {
+			return handle(ctx, call.Arguments)
 		}
 		result, err := reader.ReadAgentTool(ctx, call, now())
 		if err != nil {
