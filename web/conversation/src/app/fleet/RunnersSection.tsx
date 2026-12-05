@@ -16,7 +16,7 @@ import { useRunnerSuggestions } from "./runnerSuggestions.ts";
 import { cn } from "../../lib/utils.ts";
 import { useAccountApi, useAccountBootstrap } from "../account/context.ts";
 import { useResource } from "../account/useResource.ts";
-import { SettingsPageContainer, SettingsRow, SettingsSection } from "../settings/settingsLayout.tsx";
+import { SETTINGS_HEADER_LINK_CLASSNAME, SettingsPageContainer, SettingsRow, SettingsSearchTarget, SettingsSection } from "../settings/settingsLayout.tsx";
 import {
   EnrollRunnerDialog,
   INSTALL_DETENT_COMMAND,
@@ -36,15 +36,9 @@ function SpritePoolMemberRow({ member, projects }: {
   readonly projects: readonly RunnerProject[];
 }): React.ReactElement {
   const badge = spriteStatusBadge(undefined, member);
-  const dotTone = badge.variant === "success"
-    ? "bg-success"
-    : badge.variant === "warning"
-      ? "bg-warning"
-      : badge.variant === "error"
-        ? "bg-error"
-        : badge.variant === "info"
-          ? "bg-info"
-          : "bg-muted-foreground";
+  const dotTone = badge.variant === "success" || badge.variant === "warning" || badge.variant === "error" || badge.variant === "info"
+    ? badge.variant
+    : "muted";
   const projectLabel = member.allocation_project_id
     ? projects.find((project) => project.id === member.allocation_project_id)?.name ?? "Unavailable project"
     : "Organization pool";
@@ -59,9 +53,7 @@ function SpritePoolMemberRow({ member, projects }: {
           : "Pool member";
   return <article data-testid="sprite-member-row" className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-3 px-4 py-3 @[48rem]/runner-list:grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)_minmax(0,1.4fr)_minmax(0,1fr)_7rem] @[48rem]/runner-list:gap-4">
     <div className="flex min-w-0 items-start gap-2.5">
-      <span role="img" aria-label={badge.label} title={badge.label} className="mt-1.5 inline-flex shrink-0 items-center">
-        <span aria-hidden="true" className={cn("size-2 shrink-0 rounded-full", dotTone)} />
-      </span>
+      <RunnerStatusDot status={{ label: badge.label, tone: dotTone }} className="mt-1.5" />
       <div className="min-w-0 space-y-1">
         <div className="flex flex-wrap items-center gap-1.5">
           <h3 className="truncate text-sm font-medium" title={member.name}>{member.name}</h3>
@@ -142,7 +134,7 @@ export function RunnersSectionView({
     <a
       href={tokenHref}
       onClick={openSpritesToken}
-      className="inline-flex items-center gap-1 rounded-sm text-xs text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+      className={SETTINGS_HEADER_LINK_CLASSNAME}
     >
       Sprites token <ArrowRightIcon aria-hidden="true" className="size-3.5" />
     </a>
@@ -182,71 +174,62 @@ export function RunnersSectionView({
           </MenuPopup>
         </Menu>}
       </header>
-      {totalRunnerCount === 0 ? (
-        <div id="settings-runners" className="space-y-6">
+      <SettingsSearchTarget id="settings-runners" className="space-y-6">
+        {totalRunnerCount === 0 ? (
           <div className="flex flex-col items-start gap-4 rounded-xl border border-border/60 bg-card/40 p-6">
             <p className="text-sm">No runners yet. Add a runner manually or let Luna help you set one up.</p>
           </div>
-          <SettingsSection
-            id="settings-sprites"
-            data-testid="fly-sprites-section"
-            title={<><span>Fly Sprites</span><Badge variant="secondary" size="sm" className="tabular-nums">0</Badge></>}
-            icon={<CloudIcon className="size-3.5" />}
-            headerAction={spritesHeaderAction}
-            variant="plain"
-          >
-            <div className="overflow-hidden rounded-xl border border-border/60 bg-card/40 divide-y divide-border/50">
-              <p className="px-4 py-4 text-[13px] text-muted-foreground">No Fly Sprites running yet.</p>
-              {spritePools?.(false)}
-            </div>
-          </SettingsSection>
-        </div>
-      ) : (
-        <div id="settings-runners" className="space-y-6">
-          <nav aria-label="Filter runners" className="flex w-fit max-w-full rounded-lg border border-border/60 bg-muted/40 p-1 text-xs">
-            {([[false, "All " + totalRunnerCount], [true, "Needs attention " + attentionCount]] as const).map(([only, label]) => (
-              <a key={label} href={filterUrl(only)} aria-current={attentionOnly === only ? "true" : undefined} onClick={(event) => selectAttentionFilter(event, only)} className={cn("rounded-md px-3 py-1.5 outline-none focus-visible:ring-2 focus-visible:ring-ring", attentionOnly === only ? "bg-background text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground")}>{label}</a>
-            ))}
-          </nav>
-          <SettingsSection
-            id="settings-local-runners"
-            data-testid="local-runners-section"
-            title={<><span>Local runners</span><Badge variant="secondary" size="sm" className="tabular-nums">{attentionOnly ? visibleLocalRunners.length : localRunners.length}</Badge></>}
-            icon={<ServerIcon className="size-3.5" />}
-            variant="plain"
-          >
-            <div className="@container/runner-list overflow-hidden rounded-xl border border-border/60 bg-card/40">
-              {visibleLocalRunners.length > 0 ? (
-                <div aria-hidden="true" className="hidden grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)_minmax(0,1.4fr)_minmax(0,1fr)_7rem] gap-4 border-b border-border/50 px-4 py-3 text-xs text-muted-foreground @[48rem]/runner-list:grid"><span>Runner</span><span>Version</span><span>Total slots</span><span>Projects</span><span /></div>
-              ) : null}
-              <div className="divide-y divide-border/50">
-                {visibleLocalRunners.map((runner) => <HostCard key={runner.id} runner={runner} now={now} projects={projects} onOpen={() => onOpenRunner?.(runner)} {...(fleet.editable !== false && onRemoveRunner ? { onRemove: () => { setRunnerToRemove(runner); } } : {})} />)}
-                {visibleLocalRunners.length === 0 ? <p className="px-4 py-6 text-[13px] text-muted-foreground">{attentionOnly ? "No local runners need attention." : "No local runners enrolled. Add a runner manually or with Luna."}</p> : null}
+        ) : (
+          <>
+            <nav aria-label="Filter runners" className="flex w-fit max-w-full rounded-lg border border-border/60 bg-muted/40 p-1 text-xs">
+              {([[false, "All " + totalRunnerCount], [true, "Needs attention " + attentionCount]] as const).map(([only, label]) => (
+                <a key={label} href={filterUrl(only)} aria-current={attentionOnly === only ? "true" : undefined} onClick={(event) => selectAttentionFilter(event, only)} className={cn("rounded-md px-3 py-1.5 outline-none focus-visible:ring-2 focus-visible:ring-ring", attentionOnly === only ? "bg-background text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground")}>{label}</a>
+              ))}
+            </nav>
+            <SettingsSection
+              id="settings-local-runners"
+              data-testid="local-runners-section"
+              title={<><span>Local runners</span><Badge variant="secondary" size="sm" className="tabular-nums">{attentionOnly ? visibleLocalRunners.length : localRunners.length}</Badge></>}
+              icon={<ServerIcon className="size-3.5" />}
+              variant="plain"
+            >
+              <div className="@container/runner-list overflow-hidden rounded-xl border border-border/60 bg-card/40">
+                {visibleLocalRunners.length > 0 ? (
+                  <div aria-hidden="true" className="hidden grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)_minmax(0,1.4fr)_minmax(0,1fr)_7rem] gap-4 border-b border-border/50 px-4 py-3 text-xs text-muted-foreground @[48rem]/runner-list:grid"><span>Runner</span><span>Version</span><span>Total slots</span><span>Projects</span><span /></div>
+                ) : null}
+                <div className="divide-y divide-border/50">
+                  {visibleLocalRunners.map((runner) => <HostCard key={runner.id} runner={runner} now={now} projects={projects} onOpen={() => onOpenRunner?.(runner)} {...(fleet.editable !== false && onRemoveRunner ? { onRemove: () => { setRunnerToRemove(runner); } } : {})} />)}
+                  {visibleLocalRunners.length === 0 ? <p className="px-4 py-6 text-[13px] text-muted-foreground">{attentionOnly ? "No local runners need attention." : "No local runners enrolled. Add a runner manually or with Luna."}</p> : null}
+                </div>
               </div>
-            </div>
-          </SettingsSection>
-          <SettingsSection
-            id="settings-sprites"
-            data-testid="fly-sprites-section"
-            title={<><span>Fly Sprites</span><Badge variant="secondary" size="sm" className="tabular-nums">{attentionOnly ? visibleSpriteCount : totalSpriteCount}</Badge></>}
-            icon={<CloudIcon className="size-3.5" />}
-            headerAction={spritesHeaderAction}
-            variant="plain"
-          >
-            <div className="@container/runner-list overflow-hidden rounded-xl border border-border/60 bg-card/40">
-              {visibleSpriteCount > 0 ? (
-                <div aria-hidden="true" className="hidden grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)_minmax(0,1.4fr)_minmax(0,1fr)_7rem] gap-4 border-b border-border/50 px-4 py-3 text-xs text-muted-foreground @[48rem]/runner-list:grid"><span>Sprite</span><span>Version</span><span>Total slots</span><span>Projects</span><span /></div>
+            </SettingsSection>
+          </>
+        )}
+        <SettingsSection
+          id="settings-sprites"
+          data-testid="fly-sprites-section"
+          title={<><span>Fly Sprites</span><Badge variant="secondary" size="sm" className="tabular-nums">{totalRunnerCount === 0 ? 0 : attentionOnly ? visibleSpriteCount : totalSpriteCount}</Badge></>}
+          icon={<CloudIcon className="size-3.5" />}
+          headerAction={spritesHeaderAction}
+          variant="plain"
+        >
+          <div className="@container/runner-list overflow-hidden rounded-xl border border-border/60 bg-card/40">
+            {totalRunnerCount > 0 && visibleSpriteCount > 0 ? (
+              <div aria-hidden="true" className="hidden grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)_minmax(0,1.4fr)_minmax(0,1fr)_7rem] gap-4 border-b border-border/50 px-4 py-3 text-xs text-muted-foreground @[48rem]/runner-list:grid"><span>Sprite</span><span>Version</span><span>Total slots</span><span>Projects</span><span /></div>
+            ) : null}
+            <div className="divide-y divide-border/50">
+              {visibleSpriteEntries.map(({ runner, member }) => <HostCard key={runner.id} runner={runner} now={now} projects={projects} spriteMember={member} onOpen={() => onOpenRunner?.(runner)} {...(fleet.editable !== false && onRemoveRunner ? { onRemove: () => { setRunnerToRemove(runner); } } : {})} />)}
+              {visibleUnenrolledSprites.map((member) => <SpritePoolMemberRow key={member.name} member={member} projects={projects} />)}
+              {totalRunnerCount === 0 ? (
+                <p className="px-4 py-4 text-[13px] text-muted-foreground">No Fly Sprites running yet.</p>
+              ) : visibleSpriteCount === 0 && (!attentionOnly || spritePoolAttentionCount === 0) ? (
+                <p className="px-4 py-6 text-[13px] text-muted-foreground">{attentionOnly ? "No Fly Sprites need attention." : "No Fly Sprites running yet."}</p>
               ) : null}
-              <div className="divide-y divide-border/50">
-                {visibleSpriteEntries.map(({ runner, member }) => <HostCard key={runner.id} runner={runner} now={now} projects={projects} spriteMember={member} onOpen={() => onOpenRunner?.(runner)} {...(fleet.editable !== false && onRemoveRunner ? { onRemove: () => { setRunnerToRemove(runner); } } : {})} />)}
-                {visibleUnenrolledSprites.map((member) => <SpritePoolMemberRow key={member.name} member={member} projects={projects} />)}
-                {visibleSpriteCount === 0 && (!attentionOnly || spritePoolAttentionCount === 0) ? <p className="px-4 py-6 text-[13px] text-muted-foreground">{attentionOnly ? "No Fly Sprites need attention." : "No Fly Sprites running yet."}</p> : null}
-                {spritePools?.(attentionOnly)}
-              </div>
+              {spritePools?.(totalRunnerCount === 0 ? false : attentionOnly)}
             </div>
-          </SettingsSection>
-        </div>
-      )}
+          </div>
+        </SettingsSection>
+      </SettingsSearchTarget>
       {enrollments.length === 0 ? null : (
         <SettingsSection id="settings-enrollments" title="Waiting to connect" icon={<ServerIcon className="size-3.5" />} headerAction={<span className="text-xs text-muted-foreground">Created in this session</span>}>
           <PendingEnrollments enrollments={enrollments} onRenew={onEnroll} />
@@ -369,8 +352,7 @@ export function RunnersSettings({ runnerId, onNavigate, onRunnerName }: { readon
           spritePoolMembers={spritePoolMembers}
           spritesTokenHref={`${bootstrap?.base_path ?? basePath()}/settings/integrations#sprites`}
           onOpenSpritesToken={() => {
-            if (onNavigate) onNavigate("/settings/integrations#sprites");
-            else void navigate({ to: "/settings/integrations", hash: "sprites" });
+            void navigate({ to: "/settings/integrations", hash: "sprites" });
           }}
           spritePools={(attentionOnly) => bootstrap ? <SpritePoolCard compact projectId="" canManage={bootstrap.actor.can_manage} attentionOnly={attentionOnly} onAttentionChange={onPoolAttentionChange} onMembersChange={setSpritePoolMembers} /> : null}
           {...(canEnroll ? { onAssist: () => {
