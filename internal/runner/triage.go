@@ -69,7 +69,6 @@ func (r *Runner) runTriage(ctx context.Context, req RunRequest) (result RunResul
 	if err := r.agentPreflightError(resolved.Err, cleanup()); err != nil {
 		return result, err
 	}
-	workflow.Config.Agent = workflow.Config.EffectiveModelSelection().SessionAgent(workflow.Config.Agent, resolved.Selection.Level)
 	model = agentselect.EffectiveModel("", resolved.Model, agentselect.DefaultModelForSelection(runtime.router, role, selection))
 	provider, tier, effort := agentselect.AgentTurnIdentityOptions(backendConfig)
 	if resolved.Effort != "" {

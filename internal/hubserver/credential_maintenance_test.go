@@ -789,9 +789,9 @@ func testMaintenanceLockOrder(t *testing.T) {
 				case "slug":
 					path, body = base+"/slug", map[string]string{"slug": "maintenance-changed", "expected_slug": "local-organization"}
 				case "organization model":
-					path, body = base+"/model-selection", cloudModelSelectionRequest{Mutation: tracker.Mutation{IdempotencyKey: "raced-model"}, ExpectedRevision: tracker.Revision(models.Revision), Selection: &config.ModelSelection{NormalModel: new("maintenance-model")}}
+					path, body = base+"/model-selection", cloudModelSelectionRequest{Mutation: tracker.Mutation{IdempotencyKey: "raced-model"}, ExpectedRevision: tracker.Revision(models.Revision), Selection: &config.ModelSelection{Stages: map[string]config.ModelSelectionStage{"code": {Model: new("maintenance-model")}}}}
 				case "project model":
-					path, body = base+"/projects/"+f.project+"/model-selection", cloudModelSelectionRequest{Mutation: tracker.Mutation{IdempotencyKey: "raced-model"}, ExpectedRevision: tracker.Revision(projectRevision), Selection: &config.ModelSelection{NormalModel: new("maintenance-project-model")}}
+					path, body = base+"/projects/"+f.project+"/model-selection", cloudModelSelectionRequest{Mutation: tracker.Mutation{IdempotencyKey: "raced-model"}, ExpectedRevision: tracker.Revision(projectRevision), Selection: &config.ModelSelection{Stages: map[string]config.ModelSelectionStage{"code": {Model: new("maintenance-project-model")}}}}
 				case "thread FK":
 					method, path, body = http.MethodPost, base+"/threads", teamThreadInput{Scope: "general", Title: "Maintenance FK control", Key: "maintenance-thread"}
 				}
@@ -1002,7 +1002,7 @@ func testMaintenanceLockOrder(t *testing.T) {
 							t.Fatal("model receipt replay changed response")
 						}
 						changed := body.(cloudModelSelectionRequest)
-						changed.Selection = &config.ModelSelection{NormalModel: new("conflicting-model")}
+						changed.Selection = &config.ModelSelection{Stages: map[string]config.ModelSelectionStage{"code": {Model: new("conflicting-model")}}}
 						requireNativeStatus(t, maintenanceHTTP(t.Context(), normal, f, "positive", method, path, bearer, account, changed), http.StatusConflict)
 						stale := body.(cloudModelSelectionRequest)
 						stale.IdempotencyKey += "-stale"
@@ -1397,7 +1397,7 @@ func testMaintenanceModelRevisionFence(t *testing.T, f *browserHostedFixture, pa
 		return nil
 	}}
 	s.config.TenantRepository, s.config.AccessRepository = repository, repository
-	input := cloudModelSelectionRequest{Mutation: tracker.Mutation{IdempotencyKey: "shared-revision-fence"}, ExpectedRevision: tracker.Revision(projectBefore), Selection: &config.ModelSelection{NormalModel: new("fenced-project-model")}}
+	input := cloudModelSelectionRequest{Mutation: tracker.Mutation{IdempotencyKey: "shared-revision-fence"}, ExpectedRevision: tracker.Revision(projectBefore), Selection: &config.ModelSelection{Stages: map[string]config.ModelSelectionStage{"code": {Model: new("fenced-project-model")}}}}
 	result := make(chan *httptest.ResponseRecorder, 1)
 	wg.Add(1)
 	go func() {
@@ -1417,7 +1417,7 @@ func testMaintenanceModelRevisionFence(t *testing.T, f *browserHostedFixture, pa
 	response := f.setupRequest(t, freshAccount, http.MethodGet, organizationPath, nil)
 	requireNativeStatus(t, response, http.StatusOK)
 	decodeHubResponse(t, response, &before)
-	changed := cloudModelSelectionRequest{Mutation: tracker.Mutation{IdempotencyKey: "organization-between-project-phases"}, ExpectedRevision: before.Revision, Selection: &config.ModelSelection{NormalModel: new("new-shared-model")}}
+	changed := cloudModelSelectionRequest{Mutation: tracker.Mutation{IdempotencyKey: "organization-between-project-phases"}, ExpectedRevision: before.Revision, Selection: &config.ModelSelection{Stages: map[string]config.ModelSelectionStage{"code": {Model: new("new-shared-model")}}}}
 	requireNativeStatus(t, maintenanceHTTP(t.Context(), peer, f, "organization-fence", http.MethodPut, organizationPath, "", freshAccount, changed), http.StatusOK)
 	resume.release()
 	requireNativeStatus(t, <-result, http.StatusConflict)

@@ -530,7 +530,8 @@ func TestRunnerLocalBackendSignIn(t *testing.T) {
 		{
 			name: "effective model selection without a local route",
 			effective: workflowconfig.ResolveCloudModelSelection(workflowconfig.ModelSelection{}, workflowconfig.ModelSelection{
-				BackendKinds: &[]string{workflowconfig.AgentBackendClaudeCode},
+				Enabled: new(true),
+				Stages:  map[string]workflowconfig.ModelSelectionStage{"code": {Backend: new(workflowconfig.AgentBackendClaudeCode), Model: new("claude-fable-5-2")}},
 			}),
 		},
 	} {
@@ -572,8 +573,8 @@ agents:
 					t.Fatal(err)
 				}
 				selection := loaded.Config.EffectiveModelSelection()
-				if selection.BackendKinds == nil || !slices.Equal(*selection.BackendKinds, []string{workflowconfig.AgentBackendClaudeCode}) {
-					t.Fatalf("effective backend kinds = %v, want Claude Code", selection.BackendKinds)
+				if selection.Stages["code"].Backend == nil || *selection.Stages["code"].Backend != workflowconfig.AgentBackendClaudeCode {
+					t.Fatalf("effective stage backend = %v, want Claude Code", selection.Stages["code"].Backend)
 				}
 			}
 			var probed []string

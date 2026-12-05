@@ -36,7 +36,7 @@ func TestCloudModelSelection(t *testing.T) {
 	api(t, "viewer", http.MethodGet, project, nil, http.StatusOK)
 	var initial projectsettings.ModelSelection
 	hubfixture.Decode(t, api(t, "owner", http.MethodGet, org, nil, http.StatusOK), &initial)
-	if initial.Effective.Model("normal") != "gpt-6.1-sol" || initial.Effective.Model("complex") != "gpt-6-astra" || *initial.Effective.Levels["complex"].Model != "normal" || *initial.Effective.Stages["plan"].Effort != "low" || *initial.Effective.Stages["validator"].Effort != "medium" {
+	if initial.Effective.Stages["code"].Model == nil || *initial.Effective.Stages["code"].Model != "gpt-6.1-sol" || initial.Effective.Stages["plan"].Model == nil || *initial.Effective.Stages["plan"].Model != "gpt-6-astra" || *initial.Effective.Stages["plan"].Effort != "low" || *initial.Effective.Stages["validator"].Effort != "medium" {
 		t.Fatalf("migration default = %+v", initial.Effective)
 	}
 	for _, test := range []struct {
@@ -49,10 +49,10 @@ func TestCloudModelSelection(t *testing.T) {
 		{"invalid org rejected", org, "owner", &config.ModelSelection{Enabled: new(true)}, http.StatusUnprocessableEntity},
 		{"organization default", org, "owner", func() *config.ModelSelection {
 			p := *initial.Selection
-			p.NormalModel = new("organization-model")
+			p.Stages = map[string]config.ModelSelectionStage{"code": {Model: new("organization-model"), Effort: new("high")}}
 			return &p
 		}(), http.StatusOK},
-		{"partial project override", project, "owner", &config.ModelSelection{NormalModel: new("project-model")}, http.StatusOK},
+		{"partial project override", project, "owner", &config.ModelSelection{Stages: map[string]config.ModelSelectionStage{"code": {Model: new("project-model")}}}, http.StatusOK},
 		{"remove override", project, "owner", nil, http.StatusOK},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -82,7 +82,7 @@ func TestCloudModelSelection(t *testing.T) {
 				ModelSelection config.ModelSelection `json:"model_selection"`
 			}
 			hubfixture.Decode(t, api(t, "owner", http.MethodGet, h.Base, nil, http.StatusOK), &delivered)
-			if delivered.ModelSelection.Model("normal") != want || delivered.ModelSelection.Stages["plan"].Effort == nil || *delivered.ModelSelection.Stages["plan"].Effort != "low" {
+			if delivered.ModelSelection.Stages["code"].Model == nil || *delivered.ModelSelection.Stages["code"].Model != want || delivered.ModelSelection.Stages["plan"].Effort == nil || *delivered.ModelSelection.Stages["plan"].Effort != "low" {
 				t.Fatalf("runner delivery = %+v", delivered.ModelSelection)
 			}
 			api(t, "owner", http.MethodPut, test.path, body, http.StatusOK)
@@ -124,7 +124,7 @@ func TestSelfHostedModelSelection(t *testing.T) {
 	}
 	initial := read(t, org, f.Hub.AdminToken())
 	selection := *initial.Selection
-	selection.NormalModel = new("organization-model")
+	selection.Stages["code"] = config.ModelSelectionStage{Model: new("organization-model"), Effort: new("high")}
 	request := orgsettings.ModelRequest{ExpectedRevision: initial.Revision, Selection: &selection}
 	request.IdempotencyKey = "organization-default"
 	worker := modelSelectionTestCredential(t, f.Hub, f.Organization(), "worker")
@@ -147,14 +147,14 @@ func TestSelfHostedModelSelection(t *testing.T) {
 			}
 		})
 	}
-	if saved := read(t, org, f.Hub.AdminToken()); saved.Revision != initial.Revision+1 || saved.Effective.Model("normal") != "organization-model" {
+	if saved := read(t, org, f.Hub.AdminToken()); saved.Revision != initial.Revision+1 || saved.Effective.Stages["code"].Model == nil || *saved.Effective.Stages["code"].Model != "organization-model" {
 		t.Fatalf("organization default = %+v", saved)
 	}
 	for _, test := range []struct {
 		name, model string
 		selection   *config.ModelSelection
 	}{
-		{"override", "project-model", &config.ModelSelection{NormalModel: new("project-model")}},
+		{"override", "project-model", &config.ModelSelection{Stages: map[string]config.ModelSelectionStage{"code": {Model: new("project-model")}}}},
 		{"inherit", "organization-model", nil},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -172,7 +172,7 @@ func TestSelfHostedModelSelection(t *testing.T) {
 					ModelSelection config.ModelSelection `json:"model_selection"`
 				}
 				hubfixture.Decode(t, response, &delivered)
-				if delivered.ModelSelection.Model("normal") != project.model || delivered.ModelSelection.Stages["plan"].Effort == nil || delivered.ModelSelection.Stages["validator"].Effort == nil || *delivered.ModelSelection.Stages["plan"].Effort != "low" || *delivered.ModelSelection.Stages["validator"].Effort != "medium" {
+				if delivered.ModelSelection.Stages["code"].Model == nil || *delivered.ModelSelection.Stages["code"].Model != project.model || delivered.ModelSelection.Stages["plan"].Effort == nil || delivered.ModelSelection.Stages["validator"].Effort == nil || *delivered.ModelSelection.Stages["plan"].Effort != "low" || *delivered.ModelSelection.Stages["validator"].Effort != "medium" {
 					t.Fatalf("runner selection = %+v", delivered.ModelSelection)
 				}
 			}

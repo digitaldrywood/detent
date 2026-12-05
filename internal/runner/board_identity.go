@@ -1,7 +1,6 @@
 package runner
 
 import (
-	"slices"
 	"strings"
 	"time"
 
@@ -63,7 +62,7 @@ func (r *BoardIdentityResolver) IdentityForRole(issue connector.Issue, role stri
 		}
 		policy := cfg.EffectiveModelSelection()
 		var selected agentselect.Selection
-		if policy.Active() && policy.BackendKinds != nil && slices.Contains(*policy.BackendKinds, backend.Kind) {
+		if agentselect.ModelSelectionAppliesToBackend(policy, role, backend.Kind) {
 			selected = agentselect.ConfiguredAutomaticSelection(issue, baseModel, role, cfg, backend)
 		} else {
 			// Preview configured candidates only; dispatch validates against the

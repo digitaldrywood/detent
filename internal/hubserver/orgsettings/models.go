@@ -52,17 +52,19 @@ func (s *Service) ModelsFromRecord(ctx context.Context, organization tracker.Org
 }
 
 func ModelDefaults() config.ModelSelection {
-	selection := config.SolFirstModelSelection()
-	selection.Preset = nil
-	selection.NormalModel = new("gpt-6.1-sol")
-	selection.Levels = map[string]config.ModelSelectionDefaults{
-		"normal":       {Model: new("normal"), Effort: new("high")},
-		"complex":      {Model: new("normal"), Effort: new("high")},
-		"very_complex": {Model: new("complex"), Effort: new("medium")},
+	return config.ModelSelection{
+		Enabled: new(true),
+		Stages: map[string]config.ModelSelectionStage{
+			"plan":           {Model: new("gpt-6-astra"), Effort: new("low")},
+			"code":           {Model: new("gpt-6.1-sol"), Effort: new("high")},
+			"rework":         {Model: new("gpt-6.1-sol"), Effort: new("high")},
+			"merge":          {Model: new("gpt-6.1-sol"), Effort: new("high")},
+			"review":         {Effort: new("high")},
+			"validator":      {Model: new("gpt-6-astra"), Effort: new("medium")},
+			"routine":        {Model: new("gpt-6.1-sol"), Effort: new("high")},
+			"security_audit": {Model: new("gpt-6.1-sol"), Effort: new("high")},
+		},
 	}
-	selection.Stages["plan"] = config.ModelSelectionStage{IssueComplexity: new(false), Model: new("complex"), Effort: new("low")}
-	selection.Stages["validator"] = config.ModelSelectionStage{IssueComplexity: new(false), Model: new("complex"), Effort: new("medium")}
-	return selection
 }
 
 func (s *Service) UpdateModels(ctx context.Context, scope hubapi.Scope, operation string, request ModelRequest) (json.RawMessage, error) {

@@ -164,7 +164,7 @@ func stageBackendSelection[B any](set BackendSet[B], role string) (dispatchctl.R
 	}
 	stageModel := ""
 	if stage.Model != nil {
-		stageModel = set.ModelSelection.Model(strings.TrimSpace(*stage.Model))
+		stageModel = strings.TrimSpace(*stage.Model)
 	}
 	if backend, ok := set.Backends[target]; ok {
 		if cfg, ok := set.BackendConfigs[target]; ok {
