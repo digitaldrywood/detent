@@ -603,4 +603,16 @@ describe("the Enroll dialog", () => {
     expect(screen.getByText("Quick host is connected")).toBeTruthy();
     expect(onConnected).toHaveBeenCalledWith(expect.objectContaining({ id: "rnr_quick", name: "Quick host" }));
   });
+
+  it("includes Antigravity alongside Claude Code and Codex in manual Sprite setup instructions", async () => {
+    await mountDialog(["project_build"], false, [], undefined, true, "v1.2.3");
+    fireEvent.click(screen.getByLabelText("A Fly Sprite"));
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "sprite-alpha" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create command" }));
+    const instructions = await screen.findByRole("list", { name: "Sprite setup instructions" });
+    expect(instructions.textContent).toContain("sprite console -o preview -s sprite-alpha");
+    expect(instructions.textContent).toContain("claude auth login");
+    expect(instructions.textContent).toContain("codex login --device-auth");
+    expect(instructions.textContent).toContain("agy");
+  });
 });

@@ -11,6 +11,7 @@ type BackendSignIn struct {
 	ID     string `json:"id"`
 	Kind   string `json:"kind"`
 	Status string `json:"status"`
+	Home   string `json:"home,omitempty"`
 }
 
 const (
@@ -19,7 +20,26 @@ const (
 	BackendSignInUnknown = "unknown"
 	MaxBackendSignIns    = 64
 	MaxBackendIDBytes    = 256
+	MaxBackendHomeBytes  = 1024
 )
+
+func AntigravityLoginCommand(home string) string {
+	home = strings.TrimSpace(home)
+	if home == "" {
+		return "agy"
+	}
+	return "HOME=" + shellQuoteArg(home) + " agy"
+}
+
+func shellQuoteArg(value string) string {
+	for _, r := range value {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || strings.ContainsRune("._/:@%+=-", r) {
+			continue
+		}
+		return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'"
+	}
+	return value
+}
 
 // LocalChecks contains only observed outcomes, never command output or credentials.
 // The Hub stamps ObservedAt when an authenticated runner reports these for a project.
@@ -94,6 +114,9 @@ func (c LocalChecks) Validate() error {
 			}
 		default:
 			return errors.New("invalid sign-in backend kind")
+		}
+		if len(result.Home) > MaxBackendHomeBytes || strings.ContainsAny(result.Home, "\r\n\x00") || (result.Home != "" && result.Kind != "antigravity") {
+			return errors.New("invalid sign-in backend home")
 		}
 		seen[result.ID] = true
 	}

@@ -40,6 +40,7 @@ type SpritePoolCommand struct {
 
 type SpritePoolMember struct {
 	Name                string            `json:"name"`
+	Organization        string            `json:"organization,omitempty"`
 	AllocationProjectID tracker.ProjectID `json:"allocation_project_id,omitempty"`
 	State               string            `json:"state"`
 	BootstrapLog        string            `json:"bootstrap_log"`
@@ -617,12 +618,21 @@ func (s *SpriteService) DescribeSpritePoolMembers(ctx context.Context, scope hub
 			continue
 		}
 		if member.AllocationProjectID != "" {
-			if member.WaitingFor = spriteLoginSteps(checks, observed, runner.Problems, member.AllocationProjectID); len(member.WaitingFor) > 0 {
+			if loginSteps := spriteLoginSteps(checks, observed, runner.Problems, member.AllocationProjectID); len(loginSteps) > 0 {
+				member.WaitingFor = append(loginSteps, spriteSigningSteps(runner.Problems, member.AllocationProjectID)...)
 				member.Status = "awaiting_login"
 				continue
 			}
 			if !checks.WorkReady() {
+				member.WaitingFor = spriteSigningSteps(runner.Problems, member.AllocationProjectID)
 				member.Status = "awaiting_setup"
+				continue
+			}
+			member.WaitingFor = spriteSigningSteps(runner.Problems, member.AllocationProjectID)
+		} else {
+			member.WaitingFor = spriteProblemSteps(runner.Problems)
+			if slices.ContainsFunc(member.WaitingFor, func(step SpriteLoginStep) bool { return step.Check == "provider" || step.Check == "github" }) {
+				member.Status = "awaiting_login"
 				continue
 			}
 		}
@@ -633,6 +643,8 @@ func (s *SpriteService) DescribeSpritePoolMembers(ctx context.Context, scope hub
 	}
 	return nil
 }
+
+const spriteGitHubLoginCommand = "gh auth login --hostname github.com --git-protocol https"
 
 func spriteLoginSteps(checks runnerauth.LocalChecks, observed bool, problems []runnerauth.Problem, project tracker.ProjectID) []SpriteLoginStep {
 	var steps []SpriteLoginStep
@@ -649,6 +661,8 @@ func spriteLoginSteps(checks runnerauth.LocalChecks, observed bool, problems []r
 					steps = append(steps, SpriteLoginStep{Check: "provider", Command: "codex login --device-auth"})
 				case "claude_code", "claude-code":
 					steps = append(steps, SpriteLoginStep{Check: "provider", Command: "claude auth login"})
+				case "antigravity":
+					steps = append(steps, SpriteLoginStep{Check: "provider", Command: "agy"})
 				}
 			}
 		}
@@ -657,8 +671,35 @@ func spriteLoginSteps(checks runnerauth.LocalChecks, observed bool, problems []r
 		}
 	}
 	if !observed || checks.Checkout != "passed" {
-		steps = append(steps, SpriteLoginStep{Check: "github", Command: "gh auth login"}, SpriteLoginStep{Check: "github", Command: "gh auth setup-git"})
+		steps = append(steps, SpriteLoginStep{Check: "github", Command: spriteGitHubLoginCommand}, SpriteLoginStep{Check: "github", Command: "gh auth setup-git"})
 	}
+	return steps
+}
+
+func spriteSigningSteps(problems []runnerauth.Problem, project tracker.ProjectID) []SpriteLoginStep {
+	for _, problem := range problems {
+		if problem.Code == "settings_invalid" && problem.Check == "commit_signing" && (project == "" || problem.ProjectID == "" || problem.ProjectID == string(project)) {
+			return []SpriteLoginStep{{Check: "commit_signing"}}
+		}
+	}
+	return nil
+}
+
+func spriteProblemSteps(problems []runnerauth.Problem) []SpriteLoginStep {
+	var steps []SpriteLoginStep
+	needsGitHub := false
+	for _, problem := range problems {
+		if problem.Message == "not signed in" && problem.FixCommand != "" && !slices.ContainsFunc(steps, func(step SpriteLoginStep) bool { return step.Command == problem.FixCommand }) {
+			steps = append(steps, SpriteLoginStep{Check: "provider", Command: problem.FixCommand})
+		}
+		if problem.Code == "checkout_missing" {
+			needsGitHub = true
+		}
+	}
+	if needsGitHub {
+		steps = append(steps, SpriteLoginStep{Check: "github", Command: spriteGitHubLoginCommand}, SpriteLoginStep{Check: "github", Command: "gh auth setup-git"})
+	}
+	steps = append(steps, spriteSigningSteps(problems, "")...)
 	return steps
 }
 
@@ -724,7 +765,7 @@ func (s *SpriteService) ReadSpritePoolSnapshot(ctx context.Context, scope hubsco
 				return err
 			}
 			for _, item := range rows {
-				view.Members = append(view.Members, SpritePoolMember{Name: item.Name, AllocationProjectID: tracker.ProjectID(item.AllocationProjectID), State: item.State, BootstrapLog: item.BootstrapLog, EnrollmentID: item.EnrollmentID, RunnerID: item.RunnerID, IdleSince: item.IdleSince})
+				view.Members = append(view.Members, SpritePoolMember{Name: item.Name, Organization: item.ProviderOrganization, AllocationProjectID: tracker.ProjectID(item.AllocationProjectID), State: item.State, BootstrapLog: item.BootstrapLog, EnrollmentID: item.EnrollmentID, RunnerID: item.RunnerID, IdleSince: item.IdleSince})
 			}
 		}
 		return nil
