@@ -78,6 +78,12 @@ func probeRunnerIsolation(ctx context.Context, cfg globalconfig.Config) (isolati
 				}
 				if err != nil && (policy.Tier == isolation.NativeTrusted || policy.Tier == tier) {
 					p := backendReadinessProblem(key, backend.Kind, policy.Tier, runtime.GOOS, err)
+					if backend.Kind == workflowconfig.AgentBackendAntigravity && p.Code == "backend_missing" && p.Message == "not signed in" {
+						if home := strings.TrimSpace(backend.AntigravityOptions().Home); home != "" {
+							p.FixCommand = runnerauth.AntigravityLoginCommand(home)
+							p.FixHint = "Run this command on this runner to sign in, then wait for its next heartbeat."
+						}
+					}
 					p.ProjectID = configured.ID
 					problems = append(problems, p)
 				}

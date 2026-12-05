@@ -1,0 +1,230 @@
+import { ChevronDownIcon } from "lucide-react";
+import React from "react";
+
+import { Badge } from "../../components/ui/badge.tsx";
+import { Popover, PopoverPopup, PopoverTrigger } from "../../components/ui/popover.tsx";
+import type { FleetRunner, SpritePool } from "../../contracts/account.ts";
+import { CopyableCommand, shellArgument } from "./EnrollRunner.tsx";
+
+export const SPRITE_SIGNING_GUIDE_URL =
+  "https://github.com/digitaldrywood/detent/blob/main/docs/sprite-runners.md#7-prepare-git-access-and-the-project-checkout";
+export const SPRITE_GITHUB_LOGIN_COMMAND =
+  "gh auth login --hostname github.com --git-protocol https";
+export const SPRITE_GITHUB_SETUP_GIT_COMMAND = "gh auth setup-git";
+
+export interface SpriteSetupCommand {
+  readonly id: string;
+  readonly category: "provider" | "github";
+  readonly label: string;
+  readonly command: string;
+  readonly detail?: string;
+}
+
+export interface SpriteSetupPlan {
+  readonly name: string;
+  readonly organization?: string;
+  readonly consoleCommand: string;
+  readonly insideSpriteCommands: readonly SpriteSetupCommand[];
+  readonly needsCommitSigning: boolean;
+  readonly commitSigningHint?: string;
+}
+
+export function spriteConsoleCommand(name: string, organization?: string): string {
+  const trimmedOrganization = organization?.trim() ?? "";
+  const orgArg = trimmedOrganization
+    ? shellArgument(trimmedOrganization)
+    : '"${SPRITE_ORG:?Set SPRITE_ORG to your Fly organization}"';
+  return `sprite console -o ${orgArg} -s ${shellArgument(name)}`;
+}
+
+function isProviderSignInProblem(problem: NonNullable<FleetRunner["problems"]>[number]): boolean {
+  return problem.code === "backend_missing" && (
+    problem.check === "provider sign-in" || problem.message === "not signed in"
+  );
+}
+
+export function spriteSetupPlanFromRunner(runner: FleetRunner): SpriteSetupPlan | null {
+  if (!runner.sprite) return null;
+  const commands: SpriteSetupCommand[] = [];
+  const seen = new Set<string>();
+  const addCommand = (entry: SpriteSetupCommand): void => {
+    if (!entry.command || seen.has(entry.command)) return;
+    seen.add(entry.command);
+    commands.push(entry);
+  };
+
+  let needsGitHub = false;
+  let needsCommitSigning = false;
+  let commitSigningHint: string | undefined;
+
+  for (const problem of runner.problems ?? []) {
+    if (isProviderSignInProblem(problem) && problem.fix_command) {
+      addCommand({
+        id: `provider:${problem.subject ?? ""}:${problem.fix_command}`,
+        category: "provider",
+        label: problem.subject ? `Provider sign-in (${problem.subject})` : "Provider sign-in",
+        command: problem.fix_command,
+      });
+      continue;
+    }
+    if (problem.code === "backend_missing" && problem.fix_command) {
+      addCommand({
+        id: `provider-cli:${problem.subject ?? ""}:${problem.fix_command}`,
+        category: "provider",
+        label: problem.subject ? `Provider CLI missing (${problem.subject})` : "Provider CLI missing",
+        command: problem.fix_command,
+        detail: "Executable missing on this Sprite — install the CLI instead of signing in.",
+      });
+      continue;
+    }
+    if (problem.code === "checkout_missing") {
+      needsGitHub = true;
+      continue;
+    }
+    if (problem.code === "settings_invalid" && problem.check === "commit_signing") {
+      needsCommitSigning = true;
+      commitSigningHint = problem.fix_hint || commitSigningHint;
+    }
+  }
+
+  for (const checkout of Object.values(runner.project_checkouts ?? {})) {
+    if ((checkout.status === "missing" || checkout.status === "setup_failed") && checkout.fix_command?.includes("gh auth")) {
+      needsGitHub = true;
+    }
+  }
+
+  if (needsGitHub) {
+    addCommand({
+      id: "github:login",
+      category: "github",
+      label: "GitHub authentication",
+      command: SPRITE_GITHUB_LOGIN_COMMAND,
+    });
+    addCommand({
+      id: "github:setup-git",
+      category: "github",
+      label: "GitHub Git credential helper",
+      command: SPRITE_GITHUB_SETUP_GIT_COMMAND,
+    });
+  }
+
+  if (commands.length === 0 && !needsCommitSigning) return null;
+
+  return {
+    name: runner.sprite.name,
+    ...(runner.sprite.organization ? { organization: runner.sprite.organization } : {}),
+    consoleCommand: spriteConsoleCommand(runner.sprite.name, runner.sprite.organization),
+    insideSpriteCommands: commands,
+    needsCommitSigning,
+    ...(commitSigningHint ? { commitSigningHint } : {}),
+  };
+}
+
+export function spriteSetupPlanFromPoolMember(
+  member: typeof SpritePool.Type["members"][number],
+  fallbackOrganization?: string,
+): SpriteSetupPlan | null {
+  if (!member.waiting_for?.length) return null;
+  const organization = member.organization || fallbackOrganization;
+  const commands: SpriteSetupCommand[] = [];
+  const seen = new Set<string>();
+  let needsCommitSigning = false;
+
+  for (const step of member.waiting_for) {
+    if (step.check === "commit_signing") {
+      needsCommitSigning = true;
+      continue;
+    }
+    if (!step.command || seen.has(step.command)) continue;
+    seen.add(step.command);
+    commands.push({
+      id: `${step.check}:${step.command}`,
+      category: step.check === "github" ? "github" : "provider",
+      label: step.check === "github" ? "GitHub" : "Provider sign-in",
+      command: step.command,
+    });
+  }
+
+  if (commands.length === 0 && !needsCommitSigning) return null;
+
+  return {
+    name: member.name,
+    ...(organization ? { organization } : {}),
+    consoleCommand: spriteConsoleCommand(member.name, organization),
+    insideSpriteCommands: commands,
+    needsCommitSigning,
+  };
+}
+
+export function SpriteSetupActions({
+  plan,
+  compact = false,
+}: {
+  readonly plan: SpriteSetupPlan;
+  readonly compact?: boolean;
+}): React.ReactElement {
+  return (
+    <div data-testid="sprite-setup-actions" className={compact ? "space-y-3 text-xs" : "space-y-3 rounded-lg border border-border/60 bg-card/40 p-3 text-xs"}>
+      <div className="space-y-1.5">
+        <p className="font-medium text-foreground">Run on your Mac</p>
+        <p className="text-muted-foreground">Open this Sprite’s console:</p>
+        <CopyableCommand value={plan.consoleCommand} label={`console command for ${plan.name}`} />
+      </div>
+      <div className="space-y-2">
+        <p className="font-medium text-foreground">Run inside the Sprite</p>
+        {plan.insideSpriteCommands.map((step) => (
+          <div key={step.id} className="space-y-1">
+            <p className="text-muted-foreground">{step.label}</p>
+            {step.detail ? <p className="text-muted-foreground">{step.detail}</p> : null}
+            <CopyableCommand value={step.command} label={`${step.label} for ${plan.name}`} />
+          </div>
+        ))}
+        {plan.needsCommitSigning ? (
+          <div data-testid="sprite-commit-signing-guidance" className="space-y-1.5 rounded-md border border-warning/30 bg-warning/8 p-2.5">
+            <p className="font-medium text-foreground">Commit signing unavailable</p>
+            <p className="text-muted-foreground">
+              {plan.commitSigningHint || "Configure a per-runner Git author and an SSH or GPG signing key usable without pinentry inside this Sprite, then restart detent-runner."}
+            </p>
+            <p className="text-muted-foreground">
+              Keep one signing identity per runner; never copy host private keys.{" "}
+              <a
+                className="text-primary underline underline-offset-2"
+                href={SPRITE_SIGNING_GUIDE_URL}
+                rel="noreferrer"
+                target="_blank"
+              >
+                Commit signing setup guide
+              </a>
+            </p>
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+export function SpriteAttentionBadge({ runner }: { readonly runner: FleetRunner }): React.ReactElement | null {
+  const plan = spriteSetupPlanFromRunner(runner);
+  if (!plan) return null;
+  return (
+    <Popover>
+      <PopoverTrigger
+        render={
+          <button
+            type="button"
+            aria-label={`Needs attention commands for ${runner.display_name}`}
+            className="inline-flex cursor-pointer items-center rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <Badge variant="warning" size="sm">
+              Needs attention
+              <ChevronDownIcon aria-hidden="true" className="size-3" />
+            </Badge>
+          </button>
+        }
+      />
+      <PopoverPopup width="lg" align="start" padding="compact">
+        <SpriteSetupActions plan={plan} compact />
+      </PopoverPopup>
+    </Popover>
+  );
+}

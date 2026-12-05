@@ -12,6 +12,7 @@ import type { SpritePoolMember } from "../fleet/runnerPresentation.ts";
 import { AccountError } from "./api.ts";
 import { useAccountApi, useAccountBootstrap } from "./context.ts";
 import { useResource } from "./useResource.ts";
+import { SpriteSetupActions, spriteSetupPlanFromPoolMember } from "../fleet/SpriteSetupActions.tsx";
 
 export function SpritePoolCard({ projectId, canManage, compact = false, attentionOnly = false, onAttentionChange, onMembersChange }: {
   readonly projectId: string;
@@ -115,11 +116,15 @@ export function SpritePoolCard({ projectId, canManage, compact = false, attentio
         {readOnly ? null : <Button type="submit" size="sm" disabled={pending || pool.loading}>{pending ? "Saving…" : "Save pool"}</Button>}
       </form> : null}
       <Button type="button" size="sm" variant="outline" disabled={pending || pool.loading} onClick={() => void reload()}>{forbidden && pool.value === undefined ? "Retry" : "Reload pool"}</Button>
-      {visibleMembers.map((member) => <div key={member.name} className="space-y-1 rounded-md border border-border p-3 text-sm">
-        <p className="break-all font-medium">{member.name} · {member.state}</p>
-        {member.runner_id === "" ? <p className="text-xs text-muted-foreground">Runner has not enrolled.</p> : <p className="text-xs text-muted-foreground">Enrolled; work readiness follows runner health, provider setup and project policy.</p>}
-        <details><summary className="cursor-pointer text-xs">Last bootstrap log</summary><pre className="mt-2 whitespace-pre-wrap break-words text-xs">{member.bootstrap_log || "No bootstrap progress recorded."}</pre></details>
-      </div>)}
+      {visibleMembers.map((member) => {
+        const setupPlan = spriteSetupPlanFromPoolMember(member, token.value?.organization_slug);
+        return <div key={member.name} className="space-y-2 rounded-md border border-border p-3 text-sm">
+          <p className="break-all font-medium">{member.name} · {member.state}</p>
+          {member.runner_id === "" ? <p className="text-xs text-muted-foreground">Runner has not enrolled.</p> : <p className="text-xs text-muted-foreground">Enrolled; work readiness follows runner health, provider setup and project policy.</p>}
+          {setupPlan ? <SpriteSetupActions plan={setupPlan} compact /> : null}
+          <details><summary className="cursor-pointer text-xs">Last bootstrap log</summary><pre className="mt-2 whitespace-pre-wrap break-words text-xs">{member.bootstrap_log || "No bootstrap progress recorded."}</pre></details>
+        </div>;
+      })}
       </>}
     </div>;
   if (!compact) return <SettingsRow title={title} description="The Hub creates fresh runners as queued work needs them and deletes idle members above the minimum. Set the maximum to zero to disable provisioning." status={status}>{content}</SettingsRow>;

@@ -2,7 +2,7 @@ import React from "react";
 
 import { Alert, AlertDescription, AlertTitle } from "../../components/ui/alert.tsx";
 import { Button } from "../../components/ui/button.tsx";
-import { CopyableCommand } from "../fleet/EnrollRunner.tsx";
+import { SpriteSetupActions, spriteSetupPlanFromPoolMember } from "../fleet/SpriteSetupActions.tsx";
 import { SettingsRow } from "../settings/settingsLayout.tsx";
 import { AccountError } from "./api.ts";
 import { useAccountApi, useAccountBootstrap } from "./context.ts";
@@ -158,18 +158,18 @@ export function ProjectSpriteControls({ projectId, canManage }: {
         </Alert> : null}
         {current.allocation.managed && current.allocation.desired_count === 0 ? <p className="text-sm text-muted-foreground">Off: managed members finish active work and publish durable recovery before deletion. Draining members can still incur compute and storage charges. Retained checkpoints or other provider storage may continue to cost money after deletion; review them in Sprites.</p> : null}
         {active.some((member) => member.status === "provisioning") ? <p className="text-sm text-muted-foreground">Creating and enrolling fresh runners…</p> : null}
-        {members.map((member) => <div key={member.name} className="space-y-2 rounded-md border border-border p-3 text-sm">
-          <p className="break-all font-medium">{member.name} · {memberStatuses[member.status ?? member.state] ?? "Waiting for runner status"}</p>
-          {member.waiting_for?.length ? <div className="space-y-2">
-            <p>In {member.name}’s Sprite console, run these login commands. This member stays not ready until both provider and GitHub checks pass.</p>
-            {member.waiting_for.map((step) => <div key={`${step.check}:${step.command}`}>
-              <p className="text-xs text-muted-foreground">{step.check === "github" ? "GitHub" : "Provider"}</p>
-              <CopyableCommand value={step.command} label={`${step.check} login for ${member.name}`} />
-            </div>)}
-          </div> : null}
-          {member.status === "unreachable" || member.status === "awaiting_setup" ? <p className="text-xs text-muted-foreground">Review this runner in Providers &amp; runners and its bootstrap progress. Restore its connection or project setup, then reload Sprites.</p> : null}
-          <details><summary className="cursor-pointer text-xs">Bootstrap progress</summary><pre className="mt-2 whitespace-pre-wrap break-words text-xs">{member.bootstrap_log || "No bootstrap progress recorded."}</pre></details>
-        </div>)}
+        {members.map((member) => {
+          const setupPlan = spriteSetupPlanFromPoolMember(member, token.value?.organization_slug);
+          return <div key={member.name} className="space-y-2 rounded-md border border-border p-3 text-sm">
+            <p className="break-all font-medium">{member.name} · {memberStatuses[member.status ?? member.state] ?? "Waiting for runner status"}</p>
+            {setupPlan ? <div className="space-y-2">
+              {setupPlan.insideSpriteCommands.length > 0 ? <p>This member stays not ready until both provider and GitHub checks pass.</p> : null}
+              <SpriteSetupActions plan={setupPlan} compact />
+            </div> : null}
+            {member.status === "unreachable" || member.status === "awaiting_setup" ? <p className="text-xs text-muted-foreground">Review this runner in Providers &amp; runners and its bootstrap progress. Restore its connection or project setup, then reload Sprites.</p> : null}
+            <details><summary className="cursor-pointer text-xs">Bootstrap progress</summary><pre className="mt-2 whitespace-pre-wrap break-words text-xs">{member.bootstrap_log || "No bootstrap progress recorded."}</pre></details>
+          </div>;
+        })}
         <div className="space-y-3 rounded-md border border-border p-3 text-sm" data-testid="sprite-offload-metrics">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <p className="font-medium">Sprite offload metrics</p>

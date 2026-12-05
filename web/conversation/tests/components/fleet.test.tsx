@@ -1450,3 +1450,104 @@ describe("runner slot settings", () => {
     expect(JSON.parse(request.body as string)).toEqual({ expected_revision: 7, display_name: runner.display_name, tags: routing.tags, state: "draining", capacity_limit: 8, project_ids: routing.project_ids, project_capacity_limits: { prj_known: 4, prj_second: 0 }, project_ranks: routing.project_ranks, availability: routing.availability, isolation_tier: routing.isolation_tier, host_services: routing.host_services, idempotency_key: expect.any(String) });
   });
 });
+
+describe("Sprite setup and attention commands", () => {
+  const spriteAlpha = {
+    ...RUNNER,
+    id: "runner_sprite_alpha",
+    display_name: "sprite-alpha",
+    hostname: "sprite-alpha",
+    health: "needs_attention",
+    sprite: { name: "sprite-alpha", organization: "example-org-one", status: "running", can_wake: true, wake_failed: false },
+    problems: [
+      { code: "backend_missing", subject: "codex", check: "provider sign-in", message: "not signed in", fix_command: "codex login --device-auth", fix_hint: "Sign in on this runner.", first_seen: "2026-10-31T20:00:00Z" },
+      { code: "checkout_missing", project_id: "prj_known", message: "Cannot clone repository", fix_command: "gh auth login --hostname github.com --git-protocol https", fix_hint: "Authenticate GitHub.", first_seen: "2026-10-31T20:00:00Z" },
+      { code: "settings_invalid", check: "commit_signing", message: "Commit signing unavailable; runner commits are unsigned.", fix_hint: "Restore a signing key usable without pinentry; startup-unavailable signing requires a runner restart.", first_seen: "2026-10-31T20:00:00Z" },
+    ],
+  };
+
+  const spriteBeta = {
+    ...RUNNER,
+    id: "runner_sprite_beta",
+    display_name: "sprite-beta",
+    hostname: "sprite-beta",
+    health: "needs_attention",
+    sprite: { name: "sprite-beta", organization: "example-org-two", status: "running", can_wake: true, wake_failed: false },
+    problems: [
+      { code: "backend_missing", subject: "claude", check: "provider sign-in", message: "not signed in", fix_command: "claude auth login", fix_hint: "Sign in on this runner.", first_seen: "2026-10-31T20:00:00Z" },
+      { code: "backend_missing", subject: "antigravity", check: "provider sign-in", message: "not signed in", fix_command: "HOME=/var/tmp/detent-agy-home agy", fix_hint: "Run this command to sign in.", first_seen: "2026-10-31T20:00:00Z" },
+    ],
+  };
+
+  it("opens the Needs attention badge disclosure on HostCard with scoped Mac and Sprite commands for two organizations", async () => {
+    render(<RunnersList fleet={{ ...FLEET, runners: [spriteAlpha, spriteBeta] }} projects={PROJECTS} onOpenRunner={vi.fn()} />);
+    const cards = screen.getAllByTestId("host-card");
+    expect(cards).toHaveLength(2);
+    expect(screen.queryByText("sprite console -o example-org-one -s sprite-alpha")).toBeNull();
+
+    fireEvent.click(within(cards[0]!).getByRole("button", { name: "Needs attention commands for sprite-alpha" }));
+    const alphaActions = await screen.findByTestId("sprite-setup-actions");
+    expect(within(alphaActions).getByText("Run on your Mac")).toBeTruthy();
+    expect(within(alphaActions).getByText("Run inside the Sprite")).toBeTruthy();
+    expect(within(alphaActions).getByText("sprite console -o example-org-one -s sprite-alpha")).toBeTruthy();
+    expect(within(alphaActions).getByText("codex login --device-auth")).toBeTruthy();
+    expect(within(alphaActions).getByText("gh auth login --hostname github.com --git-protocol https")).toBeTruthy();
+    expect(within(alphaActions).getByText("gh auth setup-git")).toBeTruthy();
+    expect(within(alphaActions).getByTestId("sprite-commit-signing-guidance")).toBeTruthy();
+    expect(within(alphaActions).getByRole("link", { name: "Commit signing setup guide" }).getAttribute("href")).toContain("docs/sprite-runners.md");
+    expect(alphaActions.textContent).not.toContain("SPRITE_ORG");
+
+    fireEvent.click(within(cards[1]!).getByRole("button", { name: "Needs attention commands for sprite-beta" }));
+    const betaActions = await screen.findByTestId("sprite-setup-actions");
+    expect(within(betaActions).getByText("sprite console -o example-org-two -s sprite-beta")).toBeTruthy();
+    expect(within(betaActions).getByText("claude auth login")).toBeTruthy();
+    expect(within(betaActions).getByText("HOME=/var/tmp/detent-agy-home agy")).toBeTruthy();
+    expect(within(betaActions).queryByText("codex login --device-auth")).toBeNull();
+    expect(within(betaActions).queryByText("gh auth setup-git")).toBeNull();
+    expect(within(betaActions).queryByTestId("sprite-commit-signing-guidance")).toBeNull();
+  });
+
+  it("removes obsolete actions across readiness transitions and distinguishes missing credentials from missing executables", () => {
+    const { rerender } = render(<RunnerDetailPage runner={spriteAlpha} projects={PROJECTS} editable={false} onClose={vi.fn()} />);
+    const freshActions = within(screen.getByTestId("sprite-setup-actions"));
+    expect(freshActions.getByText("sprite console -o example-org-one -s sprite-alpha")).toBeTruthy();
+    expect(freshActions.getByText("codex login --device-auth")).toBeTruthy();
+    expect(freshActions.getByText("gh auth login --hostname github.com --git-protocol https")).toBeTruthy();
+    expect(freshActions.getByText("gh auth setup-git")).toBeTruthy();
+    expect(freshActions.getByTestId("sprite-commit-signing-guidance")).toBeTruthy();
+
+    // Partial sign-in: GitHub cleared, Codex still pending.
+    const partial = { ...spriteAlpha, problems: [spriteAlpha.problems[0]!] };
+    rerender(<RunnerDetailPage runner={partial} projects={PROJECTS} editable={false} onClose={vi.fn()} />);
+    const partialActions = within(screen.getByTestId("sprite-setup-actions"));
+    expect(partialActions.getByText("codex login --device-auth")).toBeTruthy();
+    expect(partialActions.queryByText("gh auth setup-git")).toBeNull();
+    expect(partialActions.queryByTestId("sprite-commit-signing-guidance")).toBeNull();
+
+    // Signing-only failure: Codex & GitHub cleared, only commit_signing remains.
+    const signingOnly = { ...spriteAlpha, problems: [spriteAlpha.problems[2]!] };
+    rerender(<RunnerDetailPage runner={signingOnly} projects={PROJECTS} editable={false} onClose={vi.fn()} />);
+    const signingActions = within(screen.getByTestId("sprite-setup-actions"));
+    expect(signingActions.getByText("sprite console -o example-org-one -s sprite-alpha")).toBeTruthy();
+    expect(signingActions.queryByText("codex login --device-auth")).toBeNull();
+    expect(signingActions.queryByText("gh auth setup-git")).toBeNull();
+    expect(signingActions.getByTestId("sprite-commit-signing-guidance")).toBeTruthy();
+
+    // Missing executable vs missing credentials distinction.
+    const missingCli = {
+      ...spriteAlpha,
+      problems: [{ code: "backend_missing", subject: "codex", check: "codex --version", message: "The backend prerequisite codex is missing from PATH.", fix_command: "npm install -g @openai/codex", fix_hint: "Install Codex CLI.", first_seen: "2026-10-31T20:00:00Z" }],
+    };
+    rerender(<RunnerDetailPage runner={missingCli} projects={PROJECTS} editable={false} onClose={vi.fn()} />);
+    expect(screen.getByText("Provider CLI missing")).toBeTruthy();
+    const missingCliActions = within(screen.getByTestId("sprite-setup-actions"));
+    expect(missingCliActions.getByText(/Executable missing on this Sprite/)).toBeTruthy();
+    expect(missingCliActions.getByText("npm install -g @openai/codex")).toBeTruthy();
+
+    // All readiness checks cleared: setup commands disappear.
+    const ready = { ...spriteAlpha, health: "healthy", problems: [] };
+    rerender(<RunnerDetailPage runner={ready} projects={PROJECTS} editable={false} onClose={vi.fn()} />);
+    expect(screen.queryByTestId("sprite-setup-actions")).toBeNull();
+    expect(screen.queryByText(/sprite console/)).toBeNull();
+  });
+});

@@ -506,4 +506,45 @@ describe("Sprite pool setup and attention", () => {
       }
     }
   });
+
+  it("shows scoped console, provider, GitHub and signing commands in the organization pool dialog and clears them when ready", async () => {
+    const members = [
+      {
+        ...member,
+        name: "sprite-alpha",
+        organization: "example-org-one",
+        status: "awaiting_login",
+        waiting_for: [
+          { check: "provider", command: "codex login --device-auth" },
+          { check: "github", command: "gh auth login --hostname github.com --git-protocol https" },
+          { check: "github", command: "gh auth setup-git" },
+        ],
+      },
+      {
+        ...member,
+        name: "sprite-beta",
+        organization: "example-org-two",
+        status: "ready",
+        waiting_for: [{ check: "commit_signing", command: "" }],
+      },
+      {
+        ...member,
+        name: "sprite-ready",
+        organization: "example-org-one",
+        status: "ready",
+        waiting_for: [],
+      },
+    ];
+    mountPool({ ...emptyPool, max_runners: 4, members }, true);
+    fireEvent.click(await screen.findByRole("button", { name: "Configure pool" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Organization Sprite pool" }));
+    expect(dialog.getByText("sprite console -o example-org-one -s sprite-alpha")).toBeDefined();
+    expect(dialog.getByText("codex login --device-auth")).toBeDefined();
+    expect(dialog.getByText("gh auth login --hostname github.com --git-protocol https")).toBeDefined();
+    expect(dialog.getByText("gh auth setup-git")).toBeDefined();
+    expect(dialog.getByText("sprite console -o example-org-two -s sprite-beta")).toBeDefined();
+    expect(dialog.getByTestId("sprite-commit-signing-guidance")).toBeDefined();
+    expect(dialog.queryByText(/sprite-ready.*sprite console/)).toBeNull();
+    expect(dialog.queryByText("sprite console -o example-org-one -s sprite-ready")).toBeNull();
+  });
 });

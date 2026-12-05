@@ -700,7 +700,7 @@ export const FleetRunner = Schema.Struct({
   can_edit_projects: Schema.optional(Schema.Boolean),
   can_convert_scope: Schema.optional(Schema.Boolean),
   machine_id: Schema.String,
-  sprite: Schema.optional(Schema.Struct({ name: Schema.String, status: Schema.String, can_wake: Schema.Boolean, wake_failed: Schema.Boolean })),
+  sprite: Schema.optional(Schema.Struct({ name: Schema.String, organization: Schema.optional(Schema.String), status: Schema.String, can_wake: Schema.Boolean, wake_failed: Schema.Boolean })),
   claim_refusal_reason: Schema.optional(Schema.String),
   id: Schema.String,
   display_name: Schema.String,
@@ -1027,6 +1027,7 @@ export const SpritePool = Schema.Struct({
   runner_setup_declared: Schema.optional(Schema.NullOr(Schema.Boolean)),
   members: Schema.Array(Schema.Struct({
     name: Schema.String,
+    organization: Schema.optional(Schema.String),
     allocation_project_id: Schema.optional(Schema.String),
     state: Schema.String,
     status: Schema.optional(Schema.String),
