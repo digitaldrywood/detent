@@ -2,11 +2,13 @@ package workspace
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -278,6 +280,108 @@ func TestScratchVolumeLifecycleCleanup(t *testing.T) {
 					t.Fatalf("sibling scratch volume affected by cleanup: %q, %v", data, err)
 				}
 			}
+		})
+	}
+}
+
+func TestDetachScratchVolumesVerifiesKernelMounts(t *testing.T) {
+	tests := []struct {
+		name           string
+		visibleOnCall  int
+		wantErr        error
+		wantDetaches   int
+		wantFailedMark bool
+	}{
+		{
+			name:          "retries when hdiutil info transiently omits active mount",
+			visibleOnCall: 2,
+			wantDetaches:  1,
+		},
+		{
+			name:           "fails closed and preserves backing image when mount stays active until deadline",
+			visibleOnCall:  0,
+			wantErr:        context.DeadlineExceeded,
+			wantFailedMark: true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			root, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			imagePath := filepath.Join(root, scratchVolumeImage)
+			mountPath := filepath.Join(root, scratchVolumeMount)
+			if err := os.WriteFile(imagePath, []byte("dmg"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(mountPath, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				if tc.wantErr != nil {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, 100*time.Millisecond)
+					defer cancel()
+				}
+				mounted := true
+				infoCalls := 0
+				detaches := 0
+				failed := make(map[string]struct{})
+				imageCmd := func(_ context.Context, plist []byte, args ...string) ([]byte, error) {
+					if len(args) == 0 {
+						if string(plist) == "present" {
+							return json.Marshal(map[string]any{
+								"images": []map[string]any{{
+									"image-path": imagePath,
+									"system-entities": []map[string]any{{
+										"dev-entry":   "/dev/disk99",
+										"mount-point": mountPath,
+									}},
+								}},
+							})
+						}
+						return []byte(`{"images":[]}`), nil
+					}
+					switch args[0] {
+					case "info":
+						infoCalls++
+						if tc.visibleOnCall > 0 && infoCalls >= tc.visibleOnCall && mounted {
+							return []byte("present"), nil
+						}
+						return []byte("empty"), nil
+					case "detach":
+						detaches++
+						mounted = false
+						return nil, nil
+					default:
+						t.Fatalf("unexpected hdiutil command %v", args)
+						return nil, nil
+					}
+				}
+				listMounts := func(string) ([]string, error) {
+					if mounted {
+						return []string{mountPath}, nil
+					}
+					return nil, nil
+				}
+				err := detachScratchVolumesWith(ctx, root, failed, imageCmd, listMounts)
+				if tc.wantErr != nil {
+					if !errors.Is(err, tc.wantErr) {
+						t.Fatalf("detachScratchVolumesWith() error = %v, want %v", err, tc.wantErr)
+					}
+				} else if err != nil {
+					t.Fatalf("detachScratchVolumesWith() unexpected error = %v", err)
+				}
+				if detaches != tc.wantDetaches {
+					t.Fatalf("detaches = %d, want %d", detaches, tc.wantDetaches)
+				}
+				_, markedFailed := failed[imagePath]
+				if markedFailed != tc.wantFailedMark {
+					t.Fatalf("failed[%s] = %t, want %t", imagePath, markedFailed, tc.wantFailedMark)
+				}
+			})
 		})
 	}
 }
