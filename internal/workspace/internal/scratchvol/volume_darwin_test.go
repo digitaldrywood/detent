@@ -1,0 +1,394 @@
+package scratchvol
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"golang.org/x/sys/unix"
+)
+
+func makeStatfsEntry(mountPoint, device string) unix.Statfs_t {
+	var entry unix.Statfs_t
+	copy(entry.Mntonname[:], mountPoint)
+	copy(entry.Mntfromname[:], device)
+	return entry
+}
+
+func TestListMounts(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownedMount := filepath.Join(root, "attempt-1", MountName)
+	unrelatedMount := filepath.Join(root, "other")
+
+	origLimit := mountTableLimit
+	origGet := getMountTable
+	t.Cleanup(func() {
+		mountTableLimit = origLimit
+		getMountTable = origGet
+	})
+
+	t.Run("concurrent unrelated mount does not report overflow", func(t *testing.T) {
+		mountTableLimit = 8
+		entries := []unix.Statfs_t{
+			makeStatfsEntry("/", "/dev/disk1s1"),
+			makeStatfsEntry(ownedMount, "/dev/disk9s1"),
+			makeStatfsEntry(unrelatedMount, "/dev/disk10s1"),
+		}
+		getMountTable = func(buf []unix.Statfs_t, _ int) (int, error) {
+			if buf == nil {
+				t.Fatal("listMounts should not make a separate count Getfsstat call")
+			}
+			n := copy(buf, entries)
+			return n, nil
+		}
+		got, overflow, err := listMounts(root)
+		if err != nil || overflow {
+			t.Fatalf("listMounts() = %+v, overflow=%t, err=%v; want no overflow and nil error", got, overflow, err)
+		}
+		if len(got) != 1 || got[0].Mount != ownedMount || got[0].Device != "/dev/disk9s1" {
+			t.Fatalf("listMounts() = %+v, want single match for %s on /dev/disk9s1", got, ownedMount)
+		}
+	})
+
+	t.Run("genuine overflow fails closed and preserves backing file", func(t *testing.T) {
+		scratchDir := filepath.Join(root, "attempt-overflow")
+		if err := os.MkdirAll(filepath.Join(scratchDir, MountName), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		imagePath := filepath.Join(scratchDir, ImageName)
+		if err := os.WriteFile(imagePath, []byte("backing"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		mountTableLimit = 2
+		getMountTable = func(buf []unix.Statfs_t, _ int) (int, error) {
+			buf[0] = makeStatfsEntry("/", "/dev/disk1s1")
+			buf[1] = makeStatfsEntry(filepath.Join(scratchDir, MountName), "/dev/disk11s1")
+			return len(buf), nil
+		}
+		origRun := RunImageCommand
+		t.Cleanup(func() { RunImageCommand = origRun })
+		RunImageCommand = func(_ context.Context, plist []byte, args ...string) ([]byte, error) {
+			if len(args) > 0 && args[0] == "info" {
+				return []byte("<plist/>"), nil
+			}
+			if len(args) == 0 && len(plist) > 0 {
+				return []byte(`{"images":[]}`), nil
+			}
+			t.Fatalf("unexpected RunImageCommand call: %v", args)
+			return nil, nil
+		}
+
+		err := Cleanup(t.Context(), root)
+		if err == nil || !strings.Contains(err.Error(), "mount table truncated") {
+			t.Fatalf("Cleanup() error = %v, want mount table truncated", err)
+		}
+		if _, statErr := os.Lstat(imagePath); statErr != nil {
+			t.Fatalf("overflow cleanup removed backing file: %v", statErr)
+		}
+	})
+}
+
+func TestCleanupFallbackOwnership(t *testing.T) {
+	tests := []struct {
+		name         string
+		hdiutilImage string
+		iokitOwners  map[string]string
+		iokitErr     error
+		wantDetach   bool
+		wantErr      bool
+		wantRemoved  bool
+	}{
+		{
+			name:         "foreign image reported by hdiutil is preserved",
+			hdiutilImage: "/tmp/other.dmg",
+			wantDetach:   false,
+			wantErr:      true,
+			wantRemoved:  false,
+		},
+		{
+			name:        "foreign image omitted by hdiutil is rejected via IOKit",
+			iokitOwners: map[string]string{"/dev/disk20s1": "/tmp/other.dmg"},
+			wantDetach:  false,
+			wantErr:     true,
+			wantRemoved: false,
+		},
+		{
+			name:        "uncertain device ownership is preserved",
+			iokitOwners: map[string]string{},
+			wantDetach:  false,
+			wantErr:     true,
+			wantRemoved: false,
+		},
+		{
+			name:        "IOKit lookup error preserves mount and backing file",
+			iokitErr:    errors.New("ioreg unavailable"),
+			wantDetach:  false,
+			wantErr:     true,
+			wantRemoved: false,
+		},
+		{
+			name:        "verified omitted image is detached and removed",
+			iokitOwners: nil,
+			wantDetach:  true,
+			wantErr:     false,
+			wantRemoved: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			root, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			scratchDir := filepath.Join(root, "attempt-1")
+			mountPoint := filepath.Join(scratchDir, MountName)
+			if err := os.MkdirAll(mountPoint, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			imagePath := filepath.Join(scratchDir, ImageName)
+			if err := os.WriteFile(imagePath, []byte("stale-or-owned"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			origLimit := mountTableLimit
+			origGet := getMountTable
+			origRun := RunImageCommand
+			origLookup := LookupDeviceImages
+			t.Cleanup(func() {
+				mountTableLimit = origLimit
+				getMountTable = origGet
+				RunImageCommand = origRun
+				LookupDeviceImages = origLookup
+			})
+
+			mountTableLimit = 8
+			getMountTable = func(buf []unix.Statfs_t, _ int) (int, error) {
+				buf[0] = makeStatfsEntry(mountPoint, "/dev/disk20s1")
+				return 1, nil
+			}
+
+			detached := false
+			RunImageCommand = func(_ context.Context, plist []byte, args ...string) ([]byte, error) {
+				if len(args) > 0 && args[0] == "info" {
+					return []byte("<plist/>"), nil
+				}
+				if len(args) == 0 && len(plist) > 0 {
+					images := []map[string]any{}
+					if tc.hdiutilImage != "" {
+						images = append(images, map[string]any{
+							"image-path": tc.hdiutilImage,
+							"system-entities": []map[string]any{
+								{"dev-entry": "/dev/disk20s1", "mount-point": mountPoint},
+							},
+						})
+					}
+					return json.Marshal(map[string]any{"images": images})
+				}
+				if len(args) > 0 && args[0] == "detach" {
+					detached = true
+					return nil, nil
+				}
+				t.Fatalf("unexpected RunImageCommand call: %v", args)
+				return nil, nil
+			}
+
+			LookupDeviceImages = func(context.Context) (map[string]string, error) {
+				if tc.iokitErr != nil {
+					return nil, tc.iokitErr
+				}
+				if tc.iokitOwners == nil {
+					return map[string]string{"/dev/disk20s1": imagePath}, nil
+				}
+				return tc.iokitOwners, nil
+			}
+
+			err = Cleanup(t.Context(), scratchDir)
+			if tc.wantErr && err == nil {
+				t.Fatal("Cleanup() = nil, want error")
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("Cleanup() = %v, want nil", err)
+			}
+			if detached != tc.wantDetach {
+				t.Fatalf("detached = %t, want %t", detached, tc.wantDetach)
+			}
+			_, statErr := os.Lstat(imagePath)
+			if tc.wantRemoved && !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("backing file stat = %v, want ErrNotExist", statErr)
+			}
+			if !tc.wantRemoved && statErr != nil {
+				t.Fatalf("backing file stat = %v, want preserved backing file", statErr)
+			}
+		})
+	}
+}
+
+func TestParseIOKitDeviceImages(t *testing.T) {
+	first := "/private/tmp/a/.detent-scratch.dmg"
+	second := "/private/tmp/b/other.dmg"
+	firstEncoded := base64.StdEncoding.EncodeToString([]byte(first + "\x00"))
+	secondEncoded := base64.StdEncoding.EncodeToString([]byte(second))
+	plist := []byte(`<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<array>
+	<dict>
+		<key>image-path</key>
+		<data>
+			` + firstEncoded[:12] + `
+			` + firstEncoded[12:] + `
+		</data>
+		<key>IORegistryEntryChildren</key>
+		<array>
+			<dict>
+				<key>BSD Name</key>
+				<string>disk12</string>
+				<key>IORegistryEntryChildren</key>
+				<array>
+					<dict>
+						<key>BSD Name</key>
+						<string>disk13s1</string>
+					</dict>
+				</array>
+			</dict>
+		</array>
+	</dict>
+	<dict>
+		<key>image-path</key>
+		<data>` + secondEncoded + `</data>
+		<key>IORegistryEntryChildren</key>
+		<array>
+			<dict>
+				<key>BSD Name</key>
+				<string>disk14s1</string>
+			</dict>
+		</array>
+	</dict>
+</array>
+</plist>`)
+
+	got, err := parseIOKitDeviceImages(plist)
+	if err != nil {
+		t.Fatalf("parseIOKitDeviceImages() error = %v", err)
+	}
+	if got["/dev/disk12"] != first || got["/dev/disk13s1"] != first || got["/dev/disk14s1"] != second {
+		t.Fatalf("parseIOKitDeviceImages() = %+v", got)
+	}
+}
+
+func TestDetachReconcilesAlreadyDetachedTarget(t *testing.T) {
+	tests := []struct {
+		name          string
+		stillMounted  bool
+		stillAttached bool
+		wantErr       bool
+		wantRemoved   bool
+	}{
+		{
+			name:        "already detached target reconciles cleanly after force-detach error",
+			wantErr:     false,
+			wantRemoved: true,
+		},
+		{
+			name:         "still mounted target fails closed and preserves backing file",
+			stillMounted: true,
+			wantErr:      true,
+			wantRemoved:  false,
+		},
+		{
+			name:          "still attached target fails closed and preserves backing file",
+			stillAttached: true,
+			wantErr:       true,
+			wantRemoved:   false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			root, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			scratchDir := filepath.Join(root, "attempt-1")
+			mountPoint := filepath.Join(scratchDir, MountName)
+			if err := os.MkdirAll(mountPoint, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			imagePath := filepath.Join(scratchDir, ImageName)
+			if err := os.WriteFile(imagePath, []byte("backing"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			origLimit := mountTableLimit
+			origGet := getMountTable
+			origRun := RunImageCommand
+			origLookup := LookupDeviceImages
+			t.Cleanup(func() {
+				mountTableLimit = origLimit
+				getMountTable = origGet
+				RunImageCommand = origRun
+				LookupDeviceImages = origLookup
+			})
+
+			mountTableLimit = 8
+			getMountTable = func(buf []unix.Statfs_t, _ int) (int, error) {
+				if tc.stillMounted {
+					buf[0] = makeStatfsEntry(mountPoint, "/dev/disk25s1")
+					return 1, nil
+				}
+				return 0, nil
+			}
+			LookupDeviceImages = func(context.Context) (map[string]string, error) {
+				if tc.stillAttached {
+					return map[string]string{"/dev/disk25": imagePath}, nil
+				}
+				return map[string]string{}, nil
+			}
+			RunImageCommand = func(_ context.Context, plist []byte, args ...string) ([]byte, error) {
+				if len(args) > 0 && args[0] == "info" {
+					return []byte("<plist/>"), nil
+				}
+				if len(args) == 0 && len(plist) > 0 {
+					return json.Marshal(map[string]any{
+						"images": []map[string]any{
+							{
+								"image-path": imagePath,
+								"system-entities": []map[string]any{
+									{"dev-entry": "/dev/disk25", "mount-point": mountPoint},
+								},
+							},
+						},
+					})
+				}
+				if len(args) > 0 && args[0] == "detach" {
+					return nil, errors.New("signal: terminated / exit status 3")
+				}
+				t.Fatalf("unexpected RunImageCommand call: %v", args)
+				return nil, nil
+			}
+
+			err = Cleanup(t.Context(), scratchDir)
+			if tc.wantErr && err == nil {
+				t.Fatal("Cleanup() = nil, want error")
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("Cleanup() = %v, want nil", err)
+			}
+			_, statErr := os.Lstat(imagePath)
+			if tc.wantRemoved && !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("backing file stat = %v, want ErrNotExist", statErr)
+			}
+			if !tc.wantRemoved && statErr != nil {
+				t.Fatalf("backing file stat = %v, want preserved backing file", statErr)
+			}
+		})
+	}
+}
