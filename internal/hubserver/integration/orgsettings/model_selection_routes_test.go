@@ -144,8 +144,7 @@ func TestCloudModelSelectionLegacyReadAndStrictMutation(t *testing.T) {
 		rec.Settings.ModelSHA256 = projectReceipt.PayloadSHA256
 		rec.Settings.ModelBytes = projectReceipt.PayloadBytes
 		rec.Settings.ModelContentBytes = projectReceipt.PayloadContentBytes
-		_, err = w.UpdateProjectRecord(t.Context(), rec)
-		return err
+		return w.UpdateProjectModel(t.Context(), rec.Settings)
 	}); err != nil {
 		t.Fatalf("seed legacy model selection: %v", err)
 	}
@@ -188,7 +187,7 @@ func TestCloudModelSelectionLegacyReadAndStrictMutation(t *testing.T) {
 				"selection":         json.RawMessage(`{"enabled":true,"preset":"sol_first"}`),
 			}
 			res := h.Request(t, owner, http.MethodPut, tc.path, reqBody)
-			hubfixture.RequireStatus(t, res, http.StatusBadRequest)
+			hubfixture.RequireStatus(t, res, http.StatusUnprocessableEntity)
 			var after projectsettings.ModelSelection
 			afterRes := h.Request(t, owner, http.MethodGet, tc.path, nil)
 			hubfixture.RequireStatus(t, afterRes, http.StatusOK)
@@ -198,6 +197,113 @@ func TestCloudModelSelectionLegacyReadAndStrictMutation(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("project legacy alias against unsaved org defaults", func(t *testing.T) {
+		defaultHub := hubfixture.NewHostedSecurity(t)
+		defaultOwner := defaultHub.User(t, "owner", "owner", "owner@example.test", "", "")
+		defaultContent := eventstore.NewContent(defaultHub.Config.RunDetails)
+		receipt, err := defaultContent.PrepareReceipt(t.Context(), eventstore.Receipt{OrganizationID: defaultHub.Primary}, []byte(`{"stages":{"plan":{"model":"complex"}}}`))
+		if err != nil {
+			t.Fatalf("PrepareReceipt(default-org project) error = %v", err)
+		}
+		if err := defaultHub.Repository.WriteTenant(t.Context(), defaultHub.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+			rec, err := w.ProjectRecord(t.Context(), defaultHub.Project)
+			if err != nil {
+				return err
+			}
+			rec.Settings.ModelKey = receipt.PayloadObjectKey
+			rec.Settings.ModelSHA256 = receipt.PayloadSHA256
+			rec.Settings.ModelBytes = receipt.PayloadBytes
+			rec.Settings.ModelContentBytes = receipt.PayloadContentBytes
+			return w.UpdateProjectModel(t.Context(), rec.Settings)
+		}); err != nil {
+			t.Fatalf("seed project legacy alias without org record: %v", err)
+		}
+		var got projectsettings.ModelSelection
+		res := defaultHub.Request(t, defaultOwner, http.MethodGet, defaultHub.Base+"/model-selection", nil)
+		hubfixture.RequireStatus(t, res, http.StatusOK)
+		hubfixture.Decode(t, res, &got)
+		if got.Selection == nil || got.Selection.Stages["plan"].Model == nil || *got.Selection.Stages["plan"].Model != "gpt-6-astra" {
+			t.Fatalf("project legacy override against default org = %+v, want plan model gpt-6-astra", got.Selection)
+		}
+		if got.Effective.Stages["plan"].Model == nil || *got.Effective.Stages["plan"].Model != "gpt-6-astra" || got.Effective.Stages["plan"].Effort == nil || *got.Effective.Stages["plan"].Effort != "low" {
+			t.Fatalf("project effective plan against default org = %+v, want gpt-6-astra/low", got.Effective.Stages["plan"])
+		}
+	})
+
+	t.Run("partial legacy org stages retain custom normal model on omitted code stage", func(t *testing.T) {
+		partialOrgPayload := []byte(`{
+			"enabled": true,
+			"normal_model": "gpt-6.2-custom",
+			"default_level": "normal",
+			"levels": {"normal": {"model": "normal", "effort": "high"}},
+			"stages": {
+				"plan": {"model": "complex", "effort": "low", "issue_complexity": false}
+			}
+		}`)
+		partialReceipt, err := content.PrepareReceipt(t.Context(), eventstore.Receipt{OrganizationID: h.Primary}, partialOrgPayload)
+		if err != nil {
+			t.Fatalf("PrepareReceipt(partial org) error = %v", err)
+		}
+		if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+			return w.SetOrganizationModels(t.Context(), policystore.OrganizationModels{
+				OrganizationID: h.Primary,
+				Revision:       int64(orgGot.Revision) + 1,
+				Payload:        eventstore.Reference(partialReceipt.PayloadObjectKey, partialReceipt.PayloadSHA256, partialReceipt.PayloadBytes, partialReceipt.PayloadContentBytes),
+			}, int64(orgGot.Revision))
+		}); err != nil {
+			t.Fatalf("seed partial legacy org model selection: %v", err)
+		}
+		var partialGot projectsettings.ModelSelection
+		res := h.Request(t, owner, http.MethodGet, orgPath, nil)
+		hubfixture.RequireStatus(t, res, http.StatusOK)
+		hubfixture.Decode(t, res, &partialGot)
+		if partialGot.Effective.Stages["code"].Model == nil || *partialGot.Effective.Stages["code"].Model != "gpt-6.2-custom" || partialGot.Effective.Stages["code"].Effort == nil || *partialGot.Effective.Stages["code"].Effort != "high" {
+			t.Fatalf("partial legacy org omitted code stage = %+v, want gpt-6.2-custom/high", partialGot.Effective.Stages["code"])
+		}
+		if partialGot.Effective.Stages["plan"].Model == nil || *partialGot.Effective.Stages["plan"].Model != "gpt-6-astra" || partialGot.Effective.Stages["plan"].Effort == nil || *partialGot.Effective.Stages["plan"].Effort != "low" {
+			t.Fatalf("partial legacy org plan stage = %+v, want gpt-6-astra/low", partialGot.Effective.Stages["plan"])
+		}
+		orgGot = partialGot
+	})
+
+	t.Run("current flat project write round-trips literal normal model ID", func(t *testing.T) {
+		orgPutBody := orgsettings.ModelRequest{
+			ExpectedRevision: orgGot.Revision,
+			Selection: &config.ModelSelection{
+				Enabled: new(true),
+				Stages: map[string]config.ModelSelectionStage{
+					"code": {Model: new("org-code-model"), Effort: new("high")},
+				},
+			},
+		}
+		orgPutBody.IdempotencyKey = "flat-org-code-model"
+		hubfixture.RequireStatus(t, h.Request(t, owner, http.MethodPut, orgPath, orgPutBody), http.StatusOK)
+
+		var currentProject projectsettings.ModelSelection
+		hubfixture.Decode(t, h.Request(t, owner, http.MethodGet, projectPath, nil), &currentProject)
+		projectPutBody := orgsettings.ModelRequest{
+			ExpectedRevision: currentProject.Revision,
+			Selection: &config.ModelSelection{
+				Stages: map[string]config.ModelSelectionStage{
+					"code": {Model: new("normal")},
+				},
+			},
+		}
+		projectPutBody.IdempotencyKey = "flat-project-literal-normal"
+		hubfixture.RequireStatus(t, h.Request(t, owner, http.MethodPut, projectPath, projectPutBody), http.StatusOK)
+
+		var afterGet projectsettings.ModelSelection
+		getRes := h.Request(t, owner, http.MethodGet, projectPath, nil)
+		hubfixture.RequireStatus(t, getRes, http.StatusOK)
+		hubfixture.Decode(t, getRes, &afterGet)
+		if afterGet.Selection == nil || afterGet.Selection.Stages["code"].Model == nil || *afterGet.Selection.Stages["code"].Model != "normal" {
+			t.Fatalf("project flat selection code model = %+v, want literal normal", afterGet.Selection)
+		}
+		if afterGet.Effective.Stages["code"].Model == nil || *afterGet.Effective.Stages["code"].Model != "normal" {
+			t.Fatalf("project flat effective code model = %+v, want literal normal", afterGet.Effective.Stages["code"])
+		}
+	})
 }
 
 func modelSelectionTestCredential(t *testing.T, h *hubfixture.Hub, organization tracker.OrganizationID, scope string) string {

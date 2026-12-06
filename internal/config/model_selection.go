@@ -38,7 +38,10 @@ type legacyModelSelectionStage struct {
 	IssueComplexity *bool   `json:"issue_complexity,omitempty"`
 }
 
+const storedModelSelectionFormatVersion = 2
+
 type legacyModelSelection struct {
+	FormatVersion int                                     `json:"format_version,omitempty"`
 	Enabled       *bool                                   `json:"enabled,omitempty"`
 	Preset        *string                                 `json:"preset,omitempty"`
 	NormalModel   *string                                 `json:"normal_model,omitempty"`
@@ -53,6 +56,51 @@ type legacyModelSelection struct {
 	Sources       map[string]string                       `json:"sources,omitempty"`
 }
 
+func (raw legacyModelSelection) hasLegacyFields() bool {
+	if raw.Preset != nil || raw.NormalModel != nil || raw.ComplexModel != nil ||
+		raw.BackendKinds != nil || raw.DefaultLevel != nil || len(raw.Levels) > 0 ||
+		len(raw.Rules) > 0 || raw.Unavailable != nil || raw.FallbackOrder != nil {
+		return true
+	}
+	for _, st := range raw.Stages {
+		if st.Level != nil || st.IssueComplexity != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (raw legacyModelSelection) toCurrentModelSelection() ModelSelection {
+	p := ModelSelection{
+		Enabled: raw.Enabled,
+		Sources: raw.Sources,
+	}
+	if raw.Stages != nil {
+		p.Stages = make(map[string]ModelSelectionStage, len(raw.Stages))
+		for name, st := range raw.Stages {
+			p.Stages[name] = ModelSelectionStage{
+				Backend: st.Backend,
+				Model:   st.Model,
+				Effort:  st.Effort,
+			}
+		}
+	}
+	return p
+}
+
+func MarshalStoredModelSelection(p ModelSelection) ([]byte, error) {
+	raw, err := json.Marshal(p)
+	if err != nil {
+		return nil, err
+	}
+	fields := make(map[string]json.RawMessage)
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil, err
+	}
+	fields["format_version"] = json.RawMessage(`2`)
+	return json.Marshal(fields)
+}
+
 func decodeLegacyModelSelection(data []byte) (legacyModelSelection, error) {
 	var raw legacyModelSelection
 	dec := json.NewDecoder(bytes.NewReader(data))
@@ -64,23 +112,131 @@ func decodeLegacyModelSelection(data []byte) (legacyModelSelection, error) {
 }
 
 func UnmarshalStoredModelSelection(data []byte) (ModelSelection, error) {
-	return UnmarshalStoredModelSelectionWithBase(data, nil)
+	return UnmarshalStoredModelSelectionWithBases(data)
 }
 
 func UnmarshalStoredModelSelectionWithBase(data, baseData []byte) (ModelSelection, error) {
+	return UnmarshalStoredModelSelectionWithBases(data, baseData)
+}
+
+func UnmarshalStoredModelSelectionWithBases(data []byte, baseData ...[]byte) (ModelSelection, error) {
 	raw, err := decodeLegacyModelSelection(data)
 	if err != nil {
 		return ModelSelection{}, err
 	}
+	if raw.FormatVersion != 0 {
+		if raw.FormatVersion != storedModelSelectionFormatVersion {
+			return ModelSelection{}, fmt.Errorf("unsupported stored model_selection format_version %d", raw.FormatVersion)
+		}
+		if raw.hasLegacyFields() {
+			return ModelSelection{}, fmt.Errorf("stored model_selection format_version %d must not contain legacy fields", raw.FormatVersion)
+		}
+		return raw.toCurrentModelSelection(), nil
+	}
 	var base *legacyModelSelection
-	if len(bytes.TrimSpace(baseData)) > 0 {
-		decodedBase, err := decodeLegacyModelSelection(baseData)
+	for _, item := range baseData {
+		if len(bytes.TrimSpace(item)) == 0 {
+			continue
+		}
+		decodedBase, err := decodeLegacyModelSelection(item)
 		if err != nil {
 			return ModelSelection{}, err
 		}
-		base = &decodedBase
+		if base == nil {
+			base = &decodedBase
+		} else {
+			merged := mergeLegacyModelSelection(*base, decodedBase)
+			base = &merged
+		}
 	}
 	return flattenLegacyModelSelection(raw, base), nil
+}
+
+func mergeLegacyStages(base, overlay map[string]legacyModelSelectionStage) map[string]legacyModelSelectionStage {
+	if overlay == nil {
+		return maps.Clone(base)
+	}
+	if len(overlay) == 0 {
+		return map[string]legacyModelSelectionStage{}
+	}
+	merged := maps.Clone(base)
+	if merged == nil {
+		merged = make(map[string]legacyModelSelectionStage, len(overlay))
+	}
+	for name, value := range overlay {
+		stage := merged[name]
+		if value.Backend != nil {
+			stage.Backend = value.Backend
+		}
+		if value.Model != nil {
+			stage.Model = value.Model
+		}
+		if value.Effort != nil {
+			stage.Effort = value.Effort
+		}
+		if value.Level != nil {
+			stage.Level = value.Level
+		}
+		if value.IssueComplexity != nil {
+			stage.IssueComplexity = value.IssueComplexity
+		}
+		merged[name] = stage
+	}
+	return merged
+}
+
+func mergeLegacyModelSelection(base, overlay legacyModelSelection) legacyModelSelection {
+	merged := base
+	if overlay.Enabled != nil {
+		merged.Enabled = overlay.Enabled
+	}
+	if overlay.Preset != nil {
+		merged.Preset = overlay.Preset
+	}
+	if overlay.NormalModel != nil {
+		merged.NormalModel = overlay.NormalModel
+	}
+	if overlay.ComplexModel != nil {
+		merged.ComplexModel = overlay.ComplexModel
+	}
+	if overlay.DefaultLevel != nil {
+		merged.DefaultLevel = overlay.DefaultLevel
+	}
+	if overlay.Levels != nil {
+		if len(overlay.Levels) == 0 {
+			merged.Levels = map[string]legacyModelSelectionDefaults{}
+		} else {
+			levels := maps.Clone(base.Levels)
+			if levels == nil {
+				levels = make(map[string]legacyModelSelectionDefaults, len(overlay.Levels))
+			}
+			for name, value := range overlay.Levels {
+				def := levels[name]
+				if value.Model != nil {
+					def.Model = value.Model
+				}
+				if value.Effort != nil {
+					def.Effort = value.Effort
+				}
+				levels[name] = def
+			}
+			merged.Levels = levels
+		}
+	}
+	merged.Stages = mergeLegacyStages(base.Stages, overlay.Stages)
+	if overlay.FormatVersion == storedModelSelectionFormatVersion {
+		if st, ok := overlay.Stages["code"]; ok {
+			if candidate := selectionString(st.Model); candidate != "" {
+				merged.NormalModel = new(candidate)
+			}
+		}
+		if st, ok := overlay.Stages["plan"]; ok {
+			if candidate := selectionString(st.Model); candidate != "" {
+				merged.ComplexModel = new(candidate)
+			}
+		}
+	}
+	return merged
 }
 
 func flattenLegacyModelSelection(raw legacyModelSelection, base *legacyModelSelection) ModelSelection {
@@ -180,44 +336,48 @@ func flattenLegacyModelSelection(raw legacyModelSelection, base *legacyModelSele
 
 	rawHasLegacyLadder := rawPresetSolFirst || raw.NormalModel != nil || raw.ComplexModel != nil || raw.DefaultLevel != nil || len(raw.Levels) > 0
 
-	if raw.Stages != nil {
-		p.Stages = make(map[string]ModelSelectionStage, len(raw.Stages))
-		for name, st := range raw.Stages {
-			stage := ModelSelectionStage{
-				Backend: st.Backend,
-				Effort:  st.Effort,
-			}
-			explicitLevel := selectionString(st.Level)
-			inheritLevelDefaults := base == nil || explicitLevel != "" || rawHasLegacyLadder
-			lvl := explicitLevel
-			if lvl == "" && inheritLevelDefaults {
-				lvl = defaultLevel
-			}
-			var lvlModel, lvlEffort string
-			if lvl != "" {
-				lvlModel, lvlEffort = levelDef(lvl)
-			}
-			if st.Model != nil {
-				resolved := resolveAlias(*st.Model)
-				stage.Model = &resolved
-			} else if inheritLevelDefaults && (name != "review" || selectionString(st.Backend) != "") {
-				if lvlModel != "" {
-					stage.Model = new(lvlModel)
-				}
-			}
-			if stage.Effort == nil && inheritLevelDefaults && lvlEffort != "" {
-				stage.Effort = new(lvlEffort)
-			}
-			p.Stages[name] = stage
+	flattenStage := func(name string, st legacyModelSelectionStage) ModelSelectionStage {
+		stage := ModelSelectionStage{
+			Backend: st.Backend,
+			Effort:  st.Effort,
 		}
+		explicitLevel := selectionString(st.Level)
+		inheritLevelDefaults := base == nil || explicitLevel != "" || rawHasLegacyLadder
+		lvl := explicitLevel
+		if lvl == "" && inheritLevelDefaults {
+			lvl = defaultLevel
+		}
+		var lvlModel, lvlEffort string
+		if lvl != "" {
+			lvlModel, lvlEffort = levelDef(lvl)
+		}
+		if st.Model != nil {
+			resolved := resolveAlias(*st.Model)
+			stage.Model = &resolved
+		} else if inheritLevelDefaults && (name != "review" || selectionString(st.Backend) != "") {
+			if lvlModel != "" {
+				stage.Model = new(lvlModel)
+			}
+		}
+		if stage.Effort == nil && inheritLevelDefaults && lvlEffort != "" {
+			stage.Effort = new(lvlEffort)
+		}
+		return stage
+	}
+
+	if raw.Stages != nil && len(raw.Stages) == 0 {
+		p.Stages = map[string]ModelSelectionStage{}
 		return p
 	}
 
 	if rawHasLegacyLadder {
 		if base != nil && base.Stages != nil {
-			merged := raw
-			merged.Stages = base.Stages
-			return flattenLegacyModelSelection(merged, base)
+			effectiveStages := mergeLegacyStages(base.Stages, raw.Stages)
+			p.Stages = make(map[string]ModelSelectionStage, len(effectiveStages))
+			for name, st := range effectiveStages {
+				p.Stages[name] = flattenStage(name, st)
+			}
+			return p
 		}
 		stages := map[string]ModelSelectionStage{}
 		lvlModel, lvlEffort := levelDef(defaultLevel)
@@ -255,8 +415,19 @@ func flattenLegacyModelSelection(raw legacyModelSelection, base *legacyModelSele
 		if presetSolFirst && lvlEffort != "" {
 			stages["review"] = ModelSelectionStage{Effort: new(lvlEffort)}
 		}
+		for name, st := range raw.Stages {
+			stages[name] = flattenStage(name, st)
+		}
 		if len(stages) > 0 {
 			p.Stages = stages
+		}
+		return p
+	}
+
+	if raw.Stages != nil {
+		p.Stages = make(map[string]ModelSelectionStage, len(raw.Stages))
+		for name, st := range raw.Stages {
+			p.Stages[name] = flattenStage(name, st)
 		}
 	}
 	return p

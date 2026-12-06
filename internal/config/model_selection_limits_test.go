@@ -194,6 +194,65 @@ func TestModelSelectionLegacyJSONDecoding(t *testing.T) {
 		t.Fatalf("effective plan effort = %q, want %q", got, "low")
 	}
 
+	// Partial legacy stages map preserves custom normal_model on omitted stages.
+	partialLegacy := []byte(`{
+		"enabled": true,
+		"normal_model": "gpt-6.2-custom",
+		"default_level": "normal",
+		"levels": {"normal": {"model": "normal", "effort": "high"}},
+		"stages": {
+			"plan": {"model": "gpt-6-astra", "effort": "low", "issue_complexity": false}
+		}
+	}`)
+	partialDecoded, err := UnmarshalStoredModelSelection(partialLegacy)
+	if err != nil {
+		t.Fatalf("UnmarshalStoredModelSelection(partialLegacy) error = %v", err)
+	}
+	if got := selectionString(partialDecoded.Stages["code"].Model); got != "gpt-6.2-custom" {
+		t.Fatalf("partial legacy code model = %q, want %q", got, "gpt-6.2-custom")
+	}
+	if got := selectionString(partialDecoded.Stages["code"].Effort); got != "high" {
+		t.Fatalf("partial legacy code effort = %q, want %q", got, "high")
+	}
+	if got := selectionString(partialDecoded.Stages["plan"].Model); got != "gpt-6-astra" {
+		t.Fatalf("partial legacy plan model = %q, want %q", got, "gpt-6-astra")
+	}
+	if partialDecoded.Stages["review"].Model != nil {
+		t.Fatalf("partial legacy review model unexpectedly set: %+v", partialDecoded.Stages["review"])
+	}
+
+	// Current stored writes preserve literal model IDs like "normal" and "complex" even against a base.
+	currentStored, err := MarshalStoredModelSelection(ModelSelection{
+		Stages: map[string]ModelSelectionStage{
+			"code": {Model: new("normal")},
+			"plan": {Model: new("complex")},
+		},
+	})
+	if err != nil {
+		t.Fatalf("MarshalStoredModelSelection(current) error = %v", err)
+	}
+	currentDecoded, err := UnmarshalStoredModelSelectionWithBase(currentStored, []byte(legacyPayload))
+	if err != nil {
+		t.Fatalf("UnmarshalStoredModelSelectionWithBase(current) error = %v", err)
+	}
+	if got := selectionString(currentDecoded.Stages["code"].Model); got != "normal" {
+		t.Fatalf("current stored code model = %q, want literal %q", got, "normal")
+	}
+	if got := selectionString(currentDecoded.Stages["plan"].Model); got != "complex" {
+		t.Fatalf("current stored plan model = %q, want literal %q", got, "complex")
+	}
+
+	// Current format_version rejects unknown versions and legacy fields.
+	for _, bad := range []string{
+		`{"format_version":99,"enabled":true}`,
+		`{"format_version":2,"enabled":true,"preset":"sol_first"}`,
+		`{"format_version":2,"stages":{"plan":{"model":"gpt-6-astra","issue_complexity":false}}}`,
+	} {
+		if _, err := UnmarshalStoredModelSelection([]byte(bad)); err == nil {
+			t.Fatalf("UnmarshalStoredModelSelection(%s) succeeded, want error", bad)
+		}
+	}
+
 	// Strict decoding for current writes rejects legacy ladder fields.
 	var strict ModelSelection
 	dec := json.NewDecoder(bytes.NewReader([]byte(`{"enabled":true,"preset":"sol_first"}`)))
