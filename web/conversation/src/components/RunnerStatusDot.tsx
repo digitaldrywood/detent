@@ -14,6 +14,7 @@ const TONE_CLASS: Record<RunnerStatusDotTone, string> = {
 export function RunnerStatusDot({
   runner,
   status,
+  label: labelOverride,
   className,
 }: {
   readonly runner?: Pick<
@@ -21,6 +22,7 @@ export function RunnerStatusDot({
     "state" | "health" | "claim_refusal_reason"
   > & Partial<Pick<FleetRunner, "connection_health" | "update" | "problems">>;
   readonly status?: { readonly label: string; readonly tone: RunnerStatusDotTone };
+  readonly label?: string;
   readonly className?: string;
 }) {
   if (status) {
@@ -35,8 +37,9 @@ export function RunnerStatusDot({
       </span>
     );
   }
-  const offline = ["offline", "stale", "revoked", "expired"].includes(runner?.connection_health ?? runner?.health ?? "");
-  const draining = runner?.state === "draining";
+  const asleep = runner?.health === "asleep";
+  const offline = !asleep && ["offline", "stale", "revoked", "expired"].includes(runner?.connection_health ?? runner?.health ?? "");
+  const draining = runner?.state === "draining" || runner?.update?.status === "draining";
   const failed =
     runner?.state === "failed" ||
     (runner?.state === "active" && runner.health === "failed");
@@ -47,7 +50,7 @@ export function RunnerStatusDot({
     runner?.state === "active" &&
     !attention &&
     (runner.health === "healthy" || runner.health === "online");
-  const label = offline ? "Offline" : draining ? "Draining" : failed
+  const computedLabel = asleep ? "Asleep" : offline ? "Offline" : draining ? "Draining" : failed
     ? "Failed"
     : runner?.state === "paused"
       ? "Paused"
@@ -55,9 +58,8 @@ export function RunnerStatusDot({
         ? "Needs attention"
         : healthy
           ? "Healthy"
-          : runner?.state === "active" && runner.health === "asleep"
-            ? "Asleep"
-            : "Offline";
+          : "Offline";
+  const label = labelOverride ?? computedLabel;
   return (
     <span
       role="img"
@@ -69,7 +71,7 @@ export function RunnerStatusDot({
         aria-hidden="true"
         className={cn(
           "size-2 shrink-0 rounded-full",
-          offline ? "bg-muted-foreground" : draining ? "border-2 border-primary" : failed
+          asleep || offline ? "bg-muted-foreground" : draining ? "border-2 border-primary" : failed
             ? "bg-error"
             : attention
               ? "bg-warning"

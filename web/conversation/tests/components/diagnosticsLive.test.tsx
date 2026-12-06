@@ -103,7 +103,8 @@ it("puts shared host totals and every runner before grouped typed findings witho
   }
   expect(within(live).getByText("3 of 20 slots occupied")).toBeTruthy();
   expect(within(live).getByText("10 free")).toBeTruthy();
-  expect(within(live).getByText("Finishing work before updating")).toBeTruthy();
+  const drainingDot = within(live).getByRole("img", { name: "Finishing work before updating" });
+  expect(drainingDot.querySelector("span")?.className).toContain("border-primary");
   const settings = within(attention).getByText("Project settings could not be loaded").closest("article")!;
   expect(within(settings).getByText("Optional project", { exact: false })).toBeTruthy();
   expect(within(settings).getAllByRole("link").map((link) => link.textContent)).toEqual(["Example desktop"]);
@@ -234,10 +235,10 @@ it.each([
 ] as const)("keeps %s runner observations honest", (health, label) => {
   render(<DiagnosticsView {...viewProps} runners={[{ ...runners[0]!, health, capacity_health: health, connection_health: health, problems: [] }]} />);
   const live = screen.getByRole("region", { name: "Capacity right now" });
-  expect(within(live).getByText(label)).toBeTruthy();
+  expect(within(live).getByRole("img", { name: label })).toBeTruthy();
   expect(within(live).getByText("1 of 8 slots occupied")).toBeTruthy();
   expect(within(live).getByText("0 free")).toBeTruthy();
-  expect(within(live).queryByText("Online")).toBeNull();
+  expect(within(live).queryByRole("img", { name: "Online" })).toBeNull();
 });
 
 it("removes resolved findings on live updates and restores reopened findings", async () => {
@@ -444,8 +445,14 @@ it.each([
     expect(panel.getByRole("link", { name: "View runner-reported API spend in Usage" }).getAttribute("href")).toBe("/usage");
     expect(panel.queryByRole("meter")).toBeNull();
   } else {
-    const meter = panel.getByRole("meter");
-    expect(meter.getAttribute("aria-label")).toBe(`weekly · ${percent === undefined ? "Usage unknown" : `${percent}% used`}${status ? ` · ${status}` : ""}`);
+    const expectedLabel = `weekly · ${percent === undefined ? "Usage unknown" : `${percent}% used`}${status ? ` · ${status}` : ""}`;
+    if (percent === undefined) {
+      expect(panel.queryByRole("meter")).toBeNull();
+      expect(panel.getByLabelText(expectedLabel)).toBeTruthy();
+    } else {
+      const meter = panel.getByRole("meter");
+      expect(meter.getAttribute("aria-label")).toBe(expectedLabel);
+    }
     expect(panel.getByLabelText(/^Resets /)).toBeTruthy();
     expect(panel.getByLabelText(age === undefined ? "Observation unknown" : status === "Stale" ? /^Stale · observed/ : /^Observed/)).toBeTruthy();
   }
@@ -484,8 +491,8 @@ it("deduplicates aliased providers, displays account_label, and renders CI-only 
   expect(within(rows[0]!).getByText("operator@example.com")).toBeTruthy();
   expect(within(rows[0]!).queryByText("claude-design")).toBeNull();
   expect(within(rows[0]!).getByLabelText("claude · Subscription · operator@example.com · Alias: claude-design")).toBeTruthy();
-  expect(within(rows[1]!).getByText("Asleep")).toBeTruthy();
-  expect(within(rows[1]!).queryByText("Offline")).toBeNull();
+  expect(within(rows[1]!).getByRole("img", { name: "Asleep" })).toBeTruthy();
+  expect(within(rows[1]!).queryByRole("img", { name: "Offline" })).toBeNull();
   expect(within(rows[1]!).getByText("CI checks only")).toBeTruthy();
   expect(within(rows[1]!).queryByTestId("provider-capacity-item")).toBeNull();
 });

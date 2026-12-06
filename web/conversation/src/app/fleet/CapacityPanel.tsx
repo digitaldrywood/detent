@@ -3,6 +3,7 @@ import { Link } from "@tanstack/react-router";
 import type { FleetRunner, UpdatesReport } from "../../contracts/account.ts";
 import { Badge } from "../../components/ui/badge.tsx";
 import { Button } from "../../components/ui/button.tsx";
+import { RunnerStatusDot } from "../../components/RunnerStatusDot.tsx";
 import { cn } from "../../lib/utils.ts";
 import { runnerUpdateStatusLabel } from "./format.ts";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../../components/ui/table.tsx";
@@ -38,12 +39,6 @@ function versionLag(version: string, hub: string, behind: boolean): keyof typeof
   if (!behind) return "current";
   const runner = minorLine(version);
   return runner !== null && runner === minorLine(hub) ? "patch" : "minor";
-}
-
-function stateTone(state: string): string {
-  if (state === "Online") return "bg-success";
-  if (state === "Offline" || state === "Asleep" || state === "Outside working hours" || state === "Paused" || state === "Status unavailable") return "bg-muted-foreground/50";
-  return "bg-warning";
 }
 
 function runnerState(runner: FleetRunner): string {
@@ -93,25 +88,20 @@ export function CapacityPanel({ runners, appUpdates, onOpen, showProviders = tru
           </TableHeader>
           <TableBody>
             {hosts.map((host) => {
-              const allCheckOnly = host.runners.every(isCheckOnlyRunner);
-              const anyCheckOnly = host.runners.some(isCheckOnlyRunner);
-              const providers = showProviders && !allCheckOnly
-                ? host.runners
-                    .filter((runner) => !isCheckOnlyRunner(runner))
-                    .flatMap((runner) => deduplicateProviderCapacities(runner.provider_capacity).map((entry) => ({ runner, ...entry })))
+              const agentRunners = host.runners.filter((runner) => !isCheckOnlyRunner(runner));
+              const providers = showProviders
+                ? agentRunners.flatMap((runner) => deduplicateProviderCapacities(runner.provider_capacity).map((entry) => ({ runner, ...entry })))
                 : [];
               return <TableRow key={host.runner.machine_id} data-testid="runner-capacity" className="hover:bg-transparent">
                 <TableCell className="w-[1%] align-top">
                   <div className="space-y-1">
                     {host.runners.map((runner) => {
                       const state = runnerState(runner);
+                      const checkOnly = isCheckOnlyRunner(runner);
                       return <div key={runner.id} className="flex min-w-0 items-center gap-2">
-                        <Tooltip>
-                          <TooltipTrigger render={<span tabIndex={0} aria-label={state} className={cn("size-2 shrink-0 rounded-full", stateTone(state))} />} />
-                          <TooltipPopup side="top">{state}</TooltipPopup>
-                        </Tooltip>
-                        <span className="sr-only">{state}</span>
+                        <RunnerStatusDot runner={runner} label={state} />
                         {onOpen ? <Button variant="link" size="compact" onClick={() => onOpen(runner)} aria-label={"Open " + (runner.display_name || runner.hostname)}>{runner.display_name || runner.hostname}</Button> : <Link to="/settings/runners" className="min-w-0 text-sm font-medium hover:underline">{runner.display_name || runner.hostname}</Link>}
+                        {checkOnly ? <Badge variant="secondary" size="sm">CI checks only</Badge> : null}
                       </div>;
                     })}
                   </div>
@@ -141,9 +131,7 @@ export function CapacityPanel({ runners, appUpdates, onOpen, showProviders = tru
                   </div>
                 </TableCell>
                 {showProviders ? <TableCell className="align-top whitespace-normal">
-                  {allCheckOnly || (providers.length === 0 && anyCheckOnly) ? (
-                    <Badge variant="secondary" size="sm">CI checks only</Badge>
-                  ) : providers.length > 0 ? (
+                  {providers.length > 0 ? (
                     <div className="flex flex-wrap items-center gap-1.5">
                       {providers.map(({ runner, capacity, aliases }) => {
                         const runnerName = runner.display_name || runner.hostname;
@@ -153,14 +141,14 @@ export function CapacityPanel({ runners, appUpdates, onOpen, showProviders = tru
                         const providerTooltip = tooltipParts.join(" · ");
                         const providerAriaLabel = `${capacity.backend} · ${providerTooltip}`;
                         return <div
-                          key={`${runner.id}-${capacity.provider}-${capacity.backend}-${capacity.account_label ?? capacity.account_alias}`}
+                          key={`${runner.id}-${capacity.provider}-${capacity.backend}-${capacity.billing ?? "unknown"}-${capacity.account_label ?? capacity.account_alias}`}
                           data-testid="provider-capacity-item"
                           aria-label={`${runnerName} ${capacity.backend} provider capacity`}
                           className="inline-flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 rounded-md border border-border/60 bg-muted/25 px-2 py-1"
                         >
                           <Tooltip>
                             <TooltipTrigger render={<span tabIndex={0} aria-label={providerAriaLabel} className="font-medium text-foreground" />}>
-                              {host.runners.length > 1 ? `${runnerName} · ` : ""}{capacity.backend}
+                              {agentRunners.length > 1 ? `${runnerName} · ` : ""}{capacity.backend}
                             </TooltipTrigger>
                             <TooltipPopup side="top">{providerTooltip}</TooltipPopup>
                           </Tooltip>

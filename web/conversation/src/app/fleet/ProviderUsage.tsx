@@ -64,35 +64,77 @@ function compareCanonicalBackend(left: ProviderCapacity, right: ProviderCapacity
 }
 
 function preferWindow(current: UsageWindow, candidate: UsageWindow): UsageWindow {
-  const currentHasPercent = current.percent_used !== undefined;
-  const candidateHasPercent = candidate.percent_used !== undefined;
-  if (currentHasPercent !== candidateHasPercent) return candidateHasPercent ? candidate : current;
   const currentObserved = current.observed_at ? Date.parse(current.observed_at) : Number.NaN;
   const candidateObserved = candidate.observed_at ? Date.parse(candidate.observed_at) : Number.NaN;
-  if (Number.isFinite(candidateObserved) && (!Number.isFinite(currentObserved) || candidateObserved > currentObserved)) {
-    return candidate;
+  const currentValid = Number.isFinite(currentObserved);
+  const candidateValid = Number.isFinite(candidateObserved);
+  if (currentValid && candidateValid && currentObserved !== candidateObserved) {
+    return candidateObserved > currentObserved ? candidate : current;
+  }
+  if (candidateValid !== currentValid) {
+    return candidateValid ? candidate : current;
+  }
+  const currentHasPercent = current.percent_used !== undefined;
+  const candidateHasPercent = candidate.percent_used !== undefined;
+  if (currentHasPercent !== candidateHasPercent) {
+    return candidateHasPercent ? candidate : current;
   }
   return current;
 }
 
 export function deduplicateProviderCapacities(capacities: readonly ProviderCapacity[]): readonly DeduplicatedProviderCapacity[] {
-  const groups: ProviderCapacity[][] = [];
+  const labelsByProviderAlias = new Map<string, Set<string>>();
   for (const entry of capacities) {
     const providerKey = (entry.provider || entry.backend).trim().toLowerCase();
-    const labelKey = entry.account_label?.trim().toLowerCase() ?? "";
     const aliasKey = (entry.shared_account_alias || entry.account_alias).trim().toLowerCase();
-    const match = groups.find((group) => {
-      const first = group[0]!;
-      const groupProvider = (first.provider || first.backend).trim().toLowerCase();
-      if (groupProvider !== providerKey) return false;
-      const groupLabels = new Set(group.map((item) => item.account_label?.trim().toLowerCase() ?? "").filter(Boolean));
-      if (labelKey && groupLabels.has(labelKey)) return true;
-      if (labelKey && groupLabels.size > 0) return false;
-      return group.some((item) => (item.shared_account_alias || item.account_alias).trim().toLowerCase() === aliasKey);
-    });
-    if (match) match.push(entry);
-    else groups.push([entry]);
+    const labelKey = entry.account_label?.trim().toLowerCase() ?? "";
+    if (!labelKey) continue;
+    const key = `${providerKey}::${aliasKey}`;
+    const labels = labelsByProviderAlias.get(key) ?? new Set<string>();
+    labels.add(labelKey);
+    labelsByProviderAlias.set(key, labels);
   }
+
+  const identityGroups = new Map<string, ProviderCapacity[]>();
+  for (const entry of capacities) {
+    const providerKey = (entry.provider || entry.backend).trim().toLowerCase();
+    const aliasKey = (entry.shared_account_alias || entry.account_alias).trim().toLowerCase();
+    const labelKey = entry.account_label?.trim().toLowerCase() ?? "";
+    let identityKey: string;
+    if (labelKey) {
+      identityKey = `${providerKey}::label:${labelKey}`;
+    } else {
+      const labels = labelsByProviderAlias.get(`${providerKey}::${aliasKey}`);
+      if (labels?.size === 1) {
+        const [onlyLabel] = labels;
+        identityKey = `${providerKey}::label:${onlyLabel}`;
+      } else {
+        identityKey = `${providerKey}::unlabeled:${aliasKey}`;
+      }
+    }
+    const group = identityGroups.get(identityKey) ?? [];
+    group.push(entry);
+    identityGroups.set(identityKey, group);
+  }
+
+  const groups: ProviderCapacity[][] = [];
+  for (const group of identityGroups.values()) {
+    const hasApiKey = group.some((item) => item.billing === "api_key");
+    const hasSubscription = group.some((item) => item.billing === "subscription");
+    if (hasApiKey && hasSubscription) {
+      const byBilling = new Map<string, ProviderCapacity[]>();
+      for (const item of group) {
+        const bucket = item.billing === "api_key" ? "api_key" : item.billing === "subscription" ? "subscription" : "unknown";
+        const list = byBilling.get(bucket) ?? [];
+        list.push(item);
+        byBilling.set(bucket, list);
+      }
+      groups.push(...byBilling.values());
+    } else {
+      groups.push(group);
+    }
+  }
+
   return groups.map((group) => {
     const sorted = [...group].sort(compareCanonicalBackend);
     const primary = sorted[0]!;
@@ -107,11 +149,9 @@ export function deduplicateProviderCapacities(capacities: readonly ProviderCapac
     }
     const usageWindows = [...mergedWindows.values()].sort((left, right) => compareWindowKinds(left.kind, right.kind));
     const concreteBilling = sorted.map((item) => item.billing).find((billing) => billing === "subscription" || billing === "api_key");
-    const billing = sorted.some((item) => item.billing === "subscription") && usageWindows.length > 0
-      ? "subscription"
-      : primary.billing === "subscription" || primary.billing === "api_key"
-        ? primary.billing
-        : concreteBilling ?? primary.billing;
+    const billing = primary.billing === "subscription" || primary.billing === "api_key"
+      ? primary.billing
+      : concreteBilling ?? primary.billing;
     const latestObserved = sorted
       .map((item) => item.observed_at)
       .filter((value) => Number.isFinite(Date.parse(value)))
@@ -170,9 +210,13 @@ export function UsageWindowCell({ capacity, kind, now, showLabel = false, compac
   return <span className={cn(compact ? "inline-flex items-center gap-1.5" : "inline-grid grid-cols-[4rem_2.75rem_2.75rem] items-center gap-x-2", "text-muted-foreground")} data-usage-window={window.kind}>
     {showLabel ? <span className="text-muted-foreground/80">{usageWindowShortLabel(kind)}</span> : null}
     <Hint label={usage} className={compact ? "inline-flex items-center gap-1.5" : "col-span-2 grid grid-cols-subgrid"}>
-      <span role="meter" aria-valuemin={0} aria-valuemax={100} aria-valuenow={displayPercent ?? 0} aria-label={usage} className={cn("h-1.5 overflow-hidden rounded-full bg-muted", compact ? "w-12" : "w-16", dimmed && "outline-1 outline-dashed outline-border")}>
-        <span className={cn("block h-full rounded-full", dimmed ? "bg-muted-foreground/40" : state === "reached" ? "bg-error" : state === "warning" ? "bg-warning" : "bg-primary")} style={{ width: `${Math.min(100, Math.max(0, percent ?? 0))}%` }} />
-      </span>
+      {displayPercent === undefined ? (
+        <span aria-hidden="true" className={cn("h-1.5 overflow-hidden rounded-full bg-muted outline-1 outline-dashed outline-border", compact ? "w-12" : "w-16")} />
+      ) : (
+        <span role="meter" aria-valuemin={0} aria-valuemax={100} aria-valuenow={displayPercent} aria-label={usage} className={cn("h-1.5 overflow-hidden rounded-full bg-muted", compact ? "w-12" : "w-16", dimmed && "outline-1 outline-dashed outline-border")}>
+          <span className={cn("block h-full rounded-full", dimmed ? "bg-muted-foreground/40" : state === "reached" ? "bg-error" : state === "warning" ? "bg-warning" : "bg-primary")} style={{ width: `${Math.min(100, Math.max(0, percent ?? 0))}%` }} />
+        </span>
+      )}
       <span className={cn("text-right tabular-nums", !dimmed && (state === "reached" ? "text-error-foreground" : state === "warning" ? "text-warning-foreground" : "text-foreground"))}>{displayPercent === undefined ? "?" : `${displayPercent}%`}</span>
     </Hint>
     <Hint label={window.reset_at ? `Resets ${formatLocalTime(window.reset_at)}` : "Reset unknown"} className="justify-end tabular-nums">

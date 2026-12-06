@@ -842,6 +842,32 @@ describe("shared host capacity", () => {
     expect(within(row).queryByTestId("provider-capacity-item")).toBeNull();
     expect(within(row).queryByText("codex")).toBeNull();
   });
+
+  it("scopes the CI checks only badge to the CI runner on a mixed host and keeps agent providers", () => {
+    const agentRunner = {
+      ...active,
+      id: "runner_agent",
+      display_name: "Agent runner",
+      provider_capacity: [FLEET.runners[0]!.provider_capacity[0]!],
+    };
+    const ciRunner = {
+      ...active,
+      id: "runner_ci",
+      display_name: "CI runner",
+      check_only: true,
+      provider_capacity: [FLEET.runners[0]!.provider_capacity[1]!],
+    };
+    render(<CapacityPanel runners={[agentRunner, ciRunner]} onOpen={vi.fn()} />);
+    const row = screen.getByTestId("runner-capacity");
+    const cells = within(row).getAllByRole("cell");
+    const runnerCell = cells[0]!;
+    const providersCell = cells[2]!;
+    expect(within(runnerCell).getAllByText("CI checks only")).toHaveLength(1);
+    expect(within(providersCell).queryByText("CI checks only")).toBeNull();
+    expect(within(providersCell).getAllByTestId("provider-capacity-item")).toHaveLength(1);
+    expect(within(providersCell).getByText("codex")).toBeTruthy();
+    expect(within(providersCell).queryByText("claude_code")).toBeNull();
+  });
 });
 
 describe("providers", () => {
