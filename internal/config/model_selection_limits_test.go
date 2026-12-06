@@ -311,6 +311,42 @@ func TestModelSelectionLegacyJSONDecoding(t *testing.T) {
 		t.Fatalf("empty stages effective review effort = %q, want %q", got, "high")
 	}
 
+	// Split legacy records: org clears stages ({}) and project changes default_level (very_complex).
+	orgClearedStages, err := UnmarshalStoredModelSelectionWithBase([]byte(`{"stages":{}}`), []byte(legacyPayload))
+	if err != nil {
+		t.Fatalf("UnmarshalStoredModelSelectionWithBase(orgClearedStages) error = %v", err)
+	}
+	projectVeryComplex, err := UnmarshalStoredModelSelectionWithBases([]byte(`{"default_level":"very_complex"}`), []byte(legacyPayload), []byte(`{"stages":{}}`))
+	if err != nil {
+		t.Fatalf("UnmarshalStoredModelSelectionWithBases(projectVeryComplex) error = %v", err)
+	}
+	splitEffective := ResolveCloudModelSelection(ResolveCloudModelSelection(decoded, orgClearedStages), projectVeryComplex)
+	if problems := splitEffective.Validate(); len(problems) > 0 {
+		t.Fatalf("split empty-stages/default_level effective invalid: %v", problems)
+	}
+	if got := selectionString(splitEffective.Stages["code"].Model); got != "gpt-6-astra" {
+		t.Fatalf("split effective code model = %q, want %q", got, "gpt-6-astra")
+	}
+	if got := selectionString(splitEffective.Stages["code"].Effort); got != "medium" {
+		t.Fatalf("split effective code effort = %q, want %q", got, "medium")
+	}
+
+	// Legacy project override supplying only review backend preserves inherited normal-level model.
+	reviewBackendOnly, err := UnmarshalStoredModelSelectionWithBase([]byte(`{"stages":{"review":{"backend":"codex"}}}`), []byte(`{"enabled":true,"normal_model":"gpt-6.1-sol","default_level":"normal","levels":{"normal":{"model":"normal","effort":"high"}},"stages":{"review":{"issue_complexity":false}}}`))
+	if err != nil {
+		t.Fatalf("UnmarshalStoredModelSelectionWithBase(reviewBackendOnly) error = %v", err)
+	}
+	reviewBackendEffective := ResolveCloudModelSelection(reviewUnset, reviewBackendOnly)
+	if got := selectionString(reviewBackendEffective.Stages["review"].Backend); got != "codex" {
+		t.Fatalf("review backend-only effective backend = %q, want %q", got, "codex")
+	}
+	if got := selectionString(reviewBackendEffective.Stages["review"].Model); got != "gpt-6.1-sol" {
+		t.Fatalf("review backend-only effective model = %q, want %q", got, "gpt-6.1-sol")
+	}
+	if got := selectionString(reviewBackendEffective.Stages["review"].Effort); got != "high" {
+		t.Fatalf("review backend-only effective effort = %q, want %q", got, "high")
+	}
+
 	// Explicit empty legacy effort resolves against the selected level instead of clearing the ceiling.
 	emptyEffortOverride, err := UnmarshalStoredModelSelectionWithBase([]byte(`{"stages":{"code":{"level":"normal","effort":""}}}`), []byte(legacyPayload))
 	if err != nil {
