@@ -15,6 +15,10 @@ type ArchiveContentStore interface {
 	ReadContent(context.Context, string, ArchiveReference) ([]byte, error)
 }
 
+type ArchiveContentReferencePublisher interface {
+	PublishContentReference(context.Context, string, ArchiveReference, []byte) error
+}
+
 var ErrDeleteFenced = errors.New("archive content delete fenced")
 
 type deleteGuardKey struct{}
@@ -69,6 +73,23 @@ func (s ArchiveContents) PublishContent(ctx context.Context, organization string
 		return ArchiveReference{}, err
 	}
 	return ref, nil
+}
+
+func (s ArchiveContents) PublishContentReference(ctx context.Context, organization string, ref ArchiveReference, content []byte) error {
+	if s.Storage == nil {
+		return artifact.ErrStorage
+	}
+	if ref.Validate(organization) != nil {
+		return ErrInvalid
+	}
+	prepared, data, err := PrepareArchive(organization, ref.SchemaVersion, bytes.NewReader(content))
+	if err != nil {
+		return err
+	}
+	if prepared.SHA256 != ref.SHA256 || prepared.CompressedSize != ref.CompressedSize || prepared.UncompressedSize != ref.UncompressedSize || prepared.Codec != ref.Codec || prepared.Kind != ref.Kind || prepared.Retention != ref.Retention {
+		return ErrInvalid
+	}
+	return StoreArchive(ctx, s.Storage, organization, ref, data)
 }
 
 func (s ArchiveContents) ReadContent(ctx context.Context, organization string, ref ArchiveReference) ([]byte, error) {
