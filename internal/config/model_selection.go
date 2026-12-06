@@ -341,6 +341,12 @@ func flattenLegacyModelSelection(raw legacyModelSelection, base *legacyModelSele
 			Backend: st.Backend,
 			Effort:  st.Effort,
 		}
+		var baseStage legacyModelSelectionStage
+		if base != nil {
+			baseStage = base.Stages[name]
+		}
+		baseHasModel := selectionString(baseStage.Model) != ""
+		baseHasEffort := selectionString(baseStage.Effort) != ""
 		explicitLevel := selectionString(st.Level)
 		inheritLevelDefaults := base == nil || explicitLevel != "" || rawHasLegacyLadder
 		lvl := explicitLevel
@@ -354,12 +360,12 @@ func flattenLegacyModelSelection(raw legacyModelSelection, base *legacyModelSele
 		if st.Model != nil {
 			resolved := resolveAlias(*st.Model)
 			stage.Model = &resolved
-		} else if inheritLevelDefaults && (name != "review" || selectionString(st.Backend) != "") {
+		} else if inheritLevelDefaults && !baseHasModel && (name != "review" || selectionString(st.Backend) != "" || selectionString(baseStage.Backend) != "") {
 			if lvlModel != "" {
 				stage.Model = new(lvlModel)
 			}
 		}
-		if stage.Effort == nil && inheritLevelDefaults && lvlEffort != "" {
+		if stage.Effort == nil && inheritLevelDefaults && !baseHasEffort && lvlEffort != "" {
 			stage.Effort = new(lvlEffort)
 		}
 		return stage
@@ -538,10 +544,23 @@ func validModelSelectionEffort(value string) bool {
 }
 
 func (p ModelSelection) Validate() []string {
+	return p.ValidateWithBackends(nil)
+}
+
+func (p ModelSelection) ValidateWithBackends(backends []AgentBackend) []string {
 	var problems []string
 	add := func(field, reason string) { problems = append(problems, "agents.model_selection."+field+" "+reason) }
 	if !p.Active() {
 		return problems
+	}
+	configuredIDs := make(map[string]struct{}, len(backends))
+	for _, backend := range backends {
+		if backend.Disabled {
+			continue
+		}
+		if id := strings.TrimSpace(backend.ID); id != "" {
+			configuredIDs[id] = struct{}{}
+		}
 	}
 	if len(p.Stages) == 0 {
 		add("stages", "is required when enabled")
@@ -551,7 +570,13 @@ func (p ModelSelection) Validate() []string {
 			add("stages."+name, "is not a supported stage")
 		}
 		if backend := selectionString(stage.Backend); backend != "" && !validModelSelectionBackend(backend) {
-			add("stages."+name+".backend", "must be one of codex, claude_code, antigravity, opencode, pi_agent")
+			if _, ok := configuredIDs[backend]; !ok {
+				if len(configuredIDs) > 0 {
+					add("stages."+name+".backend", "must be one of codex, claude_code, antigravity, opencode, pi_agent or a configured backend id")
+				} else {
+					add("stages."+name+".backend", "must be one of codex, claude_code, antigravity, opencode, pi_agent")
+				}
+			}
 		}
 		if effort := selectionString(stage.Effort); effort != "" {
 			if strings.EqualFold(effort, "max") {

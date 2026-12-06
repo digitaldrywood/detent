@@ -96,6 +96,43 @@ func TestModelSelectionValidation(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("configured backend IDs accepted and unknown or disabled IDs rejected", func(t *testing.T) {
+		t.Parallel()
+		backends := []AgentBackend{
+			{ID: "agy-review", Kind: AgentBackendAntigravity},
+			{ID: "disabled-review", Kind: AgentBackendAntigravity, Disabled: true},
+		}
+		for _, tc := range []struct {
+			name        string
+			backend     string
+			wantProblem string
+		}{
+			{name: "configured backend id passes", backend: "agy-review"},
+			{name: "disabled backend id rejected", backend: "disabled-review", wantProblem: "agents.model_selection.stages.review.backend must be one of"},
+			{name: "unknown backend id rejected", backend: "missing-review", wantProblem: "agents.model_selection.stages.review.backend must be one of"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				sel := ModelSelection{
+					Enabled: new(true),
+					Stages: map[string]ModelSelectionStage{
+						"review": {Backend: new(tc.backend), Model: new("gemini-4-neon-medium")},
+					},
+				}
+				problems := strings.Join(sel.ValidateWithBackends(backends), "; ")
+				if tc.wantProblem == "" {
+					if problems != "" {
+						t.Fatalf("ValidateWithBackends() = %q, want no problems", problems)
+					}
+					return
+				}
+				if !strings.Contains(problems, tc.wantProblem) {
+					t.Fatalf("ValidateWithBackends() = %q, want substring %q", problems, tc.wantProblem)
+				}
+			})
+		}
+	})
 }
 
 func TestModelSelectionLegacyJSONDecoding(t *testing.T) {
@@ -192,6 +229,28 @@ func TestModelSelectionLegacyJSONDecoding(t *testing.T) {
 	}
 	if got := selectionString(effective.Stages["plan"].Effort); got != "low" {
 		t.Fatalf("effective plan effort = %q, want %q", got, "low")
+	}
+
+	// Project level-only override preserves inherited explicit stage fields before filling from level.
+	levelOnlyOverride, err := UnmarshalStoredModelSelectionWithBase([]byte(`{"stages":{"plan":{"level":"normal"},"code":{"level":"very_complex"}}}`), []byte(legacyPayload))
+	if err != nil {
+		t.Fatalf("UnmarshalStoredModelSelectionWithBase(levelOnly) error = %v", err)
+	}
+	if levelOnlyOverride.Stages["plan"].Model != nil || levelOnlyOverride.Stages["plan"].Effort != nil {
+		t.Fatalf("level-only plan override unexpectedly overwrote inherited fields: %+v", levelOnlyOverride.Stages["plan"])
+	}
+	levelOnlyEffective := ResolveCloudModelSelection(decoded, levelOnlyOverride)
+	if got := selectionString(levelOnlyEffective.Stages["plan"].Model); got != "gpt-6-astra" {
+		t.Fatalf("level-only effective plan model = %q, want %q", got, "gpt-6-astra")
+	}
+	if got := selectionString(levelOnlyEffective.Stages["plan"].Effort); got != "low" {
+		t.Fatalf("level-only effective plan effort = %q, want %q", got, "low")
+	}
+	if got := selectionString(levelOnlyEffective.Stages["code"].Model); got != "gpt-6-astra" {
+		t.Fatalf("level-only effective code model = %q, want %q", got, "gpt-6-astra")
+	}
+	if got := selectionString(levelOnlyEffective.Stages["code"].Effort); got != "medium" {
+		t.Fatalf("level-only effective code effort = %q, want %q", got, "medium")
 	}
 
 	// Partial legacy stages map preserves custom normal_model on omitted stages.
