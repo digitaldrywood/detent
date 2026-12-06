@@ -458,6 +458,38 @@ it("clears subscription risk at reset", () => {
   expect(panel.getByRole("meter").getAttribute("aria-label")).toBe("five hour · 85% used · Stale");
 });
 
+it("deduplicates aliased providers, displays account_label, and renders CI-only runners compactly", () => {
+  const now = Date.parse("2026-10-15T12:00:00Z");
+  const observed = new Date(now - 30_000).toISOString();
+  const reset = new Date(now + 3_600_000).toISOString();
+  const agentRunner = {
+    ...runners[0]!,
+    provider_capacity: [
+      { ...base.provider_capacity[0]!, provider: "anthropic", backend: "claude", account_alias: "default", account_label: "operator@example.com", billing: "subscription" as const, usage_windows: [{ kind: "five_hour", percent_used: 40, observed_at: observed, reset_at: reset }] },
+      { ...base.provider_capacity[0]!, provider: "anthropic", backend: "claude-design", account_alias: "default", account_label: "operator@example.com", billing: "subscription" as const, usage_windows: [{ kind: "weekly", percent_used: 60, observed_at: observed, reset_at: reset }] },
+    ],
+  };
+  const ciRunner = {
+    ...runners[1]!,
+    health: "asleep",
+    connection_health: "offline",
+    check_only: true,
+    provider_capacity: [base.provider_capacity[0]!],
+  };
+  render(<CapacityPanel runners={[agentRunner, ciRunner]} now={now} />);
+  const rows = screen.getAllByTestId("runner-capacity");
+  expect(rows).toHaveLength(2);
+  expect(within(rows[0]!).getAllByTestId("provider-capacity-item")).toHaveLength(1);
+  expect(within(rows[0]!).getByText("claude")).toBeTruthy();
+  expect(within(rows[0]!).getByText("operator@example.com")).toBeTruthy();
+  expect(within(rows[0]!).queryByText("claude-design")).toBeNull();
+  expect(within(rows[0]!).getByLabelText("claude · Subscription · operator@example.com · Alias: claude-design")).toBeTruthy();
+  expect(within(rows[1]!).getByText("Asleep")).toBeTruthy();
+  expect(within(rows[1]!).queryByText("Offline")).toBeNull();
+  expect(within(rows[1]!).getByText("CI checks only")).toBeTruthy();
+  expect(within(rows[1]!).queryByTestId("provider-capacity-item")).toBeNull();
+});
+
 it("renders runner capacity while the diagnostics report is pending", async () => {
   let release!: (value: ReturnType<typeof decodeDiagnostics>) => void;
   mocks.api.diagnostics.mockImplementation(() => new Promise((resolve) => { release = resolve; }));
