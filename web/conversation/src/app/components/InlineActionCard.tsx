@@ -13,6 +13,7 @@ function proposalDurableStatus(
   if (durableStatus !== undefined) return durableStatus;
   if (action.status === "succeeded" || action.status === "completed") return "completed";
   if (action.status === "rejected" || action.status === "cancelled") return "cancelled";
+  if (action.status === "failed") return "failed";
   return undefined;
 }
 

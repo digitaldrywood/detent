@@ -3,6 +3,7 @@ package hubserver
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -950,11 +951,43 @@ func (s *Service) moveAnswerDeps() coordinator.MoveAnswerDeps {
 	return coordinator.MoveAnswerDeps{ReadTenant: s.readConversationTenant, ReadAttempt: s.readNativeAttemptTenant}
 }
 
+const coordinatorActionReceiptOperation = "conversation.action"
+
+func coordinatorActionReceiptActor(conversationID string) string {
+	return "conversation:" + conversationID
+}
+
+func (s *Service) recordCoordinatorActionCompletion(ctx context.Context, action chat.Action, result chat.ActionExecution) error {
+	if action.ConversationID == "" || action.Mutation.Source != "chat" || action.Mutation.InputHash == "" {
+		return nil
+	}
+	raw, err := json.Marshal(result)
+	if err != nil {
+		return err
+	}
+	receipt, err := eventstore.NewContent(s.RunDetailStore()).PrepareReceipt(ctx, eventstore.Receipt{
+		OrganizationID: tracker.OrganizationID(action.OrganizationID),
+		ActorID:        coordinatorActionReceiptActor(action.ConversationID),
+		Operation:      coordinatorActionReceiptOperation,
+		CommandKey:     action.ID,
+		RequestHash:    action.Mutation.InputHash,
+	}, raw)
+	if err != nil {
+		return err
+	}
+	return s.writeConversationTenant(ctx, tracker.OrganizationID(action.OrganizationID), func(w tenantstore.Writer) error {
+		_, err := w.PutReceipt(ctx, receipt)
+		return err
+	})
+}
+
 func (s *Service) readCoordinatorActionState(ctx context.Context, action chat.Action) (coordinator.ActionState, error) {
 	var state coordinator.ActionState
 	var decisionData json.RawMessage
 	var decisionRef attachment.ArchiveReference
 	hasDecisionRef := false
+	var completedReceipt eventstore.Receipt
+	hasCompletedReceipt := false
 	var proposalData json.RawMessage
 	var proposalRef attachment.ArchiveReference
 	hasProposalRef := false
@@ -964,15 +997,31 @@ func (s *Service) readCoordinatorActionState(ctx context.Context, action chat.Ac
 			return err
 		}
 		if len(decisions.Items) > 0 {
-			state.Decision = coordinator.DecisionStatusFromStore(decisions.Items[0])
-			decisionData = decisions.Items[0].Data
-			if decisions.Items[0].ContentReference != "" {
-				object, err := r.ConversationContent(ctx, decisions.Items[0].ContentReference)
+			item := decisions.Items[0]
+			state.Decision = coordinator.DecisionStatusFromStore(item)
+			state.Claim = coordinator.ActionClaim{
+				Decision:  state.Decision,
+				MessageID: item.ID,
+				Sequence:  item.Sequence,
+				CreatedAt: item.CreatedAt,
+			}
+			decisionData = item.Data
+			if item.ContentReference != "" {
+				object, err := r.ConversationContent(ctx, item.ContentReference)
 				if err != nil {
 					return err
 				}
 				decisionRef = object.Reference
 				hasDecisionRef = true
+			}
+			if state.Decision == chat.ActionPending {
+				receipt, err := r.Receipt(ctx, coordinatorActionReceiptActor(action.ConversationID), coordinatorActionReceiptOperation, action.ID)
+				if err == nil {
+					completedReceipt = receipt
+					hasCompletedReceipt = true
+				} else if !errors.Is(err, corestore.ErrNotFound) {
+					return err
+				}
 			}
 		}
 		proposals, err := r.FilteredMessages(ctx, conversationstore.MessageFilter{ConversationID: action.ConversationID, OperatorActionID: action.ID, Limit: 1})
@@ -1003,6 +1052,22 @@ func (s *Service) readCoordinatorActionState(ctx context.Context, action chat.Ac
 		decisionData = content.Data
 	}
 	state.InputHash = coordinator.DecodeDecisionInputHash(decisionData)
+	state.Claim.InputHash = state.InputHash
+	if hasCompletedReceipt {
+		raw, err := eventstore.NewContent(s.RunDetailStore()).Receipt(ctx, completedReceipt)
+		if err != nil {
+			return coordinator.ActionState{}, err
+		}
+		var execution chat.ActionExecution
+		if err := json.Unmarshal(raw, &execution); err != nil {
+			return coordinator.ActionState{}, err
+		}
+		state.CompletedResult = &execution
+		if state.InputHash == "" {
+			state.InputHash = completedReceipt.RequestHash
+			state.Claim.InputHash = completedReceipt.RequestHash
+		}
+	}
 	if hasProposalRef {
 		var content conversations.ConversationContent
 		if err := s.readConversationObject(ctx, action.OrganizationID, proposalRef, &content); err != nil {
@@ -1028,6 +1093,7 @@ func (s *Service) actionHTTPDeps() coordinator.ActionHTTPDeps {
 		CatalogWrite:     coordinatorCatalogWrite,
 		Execute:          s.executeCoordinatorAction,
 		Publish:          s.publishCoordinatorDecision,
+		RecordCompletion: s.recordCoordinatorActionCompletion,
 	}
 }
 

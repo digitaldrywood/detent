@@ -313,6 +313,9 @@ func (s ActionHTTPDeps) Post(c echo.Context) error {
 		}
 	}
 	if cancelling {
+		if state.Decision == chat.ActionPending && state.CompletedResult != nil {
+			return s.APIError(c, conflictForCancel(chat.ActionSucceeded))
+		}
 		if err := conflictForCancel(state.Decision); err != nil {
 			return s.APIError(c, err)
 		}
@@ -327,6 +330,22 @@ func (s ActionHTTPDeps) Post(c echo.Context) error {
 			return s.APIError(c, err)
 		}
 		return c.JSON(http.StatusOK, chat.ActionExecution{Message: action.Result})
+	}
+	if state.Decision == chat.ActionPending && state.CompletedResult != nil {
+		if state.InputHash != "" && state.InputHash != action.Mutation.InputHash {
+			return s.APIError(c, actionConflict("This proposed change already completed with different arguments"))
+		}
+		if action.Title == "" {
+			action.Title = strings.ReplaceAll(string(action.Kind), "_", " ")
+		}
+		action.Status, action.Result = chat.ActionSucceeded, state.CompletedResult.Message
+		publishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		err := s.Publish(publishCtx, action, state.Claim)
+		cancel()
+		if err != nil {
+			return s.APIError(c, err)
+		}
+		return c.JSON(http.StatusOK, *state.CompletedResult)
 	}
 	if err := conflictForApprove(state.Decision); err != nil {
 		return s.APIError(c, err)
@@ -347,7 +366,15 @@ func (s ActionHTTPDeps) Post(c echo.Context) error {
 			return s.APIError(c, err)
 		}
 		if claim.Decision == chat.ActionSucceeded {
-			if claim.InputHash != "" && claim.InputHash != action.Mutation.InputHash {
+			inputHash := claim.InputHash
+			if inputHash == "" && s.ReadState != nil {
+				reloaded, err := s.ReadState(ctx, action)
+				if err != nil {
+					return s.APIError(c, err)
+				}
+				inputHash = reloaded.InputHash
+			}
+			if inputHash != "" && inputHash != action.Mutation.InputHash {
 				return s.APIError(c, actionConflict("This proposed change already completed with different arguments"))
 			}
 			return c.JSON(http.StatusOK, chat.ActionExecution{Message: "Change completed."})
@@ -367,8 +394,18 @@ func (s ActionHTTPDeps) Post(c echo.Context) error {
 		return s.APIError(c, err)
 	}
 	action.Status, action.Result = chat.ActionSucceeded, result.Message
-	if err := s.Publish(ctx, action, claim); err != nil {
-		return s.APIError(c, err)
+	publishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	publishErr := s.Publish(publishCtx, action, claim)
+	cancel()
+	if publishErr != nil {
+		if s.RecordCompletion != nil {
+			recordCtx, recordCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			if recordErr := s.RecordCompletion(recordCtx, action, result); recordErr != nil {
+				slog.WarnContext(recordCtx, "record action completion receipt", "action_id", action.ID, "conversation_id", action.ConversationID, "error", recordErr)
+			}
+			recordCancel()
+		}
+		return s.APIError(c, publishErr)
 	}
 	return c.JSON(http.StatusOK, result)
 }
@@ -553,6 +590,13 @@ func PublishDecision(ctx context.Context, action chat.Action, claim ActionClaim,
 			return operatortool.ErrAccessDenied
 		}
 		if claim.MessageID != "" {
+			current, err := tx.Message(ctx, record.ID, claim.MessageID)
+			if err != nil {
+				return err
+			}
+			if DecisionStatusFromStore(current) == status {
+				return nil
+			}
 			return UpdateMessage(ctx, tx, message, now)
 		}
 		page, err := tx.FilteredMessages(ctx, conversationstore.MessageFilter{ConversationID: record.ID, OperatorResult: action.ID, Limit: 1})

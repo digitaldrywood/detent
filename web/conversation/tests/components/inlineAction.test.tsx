@@ -85,10 +85,23 @@ it("shows an error and does not mark cancelled when Hub cancellation fails", asy
 });
 
 it.each([
-  { decision: "cancel" as const, hubStatus: "rejected", delivery: "rejected" as const, wantStatus: "Cancelled." },
-  { decision: "approve" as const, hubStatus: "succeeded", delivery: "completed" as const, wantStatus: "Change completed." },
-])("restores Hub $decision state in a second client with empty storage while allowing another proposal to execute", async ({ decision, hubStatus, delivery, wantStatus }) => {
-  const submit = vi.fn().mockResolvedValue({ ok: true });
+  { decision: "cancel" as const, hubStatus: "rejected", delivery: "rejected" as const, kind: "text" as const, wantDurable: "cancelled" as const, wantStatus: "Cancelled." },
+  { decision: "approve" as const, hubStatus: "succeeded", delivery: "completed" as const, kind: "text" as const, wantDurable: "completed" as const, wantStatus: "Change completed." },
+  { decision: "pending" as const, hubStatus: "pending", delivery: "sending" as const, kind: "status" as const, wantDurable: "running" as const, wantStatus: "Applying change…" },
+  { decision: "failed" as const, hubStatus: "failed", delivery: "failed" as const, kind: "status" as const, wantDurable: "failed" as const, wantStatus: "Change failed. Request a fresh proposal." },
+])("restores Hub $decision state in a second client with empty storage while allowing another proposal to execute", async ({ decision, hubStatus, delivery, kind, wantDurable, wantStatus }) => {
+  let resolvePending: (() => void) | undefined;
+  const submit = vi.fn().mockImplementation(() => {
+    if (decision === "pending" && resolvePending === undefined) {
+      return new Promise((resolve) => {
+        resolvePending = () => { resolve({ ok: true }); };
+      });
+    }
+    if (decision === "failed" && submit.mock.calls.length === 1) {
+      return Promise.resolve({ ok: false, status: 500, json: async () => ({ message: "The change could not be applied" }) });
+    }
+    return Promise.resolve({ ok: true });
+  });
   vi.stubGlobal("fetch", submit);
 
   const firstProposal = { id: "req_first", request_id: "req_first", kind: "edit_item", project_id: "prj_test", title: "First edit" };
@@ -98,53 +111,55 @@ it.each([
     assistantMessage({ id: "msg_prop_2", seq: 2, turn_id: "turn_2", kind: "status", text: "Second edit proposal", data: { operator_action: { action: secondProposal, conversation_id: "conv_test" } } }),
   ];
 
-  // Client 1 opens both proposals and cancels or completes the first.
-  const firstClient = render(
-    <Timeline detail={detail({ messages: initialMessages })} onLoadOlder={vi.fn()} onRetry={vi.fn()} onDismiss={vi.fn()} />,
-  );
-  const cardsClient1 = screen.getAllByTestId("operator-action-card");
-  expect(cardsClient1).toHaveLength(2);
-  fireEvent.click(within(cardsClient1[0]!).getByRole("button", { name: decision === "cancel" ? "Cancel" : "Approve" }));
-  await within(cardsClient1[0]!).findByText(wantStatus);
-  expect(submit).toHaveBeenCalledTimes(1);
-  firstClient.unmount();
+  try {
+    // Client 1 opens both proposals and drives the first into cancel, approve, pending, or failed state.
+    const firstClient = render(
+      <Timeline detail={detail({ messages: initialMessages })} onLoadOlder={vi.fn()} onRetry={vi.fn()} onDismiss={vi.fn()} />,
+    );
+    const cardsClient1 = screen.getAllByTestId("operator-action-card");
+    expect(cardsClient1).toHaveLength(2);
+    fireEvent.click(within(cardsClient1[0]!).getByRole("button", { name: decision === "cancel" ? "Cancel" : "Approve" }));
+    await within(cardsClient1[0]!).findByText(wantStatus);
+    expect(within(cardsClient1[0]!).queryByRole("button", { name: "Approve" })).toBeNull();
+    expect(within(cardsClient1[0]!).queryByRole("button", { name: "Cancel" })).toBeNull();
+    expect(submit).toHaveBeenCalledTimes(1);
+    firstClient.unmount();
 
-  // Client 2 reloads with completely empty localStorage and receives the Hub's durable decision message.
-  localStorage.clear();
-  const afterDecisionMessages = [
-    ...initialMessages,
-    assistantMessage({
-      id: "msg_res_1",
-      seq: 3,
-      kind: "text",
-      delivery,
-      text: `First edit: ${hubStatus}.`,
-      data: { operator_action_result: "req_first", operator_action_status: hubStatus },
-    }),
-  ];
-  expect(readActionResults(afterDecisionMessages).get("req_first")).toBe(decision === "cancel" ? "cancelled" : "completed");
-  expect(readActionResults([
-    assistantMessage({ id: "msg_pending", seq: 4, kind: "status", delivery: "sending", text: "Pending", data: { operator_action_result: "req_pending", operator_action_status: "pending" } }),
-    assistantMessage({ id: "msg_failed", seq: 5, kind: "status", delivery: "failed", text: "Failed", data: { operator_action_result: "req_failed", operator_action_status: "failed" } }),
-  ]).size).toBe(0);
+    // Client 2 reloads with completely empty localStorage and receives the Hub's durable decision message.
+    localStorage.clear();
+    const afterDecisionMessages = [
+      ...initialMessages,
+      assistantMessage({
+        id: "msg_res_1",
+        seq: 3,
+        kind,
+        delivery,
+        text: `First edit: ${hubStatus}.`,
+        data: { operator_action_result: "req_first", operator_action_status: hubStatus },
+      }),
+    ];
+    expect(readActionResults(afterDecisionMessages).get("req_first")).toBe(wantDurable);
 
-  render(
-    <Timeline detail={detail({ messages: afterDecisionMessages })} onLoadOlder={vi.fn()} onRetry={vi.fn()} onDismiss={vi.fn()} />,
-  );
-  const cardsClient2 = screen.getAllByTestId("operator-action-card");
-  expect(cardsClient2).toHaveLength(2);
+    render(
+      <Timeline detail={detail({ messages: afterDecisionMessages })} onLoadOlder={vi.fn()} onRetry={vi.fn()} onDismiss={vi.fn()} />,
+    );
+    const cardsClient2 = screen.getAllByTestId("operator-action-card");
+    expect(cardsClient2).toHaveLength(2);
 
-  // Proposal 1 is already settled from Hub state and cannot be submitted again.
-  expect(within(cardsClient2[0]!).getByRole("status").textContent).toBe(wantStatus);
-  expect(within(cardsClient2[0]!).queryByRole("button", { name: "Approve" })).toBeNull();
-  expect(within(cardsClient2[0]!).queryByRole("button", { name: "Cancel" })).toBeNull();
+    // Proposal 1 agrees with Client 1 from Hub state and cannot be submitted again.
+    expect(within(cardsClient2[0]!).getByRole("status").textContent).toBe(wantStatus);
+    expect(within(cardsClient2[0]!).queryByRole("button", { name: "Approve" })).toBeNull();
+    expect(within(cardsClient2[0]!).queryByRole("button", { name: "Cancel" })).toBeNull();
 
-  // Proposal 2 is separately authorized and can still execute.
-  fireEvent.click(within(cardsClient2[1]!).getByRole("button", { name: "Approve" }));
-  await within(cardsClient2[1]!).findByText("Change completed.");
-  expect(submit).toHaveBeenCalledTimes(2);
-  expect(submit).toHaveBeenLastCalledWith(
-    "/api/v2/projects/prj_test/conversations/conv_test/actions",
-    expect.objectContaining({ body: JSON.stringify(secondProposal) }),
-  );
+    // Proposal 2 is separately authorized and can still execute.
+    fireEvent.click(within(cardsClient2[1]!).getByRole("button", { name: "Approve" }));
+    await within(cardsClient2[1]!).findByText("Change completed.");
+    expect(submit).toHaveBeenCalledTimes(2);
+    expect(submit).toHaveBeenLastCalledWith(
+      "/api/v2/projects/prj_test/conversations/conv_test/actions",
+      expect.objectContaining({ body: JSON.stringify(secondProposal) }),
+    );
+  } finally {
+    resolvePending?.();
+  }
 });

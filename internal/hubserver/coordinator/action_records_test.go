@@ -512,16 +512,260 @@ func TestActionHTTPPostOverlappingDecisions(t *testing.T) {
 			t.Fatalf("executor calls = %d, want 0", calls)
 		}
 	})
+
+	t.Run("completion publication survives request cancellation and recovers after publication failure with one mutation", func(t *testing.T) {
+		t.Parallel()
+		t.Run("client disconnect after execute commits still publishes completion", func(t *testing.T) {
+			t.Parallel()
+			reqCtx, cancelReq := context.WithCancel(t.Context())
+			defer cancelReq()
+			var executeCalls atomic.Int32
+			var publishedStatus chat.ActionStatus
+			var publishCtxErr error
+			action := chat.Action{
+				Kind:      operatortool.EditItem,
+				ProjectID: "prj_example",
+				RequestID: "req_disconnect",
+				Arguments: json.RawMessage(`{"work_item_id":"wi_1","title":"Updated"}`),
+			}
+			deps := newActionTestDeps(
+				nil,
+				func(context.Context, chat.Action) (ActionState, error) {
+					return ActionState{}, nil
+				},
+				func(context.Context, chat.Action) (ActionClaim, error) {
+					return ActionClaim{MessageID: "msg_disconnect", Sequence: 1, CreatedAt: time.Unix(1, 0).UTC()}, nil
+				},
+				func(context.Context, chat.Action) (chat.ActionExecution, error) {
+					executeCalls.Add(1)
+					cancelReq()
+					return chat.ActionExecution{Message: "Issue updated."}, nil
+				},
+				func(ctx context.Context, a chat.Action, _ ActionClaim) error {
+					publishCtxErr = ctx.Err()
+					publishedStatus = a.Status
+					return nil
+				},
+			)
+			c, rec := newActionTestContextWithContext(t, reqCtx, action)
+			if err := deps.Post(c); err != nil {
+				t.Fatalf("Post() error = %v", err)
+			}
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d (%s), want %d", rec.Code, rec.Body.String(), http.StatusOK)
+			}
+			if publishCtxErr != nil {
+				t.Fatalf("publish ctx.Err() = %v, want nil after request cancel", publishCtxErr)
+			}
+			if publishedStatus != chat.ActionSucceeded {
+				t.Fatalf("publishedStatus = %q, want %q", publishedStatus, chat.ActionSucceeded)
+			}
+			if calls := executeCalls.Load(); calls != 1 {
+				t.Fatalf("executeCalls = %d, want 1", calls)
+			}
+		})
+
+		t.Run("interrupted publication records receipt and recovers without re-executing", func(t *testing.T) {
+			t.Parallel()
+			var mu sync.Mutex
+			var decision chat.ActionStatus
+			var decisionHash string
+			var claimRecord ActionClaim
+			var recordedResult *chat.ActionExecution
+			var executeCalls atomic.Int32
+			var publishCalls atomic.Int32
+			action := chat.Action{
+				Kind:      operatortool.EditItem,
+				ProjectID: "prj_example",
+				RequestID: "req_publish_recover",
+				Arguments: json.RawMessage(`{"work_item_id":"wi_1","title":"Recovered"}`),
+			}
+			otherArgsAction := action
+			otherArgsAction.Arguments = json.RawMessage(`{"work_item_id":"wi_1","title":"Different"}`)
+			cancelAction := action
+			cancelAction.Status = chat.ActionRejected
+
+			deps := newActionTestDeps(
+				nil,
+				func(context.Context, chat.Action) (ActionState, error) {
+					mu.Lock()
+					defer mu.Unlock()
+					var resultCopy *chat.ActionExecution
+					if recordedResult != nil {
+						r := *recordedResult
+						resultCopy = &r
+					}
+					return ActionState{
+						Decision:        decision,
+						InputHash:       decisionHash,
+						Claim:           claimRecord,
+						CompletedResult: resultCopy,
+					}, nil
+				},
+				func(_ context.Context, a chat.Action) (ActionClaim, error) {
+					mu.Lock()
+					defer mu.Unlock()
+					if decision != "" {
+						return ActionClaim{}, conflictForApprove(decision)
+					}
+					decision = chat.ActionPending
+					decisionHash = a.Mutation.InputHash
+					claimRecord = ActionClaim{MessageID: "msg_recover", Sequence: 1, CreatedAt: time.Unix(1, 0).UTC(), InputHash: a.Mutation.InputHash}
+					return claimRecord, nil
+				},
+				func(context.Context, chat.Action) (chat.ActionExecution, error) {
+					executeCalls.Add(1)
+					return chat.ActionExecution{Message: "Issue updated."}, nil
+				},
+				func(_ context.Context, a chat.Action, claim ActionClaim) error {
+					if publishCalls.Add(1) == 1 {
+						return errors.New("interrupted publication")
+					}
+					mu.Lock()
+					defer mu.Unlock()
+					if claim.MessageID != claimRecord.MessageID {
+						return errors.New("missing claim message id on recovery")
+					}
+					decision = a.Status
+					return nil
+				},
+			)
+			deps.RecordCompletion = func(_ context.Context, a chat.Action, res chat.ActionExecution) error {
+				mu.Lock()
+				defer mu.Unlock()
+				r := res
+				recordedResult = &r
+				decisionHash = a.Mutation.InputHash
+				return nil
+			}
+
+			firstCtx, firstRec := newActionTestContext(t, action)
+			if err := deps.Post(firstCtx); err != nil {
+				t.Fatalf("first Post() error = %v", err)
+			}
+			if firstRec.Code != http.StatusInternalServerError {
+				t.Fatalf("first status = %d (%s), want %d", firstRec.Code, firstRec.Body.String(), http.StatusInternalServerError)
+			}
+
+			cancelCtx, cancelRec := newActionTestContext(t, cancelAction)
+			if err := deps.Post(cancelCtx); err != nil {
+				t.Fatalf("cancel Post() error = %v", err)
+			}
+			if cancelRec.Code != http.StatusConflict {
+				t.Fatalf("cancel status = %d (%s), want %d", cancelRec.Code, cancelRec.Body.String(), http.StatusConflict)
+			}
+
+			mismatchCtx, mismatchRec := newActionTestContext(t, otherArgsAction)
+			if err := deps.Post(mismatchCtx); err != nil {
+				t.Fatalf("mismatch Post() error = %v", err)
+			}
+			if mismatchRec.Code != http.StatusConflict {
+				t.Fatalf("mismatch status = %d (%s), want %d", mismatchRec.Code, mismatchRec.Body.String(), http.StatusConflict)
+			}
+
+			recoverCtx, recoverRec := newActionTestContext(t, action)
+			if err := deps.Post(recoverCtx); err != nil {
+				t.Fatalf("recover Post() error = %v", err)
+			}
+			if recoverRec.Code != http.StatusOK {
+				t.Fatalf("recover status = %d (%s), want %d", recoverRec.Code, recoverRec.Body.String(), http.StatusOK)
+			}
+			var recovered chat.ActionExecution
+			if err := json.Unmarshal(recoverRec.Body.Bytes(), &recovered); err != nil {
+				t.Fatalf("decode recovered response: %v", err)
+			}
+			if recovered.Message != "Issue updated." {
+				t.Fatalf("recovered message = %q, want %q", recovered.Message, "Issue updated.")
+			}
+			mu.Lock()
+			finalDecision := decision
+			mu.Unlock()
+			if finalDecision != chat.ActionSucceeded {
+				t.Fatalf("final durable decision = %q, want %q", finalDecision, chat.ActionSucceeded)
+			}
+			if calls := executeCalls.Load(); calls != 1 {
+				t.Fatalf("executeCalls = %d, want 1", calls)
+			}
+		})
+	})
+
+	t.Run("claim replay with archived empty row data reloads archive hash and rejects mismatched payload", func(t *testing.T) {
+		t.Parallel()
+		firstAction := chat.Action{
+			Kind:      operatortool.EditItem,
+			ProjectID: "prj_example",
+			RequestID: "req_archived_replay",
+			Arguments: json.RawMessage(`{"work_item_id":"wi_1","title":"First"}`),
+		}
+		secondAction := chat.Action{
+			Kind:      operatortool.EditItem,
+			ProjectID: "prj_example",
+			RequestID: "req_archived_replay",
+			Arguments: json.RawMessage(`{"work_item_id":"wi_1","title":"Second"}`),
+		}
+		firstMutation, err := (mutation.Metadata{
+			PrincipalID:    "user_example",
+			OrganizationID: "org_example",
+			ProjectID:      "prj_example",
+			Action:         string(firstAction.Kind),
+			Source:         "chat",
+			Confirmation:   "explicit",
+		}).Bind(firstAction.RequestID, firstAction.Arguments)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var readCalls atomic.Int32
+		var executeCalls atomic.Int32
+		deps := newActionTestDeps(
+			nil,
+			func(context.Context, chat.Action) (ActionState, error) {
+				if readCalls.Add(1) == 1 {
+					return ActionState{}, nil
+				}
+				return ActionState{Decision: chat.ActionSucceeded, InputHash: firstMutation.InputHash}, nil
+			},
+			func(context.Context, chat.Action) (ActionClaim, error) {
+				return ActionClaim{Decision: chat.ActionSucceeded, InputHash: ""}, nil
+			},
+			func(context.Context, chat.Action) (chat.ActionExecution, error) {
+				executeCalls.Add(1)
+				return chat.ActionExecution{Message: "Issue updated."}, nil
+			},
+			func(context.Context, chat.Action, ActionClaim) error {
+				return nil
+			},
+		)
+
+		c, rec := newActionTestContext(t, secondAction)
+		if err := deps.Post(c); err != nil {
+			t.Fatalf("Post() error = %v", err)
+		}
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("status = %d (%s), want %d", rec.Code, rec.Body.String(), http.StatusConflict)
+		}
+		if readCalls.Load() != 2 {
+			t.Fatalf("readCalls = %d, want 2 (initial read + archive-aware replay read)", readCalls.Load())
+		}
+		if executeCalls.Load() != 0 {
+			t.Fatalf("executeCalls = %d, want 0", executeCalls.Load())
+		}
+	})
 }
 
 func newActionTestContext(t *testing.T, action chat.Action) (echo.Context, *httptest.ResponseRecorder) {
+	t.Helper()
+	return newActionTestContextWithContext(t, t.Context(), action)
+}
+
+func newActionTestContextWithContext(t *testing.T, ctx context.Context, action chat.Action) (echo.Context, *httptest.ResponseRecorder) {
 	t.Helper()
 	body, err := json.Marshal(action)
 	if err != nil {
 		t.Fatal(err)
 	}
 	e := echo.New()
-	req := httptest.NewRequest(http.MethodPost, "/api/v2/organizations/org_example/projects/prj_example/conversations/conv_example/actions", bytes.NewReader(body))
+	req := httptest.NewRequest(http.MethodPost, "/api/v2/organizations/org_example/projects/prj_example/conversations/conv_example/actions", bytes.NewReader(body)).WithContext(ctx)
 	req = req.WithContext(operatortool.WithConnection(req.Context(), operatortool.Connection{
 		ID: "conn_example",
 		Identity: operatortool.Identity{
