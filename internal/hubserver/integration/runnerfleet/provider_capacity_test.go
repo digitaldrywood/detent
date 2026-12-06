@@ -285,6 +285,19 @@ func TestProviderCapacityClaimObservations(t *testing.T) {
 			if count != 1 {
 				t.Fatalf("model-changed replay consumed %d slots, want 1", count)
 			}
+			clock.Advance(time.Second)
+			raised := report
+			raised.MaxConcurrent = 4
+			raised.ObservedAt = clock.Now()
+			raised.ResetAt = time.Time{}
+			hubfixture.PublishCapacity(t, f, r, raised)
+			response = f.Hub.Request(t, http.MethodGet, r.IdentityPath()+"/routing", hubfixture.AdminToken, nil)
+			hubfixture.RequireStatus(t, response, http.StatusOK)
+			var updated runnerauth.Runner
+			hubfixture.Decode(t, response, &updated)
+			if len(updated.ProviderCapacity) != 1 || updated.ProviderCapacity[0].MaxConcurrent != 4 {
+				t.Fatalf("fleet routing retained stale reservation max_concurrent instead of fresh report limit: %+v", updated.ProviderCapacity)
+			}
 		})
 	}
 }
@@ -891,6 +904,13 @@ func TestProviderPhaseSwapIsTenantScoped(t *testing.T) {
 	hubfixture.Decode(t, response, &renewed)
 	if renewed.ID != local.lease.ID || renewed.FencingToken != local.lease.FencingToken || renewed.ProviderReservation == nil || renewed.ProviderReservation.Requirement != code {
 		t.Fatalf("swap changed the fence or selected the wrong account: %+v", renewed)
+	}
+	codeOtherModel := providercapacity.Requirement{Role: code.Role, Backend: code.Backend, Model: "different-model"}
+	response = swap(first, local.lease, local.runner, plan, codeOtherModel, local.sequence)
+	hubfixture.RequireStatus(t, response, http.StatusOK)
+	hubfixture.Decode(t, response, &renewed)
+	if renewed.ID != local.lease.ID || renewed.FencingToken != local.lease.FencingToken || renewed.ProviderReservation == nil || renewed.ProviderReservation.Requirement != code {
+		t.Fatalf("model-only phase replay changed lease or reservation: %+v", renewed)
 	}
 	response = swap(second, other.lease, other.runner, plan, code, other.sequence)
 	hubfixture.RequireStatus(t, response, http.StatusOK)
