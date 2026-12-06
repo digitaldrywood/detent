@@ -15,6 +15,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/scheduler"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/telemetry"
+	"github.com/digitaldrywood/detent/internal/testenv"
 )
 
 const operatorStopIntegrationWaitTimeout = 10 * time.Second
@@ -636,22 +637,23 @@ func waitForOperatorStopCompletion(t *testing.T, completed <-chan store.Workflow
 
 func waitForOperatorStopState(t *testing.T, orch *orchestrator.Orchestrator, ready func(orchestrator.State) bool) orchestrator.State {
 	t.Helper()
-	deadline := time.NewTimer(operatorStopIntegrationWaitTimeout)
-	defer deadline.Stop()
-	for {
-		ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
-		state, err := orch.State(ctx)
-		cancel()
-		if err == nil && ready(state) {
-			return state
+	ctx, cancel := context.WithTimeout(t.Context(), operatorStopIntegrationWaitTimeout)
+	defer cancel()
+	var result orchestrator.State
+	testenv.WaitUntil(t, ctx, func() error {
+		stateCtx, stateCancel := context.WithTimeout(ctx, 250*time.Millisecond)
+		state, err := orch.State(stateCtx)
+		stateCancel()
+		if err != nil {
+			return err
 		}
-		select {
-		case <-deadline.C:
-			t.Fatal("timed out waiting for operator stop state")
-		default:
-			time.Sleep(time.Millisecond)
+		if !ready(state) {
+			return errors.New("waiting for operator stop state")
 		}
-	}
+		result = state
+		return nil
+	})
+	return result
 }
 
 func hasOperatorStopAudit(events []store.WorkflowPhaseEvent, result orchestrator.StopRunResult) bool {

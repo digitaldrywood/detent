@@ -24,7 +24,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/project"
 	"github.com/digitaldrywood/detent/internal/scheduler"
 	"github.com/digitaldrywood/detent/internal/selector"
-
+	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/testutil/projectfixture"
 )
 
@@ -1376,78 +1376,55 @@ func waitForWorkflowWatcher(t *testing.T, ready <-chan struct{}) {
 func waitForProjectLog(t *testing.T, logs *lockedBuffer, want string) {
 	t.Helper()
 
-	ticker := time.NewTicker(10 * time.Millisecond)
-	defer ticker.Stop()
-	deadline := time.After(projectTestWaitTimeout)
-
-	for {
-		if strings.Contains(logs.String(), want) {
-			return
+	ctx, cancel := context.WithTimeout(t.Context(), projectTestWaitTimeout)
+	defer cancel()
+	testenv.WaitUntil(t, ctx, func() error {
+		got := logs.String()
+		if !strings.Contains(got, want) {
+			return fmt.Errorf("waiting for project log %q; logs = %q", want, got)
 		}
-		select {
-		case <-ticker.C:
-		case <-deadline:
-			t.Fatalf("timed out waiting for project log %q; logs = %q", want, logs.String())
-		}
-	}
+		return nil
+	})
 }
 
 func waitForWorkflowReloadError(t *testing.T, got *project.Project) {
 	t.Helper()
 
-	ticker := time.NewTicker(10 * time.Millisecond)
-	defer ticker.Stop()
-	deadline := time.After(projectTestWaitTimeout)
-
-	for {
+	ctx, cancel := context.WithTimeout(t.Context(), projectTestWaitTimeout)
+	defer cancel()
+	testenv.WaitUntil(t, ctx, func() error {
 		status := got.WorkflowSourceStatus()
-		if status.LastReloadError != "" && !status.ReloadFailedAt.IsZero() {
-			return
+		if status.LastReloadError == "" || status.ReloadFailedAt.IsZero() {
+			return fmt.Errorf("waiting for workflow reload failure; status = %#v", status)
 		}
-		select {
-		case <-ticker.C:
-		case <-deadline:
-			t.Fatalf("timed out waiting for workflow reload failure; status = %#v", got.WorkflowSourceStatus())
-		}
-	}
+		return nil
+	})
 }
 
 func waitForWorkflowWatcherArmed(t *testing.T, got *project.Project) {
 	t.Helper()
 
-	ticker := time.NewTicker(10 * time.Millisecond)
-	defer ticker.Stop()
-	deadline := time.After(projectTestWaitTimeout)
-
-	for {
-		if got.WorkflowSourceStatus().WatcherArmed {
-			return
+	ctx, cancel := context.WithTimeout(t.Context(), projectTestWaitTimeout)
+	defer cancel()
+	testenv.WaitUntil(t, ctx, func() error {
+		if !got.WorkflowSourceStatus().WatcherArmed {
+			return errors.New("waiting for workflow watcher to become armed")
 		}
-		select {
-		case <-ticker.C:
-		case <-deadline:
-			t.Fatal("timed out waiting for workflow watcher to become armed")
-		}
-	}
+		return nil
+	})
 }
 
 func waitForWorkflowPrompt(t *testing.T, got *project.Project, want string) {
 	t.Helper()
 
-	ticker := time.NewTicker(10 * time.Millisecond)
-	defer ticker.Stop()
-	deadline := time.After(projectTestWaitTimeout)
-
-	for {
-		if got.Workflow().Prompt == want {
-			return
+	ctx, cancel := context.WithTimeout(t.Context(), projectTestWaitTimeout)
+	defer cancel()
+	testenv.WaitUntil(t, ctx, func() error {
+		if prompt := got.Workflow().Prompt; prompt != want {
+			return fmt.Errorf("waiting for workflow prompt %q, got %q", want, prompt)
 		}
-		select {
-		case <-ticker.C:
-		case <-deadline:
-			t.Fatalf("timed out waiting for workflow prompt %q, got %q", want, got.Workflow().Prompt)
-		}
-	}
+		return nil
+	})
 }
 
 func writeProjectGateWorkflow(t *testing.T, path string, intervalMS int, issueID string, prompt string) {

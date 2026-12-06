@@ -2585,75 +2585,58 @@ func runOrchestrator(t *testing.T, orch *orchestrator.Orchestrator) func() {
 func waitForState(t *testing.T, orch *orchestrator.Orchestrator, ready func(orchestrator.State) bool) orchestrator.State {
 	t.Helper()
 
-	return waitForStateWithin(t, orch, time.Second, ready)
+	return waitForStateContext(t, t.Context(), orch, ready)
 }
 
 func waitForStateWithin(t *testing.T, orch *orchestrator.Orchestrator, timeout time.Duration, ready func(orchestrator.State) bool) orchestrator.State {
 	t.Helper()
 
-	deadline := time.NewTimer(timeout)
-	defer deadline.Stop()
-	ticker := time.NewTicker(time.Millisecond)
-	defer ticker.Stop()
-	var lastState orchestrator.State
-	var lastErr error
-	for {
-		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-		state, err := orch.State(ctx)
-		cancel()
-		lastState = state
-		lastErr = err
-		if err == nil && ready(state) {
-			return state
-		}
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
+	defer cancel()
+	return waitForStateContext(t, ctx, orch, ready)
+}
 
-		select {
-		case <-deadline.C:
-			t.Fatalf(
-				"timed out waiting for orchestrator state; last_state=%#v event_history=%#v last_error=%v",
-				lastState,
-				lastState.RecentEvents,
-				lastErr,
-			)
-		case <-ticker.C:
+func waitForStateContext(t *testing.T, ctx context.Context, orch *orchestrator.Orchestrator, ready func(orchestrator.State) bool) orchestrator.State {
+	t.Helper()
+
+	ctx = testenv.WaitContext(t, ctx)
+	var result orchestrator.State
+	testenv.WaitUntil(t, ctx, func() error {
+		stateCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+		state, err := orch.State(stateCtx)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("waiting for orchestrator state: %w; last_state=%#v event_history=%#v", err, state, state.RecentEvents)
 		}
-	}
+		if !ready(state) {
+			return fmt.Errorf("waiting for orchestrator state: condition not met; last_state=%#v event_history=%#v", state, state.RecentEvents)
+		}
+		result = state
+		return nil
+	})
+	return result
 }
 
 func waitForFetchCalls(t *testing.T, tracker *fakeConnector, want int) {
 	t.Helper()
 
-	deadline := time.After(time.Second)
-	for {
-		if tracker.fetchCandidateCalls() >= want {
-			return
+	testenv.WaitUntil(t, t.Context(), func() error {
+		if got := tracker.fetchCandidateCalls(); got < want {
+			return fmt.Errorf("waiting for %d FetchCandidateIssues() calls; got %d", want, got)
 		}
-
-		select {
-		case <-deadline:
-			t.Fatalf("timed out waiting for %d FetchCandidateIssues() calls; got %d", want, tracker.fetchCandidateCalls())
-		default:
-			time.Sleep(time.Millisecond)
-		}
-	}
+		return nil
+	})
 }
 
 func waitForFetchByStatesCalls(t *testing.T, tracker *fakeConnector, want int) {
 	t.Helper()
 
-	deadline := time.After(time.Second)
-	for {
-		if tracker.fetchByStatesCalls() >= want {
-			return
+	testenv.WaitUntil(t, t.Context(), func() error {
+		if got := tracker.fetchByStatesCalls(); got < want {
+			return fmt.Errorf("waiting for %d FetchIssuesByStates() calls; got %d", want, got)
 		}
-
-		select {
-		case <-deadline:
-			t.Fatalf("timed out waiting for %d FetchIssuesByStates() calls; got %d", want, tracker.fetchByStatesCalls())
-		default:
-			time.Sleep(time.Millisecond)
-		}
-	}
+		return nil
+	})
 }
 
 func stateRequestsContain(requests [][]string, want []string) bool {
@@ -3278,40 +3261,29 @@ func (c *fakeConnector) setCandidatePullRequest(issueID string, pullRequest *con
 func waitForStateUpdate(t *testing.T, tracker *fakeConnector, want stateUpdateCall) {
 	t.Helper()
 
-	deadline := time.After(time.Second)
-	for {
-		for _, got := range tracker.stateUpdateCalls() {
+	testenv.WaitUntil(t, t.Context(), func() error {
+		calls := tracker.stateUpdateCalls()
+		for _, got := range calls {
 			if got == want {
-				return
+				return nil
 			}
 		}
-
-		select {
-		case <-deadline:
-			t.Fatalf("timed out waiting for state update %#v; got %#v", want, tracker.stateUpdateCalls())
-		default:
-			time.Sleep(time.Millisecond)
-		}
-	}
+		return fmt.Errorf("waiting for state update %#v; got %#v", want, calls)
+	})
 }
 
 func waitForWorkflowMetricEvents(t *testing.T, recorder *workflowMetricsRecorder, want int) []store.WorkflowPhaseEvent {
 	t.Helper()
 
-	deadline := time.After(time.Second)
-	for {
-		events := recorder.snapshot()
-		if len(events) >= want {
-			return events
+	var events []store.WorkflowPhaseEvent
+	testenv.WaitUntil(t, t.Context(), func() error {
+		events = recorder.snapshot()
+		if len(events) < want {
+			return fmt.Errorf("waiting for %d workflow metric events; got %#v", want, events)
 		}
-
-		select {
-		case <-deadline:
-			t.Fatalf("timed out waiting for %d workflow metric events; got %#v", want, events)
-		default:
-			time.Sleep(time.Millisecond)
-		}
-	}
+		return nil
+	})
+	return events
 }
 
 func stateUpdateCallsContainInOrder(got []stateUpdateCall, want []stateUpdateCall) bool {
