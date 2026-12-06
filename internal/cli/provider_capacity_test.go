@@ -10,7 +10,6 @@ import (
 	"reflect"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -126,7 +125,11 @@ func TestRunnerProviderReports(t *testing.T) {
 					}
 				} else {
 					report := reports[0]
-					if report.Provider != "openai" || report.Backend != "codex" || report.AccountAlias != test.alias || report.MaxConcurrent != 0 || report.Availability != "unknown" || !report.ObservedAt.Equal(now) || !reflect.DeepEqual(report.Models, []string{"sol", "astra", "provider_default"}) {
+					wantAvailability := "unknown"
+					if test.usage {
+						wantAvailability = "available"
+					}
+					if report.Provider != "openai" || report.Backend != "codex" || report.AccountAlias != test.alias || report.MaxConcurrent != 0 || report.Availability != wantAvailability || !report.ObservedAt.Equal(now) || !reflect.DeepEqual(report.Models, []string{"sol", "astra", "provider_default"}) {
 						t.Fatalf("default report=%+v", report)
 					}
 					raw, err := json.Marshal(report)
@@ -516,24 +519,12 @@ func TestRunnerProviderReportsProactiveRefreshAndAccountLabel(t *testing.T) {
 			}
 			usage := &runner.ProviderUsage{}
 			percent := 42.0
-			refreshed := make(chan struct{})
-			var refreshOnce sync.Once
 			source := runnerProviderReportsWithProbes(t.Context(), func() globalconfig.Config { return cfg }, "runner-alias", func() time.Time { return now }, providerReportProbes{
 				models: func(context.Context, workflowconfig.AgentBackend) ([]runner.AgentModel, error) {
 					return []runner.AgentModel{{ID: "sol", Model: "sol"}}, nil
 				},
 				account: func(context.Context, workflowconfig.AgentBackend) (runner.AgentAccountInfo, error) {
 					return runner.AgentAccountInfo{Billing: "subscription", AccountLabel: "operator@example.com"}, nil
-				},
-				refreshCapacity: func(_ context.Context, backend workflowconfig.AgentBackend, u *runner.ProviderUsage, at time.Time) {
-					refreshOnce.Do(func() {
-						go func() {
-							u.Observe(backend.ID, &telemetry.RateLimits{
-								Primary: &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: &percent, ObservedAt: &at},
-							})
-							close(refreshed)
-						}()
-					})
 				},
 			}, usage)
 
@@ -544,12 +535,14 @@ func TestRunnerProviderReportsProactiveRefreshAndAccountLabel(t *testing.T) {
 			if reports[0].AccountLabel != "operator@example.com" || reports[0].Billing != "subscription" {
 				t.Fatalf("first report account/billing = (%q, %q), want (operator@example.com, subscription)", reports[0].AccountLabel, reports[0].Billing)
 			}
-			<-refreshed
+			usage.Observe("codex", &telemetry.RateLimits{
+				Primary: &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: &percent, ObservedAt: &now},
+			})
 			reports, err = source()
 			if err != nil || len(reports) != 1 {
 				t.Fatalf("second source() = (%+v, %v)", reports, err)
 			}
-			if reports[0].AccountLabel != "operator@example.com" || reports[0].Billing != "subscription" || len(reports[0].UsageWindows) != 1 || reports[0].UsageWindows[0].Kind != "five_hour" || reports[0].UsageWindows[0].PercentUsed == nil || *reports[0].UsageWindows[0].PercentUsed != 42 {
+			if reports[0].AccountLabel != "operator@example.com" || reports[0].Billing != "subscription" || reports[0].Availability != "available" || len(reports[0].UsageWindows) != 1 || reports[0].UsageWindows[0].Kind != "five_hour" || reports[0].UsageWindows[0].PercentUsed == nil || *reports[0].UsageWindows[0].PercentUsed != 42 {
 				t.Fatalf("second report = %+v", reports[0])
 			}
 		})

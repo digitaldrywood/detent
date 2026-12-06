@@ -219,6 +219,15 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 		if heartbeat, ok := scheduling.(remoterunner.Heartbeater); ok {
 			workers.Go(func() { remoterunner.RunHeartbeats(runCtx, heartbeat, cfg.remoteHeartbeatTicker, logger) })
 		}
+		if cfg.Global.Client.IdentityFile != "" || cfg.Global.Client.ProviderCapacityFile != "" {
+			workers.Go(func() {
+				runProviderUsagePoller(runCtx, providerUsagePoller{
+					configuration: selected.Current,
+					usage:         usage,
+					logger:        logger,
+				})
+			})
+		}
 		<-runCtx.Done()
 		return context.Cause(runCtx)
 	})

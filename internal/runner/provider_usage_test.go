@@ -622,3 +622,200 @@ func TestProviderUsageNonOpenAICodexFallsBackToAccountProbe(t *testing.T) {
 		}
 	})
 }
+
+type noopPollBackend struct{}
+
+func (noopPollBackend) RunTurn(context.Context, AgentTurnRequest, AgentUpdateHandler) (AgentTurnResult, error) {
+	return AgentTurnResult{}, nil
+}
+
+func TestProviderUsagePollProviderAndAvailabilityPrecedence(t *testing.T) {
+	t.Parallel()
+	base := time.Date(2026, 12, 6, 18, 0, 0, 0, time.UTC)
+	resetAt := base.Add(3 * time.Hour)
+	p25 := 25.0
+	p100 := 100.0
+	p40 := 40.0
+
+	tests := []struct {
+		name             string
+		cfg              config.AgentBackend
+		backend          AgentBackend
+		wantErr          bool
+		wantAvailability string
+		wantResetAt      time.Time
+		wantBilling      string
+		wantLabel        string
+		wantWindows      int
+	}{
+		{
+			name: "available capacity backend",
+			cfg:  config.AgentBackend{ID: "antigravity", Kind: config.AgentBackendAntigravity},
+			backend: capacityReadBackend{
+				account: "agy",
+				read: func(context.Context) (CapacityObservation, error) {
+					return CapacityObservation{
+						Billing: "subscription",
+						Status:  CapacityStatus{Available: true},
+						RateLimits: &telemetry.RateLimits{
+							Primary: &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: &p25, ResetAt: &resetAt, ObservedAt: &base},
+						},
+					}, nil
+				},
+			},
+			wantAvailability: "available",
+			wantBilling:      "subscription",
+			wantWindows:      1,
+		},
+		{
+			name: "exhausted capacity backend with reset hint",
+			cfg:  config.AgentBackend{ID: "codex", Kind: config.AgentBackendCodex},
+			backend: capacityReadBackend{
+				account: "codex-home",
+				read: func(context.Context) (CapacityObservation, error) {
+					return CapacityObservation{
+						AccountID:    "acct-1",
+						AccountLabel: "user@example.com",
+						AccountKnown: true,
+						Billing:      "subscription",
+						Status:       CapacityStatus{Available: true},
+						RateLimits: &telemetry.RateLimits{
+							Primary: &telemetry.RateLimitBucket{
+								WindowKind:  "five_hour",
+								PercentUsed: &p100,
+								Status:      telemetry.RateLimitStatusExhausted,
+								ResetAt:     &resetAt,
+								ObservedAt:  &base,
+							},
+						},
+					}, nil
+				},
+			},
+			wantAvailability: "exhausted",
+			wantResetAt:      resetAt,
+			wantBilling:      "subscription",
+			wantLabel:        "user@example.com",
+			wantWindows:      1,
+		},
+		{
+			name: "account-only backend records billing without usage availability",
+			cfg:  config.AgentBackend{ID: "claude", Kind: config.AgentBackendClaudeCode},
+			backend: accountOnlyBackend{
+				info: func(context.Context, AgentProcessRequest) (AgentAccountInfo, error) {
+					return AgentAccountInfo{Billing: "subscription", AccountLabel: "claude@example.com", AccountKnown: true}, nil
+				},
+			},
+			wantAvailability: "",
+			wantBilling:      "subscription",
+			wantLabel:        "claude@example.com",
+		},
+		{
+			name: "unsupported capacity read is skipped cleanly",
+			cfg:  config.AgentBackend{ID: "codex-api", Kind: config.AgentBackendCodex},
+			backend: capacityReadBackend{
+				account: "codex-api",
+				read: func(context.Context) (CapacityObservation, error) {
+					return CapacityObservation{Billing: "api_key", AccountLabel: "api@example.com", AccountKnown: true}, ErrCapacityReadUnsupported
+				},
+			},
+			wantAvailability: "",
+			wantBilling:      "api_key",
+			wantLabel:        "api@example.com",
+		},
+		{
+			name:        "backend without capacity or account probes is skipped cleanly",
+			cfg:         config.AgentBackend{ID: "opencode", Kind: config.AgentBackendOpenCode},
+			backend:     noopPollBackend{},
+			wantBilling: "unknown",
+		},
+		{
+			name: "failing probe returns error",
+			cfg:  config.AgentBackend{ID: "antigravity", Kind: config.AgentBackendAntigravity},
+			backend: capacityReadBackend{
+				account: "agy",
+				read: func(context.Context) (CapacityObservation, error) {
+					return CapacityObservation{}, errors.New("cli failed")
+				},
+			},
+			wantErr:     true,
+			wantBilling: "unknown",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			usage := &ProviderUsage{}
+			err := usage.PollProvider(t.Context(), tt.cfg, tt.backend, base)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("PollProvider() err = %v, wantErr = %v", err, tt.wantErr)
+			}
+			snap := usage.Snapshot(tt.cfg.ID)
+			if snap.Availability != tt.wantAvailability || !snap.ResetAt.Equal(tt.wantResetAt) || snap.Billing != tt.wantBilling || snap.AccountLabel != tt.wantLabel || len(snap.Windows) != tt.wantWindows {
+				t.Fatalf("Snapshot(%q) = %+v", tt.cfg.ID, snap)
+			}
+		})
+	}
+
+	t.Run("newer active turn supersedes older poll and older poll does not overwrite newer active turn", func(t *testing.T) {
+		t.Parallel()
+		usage := &ProviderUsage{}
+		cfg := config.AgentBackend{ID: "antigravity", Kind: config.AgentBackendAntigravity}
+		older := base
+		newer := base.Add(15 * time.Minute)
+		exhaustedReset := newer.Add(2 * time.Hour)
+
+		if err := usage.PollProvider(t.Context(), cfg, capacityReadBackend{
+			account: "agy",
+			read: func(context.Context) (CapacityObservation, error) {
+				return CapacityObservation{
+					Billing: "subscription",
+					Status:  CapacityStatus{Available: true},
+					RateLimits: &telemetry.RateLimits{
+						Primary: &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: &p25, ObservedAt: &older},
+					},
+				}, nil
+			},
+		}, older); err != nil {
+			t.Fatal(err)
+		}
+
+		usage.ObserveUpdate(cfg.ID, AgentUpdate{
+			Billing: "subscription",
+			RateLimits: &telemetry.RateLimits{
+				Primary: &telemetry.RateLimitBucket{
+					WindowKind:  "five_hour",
+					PercentUsed: &p100,
+					Status:      telemetry.RateLimitStatusExhausted,
+					ResetAt:     &exhaustedReset,
+					ObservedAt:  &newer,
+				},
+			},
+		})
+		snap := usage.Snapshot(cfg.ID)
+		if snap.Availability != "exhausted" || !snap.ResetAt.Equal(exhaustedReset) || len(snap.Windows) != 1 || *snap.Windows[0].PercentUsed != 100 {
+			t.Fatalf("after active turn snapshot = %+v", snap)
+		}
+
+		// Older poll result arriving later must not overwrite the newer active turn.
+		stalePollAt := base.Add(5 * time.Minute)
+		if err := usage.PollProvider(t.Context(), cfg, capacityReadBackend{
+			account: "agy-late",
+			read: func(context.Context) (CapacityObservation, error) {
+				return CapacityObservation{
+					Billing: "subscription",
+					Status:  CapacityStatus{Available: true},
+					RateLimits: &telemetry.RateLimits{
+						Primary: &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: &p40, ObservedAt: &stalePollAt},
+					},
+				}, nil
+			},
+		}, stalePollAt); err != nil {
+			t.Fatal(err)
+		}
+		snap = usage.Snapshot(cfg.ID)
+		if snap.Availability != "exhausted" || !snap.ResetAt.Equal(exhaustedReset) || len(snap.Windows) != 1 || *snap.Windows[0].PercentUsed != 100 {
+			t.Fatalf("older poll overwrote active turn: %+v", snap)
+		}
+	})
+}
