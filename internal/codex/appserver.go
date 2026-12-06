@@ -278,6 +278,7 @@ type Model struct {
 type Account struct {
 	Type               string
 	PlanType           string
+	Email              string
 	RequiresOpenAIAuth bool
 }
 
@@ -718,6 +719,9 @@ func (s *AppServer) ReadCapacity(ctx context.Context) (observation runner.Capaci
 	if err != nil {
 		return observation, err
 	}
+	observation.Billing = account.BillingBasis()
+	observation.AccountLabel = account.Email
+	observation.AccountKnown = true
 	if !account.SubscriptionBased() {
 		return observation, runner.ErrCapacityReadUnsupported
 	}
@@ -766,6 +770,7 @@ func (s *AppServer) account(ctx context.Context, transport Transport) (account A
 		Account *struct {
 			Type     string `json:"type"`
 			PlanType string `json:"planType"`
+			Email    string `json:"email"`
 		} `json:"account"`
 		RequiresOpenAIAuth bool `json:"requiresOpenaiAuth"`
 	}
@@ -776,6 +781,7 @@ func (s *AppServer) account(ctx context.Context, transport Transport) (account A
 	if response.Account != nil {
 		account.Type = strings.TrimSpace(response.Account.Type)
 		account.PlanType = strings.TrimSpace(response.Account.PlanType)
+		account.Email = strings.TrimSpace(response.Account.Email)
 	}
 	return account, nil
 }

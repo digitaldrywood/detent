@@ -4619,6 +4619,7 @@ type ProviderReservation struct {
 	ObservedAt         time.Time
 	ResetAt            *time.Time
 	Reason             string
+	AccountLabel       string
 }
 
 type ProviderReservationModel struct {
@@ -5492,6 +5493,7 @@ type RunnerProviderReport struct {
 	Availability       string
 	ObservedAt         time.Time
 	ResetAt            *time.Time
+	AccountLabel       string
 }
 
 type RunnerProviderReportModel struct {

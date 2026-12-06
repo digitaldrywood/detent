@@ -25,6 +25,7 @@ type Options struct {
 	Effort          string
 	TurnTimeout     time.Duration
 	StallTimeout    time.Duration
+	Now             func() time.Time
 }
 
 type AgentBackend struct {
@@ -35,6 +36,8 @@ type AgentBackend struct {
 var _ runner.AgentBackend = (*AgentBackend)(nil)
 var _ runner.AgentResumeVerifier = (*AgentBackend)(nil)
 var _ runner.AgentToolBackend = (*AgentBackend)(nil)
+var _ runner.AgentCapacityReader = (*AgentBackend)(nil)
+var _ runner.AgentBillingProvider = (*AgentBackend)(nil)
 
 func NewAgentBackend(options Options) (*AgentBackend, error) {
 	if options.CommandFactory == nil {

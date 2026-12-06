@@ -9,7 +9,9 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"strings"
 	"time"
+	"unicode"
 )
 
 const MaxAge = 2 * time.Minute
@@ -74,6 +76,7 @@ type Report struct {
 	Provider             string        `json:"provider"`
 	Backend              string        `json:"backend"`
 	AccountAlias         string        `json:"account_alias"`
+	AccountLabel         string        `json:"account_label,omitempty"`
 	SharedAccountAlias   string        `json:"shared_account_alias,omitempty"`
 	Models               []string      `json:"models"`
 	ModelDetails         []ModelDetail `json:"model_details,omitempty"`
@@ -111,6 +114,9 @@ func Validate(reports []Report) error {
 	for _, r := range reports {
 		if !token.MatchString(r.Provider) || !token.MatchString(r.Backend) || !alias.MatchString(r.AccountAlias) || r.SharedAccountAlias != "" && !alias.MatchString(r.SharedAccountAlias) {
 			return errors.New("provider reports need bounded provider/backend identifiers and opaque account aliases")
+		}
+		if !ValidAccountLabel(r.AccountLabel) {
+			return errors.New("provider account label must be a bounded single-line identifier")
 		}
 		if seen[r.Backend] {
 			return errors.New("each backend must identify exactly one local account")
@@ -260,6 +266,23 @@ func validateUsageWindows(windows []UsageWindow) error {
 		}
 	}
 	return nil
+}
+
+const maxAccountLabel = 128
+
+func ValidAccountLabel(label string) bool {
+	if label == "" {
+		return true
+	}
+	if strings.TrimSpace(label) != label || len([]rune(label)) > maxAccountLabel {
+		return false
+	}
+	for _, r := range label {
+		if unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
 }
 
 func ValidBilling(billing string) bool {
