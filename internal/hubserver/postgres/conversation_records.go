@@ -281,12 +281,20 @@ func (s *session) DeletedConversationAttachments(ctx context.Context, after conv
 	return conversationrecords.DeletedConversationAttachments(ctx, s.transactionHandle(), after, limit)
 }
 
+func (s *session) HasConversationAttachmentReclaimLease(ctx context.Context, archiveID, id string, leaseStartedAt time.Time) (bool, error) {
+	return conversationrecords.HasConversationAttachmentReclaimLease(ctx, s.transactionHandle(), archiveID, id, leaseStartedAt)
+}
+
 func (s *session) PlanDeletedConversationAttachmentReclaim(ctx context.Context, project tracker.ProjectID, conversationID, id string, now time.Time) (conversationstore.AttachmentReclaimPlan, error) {
 	return conversationrecords.PlanDeletedConversationAttachmentReclaim(ctx, s.transactionHandle(), s, project, conversationID, id, now)
 }
 
-func (s *session) FinalizeDeletedConversationAttachmentReclaim(ctx context.Context, project tracker.ProjectID, conversationID, id string) (bool, error) {
-	return conversationrecords.FinalizeDeletedConversationAttachmentReclaim(ctx, s.transactionHandle(), s, project, conversationID, id)
+func (s *session) ReleaseConversationAttachmentReclaimLease(ctx context.Context, archiveID, id string, leaseStartedAt time.Time) error {
+	return conversationrecords.ReleaseConversationAttachmentReclaimLease(ctx, s.transactionHandle(), archiveID, id, leaseStartedAt)
+}
+
+func (s *session) FinalizeDeletedConversationAttachmentReclaim(ctx context.Context, project tracker.ProjectID, conversationID, id string, leaseStartedAt time.Time) (bool, error) {
+	return conversationrecords.FinalizeDeletedConversationAttachmentReclaim(ctx, s.transactionHandle(), s, project, conversationID, id, leaseStartedAt)
 }
 
 func (s *session) CompactionCandidates(ctx context.Context, cursor string, before, now time.Time, limit int) (conversationstore.CompactionPage, error) {

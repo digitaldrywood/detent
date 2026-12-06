@@ -51,6 +51,9 @@ func (s ArchiveStore) DeleteContent(ctx context.Context, organization string, re
 	if ref.Validate(organization) != nil {
 		return attachment.ErrInvalid
 	}
+	if err := attachment.CheckDeleteGuard(ctx); err != nil {
+		return err
+	}
 	_, err := s.Call(ctx, entryauthority.ContentRequest{Organization: organization, Reference: ref, Delete: true})
 	return err
 }

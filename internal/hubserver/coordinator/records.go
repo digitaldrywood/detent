@@ -457,9 +457,11 @@ func (c RecordDeps) DeliverCommands(ctx context.Context, id string) error {
 		receipt.UpdatedAt = now
 		plan := conversations.ConversationPublicationPlan{Service: c.Service, Record: conversations.ConversationRecordFromStore(record), Now: now, Coordinator: true}
 		if err := plan.RecordReceipt(ctx, receipt); err != nil {
+			plan.ReleaseStaged(ctx)
 			return err
 		}
 		prepared := plan.Context(ctx)
+		registered := false
 		if err := c.WriteTenant(prepared, organization, func(w tenantstore.Writer) error {
 			if _, err := w.LockConversation(prepared, record.ProjectID, id); err != nil {
 				return err
@@ -480,13 +482,20 @@ func (c RecordDeps) DeliverCommands(ctx context.Context, id string) error {
 			if err := conversations.RegisterPreparedConversationObjects(prepared, w, organization, plan.Prepared, now); err != nil {
 				return err
 			}
+			registered = true
 			stored.Receipt, stored.UpdatedAt = receipt, now
 			if err := w.UpdateCommand(prepared, stored); err != nil {
 				return err
 			}
 			return AppendEvent(prepared, w, organization, id, conversation.EventCommandReceipt, receipt, now)
 		}); err != nil {
+			plan.ReleaseStaged(ctx)
 			return err
+		}
+		if registered {
+			plan.MarkCommitted()
+		} else {
+			plan.ReleaseStaged(ctx)
 		}
 		c.Service.Broker.Notify(id)
 	}

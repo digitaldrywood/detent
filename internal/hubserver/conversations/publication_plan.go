@@ -33,6 +33,8 @@ type ConversationPublicationPlan struct {
 	revisions        map[string]int64
 	Messages         map[string]ConversationMessageRecord
 	stageID          string
+	staged           []artifactstore.ArchiveOwner
+	committed        bool
 }
 
 func (p *ConversationPublicationPlan) Event(ctx context.Context, body any) error {
@@ -77,6 +79,9 @@ func (p *ConversationPublicationPlan) Prepare(ctx context.Context, content []byt
 		}
 		return ref, err
 	}
+	if stage.ArchiveID != "" {
+		p.staged = append(p.staged, stage)
+	}
 	p.Prepared[key] = ref
 	p.Reads.store(organization+"/"+ContentArchiveID(organization, ref), content)
 	return ref, nil
@@ -120,6 +125,41 @@ func (p *ConversationPublicationPlan) stagePreparedObject(ctx context.Context, r
 		return artifactstore.ArchiveOwner{}, err
 	}
 	return stage, nil
+}
+
+func (p *ConversationPublicationPlan) MarkCommitted() {
+	if p == nil {
+		return
+	}
+	p.committed = true
+	p.staged = nil
+}
+
+func (p *ConversationPublicationPlan) ReleaseStaged(ctx context.Context) {
+	if p == nil || p.committed || len(p.staged) == 0 {
+		return
+	}
+	stages := p.staged
+	p.staged = nil
+	if p.Service == nil || p.Service.Server == nil {
+		return
+	}
+	repo := p.Service.Server.config().TenantRepository
+	if repo == nil {
+		return
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), hubapi.DefaultCleanupBudget)
+	defer cancel()
+	if err := repo.WriteTenant(cleanupCtx, stages[0].OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+		for _, stage := range stages {
+			if err := w.RemoveArchiveOwner(cleanupCtx, stage); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil && p.Service.Logger != nil {
+		p.Service.Logger.Warn("conversation.publication_stage_release_failed", "organization_id", stages[0].OrganizationID, "count", len(stages), "error", err)
+	}
 }
 
 func (p *ConversationPublicationPlan) releaseStagedOwner(ctx context.Context, stage artifactstore.ArchiveOwner) {

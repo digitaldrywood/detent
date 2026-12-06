@@ -189,6 +189,7 @@ func (m *ConversationLinkMutation) Prepare(ctx context.Context, workItem LinkedW
 		Service: m.service.conversations(), Record: record, Original: m.original, Now: m.now,
 		Prepared: make(PreparedConversationContents), Reads: &ConversationArchiveReads{Content: map[string][]byte{}},
 	}
+	m.publication = publication
 	result, err := hubapi.MarshalString(map[string]any{"issue": ConversationIssueResult(record)})
 	if err != nil {
 		return err
@@ -223,6 +224,18 @@ func (m *ConversationLinkMutation) Prepare(ctx context.Context, workItem LinkedW
 	publication.Record.ContentID = record.ContentID
 	m.publication, m.issue = publication, workItem.Issue
 	return nil
+}
+
+func (m *ConversationLinkMutation) ReleaseStaged(ctx context.Context) {
+	if m != nil && m.publication != nil {
+		m.publication.ReleaseStaged(ctx)
+	}
+}
+
+func (m *ConversationLinkMutation) MarkCommitted() {
+	if m != nil && m.publication != nil {
+		m.publication.MarkCommitted()
+	}
 }
 
 func (m *ConversationLinkMutation) Write(ctx context.Context, writer tenantstore.Writer, workItem LinkedWorkItem) error {
@@ -364,6 +377,7 @@ func (s *Server) commandLinkConversationPG(ctx context.Context, scope hubauth.In
 	}
 	now := s.config().Now().UTC().Truncate(time.Microsecond)
 	link := &ConversationLinkMutation{service: s, scope: scope, original: preview, request: request, now: now}
+	defer link.ReleaseStaged(ctx)
 	issueRequest := conversationLinkedIssueRequest(preview, request, next)
 	hash, err := hubapi.CommandHash(issueRequest)
 	if err != nil {
@@ -383,6 +397,7 @@ func (s *Server) commandLinkConversationPG(ctx context.Context, scope hubauth.In
 	if err := s.deps.LinkWorkItem(ctx, scope, operation, issueRequest, link); err != nil {
 		return nil, err
 	}
+	link.MarkCommitted()
 	return s.conversationLinkResultPG(ctx, scope, project, id, next)
 }
 
@@ -904,6 +919,7 @@ func (s *Server) commandPostConversationPG(ctx context.Context, scope hubauth.In
 		return nil, err
 	}
 	plan := &ConversationPublicationPlan{Service: service, Record: current, Original: current, Now: s.config().Now().UTC().Truncate(time.Microsecond)}
+	defer plan.ReleaseStaged(ctx)
 	ctx = plan.Context(ctx)
 	dispatchFence := leasestore.Fence{LeaseID: current.Execution.Owner.LeaseID, FencingToken: current.Execution.Owner.FencingToken}
 	var question conversationstore.Question
@@ -1388,6 +1404,7 @@ func (s *Server) commandPostConversationPG(ctx context.Context, scope hubauth.In
 		}
 		return nil, TranslateConversationError(err)
 	}
+	plan.MarkCommitted()
 	if replay {
 		return json.Marshal(receipt)
 	}
@@ -1524,6 +1541,7 @@ func (s *Server) commandCreateConversationPG(ctx context.Context, scope hubauth.
 	if err != nil {
 		return nil, TranslateConversationError(err)
 	}
+	plan.MarkCommitted()
 	resource := ProjectConversation(stored)
 	resource.WebURL, err = s.canonicalBrowserLink(ctx, conversationCursorURL(stored))
 	if err != nil {

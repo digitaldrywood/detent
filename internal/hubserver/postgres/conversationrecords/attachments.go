@@ -204,6 +204,9 @@ func PlanDeletedConversationAttachmentReclaim(ctx context.Context, tx pgcore.Tra
 	if charged > 0 && !host.ArchiveBillingPresent() {
 		return conversationstore.AttachmentReclaimPlan{}, nil
 	}
+	if _, err := tx.DB.Exec(ctx, `DELETE FROM archive_object_owners WHERE organization_id=$1 AND archive_id=$2 AND owner_kind='conversation-publication' AND created_at<=$3`, tx.Organization, object.ArchiveID, now.Add(-conversationstore.AttachmentReclaimLease)); err != nil {
+		return conversationstore.AttachmentReclaimPlan{}, pgcore.MapError(ctx, err)
+	}
 	referenced, err := conversationBlobReferencedOutside(ctx, tx, host, object.ArchiveID, a.ContentID, id, object.Reference.Key)
 	if err != nil || referenced {
 		return conversationstore.AttachmentReclaimPlan{}, err
@@ -225,10 +228,30 @@ func PlanDeletedConversationAttachmentReclaim(ctx context.Context, tx pgcore.Tra
 		return conversationstore.AttachmentReclaimPlan{}, pgcore.MapError(ctx, err)
 	}
 	ref := object.Reference
-	return conversationstore.AttachmentReclaimPlan{ArchiveID: object.ArchiveID, LeaseExpiresAt: now.Add(conversationstore.AttachmentReclaimLease), Delete: &ref}, nil
+	return conversationstore.AttachmentReclaimPlan{ArchiveID: object.ArchiveID, LeaseStartedAt: now, LeaseExpiresAt: now.Add(conversationstore.AttachmentReclaimLease), Delete: &ref}, nil
 }
 
-func FinalizeDeletedConversationAttachmentReclaim(ctx context.Context, tx pgcore.Transaction, host AttachmentHost, project tracker.ProjectID, conversationID, id string) (bool, error) {
+func HasConversationAttachmentReclaimLease(ctx context.Context, tx pgcore.Transaction, archiveID, id string, leaseStartedAt time.Time) (bool, error) {
+	if archiveID == "" || id == "" || leaseStartedAt.IsZero() {
+		return false, nil
+	}
+	var held bool
+	err := tx.DB.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM archive_object_owners WHERE organization_id=$1 AND archive_id=$2 AND owner_kind=$3 AND owner_id=$4 AND created_at=$5)`, tx.Organization, archiveID, conversationAttachmentReclaimOwnerKind, id, leaseStartedAt).Scan(&held)
+	return held, pgcore.MapError(ctx, err)
+}
+
+func ReleaseConversationAttachmentReclaimLease(ctx context.Context, tx pgcore.Transaction, archiveID, id string, leaseStartedAt time.Time) error {
+	if archiveID == "" || id == "" || leaseStartedAt.IsZero() {
+		return nil
+	}
+	_, err := tx.DB.Exec(ctx, `DELETE FROM archive_object_owners WHERE organization_id=$1 AND archive_id=$2 AND owner_kind=$3 AND owner_id=$4 AND created_at=$5`, tx.Organization, archiveID, conversationAttachmentReclaimOwnerKind, id, leaseStartedAt)
+	return pgcore.MapError(ctx, err)
+}
+
+func FinalizeDeletedConversationAttachmentReclaim(ctx context.Context, tx pgcore.Transaction, host AttachmentHost, project tracker.ProjectID, conversationID, id string, leaseStartedAt time.Time) (bool, error) {
+	if leaseStartedAt.IsZero() {
+		return false, nil
+	}
 	a, charged, err := conversationAttachmentCharge(ctx, tx, project, conversationID, id)
 	if errors.Is(err, corestore.ErrNotFound) {
 		return false, nil
@@ -256,6 +279,10 @@ func FinalizeDeletedConversationAttachmentReclaim(ctx context.Context, tx pgcore
 			return false, nil
 		}
 		return false, pgcore.MapError(ctx, err)
+	}
+	held, err := HasConversationAttachmentReclaimLease(ctx, tx, object.ArchiveID, id, leaseStartedAt)
+	if err != nil || !held {
+		return false, err
 	}
 	if charged > 0 && !host.ArchiveBillingPresent() {
 		return false, nil

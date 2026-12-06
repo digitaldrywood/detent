@@ -191,12 +191,15 @@ func (f *ConversationArchive) HandleContent(ctx context.Context, request entryau
 	return nil, nil
 }
 
-func (f *ConversationArchive) DeleteContent(_ context.Context, organization string, ref attachment.ArchiveReference) error {
+func (f *ConversationArchive) DeleteContent(ctx context.Context, organization string, ref attachment.ArchiveReference) error {
 	if err := ref.Validate(organization); err != nil {
 		return err
 	}
 	f.Mu.Lock()
 	defer f.Mu.Unlock()
+	if err := attachment.CheckDeleteGuard(ctx); err != nil {
+		return err
+	}
 	delete(f.Content, ref.Key)
 	return nil
 }

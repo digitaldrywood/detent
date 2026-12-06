@@ -15,6 +15,30 @@ type ArchiveContentStore interface {
 	ReadContent(context.Context, string, ArchiveReference) ([]byte, error)
 }
 
+var ErrDeleteFenced = errors.New("archive content delete fenced")
+
+type deleteGuardKey struct{}
+
+func WithDeleteGuard(ctx context.Context, guard func(context.Context) error) context.Context {
+	if guard == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, deleteGuardKey{}, guard)
+}
+
+func CheckDeleteGuard(ctx context.Context) error {
+	if ctx == nil {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if guard, ok := ctx.Value(deleteGuardKey{}).(func(context.Context) error); ok && guard != nil {
+		return guard(ctx)
+	}
+	return nil
+}
+
 type ArchiveContentDeleter interface {
 	DeleteContent(context.Context, string, ArchiveReference) error
 }
@@ -26,6 +50,9 @@ type ArchiveContents struct {
 func (s ArchiveContents) DeleteContent(ctx context.Context, organization string, ref ArchiveReference) error {
 	if s.Storage == nil || ref.Validate(organization) != nil {
 		return ErrInvalid
+	}
+	if err := CheckDeleteGuard(ctx); err != nil {
+		return err
 	}
 	return s.Storage.Delete(ctx, ref.Key)
 }

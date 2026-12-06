@@ -40,12 +40,14 @@ func (c TurnWriteDeps) Write(ctx context.Context, conversationID string, fn func
 		plan := conversations.ConversationPublicationPlan{Service: c.Service, Record: original, Original: original, Now: now, Coordinator: true}
 		for _, prepare := range preparations {
 			if err := prepare(prepared, &plan); err != nil {
+				plan.ReleaseStaged(ctx)
 				return err
 			}
 		}
 		for id, message := range plan.Messages {
 			message, err = plan.Message(prepared, message)
 			if err != nil {
+				plan.ReleaseStaged(ctx)
 				return err
 			}
 			plan.Messages[id] = message
@@ -53,9 +55,11 @@ func (c TurnWriteDeps) Write(ctx context.Context, conversationID string, fn func
 		for _, body := range plan.Events {
 			raw, err := json.Marshal(body)
 			if err != nil {
+				plan.ReleaseStaged(ctx)
 				return err
 			}
 			if err := plan.PrepareValue(prepared, raw); err != nil {
+				plan.ReleaseStaged(ctx)
 				return err
 			}
 		}
@@ -84,11 +88,15 @@ func (c TurnWriteDeps) Write(ctx context.Context, conversationID string, fn func
 			return err
 		})
 		if errors.Is(err, ErrRevision) {
+			plan.ReleaseStaged(ctx)
 			continue
 		}
-		if err == nil {
-			c.Service.Committed(committed)
+		if err != nil {
+			plan.ReleaseStaged(ctx)
+			return err
 		}
-		return err
+		plan.MarkCommitted()
+		c.Service.Committed(committed)
+		return nil
 	}
 }

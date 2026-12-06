@@ -1458,6 +1458,65 @@ func TestConversationAttachmentPostgresReclaim(t *testing.T) {
 		t.Fatalf("cleanup replacement sweep = %d, %v; want 1", swept, err)
 	}
 
+	// Overlapping sweepers paused inside DeleteContent before the physical delete: takeover and identical re-upload survive when the delayed delete resumes.
+	inFlightPayload := []byte("overlapping sweeper in-flight delete payload")
+	inFlightUpload := uploadConversationAttachmentHTTP(t, h.Handler(), fixtures[0].base, h.AdminToken(), fixtures[0].other, "inflight.txt", "text/plain", inFlightPayload)
+	inFlightObj := readContentObject(t, fixtures[0], fixtures[0].other, inFlightUpload.ID)
+	hubfixture.RequireStatus(t, h.Request(t, http.MethodDelete, inFlightUpload.URL, h.AdminToken(), nil), http.StatusNoContent)
+	deletePaused := make(chan struct{})
+	releaseInFlight := make(chan struct{})
+	var pauseOnce sync.Once
+	objects.setOnDelete(func(key string) error {
+		if key == inFlightObj.Reference.Key {
+			paused := false
+			pauseOnce.Do(func() {
+				paused = true
+				close(deletePaused)
+			})
+			if paused {
+				<-releaseInFlight
+			}
+		}
+		return nil
+	})
+	t.Cleanup(func() {
+		objects.setOnDelete(nil)
+		select {
+		case <-releaseInFlight:
+		default:
+			close(releaseInFlight)
+		}
+	})
+	inFlightDone := make(chan sweepResult, 1)
+	go func() {
+		s, err := sweeper0.SweepAttachments(t.Context())
+		inFlightDone <- sweepResult{swept: s, err: err}
+	}()
+	<-deletePaused
+	if swept, err := freshSweeper.SweepAttachments(t.Context()); err != nil || swept != 0 {
+		t.Fatalf("overlapping sweeper while delete in flight = %d, %v; want 0", swept, err)
+	}
+	advanceClock(conversationstore.AttachmentReclaimLease)
+	if swept, err := freshSweeper.SweepAttachments(t.Context()); err != nil || swept != 1 {
+		t.Fatalf("takeover sweeper while first delete paused = %d, %v; want 1", swept, err)
+	}
+	inFlightReplacement := uploadConversationAttachmentHTTP(t, h.Handler(), fixtures[0].base, h.AdminToken(), fixtures[0].other, "inflight-replacement.txt", "text/plain", inFlightPayload)
+	close(releaseInFlight)
+	inFlightRes := <-inFlightDone
+	objects.setOnDelete(nil)
+	if inFlightRes.err != nil || inFlightRes.swept != 0 {
+		t.Fatalf("resumed stale in-flight sweeper result = %d, %v; want 0, nil", inFlightRes.swept, inFlightRes.err)
+	}
+	inFlightResp := h.Request(t, http.MethodGet, inFlightReplacement.URL, h.AdminToken(), nil)
+	hubfixture.RequireStatus(t, inFlightResp, http.StatusOK)
+	if !bytes.Equal(inFlightResp.Body.Bytes(), inFlightPayload) {
+		t.Fatalf("in-flight replacement download = %q; want %q", inFlightResp.Body.Bytes(), inFlightPayload)
+	}
+	hubfixture.RequireStatus(t, h.Request(t, http.MethodDelete, inFlightReplacement.URL, h.AdminToken(), nil), http.StatusNoContent)
+	if swept, err := freshSweeper.SweepAttachments(t.Context()); err != nil || swept != 1 {
+		t.Fatalf("cleanup in-flight replacement sweep = %d, %v; want 1", swept, err)
+	}
+
 	// Non-reclaimable deleted rows exceeding one batch (200) do not starve newer reclaimable rows.
 	if _, err := admin.ExecContext(t.Context(), `
 		WITH rows AS (
@@ -1570,6 +1629,53 @@ func TestConversationAttachmentPostgresReclaim(t *testing.T) {
 	}
 	if !foundPrepared {
 		t.Fatalf("committed message %s not readable in snapshot: %+v", preparedMsg.ID, snapshot.Messages)
+	}
+
+	// Abandoned publication (clean release and crash expiry) releases its staged owner so the deleted attachment blob and charge are reclaimed once.
+	for _, mode := range []string{"released", "expired"} {
+		abandonedNow := clock()
+		abandonedPayload := []byte("abandoned publication payload " + mode)
+		collabBefore, _ := readCharges(t, fixtures[1].org)
+		abandonedUpload := uploadConversationAttachmentHTTP(t, h.Handler(), fixtures[1].base, h.AdminToken(), fixtures[1].other, "abandoned-"+mode+".txt", "text/plain", abandonedPayload)
+		abandonedObj := readContentObject(t, fixtures[1], fixtures[1].other, abandonedUpload.ID)
+		hubfixture.RequireStatus(t, h.Request(t, http.MethodDelete, abandonedUpload.URL, h.AdminToken(), nil), http.StatusNoContent)
+		abandonedPlan := &conversations.ConversationPublicationPlan{
+			Service:  sweeper1,
+			Record:   conversations.ConversationRecord{OrganizationID: fixtures[1].org, ProjectID: fixtures[1].project, ID: fixtures[1].id},
+			Now:      abandonedNow,
+			Prepared: conversations.PreparedConversationContents{},
+			Reads:    &conversations.ConversationArchiveReads{Content: map[string][]byte{}},
+		}
+		if _, err := abandonedPlan.Prepare(t.Context(), abandonedPayload); err != nil {
+			t.Fatalf("prepare abandoned %s payload: %v", mode, err)
+		}
+		if mode == "released" {
+			abandonedPlan.ReleaseStaged(t.Context())
+		} else {
+			if swept, err := sweeper1.SweepAttachments(t.Context()); err != nil || swept != 0 {
+				t.Fatalf("sweep during active abandoned %s stage = %d, %v; want 0", mode, swept, err)
+			}
+			advanceClock(conversationstore.AttachmentReclaimLease)
+		}
+		if swept, err := sweeper1.SweepAttachments(t.Context()); err != nil || swept != 1 {
+			t.Fatalf("sweep after abandoned %s publication = %d, %v; want 1", mode, swept, err)
+		}
+		if swept, err := sweeper1.SweepAttachments(t.Context()); err != nil || swept != 0 {
+			t.Fatalf("replayed sweep after abandoned %s publication = %d, %v; want 0", mode, swept, err)
+		}
+		if _, err := objects.ReadContent(t.Context(), string(fixtures[1].org), abandonedObj.Reference); err == nil {
+			t.Fatalf("abandoned %s blob remained readable after reclaim", mode)
+		}
+		if collabAfter, _ := readCharges(t, fixtures[1].org); collabAfter != collabBefore {
+			t.Fatalf("abandoned %s charge = %d; want %d", mode, collabAfter, collabBefore)
+		}
+		var abandonedOwners int
+		if err := admin.QueryRowContext(t.Context(), `SELECT count(*) FROM archive_object_owners WHERE organization_id=$1 AND owner_kind='conversation-publication'`, fixtures[1].org).Scan(&abandonedOwners); err != nil {
+			t.Fatal(err)
+		}
+		if abandonedOwners != 0 {
+			t.Fatalf("leftover conversation-publication owners after %s = %d; want 0", mode, abandonedOwners)
+		}
 	}
 }
 

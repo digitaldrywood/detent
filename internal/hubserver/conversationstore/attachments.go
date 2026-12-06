@@ -13,6 +13,7 @@ const AttachmentReclaimLease = 5 * time.Minute
 type AttachmentReclaimPlan struct {
 	Reclaimed      bool
 	ArchiveID      string
+	LeaseStartedAt time.Time
 	LeaseExpiresAt time.Time
 	Delete         *attachment.ArchiveReference
 }
@@ -25,6 +26,7 @@ type AttachmentReclaimCursor struct {
 type AttachmentReader interface {
 	ExpiredConversationAttachments(context.Context, time.Time, int) ([]Attachment, error)
 	DeletedConversationAttachments(context.Context, AttachmentReclaimCursor, int) ([]Attachment, error)
+	HasConversationAttachmentReclaimLease(context.Context, string, string, time.Time) (bool, error)
 	MessageAttachments(context.Context, tracker.ProjectID, string, []string) (map[string][]Attachment, error)
 	MessageSequences(context.Context, string, []string) (map[string]int64, error)
 	AttachmentConversation(context.Context, tracker.ProjectID, string) (Conversation, error)
@@ -43,5 +45,6 @@ type AttachmentWriter interface {
 type AttachmentMaintenanceWriter interface {
 	LockRetainedAttachmentConversation(context.Context, tracker.ProjectID, string) (Conversation, error)
 	PlanDeletedConversationAttachmentReclaim(context.Context, tracker.ProjectID, string, string, time.Time) (AttachmentReclaimPlan, error)
-	FinalizeDeletedConversationAttachmentReclaim(context.Context, tracker.ProjectID, string, string) (bool, error)
+	ReleaseConversationAttachmentReclaimLease(context.Context, string, string, time.Time) error
+	FinalizeDeletedConversationAttachmentReclaim(context.Context, tracker.ProjectID, string, string, time.Time) (bool, error)
 }
