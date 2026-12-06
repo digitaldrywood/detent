@@ -306,7 +306,7 @@ func preProviderRefusalErrorClass(err error) string {
 		return "provider_reservation_missing"
 	case strings.Contains(msg, "provider capacity decreased"):
 		return "provider_capacity_decreased"
-	case strings.Contains(msg, "local provider account or model capability changed"):
+	case strings.Contains(msg, "local provider account or backend capability changed"), strings.Contains(msg, "local provider account or model capability changed"):
 		return "provider_capability_changed"
 	case strings.Contains(msg, "hub returned a different phase provider reservation"):
 		return "provider_phase_reservation_mismatch"

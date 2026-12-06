@@ -276,7 +276,7 @@ func TestPreProviderIdenticalRefusalBackoffEndToEnd(t *testing.T) {
 				return runner.RunResult{}, err
 			}
 			defer stop()
-			startErr := req.Execution.Start(guarded, tracker.NativeExecutionIdentity{Role: "code", Backend: "codex", Model: "wrong-model"})
+			startErr := req.Execution.Start(guarded, tracker.NativeExecutionIdentity{Role: "code", Backend: "other-backend", Model: "gpt-6-astra"})
 			if !errors.Is(startErr, runner.ErrExecutionAuthorityUnavailable) {
 				return runner.RunResult{}, fmt.Errorf("expected ErrExecutionAuthorityUnavailable, got %v", startErr)
 			}

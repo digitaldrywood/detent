@@ -747,9 +747,9 @@ func testProviderSchedulerEndToEnd(t *testing.T, unavailable string) {
 	if err != nil || len(models) != 1 || models[0].Model != "sol" || *launches != 1 {
 		t.Fatalf("workspace wrapper catalog = %+v, %v; launches=%d", models, err, *launches)
 	}
-	report.Models = []string{"other-model"}
+	report.AccountAlias = "other-account"
 	if err := execution.Start(t.Context(), tracker.NativeExecutionIdentity{Role: "code", Backend: "codex", Model: "sol"}); !errors.Is(err, runner.ErrExecutionAuthorityUnavailable) {
-		t.Fatalf("incompatible local model start = %v", err)
+		t.Fatalf("incompatible local account start = %v", err)
 	}
 	if err := scheduler.ReleaseClaim(t.Context(), issue.ID, "failed"); err != nil {
 		t.Fatal(err)

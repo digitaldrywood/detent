@@ -343,10 +343,10 @@ func (s *Service) setLeaseProviderPhase(ctx context.Context, w tenantstore.Write
 	if !found {
 		active = providercapacity.Requirement{}
 	}
-	if active == requirement {
+	if active.Role == requirement.Role && active.Backend == requirement.Backend {
 		return nil
 	}
-	if active != phase.Expected {
+	if active.Role != phase.Expected.Role || active.Backend != phase.Expected.Backend {
 		return claimapi.ProviderWait("provider_phase_changed", "Current provider permit differs from the phase being retired")
 	}
 	if err := w.DropProviderReservation(ctx, id); err != nil || release {

@@ -434,9 +434,7 @@ func TenantFleetProviderViews(records []runnerstore.FleetRecord, leases []runner
 			}
 			accounts[key] = a
 			if !now.Before(report.ObservedAt) && now.Before(report.ObservedAt.Add(providercapacity.MaxAge)) {
-				for _, model := range report.Models {
-					fresh[record.Identity.RunnerID+"\x00"+report.Provider+"\x00"+report.Backend+"\x00"+report.AccountAlias+"\x00"+report.SharedAccountAlias+"\x00"+model] = true
-				}
+				fresh[record.Identity.RunnerID+"\x00"+report.Provider+"\x00"+report.Backend+"\x00"+report.AccountAlias+"\x00"+report.SharedAccountAlias] = true
 			}
 		}
 	}
@@ -462,7 +460,7 @@ func TenantFleetProviderViews(records []runnerstore.FleetRecord, leases []runner
 		}
 		a := accounts[key]
 		a.used++
-		if !fresh[lease.RunnerID+"\x00"+reservation.Report.Provider+"\x00"+reservation.Report.Backend+"\x00"+reservation.Report.AccountAlias+"\x00"+reservation.Report.SharedAccountAlias+"\x00"+reservation.Model] {
+		if !fresh[lease.RunnerID+"\x00"+reservation.Report.Provider+"\x00"+reservation.Report.Backend+"\x00"+reservation.Report.AccountAlias+"\x00"+reservation.Report.SharedAccountAlias] {
 			a.limit = runnerfleet.ProviderConcurrencyLimit(a.limit, reservation.Report.MaxConcurrent)
 		}
 		accounts[key] = a
