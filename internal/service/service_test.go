@@ -473,3 +473,49 @@ func TestServiceNamesSelectDistinctDefinitions(t *testing.T) {
 		})
 	}
 }
+
+func TestWriteDefinitionRejectsNonRegularServiceLogs(t *testing.T) {
+	t.Parallel()
+	for _, scenario := range []string{"symlink", "directory"} {
+		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
+			root := t.TempDir()
+			logsDir := filepath.Join(root, "logs")
+			if err := os.MkdirAll(logsDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			outPath := filepath.Join(logsDir, "service.out.log")
+			errPath := filepath.Join(logsDir, "service.err.log")
+			foreign := filepath.Join(root, "foreign.txt")
+			if err := os.WriteFile(foreign, []byte("untouched"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if scenario == "symlink" {
+				if err := os.Symlink(foreign, errPath); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := os.Mkdir(errPath, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			defPath := filepath.Join(root, "unit.service")
+			err := writeDefinition(Definition{
+				Path:              defPath,
+				Content:           "[Unit]\n",
+				StandardOutPath:   outPath,
+				StandardErrorPath: errPath,
+			})
+			if err == nil {
+				t.Fatalf("writeDefinition() succeeded for %s log path, want error", scenario)
+			}
+			if _, statErr := os.Stat(defPath); !os.IsNotExist(statErr) {
+				t.Fatalf("definition file created despite invalid log path: %v", statErr)
+			}
+			data, readErr := os.ReadFile(foreign)
+			if readErr != nil || string(data) != "untouched" {
+				t.Fatalf("foreign file = %q, %v; want untouched", data, readErr)
+			}
+		})
+	}
+}
