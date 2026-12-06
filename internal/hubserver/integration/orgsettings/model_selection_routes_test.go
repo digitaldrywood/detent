@@ -20,6 +20,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/projectsettings"
 	"github.com/digitaldrywood/detent/internal/runner/agentselect"
+	"github.com/digitaldrywood/detent/internal/selector"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -328,6 +329,114 @@ func TestCloudModelSelectionLegacyReadAndStrictMutation(t *testing.T) {
 		}
 		if sel.Model != "gpt-6.1-sol" || sel.Effort != "high" {
 			t.Fatalf("default Codex Code selection = %q/%q, want gpt-6.1-sol/high", sel.Model, sel.Effort)
+		}
+	})
+
+	t.Run("org empty stages with project very_complex default_level loads through runner and resolves code to astra at medium", func(t *testing.T) {
+		splitHub := hubfixture.NewHostedSecurity(t)
+		splitOwner := splitHub.User(t, "owner", "owner", "owner@example.test", "", "")
+		splitContent := eventstore.NewContent(splitHub.Config.RunDetails)
+		orgEmptyReceipt, err := splitContent.PrepareReceipt(t.Context(), eventstore.Receipt{OrganizationID: splitHub.Primary}, []byte(`{"stages":{}}`))
+		if err != nil {
+			t.Fatalf("PrepareReceipt(org empty stages) error = %v", err)
+		}
+		projectLevelReceipt, err := splitContent.PrepareReceipt(t.Context(), eventstore.Receipt{OrganizationID: splitHub.Primary}, []byte(`{"default_level":"very_complex"}`))
+		if err != nil {
+			t.Fatalf("PrepareReceipt(project very_complex) error = %v", err)
+		}
+		if err := splitHub.Repository.WriteTenant(t.Context(), splitHub.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+			if err := w.SetOrganizationModels(t.Context(), policystore.OrganizationModels{
+				OrganizationID: splitHub.Primary,
+				Revision:       1,
+				Payload:        eventstore.Reference(orgEmptyReceipt.PayloadObjectKey, orgEmptyReceipt.PayloadSHA256, orgEmptyReceipt.PayloadBytes, orgEmptyReceipt.PayloadContentBytes),
+			}, 0); err != nil {
+				return err
+			}
+			rec, err := w.ProjectRecord(t.Context(), splitHub.Project)
+			if err != nil {
+				return err
+			}
+			rec.Settings.ModelKey = projectLevelReceipt.PayloadObjectKey
+			rec.Settings.ModelSHA256 = projectLevelReceipt.PayloadSHA256
+			rec.Settings.ModelBytes = projectLevelReceipt.PayloadBytes
+			rec.Settings.ModelContentBytes = projectLevelReceipt.PayloadContentBytes
+			return w.UpdateProjectModel(t.Context(), rec.Settings)
+		}); err != nil {
+			t.Fatalf("seed split org empty stages and project default_level: %v", err)
+		}
+		var delivered struct {
+			ModelSelection config.ModelSelection `json:"model_selection"`
+		}
+		res := splitHub.Request(t, splitOwner, http.MethodGet, splitHub.Base, nil)
+		hubfixture.RequireStatus(t, res, http.StatusOK)
+		hubfixture.Decode(t, res, &delivered)
+
+		resolved := loadRunnerWorkflow(t, delivered.ModelSelection)
+		sel := agentselect.Resolve(t.Context(), agentselect.ResolveRequest[struct{}]{
+			Role:          "code",
+			Config:        resolved.Config,
+			BackendConfig: resolved.Config.Agents.Backends[0],
+		})
+		if sel.Err != nil {
+			t.Fatalf("agentselect.Resolve(code) error = %v", sel.Err)
+		}
+		if sel.Model != "gpt-6-astra" || sel.Effort != "medium" {
+			t.Fatalf("split org/project Code selection = %q/%q, want gpt-6-astra/medium", sel.Model, sel.Effort)
+		}
+	})
+
+	t.Run("project review backend-only override against org defaults preserves inherited normal model and effort", func(t *testing.T) {
+		reviewHub := hubfixture.NewHostedSecurity(t)
+		reviewOwner := reviewHub.User(t, "owner", "owner", "owner@example.test", "", "")
+		reviewContent := eventstore.NewContent(reviewHub.Config.RunDetails)
+		receipt, err := reviewContent.PrepareReceipt(t.Context(), eventstore.Receipt{OrganizationID: reviewHub.Primary}, []byte(`{"stages":{"review":{"backend":"codex"}}}`))
+		if err != nil {
+			t.Fatalf("PrepareReceipt(review backend-only project) error = %v", err)
+		}
+		if err := reviewHub.Repository.WriteTenant(t.Context(), reviewHub.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+			rec, err := w.ProjectRecord(t.Context(), reviewHub.Project)
+			if err != nil {
+				return err
+			}
+			rec.Settings.ModelKey = receipt.PayloadObjectKey
+			rec.Settings.ModelSHA256 = receipt.PayloadSHA256
+			rec.Settings.ModelBytes = receipt.PayloadBytes
+			rec.Settings.ModelContentBytes = receipt.PayloadContentBytes
+			return w.UpdateProjectModel(t.Context(), rec.Settings)
+		}); err != nil {
+			t.Fatalf("seed project review backend-only override: %v", err)
+		}
+		var delivered struct {
+			ModelSelection config.ModelSelection `json:"model_selection"`
+		}
+		res := reviewHub.Request(t, reviewOwner, http.MethodGet, reviewHub.Base, nil)
+		hubfixture.RequireStatus(t, res, http.StatusOK)
+		hubfixture.Decode(t, res, &delivered)
+
+		resolved := loadRunnerWorkflow(t, delivered.ModelSelection)
+		codexBackend := resolved.Config.Agents.Backends[0]
+		routeSel, _, selectedBackend, err := agentselect.SelectBackendForRole(agentselect.BackendSet[string]{
+			Backends:       map[string]string{codexBackend.ID: "codex"},
+			BackendConfigs: map[string]config.AgentBackend{codexBackend.ID: codexBackend},
+			BackendOrder:   []string{codexBackend.ID},
+			ModelSelection: resolved.Config.EffectiveModelSelection(),
+		}, connector.Issue{}, selector.Context{}, "review")
+		if err != nil {
+			t.Fatalf("agentselect.SelectBackendForRole(review) error = %v", err)
+		}
+		if selectedBackend.Kind != config.AgentBackendCodex || routeSel.BackendID != codexBackend.ID {
+			t.Fatalf("resolved review backend = %q (%q), want codex (%q)", selectedBackend.Kind, routeSel.BackendID, codexBackend.ID)
+		}
+		sel := agentselect.Resolve(t.Context(), agentselect.ResolveRequest[struct{}]{
+			Role:          "review",
+			Config:        resolved.Config,
+			BackendConfig: selectedBackend,
+		})
+		if sel.Err != nil {
+			t.Fatalf("agentselect.Resolve(review) error = %v", sel.Err)
+		}
+		if sel.Model != "gpt-6.1-sol" || sel.Effort != "high" {
+			t.Fatalf("resolved Review selection = %q/%q, want gpt-6.1-sol/high", sel.Model, sel.Effort)
 		}
 	})
 
