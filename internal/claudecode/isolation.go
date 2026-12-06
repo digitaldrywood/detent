@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os/exec"
 	"reflect"
@@ -111,49 +112,7 @@ func verifySandboxProcess(ctx context.Context, input io.Writer, output io.Reader
 	reader := bufio.NewReaderSize(output, 1<<20)
 	done := make(chan error, 1)
 	go func() {
-		encoder := json.NewEncoder(input)
-		for _, subtype := range []string{"initialize", "get_settings"} {
-			if err := encoder.Encode(map[string]any{"type": "control_request", "request_id": subtype, "request": map[string]any{"subtype": subtype}}); err != nil {
-				done <- err
-				return
-			}
-			for {
-				line, err := reader.ReadSlice('\n')
-				if err != nil {
-					done <- err
-					return
-				}
-				var response struct {
-					Type     string `json:"type"`
-					Response struct {
-						Subtype   string `json:"subtype"`
-						RequestID string `json:"request_id"`
-						Response  struct {
-							Effective map[string]any `json:"effective"`
-						} `json:"response"`
-					} `json:"response"`
-				}
-				if err := json.Unmarshal(line, &response); err != nil {
-					done <- errors.New("invalid Claude isolation response")
-					return
-				}
-				if response.Type != "control_response" || response.Response.RequestID != subtype {
-					continue
-				}
-				if response.Response.Subtype != "success" {
-					done <- errors.New("claude cannot verify effective isolation settings")
-					return
-				}
-				if subtype == "get_settings" {
-					if err := VerifyEffectiveIsolation(settings, response.Response.Response.Effective); err != nil {
-						done <- err
-						return
-					}
-				}
-				break
-			}
-		}
-		done <- nil
+		done <- verifyControlHandshake(input, reader, []string{"initialize", "get_settings"}, settings)
 	}()
 	select {
 	case err := <-done:
@@ -161,6 +120,79 @@ func verifySandboxProcess(ctx context.Context, input io.Writer, output io.Reader
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+}
+
+func verifyControlHandshake(input io.Writer, reader *bufio.Reader, subtypes []string, settings map[string]any) error {
+	encoder := json.NewEncoder(input)
+	for _, subtype := range subtypes {
+		if err := encoder.Encode(map[string]any{"type": "control_request", "request_id": subtype, "request": map[string]any{"subtype": subtype}}); err != nil {
+			return err
+		}
+		for {
+			line, readErr := reader.ReadBytes('\n')
+			trimmed := strings.TrimSpace(string(line))
+			if trimmed == "" {
+				if readErr != nil {
+					if errors.Is(readErr, io.EOF) && settings == nil {
+						return ErrResumeUnavailable
+					}
+					return readErr
+				}
+				continue
+			}
+			var response struct {
+				Type                 string `json:"type"`
+				Subtype              string `json:"subtype"`
+				IsError              bool   `json:"is_error"`
+				StartupFailureReason string `json:"startup_failure_reason"`
+				Response             struct {
+					Subtype   string `json:"subtype"`
+					RequestID string `json:"request_id"`
+					Response  struct {
+						Effective map[string]any `json:"effective"`
+					} `json:"response"`
+				} `json:"response"`
+			}
+			if err := json.Unmarshal([]byte(trimmed), &response); err != nil {
+				if settings != nil {
+					return errors.New("invalid Claude isolation response")
+				}
+				return fmt.Errorf("%w: invalid claude resume response", ErrResumeUnavailable)
+			}
+			if response.Type == "result" && (response.IsError || response.StartupFailureReason != "" || strings.HasPrefix(strings.TrimSpace(response.Subtype), "error")) {
+				reason := strings.TrimSpace(response.StartupFailureReason)
+				if reason == "" {
+					reason = strings.TrimSpace(response.Subtype)
+				}
+				if reason == "" {
+					return ErrResumeUnavailable
+				}
+				return fmt.Errorf("%w: %s", ErrResumeUnavailable, reason)
+			}
+			if response.Type != "control_response" || response.Response.RequestID != subtype {
+				if readErr != nil {
+					if errors.Is(readErr, io.EOF) && settings == nil {
+						return ErrResumeUnavailable
+					}
+					return readErr
+				}
+				continue
+			}
+			if response.Response.Subtype != "success" {
+				if settings != nil {
+					return errors.New("claude cannot verify effective isolation settings")
+				}
+				return fmt.Errorf("%w: control request %s failed", ErrResumeUnavailable, subtype)
+			}
+			if subtype == "get_settings" && settings != nil {
+				if err := VerifyEffectiveIsolation(settings, response.Response.Response.Effective); err != nil {
+					return err
+				}
+			}
+			break
+		}
+	}
+	return nil
 }
 
 func VerifyEffectiveIsolation(expected, effective map[string]any) error {

@@ -1,0 +1,433 @@
+package claudecode
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/digitaldrywood/detent/internal/gate"
+	"github.com/digitaldrywood/detent/internal/isolation"
+	"github.com/digitaldrywood/detent/internal/procgroup"
+	"github.com/digitaldrywood/detent/internal/runner"
+	"github.com/digitaldrywood/detent/internal/workspace"
+)
+
+const resumeVerifyHelperEnv = "CLAUDECODE_RESUME_VERIFY_HELPER"
+
+func TestAgentBackendVerifyResume(t *testing.T) {
+	t.Parallel()
+
+	const syntheticSessionID = "11111111-1111-4111-8111-111111111111"
+
+	tests := []struct {
+		name         string
+		sessionID    string
+		mode         string
+		wantErr      error
+		wantContains string
+		wantCalled   bool
+	}{
+		{
+			name:       "empty session id",
+			sessionID:  "   ",
+			wantErr:    runner.ErrAgentResumeUnsupported,
+			wantCalled: false,
+		},
+		{
+			name:       "usable synthetic session",
+			sessionID:  syntheticSessionID,
+			mode:       "usable",
+			wantCalled: true,
+		},
+		{
+			name:         "unavailable transcript",
+			sessionID:    syntheticSessionID,
+			mode:         "missing",
+			wantErr:      ErrResumeUnavailable,
+			wantContains: "resume_target_not_found",
+			wantCalled:   true,
+		},
+		{
+			name:       "premature eof",
+			sessionID:  syntheticSessionID,
+			mode:       "eof",
+			wantErr:    ErrResumeUnavailable,
+			wantCalled: true,
+		},
+		{
+			name:       "invalid json response",
+			sessionID:  syntheticSessionID,
+			mode:       "invalid_json",
+			wantErr:    ErrResumeUnavailable,
+			wantCalled: true,
+		},
+		{
+			name:       "control response error",
+			sessionID:  syntheticSessionID,
+			mode:       "control_error",
+			wantErr:    ErrResumeUnavailable,
+			wantCalled: true,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			ws := t.TempDir()
+			tempDir := t.TempDir()
+			coverDir := t.TempDir()
+			recordPath := filepath.Join(t.TempDir(), "record.json")
+			var gotArgs []string
+			called := false
+
+			backend := newTestBackend(t, Options{
+				CommandFactoryWithArgs: func(ctx context.Context, args []string) *exec.Cmd {
+					called = true
+					gotArgs = append([]string(nil), args...)
+					cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestClaudeResumeVerifyHelper$", "--")
+					cmd.Args = append(cmd.Args, args...)
+					cmd.Env = append(os.Environ(),
+						resumeVerifyHelperEnv+"="+test.mode,
+						"CLAUDECODE_RESUME_RECORD="+recordPath,
+						"GOCOVERDIR="+coverDir,
+					)
+					return cmd
+				},
+			})
+
+			err := backend.VerifyResume(t.Context(), runner.AgentProcessRequest{
+				Workspace: ws,
+				TempDir:   tempDir,
+				Environment: procgroup.Environment{
+					Variables: map[string]string{"CLAUDE_CONFIG_DIR": filepath.Join(tempDir, "claude-config")},
+				},
+			}, runner.AgentResume{SessionID: test.sessionID})
+
+			if called != test.wantCalled {
+				t.Fatalf("command called = %t, want %t (err=%v)", called, test.wantCalled, err)
+			}
+			if test.wantErr != nil {
+				if !errors.Is(err, test.wantErr) {
+					t.Fatalf("VerifyResume() error = %v, want %v", err, test.wantErr)
+				}
+				if test.wantContains != "" && !strings.Contains(err.Error(), test.wantContains) {
+					t.Fatalf("VerifyResume() error = %q, want substring %q", err.Error(), test.wantContains)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("VerifyResume() unexpected error = %v", err)
+			}
+			for _, wantFlag := range []string{"-p", "--output-format", "stream-json", "--verbose", "--input-format", "stream-json", "--resume", syntheticSessionID, "--permission-mode", "plan", "--safe-mode", "--strict-mcp-config", "--disable-slash-commands", "--no-chrome"} {
+				if !slices.Contains(gotArgs, wantFlag) {
+					t.Fatalf("argv %v missing %q", gotArgs, wantFlag)
+				}
+			}
+			raw, err := os.ReadFile(recordPath)
+			if err != nil {
+				t.Fatalf("read helper record: %v", err)
+			}
+			var recorded struct {
+				CWD             string   `json:"cwd"`
+				ClaudeConfigDir string   `json:"claude_config_dir"`
+				Subtypes        []string `json:"subtypes"`
+				SawUserMessage  bool     `json:"saw_user_message"`
+			}
+			if err := json.Unmarshal(raw, &recorded); err != nil {
+				t.Fatalf("decode helper record: %v", err)
+			}
+			if canonicalPath(t, recorded.CWD) != canonicalPath(t, ws) {
+				t.Fatalf("helper cwd = %q, want %q", recorded.CWD, ws)
+			}
+			if recorded.ClaudeConfigDir != filepath.Join(tempDir, "claude-config") {
+				t.Fatalf("CLAUDE_CONFIG_DIR = %q, want %q", recorded.ClaudeConfigDir, filepath.Join(tempDir, "claude-config"))
+			}
+			if !slices.Equal(recorded.Subtypes, []string{"initialize"}) || recorded.SawUserMessage {
+				t.Fatalf("unexpected handshake record: %+v", recorded)
+			}
+		})
+	}
+}
+
+func TestAgentBackendVerifyResumeSandboxIsolation(t *testing.T) {
+	t.Parallel()
+
+	const syntheticSessionID = "22222222-2222-4222-8222-222222222222"
+
+	for _, test := range []struct {
+		name    string
+		mode    string
+		wantErr bool
+	}{
+		{name: "effective sandbox matches", mode: "sandbox_ok", wantErr: false},
+		{name: "weakened sandbox rejected", mode: "sandbox_weak", wantErr: true},
+		{name: "missing transcript under sandbox", mode: "missing", wantErr: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			ws := t.TempDir()
+			tempDir := t.TempDir()
+			coverDir := t.TempDir()
+			var gotArgs []string
+			backend := newTestBackend(t, Options{
+				IsolationPolicy: func() (isolation.Policy, error) {
+					return isolation.Policy{Tier: isolation.Sandbox}, nil
+				},
+				CommandFactoryWithArgs: func(ctx context.Context, args []string) *exec.Cmd {
+					gotArgs = append([]string(nil), args...)
+					cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestClaudeResumeVerifyHelper$", "--")
+					cmd.Args = append(cmd.Args, args...)
+					cmd.Env = append(os.Environ(),
+						resumeVerifyHelperEnv+"="+test.mode,
+						"GOCOVERDIR="+coverDir,
+					)
+					return cmd
+				},
+			})
+
+			err := backend.VerifyResume(t.Context(), runner.AgentProcessRequest{
+				Workspace: ws,
+				TempDir:   tempDir,
+			}, runner.AgentResume{SessionID: syntheticSessionID})
+			if (err != nil) != test.wantErr {
+				t.Fatalf("VerifyResume() error = %v, wantErr = %t", err, test.wantErr)
+			}
+			inputFormatCount := 0
+			for _, arg := range gotArgs {
+				if arg == "--input-format" {
+					inputFormatCount++
+				}
+			}
+			if inputFormatCount != 1 {
+				t.Fatalf("--input-format occurrences = %d in %v, want 1", inputFormatCount, gotArgs)
+			}
+			if !slices.Contains(gotArgs, "--setting-sources") || !slices.Contains(gotArgs, "--settings") {
+				t.Fatalf("sandbox args missing settings flags: %v", gotArgs)
+			}
+		})
+	}
+}
+
+func TestAgentBackendVerifyResumeAttemptFencing(t *testing.T) {
+	t.Parallel()
+
+	const syntheticSessionID = "33333333-3333-4333-8333-333333333333"
+
+	t.Run("tracks authorized launch", func(t *testing.T) {
+		t.Parallel()
+		ws := t.TempDir()
+		coverDir := t.TempDir()
+		var started, finished int
+		ctx := workspace.WithAttemptWorkspace(t.Context(), workspace.AttemptWorkspace{Organization: "org_example", Project: "prj_example", Attempt: "attempt_11111111111111111111111111111111"})
+		ctx = workspace.WithValidationProcessOwner(ctx, func(context.Context, workspace.Info, workspace.Issue, string) (workspace.ValidationProcess, error) {
+			return &fakeValidationProcess{
+				onStarted:  func(procgroup.Identity) error { started++; return nil },
+				onFinished: func(error) error { finished++; return nil },
+			}, nil
+		})
+		backend := newTestBackend(t, Options{
+			CommandFactoryWithArgs: func(ctx context.Context, args []string) *exec.Cmd {
+				cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestClaudeResumeVerifyHelper$", "--")
+				cmd.Args = append(cmd.Args, args...)
+				cmd.Env = append(os.Environ(), resumeVerifyHelperEnv+"=usable", "GOCOVERDIR="+coverDir)
+				return cmd
+			},
+		})
+		if err := backend.VerifyResume(ctx, runner.AgentProcessRequest{Workspace: ws, TempDir: t.TempDir()}, runner.AgentResume{SessionID: syntheticSessionID}); err != nil {
+			t.Fatalf("VerifyResume() error = %v", err)
+		}
+		if started != 1 || finished != 1 {
+			t.Fatalf("fenced process owner calls started=%d finished=%d, want 1/1", started, finished)
+		}
+	})
+
+	t.Run("fails closed without owner", func(t *testing.T) {
+		t.Parallel()
+		ws := t.TempDir()
+		coverDir := t.TempDir()
+		ctx := workspace.WithAttemptWorkspace(t.Context(), workspace.AttemptWorkspace{Organization: "org_example", Project: "prj_example", Attempt: "attempt_11111111111111111111111111111111"})
+		backend := newTestBackend(t, Options{
+			CommandFactoryWithArgs: func(ctx context.Context, args []string) *exec.Cmd {
+				cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestClaudeResumeVerifyHelper$", "--")
+				cmd.Args = append(cmd.Args, args...)
+				cmd.Env = append(os.Environ(), resumeVerifyHelperEnv+"=usable", "GOCOVERDIR="+coverDir)
+				return cmd
+			},
+		})
+		err := backend.VerifyResume(ctx, runner.AgentProcessRequest{Workspace: ws, TempDir: t.TempDir()}, runner.AgentResume{SessionID: syntheticSessionID})
+		if !errors.Is(err, runner.ErrExecutionAuthorityUnavailable) {
+			t.Fatalf("VerifyResume() error = %v, want ErrExecutionAuthorityUnavailable", err)
+		}
+	})
+}
+
+func TestAgentBackendVerifyResumeCancelsHangingProcess(t *testing.T) {
+	t.Parallel()
+
+	ws := t.TempDir()
+	coverDir := t.TempDir()
+	readyPath := filepath.Join(t.TempDir(), "ready")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	backend := newTestBackend(t, Options{
+		CommandFactoryWithArgs: func(cmdCtx context.Context, args []string) *exec.Cmd {
+			cmd := exec.CommandContext(cmdCtx, os.Args[0], "-test.run=^TestClaudeResumeVerifyHelper$", "--")
+			cmd.Args = append(cmd.Args, args...)
+			cmd.Env = append(os.Environ(),
+				resumeVerifyHelperEnv+"=hang",
+				"CLAUDECODE_RESUME_READY="+readyPath,
+				"GOCOVERDIR="+coverDir,
+			)
+			return cmd
+		},
+	})
+
+	done := make(chan error, 1)
+	go func() {
+		done <- backend.VerifyResume(ctx, runner.AgentProcessRequest{Workspace: ws, TempDir: t.TempDir()}, runner.AgentResume{SessionID: "44444444-4444-4444-8444-444444444444"})
+	}()
+
+	for {
+		if _, err := os.Stat(readyPath); err == nil {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("VerifyResume() returned early before cancel: %v", err)
+		case <-t.Context().Done():
+			t.Fatal("timed out waiting for helper readiness")
+		default:
+		}
+	}
+	cancel()
+	err := <-done
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("VerifyResume() error = %v, want context.Canceled", err)
+	}
+}
+
+type fakeValidationProcess struct {
+	onStarted  func(procgroup.Identity) error
+	onFinished func(error) error
+}
+
+func (f *fakeValidationProcess) Started(_ context.Context, identity procgroup.Identity) error {
+	if f.onStarted != nil {
+		return f.onStarted(identity)
+	}
+	return nil
+}
+
+func (f *fakeValidationProcess) Finished(_ context.Context, _ gate.CommandResult, err error) error {
+	if f.onFinished != nil {
+		return f.onFinished(err)
+	}
+	return nil
+}
+
+func TestClaudeResumeVerifyHelper(t *testing.T) {
+	mode := os.Getenv(resumeVerifyHelperEnv)
+	if mode == "" {
+		return
+	}
+	if mode == "hang" {
+		if ready := os.Getenv("CLAUDECODE_RESUME_READY"); ready != "" {
+			_ = os.WriteFile(ready, []byte("ready"), 0o600)
+		}
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		select {}
+	}
+	if mode == "missing" {
+		fmt.Fprintln(os.Stdout, `{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["No conversation found with session ID: 11111111-1111-4111-8111-111111111111"],"startup_failure_reason":"resume_target_not_found"}`)
+		fmt.Fprintln(os.Stderr, "No conversation found with session ID: 11111111-1111-4111-8111-111111111111")
+		os.Exit(1)
+	}
+	if mode == "eof" {
+		os.Exit(0)
+	}
+	if mode == "invalid_json" {
+		fmt.Fprintln(os.Stdout, "not-json")
+		os.Exit(1)
+	}
+
+	args := argsAfterDashDash(os.Args)
+	var settingsJSON string
+	for i := 0; i < len(args)-1; i++ {
+		if args[i] == "--settings" {
+			settingsJSON = args[i+1]
+		}
+	}
+
+	var subtypes []string
+	sawUser := false
+	scanner := bufio.NewScanner(os.Stdin)
+	for scanner.Scan() {
+		var msg struct {
+			Type      string `json:"type"`
+			RequestID string `json:"request_id"`
+			Request   struct {
+				Subtype string `json:"subtype"`
+			} `json:"request"`
+		}
+		if err := json.Unmarshal(scanner.Bytes(), &msg); err != nil {
+			continue
+		}
+		if msg.Type == "user" {
+			sawUser = true
+			continue
+		}
+		if msg.Type != "control_request" {
+			continue
+		}
+		subtypes = append(subtypes, msg.Request.Subtype)
+		if mode == "control_error" {
+			fmt.Fprintf(os.Stdout, `{"type":"control_response","response":{"subtype":"error","request_id":%q,"error":"failed"}}`+"\n", msg.RequestID)
+			os.Exit(1)
+		}
+		switch msg.Request.Subtype {
+		case "initialize":
+			fmt.Fprintf(os.Stdout, `{"type":"control_response","response":{"subtype":"success","request_id":%q,"response":{}}}`+"\n", msg.RequestID)
+		case "get_settings":
+			var effective any = map[string]any{"sandbox": map[string]any{"enabled": false}}
+			if mode == "sandbox_ok" && settingsJSON != "" {
+				var parsed map[string]any
+				if err := json.Unmarshal([]byte(settingsJSON), &parsed); err == nil {
+					effective = parsed
+				}
+			}
+			payload, _ := json.Marshal(map[string]any{
+				"type": "control_response",
+				"response": map[string]any{
+					"subtype":    "success",
+					"request_id": msg.RequestID,
+					"response":   map[string]any{"effective": effective},
+				},
+			})
+			fmt.Fprintln(os.Stdout, string(payload))
+		}
+	}
+
+	if recordPath := os.Getenv("CLAUDECODE_RESUME_RECORD"); recordPath != "" {
+		cwd, _ := os.Getwd()
+		payload, _ := json.Marshal(map[string]any{
+			"cwd":               cwd,
+			"claude_config_dir": os.Getenv("CLAUDE_CONFIG_DIR"),
+			"subtypes":          subtypes,
+			"saw_user_message":  sawUser,
+		})
+		_ = os.WriteFile(recordPath, payload, 0o600)
+	}
+	os.Exit(0)
+}
