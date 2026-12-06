@@ -43,6 +43,7 @@ import {
   SlackIntegrationStatus,
   SpritePool,
   ProjectSpriteAllocation,
+  ProjectSpriteMetrics,
   ProjectsResponse,
   ReporterTemplates,
   OrganizationProjectRank,
@@ -397,6 +398,8 @@ export function makeAccountApi(options: AccountApiOptions) {
       send(SpritePool, "GET", `${projectId ? project(projectId) : base}/sprite-pool`),
     projectSpriteAllocation: (projectId: string) =>
       send(ProjectSpriteAllocation, "GET", `${project(projectId)}/sprite-pool/allocation`),
+    projectSpriteMetrics: (projectId: string, window: "1h" | "6h" | "24h" | "7d" = "24h") =>
+      send(ProjectSpriteMetrics, "GET", `${project(projectId)}/sprite-pool/metrics?window=${encodeURIComponent(window)}`),
     setProjectSpriteAllocation: (input: { projectId: string; desiredCount: number; revision: string; key: string }) =>
       send(ProjectSpriteAllocation, "PUT", `${project(input.projectId)}/sprite-pool/allocation`, {
         desired_count: input.desiredCount,

@@ -72,6 +72,7 @@ func (s *SpriteService) RegisterSpritePoolRoutes(e *echo.Echo) {
 	e.PUT(hubapi.NativeBase+"/sprite-pool", s.SetSpritePool, read)
 	e.GET(hubapi.NativeBase+"/sprite-pool/allocation", s.getProjectSpriteAllocation, read)
 	e.PUT(hubapi.NativeBase+"/sprite-pool/allocation", s.setProjectSpriteAllocation, read)
+	e.GET(hubapi.NativeBase+"/sprite-pool/metrics", s.getProjectSpriteMetrics, read)
 }
 
 func (s *SpriteService) GetSpritePool(c echo.Context) error {

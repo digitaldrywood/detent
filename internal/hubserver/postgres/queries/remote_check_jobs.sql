@@ -196,3 +196,38 @@ WHERE organization_id = $1
       status = 'running'
       OR (status IN ('completed', 'failed') AND failure_attribution <> 'instance')
   );
+
+-- name: SummarizeRemoteCheckJobs :one
+WITH window_jobs AS (
+    SELECT
+        status,
+        failure_attribution,
+        created_at,
+        started_at,
+        finished_at
+    FROM remote_check_jobs
+    WHERE organization_id = $1
+      AND project_id = $2
+      AND created_at >= sqlc.arg(since)::timestamptz
+      AND created_at <= sqlc.arg(until)::timestamptz
+    ORDER BY created_at DESC, job_id DESC
+    LIMIT sqlc.arg(max_rows)::integer
+)
+SELECT
+    count(*)::bigint AS total_jobs,
+    count(*) FILTER (WHERE status = 'queued')::bigint AS queued_jobs,
+    count(*) FILTER (WHERE status = 'running')::bigint AS running_jobs,
+    count(*) FILTER (WHERE status = 'completed')::bigint AS succeeded_jobs,
+    count(*) FILTER (WHERE status = 'failed')::bigint AS failed_jobs,
+    count(*) FILTER (WHERE status = 'cancelled')::bigint AS cancelled_jobs,
+    count(*) FILTER (WHERE status = 'failed' AND failure_attribution = 'source')::bigint AS failed_source_jobs,
+    count(*) FILTER (WHERE status = 'failed' AND failure_attribution = 'instance')::bigint AS failed_instance_jobs,
+    count(*) FILTER (WHERE status = 'failed' AND failure_attribution = '')::bigint AS failed_other_jobs,
+    count(*) FILTER (WHERE started_at IS NOT NULL)::bigint AS claimed_jobs,
+    count(*) FILTER (WHERE started_at IS NOT NULL AND finished_at IS NOT NULL)::bigint AS finished_jobs,
+    COALESCE(percentile_cont(0.5) WITHIN GROUP (ORDER BY GREATEST(0::double precision, EXTRACT(EPOCH FROM (started_at - created_at))::double precision)) FILTER (WHERE started_at IS NOT NULL), 0)::double precision AS queue_wait_p50_seconds,
+    COALESCE(percentile_cont(0.9) WITHIN GROUP (ORDER BY GREATEST(0::double precision, EXTRACT(EPOCH FROM (started_at - created_at))::double precision)) FILTER (WHERE started_at IS NOT NULL), 0)::double precision AS queue_wait_p90_seconds,
+    COALESCE(percentile_cont(0.5) WITHIN GROUP (ORDER BY GREATEST(0::double precision, EXTRACT(EPOCH FROM (finished_at - started_at))::double precision)) FILTER (WHERE started_at IS NOT NULL AND finished_at IS NOT NULL), 0)::double precision AS run_duration_p50_seconds,
+    COALESCE(percentile_cont(0.9) WITHIN GROUP (ORDER BY GREATEST(0::double precision, EXTRACT(EPOCH FROM (finished_at - started_at))::double precision)) FILTER (WHERE started_at IS NOT NULL AND finished_at IS NOT NULL), 0)::double precision AS run_duration_p90_seconds,
+    (COALESCE(SUM(GREATEST(0::double precision, EXTRACT(EPOCH FROM (finished_at - started_at))::double precision)) FILTER (WHERE started_at IS NOT NULL AND finished_at IS NOT NULL), 0) / 60.0)::double precision AS sprite_active_minutes
+FROM window_jobs;

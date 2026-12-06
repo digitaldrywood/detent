@@ -94,7 +94,7 @@ func TestPostgresMCPProjectParity(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			for _, name := range []string{"project_secret_metadata", "repository_freshness", operatortool.GetSpritePool, operatortool.GetProjectSpriteAllocation, operatortool.LocalProjectConfiguration, "get_cutover_receipt"} {
+			for _, name := range []string{"project_secret_metadata", "repository_freshness", operatortool.GetSpritePool, operatortool.GetProjectSpriteAllocation, operatortool.GetProjectSpriteMetrics, operatortool.LocalProjectConfiguration, "get_cutover_receipt"} {
 				t.Run(name, func(t *testing.T) {
 					result, err := e.Execute(ctx, parityToolCall(t, name, map[string]any{"project_id": f.project.ID}))
 					if name == "project_secret_metadata" && (!strings.Contains(string(result.Content), `"present":true`) || strings.Contains(string(result.Content), "example-secret")) {

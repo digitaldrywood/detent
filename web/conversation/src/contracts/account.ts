@@ -1043,6 +1043,39 @@ export const ProjectSpriteAllocation = Schema.Struct({
   revision: Schema.String,
 });
 
+export const ProjectSpriteMetrics = Schema.Struct({
+  project_id: Schema.String,
+  window: Schema.String,
+  window_start: Schema.String,
+  window_end: Schema.String,
+  sample_truncated: Schema.optional(Schema.Boolean),
+  total_jobs: Schema.Number,
+  queued_jobs: Schema.Number,
+  running_jobs: Schema.Number,
+  succeeded_jobs: Schema.Number,
+  failed_jobs: Schema.Number,
+  cancelled_jobs: Schema.Number,
+  failure_attribution: Schema.Struct({
+    source: Schema.Number,
+    instance: Schema.Number,
+    unattributed: Schema.Number,
+  }),
+  claimed_jobs: Schema.Number,
+  finished_jobs: Schema.Number,
+  queue_wait_p50_seconds: Schema.Number,
+  queue_wait_p90_seconds: Schema.Number,
+  run_duration_p50_seconds: Schema.Number,
+  run_duration_p90_seconds: Schema.Number,
+  sprite_active_minutes: Schema.Number,
+  offload: Schema.Struct({
+    remote_jobs_total: Schema.Number,
+    remote_jobs_succeeded: Schema.Number,
+    remote_jobs_failed: Schema.Number,
+    remote_jobs_in_flight: Schema.Number,
+  }),
+});
+export type ProjectSpriteMetrics = typeof ProjectSpriteMetrics.Type;
+
 /** Provider secret presence; credentials are write-only. */
 export const ProjectSecretStatus = Schema.Struct({
  kind: Schema.String,

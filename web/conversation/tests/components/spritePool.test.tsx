@@ -8,7 +8,7 @@ import { ClientContext } from "../../src/app/client.ts";
 import { RunnersSettings } from "../../src/app/fleet/RunnersSection.tsx";
 import { searchSettings, settingsSearchItems } from "../../src/components/settings/settingsSearch.ts";
 import type { ConversationClient } from "../../src/runtime/bootstrap.ts";
-import type { SpritePool, ProjectSpriteAllocation } from "../../src/contracts/account.ts";
+import type { SpritePool, ProjectSpriteAllocation, ProjectSpriteMetrics } from "../../src/contracts/account.ts";
 import { ProjectSpriteControls } from "../../src/app/account/ProjectSpriteControls.tsx";
 import fleet from "../../src/contracts/fixtures/account-fleet.json";
 
@@ -24,11 +24,33 @@ afterEach(() => {
 });
 
 const initialAllocation = { project_id: "project_example", managed: true, desired_count: 2, allocated_count: 2, shortfall: 0, provision_failures: 0, revision: "7" };
+const emptyMetrics: ProjectSpriteMetrics = {
+  project_id: "project_example",
+  window: "24h",
+  window_start: "2026-12-05T15:00:00Z",
+  window_end: "2026-12-06T15:00:00Z",
+  total_jobs: 0,
+  queued_jobs: 0,
+  running_jobs: 0,
+  succeeded_jobs: 0,
+  failed_jobs: 0,
+  cancelled_jobs: 0,
+  failure_attribution: { source: 0, instance: 0, unattributed: 0 },
+  claimed_jobs: 0,
+  finished_jobs: 0,
+  queue_wait_p50_seconds: 0,
+  queue_wait_p90_seconds: 0,
+  run_duration_p50_seconds: 0,
+  run_duration_p90_seconds: 0,
+  sprite_active_minutes: 0,
+  offload: { remote_jobs_total: 0, remote_jobs_succeeded: 0, remote_jobs_failed: 0, remote_jobs_in_flight: 0 },
+};
 
 function mountProjectControls(options: {
   canManage?: boolean;
   allocation?: typeof ProjectSpriteAllocation.Type;
   pool?: typeof SpritePool.Type;
+  metrics?: ProjectSpriteMetrics | ((window: string) => Promise<Response>);
   token?: boolean;
   tokenRead?: () => Promise<Response>;
   mutate?: (input: Record<string, unknown>) => Promise<Response>;
@@ -39,6 +61,13 @@ function mountProjectControls(options: {
   const paths: string[] = [];
   const fetcher = vi.fn(async (input: string, init?: RequestInit) => {
     paths.push(String(input));
+    if (String(input).includes("/sprite-pool/metrics")) {
+      const url = new URL(String(input), "https://example.test");
+      const window = url.searchParams.get("window") ?? "24h";
+      if (typeof options.metrics === "function") return options.metrics(window);
+      const payload = options.metrics ? { ...options.metrics, window } : { ...emptyMetrics, window };
+      return new Response(JSON.stringify(payload));
+    }
     if (String(input).endsWith("/sprite-pool/allocation")) {
       if (init?.method === "PUT") {
         const body = JSON.parse(String(init.body));
@@ -185,6 +214,56 @@ describe("Project Sprite count controls", () => {
     fireEvent.click(screen.getByRole("button", { name: "Retry provisioning" }));
     await waitFor(() => expect(screen.queryByRole("button", { name: "Retry provisioning" })).toBeNull());
     expect(f.writes[0]).toMatchObject({ desired_count: 2, expected_revision: "7" });
+  });
+
+  it("renders empty offload metrics cleanly and switches trailing windows", async () => {
+    const f = mountProjectControls();
+    const panel = await screen.findByTestId("sprite-offload-metrics");
+    await within(panel).findByText("No remote check jobs recorded in the last 24h.");
+    fireEvent.click(within(panel).getByRole("button", { name: "7d" }));
+    await within(panel).findByText("No remote check jobs recorded in the last 7d.");
+    expect(f.paths.some((p) => p.endsWith("/sprite-pool/metrics?window=7d"))).toBe(true);
+  });
+
+  it("renders populated offload metrics with percentiles, active minutes and failure attribution", async () => {
+    mountProjectControls({
+      metrics: {
+        ...emptyMetrics,
+        total_jobs: 12,
+        queued_jobs: 1,
+        running_jobs: 2,
+        succeeded_jobs: 6,
+        failed_jobs: 3,
+        failure_attribution: { source: 2, instance: 1, unattributed: 0 },
+        claimed_jobs: 11,
+        finished_jobs: 9,
+        queue_wait_p50_seconds: 12.5,
+        queue_wait_p90_seconds: 75,
+        run_duration_p50_seconds: 90,
+        run_duration_p90_seconds: 185,
+        sprite_active_minutes: 14.5,
+        offload: { remote_jobs_total: 12, remote_jobs_succeeded: 6, remote_jobs_failed: 3, remote_jobs_in_flight: 3 },
+      },
+    });
+    const panel = await screen.findByTestId("sprite-offload-metrics");
+    await within(panel).findByText("12");
+    expect(within(panel).getByText("6 passed · 3 failed · 3 active")).toBeDefined();
+    expect(within(panel).getByText("p50 12.5s")).toBeDefined();
+    expect(within(panel).getByText("p90 1m 15s")).toBeDefined();
+    expect(within(panel).getByText("p50 1m 30s")).toBeDefined();
+    expect(within(panel).getByText("p90 3m 5s")).toBeDefined();
+    expect(within(panel).getByText("14.5 min")).toBeDefined();
+    expect(within(panel).getByText("Failure attribution: 2 check/test · 1 runner/infra")).toBeDefined();
+  });
+
+  it("keeps Sprite allocation controls usable when metrics endpoint fails", async () => {
+    mountProjectControls({
+      metrics: async () => new Response("{}", { status: 503 }),
+    });
+    await screen.findByText("Desired 2 · Actual 2 · Ready 0");
+    const panel = await screen.findByTestId("sprite-offload-metrics");
+    await within(panel).findByText("Offload metrics are unavailable.");
+    expect((screen.getByRole("button", { name: "Increase project Sprites" }) as HTMLButtonElement).disabled).toBe(false);
   });
 });
 

@@ -782,3 +782,96 @@ func (q *Queries) RenewRemoteCheckJobLease(ctx context.Context, arg RenewRemoteC
 	)
 	return i, err
 }
+
+const summarizeRemoteCheckJobs = `-- name: SummarizeRemoteCheckJobs :one
+WITH window_jobs AS (
+    SELECT
+        status,
+        failure_attribution,
+        created_at,
+        started_at,
+        finished_at
+    FROM remote_check_jobs
+    WHERE organization_id = $1
+      AND project_id = $2
+      AND created_at >= $3::timestamptz
+      AND created_at <= $4::timestamptz
+    ORDER BY created_at DESC, job_id DESC
+    LIMIT $5::integer
+)
+SELECT
+    count(*)::bigint AS total_jobs,
+    count(*) FILTER (WHERE status = 'queued')::bigint AS queued_jobs,
+    count(*) FILTER (WHERE status = 'running')::bigint AS running_jobs,
+    count(*) FILTER (WHERE status = 'completed')::bigint AS succeeded_jobs,
+    count(*) FILTER (WHERE status = 'failed')::bigint AS failed_jobs,
+    count(*) FILTER (WHERE status = 'cancelled')::bigint AS cancelled_jobs,
+    count(*) FILTER (WHERE status = 'failed' AND failure_attribution = 'source')::bigint AS failed_source_jobs,
+    count(*) FILTER (WHERE status = 'failed' AND failure_attribution = 'instance')::bigint AS failed_instance_jobs,
+    count(*) FILTER (WHERE status = 'failed' AND failure_attribution = '')::bigint AS failed_other_jobs,
+    count(*) FILTER (WHERE started_at IS NOT NULL)::bigint AS claimed_jobs,
+    count(*) FILTER (WHERE started_at IS NOT NULL AND finished_at IS NOT NULL)::bigint AS finished_jobs,
+    COALESCE(percentile_cont(0.5) WITHIN GROUP (ORDER BY GREATEST(0::double precision, EXTRACT(EPOCH FROM (started_at - created_at))::double precision)) FILTER (WHERE started_at IS NOT NULL), 0)::double precision AS queue_wait_p50_seconds,
+    COALESCE(percentile_cont(0.9) WITHIN GROUP (ORDER BY GREATEST(0::double precision, EXTRACT(EPOCH FROM (started_at - created_at))::double precision)) FILTER (WHERE started_at IS NOT NULL), 0)::double precision AS queue_wait_p90_seconds,
+    COALESCE(percentile_cont(0.5) WITHIN GROUP (ORDER BY GREATEST(0::double precision, EXTRACT(EPOCH FROM (finished_at - started_at))::double precision)) FILTER (WHERE started_at IS NOT NULL AND finished_at IS NOT NULL), 0)::double precision AS run_duration_p50_seconds,
+    COALESCE(percentile_cont(0.9) WITHIN GROUP (ORDER BY GREATEST(0::double precision, EXTRACT(EPOCH FROM (finished_at - started_at))::double precision)) FILTER (WHERE started_at IS NOT NULL AND finished_at IS NOT NULL), 0)::double precision AS run_duration_p90_seconds,
+    (COALESCE(SUM(GREATEST(0::double precision, EXTRACT(EPOCH FROM (finished_at - started_at))::double precision)) FILTER (WHERE started_at IS NOT NULL AND finished_at IS NOT NULL), 0) / 60.0)::double precision AS sprite_active_minutes
+FROM window_jobs
+`
+
+type SummarizeRemoteCheckJobsParams struct {
+	OrganizationID tracker.OrganizationID
+	ProjectID      tracker.ProjectID
+	Since          time.Time
+	Until          time.Time
+	MaxRows        int32
+}
+
+type SummarizeRemoteCheckJobsRow struct {
+	TotalJobs             int64
+	QueuedJobs            int64
+	RunningJobs           int64
+	SucceededJobs         int64
+	FailedJobs            int64
+	CancelledJobs         int64
+	FailedSourceJobs      int64
+	FailedInstanceJobs    int64
+	FailedOtherJobs       int64
+	ClaimedJobs           int64
+	FinishedJobs          int64
+	QueueWaitP50Seconds   float64
+	QueueWaitP90Seconds   float64
+	RunDurationP50Seconds float64
+	RunDurationP90Seconds float64
+	SpriteActiveMinutes   float64
+}
+
+func (q *Queries) SummarizeRemoteCheckJobs(ctx context.Context, arg SummarizeRemoteCheckJobsParams) (SummarizeRemoteCheckJobsRow, error) {
+	row := q.db.QueryRow(ctx, summarizeRemoteCheckJobs,
+		arg.OrganizationID,
+		arg.ProjectID,
+		arg.Since,
+		arg.Until,
+		arg.MaxRows,
+	)
+	var i SummarizeRemoteCheckJobsRow
+	err := row.Scan(
+		&i.TotalJobs,
+		&i.QueuedJobs,
+		&i.RunningJobs,
+		&i.SucceededJobs,
+		&i.FailedJobs,
+		&i.CancelledJobs,
+		&i.FailedSourceJobs,
+		&i.FailedInstanceJobs,
+		&i.FailedOtherJobs,
+		&i.ClaimedJobs,
+		&i.FinishedJobs,
+		&i.QueueWaitP50Seconds,
+		&i.QueueWaitP90Seconds,
+		&i.RunDurationP50Seconds,
+		&i.RunDurationP90Seconds,
+		&i.SpriteActiveMinutes,
+	)
+	return i, err
+}

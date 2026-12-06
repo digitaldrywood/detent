@@ -171,6 +171,40 @@ func (s *session) QueuedRemoteCheckJobSummary(ctx context.Context, project track
 	}, nil
 }
 
+func (s *session) SummarizeRemoteCheckJobs(ctx context.Context, project tracker.ProjectID, since, until time.Time, maxRows int) (tracker.RemoteCheckJobSummary, error) {
+	if maxRows <= 0 {
+		maxRows = 10000
+	}
+	row, err := s.queries.SummarizeRemoteCheckJobs(ctx, pgquery.SummarizeRemoteCheckJobsParams{
+		OrganizationID: s.organization,
+		ProjectID:      project,
+		Since:          since.UTC(),
+		Until:          until.UTC(),
+		MaxRows:        int32(maxRows),
+	})
+	if err != nil {
+		return tracker.RemoteCheckJobSummary{}, mapError(ctx, err)
+	}
+	return tracker.RemoteCheckJobSummary{
+		TotalJobs:             row.TotalJobs,
+		QueuedJobs:            row.QueuedJobs,
+		RunningJobs:           row.RunningJobs,
+		SucceededJobs:         row.SucceededJobs,
+		FailedJobs:            row.FailedJobs,
+		CancelledJobs:         row.CancelledJobs,
+		FailedSourceJobs:      row.FailedSourceJobs,
+		FailedInstanceJobs:    row.FailedInstanceJobs,
+		FailedOtherJobs:       row.FailedOtherJobs,
+		ClaimedJobs:           row.ClaimedJobs,
+		FinishedJobs:          row.FinishedJobs,
+		QueueWaitP50Seconds:   row.QueueWaitP50Seconds,
+		QueueWaitP90Seconds:   row.QueueWaitP90Seconds,
+		RunDurationP50Seconds: row.RunDurationP50Seconds,
+		RunDurationP90Seconds: row.RunDurationP90Seconds,
+		SpriteActiveMinutes:   row.SpriteActiveMinutes,
+	}, nil
+}
+
 func (s *session) ClaimNextRemoteCheckJob(ctx context.Context, project tracker.ProjectID, leaseToken string, input tracker.RemoteCheckJobClaimRequest, now time.Time) (tracker.RemoteCheckJob, bool, error) {
 	if now.IsZero() {
 		now = time.Now().UTC()

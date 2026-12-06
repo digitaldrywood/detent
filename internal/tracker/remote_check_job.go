@@ -97,3 +97,22 @@ type RemoteCheckJobCompleteRequest struct {
 	GoVersion          string `json:"go_version,omitempty"`
 	FailureAttribution string `json:"failure_attribution,omitempty"`
 }
+
+type RemoteCheckJobSummary struct {
+	TotalJobs             int64
+	QueuedJobs            int64
+	RunningJobs           int64
+	SucceededJobs         int64
+	FailedJobs            int64
+	CancelledJobs         int64
+	FailedSourceJobs      int64
+	FailedInstanceJobs    int64
+	FailedOtherJobs       int64
+	ClaimedJobs           int64
+	FinishedJobs          int64
+	QueueWaitP50Seconds   float64
+	QueueWaitP90Seconds   float64
+	RunDurationP50Seconds float64
+	RunDurationP90Seconds float64
+	SpriteActiveMinutes   float64
+}
