@@ -132,9 +132,11 @@ func (p *ConversationPublicationPlan) releaseStagedOwner(ctx context.Context, st
 	}
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), hubapi.DefaultCleanupBudget)
 	defer cancel()
-	_ = repo.WriteTenant(cleanupCtx, stage.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+	if err := repo.WriteTenant(cleanupCtx, stage.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
 		return w.RemoveArchiveOwner(cleanupCtx, stage)
-	})
+	}); err != nil && p.Service.Logger != nil {
+		p.Service.Logger.Warn("conversation.publication_stage_release_failed", "organization_id", stage.OrganizationID, "archive_id", stage.ArchiveID, "error", err)
+	}
 }
 
 func (p *ConversationPublicationPlan) Message(ctx context.Context, message ConversationMessageRecord) (ConversationMessageRecord, error) {

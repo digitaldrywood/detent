@@ -538,9 +538,11 @@ func (c *ConversationService) reclaimDeletedAttachmentsPG(ctx context.Context, o
 			if deleteErr != nil {
 				if plan.ArchiveID != "" {
 					releaseCtx, releaseCancel := context.WithTimeout(context.WithoutCancel(ctx), hubapi.DefaultCleanupBudget)
-					_ = c.Server.config().TenantRepository.WriteTenant(releaseCtx, organization, corestore.Background, func(w tenantstore.Writer) error {
+					if releaseErr := c.Server.config().TenantRepository.WriteTenant(releaseCtx, organization, corestore.Background, func(w tenantstore.Writer) error {
 						return w.RemoveArchiveOwner(releaseCtx, artifactstore.ArchiveOwner{OrganizationID: organization, ArchiveID: plan.ArchiveID, Kind: "conversation-attachment-reclaim", ID: candidate.ID})
-					})
+					}); releaseErr != nil && c.Logger != nil {
+						c.Logger.Warn("conversation.attachment_reclaim_release_failed", "organization_id", organization, "attachment_id", candidate.ID, "error", releaseErr)
+					}
 					releaseCancel()
 				}
 				return reclaimed, deleteErr
