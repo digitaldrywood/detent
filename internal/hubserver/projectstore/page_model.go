@@ -1,12 +1,39 @@
 package projectstore
 
 import (
+	"encoding/json"
 	"errors"
 	"sort"
-	"strings"
 
 	"github.com/digitaldrywood/detent/internal/config"
 )
+
+type legacyModelPartDefaults struct {
+	Model                *string `json:"model,omitempty"`
+	Effort               *string `json:"effort,omitempty"`
+	MaxSessionDurationMS *int    `json:"max_session_duration_ms,omitempty"`
+	MaxSessionTokens     *int64  `json:"max_session_tokens,omitempty"`
+}
+
+type legacyModelPartStage struct {
+	Backend         *string `json:"backend,omitempty"`
+	Model           *string `json:"model,omitempty"`
+	Effort          *string `json:"effort,omitempty"`
+	Level           *string `json:"level,omitempty"`
+	IssueComplexity *bool   `json:"issue_complexity,omitempty"`
+}
+
+type legacyModelPartPayload struct {
+	Enabled      *bool                              `json:"enabled,omitempty"`
+	Preset       *string                            `json:"preset,omitempty"`
+	NormalModel  *string                            `json:"normal_model,omitempty"`
+	ComplexModel *string                            `json:"complex_model,omitempty"`
+	DefaultLevel *string                            `json:"default_level,omitempty"`
+	Unavailable  *string                            `json:"unavailable,omitempty"`
+	Levels       map[string]legacyModelPartDefaults `json:"levels,omitempty"`
+	Stages       *map[string]legacyModelPartStage   `json:"stages,omitempty"`
+	Sources      map[string]string                  `json:"sources,omitempty"`
+}
 
 func ModelParts(m config.ModelSelection) ([]ModelPart, error) {
 	if len(m.Stages)+len(m.Sources) >= PagePartLimit {
@@ -42,124 +69,92 @@ func ModelFromParts(parts []ModelPart) (config.ModelSelection, error) {
 		return config.ModelSelection{}, errors.New("invalid project model page")
 	}
 	top := parts[0]
-	m := config.ModelSelection{Enabled: top.Enabled}
+	hasLegacy := top.Preset != nil || top.NormalModel != nil || top.ComplexModel != nil ||
+		top.DefaultLevel != nil || top.Unavailable != nil || top.LevelsPresent || top.RulesPresent ||
+		len(top.BackendKinds) > 0 || len(top.FallbackOrder) > 0
+
+	var sources map[string]string
+	var levels map[string]legacyModelPartDefaults
+	var stages map[string]legacyModelPartStage
 	if top.StagesPresent {
-		m.Stages = map[string]config.ModelSelectionStage{}
+		stages = map[string]legacyModelPartStage{}
 	}
-	presetSolFirst := top.Preset != nil && strings.TrimSpace(*top.Preset) == "sol_first"
-	normalModel := ""
-	if top.NormalModel != nil {
-		normalModel = strings.TrimSpace(*top.NormalModel)
-	}
-	if normalModel == "" && presetSolFirst {
-		normalModel = "gpt-5.6-sol"
-	}
-	complexModel := ""
-	if top.ComplexModel != nil {
-		complexModel = strings.TrimSpace(*top.ComplexModel)
-	}
-	if complexModel == "" && presetSolFirst {
-		complexModel = "gpt-6-astra"
-	}
-	defaultLevel := ""
-	if top.DefaultLevel != nil {
-		defaultLevel = strings.TrimSpace(*top.DefaultLevel)
-	}
-	if defaultLevel == "" && presetSolFirst {
-		defaultLevel = "normal"
-	}
-	resolveAlias := func(value *string) *string {
-		if value == nil {
-			return nil
-		}
-		trimmed := strings.TrimSpace(*value)
-		switch trimmed {
-		case "normal":
-			if normalModel != "" {
-				return new(normalModel)
-			}
-		case "complex":
-			if complexModel != "" {
-				return new(complexModel)
-			}
-		}
-		return value
-	}
-	type levelDefaults struct {
-		model  string
-		effort string
-	}
-	levels := map[string]levelDefaults{}
-	var stages []ModelPart
 	for _, part := range parts[1:] {
 		switch part.Kind {
 		case "source":
 			if part.Model == nil {
-				return m, errors.New("invalid project model source")
+				return config.ModelSelection{}, errors.New("invalid project model source")
 			}
-			if m.Sources == nil {
-				m.Sources = map[string]string{}
+			if sources == nil {
+				sources = map[string]string{}
 			}
-			m.Sources[part.Name] = *part.Model
+			sources[part.Name] = *part.Model
 		case "level":
-			var def levelDefaults
-			if resolved := resolveAlias(part.Model); resolved != nil {
-				def.model = strings.TrimSpace(*resolved)
+			hasLegacy = true
+			if levels == nil {
+				levels = map[string]legacyModelPartDefaults{}
 			}
-			if part.Effort != nil {
-				def.effort = strings.TrimSpace(*part.Effort)
+			levels[part.Name] = legacyModelPartDefaults{
+				Model:                part.Model,
+				Effort:               part.Effort,
+				MaxSessionDurationMS: part.Duration,
+				MaxSessionTokens:     part.Tokens,
 			}
-			levels[part.Name] = def
 		case "stage":
-			if m.Stages == nil {
-				return m, errors.New("invalid project model stages")
+			if !top.StagesPresent {
+				return config.ModelSelection{}, errors.New("invalid project model stages")
 			}
-			stages = append(stages, part)
+			if part.Level != nil || part.IssueComplexity != nil {
+				hasLegacy = true
+			}
+			stages[part.Name] = legacyModelPartStage{
+				Backend:         part.Backend,
+				Model:           part.Model,
+				Effort:          part.Effort,
+				Level:           part.Level,
+				IssueComplexity: part.IssueComplexity,
+			}
 		case "rule", "selector":
-			// Ignore legacy complexity-ladder read-model rows until refreshed.
+			hasLegacy = true
 		default:
-			return m, errors.New("invalid project model part")
+			return config.ModelSelection{}, errors.New("invalid project model part")
 		}
 	}
-	levelDef := func(name string) (string, string) {
-		if def, ok := levels[name]; ok {
-			return def.model, def.effort
+
+	if !hasLegacy {
+		m := config.ModelSelection{
+			Enabled: top.Enabled,
+			Sources: sources,
 		}
-		if presetSolFirst {
-			switch name {
-			case "normal":
-				return normalModel, "medium"
-			case "complex":
-				return complexModel, "medium"
-			case "very_complex":
-				return complexModel, "high"
+		if top.StagesPresent {
+			m.Stages = make(map[string]config.ModelSelectionStage, len(stages))
+			for name, st := range stages {
+				m.Stages[name] = config.ModelSelectionStage{
+					Backend: st.Backend,
+					Model:   st.Model,
+					Effort:  st.Effort,
+				}
 			}
 		}
-		return "", ""
+		return m, nil
 	}
-	for _, part := range stages {
-		lvl := ""
-		if part.Level != nil {
-			lvl = strings.TrimSpace(*part.Level)
-		}
-		if lvl == "" {
-			lvl = defaultLevel
-		}
-		lvlModel, lvlEffort := levelDef(lvl)
-		model := resolveAlias(part.Model)
-		hasBackend := part.Backend != nil && strings.TrimSpace(*part.Backend) != ""
-		if model == nil && (part.Name != "review" || hasBackend) && lvlModel != "" {
-			model = new(lvlModel)
-		}
-		effort := part.Effort
-		if effort == nil && lvlEffort != "" {
-			effort = new(lvlEffort)
-		}
-		m.Stages[part.Name] = config.ModelSelectionStage{
-			Backend: part.Backend,
-			Model:   model,
-			Effort:  effort,
-		}
+
+	payload := legacyModelPartPayload{
+		Enabled:      top.Enabled,
+		Preset:       top.Preset,
+		NormalModel:  top.NormalModel,
+		ComplexModel: top.ComplexModel,
+		DefaultLevel: top.DefaultLevel,
+		Unavailable:  top.Unavailable,
+		Levels:       levels,
+		Sources:      sources,
 	}
-	return m, nil
+	if top.StagesPresent {
+		payload.Stages = &stages
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return config.ModelSelection{}, err
+	}
+	return config.UnmarshalStoredModelSelection(raw)
 }
