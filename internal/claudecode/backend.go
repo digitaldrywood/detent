@@ -47,10 +47,11 @@ type Options struct {
 }
 
 type AgentBackend struct {
-	options     Options
-	toolConfig  string
-	toolAddress string
-	toolNames   []string
+	options        Options
+	toolConfig     string
+	toolAddress    string
+	toolNames      []string
+	waitAndCleanup func(context.Context, *exec.Cmd, int, time.Time) error
 }
 
 var _ runner.AgentBackend = (*AgentBackend)(nil)
