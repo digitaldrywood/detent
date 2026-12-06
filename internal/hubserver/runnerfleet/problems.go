@@ -29,6 +29,11 @@ func hubProblems(protocol int, rejected bool) []runnerauth.Problem {
 
 func ApplyProblemView(r *runnerauth.Runner, spriteName string, now time.Time) {
 	r.Problems = runnerauth.MergeProblems(r.Problems, r.Problems, r.LastHeartbeatAt)
+	if r.IsCheckWorker() {
+		r.Problems = slices.DeleteFunc(r.Problems, func(p runnerauth.Problem) bool {
+			return p.IsLLMProviderProblem()
+		})
+	}
 	if spriteName != "" && r.IsolationTier == isolation.Sandbox {
 		for index := range r.Problems {
 			if r.Problems[index].Code == "tier_unavailable" {
@@ -43,9 +48,6 @@ func ApplyProblemView(r *runnerauth.Runner, spriteName string, now time.Time) {
 		r.Problems = append(r.Problems, runnerauth.MergeProblems(nil, []runnerauth.Problem{problem}, update.Receipt.ObservedAt)...)
 	}
 	r.Problems = slices.DeleteFunc(r.Problems, func(p runnerauth.Problem) bool {
-		if r.IsCheckWorker() && p.IsLLMProviderProblem() {
-			return true
-		}
 		return p.Code == "backend_probe_failed" && p.CachedCapabilities && p.Subject == "backend_isolation" && p.Check == "runner isolation probe" && !p.FirstSeen.IsZero() && now.Before(p.FirstSeen.Add(cachedProbeProblemWindow))
 	})
 	if len(r.Problems) > 0 && r.Health != "revoked" && r.Health != "expired" {

@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -20,12 +21,22 @@ func TestApplyProblemViewCheckWorker(t *testing.T) {
 	settingsInvalid := runnerauth.NewProblem("settings_invalid")
 
 	for _, tc := range []struct {
-		name       string
-		tags       []string
-		problems   []runnerauth.Problem
-		wantHealth string
-		wantCodes  []string
+		name          string
+		tags          []string
+		spriteName    string
+		isolationTier string
+		problems      []runnerauth.Problem
+		wantHealth    string
+		wantCodes     []string
 	}{
+		{
+			name:          "sandbox sprite check-worker filters empty-backend tier_unavailable before message rewrite",
+			tags:          []string{"remote_check"},
+			spriteName:    "ci-sprite",
+			isolationTier: isolation.Sandbox,
+			problems:      []runnerauth.Problem{emptyBackendTier},
+			wantHealth:    "online",
+		},
 		{
 			name:       "check-worker ignores backend_missing, provider sign-in, and empty-backend tier_unavailable",
 			tags:       []string{"remote_check"},
@@ -66,10 +77,10 @@ func TestApplyProblemViewCheckWorker(t *testing.T) {
 			r := runnerauth.Runner{
 				Health:          "online",
 				LastHeartbeatAt: now,
-				Routing:         runnerauth.Routing{Tags: tc.tags},
+				Routing:         runnerauth.Routing{Tags: tc.tags, IsolationTier: tc.isolationTier},
 				Problems:        tc.problems,
 			}
-			ApplyProblemView(&r, "", now)
+			ApplyProblemView(&r, tc.spriteName, now)
 			if r.Health != tc.wantHealth {
 				t.Fatalf("Health = %q, want %q", r.Health, tc.wantHealth)
 			}
