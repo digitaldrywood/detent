@@ -607,6 +607,11 @@ func (d RoutingDeps) ListRunnerRouting(c echo.Context) error {
 		result = result[:limit]
 		c.Response().Header().Set("X-Next-Offset", strconv.Itoa(offset+limit))
 	}
+	if !hubscope.CanViewProviderAccountLabels(hubscope.NativeRequestScope(c).Credential) {
+		for i := range result {
+			hubscope.RedactRunnerProviderAccountLabels(&result[i])
+		}
+	}
 	return c.JSON(http.StatusOK, result)
 }
 

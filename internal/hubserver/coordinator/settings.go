@@ -207,7 +207,7 @@ func (s SettingsDeps) Execute(ctx context.Context, action chat.Action) (chat.Act
 			result.Message = "Capacity change accepted; current application evidence is unavailable. Read get_runner_capacity again."
 			return result, nil
 		}
-		raw, err := json.Marshal(view)
+		raw, err := marshalRedactedEvidence(view)
 		if err != nil {
 			return result, err
 		}
@@ -218,11 +218,38 @@ func (s SettingsDeps) Execute(ctx context.Context, action chat.Action) (chat.Act
 			result.Message = "Routing change accepted; current evidence is unavailable. Read get_project_runners again."
 			return result, nil
 		}
-		raw, err := json.Marshal(view)
+		raw, err := marshalRedactedEvidence(view)
 		if err != nil {
 			return result, err
 		}
 		result.Message = "Routing changed. Current project runners: " + string(raw)
 	}
 	return result, nil
+}
+
+func marshalRedactedEvidence(value any) ([]byte, error) {
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return nil, err
+	}
+	var decoded any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		return nil, err
+	}
+	stripAccountLabels(decoded)
+	return json.Marshal(decoded)
+}
+
+func stripAccountLabels(value any) {
+	switch typed := value.(type) {
+	case map[string]any:
+		delete(typed, "account_label")
+		for _, child := range typed {
+			stripAccountLabels(child)
+		}
+	case []any:
+		for _, child := range typed {
+			stripAccountLabels(child)
+		}
+	}
 }
