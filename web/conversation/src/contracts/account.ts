@@ -612,6 +612,7 @@ export const ProviderCapacity = Schema.Struct({
   provider: Schema.String,
   backend: Schema.String,
   account_alias: Schema.String,
+  account_label: Schema.optional(Schema.String),
   shared_account_alias: Schema.optional(Schema.String),
   models: Schema.optional(Schema.NullOr(Schema.Array(Schema.String))),
   max_concurrent: Schema.optional(Schema.Number),
@@ -727,6 +728,8 @@ export const FleetRunner = Schema.Struct({
   capacity_limit: Schema.Number,
   reported_capacity: Schema.Number,
   provider_capacity: Schema.Array(ProviderCapacity),
+  check_only: Schema.optional(Schema.Boolean),
+  tags: Schema.optional(Schema.NullOr(Schema.Array(Schema.String))),
   has_heartbeat: Schema.optional(Schema.Boolean),
   last_heartbeat_at: Schema.String,
   leases: Schema.Array(RunnerLease),
@@ -734,7 +737,6 @@ export const FleetRunner = Schema.Struct({
   backend_isolation: Schema.optional(Schema.Record(Schema.String, Schema.Array(Schema.String))),
   availability: Schema.optional(RunnerAvailability),
   routing: Schema.optional(RunnerRouting),
-  check_only: Schema.optional(Schema.Boolean),
   revision: Schema.optional(Schema.Number),
 });
 export type FleetRunner = typeof FleetRunner.Type;

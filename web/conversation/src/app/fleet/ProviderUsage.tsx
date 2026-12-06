@@ -32,16 +32,167 @@ function countdown(iso: string, current: number): string {
 
 const WINDOW_ORDER = ["five_hour", "weekly"];
 const WINDOW_LABELS: Record<string, string> = { five_hour: "5-hour", weekly: "Weekly" };
+const WINDOW_SHORT_LABELS: Record<string, string> = { five_hour: "5h", weekly: "Wk", seven_day: "7d" };
+const CANONICAL_BACKENDS = new Set(["claude", "claude_code", "codex", "antigravity", "opencode", "pi_agent", "gemini"]);
+
+export interface DeduplicatedProviderCapacity {
+  readonly capacity: ProviderCapacity;
+  readonly aliases: readonly string[];
+}
+
+function windowRank(kind: string): number {
+  const index = WINDOW_ORDER.indexOf(kind);
+  return index === -1 ? WINDOW_ORDER.length : index;
+}
+
+function compareWindowKinds(left: string, right: string): number {
+  return windowRank(left) - windowRank(right) || left.localeCompare(right);
+}
+
+function compareCanonicalBackend(left: ProviderCapacity, right: ProviderCapacity): number {
+  const leftNorm = left.backend.trim().toLowerCase();
+  const rightNorm = right.backend.trim().toLowerCase();
+  const leftCanonical = CANONICAL_BACKENDS.has(leftNorm) ? 0 : 1;
+  const rightCanonical = CANONICAL_BACKENDS.has(rightNorm) ? 0 : 1;
+  if (leftCanonical !== rightCanonical) return leftCanonical - rightCanonical;
+  const provider = left.provider.trim().toLowerCase();
+  const leftMatchesProvider = leftNorm === provider ? 0 : 1;
+  const rightMatchesProvider = rightNorm === provider ? 0 : 1;
+  if (leftMatchesProvider !== rightMatchesProvider) return leftMatchesProvider - rightMatchesProvider;
+  if (leftNorm.length !== rightNorm.length) return leftNorm.length - rightNorm.length;
+  return leftNorm.localeCompare(rightNorm);
+}
+
+function fractionalNanos(iso?: string): number {
+  if (!iso) return 0;
+  const match = /\.(\d+)/.exec(iso);
+  if (!match) return 0;
+  return Number(match[1]!.slice(0, 9).padEnd(9, "0"));
+}
+
+function compareObservedAt(left?: string, right?: string): number {
+  const leftMs = left ? Date.parse(left) : Number.NaN;
+  const rightMs = right ? Date.parse(right) : Number.NaN;
+  const leftValid = Number.isFinite(leftMs);
+  const rightValid = Number.isFinite(rightMs);
+  if (leftValid !== rightValid) return leftValid ? 1 : -1;
+  if (!leftValid) return 0;
+  if (leftMs !== rightMs) return leftMs - rightMs;
+  return fractionalNanos(left) - fractionalNanos(right);
+}
+
+function preferWindow(current: UsageWindow, candidate: UsageWindow): UsageWindow {
+  const order = compareObservedAt(candidate.observed_at, current.observed_at);
+  if (order !== 0) return order > 0 ? candidate : current;
+  const currentHasPercent = current.percent_used !== undefined;
+  const candidateHasPercent = candidate.percent_used !== undefined;
+  if (currentHasPercent !== candidateHasPercent) {
+    return candidateHasPercent ? candidate : current;
+  }
+  return current;
+}
+
+export function deduplicateProviderCapacities(capacities: readonly ProviderCapacity[]): readonly DeduplicatedProviderCapacity[] {
+  const labelsByProviderAlias = new Map<string, Set<string>>();
+  for (const entry of capacities) {
+    const providerKey = (entry.provider || entry.backend).trim().toLowerCase();
+    const aliasKey = (entry.shared_account_alias || entry.account_alias).trim().toLowerCase();
+    const labelKey = entry.account_label?.trim().toLowerCase() ?? "";
+    if (!labelKey) continue;
+    const key = `${providerKey}::${aliasKey}`;
+    const labels = labelsByProviderAlias.get(key) ?? new Set<string>();
+    labels.add(labelKey);
+    labelsByProviderAlias.set(key, labels);
+  }
+
+  const identityGroups = new Map<string, ProviderCapacity[]>();
+  for (const entry of capacities) {
+    const providerKey = (entry.provider || entry.backend).trim().toLowerCase();
+    const aliasKey = (entry.shared_account_alias || entry.account_alias).trim().toLowerCase();
+    const labelKey = entry.account_label?.trim().toLowerCase() ?? "";
+    let identityKey: string;
+    if (labelKey) {
+      identityKey = `${providerKey}::label:${labelKey}`;
+    } else {
+      const labels = labelsByProviderAlias.get(`${providerKey}::${aliasKey}`);
+      if (labels?.size === 1) {
+        const [onlyLabel] = labels;
+        identityKey = `${providerKey}::label:${onlyLabel}`;
+      } else if (labels && labels.size > 1) {
+        identityKey = `${providerKey}::ambiguous:${aliasKey}:${entry.backend.trim()}`;
+      } else {
+        identityKey = `${providerKey}::unlabeled:${aliasKey}`;
+      }
+    }
+    const group = identityGroups.get(identityKey) ?? [];
+    group.push(entry);
+    identityGroups.set(identityKey, group);
+  }
+
+  const groups: ProviderCapacity[][] = [];
+  for (const group of identityGroups.values()) {
+    const hasApiKey = group.some((item) => item.billing === "api_key");
+    const hasSubscription = group.some((item) => item.billing === "subscription");
+    if (hasApiKey && hasSubscription) {
+      const byBilling = new Map<string, ProviderCapacity[]>();
+      for (const item of group) {
+        const bucket = item.billing === "api_key" ? "api_key" : item.billing === "subscription" ? "subscription" : "unknown";
+        const list = byBilling.get(bucket) ?? [];
+        list.push(item);
+        byBilling.set(bucket, list);
+      }
+      groups.push(...byBilling.values());
+    } else {
+      groups.push(group);
+    }
+  }
+
+  return groups.map((group) => {
+    const sorted = [...group].sort(compareCanonicalBackend);
+    const primary = sorted[0]!;
+    const aliases = [...new Set(sorted.map((item) => item.backend).filter((backend) => backend !== primary.backend))];
+    const accountLabel = sorted.map((item) => item.account_label?.trim()).find((label): label is string => Boolean(label));
+    const mergedWindows = new Map<string, UsageWindow>();
+    for (const item of sorted) {
+      for (const window of item.usage_windows ?? []) {
+        const existing = mergedWindows.get(window.kind);
+        mergedWindows.set(window.kind, existing ? preferWindow(existing, window) : window);
+      }
+    }
+    const usageWindows = [...mergedWindows.values()].sort((left, right) => compareWindowKinds(left.kind, right.kind));
+    const concreteBilling = sorted.map((item) => item.billing).find((billing) => billing === "subscription" || billing === "api_key");
+    const billing = primary.billing === "subscription" || primary.billing === "api_key"
+      ? primary.billing
+      : concreteBilling ?? primary.billing;
+    const latestObserved = sorted
+      .map((item) => item.observed_at)
+      .filter((value) => Number.isFinite(Date.parse(value)))
+      .sort((left, right) => compareObservedAt(right, left))[0] ?? primary.observed_at;
+    return {
+      capacity: {
+        ...primary,
+        billing,
+        observed_at: latestObserved,
+        ...(accountLabel ? { account_label: accountLabel } : {}),
+        ...(usageWindows.length > 0 ? { usage_windows: usageWindows } : {}),
+      },
+      aliases,
+    };
+  });
+}
 
 export function usageWindowKinds(capacities: readonly ProviderCapacity[]): string[] {
   const kinds = new Set(capacities.filter((capacity) => capacity.billing !== "api_key").flatMap((capacity) => capacity.usage_windows?.map((window) => window.kind) ?? []));
-  const rank = (kind: string) => { const index = WINDOW_ORDER.indexOf(kind); return index === -1 ? WINDOW_ORDER.length : index; };
-  return [...kinds].sort((left, right) => rank(left) - rank(right) || left.localeCompare(right));
+  return [...kinds].sort(compareWindowKinds);
 }
 
 export function usageWindowLabel(kind: string): string {
   const label = kind.replaceAll("_", " ");
   return WINDOW_LABELS[kind] ?? label.charAt(0).toUpperCase() + label.slice(1);
+}
+
+export function usageWindowShortLabel(kind: string): string {
+  return WINDOW_SHORT_LABELS[kind] ?? usageWindowLabel(kind);
 }
 
 function Hint({ label, children, className }: { readonly label: string; readonly children: React.ReactNode; readonly className?: string }): React.ReactElement {
@@ -51,22 +202,34 @@ function Hint({ label, children, className }: { readonly label: string; readonly
   </Tooltip>;
 }
 
-export function UsageWindowCell({ capacity, kind, now }: { readonly capacity: ProviderCapacity; readonly kind: string; readonly now?: number }): React.ReactElement {
+export function UsageWindowCell({ capacity, kind, now, showLabel = false, compact = false }: {
+  readonly capacity: ProviderCapacity;
+  readonly kind: string;
+  readonly now?: number;
+  readonly showLabel?: boolean;
+  readonly compact?: boolean;
+}): React.ReactElement {
   useNowMinute();
   const current = now ?? Date.now();
   const window = capacity.usage_windows?.find((candidate) => candidate.kind === kind);
   if (!window) return <span className="text-muted-foreground/60">–</span>;
   const { stale, unknown, atRisk } = windowStatus(capacity, window, current);
   const percent = window.percent_used;
+  const displayPercent = percent === undefined ? undefined : Math.round(percent);
   const state = percent === undefined ? "normal" : usageMeterState(percent, 100);
   const dimmed = stale || unknown;
-  const usage = `${kind.replaceAll("_", " ")} · ${percent === undefined ? "Usage unknown" : `${percent}% used`}${atRisk ? " · At risk" : stale ? " · Stale" : unknown ? " · Unknown" : ""}`;
-  return <span className="inline-grid grid-cols-[4rem_2.75rem_2.75rem] items-center gap-x-2 text-muted-foreground" data-usage-window={window.kind}>
-    <Hint label={usage} className="col-span-2 grid grid-cols-subgrid">
-      <span role="meter" aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent ?? 0} aria-label={usage} className={cn("h-1.5 w-16 overflow-hidden rounded-full bg-muted", dimmed && "outline-1 outline-dashed outline-border")}>
-        <span className={cn("block h-full rounded-full", dimmed ? "bg-muted-foreground/40" : state === "reached" ? "bg-error" : state === "warning" ? "bg-warning" : "bg-primary")} style={{ width: `${Math.min(100, Math.max(0, percent ?? 0))}%` }} />
-      </span>
-      <span className={cn("text-right tabular-nums", !dimmed && (state === "reached" ? "text-error-foreground" : state === "warning" ? "text-warning-foreground" : "text-foreground"))}>{percent === undefined ? "?" : `${percent}%`}</span>
+  const usage = `${kind.replaceAll("_", " ")} · ${displayPercent === undefined ? "Usage unknown" : `${displayPercent}% used`}${atRisk ? " · At risk" : stale ? " · Stale" : unknown ? " · Unknown" : ""}`;
+  return <span className={cn(compact ? "inline-flex items-center gap-1.5" : "inline-grid grid-cols-[4rem_2.75rem_2.75rem] items-center gap-x-2", "text-muted-foreground")} data-usage-window={window.kind}>
+    {showLabel ? <span className="text-muted-foreground/80">{usageWindowShortLabel(kind)}</span> : null}
+    <Hint label={usage} className={compact ? "inline-flex items-center gap-1.5" : "col-span-2 grid grid-cols-subgrid"}>
+      {displayPercent === undefined ? (
+        <span aria-hidden="true" className={cn("h-1.5 overflow-hidden rounded-full bg-muted outline-1 outline-dashed outline-border", compact ? "w-12" : "w-16")} />
+      ) : (
+        <span role="meter" aria-valuemin={0} aria-valuemax={100} aria-valuenow={displayPercent} aria-label={usage} className={cn("h-1.5 overflow-hidden rounded-full bg-muted", compact ? "w-12" : "w-16", dimmed && "outline-1 outline-dashed outline-border")}>
+          <span className={cn("block h-full rounded-full", dimmed ? "bg-muted-foreground/40" : state === "reached" ? "bg-error" : state === "warning" ? "bg-warning" : "bg-primary")} style={{ width: `${Math.min(100, Math.max(0, percent ?? 0))}%` }} />
+        </span>
+      )}
+      <span className={cn("text-right tabular-nums", !dimmed && (state === "reached" ? "text-error-foreground" : state === "warning" ? "text-warning-foreground" : "text-foreground"))}>{displayPercent === undefined ? "?" : `${displayPercent}%`}</span>
     </Hint>
     <Hint label={window.reset_at ? `Resets ${formatLocalTime(window.reset_at)}` : "Reset unknown"} className="justify-end tabular-nums">
       <RotateCwIcon aria-hidden="true" className="size-3" />
@@ -97,7 +260,7 @@ export function ProviderUsage({ capacity, now }: { readonly capacity: ProviderCa
     {capacity.usage_windows.map((window) => {
       const { stale, unknown, atRisk } = windowStatus(capacity, window, current);
       return <li key={window.kind} className="flex flex-wrap items-center gap-x-2 gap-y-1">
-        <span>{window.kind.replaceAll("_", " ")} · {window.percent_used === undefined ? "Usage unknown" : `${window.percent_used}% used`}</span>
+        <span>{window.kind.replaceAll("_", " ")} · {window.percent_used === undefined ? "Usage unknown" : `${Math.round(window.percent_used)}% used`}</span>
         {atRisk ? <Badge variant="warning" size="sm">At risk</Badge> : stale ? <Badge variant="secondary" size="sm">Stale</Badge> : unknown ? <Badge variant="secondary" size="sm">Unknown</Badge> : null}
         <span>{window.reset_at ? <>Resets <time dateTime={window.reset_at}>{formatLocalTime(window.reset_at)}</time></> : "Reset unknown"}</span>
         <span>{window.observed_at ? <>Observed <time dateTime={window.observed_at}>{formatRelativeTime(window.observed_at, current)}</time></> : "Observation unknown"}</span>

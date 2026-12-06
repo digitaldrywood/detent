@@ -515,6 +515,103 @@ describe("shared host capacity", () => {
     expect(host.querySelectorAll('[data-slot-state="free"]')).toHaveLength(1);
     expect(host.querySelectorAll('[data-slot-state="unavailable"]')).toHaveLength(0);
   });
+
+  it("renders one full-width row per host, deduplicates backend aliases, and shows signed-in account labels", () => {
+    const now = Date.parse("2026-10-15T12:00:00Z");
+    const observed = new Date(now - 30_000).toISOString();
+    const reset = new Date(now + 3_600_000).toISOString();
+    const runner = {
+      ...active,
+      provider_capacity: [
+        {
+          ...FLEET.runners[0]!.provider_capacity[0]!,
+          provider: "anthropic",
+          backend: "claude-design",
+          account_alias: "default",
+          account_label: "owner@example.com",
+          billing: "subscription" as const,
+          usage_windows: [{ kind: "weekly", percent_used: 35, observed_at: observed, reset_at: reset }],
+        },
+        {
+          ...FLEET.runners[0]!.provider_capacity[0]!,
+          provider: "anthropic",
+          backend: "claude",
+          account_alias: "default",
+          account_label: "owner@example.com",
+          billing: "unknown" as const,
+          usage_windows: [{ kind: "five_hour", percent_used: 20, observed_at: observed, reset_at: reset }],
+        },
+        {
+          ...FLEET.runners[0]!.provider_capacity[0]!,
+          provider: "openai",
+          backend: "codex",
+          account_alias: "default",
+          account_label: "builder@example.com",
+          billing: "subscription" as const,
+          usage_windows: [{ kind: "five_hour", percent_used: 50, observed_at: observed, reset_at: reset }],
+        },
+      ],
+    };
+    render(<CapacityPanel runners={[runner]} onOpen={vi.fn()} now={now} />);
+    const table = screen.getByRole("table");
+    expect(table.className).toContain("w-full");
+    expect(screen.getAllByTestId("runner-capacity")).toHaveLength(1);
+    const items = screen.getAllByTestId("provider-capacity-item");
+    expect(items).toHaveLength(2);
+    expect(within(items[0]!).getByText("claude")).toBeTruthy();
+    expect(within(items[0]!).queryByText("claude-design")).toBeNull();
+    expect(within(items[0]!).getByLabelText("claude · Subscription · owner@example.com · Alias: claude-design")).toBeTruthy();
+    expect(within(items[0]!).getByLabelText("Signed in as owner@example.com")).toBeTruthy();
+    expect(within(items[0]!).getByText("20%")).toBeTruthy();
+    expect(within(items[0]!).getByText("35%")).toBeTruthy();
+    expect(within(items[1]!).getByText("codex")).toBeTruthy();
+    expect(within(items[1]!).getByLabelText("Signed in as builder@example.com")).toBeTruthy();
+  });
+
+  it.each([
+    ["check_only flag", { check_only: true }],
+    ["remote_check tag", { tags: ["remote_check"] }],
+    ["remote-check routing tag", { routing: { ...ROUTING, tags: ["remote-check"] } }],
+    ["check_worker tag", { tags: ["check_worker"] }],
+    ["check-worker routing tag", { routing: { ...ROUTING, tags: ["check-worker"] } }],
+  ])("shows a quiet CI checks only indicator without LLM providers for %s", (_name, overrides) => {
+    const runner = {
+      ...active,
+      ...overrides,
+      provider_capacity: [FLEET.runners[0]!.provider_capacity[0]!],
+    };
+    render(<CapacityPanel runners={[runner]} onOpen={vi.fn()} />);
+    const row = screen.getByTestId("runner-capacity");
+    expect(within(row).getByText("CI checks only")).toBeTruthy();
+    expect(within(row).queryByTestId("provider-capacity-item")).toBeNull();
+    expect(within(row).queryByText("codex")).toBeNull();
+  });
+
+  it("scopes the CI checks only badge to the CI runner on a mixed host and keeps agent providers", () => {
+    const agentRunner = {
+      ...active,
+      id: "runner_agent",
+      display_name: "Agent runner",
+      provider_capacity: [FLEET.runners[0]!.provider_capacity[0]!],
+    };
+    const ciRunner = {
+      ...active,
+      id: "runner_ci",
+      display_name: "CI runner",
+      check_only: true,
+      provider_capacity: [FLEET.runners[0]!.provider_capacity[1]!],
+    };
+    render(<CapacityPanel runners={[agentRunner, ciRunner]} onOpen={vi.fn()} />);
+    const row = screen.getByTestId("runner-capacity");
+    const cells = within(row).getAllByRole("cell");
+    const runnerCell = cells[0]!;
+    const providersCell = cells[2]!;
+    expect(within(runnerCell).getAllByText("CI checks only")).toHaveLength(1);
+    expect(within(providersCell).queryByText("CI checks only")).toBeNull();
+    expect(within(providersCell).getAllByTestId("provider-capacity-item")).toHaveLength(1);
+    expect(within(providersCell).getByText("codex")).toBeTruthy();
+    expect(within(providersCell).queryByText("claude_code")).toBeNull();
+  });
 });
 
 describe("providers", () => {
