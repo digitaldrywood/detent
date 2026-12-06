@@ -1422,7 +1422,14 @@ func (r *Runner) nativeResume(ctx context.Context, req *RunRequest, backend Agen
 	if state.DetentSessionID == 0 && req.ResumeState.DetentSessionID > 0 {
 		state = req.ResumeState
 	}
-	sessionAvailable := resumeIdentityComplete && !agentResumeStateEmpty(state) && verifyAgentResume(ctx, backend, process, agentResumeFromState(state)) == nil
+	sessionAvailable := false
+	if resumeIdentityComplete && !agentResumeStateEmpty(state) {
+		verifyErr := verifyAgentResume(ctx, backend, process, agentResumeFromState(state))
+		if errors.Is(verifyErr, ErrExecutionAuthorityUnavailable) {
+			return store.AgentResumeState{}, verifyErr
+		}
+		sessionAvailable = verifyErr == nil
+	}
 	if issue.Source != nil {
 		if err := req.Execution.Validate(ctx); err != nil {
 			return store.AgentResumeState{}, err

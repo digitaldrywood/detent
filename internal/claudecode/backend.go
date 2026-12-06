@@ -12,16 +12,18 @@ import (
 )
 
 const (
-	defaultMaxScanTokenSize = 10 * 1024 * 1024
-	defaultStderrTailBytes  = 64 * 1024
+	defaultMaxScanTokenSize    = 10 * 1024 * 1024
+	defaultStderrTailBytes     = 64 * 1024
+	defaultVerifyResumeTimeout = 15 * time.Second
 )
 
 var (
-	ErrNilCommand     = errors.New("claude command factory returned nil command")
-	ErrMissingResult  = errors.New("claude result event missing")
-	ErrStreamStalled  = sessiontimeout.ErrIdle
-	ErrTurnFailed     = errors.New("claude turn failed")
-	ErrUpdateRejected = errors.New("claude update rejected")
+	ErrNilCommand        = errors.New("claude command factory returned nil command")
+	ErrMissingResult     = errors.New("claude result event missing")
+	ErrResumeUnavailable = errors.New("claude resume session unavailable")
+	ErrStreamStalled     = sessiontimeout.ErrIdle
+	ErrTurnFailed        = errors.New("claude turn failed")
+	ErrUpdateRejected    = errors.New("claude update rejected")
 )
 
 type CommandFactory func(context.Context) *exec.Cmd
@@ -72,11 +74,8 @@ func defaultCommandFactory(ctx context.Context) *exec.Cmd {
 	return exec.CommandContext(contextOrBackground(ctx), "claude")
 }
 
-func (*AgentBackend) VerifyResume(_ context.Context, _ runner.AgentProcessRequest, resume runner.AgentResume) error {
-	if resume.SessionID == "" {
-		return runner.ErrAgentResumeUnsupported
-	}
-	return nil
+func (b *AgentBackend) VerifyResume(ctx context.Context, process runner.AgentProcessRequest, resume runner.AgentResume) error {
+	return b.verifyResume(ctx, process, resume)
 }
 
 func contextOrBackground(ctx context.Context) context.Context {
