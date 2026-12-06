@@ -333,8 +333,17 @@ describe("runner rows", () => {
       display_name: "sprite-online",
       health: "healthy",
       connection_health: "online",
-      routing: { ...ROUTING, project_ids: ["prj_known"] },
+      routing: { ...ROUTING, scope: "organization" as const, project_ids: ["prj_known", "prj_second"] },
       sprite: { name: "sprite-online", status: "running", can_wake: true, wake_failed: false },
+    };
+    const matchedOnlineMember = {
+      name: "sprite-online",
+      allocation_project_id: "prj_known",
+      state: "active",
+      status: "ready",
+      bootstrap_log: "",
+      runner_id: "rnr_sprite_online",
+      idle_since: "",
     };
     const sleepingSprite = {
       ...RUNNER,
@@ -368,7 +377,7 @@ describe("runner rows", () => {
       <RunnersList
         fleet={{ ...FLEET, runners: [localRunner, onlineSprite, sleepingSprite] }}
         projects={PROJECTS}
-        spritePoolMembers={[matchedSleepMember, awaitingLoginMember]}
+        spritePoolMembers={[matchedOnlineMember, matchedSleepMember, awaitingLoginMember]}
         spritesTokenHref="/example-org/settings/integrations#sprites"
         onOpenSpritesToken={onOpenSpritesToken}
       />,
@@ -384,7 +393,13 @@ describe("runner rows", () => {
 
     const spritesSection = within(screen.getByTestId("fly-sprites-section"));
     expect(spritesSection.getByRole("heading", { name: /Fly Sprites\s*3/ })).toBeTruthy();
-    expect(spritesSection.getAllByTestId("host-card")).toHaveLength(2);
+    const spriteCards = spritesSection.getAllByTestId("host-card");
+    expect(spriteCards).toHaveLength(2);
+    const onlineCard = within(spriteCards[0]!);
+    expect(onlineCard.getByText("Allocated to Known project")).toBeTruthy();
+    expect(onlineCard.getByText(/Known project:.*in use/)).toBeTruthy();
+    expect(onlineCard.getByText(/Second project:.*in use/)).toBeTruthy();
+    expect(onlineCard.queryByText("Allocated to Second project")).toBeNull();
     expect(spritesSection.getAllByTestId("sprite-member-row")).toHaveLength(1);
     expect(spritesSection.getByText("Online")).toBeTruthy();
     expect(spritesSection.getByText("Sleeping")).toBeTruthy();
@@ -517,7 +532,7 @@ describe("runner rows", () => {
     expect(spriteCards).toHaveLength(1);
     const card = within(spriteCards[0]!);
     expect(card.getByText("Online")).toBeTruthy();
-    expect(card.getByText("Known project")).toBeTruthy();
+    expect(card.getByText("Allocated to Known project")).toBeTruthy();
     fireEvent.click(card.getByRole("button", { name: "Manage sprite-no-metadata" }));
     expect(onOpenRunner).toHaveBeenCalledWith(runnerWithoutSpriteField);
   });
@@ -539,6 +554,46 @@ describe("runner rows", () => {
     expect(card.getByRole("img", { name: "Offline" })).toBeTruthy();
     expect(card.getAllByText("Offline").length).toBeGreaterThanOrEqual(1);
     expect(card.queryByText("Online")).toBeNull();
+  });
+
+  it.each([
+    {
+      name: "signed-out provider check",
+      problem: { code: "backend_missing", check: "provider sign-in", message: "not signed in", fix_hint: "Sign in on this runner.", fix_command: "codex login --device-auth", first_seen: "2026-09-10T12:00:00Z" },
+      wantBadge: "Awaiting login",
+      forbidAwaitingLogin: false,
+    },
+    {
+      name: "signed-out readiness probe",
+      problem: { code: "backend_missing", check: "codex login status", message: "not signed in", fix_hint: "Sign in on this runner.", fix_command: "codex login --device-auth", first_seen: "2026-09-10T12:00:00Z" },
+      wantBadge: "Awaiting login",
+      forbidAwaitingLogin: false,
+    },
+    {
+      name: "missing executable on PATH",
+      problem: { code: "backend_missing", check: "codex --version", message: "The backend prerequisite bubblewrap (bwrap) is missing from PATH.", fix_hint: "Install bubblewrap.", fix_command: "sudo apt-get install bubblewrap socat", first_seen: "2026-09-10T12:00:00Z" },
+      wantBadge: "Needs attention",
+      forbidAwaitingLogin: true,
+    },
+  ])("badges fleet Sprites without pool status accurately for $name", ({ problem, wantBadge, forbidAwaitingLogin }) => {
+    const spriteRunner = {
+      ...RUNNER,
+      id: "rnr_sprite_problem",
+      display_name: "sprite-problem",
+      health: "needs_attention",
+      connection_health: "online",
+      problems: [problem],
+      sprite: { name: "sprite-problem", status: "running", can_wake: true, wake_failed: false },
+    };
+
+    render(<RunnersList fleet={{ ...FLEET, runners: [spriteRunner] }} projects={PROJECTS} />);
+
+    const spritesSection = within(screen.getByTestId("fly-sprites-section"));
+    const card = within(spritesSection.getByTestId("host-card"));
+    expect(card.getByText(wantBadge)).toBeTruthy();
+    if (forbidAwaitingLogin) {
+      expect(card.queryByText("Awaiting login")).toBeNull();
+    }
   });
 });
 
