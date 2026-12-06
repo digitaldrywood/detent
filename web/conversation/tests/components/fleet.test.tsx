@@ -8,6 +8,7 @@ import { RunnerDetailPage } from "../../src/app/fleet/RunnerDetailPage.tsx";
 import { CapacityPanel } from "../../src/app/fleet/CapacityPanel.tsx";
 import { ProviderSummary } from "../../src/app/usage/ProviderSummary.tsx";
 import { RunnersSectionView as RunnersList } from "../../src/app/fleet/RunnersSection.tsx";
+import type { SpritePoolMember } from "../../src/app/fleet/runnerPresentation.ts";
 import { spriteBootstrapPin } from "../../src/app/fleet/EnrollRunner.tsx";
 import type { FleetResponse, RunnerRouting } from "../../src/contracts/account.ts";
 import { decodeFleet, type SuggestedLimit } from "../../src/contracts/account.ts";
@@ -586,7 +587,26 @@ describe("runner rows", () => {
     expect(card.queryByText("Online")).toBeNull();
   });
 
-  it("shows Needs attention instead of Sleeping for an offline warm Sprite with an outstanding lease", () => {
+  it.each<{ readonly name: string; readonly spritePoolMembers: readonly SpritePoolMember[] }>([
+    {
+      name: "without a pool member",
+      spritePoolMembers: [],
+    },
+    {
+      name: "with a matching sleeping pool member",
+      spritePoolMembers: [
+        {
+          name: "sprite-leased-warm",
+          allocation_project_id: "prj_known",
+          state: "active",
+          status: "sleeping",
+          bootstrap_log: "",
+          runner_id: "rnr_sprite_leased_warm",
+          idle_since: "2026-09-10T11:50:00Z",
+        },
+      ],
+    },
+  ])("shows Needs attention instead of Sleeping for an offline warm Sprite with an outstanding lease ($name)", ({ spritePoolMembers }) => {
     const leasedWarmSprite = {
       ...RUNNER,
       id: "rnr_sprite_leased_warm",
@@ -606,12 +626,14 @@ describe("runner rows", () => {
       sprite: { name: "sprite-leased-warm", status: "warm", can_wake: true, wake_failed: false },
     };
 
-    render(<RunnersList fleet={{ ...FLEET, runners: [leasedWarmSprite] }} projects={PROJECTS} />);
+    render(<RunnersList fleet={{ ...FLEET, runners: [leasedWarmSprite] }} projects={PROJECTS} spritePoolMembers={spritePoolMembers} />);
 
     fireEvent.click(screen.getByRole("link", { name: "Needs attention 1" }));
     const spritesSection = within(screen.getByTestId("fly-sprites-section"));
     const card = within(spritesSection.getByTestId("host-card"));
-    expect(card.getByText("Needs attention")).toBeTruthy();
+    const badge = card.getByText("Needs attention");
+    expect(badge.getAttribute("data-slot")).toBe("badge");
+    expect(badge.className).toContain("text-warning-foreground");
     expect(card.getByRole("img", { name: "Needs attention" }).querySelector("span")?.className).toContain("bg-warning");
     expect(card.queryByText("Sleeping")).toBeNull();
   });

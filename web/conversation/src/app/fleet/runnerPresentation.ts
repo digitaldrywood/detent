@@ -40,11 +40,9 @@ export function spriteStatusBadge(runner?: FleetRunner, member?: SpritePoolMembe
   if (status === "awaiting_login") return { label: "Awaiting login", variant: "warning" };
   if (status === "awaiting_setup") return { label: "Awaiting setup", variant: "warning" };
   if (status === "provisioning") return { label: "Provisioning", variant: "info" };
-  if (status === "sleeping") return { label: "Sleeping", variant: "secondary" };
   if (status === "unreachable") return { label: "Unreachable", variant: "error" };
   if (status === "draining") return { label: "Draining", variant: "warning" };
   if (status === "deleting") return { label: "Deleting", variant: "secondary" };
-  if (status === "ready") return { label: runner?.connection_health === "online" ? "Online" : "Ready", variant: "success" };
 
   if (runner) {
     if (runner.problems?.some(isProviderSignInProblem)) return { label: "Awaiting login", variant: "warning" };
@@ -55,6 +53,12 @@ export function spriteStatusBadge(runner?: FleetRunner, member?: SpritePoolMembe
     if (runner.health === "needs_attention" || Boolean(runner.problems?.length) || Boolean(runner.claim_refusal_reason) || runnerUpdateFailed(runner)) {
       return { label: "Needs attention", variant: "warning" };
     }
+  }
+
+  if (status === "sleeping") return { label: "Sleeping", variant: "secondary" };
+  if (status === "ready") return { label: runner?.connection_health === "online" ? "Online" : "Ready", variant: "success" };
+
+  if (runner) {
     if (runner.health === "asleep") return { label: "Sleeping", variant: "secondary" };
     if (["offline", "stale", "revoked", "expired"].includes(runner.connection_health ?? "") || ["offline", "stale", "revoked", "expired"].includes(runner.health)) {
       return { label: "Offline", variant: "outline" };
