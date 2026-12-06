@@ -460,7 +460,7 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 	}
 	orchCfg := orchestrator.Config{
 		Project: scheduler.ProjectCandidate{ID: "local"}, Policy: h.Descriptor, Plan: plan,
-		PollInterval: time.Hour, FailureRetryBaseDelay: time.Hour, ContinuationRetryDelay: time.Hour, MaxConcurrentAgents: 1,
+		PollInterval: time.Hour, MaxConcurrentAgents: 1,
 		ActiveStates: []string{"Todo", "In Progress"}, ObservedStates: []string{"Human Review"}, TerminalStates: []string{"Done"},
 	}
 	observed := make(chan nativePlanRunObservation, 8)
@@ -475,7 +475,8 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 	if failure == "" {
 		logs = t.Output()
 	}
-	dependencies := orchestrator.Dependencies{Connector: h.Connector, Scheduling: h.Scheduler, Runner: runBackend, Logger: slog.New(slog.NewTextHandler(logs, nil))}
+	clockNow := h.Clock().UTC()
+	dependencies := orchestrator.Dependencies{Connector: h.Connector, Scheduling: h.Scheduler, Runner: runBackend, Now: func() time.Time { return clockNow }, Logger: slog.New(slog.NewTextHandler(logs, nil))}
 	released := make(chan error, 1)
 	releaseScheduler := &nativePlanReleaseScheduler{Scheduler: h.Scheduler}
 	if failure == "workspace" {
@@ -518,6 +519,7 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 	}
 	restart := func() {
 		stopOrchestrator()
+		releaseScheduler.fetched.Store(false)
 		h.Native.ApplyHeartbeatChanges(nil)
 		replacementSource := filepath.Join(t.TempDir(), "source")
 		NativeChangeGit(t, source, "clone", "--", remote, replacementSource)
@@ -1024,6 +1026,18 @@ type nativePlanRunObservation struct {
 type nativePlanReleaseScheduler struct {
 	*Scheduler
 	released chan<- error
+	fetched  atomic.Bool
+}
+
+func (s *nativePlanReleaseScheduler) FetchCandidateIssues(ctx context.Context, request orchestrator.SchedulingRequest) ([]connector.Issue, error) {
+	if !s.fetched.Swap(true) {
+		return s.Scheduler.FetchCandidateIssues(ctx, request)
+	}
+	return nil, nil
+}
+
+func (s *nativePlanReleaseScheduler) WaitCandidateChanges(ctx context.Context, _ string, _ chan<- struct{}) {
+	<-ctx.Done()
 }
 
 func (s *nativePlanReleaseScheduler) ReleaseClaim(ctx context.Context, id, reason string) error {

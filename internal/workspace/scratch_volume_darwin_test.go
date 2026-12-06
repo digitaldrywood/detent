@@ -360,17 +360,18 @@ func TestCleanupScratchVolumesOmittedMounts(t *testing.T) {
 				scratchvol.LookupDeviceImages = origLookup
 			})
 			if tc.uncertainSecond {
-				scratchvol.LookupDeviceImages = func(lookupCtx context.Context) (map[string]string, error) {
-					owners, err := origLookup(lookupCtx)
+				scratchvol.LookupDeviceImages = func(lookupCtx context.Context) (scratchvol.DeviceImageRegistry, error) {
+					registry, err := origLookup(lookupCtx)
 					if err != nil {
-						return nil, err
+						return scratchvol.DeviceImageRegistry{}, err
 					}
-					for dev, owner := range owners {
+					for dev, owner := range registry.Devices {
 						if owner == secondImage {
-							delete(owners, dev)
+							delete(registry.Devices, dev)
 						}
 					}
-					return owners, nil
+					delete(registry.Images, secondImage)
+					return registry, nil
 				}
 			}
 			scratchvol.RunImageCommand = func(cmdCtx context.Context, plist []byte, args ...string) ([]byte, error) {
