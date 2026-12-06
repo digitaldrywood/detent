@@ -290,6 +290,10 @@ func (s *session) HasConversationAttachmentReclaimLease(ctx context.Context, arc
 	return conversationrecords.HasConversationAttachmentReclaimLease(ctx, s.transactionHandle(), archiveID, id, leaseStartedAt)
 }
 
+func (s *session) FindConversationAttachmentArchive(ctx context.Context, ref attachment.ArchiveReference) (attachment.ArchiveReference, bool, error) {
+	return conversationrecords.FindConversationAttachmentArchive(ctx, s.transactionHandle(), ref)
+}
+
 func (s *session) PlanDeletedConversationAttachmentReclaim(ctx context.Context, project tracker.ProjectID, conversationID, id string, now time.Time) (conversationstore.AttachmentReclaimPlan, error) {
 	return conversationrecords.PlanDeletedConversationAttachmentReclaim(ctx, s.transactionHandle(), s, project, conversationID, id, now)
 }

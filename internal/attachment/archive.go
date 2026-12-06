@@ -83,6 +83,23 @@ func ArchiveKey(organization, digest string) (string, error) {
 	return "orgs/" + organization + "/blobs/sha256/" + digest[:2] + "/" + digest, nil
 }
 
+func ScopedArchiveReference(organization string, base ArchiveReference, nonce string) (ArchiveReference, error) {
+	if nonce == "" || base.Validate(organization) != nil {
+		return ArchiveReference{}, ErrInvalid
+	}
+	plain, err := ArchiveKey(organization, base.SHA256)
+	if err != nil {
+		return ArchiveReference{}, err
+	}
+	binding := artifact.Digest([]byte(organization + "\n" + nonce + "\n" + base.SHA256))
+	scoped := base
+	scoped.Key = strings.TrimSuffix(plain, base.SHA256) + binding + "/" + base.SHA256
+	if err := scoped.Validate(organization); err != nil {
+		return ArchiveReference{}, err
+	}
+	return scoped, nil
+}
+
 func (r ArchiveReference) Validate(organization string) error {
 	if (r.BindingID != "" && !validOrganization(r.BindingID)) || (r.CustomerOwned && r.BindingID == "") || (!validArchiveBlobKey(organization, r.Key, r.SHA256) && !validIssueArchiveKey(organization, r)) || r.CompressedSize <= 0 || r.CompressedSize > MaxArchiveBytes || r.UncompressedSize <= 0 || r.UncompressedSize > MaxArchiveBytes || r.Codec != "gzip" || r.SchemaVersion < 1 || r.Kind != "archive" || r.Retention != ArchiveRetention {
 		return ErrInvalid

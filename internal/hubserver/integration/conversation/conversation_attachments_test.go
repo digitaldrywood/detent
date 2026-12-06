@@ -58,10 +58,20 @@ func (f *conversationContentFixture) setAfterPublish(fn func(string)) {
 	f.afterPublish = fn
 }
 
-func (f *conversationContentFixture) PublishContent(_ context.Context, organization string, content []byte) (attachment.ArchiveReference, error) {
+func (f *conversationContentFixture) PublishContent(ctx context.Context, organization string, content []byte) (attachment.ArchiveReference, error) {
 	ref, _, err := attachment.PrepareArchive(organization, 1, bytes.NewReader(content))
 	if err != nil {
 		return ref, err
+	}
+	if err := f.PublishContentReference(ctx, organization, ref, content); err != nil {
+		return attachment.ArchiveReference{}, err
+	}
+	return ref, nil
+}
+
+func (f *conversationContentFixture) PublishContentReference(_ context.Context, organization string, ref attachment.ArchiveReference, content []byte) error {
+	if err := ref.Validate(organization); err != nil {
+		return err
 	}
 	f.mu.Lock()
 	before := f.beforeWrite
@@ -71,19 +81,19 @@ func (f *conversationContentFixture) PublishContent(_ context.Context, organizat
 	f.mu.Unlock()
 	if onIO != nil {
 		if err := onIO(); err != nil {
-			return attachment.ArchiveReference{}, err
+			return err
 		}
 	}
 	if before != nil {
 		if err := before(ref.Key, content); err != nil {
-			return attachment.ArchiveReference{}, err
+			return err
 		}
 	}
 	if publishErr != nil {
-		return attachment.ArchiveReference{}, publishErr
+		return publishErr
 	}
 	if fail {
-		return attachment.ArchiveReference{}, errors.New("conversation content publish failed")
+		return errors.New("conversation content publish failed")
 	}
 	f.mu.Lock()
 	if f.objects == nil {
@@ -96,7 +106,7 @@ func (f *conversationContentFixture) PublishContent(_ context.Context, organizat
 	if after != nil {
 		after(ref.Key)
 	}
-	return ref, nil
+	return nil
 }
 
 func (f *conversationContentFixture) ReadContent(_ context.Context, organization string, ref attachment.ArchiveReference) ([]byte, error) {

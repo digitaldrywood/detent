@@ -29,6 +29,7 @@ type AttachmentReader interface {
 	DeletedConversationAttachments(context.Context, AttachmentReclaimCursor, int) ([]Attachment, error)
 	ExpiredConversationPublicationOwners(context.Context, time.Time, int) ([]artifactstore.ArchiveOwner, error)
 	HasConversationAttachmentReclaimLease(context.Context, string, string, time.Time) (bool, error)
+	FindConversationAttachmentArchive(context.Context, attachment.ArchiveReference) (attachment.ArchiveReference, bool, error)
 	MessageAttachments(context.Context, tracker.ProjectID, string, []string) (map[string][]Attachment, error)
 	MessageSequences(context.Context, string, []string) (map[string]int64, error)
 	AttachmentConversation(context.Context, tracker.ProjectID, string) (Conversation, error)
