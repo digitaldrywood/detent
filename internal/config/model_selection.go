@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"maps"
 	"slices"
 	"strings"
@@ -106,6 +107,13 @@ func decodeLegacyModelSelection(data []byte) (legacyModelSelection, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&raw); err != nil {
+		return legacyModelSelection{}, err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		if err == nil {
+			return legacyModelSelection{}, fmt.Errorf("unexpected trailing JSON data in model_selection")
+		}
 		return legacyModelSelection{}, err
 	}
 	return raw, nil
@@ -382,10 +390,6 @@ func flattenLegacyModelSelection(raw legacyModelSelection, base *legacyModelSele
 	}
 
 	if raw.Stages != nil && len(raw.Stages) == 0 {
-		if raw.Enabled != nil && !*raw.Enabled {
-			p.Stages = map[string]ModelSelectionStage{}
-			return p
-		}
 		lvlModel, lvlEffort := levelDef(defaultLevel)
 		if lvlModel == "" {
 			lvlModel = normalModel
@@ -439,10 +443,6 @@ func flattenLegacyModelSelection(raw legacyModelSelection, base *legacyModelSele
 			return p
 		}
 		if base != nil && base.Stages != nil && len(base.Stages) == 0 {
-			if raw.Enabled != nil && !*raw.Enabled {
-				p.Stages = map[string]ModelSelectionStage{}
-				return p
-			}
 			lvlModel, lvlEffort := levelDef(defaultLevel)
 			if lvlModel == "" {
 				lvlModel = normalModel
