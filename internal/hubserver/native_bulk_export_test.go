@@ -718,4 +718,137 @@ func TestPostgresBulkExportInitialByteExhaustion(t *testing.T) {
 	if len(seenIDs) != totalLargeComments {
 		t.Fatalf("collected comments=%d want=%d", len(seenIDs), totalLargeComments)
 	}
+
+	t.Run("single_comment_near_budget", func(t *testing.T) {
+		create := f.request(t, owner, http.MethodPost, f.base+"/work-items", tracker.CreateIssue{
+			Mutation: tracker.Mutation{IdempotencyKey: "single-comment-boundary-base"},
+			Title:    "boundary",
+			Body:     workItemRecordBody,
+			State:    "Done",
+			Labels:   []string{"boundary-single-base"},
+		})
+		requireNativeStatus(t, create, http.StatusOK)
+		var baseIssue tracker.NativeIssue
+		decodeHubResponse(t, create, &baseIssue)
+		seedExportComment(t, repository, f.service, f.project, baseIssue.WorkItemID, 1, "")
+
+		baselineResp := f.request(t, owner, http.MethodGet, f.base+"/work-items/export?label=boundary-single-base", nil)
+		requireNativeStatus(t, baselineResp, http.StatusOK)
+		var baselinePage operatortool.WorkBulkExportPage
+		decodeHubResponse(t, baselineResp, &baselinePage)
+		if len(baselinePage.Items) != 1 || len(baselinePage.Items[0].Comments) != 1 {
+			t.Fatalf("baseline export unexpected: items=%d", len(baselinePage.Items))
+		}
+		baselineRaw, err := json.Marshal(baselinePage.Items[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		createExact := f.request(t, owner, http.MethodPost, f.base+"/work-items", tracker.CreateIssue{
+			Mutation: tracker.Mutation{IdempotencyKey: "single-comment-boundary-exact"},
+			Title:    "boundary",
+			Body:     workItemRecordBody,
+			State:    "Done",
+			Labels:   []string{"boundary-single-exact"},
+		})
+		requireNativeStatus(t, createExact, http.StatusOK)
+		var exactIssue tracker.NativeIssue
+		decodeHubResponse(t, createExact, &exactIssue)
+
+		targetBodyLen := operatortool.WorkBulkExportMaxBytes - 512 - (8192 + len(baselineRaw) + 1)
+		if targetBodyLen <= 0 {
+			t.Fatalf("invalid target body length: %d", targetBodyLen)
+		}
+		exactBody := strings.Repeat("z", targetBodyLen)
+		seedExportComment(t, repository, f.service, f.project, exactIssue.WorkItemID, 1, exactBody)
+
+		exactResp := f.request(t, owner, http.MethodGet, f.base+"/work-items/export?label=boundary-single-exact", nil)
+		requireNativeStatus(t, exactResp, http.StatusOK)
+		if exactResp.Body.Len() > operatortool.WorkBulkExportMaxBytes {
+			t.Fatalf("boundary export bytes=%d exceeded %d", exactResp.Body.Len(), operatortool.WorkBulkExportMaxBytes)
+		}
+		var exactPage operatortool.WorkBulkExportPage
+		decodeHubResponse(t, exactResp, &exactPage)
+		if len(exactPage.Items) != 1 || exactPage.Items[0].WorkItemID != exactIssue.WorkItemID {
+			t.Fatalf("boundary export items=%d want 1 for %s", len(exactPage.Items), exactIssue.WorkItemID)
+		}
+		got := exactPage.Items[0]
+		if len(got.Comments) != 1 || got.Comments[0].Body != exactBody || got.CommentsTruncated || got.CommentsNextCursor != "" {
+			t.Fatalf("boundary single comment unexpected: comments=%d bodyLen=%d want=%d truncated=%t cursor=%q", len(got.Comments), len(got.Comments[0].Body), len(exactBody), got.CommentsTruncated, got.CommentsNextCursor)
+		}
+	})
+
+	t.Run("truncated_metadata_trims_to_budget", func(t *testing.T) {
+		create := f.request(t, owner, http.MethodPost, f.base+"/work-items", tracker.CreateIssue{
+			Mutation: tracker.Mutation{IdempotencyKey: "truncated-metadata-base"},
+			Title:    "trim-boundary",
+			Body:     workItemRecordBody,
+			State:    "Done",
+			Labels:   []string{"boundary-trim-base"},
+		})
+		requireNativeStatus(t, create, http.StatusOK)
+		var baseIssue tracker.NativeIssue
+		decodeHubResponse(t, create, &baseIssue)
+
+		halfBody := strings.Repeat("a", 8<<20)
+		seedExportComment(t, repository, f.service, f.project, baseIssue.WorkItemID, 1, halfBody)
+		seedExportComment(t, repository, f.service, f.project, baseIssue.WorkItemID, 2, "")
+		baselineResp := f.request(t, owner, http.MethodGet, f.base+"/work-items/export?label=boundary-trim-base", nil)
+		requireNativeStatus(t, baselineResp, http.StatusOK)
+		var baselinePage operatortool.WorkBulkExportPage
+		decodeHubResponse(t, baselineResp, &baselinePage)
+		baselineRaw, err := json.Marshal(baselinePage.Items[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		createTrim := f.request(t, owner, http.MethodPost, f.base+"/work-items", tracker.CreateIssue{
+			Mutation: tracker.Mutation{IdempotencyKey: "truncated-metadata-exact"},
+			Title:    "trim-boundary",
+			Body:     workItemRecordBody,
+			State:    "Done",
+			Labels:   []string{"boundary-trim-exact"},
+		})
+		requireNativeStatus(t, createTrim, http.StatusOK)
+		var trimIssue tracker.NativeIssue
+		decodeHubResponse(t, createTrim, &trimIssue)
+
+		secondLen := operatortool.WorkBulkExportMaxBytes - 64 - (8192 + len(baselineRaw) + 1)
+		if secondLen <= 0 {
+			t.Fatalf("invalid second comment length: %d", secondLen)
+		}
+		secondBody := strings.Repeat("b", secondLen)
+		thirdBody := "third comment after trim"
+		seedExportComment(t, repository, f.service, f.project, trimIssue.WorkItemID, 1, halfBody)
+		seedExportComment(t, repository, f.service, f.project, trimIssue.WorkItemID, 2, secondBody)
+		seedExportComment(t, repository, f.service, f.project, trimIssue.WorkItemID, 3, thirdBody)
+
+		firstResp := f.request(t, owner, http.MethodGet, f.base+"/work-items/export?label=boundary-trim-exact", nil)
+		requireNativeStatus(t, firstResp, http.StatusOK)
+		if firstResp.Body.Len() > operatortool.WorkBulkExportMaxBytes {
+			t.Fatalf("trimmed export bytes=%d exceeded %d", firstResp.Body.Len(), operatortool.WorkBulkExportMaxBytes)
+		}
+		var firstPage operatortool.WorkBulkExportPage
+		decodeHubResponse(t, firstResp, &firstPage)
+		if len(firstPage.Items) != 1 || !firstPage.Items[0].CommentsTruncated || firstPage.Items[0].CommentsNextCursor == "" || len(firstPage.Items[0].Comments) != 1 {
+			t.Fatalf("expected 1 trimmed comment with cursor: items=%d comments=%d truncated=%t cursor=%q", len(firstPage.Items), len(firstPage.Items[0].Comments), firstPage.Items[0].CommentsTruncated, firstPage.Items[0].CommentsNextCursor)
+		}
+		if firstPage.Items[0].Comments[0].Body != halfBody {
+			t.Fatal("first comment body mismatch")
+		}
+
+		contResp := f.request(t, owner, http.MethodGet, f.base+"/work-items/export?cursor="+url.QueryEscape(firstPage.Items[0].CommentsNextCursor), nil)
+		requireNativeStatus(t, contResp, http.StatusOK)
+		if contResp.Body.Len() > operatortool.WorkBulkExportMaxBytes {
+			t.Fatalf("continued export bytes=%d exceeded %d", contResp.Body.Len(), operatortool.WorkBulkExportMaxBytes)
+		}
+		var contPage operatortool.WorkBulkExportPage
+		decodeHubResponse(t, contResp, &contPage)
+		if len(contPage.Items) != 1 || contPage.Items[0].CommentsTruncated || len(contPage.Items[0].Comments) != 2 {
+			t.Fatalf("expected remaining 2 comments: items=%d comments=%d truncated=%t", len(contPage.Items), len(contPage.Items[0].Comments), contPage.Items[0].CommentsTruncated)
+		}
+		if contPage.Items[0].Comments[0].Body != secondBody || contPage.Items[0].Comments[1].Body != thirdBody {
+			t.Fatal("continued comment bodies mismatch")
+		}
+	})
 }

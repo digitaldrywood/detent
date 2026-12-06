@@ -227,7 +227,7 @@ func (s *Service) readBulkExportItem(ctx context.Context, scope hubscope.NativeS
 	if err != nil {
 		return exported, "encode item", err
 	}
-	size := len(raw) + 8192 + 1024
+	size := len(raw) + 8192
 	cursor := startCursor
 	for range bulkExportMaxCommentPages {
 		params := url.Values{"limit": {strconv.Itoa(corestore.MaxPageSize)}}
@@ -265,6 +265,23 @@ func (s *Service) readBulkExportItem(ctx context.Context, scope hubscope.NativeS
 	if cursor != "" {
 		exported.CommentsTruncated = true
 		exported.CommentsNextCursor = cursor
+		if size+len(cursor)+64 > operatortool.WorkBulkExportMaxBytes {
+			for len(exported.Comments) > 1 {
+				encoded, err := json.Marshal(exported)
+				if err != nil {
+					return exported, "encode item", err
+				}
+				if 8192+len(encoded)+1 <= operatortool.WorkBulkExportMaxBytes {
+					break
+				}
+				exported.Comments = exported.Comments[:len(exported.Comments)-1]
+				nextCursor, err := s.encodeBulkExportCommentCursor(ctx, scope, string(issue.WorkItemID), direction, exported.Comments[len(exported.Comments)-1].Sequence)
+				if err != nil {
+					return exported, "encode comments cursor", err
+				}
+				exported.CommentsNextCursor = nextCursor
+			}
+		}
 	}
 	if err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 		return s.authorizeBulkExportItem(ctx, r, scope, issue.WorkItemID)
@@ -272,6 +289,21 @@ func (s *Service) readBulkExportItem(ctx context.Context, scope hubscope.NativeS
 		return exported, "authorize item", err
 	}
 	return exported, "", nil
+}
+
+func (s *Service) encodeBulkExportCommentCursor(ctx context.Context, scope hubscope.NativeScope, item, direction string, afterSequence int64) (string, error) {
+	path := "/api/v2/organizations/" + url.PathEscape(string(scope.Organization)) + "/projects/" + url.PathEscape(string(scope.Project)) + "/work-items/" + url.PathEscape(item) + "/comments"
+	params := url.Values{}
+	if direction != "" {
+		params.Set("direction", direction)
+	}
+	_, cursor, key, err := s.readNativePage(ctx, scope, path, params)
+	if err != nil {
+		return "", err
+	}
+	cursor.WorkItemID = item
+	cursor.After = strconv.FormatInt(afterSequence, 10)
+	return encodeNativeCursor(cursor, key)
 }
 func (s *Service) authorizeBulkExportItem(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope, item tracker.NativeWorkItemID) error {
 	if err := s.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
