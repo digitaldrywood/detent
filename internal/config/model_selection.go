@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -112,7 +113,7 @@ func decodeLegacyModelSelection(data []byte) (legacyModelSelection, error) {
 	var trailing any
 	if err := dec.Decode(&trailing); err != io.EOF {
 		if err == nil {
-			return legacyModelSelection{}, fmt.Errorf("unexpected trailing JSON data in model_selection")
+			return legacyModelSelection{}, errors.New("unexpected trailing JSON data in model_selection")
 		}
 		return legacyModelSelection{}, err
 	}
