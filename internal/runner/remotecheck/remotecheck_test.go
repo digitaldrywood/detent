@@ -434,3 +434,65 @@ func TestBoundedBufferKeepsTail(t *testing.T) {
 		t.Fatalf("boundedBuffer kept %q, want tail %q", got, "abcdefFAIL")
 	}
 }
+
+func TestWarmCheckoutFetchesRemoteDefaultBranchForMergeBase(t *testing.T) {
+	t.Parallel()
+	bareDir, workDir := initTestRepo(t)
+	if _, err := runGit(t.Context(), workDir, nil, "push", "origin", "HEAD:refs/heads/develop"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(t.Context(), bareDir, nil, "symbolic-ref", "HEAD", "refs/heads/develop"); err != nil {
+		t.Fatal(err)
+	}
+	baseSHA, err := runGit(t.Context(), workDir, nil, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "main.go"), []byte("package main\n// feature\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := CreateEphemeralCommit(t.Context(), workDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := "refs/detent/checks/merge-base-test"
+	if err := PushScratchRef(t.Context(), workDir, "origin", snap.HeadSHA, ref); err != nil {
+		t.Fatal(err)
+	}
+
+	warm := &WarmCheckout{
+		Dir:          filepath.Join(t.TempDir(), "fresh-warm"),
+		RemoteURL:    bareDir,
+		CacheBaseDir: filepath.Join(t.TempDir(), "cache"),
+	}
+	if _, err := warm.Prepare(t.Context(), snap.HeadSHA, ref); err != nil {
+		t.Fatalf("Prepare() error = %v", err)
+	}
+	gotBase, err := runGit(t.Context(), warm.Dir, nil, "merge-base", "origin/develop", "HEAD")
+	if err != nil {
+		t.Fatalf("git merge-base origin/develop HEAD failed: %v", err)
+	}
+	if gotBase != baseSHA {
+		t.Fatalf("merge-base = %s, want %s", gotBase, baseSHA)
+	}
+
+	if _, err := runGit(t.Context(), workDir, nil, "push", "origin", "HEAD:refs/heads/trunk"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(t.Context(), bareDir, nil, "symbolic-ref", "HEAD", "refs/heads/trunk"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(t.Context(), bareDir, nil, "update-ref", "-d", "refs/heads/develop"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := warm.Prepare(t.Context(), snap.HeadSHA, ref); err != nil {
+		t.Fatalf("Prepare() after default-branch rename error = %v", err)
+	}
+	gotRenamedBase, err := runGit(t.Context(), warm.Dir, nil, "merge-base", "origin/trunk", "HEAD")
+	if err != nil {
+		t.Fatalf("git merge-base origin/trunk HEAD failed: %v", err)
+	}
+	if gotRenamedBase != baseSHA {
+		t.Fatalf("renamed merge-base = %s, want %s", gotRenamedBase, baseSHA)
+	}
+}

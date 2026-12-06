@@ -67,6 +67,27 @@ func (w *WarmCheckout) ensureInitialized(ctx context.Context, remote string) err
 	return nil
 }
 
+func (w *WarmCheckout) resolveDefaultBranch(ctx context.Context, remote string) string {
+	out, err := runGit(ctx, w.Dir, nil, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "ls-remote", "--symref", "--", remote, "HEAD")
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "ref: refs/heads/") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) == 3 && fields[2] == "HEAD" {
+			branch := strings.TrimPrefix(fields[1], "refs/heads/")
+			if validFetchTarget(branch) {
+				return branch
+			}
+		}
+	}
+	return ""
+}
+
 func (w *WarmCheckout) Prepare(ctx context.Context, headSHA, gitRef string) (PrepareResult, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -86,7 +107,11 @@ func (w *WarmCheckout) Prepare(ctx context.Context, headSHA, gitRef string) (Pre
 		return PrepareResult{}, fmt.Errorf("invalid fetch target %q or head %q", fetchTarget, headSHA)
 	}
 	_ = os.RemoveAll(filepath.Join(w.Dir, ".git", "hooks"))
-	if _, err := runGit(ctx, w.Dir, nil, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "fetch", "--no-tags", "--", remote, fetchTarget); err != nil {
+	fetchArgs := []string{"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "fetch", "--no-tags", "--", remote, fetchTarget}
+	if defaultBranch := w.resolveDefaultBranch(ctx, remote); defaultBranch != "" {
+		fetchArgs = append(fetchArgs, "+refs/heads/"+defaultBranch+":refs/remotes/"+remote+"/"+defaultBranch)
+	}
+	if _, err := runGit(ctx, w.Dir, nil, fetchArgs...); err != nil {
 		return PrepareResult{}, fmt.Errorf("fetch %s: %w", fetchTarget, err)
 	}
 	if _, err := runGit(ctx, w.Dir, nil, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "checkout", "--force", "--detach", headSHA); err != nil {
