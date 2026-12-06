@@ -887,6 +887,34 @@ func TestSchedulerEnrolledAlreadyOnTarget(t *testing.T) {
 					t.Fatalf("repeated running receipt missing build evidence: %+v", repeated.Receipt)
 				}
 			}
+			if releaseFixture != nil {
+				resumed, err := NewScheduler(config)
+				if err != nil {
+					t.Fatal(err)
+				}
+				persisted, found, err := loadSchedulerState(statePath)
+				if err != nil || !found || persisted.EnrolledReceipt == nil || persisted.EnrolledReceipt.Status != "running" || persisted.EnrolledReceipt.FailureReason != "" {
+					t.Fatalf("reloaded scheduler mutated acknowledged receipt: %+v found=%t err=%v", persisted.EnrolledReceipt, found, err)
+				}
+				releaseFixture.list = nil
+				now = now.Add(time.Minute)
+				reloaded := resumed.EnrolledUpdate(t.Context(), running, &request)
+				if reloaded == nil || reloaded.Validate() != nil || !reloaded.Supported || !reloaded.Running.VerifiedRelease || reloaded.Receipt == nil {
+					t.Fatalf("reloaded=%+v", reloaded)
+				}
+				if reloaded.Receipt.Status != "running" || reloaded.Receipt.FailureReason != "" || !reloaded.Receipt.Request.Matches(request) || reloaded.Receipt.Applied == nil || !reloaded.Receipt.Applied.Matches(running) || reloaded.Receipt.Applied.Commit != running.Commit || reloaded.Receipt.Applied.SHA256 != running.SHA256 || reloaded.Receipt.Running == nil || !reloaded.Receipt.Running.Matches(running) {
+					t.Fatalf("reloaded receipt lost verified running evidence: %+v", reloaded.Receipt)
+				}
+				if reservations != 0 || restarts != 0 {
+					t.Fatalf("reloaded request triggered side effects: reservations=%d restarts=%d", reservations, restarts)
+				}
+				releaseFixture.list = func() { t.Error("reloaded already-on-target redelivery accessed release source") }
+				now = now.Add(time.Minute)
+				redelivered := resumed.EnrolledUpdate(t.Context(), running, &request)
+				if redelivered == nil || redelivered.Validate() != nil || !redelivered.Supported || !redelivered.Running.VerifiedRelease || redelivered.Receipt == nil || redelivered.Receipt.Status != "running" || !redelivered.Receipt.Request.Matches(request) || redelivered.Receipt.Applied == nil || redelivered.Receipt.Applied.Commit != running.Commit || redelivered.Receipt.Applied.SHA256 != running.SHA256 || reservations != 0 || restarts != 0 {
+					t.Fatalf("reloaded redelivery=%+v reservations=%d restarts=%d", redelivered, reservations, restarts)
+				}
+			}
 			if test.pendingTarget {
 				persisted, found, err := loadSchedulerState(statePath)
 				if err != nil || !found || persisted.EnrolledReceipt == nil || persisted.EnrolledReceipt.VerifiedTarget == nil || !persisted.EnrolledReceipt.VerifiedTarget.Matches(pendingBuild) {

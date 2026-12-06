@@ -136,7 +136,7 @@ func NewScheduler(cfg SchedulerConfig) (*Scheduler, error) {
 	if err != nil {
 		cfg.Logger.Warn("load automatic update state failed", "path", cfg.StatePath, "error", err)
 	}
-	stateValid := err == nil && (loadedState.EnrolledReceipt == nil || !loadedState.EnrolledReceipt.AdvancedFollowHubRelease())
+	stateValid := err == nil && !needsSignedReceiptVerification(cfg, loadedState.EnrolledReceipt)
 	if receipt := loadedState.EnrolledReceipt; stateValid && receipt != nil && receipt.FailureReason == "" && cfg.RunningBuild.Validate() == nil && !receipt.ExecutionReady() && (receipt.Running == nil || !cfg.RunningBuild.VerifiedRelease) {
 		switch {
 		case receipt.Status == "draining" || receipt.Status == "applying":
@@ -289,8 +289,8 @@ func (s *Scheduler) verifyEnrolledStateLocked(ctx context.Context) error {
 	valid := s.enrolledStateValid
 	receipt := cloneEnrolledReceipt(s.enrolledReceipt)
 	s.mu.RUnlock()
-	if !valid && receipt != nil && receipt.AdvancedFollowHubRelease() {
-		if err := verifyAdvancedEnrolledReceipt(ctx, s.cfg, receipt); err != nil {
+	if !valid && needsSignedReceiptVerification(s.cfg, receipt) {
+		if err := verifySignedEnrolledReceipt(ctx, s.cfg, receipt); err != nil {
 			return err
 		}
 		s.mu.Lock()
