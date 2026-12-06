@@ -651,7 +651,7 @@ func (s *SpriteService) remoteCheckServingRunners(ctx context.Context, organizat
 		return nil, nil
 	}
 	var serving map[string]bool
-	err := s.accessRead(ctx, organization, func(r tenantstore.Reader) error {
+	err := s.deps.Repository.ReadTenant(ctx, organization, corestore.Serving, func(r tenantstore.Reader) error {
 		remoteStore, ok := r.(leasestore.RemoteCheckJobStore)
 		if !ok {
 			return nil

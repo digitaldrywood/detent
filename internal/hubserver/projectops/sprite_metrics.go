@@ -9,6 +9,7 @@ import (
 
 	"github.com/labstack/echo/v4"
 
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
@@ -82,7 +83,7 @@ func roundMetric(value float64) float64 {
 func (s *SpriteService) getProjectSpriteMetrics(c echo.Context) error {
 	result, err := s.ReadProjectSpriteMetrics(c.Request().Context(), hubscope.NativeRequestScope(c), c.QueryParam("window"))
 	if err != nil {
-		return s.deps.API.NativeAPIError(c, err)
+		return s.deps.NativeAPIError(c, err)
 	}
 	c.Response().Header().Set("Cache-Control", "no-store")
 	return c.JSON(http.StatusOK, result)
@@ -101,8 +102,8 @@ func (s *SpriteService) ReadProjectSpriteMetrics(ctx context.Context, scope hubs
 		WindowStart: since,
 		WindowEnd:   until,
 	}
-	err = s.accessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
-		if err := s.deps.Auth.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
+	err = s.deps.Repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+		if err := s.deps.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 			return err
 		}
 		store, ok := r.(leasestore.RemoteCheckJobStore)
