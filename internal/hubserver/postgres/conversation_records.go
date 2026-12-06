@@ -281,8 +281,8 @@ func (s *session) DeletedConversationAttachments(ctx context.Context, after conv
 	return conversationrecords.DeletedConversationAttachments(ctx, s.transactionHandle(), after, limit)
 }
 
-func (s *session) PlanDeletedConversationAttachmentReclaim(ctx context.Context, project tracker.ProjectID, conversationID, id string) (conversationstore.AttachmentReclaimPlan, error) {
-	return conversationrecords.PlanDeletedConversationAttachmentReclaim(ctx, s.transactionHandle(), s, project, conversationID, id)
+func (s *session) PlanDeletedConversationAttachmentReclaim(ctx context.Context, project tracker.ProjectID, conversationID, id string, now time.Time) (conversationstore.AttachmentReclaimPlan, error) {
+	return conversationrecords.PlanDeletedConversationAttachmentReclaim(ctx, s.transactionHandle(), s, project, conversationID, id, now)
 }
 
 func (s *session) FinalizeDeletedConversationAttachmentReclaim(ctx context.Context, project tracker.ProjectID, conversationID, id string) (bool, error) {

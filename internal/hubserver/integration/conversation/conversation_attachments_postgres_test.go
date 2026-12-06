@@ -390,6 +390,58 @@ func TestConversationAttachmentPostgresHTTP(t *testing.T) {
 			state(hsize, map[string][2]int{charged.ID: {1, 1}})
 			hubfixture.RequireStatus(t, h.Request(t, http.MethodDelete, backlog[0].URL, h.AdminToken(), nil), http.StatusNoContent)
 			state(hsize, map[string][2]int{charged.ID: {1, 1}, backlog[0].ID: {0, 0}, backlog[1].ID: {1, 1}})
+
+			historicalZero := []byte("historical zero-only duplicate " + string(f.org))
+			zeroA := uploadConversationAttachmentHTTP(t, h.Handler(), f.base, h.AdminToken(), f.other, "historical-zero-a.txt", "text/plain", historicalZero)
+			zeroB := uploadConversationAttachmentHTTP(t, h.Handler(), f.base, h.AdminToken(), f.other, "historical-zero-b.txt", "text/plain", historicalZero)
+			var zeroObj conversationstore.ContentObject
+			if err := repository.ReadTenant(t.Context(), f.org, corestore.Serving, func(r tenantstore.Reader) error {
+				a, err := r.(conversationstore.AttachmentReader).ConversationAttachment(t.Context(), f.project, f.other, zeroA.ID)
+				if err != nil {
+					return err
+				}
+				zeroObj, err = r.ConversationContent(t.Context(), a.ContentID)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			// Drain any earlier soft-deleted rows before asserting the zero-charge pair leaves collaboration_bytes unchanged.
+			if _, err := newConversationSweeperWithContents(repository, f.org, h.Config.Clock, objects).SweepAttachments(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := admin.ExecContext(t.Context(), `UPDATE conversation_attachments SET collaboration_bytes=0,deleted_at=$4 WHERE organization_id=$1 AND id IN ($2,$3)`, f.org, zeroA.ID, zeroB.ID, time.Now().UTC()); err != nil {
+				t.Fatal(err)
+			}
+			var beforeZeroCollab int64
+			if err := repository.ReadTenant(t.Context(), f.org, corestore.Serving, func(r tenantstore.Reader) error {
+				var err error
+				beforeZeroCollab, err = r.CollaborationBytes(t.Context())
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if swept, err := newConversationSweeperWithContents(repository, f.org, h.Config.Clock, objects).SweepAttachments(t.Context()); err != nil || swept != 2 {
+				t.Fatalf("historical zero duplicate sweep = %d, %v; want 2", swept, err)
+			}
+			if err := repository.ReadTenant(t.Context(), f.org, corestore.Serving, func(r tenantstore.Reader) error {
+				used, err := r.CollaborationBytes(t.Context())
+				if err == nil && used != beforeZeroCollab {
+					t.Errorf("historical zero duplicate sweep changed collaboration bytes: got %d, want %d", used, beforeZeroCollab)
+				}
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			var zeroRows, zeroOwners, zeroArchives int
+			if err := admin.QueryRowContext(t.Context(), `SELECT (SELECT count(*) FROM conversation_attachments WHERE organization_id=$1 AND id IN ($2,$3)),(SELECT count(*) FROM archive_object_owners WHERE organization_id=$1 AND archive_id=$4),(SELECT count(*) FROM archive_objects WHERE organization_id=$1 AND id=$4)`, f.org, zeroA.ID, zeroB.ID, zeroObj.ArchiveID).Scan(&zeroRows, &zeroOwners, &zeroArchives); err != nil {
+				t.Fatal(err)
+			}
+			if zeroRows != 0 || zeroOwners != 0 || zeroArchives != 0 {
+				t.Fatalf("historical zero duplicate remaining = (rows=%d, owners=%d, archives=%d); want (0,0,0)", zeroRows, zeroOwners, zeroArchives)
+			}
+			if _, err := objects.ReadContent(t.Context(), string(f.org), zeroObj.Reference); err == nil {
+				t.Fatal("historical zero duplicate blob remained readable")
+			}
 		})
 	}
 	for _, f := range fixtures {
@@ -1083,9 +1135,20 @@ func TestConversationAttachmentPostgresSweep(t *testing.T) {
 func TestConversationAttachmentPostgresReclaim(t *testing.T) {
 	t.Parallel()
 	now := time.Now().UTC().Truncate(time.Microsecond)
+	var clockMu sync.Mutex
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advanceClock := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
 	objects := &conversationContentFixture{}
 	h := hubfixture.Open(t, hubfixture.Config{
-		Clock:        func() time.Time { return now },
+		Clock:        clock,
 		Conversation: &conversations.ConversationConfig{Enabled: true, ControlQueueSize: 100, ArchiveContents: objects},
 	})
 	repository, admin := h.Repository, h.Admin
@@ -1292,6 +1355,7 @@ func TestConversationAttachmentPostgresReclaim(t *testing.T) {
 	if collab, _ := readCharges(t, fixtures[1].org); collab != sharedSize+int64(len(retryPayload)) {
 		t.Fatalf("charge after failed finalize = %d; want %d", collab, sharedSize+int64(len(retryPayload)))
 	}
+	advanceClock(conversationstore.AttachmentReclaimLease)
 	if swept, err := sweeper1.SweepAttachments(t.Context()); err != nil || swept != 1 {
 		t.Fatalf("retry sweep = %d, %v; want 1", swept, err)
 	}
@@ -1336,6 +1400,62 @@ func TestConversationAttachmentPostgresReclaim(t *testing.T) {
 	hubfixture.RequireStatus(t, h.Request(t, http.MethodDelete, reuploaded.URL, h.AdminToken(), nil), http.StatusNoContent)
 	if swept, err := sweeper0.SweepAttachments(t.Context()); err != nil || swept != 1 {
 		t.Fatalf("cleanup reuploaded sweep = %d, %v; want 1", swept, err)
+	}
+
+	// Overlapping sweepers: a stale delete paused after planning cannot remove a replacement attachment uploaded after another sweeper finishes.
+	overlapPayload := []byte("overlapping sweeper replacement payload")
+	overlapUpload := uploadConversationAttachmentHTTP(t, h.Handler(), fixtures[0].base, h.AdminToken(), fixtures[0].other, "overlap.txt", "text/plain", overlapPayload)
+	hubfixture.RequireStatus(t, h.Request(t, http.MethodDelete, overlapUpload.URL, h.AdminToken(), nil), http.StatusNoContent)
+	planCommitted := make(chan struct{})
+	releaseStale := make(chan struct{})
+	staleRepo := &afterWriteProbe{Repository: repository, afterWrite: func(n int) {
+		if n == 1 {
+			close(planCommitted)
+			<-releaseStale
+		}
+	}}
+	staleSweeper := newConversationSweeperWithContents(staleRepo, fixtures[0].org, h.Config.Clock, objects)
+	freshSweeper := newConversationSweeperWithContents(repository, fixtures[0].org, h.Config.Clock, objects)
+	type sweepResult struct {
+		swept int
+		err   error
+	}
+	staleDone := make(chan sweepResult, 1)
+	go func() {
+		s, err := staleSweeper.SweepAttachments(t.Context())
+		staleDone <- sweepResult{swept: s, err: err}
+	}()
+	t.Cleanup(func() {
+		select {
+		case <-releaseStale:
+		default:
+			close(releaseStale)
+		}
+	})
+	<-planCommitted
+	// While the first sweeper holds an unexpired reclaim lease, an overlapping sweeper skips it.
+	if swept, err := freshSweeper.SweepAttachments(t.Context()); err != nil || swept != 0 {
+		t.Fatalf("overlapping sweeper during active lease = %d, %v; want 0", swept, err)
+	}
+	// Advance past the reclaim lease so the second sweeper takes over, deletes, and finalizes.
+	advanceClock(conversationstore.AttachmentReclaimLease)
+	if swept, err := freshSweeper.SweepAttachments(t.Context()); err != nil || swept != 1 {
+		t.Fatalf("takeover sweeper after lease expiry = %d, %v; want 1", swept, err)
+	}
+	replacement := uploadConversationAttachmentHTTP(t, h.Handler(), fixtures[0].base, h.AdminToken(), fixtures[0].other, "replacement.txt", "text/plain", overlapPayload)
+	close(releaseStale)
+	staleRes := <-staleDone
+	if staleRes.err != nil || staleRes.swept != 0 {
+		t.Fatalf("stale sweeper result = %d, %v; want 0, nil", staleRes.swept, staleRes.err)
+	}
+	replacementResp := h.Request(t, http.MethodGet, replacement.URL, h.AdminToken(), nil)
+	hubfixture.RequireStatus(t, replacementResp, http.StatusOK)
+	if !bytes.Equal(replacementResp.Body.Bytes(), overlapPayload) {
+		t.Fatalf("replacement download = %q; want %q", replacementResp.Body.Bytes(), overlapPayload)
+	}
+	hubfixture.RequireStatus(t, h.Request(t, http.MethodDelete, replacement.URL, h.AdminToken(), nil), http.StatusNoContent)
+	if swept, err := freshSweeper.SweepAttachments(t.Context()); err != nil || swept != 1 {
+		t.Fatalf("cleanup replacement sweep = %d, %v; want 1", swept, err)
 	}
 
 	// Non-reclaimable deleted rows exceeding one batch (200) do not starve newer reclaimable rows.
@@ -1385,6 +1505,99 @@ func TestConversationAttachmentPostgresReclaim(t *testing.T) {
 	if collab, _ := readCharges(t, fixtures[0].org); collab != 0 {
 		t.Fatalf("charge after cursor advance reclaim = %d; want 0", collab)
 	}
+
+	// Message prepared with bytes matching a deleted attachment survives an intervening attachment sweep and remains readable after commit.
+	pubNow := clock()
+	pubMsg := conversations.ConversationMessageRecord{
+		ID:             conversation.NewMessageID(),
+		ConversationID: fixtures[1].id,
+		Role:           conversation.RoleUser,
+		Kind:           conversation.MessageText,
+		Text:           "prepared message matching deleted attachment",
+		Delivery:       conversation.DeliverySaved,
+		Actor:          conversation.Actor{Kind: "human", PrincipalID: hubfixture.AdminCredentialID},
+		CreatedAt:      pubNow,
+		UpdatedAt:      pubNow,
+	}
+	pubBytes, err := conversations.MessageContent(pubMsg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	matchingUpload := uploadConversationAttachmentHTTP(t, h.Handler(), fixtures[1].base, h.AdminToken(), fixtures[1].other, "matching-msg.json", "application/json", pubBytes)
+	hubfixture.RequireStatus(t, h.Request(t, http.MethodDelete, matchingUpload.URL, h.AdminToken(), nil), http.StatusNoContent)
+	pubPlan := &conversations.ConversationPublicationPlan{
+		Service:  sweeper1,
+		Record:   conversations.ConversationRecord{OrganizationID: fixtures[1].org, ProjectID: fixtures[1].project, ID: fixtures[1].id},
+		Now:      pubNow,
+		Prepared: conversations.PreparedConversationContents{},
+		Reads:    &conversations.ConversationArchiveReads{Content: map[string][]byte{}},
+	}
+	preparedMsg, err := pubPlan.Message(t.Context(), pubMsg)
+	if err != nil {
+		t.Fatalf("prepare message: %v", err)
+	}
+	// Pause publication after Prepare and run the attachment sweep.
+	if swept, err := sweeper1.SweepAttachments(t.Context()); err != nil || swept != 0 {
+		t.Fatalf("sweep during prepared message publication = %d, %v; want 0", swept, err)
+	}
+	// Resume publication and commit the message.
+	if err := repository.WriteTenant(t.Context(), fixtures[1].org, corestore.Serving, func(w tenantstore.Writer) error {
+		if err := conversations.RegisterPreparedConversationObjects(t.Context(), w, fixtures[1].org, pubPlan.Prepared, pubNow); err != nil {
+			return err
+		}
+		_, err := w.CreateMessage(t.Context(), conversations.ConversationMessageToStore(fixtures[1].org, preparedMsg))
+		return err
+	}); err != nil {
+		t.Fatalf("commit prepared message: %v", err)
+	}
+	var stagedLeft int
+	if err := admin.QueryRowContext(t.Context(), `SELECT count(*) FROM archive_object_owners WHERE organization_id=$1 AND owner_kind='conversation-publication'`, fixtures[1].org).Scan(&stagedLeft); err != nil {
+		t.Fatal(err)
+	}
+	if stagedLeft != 0 {
+		t.Fatalf("leftover conversation-publication owners = %d; want 0", stagedLeft)
+	}
+	convResp := h.Request(t, http.MethodGet, fixtures[1].base+"/conversations/"+fixtures[1].id, h.AdminToken(), nil)
+	hubfixture.RequireStatus(t, convResp, http.StatusOK)
+	var snapshot conversations.ConversationSnapshot
+	hubfixture.Decode(t, convResp, &snapshot)
+	foundPrepared := false
+	for _, m := range snapshot.Messages {
+		if m.ID == preparedMsg.ID && m.Text == pubMsg.Text {
+			foundPrepared = true
+			break
+		}
+	}
+	if !foundPrepared {
+		t.Fatalf("committed message %s not readable in snapshot: %+v", preparedMsg.ID, snapshot.Messages)
+	}
+}
+
+type afterWriteProbe struct {
+	tenantstore.Repository
+	mu         sync.Mutex
+	writes     int
+	afterWrite func(int)
+}
+
+func (r *afterWriteProbe) WriteTenant(ctx context.Context, org tracker.OrganizationID, workload corestore.Workload, write func(tenantstore.Writer) error) error {
+	err := r.Repository.WriteTenant(ctx, org, workload, write)
+	if err != nil {
+		return err
+	}
+	r.mu.Lock()
+	r.writes++
+	n := r.writes
+	fn := r.afterWrite
+	r.mu.Unlock()
+	if fn != nil {
+		fn(n)
+	}
+	return nil
+}
+
+func (r *afterWriteProbe) ReadTenantSnapshot(ctx context.Context, org tracker.OrganizationID, workload corestore.Workload, read func(tenantstore.Reader) error) error {
+	return r.Repository.(tenantstore.SnapshotRepository).ReadTenantSnapshot(ctx, org, workload, read)
 }
 
 type countedWriteProbe struct {

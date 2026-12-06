@@ -466,6 +466,8 @@ func (c *ConversationService) setAttachmentReclaimCursor(next conversationstore.
 	c.attachmentReclaimCursor = next
 }
 
+const conversationAttachmentDeleteTimeout = 30 * time.Second
+
 func (c *ConversationService) reclaimDeletedAttachmentsPG(ctx context.Context, organization tracker.OrganizationID, alreadyCounted map[string]struct{}) (int, error) {
 	if c.Store == nil || c.Store.Contents == nil {
 		return 0, nil
@@ -503,6 +505,7 @@ func (c *ConversationService) reclaimDeletedAttachmentsPG(ctx context.Context, o
 	reclaimed := 0
 	var lastCursor conversationstore.AttachmentReclaimCursor
 	for _, candidate := range deleted {
+		now := c.Server.config().Now().UTC().Truncate(time.Microsecond)
 		var plan conversationstore.AttachmentReclaimPlan
 		if err := c.Server.config().TenantRepository.WriteTenant(ctx, organization, corestore.Background, func(w tenantstore.Writer) error {
 			maintenance, ok := w.(conversationstore.AttachmentMaintenanceWriter)
@@ -516,15 +519,31 @@ func (c *ConversationService) reclaimDeletedAttachmentsPG(ctx context.Context, o
 				return err
 			}
 			var err error
-			plan, err = maintenance.PlanDeletedConversationAttachmentReclaim(ctx, candidate.ProjectID, candidate.ConversationID, candidate.ID)
+			plan, err = maintenance.PlanDeletedConversationAttachmentReclaim(ctx, candidate.ProjectID, candidate.ConversationID, candidate.ID, now)
 			return err
 		}); err != nil {
 			return reclaimed, err
 		}
 		done := plan.Reclaimed
 		if plan.Delete != nil {
-			if err := deleter.DeleteContent(ctx, string(organization), *plan.Delete); err != nil {
-				return reclaimed, err
+			if !c.Server.config().Now().Before(plan.LeaseExpiresAt) {
+				if candidate.DeletedAt != nil {
+					lastCursor = conversationstore.AttachmentReclaimCursor{DeletedAt: *candidate.DeletedAt, ID: candidate.ID}
+				}
+				continue
+			}
+			deleteCtx, cancel := context.WithTimeout(ctx, conversationAttachmentDeleteTimeout)
+			deleteErr := deleter.DeleteContent(deleteCtx, string(organization), *plan.Delete)
+			cancel()
+			if deleteErr != nil {
+				if plan.ArchiveID != "" {
+					releaseCtx, releaseCancel := context.WithTimeout(context.WithoutCancel(ctx), hubapi.DefaultCleanupBudget)
+					_ = c.Server.config().TenantRepository.WriteTenant(releaseCtx, organization, corestore.Background, func(w tenantstore.Writer) error {
+						return w.RemoveArchiveOwner(releaseCtx, artifactstore.ArchiveOwner{OrganizationID: organization, ArchiveID: plan.ArchiveID, Kind: "conversation-attachment-reclaim", ID: candidate.ID})
+					})
+					releaseCancel()
+				}
+				return reclaimed, deleteErr
 			}
 			if err := c.Server.config().TenantRepository.WriteTenant(ctx, organization, corestore.Background, func(w tenantstore.Writer) error {
 				maintenance, ok := w.(conversationstore.AttachmentMaintenanceWriter)
