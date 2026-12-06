@@ -407,9 +407,10 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 	}
 	agentDeps := runner.Dependencies{ProcessSource: EmptyProcessSource,
 		ProjectID: "local", Store: api.NewRunnerSessions(h.Native),
-		Workflow:     config.Workflow{Config: workflowConfig, Prompt: "Complete the issue"},
-		Workspace:    backend,
-		AgentBackend: provider,
+		Workflow:        config.Workflow{Config: workflowConfig, Prompt: "Complete the issue"},
+		Workspace:       backend,
+		AgentBackend:    provider,
+		AfterRunTimeout: 2 * time.Minute,
 		ReapWorkspaceProcesses: func(context.Context, string, time.Duration) (int, error) {
 			if failure == "cleanup" {
 				return 0, errors.Join(errors.New("owned child cleanup deadline"), context.DeadlineExceeded)
