@@ -100,7 +100,7 @@ func (s *Scheduler) EnrolledUpdate(ctx context.Context, running runnerauth.Build
 			}
 			return observed
 		}
-		if (!retry || s.cfg.Now().Before(observed.Receipt.ObservedAt.Add(s.cfg.CheckInterval))) && !(alreadyRunning && observed.Receipt.Status == "refused") {
+		if (!retry || s.cfg.Now().Before(observed.Receipt.ObservedAt.Add(s.cfg.CheckInterval))) && (!alreadyRunning || observed.Receipt.Status != "refused") {
 			return observed
 		}
 	}
