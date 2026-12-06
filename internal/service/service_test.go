@@ -522,14 +522,15 @@ func TestWriteDefinitionRejectsNonRegularServiceLogs(t *testing.T) {
 				}
 			})
 
-			for _, scenario := range []string{"symlink", "directory", "symlinked log directory"} {
+			for _, scenario := range []string{"symlink", "hard link", "directory", "symlinked log directory"} {
 				t.Run(scenario, func(t *testing.T) {
 					t.Parallel()
 					root := t.TempDir()
 					home := filepath.Join(root, "home")
 					var configPath string
 					var verifyUntouched func()
-					if scenario == "symlinked log directory" {
+					switch scenario {
+					case "symlinked log directory":
 						installA := filepath.Join(root, "install-a")
 						installB := filepath.Join(root, "install-b")
 						logsB := filepath.Join(installB, "logs")
@@ -563,7 +564,32 @@ func TestWriteDefinitionRejectsNonRegularServiceLogs(t *testing.T) {
 								}
 							}
 						}
-					} else {
+					case "hard link":
+						installA := filepath.Join(root, "install-a")
+						installB := filepath.Join(root, "install-b")
+						if err := os.MkdirAll(filepath.Join(installA, "logs"), 0o700); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.MkdirAll(filepath.Join(installB, "logs"), 0o700); err != nil {
+							t.Fatal(err)
+						}
+						configPath = filepath.Join(installA, "global.yaml")
+						_, errA := LogPaths(Config{ConfigPath: configPath})
+						_, errB := LogPaths(Config{ConfigPath: filepath.Join(installB, "global.yaml")})
+						wantErrB := strings.Repeat("b", 64) + "install-b-stderr"
+						if err := os.WriteFile(errB, []byte(wantErrB), 0o600); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.Link(errB, errA); err != nil {
+							t.Fatal(err)
+						}
+						verifyUntouched = func() {
+							data, readErr := os.ReadFile(errB)
+							if readErr != nil || string(data) != wantErrB {
+								t.Fatalf("install-b stderr = %q, %v; want %q", data, readErr, wantErrB)
+							}
+						}
+					default:
 						installDir := filepath.Join(root, "install-a")
 						logsDir := filepath.Join(installDir, "logs")
 						if err := os.MkdirAll(logsDir, 0o700); err != nil {

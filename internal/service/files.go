@@ -62,11 +62,15 @@ func ensureRegularServiceLog(path string) error {
 	if before != nil && !before.Mode().IsRegular() {
 		return fmt.Errorf("create service log: %s is not a regular file", filepath.Base(path))
 	}
+	if before != nil && !SingleLinkFileInfo(before) {
+		return fmt.Errorf("create service log: %s has multiple links", filepath.Base(path))
+	}
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
 	if err != nil {
 		return fmt.Errorf("create service log: %w", err)
 	}
 	opened, statErr := file.Stat()
+	singleLink := statErr == nil && SingleLinkFile(file, opened)
 	after, lstatErr := os.Lstat(path)
 	dirAfter, dirLstatErr := os.Lstat(dir)
 	closeErr := file.Close()
@@ -78,6 +82,9 @@ func ensureRegularServiceLog(path string) error {
 	}
 	if !opened.Mode().IsRegular() || !after.Mode().IsRegular() || !os.SameFile(opened, after) || (before != nil && !os.SameFile(before, opened)) {
 		return fmt.Errorf("create service log: %s changed during open", filepath.Base(path))
+	}
+	if !singleLink || !SingleLinkFileInfo(after) {
+		return fmt.Errorf("create service log: %s has multiple links", filepath.Base(path))
 	}
 	return nil
 }
