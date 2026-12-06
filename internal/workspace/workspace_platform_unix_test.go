@@ -2596,7 +2596,8 @@ func TestValidationUsesFreshManagedGoCache(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() {
-				cleanup := testenv.WaitContext(t, context.WithoutCancel(t.Context()))
+				cleanup, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), time.Minute)
+				defer cancel()
 				if err := CleanupScratchVolumes(cleanup, pinRoot); err != nil {
 					t.Error(err)
 				}

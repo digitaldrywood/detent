@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/digitaldrywood/detent/internal/procstart"
 	"github.com/digitaldrywood/detent/internal/testenv"
@@ -541,7 +542,8 @@ func TestManagedHookServiceLivesThroughWork(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() {
-				cleanup := testenv.WaitContext(t, context.WithoutCancel(t.Context()))
+				cleanup, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), time.Minute)
+				defer cancel()
 				if err := workspace.CleanupScratchVolumes(cleanup, pinRoot); err != nil {
 					t.Error(err)
 				}

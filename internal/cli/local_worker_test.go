@@ -538,7 +538,8 @@ func testLocalWorkerScenario(t *testing.T, scenario string) {
 	pinRoot := filepath.Join(home, ".detent-worker-scratch", "execution")
 	t.Setenv("DETENT_TEST_REQUIRE_PIN_ROOT", pinRoot)
 	t.Cleanup(func() {
-		cleanup := testenv.WaitContext(t, context.WithoutCancel(t.Context()))
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), time.Minute)
+		defer cancel()
 		if err := workspace.CleanupScratchVolumes(cleanup, pinRoot); err != nil {
 			t.Error(err)
 		}
