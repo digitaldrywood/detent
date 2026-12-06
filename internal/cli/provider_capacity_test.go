@@ -617,3 +617,43 @@ func TestWithProviderUsageMergesFileAndCachedWindows(t *testing.T) {
 		}
 	}
 }
+
+func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 6, 18, 5, 0, 0, time.UTC)
+	fileWeekly := 75.0
+	newFiveHour := 12.0
+
+	t.Run("sign out clears file label and stale windows", func(t *testing.T) {
+		usage := &runner.ProviderUsage{}
+		usage.ObserveAccount("codex", "", "")
+		usage.ObserveBilling("codex", "unknown")
+
+		reports := withProviderUsage([]providercapacity.Report{{
+			Backend:      "codex",
+			AccountLabel: "old@example.com",
+			UsageWindows: []providercapacity.UsageWindow{{Kind: "weekly", PercentUsed: &fileWeekly, ObservedAt: now}},
+		}}, []*runner.ProviderUsage{usage})
+		if reports[0].AccountLabel != "" || len(reports[0].UsageWindows) != 0 {
+			t.Fatalf("signed-out report = %+v, want empty label and windows", reports[0])
+		}
+	})
+
+	t.Run("account switch drops stale file windows and keeps new cached windows", func(t *testing.T) {
+		usage := &runner.ProviderUsage{}
+		usage.ObserveAccount("codex", "acct-2", "new@example.com")
+		usage.ObserveBilling("codex", "subscription")
+		usage.Observe("codex", &telemetry.RateLimits{
+			Primary: &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: &newFiveHour, ObservedAt: &now},
+		})
+
+		reports := withProviderUsage([]providercapacity.Report{{
+			Backend:      "codex",
+			AccountLabel: "old@example.com",
+			UsageWindows: []providercapacity.UsageWindow{{Kind: "weekly", PercentUsed: &fileWeekly, ObservedAt: now}},
+		}}, []*runner.ProviderUsage{usage})
+		if reports[0].AccountLabel != "new@example.com" || len(reports[0].UsageWindows) != 1 || reports[0].UsageWindows[0].Kind != "five_hour" || *reports[0].UsageWindows[0].PercentUsed != 12 {
+			t.Fatalf("switched report = %+v, want new@example.com with only five_hour 12%%", reports[0])
+		}
+	})
+}

@@ -211,12 +211,18 @@ func runnerProviderModels(ctx context.Context, cfg workflowconfig.AgentBackend) 
 func withProviderUsage(reports []providercapacity.Report, usage []*runner.ProviderUsage) []providercapacity.Report {
 	for i := range reports {
 		if len(usage) > 0 && usage[0] != nil {
-			reports[i].Billing = usage[0].Billing(reports[i].Backend)
-			if label := usage[0].AccountLabel(reports[i].Backend); label != "" {
-				reports[i].AccountLabel = label
+			snap := usage[0].Snapshot(reports[i].Backend)
+			reports[i].Billing = snap.Billing
+			if snap.AccountObserved {
+				if reports[i].AccountLabel != "" && reports[i].AccountLabel != snap.AccountLabel {
+					reports[i].UsageWindows = nil
+				}
+				reports[i].AccountLabel = snap.AccountLabel
+			} else if snap.AccountLabel != "" {
+				reports[i].AccountLabel = snap.AccountLabel
 			}
-			if windows := usage[0].Windows(reports[i].Backend); len(windows) > 0 {
-				reports[i].UsageWindows = mergeUsageWindows(reports[i].UsageWindows, windows)
+			if len(snap.Windows) > 0 {
+				reports[i].UsageWindows = mergeUsageWindows(reports[i].UsageWindows, snap.Windows)
 			}
 		}
 		reports[i].Billing = reports[i].BillingBasis()
