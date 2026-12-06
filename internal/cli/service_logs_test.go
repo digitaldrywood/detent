@@ -89,7 +89,7 @@ func TestServiceLogRetention(t *testing.T) {
 
 func TestServiceLogRetentionSkipsOtherOutput(t *testing.T) {
 	t.Parallel()
-	for _, scenario := range []string{"manual", "journal", "different file", "replaced", "symlink", "empty config"} {
+	for _, scenario := range []string{"manual", "journal", "different file", "replaced", "symlink", "hard link", "empty config"} {
 		t.Run(scenario, func(t *testing.T) {
 			root := t.TempDir()
 			configPath := filepath.Join(root, "global.yaml")
@@ -127,6 +127,10 @@ func TestServiceLogRetentionSkipsOtherOutput(t *testing.T) {
 					t.Fatal(err)
 				}
 				if err := os.Symlink(target, path); err != nil {
+					t.Fatal(err)
+				}
+			case "hard link":
+				if err := os.Link(path, filepath.Join(root, "other-install.log")); err != nil {
 					t.Fatal(err)
 				}
 			case "empty config":
@@ -276,7 +280,7 @@ func TestServiceLogRetentionSnapshotFailurePreservesOutput(t *testing.T) {
 				}
 				assertServiceLogText(t, path, "")
 				assertServiceLogText(t, path+".1", "able")
-				assertServiceLogText(t, path+".2", "newer")
+				assertServiceLogText(t, path+".2", "ewer")
 				if _, err := stream.WriteString("continued"); err != nil {
 					t.Fatal(err)
 				}
@@ -591,6 +595,7 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 				}, WithLoggerFunc(func(_ RuntimeSettings, _, _ io.Writer, _ bool) *slog.LevelVar {
 					return nil
 				}))
+				cmd.SilenceErrors = true
 				cmd.SetOut(outStream)
 				cmd.SetErr(errStream)
 				cmd.SetArgs([]string{"--config", configPath, "--headless"})
@@ -735,134 +740,225 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 			}
 			assertServiceLogText(t, errPath, "after-restart")
 
+			// Lowered-budget case: active stream stays under budget while retained backups exceed budget.
+			// Verify periodic maintenance and restart restore retained backups to the 32-byte bound
+			// while preserving their diagnostic tails and active stream appends.
+			oversized1 := strings.Repeat("a", 48) + "BACKUP1-TAIL-016"
+			oversized2 := strings.Repeat("b", 48) + "BACKUP2-TAIL-016"
+			if err := os.WriteFile(rotatedLogPath(errPath, 1), []byte(oversized1), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(rotatedLogPath(errPath, 2), []byte(oversized2), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			testenv.WaitUntil(t, ctx2, func() error {
+				d1, err := os.ReadFile(rotatedLogPath(errPath, 1))
+				if err != nil {
+					return err
+				}
+				if len(d1) != maxSize || !strings.HasSuffix(string(d1), "BACKUP1-TAIL-016") {
+					return fmt.Errorf("err.1 = %q (len %d), waiting for trim to %d", string(d1), len(d1), maxSize)
+				}
+				d2, err := os.ReadFile(rotatedLogPath(errPath, 2))
+				if err != nil {
+					return err
+				}
+				if len(d2) != maxSize || !strings.HasSuffix(string(d2), "BACKUP2-TAIL-016") {
+					return fmt.Errorf("err.2 = %q (len %d), waiting for trim to %d", string(d2), len(d2), maxSize)
+				}
+				return nil
+			})
+			assertServiceLogText(t, errPath, "after-restart")
+
 			cancel2()
 			if err := <-done2; !errors.Is(err, context.Canceled) {
 				t.Fatalf("second run exit = %v, want context.Canceled", err)
+			}
+			if err := errors.Join(stdout2.Close(), stderr2.Close()); err != nil {
+				t.Fatal(err)
+			}
+
+			// Restart with active stream still under budget and a newly seeded oversized .1 backup.
+			stdout3 := openServiceLogFixture(t, outPath)
+			defer stdout3.Close()
+			stderr3 := openServiceLogFixture(t, errPath)
+			defer stderr3.Close()
+			if err := os.WriteFile(rotatedLogPath(errPath, 1), []byte(strings.Repeat("c", 48)+"RESTART1-TAIL-16"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			ctx3, cancel3 := context.WithCancel(t.Context())
+			_, done3 := startEnrolled(ctx3, stdout3, stderr3)
+			t.Cleanup(func() {
+				cancel3()
+				<-done3
+			})
+			d1Restart, err := os.ReadFile(rotatedLogPath(errPath, 1))
+			if err != nil || len(d1Restart) != maxSize || !strings.HasSuffix(string(d1Restart), "RESTART1-TAIL-16") {
+				t.Fatalf("after restart trimmed err.1 = %q (len %d), %v; want len %d ending with RESTART1-TAIL-16", string(d1Restart), len(d1Restart), err, maxSize)
+			}
+			assertServiceLogText(t, errPath, "after-restart")
+			if _, err := stderr3.WriteString("-more"); err != nil {
+				t.Fatal(err)
+			}
+			assertServiceLogText(t, errPath, "after-restart-more")
+			cancel3()
+			if err := <-done3; !errors.Is(err, context.Canceled) {
+				t.Fatalf("third run exit = %v, want context.Canceled", err)
 			}
 		})
 	}
 
 	t.Run("identity-bound", func(t *testing.T) {
-		root := t.TempDir()
-		installA := filepath.Join(root, "install-a")
-		installB := filepath.Join(root, "install-b")
-		configA := filepath.Join(installA, "global.yaml")
-		configB := filepath.Join(installB, "global.yaml")
-		maxSize := 32
-		maxBackups := 2
-		for _, path := range []string{configA, configB} {
-			if err := globalconfig.Write(path, globalconfig.Config{
-				APIVersion:      globalconfig.APIVersion,
-				Kind:            globalconfig.Kind,
-				Global:          globalconfig.Settings{MaxConcurrentAgents: 1, Scheduling: globalconfig.SchedulingWeighted},
-				Client:          globalconfig.HubClient{URL: "https://hub.example.test", TokenEnvironment: "DETENT_TEST_HUB_WORKER_TOKEN"},
-				LogMaxSizeBytes: &maxSize,
-				LogMaxBackups:   &maxBackups,
-			}); err != nil {
-				t.Fatal(err)
-			}
-		}
-
-		outB, errB := service.LogPaths(service.Config{ConfigPath: configB})
-		outStreamB := openServiceLogFixture(t, outB)
-		defer outStreamB.Close()
-		errStreamB := openServiceLogFixture(t, errB)
-		defer errStreamB.Close()
-		wantOutB := strings.Repeat("b", 64) + "INSTALL-B-OUT"
-		wantErrB := strings.Repeat("e", 64) + "INSTALL-B-ERR"
-		if _, err := outStreamB.WriteString(wantOutB); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := errStreamB.WriteString(wantErrB); err != nil {
-			t.Fatal(err)
-		}
-		backupsB := map[string]string{
-			rotatedLogPath(errB, 1): "b-backup-1",
-			rotatedLogPath(errB, 2): "b-backup-2",
-			rotatedLogPath(errB, 4): "b-backup-4",
-		}
-		for path, body := range backupsB {
-			if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
-				t.Fatal(err)
-			}
-		}
-
-		// Symlink install-a/logs to install-b/logs and verify enrolled startup for install-a
-		// refuses to create/open under scheduled-task and leaves install-b untouched under launchd.
-		if err := os.Symlink(filepath.Dir(errB), filepath.Join(installA, "logs")); err != nil {
-			t.Fatal(err)
-		}
-
-		scheduledCmd := NewRootCommand(t.Context(), func(opts *options) {
-			opts.lookupEnv = func(key string) string {
-				switch key {
-				case service.ManagerEnvironment:
-					return string(service.ManagerScheduledTask)
-				case "DETENT_TEST_HUB_WORKER_TOKEN":
-					return "test-token"
-				default:
-					return ""
+		for _, scenario := range []string{"symlinked log directory", "hard-linked active log"} {
+			t.Run(scenario, func(t *testing.T) {
+				root := t.TempDir()
+				installA := filepath.Join(root, "install-a")
+				installB := filepath.Join(root, "install-b")
+				configA := filepath.Join(installA, "global.yaml")
+				configB := filepath.Join(installB, "global.yaml")
+				maxSize := 32
+				maxBackups := 2
+				for _, path := range []string{configA, configB} {
+					if err := globalconfig.Write(path, globalconfig.Config{
+						APIVersion:      globalconfig.APIVersion,
+						Kind:            globalconfig.Kind,
+						Global:          globalconfig.Settings{MaxConcurrentAgents: 1, Scheduling: globalconfig.SchedulingWeighted},
+						Client:          globalconfig.HubClient{URL: "https://hub.example.test", TokenEnvironment: "DETENT_TEST_HUB_WORKER_TOKEN"},
+						LogMaxSizeBytes: &maxSize,
+						LogMaxBackups:   &maxBackups,
+					}); err != nil {
+						t.Fatal(err)
+					}
 				}
-			}
-		}, WithLoggerFunc(func(_ RuntimeSettings, _, _ io.Writer, _ bool) *slog.LevelVar {
-			return nil
-		}))
-		scheduledCmd.SilenceErrors = true
-		scheduledCmd.SetArgs([]string{"--config", configA, "--headless"})
-		if err := scheduledCmd.Execute(); err == nil {
-			t.Fatal("enrolled scheduled-task startup succeeded with symlinked log directory, want error")
-		}
 
-		controller := NewShutdownController()
-		runCtx, cancel := context.WithCancel(t.Context())
-		cmd := NewRootCommand(runCtx, func(opts *options) {
-			opts.shutdown = controller
-			opts.lookupEnv = func(key string) string {
-				switch key {
-				case service.ManagerEnvironment:
-					return string(service.ManagerLaunchd)
-				case "DETENT_TEST_HUB_WORKER_TOKEN":
-					return "test-token"
-				default:
-					return ""
+				outB, errB := service.LogPaths(service.Config{ConfigPath: configB})
+				outStreamB := openServiceLogFixture(t, outB)
+				defer outStreamB.Close()
+				errStreamB := openServiceLogFixture(t, errB)
+				defer errStreamB.Close()
+				wantOutB := strings.Repeat("b", 64) + "INSTALL-B-OUT"
+				wantErrB := strings.Repeat("e", 64) + "INSTALL-B-ERR"
+				if _, err := outStreamB.WriteString(wantOutB); err != nil {
+					t.Fatal(err)
 				}
-			}
-		}, WithLoggerFunc(func(_ RuntimeSettings, _, _ io.Writer, _ bool) *slog.LevelVar {
-			return nil
-		}))
-		cmd.SilenceErrors = true
-		cmd.SetOut(outStreamB)
-		cmd.SetErr(errStreamB)
-		cmd.SetArgs([]string{"--config", configA, "--headless"})
-		done := make(chan error, 1)
-		go func() {
-			defer close(done)
-			done <- cmd.Execute()
-		}()
-		t.Cleanup(func() {
-			cancel()
-			<-done
-		})
-		testenv.WaitUntil(t, runCtx, func() error {
-			if controller.Active() {
-				return nil
-			}
-			select {
-			case err := <-done:
-				return fmt.Errorf("enrolled runner stopped before activation: %w", err)
-			default:
-				return errors.New("enrolled runner has not activated")
-			}
-		})
-		cancel()
-		if err := <-done; !errors.Is(err, context.Canceled) {
-			t.Fatalf("identity-bound run exit = %v, want context.Canceled", err)
-		}
+				if _, err := errStreamB.WriteString(wantErrB); err != nil {
+					t.Fatal(err)
+				}
+				backupsB := map[string]string{
+					rotatedLogPath(errB, 1): "b-backup-1",
+					rotatedLogPath(errB, 2): "b-backup-2",
+					rotatedLogPath(errB, 4): "b-backup-4",
+				}
+				for path, body := range backupsB {
+					if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
 
-		assertServiceLogText(t, outB, wantOutB)
-		assertServiceLogText(t, errB, wantErrB)
-		for path, want := range backupsB {
-			assertServiceLogText(t, path, want)
+				outA, errA := service.LogPaths(service.Config{ConfigPath: configA})
+				var streamOutA, streamErrA *os.File
+				if scenario == "symlinked log directory" {
+					if err := os.Symlink(filepath.Dir(errB), filepath.Join(installA, "logs")); err != nil {
+						t.Fatal(err)
+					}
+					streamOutA, streamErrA = outStreamB, errStreamB
+				} else {
+					if err := os.MkdirAll(filepath.Dir(errA), 0o700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Link(outB, outA); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Link(errB, errA); err != nil {
+						t.Fatal(err)
+					}
+					var err error
+					streamOutA, err = os.OpenFile(outA, os.O_WRONLY|os.O_APPEND, 0o600)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer streamOutA.Close()
+					streamErrA, err = os.OpenFile(errA, os.O_WRONLY|os.O_APPEND, 0o600)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer streamErrA.Close()
+				}
+
+				scheduledCmd := NewRootCommand(t.Context(), func(opts *options) {
+					opts.lookupEnv = func(key string) string {
+						switch key {
+						case service.ManagerEnvironment:
+							return string(service.ManagerScheduledTask)
+						case "DETENT_TEST_HUB_WORKER_TOKEN":
+							return "test-token"
+						default:
+							return ""
+						}
+					}
+				}, WithLoggerFunc(func(_ RuntimeSettings, _, _ io.Writer, _ bool) *slog.LevelVar {
+					return nil
+				}))
+				scheduledCmd.SilenceErrors = true
+				scheduledCmd.SetArgs([]string{"--config", configA, "--headless"})
+				if err := scheduledCmd.Execute(); err == nil {
+					t.Fatalf("enrolled scheduled-task startup succeeded for %s, want error", scenario)
+				}
+
+				for _, manager := range []service.ManagerName{service.ManagerLaunchd, service.ManagerSystemd} {
+					controller := NewShutdownController()
+					runCtx, cancel := context.WithCancel(t.Context())
+					cmd := NewRootCommand(runCtx, func(opts *options) {
+						opts.shutdown = controller
+						opts.lookupEnv = func(key string) string {
+							switch key {
+							case service.ManagerEnvironment:
+								return string(manager)
+							case "DETENT_TEST_HUB_WORKER_TOKEN":
+								return "test-token"
+							default:
+								return ""
+							}
+						}
+					}, WithLoggerFunc(func(_ RuntimeSettings, _, _ io.Writer, _ bool) *slog.LevelVar {
+						return nil
+					}))
+					cmd.SilenceErrors = true
+					cmd.SetOut(streamOutA)
+					cmd.SetErr(streamErrA)
+					cmd.SetArgs([]string{"--config", configA, "--headless"})
+					done := make(chan error, 1)
+					go func() {
+						defer close(done)
+						done <- cmd.Execute()
+					}()
+					t.Cleanup(func() {
+						cancel()
+						<-done
+					})
+					testenv.WaitUntil(t, runCtx, func() error {
+						if controller.Active() {
+							return nil
+						}
+						select {
+						case err := <-done:
+							return fmt.Errorf("enrolled runner stopped before activation: %w", err)
+						default:
+							return errors.New("enrolled runner has not activated")
+						}
+					})
+					cancel()
+					if err := <-done; !errors.Is(err, context.Canceled) {
+						t.Fatalf("identity-bound %s (%s) run exit = %v, want context.Canceled", scenario, manager, err)
+					}
+				}
+
+				assertServiceLogText(t, outB, wantOutB)
+				assertServiceLogText(t, errB, wantErrB)
+				for path, want := range backupsB {
+					assertServiceLogText(t, path, want)
+				}
+			})
 		}
 	})
 }
