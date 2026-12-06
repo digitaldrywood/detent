@@ -38,6 +38,7 @@ type legacyModelSelectionStage struct {
 	Effort          *string `json:"effort,omitempty"`
 	Level           *string `json:"level,omitempty"`
 	IssueComplexity *bool   `json:"issue_complexity,omitempty"`
+	literalModel    bool    `json:"-"`
 }
 
 const storedModelSelectionFormatVersion = 2
@@ -117,6 +118,20 @@ func decodeLegacyModelSelection(data []byte) (legacyModelSelection, error) {
 		}
 		return legacyModelSelection{}, err
 	}
+	if raw.FormatVersion != 0 {
+		if raw.FormatVersion != storedModelSelectionFormatVersion {
+			return legacyModelSelection{}, fmt.Errorf("unsupported stored model_selection format_version %d", raw.FormatVersion)
+		}
+		if raw.hasLegacyFields() {
+			return legacyModelSelection{}, fmt.Errorf("stored model_selection format_version %d must not contain legacy fields", raw.FormatVersion)
+		}
+		for name, st := range raw.Stages {
+			if st.Model != nil {
+				st.literalModel = true
+				raw.Stages[name] = st
+			}
+		}
+	}
 	return raw, nil
 }
 
@@ -134,12 +149,6 @@ func UnmarshalStoredModelSelectionWithBases(data []byte, baseData ...[]byte) (Mo
 		return ModelSelection{}, err
 	}
 	if raw.FormatVersion != 0 {
-		if raw.FormatVersion != storedModelSelectionFormatVersion {
-			return ModelSelection{}, fmt.Errorf("unsupported stored model_selection format_version %d", raw.FormatVersion)
-		}
-		if raw.hasLegacyFields() {
-			return ModelSelection{}, fmt.Errorf("stored model_selection format_version %d must not contain legacy fields", raw.FormatVersion)
-		}
 		return raw.toCurrentModelSelection(), nil
 	}
 	var base *legacyModelSelection
@@ -179,6 +188,7 @@ func mergeLegacyStages(base, overlay map[string]legacyModelSelectionStage) map[s
 		}
 		if value.Model != nil {
 			stage.Model = value.Model
+			stage.literalModel = value.literalModel
 		}
 		if value.Effort != nil {
 			stage.Effort = value.Effort
@@ -267,7 +277,7 @@ func flattenLegacyModelSelection(raw legacyModelSelection, base *legacyModelSele
 	}
 	if normalModel == "" && base != nil {
 		if st, ok := base.Stages["code"]; ok {
-			if candidate := selectionString(st.Model); candidate != "" && candidate != "normal" && candidate != "complex" {
+			if candidate := selectionString(st.Model); candidate != "" && (st.literalModel || (candidate != "normal" && candidate != "complex")) {
 				normalModel = candidate
 			}
 		}
@@ -282,7 +292,7 @@ func flattenLegacyModelSelection(raw legacyModelSelection, base *legacyModelSele
 	}
 	if complexModel == "" && base != nil {
 		if st, ok := base.Stages["plan"]; ok {
-			if candidate := selectionString(st.Model); candidate != "" && candidate != "normal" && candidate != "complex" {
+			if candidate := selectionString(st.Model); candidate != "" && (st.literalModel || (candidate != "normal" && candidate != "complex")) {
 				complexModel = candidate
 			}
 		}
@@ -381,8 +391,12 @@ func flattenLegacyModelSelection(raw legacyModelSelection, base *legacyModelSele
 			lvlModel, lvlEffort = levelDef(lvl)
 		}
 		if st.Model != nil && !explicitModelEmpty {
-			resolved := resolveAlias(*st.Model)
-			stage.Model = &resolved
+			if st.literalModel {
+				stage.Model = st.Model
+			} else {
+				resolved := resolveAlias(*st.Model)
+				stage.Model = &resolved
+			}
 		} else {
 			if explicitModelEmpty || reviewDeactivatedBackend {
 				stage.Model = new("")

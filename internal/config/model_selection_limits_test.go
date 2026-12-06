@@ -475,6 +475,44 @@ func TestModelSelectionLegacyJSONDecoding(t *testing.T) {
 		t.Fatalf("current stored plan model = %q, want literal %q", got, "complex")
 	}
 
+	// Legacy project override without a stage model preserves literal model IDs inherited from a version-2 org record.
+	currentOrgWithLiteralComplex, err := MarshalStoredModelSelection(ModelSelection{
+		Enabled: new(true),
+		Stages: map[string]ModelSelectionStage{
+			"code": {Model: new("complex"), Effort: new("high")},
+		},
+	})
+	if err != nil {
+		t.Fatalf("MarshalStoredModelSelection(org literal complex) error = %v", err)
+	}
+	legacyProjectDefaultNormal, err := UnmarshalStoredModelSelectionWithBases(
+		[]byte(`{"default_level":"normal"}`),
+		[]byte(legacyPayload),
+		currentOrgWithLiteralComplex,
+	)
+	if err != nil {
+		t.Fatalf("UnmarshalStoredModelSelectionWithBases(legacy project over v2 org) error = %v", err)
+	}
+	if got := selectionString(legacyProjectDefaultNormal.Stages["code"].Model); got != "complex" {
+		t.Fatalf("legacy project over v2 org code model = %q, want literal %q", got, "complex")
+	}
+	if got := selectionString(legacyProjectDefaultNormal.Stages["plan"].Model); got != "gpt-6-astra" {
+		t.Fatalf("legacy project over v2 org plan model = %q, want %q", got, "gpt-6-astra")
+	}
+
+	// Legacy project override that explicitly writes "complex" still resolves that legacy alias.
+	legacyProjectExplicitAlias, err := UnmarshalStoredModelSelectionWithBases(
+		[]byte(`{"default_level":"normal","stages":{"code":{"model":"complex"}}}`),
+		[]byte(legacyPayload),
+		currentOrgWithLiteralComplex,
+	)
+	if err != nil {
+		t.Fatalf("UnmarshalStoredModelSelectionWithBases(legacy project explicit alias) error = %v", err)
+	}
+	if got := selectionString(legacyProjectExplicitAlias.Stages["code"].Model); got != "gpt-6-astra" {
+		t.Fatalf("legacy project explicit complex alias code model = %q, want %q", got, "gpt-6-astra")
+	}
+
 	// Disabled legacy org clearing stages preserves inherited level defaults when a project re-enables selection.
 	orgDisabledEmptyStages, err := UnmarshalStoredModelSelectionWithBase([]byte(`{"enabled":false,"default_level":"normal","stages":{}}`), []byte(legacyPayload))
 	if err != nil {

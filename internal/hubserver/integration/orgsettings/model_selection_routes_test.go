@@ -871,6 +871,78 @@ func TestCloudModelSelectionLegacyReadAndStrictMutation(t *testing.T) {
 			t.Fatalf("project flat effective code model = %+v, want literal normal", afterGet.Effective.Stages["code"])
 		}
 	})
+
+	t.Run("flat org literal complex code model survives legacy project default_level override through runner", func(t *testing.T) {
+		mixedHub := hubfixture.NewHostedSecurity(t)
+		mixedOwner := mixedHub.User(t, "owner", "owner", "owner@example.test", "", "")
+		mixedOrgPath := "/api/v2/organizations/" + string(mixedHub.Primary) + "/model-selection"
+		mixedProjectPath := mixedHub.Base + "/model-selection"
+
+		var initialOrg projectsettings.ModelSelection
+		hubfixture.Decode(t, mixedHub.Request(t, mixedOwner, http.MethodGet, mixedOrgPath, nil), &initialOrg)
+
+		orgPutBody := orgsettings.ModelRequest{
+			ExpectedRevision: initialOrg.Revision,
+			Selection: &config.ModelSelection{
+				Enabled: new(true),
+				Stages: map[string]config.ModelSelectionStage{
+					"code": {Model: new("complex"), Effort: new("high")},
+				},
+			},
+		}
+		orgPutBody.IdempotencyKey = "flat-org-literal-complex"
+		hubfixture.RequireStatus(t, mixedHub.Request(t, mixedOwner, http.MethodPut, mixedOrgPath, orgPutBody), http.StatusOK)
+
+		mixedContent := eventstore.NewContent(mixedHub.Config.RunDetails)
+		legacyProjectReceipt, err := mixedContent.PrepareReceipt(t.Context(), eventstore.Receipt{OrganizationID: mixedHub.Primary}, []byte(`{"default_level":"normal"}`))
+		if err != nil {
+			t.Fatalf("PrepareReceipt(legacy project default_level) error = %v", err)
+		}
+		if err := mixedHub.Repository.WriteTenant(t.Context(), mixedHub.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+			rec, err := w.ProjectRecord(t.Context(), mixedHub.Project)
+			if err != nil {
+				return err
+			}
+			rec.Settings.ModelKey = legacyProjectReceipt.PayloadObjectKey
+			rec.Settings.ModelSHA256 = legacyProjectReceipt.PayloadSHA256
+			rec.Settings.ModelBytes = legacyProjectReceipt.PayloadBytes
+			rec.Settings.ModelContentBytes = legacyProjectReceipt.PayloadContentBytes
+			return w.UpdateProjectModel(t.Context(), rec.Settings)
+		}); err != nil {
+			t.Fatalf("seed legacy project default_level override: %v", err)
+		}
+
+		var projectView projectsettings.ModelSelection
+		projectRes := mixedHub.Request(t, mixedOwner, http.MethodGet, mixedProjectPath, nil)
+		hubfixture.RequireStatus(t, projectRes, http.StatusOK)
+		hubfixture.Decode(t, projectRes, &projectView)
+		if projectView.Effective.Stages["code"].Model == nil || *projectView.Effective.Stages["code"].Model != "complex" {
+			t.Fatalf("project endpoint effective code stage = %+v, want literal complex", projectView.Effective.Stages["code"])
+		}
+		if projectView.Effective.Stages["plan"].Model == nil || *projectView.Effective.Stages["plan"].Model != "gpt-6-astra" {
+			t.Fatalf("project endpoint effective plan stage = %+v, want gpt-6-astra", projectView.Effective.Stages["plan"])
+		}
+
+		var delivered struct {
+			ModelSelection config.ModelSelection `json:"model_selection"`
+		}
+		res := mixedHub.Request(t, mixedOwner, http.MethodGet, mixedHub.Base, nil)
+		hubfixture.RequireStatus(t, res, http.StatusOK)
+		hubfixture.Decode(t, res, &delivered)
+
+		resolved := loadRunnerWorkflow(t, delivered.ModelSelection)
+		sel := agentselect.Resolve(t.Context(), agentselect.ResolveRequest[struct{}]{
+			Role:          "code",
+			Config:        resolved.Config,
+			BackendConfig: resolved.Config.Agents.Backends[0],
+		})
+		if sel.Err != nil {
+			t.Fatalf("agentselect.Resolve(code) error = %v", sel.Err)
+		}
+		if sel.Model != "complex" || sel.Effort != "high" {
+			t.Fatalf("runner Code selection = %q/%q, want complex/high", sel.Model, sel.Effort)
+		}
+	})
 }
 
 func modelSelectionTestCredential(t *testing.T, h *hubfixture.Hub, organization tracker.OrganizationID, scope string) string {
