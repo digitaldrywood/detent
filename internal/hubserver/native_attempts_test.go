@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1239,6 +1240,207 @@ func TestNativeAttemptPageBounds(t *testing.T) {
 		}
 	}
 
+}
+
+func TestWorkRunsPaginatesAttemptsWithOver200EvidenceReferences(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	f := newDefaultNativeFixture(t, Config{Clock: func() time.Time { return now }})
+	approveHubTestPolicy(t, f.service, f.base+"/policy", hubTestPolicy())
+	issue := f.create(t, "work-runs-evidence-pagination")
+	worker := f.worker(t, "worker")
+	path := f.base + "/work-items/" + string(issue.WorkItemID)
+
+	const totalAttempts = 12
+	var fences []tracker.FencingToken
+	var attemptIDs []string
+	var first tracker.NativeLease
+	var firstAttempt string
+	for index := range totalAttempts {
+		if index > 0 {
+			lease := copyNativeAttemptFixture(t, f, worker, issue, first, firstAttempt, index)
+			fences = append(fences, lease.FencingToken)
+			continue
+		}
+		lease := claimNativeAttempt(t, f, worker, "machine", fmt.Sprintf("session-%d", index), issue.WorkItemID)
+		first = lease
+		start := nativeStartedEvent(lease)
+		start.IdempotencyKey = fmt.Sprintf("start-%d", index)
+		firstAttempt = start.Data.AttemptID
+		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/events", worker, start), http.StatusOK)
+		checkpoint := start
+		checkpoint.Type, checkpoint.IdempotencyKey, checkpoint.Data.Sequence = "run.checkpointed", fmt.Sprintf("checkpoint-%d", index), 2
+		checkpoint.Data.Handoff = nativeTestCheckpoint()
+		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/events", worker, checkpoint), http.StatusOK)
+		now = now.Add(time.Millisecond)
+		finish := start
+		finish.Type, finish.IdempotencyKey, finish.Data.Sequence, finish.Data.Outcome = "run.finished", fmt.Sprintf("finish-%d", index), 3, "succeeded"
+		finish.Data.CompletionBody = "Completed attempt details"
+		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/events", worker, finish), http.StatusOK)
+		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/leases/"+string(lease.ID)+"/release", worker, tracker.NativeLeaseMutation{FencingToken: lease.FencingToken, Reason: "completed"}), http.StatusNoContent)
+		fences = append(fences, lease.FencingToken)
+	}
+	if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(r tenantstore.Reader) error {
+		workItem, err := r.WorkItem(t.Context(), f.project.ID, issue.WorkItemID)
+		if err != nil {
+			return err
+		}
+		page, err := r.AttemptPage(t.Context(), workItem.ID, leasestore.AttemptCursor{IssueID: workItem.ID, Oldest: true}, totalAttempts)
+		if err != nil {
+			return err
+		}
+		for _, attempt := range page.Items {
+			attemptIDs = append(attemptIDs, attempt.ID)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(attemptIDs) != totalAttempts {
+		t.Fatalf("attemptIDs=%d, want %d", len(attemptIDs), totalAttempts)
+	}
+
+	credential, status, err := f.service.authenticateTenantAPIHash(t.Context(), f.project.OrganizationID, apikey.HashToken(worker), "", "")
+	if err != nil || status != http.StatusOK {
+		t.Fatalf("worker auth status=%d: %v", status, err)
+	}
+	adminDB := nativeAttemptTestDatabase(t, f)
+	seedEvidence := func(attemptID string, prefix string, count int) {
+		t.Helper()
+		_, err := adminDB.ExecContext(t.Context(), `INSERT INTO attachments (organization_id,project_id,id,uploader,name,content_type,size,sha256,created_at,work_item_id,evidence_attempt_id,evidence_caption)
+			SELECT $1,$2,'att_'||$3||lpad(to_hex(i),28,'0'),$4,'evidence.txt','text/plain',1,repeat('a',64),$5,$6,$7,'Example evidence '||i FROM generate_series(1,$8::int) i`,
+			f.project.OrganizationID, f.project.ID, prefix, credential.ID, now, issue.WorkItemID, attemptID, count)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	seedEvidence(attemptIDs[0], "0001", 205)
+	seedEvidence(attemptIDs[1], "0002", 3)
+	seedEvidence(attemptIDs[5], "0003", 205)
+	seedEvidence(attemptIDs[11], "0004", 205)
+
+	oversized := tracker.NativeRunData{}
+	if loaded, err := f.service.readNativeAttemptTenant(t.Context(), nativeAttemptListingScope(t, f), string(issue.WorkItemID), attemptIDs[2]); err != nil {
+		t.Fatal(err)
+	} else {
+		oversized = loaded.NativeRunData
+	}
+	oversized.CompletionBody = strings.Repeat("<", 64<<10)
+	encodedOversized, err := json.Marshal(oversized)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nativeAttemptListingPayload(t, f, attemptIDs[2], encodedOversized)
+	seedEvidence(attemptIDs[2], "0005", 205)
+
+	ctx := changeOperatorContext(t, f.service, f.token, string(f.project.OrganizationID))
+	call := hostedContextProtocol(t, f.service, ctx, "http")
+
+	cases := []struct {
+		name  string
+		limit int
+	}{
+		{name: "limit_10", limit: 10},
+		{name: "limit_50", limit: 50},
+		{name: "default_limit", limit: 0},
+	}
+	var firstPageCursor string
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			args := map[string]any{"project_id": string(f.project.ID), "reference": string(issue.WorkItemID)}
+			if tc.limit > 0 {
+				args["limit"] = tc.limit
+			}
+			var seenFences []tracker.FencingToken
+			seenByID := make(map[string]tracker.NativeAttempt, totalAttempts)
+			pages := 0
+			for {
+				raw := hostedContextData(t, call("tools/call", operatortool.WorkRuns, args), false)
+				var result operatortool.WorkReadResult[tracker.Page[tracker.NativeAttempt]]
+				if err := json.Unmarshal(raw, &result); err != nil {
+					t.Fatal(err)
+				}
+				if len(raw) > operatortool.MaxResultBytes || len(result.Data.Items) == 0 {
+					t.Fatalf("invalid run page: bytes=%d items=%d", len(raw), len(result.Data.Items))
+				}
+				if tc.limit > 0 && len(result.Data.Items) > tc.limit {
+					t.Fatalf("page items=%d exceeded limit=%d", len(result.Data.Items), tc.limit)
+				}
+				pages++
+				if pages == 1 && firstPageCursor == "" {
+					firstPageCursor = result.Data.NextCursor
+				}
+				for _, attempt := range result.Data.Items {
+					if _, dup := seenByID[attempt.AttemptID]; dup {
+						t.Fatalf("duplicate attempt %s", attempt.AttemptID)
+					}
+					seenByID[attempt.AttemptID] = attempt
+					seenFences = append(seenFences, attempt.FencingToken)
+				}
+				if result.Data.NextCursor == "" {
+					break
+				}
+				args["cursor"] = result.Data.NextCursor
+			}
+			if pages < 2 {
+				t.Fatalf("expected multiple pages, got %d", pages)
+			}
+			if !reflect.DeepEqual(seenFences, fences) {
+				t.Fatalf("fences=%v, want=%v", seenFences, fences)
+			}
+			for _, id := range []string{attemptIDs[0], attemptIDs[5], attemptIDs[11]} {
+				attempt := seenByID[id]
+				if len(attempt.Evidence) == 0 || len(attempt.Evidence) > 200 || attempt.NextEvidenceAfter == "" || !slices.Contains(attempt.Unavailable, "evidence") {
+					t.Fatalf("attempt %s evidence=%d next=%q unavailable=%v", id, len(attempt.Evidence), attempt.NextEvidenceAfter, attempt.Unavailable)
+				}
+			}
+			small := seenByID[attemptIDs[1]]
+			if len(small.Evidence) != 3 || small.NextEvidenceAfter != "" || slices.Contains(small.Unavailable, "evidence") {
+				t.Fatalf("small evidence attempt changed: len=%d next=%q unavailable=%v", len(small.Evidence), small.NextEvidenceAfter, small.Unavailable)
+			}
+			projected := seenByID[attemptIDs[2]]
+			if len(projected.Evidence) != 0 || projected.NextEvidenceAfter != "" || projected.CompletionBody != "" {
+				t.Fatalf("oversized attempt did not strip evidence/completion: evidence=%d next=%q body=%d", len(projected.Evidence), projected.NextEvidenceAfter, len(projected.CompletionBody))
+			}
+			evidenceCount := 0
+			for _, field := range projected.Unavailable {
+				if field == "evidence" {
+					evidenceCount++
+				}
+			}
+			if evidenceCount != 1 {
+				t.Fatalf("oversized attempt unavailable=%v, want single evidence entry", projected.Unavailable)
+			}
+		})
+	}
+
+	t.Run("limit_above_maximum", func(t *testing.T) {
+		raw := hostedContextData(t, call("tools/call", operatortool.WorkRuns, map[string]any{
+			"project_id": string(f.project.ID),
+			"reference":  string(issue.WorkItemID),
+			"limit":      operatortool.MaxItemLimit + 1,
+		}), true)
+		var refusal struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		}
+		if err := json.Unmarshal(raw, &refusal); err != nil {
+			t.Fatal(err)
+		}
+		if refusal.Code != "invalid_request" || refusal.Message == "" {
+			t.Fatalf("unexpected refusal: %s", raw)
+		}
+	})
+
+	t.Run("authorization_preserved_on_cursor", func(t *testing.T) {
+		if firstPageCursor == "" {
+			t.Fatal("missing first page cursor")
+		}
+		other := newNativeFixture(t, f.service, f.project.OrganizationID, "other-evidence-pagination")
+		denied := other.worker(t, "denied")
+		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodGet, path+"/attempts?view=blockers&limit=10", denied, nil), http.StatusNotFound)
+		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodGet, path+"/attempts?view=blockers&limit=10&cursor="+url.QueryEscape(firstPageCursor), denied, nil), http.StatusNotFound)
+	})
 }
 
 func TestNativeLeaseLossTerminalizesAttempts(t *testing.T) {
