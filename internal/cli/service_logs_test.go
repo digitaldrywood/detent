@@ -181,7 +181,7 @@ func TestServiceLogRetentionFiniteDefaults(t *testing.T) {
 
 func TestServiceLogRetentionSnapshotFailurePreservesOutput(t *testing.T) {
 	t.Parallel()
-	for _, scenario := range []string{"backup path", "symlink backup 1", "symlink backup 2", "copy", "close"} {
+	for _, scenario := range []string{"backup path", "symlink backup 1", "symlink backup 2", "hard link backup 1", "hard link backup 2", "copy", "close"} {
 		t.Run(scenario, func(t *testing.T) {
 			dir := t.TempDir()
 			path := filepath.Join(dir, "service.err.log")
@@ -222,6 +222,26 @@ func TestServiceLogRetentionSnapshotFailurePreservesOutput(t *testing.T) {
 				if err := os.Symlink(foreign, rotatedLogPath(path, 2)); err != nil {
 					t.Fatal(err)
 				}
+			case "hard link backup 1":
+				if err := os.WriteFile(foreign, []byte("untouched"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Link(foreign, rotatedLogPath(path, 1)); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(rotatedLogPath(path, 2), []byte("older"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			case "hard link backup 2":
+				if err := os.WriteFile(foreign, []byte("untouched"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(rotatedLogPath(path, 1), []byte("newer"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Link(foreign, rotatedLogPath(path, 2)); err != nil {
+					t.Fatal(err)
+				}
 			default:
 				for index, text := range []string{"newer", "older"} {
 					if err := os.WriteFile(rotatedLogPath(path, index+1), []byte(text), 0o600); err != nil {
@@ -260,6 +280,14 @@ func TestServiceLogRetentionSnapshotFailurePreservesOutput(t *testing.T) {
 					assertServiceLogText(t, rotatedLogPath(path, 1), "newer")
 					assertServiceLogSymlink(t, rotatedLogPath(path, 2), foreign)
 					assertServiceLogText(t, foreign, "untouched")
+				case "hard link backup 1":
+					assertServiceLogText(t, rotatedLogPath(path, 1), "untouched")
+					assertServiceLogText(t, rotatedLogPath(path, 2), "older")
+					assertServiceLogText(t, foreign, "untouched")
+				case "hard link backup 2":
+					assertServiceLogText(t, rotatedLogPath(path, 1), "newer")
+					assertServiceLogText(t, rotatedLogPath(path, 2), "untouched")
+					assertServiceLogText(t, foreign, "untouched")
 				default:
 					assertServiceLogText(t, path+".1", "newer")
 					assertServiceLogText(t, path+".2", "older")
@@ -292,7 +320,21 @@ func TestServiceLogRetentionSnapshotFailurePreservesOutput(t *testing.T) {
 
 func TestServiceLogRetentionSkipsPathReplacedDuringSnapshot(t *testing.T) {
 	t.Parallel()
-	for _, scenario := range []string{"replaced", "symlink", "snapshot replaced", "snapshot symlink", "snapshot replaced on copy error"} {
+	scenarios := []string{
+		"replaced",
+		"symlink",
+		"snapshot replaced",
+		"snapshot symlink",
+		"snapshot replaced on copy error",
+		"backup 1 replaced",
+		"backup 1 symlink",
+		"backup 1 hard link",
+		"backup 2 replaced",
+		"backup 2 symlink",
+		"backup 2 hard link",
+		"backup 2 created",
+	}
+	for _, scenario := range scenarios {
 		t.Run(scenario, func(t *testing.T) {
 			t.Parallel()
 			dir := t.TempDir()
@@ -305,8 +347,10 @@ func TestServiceLogRetentionSkipsPathReplacedDuringSnapshot(t *testing.T) {
 			if err := os.WriteFile(rotatedLogPath(path, 1), []byte("newer"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(rotatedLogPath(path, 2), []byte("older"), 0o600); err != nil {
-				t.Fatal(err)
+			if scenario != "backup 2 created" {
+				if err := os.WriteFile(rotatedLogPath(path, 2), []byte("older"), 0o600); err != nil {
+					t.Fatal(err)
+				}
 			}
 
 			renamed := filepath.Join(dir, "renamed.log")
@@ -349,6 +393,36 @@ func TestServiceLogRetentionSkipsPathReplacedDuringSnapshot(t *testing.T) {
 						return written, io.ErrShortWrite
 					}
 					return written, nil
+				case "backup 1 replaced", "backup 1 symlink", "backup 1 hard link",
+					"backup 2 replaced", "backup 2 symlink", "backup 2 hard link", "backup 2 created":
+					written, err := io.Copy(writer, reader)
+					if err != nil {
+						return written, err
+					}
+					slot := rotatedLogPath(path, 2)
+					if strings.HasPrefix(scenario, "backup 1") {
+						slot = rotatedLogPath(path, 1)
+					}
+					if scenario != "backup 2 created" {
+						if err := os.Remove(slot); err != nil {
+							return written, err
+						}
+					}
+					switch {
+					case strings.HasSuffix(scenario, "symlink"):
+						if err := os.Symlink(foreign, slot); err != nil {
+							return written, err
+						}
+					case strings.HasSuffix(scenario, "hard link"):
+						if err := os.Link(foreign, slot); err != nil {
+							return written, err
+						}
+					default:
+						if err := os.WriteFile(slot, []byte("replacement backup"), 0o600); err != nil {
+							return written, err
+						}
+					}
+					return written, nil
 				default:
 					written, err := io.Copy(writer, reader)
 					if err != nil {
@@ -385,26 +459,67 @@ func TestServiceLogRetentionSkipsPathReplacedDuringSnapshot(t *testing.T) {
 				t.Fatalf("retainWithCopy() error = %v", err)
 			}
 
+			wantEntries := 4
 			switch scenario {
 			case "snapshot replaced", "snapshot replaced on copy error":
 				assertServiceLogText(t, path, "diagnostic stderr")
 				assertServiceLogText(t, snapshotPath, "replacement snapshot")
+				assertServiceLogText(t, rotatedLogPath(path, 1), "newer")
+				assertServiceLogText(t, rotatedLogPath(path, 2), "older")
 			case "snapshot symlink":
 				assertServiceLogText(t, path, "diagnostic stderr")
 				assertServiceLogSymlink(t, snapshotPath, foreign)
 				assertServiceLogText(t, foreign, "untouched")
+				assertServiceLogText(t, rotatedLogPath(path, 1), "newer")
+				assertServiceLogText(t, rotatedLogPath(path, 2), "older")
+			case "backup 1 replaced":
+				wantEntries = 3
+				assertServiceLogText(t, path, "diagnostic stderr")
+				assertServiceLogText(t, rotatedLogPath(path, 1), "replacement backup")
+				assertServiceLogText(t, rotatedLogPath(path, 2), "older")
+			case "backup 1 symlink":
+				wantEntries = 3
+				assertServiceLogText(t, path, "diagnostic stderr")
+				assertServiceLogSymlink(t, rotatedLogPath(path, 1), foreign)
+				assertServiceLogText(t, foreign, "untouched")
+				assertServiceLogText(t, rotatedLogPath(path, 2), "older")
+			case "backup 1 hard link":
+				wantEntries = 3
+				assertServiceLogText(t, path, "diagnostic stderr")
+				assertServiceLogText(t, rotatedLogPath(path, 1), "untouched")
+				assertServiceLogText(t, foreign, "untouched")
+				assertServiceLogText(t, rotatedLogPath(path, 2), "older")
+			case "backup 2 replaced", "backup 2 created":
+				wantEntries = 3
+				assertServiceLogText(t, path, "diagnostic stderr")
+				assertServiceLogText(t, rotatedLogPath(path, 1), "newer")
+				assertServiceLogText(t, rotatedLogPath(path, 2), "replacement backup")
+			case "backup 2 symlink":
+				wantEntries = 3
+				assertServiceLogText(t, path, "diagnostic stderr")
+				assertServiceLogText(t, rotatedLogPath(path, 1), "newer")
+				assertServiceLogSymlink(t, rotatedLogPath(path, 2), foreign)
+				assertServiceLogText(t, foreign, "untouched")
+			case "backup 2 hard link":
+				wantEntries = 3
+				assertServiceLogText(t, path, "diagnostic stderr")
+				assertServiceLogText(t, rotatedLogPath(path, 1), "newer")
+				assertServiceLogText(t, rotatedLogPath(path, 2), "untouched")
+				assertServiceLogText(t, foreign, "untouched")
 			case "symlink":
 				assertServiceLogText(t, renamed, "diagnostic stderr")
 				assertServiceLogSymlink(t, path, renamed)
+				assertServiceLogText(t, rotatedLogPath(path, 1), "newer")
+				assertServiceLogText(t, rotatedLogPath(path, 2), "older")
 			default:
 				assertServiceLogText(t, renamed, "diagnostic stderr")
 				assertServiceLogText(t, path, "replacement")
+				assertServiceLogText(t, rotatedLogPath(path, 1), "newer")
+				assertServiceLogText(t, rotatedLogPath(path, 2), "older")
 			}
-			assertServiceLogText(t, rotatedLogPath(path, 1), "newer")
-			assertServiceLogText(t, rotatedLogPath(path, 2), "older")
 			entries, err := os.ReadDir(dir)
-			if err != nil || len(entries) != 4 {
-				t.Fatalf("files after replaced snapshot = %v, %v; want 4 files", entries, err)
+			if err != nil || len(entries) != wantEntries {
+				t.Fatalf("files after replaced snapshot = %v, %v; want %d files", entries, err, wantEntries)
 			}
 		})
 	}
@@ -1120,6 +1235,9 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 			}
 			excessPaths = append(excessPaths, p)
 		}
+		if err := os.Link(foreign, rotatedLogPath(errPath, 3)); err != nil {
+			t.Fatal(err)
+		}
 		seedExcess(4, "gap")
 		if err := os.Symlink(foreign, rotatedLogPath(errPath, 5)); err != nil {
 			t.Fatal(err)
@@ -1169,6 +1287,7 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 		}
 		assertServiceLogText(t, rotatedLogPath(errPath, 1), "keep-1")
 		assertServiceLogText(t, rotatedLogPath(errPath, 2), "keep-2")
+		assertServiceLogText(t, rotatedLogPath(errPath, 3), "untouched")
 		assertServiceLogSymlink(t, rotatedLogPath(errPath, 5), foreign)
 		assertServiceLogText(t, foreign, "untouched")
 		for i := range unrelatedCount {
