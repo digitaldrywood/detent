@@ -460,7 +460,7 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 	}
 	orchCfg := orchestrator.Config{
 		Project: scheduler.ProjectCandidate{ID: "local"}, Policy: h.Descriptor, Plan: plan,
-		PollInterval: time.Hour, FailureRetryBaseDelay: time.Hour, ContinuationRetryDelay: time.Hour, MaxConcurrentAgents: 1,
+		PollInterval: time.Hour, MaxConcurrentAgents: 1,
 		ActiveStates: []string{"Todo", "In Progress"}, ObservedStates: []string{"Human Review"}, TerminalStates: []string{"Done"},
 	}
 	observed := make(chan nativePlanRunObservation, 8)
