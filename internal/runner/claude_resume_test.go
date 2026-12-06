@@ -34,6 +34,8 @@ func TestRunnerClaudeResumeAvailabilityAndRecovery(t *testing.T) {
 		previousAttemptID  = "attempt_11111111111111111111111111111111"
 	)
 
+	finishWriteErr := errors.New("hub finish transport failed")
+
 	tests := []struct {
 		name            string
 		hasTranscript   bool
@@ -41,6 +43,7 @@ func TestRunnerClaudeResumeAvailabilityAndRecovery(t *testing.T) {
 		alterCheckout   bool
 		missingFence    bool
 		reapFailure     bool
+		finishErr       error
 		wantErr         error
 		wantErrContains string
 		wantTurnCount   int
@@ -93,6 +96,13 @@ func TestRunnerClaudeResumeAvailabilityAndRecovery(t *testing.T) {
 			hasTranscript: false,
 			reapFailure:   true,
 			wantErr:       runner.ErrWorkerProcessReap,
+			wantTurnCount: 0,
+		},
+		{
+			name:          "successful probe with failing hub finish write aborts before recovery",
+			hasTranscript: true,
+			finishErr:     finishWriteErr,
+			wantErr:       finishWriteErr,
 			wantTurnCount: 0,
 		},
 	}
@@ -169,7 +179,7 @@ func TestRunnerClaudeResumeAvailabilityAndRecovery(t *testing.T) {
 				CommandFactoryWithArgs: func(cmdCtx context.Context, args []string) *exec.Cmd {
 					if slices.Contains(args, "--input-format") {
 						verifyCalls++
-					} else {
+					} else if slices.Contains(args, "-p") {
 						turnCalls = append(turnCalls, append([]string(nil), args...))
 					}
 					cmd := exec.CommandContext(cmdCtx, os.Args[0], "-test.run=^TestClaudeRunnerResumeHelper$", "--")
@@ -213,10 +223,27 @@ func TestRunnerClaudeResumeAvailabilityAndRecovery(t *testing.T) {
 				agentBackend = &reapFailingResumeBackend{backend: backend}
 			}
 
+			var probeFinished bool
+			var probeReaped bool
+			var sessionStore runner.SessionStore = resumeStore
+			if test.finishErr != nil {
+				sessionStore = &fencedClaudeResumeTestStore{
+					claudeResumeTestStore: resumeStore,
+					failFinish: func(finish store.SessionFinish) error {
+						if verifyCalls == 0 {
+							return nil
+						}
+						probeFinished = true
+						probeReaped = finish.Reap != nil
+						return test.finishErr
+					},
+				}
+			}
+
 			r, err := runner.NewRunner(runner.Dependencies{
 				ProjectID:     "prj_example",
 				Workflow:      config.Workflow{Config: cfg, Prompt: "Continue the issue"},
-				Store:         resumeStore,
+				Store:         sessionStore,
 				Workspace:     gitWorkspace,
 				AgentBackends: map[string]runner.AgentBackend{"claude": agentBackend},
 				ProcessSource: emptyProcesses,
@@ -270,7 +297,7 @@ func TestRunnerClaudeResumeAvailabilityAndRecovery(t *testing.T) {
 			}
 
 			runCtx := ctx
-			if test.missingFence {
+			if test.missingFence || test.finishErr != nil {
 				runCtx = workspace.WithAttemptWorkspace(runCtx, workspace.AttemptWorkspace{
 					Organization: "org_example",
 					Project:      "prj_example",
@@ -297,6 +324,11 @@ func TestRunnerClaudeResumeAvailabilityAndRecovery(t *testing.T) {
 				}
 				if execution.recoveryDecision != nil {
 					t.Fatalf("recoveryDecision = %+v, want nil on error", execution.recoveryDecision)
+				}
+				if test.finishErr != nil {
+					if verifyCalls != 1 || !probeFinished || !probeReaped {
+						t.Fatalf("probe finish state verifyCalls=%d finished=%t reaped=%t, want 1/true/true", verifyCalls, probeFinished, probeReaped)
+					}
 				}
 				return
 			}
@@ -335,6 +367,26 @@ func runClaudeResumeGit(t *testing.T, dir string, args ...string) string {
 		t.Fatalf("git %v failed: %v\n%s", args, err, string(output))
 	}
 	return string(output)
+}
+
+type fencedClaudeResumeTestStore struct {
+	*claudeResumeTestStore
+	failFinish func(store.SessionFinish) error
+}
+
+func (s *fencedClaudeResumeTestStore) FinishSession(_ context.Context, _ int64, finish store.SessionFinish) error {
+	if s.failFinish != nil {
+		return s.failFinish(finish)
+	}
+	return nil
+}
+
+func (*fencedClaudeResumeTestStore) UpdateSessionWorkerProcess(context.Context, int64, store.WorkerProcessRegistration) error {
+	return nil
+}
+
+func (*fencedClaudeResumeTestStore) MarkSessionWorkerProcessReaped(context.Context, int64, store.WorkerProcessReap) error {
+	return nil
 }
 
 type reapFailingResumeBackend struct {

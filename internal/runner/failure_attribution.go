@@ -190,9 +190,12 @@ func (r *Runner) collectFailureEvidence(ctx context.Context, req RunRequest, err
 func certainFailureDecision(err error) *tracker.FailureAttribution {
 	var cancellation *CancellationCause
 	var configuration *IssueConfigurationError
+	var ownership *providerLaunchOwnershipError
 	switch {
 	case errors.Is(err, ErrExecutionAuthorityUnavailable):
 		return &tracker.FailureAttribution{Outcome: "instance", Reason: "execution authority unavailable"}
+	case errors.As(err, &ownership):
+		return &tracker.FailureAttribution{Outcome: "instance", Reason: "worker process ownership write failed"}
 	case errors.Is(err, ErrNativeRecoveryRequired):
 		return &tracker.FailureAttribution{Outcome: "instance", Reason: "source recovery requires verified execution state"}
 	case errors.As(err, &cancellation), errors.Is(err, ErrSessionMemoryCeilingExceeded), errors.Is(err, ErrSessionDurationExceeded), errors.Is(err, ErrTurnDurationExceeded), errors.Is(err, ErrMergeWorkerStartupTimeout), errors.Is(err, ErrMergeWorkerDurationExceeded):
