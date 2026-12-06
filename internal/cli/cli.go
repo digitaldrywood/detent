@@ -136,29 +136,29 @@ type BootConfig struct {
 	serviceManager    service.ManagerName
 	serviceStdout     *os.File
 	serviceStderr     *os.File
-	Mode             BootMode
-	Global           globalconfig.Config
-	ConfigPathRule   globalconfig.PathRule
-	Runtime          RuntimeSettings
-	LogLevel         *slog.LevelVar
-	WorkflowPath     string
-	Host             string
-	Port             *int
-	RuntimeDBPath    string
-	RuntimeLogPath   string
-	Isolated         *IsolatedRuntimeInfo
-	Version          string
-	Build            buildinfo.Info
-	Headless         bool
-	StdoutTTY        bool
-	Output           io.Writer
-	Shutdown         *ShutdownController
-	Restart          *RestartRequest
-	HardExit         func(int)
-	Runner           orchestrator.Runner
-	ConnectorFactory project.ConnectorFactory
-	Scheduling       orchestrator.SchedulingSource
-	StartupRecovery  StartupRecovery
+	Mode              BootMode
+	Global            globalconfig.Config
+	ConfigPathRule    globalconfig.PathRule
+	Runtime           RuntimeSettings
+	LogLevel          *slog.LevelVar
+	WorkflowPath      string
+	Host              string
+	Port              *int
+	RuntimeDBPath     string
+	RuntimeLogPath    string
+	Isolated          *IsolatedRuntimeInfo
+	Version           string
+	Build             buildinfo.Info
+	Headless          bool
+	StdoutTTY         bool
+	Output            io.Writer
+	Shutdown          *ShutdownController
+	Restart           *RestartRequest
+	HardExit          func(int)
+	Runner            orchestrator.Runner
+	ConnectorFactory  project.ConnectorFactory
+	Scheduling        orchestrator.SchedulingSource
+	StartupRecovery   StartupRecovery
 
 	remoteHeartbeatTicker remoterunner.Ticker
 }
