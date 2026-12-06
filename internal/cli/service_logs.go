@@ -143,7 +143,7 @@ func (log *serviceLog) retainWithCopy(rotation logRotation, copySnapshot func(io
 	if info.Size() <= rotation.MaxSizeBytes {
 		return pruneErr
 	}
-	if !sameOwnedLogDir(dir, dirInfo) {
+	if !sameOwnedServiceLog(dir, dirInfo, log.path, streamInfo) {
 		return errors.Join(pruneErr, log.close())
 	}
 	if err := verifyRegularLogBackups(log.path, rotation.MaxBackups); err != nil {
@@ -151,21 +151,21 @@ func (log *serviceLog) retainWithCopy(rotation logRotation, copySnapshot func(io
 	}
 	source, err := os.Open(log.path)
 	if err != nil {
-		return err
+		return errors.Join(pruneErr, err)
 	}
 	defer func() {
 		retErr = errors.Join(retErr, source.Close())
 	}()
 	sourceInfo, err := source.Stat()
 	if err != nil {
-		return err
+		return errors.Join(pruneErr, err)
 	}
-	if !os.SameFile(sourceInfo, streamInfo) || !sameOwnedLogDir(dir, dirInfo) {
-		return nil
+	if !os.SameFile(sourceInfo, streamInfo) || !sameOwnedServiceLog(dir, dirInfo, log.path, streamInfo) {
+		return errors.Join(pruneErr, log.close())
 	}
 	backup, err := os.CreateTemp(dir, filepath.Base(log.path)+".snapshot-*")
 	if err != nil {
-		return err
+		return errors.Join(pruneErr, err)
 	}
 	defer func() {
 		if err := os.Remove(backup.Name()); !errors.Is(err, os.ErrNotExist) {
@@ -175,16 +175,19 @@ func (log *serviceLog) retainWithCopy(rotation logRotation, copySnapshot func(io
 	tail := io.NewSectionReader(source, max(0, sourceInfo.Size()-rotation.MaxSizeBytes), rotation.MaxSizeBytes)
 	_, copyErr := copySnapshot(backup, tail)
 	if err := errors.Join(copyErr, backup.Close()); err != nil {
-		return fmt.Errorf("snapshot service log: %w", err)
+		return errors.Join(pruneErr, fmt.Errorf("snapshot service log: %w", err))
 	}
-	if !sameOwnedLogDir(dir, dirInfo) {
-		return pruneErr
+	if !sameOwnedServiceLog(dir, dirInfo, log.path, streamInfo) {
+		return errors.Join(pruneErr, log.close())
 	}
 	if err := rotateLogBackups(log.path, rotation.MaxBackups); err != nil {
 		return errors.Join(pruneErr, err)
 	}
 	if err := os.Rename(backup.Name(), rotatedLogPath(log.path, 1)); err != nil {
 		return errors.Join(pruneErr, err)
+	}
+	if !sameOwnedServiceLog(dir, dirInfo, log.path, streamInfo) {
+		return errors.Join(pruneErr, log.close())
 	}
 	if err := log.stream.Truncate(0); err != nil {
 		return errors.Join(pruneErr, err)
@@ -280,6 +283,14 @@ func openOwnedLogDir(dir string, expected os.FileInfo) (*os.File, bool, error) {
 func sameOwnedLogDir(dir string, expected os.FileInfo) bool {
 	info, err := os.Lstat(dir)
 	return err == nil && info.IsDir() && os.SameFile(expected, info)
+}
+
+func sameOwnedServiceLog(dir string, dirInfo os.FileInfo, path string, streamInfo os.FileInfo) bool {
+	if !sameOwnedLogDir(dir, dirInfo) {
+		return false
+	}
+	info, err := os.Lstat(path)
+	return err == nil && info.Mode().IsRegular() && os.SameFile(info, streamInfo)
 }
 
 func parseRotatedLogIndex(base, name string) (int, bool) {

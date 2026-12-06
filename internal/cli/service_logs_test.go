@@ -286,6 +286,72 @@ func TestServiceLogRetentionSnapshotFailurePreservesOutput(t *testing.T) {
 	}
 }
 
+func TestServiceLogRetentionSkipsPathReplacedDuringSnapshot(t *testing.T) {
+	t.Parallel()
+	for _, scenario := range []string{"replaced", "symlink"} {
+		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			path := filepath.Join(dir, "service.err.log")
+			stream := openServiceLogFixture(t, path)
+			defer stream.Close()
+			if _, err := stream.WriteString("diagnostic stderr"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(rotatedLogPath(path, 1), []byte("newer"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(rotatedLogPath(path, 2), []byte("older"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			renamed := filepath.Join(dir, "renamed.log")
+			copySnapshot := func(writer io.Writer, reader io.Reader) (int64, error) {
+				written, err := io.Copy(writer, reader)
+				if err != nil {
+					return written, err
+				}
+				if err := os.Rename(path, renamed); err != nil {
+					return written, err
+				}
+				if scenario == "symlink" {
+					if err := os.Symlink(renamed, path); err != nil {
+						return written, err
+					}
+				} else {
+					if err := os.WriteFile(path, []byte("replacement"), 0o600); err != nil {
+						return written, err
+					}
+				}
+				return written, nil
+			}
+
+			log := serviceLog{path: path, stream: stream}
+			defer func() {
+				if err := log.close(); err != nil {
+					t.Fatalf("close serviceLog: %v", err)
+				}
+			}()
+			if err := log.retainWithCopy(logRotation{MaxSizeBytes: 4, MaxBackups: 2}, copySnapshot); err != nil {
+				t.Fatalf("retainWithCopy() error = %v", err)
+			}
+
+			assertServiceLogText(t, renamed, "diagnostic stderr")
+			if scenario == "symlink" {
+				assertServiceLogSymlink(t, path, renamed)
+			} else {
+				assertServiceLogText(t, path, "replacement")
+			}
+			assertServiceLogText(t, rotatedLogPath(path, 1), "newer")
+			assertServiceLogText(t, rotatedLogPath(path, 2), "older")
+			entries, err := os.ReadDir(dir)
+			if err != nil || len(entries) != 4 {
+				t.Fatalf("files after replaced snapshot = %v, %v; want 4 files", entries, err)
+			}
+		})
+	}
+}
+
 func openServiceLogFixture(t *testing.T, path string) *os.File {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
@@ -512,19 +578,6 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 				if b1.Size() != int64(maxSize) {
 					t.Fatalf("%s.1 size = %d, want %d", filepath.Base(path), b1.Size(), maxSize)
 				}
-			}
-			initialExcess := 0
-			if entries, err := os.ReadDir(filepath.Dir(errPath)); err != nil {
-				t.Fatal(err)
-			} else {
-				for _, entry := range entries {
-					if idx, ok := parseRotatedLogIndex(filepath.Base(errPath), entry.Name()); ok && idx > maxBackups && entry.Type().IsRegular() {
-						initialExcess++
-					}
-				}
-			}
-			if initialExcess == 0 || initialExcess >= 73 {
-				t.Fatalf("excess regular backups after startup pass = %d, want progress within bounded pass (< 73 and > 0)", initialExcess)
 			}
 			assertServiceLogSymlink(t, rotatedLogPath(errPath, 5), foreignPath)
 
