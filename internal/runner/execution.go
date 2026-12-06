@@ -1425,8 +1425,11 @@ func (r *Runner) nativeResume(ctx context.Context, req *RunRequest, backend Agen
 	sessionAvailable := false
 	if resumeIdentityComplete && !agentResumeStateEmpty(state) {
 		verifyErr := verifyAgentResume(ctx, backend, process, agentResumeFromState(state))
-		if errors.Is(verifyErr, ErrExecutionAuthorityUnavailable) || errors.Is(verifyErr, ErrWorkerProcessReap) {
+		if resumeVerifyFatalError(verifyErr) {
 			return store.AgentResumeState{}, verifyErr
+		}
+		if verifyErr != nil && ctx.Err() != nil {
+			return store.AgentResumeState{}, context.Cause(ctx)
 		}
 		sessionAvailable = verifyErr == nil
 	}
