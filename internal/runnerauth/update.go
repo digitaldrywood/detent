@@ -209,7 +209,7 @@ func (r Runner) UpdateView(now time.Time) UpdateView {
 		view.Status = "requested"
 		if r.Update.Receipt != nil && r.Update.Receipt.Request.Matches(*r.UpdateRequest) {
 			view.Status = r.Update.Receipt.Status
-			if view.Status == "refused" && r.Update.Running.VerifiedRelease && strings.TrimPrefix(r.Update.Running.Version, "v") == strings.TrimPrefix(r.UpdateRequest.Version, "v") {
+			if view.Status == "refused" && (r.Update.Running.VerifiedRelease || r.Update.Discovery == "up_to_date") && strings.TrimPrefix(r.Update.Running.Version, "v") == strings.TrimPrefix(r.UpdateRequest.Version, "v") {
 				view.Status = "running"
 			}
 			if r.Update.Receipt.Running != nil && !r.Update.Running.Matches(*r.Update.Receipt.Running) {
