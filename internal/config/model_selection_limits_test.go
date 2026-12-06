@@ -381,11 +381,34 @@ func TestModelSelectionLegacyJSONDecoding(t *testing.T) {
 		t.Fatalf("current stored plan model = %q, want literal %q", got, "complex")
 	}
 
-	// Current format_version rejects unknown versions and legacy fields.
+	// Disabled legacy org clearing stages preserves inherited level defaults when a project re-enables selection.
+	orgDisabledEmptyStages, err := UnmarshalStoredModelSelectionWithBase([]byte(`{"enabled":false,"default_level":"normal","stages":{}}`), []byte(legacyPayload))
+	if err != nil {
+		t.Fatalf("UnmarshalStoredModelSelectionWithBase(orgDisabledEmptyStages) error = %v", err)
+	}
+	projectReenabled, err := UnmarshalStoredModelSelectionWithBases([]byte(`{"enabled":true}`), []byte(legacyPayload), []byte(`{"enabled":false,"default_level":"normal","stages":{}}`))
+	if err != nil {
+		t.Fatalf("UnmarshalStoredModelSelectionWithBases(projectReenabled) error = %v", err)
+	}
+	reenabledEffective := ResolveCloudModelSelection(ResolveCloudModelSelection(decoded, orgDisabledEmptyStages), projectReenabled)
+	if problems := reenabledEffective.Validate(); len(problems) > 0 {
+		t.Fatalf("re-enabled disabled-org effective invalid: %v", problems)
+	}
+	if got := selectionString(reenabledEffective.Stages["code"].Model); got != "gpt-6.1-sol" {
+		t.Fatalf("re-enabled effective code model = %q, want %q", got, "gpt-6.1-sol")
+	}
+	if got := selectionString(reenabledEffective.Stages["code"].Effort); got != "high" {
+		t.Fatalf("re-enabled effective code effort = %q, want %q", got, "high")
+	}
+
+	// Current format_version rejects unknown versions, legacy fields, and trailing JSON data.
 	for _, bad := range []string{
 		`{"format_version":99,"enabled":true}`,
 		`{"format_version":2,"enabled":true,"preset":"sol_first"}`,
 		`{"format_version":2,"stages":{"plan":{"model":"gpt-6-astra","issue_complexity":false}}}`,
+		`{} {}`,
+		`{"enabled":true} {"enabled":false}`,
+		`{} trailing`,
 	} {
 		if _, err := UnmarshalStoredModelSelection([]byte(bad)); err == nil {
 			t.Fatalf("UnmarshalStoredModelSelection(%s) succeeded, want error", bad)
