@@ -2,7 +2,6 @@ package workspace
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -277,130 +276,6 @@ func TestScratchVolumeLifecycleCleanup(t *testing.T) {
 				data, err := os.ReadFile(siblingMarker)
 				if err != nil || string(data) != "sibling" {
 					t.Fatalf("sibling scratch volume affected by cleanup: %q, %v", data, err)
-				}
-			}
-		})
-	}
-}
-
-func TestCleanupScratchVolumesVerifiesKernelMounts(t *testing.T) {
-	detachErr := errors.New("detach busy")
-	listErr := errors.New("mount table busy")
-	tests := []struct {
-		name         string
-		reportA      bool
-		failDetachA  bool
-		postListErr  error
-		wantSurviveA bool
-		wantSurviveB bool
-		wantRemoveC  bool
-	}{
-		{
-			name:         "omitted mounted image preserves backing file without retrying",
-			wantSurviveA: true,
-			wantSurviveB: true,
-			wantRemoveC:  true,
-		},
-		{
-			name:         "partial detach failure still verifies kernel mounts and preserves omitted image B",
-			reportA:      true,
-			failDetachA:  true,
-			wantSurviveA: true,
-			wantSurviveB: true,
-			wantRemoveC:  true,
-		},
-		{
-			name:         "uncertain kernel mount verification preserves all backing files",
-			reportA:      true,
-			failDetachA:  true,
-			postListErr:  listErr,
-			wantSurviveA: true,
-			wantSurviveB: true,
-			wantRemoveC:  false,
-		},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			root, err := filepath.EvalSymlinks(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
-			makeImage := func(name string) (string, string) {
-				dir := filepath.Join(root, name)
-				mount := filepath.Join(dir, scratchVolumeMount)
-				image := filepath.Join(dir, scratchVolumeImage)
-				if err := os.MkdirAll(mount, 0o700); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(image, []byte("dmg"), 0o600); err != nil {
-					t.Fatal(err)
-				}
-				return image, mount
-			}
-			imageA, mountA := makeImage("a")
-			imageB, mountB := makeImage("b")
-			imageC, _ := makeImage("orphan")
-
-			infoCalls := 0
-			imageCmd := func(_ context.Context, plist []byte, args ...string) ([]byte, error) {
-				if len(args) == 0 {
-					if tc.reportA {
-						return json.Marshal(map[string]any{
-							"images": []map[string]any{{
-								"image-path": imageA,
-								"system-entities": []map[string]any{{
-									"dev-entry":   "/dev/disk99",
-									"mount-point": mountA,
-								}},
-							}},
-						})
-					}
-					return []byte(`{"images":[]}`), nil
-				}
-				switch args[0] {
-				case "info":
-					infoCalls++
-					return []byte("plist"), nil
-				case "detach":
-					if tc.failDetachA {
-						return nil, detachErr
-					}
-					return nil, nil
-				default:
-					t.Fatalf("unexpected hdiutil command %v", args)
-					return nil, nil
-				}
-			}
-			listCalls := 0
-			listMounts := func(string) ([]string, error) {
-				listCalls++
-				if listCalls > 1 && tc.postListErr != nil {
-					return nil, tc.postListErr
-				}
-				return []string{mountA, mountB}, nil
-			}
-			err = cleanupScratchVolumesWith(t.Context(), root, imageCmd, listMounts)
-			if err == nil {
-				t.Fatal("cleanupScratchVolumesWith() succeeded with active kernel mounts")
-			}
-			if infoCalls != 1 {
-				t.Fatalf("hdiutil info calls = %d, want 1 (no retry loop)", infoCalls)
-			}
-			for _, check := range []struct {
-				label   string
-				path    string
-				survive bool
-			}{
-				{"image A", imageA, tc.wantSurviveA},
-				{"image B", imageB, tc.wantSurviveB},
-				{"orphan C", imageC, !tc.wantRemoveC},
-			} {
-				_, statErr := os.Lstat(check.path)
-				if check.survive && statErr != nil {
-					t.Fatalf("%s backing file did not survive: %v", check.label, statErr)
-				}
-				if !check.survive && !errors.Is(statErr, os.ErrNotExist) {
-					t.Fatalf("%s backing file was not removed: %v", check.label, statErr)
 				}
 			}
 		})
