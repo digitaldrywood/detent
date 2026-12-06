@@ -25,12 +25,16 @@ export interface TimelineCards {
 }
 
 /** Durable action decisions recorded by the Hub across the loaded transcript. */
-export function readActionResults(messages: readonly Message[]): ReadonlyMap<string, DurableActionStatus> {
+export function readActionResults(
+  messages: readonly { readonly delivery?: unknown; readonly data?: unknown }[],
+): ReadonlyMap<string, DurableActionStatus> {
   const results = new Map<string, DurableActionStatus>();
   for (const message of messages) {
-    const id = message.data.operator_action_result;
+    if (typeof message.data !== "object" || message.data === null) continue;
+    const data = message.data as Record<string, unknown>;
+    const id = data.operator_action_result;
     if (typeof id !== "string" || id === "") continue;
-    const rawStatus = message.data.operator_action_status;
+    const rawStatus = data.operator_action_status;
     if (rawStatus === "rejected" || rawStatus === "cancelled" || message.delivery === "rejected") {
       results.set(id, "cancelled");
     } else if (rawStatus === "succeeded" || rawStatus === "completed" || (rawStatus === undefined && message.delivery === "completed")) {

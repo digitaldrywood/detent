@@ -1,10 +1,16 @@
 import React from "react";
 import { Button } from "../../components/ui/button.tsx";
-import type { DurableActionStatus } from "../adapters/timelineEntries.ts";
+import { readActionResults, type DurableActionStatus } from "../adapters/timelineEntries.ts";
 import { useClient } from "../client.ts";
 import { issueSplitParent, OperatorActionPreview } from "./OperatorActionPreview.tsx";
 
 type ActionCardStatus = "proposed" | "running" | "cancelling" | "completed" | "cancelled" | "failed";
+
+function proposalActionId(action: Record<string, unknown>): string {
+  if (typeof action.request_id === "string" && action.request_id !== "") return action.request_id;
+  if (typeof action.id === "string" && action.id !== "") return action.id;
+  return "";
+}
 
 function proposalDurableStatus(
   durableStatus: DurableActionStatus | undefined,
@@ -17,6 +23,45 @@ function proposalDurableStatus(
   return undefined;
 }
 
+function isTerminalDurableStatus(
+  status: DurableActionStatus | undefined,
+): status is "completed" | "cancelled" | "failed" {
+  return status === "completed" || status === "cancelled" || status === "failed";
+}
+
+function shouldReconcileFailure(status: number | null): boolean {
+  return status === null || status === 408 || status === 409 || status >= 500;
+}
+
+async function readDurableActionStatus(
+  conversationPath: string,
+  actionId: string,
+  signal: AbortSignal,
+): Promise<DurableActionStatus | undefined> {
+  if (actionId === "") return undefined;
+  try {
+    const response = await fetch(conversationPath, {
+      method: "GET",
+      credentials: "same-origin",
+      headers: { Accept: "application/json" },
+      signal,
+    });
+    if (!response.ok || typeof response.json !== "function") return undefined;
+    const snapshot: unknown = await response.json().catch(() => null);
+    if (
+      typeof snapshot !== "object" ||
+      snapshot === null ||
+      !("messages" in snapshot) ||
+      !Array.isArray(snapshot.messages)
+    ) {
+      return undefined;
+    }
+    return readActionResults(snapshot.messages).get(actionId);
+  } catch {
+    return undefined;
+  }
+}
+
 export function InlineActionCard({ proposal, text, durableStatus }: {
   proposal: { readonly action: Record<string, unknown>; readonly conversation_id: string };
   text: string;
@@ -24,37 +69,85 @@ export function InlineActionCard({ proposal, text, durableStatus }: {
 }): React.ReactElement {
   const client = useClient();
   const [localStatus, setLocalStatus] = React.useState<ActionCardStatus>("proposed");
+  const [reconciled, setReconciled] = React.useState<{
+    readonly key: string;
+    readonly status: DurableActionStatus;
+  } | null>(null);
   const [error, setError] = React.useState("");
   const submitting = React.useRef(false);
+  const abortRef = React.useRef<AbortController | null>(null);
+
+  React.useEffect(() => () => {
+    abortRef.current?.abort();
+  }, []);
+
+  const actionId = proposalActionId(proposal.action);
+  const reconcileKey = `${proposal.conversation_id}:${actionId}`;
   const resolvedDurable = proposalDurableStatus(durableStatus, proposal.action);
-  const status: ActionCardStatus = resolvedDurable ?? localStatus;
+  const reconciledDurable = reconciled !== null && reconciled.key === reconcileKey ? reconciled.status : undefined;
+  const status: ActionCardStatus = isTerminalDurableStatus(resolvedDurable)
+    ? resolvedDurable
+    : isTerminalDurableStatus(reconciledDurable)
+      ? reconciledDurable
+      : resolvedDurable ?? reconciledDurable ?? localStatus;
   const submitDecision = React.useCallback(async (decision: "approve" | "cancel") => {
     if (submitting.current || status !== "proposed") return;
     submitting.current = true;
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
     setError("");
     setLocalStatus(decision === "cancel" ? "cancelling" : "running");
+    const conversationPath = `${client.bootstrap.api_base}/projects/${encodeURIComponent(String(proposal.action.project_id))}/conversations/${encodeURIComponent(proposal.conversation_id)}`;
     try {
-      const payload = {
-        ...proposal.action,
-        status: decision === "cancel" ? "rejected" : "approved",
-      };
-      const response = await fetch(`${client.bootstrap.api_base}/projects/${encodeURIComponent(String(proposal.action.project_id))}/conversations/${encodeURIComponent(proposal.conversation_id)}/actions`, {
-        method: "POST", credentials: "same-origin",
-        headers: { "Content-Type": "application/json", "X-CSRF-Token": client.bootstrap.csrf_token },
-        body: JSON.stringify(payload),
-      });
-      if (!response.ok) {
-        const failure: unknown = await response.json().catch(() => null);
-        const message = typeof failure === "object" && failure !== null && "message" in failure && typeof failure.message === "string"
-          ? failure.message : decision === "cancel" ? "The proposal could not be cancelled" : "The change could not be applied";
-        throw new Error(`${message} (${response.status}).`);
+      let failureStatus: number | null = null;
+      let failureMessage = "";
+      try {
+        const payload = {
+          ...proposal.action,
+          status: decision === "cancel" ? "rejected" : "approved",
+        };
+        const response = await fetch(`${conversationPath}/actions`, {
+          method: "POST", credentials: "same-origin",
+          headers: { "Content-Type": "application/json", "X-CSRF-Token": client.bootstrap.csrf_token },
+          body: JSON.stringify(payload),
+          signal: controller.signal,
+        });
+        if (!response.ok) {
+          failureStatus = response.status;
+          const failure: unknown = typeof response.json === "function" ? await response.json().catch(() => null) : null;
+          const message = typeof failure === "object" && failure !== null && "message" in failure && typeof failure.message === "string"
+            ? failure.message : decision === "cancel" ? "The proposal could not be cancelled" : "The change could not be applied";
+          failureMessage = `${message} (${response.status}).`;
+        } else {
+          if (!controller.signal.aborted) {
+            setLocalStatus(decision === "cancel" ? "cancelled" : "completed");
+          }
+          return;
+        }
+      } catch (failure) {
+        if (controller.signal.aborted) return;
+        failureMessage = failure instanceof Error ? failure.message : decision === "cancel" ? "The proposal could not be cancelled." : "The change could not be applied.";
       }
-      setLocalStatus(decision === "cancel" ? "cancelled" : "completed");
-    } catch (failure) {
-      setError(failure instanceof Error ? failure.message : decision === "cancel" ? "The proposal could not be cancelled." : "The change could not be applied.");
+      if (controller.signal.aborted) return;
+      if (shouldReconcileFailure(failureStatus)) {
+        const durable = await readDurableActionStatus(conversationPath, actionId, controller.signal);
+        if (controller.signal.aborted) return;
+        if (durable !== undefined) {
+          setReconciled({ key: reconcileKey, status: durable });
+          const matchedDecision = (decision === "approve" && durable === "completed") || (decision === "cancel" && durable === "cancelled");
+          setError(matchedDecision ? "" : failureMessage);
+          return;
+        }
+      }
+      setError(failureMessage);
       setLocalStatus("failed");
-    } finally { submitting.current = false; }
-  }, [client, proposal, status]);
+    } finally {
+      if (abortRef.current === controller) {
+        submitting.current = false;
+      }
+    }
+  }, [actionId, client, proposal, reconcileKey, status]);
   const argumentsValue = proposal.action.arguments;
   const children = typeof argumentsValue === "object" && argumentsValue !== null && "children" in argumentsValue ? argumentsValue.children : undefined;
   const change = typeof argumentsValue === "object" && argumentsValue !== null
