@@ -586,6 +586,36 @@ describe("runner rows", () => {
     expect(card.queryByText("Online")).toBeNull();
   });
 
+  it("shows Needs attention instead of Sleeping for an offline warm Sprite with an outstanding lease", () => {
+    const leasedWarmSprite = {
+      ...RUNNER,
+      id: "rnr_sprite_leased_warm",
+      display_name: "sprite-leased-warm",
+      state: "active",
+      health: "needs_attention",
+      connection_health: "offline",
+      leases: [
+        {
+          lease_id: "lease_sprite_active",
+          work_item_id: "wi_sprite_active",
+          title: "Active Sprite lease",
+          project_id: "prj_known",
+          expires_at: "2026-09-10T12:10:00Z",
+        },
+      ],
+      sprite: { name: "sprite-leased-warm", status: "warm", can_wake: true, wake_failed: false },
+    };
+
+    render(<RunnersList fleet={{ ...FLEET, runners: [leasedWarmSprite] }} projects={PROJECTS} />);
+
+    fireEvent.click(screen.getByRole("link", { name: "Needs attention 1" }));
+    const spritesSection = within(screen.getByTestId("fly-sprites-section"));
+    const card = within(spritesSection.getByTestId("host-card"));
+    expect(card.getByText("Needs attention")).toBeTruthy();
+    expect(card.getByRole("img", { name: "Needs attention" }).querySelector("span")?.className).toContain("bg-warning");
+    expect(card.queryByText("Sleeping")).toBeNull();
+  });
+
   it.each([
     {
       name: "signed-out provider check",

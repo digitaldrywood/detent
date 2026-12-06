@@ -32,7 +32,13 @@ export function HostCard({ runner, now, projects = [], spriteMember, onOpen, onR
     Boolean(runner.claim_refusal_reason) ||
     Boolean(runner.problems?.length) ||
     runnerUpdateFailed(runner);
-  const spriteDot = spriteBadge && ((spriteMember && spriteMemberNeedsAttention(spriteMember)) || !runnerHasWarning)
+  const spriteDot = spriteBadge && (
+    (spriteMember && spriteMemberNeedsAttention(spriteMember)) ||
+    spriteBadge.label === "Needs attention" ||
+    spriteBadge.label === "Awaiting login" ||
+    spriteBadge.variant === "error" ||
+    !runnerHasWarning
+  )
     ? { label: spriteBadge.label, tone: spriteBadgeDotTone(spriteBadge.variant) }
     : undefined;
   const allocatedProject = spriteMember?.allocation_project_id
