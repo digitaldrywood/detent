@@ -385,6 +385,59 @@ func TestCloudModelSelectionLegacyReadAndStrictMutation(t *testing.T) {
 		}
 	})
 
+	t.Run("project re-enabling disabled legacy org with empty stages loads through runner and resolves code to sol at high", func(t *testing.T) {
+		reenableHub := hubfixture.NewHostedSecurity(t)
+		reenableOwner := reenableHub.User(t, "owner", "owner", "owner@example.test", "", "")
+		reenableContent := eventstore.NewContent(reenableHub.Config.RunDetails)
+		orgDisabledReceipt, err := reenableContent.PrepareReceipt(t.Context(), eventstore.Receipt{OrganizationID: reenableHub.Primary}, []byte(`{"enabled":false,"default_level":"normal","stages":{}}`))
+		if err != nil {
+			t.Fatalf("PrepareReceipt(org disabled empty stages) error = %v", err)
+		}
+		projectEnableReceipt, err := reenableContent.PrepareReceipt(t.Context(), eventstore.Receipt{OrganizationID: reenableHub.Primary}, []byte(`{"enabled":true}`))
+		if err != nil {
+			t.Fatalf("PrepareReceipt(project enabled) error = %v", err)
+		}
+		if err := reenableHub.Repository.WriteTenant(t.Context(), reenableHub.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+			if err := w.SetOrganizationModels(t.Context(), policystore.OrganizationModels{
+				OrganizationID: reenableHub.Primary,
+				Revision:       1,
+				Payload:        eventstore.Reference(orgDisabledReceipt.PayloadObjectKey, orgDisabledReceipt.PayloadSHA256, orgDisabledReceipt.PayloadBytes, orgDisabledReceipt.PayloadContentBytes),
+			}, 0); err != nil {
+				return err
+			}
+			rec, err := w.ProjectRecord(t.Context(), reenableHub.Project)
+			if err != nil {
+				return err
+			}
+			rec.Settings.ModelKey = projectEnableReceipt.PayloadObjectKey
+			rec.Settings.ModelSHA256 = projectEnableReceipt.PayloadSHA256
+			rec.Settings.ModelBytes = projectEnableReceipt.PayloadBytes
+			rec.Settings.ModelContentBytes = projectEnableReceipt.PayloadContentBytes
+			return w.UpdateProjectModel(t.Context(), rec.Settings)
+		}); err != nil {
+			t.Fatalf("seed disabled org empty stages and re-enabled project: %v", err)
+		}
+		var delivered struct {
+			ModelSelection config.ModelSelection `json:"model_selection"`
+		}
+		res := reenableHub.Request(t, reenableOwner, http.MethodGet, reenableHub.Base, nil)
+		hubfixture.RequireStatus(t, res, http.StatusOK)
+		hubfixture.Decode(t, res, &delivered)
+
+		resolved := loadRunnerWorkflow(t, delivered.ModelSelection)
+		sel := agentselect.Resolve(t.Context(), agentselect.ResolveRequest[struct{}]{
+			Role:          "code",
+			Config:        resolved.Config,
+			BackendConfig: resolved.Config.Agents.Backends[0],
+		})
+		if sel.Err != nil {
+			t.Fatalf("agentselect.Resolve(code) error = %v", sel.Err)
+		}
+		if sel.Model != "gpt-6.1-sol" || sel.Effort != "high" {
+			t.Fatalf("re-enabled project Code selection = %q/%q, want gpt-6.1-sol/high", sel.Model, sel.Effort)
+		}
+	})
+
 	t.Run("project review backend-only override against org defaults preserves inherited normal model and effort", func(t *testing.T) {
 		reviewHub := hubfixture.NewHostedSecurity(t)
 		reviewOwner := reviewHub.User(t, "owner", "owner", "owner@example.test", "", "")
