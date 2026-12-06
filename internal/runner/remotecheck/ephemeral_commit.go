@@ -78,6 +78,18 @@ func CreateEphemeralCommit(ctx context.Context, workspacePath string) (snap Snap
 	return SnapshotCommit{HeadSHA: commitSHA, BaseSHA: baseSHA, Dirty: true}, nil
 }
 
+func ResolveTreeSHA(ctx context.Context, workspacePath, commitSHA string) (string, error) {
+	sha := strings.TrimSpace(commitSHA)
+	if sha == "" || strings.HasPrefix(sha, "-") {
+		return "", fmt.Errorf("resolve tree: invalid commit %q", sha)
+	}
+	treeSHA, err := runGit(ctx, workspacePath, nil, "rev-parse", "--verify", sha+"^{tree}")
+	if err != nil {
+		return "", fmt.Errorf("resolve tree for %s: %w", sha, err)
+	}
+	return strings.TrimSpace(treeSHA), nil
+}
+
 func PushScratchRef(ctx context.Context, workspacePath, remote, sha, ref string) error {
 	if strings.TrimSpace(remote) == "" {
 		remote = "origin"
