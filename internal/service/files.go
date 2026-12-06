@@ -29,15 +29,8 @@ func writeDefinition(definition Definition) error {
 		if path == "" {
 			continue
 		}
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-			return fmt.Errorf("create service log directory: %w", err)
-		}
-		file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
-		if err != nil {
-			return fmt.Errorf("create service log: %w", err)
-		}
-		if err := file.Close(); err != nil {
-			return fmt.Errorf("close service log: %w", err)
+		if err := ensureRegularServiceLog(path); err != nil {
+			return err
 		}
 	}
 	if err := os.MkdirAll(filepath.Dir(definition.Path), 0o755); err != nil {
@@ -52,6 +45,33 @@ func writeDefinition(definition Definition) error {
 	}
 	if err := file.Close(); err != nil {
 		return errors.Join(fmt.Errorf("close service definition: %w", err), os.Remove(definition.Path))
+	}
+	return nil
+}
+
+func ensureRegularServiceLog(path string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return fmt.Errorf("create service log directory: %w", err)
+	}
+	before, err := os.Lstat(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("inspect service log: %w", err)
+	}
+	if before != nil && !before.Mode().IsRegular() {
+		return fmt.Errorf("create service log: %s is not a regular file", filepath.Base(path))
+	}
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+	if err != nil {
+		return fmt.Errorf("create service log: %w", err)
+	}
+	opened, statErr := file.Stat()
+	after, lstatErr := os.Lstat(path)
+	closeErr := file.Close()
+	if err := errors.Join(statErr, lstatErr, closeErr); err != nil {
+		return fmt.Errorf("verify service log: %w", err)
+	}
+	if !opened.Mode().IsRegular() || !after.Mode().IsRegular() || !os.SameFile(opened, after) || (before != nil && !os.SameFile(before, opened)) {
+		return fmt.Errorf("create service log: %s changed during open", filepath.Base(path))
 	}
 	return nil
 }

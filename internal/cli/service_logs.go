@@ -8,20 +8,43 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/service"
 )
 
-const serviceLogRetentionInterval = time.Second
+const (
+	serviceLogRetentionInterval     = time.Second
+	serviceLogExcessBackupPassLimit = 64
+)
 
 type serviceLog struct {
 	path   string
 	stream *os.File
 }
 
+func startBootServiceLogRetention(ctx context.Context, cfg BootConfig) func() {
+	manager := cfg.serviceManager
+	if !cfg.serviceManagerSet {
+		manager = service.ManagerFromProcessEnvironment(runtime.GOOS, os.LookupEnv)
+	}
+	stdout, stderr := cfg.serviceStdout, cfg.serviceStderr
+	if stdout == nil {
+		stdout = os.Stdout
+	}
+	if stderr == nil {
+		stderr = os.Stderr
+	}
+	return startServiceLogRetention(ctx, string(manager), cfg.Global.Path, runtimeLogRotation(cfg.Runtime), stdout, stderr)
+}
+
 func startServiceLogRetention(ctx context.Context, manager, configPath string, rotation logRotation, stdout, stderr *os.File) func() {
 	if manager != string(service.ManagerLaunchd) && manager != string(service.ManagerSystemd) && manager != string(service.ManagerScheduledTask) {
+		return func() {}
+	}
+	if strings.TrimSpace(configPath) == "" {
 		return func() {}
 	}
 	if rotation.MaxSizeBytes <= 0 {
@@ -83,8 +106,12 @@ func (log serviceLog) retainWithCopy(rotation logRotation, copySnapshot func(io.
 	if err != nil {
 		return err
 	}
-	if !info.Mode().IsRegular() || !os.SameFile(info, streamInfo) || info.Size() <= rotation.MaxSizeBytes {
+	if !info.Mode().IsRegular() || !os.SameFile(info, streamInfo) {
 		return nil
+	}
+	pruneErr := pruneExcessLogBackups(log.path, rotation.MaxBackups)
+	if info.Size() <= rotation.MaxSizeBytes {
+		return pruneErr
 	}
 	source, err := os.Open(log.path)
 	if err != nil {
@@ -118,9 +145,37 @@ func (log serviceLog) retainWithCopy(rotation logRotation, copySnapshot func(io.
 		return err
 	}
 	if err := os.Rename(backup.Name(), rotatedLogPath(log.path, 1)); err != nil {
-		return err
+		return errors.Join(pruneErr, err)
 	}
-	return log.stream.Truncate(0)
+	if err := log.stream.Truncate(0); err != nil {
+		return errors.Join(pruneErr, err)
+	}
+	if _, err := log.stream.Seek(0, io.SeekStart); err != nil {
+		return errors.Join(pruneErr, err)
+	}
+	return pruneErr
+}
+
+func pruneExcessLogBackups(path string, maxBackups int) error {
+	var pruneErr error
+	for step := 1; step <= serviceLogExcessBackupPassLimit; step++ {
+		backupPath := rotatedLogPath(path, maxBackups+step)
+		info, err := os.Lstat(backupPath)
+		if errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		if err != nil {
+			pruneErr = errors.Join(pruneErr, err)
+			continue
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		if err := os.Remove(backupPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			pruneErr = errors.Join(pruneErr, err)
+		}
+	}
+	return pruneErr
 }
 
 func openScheduledTaskLogs(configPath string) (*os.File, *os.File, error) {
@@ -128,13 +183,39 @@ func openScheduledTaskLogs(configPath string) (*os.File, *os.File, error) {
 	if err := os.MkdirAll(filepath.Dir(outPath), 0o700); err != nil {
 		return nil, nil, fmt.Errorf("create service log directory: %w", err)
 	}
-	stdout, err := os.OpenFile(outPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	stdout, err := openRegularServiceLog(outPath)
 	if err != nil {
 		return nil, nil, fmt.Errorf("open service stdout: %w", err)
 	}
-	stderr, err := os.OpenFile(errPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	stderr, err := openRegularServiceLog(errPath)
 	if err != nil {
 		return nil, nil, errors.Join(fmt.Errorf("open service stderr: %w", err), stdout.Close())
 	}
 	return stdout, stderr, nil
+}
+
+func openRegularServiceLog(path string) (*os.File, error) {
+	before, err := os.Lstat(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	if before != nil && !before.Mode().IsRegular() {
+		return nil, fmt.Errorf("service log %s is not a regular file", filepath.Base(path))
+	}
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	opened, err := file.Stat()
+	if err != nil {
+		return nil, errors.Join(err, file.Close())
+	}
+	after, err := os.Lstat(path)
+	if err != nil {
+		return nil, errors.Join(err, file.Close())
+	}
+	if !opened.Mode().IsRegular() || !after.Mode().IsRegular() || !os.SameFile(opened, after) || (before != nil && !os.SameFile(before, opened)) {
+		return nil, errors.Join(fmt.Errorf("service log %s changed during open", filepath.Base(path)), file.Close())
+	}
+	return file, nil
 }
