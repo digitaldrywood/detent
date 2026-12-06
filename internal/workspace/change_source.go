@@ -249,14 +249,6 @@ func (l *LocalGit) prepareChangeSourceWorktree(ctx context.Context, info Info, i
 	return false, err
 }
 
-func (l *LocalGit) headIntegrated(ctx context.Context, path string, issue Issue, head string) bool {
-	base, err := l.localProgressBase(ctx, path, issue)
-	if err != nil {
-		return false
-	}
-	return headIntegratedWithBase(ctx, path, base, head)
-}
-
 func headIntegratedWithBase(ctx context.Context, path, base, head string) bool {
 	if !validLandingHead(base) {
 		return false
