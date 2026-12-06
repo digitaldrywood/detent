@@ -44,7 +44,6 @@ type providerAvailabilityState struct {
 type providerModelCatalog struct {
 	identity   string
 	models     []AgentModel
-	err        error
 	observedAt time.Time
 }
 
@@ -249,9 +248,13 @@ func (u *ProviderUsage) PollProvider(ctx context.Context, cfg config.AgentBacken
 	var catalogErr error
 	if catalogProvider, ok := backend.(AgentModelCatalogProvider); ok {
 		models, err := catalogProvider.ListModels(ctx, AgentProcessRequest{})
-		u.ObserveModels(cfg.ID, config.ProviderIdentity(cfg), models, err, now)
 		if err != nil {
+			if isProviderAuthRequiredError(err) {
+				return err
+			}
 			catalogErr = err
+		} else {
+			u.ObserveModels(cfg.ID, config.ProviderIdentity(cfg), models, now)
 		}
 	}
 	if supportsCapacityRead(cfg, backend) {
@@ -286,7 +289,7 @@ func (u *ProviderUsage) PollProvider(ctx context.Context, cfg config.AgentBacken
 	return catalogErr
 }
 
-func (u *ProviderUsage) ObserveModels(backend, identity string, models []AgentModel, err error, observedAt time.Time) {
+func (u *ProviderUsage) ObserveModels(backend, identity string, models []AgentModel, observedAt time.Time) {
 	if u == nil || backend == "" {
 		return
 	}
@@ -295,11 +298,7 @@ func (u *ProviderUsage) ObserveModels(backend, identity string, models []AgentMo
 	if u.modelCatalogs == nil {
 		u.modelCatalogs = make(map[string]providerModelCatalog)
 	}
-	prior, exists := u.modelCatalogs[backend]
-	if !exists && len(u.modelCatalogs) >= 32 {
-		return
-	}
-	if err != nil && exists && prior.identity == identity && prior.err == nil {
+	if _, exists := u.modelCatalogs[backend]; !exists && len(u.modelCatalogs) >= 32 {
 		return
 	}
 	if !observedAt.IsZero() {
@@ -308,28 +307,44 @@ func (u *ProviderUsage) ObserveModels(backend, identity string, models []AgentMo
 	u.modelCatalogs[backend] = providerModelCatalog{
 		identity:   identity,
 		models:     slices.Clone(models),
-		err:        err,
 		observedAt: observedAt,
 	}
 }
 
-func (u *ProviderUsage) ModelCatalog(backend, identity string) ([]AgentModel, error, bool) {
+func (u *ProviderUsage) ModelCatalog(backend, identity string) ([]AgentModel, bool) {
 	if u == nil || backend == "" {
-		return nil, nil, false
+		return nil, false
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	entry, ok := u.modelCatalogs[backend]
 	if !ok || entry.identity != identity {
-		return nil, nil, false
+		return nil, false
 	}
-	return slices.Clone(entry.models), entry.err, true
+	return slices.Clone(entry.models), true
+}
+
+func isProviderAuthRequiredError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrSubscriptionAuthRequired) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "authentication is required") ||
+		strings.Contains(lower, "auth required") ||
+		strings.Contains(lower, "not authenticated") ||
+		strings.Contains(lower, "login required") ||
+		strings.Contains(lower, "sign in required")
 }
 
 func SafeProviderErrorClass(err error) string {
 	switch {
 	case err == nil:
 		return ""
+	case isProviderAuthRequiredError(err):
+		return "auth_required"
 	case errors.Is(err, context.DeadlineExceeded):
 		return "timeout"
 	case errors.Is(err, context.Canceled):

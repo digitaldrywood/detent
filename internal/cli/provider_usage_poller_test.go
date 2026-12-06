@@ -247,14 +247,17 @@ func TestProviderUsagePoller(t *testing.T) {
 						Backends: []workflowconfig.AgentBackend{
 							{ID: "missing-cli", Kind: workflowconfig.AgentBackendAntigravity},
 							{ID: "unauth-claude", Kind: workflowconfig.AgentBackendClaudeCode},
+							{ID: "unauth-codex", Kind: workflowconfig.AgentBackendCodex},
 							{ID: "codex", Kind: workflowconfig.AgentBackendCodex},
 						},
 					},
 				},
 			}
 			usage := &runner.ProviderUsage{}
+			var unauthCodexReadCalls atomic.Int32
+			var logMu sync.Mutex
 			var logs bytes.Buffer
-			logger := slog.New(slog.NewTextHandler(&logs, nil))
+			logger := slog.New(slog.NewTextHandler(&lockedWriter{mu: &logMu, w: &logs}, nil))
 
 			pollerCtx, cancel := context.WithCancel(t.Context())
 			done := make(chan struct{})
@@ -274,6 +277,17 @@ func TestProviderUsagePoller(t *testing.T) {
 							return fakePollerAccountBackend{
 								info: func(context.Context, runner.AgentProcessRequest) (runner.AgentAccountInfo, error) {
 									return runner.AgentAccountInfo{Billing: "unknown", AccountKnown: true}, nil
+								},
+							}, nil
+						case "unauth-codex":
+							return fakePollerCatalogAndCapacityBackend{
+								account: "unauth-codex-home",
+								list: func(context.Context, runner.AgentProcessRequest) ([]runner.AgentModel, error) {
+									return nil, codex.ErrSubscriptionAuthRequired
+								},
+								read: func(context.Context) (runner.CapacityObservation, error) {
+									unauthCodexReadCalls.Add(1)
+									return runner.CapacityObservation{}, nil
 								},
 							}, nil
 						case "codex":
@@ -309,8 +323,17 @@ func TestProviderUsagePoller(t *testing.T) {
 			if unauth := usage.Snapshot("unauth-claude"); unauth.Availability != "" || unauth.AccountLabel != "" {
 				t.Fatalf("unauth-claude snapshot = %+v", unauth)
 			}
-			if !strings.Contains(logs.String(), "missing-cli") {
-				t.Fatalf("expected warning log for missing-cli, got %q", logs.String())
+			if got := unauthCodexReadCalls.Load(); got != 0 {
+				t.Fatalf("unauth-codex ReadCapacity calls = %d, want 0", got)
+			}
+			logMu.Lock()
+			logged := logs.String()
+			logMu.Unlock()
+			if !strings.Contains(logged, "missing-cli") {
+				t.Fatalf("expected warning log for missing-cli, got %q", logged)
+			}
+			if !strings.Contains(logged, "backend=unauth-codex") || !strings.Contains(logged, "error=auth_required") {
+				t.Fatalf("expected auth_required warning for unauth-codex, got %q", logged)
 			}
 
 			cancel()
@@ -466,8 +489,16 @@ func TestProviderUsagePoller(t *testing.T) {
 					jitter:        func(d time.Duration) time.Duration { return d },
 					logger:        logger,
 					buildBackend: func(backend workflowconfig.AgentBackend) (runner.AgentBackend, error) {
-						return fakePollerCapacityBackend{
+						return fakePollerCatalogAndCapacityBackend{
 							account: "codex-home",
+							list: func(context.Context, runner.AgentProcessRequest) ([]runner.AgentModel, error) {
+								return nil, &codex.ResponseError{
+									Request: "model/list",
+									Code:    -32000,
+									Message: "unauthorized: " + secret,
+									Body:    `{"authorization":"Bearer ` + secret + `"}`,
+								}
+							},
 							read: func(context.Context) (runner.CapacityObservation, error) {
 								return runner.CapacityObservation{}, &codex.ResponseError{
 									Request: "account/rateLimits/read",
@@ -482,6 +513,15 @@ func TestProviderUsagePoller(t *testing.T) {
 			}()
 
 			synctest.Wait()
+
+			source := runnerProviderReportsWithProbes(t.Context(), func() globalconfig.Config { return cfg }, "example-runner", time.Now, providerReportProbes{
+				models: cachedProviderModels(usage),
+			}, usage)
+			reports, err := source()
+			if err != nil || len(reports) != 1 {
+				t.Fatalf("source() after ListModels ResponseError = (%+v, %v), want 1 non-failing report", reports, err)
+			}
+
 			cancel()
 			<-done
 
@@ -497,7 +537,7 @@ func TestProviderUsagePoller(t *testing.T) {
 		})
 	})
 
-	t.Run("cached catalog keeps heartbeat non-blocking while ListModels is held open and preserves ErrCatalogUnavailable", func(t *testing.T) {
+	t.Run("cached catalog keeps heartbeat non-blocking and preserves live capacity when ListModels fails", func(t *testing.T) {
 		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
 			cfg := globalconfig.Config{
@@ -540,7 +580,7 @@ func TestProviderUsagePoller(t *testing.T) {
 									return nil, ctx.Err()
 								}
 								if failCatalog.Load() {
-									return nil, errors.New("codex auth required")
+									return nil, errors.New("temporary catalog rpc error")
 								}
 								return []runner.AgentModel{{ID: "gpt-discovered", Model: "gpt-discovered"}}, nil
 							},
@@ -570,11 +610,16 @@ func TestProviderUsagePoller(t *testing.T) {
 				t.Fatalf("while catalog probe held open, source() = (%+v, %v), want immediate report", reports, err)
 			}
 
-			// Release the first probe (which fails): cached error must surface providercapacity.ErrCatalogUnavailable.
+			// Release the first probe (ListModels fails transiently, ReadCapacity succeeds at 18%):
+			// heartbeats must stay non-failing and carry the valid 18% idle capacity observation.
 			close(releaseCatalog)
 			synctest.Wait()
-			if reports, err := source(); !errors.Is(err, providercapacity.ErrCatalogUnavailable) || len(reports) != 0 {
-				t.Fatalf("after failed catalog probe, source() = (%+v, %v), want ErrCatalogUnavailable", reports, err)
+			reports, err = source()
+			if err != nil || len(reports) != 1 {
+				t.Fatalf("after failed catalog probe with valid capacity, source() = (%+v, %v), want 1 non-failing report", reports, err)
+			}
+			if reports[0].Availability != "available" || firstPercent(reports[0].UsageWindows) != 18 {
+				t.Fatalf("after failed catalog probe, report = %+v, want available with 18%% usage", reports[0])
 			}
 
 			// Next hourly poll succeeds: discovered model and live availability flow into heartbeats.
@@ -597,176 +642,218 @@ func TestProviderUsagePoller(t *testing.T) {
 
 func TestTokenAuthenticatedRemoteRunnerPollsAndDeliversNonBlockingHeartbeat(t *testing.T) {
 	t.Setenv("DETENT_TEST_TOKEN_POLL_TOKEN", "worker-token")
-	root := t.TempDir()
-	workflowPath := filepath.Join(root, "WORKFLOW.md")
-	if err := os.WriteFile(workflowPath, []byte("---\nagent:\n  backends:\n    - id: codex\n      kind: codex\ntracker:\n  kind: hub_native\n  repository: owner/repository\n---\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	const secret = "sentinel-token-runner-catalog-secret-778899"
 
-	var hbMu sync.Mutex
-	var received [][]providercapacity.Report
-	hbReceived := make(chan struct{}, 8)
-	hubServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch {
-		case r.URL.Path == "/api/v2/capabilities":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"protocol_majors":       []int{2},
-				"event_schema_versions": []int{1},
-				"features":              []string{"native_issues", "scoped_collaboration", "repository_policy", tracker.NativeProviderCapacityCapability},
-			})
-		case r.URL.Path == "/api/v2/organizations/org_test/projects/prj_test":
-			_ = json.NewEncoder(w).Encode(tracker.NativeProject{Profile: "native"})
-		case strings.HasSuffix(r.URL.Path, "/heartbeat"), strings.HasSuffix(r.URL.Path, "/machines/register"):
-			var body struct {
-				ProviderReports []providercapacity.Report `json:"provider_reports"`
+	for _, tc := range []struct {
+		name        string
+		failCatalog bool
+	}{
+		{name: "catalog succeeds", failCatalog: false},
+		{name: "catalog response error keeps heartbeat healthy and redacted", failCatalog: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logMu sync.Mutex
+			var logBuf bytes.Buffer
+			prevLogger := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(&lockedWriter{mu: &logMu, w: &logBuf}, nil)))
+			t.Cleanup(func() { slog.SetDefault(prevLogger) })
+
+			root := t.TempDir()
+			workflowPath := filepath.Join(root, "WORKFLOW.md")
+			if err := os.WriteFile(workflowPath, []byte("---\nagent:\n  backends:\n    - id: codex\n      kind: codex\ntracker:\n  kind: hub_native\n  repository: owner/repository\n---\n"), 0o600); err != nil {
+				t.Fatal(err)
 			}
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-				t.Errorf("decode heartbeat: %v", err)
-			}
-			hbMu.Lock()
-			received = append(received, body.ProviderReports)
-			hbMu.Unlock()
-			select {
-			case hbReceived <- struct{}{}:
-			default:
-			}
-			_ = json.NewEncoder(w).Encode(map[string]any{})
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	t.Cleanup(hubServer.Close)
 
-	catalogStarted := make(chan struct{})
-	releaseCatalog := make(chan struct{})
-	pollDone := make(chan struct{})
-	var releaseOnce sync.Once
-	t.Cleanup(func() { releaseOnce.Do(func() { close(releaseCatalog) }) })
-
-	ticks := make(chan time.Time, 4)
-	controller := NewShutdownController()
-
-	cfg := BootConfig{
-		Mode:                  BootModeRunning,
-		Headless:              true,
-		Version:               "test",
-		Shutdown:              controller,
-		Runner:                &workflowStartupRunner{started: make(chan struct{}, 1)},
-		ConnectorFactory:      func(workflowconfig.Config) (connector.Connector, error) { return fakehub.New(fakehub.Config{}), nil },
-		remoteHeartbeatTicker: func(time.Duration) (<-chan time.Time, func()) { return ticks, func() {} },
-		providerPollBackend: func(backend workflowconfig.AgentBackend) (runner.AgentBackend, error) {
-			return fakePollerCatalogAndCapacityBackend{
-				account: "codex-home",
-				list: func(ctx context.Context, _ runner.AgentProcessRequest) ([]runner.AgentModel, error) {
+			var hbMu sync.Mutex
+			var received [][]providercapacity.Report
+			hbReceived := make(chan struct{}, 8)
+			hubServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.URL.Path == "/api/v2/capabilities":
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"protocol_majors":       []int{2},
+						"event_schema_versions": []int{1},
+						"features":              []string{"native_issues", "scoped_collaboration", "repository_policy", tracker.NativeProviderCapacityCapability},
+					})
+				case r.URL.Path == "/api/v2/organizations/org_test/projects/prj_test":
+					_ = json.NewEncoder(w).Encode(tracker.NativeProject{Profile: "native"})
+				case strings.HasSuffix(r.URL.Path, "/heartbeat"), strings.HasSuffix(r.URL.Path, "/machines/register"):
+					var body struct {
+						ProviderReports []providercapacity.Report `json:"provider_reports"`
+					}
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+						t.Errorf("decode heartbeat: %v", err)
+					}
+					hbMu.Lock()
+					received = append(received, body.ProviderReports)
+					hbMu.Unlock()
 					select {
-					case <-catalogStarted:
+					case hbReceived <- struct{}{}:
 					default:
-						close(catalogStarted)
 					}
-					select {
-					case <-releaseCatalog:
-					case <-ctx.Done():
-						return nil, ctx.Err()
-					}
-					return []runner.AgentModel{{ID: "gpt-token-runner", Model: "gpt-token-runner"}}, nil
-				},
-				read: func(context.Context) (runner.CapacityObservation, error) {
-					defer func() {
-						select {
-						case <-pollDone:
-						default:
-							close(pollDone)
-						}
-					}()
-					now := time.Now().UTC()
-					pct := 15.0
-					return runner.CapacityObservation{
-						Billing: "subscription",
-						RateLimits: &telemetry.RateLimits{
-							Primary: &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: &pct, ObservedAt: &now},
+					_ = json.NewEncoder(w).Encode(map[string]any{})
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			t.Cleanup(hubServer.Close)
+
+			catalogStarted := make(chan struct{})
+			releaseCatalog := make(chan struct{})
+			pollDone := make(chan struct{})
+			var releaseOnce sync.Once
+			t.Cleanup(func() { releaseOnce.Do(func() { close(releaseCatalog) }) })
+
+			ticks := make(chan time.Time, 4)
+			controller := NewShutdownController()
+
+			cfg := BootConfig{
+				Mode:                  BootModeRunning,
+				Headless:              true,
+				Version:               "test",
+				Shutdown:              controller,
+				Runner:                &workflowStartupRunner{started: make(chan struct{}, 1)},
+				ConnectorFactory:      func(workflowconfig.Config) (connector.Connector, error) { return fakehub.New(fakehub.Config{}), nil },
+				remoteHeartbeatTicker: func(time.Duration) (<-chan time.Time, func()) { return ticks, func() {} },
+				providerPollBackend: func(backend workflowconfig.AgentBackend) (runner.AgentBackend, error) {
+					return fakePollerCatalogAndCapacityBackend{
+						account: "codex-home",
+						list: func(ctx context.Context, _ runner.AgentProcessRequest) ([]runner.AgentModel, error) {
+							select {
+							case <-catalogStarted:
+							default:
+								close(catalogStarted)
+							}
+							select {
+							case <-releaseCatalog:
+							case <-ctx.Done():
+								return nil, ctx.Err()
+							}
+							if tc.failCatalog {
+								return nil, &codex.ResponseError{
+									Request: "model/list",
+									Code:    -32000,
+									Message: "unauthorized: " + secret,
+									Body:    `{"authorization":"Bearer ` + secret + `"}`,
+								}
+							}
+							return []runner.AgentModel{{ID: "gpt-token-runner", Model: "gpt-token-runner"}}, nil
+						},
+						read: func(context.Context) (runner.CapacityObservation, error) {
+							defer func() {
+								select {
+								case <-pollDone:
+								default:
+									close(pollDone)
+								}
+							}()
+							now := time.Now().UTC()
+							pct := 15.0
+							return runner.CapacityObservation{
+								Billing: "subscription",
+								RateLimits: &telemetry.RateLimits{
+									Primary: &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: &pct, ObservedAt: &now},
+								},
+							}, nil
 						},
 					}, nil
 				},
-			}, nil
-		},
-		Global: globalconfig.Config{
-			Path:   filepath.Join(root, "global.yaml"),
-			Global: globalconfig.Settings{MaxConcurrentAgents: 2},
-			Client: globalconfig.HubClient{
-				URL:                      hubServer.URL,
-				TokenEnvironment:         "DETENT_TEST_TOKEN_POLL_TOKEN",
-				OrganizationID:           "org_test",
-				NativeProjects:           map[string]string{"native": "prj_test"},
-				HeartbeatIntervalSeconds: 1,
-			},
-			Projects: []globalconfig.Project{{ID: "native", Workflow: workflowPath, Workdir: root, Weight: 1}},
-		},
-	}
-
-	ctx, cancel := context.WithCancel(t.Context())
-	done := make(chan error, 1)
-	go func() {
-		defer close(done)
-		done <- startRemoteRunner(ctx, cfg, func(ctx context.Context, g globalconfig.Config, version string, opts ...hubSchedulingOptions) (orchestrator.SchedulingSource, error) {
-			if len(opts) > 0 {
-				opts[0].workspaceSupport = testWorkspaceSupport
+				Global: globalconfig.Config{
+					Path:   filepath.Join(root, "global.yaml"),
+					Global: globalconfig.Settings{MaxConcurrentAgents: 2},
+					Client: globalconfig.HubClient{
+						URL:                      hubServer.URL,
+						TokenEnvironment:         "DETENT_TEST_TOKEN_POLL_TOKEN",
+						OrganizationID:           "org_test",
+						NativeProjects:           map[string]string{"native": "prj_test"},
+						HeartbeatIntervalSeconds: 1,
+					},
+					Projects: []globalconfig.Project{{ID: "native", Workflow: workflowPath, Workdir: root, Weight: 1}},
+				},
 			}
-			return newHubScheduling(ctx, g, version, opts...)
-		})
-	}()
-	t.Cleanup(func() {
-		releaseOnce.Do(func() { close(releaseCatalog) })
-		cancel()
-		<-done
-	})
 
-	// Wait for the startup poll to enter ListModels while held open on releaseCatalog.
-	select {
-	case <-catalogStarted:
-	case err := <-done:
-		t.Fatalf("startRemoteRunner exited before startup poll began: %v", err)
-	case <-ctx.Done():
-		t.Fatal("timed out waiting for startup catalog poll")
-	}
+			ctx, cancel := context.WithCancel(t.Context())
+			done := make(chan error, 1)
+			go func() {
+				defer close(done)
+				done <- startRemoteRunner(ctx, cfg, func(ctx context.Context, g globalconfig.Config, version string, opts ...hubSchedulingOptions) (orchestrator.SchedulingSource, error) {
+					if len(opts) > 0 {
+						opts[0].workspaceSupport = testWorkspaceSupport
+					}
+					return newHubScheduling(ctx, g, version, opts...)
+				})
+			}()
+			t.Cleanup(func() {
+				releaseOnce.Do(func() { close(releaseCatalog) })
+				cancel()
+				<-done
+			})
 
-	// Trigger a heartbeat while ListModels is still blocked; it must deliver without blocking.
-	ticks <- time.Now()
-	select {
-	case <-hbReceived:
-	case err := <-done:
-		t.Fatalf("startRemoteRunner exited before initial heartbeat: %v", err)
-	case <-ctx.Done():
-		t.Fatal("timed out waiting for non-blocking heartbeat")
-	}
+			select {
+			case <-catalogStarted:
+			case err := <-done:
+				t.Fatalf("startRemoteRunner exited before startup poll began: %v", err)
+			case <-ctx.Done():
+				t.Fatal("timed out waiting for startup catalog poll")
+			}
 
-	// Release ListModels, wait for startup poll to finish, and trigger another heartbeat.
-	releaseOnce.Do(func() { close(releaseCatalog) })
-	select {
-	case <-pollDone:
-	case <-ctx.Done():
-		t.Fatal("timed out waiting for startup poll completion")
-	}
+			ticks <- time.Now()
+			select {
+			case <-hbReceived:
+			case err := <-done:
+				t.Fatalf("startRemoteRunner exited before initial heartbeat: %v", err)
+			case <-ctx.Done():
+				t.Fatal("timed out waiting for non-blocking heartbeat")
+			}
 
-	testenv.WaitUntil(t, ctx, func() error {
-		select {
-		case ticks <- time.Now():
-		default:
-		}
-		hbMu.Lock()
-		defer hbMu.Unlock()
-		for _, batch := range received {
-			for _, report := range batch {
-				if report.Backend == "codex" && report.Availability == "available" && slices.Contains(report.Models, "gpt-token-runner") && len(report.UsageWindows) == 1 {
-					return nil
+			releaseOnce.Do(func() { close(releaseCatalog) })
+			select {
+			case <-pollDone:
+			case <-ctx.Done():
+				t.Fatal("timed out waiting for startup poll completion")
+			}
+
+			testenv.WaitUntil(t, ctx, func() error {
+				select {
+				case ticks <- time.Now():
+				default:
+				}
+				hbMu.Lock()
+				defer hbMu.Unlock()
+				for _, batch := range received {
+					for _, report := range batch {
+						if report.Backend != "codex" || report.Availability != "available" || len(report.UsageWindows) != 1 || firstPercent(report.UsageWindows) != 15 {
+							continue
+						}
+						if !tc.failCatalog && !slices.Contains(report.Models, "gpt-token-runner") {
+							continue
+						}
+						return nil
+					}
+				}
+				return errors.New("waiting for token-authenticated runner heartbeat with polled availability")
+			})
+
+			cancel()
+			<-done
+
+			if tc.failCatalog {
+				logMu.Lock()
+				logged := logBuf.String()
+				logMu.Unlock()
+				if strings.Contains(logged, "Hub runner heartbeat failed") {
+					t.Fatalf("catalog failure caused heartbeat failure log: %q", logged)
+				}
+				if strings.Contains(logged, secret) || strings.Contains(logged, "Bearer") {
+					t.Fatalf("logs leaked catalog ResponseError payload: %q", logged)
+				}
+				if !strings.Contains(logged, "backend=codex") || !strings.Contains(logged, "error=provider_rpc_error") {
+					t.Fatalf("logs missing safe poller classification: %q", logged)
 				}
 			}
-		}
-		return errors.New("waiting for token-authenticated runner heartbeat with polled availability and discovered model")
-	})
-
-	cancel()
-	<-done
+		})
+	}
 }
 
 type fakePollerCatalogAndCapacityBackend struct {
