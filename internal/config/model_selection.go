@@ -469,41 +469,12 @@ func flattenLegacyModelSelection(raw legacyModelSelection, base *legacyModelSele
 			}
 			return p
 		}
-		if base != nil && base.Stages != nil && len(base.Stages) == 0 {
-			lvlModel, lvlEffort := levelDef(defaultLevel)
-			if lvlModel == "" {
-				lvlModel = normalModel
-			}
-			stages := map[string]ModelSelectionStage{}
-			for _, name := range []string{"plan", "code", "rework", "merge", "validator", "routine", "security_audit"} {
-				var st ModelSelectionStage
-				if lvlModel != "" {
-					st.Model = new(lvlModel)
-				}
-				if lvlEffort != "" {
-					st.Effort = new(lvlEffort)
-				}
-				if st.Model != nil || st.Effort != nil {
-					stages[name] = st
-				}
-			}
-			if lvlEffort != "" {
-				stages["review"] = ModelSelectionStage{Effort: new(lvlEffort)}
-			}
-			for name, st := range raw.Stages {
-				stages[name] = flattenStage(name, st)
-			}
-			if len(stages) > 0 {
-				p.Stages = stages
-			}
-			return p
-		}
 		stages := map[string]ModelSelectionStage{}
 		lvlModel, lvlEffort := levelDef(defaultLevel)
 		if lvlModel == "" {
 			lvlModel = normalModel
 		}
-		for _, name := range []string{"code", "rework", "merge", "routine", "security_audit"} {
+		for _, name := range []string{"plan", "code", "rework", "merge", "validator", "routine", "security_audit"} {
 			var st ModelSelectionStage
 			if lvlModel != "" {
 				st.Model = new(lvlModel)
@@ -515,23 +486,7 @@ func flattenLegacyModelSelection(raw legacyModelSelection, base *legacyModelSele
 				stages[name] = st
 			}
 		}
-		for _, name := range []string{"plan", "validator"} {
-			var st ModelSelectionStage
-			if presetSolFirst {
-				if lvlModel != "" {
-					st.Model = new(lvlModel)
-				}
-				if lvlEffort != "" {
-					st.Effort = new(lvlEffort)
-				}
-			} else if complexModel != "" {
-				st.Model = new(complexModel)
-			}
-			if st.Model != nil || st.Effort != nil {
-				stages[name] = st
-			}
-		}
-		if presetSolFirst && lvlEffort != "" {
+		if lvlEffort != "" {
 			stages["review"] = ModelSelectionStage{Effort: new(lvlEffort)}
 		}
 		for name, st := range raw.Stages {

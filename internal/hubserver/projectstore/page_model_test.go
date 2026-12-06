@@ -71,6 +71,7 @@ func TestModelPartsRoundTripStageBackend(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
 		stagesPresent bool
+		extraParts    []ModelPart
 		wantPlanModel string
 		wantPlanEff   string
 	}{
@@ -83,8 +84,15 @@ func TestModelPartsRoundTripStageBackend(t *testing.T) {
 		{
 			name:          "omitted stages map",
 			stagesPresent: false,
-			wantPlanModel: "gpt-6-astra",
-			wantPlanEff:   "",
+			wantPlanModel: "gpt-6.1-sol",
+			wantPlanEff:   "high",
+		},
+		{
+			name:          "single code stage row",
+			stagesPresent: true,
+			extraParts:    []ModelPart{{Kind: "stage", Name: "code", IssueComplexity: new(true)}},
+			wantPlanModel: "gpt-6.1-sol",
+			wantPlanEff:   "high",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -92,6 +100,7 @@ func TestModelPartsRoundTripStageBackend(t *testing.T) {
 				{Kind: "model", Enabled: new(true), NormalModel: new("gpt-6.1-sol"), ComplexModel: new("gpt-6-astra"), DefaultLevel: new("normal"), LevelsPresent: true, StagesPresent: tc.stagesPresent},
 				{Kind: "level", Name: "normal", Model: new("normal"), Effort: new("high")},
 			}
+			zeroStageParts = append(zeroStageParts, tc.extraParts...)
 			got, err := ModelFromParts(zeroStageParts)
 			if err != nil {
 				t.Fatalf("ModelFromParts(zero-stage legacy) error = %v", err)
@@ -99,18 +108,13 @@ func TestModelPartsRoundTripStageBackend(t *testing.T) {
 			if problems := got.Validate(); len(problems) > 0 {
 				t.Fatalf("ModelFromParts(zero-stage legacy) invalid: %v", problems)
 			}
-			if got.Stages["code"].Model == nil || *got.Stages["code"].Model != "gpt-6.1-sol" || got.Stages["code"].Effort == nil || *got.Stages["code"].Effort != "high" {
-				t.Fatalf("zero-stage legacy code = %+v, want gpt-6.1-sol/high", got.Stages["code"])
-			}
-			if got.Stages["plan"].Model == nil || *got.Stages["plan"].Model != tc.wantPlanModel {
-				t.Fatalf("zero-stage legacy plan = %+v, want model %q", got.Stages["plan"], tc.wantPlanModel)
-			}
-			if tc.wantPlanEff == "" {
-				if got.Stages["plan"].Effort != nil {
-					t.Fatalf("zero-stage legacy plan effort = %q, want nil", *got.Stages["plan"].Effort)
+			for _, stageName := range []string{"code", "plan", "validator"} {
+				if got.Stages[stageName].Model == nil || *got.Stages[stageName].Model != tc.wantPlanModel {
+					t.Fatalf("legacy %s = %+v, want model %q", stageName, got.Stages[stageName], tc.wantPlanModel)
 				}
-			} else if got.Stages["plan"].Effort == nil || *got.Stages["plan"].Effort != tc.wantPlanEff {
-				t.Fatalf("zero-stage legacy plan effort = %+v, want %q", got.Stages["plan"].Effort, tc.wantPlanEff)
+				if got.Stages[stageName].Effort == nil || *got.Stages[stageName].Effort != tc.wantPlanEff {
+					t.Fatalf("legacy %s effort = %+v, want %q", stageName, got.Stages[stageName].Effort, tc.wantPlanEff)
+				}
 			}
 		})
 	}

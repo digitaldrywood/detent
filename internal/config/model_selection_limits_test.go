@@ -280,6 +280,30 @@ func TestModelSelectionLegacyJSONDecoding(t *testing.T) {
 		t.Fatalf("partial legacy review model unexpectedly set: %+v", partialDecoded.Stages["review"])
 	}
 
+	// Partial legacy stages map without preset preserves default_level on omitted plan and validator stages.
+	singleCodeLegacy := []byte(`{
+		"enabled": true,
+		"normal_model": "gpt-6.1-sol",
+		"complex_model": "gpt-6-astra",
+		"default_level": "normal",
+		"levels": {"normal": {"model": "normal", "effort": "high"}},
+		"stages": {
+			"code": {"issue_complexity": true}
+		}
+	}`)
+	singleCodeDecoded, err := UnmarshalStoredModelSelection(singleCodeLegacy)
+	if err != nil {
+		t.Fatalf("UnmarshalStoredModelSelection(singleCodeLegacy) error = %v", err)
+	}
+	for _, stageName := range []string{"code", "plan", "validator"} {
+		if got := selectionString(singleCodeDecoded.Stages[stageName].Model); got != "gpt-6.1-sol" {
+			t.Fatalf("single-code legacy %s model = %q, want %q", stageName, got, "gpt-6.1-sol")
+		}
+		if got := selectionString(singleCodeDecoded.Stages[stageName].Effort); got != "high" {
+			t.Fatalf("single-code legacy %s effort = %q, want %q", stageName, got, "high")
+		}
+	}
+
 	// Legacy empty stages map clears inherited stage overrides and materializes default_level defaults.
 	emptyStagesOverride, err := UnmarshalStoredModelSelectionWithBase([]byte(`{"default_level":"normal","stages":{}}`), []byte(legacyPayload))
 	if err != nil {

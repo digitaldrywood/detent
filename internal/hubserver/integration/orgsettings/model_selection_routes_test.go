@@ -332,99 +332,125 @@ func TestCloudModelSelectionLegacyReadAndStrictMutation(t *testing.T) {
 		}
 	})
 
-	t.Run("pre-upgrade project page with level rows and zero stage rows loads through runner and retains sol at high", func(t *testing.T) {
-		pageHub := hubfixture.NewHostedSecurity(t)
-		pageOwner := pageHub.User(t, "owner", "owner", "owner@example.test", "", "")
-		pageContent := eventstore.NewContent(pageHub.Config.RunDetails)
-		receipt, err := pageContent.PrepareReceipt(t.Context(), eventstore.Receipt{OrganizationID: pageHub.Primary}, []byte(`{"default_level":"normal","stages":{}}`))
-		if err != nil {
-			t.Fatalf("PrepareReceipt(empty-stages project) error = %v", err)
-		}
-		var updatedRec struct {
-			revision       int64
-			modelRevision  int64
-			orgRevision    int64
-			workflowSHA256 string
-			modelSHA256    string
-			policyID       string
-		}
-		if err := pageHub.Repository.WriteTenant(t.Context(), pageHub.Primary, corestore.Serving, func(w tenantstore.Writer) error {
-			rec, err := w.ProjectRecord(t.Context(), pageHub.Project)
+	for _, tc := range []struct {
+		name         string
+		seedCodeRow  bool
+		assertStages []string
+	}{
+		{
+			name:         "pre-upgrade project page with level rows and zero stage rows loads through runner and retains sol at high",
+			seedCodeRow:  false,
+			assertStages: []string{"code", "plan", "validator"},
+		},
+		{
+			name:         "pre-upgrade project page with level rows and single code stage row loads through runner and retains sol at high for plan and validator",
+			seedCodeRow:  true,
+			assertStages: []string{"code", "plan", "validator"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pageHub := hubfixture.NewHostedSecurity(t)
+			pageOwner := pageHub.User(t, "owner", "owner", "owner@example.test", "", "")
+			pageContent := eventstore.NewContent(pageHub.Config.RunDetails)
+			receipt, err := pageContent.PrepareReceipt(t.Context(), eventstore.Receipt{OrganizationID: pageHub.Primary}, []byte(`{"default_level":"normal","stages":{}}`))
 			if err != nil {
-				return err
+				t.Fatalf("PrepareReceipt(empty-stages project) error = %v", err)
 			}
-			rec.Settings.ModelKey = receipt.PayloadObjectKey
-			rec.Settings.ModelSHA256 = receipt.PayloadSHA256
-			rec.Settings.ModelBytes = receipt.PayloadBytes
-			rec.Settings.ModelContentBytes = receipt.PayloadContentBytes
-			if err := w.UpdateProjectModel(t.Context(), rec.Settings); err != nil {
-				return err
+			var updatedRec struct {
+				revision       int64
+				modelRevision  int64
+				orgRevision    int64
+				workflowSHA256 string
+				modelSHA256    string
+				policyID       string
 			}
-			rec, err = w.ProjectRecord(t.Context(), pageHub.Project)
-			if err != nil {
-				return err
+			if err := pageHub.Repository.WriteTenant(t.Context(), pageHub.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+				rec, err := w.ProjectRecord(t.Context(), pageHub.Project)
+				if err != nil {
+					return err
+				}
+				rec.Settings.ModelKey = receipt.PayloadObjectKey
+				rec.Settings.ModelSHA256 = receipt.PayloadSHA256
+				rec.Settings.ModelBytes = receipt.PayloadBytes
+				rec.Settings.ModelContentBytes = receipt.PayloadContentBytes
+				if err := w.UpdateProjectModel(t.Context(), rec.Settings); err != nil {
+					return err
+				}
+				rec, err = w.ProjectRecord(t.Context(), pageHub.Project)
+				if err != nil {
+					return err
+				}
+				orgModels, err := w.OrganizationModels(t.Context())
+				if err != nil {
+					return err
+				}
+				if policy, err := w.ProjectPolicy(t.Context(), pageHub.Project); err == nil {
+					updatedRec.policyID = policy.PolicyID
+				}
+				updatedRec.revision = int64(rec.Settings.Revision)
+				updatedRec.modelRevision = int64(rec.Settings.ModelRevision)
+				updatedRec.orgRevision = int64(orgModels.Revision)
+				updatedRec.workflowSHA256 = rec.Settings.WorkflowSHA256
+				updatedRec.modelSHA256 = rec.Settings.ModelSHA256
+				return nil
+			}); err != nil {
+				t.Fatalf("seed project empty-stages override: %v", err)
 			}
-			orgModels, err := w.OrganizationModels(t.Context())
-			if err != nil {
-				return err
-			}
-			if policy, err := w.ProjectPolicy(t.Context(), pageHub.Project); err == nil {
-				updatedRec.policyID = policy.PolicyID
-			}
-			updatedRec.revision = int64(rec.Settings.Revision)
-			updatedRec.modelRevision = int64(rec.Settings.ModelRevision)
-			updatedRec.orgRevision = int64(orgModels.Revision)
-			updatedRec.workflowSHA256 = rec.Settings.WorkflowSHA256
-			updatedRec.modelSHA256 = rec.Settings.ModelSHA256
-			return nil
-		}); err != nil {
-			t.Fatalf("seed project empty-stages override: %v", err)
-		}
-		if _, err := pageHub.Admin.ExecContext(t.Context(), `INSERT INTO project_page_read_model(organization_id,project_id,revision,source_generation,organization_revision,workflow_sha256,model_sha256,source_at,body,policy_id,reporter_bug,reporter_change_request)
+			if _, err := pageHub.Admin.ExecContext(t.Context(), `INSERT INTO project_page_read_model(organization_id,project_id,revision,source_generation,organization_revision,workflow_sha256,model_sha256,source_at,body,policy_id,reporter_bug,reporter_change_request)
  VALUES($1,$2,$3,$4,$5,$6,$7,now(),'pre-upgrade-page-body',$8,'{}','{}')`,
-			string(pageHub.Primary), string(pageHub.Project), updatedRec.revision, updatedRec.modelRevision, updatedRec.orgRevision, updatedRec.workflowSHA256, updatedRec.modelSHA256, updatedRec.policyID); err != nil {
-			t.Fatalf("seed pre-upgrade project_page_read_model: %v", err)
-		}
-		if _, err := pageHub.Admin.ExecContext(t.Context(), `INSERT INTO project_model_page_parts(organization_id,project_id,ordinal,kind,name,parent,edge,enabled,normal_model,complex_model,default_level,levels_present,stages_present,rules_present,disabled)
+				string(pageHub.Primary), string(pageHub.Project), updatedRec.revision, updatedRec.modelRevision, updatedRec.orgRevision, updatedRec.workflowSHA256, updatedRec.modelSHA256, updatedRec.policyID); err != nil {
+				t.Fatalf("seed pre-upgrade project_page_read_model: %v", err)
+			}
+			if _, err := pageHub.Admin.ExecContext(t.Context(), `INSERT INTO project_model_page_parts(organization_id,project_id,ordinal,kind,name,parent,edge,enabled,normal_model,complex_model,default_level,levels_present,stages_present,rules_present,disabled)
  VALUES($1,$2,0,'model','',0,'',true,'gpt-6.1-sol','gpt-6-astra','normal',true,true,false,false)`,
-			string(pageHub.Primary), string(pageHub.Project)); err != nil {
-			t.Fatalf("seed pre-upgrade project_model_page_parts model row: %v", err)
-		}
-		if _, err := pageHub.Admin.ExecContext(t.Context(), `INSERT INTO project_model_page_parts(organization_id,project_id,ordinal,kind,name,parent,edge,model,effort,levels_present,stages_present,rules_present,disabled)
+				string(pageHub.Primary), string(pageHub.Project)); err != nil {
+				t.Fatalf("seed pre-upgrade project_model_page_parts model row: %v", err)
+			}
+			if _, err := pageHub.Admin.ExecContext(t.Context(), `INSERT INTO project_model_page_parts(organization_id,project_id,ordinal,kind,name,parent,edge,model,effort,levels_present,stages_present,rules_present,disabled)
  VALUES($1,$2,1,'level','normal',0,'','normal','high',false,false,false,false)`,
-			string(pageHub.Primary), string(pageHub.Project)); err != nil {
-			t.Fatalf("seed pre-upgrade project_model_page_parts level row: %v", err)
-		}
-		if _, err := pageHub.Admin.ExecContext(t.Context(), `INSERT INTO project_model_page_parts(organization_id,project_id,ordinal,kind,name,parent,edge,model,levels_present,stages_present,rules_present,disabled)
+				string(pageHub.Primary), string(pageHub.Project)); err != nil {
+				t.Fatalf("seed pre-upgrade project_model_page_parts level row: %v", err)
+			}
+			if _, err := pageHub.Admin.ExecContext(t.Context(), `INSERT INTO project_model_page_parts(organization_id,project_id,ordinal,kind,name,parent,edge,model,levels_present,stages_present,rules_present,disabled)
  VALUES($1,$2,2,'source','enabled',0,'','default',false,false,false,false)`,
-			string(pageHub.Primary), string(pageHub.Project)); err != nil {
-			t.Fatalf("seed pre-upgrade project_model_page_parts source row: %v", err)
-		}
+				string(pageHub.Primary), string(pageHub.Project)); err != nil {
+				t.Fatalf("seed pre-upgrade project_model_page_parts source row: %v", err)
+			}
+			if tc.seedCodeRow {
+				if _, err := pageHub.Admin.ExecContext(t.Context(), `INSERT INTO project_model_page_parts(organization_id,project_id,ordinal,kind,name,parent,edge,issue_complexity,levels_present,stages_present,rules_present,disabled)
+ VALUES($1,$2,3,'stage','code',0,'',true,false,false,false,false)`,
+					string(pageHub.Primary), string(pageHub.Project)); err != nil {
+					t.Fatalf("seed pre-upgrade project_model_page_parts stage row: %v", err)
+				}
+			}
 
-		var delivered struct {
-			WorkflowMarkdown string                `json:"workflow_markdown"`
-			ModelSelection   config.ModelSelection `json:"model_selection"`
-		}
-		res := pageHub.Request(t, pageOwner, http.MethodGet, pageHub.Base, nil)
-		hubfixture.RequireStatus(t, res, http.StatusOK)
-		hubfixture.Decode(t, res, &delivered)
-		if delivered.WorkflowMarkdown != "pre-upgrade-page-body" {
-			t.Fatalf("workflow_markdown = %q, want pre-upgrade project page body", delivered.WorkflowMarkdown)
-		}
+			var delivered struct {
+				WorkflowMarkdown string                `json:"workflow_markdown"`
+				ModelSelection   config.ModelSelection `json:"model_selection"`
+			}
+			res := pageHub.Request(t, pageOwner, http.MethodGet, pageHub.Base, nil)
+			hubfixture.RequireStatus(t, res, http.StatusOK)
+			hubfixture.Decode(t, res, &delivered)
+			if delivered.WorkflowMarkdown != "pre-upgrade-page-body" {
+				t.Fatalf("workflow_markdown = %q, want pre-upgrade project page body", delivered.WorkflowMarkdown)
+			}
 
-		resolved := loadRunnerWorkflow(t, delivered.ModelSelection)
-		sel := agentselect.Resolve(t.Context(), agentselect.ResolveRequest[struct{}]{
-			Role:          "code",
-			Config:        resolved.Config,
-			BackendConfig: resolved.Config.Agents.Backends[0],
+			resolved := loadRunnerWorkflow(t, delivered.ModelSelection)
+			for _, role := range tc.assertStages {
+				sel := agentselect.Resolve(t.Context(), agentselect.ResolveRequest[struct{}]{
+					Role:          role,
+					Config:        resolved.Config,
+					BackendConfig: resolved.Config.Agents.Backends[0],
+				})
+				if sel.Err != nil {
+					t.Fatalf("agentselect.Resolve(%s) error = %v", role, sel.Err)
+				}
+				if sel.Model != "gpt-6.1-sol" || sel.Effort != "high" {
+					t.Fatalf("pre-upgrade project page %s selection = %q/%q, want gpt-6.1-sol/high", role, sel.Model, sel.Effort)
+				}
+			}
 		})
-		if sel.Err != nil {
-			t.Fatalf("agentselect.Resolve(code) error = %v", sel.Err)
-		}
-		if sel.Model != "gpt-6.1-sol" || sel.Effort != "high" {
-			t.Fatalf("pre-upgrade project page Code selection = %q/%q, want gpt-6.1-sol/high", sel.Model, sel.Effort)
-		}
-	})
+	}
 
 	t.Run("org empty stages with project very_complex default_level loads through runner and resolves code to astra at medium", func(t *testing.T) {
 		splitHub := hubfixture.NewHostedSecurity(t)
