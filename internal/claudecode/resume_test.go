@@ -167,6 +167,64 @@ func TestAgentBackendVerifyResume(t *testing.T) {
 	}
 }
 
+type closedPipeWriter struct{}
+
+func (closedPipeWriter) Write([]byte) (int, error) {
+	return 0, io.ErrClosedPipe
+}
+
+func TestVerifyControlHandshakeClosedStdinPreservesRejection(t *testing.T) {
+	t.Parallel()
+
+	rejection := `{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["No conversation found with session ID: 11111111-1111-4111-8111-111111111111"],"startup_failure_reason":"resume_target_not_found"}` + "\n"
+
+	tests := []struct {
+		name         string
+		stdout       string
+		settings     map[string]any
+		subtypes     []string
+		wantErr      error
+		wantContains string
+	}{
+		{
+			name:         "native resume preserves rejection when stdin closes first",
+			stdout:       rejection,
+			subtypes:     []string{"initialize"},
+			wantErr:      ErrResumeUnavailable,
+			wantContains: "resume_target_not_found",
+		},
+		{
+			name:         "sandbox resume preserves rejection when stdin closes first",
+			stdout:       rejection,
+			settings:     map[string]any{"sandbox": map[string]any{"enabled": true}},
+			subtypes:     []string{"initialize", "get_settings"},
+			wantErr:      ErrResumeUnavailable,
+			wantContains: "resume_target_not_found",
+		},
+		{
+			name:     "closed stdin without rejection returns write error",
+			stdout:   "",
+			subtypes: []string{"initialize"},
+			wantErr:  io.ErrClosedPipe,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			reader := bufio.NewReaderSize(strings.NewReader(test.stdout), maxControlHandshakeLineBytes)
+			err := verifyControlHandshake(closedPipeWriter{}, reader, test.subtypes, test.settings)
+			if !errors.Is(err, test.wantErr) {
+				t.Fatalf("verifyControlHandshake() error = %v, want %v", err, test.wantErr)
+			}
+			if test.wantContains != "" && !strings.Contains(err.Error(), test.wantContains) {
+				t.Fatalf("verifyControlHandshake() error = %q, want substring %q", err.Error(), test.wantContains)
+			}
+		})
+	}
+}
+
 func TestAgentBackendVerifyResumeSandboxIsolation(t *testing.T) {
 	t.Parallel()
 

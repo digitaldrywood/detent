@@ -371,6 +371,144 @@ func TestRunnerClaudeResumeAvailabilityAndRecovery(t *testing.T) {
 	}
 }
 
+func TestRunnerClaudeClosedStdinIncompleteSourceRecovery(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	root := t.TempDir()
+	origin := filepath.Join(root, "origin.git")
+	source := filepath.Join(root, "source")
+	runClaudeResumeGit(t, root, "init", "--bare", origin)
+	runClaudeResumeGit(t, root, "clone", origin, source)
+	runClaudeResumeGit(t, source, "config", "user.email", "test@example.com")
+	runClaudeResumeGit(t, source, "config", "user.name", "Detent Test")
+	if err := os.WriteFile(filepath.Join(source, "README.md"), []byte("initial\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runClaudeResumeGit(t, source, "add", "README.md")
+	runClaudeResumeGit(t, source, "commit", "-m", "initial")
+	runClaudeResumeGit(t, source, "branch", "-M", "main")
+	runClaudeResumeGit(t, source, "push", "-u", "origin", "main")
+	runClaudeResumeGit(t, origin, "symbolic-ref", "HEAD", "refs/heads/main")
+
+	emptyProcesses := func(context.Context, string) ([]int, error) { return nil, nil }
+	gitWorkspace, err := workspace.NewLocalGit(workspace.LocalGitOptions{
+		ProcessSource: emptyProcesses,
+		SourceRoot:    source,
+		Root:          filepath.Join(root, "workspaces"),
+		AutoBranch:    true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	issue := connector.Issue{
+		ID:         "wi_claude_closed_stdin",
+		Identifier: "example-org/example-project#2278",
+		Title:      "Preserve closed stdin rejection on incomplete source",
+		State:      "In Progress",
+		BranchName: "example/wi-claude-closed-stdin",
+	}
+	workspaceIssue := workspace.Issue{ProjectID: "prj_example", ID: issue.ID, Identifier: issue.Identifier, BranchName: issue.BranchName}
+	info, err := gitWorkspace.Create(ctx, workspaceIssue)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	transcriptsDir := t.TempDir()
+	coverDir := t.TempDir()
+	var verifyCalls int
+	var turnCalls [][]string
+	var observedBeforeFresh *tracker.NativeRecoveryDecision
+	execution := &claudeResumeTestExecution{
+		recovery: tracker.NativeRecovery{
+			Lease: tracker.NativeLease{ID: "lease-1", MachineID: tracker.MachineID("machine-a"), FencingToken: 1},
+		},
+	}
+
+	backend, err := claudecode.NewAgentBackend(claudecode.Options{
+		CommandFactoryWithArgs: func(cmdCtx context.Context, args []string) *exec.Cmd {
+			env := append(os.Environ(),
+				claudeRunnerResumeHelperEnv+"=1",
+				"DETENT_CLAUDE_SYNTHETIC_TRANSCRIPTS="+transcriptsDir,
+				"DETENT_CLAUDE_DIRTY_FIRST_TURN=1",
+				"GOCOVERDIR="+coverDir,
+			)
+			if slices.Contains(args, "--input-format") {
+				verifyCalls++
+			} else if slices.Contains(args, "-p") {
+				if len(turnCalls) == 1 && execution.recoveryDecision != nil {
+					copyDecision := *execution.recoveryDecision
+					observedBeforeFresh = &copyDecision
+				}
+				turnCalls = append(turnCalls, append([]string(nil), args...))
+			}
+			cmd := exec.CommandContext(cmdCtx, os.Args[0], "-test.run=^TestClaudeRunnerResumeHelper$", "--")
+			cmd.Args = append(cmd.Args, args...)
+			cmd.Env = env
+			return cmd
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Config{}
+	cfg.Tracker.Kind = config.TrackerHubNative
+	cfg.Agents.Backends = []config.AgentBackend{{ID: "claude", Kind: config.AgentBackendClaudeCode, Command: "claude"}}
+	cfg.Agents.Routes = []config.AgentRoute{{Name: "default", Role: runner.RoleCode, Backend: "claude", Model: "fable", Default: true}}
+
+	sessionStore := &fencedClaudeResumeTestStore{
+		claudeResumeTestStore: &claudeResumeTestStore{},
+	}
+
+	r, err := runner.NewRunner(runner.Dependencies{
+		ProjectID:     "prj_example",
+		Workflow:      config.Workflow{Config: cfg, Prompt: "Complete the issue"},
+		Store:         sessionStore,
+		Workspace:     gitWorkspace,
+		AgentBackends: map[string]runner.AgentBackend{"claude": backend},
+		ProcessSource: emptyProcesses,
+		Now:           func() time.Time { return time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runCtx := workspace.WithAttemptWorkspace(ctx, workspace.AttemptWorkspace{
+		Organization: "org_example",
+		Project:      "prj_example",
+		Attempt:      "attempt_33333333333333333333333333333333",
+	})
+
+	result, err := r.Run(runCtx, runner.RunRequest{
+		ProjectID: "prj_example",
+		Issue:     issue,
+		Mode:      runner.RunModeImplement,
+		Execution: execution,
+	})
+	if err != nil {
+		t.Fatalf("Run() unexpected error = %v", err)
+	}
+	if result.FinalState != runner.FinalStateCompleted {
+		t.Fatalf("FinalState = %q, want %q", result.FinalState, runner.FinalStateCompleted)
+	}
+	if verifyCalls != 1 {
+		t.Fatalf("verifyCalls = %d, want 1", verifyCalls)
+	}
+	if len(turnCalls) != 2 {
+		t.Fatalf("turnCalls = %d, want 2", len(turnCalls))
+	}
+	if slices.Contains(turnCalls[1], "--resume") {
+		t.Fatalf("fresh correction turn argv %v unexpectedly included --resume", turnCalls[1])
+	}
+	if observedBeforeFresh == nil || observedBeforeFresh.Action != "fresh_checkout" || !strings.Contains(observedBeforeFresh.Reason, "resume_target_not_found") {
+		t.Fatalf("recovery decision before fresh correction = %+v, want fresh_checkout containing resume_target_not_found", observedBeforeFresh)
+	}
+	if !strings.Contains(runClaudeResumeGit(t, info.Path, "show", "HEAD:dirty.md"), "uncommitted change") {
+		t.Fatal("fresh correction turn did not commit dirty.md")
+	}
+}
+
 func runClaudeResumeGit(t *testing.T, dir string, args ...string) string {
 	t.Helper()
 	cmd := exec.CommandContext(t.Context(), "git", args...)
@@ -494,6 +632,7 @@ func TestClaudeRunnerResumeHelper(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(transcriptsDir, resumeID+".jsonl")); err != nil {
 			fmt.Fprintf(os.Stdout, `{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["No conversation found with session ID: %s"],"startup_failure_reason":"resume_target_not_found"}`+"\n", resumeID)
 			fmt.Fprintf(os.Stderr, "No conversation found with session ID: %s\n", resumeID)
+			_ = os.Stdin.Close()
 			os.Exit(1)
 		}
 		scanner := bufio.NewScanner(os.Stdin)
@@ -510,6 +649,25 @@ func TestClaudeRunnerResumeHelper(t *testing.T) {
 			}
 		}
 		os.Exit(0)
+	}
+
+	if os.Getenv("DETENT_CLAUDE_DIRTY_FIRST_TURN") == "1" {
+		if _, err := os.Stat("dirty.md"); os.IsNotExist(err) {
+			if err := os.WriteFile("dirty.md", []byte("uncommitted change\n"), 0o600); err != nil {
+				os.Exit(2)
+			}
+		} else {
+			for _, gitArgs := range [][]string{
+				{"add", "dirty.md"},
+				{"commit", "-m", "commit dirty change"},
+			} {
+				cmd := exec.Command("git", gitArgs...)
+				if out, err := cmd.CombinedOutput(); err != nil {
+					fmt.Fprintln(os.Stderr, string(out))
+					os.Exit(2)
+				}
+			}
+		}
 	}
 
 	sessionID := resumeID

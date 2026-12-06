@@ -282,9 +282,17 @@ func TestCorrectionResumeUnavailableRecordsBoundedReasonBeforeFreshTurn(t *testi
 	t.Parallel()
 
 	longUnavailableErr := fmt.Errorf("%w: resume_target_not_found: %s", ErrAgentResumeUnavailable, strings.Repeat("x", maxResumeUnavailableReasonBytes))
-	wantReason := resumeUnavailableRecoveryReason(longUnavailableErr)
-	if len(wantReason) > maxResumeUnavailableReasonBytes {
-		t.Fatalf("resumeUnavailableRecoveryReason() len = %d, want <= %d", len(wantReason), maxResumeUnavailableReasonBytes)
+	assertBoundedResumeTargetNotFound := func(t *testing.T, decision *tracker.NativeRecoveryDecision) {
+		t.Helper()
+		if decision == nil || decision.Action != "fresh_checkout" {
+			t.Fatalf("recovery decision = %+v, want action=%q", decision, "fresh_checkout")
+		}
+		if !strings.HasPrefix(decision.Reason, "resume_unavailable: ") || !strings.Contains(decision.Reason, "resume_target_not_found") {
+			t.Fatalf("recovery decision reason = %q, want prefix %q containing %q", decision.Reason, "resume_unavailable: ", "resume_target_not_found")
+		}
+		if len(decision.Reason) > maxResumeUnavailableReasonBytes || !strings.HasSuffix(decision.Reason, "...") {
+			t.Fatalf("recovery decision reason = %q (len=%d), want truncated to <= %d bytes with ellipsis", decision.Reason, len(decision.Reason), maxResumeUnavailableReasonBytes)
+		}
 	}
 
 	t.Run("review correction records bounded reason before fresh turn starts", func(t *testing.T) {
@@ -357,9 +365,7 @@ func TestCorrectionResumeUnavailableRecordsBoundedReasonBeforeFreshTurn(t *testi
 		if !agentResumeEmpty(freshTurnReq.Resume) {
 			t.Fatalf("fresh review correction turn kept resume = %+v", freshTurnReq.Resume)
 		}
-		if observedBeforeFresh == nil || observedBeforeFresh.Action != "fresh_checkout" || observedBeforeFresh.Reason != wantReason {
-			t.Fatalf("recovery decision observed before fresh turn = %+v, want action=%q reason=%q", observedBeforeFresh, "fresh_checkout", wantReason)
-		}
+		assertBoundedResumeTargetNotFound(t, observedBeforeFresh)
 	})
 
 	t.Run("review correction aborts when recovery observation write fails", func(t *testing.T) {
@@ -475,8 +481,6 @@ func TestCorrectionResumeUnavailableRecordsBoundedReasonBeforeFreshTurn(t *testi
 		if !agentResumeEmpty(run.turnRequest.Resume) {
 			t.Fatalf("fresh source repair turn kept resume = %+v", run.turnRequest.Resume)
 		}
-		if execution.runtime.Recovery == nil || execution.runtime.Recovery.Action != "fresh_checkout" || execution.runtime.Recovery.Reason != wantReason {
-			t.Fatalf("recovery decision = %+v, want action=%q reason=%q", execution.runtime.Recovery, "fresh_checkout", wantReason)
-		}
+		assertBoundedResumeTargetNotFound(t, execution.runtime.Recovery)
 	})
 }

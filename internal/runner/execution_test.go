@@ -1084,7 +1084,7 @@ func TestNativeInterruptedCodeRecoversPersistedSession(t *testing.T) {
 				if test.restartSession {
 					wantReason := "session_restart_required"
 					if agent.verifyErr != nil {
-						wantReason = resumeUnavailableRecoveryReason(agent.verifyErr)
+						wantReason = "resume_unavailable: " + agent.verifyErr.Error()
 					}
 					decision := execution.runtime.Recovery
 					if decision == nil || decision.Action != "fresh_checkout" || decision.Reason != wantReason {

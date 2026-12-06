@@ -652,20 +652,22 @@ func testRecoveredIncompleteSource(t *testing.T, rebase, lostInspection, retaine
 func TestIncompleteSourceFallsBackToFreshTurnWhenResumeUnsupported(t *testing.T) {
 	ownershipErr := wrapProviderLaunchOwnershipError(errors.New("hub worker finish failed"))
 	for _, test := range []struct {
-		name         string
-		status       workspace.MergePrepareStatus
-		verifyErr    error
-		cancelCtx    bool
-		wantPrompt   string
-		keepStuck    bool
-		wantRecovery bool
-		wantErr      error
+		name               string
+		status             workspace.MergePrepareStatus
+		verifyErr          error
+		cancelCtx          bool
+		wantPrompt         string
+		wantReasonContains string
+		wantTruncated      bool
+		keepStuck          bool
+		wantRecovery       bool
+		wantErr            error
 	}{
-		{name: "unresolved rebase conflict", status: workspace.MergePrepareStatusConflict, verifyErr: ErrAgentResumeUnsupported, wantPrompt: "runner paused the rebase at unresolved conflicts"},
-		{name: "uncommitted changes", status: workspace.MergePrepareStatusDirty, verifyErr: ErrAgentResumeUnsupported, wantPrompt: "stage any remaining issue changes"},
-		{name: "missing history on dirty workspace starts fresh correction", status: workspace.MergePrepareStatusDirty, verifyErr: fmt.Errorf("%w: resume_target_not_found: %s", ErrAgentResumeUnavailable, strings.Repeat("x", maxResumeUnavailableReasonBytes)), wantPrompt: "stage any remaining issue changes"},
-		{name: "missing history on unresolved rebase starts fresh correction", status: workspace.MergePrepareStatusConflict, verifyErr: fmt.Errorf("%w: resume_target_not_found", ErrAgentResumeUnavailable), wantPrompt: "runner paused the rebase at unresolved conflicts"},
-		{name: "no progress on second turn returns recovery required", status: workspace.MergePrepareStatusConflict, verifyErr: ErrAgentResumeUnsupported, wantPrompt: "runner paused the rebase at unresolved conflicts", keepStuck: true, wantRecovery: true},
+		{name: "unresolved rebase conflict", status: workspace.MergePrepareStatusConflict, verifyErr: ErrAgentResumeUnsupported, wantPrompt: "runner paused the rebase at unresolved conflicts", wantReasonContains: "agent backend does not support resume verification"},
+		{name: "uncommitted changes", status: workspace.MergePrepareStatusDirty, verifyErr: ErrAgentResumeUnsupported, wantPrompt: "stage any remaining issue changes", wantReasonContains: "agent backend does not support resume verification"},
+		{name: "missing history on dirty workspace starts fresh correction", status: workspace.MergePrepareStatusDirty, verifyErr: fmt.Errorf("%w: resume_target_not_found: %s", ErrAgentResumeUnavailable, strings.Repeat("x", maxResumeUnavailableReasonBytes)), wantPrompt: "stage any remaining issue changes", wantReasonContains: "resume_target_not_found", wantTruncated: true},
+		{name: "missing history on unresolved rebase starts fresh correction", status: workspace.MergePrepareStatusConflict, verifyErr: fmt.Errorf("%w: resume_target_not_found", ErrAgentResumeUnavailable), wantPrompt: "runner paused the rebase at unresolved conflicts", wantReasonContains: "resume_target_not_found"},
+		{name: "no progress on second turn returns recovery required", status: workspace.MergePrepareStatusConflict, verifyErr: ErrAgentResumeUnsupported, wantPrompt: "runner paused the rebase at unresolved conflicts", wantReasonContains: "agent backend does not support resume verification", keepStuck: true, wantRecovery: true},
 		{name: "fatal reap error aborts even when joined with unavailable history", status: workspace.MergePrepareStatusDirty, verifyErr: errors.Join(ErrAgentResumeUnavailable, ErrWorkerProcessReap), wantErr: ErrWorkerProcessReap},
 		{name: "fatal ownership error aborts even when joined with unavailable history", status: workspace.MergePrepareStatusDirty, verifyErr: errors.Join(ErrAgentResumeUnavailable, ownershipErr), wantErr: ownershipErr},
 		{name: "cancelled context aborts instead of fresh fallback", status: workspace.MergePrepareStatusDirty, verifyErr: ErrAgentResumeUnavailable, cancelCtx: true, wantErr: context.Canceled},
@@ -740,12 +742,14 @@ func TestIncompleteSourceFallsBackToFreshTurnWhenResumeUnsupported(t *testing.T)
 				}
 				return
 			}
-			wantReason := resumeUnavailableRecoveryReason(test.verifyErr)
-			if len(wantReason) > maxResumeUnavailableReasonBytes {
-				t.Fatalf("resumeUnavailableRecoveryReason() len = %d, want <= %d", len(wantReason), maxResumeUnavailableReasonBytes)
+			if observedBeforeFresh == nil || observedBeforeFresh.Action != "fresh_checkout" {
+				t.Fatalf("recovery decision observed before fresh turn = %+v, want action=%q", observedBeforeFresh, "fresh_checkout")
 			}
-			if observedBeforeFresh == nil || observedBeforeFresh.Action != "fresh_checkout" || observedBeforeFresh.Reason != wantReason {
-				t.Fatalf("recovery decision observed before fresh turn = %+v, want action=%q reason=%q", observedBeforeFresh, "fresh_checkout", wantReason)
+			if !strings.HasPrefix(observedBeforeFresh.Reason, "resume_unavailable: ") || !strings.Contains(observedBeforeFresh.Reason, test.wantReasonContains) {
+				t.Fatalf("recovery reason observed before fresh turn = %q, want prefix %q containing %q", observedBeforeFresh.Reason, "resume_unavailable: ", test.wantReasonContains)
+			}
+			if len(observedBeforeFresh.Reason) > maxResumeUnavailableReasonBytes || strings.HasSuffix(observedBeforeFresh.Reason, "...") != test.wantTruncated {
+				t.Fatalf("recovery reason observed before fresh turn = %q (len=%d), want len <= %d and truncated=%t", observedBeforeFresh.Reason, len(observedBeforeFresh.Reason), maxResumeUnavailableReasonBytes, test.wantTruncated)
 			}
 			if test.wantRecovery {
 				if !errors.Is(err, ErrNativeRecoveryRequired) || execution.published || agent.calls != 2 || backend.finalizationCalls != 2 {

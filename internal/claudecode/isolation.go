@@ -124,10 +124,62 @@ func verifySandboxProcess(ctx context.Context, input io.Writer, output io.Reader
 	}
 }
 
+type controlHandshakeMessage struct {
+	Type                 string `json:"type"`
+	Subtype              string `json:"subtype"`
+	IsError              bool   `json:"is_error"`
+	StartupFailureReason string `json:"startup_failure_reason"`
+	Response             struct {
+		Subtype   string `json:"subtype"`
+		RequestID string `json:"request_id"`
+		Response  struct {
+			Effective map[string]any `json:"effective"`
+		} `json:"response"`
+	} `json:"response"`
+}
+
+func (m controlHandshakeMessage) rejectionError() error {
+	if m.Type != "result" || (!m.IsError && m.StartupFailureReason == "" && !strings.HasPrefix(strings.TrimSpace(m.Subtype), "error")) {
+		return nil
+	}
+	reason := strings.TrimSpace(m.StartupFailureReason)
+	if reason == "" {
+		reason = strings.TrimSpace(m.Subtype)
+	}
+	if reason == "" {
+		return ErrResumeUnavailable
+	}
+	return fmt.Errorf("%w: %s", ErrResumeUnavailable, reason)
+}
+
+func readControlRejection(reader *bufio.Reader) error {
+	for {
+		line, readErr := reader.ReadSlice('\n')
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return nil
+		}
+		trimmed := strings.TrimSpace(string(line))
+		if trimmed != "" {
+			var response controlHandshakeMessage
+			if err := json.Unmarshal([]byte(trimmed), &response); err == nil {
+				if rejection := response.rejectionError(); rejection != nil {
+					return rejection
+				}
+			}
+		}
+		if readErr != nil {
+			return nil
+		}
+	}
+}
+
 func verifyControlHandshake(input io.Writer, reader *bufio.Reader, subtypes []string, settings map[string]any) error {
 	encoder := json.NewEncoder(input)
 	for _, subtype := range subtypes {
 		if err := encoder.Encode(map[string]any{"type": "control_request", "request_id": subtype, "request": map[string]any{"subtype": subtype}}); err != nil {
+			if rejection := readControlRejection(reader); rejection != nil {
+				return rejection
+			}
 			return err
 		}
 		for {
@@ -148,34 +200,15 @@ func verifyControlHandshake(input io.Writer, reader *bufio.Reader, subtypes []st
 				}
 				continue
 			}
-			var response struct {
-				Type                 string `json:"type"`
-				Subtype              string `json:"subtype"`
-				IsError              bool   `json:"is_error"`
-				StartupFailureReason string `json:"startup_failure_reason"`
-				Response             struct {
-					Subtype   string `json:"subtype"`
-					RequestID string `json:"request_id"`
-					Response  struct {
-						Effective map[string]any `json:"effective"`
-					} `json:"response"`
-				} `json:"response"`
-			}
+			var response controlHandshakeMessage
 			if err := json.Unmarshal([]byte(trimmed), &response); err != nil {
 				if settings != nil {
 					return errors.New("invalid Claude isolation response")
 				}
 				return fmt.Errorf("%w: invalid claude resume response", ErrResumeUnavailable)
 			}
-			if response.Type == "result" && (response.IsError || response.StartupFailureReason != "" || strings.HasPrefix(strings.TrimSpace(response.Subtype), "error")) {
-				reason := strings.TrimSpace(response.StartupFailureReason)
-				if reason == "" {
-					reason = strings.TrimSpace(response.Subtype)
-				}
-				if reason == "" {
-					return ErrResumeUnavailable
-				}
-				return fmt.Errorf("%w: %s", ErrResumeUnavailable, reason)
+			if rejection := response.rejectionError(); rejection != nil {
+				return rejection
 			}
 			if response.Type != "control_response" || response.Response.RequestID != subtype {
 				if readErr != nil {
