@@ -90,7 +90,7 @@ func (b *AgentBackend) ProviderStatus(ctx context.Context, process runner.AgentP
 		AccountIdentity: identity,
 	}
 	if billing == "subscription" {
-		if token := resolveClaudeOAuthToken(ctx, status.ConfigDirectory, b.options.ConfigDir, process); token != "" {
+		if token := resolveClaudeOAuthToken(ctx, status.ConfigDirectory, b.options.ConfigDir, process, cmd.Environ()); token != "" {
 			if limits := b.fetchOAuthUsage(ctx, token); limits != nil {
 				result.RateLimits = limits
 			}
@@ -133,11 +133,33 @@ func envAssignmentFromCommand(pattern *regexp.Regexp, command string) string {
 	return ""
 }
 
-func resolveClaudeOAuthToken(ctx context.Context, statusConfigDir, optionConfigDir string, process runner.AgentProcessRequest) string {
-	if token := strings.TrimSpace(process.Environment.Variables["CLAUDE_CODE_OAUTH_TOKEN"]); token != "" {
-		return token
+func lookupEnvList(env []string, name string) (string, bool) {
+	prefix := name + "="
+	for i := len(env) - 1; i >= 0; i-- {
+		if value, ok := strings.CutPrefix(env[i], prefix); ok {
+			return value, true
+		}
 	}
-	dir := resolveClaudeConfigDir(statusConfigDir, optionConfigDir, process)
+	return "", false
+}
+
+func lookupEffectiveEnv(process runner.AgentProcessRequest, effectiveEnv []string, name string) (string, bool) {
+	if value, ok := process.Environment.Variables[name]; ok {
+		return value, true
+	}
+	if len(effectiveEnv) > 0 {
+		return lookupEnvList(effectiveEnv, name)
+	}
+	return os.LookupEnv(name)
+}
+
+func resolveClaudeOAuthToken(ctx context.Context, statusConfigDir, optionConfigDir string, process runner.AgentProcessRequest, effectiveEnv []string) string {
+	if token, ok := lookupEffectiveEnv(process, effectiveEnv, "CLAUDE_CODE_OAUTH_TOKEN"); ok {
+		if trimmed := strings.TrimSpace(token); trimmed != "" {
+			return trimmed
+		}
+	}
+	dir := resolveClaudeConfigDir(statusConfigDir, optionConfigDir, process, effectiveEnv)
 	if dir != "" {
 		if token := readClaudeCredentialsFile(filepath.Join(dir, ".credentials.json")); token != "" {
 			return token
@@ -151,16 +173,13 @@ func resolveClaudeOAuthToken(ctx context.Context, statusConfigDir, optionConfigD
 	return ""
 }
 
-func resolveClaudeConfigDir(statusConfigDir, optionConfigDir string, process runner.AgentProcessRequest) string {
+func resolveClaudeConfigDir(statusConfigDir, optionConfigDir string, process runner.AgentProcessRequest, effectiveEnv []string) string {
 	lookupEnv := func(name string) (string, bool) {
-		if value, ok := process.Environment.Variables[name]; ok {
-			return value, true
-		}
-		return os.LookupEnv(name)
+		return lookupEffectiveEnv(process, effectiveEnv, name)
 	}
 	resolveHome := func() string {
-		if home := strings.TrimSpace(process.Environment.Variables["HOME"]); home != "" {
-			return home
+		if home, ok := lookupEnv("HOME"); ok && strings.TrimSpace(home) != "" {
+			return strings.TrimSpace(home)
 		}
 		home, err := os.UserHomeDir()
 		if err != nil {

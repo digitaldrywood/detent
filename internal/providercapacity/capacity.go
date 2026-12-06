@@ -316,7 +316,14 @@ var secretIdentityFragments = []string{
 	"apikey=",
 	"api_key=",
 	"cookie=",
+	"cookie:",
+	"set-cookie:",
+	"session=",
+	"session_id=",
+	"sessionid=",
+	"sid=",
 	"authorization:",
+	"x-api-key:",
 }
 
 var opaqueSecretToken = regexp.MustCompile(`^[A-Za-z0-9+/=_-]{40,}$`)

@@ -725,6 +725,11 @@ func TestProviderUsageHeartbeatRoundTrip(t *testing.T) {
 			response = f.Hub.Request(t, http.MethodPost, f.Base+"/machines/"+string(r.Binding.MachineID)+"/heartbeat", r.Redemption.Credential, map[string]any{"backend_isolation": r.Redemption.BackendIsolation, "display_name": "runner", "capacity": 8, "version": "test", "provider_reports": []providercapacity.Report{malformed}})
 			hubfixture.RequireStatus(t, response, http.StatusUnprocessableEntity)
 			check(report.UsageWindows)
+			malformed = report
+			malformed.AccountIdentity = "Cookie: session=example-value"
+			response = f.Hub.Request(t, http.MethodPost, f.Base+"/machines/"+string(r.Binding.MachineID)+"/heartbeat", r.Redemption.Credential, map[string]any{"backend_isolation": r.Redemption.BackendIsolation, "display_name": "runner", "capacity": 8, "version": "test", "provider_reports": []providercapacity.Report{malformed}})
+			hubfixture.RequireStatus(t, response, http.StatusUnprocessableEntity)
+			check(report.UsageWindows)
 			savedBilling := report.Billing
 			report.Billing = ""
 			hubfixture.PublishCapacity(t, f, r, report)

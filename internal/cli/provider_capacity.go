@@ -195,6 +195,9 @@ func withProviderUsage(reports []providercapacity.Report, usage []*runner.Provid
 		if len(usage) > 0 && usage[0] != nil {
 			reports[i].Billing = usage[0].Billing(reports[i].Backend)
 			if identity := usage[0].AccountIdentity(reports[i].Backend); identity != "" {
+				if reports[i].AccountIdentity != "" && reports[i].AccountIdentity != identity {
+					reports[i].UsageWindows = nil
+				}
 				reports[i].AccountIdentity = identity
 			}
 			if windows := usage[0].Windows(reports[i].Backend); len(windows) > 0 {
@@ -202,7 +205,7 @@ func withProviderUsage(reports []providercapacity.Report, usage []*runner.Provid
 			}
 		}
 		reports[i].Billing = reports[i].BillingBasis()
-		if reports[i].Billing == "api_key" {
+		if reports[i].Billing == "api_key" || reports[i].AccountIdentity == providercapacity.AccountIdentityUnauthenticated {
 			reports[i].UsageWindows = nil
 		}
 	}
@@ -298,9 +301,13 @@ func withProviderStatus(ctx context.Context, reports []providercapacity.Report, 
 			tracker.ObserveStatus(reports[i].Backend, observed)
 			continue
 		}
+		prevIdentity := reports[i].AccountIdentity
 		reports[i].Billing = observed.Billing
 		reports[i].AccountIdentity = observed.AccountIdentity
-		if observed.RateLimits != nil {
+		if observed.AccountIdentity == providercapacity.AccountIdentityUnauthenticated || (prevIdentity != "" && prevIdentity != observed.AccountIdentity) {
+			reports[i].UsageWindows = nil
+		}
+		if observed.RateLimits != nil && observed.AccountIdentity != providercapacity.AccountIdentityUnauthenticated {
 			tmp := &runner.ProviderUsage{}
 			tmp.Observe(reports[i].Backend, observed.RateLimits)
 			reports[i].UsageWindows = tmp.Windows(reports[i].Backend)

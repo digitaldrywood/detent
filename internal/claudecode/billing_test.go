@@ -303,3 +303,54 @@ func TestClaudeProviderStatusOAuthUsage(t *testing.T) {
 		})
 	}
 }
+
+func TestClaudeProviderStatusInheritedOAuthToken(t *testing.T) {
+	const wantToken = "sk-ant-oat01-inherited-secret-token"
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("CLAUDE_CODE_OAUTH_TOKEN", wantToken)
+
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Header.Get("Authorization") != "Bearer "+wantToken {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if r.Header.Get("anthropic-beta") != claudeOAuthBetaHeader {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"five_hour":{"utilization":19.0},"seven_day":{"utilization":54.0,"resets_at":"2026-12-09T00:00:00Z"}}`))
+	}))
+	t.Cleanup(server.Close)
+
+	statusPath := filepath.Join(t.TempDir(), "status.json")
+	if err := os.WriteFile(statusPath, []byte(`{"loggedIn":true,"authMethod":"oauth_token","email":"inherited@example.com"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	backend, err := NewAgentBackend(Options{
+		CommandFactory: catCommand(statusPath, "", 0),
+		UsageEndpoint:  server.URL,
+		HTTPClient:     server.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := backend.ProviderStatus(t.Context(), runner.AgentProcessRequest{})
+	if err != nil {
+		t.Fatalf("ProviderStatus() err = %v", err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("usage endpoint calls = %d, want 1", calls.Load())
+	}
+	if got.Billing != "subscription" || got.AccountIdentity != "inherited@example.com" {
+		t.Fatalf("status = %+v, want subscription inherited@example.com", got)
+	}
+	if got.RateLimits == nil || got.RateLimits.Primary == nil || got.RateLimits.Primary.WindowKind != "five_hour" || got.RateLimits.Primary.PercentUsed == nil || *got.RateLimits.Primary.PercentUsed != 19.0 {
+		t.Fatalf("Primary = %+v, want five_hour 19%%", got.RateLimits)
+	}
+	if got.RateLimits.Secondary == nil || got.RateLimits.Secondary.WindowKind != "seven_day" || got.RateLimits.Secondary.PercentUsed == nil || *got.RateLimits.Secondary.PercentUsed != 54.0 {
+		t.Fatalf("Secondary = %+v, want seven_day 54%%", got.RateLimits)
+	}
+}

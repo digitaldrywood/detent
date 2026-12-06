@@ -240,8 +240,24 @@ func (u *ProviderUsage) ObserveStatus(backend string, status AgentProviderStatus
 		return
 	}
 	u.ObserveBilling(backend, status.Billing)
-	u.ObserveAccountIdentity(backend, status.AccountIdentity)
-	u.Observe(backend, status.RateLimits)
+	sanitized := providercapacity.SanitizeAccountIdentity(status.AccountIdentity)
+	u.mu.Lock()
+	if u.accountIdentity == nil {
+		u.accountIdentity = make(map[string]string)
+	}
+	prev, hadPrev := u.accountIdentity[backend]
+	if sanitized == providercapacity.AccountIdentityUnauthenticated || (hadPrev && prev != sanitized) {
+		delete(u.windows, backend)
+	}
+	if sanitized == "" {
+		delete(u.accountIdentity, backend)
+	} else if hadPrev || len(u.accountIdentity) < 32 {
+		u.accountIdentity[backend] = sanitized
+	}
+	u.mu.Unlock()
+	if sanitized != providercapacity.AccountIdentityUnauthenticated {
+		u.Observe(backend, status.RateLimits)
+	}
 }
 
 func (u *ProviderUsage) StatusProbeFresh(backend string, now time.Time) bool {

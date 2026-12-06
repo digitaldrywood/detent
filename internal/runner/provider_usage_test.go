@@ -290,3 +290,77 @@ func TestProviderBillingObservations(t *testing.T) {
 		t.Fatalf("other backend overwrote Claude billing: %q", got)
 	}
 }
+
+func TestProviderUsageObserveStatusInvalidatesWindowsOnIdentityChange(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	pct := func(v float64) *float64 { return &v }
+	aliceLimits := &telemetry.RateLimits{
+		Primary:   &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: pct(35), ObservedAt: &now},
+		Secondary: &telemetry.RateLimitBucket{WindowKind: "seven_day", PercentUsed: pct(70), ObservedAt: &now},
+	}
+	bobLimits := &telemetry.RateLimits{
+		Primary: &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: pct(10), ObservedAt: &now},
+	}
+	for _, test := range []struct {
+		name         string
+		next         AgentProviderStatus
+		wantIdentity string
+		wantWindows  int
+		wantFirstPct float64
+	}{
+		{
+			name:         "same account with nil limits preserves windows",
+			next:         AgentProviderStatus{Billing: "subscription", AccountIdentity: "alice@example.com"},
+			wantIdentity: "alice@example.com",
+			wantWindows:  2,
+			wantFirstPct: 35,
+		},
+		{
+			name:         "account switch with nil limits clears prior windows",
+			next:         AgentProviderStatus{Billing: "subscription", AccountIdentity: "bob@example.com"},
+			wantIdentity: "bob@example.com",
+			wantWindows:  0,
+		},
+		{
+			name:         "account switch with new limits replaces prior windows",
+			next:         AgentProviderStatus{Billing: "subscription", AccountIdentity: "bob@example.com", RateLimits: bobLimits},
+			wantIdentity: "bob@example.com",
+			wantWindows:  1,
+			wantFirstPct: 10,
+		},
+		{
+			name:         "sign out clears prior windows",
+			next:         AgentProviderStatus{Billing: "unknown", AccountIdentity: providercapacity.AccountIdentityUnauthenticated},
+			wantIdentity: providercapacity.AccountIdentityUnauthenticated,
+			wantWindows:  0,
+		},
+		{
+			name:         "cleared identity clears prior windows",
+			next:         AgentProviderStatus{Billing: "unknown"},
+			wantIdentity: "",
+			wantWindows:  0,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			usage := &ProviderUsage{}
+			usage.ObserveStatus("claude", AgentProviderStatus{
+				Billing:         "subscription",
+				AccountIdentity: "alice@example.com",
+				RateLimits:      aliceLimits,
+			})
+			usage.ObserveStatus("claude", test.next)
+			if got := usage.AccountIdentity("claude"); got != test.wantIdentity {
+				t.Fatalf("AccountIdentity() = %q, want %q", got, test.wantIdentity)
+			}
+			windows := usage.Windows("claude")
+			if len(windows) != test.wantWindows {
+				t.Fatalf("Windows() = %+v, want %d windows", windows, test.wantWindows)
+			}
+			if test.wantWindows > 0 && (windows[0].PercentUsed == nil || *windows[0].PercentUsed != test.wantFirstPct) {
+				t.Fatalf("Windows()[0] = %+v, want %v%%", windows[0], test.wantFirstPct)
+			}
+		})
+	}
+}

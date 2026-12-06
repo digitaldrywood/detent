@@ -351,7 +351,12 @@ func TestAccountIdentityValidationAndSanitization(t *testing.T) {
 		{"jwt token", "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload.sig", false, ""},
 		{"bearer header", "Bearer secret-value", false, ""},
 		{"basic auth header", "Basic dXNlcjpwYXNzd29yZA==", false, ""},
-		{"cookie header", "cookie=session123", false, ""},
+		{"cookie assignment", "cookie=session123", false, ""},
+		{"cookie header with session", "Cookie: session=example-value", false, ""},
+		{"cookie header", "Cookie: theme=dark", false, ""},
+		{"set-cookie header", "Set-Cookie: sid=example-value", false, ""},
+		{"session assignment", "session=example-value", false, ""},
+		{"session id assignment", "session_id=example-value", false, ""},
 		{"opaque high entropy token", strings.Repeat("Ab12", 12), false, ""},
 	} {
 		t.Run(test.name, func(t *testing.T) {

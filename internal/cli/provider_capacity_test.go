@@ -463,6 +463,73 @@ func TestWithProviderStatusCachesAndDegrades(t *testing.T) {
 	}
 }
 
+func TestWithProviderStatusClearsWindowsOnAccountSwitchAndSignOut(t *testing.T) {
+	t.Parallel()
+	usage := &runner.ProviderUsage{}
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	pct := func(v float64) *float64 { return &v }
+	backends := []workflowconfig.AgentBackend{
+		{ID: "claude", Kind: workflowconfig.AgentBackendClaudeCode},
+	}
+	baseReports := func(ts time.Time) []providercapacity.Report {
+		return []providercapacity.Report{
+			{Provider: "anthropic", Backend: "claude", AccountAlias: "runner", Models: []string{"provider_default"}, Availability: "unknown", ObservedAt: ts},
+		}
+	}
+	var current runner.AgentProviderStatus
+	probe := func(_ context.Context, _ workflowconfig.AgentBackend) (runner.AgentProviderStatus, error) {
+		return current, nil
+	}
+
+	current = runner.AgentProviderStatus{
+		Billing:         "subscription",
+		AccountIdentity: "alice@example.com",
+		RateLimits: &telemetry.RateLimits{
+			Primary:   &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: pct(42), ObservedAt: &now},
+			Secondary: &telemetry.RateLimitBucket{WindowKind: "seven_day", PercentUsed: pct(84), ObservedAt: &now},
+		},
+	}
+	first := withProviderUsage(withProviderStatus(t.Context(), baseReports(now), backends, now, probe, []*runner.ProviderUsage{usage}), []*runner.ProviderUsage{usage})
+	if first[0].AccountIdentity != "alice@example.com" || len(first[0].UsageWindows) != 2 {
+		t.Fatalf("initial report = %+v", first[0])
+	}
+
+	tSwitch := now.Add(61 * time.Second)
+	current = runner.AgentProviderStatus{
+		Billing:         "subscription",
+		AccountIdentity: "bob@example.com",
+		RateLimits:      nil,
+	}
+	switched := withProviderUsage(withProviderStatus(t.Context(), baseReports(tSwitch), backends, tSwitch, probe, []*runner.ProviderUsage{usage}), []*runner.ProviderUsage{usage})
+	if switched[0].AccountIdentity != "bob@example.com" || len(switched[0].UsageWindows) != 0 {
+		t.Fatalf("account switch report leaked prior account windows: %+v", switched[0])
+	}
+
+	tBobUsage := tSwitch.Add(61 * time.Second)
+	current = runner.AgentProviderStatus{
+		Billing:         "subscription",
+		AccountIdentity: "bob@example.com",
+		RateLimits: &telemetry.RateLimits{
+			Secondary: &telemetry.RateLimitBucket{WindowKind: "seven_day", PercentUsed: pct(15), ObservedAt: &tBobUsage},
+		},
+	}
+	bobReport := withProviderUsage(withProviderStatus(t.Context(), baseReports(tBobUsage), backends, tBobUsage, probe, []*runner.ProviderUsage{usage}), []*runner.ProviderUsage{usage})
+	if bobReport[0].AccountIdentity != "bob@example.com" || len(bobReport[0].UsageWindows) != 1 || *bobReport[0].UsageWindows[0].PercentUsed != 15 {
+		t.Fatalf("bob report = %+v", bobReport[0])
+	}
+
+	tSignOut := tBobUsage.Add(61 * time.Second)
+	current = runner.AgentProviderStatus{
+		Billing:         "unknown",
+		AccountIdentity: providercapacity.AccountIdentityUnauthenticated,
+		RateLimits:      nil,
+	}
+	signedOut := withProviderUsage(withProviderStatus(t.Context(), baseReports(tSignOut), backends, tSignOut, probe, []*runner.ProviderUsage{usage}), []*runner.ProviderUsage{usage})
+	if signedOut[0].AccountIdentity != providercapacity.AccountIdentityUnauthenticated || len(signedOut[0].UsageWindows) != 0 {
+		t.Fatalf("sign-out report leaked prior account windows: %+v", signedOut[0])
+	}
+}
+
 func TestRunnerProviderCommandIdentity(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
