@@ -348,31 +348,83 @@ func flattenLegacyModelSelection(raw legacyModelSelection, base *legacyModelSele
 		baseHasModel := selectionString(baseStage.Model) != ""
 		baseHasEffort := selectionString(baseStage.Effort) != ""
 		explicitLevel := selectionString(st.Level)
+		explicitModelEmpty := st.Model != nil && selectionString(st.Model) == ""
+		explicitEffortEmpty := st.Effort != nil && selectionString(st.Effort) == ""
 		inheritLevelDefaults := base == nil || explicitLevel != "" || rawHasLegacyLadder
 		lvl := explicitLevel
-		if lvl == "" && inheritLevelDefaults {
-			lvl = defaultLevel
+		if lvl == "" && (inheritLevelDefaults || explicitModelEmpty || explicitEffortEmpty) {
+			lvl = selectionString(baseStage.Level)
+			if lvl == "" {
+				lvl = defaultLevel
+			}
 		}
 		var lvlModel, lvlEffort string
 		if lvl != "" {
 			lvlModel, lvlEffort = levelDef(lvl)
 		}
-		if st.Model != nil {
+		if st.Model != nil && !explicitModelEmpty {
 			resolved := resolveAlias(*st.Model)
 			stage.Model = &resolved
-		} else if inheritLevelDefaults && !baseHasModel && (name != "review" || selectionString(st.Backend) != "" || selectionString(baseStage.Backend) != "") {
+		} else if (explicitModelEmpty || (inheritLevelDefaults && !baseHasModel)) && (name != "review" || selectionString(st.Backend) != "" || selectionString(baseStage.Backend) != "") {
 			if lvlModel != "" {
 				stage.Model = new(lvlModel)
 			}
 		}
-		if stage.Effort == nil && inheritLevelDefaults && !baseHasEffort && lvlEffort != "" {
+		if explicitEffortEmpty {
+			if lvlEffort != "" {
+				stage.Effort = new(lvlEffort)
+			}
+		} else if stage.Effort == nil && inheritLevelDefaults && !baseHasEffort && lvlEffort != "" {
 			stage.Effort = new(lvlEffort)
 		}
 		return stage
 	}
 
 	if raw.Stages != nil && len(raw.Stages) == 0 {
-		p.Stages = map[string]ModelSelectionStage{}
+		if raw.Enabled != nil && !*raw.Enabled {
+			p.Stages = map[string]ModelSelectionStage{}
+			return p
+		}
+		lvlModel, lvlEffort := levelDef(defaultLevel)
+		if lvlModel == "" {
+			lvlModel = normalModel
+		}
+		stages := map[string]ModelSelectionStage{}
+		for _, name := range []string{"plan", "code", "rework", "merge", "validator", "routine", "security_audit"} {
+			var st ModelSelectionStage
+			if base != nil {
+				if baseStage, ok := base.Stages[name]; ok && selectionString(baseStage.Backend) != "" {
+					st.Backend = new("")
+				}
+			}
+			if lvlModel != "" {
+				st.Model = new(lvlModel)
+			}
+			if lvlEffort != "" {
+				st.Effort = new(lvlEffort)
+			}
+			if st.Backend != nil || st.Model != nil || st.Effort != nil {
+				stages[name] = st
+			}
+		}
+		var reviewStage ModelSelectionStage
+		if base != nil {
+			if baseStage, ok := base.Stages["review"]; ok {
+				if selectionString(baseStage.Backend) != "" {
+					reviewStage.Backend = new("")
+				}
+				if selectionString(baseStage.Model) != "" {
+					reviewStage.Model = new("")
+				}
+			}
+		}
+		if lvlEffort != "" {
+			reviewStage.Effort = new(lvlEffort)
+		}
+		if reviewStage.Backend != nil || reviewStage.Model != nil || reviewStage.Effort != nil {
+			stages["review"] = reviewStage
+		}
+		p.Stages = stages
 		return p
 	}
 
