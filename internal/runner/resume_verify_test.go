@@ -3,6 +3,8 @@ package runner
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,11 +16,15 @@ import (
 )
 
 type stubResumeVerifyBackend struct {
-	verifyErr error
-	turnCalls int
+	verifyErr  error
+	turnCalls  int
+	beforeTurn func(AgentTurnRequest)
 }
 
-func (b *stubResumeVerifyBackend) RunTurn(_ context.Context, _ AgentTurnRequest, onUpdate AgentUpdateHandler) (AgentTurnResult, error) {
+func (b *stubResumeVerifyBackend) RunTurn(_ context.Context, req AgentTurnRequest, onUpdate AgentUpdateHandler) (AgentTurnResult, error) {
+	if b.beforeTurn != nil {
+		b.beforeTurn(req)
+	}
 	b.turnCalls++
 	if onUpdate != nil {
 		_ = onUpdate(AgentUpdate{
@@ -40,6 +46,8 @@ func (b *stubResumeVerifyBackend) VerifyResume(context.Context, AgentProcessRequ
 
 type stubSourceIterationExecution struct {
 	prepareCalls int
+	recovery     *tracker.NativeRecoveryDecision
+	observeErr   error
 }
 
 func (*stubSourceIterationExecution) Guard(ctx context.Context) (context.Context, func(), error) {
@@ -68,6 +76,17 @@ func (*stubSourceIterationExecution) SourceReview(context.Context) (NativeChange
 
 func (e *stubSourceIterationExecution) PrepareSourceIteration(context.Context, tracker.NativeChangeReference) error {
 	e.prepareCalls++
+	return nil
+}
+
+func (e *stubSourceIterationExecution) ObserveRuntime(_ context.Context, observation tracker.NativeRuntimeObservation) error {
+	if observation.Recovery != nil {
+		copyDecision := *observation.Recovery
+		e.recovery = &copyDecision
+		if e.observeErr != nil && strings.HasPrefix(observation.Recovery.Reason, "resume_unavailable") {
+			return e.observeErr
+		}
+	}
 	return nil
 }
 
@@ -257,4 +276,207 @@ func TestResumeVerifyFatalErrorsAbortCorrectionAndOrphanPaths(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestCorrectionResumeUnavailableRecordsBoundedReasonBeforeFreshTurn(t *testing.T) {
+	t.Parallel()
+
+	longUnavailableErr := fmt.Errorf("%w: resume_target_not_found: %s", ErrAgentResumeUnavailable, strings.Repeat("x", maxResumeUnavailableReasonBytes))
+	wantReason := resumeUnavailableRecoveryReason(longUnavailableErr)
+	if len(wantReason) > maxResumeUnavailableReasonBytes {
+		t.Fatalf("resumeUnavailableRecoveryReason() len = %d, want <= %d", len(wantReason), maxResumeUnavailableReasonBytes)
+	}
+
+	t.Run("review correction records bounded reason before fresh turn starts", func(t *testing.T) {
+		t.Parallel()
+
+		info := workspace.Info{Path: t.TempDir()}
+		source := &completedExecutionWorkspace{
+			retainedExecutionWorkspace: retainedExecutionWorkspace{
+				fakeWorkspaceBackend: &fakeWorkspaceBackend{
+					info:           info,
+					recoveryStates: []workspace.RecoveryState{{HeadSHA: "head"}},
+				},
+			},
+		}
+		execution := &stubSourceIterationExecution{}
+		var observedBeforeFresh *tracker.NativeRecoveryDecision
+		var freshTurnReq AgentTurnRequest
+		backend := &stubResumeVerifyBackend{verifyErr: longUnavailableErr}
+		backend.beforeTurn = func(req AgentTurnRequest) {
+			if backend.turnCalls == 1 {
+				freshTurnReq = req
+				if execution.recovery != nil {
+					copyDecision := *execution.recovery
+					observedBeforeFresh = &copyDecision
+				}
+			}
+		}
+
+		cfg := config.Config{}
+		cfg.Tracker.Kind = config.TrackerHubNative
+		cfg.Agents.Backends = []config.AgentBackend{{ID: "claude", Kind: config.AgentBackendClaudeCode, Command: "claude"}}
+		cfg.Agents.Routes = []config.AgentRoute{{Name: "default", Role: RoleCode, Backend: "claude", Model: "fable", Default: true}}
+
+		r, err := NewRunner(Dependencies{
+			ProjectID:     "prj_example",
+			ProcessSource: emptyProcessSource,
+			Workflow:      config.Workflow{Config: cfg, Prompt: "Fix the issue"},
+			Workspace:     source,
+			AgentBackends: map[string]AgentBackend{"claude": backend},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		reviewCalls := 0
+		req := RunRequest{
+			ProjectID: "prj_example",
+			Issue:     connector.Issue{ID: "wi_review_fallback", Identifier: "example-org/example-project#2278", Title: "Review fallback"},
+			Mode:      RunModeImplement,
+			Execution: execution,
+			reviewSource: func(_ context.Context, res *RunResult, _ *retainedReviewWorkspace) (string, error) {
+				reviewCalls++
+				if reviewCalls == 1 {
+					res.NativeChange = &NativeChange{ChangeID: "chg_1", VersionID: "ver_1", HeadSHA: "head_1", Changed: true}
+					return "p1: fix the defect", nil
+				}
+				return "", nil
+			},
+		}
+
+		if _, err := r.Run(t.Context(), req); err != nil {
+			t.Fatalf("Run() unexpected error = %v", err)
+		}
+		if backend.turnCalls != 2 {
+			t.Fatalf("turnCalls = %d, want 2", backend.turnCalls)
+		}
+		if execution.prepareCalls != 1 {
+			t.Fatalf("PrepareSourceIteration calls = %d, want 1", execution.prepareCalls)
+		}
+		if !agentResumeEmpty(freshTurnReq.Resume) {
+			t.Fatalf("fresh review correction turn kept resume = %+v", freshTurnReq.Resume)
+		}
+		if observedBeforeFresh == nil || observedBeforeFresh.Action != "fresh_checkout" || observedBeforeFresh.Reason != wantReason {
+			t.Fatalf("recovery decision observed before fresh turn = %+v, want action=%q reason=%q", observedBeforeFresh, "fresh_checkout", wantReason)
+		}
+	})
+
+	t.Run("review correction aborts when recovery observation write fails", func(t *testing.T) {
+		t.Parallel()
+
+		info := workspace.Info{Path: t.TempDir()}
+		source := &completedExecutionWorkspace{
+			retainedExecutionWorkspace: retainedExecutionWorkspace{
+				fakeWorkspaceBackend: &fakeWorkspaceBackend{
+					info:           info,
+					recoveryStates: []workspace.RecoveryState{{HeadSHA: "head"}},
+				},
+			},
+		}
+		observeErr := errors.New("hub observe runtime failed")
+		execution := &stubSourceIterationExecution{observeErr: observeErr}
+		backend := &stubResumeVerifyBackend{verifyErr: longUnavailableErr}
+
+		cfg := config.Config{}
+		cfg.Tracker.Kind = config.TrackerHubNative
+		cfg.Agents.Backends = []config.AgentBackend{{ID: "claude", Kind: config.AgentBackendClaudeCode, Command: "claude"}}
+		cfg.Agents.Routes = []config.AgentRoute{{Name: "default", Role: RoleCode, Backend: "claude", Model: "fable", Default: true}}
+
+		r, err := NewRunner(Dependencies{
+			ProjectID:     "prj_example",
+			ProcessSource: emptyProcessSource,
+			Workflow:      config.Workflow{Config: cfg, Prompt: "Fix the issue"},
+			Workspace:     source,
+			AgentBackends: map[string]AgentBackend{"claude": backend},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		req := RunRequest{
+			ProjectID: "prj_example",
+			Issue:     connector.Issue{ID: "wi_review_observe_err", Identifier: "example-org/example-project#2278", Title: "Review observe err"},
+			Mode:      RunModeImplement,
+			Execution: execution,
+			reviewSource: func(_ context.Context, res *RunResult, _ *retainedReviewWorkspace) (string, error) {
+				res.NativeChange = &NativeChange{ChangeID: "chg_1", VersionID: "ver_1", HeadSHA: "head_1", Changed: true}
+				return "p1: fix the defect", nil
+			},
+		}
+
+		_, err = r.Run(t.Context(), req)
+		if !errors.Is(err, observeErr) {
+			t.Fatalf("Run() error = %v, want %v", err, observeErr)
+		}
+		if backend.turnCalls != 1 {
+			t.Fatalf("turnCalls = %d, want 1", backend.turnCalls)
+		}
+		if execution.prepareCalls != 0 {
+			t.Fatalf("PrepareSourceIteration calls = %d, want 0", execution.prepareCalls)
+		}
+	})
+
+	t.Run("project gate source repair records bounded reason before fresh turn", func(t *testing.T) {
+		t.Parallel()
+
+		info := workspace.Info{Path: t.TempDir()}
+		source := &completedExecutionWorkspace{
+			retainedExecutionWorkspace: retainedExecutionWorkspace{
+				fakeWorkspaceBackend: &fakeWorkspaceBackend{
+					info:           info,
+					recoveryStates: []workspace.RecoveryState{{HeadSHA: "head"}},
+				},
+			},
+			validationExit:   1,
+			validationOutput: "source.go:4:2: project gate failure",
+		}
+		cfg := config.Config{}
+		cfg.Gate.Run = "make check"
+		r, err := NewRunner(Dependencies{
+			ProcessSource: emptyProcessSource,
+			Workflow:      config.Workflow{Config: cfg},
+			Workspace:     source,
+			AgentBackend:  &fakeCodexClient{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		execution := &spooledRoundExecution{}
+		run := &runnerRun{
+			r:              r,
+			runWorkspace:   source,
+			info:           info,
+			workspaceIssue: workspace.Issue{PhaseSource: &tracker.NativePhaseReceipt{}},
+			backend:        &stubResumeVerifyBackend{verifyErr: longUnavailableErr},
+			req: RunRequest{
+				Execution:          execution,
+				artifactSpool:      &sourceArtifactSpool{},
+				finalizeNativeWork: true,
+				reviewSource:       func(context.Context, *RunResult, *retainedReviewWorkspace) (string, error) { return "", nil },
+			},
+		}
+		execState := &agentTurnExecution{
+			turnResult: AgentTurnResult{
+				ThreadID:  "11111111-1111-4111-8111-111111111111",
+				SessionID: "11111111-1111-4111-8111-111111111111",
+			},
+		}
+		result := RunResult{TurnStarted: true, FinalState: FinalStateCompleted}
+		verdictAttempted := false
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+
+		_, _, continueRepair, repairErr := run.prepareAndHandleSourceRepair(ctx, ctx, ctx, execState, &result, nil, &verdictAttempted)
+		if repairErr != nil || !continueRepair {
+			t.Fatalf("prepareAndHandleSourceRepair() = continue:%t err:%v, want true/nil", continueRepair, repairErr)
+		}
+		if !agentResumeEmpty(run.turnRequest.Resume) {
+			t.Fatalf("fresh source repair turn kept resume = %+v", run.turnRequest.Resume)
+		}
+		if execution.runtime.Recovery == nil || execution.runtime.Recovery.Action != "fresh_checkout" || execution.runtime.Recovery.Reason != wantReason {
+			t.Fatalf("recovery decision = %+v, want action=%q reason=%q", execution.runtime.Recovery, "fresh_checkout", wantReason)
+		}
+	})
 }
