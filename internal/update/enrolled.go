@@ -13,7 +13,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 )
 
-const enrolledTargetRefusal = "Requested update target is not applicable to the observed runner state"
+const enrolledTargetRefusal = runnerauth.UpdateTargetNotApplicableReason
 
 func (s *Scheduler) EnrolledUpdate(ctx context.Context, running runnerauth.BuildEvidence, request *runnerauth.UpdateRequest) *runnerauth.UpdateObservation {
 	if s == nil {
@@ -87,8 +87,15 @@ func (s *Scheduler) EnrolledUpdate(ctx context.Context, running runnerauth.Build
 	if !stateValid {
 		return observed
 	}
+	var installed *runnerauth.BuildEvidence
+	if observed.Receipt != nil {
+		installed = observed.Receipt.Applied
+		if installed == nil {
+			installed = observed.Receipt.VerifiedTarget
+		}
+	}
 	retry := observed.Receipt != nil && observed.Receipt.Request == *request && observed.Receipt.FailureReason != "" && observed.Receipt.FailureReason != enrolledTargetRefusal && (observed.Receipt.Status == "refused" || observed.Receipt.Status == "uncertain")
-	alreadyRunning := observed.Supported && request.Service == observed.Service && request.Release && observed.Running.VerifiedRelease && strings.TrimPrefix(request.Version, "v") == strings.TrimPrefix(observed.Running.Version, "v")
+	alreadyRunning := observed.Supported && request.Service == observed.Service && request.Release && observed.Running.VerifiedRelease && strings.TrimPrefix(request.Version, "v") == strings.TrimPrefix(observed.Running.Version, "v") && !s.hasNewerAppliedTarget(request.Version, installed)
 	if observed.Receipt != nil && observed.Receipt.Request.ID == request.ID {
 		if observed.Supported && observed.Receipt.Request == *request && observed.Receipt.ExecutionReady() && !running.VerifiedRelease && running.Source == "release" && strings.TrimPrefix(request.Version, "v") == strings.TrimPrefix(running.Version, "v") && s.cfg.ReserveIdle != nil {
 			releaseIdle, idle := s.cfg.ReserveIdle(ctx)
@@ -107,33 +114,32 @@ func (s *Scheduler) EnrolledUpdate(ctx context.Context, running runnerauth.Build
 	if request.Validate() != nil {
 		return observed
 	}
-	var installed *runnerauth.BuildEvidence
-	if observed.Receipt != nil {
-		installed = observed.Receipt.Applied
-		if installed == nil {
-			installed = observed.Receipt.VerifiedTarget
-		}
-	}
-	state := s.Status().State
-	installedCurrent := observed.Running.VerifiedRelease || state == "restart_requested" || state == "applied" || state == "applied_restart_deferred"
-	if !retry && observed.Supported && request.Release && installedCurrent && installed != nil && installed.VerifiedRelease && request.Version == installed.Version {
-		return observed
-	}
-	if alreadyRunning && !s.hasNewerAppliedTarget(request.Version, installed) {
+	if alreadyRunning {
 		witnessed := observed.Running
 		applied := observed.Running
+		executionArtifact := false
+		if observed.Receipt != nil && observed.Receipt.Applied != nil && observed.Running.Matches(*observed.Receipt.Applied) && observed.Receipt.Applied.VerifiedRelease {
+			applied = *observed.Receipt.Applied
+			executionArtifact = observed.Receipt.ExecutionArtifact
+		}
 		receipt := &runnerauth.UpdateReceipt{
-			Request:    *request,
-			Status:     "running",
-			Applied:    &applied,
-			Running:    &witnessed,
-			ObservedAt: s.cfg.Now().UTC(),
+			ExecutionArtifact: executionArtifact,
+			Request:           *request,
+			Status:            "running",
+			Applied:           &applied,
+			Running:           &witnessed,
+			ObservedAt:        s.cfg.Now().UTC(),
 		}
 		s.setEnrolledReceipt(receipt)
 		if s.persistCurrentState() != nil {
 			return nil
 		}
 		return s.enrolledObservation(running)
+	}
+	state := s.Status().State
+	installedCurrent := observed.Running.VerifiedRelease || state == "restart_requested" || state == "applied" || state == "applied_restart_deferred"
+	if !retry && observed.Supported && request.Release && installedCurrent && installed != nil && installed.VerifiedRelease && request.Version == installed.Version {
+		return observed
 	}
 	receipt := &runnerauth.UpdateReceipt{Request: *request, Status: "refused", FailureReason: enrolledTargetRefusal, ObservedAt: s.cfg.Now().UTC()}
 	repair := request.Release && strings.TrimPrefix(request.Version, "v") == strings.TrimPrefix(running.Version, "v") && running.Source == "release" && !observed.Running.VerifiedRelease

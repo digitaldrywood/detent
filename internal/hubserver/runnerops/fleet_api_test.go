@@ -262,6 +262,7 @@ func TestHostedFleetRunnerViewUpdateDiagnostics(t *testing.T) {
 		runningVersion  string
 		verifiedRelease bool
 		requestVersion  string
+		failureReason   string
 		supported       bool
 		wantUpdate      string
 		wantHealth      string
@@ -295,6 +296,16 @@ func TestHostedFleetRunnerViewUpdateDiagnostics(t *testing.T) {
 			wantHealth:      "online",
 		},
 		{
+			name:           "genuine verification refusal on unverified matching version with up_to_date discovery surfaces in Diagnostics",
+			discovery:      "up_to_date",
+			runningVersion: "1.2.4",
+			requestVersion: "1.2.4",
+			failureReason:  "Release signature verification failed",
+			supported:      true,
+			wantUpdate:     "refused",
+			wantHealth:     "needs_attention",
+		},
+		{
 			name:            "genuine refusal while behind Hub version surfaces in Diagnostics",
 			discovery:       "up_to_date",
 			runningVersion:  "1.2.3",
@@ -325,6 +336,10 @@ func TestHostedFleetRunnerViewUpdateDiagnostics(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
+			failureReason := test.failureReason
+			if failureReason == "" {
+				failureReason = runnerauth.UpdateTargetNotApplicableReason
+			}
 			request := runnerauth.UpdateRequest{
 				RequestedAt:           now.Add(-time.Minute),
 				ID:                    "update_follow_hub",
@@ -353,7 +368,7 @@ func TestHostedFleetRunnerViewUpdateDiagnostics(t *testing.T) {
 				Receipt: &runnerauth.UpdateReceipt{
 					Request:       request,
 					Status:        "refused",
-					FailureReason: "Requested update target is not applicable to the observed runner state",
+					FailureReason: failureReason,
 					ObservedAt:    now.Add(-30 * time.Second),
 				},
 				ObservedAt: now,
