@@ -12,6 +12,8 @@ import type { ChatAttachment, ChatMessage, ProposedPlan } from "../../types.ts";
 import type { WorkLogEntry } from "../../session-logic.ts";
 import { deltaText, type ConversationDetail } from "../../runtime/state/conversationState.ts";
 
+export type DurableActionStatus = "completed" | "cancelled";
+
 /** The three cards a status or tool message can carry. */
 export interface TimelineCards {
   readonly action?: { readonly action: Record<string, unknown>; readonly conversation_id: string };
@@ -20,6 +22,22 @@ export interface TimelineCards {
   readonly attention?: readonly AttentionItem[];
   /** The message's own prose, which the card renders as its preamble. */
   readonly text: string;
+}
+
+/** Durable action decisions recorded by the Hub across the loaded transcript. */
+export function readActionResults(messages: readonly Message[]): ReadonlyMap<string, DurableActionStatus> {
+  const results = new Map<string, DurableActionStatus>();
+  for (const message of messages) {
+    const id = message.data.operator_action_result;
+    if (typeof id !== "string" || id === "") continue;
+    const rawStatus = message.data.operator_action_status;
+    if (rawStatus === "rejected" || rawStatus === "cancelled" || message.delivery === "rejected") {
+      results.set(id, "cancelled");
+    } else {
+      results.set(id, "completed");
+    }
+  }
+  return results;
 }
 
 /** The cards on one message, or `undefined` when it carries none. */

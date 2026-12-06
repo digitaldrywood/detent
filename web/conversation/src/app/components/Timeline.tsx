@@ -17,7 +17,7 @@ import {
   unanchoredQuestions,
 } from "../../runtime/state/conversationState.ts";
 import { useTheme } from "../adapters/theme.ts";
-import { readTimelineCards, timelineSources } from "../adapters/timelineEntries.ts";
+import { readActionResults, readTimelineCards, timelineSources } from "../adapters/timelineEntries.ts";
 import { TimelineCardsProvider } from "./TimelineCards.tsx";
 import { PendingRow } from "./PendingRow.tsx";
 import type { ExecutionSurface } from "../lib/execution.ts";
@@ -105,9 +105,15 @@ export function Timeline(props: TimelineProps): React.ReactElement {
     [detail.messages],
   );
 
+  const actionResultsById = React.useMemo(
+    () => readActionResults(detail.messages),
+    [detail.messages],
+  );
+
   const cardContext = React.useMemo(
     () => ({
       cardsByMessageId,
+      actionResultsById,
       messagesById,
       surface,
       onCreateIssue: props.onCreateIssue,
@@ -116,6 +122,7 @@ export function Timeline(props: TimelineProps): React.ReactElement {
     }),
     [
       cardsByMessageId,
+      actionResultsById,
       messagesById,
       surface,
       props.onCreateIssue,
