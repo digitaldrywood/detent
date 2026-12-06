@@ -694,7 +694,12 @@ func (s *Server) applyCompletedActionReceipt(ctx context.Context, message *Conve
 	}
 	payload := map[string]any{}
 	if len(message.Data) > 0 {
-		_ = json.Unmarshal(message.Data, &payload)
+		if err := json.Unmarshal(message.Data, &payload); err != nil {
+			return fmt.Errorf("decode action message data: %w", err)
+		}
+		if payload == nil {
+			payload = map[string]any{}
+		}
 	}
 	payload["operator_action_result"] = receipt.CommandKey
 	payload["operator_action_status"] = "succeeded"
