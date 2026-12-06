@@ -32,6 +32,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/conversations"
 	"github.com/digitaldrywood/detent/internal/hubserver/conversations/contentrecords"
+	"github.com/digitaldrywood/detent/internal/hubserver/conversationstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
@@ -938,12 +939,60 @@ func (s *Service) moveAnswerDeps() coordinator.MoveAnswerDeps {
 	return coordinator.MoveAnswerDeps{ReadTenant: s.readConversationTenant, ReadAttempt: s.readNativeAttemptTenant}
 }
 
+func (s *Service) readCoordinatorActionState(ctx context.Context, action chat.Action) (coordinator.ActionState, error) {
+	var state coordinator.ActionState
+	var proposalData json.RawMessage
+	var proposalRef attachment.ArchiveReference
+	hasProposalRef := false
+	err := s.readConversationTenant(ctx, tracker.OrganizationID(action.OrganizationID), func(r tenantstore.Reader) error {
+		decisions, err := r.FilteredMessages(ctx, conversationstore.MessageFilter{ConversationID: action.ConversationID, OperatorResult: action.ID, Limit: 1})
+		if err != nil {
+			return err
+		}
+		if len(decisions.Items) > 0 {
+			state.Decision = coordinator.DecisionStatusFromStore(decisions.Items[0])
+		}
+		proposals, err := r.FilteredMessages(ctx, conversationstore.MessageFilter{ConversationID: action.ConversationID, OperatorActionID: action.ID, Limit: 1})
+		if err != nil {
+			return err
+		}
+		if len(proposals.Items) > 0 {
+			proposalData = proposals.Items[0].Data
+			if proposals.Items[0].ContentReference != "" {
+				object, err := r.ConversationContent(ctx, proposals.Items[0].ContentReference)
+				if err != nil {
+					return err
+				}
+				proposalRef = object.Reference
+				hasProposalRef = true
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return coordinator.ActionState{}, err
+	}
+	if hasProposalRef {
+		var content conversations.ConversationContent
+		if err := s.readConversationObject(ctx, action.OrganizationID, proposalRef, &content); err != nil {
+			return coordinator.ActionState{}, err
+		}
+		proposalData = content.Data
+	}
+	if proposal, ok := coordinator.DecodeProposalAction(proposalData); ok {
+		state.Proposal = proposal
+	}
+	return state, nil
+}
+
 func (s *Service) actionHTTPDeps() coordinator.ActionHTTPDeps {
 	return coordinator.ActionHTTPDeps{
 		InvalidRequest:   s.InvalidAPIRequest,
 		APIError:         s.NativeAPIError,
 		ReadConversation: s.readPGConversation,
 		Authorize:        s.authorizeConversationScopePG,
+		AuthorizeAction:  s.authorizeCoordinatorAction,
+		ReadState:        s.readCoordinatorActionState,
 		CatalogWrite:     coordinatorCatalogWrite,
 		Execute:          s.executeCoordinatorAction,
 		Publish:          s.publishCoordinatorDecision,
