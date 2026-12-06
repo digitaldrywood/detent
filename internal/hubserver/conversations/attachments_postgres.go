@@ -218,6 +218,9 @@ func (s *Server) commandUploadAttachmentPG(ctx context.Context, scope hubauth.In
 		if err := w.LockArchiveAccounting(ctx); err != nil {
 			return err
 		}
+		if err := w.RequireConversationStagingOwner(ctx, stage); err != nil {
+			return err
+		}
 		usage, err := w.AdjustCollaborationBytes(ctx, a.Size, limit)
 		if errors.Is(err, corestore.ErrNotFound) {
 			return attachmentAccountingUnavailable()

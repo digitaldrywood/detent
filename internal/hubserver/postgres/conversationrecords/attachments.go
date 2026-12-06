@@ -204,9 +204,6 @@ func PlanDeletedConversationAttachmentReclaim(ctx context.Context, tx pgcore.Tra
 	if charged > 0 && !host.ArchiveBillingPresent() {
 		return conversationstore.AttachmentReclaimPlan{}, nil
 	}
-	if _, err := tx.DB.Exec(ctx, `DELETE FROM archive_object_owners WHERE organization_id=$1 AND archive_id=$2 AND owner_kind='conversation-publication' AND created_at<=$3`, tx.Organization, object.ArchiveID, now.Add(-conversationstore.AttachmentReclaimLease)); err != nil {
-		return conversationstore.AttachmentReclaimPlan{}, pgcore.MapError(ctx, err)
-	}
 	referenced, err := conversationBlobReferencedOutside(ctx, tx, host, object.ArchiveID, a.ContentID, id, object.Reference.Key)
 	if err != nil || referenced {
 		return conversationstore.AttachmentReclaimPlan{}, err
@@ -240,11 +237,11 @@ func HasConversationAttachmentReclaimLease(ctx context.Context, tx pgcore.Transa
 	return held, pgcore.MapError(ctx, err)
 }
 
-func RequireConversationPublicationOwner(ctx context.Context, tx pgcore.Transaction, host AttachmentHost, owner artifactstore.ArchiveOwner) error {
+func RequireConversationStagingOwner(ctx context.Context, tx pgcore.Transaction, host AttachmentHost, owner artifactstore.ArchiveOwner) error {
 	if err := tx.CheckOrganization(owner.OrganizationID); err != nil {
 		return err
 	}
-	if owner.ArchiveID == "" || owner.Kind != "conversation-publication" || owner.ID == "" {
+	if owner.ArchiveID == "" || (owner.Kind != "conversation-publication" && owner.Kind != "conversation-upload") || owner.ID == "" {
 		return corestore.ErrInvalidPage
 	}
 	if _, err := host.ArchiveBytes(ctx); err != nil {
@@ -259,7 +256,7 @@ func RequireConversationPublicationOwner(ctx context.Context, tx pgcore.Transact
 		return pgcore.MapError(ctx, err)
 	}
 	var held bool
-	err = tx.DB.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM archive_object_owners WHERE organization_id=$1 AND archive_id=$2 AND owner_kind='conversation-publication' AND owner_id=$3)`, tx.Organization, owner.ArchiveID, owner.ID).Scan(&held)
+	err = tx.DB.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM archive_object_owners WHERE organization_id=$1 AND archive_id=$2 AND owner_kind=$3 AND owner_id=$4)`, tx.Organization, owner.ArchiveID, owner.Kind, owner.ID).Scan(&held)
 	if err != nil {
 		return pgcore.MapError(ctx, err)
 	}
