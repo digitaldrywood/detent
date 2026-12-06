@@ -483,9 +483,17 @@ it("deduplicates aliased providers, displays account_label, and renders CI-only 
     check_only: true,
     provider_capacity: [base.provider_capacity[0]!],
   };
-  render(<CapacityPanel runners={[agentRunner, ciRunner]} now={now} />);
+  const updatingRunner = {
+    ...runners[2]!,
+    state: "active",
+    health: "online",
+    connection_health: "online",
+    update: { status: "applying", desired: { version: "v1.2.4" } },
+    problems: [],
+  };
+  render(<CapacityPanel runners={[agentRunner, ciRunner, updatingRunner]} now={now} />);
   const rows = screen.getAllByTestId("runner-capacity");
-  expect(rows).toHaveLength(2);
+  expect(rows).toHaveLength(3);
   expect(within(rows[0]!).getAllByTestId("provider-capacity-item")).toHaveLength(1);
   expect(within(rows[0]!).getByText("claude")).toBeTruthy();
   expect(within(rows[0]!).getByText("operator@example.com")).toBeTruthy();
@@ -495,6 +503,8 @@ it("deduplicates aliased providers, displays account_label, and renders CI-only 
   expect(within(rows[1]!).queryByRole("img", { name: "Offline" })).toBeNull();
   expect(within(rows[1]!).getByText("CI checks only")).toBeTruthy();
   expect(within(rows[1]!).queryByTestId("provider-capacity-item")).toBeNull();
+  const updatingDot = within(rows[2]!).getByRole("img", { name: "Updating" });
+  expect(updatingDot.querySelector("span")?.className).toContain("bg-warning");
 });
 
 it("renders runner capacity while the diagnostics report is pending", async () => {

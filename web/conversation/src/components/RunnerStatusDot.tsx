@@ -40,6 +40,7 @@ export function RunnerStatusDot({
   const asleep = runner?.health === "asleep";
   const offline = !asleep && ["offline", "stale", "revoked", "expired"].includes(runner?.connection_health ?? runner?.health ?? "");
   const draining = runner?.state === "draining" || runner?.update?.status === "draining";
+  const updating = runner?.update?.status === "applying";
   const failed =
     runner?.state === "failed" ||
     (runner?.state === "active" && runner.health === "failed");
@@ -49,16 +50,19 @@ export function RunnerStatusDot({
   const healthy =
     runner?.state === "active" &&
     !attention &&
+    !updating &&
     (runner.health === "healthy" || runner.health === "online");
   const computedLabel = asleep ? "Asleep" : offline ? "Offline" : draining ? "Draining" : failed
     ? "Failed"
     : runner?.state === "paused"
       ? "Paused"
-      : attention
-        ? "Needs attention"
-        : healthy
-          ? "Healthy"
-          : "Offline";
+      : updating
+        ? "Updating"
+        : attention
+          ? "Needs attention"
+          : healthy
+            ? "Healthy"
+            : "Offline";
   const label = labelOverride ?? computedLabel;
   return (
     <span
@@ -73,7 +77,7 @@ export function RunnerStatusDot({
           "size-2 shrink-0 rounded-full",
           asleep || offline ? "bg-muted-foreground" : draining ? "border-2 border-primary" : failed
             ? "bg-error"
-            : attention
+            : attention || updating
               ? "bg-warning"
               : healthy
                 ? "bg-success motion-safe:animate-status-pulse"

@@ -63,17 +63,27 @@ function compareCanonicalBackend(left: ProviderCapacity, right: ProviderCapacity
   return leftNorm.localeCompare(rightNorm);
 }
 
+function fractionalNanos(iso?: string): number {
+  if (!iso) return 0;
+  const match = /\.(\d+)/.exec(iso);
+  if (!match) return 0;
+  return Number(match[1]!.slice(0, 9).padEnd(9, "0"));
+}
+
+function compareObservedAt(left?: string, right?: string): number {
+  const leftMs = left ? Date.parse(left) : Number.NaN;
+  const rightMs = right ? Date.parse(right) : Number.NaN;
+  const leftValid = Number.isFinite(leftMs);
+  const rightValid = Number.isFinite(rightMs);
+  if (leftValid !== rightValid) return leftValid ? 1 : -1;
+  if (!leftValid) return 0;
+  if (leftMs !== rightMs) return leftMs - rightMs;
+  return fractionalNanos(left) - fractionalNanos(right);
+}
+
 function preferWindow(current: UsageWindow, candidate: UsageWindow): UsageWindow {
-  const currentObserved = current.observed_at ? Date.parse(current.observed_at) : Number.NaN;
-  const candidateObserved = candidate.observed_at ? Date.parse(candidate.observed_at) : Number.NaN;
-  const currentValid = Number.isFinite(currentObserved);
-  const candidateValid = Number.isFinite(candidateObserved);
-  if (currentValid && candidateValid && currentObserved !== candidateObserved) {
-    return candidateObserved > currentObserved ? candidate : current;
-  }
-  if (candidateValid !== currentValid) {
-    return candidateValid ? candidate : current;
-  }
+  const order = compareObservedAt(candidate.observed_at, current.observed_at);
+  if (order !== 0) return order > 0 ? candidate : current;
   const currentHasPercent = current.percent_used !== undefined;
   const candidateHasPercent = candidate.percent_used !== undefined;
   if (currentHasPercent !== candidateHasPercent) {
@@ -108,6 +118,8 @@ export function deduplicateProviderCapacities(capacities: readonly ProviderCapac
       if (labels?.size === 1) {
         const [onlyLabel] = labels;
         identityKey = `${providerKey}::label:${onlyLabel}`;
+      } else if (labels && labels.size > 1) {
+        identityKey = `${providerKey}::ambiguous:${aliasKey}:${entry.backend.trim().toLowerCase()}`;
       } else {
         identityKey = `${providerKey}::unlabeled:${aliasKey}`;
       }
@@ -155,7 +167,7 @@ export function deduplicateProviderCapacities(capacities: readonly ProviderCapac
     const latestObserved = sorted
       .map((item) => item.observed_at)
       .filter((value) => Number.isFinite(Date.parse(value)))
-      .sort((left, right) => Date.parse(right) - Date.parse(left))[0] ?? primary.observed_at;
+      .sort((left, right) => compareObservedAt(right, left))[0] ?? primary.observed_at;
     return {
       capacity: {
         ...primary,

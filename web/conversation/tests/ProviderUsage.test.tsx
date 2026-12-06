@@ -63,29 +63,30 @@ describe("deduplicateProviderCapacities", () => {
     expect(result.map((item) => item.capacity.billing).sort()).toEqual(["api_key", "subscription"]);
   });
 
-  it("does not merge an unlabeled entry when multiple labeled accounts share the same alias regardless of order", () => {
+  it("does not merge unlabeled entries when multiple labeled accounts share the same alias regardless of order", () => {
     const first = makeCapacity(25, { backend: "claude", account_alias: "default", account_label: "one@example.com" });
     const second = makeCapacity(50, { backend: "claude", account_alias: "default", account_label: "two@example.com" });
-    const unlabeled = makeCapacity(75, { backend: "claude-design", account_alias: "default", account_label: undefined });
-    expect(deduplicateProviderCapacities([first, second, unlabeled])).toHaveLength(3);
-    expect(deduplicateProviderCapacities([unlabeled, first, second])).toHaveLength(3);
+    const unlabeledOne = makeCapacity(75, { backend: "claude-design", account_alias: "default", account_label: undefined });
+    const unlabeledTwo = makeCapacity(80, { backend: "claude-review", account_alias: "default", account_label: undefined });
+    expect(deduplicateProviderCapacities([first, second, unlabeledOne, unlabeledTwo])).toHaveLength(4);
+    expect(deduplicateProviderCapacities([unlabeledTwo, unlabeledOne, first, second])).toHaveLength(4);
   });
 
-  it("prefers newer observed_at over an older numeric reading when merging usage windows", () => {
+  it("prefers newer observed_at (including sub-millisecond precision) over an older numeric reading", () => {
     const staleNumeric = makeCapacity(90, {
       backend: "claude",
       account_alias: "default",
-      usage_windows: [{ kind: "five_hour", percent_used: 90, observed_at: "2026-12-04T19:00:00Z", reset_at: "2026-12-04T20:00:00Z" }],
+      usage_windows: [{ kind: "five_hour", percent_used: 90, observed_at: "2026-12-04T20:55:00.123100Z", reset_at: "2026-12-04T21:00:00Z" }],
     });
     const newerUnknown = makeCapacity(undefined, {
       backend: "claude-design",
       account_alias: "default",
-      usage_windows: [{ kind: "five_hour", percent_used: undefined, observed_at: "2026-12-04T20:55:00Z", reset_at: "2026-12-05T01:00:00Z" }],
+      usage_windows: [{ kind: "five_hour", percent_used: undefined, observed_at: "2026-12-04T20:55:00.123900Z", reset_at: "2026-12-05T01:00:00Z" }],
     });
     const result = deduplicateProviderCapacities([staleNumeric, newerUnknown]);
     expect(result).toHaveLength(1);
     expect(result[0]!.capacity.backend).toBe("claude");
     expect(result[0]!.capacity.usage_windows?.[0]?.percent_used).toBeUndefined();
-    expect(result[0]!.capacity.usage_windows?.[0]?.observed_at).toBe("2026-12-04T20:55:00Z");
+    expect(result[0]!.capacity.usage_windows?.[0]?.observed_at).toBe("2026-12-04T20:55:00.123900Z");
   });
 });
