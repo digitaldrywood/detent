@@ -12,7 +12,7 @@ import type { ChatAttachment, ChatMessage, ProposedPlan } from "../../types.ts";
 import type { WorkLogEntry } from "../../session-logic.ts";
 import { deltaText, type ConversationDetail } from "../../runtime/state/conversationState.ts";
 
-export type DurableActionStatus = "completed" | "cancelled";
+export type DurableActionStatus = "running" | "completed" | "cancelled" | "failed";
 
 /** The three cards a status or tool message can carry. */
 export interface TimelineCards {
@@ -35,6 +35,10 @@ export function readActionResults(messages: readonly Message[]): ReadonlyMap<str
       results.set(id, "cancelled");
     } else if (rawStatus === "succeeded" || rawStatus === "completed" || (rawStatus === undefined && message.delivery === "completed")) {
       results.set(id, "completed");
+    } else if (rawStatus === "failed" || message.delivery === "failed") {
+      results.set(id, "failed");
+    } else if (rawStatus === "pending" || message.delivery === "sending") {
+      results.set(id, "running");
     }
   }
   return results;

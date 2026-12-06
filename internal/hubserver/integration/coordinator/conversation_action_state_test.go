@@ -1,11 +1,16 @@
 package coordinator_test
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"testing"
 
+	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/chat"
 	convpkg "github.com/digitaldrywood/detent/internal/conversation"
 	"github.com/digitaldrywood/detent/internal/hubserver"
@@ -14,13 +19,27 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/integration/hubfixture"
 )
 
+type interruptibleContents struct {
+	*contents
+	failSubstring []byte
+	failedOnce    atomic.Bool
+}
+
+func (c *interruptibleContents) PublishContent(ctx context.Context, organization string, content []byte) (attachment.ArchiveReference, error) {
+	if len(c.failSubstring) > 0 && bytes.Contains(content, c.failSubstring) && c.failedOnce.CompareAndSwap(false, true) {
+		return attachment.ArchiveReference{}, errors.New("injected publication interruption")
+	}
+	return c.contents.PublishContent(ctx, organization, content)
+}
+
 func TestConversationActionDurableStateAcrossClients(t *testing.T) {
 	t.Parallel()
+	archive := &interruptibleContents{contents: &contents{objects: map[string][]byte{}}}
 	f := hubfixture.NewDefaultNative(t, hubfixture.Config{
 		Conversation: &hubserver.ConversationConfig{
 			Enabled:         true,
 			Workspace:       t.TempDir(),
-			ArchiveContents: &contents{objects: map[string][]byte{}},
+			ArchiveContents: archive,
 		},
 	})
 	created := f.Hub.Request(t, http.MethodPost, f.Base+"/conversations", hubfixture.AdminToken, map[string]any{"key": "durable-action-chat"})
@@ -188,6 +207,87 @@ func TestConversationActionDurableStateAcrossClients(t *testing.T) {
 	hubfixture.Decode(t, f.Hub.Request(t, http.MethodGet, f.Base+"/sprite-pool", hubfixture.AdminToken, nil), &pool)
 	if pool.Revision != wantRevision || pool.ShareIdleCapacity != wantShared {
 		t.Fatalf("sprite pool state %+v disagrees with winning decision (want revision=%d share_idle_capacity=%t)", pool, wantRevision, wantShared)
+	}
+
+	// Reusing a completed request ID with different arguments (without a stored proposal) conflicts even when message data is archived.
+	differentChange := coordinator.SpriteChange{Revision: wantRevision, Input: coordinator.SpriteArguments{MinRunners: new(0), MaxRunners: new(0), ShareIdleCapacity: new(!wantShared)}}
+	differentRaw, err := json.Marshal(differentChange)
+	if err != nil {
+		t.Fatal(err)
+	}
+	differentPayloadSameRequestID := secondAction
+	differentPayloadSameRequestID.Arguments = differentRaw
+	hubfixture.RequireStatus(t, f.Hub.Request(t, http.MethodPost, actionsPath, hubfixture.AdminToken, differentPayloadSameRequestID), http.StatusConflict)
+
+	// Commit one mutation, interrupt completion publication, then recover through the action owner and reload with exactly one mutation.
+	interruptedChange := coordinator.SpriteChange{Revision: wantRevision, Input: coordinator.SpriteArguments{MinRunners: new(0), MaxRunners: new(0), ShareIdleCapacity: new(!wantShared)}}
+	interruptedRaw, err := json.Marshal(interruptedChange)
+	if err != nil {
+		t.Fatal(err)
+	}
+	interruptedAction := chat.Action{
+		Kind:      "set_sprite_pool",
+		ProjectID: string(f.Project.ID),
+		RequestID: "req_interrupted_publish",
+		Title:     "set sprite pool",
+		Arguments: interruptedRaw,
+	}
+	archive.failSubstring = []byte(`"operator_action_result":"req_interrupted_publish","operator_action_status":"succeeded"`)
+	interruptedResp := f.Hub.Request(t, http.MethodPost, actionsPath, hubfixture.AdminToken, interruptedAction)
+	if interruptedResp.Code == http.StatusOK {
+		t.Fatalf("expected injected publication interruption to fail initial POST, got 200 (%s)", interruptedResp.Body.String())
+	}
+	if !archive.failedOnce.Load() {
+		t.Fatal("expected publication interruption to trigger once")
+	}
+
+	// Reload before recovery sees the pending claim and the single committed sprite pool mutation.
+	snapshotResp = f.Hub.Request(t, http.MethodGet, conversationPath, hubfixture.AdminToken, nil)
+	hubfixture.RequireStatus(t, snapshotResp, http.StatusOK)
+	snapshot = conversations.ConversationSnapshot{}
+	hubfixture.Decode(t, snapshotResp, &snapshot)
+	foundInterruptedPending := 0
+	for _, message := range snapshot.Messages {
+		data, _ := message.Data.(map[string]any)
+		if data["operator_action_result"] == interruptedAction.RequestID {
+			foundInterruptedPending++
+			if data["operator_action_status"] != string(chat.ActionPending) || message.Delivery != convpkg.DeliverySending {
+				t.Fatalf("unexpected pre-recovery message: data=%#v delivery=%q", data, message.Delivery)
+			}
+		}
+	}
+	if foundInterruptedPending != 1 {
+		t.Fatalf("found %d pending messages before recovery, want 1", foundInterruptedPending)
+	}
+
+	// Recovery through the action owner finalizes the pending claim without executing a second mutation.
+	hubfixture.RequireStatus(t, f.Hub.Request(t, http.MethodPost, actionsPath, hubfixture.AdminToken, interruptedAction), http.StatusOK)
+
+	// Reloading after recovery shows one completed message and exactly one mutation on the sprite pool.
+	snapshotResp = f.Hub.Request(t, http.MethodGet, conversationPath, hubfixture.AdminToken, nil)
+	hubfixture.RequireStatus(t, snapshotResp, http.StatusOK)
+	snapshot = conversations.ConversationSnapshot{}
+	hubfixture.Decode(t, snapshotResp, &snapshot)
+	foundInterruptedCompleted := 0
+	for _, message := range snapshot.Messages {
+		data, _ := message.Data.(map[string]any)
+		if data["operator_action_result"] == interruptedAction.RequestID {
+			foundInterruptedCompleted++
+			if data["operator_action_status"] != string(chat.ActionSucceeded) || message.Delivery != convpkg.DeliveryCompleted {
+				t.Fatalf("unexpected recovered completion message: data=%#v delivery=%q", data, message.Delivery)
+			}
+		}
+	}
+	if foundInterruptedCompleted != 1 {
+		t.Fatalf("found %d recovered completion messages, want 1", foundInterruptedCompleted)
+	}
+	pool = struct {
+		Revision          int64 `json:"revision"`
+		ShareIdleCapacity bool  `json:"share_idle_capacity"`
+	}{}
+	hubfixture.Decode(t, f.Hub.Request(t, http.MethodGet, f.Base+"/sprite-pool", hubfixture.AdminToken, nil), &pool)
+	if pool.Revision != wantRevision+1 || pool.ShareIdleCapacity != !wantShared {
+		t.Fatalf("sprite pool after recovery = %+v, want revision=%d share_idle_capacity=%t (exactly one mutation)", pool, wantRevision+1, !wantShared)
 	}
 
 	// A second conversation in the same project has independent action state.

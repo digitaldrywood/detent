@@ -75,9 +75,11 @@ type MoveAnswerDeps struct {
 type TurnWriter func(context.Context, string, func(context.Context, tenantstore.Writer, *conversations.ConversationRecord, time.Time) error, ...func(context.Context, *conversations.ConversationPublicationPlan) error) error
 
 type ActionState struct {
-	Proposal  *chat.Action
-	Decision  chat.ActionStatus
-	InputHash string
+	Proposal        *chat.Action
+	Decision        chat.ActionStatus
+	InputHash       string
+	Claim           ActionClaim
+	CompletedResult *chat.ActionExecution
 }
 
 type ActionClaim struct {
@@ -99,4 +101,5 @@ type ActionHTTPDeps struct {
 	CatalogWrite     func(string) bool
 	Execute          actionExecutor
 	Publish          func(context.Context, chat.Action, ActionClaim) error
+	RecordCompletion func(context.Context, chat.Action, chat.ActionExecution) error
 }
