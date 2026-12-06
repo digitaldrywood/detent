@@ -705,16 +705,27 @@ func (s *Server) replayPGConversationEvents(ctx context.Context, scope hubauth.I
 	if !ok {
 		return cursor, conversationSnapshotUnavailable()
 	}
+	authorizeDelivery := func() error {
+		expiresAt := config.Now().Add(ConversationAuthorizeInterval)
+		refreshed, err := authority.refresh(ctx)
+		if err != nil {
+			return err
+		}
+		scope = refreshed
+		authority.expiresAt = expiresAt
+		if err := repository.ReadTenantSnapshot(ctx, scope.Organization, corestore.Serving, func(reader tenantstore.Reader) error {
+			_, err := s.authorizeConversationSnapshot(ctx, reader, scope, id, cursor)
+			return err
+		}); err != nil {
+			return TranslateConversationError(err)
+		}
+		if !config.Now().Before(authority.expiresAt) {
+			return context.DeadlineExceeded
+		}
+		return nil
+	}
 replayPage:
 	for firstPage := true; cursor < through; firstPage = false {
-		if !firstPage && authority != nil {
-			authority.expiresAt = config.Now().Add(ConversationAuthorizeInterval)
-			refreshed, err := authority.refresh(ctx)
-			if err != nil {
-				return cursor, err
-			}
-			scope = refreshed
-		}
 		var page conversationstore.EventPage
 		refs := map[string]attachment.ArchiveReference{}
 		err := repository.ReadTenantSnapshot(ctx, scope.Organization, corestore.Serving, func(reader tenantstore.Reader) error {
@@ -744,7 +755,12 @@ replayPage:
 		if err != nil {
 			return cursor, TranslateConversationError(err)
 		}
-		if len(page.Items) == 0 {
+		if len(page.Items) == 0 || page.Items[0].Seq > through {
+			if firstPage && authority != nil {
+				if err := authorizeDelivery(); err != nil {
+					return cursor, err
+				}
+			}
 			return cursor, nil
 		}
 		accepted := map[int]ConversationMessageResource{}
@@ -818,30 +834,21 @@ replayPage:
 				return cursor, TranslateConversationError(err)
 			}
 		}
+		if authority != nil {
+			if err := authorizeDelivery(); err != nil {
+				return cursor, err
+			}
+		}
 		pageStart := cursor
 		for _, stored := range page.Items {
 			if stored.Seq > through {
 				return cursor, nil
 			}
 			if authority != nil && !config.Now().Before(authority.expiresAt) {
-				if cursor != pageStart {
-					continue replayPage
-				}
-				authority.expiresAt = config.Now().Add(ConversationAuthorizeInterval)
-				refreshed, err := authority.refresh(ctx)
-				if err != nil {
-					return cursor, err
-				}
-				scope = refreshed
-				if err := repository.ReadTenantSnapshot(ctx, scope.Organization, corestore.Serving, func(reader tenantstore.Reader) error {
-					_, err := s.authorizeConversationSnapshot(ctx, reader, scope, id, cursor)
-					return err
-				}); err != nil {
-					return cursor, TranslateConversationError(err)
-				}
-				if !config.Now().Before(authority.expiresAt) {
+				if cursor == pageStart {
 					return cursor, context.DeadlineExceeded
 				}
+				continue replayPage
 			}
 			if err := stream.Event(stored.Event); err != nil {
 				return cursor, err

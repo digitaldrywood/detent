@@ -298,12 +298,21 @@ func (h *HTTP) StreamEvents(c echo.Context) error {
 		if _, bounded := ctx.Deadline(); !bounded {
 			poll, cancelPoll = context.WithTimeout(ctx, h.deps.RequestBudget)
 		}
-		if replayAuthority != nil {
-			replayAuthority.expiresAt = server.Now().Add(ConversationAuthorizeInterval)
+		var authorized ConversationRecord
+		if replayAuthority == nil {
+			// The re-read proves the stream may continue: a settled conversation
+			// keeps streaming, only a revoked audience closes it.
+			authorized, err = h.ReauthorizeStream(poll, c, &scope, record.ID)
+		} else {
+			authorized, err = server.ReadPGConversation(poll, ScopeInput(scope), record.ID)
+			if err == nil && cursor >= authorized.EventSeq {
+				authorized, err = h.ReauthorizeStream(poll, c, &scope, record.ID)
+				if err == nil && cursor < authorized.EventSeq {
+					cancelPoll()
+					continue
+				}
+			}
 		}
-		// The re-read proves the stream may continue: a settled conversation
-		// keeps streaming, only a revoked audience closes it.
-		authorized, err := h.ReauthorizeStream(poll, c, &scope, record.ID)
 		if err != nil {
 			cancelPoll()
 			reason := StreamCloseReason(err)

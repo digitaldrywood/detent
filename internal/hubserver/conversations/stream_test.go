@@ -93,68 +93,92 @@ func TestReplayPGConversationEventsBoundsAuthorityRefresh(t *testing.T) {
 	base := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
 
 	for _, tc := range []struct {
-		name          string
-		total         int64
-		prepareStall  bool
-		stallAfter    int64
-		refreshErr    error
-		wantErr       error
-		wantCursor    int64
-		wantRefreshes int
+		name                string
+		total               int64
+		prepareStall        bool
+		stallAfter          int64
+		failRefreshAt       int
+		denyAccessAtRefresh int
+		refreshErr          error
+		wantErr             error
+		wantCursor          int64
+		wantRefreshes       int
 	}{
 		{
 			name:          "valid_multi_page",
 			total:         550,
 			wantCursor:    550,
-			wantRefreshes: 2,
+			wantRefreshes: 3,
 		},
 		{
 			name:          "revoked_between_pages",
 			total:         conversationEventPage + 1,
+			failRefreshAt: 2,
 			refreshErr:    operatortool.ErrAccessDenied,
 			wantErr:       operatortool.ErrAccessDenied,
 			wantCursor:    conversationEventPage,
-			wantRefreshes: 1,
+			wantRefreshes: 2,
 		},
 		{
 			name:          "unavailable_between_pages",
 			total:         conversationEventPage + 1,
+			failRefreshAt: 2,
 			refreshErr:    operatortool.ErrServiceUnavailable,
 			wantErr:       operatortool.ErrServiceUnavailable,
 			wantCursor:    conversationEventPage,
-			wantRefreshes: 1,
+			wantRefreshes: 2,
+		},
+		{
+			name:                "narrowed_between_pages",
+			total:               conversationEventPage + 1,
+			denyAccessAtRefresh: 2,
+			wantErr:             accessstore.ErrDenied,
+			wantCursor:          conversationEventPage,
+			wantRefreshes:       2,
 		},
 		{
 			name:          "stalled_mid_page_resumes",
 			total:         conversationEventPage + 5,
 			stallAfter:    conversationEventPage / 2,
 			wantCursor:    conversationEventPage + 5,
-			wantRefreshes: 1,
+			wantRefreshes: 2,
 		},
 		{
 			name:          "stalled_mid_page_revoked",
 			total:         conversationEventPage + 1,
 			stallAfter:    conversationEventPage / 2,
+			failRefreshAt: 2,
 			refreshErr:    operatortool.ErrAccessDenied,
 			wantErr:       operatortool.ErrAccessDenied,
 			wantCursor:    conversationEventPage / 2,
-			wantRefreshes: 1,
+			wantRefreshes: 2,
 		},
 		{
 			name:          "slow_prepare_valid",
-			total:         3,
+			total:         550,
 			prepareStall:  true,
-			wantCursor:    3,
-			wantRefreshes: 1,
+			wantCursor:    550,
+			wantRefreshes: 3,
 		},
 		{
 			name:          "slow_prepare_revoked",
 			total:         3,
 			prepareStall:  true,
+			failRefreshAt: 1,
 			refreshErr:    operatortool.ErrAccessDenied,
 			wantErr:       operatortool.ErrAccessDenied,
 			wantCursor:    0,
 			wantRefreshes: 1,
+		},
+		{
+			name:          "slow_prepare_multi_page_revoked",
+			total:         conversationEventPage + 5,
+			prepareStall:  true,
+			failRefreshAt: 2,
+			refreshErr:    operatortool.ErrAccessDenied,
+			wantErr:       operatortool.ErrAccessDenied,
+			wantCursor:    conversationEventPage,
+			wantRefreshes: 2,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -170,7 +194,6 @@ func TestReplayPGConversationEventsBoundsAuthorityRefresh(t *testing.T) {
 					},
 				}
 			}
-			prepareStalled := false
 			reader := stubReplayReader{
 				record: conversationstore.Conversation{
 					ID:               conversationID,
@@ -181,12 +204,12 @@ func TestReplayPGConversationEventsBoundsAuthorityRefresh(t *testing.T) {
 				},
 				events: events,
 				onEvents: func() {
-					if tc.prepareStall && !prepareStalled {
-						prepareStalled = true
+					if tc.prepareStall {
 						now = now.Add(ConversationAuthorizeInterval)
 					}
 				},
 			}
+			refreshes := 0
 			server := NewServer(Deps{
 				Config: func() Config {
 					return Config{
@@ -195,7 +218,10 @@ func TestReplayPGConversationEventsBoundsAuthorityRefresh(t *testing.T) {
 					}
 				},
 				Authorization: hubscope.Authorization{
-					Access: func(context.Context, accessstore.Reader, hubscope.NativeScope, bool) error {
+					Access: func(_ context.Context, _ accessstore.Reader, active hubscope.NativeScope, _ bool) error {
+						if tc.denyAccessAtRefresh > 0 && active.Credential.ID == "denied_scope" {
+							return accessstore.ErrDenied
+						}
 						return nil
 					},
 				},
@@ -215,13 +241,16 @@ func TestReplayPGConversationEventsBoundsAuthorityRefresh(t *testing.T) {
 				Project:      "project_example",
 				Credential:   hubauth.Credential{ID: ownerID},
 			}
-			refreshes := 0
 			authority := &replayEntryKeyAuthority{
-				expiresAt: now.Add(ConversationAuthorizeInterval),
 				refresh: func(context.Context) (hubauth.Input, error) {
 					refreshes++
-					if tc.refreshErr != nil {
+					if tc.failRefreshAt > 0 && refreshes == tc.failRefreshAt {
 						return hubauth.Input{}, tc.refreshErr
+					}
+					if tc.denyAccessAtRefresh > 0 && refreshes == tc.denyAccessAtRefresh {
+						narrowed := scope
+						narrowed.Credential.ID = "denied_scope"
+						return narrowed, nil
 					}
 					return scope, nil
 				},
