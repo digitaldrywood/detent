@@ -540,6 +540,59 @@ func TestCloudModelSelectionLegacyReadAndStrictMutation(t *testing.T) {
 		}
 	})
 
+	t.Run("project explicit empty legacy level clears org stage level back to normal default", func(t *testing.T) {
+		clearHub := hubfixture.NewHostedSecurity(t)
+		clearOwner := clearHub.User(t, "owner", "owner", "owner@example.test", "", "")
+		clearContent := eventstore.NewContent(clearHub.Config.RunDetails)
+		orgLevelReceipt, err := clearContent.PrepareReceipt(t.Context(), eventstore.Receipt{OrganizationID: clearHub.Primary}, []byte(`{"stages":{"code":{"level":"very_complex"}}}`))
+		if err != nil {
+			t.Fatalf("PrepareReceipt(org very_complex code level) error = %v", err)
+		}
+		projectClearReceipt, err := clearContent.PrepareReceipt(t.Context(), eventstore.Receipt{OrganizationID: clearHub.Primary}, []byte(`{"stages":{"code":{"level":""}}}`))
+		if err != nil {
+			t.Fatalf("PrepareReceipt(project clear code level) error = %v", err)
+		}
+		if err := clearHub.Repository.WriteTenant(t.Context(), clearHub.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+			if err := w.SetOrganizationModels(t.Context(), policystore.OrganizationModels{
+				OrganizationID: clearHub.Primary,
+				Revision:       1,
+				Payload:        eventstore.Reference(orgLevelReceipt.PayloadObjectKey, orgLevelReceipt.PayloadSHA256, orgLevelReceipt.PayloadBytes, orgLevelReceipt.PayloadContentBytes),
+			}, 0); err != nil {
+				return err
+			}
+			rec, err := w.ProjectRecord(t.Context(), clearHub.Project)
+			if err != nil {
+				return err
+			}
+			rec.Settings.ModelKey = projectClearReceipt.PayloadObjectKey
+			rec.Settings.ModelSHA256 = projectClearReceipt.PayloadSHA256
+			rec.Settings.ModelBytes = projectClearReceipt.PayloadBytes
+			rec.Settings.ModelContentBytes = projectClearReceipt.PayloadContentBytes
+			return w.UpdateProjectModel(t.Context(), rec.Settings)
+		}); err != nil {
+			t.Fatalf("seed org very_complex code level and project clear level: %v", err)
+		}
+		var delivered struct {
+			ModelSelection config.ModelSelection `json:"model_selection"`
+		}
+		res := clearHub.Request(t, clearOwner, http.MethodGet, clearHub.Base, nil)
+		hubfixture.RequireStatus(t, res, http.StatusOK)
+		hubfixture.Decode(t, res, &delivered)
+
+		resolved := loadRunnerWorkflow(t, delivered.ModelSelection)
+		sel := agentselect.Resolve(t.Context(), agentselect.ResolveRequest[struct{}]{
+			Role:          "code",
+			Config:        resolved.Config,
+			BackendConfig: resolved.Config.Agents.Backends[0],
+		})
+		if sel.Err != nil {
+			t.Fatalf("agentselect.Resolve(code) error = %v", sel.Err)
+		}
+		if sel.Model != "gpt-6.1-sol" || sel.Effort != "high" {
+			t.Fatalf("cleared level Code selection = %q/%q, want gpt-6.1-sol/high", sel.Model, sel.Effort)
+		}
+	})
+
 	t.Run("partial legacy org stages retain custom normal model on omitted code stage", func(t *testing.T) {
 		partialOrgPayload := []byte(`{
 			"enabled": true,

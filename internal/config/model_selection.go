@@ -357,13 +357,16 @@ func flattenLegacyModelSelection(raw legacyModelSelection, base *legacyModelSele
 		baseHasModel := selectionString(baseStage.Model) != ""
 		baseHasEffort := selectionString(baseStage.Effort) != ""
 		explicitLevel := selectionString(st.Level)
+		explicitLevelEmpty := st.Level != nil && explicitLevel == ""
 		explicitModelEmpty := st.Model != nil && selectionString(st.Model) == ""
 		explicitEffortEmpty := st.Effort != nil && selectionString(st.Effort) == ""
 		reviewActivatedBackend := name == "review" && selectionString(st.Backend) != "" && selectionString(baseStage.Backend) == "" && !baseHasModel
-		inheritLevelDefaults := base == nil || explicitLevel != "" || rawHasLegacyLadder
+		inheritLevelDefaults := base == nil || explicitLevel != "" || explicitLevelEmpty || rawHasLegacyLadder
 		lvl := explicitLevel
 		if lvl == "" && (inheritLevelDefaults || explicitModelEmpty || explicitEffortEmpty || reviewActivatedBackend) {
-			lvl = selectionString(baseStage.Level)
+			if !explicitLevelEmpty {
+				lvl = selectionString(baseStage.Level)
+			}
 			if lvl == "" {
 				lvl = defaultLevel
 			}
