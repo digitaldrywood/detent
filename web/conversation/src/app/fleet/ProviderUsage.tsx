@@ -119,7 +119,7 @@ export function deduplicateProviderCapacities(capacities: readonly ProviderCapac
         const [onlyLabel] = labels;
         identityKey = `${providerKey}::label:${onlyLabel}`;
       } else if (labels && labels.size > 1) {
-        identityKey = `${providerKey}::ambiguous:${aliasKey}:${entry.backend.trim().toLowerCase()}`;
+        identityKey = `${providerKey}::ambiguous:${aliasKey}:${entry.backend.trim()}`;
       } else {
         identityKey = `${providerKey}::unlabeled:${aliasKey}`;
       }

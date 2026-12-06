@@ -66,10 +66,10 @@ describe("deduplicateProviderCapacities", () => {
   it("does not merge unlabeled entries when multiple labeled accounts share the same alias regardless of order", () => {
     const first = makeCapacity(25, { backend: "claude", account_alias: "default", account_label: "one@example.com" });
     const second = makeCapacity(50, { backend: "claude", account_alias: "default", account_label: "two@example.com" });
-    const unlabeledOne = makeCapacity(75, { backend: "claude-design", account_alias: "default", account_label: undefined });
-    const unlabeledTwo = makeCapacity(80, { backend: "claude-review", account_alias: "default", account_label: undefined });
-    expect(deduplicateProviderCapacities([first, second, unlabeledOne, unlabeledTwo])).toHaveLength(4);
-    expect(deduplicateProviderCapacities([unlabeledTwo, unlabeledOne, first, second])).toHaveLength(4);
+    const unlabeledUpper = makeCapacity(75, { backend: "Build", account_alias: "default", account_label: undefined });
+    const unlabeledLower = makeCapacity(80, { backend: "build", account_alias: "default", account_label: undefined });
+    expect(deduplicateProviderCapacities([first, second, unlabeledUpper, unlabeledLower])).toHaveLength(4);
+    expect(deduplicateProviderCapacities([unlabeledLower, unlabeledUpper, first, second])).toHaveLength(4);
   });
 
   it("prefers newer observed_at (including sub-millisecond precision) over an older numeric reading", () => {
