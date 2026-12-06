@@ -35,6 +35,8 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	stopLogRetention := startBootServiceLogRetention(ctx, cfg)
+	defer stopLogRetention()
 	logger := slog.Default()
 	usage := &runner.ProviderUsage{}
 	gate, err := buildGlobalDispatchPools(cfg.Global)
