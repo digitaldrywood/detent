@@ -13,7 +13,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 )
 
-const enrolledTargetRefusal = "Requested update target is not applicable to the observed runner state"
+const enrolledTargetRefusal = runnerauth.UpdateTargetNotApplicableReason
 
 func (s *Scheduler) EnrolledUpdate(ctx context.Context, running runnerauth.BuildEvidence, request *runnerauth.UpdateRequest) *runnerauth.UpdateObservation {
 	if s == nil {
@@ -30,33 +30,7 @@ func (s *Scheduler) EnrolledUpdate(ctx context.Context, running runnerauth.Build
 					return s.enrolledObservation(running)
 				}
 			}
-			lastCheck := s.Status().LastCheckAt
-			s.mu.RLock()
-			pendingVerification := !s.enrolledStateValid && s.enrolledReceipt != nil && s.enrolledReceipt.AdvancedFollowHubRelease()
-			s.mu.RUnlock()
-			refresh := pendingVerification && !s.cfg.Enabled && (lastCheck == nil || !s.cfg.Now().Before(lastCheck.Add(s.cfg.CheckInterval)))
-			if s.cfg.WorkerArtifacts == nil && (s.enrolledDiscovery == "" || refresh) && s.cfg.Updater != nil {
-				s.updateStatus(func(*AutoStatus) { s.enrolledDiscovery = "unknown" })
-				if !s.cfg.Enabled {
-					checkedAt := s.cfg.Now().UTC()
-					s.updateStatus(func(status *AutoStatus) { status.LastCheckAt = &checkedAt })
-					checked, err := s.checkLocked(ctx)
-					if err == nil {
-						s.updateStatus(func(status *AutoStatus) {
-							status.LastError = ""
-							if checked.UpdateAvailable || checked.RepairAvailable {
-								s.enrolledDiscovery = "available"
-								status.AvailableVersion = checked.LatestVersion
-							} else {
-								s.enrolledDiscovery = "up_to_date"
-								status.AvailableVersion = ""
-							}
-						})
-					} else {
-						s.updateStatus(func(status *AutoStatus) { status.LastError = "Configured release discovery is unavailable" })
-					}
-				}
-			}
+			s.refreshEnrolledDiscoveryLocked(ctx)
 			observed := s.enrolledObservation(running)
 			if observed.Receipt != nil && observed.Receipt.Status == "running" {
 				s.mu.RLock()
@@ -80,30 +54,17 @@ func (s *Scheduler) EnrolledUpdate(ctx context.Context, running runnerauth.Build
 		return s.enrolledObservation(running)
 	}
 	defer s.operationMu.Unlock()
+	s.mu.RLock()
+	pendingVerification := !s.enrolledStateValid && needsSignedReceiptVerification(s.cfg, s.enrolledReceipt)
+	s.mu.RUnlock()
+	if pendingVerification {
+		s.refreshEnrolledDiscoveryLocked(ctx)
+	}
 	observed := s.enrolledObservation(running)
 	s.mu.RLock()
 	stateValid := s.enrolledStateValid
 	s.mu.RUnlock()
 	if !stateValid {
-		return observed
-	}
-	retry := observed.Receipt != nil && observed.Receipt.Request == *request && observed.Receipt.FailureReason != "" && observed.Receipt.FailureReason != enrolledTargetRefusal && (observed.Receipt.Status == "refused" || observed.Receipt.Status == "uncertain")
-	if observed.Receipt != nil && observed.Receipt.Request.ID == request.ID {
-		if observed.Supported && observed.Receipt.Request == *request && observed.Receipt.ExecutionReady() && !running.VerifiedRelease && running.Source == "release" && strings.TrimPrefix(request.Version, "v") == strings.TrimPrefix(running.Version, "v") && s.cfg.ReserveIdle != nil {
-			releaseIdle, idle := s.cfg.ReserveIdle(ctx)
-			if idle {
-				return s.applyEnrolledRequestLocked(ctx, running, observed.Receipt, releaseIdle)
-			}
-			if releaseIdle != nil {
-				releaseIdle()
-			}
-			return observed
-		}
-		if !retry || s.cfg.Now().Before(observed.Receipt.ObservedAt.Add(s.cfg.CheckInterval)) {
-			return observed
-		}
-	}
-	if request.Validate() != nil {
 		return observed
 	}
 	var installed *runnerauth.BuildEvidence
@@ -113,9 +74,61 @@ func (s *Scheduler) EnrolledUpdate(ctx context.Context, running runnerauth.Build
 			installed = observed.Receipt.VerifiedTarget
 		}
 	}
+	retry := observed.Receipt != nil && observed.Receipt.Request == *request && observed.Receipt.FailureReason != "" && observed.Receipt.FailureReason != enrolledTargetRefusal && (observed.Receipt.Status == "refused" || observed.Receipt.Status == "uncertain")
+	alreadyRunning := observed.Supported && request.Service == observed.Service && request.Release && observed.Running.VerifiedRelease && strings.TrimPrefix(request.Version, "v") == strings.TrimPrefix(observed.Running.Version, "v") && !s.hasPendingTarget(request.Version, observed.Running, installed)
+	if observed.Receipt != nil && observed.Receipt.Request.ID == request.ID {
+		if observed.Supported && observed.Receipt.Request == *request && observed.Receipt.ExecutionReady() && !observed.Running.VerifiedRelease && running.Source == "release" && strings.TrimPrefix(request.Version, "v") == strings.TrimPrefix(running.Version, "v") && s.cfg.ReserveIdle != nil {
+			releaseIdle, idle := s.cfg.ReserveIdle(ctx)
+			if idle {
+				return s.applyEnrolledRequestLocked(ctx, running, observed.Receipt, releaseIdle)
+			}
+			if releaseIdle != nil {
+				releaseIdle()
+			}
+			return observed
+		}
+		if (!retry || s.cfg.Now().Before(observed.Receipt.ObservedAt.Add(s.cfg.CheckInterval))) && (!alreadyRunning || observed.Receipt.Status != "refused" && observed.Receipt.Status != "uncertain") {
+			return observed
+		}
+	}
+	if request.Validate() != nil {
+		return observed
+	}
+	if alreadyRunning {
+		witnessed := observed.Running
+		applied := observed.Running
+		executionArtifact := false
+		if observed.Receipt != nil && observed.Receipt.Applied != nil && observed.Running.Matches(*observed.Receipt.Applied) && observed.Receipt.Applied.VerifiedRelease {
+			applied = *observed.Receipt.Applied
+			executionArtifact = observed.Receipt.ExecutionArtifact
+		}
+		receipt := &runnerauth.UpdateReceipt{
+			ExecutionArtifact: executionArtifact,
+			Request:           *request,
+			Status:            "running",
+			Applied:           &applied,
+			Running:           &witnessed,
+			ObservedAt:        s.cfg.Now().UTC(),
+		}
+		copied := cloneEnrolledReceipt(receipt)
+		s.mu.RLock()
+		copied.RetainPreviousFailure(s.enrolledReceipt)
+		s.mu.RUnlock()
+		if s.persistStateWithReceipt(copied) != nil {
+			return nil
+		}
+		s.mu.Lock()
+		if !running.VerifiedRelease && applied.VerifiedRelease {
+			verified := applied
+			s.verifiedRunning = &verified
+		}
+		s.enrolledReceipt = copied
+		s.mu.Unlock()
+		return s.enrolledObservation(running)
+	}
 	state := s.Status().State
 	installedCurrent := observed.Running.VerifiedRelease || state == "restart_requested" || state == "applied" || state == "applied_restart_deferred"
-	if !retry && observed.Supported && request.Release && installedCurrent && installed != nil && installed.VerifiedRelease && request.Version == installed.Version {
+	if !retry && observed.Supported && request.Release && installedCurrent && installed != nil && installed.VerifiedRelease && strings.TrimPrefix(request.Version, "v") == strings.TrimPrefix(installed.Version, "v") {
 		return observed
 	}
 	receipt := &runnerauth.UpdateReceipt{Request: *request, Status: "refused", FailureReason: enrolledTargetRefusal, ObservedAt: s.cfg.Now().UTC()}
@@ -206,6 +219,11 @@ func (s *Scheduler) enrolledObservation(running runnerauth.BuildEvidence) *runne
 	status := s.Status()
 	s.mu.RLock()
 	receipt := cloneEnrolledReceipt(s.enrolledReceipt)
+	var verifiedRunning *runnerauth.BuildEvidence
+	if s.verifiedRunning != nil {
+		verified := *s.verifiedRunning
+		verifiedRunning = &verified
+	}
 	valid := s.enrolledStateValid
 	discovery := s.enrolledDiscovery
 	s.mu.RUnlock()
@@ -213,8 +231,9 @@ func (s *Scheduler) enrolledObservation(running runnerauth.BuildEvidence) *runne
 	running.ObservedAt = now
 	if !valid {
 		receipt = nil
+		verifiedRunning = nil
 	}
-	if receipt != nil && receipt.AdvancedFollowHubRelease() && running.Matches(*receipt.Applied) {
+	if (receipt != nil && receipt.AdvancedFollowHubRelease() && running.Matches(*receipt.Applied)) || (verifiedRunning != nil && verifiedRunning.VerifiedRelease && running.Matches(*verifiedRunning)) {
 		running.VerifiedRelease = true
 		running.Source = "release"
 	}
@@ -321,13 +340,60 @@ func (s *Scheduler) enrolledApplyOptions(opts ApplyOptions) ApplyOptions {
 	return opts
 }
 
-func verifyAdvancedEnrolledReceipt(ctx context.Context, cfg SchedulerConfig, receipt *runnerauth.UpdateReceipt) error {
-	if receipt == nil || !receipt.AdvancedFollowHubRelease() {
+func (s *Scheduler) refreshEnrolledDiscoveryLocked(ctx context.Context) {
+	lastCheck := s.Status().LastCheckAt
+	s.mu.RLock()
+	pendingVerification := !s.enrolledStateValid && needsSignedReceiptVerification(s.cfg, s.enrolledReceipt)
+	discovery := s.enrolledDiscovery
+	s.mu.RUnlock()
+	refresh := pendingVerification && !s.cfg.Enabled && (lastCheck == nil || !s.cfg.Now().Before(lastCheck.Add(s.cfg.CheckInterval)))
+	if s.cfg.WorkerArtifacts == nil && (discovery == "" || refresh) && s.cfg.Updater != nil {
+		s.updateStatus(func(*AutoStatus) { s.enrolledDiscovery = "unknown" })
+		if !s.cfg.Enabled {
+			checkedAt := s.cfg.Now().UTC()
+			s.updateStatus(func(status *AutoStatus) { status.LastCheckAt = &checkedAt })
+			checked, err := s.checkLocked(ctx)
+			if err == nil {
+				s.updateStatus(func(status *AutoStatus) {
+					status.LastError = ""
+					if checked.UpdateAvailable || checked.RepairAvailable {
+						s.enrolledDiscovery = "available"
+						status.AvailableVersion = checked.LatestVersion
+					} else {
+						s.enrolledDiscovery = "up_to_date"
+						status.AvailableVersion = ""
+					}
+				})
+			} else {
+				s.updateStatus(func(status *AutoStatus) { status.LastError = "Configured release discovery is unavailable" })
+			}
+		}
+	}
+}
+
+func needsSignedReceiptVerification(cfg SchedulerConfig, receipt *runnerauth.UpdateReceipt) bool {
+	if receipt == nil {
+		return false
+	}
+	if receipt.AdvancedFollowHubRelease() {
+		return true
+	}
+	if receipt.Status != "running" || receipt.FailureReason != "" || receipt.Applied == nil || !receipt.Applied.VerifiedRelease || receipt.Running == nil || receipt.VerifiedTarget != nil {
+		return false
+	}
+	if _, ok := cfg.Updater.(*Service); !ok {
+		return false
+	}
+	return cfg.RunningBuild.Validate() == nil && !cfg.RunningBuild.VerifiedRelease && cfg.RunningBuild.Matches(*receipt.Applied)
+}
+
+func verifySignedEnrolledReceipt(ctx context.Context, cfg SchedulerConfig, receipt *runnerauth.UpdateReceipt) error {
+	if !needsSignedReceiptVerification(cfg, receipt) {
 		return nil
 	}
 	service, ok := cfg.Updater.(*Service)
 	if !ok || cfg.RunningBuild.Validate() != nil || !cfg.RunningBuild.Matches(*receipt.Applied) || receipt.Applied.OS != service.cfg.GOOS || receipt.Applied.Architecture != service.cfg.GOARCH {
-		return errors.New("advanced follow-Hub receipt requires matching signed release evidence")
+		return errors.New("enrolled receipt requires matching signed release evidence")
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -378,6 +444,21 @@ func enrolledCommit(commit string) string {
 		return "none"
 	}
 	return commit
+}
+
+func (s *Scheduler) hasPendingTarget(targetVersion string, running runnerauth.BuildEvidence, installed *runnerauth.BuildEvidence) bool {
+	if applied := s.Status().LastAppliedVersion; applied != "" {
+		if comparison, err := CompareVersions(targetVersion, applied); err == nil && comparison < 0 {
+			return true
+		}
+	}
+	if installed == nil {
+		return false
+	}
+	if comparison, err := CompareVersions(targetVersion, installed.Version); err == nil && comparison < 0 {
+		return true
+	}
+	return strings.TrimPrefix(targetVersion, "v") == strings.TrimPrefix(installed.Version, "v") && !running.Matches(*installed)
 }
 
 func (s *Scheduler) RunningBuild() runnerauth.BuildEvidence { return s.cfg.RunningBuild }

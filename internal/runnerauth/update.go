@@ -13,6 +13,8 @@ import (
 	"golang.org/x/mod/semver"
 )
 
+const UpdateTargetNotApplicableReason = "Requested update target is not applicable to the observed runner state"
+
 var updateCommit = regexp.MustCompile(`^[a-fA-F0-9]{7,64}$`)
 
 var updateIdentifier = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:+-]{0,127}$`)
@@ -209,7 +211,8 @@ func (r Runner) UpdateView(now time.Time) UpdateView {
 		view.Status = "requested"
 		if r.Update.Receipt != nil && r.Update.Receipt.Request.Matches(*r.UpdateRequest) {
 			view.Status = r.Update.Receipt.Status
-			if view.Status == "refused" && r.Update.Running.VerifiedRelease && strings.TrimPrefix(r.Update.Running.Version, "v") == strings.TrimPrefix(r.UpdateRequest.Version, "v") {
+			staleTargetRefusal := r.Update.Discovery == "up_to_date" && r.Update.Receipt.FailureReason == UpdateTargetNotApplicableReason
+			if view.Status == "refused" && (r.Update.Running.VerifiedRelease || staleTargetRefusal) && strings.TrimPrefix(r.Update.Running.Version, "v") == strings.TrimPrefix(r.UpdateRequest.Version, "v") {
 				view.Status = "running"
 			}
 			if r.Update.Receipt.Running != nil && !r.Update.Running.Matches(*r.Update.Receipt.Running) {
