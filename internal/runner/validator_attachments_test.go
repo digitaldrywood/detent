@@ -8,6 +8,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"image"
+	"image/color"
+	"image/png"
 	"net"
 	"os"
 	"os/exec"
@@ -481,6 +484,21 @@ func (b *antigravityImageValidatorBackend) RunTurnWithTools(ctx context.Context,
 		if result.ImageURL != b.wantImage {
 			b.t.Fatalf("antigravity read_attachment ImageURL len=%d, want len=%d", len(result.ImageURL), len(b.wantImage))
 		}
+		encoded, ok := strings.CutPrefix(result.ImageURL, "data:image/png;base64,")
+		if !ok {
+			b.t.Fatalf("antigravity read_attachment ImageURL missing PNG data prefix")
+		}
+		rawPNG, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil {
+			b.t.Fatalf("decode delivered PNG base64: %v", err)
+		}
+		decoded, err := png.Decode(bytes.NewReader(rawPNG))
+		if err != nil {
+			b.t.Fatalf("decode delivered PNG image: %v", err)
+		}
+		if decoded.Bounds().Dx() != 128 || decoded.Bounds().Dy() != 128 {
+			b.t.Fatalf("decoded PNG bounds = %v, want 128x128", decoded.Bounds())
+		}
 		var observed struct {
 			ReadReceipt *gate.AttachmentRead `json:"read_receipt"`
 		}
@@ -551,7 +569,20 @@ func TestAntigravityValidatorReadsLargePNGAttachment(t *testing.T) {
 	headSHA := strings.TrimSpace(string(headOut))
 	treeSHA := strings.TrimSpace(string(treeOut))
 
-	largePNG := bytes.Repeat([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}, 6*1024)
+	img := image.NewNRGBA(image.Rect(0, 0, 128, 128))
+	for y := range 128 {
+		for x := range 128 {
+			img.SetNRGBA(x, y, color.NRGBA{R: uint8((x*7 + y) % 256), G: uint8((y*13 + x) % 256), B: uint8((x ^ y) % 256), A: 255})
+		}
+	}
+	var pngBuf bytes.Buffer
+	if err := (&png.Encoder{CompressionLevel: png.NoCompression}).Encode(&pngBuf, img); err != nil {
+		t.Fatalf("encode large test PNG: %v", err)
+	}
+	largePNG := pngBuf.Bytes()
+	if len(largePNG) <= operatortool.AttachmentContentBytes {
+		t.Fatalf("test PNG size = %d, want > %d", len(largePNG), operatortool.AttachmentContentBytes)
+	}
 	digest := sha256.Sum256(largePNG)
 	metadata := attachment.Metadata{
 		ID:          "att_0123456789abcdef0123456789abcdef",
@@ -562,8 +593,8 @@ func TestAntigravityValidatorReadsLargePNGAttachment(t *testing.T) {
 		ContentType: "image/png",
 		Size:        int64(len(largePNG)),
 		SHA256:      hex.EncodeToString(digest[:]),
-		Width:       1280,
-		Height:      720,
+		Width:       128,
+		Height:      128,
 	}
 	wantImage := "data:image/png;base64," + base64.StdEncoding.EncodeToString(largePNG)
 

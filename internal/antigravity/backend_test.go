@@ -2,10 +2,15 @@ package antigravity
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"net/http"
 	"os"
@@ -103,7 +108,7 @@ func TestRunTurnStream(t *testing.T) {
 			}
 			var updates []runner.AgentUpdate
 			var calls []runner.AgentToolCall
-			largePNG := strings.Repeat("A", 65536)
+			var largePNG []byte
 			tools := []runner.AgentTool{{Name: "attach_evidence", Description: "Attach evidence", InputSchema: json.RawMessage(`{"type":"object","properties":{"note":{"type":"string"}}}`)}}
 			handle := func(_ context.Context, call runner.AgentToolCall) (runner.AgentToolResult, error) {
 				calls = append(calls, call)
@@ -112,10 +117,25 @@ func TestRunTurnStream(t *testing.T) {
 			switch test.mode {
 			case "tools":
 			case "tools_image":
+				img := image.NewNRGBA(image.Rect(0, 0, 128, 128))
+				for y := range 128 {
+					for x := range 128 {
+						img.SetNRGBA(x, y, color.NRGBA{R: uint8((x*7 + y) % 256), G: uint8((y*13 + x) % 256), B: uint8((x ^ y) % 256), A: 255})
+					}
+				}
+				var pngBuf bytes.Buffer
+				if err := (&png.Encoder{CompressionLevel: png.NoCompression}).Encode(&pngBuf, img); err != nil {
+					t.Fatalf("encode large test PNG: %v", err)
+				}
+				largePNG = pngBuf.Bytes()
+				if len(largePNG) <= 32768 {
+					t.Fatalf("test PNG size = %d, want > 32768", len(largePNG))
+				}
+				encodedPNG := base64.StdEncoding.EncodeToString(largePNG)
 				tools = []runner.AgentTool{{Name: "read_attachment", Description: "Read attachment", InputSchema: json.RawMessage(`{"type":"object","properties":{"project_id":{"type":"string"},"attachment_id":{"type":"string"}}}`)}}
 				handle = func(_ context.Context, call runner.AgentToolCall) (runner.AgentToolResult, error) {
 					calls = append(calls, call)
-					return runner.AgentToolResult{Success: true, Content: `{"read_receipt":{"receipt_id":"attachment:att_large:sha"}}`, ImageURL: "data:image/png;base64," + largePNG}, nil
+					return runner.AgentToolResult{Success: true, Content: `{"read_receipt":{"receipt_id":"attachment:att_large:sha"}}`, ImageURL: "data:image/png;base64," + encodedPNG}, nil
 				}
 			case "tools_image_invalid":
 				tools = []runner.AgentTool{{Name: "read_attachment", Description: "Read attachment", InputSchema: json.RawMessage(`{"type":"object","properties":{"project_id":{"type":"string"},"attachment_id":{"type":"string"}}}`)}}
@@ -203,7 +223,7 @@ func TestRunTurnStream(t *testing.T) {
 				if len(calls) != 1 || calls[0].Name != "read_attachment" {
 					t.Fatalf("tool calls = %#v", calls)
 				}
-				wantOutput = "image-ok:image/png:65536" + wantOutput
+				wantOutput = fmt.Sprintf("image-ok:image/png:128x128:%d", len(largePNG)) + wantOutput
 			case "tools_image_invalid":
 				if len(calls) != 1 || calls[0].Name != "read_attachment" {
 					t.Fatalf("tool calls = %#v", calls)
@@ -438,7 +458,18 @@ func callWorkerTool(directory, mode string) (string, error) {
 		if envelope.Result.IsError || len(envelope.Result.Content) != 2 || envelope.Result.Content[0].Type != "text" || !strings.Contains(envelope.Result.Content[0].Text, "attachment:att_large:sha") || envelope.Result.Content[1].Type != "image" {
 			return "", fmt.Errorf("fixture image reply = %s", reply)
 		}
-		return fmt.Sprintf("image-ok:%s:%d", envelope.Result.Content[1].MIMEType, len(envelope.Result.Content[1].Data)), nil
+		rawPNG, err := base64.StdEncoding.DecodeString(envelope.Result.Content[1].Data)
+		if err != nil {
+			return "", fmt.Errorf("decode fixture image base64: %w", err)
+		}
+		if len(rawPNG) <= 32768 {
+			return "", fmt.Errorf("fixture image bytes = %d, want > 32768", len(rawPNG))
+		}
+		decoded, err := png.Decode(bytes.NewReader(rawPNG))
+		if err != nil {
+			return "", fmt.Errorf("decode fixture PNG: %w", err)
+		}
+		return fmt.Sprintf("image-ok:%s:%dx%d:%d", envelope.Result.Content[1].MIMEType, decoded.Bounds().Dx(), decoded.Bounds().Dy(), len(rawPNG)), nil
 	}
 	reply, err := post(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"attach_evidence","arguments":{"note":"fixture"}}}`)
 	if err != nil {
