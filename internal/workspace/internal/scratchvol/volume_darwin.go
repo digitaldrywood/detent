@@ -356,25 +356,8 @@ func validateBacking(imagePath string) error {
 	return nil
 }
 
-func gracefulDetachTimeout(ctx context.Context) time.Duration {
-	const maxGraceful = 10 * time.Second
-	deadline, ok := ctx.Deadline()
-	if !ok {
-		return maxGraceful
-	}
-	remaining := time.Until(deadline)
-	if remaining <= 0 {
-		return 0
-	}
-	half := remaining / 2
-	if half < maxGraceful {
-		return half
-	}
-	return maxGraceful
-}
-
 func detachTarget(ctx context.Context, root, imagePath, target string) error {
-	detachCtx, detachCancel := context.WithTimeout(ctx, gracefulDetachTimeout(ctx))
+	detachCtx, detachCancel := context.WithTimeout(ctx, 10*time.Second)
 	_, detachErr := RunImageCommand(detachCtx, nil, "detach", "-quiet", target)
 	detachCancel()
 	if detachErr == nil {

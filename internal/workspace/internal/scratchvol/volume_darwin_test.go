@@ -429,29 +429,82 @@ func TestDetachReconcilesAlreadyDetachedTarget(t *testing.T) {
 	}
 }
 
-func TestDetachReservesBudgetForForceFallback(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		origRun := RunImageCommand
-		t.Cleanup(func() { RunImageCommand = origRun })
+func TestDetachForceFallback(t *testing.T) {
+	tests := []struct {
+		name           string
+		callerTimeout  time.Duration
+		gracefulAction func(t *testing.T, cmdCtx context.Context) error
+		wantForce      bool
+	}{
+		{
+			name:          "signaled failure falls back to force within caller budget",
+			callerTimeout: 10 * time.Second,
+			gracefulAction: func(t *testing.T, cmdCtx context.Context) error {
+				t.Helper()
+				if deadline, ok := cmdCtx.Deadline(); !ok || time.Until(deadline) < 9*time.Second {
+					t.Errorf("graceful deadline shortened: ok=%v remaining=%v", ok, time.Until(deadline))
+				}
+				return errors.New("resource busy")
+			},
+			wantForce: true,
+		},
+		{
+			name:          "graceful timeout falls back to force when caller has remaining budget",
+			callerTimeout: 30 * time.Second,
+			gracefulAction: func(_ *testing.T, cmdCtx context.Context) error {
+				<-cmdCtx.Done()
+				return cmdCtx.Err()
+			},
+			wantForce: true,
+		},
+		{
+			name:          "graceful detach completes within ten second caller budget without force",
+			callerTimeout: 10 * time.Second,
+			gracefulAction: func(_ *testing.T, cmdCtx context.Context) error {
+				timer := time.NewTimer(7 * time.Second)
+				defer timer.Stop()
+				select {
+				case <-timer.C:
+					return nil
+				case <-cmdCtx.Done():
+					return cmdCtx.Err()
+				}
+			},
+			wantForce: false,
+		},
+	}
 
-		var calls [][]string
-		RunImageCommand = func(cmdCtx context.Context, _ []byte, args ...string) ([]byte, error) {
-			calls = append(calls, slices.Clone(args))
-			if slices.Contains(args, "-force") {
-				return nil, nil
-			}
-			<-cmdCtx.Done()
-			return nil, cmdCtx.Err()
-		}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				origRun := RunImageCommand
+				t.Cleanup(func() { RunImageCommand = origRun })
 
-		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-		defer cancel()
+				var calls [][]string
+				RunImageCommand = func(cmdCtx context.Context, _ []byte, args ...string) ([]byte, error) {
+					calls = append(calls, slices.Clone(args))
+					if slices.Contains(args, "-force") {
+						return nil, nil
+					}
+					return nil, tc.gracefulAction(t, cmdCtx)
+				}
 
-		if err := detachTarget(ctx, "/root", "/root/.detent-scratch.dmg", "/dev/disk25"); err != nil {
-			t.Fatalf("detachTarget() = %v, want nil via -force fallback", err)
-		}
-		if len(calls) != 2 || slices.Contains(calls[0], "-force") || !slices.Contains(calls[1], "-force") {
-			t.Fatalf("RunImageCommand calls = %v, want graceful detach followed by -force detach", calls)
-		}
-	})
+				ctx, cancel := context.WithTimeout(t.Context(), tc.callerTimeout)
+				defer cancel()
+
+				if err := detachTarget(ctx, "/root", "/root/.detent-scratch.dmg", "/dev/disk25"); err != nil {
+					t.Fatalf("detachTarget() = %v, want nil", err)
+				}
+				if tc.wantForce {
+					if len(calls) != 2 || slices.Contains(calls[0], "-force") || !slices.Contains(calls[1], "-force") {
+						t.Fatalf("RunImageCommand calls = %v, want graceful detach followed by -force detach", calls)
+					}
+					return
+				}
+				if len(calls) != 1 || slices.Contains(calls[0], "-force") {
+					t.Fatalf("RunImageCommand calls = %v, want single graceful detach", calls)
+				}
+			})
+		})
+	}
 }
