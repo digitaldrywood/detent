@@ -54,8 +54,8 @@ func (s *Service) readBulkExport(ctx context.Context, scope hubscope.NativeScope
 	limit, cursor, key, err := s.readNativePageLimit(ctx, scope, path, params, operatortool.WorkBulkExportMaxItems, operatortool.WorkBulkExportMaxItems)
 	if err != nil {
 		if rawCursor := params.Get("cursor"); rawCursor != "" {
-			if commentCursor, commentErr := s.readNativeCommentCursor(ctx, scope, params, operatortool.WorkBulkExportMaxItems, operatortool.WorkBulkExportMaxItems); commentErr == nil {
-				return s.readBulkExportCommentContinuation(ctx, scope, page, commentCursor.WorkItemID, rawCursor)
+			if commentCursor, direction, commentErr := s.readNativeCommentCursor(ctx, scope, params, operatortool.WorkBulkExportMaxItems, operatortool.WorkBulkExportMaxItems); commentErr == nil {
+				return s.readBulkExportCommentContinuation(ctx, scope, page, commentCursor.WorkItemID, rawCursor, direction)
 			}
 		}
 		return page, err
@@ -113,7 +113,7 @@ func (s *Service) readBulkExport(ctx context.Context, scope hubscope.NativeScope
 			if err != nil {
 				return page, bulkExportItemFailure(item, "read issue", err)
 			}
-			exported, step, err := s.readBulkExportItem(ctx, scope, issue, "")
+			exported, step, err := s.readBulkExportItem(ctx, scope, issue, "", "")
 			if err != nil {
 				var tooLarge *operatortool.ResultTooLargeError
 				if errors.As(err, &tooLarge) {
@@ -160,7 +160,7 @@ func (s *Service) readBulkExport(ctx context.Context, scope hubscope.NativeScope
 	return page, nil
 }
 
-func (s *Service) readBulkExportCommentContinuation(ctx context.Context, scope hubscope.NativeScope, page operatortool.WorkBulkExportPage, item, startCursor string) (operatortool.WorkBulkExportPage, error) {
+func (s *Service) readBulkExportCommentContinuation(ctx context.Context, scope hubscope.NativeScope, page operatortool.WorkBulkExportPage, item, startCursor, direction string) (operatortool.WorkBulkExportPage, error) {
 	if err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 		return s.authorizeBulkExportItem(ctx, r, scope, tracker.NativeWorkItemID(item))
 	}); err != nil {
@@ -170,7 +170,7 @@ func (s *Service) readBulkExportCommentContinuation(ctx context.Context, scope h
 	if err != nil {
 		return page, bulkExportItemFailure(item, "read issue", err)
 	}
-	exported, step, err := s.readBulkExportItem(ctx, scope, issue, startCursor)
+	exported, step, err := s.readBulkExportItem(ctx, scope, issue, startCursor, direction)
 	if err != nil {
 		var tooLarge *operatortool.ResultTooLargeError
 		if errors.As(err, &tooLarge) {
@@ -221,26 +221,26 @@ func (s *Service) finalizeBulkExportPage(ctx context.Context, scope hubscope.Nat
 
 const bulkExportMaxCommentPages = 2
 
-func (s *Service) readBulkExportItem(ctx context.Context, scope hubscope.NativeScope, issue tracker.NativeIssue, startCursor string) (operatortool.WorkBulkExportItem, string, error) {
+func (s *Service) readBulkExportItem(ctx context.Context, scope hubscope.NativeScope, issue tracker.NativeIssue, startCursor, direction string) (operatortool.WorkBulkExportItem, string, error) {
 	exported := operatortool.WorkBulkExportItem{NativeIssue: s.nativeIssueResponse(issue), Comments: []tracker.NativeComment{}}
 	raw, err := json.Marshal(exported)
 	if err != nil {
 		return exported, "encode item", err
 	}
-	size := len(raw) + 8192
-	if startCursor != "" {
-		size += 1024
-	}
+	size := len(raw) + 8192 + 1024
 	cursor := startCursor
 	for range bulkExportMaxCommentPages {
 		params := url.Values{"limit": {strconv.Itoa(corestore.MaxPageSize)}}
+		if direction != "" {
+			params.Set("direction", direction)
+		}
 		if cursor != "" {
 			params.Set("cursor", cursor)
 		}
 		commentPage, nextSize, step, err := s.readCommentRecordsPage(ctx, scope, string(issue.WorkItemID), params, commentPageOptions{
 			maxBytes:        operatortool.WorkBulkExportMaxBytes,
 			initialBytes:    size,
-			stopOnOversized: startCursor != "",
+			stopOnOversized: true,
 			authorize: func(ctx context.Context, r tenantstore.Reader) error {
 				return s.authorizeBulkExportItem(ctx, r, scope, issue.WorkItemID)
 			},
@@ -250,7 +250,7 @@ func (s *Service) readBulkExportItem(ctx context.Context, scope hubscope.NativeS
 		})
 		if err != nil {
 			var tooLarge *operatortool.ResultTooLargeError
-			if startCursor != "" && len(exported.Comments) > 0 && errors.As(err, &tooLarge) {
+			if len(exported.Comments) > 0 && errors.As(err, &tooLarge) {
 				break
 			}
 			return exported, step, err
@@ -258,7 +258,7 @@ func (s *Service) readBulkExportItem(ctx context.Context, scope hubscope.NativeS
 		exported.Comments = append(exported.Comments, commentPage.Items...)
 		size = nextSize
 		cursor = commentPage.NextCursor
-		if cursor == "" {
+		if cursor == "" || len(commentPage.Items) < corestore.MaxPageSize {
 			break
 		}
 	}

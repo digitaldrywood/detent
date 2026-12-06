@@ -147,30 +147,36 @@ func (s *Service) ReadLimit(ctx context.Context, scope Caller, path string, para
 	return limit, decoded, key, nil
 }
 
-func (s *Service) ReadCommentCursor(ctx context.Context, scope Caller, project tracker.ProjectID, params url.Values, maximum, defaultLimit int) (Cursor, error) {
+func (s *Service) ReadCommentCursor(ctx context.Context, scope Caller, project tracker.ProjectID, params url.Values, maximum, defaultLimit int) (Cursor, string, error) {
 	if _, err := parsePageLimit(params, maximum, defaultLimit); err != nil {
-		return Cursor{}, err
+		return Cursor{}, "", err
 	}
 	requestedCursor := params.Get("cursor")
 	if requestedCursor == "" {
-		return Cursor{}, hubapi.PublicInvalid("Cursor is invalid")
+		return Cursor{}, "", hubapi.PublicInvalid("Cursor is invalid")
 	}
 	key, err := s.ReadKey(ctx, scope.Organization)
 	if err != nil {
-		return Cursor{}, err
+		return Cursor{}, "", err
 	}
 	decoded, err := verifySignedCursor(requestedCursor, key)
 	if err != nil {
-		return Cursor{}, err
+		return Cursor{}, "", err
 	}
 	if decoded.Version != 2 || decoded.WorkItemID == "" || decoded.Expires <= s.deps.Now().Unix() {
-		return Cursor{}, hubapi.PublicInvalid("Cursor scope changed or expired; restart the query")
+		return Cursor{}, "", hubapi.PublicInvalid("Cursor scope changed or expired; restart the query")
 	}
 	commentPath := "/api/v2/organizations/" + url.PathEscape(string(scope.Organization)) + "/projects/" + url.PathEscape(string(project)) + "/work-items/" + url.PathEscape(decoded.WorkItemID) + "/comments"
-	if decoded.Scope != cursorScopeFingerprint(scope, commentPath, url.Values{}) {
-		return Cursor{}, hubapi.PublicInvalid("Cursor scope changed or expired; restart the query")
+	for _, direction := range []string{"", "oldest", "newest"} {
+		scopeParams := url.Values{}
+		if direction != "" {
+			scopeParams.Set("direction", direction)
+		}
+		if decoded.Scope == cursorScopeFingerprint(scope, commentPath, scopeParams) {
+			return decoded, direction, nil
+		}
 	}
-	return decoded, nil
+	return Cursor{}, "", hubapi.PublicInvalid("Cursor scope changed or expired; restart the query")
 }
 
 func (s *Service) ReadKey(ctx context.Context, organization tracker.OrganizationID) ([]byte, error) {

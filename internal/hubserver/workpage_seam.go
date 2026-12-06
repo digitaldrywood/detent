@@ -27,9 +27,9 @@ func (s *Service) readNativePageLimit(ctx context.Context, scope hubscope.Native
 	limit, cursor, key, err := s.workPageService().ReadLimit(s.runDetailContext(ctx), workPageCaller(scope), path, params, maximum, defaultLimit)
 	return limit, cursor, key, hubapi.FromFeatureError(err)
 }
-func (s *Service) readNativeCommentCursor(ctx context.Context, scope hubscope.NativeScope, params url.Values, maximum, defaultLimit int) (nativeCursor, error) {
-	cursor, err := s.workPageService().ReadCommentCursor(s.runDetailContext(ctx), workPageCaller(scope), scope.Project, params, maximum, defaultLimit)
-	return cursor, hubapi.FromFeatureError(err)
+func (s *Service) readNativeCommentCursor(ctx context.Context, scope hubscope.NativeScope, params url.Values, maximum, defaultLimit int) (nativeCursor, string, error) {
+	cursor, direction, err := s.workPageService().ReadCommentCursor(s.runDetailContext(ctx), workPageCaller(scope), scope.Project, params, maximum, defaultLimit)
+	return cursor, direction, hubapi.FromFeatureError(err)
 }
 func (s *Service) readNativeCursorKey(ctx context.Context, organization tracker.OrganizationID) ([]byte, error) {
 	key, err := s.workPageService().ReadKey(ctx, organization)
