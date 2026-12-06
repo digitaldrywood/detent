@@ -408,6 +408,52 @@ func TestModelSelectionLegacyJSONDecoding(t *testing.T) {
 		t.Fatalf("cleared review backend+model effective model = %q, want empty", got)
 	}
 
+	// Clearing only an inherited review backend clears a model synthesized solely from that backend,
+	// while preserving an explicitly inherited org review model.
+	legacyReviewUnsetDefaultsRaw := []byte(`{"enabled":true,"normal_model":"gpt-6.1-sol","default_level":"normal","levels":{"normal":{"model":"normal","effort":"high"}},"stages":{"review":{"issue_complexity":false}}}`)
+	legacyReviewUnsetDefaults, err := UnmarshalStoredModelSelection(legacyReviewUnsetDefaultsRaw)
+	if err != nil {
+		t.Fatalf("UnmarshalStoredModelSelection(legacyReviewUnsetDefaults) error = %v", err)
+	}
+	orgReviewBackendOnlyRaw := []byte(`{"stages":{"review":{"backend":"codex","issue_complexity":false}}}`)
+	orgReviewBackendOnly, err := UnmarshalStoredModelSelectionWithBase(orgReviewBackendOnlyRaw, legacyReviewUnsetDefaultsRaw)
+	if err != nil {
+		t.Fatalf("UnmarshalStoredModelSelectionWithBase(orgReviewBackendOnly) error = %v", err)
+	}
+	orgReviewBackendEffective := ResolveCloudModelSelection(legacyReviewUnsetDefaults, orgReviewBackendOnly)
+	if got := selectionString(orgReviewBackendEffective.Stages["review"].Model); got != "gpt-6.1-sol" {
+		t.Fatalf("org review backend-only effective model = %q, want %q", got, "gpt-6.1-sol")
+	}
+	projectClearedReviewBackendOnly, err := UnmarshalStoredModelSelectionWithBases([]byte(`{"stages":{"review":{"backend":""}}}`), legacyReviewUnsetDefaultsRaw, orgReviewBackendOnlyRaw)
+	if err != nil {
+		t.Fatalf("UnmarshalStoredModelSelectionWithBases(projectClearedReviewBackendOnly) error = %v", err)
+	}
+	clearedReviewBackendEffective := ResolveCloudModelSelection(orgReviewBackendEffective, projectClearedReviewBackendOnly)
+	if got := selectionString(clearedReviewBackendEffective.Stages["review"].Backend); got != "" {
+		t.Fatalf("cleared review backend-only effective backend = %q, want empty", got)
+	}
+	if got := selectionString(clearedReviewBackendEffective.Stages["review"].Model); got != "" {
+		t.Fatalf("cleared review backend-only effective model = %q, want empty", got)
+	}
+
+	orgReviewExplicitModelRaw := []byte(`{"stages":{"review":{"backend":"codex","model":"claude-fable-5-2","issue_complexity":false}}}`)
+	orgReviewExplicitModel, err := UnmarshalStoredModelSelectionWithBase(orgReviewExplicitModelRaw, legacyReviewUnsetDefaultsRaw)
+	if err != nil {
+		t.Fatalf("UnmarshalStoredModelSelectionWithBase(orgReviewExplicitModel) error = %v", err)
+	}
+	orgReviewExplicitModelEffective := ResolveCloudModelSelection(legacyReviewUnsetDefaults, orgReviewExplicitModel)
+	projectClearedBackendPreservesExplicitModel, err := UnmarshalStoredModelSelectionWithBases([]byte(`{"stages":{"review":{"backend":""}}}`), legacyReviewUnsetDefaultsRaw, orgReviewExplicitModelRaw)
+	if err != nil {
+		t.Fatalf("UnmarshalStoredModelSelectionWithBases(projectClearedBackendPreservesExplicitModel) error = %v", err)
+	}
+	preservedModelEffective := ResolveCloudModelSelection(orgReviewExplicitModelEffective, projectClearedBackendPreservesExplicitModel)
+	if got := selectionString(preservedModelEffective.Stages["review"].Backend); got != "" {
+		t.Fatalf("cleared review backend with explicit org model effective backend = %q, want empty", got)
+	}
+	if got := selectionString(preservedModelEffective.Stages["review"].Model); got != "claude-fable-5-2" {
+		t.Fatalf("cleared review backend with explicit org model effective model = %q, want %q", got, "claude-fable-5-2")
+	}
+
 	// Current stored writes preserve literal model IDs like "normal" and "complex" even against a base.
 	currentStored, err := MarshalStoredModelSelection(ModelSelection{
 		Stages: map[string]ModelSelectionStage{

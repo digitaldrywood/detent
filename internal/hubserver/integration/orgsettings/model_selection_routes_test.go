@@ -598,6 +598,7 @@ func TestCloudModelSelectionLegacyReadAndStrictMutation(t *testing.T) {
 			name           string
 			orgPayload     string
 			projectPayload string
+			wantModel      string
 		}{
 			{
 				name:           "review model without backend",
@@ -608,6 +609,17 @@ func TestCloudModelSelectionLegacyReadAndStrictMutation(t *testing.T) {
 				name:           "review backend and model cleared together",
 				orgPayload:     `{"stages":{"review":{"backend":"claude_code","model":"claude-fable-5-2"}}}`,
 				projectPayload: `{"stages":{"review":{"backend":"","model":""}}}`,
+			},
+			{
+				name:           "review backend-only clear drops synthesized org normal model",
+				orgPayload:     `{"stages":{"review":{"backend":"codex","issue_complexity":false}}}`,
+				projectPayload: `{"stages":{"review":{"backend":""}}}`,
+			},
+			{
+				name:           "review backend-only clear preserves explicitly inherited org model",
+				orgPayload:     `{"stages":{"review":{"backend":"codex","model":"claude-fable-5-2","issue_complexity":false}}}`,
+				projectPayload: `{"stages":{"review":{"backend":""}}}`,
+				wantModel:      "claude-fable-5-2",
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -647,8 +659,12 @@ func TestCloudModelSelectionLegacyReadAndStrictMutation(t *testing.T) {
 				res := reviewClearHub.Request(t, reviewClearOwner, http.MethodGet, reviewClearHub.Base+"/model-selection", nil)
 				hubfixture.RequireStatus(t, res, http.StatusOK)
 				hubfixture.Decode(t, res, &got)
-				if got.Effective.Stages["review"].Model != nil && *got.Effective.Stages["review"].Model != "" {
-					t.Fatalf("effective review model = %q, want empty", *got.Effective.Stages["review"].Model)
+				gotModel := ""
+				if got.Effective.Stages["review"].Model != nil {
+					gotModel = *got.Effective.Stages["review"].Model
+				}
+				if gotModel != tc.wantModel {
+					t.Fatalf("effective review model = %q, want %q", gotModel, tc.wantModel)
 				}
 				if got.Effective.Stages["review"].Backend != nil && *got.Effective.Stages["review"].Backend != "" {
 					t.Fatalf("effective review backend = %q, want empty", *got.Effective.Stages["review"].Backend)
@@ -662,6 +678,17 @@ func TestCloudModelSelectionLegacyReadAndStrictMutation(t *testing.T) {
 				hubfixture.Decode(t, deliveredRes, &delivered)
 
 				resolved := loadRunnerWorkflow(t, delivered.ModelSelection)
+				runnerReview := resolved.Config.EffectiveModelSelection().Stages["review"]
+				if runnerReview.Backend != nil && *runnerReview.Backend != "" {
+					t.Fatalf("runner effective review backend = %q, want empty", *runnerReview.Backend)
+				}
+				runnerReviewModel := ""
+				if runnerReview.Model != nil {
+					runnerReviewModel = *runnerReview.Model
+				}
+				if runnerReviewModel != tc.wantModel {
+					t.Fatalf("runner effective review model = %q, want %q", runnerReviewModel, tc.wantModel)
+				}
 				sel := agentselect.Resolve(t.Context(), agentselect.ResolveRequest[struct{}]{
 					Role:          "review",
 					Config:        resolved.Config,
@@ -670,8 +697,8 @@ func TestCloudModelSelectionLegacyReadAndStrictMutation(t *testing.T) {
 				if sel.Err != nil {
 					t.Fatalf("agentselect.Resolve(review) error = %v", sel.Err)
 				}
-				if sel.Model != "" {
-					t.Fatalf("resolved Review model = %q, want empty", sel.Model)
+				if sel.Model != tc.wantModel {
+					t.Fatalf("resolved Review model = %q, want %q", sel.Model, tc.wantModel)
 				}
 			})
 		}
