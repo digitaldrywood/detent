@@ -98,7 +98,7 @@ func (c *NativeClient) ResolveProjectWorkflow(ctx context.Context, workflow work
 		selection.Sources = map[string]string{}
 	}
 	selection.Sources["authority"] = "cloud"
-	if problems := selection.Validate(); len(problems) > 0 {
+	if problems := selection.ValidateWithBackends(workflow.Config.Agents.Backends); len(problems) > 0 {
 		return workflowconfig.Workflow{}, fmt.Errorf("invalid Cloud model selection: %s", strings.Join(problems, "; "))
 	}
 	workflow.Config.Agents.ModelSelection = selection
