@@ -279,7 +279,7 @@ type Writer interface {
 	ReplaceMessageReferences(context.Context, string, string, []MessageReference, time.Time) error
 	PutToolRevision(context.Context, ToolRevision) error
 	PutConversationContent(context.Context, ContentObject) error
-	RequireConversationPublicationOwner(context.Context, artifactstore.ArchiveOwner) error
+	RequireConversationStagingOwner(context.Context, artifactstore.ArchiveOwner) error
 	ReleaseConversationPublicationOwner(context.Context, artifactstore.ArchiveOwner) error
 }
 

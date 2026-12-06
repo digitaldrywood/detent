@@ -36,6 +36,7 @@ type conversationContentFixture struct {
 	deletions    int
 	onIO         func() error
 	beforeWrite  func(string, []byte) error
+	afterPublish func(string)
 	onDelete     func(string) error
 }
 
@@ -49,6 +50,12 @@ func (f *conversationContentFixture) setOnDelete(fn func(string) error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.onDelete = fn
+}
+
+func (f *conversationContentFixture) setAfterPublish(fn func(string)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.afterPublish = fn
 }
 
 func (f *conversationContentFixture) PublishContent(_ context.Context, organization string, content []byte) (attachment.ArchiveReference, error) {
@@ -79,12 +86,16 @@ func (f *conversationContentFixture) PublishContent(_ context.Context, organizat
 		return attachment.ArchiveReference{}, errors.New("conversation content publish failed")
 	}
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	if f.objects == nil {
 		f.objects = map[string][]byte{}
 	}
 	f.objects[ref.Key] = bytes.Clone(content)
 	f.publications++
+	after := f.afterPublish
+	f.mu.Unlock()
+	if after != nil {
+		after(ref.Key)
+	}
 	return ref, nil
 }
 
