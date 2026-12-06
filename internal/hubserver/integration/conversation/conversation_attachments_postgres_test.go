@@ -19,6 +19,7 @@ import (
 	"github.com/labstack/echo/v4"
 
 	"github.com/digitaldrywood/detent/internal/apikey"
+	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/conversation"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/conversations"
@@ -278,7 +279,8 @@ func TestConversationAttachmentPostgresHTTP(t *testing.T) {
 			response := postHostedConversationAttachment(t, hosted, owner, base, created.ID, "overflow.txt", "text/plain", []byte("overflow"), "overflow")
 			hubfixture.RequireStatus(t, response, http.StatusTooManyRequests)
 
-			sweeper := newConversationSweeperWithContents(hosted.Repository, f.org, hosted.Config.Clock, retainObjects)
+			sweepNow := time.Now().UTC()
+			sweeper := newConversationSweeperWithContents(hosted.Repository, f.org, func() time.Time { return sweepNow }, retainObjects)
 			retainObjects.setFail(true)
 			if swept, err := sweeper.SweepAttachments(t.Context()); err == nil || swept != 0 {
 				t.Fatalf("failed blob delete sweep = %d, %v; want 0 and error", swept, err)
@@ -286,6 +288,7 @@ func TestConversationAttachmentPostgresHTTP(t *testing.T) {
 			retainObjects.setFail(false)
 			hubfixture.RequireStatus(t, postHostedConversationAttachment(t, hosted, owner, base, created.ID, "overflow.txt", "text/plain", []byte("overflow"), "overflow-still-full"), http.StatusTooManyRequests)
 
+			sweepNow = sweepNow.Add(conversationstore.AttachmentReclaimLease)
 			if swept, err := sweeper.SweepAttachments(t.Context()); err != nil || swept != 2 {
 				t.Fatalf("reclaim sweep = %d, %v; want 2", swept, err)
 			}
@@ -1601,7 +1604,7 @@ func TestConversationAttachmentPostgresReclaim(t *testing.T) {
 	}
 	// Resume publication and commit the message.
 	if err := repository.WriteTenant(t.Context(), fixtures[1].org, corestore.Serving, func(w tenantstore.Writer) error {
-		if err := conversations.RegisterPreparedConversationObjects(t.Context(), w, fixtures[1].org, pubPlan.Prepared, pubNow); err != nil {
+		if err := pubPlan.RegisterPrepared(t.Context(), w, fixtures[1].org, pubNow); err != nil {
 			return err
 		}
 		_, err := w.CreateMessage(t.Context(), conversations.ConversationMessageToStore(fixtures[1].org, preparedMsg))
@@ -1631,12 +1634,26 @@ func TestConversationAttachmentPostgresReclaim(t *testing.T) {
 		t.Fatalf("committed message %s not readable in snapshot: %+v", preparedMsg.ID, snapshot.Messages)
 	}
 
-	// Abandoned publication (clean release and crash expiry) releases its staged owner so the deleted attachment blob and charge are reclaimed once.
+	// Abandoned publication (clean release and crash expiry) releases its staged owner so the deleted attachment blob and charge are reclaimed once, and resuming the stale publisher is rejected.
 	for _, mode := range []string{"released", "expired"} {
 		abandonedNow := clock()
-		abandonedPayload := []byte("abandoned publication payload " + mode)
+		abandonedMsg := conversations.ConversationMessageRecord{
+			ID:             conversation.NewMessageID(),
+			ConversationID: fixtures[1].id,
+			Role:           conversation.RoleUser,
+			Kind:           conversation.MessageText,
+			Text:           "abandoned publication payload " + mode,
+			Delivery:       conversation.DeliverySaved,
+			Actor:          conversation.Actor{Kind: "human", PrincipalID: hubfixture.AdminCredentialID},
+			CreatedAt:      abandonedNow,
+			UpdatedAt:      abandonedNow,
+		}
+		abandonedPayload, err := conversations.MessageContent(abandonedMsg)
+		if err != nil {
+			t.Fatal(err)
+		}
 		collabBefore, _ := readCharges(t, fixtures[1].org)
-		abandonedUpload := uploadConversationAttachmentHTTP(t, h.Handler(), fixtures[1].base, h.AdminToken(), fixtures[1].other, "abandoned-"+mode+".txt", "text/plain", abandonedPayload)
+		abandonedUpload := uploadConversationAttachmentHTTP(t, h.Handler(), fixtures[1].base, h.AdminToken(), fixtures[1].other, "abandoned-"+mode+".txt", "application/json", abandonedPayload)
 		abandonedObj := readContentObject(t, fixtures[1], fixtures[1].other, abandonedUpload.ID)
 		hubfixture.RequireStatus(t, h.Request(t, http.MethodDelete, abandonedUpload.URL, h.AdminToken(), nil), http.StatusNoContent)
 		abandonedPlan := &conversations.ConversationPublicationPlan{
@@ -1646,7 +1663,8 @@ func TestConversationAttachmentPostgresReclaim(t *testing.T) {
 			Prepared: conversations.PreparedConversationContents{},
 			Reads:    &conversations.ConversationArchiveReads{Content: map[string][]byte{}},
 		}
-		if _, err := abandonedPlan.Prepare(t.Context(), abandonedPayload); err != nil {
+		preparedAbandoned, err := abandonedPlan.Message(t.Context(), abandonedMsg)
+		if err != nil {
 			t.Fatalf("prepare abandoned %s payload: %v", mode, err)
 		}
 		if mode == "released" {
@@ -1676,7 +1694,175 @@ func TestConversationAttachmentPostgresReclaim(t *testing.T) {
 		if abandonedOwners != 0 {
 			t.Fatalf("leftover conversation-publication owners after %s = %d; want 0", mode, abandonedOwners)
 		}
+		if mode == "expired" {
+			commitErr := repository.WriteTenant(t.Context(), fixtures[1].org, corestore.Serving, func(w tenantstore.Writer) error {
+				if err := abandonedPlan.RegisterPrepared(t.Context(), w, fixtures[1].org, clock()); err != nil {
+					return err
+				}
+				_, err := w.CreateMessage(t.Context(), conversations.ConversationMessageToStore(fixtures[1].org, preparedAbandoned))
+				return err
+			})
+			if !errors.Is(commitErr, corestore.ErrRevisionConflict) {
+				t.Fatalf("resumed expired publication commit err = %v; want ErrRevisionConflict", commitErr)
+			}
+			var recreatedArchives int
+			if err := admin.QueryRowContext(t.Context(), `SELECT count(*) FROM archive_objects WHERE organization_id=$1 AND id=$2`, fixtures[1].org, abandonedObj.ArchiveID).Scan(&recreatedArchives); err != nil {
+				t.Fatal(err)
+			}
+			if recreatedArchives != 0 {
+				t.Fatalf("expired publication commit recreated archive_objects = %d; want 0", recreatedArchives)
+			}
+		}
 	}
+
+	// Interrupted publication of a unique message payload with no matching attachment recovers its staged owner and archive usage after expiry.
+	uniqueCollabBefore, uniqueArchiveBefore := readCharges(t, fixtures[1].org)
+	uniquePlan := &conversations.ConversationPublicationPlan{
+		Service:  sweeper1,
+		Record:   conversations.ConversationRecord{OrganizationID: fixtures[1].org, ProjectID: fixtures[1].project, ID: fixtures[1].id},
+		Now:      clock(),
+		Prepared: conversations.PreparedConversationContents{},
+		Reads:    &conversations.ConversationArchiveReads{Content: map[string][]byte{}},
+	}
+	uniqueRef, err := uniquePlan.Prepare(t.Context(), []byte("interrupted unique message payload without attachment"))
+	if err != nil {
+		t.Fatalf("prepare unique payload: %v", err)
+	}
+	uniqueArchiveID := conversations.ContentArchiveID(string(fixtures[1].org), uniqueRef)
+	if _, archiveDuring := readCharges(t, fixtures[1].org); archiveDuring <= uniqueArchiveBefore {
+		t.Fatalf("archive usage during staged unique publication = %d; want > %d", archiveDuring, uniqueArchiveBefore)
+	}
+	if _, err := sweeper1.SweepAttachments(t.Context()); err != nil {
+		t.Fatalf("sweep before unique publication expiry: %v", err)
+	}
+	var activeUniqueOwners int
+	if err := admin.QueryRowContext(t.Context(), `SELECT count(*) FROM archive_object_owners WHERE organization_id=$1 AND archive_id=$2 AND owner_kind='conversation-publication'`, fixtures[1].org, uniqueArchiveID).Scan(&activeUniqueOwners); err != nil {
+		t.Fatal(err)
+	}
+	if activeUniqueOwners != 1 {
+		t.Fatalf("active unique publication owners before expiry = %d; want 1", activeUniqueOwners)
+	}
+	advanceClock(conversationstore.AttachmentReclaimLease)
+	if _, err := sweeper1.SweepAttachments(t.Context()); err != nil {
+		t.Fatalf("sweep after unique publication expiry: %v", err)
+	}
+	var uniqueOwnersAfter, uniqueArchivesAfter int
+	if err := admin.QueryRowContext(t.Context(), `SELECT (SELECT count(*) FROM archive_object_owners WHERE organization_id=$1 AND archive_id=$2),(SELECT count(*) FROM archive_objects WHERE organization_id=$1 AND id=$2)`, fixtures[1].org, uniqueArchiveID).Scan(&uniqueOwnersAfter, &uniqueArchivesAfter); err != nil {
+		t.Fatal(err)
+	}
+	if uniqueOwnersAfter != 0 || uniqueArchivesAfter != 0 {
+		t.Fatalf("expired unique publication remaining = (owners=%d, archives=%d); want (0,0)", uniqueOwnersAfter, uniqueArchivesAfter)
+	}
+	if collabAfter, archiveAfter := readCharges(t, fixtures[1].org); collabAfter != uniqueCollabBefore || archiveAfter != uniqueArchiveBefore {
+		t.Fatalf("charges after unique publication expiry = (%d, %d); want (%d, %d)", collabAfter, archiveAfter, uniqueCollabBefore, uniqueArchiveBefore)
+	}
+	if err := repository.WriteTenant(t.Context(), fixtures[1].org, corestore.Serving, func(w tenantstore.Writer) error {
+		return uniquePlan.RegisterPrepared(t.Context(), w, fixtures[1].org, clock())
+	}); !errors.Is(err, corestore.ErrRevisionConflict) {
+		t.Fatalf("resumed unique expired publication err = %v; want ErrRevisionConflict", err)
+	}
+
+	// Cancelled in-flight delete preserves the reclaim fence so an identical upload is rejected until the delayed delete finishes and the lease expires.
+	cancelledCollabBefore, _ := readCharges(t, fixtures[1].org)
+	cancelledPayload := []byte("cancelled inflight delete payload")
+	cancelledUpload := uploadConversationAttachmentHTTP(t, h.Handler(), fixtures[1].base, h.AdminToken(), fixtures[1].id, "cancelled.txt", "text/plain", cancelledPayload)
+	hubfixture.RequireStatus(t, h.Request(t, http.MethodDelete, cancelledUpload.URL, h.AdminToken(), nil), http.StatusNoContent)
+	deleteStarted := make(chan struct{})
+	resumeDelete := make(chan struct{})
+	deliveryDone := make(chan struct{})
+	delayed := &delayedDeleteContents{
+		base:    objects,
+		started: deleteStarted,
+		resume:  resumeDelete,
+		done:    deliveryDone,
+	}
+	delayedSweeper := newConversationSweeperWithContents(repository, fixtures[1].org, clock, delayed)
+	sweepCtx, cancelSweep := context.WithCancel(t.Context())
+	sweepDone := make(chan error, 1)
+	var sweepWG sync.WaitGroup
+	sweepWG.Go(func() {
+		_, err := delayedSweeper.SweepAttachments(sweepCtx)
+		sweepDone <- err
+	})
+	t.Cleanup(func() {
+		cancelSweep()
+		select {
+		case <-resumeDelete:
+		default:
+			close(resumeDelete)
+		}
+		sweepWG.Wait()
+		delayed.wait()
+	})
+	select {
+	case <-deleteStarted:
+	case err := <-sweepDone:
+		t.Fatalf("sweep exited before starting delete: %v", err)
+	}
+	cancelSweep()
+	if err := <-sweepDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled sweep err = %v; want context.Canceled", err)
+	}
+	reuploadDuringInflight := postConversationAttachment(t, h.Handler(), fixtures[1].base, h.AdminToken(), fixtures[1].id, "cancelled.txt", "text/plain", cancelledPayload, hubapi.NewID("idem"))
+	hubfixture.RequireStatus(t, reuploadDuringInflight, http.StatusConflict)
+	close(resumeDelete)
+	<-deliveryDone
+	advanceClock(conversationstore.AttachmentReclaimLease)
+	if swept, err := sweeper1.SweepAttachments(t.Context()); err != nil || swept != 1 {
+		t.Fatalf("sweep after delayed delete lease expiry = %d, %v; want 1", swept, err)
+	}
+	if collab, _ := readCharges(t, fixtures[1].org); collab != cancelledCollabBefore {
+		t.Fatalf("charge after delayed delete reclaim = %d; want %d", collab, cancelledCollabBefore)
+	}
+	acceptedUpload := uploadConversationAttachmentHTTP(t, h.Handler(), fixtures[1].base, h.AdminToken(), fixtures[1].id, "cancelled.txt", "text/plain", cancelledPayload)
+	acceptedRead := h.Request(t, http.MethodGet, acceptedUpload.URL, h.AdminToken(), nil)
+	hubfixture.RequireStatus(t, acceptedRead, http.StatusOK)
+	if !bytes.Equal(acceptedRead.Body.Bytes(), cancelledPayload) {
+		t.Fatalf("accepted attachment bytes = %q; want %q", acceptedRead.Body.Bytes(), cancelledPayload)
+	}
+}
+
+type delayedDeleteContents struct {
+	base    *conversationContentFixture
+	started chan struct{}
+	resume  chan struct{}
+	done    chan struct{}
+	once    sync.Once
+	wg      sync.WaitGroup
+}
+
+func (d *delayedDeleteContents) PublishContent(ctx context.Context, organization string, content []byte) (attachment.ArchiveReference, error) {
+	return d.base.PublishContent(ctx, organization, content)
+}
+
+func (d *delayedDeleteContents) ReadContent(ctx context.Context, organization string, ref attachment.ArchiveReference) ([]byte, error) {
+	return d.base.ReadContent(ctx, organization, ref)
+}
+
+func (d *delayedDeleteContents) DeleteContent(ctx context.Context, organization string, ref attachment.ArchiveReference) error {
+	if err := attachment.CheckDeleteGuard(ctx); err != nil {
+		return err
+	}
+	d.once.Do(func() {
+		d.wg.Add(1)
+		go func() {
+			defer d.wg.Done()
+			defer close(d.done)
+			close(d.started)
+			<-d.resume
+			_ = d.base.DeleteContent(context.Background(), organization, ref)
+		}()
+	})
+	select {
+	case <-d.done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (d *delayedDeleteContents) wait() {
+	d.wg.Wait()
 }
 
 type afterWriteProbe struct {

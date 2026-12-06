@@ -77,7 +77,7 @@ func (c TurnWriteDeps) Write(ctx context.Context, conversationID string, fn func
 			if !Handles(record) {
 				return ErrLinked
 			}
-			if err := conversations.RegisterPreparedConversationObjects(ctx, w, original.OrganizationID, plan.Prepared, now); err != nil {
+			if err := plan.RegisterPrepared(ctx, w, original.OrganizationID, now); err != nil {
 				return err
 			}
 			if err := fn(ctx, w, &record, now); err != nil {

@@ -240,12 +240,64 @@ func HasConversationAttachmentReclaimLease(ctx context.Context, tx pgcore.Transa
 	return held, pgcore.MapError(ctx, err)
 }
 
-func ReleaseConversationAttachmentReclaimLease(ctx context.Context, tx pgcore.Transaction, archiveID, id string, leaseStartedAt time.Time) error {
-	if archiveID == "" || id == "" || leaseStartedAt.IsZero() {
-		return nil
+func RequireConversationPublicationOwner(ctx context.Context, tx pgcore.Transaction, host AttachmentHost, owner artifactstore.ArchiveOwner) error {
+	if err := tx.CheckOrganization(owner.OrganizationID); err != nil {
+		return err
 	}
-	_, err := tx.DB.Exec(ctx, `DELETE FROM archive_object_owners WHERE organization_id=$1 AND archive_id=$2 AND owner_kind=$3 AND owner_id=$4 AND created_at=$5`, tx.Organization, archiveID, conversationAttachmentReclaimOwnerKind, id, leaseStartedAt)
+	if owner.ArchiveID == "" || owner.Kind != "conversation-publication" || owner.ID == "" {
+		return corestore.ErrInvalidPage
+	}
+	if _, err := host.ArchiveBytes(ctx); err != nil {
+		return err
+	}
+	var archiveID string
+	err := tx.DB.QueryRow(ctx, `SELECT id FROM archive_objects WHERE organization_id=$1 AND id=$2 FOR UPDATE`, tx.Organization, owner.ArchiveID).Scan(&archiveID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return corestore.ErrRevisionConflict
+	}
+	if err != nil {
+		return pgcore.MapError(ctx, err)
+	}
+	var held bool
+	err = tx.DB.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM archive_object_owners WHERE organization_id=$1 AND archive_id=$2 AND owner_kind='conversation-publication' AND owner_id=$3)`, tx.Organization, owner.ArchiveID, owner.ID).Scan(&held)
+	if err != nil {
+		return pgcore.MapError(ctx, err)
+	}
+	if !held {
+		return corestore.ErrRevisionConflict
+	}
+	return nil
+}
+
+func ReleaseConversationPublicationOwner(ctx context.Context, tx pgcore.Transaction, owner artifactstore.ArchiveOwner) error {
+	if err := tx.CheckOrganization(owner.OrganizationID); err != nil {
+		return err
+	}
+	if owner.ArchiveID == "" || owner.Kind != "conversation-publication" || owner.ID == "" {
+		return corestore.ErrInvalidPage
+	}
+	_, err := tx.DB.Exec(ctx, `DELETE FROM archive_object_owners WHERE organization_id=$1 AND archive_id=$2 AND owner_kind='conversation-publication' AND owner_id=$3`, tx.Organization, owner.ArchiveID, owner.ID)
 	return pgcore.MapError(ctx, err)
+}
+
+func ExpiredConversationPublicationOwners(ctx context.Context, tx pgcore.Transaction, cutoff time.Time, limit int) ([]artifactstore.ArchiveOwner, error) {
+	if cutoff.IsZero() || limit < 1 || limit > corestore.MaxPageSize {
+		return nil, corestore.ErrInvalidPage
+	}
+	rows, err := tx.DB.Query(ctx, `SELECT organization_id,archive_id,owner_kind,owner_id,created_at FROM archive_object_owners WHERE organization_id=$1 AND owner_kind='conversation-publication' AND created_at<=$2 ORDER BY created_at,archive_id,owner_id LIMIT $3`, tx.Organization, cutoff, limit)
+	if err != nil {
+		return nil, pgcore.MapError(ctx, err)
+	}
+	defer rows.Close()
+	var items []artifactstore.ArchiveOwner
+	for rows.Next() {
+		var owner artifactstore.ArchiveOwner
+		if err := rows.Scan(&owner.OrganizationID, &owner.ArchiveID, &owner.Kind, &owner.ID, &owner.CreatedAt); err != nil {
+			return nil, pgcore.MapError(ctx, err)
+		}
+		items = append(items, owner)
+	}
+	return items, pgcore.MapError(ctx, rows.Err())
 }
 
 func FinalizeDeletedConversationAttachmentReclaim(ctx context.Context, tx pgcore.Transaction, host AttachmentHost, project tracker.ProjectID, conversationID, id string, leaseStartedAt time.Time) (bool, error) {

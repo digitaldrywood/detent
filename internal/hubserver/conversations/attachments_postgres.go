@@ -450,8 +450,35 @@ func (c *ConversationService) sweepAttachmentsPG(ctx context.Context) (int, erro
 			expiredIDs[candidate.ID] = struct{}{}
 		}
 	}
+	if err := c.sweepExpiredPublicationOwnersPG(ctx, organization, now); err != nil {
+		return swept, err
+	}
 	reclaimed, err := c.reclaimDeletedAttachmentsPG(ctx, organization, expiredIDs)
 	return swept + reclaimed, err
+}
+
+func (c *ConversationService) sweepExpiredPublicationOwnersPG(ctx context.Context, organization tracker.OrganizationID, now time.Time) error {
+	cutoff := now.Add(-conversationstore.AttachmentReclaimLease)
+	var expired []artifactstore.ArchiveOwner
+	if err := c.Server.config().TenantRepository.ReadTenant(ctx, organization, corestore.Background, func(r tenantstore.Reader) error {
+		owner, ok := r.(conversationstore.AttachmentReader)
+		if !ok {
+			return ConversationContentUnavailable()
+		}
+		var err error
+		expired, err = owner.ExpiredConversationPublicationOwners(ctx, cutoff, conversationAttachmentSweepBatch)
+		return err
+	}); err != nil {
+		return err
+	}
+	for _, stage := range expired {
+		if err := c.Server.config().TenantRepository.WriteTenant(ctx, organization, corestore.Background, func(w tenantstore.Writer) error {
+			return w.RemoveArchiveOwner(ctx, stage)
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (c *ConversationService) getAttachmentReclaimCursor() conversationstore.AttachmentReclaimCursor {
@@ -566,19 +593,6 @@ func (c *ConversationService) reclaimDeletedAttachmentsPG(ctx context.Context, o
 				continue
 			}
 			if deleteErr != nil {
-				if plan.ArchiveID != "" {
-					releaseCtx, releaseCancel := context.WithTimeout(context.WithoutCancel(ctx), hubapi.DefaultCleanupBudget)
-					if releaseErr := c.Server.config().TenantRepository.WriteTenant(releaseCtx, organization, corestore.Background, func(w tenantstore.Writer) error {
-						maintenance, ok := w.(conversationstore.AttachmentMaintenanceWriter)
-						if !ok {
-							return ConversationContentUnavailable()
-						}
-						return maintenance.ReleaseConversationAttachmentReclaimLease(releaseCtx, plan.ArchiveID, candidate.ID, plan.LeaseStartedAt)
-					}); releaseErr != nil && c.Logger != nil {
-						c.Logger.Warn("conversation.attachment_reclaim_release_failed", "organization_id", organization, "attachment_id", candidate.ID, "error", releaseErr)
-					}
-					releaseCancel()
-				}
 				return reclaimed, deleteErr
 			}
 			if err := c.Server.config().TenantRepository.WriteTenant(ctx, organization, corestore.Background, func(w tenantstore.Writer) error {

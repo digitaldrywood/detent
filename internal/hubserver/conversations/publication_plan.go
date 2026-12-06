@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/artifact"
@@ -13,6 +15,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 type ConversationPublicationPlan struct {
@@ -125,6 +128,36 @@ func (p *ConversationPublicationPlan) stagePreparedObject(ctx context.Context, r
 		return artifactstore.ArchiveOwner{}, err
 	}
 	return stage, nil
+}
+
+func (p *ConversationPublicationPlan) RegisterPrepared(ctx context.Context, writer tenantstore.Writer, organization tracker.OrganizationID, at time.Time) error {
+	if organization == "" {
+		organization = p.Record.OrganizationID
+	}
+	if len(p.staged) > 0 {
+		stages := slices.Clone(p.staged)
+		slices.SortFunc(stages, func(a, b artifactstore.ArchiveOwner) int {
+			if a.ArchiveID != b.ArchiveID {
+				return strings.Compare(a.ArchiveID, b.ArchiveID)
+			}
+			return strings.Compare(a.ID, b.ID)
+		})
+		for _, stage := range stages {
+			if err := writer.RequireConversationPublicationOwner(ctx, stage); err != nil {
+				return err
+			}
+		}
+		if err := RegisterPreparedConversationObjects(ctx, writer, organization, p.Prepared, at); err != nil {
+			return err
+		}
+		for _, stage := range stages {
+			if err := writer.ReleaseConversationPublicationOwner(ctx, stage); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return RegisterPreparedConversationObjects(ctx, writer, organization, p.Prepared, at)
 }
 
 func (p *ConversationPublicationPlan) MarkCommitted() {

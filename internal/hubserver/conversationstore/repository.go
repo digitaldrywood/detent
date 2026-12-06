@@ -7,6 +7,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/conversation"
+	"github.com/digitaldrywood/detent/internal/hubserver/artifactstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -278,6 +279,8 @@ type Writer interface {
 	ReplaceMessageReferences(context.Context, string, string, []MessageReference, time.Time) error
 	PutToolRevision(context.Context, ToolRevision) error
 	PutConversationContent(context.Context, ContentObject) error
+	RequireConversationPublicationOwner(context.Context, artifactstore.ArchiveOwner) error
+	ReleaseConversationPublicationOwner(context.Context, artifactstore.ArchiveOwner) error
 }
 
 type Repository interface {

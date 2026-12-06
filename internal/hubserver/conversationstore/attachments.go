@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/attachment"
+	"github.com/digitaldrywood/detent/internal/hubserver/artifactstore"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -26,6 +27,7 @@ type AttachmentReclaimCursor struct {
 type AttachmentReader interface {
 	ExpiredConversationAttachments(context.Context, time.Time, int) ([]Attachment, error)
 	DeletedConversationAttachments(context.Context, AttachmentReclaimCursor, int) ([]Attachment, error)
+	ExpiredConversationPublicationOwners(context.Context, time.Time, int) ([]artifactstore.ArchiveOwner, error)
 	HasConversationAttachmentReclaimLease(context.Context, string, string, time.Time) (bool, error)
 	MessageAttachments(context.Context, tracker.ProjectID, string, []string) (map[string][]Attachment, error)
 	MessageSequences(context.Context, string, []string) (map[string]int64, error)
@@ -45,6 +47,5 @@ type AttachmentWriter interface {
 type AttachmentMaintenanceWriter interface {
 	LockRetainedAttachmentConversation(context.Context, tracker.ProjectID, string) (Conversation, error)
 	PlanDeletedConversationAttachmentReclaim(context.Context, tracker.ProjectID, string, string, time.Time) (AttachmentReclaimPlan, error)
-	ReleaseConversationAttachmentReclaimLease(context.Context, string, string, time.Time) error
 	FinalizeDeletedConversationAttachmentReclaim(context.Context, tracker.ProjectID, string, string, time.Time) (bool, error)
 }
