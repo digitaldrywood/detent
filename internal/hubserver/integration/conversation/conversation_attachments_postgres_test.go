@@ -158,8 +158,8 @@ func newAttachmentServer(repository tenantstore.Repository, objects attachment.A
 		ArchiveContext:  func(ctx context.Context, _ hubauth.Input, _ bool) context.Context { return ctx },
 		AttachmentQuota: func(context.Context, tenantstore.Reader) (int64, error) { return 1 << 30, nil },
 		WithArchive:     func(_ context.Context, raw []byte) ([]byte, error) { return raw, nil },
-		Organization:   func() string { return string(org) },
-		Conversations:  func() *conversations.ConversationService { return service },
+		Organization:    func() string { return string(org) },
+		Conversations:   func() *conversations.ConversationService { return service },
 	})
 	return service.Server
 }
