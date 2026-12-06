@@ -192,6 +192,7 @@ func (d AttemptDeps) ReadNativeAttemptPageTenant(ctx context.Context, scope hubs
 				return err
 			}
 			if view != "recorded_blockers" && !AttemptSummaryRead(ctx) {
+				snapshot.EvidencePage = view == "blockers"
 				if err := ReadTenantAttemptEvidence(ctx, r, &snapshot); err != nil {
 					return err
 				}
