@@ -8,9 +8,13 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
+const AttachmentReclaimLease = 5 * time.Minute
+
 type AttachmentReclaimPlan struct {
-	Reclaimed bool
-	Delete    *attachment.ArchiveReference
+	Reclaimed      bool
+	ArchiveID      string
+	LeaseExpiresAt time.Time
+	Delete         *attachment.ArchiveReference
 }
 
 type AttachmentReclaimCursor struct {
@@ -38,6 +42,6 @@ type AttachmentWriter interface {
 
 type AttachmentMaintenanceWriter interface {
 	LockRetainedAttachmentConversation(context.Context, tracker.ProjectID, string) (Conversation, error)
-	PlanDeletedConversationAttachmentReclaim(context.Context, tracker.ProjectID, string, string) (AttachmentReclaimPlan, error)
+	PlanDeletedConversationAttachmentReclaim(context.Context, tracker.ProjectID, string, string, time.Time) (AttachmentReclaimPlan, error)
 	FinalizeDeletedConversationAttachmentReclaim(context.Context, tracker.ProjectID, string, string) (bool, error)
 }
