@@ -3,6 +3,7 @@ package runneradvice
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -106,5 +107,12 @@ func (s *Service) Read(ctx context.Context, scope hubauth.Input, resource, backe
 	if err != nil {
 		return nil, err
 	}
-	return CapacityRead{CapacityView: view, Recommendation: recommendation, ProviderCapacity: r.ProviderCapacity}, nil
+	providers := r.ProviderCapacity
+	if scope.Credential.Hosted != nil && scope.Credential.HostedRole != "owner" && scope.Credential.HostedRole != "admin" && len(providers) > 0 {
+		providers = slices.Clone(providers)
+		for i := range providers {
+			providers[i].AccountLabel = ""
+		}
+	}
+	return CapacityRead{CapacityView: view, Recommendation: recommendation, ProviderCapacity: providers}, nil
 }

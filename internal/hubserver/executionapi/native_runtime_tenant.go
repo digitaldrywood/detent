@@ -3,6 +3,7 @@ package executionapi
 import (
 	"context"
 	"errors"
+	"slices"
 	"strconv"
 	"time"
 
@@ -520,7 +521,39 @@ func (d RuntimeDeps) ReadSelectedNativeRuntimeTenant(ctx context.Context, scope 
 	if err := d.ReadSourceRecovery(ctx, scope, item, &result); err != nil {
 		return result, 0, false, err
 	}
+	if !canViewProviderAccountLabels(scope.Credential) {
+		redactRuntimeProviderAccountLabels(&result)
+	}
 	return result, snapshot.boardSequence, true, nil
+}
+
+func canViewProviderAccountLabels(credential hubapi.APICredential) bool {
+	return credential.Hosted == nil || credential.HostedRole == "owner" || credential.HostedRole == "admin"
+}
+
+func redactRuntimeProviderAccountLabels(evidence *tracker.NativeRuntimeEvidence) {
+	if evidence == nil {
+		return
+	}
+	if evidence.CurrentLease != nil && evidence.CurrentLease.ProviderReservation != nil {
+		reservation := *evidence.CurrentLease.ProviderReservation
+		reservation.Report.AccountLabel = ""
+		evidence.CurrentLease.ProviderReservation = &reservation
+	}
+	if len(evidence.Capacity) > 0 {
+		capacity := slices.Clone(evidence.Capacity)
+		for i := range capacity {
+			if len(capacity[i].ProviderCapacity) == 0 {
+				continue
+			}
+			providers := slices.Clone(capacity[i].ProviderCapacity)
+			for j := range providers {
+				providers[j].AccountLabel = ""
+			}
+			capacity[i].ProviderCapacity = providers
+		}
+		evidence.Capacity = capacity
+	}
 }
 
 func selectedRuntimeAttempt(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope, row corestore.WorkItem, attemptID string, localAttemptID int64) (leasestore.Attempt, error) {
