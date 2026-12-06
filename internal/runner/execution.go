@@ -1040,7 +1040,7 @@ func (r *Runner) prepareExecutionCompletion(ctx context.Context, req RunRequest,
 							if previous.Step != "" && previous.Validation != nil && previous.Validation.Command == command && previous.Validation.ExitCode == 0 && previous.Validation.HeadSHA == head {
 								receipt = *previous.Validation
 							} else if r.remoteCheckClient != nil && strings.TrimSpace(info.Path) != "" {
-								receipt, runErr = r.runRemoteValidationCommand(ctx, info, validationIssue, command)
+								receipt, runErr = r.runRemoteValidationCommand(ctx, &req, info, validationIssue, command)
 							} else {
 								receipt, runErr = commands.RunReviewCommand(ctx, info, validationIssue, command)
 							}
