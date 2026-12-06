@@ -391,3 +391,147 @@ func TestRemoteCheckJobsLifecycleAndTenantIsolation(t *testing.T) {
 		return nil
 	})
 }
+
+func TestSummarizeRemoteCheckJobs(t *testing.T) {
+	t.Parallel()
+	admin := pgstoretest.Template.Database(t)
+	pgstoretest.SeedCore(t, admin)
+	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
+
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	org := tracker.OrganizationID("org_alpha")
+	prjA := tracker.ProjectID("prj_alpha")
+	prjB := tracker.ProjectID("prj_beta")
+
+	withStore := func(t *testing.T, fn func(context.Context, leasestore.RemoteCheckJobStore) error) {
+		t.Helper()
+		if err := repository.Write(t.Context(), org, corestore.Serving, func(s corestore.Writer) error {
+			return fn(t.Context(), s.(leasestore.RemoteCheckJobStore))
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Empty project summary is all zeros.
+	withStore(t, func(ctx context.Context, store leasestore.RemoteCheckJobStore) error {
+		empty, err := store.SummarizeRemoteCheckJobs(ctx, prjA, now.Add(-24*time.Hour), now, 10000)
+		if err != nil {
+			return err
+		}
+		if empty.TotalJobs != 0 || empty.SpriteActiveMinutes != 0 || empty.QueueWaitP50Seconds != 0 {
+			t.Fatalf("empty summary = %+v, want all zeros", empty)
+		}
+		return nil
+	})
+
+	// Seed jobs for prjA (within 24h + 1 outside 24h) and prjB (isolation check).
+	withStore(t, func(ctx context.Context, store leasestore.RemoteCheckJobStore) error {
+		submit := func(prj tracker.ProjectID, id string, createdAt time.Time) {
+			if _, err := store.SubmitRemoteCheckJob(ctx, prj, id, tracker.RemoteCheckJobSubmitRequest{
+				IdempotencyKey: "idem-" + id,
+				HeadSHA:        "sha-" + id,
+				Command:        "go test ./...",
+				MaxAttempts:    1,
+			}, createdAt); err != nil {
+				t.Fatalf("submit %s: %v", id, err)
+			}
+		}
+		claim := func(prj tracker.ProjectID, token string, claimedAt time.Time) tracker.RemoteCheckJob {
+			job, ok, err := store.ClaimNextRemoteCheckJob(ctx, prj, token, tracker.RemoteCheckJobClaimRequest{
+				RunnerID:   "sprite-1",
+				RunnerOS:   "linux",
+				RunnerArch: "amd64",
+			}, claimedAt)
+			if err != nil || !ok {
+				t.Fatalf("claim %s = (%v, %v)", token, ok, err)
+			}
+			return job
+		}
+		complete := func(prj tracker.ProjectID, job tracker.RemoteCheckJob, exitCode int, attr string, finishedAt time.Time) {
+			if _, err := store.CompleteRemoteCheckJob(ctx, prj, job.JobID, tracker.RemoteCheckJobCompleteRequest{
+				RunnerID:           "sprite-1",
+				LeaseToken:         job.LeaseToken,
+				ExitCode:           exitCode,
+				RunnerOS:           "linux",
+				RunnerArch:         "amd64",
+				FailureAttribution: attr,
+			}, finishedAt); err != nil {
+				t.Fatalf("complete %s: %v", job.JobID, err)
+			}
+		}
+
+		// Outside 24h window: should be excluded from 24h summary.
+		tOld := now.Add(-30 * time.Hour)
+		submit(prjA, "old-1", tOld)
+		jOld := claim(prjA, "tok-old", tOld.Add(5*time.Second))
+		complete(prjA, jOld, 0, tracker.RemoteCheckFailureNone, tOld.Add(35*time.Second))
+
+		// Job 1: succeeded, queue wait 10s, run duration 60s.
+		t1 := now.Add(-2 * time.Hour)
+		submit(prjA, "a-ok-1", t1)
+		j1 := claim(prjA, "tok-1", t1.Add(10*time.Second))
+		complete(prjA, j1, 0, tracker.RemoteCheckFailureNone, t1.Add(70*time.Second))
+
+		// Job 2: failed (source), queue wait 30s, run duration 120s.
+		t2 := now.Add(-90 * time.Minute)
+		submit(prjA, "a-fail-src", t2)
+		j2 := claim(prjA, "tok-2", t2.Add(30*time.Second))
+		complete(prjA, j2, 1, tracker.RemoteCheckFailureSource, t2.Add(150*time.Second))
+
+		// Job 3: failed (instance), queue wait 50s, run duration 180s.
+		t3 := now.Add(-60 * time.Minute)
+		submit(prjA, "a-fail-inst", t3)
+		j3 := claim(prjA, "tok-3", t3.Add(50*time.Second))
+		complete(prjA, j3, 1, tracker.RemoteCheckFailureInstance, t3.Add(230*time.Second))
+
+		// Job 4: running, queue wait 20s, not finished yet.
+		t4 := now.Add(-10 * time.Minute)
+		submit(prjA, "a-running", t4)
+		_ = claim(prjA, "tok-4", t4.Add(20*time.Second))
+
+		// Job 5: queued, unclaimed.
+		t5 := now.Add(-5 * time.Minute)
+		submit(prjA, "a-queued", t5)
+
+		// Project B: 1 succeeded job, must not leak into prjA.
+		tb := now.Add(-30 * time.Minute)
+		submit(prjB, "b-ok-1", tb)
+		jb := claim(prjB, "tok-b1", tb.Add(5*time.Second))
+		complete(prjB, jb, 0, tracker.RemoteCheckFailureNone, tb.Add(35*time.Second))
+
+		gotA, err := store.SummarizeRemoteCheckJobs(ctx, prjA, now.Add(-24*time.Hour), now, 10000)
+		if err != nil {
+			return err
+		}
+		if gotA.TotalJobs != 5 || gotA.QueuedJobs != 1 || gotA.RunningJobs != 1 || gotA.SucceededJobs != 1 || gotA.FailedJobs != 2 {
+			t.Fatalf("prjA counts = %+v, want total=5 queued=1 running=1 succeeded=1 failed=2", gotA)
+		}
+		if gotA.FailedSourceJobs != 1 || gotA.FailedInstanceJobs != 1 || gotA.FailedOtherJobs != 0 {
+			t.Fatalf("prjA failure attribution = %+v", gotA)
+		}
+		if gotA.ClaimedJobs != 4 || gotA.FinishedJobs != 3 {
+			t.Fatalf("prjA claimed/finished = %d/%d, want 4/3", gotA.ClaimedJobs, gotA.FinishedJobs)
+		}
+		// Queue waits: [10, 20, 30, 50] -> p50 = 25, p90 = 44.
+		if gotA.QueueWaitP50Seconds != 25 || gotA.QueueWaitP90Seconds != 44 {
+			t.Fatalf("prjA queue wait p50=%v p90=%v, want 25, 44", gotA.QueueWaitP50Seconds, gotA.QueueWaitP90Seconds)
+		}
+		// Run durations: [60, 120, 180] -> p50 = 120, p90 = 168.
+		if gotA.RunDurationP50Seconds != 120 || gotA.RunDurationP90Seconds != 168 {
+			t.Fatalf("prjA run duration p50=%v p90=%v, want 120, 168", gotA.RunDurationP50Seconds, gotA.RunDurationP90Seconds)
+		}
+		// Active minutes: (60 + 120 + 180) / 60 = 6.0.
+		if gotA.SpriteActiveMinutes != 6 {
+			t.Fatalf("prjA sprite active minutes = %v, want 6", gotA.SpriteActiveMinutes)
+		}
+
+		gotB, err := store.SummarizeRemoteCheckJobs(ctx, prjB, now.Add(-24*time.Hour), now, 10000)
+		if err != nil {
+			return err
+		}
+		if gotB.TotalJobs != 1 || gotB.SucceededJobs != 1 || gotB.SpriteActiveMinutes != 0.5 {
+			t.Fatalf("prjB summary = %+v, want total=1 succeeded=1 active=0.5", gotB)
+		}
+		return nil
+	})
+}

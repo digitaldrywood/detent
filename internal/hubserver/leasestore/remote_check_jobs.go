@@ -25,4 +25,5 @@ type RemoteCheckJobStore interface {
 	CancelRemoteCheckJob(ctx context.Context, project tracker.ProjectID, jobID string, now time.Time) (tracker.RemoteCheckJob, error)
 	CountClaimableRemoteCheckJobs(ctx context.Context, project tracker.ProjectID, runnerOS string, now time.Time, maxCount int) (int64, error)
 	ListRemoteCheckRunners(ctx context.Context, runnerIDs []string) (map[string]bool, error)
+	SummarizeRemoteCheckJobs(ctx context.Context, project tracker.ProjectID, since, until time.Time, maxRows int) (tracker.RemoteCheckJobSummary, error)
 }

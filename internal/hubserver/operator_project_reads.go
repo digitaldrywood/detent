@@ -28,6 +28,32 @@ func (e hubProjectExecutor) read(ctx context.Context, call operatortool.Call) (o
 	if operatortool.IsModelSelection(call.Name) {
 		return e.readModelSelection(ctx, call)
 	}
+	if call.Name == operatortool.GetProjectSpriteMetrics {
+		var args operatortool.ProjectSpriteMetricsArguments
+		if operatortool.DecodeProjectArguments(call.Arguments, &args) != nil || args.ProjectID == "" {
+			return operatortool.Result{}, operatortool.ErrInvalidArguments
+		}
+		ctx, err := operatortool.AuthorizeCurrent(ctx, operatortool.Requirement{Scope: apikey.ScopeRead, ProjectID: args.ProjectID})
+		if err != nil {
+			return operatortool.Result{}, err
+		}
+		scope, err := e.projectScope(ctx)
+		if err != nil {
+			return operatortool.Result{}, err
+		}
+		scope.Project = tracker.ProjectID(args.ProjectID)
+		value, err := e.service.projectSpriteOps().ReadProjectSpriteMetrics(ctx, scope, args.Window)
+		if err != nil {
+			return operatortool.Result{}, projectToolError(err)
+		}
+		page := struct {
+			OrganizationID tracker.OrganizationID `json:"organization_id"`
+			ProjectID      tracker.ProjectID      `json:"project_id,omitempty"`
+			ObservedAt     time.Time              `json:"observed_at"`
+			Data           any                    `json:"data"`
+		}{scope.Organization, scope.Project, e.service.config.Clock().UTC(), value}
+		return hubProjectResult(page)
+	}
 	var r operatortool.ProjectReadRequest
 	if operatortool.DecodeProjectArguments(call.Arguments, &r) != nil {
 		return operatortool.Result{}, operatortool.ErrInvalidArguments
