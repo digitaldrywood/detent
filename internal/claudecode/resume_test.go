@@ -240,6 +240,7 @@ func TestAgentBackendVerifyResumeAttemptFencing(t *testing.T) {
 		name            string
 		mode            string
 		reapFail        bool
+		holdStderr      bool
 		wantErr         error
 		wantNotErr      error
 		wantFinishedErr error
@@ -254,17 +255,19 @@ func TestAgentBackendVerifyResumeAttemptFencing(t *testing.T) {
 			wantErr: ErrResumeUnavailable,
 		},
 		{
-			name:            "usable session preserves reap failure",
+			name:            "usable session preserves reap failure with held stderr",
 			mode:            "usable",
 			reapFail:        true,
+			holdStderr:      true,
 			wantErr:         runner.ErrWorkerProcessReap,
 			wantNotErr:      ErrResumeUnavailable,
 			wantFinishedErr: runner.ErrWorkerProcessReap,
 		},
 		{
-			name:            "missing transcript preserves reap failure",
+			name:            "missing transcript preserves reap failure with held stderr",
 			mode:            "missing",
 			reapFail:        true,
+			holdStderr:      true,
 			wantErr:         runner.ErrWorkerProcessReap,
 			wantFinishedErr: runner.ErrWorkerProcessReap,
 		},
@@ -275,10 +278,17 @@ func TestAgentBackendVerifyResumeAttemptFencing(t *testing.T) {
 			coverDir := t.TempDir()
 			var started, finished int
 			var finishedErr error
+			var launchedCmd *exec.Cmd
 			ctx := workspace.WithAttemptWorkspace(t.Context(), workspace.AttemptWorkspace{Organization: "org_example", Project: "prj_example", Attempt: "attempt_11111111111111111111111111111111"})
 			ctx = workspace.WithValidationProcessOwner(ctx, func(context.Context, workspace.Info, workspace.Issue, string) (workspace.ValidationProcess, error) {
 				return &fakeValidationProcess{
-					onStarted: func(procgroup.Identity) error { started++; return nil },
+					onStarted: func(procgroup.Identity) error {
+						started++
+						if test.holdStderr && launchedCmd != nil {
+							holdPipeWriter(t, launchedCmd.Stderr)
+						}
+						return nil
+					},
 					onFinished: func(err error) error {
 						finished++
 						finishedErr = err
@@ -291,6 +301,7 @@ func TestAgentBackendVerifyResumeAttemptFencing(t *testing.T) {
 					cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestClaudeResumeVerifyHelper$", "--")
 					cmd.Args = append(cmd.Args, args...)
 					cmd.Env = append(os.Environ(), resumeVerifyHelperEnv+"="+test.mode, "GOCOVERDIR="+coverDir)
+					launchedCmd = cmd
 					return cmd
 				},
 			})
@@ -352,6 +363,25 @@ func TestAgentBackendVerifyResumeCancelsHangingProcess(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
+	var launchedCmd *exec.Cmd
+	var finished int
+	ctx = workspace.WithAttemptWorkspace(ctx, workspace.AttemptWorkspace{Organization: "org_example", Project: "prj_example", Attempt: "attempt_11111111111111111111111111111111"})
+	ctx = workspace.WithValidationProcessOwner(ctx, func(context.Context, workspace.Info, workspace.Issue, string) (workspace.ValidationProcess, error) {
+		return &fakeValidationProcess{
+			onStarted: func(procgroup.Identity) error {
+				if launchedCmd != nil {
+					holdPipeWriter(t, launchedCmd.Stdout)
+					holdPipeWriter(t, launchedCmd.Stderr)
+				}
+				return nil
+			},
+			onFinished: func(error) error {
+				finished++
+				return nil
+			},
+		}, nil
+	})
+
 	backend := newTestBackend(t, Options{
 		CommandFactoryWithArgs: func(cmdCtx context.Context, args []string) *exec.Cmd {
 			cmd := exec.CommandContext(cmdCtx, os.Args[0], "-test.run=^TestClaudeResumeVerifyHelper$", "--")
@@ -361,6 +391,7 @@ func TestAgentBackendVerifyResumeCancelsHangingProcess(t *testing.T) {
 				"CLAUDECODE_RESUME_READY="+readyPath,
 				"GOCOVERDIR="+coverDir,
 			)
+			launchedCmd = cmd
 			return cmd
 		},
 	})
@@ -386,6 +417,9 @@ func TestAgentBackendVerifyResumeCancelsHangingProcess(t *testing.T) {
 	err := <-done
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("VerifyResume() error = %v, want context.Canceled", err)
+	}
+	if finished != 1 {
+		t.Fatalf("fenced process Finished calls = %d, want 1", finished)
 	}
 }
 

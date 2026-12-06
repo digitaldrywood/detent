@@ -87,14 +87,18 @@ func (b *AgentBackend) verifyResumeSession(ctx context.Context, process runner.A
 		waitCleanup = waitAndCleanup
 	}
 	var cleanupErr error
+	var terminateErr error
 	terminate := func() {
 		if err := procgroup.TerminateTree(cmd, processGroupID); err != nil {
-			cleanupErr = errors.Join(cleanupErr, runner.ErrWorkerProcessReap, fmt.Errorf("terminate claude process tree: %w", err))
+			terminateErr = errors.Join(terminateErr, err)
 		}
 	}
 	if err := errors.Join(stdoutWriter.Close(), stderrWriter.Close()); err != nil {
 		terminate()
 		waitErr := waitCleanup(ctx, cmd, processGroupID, startedAt)
+		if err := procgroup.ReapedGroupSignalError(cmd.ProcessState, processGroupID, terminateErr); err != nil {
+			cleanupErr = errors.Join(cleanupErr, runner.ErrWorkerProcessReap, fmt.Errorf("terminate claude process tree: %w", err))
+		}
 		if errors.Is(waitErr, runner.ErrWorkerProcessReap) {
 			cleanupErr = errors.Join(cleanupErr, waitErr)
 			waitErr = nil
@@ -123,6 +127,27 @@ func (b *AgentBackend) verifyResumeSession(ctx context.Context, process runner.A
 
 	var verifyErr error
 	var waitErr error
+	var closeErr error
+	stdoutClosed := false
+	closeStdout := func() {
+		if stdoutClosed {
+			return
+		}
+		stdoutClosed = true
+		if err := stdout.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
+			closeErr = errors.Join(closeErr, err)
+		}
+	}
+	stderrClosed := false
+	closeStderr := func() {
+		if stderrClosed {
+			return
+		}
+		stderrClosed = true
+		if err := stderrReader.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
+			closeErr = errors.Join(closeErr, err)
+		}
+	}
 	select {
 	case verifyErr = <-handshakeDone:
 		if err := stdin.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
@@ -145,15 +170,35 @@ func (b *AgentBackend) verifyResumeSession(ctx context.Context, process runner.A
 		}
 		terminate()
 		waitErr = <-waitDone
+		closeStdout()
 		<-handshakeDone
 	}
 
-	stderrErr := <-stderrDone
-	closeErr := errors.Join(stdout.Close(), stderrReader.Close())
+	if err := procgroup.ReapedGroupSignalError(cmd.ProcessState, processGroupID, terminateErr); err != nil {
+		cleanupErr = errors.Join(cleanupErr, runner.ErrWorkerProcessReap, fmt.Errorf("terminate claude process tree: %w", err))
+	}
 	if errors.Is(waitErr, runner.ErrWorkerProcessReap) {
 		cleanupErr = errors.Join(cleanupErr, waitErr)
 	}
-	if stderrErr != nil {
+	var stderrErr error
+	interruptedStderr := false
+	if ctx.Err() != nil || cleanupErr != nil {
+		interruptedStderr = true
+		closeStderr()
+		stderrErr = <-stderrDone
+	} else {
+		select {
+		case stderrErr = <-stderrDone:
+		case <-ctx.Done():
+			interruptedStderr = true
+			verifyErr = errors.Join(verifyErr, context.Cause(ctx))
+			closeStderr()
+			stderrErr = <-stderrDone
+		}
+	}
+	closeStdout()
+	closeStderr()
+	if stderrErr != nil && (!interruptedStderr || !errors.Is(stderrErr, os.ErrClosed)) {
 		waitErr = errors.Join(waitErr, fmt.Errorf("read claude resume stderr: %w", stderrErr))
 	}
 	if verifyErr != nil {
