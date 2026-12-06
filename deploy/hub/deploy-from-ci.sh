@@ -173,7 +173,6 @@ wait_healthy() {
 	applied_registry_applicable=false
 	applied_auth_applicable=false
 	applied_platform_applicable=false
-	local deadline=$((SECONDS + ${DEPLOY_HEALTH_TIMEOUT_SECONDS:-300}))
 	while :; do
 		local pid
 		sample_valid=false
@@ -233,13 +232,9 @@ wait_healthy() {
 	  if [ "$platform_applicable" = true ]; then applied_platform_fingerprint=$platform_fingerprint; fi
 	  if [[ "$status" = ok && "$running" = false && "$facts_complete" = true ]]; then return 0; fi
 	fi
-    if [[ "$running" = true && "$observed" = "$short"* ]]; then
-      echo "startup migrations running; applied schema $applied" >&2
-      deadline=$((SECONDS + ${DEPLOY_HEALTH_TIMEOUT_SECONDS:-300}))
-    elif (( SECONDS >= deadline )); then
-      echo "health check timed out waiting for $short" >&2
-      return 1
-    fi
+		if [[ "$running" = true && "$observed" = "$short"* ]]; then
+			echo "startup migrations running; applied schema $applied" >&2
+		fi
 		was_valid=$sample_valid
 		window=$no_progress_window
 		if [[ "$sample_valid" = true && "$running" = true ]]; then window=$migration_window; fi
