@@ -610,6 +610,23 @@ func testStageBackendRoutingAndNonCatalogBackend(t *testing.T) {
 	if agentSel.Err != nil || agentSel.Model != "gemini-4-neon-high" {
 		t.Fatalf("ResolveAgentSelection(review, antigravity) = %+v", agentSel)
 	}
+
+	// Exact configured backend ID from a recovered legacy policy routes to that backend.
+	recoveredID, err := config.UnmarshalStoredModelSelection([]byte(`{"enabled":true,"normal_model":"gpt-6.1-sol","default_level":"normal","levels":{"normal":{"model":"normal","effort":"high"}},"stages":{"review":{"backend":"agy-review","model":"gemini-4-neon-medium"}}}`))
+	if err != nil {
+		t.Fatalf("UnmarshalStoredModelSelection() error = %v", err)
+	}
+	if problems := recoveredID.ValidateWithBackends(cfg.Agents.Backends); len(problems) > 0 {
+		t.Fatalf("ValidateWithBackends() = %v, want valid configured backend ID", problems)
+	}
+	set.ModelSelection = recoveredID
+	sel, backend, backendCfg, err = SelectBackendForRole(set, connector.Issue{}, selector.Context{}, roleReview)
+	if err != nil {
+		t.Fatalf("SelectBackendForRole(review, exact id) error = %v", err)
+	}
+	if sel.BackendID != "agy-review" || backend != agyBackend || backendCfg.Kind != config.AgentBackendAntigravity || sel.Model != "gemini-4-neon-medium" {
+		t.Fatalf("review exact-id selection = %+v backendCfg=%+v", sel, backendCfg)
+	}
 }
 
 func TestModelSelectionOverridesAndRouting(t *testing.T) {

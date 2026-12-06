@@ -231,6 +231,36 @@ func TestCloudModelSelectionLegacyReadAndStrictMutation(t *testing.T) {
 		}
 	})
 
+	t.Run("project level-only override preserves inherited plan model and effort", func(t *testing.T) {
+		defaultHub := hubfixture.NewHostedSecurity(t)
+		defaultOwner := defaultHub.User(t, "owner", "owner", "owner@example.test", "", "")
+		defaultContent := eventstore.NewContent(defaultHub.Config.RunDetails)
+		receipt, err := defaultContent.PrepareReceipt(t.Context(), eventstore.Receipt{OrganizationID: defaultHub.Primary}, []byte(`{"stages":{"plan":{"level":"normal"}}}`))
+		if err != nil {
+			t.Fatalf("PrepareReceipt(level-only project) error = %v", err)
+		}
+		if err := defaultHub.Repository.WriteTenant(t.Context(), defaultHub.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+			rec, err := w.ProjectRecord(t.Context(), defaultHub.Project)
+			if err != nil {
+				return err
+			}
+			rec.Settings.ModelKey = receipt.PayloadObjectKey
+			rec.Settings.ModelSHA256 = receipt.PayloadSHA256
+			rec.Settings.ModelBytes = receipt.PayloadBytes
+			rec.Settings.ModelContentBytes = receipt.PayloadContentBytes
+			return w.UpdateProjectModel(t.Context(), rec.Settings)
+		}); err != nil {
+			t.Fatalf("seed project level-only override: %v", err)
+		}
+		var got projectsettings.ModelSelection
+		res := defaultHub.Request(t, defaultOwner, http.MethodGet, defaultHub.Base+"/model-selection", nil)
+		hubfixture.RequireStatus(t, res, http.StatusOK)
+		hubfixture.Decode(t, res, &got)
+		if got.Effective.Stages["plan"].Model == nil || *got.Effective.Stages["plan"].Model != "gpt-6-astra" || got.Effective.Stages["plan"].Effort == nil || *got.Effective.Stages["plan"].Effort != "low" {
+			t.Fatalf("project level-only effective plan = %+v, want gpt-6-astra/low", got.Effective.Stages["plan"])
+		}
+	})
+
 	t.Run("partial legacy org stages retain custom normal model on omitted code stage", func(t *testing.T) {
 		partialOrgPayload := []byte(`{
 			"enabled": true,
