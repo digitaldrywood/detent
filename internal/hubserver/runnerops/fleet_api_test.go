@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
@@ -85,5 +86,127 @@ func TestTenantFleetProviderViewsSupersedesOldLimitWithoutModelMembership(t *tes
 				t.Fatalf("views = %+v, want MaxConcurrent=%d Used=1", views, test.wantLimit)
 			}
 		})
+	}
+}
+
+func TestHostedFleetRunnerCheckOnly(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	report := providercapacity.Report{
+		Provider:     "openai",
+		Backend:      "codex",
+		AccountAlias: "local",
+		Availability: "available",
+		ObservedAt:   now,
+	}
+	records := []runnerstore.FleetRecord{
+		{
+			Identity: runnerstore.Identity{
+				RunnerID:        "runner_ci",
+				MachineID:       "machine_ci",
+				State:           "active",
+				Tags:            []string{"remote_check"},
+				LastHeartbeatAt: now,
+				ExpiresAt:       now.Add(time.Hour),
+			},
+			CredentialCreatedAt: now.Add(-time.Hour),
+			Problems: []runnerauth.Problem{
+				{Code: "backend_missing", Subject: "native/antigravity", Check: "agy", Message: "not signed in", FixHint: "Run agy"},
+			},
+			Reports: []providercapacity.Report{report},
+		},
+		{
+			Identity: runnerstore.Identity{
+				RunnerID:        "runner_agent",
+				MachineID:       "machine_agent",
+				State:           "active",
+				Tags:            []string{"linux"},
+				LastHeartbeatAt: now,
+				ExpiresAt:       now.Add(time.Hour),
+			},
+			CredentialCreatedAt: now.Add(-time.Hour),
+			Reports:             []providercapacity.Report{report},
+		},
+	}
+
+	providerViews := TenantFleetProviderViews(records, nil, now)
+	if len(providerViews["runner_ci"]) != 0 {
+		t.Fatalf("check-worker provider views = %+v, want empty", providerViews["runner_ci"])
+	}
+	if len(providerViews["runner_agent"]) != 1 {
+		t.Fatalf("agent provider views = %+v, want 1", providerViews["runner_agent"])
+	}
+
+	ciRunner := RunnerFromFleetRecord(records[0], now, runnerstore.UrgentUpdate{})
+	ciRunner.ProviderCapacity = []providercapacity.View{{Report: report, State: "available"}}
+	ciView := hostedFleetRunnerView(ciRunner, "1.0.0", nil, now)
+	if !ciView.CheckOnly {
+		t.Fatalf("ciView.CheckOnly = false, want true")
+	}
+	if ciView.Health != "online" {
+		t.Fatalf("ciView.Health = %q, want online", ciView.Health)
+	}
+	if len(ciView.Problems) != 0 {
+		t.Fatalf("ciView.Problems = %+v, want empty", ciView.Problems)
+	}
+	if len(ciView.ProviderCapacity) != 0 {
+		t.Fatalf("ciView.ProviderCapacity = %+v, want empty", ciView.ProviderCapacity)
+	}
+	raw, err := json.Marshal(ciView)
+	if err != nil {
+		t.Fatalf("marshal ciView: %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal ciView: %v", err)
+	}
+	if checkOnly, ok := decoded["check_only"].(bool); !ok || !checkOnly {
+		t.Fatalf("decoded check_only = %v (%T), want true", decoded["check_only"], decoded["check_only"])
+	}
+
+	agentRunner := RunnerFromFleetRecord(records[1], now, runnerstore.UrgentUpdate{})
+	agentRunner.ProviderCapacity = providerViews["runner_agent"]
+	agentView := hostedFleetRunnerView(agentRunner, "1.0.0", nil, now)
+	if agentView.CheckOnly {
+		t.Fatalf("agentView.CheckOnly = true, want false")
+	}
+	if len(agentView.ProviderCapacity) != 1 {
+		t.Fatalf("agentView.ProviderCapacity = %+v, want 1", agentView.ProviderCapacity)
+	}
+
+	untaggedSprite := runnerstore.FleetRecord{
+		Identity: runnerstore.Identity{
+			RunnerID:        "runner_sprite_untagged",
+			MachineID:       "machine_sprite_untagged",
+			State:           "active",
+			LastHeartbeatAt: now,
+			ExpiresAt:       now.Add(time.Hour),
+		},
+		Machine:             leasestore.Machine{ID: "machine_sprite_untagged", SpriteName: "sprite-ci"},
+		CredentialCreatedAt: now.Add(-time.Hour),
+		Problems: []runnerauth.Problem{
+			{Code: "backend_missing", Subject: "native/antigravity", Check: "agy", Message: "not signed in", FixHint: "Run agy"},
+		},
+	}
+	remoteViews := tenantFleetProviderViews([]runnerstore.FleetRecord{untaggedSprite}, nil, map[string]bool{"runner_sprite_untagged": true}, now)
+	if len(remoteViews["runner_sprite_untagged"]) != 0 {
+		t.Fatalf("untagged remote-check sprite provider views = %+v, want empty", remoteViews["runner_sprite_untagged"])
+	}
+	untaggedRunner := runnerFromFleetRecord(untaggedSprite, now, runnerstore.UrgentUpdate{}, true)
+	untaggedView := hostedFleetRunnerView(untaggedRunner, "1.0.0", nil, now)
+	if !untaggedView.CheckOnly || untaggedView.Health != "online" || len(untaggedView.Problems) != 0 || len(untaggedView.ProviderCapacity) != 0 {
+		t.Fatalf("untaggedView = %+v, want CheckOnly=true Health=online empty problems/providers", untaggedView)
+	}
+	if untaggedSpriteServingAgentWork(untaggedSprite, false) {
+		t.Fatalf("untagged check-worker sprite without providers or leases should not be treated as serving agent work")
+	}
+
+	unhealthyAgentSprite := untaggedSprite
+	unhealthyAgentSprite.Reports = []providercapacity.Report{report}
+	if !untaggedSpriteServingAgentWork(unhealthyAgentSprite, false) {
+		t.Fatalf("untagged sprite with configured provider reports (even with backend_missing) should not be classified CheckOnly")
+	}
+	if !untaggedSpriteServingAgentWork(untaggedSprite, true) {
+		t.Fatalf("untagged sprite with an unfiltered active agent lease should not be classified CheckOnly")
 	}
 }

@@ -771,6 +771,103 @@ describe("shared host capacity", () => {
     expect(screen.getAllByTestId("runner-capacity")).toHaveLength(2);
     expect(screen.getByText("2 of 16 slots occupied")).toBeTruthy();
   });
+
+  it.each([
+    ["check_only flag while asleep", { check_only: true, health: "asleep", connection_health: "offline", reported_capacity: 0, routing: { ...ROUTING, tags: [] } }],
+    ["remote_check tag while online", { check_only: undefined, health: "online", connection_health: "online", reported_capacity: 0, routing: { ...ROUTING, tags: ["remote_check"] } }],
+    ["check-worker tag while asleep", { check_only: undefined, health: "asleep", connection_health: "offline", reported_capacity: 2, routing: { ...ROUTING, tags: ["check-worker"] } }],
+  ])("excludes CI-only runner slots from unavailable agent slot warnings (%s)", (_label, ciOverrides) => {
+    const ciRunner = {
+      ...active,
+      id: "runner_ci",
+      machine_id: "machine_ci",
+      display_name: "ci-sprite",
+      host_capacity: 2,
+      host_used: 0,
+      capacity_limit: 2,
+      leases: [],
+      provider_capacity: [],
+      problems: [],
+      ...ciOverrides,
+    };
+    const agentRunner = {
+      ...active,
+      capacity_limit: 4,
+      reported_capacity: 4,
+    };
+    const decoded = decodeFleet({ ...FLEET, runners: [agentRunner, ciRunner] });
+    renderCapacity(decoded);
+    expect(screen.getByText("1 of 4 slots occupied")).toBeTruthy();
+    expect(screen.getByText("3 free")).toBeTruthy();
+    expect(screen.queryByText(/slots can't take work/)).toBeNull();
+    expect(document.querySelectorAll('[data-slot-state="unavailable"]')).toHaveLength(0);
+  });
+
+  it("excludes CI-only runner leases from agent used and free slots on a mixed host", () => {
+    const idleAgent = {
+      ...active,
+      id: "runner_mixed_agent",
+      machine_id: "machine_mixed",
+      host_capacity: 4,
+      host_used: 1,
+      capacity_limit: 2,
+      reported_capacity: 2,
+      leases: [],
+    };
+    const busyCI = {
+      ...active,
+      id: "runner_mixed_ci",
+      machine_id: "machine_mixed",
+      check_only: true,
+      host_capacity: 4,
+      host_used: 1,
+      capacity_limit: 2,
+      reported_capacity: 2,
+      provider_capacity: [],
+      leases: [{ ...lease, lease_id: "lease_ci_only" }],
+    };
+    renderCapacity(decodeFleet({ ...FLEET, runners: [idleAgent, busyCI] }));
+    const host = screen.getByTestId("runner-capacity");
+    expect(screen.getByText("0 of 2 slots occupied")).toBeTruthy();
+    expect(screen.getByText("2 free")).toBeTruthy();
+    expect(screen.queryByText(/slots can't take work/)).toBeNull();
+    expect(host.querySelectorAll('[data-slot-state="running"]')).toHaveLength(0);
+    expect(host.querySelectorAll('[data-slot-state="free"]')).toHaveLength(2);
+    expect(host.querySelectorAll('[data-slot-state="unavailable"]')).toHaveLength(0);
+  });
+
+  it("caps free agent slots by physical host headroom when a CI lease occupies a slot on a 2-slot host", () => {
+    const idleAgent = {
+      ...active,
+      id: "runner_tight_agent",
+      machine_id: "machine_tight",
+      host_capacity: 2,
+      host_used: 1,
+      capacity_limit: 2,
+      reported_capacity: 2,
+      leases: [],
+    };
+    const busyCI = {
+      ...active,
+      id: "runner_tight_ci",
+      machine_id: "machine_tight",
+      check_only: true,
+      host_capacity: 2,
+      host_used: 1,
+      capacity_limit: 2,
+      reported_capacity: 2,
+      provider_capacity: [],
+      leases: [{ ...lease, lease_id: "lease_tight_ci" }],
+    };
+    renderCapacity(decodeFleet({ ...FLEET, runners: [idleAgent, busyCI] }));
+    const host = screen.getByTestId("runner-capacity");
+    expect(screen.getByText("0 of 1 slots occupied")).toBeTruthy();
+    expect(screen.getByText("1 free")).toBeTruthy();
+    expect(screen.queryByText(/slots can't take work/)).toBeNull();
+    expect(host.querySelectorAll('[data-slot-state="running"]')).toHaveLength(0);
+    expect(host.querySelectorAll('[data-slot-state="free"]')).toHaveLength(1);
+    expect(host.querySelectorAll('[data-slot-state="unavailable"]')).toHaveLength(0);
+  });
 });
 
 describe("providers", () => {

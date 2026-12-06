@@ -734,6 +734,7 @@ export const FleetRunner = Schema.Struct({
   backend_isolation: Schema.optional(Schema.Record(Schema.String, Schema.Array(Schema.String))),
   availability: Schema.optional(RunnerAvailability),
   routing: Schema.optional(RunnerRouting),
+  check_only: Schema.optional(Schema.Boolean),
   revision: Schema.optional(Schema.Number),
 });
 export type FleetRunner = typeof FleetRunner.Type;

@@ -31,6 +31,25 @@ func (p Problem) IsProviderSignInFailure() bool {
 	return p.Code == "backend_missing" && p.Check == ProviderSignInCheck
 }
 
+func (p Problem) IsLLMProviderProblem() bool {
+	if p.Code == "tier_unavailable" {
+		return strings.Contains(p.Message, "no backend has reported isolation support")
+	}
+	if p.Code != "backend_missing" || strings.HasPrefix(p.Message, "The backend prerequisite ") {
+		return false
+	}
+	if p.IsProviderSignInFailure() || p.Message == "not signed in" || strings.TrimSpace(p.Subject) == "" {
+		return true
+	}
+	for _, segment := range strings.Split(strings.ToLower(strings.TrimSpace(p.Subject)), "/") {
+		switch segment {
+		case "codex", "claude", "claude_code", "claude-code", "antigravity", "opencode", "pi_agent", "pi-agent", "gemini":
+			return true
+		}
+	}
+	return false
+}
+
 func WorkflowLoadProblems(projectID string, err error) []Problem {
 	if err == nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 		return nil
