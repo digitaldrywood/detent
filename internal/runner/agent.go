@@ -1496,6 +1496,16 @@ func verifyAgentResume(ctx context.Context, backend AgentBackend, process AgentP
 	return verifier.VerifyResume(ctx, process, resume)
 }
 
+func resumeVerifyFatalError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var ownershipErr *providerLaunchOwnershipError
+	return errors.Is(err, ErrExecutionAuthorityUnavailable) ||
+		errors.Is(err, ErrWorkerProcessReap) ||
+		errors.As(err, &ownershipErr)
+}
+
 // buildRunPrompt renders the turn prompt for the run mode and appends the
 // forge retry, native recovery and native rebase instructions.
 func buildRunPrompt(workflow config.Workflow, req *RunRequest, mode string, promptOptions PromptOptions, reworkPrecheck workspace.MergePrepareResult) (string, error) {
@@ -2850,6 +2860,12 @@ func (s *runnerRun) buildPromptAndVerifyOrphan(ctx context.Context) error {
 		verifyErr = errors.New("orphaned session runtime identity no longer matches selected backend, model, and role")
 	} else {
 		verifyErr = verifyAgentResume(ctx, s.backend, s.processRequest, agentResumeFromState(s.resumeState))
+		if resumeVerifyFatalError(verifyErr) {
+			return verifyErr
+		}
+		if verifyErr != nil && ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
 	}
 	if verifyErr != nil {
 		s.orphanRecoveryFallbackReason = errorString(verifyErr)
@@ -3167,7 +3183,7 @@ func (s *runnerRun) runTurnLoop(ctx context.Context, sessionCtx context.Context,
 			}
 		}
 		if s.nativeImplement && errors.Is(context.Cause(sessionCtx), ErrSessionDurationExceeded) &&
-			!errors.Is(execution.err, ErrSessionDurationExceeded) && ctx.Err() == nil && turnErr != nil {
+			!errors.Is(execution.err, ErrSessionDurationExceeded) && ctx.Err() == nil && turnErr != nil && !resumeVerifyFatalError(turnErr) {
 			execution.result = result
 			s.priorSource = &execution
 			afterRunCancel()
@@ -3437,6 +3453,7 @@ func (s *runnerRun) prepareAndHandleSourceRepair(ctx context.Context, sessionCtx
 	if turnErr == nil && errors.As(err, &repair) && (repair.incomplete == nil || !agentResumeEmpty(resume)) {
 		err = errors.Join(executionCancellation(s.req), context.Cause(ctx), s.req.Execution.Validate(ctx))
 		incompleteStale := false
+		var fallbackErr error
 		if err == nil && repair.incomplete != nil {
 			incompleteKey := string(repair.incomplete.Status)
 			if state := s.r.workspaceRecoveryState(s.runWorkspace, afterRunCtx, s.info, s.workspaceIssue, "incomplete_source_progress"); state != nil {
@@ -3444,19 +3461,27 @@ func (s *runnerRun) prepareAndHandleSourceRepair(ctx context.Context, sessionCtx
 			}
 			if incompleteKey == s.lastIncompleteKey {
 				incompleteStale = true
-			} else if resumeErr := verifyAgentResume(ctx, s.backend, s.processRequest, resume); errors.Is(resumeErr, ErrAgentResumeUnsupported) {
+			} else if resumeErr := verifyAgentResume(ctx, s.backend, s.processRequest, resume); (errors.Is(resumeErr, ErrAgentResumeUnsupported) || errors.Is(resumeErr, ErrAgentResumeUnavailable)) && !resumeVerifyFatalError(resumeErr) && ctx.Err() == nil {
 				s.lastIncompleteKey = incompleteKey
 				resume = AgentResume{}
+				fallbackErr = resumeErr
 			} else {
 				s.lastIncompleteKey = incompleteKey
-				err = resumeErr
+				if resumeErr != nil && !resumeVerifyFatalError(resumeErr) && ctx.Err() != nil {
+					err = context.Cause(ctx)
+				} else {
+					err = resumeErr
+				}
 			}
 		} else if err == nil && !agentResumeEmpty(resume) {
-			if verifyAgentResume(ctx, s.backend, s.processRequest, resume) != nil {
-				if ctx.Err() != nil {
+			if verifyErr := verifyAgentResume(ctx, s.backend, s.processRequest, resume); verifyErr != nil {
+				if resumeVerifyFatalError(verifyErr) {
+					err = verifyErr
+				} else if ctx.Err() != nil {
 					err = context.Cause(ctx)
 				} else {
 					resume = AgentResume{}
+					fallbackErr = verifyErr
 				}
 			}
 		}
@@ -3481,6 +3506,9 @@ func (s *runnerRun) prepareAndHandleSourceRepair(ctx context.Context, sessionCtx
 			}
 			correctionPrompt = sourceFinalizationPrompt(repair.incomplete.Status)
 		}
+		if err == nil && !roundBlocked && !incompleteStale && fallbackErr != nil {
+			err = s.observeResumeFallback(ctx, fallbackErr)
+		}
 		if err == nil && !roundBlocked && !incompleteStale {
 			s.turnRequest.Resume = resume
 			s.turnRequest.Prompt = correctionPrompt
@@ -3496,6 +3524,21 @@ func (s *runnerRun) prepareAndHandleSourceRepair(ctx context.Context, sessionCtx
 		}
 	}
 	return cleanupWorkspace, roundBlocked, false, errors.Join(turnErr, err)
+}
+
+func (s *runnerRun) observeResumeFallback(ctx context.Context, verifyErr error) error {
+	reason := resumeUnavailableRecoveryReason(verifyErr)
+	s.r.logWorkerEvent(s.req.Issue, "worker_native_recovery", "action", "fresh_checkout", "reason", reason)
+	if runtime, ok := s.req.Execution.(RuntimeExecution); ok {
+		return runtime.ObserveRuntime(ctx, tracker.NativeRuntimeObservation{
+			LocalAttemptID: s.req.WorkAttemptID,
+			Generation:     s.req.Generation,
+			Phase:          nativeRuntimePhase(s.req),
+			HeartbeatAt:    s.r.now(),
+			Recovery:       &tracker.NativeRecoveryDecision{Action: "fresh_checkout", Reason: reason},
+		})
+	}
+	return nil
 }
 
 func (s *runnerRun) handleInSessionReview(ctx context.Context, sessionCtx context.Context, afterRunCtx context.Context, execution *agentTurnExecution, result *RunResult, verdictAttempted *bool) (bool, error) {
@@ -3526,12 +3569,21 @@ func (s *runnerRun) handleInSessionReview(ctx context.Context, sessionCtx contex
 		}
 		if turnErr == nil && (assessment.NextPhase == "implement" || !s.req.phaseReceipts && feedback != "") {
 			expected := tracker.NativeChangeReference{ChangeID: change.ChangeID, VersionID: change.VersionID, HeadSHA: change.HeadSHA}
-			if !agentResumeEmpty(resume) && verifyAgentResume(sessionCtx, s.backend, s.processRequest, resume) != nil {
-				if sessionCtx.Err() != nil {
-					turnErr = context.Cause(sessionCtx)
-				} else {
-					resume = AgentResume{}
+			var fallbackErr error
+			if !agentResumeEmpty(resume) {
+				if verifyErr := verifyAgentResume(sessionCtx, s.backend, s.processRequest, resume); verifyErr != nil {
+					if resumeVerifyFatalError(verifyErr) {
+						turnErr = verifyErr
+					} else if sessionCtx.Err() != nil {
+						turnErr = context.Cause(sessionCtx)
+					} else {
+						resume = AgentResume{}
+						fallbackErr = verifyErr
+					}
 				}
+			}
+			if turnErr == nil && fallbackErr != nil {
+				turnErr = s.observeResumeFallback(sessionCtx, fallbackErr)
 			}
 			if turnErr == nil {
 				if err := iteration.PrepareSourceIteration(sessionCtx, expected); err != nil {

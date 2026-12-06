@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -306,8 +307,9 @@ func (e *finalizingTestExecution) Finish(ctx context.Context, outcome string) er
 
 type completedTurnBackend struct {
 	fakeCodexClient
-	afterTurn func()
-	verifyErr error
+	beforeTurn func(AgentTurnRequest)
+	afterTurn  func()
+	verifyErr  error
 }
 
 type retryStepExecution struct {
@@ -648,16 +650,27 @@ func testRecoveredIncompleteSource(t *testing.T, rebase, lostInspection, retaine
 }
 
 func TestIncompleteSourceFallsBackToFreshTurnWhenResumeUnsupported(t *testing.T) {
+	ownershipErr := wrapProviderLaunchOwnershipError(errors.New("hub worker finish failed"))
 	for _, test := range []struct {
-		name         string
-		status       workspace.MergePrepareStatus
-		wantPrompt   string
-		keepStuck    bool
-		wantRecovery bool
+		name               string
+		status             workspace.MergePrepareStatus
+		verifyErr          error
+		cancelCtx          bool
+		wantPrompt         string
+		wantReasonContains string
+		wantTruncated      bool
+		keepStuck          bool
+		wantRecovery       bool
+		wantErr            error
 	}{
-		{name: "unresolved rebase conflict", status: workspace.MergePrepareStatusConflict, wantPrompt: "runner paused the rebase at unresolved conflicts"},
-		{name: "uncommitted changes", status: workspace.MergePrepareStatusDirty, wantPrompt: "stage any remaining issue changes"},
-		{name: "no progress on second turn returns recovery required", status: workspace.MergePrepareStatusConflict, wantPrompt: "runner paused the rebase at unresolved conflicts", keepStuck: true, wantRecovery: true},
+		{name: "unresolved rebase conflict", status: workspace.MergePrepareStatusConflict, verifyErr: ErrAgentResumeUnsupported, wantPrompt: "runner paused the rebase at unresolved conflicts", wantReasonContains: "agent backend does not support resume verification"},
+		{name: "uncommitted changes", status: workspace.MergePrepareStatusDirty, verifyErr: ErrAgentResumeUnsupported, wantPrompt: "stage any remaining issue changes", wantReasonContains: "agent backend does not support resume verification"},
+		{name: "missing history on dirty workspace starts fresh correction", status: workspace.MergePrepareStatusDirty, verifyErr: fmt.Errorf("%w: resume_target_not_found: %s", ErrAgentResumeUnavailable, strings.Repeat("x", maxResumeUnavailableReasonBytes)), wantPrompt: "stage any remaining issue changes", wantReasonContains: "resume_target_not_found", wantTruncated: true},
+		{name: "missing history on unresolved rebase starts fresh correction", status: workspace.MergePrepareStatusConflict, verifyErr: fmt.Errorf("%w: resume_target_not_found", ErrAgentResumeUnavailable), wantPrompt: "runner paused the rebase at unresolved conflicts", wantReasonContains: "resume_target_not_found"},
+		{name: "no progress on second turn returns recovery required", status: workspace.MergePrepareStatusConflict, verifyErr: ErrAgentResumeUnsupported, wantPrompt: "runner paused the rebase at unresolved conflicts", wantReasonContains: "agent backend does not support resume verification", keepStuck: true, wantRecovery: true},
+		{name: "fatal reap error aborts even when joined with unavailable history", status: workspace.MergePrepareStatusDirty, verifyErr: errors.Join(ErrAgentResumeUnavailable, ErrWorkerProcessReap), wantErr: ErrWorkerProcessReap},
+		{name: "fatal ownership error aborts even when joined with unavailable history", status: workspace.MergePrepareStatusDirty, verifyErr: errors.Join(ErrAgentResumeUnavailable, ownershipErr), wantErr: ownershipErr},
+		{name: "cancelled context aborts instead of fresh fallback", status: workspace.MergePrepareStatusDirty, verifyErr: ErrAgentResumeUnavailable, cancelCtx: true, wantErr: context.Canceled},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			info := workspace.Info{Path: t.TempDir(), Branch: "native"}
@@ -670,19 +683,34 @@ func TestIncompleteSourceFallsBackToFreshTurnWhenResumeUnsupported(t *testing.T)
 			}
 			message := "```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```"
 			execution := &retryStepExecution{finalizingTestExecution: &finalizingTestExecution{}}
+			runCtx, cancelRun := context.WithCancel(t.Context())
+			defer cancelRun()
 			agent := &completedTurnBackend{
 				fakeCodexClient: fakeCodexClient{
 					updates: []AgentUpdate{{Type: AgentUpdateMessageDelta, Delta: message}, {Type: AgentUpdateTurnCompleted, Status: "completed"}},
 					result:  AgentTurnResult{ThreadID: "impl-thread", SessionID: "impl-session", TurnID: "turn-1"},
 				},
-				verifyErr: ErrAgentResumeUnsupported,
+				verifyErr: test.verifyErr,
+			}
+			var observedBeforeFresh *tracker.NativeRecoveryDecision
+			agent.beforeTurn = func(request AgentTurnRequest) {
+				if agent.calls == 0 {
+					return
+				}
+				if execution.runtime.Recovery != nil {
+					copyDecision := *execution.runtime.Recovery
+					observedBeforeFresh = &copyDecision
+				}
+				if !agentResumeEmpty(request.Resume) {
+					t.Fatalf("fresh correction turn kept unsupported resume = %+v", request.Resume)
+				}
 			}
 			agent.afterTurn = func() {
 				if agent.calls == 1 {
+					if test.cancelCtx {
+						cancelRun()
+					}
 					return
-				}
-				if !agentResumeEmpty(agent.request.Resume) {
-					t.Fatalf("fresh correction turn kept unsupported resume = %+v", agent.request.Resume)
 				}
 				if agent.request.Workspace != info.Path || agent.request.ReadOnly || !strings.Contains(agent.request.Prompt, test.wantPrompt) {
 					t.Fatalf("correction turn did not target workspace with finalization prompt: workspace=%q read-only=%t prompt=%q", agent.request.Workspace, agent.request.ReadOnly, agent.request.Prompt)
@@ -704,7 +732,25 @@ func TestIncompleteSourceFallsBackToFreshTurnWhenResumeUnsupported(t *testing.T)
 			if err != nil {
 				t.Fatal(err)
 			}
-			result, err := r.Run(t.Context(), RunRequest{Execution: execution, Issue: connector.Issue{ID: "native", Identifier: "native#1", State: "Rework"}, Mode: RunModeImplement})
+			result, err := r.Run(runCtx, RunRequest{Execution: execution, Issue: connector.Issue{ID: "native", Identifier: "native#1", State: "Rework"}, Mode: RunModeImplement})
+			if test.wantErr != nil {
+				if !errors.Is(err, test.wantErr) || execution.published || agent.calls != 1 {
+					t.Fatalf("fatal or cancelled verify error did not abort before correction turn: error=%v want=%v published=%t turns=%d", err, test.wantErr, execution.published, agent.calls)
+				}
+				if execution.runtime.Recovery != nil && strings.HasPrefix(execution.runtime.Recovery.Reason, "resume_unavailable") {
+					t.Fatalf("aborted verify error recorded unexpected resume fallback recovery decision = %+v", execution.runtime.Recovery)
+				}
+				return
+			}
+			if observedBeforeFresh == nil || observedBeforeFresh.Action != "fresh_checkout" {
+				t.Fatalf("recovery decision observed before fresh turn = %+v, want action=%q", observedBeforeFresh, "fresh_checkout")
+			}
+			if !strings.HasPrefix(observedBeforeFresh.Reason, "resume_unavailable: ") || !strings.Contains(observedBeforeFresh.Reason, test.wantReasonContains) {
+				t.Fatalf("recovery reason observed before fresh turn = %q, want prefix %q containing %q", observedBeforeFresh.Reason, "resume_unavailable: ", test.wantReasonContains)
+			}
+			if len(observedBeforeFresh.Reason) > maxResumeUnavailableReasonBytes || strings.HasSuffix(observedBeforeFresh.Reason, "...") != test.wantTruncated {
+				t.Fatalf("recovery reason observed before fresh turn = %q (len=%d), want len <= %d and truncated=%t", observedBeforeFresh.Reason, len(observedBeforeFresh.Reason), maxResumeUnavailableReasonBytes, test.wantTruncated)
+			}
 			if test.wantRecovery {
 				if !errors.Is(err, ErrNativeRecoveryRequired) || execution.published || agent.calls != 2 || backend.finalizationCalls != 2 {
 					t.Fatalf("stuck incomplete source did not stop after unchanged correction turn: error=%v published=%t turns=%d finalizations=%d", err, execution.published, agent.calls, backend.finalizationCalls)
@@ -726,6 +772,9 @@ func (b *completedTurnBackend) VerifyResume(ctx context.Context, req AgentProces
 }
 
 func (b *completedTurnBackend) RunTurn(ctx context.Context, request AgentTurnRequest, update AgentUpdateHandler) (AgentTurnResult, error) {
+	if b.beforeTurn != nil && !strings.HasPrefix(request.Prompt, progresscheck.FailureInstructions) {
+		b.beforeTurn(request)
+	}
 	result, err := b.fakeCodexClient.RunTurn(ctx, request, update)
 	if !strings.HasPrefix(request.Prompt, progresscheck.FailureInstructions) {
 		b.afterTurn()

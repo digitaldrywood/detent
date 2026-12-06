@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/digitaldrywood/detent/internal/runner/agentselect"
 	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
@@ -1422,7 +1423,7 @@ func (r *Runner) nativeResume(ctx context.Context, req *RunRequest, backend Agen
 	if state.DetentSessionID == 0 && req.ResumeState.DetentSessionID > 0 {
 		state = req.ResumeState
 	}
-	sessionAvailable := resumeIdentityComplete && !agentResumeStateEmpty(state) && verifyAgentResume(ctx, backend, process, agentResumeFromState(state)) == nil
+	candidateSession := resumeIdentityComplete && !agentResumeStateEmpty(state)
 	if issue.Source != nil {
 		if err := req.Execution.Validate(ctx); err != nil {
 			return store.AgentResumeState{}, err
@@ -1430,7 +1431,32 @@ func (r *Runner) nativeResume(ctx context.Context, req *RunRequest, backend Agen
 	}
 	startHead := info.StartHeadSHA
 	recovery := req.Execution.Recovery()
-	action, reason := nativeRecoveryAction(recovery, local, sessionAvailable, state, identity, req.operatorFreshRetry() || !resumeIdentityComplete, issue.Source, issue.AttemptWorkspace.Attempt, startHead)
+	operatorFresh := req.operatorFreshRetry() || !resumeIdentityComplete
+	resolveAction := func(currentRecovery tracker.NativeRecovery) (string, string, error) {
+		action, reason := nativeRecoveryAction(currentRecovery, local, candidateSession, state, identity, operatorFresh, issue.Source, issue.AttemptWorkspace.Attempt, startHead)
+		if action != "resume_session" {
+			return action, reason, nil
+		}
+		verifyErr := verifyAgentResume(ctx, backend, process, agentResumeFromState(state))
+		if resumeVerifyFatalError(verifyErr) {
+			return "", "", verifyErr
+		}
+		if verifyErr != nil && ctx.Err() != nil {
+			return "", "", context.Cause(ctx)
+		}
+		if verifyErr == nil {
+			return action, reason, nil
+		}
+		action, reason = nativeRecoveryAction(currentRecovery, local, false, state, identity, operatorFresh, issue.Source, issue.AttemptWorkspace.Attempt, startHead)
+		if reason == "session_restart_required" {
+			reason = resumeUnavailableRecoveryReason(verifyErr)
+		}
+		return action, reason, nil
+	}
+	action, reason, err := resolveAction(recovery)
+	if err != nil {
+		return store.AgentResumeState{}, err
+	}
 	if reason == "publication_reconciliation_required" && !nativePublicationRecovery(req.Execution.Recovery(), local, identity, issue.Source) {
 		return store.AgentResumeState{}, fmt.Errorf("%w: publication requires verified current source before reconciliation", ErrNativeRecoveryRequired)
 	}
@@ -1463,7 +1489,10 @@ func (r *Runner) nativeResume(ctx context.Context, req *RunRequest, backend Agen
 						break
 					}
 				}
-				action, reason = nativeRecoveryAction(recovery, local, sessionAvailable, state, identity, req.operatorFreshRetry() || !resumeIdentityComplete, issue.Source, issue.AttemptWorkspace.Attempt, startHead)
+				action, reason, err = resolveAction(recovery)
+				if err != nil {
+					return store.AgentResumeState{}, err
+				}
 				if action != "manual_recovery" {
 					if err := req.Execution.Start(ctx, identity); err != nil {
 						return store.AgentResumeState{}, err
@@ -1492,6 +1521,34 @@ func (r *Runner) nativeResume(ctx context.Context, req *RunRequest, backend Agen
 	req.ResumeState = state
 	req.RetryMode = RetryModeResume
 	return state, nil
+}
+
+const maxResumeUnavailableReasonBytes = 256
+
+func resumeUnavailableRecoveryReason(err error) string {
+	const prefix = "resume_unavailable"
+	if err == nil {
+		return prefix
+	}
+	detail := err.Error()
+	if before, _, ok := strings.Cut(detail, ": stderr:"); ok {
+		detail = before
+	}
+	detail = strings.Join(strings.Fields(detail), " ")
+	if detail == "" {
+		return prefix
+	}
+	full := prefix + ": " + detail
+	if len(full) <= maxResumeUnavailableReasonBytes {
+		return full
+	}
+	const ellipsis = "..."
+	limit := maxResumeUnavailableReasonBytes - len(ellipsis)
+	trimmed := full[:limit]
+	for len(trimmed) > len(prefix)+2 && !utf8.ValidString(trimmed) {
+		trimmed = trimmed[:len(trimmed)-1]
+	}
+	return strings.TrimRight(trimmed, " ") + ellipsis
 }
 
 func nativeRecoveryPrompt(execution Execution) (string, error) {

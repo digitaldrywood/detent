@@ -237,6 +237,10 @@ func (b *AgentBackend) command(ctx context.Context, req runner.AgentTurnRequest)
 }
 
 func (b *AgentBackend) commandWithIsolation(ctx context.Context, req runner.AgentTurnRequest) (*exec.Cmd, map[string]any, error) {
+	return b.commandWithStreamInput(ctx, req, false)
+}
+
+func (b *AgentBackend) commandWithStreamInput(ctx context.Context, req runner.AgentTurnRequest, streamInput bool) (*exec.Cmd, map[string]any, error) {
 	if req.IsolatedTools && (!req.ReadOnly || b.options.IsolationPolicy == nil) {
 		return nil, nil, errors.New("read-only investigation requires enforced read-only isolation")
 	}
@@ -324,7 +328,7 @@ func (b *AgentBackend) commandWithIsolation(ctx context.Context, req runner.Agen
 			bounded := *b
 			bounded.options.PermissionMode = "acceptEdits"
 			argv = bounded.argv(req)
-			argv = append(argv, "--input-format", "stream-json")
+			streamInput = true
 			if !req.TextOnly && !req.IsolatedTools {
 				tools := "Bash,Read,Glob,Grep"
 				if policy.CacheNamespace() != "" || policy.PinScratchRoot != "" {
@@ -333,11 +337,18 @@ func (b *AgentBackend) commandWithIsolation(ctx context.Context, req runner.Agen
 				argv = append(argv, "--tools", tools, "--strict-mcp-config", "--mcp-config", `{"mcpServers":{}}`)
 			}
 		}
+		if streamInput {
+			argv = append(argv, "--input-format", "stream-json")
+			streamInput = false
+		}
 		encoded, err := json.Marshal(settings)
 		if err != nil {
 			return nil, nil, err
 		}
 		argv = append(argv, "--setting-sources", "", "--settings", string(encoded))
+	}
+	if streamInput {
+		argv = append(argv, "--input-format", "stream-json")
 	}
 	if b.toolConfig != "" {
 		var filtered []string
