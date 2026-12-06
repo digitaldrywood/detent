@@ -413,3 +413,158 @@ func TestPostgresBulkExportOverThousandComments(t *testing.T) {
 		t.Fatalf("collected comments=%d want=%d", len(seenIDs), totalLargeComments)
 	}
 }
+
+func TestPostgresBulkExportLargeCommentBeyondCutoff(t *testing.T) {
+	t.Parallel()
+	repository, f, owner, expected, _ := newPostgresExportLinkedFixture(t)
+	var largeID, smallID tracker.NativeWorkItemID
+	for id, name := range expected {
+		if name == "first" {
+			largeID = id
+		} else {
+			smallID = id
+		}
+	}
+	const prefixSmall = 405
+	seedExportComments(t, repository, f.service, f.project, largeID, prefixSmall)
+	largeBody := strings.Repeat("L", 9<<20)
+	largeSeq := int64(2 + prefixSmall)
+	seedExportComment(t, repository, f.service, f.project, largeID, largeSeq, largeBody)
+	const trailingSmall = 5
+	for i := int64(1); i <= trailingSmall; i++ {
+		seedExportComment(t, repository, f.service, f.project, largeID, largeSeq+i, fmt.Sprintf("Trailing comment %d", i))
+	}
+	const totalLargeComments = 1 + prefixSmall + 1 + trailingSmall
+
+	response := f.request(t, owner, http.MethodGet, f.base+"/work-items/export", nil)
+	requireNativeStatus(t, response, http.StatusOK)
+	if response.Body.Len() > operatortool.WorkBulkExportMaxBytes {
+		t.Fatalf("export bytes=%d exceeded %d", response.Body.Len(), operatortool.WorkBulkExportMaxBytes)
+	}
+	var page operatortool.WorkBulkExportPage
+	decodeHubResponse(t, response, &page)
+	if len(page.Items) != 2 {
+		t.Fatalf("export items=%d want=2", len(page.Items))
+	}
+	byID := map[tracker.NativeWorkItemID]operatortool.WorkBulkExportItem{}
+	for _, item := range page.Items {
+		byID[item.WorkItemID] = item
+	}
+	if small, ok := byID[smallID]; !ok || len(small.Comments) != 1 || small.CommentsTruncated {
+		t.Fatalf("small item unexpected: ok=%t comments=%d truncated=%t", ok, len(small.Comments), small.CommentsTruncated)
+	}
+	large, ok := byID[largeID]
+	if !ok || !large.CommentsTruncated || large.CommentsNextCursor == "" {
+		t.Fatalf("large item expected truncated prefix: ok=%t comments=%d truncated=%t cursor=%q", ok, len(large.Comments), large.CommentsTruncated, large.CommentsNextCursor)
+	}
+	seenIDs := map[string]bool{}
+	lastSeq := int64(0)
+	for _, comment := range large.Comments {
+		if seenIDs[comment.ID] || comment.Sequence <= lastSeq {
+			t.Fatalf("duplicate or out-of-order prefix comment %s seq=%d", comment.ID, comment.Sequence)
+		}
+		seenIDs[comment.ID] = true
+		lastSeq = comment.Sequence
+	}
+
+	commentCursor := large.CommentsNextCursor
+	for {
+		next := f.request(t, owner, http.MethodGet, f.base+"/work-items/"+string(largeID)+"/comments?limit=200&cursor="+url.QueryEscape(commentCursor), nil)
+		if next.Code == http.StatusUnprocessableEntity {
+			if body := next.Body.String(); !strings.Contains(body, "single comment") || !strings.Contains(body, operatortool.WorkBulkExport) {
+				t.Fatalf("work_comments oversized response missing fallback guidance: %s", body)
+			}
+			break
+		}
+		requireNativeStatus(t, next, http.StatusOK)
+		if next.Body.Len() > operatortool.MaxResultBytes {
+			t.Fatalf("work_comments bytes=%d exceeded %d", next.Body.Len(), operatortool.MaxResultBytes)
+		}
+		var commentPage tracker.Page[tracker.NativeComment]
+		decodeHubResponse(t, next, &commentPage)
+		for _, comment := range commentPage.Items {
+			if seenIDs[comment.ID] || comment.Sequence <= lastSeq {
+				t.Fatalf("duplicate or out-of-order comment %s seq=%d", comment.ID, comment.Sequence)
+			}
+			seenIDs[comment.ID] = true
+			lastSeq = comment.Sequence
+		}
+		if commentPage.NextCursor == "" {
+			t.Fatal("work_comments finished without encountering the 9 MiB comment")
+		}
+		commentCursor = commentPage.NextCursor
+	}
+
+	continued := f.request(t, owner, http.MethodGet, f.base+"/work-items/export?cursor="+url.QueryEscape(commentCursor), nil)
+	requireNativeStatus(t, continued, http.StatusOK)
+	if continued.Body.Len() > operatortool.WorkBulkExportMaxBytes {
+		t.Fatalf("continued export bytes=%d exceeded %d", continued.Body.Len(), operatortool.WorkBulkExportMaxBytes)
+	}
+	var continuedPage operatortool.WorkBulkExportPage
+	decodeHubResponse(t, continued, &continuedPage)
+	if len(continuedPage.Items) != 1 || continuedPage.Items[0].WorkItemID != largeID {
+		t.Fatalf("continued export items=%d want 1 for %s", len(continuedPage.Items), largeID)
+	}
+	foundLarge := false
+	for _, comment := range continuedPage.Items[0].Comments {
+		if seenIDs[comment.ID] || comment.Sequence <= lastSeq {
+			t.Fatalf("duplicate or out-of-order continued comment %s seq=%d", comment.ID, comment.Sequence)
+		}
+		seenIDs[comment.ID] = true
+		lastSeq = comment.Sequence
+		if comment.Body == largeBody {
+			foundLarge = true
+		}
+	}
+	if !foundLarge || continuedPage.Items[0].CommentsTruncated || continuedPage.Items[0].CommentsNextCursor != "" {
+		t.Fatalf("continued export incomplete: foundLarge=%t truncated=%t cursor=%q", foundLarge, continuedPage.Items[0].CommentsTruncated, continuedPage.Items[0].CommentsNextCursor)
+	}
+	if len(seenIDs) != totalLargeComments {
+		t.Fatalf("collected comments=%d want=%d", len(seenIDs), totalLargeComments)
+	}
+
+	direct := f.request(t, owner, http.MethodGet, f.base+"/work-items/export?cursor="+url.QueryEscape(large.CommentsNextCursor), nil)
+	requireNativeStatus(t, direct, http.StatusOK)
+	if direct.Body.Len() > operatortool.WorkBulkExportMaxBytes {
+		t.Fatalf("direct continuation bytes=%d exceeded %d", direct.Body.Len(), operatortool.WorkBulkExportMaxBytes)
+	}
+	var directPage operatortool.WorkBulkExportPage
+	decodeHubResponse(t, direct, &directPage)
+	directFound := false
+	for _, comment := range directPage.Items[0].Comments {
+		if comment.Body == largeBody {
+			directFound = true
+		}
+	}
+	if !directFound {
+		t.Fatal("direct bulk export continuation omitted 9 MiB comment")
+	}
+
+	crossProject := f.request(t, owner, http.MethodGet, strings.Replace(f.base, string(f.project), "project_ungranted", 1)+"/work-items/export?cursor="+url.QueryEscape(commentCursor), nil)
+	if crossProject.Code == http.StatusOK {
+		t.Fatal("comment continuation cursor crossed project scope")
+	}
+
+	secondLargeBody := strings.Repeat("M", 9<<20)
+	seedExportComment(t, repository, f.service, f.project, largeID, largeSeq+trailingSmall+1, secondLargeBody)
+	splitFirst := f.request(t, owner, http.MethodGet, f.base+"/work-items/export?cursor="+url.QueryEscape(commentCursor), nil)
+	requireNativeStatus(t, splitFirst, http.StatusOK)
+	if splitFirst.Body.Len() > operatortool.WorkBulkExportMaxBytes {
+		t.Fatalf("split first bytes=%d exceeded %d", splitFirst.Body.Len(), operatortool.WorkBulkExportMaxBytes)
+	}
+	var splitFirstPage operatortool.WorkBulkExportPage
+	decodeHubResponse(t, splitFirst, &splitFirstPage)
+	if len(splitFirstPage.Items) != 1 || !splitFirstPage.Items[0].CommentsTruncated || splitFirstPage.Items[0].CommentsNextCursor == "" {
+		t.Fatalf("back-to-back large comments did not paginate within budget: items=%d truncated=%t cursor=%q", len(splitFirstPage.Items), splitFirstPage.Items[0].CommentsTruncated, splitFirstPage.Items[0].CommentsNextCursor)
+	}
+	splitSecond := f.request(t, owner, http.MethodGet, f.base+"/work-items/export?cursor="+url.QueryEscape(splitFirstPage.Items[0].CommentsNextCursor), nil)
+	requireNativeStatus(t, splitSecond, http.StatusOK)
+	if splitSecond.Body.Len() > operatortool.WorkBulkExportMaxBytes {
+		t.Fatalf("split second bytes=%d exceeded %d", splitSecond.Body.Len(), operatortool.WorkBulkExportMaxBytes)
+	}
+	var splitSecondPage operatortool.WorkBulkExportPage
+	decodeHubResponse(t, splitSecond, &splitSecondPage)
+	if len(splitSecondPage.Items) != 1 || len(splitSecondPage.Items[0].Comments) != 1 || splitSecondPage.Items[0].Comments[0].Body != secondLargeBody || splitSecondPage.Items[0].CommentsTruncated {
+		t.Fatalf("second 9 MiB comment continuation unexpected: items=%d comments=%d truncated=%t", len(splitSecondPage.Items), len(splitSecondPage.Items[0].Comments), splitSecondPage.Items[0].CommentsTruncated)
+	}
+}
