@@ -331,7 +331,8 @@ describe("runner rows", () => {
       ...RUNNER,
       id: "rnr_sprite_online",
       display_name: "sprite-online",
-      health: "healthy",
+      state: "enrolled",
+      health: "online",
       connection_health: "online",
       routing: { ...ROUTING, scope: "organization" as const, project_ids: ["prj_known", "prj_second"] },
       sprite: { name: "sprite-online", status: "running", can_wake: true, wake_failed: false },
@@ -396,10 +397,15 @@ describe("runner rows", () => {
     const spriteCards = spritesSection.getAllByTestId("host-card");
     expect(spriteCards).toHaveLength(2);
     const onlineCard = within(spriteCards[0]!);
+    const onlineDot = onlineCard.getByRole("img", { name: "Online" });
+    expect(onlineDot.querySelector("span")?.className).toContain("bg-success");
+    expect(onlineCard.queryByRole("img", { name: "Offline" })).toBeNull();
     expect(onlineCard.getByText("Allocated to Known project")).toBeTruthy();
     expect(onlineCard.getByText(/Known project:.*in use/)).toBeTruthy();
     expect(onlineCard.getByText(/Second project:.*in use/)).toBeTruthy();
     expect(onlineCard.queryByText("Allocated to Second project")).toBeNull();
+    const sleepingCard = within(spriteCards[1]!);
+    expect(sleepingCard.getByRole("img", { name: "Sleeping" }).querySelector("span")?.className).toContain("bg-muted-foreground");
     expect(spritesSection.getAllByTestId("sprite-member-row")).toHaveLength(1);
     expect(spritesSection.getByText("Online")).toBeTruthy();
     expect(spritesSection.getByText("Sleeping")).toBeTruthy();
@@ -467,25 +473,49 @@ describe("runner rows", () => {
       idle_since: "",
     };
 
+    const matchedWarningRunner = {
+      ...RUNNER,
+      id: "rnr_sprite_warn",
+      display_name: "sprite-warn",
+      state: "active",
+      health: "needs_attention",
+      connection_health: "online",
+      problems: [{ code: "backend_probe_failed", message: "Backend probe failed", fix_hint: "Check backend", first_seen: "2026-09-10T12:00:00Z" }],
+      sprite: { name: "sprite-warn", status: "running", can_wake: true, wake_failed: false },
+    };
+    const matchedReadyWarningMember = {
+      name: "sprite-warn",
+      allocation_project_id: "prj_known",
+      state: "active",
+      status: "ready",
+      bootstrap_log: "",
+      runner_id: "rnr_sprite_warn",
+      idle_since: "",
+    };
+
     render(
       <RunnersList
-        fleet={{ ...FLEET, runners: [matchedRunner] }}
+        fleet={{ ...FLEET, runners: [matchedRunner, matchedWarningRunner] }}
         projects={PROJECTS}
-        spritePoolMembers={[matchedAwaitingLogin, absentEnrolledMember]}
+        spritePoolMembers={[matchedAwaitingLogin, matchedReadyWarningMember, absentEnrolledMember]}
       />,
     );
 
     const spritesSection = within(screen.getByTestId("fly-sprites-section"));
-    const matchedCard = within(spritesSection.getByTestId("host-card"));
+    const spriteCards = spritesSection.getAllByTestId("host-card");
+    const matchedCard = within(spriteCards[0]!);
     expect(matchedCard.getByText("Awaiting login")).toBeTruthy();
     expect(matchedCard.getByRole("img", { name: "Awaiting login" })).toBeTruthy();
     expect(matchedCard.queryByRole("img", { name: "Healthy" })).toBeNull();
+    const warningCard = within(spriteCards[1]!);
+    expect(warningCard.getByRole("img", { name: "Needs attention" }).querySelector("span")?.className).toContain("bg-warning");
+    expect(warningCard.queryByRole("img", { name: "Online" })).toBeNull();
     const absentRow = within(spritesSection.getByTestId("sprite-member-row"));
     expect(absentRow.getByText("Offline")).toBeTruthy();
     expect(absentRow.queryByText("Online")).toBeNull();
 
-    fireEvent.click(screen.getByRole("link", { name: "Needs attention 1" }));
-    expect(spritesSection.getAllByTestId("host-card")).toHaveLength(1);
+    fireEvent.click(screen.getByRole("link", { name: "Needs attention 2" }));
+    expect(spritesSection.getAllByTestId("host-card")).toHaveLength(2);
     expect(spritesSection.queryAllByTestId("sprite-member-row")).toHaveLength(0);
   });
 

@@ -368,54 +368,63 @@ describe("Sprite pool setup and attention", () => {
     { query: "Runners", targetId: "settings-runners" },
     { query: "Fly Sprites", targetId: "settings-sprites" },
   ])("navigates from Sprites token to /settings/integrations#sprites and handles #$targetId search target", async ({ query, targetId }) => {
-    const scrolled: Element[] = [];
-    const scrollIntoView = vi.fn(function (this: Element) { scrolled.push(this); });
-    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", { configurable: true, value: scrollIntoView });
-    vi.stubGlobal("matchMedia", vi.fn(() => ({ matches: true })));
-    vi.stubGlobal("fetch", vi.fn(async (input: string) => {
-      if (String(input).endsWith("/sprite-pool")) return new Response(JSON.stringify(emptyPool));
-      if (String(input).endsWith("/secrets/fly_sprites_token")) return new Response(JSON.stringify({ kind: "fly_sprites_token", present: true }));
-      return new Response(JSON.stringify({ ...fleet, runners: [{ ...fleet.runners[0]!, health: "online" }] }));
-    }));
-    const client = {
-      account: {
-        organization: { id: "org_build", name: "Build" },
-        actor: { can_manage: true, can_manage_runners: false },
-        projects: [{ id: "project_build", name: "detent.build", can_write: true }],
-        base_path: "/organizations/org_build",
-      },
-      http: { origin: "", apiBase: "/api/v2/organizations/org_build", csrfToken: "csrf" },
-    } as unknown as ConversationClient;
-    const onNavigate = vi.fn();
-    const rootRoute = createRootRoute({ component: Outlet });
-    const runnersRoute = createRoute({
-      getParentRoute: () => rootRoute,
-      path: "/settings/runners",
-      component: () => <RunnersSettings onNavigate={onNavigate} />,
-    });
-    const integrationsRoute = createRoute({
-      getParentRoute: () => rootRoute,
-      path: "/settings/integrations",
-      component: () => <div id="sprites">Sprites integration target</div>,
-    });
-    const router = createRouter({
-      routeTree: rootRoute.addChildren([runnersRoute, integrationsRoute]),
-      history: createMemoryHistory({ initialEntries: [`/settings/runners#${targetId}`] }),
-    });
-    render(<ClientContext.Provider value={client}><RouterProvider router={router as never} /></ClientContext.Provider>);
-    await waitFor(() => expect(scrollIntoView).toHaveBeenCalled());
-    const hit = searchSettings(query, settingsSearchItems(["runners"]))[0];
-    expect(hit?.to).toBe("/settings/runners");
-    expect(hit?.targetId).toBe(targetId);
-    const targetElement = document.getElementById(targetId);
-    expect(targetElement).toBeTruthy();
-    expect(scrolled.some((element) => targetElement!.contains(element))).toBe(true);
-    await waitFor(() => expect(router.state.location.hash).toBe(""));
-    const tokenLink = await screen.findByRole("link", { name: "Sprites token" });
-    fireEvent.click(tokenLink);
-    await screen.findByText("Sprites integration target");
-    expect(router.state.location.pathname).toBe("/settings/integrations");
-    expect(router.state.location.hash).toBe("sprites");
-    expect(onNavigate).not.toHaveBeenCalled();
+    const originalScrollIntoView = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollIntoView");
+    try {
+      const scrolled: Element[] = [];
+      const scrollIntoView = vi.fn(function (this: Element) { scrolled.push(this); });
+      Object.defineProperty(HTMLElement.prototype, "scrollIntoView", { configurable: true, value: scrollIntoView });
+      vi.stubGlobal("matchMedia", vi.fn(() => ({ matches: true })));
+      vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+        if (String(input).endsWith("/sprite-pool")) return new Response(JSON.stringify(emptyPool));
+        if (String(input).endsWith("/secrets/fly_sprites_token")) return new Response(JSON.stringify({ kind: "fly_sprites_token", present: true }));
+        return new Response(JSON.stringify({ ...fleet, runners: [{ ...fleet.runners[0]!, health: "online" }] }));
+      }));
+      const client = {
+        account: {
+          organization: { id: "org_build", name: "Build" },
+          actor: { can_manage: true, can_manage_runners: false },
+          projects: [{ id: "project_build", name: "detent.build", can_write: true }],
+          base_path: "/organizations/org_build",
+        },
+        http: { origin: "", apiBase: "/api/v2/organizations/org_build", csrfToken: "csrf" },
+      } as unknown as ConversationClient;
+      const onNavigate = vi.fn();
+      const rootRoute = createRootRoute({ component: Outlet });
+      const runnersRoute = createRoute({
+        getParentRoute: () => rootRoute,
+        path: "/settings/runners",
+        component: () => <RunnersSettings onNavigate={onNavigate} />,
+      });
+      const integrationsRoute = createRoute({
+        getParentRoute: () => rootRoute,
+        path: "/settings/integrations",
+        component: () => <div id="sprites">Sprites integration target</div>,
+      });
+      const router = createRouter({
+        routeTree: rootRoute.addChildren([runnersRoute, integrationsRoute]),
+        history: createMemoryHistory({ initialEntries: [`/settings/runners#${targetId}`] }),
+      });
+      render(<ClientContext.Provider value={client}><RouterProvider router={router as never} /></ClientContext.Provider>);
+      await waitFor(() => expect(scrollIntoView).toHaveBeenCalled());
+      const hit = searchSettings(query, settingsSearchItems(["runners"]))[0];
+      expect(hit?.to).toBe("/settings/runners");
+      expect(hit?.targetId).toBe(targetId);
+      const targetElement = document.getElementById(targetId);
+      expect(targetElement).toBeTruthy();
+      expect(scrolled.some((element) => targetElement!.contains(element))).toBe(true);
+      await waitFor(() => expect(router.state.location.hash).toBe(""));
+      const tokenLink = await screen.findByRole("link", { name: "Sprites token" });
+      fireEvent.click(tokenLink);
+      await screen.findByText("Sprites integration target");
+      expect(router.state.location.pathname).toBe("/settings/integrations");
+      expect(router.state.location.hash).toBe("sprites");
+      expect(onNavigate).not.toHaveBeenCalled();
+    } finally {
+      if (originalScrollIntoView) {
+        Object.defineProperty(HTMLElement.prototype, "scrollIntoView", originalScrollIntoView);
+      } else {
+        delete (HTMLElement.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+      }
+    }
   });
 });
