@@ -21,13 +21,10 @@ import (
 
 func TestBuildSpriteSpendReportWindowsAndCoverage(t *testing.T) {
 	t.Parallel()
-	now := time.Date(2026, 3, 18, 14, 30, 0, 0, time.UTC) // Wednesday 14:30 UTC
-	hourEnd := time.Date(2026, 3, 18, 15, 0, 0, 0, time.UTC)
-	dayEnd := time.Date(2026, 3, 19, 0, 0, 0, 0, time.UTC)
-	// Week of 2026-03-18 (Wed) starts Monday 2026-03-16 00:00 UTC, ends Monday 2026-03-23 00:00 UTC.
-	weekEnd := time.Date(2026, 3, 23, 0, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 3, 18, 14, 30, 0, 0, time.UTC) // Wednesday 14:30 UTC (mid-hour)
+	mondayMidnight := time.Date(2026, 3, 16, 0, 0, 0, 0, time.UTC)
 
-	makeObs := func(project, resource, metric string, from, to time.Time, micros *int64, basis, coverage string, freshUntil time.Time) AttributedObservation {
+	makeObs := func(observedAt time.Time, project, resource, metric string, from, to time.Time, micros *int64, basis, coverage string, freshUntil time.Time) AttributedObservation {
 		q := 1.0
 		unit := "GB-hour"
 		if metric == "cpu" {
@@ -60,7 +57,7 @@ func TestBuildSpriteSpendReportWindowsAndCoverage(t *testing.T) {
 				RateSource:      "fly_published",
 				RateEffectiveAt: from,
 				EvidenceSource:  "fly_usage_api",
-				ObservedAt:      now,
+				ObservedAt:      observedAt,
 				FreshUntil:      freshUntil,
 				Coverage:        coverage,
 			},
@@ -71,18 +68,44 @@ func TestBuildSpriteSpendReportWindowsAndCoverage(t *testing.T) {
 
 	// Build a complete 24h observation set across all 4 Sprite metrics for one sprite.
 	complete24hObs := make([]AttributedObservation, 0, 4)
+	short23h30mObs := make([]AttributedObservation, 0, 4)
 	for _, m := range SpriteMetrics() {
-		complete24hObs = append(complete24hObs, makeObs("prj_a", "spr_1", m, hourEnd.Add(-24*time.Hour), now, int64Ptr(25_000), "provider_billed", "complete", now.Add(time.Hour)))
+		complete24hObs = append(complete24hObs, makeObs(now, "prj_a", "spr_1", m, now.Add(-24*time.Hour), now, int64Ptr(25_000), "provider_billed", "complete", now.Add(time.Hour)))
+		short23h30mObs = append(short23h30mObs, makeObs(now, "prj_a", "spr_1", m, now.Add(-23*time.Hour-30*time.Minute), now, int64Ptr(25_000), "provider_billed", "complete", now.Add(time.Hour)))
+	}
+
+	// Build fixed charges placed just outside ([L-10m, L)) and just inside ([L, L+10m))
+	// each of the four trailing lower bounds relative to a given generated_at instant.
+	makeBoundaryObs := func(at time.Time) []AttributedObservation {
+		bounds := []struct {
+			name        string
+			lower       time.Time
+			outsideCost int64
+			insideCost  int64
+		}{
+			{name: "24h", lower: at.Add(-24 * time.Hour), outsideCost: 1_000, insideCost: 2_000},
+			{name: "7d", lower: at.AddDate(0, 0, -7), outsideCost: 4_000, insideCost: 8_000},
+			{name: "30d", lower: at.AddDate(0, 0, -30), outsideCost: 16_000, insideCost: 32_000},
+			{name: "12w", lower: at.AddDate(0, 0, -12*7), outsideCost: 64_000, insideCost: 128_000},
+		}
+		out := make([]AttributedObservation, 0, len(bounds)*2)
+		for _, b := range bounds {
+			out = append(out,
+				makeObs(at, "prj_a", "spr_"+b.name+"_out", "cpu", b.lower.Add(-10*time.Minute), b.lower, int64Ptr(b.outsideCost), "provider_billed", "complete", at.Add(time.Hour)),
+				makeObs(at, "prj_a", "spr_"+b.name+"_in", "cpu", b.lower, b.lower.Add(10*time.Minute), int64Ptr(b.insideCost), "provider_billed", "complete", at.Add(time.Hour)),
+			)
+		}
+		return out
 	}
 
 	// Build a multi-project, cross-boundary dataset:
-	// - prj_a: 3 hours spanning 11:00..14:00 UTC today (100_000 micros -> 33_333 + 33_333 + 33_334)
+	// - prj_a: 3 hours spanning 11:00..14:00 UTC today (100_000 micros)
 	// - prj_b: 2 days ago (50_000 micros) + 3 weeks ago (75_000 micros)
 	// - non-sprite observation in runner_api (must be ignored)
 	multiObs := []AttributedObservation{
-		makeObs("prj_a", "spr_a", "cpu", time.Date(2026, 3, 18, 11, 0, 0, 0, time.UTC), time.Date(2026, 3, 18, 14, 0, 0, 0, time.UTC), int64Ptr(100_000), "provider_billed", "complete", now.Add(time.Hour)),
-		makeObs("prj_b", "spr_b", "ram", time.Date(2026, 3, 16, 10, 0, 0, 0, time.UTC), time.Date(2026, 3, 16, 12, 0, 0, 0, time.UTC), int64Ptr(50_000), "estimated", "complete", now.Add(time.Hour)),
-		makeObs("prj_b", "spr_b", "storage_hot", time.Date(2026, 2, 25, 0, 0, 0, 0, time.UTC), time.Date(2026, 2, 26, 0, 0, 0, 0, time.UTC), int64Ptr(75_000), "provider_billed", "complete", now.Add(time.Hour)),
+		makeObs(now, "prj_a", "spr_a", "cpu", time.Date(2026, 3, 18, 11, 0, 0, 0, time.UTC), time.Date(2026, 3, 18, 14, 0, 0, 0, time.UTC), int64Ptr(100_000), "provider_billed", "complete", now.Add(time.Hour)),
+		makeObs(now, "prj_b", "spr_b", "ram", time.Date(2026, 3, 16, 10, 0, 0, 0, time.UTC), time.Date(2026, 3, 16, 12, 0, 0, 0, time.UTC), int64Ptr(50_000), "estimated", "complete", now.Add(time.Hour)),
+		makeObs(now, "prj_b", "spr_b", "storage_hot", time.Date(2026, 2, 25, 0, 0, 0, 0, time.UTC), time.Date(2026, 2, 26, 0, 0, 0, 0, time.UTC), int64Ptr(75_000), "provider_billed", "complete", now.Add(time.Hour)),
 		{
 			ProjectID: "prj_a",
 			Observation: Observation{
@@ -103,11 +126,12 @@ func TestBuildSpriteSpendReportWindowsAndCoverage(t *testing.T) {
 	}
 
 	staleAndUnknownObs := []AttributedObservation{
-		makeObs("prj_a", "spr_a", "cpu", time.Date(2026, 3, 18, 12, 0, 0, 0, time.UTC), time.Date(2026, 3, 18, 13, 0, 0, 0, time.UTC), nil, "unknown", "partial", now.Add(-time.Minute)),
+		makeObs(now, "prj_a", "spr_a", "cpu", time.Date(2026, 3, 18, 12, 0, 0, 0, time.UTC), time.Date(2026, 3, 18, 13, 0, 0, 0, time.UTC), nil, "unknown", "partial", now.Add(-time.Minute)),
 	}
 
 	tests := []struct {
 		name              string
+		now               time.Time
 		window            string
 		obs               []AttributedObservation
 		resources         []Resource
@@ -153,6 +177,47 @@ func TestBuildSpriteSpendReportWindowsAndCoverage(t *testing.T) {
 			wantByProject:   map[string]map[string]int64{"24h": {"prj_a": 100_000}},
 		},
 		{
+			name:            "short 23h30m coverage is partial not complete",
+			window:          "24h",
+			obs:             short23h30mObs,
+			wantWindowCount: 1,
+			wantBuckets:     map[string]int{"24h": 24},
+			wantKnown:       map[string]*int64{"24h": int64Ptr(100_000)},
+			wantCoverage:    map[string]string{"24h": "partial"},
+			wantUnavailable: map[string][]string{"24h": {"sprite_coverage_gaps"}},
+			wantByProject:   map[string]map[string]int64{"24h": {"prj_a": 100_000}},
+		},
+		{
+			name:            "mid-hour trailing lower bounds include charges just inside and exclude charges just outside",
+			now:             now,
+			window:          "all",
+			obs:             makeBoundaryObs(now),
+			wantWindowCount: 4,
+			wantBuckets:     map[string]int{"24h": 24, "7d": 7, "30d": 30, "12w": 12},
+			wantKnown: map[string]*int64{
+				"24h": int64Ptr(2_000),
+				"7d":  int64Ptr(11_000),
+				"30d": int64Ptr(47_000),
+				"12w": int64Ptr(191_000),
+			},
+			wantCoverage: map[string]string{"24h": "partial", "7d": "partial", "30d": "partial", "12w": "partial"},
+		},
+		{
+			name:            "exact Monday midnight trailing lower bounds include full 12 elapsed weeks",
+			now:             mondayMidnight,
+			window:          "all",
+			obs:             makeBoundaryObs(mondayMidnight),
+			wantWindowCount: 4,
+			wantBuckets:     map[string]int{"24h": 24, "7d": 7, "30d": 30, "12w": 12},
+			wantKnown: map[string]*int64{
+				"24h": int64Ptr(2_000),
+				"7d":  int64Ptr(11_000),
+				"30d": int64Ptr(47_000),
+				"12w": int64Ptr(191_000),
+			},
+			wantCoverage: map[string]string{"24h": "partial", "7d": "partial", "30d": "partial", "12w": "partial"},
+		},
+		{
 			name:            "multi-project totals across 24h, 7d, 30d, and 12w without double counting",
 			window:          "all",
 			obs:             multiObs,
@@ -191,7 +256,11 @@ func TestBuildSpriteSpendReportWindowsAndCoverage(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			report, err := BuildSpriteSpendReport("org_example", "organization", "", tt.window, now, tt.obs, tt.resources)
+			caseNow := tt.now
+			if caseNow.IsZero() {
+				caseNow = now
+			}
+			report, err := BuildSpriteSpendReport("org_example", "organization", "", tt.window, caseNow, tt.obs, tt.resources)
 			if tt.wantErr {
 				if err == nil {
 					t.Fatal("expected error, got nil")
@@ -216,20 +285,20 @@ func TestBuildSpriteSpendReportWindowsAndCoverage(t *testing.T) {
 				}
 				switch win.Window {
 				case "24h":
-					if !win.Period.To.Equal(hourEnd) || !win.Period.From.Equal(hourEnd.Add(-24*time.Hour)) {
-						t.Fatalf("24h period = [%s, %s), want [%s, %s)", win.Period.From, win.Period.To, hourEnd.Add(-24*time.Hour), hourEnd)
+					if !win.Period.To.Equal(caseNow) || !win.Period.From.Equal(caseNow.Add(-24*time.Hour)) {
+						t.Fatalf("24h period = [%s, %s), want [%s, %s)", win.Period.From, win.Period.To, caseNow.Add(-24*time.Hour), caseNow)
 					}
 				case "7d":
-					if !win.Period.To.Equal(dayEnd) || !win.Period.From.Equal(dayEnd.AddDate(0, 0, -7)) {
-						t.Fatalf("7d period = [%s, %s), want [%s, %s)", win.Period.From, win.Period.To, dayEnd.AddDate(0, 0, -7), dayEnd)
+					if !win.Period.To.Equal(caseNow) || !win.Period.From.Equal(caseNow.AddDate(0, 0, -7)) {
+						t.Fatalf("7d period = [%s, %s), want [%s, %s)", win.Period.From, win.Period.To, caseNow.AddDate(0, 0, -7), caseNow)
 					}
 				case "30d":
-					if !win.Period.To.Equal(dayEnd) || !win.Period.From.Equal(dayEnd.AddDate(0, 0, -30)) {
-						t.Fatalf("30d period = [%s, %s), want [%s, %s)", win.Period.From, win.Period.To, dayEnd.AddDate(0, 0, -30), dayEnd)
+					if !win.Period.To.Equal(caseNow) || !win.Period.From.Equal(caseNow.AddDate(0, 0, -30)) {
+						t.Fatalf("30d period = [%s, %s), want [%s, %s)", win.Period.From, win.Period.To, caseNow.AddDate(0, 0, -30), caseNow)
 					}
 				case "12w":
-					if !win.Period.To.Equal(weekEnd) || !win.Period.From.Equal(weekEnd.AddDate(0, 0, -12*7)) {
-						t.Fatalf("12w period = [%s, %s), want [%s, %s)", win.Period.From, win.Period.To, weekEnd.AddDate(0, 0, -12*7), weekEnd)
+					if !win.Period.To.Equal(caseNow) || !win.Period.From.Equal(caseNow.AddDate(0, 0, -12*7)) {
+						t.Fatalf("12w period = [%s, %s), want [%s, %s)", win.Period.From, win.Period.To, caseNow.AddDate(0, 0, -12*7), caseNow)
 					}
 				}
 				wantK := tt.wantKnown[win.Window]
@@ -327,46 +396,48 @@ func TestBuildSpriteSpendReportBucketAllocationAndUTCBoundaries(t *testing.T) {
 		wantProratedAt []time.Time
 	}{
 		{
-			name:   "hourly 3h span splits across exact 11:00, 12:00, 13:00 UTC buckets",
+			name:   "hourly 3h span splits across trailing UTC hour buckets anchored to generated_at",
 			window: SpriteSpendWindow24h,
 			obs: []AttributedObservation{
 				makeObs("prj_a", "cpu", time.Date(2026, 3, 18, 11, 0, 0, 0, time.UTC), time.Date(2026, 3, 18, 14, 0, 0, 0, time.UTC), 100_000, "provider_billed"),
 			},
 			wantBuckets: map[time.Time]int64{
-				time.Date(2026, 3, 18, 11, 0, 0, 0, time.UTC): 33_333,
-				time.Date(2026, 3, 18, 12, 0, 0, 0, time.UTC): 33_333,
-				time.Date(2026, 3, 18, 13, 0, 0, 0, time.UTC): 33_334,
+				time.Date(2026, 3, 18, 10, 30, 0, 0, time.UTC): 16_666,
+				time.Date(2026, 3, 18, 11, 30, 0, 0, time.UTC): 33_334,
+				time.Date(2026, 3, 18, 12, 30, 0, 0, time.UTC): 33_333,
+				time.Date(2026, 3, 18, 13, 30, 0, 0, time.UTC): 16_667,
 			},
 			wantProratedAt: []time.Time{
-				time.Date(2026, 3, 18, 11, 0, 0, 0, time.UTC),
-				time.Date(2026, 3, 18, 12, 0, 0, 0, time.UTC),
-				time.Date(2026, 3, 18, 13, 0, 0, 0, time.UTC),
+				time.Date(2026, 3, 18, 10, 30, 0, 0, time.UTC),
+				time.Date(2026, 3, 18, 11, 30, 0, 0, time.UTC),
+				time.Date(2026, 3, 18, 12, 30, 0, 0, time.UTC),
+				time.Date(2026, 3, 18, 13, 30, 0, 0, time.UTC),
 			},
 		},
 		{
-			name:   "span crossing UTC midnight splits evenly across two daily buckets",
+			name:   "span crossing trailing daily boundary splits evenly across two daily buckets",
 			window: SpriteSpendWindow7d,
 			obs: []AttributedObservation{
-				makeObs("prj_a", "ram", time.Date(2026, 3, 17, 22, 0, 0, 0, time.UTC), time.Date(2026, 3, 18, 2, 0, 0, 0, time.UTC), 40_000, "provider_billed"),
+				makeObs("prj_a", "ram", time.Date(2026, 3, 17, 12, 30, 0, 0, time.UTC), time.Date(2026, 3, 17, 16, 30, 0, 0, time.UTC), 40_000, "provider_billed"),
 			},
 			wantBuckets: map[time.Time]int64{
-				time.Date(2026, 3, 17, 0, 0, 0, 0, time.UTC): 20_000,
-				time.Date(2026, 3, 18, 0, 0, 0, 0, time.UTC): 20_000,
+				time.Date(2026, 3, 16, 14, 30, 0, 0, time.UTC): 20_000,
+				time.Date(2026, 3, 17, 14, 30, 0, 0, time.UTC): 20_000,
 			},
 			wantProratedAt: []time.Time{
-				time.Date(2026, 3, 17, 0, 0, 0, 0, time.UTC),
-				time.Date(2026, 3, 18, 0, 0, 0, 0, time.UTC),
+				time.Date(2026, 3, 16, 14, 30, 0, 0, time.UTC),
+				time.Date(2026, 3, 17, 14, 30, 0, 0, time.UTC),
 			},
 		},
 		{
-			name:   "span crossing Monday UTC week boundary splits across prior and current weeks",
+			name:   "span crossing trailing weekly boundary splits across prior and current weeks",
 			window: SpriteSpendWindow12w,
 			obs: []AttributedObservation{
-				makeObs("prj_a", "storage_hot", time.Date(2026, 3, 15, 0, 0, 0, 0, time.UTC), time.Date(2026, 3, 17, 0, 0, 0, 0, time.UTC), 60_000, "estimated"),
+				makeObs("prj_a", "storage_hot", time.Date(2026, 3, 10, 14, 30, 0, 0, time.UTC), time.Date(2026, 3, 12, 14, 30, 0, 0, time.UTC), 60_000, "estimated"),
 			},
 			wantBuckets: map[time.Time]int64{
-				time.Date(2026, 3, 9, 0, 0, 0, 0, time.UTC):  30_000,
-				time.Date(2026, 3, 16, 0, 0, 0, 0, time.UTC): 30_000,
+				time.Date(2026, 3, 4, 14, 30, 0, 0, time.UTC):  30_000,
+				time.Date(2026, 3, 11, 14, 30, 0, 0, time.UTC): 30_000,
 			},
 		},
 	}
@@ -607,13 +678,12 @@ func TestSpriteSpendPopulationExceededFallback(t *testing.T) {
 		}},
 	}
 
-	var queriedSpans []time.Duration
+	var queriedWindows []Window
 	svc := New(Deps{
 		Repository: fakeSpriteCostRepo{
 			read: func(query billingstore.MonthlyCostQuery) (billingstore.SpriteCostSnapshot, error) {
-				span := query.To.Sub(query.From)
-				queriedSpans = append(queriedSpans, span)
-				if span > 30*24*time.Hour {
+				queriedWindows = append(queriedWindows, Window{From: query.From, To: query.To})
+				if query.To.Sub(query.From) > 30*24*time.Hour {
 					return billingstore.SpriteCostSnapshot{}, reportstore.ErrPopulationExceeded
 				}
 				return snapshot, nil
@@ -626,8 +696,12 @@ func TestSpriteSpendPopulationExceededFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SpriteSpend(all) error = %v", err)
 	}
-	if len(queriedSpans) != 2 {
-		t.Fatalf("queried %d spans (%v), want 2 (12w overflow then 30d reuse)", len(queriedSpans), queriedSpans)
+	wantQueries := []Window{
+		{From: now.AddDate(0, 0, -12*7), To: now},
+		{From: now.AddDate(0, 0, -30), To: now},
+	}
+	if len(queriedWindows) != len(wantQueries) || !queriedWindows[0].From.Equal(wantQueries[0].From) || !queriedWindows[0].To.Equal(wantQueries[0].To) || !queriedWindows[1].From.Equal(wantQueries[1].From) || !queriedWindows[1].To.Equal(wantQueries[1].To) {
+		t.Fatalf("queried windows = %+v, want %+v", queriedWindows, wantQueries)
 	}
 	if report.ConfiguredSprites != 1 || len(report.Windows) != 4 {
 		t.Fatalf("report metadata = configured:%d windows:%d, want 1 / 4", report.ConfiguredSprites, len(report.Windows))

@@ -83,11 +83,9 @@ type spriteWindowSpec struct {
 }
 
 func spriteSpendWindowSpec(name string, now time.Time) (spriteWindowSpec, error) {
-	nowUTC := now.UTC()
-	today := time.Date(nowUTC.Year(), nowUTC.Month(), nowUTC.Day(), 0, 0, 0, 0, time.UTC)
+	end := now.UTC()
 	switch name {
 	case SpriteSpendWindow24h:
-		end := nowUTC.Truncate(time.Hour).Add(time.Hour)
 		return spriteWindowSpec{
 			Name:        SpriteSpendWindow24h,
 			Granularity: "hour",
@@ -95,7 +93,6 @@ func spriteSpendWindowSpec(name string, now time.Time) (spriteWindowSpec, error)
 			BucketCount: 24,
 		}, nil
 	case SpriteSpendWindow7d:
-		end := today.AddDate(0, 0, 1)
 		return spriteWindowSpec{
 			Name:        SpriteSpendWindow7d,
 			Granularity: "day",
@@ -103,7 +100,6 @@ func spriteSpendWindowSpec(name string, now time.Time) (spriteWindowSpec, error)
 			BucketCount: 7,
 		}, nil
 	case SpriteSpendWindow30d:
-		end := today.AddDate(0, 0, 1)
 		return spriteWindowSpec{
 			Name:        SpriteSpendWindow30d,
 			Granularity: "day",
@@ -111,9 +107,6 @@ func spriteSpendWindowSpec(name string, now time.Time) (spriteWindowSpec, error)
 			BucketCount: 30,
 		}, nil
 	case SpriteSpendWindow12w:
-		offset := (int(today.Weekday()) + 6) % 7
-		currentWeekStart := today.AddDate(0, 0, -offset)
-		end := currentWeekStart.AddDate(0, 0, 7)
 		return spriteWindowSpec{
 			Name:        SpriteSpendWindow12w,
 			Granularity: "week",
@@ -378,22 +371,18 @@ func buildSpriteSpendWindow(spec spriteWindowSpec, nowUTC time.Time, observation
 		}
 	}
 
-	coverageEnd := spec.Period.To
-	if nowUTC.Before(coverageEnd) {
-		coverageEnd = nowUTC
-	}
 	for _, spans := range coverage {
 		slices.SortFunc(spans, func(a, b Window) int { return a.From.Compare(b.From) })
 		cursor := spec.Period.From
 		for _, span := range spans {
-			if span.From.After(cursor) && cursor.Before(coverageEnd) {
+			if span.From.After(cursor) && cursor.Before(spec.Period.To) {
 				win.GapCount++
 			}
 			if span.To.After(cursor) {
 				cursor = span.To
 			}
 		}
-		if cursor.Before(coverageEnd) {
+		if cursor.Before(spec.Period.To) {
 			win.GapCount++
 		}
 	}
