@@ -9,7 +9,11 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
+	"unicode/utf8"
 
+	"github.com/digitaldrywood/detent/internal/gate"
+	"github.com/digitaldrywood/detent/internal/runner/remotecheck"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
 
@@ -352,6 +356,32 @@ func TestInSessionRemoteCheckToolSubmitsCleanAndDirtySnapshots(t *testing.T) {
 			},
 			wantError: true,
 		},
+		{
+			name: "inverted and zero timestamps plus out-of-range exit code stay valid for Hub evidence",
+			job: tracker.RemoteCheckJob{
+				JobID:              "chk_gate_bounds",
+				Status:             tracker.RemoteCheckJobStatusFailed,
+				ClaimedByRunnerID:  "runner_sprite_1",
+				ExitCode:           new(-1),
+				FailureAttribution: tracker.RemoteCheckFailureSource,
+				OutputSummary:      "signal killed",
+				StartedAt:          new(time.Date(2026, 12, 6, 18, 5, 0, 0, time.UTC)),
+				FinishedAt:         new(time.Date(2026, 12, 6, 18, 0, 0, 0, time.UTC)),
+			},
+			wantCode: 1,
+		},
+		{
+			name: "multi-byte UTF-8 output exceeding 64KiB truncates cleanly on pass",
+			job: tracker.RemoteCheckJob{
+				JobID:             "chk_gate_utf8",
+				Status:            tracker.RemoteCheckJobStatusCompleted,
+				ClaimedByRunnerID: "runner_sprite_1",
+				ExitCode:          &exitZero,
+				OutputSummary:     strings.Repeat("é", 40000),
+				StartedAt:         new(time.Time{}),
+			},
+			wantCode: 0,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			client.result = tc.job
@@ -369,9 +399,27 @@ func TestInSessionRemoteCheckToolSubmitsCleanAndDirtySnapshots(t *testing.T) {
 			if runErr != nil {
 				t.Fatalf("unexpected error: %v", runErr)
 			}
-			if receipt.ExitCode != tc.wantCode || receipt.HeadSHA != headSHA || !client.lastSubmit.AllowReceiptReuse || client.lastSubmit.RequiredCapability != "gate" {
-				t.Fatalf("unexpected receipt=%+v submit=%+v", receipt, client.lastSubmit)
+			wantTree, treeErr := remotecheck.ResolveTreeSHA(t.Context(), work, " "+headSHA+" ")
+			if treeErr != nil {
+				t.Fatalf("ResolveTreeSHA: %v", treeErr)
+			}
+			if !utf8.ValidString(receipt.Output) {
+				t.Fatalf("receipt output is not valid UTF-8")
+			}
+			if receipt.ExitCode == 0 && len(receipt.Output) > 64*1024 {
+				t.Fatalf("passing receipt output len=%d exceeds 64KiB", len(receipt.Output))
+			}
+			if !receipt.ValidPipeline("finalization") || !receipt.Evidence.Valid() {
+				t.Fatalf("receipt failed Hub pipeline/evidence validation: %+v", receipt)
+			}
+			if receipt.ExitCode != tc.wantCode || receipt.HeadSHA != headSHA || receipt.TreeSHA != wantTree || receipt.DurationNS <= 0 || receipt.Stage != gate.StageSourceFinalization || !client.lastSubmit.AllowReceiptReuse || client.lastSubmit.RequiredCapability != "gate" {
+				t.Fatalf("unexpected receipt=%+v wantTree=%s submit=%+v", receipt, wantTree, client.lastSubmit)
 			}
 		})
+	}
+	for _, bad := range []string{"", "   ", "--flag", "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"} {
+		if _, err := remotecheck.ResolveTreeSHA(t.Context(), work, bad); err == nil {
+			t.Fatalf("ResolveTreeSHA(%q) succeeded, want error", bad)
+		}
 	}
 }
