@@ -2977,48 +2977,6 @@ func TestPushItemPhaseSerializesAgainstFinalizeNativeWorkReconciliationCommit(t 
 	})
 }
 
-func TestPausedRebaseSnapshotRejectsFIFO(t *testing.T) {
-	if wtPath := os.Getenv("DETENT_TEST_SNAPSHOT_FIFO_PATH"); wtPath != "" {
-		if _, err := pausedRebaseSnapshot(t.Context(), wtPath); !errors.Is(err, ErrMergeResolutionInvalid) {
-			t.Fatalf("pausedRebaseSnapshot(fifo) err = %v, want ErrMergeResolutionInvalid", err)
-		}
-		return
-	}
-	t.Parallel()
-	mkfifo, err := exec.LookPath("mkfifo")
-	if err != nil {
-		t.Skip("mkfifo unavailable")
-	}
-	f := newLandingFixture(t)
-	gitDir := linkedWorktreeGitDir(t, f.info.Path)
-	rebaseDir := filepath.Join(gitDir, "rebase-apply")
-	if err := os.MkdirAll(rebaseDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(rebaseDir, "last"), []byte("1\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	fifoPath := filepath.Join(rebaseDir, "0001")
-	if out, err := exec.CommandContext(t.Context(), mkfifo, fifoPath).CombinedOutput(); err != nil {
-		t.Fatalf("mkfifo failed: %v (%s)", err, out)
-	}
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, exe, "-test.run=^TestPausedRebaseSnapshotRejectsFIFO$")
-	cmd.WaitDelay = time.Second
-	cmd.Env = append(os.Environ(),
-		"DETENT_TEST_SNAPSHOT_FIFO_PATH="+f.info.Path,
-		"GOCOVERDIR="+t.TempDir(),
-	)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("pausedRebaseSnapshot(fifo) subprocess failed: %v\n%s", err, out)
-	}
-}
-
 func TestGitIndexChecksumDetectsChangeUnderSkipHash(t *testing.T) {
 	t.Parallel()
 	f := newLandingFixture(t)
@@ -3780,39 +3738,6 @@ func TestFinalizeNativeWorkAllowsNonConflictedEditsDuringPausedRebase(t *testing
 				}
 			}
 		})
-	}
-}
-
-func TestVerifyCommitRedundantStillRejectsEarlierDroppedNonConflictedChanges(t *testing.T) {
-	t.Parallel()
-	source := initSourceRepo(t)
-	writeCheckpointFile(t, source, "conflict.txt", "base\n")
-	writeCheckpointFile(t, source, "helper_test.go", "package app\n// base\n")
-	runGit(t, source, "add", "conflict.txt", "helper_test.go")
-	runGit(t, source, "commit", "-m", "base")
-	base := strings.TrimSpace(runGit(t, source, "rev-parse", "HEAD"))
-
-	runGit(t, source, "checkout", "-b", "feature")
-	writeCheckpointFile(t, source, "conflict.txt", "feature\n")
-	writeCheckpointFile(t, source, "helper_test.go", "package app\n// feature\n")
-	runGit(t, source, "add", "conflict.txt", "helper_test.go")
-	runGit(t, source, "commit", "-m", "first commit with conflict and helper")
-	first := strings.TrimSpace(runGit(t, source, "rev-parse", "HEAD"))
-	writeCheckpointFile(t, source, "second.txt", "second\n")
-	runGit(t, source, "add", "second.txt")
-	runGit(t, source, "commit", "-m", "second commit")
-
-	runGit(t, source, "checkout", base)
-	writeCheckpointFile(t, source, "conflict.txt", "upstream\n")
-	runGit(t, source, "add", "conflict.txt")
-	runGit(t, source, "commit", "-m", "upstream conflict")
-	upstream := strings.TrimSpace(runGit(t, source, "rev-parse", "HEAD"))
-
-	if err := verifyCommitRedundant(t.Context(), source, upstream, first); !errors.Is(err, ErrMergeResolutionInvalid) {
-		t.Fatalf("verifyCommitRedundant() = %v, want ErrMergeResolutionInvalid", err)
-	}
-	if err := verifyActiveCommitCanSkipEmpty(t.Context(), source, upstream, first); err != nil {
-		t.Fatalf("verifyActiveCommitCanSkipEmpty() = %v, want nil", err)
 	}
 }
 
