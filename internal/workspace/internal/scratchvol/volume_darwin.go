@@ -311,7 +311,7 @@ func detachWithFailures(ctx context.Context, root string, failed map[string]stru
 	if len(remaining) == 0 {
 		return detachErrors
 	}
-	deviceOwners, lookupErr := LookupDeviceImages(ctx)
+	registry, lookupErr := LookupDeviceImages(ctx)
 	if lookupErr != nil {
 		for _, mount := range remaining {
 			failed[filepath.Join(filepath.Dir(mount.Mount), ImageName)] = struct{}{}
@@ -325,7 +325,7 @@ func detachWithFailures(ctx context.Context, root string, failed map[string]stru
 			detachErrors = errors.Join(detachErrors, err)
 			continue
 		}
-		ownerPath, ok := deviceOwners[mount.Device]
+		ownerPath, ok := registry.Devices[mount.Device]
 		if !ok {
 			failed[imagePath] = struct{}{}
 			detachErrors = errors.Join(detachErrors, errors.New("remaining scratch mount ownership is uncertain"))
@@ -387,22 +387,32 @@ func targetAlreadyDetached(ctx context.Context, root, imagePath, target string) 
 			return false
 		}
 	}
-	deviceOwners, err := LookupDeviceImages(ctx)
+	registry, err := LookupDeviceImages(ctx)
 	if err != nil {
 		return false
 	}
-	if _, attached := deviceOwners[target]; attached {
+	if _, attached := registry.Devices[target]; attached {
 		return false
 	}
-	for _, ownerPath := range deviceOwners {
-		if ownerPath == imagePath {
+	for ownerPath := range registry.Images {
+		if imagePathMatches(imagePath, ownerPath) {
 			return false
 		}
-		if canonical, err := workpath.CanonicalExistingPath(ownerPath); err == nil && canonical == imagePath {
+	}
+	for _, ownerPath := range registry.Devices {
+		if imagePathMatches(imagePath, ownerPath) {
 			return false
 		}
 	}
 	return true
+}
+
+func imagePathMatches(imagePath, ownerPath string) bool {
+	if ownerPath == imagePath {
+		return true
+	}
+	canonical, err := workpath.CanonicalExistingPath(ownerPath)
+	return err == nil && canonical == imagePath
 }
 
 func HasVolume(root string) (bool, error) {
@@ -443,7 +453,12 @@ func listMounts(root string) ([]mountedVolume, bool, error) {
 	return matched, false, nil
 }
 
-func lookupDeviceImages(ctx context.Context) (map[string]string, error) {
+type DeviceImageRegistry struct {
+	Devices map[string]string
+	Images  map[string]struct{}
+}
+
+func lookupDeviceImages(ctx context.Context) (DeviceImageRegistry, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "/usr/sbin/ioreg", "-r", "-c", "IOHDIXHDDrive", "-l", "-a")
@@ -452,15 +467,18 @@ func lookupDeviceImages(ctx context.Context) (map[string]string, error) {
 	cmd.Stdout = &output
 	runErr, cleanupErr := procgroup.RunOwned(ctx, cmd)
 	if err := errors.Join(runErr, cleanupErr); err != nil {
-		return nil, err
+		return DeviceImageRegistry{}, err
 	}
 	return parseIOKitDeviceImages(output.buffer.Bytes())
 }
 
-func parseIOKitDeviceImages(plist []byte) (map[string]string, error) {
-	owners := make(map[string]string)
+func parseIOKitDeviceImages(plist []byte) (DeviceImageRegistry, error) {
+	registry := DeviceImageRegistry{
+		Devices: make(map[string]string),
+		Images:  make(map[string]struct{}),
+	}
 	if len(bytes.TrimSpace(plist)) == 0 {
-		return owners, nil
+		return registry, nil
 	}
 	dec := xml.NewDecoder(bytes.NewReader(plist))
 	dictDepth := 0
@@ -469,10 +487,10 @@ func parseIOKitDeviceImages(plist []byte) (map[string]string, error) {
 	for {
 		tok, err := dec.Token()
 		if errors.Is(err, io.EOF) {
-			return owners, nil
+			return registry, nil
 		}
 		if err != nil {
-			return nil, fmt.Errorf("decode disk image registry: %w", err)
+			return DeviceImageRegistry{}, fmt.Errorf("decode disk image registry: %w", err)
 		}
 		switch item := tok.(type) {
 		case xml.StartElement:
@@ -487,18 +505,18 @@ func parseIOKitDeviceImages(plist []byte) (map[string]string, error) {
 			case "key":
 				var key string
 				if err := dec.DecodeElement(&key, &item); err != nil {
-					return nil, fmt.Errorf("decode disk image registry key: %w", err)
+					return DeviceImageRegistry{}, fmt.Errorf("decode disk image registry key: %w", err)
 				}
 				currentKey = key
 			case "data":
 				if dictDepth == 1 && currentKey == "image-path" {
 					var encoded string
 					if err := dec.DecodeElement(&encoded, &item); err != nil {
-						return nil, fmt.Errorf("decode disk image path: %w", err)
+						return DeviceImageRegistry{}, fmt.Errorf("decode disk image path: %w", err)
 					}
 					raw, err := base64.StdEncoding.DecodeString(strings.Join(strings.Fields(encoded), ""))
 					if err != nil {
-						return nil, fmt.Errorf("decode disk image path bytes: %w", err)
+						return DeviceImageRegistry{}, fmt.Errorf("decode disk image path bytes: %w", err)
 					}
 					imagePath = strings.TrimRight(string(raw), "\x00")
 				}
@@ -508,13 +526,13 @@ func parseIOKitDeviceImages(plist []byte) (map[string]string, error) {
 				case dictDepth == 1 && currentKey == "image-path":
 					var pathValue string
 					if err := dec.DecodeElement(&pathValue, &item); err != nil {
-						return nil, fmt.Errorf("decode disk image path string: %w", err)
+						return DeviceImageRegistry{}, fmt.Errorf("decode disk image path string: %w", err)
 					}
 					imagePath = pathValue
 				case dictDepth >= 1 && currentKey == "BSD Name":
 					var bsd string
 					if err := dec.DecodeElement(&bsd, &item); err != nil {
-						return nil, fmt.Errorf("decode disk image device name: %w", err)
+						return DeviceImageRegistry{}, fmt.Errorf("decode disk image device name: %w", err)
 					}
 					if bsd != "" {
 						bsdNames = append(bsdNames, bsd)
@@ -528,8 +546,9 @@ func parseIOKitDeviceImages(plist []byte) (map[string]string, error) {
 			if item.Name.Local == "dict" {
 				if dictDepth == 1 {
 					if imagePath != "" {
+						registry.Images[imagePath] = struct{}{}
 						for _, bsd := range bsdNames {
-							owners["/dev/"+bsd] = imagePath
+							registry.Devices["/dev/"+bsd] = imagePath
 						}
 					}
 					imagePath = ""

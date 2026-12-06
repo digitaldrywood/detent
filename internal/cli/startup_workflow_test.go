@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/cli/pausemonitor"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/connector"
@@ -109,31 +110,31 @@ func TestStartupIsolatesWorkflowLoadFailure(t *testing.T) {
 				if !ok || !paused.Config().Paused {
 					t.Fatal("dependent project must stay paused")
 				}
-				checkPauseExitConditions(t.Context(), pauseMonitorDeps{
-					read:    func() (globalconfig.Config, error) { return globalconfig.Config{Projects: projects}, nil },
-					write:   func(globalconfig.Config) error { t.Fatal("unresolved pause must not update config"); return nil },
-					unpause: func(context.Context, string) error { t.Fatal("unresolved pause must not unpause"); return nil },
-					trackerKindFor: func(id string) string {
+				pausemonitor.CheckExitConditions(t.Context(), pausemonitor.Deps{
+					Read:    func() (globalconfig.Config, error) { return globalconfig.Config{Projects: projects}, nil },
+					Write:   func(globalconfig.Config) error { t.Fatal("unresolved pause must not update config"); return nil },
+					Unpause: func(context.Context, string) error { t.Fatal("unresolved pause must not unpause"); return nil },
+					TrackerKindFor: func(id string) string {
 						if p, ok := manager.Registry().Get(project.ID(id)); ok {
 							return p.Workflow().Config.Tracker.Kind
 						}
 						return ""
 					},
-					repositoryFor: func(id string) string {
+					RepositoryFor: func(id string) string {
 						if p, ok := manager.Registry().Get(project.ID(id)); ok {
 							return p.Workflow().Config.Tracker.Repository
 						}
 						return ""
 					},
-					connectorFor: func(id string) connector.Connector {
+					ConnectorFor: func(id string) connector.Connector {
 						if p, ok := manager.Registry().Get(project.ID(id)); ok {
 							return p.Connector()
 						}
 						return nil
 					},
-					setPauseStatus:   manager.Registry().SetPauseExitStatus,
-					pauseStatus:      manager.Registry().PauseExitStatus,
-					clearPauseStatus: manager.Registry().ClearPauseExitStatus,
+					SetPauseStatus:   manager.Registry().SetPauseExitStatus,
+					PauseStatus:      manager.Registry().PauseExitStatus,
+					ClearPauseStatus: manager.Registry().ClearPauseExitStatus,
 				})
 				status, ok := manager.Registry().PauseExitStatus("paused")
 				if !ok || status.Evaluable || !strings.Contains(status.LastError, "owner/invalid#1") {

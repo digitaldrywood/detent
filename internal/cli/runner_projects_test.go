@@ -1156,12 +1156,12 @@ func TestRunnerProjectsRefreshSkipsUnchangedApplyAndPreservesDeferredAllowLocalB
 				t.Fatal(err)
 			}
 			p := &runnerProjects{
-				client:  client,
-				cfg:     cfg,
-				logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
-				checks:  map[string]runnerauth.LocalChecks{"prj_orders": {Checkout: "passed", Configuration: "passed", Setup: "passed", Doctor: "passed", Provider: "passed"}},
+				client:   client,
+				cfg:      cfg,
+				logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+				checks:   map[string]runnerauth.LocalChecks{"prj_orders": {Checkout: "passed", Configuration: "passed", Setup: "passed", Doctor: "passed", Provider: "passed"}},
 				observed: map[string]time.Time{"prj_orders": time.Now()},
-				runtime: func() globalconfig.Config { return cfg },
+				runtime:  func() globalconfig.Config { return cfg },
 				apply: func(context.Context, globalconfig.Config) error {
 					applyCalls++
 					return nil
