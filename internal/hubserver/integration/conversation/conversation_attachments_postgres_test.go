@@ -40,6 +40,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/integration/hubfixture"
 	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -1959,11 +1960,61 @@ func TestConversationAttachmentPostgresReclaim(t *testing.T) {
 		t.Fatalf("cancelled legacy sweep err = %v; want context.Canceled", err)
 	}
 	advanceClock(conversationstore.AttachmentReclaimLease)
-	if swept, err := sweeper1.SweepAttachments(t.Context()); err != nil || swept != 1 {
-		t.Fatalf("sweep after legacy delayed delete lease expiry = %d, %v; want 1", swept, err)
+	var takeoverPlan conversationstore.AttachmentReclaimPlan
+	if err := repository.WriteTenant(t.Context(), fixtures[1].org, corestore.Background, func(w tenantstore.Writer) error {
+		maintenance := w.(conversationstore.AttachmentMaintenanceWriter)
+		if _, err := maintenance.LockRetainedAttachmentConversation(t.Context(), fixtures[1].project, fixtures[1].id); err != nil {
+			return err
+		}
+		var err error
+		takeoverPlan, err = maintenance.PlanDeletedConversationAttachmentReclaim(t.Context(), fixtures[1].project, fixtures[1].id, legacyAttachmentID, clock().UTC().Truncate(time.Microsecond))
+		return err
+	}); err != nil {
+		t.Fatal(err)
 	}
-	if collab, _ := readCharges(t, fixtures[1].org); collab != legacyCollabBefore {
-		t.Fatalf("charge after legacy delayed delete reclaim = %d; want %d", collab, legacyCollabBefore)
+	if takeoverPlan.Delete == nil {
+		t.Fatal("takeover reclaim did not plan legacy blob delete")
+	}
+	if err := objects.DeleteContent(t.Context(), string(fixtures[1].org), *takeoverPlan.Delete); err != nil {
+		t.Fatal(err)
+	}
+	finalizeReady := make(chan struct{})
+	releaseFinalize := make(chan struct{})
+	var closeReleaseFinalize sync.Once
+	releaseFinalizeOnce := func() {
+		closeReleaseFinalize.Do(func() { close(releaseFinalize) })
+	}
+	finalizeErrCh := make(chan error, 1)
+	var finalizeDone bool
+	var finalizeWG sync.WaitGroup
+	finalizeWG.Go(func() {
+		finalizeErrCh <- repository.WriteTenant(t.Context(), fixtures[1].org, corestore.Background, func(w tenantstore.Writer) error {
+			maintenance := w.(conversationstore.AttachmentMaintenanceWriter)
+			if _, err := maintenance.LockRetainedAttachmentConversation(t.Context(), fixtures[1].project, fixtures[1].id); err != nil {
+				return err
+			}
+			var err error
+			finalizeDone, err = maintenance.FinalizeDeletedConversationAttachmentReclaim(t.Context(), fixtures[1].project, fixtures[1].id, legacyAttachmentID, takeoverPlan.LeaseStartedAt)
+			if err != nil {
+				return err
+			}
+			close(finalizeReady)
+			select {
+			case <-releaseFinalize:
+			case <-t.Context().Done():
+				return t.Context().Err()
+			}
+			return nil
+		})
+	})
+	t.Cleanup(func() {
+		releaseFinalizeOnce()
+		finalizeWG.Wait()
+	})
+	select {
+	case <-finalizeReady:
+	case err := <-finalizeErrCh:
+		t.Fatalf("takeover finalize exited before holding lock: %v", err)
 	}
 	legacyPubPlan := &conversations.ConversationPublicationPlan{
 		Service:  sweeper1,
@@ -1973,10 +2024,45 @@ func TestConversationAttachmentPostgresReclaim(t *testing.T) {
 		Reads:    &conversations.ConversationArchiveReads{Content: map[string][]byte{}},
 	}
 	t.Cleanup(func() { legacyPubPlan.ReleaseStaged(context.Background()) })
-	legacyPubRef, err := legacyPubPlan.Prepare(t.Context(), legacyPayload)
-	if err != nil {
-		t.Fatalf("prepare replacement message matching legacy key: %v", err)
+	type legacyPrepareResult struct {
+		ref attachment.ArchiveReference
+		err error
 	}
+	legacyPrepareCh := make(chan legacyPrepareResult, 1)
+	var legacyPrepareWG sync.WaitGroup
+	legacyPrepareWG.Go(func() {
+		ref, err := legacyPubPlan.Prepare(t.Context(), legacyPayload)
+		legacyPrepareCh <- legacyPrepareResult{ref: ref, err: err}
+	})
+	t.Cleanup(func() {
+		releaseFinalizeOnce()
+		legacyPrepareWG.Wait()
+	})
+	testenv.WaitUntil(t, t.Context(), func() error {
+		if len(legacyPrepareCh) > 0 {
+			return nil
+		}
+		var waiting bool
+		if err := admin.QueryRowContext(t.Context(), `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock')`).Scan(&waiting); err != nil {
+			return err
+		}
+		if !waiting {
+			return errors.New("waiting for message publication to block on reclaim finalization lock")
+		}
+		return nil
+	})
+	releaseFinalizeOnce()
+	if err := <-finalizeErrCh; err != nil || !finalizeDone {
+		t.Fatalf("takeover finalize after legacy delayed delete = %v, %v; want true, nil", finalizeDone, err)
+	}
+	if collab, _ := readCharges(t, fixtures[1].org); collab != legacyCollabBefore {
+		t.Fatalf("charge after legacy delayed delete reclaim = %d; want %d", collab, legacyCollabBefore)
+	}
+	preparedLegacy := <-legacyPrepareCh
+	if preparedLegacy.err != nil {
+		t.Fatalf("prepare replacement message matching legacy key: %v", preparedLegacy.err)
+	}
+	legacyPubRef := preparedLegacy.ref
 	if !legacyPubRef.ExecutionScoped(string(fixtures[1].org)) || legacyPubRef.Key == legacyRef.Key {
 		t.Fatalf("replacement message key = %q; want scoped key distinct from %q", legacyPubRef.Key, legacyRef.Key)
 	}

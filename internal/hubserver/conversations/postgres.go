@@ -1149,11 +1149,11 @@ func (s *Server) commandPostConversationPG(ctx context.Context, scope hubauth.In
 				return err
 			}
 		}
-		if err := plan.RegisterPrepared(ctx, writer, scope.Organization, plan.Now); err != nil {
-			return err
-		}
 		storedConversation, err := writer.LockConversation(ctx, scope.Project, id)
 		if err != nil {
+			return err
+		}
+		if err := plan.RegisterPrepared(ctx, writer, scope.Organization, plan.Now); err != nil {
 			return err
 		}
 		if storedConversation.ReadAudience != "" {
