@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -142,13 +143,24 @@ func (log *serviceLog) retainWithCopy(rotation logRotation, copySnapshot func(io
 	if info.Size() <= rotation.MaxSizeBytes {
 		return pruneErr
 	}
-	if !sameOwnedServiceLog(dir, dirInfo, log.path, streamInfo) {
-		return errors.Join(pruneErr, log.close())
-	}
-	if err := verifyRegularLogBackups(log.path, rotation.MaxBackups); err != nil {
+	dirRoot, ok, err := openOwnedLogRoot(dir, dirInfo)
+	if err != nil {
 		return errors.Join(pruneErr, err)
 	}
-	source, err := os.Open(log.path)
+	if !ok {
+		return errors.Join(pruneErr, log.close())
+	}
+	defer func() {
+		retErr = errors.Join(retErr, dirRoot.Close())
+	}()
+	base := filepath.Base(log.path)
+	if !sameOwnedRegularFileInRoot(dir, dirInfo, dirRoot, base, streamInfo) {
+		return errors.Join(pruneErr, log.close())
+	}
+	if err := verifyRegularLogBackupsInRoot(dirRoot, base, rotation.MaxBackups); err != nil {
+		return errors.Join(pruneErr, err)
+	}
+	source, err := dirRoot.Open(base)
 	if err != nil {
 		return errors.Join(pruneErr, err)
 	}
@@ -159,15 +171,22 @@ func (log *serviceLog) retainWithCopy(rotation logRotation, copySnapshot func(io
 	if err != nil {
 		return errors.Join(pruneErr, err)
 	}
-	if !os.SameFile(sourceInfo, streamInfo) || !sameOwnedServiceLog(dir, dirInfo, log.path, streamInfo) {
+	if !os.SameFile(sourceInfo, streamInfo) || !sameOwnedRegularFileInRoot(dir, dirInfo, dirRoot, base, streamInfo) {
 		return errors.Join(pruneErr, log.close())
 	}
-	backup, err := os.CreateTemp(dir, filepath.Base(log.path)+".snapshot-*")
+	backupName, backup, backupInfo, err := createSnapshotInRoot(dirRoot, base)
 	if err != nil {
 		return errors.Join(pruneErr, err)
 	}
+	backupPublished := false
 	defer func() {
-		if err := os.Remove(backup.Name()); !errors.Is(err, os.ErrNotExist) {
+		if backupPublished {
+			return
+		}
+		if !sameOwnedRegularFileInRoot(dir, dirInfo, dirRoot, backupName, backupInfo) {
+			return
+		}
+		if err := dirRoot.Remove(backupName); err != nil && !errors.Is(err, os.ErrNotExist) {
 			retErr = errors.Join(retErr, err)
 		}
 	}()
@@ -176,16 +195,22 @@ func (log *serviceLog) retainWithCopy(rotation logRotation, copySnapshot func(io
 	if err := errors.Join(copyErr, backup.Close()); err != nil {
 		return errors.Join(pruneErr, fmt.Errorf("snapshot service log: %w", err))
 	}
-	if !sameOwnedServiceLog(dir, dirInfo, log.path, streamInfo) {
+	if !sameOwnedRegularFileInRoot(dir, dirInfo, dirRoot, base, streamInfo) ||
+		!sameOwnedRegularFileInRoot(dir, dirInfo, dirRoot, backupName, backupInfo) {
 		return errors.Join(pruneErr, log.close())
 	}
-	if err := rotateLogBackups(log.path, rotation.MaxBackups); err != nil {
+	if err := rotateLogBackupsInRoot(dirRoot, base, rotation.MaxBackups); err != nil {
 		return errors.Join(pruneErr, err)
 	}
-	if err := os.Rename(backup.Name(), rotatedLogPath(log.path, 1)); err != nil {
+	if !sameOwnedRegularFileInRoot(dir, dirInfo, dirRoot, base, streamInfo) ||
+		!sameOwnedRegularFileInRoot(dir, dirInfo, dirRoot, backupName, backupInfo) {
+		return errors.Join(pruneErr, log.close())
+	}
+	if err := dirRoot.Rename(backupName, rotatedLogPath(base, 1)); err != nil {
 		return errors.Join(pruneErr, err)
 	}
-	if !sameOwnedServiceLog(dir, dirInfo, log.path, streamInfo) {
+	backupPublished = true
+	if !sameOwnedRegularFileInRoot(dir, dirInfo, dirRoot, base, streamInfo) {
 		return errors.Join(pruneErr, log.close())
 	}
 	if err := log.stream.Truncate(0); err != nil {
@@ -277,17 +302,93 @@ func openOwnedLogDir(dir string, expected os.FileInfo) (*os.File, bool, error) {
 	return f, true, nil
 }
 
+func openOwnedLogRoot(dir string, expected os.FileInfo) (*os.Root, bool, error) {
+	root, err := os.OpenRoot(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	opened, statErr := root.Stat(".")
+	after, lstatErr := os.Lstat(dir)
+	if statErr != nil || lstatErr != nil {
+		closeErr := root.Close()
+		if statErr == nil && errors.Is(lstatErr, os.ErrNotExist) {
+			return nil, false, closeErr
+		}
+		return nil, false, errors.Join(statErr, lstatErr, closeErr)
+	}
+	if !opened.IsDir() || !after.IsDir() || !os.SameFile(expected, opened) || !os.SameFile(opened, after) {
+		return nil, false, root.Close()
+	}
+	return root, true, nil
+}
+
 func sameOwnedLogDir(dir string, expected os.FileInfo) bool {
 	info, err := os.Lstat(dir)
 	return err == nil && info.IsDir() && os.SameFile(expected, info)
 }
 
-func sameOwnedServiceLog(dir string, dirInfo os.FileInfo, path string, streamInfo os.FileInfo) bool {
+func sameOwnedRegularFileInRoot(dir string, dirInfo os.FileInfo, dirRoot *os.Root, name string, expected os.FileInfo) bool {
 	if !sameOwnedLogDir(dir, dirInfo) {
 		return false
 	}
-	info, err := os.Lstat(path)
-	return err == nil && info.Mode().IsRegular() && os.SameFile(info, streamInfo)
+	info, err := dirRoot.Lstat(name)
+	return err == nil && info.Mode().IsRegular() && os.SameFile(info, expected)
+}
+
+func createSnapshotInRoot(dirRoot *os.Root, base string) (string, *os.File, os.FileInfo, error) {
+	for range 8 {
+		name := fmt.Sprintf("%s.snapshot-%s", base, rand.Text())
+		file, err := dirRoot.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+		if errors.Is(err, os.ErrExist) {
+			continue
+		}
+		if err != nil {
+			return "", nil, nil, err
+		}
+		info, statErr := file.Stat()
+		if statErr != nil {
+			return "", nil, nil, errors.Join(statErr, file.Close(), dirRoot.Remove(name))
+		}
+		return name, file, info, nil
+	}
+	return "", nil, nil, errors.New("create service log snapshot: exhausted unique names")
+}
+
+func verifyRegularLogBackupsInRoot(dirRoot *os.Root, base string, maxBackups int) error {
+	for index := 1; index <= maxBackups; index++ {
+		name := rotatedLogPath(base, index)
+		info, err := dirRoot.Lstat(name)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("log backup %s is not a regular file", name)
+		}
+	}
+	return nil
+}
+
+func rotateLogBackupsInRoot(dirRoot *os.Root, base string, maxBackups int) error {
+	if err := verifyRegularLogBackupsInRoot(dirRoot, base, maxBackups); err != nil {
+		return err
+	}
+	if err := dirRoot.Remove(rotatedLogPath(base, maxBackups)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	for index := maxBackups - 1; index >= 1; index-- {
+		from := rotatedLogPath(base, index)
+		to := rotatedLogPath(base, index+1)
+		if err := dirRoot.Rename(from, to); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
 }
 
 func parseRotatedLogIndex(base, name string) (int, bool) {
