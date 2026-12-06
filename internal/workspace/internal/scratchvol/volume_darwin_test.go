@@ -7,8 +7,11 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -424,4 +427,31 @@ func TestDetachReconcilesAlreadyDetachedTarget(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDetachReservesBudgetForForceFallback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		origRun := RunImageCommand
+		t.Cleanup(func() { RunImageCommand = origRun })
+
+		var calls [][]string
+		RunImageCommand = func(cmdCtx context.Context, _ []byte, args ...string) ([]byte, error) {
+			calls = append(calls, slices.Clone(args))
+			if slices.Contains(args, "-force") {
+				return nil, nil
+			}
+			<-cmdCtx.Done()
+			return nil, cmdCtx.Err()
+		}
+
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+
+		if err := detachTarget(ctx, "/root", "/root/.detent-scratch.dmg", "/dev/disk25"); err != nil {
+			t.Fatalf("detachTarget() = %v, want nil via -force fallback", err)
+		}
+		if len(calls) != 2 || slices.Contains(calls[0], "-force") || !slices.Contains(calls[1], "-force") {
+			t.Fatalf("RunImageCommand calls = %v, want graceful detach followed by -force detach", calls)
+		}
+	})
 }
