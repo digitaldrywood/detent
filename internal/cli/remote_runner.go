@@ -54,12 +54,7 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 	scheduling, err = newScheduling(ctx, cfg.Global, cfg.Version, hubSchedulingOptions{
 		hubProcessReceipts: true,
 		applyProjectConfiguration: func(ctx context.Context, id string, desired runnerauth.ProjectConfiguration) runnerauth.ProjectConfiguration {
-			if manager == nil {
-				view := project.MissingConfigurationOwner(desired.ProjectID)
-				view.Authority = "hub_configuration"
-				return view
-			}
-			return manager.ApplyHubConfiguration(ctx, id, desired)
+			return selected.ApplyHubConfiguration(ctx, id, desired)
 		},
 		providerUsage: usage,
 		logger:        logger,
