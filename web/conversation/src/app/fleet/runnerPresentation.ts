@@ -31,6 +31,10 @@ export function runnerNeedsAttention(runner: FleetRunner, spriteMember?: SpriteP
   return runner.health === "needs_attention" || runnerUpdateFailed(runner) || (spriteMember !== undefined && spriteMemberNeedsAttention(spriteMember));
 }
 
+export function isProviderSignInProblem(problem: NonNullable<FleetRunner["problems"]>[number]): boolean {
+  return problem.code === "backend_missing" && (problem.check === "provider sign-in" || problem.message.trim().toLowerCase() === "not signed in");
+}
+
 export function spriteStatusBadge(runner?: FleetRunner, member?: SpritePoolMember): SpriteStatusBadge {
   const status = member?.status;
   if (status === "awaiting_login") return { label: "Awaiting login", variant: "warning" };
@@ -43,18 +47,21 @@ export function spriteStatusBadge(runner?: FleetRunner, member?: SpritePoolMembe
   if (status === "ready") return { label: runner?.connection_health === "online" ? "Online" : "Ready", variant: "success" };
 
   if (runner) {
-    if (runner.problems?.some((problem) => problem.code === "backend_missing")) return { label: "Awaiting login", variant: "warning" };
+    if (runner.problems?.some(isProviderSignInProblem)) return { label: "Awaiting login", variant: "warning" };
     if (runner.state === "draining") return { label: "Draining", variant: "warning" };
     if (runner.state === "disabled") return { label: "Disabled", variant: "secondary" };
     if (runner.state === "paused") return { label: "Paused", variant: "secondary" };
     if (runner.health === "asleep") return { label: "Sleeping", variant: "secondary" };
-    if (runner.connection_health === "online") return { label: "Online", variant: "success" };
-    if (runner.sprite?.can_wake && !runner.sprite.wake_failed && (runner.sprite.status === "warm" || runner.sprite.status === "cold")) {
+    if (runner.sprite?.can_wake && !runner.sprite.wake_failed && (runner.sprite.status === "warm" || runner.sprite.status === "cold") && runner.connection_health !== "online") {
       return { label: "Sleeping", variant: "secondary" };
     }
     if (["offline", "stale", "revoked", "expired"].includes(runner.connection_health ?? "") || ["offline", "stale", "revoked", "expired"].includes(runner.health)) {
       return { label: "Offline", variant: "outline" };
     }
+    if (runner.health === "needs_attention" || Boolean(runner.problems?.length) || Boolean(runner.claim_refusal_reason) || runnerUpdateFailed(runner)) {
+      return { label: "Needs attention", variant: "warning" };
+    }
+    if (runner.connection_health === "online") return { label: "Online", variant: "success" };
     if (runner.health === "healthy" || runner.health === "online" || runner.sprite?.status === "running") {
       return { label: "Online", variant: "success" };
     }

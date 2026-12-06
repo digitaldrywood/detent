@@ -55,12 +55,13 @@ export function HostCard({ runner, now, projects = [], spriteMember, onOpen, onR
       <RunnerCapacity runner={runner} />
     </div>
     <div className="col-start-1 min-w-0 space-y-1 break-words text-xs text-muted-foreground @[48rem]/runner-list:col-auto">
+      {allocatedProject ? <p className="font-medium text-foreground">Allocated to {allocatedProject.name}</p> : null}
       {runnerProjects.map((project) => {
         const capacity = runner.capacity_configuration?.projects?.[project.id];
         const maximum = runner.routing?.project_capacity_limits?.[project.id];
         return <p key={project.id}>{project.name}: {capacity?.used ?? "Unknown"} in use · maximum {maximum ?? "inherited"}{capacity ? ` · effective ${capacity.effective ?? "unknown"}` : ""}</p>;
       })}
-      {runnerProjects.length === 0 ? <p>{projectNames}</p> : null}
+      {runnerProjects.length === 0 && (!allocatedProject || runner.routing?.scope === "organization") ? <p>{projectNames}</p> : null}
     </div>
     <div className="col-start-2 row-start-1 flex items-center justify-end gap-1 @[48rem]/runner-list:col-auto @[48rem]/runner-list:row-auto">
       <Button size="xs" variant="outline" aria-label={`Manage ${runner.display_name}`} onClick={onOpen}>Manage</Button>
