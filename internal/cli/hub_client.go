@@ -124,9 +124,7 @@ func newHubScheduling(ctx context.Context, cfg globalconfig.Config, version stri
 	account := firstNonBlankString(cfg.InstanceName, cfg.Global.Identity.Name, machineID)
 	if clientConfig.ProviderCapacityFile != "" || clientConfig.IdentityFile != "" {
 		probes := providerReportProbes{models: runnerProviderModels}
-		if usage != nil {
-			probes.refreshCapacity = runnerProviderCapacityRefresh
-		} else {
+		if usage == nil {
 			probes.account = runnerProviderAccountInfo
 		}
 		providerReports = runnerProviderReportsWithProbes(ctx, projects.providerConfiguration, account, time.Now, probes, usage)

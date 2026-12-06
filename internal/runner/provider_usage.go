@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"slices"
 	"strings"
 	"sync"
@@ -18,6 +19,7 @@ import (
 type ProviderUsage struct {
 	mu               sync.Mutex
 	windows          map[string][]providercapacity.UsageWindow
+	availability     map[string]providerAvailabilityState
 	billing          map[string]string
 	accountLabels    map[string]string
 	accountIDs       map[string]string
@@ -29,11 +31,20 @@ type ProviderUsage struct {
 	asyncWG          sync.WaitGroup
 }
 
+type providerAvailabilityState struct {
+	availability string
+	resetAt      time.Time
+	observedAt   time.Time
+}
+
 type ProviderUsageSnapshot struct {
-	Billing         string
-	AccountLabel    string
-	AccountObserved bool
-	Windows         []providercapacity.UsageWindow
+	Billing          string
+	AccountLabel     string
+	AccountObserved  bool
+	Availability     string
+	ResetAt          time.Time
+	StatusObservedAt time.Time
+	Windows          []providercapacity.UsageWindow
 }
 
 type capacityReadKey struct {
@@ -75,7 +86,7 @@ func (u *ProviderUsage) RefreshCapacity(ctx context.Context, cfg config.AgentBac
 	account := strings.TrimSpace(reader.CapacityAccount())
 	if u == nil || account == "" {
 		observation, err := reader.ReadCapacity(ctx)
-		u.observeCapacity(cfg.ID, observation, err)
+		u.observeCapacity(cfg.ID, observation, now, err)
 		return observation, err
 	}
 	if provider == "" && cfg.Kind == config.AgentBackendCodex {
@@ -108,7 +119,7 @@ func (u *ProviderUsage) RefreshCapacity(ctx context.Context, cfg config.AgentBac
 			return CapacityObservation{}, ctx.Err()
 		case <-read.done:
 		}
-		u.observeCapacity(cfg.ID, read.observation, read.err)
+		u.observeCapacity(cfg.ID, read.observation, read.at, read.err)
 		return read.observation, read.err
 	}
 	read = &capacityRead{done: make(chan struct{}), at: now, waiters: []string{cfg.ID}}
@@ -133,7 +144,7 @@ func (u *ProviderUsage) RefreshCapacity(ctx context.Context, cfg config.AgentBac
 	close(read.done)
 	u.capacityMu.Unlock()
 	for _, id := range waiters {
-		u.observeCapacity(id, read.observation, read.err)
+		u.observeCapacity(id, read.observation, read.at, read.err)
 	}
 	return read.observation, read.err
 }
@@ -173,7 +184,7 @@ func (u *ProviderUsage) RefreshCapacityAsync(ctx context.Context, cfg config.Age
 			if now.Before(read.at.Add(time.Minute)) {
 				obs, readErr := read.observation, read.err
 				u.capacityMu.Unlock()
-				u.observeCapacity(cfg.ID, obs, readErr)
+				u.observeCapacity(cfg.ID, obs, read.at, readErr)
 				return false
 			}
 		default:
@@ -211,10 +222,46 @@ func (u *ProviderUsage) RefreshCapacityAsync(ctx context.Context, cfg config.Age
 		close(read.done)
 		u.capacityMu.Unlock()
 		for _, id := range waiters {
-			u.observeCapacity(id, observation, err)
+			u.observeCapacity(id, observation, now, err)
+		}
+		if err != nil && !errors.Is(err, ErrCapacityReadUnsupported) && ctx.Err() == nil {
+			slog.Warn("provider capacity refresh failed", "backend", cfg.ID, "error", err)
 		}
 	}()
 	return true
+}
+
+func (u *ProviderUsage) PollProvider(ctx context.Context, cfg config.AgentBackend, backend AgentBackend, now time.Time) error {
+	if u == nil || cfg.Disabled || backend == nil {
+		return nil
+	}
+	if supportsCapacityRead(cfg, backend) {
+		_, err := u.RefreshCapacity(ctx, cfg, backend, now)
+		if errors.Is(err, ErrCapacityReadUnsupported) {
+			return nil
+		}
+		return err
+	}
+	accountProvider, hasAccount := backend.(AgentAccountProvider)
+	billingProvider, hasBilling := backend.(AgentBillingProvider)
+	if !hasAccount && !hasBilling {
+		return nil
+	}
+	readCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	var info AgentAccountInfo
+	var err error
+	if hasAccount {
+		info, err = accountProvider.AccountInfo(readCtx, AgentProcessRequest{})
+	} else {
+		billing, billingErr := billingProvider.BillingBasis(readCtx, AgentProcessRequest{})
+		info, err = AgentAccountInfo{Billing: billing}, billingErr
+	}
+	if err != nil {
+		return err
+	}
+	u.observeAccountAndBilling(cfg.ID, "", info.AccountLabel, info.AccountKnown, info.Billing)
+	return nil
 }
 
 func supportsCapacityRead(cfg config.AgentBackend, backend AgentBackend) bool {
@@ -298,6 +345,8 @@ func (u *ProviderUsage) RefreshAccountAsync(ctx context.Context, cfg config.Agen
 			for _, id := range waiters {
 				u.observeAccountAndBilling(id, "", info.AccountLabel, info.AccountKnown, info.Billing)
 			}
+		} else if ctx.Err() == nil {
+			slog.Warn("provider account refresh failed", "backend", cfg.ID, "error", err)
 		}
 	}()
 	return true
@@ -310,7 +359,7 @@ func (u *ProviderUsage) Wait() {
 	u.asyncWG.Wait()
 }
 
-func (u *ProviderUsage) observeCapacity(backend string, observation CapacityObservation, err error) {
+func (u *ProviderUsage) observeCapacity(backend string, observation CapacityObservation, observedAt time.Time, err error) {
 	if u == nil || backend == "" {
 		return
 	}
@@ -325,6 +374,10 @@ func (u *ProviderUsage) observeCapacity(backend string, observation CapacityObse
 	u.observeBillingLocked(backend, observation.Billing)
 	if err == nil {
 		u.observeWindowsLocked(backend, observation.RateLimits)
+		availability, resetAt, at := availabilityFromCapacity(observation, observedAt)
+		if availability != "" {
+			u.observeAvailabilityLocked(backend, availability, resetAt, at)
+		}
 	}
 }
 
@@ -347,6 +400,9 @@ func (u *ProviderUsage) Observe(backend string, limits *telemetry.RateLimits) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.observeWindowsLocked(backend, limits)
+	if availability, resetAt, at := availabilityFromRateLimits(limits); availability != "" {
+		u.observeAvailabilityLocked(backend, availability, resetAt, at)
+	}
 }
 
 func (u *ProviderUsage) observeWindowsLocked(backend string, limits *telemetry.RateLimits) {
@@ -407,11 +463,15 @@ func (u *ProviderUsage) Snapshot(backend string) ProviderUsageSnapshot {
 			windows[i].PercentUsed = &percent
 		}
 	}
+	avail := u.availability[backend]
 	return ProviderUsageSnapshot{
-		Billing:         (providercapacity.Report{Billing: u.billing[backend]}).BillingBasis(),
-		AccountLabel:    u.accountLabels[backend],
-		AccountObserved: u.accountObserved[backend],
-		Windows:         windows,
+		Billing:          (providercapacity.Report{Billing: u.billing[backend]}).BillingBasis(),
+		AccountLabel:     u.accountLabels[backend],
+		AccountObserved:  u.accountObserved[backend],
+		Availability:     avail.availability,
+		ResetAt:          avail.resetAt,
+		StatusObservedAt: avail.observedAt,
+		Windows:          windows,
 	}
 }
 
@@ -422,7 +482,114 @@ func (u *ProviderUsage) ObserveUpdate(backend string, update AgentUpdate) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.observeWindowsLocked(backend, update.RateLimits)
+	if availability, resetAt, at := availabilityFromRateLimits(update.RateLimits); availability != "" {
+		u.observeAvailabilityLocked(backend, availability, resetAt, at)
+	}
 	u.observeBillingLocked(backend, update.Billing)
+}
+
+func (u *ProviderUsage) observeAvailabilityLocked(backend, availability string, resetAt, observedAt time.Time) {
+	if backend == "" || availability == "" || observedAt.IsZero() {
+		return
+	}
+	if availability != "available" && availability != "exhausted" && availability != "unknown" {
+		return
+	}
+	if u.availability == nil {
+		u.availability = make(map[string]providerAvailabilityState)
+	}
+	prior, exists := u.availability[backend]
+	if !exists && len(u.availability) >= 32 {
+		return
+	}
+	observedAt = observedAt.UTC()
+	if exists && prior.observedAt.After(observedAt) {
+		return
+	}
+	if !resetAt.IsZero() {
+		resetAt = resetAt.UTC()
+		if !resetAt.After(observedAt) {
+			resetAt = time.Time{}
+		}
+	}
+	u.availability[backend] = providerAvailabilityState{
+		availability: availability,
+		resetAt:      resetAt,
+		observedAt:   observedAt,
+	}
+}
+
+func availabilityFromCapacity(observation CapacityObservation, observedAt time.Time) (string, time.Time, time.Time) {
+	limitAvail, limitReset, limitObserved := availabilityFromRateLimits(observation.RateLimits)
+	at := limitObserved
+	if at.IsZero() && !observedAt.IsZero() {
+		at = observedAt.UTC()
+	}
+	if at.IsZero() {
+		return "", time.Time{}, time.Time{}
+	}
+	availability := limitAvail
+	if observation.Status.Exhausted {
+		availability = "exhausted"
+	} else if availability == "" {
+		if observation.Status.Available {
+			availability = "available"
+		} else {
+			availability = "unknown"
+		}
+	}
+	resetAt := limitReset
+	if observation.Status.Details.ResetAt != nil && observation.Status.Details.ResetAt.After(at) {
+		resetAt = observation.Status.Details.ResetAt.UTC()
+	}
+	if availability != "exhausted" && observation.Status.Details.ResetAt == nil {
+		resetAt = time.Time{}
+	}
+	return availability, resetAt, at
+}
+
+func availabilityFromRateLimits(limits *telemetry.RateLimits) (string, time.Time, time.Time) {
+	if limits == nil {
+		return "", time.Time{}, time.Time{}
+	}
+	var newestObserved time.Time
+	var hasUsage bool
+	var exhausted bool
+	var exhaustedReset time.Time
+	var fallbackReset time.Time
+	for _, bucket := range []*telemetry.RateLimitBucket{limits.Primary, limits.Secondary} {
+		if bucket == nil || !providercapacity.ValidUsageKind(bucket.WindowKind) || bucket.ObservedAt == nil || bucket.ObservedAt.IsZero() {
+			continue
+		}
+		obs := bucket.ObservedAt.UTC()
+		if obs.After(newestObserved) {
+			newestObserved = obs
+		}
+		bucketExhausted := bucket.Status == telemetry.RateLimitStatusExhausted || (bucket.PercentUsed != nil && *bucket.PercentUsed >= 100)
+		if bucketExhausted {
+			exhausted = true
+			hasUsage = true
+			if bucket.ResetAt != nil && bucket.ResetAt.After(obs) && bucket.ResetAt.After(exhaustedReset) {
+				exhaustedReset = bucket.ResetAt.UTC()
+			}
+		} else if bucket.PercentUsed != nil {
+			hasUsage = true
+		}
+		if bucket.ResetAt != nil && bucket.ResetAt.After(obs) && bucket.ResetAt.After(fallbackReset) {
+			fallbackReset = bucket.ResetAt.UTC()
+		}
+	}
+	if newestObserved.IsZero() || !hasUsage {
+		return "", time.Time{}, time.Time{}
+	}
+	if exhausted {
+		resetAt := exhaustedReset
+		if resetAt.IsZero() {
+			resetAt = fallbackReset
+		}
+		return "exhausted", resetAt, newestObserved
+	}
+	return "available", time.Time{}, newestObserved
 }
 
 func (u *ProviderUsage) ObserveBilling(backend, billing string) {
@@ -479,6 +646,7 @@ func (u *ProviderUsage) observeAccountLocked(backend, accountID, label string) {
 		(accountID == "" && label == "")
 	if switched {
 		delete(u.windows, backend)
+		delete(u.availability, backend)
 	}
 	if label == "" {
 		delete(u.accountLabels, backend)

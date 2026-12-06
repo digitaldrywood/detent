@@ -18,9 +18,8 @@ import (
 )
 
 type providerReportProbes struct {
-	models          func(context.Context, workflowconfig.AgentBackend) ([]runner.AgentModel, error)
-	account         func(context.Context, workflowconfig.AgentBackend) (runner.AgentAccountInfo, error)
-	refreshCapacity func(context.Context, workflowconfig.AgentBackend, *runner.ProviderUsage, time.Time)
+	models  func(context.Context, workflowconfig.AgentBackend) ([]runner.AgentModel, error)
+	account func(context.Context, workflowconfig.AgentBackend) (runner.AgentAccountInfo, error)
 }
 
 func runnerProviderReports(ctx context.Context, configuration func() globalconfig.Config, account string, now func() time.Time, models func(context.Context, workflowconfig.AgentBackend) ([]runner.AgentModel, error), billing func(context.Context, workflowconfig.AgentBackend) (string, error), usage ...*runner.ProviderUsage) func() ([]providercapacity.Report, error) {
@@ -71,9 +70,9 @@ func runnerProviderReportsWithProbes(ctx context.Context, configuration func() g
 					})
 				}
 			}
-			triggerProviderCapacityRefresh(ctx, reports, backends, probes.refreshCapacity, usage, now().UTC())
+			observedAt := now().UTC()
 			reports = withProviderAccount(ctx, reports, backends, probes.account, usage)
-			reports = withProviderUsage(reports, usage)
+			reports = withProviderUsageAt(reports, usage, observedAt)
 			return reports, providercapacity.Validate(reports)
 		}
 		var reports []providercapacity.Report
@@ -130,9 +129,9 @@ func runnerProviderReportsWithProbes(ctx context.Context, configuration func() g
 		if len(reports) == 0 && len(catalogErrors) > 0 {
 			return nil, fmt.Errorf("%w: %w", providercapacity.ErrCatalogUnavailable, errors.Join(catalogErrors...))
 		}
-		triggerProviderCapacityRefresh(ctx, reports, backends, probes.refreshCapacity, usage, now().UTC())
+		observedAt := now().UTC()
 		reports = withProviderAccount(ctx, reports, backends, probes.account, usage)
-		reports = withProviderUsage(reports, usage)
+		reports = withProviderUsageAt(reports, usage, observedAt)
 		return reports, providercapacity.Validate(reports)
 	}
 }
@@ -209,6 +208,10 @@ func runnerProviderModels(ctx context.Context, cfg workflowconfig.AgentBackend) 
 }
 
 func withProviderUsage(reports []providercapacity.Report, usage []*runner.ProviderUsage) []providercapacity.Report {
+	return withProviderUsageAt(reports, usage, time.Time{})
+}
+
+func withProviderUsageAt(reports []providercapacity.Report, usage []*runner.ProviderUsage, observedAt time.Time) []providercapacity.Report {
 	for i := range reports {
 		if len(usage) > 0 && usage[0] != nil {
 			snap := usage[0].Snapshot(reports[i].Backend)
@@ -217,9 +220,13 @@ func withProviderUsage(reports []providercapacity.Report, usage []*runner.Provid
 				if snap.AccountLabel == "" {
 					reports[i].AccountLabel = ""
 					reports[i].UsageWindows = nil
+					reports[i].Availability = "unknown"
+					reports[i].ResetAt = time.Time{}
 				} else {
 					if reports[i].AccountLabel != snap.AccountLabel {
 						reports[i].UsageWindows = nil
+						reports[i].Availability = "unknown"
+						reports[i].ResetAt = time.Time{}
 					}
 					reports[i].AccountLabel = snap.AccountLabel
 				}
@@ -228,6 +235,21 @@ func withProviderUsage(reports []providercapacity.Report, usage []*runner.Provid
 			}
 			if len(snap.Windows) > 0 {
 				reports[i].UsageWindows = mergeUsageWindows(reports[i].UsageWindows, snap.Windows)
+			}
+			if snap.Availability != "" {
+				stale := !observedAt.IsZero() && !snap.StatusObservedAt.IsZero() && observedAt.Sub(snap.StatusObservedAt) > providerAvailabilityMaxAge
+				expiredReset := snap.Availability == "exhausted" && !snap.ResetAt.IsZero() && !snap.ResetAt.After(reports[i].ObservedAt)
+				if stale || expiredReset {
+					reports[i].Availability = "unknown"
+					reports[i].ResetAt = time.Time{}
+				} else {
+					reports[i].Availability = snap.Availability
+					if !snap.ResetAt.IsZero() && snap.ResetAt.After(reports[i].ObservedAt) {
+						reports[i].ResetAt = snap.ResetAt
+					} else {
+						reports[i].ResetAt = time.Time{}
+					}
+				}
 			}
 		}
 		reports[i].Billing = reports[i].BillingBasis()
@@ -268,32 +290,6 @@ func runnerProviderAccountInfo(ctx context.Context, cfg workflowconfig.AgentBack
 		return runner.AgentAccountInfo{Billing: billing}, err
 	}
 	return runner.AgentAccountInfo{Billing: "unknown"}, nil
-}
-
-func runnerProviderCapacityRefresh(ctx context.Context, cfg workflowconfig.AgentBackend, usage *runner.ProviderUsage, now time.Time) {
-	if usage == nil || cfg.Disabled {
-		return
-	}
-	backend, err := buildAgentBackend(cfg)
-	if err != nil {
-		return
-	}
-	usage.RefreshProviderAsync(ctx, cfg, backend, now)
-}
-
-func triggerProviderCapacityRefresh(ctx context.Context, reports []providercapacity.Report, backends []workflowconfig.AgentBackend, refresh func(context.Context, workflowconfig.AgentBackend, *runner.ProviderUsage, time.Time), usage []*runner.ProviderUsage, now time.Time) {
-	if refresh == nil || len(usage) == 0 || usage[0] == nil {
-		return
-	}
-	for _, report := range reports {
-		for _, backend := range backends {
-			if backend.ID != report.Backend || backend.Disabled {
-				continue
-			}
-			refresh(ctx, backend, usage[0], now)
-			break
-		}
-	}
 }
 
 func withProviderAccount(ctx context.Context, reports []providercapacity.Report, backends []workflowconfig.AgentBackend, account func(context.Context, workflowconfig.AgentBackend) (runner.AgentAccountInfo, error), usage []*runner.ProviderUsage) []providercapacity.Report {
