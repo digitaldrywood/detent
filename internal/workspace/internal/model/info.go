@@ -1,11 +1,36 @@
 package model
 
-import "errors"
+import (
+	"errors"
+	"strings"
+)
 
 var (
 	ErrMissingWorkspace       = errors.New("workspace missing")
 	ErrMergeResolutionInvalid = errors.New("merge resolution is invalid")
 )
+
+type MergePrepareStatus string
+
+const (
+	MergePrepareStatusClean    MergePrepareStatus = "clean"
+	MergePrepareStatusConflict MergePrepareStatus = "conflict"
+	MergePrepareStatusDirty    MergePrepareStatus = "dirty"
+)
+
+const (
+	WorktreeReworkBasePrefix = "refs/worktree/detent-rework-base/"
+	WorktreeReworkDefaultRef = WorktreeReworkBasePrefix + "default"
+	WorktreeReworkPendingRef = WorktreeReworkBasePrefix + "pending"
+)
+
+func WorktreeReworkBranchRef(branch string) string {
+	branch = strings.TrimSpace(branch)
+	if branch == "" {
+		return WorktreeReworkDefaultRef
+	}
+	return WorktreeReworkBasePrefix + "refs/heads/" + branch
+}
 
 type DeliverableState struct {
 	CommitsAhead       int
