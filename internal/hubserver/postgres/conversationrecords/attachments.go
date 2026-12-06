@@ -238,6 +238,50 @@ func HasConversationAttachmentReclaimLease(ctx context.Context, tx pgcore.Transa
 	return held, pgcore.MapError(ctx, err)
 }
 
+func StageConversationAttachmentArchive(ctx context.Context, tx pgcore.Transaction, host AttachmentHost, ref attachment.ArchiveReference, stageID string, now time.Time) (artifactstore.ArchiveOwner, bool, error) {
+	if stageID == "" || now.IsZero() || ref.Validate(string(tx.Organization)) != nil {
+		return artifactstore.ArchiveOwner{}, false, corestore.ErrInvalidPage
+	}
+	if err := host.LockArchiveAccounting(ctx); err != nil {
+		return artifactstore.ArchiveOwner{}, false, err
+	}
+	var archiveID string
+	var stored attachment.ArchiveReference
+	var reclaiming, hasAttachment bool
+	err := tx.DB.QueryRow(ctx, `SELECT a.id,a.object_key,a.sha256,a.compressed_size,a.uncompressed_size,a.codec,a.schema_version,a.kind,a.retention,a.binding_id,a.customer_owned,
+		EXISTS(SELECT 1 FROM archive_object_owners o WHERE o.organization_id=a.organization_id AND o.archive_id=a.id AND o.owner_kind='conversation-attachment-reclaim'),
+		EXISTS(SELECT 1 FROM archive_object_owners o WHERE o.organization_id=a.organization_id AND o.archive_id=a.id AND o.owner_kind='conversation-attachment')
+		FROM archive_objects a WHERE a.organization_id=$1 AND a.object_key=$2 AND a.sha256=$3 FOR UPDATE OF a`,
+		tx.Organization, ref.Key, ref.SHA256).Scan(
+		&archiveID, &stored.Key, &stored.SHA256, &stored.CompressedSize, &stored.UncompressedSize, &stored.Codec, &stored.SchemaVersion, &stored.Kind, &stored.Retention, &stored.BindingID, &stored.CustomerOwned, &reclaiming, &hasAttachment)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return artifactstore.ArchiveOwner{}, false, nil
+	}
+	if err != nil {
+		return artifactstore.ArchiveOwner{}, false, pgcore.MapError(ctx, err)
+	}
+	if stored != ref {
+		return artifactstore.ArchiveOwner{}, false, corestore.ErrUniqueViolation
+	}
+	if reclaiming {
+		return artifactstore.ArchiveOwner{}, false, corestore.ErrRevisionConflict
+	}
+	if !hasAttachment {
+		return artifactstore.ArchiveOwner{}, false, nil
+	}
+	stage := artifactstore.ArchiveOwner{
+		OrganizationID: tx.Organization,
+		ArchiveID:      archiveID,
+		Kind:           "conversation-publication",
+		ID:             stageID + "/" + archiveID,
+		CreatedAt:      now,
+	}
+	if err := host.AddArchiveOwner(ctx, stage); err != nil {
+		return artifactstore.ArchiveOwner{}, false, err
+	}
+	return stage, true, nil
+}
+
 func RequireConversationStagingOwner(ctx context.Context, tx pgcore.Transaction, host AttachmentHost, owner artifactstore.ArchiveOwner) error {
 	if err := tx.CheckOrganization(owner.OrganizationID); err != nil {
 		return err

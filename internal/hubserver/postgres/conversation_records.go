@@ -298,6 +298,10 @@ func (s *session) PlanDeletedConversationAttachmentReclaim(ctx context.Context, 
 	return conversationrecords.PlanDeletedConversationAttachmentReclaim(ctx, s.transactionHandle(), s, project, conversationID, id, now)
 }
 
+func (s *session) StageConversationAttachmentArchive(ctx context.Context, ref attachment.ArchiveReference, stageID string, now time.Time) (artifactstore.ArchiveOwner, bool, error) {
+	return conversationrecords.StageConversationAttachmentArchive(ctx, s.transactionHandle(), s, ref, stageID, now)
+}
+
 func (s *session) RequireConversationStagingOwner(ctx context.Context, owner artifactstore.ArchiveOwner) error {
 	return conversationrecords.RequireConversationStagingOwner(ctx, s.transactionHandle(), s, owner)
 }

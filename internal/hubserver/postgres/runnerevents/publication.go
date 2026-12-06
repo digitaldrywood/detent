@@ -359,6 +359,27 @@ var _ leasestore.Writer = (*Session)(nil)
 var _ leasestore.ClaimFactsWriter = (*Session)(nil)
 var _ leasestore.ChecklistChangesWriter = (*Session)(nil)
 
+func (f *Session) StageConversationAttachmentArchive(ctx context.Context, ref attachment.ArchiveReference, stageID string, now time.Time) (artifactstore.ArchiveOwner, bool, error) {
+	if err := f.Flush(ctx); err != nil {
+		return artifactstore.ArchiveOwner{}, false, err
+	}
+	return f.Writer.StageConversationAttachmentArchive(ctx, ref, stageID, now)
+}
+
+func (f *Session) RequireConversationStagingOwner(ctx context.Context, owner artifactstore.ArchiveOwner) error {
+	if err := f.Flush(ctx); err != nil {
+		return err
+	}
+	return f.Writer.RequireConversationStagingOwner(ctx, owner)
+}
+
+func (f *Session) ReleaseConversationPublicationOwner(ctx context.Context, owner artifactstore.ArchiveOwner) error {
+	if err := f.Flush(ctx); err != nil {
+		return err
+	}
+	return f.Writer.ReleaseConversationPublicationOwner(ctx, owner)
+}
+
 func (f *Session) ArchiveObjectByReference(ctx context.Context, reference attachment.ArchiveReference) (artifactstore.ArchiveObject, error) {
 	if err := f.Flush(ctx); err != nil {
 		return artifactstore.ArchiveObject{}, err

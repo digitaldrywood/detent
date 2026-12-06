@@ -1,6 +1,7 @@
 package executionrecords_test
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -448,7 +449,9 @@ func TestRunnerEventRegisterArchiveObjectReclaimFence(t *testing.T) {
 			pgstoretest.SeedLeaseFamily(t, repository, org)
 			pgstoretest.SeedRunnerIdentity(t, repository, org, "runner_shared", "machine_1", now, true)
 			lease := pgstoretest.ClaimLease(t, repository, org, pgstoretest.LeaseClaim(1))
-			ref, err := pgstoretest.NewHistoryObjects().StoreDetail(ctx, string(org), []byte(`{"reclaim":"fenced"}`))
+			objects := pgstoretest.NewHistoryObjects()
+			payload := []byte(`{"reclaim":"fenced"}`)
+			ref, err := objects.StoreDetail(ctx, string(org), payload)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -468,9 +471,19 @@ func TestRunnerEventRegisterArchiveObjectReclaimFence(t *testing.T) {
 			if !errors.Is(err, corestore.ErrRevisionConflict) {
 				t.Fatalf("runner event register during reclaim=%v, want %v", err, corestore.ErrRevisionConflict)
 			}
+			objects.Mu.Lock()
+			delete(objects.Objects, ref.Key)
+			objects.Mu.Unlock()
+			if _, err := objects.ReadDetail(ctx, string(org), ref); err == nil {
+				t.Fatal("physically deleted object remained readable")
+			}
 			if err := repository.WriteTenant(ctx, org, corestore.Serving, func(w tenantstore.Writer) error {
 				return w.RemoveArchiveOwner(ctx, artifactstore.ArchiveOwner{OrganizationID: org, ArchiveID: archiveID, Kind: "conversation-attachment-reclaim", ID: "att_reclaim_fence"})
 			}); err != nil {
+				t.Fatal(err)
+			}
+			ref, err = objects.StoreDetail(ctx, string(org), payload)
+			if err != nil {
 				t.Fatal(err)
 			}
 			if err := repository.WriteRunnerEventCommand(ctx, org, "runner_shared", "runner_shared", eventstore.RunCommand{Project: "prj_1", WorkItem: "wi_1", LeaseID: lease.LeaseID}, func(ctx context.Context, w tenantstore.Writer) error {
@@ -478,6 +491,22 @@ func TestRunnerEventRegisterArchiveObjectReclaimFence(t *testing.T) {
 				return err
 			}); err != nil {
 				t.Fatalf("runner event register after reclaim cleared=%v", err)
+			}
+			if err := repository.ReadTenant(ctx, org, corestore.Serving, func(r tenantstore.Reader) error {
+				stored, err := r.ArchiveObjectByReference(ctx, ref)
+				if err != nil {
+					return err
+				}
+				got, err := objects.ReadDetail(ctx, string(org), stored.Reference)
+				if err != nil {
+					return err
+				}
+				if !bytes.Equal(got, payload) {
+					return fmt.Errorf("committed bytes = %q; want %q", got, payload)
+				}
+				return nil
+			}); err != nil {
+				t.Fatalf("read committed runner event bytes: %v", err)
 			}
 		})
 	}

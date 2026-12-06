@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/artifact"
@@ -181,7 +182,10 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 	if store == nil {
 		return nil, hubcontent.ErrContentStorageUnconfigured
 	}
-	store = hubrecords.RunEventDetailStore{DetailStore: store}
+	baseStore := hubrecords.RunEventDetailStore{DetailStore: store}
+	stagedStore := newRunEventStagedDetailStore(baseStore, s.config.TenantRepository, scope.Organization, s.config.Clock)
+	defer stagedStore.release(ctx)
+	store = stagedStore
 	requestHash, err := hubapi.CommandHash(request)
 	if err != nil {
 		return nil, err
@@ -192,6 +196,7 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 		actorID = scope.Actor().PrincipalID
 	}
 	content := eventstore.NewContent(store)
+	baseContent := eventstore.NewContent(baseStore)
 	contentRefs := map[string]attachment.ArchiveReference{}
 
 	events := append(append([]tracker.NativeRunEvent{}, request.PriorEvents...), request)
@@ -894,6 +899,9 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 		if err := w.LockArchiveAccounting(ctx); err != nil {
 			return err
 		}
+		if err := stagedStore.require(ctx, w); err != nil {
+			return err
+		}
 		for _, event := range prepared {
 			if event.completion != nil {
 				if err := w.LockArchiveAccounting(ctx); err != nil {
@@ -1072,7 +1080,7 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 				return err
 			}
 			delete(contentRefs, receipt.PayloadObjectKey)
-			updatedReceipt, err := content.PrepareReceipt(ctx, eventstore.Receipt{
+			updatedReceipt, err := baseContent.PrepareReceipt(ctx, eventstore.Receipt{
 				OrganizationID: scope.Organization, ActorID: actorID, Operation: operation,
 				CommandKey: request.IdempotencyKey, RequestHash: requestHash, CreatedAt: s.config.Clock().UTC(),
 			}, encoded)
@@ -1113,7 +1121,7 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 			if !usage.Allowed {
 				return &hostedplans.LimitError{Resource: "collaboration_bytes", Allowance: limit, Consumption: usage.Used}
 			}
-			return nil
+			return stagedStore.releaseInTx(ctx, w)
 		}
 		for _, key := range keys {
 			object, err := w.ArchiveObjectByReference(ctx, contentRefs[key])
@@ -1131,7 +1139,7 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 				return &hostedplans.LimitError{Resource: "collaboration_bytes", Allowance: limit, Consumption: usage.Used}
 			}
 		}
-		return nil
+		return stagedStore.releaseInTx(ctx, w)
 	})
 	if err != nil {
 		return nil, err
@@ -1140,8 +1148,9 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 		if err := s.reconcileNativeRunEventReplay(ctx, scope, item, events, replay); err != nil {
 			return nil, err
 		}
-		return content.Receipt(ctx, replay)
+		return baseContent.Receipt(ctx, replay)
 	}
+	stagedStore.markCommitted()
 	s.signalNativeDispatch(scope)
 	return response, nil
 }
@@ -1340,6 +1349,127 @@ func (s *Service) reconcileNativeRunEventReplay(ctx context.Context, scope hubsc
 		}
 		for _, ref := range refs {
 			if _, err := w.RegisterArchiveObject(ctx, artifactstore.ArchiveObject{OrganizationID: scope.Organization, ID: "archive_" + ref.SHA256, Reference: ref, CreatedAt: receipt.CreatedAt}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+type runEventStagedDetailStore struct {
+	attachment.DetailStore
+	repo        tenantstore.Repository
+	org         tracker.OrganizationID
+	now         func() time.Time
+	stageID     string
+	stagedByKey map[string]artifactstore.ArchiveOwner
+	staged      []artifactstore.ArchiveOwner
+	committed   bool
+}
+
+func newRunEventStagedDetailStore(base attachment.DetailStore, repo tenantstore.Repository, org tracker.OrganizationID, now func() time.Time) *runEventStagedDetailStore {
+	return &runEventStagedDetailStore{
+		DetailStore: base,
+		repo:        repo,
+		org:         org,
+		now:         now,
+		stagedByKey: map[string]artifactstore.ArchiveOwner{},
+	}
+}
+
+func (s *runEventStagedDetailStore) StoreDetail(ctx context.Context, organization string, raw []byte) (attachment.ArchiveReference, error) {
+	if s.repo != nil && tracker.OrganizationID(organization) == s.org {
+		expected, _, err := attachment.PrepareArchive(organization, 1, bytes.NewReader(raw))
+		if err != nil {
+			return attachment.ArchiveReference{}, err
+		}
+		if _, already := s.stagedByKey[expected.Key]; !already {
+			var present bool
+			err := s.repo.ReadTenant(ctx, s.org, corestore.Serving, func(r tenantstore.Reader) error {
+				_, err := r.ArchiveObjectByReference(ctx, expected)
+				if errors.Is(err, corestore.ErrNotFound) {
+					return nil
+				}
+				if err == nil {
+					present = true
+				}
+				return err
+			})
+			if err != nil {
+				return attachment.ArchiveReference{}, err
+			}
+			if present {
+				if s.stageID == "" {
+					s.stageID = hubapi.NewID("runpub")
+				}
+				at := time.Now().UTC().Truncate(time.Microsecond)
+				if s.now != nil {
+					at = s.now().UTC().Truncate(time.Microsecond)
+				}
+				var stagedOwner artifactstore.ArchiveOwner
+				var staged bool
+				if err := s.repo.WriteTenant(ctx, s.org, corestore.Serving, func(w tenantstore.Writer) error {
+					var err error
+					stagedOwner, staged, err = w.StageConversationAttachmentArchive(ctx, expected, s.stageID, at)
+					return err
+				}); err != nil {
+					return attachment.ArchiveReference{}, err
+				}
+				if staged {
+					s.stagedByKey[expected.Key] = stagedOwner
+					s.staged = append(s.staged, stagedOwner)
+				}
+			}
+		}
+	}
+	return s.DetailStore.StoreDetail(ctx, organization, raw)
+}
+
+func (s *runEventStagedDetailStore) sortedStaged() []artifactstore.ArchiveOwner {
+	stages := slices.Clone(s.staged)
+	slices.SortFunc(stages, func(a, b artifactstore.ArchiveOwner) int {
+		if a.ArchiveID != b.ArchiveID {
+			return strings.Compare(a.ArchiveID, b.ArchiveID)
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+	return stages
+}
+
+func (s *runEventStagedDetailStore) require(ctx context.Context, w tenantstore.Writer) error {
+	for _, stage := range s.sortedStaged() {
+		if err := w.RequireConversationStagingOwner(ctx, stage); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *runEventStagedDetailStore) releaseInTx(ctx context.Context, w tenantstore.Writer) error {
+	for _, stage := range s.sortedStaged() {
+		if err := w.ReleaseConversationPublicationOwner(ctx, stage); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *runEventStagedDetailStore) markCommitted() {
+	s.committed = true
+	s.staged = nil
+}
+
+func (s *runEventStagedDetailStore) release(ctx context.Context) {
+	if s == nil || s.committed || len(s.staged) == 0 || s.repo == nil {
+		return
+	}
+	stages := s.sortedStaged()
+	s.staged = nil
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), hubapi.DefaultCleanupBudget)
+	defer cancel()
+	_ = s.repo.WriteTenant(cleanupCtx, s.org, corestore.Serving, func(w tenantstore.Writer) error {
+		for _, stage := range stages {
+			if err := w.ReleaseConversationPublicationOwner(cleanupCtx, stage); err != nil {
 				return err
 			}
 		}

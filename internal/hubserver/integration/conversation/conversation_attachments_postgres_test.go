@@ -32,14 +32,19 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/conversationstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventbroker"
+	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubauth"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubtest"
 	"github.com/digitaldrywood/detent/internal/hubserver/integration/hubfixture"
+	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/policystore"
 	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -1160,6 +1165,7 @@ func TestConversationAttachmentPostgresReclaim(t *testing.T) {
 	objects := &conversationContentFixture{}
 	h := hubfixture.Open(t, hubfixture.Config{
 		Clock:        clock,
+		RunDetails:   conversationRunDetailsAdapter{base: objects},
 		Conversation: &conversations.ConversationConfig{Enabled: true, ControlQueueSize: 100, ArchiveContents: objects},
 	})
 	repository, admin := h.Repository, h.Admin
@@ -2263,6 +2269,277 @@ func TestConversationAttachmentPostgresReclaim(t *testing.T) {
 	if collab, _ := readCharges(t, fixtures[1].org); collab != boundedCollabBefore {
 		t.Fatalf("charge after second bounded tick reclaim = %d; want %d", collab, boundedCollabBefore)
 	}
+
+	// Runner event prepared with bytes matching a deleted legacy plain-key attachment survives an intervening sweep and remains readable through its committed reference.
+	runSeedNow := clock().UTC().Truncate(time.Microsecond)
+	runSeedExpires := runSeedNow.Add(time.Hour)
+	runPolicy := hubfixture.Policy().WithID()
+	preparedPolicy, err := eventstore.NewContent(h.Service.RunDetailStore()).PrepareProjectPolicy(t.Context(), fixtures[1].org, runPolicy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preparedPolicy.ProjectID = fixtures[1].project
+	preparedPolicy.ApprovedAt, preparedPolicy.ApprovedBy = runSeedNow, hubfixture.AdminCredentialID
+	type seededRunner struct {
+		token        string
+		runnerID     string
+		machineID    tracker.MachineID
+		sessionID    string
+		itemID       tracker.NativeWorkItemID
+		leaseID      tracker.LeaseID
+		fencingToken tracker.FencingToken
+	}
+	var seededRunners []seededRunner
+	if err := repository.WriteTenant(t.Context(), fixtures[1].org, corestore.Serving, func(w tenantstore.Writer) error {
+		if err := w.ApproveProjectPolicy(t.Context(), preparedPolicy, ""); err != nil {
+			return err
+		}
+		operations := []string{runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events, runnerauth.Collaborate}
+		for idx := 1; idx <= 2; idx++ {
+			suffix := fmt.Sprintf("reclaim_runner_%d", idx)
+			token, err := apikey.GenerateToken()
+			if err != nil {
+				return err
+			}
+			binding := runnerauth.NewBinding()
+			hash := apikey.HashToken(token)
+			credID := "cred_" + suffix
+			if err := w.CreateAccessCredential(t.Context(), accessstore.Credential{OrganizationID: fixtures[1].org, ID: credID, Name: "Runner " + suffix, Hash: hash, Fingerprint: hubapi.TokenFingerprint(hash), Scope: "worker", NativeOnly: true, CreatedAt: runSeedNow, UpdatedAt: runSeedNow, ExpiresAt: &runSeedExpires, ProjectAccess: "selected", Kind: "service"}); err != nil {
+				return err
+			}
+			if err := w.CreateAccessTokenGrant(t.Context(), accessstore.TokenGrant{OrganizationID: fixtures[1].org, TokenID: credID, ProjectID: fixtures[1].project}); err != nil {
+				return err
+			}
+			enrollID := "enroll_" + suffix
+			if err := w.CreateRunnerEnrollment(t.Context(), runnerstore.Enrollment{OrganizationID: fixtures[1].org, ID: enrollID, RunnerID: binding.RunnerID, MachineID: binding.MachineID, TokenHash: apikey.HashToken("tok_" + enrollID), Scope: "projects", ProjectIDs: []tracker.ProjectID{fixtures[1].project}, Operations: operations, CreatedAt: runSeedNow, ExpiresAt: runSeedExpires, CreatedBy: hubfixture.AdminCredentialID}); err != nil {
+				return err
+			}
+			if err := w.RedeemRunnerEnrollment(t.Context(), enrollID, binding.RunnerID, binding.MachineID, runSeedNow); err != nil {
+				return err
+			}
+			if err := w.RegisterMachine(t.Context(), leasestore.Machine{OrganizationID: fixtures[1].org, ID: string(binding.MachineID), Hostname: "example", Capacity: 1, Version: "example"}); err != nil {
+				return err
+			}
+			if err := w.CreateRunnerIdentity(t.Context(), runnerstore.Identity{OrganizationID: fixtures[1].org, RunnerID: binding.RunnerID, MachineID: binding.MachineID, TokenID: credID, EnrollmentID: enrollID, Scope: "projects", State: "active", DisplayName: "Runner " + suffix, Operations: operations, CapacityLimit: 1, ReportedCapacity: 1, ProjectIDs: []tracker.ProjectID{fixtures[1].project}, CreatedAt: runSeedNow, ExpiresAt: runSeedExpires, LastHeartbeatAt: runSeedNow}); err != nil {
+				return err
+			}
+			state := "Todo"
+			itemID := tracker.NativeWorkItemID("wi_" + suffix)
+			item, err := w.CreateWorkItem(t.Context(), corestore.WorkItem{OrganizationID: fixtures[1].org, ProjectID: fixtures[1].project, NativeID: itemID, Number: int64(100 + idx), Title: "Example " + suffix, WorkflowStateName: &state, CreatedAt: runSeedNow})
+			if err != nil {
+				return err
+			}
+			itemRaw, err := json.Marshal(tracker.NativeIssue{NativeReference: tracker.NativeReference{OrganizationID: fixtures[1].org, ProjectID: fixtures[1].project, WorkItemID: item.NativeID, Number: int(item.Number), Revision: tracker.Revision(item.Revision)}, Title: item.Title, State: "Todo"})
+			if err != nil {
+				return err
+			}
+			itemVersion, err := eventstore.NewContent(h.Service.RunDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: fixtures[1].org, ProjectID: fixtures[1].project, WorkItemID: item.NativeID, RecordID: string(item.NativeID), Revision: item.Revision}, itemRaw)
+			if err != nil {
+				return err
+			}
+			if _, err := w.CreateCollaborationVersion(t.Context(), itemVersion); err != nil {
+				return err
+			}
+			lease, err := w.Claim(t.Context(), leasestore.Claim{IssueID: item.ID, ExpectedRevision: item.Revision, MachineID: string(binding.MachineID), SessionID: "exec_" + suffix, LeaseID: hubapi.NewID("lease"), TTL: time.Hour})
+			if err != nil {
+				return err
+			}
+			if err := w.AssignRunnerLease(t.Context(), runnerstore.LeaseAssignment{OrganizationID: fixtures[1].org, LeaseID: lease.LeaseID, RunnerID: binding.RunnerID, AssignedAt: runSeedNow}); err != nil {
+				return err
+			}
+			if err := w.BindLeasePolicy(t.Context(), policystore.LeasePolicy{OrganizationID: fixtures[1].org, ProjectID: fixtures[1].project, LeaseID: tracker.LeaseID(lease.LeaseID), PolicyID: runPolicy.ID, BoundAt: runSeedNow, Selector: &runPolicy.Requirements}); err != nil {
+				return err
+			}
+			seededRunners = append(seededRunners, seededRunner{
+				token:        token,
+				runnerID:     binding.RunnerID,
+				machineID:    binding.MachineID,
+				sessionID:    lease.SessionID,
+				itemID:       item.NativeID,
+				leaseID:      tracker.LeaseID(lease.LeaseID),
+				fencingToken: tracker.FencingToken(lease.FencingToken),
+			})
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	overlapRunData := tracker.NativeRunData{
+		RunID:        hubapi.NewID("run"),
+		AttemptID:    hubapi.NewID("attempt"),
+		RunnerID:     seededRunners[0].runnerID,
+		MachineID:    seededRunners[0].machineID,
+		SessionID:    seededRunners[0].sessionID,
+		Sequence:     1,
+		LeaseID:      seededRunners[0].leaseID,
+		FencingToken: seededRunners[0].fencingToken,
+		PolicyID:     runPolicy.ID,
+		Identity:     &tracker.NativeExecutionIdentity{Role: "code", Backend: "example-backend", Model: "example-model"},
+	}
+	overlapRunBytes, err := json.Marshal(overlapRunData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	overlapLegacyUpload, overlapLegacyObj := seedLegacyPlainKeyAttachment(t, fixtures[1], fixtures[1].other, "runner-event-overlap.json", "application/json", overlapRunBytes)
+	hubfixture.RequireStatus(t, h.Request(t, http.MethodDelete, overlapLegacyUpload.URL, h.AdminToken(), nil), http.StatusNoContent)
+	var overlapSweepRan bool
+	var overlapSweepCount int
+	var overlapSweepErr error
+	objects.setAfterPublish(func(key string) {
+		if key != overlapLegacyObj.Reference.Key || overlapSweepRan {
+			return
+		}
+		overlapSweepRan = true
+		overlapSweepCount, overlapSweepErr = sweeper1.SweepAttachments(t.Context())
+	})
+	overlapEvent := tracker.NativeRunEvent{
+		Mutation:      tracker.Mutation{IdempotencyKey: "run-overlap-1"},
+		Type:          "run.started",
+		SchemaVersion: 1,
+		OccurredAt:    clock().UTC(),
+		Data:          overlapRunData,
+	}
+	overlapPath := fmt.Sprintf("%s/work-items/%s/events", fixtures[1].base, seededRunners[0].itemID)
+	overlapResp := h.Request(t, http.MethodPost, overlapPath, seededRunners[0].token, overlapEvent)
+	objects.setAfterPublish(nil)
+	hubfixture.RequireStatus(t, overlapResp, http.StatusOK)
+	if !overlapSweepRan {
+		t.Fatal("expected intervening attachment sweep to run after runner-event StoreDetail")
+	}
+	if overlapSweepErr != nil || overlapSweepCount != 0 {
+		t.Fatalf("intervening sweep during runner-event publication = %d, %v; want 0, nil", overlapSweepCount, overlapSweepErr)
+	}
+	var leftoverRunStages int
+	if err := admin.QueryRowContext(t.Context(), `SELECT count(*) FROM archive_object_owners WHERE organization_id=$1 AND owner_kind='conversation-publication'`, fixtures[1].org).Scan(&leftoverRunStages); err != nil {
+		t.Fatal(err)
+	}
+	if leftoverRunStages != 0 {
+		t.Fatalf("leftover conversation-publication owners after runner-event commit = %d; want 0", leftoverRunStages)
+	}
+	if swept, err := sweeper1.SweepAttachments(t.Context()); err != nil || swept != 0 {
+		t.Fatalf("post-commit sweep for runner-referenced legacy blob = %d, %v; want 0, nil", swept, err)
+	}
+	var committedPayloadKey string
+	if err := repository.ReadTenant(t.Context(), fixtures[1].org, corestore.Serving, func(r tenantstore.Reader) error {
+		attempt, err := r.Attempt(t.Context(), overlapRunData.AttemptID)
+		if err != nil {
+			return err
+		}
+		committedPayloadKey = attempt.PayloadObjectKey
+		obj, err := r.ArchiveObjectByReference(t.Context(), overlapLegacyObj.Reference)
+		if err != nil {
+			return err
+		}
+		stored, err := h.Service.RunDetailStore().ReadDetail(t.Context(), string(fixtures[1].org), obj.Reference)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(stored, overlapRunBytes) {
+			return fmt.Errorf("committed runner event bytes = %q; want %q", stored, overlapRunBytes)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("read committed runner event bytes: %v", err)
+	}
+	if committedPayloadKey != overlapLegacyObj.Reference.Key {
+		t.Fatalf("committed payload key = %q; want %q", committedPayloadKey, overlapLegacyObj.Reference.Key)
+	}
+
+	// Runner event overlapping an in-flight legacy attachment deletion is rejected while reclaim holds the fence, then succeeds after physical deletion and remains readable.
+	inflightRunData := tracker.NativeRunData{
+		RunID:        hubapi.NewID("run"),
+		AttemptID:    hubapi.NewID("attempt"),
+		RunnerID:     seededRunners[1].runnerID,
+		MachineID:    seededRunners[1].machineID,
+		SessionID:    seededRunners[1].sessionID,
+		Sequence:     1,
+		LeaseID:      seededRunners[1].leaseID,
+		FencingToken: seededRunners[1].fencingToken,
+		PolicyID:     runPolicy.ID,
+		Identity:     &tracker.NativeExecutionIdentity{Role: "code", Backend: "example-backend", Model: "example-model"},
+	}
+	inflightRunBytes, err := json.Marshal(inflightRunData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inflightLegacyUpload, inflightLegacyObj := seedLegacyPlainKeyAttachment(t, fixtures[1], fixtures[1].other, "runner-event-inflight.json", "application/json", inflightRunBytes)
+	hubfixture.RequireStatus(t, h.Request(t, http.MethodDelete, inflightLegacyUpload.URL, h.AdminToken(), nil), http.StatusNoContent)
+	inflightDelayed := &delayedDeleteContents{
+		base:    objects,
+		started: make(chan struct{}),
+		resume:  make(chan struct{}),
+		done:    make(chan struct{}),
+	}
+	inflightSweeper := newConversationSweeperWithContents(repository, fixtures[1].org, clock, inflightDelayed)
+	var inflightSwept int
+	var inflightSweepErr error
+	inflightDone := make(chan struct{})
+	go func() {
+		defer close(inflightDone)
+		inflightSwept, inflightSweepErr = inflightSweeper.SweepAttachments(t.Context())
+	}()
+	t.Cleanup(func() {
+		select {
+		case <-inflightDelayed.resume:
+		default:
+			close(inflightDelayed.resume)
+		}
+		<-inflightDone
+	})
+	<-inflightDelayed.started
+	inflightEvent := tracker.NativeRunEvent{
+		Mutation:      tracker.Mutation{IdempotencyKey: "run-inflight-1"},
+		Type:          "run.started",
+		SchemaVersion: 1,
+		OccurredAt:    clock().UTC(),
+		Data:          inflightRunData,
+	}
+	inflightPath := fmt.Sprintf("%s/work-items/%s/events", fixtures[1].base, seededRunners[1].itemID)
+	hubfixture.RequireStatus(t, h.Request(t, http.MethodPost, inflightPath, seededRunners[1].token, inflightEvent), http.StatusConflict)
+	close(inflightDelayed.resume)
+	<-inflightDone
+	if inflightSweepErr != nil || inflightSwept != 1 {
+		t.Fatalf("inflight reclaim sweep = %d, %v; want 1, nil", inflightSwept, inflightSweepErr)
+	}
+	if _, err := objects.ReadContent(t.Context(), string(fixtures[1].org), inflightLegacyObj.Reference); err == nil {
+		t.Fatal("reclaimed legacy blob remained readable after physical deletion")
+	}
+	hubfixture.RequireStatus(t, h.Request(t, http.MethodPost, inflightPath, seededRunners[1].token, inflightEvent), http.StatusOK)
+	if err := repository.ReadTenant(t.Context(), fixtures[1].org, corestore.Serving, func(r tenantstore.Reader) error {
+		attempt, err := r.Attempt(t.Context(), inflightRunData.AttemptID)
+		if err != nil {
+			return err
+		}
+		if attempt.PayloadObjectKey != inflightLegacyObj.Reference.Key {
+			return fmt.Errorf("retried payload key = %q; want %q", attempt.PayloadObjectKey, inflightLegacyObj.Reference.Key)
+		}
+		obj, err := r.ArchiveObjectByReference(t.Context(), inflightLegacyObj.Reference)
+		if err != nil {
+			return err
+		}
+		stored, err := h.Service.RunDetailStore().ReadDetail(t.Context(), string(fixtures[1].org), obj.Reference)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(stored, inflightRunBytes) {
+			return fmt.Errorf("retried runner event bytes = %q; want %q", stored, inflightRunBytes)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("read retried runner event bytes after reclaim: %v", err)
+	}
+}
+
+type conversationRunDetailsAdapter struct {
+	base *conversationContentFixture
+}
+
+func (a conversationRunDetailsAdapter) StoreDetail(ctx context.Context, organization string, raw []byte) (attachment.ArchiveReference, error) {
+	return a.base.PublishContent(ctx, organization, raw)
+}
+
+func (a conversationRunDetailsAdapter) ReadDetail(ctx context.Context, organization string, ref attachment.ArchiveReference) ([]byte, error) {
+	return a.base.ReadContent(ctx, organization, ref)
 }
 
 type plainOnlyContents struct {
