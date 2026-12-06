@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
-import { ProviderUsage, UsageWindowCell } from "../src/app/fleet/ProviderUsage";
+import { deduplicateProviderCapacities, ProviderUsage, UsageWindowCell } from "../src/app/fleet/ProviderUsage";
 import type { ProviderCapacity } from "../src/contracts/account";
 
 afterEach(() => {
@@ -10,7 +10,7 @@ afterEach(() => {
 
 const now = Date.parse("2026-12-04T21:00:00Z");
 
-function makeCapacity(percentUsed: number | undefined): ProviderCapacity {
+function makeCapacity(percentUsed: number | undefined, overrides: Partial<ProviderCapacity> = {}): ProviderCapacity {
   return {
     provider: "anthropic",
     backend: "claude-design",
@@ -28,6 +28,7 @@ function makeCapacity(percentUsed: number | undefined): ProviderCapacity {
         reset_at: "2026-12-09T15:00:00Z",
       },
     ],
+    ...overrides,
   };
 }
 
@@ -41,9 +42,51 @@ describe("ProviderUsage percentage formatting", () => {
     const capacity = makeCapacity(percentUsed);
     const { unmount } = render(<UsageWindowCell capacity={capacity} kind="seven_day" now={now} />);
     expect(screen.getByText(wantCell)).toBeTruthy();
+    if (percentUsed === undefined) {
+      expect(screen.queryByRole("meter")).toBeNull();
+    } else {
+      expect(screen.getByRole("meter").getAttribute("aria-valuenow")).toBe(String(Math.round(percentUsed)));
+    }
     unmount();
 
     render(<ProviderUsage capacity={capacity} now={now} />);
     expect(screen.getByText(wantDetail)).toBeTruthy();
+  });
+});
+
+describe("deduplicateProviderCapacities", () => {
+  it("keeps conflicting billing modes separate on the same provider and account", () => {
+    const subscription = makeCapacity(40, { backend: "claude", account_label: "owner@example.com", billing: "subscription" });
+    const apiKey = makeCapacity(undefined, { backend: "claude-api", account_label: "owner@example.com", billing: "api_key", usage_windows: [] });
+    const result = deduplicateProviderCapacities([subscription, apiKey]);
+    expect(result).toHaveLength(2);
+    expect(result.map((item) => item.capacity.billing).sort()).toEqual(["api_key", "subscription"]);
+  });
+
+  it("does not merge unlabeled entries when multiple labeled accounts share the same alias regardless of order", () => {
+    const first = makeCapacity(25, { backend: "claude", account_alias: "default", account_label: "one@example.com" });
+    const second = makeCapacity(50, { backend: "claude", account_alias: "default", account_label: "two@example.com" });
+    const unlabeledUpper = makeCapacity(75, { backend: "Build", account_alias: "default", account_label: undefined });
+    const unlabeledLower = makeCapacity(80, { backend: "build", account_alias: "default", account_label: undefined });
+    expect(deduplicateProviderCapacities([first, second, unlabeledUpper, unlabeledLower])).toHaveLength(4);
+    expect(deduplicateProviderCapacities([unlabeledLower, unlabeledUpper, first, second])).toHaveLength(4);
+  });
+
+  it("prefers newer observed_at (including sub-millisecond precision) over an older numeric reading", () => {
+    const staleNumeric = makeCapacity(90, {
+      backend: "claude",
+      account_alias: "default",
+      usage_windows: [{ kind: "five_hour", percent_used: 90, observed_at: "2026-12-04T20:55:00.123100Z", reset_at: "2026-12-04T21:00:00Z" }],
+    });
+    const newerUnknown = makeCapacity(undefined, {
+      backend: "claude-design",
+      account_alias: "default",
+      usage_windows: [{ kind: "five_hour", percent_used: undefined, observed_at: "2026-12-04T20:55:00.123900Z", reset_at: "2026-12-05T01:00:00Z" }],
+    });
+    const result = deduplicateProviderCapacities([staleNumeric, newerUnknown]);
+    expect(result).toHaveLength(1);
+    expect(result[0]!.capacity.backend).toBe("claude");
+    expect(result[0]!.capacity.usage_windows?.[0]?.percent_used).toBeUndefined();
+    expect(result[0]!.capacity.usage_windows?.[0]?.observed_at).toBe("2026-12-04T20:55:00.123900Z");
   });
 });
