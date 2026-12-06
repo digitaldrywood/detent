@@ -110,6 +110,9 @@ func (s *conversationContentFixture) DeleteContent(ctx context.Context, organiza
 	if s.fail {
 		return errors.New("object store unavailable")
 	}
+	if err := attachment.CheckDeleteGuard(ctx); err != nil {
+		return err
+	}
 	delete(s.content, ref.Key)
 	return nil
 }

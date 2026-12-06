@@ -24,6 +24,9 @@ func (s *Service) tenantContent(ctx context.Context, organization Organization, 
 	}
 	if request.Delete {
 		defer unlock()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		return nil, storage.Delete(ctx, request.Reference.Key)
 	}
 	if request.Write {
