@@ -1080,4 +1080,125 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 			assertServiceLogText(t, filepath.Join(filepath.Dir(errPath), name), "unrelated")
 		}
 	})
+
+	t.Run("directory replaced during pruning", func(t *testing.T) {
+		t.Parallel()
+		for _, scenario := range []string{"during remove", "between passes"} {
+			t.Run(scenario, func(t *testing.T) {
+				t.Parallel()
+				root := t.TempDir()
+				installA := filepath.Join(root, "install-a")
+				installB := filepath.Join(root, "install-b")
+				configA := filepath.Join(installA, "global.yaml")
+				configB := filepath.Join(installB, "global.yaml")
+				_, errA := service.LogPaths(service.Config{ConfigPath: configA})
+				_, errB := service.LogPaths(service.Config{ConfigPath: configB})
+
+				streamA := openServiceLogFixture(t, errA)
+				defer streamA.Close()
+				streamB := openServiceLogFixture(t, errB)
+				defer streamB.Close()
+
+				dirA := filepath.Dir(errA)
+				dirB := filepath.Dir(errB)
+				movedDirA := filepath.Join(installA, "logs-moved")
+
+				backupsB := map[string]string{
+					rotatedLogPath(errB, 4): "install-b-backup-4",
+					rotatedLogPath(errB, 6): "install-b-backup-6",
+				}
+				for path, body := range backupsB {
+					if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.WriteFile(rotatedLogPath(errA, 4), []byte("install-a-backup-4"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(rotatedLogPath(errA, 6), []byte("install-a-backup-6"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				log := serviceLog{path: errA, stream: streamA}
+				defer func() {
+					if err := log.close(); err != nil {
+						t.Fatalf("close serviceLog: %v", err)
+					}
+				}()
+
+				if scenario == "during remove" {
+					dirInfoA, err := os.Lstat(dirA)
+					if err != nil {
+						t.Fatal(err)
+					}
+					swapped := false
+					var swappedName string
+					err = log.pruneExcessLogBackupsWithHook(dirInfoA, 2, func(name string) {
+						if swapped {
+							return
+						}
+						swapped = true
+						swappedName = name
+						if err := os.Rename(dirA, movedDirA); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.Symlink(dirB, dirA); err != nil {
+							t.Fatal(err)
+						}
+					})
+					if err != nil {
+						t.Fatalf("pruneExcessLogBackupsWithHook() error = %v", err)
+					}
+					if !swapped {
+						t.Fatal("expected directory replacement hook to fire during pruning")
+					}
+					for path, want := range backupsB {
+						assertServiceLogText(t, path, want)
+					}
+					if _, err := os.Lstat(filepath.Join(movedDirA, swappedName)); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("expected pinned removal of %s in original directory, got %v", swappedName, err)
+					}
+					otherName := filepath.Base(rotatedLogPath(errA, 6))
+					if swappedName == otherName {
+						otherName = filepath.Base(rotatedLogPath(errA, 4))
+					}
+					if _, err := os.Lstat(filepath.Join(movedDirA, otherName)); err != nil {
+						t.Fatalf("expected pruning to stop after directory replacement and preserve %s: %v", otherName, err)
+					}
+					if log.pruneDir != nil || log.pruneRoot != nil {
+						t.Fatal("expected prune handles to be closed after directory replacement")
+					}
+					return
+				}
+
+				for i := range serviceLogExcessBackupPassLimit + 10 {
+					name := fmt.Sprintf("unrelated-%03d.log", i)
+					if err := os.WriteFile(filepath.Join(dirA, name), []byte("unrelated"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := log.retain(logRotation{MaxSizeBytes: 32, MaxBackups: 2}); err != nil {
+					t.Fatalf("first retain() error = %v", err)
+				}
+				if log.pruneDir == nil || log.pruneRoot == nil {
+					t.Fatal("expected multi-pass prune handles to stay open after first pass")
+				}
+				if err := os.Rename(dirA, movedDirA); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(dirB, dirA); err != nil {
+					t.Fatal(err)
+				}
+				if err := log.retain(logRotation{MaxSizeBytes: 32, MaxBackups: 2}); err != nil {
+					t.Fatalf("second retain() error = %v", err)
+				}
+				for path, want := range backupsB {
+					assertServiceLogText(t, path, want)
+				}
+				if log.pruneDir != nil || log.pruneRoot != nil {
+					t.Fatal("expected prune handles to be closed after directory replacement between passes")
+				}
+			})
+		}
+	})
 }
