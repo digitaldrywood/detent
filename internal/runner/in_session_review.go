@@ -185,6 +185,9 @@ func createStandaloneReviewSnapshot(ctx context.Context, workspacePath string) (
 	if err != nil {
 		return "", nil, fmt.Errorf("create temp review snapshot dir: %w", err)
 	}
+	if resolved, evalErr := filepath.EvalSymlinks(snapshotDir); evalErr == nil {
+		snapshotDir = resolved
+	}
 	cleanup := func() error {
 		return os.RemoveAll(snapshotDir)
 	}
