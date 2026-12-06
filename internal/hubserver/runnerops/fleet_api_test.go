@@ -187,7 +187,6 @@ func TestHostedFleetRunnerCheckOnly(t *testing.T) {
 		Problems: []runnerauth.Problem{
 			{Code: "backend_missing", Subject: "native/antigravity", Check: "agy", Message: "not signed in", FixHint: "Run agy"},
 		},
-		Reports: []providercapacity.Report{report},
 	}
 	remoteViews := tenantFleetProviderViews([]runnerstore.FleetRecord{untaggedSprite}, nil, map[string]bool{"runner_sprite_untagged": true}, now)
 	if len(remoteViews["runner_sprite_untagged"]) != 0 {
@@ -198,16 +197,16 @@ func TestHostedFleetRunnerCheckOnly(t *testing.T) {
 	if !untaggedView.CheckOnly || untaggedView.Health != "online" || len(untaggedView.Problems) != 0 || len(untaggedView.ProviderCapacity) != 0 {
 		t.Fatalf("untaggedView = %+v, want CheckOnly=true Health=online empty problems/providers", untaggedView)
 	}
-	if untaggedSpriteServingAgentWork(untaggedSprite, nil) {
-		t.Fatalf("untagged check-worker sprite with LLM backend_missing should not be treated as serving agent work")
+	if untaggedSpriteServingAgentWork(untaggedSprite, false) {
+		t.Fatalf("untagged check-worker sprite without providers or leases should not be treated as serving agent work")
 	}
 
-	promotedSprite := untaggedSprite
-	promotedSprite.Problems = nil
-	if !untaggedSpriteServingAgentWork(promotedSprite, nil) {
-		t.Fatalf("untagged sprite with healthy provider reports should be treated as serving agent work")
+	unhealthyAgentSprite := untaggedSprite
+	unhealthyAgentSprite.Reports = []providercapacity.Report{report}
+	if !untaggedSpriteServingAgentWork(unhealthyAgentSprite, false) {
+		t.Fatalf("untagged sprite with configured provider reports (even with backend_missing) should not be classified CheckOnly")
 	}
-	if !untaggedSpriteServingAgentWork(untaggedSprite, []runnerauth.RunnerLease{{ID: "lease_agent"}}) {
-		t.Fatalf("untagged sprite with active agent lease should be treated as serving agent work")
+	if !untaggedSpriteServingAgentWork(untaggedSprite, true) {
+		t.Fatalf("untagged sprite with an unfiltered active agent lease should not be classified CheckOnly")
 	}
 }

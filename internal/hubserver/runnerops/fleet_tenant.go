@@ -209,7 +209,7 @@ func (s *Service) ReadHostedFleetSnapshotTenant(ctx context.Context, credential 
 				checkOnlyRunners[record.Identity.RunnerID] = true
 				continue
 			}
-			if record.Machine.SpriteName != "" && !untaggedSpriteServingAgentWork(record, runnerLeases[record.Identity.RunnerID]) {
+			if record.Machine.SpriteName != "" && !untaggedSpriteServingAgentWork(record, len(managementProjects[record.Identity.RunnerID]) > 0) {
 				spriteRunnerIDs = append(spriteRunnerIDs, record.Identity.RunnerID)
 			}
 		}
@@ -373,27 +373,12 @@ func RunnerFromFleetRecord(record runnerstore.FleetRecord, now time.Time, urgent
 	return runnerFromFleetRecord(record, now, urgent, false)
 }
 
-func untaggedSpriteServingAgentWork(record runnerstore.FleetRecord, leases []runnerauth.RunnerLease) bool {
-	if len(leases) > 0 {
+func untaggedSpriteServingAgentWork(record runnerstore.FleetRecord, hasActiveLease bool) bool {
+	if hasActiveLease || len(record.Reports) > 0 {
 		return true
 	}
 	for _, checks := range record.Checks {
 		if checks.ProviderReady() {
-			return true
-		}
-	}
-	if len(record.Reports) > 0 {
-		hasProviderProblem := slices.ContainsFunc(record.Problems, func(p runnerauth.Problem) bool {
-			return p.IsLLMProviderProblem()
-		})
-		hasProviderFailure := false
-		for _, checks := range record.Checks {
-			if checks.Provider == "failed" {
-				hasProviderFailure = true
-				break
-			}
-		}
-		if !hasProviderProblem && !hasProviderFailure {
 			return true
 		}
 	}

@@ -15,6 +15,8 @@ func TestApplyProblemViewCheckWorker(t *testing.T) {
 	providerSignIn := runnerauth.Problem{Code: "backend_missing", ProjectID: "prj_1", Subject: "codex", Check: runnerauth.ProviderSignInCheck, Message: "not signed in", FixHint: "Sign in"}
 	bwrapMissing := runnerauth.Problem{Code: "backend_missing", Subject: "native/codex/sandbox", Check: "isolation sandbox", Message: "The backend prerequisite bubblewrap (bwrap) is missing from PATH.", FixHint: "Install bubblewrap", FixCommand: "sudo apt-get install bubblewrap socat"}
 	subjectlessMissing := runnerauth.NewProblem("backend_missing")
+	emptyBackendTier := runnerauth.Problem{Code: "tier_unavailable", Subject: "native-trusted", Message: "Agent access native-trusted is unavailable: no backend has reported isolation support.", FixHint: "Repair backend"}
+	realTierUnavailable := runnerauth.Problem{Code: "tier_unavailable", Subject: "sandbox", Message: "Sandbox isolation is unavailable on Sprites.", FixHint: "Switch access"}
 	settingsInvalid := runnerauth.NewProblem("settings_invalid")
 
 	for _, tc := range []struct {
@@ -25,10 +27,17 @@ func TestApplyProblemViewCheckWorker(t *testing.T) {
 		wantCodes  []string
 	}{
 		{
-			name:       "check-worker ignores backend_missing and provider sign-in",
+			name:       "check-worker ignores backend_missing, provider sign-in, and empty-backend tier_unavailable",
 			tags:       []string{"remote_check"},
-			problems:   []runnerauth.Problem{antigravityMissing, providerSignIn, subjectlessMissing},
+			problems:   []runnerauth.Problem{antigravityMissing, providerSignIn, subjectlessMissing, emptyBackendTier},
 			wantHealth: "online",
+		},
+		{
+			name:       "check-worker keeps real tier_unavailable alongside empty-backend tier_unavailable",
+			tags:       []string{"remote_check"},
+			problems:   []runnerauth.Problem{emptyBackendTier, realTierUnavailable},
+			wantHealth: "needs_attention",
+			wantCodes:  []string{"tier_unavailable"},
 		},
 		{
 			name:       "check-worker keeps host prerequisite backend_missing alongside provider sign-in and subjectless missing",
