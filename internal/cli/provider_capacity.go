@@ -214,10 +214,15 @@ func withProviderUsage(reports []providercapacity.Report, usage []*runner.Provid
 			snap := usage[0].Snapshot(reports[i].Backend)
 			reports[i].Billing = snap.Billing
 			if snap.AccountObserved {
-				if reports[i].AccountLabel != "" && reports[i].AccountLabel != snap.AccountLabel {
+				if snap.AccountLabel == "" {
+					reports[i].AccountLabel = ""
 					reports[i].UsageWindows = nil
+				} else {
+					if reports[i].AccountLabel != snap.AccountLabel {
+						reports[i].UsageWindows = nil
+					}
+					reports[i].AccountLabel = snap.AccountLabel
 				}
-				reports[i].AccountLabel = snap.AccountLabel
 			} else if snap.AccountLabel != "" {
 				reports[i].AccountLabel = snap.AccountLabel
 			}
@@ -306,14 +311,16 @@ func withProviderAccount(ctx context.Context, reports []providercapacity.Report,
 				if providercapacity.ValidBilling(observed.Billing) && observed.Billing != "" {
 					reports[i].Billing = observed.Billing
 				}
-				label := strings.TrimSpace(observed.AccountLabel)
-				if label != "" && providercapacity.ValidAccountLabel(label) {
-					reports[i].AccountLabel = label
-				} else {
-					reports[i].AccountLabel = ""
-				}
-				if len(usage) > 0 && usage[0] != nil {
-					usage[0].ObserveAccountLabel(reports[i].Backend, reports[i].AccountLabel)
+				if observed.AccountKnown || observed.AccountLabel != "" {
+					label := strings.TrimSpace(observed.AccountLabel)
+					if label != "" && providercapacity.ValidAccountLabel(label) {
+						reports[i].AccountLabel = label
+					} else {
+						reports[i].AccountLabel = ""
+					}
+					if len(usage) > 0 && usage[0] != nil {
+						usage[0].ObserveAccountLabel(reports[i].Backend, reports[i].AccountLabel)
+					}
 				}
 			}
 			break

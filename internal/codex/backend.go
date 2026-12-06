@@ -529,5 +529,6 @@ func (b *AgentBackend) AccountInfo(ctx context.Context, process runner.AgentProc
 	return runner.AgentAccountInfo{
 		Billing:      account.BillingBasis(),
 		AccountLabel: account.Email,
+		AccountKnown: true,
 	}, nil
 }

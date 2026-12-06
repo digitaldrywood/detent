@@ -721,6 +721,7 @@ func (s *AppServer) ReadCapacity(ctx context.Context) (observation runner.Capaci
 	}
 	observation.Billing = account.BillingBasis()
 	observation.AccountLabel = account.Email
+	observation.AccountKnown = true
 	if !account.SubscriptionBased() {
 		return observation, runner.ErrCapacityReadUnsupported
 	}

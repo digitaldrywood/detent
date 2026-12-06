@@ -56,7 +56,7 @@ func (b *AgentBackend) AccountInfo(ctx context.Context, process runner.AgentProc
 		return runner.AgentAccountInfo{Billing: "unknown"}, errors.New("claude authentication observation invalid")
 	}
 	if !status.LoggedIn {
-		return runner.AgentAccountInfo{Billing: "unknown"}, nil
+		return runner.AgentAccountInfo{Billing: "unknown", AccountKnown: true}, nil
 	}
 	label := strings.TrimSpace(status.Email)
 	if !providercapacity.ValidAccountLabel(label) {
@@ -65,5 +65,6 @@ func (b *AgentBackend) AccountInfo(ctx context.Context, process runner.AgentProc
 	return runner.AgentAccountInfo{
 		Billing:      claudeBilling(claudeEvent{APIKeySource: status.APIKeySource, AuthSource: status.AuthMethod}),
 		AccountLabel: label,
+		AccountKnown: true,
 	}, nil
 }

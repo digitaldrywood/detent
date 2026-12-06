@@ -258,7 +258,7 @@ func (u *ProviderUsage) RefreshAccountAsync(ctx context.Context, cfg config.Agen
 				info, readErr := read.info, read.err
 				u.capacityMu.Unlock()
 				if readErr == nil {
-					u.observeAccountAndBilling(cfg.ID, "", info.AccountLabel, info.Billing)
+					u.observeAccountAndBilling(cfg.ID, "", info.AccountLabel, info.AccountKnown, info.Billing)
 				}
 				return false
 			}
@@ -296,7 +296,7 @@ func (u *ProviderUsage) RefreshAccountAsync(ctx context.Context, cfg config.Agen
 		u.capacityMu.Unlock()
 		if err == nil {
 			for _, id := range waiters {
-				u.observeAccountAndBilling(id, "", info.AccountLabel, info.Billing)
+				u.observeAccountAndBilling(id, "", info.AccountLabel, info.AccountKnown, info.Billing)
 			}
 		}
 	}()
@@ -319,20 +319,24 @@ func (u *ProviderUsage) observeCapacity(backend string, observation CapacityObse
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	u.observeAccountLocked(backend, observation.AccountID, observation.AccountLabel)
+	if observation.AccountKnown || observation.AccountID != "" || strings.TrimSpace(observation.AccountLabel) != "" {
+		u.observeAccountLocked(backend, observation.AccountID, observation.AccountLabel)
+	}
 	u.observeBillingLocked(backend, observation.Billing)
 	if err == nil {
 		u.observeWindowsLocked(backend, observation.RateLimits)
 	}
 }
 
-func (u *ProviderUsage) observeAccountAndBilling(backend, accountID, label, billing string) {
+func (u *ProviderUsage) observeAccountAndBilling(backend, accountID, label string, accountKnown bool, billing string) {
 	if u == nil || backend == "" {
 		return
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	u.observeAccountLocked(backend, accountID, label)
+	if accountKnown || accountID != "" || strings.TrimSpace(label) != "" {
+		u.observeAccountLocked(backend, accountID, label)
+	}
 	u.observeBillingLocked(backend, billing)
 }
 
