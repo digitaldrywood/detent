@@ -26,8 +26,9 @@ type MetricsWindow = (typeof METRICS_WINDOWS)[number];
 
 function formatDurationSeconds(seconds: number): string {
   if (seconds < 60) return `${seconds % 1 === 0 ? seconds.toFixed(0) : seconds.toFixed(1)}s`;
-  const mins = Math.floor(seconds / 60);
-  const rem = Math.round(seconds % 60);
+  const total = Math.round(seconds);
+  const mins = Math.floor(total / 60);
+  const rem = total % 60;
   return rem === 0 ? `${mins}m` : `${mins}m ${rem}s`;
 }
 
