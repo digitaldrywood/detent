@@ -549,7 +549,7 @@ func (r *WorkerRouter) turnEventsPostgresAttempt(e echo.Context, id string, requ
 		if stored.Revision != current.Revision || stored.EventSequence != current.EventSeq || stored.Execution.Owner != current.Execution.Owner {
 			return errConversationTurnSnapshotMoved
 		}
-		if err := RegisterPreparedConversationObjects(ctx, writer, scope.Organization, plan.Prepared, now); err != nil {
+		if err := plan.RegisterPrepared(ctx, writer, scope.Organization, now); err != nil {
 			return err
 		}
 		registered = true

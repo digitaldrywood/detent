@@ -9,6 +9,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/conversation"
+	"github.com/digitaldrywood/detent/internal/hubserver/artifactstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/conversationstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
@@ -281,6 +282,10 @@ func (s *session) DeletedConversationAttachments(ctx context.Context, after conv
 	return conversationrecords.DeletedConversationAttachments(ctx, s.transactionHandle(), after, limit)
 }
 
+func (s *session) ExpiredConversationPublicationOwners(ctx context.Context, cutoff time.Time, limit int) ([]artifactstore.ArchiveOwner, error) {
+	return conversationrecords.ExpiredConversationPublicationOwners(ctx, s.transactionHandle(), cutoff, limit)
+}
+
 func (s *session) HasConversationAttachmentReclaimLease(ctx context.Context, archiveID, id string, leaseStartedAt time.Time) (bool, error) {
 	return conversationrecords.HasConversationAttachmentReclaimLease(ctx, s.transactionHandle(), archiveID, id, leaseStartedAt)
 }
@@ -289,8 +294,12 @@ func (s *session) PlanDeletedConversationAttachmentReclaim(ctx context.Context, 
 	return conversationrecords.PlanDeletedConversationAttachmentReclaim(ctx, s.transactionHandle(), s, project, conversationID, id, now)
 }
 
-func (s *session) ReleaseConversationAttachmentReclaimLease(ctx context.Context, archiveID, id string, leaseStartedAt time.Time) error {
-	return conversationrecords.ReleaseConversationAttachmentReclaimLease(ctx, s.transactionHandle(), archiveID, id, leaseStartedAt)
+func (s *session) RequireConversationPublicationOwner(ctx context.Context, owner artifactstore.ArchiveOwner) error {
+	return conversationrecords.RequireConversationPublicationOwner(ctx, s.transactionHandle(), s, owner)
+}
+
+func (s *session) ReleaseConversationPublicationOwner(ctx context.Context, owner artifactstore.ArchiveOwner) error {
+	return conversationrecords.ReleaseConversationPublicationOwner(ctx, s.transactionHandle(), owner)
 }
 
 func (s *session) FinalizeDeletedConversationAttachmentReclaim(ctx context.Context, project tracker.ProjectID, conversationID, id string, leaseStartedAt time.Time) (bool, error) {
