@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -10,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -24,8 +22,19 @@ const (
 )
 
 type serviceLog struct {
-	path   string
-	stream *os.File
+	path              string
+	stream            *os.File
+	pruneDir          *os.File
+	lastPassInspected int
+}
+
+func (log *serviceLog) close() error {
+	if log.pruneDir == nil {
+		return nil
+	}
+	err := log.pruneDir.Close()
+	log.pruneDir = nil
+	return err
 }
 
 func startBootServiceLogRetention(ctx context.Context, cfg BootConfig) func() {
@@ -59,9 +68,9 @@ func startServiceLogRetention(ctx context.Context, manager, configPath string, r
 	outPath, errPath := service.LogPaths(service.Config{ConfigPath: configPath})
 	logs := []serviceLog{{path: outPath, stream: stdout}, {path: errPath, stream: stderr}}
 	retain := func() {
-		for _, log := range logs {
-			if err := log.retain(rotation); err != nil {
-				slog.WarnContext(ctx, "retain service log failed", "path", log.path, "error", err)
+		for i := range logs {
+			if err := logs[i].retain(rotation); err != nil {
+				slog.WarnContext(ctx, "retain service log failed", "path", logs[i].path, "error", err)
 			}
 		}
 	}
@@ -70,6 +79,11 @@ func startServiceLogRetention(ctx context.Context, manager, configPath string, r
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		defer func() {
+			for i := range logs {
+				_ = logs[i].close()
+			}
+		}()
 		ticker := time.NewTicker(serviceLogRetentionInterval)
 		defer ticker.Stop()
 		for {
@@ -87,11 +101,11 @@ func startServiceLogRetention(ctx context.Context, manager, configPath string, r
 	}
 }
 
-func (log serviceLog) retain(rotation logRotation) error {
+func (log *serviceLog) retain(rotation logRotation) error {
 	return log.retainWithCopy(rotation, io.Copy)
 }
 
-func (log serviceLog) retainWithCopy(rotation logRotation, copySnapshot func(io.Writer, io.Reader) (int64, error)) (retErr error) {
+func (log *serviceLog) retainWithCopy(rotation logRotation, copySnapshot func(io.Writer, io.Reader) (int64, error)) (retErr error) {
 	if log.stream == nil {
 		return nil
 	}
@@ -102,18 +116,38 @@ func (log serviceLog) retainWithCopy(rotation logRotation, copySnapshot func(io.
 	if !streamInfo.Mode().IsRegular() {
 		return nil
 	}
+	dir := filepath.Dir(log.path)
+	dirInfo, err := os.Lstat(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		_ = log.close()
+		return nil
+	}
+	if err != nil {
+		_ = log.close()
+		return err
+	}
+	if !dirInfo.IsDir() {
+		_ = log.close()
+		return nil
+	}
 	info, err := os.Lstat(log.path)
 	if errors.Is(err, os.ErrNotExist) {
+		_ = log.close()
 		return nil
 	}
 	if err != nil {
 		return err
 	}
 	if !info.Mode().IsRegular() || !os.SameFile(info, streamInfo) {
+		_ = log.close()
 		return nil
 	}
-	pruneErr := pruneExcessLogBackups(log.path, rotation.MaxBackups)
+	pruneErr := log.pruneExcessLogBackups(dirInfo, rotation.MaxBackups)
 	if info.Size() <= rotation.MaxSizeBytes {
+		return pruneErr
+	}
+	if !sameOwnedLogDir(dir, dirInfo) {
+		_ = log.close()
 		return pruneErr
 	}
 	if err := verifyRegularLogBackups(log.path, rotation.MaxBackups); err != nil {
@@ -130,10 +164,10 @@ func (log serviceLog) retainWithCopy(rotation logRotation, copySnapshot func(io.
 	if err != nil {
 		return err
 	}
-	if !os.SameFile(sourceInfo, streamInfo) {
+	if !os.SameFile(sourceInfo, streamInfo) || !sameOwnedLogDir(dir, dirInfo) {
 		return nil
 	}
-	backup, err := os.CreateTemp(filepath.Dir(log.path), filepath.Base(log.path)+".snapshot-*")
+	backup, err := os.CreateTemp(dir, filepath.Base(log.path)+".snapshot-*")
 	if err != nil {
 		return err
 	}
@@ -146,6 +180,9 @@ func (log serviceLog) retainWithCopy(rotation logRotation, copySnapshot func(io.
 	_, copyErr := copySnapshot(backup, tail)
 	if err := errors.Join(copyErr, backup.Close()); err != nil {
 		return fmt.Errorf("snapshot service log: %w", err)
+	}
+	if !sameOwnedLogDir(dir, dirInfo) {
+		return pruneErr
 	}
 	if err := rotateLogBackups(log.path, rotation.MaxBackups); err != nil {
 		return errors.Join(pruneErr, err)
@@ -162,16 +199,36 @@ func (log serviceLog) retainWithCopy(rotation logRotation, copySnapshot func(io.
 	return pruneErr
 }
 
-func pruneExcessLogBackups(path string, maxBackups int) error {
-	entries, err := os.ReadDir(filepath.Dir(path))
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
+func (log *serviceLog) pruneExcessLogBackups(dirInfo os.FileInfo, maxBackups int) error {
+	dir := filepath.Dir(log.path)
+	log.lastPassInspected = 0
+	if log.pruneDir != nil {
+		openInfo, err := log.pruneDir.Stat()
+		if err != nil || !openInfo.IsDir() || !os.SameFile(dirInfo, openInfo) {
+			_ = log.close()
 		}
-		return err
 	}
-	base := filepath.Base(path)
-	var excess []int
+	if log.pruneDir == nil {
+		f, err := openOwnedLogDir(dir, dirInfo)
+		if err != nil || f == nil {
+			return err
+		}
+		log.pruneDir = f
+	}
+	entries, readErr := log.pruneDir.ReadDir(serviceLogExcessBackupPassLimit)
+	log.lastPassInspected = len(entries)
+	if errors.Is(readErr, io.EOF) || len(entries) < serviceLogExcessBackupPassLimit {
+		_ = log.close()
+		if errors.Is(readErr, io.EOF) {
+			readErr = nil
+		}
+	}
+	if readErr != nil {
+		_ = log.close()
+		return readErr
+	}
+	base := filepath.Base(log.path)
+	var pruneErr error
 	for _, entry := range entries {
 		index, ok := parseRotatedLogIndex(base, entry.Name())
 		if !ok || index <= maxBackups {
@@ -180,19 +237,11 @@ func pruneExcessLogBackups(path string, maxBackups int) error {
 		if !entry.Type().IsRegular() {
 			continue
 		}
-		excess = append(excess, index)
-	}
-	slices.SortFunc(excess, func(a, b int) int {
-		return cmp.Compare(b, a)
-	})
-	var pruneErr error
-	attempted := 0
-	for _, index := range excess {
-		if attempted >= serviceLogExcessBackupPassLimit {
-			break
+		if !sameOwnedLogDir(dir, dirInfo) {
+			_ = log.close()
+			return pruneErr
 		}
-		attempted++
-		backupPath := rotatedLogPath(path, index)
+		backupPath := rotatedLogPath(log.path, index)
 		info, err := os.Lstat(backupPath)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
@@ -211,6 +260,35 @@ func pruneExcessLogBackups(path string, maxBackups int) error {
 	return pruneErr
 }
 
+func openOwnedLogDir(dir string, expected os.FileInfo) (*os.File, error) {
+	f, err := os.Open(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	opened, statErr := f.Stat()
+	after, lstatErr := os.Lstat(dir)
+	if statErr != nil || lstatErr != nil {
+		_ = f.Close()
+		if errors.Is(lstatErr, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, errors.Join(statErr, lstatErr)
+	}
+	if !opened.IsDir() || !after.IsDir() || !os.SameFile(expected, opened) || !os.SameFile(opened, after) {
+		_ = f.Close()
+		return nil, nil
+	}
+	return f, nil
+}
+
+func sameOwnedLogDir(dir string, expected os.FileInfo) bool {
+	info, err := os.Lstat(dir)
+	return err == nil && info.IsDir() && os.SameFile(expected, info)
+}
+
 func parseRotatedLogIndex(base, name string) (int, bool) {
 	suffix, ok := strings.CutPrefix(name, base+".")
 	if !ok || suffix == "" {
@@ -225,8 +303,8 @@ func parseRotatedLogIndex(base, name string) (int, bool) {
 
 func openScheduledTaskLogs(configPath string) (*os.File, *os.File, error) {
 	outPath, errPath := service.LogPaths(service.Config{ConfigPath: configPath})
-	if err := os.MkdirAll(filepath.Dir(outPath), 0o700); err != nil {
-		return nil, nil, fmt.Errorf("create service log directory: %w", err)
+	if _, err := ensureRegularServiceLogDir(filepath.Dir(outPath)); err != nil {
+		return nil, nil, err
 	}
 	stdout, err := openRegularServiceLog(outPath)
 	if err != nil {
@@ -239,7 +317,42 @@ func openScheduledTaskLogs(configPath string) (*os.File, *os.File, error) {
 	return stdout, stderr, nil
 }
 
+func ensureRegularServiceLogDir(dir string) (os.FileInfo, error) {
+	info, err := os.Lstat(dir)
+	if err == nil {
+		if !info.IsDir() {
+			return nil, fmt.Errorf("create service log directory: %s is not a regular directory", filepath.Base(dir))
+		}
+		return info, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("inspect service log directory: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(dir), 0o700); err != nil {
+		return nil, fmt.Errorf("create service log directory: %w", err)
+	}
+	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+		return nil, fmt.Errorf("create service log directory: %w", err)
+	}
+	info, err = os.Lstat(dir)
+	if err != nil {
+		return nil, fmt.Errorf("verify service log directory: %w", err)
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("create service log directory: %s is not a regular directory", filepath.Base(dir))
+	}
+	return info, nil
+}
+
 func openRegularServiceLog(path string) (*os.File, error) {
+	dir := filepath.Dir(path)
+	dirBefore, err := os.Lstat(dir)
+	if err != nil {
+		return nil, err
+	}
+	if !dirBefore.IsDir() {
+		return nil, fmt.Errorf("service log directory %s is not a regular directory", filepath.Base(dir))
+	}
 	before, err := os.Lstat(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
@@ -258,6 +371,13 @@ func openRegularServiceLog(path string) (*os.File, error) {
 	after, err := os.Lstat(path)
 	if err != nil {
 		return nil, errors.Join(err, file.Close())
+	}
+	dirAfter, err := os.Lstat(dir)
+	if err != nil {
+		return nil, errors.Join(err, file.Close())
+	}
+	if !dirAfter.IsDir() || !os.SameFile(dirBefore, dirAfter) {
+		return nil, errors.Join(fmt.Errorf("service log directory %s changed during open", filepath.Base(dir)), file.Close())
 	}
 	if !opened.Mode().IsRegular() || !after.Mode().IsRegular() || !os.SameFile(opened, after) || (before != nil && !os.SameFile(before, opened)) {
 		return nil, errors.Join(fmt.Errorf("service log %s changed during open", filepath.Base(path)), file.Close())
