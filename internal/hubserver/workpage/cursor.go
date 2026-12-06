@@ -44,6 +44,7 @@ type Cursor struct {
 	Scope      string                `json:"scope"`
 	After      string                `json:"after"`
 	Expires    int64                 `json:"expires"`
+	WorkItemID string                `json:"work_item_id,omitempty"`
 	Issues     *IssuePosition        `json:"issues,omitempty"`
 	Scan       *corestore.ScanCursor `json:"scan,omitempty"`
 	Compaction int64                 `json:"compaction,omitempty"`
@@ -65,65 +66,117 @@ type IssuePosition struct {
 	SearchFingerprintAfter string  `json:"search_fingerprint_after,omitempty"`
 }
 
-func (s *Service) ReadLimit(ctx context.Context, scope Caller, path string, params url.Values, maximum, defaultLimit int) (int, Cursor, []byte, error) {
+func parsePageLimit(params url.Values, maximum, defaultLimit int) (int, error) {
 	limit := defaultLimit
 	var err error
 	if value := strings.TrimSpace(params.Get("limit")); value != "" {
 		limit, err = strconv.Atoi(value)
 	}
-	if limit < 1 || limit > maximum {
-		err = hubapi.PublicInvalid("Page limit is invalid")
+	if err != nil || limit < 1 || limit > maximum {
+		return 0, hubapi.PublicInvalid("Page limit is invalid")
 	}
-	if err != nil {
-		return 0, Cursor{}, nil, hubapi.PublicInvalid("Page limit is invalid")
-	}
-	requestedCursor := params.Get("cursor")
+	return limit, nil
+}
+
+func cursorScopeFingerprint(scope Caller, path string, params url.Values) string {
 	cloned := url.Values{}
 	for k, v := range params {
 		cloned[k] = v
 	}
-	params = cloned
-	params.Del("cursor")
-	params.Del("limit")
-	params.Del("archive_url")
+	cloned.Del("cursor")
+	cloned.Del("limit")
+	cloned.Del("archive_url")
 
-	fingerprint := scope.CredentialID + " " + path + "?" + params.Encode()
+	fingerprint := scope.CredentialID + " " + path + "?" + cloned.Encode()
 	if scope.HostedRole != "" {
 		fingerprint += " " + scope.HostedRole + " " + scope.PrincipalID
 	}
 	if scope.Hosted {
 		fingerprint += " " + scope.SessionID
 	}
+	return fingerprint
+}
+
+func verifySignedCursor(value string, key []byte) (Cursor, error) {
+	parts := strings.Split(value, ".")
+	if len(parts) != 2 || len(value) > 4096 {
+		return Cursor{}, hubapi.PublicInvalid("Cursor is invalid")
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return Cursor{}, hubapi.PublicInvalid("Cursor is invalid")
+	}
+	signature, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return Cursor{}, hubapi.PublicInvalid("Cursor is invalid")
+	}
+	mac := hmac.New(sha256.New, key)
+	mac.Write(payload)
+	if !hmac.Equal(signature, mac.Sum(nil)) {
+		return Cursor{}, hubapi.PublicInvalid("Cursor signature is invalid")
+	}
+	var cursor Cursor
+	if err := json.Unmarshal(payload, &cursor); err != nil {
+		return Cursor{}, hubapi.PublicInvalid("Cursor scope changed or expired; restart the query")
+	}
+	return cursor, nil
+}
+
+func (s *Service) ReadLimit(ctx context.Context, scope Caller, path string, params url.Values, maximum, defaultLimit int) (int, Cursor, []byte, error) {
+	limit, err := parsePageLimit(params, maximum, defaultLimit)
+	if err != nil {
+		return 0, Cursor{}, nil, err
+	}
+	requestedCursor := params.Get("cursor")
+	fingerprint := cursorScopeFingerprint(scope, path, params)
 	cursor := Cursor{Version: 2, Scope: fingerprint, Expires: s.deps.Now().Add(time.Hour).Unix()}
 	key, err := s.ReadKey(ctx, scope.Organization)
 	if err != nil {
 		return 0, cursor, nil, err
 	}
-	value := requestedCursor
-	if value == "" {
+	if requestedCursor == "" {
 		return limit, cursor, key, nil
 	}
-	parts := strings.Split(value, ".")
-	if len(parts) != 2 || len(value) > 4096 {
-		return 0, cursor, nil, hubapi.PublicInvalid("Cursor is invalid")
-	}
-	payload, err := base64.RawURLEncoding.DecodeString(parts[0])
+	decoded, err := verifySignedCursor(requestedCursor, key)
 	if err != nil {
-		return 0, cursor, nil, hubapi.PublicInvalid("Cursor is invalid")
+		return 0, cursor, nil, err
 	}
-	signature, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil {
-		return 0, cursor, nil, hubapi.PublicInvalid("Cursor is invalid")
-	}
-	mac := hmac.New(sha256.New, key)
-	mac.Write(payload)
-	if !hmac.Equal(signature, mac.Sum(nil)) {
-		return 0, cursor, nil, hubapi.PublicInvalid("Cursor signature is invalid")
-	}
-	if err := json.Unmarshal(payload, &cursor); err != nil || cursor.Version != 2 || cursor.Scope != fingerprint || cursor.Expires <= s.deps.Now().Unix() {
+	if decoded.Version != 2 || decoded.Scope != fingerprint || decoded.Expires <= s.deps.Now().Unix() {
 		return 0, cursor, nil, hubapi.PublicInvalid("Cursor scope changed or expired; restart the query")
 	}
-	return limit, cursor, key, nil
+	return limit, decoded, key, nil
+}
+
+func (s *Service) ReadCommentCursor(ctx context.Context, scope Caller, project tracker.ProjectID, params url.Values, maximum, defaultLimit int) (Cursor, string, error) {
+	if _, err := parsePageLimit(params, maximum, defaultLimit); err != nil {
+		return Cursor{}, "", err
+	}
+	requestedCursor := params.Get("cursor")
+	if requestedCursor == "" {
+		return Cursor{}, "", hubapi.PublicInvalid("Cursor is invalid")
+	}
+	key, err := s.ReadKey(ctx, scope.Organization)
+	if err != nil {
+		return Cursor{}, "", err
+	}
+	decoded, err := verifySignedCursor(requestedCursor, key)
+	if err != nil {
+		return Cursor{}, "", err
+	}
+	if decoded.Version != 2 || decoded.WorkItemID == "" || decoded.Expires <= s.deps.Now().Unix() {
+		return Cursor{}, "", hubapi.PublicInvalid("Cursor scope changed or expired; restart the query")
+	}
+	commentPath := "/api/v2/organizations/" + url.PathEscape(string(scope.Organization)) + "/projects/" + url.PathEscape(string(project)) + "/work-items/" + url.PathEscape(decoded.WorkItemID) + "/comments"
+	for _, direction := range []string{"", "oldest", "newest"} {
+		scopeParams := url.Values{}
+		if direction != "" {
+			scopeParams.Set("direction", direction)
+		}
+		if decoded.Scope == cursorScopeFingerprint(scope, commentPath, scopeParams) {
+			return decoded, direction, nil
+		}
+	}
+	return Cursor{}, "", hubapi.PublicInvalid("Cursor scope changed or expired; restart the query")
 }
 
 func (s *Service) ReadKey(ctx context.Context, organization tracker.OrganizationID) ([]byte, error) {
