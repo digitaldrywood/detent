@@ -628,7 +628,7 @@ func (s *SpriteService) DescribeSpritePoolMembers(ctx context.Context, scope hub
 		if runner.State != "active" || runner.Health == "revoked" || runner.Health == "expired" || parseErr == nil && !failedAt.IsZero() && !failedAt.Before(runner.LastHeartbeatAt) {
 			continue
 		}
-		if member.AllocationProjectID != "" && !remoteCheckRunners[member.RunnerID] && !spriteHasCheckWorkerTag(runner.Tags) {
+		if member.AllocationProjectID != "" && !remoteCheckRunners[member.RunnerID] && !runnerauth.HasCheckWorkerTag(runner.Tags) {
 			if member.WaitingFor = spriteLoginSteps(checks, observed, runner.Problems, member.AllocationProjectID); len(member.WaitingFor) > 0 {
 				member.Status = "awaiting_login"
 				continue
@@ -661,16 +661,6 @@ func (s *SpriteService) remoteCheckServingRunners(ctx context.Context, organizat
 		return err
 	})
 	return serving, err
-}
-
-func spriteHasCheckWorkerTag(tags []string) bool {
-	for _, tag := range tags {
-		switch tag {
-		case "remote_check", "remote-check", "check_worker", "check-worker":
-			return true
-		}
-	}
-	return false
 }
 
 func spriteLoginSteps(checks runnerauth.LocalChecks, observed bool, problems []runnerauth.Problem, project tracker.ProjectID) []SpriteLoginStep {

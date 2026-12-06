@@ -29,6 +29,11 @@ func hubProblems(protocol int, rejected bool) []runnerauth.Problem {
 
 func ApplyProblemView(r *runnerauth.Runner, spriteName string, now time.Time) {
 	r.Problems = runnerauth.MergeProblems(r.Problems, r.Problems, r.LastHeartbeatAt)
+	if r.IsCheckWorker() {
+		r.Problems = slices.DeleteFunc(r.Problems, func(p runnerauth.Problem) bool {
+			return p.IsLLMProviderProblem()
+		})
+	}
 	if spriteName != "" && r.IsolationTier == isolation.Sandbox {
 		for index := range r.Problems {
 			if r.Problems[index].Code == "tier_unavailable" {
@@ -50,13 +55,15 @@ func ApplyProblemView(r *runnerauth.Runner, spriteName string, now time.Time) {
 	}
 }
 
-func mergeHeartbeatProblems(previous []runnerauth.Problem, request NativeMachineHeartbeatRequest, project tracker.ProjectID, now time.Time) []runnerauth.Problem {
+func mergeHeartbeatProblems(previous []runnerauth.Problem, request NativeMachineHeartbeatRequest, project tracker.ProjectID, checkWorker bool, now time.Time) []runnerauth.Problem {
 	current := slices.DeleteFunc(slices.Clone(request.Problems), func(p runnerauth.Problem) bool {
-		return p.Code == "settings_rejected" || p.Code == "version_unsupported" || p.Code == "policy_mismatch" || p.IsProviderSignInFailure()
+		return p.Code == "settings_rejected" || p.Code == "version_unsupported" || p.Code == "policy_mismatch" || p.IsProviderSignInFailure() || checkWorker && p.IsLLMProviderProblem()
 	})
 	current = append(current, hubProblems(request.ProtocolMajor, request.SettingsRejected)...)
-	signIn := providerSignInProblems(previous, project, request.LocalChecks, runnerstore.MaxStoredProblems-len(current))
-	current = append(current, signIn...)
+	if !checkWorker {
+		signIn := providerSignInProblems(previous, project, request.LocalChecks, runnerstore.MaxStoredProblems-len(current))
+		current = append(current, signIn...)
+	}
 	return runnerauth.MergeProblems(previous, current, now)
 }
 
