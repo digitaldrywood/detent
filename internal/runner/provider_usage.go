@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net"
+	"os"
+	"os/exec"
 	"slices"
 	"strings"
 	"sync"
@@ -20,6 +23,7 @@ type ProviderUsage struct {
 	mu               sync.Mutex
 	windows          map[string][]providercapacity.UsageWindow
 	availability     map[string]providerAvailabilityState
+	modelCatalogs    map[string]providerModelCatalog
 	billing          map[string]string
 	accountLabels    map[string]string
 	accountIDs       map[string]string
@@ -35,6 +39,13 @@ type providerAvailabilityState struct {
 	availability string
 	resetAt      time.Time
 	observedAt   time.Time
+}
+
+type providerModelCatalog struct {
+	identity   string
+	models     []AgentModel
+	err        error
+	observedAt time.Time
 }
 
 type ProviderUsageSnapshot struct {
@@ -225,7 +236,7 @@ func (u *ProviderUsage) RefreshCapacityAsync(ctx context.Context, cfg config.Age
 			u.observeCapacity(id, observation, now, err)
 		}
 		if err != nil && !errors.Is(err, ErrCapacityReadUnsupported) && ctx.Err() == nil {
-			slog.Warn("provider capacity refresh failed", "backend", cfg.ID, "error", err)
+			slog.Warn("provider capacity refresh failed", "backend", cfg.ID, "error", SafeProviderErrorClass(err))
 		}
 	}()
 	return true
@@ -235,17 +246,28 @@ func (u *ProviderUsage) PollProvider(ctx context.Context, cfg config.AgentBacken
 	if u == nil || cfg.Disabled || backend == nil {
 		return nil
 	}
+	var catalogErr error
+	if catalogProvider, ok := backend.(AgentModelCatalogProvider); ok {
+		models, err := catalogProvider.ListModels(ctx, AgentProcessRequest{})
+		u.ObserveModels(cfg.ID, config.ProviderIdentity(cfg), models, err, now)
+		if err != nil {
+			catalogErr = err
+		}
+	}
 	if supportsCapacityRead(cfg, backend) {
 		_, err := u.RefreshCapacity(ctx, cfg, backend, now)
 		if errors.Is(err, ErrCapacityReadUnsupported) {
-			return nil
+			return catalogErr
 		}
-		return err
+		if err != nil {
+			return err
+		}
+		return catalogErr
 	}
 	accountProvider, hasAccount := backend.(AgentAccountProvider)
 	billingProvider, hasBilling := backend.(AgentBillingProvider)
 	if !hasAccount && !hasBilling {
-		return nil
+		return catalogErr
 	}
 	readCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -261,7 +283,76 @@ func (u *ProviderUsage) PollProvider(ctx context.Context, cfg config.AgentBacken
 		return err
 	}
 	u.observeAccountAndBilling(cfg.ID, "", info.AccountLabel, info.AccountKnown, info.Billing)
-	return nil
+	return catalogErr
+}
+
+func (u *ProviderUsage) ObserveModels(backend, identity string, models []AgentModel, err error, observedAt time.Time) {
+	if u == nil || backend == "" {
+		return
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.modelCatalogs == nil {
+		u.modelCatalogs = make(map[string]providerModelCatalog)
+	}
+	prior, exists := u.modelCatalogs[backend]
+	if !exists && len(u.modelCatalogs) >= 32 {
+		return
+	}
+	if err != nil && exists && prior.identity == identity && prior.err == nil {
+		return
+	}
+	if !observedAt.IsZero() {
+		observedAt = observedAt.UTC()
+	}
+	u.modelCatalogs[backend] = providerModelCatalog{
+		identity:   identity,
+		models:     slices.Clone(models),
+		err:        err,
+		observedAt: observedAt,
+	}
+}
+
+func (u *ProviderUsage) ModelCatalog(backend, identity string) ([]AgentModel, error, bool) {
+	if u == nil || backend == "" {
+		return nil, nil, false
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	entry, ok := u.modelCatalogs[backend]
+	if !ok || entry.identity != identity {
+		return nil, nil, false
+	}
+	return slices.Clone(entry.models), entry.err, true
+}
+
+func SafeProviderErrorClass(err error) string {
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, exec.ErrNotFound), errors.Is(err, os.ErrNotExist):
+		return "cli_not_found"
+	case errors.Is(err, os.ErrPermission):
+		return "permission_denied"
+	case errors.Is(err, ErrCapacityReadUnsupported):
+		return "unsupported"
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return "process_exit_error"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		if netErr.Timeout() {
+			return "network_timeout"
+		}
+		return "network_error"
+	}
+	return "provider_error"
 }
 
 func supportsCapacityRead(cfg config.AgentBackend, backend AgentBackend) bool {
@@ -346,7 +437,7 @@ func (u *ProviderUsage) RefreshAccountAsync(ctx context.Context, cfg config.Agen
 				u.observeAccountAndBilling(id, "", info.AccountLabel, info.AccountKnown, info.Billing)
 			}
 		} else if ctx.Err() == nil {
-			slog.Warn("provider account refresh failed", "backend", cfg.ID, "error", err)
+			slog.Warn("provider account refresh failed", "backend", cfg.ID, "error", SafeProviderErrorClass(err))
 		}
 	}()
 	return true
@@ -374,7 +465,7 @@ func (u *ProviderUsage) observeCapacity(backend string, observation CapacityObse
 	u.observeBillingLocked(backend, observation.Billing)
 	if err == nil {
 		u.observeWindowsLocked(backend, observation.RateLimits)
-		availability, resetAt, at := availabilityFromCapacity(observation, observedAt)
+		availability, resetAt, at := u.availabilityFromCapacityLocked(backend, observation, observedAt)
 		if availability != "" {
 			u.observeAvailabilityLocked(backend, availability, resetAt, at)
 		}
@@ -400,7 +491,7 @@ func (u *ProviderUsage) Observe(backend string, limits *telemetry.RateLimits) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.observeWindowsLocked(backend, limits)
-	if availability, resetAt, at := availabilityFromRateLimits(limits); availability != "" {
+	if availability, resetAt, at := u.availabilityFromRateLimitsLocked(backend, limits); availability != "" {
 		u.observeAvailabilityLocked(backend, availability, resetAt, at)
 	}
 }
@@ -482,7 +573,7 @@ func (u *ProviderUsage) ObserveUpdate(backend string, update AgentUpdate) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.observeWindowsLocked(backend, update.RateLimits)
-	if availability, resetAt, at := availabilityFromRateLimits(update.RateLimits); availability != "" {
+	if availability, resetAt, at := u.availabilityFromRateLimitsLocked(backend, update.RateLimits); availability != "" {
 		u.observeAvailabilityLocked(backend, availability, resetAt, at)
 	}
 	u.observeBillingLocked(backend, update.Billing)
@@ -519,8 +610,8 @@ func (u *ProviderUsage) observeAvailabilityLocked(backend, availability string, 
 	}
 }
 
-func availabilityFromCapacity(observation CapacityObservation, observedAt time.Time) (string, time.Time, time.Time) {
-	limitAvail, limitReset, limitObserved := availabilityFromRateLimits(observation.RateLimits)
+func (u *ProviderUsage) availabilityFromCapacityLocked(backend string, observation CapacityObservation, observedAt time.Time) (string, time.Time, time.Time) {
+	limitAvail, limitReset, limitObserved := u.availabilityFromRateLimitsLocked(backend, observation.RateLimits)
 	at := limitObserved
 	if at.IsZero() && !observedAt.IsZero() {
 		at = observedAt.UTC()
@@ -532,11 +623,7 @@ func availabilityFromCapacity(observation CapacityObservation, observedAt time.T
 	if observation.Status.Exhausted {
 		availability = "exhausted"
 	} else if availability == "" {
-		if observation.Status.Available {
-			availability = "available"
-		} else {
-			availability = "unknown"
-		}
+		availability = "unknown"
 	}
 	resetAt := limitReset
 	if observation.Status.Details.ResetAt != nil && observation.Status.Details.ResetAt.After(at) {
@@ -546,6 +633,63 @@ func availabilityFromCapacity(observation CapacityObservation, observedAt time.T
 		resetAt = time.Time{}
 	}
 	return availability, resetAt, at
+}
+
+func (u *ProviderUsage) availabilityFromRateLimitsLocked(backend string, limits *telemetry.RateLimits) (string, time.Time, time.Time) {
+	incomingAvail, incomingReset, incomingAt := availabilityFromRateLimits(limits)
+	if incomingAt.IsZero() {
+		return "", time.Time{}, time.Time{}
+	}
+	mergedAvail, mergedReset, _ := availabilityFromWindows(u.windows[backend], incomingAt)
+	if incomingAvail == "exhausted" && mergedAvail != "exhausted" {
+		return incomingAvail, incomingReset, incomingAt
+	}
+	if mergedAvail != "" {
+		return mergedAvail, mergedReset, incomingAt
+	}
+	return incomingAvail, incomingReset, incomingAt
+}
+
+func availabilityFromWindows(windows []providercapacity.UsageWindow, at time.Time) (string, time.Time, time.Time) {
+	var newestObserved time.Time
+	var hasUsage bool
+	var exhausted bool
+	var exhaustedReset time.Time
+	var fallbackReset time.Time
+	for _, window := range windows {
+		if window.ObservedAt.IsZero() {
+			continue
+		}
+		obs := window.ObservedAt.UTC()
+		if obs.After(newestObserved) {
+			newestObserved = obs
+		}
+		if window.PercentUsed == nil {
+			continue
+		}
+		hasUsage = true
+		resetActive := window.ResetAt.IsZero() || window.ResetAt.After(at)
+		if *window.PercentUsed >= 100 && resetActive {
+			exhausted = true
+			if !window.ResetAt.IsZero() && window.ResetAt.After(exhaustedReset) {
+				exhaustedReset = window.ResetAt.UTC()
+			}
+		}
+		if !window.ResetAt.IsZero() && window.ResetAt.After(at) && window.ResetAt.After(fallbackReset) {
+			fallbackReset = window.ResetAt.UTC()
+		}
+	}
+	if newestObserved.IsZero() || !hasUsage {
+		return "", time.Time{}, time.Time{}
+	}
+	if exhausted {
+		resetAt := exhaustedReset
+		if resetAt.IsZero() {
+			resetAt = fallbackReset
+		}
+		return "exhausted", resetAt, newestObserved
+	}
+	return "available", time.Time{}, newestObserved
 }
 
 func availabilityFromRateLimits(limits *telemetry.RateLimits) (string, time.Time, time.Time) {
