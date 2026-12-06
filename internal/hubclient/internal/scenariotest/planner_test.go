@@ -407,8 +407,10 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 	}
 	agentDeps := runner.Dependencies{ProcessSource: EmptyProcessSource,
 		ProjectID: "local", Store: api.NewRunnerSessions(h.Native),
-		Workflow:  config.Workflow{Config: workflowConfig, Prompt: "Complete the issue"},
-		Workspace: backend, AgentBackend: provider,
+		Workflow:        config.Workflow{Config: workflowConfig, Prompt: "Complete the issue"},
+		Workspace:       backend,
+		AgentBackend:    provider,
+		AfterRunTimeout: 2 * time.Minute,
 		ReapWorkspaceProcesses: func(context.Context, string, time.Duration) (int, error) {
 			if failure == "cleanup" {
 				return 0, errors.Join(errors.New("owned child cleanup deadline"), context.DeadlineExceeded)
@@ -459,7 +461,7 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 	}
 	orchCfg := orchestrator.Config{
 		Project: scheduler.ProjectCandidate{ID: "local"}, Policy: h.Descriptor, Plan: plan,
-		PollInterval: time.Hour, MaxConcurrentAgents: 1,
+		PollInterval: time.Hour, FailureRetryBaseDelay: time.Hour, ContinuationRetryDelay: time.Hour, MaxConcurrentAgents: 1,
 		ActiveStates: []string{"Todo", "In Progress"}, ObservedStates: []string{"Human Review"}, TerminalStates: []string{"Done"},
 	}
 	observed := make(chan nativePlanRunObservation, 8)
@@ -680,7 +682,7 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 		if a.Status != "failed" || a.TerminalFailure == nil || !strings.Contains(a.TerminalFailure.Error, "owned child cleanup deadline") || a.TerminalFailure.Attribution != "instance" {
 			t.Fatalf("cleanup failure diagnostic incorrect: %+v", a)
 		}
-		if _, err := os.Stat(filepath.Join(provider.workspace, "CHANGE.md")); err != nil {
+		if _, err := os.Stat(filepath.Join(provider.workspacePath(), "CHANGE.md")); err != nil {
 			t.Fatalf("cleanup failure did not preserve finished workspace: %v", err)
 		}
 		return
@@ -708,7 +710,7 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 				t.Fatalf("clean restart did not advance the existing Change cleanly: verified=%d changes=%v", provider.resumeVerified.Load(), changes)
 			}
 		}
-		NativeChangeGit(t, provider.workspace, "merge-base", "--is-ancestor", preserved.HeadSHA, "HEAD")
+		NativeChangeGit(t, provider.workspacePath(), "merge-base", "--is-ancestor", preserved.HeadSHA, "HEAD")
 		return
 	}
 	if failure == "recovery" {
@@ -754,10 +756,10 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 			t.Fatalf("failed native run created a Change or repeated coding: changes=%v work_turns=%d verdict_turns=%d", changes, provider.calls.Load(), provider.verdictCalls.Load())
 		}
 		if failure != "refused" {
-			if _, err := os.Stat(filepath.Join(provider.workspace, "CHANGE.md")); err != nil {
+			if _, err := os.Stat(filepath.Join(provider.workspacePath(), "CHANGE.md")); err != nil {
 				t.Fatalf("failed native source not preserved: %v", err)
 			}
-			staged, err := exec.CommandContext(t.Context(), "git", "-C", provider.workspace, "diff", "--cached", "--name-only").Output()
+			staged, err := exec.CommandContext(t.Context(), "git", "-C", provider.workspacePath(), "diff", "--cached", "--name-only").Output()
 			if err != nil || strings.TrimSpace(string(staged)) != "CHANGE.md" {
 				t.Fatalf("failed native staged source = %q, error=%v", staged, err)
 			}
@@ -873,10 +875,10 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 				wantWorktrees--
 			}
 			if legacyCheckpoint == "unpushed" {
-				if provider.workspace != legacyWorkspacePath {
+				if provider.workspacePath() != legacyWorkspacePath {
 					t.Fatal("recoverable legacy workspace was replaced")
 				}
-				if _, err := os.Stat(filepath.Join(provider.workspace, "legacy-source.txt")); !errors.Is(err, os.ErrNotExist) {
+				if _, err := os.Stat(filepath.Join(provider.workspacePath(), "legacy-source.txt")); !errors.Is(err, os.ErrNotExist) {
 					t.Fatalf("fresh phase checkout retained unpushed released source: err=%v", err)
 				}
 			}
@@ -887,8 +889,8 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 				t.Fatalf("fresh claim did not record an independently approved new plan: %+v, %v", accepted.Steps, err)
 			}
 		}
-		if plan.Enabled && (provider.planWorkspace == provider.workspace) != (wantWorktrees == 1 || legacy) {
-			t.Fatalf("wrong worktree reuse: plan=%q code=%q", provider.planWorkspace, provider.workspace)
+		if plan.Enabled && (provider.planWorkspacePath() == provider.workspacePath()) != (wantWorktrees == 1 || legacy) {
+			t.Fatalf("wrong worktree reuse: plan=%q code=%q", provider.planWorkspacePath(), provider.workspacePath())
 		}
 		worktrees, err := os.ReadFile(hookLog)
 		if err != nil || len(strings.Fields(string(worktrees))) != wantWorktrees {
@@ -909,9 +911,22 @@ type nativePlanningAgent struct {
 	verdictCalls         atomic.Int64
 	plans                atomic.Int64
 	implementations      atomic.Int64
+	mu                   sync.Mutex
 	workspace            string
 	planWorkspace        string
 	resumeVerified       atomic.Int64
+}
+
+func (a *nativePlanningAgent) workspacePath() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.workspace
+}
+
+func (a *nativePlanningAgent) planWorkspacePath() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.planWorkspace
 }
 
 func (a *nativePlanningAgent) VerifyResume(_ context.Context, _ runner.AgentProcessRequest, resume runner.AgentResume) error {
@@ -932,7 +947,7 @@ func (a *nativePlanningAgent) RunTurn(ctx context.Context, req runner.AgentTurnR
 	}
 
 	if strings.HasPrefix(req.Prompt, "Judge the completed Detent round") {
-		if !req.TextOnly || !req.ReadOnly || req.Resume != (runner.AgentResume{}) || req.Workspace == a.workspace {
+		if !req.TextOnly || !req.ReadOnly || req.Resume != (runner.AgentResume{}) || req.Workspace == a.workspacePath() {
 			return runner.AgentTurnResult{}, errors.New("round verdict was not isolated from the work turn")
 		}
 		a.verdictCalls.Add(1)
@@ -940,7 +955,9 @@ func (a *nativePlanningAgent) RunTurn(ctx context.Context, req runner.AgentTurnR
 	}
 
 	a.calls.Add(1)
+	a.mu.Lock()
 	a.workspace = req.Workspace
+	a.mu.Unlock()
 	if a.failure == "cleanup" || a.failure == "exited" {
 		if err := update(runner.AgentUpdate{Type: runner.AgentUpdateProcessStarted, WorkerProcess: procgroup.Identity{PID: 2081001, GroupID: 2081001, StartedAt: time.Now()}}); err != nil {
 			return runner.AgentTurnResult{}, err
@@ -962,11 +979,13 @@ func (a *nativePlanningAgent) RunTurn(ctx context.Context, req runner.AgentTurnR
 	}
 	if plan {
 		a.plans.Add(1)
+		a.mu.Lock()
 		a.planWorkspace = req.Workspace
+		a.mu.Unlock()
 		return runner.AgentTurnResult{}, update(runner.AgentUpdate{Type: runner.AgentUpdateMessageDelta, Delta: "Implement README changes and verify them."})
 	}
 	if review {
-		if !req.ReadOnly || req.Resume != (runner.AgentResume{}) || req.Workspace != a.planWorkspace {
+		if !req.ReadOnly || req.Resume != (runner.AgentResume{}) || req.Workspace != a.planWorkspacePath() {
 			return runner.AgentTurnResult{}, errors.New("plan review did not inspect the retained worktree independently")
 		}
 		if a.humanReview {

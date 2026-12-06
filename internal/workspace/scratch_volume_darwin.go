@@ -40,7 +40,7 @@ func prepareIsolatedScratchVolume(ctx context.Context, root, scratch string, siz
 		if err == nil {
 			return
 		}
-		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), failedWorkspacePreservationTimeout)
 		defer cancel()
 		err = errors.Join(err, CleanupScratchVolumes(cleanupCtx, scratch))
 	}()
@@ -329,8 +329,11 @@ func validScratchDisk(device string) bool {
 }
 
 func scratchImageCommand(ctx context.Context, plist []byte, args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+	}
 	var cmd *exec.Cmd
 	if len(args) != 0 {
 		cmd = exec.CommandContext(ctx, "/usr/bin/hdiutil")
