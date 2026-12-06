@@ -842,3 +842,88 @@ func (s *Service) spriteWakeSecret(ctx context.Context, q hubapi.NativeQueryer, 
 func (s *Service) readSpritePoolSnapshot(ctx context.Context, scope hubscope.NativeScope, members bool, authorize func(tenantstore.Reader) error) (spritePoolView, postgres.SpritePool, error) {
 	return s.projectSpriteOps().ReadSpritePoolSnapshot(ctx, scope, members, authorize)
 }
+
+func TestWakeSpriteRunnersForRemoteChecks(t *testing.T) {
+	t.Parallel()
+
+	var mu sync.Mutex
+	var wakePaths []string
+	var deleteCalls int
+	client := &http.Client{Transport: spritesTestTransport(func(request *http.Request) (*http.Response, error) {
+		mu.Lock()
+		if request.Method == http.MethodDelete {
+			deleteCalls++
+		} else if request.Method == http.MethodPost {
+			wakePaths = append(wakePaths, request.URL.Path)
+		}
+		mu.Unlock()
+		return spritesTestResponse(`{"type":"complete"}`, http.StatusOK), nil
+	})}
+
+	f, scope, _ := newSpriteWakeFixture(t, client, true, time.Minute, "sprite-alpha", "sprite-beta")
+	submitter := placementFixtureRunner(t, f, "local-submitter", "acct", false, 4, "gpt-5.4")
+
+	submit := func(key, requiredOS string) {
+		t.Helper()
+		resp := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/check-jobs", submitter.redemption.Credential, map[string]any{
+			"idempotency_key": key,
+			"work_item_id":    "wi-remote-check",
+			"head_sha":        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			"git_ref":         "refs/detent/checks/wi-remote-check/" + key,
+			"command":         "make pr-gate",
+			"required_os":     requiredOS,
+		})
+		requireNativeStatus(t, resp, http.StatusOK)
+	}
+
+	// A darwin-only check job must not wake Linux Sprites.
+	submit("key-darwin", "darwin")
+	f.service.spriteWakeWork.Wait()
+
+	mu.Lock()
+	if len(wakePaths) != 0 {
+		mu.Unlock()
+		t.Fatalf("darwin-only check job unexpectedly woke Linux Sprites: %v", wakePaths)
+	}
+	mu.Unlock()
+
+	submit("key-1", "")
+	f.service.spriteWakeWork.Wait()
+
+	mu.Lock()
+	gotPaths := append([]string(nil), wakePaths...)
+	gotDeletes := deleteCalls
+	mu.Unlock()
+
+	if gotDeletes != 0 {
+		t.Fatalf("unexpected Sprite DELETE calls = %d, want 0", gotDeletes)
+	}
+	if len(gotPaths) != 1 || gotPaths[0] != "/v1/sprites/sprite-alpha/services/detent-runner/start" {
+		t.Fatalf("wake paths after 1 queued job = %v, want single wake for sprite-alpha", gotPaths)
+	}
+
+	// A second wake pass while sprite-alpha is pending and only 1 job is queued wakes 0 more Sprites.
+	woken, err := f.service.projectSpriteOps().WakeSpriteRunnersForRemoteChecks(t.Context(), scope)
+	if err != nil {
+		t.Fatalf("second WakeSpriteRunnersForRemoteChecks error = %v", err)
+	}
+	if woken != 0 {
+		t.Fatalf("second WakeSpriteRunnersForRemoteChecks woken = %d, want 0", woken)
+	}
+
+	// Submitting a second queued job wakes the second sleeping Sprite (sprite-beta).
+	submit("key-2", "linux")
+	f.service.spriteWakeWork.Wait()
+
+	mu.Lock()
+	gotPaths = append([]string(nil), wakePaths...)
+	gotDeletes = deleteCalls
+	mu.Unlock()
+
+	if gotDeletes != 0 {
+		t.Fatalf("unexpected Sprite DELETE calls = %d, want 0", gotDeletes)
+	}
+	if len(gotPaths) != 2 || gotPaths[1] != "/v1/sprites/sprite-beta/services/detent-runner/start" {
+		t.Fatalf("wake paths after 2 queued jobs = %v, want sprite-alpha then sprite-beta", gotPaths)
+	}
+}

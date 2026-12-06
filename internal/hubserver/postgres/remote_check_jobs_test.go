@@ -309,6 +309,27 @@ func TestRemoteCheckJobsLifecycleAndTenantIsolation(t *testing.T) {
 		if expired.Status != tracker.RemoteCheckJobStatusFailed || expired.FailureAttribution != tracker.RemoteCheckFailureInstance {
 			t.Fatalf("expected exhausted lease to fail as instance, got %+v", expired)
 		}
+		claimable, err := store.CountClaimableRemoteCheckJobs(ctx, prjA, "", baseTime.Add(60*time.Second), 10)
+		if err != nil {
+			return err
+		}
+		if claimable != 2 {
+			t.Fatalf("CountClaimableRemoteCheckJobs(any) = %d, want 2 (chk_wrong_go + chk_darwin)", claimable)
+		}
+		linuxClaimable, err := store.CountClaimableRemoteCheckJobs(ctx, prjA, "linux", baseTime.Add(60*time.Second), 10)
+		if err != nil {
+			return err
+		}
+		if linuxClaimable != 1 {
+			t.Fatalf("CountClaimableRemoteCheckJobs(linux) = %d, want 1 (chk_wrong_go only)", linuxClaimable)
+		}
+		capped, err := store.CountClaimableRemoteCheckJobs(ctx, prjA, "", baseTime.Add(60*time.Second), 1)
+		if err != nil {
+			return err
+		}
+		if capped != 1 {
+			t.Fatalf("CountClaimableRemoteCheckJobs(maxCount=1) = %d, want 1", capped)
+		}
 		return nil
 	})
 }

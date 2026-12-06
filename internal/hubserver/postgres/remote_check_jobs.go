@@ -109,6 +109,23 @@ func (s *session) GetRemoteCheckJob(ctx context.Context, project tracker.Project
 	return remoteCheckJobFromRow(row), mapError(ctx, err)
 }
 
+func (s *session) CountClaimableRemoteCheckJobs(ctx context.Context, project tracker.ProjectID, runnerOS string, now time.Time, maxCount int) (int64, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	if maxCount <= 0 {
+		maxCount = 1
+	}
+	count, err := s.queries.CountClaimableRemoteCheckJobs(ctx, pgquery.CountClaimableRemoteCheckJobsParams{
+		OrganizationID: s.organization,
+		ProjectID:      project,
+		Now:            now.UTC(),
+		RunnerOs:       strings.TrimSpace(runnerOS),
+		MaxCount:       int32(maxCount),
+	})
+	return count, mapError(ctx, err)
+}
+
 func (s *session) ClaimNextRemoteCheckJob(ctx context.Context, project tracker.ProjectID, leaseToken string, input tracker.RemoteCheckJobClaimRequest, now time.Time) (tracker.RemoteCheckJob, bool, error) {
 	if now.IsZero() {
 		now = time.Now().UTC()

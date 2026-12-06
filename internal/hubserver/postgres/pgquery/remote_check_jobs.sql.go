@@ -279,6 +279,43 @@ func (q *Queries) CompleteRemoteCheckJob(ctx context.Context, arg CompleteRemote
 	return i, err
 }
 
+const countClaimableRemoteCheckJobs = `-- name: CountClaimableRemoteCheckJobs :one
+SELECT count(*)::bigint FROM (
+    SELECT 1
+    FROM remote_check_jobs
+    WHERE organization_id = $1
+      AND project_id = $2
+      AND (
+          status = 'queued'
+          OR (status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at <= $3::timestamptz)
+      )
+      AND attempt < max_attempts
+      AND (required_os = '' OR $4::text = '' OR required_os = $4::text)
+    LIMIT $5::integer
+) AS claimable
+`
+
+type CountClaimableRemoteCheckJobsParams struct {
+	OrganizationID tracker.OrganizationID
+	ProjectID      tracker.ProjectID
+	Now            time.Time
+	RunnerOs       string
+	MaxCount       int32
+}
+
+func (q *Queries) CountClaimableRemoteCheckJobs(ctx context.Context, arg CountClaimableRemoteCheckJobsParams) (int64, error) {
+	row := q.db.QueryRow(ctx, countClaimableRemoteCheckJobs,
+		arg.OrganizationID,
+		arg.ProjectID,
+		arg.Now,
+		arg.RunnerOs,
+		arg.MaxCount,
+	)
+	var column_1 int64
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const countOrgRunningRemoteCheckJobs = `-- name: CountOrgRunningRemoteCheckJobs :one
 SELECT count(*)::bigint FROM remote_check_jobs
 WHERE organization_id = $1

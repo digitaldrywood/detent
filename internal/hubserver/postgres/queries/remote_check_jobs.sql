@@ -60,6 +60,21 @@ WHERE organization_id = $1
   AND status = 'running'
   AND (lease_expires_at IS NULL OR lease_expires_at > sqlc.arg(now)::timestamptz);
 
+-- name: CountClaimableRemoteCheckJobs :one
+SELECT count(*)::bigint FROM (
+    SELECT 1
+    FROM remote_check_jobs
+    WHERE organization_id = $1
+      AND project_id = $2
+      AND (
+          status = 'queued'
+          OR (status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at <= sqlc.arg(now)::timestamptz)
+      )
+      AND attempt < max_attempts
+      AND (required_os = '' OR sqlc.arg(runner_os)::text = '' OR required_os = sqlc.arg(runner_os)::text)
+    LIMIT sqlc.arg(max_count)::integer
+) AS claimable;
+
 -- name: ClaimNextRemoteCheckJob :one
 WITH candidate AS (
     SELECT r.organization_id, r.project_id, r.job_id

@@ -118,6 +118,9 @@ func (s *Service) submitRemoteCheckJob(c echo.Context) error {
 	if err != nil {
 		return s.NativeAPIError(c, hubapi.ProjectRecordError(err))
 	}
+	if job.Status == tracker.RemoteCheckJobStatusQueued {
+		s.StartSpritePoolForQueue(ctx, scope)
+	}
 	return c.JSON(http.StatusOK, redactRemoteCheckLeaseToken(job))
 }
 
