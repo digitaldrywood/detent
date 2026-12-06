@@ -1,5 +1,11 @@
 import { SavedViewsProvider, useSavedViews } from "./work/lib/savedViews.tsx";
-import { useLiveBoardScope } from "./work/lib/useWork.ts";
+import { useLiveBoardScope, useWorkHttp } from "./work/lib/useWork.ts";
+import {
+  projectStreamStatus,
+  retryProjectStreams,
+  subscribeProjectStreamStatus,
+  type ProjectStreamStatus,
+} from "./work/lib/projectEvents.ts";
 import { conversationBus } from "../runtime/state/conversationList.ts";
 // Application shell.
 import { useAtomSet, useAtomValue } from "@effect/atom-react";
@@ -11,6 +17,7 @@ import { Outlet, useNavigate, useRouter, useRouterState } from "@tanstack/react-
 import type { Conversation } from "../contracts/index.ts";
 import { HUB_ENVIRONMENT_ID } from "../contracts/index.ts";
 import type { ConversationClient } from "../runtime/bootstrap.ts";
+import type { SupervisorConnectionState } from "../runtime/connection/model.ts";
 import { readLastProject, useClient, writeLastProject } from "./client.ts";
 import { HealthFindingsProvider } from "./diagnostics/healthFindings.tsx";
 import { useSidebarFindings } from "./adapters/sidebarFindings.ts";
@@ -128,9 +135,46 @@ export function connectionChip(
   }
 }
 
+export function streamConnectionStatus(
+  supervisor: SupervisorConnectionState | undefined,
+  projectStatus: ProjectStreamStatus,
+): "empty" | "cached" | "synchronizing" | "live" {
+  if (supervisor?.phase === "offline" || supervisor?.phase === "blocked") {
+    return "cached";
+  }
+  if (
+    supervisor?.phase === "backoff" ||
+    (supervisor?.phase === "connecting" &&
+      (supervisor.attempt > 1 || supervisor.lastFailure !== null))
+  ) {
+    return "synchronizing";
+  }
+  if (projectStatus === "synchronizing") {
+    return "synchronizing";
+  }
+  if (supervisor?.phase === "connected") {
+    return projectStatus ?? "live";
+  }
+  return "empty";
+}
+
 function useListState(client: ConversationClient) {
   const result = useAtomValue(client.list.stateAtom(HUB_ENVIRONMENT_ID));
   return Option.getOrUndefined(AsyncResult.value(result));
+}
+
+function useConnectionState(client: ConversationClient) {
+  const result = useAtomValue(client.connectionState);
+  return Option.getOrUndefined(AsyncResult.value(result));
+}
+
+function useProjectStreamStatus(http: ReturnType<typeof useWorkHttp>): ProjectStreamStatus {
+  const subscribe = React.useCallback(
+    (listener: () => void) => subscribeProjectStreamStatus(http, listener),
+    [http],
+  );
+  const snapshot = React.useCallback(() => projectStreamStatus(http), [http]);
+  return React.useSyncExternalStore(subscribe, snapshot, snapshot);
 }
 
 export function Shell(): React.ReactElement {
@@ -155,10 +199,14 @@ export function Shell(): React.ReactElement {
 
 function ShellBody(): React.ReactElement {
   const client = useClient();
+  const workHttp = useWorkHttp();
   const navigate = useNavigate();
   const list = useListState(client);
+  const connectionState = useConnectionState(client);
+  const projectStatus = useProjectStreamStatus(workHttp);
   const search = useAtomSet(client.searchConversations, { mode: "promise" });
   const refreshList = useAtomSet(client.refreshList, { mode: "promise" });
+  const retryConnection = useAtomSet(client.retryConnection, { mode: "promise" });
   const params = useRouterState({ select: (state) => state.matches[state.matches.length - 1]?.params ?? {} }) as { conversationId?: string; projectId?: string; project?: string; workItemId?: string; viewId?: string };
   const savedView = useSavedViews()?.views.find((view) => view.id === params.viewId);
   // The Work destination and the Browse group need to know where they are.
@@ -245,10 +293,12 @@ function ShellBody(): React.ReactElement {
     writeLastProject(id);
   }, []);
 
-  // The "as of" stamp is the last moment the client knew the list was current.
+  const streamStatus = streamConnectionStatus(connectionState, projectStatus);
+
+  // The "as of" stamp is the last moment the client knew the event stream was live.
   React.useEffect(() => {
-    if (list?.status === "live") setAsOf(Date.now());
-  }, [list?.status, list?.conversations]);
+    if (streamStatus === "live") setAsOf(Date.now());
+  }, [streamStatus]);
 
   // Navigation refreshes the list: there is no organization-wide stream.
   React.useEffect(() => {
@@ -287,7 +337,11 @@ function ShellBody(): React.ReactElement {
       ),
     [conversations],
   );
-  const connection = connectionChip(list?.status ?? "empty", asOf, () => void refreshList());
+  const handleRetryConnection = React.useCallback(() => {
+    retryProjectStreams(workHttp);
+    void retryConnection();
+  }, [workHttp, retryConnection]);
+  const connection = connectionChip(streamStatus, asOf, handleRetryConnection);
 
   const shell: ShellState = {
     projectId,

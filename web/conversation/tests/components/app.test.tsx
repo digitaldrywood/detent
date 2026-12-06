@@ -1145,4 +1145,86 @@ describe("the conversation shell", () => {
     await waitFor(() => expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("beta"));
     expect(useUiStateStore.getState().sidebarProjectScopeKey).toBe(sidebarProjectScopeKey(beta!));
   }, 30_000);
+
+  it("keeps the connection chip Live while the event stream is connected and the conversation-list request is pending", async () => {
+    class FakeEventSource extends EventTarget {
+      static instances: FakeEventSource[] = [];
+      readyState = 0;
+      close = vi.fn(() => { this.readyState = 2; });
+      constructor(readonly url: string) {
+        super();
+        FakeEventSource.instances.push(this);
+      }
+      open() {
+        this.readyState = 1;
+        this.dispatchEvent(new Event("open"));
+      }
+    }
+    vi.stubGlobal("EventSource", FakeEventSource);
+    const held = holdResponse("GET", "/api/v2/organizations/org_mock/conversations");
+    onTestFinished(held.release);
+
+    const { client: mountedClient } = await mountApp({ path: "/work" });
+    await held.received;
+    const expectedStreams = mountedClient.bootstrap.projects.length;
+    await waitFor(() => expect(FakeEventSource.instances.length).toBeGreaterThanOrEqual(expectedStreams), { timeout: 5_000 });
+    act(() => {
+      for (const source of FakeEventSource.instances) source.open();
+    });
+
+    await waitFor(() => {
+      const text = screen.getByTestId("connection-chip").textContent ?? "";
+      expect(text).not.toContain("Loading");
+    }, { timeout: 5_000 });
+
+    const chipText = screen.getByTestId("connection-chip").textContent ?? "";
+    expect(chipText).not.toContain("Reconnecting");
+    expect(chipText).toContain("Live");
+    held.release();
+  }, 30_000);
+
+  it("shows Reconnecting when the event stream disconnects and clears it when it reconnects", async () => {
+    class FakeEventSource extends EventTarget {
+      static instances: FakeEventSource[] = [];
+      readyState = 0;
+      close = vi.fn(() => { this.readyState = 2; });
+      constructor(readonly url: string) {
+        super();
+        FakeEventSource.instances.push(this);
+      }
+      open() {
+        this.readyState = 1;
+        this.dispatchEvent(new Event("open"));
+      }
+      error() {
+        this.dispatchEvent(new Event("error"));
+      }
+    }
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    vi.stubGlobal("EventSource", FakeEventSource);
+
+    const { client: mountedClient } = await mountApp({ path: "/work" });
+    const expectedStreams = mountedClient.bootstrap.projects.length;
+    await waitFor(() => expect(FakeEventSource.instances.length).toBeGreaterThanOrEqual(expectedStreams), { timeout: 5_000 });
+    act(() => {
+      for (const source of FakeEventSource.instances) source.open();
+    });
+    await waitFor(() => expect(screen.getByTestId("connection-chip").textContent).toContain("Live"), { timeout: 5_000 });
+
+    const beforeReconnect = FakeEventSource.instances.length;
+    act(() => {
+      FakeEventSource.instances[0]!.error();
+    });
+    await waitFor(() => expect(screen.getByTestId("connection-chip").textContent).toContain("Reconnecting"), { timeout: 5_000 });
+
+    await waitFor(() => expect(FakeEventSource.instances.length).toBeGreaterThan(beforeReconnect), { timeout: 5_000 });
+    act(() => {
+      for (const source of FakeEventSource.instances.slice(beforeReconnect)) source.open();
+    });
+    await waitFor(() => {
+      const text = screen.getByTestId("connection-chip").textContent ?? "";
+      expect(text).not.toContain("Reconnecting");
+      expect(text).toContain("Live");
+    }, { timeout: 5_000 });
+  }, 30_000);
 });
