@@ -196,6 +196,23 @@ func runnerProviderConfigs(ctx context.Context, cfg globalconfig.Config) ([]work
 	return backends, routes
 }
 
+func runnerPublishesProviderReports(cfg globalconfig.Config) bool {
+	if cfg.Client.ProviderCapacityFile != "" || cfg.Client.IdentityFile != "" {
+		return true
+	}
+	return len(cfg.Client.NativeProjects) > 0 && len(project.ManagerConfigFromGlobal(cfg).Projects) > 0
+}
+
+func cachedProviderModels(usage *runner.ProviderUsage) func(context.Context, workflowconfig.AgentBackend) ([]runner.AgentModel, error) {
+	return func(_ context.Context, cfg workflowconfig.AgentBackend) ([]runner.AgentModel, error) {
+		models, err, ok := usage.ModelCatalog(cfg.ID, workflowconfig.ProviderIdentity(cfg))
+		if !ok {
+			return nil, nil
+		}
+		return models, err
+	}
+}
+
 func runnerProviderModels(ctx context.Context, cfg workflowconfig.AgentBackend) ([]runner.AgentModel, error) {
 	backend, err := buildAgentBackend(cfg)
 	if err != nil {
@@ -237,13 +254,20 @@ func withProviderUsageAt(reports []providercapacity.Report, usage []*runner.Prov
 				reports[i].UsageWindows = mergeUsageWindows(reports[i].UsageWindows, snap.Windows)
 			}
 			if snap.Availability != "" {
+				refTime := observedAt
+				if refTime.IsZero() {
+					refTime = reports[i].ObservedAt
+				}
 				stale := !observedAt.IsZero() && !snap.StatusObservedAt.IsZero() && observedAt.Sub(snap.StatusObservedAt) > providerAvailabilityMaxAge
-				expiredReset := snap.Availability == "exhausted" && !snap.ResetAt.IsZero() && !snap.ResetAt.After(reports[i].ObservedAt)
+				expiredReset := snap.Availability == "exhausted" && !snap.ResetAt.IsZero() && !snap.ResetAt.After(refTime)
 				if stale || expiredReset {
 					reports[i].Availability = "unknown"
 					reports[i].ResetAt = time.Time{}
 				} else {
 					reports[i].Availability = snap.Availability
+					if !observedAt.IsZero() && snap.StatusObservedAt.After(reports[i].ObservedAt) && observedAt.After(reports[i].ObservedAt) {
+						reports[i].ObservedAt = observedAt
+					}
 					if !snap.ResetAt.IsZero() && snap.ResetAt.After(reports[i].ObservedAt) {
 						reports[i].ResetAt = snap.ResetAt
 					} else {

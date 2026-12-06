@@ -1,10 +1,14 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"strconv"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -729,6 +733,22 @@ func TestProviderUsagePollProviderAndAvailabilityPrecedence(t *testing.T) {
 			wantBilling: "unknown",
 		},
 		{
+			name: "antigravity diagnostic-only available with no usage group stays unknown",
+			cfg:  config.AgentBackend{ID: "antigravity", Kind: config.AgentBackendAntigravity},
+			backend: capacityReadBackend{
+				account: "agy",
+				read: func(context.Context) (CapacityObservation, error) {
+					return CapacityObservation{
+						Billing: "subscription",
+						Status:  CapacityStatus{Available: true, Detail: "Provider usage is diagnostic only"},
+					}, nil
+				},
+			},
+			wantAvailability: "unknown",
+			wantBilling:      "subscription",
+			wantWindows:      0,
+		},
+		{
 			name: "failing probe returns error",
 			cfg:  config.AgentBackend{ID: "antigravity", Kind: config.AgentBackendAntigravity},
 			backend: capacityReadBackend{
@@ -818,4 +838,168 @@ func TestProviderUsagePollProviderAndAvailabilityPrecedence(t *testing.T) {
 			t.Fatalf("older poll overwrote active turn: %+v", snap)
 		}
 	})
+
+	t.Run("partial five-hour update does not clear exhausted weekly window until reset passes", func(t *testing.T) {
+		t.Parallel()
+		usage := &ProviderUsage{}
+		cfg := config.AgentBackend{ID: "codex", Kind: config.AgentBackendCodex}
+		weeklyReset := base.Add(24 * time.Hour)
+		if err := usage.PollProvider(t.Context(), cfg, capacityReadBackend{
+			account: "codex-home",
+			read: func(context.Context) (CapacityObservation, error) {
+				return CapacityObservation{
+					Billing: "subscription",
+					Status:  CapacityStatus{Available: false, Exhausted: true},
+					RateLimits: &telemetry.RateLimits{
+						Secondary: &telemetry.RateLimitBucket{
+							WindowKind:  "weekly",
+							PercentUsed: &p100,
+							Status:      telemetry.RateLimitStatusExhausted,
+							ResetAt:     &weeklyReset,
+							ObservedAt:  &base,
+						},
+					},
+				}, nil
+			},
+		}, base); err != nil {
+			t.Fatal(err)
+		}
+
+		partialAt := base.Add(5 * time.Minute)
+		fiveHourReset := partialAt.Add(5 * time.Hour)
+		usage.ObserveUpdate(cfg.ID, AgentUpdate{
+			Billing: "subscription",
+			RateLimits: &telemetry.RateLimits{
+				Primary: &telemetry.RateLimitBucket{
+					WindowKind:  "five_hour",
+					PercentUsed: &p25,
+					ResetAt:     &fiveHourReset,
+					ObservedAt:  &partialAt,
+				},
+			},
+		})
+		snap := usage.Snapshot(cfg.ID)
+		if snap.Availability != "exhausted" || !snap.ResetAt.Equal(weeklyReset) || len(snap.Windows) != 2 {
+			t.Fatalf("partial five_hour update cleared weekly exhaustion: %+v", snap)
+		}
+
+		afterResetAt := weeklyReset.Add(time.Minute)
+		nextFiveHourReset := afterResetAt.Add(5 * time.Hour)
+		usage.ObserveUpdate(cfg.ID, AgentUpdate{
+			Billing: "subscription",
+			RateLimits: &telemetry.RateLimits{
+				Primary: &telemetry.RateLimitBucket{
+					WindowKind:  "five_hour",
+					PercentUsed: &p25,
+					ResetAt:     &nextFiveHourReset,
+					ObservedAt:  &afterResetAt,
+				},
+			},
+		})
+		snap = usage.Snapshot(cfg.ID)
+		if snap.Availability != "available" || !snap.ResetAt.IsZero() {
+			t.Fatalf("after weekly reset passed, snapshot = %+v, want available with zero reset", snap)
+		}
+	})
+
+	t.Run("model catalog caching preserves discovery, error, and prior valid catalog", func(t *testing.T) {
+		t.Parallel()
+		usage := &ProviderUsage{}
+		cfg := config.AgentBackend{ID: "codex", Kind: config.AgentBackendCodex}
+		identity := config.ProviderIdentity(cfg)
+
+		var calls atomic.Int32
+		catalogErr := errors.New("auth required")
+		backend := pollCatalogBackend{
+			list: func(context.Context, AgentProcessRequest) ([]AgentModel, error) {
+				switch calls.Add(1) {
+				case 1:
+					return nil, catalogErr
+				case 2:
+					return []AgentModel{{ID: "gpt-test", Model: "gpt-test"}}, nil
+				default:
+					return nil, errors.New("transient failure")
+				}
+			},
+		}
+
+		if err := usage.PollProvider(t.Context(), cfg, backend, base); !errors.Is(err, catalogErr) {
+			t.Fatalf("first PollProvider() err = %v, want %v", err, catalogErr)
+		}
+		if models, err, ok := usage.ModelCatalog(cfg.ID, identity); !ok || len(models) != 0 || !errors.Is(err, catalogErr) {
+			t.Fatalf("ModelCatalog after error = (%+v, %v, %t)", models, err, ok)
+		}
+
+		if err := usage.PollProvider(t.Context(), cfg, backend, base.Add(time.Minute)); err != nil {
+			t.Fatalf("second PollProvider() err = %v", err)
+		}
+		if models, err, ok := usage.ModelCatalog(cfg.ID, identity); !ok || err != nil || len(models) != 1 || models[0].ID != "gpt-test" {
+			t.Fatalf("ModelCatalog after success = (%+v, %v, %t)", models, err, ok)
+		}
+
+		if err := usage.PollProvider(t.Context(), cfg, backend, base.Add(2*time.Minute)); err == nil {
+			t.Fatal("third PollProvider() err = nil, want transient error")
+		}
+		if models, err, ok := usage.ModelCatalog(cfg.ID, identity); !ok || err != nil || len(models) != 1 || models[0].ID != "gpt-test" {
+			t.Fatalf("ModelCatalog after transient failure = (%+v, %v, %t), want prior valid catalog preserved", models, err, ok)
+		}
+	})
+}
+
+func TestProviderUsageAsyncRefreshRedactsProviderErrors(t *testing.T) {
+	var mu sync.Mutex
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&lockedLogWriter{mu: &mu, buf: &buf}, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	const secret = "sentinel-provider-secret-998877"
+	usage := &ProviderUsage{}
+	defer usage.Wait()
+
+	usage.RefreshCapacityAsync(t.Context(), config.AgentBackend{ID: "codex", Kind: config.AgentBackendCodex}, capacityReadBackend{
+		account: "codex-home",
+		read: func(context.Context) (CapacityObservation, error) {
+			return CapacityObservation{}, errors.New("rpc body: Bearer " + secret)
+		},
+	}, time.Now().UTC())
+	usage.RefreshAccountAsync(t.Context(), config.AgentBackend{ID: "claude", Kind: config.AgentBackendClaudeCode}, accountOnlyBackend{
+		info: func(context.Context, AgentProcessRequest) (AgentAccountInfo, error) {
+			return AgentAccountInfo{}, errors.New("account body: Bearer " + secret)
+		},
+	}, time.Now().UTC())
+	usage.Wait()
+
+	mu.Lock()
+	logged := buf.String()
+	mu.Unlock()
+	if strings.Contains(logged, secret) {
+		t.Fatalf("async refresh warning leaked secret: %q", logged)
+	}
+	if !strings.Contains(logged, "backend=codex") || !strings.Contains(logged, "backend=claude") || !strings.Contains(logged, "error=provider_error") {
+		t.Fatalf("async refresh warnings missing safe classification: %q", logged)
+	}
+}
+
+type pollCatalogBackend struct {
+	list func(context.Context, AgentProcessRequest) ([]AgentModel, error)
+}
+
+func (pollCatalogBackend) RunTurn(context.Context, AgentTurnRequest, AgentUpdateHandler) (AgentTurnResult, error) {
+	return AgentTurnResult{}, nil
+}
+
+func (b pollCatalogBackend) ListModels(ctx context.Context, req AgentProcessRequest) ([]AgentModel, error) {
+	return b.list(ctx, req)
+}
+
+type lockedLogWriter struct {
+	mu  *sync.Mutex
+	buf *bytes.Buffer
+}
+
+func (w *lockedLogWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.Write(p)
 }

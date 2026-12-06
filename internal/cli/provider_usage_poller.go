@@ -3,10 +3,12 @@ package cli
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"log/slog"
 	"math/big"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/codex"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/runner"
@@ -88,7 +90,7 @@ func (p providerUsagePoller) pollOnce(ctx context.Context) {
 func (p providerUsagePoller) pollBackend(ctx context.Context, backendCfg workflowconfig.AgentBackend) {
 	backend, err := p.buildBackend(backendCfg)
 	if err != nil {
-		p.logger.Warn("provider status poll skipped", "backend", backendCfg.ID, "error", err)
+		p.logger.Warn("provider status poll skipped", "backend", backendCfg.ID, "error", safeProviderPollError(err))
 		return
 	}
 	pollCtx, cancel := context.WithTimeout(ctx, p.timeout)
@@ -97,7 +99,22 @@ func (p providerUsagePoller) pollBackend(ctx context.Context, backendCfg workflo
 		if ctx.Err() != nil {
 			return
 		}
-		p.logger.Warn("provider status poll failed", "backend", backendCfg.ID, "error", err)
+		p.logger.Warn("provider status poll failed", "backend", backendCfg.ID, "error", safeProviderPollError(err))
+	}
+}
+
+func safeProviderPollError(err error) string {
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, codex.ErrSubscriptionAuthRequired):
+		return "auth_required"
+	case errors.Is(err, codex.ErrResponseError):
+		return "provider_rpc_error"
+	case errors.Is(err, codex.ErrTransportClose):
+		return "transport_closed"
+	default:
+		return runner.SafeProviderErrorClass(err)
 	}
 }
 
