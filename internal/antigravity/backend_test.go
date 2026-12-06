@@ -2,10 +2,15 @@ package antigravity
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"net/http"
 	"os"
@@ -61,6 +66,8 @@ func TestRunTurnStream(t *testing.T) {
 	}{
 		{mode: "success"},
 		{mode: "tools"},
+		{mode: "tools_image"},
+		{mode: "tools_image_invalid"},
 		{mode: "error_result", wantError: "antigravity turn ERROR: invalid model selection", capacity: true},
 		{mode: "no_result", wantError: "exited before a result", capacity: true},
 		{mode: "no_init", wantError: "outside a conversation", capacity: true},
@@ -101,12 +108,42 @@ func TestRunTurnStream(t *testing.T) {
 			}
 			var updates []runner.AgentUpdate
 			var calls []runner.AgentToolCall
+			var largePNG []byte
 			tools := []runner.AgentTool{{Name: "attach_evidence", Description: "Attach evidence", InputSchema: json.RawMessage(`{"type":"object","properties":{"note":{"type":"string"}}}`)}}
 			handle := func(_ context.Context, call runner.AgentToolCall) (runner.AgentToolResult, error) {
 				calls = append(calls, call)
 				return runner.AgentToolResult{Success: true, Content: `{"status":"evidence-ok"}`}, nil
 			}
-			if test.mode != "tools" {
+			switch test.mode {
+			case "tools":
+			case "tools_image":
+				img := image.NewNRGBA(image.Rect(0, 0, 128, 128))
+				for y := range 128 {
+					for x := range 128 {
+						img.SetNRGBA(x, y, color.NRGBA{R: uint8((x*7 + y) % 256), G: uint8((y*13 + x) % 256), B: uint8((x ^ y) % 256), A: 255})
+					}
+				}
+				var pngBuf bytes.Buffer
+				if err := (&png.Encoder{CompressionLevel: png.NoCompression}).Encode(&pngBuf, img); err != nil {
+					t.Fatalf("encode large test PNG: %v", err)
+				}
+				largePNG = pngBuf.Bytes()
+				if len(largePNG) <= 32768 {
+					t.Fatalf("test PNG size = %d, want > 32768", len(largePNG))
+				}
+				encodedPNG := base64.StdEncoding.EncodeToString(largePNG)
+				tools = []runner.AgentTool{{Name: "read_attachment", Description: "Read attachment", InputSchema: json.RawMessage(`{"type":"object","properties":{"project_id":{"type":"string"},"attachment_id":{"type":"string"}}}`)}}
+				handle = func(_ context.Context, call runner.AgentToolCall) (runner.AgentToolResult, error) {
+					calls = append(calls, call)
+					return runner.AgentToolResult{Success: true, Content: `{"read_receipt":{"receipt_id":"attachment:att_large:sha"}}`, ImageURL: "data:image/png;base64," + encodedPNG}, nil
+				}
+			case "tools_image_invalid":
+				tools = []runner.AgentTool{{Name: "read_attachment", Description: "Read attachment", InputSchema: json.RawMessage(`{"type":"object","properties":{"project_id":{"type":"string"},"attachment_id":{"type":"string"}}}`)}}
+				handle = func(_ context.Context, call runner.AgentToolCall) (runner.AgentToolResult, error) {
+					calls = append(calls, call)
+					return runner.AgentToolResult{Success: true, Content: `{"read_receipt":{"receipt_id":"attachment:att_svg:sha"}}`, ImageURL: "data:image/svg+xml;base64,AAAA"}, nil
+				}
+			default:
 				tools = nil
 			}
 			result, err := backend.RunTurnWithTools(ctx, req, tools, handle, func(update runner.AgentUpdate) error {
@@ -176,11 +213,22 @@ func TestRunTurnStream(t *testing.T) {
 				}
 			}
 			wantOutput := "hello\u2028world\n"
-			if test.mode == "tools" {
+			switch test.mode {
+			case "tools":
 				if len(calls) != 1 || calls[0].Name != "attach_evidence" || string(calls[0].Arguments) != `{"note":"fixture"}` {
 					t.Fatalf("tool calls = %#v", calls)
 				}
 				wantOutput = "evidence-ok" + wantOutput
+			case "tools_image":
+				if len(calls) != 1 || calls[0].Name != "read_attachment" {
+					t.Fatalf("tool calls = %#v", calls)
+				}
+				wantOutput = fmt.Sprintf("image-ok:image/png:128x128:%d", len(largePNG)) + wantOutput
+			case "tools_image_invalid":
+				if len(calls) != 1 || calls[0].Name != "read_attachment" {
+					t.Fatalf("tool calls = %#v", calls)
+				}
+				wantOutput = "image-refused" + wantOutput
 			}
 			if output != wantOutput || toolOutput != "one two" || toolCommand != "echo one" {
 				t.Fatalf("output = %q, tool = %q, command = %q", output, toolOutput, toolCommand)
@@ -261,7 +309,7 @@ func TestAntigravityProcess(t *testing.T) {
 	if index := slices.Index(os.Args, "--add-dir"); index >= 0 && index+1 < len(os.Args) {
 		toolDirectory = os.Args[index+1]
 	}
-	if (mode == "tools") != (toolDirectory != "") {
+	if (mode == "tools" || mode == "tools_image" || mode == "tools_image_invalid") != (toolDirectory != "") {
 		fmt.Fprintln(os.Stderr, "fixture tool directory does not match the mode")
 		os.Exit(9)
 	}
@@ -292,8 +340,8 @@ func TestAntigravityProcess(t *testing.T) {
 		os.Exit(0)
 	}
 	step(map[string]any{"step_index": 0, "state": "DONE", "step_type": "user_input"})
-	if mode == "tools" {
-		reply, err := callWorkerTool(toolDirectory)
+	if mode == "tools" || mode == "tools_image" || mode == "tools_image_invalid" {
+		reply, err := callWorkerTool(toolDirectory, mode)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(10)
@@ -327,7 +375,7 @@ func TestAntigravityProcess(t *testing.T) {
 	os.Exit(0)
 }
 
-func callWorkerTool(directory string) (string, error) {
+func callWorkerTool(directory, mode string) (string, error) {
 	data, err := os.ReadFile(filepath.Join(directory, ".agents", "mcp_config.json"))
 	if err != nil {
 		return "", err
@@ -381,6 +429,47 @@ func callWorkerTool(directory string) (string, error) {
 	}
 	if _, err := post(`{"jsonrpc":"2.0","method":"notifications/initialized"}`); err != nil {
 		return "", err
+	}
+	if mode == "tools_image" || mode == "tools_image_invalid" {
+		reply, err := post(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_attachment","arguments":{"project_id":"prj_example","attachment_id":"att_0123456789abcdef0123456789abcdef"}}}`)
+		if err != nil {
+			return "", err
+		}
+		var envelope struct {
+			Result struct {
+				IsError bool `json:"isError"`
+				Content []struct {
+					Type     string `json:"type"`
+					Text     string `json:"text"`
+					Data     string `json:"data"`
+					MIMEType string `json:"mimeType"`
+				} `json:"content"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal([]byte(reply), &envelope); err != nil {
+			return "", err
+		}
+		if mode == "tools_image_invalid" {
+			if !envelope.Result.IsError {
+				return "", fmt.Errorf("invalid image was not refused: %s", reply)
+			}
+			return "image-refused", nil
+		}
+		if envelope.Result.IsError || len(envelope.Result.Content) != 2 || envelope.Result.Content[0].Type != "text" || !strings.Contains(envelope.Result.Content[0].Text, "attachment:att_large:sha") || envelope.Result.Content[1].Type != "image" {
+			return "", fmt.Errorf("fixture image reply = %s", reply)
+		}
+		rawPNG, err := base64.StdEncoding.DecodeString(envelope.Result.Content[1].Data)
+		if err != nil {
+			return "", fmt.Errorf("decode fixture image base64: %w", err)
+		}
+		if len(rawPNG) <= 32768 {
+			return "", fmt.Errorf("fixture image bytes = %d, want > 32768", len(rawPNG))
+		}
+		decoded, err := png.Decode(bytes.NewReader(rawPNG))
+		if err != nil {
+			return "", fmt.Errorf("decode fixture PNG: %w", err)
+		}
+		return fmt.Sprintf("image-ok:%s:%dx%d:%d", envelope.Result.Content[1].MIMEType, decoded.Bounds().Dx(), decoded.Bounds().Dy(), len(rawPNG)), nil
 	}
 	reply, err := post(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"attach_evidence","arguments":{"note":"fixture"}}}`)
 	if err != nil {

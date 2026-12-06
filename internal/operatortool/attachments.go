@@ -16,6 +16,7 @@ const (
 	ReferenceAttachment           = "reference_attachment"
 	DeleteAttachment              = "delete_attachment"
 	AttachmentContentBytes        = 32768
+	MaxImageResultBytes           = ((attachment.MaxBytes + 2) / 3) * 4
 	AttachmentEvidencePublication = "Publish diagnostic evidence as complete UTF-8 text/plain attachments of at most 32768 bytes each, including JSON diagnostics as text/plain. For larger documents, publish ordered bounded parts split at UTF-8 boundaries that preserve all original bytes, with part order, original document/attachment identity and SHA-256, and byte ranges recorded in the publication. Preserve source identities, commands, output and provenance limitations; do not substitute summaries for required observations. Use upload_attachment or the worker's attach_evidence within existing authority."
 )
 
