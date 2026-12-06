@@ -352,6 +352,7 @@ func (r *Runner) SSHCallbackHandler(request RunRequest) func(context.Context, st
 	}
 	handler := NewSSHCallbackHandler(request, r.store, checker, estimator)
 	receipts := r.goTestReceipts.Store
+	remoteChecks := r.remoteCheckClient
 	return func(ctx context.Context, method string, arguments []json.RawMessage) (any, error) {
 		switch method {
 		case sshGoTestReceiptAttest:
@@ -360,6 +361,12 @@ func (r *Runner) SSHCallbackHandler(request RunRequest) func(context.Context, st
 			return invokeSSHMethod(ctx, receipts, "Lookup", arguments)
 		case sshGoTestReceiptRecord:
 			return invokeSSHMethod(ctx, receipts, "Record", arguments)
+		case sshRemoteCheckSubmit:
+			return invokeSSHMethod(ctx, remoteChecks, "SubmitRemoteCheckJob", arguments)
+		case sshRemoteCheckGet:
+			return invokeSSHMethod(ctx, remoteChecks, "GetRemoteCheckJob", arguments)
+		case sshRemoteCheckCancel:
+			return invokeSSHMethod(ctx, remoteChecks, "CancelRemoteCheckJob", arguments)
 		}
 		return handler(ctx, method, arguments)
 	}
@@ -369,12 +376,21 @@ const (
 	sshGoTestReceiptAttest = sshexec.GoTestReceiptAttest
 	sshGoTestReceiptLookup = sshexec.GoTestReceiptLookup
 	sshGoTestReceiptRecord = sshexec.GoTestReceiptRecord
+	sshRemoteCheckSubmit   = sshexec.RemoteCheckSubmit
+	sshRemoteCheckGet      = sshexec.RemoteCheckGet
+	sshRemoteCheckCancel   = sshexec.RemoteCheckCancel
 )
 
 type SSHGoTestReceipts = sshexec.GoTestReceipts
 
 func (r *Runner) GoTestReceiptsEnabled() bool {
 	return r.goTestReceipts.Store != nil
+}
+
+type SSHRemoteCheckClient = sshexec.RemoteCheckClient
+
+func (r *Runner) RemoteChecksEnabled() bool {
+	return r.remoteCheckClient != nil
 }
 
 type SSHSessionStore = sshexec.SessionStore
