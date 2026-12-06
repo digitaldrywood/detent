@@ -104,6 +104,7 @@ function createStream(http: EventHttp, projectId: string): ProjectStream {
     stream.source = null;
     clearTimeout(stream.timer);
     stream.timer = undefined;
+    if (stream.status === "live") setStatus("reconnecting");
   };
   const reconnect = () => {
     disconnect();
@@ -190,7 +191,7 @@ export function subscribeProjectEvents(
     document.addEventListener("visibilitychange", current.visibility);
     current.connect();
     notifyStatus(http);
-  } else if (current.source !== null && (current.source.readyState === 1 || current.status === "live")) {
+  } else if (current.source !== null && (current.source.readyState === 1 || (current.status === "live" && current.source.readyState !== 2))) {
     listeners.open?.(new Event("open"));
   }
   let stopped = false;
