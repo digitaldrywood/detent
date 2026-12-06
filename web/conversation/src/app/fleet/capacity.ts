@@ -29,11 +29,13 @@ export function fleetHosts(runners: readonly FleetRunner[]) {
     const agentLeaseIds = new Set(leases.map((lease) => lease.lease_id));
     const ciLeases = [...new Map(checkOnlyRunners.flatMap((entry) => entry.leases.filter((lease) => !agentLeaseIds.has(lease.lease_id)).map((lease) => [lease.lease_id, lease] as const))).values()];
     const ciSlots = Math.min(runner.host_capacity, checkOnlyRunners.reduce((count, entry) => count + Math.max(0, entry.capacity_limit), 0));
+    const totalHostUsed = Math.max(leases.length + ciLeases.length, ...group.map((entry) => entry.host_used));
+    const hostHeadroom = Math.max(0, runner.host_capacity - totalHostUsed);
     const used = agentRunners.length === 0 ? 0 : Math.max(leases.length, ...agentRunners.map((entry) => Math.max(0, entry.host_used - ciLeases.length)));
-    const assigned = Math.min(runner.host_capacity, agentRunners.reduce((count, entry) => count + Math.max(0, entry.capacity_limit), 0));
+    const assigned = Math.min(Math.max(0, runner.host_capacity - ciLeases.length), agentRunners.reduce((count, entry) => count + Math.max(0, entry.capacity_limit), 0));
     const capacity = Math.max(used, assigned);
     const available = agentRunners.reduce((count, entry) => canTakeWork(entry) ? count + Math.max(0, Math.min(entry.capacity_limit, entry.reported_capacity) - entry.leases.length) : count, 0);
-    const free = Math.min(Math.max(0, capacity - used), available);
+    const free = Math.min(Math.max(0, capacity - used), available, hostHeadroom);
     return { runner, runners: group, leases, used, capacity, free, checkOnly, ciSlots };
   });
 }

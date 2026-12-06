@@ -14,6 +14,7 @@ func TestApplyProblemViewCheckWorker(t *testing.T) {
 	antigravityMissing := runnerauth.Problem{Code: "backend_missing", Subject: "native/antigravity", Check: "agy", Message: "not signed in", FixHint: "Run agy"}
 	providerSignIn := runnerauth.Problem{Code: "backend_missing", ProjectID: "prj_1", Subject: "codex", Check: runnerauth.ProviderSignInCheck, Message: "not signed in", FixHint: "Sign in"}
 	bwrapMissing := runnerauth.Problem{Code: "backend_missing", Subject: "native/codex/sandbox", Check: "isolation sandbox", Message: "The backend prerequisite bubblewrap (bwrap) is missing from PATH.", FixHint: "Install bubblewrap", FixCommand: "sudo apt-get install bubblewrap socat"}
+	subjectlessMissing := runnerauth.NewProblem("backend_missing")
 	settingsInvalid := runnerauth.NewProblem("settings_invalid")
 
 	for _, tc := range []struct {
@@ -26,13 +27,13 @@ func TestApplyProblemViewCheckWorker(t *testing.T) {
 		{
 			name:       "check-worker ignores backend_missing and provider sign-in",
 			tags:       []string{"remote_check"},
-			problems:   []runnerauth.Problem{antigravityMissing, providerSignIn},
+			problems:   []runnerauth.Problem{antigravityMissing, providerSignIn, subjectlessMissing},
 			wantHealth: "online",
 		},
 		{
-			name:       "check-worker keeps host prerequisite backend_missing alongside provider sign-in",
+			name:       "check-worker keeps host prerequisite backend_missing alongside provider sign-in and subjectless missing",
 			tags:       []string{"remote_check"},
-			problems:   []runnerauth.Problem{antigravityMissing, providerSignIn, bwrapMissing},
+			problems:   []runnerauth.Problem{antigravityMissing, providerSignIn, subjectlessMissing, bwrapMissing},
 			wantHealth: "needs_attention",
 			wantCodes:  []string{"backend_missing"},
 		},

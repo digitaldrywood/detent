@@ -198,4 +198,16 @@ func TestHostedFleetRunnerCheckOnly(t *testing.T) {
 	if !untaggedView.CheckOnly || untaggedView.Health != "online" || len(untaggedView.Problems) != 0 || len(untaggedView.ProviderCapacity) != 0 {
 		t.Fatalf("untaggedView = %+v, want CheckOnly=true Health=online empty problems/providers", untaggedView)
 	}
+	if untaggedSpriteServingAgentWork(untaggedSprite, nil) {
+		t.Fatalf("untagged check-worker sprite with LLM backend_missing should not be treated as serving agent work")
+	}
+
+	promotedSprite := untaggedSprite
+	promotedSprite.Problems = nil
+	if !untaggedSpriteServingAgentWork(promotedSprite, nil) {
+		t.Fatalf("untagged sprite with healthy provider reports should be treated as serving agent work")
+	}
+	if !untaggedSpriteServingAgentWork(untaggedSprite, []runnerauth.RunnerLease{{ID: "lease_agent"}}) {
+		t.Fatalf("untagged sprite with active agent lease should be treated as serving agent work")
+	}
 }

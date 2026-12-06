@@ -35,7 +35,7 @@ func (p Problem) IsLLMProviderProblem() bool {
 	if p.Code != "backend_missing" || strings.HasPrefix(p.Message, "The backend prerequisite ") {
 		return false
 	}
-	if p.IsProviderSignInFailure() || p.Message == "not signed in" {
+	if p.IsProviderSignInFailure() || p.Message == "not signed in" || strings.TrimSpace(p.Subject) == "" {
 		return true
 	}
 	for _, segment := range strings.Split(strings.ToLower(strings.TrimSpace(p.Subject)), "/") {
