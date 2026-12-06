@@ -34,12 +34,12 @@ type RouteSelection struct {
 	RouteName string
 }
 
-type RoleRouter interface {
+type roleRouter interface {
 	HasRole(role string) bool
 }
 
 type Router interface {
-	RoleRouter
+	roleRouter
 	RouteForRole(issue connector.Issue, ctx selector.Context, role string) (RouteSelection, error)
 }
 
@@ -130,13 +130,6 @@ func SelectReadOnlyBackend[B any](set BackendSet[B], issue connector.Issue, ctx 
 	return role, selection, backend, backendConfig, nil
 }
 
-func DefaultModelForRole(router interface{ DefaultModelForRole(string) string }, role string) string {
-	if router == nil {
-		return ""
-	}
-	return router.DefaultModelForRole(role)
-}
-
 func DefaultModelForSelection(router interface{ DefaultModelForRoleBackend(string, string) string }, role string, selection RouteSelection) string {
 	if router == nil {
 		return ""
@@ -144,7 +137,7 @@ func DefaultModelForSelection(router interface{ DefaultModelForRoleBackend(strin
 	return router.DefaultModelForRoleBackend(role, selection.BackendID)
 }
 
-func EffectiveRunRole(router RoleRouter, modelSelection config.ModelSelection, role string) string {
+func effectiveRunRole(router roleRouter, modelSelection config.ModelSelection, role string) string {
 	role = normalizeRole(role)
 	if role == roleCode || (router != nil && router.HasRole(role)) {
 		return role
@@ -158,7 +151,7 @@ func EffectiveRunRole(router RoleRouter, modelSelection config.ModelSelection, r
 }
 
 func SelectBackendForRole[B any](set BackendSet[B], issue connector.Issue, ctx selector.Context, role string) (RouteSelection, B, config.AgentBackend, error) {
-	effectiveRole := EffectiveRunRole(set.Router, set.ModelSelection, role)
+	effectiveRole := effectiveRunRole(set.Router, set.ModelSelection, role)
 	explicitStage := hasExplicitStageBackend(set.ModelSelection, role)
 	explicitRole := set.Router != nil && set.Router.HasRole(role)
 	var (

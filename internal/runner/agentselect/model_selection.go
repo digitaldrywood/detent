@@ -344,7 +344,7 @@ func resolveFreshSelection[P any](ctx context.Context, req ResolveRequest[P]) Se
 
 func PreviewSelection(req ConfiguredRequest) Selection {
 	policy := req.Config.EffectiveModelSelection()
-	if policy.Active() && policy.BackendKinds != nil && slices.Contains(*policy.BackendKinds, req.BackendConfig.Kind) {
+	if ModelSelectionAppliesToBackend(policy, req.Role, req.BackendConfig.Kind) {
 		return ConfiguredSelection(req)
 	}
 	override, _, err := agentoverride.FromIssueBody(req.Issue.Description)

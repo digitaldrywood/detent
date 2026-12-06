@@ -52,7 +52,7 @@ func (r *Runner) resolveNativeLanding(ctx context.Context, req RunRequest, sourc
 		model := selection.Model
 		var selected agentselect.Selection
 		if reservation == nil {
-			model = agentselect.EffectiveModel("", model, agentselect.DefaultModelForRole(runtime.router, RoleMerge))
+			model = agentselect.EffectiveModel("", model, agentselect.DefaultModelForSelection(runtime.router, RoleMerge, selection))
 			selected = agentselect.Resolve(ctx, agentselect.ResolveRequest[AgentProcessRequest]{SelectionRequest: req.selectionRequest(), Process: process, BaseModel: model, Role: RoleMerge, Config: workflow.Config, BackendConfig: backendConfig, Backend: backend, CacheAttempt: true})
 			if selected.Err != nil {
 				return selected.Err
