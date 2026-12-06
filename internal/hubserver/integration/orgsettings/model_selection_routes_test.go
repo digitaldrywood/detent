@@ -9,6 +9,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/config"
+	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
@@ -18,6 +19,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/policystore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/projectsettings"
+	"github.com/digitaldrywood/detent/internal/runner/agentselect"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -258,6 +260,121 @@ func TestCloudModelSelectionLegacyReadAndStrictMutation(t *testing.T) {
 		hubfixture.Decode(t, res, &got)
 		if got.Effective.Stages["plan"].Model == nil || *got.Effective.Stages["plan"].Model != "gpt-6-astra" || got.Effective.Stages["plan"].Effort == nil || *got.Effective.Stages["plan"].Effort != "low" {
 			t.Fatalf("project level-only effective plan = %+v, want gpt-6-astra/low", got.Effective.Stages["plan"])
+		}
+	})
+
+	loadRunnerWorkflow := func(t *testing.T, selection config.ModelSelection) config.Workflow {
+		t.Helper()
+		baseCfg := config.Default().ForNativeTracker()
+		shared := config.Workflow{
+			Config:       baseCfg,
+			Prompt:       "Server instructions.",
+			SharedPrompt: "## Issue Contract\n\n- Acceptance criteria\n- Execution evidence\n",
+		}
+		descriptor, err := config.ResolvePolicy(shared)
+		if err != nil {
+			t.Fatalf("ResolvePolicy() error = %v", err)
+		}
+		execution, err := config.NewExecutionConfiguration(shared, descriptor, selection)
+		if err != nil {
+			t.Fatalf("NewExecutionConfiguration() error = %v", err)
+		}
+		localCfg := config.Default().ForNativeTracker()
+		localCfg.Agents.Backends = []config.AgentBackend{{ID: "codex-main", Kind: config.AgentBackendCodex, Protocol: "app-server", Command: "codex app-server"}}
+		local := config.Workflow{Config: localCfg}
+		resolved, err := config.ApplyExecutionConfiguration(local, descriptor, execution)
+		if err != nil {
+			t.Fatalf("ApplyExecutionConfiguration() error = %v", err)
+		}
+		return resolved
+	}
+
+	t.Run("project empty stages override loads through runner and retains sol at high", func(t *testing.T) {
+		defaultHub := hubfixture.NewHostedSecurity(t)
+		defaultOwner := defaultHub.User(t, "owner", "owner", "owner@example.test", "", "")
+		defaultContent := eventstore.NewContent(defaultHub.Config.RunDetails)
+		receipt, err := defaultContent.PrepareReceipt(t.Context(), eventstore.Receipt{OrganizationID: defaultHub.Primary}, []byte(`{"default_level":"normal","stages":{}}`))
+		if err != nil {
+			t.Fatalf("PrepareReceipt(empty-stages project) error = %v", err)
+		}
+		if err := defaultHub.Repository.WriteTenant(t.Context(), defaultHub.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+			rec, err := w.ProjectRecord(t.Context(), defaultHub.Project)
+			if err != nil {
+				return err
+			}
+			rec.Settings.ModelKey = receipt.PayloadObjectKey
+			rec.Settings.ModelSHA256 = receipt.PayloadSHA256
+			rec.Settings.ModelBytes = receipt.PayloadBytes
+			rec.Settings.ModelContentBytes = receipt.PayloadContentBytes
+			return w.UpdateProjectModel(t.Context(), rec.Settings)
+		}); err != nil {
+			t.Fatalf("seed project empty-stages override: %v", err)
+		}
+		var delivered struct {
+			ModelSelection config.ModelSelection `json:"model_selection"`
+		}
+		res := defaultHub.Request(t, defaultOwner, http.MethodGet, defaultHub.Base, nil)
+		hubfixture.RequireStatus(t, res, http.StatusOK)
+		hubfixture.Decode(t, res, &delivered)
+
+		resolved := loadRunnerWorkflow(t, delivered.ModelSelection)
+		sel := agentselect.Resolve(t.Context(), agentselect.ResolveRequest[struct{}]{
+			Role:          "code",
+			Config:        resolved.Config,
+			BackendConfig: resolved.Config.Agents.Backends[0],
+		})
+		if sel.Err != nil {
+			t.Fatalf("agentselect.Resolve(code) error = %v", sel.Err)
+		}
+		if sel.Model != "gpt-6.1-sol" || sel.Effort != "high" {
+			t.Fatalf("default Codex Code selection = %q/%q, want gpt-6.1-sol/high", sel.Model, sel.Effort)
+		}
+	})
+
+	t.Run("project explicit empty legacy effort clamps xhigh to level ceiling", func(t *testing.T) {
+		defaultHub := hubfixture.NewHostedSecurity(t)
+		defaultOwner := defaultHub.User(t, "owner", "owner", "owner@example.test", "", "")
+		defaultContent := eventstore.NewContent(defaultHub.Config.RunDetails)
+		receipt, err := defaultContent.PrepareReceipt(t.Context(), eventstore.Receipt{OrganizationID: defaultHub.Primary}, []byte(`{"stages":{"code":{"level":"normal","effort":""}}}`))
+		if err != nil {
+			t.Fatalf("PrepareReceipt(empty-effort project) error = %v", err)
+		}
+		if err := defaultHub.Repository.WriteTenant(t.Context(), defaultHub.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+			rec, err := w.ProjectRecord(t.Context(), defaultHub.Project)
+			if err != nil {
+				return err
+			}
+			rec.Settings.ModelKey = receipt.PayloadObjectKey
+			rec.Settings.ModelSHA256 = receipt.PayloadSHA256
+			rec.Settings.ModelBytes = receipt.PayloadBytes
+			rec.Settings.ModelContentBytes = receipt.PayloadContentBytes
+			return w.UpdateProjectModel(t.Context(), rec.Settings)
+		}); err != nil {
+			t.Fatalf("seed project empty-effort override: %v", err)
+		}
+		var delivered struct {
+			ModelSelection config.ModelSelection `json:"model_selection"`
+		}
+		res := defaultHub.Request(t, defaultOwner, http.MethodGet, defaultHub.Base, nil)
+		hubfixture.RequireStatus(t, res, http.StatusOK)
+		hubfixture.Decode(t, res, &delivered)
+
+		resolved := loadRunnerWorkflow(t, delivered.ModelSelection)
+		sel := agentselect.Resolve(t.Context(), agentselect.ResolveRequest[struct{}]{
+			SelectionRequest: agentselect.SelectionRequest{
+				Issue: connector.Issue{
+					Description: "```detent-agent\nschema: 1\neffort: xhigh\n```",
+				},
+			},
+			Role:          "code",
+			Config:        resolved.Config,
+			BackendConfig: resolved.Config.Agents.Backends[0],
+		})
+		if sel.Err != nil {
+			t.Fatalf("agentselect.Resolve(code, xhigh) error = %v", sel.Err)
+		}
+		if sel.Model != "gpt-6.1-sol" || sel.Effort != "high" || sel.Selection.EffortClampedFrom != "xhigh" {
+			t.Fatalf("Codex Code selection = %q/%q (clampedFrom=%q), want gpt-6.1-sol/high (clampedFrom=xhigh)", sel.Model, sel.Effort, sel.Selection.EffortClampedFrom)
 		}
 	})
 

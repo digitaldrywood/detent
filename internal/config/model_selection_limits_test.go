@@ -280,6 +280,50 @@ func TestModelSelectionLegacyJSONDecoding(t *testing.T) {
 		t.Fatalf("partial legacy review model unexpectedly set: %+v", partialDecoded.Stages["review"])
 	}
 
+	// Legacy empty stages map clears inherited stage overrides and materializes default_level defaults.
+	emptyStagesOverride, err := UnmarshalStoredModelSelectionWithBase([]byte(`{"default_level":"normal","stages":{}}`), []byte(legacyPayload))
+	if err != nil {
+		t.Fatalf("UnmarshalStoredModelSelectionWithBase(emptyStages) error = %v", err)
+	}
+	emptyStagesEffective := ResolveCloudModelSelection(decoded, emptyStagesOverride)
+	if problems := emptyStagesEffective.Validate(); len(problems) > 0 {
+		t.Fatalf("empty stages effective invalid: %v", problems)
+	}
+	if got := selectionString(emptyStagesEffective.Stages["code"].Model); got != "gpt-6.1-sol" {
+		t.Fatalf("empty stages effective code model = %q, want %q", got, "gpt-6.1-sol")
+	}
+	if got := selectionString(emptyStagesEffective.Stages["code"].Effort); got != "high" {
+		t.Fatalf("empty stages effective code effort = %q, want %q", got, "high")
+	}
+	if got := selectionString(emptyStagesEffective.Stages["plan"].Model); got != "gpt-6.1-sol" {
+		t.Fatalf("empty stages effective plan model = %q, want %q", got, "gpt-6.1-sol")
+	}
+	if got := selectionString(emptyStagesEffective.Stages["plan"].Effort); got != "high" {
+		t.Fatalf("empty stages effective plan effort = %q, want %q", got, "high")
+	}
+	if got := selectionString(emptyStagesEffective.Stages["review"].Backend); got != "" {
+		t.Fatalf("empty stages effective review backend = %q, want empty", got)
+	}
+	if got := selectionString(emptyStagesEffective.Stages["review"].Model); got != "" {
+		t.Fatalf("empty stages effective review model = %q, want empty", got)
+	}
+	if got := selectionString(emptyStagesEffective.Stages["review"].Effort); got != "high" {
+		t.Fatalf("empty stages effective review effort = %q, want %q", got, "high")
+	}
+
+	// Explicit empty legacy effort resolves against the selected level instead of clearing the ceiling.
+	emptyEffortOverride, err := UnmarshalStoredModelSelectionWithBase([]byte(`{"stages":{"code":{"level":"normal","effort":""}}}`), []byte(legacyPayload))
+	if err != nil {
+		t.Fatalf("UnmarshalStoredModelSelectionWithBase(emptyEffort) error = %v", err)
+	}
+	if got := selectionString(emptyEffortOverride.Stages["code"].Effort); got != "high" {
+		t.Fatalf("empty effort override code effort = %q, want %q", got, "high")
+	}
+	emptyEffortEffective := ResolveCloudModelSelection(decoded, emptyEffortOverride)
+	if got := selectionString(emptyEffortEffective.Stages["code"].Effort); got != "high" {
+		t.Fatalf("empty effort effective code effort = %q, want %q", got, "high")
+	}
+
 	// Current stored writes preserve literal model IDs like "normal" and "complex" even against a base.
 	currentStored, err := MarshalStoredModelSelection(ModelSelection{
 		Stages: map[string]ModelSelectionStage{
