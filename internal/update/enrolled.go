@@ -110,18 +110,20 @@ func (s *Scheduler) EnrolledUpdate(ctx context.Context, running runnerauth.Build
 			Running:           &witnessed,
 			ObservedAt:        s.cfg.Now().UTC(),
 		}
+		copied := cloneEnrolledReceipt(receipt)
+		s.mu.RLock()
+		copied.RetainPreviousFailure(s.enrolledReceipt)
+		s.mu.RUnlock()
+		if s.persistStateWithReceipt(copied) != nil {
+			return nil
+		}
 		s.mu.Lock()
 		if !running.VerifiedRelease && applied.VerifiedRelease {
 			verified := applied
 			s.verifiedRunning = &verified
 		}
-		copied := cloneEnrolledReceipt(receipt)
-		copied.RetainPreviousFailure(s.enrolledReceipt)
 		s.enrolledReceipt = copied
 		s.mu.Unlock()
-		if s.persistCurrentState() != nil {
-			return nil
-		}
 		return s.enrolledObservation(running)
 	}
 	state := s.Status().State

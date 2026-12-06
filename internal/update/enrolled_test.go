@@ -623,6 +623,25 @@ func TestSchedulerDevelopmentBuildSkipsDiscovery(t *testing.T) {
 	}
 }
 
+type stubReceiptStore struct {
+	receipt      *runnerauth.UpdateReceipt
+	rejectSaves  int
+	saveAttempts int
+}
+
+func (s *stubReceiptStore) Load() (*runnerauth.UpdateReceipt, error) {
+	return cloneEnrolledReceipt(s.receipt), nil
+}
+
+func (s *stubReceiptStore) Save(receipt *runnerauth.UpdateReceipt) error {
+	s.saveAttempts++
+	if s.saveAttempts <= s.rejectSaves {
+		return errors.New("hub receipt write rejected")
+	}
+	s.receipt = cloneEnrolledReceipt(receipt)
+	return nil
+}
+
 func TestSchedulerEnrolledAlreadyOnTarget(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
@@ -636,6 +655,7 @@ func TestSchedulerEnrolledAlreadyOnTarget(t *testing.T) {
 		unsupported            bool
 		priorStatus            string
 		pendingTarget          bool
+		rejectFirstSave        bool
 		secondRequestID        string
 		wantStatus             string
 		wantReason             string
@@ -682,6 +702,15 @@ func TestSchedulerEnrolledAlreadyOnTarget(t *testing.T) {
 			staleRevision:  true,
 			priorStatus:    "refused",
 			wantStatus:     "running",
+		},
+		{
+			name:            "rejected hub receipt save does not publish running until redelivery persists",
+			runningVersion:  "1.2.4",
+			requestVersion:  "1.2.4",
+			staleRevision:   true,
+			priorStatus:     "refused",
+			rejectFirstSave: true,
+			wantStatus:      "running",
 		},
 		{
 			name:           "interrupted applying receipt reconciles to running on immediate redelivery after restart on verified target",
@@ -812,6 +841,12 @@ func TestSchedulerEnrolledAlreadyOnTarget(t *testing.T) {
 			if test.unsupported {
 				config.RequestRestart = nil
 			}
+			var receiptStore *stubReceiptStore
+			if test.rejectFirstSave {
+				receiptStore = &stubReceiptStore{rejectSaves: 1}
+				config.ReceiptStore = receiptStore
+				config.StatePath = ""
+			}
 			request := runnerauth.UpdateRequest{
 				RequestedAt:           now.Add(-time.Minute),
 				ID:                    "update-follow-hub",
@@ -831,7 +866,9 @@ func TestSchedulerEnrolledAlreadyOnTarget(t *testing.T) {
 				if test.priorStatus == "refused" {
 					prior.FailureReason = enrolledTargetRefusal
 				}
-				if err := saveSchedulerState(statePath, schedulerState{LastCheckAt: now, EnrolledReceipt: prior}); err != nil {
+				if receiptStore != nil {
+					receiptStore.receipt = prior
+				} else if err := saveSchedulerState(statePath, schedulerState{LastCheckAt: now, EnrolledReceipt: prior}); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -885,9 +922,34 @@ func TestSchedulerEnrolledAlreadyOnTarget(t *testing.T) {
 			if !test.staleRevision {
 				request.ExpectedBuildRevision = initial.Revision
 			}
+			if receiptStore != nil {
+				rejected := scheduler.EnrolledUpdate(t.Context(), running, &request)
+				if rejected != nil {
+					t.Fatalf("rejected save returned observation=%+v, want nil", rejected)
+				}
+				if receiptStore.saveAttempts != 1 || receiptStore.receipt == nil || receiptStore.receipt.Status != test.priorStatus {
+					t.Fatalf("after rejected save: attempts=%d stored=%+v, want attempts=1 status=%q", receiptStore.saveAttempts, receiptStore.receipt, test.priorStatus)
+				}
+				heartbeat := scheduler.EnrolledUpdate(t.Context(), running, nil)
+				if heartbeat == nil || heartbeat.Receipt == nil || heartbeat.Receipt.Status != test.priorStatus {
+					t.Fatalf("heartbeat after rejected save exposed %+v, want prior status %q", heartbeat, test.priorStatus)
+				}
+				if updater.applyCalls != 0 || reservations != 0 || restarts != 0 {
+					t.Fatalf("rejected save triggered side effects: applies=%d reservations=%d restarts=%d", updater.applyCalls, reservations, restarts)
+				}
+				now = now.Add(time.Minute)
+			}
 			observed := scheduler.EnrolledUpdate(t.Context(), running, &request)
 			if observed == nil || observed.Validate() != nil || observed.Receipt == nil {
 				t.Fatalf("observed=%+v", observed)
+			}
+			if receiptStore != nil {
+				if receiptStore.saveAttempts != 2 || receiptStore.receipt == nil || receiptStore.receipt.Status != test.wantStatus || !receiptStore.receipt.Request.Matches(request) || receiptStore.receipt.Applied == nil || !receiptStore.receipt.Applied.Matches(running) || receiptStore.receipt.Running == nil || !receiptStore.receipt.Running.Matches(running) {
+					t.Fatalf("redelivery did not persist matching receipt: attempts=%d stored=%+v", receiptStore.saveAttempts, receiptStore.receipt)
+				}
+				if updater.applyCalls != 0 || reservations != 0 || restarts != 0 {
+					t.Fatalf("redelivery triggered side effects: applies=%d reservations=%d restarts=%d", updater.applyCalls, reservations, restarts)
+				}
 			}
 			if observed.Receipt.Status != test.wantStatus || observed.Receipt.FailureReason != test.wantReason {
 				t.Fatalf("receipt status=%q reason=%q, want status=%q reason=%q", observed.Receipt.Status, observed.Receipt.FailureReason, test.wantStatus, test.wantReason)
@@ -906,6 +968,9 @@ func TestSchedulerEnrolledAlreadyOnTarget(t *testing.T) {
 			repeated := scheduler.EnrolledUpdate(t.Context(), running, &request)
 			if repeated == nil || repeated.Validate() != nil || repeated.Receipt == nil || repeated.Receipt.Status != test.wantStatus || !repeated.Receipt.ObservedAt.Equal(observed.Receipt.ObservedAt) || updater.applyCalls != 0 || reservations != 0 || restarts != 0 {
 				t.Fatalf("repeated=%+v wantObservedAt=%v applies=%d reservations=%d restarts=%d", repeated, observed.Receipt.ObservedAt, updater.applyCalls, reservations, restarts)
+			}
+			if receiptStore != nil && receiptStore.saveAttempts != 2 {
+				t.Fatalf("repeated delivery after persistence saved again: attempts=%d, want 2", receiptStore.saveAttempts)
 			}
 			if test.wantStatus == "running" {
 				if !repeated.Running.VerifiedRelease || !repeated.Receipt.Request.Matches(request) || repeated.Receipt.Applied == nil || !repeated.Receipt.Applied.Matches(running) || repeated.Receipt.Applied.Commit != running.Commit || repeated.Receipt.Applied.SHA256 != running.SHA256 || repeated.Receipt.Running == nil || !repeated.Receipt.Running.Matches(running) {

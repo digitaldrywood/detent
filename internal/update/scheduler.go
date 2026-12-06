@@ -799,9 +799,13 @@ func (s *Scheduler) recordCheckFailure(checkedAt time.Time, err error) error {
 }
 
 func (s *Scheduler) persistLastCheck(checkedAt time.Time) error {
-	status := s.Status()
 	receipt, _ := s.enrolledState()
-	state := schedulerState{LastCheckAt: checkedAt, EnrolledReceipt: receipt}
+	return s.persistState(checkedAt, receipt)
+}
+
+func (s *Scheduler) persistState(checkedAt time.Time, receipt *runnerauth.UpdateReceipt) error {
+	status := s.Status()
+	state := schedulerState{LastCheckAt: checkedAt, EnrolledReceipt: cloneEnrolledReceipt(receipt)}
 	if status.State == "pending_idle" && status.PendingSince != nil && strings.TrimSpace(status.AvailableVersion) != "" {
 		pendingSince := *status.PendingSince
 		state.AvailableVersion = status.AvailableVersion
@@ -819,15 +823,19 @@ func (s *Scheduler) persistLastCheck(checkedAt time.Time) error {
 }
 
 func (s *Scheduler) persistCurrentState() error {
+	receipt, _ := s.enrolledState()
+	return s.persistStateWithReceipt(receipt)
+}
+
+func (s *Scheduler) persistStateWithReceipt(receipt *runnerauth.UpdateReceipt) error {
 	status := s.Status()
 	if status.LastCheckAt == nil {
-		receipt, at := s.enrolledState()
 		if receipt != nil {
-			return s.persistLastCheck(at)
+			return s.persistState(receipt.ObservedAt, receipt)
 		}
 		return nil
 	}
-	return s.persistLastCheck(*status.LastCheckAt)
+	return s.persistState(*status.LastCheckAt, receipt)
 }
 
 func (s *Scheduler) nextCheck() (time.Duration, time.Time) {
