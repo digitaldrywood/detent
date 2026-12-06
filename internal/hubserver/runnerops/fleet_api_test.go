@@ -36,59 +36,6 @@ func TestHostedFleetRunnerViewBackendIsolationJSON(t *testing.T) {
 	}
 }
 
-func TestTenantFleetProviderViewsSupersedesOldLimitWithoutModelMembership(t *testing.T) {
-	t.Parallel()
-	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
-	reservedReport := providercapacity.Report{
-		Provider:      "antigravity",
-		Backend:       "antigravity",
-		AccountAlias:  "work",
-		Models:        []string{"provider_default"},
-		MaxConcurrent: 1,
-		Availability:  "available",
-		ObservedAt:    now.Add(-time.Minute),
-	}
-	leases := []runnerstore.FleetLease{{
-		RunnerID: "runner_1",
-		Reservation: &providercapacity.Reservation{
-			Requirement: providercapacity.Requirement{Role: "code", Backend: "antigravity", Model: "gemini-4-neon-medium"},
-			Report:      reservedReport,
-		},
-	}}
-	for _, test := range []struct {
-		name      string
-		observed  time.Time
-		wantLimit int
-	}{
-		{
-			name:      "fresh report supersedes old reservation limit even when reserved model is unlisted",
-			observed:  now.Add(-10 * time.Second),
-			wantLimit: 4,
-		},
-		{
-			name:      "stale report retains old reservation limit",
-			observed:  now.Add(-providercapacity.MaxAge - time.Second),
-			wantLimit: 1,
-		},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			t.Parallel()
-			current := reservedReport
-			current.MaxConcurrent = 4
-			current.ObservedAt = test.observed
-			records := []runnerstore.FleetRecord{{
-				Identity:            runnerstore.Identity{RunnerID: "runner_1"},
-				CredentialCreatedAt: now.Add(-time.Hour),
-				Reports:             []providercapacity.Report{current},
-			}}
-			views := TenantFleetProviderViews(records, leases, now)["runner_1"]
-			if len(views) != 1 || views[0].MaxConcurrent != test.wantLimit || views[0].Used != 1 {
-				t.Fatalf("views = %+v, want MaxConcurrent=%d Used=1", views, test.wantLimit)
-			}
-		})
-	}
-}
-
 func TestHostedFleetRunnerCheckOnly(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)

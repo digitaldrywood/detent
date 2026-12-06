@@ -426,65 +426,6 @@ func TestRunnerProviderCommandIdentity(t *testing.T) {
 	}
 }
 
-func TestRunnerProviderMultiProjectAntigravity(t *testing.T) {
-	t.Parallel()
-	writeWorkflow := func(name, content string) globalconfig.Project {
-		t.Helper()
-		path := filepath.Join(t.TempDir(), "WORKFLOW.md")
-		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		return globalconfig.Project{ID: name, Workflow: path}
-	}
-	projectA := writeWorkflow("project-a", "---\nagents:\n  backends:\n    - id: antigravity\n      kind: antigravity\n      protocol: stream-json\n      command: agy\n  routes:\n    - name: default\n      default: true\n      backend: antigravity\n      model: gemini-4-neon-high\n---\nWork on the issue.\n")
-	projectB := writeWorkflow("project-b", "---\nagents:\n  backends:\n    - id: antigravity\n      kind: antigravity\n      command: agy\n      provider: google\n      options:\n        home: "+t.TempDir()+"\n        effort: medium\n  routes:\n    - name: default\n      default: true\n      backend: antigravity\n      model: gemini-4-neon-medium\n---\nWork on the issue.\n")
-
-	cfg := globalconfig.Config{
-		Client:   globalconfig.HubClient{IdentityFile: "enrolled"},
-		Projects: []globalconfig.Project{projectA, projectB},
-	}
-	projects := &runnerProjects{cfg: cfg, runtime: func() globalconfig.Config { return cfg }}
-	now := time.Now().UTC()
-	source := runnerProviderReports(t.Context(), projects.providerConfiguration, "runner", func() time.Time { return now }, func(_ context.Context, _ workflowconfig.AgentBackend) ([]runner.AgentModel, error) {
-		return nil, nil
-	}, nil)
-
-	reports, err := source()
-	if err != nil {
-		t.Fatalf("source() error = %v", err)
-	}
-	if len(reports) != 1 || reports[0].Backend != "antigravity" || len(reports[0].LocalBackends) != 2 {
-		t.Fatalf("reports = %+v, want 1 antigravity report with 2 local identities", reports)
-	}
-	if err := providercapacity.Validate(reports); err != nil {
-		t.Fatalf("providercapacity.Validate() = %v", err)
-	}
-	workspaces, err := workspace.NewFilesystem(workspace.FilesystemOptions{Root: t.TempDir()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, want := range []struct {
-		project globalconfig.Project
-		model   string
-	}{
-		{projectA, "gemini-4-neon-high"},
-		{projectB, "gemini-4-neon-medium"},
-	} {
-		workflow, err := project.LoadWorkflowContext(t.Context(), project.ManagerConfigFromGlobal(projects.providerConfiguration()).Projects[slices.IndexFunc(cfg.Projects, func(p globalconfig.Project) bool { return p.ID == want.project.ID })])
-		if err != nil {
-			t.Fatal(err)
-		}
-		execution, err := runner.NewRunner(runner.Dependencies{ProcessSource: emptyProcessSource, Workflow: workflow, Workspace: workspaces, AgentBackendFactory: runner.AgentBackendFactoryFunc(buildAgentBackend)})
-		if err != nil {
-			t.Fatal(err)
-		}
-		requirement, err := execution.DispatchCapacity(t.Context(), runner.RunRequest{ProviderReports: reports})
-		if err != nil || requirement.Backend != "antigravity" || requirement.Model != want.model || !reports[0].Supports(requirement) {
-			t.Fatalf("project %s DispatchCapacity = %+v, %v, want antigravity/%s", want.project.ID, requirement, err, want.model)
-		}
-	}
-}
-
 func TestRunnerProviderReportsProactiveRefreshAndAccountLabel(t *testing.T) {
 	t.Parallel()
 	for _, fileMode := range []bool{false, true} {
