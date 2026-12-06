@@ -25,10 +25,11 @@ func (b *AgentBackend) verifyResume(ctx context.Context, process runner.AgentPro
 	ctx, cancel := context.WithTimeout(contextOrBackground(ctx), defaultVerifyResumeTimeout)
 	defer cancel()
 	launch, finish := process.OwnProviderLaunch(ctx)
-	return finish(b.verifyResumeSession(launch, process, sessionID))
+	verifyErr, cleanupErr := b.verifyResumeSession(launch, process, sessionID)
+	return errors.Join(verifyErr, finish(cleanupErr))
 }
 
-func (b *AgentBackend) verifyResumeSession(ctx context.Context, process runner.AgentProcessRequest, sessionID string) error {
+func (b *AgentBackend) verifyResumeSession(ctx context.Context, process runner.AgentProcessRequest, sessionID string) (error, error) {
 	req := runner.AgentTurnRequest{
 		Workspace:   process.Workspace,
 		TempDir:     process.TempDir,
@@ -39,7 +40,7 @@ func (b *AgentBackend) verifyResumeSession(ctx context.Context, process runner.A
 	}
 	cmd, sandboxSettings, err := b.commandWithStreamInput(ctx, req, true)
 	if err != nil {
-		return err
+		return err, nil
 	}
 	procgroup.SetEnvironment(cmd, req.Environment)
 	procgroup.SetTempDir(cmd, req.TempDir)
@@ -49,11 +50,11 @@ func (b *AgentBackend) verifyResumeSession(ctx context.Context, process runner.A
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		return fmt.Errorf("create claude resume stdin pipe: %w", err)
+		return fmt.Errorf("create claude resume stdin pipe: %w", err), nil
 	}
 	stdout, stdoutWriter, err := os.Pipe()
 	if err != nil {
-		return errors.Join(fmt.Errorf("create claude resume stdout pipe: %w", err), stdin.Close())
+		return errors.Join(fmt.Errorf("create claude resume stdout pipe: %w", err), stdin.Close()), nil
 	}
 	stderrReader, stderrWriter, err := os.Pipe()
 	if err != nil {
@@ -62,7 +63,7 @@ func (b *AgentBackend) verifyResumeSession(ctx context.Context, process runner.A
 			stdin.Close(),
 			stdout.Close(),
 			stdoutWriter.Close(),
-		)
+		), nil
 	}
 	cmd.Stdout = stdoutWriter
 	cmd.Stderr = stderrWriter
@@ -71,7 +72,7 @@ func (b *AgentBackend) verifyResumeSession(ctx context.Context, process runner.A
 	procgroup.Configure(ctx, cmd)
 	startedAt := time.Now()
 	if err := procgroup.StartAuthorized(ctx, cmd); err != nil {
-		return errors.Join(
+		return nil, errors.Join(
 			fmt.Errorf("start claude resume verification: %w", err),
 			stdin.Close(),
 			stdout.Close(),
@@ -81,9 +82,24 @@ func (b *AgentBackend) verifyResumeSession(ctx context.Context, process runner.A
 		)
 	}
 	processGroupID := procgroup.GroupID(cmd)
+	waitCleanup := b.waitAndCleanup
+	if waitCleanup == nil {
+		waitCleanup = waitAndCleanup
+	}
+	var cleanupErr error
+	terminate := func() {
+		if err := procgroup.TerminateTree(cmd, processGroupID); err != nil {
+			cleanupErr = errors.Join(cleanupErr, runner.ErrWorkerProcessReap, fmt.Errorf("terminate claude process tree: %w", err))
+		}
+	}
 	if err := errors.Join(stdoutWriter.Close(), stderrWriter.Close()); err != nil {
-		err = terminateWithCause(cmd, processGroupID, fmt.Errorf("close claude resume output writers: %w", err))
-		return errors.Join(err, stdin.Close(), waitAndCleanup(ctx, cmd, processGroupID, startedAt), stdout.Close(), stderrReader.Close())
+		terminate()
+		waitErr := waitCleanup(ctx, cmd, processGroupID, startedAt)
+		if errors.Is(waitErr, runner.ErrWorkerProcessReap) {
+			cleanupErr = errors.Join(cleanupErr, waitErr)
+			waitErr = nil
+		}
+		return errors.Join(fmt.Errorf("close claude resume output writers: %w", err), stdin.Close(), waitErr, stdout.Close(), stderrReader.Close()), cleanupErr
 	}
 
 	stderrDone := make(chan error, 1)
@@ -93,7 +109,7 @@ func (b *AgentBackend) verifyResumeSession(ctx context.Context, process runner.A
 	}()
 	waitDone := make(chan error, 1)
 	go func() {
-		waitDone <- waitAndCleanup(ctx, cmd, processGroupID, startedAt)
+		waitDone <- waitCleanup(ctx, cmd, processGroupID, startedAt)
 	}()
 
 	subtypes := []string{"initialize"}
@@ -102,7 +118,7 @@ func (b *AgentBackend) verifyResumeSession(ctx context.Context, process runner.A
 	}
 	handshakeDone := make(chan error, 1)
 	go func() {
-		handshakeDone <- verifyControlHandshake(stdin, bufio.NewReaderSize(stdout, 1<<20), subtypes, sandboxSettings)
+		handshakeDone <- verifyControlHandshake(stdin, bufio.NewReaderSize(stdout, maxControlHandshakeLineBytes), subtypes, sandboxSettings)
 	}()
 
 	var verifyErr error
@@ -113,12 +129,13 @@ func (b *AgentBackend) verifyResumeSession(ctx context.Context, process runner.A
 			verifyErr = errors.Join(verifyErr, err)
 		}
 		if verifyErr != nil {
-			verifyErr = terminateWithCause(cmd, processGroupID, verifyErr)
+			terminate()
 		}
 		select {
 		case waitErr = <-waitDone:
 		case <-ctx.Done():
-			verifyErr = terminateWithCause(cmd, processGroupID, errors.Join(verifyErr, context.Cause(ctx)))
+			verifyErr = errors.Join(verifyErr, context.Cause(ctx))
+			terminate()
 			waitErr = <-waitDone
 		}
 	case <-ctx.Done():
@@ -126,24 +143,30 @@ func (b *AgentBackend) verifyResumeSession(ctx context.Context, process runner.A
 		if err := stdin.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
 			verifyErr = errors.Join(verifyErr, err)
 		}
-		verifyErr = terminateWithCause(cmd, processGroupID, verifyErr)
+		terminate()
 		waitErr = <-waitDone
 		<-handshakeDone
 	}
 
 	stderrErr := <-stderrDone
 	closeErr := errors.Join(stdout.Close(), stderrReader.Close())
+	if errors.Is(waitErr, runner.ErrWorkerProcessReap) {
+		cleanupErr = errors.Join(cleanupErr, waitErr)
+	}
 	if stderrErr != nil {
 		waitErr = errors.Join(waitErr, fmt.Errorf("read claude resume stderr: %w", stderrErr))
 	}
 	if verifyErr != nil {
 		if ctx.Err() != nil {
-			return errors.Join(verifyErr, closeErr)
+			return errors.Join(verifyErr, closeErr), cleanupErr
 		}
-		return errors.Join(withStderrTail(verifyErr, stderr.String()), closeErr)
+		return errors.Join(withStderrTail(verifyErr, stderr.String()), closeErr), cleanupErr
+	}
+	if cleanupErr != nil {
+		return closeErr, withStderrTail(cleanupErr, stderr.String())
 	}
 	if waitErr != nil {
-		return errors.Join(withStderrTail(fmt.Errorf("%w: %w", ErrResumeUnavailable, waitErr), stderr.String()), closeErr)
+		return errors.Join(withStderrTail(fmt.Errorf("%w: %w", ErrResumeUnavailable, waitErr), stderr.String()), closeErr), nil
 	}
-	return closeErr
+	return closeErr, nil
 }

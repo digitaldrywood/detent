@@ -40,6 +40,7 @@ func TestRunnerClaudeResumeAvailabilityAndRecovery(t *testing.T) {
 		differentHost   bool
 		alterCheckout   bool
 		missingFence    bool
+		reapFailure     bool
 		wantErr         error
 		wantErrContains string
 		wantTurnCount   int
@@ -85,6 +86,13 @@ func TestRunnerClaudeResumeAvailabilityAndRecovery(t *testing.T) {
 			hasTranscript: true,
 			missingFence:  true,
 			wantErr:       runner.ErrExecutionAuthorityUnavailable,
+			wantTurnCount: 0,
+		},
+		{
+			name:          "probe reap failure aborts before recovery",
+			hasTranscript: false,
+			reapFailure:   true,
+			wantErr:       runner.ErrWorkerProcessReap,
 			wantTurnCount: 0,
 		},
 	}
@@ -200,12 +208,17 @@ func TestRunnerClaudeResumeAvailabilityAndRecovery(t *testing.T) {
 				},
 			}
 
+			var agentBackend runner.AgentBackend = backend
+			if test.reapFailure {
+				agentBackend = &reapFailingResumeBackend{backend: backend}
+			}
+
 			r, err := runner.NewRunner(runner.Dependencies{
 				ProjectID:     "prj_example",
 				Workflow:      config.Workflow{Config: cfg, Prompt: "Continue the issue"},
 				Store:         resumeStore,
 				Workspace:     gitWorkspace,
-				AgentBackends: map[string]runner.AgentBackend{"claude": backend},
+				AgentBackends: map[string]runner.AgentBackend{"claude": agentBackend},
 				ProcessSource: emptyProcesses,
 				Now:           func() time.Time { return now },
 			})
@@ -282,6 +295,9 @@ func TestRunnerClaudeResumeAvailabilityAndRecovery(t *testing.T) {
 				if len(turnCalls) != test.wantTurnCount {
 					t.Fatalf("turnCalls = %d, want %d", len(turnCalls), test.wantTurnCount)
 				}
+				if execution.recoveryDecision != nil {
+					t.Fatalf("recoveryDecision = %+v, want nil on error", execution.recoveryDecision)
+				}
 				return
 			}
 			if err != nil {
@@ -319,6 +335,18 @@ func runClaudeResumeGit(t *testing.T, dir string, args ...string) string {
 		t.Fatalf("git %v failed: %v\n%s", args, err, string(output))
 	}
 	return string(output)
+}
+
+type reapFailingResumeBackend struct {
+	backend *claudecode.AgentBackend
+}
+
+func (b *reapFailingResumeBackend) RunTurn(ctx context.Context, req runner.AgentTurnRequest, onUpdate runner.AgentUpdateHandler) (runner.AgentTurnResult, error) {
+	return b.backend.RunTurn(ctx, req, onUpdate)
+}
+
+func (b *reapFailingResumeBackend) VerifyResume(ctx context.Context, process runner.AgentProcessRequest, resume runner.AgentResume) error {
+	return errors.Join(b.backend.VerifyResume(ctx, process, resume), runner.ErrWorkerProcessReap)
 }
 
 type claudeResumeTestStore struct {

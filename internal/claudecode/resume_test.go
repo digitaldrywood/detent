@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/isolation"
@@ -75,6 +76,13 @@ func TestAgentBackendVerifyResume(t *testing.T) {
 			sessionID:  syntheticSessionID,
 			mode:       "control_error",
 			wantErr:    ErrResumeUnavailable,
+			wantCalled: true,
+		},
+		{
+			name:       "oversized control response",
+			sessionID:  syntheticSessionID,
+			mode:       "oversized",
+			wantErr:    bufio.ErrBufferFull,
 			wantCalled: true,
 		},
 	}
@@ -167,11 +175,12 @@ func TestAgentBackendVerifyResumeSandboxIsolation(t *testing.T) {
 	for _, test := range []struct {
 		name    string
 		mode    string
-		wantErr bool
+		wantErr error
 	}{
-		{name: "effective sandbox matches", mode: "sandbox_ok", wantErr: false},
-		{name: "weakened sandbox rejected", mode: "sandbox_weak", wantErr: true},
-		{name: "missing transcript under sandbox", mode: "missing", wantErr: true},
+		{name: "effective sandbox matches", mode: "sandbox_ok"},
+		{name: "weakened sandbox rejected", mode: "sandbox_weak", wantErr: errors.New("rejected")},
+		{name: "missing transcript under sandbox", mode: "missing", wantErr: ErrResumeUnavailable},
+		{name: "oversized response under sandbox", mode: "oversized", wantErr: bufio.ErrBufferFull},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -200,8 +209,11 @@ func TestAgentBackendVerifyResumeSandboxIsolation(t *testing.T) {
 				Workspace: ws,
 				TempDir:   tempDir,
 			}, runner.AgentResume{SessionID: syntheticSessionID})
-			if (err != nil) != test.wantErr {
-				t.Fatalf("VerifyResume() error = %v, wantErr = %t", err, test.wantErr)
+			if (err != nil) != (test.wantErr != nil) {
+				t.Fatalf("VerifyResume() error = %v, wantErr = %v", err, test.wantErr)
+			}
+			if (errors.Is(test.wantErr, bufio.ErrBufferFull) || errors.Is(test.wantErr, ErrResumeUnavailable)) && !errors.Is(err, test.wantErr) {
+				t.Fatalf("VerifyResume() error = %v, want %v", err, test.wantErr)
 			}
 			inputFormatCount := 0
 			for _, arg := range gotArgs {
@@ -224,33 +236,92 @@ func TestAgentBackendVerifyResumeAttemptFencing(t *testing.T) {
 
 	const syntheticSessionID = "33333333-3333-4333-8333-333333333333"
 
-	t.Run("tracks authorized launch", func(t *testing.T) {
-		t.Parallel()
-		ws := t.TempDir()
-		coverDir := t.TempDir()
-		var started, finished int
-		ctx := workspace.WithAttemptWorkspace(t.Context(), workspace.AttemptWorkspace{Organization: "org_example", Project: "prj_example", Attempt: "attempt_11111111111111111111111111111111"})
-		ctx = workspace.WithValidationProcessOwner(ctx, func(context.Context, workspace.Info, workspace.Issue, string) (workspace.ValidationProcess, error) {
-			return &fakeValidationProcess{
-				onStarted:  func(procgroup.Identity) error { started++; return nil },
-				onFinished: func(error) error { finished++; return nil },
-			}, nil
+	for _, test := range []struct {
+		name            string
+		mode            string
+		reapFail        bool
+		wantErr         error
+		wantNotErr      error
+		wantFinishedErr error
+	}{
+		{
+			name: "tracks authorized launch",
+			mode: "usable",
+		},
+		{
+			name:    "missing transcript reports clean reap",
+			mode:    "missing",
+			wantErr: ErrResumeUnavailable,
+		},
+		{
+			name:            "usable session preserves reap failure",
+			mode:            "usable",
+			reapFail:        true,
+			wantErr:         runner.ErrWorkerProcessReap,
+			wantNotErr:      ErrResumeUnavailable,
+			wantFinishedErr: runner.ErrWorkerProcessReap,
+		},
+		{
+			name:            "missing transcript preserves reap failure",
+			mode:            "missing",
+			reapFail:        true,
+			wantErr:         runner.ErrWorkerProcessReap,
+			wantFinishedErr: runner.ErrWorkerProcessReap,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			ws := t.TempDir()
+			coverDir := t.TempDir()
+			var started, finished int
+			var finishedErr error
+			ctx := workspace.WithAttemptWorkspace(t.Context(), workspace.AttemptWorkspace{Organization: "org_example", Project: "prj_example", Attempt: "attempt_11111111111111111111111111111111"})
+			ctx = workspace.WithValidationProcessOwner(ctx, func(context.Context, workspace.Info, workspace.Issue, string) (workspace.ValidationProcess, error) {
+				return &fakeValidationProcess{
+					onStarted: func(procgroup.Identity) error { started++; return nil },
+					onFinished: func(err error) error {
+						finished++
+						finishedErr = err
+						return nil
+					},
+				}, nil
+			})
+			backend := newTestBackend(t, Options{
+				CommandFactoryWithArgs: func(ctx context.Context, args []string) *exec.Cmd {
+					cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestClaudeResumeVerifyHelper$", "--")
+					cmd.Args = append(cmd.Args, args...)
+					cmd.Env = append(os.Environ(), resumeVerifyHelperEnv+"="+test.mode, "GOCOVERDIR="+coverDir)
+					return cmd
+				},
+			})
+			if test.reapFail {
+				backend.waitAndCleanup = func(waitCtx context.Context, cmd *exec.Cmd, groupID int, startedAt time.Time) error {
+					return errors.Join(waitAndCleanup(waitCtx, cmd, groupID, startedAt), runner.ErrWorkerProcessReap)
+				}
+			}
+			err := backend.VerifyResume(ctx, runner.AgentProcessRequest{Workspace: ws, TempDir: t.TempDir()}, runner.AgentResume{SessionID: syntheticSessionID})
+			if test.wantErr == nil {
+				if err != nil {
+					t.Fatalf("VerifyResume() error = %v", err)
+				}
+			} else if !errors.Is(err, test.wantErr) {
+				t.Fatalf("VerifyResume() error = %v, want %v", err, test.wantErr)
+			}
+			if test.wantNotErr != nil && errors.Is(err, test.wantNotErr) {
+				t.Fatalf("VerifyResume() error = %v, must not wrap %v", err, test.wantNotErr)
+			}
+			if started != 1 || finished != 1 {
+				t.Fatalf("fenced process owner calls started=%d finished=%d, want 1/1", started, finished)
+			}
+			if test.wantFinishedErr == nil {
+				if finishedErr != nil {
+					t.Fatalf("Finished cleanupErr = %v, want nil", finishedErr)
+				}
+			} else if !errors.Is(finishedErr, test.wantFinishedErr) {
+				t.Fatalf("Finished cleanupErr = %v, want %v", finishedErr, test.wantFinishedErr)
+			}
 		})
-		backend := newTestBackend(t, Options{
-			CommandFactoryWithArgs: func(ctx context.Context, args []string) *exec.Cmd {
-				cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestClaudeResumeVerifyHelper$", "--")
-				cmd.Args = append(cmd.Args, args...)
-				cmd.Env = append(os.Environ(), resumeVerifyHelperEnv+"=usable", "GOCOVERDIR="+coverDir)
-				return cmd
-			},
-		})
-		if err := backend.VerifyResume(ctx, runner.AgentProcessRequest{Workspace: ws, TempDir: t.TempDir()}, runner.AgentResume{SessionID: syntheticSessionID}); err != nil {
-			t.Fatalf("VerifyResume() error = %v", err)
-		}
-		if started != 1 || finished != 1 {
-			t.Fatalf("fenced process owner calls started=%d finished=%d, want 1/1", started, finished)
-		}
-	})
+	}
 
 	t.Run("fails closed without owner", func(t *testing.T) {
 		t.Parallel()
@@ -360,6 +431,10 @@ func TestClaudeResumeVerifyHelper(t *testing.T) {
 	if mode == "invalid_json" {
 		fmt.Fprintln(os.Stdout, "not-json")
 		os.Exit(1)
+	}
+	if mode == "oversized" {
+		fmt.Fprintln(os.Stdout, strings.Repeat("x", maxControlHandshakeLineBytes+64))
+		os.Exit(0)
 	}
 
 	args := argsAfterDashDash(os.Args)
