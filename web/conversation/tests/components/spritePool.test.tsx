@@ -1,11 +1,12 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { createMemoryHistory, createRootRoute, createRouter, RouterProvider } from "@tanstack/react-router";
+import { createMemoryHistory, createRootRoute, createRoute, createRouter, Outlet, RouterProvider } from "@tanstack/react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ClientContext } from "../../src/app/client.ts";
 import { RunnersSettings } from "../../src/app/fleet/RunnersSection.tsx";
+import { searchSettings, settingsSearchItems } from "../../src/components/settings/settingsSearch.ts";
 import type { ConversationClient } from "../../src/runtime/bootstrap.ts";
 import type { SpritePool, ProjectSpriteAllocation } from "../../src/contracts/account.ts";
 import { ProjectSpriteControls } from "../../src/app/account/ProjectSpriteControls.tsx";
@@ -190,9 +191,16 @@ describe("Project Sprite count controls", () => {
 const member = { name: "build-sprite", state: "enrolled", runner_id: "runner_build", bootstrap_log: "", idle_since: "" };
 const emptyPool = { min_runners: 0, max_runners: 0, idle_seconds: 300, bootstrap: "", revision: 1, members: [] as typeof member[] };
 
-function mountPool(pool: typeof SpritePool.Type = emptyPool, token: boolean | "failed" = false, saveError?: string) {
+function mountPool(
+  pool: typeof SpritePool.Type = emptyPool,
+  token: boolean | "failed" = false,
+  saveError?: string,
+  fleetRunners: typeof fleet.runners = [{ ...fleet.runners[0]!, health: "online" }],
+) {
+  let poolRequests = 0;
   vi.stubGlobal("fetch", vi.fn(async (input: string, init?: RequestInit) => {
     if (String(input).endsWith("/sprite-pool")) {
+      poolRequests += 1;
       if (init?.method === "PUT" && saveError) return new Response(JSON.stringify({ code: "invalid_request", message: saveError }), { status: 422 });
       if (init?.method === "PUT") pool = { ...pool, ...JSON.parse(String(init.body)), revision: pool.revision + 1 };
       return new Response(JSON.stringify(pool));
@@ -201,7 +209,7 @@ function mountPool(pool: typeof SpritePool.Type = emptyPool, token: boolean | "f
       if (token === "failed") return new Response("{}", { status: 503 });
       return new Response(JSON.stringify({ kind: "fly_sprites_token", present: token }));
     }
-    return new Response(JSON.stringify({ ...fleet, runners: [{ ...fleet.runners[0], health: "online" }] }));
+    return new Response(JSON.stringify({ ...fleet, runners: fleetRunners }));
   }));
   const client = {
     account: {
@@ -217,6 +225,7 @@ function mountPool(pool: typeof SpritePool.Type = emptyPool, token: boolean | "f
     history: createMemoryHistory({ initialEntries: ["/"] }),
   });
   render(<ClientContext.Provider value={client}><RouterProvider router={router as never} /></ClientContext.Provider>);
+  return { getPoolRequests: () => poolRequests };
 }
 
 describe("Sprite pool setup and attention", () => {
@@ -338,5 +347,84 @@ describe("Sprite pool setup and attention", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     await screen.findByRole("link", { name: "Needs attention 0" });
     expect(screen.getByTestId("sprite-pool-row").textContent).toContain("Not set up.");
+  });
+
+  it("keeps Fly Sprites stable without refetch looping when the fleet is empty and a pool member is unenrolled", async () => {
+    const unenrolled = { ...member, name: "sprite-provisioning", state: "provisioning", status: "provisioning", runner_id: "", allocation_project_id: "project_build" };
+    const { getPoolRequests } = mountPool({ ...emptyPool, max_runners: 4, members: [unenrolled] }, true, undefined, []);
+    const row = await screen.findByTestId("sprite-member-row");
+    expect(within(row).getByText("sprite-provisioning")).toBeDefined();
+    expect(within(row).getByText("Provisioning")).toBeDefined();
+    expect(within(row).getByText("detent.build")).toBeDefined();
+    await waitFor(() => expect(screen.getByTestId("sprite-pool-row").textContent).toContain("1 members"));
+    fireEvent.click(screen.getByRole("button", { name: "Configure pool" }));
+    const dialog = await screen.findByRole("dialog", { name: "Organization Sprite pool" });
+    expect(within(dialog).getByText("sprite-provisioning · provisioning")).toBeDefined();
+    expect(getPoolRequests()).toBe(1);
+    expect(screen.getByTestId("sprite-member-row")).toBeDefined();
+  });
+
+  it.each([
+    { query: "Runners", targetId: "settings-runners" },
+    { query: "Fly Sprites", targetId: "settings-sprites" },
+  ])("navigates from Sprites token to /settings/integrations#sprites and handles #$targetId search target", async ({ query, targetId }) => {
+    const originalScrollIntoView = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollIntoView");
+    try {
+      const scrolled: Element[] = [];
+      const scrollIntoView = vi.fn(function (this: Element) { scrolled.push(this); });
+      Object.defineProperty(HTMLElement.prototype, "scrollIntoView", { configurable: true, value: scrollIntoView });
+      vi.stubGlobal("matchMedia", vi.fn(() => ({ matches: true })));
+      vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+        if (String(input).endsWith("/sprite-pool")) return new Response(JSON.stringify(emptyPool));
+        if (String(input).endsWith("/secrets/fly_sprites_token")) return new Response(JSON.stringify({ kind: "fly_sprites_token", present: true }));
+        return new Response(JSON.stringify({ ...fleet, runners: [{ ...fleet.runners[0]!, health: "online" }] }));
+      }));
+      const client = {
+        account: {
+          organization: { id: "org_build", name: "Build" },
+          actor: { can_manage: true, can_manage_runners: false },
+          projects: [{ id: "project_build", name: "detent.build", can_write: true }],
+          base_path: "/organizations/org_build",
+        },
+        http: { origin: "", apiBase: "/api/v2/organizations/org_build", csrfToken: "csrf" },
+      } as unknown as ConversationClient;
+      const onNavigate = vi.fn();
+      const rootRoute = createRootRoute({ component: Outlet });
+      const runnersRoute = createRoute({
+        getParentRoute: () => rootRoute,
+        path: "/settings/runners",
+        component: () => <RunnersSettings onNavigate={onNavigate} />,
+      });
+      const integrationsRoute = createRoute({
+        getParentRoute: () => rootRoute,
+        path: "/settings/integrations",
+        component: () => <div id="sprites">Sprites integration target</div>,
+      });
+      const router = createRouter({
+        routeTree: rootRoute.addChildren([runnersRoute, integrationsRoute]),
+        history: createMemoryHistory({ initialEntries: [`/settings/runners#${targetId}`] }),
+      });
+      render(<ClientContext.Provider value={client}><RouterProvider router={router as never} /></ClientContext.Provider>);
+      await waitFor(() => expect(scrollIntoView).toHaveBeenCalled());
+      const hit = searchSettings(query, settingsSearchItems(["runners"]))[0];
+      expect(hit?.to).toBe("/settings/runners");
+      expect(hit?.targetId).toBe(targetId);
+      const targetElement = document.getElementById(targetId);
+      expect(targetElement).toBeTruthy();
+      expect(scrolled.some((element) => targetElement!.contains(element))).toBe(true);
+      await waitFor(() => expect(router.state.location.hash).toBe(""));
+      const tokenLink = await screen.findByRole("link", { name: "Sprites token" });
+      fireEvent.click(tokenLink);
+      await screen.findByText("Sprites integration target");
+      expect(router.state.location.pathname).toBe("/settings/integrations");
+      expect(router.state.location.hash).toBe("sprites");
+      expect(onNavigate).not.toHaveBeenCalled();
+    } finally {
+      if (originalScrollIntoView) {
+        Object.defineProperty(HTMLElement.prototype, "scrollIntoView", originalScrollIntoView);
+      } else {
+        delete (HTMLElement.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+      }
+    }
   });
 });

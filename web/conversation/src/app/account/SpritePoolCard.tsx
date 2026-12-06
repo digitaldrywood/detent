@@ -8,16 +8,18 @@ import { ContextHelp } from "../components/ContextHelp.tsx";
 import { setupKey, retireKey } from "./idempotency.ts";
 import { Input } from "../../components/ui/input.tsx";
 import { SettingsRow, SettingsWarning } from "../settings/settingsLayout.tsx";
+import type { SpritePoolMember } from "../fleet/runnerPresentation.ts";
 import { AccountError } from "./api.ts";
 import { useAccountApi, useAccountBootstrap } from "./context.ts";
 import { useResource } from "./useResource.ts";
 
-export function SpritePoolCard({ projectId, canManage, compact = false, attentionOnly = false, onAttentionChange }: {
+export function SpritePoolCard({ projectId, canManage, compact = false, attentionOnly = false, onAttentionChange, onMembersChange }: {
   readonly projectId: string;
   readonly canManage: boolean;
   readonly compact?: boolean;
   readonly attentionOnly?: boolean;
   readonly onAttentionChange?: (projectId: string, needsAttention: boolean) => void;
+  readonly onMembersChange?: (members: readonly SpritePoolMember[]) => void;
 }): React.ReactElement {
   const api = useAccountApi();
   const account = useAccountBootstrap();
@@ -66,7 +68,7 @@ export function SpritePoolCard({ projectId, canManage, compact = false, attentio
   }
 
   const title = "Organization Sprite pool";
-  const visibleMembers = pool.value?.members.filter((member) => member.state !== "deleted") ?? [];
+  const visibleMembers = React.useMemo(() => pool.value?.members.filter((member) => member.state !== "deleted") ?? [], [pool.value]);
   const turnedOn = pool.value !== undefined && (pool.value.max_runners > 0 || visibleMembers.length > 0);
   const notSetUp = pool.value !== undefined && !turnedOn;
   const needsAttention = turnedOn && !token.loading && (token.error !== null || token.value?.present === false);
@@ -78,6 +80,9 @@ export function SpritePoolCard({ projectId, canManage, compact = false, attentio
   React.useEffect(() => {
     if (compact) onAttentionChange?.(projectId, needsAttention);
   }, [compact, projectId, needsAttention, onAttentionChange]);
+  React.useEffect(() => {
+    if (compact && pool.value !== undefined) onMembersChange?.(visibleMembers);
+  }, [compact, pool.value, visibleMembers, onMembersChange]);
   const status = unavailable ? "Could not load the pool." : pool.value === undefined ? (forbidden ? "Owner or admin access required." : "Loading…") : notSetUp ? "Not set up." : `${visibleMembers.length} members`;
   const content = <div className="w-full space-y-4 py-4">
       <p className="text-sm text-muted-foreground">{context}</p>

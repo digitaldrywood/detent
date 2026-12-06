@@ -53,7 +53,7 @@ import { Skeleton } from "../../components/ui/skeleton.tsx";
 import { SettingsHelp } from "./SettingsHelp.tsx";
 import { cn } from "../../lib/utils.ts";
 import { formatCount, formatUsd } from "../usage/usageFormat.ts";
-import { SettingsPageContainer, SettingsRow, SettingsSection } from "./settingsLayout.tsx";
+import { SETTINGS_HEADER_LINK_CLASSNAME, SettingsPageContainer, SettingsRow, SettingsSection } from "./settingsLayout.tsx";
 import { ProjectsSettings } from "./ProjectsSettings.tsx";
 export { ProjectsSettings } from "./ProjectsSettings.tsx";
 import { SpritesCard } from "../account/SpritesCard.tsx";
@@ -233,7 +233,18 @@ export function IntegrationsSettings(): React.ReactElement {
   const bootstrap = useAccountBootstrap();
   return <SettingsPageContainer>
     <SlackSettings />
-    {bootstrap ? <SettingsSection title="Organization Sprites"><SpritesCard projectId="" canManage={bootstrap.actor.can_manage} /></SettingsSection> : null}
+    {bootstrap ? <SettingsSection
+      title="Organization Sprites"
+      headerAction={
+        <Link
+          to="/settings/runners"
+          hash="settings-sprites"
+          className={SETTINGS_HEADER_LINK_CLASSNAME}
+        >
+          Manage Fly Sprites <ArrowRightIcon aria-hidden="true" className="size-3.5" />
+        </Link>
+      }
+    ><SpritesCard projectId="" canManage={bootstrap.actor.can_manage} /></SettingsSection> : null}
   </SettingsPageContainer>;
 }
 

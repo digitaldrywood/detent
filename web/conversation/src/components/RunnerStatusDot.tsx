@@ -1,16 +1,40 @@
 import type { FleetRunner } from "../contracts/account.ts";
 import { cn } from "../lib/utils.ts";
 
+export type RunnerStatusDotTone = "success" | "warning" | "error" | "info" | "muted";
+
+const TONE_CLASS: Record<RunnerStatusDotTone, string> = {
+  success: "bg-success",
+  warning: "bg-warning",
+  error: "bg-error",
+  info: "bg-info",
+  muted: "bg-muted-foreground",
+};
+
 export function RunnerStatusDot({
   runner,
+  status,
   className,
 }: {
   readonly runner?: Pick<
     FleetRunner,
     "state" | "health" | "claim_refusal_reason"
   > & Partial<Pick<FleetRunner, "connection_health" | "update" | "problems">>;
+  readonly status?: { readonly label: string; readonly tone: RunnerStatusDotTone };
   readonly className?: string;
 }) {
+  if (status) {
+    return (
+      <span
+        role="img"
+        aria-label={status.label}
+        title={status.label}
+        className={cn("inline-flex shrink-0 items-center", className)}
+      >
+        <span aria-hidden="true" className={cn("size-2 shrink-0 rounded-full", TONE_CLASS[status.tone])} />
+      </span>
+    );
+  }
   const offline = ["offline", "stale", "revoked", "expired"].includes(runner?.connection_health ?? runner?.health ?? "");
   const draining = runner?.state === "draining";
   const failed =
