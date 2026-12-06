@@ -19,6 +19,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerfleet"
+	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/sprites"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
@@ -69,16 +70,23 @@ type spriteWakeCandidate struct {
 	envelope    hubsecrets.Envelope
 }
 
-func (s *SpriteService) WakeSpriteRunners(ctx context.Context, scope hubscope.NativeScope, state string) (int, error) {
-	if s.deps.SecretKeys == nil {
-		return 0, nil
-	}
+const maxRemoteCheckWakeCount = 10
+
+func (s *SpriteService) spriteWakeHTTPClient() http.Client {
 	client := http.Client{Timeout: 45 * time.Second}
 	if s.deps.SpritesHTTPClient != nil {
 		client = *s.deps.SpritesHTTPClient
 		client.Timeout = 45 * time.Second
 	}
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return client
+}
+
+func (s *SpriteService) WakeSpriteRunners(ctx context.Context, scope hubscope.NativeScope, state string) (int, error) {
+	if s.deps.SecretKeys == nil {
+		return 0, nil
+	}
+	client := s.spriteWakeHTTPClient()
 	woken := 0
 	last := ""
 	for {
@@ -246,14 +254,207 @@ func (s *SpriteService) wakeSpriteRunnerWithSecret(ctx context.Context, scope, s
 	return readErr == nil && response.StatusCode >= 200 && response.StatusCode <= 299, nil
 }
 
+func (s *SpriteService) WakeSpriteRunnersForRemoteChecks(ctx context.Context, scope hubscope.NativeScope) (int, error) {
+	if s.deps.SecretKeys == nil {
+		return 0, nil
+	}
+	now := s.deps.Clock()
+	type sleepingSprite struct {
+		runnerID      string
+		machineID     tracker.MachineID
+		name          string
+		projectScoped bool
+	}
+	var (
+		claimable      int64
+		awakeOrPending int
+		sleeping       []sleepingSprite
+	)
+	err := s.deps.AccessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
+		remoteStore, ok := r.(leasestore.RemoteCheckJobStore)
+		if !ok {
+			return nil
+		}
+		var err error
+		claimable, err = remoteStore.CountClaimableRemoteCheckJobs(ctx, scope.Project, "linux", now, maxRemoteCheckWakeCount)
+		if err != nil || claimable == 0 {
+			return err
+		}
+		var (
+			pool      postgres.SpritePool
+			hasPool   bool
+			target    postgres.SpriteAllocation
+			hasTarget bool
+		)
+		spriteReader, hasSpriteReader := r.(postgres.SpriteReader)
+		if hasSpriteReader {
+			pool, err = spriteReader.SpritePool(ctx)
+			if err == nil {
+				hasPool = true
+			} else if !errors.Is(err, corestore.ErrNotFound) {
+				return err
+			}
+			target, err = spriteReader.SpriteAllocation(ctx, scope.Project)
+			if err == nil {
+				hasTarget = true
+				if target.DesiredCount == 0 {
+					claimable = 0
+					return nil
+				}
+			} else if !errors.Is(err, corestore.ErrNotFound) {
+				return err
+			}
+		}
+		reader, ok := r.(runnerstore.RoutingPageReader)
+		if !ok {
+			return hubapi.NativeWorkItemStorageUnavailable()
+		}
+		urgent, err := r.RunnerUrgentUpdate(ctx)
+		if err != nil {
+			return err
+		}
+		for offset := 0; ; offset += corestore.MaxPageSize {
+			page, err := reader.RunnerProjectRoutingRecords(ctx, scope.Project, corestore.MaxPageSize, offset, now)
+			if err != nil {
+				return err
+			}
+			for _, record := range page {
+				rview := s.deps.RunnerFromRoutingRecord(record, now, urgent)
+				if record.Record.Machine.SpriteName != rview.Hostname || !sprites.ValidSlug(record.Record.Machine.SpriteName) {
+					continue
+				}
+				if rview.State != "active" || rview.Health == "revoked" || rview.Health == "expired" {
+					continue
+				}
+				if rview.Scope != "organization" && !slices.Contains(rview.ProjectIDs, scope.Project) {
+					continue
+				}
+				member, err := r.RunnerSpriteMembershipByEnrollment(ctx, record.Record.Identity.EnrollmentID)
+				if err != nil && !errors.Is(err, corestore.ErrNotFound) {
+					return err
+				}
+				if err == nil {
+					if member.State != "enrolled" {
+						continue
+					}
+					if member.AllocationProjectID != "" {
+						if member.AllocationProjectID != scope.Project && (!hasPool || !pool.ShareIdleCapacity) {
+							continue
+						}
+						if spriteReader != nil {
+							alloc, allocErr := spriteReader.SpriteAllocation(ctx, member.AllocationProjectID)
+							if errors.Is(allocErr, corestore.ErrNotFound) || (allocErr == nil && alloc.DesiredCount <= 0) {
+								continue
+							}
+							if allocErr != nil {
+								return allocErr
+							}
+						}
+					} else if hasTarget && hasPool && !pool.ShareIdleCapacity {
+						continue
+					}
+				}
+				paused := now.Sub(rview.LastHeartbeatAt) >= SpriteRunnerIdle
+				woke := record.Record.Machine.SpriteWokenAt
+				pending := paused && woke != nil && !now.Before(*woke) && now.Sub(*woke) < time.Minute
+				if !paused || pending {
+					awakeOrPending++
+					continue
+				}
+				failedAt := record.Record.Machine.SpriteWakeFailedAt
+				if failedAt != nil && !now.Before(*failedAt) && now.Sub(*failedAt) < time.Minute {
+					continue
+				}
+				sleeping = append(sleeping, sleepingSprite{
+					runnerID:      rview.RunnerID,
+					machineID:     rview.MachineID,
+					name:          rview.Hostname,
+					projectScoped: rview.Scope != "organization",
+				})
+			}
+			if len(page) < corestore.MaxPageSize {
+				return nil
+			}
+		}
+	})
+	if err != nil {
+		return 0, err
+	}
+	needed := int(claimable) - awakeOrPending
+	if needed <= 0 || len(sleeping) == 0 {
+		return 0, nil
+	}
+	allowed, err := s.deps.MonthlySpriteAllowed(ctx, scope, now)
+	if err != nil || !allowed {
+		return 0, err
+	}
+	slices.SortFunc(sleeping, func(a, b sleepingSprite) int {
+		if a.projectScoped != b.projectScoped {
+			if a.projectScoped {
+				return -1
+			}
+			return 1
+		}
+		if n := strings.Compare(a.name, b.name); n != 0 {
+			return n
+		}
+		return strings.Compare(a.runnerID, b.runnerID)
+	})
+	client := s.spriteWakeHTTPClient()
+	woken := 0
+	attempts := 0
+	for _, item := range sleeping {
+		if woken >= needed || attempts >= needed {
+			break
+		}
+		secretScope, envelope, err := s.SpriteWakeSecret(ctx, nil, scope, item.name)
+		if errors.Is(err, corestore.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return woken, err
+		}
+		attempts++
+		started, err := s.wakeSpriteRunnerWithSecret(ctx, scope, secretScope, &client, item.name, envelope)
+		if err != nil {
+			return woken, err
+		}
+		failedAt := ""
+		if !started {
+			failedAt = hubapi.FormatHubTime(s.deps.Clock())
+		}
+		candidate := spriteWakeCandidate{
+			runnerID:    item.runnerID,
+			machineID:   item.machineID,
+			name:        item.name,
+			secretScope: secretScope,
+			envelope:    envelope,
+		}
+		if err := s.recordSpriteWakeFacts(ctx, scope, candidate, failedAt, started); err != nil {
+			return woken, err
+		}
+		if started {
+			woken++
+		}
+	}
+	return woken, nil
+}
+
 func (s *SpriteService) WakeOrganizationSpriteRunners(ctx context.Context, scope hubscope.NativeScope) (int, error) {
 	type target struct {
 		project tracker.ProjectID
 		state   string
 		rank    int64
 	}
+	type remoteCheckTarget struct {
+		project tracker.ProjectID
+		rank    int64
+	}
 	var targets []target
+	var remoteCheckTargets []remoteCheckTarget
+	now := s.deps.Clock()
 	err := s.deps.AccessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
+		remoteStore, hasRemoteStore := r.(leasestore.RemoteCheckJobStore)
 		after := tracker.ProjectID("")
 		for {
 			page, err := r.Projects(ctx, after, corestore.MaxPageSize)
@@ -272,12 +473,21 @@ func (s *SpriteService) WakeOrganizationSpriteRunners(ctx context.Context, scope
 					if !state.Dispatchable || state.Terminal {
 						continue
 					}
-					candidates, err := r.CandidatePage(ctx, claimstore.CandidateQuery{ProjectID: project.ID, Scope: string(project.ID), States: []string{state.Name}, AvailableAt: s.deps.Clock(), Limit: 1})
+					candidates, err := r.CandidatePage(ctx, claimstore.CandidateQuery{ProjectID: project.ID, Scope: string(project.ID), States: []string{state.Name}, AvailableAt: now, Limit: 1})
 					if err != nil {
 						return err
 					}
 					if len(candidates.Items) > 0 {
 						targets = append(targets, target{project: project.ID, state: state.Name, rank: project.SchedulingRank})
+					}
+				}
+				if hasRemoteStore {
+					claimable, err := remoteStore.CountClaimableRemoteCheckJobs(ctx, project.ID, "linux", now, 1)
+					if err != nil {
+						return err
+					}
+					if claimable > 0 {
+						remoteCheckTargets = append(remoteCheckTargets, remoteCheckTarget{project: project.ID, rank: project.SchedulingRank})
 					}
 				}
 			}
@@ -307,10 +517,27 @@ func (s *SpriteService) WakeOrganizationSpriteRunners(ctx context.Context, scope
 		}
 		return strings.Compare(a.state, b.state)
 	})
+	slices.SortFunc(remoteCheckTargets, func(a, b remoteCheckTarget) int {
+		if a.rank < b.rank {
+			return -1
+		}
+		if a.rank > b.rank {
+			return 1
+		}
+		return strings.Compare(string(a.project), string(b.project))
+	})
 	total := 0
 	for _, target := range targets {
 		scope.Project = target.project
 		count, err := s.WakeSpriteRunners(ctx, scope, target.state)
+		if err != nil {
+			return total, err
+		}
+		total += count
+	}
+	for _, target := range remoteCheckTargets {
+		scope.Project = target.project
+		count, err := s.WakeSpriteRunnersForRemoteChecks(ctx, scope)
 		if err != nil {
 			return total, err
 		}

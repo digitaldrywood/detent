@@ -14,4 +14,5 @@ type RemoteCheckJobStore interface {
 	RenewRemoteCheckJobLease(ctx context.Context, project tracker.ProjectID, jobID string, input tracker.RemoteCheckJobRenewRequest, now time.Time) (tracker.RemoteCheckJobRenewResponse, error)
 	CompleteRemoteCheckJob(ctx context.Context, project tracker.ProjectID, jobID string, input tracker.RemoteCheckJobCompleteRequest, now time.Time) (tracker.RemoteCheckJob, error)
 	CancelRemoteCheckJob(ctx context.Context, project tracker.ProjectID, jobID string, now time.Time) (tracker.RemoteCheckJob, error)
+	CountClaimableRemoteCheckJobs(ctx context.Context, project tracker.ProjectID, runnerOS string, now time.Time, maxCount int) (int64, error)
 }
