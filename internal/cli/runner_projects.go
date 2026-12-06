@@ -669,6 +669,16 @@ func runnerProjectsForIdentity(ctx context.Context, cfg globalconfig.Config, cli
 				if !preserved && selected.GlobalWorker.AllowLocalBinding == nil {
 					selected.GlobalWorker.AllowLocalBinding = new(desired.AllowLocalBinding)
 				}
+			} else {
+				for _, prev := range previous {
+					if prev.ID == selected.ID {
+						selected.Paused = prev.Paused
+						if prev.GlobalWorker.AllowLocalBinding != nil {
+							selected.GlobalWorker.AllowLocalBinding = new(*prev.GlobalWorker.AllowLocalBinding)
+						}
+						break
+					}
+				}
 			}
 		}
 		cfg.Projects = append(cfg.Projects, selected)

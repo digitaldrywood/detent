@@ -315,12 +315,14 @@ func NewContext(ctx context.Context, cfg Config, deps Dependencies) (*Project, e
 		Release:            releaseCoordinator,
 		Logger:             logger,
 	}
-	orch, err = orchestratorFactory(orchConfig, orchDeps)
-	if err != nil {
-		return nil, errors.Join(fmt.Errorf("create project orchestrator: %w", err))
-	}
-	if orch == nil {
-		return nil, errors.Join(ErrMissingOrchestrator)
+	if deps.CheckWorkerLoop == nil {
+		orch, err = orchestratorFactory(orchConfig, orchDeps)
+		if err != nil {
+			return nil, errors.Join(fmt.Errorf("create project orchestrator: %w", err))
+		}
+		if orch == nil {
+			return nil, errors.Join(ErrMissingOrchestrator)
+		}
 	}
 	if workflow.Config.Policy.ID != "" {
 		if updater, ok := deps.Runner.(workflowUpdater); ok {
@@ -599,7 +601,7 @@ func (p *Project) start(ctx context.Context, opts startOptions) error {
 		p.mu.Unlock()
 		return ErrProjectStopped
 	}
-	if p.orchestrator == nil {
+	if p.checkWorkerLoop == nil && p.orchestrator == nil {
 		orch, err := p.orchFactory(p.orchConfig, p.orchDeps)
 		if err != nil {
 			p.mu.Unlock()
@@ -629,11 +631,11 @@ func (p *Project) start(ctx context.Context, opts startOptions) error {
 		p.publishStarted()
 	}
 
-	if opts.draining {
+	if opts.draining && orch != nil {
 		orch.BeginDrain()
 	}
 	go p.run(runCtx, done, orch)
-	if opts.draining {
+	if opts.draining && orch != nil {
 		return orch.Drain(ctx)
 	}
 	return nil
