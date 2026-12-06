@@ -466,17 +466,19 @@ func TestSchedulerEnrolledUpdate(t *testing.T) {
 				if !witnessed.Supported || !witnessed.Running.VerifiedRelease || witnessed.Running.Source != "release" || witnessed.Receipt.Running == nil || witnessed.Receipt.Request != request || witnessed.Receipt.Applied.Commit != strings.Repeat("c", 40) || witnessed.Receipt.Applied.SHA256 != strings.Repeat("d", 64) {
 					t.Fatalf("post-start verified running proof was not retained: %+v", witnessed)
 				}
+				driftRequest := request
 				if nextRequest != nil && nextRequest.Version == request.Version {
 					matching := resumed.EnrolledUpdate(t.Context(), resumedRunning, nextRequest)
-					if matching.Receipt.Status != "running" || !matching.Running.VerifiedRelease || matching.Receipt.Request != request || updater.applyCalls != 1 {
+					if matching.Receipt.Status != "running" || !matching.Running.VerifiedRelease || matching.Receipt.Request != *nextRequest || matching.Receipt.Applied == nil || !matching.Receipt.Applied.Matches(resumedRunning) || updater.applyCalls != 1 {
 						t.Fatalf("equivalent post-start request lost verified proof: %+v", matching)
 					}
+					driftRequest = *nextRequest
 				}
 				newer := resumedRunning
 				newer.Version = "1.2.5"
 				newer.SHA256 = strings.Repeat("f", 64)
 				drift := resumed.EnrolledUpdate(t.Context(), newer, nil)
-				fleet := runnerauth.Runner{Binding: runnerauth.Binding{RunnerID: "runner"}, Health: "online", ConnectionHealth: "online", LastHeartbeatAt: now, Update: drift, Routing: runnerauth.Routing{UpdateRequest: &request}}
+				fleet := runnerauth.Runner{Binding: runnerauth.Binding{RunnerID: "runner"}, Health: "online", ConnectionHealth: "online", LastHeartbeatAt: now, Update: drift, Routing: runnerauth.Routing{UpdateRequest: &driftRequest}}
 				fleet.Update.ReceivedAt = now
 				if fleet.UpdateView(now).Status != "drifted" {
 					t.Fatalf("later local update retained a pending remote request: %+v", fleet.UpdateView(now))
@@ -624,21 +626,23 @@ func TestSchedulerDevelopmentBuildSkipsDiscovery(t *testing.T) {
 func TestSchedulerEnrolledAlreadyOnTarget(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
-		name           string
-		runningVersion string
-		requestVersion string
-		lastApplied    string
-		staleRevision  bool
-		unsupported    bool
-		priorRefused   bool
-		wantStatus     string
-		wantReason     string
+		name            string
+		runningVersion  string
+		requestVersion  string
+		lastApplied     string
+		staleRevision   bool
+		unsupported     bool
+		priorRefused    bool
+		secondRequestID string
+		wantStatus      string
+		wantReason      string
 	}{
 		{
-			name:           "already on verified target resolves running",
-			runningVersion: "1.2.4",
-			requestVersion: "1.2.4",
-			wantStatus:     "running",
+			name:            "already on verified target resolves running",
+			runningVersion:  "1.2.4",
+			requestVersion:  "1.2.4",
+			secondRequestID: "update-follow-hub-second",
+			wantStatus:      "running",
 		},
 		{
 			name:           "already on verified target with stale revision after out-of-band rollout resolves running",
@@ -760,9 +764,41 @@ func TestSchedulerEnrolledAlreadyOnTarget(t *testing.T) {
 					t.Fatalf("running receipt missing build evidence: %+v", observed.Receipt)
 				}
 			}
+			now = now.Add(time.Minute)
 			repeated := scheduler.EnrolledUpdate(t.Context(), running, &request)
-			if repeated == nil || repeated.Receipt == nil || repeated.Receipt.Status != test.wantStatus || updater.applyCalls != 0 || reservations != 0 || restarts != 0 {
-				t.Fatalf("repeated=%+v applies=%d reservations=%d restarts=%d", repeated, updater.applyCalls, reservations, restarts)
+			if repeated == nil || repeated.Receipt == nil || repeated.Receipt.Status != test.wantStatus || !repeated.Receipt.ObservedAt.Equal(observed.Receipt.ObservedAt) || updater.applyCalls != 0 || reservations != 0 || restarts != 0 {
+				t.Fatalf("repeated=%+v wantObservedAt=%v applies=%d reservations=%d restarts=%d", repeated, observed.Receipt.ObservedAt, updater.applyCalls, reservations, restarts)
+			}
+			if test.secondRequestID != "" {
+				secondRequest := request
+				secondRequest.ID = test.secondRequestID
+				secondRequest.RequestedAt = now
+				now = now.Add(time.Minute)
+				second := scheduler.EnrolledUpdate(t.Context(), running, &secondRequest)
+				if second == nil || second.Validate() != nil || second.Receipt == nil {
+					t.Fatalf("second=%+v", second)
+				}
+				if second.Receipt.Status != "running" || !second.Receipt.Request.Matches(secondRequest) {
+					t.Fatalf("second receipt=%+v, want running for request %+v", second.Receipt, secondRequest)
+				}
+				if second.Receipt.Applied == nil || !second.Receipt.Applied.Matches(running) || second.Receipt.Running == nil || !second.Receipt.Running.Matches(running) {
+					t.Fatalf("second receipt missing build evidence: %+v", second.Receipt)
+				}
+				if updater.applyCalls != 0 || reservations != 0 || restarts != 0 {
+					t.Fatalf("second request triggered side effects: applies=%d reservations=%d restarts=%d", updater.applyCalls, reservations, restarts)
+				}
+				second.ReceivedAt = now
+				fleet := runnerauth.Runner{
+					Binding:          runnerauth.Binding{RunnerID: "runner_1"},
+					Health:           "online",
+					ConnectionHealth: "online",
+					LastHeartbeatAt:  now,
+					Update:           second,
+					Routing:          runnerauth.Routing{UpdateRequest: &secondRequest},
+				}
+				if view := fleet.UpdateView(now); view.Status != "running" {
+					t.Fatalf("second request UpdateView.Status=%q, want running", view.Status)
+				}
 			}
 		})
 	}
