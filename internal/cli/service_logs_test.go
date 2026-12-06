@@ -1298,7 +1298,7 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 
 	t.Run("directory replaced during pruning", func(t *testing.T) {
 		t.Parallel()
-		for _, scenario := range []string{"during remove", "between passes"} {
+		for _, scenario := range []string{"during remove", "entry replaced in place", "between passes"} {
 			t.Run(scenario, func(t *testing.T) {
 				t.Parallel()
 				root := t.TempDir()
@@ -1348,7 +1348,7 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 					}
 					swapped := false
 					var swappedName string
-					err = log.pruneExcessLogBackupsWithHook(dirInfoA, 2, func(name string) {
+					_, err = log.scanAndPruneLogBackupsWithHook(dirInfoA, logRotation{MaxSizeBytes: 32, MaxBackups: 2}, func(name string) {
 						if swapped {
 							return
 						}
@@ -1362,7 +1362,7 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 						}
 					})
 					if err != nil {
-						t.Fatalf("pruneExcessLogBackupsWithHook() error = %v", err)
+						t.Fatalf("scanAndPruneLogBackupsWithHook() error = %v", err)
 					}
 					if !swapped {
 						t.Fatal("expected directory replacement hook to fire during pruning")
@@ -1382,6 +1382,40 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 					}
 					if log.pruneDir != nil || log.pruneRoot != nil {
 						t.Fatal("expected prune handles to be closed after directory replacement")
+					}
+					return
+				}
+
+				if scenario == "entry replaced in place" {
+					dirInfoA, err := os.Lstat(dirA)
+					if err != nil {
+						t.Fatal(err)
+					}
+					target4 := rotatedLogPath(errA, 4)
+					renamed4 := filepath.Join(dirA, "renamed-backup-4.log")
+					replaced := false
+					_, err = log.scanAndPruneLogBackupsWithHook(dirInfoA, logRotation{MaxSizeBytes: 32, MaxBackups: 2}, func(name string) {
+						if name != filepath.Base(target4) || replaced {
+							return
+						}
+						replaced = true
+						if err := os.Rename(target4, renamed4); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.WriteFile(target4, []byte("replacement-backup-4"), 0o600); err != nil {
+							t.Fatal(err)
+						}
+					})
+					if err != nil {
+						t.Fatalf("scanAndPruneLogBackupsWithHook() error = %v", err)
+					}
+					if !replaced {
+						t.Fatal("expected in-place entry replacement hook to fire for .4")
+					}
+					assertServiceLogText(t, target4, "replacement-backup-4")
+					assertServiceLogText(t, renamed4, "install-a-backup-4")
+					if _, err := os.Lstat(rotatedLogPath(errA, 6)); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("expected unreplaced excess backup .6 to be pruned, got %v", err)
 					}
 					return
 				}
@@ -1414,6 +1448,76 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 					t.Fatal("expected prune handles to be closed after directory replacement between passes")
 				}
 			})
+		}
+	})
+
+	t.Run("sparse directory with large backup limit", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		configPath := filepath.Join(root, "global.yaml")
+		_, errPath := service.LogPaths(service.Config{ConfigPath: configPath})
+		stream := openServiceLogFixture(t, errPath)
+		defer stream.Close()
+
+		const largeMaxBackups = 100000
+		rotation := logRotation{MaxSizeBytes: 16, MaxBackups: largeMaxBackups}
+
+		probes := 0
+		log := serviceLog{
+			path:   errPath,
+			stream: stream,
+			onBackupProbe: func(string) {
+				probes++
+			},
+		}
+		defer func() {
+			if err := log.close(); err != nil {
+				t.Fatalf("close serviceLog: %v", err)
+			}
+		}()
+
+		if err := log.retain(rotation); err != nil {
+			t.Fatalf("idle retain() with no backups error = %v", err)
+		}
+		if probes != 0 {
+			t.Fatalf("idle retain() probed %d backup slots with no backups, want 0", probes)
+		}
+
+		oversized := strings.Repeat("z", 48) + "SPARSE-TAIL-0016"
+		if err := os.WriteFile(rotatedLogPath(errPath, 1), []byte(oversized), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(rotatedLogPath(errPath, 50000), []byte("keep-50000"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(rotatedLogPath(errPath, largeMaxBackups+1), []byte("excess"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		unrelated := filepath.Join(filepath.Dir(errPath), "unrelated.log")
+		if err := os.WriteFile(unrelated, []byte("untouched"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		probes = 0
+		if err := log.retain(rotation); err != nil {
+			t.Fatalf("retain() on sparse directory error = %v", err)
+		}
+		if probes > 4 {
+			t.Fatalf("retain() probed %d backup slots in sparse directory with MaxBackups=%d, want <= 4", probes, largeMaxBackups)
+		}
+		assertServiceLogText(t, rotatedLogPath(errPath, 1), "SPARSE-TAIL-0016")
+		assertServiceLogText(t, rotatedLogPath(errPath, 50000), "keep-50000")
+		assertServiceLogText(t, unrelated, "untouched")
+		if _, err := os.Lstat(rotatedLogPath(errPath, largeMaxBackups+1)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected excess backup %d to be pruned, got %v", largeMaxBackups+1, err)
+		}
+
+		probes = 0
+		if err := log.retain(rotation); err != nil {
+			t.Fatalf("second idle retain() error = %v", err)
+		}
+		if probes != 2 {
+			t.Fatalf("second idle retain() probed %d backup slots, want 2 existing backups", probes)
 		}
 	})
 }
