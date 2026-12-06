@@ -132,6 +132,32 @@ func (s MoveAnswerDeps) Check(ctx context.Context, scope hubscope.NativeScope, i
 	return result, nil
 }
 
+func actionConflict(message string) error {
+	return &hubapi.NativeError{Code: "action_conflict", Message: message, Status: http.StatusConflict, PublicMessage: true}
+}
+
+func DecisionStatusFromStore(message conversationstore.Message) chat.ActionStatus {
+	if message.Delivery == conversation.DeliveryRejected {
+		return chat.ActionRejected
+	}
+	return chat.ActionSucceeded
+}
+
+func DecodeProposalAction(data json.RawMessage) (*chat.Action, bool) {
+	if len(data) == 0 {
+		return nil, false
+	}
+	var payload struct {
+		Proposal struct {
+			Action chat.Action `json:"action"`
+		} `json:"operator_action"`
+	}
+	if json.Unmarshal(data, &payload) != nil || payload.Proposal.Action.ID == "" {
+		return nil, false
+	}
+	return &payload.Proposal.Action, true
+}
+
 func (s ActionHTTPDeps) Post(c echo.Context) error {
 	var action chat.Action
 	if err := hubapi.DecodeAPIJSON(c, &action); err != nil {
@@ -149,13 +175,67 @@ func (s ActionHTTPDeps) Post(c echo.Context) error {
 	if (!SettingsTool(string(action.Kind)) && !WorkflowMutation(string(action.Kind)) && !s.CatalogWrite(string(action.Kind)) && !slices.Contains([]string{operatortool.StopRun, operatortool.FileIssue, operatortool.MoveItem, operatortool.EditItem, operatortool.AddComment, "update_project_integration", "set_runner_tier", "convert_runner_scope", "promote_sprites_token", "set_sprite_pool", "scale_up_sprite_pool", string(chat.ActionIssueSplit), string(chat.ActionArchiveItems)}, string(action.Kind))) || action.ProjectID != string(scope.Project) || action.RequestID == "" || len(action.RequestID) > 128 {
 		return s.InvalidRequest(c, operatortool.ErrInvalidArguments)
 	}
+	cancelling := false
+	switch action.Status {
+	case "", chat.ActionPending:
+	case chat.ActionRejected, "cancelled":
+		cancelling = true
+	default:
+		return s.InvalidRequest(c, operatortool.ErrInvalidArguments)
+	}
 	identity := operatortool.ConnectionIdentity(ctx)
 	action.ConversationID, action.OrganizationID = record.ID, string(scope.Organization)
 	action.ID = action.RequestID
-	action.Mutation = mutation.Metadata{PrincipalID: identity.PrincipalID, OrganizationID: identity.OrganizationID, ProjectID: action.ProjectID, ResourceID: action.IssueID, Action: string(action.Kind), Source: "chat", CorrelationID: hubapi.NewID("luna")}
+	confirmation := "explicit"
+	if cancelling {
+		confirmation = "rejected"
+	}
+	action.Mutation = mutation.Metadata{PrincipalID: identity.PrincipalID, OrganizationID: identity.OrganizationID, ProjectID: action.ProjectID, ResourceID: action.IssueID, Action: string(action.Kind), Source: "chat", Confirmation: confirmation, CorrelationID: hubapi.NewID("luna")}
 	action.Mutation, err = action.Mutation.Bind(action.RequestID, action.Arguments)
 	if err != nil {
 		return s.InvalidRequest(c, err)
+	}
+	var state ActionState
+	if s.ReadState != nil {
+		state, err = s.ReadState(ctx, action)
+		if err != nil {
+			return s.APIError(c, err)
+		}
+		if state.Proposal != nil {
+			if state.Proposal.Kind != action.Kind || state.Proposal.ProjectID != action.ProjectID {
+				return s.InvalidRequest(c, operatortool.ErrInvalidArguments)
+			}
+			if action.Title == "" {
+				action.Title = state.Proposal.Title
+			}
+			if state.Proposal.RequiresConfirmation {
+				action.RequiresConfirmation = true
+			}
+		}
+	}
+	if cancelling {
+		if s.AuthorizeAction != nil {
+			if _, err := s.AuthorizeAction(ctx, action); err != nil {
+				return s.APIError(c, err)
+			}
+		}
+		if state.Decision == chat.ActionSucceeded {
+			return s.APIError(c, actionConflict("This proposed change already completed"))
+		}
+		if state.Decision == chat.ActionRejected {
+			return c.JSON(http.StatusOK, chat.ActionExecution{Message: "Cancelled by the operator."})
+		}
+		if action.Title == "" {
+			action.Title = strings.ReplaceAll(string(action.Kind), "_", " ")
+		}
+		action.Status, action.Result = chat.ActionRejected, "Cancelled by the operator."
+		if err := s.Publish(ctx, action); err != nil {
+			return s.APIError(c, err)
+		}
+		return c.JSON(http.StatusOK, chat.ActionExecution{Message: action.Result})
+	}
+	if state.Decision == chat.ActionRejected {
+		return s.APIError(c, actionConflict("This proposed change was cancelled; request a fresh proposal"))
 	}
 	result, err := s.Execute(ctx, action)
 	if err != nil {
@@ -243,12 +323,23 @@ func (a MoveAnswerAttempt) Recheck(ctx context.Context, w tenantstore.Writer, is
 }
 
 func PublishDecision(ctx context.Context, action chat.Action, write TurnWriter) error {
-	data, err := json.Marshal(map[string]string{"operator_action_result": action.ID})
+	status := action.Status
+	if status == "" {
+		status = chat.ActionSucceeded
+	}
+	delivery := conversation.DeliveryCompleted
+	if status == chat.ActionRejected {
+		delivery = conversation.DeliveryRejected
+	}
+	data, err := json.Marshal(map[string]string{
+		"operator_action_result": action.ID,
+		"operator_action_status": string(status),
+	})
 	if err != nil {
 		return err
 	}
-	text := fmt.Sprintf("%s: %s. %s", action.Title, action.Status, action.Result)
-	message := conversations.ConversationMessageRecord{Role: conversation.RoleAssistant, Kind: conversation.MessageText, Text: text, Data: data, Delivery: conversation.DeliveryCompleted, Actor: conversation.Actor{Kind: conversation.ActorCoordinator}}
+	text := fmt.Sprintf("%s: %s. %s", action.Title, status, action.Result)
+	message := conversations.ConversationMessageRecord{Role: conversation.RoleAssistant, Kind: conversation.MessageText, Text: text, Data: data, Delivery: delivery, Actor: conversation.Actor{Kind: conversation.ActorCoordinator}}
 	return write(ctx, action.ConversationID, func(ctx context.Context, tx tenantstore.Writer, record *conversations.ConversationRecord, now time.Time) error {
 		if string(record.ProjectID) != action.ProjectID || string(record.OrganizationID) != action.OrganizationID {
 			return operatortool.ErrAccessDenied
@@ -257,9 +348,15 @@ func PublishDecision(ctx context.Context, action chat.Action, write TurnWriter) 
 		if err != nil {
 			return err
 		}
-		posted := len(page.Items) > 0
-		if posted {
-			return nil
+		if len(page.Items) > 0 {
+			existing := DecisionStatusFromStore(page.Items[0])
+			if existing == status {
+				return nil
+			}
+			if existing == chat.ActionSucceeded {
+				return actionConflict("This proposed change already completed")
+			}
+			return actionConflict("This proposed change was cancelled; request a fresh proposal")
 		}
 		return AppendMessage(ctx, tx, record, &message, now)
 	}, func(ctx context.Context, p *conversations.ConversationPublicationPlan) error {

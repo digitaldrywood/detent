@@ -74,11 +74,18 @@ type MoveAnswerDeps struct {
 
 type TurnWriter func(context.Context, string, func(context.Context, tenantstore.Writer, *conversations.ConversationRecord, time.Time) error, ...func(context.Context, *conversations.ConversationPublicationPlan) error) error
 
+type ActionState struct {
+	Proposal *chat.Action
+	Decision chat.ActionStatus
+}
+
 type ActionHTTPDeps struct {
 	InvalidRequest   func(echo.Context, error) error
 	APIError         func(echo.Context, error, ...any) error
 	ReadConversation func(context.Context, hubscope.NativeScope, string) (conversations.ConversationRecord, error)
 	Authorize        func(context.Context, hubscope.NativeScope, bool) error
+	AuthorizeAction  func(context.Context, chat.Action) (context.Context, error)
+	ReadState        func(context.Context, chat.Action) (ActionState, error)
 	CatalogWrite     func(string) bool
 	Execute          actionExecutor
 	Publish          func(context.Context, chat.Action) error
