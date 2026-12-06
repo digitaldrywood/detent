@@ -89,7 +89,14 @@ func (o *ConfigOwner) syncHubConfigurationLocked(id string, view runnerauth.Proj
 			projects = slices.DeleteFunc(projects, func(selected globalconfig.Project) bool {
 				return selected.ID == id
 			})
-			changed = len(projects) != before
+			if len(projects) != before {
+				changed = true
+			}
+			if _, ok := current.Client.NativeProjects[id]; ok {
+				current.Client.NativeProjects = maps.Clone(current.Client.NativeProjects)
+				delete(current.Client.NativeProjects, id)
+				changed = true
+			}
 		}
 	} else {
 		for i, selected := range projects {

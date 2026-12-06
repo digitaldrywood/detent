@@ -625,13 +625,19 @@ func (q *Queries) InsertRemoteCheckJob(ctx context.Context, arg InsertRemoteChec
 }
 
 const listRemoteCheckRunners = `-- name: ListRemoteCheckRunners :many
-SELECT DISTINCT claimed_by_runner_id
-FROM remote_check_jobs
-WHERE organization_id = $1
-  AND claimed_by_runner_id = ANY($2::text[])
-  AND (
-      status = 'running'
-      OR (status IN ('completed', 'failed') AND failure_attribution <> 'instance')
+SELECT DISTINCT r.runner_id::text AS claimed_by_runner_id
+FROM unnest($2::text[]) AS r(runner_id)
+WHERE r.runner_id <> ''
+  AND EXISTS (
+      SELECT 1
+      FROM remote_check_jobs j
+      WHERE j.organization_id = $1
+        AND j.claimed_by_runner_id = r.runner_id
+        AND j.claimed_by_runner_id <> ''
+        AND (
+            j.status = 'running'
+            OR (j.status IN ('completed', 'failed') AND j.failure_attribution <> 'instance')
+        )
   )
 `
 
