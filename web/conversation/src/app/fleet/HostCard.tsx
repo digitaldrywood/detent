@@ -23,7 +23,16 @@ export function HostCard({ runner, now, projects = [], spriteMember, onOpen, onR
   const version = runner.has_heartbeat === false ? undefined : runner.version?.trim();
   const isSprite = Boolean(runner.sprite || spriteMember);
   const spriteBadge = isSprite ? spriteStatusBadge(runner, spriteMember) : null;
-  const spriteAttentionDot = spriteBadge && spriteMember && spriteMemberNeedsAttention(spriteMember)
+  const runnerHasWarning =
+    runner.state === "draining" ||
+    runner.state === "failed" ||
+    runner.state === "paused" ||
+    runner.health === "failed" ||
+    runner.health === "needs_attention" ||
+    Boolean(runner.claim_refusal_reason) ||
+    Boolean(runner.problems?.length) ||
+    runnerUpdateFailed(runner);
+  const spriteDot = spriteBadge && ((spriteMember && spriteMemberNeedsAttention(spriteMember)) || !runnerHasWarning)
     ? { label: spriteBadge.label, tone: spriteBadgeDotTone(spriteBadge.variant) }
     : undefined;
   const allocatedProject = spriteMember?.allocation_project_id
@@ -38,7 +47,7 @@ export function HostCard({ runner, now, projects = [], spriteMember, onOpen, onR
       || (isSprite ? "Organization pool" : "No projects reported");
   return <article id={`runner-${runner.id}`} data-testid="host-card" className={RUNNER_LIST_ROW_GRID_CLASSNAME}>
     <div className="flex min-w-0 items-start gap-2.5">
-      <RunnerStatusDot runner={runner} status={spriteAttentionDot} className="mt-1.5" />
+      <RunnerStatusDot runner={runner} status={spriteDot} className="mt-1.5" />
       <div className="min-w-0 space-y-1">
         <div className="flex flex-wrap items-center gap-1.5">
           <h3 className="truncate text-sm font-medium" title={runner.display_name}>{runner.display_name}</h3>
