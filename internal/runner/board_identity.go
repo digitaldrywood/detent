@@ -17,9 +17,10 @@ import (
 // BoardIdentityResolver previews configured identities with a router shared by
 // all cards in a project snapshot. It never starts a backend or consults its catalog.
 type BoardIdentityResolver struct {
-	cfg    config.Config
-	router *Router
-	ctx    selector.Context
+	cfg        config.Config
+	router     *Router
+	backendSet agentselect.BackendSet[struct{}]
+	ctx        selector.Context
 }
 
 func NewBoardIdentityResolver(cfg config.Config, ctx selector.Context) (*BoardIdentityResolver, error) {
@@ -27,7 +28,32 @@ func NewBoardIdentityResolver(cfg config.Config, ctx selector.Context) (*BoardId
 	if err != nil {
 		return nil, err
 	}
-	return &BoardIdentityResolver{cfg: cfg, router: router, ctx: runworkspace.SelectorContext(ctx, config.Workflow{Config: cfg})}, nil
+	backendConfigs := cfg.AgentBackendConfigs()
+	backends := make(map[string]struct{}, len(backendConfigs))
+	configsByID := make(map[string]config.AgentBackend, len(backendConfigs))
+	backendOrder := make([]string, 0, len(backendConfigs))
+	for _, backendConfig := range backendConfigs {
+		if strings.TrimSpace(backendConfig.ID) == "" {
+			continue
+		}
+		if _, seen := configsByID[backendConfig.ID]; !seen {
+			backendOrder = append(backendOrder, backendConfig.ID)
+		}
+		configsByID[backendConfig.ID] = backendConfig
+		backends[backendConfig.ID] = struct{}{}
+	}
+	return &BoardIdentityResolver{
+		cfg:    cfg,
+		router: router,
+		backendSet: agentselect.BackendSet[struct{}]{
+			Backends:       backends,
+			BackendConfigs: configsByID,
+			BackendOrder:   backendOrder,
+			Router:         agentSelectRouter{router},
+			ModelSelection: cfg.EffectiveModelSelection(),
+		},
+		ctx: runworkspace.SelectorContext(ctx, config.Workflow{Config: cfg}),
+	}, nil
 }
 
 // Identity resolves each issue independently; attempt identity remains authoritative.
@@ -40,36 +66,40 @@ func (r *BoardIdentityResolver) Identity(issue connector.Issue) (agentidentity.I
 }
 
 func (r *BoardIdentityResolver) IdentityForMode(issue connector.Issue, mode string) (agentidentity.Identity, error) {
+	if runworkspace.NormalizeRunMode(mode) == RunModeTriage {
+		role, selection, _, backend, err := agentselect.SelectReadOnlyBackend(r.backendSet, issue, r.ctx, runworkspace.RunRole(mode, issue))
+		if err != nil {
+			return agentidentity.Identity{}, err
+		}
+		return r.identityForSelection(issue, role, selection, backend)
+	}
 	return r.IdentityForRole(issue, runworkspace.RunRole(mode, issue))
 }
 
 // IdentityForRole previews the same stage-specific selection used by workers.
 func (r *BoardIdentityResolver) IdentityForRole(issue connector.Issue, role string) (agentidentity.Identity, error) {
-	cfg := r.cfg
-	routeRole := agentselect.EffectiveRunRole(r.router, config.ModelSelection{}, role)
-	route, err := r.router.RouteForRole(issue, r.ctx, routeRole)
+	selection, _, backend, err := agentselect.SelectBackendForRole(r.backendSet, issue, r.ctx, role)
 	if err != nil {
 		return agentidentity.Identity{}, err
 	}
-	for _, backend := range cfg.AgentBackendConfigs() {
-		if backend.ID != route.BackendID {
-			continue
-		}
-		baseModel := agentselect.EffectiveModel(route.Model, agentselect.DefaultModelForRole(r.router, role))
-		if role == RoleValidator {
-			baseModel = agentselect.EffectiveModel(gate.Effective(cfg.Gate).Validator.Model, baseModel)
-		}
-		selected := agentselect.PreviewSelection(agentselect.ConfiguredRequest{Issue: issue, BaseModel: baseModel, Role: role, Config: cfg, BackendConfig: backend})
-		if selected.Err != nil {
-			return agentidentity.Identity{}, selected.Err
-		}
-		identity := agentselect.ConfiguredRuntimeIdentity(agentselect.RouteSelection(route), backend, role, selected.Model, time.Time{})
-		if selected.Effort != "" {
-			identity.ReasoningEffort = agentidentity.NewValue(selected.Effort, agentidentity.ProvenanceConfigured)
-		}
-		return identity, nil
+	return r.identityForSelection(issue, role, selection, backend)
+}
+
+func (r *BoardIdentityResolver) identityForSelection(issue connector.Issue, role string, selection agentselect.RouteSelection, backend config.AgentBackend) (agentidentity.Identity, error) {
+	cfg := r.cfg
+	baseModel := agentselect.EffectiveModel(selection.Model, agentselect.DefaultModelForSelection(r.router, role, selection))
+	if role == RoleValidator {
+		baseModel = agentselect.EffectiveModel(gate.Effective(cfg.Gate).Validator.Model, baseModel)
 	}
-	return agentidentity.Identity{}, ErrMissingAgentBackend
+	selected := agentselect.PreviewSelection(agentselect.ConfiguredRequest{Issue: issue, BaseModel: baseModel, Role: role, Config: cfg, BackendConfig: backend})
+	if selected.Err != nil {
+		return agentidentity.Identity{}, selected.Err
+	}
+	identity := agentselect.ConfiguredRuntimeIdentity(selection, backend, role, selected.Model, time.Time{})
+	if selected.Effort != "" {
+		identity.ReasoningEffort = agentidentity.NewValue(selected.Effort, agentidentity.ProvenanceConfigured)
+	}
+	return identity, nil
 }
 
 type agentSelectRouter struct{ *Router }

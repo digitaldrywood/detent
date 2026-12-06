@@ -4631,7 +4631,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 	if override := strings.TrimSpace(validator.Model); override != "" && !req.implementationReview {
 		selectedModel = override
 	}
-	baseModel := agentselect.EffectiveModel("", selectedModel, agentselect.DefaultModelForRole(agentRuntime.router, role))
+	baseModel := agentselect.EffectiveModel("", selectedModel, agentselect.DefaultModelForSelection(agentRuntime.router, role, selection))
 	baseEnvironment := r.withGoBudget(ctx, info.Path, workerEnvironment(serviceapi.RestrictedEnvironment(), info, workspaceIssue))
 	processRequest, cleanupPreflight, err := prepareAgentProcessRequest(ctx, AgentProcessRequest{
 		Workspace:   info.Path,
