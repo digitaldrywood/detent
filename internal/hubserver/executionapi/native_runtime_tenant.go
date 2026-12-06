@@ -90,6 +90,9 @@ func (d RuntimeDeps) ReadNativeRuntimeTenant(ctx context.Context, scope hubscope
 				return evidence, err
 			}
 		}
+		if !canViewProviderAccountLabels(scope.Credential) {
+			redactRuntimeProviderAccountLabels(&evidence)
+		}
 		return evidence, nil
 	}
 	evidence, _, _, err := d.ReadSelectedNativeRuntimeTenant(ctx, scope, item, RuntimeAttemptSelector{AttemptID: attemptID})

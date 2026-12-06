@@ -296,9 +296,17 @@ func (d AdmissionDeps) ReadRuntimeAdmissionTenant(ctx context.Context, scope hub
 		}
 	}
 	runners := d.RuntimeRunners(capacity, scope, now)
+	redactAccountLabels := scope.Credential.Hosted != nil && scope.Credential.HostedRole != "owner" && scope.Credential.HostedRole != "admin"
 	for index, record := range records {
 		runner := runners[index]
-		view := tracker.NativeRuntimeCapacity{ProviderCapacity: runner.ProviderCapacity, RunnerID: runner.RunnerID, ObservedAt: runner.LastHeartbeatAt, Health: runner.Health, Available: max(0, min(runner.HostCapacity-runner.HostUsed, runner.RemainingCapacity(scope.Project))), Exclusions: []string{}}
+		providers := runner.ProviderCapacity
+		if redactAccountLabels && len(providers) > 0 {
+			providers = slices.Clone(providers)
+			for i := range providers {
+				providers[i].AccountLabel = ""
+			}
+		}
+		view := tracker.NativeRuntimeCapacity{ProviderCapacity: providers, RunnerID: runner.RunnerID, ObservedAt: runner.LastHeartbeatAt, Health: runner.Health, Available: max(0, min(runner.HostCapacity-runner.HostUsed, runner.RemainingCapacity(scope.Project))), Exclusions: []string{}}
 		for _, exclusion := range runner.Exclusions(scope.Project, descriptor.Requirements, false) {
 			view.Exclusions = append(view.Exclusions, exclusion.Code)
 		}
