@@ -346,6 +346,17 @@ func TestRemoteCheckJobsLifecycleAndTenantIsolation(t *testing.T) {
 		if serving["sprite-never"] {
 			t.Fatalf("expected sprite-never excluded from ListRemoteCheckRunners, got %+v", serving)
 		}
+		queueReader, ok := store.(leasestore.RemoteCheckJobQueueReader)
+		if !ok {
+			t.Fatalf("store %T does not implement RemoteCheckJobQueueReader", store)
+		}
+		summary, err := queueReader.QueuedRemoteCheckJobSummary(ctx, prjA, baseTime.Add(60*time.Second), 10)
+		if err != nil {
+			return err
+		}
+		if summary.Count != 2 || summary.OldestCreatedAt.IsZero() {
+			t.Fatalf("QueuedRemoteCheckJobSummary(prjA) = %+v, want count=2 with non-zero OldestCreatedAt", summary)
+		}
 		return nil
 	})
 	withStore(t, orgB, func(ctx context.Context, store leasestore.RemoteCheckJobStore) error {
@@ -355,6 +366,27 @@ func TestRemoteCheckJobsLifecycleAndTenantIsolation(t *testing.T) {
 		}
 		if serving["sprite-2"] {
 			t.Fatalf("expected orgB ListRemoteCheckRunners to be tenant-isolated, got %+v", serving)
+		}
+		queueReader, ok := store.(leasestore.RemoteCheckJobQueueReader)
+		if !ok {
+			t.Fatalf("store %T does not implement RemoteCheckJobQueueReader", store)
+		}
+		summary, err := queueReader.QueuedRemoteCheckJobSummary(ctx, prjB, baseTime.Add(60*time.Second), 10)
+		if err != nil {
+			return err
+		}
+		if summary.Count != 1 || !summary.OldestCreatedAt.Equal(baseTime) {
+			t.Fatalf("QueuedRemoteCheckJobSummary(prjB) = %+v, want count=1 oldest=%s", summary, baseTime)
+		}
+		if _, err := store.CancelRemoteCheckJob(ctx, prjB, "chk_1", baseTime.Add(61*time.Second)); err != nil {
+			return err
+		}
+		empty, err := queueReader.QueuedRemoteCheckJobSummary(ctx, prjB, baseTime.Add(62*time.Second), 10)
+		if err != nil {
+			return err
+		}
+		if empty.Count != 0 || !empty.OldestCreatedAt.IsZero() {
+			t.Fatalf("QueuedRemoteCheckJobSummary(prjB empty) = %+v, want zero summary", empty)
 		}
 		return nil
 	})

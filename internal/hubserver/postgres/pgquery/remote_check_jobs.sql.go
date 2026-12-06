@@ -669,6 +669,50 @@ func (q *Queries) LockOrgRemoteCheckJobs(ctx context.Context, organizationID str
 	return err
 }
 
+const queuedRemoteCheckJobSummary = `-- name: QueuedRemoteCheckJobSummary :one
+SELECT
+    count(*)::bigint AS queued_count,
+    min(created_at)::timestamptz AS oldest_created_at
+FROM (
+    SELECT created_at
+    FROM remote_check_jobs
+    WHERE organization_id = $1
+      AND project_id = $2
+      AND (
+          status = 'queued'
+          OR (status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at <= $3::timestamptz)
+      )
+      AND attempt < max_attempts
+    ORDER BY created_at ASC, job_id ASC
+    LIMIT $4::integer
+) AS claimable
+HAVING count(*) > 0
+`
+
+type QueuedRemoteCheckJobSummaryParams struct {
+	OrganizationID tracker.OrganizationID
+	ProjectID      tracker.ProjectID
+	Now            time.Time
+	MaxCount       int32
+}
+
+type QueuedRemoteCheckJobSummaryRow struct {
+	QueuedCount     int64
+	OldestCreatedAt time.Time
+}
+
+func (q *Queries) QueuedRemoteCheckJobSummary(ctx context.Context, arg QueuedRemoteCheckJobSummaryParams) (QueuedRemoteCheckJobSummaryRow, error) {
+	row := q.db.QueryRow(ctx, queuedRemoteCheckJobSummary,
+		arg.OrganizationID,
+		arg.ProjectID,
+		arg.Now,
+		arg.MaxCount,
+	)
+	var i QueuedRemoteCheckJobSummaryRow
+	err := row.Scan(&i.QueuedCount, &i.OldestCreatedAt)
+	return i, err
+}
+
 const renewRemoteCheckJobLease = `-- name: RenewRemoteCheckJobLease :one
 UPDATE remote_check_jobs
 SET lease_expires_at = $4::timestamptz,
