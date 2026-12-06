@@ -114,6 +114,28 @@ func (s *ConversationStore) PublishPayload(ctx context.Context, organization str
 	return ref, nil
 }
 
+func (s *ConversationStore) PublishPayloadReference(ctx context.Context, organization string, expected attachment.ArchiveReference, content []byte) (attachment.ArchiveReference, error) {
+	if s.Contents == nil {
+		return attachment.ArchiveReference{}, errors.New("conversation content storage is unavailable")
+	}
+	publisher, ok := s.Contents.(attachment.ArchiveContentReferencePublisher)
+	if !ok {
+		if expected.ExecutionScoped(organization) {
+			return attachment.ArchiveReference{}, errors.New("conversation content storage does not support scoped archive keys")
+		}
+		return s.PublishPayload(ctx, organization, content)
+	}
+	if publishErr := publisher.PublishContentReference(ctx, organization, expected, content); publishErr != nil {
+		reconcileCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), hubapi.DefaultCleanupBudget)
+		defer cancel()
+		stored, readErr := s.Contents.ReadContent(reconcileCtx, organization, expected)
+		if readErr != nil || !bytes.Equal(stored, content) {
+			return attachment.ArchiveReference{}, errors.Join(errConversationPublicationUncertain, publishErr, readErr)
+		}
+	}
+	return expected, nil
+}
+
 func (s *ConversationStore) PreparePayloads(ctx context.Context, organization string, contents ...[]byte) (context.Context, error) {
 	ctx = withConversationArchiveReads(ctx)
 	prepared := PreparedConversationContents{}

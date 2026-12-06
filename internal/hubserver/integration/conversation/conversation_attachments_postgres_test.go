@@ -1568,7 +1568,53 @@ func TestConversationAttachmentPostgresReclaim(t *testing.T) {
 		t.Fatalf("charge after cursor advance reclaim = %d; want 0", collab)
 	}
 
-	// Message prepared with bytes matching a deleted attachment survives an intervening attachment sweep and remains readable after commit.
+	// Message prepared with bytes matching a deleted legacy plain-key attachment survives an intervening attachment sweep and remains readable after commit.
+	seedLegacyPlainKeyAttachment := func(t *testing.T, f fixture, convID, name, mime string, payload []byte) (conversation.AttachmentUpload, conversationstore.ContentObject) {
+		t.Helper()
+		ref, err := objects.PublishContent(t.Context(), string(f.org), payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		at := clock().UTC().Truncate(time.Microsecond)
+		expires := at.Add(conversation.AttachmentTTL)
+		attID := conversation.NewAttachmentID()
+		contentID := conversations.ContentArchiveID(string(f.org), ref)
+		obj := conversationstore.ContentObject{OrganizationID: f.org, ID: contentID, ArchiveID: contentID, Reference: ref, CreatedAt: at}
+		if err := repository.WriteTenant(t.Context(), f.org, corestore.Serving, func(w tenantstore.Writer) error {
+			if err := w.LockArchiveAccounting(t.Context()); err != nil {
+				return err
+			}
+			if _, err := w.AdjustCollaborationBytes(t.Context(), int64(len(payload)), 1<<30); err != nil {
+				return err
+			}
+			return w.(conversationstore.AttachmentWriter).CreateConversationAttachment(t.Context(), conversationstore.Attachment{
+				OrganizationID: f.org,
+				ProjectID:      f.project,
+				ConversationID: convID,
+				ID:             attID,
+				PrincipalID:    hubfixture.AdminCredentialID,
+				Name:           name,
+				MIME:           mime,
+				Size:           int64(len(payload)),
+				ArtifactRef:    hubapi.NewID("legacyref"),
+				ContentID:      contentID,
+				CreatedAt:      at,
+				ExpiresAt:      &expires,
+			}, obj)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return conversation.AttachmentUpload{
+			Attachment: conversation.Attachment{
+				ID:   attID,
+				Name: name,
+				MIME: mime,
+				Size: int64(len(payload)),
+				URL:  conversations.ConversationAttachmentURL(f.org, f.project, convID, attID),
+			},
+			ExpiresAt: &expires,
+		}, obj
+	}
 	pubNow := clock()
 	pubMsg := conversations.ConversationMessageRecord{
 		ID:             conversation.NewMessageID(),
@@ -1585,7 +1631,7 @@ func TestConversationAttachmentPostgresReclaim(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	matchingUpload := uploadConversationAttachmentHTTP(t, h.Handler(), fixtures[1].base, h.AdminToken(), fixtures[1].other, "matching-msg.json", "application/json", pubBytes)
+	matchingUpload, _ := seedLegacyPlainKeyAttachment(t, fixtures[1], fixtures[1].other, "matching-msg.json", "application/json", pubBytes)
 	hubfixture.RequireStatus(t, h.Request(t, http.MethodDelete, matchingUpload.URL, h.AdminToken(), nil), http.StatusNoContent)
 	pubPlan := &conversations.ConversationPublicationPlan{
 		Service:  sweeper1,
@@ -1653,8 +1699,7 @@ func TestConversationAttachmentPostgresReclaim(t *testing.T) {
 			t.Fatal(err)
 		}
 		collabBefore, _ := readCharges(t, fixtures[1].org)
-		abandonedUpload := uploadConversationAttachmentHTTP(t, h.Handler(), fixtures[1].base, h.AdminToken(), fixtures[1].other, "abandoned-"+mode+".txt", "application/json", abandonedPayload)
-		abandonedObj := readContentObject(t, fixtures[1], fixtures[1].other, abandonedUpload.ID)
+		abandonedUpload, abandonedObj := seedLegacyPlainKeyAttachment(t, fixtures[1], fixtures[1].other, "abandoned-"+mode+".txt", "application/json", abandonedPayload)
 		hubfixture.RequireStatus(t, h.Request(t, http.MethodDelete, abandonedUpload.URL, h.AdminToken(), nil), http.StatusNoContent)
 		abandonedPlan := &conversations.ConversationPublicationPlan{
 			Service:  sweeper1,
@@ -1805,8 +1850,7 @@ func TestConversationAttachmentPostgresReclaim(t *testing.T) {
 	}
 	reuploadDuringInflight := postConversationAttachment(t, h.Handler(), fixtures[1].base, h.AdminToken(), fixtures[1].id, "cancelled.txt", "text/plain", cancelledPayload, hubapi.NewID("idem"))
 	hubfixture.RequireStatus(t, reuploadDuringInflight, http.StatusConflict)
-	close(resumeDelete)
-	<-deliveryDone
+	// Keep the first storage delete in flight across lease expiry, takeover, and identical re-upload; releasing it afterwards must not delete the accepted upload's bytes.
 	advanceClock(conversationstore.AttachmentReclaimLease)
 	if swept, err := sweeper1.SweepAttachments(t.Context()); err != nil || swept != 1 {
 		t.Fatalf("sweep after delayed delete lease expiry = %d, %v; want 1", swept, err)
@@ -1815,10 +1859,50 @@ func TestConversationAttachmentPostgresReclaim(t *testing.T) {
 		t.Fatalf("charge after delayed delete reclaim = %d; want %d", collab, cancelledCollabBefore)
 	}
 	acceptedUpload := uploadConversationAttachmentHTTP(t, h.Handler(), fixtures[1].base, h.AdminToken(), fixtures[1].id, "cancelled.txt", "text/plain", cancelledPayload)
+	close(resumeDelete)
+	<-deliveryDone
 	acceptedRead := h.Request(t, http.MethodGet, acceptedUpload.URL, h.AdminToken(), nil)
 	hubfixture.RequireStatus(t, acceptedRead, http.StatusOK)
 	if !bytes.Equal(acceptedRead.Body.Bytes(), cancelledPayload) {
 		t.Fatalf("accepted attachment bytes = %q; want %q", acceptedRead.Body.Bytes(), cancelledPayload)
+	}
+
+	// Duplicate upload rejected on revision conflict releases its conversation-upload reservation so deleting the original attachment reclaims bytes and charges.
+	revConflictCollabBefore, revConflictArchiveBefore := readCharges(t, fixtures[1].org)
+	revConflictPayload := []byte("revision conflict duplicate upload payload")
+	revConflictOrig := uploadConversationAttachmentHTTP(t, h.Handler(), fixtures[1].base, h.AdminToken(), fixtures[1].id, "rev-orig.txt", "text/plain", revConflictPayload)
+	revConflictObj := readContentObject(t, fixtures[1], fixtures[1].id, revConflictOrig.ID)
+	var revConflictBumped sync.Once
+	var revBumpErr error
+	objects.setAfterPublish(func(key string) {
+		if key != revConflictObj.Reference.Key {
+			return
+		}
+		revConflictBumped.Do(func() {
+			_, revBumpErr = admin.ExecContext(t.Context(), `UPDATE conversations SET revision=revision+1 WHERE organization_id=$1 AND project_id=$2 AND id=$3`, fixtures[1].org, fixtures[1].project, fixtures[1].id)
+		})
+	})
+	revConflictDup := postConversationAttachment(t, h.Handler(), fixtures[1].base, h.AdminToken(), fixtures[1].id, "rev-dup.txt", "text/plain", revConflictPayload, hubapi.NewID("idem"))
+	objects.setAfterPublish(nil)
+	if revBumpErr != nil {
+		t.Fatal(revBumpErr)
+	}
+	hubfixture.RequireStatus(t, revConflictDup, http.StatusConflict)
+	hubfixture.RequireStatus(t, h.Request(t, http.MethodDelete, revConflictOrig.URL, h.AdminToken(), nil), http.StatusNoContent)
+	if swept, err := sweeper1.SweepAttachments(t.Context()); err != nil || swept != 1 {
+		t.Fatalf("first sweep after rejected duplicate upload = %d, %v; want 1", swept, err)
+	}
+	if swept, err := sweeper1.SweepAttachments(t.Context()); err != nil || swept != 0 {
+		t.Fatalf("second sweep after rejected duplicate upload = %d, %v; want 0", swept, err)
+	}
+	if _, err := objects.ReadContent(t.Context(), string(fixtures[1].org), revConflictObj.Reference); err == nil {
+		t.Fatal("blob pinned by rejected duplicate upload remained readable")
+	}
+	if collab, arch := readCharges(t, fixtures[1].org); collab != revConflictCollabBefore || arch != revConflictArchiveBefore {
+		t.Fatalf("charges after rejected duplicate upload reclaim = (%d, %d); want (%d, %d)", collab, arch, revConflictCollabBefore, revConflictArchiveBefore)
+	}
+	if att, own, cnt, arc := countRefs(t, fixtures[1].org, revConflictObj.ID, revConflictObj.ArchiveID); att != 0 || own != 0 || cnt != 0 || arc != 0 {
+		t.Fatalf("refs after rejected duplicate upload reclaim = (%d,%d,%d,%d); want (0,0,0,0)", att, own, cnt, arc)
 	}
 
 	// Overlapping retries with identical bytes and the same idempotency key: if the second commit pauses across deletion and maintenance of the first attachment, it must not recreate metadata or charge for a reclaimed blob.
@@ -1833,7 +1917,7 @@ func TestConversationAttachmentPostgresReclaim(t *testing.T) {
 	resumeSecond := make(chan struct{})
 	var secondOnce sync.Once
 	objects.setAfterPublish(func(key string) {
-		if key != sameKeyExpected.Key {
+		if !strings.HasSuffix(key, "/"+sameKeyExpected.SHA256) {
 			return
 		}
 		secondOnce.Do(func() {
@@ -1953,6 +2037,10 @@ type delayedDeleteContents struct {
 
 func (d *delayedDeleteContents) PublishContent(ctx context.Context, organization string, content []byte) (attachment.ArchiveReference, error) {
 	return d.base.PublishContent(ctx, organization, content)
+}
+
+func (d *delayedDeleteContents) PublishContentReference(ctx context.Context, organization string, ref attachment.ArchiveReference, content []byte) error {
+	return d.base.PublishContentReference(ctx, organization, ref, content)
 }
 
 func (d *delayedDeleteContents) ReadContent(ctx context.Context, organization string, ref attachment.ArchiveReference) ([]byte, error) {

@@ -120,10 +120,12 @@ func (s *Server) commandUploadAttachmentPG(ctx context.Context, scope hubauth.In
 	if s.conversations().Store.Contents == nil {
 		return nil, ConversationContentUnavailable()
 	}
-	archive, _, err := attachment.PrepareArchive(string(scope.Organization), 1, bytes.NewReader(upload.Content))
+	prepared, _, err := attachment.PrepareArchive(string(scope.Organization), 1, bytes.NewReader(upload.Content))
 	if err != nil {
 		return nil, err
 	}
+	_, supportsScoped := s.conversations().Store.Contents.(attachment.ArchiveContentReferencePublisher)
+	archive := prepared
 	now := s.config().Now().UTC().Truncate(time.Microsecond)
 	stage := artifactstore.ArchiveOwner{OrganizationID: scope.Organization, Kind: "conversation-upload", ID: string(scope.Project) + "/" + ref, CreatedAt: now}
 	err = s.config().TenantRepository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
@@ -155,6 +157,20 @@ func (s *Server) commandUploadAttachmentPG(ctx context.Context, scope hubauth.In
 		if err := w.LockArchiveAccounting(ctx); err != nil {
 			return err
 		}
+		existingArchive, found, err := owner.FindConversationAttachmentArchive(ctx, prepared)
+		if err != nil {
+			return err
+		}
+		if found {
+			archive = existingArchive
+		} else if supportsScoped {
+			archive, err = attachment.ScopedArchiveReference(string(scope.Organization), prepared, hubapi.NewID("blob"))
+			if err != nil {
+				return err
+			}
+		} else {
+			archive = prepared
+		}
 		object, err := w.RegisterArchiveObject(ctx, artifactstore.ArchiveObject{OrganizationID: scope.Organization, ID: ContentArchiveID(string(scope.Organization), archive), Reference: archive, CreatedAt: now})
 		if err != nil {
 			return err
@@ -178,7 +194,7 @@ func (s *Server) commandUploadAttachmentPG(ctx context.Context, scope hubauth.In
 	if existing.ID != "" {
 		return s.conversationAttachmentReplayPG(ctx, scope, existing, name, media, upload.Content)
 	}
-	published, err := s.conversations().Store.PublishPayload(ctx, string(scope.Organization), upload.Content)
+	published, err := s.conversations().Store.PublishPayloadReference(ctx, string(scope.Organization), archive, upload.Content)
 	if err != nil {
 		return nil, err
 	}
@@ -237,12 +253,30 @@ func (s *Server) commandUploadAttachmentPG(ctx context.Context, scope hubauth.In
 		return w.RemoveArchiveOwner(ctx, stage)
 	})
 	if err != nil {
+		s.releaseConversationUploadStagePG(ctx, stage)
 		return nil, TranslateConversationError(err)
 	}
 	if replay {
 		return s.conversationAttachmentReplayPG(ctx, scope, existing, name, media, upload.Content)
 	}
 	return json.Marshal(conversation.AttachmentUpload{Attachment: ConversationAttachmentFromStore(a).resource(), ExpiresAt: a.ExpiresAt})
+}
+
+func (s *Server) releaseConversationUploadStagePG(ctx context.Context, stage artifactstore.ArchiveOwner) {
+	if stage.ArchiveID == "" || stage.OrganizationID == "" {
+		return
+	}
+	repo := s.config().TenantRepository
+	if repo == nil {
+		return
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), hubapi.DefaultCleanupBudget)
+	defer cancel()
+	if err := repo.WriteTenant(cleanupCtx, stage.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+		return w.RemoveArchiveOwner(cleanupCtx, stage)
+	}); err != nil && s.conversations() != nil && s.conversations().Logger != nil {
+		s.conversations().Logger.Warn("conversation.upload_stage_release_failed", "organization_id", stage.OrganizationID, "archive_id", stage.ArchiveID, "error", err)
+	}
 }
 
 func attachmentAccountingUnavailable() error {
