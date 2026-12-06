@@ -88,6 +88,7 @@ func (s *Scheduler) EnrolledUpdate(ctx context.Context, running runnerauth.Build
 		return observed
 	}
 	retry := observed.Receipt != nil && observed.Receipt.Request == *request && observed.Receipt.FailureReason != "" && observed.Receipt.FailureReason != enrolledTargetRefusal && (observed.Receipt.Status == "refused" || observed.Receipt.Status == "uncertain")
+	alreadyRunning := observed.Supported && request.Service == observed.Service && request.Release && observed.Running.VerifiedRelease && strings.TrimPrefix(request.Version, "v") == strings.TrimPrefix(observed.Running.Version, "v")
 	if observed.Receipt != nil && observed.Receipt.Request.ID == request.ID {
 		if observed.Supported && observed.Receipt.Request == *request && observed.Receipt.ExecutionReady() && !running.VerifiedRelease && running.Source == "release" && strings.TrimPrefix(request.Version, "v") == strings.TrimPrefix(running.Version, "v") && s.cfg.ReserveIdle != nil {
 			releaseIdle, idle := s.cfg.ReserveIdle(ctx)
@@ -99,7 +100,7 @@ func (s *Scheduler) EnrolledUpdate(ctx context.Context, running runnerauth.Build
 			}
 			return observed
 		}
-		if !retry || s.cfg.Now().Before(observed.Receipt.ObservedAt.Add(s.cfg.CheckInterval)) {
+		if (!retry || s.cfg.Now().Before(observed.Receipt.ObservedAt.Add(s.cfg.CheckInterval))) && !(alreadyRunning && observed.Receipt.Status == "refused") {
 			return observed
 		}
 	}
@@ -117,6 +118,22 @@ func (s *Scheduler) EnrolledUpdate(ctx context.Context, running runnerauth.Build
 	installedCurrent := observed.Running.VerifiedRelease || state == "restart_requested" || state == "applied" || state == "applied_restart_deferred"
 	if !retry && observed.Supported && request.Release && installedCurrent && installed != nil && installed.VerifiedRelease && request.Version == installed.Version {
 		return observed
+	}
+	if alreadyRunning && !s.hasNewerAppliedTarget(request.Version, installed) {
+		witnessed := observed.Running
+		applied := observed.Running
+		receipt := &runnerauth.UpdateReceipt{
+			Request:    *request,
+			Status:     "running",
+			Applied:    &applied,
+			Running:    &witnessed,
+			ObservedAt: s.cfg.Now().UTC(),
+		}
+		s.setEnrolledReceipt(receipt)
+		if s.persistCurrentState() != nil {
+			return nil
+		}
+		return s.enrolledObservation(running)
 	}
 	receipt := &runnerauth.UpdateReceipt{Request: *request, Status: "refused", FailureReason: enrolledTargetRefusal, ObservedAt: s.cfg.Now().UTC()}
 	repair := request.Release && strings.TrimPrefix(request.Version, "v") == strings.TrimPrefix(running.Version, "v") && running.Source == "release" && !observed.Running.VerifiedRelease
@@ -378,6 +395,20 @@ func enrolledCommit(commit string) string {
 		return "none"
 	}
 	return commit
+}
+
+func (s *Scheduler) hasNewerAppliedTarget(targetVersion string, installed *runnerauth.BuildEvidence) bool {
+	if applied := s.Status().LastAppliedVersion; applied != "" {
+		if comparison, err := CompareVersions(targetVersion, applied); err == nil && comparison < 0 {
+			return true
+		}
+	}
+	if installed != nil {
+		if comparison, err := CompareVersions(targetVersion, installed.Version); err == nil && comparison < 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Scheduler) RunningBuild() runnerauth.BuildEvidence { return s.cfg.RunningBuild }
