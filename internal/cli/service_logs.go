@@ -81,7 +81,9 @@ func startServiceLogRetention(ctx context.Context, manager, configPath string, r
 		defer close(done)
 		defer func() {
 			for i := range logs {
-				_ = logs[i].close()
+				if err := logs[i].close(); err != nil {
+					slog.WarnContext(ctx, "close service log directory failed", "path", logs[i].path, "error", err)
+				}
 			}
 		}()
 		ticker := time.NewTicker(serviceLogRetentionInterval)
@@ -119,36 +121,30 @@ func (log *serviceLog) retainWithCopy(rotation logRotation, copySnapshot func(io
 	dir := filepath.Dir(log.path)
 	dirInfo, err := os.Lstat(dir)
 	if errors.Is(err, os.ErrNotExist) {
-		_ = log.close()
-		return nil
+		return log.close()
 	}
 	if err != nil {
-		_ = log.close()
-		return err
+		return errors.Join(err, log.close())
 	}
 	if !dirInfo.IsDir() {
-		_ = log.close()
-		return nil
+		return log.close()
 	}
 	info, err := os.Lstat(log.path)
 	if errors.Is(err, os.ErrNotExist) {
-		_ = log.close()
-		return nil
+		return log.close()
 	}
 	if err != nil {
 		return err
 	}
 	if !info.Mode().IsRegular() || !os.SameFile(info, streamInfo) {
-		_ = log.close()
-		return nil
+		return log.close()
 	}
 	pruneErr := log.pruneExcessLogBackups(dirInfo, rotation.MaxBackups)
 	if info.Size() <= rotation.MaxSizeBytes {
 		return pruneErr
 	}
 	if !sameOwnedLogDir(dir, dirInfo) {
-		_ = log.close()
-		return pruneErr
+		return errors.Join(pruneErr, log.close())
 	}
 	if err := verifyRegularLogBackups(log.path, rotation.MaxBackups); err != nil {
 		return errors.Join(pruneErr, err)
@@ -202,33 +198,32 @@ func (log *serviceLog) retainWithCopy(rotation logRotation, copySnapshot func(io
 func (log *serviceLog) pruneExcessLogBackups(dirInfo os.FileInfo, maxBackups int) error {
 	dir := filepath.Dir(log.path)
 	log.lastPassInspected = 0
+	var pruneErr error
 	if log.pruneDir != nil {
 		openInfo, err := log.pruneDir.Stat()
 		if err != nil || !openInfo.IsDir() || !os.SameFile(dirInfo, openInfo) {
-			_ = log.close()
+			pruneErr = errors.Join(pruneErr, log.close())
 		}
 	}
 	if log.pruneDir == nil {
-		f, err := openOwnedLogDir(dir, dirInfo)
-		if err != nil || f == nil {
-			return err
+		f, ok, err := openOwnedLogDir(dir, dirInfo)
+		if err != nil || !ok {
+			return errors.Join(pruneErr, err)
 		}
 		log.pruneDir = f
 	}
 	entries, readErr := log.pruneDir.ReadDir(serviceLogExcessBackupPassLimit)
 	log.lastPassInspected = len(entries)
 	if errors.Is(readErr, io.EOF) || len(entries) < serviceLogExcessBackupPassLimit {
-		_ = log.close()
+		pruneErr = errors.Join(pruneErr, log.close())
 		if errors.Is(readErr, io.EOF) {
 			readErr = nil
 		}
 	}
 	if readErr != nil {
-		_ = log.close()
-		return readErr
+		return errors.Join(pruneErr, readErr, log.close())
 	}
 	base := filepath.Base(log.path)
-	var pruneErr error
 	for _, entry := range entries {
 		index, ok := parseRotatedLogIndex(base, entry.Name())
 		if !ok || index <= maxBackups {
@@ -238,8 +233,7 @@ func (log *serviceLog) pruneExcessLogBackups(dirInfo os.FileInfo, maxBackups int
 			continue
 		}
 		if !sameOwnedLogDir(dir, dirInfo) {
-			_ = log.close()
-			return pruneErr
+			return errors.Join(pruneErr, log.close())
 		}
 		backupPath := rotatedLogPath(log.path, index)
 		info, err := os.Lstat(backupPath)
@@ -260,28 +254,27 @@ func (log *serviceLog) pruneExcessLogBackups(dirInfo os.FileInfo, maxBackups int
 	return pruneErr
 }
 
-func openOwnedLogDir(dir string, expected os.FileInfo) (*os.File, error) {
+func openOwnedLogDir(dir string, expected os.FileInfo) (*os.File, bool, error) {
 	f, err := os.Open(dir)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+		return nil, false, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	opened, statErr := f.Stat()
 	after, lstatErr := os.Lstat(dir)
 	if statErr != nil || lstatErr != nil {
-		_ = f.Close()
-		if errors.Is(lstatErr, os.ErrNotExist) {
-			return nil, nil
+		closeErr := f.Close()
+		if statErr == nil && errors.Is(lstatErr, os.ErrNotExist) {
+			return nil, false, closeErr
 		}
-		return nil, errors.Join(statErr, lstatErr)
+		return nil, false, errors.Join(statErr, lstatErr, closeErr)
 	}
 	if !opened.IsDir() || !after.IsDir() || !os.SameFile(expected, opened) || !os.SameFile(opened, after) {
-		_ = f.Close()
-		return nil, nil
+		return nil, false, f.Close()
 	}
-	return f, nil
+	return f, true, nil
 }
 
 func sameOwnedLogDir(dir string, expected os.FileInfo) bool {
