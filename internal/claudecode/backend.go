@@ -17,13 +17,19 @@ const (
 	defaultVerifyResumeTimeout = 15 * time.Second
 )
 
+type resumeUnavailableError struct{}
+
+func (resumeUnavailableError) Error() string { return "claude resume session unavailable" }
+
+func (resumeUnavailableError) Unwrap() error { return runner.ErrAgentResumeUnavailable }
+
 var (
-	ErrNilCommand        = errors.New("claude command factory returned nil command")
-	ErrMissingResult     = errors.New("claude result event missing")
-	ErrResumeUnavailable = errors.New("claude resume session unavailable")
-	ErrStreamStalled     = sessiontimeout.ErrIdle
-	ErrTurnFailed        = errors.New("claude turn failed")
-	ErrUpdateRejected    = errors.New("claude update rejected")
+	ErrNilCommand              = errors.New("claude command factory returned nil command")
+	ErrMissingResult           = errors.New("claude result event missing")
+	ErrResumeUnavailable error = resumeUnavailableError{}
+	ErrStreamStalled           = sessiontimeout.ErrIdle
+	ErrTurnFailed              = errors.New("claude turn failed")
+	ErrUpdateRejected          = errors.New("claude update rejected")
 )
 
 type CommandFactory func(context.Context) *exec.Cmd
