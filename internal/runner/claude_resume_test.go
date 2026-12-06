@@ -46,6 +46,7 @@ func TestRunnerClaudeResumeAvailabilityAndRecovery(t *testing.T) {
 		finishErr       error
 		wantErr         error
 		wantErrContains string
+		wantVerifyCalls int
 		wantTurnCount   int
 		wantResumedTurn bool
 		wantAction      string
@@ -54,56 +55,65 @@ func TestRunnerClaudeResumeAvailabilityAndRecovery(t *testing.T) {
 		{
 			name:            "matching checkout with unavailable transcript falls back to fresh",
 			hasTranscript:   false,
+			wantVerifyCalls: 1,
 			wantTurnCount:   1,
 			wantResumedTurn: false,
 			wantAction:      "fresh_checkout",
-			wantReason:      "session_restart_required",
+			wantReason:      "resume_unavailable: claude resume session unavailable: resume_target_not_found",
 		},
 		{
 			name:            "matching checkout with usable transcript resumes session",
 			hasTranscript:   true,
+			wantVerifyCalls: 1,
 			wantTurnCount:   1,
 			wantResumedTurn: true,
 			wantAction:      "resume_session",
 			wantReason:      "verified_local_session",
 		},
 		{
-			name:            "different machine starts fresh",
+			name:            "different machine starts fresh without probing",
 			hasTranscript:   true,
 			differentHost:   true,
+			reapFailure:     true,
+			wantVerifyCalls: 0,
 			wantTurnCount:   1,
 			wantResumedTurn: false,
 			wantAction:      "fresh_checkout",
 			wantReason:      "session_restart_required",
 		},
 		{
-			name:            "altered local checkpoint rejected",
+			name:            "altered local checkpoint rejected without probing",
 			hasTranscript:   true,
 			alterCheckout:   true,
+			reapFailure:     true,
 			wantErr:         runner.ErrNativeRecoveryRequired,
 			wantErrContains: "local_checkpoint_changed",
+			wantVerifyCalls: 0,
 			wantTurnCount:   0,
 		},
 		{
-			name:          "missing attempt fencing owner fails closed",
-			hasTranscript: true,
-			missingFence:  true,
-			wantErr:       runner.ErrExecutionAuthorityUnavailable,
-			wantTurnCount: 0,
+			name:            "missing attempt fencing owner fails closed",
+			hasTranscript:   true,
+			missingFence:    true,
+			wantErr:         runner.ErrExecutionAuthorityUnavailable,
+			wantVerifyCalls: 0,
+			wantTurnCount:   0,
 		},
 		{
-			name:          "probe reap failure aborts before recovery",
-			hasTranscript: false,
-			reapFailure:   true,
-			wantErr:       runner.ErrWorkerProcessReap,
-			wantTurnCount: 0,
+			name:            "probe reap failure aborts before recovery",
+			hasTranscript:   false,
+			reapFailure:     true,
+			wantErr:         runner.ErrWorkerProcessReap,
+			wantVerifyCalls: 1,
+			wantTurnCount:   0,
 		},
 		{
-			name:          "successful probe with failing hub finish write aborts before recovery",
-			hasTranscript: true,
-			finishErr:     finishWriteErr,
-			wantErr:       finishWriteErr,
-			wantTurnCount: 0,
+			name:            "successful probe with failing hub finish write aborts before recovery",
+			hasTranscript:   true,
+			finishErr:       finishWriteErr,
+			wantErr:         finishWriteErr,
+			wantVerifyCalls: 1,
+			wantTurnCount:   0,
 		},
 	}
 
@@ -319,6 +329,9 @@ func TestRunnerClaudeResumeAvailabilityAndRecovery(t *testing.T) {
 				if test.wantErrContains != "" && !strings.Contains(err.Error(), test.wantErrContains) {
 					t.Fatalf("Run() error = %q, want substring %q", err.Error(), test.wantErrContains)
 				}
+				if verifyCalls != test.wantVerifyCalls {
+					t.Fatalf("verifyCalls = %d, want %d", verifyCalls, test.wantVerifyCalls)
+				}
 				if len(turnCalls) != test.wantTurnCount {
 					t.Fatalf("turnCalls = %d, want %d", len(turnCalls), test.wantTurnCount)
 				}
@@ -335,8 +348,8 @@ func TestRunnerClaudeResumeAvailabilityAndRecovery(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Run() unexpected error = %v", err)
 			}
-			if verifyCalls == 0 {
-				t.Fatal("expected VerifyResume to probe Claude CLI before using retained session")
+			if verifyCalls != test.wantVerifyCalls {
+				t.Fatalf("verifyCalls = %d, want %d", verifyCalls, test.wantVerifyCalls)
 			}
 			if len(turnCalls) != test.wantTurnCount {
 				t.Fatalf("turnCalls = %d, want %d", len(turnCalls), test.wantTurnCount)

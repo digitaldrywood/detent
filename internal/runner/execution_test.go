@@ -1082,9 +1082,13 @@ func TestNativeInterruptedCodeRecoversPersistedSession(t *testing.T) {
 				}
 
 				if test.restartSession {
+					wantReason := "session_restart_required"
+					if agent.verifyErr != nil {
+						wantReason = resumeUnavailableRecoveryReason(agent.verifyErr)
+					}
 					decision := execution.runtime.Recovery
-					if decision == nil || decision.Action != "fresh_checkout" || decision.Reason != "session_restart_required" {
-						t.Fatalf("fallback missing from receipt: %+v", decision)
+					if decision == nil || decision.Action != "fresh_checkout" || decision.Reason != wantReason {
+						t.Fatalf("fallback missing from receipt: %+v (want reason %q)", decision, wantReason)
 					}
 					stored := owner.latest(t, "attempt_current")
 					if stored.Start.ResumedFromSessionID != 0 || stored.Start.WorkAttemptID != 0 {

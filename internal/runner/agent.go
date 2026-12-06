@@ -3460,12 +3460,16 @@ func (s *runnerRun) prepareAndHandleSourceRepair(ctx context.Context, sessionCtx
 			}
 			if incompleteKey == s.lastIncompleteKey {
 				incompleteStale = true
-			} else if resumeErr := verifyAgentResume(ctx, s.backend, s.processRequest, resume); errors.Is(resumeErr, ErrAgentResumeUnsupported) && !resumeVerifyFatalError(resumeErr) {
+			} else if resumeErr := verifyAgentResume(ctx, s.backend, s.processRequest, resume); (errors.Is(resumeErr, ErrAgentResumeUnsupported) || errors.Is(resumeErr, ErrAgentResumeUnavailable)) && !resumeVerifyFatalError(resumeErr) && ctx.Err() == nil {
 				s.lastIncompleteKey = incompleteKey
 				resume = AgentResume{}
 			} else {
 				s.lastIncompleteKey = incompleteKey
-				err = resumeErr
+				if resumeErr != nil && !resumeVerifyFatalError(resumeErr) && ctx.Err() != nil {
+					err = context.Cause(ctx)
+				} else {
+					err = resumeErr
+				}
 			}
 		} else if err == nil && !agentResumeEmpty(resume) {
 			if verifyErr := verifyAgentResume(ctx, s.backend, s.processRequest, resume); verifyErr != nil {
