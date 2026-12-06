@@ -1820,6 +1820,126 @@ func TestConversationAttachmentPostgresReclaim(t *testing.T) {
 	if !bytes.Equal(acceptedRead.Body.Bytes(), cancelledPayload) {
 		t.Fatalf("accepted attachment bytes = %q; want %q", acceptedRead.Body.Bytes(), cancelledPayload)
 	}
+
+	// Overlapping retries with identical bytes and the same idempotency key: if the second commit pauses across deletion and maintenance of the first attachment, it must not recreate metadata or charge for a reclaimed blob.
+	sameKeyCollabBefore, sameKeyArchiveBefore := readCharges(t, fixtures[1].org)
+	sameKeyPayload := []byte("overlapping same-key upload payload")
+	sameKeyID := hubapi.NewID("idem")
+	sameKeyExpected, _, err := attachment.PrepareArchive(string(fixtures[1].org), 1, bytes.NewReader(sameKeyPayload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondPublished := make(chan struct{})
+	resumeSecond := make(chan struct{})
+	var secondOnce sync.Once
+	objects.setAfterPublish(func(key string) {
+		if key != sameKeyExpected.Key {
+			return
+		}
+		secondOnce.Do(func() {
+			close(secondPublished)
+			<-resumeSecond
+		})
+	})
+	secondRespCh := make(chan *httptest.ResponseRecorder, 1)
+	var sameKeyWG sync.WaitGroup
+	sameKeyWG.Go(func() {
+		secondRespCh <- postConversationAttachment(t, h.Handler(), fixtures[1].base, h.AdminToken(), fixtures[1].id, "overlap.txt", "text/plain", sameKeyPayload, sameKeyID)
+	})
+	t.Cleanup(func() {
+		objects.setAfterPublish(nil)
+		select {
+		case <-resumeSecond:
+		default:
+			close(resumeSecond)
+		}
+		sameKeyWG.Wait()
+	})
+	<-secondPublished
+	objects.setAfterPublish(nil)
+	firstSameKeyResp := postConversationAttachment(t, h.Handler(), fixtures[1].base, h.AdminToken(), fixtures[1].id, "overlap.txt", "text/plain", sameKeyPayload, sameKeyID)
+	hubfixture.RequireStatus(t, firstSameKeyResp, http.StatusCreated)
+	var firstSameKey conversation.AttachmentUpload
+	hubfixture.Decode(t, firstSameKeyResp, &firstSameKey)
+	firstSameKeyObj := readContentObject(t, fixtures[1], fixtures[1].id, firstSameKey.ID)
+	hubfixture.RequireStatus(t, h.Request(t, http.MethodDelete, firstSameKey.URL, h.AdminToken(), nil), http.StatusNoContent)
+	if swept, err := sweeper1.SweepAttachments(t.Context()); err != nil || swept != 1 {
+		t.Fatalf("sweep after first overlapping upload deletion = %d, %v; want 1", swept, err)
+	}
+	close(resumeSecond)
+	secondSameKeyResp := <-secondRespCh
+	if secondSameKeyResp.Code == http.StatusCreated {
+		var secondSameKey conversation.AttachmentUpload
+		hubfixture.Decode(t, secondSameKeyResp, &secondSameKey)
+		secondRead := h.Request(t, http.MethodGet, secondSameKey.URL, h.AdminToken(), nil)
+		hubfixture.RequireStatus(t, secondRead, http.StatusOK)
+		if !bytes.Equal(secondRead.Body.Bytes(), sameKeyPayload) {
+			t.Fatalf("second overlapping upload bytes = %q; want %q", secondRead.Body.Bytes(), sameKeyPayload)
+		}
+		t.Fatalf("stale second overlapping upload unexpectedly succeeded after blob reclaim")
+	}
+	hubfixture.RequireStatus(t, secondSameKeyResp, http.StatusConflict)
+	if collab, arch := readCharges(t, fixtures[1].org); collab != sameKeyCollabBefore || arch != sameKeyArchiveBefore {
+		t.Fatalf("charges after stale overlapping upload = (%d, %d); want (%d, %d)", collab, arch, sameKeyCollabBefore, sameKeyArchiveBefore)
+	}
+	if att, own, cnt, arc := countRefs(t, fixtures[1].org, firstSameKeyObj.ID, firstSameKeyObj.ArchiveID); att != 0 || own != 0 || cnt != 0 || arc != 0 {
+		t.Fatalf("refs after stale overlapping upload = (%d,%d,%d,%d); want (0,0,0,0)", att, own, cnt, arc)
+	}
+	freshSameKey := uploadConversationAttachmentHTTP(t, h.Handler(), fixtures[1].base, h.AdminToken(), fixtures[1].id, "overlap.txt", "text/plain", sameKeyPayload)
+	freshSameKeyRead := h.Request(t, http.MethodGet, freshSameKey.URL, h.AdminToken(), nil)
+	hubfixture.RequireStatus(t, freshSameKeyRead, http.StatusOK)
+	if !bytes.Equal(freshSameKeyRead.Body.Bytes(), sameKeyPayload) {
+		t.Fatalf("fresh upload after overlap bytes = %q; want %q", freshSameKeyRead.Body.Bytes(), sameKeyPayload)
+	}
+	if collab, _ := readCharges(t, fixtures[1].org); collab != sameKeyCollabBefore+int64(len(sameKeyPayload)) {
+		t.Fatalf("charge after fresh upload = %d; want %d", collab, sameKeyCollabBefore+int64(len(sameKeyPayload)))
+	}
+
+	// Expired conversation-publication owners on a deleted attachment drain within the bounded per-tick sweep batch instead of deleting all owners inline during reclaim planning.
+	boundedCollabBefore, _ := readCharges(t, fixtures[1].org)
+	boundedPayload := []byte("bounded publication owner drain payload")
+	boundedUpload := uploadConversationAttachmentHTTP(t, h.Handler(), fixtures[1].base, h.AdminToken(), fixtures[1].other, "bounded-pub.txt", "text/plain", boundedPayload)
+	boundedObj := readContentObject(t, fixtures[1], fixtures[1].other, boundedUpload.ID)
+	hubfixture.RequireStatus(t, h.Request(t, http.MethodDelete, boundedUpload.URL, h.AdminToken(), nil), http.StatusNoContent)
+	expiredAt := clock().Add(-conversationstore.AttachmentReclaimLease - time.Second)
+	if _, err := admin.ExecContext(t.Context(), `
+		INSERT INTO archive_object_owners(organization_id,archive_id,owner_kind,owner_id,created_at)
+		SELECT $1,$2,'conversation-publication','expired_pub_'||g::text,$3::timestamptz - (g * interval '1 microsecond')
+		FROM generate_series(1,201) AS g`,
+		fixtures[1].org, boundedObj.ArchiveID, expiredAt); err != nil {
+		t.Fatal(err)
+	}
+	if swept, err := sweeper1.SweepAttachments(t.Context()); err != nil || swept != 0 {
+		t.Fatalf("first bounded sweep with 201 expired publication owners = %d, %v; want 0", swept, err)
+	}
+	var remainingPubOwners int
+	if err := admin.QueryRowContext(t.Context(), `SELECT count(*) FROM archive_object_owners WHERE organization_id=$1 AND archive_id=$2 AND owner_kind='conversation-publication'`, fixtures[1].org, boundedObj.ArchiveID).Scan(&remainingPubOwners); err != nil {
+		t.Fatal(err)
+	}
+	if remainingPubOwners != 1 {
+		t.Fatalf("remaining expired publication owners after first bounded tick = %d; want 1", remainingPubOwners)
+	}
+	if stored, err := objects.ReadContent(t.Context(), string(fixtures[1].org), boundedObj.Reference); err != nil || !bytes.Equal(stored, boundedPayload) {
+		t.Fatalf("blob deleted before remaining publication owner drained: %q, %v", stored, err)
+	}
+	if collab, _ := readCharges(t, fixtures[1].org); collab != boundedCollabBefore+int64(len(boundedPayload)) {
+		t.Fatalf("charge refunded before remaining publication owner drained = %d; want %d", collab, boundedCollabBefore+int64(len(boundedPayload)))
+	}
+	if swept, err := sweeper1.SweepAttachments(t.Context()); err != nil || swept != 1 {
+		t.Fatalf("second bounded sweep draining final publication owner = %d, %v; want 1", swept, err)
+	}
+	if err := admin.QueryRowContext(t.Context(), `SELECT count(*) FROM archive_object_owners WHERE organization_id=$1 AND archive_id=$2 AND owner_kind='conversation-publication'`, fixtures[1].org, boundedObj.ArchiveID).Scan(&remainingPubOwners); err != nil {
+		t.Fatal(err)
+	}
+	if remainingPubOwners != 0 {
+		t.Fatalf("remaining expired publication owners after second bounded tick = %d; want 0", remainingPubOwners)
+	}
+	if _, err := objects.ReadContent(t.Context(), string(fixtures[1].org), boundedObj.Reference); err == nil {
+		t.Fatal("blob remained readable after second bounded tick reclaim")
+	}
+	if collab, _ := readCharges(t, fixtures[1].org); collab != boundedCollabBefore {
+		t.Fatalf("charge after second bounded tick reclaim = %d; want %d", collab, boundedCollabBefore)
+	}
 }
 
 type delayedDeleteContents struct {

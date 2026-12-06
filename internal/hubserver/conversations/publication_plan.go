@@ -143,7 +143,7 @@ func (p *ConversationPublicationPlan) RegisterPrepared(ctx context.Context, writ
 			return strings.Compare(a.ID, b.ID)
 		})
 		for _, stage := range stages {
-			if err := writer.RequireConversationPublicationOwner(ctx, stage); err != nil {
+			if err := writer.RequireConversationStagingOwner(ctx, stage); err != nil {
 				return err
 			}
 		}
