@@ -14,6 +14,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/healthstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/projectops"
 	"github.com/digitaldrywood/detent/internal/hubserver/runneradvice"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerfleet"
@@ -201,10 +202,34 @@ func (s *Service) ReadHostedFleetSnapshotTenant(ctx context.Context, credential 
 			hostSlots[lease.MachineID][key] = true
 			runnerLeases[lease.RunnerID] = append(runnerLeases[lease.RunnerID], lease.Lease)
 		}
-		providerViews := TenantFleetProviderViews(records, leases, now)
+		checkOnlyRunners := map[string]bool{}
+		spriteRunnerIDs := make([]string, 0, len(records))
+		for _, record := range records {
+			if runnerauth.HasCheckWorkerTag(record.Identity.Tags) {
+				checkOnlyRunners[record.Identity.RunnerID] = true
+				continue
+			}
+			if record.Machine.SpriteName != "" {
+				spriteRunnerIDs = append(spriteRunnerIDs, record.Identity.RunnerID)
+			}
+		}
+		if len(spriteRunnerIDs) > 0 {
+			if remoteStore, ok := r.(leasestore.RemoteCheckJobStore); ok {
+				serving, err := remoteStore.ListRemoteCheckRunners(ctx, spriteRunnerIDs)
+				if err != nil {
+					return err
+				}
+				for runnerID, ok := range serving {
+					if ok {
+						checkOnlyRunners[runnerID] = true
+					}
+				}
+			}
+		}
+		providerViews := tenantFleetProviderViews(records, leases, checkOnlyRunners, now)
 		for _, record := range records {
 			identity, machine := record.Identity, record.Machine
-			runner := RunnerFromFleetRecord(record, now, urgent)
+			runner := runnerFromFleetRecord(record, now, urgent, checkOnlyRunners[identity.RunnerID])
 			if selectedProject != "" && !runner.AllowsProject(selectedProject) {
 				continue
 			}
@@ -345,9 +370,14 @@ func (s *Service) ReadHostedFleetSnapshotTenant(ctx context.Context, credential 
 }
 
 func RunnerFromFleetRecord(record runnerstore.FleetRecord, now time.Time, urgent runnerstore.UrgentUpdate) runnerauth.Runner {
+	return runnerFromFleetRecord(record, now, urgent, false)
+}
+
+func runnerFromFleetRecord(record runnerstore.FleetRecord, now time.Time, urgent runnerstore.UrgentUpdate, checkOnly bool) runnerauth.Runner {
 	identity, machine := record.Identity, record.Machine
 	runner := runnerauth.Runner{
 		Binding:          runnerauth.Binding{RunnerID: identity.RunnerID, MachineID: identity.MachineID},
+		CheckOnly:        checkOnly || runnerauth.HasCheckWorkerTag(identity.Tags),
 		OrganizationID:   identity.OrganizationID,
 		Revision:         identity.Revision,
 		LastHeartbeatAt:  identity.LastHeartbeatAt,
@@ -410,6 +440,10 @@ func tenantFleetAccountKey(runner string, report providercapacity.Report) tenant
 }
 
 func TenantFleetProviderViews(records []runnerstore.FleetRecord, leases []runnerstore.FleetLease, now time.Time) map[string][]providercapacity.View {
+	return tenantFleetProviderViews(records, leases, nil, now)
+}
+
+func tenantFleetProviderViews(records []runnerstore.FleetRecord, leases []runnerstore.FleetLease, checkOnly map[string]bool, now time.Time) map[string][]providercapacity.View {
 	type account struct {
 		limit, used int
 		state       string
@@ -418,7 +452,7 @@ func TenantFleetProviderViews(records []runnerstore.FleetRecord, leases []runner
 	accounts := map[tenantFleetAccount]account{}
 	fresh := map[string]bool{}
 	for _, record := range records {
-		if record.CredentialRevoked || now.Before(record.CredentialCreatedAt) || record.CredentialExpiresAt != nil && !record.CredentialExpiresAt.After(now) || runnerauth.HasCheckWorkerTag(record.Identity.Tags) {
+		if record.CredentialRevoked || now.Before(record.CredentialCreatedAt) || record.CredentialExpiresAt != nil && !record.CredentialExpiresAt.After(now) || checkOnly[record.Identity.RunnerID] || runnerauth.HasCheckWorkerTag(record.Identity.Tags) {
 			continue
 		}
 		for _, report := range record.Reports {
@@ -467,7 +501,7 @@ func TenantFleetProviderViews(records []runnerstore.FleetRecord, leases []runner
 	}
 	views := map[string][]providercapacity.View{}
 	for _, record := range records {
-		if runnerauth.HasCheckWorkerTag(record.Identity.Tags) {
+		if checkOnly[record.Identity.RunnerID] || runnerauth.HasCheckWorkerTag(record.Identity.Tags) {
 			continue
 		}
 		for _, report := range record.Reports {

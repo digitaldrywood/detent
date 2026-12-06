@@ -43,7 +43,7 @@ func ApplyProblemView(r *runnerauth.Runner, spriteName string, now time.Time) {
 		r.Problems = append(r.Problems, runnerauth.MergeProblems(nil, []runnerauth.Problem{problem}, update.Receipt.ObservedAt)...)
 	}
 	r.Problems = slices.DeleteFunc(r.Problems, func(p runnerauth.Problem) bool {
-		if r.IsCheckWorker() && p.Code == "backend_missing" {
+		if r.IsCheckWorker() && p.IsLLMProviderProblem() {
 			return true
 		}
 		return p.Code == "backend_probe_failed" && p.CachedCapabilities && p.Subject == "backend_isolation" && p.Check == "runner isolation probe" && !p.FirstSeen.IsZero() && now.Before(p.FirstSeen.Add(cachedProbeProblemWindow))
@@ -55,7 +55,7 @@ func ApplyProblemView(r *runnerauth.Runner, spriteName string, now time.Time) {
 
 func mergeHeartbeatProblems(previous []runnerauth.Problem, request NativeMachineHeartbeatRequest, project tracker.ProjectID, checkWorker bool, now time.Time) []runnerauth.Problem {
 	current := slices.DeleteFunc(slices.Clone(request.Problems), func(p runnerauth.Problem) bool {
-		return p.Code == "settings_rejected" || p.Code == "version_unsupported" || p.Code == "policy_mismatch" || p.IsProviderSignInFailure() || checkWorker && p.Code == "backend_missing"
+		return p.Code == "settings_rejected" || p.Code == "version_unsupported" || p.Code == "policy_mismatch" || p.IsProviderSignInFailure() || checkWorker && p.IsLLMProviderProblem()
 	})
 	current = append(current, hubProblems(request.ProtocolMajor, request.SettingsRejected)...)
 	if !checkWorker {

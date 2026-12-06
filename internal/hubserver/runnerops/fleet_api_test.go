@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
@@ -171,5 +172,30 @@ func TestHostedFleetRunnerCheckOnly(t *testing.T) {
 	}
 	if len(agentView.ProviderCapacity) != 1 {
 		t.Fatalf("agentView.ProviderCapacity = %+v, want 1", agentView.ProviderCapacity)
+	}
+
+	untaggedSprite := runnerstore.FleetRecord{
+		Identity: runnerstore.Identity{
+			RunnerID:        "runner_sprite_untagged",
+			MachineID:       "machine_sprite_untagged",
+			State:           "active",
+			LastHeartbeatAt: now,
+			ExpiresAt:       now.Add(time.Hour),
+		},
+		Machine:             leasestore.Machine{ID: "machine_sprite_untagged", SpriteName: "sprite-ci"},
+		CredentialCreatedAt: now.Add(-time.Hour),
+		Problems: []runnerauth.Problem{
+			{Code: "backend_missing", Subject: "native/antigravity", Check: "agy", Message: "not signed in", FixHint: "Run agy"},
+		},
+		Reports: []providercapacity.Report{report},
+	}
+	remoteViews := tenantFleetProviderViews([]runnerstore.FleetRecord{untaggedSprite}, nil, map[string]bool{"runner_sprite_untagged": true}, now)
+	if len(remoteViews["runner_sprite_untagged"]) != 0 {
+		t.Fatalf("untagged remote-check sprite provider views = %+v, want empty", remoteViews["runner_sprite_untagged"])
+	}
+	untaggedRunner := runnerFromFleetRecord(untaggedSprite, now, runnerstore.UrgentUpdate{}, true)
+	untaggedView := hostedFleetRunnerView(untaggedRunner, "1.0.0", nil, now)
+	if !untaggedView.CheckOnly || untaggedView.Health != "online" || len(untaggedView.Problems) != 0 || len(untaggedView.ProviderCapacity) != 0 {
+		t.Fatalf("untaggedView = %+v, want CheckOnly=true Health=online empty problems/providers", untaggedView)
 	}
 }

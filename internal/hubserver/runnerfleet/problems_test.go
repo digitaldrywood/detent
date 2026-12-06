@@ -13,6 +13,7 @@ func TestApplyProblemViewCheckWorker(t *testing.T) {
 	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
 	antigravityMissing := runnerauth.Problem{Code: "backend_missing", Subject: "native/antigravity", Check: "agy", Message: "not signed in", FixHint: "Run agy"}
 	providerSignIn := runnerauth.Problem{Code: "backend_missing", ProjectID: "prj_1", Subject: "codex", Check: runnerauth.ProviderSignInCheck, Message: "not signed in", FixHint: "Sign in"}
+	bwrapMissing := runnerauth.Problem{Code: "backend_missing", Subject: "native/codex/sandbox", Check: "isolation sandbox", Message: "The backend prerequisite bubblewrap (bwrap) is missing from PATH.", FixHint: "Install bubblewrap", FixCommand: "sudo apt-get install bubblewrap socat"}
 	settingsInvalid := runnerauth.NewProblem("settings_invalid")
 
 	for _, tc := range []struct {
@@ -27,6 +28,13 @@ func TestApplyProblemViewCheckWorker(t *testing.T) {
 			tags:       []string{"remote_check"},
 			problems:   []runnerauth.Problem{antigravityMissing, providerSignIn},
 			wantHealth: "online",
+		},
+		{
+			name:       "check-worker keeps host prerequisite backend_missing alongside provider sign-in",
+			tags:       []string{"remote_check"},
+			problems:   []runnerauth.Problem{antigravityMissing, providerSignIn, bwrapMissing},
+			wantHealth: "needs_attention",
+			wantCodes:  []string{"backend_missing"},
 		},
 		{
 			name:       "check-worker keeps non-LLM problems",
@@ -73,6 +81,7 @@ func TestMergeHeartbeatProblemsCheckWorker(t *testing.T) {
 	req := NativeMachineHeartbeatRequest{
 		Problems: []runnerauth.Problem{
 			{Code: "backend_missing", Subject: "native/antigravity", Check: "agy", Message: "not signed in", FixHint: "Run agy"},
+			{Code: "backend_missing", Subject: "native/codex/sandbox", Check: "isolation sandbox", Message: "The backend prerequisite bubblewrap (bwrap) is missing from PATH.", FixHint: "Install bubblewrap", FixCommand: "sudo apt-get install bubblewrap socat"},
 			runnerauth.NewProblem("host_service_unreachable"),
 		},
 		LocalChecks: &runnerauth.LocalChecks{
@@ -91,12 +100,12 @@ func TestMergeHeartbeatProblemsCheckWorker(t *testing.T) {
 	}
 
 	gotCheckWorker := mergeHeartbeatProblems(previous, req, tracker.ProjectID("prj_1"), true, now)
-	if len(gotCheckWorker) != 1 || gotCheckWorker[0].Code != "host_service_unreachable" {
-		t.Fatalf("check-worker merged problems = %+v, want only host_service_unreachable", gotCheckWorker)
+	if len(gotCheckWorker) != 2 || gotCheckWorker[0].Code != "backend_missing" || gotCheckWorker[0].Subject != "native/codex/sandbox" || gotCheckWorker[1].Code != "host_service_unreachable" {
+		t.Fatalf("check-worker merged problems = %+v, want bubblewrap prerequisite and host_service_unreachable", gotCheckWorker)
 	}
 
 	gotRegular := mergeHeartbeatProblems(previous, req, tracker.ProjectID("prj_1"), false, now)
-	if len(gotRegular) != 6 {
-		t.Fatalf("regular runner merged problems count = %d (%+v), want 6", len(gotRegular), gotRegular)
+	if len(gotRegular) != 7 {
+		t.Fatalf("regular runner merged problems count = %d (%+v), want 7", len(gotRegular), gotRegular)
 	}
 }

@@ -170,6 +170,7 @@ type Runner struct {
 	Health           string                 `json:"health"`
 	ConnectionHealth string                 `json:"connection_health"`
 	LastHeartbeatAt  time.Time              `json:"last_heartbeat_at"`
+	CheckOnly        bool                   `json:"check_only,omitempty"`
 	Operations       []string               `json:"operations"`
 	Leases           []RunnerLease          `json:"leases"`
 }
@@ -224,6 +225,10 @@ func HasCheckWorkerTag(tags []string) bool {
 
 func (r Routing) IsCheckWorker() bool {
 	return HasCheckWorkerTag(r.Tags)
+}
+
+func (r Runner) IsCheckWorker() bool {
+	return r.CheckOnly || r.Routing.IsCheckWorker()
 }
 
 func (r Routing) Normalized() Routing {
