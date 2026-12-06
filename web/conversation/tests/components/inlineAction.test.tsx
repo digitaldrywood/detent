@@ -123,6 +123,10 @@ it.each([
     }),
   ];
   expect(readActionResults(afterDecisionMessages).get("req_first")).toBe(decision === "cancel" ? "cancelled" : "completed");
+  expect(readActionResults([
+    assistantMessage({ id: "msg_pending", seq: 4, kind: "status", delivery: "sending", text: "Pending", data: { operator_action_result: "req_pending", operator_action_status: "pending" } }),
+    assistantMessage({ id: "msg_failed", seq: 5, kind: "status", delivery: "failed", text: "Failed", data: { operator_action_result: "req_failed", operator_action_status: "failed" } }),
+  ]).size).toBe(0);
 
   render(
     <Timeline detail={detail({ messages: afterDecisionMessages })} onLoadOlder={vi.fn()} onRetry={vi.fn()} onDismiss={vi.fn()} />,

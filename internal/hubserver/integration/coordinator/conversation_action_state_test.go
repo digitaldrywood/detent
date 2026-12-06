@@ -3,6 +3,7 @@ package coordinator_test
 import (
 	"encoding/json"
 	"net/http"
+	"sync"
 	"testing"
 
 	"github.com/digitaldrywood/detent/internal/chat"
@@ -82,29 +83,112 @@ func TestConversationActionDurableStateAcrossClients(t *testing.T) {
 	}
 	hubfixture.RequireStatus(t, f.Hub.Request(t, http.MethodPost, actionsPath, hubfixture.AdminToken, secondAction), http.StatusOK)
 
-	// Client 2 reloads and sees the durable completion for the second proposal.
+	// Repeat approval after completion is idempotent and does not record a second completion.
+	hubfixture.RequireStatus(t, f.Hub.Request(t, http.MethodPost, actionsPath, hubfixture.AdminToken, secondAction), http.StatusOK)
+
+	// Client 2 reloads and sees one durable completion for the second proposal.
 	snapshotResp = f.Hub.Request(t, http.MethodGet, conversationPath, hubfixture.AdminToken, nil)
 	hubfixture.RequireStatus(t, snapshotResp, http.StatusOK)
 	snapshot = conversations.ConversationSnapshot{}
 	hubfixture.Decode(t, snapshotResp, &snapshot)
-	foundCompleted := false
+	foundCompleted := 0
 	for _, message := range snapshot.Messages {
 		data, _ := message.Data.(map[string]any)
 		if data["operator_action_result"] == secondAction.RequestID {
-			foundCompleted = true
+			foundCompleted++
 			if data["operator_action_status"] != string(chat.ActionSucceeded) || message.Delivery != convpkg.DeliveryCompleted {
 				t.Fatalf("unexpected durable completion message: data=%#v delivery=%q", data, message.Delivery)
 			}
 		}
 	}
-	if !foundCompleted {
-		t.Fatal("durable completion message was not returned in conversation snapshot")
+	if foundCompleted != 1 {
+		t.Fatalf("found %d durable completion messages, want 1", foundCompleted)
 	}
 
 	// Client 2 cannot cancel an already-completed proposal.
 	cancelCompleted := secondAction
 	cancelCompleted.Status = chat.ActionRejected
 	hubfixture.RequireStatus(t, f.Hub.Request(t, http.MethodPost, actionsPath, hubfixture.AdminToken, cancelCompleted), http.StatusConflict)
+
+	// Concurrent approval and cancellation on the same proposal resolve to exactly one durable outcome
+	// that agrees with the mutated sprite pool state.
+	racedChange := coordinator.SpriteChange{Revision: 1, Input: coordinator.SpriteArguments{MinRunners: new(0), MaxRunners: new(0), ShareIdleCapacity: new(false)}}
+	racedRaw, err := json.Marshal(racedChange)
+	if err != nil {
+		t.Fatal(err)
+	}
+	racedApprove := chat.Action{
+		Kind:      "set_sprite_pool",
+		ProjectID: string(f.Project.ID),
+		RequestID: "req_concurrent_race",
+		Title:     "set sprite pool",
+		Arguments: racedRaw,
+	}
+	racedCancel := racedApprove
+	racedCancel.Status = chat.ActionRejected
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var approveCode, cancelCode int
+	var approveBody, cancelBody string
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		resp := f.Hub.Request(t, http.MethodPost, actionsPath, hubfixture.AdminToken, racedApprove)
+		approveCode, approveBody = resp.Code, resp.Body.String()
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		resp := f.Hub.Request(t, http.MethodPost, actionsPath, hubfixture.AdminToken, racedCancel)
+		cancelCode, cancelBody = resp.Code, resp.Body.String()
+	}()
+	close(start)
+	wg.Wait()
+	if (approveCode == http.StatusOK) == (cancelCode == http.StatusOK) {
+		t.Fatalf("expected exactly one concurrent winner: approve=%d (%s) cancel=%d (%s)", approveCode, approveBody, cancelCode, cancelBody)
+	}
+	if approveCode != http.StatusOK && approveCode != http.StatusConflict {
+		t.Fatalf("unexpected concurrent approve status=%d (%s)", approveCode, approveBody)
+	}
+	if cancelCode != http.StatusOK && cancelCode != http.StatusConflict {
+		t.Fatalf("unexpected concurrent cancel status=%d (%s)", cancelCode, cancelBody)
+	}
+	snapshotResp = f.Hub.Request(t, http.MethodGet, conversationPath, hubfixture.AdminToken, nil)
+	hubfixture.RequireStatus(t, snapshotResp, http.StatusOK)
+	snapshot = conversations.ConversationSnapshot{}
+	hubfixture.Decode(t, snapshotResp, &snapshot)
+	wantStatus := string(chat.ActionRejected)
+	wantDelivery := convpkg.DeliveryRejected
+	wantRevision := int64(1)
+	wantShared := true
+	if approveCode == http.StatusOK {
+		wantStatus = string(chat.ActionSucceeded)
+		wantDelivery = convpkg.DeliveryCompleted
+		wantRevision = 2
+		wantShared = false
+	}
+	foundRaced := 0
+	for _, message := range snapshot.Messages {
+		data, _ := message.Data.(map[string]any)
+		if data["operator_action_result"] == racedApprove.RequestID {
+			foundRaced++
+			if data["operator_action_status"] != wantStatus || message.Delivery != wantDelivery {
+				t.Fatalf("concurrent race transcript mismatch: data=%#v delivery=%q, want status=%q delivery=%q", data, message.Delivery, wantStatus, wantDelivery)
+			}
+		}
+	}
+	if foundRaced != 1 {
+		t.Fatalf("found %d durable messages for concurrent race, want 1", foundRaced)
+	}
+	var pool struct {
+		Revision          int64 `json:"revision"`
+		ShareIdleCapacity bool  `json:"share_idle_capacity"`
+	}
+	hubfixture.Decode(t, f.Hub.Request(t, http.MethodGet, f.Base+"/sprite-pool", hubfixture.AdminToken, nil), &pool)
+	if pool.Revision != wantRevision || pool.ShareIdleCapacity != wantShared {
+		t.Fatalf("sprite pool state %+v disagrees with winning decision (want revision=%d share_idle_capacity=%t)", pool, wantRevision, wantShared)
+	}
 
 	// A second conversation in the same project has independent action state.
 	otherCreated := f.Hub.Request(t, http.MethodPost, f.Base+"/conversations", hubfixture.AdminToken, map[string]any{"key": "other-action-chat"})
