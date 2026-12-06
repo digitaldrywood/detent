@@ -141,6 +141,22 @@ describe("organization Reports Overview", () => {
     expect(projectLink.searchParams.has("compare")).toBe(false);
   });
 
+  it("scopes Sprite spend queries to a single selected project filter and falls back to all for multi-project selection", async () => {
+    const router = await openReports();
+    const spriteSpendReads = () => requests.filter((url) => url.pathname.endsWith("/reports/sprite-spend"));
+    await waitFor(() => expect(spriteSpendReads().at(-1)?.searchParams.get("project")).toBe("all"));
+
+    await act(async () => {
+      await router.navigate({ to: "/reports", search: { project: "all", projects: ["prj_alpha"] } as never });
+    });
+    await waitFor(() => expect(spriteSpendReads().at(-1)?.searchParams.get("project")).toBe("prj_alpha"));
+
+    await act(async () => {
+      await router.navigate({ to: "/reports", search: { project: "all", projects: ["prj_alpha", "prj_beta"] } as never });
+    });
+    await waitFor(() => expect(spriteSpendReads().at(-1)?.searchParams.get("project")).toBe("all"));
+  });
+
   it("applies project, filer and runner choices and preserves range and compare in project links", async () => {
     const router = await openReports("/reports?range=90d&compare=off");
     const link = screen.getByRole("link", { name: "Beta" });

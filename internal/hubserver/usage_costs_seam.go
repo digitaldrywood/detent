@@ -62,6 +62,10 @@ func (d *database) monthlyCosts(ctx context.Context, organization, scope string,
 	v, e := d.costService().Monthly(ctx, organization, scope, projects, window, now)
 	return v, hubapi.FromFeatureError(e)
 }
+func (d *database) spriteSpend(ctx context.Context, organization, scope, projectID, windowName string, projects []string, now time.Time) (usagecosts.SpriteSpendReport, error) {
+	v, e := d.costService().SpriteSpend(ctx, organization, scope, projectID, windowName, projects, now)
+	return v, hubapi.FromFeatureError(e)
+}
 func (s *Service) costService() *usagecosts.Service {
 	deps := usagecosts.Deps{Repository: s.config.TenantRepository, Details: s.RunDetailStore(), Now: s.config.Clock, Prices: s.usagePrices(), ContentContext: func(ctx context.Context) context.Context {
 		return hubcontent.IsolateContentContext(s.runDetailContext(ctx))

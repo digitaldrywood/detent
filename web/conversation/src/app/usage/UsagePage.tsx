@@ -44,6 +44,7 @@ import {
   formatUsd,
 } from "./usageFormat.ts";
 import { UsageLimitsSection } from "./UsageLimits.tsx";
+import { SpriteSpendPanel, type SpriteSpendProjectOption } from "../reports/SpriteSpendPanel.tsx";
 import { UsageProviderChart, type UsageChartMetric } from "./UsageProviderChart.tsx";
 import { PROVIDER_ORDER, presentationFor, providersWithUsage } from "./usageProviders.ts";
 import {
@@ -113,6 +114,7 @@ export function UsageRoute(): React.ReactElement {
       isPending={isPending}
       errorMessage={error?.message ?? null}
       scope={bootstrap?.organization.name ?? "This organization"}
+      projects={bootstrap?.projects ?? []}
       preferences={preferences}
       onPreferencesChange={(next) => {
         setPreferences(next);
@@ -131,6 +133,7 @@ export function UsageView({
   isPending,
   errorMessage,
   scope,
+  projects = [],
   preferences,
   onPreferencesChange,
   onRefresh,
@@ -141,6 +144,7 @@ export function UsageView({
   readonly isPending: boolean;
   readonly errorMessage: string | null;
   readonly scope: string;
+  readonly projects?: readonly SpriteSpendProjectOption[];
   readonly preferences: UsagePagePreferences;
   readonly onPreferencesChange: (preferences: UsagePagePreferences) => void;
   readonly onRefresh: () => Promise<void>;
@@ -584,6 +588,10 @@ export function UsageView({
                   </table>
                 )}
               </section>
+
+              {metric === "cost" && merged.spriteSpend !== undefined && merged.spriteSpend !== null ? (
+                <SpriteSpendPanel report={merged.spriteSpend} projects={projects} />
+              ) : null}
             </>
           )}
         </WorkspacePageContainer>
