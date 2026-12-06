@@ -106,10 +106,12 @@ func VerifySandboxCommand(ctx context.Context, cmd *exec.Cmd, settings map[strin
 	return errors.Join(err, waitErr, procgroup.Cleanup(groupID))
 }
 
+const maxControlHandshakeLineBytes = 1 << 20
+
 func verifySandboxProcess(ctx context.Context, input io.Writer, output io.Reader, settings map[string]any) (*bufio.Reader, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	reader := bufio.NewReaderSize(output, 1<<20)
+	reader := bufio.NewReaderSize(output, maxControlHandshakeLineBytes)
 	done := make(chan error, 1)
 	go func() {
 		done <- verifyControlHandshake(input, reader, []string{"initialize", "get_settings"}, settings)
@@ -129,7 +131,13 @@ func verifyControlHandshake(input io.Writer, reader *bufio.Reader, subtypes []st
 			return err
 		}
 		for {
-			line, readErr := reader.ReadBytes('\n')
+			line, readErr := reader.ReadSlice('\n')
+			if readErr != nil && !errors.Is(readErr, io.EOF) {
+				if settings == nil && errors.Is(readErr, bufio.ErrBufferFull) {
+					return fmt.Errorf("%w: %w", ErrResumeUnavailable, readErr)
+				}
+				return readErr
+			}
 			trimmed := strings.TrimSpace(string(line))
 			if trimmed == "" {
 				if readErr != nil {
