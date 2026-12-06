@@ -2,7 +2,8 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { connectionChip } from "../../src/app/App.tsx";
+import { connectionChip, streamConnectionStatus } from "../../src/app/App.tsx";
+import { AVAILABLE_CONNECTION_STATE, type SupervisorConnectionState } from "../../src/runtime/connection/model.ts";
 import ProjectScriptsControl from "../../src/components/ProjectScriptsControl.tsx";
 import { PanelLayoutControls } from "../../src/components/chat/PanelLayoutControls.tsx";
 import {
@@ -142,6 +143,27 @@ describe("connectionChip", () => {
     expect(chip.label).toBe("Offline");
     expect(chip.tone).toBe("dc-err");
     expect(chip.detail).toContain("data as of");
+  });
+});
+
+describe("streamConnectionStatus", () => {
+  const state = (overrides: Partial<SupervisorConnectionState>): SupervisorConnectionState => ({
+    ...AVAILABLE_CONNECTION_STATE,
+    ...overrides,
+  });
+
+  it.each([
+    { name: "connected supervisor with live project streams", supervisor: state({ phase: "connected" }), project: "live" as const, expected: "live" },
+    { name: "connected supervisor with no project streams", supervisor: state({ phase: "connected" }), project: null, expected: "live" },
+    { name: "connected supervisor with reconnecting project stream", supervisor: state({ phase: "connected" }), project: "synchronizing" as const, expected: "synchronizing" },
+    { name: "connected supervisor with initial connecting project stream", supervisor: state({ phase: "connected" }), project: "empty" as const, expected: "empty" },
+    { name: "supervisor in backoff", supervisor: state({ phase: "backoff", attempt: 1 }), project: "live" as const, expected: "synchronizing" },
+    { name: "supervisor retrying after failure", supervisor: state({ phase: "connecting", attempt: 2 }), project: "live" as const, expected: "synchronizing" },
+    { name: "supervisor initial connect", supervisor: state({ phase: "connecting", attempt: 1 }), project: null, expected: "empty" },
+    { name: "supervisor offline", supervisor: state({ phase: "offline" }), project: "live" as const, expected: "cached" },
+    { name: "supervisor blocked", supervisor: state({ phase: "blocked" }), project: "live" as const, expected: "cached" },
+  ])("maps $name to $expected", ({ supervisor, project, expected }) => {
+    expect(streamConnectionStatus(supervisor, project)).toBe(expected);
   });
 });
 
