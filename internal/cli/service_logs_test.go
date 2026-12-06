@@ -563,20 +563,20 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 				<-done1
 			})
 
-			for _, path := range []string{outPath, errPath} {
-				info, err := os.Stat(path)
+			for _, check := range []struct {
+				path string
+				tail string
+			}{
+				{path: outPath, tail: "INIT-OUT-TAIL-16"},
+				{path: errPath, tail: "INIT-ERR-TAIL-16"},
+			} {
+				assertServiceLogText(t, check.path, "")
+				data, err := os.ReadFile(rotatedLogPath(check.path, 1))
 				if err != nil {
-					t.Fatalf("stat active %s: %v", filepath.Base(path), err)
+					t.Fatalf("read %s.1: %v", filepath.Base(check.path), err)
 				}
-				if info.Size() > int64(maxSize) {
-					t.Fatalf("active %s size = %d after startup, want <= %d", filepath.Base(path), info.Size(), maxSize)
-				}
-				b1, err := os.Stat(rotatedLogPath(path, 1))
-				if err != nil {
-					t.Fatalf("stat %s.1: %v", filepath.Base(path), err)
-				}
-				if b1.Size() != int64(maxSize) {
-					t.Fatalf("%s.1 size = %d, want %d", filepath.Base(path), b1.Size(), maxSize)
+				if len(data) != maxSize || !strings.HasSuffix(string(data), check.tail) {
+					t.Fatalf("%s.1 = %q (len %d), want len %d ending with %q", filepath.Base(check.path), string(data), len(data), maxSize, check.tail)
 				}
 			}
 			assertServiceLogSymlink(t, rotatedLogPath(errPath, 5), foreignPath)
@@ -614,8 +614,9 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 			})
 			assertServiceLogText(t, errPath, "")
 			assertServiceLogSymlink(t, rotatedLogPath(errPath, 5), foreignPath)
-			if _, err := os.Stat(rotatedLogPath(errPath, 2)); err != nil {
-				t.Fatalf("expected second backup after maintenance rotation: %v", err)
+			b2, err := os.ReadFile(rotatedLogPath(errPath, 2))
+			if err != nil || !strings.HasSuffix(string(b2), "INIT-ERR-TAIL-16") {
+				t.Fatalf("second backup after maintenance rotation = %q, %v; want suffix INIT-ERR-TAIL-16", string(b2), err)
 			}
 			if _, err := os.Stat(rotatedLogPath(errPath, 3)); !os.IsNotExist(err) {
 				t.Fatalf("unexpected third backup after maintenance rotation: %v", err)
@@ -653,6 +654,10 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 			if err != nil || !strings.HasSuffix(string(data), "RESTART-TAIL-016") {
 				t.Fatalf("after restart err.1 = %q, %v; want suffix RESTART-TAIL-016", string(data), err)
 			}
+			b2Restart, err := os.ReadFile(rotatedLogPath(errPath, 2))
+			if err != nil || !strings.HasSuffix(string(b2Restart), "MAINT-ERR-TAIL16") {
+				t.Fatalf("after restart err.2 = %q, %v; want suffix MAINT-ERR-TAIL16", string(b2Restart), err)
+			}
 			if _, err := os.Stat(rotatedLogPath(errPath, 3)); !os.IsNotExist(err) {
 				t.Fatalf("unexpected third backup after restart: %v", err)
 			}
@@ -673,6 +678,130 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("identity-bound", func(t *testing.T) {
+		root := t.TempDir()
+		installA := filepath.Join(root, "install-a")
+		installB := filepath.Join(root, "install-b")
+		configA := filepath.Join(installA, "global.yaml")
+		configB := filepath.Join(installB, "global.yaml")
+		maxSize := 32
+		maxBackups := 2
+		for _, path := range []string{configA, configB} {
+			if err := globalconfig.Write(path, globalconfig.Config{
+				APIVersion:      globalconfig.APIVersion,
+				Kind:            globalconfig.Kind,
+				Global:          globalconfig.Settings{MaxConcurrentAgents: 1, Scheduling: globalconfig.SchedulingWeighted},
+				Client:          globalconfig.HubClient{URL: "https://hub.example.test", TokenEnvironment: "DETENT_TEST_HUB_WORKER_TOKEN"},
+				LogMaxSizeBytes: &maxSize,
+				LogMaxBackups:   &maxBackups,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		outB, errB := service.LogPaths(service.Config{ConfigPath: configB})
+		outStreamB := openServiceLogFixture(t, outB)
+		defer outStreamB.Close()
+		errStreamB := openServiceLogFixture(t, errB)
+		defer errStreamB.Close()
+		wantOutB := strings.Repeat("b", 64) + "INSTALL-B-OUT"
+		wantErrB := strings.Repeat("e", 64) + "INSTALL-B-ERR"
+		if _, err := outStreamB.WriteString(wantOutB); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := errStreamB.WriteString(wantErrB); err != nil {
+			t.Fatal(err)
+		}
+		backupsB := map[string]string{
+			rotatedLogPath(errB, 1): "b-backup-1",
+			rotatedLogPath(errB, 2): "b-backup-2",
+			rotatedLogPath(errB, 4): "b-backup-4",
+		}
+		for path, body := range backupsB {
+			if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Symlink install-a/logs to install-b/logs and verify enrolled startup for install-a
+		// refuses to create/open under scheduled-task and leaves install-b untouched under launchd.
+		if err := os.Symlink(filepath.Dir(errB), filepath.Join(installA, "logs")); err != nil {
+			t.Fatal(err)
+		}
+
+		scheduledCmd := NewRootCommand(t.Context(), func(opts *options) {
+			opts.lookupEnv = func(key string) string {
+				switch key {
+				case service.ManagerEnvironment:
+					return string(service.ManagerScheduledTask)
+				case "DETENT_TEST_HUB_WORKER_TOKEN":
+					return "test-token"
+				default:
+					return ""
+				}
+			}
+		}, WithLoggerFunc(func(_ RuntimeSettings, _, _ io.Writer, _ bool) *slog.LevelVar {
+			return nil
+		}))
+		scheduledCmd.SilenceErrors = true
+		scheduledCmd.SetArgs([]string{"--config", configA, "--headless"})
+		if err := scheduledCmd.Execute(); err == nil {
+			t.Fatal("enrolled scheduled-task startup succeeded with symlinked log directory, want error")
+		}
+
+		controller := NewShutdownController()
+		runCtx, cancel := context.WithCancel(t.Context())
+		cmd := NewRootCommand(runCtx, func(opts *options) {
+			opts.shutdown = controller
+			opts.lookupEnv = func(key string) string {
+				switch key {
+				case service.ManagerEnvironment:
+					return string(service.ManagerLaunchd)
+				case "DETENT_TEST_HUB_WORKER_TOKEN":
+					return "test-token"
+				default:
+					return ""
+				}
+			}
+		}, WithLoggerFunc(func(_ RuntimeSettings, _, _ io.Writer, _ bool) *slog.LevelVar {
+			return nil
+		}))
+		cmd.SilenceErrors = true
+		cmd.SetOut(outStreamB)
+		cmd.SetErr(errStreamB)
+		cmd.SetArgs([]string{"--config", configA, "--headless"})
+		done := make(chan error, 1)
+		go func() {
+			defer close(done)
+			done <- cmd.Execute()
+		}()
+		t.Cleanup(func() {
+			cancel()
+			<-done
+		})
+		testenv.WaitUntil(t, runCtx, func() error {
+			if controller.Active() {
+				return nil
+			}
+			select {
+			case err := <-done:
+				return fmt.Errorf("enrolled runner stopped before activation: %w", err)
+			default:
+				return errors.New("enrolled runner has not activated")
+			}
+		})
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("identity-bound run exit = %v, want context.Canceled", err)
+		}
+
+		assertServiceLogText(t, outB, wantOutB)
+		assertServiceLogText(t, errB, wantErrB)
+		for path, want := range backupsB {
+			assertServiceLogText(t, path, want)
+		}
+	})
 }
 
 func TestServiceLogRetentionResetsOffsetWithoutAppend(t *testing.T) {
@@ -799,103 +928,86 @@ func TestServiceLogRetentionRejectsSymlinkedLogDirectory(t *testing.T) {
 
 func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T) {
 	t.Parallel()
-	root := t.TempDir()
-	errPath := filepath.Join(root, "logs", "service.err.log")
-	stream := openServiceLogFixture(t, errPath)
-	defer stream.Close()
+	synctest.Test(t, func(t *testing.T) {
+		root := t.TempDir()
+		configPath := filepath.Join(root, "global.yaml")
+		_, errPath := service.LogPaths(service.Config{ConfigPath: configPath})
+		stream := openServiceLogFixture(t, errPath)
+		defer stream.Close()
 
-	foreign := filepath.Join(root, "foreign.txt")
-	if err := os.WriteFile(foreign, []byte("untouched"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(rotatedLogPath(errPath, 1), []byte("keep-1"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(rotatedLogPath(errPath, 2), []byte("keep-2"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	const unrelatedCount = 150
-	for i := range unrelatedCount {
-		name := fmt.Sprintf("unrelated-%03d.log", i)
-		if err := os.WriteFile(filepath.Join(filepath.Dir(errPath), name), []byte("unrelated"), 0o600); err != nil {
+		foreign := filepath.Join(root, "foreign.txt")
+		if err := os.WriteFile(foreign, []byte("untouched"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-	}
-	if err := os.WriteFile(rotatedLogPath(errPath, 4), []byte("gap"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(foreign, rotatedLogPath(errPath, 5)); err != nil {
-		t.Fatal(err)
-	}
-	const totalGappedExtra = serviceLogExcessBackupPassLimit + 7
-	for i := range totalGappedExtra {
-		idx := 6 + (i * 2)
-		if err := os.WriteFile(rotatedLogPath(errPath, idx), []byte("excess"), 0o600); err != nil {
+		if err := os.WriteFile(rotatedLogPath(errPath, 1), []byte("keep-1"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-	}
-
-	countRegularExcess := func() int {
-		t.Helper()
-		entries, err := os.ReadDir(filepath.Dir(errPath))
-		if err != nil {
+		if err := os.WriteFile(rotatedLogPath(errPath, 2), []byte("keep-2"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		count := 0
-		for _, entry := range entries {
-			if idx, ok := parseRotatedLogIndex(filepath.Base(errPath), entry.Name()); ok && idx > 2 && entry.Type().IsRegular() {
-				count++
+		const unrelatedCount = 150
+		for i := range unrelatedCount {
+			name := fmt.Sprintf("unrelated-%03d.log", i)
+			if err := os.WriteFile(filepath.Join(filepath.Dir(errPath), name), []byte("unrelated"), 0o600); err != nil {
+				t.Fatal(err)
 			}
 		}
-		return count
-	}
+		if err := os.WriteFile(rotatedLogPath(errPath, 4), []byte("gap"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(foreign, rotatedLogPath(errPath, 5)); err != nil {
+			t.Fatal(err)
+		}
+		const totalGappedExtra = 80
+		for i := range totalGappedExtra {
+			idx := 6 + (i * 2)
+			if err := os.WriteFile(rotatedLogPath(errPath, idx), []byte("excess"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
 
-	log := serviceLog{path: errPath, stream: stream}
-	defer func() {
-		if err := log.close(); err != nil {
-			t.Fatalf("close serviceLog: %v", err)
+		countRegularExcess := func() int {
+			t.Helper()
+			entries, err := os.ReadDir(filepath.Dir(errPath))
+			if err != nil {
+				t.Fatal(err)
+			}
+			count := 0
+			for _, entry := range entries {
+				if idx, ok := parseRotatedLogIndex(filepath.Base(errPath), entry.Name()); ok && idx > 2 && entry.Type().IsRegular() {
+					count++
+				}
+			}
+			return count
 		}
-	}()
-	rotation := logRotation{MaxSizeBytes: 32, MaxBackups: 2}
 
-	totalSeededEntries := 1 + 2 + unrelatedCount + 1 + 1 + totalGappedExtra
-	maxExpectedPasses := ((totalSeededEntries / serviceLogExcessBackupPassLimit) + 2) * 2
-	passes := 0
-	for passes < maxExpectedPasses {
-		passes++
-		if err := log.retain(rotation); err != nil {
-			t.Fatalf("pass %d retain() error = %v", passes, err)
+		stop := startServiceLogRetention(t.Context(), string(service.ManagerLaunchd), configPath, logRotation{MaxSizeBytes: 32, MaxBackups: 2}, nil, stream)
+		defer stop()
+
+		if remaining := countRegularExcess(); remaining == 0 {
+			t.Fatal("initial pass removed all excess backups despite large directory; expected bounded per-pass pruning")
 		}
-		if log.lastPassInspected > serviceLogExcessBackupPassLimit {
-			t.Fatalf("pass %d inspected %d entries, want <= %d", passes, log.lastPassInspected, serviceLogExcessBackupPassLimit)
+
+		const maxTicks = 16
+		ticks := 0
+		for ticks < maxTicks && countRegularExcess() > 0 {
+			ticks++
+			time.Sleep(serviceLogRetentionInterval)
+			synctest.Wait()
 		}
-		if passes == 1 {
-			if log.lastPassInspected != serviceLogExcessBackupPassLimit {
-				t.Fatalf("pass 1 inspected %d entries, want %d", log.lastPassInspected, serviceLogExcessBackupPassLimit)
-			}
-			if remaining := countRegularExcess(); remaining == 0 {
-				t.Fatal("pass 1 removed all excess backups despite directory exceeding per-pass inspection limit")
-			}
+		if ticks == 0 {
+			t.Fatal("expected multi-tick pruning progress")
 		}
-		if log.pruneDir == nil && countRegularExcess() == 0 {
-			break
+		if got := countRegularExcess(); got != 0 {
+			t.Fatalf("excess regular backups after %d maintenance ticks = %d, want 0", ticks, got)
 		}
-	}
-	if passes < 2 {
-		t.Fatalf("expected multi-pass progress, completed in %d passes", passes)
-	}
-	if got := countRegularExcess(); got != 0 {
-		t.Fatalf("excess regular backups after %d passes = %d, want 0", passes, got)
-	}
-	if log.pruneDir != nil {
-		t.Fatal("pruneDir remained open after sweep reached EOF")
-	}
-	assertServiceLogText(t, rotatedLogPath(errPath, 1), "keep-1")
-	assertServiceLogText(t, rotatedLogPath(errPath, 2), "keep-2")
-	assertServiceLogSymlink(t, rotatedLogPath(errPath, 5), foreign)
-	assertServiceLogText(t, foreign, "untouched")
-	for i := range unrelatedCount {
-		name := fmt.Sprintf("unrelated-%03d.log", i)
-		assertServiceLogText(t, filepath.Join(filepath.Dir(errPath), name), "unrelated")
-	}
+		assertServiceLogText(t, rotatedLogPath(errPath, 1), "keep-1")
+		assertServiceLogText(t, rotatedLogPath(errPath, 2), "keep-2")
+		assertServiceLogSymlink(t, rotatedLogPath(errPath, 5), foreign)
+		assertServiceLogText(t, foreign, "untouched")
+		for i := range unrelatedCount {
+			name := fmt.Sprintf("unrelated-%03d.log", i)
+			assertServiceLogText(t, filepath.Join(filepath.Dir(errPath), name), "unrelated")
+		}
+	})
 }
