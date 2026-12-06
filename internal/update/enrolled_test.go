@@ -626,17 +626,18 @@ func TestSchedulerDevelopmentBuildSkipsDiscovery(t *testing.T) {
 func TestSchedulerEnrolledAlreadyOnTarget(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
-		name            string
-		runningVersion  string
-		requestVersion  string
-		lastApplied     string
-		staleRevision   bool
-		unsupported     bool
-		priorRefused    bool
-		pendingTarget   bool
-		secondRequestID string
-		wantStatus      string
-		wantReason      string
+		name              string
+		runningVersion    string
+		requestVersion    string
+		lastApplied       string
+		priorAdvancedFrom string
+		staleRevision     bool
+		unsupported       bool
+		priorRefused      bool
+		pendingTarget     bool
+		secondRequestID   string
+		wantStatus        string
+		wantReason        string
 	}{
 		{
 			name:            "already on verified target resolves running",
@@ -644,6 +645,13 @@ func TestSchedulerEnrolledAlreadyOnTarget(t *testing.T) {
 			requestVersion:  "1.2.4",
 			secondRequestID: "update-follow-hub-second",
 			wantStatus:      "running",
+		},
+		{
+			name:              "verified advanced follow-Hub release satisfies new target request without raw VerifiedRelease flag",
+			runningVersion:    "1.2.4",
+			requestVersion:    "1.2.4",
+			priorAdvancedFrom: "1.2.3",
+			wantStatus:        "running",
 		},
 		{
 			name:           "already on verified target with stale revision after out-of-band rollout resolves running",
@@ -728,6 +736,61 @@ func TestSchedulerEnrolledAlreadyOnTarget(t *testing.T) {
 				RequestRestart: func(string) bool { restarts++; return true },
 				Now:            func() time.Time { return now },
 			}
+			var releaseFixture *workerReleaseFixture
+			if test.priorAdvancedFrom != "" {
+				signedCfg, fixture, publish := enrolledSignedReleaseFixture(t)
+				releaseFixture = fixture
+				service := signedCfg.Updater.(*Service)
+				publish(test.priorAdvancedFrom)
+				publish(test.runningVersion)
+				applied, err := service.Apply(t.Context(), ApplyOptions{AssumeYes: true, FollowHub: true, ExpectedVersion: test.runningVersion})
+				if err != nil || applied.Action != ActionUpdated || !applied.VerifiedRelease {
+					t.Fatalf("legacy signed install: %+v %v", applied, err)
+				}
+				verifiedEvidence := runnerauth.BuildEvidence{
+					Version:         test.runningVersion,
+					Commit:          applied.LatestCommit,
+					Source:          "release",
+					SHA256:          applied.BinarySHA256,
+					OS:              "linux",
+					Architecture:    "amd64",
+					VerifiedRelease: true,
+					ObservedAt:      now.Add(-2 * time.Minute),
+				}
+				priorRequest := runnerauth.UpdateRequest{
+					RequestedAt:           now.Add(-2 * time.Minute),
+					ID:                    "legacy-follow-" + test.priorAdvancedFrom,
+					Service:               "detent",
+					ExpectedBuildRevision: strings.Repeat("b", 64),
+					Version:               test.priorAdvancedFrom,
+					Release:               true,
+					FromRelease:           true,
+					FollowHub:             true,
+				}
+				priorReceipt := &runnerauth.UpdateReceipt{
+					Request:    priorRequest,
+					Status:     "applied",
+					Applied:    &verifiedEvidence,
+					ObservedAt: now.Add(-2 * time.Minute),
+				}
+				statePath = signedCfg.StatePath
+				if err := saveSchedulerState(statePath, schedulerState{LastCheckAt: now, EnrolledReceipt: priorReceipt}); err != nil {
+					t.Fatal(err)
+				}
+				running = verifiedEvidence
+				running.Source = "unknown"
+				running.VerifiedRelease = false
+				running.ObservedAt = now
+				config = signedCfg
+				config.RunningBuild = running
+				config.Now = func() time.Time { return now }
+				config.ReserveIdle = func(context.Context) (func(), bool) { reservations++; return func() {}, true }
+				config.ReserveDrain = func(context.Context) (func(), error) {
+					t.Fatal("already-on-target update drained runner")
+					return nil, ErrRefused
+				}
+				config.RequestRestart = func(string) bool { restarts++; return true }
+			}
 			if test.unsupported {
 				config.RequestRestart = nil
 			}
@@ -788,6 +851,12 @@ func TestSchedulerEnrolledAlreadyOnTarget(t *testing.T) {
 				}
 			}
 			initial := scheduler.EnrolledUpdate(t.Context(), running, nil)
+			if releaseFixture != nil {
+				if initial == nil || !initial.Supported || !initial.Running.VerifiedRelease || initial.Receipt == nil || initial.Receipt.Status != "running" {
+					t.Fatalf("initial advanced verification=%+v", initial)
+				}
+				releaseFixture.list = func() { t.Error("already-on-target request accessed release source") }
+			}
 			if !test.staleRevision {
 				request.ExpectedBuildRevision = initial.Revision
 			}
@@ -799,7 +868,7 @@ func TestSchedulerEnrolledAlreadyOnTarget(t *testing.T) {
 				t.Fatalf("receipt status=%q reason=%q, want status=%q reason=%q", observed.Receipt.Status, observed.Receipt.FailureReason, test.wantStatus, test.wantReason)
 			}
 			if test.wantStatus == "running" {
-				if observed.Receipt.Applied == nil || !observed.Receipt.Applied.Matches(running) || observed.Receipt.Running == nil || !observed.Receipt.Running.Matches(running) {
+				if !observed.Running.VerifiedRelease || !observed.Receipt.Request.Matches(request) || observed.Receipt.Applied == nil || !observed.Receipt.Applied.Matches(running) || observed.Receipt.Applied.Commit != running.Commit || observed.Receipt.Applied.SHA256 != running.SHA256 || observed.Receipt.Running == nil || !observed.Receipt.Running.Matches(running) {
 					t.Fatalf("running receipt missing build evidence: %+v", observed.Receipt)
 				}
 			}
@@ -810,8 +879,13 @@ func TestSchedulerEnrolledAlreadyOnTarget(t *testing.T) {
 			}
 			now = now.Add(time.Minute)
 			repeated := scheduler.EnrolledUpdate(t.Context(), running, &request)
-			if repeated == nil || repeated.Receipt == nil || repeated.Receipt.Status != test.wantStatus || !repeated.Receipt.ObservedAt.Equal(observed.Receipt.ObservedAt) || updater.applyCalls != 0 || reservations != 0 || restarts != 0 {
+			if repeated == nil || repeated.Validate() != nil || repeated.Receipt == nil || repeated.Receipt.Status != test.wantStatus || !repeated.Receipt.ObservedAt.Equal(observed.Receipt.ObservedAt) || updater.applyCalls != 0 || reservations != 0 || restarts != 0 {
 				t.Fatalf("repeated=%+v wantObservedAt=%v applies=%d reservations=%d restarts=%d", repeated, observed.Receipt.ObservedAt, updater.applyCalls, reservations, restarts)
+			}
+			if test.wantStatus == "running" {
+				if !repeated.Running.VerifiedRelease || !repeated.Receipt.Request.Matches(request) || repeated.Receipt.Applied == nil || !repeated.Receipt.Applied.Matches(running) || repeated.Receipt.Applied.Commit != running.Commit || repeated.Receipt.Applied.SHA256 != running.SHA256 || repeated.Receipt.Running == nil || !repeated.Receipt.Running.Matches(running) {
+					t.Fatalf("repeated running receipt missing build evidence: %+v", repeated.Receipt)
+				}
 			}
 			if test.pendingTarget {
 				persisted, found, err := loadSchedulerState(statePath)
