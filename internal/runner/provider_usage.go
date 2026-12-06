@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"sync"
@@ -18,9 +19,11 @@ type ProviderUsage struct {
 	mu               sync.Mutex
 	windows          map[string][]providercapacity.UsageWindow
 	billing          map[string]string
+	accountLabels    map[string]string
 	capacityMu       sync.Mutex
 	capacity         map[capacityReadKey]*capacityRead
 	capacityAccounts map[capacityReadKey]capacityReadKey
+	asyncWG          sync.WaitGroup
 }
 
 type capacityReadKey struct {
@@ -53,9 +56,7 @@ func (u *ProviderUsage) RefreshCapacity(ctx context.Context, cfg config.AgentBac
 	account := strings.TrimSpace(reader.CapacityAccount())
 	if u == nil || account == "" {
 		observation, err := reader.ReadCapacity(ctx)
-		if err == nil {
-			u.Observe(cfg.ID, observation.RateLimits)
-		}
+		u.observeCapacity(cfg.ID, observation, err)
 		return observation, err
 	}
 	if provider == "" && cfg.Kind == config.AgentBackendCodex {
@@ -110,10 +111,102 @@ func (u *ProviderUsage) RefreshCapacity(ctx context.Context, cfg config.AgentBac
 		close(read.done)
 		u.capacityMu.Unlock()
 	}
-	if read.err == nil {
-		u.Observe(cfg.ID, read.observation.RateLimits)
-	}
+	u.observeCapacity(cfg.ID, read.observation, read.err)
 	return read.observation, read.err
+}
+
+func (u *ProviderUsage) RefreshCapacityAsync(ctx context.Context, cfg config.AgentBackend, backend AgentBackend, now time.Time) bool {
+	if u == nil || cfg.Disabled || backend == nil {
+		return false
+	}
+	reader, ok := backend.(AgentCapacityReader)
+	if !ok {
+		return false
+	}
+	provider := configuredCapacityScope(agentselect.RouteSelection{BackendID: cfg.ID}, cfg, agentidentity.Identity{}).Provider
+	if cfg.Kind == config.AgentBackendCodex && provider != "" && provider != "openai" {
+		return false
+	}
+	if provider == "" && cfg.Kind == config.AgentBackendCodex {
+		provider = "openai"
+	}
+	account := strings.TrimSpace(reader.CapacityAccount())
+	if account == "" {
+		account = "backend:" + cfg.ID
+	}
+	owner := capacityReadKey{backendKind: cfg.Kind, provider: provider, account: "profile:" + account}
+	key := owner
+	u.capacityMu.Lock()
+	if err := ctx.Err(); err != nil {
+		u.capacityMu.Unlock()
+		return false
+	}
+	if resolved, ok := u.capacityAccounts[owner]; ok {
+		key = resolved
+	}
+	if read := u.capacity[key]; read != nil {
+		select {
+		case <-read.done:
+			if now.Before(read.at.Add(time.Minute)) {
+				u.capacityMu.Unlock()
+				return false
+			}
+		default:
+			u.capacityMu.Unlock()
+			return false
+		}
+	}
+	read := &capacityRead{done: make(chan struct{}), at: now}
+	if u.capacity == nil {
+		u.capacity = make(map[capacityReadKey]*capacityRead)
+	}
+	u.capacity[key] = read
+	u.asyncWG.Add(1)
+	u.capacityMu.Unlock()
+	go func() {
+		defer u.asyncWG.Done()
+		readCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		observation, err := reader.ReadCapacity(readCtx)
+		u.capacityMu.Lock()
+		read.observation, read.err = observation, err
+		if read.err == nil && read.observation.AccountID != "" {
+			delete(u.capacity, key)
+			key.account = "account:" + read.observation.AccountID
+			if u.capacityAccounts == nil {
+				u.capacityAccounts = make(map[capacityReadKey]capacityReadKey)
+			}
+			u.capacityAccounts[owner] = key
+		}
+		u.capacity[key] = read
+		close(read.done)
+		u.capacityMu.Unlock()
+		u.observeCapacity(cfg.ID, observation, err)
+	}()
+	return true
+}
+
+func (u *ProviderUsage) Wait() {
+	if u == nil {
+		return
+	}
+	u.asyncWG.Wait()
+}
+
+func (u *ProviderUsage) observeCapacity(backend string, observation CapacityObservation, err error) {
+	if u == nil {
+		return
+	}
+	if err == nil {
+		u.Observe(backend, observation.RateLimits)
+		u.ObserveBilling(backend, observation.Billing)
+		u.ObserveAccountLabel(backend, observation.AccountLabel)
+		return
+	}
+	if errors.Is(err, ErrCapacityReadUnsupported) {
+		u.ObserveBilling(backend, observation.Billing)
+		u.ObserveAccountLabel(backend, observation.AccountLabel)
+	}
 }
 
 func (u *ProviderUsage) Observe(backend string, limits *telemetry.RateLimits) {
@@ -202,4 +295,29 @@ func (u *ProviderUsage) Billing(backend string) string {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	return (providercapacity.Report{Billing: u.billing[backend]}).BillingBasis()
+}
+
+func (u *ProviderUsage) ObserveAccountLabel(backend, label string) {
+	label = strings.TrimSpace(label)
+	if u == nil || backend == "" || label == "" || !providercapacity.ValidAccountLabel(label) {
+		return
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.accountLabels == nil {
+		u.accountLabels = make(map[string]string)
+	}
+	if _, exists := u.accountLabels[backend]; !exists && len(u.accountLabels) >= 32 {
+		return
+	}
+	u.accountLabels[backend] = label
+}
+
+func (u *ProviderUsage) AccountLabel(backend string) string {
+	if u == nil {
+		return ""
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.accountLabels[backend]
 }

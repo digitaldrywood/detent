@@ -290,3 +290,84 @@ func TestProviderBillingObservations(t *testing.T) {
 		t.Fatalf("other backend overwrote Claude billing: %q", got)
 	}
 }
+
+func TestProviderUsageRefreshCapacityAsync(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		usage := &ProviderUsage{}
+		now := time.Date(2026, 12, 6, 17, 45, 0, 0, time.UTC)
+		cfg := config.AgentBackend{ID: "antigravity", Kind: config.AgentBackendAntigravity}
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var calls atomic.Int32
+		percent := 25.0
+		backend := capacityReadBackend{
+			account: "agy-home",
+			read: func(ctx context.Context) (CapacityObservation, error) {
+				if calls.Add(1) == 1 {
+					close(started)
+				}
+				select {
+				case <-release:
+					return CapacityObservation{
+						AccountLabel: "operator@example.com",
+						Billing:      "subscription",
+						Status:       CapacityStatus{Available: true},
+						RateLimits: &telemetry.RateLimits{
+							Primary: &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: &percent, ObservedAt: &now},
+						},
+					}, nil
+				case <-ctx.Done():
+					return CapacityObservation{}, ctx.Err()
+				}
+			},
+		}
+		if !usage.RefreshCapacityAsync(t.Context(), cfg, backend, now) {
+			t.Fatal("first RefreshCapacityAsync() = false, want true")
+		}
+		<-started
+		if usage.RefreshCapacityAsync(t.Context(), cfg, backend, now) {
+			t.Fatal("in-flight RefreshCapacityAsync() = true, want false")
+		}
+		close(release)
+		usage.Wait()
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("calls = %d, want 1", got)
+		}
+		if got := usage.Billing("antigravity"); got != "subscription" {
+			t.Fatalf("Billing = %q, want subscription", got)
+		}
+		if got := usage.AccountLabel("antigravity"); got != "operator@example.com" {
+			t.Fatalf("AccountLabel = %q, want operator@example.com", got)
+		}
+		windows := usage.Windows("antigravity")
+		if len(windows) != 1 || windows[0].Kind != "five_hour" || windows[0].PercentUsed == nil || *windows[0].PercentUsed != 25 {
+			t.Fatalf("Windows = %+v, want five_hour 25%%", windows)
+		}
+		if usage.RefreshCapacityAsync(t.Context(), cfg, backend, now.Add(30*time.Second)) {
+			t.Fatal("fresh cache RefreshCapacityAsync() = true, want false")
+		}
+		if !usage.RefreshCapacityAsync(t.Context(), cfg, backend, now.Add(time.Minute)) {
+			t.Fatal("expired cache RefreshCapacityAsync() = false, want true")
+		}
+		usage.Wait()
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("calls after expiry = %d, want 2", got)
+		}
+
+		apiCfg := config.CodexAgentBackend(config.Codex{Command: "codex app-server"})
+		apiBackend := capacityReadBackend{
+			account: "codex-api",
+			read: func(context.Context) (CapacityObservation, error) {
+				return CapacityObservation{AccountLabel: "api-user@example.com", Billing: "api_key"}, ErrCapacityReadUnsupported
+			},
+		}
+		if !usage.RefreshCapacityAsync(t.Context(), apiCfg, apiBackend, now) {
+			t.Fatal("api RefreshCapacityAsync() = false, want true")
+		}
+		usage.Wait()
+		if usage.Billing(apiCfg.ID) != "api_key" || usage.AccountLabel(apiCfg.ID) != "api-user@example.com" {
+			t.Fatalf("api observation = (%q, %q), want (api_key, api-user@example.com)", usage.Billing(apiCfg.ID), usage.AccountLabel(apiCfg.ID))
+		}
+	})
+}

@@ -26,9 +26,11 @@ type AgentCapacityStatusProvider interface {
 var ErrCapacityReadUnsupported = errors.New("provider capacity read unsupported")
 
 type CapacityObservation struct {
-	AccountID  string
-	Status     CapacityStatus
-	RateLimits *telemetry.RateLimits
+	AccountID    string
+	AccountLabel string
+	Billing      string
+	Status       CapacityStatus
+	RateLimits   *telemetry.RateLimits
 }
 
 type AgentCapacityReader interface {

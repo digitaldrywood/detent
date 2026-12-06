@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -485,5 +486,72 @@ func TestRunnerProviderMultiProjectAntigravity(t *testing.T) {
 		if err != nil || requirement.Backend != "antigravity" || requirement.Model != want.model || !reports[0].Supports(requirement) {
 			t.Fatalf("project %s DispatchCapacity = %+v, %v, want antigravity/%s", want.project.ID, requirement, err, want.model)
 		}
+	}
+}
+
+func TestRunnerProviderReportsProactiveRefreshAndAccountLabel(t *testing.T) {
+	t.Parallel()
+	for _, fileMode := range []bool{false, true} {
+		t.Run(map[bool]string{false: "catalog mode", true: "provider_capacity_file mode"}[fileMode], func(t *testing.T) {
+			now := time.Date(2026, 12, 6, 17, 45, 0, 0, time.UTC)
+			cfg := globalconfig.Config{Global: globalconfig.Settings{MaxConcurrentAgents: 4}}
+			if fileMode {
+				path := filepath.Join(t.TempDir(), "capacity.json")
+				raw, err := json.Marshal([]providercapacity.Report{{
+					Provider:      "openai",
+					Backend:       "codex",
+					AccountAlias:  "runner-alias",
+					Models:        []string{"sol"},
+					MaxConcurrent: 4,
+					Availability:  "available",
+					ObservedAt:    now,
+				}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, raw, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				cfg.Client.ProviderCapacityFile = path
+			}
+			usage := &runner.ProviderUsage{}
+			percent := 42.0
+			refreshed := make(chan struct{})
+			var refreshOnce sync.Once
+			source := runnerProviderReportsWithProbes(t.Context(), func() globalconfig.Config { return cfg }, "runner-alias", func() time.Time { return now }, providerReportProbes{
+				models: func(context.Context, workflowconfig.AgentBackend) ([]runner.AgentModel, error) {
+					return []runner.AgentModel{{ID: "sol", Model: "sol"}}, nil
+				},
+				account: func(context.Context, workflowconfig.AgentBackend) (runner.AgentAccountInfo, error) {
+					return runner.AgentAccountInfo{Billing: "subscription", AccountLabel: "operator@example.com"}, nil
+				},
+				refreshCapacity: func(_ context.Context, backend workflowconfig.AgentBackend, u *runner.ProviderUsage, at time.Time) {
+					refreshOnce.Do(func() {
+						go func() {
+							u.Observe(backend.ID, &telemetry.RateLimits{
+								Primary: &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: &percent, ObservedAt: &at},
+							})
+							close(refreshed)
+						}()
+					})
+				},
+			}, usage)
+
+			reports, err := source()
+			if err != nil || len(reports) != 1 {
+				t.Fatalf("first source() = (%+v, %v)", reports, err)
+			}
+			if reports[0].AccountLabel != "operator@example.com" || reports[0].Billing != "subscription" {
+				t.Fatalf("first report account/billing = (%q, %q), want (operator@example.com, subscription)", reports[0].AccountLabel, reports[0].Billing)
+			}
+			<-refreshed
+			reports, err = source()
+			if err != nil || len(reports) != 1 {
+				t.Fatalf("second source() = (%+v, %v)", reports, err)
+			}
+			if reports[0].AccountLabel != "operator@example.com" || reports[0].Billing != "subscription" || len(reports[0].UsageWindows) != 1 || reports[0].UsageWindows[0].Kind != "five_hour" || reports[0].UsageWindows[0].PercentUsed == nil || *reports[0].UsageWindows[0].PercentUsed != 42 {
+				t.Fatalf("second report = %+v", reports[0])
+			}
+		})
 	}
 }
