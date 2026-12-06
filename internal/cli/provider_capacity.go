@@ -205,11 +205,11 @@ func runnerPublishesProviderReports(cfg globalconfig.Config) bool {
 
 func cachedProviderModels(usage *runner.ProviderUsage) func(context.Context, workflowconfig.AgentBackend) ([]runner.AgentModel, error) {
 	return func(_ context.Context, cfg workflowconfig.AgentBackend) ([]runner.AgentModel, error) {
-		models, err, ok := usage.ModelCatalog(cfg.ID, workflowconfig.ProviderIdentity(cfg))
+		models, ok := usage.ModelCatalog(cfg.ID, workflowconfig.ProviderIdentity(cfg))
 		if !ok {
 			return nil, nil
 		}
-		return models, err
+		return models, nil
 	}
 }
 

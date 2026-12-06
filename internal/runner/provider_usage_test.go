@@ -902,46 +902,77 @@ func TestProviderUsagePollProviderAndAvailabilityPrecedence(t *testing.T) {
 		}
 	})
 
-	t.Run("model catalog caching preserves discovery, error, and prior valid catalog", func(t *testing.T) {
+	t.Run("model catalog caching preserves discovery and skips capacity probe when auth is required", func(t *testing.T) {
 		t.Parallel()
 		usage := &ProviderUsage{}
 		cfg := config.AgentBackend{ID: "codex", Kind: config.AgentBackendCodex}
 		identity := config.ProviderIdentity(cfg)
 
-		var calls atomic.Int32
-		catalogErr := errors.New("auth required")
-		backend := pollCatalogBackend{
+		var listCalls, readCalls atomic.Int32
+		transientErr := errors.New("transient catalog failure")
+		pct := 24.0
+		backend := pollCatalogCapacityBackend{
+			account: "codex-home",
 			list: func(context.Context, AgentProcessRequest) ([]AgentModel, error) {
-				switch calls.Add(1) {
+				switch listCalls.Add(1) {
 				case 1:
-					return nil, catalogErr
+					return nil, ErrSubscriptionAuthRequired
 				case 2:
+					return nil, transientErr
+				case 3:
 					return []AgentModel{{ID: "gpt-test", Model: "gpt-test"}}, nil
 				default:
-					return nil, errors.New("transient failure")
+					return nil, transientErr
 				}
+			},
+			read: func(context.Context) (CapacityObservation, error) {
+				readCalls.Add(1)
+				at := base.Add(time.Minute)
+				return CapacityObservation{
+					Billing: "subscription",
+					Status:  CapacityStatus{Available: true},
+					RateLimits: &telemetry.RateLimits{
+						Primary: &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: &pct, ObservedAt: &at},
+					},
+				}, nil
 			},
 		}
 
-		if err := usage.PollProvider(t.Context(), cfg, backend, base); !errors.Is(err, catalogErr) {
-			t.Fatalf("first PollProvider() err = %v, want %v", err, catalogErr)
+		if err := usage.PollProvider(t.Context(), cfg, backend, base); !errors.Is(err, ErrSubscriptionAuthRequired) {
+			t.Fatalf("auth-required PollProvider() err = %v, want ErrSubscriptionAuthRequired", err)
 		}
-		if models, err, ok := usage.ModelCatalog(cfg.ID, identity); !ok || len(models) != 0 || !errors.Is(err, catalogErr) {
-			t.Fatalf("ModelCatalog after error = (%+v, %v, %t)", models, err, ok)
+		if got := readCalls.Load(); got != 0 {
+			t.Fatalf("ReadCapacity calls after auth-required ListModels = %d, want 0", got)
 		}
-
-		if err := usage.PollProvider(t.Context(), cfg, backend, base.Add(time.Minute)); err != nil {
-			t.Fatalf("second PollProvider() err = %v", err)
-		}
-		if models, err, ok := usage.ModelCatalog(cfg.ID, identity); !ok || err != nil || len(models) != 1 || models[0].ID != "gpt-test" {
-			t.Fatalf("ModelCatalog after success = (%+v, %v, %t)", models, err, ok)
+		if models, ok := usage.ModelCatalog(cfg.ID, identity); ok || len(models) != 0 {
+			t.Fatalf("ModelCatalog after auth error = (%+v, %t), want uncached", models, ok)
 		}
 
-		if err := usage.PollProvider(t.Context(), cfg, backend, base.Add(2*time.Minute)); err == nil {
-			t.Fatal("third PollProvider() err = nil, want transient error")
+		if err := usage.PollProvider(t.Context(), cfg, backend, base.Add(time.Minute)); !errors.Is(err, transientErr) {
+			t.Fatalf("transient PollProvider() err = %v, want %v", err, transientErr)
 		}
-		if models, err, ok := usage.ModelCatalog(cfg.ID, identity); !ok || err != nil || len(models) != 1 || models[0].ID != "gpt-test" {
-			t.Fatalf("ModelCatalog after transient failure = (%+v, %v, %t), want prior valid catalog preserved", models, err, ok)
+		if got := readCalls.Load(); got != 1 {
+			t.Fatalf("ReadCapacity calls after transient ListModels error = %d, want 1", got)
+		}
+		if snap := usage.Snapshot(cfg.ID); snap.Availability != "available" || len(snap.Windows) != 1 {
+			t.Fatalf("capacity observation after transient ListModels error = %+v, want available with 1 window", snap)
+		}
+		if models, ok := usage.ModelCatalog(cfg.ID, identity); ok || len(models) != 0 {
+			t.Fatalf("ModelCatalog after transient error = (%+v, %t), want uncached", models, ok)
+		}
+
+		if err := usage.PollProvider(t.Context(), cfg, backend, base.Add(2*time.Minute)); err != nil {
+			t.Fatalf("recovery PollProvider() err = %v", err)
+		}
+		if models, ok := usage.ModelCatalog(cfg.ID, identity); !ok || len(models) != 1 || models[0].ID != "gpt-test" {
+			t.Fatalf("ModelCatalog after success = (%+v, %t)", models, ok)
+		}
+
+		if err := usage.PollProvider(t.Context(), cfg, backend, base.Add(3*time.Minute)); !errors.Is(err, transientErr) {
+			t.Fatalf("later transient PollProvider() err = %v, want %v", err, transientErr)
+		}
+		if models, ok := usage.ModelCatalog(cfg.ID, identity); !ok || len(models) != 1 || models[0].ID != "gpt-test" {
+			t.Fatalf("ModelCatalog after later transient failure = (%+v, %t), want prior valid catalog preserved", models, ok)
 		}
 	})
 }
@@ -981,16 +1012,24 @@ func TestProviderUsageAsyncRefreshRedactsProviderErrors(t *testing.T) {
 	}
 }
 
-type pollCatalogBackend struct {
-	list func(context.Context, AgentProcessRequest) ([]AgentModel, error)
+type pollCatalogCapacityBackend struct {
+	account string
+	list    func(context.Context, AgentProcessRequest) ([]AgentModel, error)
+	read    func(context.Context) (CapacityObservation, error)
 }
 
-func (pollCatalogBackend) RunTurn(context.Context, AgentTurnRequest, AgentUpdateHandler) (AgentTurnResult, error) {
+func (pollCatalogCapacityBackend) RunTurn(context.Context, AgentTurnRequest, AgentUpdateHandler) (AgentTurnResult, error) {
 	return AgentTurnResult{}, nil
 }
 
-func (b pollCatalogBackend) ListModels(ctx context.Context, req AgentProcessRequest) ([]AgentModel, error) {
+func (b pollCatalogCapacityBackend) ListModels(ctx context.Context, req AgentProcessRequest) ([]AgentModel, error) {
 	return b.list(ctx, req)
+}
+
+func (b pollCatalogCapacityBackend) CapacityAccount() string { return b.account }
+
+func (b pollCatalogCapacityBackend) ReadCapacity(ctx context.Context) (CapacityObservation, error) {
+	return b.read(ctx)
 }
 
 type lockedLogWriter struct {
