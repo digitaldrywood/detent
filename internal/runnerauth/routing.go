@@ -212,6 +212,20 @@ type ProjectEligibility struct {
 	Exclusions []Exclusion       `json:"exclusions"`
 }
 
+func HasCheckWorkerTag(tags []string) bool {
+	for _, tag := range tags {
+		switch strings.ToLower(strings.TrimSpace(tag)) {
+		case "remote_check", "remote-check", "check_worker", "check-worker":
+			return true
+		}
+	}
+	return false
+}
+
+func (r Routing) IsCheckWorker() bool {
+	return HasCheckWorkerTag(r.Tags)
+}
+
 func (r Routing) Normalized() Routing {
 	if r.Scope == "" {
 		r.Scope = "projects"

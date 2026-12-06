@@ -418,7 +418,7 @@ func TenantFleetProviderViews(records []runnerstore.FleetRecord, leases []runner
 	accounts := map[tenantFleetAccount]account{}
 	fresh := map[string]bool{}
 	for _, record := range records {
-		if record.CredentialRevoked || now.Before(record.CredentialCreatedAt) || record.CredentialExpiresAt != nil && !record.CredentialExpiresAt.After(now) {
+		if record.CredentialRevoked || now.Before(record.CredentialCreatedAt) || record.CredentialExpiresAt != nil && !record.CredentialExpiresAt.After(now) || runnerauth.HasCheckWorkerTag(record.Identity.Tags) {
 			continue
 		}
 		for _, report := range record.Reports {
@@ -467,6 +467,9 @@ func TenantFleetProviderViews(records []runnerstore.FleetRecord, leases []runner
 	}
 	views := map[string][]providercapacity.View{}
 	for _, record := range records {
+		if runnerauth.HasCheckWorkerTag(record.Identity.Tags) {
+			continue
+		}
 		for _, report := range record.Reports {
 			a := accounts[tenantFleetAccountKey(record.Identity.RunnerID, report)]
 			view := providercapacity.View{Report: report, Used: a.used, State: a.state, Reason: "Declared provider concurrency is available"}

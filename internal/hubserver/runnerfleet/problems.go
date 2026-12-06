@@ -43,6 +43,9 @@ func ApplyProblemView(r *runnerauth.Runner, spriteName string, now time.Time) {
 		r.Problems = append(r.Problems, runnerauth.MergeProblems(nil, []runnerauth.Problem{problem}, update.Receipt.ObservedAt)...)
 	}
 	r.Problems = slices.DeleteFunc(r.Problems, func(p runnerauth.Problem) bool {
+		if r.IsCheckWorker() && p.Code == "backend_missing" {
+			return true
+		}
 		return p.Code == "backend_probe_failed" && p.CachedCapabilities && p.Subject == "backend_isolation" && p.Check == "runner isolation probe" && !p.FirstSeen.IsZero() && now.Before(p.FirstSeen.Add(cachedProbeProblemWindow))
 	})
 	if len(r.Problems) > 0 && r.Health != "revoked" && r.Health != "expired" {
@@ -50,13 +53,15 @@ func ApplyProblemView(r *runnerauth.Runner, spriteName string, now time.Time) {
 	}
 }
 
-func mergeHeartbeatProblems(previous []runnerauth.Problem, request NativeMachineHeartbeatRequest, project tracker.ProjectID, now time.Time) []runnerauth.Problem {
+func mergeHeartbeatProblems(previous []runnerauth.Problem, request NativeMachineHeartbeatRequest, project tracker.ProjectID, checkWorker bool, now time.Time) []runnerauth.Problem {
 	current := slices.DeleteFunc(slices.Clone(request.Problems), func(p runnerauth.Problem) bool {
-		return p.Code == "settings_rejected" || p.Code == "version_unsupported" || p.Code == "policy_mismatch" || p.IsProviderSignInFailure()
+		return p.Code == "settings_rejected" || p.Code == "version_unsupported" || p.Code == "policy_mismatch" || p.IsProviderSignInFailure() || checkWorker && p.Code == "backend_missing"
 	})
 	current = append(current, hubProblems(request.ProtocolMajor, request.SettingsRejected)...)
-	signIn := providerSignInProblems(previous, project, request.LocalChecks, runnerstore.MaxStoredProblems-len(current))
-	current = append(current, signIn...)
+	if !checkWorker {
+		signIn := providerSignInProblems(previous, project, request.LocalChecks, runnerstore.MaxStoredProblems-len(current))
+		current = append(current, signIn...)
+	}
 	return runnerauth.MergeProblems(previous, current, now)
 }
 
