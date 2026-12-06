@@ -51,6 +51,9 @@ func TestReportValidation(t *testing.T) {
 		{"provider", func(r *Report) { r.Provider = "account@example.com" }},
 		{"backend", func(r *Report) { r.Backend = "two words" }},
 		{"account", func(r *Report) { r.AccountAlias = "email@example.com" }},
+		{"account label too long", func(r *Report) { r.AccountLabel = strings.Repeat("a", 129) }},
+		{"account label with newline", func(r *Report) { r.AccountLabel = "user@example.com\n" }},
+		{"account label with leading space", func(r *Report) { r.AccountLabel = " user@example.com" }},
 		{"shared account", func(r *Report) { r.SharedAccountAlias = strings.Repeat("a", 65) }},
 		{"negative concurrency", func(r *Report) { r.MaxConcurrent = -1 }},
 		{"oversized concurrency", func(r *Report) { r.MaxConcurrent = 10001 }},
@@ -302,6 +305,7 @@ func TestReportBilling(t *testing.T) {
 		t.Run(billing, func(t *testing.T) {
 			report := testReport()
 			report.Billing = billing
+			report.AccountLabel = "operator@example.com"
 			if err := Validate([]Report{report}); err != nil {
 				t.Fatal(err)
 			}

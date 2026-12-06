@@ -16,8 +16,8 @@ func (s *session) ProviderReservation(ctx context.Context, lease tracker.LeaseID
 	var row claimstore.ProviderReservation
 	var report providercapacity.Report
 	var resetAt pgtype.Timestamptz
-	err := s.db.QueryRow(ctx, `SELECT organization_id,lease_id,requirement_role,requirement_backend,requirement_model,provider,backend,account_alias,shared_account_alias,billing,max_concurrent,availability,observed_at,reset_at,reason
-		FROM provider_reservations WHERE organization_id=$1 AND lease_id=$2`, s.organization, lease).Scan(&row.OrganizationID, &row.LeaseID, &row.Reservation.Role, &row.Reservation.Backend, &row.Reservation.Model, &report.Provider, &report.Backend, &report.AccountAlias, &report.SharedAccountAlias, &report.Billing, &report.MaxConcurrent, &report.Availability, &report.ObservedAt, &resetAt, &row.Reservation.Reason)
+	err := s.db.QueryRow(ctx, `SELECT organization_id,lease_id,requirement_role,requirement_backend,requirement_model,provider,backend,account_alias,account_label,shared_account_alias,billing,max_concurrent,availability,observed_at,reset_at,reason
+		FROM provider_reservations WHERE organization_id=$1 AND lease_id=$2`, s.organization, lease).Scan(&row.OrganizationID, &row.LeaseID, &row.Reservation.Role, &row.Reservation.Backend, &row.Reservation.Model, &report.Provider, &report.Backend, &report.AccountAlias, &report.AccountLabel, &report.SharedAccountAlias, &report.Billing, &report.MaxConcurrent, &report.Availability, &report.ObservedAt, &resetAt, &row.Reservation.Reason)
 	if err != nil {
 		return claimstore.ProviderReservation{}, mapError(ctx, err)
 	}
@@ -159,8 +159,8 @@ func (s *session) CreateProviderReservation(ctx context.Context, row claimstore.
 		resetAt = report.ResetAt
 	}
 	_, err := s.db.Exec(ctx, `INSERT INTO provider_reservations
-		(organization_id,lease_id,requirement_role,requirement_backend,requirement_model,provider,backend,account_alias,shared_account_alias,billing,max_concurrent,availability,observed_at,reset_at,reason)
-		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`, s.organization, row.LeaseID, row.Reservation.Role, row.Reservation.Backend, row.Reservation.Model, report.Provider, report.Backend, report.AccountAlias, report.SharedAccountAlias, report.Billing, report.MaxConcurrent, report.Availability, report.ObservedAt, resetAt, row.Reservation.Reason)
+		(organization_id,lease_id,requirement_role,requirement_backend,requirement_model,provider,backend,account_alias,account_label,shared_account_alias,billing,max_concurrent,availability,observed_at,reset_at,reason)
+		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`, s.organization, row.LeaseID, row.Reservation.Role, row.Reservation.Backend, row.Reservation.Model, report.Provider, report.Backend, report.AccountAlias, report.AccountLabel, report.SharedAccountAlias, report.Billing, report.MaxConcurrent, report.Availability, report.ObservedAt, resetAt, row.Reservation.Reason)
 	if err != nil {
 		return mapError(ctx, err)
 	}
