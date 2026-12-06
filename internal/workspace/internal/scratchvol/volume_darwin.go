@@ -3,7 +3,9 @@ package scratchvol
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -25,12 +27,18 @@ import (
 )
 
 const (
-	ImageName = ".detent-scratch.dmg"
-	MountName = "v"
-	MaxBytes  = 4 << 30
+	ImageName       = ".detent-scratch.dmg"
+	MountName       = "v"
+	MaxBytes        = 4 << 30
+	maxMountEntries = 4096
 )
 
-var RunImageCommand = imageCommand
+var (
+	RunImageCommand    = imageCommand
+	LookupDeviceImages = lookupDeviceImages
+	mountTableLimit    = maxMountEntries
+	getMountTable      = unix.Getfsstat
+)
 
 func Prepare(ctx context.Context, root, scratch string, size uint64) (_ string, err error) {
 	defer func() {
@@ -234,8 +242,18 @@ func detachWithFailures(ctx context.Context, root string, failed map[string]stru
 		failed = make(map[string]struct{})
 	}
 	var detachErrors error
+	knownForeignMounts := make(map[string]struct{})
+	knownForeignDevices := make(map[string]struct{})
 	for _, image := range result.Images {
 		if filepath.Base(image.Path) != ImageName || !workpath.PathWithin(root, image.Path) {
+			for _, entity := range image.Entities {
+				if entity.Mount != "" {
+					knownForeignMounts[entity.Mount] = struct{}{}
+				}
+				if entity.Device != "" {
+					knownForeignDevices[entity.Device] = struct{}{}
+				}
+			}
 			continue
 		}
 		if err := validateBacking(image.Path); err != nil {
@@ -258,7 +276,7 @@ func detachWithFailures(ctx context.Context, root string, failed map[string]stru
 			}
 		}
 		if !outsideMount {
-			if err := detachTarget(ctx, image.Entities[0].Device); err != nil {
+			if err := detachTarget(ctx, root, image.Path, image.Entities[0].Device); err != nil {
 				failed[image.Path] = struct{}{}
 				detachErrors = errors.Join(detachErrors, err)
 			}
@@ -272,17 +290,54 @@ func detachWithFailures(ctx context.Context, root string, failed map[string]stru
 		}
 		return errors.Join(detachErrors, err)
 	}
+	var remaining []mountedVolume
 	for _, mount := range mounts {
-		imagePath := filepath.Join(filepath.Dir(mount), ImageName)
+		imagePath := filepath.Join(filepath.Dir(mount.Mount), ImageName)
 		if _, skip := failed[imagePath]; skip {
 			continue
 		}
+		if _, foreign := knownForeignMounts[mount.Mount]; foreign {
+			failed[imagePath] = struct{}{}
+			detachErrors = errors.Join(detachErrors, errors.New("remaining scratch mount belongs to another disk image"))
+			continue
+		}
+		if _, foreign := knownForeignDevices[mount.Device]; foreign {
+			failed[imagePath] = struct{}{}
+			detachErrors = errors.Join(detachErrors, errors.New("remaining scratch mount belongs to another disk image"))
+			continue
+		}
+		remaining = append(remaining, mount)
+	}
+	if len(remaining) == 0 {
+		return detachErrors
+	}
+	deviceOwners, lookupErr := LookupDeviceImages(ctx)
+	if lookupErr != nil {
+		for _, mount := range remaining {
+			failed[filepath.Join(filepath.Dir(mount.Mount), ImageName)] = struct{}{}
+		}
+		return errors.Join(detachErrors, fmt.Errorf("verify scratch mount ownership: %w", lookupErr))
+	}
+	for _, mount := range remaining {
+		imagePath := filepath.Join(filepath.Dir(mount.Mount), ImageName)
 		if err := validateBacking(imagePath); err != nil {
 			failed[imagePath] = struct{}{}
 			detachErrors = errors.Join(detachErrors, err)
 			continue
 		}
-		if err := detachTarget(ctx, mount); err != nil {
+		ownerPath, ok := deviceOwners[mount.Device]
+		if !ok {
+			failed[imagePath] = struct{}{}
+			detachErrors = errors.Join(detachErrors, errors.New("remaining scratch mount ownership is uncertain"))
+			continue
+		}
+		canonicalOwner, err := workpath.CanonicalExistingPath(ownerPath)
+		if err != nil || canonicalOwner != imagePath {
+			failed[imagePath] = struct{}{}
+			detachErrors = errors.Join(detachErrors, errors.Join(err, errors.New("remaining scratch mount does not belong to its owned image")))
+			continue
+		}
+		if err := detachTarget(ctx, root, imagePath, mount.Mount); err != nil {
 			failed[imagePath] = struct{}{}
 			detachErrors = errors.Join(detachErrors, err)
 		}
@@ -301,7 +356,7 @@ func validateBacking(imagePath string) error {
 	return nil
 }
 
-func detachTarget(ctx context.Context, target string) error {
+func detachTarget(ctx context.Context, root, imagePath, target string) error {
 	detachCtx, detachCancel := context.WithTimeout(ctx, 10*time.Second)
 	_, detachErr := RunImageCommand(detachCtx, nil, "detach", "-quiet", target)
 	detachCancel()
@@ -311,10 +366,43 @@ func detachTarget(ctx context.Context, target string) error {
 	if ctx.Err() != nil {
 		return fmt.Errorf("detach scratch volume: %w", detachErr)
 	}
-	if _, forceErr := RunImageCommand(ctx, nil, "detach", "-force", "-quiet", target); forceErr != nil {
-		return fmt.Errorf("detach scratch volume: %w", errors.Join(detachErr, forceErr))
+	_, forceErr := RunImageCommand(ctx, nil, "detach", "-force", "-quiet", target)
+	if forceErr == nil {
+		return nil
 	}
-	return nil
+	if ctx.Err() == nil && targetAlreadyDetached(ctx, root, imagePath, target) {
+		return nil
+	}
+	return fmt.Errorf("detach scratch volume: %w", errors.Join(detachErr, forceErr))
+}
+
+func targetAlreadyDetached(ctx context.Context, root, imagePath, target string) bool {
+	mounts, overflow, err := listMounts(root)
+	if err != nil || overflow {
+		return false
+	}
+	mountPoint := filepath.Join(filepath.Dir(imagePath), MountName)
+	for _, mount := range mounts {
+		if mount.Mount == mountPoint || mount.Mount == target || mount.Device == target {
+			return false
+		}
+	}
+	deviceOwners, err := LookupDeviceImages(ctx)
+	if err != nil {
+		return false
+	}
+	if _, attached := deviceOwners[target]; attached {
+		return false
+	}
+	for _, ownerPath := range deviceOwners {
+		if ownerPath == imagePath {
+			return false
+		}
+		if canonical, err := workpath.CanonicalExistingPath(ownerPath); err == nil && canonical == imagePath {
+			return false
+		}
+	}
+	return true
 }
 
 func HasVolume(root string) (bool, error) {
@@ -328,29 +416,132 @@ func HasVolume(root string) (bool, error) {
 	return overflow || len(mounts) > 0, err
 }
 
-func listMounts(root string) ([]string, bool, error) {
-	count, err := unix.Getfsstat(nil, unix.MNT_NOWAIT)
-	if err != nil {
-		return nil, false, fmt.Errorf("count scratch mounts: %w", err)
-	}
-	if count >= 4096 {
-		return nil, true, nil
-	}
-	mounts := make([]unix.Statfs_t, count+1)
-	listed, err := unix.Getfsstat(mounts, unix.MNT_NOWAIT)
+type mountedVolume struct {
+	Mount  string
+	Device string
+}
+
+func listMounts(root string) ([]mountedVolume, bool, error) {
+	mounts := make([]unix.Statfs_t, mountTableLimit)
+	listed, err := getMountTable(mounts, unix.MNT_NOWAIT)
 	if err != nil {
 		return nil, false, fmt.Errorf("list scratch mounts: %w", err)
 	}
 	if listed >= len(mounts) {
 		return nil, true, nil
 	}
-	var matched []string
+	var matched []mountedVolume
 	for _, mount := range mounts[:listed] {
-		if mountPath := unix.ByteSliceToString(mount.Mntonname[:]); filepath.Base(mountPath) == MountName && workpath.PathWithin(root, mountPath) {
-			matched = append(matched, mountPath)
+		mountPath := unix.ByteSliceToString(mount.Mntonname[:])
+		if filepath.Base(mountPath) == MountName && workpath.PathWithin(root, mountPath) {
+			matched = append(matched, mountedVolume{
+				Mount:  mountPath,
+				Device: unix.ByteSliceToString(mount.Mntfromname[:]),
+			})
 		}
 	}
 	return matched, false, nil
+}
+
+func lookupDeviceImages(ctx context.Context) (map[string]string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/usr/sbin/ioreg", "-r", "-c", "IOHDIXHDDrive", "-l", "-a")
+	cmd.Stderr = io.Discard
+	output := commandOutput{limit: 8 << 20}
+	cmd.Stdout = &output
+	runErr, cleanupErr := procgroup.RunOwned(ctx, cmd)
+	if err := errors.Join(runErr, cleanupErr); err != nil {
+		return nil, err
+	}
+	return parseIOKitDeviceImages(output.buffer.Bytes())
+}
+
+func parseIOKitDeviceImages(plist []byte) (map[string]string, error) {
+	owners := make(map[string]string)
+	if len(bytes.TrimSpace(plist)) == 0 {
+		return owners, nil
+	}
+	dec := xml.NewDecoder(bytes.NewReader(plist))
+	dictDepth := 0
+	var currentKey, imagePath string
+	var bsdNames []string
+	for {
+		tok, err := dec.Token()
+		if errors.Is(err, io.EOF) {
+			return owners, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("decode disk image registry: %w", err)
+		}
+		switch item := tok.(type) {
+		case xml.StartElement:
+			switch item.Name.Local {
+			case "dict":
+				dictDepth++
+				currentKey = ""
+				if dictDepth == 1 {
+					imagePath = ""
+					bsdNames = nil
+				}
+			case "key":
+				var key string
+				if err := dec.DecodeElement(&key, &item); err != nil {
+					return nil, fmt.Errorf("decode disk image registry key: %w", err)
+				}
+				currentKey = key
+			case "data":
+				if dictDepth == 1 && currentKey == "image-path" {
+					var encoded string
+					if err := dec.DecodeElement(&encoded, &item); err != nil {
+						return nil, fmt.Errorf("decode disk image path: %w", err)
+					}
+					raw, err := base64.StdEncoding.DecodeString(strings.Join(strings.Fields(encoded), ""))
+					if err != nil {
+						return nil, fmt.Errorf("decode disk image path bytes: %w", err)
+					}
+					imagePath = strings.TrimRight(string(raw), "\x00")
+				}
+				currentKey = ""
+			case "string":
+				switch {
+				case dictDepth == 1 && currentKey == "image-path":
+					var pathValue string
+					if err := dec.DecodeElement(&pathValue, &item); err != nil {
+						return nil, fmt.Errorf("decode disk image path string: %w", err)
+					}
+					imagePath = pathValue
+				case dictDepth >= 1 && currentKey == "BSD Name":
+					var bsd string
+					if err := dec.DecodeElement(&bsd, &item); err != nil {
+						return nil, fmt.Errorf("decode disk image device name: %w", err)
+					}
+					if bsd != "" {
+						bsdNames = append(bsdNames, bsd)
+					}
+				}
+				currentKey = ""
+			default:
+				currentKey = ""
+			}
+		case xml.EndElement:
+			if item.Name.Local == "dict" {
+				if dictDepth == 1 {
+					if imagePath != "" {
+						for _, bsd := range bsdNames {
+							owners["/dev/"+bsd] = imagePath
+						}
+					}
+					imagePath = ""
+					bsdNames = nil
+				}
+				if dictDepth > 0 {
+					dictDepth--
+				}
+				currentKey = ""
+			}
+		}
+	}
 }
 
 func validDisk(device string) bool {
@@ -377,10 +568,16 @@ func imageCommand(ctx context.Context, plist []byte, args ...string) ([]byte, er
 	return output.buffer.Bytes(), errors.Join(runErr, cleanupErr)
 }
 
-type commandOutput struct{ buffer bytes.Buffer }
+type commandOutput struct {
+	buffer bytes.Buffer
+	limit  int
+}
 
 func (o *commandOutput) Write(p []byte) (int, error) {
-	const limit = 1 << 20
+	limit := o.limit
+	if limit <= 0 {
+		limit = 1 << 20
+	}
 	if len(p) > limit-o.buffer.Len() {
 		return 0, errors.New("scratch image tool output exceeds its limit")
 	}
