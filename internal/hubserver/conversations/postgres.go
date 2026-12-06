@@ -266,7 +266,7 @@ func (m *ConversationLinkMutation) Write(ctx context.Context, writer tenantstore
 	if !m.request.ShareHistory {
 		return conversationShareRequired()
 	}
-	if err := RegisterPreparedConversationObjects(ctx, writer, m.scope.Organization, m.publication.Prepared, m.now); err != nil {
+	if err := m.publication.RegisterPrepared(ctx, writer, m.scope.Organization, m.now); err != nil {
 		return err
 	}
 	record := m.publication.Record
@@ -1149,7 +1149,7 @@ func (s *Server) commandPostConversationPG(ctx context.Context, scope hubauth.In
 				return err
 			}
 		}
-		if err := RegisterPreparedConversationObjects(ctx, writer, scope.Organization, plan.Prepared, plan.Now); err != nil {
+		if err := plan.RegisterPrepared(ctx, writer, scope.Organization, plan.Now); err != nil {
 			return err
 		}
 		storedConversation, err := writer.LockConversation(ctx, scope.Project, id)
@@ -1458,7 +1458,7 @@ func (s *Server) commandCreateConversationPG(ctx context.Context, scope hubauth.
 		if err := s.authorizeAccessScope(ctx, writer, scope, true); err != nil {
 			return err
 		}
-		if err := RegisterPreparedConversationObjects(ctx, writer, scope.Organization, plan.Prepared, plan.Now); err != nil {
+		if err := plan.RegisterPrepared(ctx, writer, scope.Organization, plan.Now); err != nil {
 			return err
 		}
 		existing, err := writer.ConversationByCreationKey(ctx, scope.Credential.ID, request.Key)

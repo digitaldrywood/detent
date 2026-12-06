@@ -479,7 +479,7 @@ func (c RecordDeps) DeliverCommands(ctx context.Context, id string) error {
 			if stored.Receipt.Status != conversation.DeliverySaved {
 				return nil
 			}
-			if err := conversations.RegisterPreparedConversationObjects(prepared, w, organization, plan.Prepared, now); err != nil {
+			if err := plan.RegisterPrepared(prepared, w, organization, now); err != nil {
 				return err
 			}
 			registered = true
