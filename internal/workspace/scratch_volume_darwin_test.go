@@ -291,6 +291,7 @@ func TestCleanupScratchVolumesOmittedMounts(t *testing.T) {
 		name              string
 		failFirst         bool
 		failSecond        bool
+		uncertainSecond   bool
 		wantErr           bool
 		wantFirstRemoved  bool
 		wantSecondRemoved bool
@@ -315,6 +316,13 @@ func TestCleanupScratchVolumesOmittedMounts(t *testing.T) {
 			wantErr:           true,
 			wantFirstRemoved:  false,
 			wantSecondRemoved: true,
+		},
+		{
+			name:              "uncertain ownership preserves omitted mount and backing file",
+			uncertainSecond:   true,
+			wantErr:           true,
+			wantFirstRemoved:  true,
+			wantSecondRemoved: false,
 		},
 	}
 	for _, tc := range tests {
@@ -346,7 +354,25 @@ func TestCleanupScratchVolumesOmittedMounts(t *testing.T) {
 			secondImage := filepath.Join(secondOuter, scratchVolumeImage)
 
 			origRun := scratchvol.RunImageCommand
-			t.Cleanup(func() { scratchvol.RunImageCommand = origRun })
+			origLookup := scratchvol.LookupDeviceImages
+			t.Cleanup(func() {
+				scratchvol.RunImageCommand = origRun
+				scratchvol.LookupDeviceImages = origLookup
+			})
+			if tc.uncertainSecond {
+				scratchvol.LookupDeviceImages = func(lookupCtx context.Context) (map[string]string, error) {
+					owners, err := origLookup(lookupCtx)
+					if err != nil {
+						return nil, err
+					}
+					for dev, owner := range owners {
+						if owner == secondImage {
+							delete(owners, dev)
+						}
+					}
+					return owners, nil
+				}
+			}
 			scratchvol.RunImageCommand = func(cmdCtx context.Context, plist []byte, args ...string) ([]byte, error) {
 				if len(args) == 0 && len(plist) > 0 {
 					decoded, err := origRun(cmdCtx, plist)
@@ -413,7 +439,12 @@ func TestCleanupScratchVolumesOmittedMounts(t *testing.T) {
 				t.Fatalf("second image stat = %v, want preserved backing file", secondStatErr)
 			}
 
+			if tc.uncertainSecond && !isMountedDirectory(secondOuter, secondMount) {
+				t.Fatal("uncertain ownership detached omitted mount")
+			}
+
 			scratchvol.RunImageCommand = origRun
+			scratchvol.LookupDeviceImages = origLookup
 			if err := CleanupScratchVolumes(cleanupCtx, root); err != nil {
 				t.Fatalf("final CleanupScratchVolumes() = %v", err)
 			}
