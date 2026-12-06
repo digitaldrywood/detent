@@ -99,6 +99,7 @@ type sshBootstrap struct {
 	BudgetChecker   bool
 	BudgetEstimator bool
 	GoTestReceipts  bool
+	RemoteChecks    bool
 	Run             runnerpkg.SSHRunRequest
 
 	CombinedSessionProtocol int `json:",omitempty"`
@@ -222,7 +223,7 @@ func (r *sshRunner) callSSH(ctx context.Context, request runnerpkg.RunRequest, m
 	if source == "" {
 		source = r.workdir
 	}
-	bootstrap := sshBootstrap{Issues: issues, Version: runnerpkg.SSHProtocolVersion, Workflow: workflow, Policy: workflow.Config.Policy, ProjectID: r.projectID, Workdir: r.workdir, Home: home, Repository: workspace.RepositoryURL(ctx, source), Memory: r.memory, GoBuildSlots: r.goBuildSlots, GoJobSlots: int(r.goJobSlots.Load()), Connection: r.connection, BudgetChecker: checker, BudgetEstimator: estimator, GoTestReceipts: r.GoTestReceiptsEnabled(), Run: runnerpkg.NewSSHRunRequest(request)}
+	bootstrap := sshBootstrap{Issues: issues, Version: runnerpkg.SSHProtocolVersion, Workflow: workflow, Policy: workflow.Config.Policy, ProjectID: r.projectID, Workdir: r.workdir, Home: home, Repository: workspace.RepositoryURL(ctx, source), Memory: r.memory, GoBuildSlots: r.goBuildSlots, GoJobSlots: int(r.goJobSlots.Load()), Connection: r.connection, BudgetChecker: checker, BudgetEstimator: estimator, GoTestReceipts: r.GoTestReceiptsEnabled(), RemoteChecks: r.RemoteChecksEnabled(), Run: runnerpkg.NewSSHRunRequest(request)}
 	command := "detent " + SSHWorkerArgument
 	cmd := r.command(ctx, request.WorkerHost, command)
 	cmd.WaitDelay = time.Second
@@ -439,6 +440,9 @@ func runSSHBootstrap(ctx context.Context, peer *runnerpkg.SSHPeer, boot sshBoots
 	deps.GoBudget = goBudget
 	if boot.GoTestReceipts {
 		deps.GoTestReceipts = goTestReceiptConfig(runnerpkg.SSHGoTestReceipts{Peer: peer}, boot.ProjectID, logger)
+	}
+	if boot.RemoteChecks {
+		deps.RemoteCheckClient = runnerpkg.SSHRemoteCheckClient{Peer: peer}
 	}
 	deps.BudgetGuardBuilder = func(config.Budget) (runnerpkg.BudgetChecker, runnerpkg.DispatchEstimator, error) {
 		var checker runnerpkg.BudgetChecker
