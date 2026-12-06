@@ -90,7 +90,15 @@ func (b *AgentBackend) ProviderStatus(ctx context.Context, process runner.AgentP
 		AccountIdentity: identity,
 	}
 	if billing == "subscription" {
-		if token := resolveClaudeOAuthToken(ctx, status.ConfigDirectory, b.options.ConfigDir, process, cmd.Environ()); token != "" {
+		commandText := strings.TrimSpace(b.options.Command)
+		if commandText == "" {
+			commandText = shellCommandFromArgs(cmd.Args)
+		}
+		effectiveEnv, homeOverridden := effectiveCommandEnv(cmd.Environ(), commandText)
+		if strings.TrimSpace(process.Environment.Variables["HOME"]) != "" {
+			homeOverridden = true
+		}
+		if token := resolveClaudeOAuthTokenWith(ctx, status.ConfigDirectory, b.options.ConfigDir, effectiveEnv, homeOverridden, b.options.KeychainLookup); token != "" {
 			if limits := b.fetchOAuthUsage(ctx, token); limits != nil {
 				result.RateLimits = limits
 			}
@@ -143,43 +151,302 @@ func lookupEnvList(env []string, name string) (string, bool) {
 	return "", false
 }
 
-func lookupEffectiveEnv(process runner.AgentProcessRequest, effectiveEnv []string, name string) (string, bool) {
-	if value, ok := process.Environment.Variables[name]; ok {
-		return value, true
+func shellCommandFromArgs(args []string) string {
+	if len(args) >= 3 && (args[1] == "-c" || args[1] == "-lc") {
+		return args[2]
 	}
-	if len(effectiveEnv) > 0 {
-		return lookupEnvList(effectiveEnv, name)
+	return ""
+}
+
+func effectiveCommandEnv(baseEnv []string, command string) ([]string, bool) {
+	envMap := make(map[string]string, len(baseEnv))
+	for _, entry := range baseEnv {
+		if key, value, ok := strings.Cut(entry, "="); ok {
+			envMap[key] = value
+		}
 	}
-	return os.LookupEnv(name)
+	command = strings.TrimSpace(command)
+	if command == "" {
+		return mapToEnvSlice(envMap), false
+	}
+	homeOverridden := false
+	expand := func(raw string) string {
+		return os.Expand(raw, func(name string) string {
+			return envMap[name]
+		})
+	}
+	for _, statement := range splitShellStatements(command) {
+		tokens := tokenizeShellWords(statement)
+		if len(tokens) == 0 {
+			continue
+		}
+		if tokens[0] == "unset" {
+			for _, name := range tokens[1:] {
+				if strings.HasPrefix(name, "-") {
+					continue
+				}
+				if name == "HOME" {
+					homeOverridden = true
+				}
+				delete(envMap, name)
+			}
+			continue
+		}
+		idx := 0
+		if tokens[0] == "export" {
+			idx = 1
+		}
+		for idx < len(tokens) {
+			if key, val, ok := splitEnvAssignment(tokens[idx]); ok {
+				if key == "HOME" {
+					homeOverridden = true
+				}
+				envMap[key] = expand(val)
+				idx++
+				continue
+			}
+			break
+		}
+		if idx < len(tokens) && (tokens[idx] == "env" || strings.HasSuffix(tokens[idx], "/env")) {
+			idx++
+			for idx < len(tokens) {
+				tok := tokens[idx]
+				switch {
+				case tok == "-i" || tok == "-" || tok == "--ignore-environment":
+					clear(envMap)
+					homeOverridden = true
+					idx++
+				case tok == "-u" || tok == "--unset":
+					if idx+1 < len(tokens) {
+						if tokens[idx+1] == "HOME" {
+							homeOverridden = true
+						}
+						delete(envMap, tokens[idx+1])
+						idx += 2
+					} else {
+						idx++
+					}
+				case strings.HasPrefix(tok, "--unset="):
+					name := strings.TrimPrefix(tok, "--unset=")
+					if name == "HOME" {
+						homeOverridden = true
+					}
+					delete(envMap, name)
+					idx++
+				default:
+					if key, val, ok := splitEnvAssignment(tok); ok {
+						if key == "HOME" {
+							homeOverridden = true
+						}
+						envMap[key] = expand(val)
+						idx++
+						continue
+					}
+					idx = len(tokens)
+				}
+			}
+		}
+	}
+	return mapToEnvSlice(envMap), homeOverridden
+}
+
+func mapToEnvSlice(envMap map[string]string) []string {
+	out := make([]string, 0, len(envMap))
+	for k, v := range envMap {
+		out = append(out, k+"="+v)
+	}
+	return out
+}
+
+func splitEnvAssignment(token string) (string, string, bool) {
+	key, val, ok := strings.Cut(token, "=")
+	if !ok || key == "" {
+		return "", "", false
+	}
+	for i, r := range key {
+		if i == 0 && !(r == '_' || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')) {
+			return "", "", false
+		}
+		if i > 0 && !(r == '_' || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')) {
+			return "", "", false
+		}
+	}
+	return key, val, true
+}
+
+func splitShellStatements(command string) []string {
+	var statements []string
+	var cur strings.Builder
+	var quote rune
+	escaped := false
+	runes := []rune(command)
+	for i := 0; i < len(runes); i++ {
+		r := runes[i]
+		if escaped {
+			cur.WriteRune(r)
+			escaped = false
+			continue
+		}
+		if quote == '\'' {
+			if r == '\'' {
+				quote = 0
+			}
+			cur.WriteRune(r)
+			continue
+		}
+		if r == '\\' {
+			escaped = true
+			cur.WriteRune(r)
+			continue
+		}
+		if quote == '"' {
+			if r == '"' {
+				quote = 0
+			}
+			cur.WriteRune(r)
+			continue
+		}
+		if r == '\'' || r == '"' {
+			quote = r
+			cur.WriteRune(r)
+			continue
+		}
+		if r == ';' || r == '\n' {
+			if s := strings.TrimSpace(cur.String()); s != "" {
+				statements = append(statements, s)
+			}
+			cur.Reset()
+			continue
+		}
+		if (r == '&' || r == '|') && i+1 < len(runes) && runes[i+1] == r {
+			if s := strings.TrimSpace(cur.String()); s != "" {
+				statements = append(statements, s)
+			}
+			cur.Reset()
+			i++
+			continue
+		}
+		cur.WriteRune(r)
+	}
+	if s := strings.TrimSpace(cur.String()); s != "" {
+		statements = append(statements, s)
+	}
+	return statements
+}
+
+func tokenizeShellWords(statement string) []string {
+	var words []string
+	var cur strings.Builder
+	var quote rune
+	escaped := false
+	inWord := false
+	for _, r := range statement {
+		if escaped {
+			cur.WriteRune(r)
+			escaped = false
+			inWord = true
+			continue
+		}
+		if quote == '\'' {
+			if r == '\'' {
+				quote = 0
+			} else {
+				cur.WriteRune(r)
+			}
+			inWord = true
+			continue
+		}
+		if r == '\\' {
+			escaped = true
+			inWord = true
+			continue
+		}
+		if quote == '"' {
+			if r == '"' {
+				quote = 0
+			} else {
+				cur.WriteRune(r)
+			}
+			inWord = true
+			continue
+		}
+		if r == '\'' || r == '"' {
+			quote = r
+			inWord = true
+			continue
+		}
+		if r == ' ' || r == '\t' {
+			if inWord {
+				words = append(words, cur.String())
+				cur.Reset()
+				inWord = false
+			}
+			continue
+		}
+		cur.WriteRune(r)
+		inWord = true
+	}
+	if inWord {
+		words = append(words, cur.String())
+	}
+	return words
 }
 
 func resolveClaudeOAuthToken(ctx context.Context, statusConfigDir, optionConfigDir string, process runner.AgentProcessRequest, effectiveEnv []string) string {
-	if token, ok := lookupEffectiveEnv(process, effectiveEnv, "CLAUDE_CODE_OAUTH_TOKEN"); ok {
+	homeOverridden := strings.TrimSpace(process.Environment.Variables["HOME"]) != ""
+	mergedEnv := effectiveEnv
+	if len(process.Environment.Variables) > 0 {
+		envMap := make(map[string]string, len(effectiveEnv)+len(process.Environment.Variables))
+		for _, entry := range effectiveEnv {
+			if k, v, ok := strings.Cut(entry, "="); ok {
+				envMap[k] = v
+			}
+		}
+		for k, v := range process.Environment.Variables {
+			envMap[k] = v
+		}
+		mergedEnv = mapToEnvSlice(envMap)
+	}
+	return resolveClaudeOAuthTokenWith(ctx, statusConfigDir, optionConfigDir, mergedEnv, homeOverridden, nil)
+}
+
+func resolveClaudeOAuthTokenWith(ctx context.Context, statusConfigDir, optionConfigDir string, effectiveEnv []string, homeOverridden bool, keychainLookup func(context.Context, string) string) string {
+	if token, ok := lookupEnvList(effectiveEnv, "CLAUDE_CODE_OAUTH_TOKEN"); ok {
 		if trimmed := strings.TrimSpace(token); trimmed != "" {
 			return trimmed
 		}
 	}
-	dir := resolveClaudeConfigDir(statusConfigDir, optionConfigDir, process, effectiveEnv)
+	dir := resolveClaudeConfigDir(statusConfigDir, optionConfigDir, effectiveEnv)
 	if dir != "" {
 		if token := readClaudeCredentialsFile(filepath.Join(dir, ".credentials.json")); token != "" {
 			return token
 		}
 	}
-	if strings.TrimSpace(process.Environment.Variables["HOME"]) == "" {
-		if token := readClaudeKeychainToken(ctx, dir); token != "" {
+	if !homeOverridden {
+		lookup := keychainLookup
+		if lookup == nil {
+			lookup = readClaudeKeychainToken
+		}
+		if token := lookup(ctx, dir); token != "" {
 			return token
 		}
 	}
 	return ""
 }
 
-func resolveClaudeConfigDir(statusConfigDir, optionConfigDir string, process runner.AgentProcessRequest, effectiveEnv []string) string {
+func resolveClaudeConfigDir(statusConfigDir, optionConfigDir string, effectiveEnv []string) string {
 	lookupEnv := func(name string) (string, bool) {
-		return lookupEffectiveEnv(process, effectiveEnv, name)
+		if effectiveEnv != nil {
+			return lookupEnvList(effectiveEnv, name)
+		}
+		return os.LookupEnv(name)
 	}
 	resolveHome := func() string {
 		if home, ok := lookupEnv("HOME"); ok && strings.TrimSpace(home) != "" {
 			return strings.TrimSpace(home)
+		}
+		if effectiveEnv != nil {
+			return ""
 		}
 		home, err := os.UserHomeDir()
 		if err != nil {
@@ -207,16 +474,12 @@ func resolveClaudeConfigDir(statusConfigDir, optionConfigDir string, process run
 	if dir := expandDir(statusConfigDir); dir != "" {
 		return dir
 	}
-	if dir := expandDir(process.Environment.Variables["CLAUDE_CONFIG_DIR"]); dir != "" {
-		return dir
+	if envDir, ok := lookupEnv("CLAUDE_CONFIG_DIR"); ok {
+		if dir := expandDir(envDir); dir != "" {
+			return dir
+		}
 	}
 	if dir := expandDir(optionConfigDir); dir != "" {
-		return dir
-	}
-	if home := strings.TrimSpace(process.Environment.Variables["HOME"]); home != "" {
-		return filepath.Join(filepath.Clean(home), ".claude")
-	}
-	if dir := expandDir(os.Getenv("CLAUDE_CONFIG_DIR")); dir != "" {
 		return dir
 	}
 	home := resolveHome()

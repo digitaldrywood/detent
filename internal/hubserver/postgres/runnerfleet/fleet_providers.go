@@ -142,6 +142,62 @@ func fleetProviderRecords(ctx context.Context, tx pgcore.Transaction, records []
 	if err := pgcore.MapError(ctx, rows.Err()); err != nil {
 		return err
 	}
+	rows, err = tx.DB.Query(ctx, `SELECT runner_id,backend,position,account_identity,billing FROM runner_provider_profiles WHERE organization_id=$1 AND runner_id=ANY($2) ORDER BY runner_id, backend,position`, tx.Organization, ids)
+	if err != nil {
+		return pgcore.MapError(ctx, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var runnerID, backend, accountIdentity, billing string
+		var position int
+		if err := rows.Scan(&runnerID, &backend, &position, &accountIdentity, &billing); err != nil {
+			return pgcore.MapError(ctx, err)
+		}
+		index, ok := indices[[2]string{runnerID, backend}]
+		if !ok {
+			return corestore.ErrInvalidPage
+		}
+		reports[runnerID][index].Profiles = append(reports[runnerID][index].Profiles, providercapacity.ProfileStatus{
+			AccountIdentity: accountIdentity,
+			Billing:         billing,
+		})
+	}
+	if err := pgcore.MapError(ctx, rows.Err()); err != nil {
+		return err
+	}
+	rows, err = tx.DB.Query(ctx, `SELECT runner_id,backend,profile_position,kind,percent_used,reset_at,observed_at FROM runner_provider_profile_usage_windows WHERE organization_id=$1 AND runner_id=ANY($2) ORDER BY runner_id, backend,profile_position,position`, tx.Organization, ids)
+	if err != nil {
+		return pgcore.MapError(ctx, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var runnerID, backend, kind string
+		var profilePos int
+		var percent pgtype.Float8
+		var resetAt, observedAt pgtype.Timestamptz
+		if err := rows.Scan(&runnerID, &backend, &profilePos, &kind, &percent, &resetAt, &observedAt); err != nil {
+			return pgcore.MapError(ctx, err)
+		}
+		index, ok := indices[[2]string{runnerID, backend}]
+		if !ok || profilePos < 0 || profilePos >= len(reports[runnerID][index].Profiles) {
+			return corestore.ErrInvalidPage
+		}
+		window := providercapacity.UsageWindow{Kind: kind}
+		if percent.Valid {
+			value := percent.Float64
+			window.PercentUsed = &value
+		}
+		if resetAt.Valid {
+			window.ResetAt = resetAt.Time
+		}
+		if observedAt.Valid {
+			window.ObservedAt = observedAt.Time
+		}
+		reports[runnerID][index].Profiles[profilePos].UsageWindows = append(reports[runnerID][index].Profiles[profilePos].UsageWindows, window)
+	}
+	if err := pgcore.MapError(ctx, rows.Err()); err != nil {
+		return err
+	}
 	for id, report := range reports {
 		if len(report) > 32 || providercapacity.Validate(report) != nil {
 			return corestore.ErrInvalidPage

@@ -181,6 +181,62 @@ func RunnerProviderReports(ctx context.Context, tx pgcore.Transaction, runnerID 
 	if err := pgcore.MapError(ctx, rows.Err()); err != nil {
 		return nil, err
 	}
+	rows, err = tx.DB.Query(ctx, `SELECT backend,position,account_identity,billing FROM runner_provider_profiles WHERE organization_id=$1 AND runner_id=$2 ORDER BY backend,position`, tx.Organization, runnerID)
+	if err != nil {
+		return nil, pgcore.MapError(ctx, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var backend, accountIdentity, billing string
+		var position int
+		if err := rows.Scan(&backend, &position, &accountIdentity, &billing); err != nil {
+			return nil, pgcore.MapError(ctx, err)
+		}
+		index, ok := indices[backend]
+		if !ok {
+			return nil, corestore.ErrInvalidPage
+		}
+		reports[index].Profiles = append(reports[index].Profiles, providercapacity.ProfileStatus{
+			AccountIdentity: accountIdentity,
+			Billing:         billing,
+		})
+	}
+	if err := pgcore.MapError(ctx, rows.Err()); err != nil {
+		return nil, err
+	}
+	rows, err = tx.DB.Query(ctx, `SELECT backend,profile_position,kind,percent_used,reset_at,observed_at FROM runner_provider_profile_usage_windows WHERE organization_id=$1 AND runner_id=$2 ORDER BY backend,profile_position,position`, tx.Organization, runnerID)
+	if err != nil {
+		return nil, pgcore.MapError(ctx, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var backend, kind string
+		var profilePos int
+		var percent pgtype.Float8
+		var resetAt, observedAt pgtype.Timestamptz
+		if err := rows.Scan(&backend, &profilePos, &kind, &percent, &resetAt, &observedAt); err != nil {
+			return nil, pgcore.MapError(ctx, err)
+		}
+		index, ok := indices[backend]
+		if !ok || profilePos < 0 || profilePos >= len(reports[index].Profiles) {
+			return nil, corestore.ErrInvalidPage
+		}
+		window := providercapacity.UsageWindow{Kind: kind}
+		if percent.Valid {
+			value := percent.Float64
+			window.PercentUsed = &value
+		}
+		if resetAt.Valid {
+			window.ResetAt = resetAt.Time
+		}
+		if observedAt.Valid {
+			window.ObservedAt = observedAt.Time
+		}
+		reports[index].Profiles[profilePos].UsageWindows = append(reports[index].Profiles[profilePos].UsageWindows, window)
+	}
+	if err := pgcore.MapError(ctx, rows.Err()); err != nil {
+		return nil, err
+	}
 	if len(reports) > 32 || providercapacity.Validate(reports) != nil {
 		return nil, corestore.ErrInvalidPage
 	}

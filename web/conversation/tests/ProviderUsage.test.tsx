@@ -133,4 +133,50 @@ describe("ProviderAccountCell and CapacityPanel account display", () => {
       expect(within(row).getByText(pct)).toBeTruthy();
     }
   });
+
+  it("expands multi-profile provider capacities into separate account rows", () => {
+    const runner: FleetRunner = {
+      id: "runner_multi",
+      machine_id: "machine_multi",
+      display_name: "Multi Profile Studio",
+      hostname: "multi-studio.local",
+      state: "active",
+      health: "online",
+      os: "darwin",
+      architecture: "arm64",
+      host_capacity: 4,
+      host_used: 1,
+      capacity_limit: 4,
+      reported_capacity: 4,
+      last_heartbeat_at: "2026-12-04T20:59:30Z",
+      leases: [],
+      provider_capacity: [
+        makeCapacity(undefined, {
+          provider: "google",
+          backend: "antigravity",
+          account_identity: undefined,
+          usage_windows: undefined,
+          profiles: [
+            {
+              billing: "subscription",
+              account_identity: "alice@example.com",
+              usage_windows: [{ kind: "seven_day", percent_used: 25, observed_at: "2026-12-04T20:59:00Z", reset_at: "2026-12-09T15:00:00Z" }],
+            },
+            {
+              billing: "subscription",
+              account_identity: "bob@example.com",
+              usage_windows: [{ kind: "seven_day", percent_used: 75, observed_at: "2026-12-04T20:59:00Z", reset_at: "2026-12-10T15:00:00Z" }],
+            },
+          ],
+        }),
+      ],
+    };
+    render(<CapacityPanel runners={[runner]} now={now} />);
+    const rows = screen.getAllByRole("row", { name: "Multi Profile Studio antigravity provider capacity" });
+    expect(rows).toHaveLength(2);
+    expect(within(rows[0]!).getByText("alice@example.com")).toBeTruthy();
+    expect(within(rows[0]!).getByText("25%")).toBeTruthy();
+    expect(within(rows[1]!).getByText("bob@example.com")).toBeTruthy();
+    expect(within(rows[1]!).getByText("75%")).toBeTruthy();
+  });
 });

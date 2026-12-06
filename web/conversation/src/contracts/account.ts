@@ -601,14 +601,23 @@ export type ProjectsResponse = typeof ProjectsResponse.Type;
 // --- Fleet and spend --------------------------------------------------------
 
 /** One provider account's capacity on a runner (`providercapacity.View`). */
+export const ProviderUsageWindow = Schema.Struct({
+  kind: Schema.String,
+  percent_used: Schema.optional(Schema.Number),
+  reset_at: Schema.optional(Schema.String),
+  observed_at: Schema.optional(Schema.String),
+});
+
+export const ProviderProfile = Schema.Struct({
+  billing: Schema.optional(Schema.Literals(["subscription", "api_key", "unknown"])),
+  account_identity: Schema.optional(Schema.String),
+  usage_windows: Schema.optional(Schema.Array(ProviderUsageWindow)),
+});
+
 export const ProviderCapacity = Schema.Struct({
   billing: Schema.optional(Schema.Literals(["subscription", "api_key", "unknown"])),
-  usage_windows: Schema.optional(Schema.Array(Schema.Struct({
-    kind: Schema.String,
-    percent_used: Schema.optional(Schema.Number),
-    reset_at: Schema.optional(Schema.String),
-    observed_at: Schema.optional(Schema.String),
-  }))),
+  usage_windows: Schema.optional(Schema.Array(ProviderUsageWindow)),
+  profiles: Schema.optional(Schema.Array(ProviderProfile)),
   provider: Schema.String,
   backend: Schema.String,
   account_alias: Schema.String,

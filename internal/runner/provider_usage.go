@@ -127,7 +127,7 @@ func (u *ProviderUsage) Observe(backend string, limits *telemetry.RateLimits) {
 	if u.windows == nil {
 		u.windows = make(map[string][]providercapacity.UsageWindow)
 	}
-	if _, exists := u.windows[backend]; !exists && len(u.windows) >= 32 {
+	if _, exists := u.windows[backend]; !exists && len(u.windows) >= 64 {
 		return
 	}
 	for _, bucket := range []*telemetry.RateLimitBucket{limits.Primary, limits.Secondary} {
@@ -191,7 +191,7 @@ func (u *ProviderUsage) ObserveBilling(backend, billing string) {
 	if u.billing == nil {
 		u.billing = make(map[string]string)
 	}
-	if _, exists := u.billing[backend]; !exists && len(u.billing) >= 32 {
+	if _, exists := u.billing[backend]; !exists && len(u.billing) >= 64 {
 		return
 	}
 	u.billing[backend] = billing
@@ -216,7 +216,7 @@ func (u *ProviderUsage) ObserveAccountIdentity(backend, identity string) {
 	if u.accountIdentity == nil {
 		u.accountIdentity = make(map[string]string)
 	}
-	if _, exists := u.accountIdentity[backend]; !exists && len(u.accountIdentity) >= 32 {
+	if _, exists := u.accountIdentity[backend]; !exists && len(u.accountIdentity) >= 64 {
 		return
 	}
 	if sanitized == "" {
@@ -251,7 +251,7 @@ func (u *ProviderUsage) ObserveStatus(backend string, status AgentProviderStatus
 	}
 	if sanitized == "" {
 		delete(u.accountIdentity, backend)
-	} else if hadPrev || len(u.accountIdentity) < 32 {
+	} else if hadPrev || len(u.accountIdentity) < 64 {
 		u.accountIdentity[backend] = sanitized
 	}
 	u.mu.Unlock()

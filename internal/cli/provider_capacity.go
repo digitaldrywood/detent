@@ -32,9 +32,15 @@ func runnerProviderReports(ctx context.Context, configuration func() globalconfi
 	if account == "" {
 		account = "runner"
 	}
+	var refreshMu sync.Mutex
+	inFlight := make(map[string]bool)
 	return func() ([]providercapacity.Report, error) {
 		cfg := configuration()
 		backends, routes := runnerProviderConfigs(ctx, cfg)
+		var tracker *runner.ProviderUsage
+		if len(usage) > 0 {
+			tracker = usage[0]
+		}
 		if cfg.Client.ProviderCapacityFile != "" {
 			reports, err := providercapacity.Load(cfg.Client.ProviderCapacityFile)
 			if err != nil {
@@ -55,7 +61,11 @@ func runnerProviderReports(ctx context.Context, configuration func() globalconfi
 					})
 				}
 			}
-			reports = withProviderStatus(ctx, reports, backends, now().UTC(), status, usage)
+			if tracker != nil {
+				triggerProviderStatusRefresh(ctx, reports, backends, now, status, tracker, &refreshMu, inFlight)
+			} else {
+				reports = withProviderStatus(ctx, reports, backends, now().UTC(), status, usage)
+			}
 			reports = withProviderUsage(reports, usage)
 			return reports, providercapacity.Validate(reports)
 		}
@@ -113,7 +123,11 @@ func runnerProviderReports(ctx context.Context, configuration func() globalconfi
 		if len(reports) == 0 && len(catalogErrors) > 0 {
 			return nil, fmt.Errorf("%w: %w", providercapacity.ErrCatalogUnavailable, errors.Join(catalogErrors...))
 		}
-		reports = withProviderStatus(ctx, reports, backends, now().UTC(), status, usage)
+		if tracker != nil {
+			triggerProviderStatusRefresh(ctx, reports, backends, now, status, tracker, &refreshMu, inFlight)
+		} else {
+			reports = withProviderStatus(ctx, reports, backends, now().UTC(), status, usage)
+		}
 		reports = withProviderUsage(reports, usage)
 		return reports, providercapacity.Validate(reports)
 	}
@@ -190,17 +204,40 @@ func runnerProviderModels(ctx context.Context, cfg workflowconfig.AgentBackend) 
 	return nil, nil
 }
 
+func providerStatusKey(backendID, identity string, multiProfile bool) string {
+	if !multiProfile || identity == "" {
+		return backendID
+	}
+	return backendID + "\x00" + identity
+}
+
 func withProviderUsage(reports []providercapacity.Report, usage []*runner.ProviderUsage) []providercapacity.Report {
+	var tracker *runner.ProviderUsage
+	if len(usage) > 0 {
+		tracker = usage[0]
+	}
 	for i := range reports {
-		if len(usage) > 0 && usage[0] != nil {
-			reports[i].Billing = usage[0].Billing(reports[i].Backend)
-			if identity := usage[0].AccountIdentity(reports[i].Backend); identity != "" {
+		if len(reports[i].LocalBackends) > 1 {
+			for k := range reports[i].LocalBackends {
+				local := &reports[i].LocalBackends[k]
+				if tracker != nil {
+					key := providerStatusKey(reports[i].Backend, local.Identity, true)
+					applyTrackerToLocal(local, tracker, key)
+				}
+				normalizeLocalBackend(local)
+			}
+			projectReportProfiles(&reports[i])
+			continue
+		}
+		if tracker != nil {
+			reports[i].Billing = tracker.Billing(reports[i].Backend)
+			if identity := tracker.AccountIdentity(reports[i].Backend); identity != "" {
 				if reports[i].AccountIdentity != "" && reports[i].AccountIdentity != identity {
 					reports[i].UsageWindows = nil
 				}
 				reports[i].AccountIdentity = identity
 			}
-			if windows := usage[0].Windows(reports[i].Backend); len(windows) > 0 {
+			if windows := tracker.Windows(reports[i].Backend); len(windows) > 0 {
 				reports[i].UsageWindows = windows
 			}
 		}
@@ -208,8 +245,87 @@ func withProviderUsage(reports []providercapacity.Report, usage []*runner.Provid
 		if reports[i].Billing == "api_key" || reports[i].AccountIdentity == providercapacity.AccountIdentityUnauthenticated {
 			reports[i].UsageWindows = nil
 		}
+		if len(reports[i].LocalBackends) == 1 {
+			reports[i].LocalBackends[0].Billing = reports[i].Billing
+			reports[i].LocalBackends[0].AccountIdentity = reports[i].AccountIdentity
+			reports[i].LocalBackends[0].UsageWindows = slices.Clone(reports[i].UsageWindows)
+		}
+		reports[i].Profiles = nil
 	}
 	return reports
+}
+
+func applyTrackerToLocal(local *providercapacity.LocalBackend, tracker *runner.ProviderUsage, key string) {
+	local.Billing = tracker.Billing(key)
+	if identity := tracker.AccountIdentity(key); identity != "" {
+		if local.AccountIdentity != "" && local.AccountIdentity != identity {
+			local.UsageWindows = nil
+		}
+		local.AccountIdentity = identity
+	}
+	if windows := tracker.Windows(key); len(windows) > 0 {
+		local.UsageWindows = windows
+	}
+}
+
+func normalizeLocalBackend(local *providercapacity.LocalBackend) {
+	if !providercapacity.ValidBilling(local.Billing) || local.Billing == "" {
+		local.Billing = "unknown"
+	}
+	local.AccountIdentity = providercapacity.SanitizeAccountIdentity(local.AccountIdentity)
+	if local.Billing == "api_key" || local.AccountIdentity == providercapacity.AccountIdentityUnauthenticated {
+		local.UsageWindows = nil
+	}
+}
+
+func projectReportProfiles(report *providercapacity.Report) {
+	if len(report.LocalBackends) <= 1 {
+		report.Profiles = nil
+		report.Billing = report.BillingBasis()
+		if report.Billing == "api_key" || report.AccountIdentity == providercapacity.AccountIdentityUnauthenticated {
+			report.UsageWindows = nil
+		}
+		return
+	}
+	profiles := make([]providercapacity.ProfileStatus, len(report.LocalBackends))
+	for i, local := range report.LocalBackends {
+		normalizeLocalBackend(&local)
+		report.LocalBackends[i] = local
+		profiles[i] = providercapacity.ProfileStatus{
+			Billing:         local.Billing,
+			AccountIdentity: local.AccountIdentity,
+			UsageWindows:    slices.Clone(local.UsageWindows),
+		}
+	}
+	allSameIdentity := true
+	allSameBilling := true
+	allSameWindows := true
+	for i := 1; i < len(profiles); i++ {
+		if profiles[i].AccountIdentity != profiles[0].AccountIdentity {
+			allSameIdentity = false
+		}
+		if profiles[i].Billing != profiles[0].Billing {
+			allSameBilling = false
+		}
+		if !reflect.DeepEqual(profiles[i].UsageWindows, profiles[0].UsageWindows) {
+			allSameWindows = false
+		}
+	}
+	if allSameIdentity && allSameBilling && allSameWindows {
+		report.Billing = profiles[0].Billing
+		report.AccountIdentity = profiles[0].AccountIdentity
+		report.UsageWindows = profiles[0].UsageWindows
+		report.Profiles = nil
+		return
+	}
+	if allSameBilling {
+		report.Billing = profiles[0].Billing
+	} else {
+		report.Billing = "unknown"
+	}
+	report.AccountIdentity = ""
+	report.UsageWindows = nil
+	report.Profiles = profiles
 }
 
 func runnerProviderStatus(ctx context.Context, cfg workflowconfig.AgentBackend) (runner.AgentProviderStatus, error) {
@@ -229,6 +345,104 @@ func runnerProviderStatus(ctx context.Context, cfg workflowconfig.AgentBackend) 
 
 const providerStatusProbeTimeout = 10 * time.Second
 
+type providerProbeTarget struct {
+	reportIndex int
+	localIndex  int
+	key         string
+	backend     workflowconfig.AgentBackend
+}
+
+func collectProviderProbeTargets(reports []providercapacity.Report, backends []workflowconfig.AgentBackend) []providerProbeTarget {
+	var targets []providerProbeTarget
+	for i := range reports {
+		if len(reports[i].LocalBackends) > 0 {
+			multi := len(reports[i].LocalBackends) > 1
+			for k, local := range reports[i].LocalBackends {
+				for j := range backends {
+					if backends[j].ID == reports[i].Backend && !backends[j].Disabled && workflowconfig.ProviderIdentity(backends[j]) == local.Identity {
+						targets = append(targets, providerProbeTarget{
+							reportIndex: i,
+							localIndex:  k,
+							key:         providerStatusKey(reports[i].Backend, local.Identity, multi),
+							backend:     backends[j],
+						})
+						break
+					}
+				}
+			}
+			continue
+		}
+		for j := range backends {
+			if backends[j].ID == reports[i].Backend && !backends[j].Disabled {
+				targets = append(targets, providerProbeTarget{
+					reportIndex: i,
+					localIndex:  -1,
+					key:         reports[i].Backend,
+					backend:     backends[j],
+				})
+				break
+			}
+		}
+	}
+	return targets
+}
+
+func triggerProviderStatusRefresh(
+	ctx context.Context,
+	reports []providercapacity.Report,
+	backends []workflowconfig.AgentBackend,
+	nowFn func() time.Time,
+	probe func(context.Context, workflowconfig.AgentBackend) (runner.AgentProviderStatus, error),
+	tracker *runner.ProviderUsage,
+	mu *sync.Mutex,
+	inFlight map[string]bool,
+) {
+	if probe == nil || tracker == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn().UTC()
+	for _, target := range collectProviderProbeTargets(reports, backends) {
+		if tracker.StatusProbeFresh(target.key, now) {
+			continue
+		}
+		mu.Lock()
+		if inFlight[target.key] {
+			mu.Unlock()
+			continue
+		}
+		inFlight[target.key] = true
+		mu.Unlock()
+		go func(target providerProbeTarget) {
+			defer func() {
+				mu.Lock()
+				delete(inFlight, target.key)
+				mu.Unlock()
+			}()
+			probeCtx, cancel := context.WithTimeout(ctx, providerStatusProbeTimeout)
+			defer cancel()
+			observed, err := probe(probeCtx, target.backend)
+			probeTime := nowFn().UTC()
+			if err == nil {
+				if !providercapacity.ValidBilling(observed.Billing) || observed.Billing == "" {
+					observed.Billing = "unknown"
+				}
+				observed.AccountIdentity = providercapacity.SanitizeAccountIdentity(observed.AccountIdentity)
+				tracker.MarkStatusProbed(target.key, probeTime)
+				tracker.ObserveStatus(target.key, observed)
+			} else if ctx.Err() == nil {
+				tracker.MarkStatusProbed(target.key, probeTime)
+				tracker.ObserveStatus(target.key, runner.AgentProviderStatus{Billing: "unknown"})
+			}
+		}(target)
+	}
+}
+
 func withProviderStatus(ctx context.Context, reports []providercapacity.Report, backends []workflowconfig.AgentBackend, now time.Time, probe func(context.Context, workflowconfig.AgentBackend) (runner.AgentProviderStatus, error), usage []*runner.ProviderUsage) []providercapacity.Report {
 	if probe == nil {
 		return reports
@@ -242,76 +456,93 @@ func withProviderStatus(ctx context.Context, reports []providercapacity.Report, 
 	if len(usage) > 0 {
 		tracker = usage[0]
 	}
+	targets := collectProviderProbeTargets(reports, backends)
 	type probeResult struct {
 		status runner.AgentProviderStatus
 		probed bool
 		ok     bool
 	}
-	results := make([]probeResult, len(reports))
+	results := make([]probeResult, len(targets))
 	var wg sync.WaitGroup
-	for i := range reports {
-		if tracker != nil && tracker.StatusProbeFresh(reports[i].Backend, now) {
-			continue
-		}
-		var matched *workflowconfig.AgentBackend
-		for j := range backends {
-			if backends[j].ID == reports[i].Backend && !backends[j].Disabled {
-				matched = &backends[j]
-				break
-			}
-		}
-		if matched == nil {
+	for idx, target := range targets {
+		if tracker != nil && tracker.StatusProbeFresh(target.key, now) {
 			continue
 		}
 		wg.Add(1)
-		go func(index int, backend workflowconfig.AgentBackend) {
+		go func(resultIndex int, backend workflowconfig.AgentBackend) {
 			defer wg.Done()
 			observed, err := probe(probeCtx, backend)
 			if err == nil {
-				results[index] = probeResult{status: observed, probed: true, ok: true}
+				results[resultIndex] = probeResult{status: observed, probed: true, ok: true}
 			} else if ctx.Err() == nil {
-				results[index] = probeResult{probed: true}
+				results[resultIndex] = probeResult{probed: true}
 			}
-		}(i, *matched)
+		}(idx, target.backend)
 	}
 	wg.Wait()
-	for i := range reports {
-		if results[i].probed && tracker != nil {
-			tracker.MarkStatusProbed(reports[i].Backend, now)
+	touchedReports := make(map[int]bool)
+	for idx, target := range targets {
+		res := results[idx]
+		if res.probed && tracker != nil {
+			tracker.MarkStatusProbed(target.key, now)
 		}
-		if !results[i].ok {
-			if results[i].probed {
+		if !res.ok {
+			if res.probed {
 				if tracker != nil {
-					tracker.ObserveStatus(reports[i].Backend, runner.AgentProviderStatus{Billing: "unknown"})
+					tracker.ObserveStatus(target.key, runner.AgentProviderStatus{Billing: "unknown"})
+				} else if target.localIndex >= 0 && len(reports[target.reportIndex].LocalBackends) > 1 {
+					local := &reports[target.reportIndex].LocalBackends[target.localIndex]
+					local.Billing = "unknown"
+					local.AccountIdentity = ""
+					touchedReports[target.reportIndex] = true
 				} else {
-					reports[i].Billing = "unknown"
-					reports[i].AccountIdentity = ""
+					reports[target.reportIndex].Billing = "unknown"
+					reports[target.reportIndex].AccountIdentity = ""
 				}
-			} else if tracker == nil {
-				reports[i].Billing = reports[i].BillingBasis()
+			} else if tracker == nil && target.localIndex < 0 {
+				reports[target.reportIndex].Billing = reports[target.reportIndex].BillingBasis()
 			}
 			continue
 		}
-		observed := results[i].status
+		observed := res.status
 		if !providercapacity.ValidBilling(observed.Billing) || observed.Billing == "" {
 			observed.Billing = "unknown"
 		}
 		observed.AccountIdentity = providercapacity.SanitizeAccountIdentity(observed.AccountIdentity)
 		if tracker != nil {
-			tracker.ObserveStatus(reports[i].Backend, observed)
+			tracker.ObserveStatus(target.key, observed)
 			continue
 		}
-		prevIdentity := reports[i].AccountIdentity
-		reports[i].Billing = observed.Billing
-		reports[i].AccountIdentity = observed.AccountIdentity
+		if target.localIndex >= 0 && len(reports[target.reportIndex].LocalBackends) > 1 {
+			local := &reports[target.reportIndex].LocalBackends[target.localIndex]
+			prevIdentity := local.AccountIdentity
+			local.Billing = observed.Billing
+			local.AccountIdentity = observed.AccountIdentity
+			if observed.AccountIdentity == providercapacity.AccountIdentityUnauthenticated || (prevIdentity != "" && prevIdentity != observed.AccountIdentity) {
+				local.UsageWindows = nil
+			}
+			if observed.RateLimits != nil && observed.AccountIdentity != providercapacity.AccountIdentityUnauthenticated {
+				tmp := &runner.ProviderUsage{}
+				tmp.Observe(target.key, observed.RateLimits)
+				local.UsageWindows = tmp.Windows(target.key)
+			}
+			touchedReports[target.reportIndex] = true
+			continue
+		}
+		prevIdentity := reports[target.reportIndex].AccountIdentity
+		reports[target.reportIndex].Billing = observed.Billing
+		reports[target.reportIndex].AccountIdentity = observed.AccountIdentity
 		if observed.AccountIdentity == providercapacity.AccountIdentityUnauthenticated || (prevIdentity != "" && prevIdentity != observed.AccountIdentity) {
-			reports[i].UsageWindows = nil
+			reports[target.reportIndex].UsageWindows = nil
 		}
 		if observed.RateLimits != nil && observed.AccountIdentity != providercapacity.AccountIdentityUnauthenticated {
 			tmp := &runner.ProviderUsage{}
-			tmp.Observe(reports[i].Backend, observed.RateLimits)
-			reports[i].UsageWindows = tmp.Windows(reports[i].Backend)
+			tmp.Observe(reports[target.reportIndex].Backend, observed.RateLimits)
+			reports[target.reportIndex].UsageWindows = tmp.Windows(reports[target.reportIndex].Backend)
 		}
+	}
+	for reportIndex := range touchedReports {
+		projectReportProfiles(&reports[reportIndex])
 	}
 	return reports
 }

@@ -141,6 +141,8 @@ func ProviderReportRows(organization tracker.OrganizationID, runnerID string, re
 	modelRows := make([][]any, 0)
 	effortRows := make([][]any, 0)
 	windowRows := make([][]any, 0)
+	profileRows := make([][]any, 0)
+	profileWindowRows := make([][]any, 0)
 	for _, report := range reports {
 		var resetAt any
 		if !report.ResetAt.IsZero() {
@@ -172,6 +174,27 @@ func ProviderReportRows(organization tracker.OrganizationID, runnerID string, re
 			}
 			windowRows = append(windowRows, []any{organization, runnerID, report.Backend, position, window.Kind, percent, windowResetAt, observedAt})
 		}
+		for profilePos, profile := range report.Profiles {
+			billing := profile.Billing
+			if billing == "" {
+				billing = "unknown"
+			}
+			profileRows = append(profileRows, []any{organization, runnerID, report.Backend, profilePos, profile.AccountIdentity, billing})
+			for position, window := range profile.UsageWindows {
+				var percent any
+				if window.PercentUsed != nil {
+					percent = *window.PercentUsed
+				}
+				var windowResetAt, observedAt any
+				if !window.ResetAt.IsZero() {
+					windowResetAt = window.ResetAt
+				}
+				if !window.ObservedAt.IsZero() {
+					observedAt = window.ObservedAt
+				}
+				profileWindowRows = append(profileWindowRows, []any{organization, runnerID, report.Backend, profilePos, position, window.Kind, percent, windowResetAt, observedAt})
+			}
+		}
 	}
 
 	return []ReportRows{
@@ -179,6 +202,8 @@ func ProviderReportRows(organization tracker.OrganizationID, runnerID string, re
 		{Name: "runner_provider_report_models", Columns: "organization_id,runner_id,backend,position,model_id,has_detail,label,model_provider,is_default,default_reasoning_effort,legacy", Types: "text,text,text,integer,text,boolean,text,text,boolean,text,boolean", Rows: modelRows},
 		{Name: "runner_provider_model_efforts", Columns: "organization_id,runner_id,backend,model_id,position,effort", Types: "text,text,text,text,integer,text", Rows: effortRows},
 		{Name: "runner_provider_usage_windows", Columns: "organization_id,runner_id,backend,position,kind,percent_used,reset_at,observed_at", Types: "text,text,text,integer,text,double precision,timestamptz,timestamptz", Rows: windowRows},
+		{Name: "runner_provider_profiles", Columns: "organization_id,runner_id,backend,position,account_identity,billing", Types: "text,text,text,integer,text,text", Rows: profileRows},
+		{Name: "runner_provider_profile_usage_windows", Columns: "organization_id,runner_id,backend,profile_position,position,kind,percent_used,reset_at,observed_at", Types: "text,text,text,integer,integer,text,double precision,timestamptz,timestamptz", Rows: profileWindowRows},
 	}
 }
 

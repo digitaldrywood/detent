@@ -189,6 +189,16 @@
     "ownership": "organization-owned",
     "scope": "runner_provider_model_efforts.organization_id; model effort is tenant-scoped"
   },
+  "public/runner_provider_profile_usage_windows": {
+    "inline_payloads": [],
+    "ownership": "organization-owned",
+    "scope": "runner_provider_profile_usage_windows.organization_id; profile usage window is tenant-scoped"
+  },
+  "public/runner_provider_profiles": {
+    "inline_payloads": [],
+    "ownership": "organization-owned",
+    "scope": "runner_provider_profiles.organization_id; runner provider profile is tenant-scoped"
+  },
   "public/runner_provider_report_models": {
     "inline_payloads": [],
     "ownership": "organization-owned",

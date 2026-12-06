@@ -6,7 +6,7 @@ import { cn } from "../../lib/utils.ts";
 import { runnerUpdateStatusLabel } from "./format.ts";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../../components/ui/table.tsx";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../../components/ui/tooltip.tsx";
-import { billingLabel, ProviderAccountCell, ProviderFreshness, UsageWindowCell, usageWindowKinds, usageWindowLabel } from "./ProviderUsage.tsx";
+import { billingLabel, expandProviderCapacities, ProviderAccountCell, ProviderFreshness, UsageWindowCell, usageWindowKinds, usageWindowLabel } from "./ProviderUsage.tsx";
 import { fleetHosts } from "./capacity.ts";
 
 const SLOT_TONES = {
@@ -88,7 +88,7 @@ export function CapacityPanel({ runners, appUpdates, onOpen, showProviders = tru
             </TableRow>
           </TableHeader>
           {hosts.map((host) => {
-            const providers = showProviders ? host.runners.flatMap((runner) => runner.provider_capacity.map((capacity) => ({ runner, capacity }))) : [];
+            const providers = showProviders ? host.runners.flatMap((runner) => expandProviderCapacities(runner.provider_capacity).map((capacity, profileIndex) => ({ runner, capacity, key: `${runner.id}:${capacity.backend}:${profileIndex}` }))) : [];
             const span = Math.max(1, providers.length);
             const hostCells = <>
               <TableCell rowSpan={span} className="align-top">
@@ -133,7 +133,7 @@ export function CapacityPanel({ runners, appUpdates, onOpen, showProviders = tru
             </>;
             const empty = showProviders ? <TableCell colSpan={kinds.length + 3} /> : null;
             return <TableBody key={host.runner.machine_id} data-testid="runner-capacity" className="border-b border-border last:border-0 [&_tr]:border-0">
-              {providers.length === 0 ? <TableRow className="hover:bg-transparent">{hostCells}{empty}</TableRow> : providers.map(({ runner, capacity }, index) => <TableRow key={runner.id + capacity.backend} className="hover:bg-transparent" aria-label={`${runner.display_name || runner.hostname} ${capacity.backend} provider capacity`}>
+              {providers.length === 0 ? <TableRow className="hover:bg-transparent">{hostCells}{empty}</TableRow> : providers.map(({ runner, capacity, key }, index) => <TableRow key={key} className="hover:bg-transparent" aria-label={`${runner.display_name || runner.hostname} ${capacity.backend} provider capacity`}>
                 {index === 0 ? hostCells : null}
                 <TableCell>
                   <Tooltip>

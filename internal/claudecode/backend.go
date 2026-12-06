@@ -43,9 +43,11 @@ type Options struct {
 	StallTimeout           time.Duration
 	MaxScanTokenSize       int
 	StderrTailBytes        int
+	Command                string
 	ConfigDir              string
 	UsageEndpoint          string
 	HTTPClient             *http.Client
+	KeychainLookup         func(context.Context, string) string
 }
 
 type AgentBackend struct {

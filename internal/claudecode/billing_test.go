@@ -1,11 +1,14 @@
 package claudecode
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -14,6 +17,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runner"
+	commandshell "github.com/digitaldrywood/detent/internal/shell"
 )
 
 func TestInitBillingObservation(t *testing.T) {
@@ -352,5 +356,102 @@ func TestClaudeProviderStatusInheritedOAuthToken(t *testing.T) {
 	}
 	if got.RateLimits.Secondary == nil || got.RateLimits.Secondary.WindowKind != "seven_day" || got.RateLimits.Secondary.PercentUsed == nil || *got.RateLimits.Secondary.PercentUsed != 54.0 {
 		t.Fatalf("Secondary = %+v, want seven_day 54%%", got.RateLimits)
+	}
+}
+
+func TestProviderStatusBindsAuthAndUsageToEffectiveProfile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture requires POSIX sh")
+	}
+	tokenA := "oauth-token-account-a"
+	tokenB := "oauth-token-account-b"
+	t.Setenv("CLAUDE_CODE_OAUTH_TOKEN", tokenA)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Header.Get("Authorization") {
+		case "Bearer " + tokenA:
+			_, _ = w.Write([]byte(`{"five_hour":{"utilization":12.0},"seven_day":{"utilization":22.0,"resets_at":"2026-12-09T00:00:00Z"}}`))
+		case "Bearer " + tokenB:
+			_, _ = w.Write([]byte(`{"five_hour":{"utilization":44.0},"seven_day":{"utilization":68.0,"resets_at":"2026-12-10T00:00:00Z"}}`))
+		default:
+			w.WriteHeader(http.StatusUnauthorized)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	designDir := filepath.Join(t.TempDir(), "claude-design")
+	if err := os.MkdirAll(designDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(designDir, ".credentials.json"), []byte(`{"claudeAiOauth":{"accessToken":"`+tokenB+`"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	scriptPath := filepath.Join(t.TempDir(), "fake-claude.sh")
+	script := "#!/bin/sh\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"status\" ]; then\n  if [ -n \"$CLAUDE_CODE_OAUTH_TOKEN\" ]; then\n    printf '{\"loggedIn\":true,\"authMethod\":\"oauth_token\",\"email\":\"account-a@example.com\"}'\n  elif [ \"$CLAUDE_CONFIG_DIR\" = \"" + designDir + "\" ]; then\n    printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"design-b@example.com\",\"configDirectory\":\"%s\"}' \"$CLAUDE_CONFIG_DIR\"\n  else\n    printf '{\"loggedIn\":false}'\n  fi\n  exit 0\nfi\nexit 1\n"
+	if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name      string
+		command   string
+		wantEmail string
+		wantFive  float64
+		wantSeven float64
+	}{
+		{
+			name:      "inherited token profile",
+			command:   scriptPath,
+			wantEmail: "account-a@example.com",
+			wantFive:  12.0,
+			wantSeven: 22.0,
+		},
+		{
+			name:      "unset inherited token and select design config dir",
+			command:   "unset CLAUDE_CODE_OAUTH_TOKEN; CLAUDE_CONFIG_DIR=" + designDir + " " + scriptPath,
+			wantEmail: "design-b@example.com",
+			wantFive:  44.0,
+			wantSeven: 68.0,
+		},
+		{
+			name:      "env -u inherited token and select design config dir",
+			command:   "env -u CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CONFIG_DIR=" + designDir + " " + scriptPath,
+			wantEmail: "design-b@example.com",
+			wantFive:  44.0,
+			wantSeven: 68.0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			backend, err := NewAgentBackend(Options{
+				Command: tc.command,
+				CommandFactoryWithArgs: func(ctx context.Context, args []string) *exec.Cmd {
+					return commandshell.CommandWithArgs(ctx, tc.command, "", args)
+				},
+				ConfigDir:      ConfigDirFromCommand(tc.command),
+				UsageEndpoint:  server.URL,
+				HTTPClient:     server.Client(),
+				KeychainLookup: func(context.Context, string) string { return "" },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := backend.ProviderStatus(t.Context(), runner.AgentProcessRequest{})
+			if err != nil {
+				t.Fatalf("ProviderStatus() err = %v", err)
+			}
+			if got.Billing != "subscription" || got.AccountIdentity != tc.wantEmail {
+				t.Fatalf("status = %+v, want subscription %s", got, tc.wantEmail)
+			}
+			if got.RateLimits == nil || got.RateLimits.Primary == nil || got.RateLimits.Primary.PercentUsed == nil || *got.RateLimits.Primary.PercentUsed != tc.wantFive {
+				t.Fatalf("Primary = %+v, want five_hour %.0f%%", got.RateLimits, tc.wantFive)
+			}
+			if got.RateLimits.Secondary == nil || got.RateLimits.Secondary.PercentUsed == nil || *got.RateLimits.Secondary.PercentUsed != tc.wantSeven {
+				t.Fatalf("Secondary = %+v, want seven_day %.0f%%", got.RateLimits, tc.wantSeven)
+			}
+		})
 	}
 }

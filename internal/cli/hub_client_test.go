@@ -1,16 +1,21 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/claudecode"
+	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/hubclient"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
@@ -18,7 +23,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
-	"github.com/digitaldrywood/detent/internal/telemetry"
+	commandshell "github.com/digitaldrywood/detent/internal/shell"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -137,12 +142,30 @@ func TestNewHubSchedulingTokenRunnerProbesProviderStatusAndUsage(t *testing.T) {
 		t.Skip("shell script fixture requires POSIX sh")
 	}
 	t.Setenv("HUB_WORKER_TOKEN", "worker-token")
-	t.Setenv("HOME", t.TempDir())
 	t.Setenv("CLAUDE_CODE_OAUTH_TOKEN", "")
+
+	configDir := filepath.Join(t.TempDir(), "claude-config")
+	if err := os.MkdirAll(configDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const fixtureToken = "fixture-oauth-token"
+	if err := os.WriteFile(filepath.Join(configDir, ".credentials.json"), []byte(`{"claudeAiOauth":{"accessToken":"`+fixtureToken+`"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	usageServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+fixtureToken {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"five_hour":{"utilization":15.0},"seven_day":{"utilization":37.0,"resets_at":"2026-12-10T00:00:00Z"}}`))
+	}))
+	defer usageServer.Close()
 
 	workdir := t.TempDir()
 	scriptPath := filepath.Join(t.TempDir(), "fake-claude.sh")
-	script := "#!/bin/sh\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"status\" ]; then\n  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"apiKeySource\":\"none\",\"email\":\"token-runner@example.com\"}'\n  exit 0\nfi\nexit 1\n"
+	script := "#!/bin/sh\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"status\" ]; then\n  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"apiKeySource\":\"none\",\"email\":\"token-runner@example.com\",\"configDirectory\":\"%s\"}' \"" + configDir + "\"\n  exit 0\nfi\nexit 1\n"
 	if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -152,6 +175,7 @@ func TestNewHubSchedulingTokenRunnerProbesProviderStatusAndUsage(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	var reportsMu sync.Mutex
 	var gotReports []providercapacity.Report
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -171,7 +195,9 @@ func TestNewHubSchedulingTokenRunnerProbesProviderStatusAndUsage(t *testing.T) {
 			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 				t.Errorf("decode heartbeat: %v", err)
 			}
+			reportsMu.Lock()
 			gotReports = payload.ProviderReports
+			reportsMu.Unlock()
 			_, _ = w.Write([]byte(`{}`))
 		default:
 			_, _ = w.Write([]byte(`{}`))
@@ -179,13 +205,29 @@ func TestNewHubSchedulingTokenRunnerProbesProviderStatusAndUsage(t *testing.T) {
 	}))
 	defer server.Close()
 
-	usage := &runner.ProviderUsage{}
-	now := time.Now().UTC().Truncate(time.Second)
-	pct := 37.0
-	usage.Observe("claude", &telemetry.RateLimits{
-		Secondary: &telemetry.RateLimitBucket{WindowKind: "seven_day", PercentUsed: &pct, ObservedAt: &now},
+	probeStarted := make(chan struct{})
+	releaseProbe := make(chan struct{})
+	probeDone := make(chan struct{})
+	var startOnce, releaseOnce, doneOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseProbe) }) }
+	t.Cleanup(func() {
+		release()
+		select {
+		case <-probeStarted:
+			<-probeDone
+		default:
+		}
 	})
 
+	var clockMu sync.Mutex
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+
+	usage := &runner.ProviderUsage{}
 	cfg := globalconfig.Config{
 		Client: globalconfig.HubClient{
 			URL:              server.URL,
@@ -200,22 +242,74 @@ func TestNewHubSchedulingTokenRunnerProbesProviderStatusAndUsage(t *testing.T) {
 	source, err := newHubScheduling(t.Context(), cfg, "test", hubSchedulingOptions{
 		workspaceSupport: testWorkspaceSupport,
 		providerUsage:    usage,
+		now:              nowFn,
+		providerStatus: func(ctx context.Context, backendCfg workflowconfig.AgentBackend) (runner.AgentProviderStatus, error) {
+			startOnce.Do(func() { close(probeStarted) })
+			defer doneOnce.Do(func() { close(probeDone) })
+			select {
+			case <-releaseProbe:
+			case <-ctx.Done():
+				return runner.AgentProviderStatus{Billing: "unknown"}, ctx.Err()
+			}
+			backend, err := claudecode.NewAgentBackend(claudecode.Options{
+				Command: backendCfg.Command,
+				CommandFactoryWithArgs: func(ctx context.Context, args []string) *exec.Cmd {
+					return commandshell.CommandWithArgs(ctx, backendCfg.Command, "", args)
+				},
+				ConfigDir:      claudecode.ConfigDirFromCommand(backendCfg.Command),
+				UsageEndpoint:  usageServer.URL,
+				HTTPClient:     usageServer.Client(),
+				KeychainLookup: func(context.Context, string) string { return "" },
+			})
+			if err != nil {
+				return runner.AgentProviderStatus{Billing: "unknown"}, err
+			}
+			return backend.ProviderStatus(ctx, runner.AgentProcessRequest{})
+		},
 	})
 	if err != nil {
 		t.Fatalf("newHubScheduling() error = %v", err)
 	}
 	scheduler := source.(*hubclient.Scheduler)
 	if err := scheduler.Heartbeat(t.Context()); err != nil {
-		t.Fatalf("Heartbeat() error = %v", err)
+		t.Fatalf("first Heartbeat() error = %v", err)
 	}
-	if len(gotReports) != 1 {
-		t.Fatalf("provider_reports = %+v, want 1 report", gotReports)
+	<-probeStarted
+	select {
+	case <-probeDone:
+		t.Fatal("probe finished before gate was released")
+	default:
 	}
-	report := gotReports[0]
+
+	release()
+	<-probeDone
+	clockMu.Lock()
+	now = now.Add(35 * time.Second)
+	clockMu.Unlock()
+
+	if err := scheduler.Heartbeat(t.Context()); err != nil {
+		t.Fatalf("second Heartbeat() error = %v", err)
+	}
+	reportsMu.Lock()
+	reports := append([]providercapacity.Report(nil), gotReports...)
+	reportsMu.Unlock()
+	if len(reports) != 1 {
+		t.Fatalf("provider_reports = %+v, want 1 report", reports)
+	}
+	report := reports[0]
 	if report.Backend != "claude" || report.Billing != "subscription" || report.AccountIdentity != "token-runner@example.com" {
 		t.Fatalf("report = %+v, want claude subscription token-runner@example.com", report)
 	}
-	if len(report.UsageWindows) != 1 || report.UsageWindows[0].Kind != "seven_day" || report.UsageWindows[0].PercentUsed == nil || *report.UsageWindows[0].PercentUsed != 37 {
+	if len(report.UsageWindows) != 2 {
+		t.Fatalf("UsageWindows = %+v, want 2 usage windows from isolated usage server", report.UsageWindows)
+	}
+	foundSevenDay := false
+	for _, w := range report.UsageWindows {
+		if w.Kind == "seven_day" && w.PercentUsed != nil && *w.PercentUsed == 37 {
+			foundSevenDay = true
+		}
+	}
+	if !foundSevenDay {
 		t.Fatalf("UsageWindows = %+v, want seven_day 37%%", report.UsageWindows)
 	}
 }

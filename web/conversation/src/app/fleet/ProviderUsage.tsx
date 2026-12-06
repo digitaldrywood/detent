@@ -33,8 +33,22 @@ function countdown(iso: string, current: number): string {
 const WINDOW_ORDER = ["five_hour", "weekly", "seven_day"];
 const WINDOW_LABELS: Record<string, string> = { five_hour: "5-hour", weekly: "Weekly", seven_day: "Seven day" };
 
+export function expandProviderCapacities(capacities: readonly ProviderCapacity[]): readonly ProviderCapacity[] {
+  return capacities.flatMap((capacity) => {
+    if (!capacity.profiles?.length) return [capacity];
+    return capacity.profiles.map((profile) => ({
+      ...capacity,
+      billing: profile.billing ?? capacity.billing,
+      account_identity: profile.account_identity,
+      usage_windows: profile.usage_windows,
+      profiles: undefined,
+    }));
+  });
+}
+
 export function usageWindowKinds(capacities: readonly ProviderCapacity[]): string[] {
-  const kinds = new Set(capacities.filter((capacity) => capacity.billing !== "api_key").flatMap((capacity) => capacity.usage_windows?.map((window) => window.kind) ?? []));
+  const expanded = expandProviderCapacities(capacities);
+  const kinds = new Set(expanded.filter((capacity) => capacity.billing !== "api_key").flatMap((capacity) => capacity.usage_windows?.map((window) => window.kind) ?? []));
   const rank = (kind: string) => { const index = WINDOW_ORDER.indexOf(kind); return index === -1 ? WINDOW_ORDER.length : index; };
   return [...kinds].sort((left, right) => rank(left) - rank(right) || left.localeCompare(right));
 }

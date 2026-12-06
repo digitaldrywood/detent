@@ -564,18 +564,43 @@ func TestRunnerProviderMultiProjectAntigravity(t *testing.T) {
 		}
 		return globalconfig.Project{ID: name, Workflow: path}
 	}
+	homeB := t.TempDir()
 	projectA := writeWorkflow("project-a", "---\nagents:\n  backends:\n    - id: antigravity\n      kind: antigravity\n      protocol: stream-json\n      command: agy\n  routes:\n    - name: default\n      default: true\n      backend: antigravity\n      model: gemini-4-neon-high\n---\nWork on the issue.\n")
-	projectB := writeWorkflow("project-b", "---\nagents:\n  backends:\n    - id: antigravity\n      kind: antigravity\n      command: agy\n      provider: google\n      options:\n        home: "+t.TempDir()+"\n        effort: medium\n  routes:\n    - name: default\n      default: true\n      backend: antigravity\n      model: gemini-4-neon-medium\n---\nWork on the issue.\n")
+	projectB := writeWorkflow("project-b", "---\nagents:\n  backends:\n    - id: antigravity\n      kind: antigravity\n      command: agy\n      provider: google\n      options:\n        home: "+homeB+"\n        effort: medium\n  routes:\n    - name: default\n      default: true\n      backend: antigravity\n      model: gemini-4-neon-medium\n---\nWork on the issue.\n")
 
 	cfg := globalconfig.Config{
 		Client:   globalconfig.HubClient{IdentityFile: "enrolled"},
 		Projects: []globalconfig.Project{projectA, projectB},
 	}
 	projects := &runnerProjects{cfg: cfg, runtime: func() globalconfig.Config { return cfg }}
-	now := time.Now().UTC()
+	now := time.Now().UTC().Truncate(time.Second)
+	pctA, pctB := 25.0, 75.0
+	var probedHomes []string
+	var probeMu sync.Mutex
 	source := runnerProviderReports(t.Context(), projects.providerConfiguration, "runner", func() time.Time { return now }, func(_ context.Context, _ workflowconfig.AgentBackend) ([]runner.AgentModel, error) {
 		return nil, nil
-	}, nil)
+	}, func(_ context.Context, backend workflowconfig.AgentBackend) (runner.AgentProviderStatus, error) {
+		identity := workflowconfig.ProviderIdentity(backend)
+		probeMu.Lock()
+		probedHomes = append(probedHomes, identity)
+		probeMu.Unlock()
+		if backend.Provider == "google" {
+			return runner.AgentProviderStatus{
+				Billing:         "subscription",
+				AccountIdentity: "bob@example.com",
+				RateLimits: &telemetry.RateLimits{
+					Secondary: &telemetry.RateLimitBucket{WindowKind: "seven_day", PercentUsed: &pctB, ObservedAt: &now},
+				},
+			}, nil
+		}
+		return runner.AgentProviderStatus{
+			Billing:         "subscription",
+			AccountIdentity: "alice@example.com",
+			RateLimits: &telemetry.RateLimits{
+				Secondary: &telemetry.RateLimitBucket{WindowKind: "seven_day", PercentUsed: &pctA, ObservedAt: &now},
+			},
+		}, nil
+	})
 
 	reports, err := source()
 	if err != nil {
@@ -583,6 +608,21 @@ func TestRunnerProviderMultiProjectAntigravity(t *testing.T) {
 	}
 	if len(reports) != 1 || reports[0].Backend != "antigravity" || len(reports[0].LocalBackends) != 2 {
 		t.Fatalf("reports = %+v, want 1 antigravity report with 2 local identities", reports)
+	}
+	if len(probedHomes) != 2 {
+		t.Fatalf("probedHomes = %v, want both project profiles probed", probedHomes)
+	}
+	if reports[0].AccountIdentity != "" || len(reports[0].UsageWindows) != 0 {
+		t.Fatalf("merged report should not conflate distinct profiles at top level: %+v", reports[0])
+	}
+	if len(reports[0].Profiles) != 2 {
+		t.Fatalf("Profiles = %+v, want 2 profile observations", reports[0].Profiles)
+	}
+	if reports[0].Profiles[0].AccountIdentity != "alice@example.com" || len(reports[0].Profiles[0].UsageWindows) != 1 || *reports[0].Profiles[0].UsageWindows[0].PercentUsed != 25 {
+		t.Fatalf("Profiles[0] = %+v, want alice@example.com 25%%", reports[0].Profiles[0])
+	}
+	if reports[0].Profiles[1].AccountIdentity != "bob@example.com" || len(reports[0].Profiles[1].UsageWindows) != 1 || *reports[0].Profiles[1].UsageWindows[0].PercentUsed != 75 {
+		t.Fatalf("Profiles[1] = %+v, want bob@example.com 75%%", reports[0].Profiles[1])
 	}
 	if err := providercapacity.Validate(reports); err != nil {
 		t.Fatalf("providercapacity.Validate() = %v", err)

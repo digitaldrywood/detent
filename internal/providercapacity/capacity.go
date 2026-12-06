@@ -57,8 +57,15 @@ type ModelDetail struct {
 }
 
 const MaxUsageWindows = 8
+const MaxProfiles = 16
 const MaxAccountIdentityLength = 128
 const AccountIdentityUnauthenticated = "unauthenticated"
+
+type ProfileStatus struct {
+	Billing         string        `json:"billing,omitempty"`
+	AccountIdentity string        `json:"account_identity,omitempty"`
+	UsageWindows    []UsageWindow `json:"usage_windows,omitempty"`
+}
 
 type UsageWindow struct {
 	Kind        string    `json:"kind"`
@@ -72,14 +79,18 @@ func ValidUsageKind(kind string) bool {
 }
 
 type LocalBackend struct {
-	Identity string
-	Models   []string
+	Identity        string
+	Models          []string
+	Billing         string
+	AccountIdentity string
+	UsageWindows    []UsageWindow
 }
 
 type Report struct {
-	LocalBackends      []LocalBackend `json:"-"`
-	Billing            string         `json:"billing,omitempty"`
-	UsageWindows       []UsageWindow  `json:"usage_windows,omitempty"`
+	LocalBackends      []LocalBackend  `json:"-"`
+	Billing            string          `json:"billing,omitempty"`
+	UsageWindows       []UsageWindow   `json:"usage_windows,omitempty"`
+	Profiles           []ProfileStatus `json:"profiles,omitempty"`
 	Provider           string         `json:"provider"`
 	Backend            string         `json:"backend"`
 	AccountAlias       string         `json:"account_alias"`
@@ -141,6 +152,9 @@ func Validate(reports []Report) error {
 			return errors.New("provider account identity must be a bounded non-secret identifier")
 		}
 		if err := validateUsageWindows(r.UsageWindows); err != nil {
+			return err
+		}
+		if err := validateProfiles(r.Profiles); err != nil {
 			return err
 		}
 		if err := validateModelDetails(r); err != nil {
@@ -270,6 +284,24 @@ func validateUsageWindows(windows []UsageWindow) error {
 		}
 		if window.ObservedAt.IsZero() && (window.PercentUsed != nil || !window.ResetAt.IsZero()) || !window.ResetAt.IsZero() && !window.ResetAt.After(window.ObservedAt) {
 			return errors.New("provider usage values need an observation time and a later reset")
+		}
+	}
+	return nil
+}
+
+func validateProfiles(profiles []ProfileStatus) error {
+	if len(profiles) > MaxProfiles {
+		return errors.New("provider profiles are limited to 16")
+	}
+	for _, profile := range profiles {
+		if !ValidBilling(profile.Billing) {
+			return errors.New("provider billing must be subscription, api_key or unknown")
+		}
+		if !ValidAccountIdentity(profile.AccountIdentity) {
+			return errors.New("provider account identity must be a bounded non-secret identifier")
+		}
+		if err := validateUsageWindows(profile.UsageWindows); err != nil {
+			return err
 		}
 	}
 	return nil

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	githubconnector "github.com/digitaldrywood/detent/internal/connector/github"
 	"github.com/digitaldrywood/detent/internal/hubclient"
@@ -37,6 +38,8 @@ type hubSchedulingOptions struct {
 	releasedStopped           func(context.Context, tracker.NativeWorkItemID, tracker.NativeAttempt) (bool, error)
 	retireReleasedScratch     func(context.Context, workspace.AttemptWorkspace, string) (bool, error)
 	providerUsage             *runner.ProviderUsage
+	providerStatus            func(context.Context, workflowconfig.AgentBackend) (runner.AgentProviderStatus, error)
+	now                       func() time.Time
 	applyProjects             func(context.Context, globalconfig.Config) error
 	setupStore                store.ProjectRunnerSetupStore
 	logger                    *slog.Logger
@@ -123,7 +126,18 @@ func newHubScheduling(ctx context.Context, cfg globalconfig.Config, version stri
 	var providerReports func() ([]providercapacity.Report, error)
 	account := firstNonBlankString(cfg.InstanceName, cfg.Global.Identity.Name, machineID)
 	if clientConfig.ProviderCapacityFile != "" || clientConfig.IdentityFile != "" || (len(nativeProjects) > 0 && len(checkouts) > 0) {
-		providerReports = runnerProviderReports(ctx, projects.providerConfiguration, account, time.Now, runnerProviderModels, runnerProviderStatus, usage)
+		if usage == nil {
+			usage = &runner.ProviderUsage{}
+		}
+		statusProbe := setupOptions.providerStatus
+		if statusProbe == nil {
+			statusProbe = runnerProviderStatus
+		}
+		nowFn := setupOptions.now
+		if nowFn == nil {
+			nowFn = time.Now
+		}
+		providerReports = runnerProviderReports(ctx, projects.providerConfiguration, account, nowFn, runnerProviderModels, statusProbe, usage)
 	}
 	prepareProject := projects.prepare
 	setupResults := make(map[string]string, len(checkouts))
@@ -239,6 +253,7 @@ func newHubScheduling(ctx context.Context, cfg globalconfig.Config, version stri
 		},
 		HeartbeatInterval: min(clientConfig.HeartbeatInterval(), providercapacity.MaxAge/2),
 		LeaseTTL:          clientConfig.LeaseTTL(),
+		Now:               setupOptions.now,
 	})
 	if err != nil {
 		return nil, err
