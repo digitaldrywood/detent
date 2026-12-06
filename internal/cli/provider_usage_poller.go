@@ -2,8 +2,9 @@ package cli
 
 import (
 	"context"
+	"crypto/rand"
 	"log/slog"
-	"math/rand/v2"
+	"math/big"
 	"time"
 
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
@@ -108,5 +109,9 @@ func jitterProviderPollInterval(base time.Duration) time.Duration {
 	if spread <= 0 {
 		return base
 	}
-	return base - spread + rand.N(2*spread)
+	offset, err := rand.Int(rand.Reader, big.NewInt(int64(2*spread)))
+	if err != nil {
+		return base
+	}
+	return base - spread + time.Duration(offset.Int64())
 }
