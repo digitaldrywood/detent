@@ -8,6 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/conversation"
 	"github.com/digitaldrywood/detent/internal/hubserver/artifactstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/conversationstore"
@@ -277,11 +278,25 @@ func ReleaseConversationPublicationOwner(ctx context.Context, tx pgcore.Transact
 	return pgcore.MapError(ctx, err)
 }
 
+func FindConversationAttachmentArchive(ctx context.Context, tx pgcore.Transaction, ref attachment.ArchiveReference) (attachment.ArchiveReference, bool, error) {
+	var found attachment.ArchiveReference
+	err := tx.DB.QueryRow(ctx, `SELECT object_key,sha256,compressed_size,uncompressed_size,codec,schema_version,kind,retention,binding_id,customer_owned FROM archive_objects WHERE organization_id=$1 AND sha256=$2 AND compressed_size=$3 AND uncompressed_size=$4 AND codec=$5 AND schema_version=$6 AND kind=$7 AND retention=$8 AND binding_id=$9 AND customer_owned=$10 ORDER BY created_at,id LIMIT 1`,
+		tx.Organization, ref.SHA256, ref.CompressedSize, ref.UncompressedSize, ref.Codec, ref.SchemaVersion, ref.Kind, ref.Retention, ref.BindingID, ref.CustomerOwned).Scan(
+		&found.Key, &found.SHA256, &found.CompressedSize, &found.UncompressedSize, &found.Codec, &found.SchemaVersion, &found.Kind, &found.Retention, &found.BindingID, &found.CustomerOwned)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return attachment.ArchiveReference{}, false, nil
+	}
+	if err != nil {
+		return attachment.ArchiveReference{}, false, pgcore.MapError(ctx, err)
+	}
+	return found, true, nil
+}
+
 func ExpiredConversationPublicationOwners(ctx context.Context, tx pgcore.Transaction, cutoff time.Time, limit int) ([]artifactstore.ArchiveOwner, error) {
 	if cutoff.IsZero() || limit < 1 || limit > corestore.MaxPageSize {
 		return nil, corestore.ErrInvalidPage
 	}
-	rows, err := tx.DB.Query(ctx, `SELECT organization_id,archive_id,owner_kind,owner_id,created_at FROM archive_object_owners WHERE organization_id=$1 AND owner_kind='conversation-publication' AND created_at<=$2 ORDER BY created_at,archive_id,owner_id LIMIT $3`, tx.Organization, cutoff, limit)
+	rows, err := tx.DB.Query(ctx, `SELECT organization_id,archive_id,owner_kind,owner_id,created_at FROM archive_object_owners WHERE organization_id=$1 AND owner_kind IN ('conversation-publication','conversation-upload') AND created_at<=$2 ORDER BY created_at,archive_id,owner_id LIMIT $3`, tx.Organization, cutoff, limit)
 	if err != nil {
 		return nil, pgcore.MapError(ctx, err)
 	}
