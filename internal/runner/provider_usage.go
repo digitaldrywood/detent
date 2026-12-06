@@ -145,7 +145,7 @@ func (u *ProviderUsage) RefreshCapacityAsync(ctx context.Context, cfg config.Age
 	if !ok {
 		return false
 	}
-	provider := configuredCapacityScope(agentselect.RouteSelection{BackendID: cfg.ID}, cfg, agentidentity.Identity{}).Provider
+	provider := configuredCapacityScope(RouteSelection{BackendID: cfg.ID}, cfg, agentidentity.Identity{}).Provider
 	if cfg.Kind == config.AgentBackendCodex && provider != "" && provider != "openai" {
 		return false
 	}
@@ -220,7 +220,7 @@ func supportsCapacityRead(cfg config.AgentBackend, backend AgentBackend) bool {
 	if _, ok := backend.(AgentCapacityReader); !ok {
 		return false
 	}
-	provider := configuredCapacityScope(agentselect.RouteSelection{BackendID: cfg.ID}, cfg, agentidentity.Identity{}).Provider
+	provider := configuredCapacityScope(RouteSelection{BackendID: cfg.ID}, cfg, agentidentity.Identity{}).Provider
 	return cfg.Kind != config.AgentBackendCodex || provider == "" || provider == "openai"
 }
 
@@ -243,7 +243,7 @@ func (u *ProviderUsage) RefreshAccountAsync(ctx context.Context, cfg config.Agen
 	if !hasAccount && !hasBilling {
 		return false
 	}
-	provider := configuredCapacityScope(agentselect.RouteSelection{BackendID: cfg.ID}, cfg, agentidentity.Identity{}).Provider
+	provider := configuredCapacityScope(RouteSelection{BackendID: cfg.ID}, cfg, agentidentity.Identity{}).Provider
 	key := capacityReadKey{backendKind: cfg.Kind, provider: provider, account: "backend:" + cfg.ID}
 	u.capacityMu.Lock()
 	if err := ctx.Err(); err != nil {
