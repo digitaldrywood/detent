@@ -97,7 +97,7 @@ func (s *Scheduler) EnrolledUpdate(ctx context.Context, running runnerauth.Build
 	retry := observed.Receipt != nil && observed.Receipt.Request == *request && observed.Receipt.FailureReason != "" && observed.Receipt.FailureReason != enrolledTargetRefusal && (observed.Receipt.Status == "refused" || observed.Receipt.Status == "uncertain")
 	alreadyRunning := observed.Supported && request.Service == observed.Service && request.Release && observed.Running.VerifiedRelease && strings.TrimPrefix(request.Version, "v") == strings.TrimPrefix(observed.Running.Version, "v") && !s.hasPendingTarget(request.Version, observed.Running, installed)
 	if observed.Receipt != nil && observed.Receipt.Request.ID == request.ID {
-		if observed.Supported && observed.Receipt.Request == *request && observed.Receipt.ExecutionReady() && !running.VerifiedRelease && running.Source == "release" && strings.TrimPrefix(request.Version, "v") == strings.TrimPrefix(running.Version, "v") && s.cfg.ReserveIdle != nil {
+		if observed.Supported && observed.Receipt.Request == *request && observed.Receipt.ExecutionReady() && !observed.Running.VerifiedRelease && running.Source == "release" && strings.TrimPrefix(request.Version, "v") == strings.TrimPrefix(running.Version, "v") && s.cfg.ReserveIdle != nil {
 			releaseIdle, idle := s.cfg.ReserveIdle(ctx)
 			if idle {
 				return s.applyEnrolledRequestLocked(ctx, running, observed.Receipt, releaseIdle)
@@ -130,7 +130,15 @@ func (s *Scheduler) EnrolledUpdate(ctx context.Context, running runnerauth.Build
 			Running:           &witnessed,
 			ObservedAt:        s.cfg.Now().UTC(),
 		}
-		s.setEnrolledReceipt(receipt)
+		s.mu.Lock()
+		if !running.VerifiedRelease && applied.VerifiedRelease {
+			verified := applied
+			s.verifiedRunning = &verified
+		}
+		copied := cloneEnrolledReceipt(receipt)
+		copied.RetainPreviousFailure(s.enrolledReceipt)
+		s.enrolledReceipt = copied
+		s.mu.Unlock()
 		if s.persistCurrentState() != nil {
 			return nil
 		}
@@ -229,6 +237,11 @@ func (s *Scheduler) enrolledObservation(running runnerauth.BuildEvidence) *runne
 	status := s.Status()
 	s.mu.RLock()
 	receipt := cloneEnrolledReceipt(s.enrolledReceipt)
+	var verifiedRunning *runnerauth.BuildEvidence
+	if s.verifiedRunning != nil {
+		verified := *s.verifiedRunning
+		verifiedRunning = &verified
+	}
 	valid := s.enrolledStateValid
 	discovery := s.enrolledDiscovery
 	s.mu.RUnlock()
@@ -236,8 +249,9 @@ func (s *Scheduler) enrolledObservation(running runnerauth.BuildEvidence) *runne
 	running.ObservedAt = now
 	if !valid {
 		receipt = nil
+		verifiedRunning = nil
 	}
-	if receipt != nil && receipt.AdvancedFollowHubRelease() && running.Matches(*receipt.Applied) {
+	if (receipt != nil && receipt.AdvancedFollowHubRelease() && running.Matches(*receipt.Applied)) || (verifiedRunning != nil && verifiedRunning.VerifiedRelease && running.Matches(*verifiedRunning)) {
 		running.VerifiedRelease = true
 		running.Source = "release"
 	}

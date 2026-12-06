@@ -71,6 +71,7 @@ func (s *Scheduler) WorkerArtifacts() *WorkerArtifacts { return s.cfg.WorkerArti
 type Scheduler struct {
 	controlRestart     *controlRestart
 	enrolledReceipt    *runnerauth.UpdateReceipt
+	verifiedRunning    *runnerauth.BuildEvidence
 	enrolledStateValid bool
 	enrolledDiscovery  string
 	cfg                SchedulerConfig
@@ -294,6 +295,10 @@ func (s *Scheduler) verifyEnrolledStateLocked(ctx context.Context) error {
 		}
 		s.mu.Lock()
 		s.enrolledStateValid = true
+		if receipt.Applied != nil {
+			verified := *receipt.Applied
+			s.verifiedRunning = &verified
+		}
 		s.mu.Unlock()
 	}
 	return nil
