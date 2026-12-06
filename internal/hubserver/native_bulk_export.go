@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"slices"
@@ -72,7 +73,21 @@ func (s *Service) readBulkExport(ctx context.Context, scope hubscope.NativeScope
 		}
 	}
 	filter := corestore.WorkItemExportSelection{ProjectID: scope.Project, States: selection.States, Labels: selection.Labels, Archived: selection.Archived, Terminal: selection.Terminal, Reporter: selection.Reporter, PrincipalID: scope.Actor().PrincipalID}
-	size := 8192
+	probeCursor := cursor
+	probeCursor.After = strconv.FormatInt(math.MaxInt64, 10)
+	probeNextCursor, err := encodeNativeCursor(probeCursor, key)
+	if err != nil {
+		return page, err
+	}
+	truncatedEnvelopeBytes, err := bulkExportPageEnvelopeBytes(page, probeNextCursor)
+	if err != nil {
+		return page, err
+	}
+	finalEnvelopeBytes, err := bulkExportPageEnvelopeBytes(page, "")
+	if err != nil {
+		return page, err
+	}
+	size := truncatedEnvelopeBytes
 	for len(page.Items) < limit {
 		filter.IncludeTotal = len(page.Items) == 0
 		batchSize := min(corestore.MaxPageSize-1, limit-len(page.Items))
@@ -113,7 +128,12 @@ func (s *Service) readBulkExport(ctx context.Context, scope hubscope.NativeScope
 			if err != nil {
 				return page, bulkExportItemFailure(item, "read issue", err)
 			}
-			exported, step, err := s.readBulkExportItem(ctx, scope, issue, "", "")
+			itemEnvelope := truncatedEnvelopeBytes
+			if len(page.Items) == 0 && len(rows) == 1 {
+				itemEnvelope = finalEnvelopeBytes
+				size = finalEnvelopeBytes
+			}
+			exported, step, err := s.readBulkExportItem(ctx, scope, issue, "", "", itemEnvelope)
 			if err != nil {
 				var tooLarge *operatortool.ResultTooLargeError
 				if errors.As(err, &tooLarge) {
@@ -131,13 +151,17 @@ func (s *Service) readBulkExport(ctx context.Context, scope hubscope.NativeScope
 			if err != nil {
 				return page, bulkExportItemFailure(item, "encode item", err)
 			}
-			if size+len(raw)+1 > operatortool.WorkBulkExportMaxBytes {
+			itemBytes := len(raw) + bulkExportItemFinalizeHeadroom
+			if len(page.Items) > 0 {
+				itemBytes++
+			}
+			if size+itemBytes > operatortool.WorkBulkExportMaxBytes {
 				if len(page.Items) == 0 {
-					return page, bulkExportItemFailure(item, "encode item", &operatortool.ResultTooLargeError{SizeBytes: size + len(raw), LimitBytes: operatortool.WorkBulkExportMaxBytes})
+					return page, bulkExportItemFailure(item, "encode item", &operatortool.ResultTooLargeError{SizeBytes: size + itemBytes, LimitBytes: operatortool.WorkBulkExportMaxBytes})
 				}
 				break
 			}
-			size += len(raw) + 1
+			size += itemBytes
 			page.Items = append(page.Items, exported)
 			after = row.Number
 			cursor.After = strconv.FormatInt(after, 10)
@@ -170,7 +194,11 @@ func (s *Service) readBulkExportCommentContinuation(ctx context.Context, scope h
 	if err != nil {
 		return page, bulkExportItemFailure(item, "read issue", err)
 	}
-	exported, step, err := s.readBulkExportItem(ctx, scope, issue, startCursor, direction)
+	envelopeBytes, err := bulkExportPageEnvelopeBytes(page, "")
+	if err != nil {
+		return page, err
+	}
+	exported, step, err := s.readBulkExportItem(ctx, scope, issue, startCursor, direction, envelopeBytes)
 	if err != nil {
 		var tooLarge *operatortool.ResultTooLargeError
 		if errors.As(err, &tooLarge) {
@@ -185,8 +213,8 @@ func (s *Service) readBulkExportCommentContinuation(ctx context.Context, scope h
 	if err != nil {
 		return page, bulkExportItemFailure(item, "encode item", err)
 	}
-	if 8192+len(raw)+1 > operatortool.WorkBulkExportMaxBytes {
-		return page, bulkExportItemFailure(item, "encode item", &operatortool.ResultTooLargeError{SizeBytes: 8192 + len(raw), LimitBytes: operatortool.WorkBulkExportMaxBytes})
+	if envelopeBytes+len(raw)+bulkExportItemFinalizeHeadroom > operatortool.WorkBulkExportMaxBytes {
+		return page, bulkExportItemFailure(item, "encode item", &operatortool.ResultTooLargeError{SizeBytes: envelopeBytes + len(raw) + bulkExportItemFinalizeHeadroom, LimitBytes: operatortool.WorkBulkExportMaxBytes})
 	}
 	page.Items = append(page.Items, exported)
 	page.Total = 1
@@ -220,14 +248,33 @@ func (s *Service) finalizeBulkExportPage(ctx context.Context, scope hubscope.Nat
 }
 
 const bulkExportMaxCommentPages = 2
+const bulkExportItemFinalizeHeadroom = 40
 
-func (s *Service) readBulkExportItem(ctx context.Context, scope hubscope.NativeScope, issue tracker.NativeIssue, startCursor, direction string) (operatortool.WorkBulkExportItem, string, error) {
+func bulkExportPageEnvelopeBytes(page operatortool.WorkBulkExportPage, nextCursor string) (int, error) {
+	envelope := operatortool.WorkBulkExportPage{
+		ProjectID:   page.ProjectID,
+		GeneratedAt: page.GeneratedAt,
+		Freshness:   page.Freshness,
+		Items:       []operatortool.WorkBulkExportItem{},
+		Total:       math.MaxInt64,
+		Truncated:   nextCursor != "",
+		NextCursor:  nextCursor,
+	}
+	raw, err := json.Marshal(envelope)
+	if err != nil {
+		return 0, err
+	}
+	return len(raw) + 1, nil
+}
+
+func (s *Service) readBulkExportItem(ctx context.Context, scope hubscope.NativeScope, issue tracker.NativeIssue, startCursor, direction string, envelopeBytes int) (operatortool.WorkBulkExportItem, string, error) {
 	exported := operatortool.WorkBulkExportItem{NativeIssue: s.nativeIssueResponse(issue), Comments: []tracker.NativeComment{}}
 	raw, err := json.Marshal(exported)
 	if err != nil {
 		return exported, "encode item", err
 	}
-	size := len(raw) + 8192
+	itemOverhead := envelopeBytes + bulkExportItemFinalizeHeadroom
+	size := len(raw) + itemOverhead
 	cursor := startCursor
 	for range bulkExportMaxCommentPages {
 		params := url.Values{"limit": {strconv.Itoa(corestore.MaxPageSize)}}
@@ -271,7 +318,7 @@ func (s *Service) readBulkExportItem(ctx context.Context, scope hubscope.NativeS
 				if err != nil {
 					return exported, "encode item", err
 				}
-				if 8192+len(encoded)+1 <= operatortool.WorkBulkExportMaxBytes {
+				if itemOverhead+len(encoded) <= operatortool.WorkBulkExportMaxBytes {
 					break
 				}
 				exported.Comments = exported.Comments[:len(exported.Comments)-1]

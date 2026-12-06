@@ -739,10 +739,6 @@ func TestPostgresBulkExportInitialByteExhaustion(t *testing.T) {
 		if len(baselinePage.Items) != 1 || len(baselinePage.Items[0].Comments) != 1 {
 			t.Fatalf("baseline export unexpected: items=%d", len(baselinePage.Items))
 		}
-		baselineRaw, err := json.Marshal(baselinePage.Items[0])
-		if err != nil {
-			t.Fatal(err)
-		}
 
 		createExact := f.request(t, owner, http.MethodPost, f.base+"/work-items", tracker.CreateIssue{
 			Mutation: tracker.Mutation{IdempotencyKey: "single-comment-boundary-exact"},
@@ -755,12 +751,14 @@ func TestPostgresBulkExportInitialByteExhaustion(t *testing.T) {
 		var exactIssue tracker.NativeIssue
 		decodeHubResponse(t, createExact, &exactIssue)
 
-		targetBodyLen := operatortool.WorkBulkExportMaxBytes - 512 - (8192 + len(baselineRaw) + 1)
+		targetBodyLen := operatortool.WorkBulkExportMaxBytes - baselineResp.Body.Len() - 900
 		if targetBodyLen <= 0 {
 			t.Fatalf("invalid target body length: %d", targetBodyLen)
 		}
 		exactBody := strings.Repeat("z", targetBodyLen)
+		trailingBody := strings.Repeat("k", 1<<10)
 		seedExportComment(t, repository, f.service, f.project, exactIssue.WorkItemID, 1, exactBody)
+		seedExportComment(t, repository, f.service, f.project, exactIssue.WorkItemID, 2, trailingBody)
 
 		exactResp := f.request(t, owner, http.MethodGet, f.base+"/work-items/export?label=boundary-single-exact", nil)
 		requireNativeStatus(t, exactResp, http.StatusOK)
@@ -773,8 +771,23 @@ func TestPostgresBulkExportInitialByteExhaustion(t *testing.T) {
 			t.Fatalf("boundary export items=%d want 1 for %s", len(exactPage.Items), exactIssue.WorkItemID)
 		}
 		got := exactPage.Items[0]
-		if len(got.Comments) != 1 || got.Comments[0].Body != exactBody || got.CommentsTruncated || got.CommentsNextCursor != "" {
+		if len(got.Comments) != 1 || got.Comments[0].Body != exactBody || !got.CommentsTruncated || got.CommentsNextCursor == "" {
 			t.Fatalf("boundary single comment unexpected: comments=%d bodyLen=%d want=%d truncated=%t cursor=%q", len(got.Comments), len(got.Comments[0].Body), len(exactBody), got.CommentsTruncated, got.CommentsNextCursor)
+		}
+
+		contResp := f.request(t, owner, http.MethodGet, f.base+"/work-items/export?cursor="+url.QueryEscape(got.CommentsNextCursor), nil)
+		requireNativeStatus(t, contResp, http.StatusOK)
+		if contResp.Body.Len() > operatortool.WorkBulkExportMaxBytes {
+			t.Fatalf("boundary continuation bytes=%d exceeded %d", contResp.Body.Len(), operatortool.WorkBulkExportMaxBytes)
+		}
+		var contPage operatortool.WorkBulkExportPage
+		decodeHubResponse(t, contResp, &contPage)
+		if len(contPage.Items) != 1 || contPage.Items[0].WorkItemID != exactIssue.WorkItemID {
+			t.Fatalf("boundary continuation items=%d want 1 for %s", len(contPage.Items), exactIssue.WorkItemID)
+		}
+		contItem := contPage.Items[0]
+		if len(contItem.Comments) != 1 || contItem.Comments[0].Body != trailingBody || contItem.CommentsTruncated || contItem.CommentsNextCursor != "" {
+			t.Fatalf("boundary continuation unexpected: comments=%d truncated=%t cursor=%q", len(contItem.Comments), contItem.CommentsTruncated, contItem.CommentsNextCursor)
 		}
 	})
 
@@ -797,10 +810,6 @@ func TestPostgresBulkExportInitialByteExhaustion(t *testing.T) {
 		requireNativeStatus(t, baselineResp, http.StatusOK)
 		var baselinePage operatortool.WorkBulkExportPage
 		decodeHubResponse(t, baselineResp, &baselinePage)
-		baselineRaw, err := json.Marshal(baselinePage.Items[0])
-		if err != nil {
-			t.Fatal(err)
-		}
 
 		createTrim := f.request(t, owner, http.MethodPost, f.base+"/work-items", tracker.CreateIssue{
 			Mutation: tracker.Mutation{IdempotencyKey: "truncated-metadata-exact"},
@@ -813,7 +822,7 @@ func TestPostgresBulkExportInitialByteExhaustion(t *testing.T) {
 		var trimIssue tracker.NativeIssue
 		decodeHubResponse(t, createTrim, &trimIssue)
 
-		secondLen := operatortool.WorkBulkExportMaxBytes - 64 - (8192 + len(baselineRaw) + 1)
+		secondLen := operatortool.WorkBulkExportMaxBytes - baselineResp.Body.Len() - 128
 		if secondLen <= 0 {
 			t.Fatalf("invalid second comment length: %d", secondLen)
 		}
