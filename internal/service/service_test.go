@@ -639,3 +639,55 @@ func TestWriteDefinitionRejectsNonRegularServiceLogs(t *testing.T) {
 		})
 	}
 }
+
+func TestSingleLinkInRoot(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	regularPath := filepath.Join(dir, "regular.log")
+	if err := os.WriteFile(regularPath, []byte("single"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linkedTarget := filepath.Join(dir, "target.log")
+	if err := os.WriteFile(linkedTarget, []byte("linked"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hardLinkPath := filepath.Join(dir, "hardlink.log")
+	if err := os.Link(linkedTarget, hardLinkPath); err != nil {
+		t.Fatal(err)
+	}
+	symlinkPath := filepath.Join(dir, "symlink.log")
+	if err := os.Symlink(regularPath, symlinkPath); err != nil {
+		t.Fatal(err)
+	}
+
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := root.Close(); err != nil {
+			t.Fatalf("close root: %v", err)
+		}
+	}()
+
+	cases := []struct {
+		name string
+		want bool
+	}{
+		{name: "regular.log", want: true},
+		{name: "hardlink.log", want: false},
+		{name: "target.log", want: false},
+		{name: "symlink.log", want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			info, err := root.Lstat(tc.name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := SingleLinkInRoot(root, tc.name, info); got != tc.want {
+				t.Fatalf("SingleLinkInRoot(%q) = %v, want %v", tc.name, got, tc.want)
+			}
+		})
+	}
+}

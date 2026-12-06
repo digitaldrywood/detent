@@ -22,3 +22,21 @@ func SingleLinkFile(file *os.File, info os.FileInfo) bool {
 	}
 	return handleInfo.NumberOfLinks == 1
 }
+
+func SingleLinkInRoot(root *os.Root, name string, info os.FileInfo) bool {
+	if root == nil || info == nil || !info.Mode().IsRegular() {
+		return false
+	}
+	file, err := root.Open(name)
+	if err != nil {
+		return false
+	}
+	defer func() {
+		_ = file.Close()
+	}()
+	opened, err := file.Stat()
+	if err != nil || !os.SameFile(opened, info) {
+		return false
+	}
+	return SingleLinkFile(file, opened)
+}

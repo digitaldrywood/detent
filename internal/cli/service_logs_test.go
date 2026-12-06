@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1518,6 +1519,128 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 		}
 		if probes != 2 {
 			t.Fatalf("second idle retain() probed %d backup slots, want 2 existing backups", probes)
+		}
+
+		maxRotation := logRotation{MaxSizeBytes: 16, MaxBackups: math.MaxInt}
+		if err := os.WriteFile(rotatedLogPath(errPath, 1), []byte(strings.Repeat("a", 32)+"OLD-BACKUP1-0016"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(rotatedLogPath(errPath, 50000), []byte(strings.Repeat("b", 32)+"SPARSE-50000-016"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := stream.WriteString(strings.Repeat("c", 32) + "ACTIVE-STREAM-16"); err != nil {
+			t.Fatal(err)
+		}
+		probes = 0
+		if err := log.retain(maxRotation); err != nil {
+			t.Fatalf("retain() with oversized active stream and MaxBackups=MaxInt error = %v", err)
+		}
+		if probes > 6 {
+			t.Fatalf("active rotation with MaxBackups=MaxInt probed %d slots, want <= 6", probes)
+		}
+		assertServiceLogText(t, errPath, "")
+		assertServiceLogText(t, rotatedLogPath(errPath, 1), "ACTIVE-STREAM-16")
+		assertServiceLogText(t, rotatedLogPath(errPath, 2), "OLD-BACKUP1-0016")
+		assertServiceLogText(t, rotatedLogPath(errPath, 50000), "SPARSE-50000-016")
+		assertServiceLogText(t, unrelated, "untouched")
+	})
+
+	t.Run("startup with oversized active stream and maximum backup limit", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			root := t.TempDir()
+			configPath := filepath.Join(root, "global.yaml")
+			_, errPath := service.LogPaths(service.Config{ConfigPath: configPath})
+			stream := openServiceLogFixture(t, errPath)
+			defer stream.Close()
+
+			if _, err := stream.WriteString(strings.Repeat("s", 48) + "STARTUP-TAIL-016"); err != nil {
+				t.Fatal(err)
+			}
+			stop := startServiceLogRetention(t.Context(), string(service.ManagerLaunchd), configPath, logRotation{MaxSizeBytes: 16, MaxBackups: math.MaxInt}, nil, stream)
+			defer stop()
+
+			assertServiceLogText(t, errPath, "")
+			assertServiceLogText(t, rotatedLogPath(errPath, 1), "STARTUP-TAIL-016")
+			if _, err := stream.WriteString("post-startup"); err != nil {
+				t.Fatal(err)
+			}
+			assertServiceLogText(t, errPath, "post-startup")
+		})
+	})
+
+	t.Run("oversized backup replaced before trim", func(t *testing.T) {
+		t.Parallel()
+		for _, withActiveRotate := range []bool{false, true} {
+			name := "direct"
+			if withActiveRotate {
+				name = "after slot shift"
+			}
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				root := t.TempDir()
+				configPath := filepath.Join(root, "global.yaml")
+				_, errPath := service.LogPaths(service.Config{ConfigPath: configPath})
+				stream := openServiceLogFixture(t, errPath)
+				defer stream.Close()
+
+				originalBody := strings.Repeat("o", 48) + "ORIGINAL-TAIL-16"
+				replacementBody := strings.Repeat("r", 48) + "REPLACE-TAIL-016"
+				backup1 := rotatedLogPath(errPath, 1)
+				if err := os.WriteFile(backup1, []byte(originalBody), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if withActiveRotate {
+					if _, err := stream.WriteString(strings.Repeat("a", 32) + "ACTIVE-ROTATE-16"); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				targetSlot := backup1
+				if withActiveRotate {
+					targetSlot = rotatedLogPath(errPath, 2)
+				}
+				targetBase := filepath.Base(targetSlot)
+				renamed := filepath.Join(filepath.Dir(errPath), "renamed-oversized.log")
+
+				probeCounts := map[string]int{}
+				replaced := false
+				log := serviceLog{
+					path:   errPath,
+					stream: stream,
+					onBackupProbe: func(probed string) {
+						probeCounts[probed]++
+						if replaced || probed != targetBase || probeCounts[probed] < 2 {
+							return
+						}
+						replaced = true
+						if err := os.Rename(targetSlot, renamed); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.WriteFile(targetSlot, []byte(replacementBody), 0o600); err != nil {
+							t.Fatal(err)
+						}
+					},
+				}
+				defer func() {
+					if err := log.close(); err != nil {
+						t.Fatalf("close serviceLog: %v", err)
+					}
+				}()
+
+				if err := log.retain(logRotation{MaxSizeBytes: 16, MaxBackups: 2}); err != nil {
+					t.Fatalf("retain() error = %v", err)
+				}
+				if !replaced {
+					t.Fatalf("expected replacement hook to fire for %s (probes: %v)", targetBase, probeCounts)
+				}
+				assertServiceLogText(t, renamed, originalBody)
+				assertServiceLogText(t, targetSlot, replacementBody)
+				if withActiveRotate {
+					assertServiceLogText(t, backup1, "ACTIVE-ROTATE-16")
+					assertServiceLogText(t, errPath, "")
+				}
+			})
 		}
 	})
 }
