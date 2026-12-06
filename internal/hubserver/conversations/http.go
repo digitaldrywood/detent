@@ -22,6 +22,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/conversationstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubauth"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/operatortool"
@@ -262,17 +263,26 @@ func (h *HTTP) StreamEvents(c echo.Context) error {
 		return h.deps.Error(c, err)
 	}
 	service := h.deps.Service()
+	server := h.server()
 	ctx := c.Request().Context()
 	var record ConversationRecord
 
-	record, err = h.server().ReadPGConversation(ctx, ScopeInput(scope), c.Param("conversation"))
+	record, err = server.ReadPGConversation(ctx, ScopeInput(scope), c.Param("conversation"))
 
 	if err != nil {
 		return h.deps.Error(c, err)
 	}
 	ctx = hubapi.ConnectionContext(ctx)
 	stream := NewConversationStream(c)
-	stream.Now = h.server().config().Now
+	var replayAuthority *replayEntryKeyAuthority
+	if scope.Credential.EntryKey != nil {
+		replayAuthority = &replayEntryKeyAuthority{refresh: func(ctx context.Context) (hubauth.Input, error) {
+			if err := h.deps.RefreshStream(ctx, c, &scope); err != nil {
+				return hubauth.Input{}, err
+			}
+			return ScopeInput(scope), nil
+		}}
+	}
 	if after > record.EventSeq {
 		return stream.Closed(ConversationClosedCursorExpired)
 	}
@@ -288,16 +298,21 @@ func (h *HTTP) StreamEvents(c echo.Context) error {
 		if _, bounded := ctx.Deadline(); !bounded {
 			poll, cancelPoll = context.WithTimeout(ctx, h.deps.RequestBudget)
 		}
-		if scope.Credential.EntryKey != nil {
-			stream.Authorize = func() error {
-				_, err := h.ReauthorizeStream(poll, c, &scope, record.ID)
-				return err
+		var authorized ConversationRecord
+		if replayAuthority == nil {
+			// The re-read proves the stream may continue: a settled conversation
+			// keeps streaming, only a revoked audience closes it.
+			authorized, err = h.ReauthorizeStream(poll, c, &scope, record.ID)
+		} else {
+			authorized, err = server.ReadPGConversation(poll, ScopeInput(scope), record.ID)
+			if err == nil && cursor >= authorized.EventSeq {
+				authorized, err = h.ReauthorizeStream(poll, c, &scope, record.ID)
+				if err == nil && cursor < authorized.EventSeq {
+					cancelPoll()
+					continue
+				}
 			}
 		}
-		// The re-read proves the stream may continue: a settled conversation
-		// keeps streaming, only a revoked audience closes it.
-		stream.NextAuthorization = stream.Now().Add(h.deps.StreamAuthorize())
-		authorized, err := h.ReauthorizeStream(poll, c, &scope, record.ID)
 		if err != nil {
 			cancelPoll()
 			reason := StreamCloseReason(err)
@@ -305,7 +320,7 @@ func (h *HTTP) StreamEvents(c echo.Context) error {
 			return stream.Closed(reason)
 		}
 
-		cursor, err = h.server().ReplayPGConversationEvents(poll, ScopeInput(scope), stream, record.ID, cursor, authorized.EventSeq)
+		cursor, err = server.replayPGConversationEvents(poll, ScopeInput(scope), stream, record.ID, cursor, authorized.EventSeq, replayAuthority)
 		cancelPoll()
 
 		if err != nil {
