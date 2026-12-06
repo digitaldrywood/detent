@@ -307,9 +307,12 @@ func NativeAttemptAuthorityProjection(attempt tracker.NativeAttempt) tracker.Nat
 		attempt.CompletionBody = ""
 		attempt.Unavailable = append(attempt.Unavailable, "completion_body")
 	}
-	if len(attempt.Evidence) > 0 {
+	if len(attempt.Evidence) > 0 || attempt.NextEvidenceAfter != "" {
 		attempt.Evidence = nil
-		attempt.Unavailable = append(attempt.Unavailable, "evidence")
+		attempt.NextEvidenceAfter = ""
+		if !slices.Contains(attempt.Unavailable, "evidence") {
+			attempt.Unavailable = append(attempt.Unavailable, "evidence")
+		}
 	}
 	if len(attempt.Steps) > 0 {
 		attempt.Steps = nil
