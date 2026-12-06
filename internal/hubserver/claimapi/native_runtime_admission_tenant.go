@@ -296,7 +296,7 @@ func (d AdmissionDeps) ReadRuntimeAdmissionTenant(ctx context.Context, scope hub
 		}
 	}
 	runners := d.RuntimeRunners(capacity, scope, now)
-	redactAccountLabels := scope.Credential.Hosted != nil && scope.Credential.HostedRole != "owner" && scope.Credential.HostedRole != "admin"
+	redactAccountLabels := !hubscope.CanViewProviderAccountLabels(scope.Credential)
 	for index, record := range records {
 		runner := runners[index]
 		providers := runner.ProviderCapacity

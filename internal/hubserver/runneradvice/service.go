@@ -108,7 +108,9 @@ func (s *Service) Read(ctx context.Context, scope hubauth.Input, resource, backe
 		return nil, err
 	}
 	providers := r.ProviderCapacity
-	if scope.Credential.Hosted != nil && scope.Credential.HostedRole != "owner" && scope.Credential.HostedRole != "admin" && len(providers) > 0 {
+	canViewAccountLabels := scope.Credential.Hosted != nil && (scope.Credential.HostedRole == "owner" || scope.Credential.HostedRole == "admin") ||
+		scope.Credential.Hosted == nil && scope.Credential.Runner.RunnerID == "" && scope.Credential.Scope == hubauth.Admin && !scope.Credential.NativeOnly
+	if !canViewAccountLabels && len(providers) > 0 {
 		providers = slices.Clone(providers)
 		for i := range providers {
 			providers[i].AccountLabel = ""

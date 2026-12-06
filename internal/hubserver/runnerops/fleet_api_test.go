@@ -7,6 +7,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/auth"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
@@ -177,7 +178,8 @@ func TestRedactProviderAccountLabelsByRole(t *testing.T) {
 		credential hubapi.APICredential
 		wantLabel  string
 	}{
-		{name: "local unhosted", credential: hubapi.APICredential{}, wantLabel: "operator@example.com"},
+		{name: "local admin", credential: hubapi.APICredential{Scope: hubapi.APIScopeAdmin}, wantLabel: "operator@example.com"},
+		{name: "runner worker key", credential: hubapi.APICredential{Scope: hubapi.APIScopeWorker, Runner: runnerauth.Identity{Binding: runnerauth.Binding{RunnerID: "runner_1"}}}, wantLabel: ""},
 		{name: "hosted owner", credential: hubapi.APICredential{Hosted: hosted, HostedRole: "owner"}, wantLabel: "operator@example.com"},
 		{name: "hosted admin", credential: hubapi.APICredential{Hosted: hosted, HostedRole: "admin"}, wantLabel: "operator@example.com"},
 		{name: "hosted member", credential: hubapi.APICredential{Hosted: hosted, HostedRole: "member"}, wantLabel: ""},
@@ -186,7 +188,7 @@ func TestRedactProviderAccountLabelsByRole(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			got := redactProviderAccountLabels(views, canViewProviderAccountLabels(tc.credential))
+			got := redactProviderAccountLabels(views, hubscope.CanViewProviderAccountLabels(tc.credential))
 			if len(got) != 1 || got[0].AccountLabel != tc.wantLabel {
 				t.Fatalf("AccountLabel = %q, want %q", got[0].AccountLabel, tc.wantLabel)
 			}

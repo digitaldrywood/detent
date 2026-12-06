@@ -227,7 +227,7 @@ func (s *Service) ReadHostedFleetSnapshotTenant(ctx context.Context, credential 
 			}
 		}
 		providerViews := tenantFleetProviderViews(records, leases, checkOnlyRunners, now)
-		canViewAccountLabels := canViewProviderAccountLabels(credential)
+		canViewAccountLabels := hubscope.CanViewProviderAccountLabels(credential)
 		for _, record := range records {
 			identity, machine := record.Identity, record.Machine
 			runner := runnerFromFleetRecord(record, now, urgent, checkOnlyRunners[identity.RunnerID])
@@ -608,10 +608,6 @@ func hostedRunnerEditRefusal(role string, identity runnerstore.Identity, running
 		}
 	}
 	return refusal
-}
-
-func canViewProviderAccountLabels(credential hubapi.APICredential) bool {
-	return credential.Hosted == nil || credential.HostedRole == "owner" || credential.HostedRole == "admin"
 }
 
 func redactProviderAccountLabels(views []providercapacity.View, allow bool) []providercapacity.View {

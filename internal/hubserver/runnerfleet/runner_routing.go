@@ -173,6 +173,9 @@ func (d RoutingDeps) ReadRunnerRouting(ctx context.Context, scope hubscope.Nativ
 			return runnerauth.Runner{}, hubapi.NativeNotFound()
 		}
 	}
+	if !hubscope.CanViewProviderAccountLabels(credential) {
+		hubscope.RedactRunnerProviderAccountLabels(&runner)
+	}
 	return runner, nil
 }
 

@@ -90,7 +90,7 @@ func (d RuntimeDeps) ReadNativeRuntimeTenant(ctx context.Context, scope hubscope
 				return evidence, err
 			}
 		}
-		if !canViewProviderAccountLabels(scope.Credential) {
+		if !hubscope.CanViewProviderAccountLabels(scope.Credential) {
 			redactRuntimeProviderAccountLabels(&evidence)
 		}
 		return evidence, nil
@@ -524,14 +524,10 @@ func (d RuntimeDeps) ReadSelectedNativeRuntimeTenant(ctx context.Context, scope 
 	if err := d.ReadSourceRecovery(ctx, scope, item, &result); err != nil {
 		return result, 0, false, err
 	}
-	if !canViewProviderAccountLabels(scope.Credential) {
+	if !hubscope.CanViewProviderAccountLabels(scope.Credential) {
 		redactRuntimeProviderAccountLabels(&result)
 	}
 	return result, snapshot.boardSequence, true, nil
-}
-
-func canViewProviderAccountLabels(credential hubapi.APICredential) bool {
-	return credential.Hosted == nil || credential.HostedRole == "owner" || credential.HostedRole == "admin"
 }
 
 func redactRuntimeProviderAccountLabels(evidence *tracker.NativeRuntimeEvidence) {
