@@ -474,6 +474,7 @@ func (s *Server) CommandCreateConversation(ctx context.Context, scope hubauth.In
 		freshRecord.OwnerSubject = scope.Credential.Hosted.Subject
 	}
 	plan := &ConversationPublicationPlan{Service: service, Record: freshRecord, Now: now}
+	defer plan.ReleaseStaged(ctx)
 	if err := plan.prepareRecord(ctx, freshRecord); err != nil {
 		return nil, err
 	}

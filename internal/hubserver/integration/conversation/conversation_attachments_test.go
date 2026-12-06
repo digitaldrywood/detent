@@ -45,6 +45,12 @@ func (f *conversationContentFixture) setFail(fail bool) {
 	f.fail = fail
 }
 
+func (f *conversationContentFixture) setOnDelete(fn func(string) error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.onDelete = fn
+}
+
 func (f *conversationContentFixture) PublishContent(_ context.Context, organization string, content []byte) (attachment.ArchiveReference, error) {
 	ref, _, err := attachment.PrepareArchive(organization, 1, bytes.NewReader(content))
 	if err != nil {
@@ -112,7 +118,7 @@ func (f *conversationContentFixture) ReadContent(_ context.Context, organization
 	return bytes.Clone(content), nil
 }
 
-func (f *conversationContentFixture) DeleteContent(_ context.Context, organization string, ref attachment.ArchiveReference) error {
+func (f *conversationContentFixture) DeleteContent(ctx context.Context, organization string, ref attachment.ArchiveReference) error {
 	if err := ref.Validate(organization); err != nil {
 		return err
 	}
@@ -140,6 +146,9 @@ func (f *conversationContentFixture) DeleteContent(_ context.Context, organizati
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if err := attachment.CheckDeleteGuard(ctx); err != nil {
+		return err
+	}
 	delete(f.objects, ref.Key)
 	f.deletions++
 	return nil
