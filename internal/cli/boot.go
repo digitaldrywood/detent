@@ -29,7 +29,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/logging"
 	"github.com/digitaldrywood/detent/internal/project"
 	"github.com/digitaldrywood/detent/internal/scheduler"
-	"github.com/digitaldrywood/detent/internal/service"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/tui"
 	"github.com/digitaldrywood/detent/internal/web"
@@ -191,11 +190,7 @@ func defaultBoot(ctx context.Context, cfg BootConfig) error {
 			}
 		}()
 	}
-	stdout, stderr := os.Stdout, os.Stderr
-	if cfg.serviceStdout != nil {
-		stdout, stderr = cfg.serviceStdout, cfg.serviceStderr
-	}
-	stopLogRetention := startServiceLogRetention(ctx, os.Getenv(service.ManagerEnvironment), cfg.Global.Path, runtimeLogRotation(cfg.Runtime), stdout, stderr)
+	stopLogRetention := startBootServiceLogRetention(ctx, cfg)
 	defer stopLogRetention()
 	if cfg.Isolated == nil {
 		if err := validateHubStartup(ctx, cfg.Global, runtimeDeps{}); err != nil {
