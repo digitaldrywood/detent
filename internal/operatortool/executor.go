@@ -28,8 +28,14 @@ type Call struct {
 	Arguments json.RawMessage
 }
 
+type ImageContent struct {
+	Data     string
+	MIMEType string
+}
+
 type Result struct {
 	Content json.RawMessage
+	Images  []ImageContent
 }
 
 type ResultTooLargeError struct {
