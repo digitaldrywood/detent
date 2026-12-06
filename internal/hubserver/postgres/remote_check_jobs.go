@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgquery"
 	"github.com/digitaldrywood/detent/internal/mutation"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -142,6 +143,32 @@ func (s *session) ListRemoteCheckRunners(ctx context.Context, runnerIDs []string
 		result[runnerID] = true
 	}
 	return result, nil
+}
+
+func (s *session) QueuedRemoteCheckJobSummary(ctx context.Context, project tracker.ProjectID, now time.Time, maxCount int) (leasestore.RemoteCheckQueueSummary, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	if maxCount <= 0 {
+		maxCount = corestore.MaxPageSize
+	}
+	row, err := s.queries.QueuedRemoteCheckJobSummary(ctx, pgquery.QueuedRemoteCheckJobSummaryParams{
+		OrganizationID: s.organization,
+		ProjectID:      project,
+		Now:            now.UTC(),
+		MaxCount:       int32(maxCount),
+	})
+	if err != nil {
+		mapped := mapError(ctx, err)
+		if errors.Is(mapped, corestore.ErrNotFound) {
+			return leasestore.RemoteCheckQueueSummary{}, nil
+		}
+		return leasestore.RemoteCheckQueueSummary{}, mapped
+	}
+	return leasestore.RemoteCheckQueueSummary{
+		Count:           int(row.QueuedCount),
+		OldestCreatedAt: row.OldestCreatedAt.UTC(),
+	}, nil
 }
 
 func (s *session) ClaimNextRemoteCheckJob(ctx context.Context, project tracker.ProjectID, leaseToken string, input tracker.RemoteCheckJobClaimRequest, now time.Time) (tracker.RemoteCheckJob, bool, error) {

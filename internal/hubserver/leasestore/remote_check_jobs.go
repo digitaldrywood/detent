@@ -7,6 +7,15 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
+type RemoteCheckQueueSummary struct {
+	Count           int
+	OldestCreatedAt time.Time
+}
+
+type RemoteCheckJobQueueReader interface {
+	QueuedRemoteCheckJobSummary(ctx context.Context, project tracker.ProjectID, now time.Time, maxCount int) (RemoteCheckQueueSummary, error)
+}
+
 type RemoteCheckJobStore interface {
 	SubmitRemoteCheckJob(ctx context.Context, project tracker.ProjectID, jobID string, input tracker.RemoteCheckJobSubmitRequest, now time.Time) (tracker.RemoteCheckJob, error)
 	GetRemoteCheckJob(ctx context.Context, project tracker.ProjectID, jobID string) (tracker.RemoteCheckJob, error)

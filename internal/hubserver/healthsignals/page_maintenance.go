@@ -31,6 +31,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/reportdata"
 	"github.com/digitaldrywood/detent/internal/hubserver/reportstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/sprites"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -301,6 +302,20 @@ func (m *Maintainer) maintainHealthRunner(ctx context.Context, organization trac
 			return err
 		}
 		runner.Leases = len(leases)
+		machine, err := reader.Machine(ctx, string(identity.MachineID))
+		if err != nil && !errors.Is(err, corestore.ErrNotFound) {
+			return err
+		}
+		if err == nil && machine.SpriteName != "" && machine.SpriteName == machine.Hostname && sprites.ValidSlug(machine.SpriteName) {
+			member, memberErr := reader.RunnerSpriteMembershipByEnrollment(ctx, identity.EnrollmentID)
+			if memberErr != nil && !errors.Is(memberErr, corestore.ErrNotFound) {
+				return memberErr
+			}
+			if errors.Is(memberErr, corestore.ErrNotFound) || member.State == "enrolled" {
+				runner.Sprite = true
+				runner.SpriteWakeFailed = machine.SpriteWakeFailedAt != nil && !machine.SpriteWakeFailedAt.IsZero() && !machine.SpriteWakeFailedAt.Before(identity.LastHeartbeatAt)
+			}
+		}
 		return nil
 	})
 	if err != nil || !found {
@@ -379,8 +394,8 @@ type ProjectSource struct {
 	Candidates                                                                 claimstore.CandidatePage
 	Diagnostics                                                                diagnosticstore.Snapshot
 	Residence                                                                  eventstore.AnalyticsResidencePage
-	Questions                                                                  []healthstore.QuestionSource
-	CapacityKnown, AttemptsKnown, DependencyKnown, RefusalKnown, LandingsKnown bool
+	Questions                                                                                    []healthstore.QuestionSource
+	CapacityKnown, AttemptsKnown, DependencyKnown, RefusalKnown, LandingsKnown, RemoteCheckKnown bool
 }
 
 func (m *Maintainer) ReadProjectSource(ctx context.Context, organization tracker.OrganizationID, projectID tracker.ProjectID, runnerID string, now time.Time) (ProjectSource, error) {
@@ -396,6 +411,8 @@ func (m *Maintainer) ReadProjectSource(ctx context.Context, organization tracker
 	var admissions map[string]tracker.NativeAdmissionObservation
 	var dependency Project
 	dependencyKnown := true
+	var remoteCheckQueue leasestore.RemoteCheckQueueSummary
+	remoteCheckKnown := false
 	decisions := []eventstore.Event{}
 	refusalKnown := true
 	var selectedQuestions []healthstore.QuestionSource
@@ -511,13 +528,23 @@ func (m *Maintainer) ReadProjectSource(ctx context.Context, organization tracker
 				return hubapi.NativeWorkItemStorageUnavailable()
 			}
 			selectedQuestions, err = sourceOwner.HealthSourceQuestions(ctx, "", "", corestore.MaxPageSize)
+			if err != nil {
+				return err
+			}
+			if remoteCheckOwner, ok := reader.(leasestore.RemoteCheckJobQueueReader); ok {
+				remoteCheckQueue, err = remoteCheckOwner.QueuedRemoteCheckJobSummary(ctx, project.Core.ID, now, corestore.MaxPageSize)
+				if err != nil {
+					return err
+				}
+				remoteCheckKnown = true
+			}
 		}
 		return err
 	})
 	if err != nil {
 		return ProjectSource{}, err
 	}
-	p := Project{ID: string(project.Core.ID), Scheduled: ScheduledHistory(scheduled), Candidates: len(candidates.Items), CandidateIDs: map[string]bool{}}
+	p := Project{ID: string(project.Core.ID), Scheduled: ScheduledHistory(scheduled), Candidates: len(candidates.Items), CandidateIDs: map[string]bool{}, QueuedRemoteChecks: remoteCheckQueue.Count, OldestQueuedRemoteCheck: remoteCheckQueue.OldestCreatedAt}
 	p.DependencyGated, p.HeldCount, p.HeldBlockers, p.HoldSince = dependency.DependencyGated, dependency.HeldCount, dependency.HeldBlockers, dependency.HoldSince
 
 	for _, candidate := range candidates.Items {
@@ -748,7 +775,7 @@ func (m *Maintainer) ReadProjectSource(ctx context.Context, organization tracker
 			rate.BaselineCosts[string(cost.WorkItemID)] = ItemCost{Cost: cost.PriorCost, Known: true}
 		}
 	}
-	return ProjectSource{Project: project, Observation: p, Rate: rate, Capacity: capacity, Candidates: candidates, Diagnostics: diagnostics, Residence: residence, Questions: selectedQuestions, CapacityKnown: capacityKnown, AttemptsKnown: attemptsKnown, DependencyKnown: dependencyKnown, RefusalKnown: refusalKnown, LandingsKnown: landingsKnown}, nil
+	return ProjectSource{Project: project, Observation: p, Rate: rate, Capacity: capacity, Candidates: candidates, Diagnostics: diagnostics, Residence: residence, Questions: selectedQuestions, CapacityKnown: capacityKnown, AttemptsKnown: attemptsKnown, DependencyKnown: dependencyKnown, RefusalKnown: refusalKnown, LandingsKnown: landingsKnown, RemoteCheckKnown: remoteCheckKnown}, nil
 }
 
 func (m *Maintainer) maintainHealthProject(ctx context.Context, organization tracker.OrganizationID, after *tracker.ProjectID) error {
@@ -842,6 +869,8 @@ func (m *Maintainer) maintainHealthProject(ctx context.Context, organization tra
 	}
 	refusal, refused := RefusalFinding(p)
 	add(refusal, refused && candidates.Next.WorkItemID == "" && !capacity.Truncated, source.RefusalKnown && !capacity.Truncated && candidates.Next.WorkItemID == "")
+	remoteCheck, remoteCheckActive := RemoteCheckQueueFinding(now, p)
+	add(remoteCheck, remoteCheckActive, source.RemoteCheckKnown)
 	if attemptsKnown {
 		rateFindings := EvaluateRates(now, []RateProject{rate})
 		for _, finding := range rateFindings {
@@ -971,7 +1000,7 @@ func (m *Maintainer) publishHealthSourceBaselines(ctx context.Context, organizat
 	}
 
 	return m.deps.Health.WriteHealth(ctx, organization, corestore.Background, func(writer postgres.HealthWriter) error {
-		for _, signal := range []string{"dead_man", "scheduler_loop_behind", "every_candidate_refused", "dependency_hold", "unanswered_human_wait", "runner_setup_failures", "retry_storm", "recovery_loop", "unproductive_attempts", "activity_without_delivery", "conflict_burn", "throughput_collapse", "stalled_active_item", "cost_anomaly", "capacity_starvation"} {
+		for _, signal := range []string{"dead_man", "scheduler_loop_behind", "every_candidate_refused", "remote_check_queue_stalled", "dependency_hold", "unanswered_human_wait", "runner_setup_failures", "retry_storm", "recovery_loop", "unproductive_attempts", "activity_without_delivery", "conflict_burn", "throughput_collapse", "stalled_active_item", "cost_anomaly", "capacity_starvation"} {
 			lanes := []string{""}
 			if signal == "stalled_active_item" {
 				lanes = []string{"", "In Progress", "Rework", "Merging"}

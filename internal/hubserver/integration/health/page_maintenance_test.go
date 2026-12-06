@@ -1135,3 +1135,103 @@ func TestHealthPageSchedulerAndLiveRoute(t *testing.T) {
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestHealthMaintenanceSpriteStandbyAndRemoteCheckQueue(t *testing.T) {
+	t.Parallel()
+	clock := hubtest.NewClock(time.Date(2026, 12, 6, 15, 0, 0, 0, time.UTC))
+	h := hubfixture.Open(t, hubfixture.Config{RunDetails: newCountingDetails(), Clock: clock.Now})
+	fixture := hubfixture.NewNative(t, h, hubfixture.Primary, "Example Sprite standby health")
+
+	normalRunner := hubfixture.PrepareRunner(t, fixture, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events)
+	normalRunner.Enroll(t)
+	normalRunner.ReportCapacity(t)
+
+	spriteRunner := hubfixture.PrepareRunner(t, fixture, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events)
+	spriteRunner.Enroll(t)
+	spriteRunner.ReportCapacity(t)
+
+	if _, err := h.Admin.ExecContext(t.Context(), `UPDATE machines SET hostname='example-sprite',sprite_name='example-sprite' WHERE organization_id=$1 AND id=$2`, hubfixture.Primary, spriteRunner.Binding.MachineID); err != nil {
+		t.Fatal(err)
+	}
+
+	scheduler, err := hubmaintenance.New(maintenanceTenantRegistry{{Organization: string(hubfixture.Primary), Generation: 1}}, []hubmaintenance.Feature{h.Service.HealthPageMaintenanceFeature()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	step := func(ticks int) {
+		t.Helper()
+		for range ticks {
+			if err := scheduler.Tick(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	// Queue a remote check job before advancing the clock past both 2m (remote check) and 5m (heartbeat gap).
+	if err := h.Repository.WriteTenant(t.Context(), hubfixture.Primary, corestore.Serving, func(writer tenantstore.Writer) error {
+		store, ok := writer.(leasestore.RemoteCheckJobStore)
+		if !ok {
+			t.Fatalf("writer %T does not implement RemoteCheckJobStore", writer)
+		}
+		_, err := store.SubmitRemoteCheckJob(t.Context(), fixture.Project.ID, "chk_stalled_1", tracker.RemoteCheckJobSubmitRequest{
+			IdempotencyKey: "idem-stalled-1",
+			HeadSHA:        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			GitRef:         "refs/detent/checks/item-1",
+			Command:        "make check-landing",
+			RequiredOS:     "linux",
+			RequiredArch:   "amd64",
+		}, clock.Now())
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	clock.Advance(6 * time.Minute)
+	step(12)
+
+	page := readHealthFindingsHTTP(t, h.Handler(), fixture.Base, "open")
+	hasFinding := func(signal, subjectID string) (healthsignals.Finding, bool) {
+		for _, item := range page.Items {
+			if item.Signal == signal && item.Subject.ID == subjectID {
+				return item, true
+			}
+		}
+		return healthsignals.Finding{}, false
+	}
+
+	if _, ok := hasFinding("runner_heartbeat_gap", normalRunner.Binding.RunnerID); !ok {
+		t.Fatalf("normal stale runner missing runner_heartbeat_gap: %+v", page.Items)
+	}
+	if f, ok := hasFinding("runner_heartbeat_gap", spriteRunner.Binding.RunnerID); ok {
+		t.Fatalf("sleeping sprite with 0 leases emitted runner_heartbeat_gap: %+v", f)
+	}
+	if f, ok := hasFinding("remote_check_queue_stalled", string(fixture.Project.ID)); !ok || f.Evidence.Counts["queued_remote_checks"] != 1 {
+		t.Fatalf("missing or wrong remote_check_queue_stalled finding: found=%v finding=%+v items=%+v", ok, f, page.Items)
+	}
+
+	// Mark Sprite wake failure and cancel the queued remote check job; advance past ScanInterval.
+	if _, err := h.Admin.ExecContext(t.Context(), `UPDATE machines SET sprite_wake_failed_at=$1 WHERE organization_id=$2 AND id=$3`, clock.Now(), hubfixture.Primary, spriteRunner.Binding.MachineID); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Repository.WriteTenant(t.Context(), hubfixture.Primary, corestore.Serving, func(writer tenantstore.Writer) error {
+		store, ok := writer.(leasestore.RemoteCheckJobStore)
+		if !ok {
+			t.Fatalf("writer %T does not implement RemoteCheckJobStore", writer)
+		}
+		_, err := store.CancelRemoteCheckJob(t.Context(), fixture.Project.ID, "chk_stalled_1", clock.Now())
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	clock.Advance(healthsignals.Interval)
+	step(12)
+
+	page = readHealthFindingsHTTP(t, h.Handler(), fixture.Base, "open")
+	if f, ok := hasFinding("runner_heartbeat_gap", spriteRunner.Binding.RunnerID); !ok || f.Evidence.Reason != "sprite_wake_failed" {
+		t.Fatalf("sleeping sprite with wake failure missing expected finding: found=%v finding=%+v items=%+v", ok, f, page.Items)
+	}
+	if f, ok := hasFinding("remote_check_queue_stalled", string(fixture.Project.ID)); ok {
+		t.Fatalf("cancelled remote check job did not resolve remote_check_queue_stalled: %+v", f)
+	}
+}

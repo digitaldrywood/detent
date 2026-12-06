@@ -75,6 +75,25 @@ SELECT count(*)::bigint FROM (
     LIMIT sqlc.arg(max_count)::integer
 ) AS claimable;
 
+-- name: QueuedRemoteCheckJobSummary :one
+SELECT
+    count(*)::bigint AS queued_count,
+    min(created_at)::timestamptz AS oldest_created_at
+FROM (
+    SELECT created_at
+    FROM remote_check_jobs
+    WHERE organization_id = $1
+      AND project_id = $2
+      AND (
+          status = 'queued'
+          OR (status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at <= sqlc.arg(now)::timestamptz)
+      )
+      AND attempt < max_attempts
+    ORDER BY created_at ASC, job_id ASC
+    LIMIT sqlc.arg(max_count)::integer
+) AS claimable
+HAVING count(*) > 0;
+
 -- name: ClaimNextRemoteCheckJob :one
 WITH candidate AS (
     SELECT r.organization_id, r.project_id, r.job_id
