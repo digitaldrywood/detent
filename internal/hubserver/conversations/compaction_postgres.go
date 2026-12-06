@@ -173,7 +173,7 @@ func (c *ConversationService) compactConversationEventsPG(ctx context.Context, c
 		if err != nil || !changed {
 			return err
 		}
-		return RegisterPreparedConversationObjects(ctx, writer, organization, plan.Prepared, now)
+		return plan.RegisterPrepared(ctx, writer, organization, now)
 	})
 	if err != nil || !changed {
 		return processed, 0, err

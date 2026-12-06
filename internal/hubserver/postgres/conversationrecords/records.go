@@ -791,9 +791,6 @@ func PutConversationContent(ctx context.Context, tx pgcore.Transaction, archives
 	if err := archives.AddArchiveOwner(ctx, artifactstore.ArchiveOwner{OrganizationID: object.OrganizationID, ArchiveID: object.ArchiveID, Kind: "conversation-content", ID: object.ID, CreatedAt: object.CreatedAt}); err != nil {
 		return err
 	}
-	if _, err := tx.DB.Exec(ctx, `DELETE FROM archive_object_owners WHERE organization_id=$1 AND archive_id=$2 AND owner_kind='conversation-publication'`, object.OrganizationID, object.ArchiveID); err != nil {
-		return pgcore.MapError(ctx, err)
-	}
 	stored, err := ConversationContent(ctx, tx, object.ID)
 	if err != nil {
 		return err
