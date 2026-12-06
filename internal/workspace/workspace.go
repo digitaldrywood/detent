@@ -192,12 +192,12 @@ type MergePrepareResult struct {
 	Validated bool
 }
 
-type MergePrepareStatus string
+type MergePrepareStatus = model.MergePrepareStatus
 
 const (
-	MergePrepareStatusClean    MergePrepareStatus = "clean"
-	MergePrepareStatusConflict MergePrepareStatus = "conflict"
-	MergePrepareStatusDirty    MergePrepareStatus = "dirty"
+	MergePrepareStatusClean    = model.MergePrepareStatusClean
+	MergePrepareStatusConflict = model.MergePrepareStatusConflict
+	MergePrepareStatusDirty    = model.MergePrepareStatusDirty
 )
 
 type CleanupResult struct {
