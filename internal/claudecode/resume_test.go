@@ -85,6 +85,29 @@ func TestAgentBackendVerifyResume(t *testing.T) {
 			wantErr:    bufio.ErrBufferFull,
 			wantCalled: true,
 		},
+		{
+			name:         "post-handshake rejection with zero exit",
+			sessionID:    syntheticSessionID,
+			mode:         "post_init_reject_zero",
+			wantErr:      ErrResumeUnavailable,
+			wantContains: "resume_target_not_found",
+			wantCalled:   true,
+		},
+		{
+			name:         "post-handshake rejection with nonzero exit",
+			sessionID:    syntheticSessionID,
+			mode:         "post_init_reject_nonzero",
+			wantErr:      ErrResumeUnavailable,
+			wantContains: "resume_target_not_found",
+			wantCalled:   true,
+		},
+		{
+			name:       "post-handshake oversized terminal output",
+			sessionID:  syntheticSessionID,
+			mode:       "post_init_oversized",
+			wantErr:    bufio.ErrBufferFull,
+			wantCalled: true,
+		},
 	}
 
 	for _, test := range tests {
@@ -298,6 +321,7 @@ func TestAgentBackendVerifyResumeAttemptFencing(t *testing.T) {
 		name            string
 		mode            string
 		reapFail        bool
+		holdStdout      bool
 		holdStderr      bool
 		wantErr         error
 		wantNotErr      error
@@ -322,9 +346,28 @@ func TestAgentBackendVerifyResumeAttemptFencing(t *testing.T) {
 			wantFinishedErr: runner.ErrWorkerProcessReap,
 		},
 		{
+			name:            "usable session preserves reap failure with held stdout",
+			mode:            "usable",
+			reapFail:        true,
+			holdStdout:      true,
+			holdStderr:      true,
+			wantErr:         runner.ErrWorkerProcessReap,
+			wantNotErr:      ErrResumeUnavailable,
+			wantFinishedErr: runner.ErrWorkerProcessReap,
+		},
+		{
 			name:            "missing transcript preserves reap failure with held stderr",
 			mode:            "missing",
 			reapFail:        true,
+			holdStderr:      true,
+			wantErr:         runner.ErrWorkerProcessReap,
+			wantFinishedErr: runner.ErrWorkerProcessReap,
+		},
+		{
+			name:            "post-handshake rejection preserves reap failure with held stdout",
+			mode:            "post_init_reject_zero",
+			reapFail:        true,
+			holdStdout:      true,
 			holdStderr:      true,
 			wantErr:         runner.ErrWorkerProcessReap,
 			wantFinishedErr: runner.ErrWorkerProcessReap,
@@ -342,8 +385,13 @@ func TestAgentBackendVerifyResumeAttemptFencing(t *testing.T) {
 				return &fakeValidationProcess{
 					onStarted: func(procgroup.Identity) error {
 						started++
-						if test.holdStderr && launchedCmd != nil {
-							holdPipeWriter(t, launchedCmd.Stderr)
+						if launchedCmd != nil {
+							if test.holdStdout {
+								holdPipeWriter(t, launchedCmd.Stdout)
+							}
+							if test.holdStderr {
+								holdPipeWriter(t, launchedCmd.Stderr)
+							}
 						}
 						return nil
 					},
@@ -565,7 +613,18 @@ func TestClaudeResumeVerifyHelper(t *testing.T) {
 		}
 		switch msg.Request.Subtype {
 		case "initialize":
-			fmt.Fprintf(os.Stdout, `{"type":"control_response","response":{"subtype":"success","request_id":%q,"response":{}}}`+"\n", msg.RequestID)
+			initResp := fmt.Sprintf(`{"type":"control_response","response":{"subtype":"success","request_id":%q,"response":{}}}`+"\n", msg.RequestID)
+			switch mode {
+			case "post_init_reject_zero":
+				rejection := `{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["No conversation found with session ID: 11111111-1111-4111-8111-111111111111"],"startup_failure_reason":"resume_target_not_found"}` + "\n"
+				_, _ = os.Stdout.Write([]byte(initResp + rejection))
+				os.Exit(0)
+			case "post_init_oversized":
+				_, _ = os.Stdout.Write([]byte(initResp + strings.Repeat("x", maxControlHandshakeLineBytes+64) + "\n"))
+				os.Exit(0)
+			default:
+				fmt.Fprint(os.Stdout, initResp)
+			}
 		case "get_settings":
 			var effective any = map[string]any{"sandbox": map[string]any{"enabled": false}}
 			if mode == "sandbox_ok" && settingsJSON != "" {
@@ -584,6 +643,11 @@ func TestClaudeResumeVerifyHelper(t *testing.T) {
 			})
 			fmt.Fprintln(os.Stdout, string(payload))
 		}
+	}
+
+	if mode == "post_init_reject_nonzero" {
+		fmt.Fprintln(os.Stdout, `{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["No conversation found with session ID: 11111111-1111-4111-8111-111111111111"],"startup_failure_reason":"resume_target_not_found"}`)
+		os.Exit(1)
 	}
 
 	if recordPath := os.Getenv("CLAUDECODE_RESUME_RECORD"); recordPath != "" {

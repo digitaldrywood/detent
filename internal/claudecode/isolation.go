@@ -173,6 +173,30 @@ func readControlRejection(reader *bufio.Reader) error {
 	}
 }
 
+func readTerminalControlOutput(reader *bufio.Reader, settings map[string]any) error {
+	for {
+		line, readErr := reader.ReadSlice('\n')
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			if settings == nil && errors.Is(readErr, bufio.ErrBufferFull) {
+				return fmt.Errorf("%w: %w", ErrResumeUnavailable, readErr)
+			}
+			return readErr
+		}
+		trimmed := strings.TrimSpace(string(line))
+		if trimmed != "" {
+			var response controlHandshakeMessage
+			if err := json.Unmarshal([]byte(trimmed), &response); err == nil {
+				if rejection := response.rejectionError(); rejection != nil {
+					return rejection
+				}
+			}
+		}
+		if readErr != nil {
+			return nil
+		}
+	}
+}
+
 func verifyControlHandshake(input io.Writer, reader *bufio.Reader, subtypes []string, settings map[string]any) error {
 	encoder := json.NewEncoder(input)
 	for _, subtype := range subtypes {

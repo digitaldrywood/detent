@@ -116,18 +116,20 @@ func (b *AgentBackend) verifyResumeSession(ctx context.Context, process runner.A
 		waitDone <- waitCleanup(ctx, cmd, processGroupID, startedAt)
 	}()
 
+	stdoutReader := bufio.NewReaderSize(stdout, maxControlHandshakeLineBytes)
 	subtypes := []string{"initialize"}
 	if sandboxSettings != nil {
 		subtypes = []string{"initialize", "get_settings"}
 	}
 	handshakeDone := make(chan error, 1)
 	go func() {
-		handshakeDone <- verifyControlHandshake(stdin, bufio.NewReaderSize(stdout, maxControlHandshakeLineBytes), subtypes, sandboxSettings)
+		handshakeDone <- verifyControlHandshake(stdin, stdoutReader, subtypes, sandboxSettings)
 	}()
 
 	var verifyErr error
 	var waitErr error
 	var closeErr error
+	var terminalDone chan error
 	stdoutClosed := false
 	closeStdout := func() {
 		if stdoutClosed {
@@ -155,13 +157,36 @@ func (b *AgentBackend) verifyResumeSession(ctx context.Context, process runner.A
 		}
 		if verifyErr != nil {
 			terminate()
-		}
-		select {
-		case waitErr = <-waitDone:
-		case <-ctx.Done():
-			verifyErr = errors.Join(verifyErr, context.Cause(ctx))
-			terminate()
-			waitErr = <-waitDone
+			select {
+			case waitErr = <-waitDone:
+			case <-ctx.Done():
+				verifyErr = errors.Join(verifyErr, context.Cause(ctx))
+				terminate()
+				waitErr = <-waitDone
+			}
+		} else {
+			terminalDone = make(chan error, 1)
+			go func() {
+				terminalDone <- readTerminalControlOutput(stdoutReader, sandboxSettings)
+			}()
+			waitFinished := false
+			for !waitFinished {
+				select {
+				case waitErr = <-waitDone:
+					waitFinished = true
+				case terminalErr := <-terminalDone:
+					terminalDone = nil
+					if terminalErr != nil {
+						verifyErr = errors.Join(verifyErr, terminalErr)
+						terminate()
+					}
+				case <-ctx.Done():
+					verifyErr = errors.Join(verifyErr, context.Cause(ctx))
+					terminate()
+					waitErr = <-waitDone
+					waitFinished = true
+				}
+			}
 		}
 	case <-ctx.Done():
 		verifyErr = context.Cause(ctx)
@@ -179,6 +204,27 @@ func (b *AgentBackend) verifyResumeSession(ctx context.Context, process runner.A
 	}
 	if errors.Is(waitErr, runner.ErrWorkerProcessReap) {
 		cleanupErr = errors.Join(cleanupErr, waitErr)
+	}
+	if terminalDone != nil {
+		var terminalErr error
+		interruptedStdout := false
+		if ctx.Err() != nil || cleanupErr != nil {
+			interruptedStdout = true
+			closeStdout()
+			terminalErr = <-terminalDone
+		} else {
+			select {
+			case terminalErr = <-terminalDone:
+			case <-ctx.Done():
+				interruptedStdout = true
+				verifyErr = errors.Join(verifyErr, context.Cause(ctx))
+				closeStdout()
+				terminalErr = <-terminalDone
+			}
+		}
+		if terminalErr != nil && (!interruptedStdout || !errors.Is(terminalErr, os.ErrClosed)) {
+			verifyErr = errors.Join(verifyErr, terminalErr)
+		}
 	}
 	var stderrErr error
 	interruptedStderr := false

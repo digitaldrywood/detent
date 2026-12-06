@@ -39,6 +39,7 @@ func TestRunnerClaudeResumeAvailabilityAndRecovery(t *testing.T) {
 	tests := []struct {
 		name            string
 		hasTranscript   bool
+		postInitReject  bool
 		differentHost   bool
 		alterCheckout   bool
 		missingFence    bool
@@ -55,6 +56,16 @@ func TestRunnerClaudeResumeAvailabilityAndRecovery(t *testing.T) {
 		{
 			name:            "matching checkout with unavailable transcript falls back to fresh",
 			hasTranscript:   false,
+			wantVerifyCalls: 1,
+			wantTurnCount:   1,
+			wantResumedTurn: false,
+			wantAction:      "fresh_checkout",
+			wantReason:      "resume_unavailable: claude resume session unavailable: resume_target_not_found",
+		},
+		{
+			name:            "matching checkout with post-handshake rejection falls back to fresh",
+			hasTranscript:   false,
+			postInitReject:  true,
 			wantVerifyCalls: 1,
 			wantTurnCount:   1,
 			wantResumedTurn: false,
@@ -199,6 +210,9 @@ func TestRunnerClaudeResumeAvailabilityAndRecovery(t *testing.T) {
 						"DETENT_CLAUDE_SYNTHETIC_TRANSCRIPTS="+transcriptsDir,
 						"GOCOVERDIR="+coverDir,
 					)
+					if test.postInitReject {
+						cmd.Env = append(cmd.Env, "DETENT_CLAUDE_POST_INIT_REJECT=1")
+					}
 					return cmd
 				},
 			})
@@ -629,7 +643,9 @@ func TestClaudeRunnerResumeHelper(t *testing.T) {
 		if resumeID == "" {
 			os.Exit(1)
 		}
-		if _, err := os.Stat(filepath.Join(transcriptsDir, resumeID+".jsonl")); err != nil {
+		postInitReject := os.Getenv("DETENT_CLAUDE_POST_INIT_REJECT") == "1"
+		_, statErr := os.Stat(filepath.Join(transcriptsDir, resumeID+".jsonl"))
+		if statErr != nil && !postInitReject {
 			fmt.Fprintf(os.Stdout, `{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["No conversation found with session ID: %s"],"startup_failure_reason":"resume_target_not_found"}`+"\n", resumeID)
 			fmt.Fprintf(os.Stderr, "No conversation found with session ID: %s\n", resumeID)
 			_ = os.Stdin.Close()
@@ -645,7 +661,13 @@ func TestClaudeRunnerResumeHelper(t *testing.T) {
 				continue
 			}
 			if msg.Type == "control_request" {
-				fmt.Fprintf(os.Stdout, `{"type":"control_response","response":{"subtype":"success","request_id":%q,"response":{}}}`+"\n", msg.RequestID)
+				initResp := fmt.Sprintf(`{"type":"control_response","response":{"subtype":"success","request_id":%q,"response":{}}}`+"\n", msg.RequestID)
+				if statErr != nil && postInitReject {
+					rejection := fmt.Sprintf(`{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["No conversation found with session ID: %s"],"startup_failure_reason":"resume_target_not_found"}`+"\n", resumeID)
+					_, _ = os.Stdout.Write([]byte(initResp + rejection))
+					os.Exit(0)
+				}
+				fmt.Fprint(os.Stdout, initResp)
 			}
 		}
 		os.Exit(0)
