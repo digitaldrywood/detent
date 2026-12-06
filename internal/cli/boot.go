@@ -876,7 +876,27 @@ func rotateLogFiles(path string, maxBackups int) error {
 	return nil
 }
 
+func verifyRegularLogBackups(path string, maxBackups int) error {
+	for index := 1; index <= maxBackups; index++ {
+		backupPath := rotatedLogPath(path, index)
+		info, err := os.Lstat(backupPath)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("log backup %s is not a regular file", filepath.Base(backupPath))
+		}
+	}
+	return nil
+}
+
 func rotateLogBackups(path string, maxBackups int) error {
+	if err := verifyRegularLogBackups(path, maxBackups); err != nil {
+		return err
+	}
 	if err := os.Remove(rotatedLogPath(path, maxBackups)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
