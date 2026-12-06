@@ -294,8 +294,8 @@ func (s *session) PlanDeletedConversationAttachmentReclaim(ctx context.Context, 
 	return conversationrecords.PlanDeletedConversationAttachmentReclaim(ctx, s.transactionHandle(), s, project, conversationID, id, now)
 }
 
-func (s *session) RequireConversationPublicationOwner(ctx context.Context, owner artifactstore.ArchiveOwner) error {
-	return conversationrecords.RequireConversationPublicationOwner(ctx, s.transactionHandle(), s, owner)
+func (s *session) RequireConversationStagingOwner(ctx context.Context, owner artifactstore.ArchiveOwner) error {
+	return conversationrecords.RequireConversationStagingOwner(ctx, s.transactionHandle(), s, owner)
 }
 
 func (s *session) ReleaseConversationPublicationOwner(ctx context.Context, owner artifactstore.ArchiveOwner) error {
