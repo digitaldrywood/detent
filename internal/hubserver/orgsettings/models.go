@@ -47,20 +47,24 @@ func (s *Service) ModelsFromRecord(ctx context.Context, organization tracker.Org
 
 func (s *Service) ModelsFromRecordRaw(ctx context.Context, organization tracker.OrganizationID, row policystore.OrganizationModels) (projectsettings.ModelSelection, []byte, error) {
 	selection := ModelDefaults()
-	var raw []byte
+	raw := LegacyModelDefaultsRaw()
 	if row.Revision > 0 {
 		var err error
 		raw, err = eventstore.NewContent(s.deps.Details).Receipt(ctx, eventstore.Receipt{OrganizationID: organization, PayloadObjectKey: row.Payload.Key, PayloadSHA256: row.Payload.SHA256, PayloadBytes: row.Payload.CompressedSize, PayloadContentBytes: row.Payload.UncompressedSize})
 		if err != nil {
 			return projectsettings.ModelSelection{}, nil, err
 		}
-		selection, err = config.UnmarshalStoredModelSelection(raw)
+		selection, err = config.UnmarshalStoredModelSelectionWithBase(raw, LegacyModelDefaultsRaw())
 		if err != nil {
 			return projectsettings.ModelSelection{}, nil, err
 		}
 	}
 	effective := config.ResolveModelSelection(ModelDefaults(), selection)
 	return projectsettings.ModelSelection{Revision: tracker.Revision(row.Revision), Selection: &selection, Effective: config.ResolveCloudModelSelection(effective, config.ModelSelection{})}, raw, nil
+}
+
+func LegacyModelDefaultsRaw() []byte {
+	return []byte(`{"enabled":true,"normal_model":"gpt-6.1-sol","complex_model":"gpt-6-astra","default_level":"normal","levels":{"normal":{"model":"normal","effort":"high"},"complex":{"model":"normal","effort":"high"},"very_complex":{"model":"complex","effort":"medium"}},"stages":{"plan":{"model":"complex","effort":"low","issue_complexity":false},"code":{"issue_complexity":true},"rework":{"issue_complexity":true},"merge":{"issue_complexity":false},"review":{"issue_complexity":false},"validator":{"model":"complex","effort":"medium","issue_complexity":false},"routine":{"issue_complexity":false},"security_audit":{"issue_complexity":false}}}`)
 }
 
 func ModelDefaults() config.ModelSelection {
@@ -109,7 +113,7 @@ func (s *Service) UpdateModels(ctx context.Context, scope hubapi.Scope, operatio
 	if err != nil {
 		return nil, err
 	}
-	selection, err := json.Marshal(request.Selection)
+	selection, err := config.MarshalStoredModelSelection(*request.Selection)
 	if err != nil {
 		return nil, err
 	}
