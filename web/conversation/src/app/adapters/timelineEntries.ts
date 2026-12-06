@@ -33,7 +33,7 @@ export function readActionResults(messages: readonly Message[]): ReadonlyMap<str
     const rawStatus = message.data.operator_action_status;
     if (rawStatus === "rejected" || rawStatus === "cancelled" || message.delivery === "rejected") {
       results.set(id, "cancelled");
-    } else {
+    } else if (rawStatus === "succeeded" || rawStatus === "completed" || (rawStatus === undefined && message.delivery === "completed")) {
       results.set(id, "completed");
     }
   }

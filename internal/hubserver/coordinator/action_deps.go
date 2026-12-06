@@ -75,8 +75,17 @@ type MoveAnswerDeps struct {
 type TurnWriter func(context.Context, string, func(context.Context, tenantstore.Writer, *conversations.ConversationRecord, time.Time) error, ...func(context.Context, *conversations.ConversationPublicationPlan) error) error
 
 type ActionState struct {
-	Proposal *chat.Action
-	Decision chat.ActionStatus
+	Proposal  *chat.Action
+	Decision  chat.ActionStatus
+	InputHash string
+}
+
+type ActionClaim struct {
+	Decision  chat.ActionStatus
+	InputHash string
+	MessageID string
+	Sequence  int64
+	CreatedAt time.Time
 }
 
 type ActionHTTPDeps struct {
@@ -86,7 +95,8 @@ type ActionHTTPDeps struct {
 	Authorize        func(context.Context, hubscope.NativeScope, bool) error
 	AuthorizeAction  func(context.Context, chat.Action) (context.Context, error)
 	ReadState        func(context.Context, chat.Action) (ActionState, error)
+	Claim            func(context.Context, chat.Action) (ActionClaim, error)
 	CatalogWrite     func(string) bool
 	Execute          actionExecutor
-	Publish          func(context.Context, chat.Action) error
+	Publish          func(context.Context, chat.Action, ActionClaim) error
 }

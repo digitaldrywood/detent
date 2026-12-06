@@ -917,7 +917,18 @@ func (c *coordinatorAnswerComment) write(ctx context.Context, w tenantstore.Writ
 	return c.Write(ctx, w)
 }
 
-func (s *Service) publishCoordinatorDecision(ctx context.Context, action chat.Action) error {
+func (s *Service) claimCoordinatorDecision(ctx context.Context, action chat.Action) (coordinator.ActionClaim, error) {
+	if action.ConversationID == "" || action.Mutation.Source != "chat" {
+		return coordinator.ActionClaim{}, nil
+	}
+	runtime, ok := s.conversations.Coordinator.(*coordinator.Coordinator)
+	if !ok {
+		return coordinator.ActionClaim{}, operatortool.ErrAccessDenied
+	}
+	return coordinator.ClaimDecision(ctx, action, runtime.Write)
+}
+
+func (s *Service) publishCoordinatorDecision(ctx context.Context, action chat.Action, claim coordinator.ActionClaim) error {
 	if action.ConversationID == "" || action.Mutation.Source != "chat" {
 		return nil
 	}
@@ -925,7 +936,7 @@ func (s *Service) publishCoordinatorDecision(ctx context.Context, action chat.Ac
 	if !ok {
 		return operatortool.ErrAccessDenied
 	}
-	return coordinator.PublishDecision(ctx, action, runtime.Write)
+	return coordinator.PublishDecision(ctx, action, claim, runtime.Write)
 }
 
 func (s *Service) attachCoordinatorConnection(ctx context.Context) error {
@@ -941,6 +952,9 @@ func (s *Service) moveAnswerDeps() coordinator.MoveAnswerDeps {
 
 func (s *Service) readCoordinatorActionState(ctx context.Context, action chat.Action) (coordinator.ActionState, error) {
 	var state coordinator.ActionState
+	var decisionData json.RawMessage
+	var decisionRef attachment.ArchiveReference
+	hasDecisionRef := false
 	var proposalData json.RawMessage
 	var proposalRef attachment.ArchiveReference
 	hasProposalRef := false
@@ -951,6 +965,15 @@ func (s *Service) readCoordinatorActionState(ctx context.Context, action chat.Ac
 		}
 		if len(decisions.Items) > 0 {
 			state.Decision = coordinator.DecisionStatusFromStore(decisions.Items[0])
+			decisionData = decisions.Items[0].Data
+			if decisions.Items[0].ContentReference != "" {
+				object, err := r.ConversationContent(ctx, decisions.Items[0].ContentReference)
+				if err != nil {
+					return err
+				}
+				decisionRef = object.Reference
+				hasDecisionRef = true
+			}
 		}
 		proposals, err := r.FilteredMessages(ctx, conversationstore.MessageFilter{ConversationID: action.ConversationID, OperatorActionID: action.ID, Limit: 1})
 		if err != nil {
@@ -972,6 +995,14 @@ func (s *Service) readCoordinatorActionState(ctx context.Context, action chat.Ac
 	if err != nil {
 		return coordinator.ActionState{}, err
 	}
+	if hasDecisionRef {
+		var content conversations.ConversationContent
+		if err := s.readConversationObject(ctx, action.OrganizationID, decisionRef, &content); err != nil {
+			return coordinator.ActionState{}, err
+		}
+		decisionData = content.Data
+	}
+	state.InputHash = coordinator.DecodeDecisionInputHash(decisionData)
 	if hasProposalRef {
 		var content conversations.ConversationContent
 		if err := s.readConversationObject(ctx, action.OrganizationID, proposalRef, &content); err != nil {
@@ -993,6 +1024,7 @@ func (s *Service) actionHTTPDeps() coordinator.ActionHTTPDeps {
 		Authorize:        s.authorizeConversationScopePG,
 		AuthorizeAction:  s.authorizeCoordinatorAction,
 		ReadState:        s.readCoordinatorActionState,
+		Claim:            s.claimCoordinatorDecision,
 		CatalogWrite:     coordinatorCatalogWrite,
 		Execute:          s.executeCoordinatorAction,
 		Publish:          s.publishCoordinatorDecision,
