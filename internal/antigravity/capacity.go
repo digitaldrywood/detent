@@ -31,10 +31,11 @@ type usageGroup struct {
 }
 
 type usageBucket struct {
-	ID                string  `json:"id"`
-	Window            string  `json:"window"`
-	RemainingFraction float64 `json:"remaining_fraction"`
-	ResetTime         string  `json:"reset_time"`
+	ID                string   `json:"id"`
+	Window            string   `json:"window"`
+	RemainingFraction *float64 `json:"remaining_fraction"`
+	Disabled          bool     `json:"disabled"`
+	ResetTime         string   `json:"reset_time"`
 }
 
 func (b *AgentBackend) CapacityAccount() string {
@@ -76,14 +77,21 @@ func (b *AgentBackend) ReadCapacity(ctx context.Context) (runner.CapacityObserva
 	var fiveHour, weekly *telemetry.RateLimitBucket
 	exhausted := false
 	for _, bucket := range group.Buckets {
+		if bucket.Disabled || bucket.RemainingFraction == nil {
+			continue
+		}
+		remaining := *bucket.RemainingFraction
+		if math.IsNaN(remaining) || math.IsInf(remaining, 0) {
+			continue
+		}
 		kind := antigravityWindowKind(bucket)
 		if kind == "" {
 			continue
 		}
-		percent := antigravityPercentUsed(bucket.RemainingFraction)
-		if percent >= 100 {
+		if remaining <= 0 {
 			exhausted = true
 		}
+		percent := antigravityPercentUsed(remaining)
 		observed := now
 		entry := &telemetry.RateLimitBucket{
 			WindowKind:  kind,

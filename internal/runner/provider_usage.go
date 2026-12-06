@@ -20,9 +20,11 @@ type ProviderUsage struct {
 	windows          map[string][]providercapacity.UsageWindow
 	billing          map[string]string
 	accountLabels    map[string]string
+	accountIDs       map[string]string
 	capacityMu       sync.Mutex
 	capacity         map[capacityReadKey]*capacityRead
 	capacityAccounts map[capacityReadKey]capacityReadKey
+	accountReads     map[capacityReadKey]*accountRead
 	asyncWG          sync.WaitGroup
 }
 
@@ -37,6 +39,15 @@ type capacityRead struct {
 	at          time.Time
 	observation CapacityObservation
 	err         error
+	waiters     []string
+}
+
+type accountRead struct {
+	done    chan struct{}
+	at      time.Time
+	info    AgentAccountInfo
+	err     error
+	waiters []string
 }
 
 func (u *ProviderUsage) RefreshCapacity(ctx context.Context, cfg config.AgentBackend, backend AgentBackend, now time.Time) (CapacityObservation, error) {
@@ -148,15 +159,20 @@ func (u *ProviderUsage) RefreshCapacityAsync(ctx context.Context, cfg config.Age
 		select {
 		case <-read.done:
 			if now.Before(read.at.Add(time.Minute)) {
+				obs, readErr := read.observation, read.err
 				u.capacityMu.Unlock()
+				u.observeCapacity(cfg.ID, obs, readErr)
 				return false
 			}
 		default:
+			if !slices.Contains(read.waiters, cfg.ID) {
+				read.waiters = append(read.waiters, cfg.ID)
+			}
 			u.capacityMu.Unlock()
 			return false
 		}
 	}
-	read := &capacityRead{done: make(chan struct{}), at: now}
+	read := &capacityRead{done: make(chan struct{}), at: now, waiters: []string{cfg.ID}}
 	if u.capacity == nil {
 		u.capacity = make(map[capacityReadKey]*capacityRead)
 	}
@@ -179,9 +195,92 @@ func (u *ProviderUsage) RefreshCapacityAsync(ctx context.Context, cfg config.Age
 			u.capacityAccounts[owner] = key
 		}
 		u.capacity[key] = read
+		waiters := slices.Clone(read.waiters)
 		close(read.done)
 		u.capacityMu.Unlock()
-		u.observeCapacity(cfg.ID, observation, err)
+		for _, id := range waiters {
+			u.observeCapacity(id, observation, err)
+		}
+	}()
+	return true
+}
+
+func (u *ProviderUsage) RefreshProviderAsync(ctx context.Context, cfg config.AgentBackend, backend AgentBackend, now time.Time) bool {
+	if u == nil || cfg.Disabled || backend == nil {
+		return false
+	}
+	if _, ok := backend.(AgentCapacityReader); ok {
+		return u.RefreshCapacityAsync(ctx, cfg, backend, now)
+	}
+	return u.RefreshAccountAsync(ctx, cfg, backend, now)
+}
+
+func (u *ProviderUsage) RefreshAccountAsync(ctx context.Context, cfg config.AgentBackend, backend AgentBackend, now time.Time) bool {
+	if u == nil || cfg.Disabled || backend == nil {
+		return false
+	}
+	accountProvider, hasAccount := backend.(AgentAccountProvider)
+	billingProvider, hasBilling := backend.(AgentBillingProvider)
+	if !hasAccount && !hasBilling {
+		return false
+	}
+	provider := configuredCapacityScope(agentselect.RouteSelection{BackendID: cfg.ID}, cfg, agentidentity.Identity{}).Provider
+	key := capacityReadKey{backendKind: cfg.Kind, provider: provider, account: "backend:" + cfg.ID}
+	u.capacityMu.Lock()
+	if err := ctx.Err(); err != nil {
+		u.capacityMu.Unlock()
+		return false
+	}
+	if read := u.accountReads[key]; read != nil {
+		select {
+		case <-read.done:
+			if now.Before(read.at.Add(time.Minute)) {
+				info, readErr := read.info, read.err
+				u.capacityMu.Unlock()
+				if readErr == nil {
+					u.ObserveAccount(cfg.ID, "", info.AccountLabel)
+					u.ObserveBilling(cfg.ID, info.Billing)
+				}
+				return false
+			}
+		default:
+			if !slices.Contains(read.waiters, cfg.ID) {
+				read.waiters = append(read.waiters, cfg.ID)
+			}
+			u.capacityMu.Unlock()
+			return false
+		}
+	}
+	read := &accountRead{done: make(chan struct{}), at: now, waiters: []string{cfg.ID}}
+	if u.accountReads == nil {
+		u.accountReads = make(map[capacityReadKey]*accountRead)
+	}
+	u.accountReads[key] = read
+	u.asyncWG.Add(1)
+	u.capacityMu.Unlock()
+	go func() {
+		defer u.asyncWG.Done()
+		readCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		var info AgentAccountInfo
+		var err error
+		if hasAccount {
+			info, err = accountProvider.AccountInfo(readCtx, AgentProcessRequest{})
+		} else {
+			billing, billingErr := billingProvider.BillingBasis(readCtx, AgentProcessRequest{})
+			info, err = AgentAccountInfo{Billing: billing}, billingErr
+		}
+		u.capacityMu.Lock()
+		read.info, read.err = info, err
+		waiters := slices.Clone(read.waiters)
+		close(read.done)
+		u.capacityMu.Unlock()
+		if err == nil {
+			for _, id := range waiters {
+				u.ObserveAccount(id, "", info.AccountLabel)
+				u.ObserveBilling(id, info.Billing)
+			}
+		}
 	}()
 	return true
 }
@@ -198,14 +297,14 @@ func (u *ProviderUsage) observeCapacity(backend string, observation CapacityObse
 		return
 	}
 	if err == nil {
-		u.Observe(backend, observation.RateLimits)
+		u.ObserveAccount(backend, observation.AccountID, observation.AccountLabel)
 		u.ObserveBilling(backend, observation.Billing)
-		u.ObserveAccountLabel(backend, observation.AccountLabel)
+		u.Observe(backend, observation.RateLimits)
 		return
 	}
 	if errors.Is(err, ErrCapacityReadUnsupported) {
+		u.ObserveAccount(backend, observation.AccountID, observation.AccountLabel)
 		u.ObserveBilling(backend, observation.Billing)
-		u.ObserveAccountLabel(backend, observation.AccountLabel)
 	}
 }
 
@@ -297,20 +396,49 @@ func (u *ProviderUsage) Billing(backend string) string {
 	return (providercapacity.Report{Billing: u.billing[backend]}).BillingBasis()
 }
 
-func (u *ProviderUsage) ObserveAccountLabel(backend, label string) {
-	label = strings.TrimSpace(label)
-	if u == nil || backend == "" || label == "" || !providercapacity.ValidAccountLabel(label) {
+func (u *ProviderUsage) ObserveAccount(backend, accountID, label string) {
+	if u == nil || backend == "" {
 		return
+	}
+	accountID = strings.TrimSpace(accountID)
+	label = strings.TrimSpace(label)
+	if !providercapacity.ValidAccountLabel(label) {
+		label = ""
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if u.accountLabels == nil {
-		u.accountLabels = make(map[string]string)
+	prevID := u.accountIDs[backend]
+	prevLabel := u.accountLabels[backend]
+	switched := (prevID != "" && accountID != "" && prevID != accountID) ||
+		(prevLabel != "" && label != prevLabel)
+	if switched {
+		delete(u.windows, backend)
 	}
-	if _, exists := u.accountLabels[backend]; !exists && len(u.accountLabels) >= 32 {
-		return
+	if label == "" {
+		delete(u.accountLabels, backend)
+		if accountID == "" {
+			delete(u.accountIDs, backend)
+		}
+	} else {
+		if u.accountLabels == nil {
+			u.accountLabels = make(map[string]string)
+		}
+		if _, exists := u.accountLabels[backend]; exists || len(u.accountLabels) < 32 {
+			u.accountLabels[backend] = label
+		}
 	}
-	u.accountLabels[backend] = label
+	if accountID != "" {
+		if u.accountIDs == nil {
+			u.accountIDs = make(map[string]string)
+		}
+		if _, exists := u.accountIDs[backend]; exists || len(u.accountIDs) < 32 {
+			u.accountIDs[backend] = accountID
+		}
+	}
+}
+
+func (u *ProviderUsage) ObserveAccountLabel(backend, label string) {
+	u.ObserveAccount(backend, "", label)
 }
 
 func (u *ProviderUsage) AccountLabel(backend string) string {

@@ -371,3 +371,143 @@ func TestProviderUsageRefreshCapacityAsync(t *testing.T) {
 		}
 	})
 }
+
+func TestProviderUsageAsyncCoalescesAcrossBackendIDs(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		usage := &ProviderUsage{}
+		now := time.Date(2026, 12, 6, 18, 0, 0, 0, time.UTC)
+		cfgA := config.AgentBackend{ID: "codex-a", Kind: config.AgentBackendCodex}
+		cfgB := config.AgentBackend{ID: "codex-b", Kind: config.AgentBackendCodex}
+		cfgC := config.AgentBackend{ID: "codex-c", Kind: config.AgentBackendCodex}
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var calls atomic.Int32
+		percent := 33.0
+		backend := capacityReadBackend{
+			account: "shared-profile",
+			read: func(ctx context.Context) (CapacityObservation, error) {
+				if calls.Add(1) == 1 {
+					close(started)
+				}
+				select {
+				case <-release:
+					return CapacityObservation{
+						AccountID:    "acct-1",
+						AccountLabel: "shared@example.com",
+						Billing:      "subscription",
+						Status:       CapacityStatus{Available: true},
+						RateLimits: &telemetry.RateLimits{
+							Primary: &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: &percent, ObservedAt: &now},
+						},
+					}, nil
+				case <-ctx.Done():
+					return CapacityObservation{}, ctx.Err()
+				}
+			},
+		}
+		if !usage.RefreshCapacityAsync(t.Context(), cfgA, backend, now) {
+			t.Fatal("cfgA RefreshCapacityAsync() = false, want true")
+		}
+		<-started
+		if usage.RefreshCapacityAsync(t.Context(), cfgB, backend, now) {
+			t.Fatal("in-flight cfgB RefreshCapacityAsync() = true, want false")
+		}
+		close(release)
+		usage.Wait()
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("calls = %d, want 1", got)
+		}
+		// Cache hit for a third backend ID sharing the same profile.
+		if usage.RefreshCapacityAsync(t.Context(), cfgC, backend, now.Add(10*time.Second)) {
+			t.Fatal("cache-hit cfgC RefreshCapacityAsync() = true, want false")
+		}
+		for _, id := range []string{"codex-a", "codex-b", "codex-c"} {
+			if usage.AccountLabel(id) != "shared@example.com" || usage.Billing(id) != "subscription" {
+				t.Fatalf("%s label/billing = (%q, %q)", id, usage.AccountLabel(id), usage.Billing(id))
+			}
+			windows := usage.Windows(id)
+			if len(windows) != 1 || windows[0].Kind != "five_hour" || windows[0].PercentUsed == nil || *windows[0].PercentUsed != 33 {
+				t.Fatalf("%s windows = %+v, want five_hour 33%%", id, windows)
+			}
+		}
+	})
+}
+
+func TestProviderUsageSignOutAndAccountSwitchClearStaleState(t *testing.T) {
+	t.Parallel()
+	usage := &ProviderUsage{}
+	now := time.Date(2026, 12, 6, 18, 0, 0, 0, time.UTC)
+	p1 := 60.0
+	p2 := 10.0
+
+	usage.ObserveAccount("codex", "acct-1", "first@example.com")
+	usage.Observe("codex", &telemetry.RateLimits{
+		Primary: &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: &p1, ObservedAt: &now},
+	})
+	if usage.AccountLabel("codex") != "first@example.com" || len(usage.Windows("codex")) != 1 {
+		t.Fatalf("initial state = label:%q windows:%+v", usage.AccountLabel("codex"), usage.Windows("codex"))
+	}
+
+	// Switch to a different account clears stale usage windows.
+	usage.ObserveAccount("codex", "acct-2", "second@example.com")
+	if usage.AccountLabel("codex") != "second@example.com" {
+		t.Fatalf("switched label = %q, want second@example.com", usage.AccountLabel("codex"))
+	}
+	if len(usage.Windows("codex")) != 0 {
+		t.Fatalf("stale windows survived account switch: %+v", usage.Windows("codex"))
+	}
+
+	// Record windows for second account, then sign out (empty label).
+	usage.Observe("codex", &telemetry.RateLimits{
+		Primary: &telemetry.RateLimitBucket{WindowKind: "weekly", PercentUsed: &p2, ObservedAt: &now},
+	})
+	usage.ObserveAccount("codex", "", "")
+	if usage.AccountLabel("codex") != "" {
+		t.Fatalf("sign-out label = %q, want empty", usage.AccountLabel("codex"))
+	}
+	if len(usage.Windows("codex")) != 0 {
+		t.Fatalf("stale windows survived sign-out: %+v", usage.Windows("codex"))
+	}
+}
+
+type accountOnlyBackend struct {
+	info func(context.Context, AgentProcessRequest) (AgentAccountInfo, error)
+}
+
+func (accountOnlyBackend) RunTurn(context.Context, AgentTurnRequest, AgentUpdateHandler) (AgentTurnResult, error) {
+	return AgentTurnResult{}, nil
+}
+
+func (b accountOnlyBackend) AccountInfo(ctx context.Context, req AgentProcessRequest) (AgentAccountInfo, error) {
+	return b.info(ctx, req)
+}
+
+func TestProviderUsageRefreshProviderAsyncAccountOnly(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		usage := &ProviderUsage{}
+		now := time.Date(2026, 12, 6, 18, 0, 0, 0, time.UTC)
+		cfg := config.AgentBackend{ID: "claude", Kind: config.AgentBackendClaudeCode}
+		var calls atomic.Int32
+		backend := accountOnlyBackend{
+			info: func(context.Context, AgentProcessRequest) (AgentAccountInfo, error) {
+				calls.Add(1)
+				return AgentAccountInfo{Billing: "subscription", AccountLabel: "claude-user@example.com"}, nil
+			},
+		}
+		if !usage.RefreshProviderAsync(t.Context(), cfg, backend, now) {
+			t.Fatal("first RefreshProviderAsync() = false, want true")
+		}
+		usage.Wait()
+		if usage.Billing("claude") != "subscription" || usage.AccountLabel("claude") != "claude-user@example.com" {
+			t.Fatalf("claude account = (%q, %q)", usage.Billing("claude"), usage.AccountLabel("claude"))
+		}
+		if usage.RefreshProviderAsync(t.Context(), cfg, backend, now.Add(30*time.Second)) {
+			t.Fatal("cached RefreshProviderAsync() = true, want false")
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("calls = %d, want 1", got)
+		}
+	})
+}

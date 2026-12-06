@@ -45,6 +45,21 @@ func TestReadCapacityAndBilling(t *testing.T) {
 			wantExhausted: true,
 		},
 		{
+			name:          "tiny remaining fraction rounds to 100 but is not exhausted",
+			raw:           `{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.004,"reset_time":"2026-12-06T17:51:29Z"},{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.5,"reset_time":"2026-12-12T21:51:29Z"}]}]}}}`,
+			wantBilling:   "subscription",
+			want5h:        new(100.0),
+			wantWeekly:    new(50.0),
+			want5hReset:   time.Date(2026, 12, 6, 17, 51, 29, 0, time.UTC),
+			wantWeekReset: time.Date(2026, 12, 12, 21, 51, 29, 0, time.UTC),
+			wantExhausted: false,
+		},
+		{
+			name:        "null remaining_fraction and disabled buckets skipped",
+			raw:         `{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":null,"reset_time":"2026-12-06T17:51:29Z"},{"id":"gemini-weekly","window":"weekly","remaining_fraction":0,"disabled":true,"reset_time":"2026-12-12T21:51:29Z"}]}]}}}`,
+			wantBilling: "subscription",
+		},
+		{
 			name:        "command fails",
 			raw:         `{}`,
 			exitCode:    1,
@@ -105,6 +120,12 @@ func TestReadCapacityAndBilling(t *testing.T) {
 			}
 			if obs.Status.Exhausted != tt.wantExhausted || obs.Status.Available == tt.wantExhausted {
 				t.Fatalf("status = %+v, want exhausted=%v", obs.Status, tt.wantExhausted)
+			}
+			if tt.want5h == nil && tt.wantWeekly == nil {
+				if obs.RateLimits != nil {
+					t.Fatalf("rate limits = %#v, want nil when all buckets skipped", obs.RateLimits)
+				}
+				return
 			}
 			if obs.RateLimits == nil || obs.RateLimits.Primary == nil || obs.RateLimits.Secondary == nil {
 				t.Fatalf("rate limits = %#v, want both Primary and Secondary", obs.RateLimits)

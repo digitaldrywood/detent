@@ -216,7 +216,7 @@ func withProviderUsage(reports []providercapacity.Report, usage []*runner.Provid
 				reports[i].AccountLabel = label
 			}
 			if windows := usage[0].Windows(reports[i].Backend); len(windows) > 0 {
-				reports[i].UsageWindows = windows
+				reports[i].UsageWindows = mergeUsageWindows(reports[i].UsageWindows, windows)
 			}
 		}
 		reports[i].Billing = reports[i].BillingBasis()
@@ -225,6 +225,23 @@ func withProviderUsage(reports []providercapacity.Report, usage []*runner.Provid
 		}
 	}
 	return reports
+}
+
+func mergeUsageWindows(existing, observed []providercapacity.UsageWindow) []providercapacity.UsageWindow {
+	merged := slices.Clone(existing)
+	for _, window := range observed {
+		idx := slices.IndexFunc(merged, func(prior providercapacity.UsageWindow) bool { return prior.Kind == window.Kind })
+		if idx >= 0 {
+			if !merged[idx].ObservedAt.After(window.ObservedAt) {
+				merged[idx] = window
+			}
+			continue
+		}
+		if len(merged) < providercapacity.MaxUsageWindows {
+			merged = append(merged, window)
+		}
+	}
+	return merged
 }
 
 func runnerProviderAccountInfo(ctx context.Context, cfg workflowconfig.AgentBackend) (runner.AgentAccountInfo, error) {
@@ -250,7 +267,7 @@ func runnerProviderCapacityRefresh(ctx context.Context, cfg workflowconfig.Agent
 	if err != nil {
 		return
 	}
-	usage.RefreshCapacityAsync(ctx, cfg, backend, now)
+	usage.RefreshProviderAsync(ctx, cfg, backend, now)
 }
 
 func triggerProviderCapacityRefresh(ctx context.Context, reports []providercapacity.Report, backends []workflowconfig.AgentBackend, refresh func(context.Context, workflowconfig.AgentBackend, *runner.ProviderUsage, time.Time), usage []*runner.ProviderUsage, now time.Time) {
@@ -283,15 +300,20 @@ func withProviderAccount(ctx context.Context, reports []providercapacity.Report,
 				if providercapacity.ValidBilling(observed.Billing) && observed.Billing != "" {
 					reports[i].Billing = observed.Billing
 				}
-				if label := strings.TrimSpace(observed.AccountLabel); label != "" && providercapacity.ValidAccountLabel(label) {
+				label := strings.TrimSpace(observed.AccountLabel)
+				if label != "" && providercapacity.ValidAccountLabel(label) {
 					reports[i].AccountLabel = label
+				} else {
+					reports[i].AccountLabel = ""
+				}
+				if len(usage) > 0 && usage[0] != nil {
+					usage[0].ObserveAccountLabel(reports[i].Backend, reports[i].AccountLabel)
 				}
 			}
 			break
 		}
 		if len(usage) > 0 && usage[0] != nil {
 			usage[0].ObserveBilling(reports[i].Backend, reports[i].Billing)
-			usage[0].ObserveAccountLabel(reports[i].Backend, reports[i].AccountLabel)
 		}
 	}
 	return reports

@@ -555,3 +555,65 @@ func TestRunnerProviderReportsProactiveRefreshAndAccountLabel(t *testing.T) {
 		})
 	}
 }
+
+func TestWithProviderUsageMergesFileAndCachedWindows(t *testing.T) {
+	t.Parallel()
+	base := time.Date(2026, 12, 6, 18, 0, 0, 0, time.UTC)
+	older := base.Add(-10 * time.Minute)
+	newer := base.Add(-1 * time.Minute)
+	fileWeekly := 20.0
+	fileFiveHour := 55.0
+	cachedFiveHour := 15.0
+	cachedSevenDay := 70.0
+
+	usage := &runner.ProviderUsage{}
+	usage.ObserveBilling("codex", "subscription")
+	usage.Observe("codex", &telemetry.RateLimits{
+		Primary:   &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: &cachedFiveHour, ObservedAt: &older},
+		Secondary: &telemetry.RateLimitBucket{WindowKind: "seven_day", PercentUsed: &cachedSevenDay, ObservedAt: &newer},
+	})
+
+	reports := withProviderUsage([]providercapacity.Report{{
+		Backend: "codex",
+		UsageWindows: []providercapacity.UsageWindow{
+			{Kind: "weekly", PercentUsed: &fileWeekly, ObservedAt: older},
+			{Kind: "five_hour", PercentUsed: &fileFiveHour, ObservedAt: newer},
+		},
+	}}, []*runner.ProviderUsage{usage})
+
+	got := make(map[string]providercapacity.UsageWindow, len(reports[0].UsageWindows))
+	for _, w := range reports[0].UsageWindows {
+		got[w.Kind] = w
+	}
+	if len(got) != 3 {
+		t.Fatalf("merged windows = %+v, want 3 distinct kinds", reports[0].UsageWindows)
+	}
+	if got["weekly"].PercentUsed == nil || *got["weekly"].PercentUsed != 20 {
+		t.Fatalf("weekly = %+v, want file 20%% preserved", got["weekly"])
+	}
+	if got["five_hour"].PercentUsed == nil || *got["five_hour"].PercentUsed != 55 {
+		t.Fatalf("five_hour = %+v, want newer file 55%% preserved over older cache 15%%", got["five_hour"])
+	}
+	if got["seven_day"].PercentUsed == nil || *got["seven_day"].PercentUsed != 70 {
+		t.Fatalf("seven_day = %+v, want cached 70%% merged", got["seven_day"])
+	}
+
+	// Now update cache with a NEWER five_hour window; cache should win.
+	newerCacheFiveHour := 80.0
+	evenNewer := base
+	usage.Observe("codex", &telemetry.RateLimits{
+		Primary: &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: &newerCacheFiveHour, ObservedAt: &evenNewer},
+	})
+	reports = withProviderUsage([]providercapacity.Report{{
+		Backend: "codex",
+		UsageWindows: []providercapacity.UsageWindow{
+			{Kind: "weekly", PercentUsed: &fileWeekly, ObservedAt: older},
+			{Kind: "five_hour", PercentUsed: &fileFiveHour, ObservedAt: newer},
+		},
+	}}, []*runner.ProviderUsage{usage})
+	for _, w := range reports[0].UsageWindows {
+		if w.Kind == "five_hour" && (w.PercentUsed == nil || *w.PercentUsed != 80) {
+			t.Fatalf("five_hour = %+v, want newer cache 80%%", w)
+		}
+	}
+}
