@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -486,4 +487,248 @@ func TestRunnerProviderMultiProjectAntigravity(t *testing.T) {
 			t.Fatalf("project %s DispatchCapacity = %+v, %v, want antigravity/%s", want.project.ID, requirement, err, want.model)
 		}
 	}
+}
+
+func TestRunnerProviderReportsProactiveRefreshAndAccountLabel(t *testing.T) {
+	t.Parallel()
+	for _, fileMode := range []bool{false, true} {
+		t.Run(map[bool]string{false: "catalog mode", true: "provider_capacity_file mode"}[fileMode], func(t *testing.T) {
+			now := time.Date(2026, 12, 6, 17, 45, 0, 0, time.UTC)
+			cfg := globalconfig.Config{Global: globalconfig.Settings{MaxConcurrentAgents: 4}}
+			if fileMode {
+				path := filepath.Join(t.TempDir(), "capacity.json")
+				raw, err := json.Marshal([]providercapacity.Report{{
+					Provider:      "openai",
+					Backend:       "codex",
+					AccountAlias:  "runner-alias",
+					Models:        []string{"sol"},
+					MaxConcurrent: 4,
+					Availability:  "available",
+					ObservedAt:    now,
+				}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, raw, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				cfg.Client.ProviderCapacityFile = path
+			}
+			usage := &runner.ProviderUsage{}
+			percent := 42.0
+			refreshed := make(chan struct{})
+			var refreshOnce sync.Once
+			source := runnerProviderReportsWithProbes(t.Context(), func() globalconfig.Config { return cfg }, "runner-alias", func() time.Time { return now }, providerReportProbes{
+				models: func(context.Context, workflowconfig.AgentBackend) ([]runner.AgentModel, error) {
+					return []runner.AgentModel{{ID: "sol", Model: "sol"}}, nil
+				},
+				account: func(context.Context, workflowconfig.AgentBackend) (runner.AgentAccountInfo, error) {
+					return runner.AgentAccountInfo{Billing: "subscription", AccountLabel: "operator@example.com"}, nil
+				},
+				refreshCapacity: func(_ context.Context, backend workflowconfig.AgentBackend, u *runner.ProviderUsage, at time.Time) {
+					refreshOnce.Do(func() {
+						go func() {
+							u.Observe(backend.ID, &telemetry.RateLimits{
+								Primary: &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: &percent, ObservedAt: &at},
+							})
+							close(refreshed)
+						}()
+					})
+				},
+			}, usage)
+
+			reports, err := source()
+			if err != nil || len(reports) != 1 {
+				t.Fatalf("first source() = (%+v, %v)", reports, err)
+			}
+			if reports[0].AccountLabel != "operator@example.com" || reports[0].Billing != "subscription" {
+				t.Fatalf("first report account/billing = (%q, %q), want (operator@example.com, subscription)", reports[0].AccountLabel, reports[0].Billing)
+			}
+			<-refreshed
+			reports, err = source()
+			if err != nil || len(reports) != 1 {
+				t.Fatalf("second source() = (%+v, %v)", reports, err)
+			}
+			if reports[0].AccountLabel != "operator@example.com" || reports[0].Billing != "subscription" || len(reports[0].UsageWindows) != 1 || reports[0].UsageWindows[0].Kind != "five_hour" || reports[0].UsageWindows[0].PercentUsed == nil || *reports[0].UsageWindows[0].PercentUsed != 42 {
+				t.Fatalf("second report = %+v", reports[0])
+			}
+		})
+	}
+}
+
+func TestWithProviderUsageMergesFileAndCachedWindows(t *testing.T) {
+	t.Parallel()
+	base := time.Date(2026, 12, 6, 18, 0, 0, 0, time.UTC)
+	older := base.Add(-10 * time.Minute)
+	newer := base.Add(-1 * time.Minute)
+	fileWeekly := 20.0
+	fileFiveHour := 55.0
+	cachedFiveHour := 15.0
+	cachedSevenDay := 70.0
+
+	usage := &runner.ProviderUsage{}
+	usage.ObserveBilling("codex", "subscription")
+	usage.Observe("codex", &telemetry.RateLimits{
+		Primary:   &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: &cachedFiveHour, ObservedAt: &older},
+		Secondary: &telemetry.RateLimitBucket{WindowKind: "seven_day", PercentUsed: &cachedSevenDay, ObservedAt: &newer},
+	})
+
+	reports := withProviderUsage([]providercapacity.Report{{
+		Backend: "codex",
+		UsageWindows: []providercapacity.UsageWindow{
+			{Kind: "weekly", PercentUsed: &fileWeekly, ObservedAt: older},
+			{Kind: "five_hour", PercentUsed: &fileFiveHour, ObservedAt: newer},
+		},
+	}}, []*runner.ProviderUsage{usage})
+
+	got := make(map[string]providercapacity.UsageWindow, len(reports[0].UsageWindows))
+	for _, w := range reports[0].UsageWindows {
+		got[w.Kind] = w
+	}
+	if len(got) != 3 {
+		t.Fatalf("merged windows = %+v, want 3 distinct kinds", reports[0].UsageWindows)
+	}
+	if got["weekly"].PercentUsed == nil || *got["weekly"].PercentUsed != 20 {
+		t.Fatalf("weekly = %+v, want file 20%% preserved", got["weekly"])
+	}
+	if got["five_hour"].PercentUsed == nil || *got["five_hour"].PercentUsed != 55 {
+		t.Fatalf("five_hour = %+v, want newer file 55%% preserved over older cache 15%%", got["five_hour"])
+	}
+	if got["seven_day"].PercentUsed == nil || *got["seven_day"].PercentUsed != 70 {
+		t.Fatalf("seven_day = %+v, want cached 70%% merged", got["seven_day"])
+	}
+
+	// Now update cache with a NEWER five_hour window; cache should win.
+	newerCacheFiveHour := 80.0
+	evenNewer := base
+	usage.Observe("codex", &telemetry.RateLimits{
+		Primary: &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: &newerCacheFiveHour, ObservedAt: &evenNewer},
+	})
+	reports = withProviderUsage([]providercapacity.Report{{
+		Backend: "codex",
+		UsageWindows: []providercapacity.UsageWindow{
+			{Kind: "weekly", PercentUsed: &fileWeekly, ObservedAt: older},
+			{Kind: "five_hour", PercentUsed: &fileFiveHour, ObservedAt: newer},
+		},
+	}}, []*runner.ProviderUsage{usage})
+	for _, w := range reports[0].UsageWindows {
+		if w.Kind == "five_hour" && (w.PercentUsed == nil || *w.PercentUsed != 80) {
+			t.Fatalf("five_hour = %+v, want newer cache 80%%", w)
+		}
+	}
+}
+
+func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 6, 18, 5, 0, 0, time.UTC)
+	fileWeekly := 75.0
+	newFiveHour := 12.0
+
+	t.Run("sign out clears file label and stale windows", func(t *testing.T) {
+		usage := &runner.ProviderUsage{}
+		usage.ObserveAccount("codex", "", "")
+		usage.ObserveBilling("codex", "unknown")
+
+		reports := withProviderUsage([]providercapacity.Report{{
+			Backend:      "codex",
+			AccountLabel: "old@example.com",
+			UsageWindows: []providercapacity.UsageWindow{{Kind: "weekly", PercentUsed: &fileWeekly, ObservedAt: now}},
+		}}, []*runner.ProviderUsage{usage})
+		if reports[0].AccountLabel != "" || len(reports[0].UsageWindows) != 0 {
+			t.Fatalf("signed-out report = %+v, want empty label and windows", reports[0])
+		}
+	})
+
+	t.Run("account switch drops stale file windows and keeps new cached windows", func(t *testing.T) {
+		usage := &runner.ProviderUsage{}
+		usage.ObserveAccount("codex", "acct-2", "new@example.com")
+		usage.ObserveBilling("codex", "subscription")
+		usage.Observe("codex", &telemetry.RateLimits{
+			Primary: &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: &newFiveHour, ObservedAt: &now},
+		})
+
+		reports := withProviderUsage([]providercapacity.Report{{
+			Backend:      "codex",
+			AccountLabel: "old@example.com",
+			UsageWindows: []providercapacity.UsageWindow{{Kind: "weekly", PercentUsed: &fileWeekly, ObservedAt: now}},
+		}}, []*runner.ProviderUsage{usage})
+		if reports[0].AccountLabel != "new@example.com" || len(reports[0].UsageWindows) != 1 || reports[0].UsageWindows[0].Kind != "five_hour" || *reports[0].UsageWindows[0].PercentUsed != 12 {
+			t.Fatalf("switched report = %+v, want new@example.com with only five_hour 12%%", reports[0])
+		}
+	})
+
+	t.Run("unlabeled file drops windows on confirmed sign-out and sign-in", func(t *testing.T) {
+		signedOut := &runner.ProviderUsage{}
+		signedOut.ObserveAccount("codex", "acct-unlabeled", "")
+		signedOut.Observe("codex", &telemetry.RateLimits{
+			Primary: &telemetry.RateLimitBucket{WindowKind: "weekly", PercentUsed: &fileWeekly, ObservedAt: &now},
+		})
+		signedOut.ObserveAccount("codex", "", "")
+		signedOut.ObserveBilling("codex", "unknown")
+		reports := withProviderUsage([]providercapacity.Report{{
+			Backend:      "codex",
+			UsageWindows: []providercapacity.UsageWindow{{Kind: "weekly", PercentUsed: &fileWeekly, ObservedAt: now}},
+		}}, []*runner.ProviderUsage{signedOut})
+		if reports[0].AccountLabel != "" || len(reports[0].UsageWindows) != 0 {
+			t.Fatalf("unlabeled signed-out report = %+v, want empty label and windows", reports[0])
+		}
+
+		signedIn := &runner.ProviderUsage{}
+		signedIn.ObserveAccount("codex", "acct-2", "new@example.com")
+		signedIn.ObserveBilling("codex", "subscription")
+		signedIn.Observe("codex", &telemetry.RateLimits{
+			Primary: &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: &newFiveHour, ObservedAt: &now},
+		})
+		reports = withProviderUsage([]providercapacity.Report{{
+			Backend:      "codex",
+			UsageWindows: []providercapacity.UsageWindow{{Kind: "weekly", PercentUsed: &fileWeekly, ObservedAt: now}},
+		}}, []*runner.ProviderUsage{signedIn})
+		if reports[0].AccountLabel != "new@example.com" || len(reports[0].UsageWindows) != 1 || reports[0].UsageWindows[0].Kind != "five_hour" || *reports[0].UsageWindows[0].PercentUsed != 12 {
+			t.Fatalf("unlabeled signed-in report = %+v, want new@example.com with only five_hour 12%%", reports[0])
+		}
+	})
+
+	t.Run("identity-agnostic agy quota read preserves file label and unrefreshed windows", func(t *testing.T) {
+		usage := &runner.ProviderUsage{}
+		cfg := workflowconfig.AgentBackend{ID: "antigravity", Kind: workflowconfig.AgentBackendAntigravity}
+		backend := fakeAntigravityCapacityBackend{
+			read: func(context.Context) (runner.CapacityObservation, error) {
+				return runner.CapacityObservation{
+					AccountKnown: false,
+					Billing:      "subscription",
+					RateLimits: &telemetry.RateLimits{
+						Primary: &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: &newFiveHour, ObservedAt: &now},
+					},
+				}, nil
+			},
+		}
+		if _, err := usage.RefreshCapacity(t.Context(), cfg, backend, now); err != nil {
+			t.Fatal(err)
+		}
+		if snap := usage.Snapshot("antigravity"); snap.AccountObserved {
+			t.Fatalf("agy snapshot marked AccountObserved=true: %+v", snap)
+		}
+		reports := withProviderUsage([]providercapacity.Report{{
+			Backend:      "antigravity",
+			AccountLabel: "agy@example.com",
+			UsageWindows: []providercapacity.UsageWindow{{Kind: "weekly", PercentUsed: &fileWeekly, ObservedAt: now}},
+		}}, []*runner.ProviderUsage{usage})
+		if reports[0].AccountLabel != "agy@example.com" || len(reports[0].UsageWindows) != 2 {
+			t.Fatalf("agy file report = %+v, want agy@example.com with both weekly and five_hour", reports[0])
+		}
+	})
+}
+
+type fakeAntigravityCapacityBackend struct {
+	read func(context.Context) (runner.CapacityObservation, error)
+}
+
+func (fakeAntigravityCapacityBackend) RunTurn(context.Context, runner.AgentTurnRequest, runner.AgentUpdateHandler) (runner.AgentTurnResult, error) {
+	return runner.AgentTurnResult{}, nil
+}
+
+func (fakeAntigravityCapacityBackend) CapacityAccount() string { return "agy" }
+
+func (b fakeAntigravityCapacityBackend) ReadCapacity(ctx context.Context) (runner.CapacityObservation, error) {
+	return b.read(ctx)
 }

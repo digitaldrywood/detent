@@ -511,12 +511,24 @@ func creditsBucketFromCodex(credits *CreditsSnapshot) *telemetry.RateLimitBucket
 	}
 }
 
+var _ runner.AgentBillingProvider = (*AgentBackend)(nil)
+var _ runner.AgentAccountProvider = (*AgentBackend)(nil)
+
 func (b *AgentBackend) BillingBasis(ctx context.Context, process runner.AgentProcessRequest) (string, error) {
+	info, err := b.AccountInfo(ctx, process)
+	return info.Billing, err
+}
+
+func (b *AgentBackend) AccountInfo(ctx context.Context, process runner.AgentProcessRequest) (runner.AgentAccountInfo, error) {
 	launch, finish := process.OwnProviderLaunch(ctx)
 	account, err := b.client.Account(withAgentProcess(launch, process))
 	err = finish(err)
 	if err != nil {
-		return "unknown", err
+		return runner.AgentAccountInfo{Billing: "unknown"}, err
 	}
-	return account.BillingBasis(), nil
+	return runner.AgentAccountInfo{
+		Billing:      account.BillingBasis(),
+		AccountLabel: account.Email,
+		AccountKnown: true,
+	}, nil
 }

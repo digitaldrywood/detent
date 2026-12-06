@@ -5,14 +5,24 @@ import (
 	"encoding/json"
 	"errors"
 	"os/exec"
+	"strings"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/procgroup"
+	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runner"
 	commandshell "github.com/digitaldrywood/detent/internal/shell"
 )
 
+var _ runner.AgentBillingProvider = (*AgentBackend)(nil)
+var _ runner.AgentAccountProvider = (*AgentBackend)(nil)
+
 func (b *AgentBackend) BillingBasis(ctx context.Context, process runner.AgentProcessRequest) (string, error) {
+	info, err := b.AccountInfo(ctx, process)
+	return info.Billing, err
+}
+
+func (b *AgentBackend) AccountInfo(ctx context.Context, process runner.AgentProcessRequest) (runner.AgentAccountInfo, error) {
 	ctx, cancel := context.WithTimeout(contextOrBackground(ctx), 10*time.Second)
 	defer cancel()
 	var cmd *exec.Cmd
@@ -25,7 +35,7 @@ func (b *AgentBackend) BillingBasis(ctx context.Context, process runner.AgentPro
 		}
 	}
 	if cmd == nil {
-		return "unknown", ErrNilCommand
+		return runner.AgentAccountInfo{Billing: "unknown"}, ErrNilCommand
 	}
 	cmd.Dir = process.Workspace
 	procgroup.SetEnvironment(cmd, process.Environment)
@@ -34,18 +44,27 @@ func (b *AgentBackend) BillingBasis(ctx context.Context, process runner.AgentPro
 	output := newTailBuffer(16 * 1024)
 	cmd.Stdout = output
 	if err := commandshell.RunCommand(ctx, cmd); err != nil {
-		return "unknown", errors.New("claude authentication observation unavailable")
+		return runner.AgentAccountInfo{Billing: "unknown"}, errors.New("claude authentication observation unavailable")
 	}
 	var status struct {
 		LoggedIn     bool   `json:"loggedIn"`
 		AuthMethod   string `json:"authMethod"`
 		APIKeySource string `json:"apiKeySource"`
+		Email        string `json:"email"`
 	}
 	if err := json.Unmarshal([]byte(output.String()), &status); err != nil {
-		return "unknown", errors.New("claude authentication observation invalid")
+		return runner.AgentAccountInfo{Billing: "unknown"}, errors.New("claude authentication observation invalid")
 	}
 	if !status.LoggedIn {
-		return "unknown", nil
+		return runner.AgentAccountInfo{Billing: "unknown", AccountKnown: true}, nil
 	}
-	return claudeBilling(claudeEvent{APIKeySource: status.APIKeySource, AuthSource: status.AuthMethod}), nil
+	label := strings.TrimSpace(status.Email)
+	if !providercapacity.ValidAccountLabel(label) {
+		label = ""
+	}
+	return runner.AgentAccountInfo{
+		Billing:      claudeBilling(claudeEvent{APIKeySource: status.APIKeySource, AuthSource: status.AuthMethod}),
+		AccountLabel: label,
+		AccountKnown: true,
+	}, nil
 }

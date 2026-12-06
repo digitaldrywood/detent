@@ -189,6 +189,7 @@ func TestRunnerProviderReportsPreserveFidelity(t *testing.T) {
 			reports := batchProviderReports(now, 2, 3)
 			for i := range reports {
 				reports[i].AccountAlias = fmt.Sprintf("%s_%s_%d", org, runner, i)
+				reports[i].AccountLabel = fmt.Sprintf("user-%s-%d@example.com", runner, i)
 			}
 			write(t, org, runner, reports, "", false)
 		}

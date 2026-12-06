@@ -275,6 +275,16 @@ type AgentBillingProvider interface {
 	BillingBasis(context.Context, AgentProcessRequest) (string, error)
 }
 
+type AgentAccountInfo struct {
+	Billing      string
+	AccountLabel string
+	AccountKnown bool
+}
+
+type AgentAccountProvider interface {
+	AccountInfo(context.Context, AgentProcessRequest) (AgentAccountInfo, error)
+}
+
 type AgentDefaultModelProvider = agentselect.DefaultModelProvider[AgentProcessRequest]
 
 type AgentProcessRequest struct {
