@@ -379,6 +379,9 @@ func (c *Client) PublishContent(ctx context.Context, organization string, conten
 	return callAuthority[attachment.ArchiveReference](ctx, c, "PublishContent", ContentRequest{Organization: organization, Content: content, Deadline: deadline})
 }
 func (c *Client) DeleteContent(ctx context.Context, organization string, ref attachment.ArchiveReference) error {
+	if err := attachment.CheckDeleteGuard(ctx); err != nil {
+		return err
+	}
 	_, err := c.Content(ctx, ContentRequest{Organization: organization, Reference: ref, Delete: true})
 	return err
 }
