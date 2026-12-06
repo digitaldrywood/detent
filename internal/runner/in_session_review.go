@@ -429,6 +429,10 @@ func (r *Runner) runRemoteValidationCommand(ctx context.Context, info workspace.
 		shortSHA = shortSHA[:12]
 	}
 	scratchRef := "refs/detent/checks/" + refID + "-" + shortSHA
+	treeSHA, err := remotecheck.ResolveTreeSHA(checkCtx, info.Path, head)
+	if err != nil {
+		return gate.CommandResult{}, fmt.Errorf("resolve remote validation tree: %w", err)
+	}
 	if err := remotecheck.PushScratchRef(checkCtx, info.Path, "origin", head, scratchRef); err != nil {
 		return gate.CommandResult{}, fmt.Errorf("push remote validation ref: %w", err)
 	}
@@ -450,11 +454,14 @@ func (r *Runner) runRemoteValidationCommand(ctx context.Context, info workspace.
 		return gate.CommandResult{}, fmt.Errorf("remote validation gate: %w", err)
 	}
 	finishedAt := time.Now().UTC()
-	if job.StartedAt != nil {
-		startedAt = *job.StartedAt
+	if job.StartedAt != nil && !job.StartedAt.IsZero() {
+		startedAt = job.StartedAt.UTC()
 	}
-	if job.FinishedAt != nil {
-		finishedAt = *job.FinishedAt
+	if job.FinishedAt != nil && !job.FinishedAt.IsZero() {
+		finishedAt = job.FinishedAt.UTC()
+	}
+	if finishedAt.Before(startedAt) {
+		finishedAt = startedAt
 	}
 	redactedOutput := tracker.RedactGateOutput(job.OutputSummary)
 	if job.Status == tracker.RemoteCheckJobStatusCancelled {
@@ -472,12 +479,28 @@ func (r *Runner) runRemoteValidationCommand(ctx context.Context, info workspace.
 	} else if job.Status == tracker.RemoteCheckJobStatusCompleted {
 		exitCode = 0
 	}
+	if exitCode < 0 || exitCode > 255 {
+		exitCode = 1
+	}
+	durationNS := finishedAt.Sub(startedAt).Nanoseconds()
+	if durationNS <= 0 {
+		durationNS = 1
+	}
+	outputLimit := tracker.NativeFinalizationTextLimit
+	if exitCode == 0 && outputLimit > 64*1024 {
+		outputLimit = 64 * 1024
+	}
+	boundedOutput, truncated := runtimeoutput.Diagnostic(redactedOutput, outputLimit)
 	return gate.CommandResult{
-		Command:    command,
-		ExitCode:   exitCode,
-		Output:     redactedOutput,
-		HeadSHA:    head,
-		StartedAt:  startedAt,
-		FinishedAt: finishedAt,
+		Command:         command,
+		Stage:           gate.StageSourceFinalization,
+		ExitCode:        exitCode,
+		Output:          boundedOutput,
+		OutputTruncated: job.OutputTruncated || truncated,
+		HeadSHA:         head,
+		TreeSHA:         treeSHA,
+		DurationNS:      durationNS,
+		StartedAt:       startedAt,
+		FinishedAt:      finishedAt,
 	}, nil
 }
