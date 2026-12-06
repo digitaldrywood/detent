@@ -620,3 +620,150 @@ func TestSchedulerDevelopmentBuildSkipsDiscovery(t *testing.T) {
 		})
 	}
 }
+
+func TestSchedulerEnrolledAlreadyOnTarget(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name           string
+		runningVersion string
+		requestVersion string
+		lastApplied    string
+		staleRevision  bool
+		unsupported    bool
+		priorRefused   bool
+		wantStatus     string
+		wantReason     string
+	}{
+		{
+			name:           "already on verified target resolves running",
+			runningVersion: "1.2.4",
+			requestVersion: "1.2.4",
+			wantStatus:     "running",
+		},
+		{
+			name:           "already on verified target with stale revision after out-of-band rollout resolves running",
+			runningVersion: "1.2.4",
+			requestVersion: "1.2.4",
+			staleRevision:  true,
+			wantStatus:     "running",
+		},
+		{
+			name:           "prefixed verified running version satisfies unprefixed request",
+			runningVersion: "v1.2.4",
+			requestVersion: "1.2.4",
+			wantStatus:     "running",
+		},
+		{
+			name:           "stale refused receipt for same request heals when already on verified target",
+			runningVersion: "1.2.4",
+			requestVersion: "1.2.4",
+			staleRevision:  true,
+			priorRefused:   true,
+			wantStatus:     "running",
+		},
+		{
+			name:           "unsupported runner still refuses even on target version",
+			runningVersion: "1.2.4",
+			requestVersion: "1.2.4",
+			unsupported:    true,
+			wantStatus:     "refused",
+			wantReason:     enrolledTargetRefusal,
+		},
+		{
+			name:           "incompatible target while behind Hub version still refuses",
+			runningVersion: "1.2.3",
+			requestVersion: "1.2.4",
+			staleRevision:  true,
+			wantStatus:     "refused",
+			wantReason:     enrolledTargetRefusal,
+		},
+		{
+			name:           "newer applied artifact awaiting restart is preserved",
+			runningVersion: "1.2.3",
+			requestVersion: "1.2.3",
+			lastApplied:    "1.2.5",
+			wantStatus:     "refused",
+			wantReason:     enrolledTargetRefusal,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+			running := runnerauth.BuildEvidence{
+				Version:         test.runningVersion,
+				Commit:          strings.Repeat("a", 40),
+				Source:          "release",
+				SHA256:          strings.Repeat("b", 64),
+				OS:              "linux",
+				Architecture:    "amd64",
+				VerifiedRelease: true,
+				ObservedAt:      now,
+			}
+			updater := &schedulerUpdaterStub{checkStatus: Status{Action: ActionUpToDate, LatestVersion: "1.2.4"}}
+			reservations, restarts := 0, 0
+			statePath := filepath.Join(t.TempDir(), "scheduler.json")
+			config := SchedulerConfig{
+				CheckInterval:      time.Hour,
+				StatePath:          statePath,
+				Updater:            updater,
+				RunningBuild:       running,
+				LastAppliedVersion: test.lastApplied,
+				ReserveIdle:        func(context.Context) (func(), bool) { reservations++; return func() {}, true },
+				ReserveDrain: func(context.Context) (func(), error) {
+					t.Fatal("already-on-target update drained runner")
+					return nil, ErrRefused
+				},
+				RequestRestart: func(string) bool { restarts++; return true },
+				Now:            func() time.Time { return now },
+			}
+			if test.unsupported {
+				config.RequestRestart = nil
+			}
+			request := runnerauth.UpdateRequest{
+				RequestedAt:           now.Add(-time.Minute),
+				ID:                    "update-follow-hub",
+				Service:               "detent",
+				ExpectedBuildRevision: strings.Repeat("e", 64),
+				Version:               test.requestVersion,
+				Release:               true,
+				FromRelease:           true,
+				FollowHub:             true,
+			}
+			if test.priorRefused {
+				prior := &runnerauth.UpdateReceipt{
+					Request:       request,
+					Status:        "refused",
+					FailureReason: enrolledTargetRefusal,
+					ObservedAt:    now.Add(-30 * time.Second),
+				}
+				if err := saveSchedulerState(statePath, schedulerState{LastCheckAt: now, EnrolledReceipt: prior}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			scheduler, err := NewScheduler(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			initial := scheduler.EnrolledUpdate(t.Context(), running, nil)
+			if !test.staleRevision {
+				request.ExpectedBuildRevision = initial.Revision
+			}
+			observed := scheduler.EnrolledUpdate(t.Context(), running, &request)
+			if observed == nil || observed.Validate() != nil || observed.Receipt == nil {
+				t.Fatalf("observed=%+v", observed)
+			}
+			if observed.Receipt.Status != test.wantStatus || observed.Receipt.FailureReason != test.wantReason {
+				t.Fatalf("receipt status=%q reason=%q, want status=%q reason=%q", observed.Receipt.Status, observed.Receipt.FailureReason, test.wantStatus, test.wantReason)
+			}
+			if test.wantStatus == "running" {
+				if observed.Receipt.Applied == nil || !observed.Receipt.Applied.Matches(running) || observed.Receipt.Running == nil || !observed.Receipt.Running.Matches(running) {
+					t.Fatalf("running receipt missing build evidence: %+v", observed.Receipt)
+				}
+			}
+			repeated := scheduler.EnrolledUpdate(t.Context(), running, &request)
+			if repeated == nil || repeated.Receipt == nil || repeated.Receipt.Status != test.wantStatus || updater.applyCalls != 0 || reservations != 0 || restarts != 0 {
+				t.Fatalf("repeated=%+v applies=%d reservations=%d restarts=%d", repeated, updater.applyCalls, reservations, restarts)
+			}
+		})
+	}
+}
