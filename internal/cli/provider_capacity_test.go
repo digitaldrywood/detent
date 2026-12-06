@@ -659,6 +659,10 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 
 	t.Run("unlabeled file drops windows on confirmed sign-out and sign-in", func(t *testing.T) {
 		signedOut := &runner.ProviderUsage{}
+		signedOut.ObserveAccount("codex", "acct-unlabeled", "")
+		signedOut.Observe("codex", &telemetry.RateLimits{
+			Primary: &telemetry.RateLimitBucket{WindowKind: "weekly", PercentUsed: &fileWeekly, ObservedAt: &now},
+		})
 		signedOut.ObserveAccount("codex", "", "")
 		signedOut.ObserveBilling("codex", "unknown")
 		reports := withProviderUsage([]providercapacity.Report{{

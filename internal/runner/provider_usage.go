@@ -475,7 +475,8 @@ func (u *ProviderUsage) observeAccountLocked(backend, accountID, label string) {
 	prevID := u.accountIDs[backend]
 	prevLabel := u.accountLabels[backend]
 	switched := (prevID != "" && accountID != "" && prevID != accountID) ||
-		(prevLabel != "" && label != prevLabel)
+		(prevLabel != "" && label != prevLabel) ||
+		(accountID == "" && label == "")
 	if switched {
 		delete(u.windows, backend)
 	}

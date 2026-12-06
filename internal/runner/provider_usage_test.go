@@ -469,6 +469,16 @@ func TestProviderUsageSignOutAndAccountSwitchClearStaleState(t *testing.T) {
 	if len(usage.Windows("codex")) != 0 {
 		t.Fatalf("stale windows survived sign-out: %+v", usage.Windows("codex"))
 	}
+
+	// Account with accountID and cached weekly window (no label) signs out.
+	usage.ObserveAccount("codex", "acct-unlabeled", "")
+	usage.Observe("codex", &telemetry.RateLimits{
+		Primary: &telemetry.RateLimitBucket{WindowKind: "weekly", PercentUsed: &p2, ObservedAt: &now},
+	})
+	usage.ObserveAccount("codex", "", "")
+	if snap := usage.Snapshot("codex"); !snap.AccountObserved || snap.AccountLabel != "" || len(snap.Windows) != 0 {
+		t.Fatalf("unlabeled accountID sign-out snapshot = %+v, want empty windows", snap)
+	}
 }
 
 type accountOnlyBackend struct {
