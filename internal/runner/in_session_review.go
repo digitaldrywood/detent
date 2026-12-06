@@ -471,7 +471,7 @@ func (r *Runner) runRemoteValidationCommand(ctx context.Context, info workspace.
 		return gate.CommandResult{}, fmt.Errorf("remote validation gate instance failure: %s", redactedOutput)
 	}
 	if !job.ReusedReceipt && !strings.HasPrefix(strings.TrimSpace(job.ClaimedByRunnerID), "runner_") {
-		return gate.CommandResult{}, fmt.Errorf("remote validation gate completed without an enrolled runner identity")
+		return gate.CommandResult{}, errors.New("remote validation gate completed without an enrolled runner identity")
 	}
 	exitCode := 1
 	if job.ExitCode != nil {
