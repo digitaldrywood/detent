@@ -339,6 +339,53 @@ func TestSubmitAndWaitCancelsOnRepeatedPollErrors(t *testing.T) {
 	}
 }
 
+type sequenceHubClient struct {
+	fakeHubClient
+	polls   int
+	results []tracker.RemoteCheckJob
+}
+
+func (s *sequenceHubClient) GetRemoteCheckJob(_ context.Context, _ string) (tracker.RemoteCheckJob, error) {
+	idx := s.polls
+	s.polls++
+	if idx >= len(s.results) {
+		return s.results[len(s.results)-1], nil
+	}
+	return s.results[idx], nil
+}
+
+func TestSubmitAndWaitInvokesOnPollWhileRunning(t *testing.T) {
+	t.Parallel()
+	hub := &sequenceHubClient{
+		results: []tracker.RemoteCheckJob{
+			{JobID: "chk_seq", Status: tracker.RemoteCheckJobStatusQueued},
+			{JobID: "chk_seq", Status: tracker.RemoteCheckJobStatusRunning},
+			{JobID: "chk_seq", Status: tracker.RemoteCheckJobStatusCompleted},
+		},
+	}
+	var seen []string
+	job, err := SubmitAndWait(t.Context(), hub, tracker.RemoteCheckJobSubmitRequest{
+		IdempotencyKey: "idem-poll-cb",
+		HeadSHA:        strings.Repeat("c", 40),
+		Command:        "make pr-gate",
+	}, SubmitOptions{
+		PollInitial: time.Millisecond,
+		Sleep:       func(context.Context, time.Duration) error { return nil },
+		OnPoll: func(_ context.Context, current tracker.RemoteCheckJob) {
+			seen = append(seen, current.Status)
+		},
+	})
+	if err != nil {
+		t.Fatalf("SubmitAndWait() error = %v", err)
+	}
+	if job.Status != tracker.RemoteCheckJobStatusCompleted {
+		t.Fatalf("job.Status = %q, want completed", job.Status)
+	}
+	if len(seen) != 2 || seen[0] != tracker.RemoteCheckJobStatusQueued || seen[1] != tracker.RemoteCheckJobStatusRunning {
+		t.Fatalf("OnPoll statuses = %v, want [queued running]", seen)
+	}
+}
+
 func TestWarmCheckoutInitializesFromRemoteURL(t *testing.T) {
 	t.Parallel()
 	bareDir, workDir := initTestRepo(t)

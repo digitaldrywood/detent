@@ -108,6 +108,9 @@ func (e *nativeExecution) ObserveRuntime(ctx context.Context, observation tracke
 	publish := heartbeatDue || previous == nil || len(before.Phases) == 0 && len(current.Phases) > 0 || current.Phase != before.Phase || !reflect.DeepEqual(current.WorkerLaunch, before.WorkerLaunch) || !reflect.DeepEqual(current.Identity, before.Identity) || !reflect.DeepEqual(current.Landing, before.Landing)
 	changed := heartbeatDue || previous == nil || !reflect.DeepEqual(current, before)
 	if !changed {
+		if previous != nil && observation.HeartbeatAt.After(previous.HeartbeatAt) {
+			e.data.Runtime = &observation
+		}
 		return nil
 	}
 	e.data.Runtime = &observation
