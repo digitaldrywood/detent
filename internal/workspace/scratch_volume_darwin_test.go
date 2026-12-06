@@ -6,14 +6,15 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"golang.org/x/sys/unix"
 
 	"github.com/digitaldrywood/detent/internal/toolcache"
+	"github.com/digitaldrywood/detent/internal/workspace/internal/scratchvol"
 )
 
 type cancelAfterMountContext struct {
@@ -284,24 +285,36 @@ func TestScratchVolumeLifecycleCleanup(t *testing.T) {
 	}
 }
 
-func TestDetachScratchVolumesVerifiesKernelMounts(t *testing.T) {
+func TestCleanupScratchVolumesOmittedMounts(t *testing.T) {
+	const budget = 64 << 20
 	tests := []struct {
-		name           string
-		visibleOnCall  int
-		wantErr        error
-		wantDetaches   int
-		wantFailedMark bool
+		name              string
+		failFirst         bool
+		failSecond        bool
+		wantErr           bool
+		wantFirstRemoved  bool
+		wantSecondRemoved bool
 	}{
 		{
-			name:          "retries when hdiutil info transiently omits active mount",
-			visibleOnCall: 2,
-			wantDetaches:  1,
+			name:              "omitted mount is detached via kernel mount table",
+			wantFirstRemoved:  true,
+			wantSecondRemoved: true,
 		},
 		{
-			name:           "fails closed and preserves backing image when mount stays active until deadline",
-			visibleOnCall:  0,
-			wantErr:        context.DeadlineExceeded,
-			wantFailedMark: true,
+			name:              "partial detach failure preserves omitted mount backing file when detach fails",
+			failFirst:         true,
+			failSecond:        true,
+			wantErr:           true,
+			wantFirstRemoved:  false,
+			wantSecondRemoved: false,
+		},
+		{
+			name:              "partial detach failure detaches omitted mount while preserving failed backing file",
+			failFirst:         true,
+			failSecond:        false,
+			wantErr:           true,
+			wantFirstRemoved:  false,
+			wantSecondRemoved: true,
 		},
 	}
 	for _, tc := range tests {
@@ -310,78 +323,101 @@ func TestDetachScratchVolumesVerifiesKernelMounts(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			imagePath := filepath.Join(root, scratchVolumeImage)
-			mountPath := filepath.Join(root, scratchVolumeMount)
-			if err := os.WriteFile(imagePath, []byte("dmg"), 0o600); err != nil {
+			registerScratchVolumeCleanup(t, root)
+			ctx := t.Context()
+			firstOwner := AttemptWorkspace{Organization: "org_example", Project: "prj_example", Attempt: "attempt_55555555555555555555555555555555"}
+			secondOwner := AttemptWorkspace{Organization: "org_example", Project: "prj_example", Attempt: "attempt_66666666666666666666666666666666"}
+			firstOuter, err := firstOwner.PrepareScratch(root)
+			if err != nil {
 				t.Fatal(err)
 			}
-			if err := os.Mkdir(mountPath, 0o700); err != nil {
+			secondOuter, err := secondOwner.PrepareScratch(root)
+			if err != nil {
 				t.Fatal(err)
 			}
-			synctest.Test(t, func(t *testing.T) {
-				ctx := t.Context()
-				if tc.wantErr != nil {
-					var cancel context.CancelFunc
-					ctx, cancel = context.WithTimeout(ctx, 100*time.Millisecond)
-					defer cancel()
-				}
-				mounted := true
-				infoCalls := 0
-				detaches := 0
-				failed := make(map[string]struct{})
-				imageCmd := func(_ context.Context, plist []byte, args ...string) ([]byte, error) {
-					if len(args) == 0 {
-						if string(plist) == "present" {
-							return json.Marshal(map[string]any{
-								"images": []map[string]any{{
-									"image-path": imagePath,
-									"system-entities": []map[string]any{{
-										"dev-entry":   "/dev/disk99",
-										"mount-point": mountPath,
-									}},
-								}},
-							})
+			if _, err := prepareIsolatedScratchVolume(ctx, root, firstOuter, budget); err != nil {
+				t.Fatal(err)
+			}
+			secondMount, err := prepareIsolatedScratchVolume(ctx, root, secondOuter, budget)
+			if err != nil {
+				t.Fatal(err)
+			}
+			firstImage := filepath.Join(firstOuter, scratchVolumeImage)
+			secondImage := filepath.Join(secondOuter, scratchVolumeImage)
+
+			origRun := scratchvol.RunImageCommand
+			t.Cleanup(func() { scratchvol.RunImageCommand = origRun })
+			scratchvol.RunImageCommand = func(cmdCtx context.Context, plist []byte, args ...string) ([]byte, error) {
+				if len(args) == 0 && len(plist) > 0 {
+					decoded, err := origRun(cmdCtx, plist)
+					if err != nil {
+						return nil, err
+					}
+					var payload map[string]any
+					if err := json.Unmarshal(decoded, &payload); err != nil {
+						return nil, err
+					}
+					if images, ok := payload["images"].([]any); ok {
+						filtered := make([]any, 0, len(images))
+						for _, raw := range images {
+							entry, ok := raw.(map[string]any)
+							if !ok {
+								continue
+							}
+							imagePath, _ := entry["image-path"].(string)
+							if imagePath == secondImage {
+								continue
+							}
+							if !tc.failFirst && imagePath == firstImage {
+								continue
+							}
+							filtered = append(filtered, raw)
 						}
-						return []byte(`{"images":[]}`), nil
+						payload["images"] = filtered
 					}
-					switch args[0] {
-					case "info":
-						infoCalls++
-						if tc.visibleOnCall > 0 && infoCalls >= tc.visibleOnCall && mounted {
-							return []byte("present"), nil
-						}
-						return []byte("empty"), nil
-					case "detach":
-						detaches++
-						mounted = false
-						return nil, nil
-					default:
-						t.Fatalf("unexpected hdiutil command %v", args)
-						return nil, nil
+					return json.Marshal(payload)
+				}
+				if len(args) > 0 && args[0] == "detach" {
+					target := args[len(args)-1]
+					if tc.failSecond && target == secondMount {
+						return nil, errors.New("injected second detach failure")
+					}
+					if tc.failFirst && target != secondMount && !slices.Contains(args, secondMount) {
+						return nil, errors.New("injected first detach failure")
 					}
 				}
-				listMounts := func(string) ([]string, error) {
-					if mounted {
-						return []string{mountPath}, nil
-					}
-					return nil, nil
-				}
-				err := detachScratchVolumesWith(ctx, root, failed, imageCmd, listMounts)
-				if tc.wantErr != nil {
-					if !errors.Is(err, tc.wantErr) {
-						t.Fatalf("detachScratchVolumesWith() error = %v, want %v", err, tc.wantErr)
-					}
-				} else if err != nil {
-					t.Fatalf("detachScratchVolumesWith() unexpected error = %v", err)
-				}
-				if detaches != tc.wantDetaches {
-					t.Fatalf("detaches = %d, want %d", detaches, tc.wantDetaches)
-				}
-				_, markedFailed := failed[imagePath]
-				if markedFailed != tc.wantFailedMark {
-					t.Fatalf("failed[%s] = %t, want %t", imagePath, markedFailed, tc.wantFailedMark)
-				}
-			})
+				return origRun(cmdCtx, plist, args...)
+			}
+
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+			defer cancel()
+			err = CleanupScratchVolumes(cleanupCtx, root)
+			if tc.wantErr && err == nil {
+				t.Fatal("CleanupScratchVolumes() = nil, want error")
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("CleanupScratchVolumes() = %v, want nil", err)
+			}
+			_, firstStatErr := os.Lstat(firstImage)
+			if tc.wantFirstRemoved && !errors.Is(firstStatErr, os.ErrNotExist) {
+				t.Fatalf("first image stat = %v, want ErrNotExist", firstStatErr)
+			}
+			if !tc.wantFirstRemoved && firstStatErr != nil {
+				t.Fatalf("first image stat = %v, want preserved backing file", firstStatErr)
+			}
+			_, secondStatErr := os.Lstat(secondImage)
+			if tc.wantSecondRemoved && !errors.Is(secondStatErr, os.ErrNotExist) {
+				t.Fatalf("second image stat = %v, want ErrNotExist", secondStatErr)
+			}
+			if !tc.wantSecondRemoved && secondStatErr != nil {
+				t.Fatalf("second image stat = %v, want preserved backing file", secondStatErr)
+			}
+
+			scratchvol.RunImageCommand = origRun
+			if err := CleanupScratchVolumes(cleanupCtx, root); err != nil {
+				t.Fatalf("final CleanupScratchVolumes() = %v", err)
+			}
+			assertNoScratchVolumesUnder(t, root)
 		})
 	}
 }
