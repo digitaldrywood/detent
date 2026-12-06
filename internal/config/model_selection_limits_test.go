@@ -377,6 +377,37 @@ func TestModelSelectionLegacyJSONDecoding(t *testing.T) {
 		t.Fatalf("cleared code level effective effort = %q, want %q", got, "high")
 	}
 
+	// Explicit empty review model clears inherited org review model without retaining it or backfilling a default.
+	orgReviewModelOnlyRaw := []byte(`{"enabled":true,"normal_model":"gpt-6.1-sol","default_level":"normal","levels":{"normal":{"model":"normal","effort":"high"}},"stages":{"review":{"model":"claude-fable-5-2","issue_complexity":false}}}`)
+	orgReviewModelOnly, err := UnmarshalStoredModelSelection(orgReviewModelOnlyRaw)
+	if err != nil {
+		t.Fatalf("UnmarshalStoredModelSelection(orgReviewModelOnly) error = %v", err)
+	}
+	projectClearedReviewModel, err := UnmarshalStoredModelSelectionWithBase([]byte(`{"stages":{"review":{"model":""}}}`), orgReviewModelOnlyRaw)
+	if err != nil {
+		t.Fatalf("UnmarshalStoredModelSelectionWithBase(projectClearedReviewModel) error = %v", err)
+	}
+	if projectClearedReviewModel.Stages["review"].Model == nil || *projectClearedReviewModel.Stages["review"].Model != "" {
+		t.Fatalf("project cleared review model = %v, want explicit empty string", projectClearedReviewModel.Stages["review"].Model)
+	}
+	clearedReviewModelEffective := ResolveCloudModelSelection(orgReviewModelOnly, projectClearedReviewModel)
+	if got := selectionString(clearedReviewModelEffective.Stages["review"].Model); got != "" {
+		t.Fatalf("cleared review model effective model = %q, want empty", got)
+	}
+
+	// Explicit empty review backend and model clears both org review fields without backfilling normal level model.
+	projectClearedReviewBackendAndModel, err := UnmarshalStoredModelSelectionWithBase([]byte(`{"stages":{"review":{"backend":"","model":""}}}`), []byte(legacyPayload))
+	if err != nil {
+		t.Fatalf("UnmarshalStoredModelSelectionWithBase(projectClearedReviewBackendAndModel) error = %v", err)
+	}
+	clearedReviewBothEffective := ResolveCloudModelSelection(decoded, projectClearedReviewBackendAndModel)
+	if got := selectionString(clearedReviewBothEffective.Stages["review"].Backend); got != "" {
+		t.Fatalf("cleared review backend+model effective backend = %q, want empty", got)
+	}
+	if got := selectionString(clearedReviewBothEffective.Stages["review"].Model); got != "" {
+		t.Fatalf("cleared review backend+model effective model = %q, want empty", got)
+	}
+
 	// Current stored writes preserve literal model IDs like "normal" and "complex" even against a base.
 	currentStored, err := MarshalStoredModelSelection(ModelSelection{
 		Stages: map[string]ModelSelectionStage{
