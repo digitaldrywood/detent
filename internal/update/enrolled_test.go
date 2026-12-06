@@ -633,6 +633,7 @@ func TestSchedulerEnrolledAlreadyOnTarget(t *testing.T) {
 		staleRevision   bool
 		unsupported     bool
 		priorRefused    bool
+		pendingTarget   bool
 		secondRequestID string
 		wantStatus      string
 		wantReason      string
@@ -664,6 +665,13 @@ func TestSchedulerEnrolledAlreadyOnTarget(t *testing.T) {
 			staleRevision:  true,
 			priorRefused:   true,
 			wantStatus:     "running",
+		},
+		{
+			name:           "pending replacement for same version with different commit survives redelivery until target runs",
+			runningVersion: "1.2.4",
+			requestVersion: "1.2.4",
+			pendingTarget:  true,
+			wantStatus:     "uncertain",
 		},
 		{
 			name:           "unsupported runner still refuses even on target version",
@@ -748,6 +756,37 @@ func TestSchedulerEnrolledAlreadyOnTarget(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			var pendingBuild runnerauth.BuildEvidence
+			if test.pendingTarget {
+				priorRequest := request
+				priorRequest.ID = "update-pending-target"
+				scheduler.setEnrolledReceipt(&runnerauth.UpdateReceipt{
+					Request:    priorRequest,
+					Status:     "applying",
+					ObservedAt: now.Add(-30 * time.Second),
+				})
+				scheduler.recordEnrolledApplied(Status{
+					Action:             ActionUpdated,
+					LatestVersion:      test.requestVersion,
+					LatestCommit:       strings.Repeat("c", 40),
+					BinarySHA256:       strings.Repeat("d", 64),
+					VerifiedRelease:    true,
+					ReplacementPending: true,
+				}, false)
+				if err := scheduler.persistCurrentState(); err != nil {
+					t.Fatal(err)
+				}
+				pendingBuild = runnerauth.BuildEvidence{
+					Version:         test.requestVersion,
+					Commit:          strings.Repeat("c", 40),
+					Source:          "release",
+					SHA256:          strings.Repeat("d", 64),
+					OS:              running.OS,
+					Architecture:    running.Architecture,
+					VerifiedRelease: true,
+					ObservedAt:      now,
+				}
+			}
 			initial := scheduler.EnrolledUpdate(t.Context(), running, nil)
 			if !test.staleRevision {
 				request.ExpectedBuildRevision = initial.Revision
@@ -764,10 +803,36 @@ func TestSchedulerEnrolledAlreadyOnTarget(t *testing.T) {
 					t.Fatalf("running receipt missing build evidence: %+v", observed.Receipt)
 				}
 			}
+			if test.pendingTarget {
+				if observed.Receipt.VerifiedTarget == nil || !observed.Receipt.VerifiedTarget.Matches(pendingBuild) || observed.Receipt.Applied != nil {
+					t.Fatalf("pending target proof lost on redelivery: %+v", observed.Receipt)
+				}
+			}
 			now = now.Add(time.Minute)
 			repeated := scheduler.EnrolledUpdate(t.Context(), running, &request)
 			if repeated == nil || repeated.Receipt == nil || repeated.Receipt.Status != test.wantStatus || !repeated.Receipt.ObservedAt.Equal(observed.Receipt.ObservedAt) || updater.applyCalls != 0 || reservations != 0 || restarts != 0 {
 				t.Fatalf("repeated=%+v wantObservedAt=%v applies=%d reservations=%d restarts=%d", repeated, observed.Receipt.ObservedAt, updater.applyCalls, reservations, restarts)
+			}
+			if test.pendingTarget {
+				persisted, found, err := loadSchedulerState(statePath)
+				if err != nil || !found || persisted.EnrolledReceipt == nil || persisted.EnrolledReceipt.VerifiedTarget == nil || !persisted.EnrolledReceipt.VerifiedTarget.Matches(pendingBuild) {
+					t.Fatalf("persisted pending target proof lost: %+v found=%t err=%v", persisted.EnrolledReceipt, found, err)
+				}
+				now = now.Add(time.Minute)
+				pendingBuild.ObservedAt = now
+				afterTargetRuns := scheduler.EnrolledUpdate(t.Context(), pendingBuild, &request)
+				if afterTargetRuns == nil || afterTargetRuns.Validate() != nil || afterTargetRuns.Receipt == nil {
+					t.Fatalf("afterTargetRuns=%+v", afterTargetRuns)
+				}
+				if afterTargetRuns.Receipt.Status != "running" || !afterTargetRuns.Receipt.Request.Matches(request) {
+					t.Fatalf("afterTargetRuns receipt=%+v, want running for request %+v", afterTargetRuns.Receipt, request)
+				}
+				if afterTargetRuns.Receipt.Applied == nil || !afterTargetRuns.Receipt.Applied.Matches(pendingBuild) || afterTargetRuns.Receipt.Running == nil || !afterTargetRuns.Receipt.Running.Matches(pendingBuild) {
+					t.Fatalf("afterTargetRuns missing target B evidence: %+v", afterTargetRuns.Receipt)
+				}
+				if updater.applyCalls != 0 || reservations != 0 || restarts != 0 {
+					t.Fatalf("afterTargetRuns triggered side effects: applies=%d reservations=%d restarts=%d", updater.applyCalls, reservations, restarts)
+				}
 			}
 			if test.secondRequestID != "" {
 				secondRequest := request
