@@ -360,6 +360,23 @@ func TestModelSelectionLegacyJSONDecoding(t *testing.T) {
 		t.Fatalf("empty effort effective code effort = %q, want %q", got, "high")
 	}
 
+	// Explicit empty legacy level clears an inherited stage level back to default_level.
+	orgVeryComplexCode, err := UnmarshalStoredModelSelectionWithBase([]byte(`{"stages":{"code":{"level":"very_complex"}}}`), []byte(legacyPayload))
+	if err != nil {
+		t.Fatalf("UnmarshalStoredModelSelectionWithBase(orgVeryComplexCode) error = %v", err)
+	}
+	projectClearedCodeLevel, err := UnmarshalStoredModelSelectionWithBases([]byte(`{"stages":{"code":{"level":""}}}`), []byte(legacyPayload), []byte(`{"stages":{"code":{"level":"very_complex"}}}`))
+	if err != nil {
+		t.Fatalf("UnmarshalStoredModelSelectionWithBases(projectClearedCodeLevel) error = %v", err)
+	}
+	clearedCodeLevelEffective := ResolveCloudModelSelection(ResolveCloudModelSelection(decoded, orgVeryComplexCode), projectClearedCodeLevel)
+	if got := selectionString(clearedCodeLevelEffective.Stages["code"].Model); got != "gpt-6.1-sol" {
+		t.Fatalf("cleared code level effective model = %q, want %q", got, "gpt-6.1-sol")
+	}
+	if got := selectionString(clearedCodeLevelEffective.Stages["code"].Effort); got != "high" {
+		t.Fatalf("cleared code level effective effort = %q, want %q", got, "high")
+	}
+
 	// Current stored writes preserve literal model IDs like "normal" and "complex" even against a base.
 	currentStored, err := MarshalStoredModelSelection(ModelSelection{
 		Stages: map[string]ModelSelectionStage{
