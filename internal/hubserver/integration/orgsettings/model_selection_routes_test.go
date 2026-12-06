@@ -593,6 +593,90 @@ func TestCloudModelSelectionLegacyReadAndStrictMutation(t *testing.T) {
 		}
 	})
 
+	t.Run("project explicit empty review model clears org review model", func(t *testing.T) {
+		for _, tc := range []struct {
+			name           string
+			orgPayload     string
+			projectPayload string
+		}{
+			{
+				name:           "review model without backend",
+				orgPayload:     `{"stages":{"review":{"model":"claude-fable-5-2"}}}`,
+				projectPayload: `{"stages":{"review":{"model":""}}}`,
+			},
+			{
+				name:           "review backend and model cleared together",
+				orgPayload:     `{"stages":{"review":{"backend":"claude_code","model":"claude-fable-5-2"}}}`,
+				projectPayload: `{"stages":{"review":{"backend":"","model":""}}}`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				reviewClearHub := hubfixture.NewHostedSecurity(t)
+				reviewClearOwner := reviewClearHub.User(t, "owner", "owner", "owner@example.test", "", "")
+				reviewClearContent := eventstore.NewContent(reviewClearHub.Config.RunDetails)
+				orgReceipt, err := reviewClearContent.PrepareReceipt(t.Context(), eventstore.Receipt{OrganizationID: reviewClearHub.Primary}, []byte(tc.orgPayload))
+				if err != nil {
+					t.Fatalf("PrepareReceipt(org) error = %v", err)
+				}
+				projectReceipt, err := reviewClearContent.PrepareReceipt(t.Context(), eventstore.Receipt{OrganizationID: reviewClearHub.Primary}, []byte(tc.projectPayload))
+				if err != nil {
+					t.Fatalf("PrepareReceipt(project) error = %v", err)
+				}
+				if err := reviewClearHub.Repository.WriteTenant(t.Context(), reviewClearHub.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+					if err := w.SetOrganizationModels(t.Context(), policystore.OrganizationModels{
+						OrganizationID: reviewClearHub.Primary,
+						Revision:       1,
+						Payload:        eventstore.Reference(orgReceipt.PayloadObjectKey, orgReceipt.PayloadSHA256, orgReceipt.PayloadBytes, orgReceipt.PayloadContentBytes),
+					}, 0); err != nil {
+						return err
+					}
+					rec, err := w.ProjectRecord(t.Context(), reviewClearHub.Project)
+					if err != nil {
+						return err
+					}
+					rec.Settings.ModelKey = projectReceipt.PayloadObjectKey
+					rec.Settings.ModelSHA256 = projectReceipt.PayloadSHA256
+					rec.Settings.ModelBytes = projectReceipt.PayloadBytes
+					rec.Settings.ModelContentBytes = projectReceipt.PayloadContentBytes
+					return w.UpdateProjectModel(t.Context(), rec.Settings)
+				}); err != nil {
+					t.Fatalf("seed org/project review clear: %v", err)
+				}
+
+				var got projectsettings.ModelSelection
+				res := reviewClearHub.Request(t, reviewClearOwner, http.MethodGet, reviewClearHub.Base+"/model-selection", nil)
+				hubfixture.RequireStatus(t, res, http.StatusOK)
+				hubfixture.Decode(t, res, &got)
+				if got.Effective.Stages["review"].Model != nil && *got.Effective.Stages["review"].Model != "" {
+					t.Fatalf("effective review model = %q, want empty", *got.Effective.Stages["review"].Model)
+				}
+				if got.Effective.Stages["review"].Backend != nil && *got.Effective.Stages["review"].Backend != "" {
+					t.Fatalf("effective review backend = %q, want empty", *got.Effective.Stages["review"].Backend)
+				}
+
+				var delivered struct {
+					ModelSelection config.ModelSelection `json:"model_selection"`
+				}
+				deliveredRes := reviewClearHub.Request(t, reviewClearOwner, http.MethodGet, reviewClearHub.Base, nil)
+				hubfixture.RequireStatus(t, deliveredRes, http.StatusOK)
+				hubfixture.Decode(t, deliveredRes, &delivered)
+
+				resolved := loadRunnerWorkflow(t, delivered.ModelSelection)
+				sel := agentselect.Resolve(t.Context(), agentselect.ResolveRequest[struct{}]{
+					Role:          "review",
+					Config:        resolved.Config,
+					BackendConfig: resolved.Config.Agents.Backends[0],
+				})
+				if sel.Err != nil {
+					t.Fatalf("agentselect.Resolve(review) error = %v", sel.Err)
+				}
+				if sel.Model != "" {
+					t.Fatalf("resolved Review model = %q, want empty", sel.Model)
+				}
+			})
+		}
+	})
+
 	t.Run("partial legacy org stages retain custom normal model on omitted code stage", func(t *testing.T) {
 		partialOrgPayload := []byte(`{
 			"enabled": true,

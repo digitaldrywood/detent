@@ -360,6 +360,10 @@ func flattenLegacyModelSelection(raw legacyModelSelection, base *legacyModelSele
 		explicitLevelEmpty := st.Level != nil && explicitLevel == ""
 		explicitModelEmpty := st.Model != nil && selectionString(st.Model) == ""
 		explicitEffortEmpty := st.Effort != nil && selectionString(st.Effort) == ""
+		effectiveReviewBackend := selectionString(st.Backend)
+		if st.Backend == nil {
+			effectiveReviewBackend = selectionString(baseStage.Backend)
+		}
 		reviewActivatedBackend := name == "review" && selectionString(st.Backend) != "" && selectionString(baseStage.Backend) == "" && !baseHasModel
 		inheritLevelDefaults := base == nil || explicitLevel != "" || explicitLevelEmpty || rawHasLegacyLadder
 		lvl := explicitLevel
@@ -378,8 +382,11 @@ func flattenLegacyModelSelection(raw legacyModelSelection, base *legacyModelSele
 		if st.Model != nil && !explicitModelEmpty {
 			resolved := resolveAlias(*st.Model)
 			stage.Model = &resolved
-		} else if (explicitModelEmpty || reviewActivatedBackend || (inheritLevelDefaults && !baseHasModel)) && (name != "review" || selectionString(st.Backend) != "" || selectionString(baseStage.Backend) != "") {
-			if lvlModel != "" {
+		} else {
+			if explicitModelEmpty {
+				stage.Model = new("")
+			}
+			if (explicitModelEmpty || reviewActivatedBackend || (inheritLevelDefaults && !baseHasModel)) && (name != "review" || effectiveReviewBackend != "") && lvlModel != "" {
 				stage.Model = new(lvlModel)
 			}
 		}
