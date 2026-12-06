@@ -12,6 +12,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/conversation"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventbroker"
+	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubauth"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
@@ -90,6 +91,13 @@ type Deps struct {
 	ResolveWorkItems               func(context.Context, Queryer, []*ConversationRecord) error
 	APIError                       func(echo.Context, error) error
 	InvalidRequest                 func(echo.Context, error) error
+	ReadActionCompletion           func(context.Context, eventstore.Receipt) (string, error)
+}
+
+const ActionReceiptOperation = "conversation.action"
+
+func ActionReceiptActor(conversationID string) string {
+	return "conversation:" + conversationID
 }
 
 type Server struct {

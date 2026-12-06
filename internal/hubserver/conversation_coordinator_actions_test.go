@@ -659,6 +659,7 @@ func TestCoordinatorProjectActions(t *testing.T) {
 					if proposals != 1 {
 						t.Fatalf("intake produced %d previews, want one", proposals)
 					}
+					action.Status = chat.ActionApproved
 					response = f.request(t, u, http.MethodPost, f.base+"/conversations/"+record.ID+"/actions", action)
 					requireNativeStatus(t, response, http.StatusOK)
 					var floor, ceiling int
@@ -781,6 +782,7 @@ func TestCoordinatorProjectActions(t *testing.T) {
 					})
 				}
 
+				action.Status = chat.ActionApproved
 				response = f.request(t, u, http.MethodPost, f.base+"/conversations/"+record.ID+"/actions", action)
 				if faultPhase != "" && !injected.Load() {
 					t.Fatalf("%s fixture did not reach its write failure", faultPhase)
@@ -1370,6 +1372,7 @@ func runCoordinatorIssueSplitPostgresCases(t *testing.T) {
 					if strings.HasSuffix(outcome, " failure") {
 						service.config.TenantRepository = coordinatorSplitFailureRepository{Repository: repository, phase: strings.TrimSuffix(outcome, " failure"), injected: &injected}
 					}
+					action.Status = chat.ActionApproved
 					response = f.request(t, user, http.MethodPost, f.base+"/conversations/"+record.ID+"/actions", action)
 					waitCoordinatorIdle(t, t.Context(), service)
 					service.config.TenantRepository = repository

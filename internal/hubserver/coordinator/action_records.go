@@ -273,7 +273,7 @@ func (s ActionHTTPDeps) Post(c echo.Context) error {
 	}
 	cancelling := false
 	switch action.Status {
-	case "", chat.ActionPending:
+	case chat.ActionApproved:
 	case chat.ActionRejected, "cancelled":
 		cancelling = true
 	default:

@@ -786,6 +786,7 @@ func TestCoordinatorWorkflowTools(t *testing.T) {
 			case "grant revoked":
 				f.Grant(t, user, f.Project, false, false)
 			}
+			action.Status = chat.ActionApproved
 			response := f.Request(t, user, http.MethodPost, f.Base+"/conversations/"+conversationID+"/actions", action)
 			hubfixture.RequireStatus(t, response, test.status)
 			if test.name == "leased work item refuses cloud workflow" {

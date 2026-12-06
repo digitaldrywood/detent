@@ -19,6 +19,7 @@ const (
 	ActionFileIssue   ActionKind = "file_issue"
 
 	ActionPending   ActionStatus = "pending"
+	ActionApproved  ActionStatus = "approved"
 	ActionSucceeded ActionStatus = "succeeded"
 	ActionFailed    ActionStatus = "failed"
 	ActionRejected  ActionStatus = "rejected"

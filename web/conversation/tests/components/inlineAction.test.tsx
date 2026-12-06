@@ -27,7 +27,7 @@ it.each(["set_runner_tier", "set_sprite_pool", "convert_runner_scope", "promote_
   fireEvent.click(screen.getByRole("button", { name: "Approve" }));
   await screen.findByText("Change completed.");
   expect(submit).toHaveBeenCalledTimes(1);
-  expect(submit).toHaveBeenCalledWith("/api/v2/projects/prj_test/conversations/conv_test/actions", expect.objectContaining({ body: JSON.stringify(action) }));
+  expect(submit).toHaveBeenCalledWith("/api/v2/projects/prj_test/conversations/conv_test/actions", expect.objectContaining({ body: JSON.stringify({ ...action, status: "approved" }) }));
   expect(localStorage.getItem("detent:chat-confirmation:tier-admin:access-change")).toBeNull();
 });
 
@@ -157,7 +157,7 @@ it.each([
     expect(submit).toHaveBeenCalledTimes(2);
     expect(submit).toHaveBeenLastCalledWith(
       "/api/v2/projects/prj_test/conversations/conv_test/actions",
-      expect.objectContaining({ body: JSON.stringify(secondProposal) }),
+      expect.objectContaining({ body: JSON.stringify({ ...secondProposal, status: "approved" }) }),
     );
   } finally {
     resolvePending?.();

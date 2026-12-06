@@ -174,26 +174,26 @@ func TestActionHTTPPostDurableDecisionAndCancellation(t *testing.T) {
 		},
 		{
 			name:       "repeat approve after completion is idempotent without executing",
-			action:     chat.Action{Kind: operatortool.EditItem, ProjectID: "prj_example", RequestID: "req_1"},
+			action:     chat.Action{Kind: operatortool.EditItem, ProjectID: "prj_example", RequestID: "req_1", Status: chat.ActionApproved},
 			state:      ActionState{Decision: chat.ActionSucceeded},
 			wantStatus: http.StatusOK,
 		},
 		{
 			name:         "unauthorized repeat approve after completion is refused",
-			action:       chat.Action{Kind: "set_runner_tier", ProjectID: "prj_example", RequestID: "req_1"},
+			action:       chat.Action{Kind: "set_runner_tier", ProjectID: "prj_example", RequestID: "req_1", Status: chat.ActionApproved},
 			state:        ActionState{Decision: chat.ActionSucceeded},
 			authorizeErr: operatortool.ErrAccessDenied,
 			wantStatus:   http.StatusForbidden,
 		},
 		{
 			name:       "approve after cancel conflicts without executing",
-			action:     chat.Action{Kind: operatortool.EditItem, ProjectID: "prj_example", RequestID: "req_1"},
+			action:     chat.Action{Kind: operatortool.EditItem, ProjectID: "prj_example", RequestID: "req_1", Status: chat.ActionApproved},
 			state:      ActionState{Decision: chat.ActionRejected},
 			wantStatus: http.StatusConflict,
 		},
 		{
 			name:       "approve while pending conflicts without executing",
-			action:     chat.Action{Kind: operatortool.EditItem, ProjectID: "prj_example", RequestID: "req_1"},
+			action:     chat.Action{Kind: operatortool.EditItem, ProjectID: "prj_example", RequestID: "req_1", Status: chat.ActionApproved},
 			state:      ActionState{Decision: chat.ActionPending},
 			wantStatus: http.StatusConflict,
 		},
@@ -217,21 +217,33 @@ func TestActionHTTPPostDurableDecisionAndCancellation(t *testing.T) {
 		},
 		{
 			name:       "mismatched proposal kind is rejected",
-			action:     chat.Action{Kind: operatortool.MoveItem, ProjectID: "prj_example", RequestID: "req_1"},
+			action:     chat.Action{Kind: operatortool.MoveItem, ProjectID: "prj_example", RequestID: "req_1", Status: chat.ActionApproved},
 			state:      ActionState{Proposal: &chat.Action{ID: "req_1", Kind: operatortool.EditItem, ProjectID: "prj_example"}},
 			wantStatus: http.StatusBadRequest,
 		},
 		{
 			name:       "mismatched proposal target issue is rejected before execution",
-			action:     chat.Action{Kind: operatortool.EditItem, ProjectID: "prj_example", RequestID: "req_1", IssueID: "wi_other", Identifier: "wi_1", Arguments: storedArgs},
+			action:     chat.Action{Kind: operatortool.EditItem, ProjectID: "prj_example", RequestID: "req_1", IssueID: "wi_other", Identifier: "wi_1", Arguments: storedArgs, Status: chat.ActionApproved},
 			state:      ActionState{Proposal: &chat.Action{ID: "req_1", Kind: operatortool.EditItem, ProjectID: "prj_example", IssueID: "wi_1", Identifier: "wi_1", Arguments: storedArgs}},
 			wantStatus: http.StatusForbidden,
 		},
 		{
 			name:       "mismatched proposal arguments are rejected before execution",
-			action:     chat.Action{Kind: operatortool.EditItem, ProjectID: "prj_example", RequestID: "req_1", IssueID: "wi_1", Identifier: "wi_1", Arguments: tamperedArgs},
+			action:     chat.Action{Kind: operatortool.EditItem, ProjectID: "prj_example", RequestID: "req_1", IssueID: "wi_1", Identifier: "wi_1", Arguments: tamperedArgs, Status: chat.ActionApproved},
 			state:      ActionState{Proposal: &chat.Action{ID: "req_1", Kind: operatortool.EditItem, ProjectID: "prj_example", IssueID: "wi_1", Identifier: "wi_1", Arguments: storedArgs}},
 			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "undecided empty status proposal payload is rejected without executing",
+			action:     chat.Action{Kind: operatortool.EditItem, ProjectID: "prj_example", RequestID: "req_undecided_empty", IssueID: "wi_1", Identifier: "wi_1", Arguments: storedArgs},
+			state:      ActionState{Proposal: &chat.Action{ID: "req_undecided_empty", Kind: operatortool.EditItem, ProjectID: "prj_example", IssueID: "wi_1", Identifier: "wi_1", Arguments: storedArgs}},
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "undecided pending proposal payload is rejected without executing",
+			action:     chat.Action{Kind: operatortool.EditItem, ProjectID: "prj_example", RequestID: "req_undecided_pending", IssueID: "wi_1", Identifier: "wi_1", Arguments: storedArgs, Status: chat.ActionPending},
+			state:      ActionState{Proposal: &chat.Action{ID: "req_undecided_pending", Kind: operatortool.EditItem, ProjectID: "prj_example", IssueID: "wi_1", Identifier: "wi_1", Arguments: storedArgs}},
+			wantStatus: http.StatusBadRequest,
 		},
 		{
 			name:       "invalid action status is rejected",
@@ -240,7 +252,7 @@ func TestActionHTTPPostDurableDecisionAndCancellation(t *testing.T) {
 		},
 		{
 			name:           "pending proposal binds stored resource and arguments and executes",
-			action:         chat.Action{Kind: operatortool.EditItem, ProjectID: "prj_example", RequestID: "req_2", IssueID: "wi_1", Identifier: "wi_1", Arguments: reorderedArgs, RequiresConfirmation: false},
+			action:         chat.Action{Kind: operatortool.EditItem, ProjectID: "prj_example", RequestID: "req_2", IssueID: "wi_1", Identifier: "wi_1", Arguments: reorderedArgs, RequiresConfirmation: false, Status: chat.ActionApproved},
 			state:          ActionState{Proposal: &chat.Action{ID: "req_2", Kind: operatortool.EditItem, ProjectID: "prj_example", IssueID: "wi_1", Identifier: "wi_1", Arguments: storedArgs, RequiresConfirmation: true}},
 			wantStatus:     http.StatusOK,
 			wantExecuted:   true,
@@ -324,7 +336,7 @@ func TestActionHTTPPostOverlappingDecisions(t *testing.T) {
 			}
 		})
 
-		action := chat.Action{Kind: operatortool.EditItem, ProjectID: "prj_example", RequestID: "req_overlap_approve"}
+		action := chat.Action{Kind: operatortool.EditItem, ProjectID: "prj_example", RequestID: "req_overlap_approve", Status: chat.ActionApproved}
 		cancelAction := action
 		cancelAction.Status = chat.ActionRejected
 
@@ -433,7 +445,7 @@ func TestActionHTTPPostOverlappingDecisions(t *testing.T) {
 			}
 		})
 
-		action := chat.Action{Kind: operatortool.EditItem, ProjectID: "prj_example", RequestID: "req_overlap_cancel"}
+		action := chat.Action{Kind: operatortool.EditItem, ProjectID: "prj_example", RequestID: "req_overlap_cancel", Status: chat.ActionApproved}
 		cancelAction := action
 		cancelAction.Status = chat.ActionRejected
 
@@ -443,7 +455,7 @@ func TestActionHTTPPostOverlappingDecisions(t *testing.T) {
 				mu.Lock()
 				current := decision
 				mu.Unlock()
-				if a.Status == "" {
+				if a.Status == chat.ActionApproved {
 					close(approveReadDone)
 					<-releaseApproveClaim
 				}
@@ -527,6 +539,7 @@ func TestActionHTTPPostOverlappingDecisions(t *testing.T) {
 				ProjectID: "prj_example",
 				RequestID: "req_disconnect",
 				Arguments: json.RawMessage(`{"work_item_id":"wi_1","title":"Updated"}`),
+				Status:    chat.ActionApproved,
 			}
 			deps := newActionTestDeps(
 				nil,
@@ -579,6 +592,7 @@ func TestActionHTTPPostOverlappingDecisions(t *testing.T) {
 				ProjectID: "prj_example",
 				RequestID: "req_publish_recover",
 				Arguments: json.RawMessage(`{"work_item_id":"wi_1","title":"Recovered"}`),
+				Status:    chat.ActionApproved,
 			}
 			otherArgsAction := action
 			otherArgsAction.Arguments = json.RawMessage(`{"work_item_id":"wi_1","title":"Different"}`)
@@ -696,12 +710,14 @@ func TestActionHTTPPostOverlappingDecisions(t *testing.T) {
 			ProjectID: "prj_example",
 			RequestID: "req_archived_replay",
 			Arguments: json.RawMessage(`{"work_item_id":"wi_1","title":"First"}`),
+			Status:    chat.ActionApproved,
 		}
 		secondAction := chat.Action{
 			Kind:      operatortool.EditItem,
 			ProjectID: "prj_example",
 			RequestID: "req_archived_replay",
 			Arguments: json.RawMessage(`{"work_item_id":"wi_1","title":"Second"}`),
+			Status:    chat.ActionApproved,
 		}
 		firstMutation, err := (mutation.Metadata{
 			PrincipalID:    "user_example",

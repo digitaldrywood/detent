@@ -951,10 +951,16 @@ func (s *Service) moveAnswerDeps() coordinator.MoveAnswerDeps {
 	return coordinator.MoveAnswerDeps{ReadTenant: s.readConversationTenant, ReadAttempt: s.readNativeAttemptTenant}
 }
 
-const coordinatorActionReceiptOperation = "conversation.action"
-
-func coordinatorActionReceiptActor(conversationID string) string {
-	return "conversation:" + conversationID
+func (s *Service) readCoordinatorActionCompletion(ctx context.Context, receipt eventstore.Receipt) (string, error) {
+	raw, err := eventstore.NewContent(s.RunDetailStore()).Receipt(ctx, receipt)
+	if err != nil {
+		return "", err
+	}
+	var execution chat.ActionExecution
+	if err := json.Unmarshal(raw, &execution); err != nil {
+		return "", err
+	}
+	return execution.Message, nil
 }
 
 func (s *Service) recordCoordinatorActionCompletion(ctx context.Context, action chat.Action, result chat.ActionExecution) error {
@@ -967,8 +973,8 @@ func (s *Service) recordCoordinatorActionCompletion(ctx context.Context, action 
 	}
 	receipt, err := eventstore.NewContent(s.RunDetailStore()).PrepareReceipt(ctx, eventstore.Receipt{
 		OrganizationID: tracker.OrganizationID(action.OrganizationID),
-		ActorID:        coordinatorActionReceiptActor(action.ConversationID),
-		Operation:      coordinatorActionReceiptOperation,
+		ActorID:        conversations.ActionReceiptActor(action.ConversationID),
+		Operation:      conversations.ActionReceiptOperation,
 		CommandKey:     action.ID,
 		RequestHash:    action.Mutation.InputHash,
 	}, raw)
@@ -1015,7 +1021,7 @@ func (s *Service) readCoordinatorActionState(ctx context.Context, action chat.Ac
 				hasDecisionRef = true
 			}
 			if state.Decision == chat.ActionPending {
-				receipt, err := r.Receipt(ctx, coordinatorActionReceiptActor(action.ConversationID), coordinatorActionReceiptOperation, action.ID)
+				receipt, err := r.Receipt(ctx, conversations.ActionReceiptActor(action.ConversationID), conversations.ActionReceiptOperation, action.ID)
 				if err == nil {
 					completedReceipt = receipt
 					hasCompletedReceipt = true

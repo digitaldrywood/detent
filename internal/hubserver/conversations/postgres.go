@@ -17,6 +17,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/conversationstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubauth"
 	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
@@ -521,6 +522,7 @@ func (s *Server) ReadPGConversationPage(ctx context.Context, scope hubauth.Input
 	var compaction conversationstore.CompactionState
 	var compactionReference attachment.ArchiveReference
 	contentReferences := map[string]attachment.ArchiveReference{}
+	actionReceipts := map[string]eventstore.Receipt{}
 	err := repository.ReadTenantSnapshot(ctx, scope.Organization, corestore.Serving, func(reader tenantstore.Reader) error {
 		if err := s.authorizeAccessScope(ctx, reader, scope, false); err != nil {
 			return err
@@ -604,6 +606,14 @@ func (s *Server) ReadPGConversationPage(ctx context.Context, scope hubauth.Input
 				}
 				contentReferences[item.ContentReference] = object.Reference
 			}
+			if item.Delivery == conversation.DeliverySending && item.OperatorResult != nil && *item.OperatorResult != "" {
+				receipt, err := reader.Receipt(ctx, ActionReceiptActor(id), ActionReceiptOperation, *item.OperatorResult)
+				if err == nil {
+					actionReceipts[item.ID] = receipt
+				} else if !errors.Is(err, corestore.ErrNotFound) {
+					return err
+				}
+			}
 			message := ConversationMessageFromStore(item)
 			for _, a := range attachments[item.ID] {
 				message.Attachments = append(message.Attachments, ConversationAttachmentFromStore(a))
@@ -660,7 +670,52 @@ func (s *Server) ReadPGConversationPage(ctx context.Context, scope hubauth.Input
 		}
 		message.Text, message.Data = payload.Text, payload.Data
 	}
+	for index := range page.Messages {
+		message := &page.Messages[index]
+		receipt, ok := actionReceipts[message.ID]
+		if !ok {
+			continue
+		}
+		if err := s.applyCompletedActionReceipt(ctx, message, receipt); err != nil {
+			return ConversationPageRead{}, err
+		}
+	}
 	return page, nil
+}
+
+func (s *Server) applyCompletedActionReceipt(ctx context.Context, message *ConversationMessageRecord, receipt eventstore.Receipt) error {
+	resultMessage := ""
+	if s.deps.ReadActionCompletion != nil {
+		var err error
+		resultMessage, err = s.deps.ReadActionCompletion(ctx, receipt)
+		if err != nil {
+			return err
+		}
+	}
+	payload := map[string]any{}
+	if len(message.Data) > 0 {
+		_ = json.Unmarshal(message.Data, &payload)
+	}
+	payload["operator_action_result"] = receipt.CommandKey
+	payload["operator_action_status"] = "succeeded"
+	if receipt.RequestHash != "" {
+		if _, ok := payload["operator_action_input_hash"]; !ok {
+			payload["operator_action_input_hash"] = receipt.RequestHash
+		}
+	}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	message.Delivery = conversation.DeliveryCompleted
+	message.Kind = conversation.MessageText
+	message.Data = data
+	if prefix, ok := strings.CutSuffix(message.Text, ": pending."); ok {
+		message.Text = fmt.Sprintf("%s: succeeded. %s", prefix, resultMessage)
+	} else if resultMessage != "" {
+		message.Text = resultMessage
+	}
+	return nil
 }
 
 func (s *Server) ReplayPGConversationEvents(ctx context.Context, scope hubauth.Input, stream *ConversationStream, id string, cursor, through int64) (int64, error) {

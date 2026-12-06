@@ -34,9 +34,10 @@ export function InlineActionCard({ proposal, text, durableStatus }: {
     setError("");
     setLocalStatus(decision === "cancel" ? "cancelling" : "running");
     try {
-      const payload = decision === "cancel"
-        ? { ...proposal.action, status: "rejected" }
-        : proposal.action;
+      const payload = {
+        ...proposal.action,
+        status: decision === "cancel" ? "rejected" : "approved",
+      };
       const response = await fetch(`${client.bootstrap.api_base}/projects/${encodeURIComponent(String(proposal.action.project_id))}/conversations/${encodeURIComponent(proposal.conversation_id)}/actions`, {
         method: "POST", credentials: "same-origin",
         headers: { "Content-Type": "application/json", "X-CSRF-Token": client.bootstrap.csrf_token },

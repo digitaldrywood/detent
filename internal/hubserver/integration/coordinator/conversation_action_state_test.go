@@ -54,12 +54,27 @@ func TestConversationActionDurableStateAcrossClients(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// An undecided proposal payload (as auto-submitted by an older browser without explicit confirmation) is refused without mutating state.
+	undecidedEmpty := chat.Action{
+		Kind:      "set_sprite_pool",
+		ProjectID: string(f.Project.ID),
+		RequestID: "req_undecided_empty",
+		Title:     "set sprite pool",
+		Arguments: firstRaw,
+	}
+	hubfixture.RequireStatus(t, f.Hub.Request(t, http.MethodPost, actionsPath, hubfixture.AdminToken, undecidedEmpty), http.StatusUnprocessableEntity)
+	undecidedPending := undecidedEmpty
+	undecidedPending.RequestID = "req_undecided_pending"
+	undecidedPending.Status = chat.ActionPending
+	hubfixture.RequireStatus(t, f.Hub.Request(t, http.MethodPost, actionsPath, hubfixture.AdminToken, undecidedPending), http.StatusUnprocessableEntity)
+
 	cancelledAction := chat.Action{
 		Kind:      "set_sprite_pool",
 		ProjectID: string(f.Project.ID),
 		RequestID: "req_cancelled",
 		Title:     "set sprite pool",
 		Arguments: firstRaw,
+		Status:    chat.ActionApproved,
 	}
 
 	// Client 1 cancels the first proposal through the authenticated conversation action owner.
@@ -99,6 +114,7 @@ func TestConversationActionDurableStateAcrossClients(t *testing.T) {
 		RequestID: "req_allowed",
 		Title:     "set sprite pool",
 		Arguments: firstRaw,
+		Status:    chat.ActionApproved,
 	}
 	hubfixture.RequireStatus(t, f.Hub.Request(t, http.MethodPost, actionsPath, hubfixture.AdminToken, secondAction), http.StatusOK)
 
@@ -142,6 +158,7 @@ func TestConversationActionDurableStateAcrossClients(t *testing.T) {
 		RequestID: "req_concurrent_race",
 		Title:     "set sprite pool",
 		Arguments: racedRaw,
+		Status:    chat.ActionApproved,
 	}
 	racedCancel := racedApprove
 	racedCancel.Status = chat.ActionRejected
@@ -219,7 +236,7 @@ func TestConversationActionDurableStateAcrossClients(t *testing.T) {
 	differentPayloadSameRequestID.Arguments = differentRaw
 	hubfixture.RequireStatus(t, f.Hub.Request(t, http.MethodPost, actionsPath, hubfixture.AdminToken, differentPayloadSameRequestID), http.StatusConflict)
 
-	// Commit one mutation, interrupt completion publication, then recover through the action owner and reload with exactly one mutation.
+	// Commit one mutation, interrupt completion publication, then verify the very first reload agrees with the committed mutation without another POST.
 	interruptedChange := coordinator.SpriteChange{Revision: wantRevision, Input: coordinator.SpriteArguments{MinRunners: new(0), MaxRunners: new(0), ShareIdleCapacity: new(!wantShared)}}
 	interruptedRaw, err := json.Marshal(interruptedChange)
 	if err != nil {
@@ -231,6 +248,7 @@ func TestConversationActionDurableStateAcrossClients(t *testing.T) {
 		RequestID: "req_interrupted_publish",
 		Title:     "set sprite pool",
 		Arguments: interruptedRaw,
+		Status:    chat.ActionApproved,
 	}
 	archive.failSubstring = []byte(`"operator_action_result":"req_interrupted_publish","operator_action_status":"succeeded"`)
 	interruptedResp := f.Hub.Request(t, http.MethodPost, actionsPath, hubfixture.AdminToken, interruptedAction)
@@ -241,29 +259,40 @@ func TestConversationActionDurableStateAcrossClients(t *testing.T) {
 		t.Fatal("expected publication interruption to trigger once")
 	}
 
-	// Reload before recovery sees the pending claim and the single committed sprite pool mutation.
+	// The very first reload after interrupted publication observes completion from the durable receipt without requiring another POST.
 	snapshotResp = f.Hub.Request(t, http.MethodGet, conversationPath, hubfixture.AdminToken, nil)
 	hubfixture.RequireStatus(t, snapshotResp, http.StatusOK)
 	snapshot = conversations.ConversationSnapshot{}
 	hubfixture.Decode(t, snapshotResp, &snapshot)
-	foundInterruptedPending := 0
+	foundInterruptedFirstReload := 0
 	for _, message := range snapshot.Messages {
 		data, _ := message.Data.(map[string]any)
 		if data["operator_action_result"] == interruptedAction.RequestID {
-			foundInterruptedPending++
-			if data["operator_action_status"] != string(chat.ActionPending) || message.Delivery != convpkg.DeliverySending {
-				t.Fatalf("unexpected pre-recovery message: data=%#v delivery=%q", data, message.Delivery)
+			foundInterruptedFirstReload++
+			if data["operator_action_status"] != string(chat.ActionSucceeded) || message.Delivery != convpkg.DeliveryCompleted {
+				t.Fatalf("unexpected first-reload message after interrupted publication: data=%#v delivery=%q", data, message.Delivery)
 			}
 		}
 	}
-	if foundInterruptedPending != 1 {
-		t.Fatalf("found %d pending messages before recovery, want 1", foundInterruptedPending)
+	if foundInterruptedFirstReload != 1 {
+		t.Fatalf("found %d messages on first reload after interrupted publication, want 1", foundInterruptedFirstReload)
+	}
+	pool = struct {
+		Revision          int64 `json:"revision"`
+		ShareIdleCapacity bool  `json:"share_idle_capacity"`
+	}{}
+	hubfixture.Decode(t, f.Hub.Request(t, http.MethodGet, f.Base+"/sprite-pool", hubfixture.AdminToken, nil), &pool)
+	if pool.Revision != wantRevision+1 || pool.ShareIdleCapacity != !wantShared {
+		t.Fatalf("sprite pool on first reload = %+v, want revision=%d share_idle_capacity=%t (exactly one mutation)", pool, wantRevision+1, !wantShared)
 	}
 
-	// Recovery through the action owner finalizes the pending claim without executing a second mutation.
+	// Cancellation against the committed action conflicts, and a retry POST finalizes idempotently without executing a second mutation.
+	cancelInterrupted := interruptedAction
+	cancelInterrupted.Status = chat.ActionRejected
+	hubfixture.RequireStatus(t, f.Hub.Request(t, http.MethodPost, actionsPath, hubfixture.AdminToken, cancelInterrupted), http.StatusConflict)
 	hubfixture.RequireStatus(t, f.Hub.Request(t, http.MethodPost, actionsPath, hubfixture.AdminToken, interruptedAction), http.StatusOK)
 
-	// Reloading after recovery shows one completed message and exactly one mutation on the sprite pool.
+	// Reloading after idempotent retry still shows one completed message and exactly one mutation on the sprite pool.
 	snapshotResp = f.Hub.Request(t, http.MethodGet, conversationPath, hubfixture.AdminToken, nil)
 	hubfixture.RequireStatus(t, snapshotResp, http.StatusOK)
 	snapshot = conversations.ConversationSnapshot{}
