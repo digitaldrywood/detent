@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -9,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -113,6 +116,9 @@ func (log serviceLog) retainWithCopy(rotation logRotation, copySnapshot func(io.
 	if info.Size() <= rotation.MaxSizeBytes {
 		return pruneErr
 	}
+	if err := verifyRegularLogBackups(log.path, rotation.MaxBackups); err != nil {
+		return errors.Join(pruneErr, err)
+	}
 	source, err := os.Open(log.path)
 	if err != nil {
 		return err
@@ -142,7 +148,7 @@ func (log serviceLog) retainWithCopy(rotation logRotation, copySnapshot func(io.
 		return fmt.Errorf("snapshot service log: %w", err)
 	}
 	if err := rotateLogBackups(log.path, rotation.MaxBackups); err != nil {
-		return err
+		return errors.Join(pruneErr, err)
 	}
 	if err := os.Rename(backup.Name(), rotatedLogPath(log.path, 1)); err != nil {
 		return errors.Join(pruneErr, err)
@@ -157,12 +163,39 @@ func (log serviceLog) retainWithCopy(rotation logRotation, copySnapshot func(io.
 }
 
 func pruneExcessLogBackups(path string, maxBackups int) error {
+	entries, err := os.ReadDir(filepath.Dir(path))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	base := filepath.Base(path)
+	var excess []int
+	for _, entry := range entries {
+		index, ok := parseRotatedLogIndex(base, entry.Name())
+		if !ok || index <= maxBackups {
+			continue
+		}
+		if !entry.Type().IsRegular() {
+			continue
+		}
+		excess = append(excess, index)
+	}
+	slices.SortFunc(excess, func(a, b int) int {
+		return cmp.Compare(b, a)
+	})
 	var pruneErr error
-	for step := 1; step <= serviceLogExcessBackupPassLimit; step++ {
-		backupPath := rotatedLogPath(path, maxBackups+step)
+	attempted := 0
+	for _, index := range excess {
+		if attempted >= serviceLogExcessBackupPassLimit {
+			break
+		}
+		attempted++
+		backupPath := rotatedLogPath(path, index)
 		info, err := os.Lstat(backupPath)
 		if errors.Is(err, os.ErrNotExist) {
-			break
+			continue
 		}
 		if err != nil {
 			pruneErr = errors.Join(pruneErr, err)
@@ -176,6 +209,18 @@ func pruneExcessLogBackups(path string, maxBackups int) error {
 		}
 	}
 	return pruneErr
+}
+
+func parseRotatedLogIndex(base, name string) (int, bool) {
+	suffix, ok := strings.CutPrefix(name, base+".")
+	if !ok || suffix == "" {
+		return 0, false
+	}
+	index, err := strconv.Atoi(suffix)
+	if err != nil || index <= 0 || strconv.Itoa(index) != suffix {
+		return 0, false
+	}
+	return index, true
 }
 
 func openScheduledTaskLogs(configPath string) (*os.File, *os.File, error) {
