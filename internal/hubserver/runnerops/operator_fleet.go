@@ -258,8 +258,12 @@ func (s *Service) ExecuteFleetTool(ctx context.Context, call operatortool.Call) 
 			if more {
 				runners = runners[:r.Limit]
 			}
+			canViewAccountLabels := hubscope.CanViewProviderAccountLabels(credential)
 			projected := make([]hubRunnerRouting, len(runners))
 			for i, runner := range runners {
+				if !canViewAccountLabels {
+					hubscope.RedactRunnerProviderAccountLabels(&runner)
+				}
 				projected[i] = hubRunnerRoutingProjection(runner)
 			}
 			value = struct {
