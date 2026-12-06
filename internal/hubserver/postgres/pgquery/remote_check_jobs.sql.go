@@ -624,6 +624,42 @@ func (q *Queries) InsertRemoteCheckJob(ctx context.Context, arg InsertRemoteChec
 	return i, err
 }
 
+const listRemoteCheckRunners = `-- name: ListRemoteCheckRunners :many
+SELECT DISTINCT claimed_by_runner_id
+FROM remote_check_jobs
+WHERE organization_id = $1
+  AND claimed_by_runner_id = ANY($2::text[])
+  AND (
+      status = 'running'
+      OR (status IN ('completed', 'failed') AND failure_attribution <> 'instance')
+  )
+`
+
+type ListRemoteCheckRunnersParams struct {
+	OrganizationID tracker.OrganizationID
+	RunnerIds      []string
+}
+
+func (q *Queries) ListRemoteCheckRunners(ctx context.Context, arg ListRemoteCheckRunnersParams) ([]string, error) {
+	rows, err := q.db.Query(ctx, listRemoteCheckRunners, arg.OrganizationID, arg.RunnerIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var claimed_by_runner_id string
+		if err := rows.Scan(&claimed_by_runner_id); err != nil {
+			return nil, err
+		}
+		items = append(items, claimed_by_runner_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const lockOrgRemoteCheckJobs = `-- name: LockOrgRemoteCheckJobs :exec
 SELECT pg_advisory_xact_lock(hashtext('remote_check_jobs:' || $1::text))
 `

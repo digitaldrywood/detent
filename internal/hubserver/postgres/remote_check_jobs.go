@@ -126,6 +126,24 @@ func (s *session) CountClaimableRemoteCheckJobs(ctx context.Context, project tra
 	return count, mapError(ctx, err)
 }
 
+func (s *session) ListRemoteCheckRunners(ctx context.Context, runnerIDs []string) (map[string]bool, error) {
+	if len(runnerIDs) == 0 {
+		return map[string]bool{}, nil
+	}
+	rows, err := s.queries.ListRemoteCheckRunners(ctx, pgquery.ListRemoteCheckRunnersParams{
+		OrganizationID: s.organization,
+		RunnerIds:      runnerIDs,
+	})
+	if err != nil {
+		return nil, mapError(ctx, err)
+	}
+	result := make(map[string]bool, len(rows))
+	for _, runnerID := range rows {
+		result[runnerID] = true
+	}
+	return result, nil
+}
+
 func (s *session) ClaimNextRemoteCheckJob(ctx context.Context, project tracker.ProjectID, leaseToken string, input tracker.RemoteCheckJobClaimRequest, now time.Time) (tracker.RemoteCheckJob, bool, error) {
 	if now.IsZero() {
 		now = time.Now().UTC()

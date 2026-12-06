@@ -330,6 +330,32 @@ func TestRemoteCheckJobsLifecycleAndTenantIsolation(t *testing.T) {
 		if capped != 1 {
 			t.Fatalf("CountClaimableRemoteCheckJobs(maxCount=1) = %d, want 1", capped)
 		}
+		serving, err := store.ListRemoteCheckRunners(ctx, []string{"sprite-1", "sprite-2", "sprite-arm", "sprite-never"})
+		if err != nil {
+			return err
+		}
+		if !serving["sprite-2"] {
+			t.Fatalf("expected sprite-2 (completed job) in ListRemoteCheckRunners, got %+v", serving)
+		}
+		if serving["sprite-1"] {
+			t.Fatalf("expected sprite-1 (requeued instance failure) excluded from ListRemoteCheckRunners, got %+v", serving)
+		}
+		if serving["sprite-arm"] {
+			t.Fatalf("expected sprite-arm (only instance-failed job) excluded from ListRemoteCheckRunners, got %+v", serving)
+		}
+		if serving["sprite-never"] {
+			t.Fatalf("expected sprite-never excluded from ListRemoteCheckRunners, got %+v", serving)
+		}
+		return nil
+	})
+	withStore(t, orgB, func(ctx context.Context, store leasestore.RemoteCheckJobStore) error {
+		serving, err := store.ListRemoteCheckRunners(ctx, []string{"sprite-2"})
+		if err != nil {
+			return err
+		}
+		if serving["sprite-2"] {
+			t.Fatalf("expected orgB ListRemoteCheckRunners to be tenant-isolated, got %+v", serving)
+		}
 		return nil
 	})
 }
