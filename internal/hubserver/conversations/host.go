@@ -3,6 +3,7 @@ package conversations
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"log/slog"
 	"time"
 
@@ -95,6 +96,29 @@ type Deps struct {
 }
 
 const ActionReceiptOperation = "conversation.action"
+
+type ActionReceiptRef struct {
+	Actor     string `json:"actor,omitempty"`
+	Operation string `json:"operation,omitempty"`
+	Key       string `json:"key,omitempty"`
+}
+
+func (r ActionReceiptRef) Valid() bool {
+	return r.Actor != "" && r.Operation != "" && r.Key != ""
+}
+
+func DecodeActionReceiptRef(data []byte) (ActionReceiptRef, bool) {
+	if len(data) == 0 {
+		return ActionReceiptRef{}, false
+	}
+	var payload struct {
+		Receipt ActionReceiptRef `json:"operator_action_receipt"`
+	}
+	if json.Unmarshal(data, &payload) != nil || !payload.Receipt.Valid() {
+		return ActionReceiptRef{}, false
+	}
+	return payload.Receipt, true
+}
 
 func ActionReceiptActor(conversationID string) string {
 	return "conversation:" + conversationID

@@ -16,8 +16,23 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver"
 	"github.com/digitaldrywood/detent/internal/hubserver/conversations"
 	"github.com/digitaldrywood/detent/internal/hubserver/coordinator"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/integration/hubfixture"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 )
+
+type interruptibleDetails struct {
+	*hubfixture.MemoryDetails
+	failSubstring []byte
+	failedOnce    atomic.Bool
+}
+
+func (d *interruptibleDetails) StoreDetail(ctx context.Context, organization string, data []byte) (attachment.ArchiveReference, error) {
+	if len(d.failSubstring) > 0 && bytes.Contains(data, d.failSubstring) && d.failedOnce.CompareAndSwap(false, true) {
+		return attachment.ArchiveReference{}, errors.New("injected fallback receipt interruption")
+	}
+	return d.MemoryDetails.StoreDetail(ctx, organization, data)
+}
 
 type interruptibleContents struct {
 	*contents
@@ -35,7 +50,9 @@ func (c *interruptibleContents) PublishContent(ctx context.Context, organization
 func TestConversationActionDurableStateAcrossClients(t *testing.T) {
 	t.Parallel()
 	archive := &interruptibleContents{contents: &contents{objects: map[string][]byte{}}}
+	details := &interruptibleDetails{MemoryDetails: hubfixture.NewMemoryDetails()}
 	f := hubfixture.NewDefaultNative(t, hubfixture.Config{
+		RunDetails: details,
 		Conversation: &hubserver.ConversationConfig{
 			Enabled:         true,
 			Workspace:       t.TempDir(),
@@ -317,6 +334,86 @@ func TestConversationActionDurableStateAcrossClients(t *testing.T) {
 	hubfixture.Decode(t, f.Hub.Request(t, http.MethodGet, f.Base+"/sprite-pool", hubfixture.AdminToken, nil), &pool)
 	if pool.Revision != wantRevision+1 || pool.ShareIdleCapacity != !wantShared {
 		t.Fatalf("sprite pool after recovery = %+v, want revision=%d share_idle_capacity=%t (exactly one mutation)", pool, wantRevision+1, !wantShared)
+	}
+
+	// Interrupt BOTH completion publication AND fallback receipt persistence after Execute commits,
+	// simulating a crash between mutation commit and completion recording.
+	bothInterruptedChange := coordinator.SpriteChange{Revision: wantRevision + 1, Input: coordinator.SpriteArguments{MinRunners: new(0), MaxRunners: new(0), ShareIdleCapacity: new(wantShared)}}
+	bothInterruptedRaw, err := json.Marshal(bothInterruptedChange)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bothInterruptedAction := chat.Action{
+		Kind:      "set_sprite_pool",
+		ProjectID: string(f.Project.ID),
+		RequestID: "req_interrupted_both",
+		Title:     "set sprite pool",
+		Arguments: bothInterruptedRaw,
+		Status:    chat.ActionApproved,
+	}
+	archive.failedOnce.Store(false)
+	archive.failSubstring = []byte(`"operator_action_result":"req_interrupted_both","operator_action_status":"succeeded"`)
+	details.failedOnce.Store(false)
+	details.failSubstring = []byte("Sprite pool lifecycle requested")
+	bothInterruptedResp := f.Hub.Request(t, http.MethodPost, actionsPath, hubfixture.AdminToken, bothInterruptedAction)
+	if bothInterruptedResp.Code == http.StatusOK {
+		t.Fatalf("expected dual interruption to fail initial POST, got 200 (%s)", bothInterruptedResp.Body.String())
+	}
+	if !archive.failedOnce.Load() {
+		t.Fatal("expected completion publication interruption to trigger once")
+	}
+	if !details.failedOnce.Load() {
+		t.Fatal("expected fallback receipt interruption to trigger once")
+	}
+	if err := f.Hub.Repository.ReadTenant(t.Context(), f.Organization(), corestore.Serving, func(r tenantstore.Reader) error {
+		_, err := r.Receipt(t.Context(), conversations.ActionReceiptActor(conv.Conversation.ID), conversations.ActionReceiptOperation, bothInterruptedAction.RequestID)
+		if !errors.Is(err, corestore.ErrNotFound) {
+			t.Fatalf("expected no fallback conversation.action receipt after dual interruption, got err=%v", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// The very first reload reconciles the pending claim against the mutation owner's committed receipt.
+	snapshotResp = f.Hub.Request(t, http.MethodGet, conversationPath, hubfixture.AdminToken, nil)
+	hubfixture.RequireStatus(t, snapshotResp, http.StatusOK)
+	snapshot = conversations.ConversationSnapshot{}
+	hubfixture.Decode(t, snapshotResp, &snapshot)
+	foundBothFirstReload := 0
+	for _, message := range snapshot.Messages {
+		data, _ := message.Data.(map[string]any)
+		if data["operator_action_result"] == bothInterruptedAction.RequestID {
+			foundBothFirstReload++
+			if data["operator_action_status"] != string(chat.ActionSucceeded) || message.Delivery != convpkg.DeliveryCompleted {
+				t.Fatalf("unexpected first-reload message after dual interruption: data=%#v delivery=%q", data, message.Delivery)
+			}
+		}
+	}
+	if foundBothFirstReload != 1 {
+		t.Fatalf("found %d messages on first reload after dual interruption, want 1", foundBothFirstReload)
+	}
+	pool = struct {
+		Revision          int64 `json:"revision"`
+		ShareIdleCapacity bool  `json:"share_idle_capacity"`
+	}{}
+	hubfixture.Decode(t, f.Hub.Request(t, http.MethodGet, f.Base+"/sprite-pool", hubfixture.AdminToken, nil), &pool)
+	if pool.Revision != wantRevision+2 || pool.ShareIdleCapacity != wantShared {
+		t.Fatalf("sprite pool on first reload after dual interruption = %+v, want revision=%d share_idle_capacity=%t (exactly one mutation)", pool, wantRevision+2, wantShared)
+	}
+
+	// Cancellation conflicts and repeat approval heals idempotently without a second mutation.
+	cancelBoth := bothInterruptedAction
+	cancelBoth.Status = chat.ActionRejected
+	hubfixture.RequireStatus(t, f.Hub.Request(t, http.MethodPost, actionsPath, hubfixture.AdminToken, cancelBoth), http.StatusConflict)
+	hubfixture.RequireStatus(t, f.Hub.Request(t, http.MethodPost, actionsPath, hubfixture.AdminToken, bothInterruptedAction), http.StatusOK)
+	pool = struct {
+		Revision          int64 `json:"revision"`
+		ShareIdleCapacity bool  `json:"share_idle_capacity"`
+	}{}
+	hubfixture.Decode(t, f.Hub.Request(t, http.MethodGet, f.Base+"/sprite-pool", hubfixture.AdminToken, nil), &pool)
+	if pool.Revision != wantRevision+2 || pool.ShareIdleCapacity != wantShared {
+		t.Fatalf("sprite pool after dual-interruption recovery = %+v, want revision=%d share_idle_capacity=%t (exactly one mutation)", pool, wantRevision+2, wantShared)
 	}
 
 	// A second conversation in the same project has independent action state.

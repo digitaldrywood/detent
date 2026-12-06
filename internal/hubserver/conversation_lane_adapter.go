@@ -1,10 +1,12 @@
 package hubserver
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/hubserver/credits"
@@ -926,7 +928,77 @@ func (s *Service) claimCoordinatorDecision(ctx context.Context, action chat.Acti
 	if !ok {
 		return coordinator.ActionClaim{}, operatortool.ErrAccessDenied
 	}
-	return coordinator.ClaimDecision(ctx, action, runtime.Write)
+	return coordinator.ClaimDecision(ctx, action, runtime.Write, s.coordinatorActionOwnerReceipt(ctx, action))
+}
+
+func (s *Service) coordinatorActionOwnerReceipt(ctx context.Context, action chat.Action) conversations.ActionReceiptRef {
+	scope, err := coordinator.NativeScope(ctx, tracker.ProjectID(action.ProjectID), false)
+	if err != nil || scope.Credential.ID == "" || action.RequestID == "" {
+		return conversations.ActionReceiptRef{}
+	}
+	if scope.Organization == "" {
+		scope.Organization = tracker.OrganizationID(action.OrganizationID)
+	}
+	operation, key := coordinatorActionOwnerOperation(scope, action)
+	if operation == "" || key == "" {
+		return conversations.ActionReceiptRef{}
+	}
+	return conversations.ActionReceiptRef{
+		Actor:     scope.Credential.ID,
+		Operation: operation,
+		Key:       key,
+	}
+}
+
+func coordinatorActionOwnerOperation(scope hubscope.NativeScope, action chat.Action) (string, string) {
+	itemID := action.IssueID
+	if itemID == "" && len(action.Arguments) > 0 {
+		var args struct {
+			Identifier string `json:"identifier"`
+			WorkItemID string `json:"work_item_id"`
+			ParentID   string `json:"parent_work_item_id"`
+		}
+		if json.Unmarshal(action.Arguments, &args) == nil {
+			itemID = cmp.Or(args.Identifier, args.WorkItemID, args.ParentID)
+		}
+	}
+	retryKey := cmp.Or(action.Mutation.RetryIdentity, action.RequestID)
+	switch string(action.Kind) {
+	case "set_sprite_pool":
+		return "set_sprite_pool", retryKey
+	case string(chat.ActionFileIssue):
+		return projectOperationID(scope, http.MethodPost, "/work-items"), retryKey
+	case string(chat.ActionMoveItem), string(chat.ActionStopRun):
+		if itemID == "" {
+			return "", ""
+		}
+		return projectOperationID(scope, http.MethodPost, "/work-items/"+itemID+"/workflow"), retryKey
+	case operatortool.EditItem:
+		if itemID == "" {
+			return "", ""
+		}
+		return projectOperationID(scope, http.MethodPatch, "/work-items/"+itemID), retryKey
+	case operatortool.AddComment:
+		if itemID == "" {
+			return "", ""
+		}
+		return projectOperationID(scope, http.MethodPost, "/work-items/"+itemID+"/comments"), retryKey
+	case string(chat.ActionArchiveItems):
+		return "work_item.archive " + string(scope.Project), retryKey
+	case string(chat.ActionIssueSplit):
+		if itemID == "" {
+			return "", ""
+		}
+		return projectOperationID(scope, http.MethodPost, "/work-items/"+itemID+"/split"), retryKey
+	case "update_project_integration":
+		return projectOperationID(scope, http.MethodPut, "/integration"), action.RequestID
+	case "approve_project_policy":
+		return projectOperationID(scope, http.MethodPut, "/policy"), action.RequestID
+	case "set_model_selection":
+		return projectOperationID(scope, http.MethodPut, "/model-selection"), action.RequestID
+	default:
+		return "", ""
+	}
 }
 
 func (s *Service) publishCoordinatorDecision(ctx context.Context, action chat.Action, claim coordinator.ActionClaim) error {
@@ -1072,6 +1144,31 @@ func (s *Service) readCoordinatorActionState(ctx context.Context, action chat.Ac
 		if state.InputHash == "" {
 			state.InputHash = completedReceipt.RequestHash
 			state.Claim.InputHash = completedReceipt.RequestHash
+		}
+	} else if state.Decision == chat.ActionPending {
+		ownerRef, ok := conversations.DecodeActionReceiptRef(decisionData)
+		if !ok {
+			ownerRef = s.coordinatorActionOwnerReceipt(ctx, action)
+		}
+		if ownerRef.Valid() {
+			var ownerCompleted bool
+			err := s.readConversationTenant(ctx, tracker.OrganizationID(action.OrganizationID), func(r tenantstore.Reader) error {
+				receipt, err := r.Receipt(ctx, ownerRef.Actor, ownerRef.Operation, ownerRef.Key)
+				if err == nil {
+					ownerCompleted = !receipt.ResponsePending
+					return nil
+				}
+				if errors.Is(err, corestore.ErrNotFound) {
+					return nil
+				}
+				return err
+			})
+			if err != nil {
+				return coordinator.ActionState{}, err
+			}
+			if ownerCompleted {
+				state.CompletedResult = &chat.ActionExecution{Message: "Change completed."}
+			}
 		}
 	}
 	if hasProposalRef {

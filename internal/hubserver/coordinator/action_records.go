@@ -484,13 +484,16 @@ func (a MoveAnswerAttempt) Recheck(ctx context.Context, w tenantstore.Writer, is
 	return nil
 }
 
-func ClaimDecision(ctx context.Context, action chat.Action, write TurnWriter) (ActionClaim, error) {
-	payload := map[string]string{
+func ClaimDecision(ctx context.Context, action chat.Action, write TurnWriter, ownerReceipt ...conversations.ActionReceiptRef) (ActionClaim, error) {
+	payload := map[string]any{
 		"operator_action_result": action.ID,
 		"operator_action_status": string(chat.ActionPending),
 	}
 	if action.Mutation.InputHash != "" {
 		payload["operator_action_input_hash"] = action.Mutation.InputHash
+	}
+	if len(ownerReceipt) > 0 && ownerReceipt[0].Valid() {
+		payload["operator_action_receipt"] = ownerReceipt[0]
 	}
 	data, err := json.Marshal(payload)
 	if err != nil {

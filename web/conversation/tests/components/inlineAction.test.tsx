@@ -331,3 +331,80 @@ it.each([
   expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
   expect(postCount).toBe(1);
 });
+
+it.each([
+  { click: "Approve" as const, mode: "server_error" as const, wantAlert: "Temporary outage (503)." },
+  { click: "Cancel" as const, mode: "network_error" as const, wantAlert: "connection reset before Hub" },
+])("keeps the proposal actionable across both clients when $click POST fails ($mode) before the Hub records a decision", async ({ click, mode, wantAlert }) => {
+  const proposal = { id: "req_unrecorded", request_id: "req_unrecorded", kind: "edit_item", project_id: "prj_test", title: "Edit issue" };
+  const proposalMessage = assistantMessage({
+    id: "msg_prop_unrecorded",
+    seq: 1,
+    turn_id: "turn_1",
+    kind: "status",
+    text: "Edit issue proposal",
+    data: { operator_action: { action: proposal, conversation_id: "conv_test" } },
+  });
+
+  let postCount = 0;
+  let getCount = 0;
+  const fetchMock = vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+    if (init?.method === "POST" && url === "/api/v2/projects/prj_test/conversations/conv_test/actions") {
+      postCount++;
+      if (postCount === 1) {
+        if (mode === "network_error") {
+          return Promise.reject(new Error("connection reset before Hub"));
+        }
+        return Promise.resolve({ ok: false, status: 503, json: async () => ({ message: "Temporary outage" }) });
+      }
+      return Promise.resolve({ ok: true, status: 200 });
+    }
+    if (init?.method === "GET" && url === "/api/v2/projects/prj_test/conversations/conv_test") {
+      getCount++;
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({ messages: [proposalMessage] }),
+      });
+    }
+    throw new Error(`unexpected fetch ${init?.method ?? "GET"} ${url}`);
+  });
+  vi.stubGlobal("fetch", fetchMock);
+
+  render(
+    <div data-testid="client-1">
+      <Timeline detail={detail({ messages: [proposalMessage] })} onLoadOlder={vi.fn()} onRetry={vi.fn()} onDismiss={vi.fn()} />
+    </div>,
+  );
+  const card1 = within(screen.getByTestId("client-1")).getByTestId("operator-action-card");
+  fireEvent.click(within(card1).getByRole("button", { name: click }));
+
+  expect((await within(card1).findByRole("alert")).textContent).toBe(wantAlert);
+  expect(within(card1).queryByRole("status")).toBeNull();
+  expect(within(card1).getByRole("button", { name: "Approve" })).toBeTruthy();
+  expect(within(card1).getByRole("button", { name: "Cancel" })).toBeTruthy();
+  expect(getCount).toBe(1);
+
+  // Client 2 reads the same Hub snapshot with empty storage and agrees the proposal is still open.
+  localStorage.clear();
+  const client2SnapshotResponse = await fetch("/api/v2/projects/prj_test/conversations/conv_test", {
+    method: "GET",
+    credentials: "same-origin",
+  });
+  const client2Snapshot = await client2SnapshotResponse.json() as { messages: (typeof proposalMessage)[] };
+  render(
+    <div data-testid="client-2">
+      <Timeline detail={detail({ messages: client2Snapshot.messages })} onLoadOlder={vi.fn()} onRetry={vi.fn()} onDismiss={vi.fn()} />
+    </div>,
+  );
+  const card2 = within(screen.getByTestId("client-2")).getByTestId("operator-action-card");
+  expect(within(card2).queryByRole("status")).toBeNull();
+  expect(within(card2).getByRole("button", { name: "Approve" })).toBeTruthy();
+  expect(within(card2).getByRole("button", { name: "Cancel" })).toBeTruthy();
+
+  // Client 1 can retry after the transient failure and complete the decision.
+  fireEvent.click(within(card1).getByRole("button", { name: click }));
+  await within(card1).findByText(click === "Cancel" ? "Cancelled." : "Change completed.");
+  expect(within(card1).queryByRole("alert")).toBeNull();
+  expect(postCount).toBe(2);
+});

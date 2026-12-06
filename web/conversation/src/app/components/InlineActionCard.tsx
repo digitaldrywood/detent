@@ -33,12 +33,16 @@ function shouldReconcileFailure(status: number | null): boolean {
   return status === null || status === 408 || status === 409 || status >= 500;
 }
 
+type ReconciledActionStatus =
+  | { readonly ok: false }
+  | { readonly ok: true; readonly status: DurableActionStatus | undefined };
+
 async function readDurableActionStatus(
   conversationPath: string,
   actionId: string,
   signal: AbortSignal,
-): Promise<DurableActionStatus | undefined> {
-  if (actionId === "") return undefined;
+): Promise<ReconciledActionStatus> {
+  if (actionId === "") return { ok: false };
   try {
     const response = await fetch(conversationPath, {
       method: "GET",
@@ -46,7 +50,7 @@ async function readDurableActionStatus(
       headers: { Accept: "application/json" },
       signal,
     });
-    if (!response.ok || typeof response.json !== "function") return undefined;
+    if (!response.ok || typeof response.json !== "function") return { ok: false };
     const snapshot: unknown = await response.json().catch(() => null);
     if (
       typeof snapshot !== "object" ||
@@ -54,11 +58,11 @@ async function readDurableActionStatus(
       !("messages" in snapshot) ||
       !Array.isArray(snapshot.messages)
     ) {
-      return undefined;
+      return { ok: false };
     }
-    return readActionResults(snapshot.messages).get(actionId);
+    return { ok: true, status: readActionResults(snapshot.messages).get(actionId) };
   } catch {
-    return undefined;
+    return { ok: false };
   }
 }
 
@@ -131,12 +135,17 @@ export function InlineActionCard({ proposal, text, durableStatus }: {
       }
       if (controller.signal.aborted) return;
       if (shouldReconcileFailure(failureStatus)) {
-        const durable = await readDurableActionStatus(conversationPath, actionId, controller.signal);
+        const reconciledResult = await readDurableActionStatus(conversationPath, actionId, controller.signal);
         if (controller.signal.aborted) return;
-        if (durable !== undefined) {
-          setReconciled({ key: reconcileKey, status: durable });
-          const matchedDecision = (decision === "approve" && durable === "completed") || (decision === "cancel" && durable === "cancelled");
-          setError(matchedDecision ? "" : failureMessage);
+        if (reconciledResult.ok) {
+          if (reconciledResult.status !== undefined) {
+            setReconciled({ key: reconcileKey, status: reconciledResult.status });
+            const matchedDecision = (decision === "approve" && reconciledResult.status === "completed") || (decision === "cancel" && reconciledResult.status === "cancelled");
+            setError(matchedDecision ? "" : failureMessage);
+            return;
+          }
+          setError(failureMessage);
+          setLocalStatus("proposed");
           return;
         }
       }

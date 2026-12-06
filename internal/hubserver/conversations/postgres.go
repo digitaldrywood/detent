@@ -670,14 +670,49 @@ func (s *Server) ReadPGConversationPage(ctx context.Context, scope hubauth.Input
 		}
 		message.Text, message.Data = payload.Text, payload.Data
 	}
+	type pendingOwnerLookup struct {
+		index int
+		ref   ActionReceiptRef
+	}
+	var ownerLookups []pendingOwnerLookup
 	for index := range page.Messages {
 		message := &page.Messages[index]
-		receipt, ok := actionReceipts[message.ID]
-		if !ok {
+		if receipt, ok := actionReceipts[message.ID]; ok {
+			if err := s.applyCompletedActionReceipt(ctx, message, receipt); err != nil {
+				return ConversationPageRead{}, err
+			}
 			continue
 		}
-		if err := s.applyCompletedActionReceipt(ctx, message, receipt); err != nil {
-			return ConversationPageRead{}, err
+		if message.Delivery == conversation.DeliverySending {
+			if ref, ok := DecodeActionReceiptRef(message.Data); ok {
+				ownerLookups = append(ownerLookups, pendingOwnerLookup{index: index, ref: ref})
+			}
+		}
+	}
+	if len(ownerLookups) > 0 {
+		completed := make(map[int]struct{}, len(ownerLookups))
+		err := s.config().TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(reader tenantstore.Reader) error {
+			for _, lookup := range ownerLookups {
+				receipt, err := reader.Receipt(ctx, lookup.ref.Actor, lookup.ref.Operation, lookup.ref.Key)
+				if err == nil {
+					if !receipt.ResponsePending {
+						completed[lookup.index] = struct{}{}
+					}
+					continue
+				}
+				if !errors.Is(err, corestore.ErrNotFound) {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return ConversationPageRead{}, TranslateConversationError(err)
+		}
+		for index := range completed {
+			if err := applyCompletedActionMessage(&page.Messages[index], "", "", "Change completed."); err != nil {
+				return ConversationPageRead{}, err
+			}
 		}
 	}
 	return page, nil
@@ -692,6 +727,10 @@ func (s *Server) applyCompletedActionReceipt(ctx context.Context, message *Conve
 			return err
 		}
 	}
+	return applyCompletedActionMessage(message, receipt.CommandKey, receipt.RequestHash, resultMessage)
+}
+
+func applyCompletedActionMessage(message *ConversationMessageRecord, actionID, inputHash, resultMessage string) error {
 	payload := map[string]any{}
 	if len(message.Data) > 0 {
 		if err := json.Unmarshal(message.Data, &payload); err != nil {
@@ -701,11 +740,13 @@ func (s *Server) applyCompletedActionReceipt(ctx context.Context, message *Conve
 			payload = map[string]any{}
 		}
 	}
-	payload["operator_action_result"] = receipt.CommandKey
+	if actionID != "" {
+		payload["operator_action_result"] = actionID
+	}
 	payload["operator_action_status"] = "succeeded"
-	if receipt.RequestHash != "" {
+	if inputHash != "" {
 		if _, ok := payload["operator_action_input_hash"]; !ok {
-			payload["operator_action_input_hash"] = receipt.RequestHash
+			payload["operator_action_input_hash"] = inputHash
 		}
 	}
 	data, err := json.Marshal(payload)
