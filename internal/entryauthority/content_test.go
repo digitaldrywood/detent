@@ -432,4 +432,22 @@ func TestClientDeleteContent(t *testing.T) {
 	if _, err := client.Content(t.Context(), ContentRequest{Organization: binding.Organization, Reference: ref}); !errors.Is(err, artifact.ErrMissing) {
 		t.Fatalf("read after delete = %v; want ErrMissing", err)
 	}
+	var _ attachment.ArchiveContentReferencePublisher = client
+	scoped, err := attachment.ScopedArchiveReference(binding.Organization, ref, "nonce_scoped")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.PublishContentReference(t.Context(), "org_other", scoped, payload); !errors.Is(err, attachment.ErrInvalid) {
+		t.Fatalf("cross-organization PublishContentReference err = %v; want ErrInvalid", err)
+	}
+	if err := client.PublishContentReference(t.Context(), binding.Organization, scoped, []byte("mismatched")); !errors.Is(err, attachment.ErrInvalid) {
+		t.Fatalf("mismatched PublishContentReference err = %v; want ErrInvalid", err)
+	}
+	if err := client.PublishContentReference(t.Context(), binding.Organization, scoped, payload); err != nil {
+		t.Fatalf("PublishContentReference: %v", err)
+	}
+	stored, err := client.Content(t.Context(), ContentRequest{Organization: binding.Organization, Reference: scoped})
+	if err != nil || !bytes.Equal(stored, compressed) {
+		t.Fatalf("read after PublishContentReference = %d bytes, %v; want %d bytes", len(stored), err, len(compressed))
+	}
 }
