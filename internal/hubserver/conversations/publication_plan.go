@@ -114,6 +114,9 @@ func (p *ConversationPublicationPlan) stagePreparedObject(ctx context.Context, e
 	var stage artifactstore.ArchiveOwner
 	if err := repo.WriteTenant(ctx, p.Record.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
 		archive = expected
+		if err := w.LockArchiveAccounting(ctx); err != nil {
+			return err
+		}
 		if reader, ok := w.(conversationstore.AttachmentReader); ok {
 			existingArchive, found, err := reader.FindConversationAttachmentArchive(ctx, expected)
 			if err != nil {
