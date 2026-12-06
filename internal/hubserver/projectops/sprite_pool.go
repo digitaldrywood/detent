@@ -20,6 +20,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hubcontent"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/sprites"
@@ -557,6 +558,16 @@ func spriteFactValue(value *string) string {
 
 func (s *SpriteService) DescribeSpritePoolMembers(ctx context.Context, scope hubscope.NativeScope, members []SpritePoolMember) error {
 	now := s.deps.Clock()
+	var enrolledRunnerIDs []string
+	for i := range members {
+		if members[i].State == "enrolled" && members[i].RunnerID != "" && members[i].AllocationProjectID != "" {
+			enrolledRunnerIDs = append(enrolledRunnerIDs, members[i].RunnerID)
+		}
+	}
+	remoteCheckRunners, err := s.remoteCheckServingRunners(ctx, scope.Organization, enrolledRunnerIDs)
+	if err != nil {
+		return err
+	}
 	for i := range members {
 		member := &members[i]
 		member.Status, member.WaitingFor = member.State, nil
@@ -616,7 +627,7 @@ func (s *SpriteService) DescribeSpritePoolMembers(ctx context.Context, scope hub
 		if runner.State != "active" || runner.Health == "revoked" || runner.Health == "expired" || parseErr == nil && !failedAt.IsZero() && !failedAt.Before(runner.LastHeartbeatAt) {
 			continue
 		}
-		if member.AllocationProjectID != "" {
+		if member.AllocationProjectID != "" && !remoteCheckRunners[member.RunnerID] && !spriteHasCheckWorkerTag(runner.Tags) {
 			if member.WaitingFor = spriteLoginSteps(checks, observed, runner.Problems, member.AllocationProjectID); len(member.WaitingFor) > 0 {
 				member.Status = "awaiting_login"
 				continue
@@ -632,6 +643,33 @@ func (s *SpriteService) DescribeSpritePoolMembers(ctx context.Context, scope hub
 		}
 	}
 	return nil
+}
+
+func (s *SpriteService) remoteCheckServingRunners(ctx context.Context, organization tracker.OrganizationID, runnerIDs []string) (map[string]bool, error) {
+	if len(runnerIDs) == 0 {
+		return nil, nil
+	}
+	var serving map[string]bool
+	err := s.accessRead(ctx, organization, func(r tenantstore.Reader) error {
+		remoteStore, ok := r.(leasestore.RemoteCheckJobStore)
+		if !ok {
+			return nil
+		}
+		var err error
+		serving, err = remoteStore.ListRemoteCheckRunners(ctx, runnerIDs)
+		return err
+	})
+	return serving, err
+}
+
+func spriteHasCheckWorkerTag(tags []string) bool {
+	for _, tag := range tags {
+		switch tag {
+		case "remote_check", "remote-check", "check_worker", "check-worker":
+			return true
+		}
+	}
+	return false
 }
 
 func spriteLoginSteps(checks runnerauth.LocalChecks, observed bool, problems []runnerauth.Problem, project tracker.ProjectID) []SpriteLoginStep {

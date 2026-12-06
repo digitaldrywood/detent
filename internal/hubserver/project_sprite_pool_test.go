@@ -1684,13 +1684,17 @@ func TestProjectSpriteProvisioningRecovery(t *testing.T) {
 func TestProjectSpriteLoginReadiness(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
-		name         string
-		checks       *runnerauth.LocalChecks
-		heartbeatAgo time.Duration
-		wakeFailed   bool
-		allowed      bool
-		status       string
-		commands     []string
+		name               string
+		checks             *runnerauth.LocalChecks
+		problems           []runnerauth.Problem
+		tags               []string
+		remoteCheckStatus  string
+		remoteCheckFailure string
+		heartbeatAgo       time.Duration
+		wakeFailed         bool
+		allowed            bool
+		status             string
+		commands           []string
 	}{
 		{name: "no setup observation", status: "awaiting_login", commands: []string{"codex login --device-auth", "gh auth login", "gh auth setup-git"}},
 		{name: "provider sign-in pending", checks: &runnerauth.LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "failed", ProviderKinds: []string{"claude_code"}}, status: "awaiting_login", commands: []string{"claude auth login"}},
@@ -1700,6 +1704,38 @@ func TestProjectSpriteLoginReadiness(t *testing.T) {
 		{name: "Pi backend without authentication status", checks: &runnerauth.LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "pending", ProviderKinds: []string{"pi_agent"}}, allowed: true, status: "ready"},
 		{name: "verified sleeping member", checks: &spriteMemberReady, heartbeatAgo: time.Minute, allowed: true, status: "sleeping"},
 		{name: "failed wake is unreachable", checks: &spriteMemberReady, heartbeatAgo: time.Minute, wakeFailed: true, allowed: true, status: "unreachable"},
+		{
+			name:              "check-worker serving active remote check job without logins",
+			problems:          []runnerauth.Problem{{Code: "backend_missing", Subject: "native/antigravity", Message: "not signed in", Check: "agy", FixHint: "Sign in", FixCommand: "agy"}},
+			remoteCheckStatus: tracker.RemoteCheckJobStatusRunning,
+			status:            "ready",
+		},
+		{
+			name:              "check-worker with completed remote check job sleeping",
+			remoteCheckStatus: tracker.RemoteCheckJobStatusCompleted,
+			heartbeatAgo:      time.Minute,
+			status:            "sleeping",
+		},
+		{
+			name:               "check-worker with instance-failed remote check job still awaits login",
+			remoteCheckStatus:  tracker.RemoteCheckJobStatusFailed,
+			remoteCheckFailure: tracker.RemoteCheckFailureInstance,
+			status:             "awaiting_login",
+			commands:           []string{"codex login --device-auth", "gh auth login", "gh auth setup-git"},
+		},
+		{
+			name:     "check-worker tagged remote_check without logins",
+			problems: []runnerauth.Problem{{Code: "backend_missing", Subject: "native/antigravity", Message: "not signed in", Check: "agy", FixHint: "Sign in", FixCommand: "agy"}},
+			tags:     []string{"remote_check"},
+			status:   "ready",
+		},
+		{
+			name:              "check-worker failed wake is unreachable",
+			remoteCheckStatus: tracker.RemoteCheckJobStatusRunning,
+			heartbeatAgo:      time.Minute,
+			wakeFailed:        true,
+			status:            "unreachable",
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f, scope, provider := newSpritePoolFixture(t, "")
@@ -1708,10 +1744,32 @@ func TestProjectSpriteLoginReadiness(t *testing.T) {
 				t.Fatal(err)
 			}
 			runner := provider.runners[0]
-			if test.checks != nil {
-				response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/machines/"+string(runner.MachineID)+"/heartbeat", runner.Credential, map[string]any{"display_name": runner.DisplayName, "capacity": runner.Capacity, "version": runner.Version, "sprite_name": runner.SpriteName, "local_checks": test.checks})
+			if test.checks != nil || len(test.problems) > 0 {
+				body := map[string]any{"display_name": runner.DisplayName, "capacity": runner.Capacity, "version": runner.Version, "sprite_name": runner.SpriteName}
+				if test.checks != nil {
+					body["local_checks"] = test.checks
+				}
+				if len(test.problems) > 0 {
+					body["problems"] = test.problems
+				}
+				response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/machines/"+string(runner.MachineID)+"/heartbeat", runner.Credential, body)
 				requireNativeStatus(t, response, http.StatusOK)
 				f.service.spriteWakeWork.Wait()
+			}
+			if len(test.tags) > 0 {
+				if err := f.service.config.TenantRepository.WriteTenant(t.Context(), scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+					identity, err := w.RunnerIdentity(t.Context(), runner.RunnerID)
+					if err != nil {
+						return err
+					}
+					identity.Tags = test.tags
+					return w.UpdateRunnerRouting(t.Context(), identity.Revision, identity)
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if test.remoteCheckStatus != "" {
+				spriteFixtureExec(t, f, `INSERT INTO remote_check_jobs (organization_id, project_id, job_id, idempotency_key, head_sha, command, status, claimed_by_runner_id, failure_attribution, attempt, max_attempts, created_at, updated_at) VALUES ($1, $2, 'chk_readiness', 'idem_readiness', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'make pr-gate', $3, $4, $5, 1, 2, $6, $6)`, scope.Organization, scope.Project, test.remoteCheckStatus, runner.RunnerID, test.remoteCheckFailure, f.service.config.Clock())
 			}
 			heartbeat := f.service.config.Clock().Add(-test.heartbeatAgo)
 			spriteFixtureExec(t, f, `UPDATE runner_identities SET last_heartbeat_at=$1 WHERE organization_id=$2 AND machine_id=$3`, heartbeat, scope.Organization, runner.MachineID)

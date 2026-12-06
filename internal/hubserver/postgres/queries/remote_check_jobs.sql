@@ -167,3 +167,13 @@ WHERE organization_id = $1
   AND job_id = $3
   AND status IN ('queued', 'running')
 RETURNING *;
+
+-- name: ListRemoteCheckRunners :many
+SELECT DISTINCT claimed_by_runner_id
+FROM remote_check_jobs
+WHERE organization_id = $1
+  AND claimed_by_runner_id = ANY(sqlc.arg(runner_ids)::text[])
+  AND (
+      status = 'running'
+      OR (status IN ('completed', 'failed') AND failure_attribution <> 'instance')
+  );
