@@ -23,10 +23,16 @@ const (
 )
 
 type serviceLog struct {
-	path      string
-	stream    *os.File
-	pruneRoot *os.Root
-	pruneDir  *os.File
+	path          string
+	stream        *os.File
+	pruneRoot     *os.Root
+	pruneDir      *os.File
+	onBackupProbe func(name string)
+}
+
+type excessBackupCandidate struct {
+	name string
+	info os.FileInfo
 }
 
 func (log *serviceLog) close() error {
@@ -147,10 +153,9 @@ func (log *serviceLog) retainWithCopy(rotation logRotation, copySnapshot func(io
 	if !service.SingleLinkFileInfo(info) || !os.SameFile(info, streamInfo) {
 		return log.close()
 	}
-	pruneErr := log.pruneExcessLogBackups(dirInfo, rotation.MaxBackups)
+	oversized, pruneErr := log.scanAndPruneLogBackups(dirInfo, rotation)
 	needRotate := info.Size() > rotation.MaxSizeBytes
-	needTrim := log.hasOversizedRetainedBackup(rotation)
-	if !needRotate && !needTrim {
+	if !needRotate && len(oversized) == 0 {
 		return pruneErr
 	}
 	dirRoot, ok, err := openOwnedLogRoot(dir, dirInfo)
@@ -175,9 +180,16 @@ func (log *serviceLog) retainWithCopy(rotation logRotation, copySnapshot func(io
 		if !owned {
 			return pruneErr
 		}
+		shifted := oversized[:0]
+		for _, index := range oversized {
+			if index < rotation.MaxBackups {
+				shifted = append(shifted, index+1)
+			}
+		}
+		oversized = shifted
 	}
-	if needTrim || needRotate {
-		if err := log.trimOversizedLogBackupsInRoot(dir, dirInfo, dirRoot, base, streamInfo, rotation, copySnapshot); err != nil {
+	if len(oversized) > 0 {
+		if err := log.trimOversizedLogBackupsInRoot(dir, dirInfo, dirRoot, base, streamInfo, oversized, rotation.MaxSizeBytes, copySnapshot); err != nil {
 			return errors.Join(pruneErr, err)
 		}
 	}
@@ -269,35 +281,30 @@ func (log *serviceLog) rotateActiveInRoot(
 	return true, nil
 }
 
-func (log *serviceLog) hasOversizedRetainedBackup(rotation logRotation) bool {
-	for index := 1; index <= rotation.MaxBackups; index++ {
-		info, err := os.Lstat(rotatedLogPath(log.path, index))
-		if err != nil {
-			continue
-		}
-		if service.SingleLinkFileInfo(info) && info.Size() > rotation.MaxSizeBytes {
-			return true
-		}
-	}
-	return false
-}
-
 func (log *serviceLog) trimOversizedLogBackupsInRoot(
 	dir string,
 	dirInfo os.FileInfo,
 	dirRoot *os.Root,
 	base string,
 	streamInfo os.FileInfo,
-	rotation logRotation,
+	oversizedIndices []int,
+	maxSizeBytes int64,
 	copySnapshot func(io.Writer, io.Reader) (int64, error),
 ) error {
 	var trimErr error
 	trimmed := 0
-	for index := 1; index <= rotation.MaxBackups && trimmed < serviceLogExcessBackupPassLimit; index++ {
+	for _, index := range oversizedIndices {
+		if trimmed >= serviceLogExcessBackupPassLimit {
+			break
+		}
 		if !sameOwnedRegularFileInRoot(dir, dirInfo, dirRoot, base, streamInfo) {
 			return errors.Join(trimErr, log.close())
 		}
-		didTrim, err := trimOversizedLogBackupInRoot(dir, dirInfo, dirRoot, base, streamInfo, rotatedLogPath(base, index), rotation.MaxSizeBytes, copySnapshot)
+		name := rotatedLogPath(base, index)
+		if log.onBackupProbe != nil {
+			log.onBackupProbe(name)
+		}
+		didTrim, err := trimOversizedLogBackupInRoot(dir, dirInfo, dirRoot, base, streamInfo, name, maxSizeBytes, copySnapshot)
 		if err != nil {
 			trimErr = errors.Join(trimErr, err)
 		}
@@ -390,11 +397,11 @@ func trimOversizedLogBackupInRoot(
 	return true, nil
 }
 
-func (log *serviceLog) pruneExcessLogBackups(dirInfo os.FileInfo, maxBackups int) error {
-	return log.pruneExcessLogBackupsWithHook(dirInfo, maxBackups, nil)
+func (log *serviceLog) scanAndPruneLogBackups(dirInfo os.FileInfo, rotation logRotation) ([]int, error) {
+	return log.scanAndPruneLogBackupsWithHook(dirInfo, rotation, nil)
 }
 
-func (log *serviceLog) pruneExcessLogBackupsWithHook(dirInfo os.FileInfo, maxBackups int, afterDirCheck func(name string)) (pruneErr error) {
+func (log *serviceLog) scanAndPruneLogBackupsWithHook(dirInfo os.FileInfo, rotation logRotation, afterDirCheck func(name string)) (oversized []int, pruneErr error) {
 	dir := filepath.Dir(log.path)
 	if log.pruneDir != nil || log.pruneRoot != nil {
 		if log.pruneDir == nil || log.pruneRoot == nil {
@@ -410,18 +417,18 @@ func (log *serviceLog) pruneExcessLogBackupsWithHook(dirInfo os.FileInfo, maxBac
 	if log.pruneDir == nil {
 		root, ok, err := openOwnedLogRoot(dir, dirInfo)
 		if err != nil || !ok {
-			return errors.Join(pruneErr, err)
+			return nil, errors.Join(pruneErr, err)
 		}
 		f, err := root.Open(".")
 		if err != nil {
-			return errors.Join(pruneErr, err, root.Close())
+			return nil, errors.Join(pruneErr, err, root.Close())
 		}
 		openInfo, err := f.Stat()
 		if err != nil {
-			return errors.Join(pruneErr, err, f.Close(), root.Close())
+			return nil, errors.Join(pruneErr, err, f.Close(), root.Close())
 		}
 		if !openInfo.IsDir() || !os.SameFile(dirInfo, openInfo) {
-			return errors.Join(pruneErr, f.Close(), root.Close())
+			return nil, errors.Join(pruneErr, f.Close(), root.Close())
 		}
 		log.pruneRoot = root
 		log.pruneDir = f
@@ -432,7 +439,7 @@ func (log *serviceLog) pruneExcessLogBackupsWithHook(dirInfo os.FileInfo, maxBac
 		readErr = nil
 	}
 	if readErr != nil {
-		return errors.Join(pruneErr, readErr, log.close())
+		return nil, errors.Join(pruneErr, readErr, log.close())
 	}
 	if doneReading {
 		defer func() {
@@ -441,20 +448,15 @@ func (log *serviceLog) pruneExcessLogBackupsWithHook(dirInfo os.FileInfo, maxBac
 	}
 	pruneRoot := log.pruneRoot
 	base := filepath.Base(log.path)
+	var excess []excessBackupCandidate
 	for _, entry := range entries {
 		name := entry.Name()
 		index, ok := parseRotatedLogIndex(base, name)
-		if !ok || index <= maxBackups {
+		if !ok || !entry.Type().IsRegular() {
 			continue
 		}
-		if !entry.Type().IsRegular() {
-			continue
-		}
-		if !sameOwnedLogDir(dir, dirInfo) {
-			return errors.Join(pruneErr, log.close())
-		}
-		if afterDirCheck != nil {
-			afterDirCheck(name)
+		if log.onBackupProbe != nil {
+			log.onBackupProbe(name)
 		}
 		info, err := pruneRoot.Lstat(name)
 		if errors.Is(err, os.ErrNotExist) {
@@ -467,11 +469,37 @@ func (log *serviceLog) pruneExcessLogBackupsWithHook(dirInfo os.FileInfo, maxBac
 		if !service.SingleLinkFileInfo(info) {
 			continue
 		}
-		if err := pruneRoot.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if index > rotation.MaxBackups {
+			excess = append(excess, excessBackupCandidate{name: name, info: info})
+			continue
+		}
+		if rotation.MaxSizeBytes > 0 && info.Size() > rotation.MaxSizeBytes {
+			oversized = append(oversized, index)
+		}
+	}
+	for _, candidate := range excess {
+		if !sameOwnedLogDir(dir, dirInfo) {
+			return oversized, errors.Join(pruneErr, log.close())
+		}
+		if afterDirCheck != nil {
+			afterDirCheck(candidate.name)
+		}
+		info, err := pruneRoot.Lstat(candidate.name)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			pruneErr = errors.Join(pruneErr, err)
+			continue
+		}
+		if !service.SingleLinkFileInfo(info) || !os.SameFile(info, candidate.info) {
+			continue
+		}
+		if err := pruneRoot.Remove(candidate.name); err != nil && !errors.Is(err, os.ErrNotExist) {
 			pruneErr = errors.Join(pruneErr, err)
 		}
 	}
-	return pruneErr
+	return oversized, pruneErr
 }
 
 func openOwnedLogRoot(dir string, expected os.FileInfo) (*os.Root, bool, error) {
