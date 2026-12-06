@@ -18,3 +18,7 @@ func SingleLinkFileInfo(info os.FileInfo) bool {
 func SingleLinkFile(_ *os.File, info os.FileInfo) bool {
 	return SingleLinkFileInfo(info)
 }
+
+func SingleLinkInRoot(_ *os.Root, _ string, info os.FileInfo) bool {
+	return SingleLinkFileInfo(info)
+}
