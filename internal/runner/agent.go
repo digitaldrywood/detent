@@ -4698,6 +4698,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		}()
 		turnWorkspace = snapshotDir
 		turnReadOnly = false
+		worker.cleanupRoot = snapshotDir
 	}
 	turnResult, cleanupScratch, turnErr := runAgentBackendTurnWithToolsUsingLimitPreservingScratch(turnCtx, backend, AgentTurnRequest{
 		acknowledgeProcess:  r.acknowledgeProviderProcess(sessionCtx, worker, ""),
@@ -4719,7 +4720,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		RSSPollInterval:     r.rssPollInterval,
 		workerGitHub:        workerGitHub,
 		processRSS:          r.processRSS,
-		reserveScratch:      r.reserveSessionWorkerScratch(sessionID, info.Path, ""),
+		reserveScratch:      r.reserveSessionWorkerScratch(sessionID, turnWorkspace, ""),
 	}, validationTools, validationHandler, func(updateCtx context.Context, update AgentUpdate) error {
 		eventAt := r.now()
 		r.providerUsage.ObserveUpdate(runtimeIdentity.BackendID, update)
