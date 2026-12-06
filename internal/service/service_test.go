@@ -476,10 +476,60 @@ func TestServiceNamesSelectDistinctDefinitions(t *testing.T) {
 
 func TestWriteDefinitionRejectsNonRegularServiceLogs(t *testing.T) {
 	t.Parallel()
-	for _, scenario := range []string{"symlink", "directory"} {
+	for _, scenario := range []string{"symlink", "directory", "symlinked log directory"} {
 		t.Run(scenario, func(t *testing.T) {
 			t.Parallel()
 			root := t.TempDir()
+			if scenario == "symlinked log directory" {
+				installA := filepath.Join(root, "install-a")
+				installB := filepath.Join(root, "install-b")
+				logsB := filepath.Join(installB, "logs")
+				if err := os.MkdirAll(installA, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(logsB, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				outB, errB := LogPaths(Config{ConfigPath: filepath.Join(installB, "global.yaml")})
+				for path, body := range map[string]string{
+					outB:        "install-b-stdout",
+					errB:        "install-b-stderr",
+					errB + ".1": "install-b-backup-1",
+					errB + ".3": "install-b-backup-3",
+				} {
+					if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.Symlink(logsB, filepath.Join(installA, "logs")); err != nil {
+					t.Fatal(err)
+				}
+				outA, errA := LogPaths(Config{ConfigPath: filepath.Join(installA, "global.yaml")})
+				defPath := filepath.Join(installA, "unit.service")
+				if err := writeDefinition(Definition{
+					Path:              defPath,
+					Content:           "[Unit]\n",
+					StandardOutPath:   outA,
+					StandardErrorPath: errA,
+				}); err == nil {
+					t.Fatal("writeDefinition() succeeded for symlinked log directory, want error")
+				}
+				if _, statErr := os.Stat(defPath); !os.IsNotExist(statErr) {
+					t.Fatalf("definition file created despite symlinked log directory: %v", statErr)
+				}
+				for path, want := range map[string]string{
+					outB:        "install-b-stdout",
+					errB:        "install-b-stderr",
+					errB + ".1": "install-b-backup-1",
+					errB + ".3": "install-b-backup-3",
+				} {
+					data, readErr := os.ReadFile(path)
+					if readErr != nil || string(data) != want {
+						t.Fatalf("install-b %s = %q, %v; want %q", filepath.Base(path), data, readErr, want)
+					}
+				}
+				return
+			}
 			logsDir := filepath.Join(root, "logs")
 			if err := os.MkdirAll(logsDir, 0o700); err != nil {
 				t.Fatal(err)

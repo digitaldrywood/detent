@@ -50,8 +50,10 @@ func writeDefinition(definition Definition) error {
 }
 
 func ensureRegularServiceLog(path string) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return fmt.Errorf("create service log directory: %w", err)
+	dir := filepath.Dir(path)
+	dirBefore, err := ensureRegularLogDir(dir)
+	if err != nil {
+		return err
 	}
 	before, err := os.Lstat(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -66,14 +68,45 @@ func ensureRegularServiceLog(path string) error {
 	}
 	opened, statErr := file.Stat()
 	after, lstatErr := os.Lstat(path)
+	dirAfter, dirLstatErr := os.Lstat(dir)
 	closeErr := file.Close()
-	if err := errors.Join(statErr, lstatErr, closeErr); err != nil {
+	if err := errors.Join(statErr, lstatErr, dirLstatErr, closeErr); err != nil {
 		return fmt.Errorf("verify service log: %w", err)
+	}
+	if !dirAfter.IsDir() || !os.SameFile(dirBefore, dirAfter) {
+		return fmt.Errorf("create service log directory: %s changed during open", filepath.Base(dir))
 	}
 	if !opened.Mode().IsRegular() || !after.Mode().IsRegular() || !os.SameFile(opened, after) || (before != nil && !os.SameFile(before, opened)) {
 		return fmt.Errorf("create service log: %s changed during open", filepath.Base(path))
 	}
 	return nil
+}
+
+func ensureRegularLogDir(dir string) (os.FileInfo, error) {
+	info, err := os.Lstat(dir)
+	if err == nil {
+		if !info.IsDir() {
+			return nil, fmt.Errorf("create service log directory: %s is not a regular directory", filepath.Base(dir))
+		}
+		return info, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("inspect service log directory: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(dir), 0o700); err != nil {
+		return nil, fmt.Errorf("create service log directory: %w", err)
+	}
+	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+		return nil, fmt.Errorf("create service log directory: %w", err)
+	}
+	info, err = os.Lstat(dir)
+	if err != nil {
+		return nil, fmt.Errorf("verify service log directory: %w", err)
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("create service log directory: %s is not a regular directory", filepath.Base(dir))
+	}
+	return info, nil
 }
 
 func regularFile(path string) bool {
