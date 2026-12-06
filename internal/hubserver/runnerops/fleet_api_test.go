@@ -5,6 +5,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/auth"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
@@ -155,5 +157,42 @@ func TestHostedFleetRunnerCheckOnly(t *testing.T) {
 	}
 	if !untaggedSpriteServingAgentWork(untaggedSprite, true) {
 		t.Fatalf("untagged sprite with an unfiltered active agent lease should not be classified CheckOnly")
+	}
+}
+
+func TestRedactProviderAccountLabelsByRole(t *testing.T) {
+	t.Parallel()
+	hosted := &auth.HostedIdentity{Subject: "user_1"}
+	views := []providercapacity.View{{
+		Report: providercapacity.Report{
+			Provider:     "anthropic",
+			Backend:      "claude",
+			AccountAlias: "work",
+			AccountLabel: "operator@example.com",
+		},
+		State: "available",
+	}}
+	for _, tc := range []struct {
+		name       string
+		credential hubapi.APICredential
+		wantLabel  string
+	}{
+		{name: "local unhosted", credential: hubapi.APICredential{}, wantLabel: "operator@example.com"},
+		{name: "hosted owner", credential: hubapi.APICredential{Hosted: hosted, HostedRole: "owner"}, wantLabel: "operator@example.com"},
+		{name: "hosted admin", credential: hubapi.APICredential{Hosted: hosted, HostedRole: "admin"}, wantLabel: "operator@example.com"},
+		{name: "hosted member", credential: hubapi.APICredential{Hosted: hosted, HostedRole: "member"}, wantLabel: ""},
+		{name: "hosted viewer", credential: hubapi.APICredential{Hosted: hosted, HostedRole: "viewer"}, wantLabel: ""},
+		{name: "hosted reporter", credential: hubapi.APICredential{Hosted: hosted, HostedRole: "reporter"}, wantLabel: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := redactProviderAccountLabels(views, canViewProviderAccountLabels(tc.credential))
+			if len(got) != 1 || got[0].AccountLabel != tc.wantLabel {
+				t.Fatalf("AccountLabel = %q, want %q", got[0].AccountLabel, tc.wantLabel)
+			}
+			if views[0].AccountLabel != "operator@example.com" {
+				t.Fatalf("original slice mutated: %q", views[0].AccountLabel)
+			}
+		})
 	}
 }

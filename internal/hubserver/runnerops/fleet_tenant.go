@@ -227,6 +227,7 @@ func (s *Service) ReadHostedFleetSnapshotTenant(ctx context.Context, credential 
 			}
 		}
 		providerViews := tenantFleetProviderViews(records, leases, checkOnlyRunners, now)
+		canViewAccountLabels := canViewProviderAccountLabels(credential)
 		for _, record := range records {
 			identity, machine := record.Identity, record.Machine
 			runner := runnerFromFleetRecord(record, now, urgent, checkOnlyRunners[identity.RunnerID])
@@ -234,7 +235,7 @@ func (s *Service) ReadHostedFleetSnapshotTenant(ctx context.Context, credential 
 				continue
 			}
 			runner.HostUsed = len(hostSlots[identity.MachineID])
-			runner.ProviderCapacity = providerViews[identity.RunnerID]
+			runner.ProviderCapacity = redactProviderAccountLabels(providerViews[identity.RunnerID], canViewAccountLabels)
 			runner.Leases = runnerLeases[identity.RunnerID]
 			runner.Problems = slices.DeleteFunc(slices.Clone(runner.Problems), func(problem runnerauth.Problem) bool {
 				return problem.ProjectID != "" && !visible[tracker.ProjectID(problem.ProjectID)]
@@ -607,4 +608,19 @@ func hostedRunnerEditRefusal(role string, identity runnerstore.Identity, running
 		}
 	}
 	return refusal
+}
+
+func canViewProviderAccountLabels(credential hubapi.APICredential) bool {
+	return credential.Hosted == nil || credential.HostedRole == "owner" || credential.HostedRole == "admin"
+}
+
+func redactProviderAccountLabels(views []providercapacity.View, allow bool) []providercapacity.View {
+	if allow || len(views) == 0 {
+		return views
+	}
+	redacted := slices.Clone(views)
+	for i := range redacted {
+		redacted[i].AccountLabel = ""
+	}
+	return redacted
 }
