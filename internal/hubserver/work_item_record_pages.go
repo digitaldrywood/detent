@@ -40,7 +40,7 @@ func defaultCommentPageOptions() commentPageOptions {
 		initialBytes:    8192,
 		stopOnOversized: true,
 		oversized: func(int) error {
-			return hubapi.NativePublicInvalid("A single comment exceeds the page budget; use " + operatortool.WorkBulkExport + " to read the full comment")
+			return hubapi.NativePublicInvalid("A single comment exceeds the page budget; use " + operatortool.WorkBulkExport + " (with the current cursor if paging) to read the full comment")
 		},
 	}
 }
@@ -151,6 +151,7 @@ func (s *Service) readCommentPageModelWithOptions(ctx context.Context, scope hub
 		cursor.After = strconv.FormatInt(comment.Sequence, 10)
 	}
 	if more {
+		cursor.WorkItemID = item
 		page.NextCursor, err = encodeNativeCursor(cursor, key)
 		if err != nil {
 			return page, size, "encode comments cursor", err
@@ -417,6 +418,7 @@ func (s *Service) readCommentSourceRecordsWithOptions(ctx context.Context, scope
 		cursor.After = strconv.FormatInt(row.Sequence, 10)
 	}
 	if more {
+		cursor.WorkItemID = item
 		page.NextCursor, err = encodeNativeCursor(cursor, key)
 		if err != nil {
 			return page, size, "encode comments cursor", err
