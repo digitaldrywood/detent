@@ -161,7 +161,7 @@ func (s *Server) commandUploadAttachmentPG(ctx context.Context, scope hubauth.In
 		if err != nil {
 			return err
 		}
-		if found {
+		if found && (supportsScoped || !existingArchive.ExecutionScoped(string(scope.Organization))) {
 			archive = existingArchive
 		} else if supportsScoped {
 			archive, err = attachment.ScopedArchiveReference(string(scope.Organization), prepared, hubapi.NewID("blob"))

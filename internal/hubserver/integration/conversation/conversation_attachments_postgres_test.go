@@ -3,6 +3,7 @@ package conversation_test
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,9 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -19,8 +23,10 @@ import (
 	"github.com/labstack/echo/v4"
 
 	"github.com/digitaldrywood/detent/internal/apikey"
+	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/conversation"
+	"github.com/digitaldrywood/detent/internal/entryauthority"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/conversations"
 	"github.com/digitaldrywood/detent/internal/hubserver/conversationstore"
@@ -121,7 +127,7 @@ func postHostedConversationAttachment(t *testing.T, hosted *hubfixture.Hosted, u
 	return response
 }
 
-func newAttachmentServer(repository tenantstore.Repository, objects *conversationContentFixture, org tracker.OrganizationID, clock func() time.Time) *conversations.Server {
+func newAttachmentServer(repository tenantstore.Repository, objects attachment.ArchiveContentStore, org tracker.OrganizationID, clock func() time.Time) *conversations.Server {
 	broker := eventbroker.New("attachments")
 	service := &conversations.ConversationService{
 		Store:       &conversations.ConversationStore{Contents: objects},
@@ -149,8 +155,9 @@ func newAttachmentServer(repository tenantstore.Repository, objects *conversatio
 			},
 			WorkItem: func(_ context.Context, _ accessstore.Reader, _ hubscope.NativeScope) error { return nil },
 		},
-		ArchiveContext: func(ctx context.Context, _ hubauth.Input, _ bool) context.Context { return ctx },
-		WithArchive:    func(_ context.Context, raw []byte) ([]byte, error) { return raw, nil },
+		ArchiveContext:  func(ctx context.Context, _ hubauth.Input, _ bool) context.Context { return ctx },
+		AttachmentQuota: func(context.Context, tenantstore.Reader) (int64, error) { return 1 << 30, nil },
+		WithArchive:     func(_ context.Context, raw []byte) ([]byte, error) { return raw, nil },
 		Organization:   func() string { return string(org) },
 		Conversations:  func() *conversations.ConversationService { return service },
 	})
@@ -1867,6 +1874,152 @@ func TestConversationAttachmentPostgresReclaim(t *testing.T) {
 		t.Fatalf("accepted attachment bytes = %q; want %q", acceptedRead.Body.Bytes(), cancelledPayload)
 	}
 
+	// Delayed delete of a legacy deterministic-key attachment must not delete a subsequently published message with matching bytes.
+	legacyMsg := conversations.ConversationMessageRecord{Role: conversation.RoleUser, Text: "legacy delayed delete message"}
+	legacyPayload, err := conversations.MessageContent(legacyMsg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyRef, err := objects.PublishContent(t.Context(), string(fixtures[1].org), legacyPayload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if legacyRef.ExecutionScoped(string(fixtures[1].org)) {
+		t.Fatalf("legacy fixture key %q unexpectedly scoped", legacyRef.Key)
+	}
+	legacyCollabBefore, _ := readCharges(t, fixtures[1].org)
+	legacyAttachmentID := conversation.NewAttachmentID()
+	legacyExpires := clock().Add(conversation.AttachmentTTL)
+	legacyContentID := conversations.ContentArchiveID(string(fixtures[1].org), legacyRef)
+	if err := repository.WriteTenant(t.Context(), fixtures[1].org, corestore.Serving, func(w tenantstore.Writer) error {
+		owner := w.(conversationstore.AttachmentWriter)
+		if err := w.LockArchiveAccounting(t.Context()); err != nil {
+			return err
+		}
+		if _, err := w.AdjustCollaborationBytes(t.Context(), int64(len(legacyPayload)), 1<<30); err != nil {
+			return err
+		}
+		return owner.CreateConversationAttachment(t.Context(), conversationstore.Attachment{
+			OrganizationID: fixtures[1].org,
+			ProjectID:      fixtures[1].project,
+			ConversationID: fixtures[1].id,
+			ID:             legacyAttachmentID,
+			PrincipalID:    hubfixture.AdminCredentialID,
+			Name:           "legacy.json",
+			MIME:           "application/json",
+			Size:           int64(len(legacyPayload)),
+			ArtifactRef:    hubapi.NewID("legacy"),
+			ContentID:      legacyContentID,
+			CreatedAt:      clock(),
+			ExpiresAt:      &legacyExpires,
+		}, conversationstore.ContentObject{
+			OrganizationID: fixtures[1].org,
+			ID:             legacyContentID,
+			Reference:      legacyRef,
+			CreatedAt:      clock(),
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	hubfixture.RequireStatus(t, h.Request(t, http.MethodDelete, fixtures[1].base+"/conversations/"+fixtures[1].id+"/attachments/"+legacyAttachmentID, h.AdminToken(), nil), http.StatusNoContent)
+	legacyDeleteStarted := make(chan struct{})
+	legacyResumeDelete := make(chan struct{})
+	legacyDeliveryDone := make(chan struct{})
+	legacyDelayed := &delayedDeleteContents{
+		base:    objects,
+		started: legacyDeleteStarted,
+		resume:  legacyResumeDelete,
+		done:    legacyDeliveryDone,
+	}
+	legacySweeper := newConversationSweeperWithContents(repository, fixtures[1].org, clock, legacyDelayed)
+	legacySweepCtx, cancelLegacySweep := context.WithCancel(t.Context())
+	legacySweepDone := make(chan error, 1)
+	var legacySweepWG sync.WaitGroup
+	legacySweepWG.Go(func() {
+		_, err := legacySweeper.SweepAttachments(legacySweepCtx)
+		legacySweepDone <- err
+	})
+	t.Cleanup(func() {
+		cancelLegacySweep()
+		select {
+		case <-legacyResumeDelete:
+		default:
+			close(legacyResumeDelete)
+		}
+		legacySweepWG.Wait()
+		legacyDelayed.wait()
+	})
+	select {
+	case <-legacyDeleteStarted:
+	case err := <-legacySweepDone:
+		t.Fatalf("legacy sweep exited before starting delete: %v", err)
+	}
+	cancelLegacySweep()
+	if err := <-legacySweepDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled legacy sweep err = %v; want context.Canceled", err)
+	}
+	advanceClock(conversationstore.AttachmentReclaimLease)
+	if swept, err := sweeper1.SweepAttachments(t.Context()); err != nil || swept != 1 {
+		t.Fatalf("sweep after legacy delayed delete lease expiry = %d, %v; want 1", swept, err)
+	}
+	if collab, _ := readCharges(t, fixtures[1].org); collab != legacyCollabBefore {
+		t.Fatalf("charge after legacy delayed delete reclaim = %d; want %d", collab, legacyCollabBefore)
+	}
+	legacyPubPlan := &conversations.ConversationPublicationPlan{
+		Service:  sweeper1,
+		Record:   conversations.ConversationRecord{OrganizationID: fixtures[1].org, ProjectID: fixtures[1].project, ID: fixtures[1].id},
+		Now:      clock(),
+		Prepared: conversations.PreparedConversationContents{},
+		Reads:    &conversations.ConversationArchiveReads{Content: map[string][]byte{}},
+	}
+	t.Cleanup(func() { legacyPubPlan.ReleaseStaged(context.Background()) })
+	legacyPubRef, err := legacyPubPlan.Prepare(t.Context(), legacyPayload)
+	if err != nil {
+		t.Fatalf("prepare replacement message matching legacy key: %v", err)
+	}
+	if !legacyPubRef.ExecutionScoped(string(fixtures[1].org)) || legacyPubRef.Key == legacyRef.Key {
+		t.Fatalf("replacement message key = %q; want scoped key distinct from %q", legacyPubRef.Key, legacyRef.Key)
+	}
+	if err := repository.WriteTenant(t.Context(), fixtures[1].org, corestore.Serving, func(w tenantstore.Writer) error {
+		return legacyPubPlan.RegisterPrepared(t.Context(), w, fixtures[1].org, clock())
+	}); err != nil {
+		t.Fatalf("commit replacement message matching legacy key: %v", err)
+	}
+	legacyPubPlan.MarkCommitted()
+	close(legacyResumeDelete)
+	<-legacyDeliveryDone
+	storedLegacyMsg, err := objects.ReadContent(t.Context(), string(fixtures[1].org), legacyPubRef)
+	if err != nil || !bytes.Equal(storedLegacyMsg, legacyPayload) {
+		t.Fatalf("replacement message after legacy delayed delete = %q, %v; want %q", storedLegacyMsg, err, legacyPayload)
+	}
+
+	// A content store without scoped-key publishing support does not adopt an existing execution-scoped archive key.
+	plainMatchPayload := []byte("existing scoped archive matched by plain store")
+	scopedSeed := uploadConversationAttachmentHTTP(t, h.Handler(), fixtures[1].base, h.AdminToken(), fixtures[1].id, "scoped-seed.txt", "text/plain", plainMatchPayload)
+	scopedSeedObj := readContentObject(t, fixtures[1], fixtures[1].id, scopedSeed.ID)
+	if !scopedSeedObj.Reference.ExecutionScoped(string(fixtures[1].org)) {
+		t.Fatalf("seed archive key %q is not execution-scoped", scopedSeedObj.Reference.Key)
+	}
+	plainServer := newAttachmentServer(repository, plainOnlyContents{base: objects}, fixtures[1].org, clock)
+	plainScope := hubauth.Input{Organization: fixtures[1].org, Project: fixtures[1].project, Credential: hubauth.Credential{ID: hubfixture.AdminCredentialID}}
+	rawPlainUpload, err := plainServer.CommandUploadAttachment(t.Context(), plainScope, fixtures[1].id, conversations.ConversationAttachmentUpload{
+		Name:    "plain-match.txt",
+		Media:   "text/plain",
+		Key:     hubapi.NewID("plain"),
+		Content: plainMatchPayload,
+	})
+	if err != nil {
+		t.Fatalf("plain store upload matching scoped archive: %v", err)
+	}
+	var plainUploaded conversation.AttachmentUpload
+	if err := json.Unmarshal(rawPlainUpload, &plainUploaded); err != nil {
+		t.Fatal(err)
+	}
+	_, plainReadBytes, err := plainServer.ReadAttachmentPG(t.Context(), plainScope, fixtures[1].id, plainUploaded.ID)
+	if err != nil || !bytes.Equal(plainReadBytes, plainMatchPayload) {
+		t.Fatalf("plain store read = %q, %v; want %q", plainReadBytes, err, plainMatchPayload)
+	}
+
 	// Duplicate upload rejected on revision conflict releases its conversation-upload reservation so deleting the original attachment reclaims bytes and charges.
 	revConflictCollabBefore, revConflictArchiveBefore := readCharges(t, fixtures[1].org)
 	revConflictPayload := []byte("revision conflict duplicate upload payload")
@@ -2026,6 +2179,22 @@ func TestConversationAttachmentPostgresReclaim(t *testing.T) {
 	}
 }
 
+type plainOnlyContents struct {
+	base *conversationContentFixture
+}
+
+func (p plainOnlyContents) PublishContent(ctx context.Context, organization string, content []byte) (attachment.ArchiveReference, error) {
+	return p.base.PublishContent(ctx, organization, content)
+}
+
+func (p plainOnlyContents) ReadContent(ctx context.Context, organization string, ref attachment.ArchiveReference) ([]byte, error) {
+	return p.base.ReadContent(ctx, organization, ref)
+}
+
+func (p plainOnlyContents) DeleteContent(ctx context.Context, organization string, ref attachment.ArchiveReference) error {
+	return p.base.DeleteContent(ctx, organization, ref)
+}
+
 type delayedDeleteContents struct {
 	base    *conversationContentFixture
 	started chan struct{}
@@ -2123,4 +2292,361 @@ func (r *countedWriteProbe) WriteTenant(ctx context.Context, org tracker.Organiz
 
 func (r *countedWriteProbe) ReadTenantSnapshot(ctx context.Context, org tracker.OrganizationID, workload corestore.Workload, read func(tenantstore.Reader) error) error {
 	return r.Repository.(tenantstore.SnapshotRepository).ReadTenantSnapshot(ctx, org, workload, read)
+}
+
+type entryAuthorityArchiveBackend struct {
+	mu           sync.Mutex
+	objects      map[string][]byte
+	delaySHA256  string
+	delayOnce    sync.Once
+	delayStarted chan struct{}
+	delayResume  chan struct{}
+	delayDone    chan struct{}
+	wg           sync.WaitGroup
+}
+
+func (b *entryAuthorityArchiveBackend) PublishContent(_ context.Context, organization string, content []byte) (attachment.ArchiveReference, error) {
+	ref, compressed, err := attachment.PrepareArchive(organization, 1, bytes.NewReader(content))
+	if err != nil {
+		return attachment.ArchiveReference{}, err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.objects == nil {
+		b.objects = map[string][]byte{}
+	}
+	b.objects[ref.Key] = bytes.Clone(compressed)
+	return ref, nil
+}
+
+func (b *entryAuthorityArchiveBackend) ReadContent(_ context.Context, organization string, ref attachment.ArchiveReference) ([]byte, error) {
+	if ref.Validate(organization) != nil {
+		return nil, attachment.ErrInvalid
+	}
+	b.mu.Lock()
+	compressed, ok := b.objects[ref.Key]
+	b.mu.Unlock()
+	if !ok {
+		return nil, artifact.ErrMissing
+	}
+	reader, err := gzip.NewReader(bytes.NewReader(compressed))
+	if err != nil {
+		return nil, err
+	}
+	reader.Multistream(false)
+	raw, err := io.ReadAll(io.LimitReader(reader, ref.UncompressedSize+1))
+	if closeErr := reader.Close(); err != nil || closeErr != nil {
+		return nil, errors.Join(err, closeErr)
+	}
+	return raw, nil
+}
+
+func (b *entryAuthorityArchiveBackend) handleContent(ctx context.Context, request entryauthority.ContentRequest) ([]byte, error) {
+	if request.Delete {
+		if b.delaySHA256 != "" && request.Reference.SHA256 == b.delaySHA256 {
+			delayed := false
+			b.delayOnce.Do(func() {
+				delayed = true
+				b.wg.Add(1)
+				go func() {
+					defer b.wg.Done()
+					defer close(b.delayDone)
+					close(b.delayStarted)
+					<-b.delayResume
+					b.mu.Lock()
+					delete(b.objects, request.Reference.Key)
+					b.mu.Unlock()
+				}()
+			})
+			if delayed {
+				select {
+				case <-b.delayDone:
+					return nil, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+		}
+		b.mu.Lock()
+		delete(b.objects, request.Reference.Key)
+		b.mu.Unlock()
+		return nil, nil
+	}
+	if request.Write {
+		b.mu.Lock()
+		if b.objects == nil {
+			b.objects = map[string][]byte{}
+		}
+		b.objects[request.Reference.Key] = bytes.Clone(request.Data)
+		b.mu.Unlock()
+		return nil, nil
+	}
+	b.mu.Lock()
+	data, ok := b.objects[request.Reference.Key]
+	b.mu.Unlock()
+	if !ok {
+		return nil, artifact.ErrMissing
+	}
+	return bytes.Clone(data), nil
+}
+
+func TestConversationAttachmentPostgresHostedEntryAuthority(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping Postgres hubserver integration test in -short mode")
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("entryauthority inherited descriptors are Unix-only")
+	}
+	const orgID = "org_hosted_entry_reclaim"
+	delayedPayload := []byte("hosted entry authority delayed delete payload")
+	delayedPrepared, _, err := attachment.PrepareArchive(orgID, 1, bytes.NewReader(delayedPayload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend := &entryAuthorityArchiveBackend{
+		delaySHA256:  delayedPrepared.SHA256,
+		delayStarted: make(chan struct{}),
+		delayResume:  make(chan struct{}),
+		delayDone:    make(chan struct{}),
+	}
+	binding := entryauthority.Binding{Issuer: "entry", Organization: orgID, Generation: 1}
+	parent, err := entryauthority.Start(t.Context(), binding, 5*time.Second, entryauthority.DefaultTenantRequestBudget, nil, entryauthority.Archives{
+		Contents: backend,
+		Content:  backend.handleContent,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		select {
+		case <-backend.delayResume:
+		default:
+			close(backend.delayResume)
+		}
+		backend.wg.Wait()
+		_ = parent.Close()
+	})
+	childRead, parentWrite, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	parentRead, childWrite, err := os.Pipe()
+	if err != nil {
+		_ = childRead.Close()
+		_ = parentWrite.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = childRead.Close()
+		_ = parentWrite.Close()
+		_ = parentRead.Close()
+		_ = childWrite.Close()
+	})
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.v", "-test.timeout=90s", "-test.run=^TestConversationAttachmentPostgresHostedEntryAuthorityHelper$")
+	cmd.ExtraFiles = []*os.File{parent.Files[0], parent.Files[1], childRead, childWrite}
+	cmd.Env = append(os.Environ(),
+		entryauthority.BootstrapEnvironment+"="+entryauthority.BootstrapVersion,
+		"DETENT_TEST_HOSTED_ENTRY_HELPER=1",
+		"GOCOVERDIR="+t.TempDir(),
+	)
+	var output bytes.Buffer
+	cmd.Stdout = &output
+	cmd.Stderr = &output
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start hosted entry helper: %v", err)
+	}
+	t.Cleanup(func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+	})
+	_ = childRead.Close()
+	_ = childWrite.Close()
+
+	relayStop := make(chan struct{})
+	var relayWG sync.WaitGroup
+	relayWG.Go(func() {
+		select {
+		case <-backend.delayStarted:
+		case <-relayStop:
+			return
+		}
+		_, _ = fmt.Fprintln(parentWrite, "delete_started")
+		reader := bufio.NewReader(parentRead)
+		line, err := reader.ReadString('\n')
+		if err == nil && strings.TrimSpace(line) == "release_delete" {
+			close(backend.delayResume)
+			select {
+			case <-backend.delayDone:
+			case <-relayStop:
+				return
+			}
+			_, _ = fmt.Fprintln(parentWrite, "delete_done")
+		}
+	})
+	t.Cleanup(func() {
+		close(relayStop)
+		select {
+		case <-backend.delayResume:
+		default:
+			close(backend.delayResume)
+		}
+		_ = parentRead.Close()
+		_ = parentWrite.Close()
+		relayWG.Wait()
+	})
+
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("hosted entry helper failed: %v\n%s", err, output.String())
+	}
+}
+
+func TestConversationAttachmentPostgresHostedEntryAuthorityHelper(t *testing.T) {
+	if os.Getenv("DETENT_TEST_HOSTED_ENTRY_HELPER") == "" {
+		return
+	}
+	const orgID = "org_hosted_entry_reclaim"
+	binding := entryauthority.Binding{Issuer: "entry", Organization: orgID, Generation: 1}
+	authority, err := entryauthority.Open(t.Context(), os.Getenv(entryauthority.BootstrapEnvironment), binding, 5*time.Second)
+	if err != nil {
+		t.Fatalf("open entryauthority client: %v", err)
+	}
+	t.Cleanup(func() { _ = authority.Close() })
+	ctrlRead := os.NewFile(5, "hosted-entry-ctrl-read")
+	ctrlWrite := os.NewFile(6, "hosted-entry-ctrl-write")
+	t.Cleanup(func() {
+		_ = ctrlRead.Close()
+		_ = ctrlWrite.Close()
+	})
+	ctrlReader := bufio.NewReader(ctrlRead)
+
+	var clockMu sync.Mutex
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advanceClock := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	cfg := hubfixture.HostedSecurityConfig(hubfixture.NewHostedProvider())
+	cfg.Clock = clock
+	cfg.Hosted.OrganizationID = orgID
+	cfg.Conversation = &conversations.ConversationConfig{Enabled: true, ControlQueueSize: 100, ArchiveContents: authority}
+	hosted := hubfixture.OpenHosted(t, cfg)
+	project := hosted.SeedProject(t, "prj_hosted_entry", "Example")
+	base := hubfixture.ProjectBase(orgID, project.ID)
+	owner := hosted.User(t, "entry-owner", "owner", "owner@example.test", "", "")
+	hosted.Grant(t, owner, project.ID, true, false)
+
+	createResp := hosted.Request(t, owner, http.MethodPost, base+"/conversations", conversations.ConversationCreateRequest{Key: hubapi.NewID("create"), Title: "Example"})
+	hubfixture.RequireStatus(t, createResp, http.StatusCreated)
+	var createdResp conversations.ConversationCreatedResponse
+	hubfixture.Decode(t, createResp, &createdResp)
+	convID := createdResp.Conversation.ID
+
+	// Upload matching an existing execution-scoped archive through the hosted entry-authority client succeeds and is downloadable.
+	scopedPayload := []byte("hosted entry authority existing scoped archive payload")
+	firstResp := postHostedConversationAttachment(t, hosted, owner, base, convID, "scoped-1.txt", "text/plain", scopedPayload, hubapi.NewID("idem"))
+	hubfixture.RequireStatus(t, firstResp, http.StatusCreated)
+	var firstUpload conversation.AttachmentUpload
+	hubfixture.Decode(t, firstResp, &firstUpload)
+	var firstObj conversationstore.ContentObject
+	if err := hosted.Repository.ReadTenant(t.Context(), orgID, corestore.Serving, func(r tenantstore.Reader) error {
+		a, err := r.(conversationstore.AttachmentReader).ConversationAttachment(t.Context(), project.ID, convID, firstUpload.ID)
+		if err != nil {
+			return err
+		}
+		firstObj, err = r.ConversationContent(t.Context(), a.ContentID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !firstObj.Reference.ExecutionScoped(orgID) {
+		t.Fatalf("first hosted upload key %q is not execution-scoped", firstObj.Reference.Key)
+	}
+	secondResp := postHostedConversationAttachment(t, hosted, owner, base, convID, "scoped-2.txt", "text/plain", scopedPayload, hubapi.NewID("idem"))
+	hubfixture.RequireStatus(t, secondResp, http.StatusCreated)
+	var secondUpload conversation.AttachmentUpload
+	hubfixture.Decode(t, secondResp, &secondUpload)
+	secondDownload := hosted.Request(t, owner, http.MethodGet, secondUpload.URL, nil)
+	hubfixture.RequireStatus(t, secondDownload, http.StatusOK)
+	if !bytes.Equal(secondDownload.Body.Bytes(), scopedPayload) {
+		t.Fatalf("hosted matching scoped upload bytes = %q; want %q", secondDownload.Body.Bytes(), scopedPayload)
+	}
+
+	// Delayed delete across lease expiry on the hosted entry-authority client preserves replacement bytes after the old delete completes.
+	var collabBefore int64
+	if err := hosted.Repository.ReadTenant(t.Context(), orgID, corestore.Serving, func(r tenantstore.Reader) error {
+		var err error
+		collabBefore, err = r.CollaborationBytes(t.Context())
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	delayedPayload := []byte("hosted entry authority delayed delete payload")
+	origResp := postHostedConversationAttachment(t, hosted, owner, base, convID, "delayed.txt", "text/plain", delayedPayload, hubapi.NewID("idem"))
+	hubfixture.RequireStatus(t, origResp, http.StatusCreated)
+	var origUpload conversation.AttachmentUpload
+	hubfixture.Decode(t, origResp, &origUpload)
+	hubfixture.RequireStatus(t, hosted.Request(t, owner, http.MethodDelete, origUpload.URL, nil), http.StatusNoContent)
+
+	sweeper := newConversationSweeperWithContents(hosted.Repository, orgID, clock, authority)
+	sweepCtx, cancelSweep := context.WithCancel(t.Context())
+	sweepDone := make(chan error, 1)
+	var sweepWG sync.WaitGroup
+	sweepWG.Go(func() {
+		_, err := sweeper.SweepAttachments(sweepCtx)
+		sweepDone <- err
+	})
+	t.Cleanup(func() {
+		cancelSweep()
+		sweepWG.Wait()
+	})
+	line, err := ctrlReader.ReadString('\n')
+	if err != nil || strings.TrimSpace(line) != "delete_started" {
+		t.Fatalf("read delete_started = %q, %v", line, err)
+	}
+	cancelSweep()
+	if err := <-sweepDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled hosted sweep err = %v; want context.Canceled", err)
+	}
+
+	advanceClock(conversationstore.AttachmentReclaimLease)
+	if swept, err := sweeper.SweepAttachments(t.Context()); err != nil || swept != 1 {
+		t.Fatalf("hosted takeover sweep = %d, %v; want 1", swept, err)
+	}
+	var collabAfter int64
+	if err := hosted.Repository.ReadTenant(t.Context(), orgID, corestore.Serving, func(r tenantstore.Reader) error {
+		var err error
+		collabAfter, err = r.CollaborationBytes(t.Context())
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if collabAfter != collabBefore {
+		t.Fatalf("hosted charge after reclaim = %d; want %d", collabAfter, collabBefore)
+	}
+
+	replResp := postHostedConversationAttachment(t, hosted, owner, base, convID, "delayed.txt", "text/plain", delayedPayload, hubapi.NewID("idem"))
+	hubfixture.RequireStatus(t, replResp, http.StatusCreated)
+	var replUpload conversation.AttachmentUpload
+	hubfixture.Decode(t, replResp, &replUpload)
+	if _, err := fmt.Fprintln(ctrlWrite, "release_delete"); err != nil {
+		t.Fatal(err)
+	}
+	line, err = ctrlReader.ReadString('\n')
+	if err != nil || strings.TrimSpace(line) != "delete_done" {
+		t.Fatalf("read delete_done = %q, %v", line, err)
+	}
+	replDownload := hosted.Request(t, owner, http.MethodGet, replUpload.URL, nil)
+	hubfixture.RequireStatus(t, replDownload, http.StatusOK)
+	if !bytes.Equal(replDownload.Body.Bytes(), delayedPayload) {
+		t.Fatalf("hosted replacement attachment bytes = %q; want %q", replDownload.Body.Bytes(), delayedPayload)
+	}
 }

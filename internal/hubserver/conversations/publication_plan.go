@@ -12,6 +12,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/conversation"
 	"github.com/digitaldrywood/detent/internal/hubserver/artifactstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/conversationstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
@@ -71,11 +72,11 @@ func (p *ConversationPublicationPlan) Prepare(ctx context.Context, content []byt
 	if err != nil {
 		return expected, err
 	}
-	stage, err := p.stagePreparedObject(ctx, expected)
+	archive, stage, err := p.stagePreparedObject(ctx, expected)
 	if err != nil {
 		return expected, err
 	}
-	ref, err := p.Service.Store.PublishPayload(ctx, organization, content)
+	ref, err := p.Service.Store.PublishPayloadReference(ctx, organization, archive, content)
 	if err != nil {
 		if stage.ArchiveID != "" {
 			p.releaseStagedOwner(ctx, stage)
@@ -90,13 +91,13 @@ func (p *ConversationPublicationPlan) Prepare(ctx context.Context, content []byt
 	return ref, nil
 }
 
-func (p *ConversationPublicationPlan) stagePreparedObject(ctx context.Context, ref attachment.ArchiveReference) (artifactstore.ArchiveOwner, error) {
+func (p *ConversationPublicationPlan) stagePreparedObject(ctx context.Context, expected attachment.ArchiveReference) (attachment.ArchiveReference, artifactstore.ArchiveOwner, error) {
 	if p.Service == nil || p.Service.Server == nil || p.Record.OrganizationID == "" {
-		return artifactstore.ArchiveOwner{}, nil
+		return expected, artifactstore.ArchiveOwner{}, nil
 	}
 	repo := p.Service.Server.config().TenantRepository
 	if repo == nil {
-		return artifactstore.ArchiveOwner{}, nil
+		return expected, artifactstore.ArchiveOwner{}, nil
 	}
 	at := p.Now
 	if at.IsZero() {
@@ -105,18 +106,45 @@ func (p *ConversationPublicationPlan) stagePreparedObject(ctx context.Context, r
 	if p.stageID == "" {
 		p.stageID = hubapi.NewID("pub")
 	}
-	contentID := ContentArchiveID(string(p.Record.OrganizationID), ref)
-	stage := artifactstore.ArchiveOwner{
-		OrganizationID: p.Record.OrganizationID,
-		Kind:           "conversation-publication",
-		ID:             p.stageID + "/" + contentID,
-		CreatedAt:      at,
+	var supportsScoped bool
+	if p.Service.Store != nil {
+		_, supportsScoped = p.Service.Store.Contents.(attachment.ArchiveContentReferencePublisher)
 	}
+	archive := expected
+	var stage artifactstore.ArchiveOwner
 	if err := repo.WriteTenant(ctx, p.Record.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+		archive = expected
+		if reader, ok := w.(conversationstore.AttachmentReader); ok {
+			existingArchive, found, err := reader.FindConversationAttachmentArchive(ctx, expected)
+			if err != nil {
+				return err
+			}
+			if found && (supportsScoped || !existingArchive.ExecutionScoped(string(p.Record.OrganizationID))) {
+				archive = existingArchive
+			} else if supportsScoped {
+				archive, err = attachment.ScopedArchiveReference(string(p.Record.OrganizationID), expected, hubapi.NewID("blob"))
+				if err != nil {
+					return err
+				}
+			}
+		} else if supportsScoped {
+			var err error
+			archive, err = attachment.ScopedArchiveReference(string(p.Record.OrganizationID), expected, hubapi.NewID("blob"))
+			if err != nil {
+				return err
+			}
+		}
+		contentID := ContentArchiveID(string(p.Record.OrganizationID), archive)
+		stage = artifactstore.ArchiveOwner{
+			OrganizationID: p.Record.OrganizationID,
+			Kind:           "conversation-publication",
+			ID:             p.stageID + "/" + contentID,
+			CreatedAt:      at,
+		}
 		object, err := w.RegisterArchiveObject(ctx, artifactstore.ArchiveObject{
 			OrganizationID: p.Record.OrganizationID,
 			ID:             contentID,
-			Reference:      ref,
+			Reference:      archive,
 			CreatedAt:      at,
 		})
 		if err != nil {
@@ -125,9 +153,9 @@ func (p *ConversationPublicationPlan) stagePreparedObject(ctx context.Context, r
 		stage.ArchiveID = object.ID
 		return w.AddArchiveOwner(ctx, stage)
 	}); err != nil {
-		return artifactstore.ArchiveOwner{}, err
+		return expected, artifactstore.ArchiveOwner{}, err
 	}
-	return stage, nil
+	return archive, stage, nil
 }
 
 func (p *ConversationPublicationPlan) RegisterPrepared(ctx context.Context, writer tenantstore.Writer, organization tracker.OrganizationID, at time.Time) error {

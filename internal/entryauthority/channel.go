@@ -1,6 +1,7 @@
 package entryauthority
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net/rpc"
@@ -377,6 +378,20 @@ func (c *Client) PublishContent(ctx context.Context, organization string, conten
 	defer cancel()
 	deadline, _ := ctx.Deadline()
 	return callAuthority[attachment.ArchiveReference](ctx, c, "PublishContent", ContentRequest{Organization: organization, Content: content, Deadline: deadline})
+}
+func (c *Client) PublishContentReference(ctx context.Context, organization string, ref attachment.ArchiveReference, content []byte) error {
+	if organization != c.organization || ref.Validate(organization) != nil {
+		return attachment.ErrInvalid
+	}
+	prepared, compressed, err := attachment.PrepareArchive(organization, ref.SchemaVersion, bytes.NewReader(content))
+	if err != nil {
+		return err
+	}
+	if prepared.SHA256 != ref.SHA256 || prepared.CompressedSize != ref.CompressedSize || prepared.UncompressedSize != ref.UncompressedSize || prepared.Codec != ref.Codec || prepared.Kind != ref.Kind || prepared.Retention != ref.Retention {
+		return attachment.ErrInvalid
+	}
+	_, err = c.Content(ctx, ContentRequest{Organization: organization, Reference: ref, Data: compressed, Write: true})
+	return err
 }
 func (c *Client) DeleteContent(ctx context.Context, organization string, ref attachment.ArchiveReference) error {
 	if err := attachment.CheckDeleteGuard(ctx); err != nil {
