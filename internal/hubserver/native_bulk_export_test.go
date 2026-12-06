@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/digitaldrywood/detent/internal/artifact"
@@ -29,6 +30,19 @@ func (m missingExportDetail) ReadDetail(ctx context.Context, organization string
 		return nil, artifact.ErrMissing
 	}
 	return m.DetailStore.ReadDetail(ctx, organization, ref)
+}
+
+type boundedExportDetail struct {
+	attachment.DetailStore
+	limit int64
+	reads atomic.Int64
+}
+
+func (b *boundedExportDetail) ReadDetail(ctx context.Context, organization string, ref attachment.ArchiveReference) ([]byte, error) {
+	if b.reads.Add(1) > b.limit {
+		return nil, context.DeadlineExceeded
+	}
+	return b.DetailStore.ReadDetail(ctx, organization, ref)
 }
 
 func TestPostgresBulkExport(t *testing.T) {
@@ -129,6 +143,9 @@ func TestPostgresBulkExport(t *testing.T) {
 		if !strings.Contains(response.Body.String(), "work_item_id") || strings.Contains(response.Body.String(), "discussion") {
 			t.Fatal("failure lost item identity or leaked discussion")
 		}
+		if !strings.Contains(response.Body.String(), "hydrate comments") {
+			t.Fatalf("missing payload failure used wrong step label: %s", response.Body.String())
+		}
 	})
 
 	t.Run("role_changed_during_hydration", func(t *testing.T) {
@@ -179,6 +196,9 @@ func TestPostgresBulkExport(t *testing.T) {
 		}
 		if response.Code == http.StatusOK {
 			t.Fatal("export accepted stale role during object hydration")
+		}
+		if !strings.Contains(response.Body.String(), "authorize item") {
+			t.Fatalf("role revocation failure used wrong step label: %s", response.Body.String())
 		}
 	})
 	t.Run("large_discussion", func(t *testing.T) {
@@ -246,5 +266,150 @@ func seedExportComment(t *testing.T, repository tenantstore.Repository, service 
 		return err
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func seedExportComments(t *testing.T, repository tenantstore.Repository, service *Service, project tracker.ProjectID, item tracker.NativeWorkItemID, count int) {
+	t.Helper()
+	now := service.config.Clock()
+	content := eventstore.NewContent(service.RunDetailStore())
+	const batchSize = 200
+	for start := 2; start < 2+count; start += batchSize {
+		end := min(start+batchSize, 2+count)
+		versions := make([]eventstore.CollaborationVersion, 0, end-start)
+		comments := make([]corestore.Comment, 0, end-start)
+		for seq := start; seq < end; seq++ {
+			sequence := int64(seq) + 1000
+			comment := tracker.NativeComment{
+				OrganizationID: "org_security",
+				ProjectID:      project,
+				WorkItemID:     item,
+				ID:             fmt.Sprintf("comment_%s_%d", item, sequence),
+				Revision:       1,
+				Sequence:       sequence,
+				Body:           fmt.Sprintf("Stored comment %d", seq),
+				CreatedAt:      now,
+				UpdatedAt:      now,
+			}
+			raw, err := json.Marshal(comment)
+			if err != nil {
+				t.Fatal(err)
+			}
+			version, err := content.PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{
+				OrganizationID: comment.OrganizationID,
+				ProjectID:      project,
+				WorkItemID:     item,
+				RecordID:       comment.ID,
+				Revision:       1,
+			}, raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			versions = append(versions, version)
+			comments = append(comments, corestore.Comment{
+				OrganizationID: comment.OrganizationID,
+				ProjectID:      project,
+				WorkItemID:     item,
+				ID:             comment.ID,
+				Revision:       1,
+				Sequence:       sequence,
+				BodyObjectKey:  version.PayloadObjectKey,
+				CreatedAt:      now,
+				UpdatedAt:      now,
+			})
+		}
+		if err := repository.WriteTenant(t.Context(), "org_security", corestore.Serving, func(w tenantstore.Writer) error {
+			for i := range versions {
+				if _, err := w.CreateCollaborationVersion(t.Context(), versions[i]); err != nil {
+					return err
+				}
+				if _, err := w.CreateComment(t.Context(), comments[i]); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestPostgresBulkExportOverThousandComments(t *testing.T) {
+	t.Parallel()
+	repository, f, owner, expected, _ := newPostgresExportLinkedFixture(t)
+	var largeID, smallID tracker.NativeWorkItemID
+	for id, name := range expected {
+		if name == "first" {
+			largeID = id
+		} else {
+			smallID = id
+		}
+	}
+	const seededComments = 1005
+	const totalLargeComments = seededComments + 1
+	seedExportComments(t, repository, f.service, f.project, largeID, seededComments)
+
+	previous := f.service.config.RunDetails
+	bounded := &boundedExportDetail{DetailStore: previous, limit: 1000}
+	f.service.config.RunDetails = hubmaintenance.LimitDetails(bounded)
+	defer func() { f.service.config.RunDetails = previous }()
+
+	response := f.request(t, owner, http.MethodGet, f.base+"/work-items/export", nil)
+	requireNativeStatus(t, response, http.StatusOK)
+	if response.Body.Len() > operatortool.WorkBulkExportMaxBytes {
+		t.Fatalf("export bytes=%d exceeded %d", response.Body.Len(), operatortool.WorkBulkExportMaxBytes)
+	}
+	var page operatortool.WorkBulkExportPage
+	decodeHubResponse(t, response, &page)
+	if len(page.Items) != 2 {
+		t.Fatalf("export items=%d want=2", len(page.Items))
+	}
+	byID := map[tracker.NativeWorkItemID]operatortool.WorkBulkExportItem{}
+	for _, item := range page.Items {
+		byID[item.WorkItemID] = item
+	}
+	small, ok := byID[smallID]
+	if !ok || len(small.Comments) != 1 || small.CommentsTruncated || small.CommentsNextCursor != "" {
+		t.Fatalf("small item unexpected: ok=%t comments=%d truncated=%t cursor=%q", ok, len(small.Comments), small.CommentsTruncated, small.CommentsNextCursor)
+	}
+	large, ok := byID[largeID]
+	if !ok || len(large.Comments) == 0 {
+		t.Fatalf("large item missing or empty comments: ok=%t comments=%d", ok, len(large.Comments))
+	}
+	seenIDs := map[string]bool{}
+	lastSeq := int64(0)
+	for _, comment := range large.Comments {
+		if seenIDs[comment.ID] || comment.Sequence <= lastSeq {
+			t.Fatalf("duplicate or out-of-order comment %s seq=%d", comment.ID, comment.Sequence)
+		}
+		seenIDs[comment.ID] = true
+		lastSeq = comment.Sequence
+	}
+	if len(large.Comments) < totalLargeComments {
+		if !large.CommentsTruncated || large.CommentsNextCursor == "" {
+			t.Fatalf("partial large item missing continuation cursor: comments=%d truncated=%t cursor=%q", len(large.Comments), large.CommentsTruncated, large.CommentsNextCursor)
+		}
+		f.service.config.RunDetails = previous
+		cursor := large.CommentsNextCursor
+		for cursor != "" {
+			next := f.request(t, owner, http.MethodGet, f.base+"/work-items/"+string(largeID)+"/comments?limit=200&cursor="+url.QueryEscape(cursor), nil)
+			requireNativeStatus(t, next, http.StatusOK)
+			var commentPage tracker.Page[tracker.NativeComment]
+			decodeHubResponse(t, next, &commentPage)
+			if len(commentPage.Items) == 0 {
+				t.Fatalf("empty continuation page for cursor %q", cursor)
+			}
+			for _, comment := range commentPage.Items {
+				if seenIDs[comment.ID] || comment.Sequence <= lastSeq {
+					t.Fatalf("duplicate or out-of-order continued comment %s seq=%d", comment.ID, comment.Sequence)
+				}
+				seenIDs[comment.ID] = true
+				lastSeq = comment.Sequence
+			}
+			cursor = commentPage.NextCursor
+		}
+	}
+	if len(seenIDs) != totalLargeComments {
+		t.Fatalf("collected comments=%d want=%d", len(seenIDs), totalLargeComments)
 	}
 }
