@@ -633,7 +633,7 @@ func TestSchedulerEnrolledAlreadyOnTarget(t *testing.T) {
 		priorAdvancedFrom string
 		staleRevision     bool
 		unsupported       bool
-		priorRefused      bool
+		priorStatus       string
 		pendingTarget     bool
 		secondRequestID   string
 		wantStatus        string
@@ -671,7 +671,15 @@ func TestSchedulerEnrolledAlreadyOnTarget(t *testing.T) {
 			runningVersion: "1.2.4",
 			requestVersion: "1.2.4",
 			staleRevision:  true,
-			priorRefused:   true,
+			priorStatus:    "refused",
+			wantStatus:     "running",
+		},
+		{
+			name:           "interrupted applying receipt reconciles to running on immediate redelivery after restart on verified target",
+			runningVersion: "1.2.4",
+			requestVersion: "1.2.4",
+			staleRevision:  true,
+			priorStatus:    "applying",
 			wantStatus:     "running",
 		},
 		{
@@ -804,12 +812,14 @@ func TestSchedulerEnrolledAlreadyOnTarget(t *testing.T) {
 				FromRelease:           true,
 				FollowHub:             true,
 			}
-			if test.priorRefused {
+			if test.priorStatus != "" {
 				prior := &runnerauth.UpdateReceipt{
-					Request:       request,
-					Status:        "refused",
-					FailureReason: enrolledTargetRefusal,
-					ObservedAt:    now.Add(-30 * time.Second),
+					Request:    request,
+					Status:     test.priorStatus,
+					ObservedAt: now.Add(-30 * time.Second),
+				}
+				if test.priorStatus == "refused" {
+					prior.FailureReason = enrolledTargetRefusal
 				}
 				if err := saveSchedulerState(statePath, schedulerState{LastCheckAt: now, EnrolledReceipt: prior}); err != nil {
 					t.Fatal(err)
@@ -851,6 +861,11 @@ func TestSchedulerEnrolledAlreadyOnTarget(t *testing.T) {
 				}
 			}
 			initial := scheduler.EnrolledUpdate(t.Context(), running, nil)
+			if test.priorStatus == "applying" {
+				if initial == nil || initial.Receipt == nil || initial.Receipt.Status != "uncertain" {
+					t.Fatalf("interrupted applying receipt after restart=%+v, want uncertain", initial)
+				}
+			}
 			if releaseFixture != nil {
 				if initial == nil || !initial.Supported || !initial.Running.VerifiedRelease || initial.Receipt == nil || initial.Receipt.Status != "running" {
 					t.Fatalf("initial advanced verification=%+v", initial)
