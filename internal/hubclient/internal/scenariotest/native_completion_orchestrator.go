@@ -78,7 +78,7 @@ func RunNativeCompletionBackend(t *testing.T, h *NativeChangeHub, backend *Nativ
 	source := &NativeCompletionScheduling{Scheduler: h.Scheduler, Issue: request.Issue, Released: make(chan error, 1)}
 	orch, err := orchestrator.New(orchestrator.Config{
 		Project: scheduler.ProjectCandidate{ID: "local"}, Policy: h.Descriptor,
-		PollInterval: time.Hour, MaxConcurrentAgents: 1,
+		PollInterval: time.Hour, FailureRetryBaseDelay: time.Hour, ContinuationRetryDelay: time.Hour, MaxConcurrentAgents: 1,
 		ActiveStates: []string{"Rework", "In Progress", "Merging"}, TerminalStates: []string{"Done"},
 		AutoPromote: orchestrator.AutoPromoteConfig{HumanReview: new(false), Gate: backend.Gate},
 	}, orchestrator.Dependencies{Connector: h.Connector, Scheduling: source, Runner: backend, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
