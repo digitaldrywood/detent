@@ -15,6 +15,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/orgsettings"
 	"github.com/digitaldrywood/detent/internal/hubserver/policystore"
 	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
@@ -144,7 +145,7 @@ func (s *Service) projectRecordModel(ctx context.Context, settings projectstore.
 		if err != nil {
 			return result, err
 		}
-		override, err = workflowconfig.UnmarshalStoredModelSelectionWithBase(raw, orgRaw)
+		override, err = workflowconfig.UnmarshalStoredModelSelectionWithBases(raw, orgsettings.LegacyModelDefaultsRaw(), orgRaw)
 		if err != nil {
 			return result, err
 		}
@@ -172,7 +173,7 @@ func (s *Service) planProjectRecordModel(ctx context.Context, record projectstor
 	}
 	record.Settings.ModelKey, record.Settings.ModelSHA256, record.Settings.ModelBytes, record.Settings.ModelContentBytes = "", "", 0, 0
 	if request.Selection != nil {
-		raw, err := json.Marshal(request.Selection)
+		raw, err := workflowconfig.MarshalStoredModelSelection(*request.Selection)
 		if err != nil {
 			return record, nil, err
 		}
