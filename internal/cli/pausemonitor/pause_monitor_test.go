@@ -1,4 +1,4 @@
-package cli
+package pausemonitor
 
 import (
 	"bytes"
@@ -54,25 +54,25 @@ func TestCheckPauseExitConditionsAutoUnpausesEligibleProjects(t *testing.T) {
 	var unpaused []string
 	var connectorProjects []string
 	var logs bytes.Buffer
-	checkPauseExitConditions(context.Background(), pauseMonitorDeps{
-		read: func() (globalconfig.Config, error) {
+	CheckExitConditions(context.Background(), Deps{
+		Read: func() (globalconfig.Config, error) {
 			return clonePauseMonitorConfig(current), nil
 		},
-		write: func(updated globalconfig.Config) error {
+		Write: func(updated globalconfig.Config) error {
 			writes++
 			current = clonePauseMonitorConfig(updated)
 			return nil
 		},
-		unpause: func(_ context.Context, projectID string) error {
+		Unpause: func(_ context.Context, projectID string) error {
 			unpaused = append(unpaused, projectID)
 			return nil
 		},
-		connectorFor: func(projectID string) connector.Connector {
+		ConnectorFor: func(projectID string) connector.Connector {
 			connectorProjects = append(connectorProjects, projectID)
 			return projectConnector
 		},
-		now:    func() time.Time { return now },
-		logger: slog.New(slog.NewTextHandler(&logs, nil)),
+		Now:    func() time.Time { return now },
+		Logger: slog.New(slog.NewTextHandler(&logs, nil)),
 	})
 
 	if writes != 2 {
@@ -115,21 +115,21 @@ func TestCheckPauseExitConditionsLeavesOpenIssuePaused(t *testing.T) {
 	}}})
 	wrote := false
 
-	checkPauseExitConditions(context.Background(), pauseMonitorDeps{
-		read: func() (globalconfig.Config, error) {
+	CheckExitConditions(context.Background(), Deps{
+		Read: func() (globalconfig.Config, error) {
 			return cfg, nil
 		},
-		write: func(globalconfig.Config) error {
+		Write: func(globalconfig.Config) error {
 			wrote = true
 			return nil
 		},
-		connectorFor: func(string) connector.Connector {
+		ConnectorFor: func(string) connector.Connector {
 			return projectConnector
 		},
-		now: func() time.Time {
+		Now: func() time.Time {
 			return time.Date(2026, 7, 27, 12, 0, 0, 0, time.UTC)
 		},
-		logger: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)),
+		Logger: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)),
 	})
 
 	if wrote {
@@ -156,32 +156,32 @@ func TestCheckPauseExitConditionsUsesOwningProjectConnector(t *testing.T) {
 	current := clonePauseMonitorConfig(cfg)
 	var connectorProjects []string
 
-	checkPauseExitConditions(context.Background(), pauseMonitorDeps{
-		read: func() (globalconfig.Config, error) {
+	CheckExitConditions(context.Background(), Deps{
+		Read: func() (globalconfig.Config, error) {
 			return clonePauseMonitorConfig(current), nil
 		},
-		write: func(updated globalconfig.Config) error {
+		Write: func(updated globalconfig.Config) error {
 			current = clonePauseMonitorConfig(updated)
 			return nil
 		},
-		unpause: func(context.Context, string) error {
+		Unpause: func(context.Context, string) error {
 			return nil
 		},
-		connectorFor: func(projectID string) connector.Connector {
+		ConnectorFor: func(projectID string) connector.Connector {
 			connectorProjects = append(connectorProjects, projectID)
 			if projectID == "video-studio" {
 				return githubConnector
 			}
 			return localConnector
 		},
-		repositoryFor: func(projectID string) string {
+		RepositoryFor: func(projectID string) string {
 			if projectID == "video-studio" {
 				return "example-org/video-project"
 			}
 			return ""
 		},
-		now:    func() time.Time { return time.Date(2026, 8, 18, 12, 0, 0, 0, time.UTC) },
-		logger: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)),
+		Now:    func() time.Time { return time.Date(2026, 8, 18, 12, 0, 0, 0, time.UTC) },
+		Logger: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)),
 	})
 
 	if current.Projects[0].Paused {
@@ -245,35 +245,35 @@ func TestCheckPauseExitConditionsRecordsEvaluationHealth(t *testing.T) {
 			projectConnector := fakehub.New(fakehub.Config{Issues: tt.issues})
 			statuses := map[string]pause.ExitStatus{}
 			var logs bytes.Buffer
-			deps := pauseMonitorDeps{
-				read: func() (globalconfig.Config, error) {
+			deps := Deps{
+				Read: func() (globalconfig.Config, error) {
 					return clonePauseMonitorConfig(current), nil
 				},
-				write: func(updated globalconfig.Config) error {
+				Write: func(updated globalconfig.Config) error {
 					current = clonePauseMonitorConfig(updated)
 					return nil
 				},
-				unpause: func(context.Context, string) error { return nil },
-				connectorFor: func(string) connector.Connector {
+				Unpause: func(context.Context, string) error { return nil },
+				ConnectorFor: func(string) connector.Connector {
 					return projectConnector
 				},
-				trackerKindFor: func(string) string { return "github" },
-				repositoryFor:  func(string) string { return "example-org/example-project" },
-				pauseStatus: func(projectID string) (pause.ExitStatus, bool) {
+				TrackerKindFor: func(string) string { return "github" },
+				RepositoryFor:  func(string) string { return "example-org/example-project" },
+				PauseStatus: func(projectID string) (pause.ExitStatus, bool) {
 					status, ok := statuses[projectID]
 					return status, ok
 				},
-				setPauseStatus: func(status pause.ExitStatus) {
+				SetPauseStatus: func(status pause.ExitStatus) {
 					statuses[status.ProjectID] = status
 				},
-				clearPauseStatus: func(projectID string) {
+				ClearPauseStatus: func(projectID string) {
 					delete(statuses, projectID)
 				},
-				now:    func() time.Time { return time.Date(2026, 8, 18, 12, 0, 0, 0, time.UTC) },
-				logger: slog.New(slog.NewTextHandler(&logs, nil)),
+				Now:    func() time.Time { return time.Date(2026, 8, 18, 12, 0, 0, 0, time.UTC) },
+				Logger: slog.New(slog.NewTextHandler(&logs, nil)),
 			}
 			for range tt.ticks {
-				checkPauseExitConditions(context.Background(), deps)
+				CheckExitConditions(context.Background(), deps)
 			}
 
 			status, ok := statuses["detent"]
@@ -354,24 +354,24 @@ func TestPauseExitEvaluationFailureKeepsDispatchPaused(t *testing.T) {
 			wrote := false
 			unpaused := false
 
-			checkPauseExitConditions(t.Context(), pauseMonitorDeps{
-				read: func() (globalconfig.Config, error) {
+			CheckExitConditions(t.Context(), Deps{
+				Read: func() (globalconfig.Config, error) {
 					return clonePauseMonitorConfig(cfg), nil
 				},
-				write: func(globalconfig.Config) error {
+				Write: func(globalconfig.Config) error {
 					wrote = true
 					return nil
 				},
-				unpause: func(context.Context, string) error {
+				Unpause: func(context.Context, string) error {
 					unpaused = true
 					return nil
 				},
-				connectorFor: func(string) connector.Connector {
+				ConnectorFor: func(string) connector.Connector {
 					return fakehub.New(fakehub.Config{})
 				},
-				trackerKindFor: func(string) string { return tt.trackerKind },
-				repositoryFor:  func(string) string { return "example-org/video-project" },
-				logger:         slog.New(slog.NewTextHandler(&logs, nil)),
+				TrackerKindFor: func(string) string { return tt.trackerKind },
+				RepositoryFor:  func(string) string { return "example-org/video-project" },
+				Logger:         slog.New(slog.NewTextHandler(&logs, nil)),
 			})
 
 			staleCandidate := scheduler.ProjectCandidate{ID: "video"}
@@ -414,23 +414,23 @@ func TestCheckPauseExitConditionsPreservesConcurrentConfigEdit(t *testing.T) {
 	reads := 0
 	var written globalconfig.Config
 
-	checkPauseExitConditions(context.Background(), pauseMonitorDeps{
-		read: func() (globalconfig.Config, error) {
+	CheckExitConditions(context.Background(), Deps{
+		Read: func() (globalconfig.Config, error) {
 			reads++
 			if reads == 1 {
 				return clonePauseMonitorConfig(evaluated), nil
 			}
 			return clonePauseMonitorConfig(latest), nil
 		},
-		write: func(updated globalconfig.Config) error {
+		Write: func(updated globalconfig.Config) error {
 			written = clonePauseMonitorConfig(updated)
 			return nil
 		},
-		unpause: func(context.Context, string) error {
+		Unpause: func(context.Context, string) error {
 			return nil
 		},
-		now:    func() time.Time { return now },
-		logger: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)),
+		Now:    func() time.Time { return now },
+		Logger: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)),
 	})
 
 	if len(written.Projects) != 1 {
@@ -459,24 +459,24 @@ func TestCheckPauseExitConditionsSkipsChangedPause(t *testing.T) {
 	unpaused := false
 	wrote := false
 
-	checkPauseExitConditions(context.Background(), pauseMonitorDeps{
-		read: func() (globalconfig.Config, error) {
+	CheckExitConditions(context.Background(), Deps{
+		Read: func() (globalconfig.Config, error) {
 			reads++
 			if reads == 1 {
 				return clonePauseMonitorConfig(evaluated), nil
 			}
 			return clonePauseMonitorConfig(latest), nil
 		},
-		write: func(globalconfig.Config) error {
+		Write: func(globalconfig.Config) error {
 			wrote = true
 			return nil
 		},
-		unpause: func(context.Context, string) error {
+		Unpause: func(context.Context, string) error {
 			unpaused = true
 			return nil
 		},
-		now:    func() time.Time { return now },
-		logger: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)),
+		Now:    func() time.Time { return now },
+		Logger: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)),
 	})
 
 	if unpaused {
@@ -498,19 +498,19 @@ func TestCheckPauseExitConditionsRequiresRuntimeAcceptance(t *testing.T) {
 	}}}
 	wrote := false
 
-	checkPauseExitConditions(context.Background(), pauseMonitorDeps{
-		read: func() (globalconfig.Config, error) {
+	CheckExitConditions(context.Background(), Deps{
+		Read: func() (globalconfig.Config, error) {
 			return clonePauseMonitorConfig(cfg), nil
 		},
-		write: func(globalconfig.Config) error {
+		Write: func(globalconfig.Config) error {
 			wrote = true
 			return nil
 		},
-		unpause: func(context.Context, string) error {
+		Unpause: func(context.Context, string) error {
 			return errors.New("workflow is invalid")
 		},
-		now:    func() time.Time { return now },
-		logger: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)),
+		Now:    func() time.Time { return now },
+		Logger: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)),
 	})
 
 	if wrote {
@@ -530,23 +530,23 @@ func TestCheckPauseExitConditionsRollsBackRuntimeAfterWriteFailure(t *testing.T)
 	unpauseCalls := 0
 	pauseCalls := 0
 
-	checkPauseExitConditions(context.Background(), pauseMonitorDeps{
-		read: func() (globalconfig.Config, error) {
+	CheckExitConditions(context.Background(), Deps{
+		Read: func() (globalconfig.Config, error) {
 			return clonePauseMonitorConfig(cfg), nil
 		},
-		write: func(globalconfig.Config) error {
+		Write: func(globalconfig.Config) error {
 			return errors.New("disk full")
 		},
-		unpause: func(context.Context, string) error {
+		Unpause: func(context.Context, string) error {
 			unpauseCalls++
 			return nil
 		},
-		pause: func(context.Context, string) error {
+		Pause: func(context.Context, string) error {
 			pauseCalls++
 			return nil
 		},
-		now:    func() time.Time { return now },
-		logger: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)),
+		Now:    func() time.Time { return now },
+		Logger: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)),
 	})
 
 	if unpauseCalls != 1 {

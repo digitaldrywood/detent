@@ -201,14 +201,21 @@ func TestCleanupFallbackOwnership(t *testing.T) {
 				return nil, nil
 			}
 
-			LookupDeviceImages = func(context.Context) (map[string]string, error) {
+			LookupDeviceImages = func(context.Context) (DeviceImageRegistry, error) {
 				if tc.iokitErr != nil {
-					return nil, tc.iokitErr
+					return DeviceImageRegistry{}, tc.iokitErr
 				}
 				if tc.iokitOwners == nil {
-					return map[string]string{"/dev/disk20s1": imagePath}, nil
+					return DeviceImageRegistry{
+						Devices: map[string]string{"/dev/disk20s1": imagePath},
+						Images:  map[string]struct{}{imagePath: {}},
+					}, nil
 				}
-				return tc.iokitOwners, nil
+				images := make(map[string]struct{}, len(tc.iokitOwners))
+				for _, owner := range tc.iokitOwners {
+					images[owner] = struct{}{}
+				}
+				return DeviceImageRegistry{Devices: tc.iokitOwners, Images: images}, nil
 			}
 
 			err = Cleanup(t.Context(), scratchDir)
@@ -235,8 +242,10 @@ func TestCleanupFallbackOwnership(t *testing.T) {
 func TestParseIOKitDeviceImages(t *testing.T) {
 	first := "/private/tmp/a/.detent-scratch.dmg"
 	second := "/private/tmp/b/other.dmg"
+	third := "/private/tmp/c/.detent-scratch.dmg"
 	firstEncoded := base64.StdEncoding.EncodeToString([]byte(first + "\x00"))
 	secondEncoded := base64.StdEncoding.EncodeToString([]byte(second))
+	thirdEncoded := base64.StdEncoding.EncodeToString([]byte(third + "\x00"))
 	plist := []byte(`<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0">
 <array>
@@ -272,6 +281,10 @@ func TestParseIOKitDeviceImages(t *testing.T) {
 			</dict>
 		</array>
 	</dict>
+	<dict>
+		<key>image-path</key>
+		<data>` + thirdEncoded + `</data>
+	</dict>
 </array>
 </plist>`)
 
@@ -279,18 +292,24 @@ func TestParseIOKitDeviceImages(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseIOKitDeviceImages() error = %v", err)
 	}
-	if got["/dev/disk12"] != first || got["/dev/disk13s1"] != first || got["/dev/disk14s1"] != second {
-		t.Fatalf("parseIOKitDeviceImages() = %+v", got)
+	if got.Devices["/dev/disk12"] != first || got.Devices["/dev/disk13s1"] != first || got.Devices["/dev/disk14s1"] != second {
+		t.Fatalf("parseIOKitDeviceImages().Devices = %+v", got.Devices)
+	}
+	for _, want := range []string{first, second, third} {
+		if _, ok := got.Images[want]; !ok {
+			t.Fatalf("parseIOKitDeviceImages().Images missing %q: %+v", want, got.Images)
+		}
 	}
 }
 
 func TestDetachReconcilesAlreadyDetachedTarget(t *testing.T) {
 	tests := []struct {
-		name          string
-		stillMounted  bool
-		stillAttached bool
-		wantErr       bool
-		wantRemoved   bool
+		name              string
+		stillMounted      bool
+		stillAttached     bool
+		stillAttachedPath bool
+		wantErr           bool
+		wantRemoved       bool
 	}{
 		{
 			name:        "already detached target reconciles cleanly after force-detach error",
@@ -308,6 +327,12 @@ func TestDetachReconcilesAlreadyDetachedTarget(t *testing.T) {
 			stillAttached: true,
 			wantErr:       true,
 			wantRemoved:   false,
+		},
+		{
+			name:              "still attached image without BSD name fails closed and preserves backing file",
+			stillAttachedPath: true,
+			wantErr:           true,
+			wantRemoved:       false,
 		},
 	}
 
@@ -346,11 +371,19 @@ func TestDetachReconcilesAlreadyDetachedTarget(t *testing.T) {
 				}
 				return 0, nil
 			}
-			LookupDeviceImages = func(context.Context) (map[string]string, error) {
-				if tc.stillAttached {
-					return map[string]string{"/dev/disk25": imagePath}, nil
+			LookupDeviceImages = func(context.Context) (DeviceImageRegistry, error) {
+				if tc.stillAttachedPath {
+					encoded := base64.StdEncoding.EncodeToString([]byte(imagePath + "\x00"))
+					return parseIOKitDeviceImages([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><array><dict><key>image-path</key><data>` + encoded + `</data></dict></array></plist>`))
 				}
-				return map[string]string{}, nil
+				if tc.stillAttached {
+					return DeviceImageRegistry{
+						Devices: map[string]string{"/dev/disk25": imagePath},
+						Images:  map[string]struct{}{imagePath: {}},
+					}, nil
+				}
+				return DeviceImageRegistry{}, nil
 			}
 			RunImageCommand = func(_ context.Context, plist []byte, args ...string) ([]byte, error) {
 				if len(args) > 0 && args[0] == "info" {
