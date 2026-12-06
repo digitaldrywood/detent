@@ -626,18 +626,19 @@ func TestSchedulerDevelopmentBuildSkipsDiscovery(t *testing.T) {
 func TestSchedulerEnrolledAlreadyOnTarget(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
-		name              string
-		runningVersion    string
-		requestVersion    string
-		lastApplied       string
-		priorAdvancedFrom string
-		staleRevision     bool
-		unsupported       bool
-		priorStatus       string
-		pendingTarget     bool
-		secondRequestID   string
-		wantStatus        string
-		wantReason        string
+		name                   string
+		runningVersion         string
+		requestVersion         string
+		lastApplied            string
+		priorAdvancedFrom      string
+		priorExecutionArtifact bool
+		staleRevision          bool
+		unsupported            bool
+		priorStatus            string
+		pendingTarget          bool
+		secondRequestID        string
+		wantStatus             string
+		wantReason             string
 	}{
 		{
 			name:            "already on verified target resolves running",
@@ -652,6 +653,14 @@ func TestSchedulerEnrolledAlreadyOnTarget(t *testing.T) {
 			requestVersion:    "1.2.4",
 			priorAdvancedFrom: "1.2.3",
 			wantStatus:        "running",
+		},
+		{
+			name:                   "verified advanced follow-Hub execution artifact release retains signed proof across restart",
+			runningVersion:         "1.2.4",
+			requestVersion:         "1.2.4",
+			priorAdvancedFrom:      "1.2.3",
+			priorExecutionArtifact: true,
+			wantStatus:             "running",
 		},
 		{
 			name:           "already on verified target with stale revision after out-of-band rollout resolves running",
@@ -776,10 +785,11 @@ func TestSchedulerEnrolledAlreadyOnTarget(t *testing.T) {
 					FollowHub:             true,
 				}
 				priorReceipt := &runnerauth.UpdateReceipt{
-					Request:    priorRequest,
-					Status:     "applied",
-					Applied:    &verifiedEvidence,
-					ObservedAt: now.Add(-2 * time.Minute),
+					ExecutionArtifact: test.priorExecutionArtifact,
+					Request:           priorRequest,
+					Status:            "applied",
+					Applied:           &verifiedEvidence,
+					ObservedAt:        now.Add(-2 * time.Minute),
 				}
 				statePath = signedCfg.StatePath
 				if err := saveSchedulerState(statePath, schedulerState{LastCheckAt: now, EnrolledReceipt: priorReceipt}); err != nil {
@@ -917,7 +927,7 @@ func TestSchedulerEnrolledAlreadyOnTarget(t *testing.T) {
 				if reloaded == nil || reloaded.Validate() != nil || !reloaded.Supported || !reloaded.Running.VerifiedRelease || reloaded.Receipt == nil {
 					t.Fatalf("reloaded=%+v", reloaded)
 				}
-				if reloaded.Receipt.Status != "running" || reloaded.Receipt.FailureReason != "" || !reloaded.Receipt.Request.Matches(request) || reloaded.Receipt.Applied == nil || !reloaded.Receipt.Applied.Matches(running) || reloaded.Receipt.Applied.Commit != running.Commit || reloaded.Receipt.Applied.SHA256 != running.SHA256 || reloaded.Receipt.Running == nil || !reloaded.Receipt.Running.Matches(running) {
+				if reloaded.Receipt.Status != "running" || reloaded.Receipt.FailureReason != "" || reloaded.Receipt.ExecutionArtifact != test.priorExecutionArtifact || !reloaded.Receipt.Request.Matches(request) || reloaded.Receipt.Applied == nil || !reloaded.Receipt.Applied.Matches(running) || reloaded.Receipt.Applied.Commit != running.Commit || reloaded.Receipt.Applied.SHA256 != running.SHA256 || reloaded.Receipt.Running == nil || !reloaded.Receipt.Running.Matches(running) {
 					t.Fatalf("reloaded receipt lost verified running evidence: %+v", reloaded.Receipt)
 				}
 				if reservations != 0 || restarts != 0 {
@@ -926,7 +936,7 @@ func TestSchedulerEnrolledAlreadyOnTarget(t *testing.T) {
 				releaseFixture.list = func() { t.Error("reloaded already-on-target redelivery accessed release source") }
 				now = now.Add(time.Minute)
 				redelivered := resumed.EnrolledUpdate(t.Context(), running, &request)
-				if redelivered == nil || redelivered.Validate() != nil || !redelivered.Supported || !redelivered.Running.VerifiedRelease || redelivered.Receipt == nil || redelivered.Receipt.Status != "running" || !redelivered.Receipt.Request.Matches(request) || redelivered.Receipt.Applied == nil || redelivered.Receipt.Applied.Commit != running.Commit || redelivered.Receipt.Applied.SHA256 != running.SHA256 || reservations != 0 || restarts != 0 {
+				if redelivered == nil || redelivered.Validate() != nil || !redelivered.Supported || !redelivered.Running.VerifiedRelease || redelivered.Receipt == nil || redelivered.Receipt.Status != "running" || redelivered.Receipt.ExecutionArtifact != test.priorExecutionArtifact || !redelivered.Receipt.Request.Matches(request) || redelivered.Receipt.Applied == nil || redelivered.Receipt.Applied.Commit != running.Commit || redelivered.Receipt.Applied.SHA256 != running.SHA256 || reservations != 0 || restarts != 0 {
 					t.Fatalf("reloaded redelivery=%+v reservations=%d restarts=%d", redelivered, reservations, restarts)
 				}
 			}

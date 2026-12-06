@@ -376,7 +376,7 @@ func needsSignedReceiptVerification(cfg SchedulerConfig, receipt *runnerauth.Upd
 	if receipt.AdvancedFollowHubRelease() {
 		return true
 	}
-	if receipt.Status != "running" || receipt.FailureReason != "" || receipt.Applied == nil || !receipt.Applied.VerifiedRelease || receipt.Running == nil || receipt.VerifiedTarget != nil || receipt.ExecutionReady() {
+	if receipt.Status != "running" || receipt.FailureReason != "" || receipt.Applied == nil || !receipt.Applied.VerifiedRelease || receipt.Running == nil || receipt.VerifiedTarget != nil {
 		return false
 	}
 	if _, ok := cfg.Updater.(*Service); !ok {
