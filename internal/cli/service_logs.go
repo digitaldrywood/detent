@@ -22,10 +22,9 @@ const (
 )
 
 type serviceLog struct {
-	path              string
-	stream            *os.File
-	pruneDir          *os.File
-	lastPassInspected int
+	path     string
+	stream   *os.File
+	pruneDir *os.File
 }
 
 func (log *serviceLog) close() error {
@@ -200,7 +199,6 @@ func (log *serviceLog) retainWithCopy(rotation logRotation, copySnapshot func(io
 
 func (log *serviceLog) pruneExcessLogBackups(dirInfo os.FileInfo, maxBackups int) error {
 	dir := filepath.Dir(log.path)
-	log.lastPassInspected = 0
 	var pruneErr error
 	if log.pruneDir != nil {
 		openInfo, err := log.pruneDir.Stat()
@@ -216,7 +214,6 @@ func (log *serviceLog) pruneExcessLogBackups(dirInfo os.FileInfo, maxBackups int
 		log.pruneDir = f
 	}
 	entries, readErr := log.pruneDir.ReadDir(serviceLogExcessBackupPassLimit)
-	log.lastPassInspected = len(entries)
 	if errors.Is(readErr, io.EOF) || len(entries) < serviceLogExcessBackupPassLimit {
 		pruneErr = errors.Join(pruneErr, log.close())
 		if errors.Is(readErr, io.EOF) {
