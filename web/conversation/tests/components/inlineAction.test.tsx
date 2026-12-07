@@ -138,11 +138,12 @@ it("shows an error and does not mark cancelled when Hub cancellation fails", asy
 });
 
 it.each([
-  { decision: "cancel" as const, hubStatus: "rejected", delivery: "rejected" as const, kind: "text" as const, wantDurable: "cancelled" as const, wantStatus: "Cancelled." },
-  { decision: "approve" as const, hubStatus: "succeeded", delivery: "completed" as const, kind: "text" as const, wantDurable: "completed" as const, wantStatus: "Change completed." },
-  { decision: "pending" as const, hubStatus: "pending", delivery: "sending" as const, kind: "status" as const, wantDurable: "running" as const, wantStatus: "Applying change…" },
-  { decision: "failed" as const, hubStatus: "failed", delivery: "failed" as const, kind: "status" as const, wantDurable: "failed" as const, wantStatus: "Change failed. Request a fresh proposal." },
-])("restores Hub $decision state in a second client with empty storage while allowing another proposal to execute", async ({ decision, hubStatus, delivery, kind, wantDurable, wantStatus }) => {
+  { decision: "cancel" as const, hubStatus: "rejected", delivery: "rejected" as const, kind: "text" as const, wantDurable: "cancelled" as const, wantStatus: "Cancelled.", postStatus: 200 },
+  { decision: "approve" as const, hubStatus: "succeeded", delivery: "completed" as const, kind: "text" as const, wantDurable: "completed" as const, wantStatus: "Change completed.", postStatus: 200 },
+  { decision: "pending" as const, hubStatus: "pending", delivery: "sending" as const, kind: "status" as const, wantDurable: "running" as const, wantStatus: "Applying change…", postStatus: 200 },
+  { decision: "failed" as const, hubStatus: "failed", delivery: "failed" as const, kind: "status" as const, wantDurable: "failed" as const, wantStatus: "Change failed. Request a fresh proposal.", postStatus: 500 },
+  { decision: "refused_422" as const, hubStatus: "failed", delivery: "failed" as const, kind: "status" as const, wantDurable: "failed" as const, wantStatus: "Change failed. Request a fresh proposal.", postStatus: 422 },
+])("restores Hub $decision state in a second client with empty storage while allowing another proposal to execute", async ({ decision, hubStatus, delivery, kind, wantDurable, wantStatus, postStatus }) => {
   let resolvePending: (() => void) | undefined;
   let postCount = 0;
   const firstProposal = { id: "req_first", request_id: "req_first", kind: "edit_item", project_id: "prj_test", title: "First edit" };
@@ -176,8 +177,12 @@ it.each([
         resolvePending = () => { resolve({ ok: true }); };
       });
     }
-    if (decision === "failed" && postCount === 1) {
-      return Promise.resolve({ ok: false, status: 500, json: async () => ({ message: "The change could not be applied" }) });
+    if (postStatus !== 200 && postCount === 1) {
+      return Promise.resolve({
+        ok: false,
+        status: postStatus,
+        json: async () => ({ message: postStatus === 422 ? "Work item is leased; workflow change refused" : "The change could not be applied" }),
+      });
     }
     return Promise.resolve({ ok: true });
   });
@@ -382,6 +387,89 @@ it.each([
   expect(screen.getByRole("alert").textContent).toBe(`${conflictMessage} (409).`);
   expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
   expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
+  expect(postCount).toBe(1);
+});
+
+it("keeps a stale card non-actionable after 409 when its terminal decision is on an older page", async () => {
+  const proposal = { id: "req_older", request_id: "req_older", kind: "edit_item", project_id: "prj_test", title: "Older edit" };
+  const proposalMessage = assistantMessage({
+    id: "msg_prop_older",
+    seq: 1,
+    turn_id: "turn_1",
+    kind: "status",
+    text: "Older edit proposal",
+    data: { operator_action: { action: proposal, conversation_id: "conv_test" } },
+  });
+  const olderDecisionMessage = assistantMessage({
+    id: "msg_dec_older",
+    seq: 2,
+    kind: "text",
+    delivery: "rejected",
+    text: "Older edit: rejected.",
+    data: { operator_action_result: "req_older", operator_action_status: "rejected" },
+  });
+  const newerPageMessages = Array.from({ length: 50 }, (_, index) =>
+    assistantMessage({
+      id: `msg_newer_${index + 3}`,
+      seq: index + 3,
+      kind: "text",
+      text: `Later message ${index + 3}`,
+    }),
+  );
+
+  let postCount = 0;
+  let getCount = 0;
+  const conflictMessage = "This proposed change was cancelled; request a fresh proposal";
+  const fetchMock = vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+    if (init?.method === "POST" && url === "/api/v2/projects/prj_test/conversations/conv_test/actions") {
+      postCount++;
+      return Promise.resolve({ ok: false, status: 409, json: async () => ({ message: conflictMessage }) });
+    }
+    if (init?.method === "GET" && url === "/api/v2/projects/prj_test/conversations/conv_test") {
+      getCount++;
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({ messages: newerPageMessages, has_more: true }),
+      });
+    }
+    throw new Error(`unexpected fetch ${init?.method ?? "GET"} ${url}`);
+  });
+  vi.stubGlobal("fetch", fetchMock);
+
+  const client1 = render(
+    <div data-testid="client-1">
+      <Timeline detail={detail({ messages: [proposalMessage] })} onLoadOlder={vi.fn()} onRetry={vi.fn()} onDismiss={vi.fn()} />
+    </div>,
+  );
+  const card1 = within(screen.getByTestId("client-1")).getByTestId("operator-action-card");
+  fireEvent.click(within(card1).getByRole("button", { name: "Approve" }));
+
+  expect((await within(card1).findByRole("alert")).textContent).toBe(`${conflictMessage} (409).`);
+  expect(within(card1).getByRole("status").textContent).toBe("Status could not be confirmed.");
+  expect(within(card1).queryByRole("button", { name: "Approve" })).toBeNull();
+  expect(within(card1).queryByRole("button", { name: "Cancel" })).toBeNull();
+  expect(postCount).toBe(1);
+  expect(getCount).toBe(1);
+
+  // Re-checking while the decision remains on an older page keeps the card non-actionable.
+  fireEvent.click(within(card1).getByRole("button", { name: "Check status" }));
+  await within(card1).findByRole("button", { name: "Check status" });
+  expect(within(card1).getByRole("status").textContent).toBe("Status could not be confirmed.");
+  expect(within(card1).queryByRole("button", { name: "Approve" })).toBeNull();
+  expect(within(card1).queryByRole("button", { name: "Cancel" })).toBeNull();
+  expect(postCount).toBe(1);
+  expect(getCount).toBe(2);
+
+  // Loading the older page resolves the card directly to its durable cancelled state.
+  client1.rerender(
+    <div data-testid="client-1">
+      <Timeline detail={detail({ messages: [proposalMessage, olderDecisionMessage, ...newerPageMessages] })} onLoadOlder={vi.fn()} onRetry={vi.fn()} onDismiss={vi.fn()} />
+    </div>,
+  );
+  expect(within(card1).getByRole("status").textContent).toBe("Cancelled.");
+  expect(within(card1).queryByRole("button", { name: "Approve" })).toBeNull();
+  expect(within(card1).queryByRole("button", { name: "Cancel" })).toBeNull();
   expect(postCount).toBe(1);
 });
 

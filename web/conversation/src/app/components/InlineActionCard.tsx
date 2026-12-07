@@ -29,8 +29,21 @@ function isTerminalDurableStatus(
   return status === "completed" || status === "cancelled" || status === "failed";
 }
 
-function shouldReconcileFailure(status: number | null): boolean {
-  return status === null || status === 408 || status === 409 || status >= 500;
+function hasProposalMessage(
+  messages: readonly unknown[],
+  actionId: string,
+): boolean {
+  for (const item of messages) {
+    if (typeof item !== "object" || item === null || !("data" in item)) continue;
+    const data = item.data;
+    if (typeof data !== "object" || data === null || !("operator_action" in data)) continue;
+    const operatorAction = data.operator_action;
+    if (typeof operatorAction !== "object" || operatorAction === null || !("action" in operatorAction)) continue;
+    const action = operatorAction.action;
+    if (typeof action !== "object" || action === null) continue;
+    if (proposalActionId(action as Record<string, unknown>) === actionId) return true;
+  }
+  return false;
 }
 
 type ReconciledActionStatus =
@@ -60,7 +73,15 @@ async function readDurableActionStatus(
     ) {
       return { ok: false };
     }
-    return { ok: true, status: readActionResults(snapshot.messages).get(actionId) };
+    const status = readActionResults(snapshot.messages).get(actionId);
+    if (status !== undefined) {
+      return { ok: true, status };
+    }
+    const hasMore = "has_more" in snapshot && snapshot.has_more === true;
+    if (hasMore && !hasProposalMessage(snapshot.messages, actionId)) {
+      return { ok: false };
+    }
+    return { ok: true, status: undefined };
   } catch {
     return { ok: false };
   }
@@ -80,6 +101,7 @@ export function InlineActionCard({ proposal, text, durableStatus }: {
   const [error, setError] = React.useState("");
   const submitting = React.useRef(false);
   const lastDecisionRef = React.useRef<"approve" | "cancel" | null>(null);
+  const lastFailureStatusRef = React.useRef<number | null>(null);
   const abortRef = React.useRef<AbortController | null>(null);
 
   React.useEffect(() => () => {
@@ -117,7 +139,7 @@ export function InlineActionCard({ proposal, text, durableStatus }: {
           if (matchedDecision) setError("");
           return;
         }
-        setLocalStatus("proposed");
+        setLocalStatus(lastFailureStatusRef.current === 409 ? "uncertain" : "proposed");
         return;
       }
       setLocalStatus("uncertain");
@@ -143,6 +165,7 @@ export function InlineActionCard({ proposal, text, durableStatus }: {
     if (submitting.current || status !== "proposed") return;
     submitting.current = true;
     lastDecisionRef.current = decision;
+    lastFailureStatusRef.current = null;
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
@@ -164,6 +187,7 @@ export function InlineActionCard({ proposal, text, durableStatus }: {
         });
         if (!response.ok) {
           failureStatus = response.status;
+          lastFailureStatusRef.current = response.status;
           const failure: unknown = typeof response.json === "function" ? await response.json().catch(() => null) : null;
           const message = typeof failure === "object" && failure !== null && "message" in failure && typeof failure.message === "string"
             ? failure.message : decision === "cancel" ? "The proposal could not be cancelled" : "The change could not be applied";
@@ -179,27 +203,23 @@ export function InlineActionCard({ proposal, text, durableStatus }: {
         failureMessage = failure instanceof Error ? failure.message : decision === "cancel" ? "The proposal could not be cancelled." : "The change could not be applied.";
       }
       if (controller.signal.aborted) return;
-      if (shouldReconcileFailure(failureStatus)) {
-        const reconciledResult = await readDurableActionStatus(conversationPath, actionId, controller.signal);
-        if (controller.signal.aborted) return;
-        if (reconciledResult.ok) {
-          if (reconciledResult.status !== undefined) {
-            setReconciled({ key: reconcileKey, status: reconciledResult.status });
-            setLocalStatus("proposed");
-            const matchedDecision = (decision === "approve" && reconciledResult.status === "completed") || (decision === "cancel" && reconciledResult.status === "cancelled");
-            setError(matchedDecision ? "" : failureMessage);
-            return;
-          }
-          setError(failureMessage);
+      const reconciledResult = await readDurableActionStatus(conversationPath, actionId, controller.signal);
+      if (controller.signal.aborted) return;
+      if (reconciledResult.ok) {
+        if (reconciledResult.status !== undefined) {
+          setReconciled({ key: reconcileKey, status: reconciledResult.status });
           setLocalStatus("proposed");
+          const matchedDecision = (decision === "approve" && reconciledResult.status === "completed") || (decision === "cancel" && reconciledResult.status === "cancelled");
+          setError(matchedDecision ? "" : failureMessage);
           return;
         }
         setError(failureMessage);
-        setLocalStatus("uncertain");
+        setLocalStatus(failureStatus === 409 ? "uncertain" : "proposed");
         return;
       }
       setError(failureMessage);
-      setLocalStatus("proposed");
+      setLocalStatus("uncertain");
+      return;
     } finally {
       if (abortRef.current === controller) {
         submitting.current = false;
