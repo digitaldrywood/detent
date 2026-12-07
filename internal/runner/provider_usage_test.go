@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strconv"
 	"strings"
@@ -973,6 +974,111 @@ func TestProviderUsagePollProviderAndAvailabilityPrecedence(t *testing.T) {
 		}
 		if models, ok := usage.ModelCatalog(cfg.ID, identity); !ok || len(models) != 1 || models[0].ID != "gpt-test" {
 			t.Fatalf("ModelCatalog after later transient failure = (%+v, %t), want prior valid catalog preserved", models, ok)
+		}
+	})
+
+	t.Run("model catalog keys by backend and identity and rejects invalid catalogs without evicting valid ones", func(t *testing.T) {
+		t.Parallel()
+		usage := &ProviderUsage{}
+		if err := usage.ObserveModels("codex", "identity-a", []AgentModel{{ID: "model-a", Model: "model-a"}}, base); err != nil {
+			t.Fatalf("ObserveModels(identity-a) = %v", err)
+		}
+		if err := usage.ObserveModels("codex", "identity-b", []AgentModel{{ID: "model-b", Model: "model-b"}}, base); err != nil {
+			t.Fatalf("ObserveModels(identity-b) = %v", err)
+		}
+		modelsA, okA := usage.ModelCatalog("codex", "identity-a")
+		modelsB, okB := usage.ModelCatalog("codex", "identity-b")
+		if !okA || len(modelsA) != 1 || modelsA[0].ID != "model-a" {
+			t.Fatalf("identity-a catalog = (%+v, %t), want model-a", modelsA, okA)
+		}
+		if !okB || len(modelsB) != 1 || modelsB[0].ID != "model-b" {
+			t.Fatalf("identity-b catalog = (%+v, %t), want model-b", modelsB, okB)
+		}
+
+		if err := usage.ObserveModels("codex", "identity-a", []AgentModel{{ID: "bad model id"}}, base.Add(time.Minute)); !errors.Is(err, ErrInvalidModelCatalog) {
+			t.Fatalf("malformed model ID err = %v, want ErrInvalidModelCatalog", err)
+		}
+		if got := SafeProviderErrorClass(ErrInvalidModelCatalog); got != "invalid_catalog" {
+			t.Fatalf("SafeProviderErrorClass(ErrInvalidModelCatalog) = %q, want invalid_catalog", got)
+		}
+
+		oversized := make([]AgentModel, providercapacity.MaxModels)
+		for i := range oversized {
+			id := fmt.Sprintf("model-%03d", i)
+			oversized[i] = AgentModel{ID: id, Model: id}
+		}
+		if err := usage.ObserveModels("codex", "identity-a", oversized, base.Add(2*time.Minute)); !errors.Is(err, ErrInvalidModelCatalog) {
+			t.Fatalf("oversized catalog err = %v, want ErrInvalidModelCatalog", err)
+		}
+		modelsA, okA = usage.ModelCatalog("codex", "identity-a")
+		if !okA || len(modelsA) != 1 || modelsA[0].ID != "model-a" {
+			t.Fatalf("identity-a catalog after invalid updates = (%+v, %t), want prior valid model-a preserved", modelsA, okA)
+		}
+	})
+
+	t.Run("late cross-account poll preserves newer active-turn account, billing, windows, and availability", func(t *testing.T) {
+		t.Parallel()
+		usage := &ProviderUsage{}
+		older := base
+		newer := base.Add(5 * time.Minute)
+		resetB := newer.Add(time.Hour)
+		full := 100.0
+		low := 20.0
+
+		usage.ObserveAccount("codex", "acct-b", "b@example.com")
+		usage.ObserveBilling("codex", "subscription")
+		usage.Observe("codex", &telemetry.RateLimits{
+			Primary: &telemetry.RateLimitBucket{
+				WindowKind:  "five_hour",
+				PercentUsed: &full,
+				Status:      telemetry.RateLimitStatusExhausted,
+				ResetAt:     &resetB,
+				ObservedAt:  &newer,
+			},
+		})
+
+		cfg := config.AgentBackend{ID: "codex", Kind: config.AgentBackendCodex}
+		err := usage.PollProvider(t.Context(), cfg, capacityReadBackend{
+			account: "acct-a-home",
+			read: func(context.Context) (CapacityObservation, error) {
+				return CapacityObservation{
+					AccountKnown: true,
+					AccountID:    "acct-a",
+					AccountLabel: "a@example.com",
+					Billing:      "api_key",
+					Status:       CapacityStatus{Available: true},
+					RateLimits: &telemetry.RateLimits{
+						Primary: &telemetry.RateLimitBucket{
+							WindowKind:  "five_hour",
+							PercentUsed: &low,
+							ObservedAt:  &older,
+						},
+					},
+				}, nil
+			},
+		}, older)
+		if err != nil {
+			t.Fatalf("stale cross-account PollProvider() = %v", err)
+		}
+
+		snap := usage.Snapshot("codex")
+		if snap.AccountLabel != "b@example.com" || snap.Billing != "subscription" || snap.Availability != "exhausted" || !snap.ResetAt.Equal(resetB) {
+			t.Fatalf("snapshot after stale cross-account capacity poll = %+v, want acct-b exhausted state preserved", snap)
+		}
+		if len(snap.Windows) != 1 || snap.Windows[0].PercentUsed == nil || *snap.Windows[0].PercentUsed != 100 {
+			t.Fatalf("windows after stale cross-account capacity poll = %+v, want 100%% preserved", snap.Windows)
+		}
+
+		if err := usage.PollProvider(t.Context(), config.AgentBackend{ID: "codex", Kind: config.AgentBackendClaudeCode}, accountOnlyBackend{
+			info: func(context.Context, AgentProcessRequest) (AgentAccountInfo, error) {
+				return AgentAccountInfo{AccountKnown: true, AccountLabel: "a@example.com", Billing: "api_key"}, nil
+			},
+		}, older); err != nil {
+			t.Fatalf("stale cross-account AccountInfo poll = %v", err)
+		}
+		snap = usage.Snapshot("codex")
+		if snap.AccountLabel != "b@example.com" || snap.Billing != "subscription" || snap.Availability != "exhausted" {
+			t.Fatalf("snapshot after stale cross-account account poll = %+v, want acct-b preserved", snap)
 		}
 	})
 }

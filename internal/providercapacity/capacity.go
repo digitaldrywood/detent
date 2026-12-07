@@ -57,7 +57,14 @@ type ModelDetail struct {
 	Legacy bool `json:"legacy,omitempty"`
 }
 
-const MaxUsageWindows = 8
+const (
+	MaxModels       = 128
+	MaxUsageWindows = 8
+)
+
+func ValidModelID(id string) bool {
+	return token.MatchString(id)
+}
 
 type UsageWindow struct {
 	Kind        string    `json:"kind"`
@@ -128,7 +135,7 @@ func Validate(reports []Report) error {
 			return errors.New("each backend must identify exactly one local account")
 		}
 		seen[r.Backend] = true
-		if r.MaxConcurrent < 0 || r.MaxConcurrent > 10000 || len(r.Models) == 0 || len(r.Models) > 128 {
+		if r.MaxConcurrent < 0 || r.MaxConcurrent > 10000 || len(r.Models) == 0 || len(r.Models) > MaxModels {
 			return errors.New("provider reports need 1 to 128 models and an optional concurrency limit between 1 and 10000")
 		}
 		for _, model := range r.Models {
