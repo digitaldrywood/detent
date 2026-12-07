@@ -940,13 +940,10 @@ func runAgentBackendTurnWithToolsUsingLimitPreservingScratch(
 				return nil
 			}
 		}
-		governedCtx, stopGovernor, err := startWorkerGitHubGovernor(turnCtx, request.workerGitHub, boundedUpdateHandler)
-		if err != nil {
-			return AgentTurnResult{}, err
-		}
+		runCtx := turnCtx
 		if request.acknowledgeProcess != nil {
-			launchCtx := governedCtx
-			governedCtx = procgroup.WithStartAcknowledgement(governedCtx, func(identity procgroup.Identity) error {
+			launchCtx := runCtx
+			runCtx = procgroup.WithStartAcknowledgement(runCtx, func(identity procgroup.Identity) error {
 				updateMu.Lock()
 				defer updateMu.Unlock()
 				return request.acknowledgeProcess(launchCtx, identity, request.TempDir)
@@ -956,17 +953,16 @@ func runAgentBackendTurnWithToolsUsingLimitPreservingScratch(
 		var runErr error
 		if len(tools) > 0 {
 			if toolBackend, ok := backend.(AgentToolBackend); ok {
-				result, runErr = toolBackend.RunTurnWithTools(governedCtx, request, tools, toolHandler, boundedUpdateHandler)
+				result, runErr = toolBackend.RunTurnWithTools(runCtx, request, tools, toolHandler, boundedUpdateHandler)
 			} else {
-				result, runErr = backend.RunTurn(governedCtx, request, boundedUpdateHandler)
+				result, runErr = backend.RunTurn(runCtx, request, boundedUpdateHandler)
 			}
 		} else {
-			result, runErr = backend.RunTurn(governedCtx, request, boundedUpdateHandler)
+			result, runErr = backend.RunTurn(runCtx, request, boundedUpdateHandler)
 		}
-		runErr = preserveCancellation(governedCtx, runErr, "runner.agent_backend")
+		runErr = preserveCancellation(runCtx, runErr, "runner.agent_backend")
 		cancelTurn(nil)
 		memoryGovernorWG.Wait()
-		runErr = errors.Join(runErr, stopGovernor())
 		if cause := context.Cause(turnCtx); errors.Is(cause, ErrSessionMemoryCeilingExceeded) {
 			return result, errors.Join(cause, runErr)
 		}
@@ -6640,17 +6636,4 @@ func prepareAgentProcessRequest(ctx context.Context, process AgentProcessRequest
 	process.TempDir = tempDir
 	process.Environment = env
 	return process, cleanup, nil
-}
-
-func startWorkerGitHubGovernor(ctx context.Context, policy workergithub.Policy, onUpdate AgentUpdateHandler) (context.Context, func() error, error) {
-	var onRateLimits func(*telemetry.RateLimits) error
-	if onUpdate != nil {
-		onRateLimits = func(rateLimits *telemetry.RateLimits) error {
-			return onUpdate(AgentUpdate{
-				Type:       AgentUpdateRateLimits,
-				RateLimits: rateLimits,
-			})
-		}
-	}
-	return workergithub.StartGovernor(ctx, policy, onRateLimits)
 }
