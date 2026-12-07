@@ -1508,7 +1508,7 @@ describe("Sprite setup and attention commands", () => {
     expect(within(alphaActions).getByText("gh auth login --hostname github.com --git-protocol https")).toBeTruthy();
     expect(within(alphaActions).getByText("gh auth setup-git")).toBeTruthy();
     expect(within(alphaActions).getByTestId("sprite-commit-signing-guidance")).toBeTruthy();
-    expect(within(alphaActions).getByRole("link", { name: "Commit signing setup guide" }).getAttribute("href")).toBe("https://github.com/digitaldrywood/detent/blob/main/docs/sprite-runners.md#commit-signing");
+    expect(within(alphaActions).getByRole("link", { name: "Commit signing setup (#2001)" }).getAttribute("href")).toBe("https://github.com/digitaldrywood/detent/blob/main/docs/sprite-runners.md#commit-signing");
     expect(alphaActions.textContent).not.toContain("SPRITE_ORG");
 
     fireEvent.click(within(cards[1]!).getByRole("button", { name: "Needs attention commands for sprite-beta" }));
@@ -1557,8 +1557,12 @@ describe("Sprite setup and attention commands", () => {
     expect(signingActions.queryByText("codex login --device-auth")).toBeNull();
     expect(signingActions.queryByText("gh auth login --hostname github.com --git-protocol https")).toBeNull();
     expect(signingActions.queryByText("gh auth setup-git")).toBeNull();
-    expect(signingActions.getByTestId("sprite-commit-signing-guidance")).toBeTruthy();
-    expect(signingActions.getByRole("link", { name: "Commit signing setup guide" }).getAttribute("href")).toBe("https://github.com/digitaldrywood/detent/blob/main/docs/sprite-runners.md#commit-signing");
+    const signingGuidance = signingActions.getByTestId("sprite-commit-signing-guidance");
+    expect(signingGuidance.textContent).toContain("#2001");
+    expect(signingGuidance.textContent).toContain("not yet available");
+    expect(signingGuidance.textContent).not.toContain("ssh-keygen");
+    expect(signingGuidance.textContent).not.toContain("gh ssh-key add");
+    expect(signingActions.getByRole("link", { name: "Commit signing setup (#2001)" }).getAttribute("href")).toBe("https://github.com/digitaldrywood/detent/blob/main/docs/sprite-runners.md#commit-signing");
 
     // Missing executable vs missing credentials distinction.
     const missingCli = {

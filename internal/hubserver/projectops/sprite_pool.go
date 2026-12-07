@@ -787,8 +787,21 @@ func spriteLoginSteps(checks runnerauth.LocalChecks, observed bool, runner runne
 			}
 		}
 		if len(steps) == 0 && observed {
-			for _, kind := range checks.ProviderKinds {
-				appendProviderCommand(spriteProviderLoginCommand(kind))
+			if len(checks.BackendSignIn) > 0 {
+				for _, result := range checks.BackendSignIn {
+					if result.Status != runnerauth.BackendSignInFailed {
+						continue
+					}
+					if result.Kind == "antigravity" {
+						appendProviderCommand(runnerauth.AntigravityLoginCommand(result.Home))
+						continue
+					}
+					appendProviderCommand(spriteProviderLoginCommand(result.Kind))
+				}
+			} else {
+				for _, kind := range checks.ProviderKinds {
+					appendProviderCommand(spriteProviderLoginCommand(kind))
+				}
 			}
 		}
 		if len(steps) == 0 && !observed {

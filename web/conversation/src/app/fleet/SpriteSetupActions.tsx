@@ -186,18 +186,18 @@ export function SpriteSetupActions({
         {plan.needsCommitSigning ? (
           <div data-testid="sprite-commit-signing-guidance" className="space-y-1.5 rounded-md border border-warning/30 bg-warning/8 p-2.5">
             <p className="font-medium text-foreground">Commit signing unavailable</p>
+            {plan.commitSigningHint ? (
+              <p className="text-muted-foreground">{plan.commitSigningHint}</p>
+            ) : null}
             <p className="text-muted-foreground">
-              {plan.commitSigningHint || "Configure a per-runner Git author and an SSH or GPG signing key usable without pinentry inside this Sprite, then restart detent-runner."}
-            </p>
-            <p className="text-muted-foreground">
-              Keep one signing identity per runner; never copy host private keys.{" "}
+              Managed per-Sprite signing key setup and retirement cleanup are tracked by #2001 and are not yet available as a managed setup command. Keep one signing identity per runner; never copy host private keys.{" "}
               <a
                 className="text-primary underline underline-offset-2"
                 href={SPRITE_SIGNING_GUIDE_URL}
                 rel="noreferrer"
                 target="_blank"
               >
-                Commit signing setup guide
+                Commit signing setup (#2001)
               </a>
             </p>
           </div>
