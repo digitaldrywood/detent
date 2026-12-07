@@ -11,9 +11,6 @@
       "files": 60,
       "loc": 11969
     },
-    "github.com/digitaldrywood/detent/internal/hubclient/api": {
-      "files": 48
-    },
     "github.com/digitaldrywood/detent/internal/hubserver": {
       "files": 247,
       "loc": 48934,

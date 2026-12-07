@@ -1,4 +1,4 @@
-package api
+package validationclient
 
 import (
 	"bytes"
@@ -13,19 +13,20 @@ import (
 	"net/url"
 	"reflect"
 
+	"github.com/digitaldrywood/detent/internal/hubclient/api"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/releaseaudit"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-type releaseAuditRecords struct{ client *NativeClient }
+type releaseAuditRecords struct{ client *api.NativeClient }
 
-func (c *NativeClient) ReleaseAuditRecords() releaseaudit.Records {
-	return &releaseAuditRecords{client: c}
+func (c *Client) ReleaseAuditRecords() releaseaudit.Records {
+	return &releaseAuditRecords{client: c.native}
 }
 
 func (r *releaseAuditRecords) Publish(ctx context.Context, snapshot releaseaudit.Snapshot) error {
-	if snapshot.Identity.ProjectID != string(r.client.project) {
+	if snapshot.Identity.ProjectID != string(r.client.ProjectID()) {
 		return errors.New("release audit publication belongs to another project")
 	}
 	raw, checkpoint, err := releaseaudit.SnapshotBytes(snapshot)
@@ -33,7 +34,7 @@ func (r *releaseAuditRecords) Publish(ctx context.Context, snapshot releaseaudit
 		return err
 	}
 	var previous releaseaudit.Checkpoint
-	readErr := r.client.client.request(ctx, http.MethodGet, r.client.base()+"/release-audits/"+checkpoint.ID, nil, &previous)
+	readErr := r.client.Transport().Request(ctx, http.MethodGet, r.client.Scope()+"/release-audits/"+checkpoint.ID, nil, &previous)
 	if readErr == nil {
 		checkpoint.Parts = previous.Parts
 		if !previous.Valid() || !reflect.DeepEqual(previous, checkpoint) {
@@ -41,7 +42,7 @@ func (r *releaseAuditRecords) Publish(ctx context.Context, snapshot releaseaudit
 		}
 		return nil
 	}
-	var apiError *APIError
+	var apiError *api.APIError
 	if !errors.As(readErr, &apiError) || apiError.Status != http.StatusNotFound {
 		return readErr
 	}
@@ -68,7 +69,7 @@ func (r *releaseAuditRecords) Publish(ctx context.Context, snapshot releaseaudit
 		releaseaudit.Checkpoint
 	}{Mutation: tracker.Mutation{IdempotencyKey: "release-audit-" + checkpoint.ID}, Checkpoint: checkpoint}
 	var retained releaseaudit.Checkpoint
-	if err := r.client.client.request(ctx, http.MethodPost, r.client.base()+"/release-audits", request, &retained); err != nil {
+	if err := r.client.Transport().Request(ctx, http.MethodPost, r.client.Scope()+"/release-audits", request, &retained); err != nil {
 		return err
 	}
 	if !reflect.DeepEqual(retained, checkpoint) {
@@ -78,14 +79,14 @@ func (r *releaseAuditRecords) Publish(ctx context.Context, snapshot releaseaudit
 }
 
 func (r *releaseAuditRecords) Load(ctx context.Context, project string) ([]releaseaudit.Snapshot, error) {
-	if project != string(r.client.project) {
+	if project != string(r.client.ProjectID()) {
 		return nil, errors.New("release audit history belongs to another project")
 	}
 	var snapshots []releaseaudit.Snapshot
 	cursor := ""
 	for {
 		var page releaseaudit.CheckpointPage
-		if err := r.client.client.request(ctx, http.MethodGet, r.client.base()+"/release-audits?cursor="+url.QueryEscape(cursor), nil, &page); err != nil {
+		if err := r.client.Transport().Request(ctx, http.MethodGet, r.client.Scope()+"/release-audits?cursor="+url.QueryEscape(cursor), nil, &page); err != nil {
 			return nil, err
 		}
 		if page.Items == nil {
@@ -97,7 +98,7 @@ func (r *releaseAuditRecords) Load(ctx context.Context, project string) ([]relea
 			}
 			var raw bytes.Buffer
 			for _, part := range checkpoint.Parts {
-				result, err := r.client.readAgentAttachment(ctx, operatortool.ReadAttachment, operatortool.AttachmentOperationArguments{ProjectID: project, AttachmentID: part.AttachmentID, Offset: 0, Length: part.Bytes})
+				result, err := r.client.ReadAgentAttachment(ctx, operatortool.ReadAttachment, operatortool.AttachmentOperationArguments{ProjectID: project, AttachmentID: part.AttachmentID, Offset: 0, Length: part.Bytes})
 				if err != nil {
 					return nil, err
 				}

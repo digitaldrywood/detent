@@ -11,6 +11,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/digitaldrywood/detent/internal/gotestreceipt"
+	"github.com/digitaldrywood/detent/internal/hubclient/api/validationclient"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	commandshell "github.com/digitaldrywood/detent/internal/shell"
 )
@@ -37,7 +38,7 @@ func newValidateCommand(lookup func(string) string, httpClient *http.Client, ins
 				return fmt.Errorf("resolve validation directory: %w", err)
 			}
 			ctx := cmd.Context()
-			session, err := gotestreceipt.Start(ctx, native.GoTestReceipts(), nil, os.TempDir(), root)
+			session, err := gotestreceipt.Start(ctx, validationclient.New(native).GoTestReceipts(), nil, os.TempDir(), root)
 			if err != nil {
 				return err
 			}

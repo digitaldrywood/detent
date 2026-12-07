@@ -1,4 +1,4 @@
-package api
+package operatorclient
 
 import (
 	"io"
@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/hubclient/api"
+	"github.com/digitaldrywood/detent/internal/hubclient/internal/testsupport"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 )
 
@@ -20,7 +22,7 @@ func TestActivityReadContract(t *testing.T) {
 		{name: "filtered", request: operatortool.ActivityRequest{ProjectID: "prj_fixture", RunnerID: "runner/fixture", Limit: 2, From: "2026-10-01T00:00:00Z", To: "2026-10-02T00:00:00Z"}, query: "from=2026-10-01T00%3A00%3A00Z&limit=2&project_id=prj_fixture&runner_id=runner%2Ffixture&to=2026-10-02T00%3A00%3A00Z"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			client, err := New(Config{URL: "https://hub.example.test", TokenSource: func() string { return "test" }, HTTPClient: &http.Client{Transport: executionRoundTrip(func(r *http.Request) (*http.Response, error) {
+			client, err := api.New(api.Config{URL: "https://hub.example.test", TokenSource: func() string { return "test" }, HTTPClient: &http.Client{Transport: testsupport.RoundTrip(func(r *http.Request) (*http.Response, error) {
 				if r.Method != http.MethodGet || r.URL.Path != "/api/v2/organizations/org_fixture/activity" || r.URL.RawQuery != tt.query {
 					t.Fatalf("request=%s %s", r.Method, r.URL)
 				}
@@ -29,7 +31,7 @@ func TestActivityReadContract(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, err := client.Activity(t.Context(), "org_fixture", tt.request)
+			got, err := New(client).Activity(t.Context(), "org_fixture", tt.request)
 			if err != nil {
 				t.Fatal(err)
 			}

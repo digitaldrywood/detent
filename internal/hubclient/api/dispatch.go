@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/hostmetrics"
+	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -20,6 +21,11 @@ func (c *Client) Request(ctx context.Context, method, path string, input, output
 }
 func (c *Client) RequestWithHeaders(ctx context.Context, method, path string, headers http.Header, input, output any) error {
 	return c.requestWithHeaders(ctx, method, path, headers, input, output)
+}
+func (c *Client) RequestWithResponseHeaders(ctx context.Context, method, path string, input, output any) (http.Header, error) {
+	response := responseWithHeaders{value: output}
+	err := c.request(ctx, method, path, input, &response)
+	return response.header, err
 }
 
 func (c *Client) Enrolled() bool { return c.runner != nil }
@@ -160,4 +166,7 @@ func (c *NativeClient) RenewCapacity(ctx context.Context, lease tracker.NativeLe
 }
 func (c *NativeClient) ReleaseAttempt(ctx context.Context, lease tracker.NativeLease, reason string, cancelAttempt bool) error {
 	return c.release(ctx, lease, reason, cancelAttempt, nil)
+}
+func (c *NativeClient) ReadAgentAttachment(ctx context.Context, name string, input operatortool.AttachmentOperationArguments) (any, error) {
+	return c.readAgentAttachment(ctx, name, input)
 }

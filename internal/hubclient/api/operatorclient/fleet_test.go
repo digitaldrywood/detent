@@ -1,4 +1,4 @@
-package api
+package operatorclient
 
 import (
 	"encoding/json"
@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/digitaldrywood/detent/internal/hubclient/api"
+	"github.com/digitaldrywood/detent/internal/hubclient/internal/testsupport"
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -21,7 +23,7 @@ func TestFleetPaginationRejectsIncompleteResults(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := 0
-			client, err := New(Config{URL: "http://hub.test", TokenSource: func() string { return "example" }, HTTPClient: providerHandlerClient(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			client, err := api.New(api.Config{URL: "http://hub.test", TokenSource: func() string { return "example" }, HTTPClient: testsupport.HandlerClient(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if strings.HasSuffix(r.URL.Path, "/policy") {
 					if err := json.NewEncoder(w).Encode(policy.Approval{Policy: policy.Descriptor{ID: "approved"}}); err != nil {
 						t.Error(err)
