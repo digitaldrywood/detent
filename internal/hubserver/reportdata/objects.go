@@ -11,7 +11,7 @@ func ReadObjects[T, R any](records []T, read func(T) (R, error)) ([]R, []error) 
 	}
 	close(jobs)
 	var workers sync.WaitGroup
-	for range min(16, len(records)) {
+	for range min(8, len(records)) {
 		workers.Go(func() {
 			for index := range jobs {
 				values[index], errs[index] = read(records[index])

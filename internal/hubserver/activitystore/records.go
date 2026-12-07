@@ -37,6 +37,7 @@ type Attempt struct {
 	DurationRole                                          string
 	DurationSeconds                                       float64
 	DurationComplete                                      bool
+	SkippedForObjectBudget                                bool
 	Event                                                 *eventstore.Event
 }
 

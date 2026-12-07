@@ -66,7 +66,7 @@ func (s *Service) Read(ctx context.Context, caller Caller, request operatortool.
 	runs := map[string]tracker.NativeRunData{}
 	for index, value := range values {
 		if err := failures[index]; err != nil {
-			if errors.Is(err, fs.ErrNotExist) || errors.Is(err, artifact.ErrMissing) {
+			if errors.Is(err, fs.ErrNotExist) || errors.Is(err, artifact.ErrMissing) || errors.Is(err, artifact.ErrIntegrity) {
 				out.IssuesPartial = true
 				continue
 			}
@@ -97,7 +97,7 @@ func (s *Service) Read(ctx context.Context, caller Caller, request operatortool.
 	}
 	for _, fact := range snapshot.Attempts {
 		run, hydrated := runs[fact.ID]
-		dbTimed := !hydrated && !fact.Live && fact.DurationComplete && fact.Event == nil
+		dbTimed := !hydrated && !fact.Live && fact.DurationComplete && fact.SkippedForObjectBudget
 		missingAttemptTiming[fact.IssueID] = missingAttemptTiming[fact.IssueID] || (!hydrated && !dbTimed)
 		role := fact.Role
 		if role == "" {
@@ -143,15 +143,11 @@ func (s *Service) Read(ctx context.Context, caller Caller, request operatortool.
 			row.PullRequestURL = issue.PublicationURL
 		}
 		if dbTimed {
-			start := fact.StartedAt
-			if !start.IsZero() && !start.After(now) {
-				row.StageStartedAt = &start
-			}
 			if fact.DurationSeconds > 0 {
 				seconds := fact.DurationSeconds
 				row.StageDurationSeconds = &seconds
 			}
-			if row.Stage == "" || row.StageStartedAt == nil || row.StageDurationSeconds == nil {
+			if row.Stage == "" || row.StageDurationSeconds == nil {
 				row.Partial = true
 			}
 		} else {

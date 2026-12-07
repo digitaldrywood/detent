@@ -221,11 +221,10 @@ func (s *session) ActivitySnapshot(ctx context.Context, filter activitystore.Fil
 		return cmp.Or(b.StartedAt.Compare(a.StartedAt), cmp.Compare(a.ID, b.ID))
 	})
 	attemptIDs := []string{}
-	for _, a := range out.Attempts {
-		if len(attemptIDs) >= activitystore.ObjectLimit {
-			break
-		}
-		if !a.Live && a.DurationComplete && a.RunnerID != "" && !a.Selected {
+	for i := range out.Attempts {
+		a := &out.Attempts[i]
+		if len(attemptIDs) >= activitystore.ObjectLimit || (!a.Live && a.DurationComplete && a.RunnerID != "" && !a.Selected) {
+			a.SkippedForObjectBudget = true
 			continue
 		}
 		attemptIDs = append(attemptIDs, a.ID)

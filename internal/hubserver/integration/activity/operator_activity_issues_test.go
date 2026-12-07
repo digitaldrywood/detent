@@ -1,6 +1,7 @@
 package activity_test
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/agentidentity"
 	"github.com/digitaldrywood/detent/internal/apikey"
+	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/activitystore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
@@ -547,9 +549,80 @@ func TestActivityObjectLimitUsesProjectedTiming(t *testing.T) {
 			t.Fatalf("finished issue beyond ObjectLimit lost projected timing: %+v", issue)
 		}
 	}
+	projectedFinishedCount := 0
 	for _, attempt := range report.Finished {
 		if attempt.Partial || attempt.Stage != "code" || attempt.StageDurationSeconds == nil || *attempt.StageDurationSeconds != 60 {
 			t.Fatalf("finished attempt beyond ObjectLimit lost projected timing: %+v", attempt)
 		}
+		if attempt.StageStartedAt == nil {
+			projectedFinishedCount++
+		}
 	}
+	if projectedFinishedCount != finishedCount+liveCount-activitystore.ObjectLimit {
+		t.Fatalf("projected finished attempts without fabricated StageStartedAt = %d, want %d", projectedFinishedCount, finishedCount+liveCount-activitystore.ObjectLimit)
+	}
+
+	t.Run("corrupt run detail marks partial without 500", func(t *testing.T) {
+		details := f.service.runDetailStore().(*memoryRunDetails)
+		details.mu.Lock()
+		prev := details.beforeRead
+		details.beforeRead = func(context.Context) error { return artifact.ErrIntegrity }
+		details.mu.Unlock()
+		t.Cleanup(func() {
+			details.mu.Lock()
+			details.beforeRead = prev
+			details.mu.Unlock()
+		})
+		resp := f.page(t, "owner", "/api/v2/organizations/"+string(f.organization)+"/activity?limit=100")
+		requireNativeStatus(t, resp, http.StatusOK)
+		var degraded operatortool.ActivityReport
+		decodeHubResponse(t, resp, &degraded)
+		if !degraded.IssuesPartial {
+			t.Fatalf("corrupt run detail did not mark issues_partial: %+v", degraded)
+		}
+	})
+
+	t.Run("future-dated run event is not treated as object-budget skip", func(t *testing.T) {
+		isolated := newActivityPostgresFixture(t, "org_future_event_not_budget_skip")
+		issue := isolated.issue(t, isolated.project, "Future event item")
+		finishedAt := isolated.now.Add(-time.Minute)
+		startedAt := finishedAt.Add(-time.Minute)
+		runtime := &tracker.NativeRuntimeObservation{
+			Phase:    "implement",
+			Identity: agentidentity.Configured("codex", "codex", "", "code", "a", "openai", "high", "", startedAt),
+			Phases:   []tracker.NativePhase{{Name: "implement", StartedAt: startedAt, FinishedAt: finishedAt}},
+		}
+		stored := isolated.storeAttempt(t, issue, "future_event_attempt", "succeeded", startedAt, finishedAt, runtime, false)
+		raw, err := json.Marshal(tracker.CollaborationEvent{
+			ID:             "event_future_event_attempt",
+			OrganizationID: isolated.organization,
+			ProjectID:      issue.ProjectID,
+			AggregateID:    issue.NativeID,
+			Type:           "run.finished",
+			SchemaVersion:  1,
+			Actor:          tracker.Actor{Kind: "machine", PrincipalID: "machine_browser_preview"},
+			RecordedAt:     isolated.now.Add(time.Hour),
+			Data:           tracker.CollaborationData{Run: &stored.data},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		futureEvent, err := eventstore.NewContent(isolated.service.runDetailStore()).PrepareEvent(t.Context(), isolated.organization, raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := isolated.repository.WriteTenant(t.Context(), isolated.organization, corestore.Serving, func(w tenantstore.Writer) error {
+			_, err := w.AppendEvent(t.Context(), futureEvent)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		resp := isolated.page(t, "owner", "/api/v2/organizations/"+string(isolated.organization)+"/activity?limit=100")
+		requireNativeStatus(t, resp, http.StatusOK)
+		var got operatortool.ActivityReport
+		decodeHubResponse(t, resp, &got)
+		if len(got.Finished) != 1 || !got.Finished[0].Partial || !got.Partial {
+			t.Fatalf("future-dated run event treated as complete via DB projection: %+v", got)
+		}
+	})
 }

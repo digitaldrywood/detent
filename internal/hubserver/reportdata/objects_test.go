@@ -6,9 +6,12 @@ import (
 	"testing"
 )
 
-func TestReadObjectsRunsSixteenWorkersConcurrently(t *testing.T) {
+func TestReadObjectsBoundsConcurrencyToEight(t *testing.T) {
 	t.Parallel()
-	const count = 16
+	const (
+		capLimit = 8
+		count    = 24
+	)
 	records := make([]int, count)
 	for i := range records {
 		records[i] = i
@@ -17,14 +20,28 @@ func TestReadObjectsRunsSixteenWorkersConcurrently(t *testing.T) {
 	var closeOnce sync.Once
 	t.Cleanup(func() { closeOnce.Do(func() { close(release) }) })
 
-	var active atomic.Int32
+	var active, maxActive atomic.Int32
 	values, errs := ReadObjects(records, func(n int) (int, error) {
-		if active.Add(1) == count {
+		cur := active.Add(1)
+		for {
+			prev := maxActive.Load()
+			if cur <= prev || maxActive.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		if cur >= capLimit {
 			closeOnce.Do(func() { close(release) })
 		}
-		<-release
+		select {
+		case <-release:
+		case <-t.Context().Done():
+		}
+		active.Add(-1)
 		return n * 2, nil
 	})
+	if got := maxActive.Load(); got <= 1 || got > capLimit {
+		t.Fatalf("max concurrent workers = %d, want in (1, %d]", got, capLimit)
+	}
 	for i := range records {
 		if errs[i] != nil {
 			t.Fatalf("record %d error = %v", i, errs[i])
