@@ -182,7 +182,7 @@ func TestServiceLogRetentionFiniteDefaults(t *testing.T) {
 
 func TestServiceLogRetentionSnapshotFailurePreservesOutput(t *testing.T) {
 	t.Parallel()
-	for _, scenario := range []string{"backup path", "symlink backup 1", "symlink backup 2", "hard link backup 1", "hard link backup 2", "copy", "close"} {
+	for _, scenario := range []string{"backup path", "symlink backup 1", "symlink backup 2", "hard link backup 1", "hard link backup 2", "copy", "copy dense slots", "close"} {
 		t.Run(scenario, func(t *testing.T) {
 			dir := t.TempDir()
 			path := filepath.Join(dir, "service.err.log")
@@ -243,6 +243,20 @@ func TestServiceLogRetentionSnapshotFailurePreservesOutput(t *testing.T) {
 				if err := os.Link(foreign, rotatedLogPath(path, 2)); err != nil {
 					t.Fatal(err)
 				}
+			case "copy dense slots":
+				rotation.MaxBackups = 33
+				for index := 1; index <= rotation.MaxBackups; index++ {
+					if err := os.WriteFile(rotatedLogPath(path, index), []byte(fmt.Sprintf("b%02d", index)), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				copySnapshot = func(writer io.Writer, reader io.Reader) (int64, error) {
+					written, err := io.Copy(writer, io.LimitReader(reader, 2))
+					if err != nil {
+						return written, err
+					}
+					return written, io.ErrShortWrite
+				}
 			default:
 				for index, text := range []string{"newer", "older"} {
 					if err := os.WriteFile(rotatedLogPath(path, index+1), []byte(text), 0o600); err != nil {
@@ -289,6 +303,10 @@ func TestServiceLogRetentionSnapshotFailurePreservesOutput(t *testing.T) {
 					assertServiceLogText(t, rotatedLogPath(path, 1), "newer")
 					assertServiceLogText(t, rotatedLogPath(path, 2), "untouched")
 					assertServiceLogText(t, foreign, "untouched")
+				case "copy dense slots":
+					for index := 1; index <= rotation.MaxBackups; index++ {
+						assertServiceLogText(t, rotatedLogPath(path, index), fmt.Sprintf("b%02d", index))
+					}
 				default:
 					assertServiceLogText(t, path+".1", "newer")
 					assertServiceLogText(t, path+".2", "older")
@@ -310,6 +328,32 @@ func TestServiceLogRetentionSnapshotFailurePreservesOutput(t *testing.T) {
 				assertServiceLogText(t, path, "")
 				assertServiceLogText(t, path+".1", "able")
 				assertServiceLogText(t, path+".2", "ewer")
+				if _, err := stream.WriteString("continued"); err != nil {
+					t.Fatal(err)
+				}
+				assertServiceLogText(t, path, "continued")
+			}
+			if scenario == "copy dense slots" {
+				for range 4 {
+					if err := log.retain(rotation); err != nil {
+						t.Fatal(err)
+					}
+					active, err := os.ReadFile(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if len(active) == 0 {
+						break
+					}
+				}
+				assertServiceLogText(t, path, "")
+				assertServiceLogText(t, rotatedLogPath(path, 1), "able")
+				for index := 2; index <= rotation.MaxBackups; index++ {
+					assertServiceLogText(t, rotatedLogPath(path, index), fmt.Sprintf("b%02d", index-1))
+				}
+				if _, err := os.Lstat(rotatedLogPath(path, rotation.MaxBackups+1)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("unexpected backup %d after recovery: %v", rotation.MaxBackups+1, err)
+				}
 				if _, err := stream.WriteString("continued"); err != nil {
 					t.Fatal(err)
 				}
@@ -1755,6 +1799,102 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 				if withActiveRotate {
 					assertServiceLogText(t, backup1, "ACTIVE-ROTATE-16")
 					assertServiceLogText(t, errPath, "")
+				}
+			})
+		}
+	})
+
+	t.Run("dense slot replaced before eviction", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name       string
+			maxBackups int
+			acrossPass bool
+		}{
+			{name: "same pass eviction", maxBackups: 33},
+			{name: "next pass eviction", maxBackups: serviceLogExcessBackupPassLimit, acrossPass: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				root := t.TempDir()
+				configPath := filepath.Join(root, "global.yaml")
+				_, errPath := service.LogPaths(service.Config{ConfigPath: configPath})
+				stream := openServiceLogFixture(t, errPath)
+				defer stream.Close()
+
+				for i := 1; i <= tc.maxBackups; i++ {
+					body := fmt.Sprintf("slot-%03d", i)
+					if err := os.WriteFile(rotatedLogPath(errPath, i), []byte(body), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				activeBody := strings.Repeat("a", 32) + "ACTIVE-EVICT-016"
+				if _, err := stream.WriteString(activeBody); err != nil {
+					t.Fatal(err)
+				}
+
+				targetSlot := rotatedLogPath(errPath, tc.maxBackups)
+				targetBase := filepath.Base(targetSlot)
+				renamed := filepath.Join(filepath.Dir(errPath), "renamed-evict-slot.log")
+				originalBody := fmt.Sprintf("slot-%03d", tc.maxBackups)
+				replacementBody := "replacement-slot"
+
+				probeCounts := map[string]int{}
+				replaced := false
+				replaceTarget := func() {
+					replaced = true
+					if err := os.Rename(targetSlot, renamed); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(targetSlot, []byte(replacementBody), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				log := serviceLog{
+					path:   errPath,
+					stream: stream,
+				}
+				if !tc.acrossPass {
+					log.onBackupProbe = func(probed string) {
+						probeCounts[probed]++
+						if replaced || probed != targetBase || probeCounts[probed] < 3 {
+							return
+						}
+						replaceTarget()
+					}
+				}
+				defer func() {
+					if err := log.close(); err != nil {
+						t.Fatalf("close serviceLog: %v", err)
+					}
+				}()
+
+				rotation := logRotation{MaxSizeBytes: 16, MaxBackups: tc.maxBackups}
+				if err := log.retain(rotation); err != nil {
+					t.Fatalf("first retain() error = %v", err)
+				}
+				if tc.acrossPass {
+					assertServiceLogText(t, errPath, activeBody)
+					assertServiceLogText(t, targetSlot, originalBody)
+					replaceTarget()
+					if err := log.retain(rotation); err != nil {
+						t.Fatalf("second retain() error = %v", err)
+					}
+				}
+				if !replaced {
+					t.Fatalf("expected replacement hook to fire for %s (probes: %v)", targetBase, probeCounts)
+				}
+				assertServiceLogText(t, errPath, activeBody)
+				assertServiceLogText(t, targetSlot, replacementBody)
+				assertServiceLogText(t, renamed, originalBody)
+				for i := 1; i < tc.maxBackups; i++ {
+					assertServiceLogText(t, rotatedLogPath(errPath, i), fmt.Sprintf("slot-%03d", i))
+				}
+				entries, err := os.ReadDir(filepath.Dir(errPath))
+				wantEntries := tc.maxBackups + 2
+				if err != nil || len(entries) != wantEntries {
+					t.Fatalf("files after replaced eviction = %v, %v; want %d files", entries, err, wantEntries)
 				}
 			})
 		}
