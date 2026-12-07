@@ -23,7 +23,7 @@ import (
 
 func TestAuditDispositionRecoversRecordedBlockedLane(t *testing.T) {
 	t.Run("resume in one tenant", testResumeClearedAuditAcrossTenants)
-	for _, name := range []string{"partial and final clearance", "receipt replay", "concurrent operator stop", "newer version"} {
+	for _, name := range []string{"partial and final clearance", "receipt replay", "concurrent operator stop", "newer version", "independent question"} {
 		t.Run(name, func(t *testing.T) {
 			f := newDispatchGuardFixture(t)
 			configureHubOwnedBlockedRecovery(t, f)
@@ -34,6 +34,12 @@ func TestAuditDispositionRecoversRecordedBlockedLane(t *testing.T) {
 			run, key := blockedAuditRun(f)
 			change, version, review := blockOnAuditReview(t, f, run)
 			itemPath := f.base + "/work-items/" + string(prior.WorkItemID)
+			mutation := tracker.Mutation{LeaseID: f.lease.ID, FencingToken: f.lease.FencingToken}
+			if name == "independent question" {
+				mutation.IdempotencyKey = "product-question"
+				question := tracker.CreateComment{Mutation: mutation, Body: workpad.BlockedDetail("", "Choose the default visibility.")}
+				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, itemPath+"/comments", f.worker, question), http.StatusOK)
+			}
 			f.release(t)
 			blocked := f.reload(t)
 			if blocked.State != "Blocked" {
@@ -125,8 +131,18 @@ func testResumeClearedAuditAcrossTenants(t *testing.T) {
 	}
 	command := securityaudit.DispositionCommand{RequestID: "clear-audit", Key: key, FindingID: run.Findings[0].ID, Confirm: true, Evidence: "The focused route test exercised the guard."}
 	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/security-audits/dispositions", testHubAdminToken, command), http.StatusOK)
+	if got := f.reload(t); got.State != "Blocked" || got.Revision != blocked.Revision {
+		t.Fatalf("disposition crossed the page bound: %s at revision %d", got.State, got.Revision)
+	}
+	f.runner.reportCapacity(t)
+	claim := hubOwnedRecoveryClaim(f, "resume-cleared-audit")
+	claim.WorkItemID = blocked.WorkItemID
+	claimed := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", f.worker, claim)
+	if claimed.Code != http.StatusOK {
+		t.Fatalf("next recovery claim status = %d, want 200: %s", claimed.Code, claimed.Body.String())
+	}
 	if got := f.reload(t); got.State != prior.State || got.Revision != blocked.Revision+1 {
-		t.Fatalf("disposition left cleared item in %s at revision %d", got.State, got.Revision)
+		t.Fatalf("next claim left cleared item in %s at revision %d", got.State, got.Revision)
 	}
 	if got := other.reload(t); got.State != "Blocked" || got.Revision != otherBlocked.Revision {
 		t.Fatalf("other tenant moved to %s at revision %d", got.State, got.Revision)
@@ -414,6 +430,26 @@ func TestHubOwnedBlockedRecoveryR2ProviderClaim(t *testing.T) {
 		t.Fatalf("claim and replay left %s at revision %d", after.State, after.Revision)
 	}
 }
+func TestHubOwnedBlockedRecoveryR2PostedProductQuestion(t *testing.T) {
+	f := newDispatchGuardFixture(t)
+	configureHubOwnedBlockedRecovery(t, f)
+	current := f.reload(t)
+	path := f.base + "/work-items/" + string(current.WorkItemID)
+	move := tracker.Transition{Mutation: tracker.Mutation{IdempotencyKey: "review-block", LeaseID: f.lease.ID, FencingToken: f.lease.FencingToken}, ExpectedRevision: current.Revision, State: "Blocked", Reason: "worker_progress"}
+	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/workflow", f.worker, move), http.StatusOK)
+	body := "```detent-status\nschema: 1\nstatus: blocked\nblockers:\n  - owner: human\n    reason: Product approval\nhuman_action: Choose the default visibility.\n```"
+	question := tracker.CreateComment{Mutation: tracker.Mutation{IdempotencyKey: "review-question", LeaseID: f.lease.ID, FencingToken: f.lease.FencingToken}, Body: body}
+	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/comments", f.worker, question), http.StatusOK)
+	f.failure = &tracker.NativeTerminalFailure{ErrorClass: tracker.WorkspaceSharedMemoryExhausted, Stage: "workspace_preparation", Source: "runner", Coverage: "complete", ObservedAt: f.now, Summary: "Example setup failed"}
+	f.succeed(t, &tracker.NativeDisposition{Status: "blocked", HumanAction: true})
+	blocked := f.reload(t)
+	claim := hubOwnedRecoveryClaim(f, "review-comment")
+	claim.WorkItemID = blocked.WorkItemID
+	resp := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", f.worker, claim)
+	if got := f.reload(t); got.State != "Blocked" || resp.Code == http.StatusOK {
+		t.Errorf("explicit posted product question released, claim HTTP %d state %s", resp.Code, got.State)
+	}
+}
 func TestHubOwnedBlockedRecoveryR2NondispatchablePrior(t *testing.T) {
 	f := newDispatchGuardFixture(t)
 	configureHubOwnedBlockedRecovery(t, f)
@@ -485,3 +521,51 @@ func TestHubOwnedBlockedRecoveryR2PreservesInterruptedStop(t *testing.T) {
 	}
 }
 
+func TestHubOwnedBlockedRecoveryResumesCommentEvidence(t *testing.T) {
+	f := newDispatchGuardFixture(t)
+	configureHubOwnedBlockedRecovery(t, f)
+	f.finish(t, &tracker.NativeDisposition{Status: workpad.StatusBlocked, ReasonCode: "instance_limitation"})
+	path := f.base + "/work-items/" + string(f.issue.WorkItemID)
+	var first tracker.NativeComment
+	for i := range 401 {
+		if i > 0 && i%75 == 0 {
+			f.advance(time.Minute)
+		}
+		request := tracker.CreateComment{Mutation: tracker.Mutation{IdempotencyKey: fmt.Sprintf("progress-%d", i), LeaseID: f.lease.ID, FencingToken: f.lease.FencingToken}, Body: "Machine diagnostic."}
+		response := performHubAPIRequest(t, f.service, http.MethodPost, path+"/comments", f.worker, request)
+		requireNativeStatus(t, response, http.StatusOK)
+		if i == 0 {
+			decodeHubResponse(t, response, &first)
+		}
+	}
+	reportRunnerCapacity(t, f.service, f.base, f.worker, f.runner.binding.MachineID, f.runner.redemption.DisplayName, f.runner.redemption.BackendIsolation, f.runner.redemption.Capacity)
+	f.release(t)
+	blocked := seedHubOwnedBlockedRecovery(t, f.nativeFixture, f.reload(t), tracker.Actor{Kind: "runner", PrincipalID: f.runner.binding.RunnerID})
+	response := performHubAPIRequest(t, f.service, http.MethodGet, path+"?view=recovery", f.worker, nil)
+	requireNativeStatus(t, response, http.StatusOK)
+	claim := hubOwnedRecoveryClaim(f, "resume-comment-evidence")
+	claim.WorkItemID = blocked.WorkItemID
+	response = performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", f.worker, claim)
+	requireNativeStatus(t, response, http.StatusConflict)
+	if got := f.reload(t); got.State != "Blocked" || got.Revision != blocked.Revision {
+		t.Fatalf("partial evidence moved the item to %s revision %d", got.State, got.Revision)
+	}
+	edit := tracker.UpdateComment{Mutation: tracker.Mutation{IdempotencyKey: "question-in-examined-page"}, ExpectedRevision: first.Revision, Body: "```detent-status\nschema: 1\nstatus: blocked\nblockers:\n  - owner: human\n    reason: Product approval\nhuman_action: Choose the default visibility.\n```"}
+	response = performHubAPIRequest(t, f.service, http.MethodPatch, path+"/comments/"+first.ID, f.token, edit)
+	requireNativeStatus(t, response, http.StatusOK)
+	response = performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", f.worker, claim)
+	requireNativeStatus(t, response, http.StatusConflict)
+	if got := f.reload(t); got.State != "Blocked" || got.Revision != blocked.Revision {
+		t.Fatalf("claim crossed a question in the examined page: %+v", got)
+	}
+	edit.IdempotencyKey, edit.ExpectedRevision, edit.Body = "answered-question", first.Revision+1, "Use private visibility."
+	response = performHubAPIRequest(t, f.service, http.MethodPatch, path+"/comments/"+first.ID, f.token, edit)
+	requireNativeStatus(t, response, http.StatusOK)
+	response = performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", f.worker, claim)
+	requireNativeStatus(t, response, http.StatusOK)
+	var lease tracker.NativeLease
+	decodeHubResponse(t, response, &lease)
+	if got := f.reload(t); lease.WorkItemID != blocked.WorkItemID || got.Revision != blocked.Revision+1 || got.State != "Todo" {
+		t.Fatalf("resumed claim returned lease %+v with item %s at revision %d", lease, got.State, got.Revision)
+	}
+}

@@ -200,8 +200,19 @@ func (o *Orchestrator) recoverBlockedIssue(
 		return false
 	}
 	issue = issue.WithNativeWorkpadAuthority()
-	if o.currentBlockedOperatorStop(ctx, state, issue) || explicitHumanAction(issue) != "" || o.currentBlockedHumanIntent(ctx, state, issue) {
+	if o.currentBlockedOperatorStop(ctx, state, issue) || explicitHumanAction(issue) != "" {
 		return false
+	}
+	if o.currentBlockedHumanIntent(ctx, state, issue) {
+		parkedAt, found := o.currentBlockedRecoveryParkedAt(ctx, state, issue)
+		if !found {
+			return false
+		}
+		evidence := clearedHumanActionEvidence(issue, parkedAt, now)
+		if evidence == nil {
+			return false
+		}
+		return o.applyRecordedBlockerRecovery(ctx, state, issue, nil, []telemetry.BlockerEvidence{*evidence}, now)
 	}
 	if hasRecordedDependencyBlocker(issue) && blockedRefsExplicitlyUnresolved(issue.BlockedBy, o.cfg.TerminalStates) {
 		return false
@@ -373,6 +384,38 @@ func (o *Orchestrator) currentBlockedHumanIntent(ctx context.Context, state *Sta
 		return true
 	}
 	return false
+}
+
+func (o *Orchestrator) currentBlockedRecoveryParkedAt(
+	ctx context.Context,
+	state *State,
+	issue connector.Issue,
+) (time.Time, bool) {
+	issueID := strings.TrimSpace(issue.ID)
+	if state != nil && issueID != "" {
+		if blocked, ok := state.Blocked[issueID]; ok &&
+			blocked.Recovery != nil &&
+			blockedEntryMatchesCurrent(issue, blocked.BlockedAt) &&
+			!blocked.BlockedAt.IsZero() {
+			return blocked.BlockedAt.UTC(), true
+		}
+	}
+	entry, ok := o.latestWorkflowLaneEntry(ctx, issue)
+	parkedAt := workflowLaneTransitionAt(entry.Event)
+	target := blockedStatusState
+	if issue.IssueContract != nil && issue.IssueContract.ReturnState != "" {
+		target = firstNonBlank(o.cfg.StopRunTargetState, blockedStatusState)
+	}
+	if ok &&
+		normalizeState(entry.Event.PhaseName) == normalizeState(target) &&
+		workflowLaneEntryMatchesCurrent(issue, entry.Event) &&
+		!parkedAt.IsZero() {
+		return parkedAt, true
+	}
+	if issue.StageUpdatedAt != nil && !issue.StageUpdatedAt.IsZero() {
+		return issue.StageUpdatedAt.UTC(), true
+	}
+	return time.Time{}, false
 }
 
 func BlockedRecoveryOperatorRemedy(issue connector.Issue, reason string) string {

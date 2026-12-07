@@ -19,6 +19,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/agentidentity"
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
+	"github.com/digitaldrywood/detent/internal/forgeavailability"
 	"github.com/digitaldrywood/detent/internal/runtimeoutput"
 	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/workspace"
@@ -81,6 +82,24 @@ func TestRunAgentTurnFailsForUnrecoveredDeliverableCommandError(t *testing.T) {
 				{Type: AgentUpdateTurnCompleted, Status: "completed"},
 			},
 			wantErr: "API rate limit exceeded",
+		},
+		{
+			name: "pull request creation rejected",
+			updates: []AgentUpdate{
+				{Type: AgentUpdateToolStarted, ItemID: "pr", Tool: "commandExecution", Delta: "gh pr create --title fix --body-file /tmp/body"},
+				{Type: AgentUpdateToolCompleted, ItemID: "pr", Tool: "commandExecution", Status: "failed", Delta: "HTTP 403: API rate limit exceeded"},
+				{Type: AgentUpdateTurnCompleted, Status: "completed"},
+			},
+			wantErr: "API rate limit exceeded",
+		},
+		{
+			name: "successful pull request creation records delivery",
+			updates: []AgentUpdate{
+				{Type: AgentUpdateToolStarted, ItemID: "pr", Tool: "commandExecution", Delta: "gh pr create --title fix --body-file /tmp/body"},
+				{Type: AgentUpdateToolCompleted, ItemID: "pr", Tool: "commandExecution", Status: "completed", Delta: "https://github.test/digitaldrywood/detent/pull/1212"},
+				{Type: AgentUpdateTurnCompleted, Status: "completed"},
+			},
+			wantPullRequestUpdated: true,
 		},
 		{
 			name: "later successful push clears failure",
@@ -200,6 +219,64 @@ func TestAgentRunProgressUsesStreamedCommandErrorInsteadOfCommandPayload(t *test
 	}
 	if strings.Contains(err.Error(), "workspace instructions must not be logged") {
 		t.Fatalf("deliverable error leaked command payload: %v", err)
+	}
+}
+
+func TestAgentRunProgressClassifiesPullRequestApprovalDecline(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name               string
+		reason             string
+		wantInfrastructure bool
+	}{
+		{name: "tool policy configuration", reason: "tool_not_allowlisted", wantInfrastructure: true},
+		{name: "invalid worker arguments", reason: "invalid_tool_arguments"},
+		{name: "worker repository mismatch", reason: "repository_mismatch"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			progress := newAgentRunProgress(runtimeoutput.Policy{}, "", 0)
+			eventAt := time.Now()
+			progress.apply(AgentUpdate{
+				Type:   AgentUpdateToolStarted,
+				ItemID: "create-pr",
+				Tool:   "codex_apps/github.create_pull_request",
+				Delta:  `{"repository_full_name":"digitaldrywood/detent"}`,
+			}, eventAt)
+			progress.apply(AgentUpdate{
+				Type:   AgentUpdateMCPElicitation,
+				ItemID: "create-pr",
+				Tool:   "codex_apps/github.create_pull_request",
+				Status: "decline",
+				Delta:  "server=codex_apps tool=github.create_pull_request repository=digitaldrywood/detent reason=" + tt.reason,
+			}, eventAt.Add(time.Second))
+			progress.apply(AgentUpdate{
+				Type:                AgentUpdateToolCompleted,
+				ItemID:              "create-pr",
+				Tool:                "codex_apps/github.create_pull_request",
+				Status:              "failed",
+				BackendErrorMessage: "tool call denied",
+			}, eventAt.Add(2*time.Second))
+
+			err := progress.deliverableError()
+			if got := IsDeliverableConfigurationError(err); got != tt.wantInfrastructure {
+				t.Fatalf("IsDeliverableConfigurationError(%v) = %v, want %v", err, got, tt.wantInfrastructure)
+			}
+			var deliverableErr *DeliverableCommandError
+			if !errors.As(err, &deliverableErr) || deliverableErr == nil {
+				t.Fatalf("deliverable error = %#v, want structured pull-request failure", err)
+			}
+			if deliverableErr.ApprovalDenied != tt.wantInfrastructure {
+				t.Fatalf("ApprovalDenied = %v, want %v", deliverableErr.ApprovalDenied, tt.wantInfrastructure)
+			}
+			classified := classifyForgeDeliverableError(err, "github.com", false)
+			_, typed := forgeavailability.As(classified)
+			if typed != tt.wantInfrastructure {
+				t.Fatalf("classifyForgeDeliverableError() typed = %v, want %v; error = %v", typed, tt.wantInfrastructure, classified)
+			}
+		})
 	}
 }
 

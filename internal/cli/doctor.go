@@ -557,12 +557,6 @@ func runDoctor(ctx context.Context, cfg doctorConfig, opts options, deps doctorD
 			},
 		},
 		doctorCheckJob{
-			Name: "Fleet staleness",
-			Run: func(jobCtx context.Context) []doctorCheck {
-				return []doctorCheck{checkDoctorFleetStaleness(jobCtx, boot, cfg.ProjectID, deps)}
-			},
-		},
-		doctorCheckJob{
 			Name: "Health notification delivery",
 			Run: func(jobCtx context.Context) []doctorCheck {
 				return []doctorCheck{checkDoctorHealthNotificationDelivery(jobCtx, boot, cfg.ProjectID, deps)}
