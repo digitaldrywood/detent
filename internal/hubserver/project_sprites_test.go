@@ -33,7 +33,21 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-func TestWakeSpriteRunners(t *testing.T) {
+func TestSpriteRunnerWake(t *testing.T) {
+	t.Parallel()
+	t.Run("wake sprite runners", testWakeSpriteRunners)
+	t.Run("sprite wake secret", testSpriteWakeSecret)
+	t.Run("fresh authority", testWakeSpriteRunnersFreshAuthority)
+	t.Run("cancellation", testWakeSpriteRunnersCancellation)
+	t.Run("eligibility uses caller context", testSpriteWakeEligibilityUsesCallerContext)
+	t.Run("project isolation", testWakeSpriteRunnersProjectIsolation)
+	t.Run("managed sprite members", testWakeManagedSpriteMembers)
+	t.Run("for remote checks", testWakeSpriteRunnersForRemoteChecks)
+	t.Run("for remote checks ignores busy awake sprite", testWakeSpriteRunnersForRemoteChecksIgnoresBusyAwakeSprite)
+	t.Run("get remote check job keeps paused sprite awake while running", testGetRemoteCheckJobKeepsPausedSpriteAwakeWhileRunning)
+}
+
+func testWakeSpriteRunners(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct {
 		name                   string
@@ -140,7 +154,7 @@ func TestWakeSpriteRunners(t *testing.T) {
 	}
 }
 
-func TestSpriteWakeSecret(t *testing.T) {
+func testSpriteWakeSecret(t *testing.T) {
 	t.Parallel()
 	const other = "detent-test/other/token/value"
 	for _, tt := range []struct {
@@ -266,7 +280,7 @@ func spriteWakeDone(t *testing.T, s *Service, scope hubscope.NativeScope) <-chan
 	return done.done
 }
 
-func TestWakeSpriteRunnersFreshAuthority(t *testing.T) {
+func testWakeSpriteRunnersFreshAuthority(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
 		name   string
@@ -361,7 +375,7 @@ func TestWakeSpriteRunnersFreshAuthority(t *testing.T) {
 	}
 }
 
-func TestWakeSpriteRunnersCancellation(t *testing.T) {
+func testWakeSpriteRunnersCancellation(t *testing.T) {
 	t.Parallel()
 	for _, mode := range []string{"context", "shutdown", "close"} {
 		t.Run(mode, func(t *testing.T) {
@@ -448,7 +462,7 @@ func (dispatchableSpriteProject) ProjectRecord(context.Context, tracker.ProjectI
 	return projectstore.Record{States: []tracker.NativeState{{Name: "Todo", Dispatchable: true}}}, nil
 }
 
-func TestSpriteWakeEligibilityUsesCallerContext(t *testing.T) {
+func testSpriteWakeEligibilityUsesCallerContext(t *testing.T) {
 	for _, pendingRead := range []string{"project", "monthly budget"} {
 		t.Run(pendingRead, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -509,7 +523,7 @@ func TestSpriteWakeEligibilityUsesCallerContext(t *testing.T) {
 	}
 }
 
-func TestWakeSpriteRunnersProjectIsolation(t *testing.T) {
+func testWakeSpriteRunnersProjectIsolation(t *testing.T) {
 	t.Parallel()
 	started := make(chan struct{}, 2)
 	release := make(chan struct{})
@@ -575,7 +589,7 @@ func storeOrganizationSpritesSecret(t *testing.T, f nativeFixture, token string)
 	storeSpritesSecretFixture(t, f, "", token)
 }
 
-func TestWakeManagedSpriteMembers(t *testing.T) {
+func testWakeManagedSpriteMembers(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
 		name         string
@@ -843,7 +857,7 @@ func (s *Service) readSpritePoolSnapshot(ctx context.Context, scope hubscope.Nat
 	return s.projectSpriteOps().ReadSpritePoolSnapshot(ctx, scope, members, authorize)
 }
 
-func TestWakeSpriteRunnersForRemoteChecks(t *testing.T) {
+func testWakeSpriteRunnersForRemoteChecks(t *testing.T) {
 	t.Parallel()
 
 	var mu sync.Mutex
@@ -851,9 +865,10 @@ func TestWakeSpriteRunnersForRemoteChecks(t *testing.T) {
 	var deleteCalls int
 	client := &http.Client{Transport: spritesTestTransport(func(request *http.Request) (*http.Response, error) {
 		mu.Lock()
-		if request.Method == http.MethodDelete {
+		switch request.Method {
+		case http.MethodDelete:
 			deleteCalls++
-		} else if request.Method == http.MethodPost {
+		case http.MethodPost:
 			wakePaths = append(wakePaths, request.URL.Path)
 		}
 		mu.Unlock()
@@ -928,7 +943,7 @@ func TestWakeSpriteRunnersForRemoteChecks(t *testing.T) {
 	}
 }
 
-func TestWakeSpriteRunnersForRemoteChecksIgnoresBusyAwakeSprite(t *testing.T) {
+func testWakeSpriteRunnersForRemoteChecksIgnoresBusyAwakeSprite(t *testing.T) {
 	t.Parallel()
 
 	var mu sync.Mutex
@@ -986,7 +1001,7 @@ func TestWakeSpriteRunnersForRemoteChecksIgnoresBusyAwakeSprite(t *testing.T) {
 	}
 }
 
-func TestGetRemoteCheckJobKeepsPausedSpriteAwakeWhileRunning(t *testing.T) {
+func testGetRemoteCheckJobKeepsPausedSpriteAwakeWhileRunning(t *testing.T) {
 	t.Parallel()
 
 	var mu sync.Mutex

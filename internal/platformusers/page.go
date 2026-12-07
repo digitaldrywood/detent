@@ -1,4 +1,4 @@
-package cloudentry
+package platformusers
 
 import (
 	"cmp"
@@ -6,20 +6,18 @@ import (
 	"slices"
 	"strconv"
 	"time"
-
-	"github.com/digitaldrywood/detent/internal/platformusers"
 )
 
-func pagePlatformUsers(result platformusers.Result, filters url.Values) platformusers.Result {
+func Page(result Result, filters url.Values) Result {
 	result.TotalUsers = len(result.Users)
-	users := make([]platformusers.User, 0, len(result.Users))
+	users := make([]User, 0, len(result.Users))
 	for _, user := range result.Users {
 		if role := filters.Get("role"); role != "" && role != "all" && user.PlatformRole != role && (role != "none" || user.PlatformRole != "") {
 			continue
 		}
 		if organization := filters.Get("organization"); organization != "" && organization != "all" {
-			member := slices.ContainsFunc(user.Memberships, func(m platformusers.Membership) bool { return m.ID == organization })
-			invited := slices.ContainsFunc(user.Invitations, func(i platformusers.Invitation) bool { return i.ID == organization })
+			member := slices.ContainsFunc(user.Memberships, func(m Membership) bool { return m.ID == organization })
+			invited := slices.ContainsFunc(user.Invitations, func(i Invitation) bool { return i.ID == organization })
 			if !member && !invited {
 				continue
 			}
@@ -44,7 +42,7 @@ func pagePlatformUsers(result platformusers.Result, filters url.Values) platform
 	}
 	field := filters.Get("sort")
 	descending := filters.Get("direction") == "desc" || filters.Get("direction") != "asc" && (field == "" || field == "last_sign_in")
-	slices.SortFunc(users, func(a, b platformusers.User) int {
+	slices.SortFunc(users, func(a, b User) int {
 		var order int
 		switch field {
 		case "email":
@@ -73,13 +71,13 @@ func pagePlatformUsers(result platformusers.Result, filters url.Values) platform
 		return order
 	})
 	result.Total = len(users)
-	result.PageSize = platformusers.Limit
+	result.PageSize = Limit
 	page, err := strconv.Atoi(filters.Get("page"))
 	if err != nil {
 		page = 1
 	}
-	result.Page = min(max(page, 1), max(1, (result.Total+platformusers.Limit-1)/platformusers.Limit))
-	start := (result.Page - 1) * platformusers.Limit
-	result.Users = users[start:min(start+platformusers.Limit, result.Total)]
+	result.Page = min(max(page, 1), max(1, (result.Total+Limit-1)/Limit))
+	start := (result.Page - 1) * Limit
+	result.Users = users[start:min(start+Limit, result.Total)]
 	return result
 }

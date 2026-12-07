@@ -667,7 +667,7 @@ func (s *SpriteService) DescribeSpritePoolMembers(ctx context.Context, scope hub
 
 func (s *SpriteService) remoteCheckServingRunners(ctx context.Context, organization tracker.OrganizationID, runnerIDs []string) (map[string]bool, error) {
 	if len(runnerIDs) == 0 {
-		return nil, nil
+		return map[string]bool{}, nil
 	}
 	var serving map[string]bool
 	err := s.accessRead(ctx, organization, func(r tenantstore.Reader) error {
