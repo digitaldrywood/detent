@@ -34,6 +34,12 @@ func ApplyProblemView(r *runnerauth.Runner, spriteName string, now time.Time) {
 			return p.IsLLMProviderProblem()
 		})
 	}
+	if spriteName != "" {
+		reported := r.Problems
+		r.Problems = slices.DeleteFunc(slices.Clone(reported), func(p runnerauth.Problem) bool {
+			return p.IsProviderSignInFailure() && runnerauth.BackendExecutableMissing(reported, p.ProjectID, p.Subject)
+		})
+	}
 	if spriteName != "" && r.IsolationTier == isolation.Sandbox {
 		for index := range r.Problems {
 			if r.Problems[index].Code == "tier_unavailable" {

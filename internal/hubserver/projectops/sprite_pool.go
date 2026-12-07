@@ -714,7 +714,7 @@ func spriteLoginSteps(checks runnerauth.LocalChecks, observed bool, runner runne
 		if len(steps) == 0 && observed {
 			if len(checks.BackendSignIn) > 0 {
 				for _, result := range checks.BackendSignIn {
-					if result.Status != runnerauth.BackendSignInFailed {
+					if result.Status != runnerauth.BackendSignInFailed || runnerauth.BackendExecutableMissing(runner.Problems, string(project), result.ID) {
 						continue
 					}
 					if result.Kind == "antigravity" {
@@ -723,15 +723,12 @@ func spriteLoginSteps(checks runnerauth.LocalChecks, observed bool, runner runne
 					}
 					appendProviderCommand(spriteProviderLoginCommand(result.Kind))
 				}
-			} else {
+			} else if checks.Provider == "failed" && !slices.ContainsFunc(runner.Problems, func(problem runnerauth.Problem) bool {
+				return problem.IsBackendExecutableMissing() && (problem.ProjectID == "" || problem.ProjectID == string(project))
+			}) {
 				for _, kind := range checks.ProviderKinds {
 					appendProviderCommand(spriteProviderLoginCommand(kind))
 				}
-			}
-		}
-		if len(steps) == 0 && !observed {
-			for _, kind := range spriteConfiguredBackends(runner, project) {
-				appendProviderCommand(spriteProviderLoginCommand(kind))
 			}
 		}
 	}
@@ -752,31 +749,6 @@ func spriteProviderLoginCommand(kind string) string {
 	default:
 		return ""
 	}
-}
-
-func spriteConfiguredBackends(runner runnerauth.Runner, project tracker.ProjectID) []string {
-	var backends []string
-	keys := make([]string, 0, len(runner.BackendIsolation))
-	for key := range runner.BackendIsolation {
-		keys = append(keys, key)
-	}
-	slices.Sort(keys)
-	for _, key := range keys {
-		backend := key
-		if prefix, name, ok := strings.Cut(key, "/"); ok {
-			if project != "" && prefix != "" && prefix != string(project) {
-				continue
-			}
-			backend = name
-		}
-		backends = append(backends, backend)
-	}
-	for _, view := range runner.ProviderCapacity {
-		if view.Backend != "" {
-			backends = append(backends, view.Backend)
-		}
-	}
-	return backends
 }
 
 func spriteSigningSteps(problems []runnerauth.Problem, project tracker.ProjectID) []SpriteLoginStep {

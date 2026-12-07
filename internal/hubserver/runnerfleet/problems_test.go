@@ -28,7 +28,18 @@ func TestApplyProblemViewCheckWorker(t *testing.T) {
 		problems      []runnerauth.Problem
 		wantHealth    string
 		wantCodes     []string
+		wantActions   []string
 	}{
+		{
+			name:       "Sprite missing a Claude executable keeps only the other project's sign-in action",
+			spriteName: "example-sprite",
+			problems: []runnerauth.Problem{
+				{Code: "backend_missing", ProjectID: "project-a", Subject: "project-a/design", Check: "claude --version", FixCommand: "npm install -g @anthropic-ai/claude-code"},
+				{Code: "backend_missing", ProjectID: "project-a", Subject: "design", Check: runnerauth.ProviderSignInCheck, FixCommand: "claude auth login"},
+				{Code: "backend_missing", ProjectID: "project-b", Subject: "design", Check: runnerauth.ProviderSignInCheck, FixCommand: "claude auth login"},
+			},
+			wantHealth: "needs_attention", wantCodes: []string{"backend_missing", "backend_missing"}, wantActions: []string{"project-a/npm install -g @anthropic-ai/claude-code", "project-b/claude auth login"},
+		},
 		{
 			name:          "sandbox sprite check-worker filters empty-backend tier_unavailable before message rewrite",
 			tags:          []string{"remote_check"},
@@ -86,6 +97,11 @@ func TestApplyProblemViewCheckWorker(t *testing.T) {
 			}
 			if len(r.Problems) != len(tc.wantCodes) {
 				t.Fatalf("Problems = %+v, want codes %v", r.Problems, tc.wantCodes)
+			}
+			for i, action := range tc.wantActions {
+				if p := r.Problems[i]; p.ProjectID+"/"+p.FixCommand != action {
+					t.Fatalf("Sprite action = %+v, want %s", p, action)
+				}
 			}
 			for i, code := range tc.wantCodes {
 				if r.Problems[i].Code != code {

@@ -1738,7 +1738,7 @@ func TestProjectSpriteLoginReadiness(t *testing.T) {
 	for _, test := range []struct {
 		name               string
 		checks             *runnerauth.LocalChecks
-		backendIsolation   map[string][]string
+		backendIDs         []string
 		problems           []runnerauth.Problem
 		tags               []string
 		remoteCheckStatus  string
@@ -1751,7 +1751,9 @@ func TestProjectSpriteLoginReadiness(t *testing.T) {
 		steps              []projectops.SpriteLoginStep
 	}{
 		{name: "no setup observation withholds unknown provider command", status: "awaiting_login", steps: []projectops.SpriteLoginStep{{Check: "github", Command: "gh auth login --hostname github.com --git-protocol https"}, {Check: "github", Command: "gh auth setup-git"}}},
-		{name: "Claude-only member before first readiness report", backendIsolation: map[string][]string{"claude_code": {"native-trusted"}}, status: "awaiting_login", steps: []projectops.SpriteLoginStep{{Check: "provider", Command: "claude auth login"}, {Check: "github", Command: "gh auth login --hostname github.com --git-protocol https"}, {Check: "github", Command: "gh auth setup-git"}}},
+		{name: "unobserved isolation IDs cannot identify the provider kind", backendIDs: []string{"design", "codex"}, status: "awaiting_login", steps: []projectops.SpriteLoginStep{{Check: "github", Command: "gh auth login --hostname github.com --git-protocol https"}, {Check: "github", Command: "gh auth setup-git"}}},
+		{name: "missing Claude executable with failed sign-in", checks: &runnerauth.LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "failed", ProviderKinds: []string{"claude_code"}, BackendSignIn: []runnerauth.BackendSignIn{{ID: "design", Kind: "claude_code", Status: runnerauth.BackendSignInFailed}}}, problems: []runnerauth.Problem{{Code: "backend_missing", Subject: "design", Check: "claude --version", FixHint: "Install the Claude CLI.", Message: "A configured agent backend is unavailable.", FixCommand: "npm install -g @anthropic-ai/claude-code"}}, status: "awaiting_setup"},
+		{name: "legacy failed provider check with missing CLI cannot identify a login", checks: &runnerauth.LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "failed", ProviderKinds: []string{"claude_code"}}, problems: []runnerauth.Problem{{Code: "backend_missing", Subject: "design", Check: "claude --version", FixHint: "Install the Claude CLI.", Message: "A configured agent backend is unavailable."}}, status: "awaiting_setup"},
 		{name: "provider sign-in pending", checks: &runnerauth.LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "failed", ProviderKinds: []string{"claude_code"}}, status: "awaiting_login", steps: []projectops.SpriteLoginStep{{Check: "provider", Command: "claude auth login"}}},
 		{name: "mixed signed-in Codex and timed-out Claude probe produces no login instruction", checks: &runnerauth.LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "pending", ProviderKinds: []string{"codex", "claude_code"}, BackendSignIn: []runnerauth.BackendSignIn{{ID: "codex", Kind: "codex", Status: runnerauth.BackendSignedIn}, {ID: "claude", Kind: "claude_code", Status: runnerauth.BackendSignInUnknown}}}, allowed: true, status: "awaiting_setup"},
 		{name: "antigravity sign-in pending with configured home", checks: &runnerauth.LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "failed", ProviderKinds: []string{"antigravity"}, BackendSignIn: []runnerauth.BackendSignIn{{ID: "antigravity", Kind: "antigravity", Status: runnerauth.BackendSignInFailed, Home: "/var/tmp/detent-agy-home"}}}, status: "awaiting_login", steps: []projectops.SpriteLoginStep{{Check: "provider", Command: "HOME=/var/tmp/detent-agy-home agy"}}},
@@ -1805,13 +1807,17 @@ func TestProjectSpriteLoginReadiness(t *testing.T) {
 				t.Fatal(err)
 			}
 			runner := provider.runners[0]
-			if test.checks != nil || len(test.problems) > 0 || len(test.backendIsolation) > 0 {
+			if test.checks != nil || len(test.problems) > 0 || len(test.backendIDs) > 0 {
 				body := map[string]any{"display_name": runner.DisplayName, "capacity": runner.Capacity, "version": runner.Version, "sprite_name": runner.SpriteName}
 				if test.checks != nil {
 					body["local_checks"] = test.checks
 				}
-				if len(test.backendIsolation) > 0 {
-					body["backend_isolation"] = test.backendIsolation
+				if len(test.backendIDs) > 0 {
+					report := make(map[string][]string)
+					for _, id := range test.backendIDs {
+						report[string(scope.Project)+"/"+id] = []string{"native-trusted"}
+					}
+					body["backend_isolation"] = report
 				}
 				if len(test.problems) > 0 {
 					body["problems"] = test.problems

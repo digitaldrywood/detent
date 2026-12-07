@@ -6,8 +6,8 @@ import { Popover, PopoverPopup, PopoverTrigger } from "../../components/ui/popov
 import type { FleetRunner, SpritePool } from "../../contracts/account.ts";
 import { CopyableCommand, shellArgument } from "./EnrollRunner.tsx";
 
-export const SPRITE_SIGNING_GUIDE_URL =
-  "https://github.com/digitaldrywood/detent/blob/main/docs/sprite-runners.md#commit-signing";
+export const SPRITE_SIGNING_ISSUE_URL =
+  "https://cloud.detent.build/drywood-creek-consulting/detent/issues/2001";
 export const SPRITE_GITHUB_LOGIN_COMMAND =
   "gh auth login --hostname github.com --git-protocol https";
 export const SPRITE_GITHUB_SETUP_GIT_COMMAND = "gh auth setup-git";
@@ -190,14 +190,14 @@ export function SpriteSetupActions({
               <p className="text-muted-foreground">{plan.commitSigningHint}</p>
             ) : null}
             <p className="text-muted-foreground">
-              Managed per-Sprite signing key setup and retirement cleanup are tracked by #2001 and are not yet available as a managed setup command. Keep one signing identity per runner; never copy host private keys.{" "}
+              Managed signing setup is not yet available. Keep a dedicated signing identity for this Sprite.{" "}
               <a
                 className="text-primary underline underline-offset-2"
-                href={SPRITE_SIGNING_GUIDE_URL}
+                href={SPRITE_SIGNING_ISSUE_URL}
                 rel="noreferrer"
                 target="_blank"
               >
-                Commit signing setup (#2001)
+                Track signing setup (#2001)
               </a>
             </p>
           </div>
