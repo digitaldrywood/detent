@@ -160,3 +160,42 @@ func TestActivityIssueResidence(t *testing.T) {
 		})
 	}
 }
+
+func TestActivityIssueWorkProjectedTimingOverlap(t *testing.T) {
+	base := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+	end := base.Add(300 * time.Second)
+	for _, tt := range []struct {
+		name        string
+		attempts    []activityIssueAttempt
+		wantPartial bool
+		wantWorked  float64
+	}{
+		{
+			name: "non-overlapping projected attempts remain complete",
+			attempts: []activityIssueAttempt{
+				{started: base.Add(10 * time.Second), ended: base.Add(70 * time.Second), role: "code", durationSeconds: 50, durationComplete: true},
+				{started: base.Add(80 * time.Second), ended: base.Add(140 * time.Second), role: "review", durationSeconds: 40, durationComplete: true},
+			},
+			wantPartial: false,
+			wantWorked:  90,
+		},
+		{
+			name: "overlapping projected attempts mark partial",
+			attempts: []activityIssueAttempt{
+				{started: base.Add(10 * time.Second), ended: base.Add(100 * time.Second), role: "code", durationSeconds: 60, durationComplete: true},
+				{started: base.Add(50 * time.Second), ended: base.Add(120 * time.Second), role: "review", durationSeconds: 60, durationComplete: true},
+			},
+			wantPartial: true,
+			wantWorked:  100,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			finished := end
+			issue := operatortool.ActivityIssue{ClockStartedAt: base, FinishedAt: &finished}
+			activityIssueWork(&issue, tt.attempts, end)
+			if issue.Partial != tt.wantPartial || issue.WorkedSeconds != tt.wantWorked {
+				t.Fatalf("issue partial=%t worked=%v, want partial=%t worked=%v", issue.Partial, issue.WorkedSeconds, tt.wantPartial, tt.wantWorked)
+			}
+		})
+	}
+}
