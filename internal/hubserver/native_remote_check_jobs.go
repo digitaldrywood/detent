@@ -153,6 +153,16 @@ func (s *Service) getRemoteCheckJob(c echo.Context) error {
 	if err != nil {
 		return s.nativeAPIError(c, hubapi.ProjectRecordError(err))
 	}
+	switch job.Status {
+	case tracker.RemoteCheckJobStatusQueued:
+		if s.startSpritePoolForQueue != nil {
+			s.startSpritePoolForQueue(ctx, scope)
+		}
+	case tracker.RemoteCheckJobStatusRunning:
+		if strings.TrimSpace(job.ClaimedByRunnerID) != "" && s.wakePausedSpriteRunner != nil {
+			s.wakePausedSpriteRunner(ctx, scope, job.ClaimedByRunnerID)
+		}
+	}
 	return c.JSON(http.StatusOK, redactRemoteCheckLeaseToken(job))
 }
 

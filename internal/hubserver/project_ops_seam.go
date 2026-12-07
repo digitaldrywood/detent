@@ -3,6 +3,7 @@ package hubserver
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/labstack/echo/v4"
@@ -423,6 +424,7 @@ func (s *Service) projectSpriteOps() *projectops.SpriteService {
 
 type spriteWakeKey struct {
 	organization tracker.OrganizationID
+	runnerID     string
 }
 
 type spriteLifecyclePass struct {
@@ -441,6 +443,40 @@ func (s *Service) configureSpriteLifecycle(workerCtx context.Context) {
 	s.startSpritePoolForQueue = func(ctx context.Context, scope hubscope.NativeScope) {
 		s.startSpriteLifecycle(ctx, scope, "organization")
 	}
+	s.wakePausedSpriteRunner = func(ctx context.Context, scope hubscope.NativeScope, runnerID string) {
+		s.schedulePausedSpriteRunnerWake(ctx, workerCtx, scope, runnerID)
+	}
+}
+
+func (s *Service) schedulePausedSpriteRunnerWake(ctx, workerCtx context.Context, scope hubscope.NativeScope, runnerID string) {
+	runnerID = strings.TrimSpace(runnerID)
+	if s.config.SecretKeys == nil || workerCtx.Err() != nil || ctx.Err() != nil || runnerID == "" {
+		return
+	}
+	key := spriteWakeKey{organization: scope.Organization, runnerID: runnerID}
+	s.spriteWakeMu.Lock()
+	if workerCtx.Err() != nil || s.spriteWakes[key] != nil {
+		s.spriteWakeMu.Unlock()
+		return
+	}
+	wakeContext, cancel := context.WithTimeout(s.freshRunDetailContext(workerCtx), runnerauth.MaxEnrollmentTTL)
+	pass := &spriteLifecyclePass{done: make(chan struct{}), cancel: cancel}
+	s.spriteWakes[key] = pass
+	s.spriteWakeWork.Add(1)
+	s.spriteWakeMu.Unlock()
+	go func() {
+		defer s.spriteWakeWork.Done()
+		defer func() {
+			s.spriteWakeMu.Lock()
+			delete(s.spriteWakes, key)
+			close(pass.done)
+			s.spriteWakeMu.Unlock()
+		}()
+		defer cancel()
+		if _, err := s.projectSpriteOps().WakeSpriteRunnerIfPaused(wakeContext, scope, runnerID); err != nil && wakeContext.Err() == nil {
+			s.config.Logger.Warn("paused sprite runner could not be woken", "runner_id", runnerID, "error", err)
+		}
+	}()
 }
 
 func (s *Service) scheduleSpriteWake(ctx, workerCtx context.Context, scope hubscope.NativeScope, result json.RawMessage) {

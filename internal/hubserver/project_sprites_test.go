@@ -751,3 +751,96 @@ func TestWakeSpriteRunnersForRemoteChecksIgnoresBusyAwakeSprite(t *testing.T) {
 		t.Fatalf("wake paths with busy awake sprite-alpha = %v, want wake for sprite-beta", gotPaths)
 	}
 }
+
+func TestGetRemoteCheckJobKeepsPausedSpriteAwakeWhileRunning(t *testing.T) {
+	t.Parallel()
+
+	var mu sync.Mutex
+	var wakePaths []string
+	client := &http.Client{Transport: spritesTestTransport(func(request *http.Request) (*http.Response, error) {
+		if request.Method == http.MethodPost {
+			mu.Lock()
+			wakePaths = append(wakePaths, request.URL.Path)
+			mu.Unlock()
+		}
+		return spritesTestResponse(`{"type":"complete"}`, http.StatusOK), nil
+	})}
+
+	f, _, runners := newSpriteWakeFixture(t, client, true, time.Minute, "sprite-alpha")
+	submitter := placementFixtureRunner(t, f, "local-submitter", "acct", false, 4, "gpt-5.4")
+
+	var clockMu sync.Mutex
+	now := f.service.config.Clock()
+	f.service.config.Clock = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advanceClock := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+	placementFixtureHeartbeat(t, f, runners[0].binding.RunnerID, now)
+
+	submitResp := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/check-jobs", submitter.redemption.Credential, map[string]any{
+		"idempotency_key": "key-keepalive-1",
+		"work_item_id":    "wi-remote-check-keepalive",
+		"head_sha":        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		"git_ref":         "refs/detent/checks/wi-remote-check-keepalive/key-1",
+		"command":         "make pr-gate",
+		"required_os":     "linux",
+	})
+	requireNativeStatus(t, submitResp, http.StatusOK)
+	var job tracker.RemoteCheckJob
+	decodeHubResponse(t, submitResp, &job)
+	f.service.spriteWakeWork.Wait()
+
+	claimResp := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/check-jobs/claim", runners[0].redemption.Credential, tracker.RemoteCheckJobClaimRequest{
+		RunnerID:            runners[0].binding.RunnerID,
+		RunnerOS:            "linux",
+		RunnerArch:          "amd64",
+		LeaseDurationSecond: 300,
+	})
+	requireNativeStatus(t, claimResp, http.StatusOK)
+	var claimedJob tracker.RemoteCheckJob
+	decodeHubResponse(t, claimResp, &claimedJob)
+	if claimedJob.Status != tracker.RemoteCheckJobStatusRunning || claimedJob.ClaimedByRunnerID != runners[0].binding.RunnerID {
+		t.Fatalf("unexpected claimed job = %+v", claimedJob)
+	}
+
+	poll := func() {
+		t.Helper()
+		resp := performHubAPIRequest(t, f.service, http.MethodGet, f.base+"/check-jobs/"+job.JobID, submitter.redemption.Credential, nil)
+		requireNativeStatus(t, resp, http.StatusOK)
+		f.service.spriteWakeWork.Wait()
+	}
+	wakes := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), wakePaths...)
+	}
+
+	poll()
+	if got := wakes(); len(got) != 0 {
+		t.Fatalf("awake claiming sprite unexpectedly woken: %v", got)
+	}
+
+	advanceClock(30 * time.Second)
+	poll()
+	if got := wakes(); len(got) != 1 || got[0] != "/v1/sprites/sprite-alpha/services/detent-runner/start" {
+		t.Fatalf("paused running sprite wake paths = %v, want single wake for sprite-alpha", got)
+	}
+
+	advanceClock(20 * time.Second)
+	poll()
+	if got := wakes(); len(got) != 1 {
+		t.Fatalf("cooldown violated within 45s: %v", got)
+	}
+
+	advanceClock(30 * time.Second)
+	poll()
+	if got := wakes(); len(got) != 2 || got[1] != "/v1/sprites/sprite-alpha/services/detent-runner/start" {
+		t.Fatalf("expected second keepalive wake after 45s cooldown, got %v", got)
+	}
+}

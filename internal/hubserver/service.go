@@ -75,6 +75,7 @@ type Service struct {
 	wakeSpriteRunnersAfter  func(context.Context, hubscope.NativeScope, json.RawMessage)
 	startSpriteLifecycle    func(context.Context, hubscope.NativeScope, string)
 	startSpritePoolForQueue func(context.Context, hubscope.NativeScope)
+	wakePausedSpriteRunner  func(context.Context, hubscope.NativeScope, string)
 	spriteWakeMu            sync.Mutex
 	spriteWakes             map[spriteWakeKey]*spriteLifecyclePass
 	spriteWakeWork          sync.WaitGroup
