@@ -34,8 +34,13 @@ var _ runner.AgentResumeVerifier = (*AgentBackend)(nil)
 
 func NewAgentBackend(options Options) (*AgentBackend, error) {
 	if options.CommandFactory == nil {
-		options.CommandFactory = func(ctx context.Context, _ []string) *exec.Cmd {
-			return exec.CommandContext(ctx, "opencode", "acp")
+		options.CommandFactory = func(ctx context.Context, args []string) *exec.Cmd {
+			if len(args) == 0 {
+				return exec.CommandContext(ctx, "opencode", "acp")
+			}
+			cmd := exec.CommandContext(ctx, "opencode")
+			cmd.Args = append(cmd.Args, args...)
+			return cmd
 		}
 	}
 	return &AgentBackend{options: options}, nil

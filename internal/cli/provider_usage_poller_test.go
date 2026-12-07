@@ -73,12 +73,13 @@ func TestProviderUsagePoller(t *testing.T) {
 							{ID: "antigravity", Kind: workflowconfig.AgentBackendAntigravity},
 							{ID: "codex", Kind: workflowconfig.AgentBackendCodex},
 							{ID: "claude", Kind: workflowconfig.AgentBackendClaudeCode},
+							{ID: "opencode", Kind: workflowconfig.AgentBackendOpenCode},
 						},
 					},
 				},
 			}
 			usage := &runner.ProviderUsage{}
-			var agyCalls, codexCalls, claudeCalls atomic.Int32
+			var agyCalls, codexCalls, claudeCalls, opencodeCalls atomic.Int32
 			jitterDelay := 57 * time.Minute
 
 			pollerCtx, cancel := context.WithCancel(t.Context())
@@ -148,6 +149,13 @@ func TestProviderUsagePoller(t *testing.T) {
 									return runner.AgentAccountInfo{Billing: "subscription", AccountLabel: "claude@example.com", AccountKnown: true}, nil
 								},
 							}, nil
+						case "opencode":
+							return fakePollerAccountBackend{
+								info: func(context.Context, runner.AgentProcessRequest) (runner.AgentAccountInfo, error) {
+									opencodeCalls.Add(1)
+									return runner.AgentAccountInfo{Billing: "subscription", AccountLabel: "opencode@example.com", AccountKnown: true}, nil
+								},
+							}, nil
 						default:
 							return nil, errors.New("unexpected backend")
 						}
@@ -156,8 +164,13 @@ func TestProviderUsagePoller(t *testing.T) {
 			}()
 
 			synctest.Wait()
-			if agyCalls.Load() != 1 || codexCalls.Load() != 1 || claudeCalls.Load() != 1 {
-				t.Fatalf("startup calls = agy:%d codex:%d claude:%d, want 1 each", agyCalls.Load(), codexCalls.Load(), claudeCalls.Load())
+			if agyCalls.Load() != 1 || codexCalls.Load() != 1 || claudeCalls.Load() != 1 || opencodeCalls.Load() != 1 {
+				t.Fatalf("startup calls = agy:%d codex:%d claude:%d opencode:%d, want 1 each", agyCalls.Load(), codexCalls.Load(), claudeCalls.Load(), opencodeCalls.Load())
+			}
+			for _, id := range []string{"claude", "opencode"} {
+				if snap := usage.Snapshot(id); snap.Availability != "unknown" || snap.StatusObservedAt.IsZero() {
+					t.Fatalf("%s startup snapshot = %+v, want unknown availability with non-zero StatusObservedAt", id, snap)
+				}
 			}
 
 			source := runnerProviderReportsWithProbes(t.Context(), func() globalconfig.Config { return cfg }, "example-runner", time.Now, providerReportProbes{
@@ -167,8 +180,8 @@ func TestProviderUsagePoller(t *testing.T) {
 			}, usage)
 
 			reports, err := source()
-			if err != nil || len(reports) != 3 {
-				t.Fatalf("startup reports = (%+v, %v), want 3 reports", reports, err)
+			if err != nil || len(reports) != 4 {
+				t.Fatalf("startup reports = (%+v, %v), want 4 reports", reports, err)
 			}
 			byID := make(map[string]providercapacityReportView, len(reports))
 			for _, r := range reports {
@@ -189,6 +202,9 @@ func TestProviderUsagePoller(t *testing.T) {
 			}
 			if byID["claude"].availability != "unknown" || byID["claude"].billing != "subscription" || byID["claude"].label != "claude@example.com" {
 				t.Fatalf("claude startup report = %+v", byID["claude"])
+			}
+			if byID["opencode"].availability != "unknown" || byID["opencode"].billing != "subscription" || byID["opencode"].label != "opencode@example.com" {
+				t.Fatalf("opencode startup report = %+v", byID["opencode"])
 			}
 
 			// Active turn supersedes startup poll immediately.
@@ -213,8 +229,8 @@ func TestProviderUsagePoller(t *testing.T) {
 			// Advance past jittered hourly delay to trigger second poll.
 			time.Sleep(jitterDelay)
 			synctest.Wait()
-			if agyCalls.Load() != 2 || codexCalls.Load() != 2 || claudeCalls.Load() != 2 {
-				t.Fatalf("hourly calls = agy:%d codex:%d claude:%d, want 2 each", agyCalls.Load(), codexCalls.Load(), claudeCalls.Load())
+			if agyCalls.Load() != 2 || codexCalls.Load() != 2 || claudeCalls.Load() != 2 || opencodeCalls.Load() != 2 {
+				t.Fatalf("hourly calls = agy:%d codex:%d claude:%d opencode:%d, want 2 each", agyCalls.Load(), codexCalls.Load(), claudeCalls.Load(), opencodeCalls.Load())
 			}
 			reports, err = source()
 			if err != nil {
@@ -248,6 +264,7 @@ func TestProviderUsagePoller(t *testing.T) {
 						Backends: []workflowconfig.AgentBackend{
 							{ID: "missing-cli", Kind: workflowconfig.AgentBackendAntigravity},
 							{ID: "unauth-claude", Kind: workflowconfig.AgentBackendClaudeCode},
+							{ID: "unauth-opencode", Kind: workflowconfig.AgentBackendOpenCode},
 							{ID: "unauth-codex", Kind: workflowconfig.AgentBackendCodex},
 							{ID: "codex", Kind: workflowconfig.AgentBackendCodex},
 						},
@@ -274,7 +291,7 @@ func TestProviderUsagePoller(t *testing.T) {
 						switch backend.ID {
 						case "missing-cli":
 							return nil, errors.New("binary not found")
-						case "unauth-claude":
+						case "unauth-claude", "unauth-opencode":
 							return fakePollerAccountBackend{
 								info: func(context.Context, runner.AgentProcessRequest) (runner.AgentAccountInfo, error) {
 									return runner.AgentAccountInfo{Billing: "unknown", AccountKnown: true}, nil
@@ -321,8 +338,10 @@ func TestProviderUsagePoller(t *testing.T) {
 			if snap.Availability != "available" || snap.AccountLabel != "ok@example.com" || len(snap.Windows) != 1 {
 				t.Fatalf("codex snapshot = %+v, want available", snap)
 			}
-			if unauth := usage.Snapshot("unauth-claude"); unauth.Availability != "" || unauth.AccountLabel != "" {
-				t.Fatalf("unauth-claude snapshot = %+v", unauth)
+			for _, id := range []string{"unauth-claude", "unauth-opencode"} {
+				if unauth := usage.Snapshot(id); unauth.Availability != "" || !unauth.StatusObservedAt.IsZero() || unauth.AccountLabel != "" {
+					t.Fatalf("%s snapshot = %+v", id, unauth)
+				}
 			}
 			if got := unauthCodexReadCalls.Load(); got != 0 {
 				t.Fatalf("unauth-codex ReadCapacity calls = %d, want 0", got)
@@ -519,11 +538,8 @@ func TestProviderUsagePoller(t *testing.T) {
 				models: cachedProviderModels(usage),
 			}, usage)
 			reports, err := source()
-			if !errors.Is(err, providercapacity.ErrCatalogUnavailable) || len(reports) != 0 {
-				t.Fatalf("source() after ListModels ResponseError = (%+v, %v), want ErrCatalogUnavailable", reports, err)
-			}
-			if strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "Bearer") {
-				t.Fatalf("catalog error leaked provider payload: %v", err)
+			if err != nil || len(reports) != 1 || reports[0].Backend != "codex" || reports[0].Availability != "unknown" {
+				t.Fatalf("source() after ListModels ResponseError = (%+v, %v), want non-failing unknown report", reports, err)
 			}
 
 			cancel()
@@ -849,8 +865,16 @@ func TestProviderUsagePoller(t *testing.T) {
 				models: cachedProviderModels(usage2),
 			}, usage2)
 			reports2, err := source2()
-			if err != nil || len(reports2) != 1 || reports2[0].Backend != "claude" {
-				t.Fatalf("with one failed backend and one healthy peer, source() = (%+v, %v), want only claude", reports2, err)
+			if err != nil || len(reports2) != 2 {
+				t.Fatalf("with one oversized backend and one healthy peer, source() = (%+v, %v), want 2 valid reports", reports2, err)
+			}
+			codexReport := findReportByBackend(t, reports2, "codex")
+			if codexReport.Availability != "unknown" || !slices.Equal(codexReport.Models, []string{"provider_default"}) {
+				t.Fatalf("codex report after oversized catalog = %+v, want unknown with only provider_default", codexReport)
+			}
+			claudeReport := findReportByBackend(t, reports2, "claude")
+			if claudeReport.Availability != "available" || !slices.Contains(claudeReport.Models, "claude-valid") {
+				t.Fatalf("healthy claude peer report = %+v, want available with claude-valid", claudeReport)
 			}
 			if err := providercapacity.Validate(reports2); err != nil {
 				t.Fatalf("Validate(reports2) = %v", err)
@@ -866,11 +890,13 @@ func TestTokenAuthenticatedRemoteRunnerPollsAndDeliversNonBlockingHeartbeat(t *t
 	const secret = "sentinel-token-runner-catalog-secret-778899"
 
 	for _, tc := range []struct {
-		name        string
-		failCatalog bool
+		name         string
+		failCatalog  bool
+		failCapacity bool
 	}{
 		{name: "catalog succeeds", failCatalog: false},
 		{name: "catalog response error keeps heartbeat healthy and redacted", failCatalog: true},
+		{name: "both catalog and capacity fail on only backend keeps heartbeat healthy and logs once", failCatalog: true, failCapacity: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var logMu sync.Mutex
@@ -969,6 +995,14 @@ func TestTokenAuthenticatedRemoteRunnerPollsAndDeliversNonBlockingHeartbeat(t *t
 									close(pollDone)
 								}
 							}()
+							if tc.failCapacity {
+								return runner.CapacityObservation{}, &codex.ResponseError{
+									Request: "account/rateLimits/read",
+									Code:    -32000,
+									Message: "unauthorized: " + secret,
+									Body:    `{"authorization":"Bearer ` + secret + `"}`,
+								}
+							}
 							now := time.Now().UTC()
 							pct := 15.0
 							return runner.CapacityObservation{
@@ -1035,6 +1069,10 @@ func TestTokenAuthenticatedRemoteRunnerPollsAndDeliversNonBlockingHeartbeat(t *t
 				t.Fatal("timed out waiting for startup poll completion")
 			}
 
+			hbMu.Lock()
+			beforePostPoll := len(received)
+			hbMu.Unlock()
+
 			testenv.WaitUntil(t, ctx, func() error {
 				select {
 				case ticks <- time.Now():
@@ -1042,6 +1080,19 @@ func TestTokenAuthenticatedRemoteRunnerPollsAndDeliversNonBlockingHeartbeat(t *t
 				}
 				hbMu.Lock()
 				defer hbMu.Unlock()
+				if tc.failCapacity {
+					if len(received) < beforePostPoll+2 {
+						return errors.New("waiting for multiple post-poll heartbeats after total probe failure")
+					}
+					for _, batch := range received[beforePostPoll:] {
+						for _, report := range batch {
+							if report.Backend == "codex" && report.Availability == "unknown" {
+								return nil
+							}
+						}
+					}
+					return errors.New("waiting for non-empty unknown codex report after total probe failure")
+				}
 				for _, batch := range received {
 					for _, report := range batch {
 						if report.Backend != "codex" || report.Availability != "available" || len(report.UsageWindows) != 1 || firstPercent(report.UsageWindows) != 15 {
@@ -1059,18 +1110,21 @@ func TestTokenAuthenticatedRemoteRunnerPollsAndDeliversNonBlockingHeartbeat(t *t
 			cancel()
 			<-done
 
-			if tc.failCatalog {
+			if tc.failCatalog || tc.failCapacity {
 				logMu.Lock()
 				logged := logBuf.String()
 				logMu.Unlock()
 				if strings.Contains(logged, "Hub runner heartbeat failed") {
-					t.Fatalf("catalog failure caused heartbeat failure log: %q", logged)
+					t.Fatalf("probe failure caused heartbeat failure log: %q", logged)
 				}
 				if strings.Contains(logged, secret) || strings.Contains(logged, "Bearer") {
-					t.Fatalf("logs leaked catalog ResponseError payload: %q", logged)
+					t.Fatalf("logs leaked ResponseError payload: %q", logged)
 				}
 				if !strings.Contains(logged, "backend=codex") || !strings.Contains(logged, "error=provider_rpc_error") {
 					t.Fatalf("logs missing safe poller classification: %q", logged)
+				}
+				if got := strings.Count(logged, "provider status poll failed"); got != 1 {
+					t.Fatalf("provider status poll failed log count = %d, want 1: %q", got, logged)
 				}
 			}
 		})
