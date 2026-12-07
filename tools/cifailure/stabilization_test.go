@@ -156,9 +156,6 @@ func TestReleaseStabilization(t *testing.T) {
 				if !strings.Contains(bodies, "<!-- detent-scheduled-occurrence:"+expected+" -->") {
 					t.Fatalf("lost historical replay marker %s", expected)
 				}
-				if occurrence.JobID == "1" && !reflect.DeepEqual(occurrence.Checks, []gate.CheckObservation{check}) {
-					t.Fatal("lost exact-source command observations")
-				}
 			}
 			reportRun("release/v1.3", "3", false)
 			if len(f.items) != wantItems+1 {

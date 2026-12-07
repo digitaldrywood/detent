@@ -29,7 +29,7 @@ type RoundVerdictExecution interface {
 	RecordRoundVerdict(context.Context, progresscheck.RoundInput) error
 }
 
-func (r *Runner) decideRound(ctx context.Context, req RunRequest, backend workspace.Backend, info workspace.Info, issue workspace.Issue, phase, feedback string, result RunResult, runErr error, canReimplement bool, retry func(error) error) (progresscheck.RoundAssessment, error) {
+func (r *Runner) decideRound(ctx context.Context, req RunRequest, backend workspace.Backend, info workspace.Info, issue workspace.Issue, phase, feedback string, result RunResult, runErr error, canReimplement bool, _ func(error) error) (progresscheck.RoundAssessment, error) {
 	if !req.phaseReceipts {
 		return progresscheck.RoundAssessment{}, nil
 	}
@@ -41,13 +41,7 @@ func (r *Runner) decideRound(ctx context.Context, req RunRequest, backend worksp
 	if !ok {
 		return progresscheck.RoundAssessment{}, errors.New("phase receipt authority is unavailable")
 	}
-	roundCtx, roundCancel := context.WithTimeout(ctx, progresscheck.MaxRoundDuration)
-	defer roundCancel()
-	if retry == nil && runworkspace.NormalizeRunMode(req.Mode) == RunModeImplement {
-		workflow, _, _, _ := r.runtimeSnapshot()
-		retry = r.roundRetry(roundCtx, req, phase, nil, &progresscheck.RoundDeadlines{}, roundRetryDelay(workflow.Config.Agent.MaxRetryBackoffMS))
-	}
-	return progresscheck.RunRound(roundCtx, retry, authority.VerifyPhaseAuthority, execution.RecordRoundVerdict, func(ctx context.Context) (progresscheck.RoundAssessment, progresscheck.RoundInput, error) {
+	return progresscheck.RunRound(ctx, authority.VerifyPhaseAuthority, execution.RecordRoundVerdict, func(ctx context.Context) (progresscheck.RoundAssessment, progresscheck.RoundInput, error) {
 		return r.assessRound(ctx, execution, req, backend, info, issue, phase, feedback, result, runErr, canReimplement)
 	})
 }
@@ -102,18 +96,6 @@ func (r *Runner) assessRound(ctx context.Context, execution RoundVerdictExecutio
 		return progresscheck.RoundAssessment{}, progresscheck.RoundInput{}, fmt.Errorf("read prior round verdict: %w", err)
 	}
 	workflow, runtime, _, _ := r.runtimeSnapshot()
-	var checklist *tracker.ExecutionChecklist
-	if owner, ok := req.Execution.(interface {
-		ExecutionChecklist(context.Context) (*tracker.ExecutionChecklist, error)
-	}); ok && req.phaseReceipts {
-		checklist, err = owner.ExecutionChecklist(ctx)
-		if err != nil {
-			r.logWorkerEventLevel(slog.LevelWarn, req.Issue, "worker_round_checklist_unavailable", "error", err)
-		}
-		if err != nil || checklist != nil && checklist.Revision != progresscheck.ChecklistRevision(req.Issue.Description, workflow.Config.Policy.ID) {
-			checklist = nil
-		}
-	}
 	fallback := progresscheck.RoundAssessment{Action: progresscheck.RoundContinue, NextPhase: "implement"}
 	completion := "none"
 	var criteria []gate.CriterionEvidence
@@ -243,7 +225,7 @@ func (r *Runner) assessRound(ctx context.Context, execution RoundVerdictExecutio
 	return progresscheck.AssessRound(ctx, progresscheck.RoundEvidence{
 		Phase: phase, Head: head, Tree: tree, Signature: signature,
 		Issue: req.Issue.Description, Findings: findings, Feedback: feedback, Completion: completion,
-		HumanDiscussion: discussion.String(), AttemptHistory: attemptHistory, Criteria: criteria, Previous: previous, Checklist: checklist, ProviderBoundary: providerBoundary, ProviderError: runErr,
+		HumanDiscussion: discussion.String(), AttemptHistory: attemptHistory, Criteria: criteria, Previous: previous, ProviderBoundary: providerBoundary, ProviderError: runErr,
 	}, fallback, canReimplement, canAskHuman, generate)
 }
 

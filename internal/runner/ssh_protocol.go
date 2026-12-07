@@ -250,7 +250,7 @@ func sshSentinels() []error {
 		ErrOperatorStopped, ErrMergeRevoked, ErrLaneRevoked, ErrCIUnavailable, ErrModelPermitUnavailable,
 		ErrMergeWorkerStartupTimeout, ErrMergeWorkerDurationExceeded, ErrAgentTurnCleanup, ErrWorkerProcessReap, ErrProviderSessionUnretired, ErrLandingNotReviewed, ErrValidatorInfrastructure,
 		ErrDeliverableRecoveryExhausted, ErrSubscriptionAuthRequired, ErrHubUnavailable, ErrExecutionAuthorityUnavailable, ErrNativeRecoveryRequired, ErrWorkerSessionStartUncertain,
-		ErrChangeSourceVersionSuperseded, ErrPhaseReceiptsUnsupported, progresscheck.ErrRoundVerdictRejected, progresscheck.ErrChecklistSuperseded}
+		ErrChangeSourceVersionSuperseded, ErrPhaseReceiptsUnsupported, progresscheck.ErrRoundVerdictRejected}
 }
 
 func encodeSSHError(err error) *sshError {

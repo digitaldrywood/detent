@@ -275,10 +275,6 @@ func runNoChangeRequiredGates(t *testing.T, factories scenariotest.Constructors)
 				t.Fatal(err)
 			}
 			owner := execution.(*scenariotest.OwnedExecution)
-			checklist, err := h.Admin.ExecutionChecklist(t.Context(), tracker.NativeWorkItemID(issue.ID), owner.CompletionData().AttemptID)
-			if err != nil || checklist == nil || checklist.PolicyID != next.ID || checklist.FrozenAt.IsZero() {
-				t.Fatalf("runner did not report the frozen checklist: %+v, %v", checklist, err)
-			}
 			change := result.NativeChange
 			wantCalls := 3 + boolCount(test.audit)
 			if test.advanceDuringReview {

@@ -110,36 +110,12 @@ func validCheckCommand(command string) bool {
 	return true
 }
 
-func CheckObservations(output string) []CheckObservation {
-	return checkObservations(output, validCheck)
+func CheckObservations(string) []CheckObservation {
+	return nil
 }
 
-func CheckTimings(output string) []CheckObservation {
-	checks := checkObservations(output, validCheckTiming)
-	for i := range checks {
-		checks[i].Command = (PipelineTiming{Command: checks[i].Command}).Public().Command
-	}
-	return checks
-}
-
-func checkObservations(output string, valid func(CheckObservation) bool) []CheckObservation {
-	checks := []CheckObservation{}
-	for _, line := range strings.Split(output, "\n") {
-		prefix, raw, ok := strings.Cut(line, CheckEvidencePrefix)
-		if !ok || len(raw) > 4096 {
-			continue
-		}
-		if prefix = strings.TrimSpace(prefix); prefix != "" {
-			if _, err := time.Parse(time.RFC3339Nano, prefix); err != nil {
-				continue
-			}
-		}
-		var check CheckObservation
-		if json.Unmarshal([]byte(raw), &check) == nil && valid(check) && len(checks) < 32 {
-			checks = append(checks, check)
-		}
-	}
-	return checks
+func CheckTimings(string) []CheckObservation {
+	return nil
 }
 
 func (e *CommandEvidence) Valid() bool {

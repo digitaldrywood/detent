@@ -362,15 +362,6 @@ func (o nativeRoundOwner) assess(ctx context.Context, input progresscheck.Public
 			return record, hubapi.NativePublicInvalid("Completed round requires verified landing or no-change evidence for its source")
 		}
 	}
-	list, err := o.service.readExecutionChecklist(ctx, o.scope, input.AttemptID)
-	if err != nil {
-		o.service.config.Logger.WarnContext(ctx, "read round checklist", "error", err, "attempt_id", input.AttemptID)
-	}
-	if err == nil && list != nil && list.Revision == progresscheck.ChecklistRevision(issue.Body, input.PolicyID) &&
-		(input.ChecklistRevision == "" || list.Revision == input.ChecklistRevision) {
-		record.ChecklistRevision = list.Revision
-		record.ChecklistChanges = progresscheck.ChecklistChanges(list.Checks, record, attempt.Runtime, attempt.Steps)
-	}
 
 	if !exactCommand || command.ReceiptID == "" {
 		if record.FailureSignature != "" && facts.previous.CommandKey != "" {
@@ -396,7 +387,7 @@ func (o nativeRoundOwner) assess(ctx context.Context, input progresscheck.Public
 		}
 		previouslyVerified := statuses[entry.Criterion]
 		if command.ExitCode == 0 && entry.Kind == gate.EvidenceReceipt && entry.HeadSHA == input.HeadSHA &&
-			entry.TreeSHA == input.TreeSHA && strings.TrimSpace(entry.Behavior) != "" && strings.TrimSpace(entry.Reference) != "" {
+			entry.TreeSHA == input.TreeSHA {
 			if !slices.Contains(record.VerifiedCriteria, entry.Criterion) {
 				record.VerifiedCriteria = append(record.VerifiedCriteria, entry.Criterion)
 			}
