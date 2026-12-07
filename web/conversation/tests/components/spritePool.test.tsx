@@ -550,8 +550,10 @@ describe("Sprite pool setup and attention", () => {
     expect(dialog.getByText("gh auth login --hostname github.com --git-protocol https")).toBeDefined();
     expect(dialog.getByText("gh auth setup-git")).toBeDefined();
     expect(dialog.getByText("sprite console -o example-org-two -s sprite-beta")).toBeDefined();
-    expect(dialog.getByTestId("sprite-commit-signing-guidance")).toBeDefined();
-    expect(dialog.getByRole("link", { name: "Commit signing setup guide" }).getAttribute("href")).toBe("https://github.com/digitaldrywood/detent/blob/main/docs/sprite-runners.md#commit-signing");
+    const signingGuidance = dialog.getByTestId("sprite-commit-signing-guidance");
+    expect(signingGuidance.textContent).toContain("#2001");
+    expect(signingGuidance.textContent).toContain("not yet available");
+    expect(dialog.getByRole("link", { name: "Commit signing setup (#2001)" }).getAttribute("href")).toBe("https://github.com/digitaldrywood/detent/blob/main/docs/sprite-runners.md#commit-signing");
     expect(dialog.getByTestId("sprite-console-org-unresolved")).toBeDefined();
     expect(dialog.queryByRole("button", { name: /console command for sprite-unresolved/ })).toBeNull();
     expect(dialog.getByText("claude auth login")).toBeDefined();
