@@ -1775,6 +1775,13 @@ func (l *LocalGit) removeWorktreeForce(ctx context.Context, path string) error {
 	if err != nil {
 		return err
 	}
+	if !contextHoldsWorkspaceUse(ctx, path) {
+		releaseUse, ok := l.uses.TryCleanup(filepath.Clean(path))
+		if !ok {
+			return fmt.Errorf("%w: workspace %s is in use", ErrWorkspacePreserved, path)
+		}
+		defer releaseUse()
+	}
 	releaseSession, ok := openSessions.TryCleanup(filepath.Clean(path))
 	if !ok {
 		return fmt.Errorf("%w: workspace %s has an open session", ErrWorkspacePreserved, path)

@@ -420,6 +420,17 @@ func (l *LocalGit) FinalizeNativeWork(ctx context.Context, info Info, issue Issu
 	if err := verifyFinalizedWorktree(ctx, info.Path); err != nil {
 		return "", err
 	}
+	if issue.NoChangeNeeded && gitexec.ValidHead(base) {
+		headNow, headErr := runGitAt(ctx, info.Path, "rev-parse", "--verify", "HEAD")
+		if headErr != nil {
+			return "", headErr
+		}
+		if strings.TrimSpace(headNow) != base {
+			if _, ffErr := runGitAt(ctx, info.Path, "merge", "--ff-only", base); ffErr != nil {
+				return "", fmt.Errorf("fast-forward no-change branch to current base: %w", withCommandOutput(ffErr))
+			}
+		}
+	}
 	if !issue.NoChangeNeeded && gitexec.ValidHead(base) {
 		headNow, headErr := runGitAt(ctx, info.Path, "rev-parse", "--verify", "HEAD")
 		if headErr != nil {

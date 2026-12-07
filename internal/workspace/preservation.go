@@ -248,27 +248,58 @@ func retainedGitCommitCount(ctx context.Context, path, revision, branch string) 
 	if err != nil {
 		return 0, fmt.Errorf("inspect remote tracking refs: %w", err)
 	}
-	trackingRef := ""
-	if b := strings.TrimSpace(branch); b != "" {
-		trackingRef = "refs/remotes/" + defaultGitRemote + "/" + b
+	type remoteTrack struct {
+		headRef string
+		tip     string
 	}
-	args := []string{"rev-list", "--count", revision, "--not"}
+	byRemote := make(map[string][]remoteTrack)
+	remoteOrder := make([]string, 0)
 	for _, line := range strings.Split(refsOut, "\n") {
 		fields := strings.Fields(line)
 		if len(fields) != 2 {
 			continue
 		}
 		refName, tip := fields[0], fields[1]
-		if trackingRef != "" && refName == trackingRef {
-			out, err := runGitAtWithEnv(ctx, path, []string{"GIT_TERMINAL_PROMPT=0"}, "ls-remote", "--heads", "--refs", defaultGitRemote, "refs/heads/"+strings.TrimSpace(branch))
-			if err == nil {
-				if remoteFields := strings.Fields(out); len(remoteFields) >= 1 && remoteFields[0] == tip {
-					args = append(args, tip)
-				}
-			}
+		rest, ok := strings.CutPrefix(refName, "refs/remotes/")
+		if !ok {
 			continue
 		}
-		args = append(args, tip)
+		remote, remoteBranch, ok := strings.Cut(rest, "/")
+		if !ok || remote == "" || remoteBranch == "" || remoteBranch == "HEAD" {
+			continue
+		}
+		if _, seen := byRemote[remote]; !seen {
+			remoteOrder = append(remoteOrder, remote)
+		}
+		byRemote[remote] = append(byRemote[remote], remoteTrack{
+			headRef: "refs/heads/" + remoteBranch,
+			tip:     tip,
+		})
+	}
+	args := []string{"rev-list", "--count", revision, "--not"}
+	for _, remote := range remoteOrder {
+		tracks := byRemote[remote]
+		lsArgs := make([]string, 0, 3+len(tracks))
+		lsArgs = append(lsArgs, "ls-remote", "--heads", "--refs", remote)
+		expected := make(map[string]string, len(tracks))
+		for _, track := range tracks {
+			lsArgs = append(lsArgs, track.headRef)
+			expected[track.headRef] = track.tip
+		}
+		out, err := runGitAtWithEnv(ctx, path, []string{"GIT_TERMINAL_PROMPT=0"}, lsArgs...)
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(out, "\n") {
+			fields := strings.Fields(line)
+			if len(fields) < 2 {
+				continue
+			}
+			liveSHA, liveRef := fields[0], fields[1]
+			if expected[liveRef] == liveSHA && liveSHA != "" {
+				args = append(args, liveSHA)
+			}
+		}
 	}
 	output, err := runGitAt(ctx, path, args...)
 	if err != nil {

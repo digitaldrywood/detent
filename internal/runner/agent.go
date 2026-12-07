@@ -1855,13 +1855,12 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 			run.retireItemLanding()
 		}
 	})
-	if usage, ok := run.runWorkspace.(workspace.Usage); ok {
-		release, err := usage.Use(ctx, run.workspaceIssue)
-		if err != nil {
-			return RunResult{}, err
-		}
-		run.addCleanup(release)
+	heldCtx, releaseUse, err := workspace.AcquireWorkspaceUse(ctx, run.runWorkspace, run.workspaceIssue)
+	if err != nil {
+		return RunResult{}, err
 	}
+	ctx = heldCtx
+	run.addCleanup(releaseUse)
 	r.logWorkerEvent(run.req.Issue, "worker_workspace_create_started", telemetry.WorkAttemptIDKey, run.req.WorkAttemptID)
 	if err := r.publishWorkspaceCreateStarted(run.req); err != nil {
 		return RunResult{}, err
@@ -4406,12 +4405,13 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 			return gate.ValidatorResult{}, fmt.Errorf("%w: native review requires the held item workspace", ErrValidatorInfrastructure)
 		}
 	}
-	if usage, ok := runWorkspace.(workspace.Usage); ok && req.retainedReview == nil {
-		release, err := usage.Use(ctx, workspaceIssue)
+	if req.retainedReview == nil {
+		heldCtx, releaseUse, err := workspace.AcquireWorkspaceUse(ctx, runWorkspace, workspaceIssue)
 		if err != nil {
 			return gate.ValidatorResult{}, err
 		}
-		defer release()
+		ctx = heldCtx
+		defer releaseUse()
 	}
 	r.logWorkerEvent(req.Issue, "worker_check_workspace_create_started")
 	ctx, stopHooks := runworkspace.WithHooks(ctx)
