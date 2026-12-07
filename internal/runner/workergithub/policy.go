@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -723,6 +724,38 @@ func PrepareProcessEnvironment(ctx context.Context, workspacePath string, env pr
 	return tempDir, env, cleanup, nil
 }
 
+func CheckLaunchBudget(ctx context.Context, policy Policy, onRateLimits func(*telemetry.RateLimits) error) error {
+	if !policy.Enabled {
+		return nil
+	}
+	classified, err := policy.ClassifyCredential(ctx)
+	if err != nil {
+		return err
+	}
+	budget, err := classified.probe(ctx)
+	if err != nil {
+		classified.logProbeFailure("launch_probe", err)
+		return nil
+	}
+	if err := classified.observe(budget, onRateLimits); err != nil {
+		classified.logProbeFailure("launch_observation", err)
+	}
+	return classified.reserveError(budget)
+}
+
+func (p Policy) logProbeFailure(operation string, err error) {
+	if p.Logger == nil {
+		return
+	}
+	p.Logger.Warn("worker github REST budget observation unavailable",
+		"scope", "instance",
+		"project_id", p.ProjectID,
+		"credential_identity", p.CredentialIdentity,
+		"operation", operation,
+		"error", err,
+	)
+}
+
 func (p Policy) ClassifyCredential(ctx context.Context) (Policy, error) {
 	if !p.Enabled {
 		p.CredentialMode = CredentialDisabled
@@ -890,6 +923,34 @@ func (p Policy) probeContext(ctx context.Context) (context.Context, context.Canc
 	return withProbeTimeout(ctx)
 }
 
+func (p Policy) observe(budget budgetSnapshot, onRateLimits func(*telemetry.RateLimits) error) error {
+	consumer := telemetry.RESTConsumerWorker
+	usageAttribution := "worker"
+	if p.CredentialMode == CredentialShared {
+		consumer = telemetry.RESTConsumerSharedPool
+		usageAttribution = "indeterminate"
+	}
+	if p.Logger != nil {
+		p.Logger.Info(
+			"github rest budget summary",
+			"consumer", consumer,
+			"project_id", p.ProjectID,
+			"issue_identifier", p.IssueIdentifier,
+			"credential_identity", p.CredentialIdentity,
+			"remaining", budget.Remaining,
+			"used", budget.Used,
+			"limit", budget.Limit,
+			"reserve", p.MinRemaining,
+			"usage_attribution", usageAttribution,
+			"reset_at", budget.ResetAt,
+		)
+	}
+	if onRateLimits == nil {
+		return nil
+	}
+	return onRateLimits(&telemetry.RateLimits{GitHubRESTBudgets: []telemetry.RESTBudget{p.restBudget(budget)}})
+}
+
 func (p Policy) restBudget(budget budgetSnapshot) telemetry.RESTBudget {
 	resetAt := budget.ResetAt
 	observedAt := budget.ObservedAt
@@ -909,6 +970,35 @@ func (p Policy) restBudget(budget budgetSnapshot) telemetry.RESTBudget {
 		ResetAt:             &resetAt,
 		ObservedAt:          &observedAt,
 	}
+}
+
+func (p Policy) reserveError(budget budgetSnapshot) error {
+	if p.MinRemaining <= 0 || budget.Remaining > p.MinRemaining {
+		return nil
+	}
+	if p.Logger != nil {
+		p.Logger.Warn(
+			"worker github rest budget reached reserved headroom",
+			"consumer", p.BudgetConsumer(),
+			"project_id", p.ProjectID,
+			"issue_identifier", p.IssueIdentifier,
+			"credential_identity", p.CredentialIdentity,
+			"remaining", budget.Remaining,
+			"worker_reserved_headroom", p.MinRemaining,
+			"orchestrator_dispatch_floor", p.OrchestratorFloor,
+			"limit", budget.Limit,
+			"reset_at", budget.ResetAt,
+		)
+	}
+	return fmt.Errorf(
+		"%w: consumer=%s credential_identity=%s remaining=%s reserve=%s reset_at=%s",
+		ErrRESTReserved,
+		p.BudgetConsumer(),
+		p.CredentialIdentity,
+		strconv.FormatInt(budget.Remaining, 10),
+		strconv.FormatInt(p.MinRemaining, 10),
+		budget.ResetAt.Format(time.RFC3339),
+	)
 }
 
 func (p Policy) BudgetConsumer() string {

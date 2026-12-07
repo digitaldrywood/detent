@@ -1938,10 +1938,10 @@ func TestNativeRunnerPublishesOnlyAfterRecovery(t *testing.T) {
 					request.RecoveryAttemptID = 1
 				}
 			}
-			_, err = r.Run(t.Context(), request)
+			result, err := r.Run(t.Context(), request)
 			if test.workerAuth {
-				if githubCredentialReads != 1 || identityReads != 1 || budgetReads != 0 {
-					t.Fatalf("worker credential/identity/budget reads = %d/%d/%d, want 1/1/0", githubCredentialReads, identityReads, budgetReads)
+				if githubCredentialReads != 1 || identityReads != 1 || budgetReads != 1 {
+					t.Fatalf("worker credential/identity/budget reads = %d/%d/%d, want 1/1/1", githubCredentialReads, identityReads, budgetReads)
 				}
 				policy := agent.request.workerGitHub
 				if !policy.Enabled || policy.Token != "native-worker-token" || policy.PrincipalID != 42 || policy.Principal.Login != "detent-worker[bot]" {
@@ -1950,6 +1950,13 @@ func TestNativeRunnerPublishesOnlyAfterRecovery(t *testing.T) {
 				variables := agent.request.Environment.Variables
 				if variables["GH_CONFIG_DIR"] != filepath.Join(agent.request.TempDir, "github-cli") || variables["GH_TOKEN"] != "" || variables["GITHUB_TOKEN"] != "" {
 					t.Fatal("native worker lost its isolated GitHub environment")
+				}
+				if result.RateLimits == nil || len(result.RateLimits.GitHubRESTBudgets) != 1 {
+					t.Fatal("native worker omitted its GitHub budget accounting")
+				}
+				budget := result.RateLimits.GitHubRESTBudgets[0]
+				if budget.CredentialIdentity != policy.CredentialIdentity || budget.CredentialIdentity == "" || budget.Consumer != telemetry.RESTConsumerWorker || budget.Remaining != 4200 || budget.MinRemainingReserve != 500 {
+					t.Fatalf("native worker budget = %+v", budget)
 				}
 			} else if githubCredentialReads != 0 || identityReads != 0 || budgetReads != 0 {
 				t.Fatal("native coding resolved or used an unused GitHub credential")
@@ -3385,6 +3392,7 @@ func TestRunAgentBackendTurnAppliesWorkerGitHubPolicy(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			backend := &workerGitHubCaptureBackend{}
+			var rateLimitUpdates int
 			_, runErr, cleanupErr := runAgentBackendTurn(context.Background(), backend, AgentTurnRequest{
 				Workspace: t.TempDir(),
 				Environment: procgroup.Environment{Variables: map[string]string{
@@ -3392,9 +3400,17 @@ func TestRunAgentBackendTurnAppliesWorkerGitHubPolicy(t *testing.T) {
 					"GITHUB_TOKEN": "ambient-github",
 				}},
 				workerGitHub: tt.policy,
-			}, nil)
+			}, func(update AgentUpdate) error {
+				if update.Type == AgentUpdateRateLimits && update.RateLimits != nil && len(update.RateLimits.GitHubRESTBudgets) == 1 {
+					rateLimitUpdates++
+				}
+				return nil
+			})
 			if runErr != nil || cleanupErr != nil {
 				t.Fatalf("runAgentBackendTurn() errors = %v, %v", runErr, cleanupErr)
+			}
+			if tt.policy.Enabled && rateLimitUpdates != 1 {
+				t.Fatalf("rateLimitUpdates = %d, want 1", rateLimitUpdates)
 			}
 			variables := backend.request.Environment.Variables
 			if variables["GH_TOKEN"] != "" || variables["GITHUB_TOKEN"] != "" {
