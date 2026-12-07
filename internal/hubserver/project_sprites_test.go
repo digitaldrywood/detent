@@ -927,3 +927,61 @@ func TestWakeSpriteRunnersForRemoteChecks(t *testing.T) {
 		t.Fatalf("wake paths after 2 queued jobs = %v, want sprite-alpha then sprite-beta", gotPaths)
 	}
 }
+
+func TestWakeSpriteRunnersForRemoteChecksIgnoresBusyAwakeSprite(t *testing.T) {
+	t.Parallel()
+
+	var mu sync.Mutex
+	var wakePaths []string
+	client := &http.Client{Transport: spritesTestTransport(func(request *http.Request) (*http.Response, error) {
+		if request.Method == http.MethodPost {
+			mu.Lock()
+			wakePaths = append(wakePaths, request.URL.Path)
+			mu.Unlock()
+		}
+		return spritesTestResponse(`{"type":"complete"}`, http.StatusOK), nil
+	})}
+
+	f, scope, runners := newSpriteWakeFixture(t, client, true, time.Minute, "sprite-alpha", "sprite-beta")
+	submitter := placementFixtureRunner(t, f, "local-submitter", "acct", false, 4, "gpt-5.4")
+
+	now := f.service.config.Clock()
+	placementFixtureHeartbeat(t, f, runners[0].binding.RunnerID, now)
+	createResp := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items", f.token, tracker.CreateIssue{
+		Mutation: tracker.Mutation{IdempotencyKey: "busy-sprite-lease-1"},
+		Title:    "Busy sprite lease",
+		Body:     strings.Repeat("Full issue content. ", 80) + issueContractTestSections,
+		State:    "Done",
+	})
+	requireNativeStatus(t, createResp, http.StatusOK)
+	var created tracker.NativeIssue
+	decodeHubResponse(t, createResp, &created)
+	if created.WorkItemID == "" {
+		t.Fatal("expected non-empty work_item_id")
+	}
+	spriteFixtureExec(t, f, `UPDATE runner_identities SET capacity_limit=1 WHERE organization_id=$1 AND runner_id=$2`, scope.Organization, runners[0].binding.RunnerID)
+	spriteFixtureExec(t, f, `INSERT INTO leases(organization_id,project_id,runner_id,lease_id,issue_id,machine_id,session_id,work_item_revision,acquired_at,renewed_at,expires_at)
+		SELECT organization_id,project_id,$3,'lease_busy_alpha',id,$4,'session_busy_alpha',revision,$5,$5,$6 FROM issues WHERE organization_id=$1 AND native_id=$2`,
+		scope.Organization, created.WorkItemID, runners[0].binding.RunnerID, runners[0].binding.MachineID, now, now.Add(time.Hour))
+	spriteFixtureExec(t, f, `INSERT INTO runner_lease_assignments(organization_id,lease_id,runner_id,assigned_at) VALUES($1,'lease_busy_alpha',$2,$3)`,
+		scope.Organization, runners[0].binding.RunnerID, now)
+
+	resp := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/check-jobs", submitter.redemption.Credential, map[string]any{
+		"idempotency_key": "key-busy-alpha",
+		"work_item_id":    "wi-remote-check-busy",
+		"head_sha":        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		"git_ref":         "refs/detent/checks/wi-remote-check-busy/key-1",
+		"command":         "make pr-gate",
+		"required_os":     "linux",
+	})
+	requireNativeStatus(t, resp, http.StatusOK)
+	f.service.spriteWakeWork.Wait()
+
+	mu.Lock()
+	gotPaths := append([]string(nil), wakePaths...)
+	mu.Unlock()
+
+	if len(gotPaths) != 1 || gotPaths[0] != "/v1/sprites/sprite-beta/services/detent-runner/start" {
+		t.Fatalf("wake paths with busy awake sprite-alpha = %v, want wake for sprite-beta", gotPaths)
+	}
+}

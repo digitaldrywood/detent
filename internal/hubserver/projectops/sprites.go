@@ -358,7 +358,13 @@ func (s *SpriteService) WakeSpriteRunnersForRemoteChecks(ctx context.Context, sc
 				paused := now.Sub(rview.LastHeartbeatAt) >= SpriteRunnerIdle
 				woke := record.Record.Machine.SpriteWokenAt
 				pending := paused && woke != nil && !now.Before(*woke) && now.Sub(*woke) < time.Minute
-				if !paused || pending {
+				if !paused {
+					if rview.Used < rview.CapacityLimit {
+						awakeOrPending++
+					}
+					continue
+				}
+				if pending {
 					awakeOrPending++
 					continue
 				}
