@@ -61,6 +61,14 @@ build_tmp="$output_dir/tmp"
 mkdir -p "$build_home" "$build_tmp"
 validator_home="$validator_dir/home"
 mkdir -p "$validator_home"
+if [ "$(uname -s)" = Darwin ] && [ -n "${HOME:-}" ] && [ -e "$HOME/Library/Keychains" ]; then
+  for target_home in "$build_home" "$validator_home"; do
+    mkdir -p "$target_home/Library"
+    if [ ! -e "$target_home/Library/Keychains" ] && [ ! -L "$target_home/Library/Keychains" ]; then
+      ln -s "$HOME/Library/Keychains" "$target_home/Library/Keychains"
+    fi
+  done
+fi
 toolchain_env=(PATH="$PATH" LANG="${LANG:-en_US.UTF-8}" TMPDIR="$build_tmp" GOCACHE="$GOCACHE" GOPATH="$gopath" GOMODCACHE="$gomodcache" GOTOOLCHAIN="${GOTOOLCHAIN:-auto}" npm_config_cache="$npm_cache" PLAYWRIGHT_BROWSERS_PATH="$browsers" TEST_PROCS="$procs")
 build_env=(env -i HOME="$build_home" "${toolchain_env[@]}")
 validator_env=(env -i HOME="$validator_home" "${toolchain_env[@]}")
