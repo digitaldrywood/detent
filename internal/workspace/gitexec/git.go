@@ -237,8 +237,7 @@ func IsLocalGitCommand(cmd *exec.Cmd) bool {
 			}
 			switch a {
 			case "--count", "--reverse", "--first-parent", "--topo-order",
-				"--no-merges", "--left-right", "--ancestry-path", "--parents", "-n", "--not",
-				"--objects", "--no-object-names":
+				"--no-merges", "--left-right", "--ancestry-path", "--parents", "-n", "--not":
 				continue
 			default:
 				if strings.HasPrefix(a, "--max-count=") ||
@@ -277,24 +276,25 @@ func IsLocalGitCommand(cmd *exec.Cmd) bool {
 		if len(rest) == 2 && (rest[0] == "blob" || rest[0] == "-t" || rest[0] == "-s" || rest[0] == "-e") {
 			return true
 		}
-		if len(rest) == 1 && rest[0] == "--batch-check=%(objectname) %(objecttype)" {
-			return true
-		}
 		return false
 	case "for-each-ref":
+		var hasCount, hasFormat bool
 		positional := 0
 		for _, a := range rest {
 			if strings.HasPrefix(a, "-") {
 				switch a {
-				case "--count=1", "--format=%(refname)", "--format=update %(refname) %(objectname)":
-					continue
+				case "--count=1":
+					hasCount = true
+				case "--format=%(refname)":
+					hasFormat = true
 				default:
 					return false
 				}
+				continue
 			}
 			positional++
 		}
-		return positional == 1
+		return hasCount && hasFormat && positional == 1
 	case "symbolic-ref":
 		positional := 0
 		for _, a := range rest {

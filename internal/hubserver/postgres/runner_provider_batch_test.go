@@ -395,6 +395,9 @@ func TestRunnerProviderReportsPreserveFidelity(t *testing.T) {
 						if step.unchanged && probe.mutations != 0 {
 							t.Errorf("unchanged skills mutated %d rows", probe.mutations)
 						}
+						if step.name == "fresh" && probe.mutations != 1 {
+							t.Errorf("freshness-only skill heartbeat mutated %d statements (want 1 header upsert for %d skills)", probe.mutations, size)
+						}
 						got, truncated, err := s.RunnerProjectSkills(t.Context(), "prj_report", "runner_first", step.at, runnerstore.MaxProjectSkills)
 						if err != nil {
 							return err

@@ -85,6 +85,8 @@ func UpdateRunnerSession(ctx context.Context, tx pgcore.Transaction, record runn
 	return insertRunnerSessionHistory(ctx, tx, history)
 }
 
+const RunnerSessionProcessesSQL = `SELECT ` + SessionColumns + ` FROM runner_sessions WHERE organization_id=$1 AND project_id=$2 AND attempt_id IN (SELECT a.id FROM native_attempts a JOIN leases l ON l.organization_id=a.organization_id AND l.lease_id=a.lease_id WHERE a.organization_id=$1 AND l.machine_id=$3 AND ($4='' OR a.id=$4)) AND worker_reaped_at IS NULL AND (worker_pid>0 OR completed_at IS NULL) ORDER BY id LIMIT $5`
+
 func RunnerSessionProcesses(ctx context.Context, tx pgcore.Transaction, project tracker.ProjectID, machine, attempt string, sessionIDs []int64, limit int) ([]runnersession.Record, error) {
 	if limit < 1 || limit > 201 {
 		return nil, corestore.ErrInvalidPage
@@ -96,7 +98,7 @@ func RunnerSessionProcesses(ctx context.Context, tx pgcore.Transaction, project 
 	if len(sessionIDs) > 0 {
 		rows, err = tx.DB.Query(ctx, `SELECT `+SessionColumns+` FROM runner_sessions WHERE organization_id=$1 AND project_id=$2 AND id=ANY($6::bigint[]) AND attempt_id IN (SELECT a.id FROM native_attempts a JOIN leases l ON l.organization_id=a.organization_id AND l.lease_id=a.lease_id WHERE a.organization_id=$1 AND l.machine_id=$3 AND ($4='' OR a.id=$4)) AND worker_reaped_at IS NULL AND (worker_pid>0 OR completed_at IS NULL) ORDER BY id LIMIT $5`, tx.Organization, project, machine, attempt, limit, sessionIDs)
 	} else {
-		rows, err = tx.DB.Query(ctx, `SELECT `+SessionColumns+` FROM runner_sessions WHERE organization_id=$1 AND project_id=$2 AND attempt_id IN (SELECT a.id FROM native_attempts a JOIN leases l ON l.organization_id=a.organization_id AND l.lease_id=a.lease_id WHERE a.organization_id=$1 AND l.machine_id=$3 AND ($4='' OR a.id=$4)) AND worker_reaped_at IS NULL AND (worker_pid>0 OR completed_at IS NULL) ORDER BY id LIMIT $5`, tx.Organization, project, machine, attempt, limit)
+		rows, err = tx.DB.Query(ctx, RunnerSessionProcessesSQL, tx.Organization, project, machine, attempt, limit)
 	}
 	if err != nil {
 		return nil, pgcore.MapError(ctx, err)

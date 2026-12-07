@@ -5475,6 +5475,14 @@ type RunnerProjectSkill struct {
 	ReportedAt     time.Time
 }
 
+type RunnerProjectSkillReport struct {
+	OrganizationID tracker.OrganizationID
+	ProjectID      tracker.ProjectID
+	RunnerID       string
+	ReportedAt     time.Time
+	HasSkills      bool
+}
+
 type RunnerProviderModelEffort struct {
 	OrganizationID tracker.OrganizationID
 	RunnerID       string
