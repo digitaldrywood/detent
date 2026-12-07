@@ -3,6 +3,7 @@ package model
 import (
 	"errors"
 	"strings"
+	"time"
 )
 
 var (
@@ -64,4 +65,18 @@ type PhaseSource struct {
 	Branch  string
 	HeadSHA string
 	TreeSHA string
+}
+
+type DiffStat struct {
+	Files          int       `json:"files"`
+	Added          int       `json:"added"`
+	Removed        int       `json:"removed"`
+	Fingerprint    string    `json:"fingerprint,omitempty"`
+	TreeSHA        string    `json:"tree_sha,omitempty"`
+	HeadSHA        string    `json:"head_sha,omitempty"`
+	HeadObservedAt time.Time `json:"head_observed_at,omitzero"`
+}
+
+func (s DiffStat) IsEmpty() bool {
+	return s.Files == 0 && s.Added == 0 && s.Removed == 0 && s.Fingerprint == ""
 }

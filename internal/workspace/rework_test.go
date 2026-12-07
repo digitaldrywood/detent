@@ -3861,6 +3861,69 @@ func TestPrepareReworkPreservesConflictResultWhenRecordBaseFails(t *testing.T) {
 	}
 }
 
+func TestPrepareReworkClearsCheckpointDiffStatWhenRebaseRefusesLaterDirtyEdit(t *testing.T) {
+	t.Parallel()
+	source := initSourceRepo(t)
+	remote := initBareRemote(t)
+	runGit(t, source, "remote", "add", "origin", remote)
+	runGit(t, source, "push", "-u", "origin", "main")
+
+	owner, err := NewLocalGit(LocalGitOptions{Root: t.TempDir(), SourceRoot: source, AutoBranch: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	issue := Issue{Identifier: "example#checkpoint-later-dirty", NativeRework: true, ProgressBaseRef: "main"}
+	info, err := owner.Create(t.Context(), issue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeCheckpointFile(t, info.Path, "retained.txt", "staged work\n")
+	runGit(t, info.Path, "add", "retained.txt")
+	writeCheckpointFile(t, info.Path, "retained.txt", "latest uncommitted work\n")
+	checkpoint := publishLegacyCheckpointFixture(t, info, issue)
+	runGit(t, source, "worktree", "remove", "--force", info.Path)
+	checkpoint.HeadSHA = ""
+	issue.Checkpoint = &checkpoint
+
+	info, err = owner.Create(t.Context(), issue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diff, err := owner.DiffStat(t.Context(), info, issue); err != nil || diff.IsEmpty() {
+		t.Fatalf("restored checkpoint is not dirty: %+v, %v", diff, err)
+	}
+	headBeforeRestore := strings.TrimSpace(runGit(t, info.Path, "rev-parse", "HEAD"))
+
+	writeCheckpointFile(t, source, "upstream.txt", "upstream\n")
+	runGit(t, source, "add", "upstream.txt")
+	runGit(t, source, "commit", "-m", "upstream advance")
+	runGit(t, source, "push", "origin", "main")
+
+	editedAfterRestore := false
+	prepared, err := owner.PrepareRework(t.Context(), info, issue, MergePrepareOptions{TargetBranch: "main"}, func(context.Context) error {
+		if !editedAfterRestore {
+			headNow := strings.TrimSpace(runGit(t, info.Path, "rev-parse", "HEAD"))
+			if headNow != headBeforeRestore {
+				writeCheckpointFile(t, info.Path, "README.md", "edited after checkpoint commit\n")
+				editedAfterRestore = true
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("PrepareRework() error = %v, want nil", err)
+	}
+	if !editedAfterRestore {
+		t.Fatal("validation callback never observed restored checkpoint commit")
+	}
+	if prepared.Status != MergePrepareStatusDirty {
+		t.Fatalf("PrepareRework() status = %q, want %q", prepared.Status, MergePrepareStatusDirty)
+	}
+	if !prepared.DiffStat.IsEmpty() || prepared.DiffStat != (DiffStat{}) {
+		t.Fatalf("PrepareRework() DiffStat = %+v, want empty DiffStat", prepared.DiffStat)
+	}
+}
+
 func waitForWorktreeLockWaiter(ctx context.Context, path string, want int, early func() error) error {
 	ticker := time.NewTicker(time.Millisecond)
 	defer ticker.Stop()

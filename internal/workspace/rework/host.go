@@ -58,6 +58,7 @@ type Result struct {
 	HeadSHA       string
 	Status        model.MergePrepareStatus
 	Message       string
+	DiffStat      model.DiffStat
 }
 
 type RecoveryHead struct {
@@ -120,7 +121,7 @@ type Host struct {
 	AcquireWorktreeOperation     func(ctx context.Context, path string) (func(), error)
 	RunCommit                    func(ctx context.Context, path string, env []string, args ...string) (string, error)
 	RecoveryState                func(ctx context.Context, info model.Info) (RecoveryHead, error)
-	CaptureDiffStat              func(ctx context.Context, path string, includeIndex bool) (string, error)
+	CaptureDiffStat              func(ctx context.Context, path string, includeIndex bool) (model.DiffStat, error)
 	WorkspaceRecoveryFingerprint func(parts ...string) string
 	EnsureHeadRefDirs            func(ctx context.Context, path string) error
 	RefuseProtected              func(reason string) error

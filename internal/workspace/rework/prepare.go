@@ -109,11 +109,11 @@ func (h *Host) VerifyRecovery(ctx context.Context, info model.Info, issue Issue,
 	if _, err := h.Git.Run(ctx, replay, "-c", "core.hooksPath="+os.DevNull, "checkout", "-B", info.Branch, sourceHead); err != nil {
 		return false, err
 	}
-	fingerprint, err := h.CaptureDiffStat(ctx, replay, true)
+	stat, err := h.CaptureDiffStat(ctx, replay, true)
 	if err != nil {
 		return false, err
 	}
-	if h.WorkspaceRecoveryFingerprint(sourceHead, fingerprint) != sourceDigest {
+	if h.WorkspaceRecoveryFingerprint(sourceHead, stat.Fingerprint) != sourceDigest {
 		return false, nil
 	}
 	_, rebaseErr := h.RunCommit(ctx, replay, nil, "-c", "core.hooksPath="+os.DevNull, "-c", "rerere.enabled=false", "rebase", "--no-update-refs", "--no-autostash", "--no-rebase-merges", onto)
@@ -125,11 +125,11 @@ func (h *Host) VerifyRecovery(ctx context.Context, info model.Info, issue Issue,
 	if err != nil {
 		return false, err
 	}
-	fingerprint, err = h.CaptureDiffStat(ctx, replay, true)
+	stat, err = h.CaptureDiffStat(ctx, replay, true)
 	if err != nil {
 		return false, err
 	}
-	if strings.TrimSpace(head) != observed.HeadSHA || h.WorkspaceRecoveryFingerprint(strings.TrimSpace(head), fingerprint) != observed.WorkspaceFingerprint {
+	if strings.TrimSpace(head) != observed.HeadSHA || h.WorkspaceRecoveryFingerprint(strings.TrimSpace(head), stat.Fingerprint) != observed.WorkspaceFingerprint {
 		return false, nil
 	}
 	replayDir, err := h.Git.PathFor(ctx, replay, "rebase-merge")
@@ -512,11 +512,12 @@ func (h *Host) prepare(ctx context.Context, info model.Info, issue Issue, opts O
 		return Result{}, err
 	}
 	if dirty {
-		if _, err := h.CaptureDiffStat(ctx, info.Path, true); err != nil {
+		diff, err := h.CaptureDiffStat(ctx, info.Path, true)
+		if err != nil {
 			return Result{}, err
 		}
 		if !issue.HasCheckpoint {
-			return Result{Status: model.MergePrepareStatusDirty}, nil
+			return Result{Status: model.MergePrepareStatusDirty, DiffStat: diff}, nil
 		}
 		treeSHA, isTransaction, matches, err := h.FetchCheckpointForRestore(ctx)
 		if err != nil {
@@ -532,7 +533,7 @@ func (h *Host) prepare(ctx context.Context, info model.Info, issue Issue, opts O
 			return Result{}, err
 		}
 		if isTransaction || !matches(ctx, info.Path) {
-			return Result{Status: model.MergePrepareStatusDirty}, nil
+			return Result{Status: model.MergePrepareStatusDirty, DiffStat: diff}, nil
 		}
 		staged, err := h.Git.Run(ctx, info.Path, "diff", "--cached", "--raw", "HEAD")
 		if err != nil {
@@ -544,7 +545,7 @@ func (h *Host) prepare(ctx context.Context, info model.Info, issue Issue, opts O
 				return Result{}, err
 			}
 			if staged != "" {
-				return Result{Status: model.MergePrepareStatusDirty}, nil
+				return Result{Status: model.MergePrepareStatusDirty, DiffStat: diff}, nil
 			}
 		}
 		if err := validate(ctx); err != nil {
@@ -563,7 +564,7 @@ func (h *Host) prepare(ctx context.Context, info model.Info, issue Issue, opts O
 			return Result{}, err
 		}
 		if strings.TrimSpace(headNow) != headBefore || indexNow != indexBefore {
-			return Result{Status: model.MergePrepareStatusDirty}, nil
+			return Result{Status: model.MergePrepareStatusDirty, DiffStat: diff}, nil
 		}
 		if _, err := h.Git.Run(ctx, info.Path, "read-tree", treeSHA); err != nil {
 			return Result{}, fmt.Errorf("stage restored rework checkpoint: %w", err)
@@ -581,7 +582,7 @@ func (h *Host) prepare(ctx context.Context, info model.Info, issue Issue, opts O
 			return Result{}, err
 		}
 		if dirty {
-			return Result{Status: model.MergePrepareStatusDirty}, nil
+			return Result{Status: model.MergePrepareStatusDirty, DiffStat: diff}, nil
 		}
 	}
 	if base == "" {
@@ -653,10 +654,11 @@ func (h *Host) prepare(ctx context.Context, info model.Info, issue Issue, opts O
 						return Result{}, dirtyErr
 					}
 					if dirtyNow {
-						if _, diffErr := h.CaptureDiffStat(ctx, info.Path, true); diffErr != nil {
+						diff, diffErr := h.CaptureDiffStat(ctx, info.Path, true)
+						if diffErr != nil {
 							return Result{}, diffErr
 						}
-						return Result{Status: model.MergePrepareStatusDirty, BaseSHA: issue.SourceVersionBaseSHA, HeadSHA: head}, nil
+						return Result{Status: model.MergePrepareStatusDirty, BaseSHA: issue.SourceVersionBaseSHA, HeadSHA: head, DiffStat: diff}, nil
 					}
 					return Result{Status: model.MergePrepareStatusClean, BaseSHA: issue.SourceVersionBaseSHA, HeadSHA: head}, nil
 				}
@@ -749,10 +751,12 @@ func (h *Host) prepare(ctx context.Context, info model.Info, issue Issue, opts O
 			return Result{}, dirtyErr
 		}
 		if dirtyNow {
-			if _, diffErr := h.CaptureDiffStat(ctx, info.Path, true); diffErr != nil {
+			diff, diffErr := h.CaptureDiffStat(ctx, info.Path, true)
+			if diffErr != nil {
 				return Result{}, diffErr
 			}
 			prepared.Status = model.MergePrepareStatusDirty
+			prepared.DiffStat = diff
 		}
 	}
 	prepared.BaseSHA = base

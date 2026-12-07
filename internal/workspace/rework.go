@@ -98,7 +98,7 @@ func issueForRework(issue Issue) rework.Issue {
 	return out
 }
 
-func (l *LocalGit) reworkHost(issue Issue, capturedDiff *DiffStat) *rework.Host {
+func (l *LocalGit) reworkHost(issue Issue) *rework.Host {
 	return &rework.Host{
 		Git:                  reworkGit(),
 		SigningFailureMarker: commitSigningFailureMarker,
@@ -121,16 +121,7 @@ func (l *LocalGit) reworkHost(issue Issue, capturedDiff *DiffStat) *rework.Host 
 				WorkspaceFingerprint: state.WorkspaceFingerprint,
 			}, nil
 		},
-		CaptureDiffStat: func(ctx context.Context, path string, includeIndex bool) (string, error) {
-			stat, err := gitDiffStat(ctx, path, includeIndex)
-			if err != nil {
-				return "", err
-			}
-			if capturedDiff != nil {
-				*capturedDiff = stat
-			}
-			return stat.Fingerprint, nil
-		},
+		CaptureDiffStat:              gitDiffStat,
 		WorkspaceRecoveryFingerprint: workspaceRecoveryFingerprint,
 		EnsureHeadRefDirs: func(ctx context.Context, path string) error {
 			metadata, err := inspectGitMetadata(ctx, path)
@@ -173,52 +164,48 @@ func (l *LocalGit) reworkHost(issue Issue, capturedDiff *DiffStat) *rework.Host 
 }
 
 func (l *LocalGit) PrepareRework(ctx context.Context, info Info, issue Issue, opts MergePrepareOptions, validate func(context.Context) error) (MergePrepareResult, error) {
-	var dirtyDiff DiffStat
-	res, err := l.reworkHost(issue, &dirtyDiff).Prepare(ctx, info, issueForRework(issue), rework.Options{
+	res, err := l.reworkHost(issue).Prepare(ctx, info, issueForRework(issue), rework.Options{
 		Remote:       opts.Remote,
 		TargetBranch: opts.TargetBranch,
 	}, validate)
-	out := MergePrepareResult{
+	return MergePrepareResult{
 		ConflictPaths: res.ConflictPaths,
 		BaseSHA:       res.BaseSHA,
 		HeadSHA:       res.HeadSHA,
 		Status:        res.Status,
 		Message:       res.Message,
-	}
-	if res.Status == MergePrepareStatusDirty {
-		out.DiffStat = dirtyDiff
-	}
-	return out, err
+		DiffStat:      res.DiffStat,
+	}, err
 }
 
 func (l *LocalGit) VerifyReworkRecovery(ctx context.Context, info Info, issue Issue, sourceHead, sourceDigest string, observed RecoveryState) (bool, error) {
-	return l.reworkHost(issue, nil).VerifyRecovery(ctx, info, issueForRework(issue), sourceHead, sourceDigest, rework.RecoveryHead{
+	return l.reworkHost(issue).VerifyRecovery(ctx, info, issueForRework(issue), sourceHead, sourceDigest, rework.RecoveryHead{
 		HeadSHA:              observed.HeadSHA,
 		WorkspaceFingerprint: observed.WorkspaceFingerprint,
 	})
 }
 
 func (l *LocalGit) FinalizeNativeWork(ctx context.Context, info Info, issue Issue, validate func(context.Context) error) (string, error) {
-	return l.reworkHost(issue, nil).FinalizeNativeWork(ctx, info, issueForRework(issue), validate)
+	return l.reworkHost(issue).FinalizeNativeWork(ctx, info, issueForRework(issue), validate)
 }
 
 func (l *LocalGit) verifyReworkBranch(ctx context.Context, info Info, issue Issue) (bool, error) {
-	return l.reworkHost(issue, nil).VerifyBranch(ctx, info)
+	return l.reworkHost(issue).VerifyBranch(ctx, info)
 }
 
 func (l *LocalGit) resolveRemoteHeadTarget(ctx context.Context, path, remote string, issue Issue) (string, string, error) {
-	return l.reworkHost(issue, nil).ResolveRemoteHeadTarget(ctx, path, remote, issueForRework(issue))
+	return l.reworkHost(issue).ResolveRemoteHeadTarget(ctx, path, remote, issueForRework(issue))
 }
 
 func (l *LocalGit) resolveReworkTargetBase(ctx context.Context, path string, issue Issue, opts MergePrepareOptions) (string, string, error) {
-	return l.reworkHost(issue, nil).ResolveTargetBase(ctx, path, issueForRework(issue), rework.Options{
+	return l.reworkHost(issue).ResolveTargetBase(ctx, path, issueForRework(issue), rework.Options{
 		Remote:       opts.Remote,
 		TargetBranch: opts.TargetBranch,
 	})
 }
 
 func (l *LocalGit) verifyPausedRebaseState(ctx context.Context, path string, issue Issue, opts MergePrepareOptions) error {
-	return l.reworkHost(issue, nil).VerifyPausedRebaseState(ctx, path, issueForRework(issue), rework.Options{
+	return l.reworkHost(issue).VerifyPausedRebaseState(ctx, path, issueForRework(issue), rework.Options{
 		Remote:       opts.Remote,
 		TargetBranch: opts.TargetBranch,
 	})
