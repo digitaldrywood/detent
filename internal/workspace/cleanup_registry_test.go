@@ -297,7 +297,7 @@ func TestLocalGitReconcileUnrecordedWorkspaces(t *testing.T) {
 		{name: "external worktree does not block recorded cleanup", external: true, recorded: true, wantRemoved: 1},
 		{name: "managed symlink still refused", symlink: true},
 		{name: "dirty without registry", work: "dirty", wantPreserved: 1},
-		{name: "unpushed without registry", work: "unpushed", wantRemoved: 1},
+		{name: "unpushed without registry", work: "unpushed", wantPreserved: 1},
 		{name: "active issue", active: true, wantActive: 1},
 		{name: "active process", process: true, wantActive: 1},
 		{name: "uninspectable orphan", work: "broken", wantPreserved: 1},

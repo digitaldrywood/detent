@@ -95,7 +95,7 @@ func TestLocalGitReconcileRechecksPreservation(t *testing.T) {
 					active = []Issue{issue}
 				}
 				result, err := backend.ReconcileResiduals(t.Context(), active)
-				removed := work == "published" || work == "merged" || work == "unpushed" || work == "detached"
+				removed := work == "published" || work == "merged"
 				retained := !removed && work != "active issue" && work != "active process"
 				// An unrecorded detached worktree cannot establish automatic branch ownership.
 				unowned := record == "unrecorded" && work == "detached"

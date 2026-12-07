@@ -2093,12 +2093,10 @@ func (s *runnerRun) prepareWorkspaceIssue(ctx context.Context) error {
 }
 
 func (s *runnerRun) prepareNativeLanding(ctx context.Context) (context.Context, RunResult, bool, error) {
-	initialTarget, initialErr := s.landing.LandingTarget(ctx)
-	if initialErr != nil && !errors.Is(initialErr, ErrLandingNotReviewed) {
+	if _, initialErr := s.landing.LandingTarget(ctx); initialErr != nil && !errors.Is(initialErr, ErrLandingNotReviewed) {
 		return ctx, RunResult{}, false, fmt.Errorf("resolve landing target: %w", initialErr)
 	}
-	deferLandingStart := initialErr == nil && initialTarget.MergeResolution && !initialTarget.GitHubPullRequest
-	if runtime, ok := s.req.Execution.(LandingRuntimeExecution); ok && !deferLandingStart {
+	if runtime, ok := s.req.Execution.(LandingRuntimeExecution); ok {
 		if err := runtime.StartLanding(ctx, s.req.WorkAttemptID, s.req.Generation); err != nil {
 			var refusal *workspace.LandRefusal
 			if errors.As(err, &refusal) {
