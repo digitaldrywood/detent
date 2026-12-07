@@ -151,7 +151,6 @@ type DeliverableState = model.DeliverableState
 
 type ReworkPreparer interface {
 	PrepareRework(context.Context, Info, Issue, MergePrepareOptions, func(context.Context) error) (MergePrepareResult, error)
-	VerifyReworkRecovery(context.Context, Info, Issue, string, string, RecoveryState) (bool, error)
 }
 
 type NativeWorkFinalizer interface {
@@ -841,12 +840,8 @@ func (l *LocalGit) Create(ctx context.Context, issue Issue) (result Info, return
 		if err := l.fetchCheckpointRef(ctx, &checkpoint); err != nil {
 			return Info{}, err
 		}
-		retainProgress := issue.Checkpoint == nil && checkpoint.Transaction == nil
-		if checkpoint.Transaction != nil && !issue.NativeRework && !issue.RequireCheckpoint && ownsCheckpointRef(issue, checkpoint.Ref) {
-			issue.Checkpoint, issue.FreshCheckout = nil, true
-		} else if err := l.bindCheckpointBranch(issue, info, &checkpoint); err != nil {
-			return Info{}, err
-		} else if _, isDir, err := pathExists(info.Path); err != nil {
+		retainProgress := issue.Checkpoint == nil
+		if _, isDir, err := pathExists(info.Path); err != nil {
 			return Info{}, err
 		} else if !issue.FreshCheckout && isDir && l.isSourceWorktree(ctx, info.Path) && (retainProgress || checkpointMatches(ctx, info.Path, &checkpoint)) {
 			issue.Checkpoint = nil

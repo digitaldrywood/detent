@@ -17,7 +17,6 @@ type PhaseReceiptExecution interface {
 type PhasePublisher interface {
 	PushItemPhase(context.Context, workspace.Info, workspace.Issue, func(context.Context) error) (string, string, string, error)
 	ItemPhaseHead(context.Context, workspace.Info, workspace.Issue) (string, string, error)
-	PreserveItemPhaseHistory(context.Context, workspace.Info, workspace.Issue, workspace.PhaseSource, func(context.Context) error) (string, error)
 }
 
 func PublishPhase(ctx context.Context, execution PhaseReceiptExecution, backend workspace.Backend, info workspace.Info, issue workspace.Issue, carry *tracker.NativePhaseContinuation, phase, input string) (workspace.PhaseSource, error) {

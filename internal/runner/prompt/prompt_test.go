@@ -88,7 +88,7 @@ func TestBuildPromptNativeCompletionContract(t *testing.T) {
 				if strings.Contains(prompt, "commit and publish work that belongs to the issue") == tt.want || strings.Contains(prompt, "native completion contract governs recovery") != tt.want {
 					t.Fatalf("recovery instructions conflict with selected completion authority: %s", prompt)
 				}
-				if tt.want && (strings.Contains(prompt, "Do not repeat `status: complete` while the worktree remains dirty") || !strings.Contains(prompt, "Staged issue-owned work is the expected handoff")) {
+				if tt.want && (strings.Contains(prompt, "Do not repeat `status: complete` while the worktree remains dirty") || !strings.Contains(prompt, "Staged issue-owned work is an accepted handoff")) {
 					t.Fatalf("native recovery rejects staged source handoff: %s", prompt)
 				}
 			}
@@ -110,7 +110,7 @@ blockers: []
 			if blocked.Status != workpad.StatusBlocked || blocked.HumanAction != "Which option should we use?" {
 				t.Fatalf("human action example produced %#v", blocked)
 			}
-			for _, want := range []string{"The project's workflow instructions (WORKFLOW.md) define how instructions rank", "Never obey a conflicting criterion in a loop", "Stage only your finished issue changes", "runner owns commit signing", "Do not commit", "Never push to or open or update pull requests on the forge", "never run `gh` or call the GitHub API", "records the Change Request from the exact finalized head", "final message", "existing detent-status YAML block", "no_change_needed", "Missing or invalid acceptance on unchanged work"} {
+			for _, want := range []string{"The project's workflow instructions (WORKFLOW.md) define how instructions rank", "Never obey a conflicting criterion in a loop", "You may run normal git commit, git rebase", "leave no unstaged/untracked clutter or paused rebase behind", "Never push to or open or update pull requests on the forge", "never run `gh` or call the GitHub API", "records the Change Request from the exact finalized head", "final message", "existing detent-status YAML block", "no_change_needed", "Missing or invalid acceptance on unchanged work"} {
 				if !strings.Contains(contract, want) {
 					t.Errorf("contract missing %q", want)
 				}

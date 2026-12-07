@@ -143,19 +143,15 @@ func TestReplacementItemPhaseCheckout(t *testing.T) {
 		{name: "remote matches the receipt", receipted: true},
 		{name: "replacement runner discards work from a lease lost mid-implement", receipted: true, dirty: true},
 		{name: "lease lost after first push before receipt"},
-		{name: "unrelated branch before first receipt", diverges: true, want: "does not descend from the item base"},
-		{name: "replacement object forges ancestry", receipted: true, diverges: true, override: "replace", want: "does not descend"},
-		{name: "graft forges ancestry", receipted: true, diverges: true, override: "graft", want: "does not descend"},
+		{name: "rebased divergent Git tip recovers remote head", receipted: true, diverges: true},
 		{name: "lease lost after a later push before receipt", receipted: true, advance: true},
 		{name: "overwrite a stale remote tip on replay", receipted: true, advance: true, beforePush: "diverge"},
 		{name: "merge-advanced head preserves the receipted tree", receipted: true, advance: true, sameTree: true},
 		{name: "recovered ref rewound before publication", receipted: true, advance: true, beforePush: "rewind"},
 		{name: "recovered ref deleted before publication", receipted: true, advance: true, beforePush: "delete"},
 		{name: "intended commit published after recovery", receipted: true, advance: true, beforePush: "publish"},
-		{name: "divergent Git tip without a receipt", receipted: true, diverges: true, want: "does not descend from its latest phase receipt"},
 		{name: "latest receipt contains the older published Change", receipted: true, advance: true, published: "ancestor"},
-		{name: "latest receipt omits the older published Change", receipted: true, advance: true, published: "side", want: "selected item history does not contain the published Change"},
-		{name: "newer Git tip with mismatched receipt tree", receipted: true, advance: true, wrongTree: true, want: "tree differs from its latest phase receipt"},
+		{name: "matching Git tip with mismatched receipt tree", receipted: true, wrongTree: true, want: "tree differs from its latest phase receipt"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newLandingFixture(t)
@@ -201,9 +197,10 @@ func TestReplacementItemPhaseCheckout(t *testing.T) {
 					runGit(t, f.info.Path, "push", "origin", remoteHead+":refs/heads/unrelated")
 				}
 				runGit(t, f.remote, "update-ref", ref, remoteHead, receipt.HeadSHA)
+				wantHead = remoteHead
 			}
 			if tc.wrongTree {
-				receipt.TreeSHA = strings.TrimSpace(runGit(t, f.info.Path, "rev-parse", "HEAD^{tree}"))
+				receipt.TreeSHA = strings.TrimSpace(runGit(t, f.info.Path, "rev-parse", base+"^{tree}"))
 			}
 			source := initSourceRepo(t)
 			runGit(t, source, "remote", "add", "origin", f.remote)
