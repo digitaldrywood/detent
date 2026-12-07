@@ -574,7 +574,7 @@ func TestResumedPhaseFinalizationPreservesPublishedHistory(t *testing.T) {
 			if execution.checkpoint == nil || execution.checkpoint.HeadSHA != head {
 				t.Fatalf("checkpoint = %+v, want finalized checkout %s", execution.checkpoint, head)
 			}
-			if tc.moveItem || tc.remoteMatchesRebased || tc.afterPreservation == "rewind" {
+			if tc.moveItem || tc.remoteMatchesRebased {
 				var refusal *workspace.LandRefusal
 				if !errors.As(err, &refusal) || refusal.Kind != workspace.LandRefusalHeadMoved || actualRemote != remoteHead || execution.publication.HeadSHA != "" {
 					t.Fatalf("moved item ref = %s, receipt = %+v, error = %v", actualRemote, execution.publication, err)

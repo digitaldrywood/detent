@@ -157,14 +157,13 @@ func TestPublishPhaseVerifiesReceiptedRemoteHistory(t *testing.T) {
 		name, remote    string
 		noCheckoutFence bool
 		newPhase        bool
-		wantRefusal     bool
 	}{
 		{name: "reuse receipt at the remote head"},
-		{name: "reuse after ref deletion", remote: "deleted", wantRefusal: true},
-		{name: "reuse after ref rewind", remote: "rewound", wantRefusal: true},
+		{name: "reuse restores deleted remote ref", remote: "deleted"},
+		{name: "reuse restores rewound remote ref", remote: "rewound"},
 		{name: "review continuation verifies the remote from the Hub", noCheckoutFence: true},
-		{name: "review continuation needs the receipt fence", remote: "deleted", noCheckoutFence: true, wantRefusal: true},
-		{name: "local and remote rewound before a new phase", remote: "rewound", newPhase: true, wantRefusal: true},
+		{name: "review continuation restores deleted remote ref", remote: "deleted", noCheckoutFence: true},
+		{name: "local and remote rewound before a new phase", remote: "rewound", newPhase: true},
 		{name: "already published descendant receives a new receipt", remote: "advanced", newPhase: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -200,12 +199,11 @@ func TestPublishPhaseVerifiesReceiptedRemoteHistory(t *testing.T) {
 			switch tc.remote {
 			case "deleted":
 				git("-C", remote, "update-ref", "-d", ref, receipt.HeadSHA)
-				wantRemote = ""
 			case "rewound":
 				git("-C", remote, "update-ref", ref, base, receipt.HeadSHA)
-				wantRemote = base
 				if tc.newPhase {
 					git("-C", info.Path, "update-ref", "HEAD", base, receipt.HeadSHA)
+					wantRemote = base
 				}
 			case "advanced":
 				git("-C", info.Path, "commit", "--allow-empty", "-m", "Intended next phase")
@@ -230,12 +228,7 @@ func TestPublishPhaseVerifiesReceiptedRemoteHistory(t *testing.T) {
 			execution := &phaseExecution{}
 			carry := &tracker.NativePhaseContinuation{RepositoryURL: remote, LastPushed: &receipt, Receipts: []tracker.NativePhaseReceipt{receipt}}
 			published, err := PublishPhase(ctx, execution, backend, info, issue, carry, phase, "")
-			if tc.wantRefusal {
-				var refusal *workspace.LandRefusal
-				if !errors.As(err, &refusal) || refusal.Kind != workspace.LandRefusalHeadMoved || execution.receipts != 0 {
-					t.Fatalf("publication = %+v, error = %v, receipts = %d, want head_moved", published, err, execution.receipts)
-				}
-			} else if tc.newPhase {
+			if tc.newPhase {
 				if err != nil || execution.receipts != 1 || execution.head != wantRemote || published.HeadSHA != wantRemote {
 					t.Fatalf("descendant reconciliation = %+v, error = %v, receipt = %+v", published, err, execution)
 				}
