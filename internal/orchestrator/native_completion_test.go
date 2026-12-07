@@ -1421,7 +1421,7 @@ func TestNativeChangeRunCompletion(t *testing.T) {
 				if len(attempts.completions) != 1 || scheduling.releases != 1 {
 					t.Fatal("human completion replayed after settlement")
 				}
-				if orch.recoverCauseBlockedIssue(t.Context(), &state, blocked.Issue, now.Add(24*time.Hour)) {
+				if orch.recoverBlockedIssue(t.Context(), &state, blocked.Issue, now.Add(24*time.Hour)) {
 					t.Fatal("human outcome automatically recovered")
 				}
 				return

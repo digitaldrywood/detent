@@ -11,7 +11,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/forgeavailability"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/selector"
-	"github.com/digitaldrywood/detent/internal/staleness"
 )
 
 func ConfigFromWorkflow(cfg workflowconfig.Config) Config {
@@ -147,37 +146,8 @@ func ConfigFromWorkflow(cfg workflowconfig.Config) Config {
 			SessionsMultiple: cfg.Observability.Efficiency.AnomalySessionsMultiple,
 			DwellMultiple:    cfg.Observability.Efficiency.AnomalyDwellMultiple,
 		},
-		Staleness: stalenessConfigFromWorkflow(cfg.Observability.Staleness, cfg.Tracker.TerminalStates),
-		StalenessDelivery: staleness.DeliveryConfig{
-			WebhookURL: cfg.Observability.Staleness.Webhook.URL,
-			Headers:    cloneStringMap(cfg.Observability.Staleness.Webhook.Headers),
-			Timeout:    durationFromMillis(cfg.Observability.Staleness.Webhook.TimeoutMS),
-		},
 		StrandedActiveThreshold: durationFromSeconds(cfg.Observability.StrandedActiveThresholdSeconds),
 		DispatchStallThreshold:  durationFromSeconds(cfg.Observability.DispatchStallThresholdSeconds),
-	}
-}
-
-func stalenessConfigFromWorkflow(cfg workflowconfig.StalenessObservability, terminalStates []string) staleness.Config {
-	lanes := make([]staleness.LaneThreshold, 0, len(cfg.Lanes))
-	for _, lane := range cfg.Lanes {
-		lanes = append(lanes, staleness.LaneThreshold{
-			State:     lane.State,
-			Threshold: time.Duration(lane.ThresholdHours) * time.Hour,
-			HumanGate: lane.HumanGate,
-		})
-	}
-	return staleness.Config{
-		Enabled:                       cfg.Enabled,
-		Lanes:                         lanes,
-		HumanGateRearm:                time.Duration(cfg.HumanGateRearmHours) * time.Hour,
-		LaneReentryWindow:             time.Duration(cfg.LaneReentryWindowHours) * time.Hour,
-		NoCompletionThreshold:         time.Duration(cfg.NoCompletionHours) * time.Hour,
-		NoMergeThreshold:              time.Duration(cfg.NoMergeHours) * time.Hour,
-		RepeatedDecisionCount:         cfg.RepeatedDecisionCount,
-		RepeatedDecisionWindow:        time.Duration(cfg.RepeatedWindowHours) * time.Hour,
-		RepeatedDecisionBenignReasons: append([]string(nil), cfg.RepeatedDecisionBenignReasons...),
-		TerminalStates:                append([]string(nil), terminalStates...),
 	}
 }
 
@@ -208,12 +178,6 @@ func normalizeConfig(cfg Config) Config {
 	}
 	if cfg.DispatchStallThreshold <= 0 {
 		cfg.DispatchStallThreshold = durationFromSeconds(workflowconfig.DefaultDispatchStallThresholdSeconds)
-	}
-	if cfg.Staleness.HumanGateRearm <= 0 {
-		cfg.Staleness.HumanGateRearm = time.Duration(workflowconfig.DefaultStalenessHumanGateRearmHours) * time.Hour
-	}
-	if cfg.Staleness.LaneReentryWindow <= 0 {
-		cfg.Staleness.LaneReentryWindow = time.Duration(workflowconfig.DefaultStalenessLaneReentryWindowHours) * time.Hour
 	}
 	if cfg.MergeWorkerStartupTimeout <= 0 {
 		cfg.MergeWorkerStartupTimeout = durationFromMillis(workflowconfig.DefaultMergeWorkerStartupTimeoutMS)
@@ -294,9 +258,6 @@ func normalizeConfig(cfg Config) Config {
 	cfg.SelectorContext.Persona = strings.TrimSpace(cfg.SelectorContext.Persona)
 	cfg.WorkerHosts = normalizeWorkerHosts(cfg.WorkerHosts)
 	cfg.SelectorPersona = strings.TrimSpace(cfg.SelectorPersona)
-	cfg.Staleness.Lanes = append([]staleness.LaneThreshold(nil), cfg.Staleness.Lanes...)
-	cfg.StalenessDelivery.WebhookURL = strings.TrimSpace(cfg.StalenessDelivery.WebhookURL)
-	cfg.StalenessDelivery.Headers = cloneStringMap(cfg.StalenessDelivery.Headers)
 	if cfg.MaxConcurrentAgentsPerHost < 0 {
 		cfg.MaxConcurrentAgentsPerHost = 0
 	}

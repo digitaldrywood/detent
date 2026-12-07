@@ -47,18 +47,11 @@ type deferredCompletion struct {
 	FenceRetryAt           time.Time                      `json:"fence_retry_at,omitzero"`
 	DeferredAt             time.Time                      `json:"deferred_at"`
 	Availability           deferredCompletionAvailability `json:"availability"`
-	DeliverableRecovery    *deferredDeliverableRecovery   `json:"deliverable_recovery,omitempty"`
 	ForgeAvailability      *forgeWaitMetadata             `json:"worker_forge_availability,omitempty"`
 	GitHubRESTQuota        *github.StatusError            `json:"github_rest_quota,omitempty"`
 	Persisted              bool                           `json:"-"`
 	Execution              json.RawMessage                `json:"execution,omitempty"`
 	AuthorityRestored      bool                           `json:"-"`
-}
-
-type deferredDeliverableRecovery struct {
-	Branch     string                          `json:"branch,omitempty"`
-	Cause      string                          `json:"cause,omitempty"`
-	TypedCause *runpkg.DeliverableCommandError `json:"typed_cause,omitempty"`
 }
 
 type deferredCompletionRequest struct {
@@ -158,19 +151,6 @@ func newDeferredCompletion(event runpkg.Completion, running Running, fenceErr er
 			ErrorClass: availabilityErr.Class,
 		}
 	}
-	var recoveryErr *runpkg.DeliverableRecoveryError
-	if commandErr, deliveryFailure := runpkg.PullRequestDeliverableFailure(event.Err); deliveryFailure && errors.As(event.Err, &recoveryErr) && recoveryErr != nil {
-		record.DeliverableRecovery = &deferredDeliverableRecovery{
-			Branch: strings.TrimSpace(recoveryErr.Branch),
-			Cause:  errorString(recoveryErr.Err),
-			TypedCause: &runpkg.DeliverableCommandError{
-				OperationClass: commandErr.OperationClass,
-				Operation:      commandErr.Operation,
-				Message:        errorString(recoveryErr.Err),
-				ApprovalDenied: commandErr.ApprovalDenied,
-			},
-		}
-	}
 	if availabilityErr, ok := connector.AsTrackerAvailability(fenceErr); ok {
 		record.Availability = deferredCompletionAvailability{
 			Scope:   availabilityErr.Scope.Normalize(),
@@ -238,14 +218,6 @@ func (r deferredCompletion) completion() runpkg.Completion {
 		quota := *r.GitHubRESTQuota
 		quota.Err = errors.Join(github.ErrRateLimited, event.Err)
 		event.Err = &quota
-	}
-	workerAvailabilityKnown := r.ForgeAvailability != nil && (*r.ForgeAvailability == (forgeWaitMetadata{}) || validForgeAvailabilityClass(r.ForgeAvailability.ErrorClass))
-	if r.DeliverableRecovery != nil {
-		if commandErr, deliveryFailure := runpkg.PullRequestDeliverableFailure(r.DeliverableRecovery.TypedCause); workerAvailabilityKnown && deliveryFailure && commandErr != nil {
-			event.Err = &runpkg.DeliverableRecoveryError{Branch: r.DeliverableRecovery.Branch, Err: r.DeliverableRecovery.TypedCause}
-		} else if event.Err == nil {
-			event.Err = &runpkg.DeliverableRecoveryError{Branch: r.DeliverableRecovery.Branch, Err: errors.New(r.DeliverableRecovery.Cause)}
-		}
 	}
 	if r.ForgeAvailability != nil && validForgeAvailabilityClass(r.ForgeAvailability.ErrorClass) {
 		event.Err = forgeavailability.NewError(forgeavailability.Scope{

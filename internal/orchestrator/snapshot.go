@@ -11,7 +11,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/observability"
-	orchstaleness "github.com/digitaldrywood/detent/internal/orchestrator/staleness"
 	"github.com/digitaldrywood/detent/internal/provenance"
 	releasepkg "github.com/digitaldrywood/detent/internal/release"
 	"github.com/digitaldrywood/detent/internal/runtimeoutput"
@@ -134,7 +133,6 @@ func (s State) Snapshot(now time.Time) telemetry.Snapshot {
 		IOPressure:              s.IOPressure,
 		CPUPressure:             s.CPUPressure,
 		DispatchRecoveries:      dispatchRecoverySnapshots(s.DispatchRecoveries, s.PoolName, poolCapacity),
-		StalenessWarnings:       orchstaleness.WarningSnapshots(s.StalenessWarnings),
 		StrandedActiveIssues:    strandedActiveIssues,
 		CleanupFaults:           workspaceCleanupFailureSnapshots(s),
 		WorkspaceRetention:      s.WorkspaceRetention,

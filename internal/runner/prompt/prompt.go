@@ -16,7 +16,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/knowledge"
-	"github.com/digitaldrywood/detent/internal/lessons"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/pathsafe"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -109,11 +108,6 @@ func BuildPrompt(workflow config.Workflow, issue connector.Issue, opts PromptOpt
 	rendered = appendWorkspaceRecoveryBlock(rendered, opts.RecoveryState, native)
 	if opts.PlanOnly {
 		rendered = appendPlanOnlyBlock(rendered)
-	}
-
-	rendered, err = appendLessonsBlock(rendered, workflow.Config.Agent.Lessons, opts.WorkspacePath)
-	if err != nil {
-		return "", err
 	}
 
 	rendered, err = appendKnowledgeBlock(rendered, workflow.Config.Agent.Knowledge)
@@ -925,29 +919,6 @@ func GitHubIssueNumber(identifier string) string {
 		}
 	}
 	return number
-}
-
-func appendLessonsBlock(prompt string, cfg config.Lessons, workspacePath string) (string, error) {
-	if !cfg.Enabled || strings.TrimSpace(workspacePath) == "" || cfg.RecallN <= 0 {
-		return prompt, nil
-	}
-
-	path := cfg.Path
-	if strings.TrimSpace(path) == "" {
-		path = lessons.DefaultPath
-	}
-
-	lessonsPath, err := promptWorkspaceRelativePath(workspacePath, path)
-	if err != nil {
-		return "", err
-	}
-
-	entries, err := lessons.Recent(lessonsPath, cfg.RecallN)
-	if err != nil || len(entries) == 0 {
-		return prompt, nil
-	}
-
-	return strings.TrimRight(prompt, " \t\r\n") + "\n\n## Lessons from prior runs\n\n" + strings.Join(entries, "\n\n"), nil
 }
 
 func appendKnowledgeBlock(prompt string, cfg config.Knowledge) (string, error) {

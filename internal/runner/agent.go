@@ -3100,7 +3100,6 @@ func (s *runnerRun) runTurnLoop(ctx context.Context, sessionCtx context.Context,
 		if s.mode == RunModeImplement {
 			execution = s.r.reconcileFailedPushPublication(sessionCtx, s.runWorkspace, s.info, s.workspaceIssue, s.initialDeliverableState, execution, s.req)
 		}
-		s.recoverPullRequestDeliverable(ctx, sessionCtx, &execution)
 
 		turns := int64(execution.turnCount)
 		if execution.turnStarted && turns == 0 {
@@ -3263,73 +3262,6 @@ func (s *runnerRun) retryAfterResumeFailure(ctx context.Context, sessionCtx cont
 	execution.result.TurnStartRefused = resumeRefused && execution.result.TurnStartRefused
 	s.r.rememberPrompt(s.promptKey, s.prompt, *execution)
 	execution.err = classifyAgentCapacityError(s.backend, s.selection, s.backendConfig, execution.result.RuntimeIdentity, execution.err, execution.result.RateLimits, s.runStartedAt)
-}
-
-func (s *runnerRun) recoverPullRequestDeliverable(ctx context.Context, sessionCtx context.Context, execution *agentTurnExecution) {
-	deliverableErr, ok := recoverablePullRequestDeliverable(*execution)
-	if !ok {
-		return
-	}
-	branch := strings.TrimSpace(s.info.PublishBranch())
-	if branch == "" {
-		branch = strings.TrimSpace(s.req.Issue.BranchName)
-	}
-	s.r.logWorkerEvent(s.req.Issue, "worker_deliverable_recovery_started",
-		telemetry.WorkAttemptIDKey, s.req.WorkAttemptID,
-		telemetry.DetentSessionIDKey, s.sessionID,
-		"workspace_branch", branch,
-		"deliverable_command", deliverableErr.Operation,
-	)
-	recoveryRequest := s.turnRequest
-	recoveryRequest.Prompt = deliverableRecoveryPrompt(branch, s.req.Issue.PRRepository, deliverableErr)
-	recoveryRequest.Resume = AgentResume{
-		ThreadID:  execution.turnResult.ThreadID,
-		SessionID: execution.turnResult.SessionID,
-	}
-	recoveryRunRequest := s.req
-	recoveryRunRequest.deliverableRecoveryBranch = branch
-	recoveryRunRequest.sessionTurnOffset = execution.turnCount
-	budgetCostOffsetUSD := s.r.usageCostUSD(s.sessionModel, execution.result.Tokens.InputTokens, execution.result.Tokens.CachedInputTokens, execution.result.Tokens.OutputTokens, s.backendConfig.Kind)
-	if s.targetRefObserver != nil {
-		s.initialDeliverableState = s.r.observeWorkspaceDeliverableState(s.runWorkspace, sessionCtx, s.info, s.workspaceIssue, "deliverable_recovery_initial")
-	}
-	recoveryRunRequest.sessionTokenOffset = execution.result.Tokens.TotalTokens
-	recovery := s.runWithCheckpoint(ctx, sessionCtx, recoveryRequest, recoveryRunRequest, execution.result.RuntimeIdentity, budgetCostOffsetUSD)
-	recovery.err = classifyAgentCapacityError(s.backend, s.selection, s.backendConfig, recovery.result.RuntimeIdentity, recovery.err, recovery.result.RateLimits, s.runStartedAt)
-	initialErr := execution.err
-	*execution = mergeAgentTurnExecutions(*execution, recovery)
-	if recovery.err != nil {
-		if recoveryFailure, exhausted := PullRequestDeliverableFailure(recovery.err); exhausted {
-			execution.err = &DeliverableRecoveryError{Branch: branch, Err: errors.Join(initialErr, recovery.err)}
-			execution.result.FinalState = FinalStateNeedsHumanAttention
-			s.r.logWorkerEventLevel(slog.LevelWarn, s.req.Issue, "worker_deliverable_recovery_failed",
-				telemetry.WorkAttemptIDKey, s.req.WorkAttemptID,
-				telemetry.DetentSessionIDKey, s.sessionID,
-				"workspace_branch", branch,
-				"deliverable_command", recoveryFailure.Operation,
-				"error", execution.err,
-			)
-		} else {
-			execution.err = recovery.err
-			execution.result.FinalState = finalStateForTurnError(recovery.err)
-			s.r.logWorkerEventLevel(slog.LevelWarn, s.req.Issue, "worker_deliverable_recovery_interrupted",
-				telemetry.WorkAttemptIDKey, s.req.WorkAttemptID,
-				telemetry.DetentSessionIDKey, s.sessionID,
-				"workspace_branch", branch,
-				"deliverable_command", deliverableErr.Operation,
-				"error", execution.err,
-			)
-		}
-		return
-	}
-	execution.err = nil
-	execution.result.FinalState = FinalStateCompleted
-	s.r.logWorkerEvent(s.req.Issue, "worker_deliverable_recovery_succeeded",
-		telemetry.WorkAttemptIDKey, s.req.WorkAttemptID,
-		telemetry.DetentSessionIDKey, s.sessionID,
-		"workspace_branch", branch,
-		"deliverable_command", deliverableErr.Operation,
-	)
 }
 
 func (s *runnerRun) finalizeTurnExecution(ctx context.Context, cancelSession context.CancelFunc, execution agentTurnExecution, turns int64, verdictAttempted *bool) (RunResult, *workspace.DeliverableState, error) {
@@ -3673,13 +3605,6 @@ func (s *runnerRun) finishRunResult(ctx context.Context, result RunResult, turnE
 	return result, nil
 }
 
-func recoverablePullRequestDeliverable(execution agentTurnExecution) (*DeliverableCommandError, bool) {
-	if execution.err == nil || !execution.result.PullRequestHeadPushed {
-		return nil, false
-	}
-	return PullRequestDeliverableFailure(execution.err)
-}
-
 func (r *Runner) reconcileFailedPushPublication(
 	ctx context.Context,
 	backend workspace.Backend,
@@ -4017,10 +3942,6 @@ func cloneIntPointer(value *int) *int {
 	}
 	clone := *value
 	return &clone
-}
-
-func deliverableRecoveryPrompt(branch string, repository string, deliverableErr *DeliverableCommandError) string {
-	return runprogress.DeliverableRecoveryPrompt(branch, repository, deliverableErr)
 }
 
 func forgeRetryPrompt(retry ForgeRetry, issue connector.Issue) string {
@@ -5959,10 +5880,6 @@ func runprogressUpdate(update AgentUpdate) runprogress.Update {
 		},
 		RateLimits: update.RateLimits,
 	}
-}
-
-func pullRequestLookupAdopts(update AgentUpdate, branch string) bool {
-	return runprogress.PullRequestLookupAdopts(runprogressUpdate(update), branch)
 }
 
 func (p *agentRunProgress) pullRequestUpdated() bool {

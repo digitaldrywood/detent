@@ -190,8 +190,8 @@ func TestReconcilerHydratesRequestedPullRequestDetails(t *testing.T) {
 	if details.Checks.Total != 2 || details.Checks.Passed != 2 || details.Checks.Conclusion != "success" {
 		t.Fatalf("checks = %#v, want two passing contexts", details.Checks)
 	}
-	if details.Reviews.Approvals != 1 || details.Reviews.ChangesRequested != 0 || details.Reviews.Comments != 1 || details.Reviews.Decision != "changes_requested" || details.Reviews.State != "p1" {
-		t.Fatalf("reviews = %#v, want current P1 to block the effective review summary", details.Reviews)
+	if details.Reviews.Approvals != 1 || details.Reviews.ChangesRequested != 0 || details.Reviews.Comments != 1 || details.Reviews.Decision != "approved" || details.Reviews.State != "commented" {
+		t.Fatalf("reviews = %#v, want structured API review summary", details.Reviews)
 	}
 	t.Run("targeted", func(t *testing.T) {
 		repository := reconcileRepository{DefaultBranch: "primary", ID: 100, NodeID: "R_repo", Name: "renamed", Owner: restActor{Login: "new-owner"}, UpdatedAt: updatedAt}
@@ -238,7 +238,7 @@ func TestReconcilerHydratesRequestedPullRequestDetails(t *testing.T) {
 					t.Fatalf("targeted snapshot=%+v", snapshot)
 				}
 				details := snapshot.PullRequestDetails[0]
-				if details.MergeableState == nil || *details.MergeableState != "clean" || details.Checks == nil || details.Checks.Total != 2 || details.Checks.Passed != 2 || details.Checks.Conclusion != "success" || details.Reviews == nil || details.Reviews.Approvals != 1 || details.Reviews.ChangesRequested != 0 || details.Reviews.Comments != 1 || details.Reviews.Decision != "changes_requested" || details.Reviews.State != "p1" {
+				if details.MergeableState == nil || *details.MergeableState != "clean" || details.Checks == nil || details.Checks.Total != 2 || details.Checks.Passed != 2 || details.Checks.Conclusion != "success" || details.Reviews == nil || details.Reviews.Approvals != 1 || details.Reviews.ChangesRequested != 0 || details.Reviews.Comments != 1 || details.Reviews.Decision != "approved" || details.Reviews.State != "commented" {
 					t.Fatalf("targeted facts=%+v", details)
 				}
 			})
