@@ -1528,13 +1528,29 @@ describe("Sprite setup and attention commands", () => {
     const missingCli = {
       ...spriteAlpha,
       project_checkouts: readyCheckouts,
-      problems: [{ code: "backend_missing", subject: "codex", check: "codex --version", message: "The backend prerequisite codex is missing from PATH.", fix_command: "npm install -g @openai/codex", fix_hint: "Install Codex CLI.", first_seen: "2026-10-31T20:00:00Z" }],
+      problems: [{ code: "backend_missing", subject: "codex", check: "codex --version", message: "A configured agent backend is unavailable.", fix_command: "npm install -g @openai/codex", fix_hint: "Install Codex CLI.", first_seen: "2026-10-31T20:00:00Z" }],
     };
     rerender(<RunnerDetailPage runner={missingCli} projects={PROJECTS} editable={false} onClose={vi.fn()} />);
     expect(screen.getByText("Provider CLI missing")).toBeTruthy();
     const missingCliActions = within(screen.getByTestId("sprite-setup-actions"));
     expect(missingCliActions.getByText(/Executable missing on this Sprite/)).toBeTruthy();
     expect(missingCliActions.getByText("npm install -g @openai/codex")).toBeTruthy();
+
+    // Missing sandbox/host prerequisite preserves the prerequisite diagnosis instead of claiming the provider CLI is missing.
+    const missingPrerequisite = {
+      ...spriteAlpha,
+      project_checkouts: readyCheckouts,
+      problems: [{ code: "backend_missing", subject: "native/codex/sandbox", check: "isolation sandbox", message: "The backend prerequisite bubblewrap (bwrap) is missing from PATH.", fix_command: "sudo apt-get install bubblewrap socat", fix_hint: "Install bubblewrap and ensure bwrap is on the runner's PATH.", first_seen: "2026-10-31T20:00:00Z" }],
+    };
+    rerender(<RunnerDetailPage runner={missingPrerequisite} projects={PROJECTS} editable={false} onClose={vi.fn()} />);
+    expect(screen.getByText("Backend prerequisite missing")).toBeTruthy();
+    expect(screen.queryByText("Provider CLI missing")).toBeNull();
+    const missingPrereqActions = within(screen.getByTestId("sprite-setup-actions"));
+    expect(missingPrereqActions.getByText("Backend prerequisite missing (native/codex/sandbox)")).toBeTruthy();
+    expect(missingPrereqActions.getByText("The backend prerequisite bubblewrap (bwrap) is missing from PATH.")).toBeTruthy();
+    expect(missingPrereqActions.getByText("sudo apt-get install bubblewrap socat")).toBeTruthy();
+    expect(missingPrereqActions.queryByText(/Provider CLI missing/)).toBeNull();
+    expect(missingPrereqActions.queryByText(/Executable missing on this Sprite/)).toBeNull();
 
     // All readiness checks cleared: setup commands disappear.
     const ready = { ...spriteAlpha, health: "healthy", project_checkouts: readyCheckouts, problems: [] };

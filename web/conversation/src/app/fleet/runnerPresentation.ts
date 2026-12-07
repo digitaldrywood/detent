@@ -35,6 +35,10 @@ export function isProviderSignInProblem(problem: NonNullable<FleetRunner["proble
   return problem.code === "backend_missing" && (problem.check === "provider sign-in" || problem.message.trim().toLowerCase() === "not signed in");
 }
 
+export function isBackendPrerequisiteProblem(problem: NonNullable<FleetRunner["problems"]>[number]): boolean {
+  return problem.code === "backend_missing" && problem.message.startsWith("The backend prerequisite ");
+}
+
 export function spriteStatusBadge(runner?: FleetRunner, member?: SpritePoolMember): SpriteStatusBadge {
   const status = member?.status;
   if (status === "awaiting_login") return { label: "Awaiting login", variant: "warning" };
@@ -84,8 +88,11 @@ export function runnerProblemLabel(problem: NonNullable<FleetRunner["problems"]>
     return "Commit signing unavailable";
   }
   if (problem.code === "backend_missing") {
-    if (problem.check === "provider sign-in" || problem.message === "not signed in") {
+    if (isProviderSignInProblem(problem)) {
       return "Provider sign-in needed";
+    }
+    if (isBackendPrerequisiteProblem(problem)) {
+      return "Backend prerequisite missing";
     }
     if (problem.check?.endsWith(" --version") || problem.message.toLowerCase().includes("missing from path")) {
       return "Provider CLI missing";
