@@ -865,3 +865,78 @@ it("clears the previous scope report when switching to an uncached project scope
     view.unmount();
   }
 });
+
+it("preserves newer cached data and triggers catch-up when a second observer inherits a stale in-flight read", async () => {
+  vi.stubGlobal("EventSource", ProjectEvents);
+  vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  ProjectEvents.sources = [];
+
+  let resolveStale!: (value: ActivityReport) => void;
+  const stale = new Promise<ActivityReport>((resolve) => {
+    resolveStale = resolve;
+  });
+  let resolveCatchUp!: (value: ActivityReport) => void;
+  const catchUp = new Promise<ActivityReport>((resolve) => {
+    resolveCatchUp = resolve;
+  });
+  mocks.api.activity
+    .mockResolvedValueOnce(report({ running_issues: [attempt(60)], change_sequences: { detent: 2, other: 1 } }))
+    .mockImplementationOnce(() => stale)
+    .mockImplementationOnce(() => catchUp);
+  mocks.api.fleet.mockResolvedValue({ runners });
+
+  const projectIds = projects.map((row) => row.id);
+  const key = activityKey("", projectIds);
+  const statesOne: ActivityState[] = [];
+  const statesTwo: ActivityState[] = [];
+  const first = observeActivity(
+    mocks.api as unknown as AccountApi,
+    key,
+    "",
+    (next) => statesOne.push(next),
+    mocks.http as unknown as WorkHttp,
+    projectIds,
+    () => {},
+  );
+  let second: ReturnType<typeof observeActivity> | undefined;
+  try {
+    await act(async () => {});
+    expect(statesOne.at(-1)?.report?.running_issues?.[0]?.number).toBe(60);
+
+    await act(async () => {
+      ProjectEvents.sources[0]!.dispatchEvent(new MessageEvent("activity", { data: "3", lastEventId: "3" }));
+    });
+    expect(mocks.api.activity).toHaveBeenCalledTimes(2);
+    ProjectEvents.sources[0]!.dispatchEvent(new MessageEvent("reset", { data: "10", lastEventId: "10" }));
+
+    second = observeActivity(
+      mocks.api as unknown as AccountApi,
+      key,
+      "",
+      (next) => statesTwo.push(next),
+      mocks.http as unknown as WorkHttp,
+      projectIds,
+      () => {},
+    );
+    expect(statesTwo.at(-1)?.report?.running_issues?.[0]?.number).toBe(60);
+    first.close();
+
+    await act(async () => {
+      resolveStale(report({ running_issues: [attempt(59)], change_sequences: { detent: 1, other: 1 } }));
+    });
+    expect(statesTwo.at(-1)?.report?.running_issues?.[0]?.number).toBe(60);
+    expect(cachedActivity(mocks.api as unknown as AccountApi, key)?.report?.running_issues?.[0]?.number).toBe(60);
+    expect(mocks.api.activity).toHaveBeenCalledTimes(3);
+
+    await act(async () => {
+      resolveCatchUp(report({ running_issues: [attempt(61)], change_sequences: { detent: 10, other: 1 } }));
+    });
+    expect(statesTwo.at(-1)?.report?.running_issues?.[0]?.number).toBe(61);
+    expect(cachedActivity(mocks.api as unknown as AccountApi, key)?.report?.running_issues?.[0]?.number).toBe(61);
+  } finally {
+    resolveStale(report({ running_issues: [] }));
+    resolveCatchUp(report({ running_issues: [] }));
+    first.close();
+    second?.close();
+  }
+});

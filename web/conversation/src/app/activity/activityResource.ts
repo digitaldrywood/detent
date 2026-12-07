@@ -35,6 +35,21 @@ export function cachedActivity(api: AccountApi, key: string): ActivityState | un
   return { report: cached.report, runners: cached.runners, pending: false, error: null };
 }
 
+function isBehind(
+  next: ActivityReport,
+  baseline: ActivityReport | null | undefined,
+  projects: readonly string[],
+): boolean {
+  const prev = baseline?.change_sequences;
+  const curr = next.change_sequences;
+  if (prev === undefined || curr === undefined) return false;
+  return projects.some((id) => {
+    const prevSeq = prev[id];
+    const currSeq = curr[id];
+    return prevSeq !== undefined && currSeq !== undefined && currSeq < prevSeq;
+  });
+}
+
 function readActivity(api: AccountApi, project: string) {
   return async (signal: AbortSignal): Promise<ActivityData> => {
     const controller = new AbortController();
@@ -137,10 +152,14 @@ export function observeActivity(
       const previousCached = getQueryData<ActivityData>(entry);
       const data = await fetchQuery(entry, readActivity(api, project), { force: true, join: true });
       if (!current) return;
-      const invalidated = snapshots.some((snapshot) => !snapshot.current());
+      const regressed =
+        data !== undefined &&
+        (isBehind(data.report, state.report, projects) ||
+          isBehind(data.report, previousCached?.report, projects));
+      const invalidated = snapshots.some((snapshot) => !snapshot.current()) || regressed;
       if (invalidated) {
         pendingRefresh = true;
-        if (state.report === null && data !== undefined) {
+        if (state.report === null && !regressed && data !== undefined) {
           state = { report: data.report, runners: data.runners, pending: false, error: null };
           update(state);
         } else if (previousCached !== undefined) {
@@ -154,7 +173,7 @@ export function observeActivity(
       }
       snapshots.forEach((snapshot, index) => {
         const projectId = projects[index]!;
-        const seq = data?.report.change_sequences?.[projectId];
+        const seq = regressed ? undefined : data?.report.change_sequences?.[projectId];
         if (adopted) {
           const cursor = projectStreamCursor(http, projectId);
           if (cursor !== null && (seq === undefined || BigInt(seq) < cursor)) {
