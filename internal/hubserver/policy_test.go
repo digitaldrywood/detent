@@ -201,8 +201,8 @@ func TestPostgresPolicyObservationsKeepCurrentReportProvenanceAndApproveByID(t *
 	report(runners[0], descriptorObservationA, nil)
 	report(runners[1], descriptorB, sourceB)
 	view := read()
-	if view.Policy == nil || view.Policy.ID != descriptorB.ID || len(view.ObservedPolicies) != 1 || !view.ObservedPolicies[0].Conflict {
-		t.Fatalf("competing current observations = policy:%+v observed:%+v", view.Policy, view.ObservedPolicies)
+	if len(view.ObservedPolicies) != 2 || !view.ObservedPolicies[0].Conflict || !view.ObservedPolicies[1].Conflict {
+		t.Fatalf("competing current observations = %+v", view.ObservedPolicies)
 	}
 	var observedA policy.ObservedPolicy
 	for _, candidate := range view.ObservedPolicies {
@@ -247,7 +247,7 @@ func TestPostgresPolicyObservationsKeepCurrentReportProvenanceAndApproveByID(t *
 	}); err != nil {
 		t.Fatal(err)
 	}
-	response = performHubAPIRequest(t, service, http.MethodPut, base+"/policy", testHubAdminToken, policy.Change{ExpectedID: descriptorB.ID, ObservedPolicyID: descriptorA.ID})
+	response = performHubAPIRequest(t, service, http.MethodPut, base+"/policy", testHubAdminToken, policy.Change{ObservedPolicyID: descriptorA.ID})
 	requireNativeStatus(t, response, http.StatusOK)
 	view = read()
 	if view.Policy == nil || view.Policy.ID != descriptorA.ID || view.ApprovedBy != "test_hub_admin" || len(view.ObservedPolicies) != 1 || view.ObservedPolicies[0].Policy.ID != descriptorB.ID || !view.ObservedPolicies[0].Conflict {
@@ -363,7 +363,7 @@ func TestPostgresPolicyObservationsKeepCurrentReportProvenanceAndApproveByID(t *
 		t.Fatal(err)
 	}
 	view = read()
-	if len(view.ObservedPolicies) != 1 || view.ObservedPolicies[0].Policy.ID != descriptorB.ID || !view.ObservedPolicies[0].PreviouslyApproved {
+	if len(view.ObservedPolicies) != 1 || view.ObservedPolicies[0].Policy.ID != descriptorB.ID || view.ObservedPolicies[0].Conflict {
 		t.Fatalf("revoked reporter remained in current policy conflict: %+v", view.ObservedPolicies)
 	}
 	response = performHubAPIRequest(t, service, http.MethodPut, base+"/policy", testHubAdminToken, policy.Change{ExpectedID: descriptorA.ID, ObservedPolicyID: descriptorB.ID})
@@ -376,8 +376,13 @@ func TestPostgresPolicyObservationsKeepCurrentReportProvenanceAndApproveByID(t *
 	sourceC := &policy.RepositorySource{Repository: "example-org/example-project", Commit: strings.Repeat("c", 40), DefaultBranch: "main", DefaultBranchHead: strings.Repeat("d", 40), DefaultBranchReachable: true}
 	report(runners[1], descriptorC, sourceC)
 	view = read()
-	if view.Policy == nil || view.Policy.ID != descriptorC.ID || view.ApprovedBy != "repository-default-branch" || len(view.History) == 0 || view.History[0].AppliedBy != view.ApprovedBy || view.History[0].Definition == nil || view.History[0].Definition.ID != descriptorC.ID || view.History[0].PreviousDefinition == nil || view.History[0].PreviousDefinition.ID != descriptorB.ID {
-		t.Fatalf("runner-reported default-branch policy was not auto-adopted with history: %+v", view)
+	if view.Policy == nil || view.Policy.ID != descriptorB.ID || len(view.ObservedPolicies) != 1 || view.ObservedPolicies[0].Policy.ID != descriptorC.ID {
+		t.Fatalf("runner-reported default-branch reachability approved policy without a human: %+v", view)
+	}
+	requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodPut, base+"/policy", testHubAdminToken, policy.Change{ExpectedID: descriptorB.ID, ObservedPolicyID: descriptorC.ID}), http.StatusOK)
+	view = read()
+	if view.Policy == nil || view.Policy.ID != descriptorC.ID || view.ApprovedBy == "repository-default-branch" || strings.HasPrefix(view.ApprovedBy, "runner_") || len(view.History) == 0 || view.History[0].AppliedBy != view.ApprovedBy || view.History[0].Definition == nil || view.History[0].Definition.ID != descriptorC.ID || view.History[0].PreviousDefinition == nil || view.History[0].PreviousDefinition.ID != descriptorB.ID {
+		t.Fatalf("human approval of the reported default-branch policy was not applied with history: %+v", view)
 	}
 	response = performHubAPIRequest(t, service, http.MethodGet, base+"/policy?limit=2", testHubAdminToken, nil)
 	requireNativeStatus(t, response, http.StatusOK)
@@ -390,7 +395,7 @@ func TestPostgresPolicyObservationsKeepCurrentReportProvenanceAndApproveByID(t *
 	requireNativeStatus(t, response, http.StatusOK)
 	var secondHistoryPage projectPolicyRead
 	decodeHubResponse(t, response, &secondHistoryPage)
-	if len(secondHistoryPage.History) != 2 || secondHistoryPage.HistoryNext != "" {
+	if len(secondHistoryPage.History) != 1 || secondHistoryPage.HistoryNext != "" {
 		t.Fatalf("second workflow history page = %+v", secondHistoryPage.History)
 	}
 	if err := repository.ReadTenant(t.Context(), organization.ID, corestore.Serving, func(reader tenantstore.Reader) error {
@@ -432,7 +437,7 @@ func TestPostgresPolicyObservationsKeepCurrentReportProvenanceAndApproveByID(t *
 	}
 	descriptorD := authoredDescriptor("Operator-approved workflow content.\n", strings.Repeat("e", 40))
 	sourceD := &policy.RepositorySource{Repository: "example-org/example-project", Commit: strings.Repeat("e", 40), DefaultBranch: "main", DefaultBranchHead: strings.Repeat("f", 40)}
-	report(runners[1], descriptorD, nil)
+	report(runners[1], descriptorD, sourceD)
 	descriptorE := authoredDescriptor("Later administrator workflow content.\n", strings.Repeat("f", 40))
 	sourceE := &policy.RepositorySource{Repository: "example-org/example-project", Commit: strings.Repeat("f", 40), DefaultBranch: "main", DefaultBranchHead: strings.Repeat("1", 40)}
 	assertPostgresPolicyApprovalLockOrdering(t, service, repository, organization.ID, project.ID, "credential_example_b", runners[1].runnerID, descriptorC.ID, descriptorD, descriptorE, sourceE)
@@ -1422,18 +1427,14 @@ func TestPostgresObservedPolicyPreservesHubTriageAndOccupiedWorkflow(t *testing.
 				source := &policy.RepositorySource{Repository: "example-org/example-project", Commit: candidate.Workflow.Revision, DefaultBranch: "develop", DefaultBranchHead: candidate.Workflow.Revision, DefaultBranchReachable: true}
 				for _, observed := range []policy.Descriptor{candidate, candidate} {
 					response = performHubAPIRequest(t, service, http.MethodPost, base+"/policy/observed", runner.redemption.Credential, policy.Observation{Descriptor: observed, Source: source})
-					if test.occupied == "Legacy" {
-						requireNativeError(t, response, http.StatusConflict, "workflow_conflict")
-					} else {
-						requireNativeStatus(t, response, http.StatusNoContent)
-					}
+					requireNativeStatus(t, response, http.StatusNoContent)
 					err = repository.ReadTenant(t.Context(), organization.ID, corestore.Serving, func(r tenantstore.Reader) error {
 						after, err := r.ProjectRecord(t.Context(), project.ID)
 						if err != nil {
 							return err
 						}
-						if test.occupied == "Legacy" && !reflect.DeepEqual(before, after) {
-							t.Errorf("occupied workflow conflict changed project metadata, states or transitions: before=%+v after=%+v", before, after)
+						if !reflect.DeepEqual(before, after) {
+							t.Errorf("runner observation changed project metadata, states or transitions: before=%+v after=%+v", before, after)
 						}
 						return nil
 					})
@@ -1444,17 +1445,15 @@ func TestPostgresObservedPolicyPreservesHubTriageAndOccupiedWorkflow(t *testing.
 					requireNativeStatus(t, response, http.StatusOK)
 					var pending projectPolicyRead
 					decodeHubResponse(t, response, &pending)
-					if test.occupied == "Legacy" {
-						if pending.Policy == nil || pending.Policy.ID != original.ID || len(pending.ObservedPolicies) != 1 || pending.ObservedPolicies[0].Policy.ID != candidate.ID {
-							t.Fatalf("occupied workflow conflict did not retain original policy: %+v", pending)
-						}
-					} else if pending.Policy == nil || pending.Policy.ID != candidate.ID || len(pending.ObservedPolicies) != 0 {
-						t.Fatalf("runner observation did not auto-adopt policy: %+v", pending)
+					if pending.Policy == nil || pending.Policy.ID != original.ID || len(pending.ObservedPolicies) != 1 || pending.ObservedPolicies[0].Policy.ID != candidate.ID {
+						t.Fatalf("runner observation approved policy without a human: %+v", pending)
 					}
 				}
+				response = performHubAPIRequest(t, service, http.MethodPut, base+"/policy", testHubAdminToken, policy.Change{ExpectedID: original.ID, ObservedPolicyID: candidate.ID})
 				if test.occupied == "Legacy" {
-					response = performHubAPIRequest(t, service, http.MethodPut, base+"/policy", testHubAdminToken, policy.Change{ExpectedID: original.ID, ObservedPolicyID: candidate.ID})
 					requireNativeError(t, response, http.StatusUnprocessableEntity, "invalid_request")
+				} else {
+					requireNativeStatus(t, response, http.StatusOK)
 				}
 				{
 					err = repository.ReadTenant(t.Context(), organization.ID, corestore.Serving, func(r tenantstore.Reader) error {
