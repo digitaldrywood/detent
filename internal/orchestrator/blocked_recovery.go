@@ -226,14 +226,12 @@ func (o *Orchestrator) recoverBlockedIssue(
 		recorded := o.evaluateRecordedBlockerSignal(ctx, state, issue, dependencies, nil, now)
 		if recorded.Found {
 			setBlockedEvidence(state, issue.ID, recorded.Evidence)
-			if recorded.Holds {
+			if recorded.Holds || recorded.Unverifiable {
 				return false
 			}
-			if !recorded.Unverifiable {
-				withDependencies, _, _ := o.issueWithCurrentWorkpadDependencyRefs(ctx, o.issueWithDependencyRefs(issue))
-				blockers := o.resolveDependencyBlockers(ctx, withDependencies)
-				return o.applyRecordedBlockerRecovery(ctx, state, withDependencies, blockers, recorded.Evidence, now)
-			}
+			withDependencies, _, _ := o.issueWithCurrentWorkpadDependencyRefs(ctx, o.issueWithDependencyRefs(issue))
+			blockers := o.resolveDependencyBlockers(ctx, withDependencies)
+			return o.applyRecordedBlockerRecovery(ctx, state, withDependencies, blockers, recorded.Evidence, now)
 		}
 	}
 	if hasRecordedDependencyBlocker(issue) && blockedRefsExplicitlyUnresolved(issue.BlockedBy, o.cfg.TerminalStates) {

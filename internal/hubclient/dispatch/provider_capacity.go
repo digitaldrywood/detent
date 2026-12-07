@@ -109,7 +109,9 @@ func (s *Scheduler) claimPreviewCandidates(ctx context.Context, request orchestr
 				requirement, err := resolve(discoveryCtx, candidate, reports)
 				if err != nil {
 					if errors.Is(err, providercapacity.ErrBackendAbsent) {
-						waiting = ErrNoClaimableWork
+						if waiting == nil {
+							waiting = ErrNoClaimableWork
+						}
 					} else {
 						waiting = errors.Join(orchestrator.ErrSchedulingUnavailable, err)
 					}
