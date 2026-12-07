@@ -167,11 +167,11 @@ const diagnosticsAttemptCandidatesQuery = `WITH completed AS MATERIALIZED (
  WHERE i.project_id=ANY($2) AND a.started_at<$4 AND a.updated_at>=$3 AND ($6='' OR i.actor_principal_id=$6)
  ORDER BY a.updated_at DESC,a.id DESC LIMIT $5
 )
-SELECT '' AS id,'' AS project_id,'' AS native_id,'' AS status,$3::timestamptz AS started_at,$3::timestamptz AS updated_at,NULL::timestamptz AS failed_at,(SELECT count(*) FROM completed)>$8 OR (SELECT count(*) FROM running)>$8 AS clipped
+SELECT '' AS id,'' AS project_id,'' AS native_id,'' AS status,$3::timestamptz AS started_at,$3::timestamptz AS updated_at,NULL::timestamptz AS failed_at,'' AS outcome_event_id,(SELECT count(*) FROM completed)>$8 OR (SELECT count(*) FROM running)>$8 AS clipped
 UNION ALL
-SELECT a.id,a.project_id,a.native_id,a.status,a.started_at,a.updated_at,outcome.recorded_at,false
-FROM selected a LEFT JOIN LATERAL (SELECT f.outcome_event_id FROM report_attempt_facts f WHERE f.organization_id=$1 AND f.attempt_id=a.id LIMIT 1) f ON true
-LEFT JOIN LATERAL (SELECT outcome.recorded_at FROM collaboration_events outcome WHERE outcome.organization_id=$1 AND outcome.id=f.outcome_event_id LIMIT 1) outcome ON true
+SELECT a.id,a.project_id,a.native_id,a.status,a.started_at,a.updated_at,outcome.recorded_at,CASE WHEN f.outcome_event_id=f.latest_event_id THEN f.outcome_event_id ELSE '' END,false
+FROM selected a LEFT JOIN LATERAL (SELECT f.outcome_event_id,f.latest_event_id FROM report_attempt_facts f WHERE f.organization_id=$1 AND f.attempt_id=a.id LIMIT 1) f ON true
+LEFT JOIN LATERAL (SELECT outcome.recorded_at FROM collaboration_events outcome WHERE outcome.organization_id=$1 AND outcome.id=f.outcome_event_id AND f.outcome_event_id<>f.latest_event_id LIMIT 1) outcome ON true
 ORDER BY updated_at DESC,id DESC`
 
 func (s *session) diagnosticAttempts(ctx context.Context, projects []string, from, to time.Time, principal string, out *diagnosticstore.Snapshot) error {
@@ -179,10 +179,12 @@ func (s *session) diagnosticAttempts(ctx context.Context, projects []string, fro
 	if err != nil {
 		return mapError(ctx, err)
 	}
+	var outcomeEventIDs []string
 	for rows.Next() {
 		var attempt diagnosticstore.Attempt
+		var outcomeEventID string
 		var clipped bool
-		if err := rows.Scan(&attempt.ID, &attempt.ProjectID, &attempt.WorkItemID, &attempt.Status, &attempt.StartedAt, &attempt.UpdatedAt, &attempt.FailureAt, &clipped); err != nil {
+		if err := rows.Scan(&attempt.ID, &attempt.ProjectID, &attempt.WorkItemID, &attempt.Status, &attempt.StartedAt, &attempt.UpdatedAt, &attempt.FailureAt, &outcomeEventID, &clipped); err != nil {
 			rows.Close()
 			return mapError(ctx, err)
 		}
@@ -194,6 +196,7 @@ func (s *session) diagnosticAttempts(ctx context.Context, projects []string, fro
 			continue
 		}
 		out.AttemptRecords = append(out.AttemptRecords, attempt)
+		outcomeEventIDs = append(outcomeEventIDs, outcomeEventID)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
@@ -201,6 +204,7 @@ func (s *session) diagnosticAttempts(ctx context.Context, projects []string, fro
 	}
 	if len(out.AttemptRecords) > diagnosticstore.AttemptLimit {
 		out.AttemptRecords = out.AttemptRecords[:diagnosticstore.AttemptLimit]
+		outcomeEventIDs = outcomeEventIDs[:diagnosticstore.AttemptLimit]
 		out.Partial = true
 		out.AttemptsPartial = true
 	}
@@ -222,6 +226,43 @@ func (s *session) diagnosticAttempts(ctx context.Context, projects []string, fro
 				return eventstore.ErrInvalidRecord
 			}
 			out.AttemptRecords[index].Event = eventRecord(event)
+			if out.AttemptRecords[index].FailureAt == nil && outcomeEventIDs[index] != "" && event.ID == outcomeEventIDs[index] {
+				at := out.AttemptRecords[index].Event.RecordedAt
+				out.AttemptRecords[index].FailureAt = &at
+			}
+		}
+	}
+	var missingOutcomeIDs []string
+	missingPositions := make(map[string][]int)
+	for index := range out.AttemptRecords {
+		if out.AttemptRecords[index].FailureAt == nil && outcomeEventIDs[index] != "" {
+			id := outcomeEventIDs[index]
+			if _, seen := missingPositions[id]; !seen {
+				missingOutcomeIDs = append(missingOutcomeIDs, id)
+			}
+			missingPositions[id] = append(missingPositions[id], index)
+		}
+	}
+	if len(missingOutcomeIDs) > 0 {
+		outcomeRows, err := s.db.Query(ctx, `SELECT id,recorded_at FROM collaboration_events WHERE organization_id=$1 AND id=ANY($2::text[])`, s.organization, missingOutcomeIDs)
+		if err != nil {
+			return mapError(ctx, err)
+		}
+		for outcomeRows.Next() {
+			var id string
+			var recordedAt time.Time
+			if err := outcomeRows.Scan(&id, &recordedAt); err != nil {
+				outcomeRows.Close()
+				return mapError(ctx, err)
+			}
+			for _, index := range missingPositions[id] {
+				at := recordedAt
+				out.AttemptRecords[index].FailureAt = &at
+			}
+		}
+		outcomeRows.Close()
+		if err := outcomeRows.Err(); err != nil {
+			return mapError(ctx, err)
 		}
 	}
 	for _, attempt := range out.AttemptRecords {
