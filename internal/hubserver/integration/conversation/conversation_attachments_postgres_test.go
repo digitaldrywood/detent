@@ -40,6 +40,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/integration/hubfixture"
 	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -2734,5 +2735,332 @@ func TestConversationAttachmentPostgresHostedEntryAuthorityHelper(t *testing.T) 
 	hubfixture.RequireStatus(t, replDownload, http.StatusOK)
 	if !bytes.Equal(replDownload.Body.Bytes(), delayedPayload) {
 		t.Fatalf("hosted replacement attachment bytes = %q; want %q", replDownload.Body.Bytes(), delayedPayload)
+	}
+}
+
+type sharedRunEventArchiveStore struct {
+	conversationContentFixture
+	pauseMu    sync.Mutex
+	pauseKey   string
+	storeDone  chan struct{}
+	resume     chan struct{}
+	pausedOnce bool
+}
+
+func (s *sharedRunEventArchiveStore) armPause(key string) (<-chan struct{}, func()) {
+	s.pauseMu.Lock()
+	defer s.pauseMu.Unlock()
+	done := make(chan struct{})
+	resume := make(chan struct{})
+	s.pauseKey = key
+	s.storeDone = done
+	s.resume = resume
+	s.pausedOnce = false
+	var once sync.Once
+	return done, func() {
+		once.Do(func() { close(resume) })
+	}
+}
+
+func (s *sharedRunEventArchiveStore) StoreDetail(ctx context.Context, organization string, raw []byte) (attachment.ArchiveReference, error) {
+	ref, err := s.PublishContent(ctx, organization, raw)
+	if err != nil {
+		return attachment.ArchiveReference{}, err
+	}
+	s.pauseMu.Lock()
+	shouldPause := !s.pausedOnce && s.pauseKey != "" && s.pauseKey == ref.Key
+	var done, resume chan struct{}
+	if shouldPause {
+		s.pausedOnce = true
+		done, resume = s.storeDone, s.resume
+	}
+	s.pauseMu.Unlock()
+	if shouldPause {
+		close(done)
+		select {
+		case <-resume:
+		case <-ctx.Done():
+			return attachment.ArchiveReference{}, ctx.Err()
+		}
+	}
+	return ref, nil
+}
+
+func (s *sharedRunEventArchiveStore) ReadDetail(ctx context.Context, organization string, ref attachment.ArchiveReference) ([]byte, error) {
+	return s.ReadContent(ctx, organization, ref)
+}
+
+func TestConversationAttachmentPostgresReclaimRunnerEventOverlap(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	var clockMu sync.Mutex
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	shared := &sharedRunEventArchiveStore{}
+	h := hubfixture.Open(t, hubfixture.Config{
+		Clock:        clock,
+		RunDetails:   shared,
+		Conversation: &conversations.ConversationConfig{Enabled: true, ControlQueueSize: 100, ArchiveContents: shared},
+	})
+	repository, admin := h.Repository, h.Admin
+
+	for i, org := range []tracker.OrganizationID{hubfixture.Primary, hubfixture.Secondary} {
+		t.Run(string(org), func(t *testing.T) {
+			native := hubfixture.NewNative(t, h, org, fmt.Sprintf("run-overlap-%d", i))
+			runner := hubfixture.PrepareRunner(t, native, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events)
+			runner.Redemption.BackendIsolation["codex"] = runner.Redemption.BackendIsolation["test"]
+			runner.Enroll(t)
+			capReport := hubfixture.CapacityReport(now)
+			capReport.MaxConcurrent = 2
+			hubfixture.PublishCapacity(t, native, runner, capReport)
+			if _, err := admin.ExecContext(t.Context(), `INSERT INTO hosted_usage_counters(organization_id,name,value) VALUES($1,'collaboration_bytes',0) ON CONFLICT(organization_id,name) DO UPDATE SET value=0`, org); err != nil {
+				t.Fatal(err)
+			}
+			claimAttempt := func(t *testing.T, label string) (tracker.NativeLease, tracker.NativeRunData, string) {
+				t.Helper()
+				createResp := h.Request(t, http.MethodPost, native.Base+"/work-items", native.Token, tracker.CreateIssue{
+					Mutation: tracker.Mutation{IdempotencyKey: "issue_" + label},
+					Title:    "Overlap " + label,
+					Body:     hubfixture.IssueBody(),
+					State:    "Todo",
+				})
+				hubfixture.RequireStatus(t, createResp, http.StatusOK)
+				var issue tracker.NativeIssue
+				hubfixture.Decode(t, createResp, &issue)
+
+				claimResp := h.Request(t, http.MethodPost, native.Base+"/claims", runner.Redemption.Credential, hubfixture.ProviderClaim(runner, issue, "sess_"+label))
+				hubfixture.RequireStatus(t, claimResp, http.StatusOK)
+				var lease tracker.NativeLease
+				hubfixture.Decode(t, claimResp, &lease)
+
+				data := tracker.NativeRunData{
+					AttemptID:    hubapi.NewID("attempt"),
+					RunID:        hubapi.NewID("run"),
+					LeaseID:      lease.ID,
+					FencingToken: lease.FencingToken,
+					PolicyID:     lease.PolicyID,
+					MachineID:    lease.MachineID,
+					SessionID:    lease.SessionID,
+					RunnerID:     runner.Binding.RunnerID,
+					Sequence:     1,
+					Identity:     &tracker.NativeExecutionIdentity{Role: "implement", Backend: "codex", Model: "test-model"},
+				}
+				eventPath := native.Base + "/work-items/" + string(lease.WorkItemID) + "/events"
+				hubfixture.RequireStatus(t, h.Request(t, http.MethodPost, eventPath, runner.Redemption.Credential, tracker.NativeRunEvent{
+					Mutation:      tracker.Mutation{IdempotencyKey: "start_" + data.AttemptID},
+					Type:          "run.started",
+					SchemaVersion: 1,
+					Data:          data,
+				}), http.StatusOK)
+				return lease, data, eventPath
+			}
+			_, dataA, eventPathA := claimAttempt(t, fmt.Sprintf("a_%d", i))
+			_, dataB, eventPathB := claimAttempt(t, fmt.Sprintf("b_%d", i))
+
+			convID := conversation.NewConversationID()
+			if err := repository.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
+				_, err := w.CreateConversation(t.Context(), conversationstore.Conversation{
+					OrganizationID: org, ProjectID: native.Project.ID, ID: convID,
+					OwnerPrincipalID: hubfixture.AdminCredentialID, Origin: conversations.ConversationOriginUser,
+					Title: "Example", Visibility: conversation.VisibilityPrivate, Status: conversation.StatusActive,
+					Revision: 1, Execution: conversation.Execution{Status: conversation.ExecutionIdle, UpdatedAt: now},
+					Preferences: conversation.DefaultPreferences(), CreatedAt: now, UpdatedAt: now,
+				})
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			seedDeletedLegacyAttachment := func(t *testing.T, payload []byte) (string, attachment.ArchiveReference) {
+				t.Helper()
+				ref, err := shared.PublishContent(t.Context(), string(org), payload)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if ref.ExecutionScoped(string(org)) {
+					t.Fatalf("legacy fixture key %q unexpectedly scoped", ref.Key)
+				}
+				at := clock().UTC().Truncate(time.Microsecond)
+				expires := at.Add(conversation.AttachmentTTL)
+				attID := conversation.NewAttachmentID()
+				contentID := conversations.ContentArchiveID(string(org), ref)
+				if err := repository.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
+					if err := w.LockArchiveAccounting(t.Context()); err != nil {
+						return err
+					}
+					if _, err := w.AdjustCollaborationBytes(t.Context(), int64(len(payload)), 1<<30); err != nil {
+						return err
+					}
+					return w.(conversationstore.AttachmentWriter).CreateConversationAttachment(t.Context(), conversationstore.Attachment{
+						OrganizationID: org, ProjectID: native.Project.ID, ConversationID: convID,
+						ID: attID, PrincipalID: hubfixture.AdminCredentialID, Name: "legacy-event.json",
+						MIME: "application/json", Size: int64(len(payload)), ArtifactRef: hubapi.NewID("legacyrun"),
+						ContentID: contentID, CreatedAt: at, ExpiresAt: &expires,
+					}, conversationstore.ContentObject{
+						OrganizationID: org, ID: contentID, ArchiveID: contentID, Reference: ref, CreatedAt: at,
+					})
+				}); err != nil {
+					t.Fatal(err)
+				}
+				delPath := fmt.Sprintf("%s/conversations/%s/attachments/%s", native.Base, convID, attID)
+				hubfixture.RequireStatus(t, h.Request(t, http.MethodDelete, delPath, h.AdminToken(), nil), http.StatusNoContent)
+				return attID, ref
+			}
+
+			sweeper := newConversationSweeperWithContents(repository, org, clock, shared)
+
+			dataA.Sequence = 2
+			dataA.Runtime = &tracker.NativeRuntimeObservation{Phase: "implementation", LocalAttemptID: 1, HeartbeatAt: now}
+			payloadA, err := json.Marshal(dataA)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, refA := seedDeletedLegacyAttachment(t, payloadA)
+
+			storeDone, releasePause := shared.armPause(refA.Key)
+			eventA := tracker.NativeRunEvent{
+				Mutation:      tracker.Mutation{IdempotencyKey: "overlap_" + dataA.AttemptID},
+				Type:          "run.observed",
+				SchemaVersion: 1,
+				Data:          dataA,
+			}
+			respCh := make(chan *httptest.ResponseRecorder, 1)
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				respCh <- h.Request(t, http.MethodPost, eventPathA, runner.Redemption.Credential, eventA)
+			})
+			t.Cleanup(func() {
+				releasePause()
+				wg.Wait()
+			})
+
+			select {
+			case <-storeDone:
+			case resp := <-respCh:
+				t.Fatalf("runner event finished before pause barrier: status=%d body=%s", resp.Code, resp.Body.String())
+			}
+
+			if swept, err := sweeper.SweepAttachments(t.Context()); err != nil || swept != 0 {
+				t.Fatalf("sweep during prepared runner event = %d, %v; want 0", swept, err)
+			}
+			if got, err := shared.ReadDetail(t.Context(), string(org), refA); err != nil || !bytes.Equal(got, payloadA) {
+				t.Fatalf("blob after overlapping sweep = %q, %v; want preserved payload", got, err)
+			}
+
+			releasePause()
+			respA := <-respCh
+			hubfixture.RequireStatus(t, respA, http.StatusOK)
+
+			var committedKeyA string
+			if err := repository.ReadTenant(t.Context(), org, corestore.Serving, func(r tenantstore.Reader) error {
+				attempt, err := r.Attempt(t.Context(), dataA.AttemptID)
+				if err != nil {
+					return err
+				}
+				committedKeyA = attempt.PayloadObjectKey
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if committedKeyA != refA.Key {
+				t.Fatalf("committed attempt payload_object_key = %q; want %q", committedKeyA, refA.Key)
+			}
+			gotA, err := shared.ReadDetail(t.Context(), string(org), refA)
+			if err != nil || !bytes.Equal(gotA, payloadA) {
+				t.Fatalf("committed event bytes through stored reference = %q, %v; want %q", gotA, err, payloadA)
+			}
+			var stagedLeft int
+			if err := admin.QueryRowContext(t.Context(), `SELECT count(*) FROM archive_object_owners WHERE organization_id=$1 AND owner_kind='conversation-publication'`, org).Scan(&stagedLeft); err != nil {
+				t.Fatal(err)
+			}
+			if stagedLeft != 0 {
+				t.Fatalf("conversation-publication owners remaining after commit = %d; want 0", stagedLeft)
+			}
+			if swept, err := sweeper.SweepAttachments(t.Context()); err != nil || swept != 0 {
+				t.Fatalf("post-commit sweep = %d, %v; want 0", swept, err)
+			}
+			if got, err := shared.ReadDetail(t.Context(), string(org), refA); err != nil || !bytes.Equal(got, payloadA) {
+				t.Fatalf("committed event bytes after post-commit sweep = %q, %v; want %q", got, err, payloadA)
+			}
+
+			dataB.Sequence = 2
+			dataB.Runtime = &tracker.NativeRuntimeObservation{Phase: "implementation", LocalAttemptID: 1, HeartbeatAt: now}
+			payloadB, err := json.Marshal(dataB)
+			if err != nil {
+				t.Fatal(err)
+			}
+			attIDB, refB := seedDeletedLegacyAttachment(t, payloadB)
+
+			var planB conversationstore.AttachmentReclaimPlan
+			if err := repository.WriteTenant(t.Context(), org, corestore.Background, func(w tenantstore.Writer) error {
+				maintenance := w.(conversationstore.AttachmentMaintenanceWriter)
+				if _, err := maintenance.LockRetainedAttachmentConversation(t.Context(), native.Project.ID, convID); err != nil {
+					return err
+				}
+				var err error
+				planB, err = maintenance.PlanDeletedConversationAttachmentReclaim(t.Context(), native.Project.ID, convID, attIDB, clock().UTC().Truncate(time.Microsecond))
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if planB.Delete == nil || planB.Delete.Key != refB.Key {
+				t.Fatalf("reclaim plan delete = %+v; want %s", planB.Delete, refB.Key)
+			}
+			if err := shared.DeleteContent(t.Context(), string(org), *planB.Delete); err != nil {
+				t.Fatal(err)
+			}
+
+			eventB := tracker.NativeRunEvent{
+				Mutation:      tracker.Mutation{IdempotencyKey: "reclaim_fence_" + dataB.AttemptID},
+				Type:          "run.observed",
+				SchemaVersion: 1,
+				Data:          dataB,
+			}
+			respDuringReclaim := h.Request(t, http.MethodPost, eventPathB, runner.Redemption.Credential, eventB)
+			if respDuringReclaim.Code == http.StatusOK {
+				t.Fatalf("runner event succeeded while reclaim lease was active: %s", respDuringReclaim.Body.String())
+			}
+
+			var finalized bool
+			if err := repository.WriteTenant(t.Context(), org, corestore.Background, func(w tenantstore.Writer) error {
+				maintenance := w.(conversationstore.AttachmentMaintenanceWriter)
+				if _, err := maintenance.LockRetainedAttachmentConversation(t.Context(), native.Project.ID, convID); err != nil {
+					return err
+				}
+				var err error
+				finalized, err = maintenance.FinalizeDeletedConversationAttachmentReclaim(t.Context(), native.Project.ID, convID, attIDB, planB.LeaseStartedAt)
+				return err
+			}); err != nil || !finalized {
+				t.Fatalf("finalize reclaim = %v, %v; want true, nil", finalized, err)
+			}
+			if _, err := shared.ReadDetail(t.Context(), string(org), refB); err == nil {
+				t.Fatalf("reclaimed blob %s remained readable before retry", refB.Key)
+			}
+
+			respAfterReclaim := h.Request(t, http.MethodPost, eventPathB, runner.Redemption.Credential, eventB)
+			hubfixture.RequireStatus(t, respAfterReclaim, http.StatusOK)
+
+			var committedKeyB string
+			if err := repository.ReadTenant(t.Context(), org, corestore.Serving, func(r tenantstore.Reader) error {
+				attempt, err := r.Attempt(t.Context(), dataB.AttemptID)
+				if err != nil {
+					return err
+				}
+				committedKeyB = attempt.PayloadObjectKey
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if committedKeyB != refB.Key {
+				t.Fatalf("retried attempt payload_object_key = %q; want %q", committedKeyB, refB.Key)
+			}
+			gotB, err := shared.ReadDetail(t.Context(), string(org), refB)
+			if err != nil || !bytes.Equal(gotB, payloadB) {
+				t.Fatalf("retried event bytes through stored reference = %q, %v; want %q", gotB, err, payloadB)
+			}
+		})
 	}
 }

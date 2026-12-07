@@ -8,10 +8,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"math"
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/artifact"
@@ -182,6 +184,9 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 		return nil, hubcontent.ErrContentStorageUnconfigured
 	}
 	store = hubrecords.RunEventDetailStore{DetailStore: store}
+	protector := newRunEventArchiveProtector(store, s.config.TenantRepository, scope.Organization, s.config.Clock, s.config.Logger)
+	defer protector.Release(ctx)
+	store = protector
 	requestHash, err := hubapi.CommandHash(request)
 	if err != nil {
 		return nil, err
@@ -842,6 +847,7 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 			return s.config.TenantRepository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error { return write(ctx, w) })
 		}
 	}
+	protector.active = false
 	err = writeCommand(ctx, scope, command, func(ctx context.Context, w tenantstore.Writer) error {
 		var retryReceipt *tracker.NativeRetryReceipt
 		if err := s.AuthorizeAccessScope(ctx, w, scope, true); err != nil {
@@ -892,6 +898,9 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 			return &leasestore.FenceError{Check: "mutation_identity"}
 		}
 		if err := w.LockArchiveAccounting(ctx); err != nil {
+			return err
+		}
+		if err := protector.RequireStaged(ctx, w); err != nil {
 			return err
 		}
 		for _, event := range prepared {
@@ -1113,7 +1122,7 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 			if !usage.Allowed {
 				return &hostedplans.LimitError{Resource: "collaboration_bytes", Allowance: limit, Consumption: usage.Used}
 			}
-			return nil
+			return protector.ReleaseCommitted(ctx, w)
 		}
 		for _, key := range keys {
 			object, err := w.ArchiveObjectByReference(ctx, contentRefs[key])
@@ -1131,7 +1140,7 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 				return &hostedplans.LimitError{Resource: "collaboration_bytes", Allowance: limit, Consumption: usage.Used}
 			}
 		}
-		return nil
+		return protector.ReleaseCommitted(ctx, w)
 	})
 	if err != nil {
 		return nil, err
@@ -1142,6 +1151,7 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 		}
 		return content.Receipt(ctx, replay)
 	}
+	protector.MarkCommitted()
 	s.signalNativeDispatch(scope)
 	return response, nil
 }
@@ -1345,4 +1355,171 @@ func (s *Service) reconcileNativeRunEventReplay(ctx context.Context, scope hubsc
 		}
 		return nil
 	})
+}
+
+type runEventArchiveProtector struct {
+	attachment.DetailStore
+	repo      tenantstore.Repository
+	org       tracker.OrganizationID
+	now       func() time.Time
+	logger    *slog.Logger
+	stageID   string
+	checked   map[string]struct{}
+	staged    []artifactstore.ArchiveOwner
+	active    bool
+	committed bool
+}
+
+func newRunEventArchiveProtector(base attachment.DetailStore, repo tenantstore.Repository, org tracker.OrganizationID, now func() time.Time, logger *slog.Logger) *runEventArchiveProtector {
+	if now == nil {
+		now = time.Now
+	}
+	return &runEventArchiveProtector{
+		DetailStore: base,
+		repo:        repo,
+		org:         org,
+		now:         now,
+		logger:      logger,
+		checked:     map[string]struct{}{},
+		active:      true,
+	}
+}
+
+func (p *runEventArchiveProtector) StoreDetail(ctx context.Context, organization string, data []byte) (attachment.ArchiveReference, error) {
+	if p.active {
+		if err := p.protect(ctx, organization, data); err != nil {
+			return attachment.ArchiveReference{}, err
+		}
+	}
+	return p.DetailStore.StoreDetail(ctx, organization, data)
+}
+
+func (p *runEventArchiveProtector) protect(ctx context.Context, organization string, data []byte) error {
+	if p.repo == nil || organization == "" || len(data) == 0 {
+		return nil
+	}
+	expected, _, err := attachment.PrepareArchive(organization, 1, bytes.NewReader(data))
+	if err != nil {
+		return nil
+	}
+	if _, seen := p.checked[expected.Key]; seen {
+		return nil
+	}
+	p.checked[expected.Key] = struct{}{}
+	contentID := contentArchiveID(organization, expected)
+	var hasConversationContent bool
+	if err := p.repo.ReadTenant(ctx, p.org, corestore.Serving, func(r tenantstore.Reader) error {
+		_, err := r.ConversationContent(ctx, contentID)
+		if errors.Is(err, corestore.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		hasConversationContent = true
+		return nil
+	}); err != nil {
+		return err
+	}
+	if !hasConversationContent {
+		return nil
+	}
+	if p.stageID == "" {
+		p.stageID = hubapi.NewID("pub")
+	}
+	at := p.now().UTC().Truncate(time.Microsecond)
+	var stage artifactstore.ArchiveOwner
+	if err := p.repo.WriteTenant(ctx, p.org, corestore.Serving, func(w tenantstore.Writer) error {
+		if err := w.LockArchiveAccounting(ctx); err != nil {
+			return err
+		}
+		obj, err := w.ConversationContent(ctx, contentID)
+		if errors.Is(err, corestore.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		archive, err := w.RegisterArchiveObject(ctx, artifactstore.ArchiveObject{
+			OrganizationID: p.org,
+			ID:             obj.ArchiveID,
+			Reference:      obj.Reference,
+			CreatedAt:      at,
+		})
+		if err != nil {
+			return err
+		}
+		candidate := artifactstore.ArchiveOwner{
+			OrganizationID: p.org,
+			ArchiveID:      archive.ID,
+			Kind:           "conversation-publication",
+			ID:             p.stageID + "/" + archive.ID,
+			CreatedAt:      at,
+		}
+		if err := w.AddArchiveOwner(ctx, candidate); err != nil {
+			return err
+		}
+		stage = candidate
+		return nil
+	}); err != nil {
+		return err
+	}
+	if stage.ArchiveID != "" {
+		p.staged = append(p.staged, stage)
+	}
+	return nil
+}
+
+func (p *runEventArchiveProtector) sortedStaged() []artifactstore.ArchiveOwner {
+	stages := slices.Clone(p.staged)
+	slices.SortFunc(stages, func(a, b artifactstore.ArchiveOwner) int {
+		if a.ArchiveID != b.ArchiveID {
+			return strings.Compare(a.ArchiveID, b.ArchiveID)
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+	return stages
+}
+
+func (p *runEventArchiveProtector) RequireStaged(ctx context.Context, w tenantstore.Writer) error {
+	for _, stage := range p.sortedStaged() {
+		if err := w.RequireConversationStagingOwner(ctx, stage); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (p *runEventArchiveProtector) ReleaseCommitted(ctx context.Context, w tenantstore.Writer) error {
+	for _, stage := range p.sortedStaged() {
+		if err := w.ReleaseConversationPublicationOwner(ctx, stage); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (p *runEventArchiveProtector) MarkCommitted() {
+	p.committed = true
+	p.staged = nil
+}
+
+func (p *runEventArchiveProtector) Release(ctx context.Context) {
+	if p == nil || p.committed || len(p.staged) == 0 || p.repo == nil {
+		return
+	}
+	stages := p.staged
+	p.staged = nil
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), hubapi.DefaultCleanupBudget)
+	defer cancel()
+	if err := p.repo.WriteTenant(cleanupCtx, p.org, corestore.Serving, func(w tenantstore.Writer) error {
+		for _, stage := range stages {
+			if err := w.ReleaseConversationPublicationOwner(cleanupCtx, stage); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil && p.logger != nil {
+		p.logger.WarnContext(cleanupCtx, "release run event publication stage", "organization_id", p.org, "count", len(stages), "error", err)
+	}
 }

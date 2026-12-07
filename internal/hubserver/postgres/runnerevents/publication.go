@@ -373,6 +373,20 @@ func (f *Session) ChargeArchiveObject(ctx context.Context, id string, limit int6
 	return f.host.ChargeArchiveObject(ctx, id, limit)
 }
 
+func (f *Session) RequireConversationStagingOwner(ctx context.Context, owner artifactstore.ArchiveOwner) error {
+	if err := f.Flush(ctx); err != nil {
+		return err
+	}
+	return f.Writer.RequireConversationStagingOwner(ctx, owner)
+}
+
+func (f *Session) ReleaseConversationPublicationOwner(ctx context.Context, owner artifactstore.ArchiveOwner) error {
+	if err := f.Flush(ctx); err != nil {
+		return err
+	}
+	return f.Writer.ReleaseConversationPublicationOwner(ctx, owner)
+}
+
 func (f *Session) ChargeRunEventArchives(ctx context.Context, references []attachment.ArchiveReference, limit int64) (billingstore.UsageResult, error) {
 	org := f.host.Organization()
 	if f.host.ReadOnly() || limit < 0 || len(references) == 0 || len(references) > 33 {
