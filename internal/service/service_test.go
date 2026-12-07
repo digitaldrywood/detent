@@ -691,3 +691,102 @@ func TestSingleLinkInRoot(t *testing.T) {
 		})
 	}
 }
+
+func TestOpenRegularServiceLogDirectoryReplacementLeavesSecondInstallUntouched(t *testing.T) {
+	t.Parallel()
+	scenarios := []string{
+		"replaced before open root with directory",
+		"replaced before open root with symlink",
+		"replaced before open file with directory",
+		"existing log removed before open",
+	}
+	for _, scenario := range scenarios {
+		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
+			root := t.TempDir()
+			installA := filepath.Join(root, "install-a")
+			installB := filepath.Join(root, "install-b")
+			logsA := filepath.Join(installA, "logs")
+			logsB := filepath.Join(installB, "logs")
+			movedLogsA := filepath.Join(installA, "logs-moved")
+			if err := os.MkdirAll(logsA, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(logsB, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			sentinelB := filepath.Join(logsB, "unrelated.log")
+			if err := os.WriteFile(sentinelB, []byte("install-b-untouched"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			logPathA := filepath.Join(logsA, "service.err.log")
+			logPathB := filepath.Join(logsB, "service.err.log")
+
+			if scenario == "existing log removed before open" {
+				if err := os.WriteFile(logPathA, []byte("existing"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			swapToSecondInstall := func(useSymlink bool) {
+				if err := os.Rename(logsA, movedLogsA); err != nil {
+					t.Fatal(err)
+				}
+				if useSymlink {
+					if err := os.Symlink(logsB, logsA); err != nil {
+						t.Fatal(err)
+					}
+					return
+				}
+				if err := os.Rename(logsB, logsA); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			var beforeOpenRoot, beforeOpenFile func()
+			switch scenario {
+			case "replaced before open root with directory":
+				beforeOpenRoot = func() { swapToSecondInstall(false) }
+			case "replaced before open root with symlink":
+				beforeOpenRoot = func() { swapToSecondInstall(true) }
+			case "replaced before open file with directory":
+				beforeOpenFile = func() { swapToSecondInstall(false) }
+			case "existing log removed before open":
+				beforeOpenFile = func() {
+					if err := os.Remove(logPathA); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+
+			file, err := openRegularServiceLogWithHooks(logPathA, beforeOpenRoot, beforeOpenFile)
+			if err == nil {
+				_ = file.Close()
+				t.Fatalf("openRegularServiceLogWithHooks(%s) succeeded, want error", scenario)
+			}
+
+			switch scenario {
+			case "replaced before open root with symlink":
+				if _, statErr := os.Lstat(logPathB); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("second installation log created through symlink replacement: %v", statErr)
+				}
+				data, readErr := os.ReadFile(sentinelB)
+				if readErr != nil || string(data) != "install-b-untouched" {
+					t.Fatalf("second installation sentinel = %q, %v; want install-b-untouched", data, readErr)
+				}
+			case "replaced before open root with directory", "replaced before open file with directory":
+				if _, statErr := os.Lstat(logPathA); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("second installation moved to %s received created log: %v", logsA, statErr)
+				}
+				data, readErr := os.ReadFile(filepath.Join(logsA, "unrelated.log"))
+				if readErr != nil || string(data) != "install-b-untouched" {
+					t.Fatalf("second installation sentinel = %q, %v; want install-b-untouched", data, readErr)
+				}
+			case "existing log removed before open":
+				if _, statErr := os.Lstat(logPathA); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("existing-log open unexpectedly recreated removed log: %v", statErr)
+				}
+			}
+		})
+	}
+}

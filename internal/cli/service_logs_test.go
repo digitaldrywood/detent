@@ -1299,7 +1299,7 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 
 	t.Run("directory replaced during pruning", func(t *testing.T) {
 		t.Parallel()
-		for _, scenario := range []string{"during remove", "entry replaced in place", "between passes"} {
+		for _, scenario := range []string{"during remove", "entry replaced in place", "active file replaced during scan", "active file replaced before remove", "between passes"} {
 			t.Run(scenario, func(t *testing.T) {
 				t.Parallel()
 				root := t.TempDir()
@@ -1342,6 +1342,11 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 					}
 				}()
 
+				streamInfoA, err := streamA.Stat()
+				if err != nil {
+					t.Fatal(err)
+				}
+
 				if scenario == "during remove" {
 					dirInfoA, err := os.Lstat(dirA)
 					if err != nil {
@@ -1349,7 +1354,7 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 					}
 					swapped := false
 					var swappedName string
-					_, err = log.scanAndPruneLogBackupsWithHook(dirInfoA, logRotation{MaxSizeBytes: 32, MaxBackups: 2}, func(name string) {
+					_, err = log.scanAndPruneLogBackupsWithHook(dirInfoA, streamInfoA, logRotation{MaxSizeBytes: 32, MaxBackups: 2}, func(name string) {
 						if swapped {
 							return
 						}
@@ -1395,7 +1400,7 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 					target4 := rotatedLogPath(errA, 4)
 					renamed4 := filepath.Join(dirA, "renamed-backup-4.log")
 					replaced := false
-					_, err = log.scanAndPruneLogBackupsWithHook(dirInfoA, logRotation{MaxSizeBytes: 32, MaxBackups: 2}, func(name string) {
+					_, err = log.scanAndPruneLogBackupsWithHook(dirInfoA, streamInfoA, logRotation{MaxSizeBytes: 32, MaxBackups: 2}, func(name string) {
 						if name != filepath.Base(target4) || replaced {
 							return
 						}
@@ -1417,6 +1422,47 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 					assertServiceLogText(t, renamed4, "install-a-backup-4")
 					if _, err := os.Lstat(rotatedLogPath(errA, 6)); !errors.Is(err, os.ErrNotExist) {
 						t.Fatalf("expected unreplaced excess backup .6 to be pruned, got %v", err)
+					}
+					return
+				}
+
+				if scenario == "active file replaced during scan" || scenario == "active file replaced before remove" {
+					dirInfoA, err := os.Lstat(dirA)
+					if err != nil {
+						t.Fatal(err)
+					}
+					movedActive := filepath.Join(dirA, "moved-active.log")
+					replaced := false
+					replaceActive := func(string) {
+						if replaced {
+							return
+						}
+						replaced = true
+						if err := os.Rename(errA, movedActive); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.WriteFile(errA, []byte("new-runner-active"), 0o600); err != nil {
+							t.Fatal(err)
+						}
+					}
+					var hook func(string)
+					if scenario == "active file replaced during scan" {
+						log.onBackupProbe = replaceActive
+					} else {
+						hook = replaceActive
+					}
+					_, err = log.scanAndPruneLogBackupsWithHook(dirInfoA, streamInfoA, logRotation{MaxSizeBytes: 32, MaxBackups: 2}, hook)
+					if err != nil {
+						t.Fatalf("scanAndPruneLogBackupsWithHook() error = %v", err)
+					}
+					if !replaced {
+						t.Fatalf("expected active-file replacement hook to fire for %s", scenario)
+					}
+					assertServiceLogText(t, errA, "new-runner-active")
+					assertServiceLogText(t, rotatedLogPath(errA, 4), "install-a-backup-4")
+					assertServiceLogText(t, rotatedLogPath(errA, 6), "install-a-backup-6")
+					if log.pruneDir != nil || log.pruneRoot != nil {
+						t.Fatal("expected prune handles to be closed after active file replacement")
 					}
 					return
 				}
@@ -1543,6 +1589,76 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 		assertServiceLogText(t, rotatedLogPath(errPath, 2), "OLD-BACKUP1-0016")
 		assertServiceLogText(t, rotatedLogPath(errPath, 50000), "SPARSE-50000-016")
 		assertServiceLogText(t, unrelated, "untouched")
+	})
+
+	t.Run("consecutive occupied slots with large backup limit", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		configPath := filepath.Join(root, "global.yaml")
+		_, errPath := service.LogPaths(service.Config{ConfigPath: configPath})
+		stream := openServiceLogFixture(t, errPath)
+		defer stream.Close()
+
+		const maxBackups = 200
+		for i := 1; i <= maxBackups; i++ {
+			body := fmt.Sprintf("slot-%03d", i)
+			if err := os.WriteFile(rotatedLogPath(errPath, i), []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := stream.WriteString(strings.Repeat("x", 32) + "CONSECUTIVE-0016"); err != nil {
+			t.Fatal(err)
+		}
+
+		probes := 0
+		log := serviceLog{
+			path:   errPath,
+			stream: stream,
+			onBackupProbe: func(string) {
+				probes++
+			},
+		}
+		defer func() {
+			if err := log.close(); err != nil {
+				t.Fatalf("close serviceLog: %v", err)
+			}
+		}()
+
+		rotation := logRotation{MaxSizeBytes: 16, MaxBackups: maxBackups}
+		const maxProbesPerPass = 2 * serviceLogExcessBackupPassLimit
+		passes := 0
+		const maxPasses = 16
+		for passes < maxPasses {
+			passes++
+			probes = 0
+			if err := log.retain(rotation); err != nil {
+				t.Fatalf("pass %d retain() error = %v", passes, err)
+			}
+			if probes > maxProbesPerPass {
+				t.Fatalf("pass %d probed %d backup slots, want <= %d", passes, probes, maxProbesPerPass)
+			}
+			active, err := os.ReadFile(errPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(active) == 0 {
+				break
+			}
+		}
+		if passes < 2 {
+			t.Fatalf("rotation across %d consecutive slots completed in %d pass, expected bounded multi-pass progress", maxBackups, passes)
+		}
+		assertServiceLogText(t, errPath, "")
+		assertServiceLogText(t, rotatedLogPath(errPath, 1), "CONSECUTIVE-0016")
+		assertServiceLogText(t, rotatedLogPath(errPath, 2), "slot-001")
+		assertServiceLogText(t, rotatedLogPath(errPath, maxBackups), fmt.Sprintf("slot-%03d", maxBackups-1))
+		if _, err := os.Lstat(rotatedLogPath(errPath, maxBackups+1)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("unexpected backup %d after rotation: %v", maxBackups+1, err)
+		}
+		if _, err := stream.WriteString("continued"); err != nil {
+			t.Fatal(err)
+		}
+		assertServiceLogText(t, errPath, "continued")
 	})
 
 	t.Run("startup with oversized active stream and maximum backup limit", func(t *testing.T) {
