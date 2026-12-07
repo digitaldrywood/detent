@@ -56,7 +56,7 @@ func verifyCheckout(read func(...string) (string, error), expectedHead, expected
 	return nil
 }
 
-func Push(ctx context.Context, path, owner, branch, repository string, expectedRemoteHead *string, authorize, verifyDestination func(context.Context) error, moved func() error) (string, string, string, error) {
+func Push(ctx context.Context, path, owner, branch, repository string, authorize, verifyDestination func(context.Context) error, moved func() error) (string, string, string, error) {
 	if branch == "" {
 		return "", "", "", errors.New("phase publication requires an item branch")
 	}
@@ -84,25 +84,10 @@ func Push(ctx context.Context, path, owner, branch, repository string, expectedR
 		if err != nil {
 			return err
 		}
-		expected := previous
-		if expectedRemoteHead != nil {
-			expected = *expectedRemoteHead
-		}
-		if previous != expected && previous != head {
-			return moved()
-		}
-		if expected != "" && expected != head {
-			if _, err := read("merge-base", "--is-ancestor", expected, head); err != nil {
-				if ctx.Err() != nil {
-					return context.Cause(ctx)
-				}
-				return errors.Join(moved(), err)
-			}
-		}
 		if previous == head {
 			return authorize(ctx)
 		}
-		refspec, lease := head+":"+ref, "--force-with-lease="+ref+":"+expected
+		refspec, lease := head+":"+ref, "--force-with-lease="+ref+":"+previous
 		var pushErr error
 		for range 2 {
 			if err := authorize(ctx); err != nil {
@@ -119,7 +104,7 @@ func Push(ctx context.Context, path, owner, branch, repository string, expectedR
 			if current == head {
 				return nil
 			}
-			if current != expected {
+			if current != previous {
 				return errors.Join(moved(), pushErr)
 			}
 		}
