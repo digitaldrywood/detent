@@ -2640,13 +2640,10 @@ func makeWorkspaceTreeRemovable(path string) error {
 			return fmt.Errorf("inspect %s: %w", path, err)
 		}
 		mode := info.Mode().Perm()
-		switch {
-		case entry.IsDir():
+		if entry.IsDir() {
 			mode |= 0o700
-		case runtime.GOOS == "windows":
+		} else {
 			mode |= 0o600
-		default:
-			return nil
 		}
 		if err := os.Chmod(path, mode); err != nil { // #nosec G122 -- the path is confined by validateWorkspacePath and symlinks are skipped before chmod.
 			return fmt.Errorf("chmod %s: %w", path, err)
