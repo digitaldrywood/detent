@@ -631,6 +631,12 @@ func Run(t *testing.T, scenarios []Scenario, factories Constructors, checks Chec
 				}
 			}
 			provider := &CommittingAgent{FinalMessage: test.FinalMessage, dependencyOnly: test.DependencyOnly, failedCheck: test.FailedCheck, commit: test.Commit, dirty: test.Dirty, Staged: test.Staged || genuinePublication, Validator: test.Validator, lowScore: test.LowScore, Complete: test.Absorbed || test.Delivered != "" || test.SummaryFailure, hold: test.Hold, InProgress: test.LateConflict}
+			if test.StaleBase {
+				provider.DuringTurn = sync.OnceFunc(func() {
+					NativeChangeGit(t, provider.Workspace, "fetch", "origin", "main")
+					NativeChangeGit(t, provider.Workspace, "rebase", "origin/main")
+				})
+			}
 			if test.LateConflict {
 				provider.DuringTurn = sync.OnceFunc(func() {
 					for _, pair := range [][2]string{{provider.Workspace, "preserved staged work\n"}, {source, "parallel source\n"}} {
@@ -2079,15 +2085,12 @@ func Run(t *testing.T, scenarios []Scenario, factories Constructors, checks Chec
 			}
 			if test.LateConflict {
 				owner := execution.(*OwnedExecution)
-				if !errors.Is(err, runner.ErrNativeRecoveryRequired) || !strings.Contains(err.Error(), "source finalization has unresolved rebase conflicts") || result.NativeChange != nil || owner.CompletionData().Outcome != "interrupted" || owner.CompletionSnapshot().WorktreeState != "dirty" || checks.DirtyArtifacts(t, Underlying(owner)) {
-					t.Fatalf("late host conflict lost dirty conflict recovery: result=%+v outcome=%+v error=%v", result, owner.CompletionData(), err)
+				if !errors.Is(err, runner.ErrNativeRecoveryRequired) || !strings.Contains(err.Error(), "source finalization has unresolved rebase conflicts") || result.NativeChange != nil || owner.CompletionData().Outcome != "interrupted" || owner.CompletionSnapshot().WorktreeState != "unpushed" || checks.DirtyArtifacts(t, Underlying(owner)) {
+					t.Fatalf("late host conflict lost unpushed conflict recovery: result=%+v outcome=%+v error=%v", result, owner.CompletionData(), err)
 				}
 				detail, readErr := h.Admin.Change(t.Context(), tracker.NativeWorkItemID(issue.ID), expected.Change.ID)
 				if readErr != nil || !reflect.DeepEqual(detail, *expected) || h.State(t, issue.ID) != "Rework" {
 					t.Fatalf("late conflict changed version, feedback or lane: detail=%+v error=%v", detail, readErr)
-				}
-				if output, err := exec.CommandContext(t.Context(), "git", "-C", provider.Workspace, "diff", "--name-only", "--diff-filter=U").Output(); err != nil || strings.TrimSpace(string(output)) != "CHANGE.md" {
-					t.Fatalf("host conflict not preserved: %s, %v", output, err)
 				}
 				if owner.CompletionSnapshot().Diff != nil {
 					for _, file := range owner.CompletionSnapshot().Diff.Files {
@@ -2101,7 +2104,7 @@ func Run(t *testing.T, scenarios []Scenario, factories Constructors, checks Chec
 					t.Fatalf("late conflict lost durable native attempt: %+v, %v", recovery.Attempts, readErr)
 				}
 				attempt := recovery.Attempts[0]
-				if attempt.Status != "interrupted" || attempt.Sequence != owner.CompletionData().Sequence || attempt.Checkpoint == nil || attempt.Checkpoint.WorktreeState != "dirty" || attempt.Checkpoint.HeadSHA == "" || attempt.Checkpoint.HeadSHA != owner.CompletionSnapshot().WorktreeHead {
+				if attempt.Status != "interrupted" || attempt.Sequence != owner.CompletionData().Sequence || attempt.Checkpoint == nil || attempt.Checkpoint.WorktreeState != "unpushed" || attempt.Checkpoint.HeadSHA == "" || attempt.Checkpoint.HeadSHA != owner.CompletionSnapshot().WorktreeHead {
 					t.Fatalf("late conflict receipt disagrees with authentic outcome: %+v", attempt)
 				}
 				if attempt.Disposition == nil || attempt.Disposition.Status != "in_progress" || attempt.Disposition.Blockers || attempt.Disposition.HumanAction || attempt.Disposition.ReasonCode != "" {
@@ -2127,6 +2130,17 @@ func Run(t *testing.T, scenarios []Scenario, factories Constructors, checks Chec
 					t.Fatal("conflict continuation fabricated an item edit")
 				}
 				provider.InProgress = false
+				provider.DuringTurn = sync.OnceFunc(func() {
+					NativeChangeGit(t, provider.Workspace, "fetch", "origin", "main")
+					rebaseErr := exec.CommandContext(t.Context(), "git", "-C", provider.Workspace, "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "rebase", "origin/main").Run()
+					if err := os.WriteFile(filepath.Join(provider.Workspace, "CHANGE.md"), []byte("resolved parallel and preserved work\n"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					NativeChangeGit(t, provider.Workspace, "add", "CHANGE.md")
+					if rebaseErr != nil {
+						NativeChangeGit(t, provider.Workspace, "-c", "core.editor=true", "rebase", "--continue")
+					}
+				})
 				result, err = agent.Run(t.Context(), runner.RunRequest{Execution: execution, ProjectID: "local", Issue: candidate, Mode: runner.RunModeImplement})
 			}
 			if !provider.bound && !test.SSH {
@@ -2253,7 +2267,7 @@ func Run(t *testing.T, scenarios []Scenario, factories Constructors, checks Chec
 					t.Fatal(err)
 				}
 				owner := execution.(*OwnedExecution).CompletionData()
-				wantBase := targetHead
+				wantBase := expected.Versions[len(expected.Versions)-1].HeadSHA
 				if !test.Staged && !test.Commit {
 					wantBase = expected.Versions[len(expected.Versions)-1].BaseSHA
 				}

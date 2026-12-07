@@ -214,6 +214,28 @@ func (o *Orchestrator) recoverBlockedIssue(
 		}
 		return o.applyRecordedBlockerRecovery(ctx, state, issue, nil, []telemetry.BlockerEvidence{*evidence}, now)
 	}
+	signal, _ := rawIssueWorkpadSignal(issue)
+	if signal != nil && signal.Invalid == nil {
+		dependencies := workpad.CloneSignal(signal)
+		dependencies.Blockers = nil
+		for _, blocker := range signal.Blockers {
+			if blocker.Owner == workpad.BlockerOwnerOrchestrator && blocker.Predicate != nil && blocker.Predicate.Type == workpad.PredicateIssueState {
+				dependencies.Blockers = append(dependencies.Blockers, blocker)
+			}
+		}
+		recorded := o.evaluateRecordedBlockerSignal(ctx, state, issue, dependencies, nil, now)
+		if recorded.Found {
+			setBlockedEvidence(state, issue.ID, recorded.Evidence)
+			if recorded.Holds {
+				return false
+			}
+			if !recorded.Unverifiable {
+				withDependencies, _, _ := o.issueWithCurrentWorkpadDependencyRefs(ctx, o.issueWithDependencyRefs(issue))
+				blockers := o.resolveDependencyBlockers(ctx, withDependencies)
+				return o.applyRecordedBlockerRecovery(ctx, state, withDependencies, blockers, recorded.Evidence, now)
+			}
+		}
+	}
 	if hasRecordedDependencyBlocker(issue) && blockedRefsExplicitlyUnresolved(issue.BlockedBy, o.cfg.TerminalStates) {
 		return false
 	}

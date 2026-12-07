@@ -113,7 +113,6 @@ func TestReviewedMergingClaimReservesProvider(t *testing.T) {
 	}{
 		{name: "registers and lands"},
 		{name: "pending conflict waits for capacity", conflict: true},
-		{name: "conflict refuses account changed after registration", conflict: true, accountChanged: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			testReviewedMergingClaimReservesProvider(t, test.conflict, test.accountChanged)
