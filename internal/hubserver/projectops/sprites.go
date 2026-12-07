@@ -71,7 +71,10 @@ type spriteWakeCandidate struct {
 	envelope    hubsecrets.Envelope
 }
 
-const maxRemoteCheckWakeCount = 10
+const (
+	maxRemoteCheckWakeCount        = 10
+	spriteRunningCheckWakeCooldown = 45 * time.Second
+)
 
 func (s *SpriteService) spriteWakeHTTPClient() http.Client {
 	client := http.Client{Timeout: 45 * time.Second}
@@ -445,6 +448,88 @@ func (s *SpriteService) WakeSpriteRunnersForRemoteChecks(ctx context.Context, sc
 		}
 	}
 	return woken, nil
+}
+
+func (s *SpriteService) WakeSpriteRunnerIfPaused(ctx context.Context, scope hubscope.NativeScope, runnerID string) (bool, error) {
+	runnerID = strings.TrimSpace(runnerID)
+	if s.deps.SecretKeys == nil || runnerID == "" {
+		return false, nil
+	}
+	now := s.deps.Clock()
+	var (
+		machineID  tracker.MachineID
+		name       string
+		shouldWake bool
+	)
+	err := s.accessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
+		identity, err := r.RunnerIdentity(ctx, runnerID)
+		if errors.Is(err, corestore.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if identity.State != "active" || identity.RemovedAt != nil || !identity.ExpiresAt.After(now) {
+			return nil
+		}
+		if now.Sub(identity.LastHeartbeatAt) < SpriteRunnerIdle {
+			return nil
+		}
+		machine, err := r.Machine(ctx, string(identity.MachineID))
+		if errors.Is(err, corestore.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if machine.SpriteName == "" || machine.SpriteName != machine.Hostname || !sprites.ValidSlug(machine.SpriteName) {
+			return nil
+		}
+		if machine.SpriteWokenAt != nil && !now.Before(*machine.SpriteWokenAt) && now.Sub(*machine.SpriteWokenAt) < spriteRunningCheckWakeCooldown {
+			return nil
+		}
+		if machine.SpriteWakeFailedAt != nil && !now.Before(*machine.SpriteWakeFailedAt) && now.Sub(*machine.SpriteWakeFailedAt) < time.Minute {
+			return nil
+		}
+		machineID = identity.MachineID
+		name = machine.SpriteName
+		shouldWake = true
+		return nil
+	})
+	if err != nil || !shouldWake {
+		return false, err
+	}
+	allowed, err := s.deps.Budget.MonthlySpriteAllowed(ctx, scope, now)
+	if err != nil || !allowed {
+		return false, err
+	}
+	secretScope, envelope, err := s.SpriteWakeSecret(ctx, nil, scope, name)
+	if errors.Is(err, corestore.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	client := s.spriteWakeHTTPClient()
+	started, err := s.wakeSpriteRunnerWithSecret(ctx, scope, secretScope, &client, name, envelope)
+	if err != nil {
+		return false, err
+	}
+	failedAt := ""
+	if !started {
+		failedAt = hubapi.FormatHubTime(s.deps.Clock())
+	}
+	candidate := spriteWakeCandidate{
+		runnerID:    runnerID,
+		machineID:   machineID,
+		name:        name,
+		secretScope: secretScope,
+		envelope:    envelope,
+	}
+	if err := s.recordSpriteWakeFacts(ctx, scope, candidate, failedAt, started); err != nil {
+		return false, err
+	}
+	return started, nil
 }
 
 func (s *SpriteService) WakeOrganizationSpriteRunners(ctx context.Context, scope hubscope.NativeScope) (int, error) {
