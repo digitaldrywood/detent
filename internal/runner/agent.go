@@ -4615,7 +4615,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		if req.NativeVersion.Validation != nil {
 			tree = req.NativeVersion.Validation.TreeSHA
 		}
-		attachments = &validatorAttachments{continuation: req.EvidenceContinuation, item: req.Issue.ID, head: req.NativeVersion.HeadSHA, tree: tree, images: backendConfig.Kind == config.AgentBackendCodex || backendConfig.Kind == config.AgentBackendAntigravity, handle: req.EvidenceHandler}
+		attachments = &validatorAttachments{continuation: req.EvidenceContinuation, item: req.Issue.ID, head: req.NativeVersion.HeadSHA, tree: tree, handle: req.EvidenceHandler}
 		reads := validatorEvidenceTools(req.EvidenceTools, req.EvidenceContinuation != nil)
 		validationTools = append(validationTools, reads...)
 		commandHandler := validationHandler
