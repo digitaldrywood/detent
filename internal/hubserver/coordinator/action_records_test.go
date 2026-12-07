@@ -526,6 +526,49 @@ func TestActionHTTPPostOverlappingDecisions(t *testing.T) {
 		}
 	})
 
+	t.Run("uncertain executor error keeps claim pending without publishing failure", func(t *testing.T) {
+		t.Parallel()
+		action := chat.Action{Kind: "scale_up_sprite_pool", ProjectID: "prj_example", RequestID: "req_uncertain_overlap", Arguments: json.RawMessage(`{"revision":1}`), Status: chat.ActionApproved}
+		var published bool
+		deps := newActionTestDeps(
+			nil,
+			func(context.Context, chat.Action) (ActionState, error) {
+				return ActionState{}, nil
+			},
+			func(context.Context, chat.Action) (ActionClaim, error) {
+				return ActionClaim{MessageID: "msg_claim_uncertain", Sequence: 1, CreatedAt: time.Unix(1, 0).UTC()}, nil
+			},
+			func(context.Context, chat.Action) (chat.ActionExecution, error) {
+				return chat.ActionExecution{}, ActionError(mutation.ErrUncertain)
+			},
+			func(context.Context, chat.Action, ActionClaim) error {
+				published = true
+				return nil
+			},
+		)
+		var capturedErr error
+		deps.APIError = func(c echo.Context, err error, _ ...any) error {
+			capturedErr = err
+			if errors.Is(err, mutation.ErrUncertain) {
+				return c.NoContent(http.StatusConflict)
+			}
+			return c.NoContent(http.StatusInternalServerError)
+		}
+		c, rec := newActionTestContext(t, action)
+		if err := deps.Post(c); err != nil {
+			t.Fatalf("Post() error = %v", err)
+		}
+		if !errors.Is(capturedErr, mutation.ErrUncertain) {
+			t.Fatalf("APIError err = %v, want mutation.ErrUncertain", capturedErr)
+		}
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("status = %d, want %d", rec.Code, http.StatusConflict)
+		}
+		if published {
+			t.Fatal("expected uncertain error to leave claim pending without publishing terminal failure")
+		}
+	})
+
 	t.Run("completion publication survives request cancellation and recovers after publication failure with one mutation", func(t *testing.T) {
 		t.Parallel()
 		t.Run("client disconnect after execute commits still publishes completion", func(t *testing.T) {

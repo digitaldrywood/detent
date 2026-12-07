@@ -693,15 +693,12 @@ func (s *Server) ReadPGConversationPage(ctx context.Context, scope hubauth.Input
 		completed := make(map[int]struct{}, len(ownerLookups))
 		err := s.config().TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(reader tenantstore.Reader) error {
 			for _, lookup := range ownerLookups {
-				receipt, err := reader.Receipt(ctx, lookup.ref.Actor, lookup.ref.Operation, lookup.ref.Key)
-				if err == nil {
-					if !receipt.ResponsePending && receipt.RequestHash != "" && receipt.RequestHash == lookup.ref.RequestHash {
-						completed[lookup.index] = struct{}{}
-					}
-					continue
-				}
-				if !errors.Is(err, corestore.ErrNotFound) {
+				done, err := ActionReceiptCompleted(ctx, reader, lookup.ref)
+				if err != nil {
 					return err
+				}
+				if done {
+					completed[lookup.index] = struct{}{}
 				}
 			}
 			return nil
@@ -716,6 +713,36 @@ func (s *Server) ReadPGConversationPage(ctx context.Context, scope hubauth.Input
 		}
 	}
 	return page, nil
+}
+
+const (
+	scaleUpSpritePoolOperation           = "scale_up_sprite_pool"
+	scaleUpSpritePoolDispatchedOperation = "scale_up_sprite_pool.dispatched"
+)
+
+func ActionReceiptCompleted(ctx context.Context, reader tenantstore.Reader, ref ActionReceiptRef) (bool, error) {
+	if !ref.Valid() {
+		return false, nil
+	}
+	receipt, err := reader.Receipt(ctx, ref.Actor, ref.Operation, ref.Key)
+	if err == nil {
+		if !receipt.ResponsePending && receipt.RequestHash != "" && receipt.RequestHash == ref.RequestHash {
+			return true, nil
+		}
+	} else if !errors.Is(err, corestore.ErrNotFound) {
+		return false, err
+	}
+	if ref.Operation != scaleUpSpritePoolOperation {
+		return false, nil
+	}
+	dispatched, err := reader.Receipt(ctx, ref.Actor, scaleUpSpritePoolDispatchedOperation, ref.Key)
+	if err == nil {
+		return !dispatched.ResponsePending && dispatched.RequestHash != "" && dispatched.RequestHash == ref.RequestHash, nil
+	}
+	if errors.Is(err, corestore.ErrNotFound) {
+		return false, nil
+	}
+	return false, err
 }
 
 func (s *Server) applyActionReceipt(ctx context.Context, message *ConversationMessageRecord, receipt eventstore.Receipt) error {

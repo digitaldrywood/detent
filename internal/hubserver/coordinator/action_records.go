@@ -390,7 +390,7 @@ func (s ActionHTTPDeps) Post(c echo.Context) error {
 	}
 	result, err := s.Execute(ctx, action)
 	if err != nil {
-		if claim.MessageID != "" {
+		if claim.MessageID != "" && !errors.Is(err, mutation.ErrUncertain) {
 			failed := action
 			failed.Status = chat.ActionFailed
 			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)

@@ -949,7 +949,8 @@ func TestScaleUpSpritePoolCommitDispatchBoundary(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			details := &interruptibleDetails{MemoryDetails: hubfixture.NewMemoryDetails()}
-			h, project, _ := hubfixture.OpenHostedSecurity(t, func(cfg *hubfixture.Config) {
+			var spritePOSTs atomic.Int32
+			h, project, base := hubfixture.OpenHostedSecurity(t, func(cfg *hubfixture.Config) {
 				cfg.Version = "v0.117.99"
 				cfg.Hosted.PublicURL = "https://hub.example.test"
 				cfg.RunDetails = details
@@ -959,7 +960,10 @@ func TestScaleUpSpritePoolCommitDispatchBoundary(t *testing.T) {
 					ArchiveContents: &contents{objects: map[string][]byte{}},
 				}
 				cfg.SpritesHTTPClient = &http.Client{
-					Transport: spriteLifecycleTransport(func(*http.Request) (*http.Response, error) {
+					Transport: spriteLifecycleTransport(func(r *http.Request) (*http.Response, error) {
+						if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/v1/sprites") {
+							spritePOSTs.Add(1)
+						}
 						return &http.Response{
 							StatusCode: http.StatusOK,
 							Body:       io.NopCloser(strings.NewReader(`{"sprites":[]}`)),
@@ -1189,6 +1193,39 @@ func TestScaleUpSpritePoolCommitDispatchBoundary(t *testing.T) {
 					t.Fatalf("dispatches after reconciling replay = %d, want 1", got)
 				}
 			case "concurrent_overlap":
+				scaleUpRaw, err := json.Marshal(input)
+				if err != nil {
+					t.Fatal(err)
+				}
+				bound, err := (mutation.Metadata{
+					PrincipalID:    actorID,
+					OrganizationID: string(h.Primary),
+					ProjectID:      string(project),
+					Action:         "scale_up_sprite_pool",
+					Source:         "chat",
+					Confirmation:   "explicit",
+				}).Bind(key, scaleUpRaw)
+				if err != nil {
+					t.Fatal(err)
+				}
+				key = bound.RetryIdentity
+				command = tracker.Mutation{IdempotencyKey: key}
+
+				created := h.Request(t, owner, http.MethodPost, base+"/conversations", map[string]any{"key": "scale-up-overlap-chat"})
+				hubfixture.RequireStatus(t, created, http.StatusCreated)
+				var conv conversations.ConversationCreatedResponse
+				hubfixture.Decode(t, created, &conv)
+				conversationPath := base + "/conversations/" + conv.Conversation.ID
+				actionsPath := conversationPath + "/actions"
+				scaleUpAction := chat.Action{
+					Kind:      "scale_up_sprite_pool",
+					ProjectID: string(project),
+					RequestID: "req_scale_up_" + tc.name,
+					Title:     "scale up sprite pool",
+					Arguments: scaleUpRaw,
+					Status:    chat.ActionApproved,
+				}
+
 				dispatchStarted := make(chan struct{})
 				releaseDispatch := make(chan struct{})
 				var releaseOnce sync.Once
@@ -1213,14 +1250,34 @@ func TestScaleUpSpritePoolCommitDispatchBoundary(t *testing.T) {
 					t.Fatalf("timed out waiting for first dispatch to start: %v", t.Context().Err())
 				}
 
-				// While the first service is still inside dispatch, a second service submitting the same key
-				// reconciles the pending receipt as uncertain instead of dispatching a second time.
-				err := newSpriteOps().ExecuteSpritePoolScaleUpCommand(t.Context(), scope, command, input, 1, nil, blockingDispatch)
-				if !errors.Is(err, mutation.ErrUncertain) {
-					t.Fatalf("overlapping ExecuteSpritePoolScaleUpCommand = %v, want mutation.ErrUncertain", err)
-				}
+				// While the first service is still inside dispatch, an overlapping approval through
+				// the conversation HTTP endpoint receives 409 without dispatching a second time or
+				// marking the conversation card terminally failed.
+				overlapResp := h.Request(t, owner, http.MethodPost, actionsPath, scaleUpAction)
+				hubfixture.RequireStatus(t, overlapResp, http.StatusConflict)
 				if got := dispatches.Load(); got != 1 {
 					t.Fatalf("dispatches during overlapping scale-up = %d, want 1", got)
+				}
+				if got := spritePOSTs.Load(); got != 0 {
+					t.Fatalf("unexpected second sprite lifecycle POST during overlap = %d, want 0", got)
+				}
+
+				inFlightReload := h.Request(t, owner, http.MethodGet, conversationPath, nil)
+				hubfixture.RequireStatus(t, inFlightReload, http.StatusOK)
+				var inFlightSnapshot conversations.ConversationSnapshot
+				hubfixture.Decode(t, inFlightReload, &inFlightSnapshot)
+				foundPending := 0
+				for _, message := range inFlightSnapshot.Messages {
+					data, _ := message.Data.(map[string]any)
+					if data["operator_action_result"] == scaleUpAction.RequestID {
+						foundPending++
+						if data["operator_action_status"] != string(chat.ActionPending) || message.Delivery != convpkg.DeliverySending {
+							t.Fatalf("unexpected in-flight reload message: data=%#v delivery=%q", data, message.Delivery)
+						}
+					}
+				}
+				if foundPending != 1 {
+					t.Fatalf("found %d messages on in-flight reload, want 1", foundPending)
 				}
 
 				release()
@@ -1229,6 +1286,33 @@ func TestScaleUpSpritePoolCommitDispatchBoundary(t *testing.T) {
 				}
 				if got := dispatches.Load(); got != 1 {
 					t.Fatalf("dispatches after first ExecuteSpritePoolScaleUpCommand finished = %d, want 1", got)
+				}
+
+				// Once the single dispatch finishes, reloading the conversation shows completion.
+				completedReload := h.Request(t, owner, http.MethodGet, conversationPath, nil)
+				hubfixture.RequireStatus(t, completedReload, http.StatusOK)
+				var completedSnapshot conversations.ConversationSnapshot
+				hubfixture.Decode(t, completedReload, &completedSnapshot)
+				foundCompleted := 0
+				for _, message := range completedSnapshot.Messages {
+					data, _ := message.Data.(map[string]any)
+					if data["operator_action_result"] == scaleUpAction.RequestID {
+						foundCompleted++
+						if data["operator_action_status"] != string(chat.ActionSucceeded) || message.Delivery != convpkg.DeliveryCompleted {
+							t.Fatalf("unexpected post-completion reload message: data=%#v delivery=%q", data, message.Delivery)
+						}
+					}
+				}
+				if foundCompleted != 1 {
+					t.Fatalf("found %d messages on post-completion reload, want 1", foundCompleted)
+				}
+
+				cancelScaleUp := scaleUpAction
+				cancelScaleUp.Status = chat.ActionRejected
+				hubfixture.RequireStatus(t, h.Request(t, owner, http.MethodPost, actionsPath, cancelScaleUp), http.StatusConflict)
+				hubfixture.RequireStatus(t, h.Request(t, owner, http.MethodPost, actionsPath, scaleUpAction), http.StatusOK)
+				if got := spritePOSTs.Load(); got != 0 {
+					t.Fatalf("unexpected sprite lifecycle POST on healed repeat approval = %d, want 0", got)
 				}
 			}
 

@@ -2057,12 +2057,14 @@ type scaleUpCompleteFailRepository struct {
 	*postgres.Repository
 	failCompleteOnce atomic.Bool
 	failedComplete   atomic.Bool
+	failFallbackOnce atomic.Bool
+	failedFallback   atomic.Bool
 	failedActor      string
 	failedKey        string
 }
 
 func (r *scaleUpCompleteFailRepository) WriteTenant(ctx context.Context, organization tracker.OrganizationID, workload corestore.Workload, write func(tenantstore.Writer) error) error {
-	if !r.failCompleteOnce.Load() {
+	if !r.failCompleteOnce.Load() && !r.failFallbackOnce.Load() {
 		return r.Repository.WriteTenant(ctx, organization, workload, write)
 	}
 	return r.Repository.WriteTenant(ctx, organization, workload, func(w tenantstore.Writer) error {
@@ -2085,6 +2087,14 @@ type scaleUpCompleteFailWriter struct {
 	postgres.SpriteReader
 	receipts receiptstore.Writer
 	repo     *scaleUpCompleteFailRepository
+}
+
+func (w scaleUpCompleteFailWriter) PutReceipt(ctx context.Context, record eventstore.Receipt) (eventstore.Receipt, error) {
+	if record.Operation == conversations.ActionReceiptOperation && w.repo.failFallbackOnce.CompareAndSwap(true, false) {
+		w.repo.failedFallback.Store(true)
+		return eventstore.Receipt{}, errors.New("injected conversation.action fallback receipt failure")
+	}
+	return w.Writer.PutReceipt(ctx, record)
 }
 
 func (w scaleUpCompleteFailWriter) ClaimReceipt(ctx context.Context, record receiptstore.Record) (receiptstore.Record, bool, error) {
@@ -2110,6 +2120,7 @@ func TestConversationScaleUpSpritePoolPostDispatchOwnerCompletionFailure(t *test
 	cases := []struct {
 		name          string
 		failPublish   bool
+		failFallback  bool
 		wantInitialOK bool
 	}{
 		{
@@ -2120,6 +2131,12 @@ func TestConversationScaleUpSpritePoolPostDispatchOwnerCompletionFailure(t *test
 		{
 			name:          "owner_completion_and_transcript_failed_fallback_recorded",
 			failPublish:   true,
+			wantInitialOK: false,
+		},
+		{
+			name:          "owner_completion_transcript_and_fallback_failed_dispatched_proof_only",
+			failPublish:   true,
+			failFallback:  true,
 			wantInitialOK: false,
 		},
 	}
@@ -2221,6 +2238,9 @@ func TestConversationScaleUpSpritePoolPostDispatchOwnerCompletionFailure(t *test
 			if tc.failPublish {
 				archive.failSubstring = []byte(`"operator_action_result":"req_scale_up_owner_complete_fail","operator_action_status":"succeeded"`)
 			}
+			if tc.failFallback {
+				wrappedRepo.failFallbackOnce.Store(true)
+			}
 			wrappedRepo.failCompleteOnce.Store(true)
 
 			resp := f.request(t, owner, http.MethodPost, actionsPath, scaleUpAction)
@@ -2237,8 +2257,12 @@ func TestConversationScaleUpSpritePoolPostDispatchOwnerCompletionFailure(t *test
 			if tc.failPublish && !archive.failedOnce.Load() {
 				t.Fatalf("expected transcript publish interruption to trigger once; got status=%d body=%s", resp.Code, resp.Body.String())
 			}
+			if tc.failFallback && !wrappedRepo.failedFallback.Load() {
+				t.Fatal("expected conversation.action fallback receipt failure to trigger once")
+			}
 
-			// Verify owner receipt remained pending after the injected CompleteReceipt failure.
+			// Verify owner receipt remained pending after the injected CompleteReceipt failure,
+			// and when fallback failed, only the dispatched proof receipt is completed.
 			if err := repo.ReadTenant(t.Context(), org, corestore.Serving, func(r tenantstore.Reader) error {
 				rec, err := r.Receipt(t.Context(), wrappedRepo.failedActor, "scale_up_sprite_pool", wrappedRepo.failedKey)
 				if err != nil {
@@ -2246,6 +2270,19 @@ func TestConversationScaleUpSpritePoolPostDispatchOwnerCompletionFailure(t *test
 				}
 				if !rec.ResponsePending {
 					t.Fatalf("expected scale_up_sprite_pool receipt to remain pending after CompleteReceipt failure, got pending=%v", rec.ResponsePending)
+				}
+				dispatched, err := r.Receipt(t.Context(), wrappedRepo.failedActor, "scale_up_sprite_pool.dispatched", wrappedRepo.failedKey)
+				if err != nil {
+					return err
+				}
+				if dispatched.ResponsePending {
+					t.Fatalf("expected scale_up_sprite_pool.dispatched receipt to be completed, got pending=%v", dispatched.ResponsePending)
+				}
+				if tc.failFallback {
+					_, err := r.Receipt(t.Context(), conversations.ActionReceiptActor(conv.Conversation.ID), conversations.ActionReceiptOperation, scaleUpAction.RequestID)
+					if !errors.Is(err, corestore.ErrNotFound) {
+						t.Fatalf("expected no conversation.action fallback receipt when fallback failed, got err=%v", err)
+					}
 				}
 				return nil
 			}); err != nil {

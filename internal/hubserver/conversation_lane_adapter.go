@@ -1314,14 +1314,8 @@ func (s *Service) readCoordinatorActionState(ctx context.Context, action chat.Ac
 		if ownerRef.Valid() {
 			var ownerCompleted bool
 			err := s.readConversationTenant(ctx, tracker.OrganizationID(action.OrganizationID), func(r tenantstore.Reader) error {
-				receipt, err := r.Receipt(ctx, ownerRef.Actor, ownerRef.Operation, ownerRef.Key)
-				if err == nil {
-					ownerCompleted = !receipt.ResponsePending && receipt.RequestHash != "" && receipt.RequestHash == ownerRef.RequestHash
-					return nil
-				}
-				if errors.Is(err, corestore.ErrNotFound) {
-					return nil
-				}
+				var err error
+				ownerCompleted, err = conversations.ActionReceiptCompleted(ctx, r, ownerRef)
 				return err
 			})
 			if err != nil {
