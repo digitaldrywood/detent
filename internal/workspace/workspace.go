@@ -1775,11 +1775,11 @@ func (l *LocalGit) removeWorktreeForce(ctx context.Context, path string) error {
 	if err != nil {
 		return err
 	}
-	release, ok := l.acquireAttemptScopeCleanup(path)
+	releaseSession, ok := openSessions.TryCleanup(filepath.Clean(path))
 	if !ok {
-		return fmt.Errorf("%w: workspace %s is in use", ErrWorkspacePreserved, path)
+		return fmt.Errorf("%w: workspace %s has an open session", ErrWorkspacePreserved, path)
 	}
-	defer release()
+	defer releaseSession()
 	exists, isDir, err := pathExists(path)
 	if err != nil {
 		return err
@@ -1807,6 +1807,9 @@ func (l *LocalGit) removeWorktreeForce(ctx context.Context, path string) error {
 	if err := l.uses.StopBounded(ctx, path); err != nil {
 		return err
 	}
+	if err := hookproc.MarkWorkspaceSetupRetired(l.root, path); err != nil {
+		return err
+	}
 	if _, err := l.runGit(ctx, "worktree", "remove", "--force", path); err != nil {
 		if _, lockErr := os.Stat(filepath.Join(gitDir, "locked")); lockErr == nil {
 			return fmt.Errorf("remove worktree: %w", err)
@@ -1826,61 +1829,11 @@ func (l *LocalGit) preserveFailedWorkspace(ctx context.Context, path string, cau
 	l.uses.SetSetupFailed(path, true)
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	if err := l.cleanupFailedWorkspace(cleanupCtx, path); err != nil {
+	if err := l.removeWorktreeForce(cleanupCtx, path); err != nil {
 		l.logger.Warn("failed to clean up failed workspace", slog.String("path", path), slog.Any("cause", cause), slog.Any("error", err))
 		return fmt.Errorf("%w; cleanup failed workspace %q: %s", cause, path, err.Error())
 	}
 	return cause
-}
-
-func (l *LocalGit) cleanupFailedWorkspace(ctx context.Context, path string) error {
-	path, err := validateWorkspacePath(l.root, path)
-	if err != nil {
-		return err
-	}
-	release, ok := l.acquireAttemptScopeCleanup(path)
-	if !ok {
-		return fmt.Errorf("%w: workspace %s is in use", ErrWorkspacePreserved, path)
-	}
-	defer release()
-	exists, isDir, err := pathExists(path)
-	if err != nil {
-		return err
-	}
-	if !exists {
-		if err := l.uses.StopBounded(ctx, path); err != nil {
-			return err
-		}
-		l.uses.SetSetupFailed(path, false)
-		return hookproc.ClearWorkspaceSetupPending(l.root, path)
-	}
-	if err := l.uses.CheckWorkspaceSetupRemoval(l.root, path); err != nil {
-		return err
-	}
-	if err := l.uses.StopBounded(ctx, path); err != nil {
-		return err
-	}
-	linkedWorktree := false
-	if isDir {
-		_, linkedWorktree, err = readLinkedWorktreeGitDir(path)
-		if err != nil {
-			return fmt.Errorf("inspect failed workspace linkage: %w", err)
-		}
-	}
-	if isDir && linkedWorktree && l.isSourceWorktree(ctx, path) {
-		if _, err := l.runGit(ctx, "worktree", "remove", "--force", path); err != nil {
-			return fmt.Errorf("remove worktree: %w", err)
-		}
-	} else {
-		if err := removeWorkspacePath(l.root, path); err != nil {
-			return err
-		}
-		if _, pruneErr := l.runGit(ctx, "worktree", "prune"); pruneErr != nil {
-			return fmt.Errorf("prune worktree registration: %w", withCommandOutput(pruneErr))
-		}
-	}
-	l.uses.SetSetupFailed(path, false)
-	return hookproc.ClearWorkspaceSetupPending(l.root, path)
 }
 
 func (l *LocalGit) checkDanglingSourceWorktree(ctx context.Context, path string) error {
