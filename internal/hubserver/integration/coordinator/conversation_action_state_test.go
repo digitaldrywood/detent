@@ -612,7 +612,9 @@ func TestConversationScaleUpSpritePoolInterruptedRecovery(t *testing.T) {
 
 type scaleUpClaimBoundaryRepo struct {
 	tenantstore.Repository
-	onClaimCommit func() error
+	onClaimCommit    func() error
+	onCompleteBefore func() error
+	onCompleteCommit func() error
 }
 
 func (r *scaleUpClaimBoundaryRepo) ReadTenantSnapshot(ctx context.Context, organization tracker.OrganizationID, workload corestore.Workload, read func(tenantstore.Reader) error) error {
@@ -621,6 +623,7 @@ func (r *scaleUpClaimBoundaryRepo) ReadTenantSnapshot(ctx context.Context, organ
 
 func (r *scaleUpClaimBoundaryRepo) WriteTenant(ctx context.Context, organization tracker.OrganizationID, workload corestore.Workload, write func(tenantstore.Writer) error) error {
 	claimed := false
+	completed := false
 	err := r.Repository.WriteTenant(ctx, organization, workload, func(w tenantstore.Writer) error {
 		sprites, okSprites := w.(postgres.SpriteReader)
 		receipts, okReceipts := w.(receiptstore.Writer)
@@ -628,14 +631,19 @@ func (r *scaleUpClaimBoundaryRepo) WriteTenant(ctx context.Context, organization
 			return write(w)
 		}
 		return write(scaleUpClaimBoundaryWriter{
-			Writer:       w,
-			SpriteReader: sprites,
-			receipts:     receipts,
-			claimed:      &claimed,
+			Writer:           w,
+			SpriteReader:     sprites,
+			receipts:         receipts,
+			claimed:          &claimed,
+			completed:        &completed,
+			onCompleteBefore: r.onCompleteBefore,
 		})
 	})
 	if err == nil && claimed && r.onClaimCommit != nil {
 		return r.onClaimCommit()
+	}
+	if err == nil && completed && r.onCompleteCommit != nil {
+		return r.onCompleteCommit()
 	}
 	return err
 }
@@ -643,8 +651,10 @@ func (r *scaleUpClaimBoundaryRepo) WriteTenant(ctx context.Context, organization
 type scaleUpClaimBoundaryWriter struct {
 	tenantstore.Writer
 	postgres.SpriteReader
-	receipts receiptstore.Writer
-	claimed  *bool
+	receipts         receiptstore.Writer
+	claimed          *bool
+	completed        *bool
+	onCompleteBefore func() error
 }
 
 func (w scaleUpClaimBoundaryWriter) ClaimReceipt(ctx context.Context, record receiptstore.Record) (receiptstore.Record, bool, error) {
@@ -656,7 +666,16 @@ func (w scaleUpClaimBoundaryWriter) ClaimReceipt(ctx context.Context, record rec
 }
 
 func (w scaleUpClaimBoundaryWriter) CompleteReceipt(ctx context.Context, record receiptstore.Record) (receiptstore.Record, error) {
-	return w.receipts.CompleteReceipt(ctx, record)
+	if record.Operation == "scale_up_sprite_pool" && w.onCompleteBefore != nil {
+		if err := w.onCompleteBefore(); err != nil {
+			return receiptstore.Record{}, err
+		}
+	}
+	stored, err := w.receipts.CompleteReceipt(ctx, record)
+	if err == nil && record.Operation == "scale_up_sprite_pool" {
+		*w.completed = true
+	}
+	return stored, err
 }
 
 func (w scaleUpClaimBoundaryWriter) AbandonReceipt(ctx context.Context, actor, operation, key, hash string) error {
@@ -666,18 +685,23 @@ func (w scaleUpClaimBoundaryWriter) AbandonReceipt(ctx context.Context, actor, o
 func TestScaleUpSpritePoolCommitDispatchBoundary(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
-		name      string
-		uncertain bool
+		name string
+		mode string
 	}{
-		{name: "uncertain_claim_commit_error", uncertain: true},
-		{name: "interrupted_between_claim_commit_and_dispatch", uncertain: false},
+		{name: "uncertain_claim_commit_error", mode: "uncertain_claim"},
+		{name: "interrupted_between_claim_commit_and_dispatch", mode: "cancel_before_dispatch"},
+		{name: "prepare_receipt_failed_before_dispatch", mode: "prepare_fail"},
+		{name: "uncertain_complete_commit_error", mode: "uncertain_complete"},
+		{name: "complete_receipt_failed_after_dispatch", mode: "complete_fail"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
+			details := &interruptibleDetails{MemoryDetails: hubfixture.NewMemoryDetails()}
 			h, project, _ := hubfixture.OpenHostedSecurity(t, func(cfg *hubfixture.Config) {
 				cfg.Version = "v0.117.99"
 				cfg.Hosted.PublicURL = "https://hub.example.test"
+				cfg.RunDetails = details
 				cfg.Conversation = &hubserver.ConversationConfig{
 					Enabled:         true,
 					Workspace:       t.TempDir(),
@@ -740,14 +764,35 @@ func TestScaleUpSpritePoolCommitDispatchBoundary(t *testing.T) {
 			wrappedRepo := &scaleUpClaimBoundaryRepo{
 				Repository: h.Repository,
 				onClaimCommit: func() error {
+					if tc.mode != "uncertain_claim" && tc.mode != "cancel_before_dispatch" {
+						return nil
+					}
 					if !injected.CompareAndSwap(false, true) {
 						return nil
 					}
-					if tc.uncertain {
+					if tc.mode == "uncertain_claim" {
 						return errors.New("simulated uncertain claim commit error")
 					}
 					cancelReq()
 					return nil
+				},
+				onCompleteBefore: func() error {
+					if tc.mode != "complete_fail" {
+						return nil
+					}
+					if !injected.CompareAndSwap(false, true) {
+						return nil
+					}
+					return errors.New("simulated post-dispatch complete receipt failure")
+				},
+				onCompleteCommit: func() error {
+					if tc.mode != "uncertain_complete" {
+						return nil
+					}
+					if !injected.CompareAndSwap(false, true) {
+						return nil
+					}
+					return errors.New("simulated uncertain complete commit error")
 				},
 			}
 			ops := projectops.NewSprites(projectops.SpriteDeps{
@@ -788,7 +833,29 @@ func TestScaleUpSpritePoolCommitDispatchBoundary(t *testing.T) {
 				dispatches.Add(1)
 			}
 
-			if tc.uncertain {
+			switch tc.mode {
+			case "prepare_fail":
+				details.failSubstring = []byte("true")
+				if err := ops.ExecuteSpritePoolScaleUpCommand(reqCtx, scope, command, input, 1, nil, dispatch); err == nil {
+					t.Fatal("expected PrepareReceipt failure before dispatch to return an error")
+				}
+				if !details.failedOnce.Load() {
+					t.Fatal("expected PrepareReceipt detail store failure to trigger once")
+				}
+				if got := dispatches.Load(); got != 0 {
+					t.Fatalf("dispatches after pre-dispatch PrepareReceipt failure = %d, want 0", got)
+				}
+				if err := h.Repository.ReadTenant(t.Context(), h.Primary, corestore.Serving, func(r tenantstore.Reader) error {
+					_, err := r.Receipt(t.Context(), actorID, "scale_up_sprite_pool", key)
+					if !errors.Is(err, corestore.ErrNotFound) {
+						t.Fatalf("expected no scale_up_sprite_pool receipt after pre-dispatch PrepareReceipt failure, got err=%v", err)
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				return
+			case "uncertain_claim":
 				if err := ops.ExecuteSpritePoolScaleUpCommand(reqCtx, scope, command, input, 1, nil, dispatch); err != nil {
 					t.Fatalf("ExecuteSpritePoolScaleUpCommand with uncertain claim commit failed: %v", err)
 				}
@@ -798,7 +865,7 @@ func TestScaleUpSpritePoolCommitDispatchBoundary(t *testing.T) {
 				if got := dispatches.Load(); got != 1 {
 					t.Fatalf("dispatches after uncertain claim commit = %d, want 1", got)
 				}
-			} else {
+			case "cancel_before_dispatch":
 				err := ops.ExecuteSpritePoolScaleUpCommand(reqCtx, scope, command, input, 1, nil, dispatch)
 				if !errors.Is(err, context.Canceled) {
 					t.Fatalf("ExecuteSpritePoolScaleUpCommand interrupted before dispatch = %v, want context.Canceled", err)
@@ -830,6 +897,39 @@ func TestScaleUpSpritePoolCommitDispatchBoundary(t *testing.T) {
 				if got := dispatches.Load(); got != 1 {
 					t.Fatalf("dispatches after recovery = %d, want 1", got)
 				}
+			case "uncertain_complete":
+				if err := ops.ExecuteSpritePoolScaleUpCommand(reqCtx, scope, command, input, 1, nil, dispatch); err != nil {
+					t.Fatalf("ExecuteSpritePoolScaleUpCommand with uncertain complete commit failed: %v", err)
+				}
+				if !injected.Load() {
+					t.Fatal("expected uncertain complete commit hook to trigger")
+				}
+				if got := dispatches.Load(); got != 1 {
+					t.Fatalf("dispatches after uncertain complete commit = %d, want 1", got)
+				}
+			case "complete_fail":
+				if err := ops.ExecuteSpritePoolScaleUpCommand(reqCtx, scope, command, input, 1, nil, dispatch); err != nil {
+					t.Fatalf("ExecuteSpritePoolScaleUpCommand with post-dispatch CompleteReceipt failure returned error: %v", err)
+				}
+				if !injected.Load() {
+					t.Fatal("expected post-dispatch CompleteReceipt failure hook to trigger")
+				}
+				if got := dispatches.Load(); got != 1 {
+					t.Fatalf("dispatches after post-dispatch CompleteReceipt failure = %d, want 1", got)
+				}
+				if err := h.Repository.ReadTenant(t.Context(), h.Primary, corestore.Serving, func(r tenantstore.Reader) error {
+					rec, err := r.Receipt(t.Context(), actorID, "scale_up_sprite_pool", key)
+					if err != nil {
+						return err
+					}
+					if !rec.ResponsePending {
+						t.Fatalf("expected pending receipt after definite CompleteReceipt failure, got pending=%v", rec.ResponsePending)
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				return
 			}
 
 			// Verify receipt is now durably completed and replay does not dispatch a second time.

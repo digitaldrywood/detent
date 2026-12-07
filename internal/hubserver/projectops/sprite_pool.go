@@ -825,6 +825,17 @@ func (s *SpriteService) ExecuteSpritePoolScaleUpCommand(ctx context.Context, sco
 	if found && !existing.ResponsePending {
 		return nil
 	}
+	var receipt eventstore.Receipt
+	prepareReceipt := func(prepareCtx context.Context) (eventstore.Receipt, error) {
+		return eventstore.NewContent(s.deps.Runtime.RunDetailStore()).PrepareReceipt(s.deps.Runtime.ContentContext(prepareCtx), eventstore.Receipt{
+			OrganizationID: scope.Organization,
+			ActorID:        scope.Credential.ID,
+			Operation:      "scale_up_sprite_pool",
+			CommandKey:     command.IdempotencyKey,
+			RequestHash:    hash,
+			CreatedAt:      s.deps.Clock().UTC(),
+		}, []byte("true"))
+	}
 	if !found {
 		current, _, err := s.readSpritePoolRecord(ctx, scope, false)
 		if err != nil {
@@ -837,6 +848,10 @@ func (s *SpriteService) ExecuteSpritePoolScaleUpCommand(ctx context.Context, sco
 			if err := validate(current.PoolSettings); err != nil {
 				return err
 			}
+		}
+		receipt, err = prepareReceipt(ctx)
+		if err != nil {
+			return err
 		}
 		var replay *eventstore.Receipt
 		err = s.deps.Repository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
@@ -921,6 +936,12 @@ func (s *SpriteService) ExecuteSpritePoolScaleUpCommand(ctx context.Context, sco
 			}
 		}
 	}
+	if receipt.PayloadObjectKey == "" {
+		receipt, err = prepareReceipt(ctx)
+		if err != nil {
+			return err
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -932,17 +953,6 @@ func (s *SpriteService) ExecuteSpritePoolScaleUpCommand(ctx context.Context, sco
 	completeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), hubapi.DefaultCleanupBudget)
 	defer cancel()
 	completeCtx = s.deps.Runtime.ContentContext(completeCtx)
-	receipt, err := eventstore.NewContent(s.deps.Runtime.RunDetailStore()).PrepareReceipt(completeCtx, eventstore.Receipt{
-		OrganizationID: scope.Organization,
-		ActorID:        scope.Credential.ID,
-		Operation:      "scale_up_sprite_pool",
-		CommandKey:     command.IdempotencyKey,
-		RequestHash:    hash,
-		CreatedAt:      s.deps.Clock().UTC(),
-	}, []byte("true"))
-	if err != nil {
-		return err
-	}
 	err = s.deps.Repository.WriteTenant(completeCtx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
 		receipts, ok := w.(receiptstore.Writer)
 		if !ok {
@@ -959,7 +969,10 @@ func (s *SpriteService) ExecuteSpritePoolScaleUpCommand(ctx context.Context, sco
 		if readErr == nil && foundAfter && !checked.ResponsePending {
 			return nil
 		}
-		return hubapi.ProjectRecordError(err)
+		if s.deps.Logger != nil {
+			s.deps.Logger.WarnContext(completeCtx, "complete scale_up_sprite_pool receipt after dispatch", "organization_id", string(scope.Organization), "command_key", command.IdempotencyKey, "error", err)
+		}
+		return nil
 	}
 	return nil
 }
