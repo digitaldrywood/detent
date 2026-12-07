@@ -80,8 +80,8 @@ func (b *AgentBackend) RunTurn(ctx context.Context, req runner.AgentTurnRequest,
 	}
 	cmd.Dir = req.Workspace
 	procgroup.SetEnvironment(cmd, req.Environment)
-	if b.options.Home != "" {
-		procgroup.SetEnvironment(cmd, procgroup.Environment{Variables: map[string]string{"HOME": b.options.Home}})
+	if err := b.applyHomeEnvironment(cmd); err != nil {
+		return result, &infrastructureError{err: err, startup: true}
 	}
 	procgroup.SetTempDir(cmd, req.TempDir)
 
@@ -239,12 +239,10 @@ func writeAttachmentImages(tempDir string, images []runner.AgentAttachment) (str
 		path := filepath.Join(directory, fmt.Sprintf("%02d-%s", index+1, name))
 		relative, relErr := filepath.Rel(directory, path)
 		if relErr != nil || relative == "." || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) || strings.ContainsRune(relative, filepath.Separator) {
-			_ = os.RemoveAll(directory)
-			return "", nil, fmt.Errorf("invalid attachment file name %q", image.Name)
+			return "", nil, errors.Join(fmt.Errorf("invalid attachment file name %q", image.Name), os.RemoveAll(directory))
 		}
 		if err := os.WriteFile(path, image.Content, 0o600); err != nil {
-			_ = os.RemoveAll(directory)
-			return "", nil, fmt.Errorf("write Antigravity image attachment: %w", err)
+			return "", nil, errors.Join(fmt.Errorf("write Antigravity image attachment: %w", err), os.RemoveAll(directory))
 		}
 		paths = append(paths, path)
 	}
