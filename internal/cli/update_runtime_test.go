@@ -201,6 +201,95 @@ func TestUpdateRestartHandsOffWhileAttemptRemainsActive(t *testing.T) {
 	})
 }
 
+func TestBusyProcessUpdateRestartDrainsBeforeReplacing(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		release := make(chan struct{})
+		var finish sync.Once
+		runner := &shutdownBlockingRunner{started: make(chan struct{}, 2), canceled: make(chan struct{}, 1), release: release}
+		tracked := newShutdownRuntimeProject(t, "fixture", []connector.Issue{
+			{ID: "active-issue", Identifier: "owner/repository#1", Title: "Active implementation", State: "Todo", AssignedToWorker: true},
+			{ID: "queued-issue", Identifier: "owner/repository#2", Title: "Queued implementation", State: "Todo", AssignedToWorker: true},
+		}, runner)
+		if err := tracked.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		defer tracked.Close()
+		defer finish.Do(func() { close(release) })
+		synctest.Wait()
+		select {
+		case <-runner.started:
+		default:
+			t.Fatal("fixture did not start the active attempt")
+		}
+		registry := project.NewRegistry()
+		mustSetProject(t, registry, tracked)
+		gate, err := scheduler.NewPoolRegistry([]scheduler.PoolConfig{{Name: scheduler.DefaultPoolName, Scheduler: scheduler.Config{Kind: "round_robin", Capacity: 1}}}, []scheduler.ProjectCandidate{{ID: "fixture"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		controller := NewShutdownController()
+		executed := false
+		restart := NewProcessRestartRequest(func(string) error {
+			executed = true
+			return nil
+		})
+		done := make(chan error, 1)
+		go func() {
+			done <- runWithShutdown(ctx, runningShutdownConfig{
+				Controller:   controller,
+				Registry:     registry,
+				DrainTimeout: time.Minute,
+				Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+				Output:       io.Discard,
+			}, func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() })
+		}()
+		synctest.Wait()
+		accepted, err := requestRuntimeUpdateRestart(ctx, controller, restart, "verified-controller", func(ctx context.Context) (func(), bool) {
+			return runtimeUpdateIdleReservation(ctx, registry, gate)
+		})
+		if err != nil || !accepted {
+			t.Fatalf("busy process update restart = (%t, %v), want (true, nil)", accepted, err)
+		}
+		if executed {
+			t.Fatal("busy process executed in-place replacement before draining active work")
+		}
+		if restart.Binary() != "verified-controller" {
+			t.Fatalf("restart.Binary() = %q, want %q", restart.Binary(), "verified-controller")
+		}
+		synctest.Wait()
+		time.Sleep(2 * time.Minute)
+		synctest.Wait()
+		select {
+		case err := <-done:
+			t.Fatalf("controller exited before active attempt finished: %v", err)
+		case <-runner.canceled:
+			t.Fatal("update drain canceled the active attempt")
+		default:
+		}
+		finish.Do(func() { close(release) })
+		synctest.Wait()
+		time.Sleep(shutdownDrainPollInterval)
+		synctest.Wait()
+		if err := <-done; err != nil {
+			t.Fatalf("draining controller exited with error: %v", err)
+		}
+		select {
+		case <-runner.started:
+			t.Fatal("draining controller claimed queued work after update restart was requested")
+		default:
+		}
+		if executed {
+			t.Fatal("busy process called immediate exec instead of handing off restart binary on exit")
+		}
+		if restart.Binary() != "verified-controller" {
+			t.Fatalf("restart.Binary() after drain = %q, want %q", restart.Binary(), "verified-controller")
+		}
+	})
+}
+
 func (u urgentRuntimeUpdater) Check(context.Context) (detentupdate.Status, error) {
 	return detentupdate.Status{Critical: true, LatestVersion: "1.2.4"}, nil
 }
@@ -537,8 +626,9 @@ func TestUpdateRestartExecFailurePreservesClaiming(t *testing.T) {
 		supervised    bool
 	}{
 		{name: "failed process replacement resumes claims"},
-		{name: "busy process is never replaced", busy: true},
+		{name: "busy process initiates drain instead of replacing in place", busy: true},
 		{name: "operator drain retains ownership", operatorDrain: true},
+		{name: "busy process preserves operator drain", busy: true, operatorDrain: true},
 		{name: "failed busy controller startup resumes claims", busy: true, supervised: true},
 		{name: "supervised adoption preserves operator drain", busy: true, supervised: true, operatorDrain: true},
 	} {
@@ -581,31 +671,37 @@ func TestUpdateRestartExecFailurePreservesClaiming(t *testing.T) {
 				return gate.PauseDispatch(), !test.busy
 			})
 			wantExec := (!test.busy || test.supervised) && !test.operatorDrain
-			if accepted || errors.Is(err, execErr) != wantExec || (calls == 1) != wantExec {
-				t.Fatalf("replacement accepted=%t err=%v calls=%d, want failure with execution=%t", accepted, err, calls, wantExec)
+			wantDrain := test.busy && !test.supervised && !test.operatorDrain
+			if accepted != wantDrain || errors.Is(err, execErr) != wantExec || (calls == 1) != wantExec {
+				t.Fatalf("replacement accepted=%t err=%v calls=%d, want accepted=%t exec=%t", accepted, err, calls, wantDrain, wantExec)
 			}
-			if !controller.Active() || controller.updateRestart.Load() || controller.shutdownRequested.Load() != test.operatorDrain || restart.Binary() != "" {
-				t.Fatal("failed replacement changed the old controller lifecycle")
+			wantBinary := ""
+			if wantDrain {
+				wantBinary = "verified-controller"
+			}
+			if !controller.Active() || controller.updateRestart.Load() != wantDrain || controller.shutdownRequested.Load() != (test.operatorDrain || wantDrain) || restart.Binary() != wantBinary {
+				t.Fatalf("controller lifecycle active=%t updateRestart=%t shutdownRequested=%t binary=%q, want drain=%t operatorDrain=%t", controller.Active(), controller.updateRestart.Load(), controller.shutdownRequested.Load(), restart.Binary(), wantDrain, test.operatorDrain)
 			}
 			release, admitted := gate.ReserveDispatch()
 			if !admitted {
 				t.Fatal("failed replacement left native claiming paused")
 			}
 			release()
-			if !test.operatorDrain {
+			if !test.operatorDrain && !wantDrain {
 				issues, err := native.FetchCandidateIssues(t.Context(), claimRequest)
 				if err != nil || len(issues) != 1 || issues[0].ID != next.ID {
 					t.Fatalf("old controller did not resume native claiming after exec failure: %+v %v", issues, err)
 				}
 			}
+			wantShutdownRequest := test.operatorDrain || wantDrain
 			select {
 			case request := <-controller.Requests():
-				if !test.operatorDrain || request != ShutdownRequestDrain {
-					t.Fatalf("unexpected shutdown after exec failure: %v", request)
+				if !wantShutdownRequest || request != ShutdownRequestDrain {
+					t.Fatalf("unexpected shutdown after restart attempt: %v", request)
 				}
 			default:
-				if test.operatorDrain {
-					t.Fatal("failed replacement lost the operator drain")
+				if wantShutdownRequest {
+					t.Fatal("missing expected drain request")
 				}
 			}
 		})
