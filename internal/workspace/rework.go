@@ -480,6 +480,13 @@ func (l *LocalGit) FinalizeNativeWork(ctx context.Context, info Info, issue Issu
 		if _, ancErr := runGitAt(ctx, info.Path, "merge-base", "--is-ancestor", base, headSHA); ancErr != nil {
 			var commandErr *CommandError
 			if errors.As(ancErr, &commandErr) && commandErr.ExitCode == 1 {
+				if _, mtErr := runGitAt(ctx, info.Path, "merge-tree", "--write-tree", base, headSHA); mtErr != nil {
+					var mtCommandErr *CommandError
+					if errors.As(mtErr, &mtCommandErr) && mtCommandErr.ExitCode == 1 {
+						return "", &SourceFinalizationIncomplete{Status: MergePrepareStatusConflict}
+					}
+					return "", fmt.Errorf("check finalized merge conflict: %w", mtErr)
+				}
 				mergeBase, mbErr := runGitAt(ctx, info.Path, "merge-base", base, headSHA)
 				if mbErr != nil {
 					return "", fmt.Errorf("resolve finalized merge base: %w", mbErr)
