@@ -12,7 +12,13 @@ if ! [[ "$procs" =~ ^[1-9][0-9]*$ ]]; then
 fi
 if [ "$#" -gt 1 ]; then
     case "$2" in
-        assets) make assets ;;
+        assets)
+            if [ "${ASSETS_PREPARED:-false}" = true ] && [ -f static/app/conversation/app.js ] && [ -f static/css/output.css ] && [ -f static/release-notes.json ]; then
+                printf 'Assets already prepared; skipping rebuild.\n'
+            else
+                make assets
+            fi
+            ;;
         app) make check-app APP_PREPARED=true TEST_PROCS="$procs" ;;
         generated) make check-generated TEST_PROCS="$procs" ;;
         migrations) make check-migrations ;;
@@ -24,19 +30,19 @@ if [ "$#" -gt 1 ]; then
         lint) make lint TEST_PROCS="$procs" ;;
         race)
             trap cleanup_disposable_postgres EXIT
-            start_disposable_postgres release 1024
+            start_disposable_postgres release 2048
             make -o generate-docs test-race TEST_PROCS="$procs" RACE_TEST_TIMEOUT=15m
             ;;
         subprocess-lifecycle) env -u DETENT_API_TOKEN go test -race ./internal/claudecode ./internal/codex -run '^(TestRunTurnCancellationKillsChildProcessGroup|TestRunTurnDetectsExitedParentWithInheritedStdout|TestLocalTransportCloseKillsChildProcessGroup|TestLocalTransportReapsChildAfterParentExits)$' -count=20 -timeout=5m ;;
         full)
             trap cleanup_disposable_postgres EXIT
-            start_disposable_postgres release 1024
+            start_disposable_postgres release 2048
             make -o generate-docs test TEST_PROCS="$procs" TEST_TIMEOUT=35m
             ;;
         security) make security ;;
         browser)
             trap cleanup_disposable_postgres EXIT
-            start_disposable_postgres release 1024
+            start_disposable_postgres release 2048
             specs=()
             if selection=$(python3 scripts/check-release.py browser-specs) && [ -n "$selection" ]; then
                 while IFS= read -r spec; do specs+=("$spec"); done <<< "$selection"
@@ -57,5 +63,5 @@ finish_release() {
     printf 'check-release finished: exit=%s wall=%ss\n' "$result" "$((SECONDS - started))"
 }
 trap 'finish_release "$?"' EXIT
-start_disposable_postgres release 1024
+start_disposable_postgres release 2048
 python3 scripts/check-release.py "$procs"

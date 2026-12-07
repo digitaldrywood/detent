@@ -21,6 +21,7 @@ import (
 )
 
 func TestProjectRecordsKeepTenantRevisionsAndClaims(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 	ctx := t.Context()
@@ -309,6 +310,7 @@ func TestProjectRecordsKeepTenantRevisionsAndClaims(t *testing.T) {
 }
 
 func TestProjectAccessPageFiltersSelectedAndBlockedProjectsBeforeLimit(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 	ctx := t.Context()
@@ -482,6 +484,7 @@ func TestProjectAccessPageFiltersSelectedAndBlockedProjectsBeforeLimit(t *testin
 }
 
 func TestProjectRecordMutationRollsBackRelationships(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 	ctx := t.Context()
@@ -525,6 +528,7 @@ func TestProjectRecordMutationRollsBackRelationships(t *testing.T) {
 }
 
 func TestProjectWorkflowKeepsOccupiedStates(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 	ctx := t.Context()
@@ -570,6 +574,7 @@ func TestProjectWorkflowKeepsOccupiedStates(t *testing.T) {
 }
 
 func TestProjectRecordMigrationKeepsExistingTenants(t *testing.T) {
+	t.Parallel()
 	admin, fixture := pgstoretest.MigrationDatabaseAtVersion(t, 20261101001936)
 	admin.SetMaxOpenConns(1)
 	provider, err := pgstoretest.MigrationProvider(admin)
@@ -621,6 +626,7 @@ func TestProjectRecordMigrationKeepsExistingTenants(t *testing.T) {
 }
 
 func TestProjectIDByNameStaysInsideTheOrganization(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 	ctx := t.Context()

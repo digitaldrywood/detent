@@ -16,6 +16,7 @@ import (
 )
 
 func TestReportsCompletionPopulation(t *testing.T) {
+	t.Parallel()
 	base := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
 	at := func(hour int) time.Time { return base.Add(time.Duration(hour) * time.Hour) }
 	states := map[string]tracker.NativeState{"Done": {Terminal: true}, "Todo": {Dispatchable: true}}
@@ -110,6 +111,7 @@ func TestReportsCompletionPopulation(t *testing.T) {
 }
 
 func TestReportsStageAndSpendAttribution(t *testing.T) {
+	t.Parallel()
 	at := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
 	attempts := []NativeAnalyticsAttempt{
 		{AttemptID: "a", WorkItemID: "one", Status: "succeeded", Identity: agentidentity.Configured("codex", "codex", "", "code", "model-a", "openai", "high", "", at), Phases: []tracker.NativePhase{{Name: "implement", StartedAt: at, FinishedAt: at.Add(time.Minute)}}},
@@ -126,6 +128,7 @@ func TestReportsStageAndSpendAttribution(t *testing.T) {
 }
 
 func TestReportsRunnerTotals(t *testing.T) {
+	t.Parallel()
 	at := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
 	minutes := func(n int) []tracker.NativePhase {
 		return []tracker.NativePhase{{Name: "implement", StartedAt: at, FinishedAt: at.Add(time.Duration(n) * time.Minute)}}
@@ -154,6 +157,7 @@ func TestReportsRunnerTotals(t *testing.T) {
 }
 
 func TestReportsOpenWork(t *testing.T) {
+	t.Parallel()
 	base := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
 	at := func(hour int) time.Time { return base.Add(time.Duration(hour) * time.Hour) }
 	states := map[string]tracker.NativeState{"Done": {Terminal: true}, "Todo": {Dispatchable: true}, "Rework": {Dispatchable: true}, "Backlog": {}}
@@ -200,6 +204,7 @@ func TestReportsOpenWork(t *testing.T) {
 }
 
 func TestReportsWindowStart(t *testing.T) {
+	t.Parallel()
 	to := time.Date(2026, 10, 13, 10, 0, 0, 0, time.UTC)
 	midnight := time.Date(2026, 10, 13, 0, 0, 0, 0, time.UTC)
 	for _, tt := range []struct {
@@ -222,6 +227,7 @@ func TestReportsWindowStart(t *testing.T) {
 }
 
 func TestReportsSeriesBuckets(t *testing.T) {
+	t.Parallel()
 	base := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
 	at := func(hour int) time.Time { return base.Add(time.Duration(hour) * time.Hour) }
 	day := func(n, hour int) int { return n*24 + hour }

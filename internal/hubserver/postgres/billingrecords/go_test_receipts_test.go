@@ -16,6 +16,7 @@ import (
 )
 
 func TestGoTestReceiptsAreBoundedAndTenantScoped(t *testing.T) {
+	t.Parallel()
 	repository, _ := pgstoretest.RepositoryFor(t, pgstoretest.Template.Database(t), pgstoretest.SmallPool())
 	now := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
 	type scope struct {

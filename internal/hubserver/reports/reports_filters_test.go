@@ -11,6 +11,7 @@ import (
 )
 
 func TestReportsRequestValidation(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 10, 13, 10, 30, 0, 0, time.UTC)
 	for _, tt := range []struct {
 		name     string
@@ -75,6 +76,7 @@ func TestReportsRequestValidation(t *testing.T) {
 }
 
 func TestMergeHostedReports(t *testing.T) {
+	t.Parallel()
 	w := operatortool.AnalyticsWindow{From: time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC), To: time.Date(2026, 10, 2, 0, 0, 0, 0, time.UTC), Bucket: time.Hour}
 	failed := func(n int) *int { return &n }
 	cost := func(v float64) *float64 { return &v }
@@ -158,6 +160,7 @@ func TestMergeHostedReports(t *testing.T) {
 }
 
 func TestMergeReportClassesAndCoverage(t *testing.T) {
+	t.Parallel()
 	observed := func(n int) *int { return &n }
 	reports := []HostedReportsReport{
 		{

@@ -19,6 +19,7 @@ import (
 )
 
 func TestAccessAccountReceiptsAndProviderBindings(t *testing.T) {
+	t.Parallel()
 	t.Run("local release preferences retain current credential authority", func(t *testing.T) {
 		admin := pgstoretest.Template.Database(t)
 		repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())

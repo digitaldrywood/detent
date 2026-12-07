@@ -28,7 +28,7 @@ module.exports = defineConfig({
     locale: "en-US",
     timezoneId: "UTC",
     trace: "retain-on-failure",
-    video: "retain-on-failure",
+    video: process.env.PW_VIDEO || "off",
     viewport: { width: 1440, height: 1100 },
     reducedMotion: "reduce",
   },

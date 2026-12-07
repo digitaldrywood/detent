@@ -22,6 +22,7 @@ import (
 )
 
 func TestReportBulkImportsPreserveTenantFacts(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 	ctx := t.Context()

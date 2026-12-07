@@ -1257,3 +1257,97 @@ func TestTemplatePreparesClonesOnlyAfterItsFirstFixture(t *testing.T) {
 		}
 	}
 }
+
+func TestPooledTemplateReusesAndResetsDatabase(t *testing.T) {
+	if processTemplate.Database(t) == nil {
+		t.Fatal("missing shared test server")
+	}
+	p := NewPooledTemplate(func(ctx context.Context, db *sql.DB) error {
+		_, err := db.ExecContext(ctx, `CREATE TABLE items (id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL)`)
+		return err
+	})
+	ctx, cancel := testContext(t)
+	defer cancel()
+	if err := p.initialize(ctx, serverSelection(processTemplate.server)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := p.Close(ctx); err != nil {
+			t.Error(err)
+		}
+	})
+
+	db1, cleanup1, err := p.clone(ctx, func(context.Context, *sql.DB) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	var name1 string
+	if err := db1.QueryRowContext(ctx, `SELECT current_database()`).Scan(&name1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db1.ExecContext(ctx, `INSERT INTO items (name) VALUES ('first')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db1.ExecContext(ctx, "ALTER DATABASE "+identifier(name1)+" CONNECTION LIMIT 9"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cleanup1(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	db2, cleanup2, err := p.clone(ctx, func(context.Context, *sql.DB) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	var name2 string
+	if err := db2.QueryRowContext(ctx, `SELECT current_database()`).Scan(&name2); err != nil {
+		t.Fatal(err)
+	}
+	if name2 != name1 {
+		t.Fatalf("pooled clone returned %q, want reused %q", name2, name1)
+	}
+	var count int
+	if err := db2.QueryRowContext(ctx, `SELECT count(*) FROM items`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("reused database retained %d rows, want 0", count)
+	}
+	var nextID int64
+	if err := db2.QueryRowContext(ctx, `INSERT INTO items (name) VALUES ('second') RETURNING id`).Scan(&nextID); err != nil {
+		t.Fatal(err)
+	}
+	if nextID != 1 {
+		t.Fatalf("reused sequence returned %d, want 1", nextID)
+	}
+	var limit int
+	if err := db2.QueryRowContext(ctx, `SELECT datconnlimit FROM pg_database WHERE datname = current_database()`).Scan(&limit); err != nil {
+		t.Fatal(err)
+	}
+	if limit != connectionLimit {
+		t.Fatalf("reused database connection limit = %d, want %d", limit, connectionLimit)
+	}
+	if _, err := db2.ExecContext(ctx, `ALTER TABLE items ADD COLUMN extra TEXT`); err != nil {
+		t.Fatal(err)
+	}
+	if err := cleanup2(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	db3, cleanup3, err := p.clone(ctx, func(context.Context, *sql.DB) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := cleanup3(ctx); err != nil {
+			t.Error(err)
+		}
+	}()
+	var name3 string
+	if err := db3.QueryRowContext(ctx, `SELECT current_database()`).Scan(&name3); err != nil {
+		t.Fatal(err)
+	}
+	if name3 == name2 {
+		t.Fatalf("schema-mutated database %q was reused instead of dropped", name3)
+	}
+}
