@@ -4426,6 +4426,7 @@ type ProjectOnboardingPage struct {
 	PageRunnersItemLocalChecksValueBackendSignInItemKind      []string
 	PageRunnersItemLocalChecksValueBackendS605ef26c606d9b86   []string
 	PageRunnersItemLocalChecksValueBackendSignIn              []int64
+	PageRunnersItemRunnerCheckOnly                            []bool
 }
 
 type ProjectOnboardingPageAccess struct {

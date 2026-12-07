@@ -21,10 +21,11 @@ type Column struct {
 }
 
 type field struct {
-	typeOf   reflect.Type
-	column   int
-	children []*field
-	indexes  []int
+	typeOf      reflect.Type
+	column      int
+	legacyEmpty bool
+	children    []*field
+	indexes     []int
 }
 
 type Layout struct {
@@ -45,7 +46,7 @@ func (l *Layout) add(t reflect.Type, name string) *field {
 		t == reflect.TypeFor[[]providercapacity.View]() {
 		return nil
 	}
-	f := &field{typeOf: t, column: -1}
+	f := &field{typeOf: t, column: -1, legacyEmpty: name == "page_runners_item_runner_check_only"}
 	kind := ""
 	switch {
 	case t == reflect.TypeFor[time.Time]():
@@ -194,7 +195,7 @@ func (l *Layout) Project(values []any) (onboarding.Project, error) {
 func (f *field) decode(v reflect.Value, columns []reflect.Value, positions []int) error {
 	var value reflect.Value
 	if f.column >= 0 {
-		if f.typeOf == reflect.TypeFor[[]runnerauth.BackendSignIn]() && columns[f.column].Len() == 0 {
+		if (f.typeOf == reflect.TypeFor[[]runnerauth.BackendSignIn]() || f.legacyEmpty) && columns[f.column].Len() == 0 {
 			return nil
 		}
 		if positions[f.column] >= columns[f.column].Len() {
