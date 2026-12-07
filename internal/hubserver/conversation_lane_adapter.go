@@ -834,6 +834,9 @@ func (s *Service) spriteCommandDeps() coordinator.SpriteCommandDeps {
 		Update: func(ctx context.Context, scope hubscope.NativeScope, command tracker.Mutation, change coordinator.SpriteChange, resolve func(sprites.PoolSettings) (sprites.PoolSettings, *string, error)) error {
 			return s.projectSpriteOps().ExecuteSpritePoolSettingsCommand(ctx, scope, command, change, resolve)
 		},
+		ScaleUp: func(ctx context.Context, scope hubscope.NativeScope, command tracker.Mutation, change coordinator.SpriteChange, validate func(sprites.PoolSettings) error) (bool, error) {
+			return s.projectSpriteOps().ExecuteSpritePoolScaleUpCommand(ctx, scope, command, change, change.Revision, validate)
+		},
 		RecheckMutation: s.RecheckProjectRecordMutation,
 		StartPool:       s.startSpritePoolForQueue,
 	}
@@ -966,6 +969,8 @@ func coordinatorActionOwnerOperation(scope hubscope.NativeScope, action chat.Act
 	switch string(action.Kind) {
 	case "set_sprite_pool":
 		return "set_sprite_pool", retryKey
+	case "scale_up_sprite_pool":
+		return "scale_up_sprite_pool", retryKey
 	case string(chat.ActionFileIssue):
 		return projectOperationID(scope, http.MethodPost, "/work-items"), retryKey
 	case string(chat.ActionMoveItem), string(chat.ActionStopRun):

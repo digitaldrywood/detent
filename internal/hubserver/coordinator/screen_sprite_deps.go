@@ -62,6 +62,7 @@ type SpriteCommandDeps struct {
 	ReadPool        func(context.Context, hubscope.NativeScope) (SpritePool, error)
 	RecordAuthority func(context.Context, hubscope.NativeScope, *int64) (string, error)
 	Update          func(context.Context, hubscope.NativeScope, tracker.Mutation, SpriteChange, func(sprites.PoolSettings) (sprites.PoolSettings, *string, error)) error
+	ScaleUp         func(context.Context, hubscope.NativeScope, tracker.Mutation, SpriteChange, func(sprites.PoolSettings) error) (bool, error)
 	RecheckMutation func(context.Context, hubscope.NativeScope) error
 	StartPool       func(context.Context, hubscope.NativeScope)
 }

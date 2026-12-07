@@ -4,7 +4,7 @@ import { readActionResults, type DurableActionStatus } from "../adapters/timelin
 import { useClient } from "../client.ts";
 import { issueSplitParent, OperatorActionPreview } from "./OperatorActionPreview.tsx";
 
-type ActionCardStatus = "proposed" | "running" | "cancelling" | "completed" | "cancelled" | "failed";
+type ActionCardStatus = "proposed" | "running" | "cancelling" | "completed" | "cancelled" | "failed" | "uncertain" | "checking";
 
 function proposalActionId(action: Record<string, unknown>): string {
   if (typeof action.request_id === "string" && action.request_id !== "") return action.request_id;
@@ -79,6 +79,7 @@ export function InlineActionCard({ proposal, text, durableStatus }: {
   } | null>(null);
   const [error, setError] = React.useState("");
   const submitting = React.useRef(false);
+  const lastDecisionRef = React.useRef<"approve" | "cancel" | null>(null);
   const abortRef = React.useRef<AbortController | null>(null);
 
   React.useEffect(() => () => {
@@ -87,6 +88,7 @@ export function InlineActionCard({ proposal, text, durableStatus }: {
 
   const actionId = proposalActionId(proposal.action);
   const reconcileKey = `${proposal.conversation_id}:${actionId}`;
+  const conversationPath = `${client.bootstrap.api_base}/projects/${encodeURIComponent(String(proposal.action.project_id))}/conversations/${encodeURIComponent(proposal.conversation_id)}`;
   const resolvedDurable = proposalDurableStatus(durableStatus, proposal.action);
   const reconciledDurable = reconciled !== null && reconciled.key === reconcileKey ? reconciled.status : undefined;
   const status: ActionCardStatus = isTerminalDurableStatus(resolvedDurable)
@@ -94,15 +96,56 @@ export function InlineActionCard({ proposal, text, durableStatus }: {
     : isTerminalDurableStatus(reconciledDurable)
       ? reconciledDurable
       : resolvedDurable ?? reconciledDurable ?? localStatus;
+  const refreshStatus = React.useCallback(async () => {
+    if (submitting.current || status !== "uncertain") return;
+    submitting.current = true;
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setLocalStatus("checking");
+    try {
+      const reconciledResult = await readDurableActionStatus(conversationPath, actionId, controller.signal);
+      if (controller.signal.aborted) return;
+      if (reconciledResult.ok) {
+        if (reconciledResult.status !== undefined) {
+          setReconciled({ key: reconcileKey, status: reconciledResult.status });
+          setLocalStatus("proposed");
+          const decision = lastDecisionRef.current;
+          const matchedDecision = (decision === "approve" && reconciledResult.status === "completed") || (decision === "cancel" && reconciledResult.status === "cancelled");
+          if (matchedDecision) setError("");
+          return;
+        }
+        setLocalStatus("proposed");
+        return;
+      }
+      setLocalStatus("uncertain");
+    } finally {
+      if (abortRef.current === controller) {
+        submitting.current = false;
+      }
+    }
+  }, [actionId, conversationPath, reconcileKey, status]);
+
+  React.useEffect(() => {
+    if (status !== "uncertain") return;
+    const handleOnline = () => {
+      void refreshStatus();
+    };
+    window.addEventListener("online", handleOnline);
+    return () => {
+      window.removeEventListener("online", handleOnline);
+    };
+  }, [refreshStatus, status]);
+
   const submitDecision = React.useCallback(async (decision: "approve" | "cancel") => {
     if (submitting.current || status !== "proposed") return;
     submitting.current = true;
+    lastDecisionRef.current = decision;
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
     setError("");
     setLocalStatus(decision === "cancel" ? "cancelling" : "running");
-    const conversationPath = `${client.bootstrap.api_base}/projects/${encodeURIComponent(String(proposal.action.project_id))}/conversations/${encodeURIComponent(proposal.conversation_id)}`;
     try {
       let failureStatus: number | null = null;
       let failureMessage = "";
@@ -140,6 +183,7 @@ export function InlineActionCard({ proposal, text, durableStatus }: {
         if (reconciledResult.ok) {
           if (reconciledResult.status !== undefined) {
             setReconciled({ key: reconcileKey, status: reconciledResult.status });
+            setLocalStatus("proposed");
             const matchedDecision = (decision === "approve" && reconciledResult.status === "completed") || (decision === "cancel" && reconciledResult.status === "cancelled");
             setError(matchedDecision ? "" : failureMessage);
             return;
@@ -148,6 +192,9 @@ export function InlineActionCard({ proposal, text, durableStatus }: {
           setLocalStatus("proposed");
           return;
         }
+        setError(failureMessage);
+        setLocalStatus("uncertain");
+        return;
       }
       setError(failureMessage);
       setLocalStatus("failed");
@@ -156,7 +203,7 @@ export function InlineActionCard({ proposal, text, durableStatus }: {
         submitting.current = false;
       }
     }
-  }, [actionId, client, proposal, reconcileKey, status]);
+  }, [actionId, client, conversationPath, proposal, reconcileKey, status]);
   const argumentsValue = proposal.action.arguments;
   const children = typeof argumentsValue === "object" && argumentsValue !== null && "children" in argumentsValue ? argumentsValue.children : undefined;
   const change = typeof argumentsValue === "object" && argumentsValue !== null
@@ -174,6 +221,9 @@ export function InlineActionCard({ proposal, text, durableStatus }: {
     {status === "proposed" ? <div className="flex justify-end gap-2">
       <Button variant="outline" size="sm" onClick={() => { void submitDecision("cancel"); }}>Cancel</Button>
       <Button size="sm" onClick={() => { void submitDecision("approve"); }}>Approve</Button>
-    </div> : <p role="status" className="text-xs">{status === "running" ? "Applying change…" : status === "cancelling" ? "Cancelling…" : status === "completed" ? "Change completed." : status === "cancelled" ? "Cancelled." : "Change failed. Request a fresh proposal."}</p>}
+    </div> : status === "uncertain" ? <div className="flex items-center justify-between gap-2">
+      <p role="status" className="text-xs">Status could not be confirmed.</p>
+      <Button variant="outline" size="sm" onClick={() => { void refreshStatus(); }}>Check status</Button>
+    </div> : <p role="status" className="text-xs">{status === "running" ? "Applying change…" : status === "cancelling" ? "Cancelling…" : status === "checking" ? "Checking status…" : status === "completed" ? "Change completed." : status === "cancelled" ? "Cancelled." : "Change failed. Request a fresh proposal."}</p>}
   </section>;
 }

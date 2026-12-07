@@ -81,7 +81,8 @@ it("shows an error and does not mark cancelled when Hub cancellation fails", asy
   render(<InlineActionCard proposal={{ action: { kind: "edit_item", request_id: "race", project_id: "prj_test" }, conversation_id: "conv_test" }} text="Edit issue" />);
   fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
   expect((await screen.findByRole("alert")).textContent).toBe("This proposed change already completed (409).");
-  expect(screen.getByRole("status").textContent).toBe("Change failed. Request a fresh proposal.");
+  expect(screen.getByRole("status").textContent).toBe("Status could not be confirmed.");
+  expect(screen.getByRole("button", { name: "Check status" })).toBeTruthy();
 });
 
 it.each([
@@ -407,4 +408,128 @@ it.each([
   await within(card1).findByText(click === "Cancel" ? "Cancelled." : "Change completed.");
   expect(within(card1).queryByRole("alert")).toBeNull();
   expect(postCount).toBe(2);
+});
+
+it.each([
+  {
+    name: "still open on Hub (manual Check status)",
+    click: "Approve" as const,
+    hubCommitted: false,
+    trigger: "button" as const,
+  },
+  {
+    name: "still open on Hub (browser online event)",
+    click: "Cancel" as const,
+    hubCommitted: false,
+    trigger: "online" as const,
+  },
+  {
+    name: "committed on Hub before disconnect",
+    click: "Approve" as const,
+    hubCommitted: true,
+    trigger: "button" as const,
+  },
+])("keeps request error separate from durable decision when both POST and GET fail, then reconciles both clients when connectivity returns ($name)", async ({ click, hubCommitted, trigger }) => {
+  const proposal = { id: "req_double_fail", request_id: "req_double_fail", kind: "edit_item", project_id: "prj_test", title: "Edit issue" };
+  const proposalMessage = assistantMessage({
+    id: "msg_prop_double_fail",
+    seq: 1,
+    turn_id: "turn_1",
+    kind: "status",
+    text: "Edit issue proposal",
+    data: { operator_action: { action: proposal, conversation_id: "conv_test" } },
+  });
+  const committedMessage = assistantMessage({
+    id: "msg_res_double_fail",
+    seq: 2,
+    kind: "text",
+    delivery: "completed",
+    text: "Edit issue: succeeded.",
+    data: { operator_action_result: "req_double_fail", operator_action_status: "succeeded" },
+  });
+
+  let online = false;
+  let postCount = 0;
+  let getCount = 0;
+  let hubMessages = [proposalMessage];
+  const fetchMock = vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+    if (init?.method === "POST" && url === "/api/v2/projects/prj_test/conversations/conv_test/actions") {
+      postCount++;
+      if (hubCommitted) {
+        hubMessages = [proposalMessage, committedMessage];
+      }
+      return Promise.reject(new Error("network unreachable"));
+    }
+    if (init?.method === "GET" && url === "/api/v2/projects/prj_test/conversations/conv_test") {
+      getCount++;
+      expect(init.credentials).toBe("same-origin");
+      if (!online) {
+        return Promise.reject(new Error("network still unreachable"));
+      }
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({ messages: hubMessages }),
+      });
+    }
+    throw new Error(`unexpected fetch ${init?.method ?? "GET"} ${url}`);
+  });
+  vi.stubGlobal("fetch", fetchMock);
+
+  render(
+    <div data-testid="client-1">
+      <Timeline detail={detail({ messages: [proposalMessage] })} onLoadOlder={vi.fn()} onRetry={vi.fn()} onDismiss={vi.fn()} />
+    </div>,
+  );
+  const card1 = within(screen.getByTestId("client-1")).getByTestId("operator-action-card");
+  fireEvent.click(within(card1).getByRole("button", { name: click }));
+
+  // Both POST and immediate reconciliation GET fail: request error is shown without claiming a durable terminal failure.
+  expect((await within(card1).findByRole("alert")).textContent).toBe("network unreachable");
+  expect(within(card1).getByRole("status").textContent).toBe("Status could not be confirmed.");
+  expect(within(card1).queryByText("Change failed. Request a fresh proposal.")).toBeNull();
+  expect(within(card1).queryByRole("button", { name: "Approve" })).toBeNull();
+  expect(within(card1).queryByRole("button", { name: "Cancel" })).toBeNull();
+  expect(within(card1).getByRole("button", { name: "Check status" })).toBeTruthy();
+  expect(postCount).toBe(1);
+  expect(getCount).toBe(1);
+
+  // Restore connectivity; Client 2 loads with empty storage and Client 1 recovers through an authenticated GET without another POST.
+  online = true;
+  localStorage.clear();
+  const client2SnapshotResponse = await fetch("/api/v2/projects/prj_test/conversations/conv_test", {
+    method: "GET",
+    credentials: "same-origin",
+  });
+  const client2Snapshot = await client2SnapshotResponse.json() as { messages: typeof hubMessages };
+  render(
+    <div data-testid="client-2">
+      <Timeline detail={detail({ messages: client2Snapshot.messages })} onLoadOlder={vi.fn()} onRetry={vi.fn()} onDismiss={vi.fn()} />
+    </div>,
+  );
+  const card2 = within(screen.getByTestId("client-2")).getByTestId("operator-action-card");
+
+  if (trigger === "button") {
+    fireEvent.click(within(card1).getByRole("button", { name: "Check status" }));
+  } else {
+    window.dispatchEvent(new Event("online"));
+  }
+
+  if (hubCommitted) {
+    await within(card1).findByText("Change completed.");
+    expect(within(card1).queryByRole("alert")).toBeNull();
+    expect(within(card1).queryByRole("button", { name: "Approve" })).toBeNull();
+    expect(within(card1).queryByRole("button", { name: "Cancel" })).toBeNull();
+    expect(within(card2).getByRole("status").textContent).toBe("Change completed.");
+    expect(within(card2).queryByRole("button", { name: "Approve" })).toBeNull();
+    expect(within(card2).queryByRole("button", { name: "Cancel" })).toBeNull();
+  } else {
+    await within(card1).findByRole("button", { name: "Approve" });
+    expect(within(card1).getByRole("button", { name: "Cancel" })).toBeTruthy();
+    expect(within(card1).queryByRole("status")).toBeNull();
+    expect(within(card2).getByRole("button", { name: "Approve" })).toBeTruthy();
+    expect(within(card2).getByRole("button", { name: "Cancel" })).toBeTruthy();
+    expect(within(card2).queryByRole("status")).toBeNull();
+  }
+  expect(postCount).toBe(1);
 });

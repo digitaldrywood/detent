@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -18,6 +20,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/coordinator"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/integration/hubfixture"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 )
 
@@ -439,4 +442,164 @@ func TestConversationActionDurableStateAcrossClients(t *testing.T) {
 		Arguments: firstRaw,
 		Status:    chat.ActionRejected,
 	}), http.StatusUnauthorized)
+}
+
+type spriteLifecycleTransport func(*http.Request) (*http.Response, error)
+
+func (fn spriteLifecycleTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return fn(req)
+}
+
+func TestConversationScaleUpSpritePoolInterruptedRecovery(t *testing.T) {
+	t.Parallel()
+	archive := &interruptibleContents{contents: &contents{objects: map[string][]byte{}}}
+	details := &interruptibleDetails{MemoryDetails: hubfixture.NewMemoryDetails()}
+	var lifecycleRequests atomic.Int32
+	lifecycleSeen := make(chan struct{}, 4)
+
+	h, project, base := hubfixture.OpenHostedSecurity(t, func(cfg *hubfixture.Config) {
+		cfg.Version = "v0.117.99"
+		cfg.Hosted.PublicURL = "https://hub.example.test"
+		cfg.RunDetails = details
+		cfg.Conversation = &hubserver.ConversationConfig{
+			Enabled:         true,
+			Workspace:       t.TempDir(),
+			ArchiveContents: archive,
+		}
+		cfg.SpritesHTTPClient = &http.Client{
+			Transport: spriteLifecycleTransport(func(req *http.Request) (*http.Response, error) {
+				if req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/v1/sprites") {
+					lifecycleRequests.Add(1)
+					select {
+					case lifecycleSeen <- struct{}{}:
+					default:
+					}
+					return &http.Response{
+						StatusCode: http.StatusInternalServerError,
+						Body:       io.NopCloser(strings.NewReader(`{"error":"simulated lifecycle stop"}`)),
+						Header:     make(http.Header),
+					}, nil
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(`{"sprites":[]}`)),
+					Header:     make(http.Header),
+				}, nil
+			}),
+		}
+	})
+	owner := h.User(t, "owner", "owner", "owner@example.test", "", "")
+
+	// Configure organization Sprites token and seed an enabled Sprite pool without triggering lifecycle yet.
+	orgBase := hubfixture.OrganizationBase(h.Primary)
+	hubfixture.RequireStatus(t, h.Request(t, owner, http.MethodPut, orgBase+"/secrets/fly_sprites_token", map[string]any{
+		"idempotency_key": "scale-up-secret",
+		"token":           "detent-test/org/tok/SPRITES-SECRET",
+	}), http.StatusOK)
+	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+		member, err := w.AccessMember(t.Context(), owner.Identity.Subject)
+		if err != nil {
+			return err
+		}
+		spriteWriter, ok := w.(postgres.SpriteWriter)
+		if !ok {
+			return errors.New("tenant writer does not implement SpriteWriter")
+		}
+		_, err = spriteWriter.PutSpritePool(t.Context(), postgres.SpritePool{
+			OrganizationID: h.Primary,
+			MinRunners:     1,
+			MaxRunners:     1,
+			IdleSeconds:    300,
+			IsolationTier:  "native-trusted",
+			PlacementMode:  "blended",
+			ConfiguredBy:   member.PrincipalID,
+		}, 0)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if lifecycleRequests.Load() != 0 {
+		t.Fatalf("lifecycleRequests before scale_up_sprite_pool = %d, want 0", lifecycleRequests.Load())
+	}
+
+	created := h.Request(t, owner, http.MethodPost, base+"/conversations", map[string]any{"key": "scale-up-recovery-chat"})
+	hubfixture.RequireStatus(t, created, http.StatusCreated)
+	var conv conversations.ConversationCreatedResponse
+	hubfixture.Decode(t, created, &conv)
+	conversationPath := base + "/conversations/" + conv.Conversation.ID
+	actionsPath := conversationPath + "/actions"
+
+	scaleUpRaw, err := json.Marshal(coordinator.SpriteChange{Revision: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scaleUpAction := chat.Action{
+		Kind:      "scale_up_sprite_pool",
+		ProjectID: string(project),
+		RequestID: "req_scale_up_interrupted",
+		Title:     "scale up sprite pool",
+		Arguments: scaleUpRaw,
+		Status:    chat.ActionApproved,
+	}
+
+	// Interrupt BOTH completion publication AND fallback receipt persistence after Execute commits.
+	archive.failSubstring = []byte(`"operator_action_result":"req_scale_up_interrupted","operator_action_status":"succeeded"`)
+	details.failSubstring = []byte("Sprite pool lifecycle requested")
+	resp := h.Request(t, owner, http.MethodPost, actionsPath, scaleUpAction)
+	if resp.Code == http.StatusOK {
+		t.Fatalf("expected dual interruption to fail initial scale_up_sprite_pool POST, got 200 (%s)", resp.Body.String())
+	}
+	if !archive.failedOnce.Load() {
+		t.Fatalf("expected completion publication interruption to trigger once; got status=%d body=%s", resp.Code, resp.Body.String())
+	}
+	if !details.failedOnce.Load() {
+		t.Fatal("expected fallback receipt interruption to trigger once")
+	}
+	if err := h.Repository.ReadTenant(t.Context(), h.Primary, corestore.Serving, func(r tenantstore.Reader) error {
+		_, err := r.Receipt(t.Context(), conversations.ActionReceiptActor(conv.Conversation.ID), conversations.ActionReceiptOperation, scaleUpAction.RequestID)
+		if !errors.Is(err, corestore.ErrNotFound) {
+			t.Fatalf("expected no fallback conversation.action receipt after dual interruption, got err=%v", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-lifecycleSeen:
+	case <-t.Context().Done():
+		t.Fatalf("timed out waiting for sprite pool lifecycle request: %v", t.Context().Err())
+	}
+
+	// The very first reload reconciles the pending claim against the scale_up_sprite_pool owner receipt.
+	snapshotResp := h.Request(t, owner, http.MethodGet, conversationPath, nil)
+	hubfixture.RequireStatus(t, snapshotResp, http.StatusOK)
+	var snapshot conversations.ConversationSnapshot
+	hubfixture.Decode(t, snapshotResp, &snapshot)
+	foundCompleted := 0
+	for _, message := range snapshot.Messages {
+		data, _ := message.Data.(map[string]any)
+		if data["operator_action_result"] == scaleUpAction.RequestID {
+			foundCompleted++
+			if data["operator_action_status"] != string(chat.ActionSucceeded) || message.Delivery != convpkg.DeliveryCompleted {
+				t.Fatalf("unexpected first-reload message for scale_up_sprite_pool: data=%#v delivery=%q", data, message.Delivery)
+			}
+		}
+	}
+	if foundCompleted != 1 {
+		t.Fatalf("found %d messages on first reload for scale_up_sprite_pool, want 1", foundCompleted)
+	}
+
+	// Cancellation conflicts and repeat approval heals idempotently without a second lifecycle request.
+	cancelScaleUp := scaleUpAction
+	cancelScaleUp.Status = chat.ActionRejected
+	hubfixture.RequireStatus(t, h.Request(t, owner, http.MethodPost, actionsPath, cancelScaleUp), http.StatusConflict)
+	hubfixture.RequireStatus(t, h.Request(t, owner, http.MethodPost, actionsPath, scaleUpAction), http.StatusOK)
+
+	if err := h.Service.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := lifecycleRequests.Load(); got != 1 {
+		t.Fatalf("lifecycle requests after scale_up_sprite_pool recovery = %d, want 1", got)
+	}
 }
