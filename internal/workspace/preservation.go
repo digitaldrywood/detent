@@ -118,22 +118,6 @@ func (l *LocalGit) checkWorkspaceCleanup(ctx context.Context, info Info, issue I
 	if changed {
 		return fmt.Errorf("%w at %s: uncommitted files remain", ErrWorkspacePreserved, info.Path)
 	}
-	if deliveredCleanupHead(issue) != "" {
-		head, err := runGitAt(ctx, info.Path, "rev-parse", "HEAD")
-		if err != nil {
-			return fmt.Errorf("%w at %s: inspect landed workspace head: %w", ErrWorkspacePreserved, info.Path, err)
-		}
-		if strings.TrimSpace(head) == deliveredCleanupHead(issue) {
-			return nil
-		}
-	}
-	unpushed, err := retainedGitCommitCount(ctx, info.Path, "HEAD")
-	if err != nil {
-		return fmt.Errorf("%w at %s: %w", ErrWorkspacePreserved, info.Path, err)
-	}
-	if unpushed > 0 || changed {
-		return fmt.Errorf("%w at %s: unpushed commits or uncommitted files remain", ErrWorkspacePreserved, info.Path)
-	}
 	return nil
 }
 
@@ -207,22 +191,6 @@ func (l *LocalGit) checkCleanupBranch(ctx context.Context, branch string, sessio
 		}
 		return nil
 	}
-	if deliveredCleanupHead(issue) != "" {
-		head, err := l.runGit(ctx, "rev-parse", "refs/heads/"+branch)
-		if err != nil {
-			return fmt.Errorf("inspect landed cleanup branch: %w", err)
-		}
-		if strings.TrimSpace(head) == deliveredCleanupHead(issue) {
-			return nil
-		}
-	}
-	count, err := retainedGitCommitCount(ctx, l.sourceRoot, "refs/heads/"+branch)
-	if err != nil {
-		return fmt.Errorf("inspect cleanup branch: %w", err)
-	}
-	if count != 0 {
-		return fmt.Errorf("%w: branch %s contains commits absent from remote refs", ErrWorkspacePreserved, branch)
-	}
 	return nil
 }
 
@@ -241,49 +209,10 @@ func (l *LocalGit) beginWorkspaceCleanup(ctx context.Context, info Info, issue I
 	return l.writeOwnershipRecord(record)
 }
 
-const maxRetainedRemoteRefsBytes = 4 << 20
-
 func retainedGitCommitCount(ctx context.Context, path, revision string) (int, error) {
-	return retainedGitCommitCountWithinLimit(ctx, path, revision, maxRetainedRemoteRefsBytes)
-}
-
-func retainedGitCommitCountWithinLimit(ctx context.Context, path, revision string, maxRemoteRefsBytes int) (int, error) {
 	ctx, cancel := context.WithTimeout(ctx, failedWorkspacePreservationTimeout)
 	defer cancel()
-	// A remote-tracking ref can outlive a deleted or force-pushed branch. Only
-	// exclude commits whose tracking tip is still advertised by a live remote.
-	// Unfetched remote tips provide no local ancestry proof, so retain the work
-	// until the ordinary fetch path makes that evidence available.
-	output, err := runGitAt(ctx, path, "for-each-ref", "--format=%(objectname)", "refs/remotes/")
-	if err != nil {
-		return 0, fmt.Errorf("inspect remote tracking refs: %w", err)
-	}
-	known := make(map[string]bool)
-	for _, sha := range strings.Fields(output) {
-		known[sha] = true
-	}
-	output, err = runGitAt(ctx, path, "remote")
-	if err != nil {
-		return 0, fmt.Errorf("list cleanup remotes: %w", err)
-	}
-	args := []string{"rev-list", "--count", revision, "--not"}
-	for _, remote := range strings.Fields(output) {
-		refs, truncated, err := gitDiffArgsWithinLimit(ctx, path, []string{"GIT_TERMINAL_PROMPT=0"}, maxRemoteRefsBytes, "ls-remote", "--heads", "--refs", remote)
-		if err != nil {
-			return 0, fmt.Errorf("verify cleanup remote %s: %w", remote, err)
-		}
-		if truncated {
-			return 0, fmt.Errorf("verify cleanup remote %s: remote ref listing exceeded %d bytes", remote, maxRemoteRefsBytes)
-		}
-		for _, line := range strings.Split(refs, "\n") {
-			fields := strings.Fields(line)
-			if len(fields) == 2 && known[fields[0]] {
-				args = append(args, fields[0])
-				delete(known, fields[0])
-			}
-		}
-	}
-	output, err = runGitAt(ctx, path, args...)
+	output, err := runGitAt(ctx, path, "rev-list", "--count", revision, "--not", "--remotes")
 	if err != nil {
 		return 0, fmt.Errorf("inspect retained commits: %w", err)
 	}

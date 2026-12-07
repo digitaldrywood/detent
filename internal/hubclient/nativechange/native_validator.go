@@ -359,40 +359,13 @@ func (e *nativeExecution) RecordSecurityAudit(ctx context.Context, result tracke
 	return nil
 }
 
-func (e *nativeExecution) pendingLandingResolution() *tracker.NativeLandingReceipt {
-	if e.data.Runtime == nil {
-		return nil
-	}
-	landing := e.data.Runtime.Landing
-	if landing == nil || landing.Landed || landing.Path != "merge_resolution_pending" || landing.RefusalKind != workspace.LandRefusalConflict {
-		return nil
-	}
-	return landing
-}
-
 func (e *nativeExecution) PrepareSourceIteration(ctx context.Context, expected tracker.NativeChangeReference) error {
 	if err := e.Validate(ctx); err != nil {
 		return err
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if landing := e.pendingLandingResolution(); e.executionRole() == runner.RoleMerge && landing != nil {
-		if e.data.Identity == nil || e.recoveredSource == nil || *e.recoveredSource != expected ||
-			landing.ChangeID != expected.ChangeID || landing.VersionID != expected.VersionID || landing.HeadSHA != expected.HeadSHA {
-			return reviewRefusal("landing_rework_source_mismatch")
-		}
-		detail, err := e.claim.source.NativeClient().CurrentChange(ctx, e.claim.lease.WorkItemID)
-		if err != nil {
-			return err
-		}
-		if detail.Change.ID != expected.ChangeID || detail.Change.CurrentVersion != expected.VersionID || detail.Summary.Status != "reviewed" {
-			return reviewRefusal("landing_rework_version_not_current")
-		}
-		if err := e.flushObservations(ctx); err != nil {
-			return err
-		}
-		e.landing = false
-	} else if err := e.prepareReview(ctx, expected); err != nil {
+	if err := e.prepareReview(ctx, expected); err != nil {
 		return err
 	}
 	e.settled = false

@@ -929,9 +929,19 @@ func (e *sshReleaseDeliveryTestExecution) ReconcileReleaseDelivery(ctx context.C
 	return e.result, nil
 }
 
+type sshMergeResolutionExecution struct {
+	testExecution
+	publication bool
+}
+
+func (e *sshMergeResolutionExecution) PrepareMergeResolution(context.Context) error {
+	e.publication = true
+	return nil
+}
+
 func TestSSHWorkerPreparesMergeResolutionPublication(t *testing.T) {
 	t.Parallel()
-	owner := &resolutionExecution{}
+	owner := &sshMergeResolutionExecution{}
 	request := RunRequest{Execution: owner}
 	wire := NewSSHRunRequest(request)
 	wire.Native = true

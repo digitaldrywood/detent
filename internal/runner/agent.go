@@ -1754,7 +1754,6 @@ type runnerRun struct {
 	orphanRecovery               bool
 	orphanRecoveryOutcome        string
 	orphanRecoveryFallbackReason string
-	checkpoint                   *workerCheckpoint
 	sessionID                    int64
 	sessionStarted               bool
 	sessionDuration              time.Duration
@@ -2909,7 +2908,6 @@ func (s *runnerRun) acquireModelPermit(ctx context.Context) (RunResult, error) {
 }
 
 func (s *runnerRun) startTurnSession(ctx context.Context) error {
-	s.checkpoint = s.r.prepareWorkerCheckpoint(ctx, s.req, s.runWorkspace, s.info, s.workspaceIssue)
 	var err error
 	s.sessionID, s.sessionStarted, err = s.r.startSession(ctx, s.req, s.startedAt, s.runtimeIdentity, s.resumeState, s.orphanRecoveryOutcome, s.orphanRecoveryFallbackReason)
 	if err != nil {
@@ -3036,46 +3034,43 @@ func resumeThreadKey(resume AgentResume) string {
 	return strings.TrimSpace(resume.ThreadID) + "\x00" + strings.TrimSpace(resume.SessionID)
 }
 
-func (s *runnerRun) runWithCheckpoint(ctx context.Context, sessionCtx context.Context, request AgentTurnRequest, runReq RunRequest, identity agentidentity.Identity, costOffsetUSD float64) agentTurnExecution {
+func (s *runnerRun) runWithCheckpoint(_ context.Context, sessionCtx context.Context, request AgentTurnRequest, runReq RunRequest, identity agentidentity.Identity, costOffsetUSD float64) agentTurnExecution {
 	if cause := context.Cause(sessionCtx); cause != nil {
 		return agentTurnExecution{err: cause, result: RunResult{FinalState: finalStateForTurnError(cause)}}
 	}
-	return s.r.runCheckpointedTurn(ctx, sessionCtx, s.checkpoint, s.workflow.Config.Agent, s.backend, request, runReq, func(turnCtx context.Context, request AgentTurnRequest, runReq RunRequest) agentTurnExecution {
-		s.sessionUsageTurn++
-		runReq.sessionUsageTurn = s.sessionUsageTurn
-		runReq.sessionPriorTokens = s.sessionPriorTokens
-		runReq.resumedThreadBaseline = nil
-		if !agentResumeEmpty(request.Resume) {
-			if prior, ok := s.threadTokens[resumeThreadKey(request.Resume)]; ok {
-				runReq.resumedThreadBaseline = &prior
-			}
+	s.sessionUsageTurn++
+	runReq.sessionUsageTurn = s.sessionUsageTurn
+	runReq.sessionPriorTokens = s.sessionPriorTokens
+	runReq.resumedThreadBaseline = nil
+	if !agentResumeEmpty(request.Resume) {
+		if prior, ok := s.threadTokens[resumeThreadKey(request.Resume)]; ok {
+			runReq.resumedThreadBaseline = &prior
 		}
-		execution := s.r.runAgentTurn(turnCtx, s.backend, request, runReq, s.info, s.workspaceIssue, s.workflow.Config.Agent, s.workflow.Config.Gate.CITriggerLabel, s.targetRefObserver, s.runStartedAt, s.sessionID, identity, s.budgetProjection, costOffsetUSD, s.sessionModel, s.backendConfig.Kind)
-		costOffsetUSD += s.r.usageCostUSD(s.sessionModel, execution.result.Tokens.InputTokens, execution.result.Tokens.CachedInputTokens, execution.result.Tokens.OutputTokens, s.backendConfig.Kind)
-		s.sessionPriorTokens = addAgentTokenTotals(s.sessionPriorTokens, execution.result.Tokens)
-		completedResume := AgentResume{ThreadID: execution.turnResult.ThreadID, SessionID: execution.turnResult.SessionID}
-		if !agentResumeEmpty(completedResume) {
-			key := resumeThreadKey(completedResume)
-			var acc runobserve.AgentTokenCounts
-			if !agentResumeEmpty(request.Resume) && key == resumeThreadKey(request.Resume) {
-				acc = s.threadTokens[key]
-			}
-			acc.InputTokens += execution.result.Tokens.InputTokens
-			acc.CachedInputTokens += execution.result.Tokens.CachedInputTokens
-			acc.OutputTokens += execution.result.Tokens.OutputTokens
-			acc.ReasoningOutputTokens += execution.result.Tokens.ReasoningOutputTokens
-			acc.TotalTokens += execution.result.Tokens.TotalTokens
-			if execution.lastThreadTotal != nil {
-				acc.InputTokens = max(acc.InputTokens, execution.lastThreadTotal.InputTokens)
-				acc.CachedInputTokens = max(acc.CachedInputTokens, execution.lastThreadTotal.CachedInputTokens)
-				acc.OutputTokens = max(acc.OutputTokens, execution.lastThreadTotal.OutputTokens)
-				acc.ReasoningOutputTokens = max(acc.ReasoningOutputTokens, execution.lastThreadTotal.ReasoningOutputTokens)
-				acc.TotalTokens = max(acc.TotalTokens, execution.lastThreadTotal.TotalTokens)
-			}
-			s.threadTokens[key] = acc
+	}
+	execution := s.r.runAgentTurn(sessionCtx, s.backend, request, runReq, s.info, s.workspaceIssue, s.workflow.Config.Agent, s.workflow.Config.Gate.CITriggerLabel, s.targetRefObserver, s.runStartedAt, s.sessionID, identity, s.budgetProjection, costOffsetUSD, s.sessionModel, s.backendConfig.Kind)
+	s.sessionPriorTokens = addAgentTokenTotals(s.sessionPriorTokens, execution.result.Tokens)
+	completedResume := AgentResume{ThreadID: execution.turnResult.ThreadID, SessionID: execution.turnResult.SessionID}
+	if !agentResumeEmpty(completedResume) {
+		key := resumeThreadKey(completedResume)
+		var acc runobserve.AgentTokenCounts
+		if !agentResumeEmpty(request.Resume) && key == resumeThreadKey(request.Resume) {
+			acc = s.threadTokens[key]
 		}
-		return execution
-	})
+		acc.InputTokens += execution.result.Tokens.InputTokens
+		acc.CachedInputTokens += execution.result.Tokens.CachedInputTokens
+		acc.OutputTokens += execution.result.Tokens.OutputTokens
+		acc.ReasoningOutputTokens += execution.result.Tokens.ReasoningOutputTokens
+		acc.TotalTokens += execution.result.Tokens.TotalTokens
+		if execution.lastThreadTotal != nil {
+			acc.InputTokens = max(acc.InputTokens, execution.lastThreadTotal.InputTokens)
+			acc.CachedInputTokens = max(acc.CachedInputTokens, execution.lastThreadTotal.CachedInputTokens)
+			acc.OutputTokens = max(acc.OutputTokens, execution.lastThreadTotal.OutputTokens)
+			acc.ReasoningOutputTokens = max(acc.ReasoningOutputTokens, execution.lastThreadTotal.ReasoningOutputTokens)
+			acc.TotalTokens = max(acc.TotalTokens, execution.lastThreadTotal.TotalTokens)
+		}
+		s.threadTokens[key] = acc
+	}
+	return execution
 }
 
 func (s *runnerRun) runTurnLoop(ctx context.Context, sessionCtx context.Context, cancelSession context.CancelFunc) (RunResult, error) {

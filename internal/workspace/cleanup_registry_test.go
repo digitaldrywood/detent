@@ -85,14 +85,6 @@ func TestLocalGitReviewWorkspaceCleanup(t *testing.T) {
 							if mode == "unpushed" {
 								runGit(t, info.Path, "add", "README.md")
 								runGit(t, info.Path, "commit", "-m", "unpublished source")
-							} else {
-								plan, err := backend.PrepareCheckpoint(t.Context(), info, candidate)
-								if err != nil {
-									t.Fatal(err)
-								}
-								if err := WriteCheckpointRecord(plan, CheckpointRecord{Status: "local_only", Published: false}); err != nil {
-									t.Fatal(err)
-								}
 							}
 						}
 					}
@@ -305,7 +297,7 @@ func TestLocalGitReconcileUnrecordedWorkspaces(t *testing.T) {
 		{name: "external worktree does not block recorded cleanup", external: true, recorded: true, wantRemoved: 1},
 		{name: "managed symlink still refused", symlink: true},
 		{name: "dirty without registry", work: "dirty", wantPreserved: 1},
-		{name: "unpushed without registry", work: "unpushed", wantPreserved: 1},
+		{name: "unpushed without registry", work: "unpushed", wantRemoved: 1},
 		{name: "active issue", active: true, wantActive: 1},
 		{name: "active process", process: true, wantActive: 1},
 		{name: "uninspectable orphan", work: "broken", wantPreserved: 1},

@@ -33,7 +33,6 @@ func Target(ctx context.Context, client Reader, item tracker.NativeWorkItemID, d
 				target.ConflictFiles = version.Landing.ConflictFiles
 				target.CI = version.Landing.CI
 				target.RebaseRequired = version.Landing.RefusalKind == "conflict"
-				target.MergeResolution = version.Landing.RefusalKind == "conflict" && version.Landing.Path == "merge_resolution_pending"
 			}
 			if version.Policy.Gates.MergeMethod != "" {
 				target.Method = version.Policy.Gates.MergeMethod
