@@ -8,7 +8,7 @@ import { Radio, RadioGroup } from "../../components/ui/radio-group.tsx";
 import { Badge } from "../../components/ui/badge.tsx";
 import { RunnerStatusDot } from "../../components/RunnerStatusDot.tsx";
 import { RunnerRemoval } from "./RunnerRemoval.tsx";
-import { runnerUpdateFailed } from "./runnerPresentation.ts";
+import { runnerUpdateFailed, type SpritePoolMember } from "./runnerPresentation.ts";
 import type { FleetRunner, RunnerRouting, SuggestedLimit } from "../../contracts/account.ts";
 import { HostLoad, type LoadHostHistory } from "./HostLoad.tsx";
 import { SuggestedLimitBox } from "./SuggestedLimit.tsx";
@@ -47,10 +47,11 @@ function runnerRouting(runner: FleetRunner): RunnerRouting {
   };
 }
 
-export function RunnerDetailPage({ runner, projects, editable, now, onClose, onSave, onReload, onRemove, currentVersion, suggestion, loadHostHistory }: {
+export function RunnerDetailPage({ runner, spriteMember, projects, editable, now, onClose, onSave, onReload, onRemove, currentVersion, suggestion, loadHostHistory }: {
   readonly currentVersion?: string;
   readonly onRemove?: (runner: FleetRunner) => Promise<void>;
   readonly runner: FleetRunner;
+  readonly spriteMember?: SpritePoolMember;
   readonly projects: readonly RunnerProject[];
   readonly editable: boolean;
   readonly now?: number;
@@ -77,7 +78,7 @@ export function RunnerDetailPage({ runner, projects, editable, now, onClose, onS
   const [saving, setSaving] = React.useState(false);
   const [error, setError] = React.useState("");
   const spriteSandboxBlocked = Boolean(runner.sprite) && !reportsSandbox(runner.backend_isolation);
-  const spriteSetupPlan = spriteSetupPlanFromRunner(runner);
+  const spriteSetupPlan = spriteSetupPlanFromRunner(runner, spriteMember);
   const knownIds = new Set(projects.map((project) => project.id));
   const unknownIds = [...new Set([...savedRouting.project_ids, ...draft.project_ids])].filter((id) => !knownIds.has(id));
   const choices = [...projects, ...unknownIds.map((id) => ({ id, name: "Unavailable project" }))];

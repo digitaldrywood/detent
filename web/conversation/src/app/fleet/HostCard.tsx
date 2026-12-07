@@ -24,7 +24,8 @@ export function HostCard({ runner, now, projects = [], spriteMember, onOpen, onR
   const version = runner.has_heartbeat === false ? undefined : runner.version?.trim();
   const isSprite = Boolean(runner.sprite || spriteMember);
   const spriteBadge = isSprite ? spriteStatusBadge(runner, spriteMember) : null;
-  const inlineSpriteAttention = Boolean(spriteBadge?.label === "Needs attention" && spriteSetupPlanFromRunner(runner));
+  const spriteSetupPlan = isSprite ? spriteSetupPlanFromRunner(runner, spriteMember) : null;
+  const inlineSpriteAttention = Boolean((spriteBadge?.label === "Needs attention" || spriteBadge?.label === "Awaiting login") && spriteSetupPlan);
   const runnerHasWarning =
     runner.state === "draining" ||
     runner.state === "failed" ||
@@ -59,8 +60,8 @@ export function HostCard({ runner, now, projects = [], spriteMember, onOpen, onR
       <div className="min-w-0 space-y-1">
         <div className="flex flex-wrap items-center gap-1.5">
           <h3 className="truncate text-sm font-medium" title={runner.display_name}>{runner.display_name}</h3>
-          {inlineSpriteAttention
-            ? <SpriteAttentionBadge runner={runner} />
+          {inlineSpriteAttention && spriteBadge
+            ? <SpriteAttentionBadge runner={runner} spriteMember={spriteMember} label={spriteBadge.label} variant={spriteBadge.variant} />
             : spriteBadge ? <Badge variant={spriteBadge.variant} size="sm">{spriteBadge.label}</Badge> : null}
         </div>
         {reason ? <p className="truncate text-xs text-muted-foreground" title={reason}>{reason}</p> : null}
@@ -69,7 +70,7 @@ export function HostCard({ runner, now, projects = [], spriteMember, onOpen, onR
     <div className="col-start-1 flex flex-wrap items-center gap-1.5 @[48rem]/runner-list:col-auto" title={`Last check-in ${formatRelativeTime(runner.last_heartbeat_at, now)}`}>
       <Badge variant="outline" size="sm">{version || "Version unknown"}</Badge>
       {runnerUpdateFailed(runner) ? <Badge variant="warning" size="sm">Update failed</Badge> : null}
-      {!inlineSpriteAttention ? <SpriteAttentionBadge runner={runner} /> : null}
+      {!inlineSpriteAttention ? <SpriteAttentionBadge runner={runner} spriteMember={spriteMember} /> : null}
     </div>
     <div className="col-start-1 min-w-0 text-xs @[48rem]/runner-list:col-auto">
       <RunnerCapacity runner={runner} />
