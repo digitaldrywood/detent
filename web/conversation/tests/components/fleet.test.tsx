@@ -1441,10 +1441,22 @@ describe("Sprite setup and attention commands", () => {
     ],
   };
 
-  it("opens the Needs attention badge disclosure on HostCard with scoped Mac and Sprite commands for two organizations", async () => {
-    render(<RunnersList fleet={{ ...FLEET, runners: [spriteAlpha, spriteBeta] }} projects={PROJECTS} onOpenRunner={vi.fn()} />);
+  const spriteGamma = {
+    ...RUNNER,
+    id: "runner_sprite_gamma",
+    display_name: "sprite-gamma",
+    hostname: "sprite-gamma",
+    health: "needs_attention",
+    sprite: { name: "sprite-gamma", status: "running", can_wake: true, wake_failed: false },
+    problems: [
+      { code: "backend_missing", subject: "claude", check: "provider sign-in", message: "not signed in", fix_command: "claude auth login", fix_hint: "Sign in on this runner.", first_seen: "2026-10-31T20:00:00Z" },
+    ],
+  };
+
+  it("opens the Needs attention badge disclosure on HostCard with scoped Mac and Sprite commands for two organizations and withholds console copy when organization is unresolved", async () => {
+    render(<RunnersList fleet={{ ...FLEET, runners: [spriteAlpha, spriteBeta, spriteGamma] }} projects={PROJECTS} onOpenRunner={vi.fn()} />);
     const cards = screen.getAllByTestId("host-card");
-    expect(cards).toHaveLength(2);
+    expect(cards).toHaveLength(3);
     expect(screen.queryByText("sprite console -o example-org-one -s sprite-alpha")).toBeNull();
 
     fireEvent.click(within(cards[0]!).getByRole("button", { name: "Needs attention commands for sprite-alpha" }));
@@ -1456,7 +1468,7 @@ describe("Sprite setup and attention commands", () => {
     expect(within(alphaActions).getByText("gh auth login --hostname github.com --git-protocol https")).toBeTruthy();
     expect(within(alphaActions).getByText("gh auth setup-git")).toBeTruthy();
     expect(within(alphaActions).getByTestId("sprite-commit-signing-guidance")).toBeTruthy();
-    expect(within(alphaActions).getByRole("link", { name: "Commit signing setup guide" }).getAttribute("href")).toContain("docs/sprite-runners.md");
+    expect(within(alphaActions).getByRole("link", { name: "Commit signing setup guide" }).getAttribute("href")).toBe("https://github.com/digitaldrywood/detent/blob/main/docs/sprite-runners.md#commit-signing");
     expect(alphaActions.textContent).not.toContain("SPRITE_ORG");
 
     fireEvent.click(within(cards[1]!).getByRole("button", { name: "Needs attention commands for sprite-beta" }));
@@ -1467,6 +1479,14 @@ describe("Sprite setup and attention commands", () => {
     expect(within(betaActions).queryByText("codex login --device-auth")).toBeNull();
     expect(within(betaActions).queryByText("gh auth setup-git")).toBeNull();
     expect(within(betaActions).queryByTestId("sprite-commit-signing-guidance")).toBeNull();
+
+    fireEvent.click(within(cards[2]!).getByRole("button", { name: "Needs attention commands for sprite-gamma" }));
+    const gammaActions = await screen.findByTestId("sprite-setup-actions");
+    expect(within(gammaActions).getByTestId("sprite-console-org-unresolved")).toBeTruthy();
+    expect(within(gammaActions).queryByRole("button", { name: /console command for sprite-gamma/ })).toBeNull();
+    expect(gammaActions.textContent).not.toContain("SPRITE_ORG");
+    expect(gammaActions.textContent).not.toContain("sprite console");
+    expect(within(gammaActions).getByText("claude auth login")).toBeTruthy();
   });
 
   it("removes obsolete actions across readiness transitions and distinguishes missing credentials from missing executables", () => {
@@ -1498,6 +1518,7 @@ describe("Sprite setup and attention commands", () => {
     expect(signingActions.queryByText("gh auth login --hostname github.com --git-protocol https")).toBeNull();
     expect(signingActions.queryByText("gh auth setup-git")).toBeNull();
     expect(signingActions.getByTestId("sprite-commit-signing-guidance")).toBeTruthy();
+    expect(signingActions.getByRole("link", { name: "Commit signing setup guide" }).getAttribute("href")).toBe("https://github.com/digitaldrywood/detent/blob/main/docs/sprite-runners.md#commit-signing");
 
     // Missing executable vs missing credentials distinction.
     const missingCli = {

@@ -7,7 +7,7 @@ import type { FleetRunner, SpritePool } from "../../contracts/account.ts";
 import { CopyableCommand, shellArgument } from "./EnrollRunner.tsx";
 
 export const SPRITE_SIGNING_GUIDE_URL =
-  "https://github.com/digitaldrywood/detent/blob/main/docs/sprite-runners.md#7-prepare-git-access-and-the-project-checkout";
+  "https://github.com/digitaldrywood/detent/blob/main/docs/sprite-runners.md#commit-signing";
 export const SPRITE_GITHUB_LOGIN_COMMAND =
   "gh auth login --hostname github.com --git-protocol https";
 export const SPRITE_GITHUB_SETUP_GIT_COMMAND = "gh auth setup-git";
@@ -23,18 +23,16 @@ export interface SpriteSetupCommand {
 export interface SpriteSetupPlan {
   readonly name: string;
   readonly organization?: string;
-  readonly consoleCommand: string;
+  readonly consoleCommand?: string;
   readonly insideSpriteCommands: readonly SpriteSetupCommand[];
   readonly needsCommitSigning: boolean;
   readonly commitSigningHint?: string;
 }
 
-export function spriteConsoleCommand(name: string, organization?: string): string {
+export function spriteConsoleCommand(name: string, organization?: string): string | undefined {
   const trimmedOrganization = organization?.trim() ?? "";
-  const orgArg = trimmedOrganization
-    ? shellArgument(trimmedOrganization)
-    : '"${SPRITE_ORG:?Set SPRITE_ORG to your Fly organization}"';
-  return `sprite console -o ${orgArg} -s ${shellArgument(name)}`;
+  if (!trimmedOrganization) return undefined;
+  return `sprite console -o ${shellArgument(trimmedOrganization)} -s ${shellArgument(name)}`;
 }
 
 function isProviderSignInProblem(problem: NonNullable<FleetRunner["problems"]>[number]): boolean {
@@ -106,10 +104,11 @@ export function spriteSetupPlanFromRunner(runner: FleetRunner): SpriteSetupPlan 
 
   if (commands.length === 0 && !needsCommitSigning) return null;
 
+  const consoleCommand = spriteConsoleCommand(runner.sprite.name, runner.sprite.organization);
   return {
     name: runner.sprite.name,
     ...(runner.sprite.organization ? { organization: runner.sprite.organization } : {}),
-    consoleCommand: spriteConsoleCommand(runner.sprite.name, runner.sprite.organization),
+    ...(consoleCommand ? { consoleCommand } : {}),
     insideSpriteCommands: commands,
     needsCommitSigning,
     ...(commitSigningHint ? { commitSigningHint } : {}),
@@ -143,10 +142,11 @@ export function spriteSetupPlanFromPoolMember(
 
   if (commands.length === 0 && !needsCommitSigning) return null;
 
+  const consoleCommand = spriteConsoleCommand(member.name, organization);
   return {
     name: member.name,
     ...(organization ? { organization } : {}),
-    consoleCommand: spriteConsoleCommand(member.name, organization),
+    ...(consoleCommand ? { consoleCommand } : {}),
     insideSpriteCommands: commands,
     needsCommitSigning,
   };
@@ -163,8 +163,16 @@ export function SpriteSetupActions({
     <div data-testid="sprite-setup-actions" className={compact ? "space-y-3 text-xs" : "space-y-3 rounded-lg border border-border/60 bg-card/40 p-3 text-xs"}>
       <div className="space-y-1.5">
         <p className="font-medium text-foreground">Run on your Mac</p>
-        <p className="text-muted-foreground">Open this Sprite’s console:</p>
-        <CopyableCommand value={plan.consoleCommand} label={`console command for ${plan.name}`} />
+        {plan.consoleCommand ? (
+          <>
+            <p className="text-muted-foreground">Open this Sprite’s console:</p>
+            <CopyableCommand value={plan.consoleCommand} label={`console command for ${plan.name}`} />
+          </>
+        ) : (
+          <p data-testid="sprite-console-org-unresolved" className="text-muted-foreground">
+            Fly organization is not resolved yet for {plan.name}; set or verify the Sprites organization token before opening its console.
+          </p>
+        )}
       </div>
       <div className="space-y-2">
         <p className="font-medium text-foreground">Run inside the Sprite</p>
