@@ -343,7 +343,8 @@ func (o nativeRoundOwner) assess(ctx context.Context, input progresscheck.Public
 	if err != nil {
 		return record, err
 	}
-	if input.CriteriaRevision != "" && input.CriteriaRevision != record.CriteriaRevision {
+	if (len(criteria) > 0 && input.CriteriaRevision != record.CriteriaRevision) ||
+		(len(criteria) == 0 && input.CriteriaRevision != "" && input.CriteriaRevision != record.CriteriaRevision) {
 		return record, &hubapi.NativeError{Code: "criteria_revision_mismatch", Status: http.StatusConflict, Message: "The issue acceptance criteria changed during the round", PublicMessage: true}
 	}
 
