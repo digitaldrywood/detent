@@ -2740,15 +2740,15 @@ func TestConversationAttachmentPostgresHostedEntryAuthorityHelper(t *testing.T) 
 
 type sharedRunEventArchiveStore struct {
 	conversationContentFixture
-	pauseMu       sync.Mutex
-	pauseKey      string
-	storeDone     chan struct{}
-	resume        chan struct{}
-	pausedOnce    bool
-	pauseReadKey  string
-	readDone      chan struct{}
-	readResume    chan struct{}
-	readPaused    bool
+	pauseMu      sync.Mutex
+	pauseKey     string
+	storeDone    chan struct{}
+	resume       chan struct{}
+	pausedOnce   bool
+	pauseReadKey string
+	readDone     chan struct{}
+	readResume   chan struct{}
+	readPaused   bool
 }
 
 func (s *sharedRunEventArchiveStore) armPause(key string) (<-chan struct{}, func()) {

@@ -192,7 +192,7 @@ func (d DiffDeps) PostAttemptDiffTenant(ctx context.Context, scope hubscope.Nati
 }
 
 func attemptDiffContentArchiveID(organization string, ref attachment.ArchiveReference) string {
-	return "att_" + artifact.Digest([]byte(organization+"\n"+ref.Key))[:32]
+	return "att_" + artifact.Digest([]byte(organization + "\n" + ref.Key))[:32]
 }
 
 func (d DiffDeps) stageAttemptDiffArchive(ctx context.Context, org tracker.OrganizationID, ref attachment.ArchiveReference) (artifactstore.ArchiveOwner, error) {
