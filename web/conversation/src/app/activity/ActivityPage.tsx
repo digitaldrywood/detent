@@ -55,6 +55,7 @@ import {
 
 import {
   activityKey,
+  cachedActivity,
   observeActivity,
   type ActivityState,
 } from "./activityResource.ts";
@@ -67,7 +68,13 @@ export function ActivityRoute() {
   const [project, setProject] = useState("");
   const [live, setLive] = useState(false);
   const [state, setState] = useState<ActivityState & { readonly api?: object }>(
-    { report: null, runners: [], pending: true, error: null },
+    () => {
+      const projects = (bootstrap?.projects ?? []).map((row) => row.id);
+      const cached = cachedActivity(api, activityKey("", projects));
+      return cached === undefined
+        ? { report: null, runners: [], pending: true, error: null }
+        : { ...cached, api };
+    },
   );
   useEffect(() => {
     const projects = (bootstrap?.projects ?? [])

@@ -14,6 +14,12 @@ import {
   ActivityView,
 } from "../../src/app/activity/ActivityPage.tsx";
 import {
+  ACTIVITY_PREFETCH_STALE_MS,
+  ACTIVITY_REFRESH_COALESCE_MS,
+  prefetchActivity,
+} from "../../src/app/activity/activityResource.ts";
+import type { AccountApi } from "../../src/app/account/api.ts";
+import {
   activityGroups,
   issueTiming,
   laneTiming,
@@ -521,4 +527,150 @@ it.each(["activity", "fleet"] as const)("cancels a stalled %s read on remount an
     expect(screen.queryByRole("link", { name: "#10 Job 10" })).toBeNull();
     expect(mocks.api.activity).toHaveBeenCalledTimes(2);
   } finally { first.unmount(); next?.unmount(); finish?.(); }
+});
+
+it("does not abort an in-flight initial load on SSE events and runs one coalesced trailing refresh", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  vi.stubGlobal("EventSource", ProjectEvents);
+  vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  ProjectEvents.sources = [];
+
+  let resolveFirst!: (value: ActivityReport) => void;
+  const firstRead = new Promise<ActivityReport>((resolve) => {
+    resolveFirst = resolve;
+  });
+  let resolveTrailing!: (value: ActivityReport) => void;
+  const trailingRead = new Promise<ActivityReport>((resolve) => {
+    resolveTrailing = resolve;
+  });
+  mocks.api.activity
+    .mockImplementationOnce(() => firstRead)
+    .mockImplementationOnce(() => trailingRead);
+  mocks.api.fleet.mockResolvedValue({ runners });
+
+  const view = render(<ActivityRoute />);
+  try {
+    await act(async () => {});
+    expect(mocks.api.activity).toHaveBeenCalledTimes(1);
+    const firstSignal = mocks.api.activity.mock.calls[0]![1] as AbortSignal;
+    expect(firstSignal.aborted).toBe(false);
+
+    await act(async () => {
+      ProjectEvents.sources[0]!.dispatchEvent(new MessageEvent("activity", { data: "1", lastEventId: "1" }));
+      ProjectEvents.sources[0]!.dispatchEvent(new MessageEvent("work_item", { data: "2", lastEventId: "2" }));
+      ProjectEvents.sources[1]!.dispatchEvent(new MessageEvent("reset", { data: "10", lastEventId: "10" }));
+      ProjectEvents.sources[0]!.dispatchEvent(new MessageEvent("lane", { data: "3", lastEventId: "3" }));
+    });
+    expect(firstSignal.aborted).toBe(false);
+    expect(mocks.api.activity).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveFirst(report({ running_issues: [attempt(30)], change_sequences: { detent: 1, other: 0 } }));
+    });
+    expect(screen.getByRole("link", { name: "#30 Job 30" })).toBeTruthy();
+    expect(mocks.api.activity).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      ProjectEvents.sources[0]!.dispatchEvent(new MessageEvent("activity", { data: "4", lastEventId: "4" }));
+      ProjectEvents.sources[0]!.dispatchEvent(new MessageEvent("activity", { data: "5", lastEventId: "5" }));
+    });
+    expect(mocks.api.activity).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ACTIVITY_REFRESH_COALESCE_MS);
+    });
+    expect(mocks.api.activity).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      resolveTrailing(report({ running_issues: [attempt(31)], change_sequences: { detent: 5, other: 10 } }));
+    });
+    expect(screen.getByRole("link", { name: "#31 Job 31" })).toBeTruthy();
+    expect(mocks.api.activity).toHaveBeenCalledTimes(2);
+  } finally {
+    resolveFirst(report({ running_issues: [] }));
+    resolveTrailing(report({ running_issues: [] }));
+    view.unmount();
+  }
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("adopts an in-flight prefetchActivity read without duplicating requests and honours 30s freshness", async () => {
+  vi.stubGlobal("EventSource", ProjectEvents);
+  vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  ProjectEvents.sources = [];
+
+  let resolvePrefetch!: (value: ActivityReport) => void;
+  const prefetched = new Promise<ActivityReport>((resolve) => {
+    resolvePrefetch = resolve;
+  });
+  mocks.api.activity.mockImplementationOnce(() => prefetched);
+  mocks.api.fleet.mockResolvedValue({ runners });
+
+  const projectIds = projects.map((row) => row.id);
+  prefetchActivity(mocks.api as unknown as AccountApi, projectIds);
+  expect(mocks.api.activity).toHaveBeenCalledTimes(1);
+  expect(mocks.api.fleet).toHaveBeenCalledTimes(1);
+
+  const view = render(<ActivityRoute />);
+  try {
+    await act(async () => {});
+    expect(mocks.api.activity).toHaveBeenCalledTimes(1);
+    expect(mocks.api.fleet).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolvePrefetch(report({ running_issues: [attempt(40)] }));
+    });
+    expect(screen.getByRole("link", { name: "#40 Job 40" })).toBeTruthy();
+
+    vi.spyOn(Date, "now").mockReturnValue(NOW + ACTIVITY_PREFETCH_STALE_MS - 1_000);
+    prefetchActivity(mocks.api as unknown as AccountApi, projectIds);
+    expect(mocks.api.activity).toHaveBeenCalledTimes(1);
+  } finally {
+    resolvePrefetch(report({ running_issues: [] }));
+    view.unmount();
+  }
+});
+
+it("paints cached data immediately on mount while background refresh is in flight and cancels trailing timer on unmount", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  vi.stubGlobal("EventSource", ProjectEvents);
+  vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  ProjectEvents.sources = [];
+
+  mocks.api.activity.mockResolvedValueOnce(report({ running_issues: [attempt(50)], change_sequences: { detent: 1, other: 1 } }));
+  mocks.api.fleet.mockResolvedValue({ runners });
+
+  const first = render(<ActivityRoute />);
+  let resolveBackground!: (value: ActivityReport) => void;
+  const background = new Promise<ActivityReport>((resolve) => {
+    resolveBackground = resolve;
+  });
+  let revisit: ReturnType<typeof render> | undefined;
+  try {
+    await act(async () => {});
+    expect(screen.getByRole("link", { name: "#50 Job 50" })).toBeTruthy();
+    first.unmount();
+
+    mocks.api.activity.mockImplementationOnce(() => background);
+    revisit = render(<ActivityRoute />);
+    expect(screen.queryByLabelText("Loading activity")).toBeNull();
+    expect(screen.getByRole("link", { name: "#50 Job 50" })).toBeTruthy();
+
+    await act(async () => {
+      ProjectEvents.sources[0]!.dispatchEvent(new MessageEvent("activity", { data: "2", lastEventId: "2" }));
+      resolveBackground(report({ running_issues: [attempt(51)], change_sequences: { detent: 1, other: 1 } }));
+    });
+    expect(screen.getByRole("link", { name: "#51 Job 51" })).toBeTruthy();
+    expect(vi.getTimerCount()).toBeGreaterThan(0);
+
+    revisit.unmount();
+    expect(vi.getTimerCount()).toBe(0);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ACTIVITY_REFRESH_COALESCE_MS * 2);
+    });
+    expect(mocks.api.activity).toHaveBeenCalledTimes(2);
+  } finally {
+    resolveBackground(report({ running_issues: [] }));
+    first.unmount();
+    revisit?.unmount();
+  }
 });

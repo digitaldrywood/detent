@@ -4,13 +4,20 @@ import { subscribeProjectQuery } from "../work/lib/projectEvents.ts";
 import type { AccountApi } from "../account/api.ts";
 import type { FleetRunner } from "../../contracts/account.ts";
 import type { ActivityReport } from "../../contracts/activity.ts";
-import { getQueryData, prefetchQuery, scopeOf, setQueryData } from "../lib/queryCache.ts";
+import { abortQuery, fetchQuery, getQueryData, prefetchQuery, scopeOf } from "../lib/queryCache.ts";
+
+export const ACTIVITY_PREFETCH_STALE_MS = 30_000;
+export const ACTIVITY_REFRESH_COALESCE_MS = 300;
 
 export interface ActivityState {
   report: ActivityReport | null;
   runners: readonly FleetRunner[];
   pending: boolean;
   error: string | null;
+}
+
+export interface ObserveActivityOptions {
+  readonly refreshDelayMs?: number;
 }
 
 interface ActivityData {
@@ -25,6 +32,12 @@ export function activityKey(project: string, projects: readonly string[]): strin
 
 function cacheKey(api: AccountApi, key: string) {
   return ["activity", scopeOf(api), key] as const;
+}
+
+export function cachedActivity(api: AccountApi, key: string): ActivityState | undefined {
+  const cached = getQueryData<ActivityData>(cacheKey(api, key));
+  if (cached === undefined) return undefined;
+  return { report: cached.report, runners: cached.runners, pending: false, error: null };
 }
 
 function readActivity(api: AccountApi, project: string) {
@@ -69,7 +82,7 @@ function readActivity(api: AccountApi, project: string) {
 
 /** Starts the Activity read for a reader about to open the page. */
 export function prefetchActivity(api: AccountApi, projects: readonly string[]): void {
-  prefetchQuery(cacheKey(api, activityKey("", projects)), readActivity(api, ""), 10_000);
+  prefetchQuery(cacheKey(api, activityKey("", projects)), readActivity(api, ""), ACTIVITY_PREFETCH_STALE_MS);
 }
 
 export function observeActivity(
@@ -80,20 +93,51 @@ export function observeActivity(
   http: WorkHttp,
   projects: readonly string[],
   live: (value: boolean) => void,
+  options?: ObserveActivityOptions,
 ) {
   const entry = cacheKey(api, key);
+  const refreshDelayMs = options?.refreshDelayMs ?? ACTIVITY_REFRESH_COALESCE_MS;
   let current = true;
-  let scheduled = false;
+  let inFlight = false;
+  let pendingRefresh = false;
+  let scheduledMicrotask = false;
+  let trailingTimer: ReturnType<typeof setTimeout> | undefined;
   const connected = new Set<string>();
   const cached = getQueryData<ActivityData>(entry);
   let state: ActivityState = cached === undefined
     ? { report: null, runners: [], pending: true, error: null }
     : { report: cached.report, runners: cached.runners, pending: false, error: null };
   update(state);
+  const scheduleTrailingRefresh = () => {
+    if (!current || trailingTimer !== undefined) return;
+    trailingTimer = setTimeout(() => {
+      trailingTimer = undefined;
+      if (!current) return;
+      if (inFlight) {
+        pendingRefresh = true;
+        return;
+      }
+      void load();
+    }, refreshDelayMs);
+  };
   const refresh = () => {
-    if (scheduled || !current) return;
-    scheduled = true;
-    queueMicrotask(() => { scheduled = false; if (current) void load(); });
+    if (!current) return;
+    if (inFlight) {
+      pendingRefresh = true;
+      return;
+    }
+    if (trailingTimer !== undefined || scheduledMicrotask) return;
+    scheduledMicrotask = true;
+    queueMicrotask(() => {
+      scheduledMicrotask = false;
+      if (!current) return;
+      if (inFlight) {
+        pendingRefresh = true;
+        return;
+      }
+      if (trailingTimer !== undefined) return;
+      void load();
+    });
   };
   const queries = projects.map((id) => subscribeProjectQuery(http, id, {
     topics: ["activity", "work_item", "board", "lane"], apply: refresh, refresh,
@@ -102,22 +146,44 @@ export function observeActivity(
       error: () => { connected.delete(id); live(false); },
     },
   }));
-  let generation = 0;
-  let controller: AbortController | undefined;
   const load = async () => {
-    const version = ++generation;
-    controller?.abort();
-    controller = new AbortController();
-    const snapshots = queries.map((query) => query.beginSnapshot());
-    const data = await readActivity(api, project)(controller.signal).catch(() => undefined);
-    if (!current || version !== generation || snapshots.some((snapshot) => !snapshot.current())) return;
-    state = data === undefined
-      ? { ...state, pending: false, error: "Activity is temporarily unavailable." }
-      : { report: data.report, runners: data.runners, pending: false, error: null };
-    if (data !== undefined) setQueryData(entry, data);
-    update(state);
-    snapshots.forEach((snapshot, index) => snapshot.complete(data?.report.change_sequences?.[projects[index]!]));
+    if (!current || inFlight) return;
+    inFlight = true;
+    pendingRefresh = false;
+    let shouldFollowUp = false;
+    try {
+      const snapshots = queries.map((query) => query.beginSnapshot());
+      const data = await fetchQuery(entry, readActivity(api, project), { force: true, join: true });
+      if (!current) return;
+      if (snapshots.some((snapshot) => !snapshot.current())) pendingRefresh = true;
+      state = data === undefined
+        ? { ...state, pending: false, error: "Activity is temporarily unavailable." }
+        : { report: data.report, runners: data.runners, pending: false, error: null };
+      update(state);
+      snapshots.forEach((snapshot, index) => {
+        if (snapshot.current()) snapshot.complete(data?.report.change_sequences?.[projects[index]!]);
+      });
+      shouldFollowUp = pendingRefresh;
+    } finally {
+      pendingRefresh = false;
+      inFlight = false;
+    }
+    if (shouldFollowUp && current) scheduleTrailingRefresh();
   };
   void load();
-  return { refresh, close: () => { current = false; generation++; controller?.abort(); queries.forEach((query) => query.close()); } };
+  return {
+    refresh,
+    close: () => {
+      current = false;
+      if (trailingTimer !== undefined) {
+        clearTimeout(trailingTimer);
+        trailingTimer = undefined;
+      }
+      if (inFlight) {
+        inFlight = false;
+        abortQuery(entry);
+      }
+      queries.forEach((query) => query.close());
+    },
+  };
 }
