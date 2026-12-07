@@ -7,7 +7,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
 	"github.com/digitaldrywood/detent/internal/workspace/internal/gitfixture"
 	"github.com/digitaldrywood/detent/internal/workspace/internal/model"
 )
@@ -23,11 +22,7 @@ func TestVerifyCommitRedundantStillRejectsEarlierDroppedNonConflictedChanges(t *
 	}
 	runGit := func(args ...string) string {
 		t.Helper()
-		out, err := gitexec.Run(t.Context(), source, args...)
-		if err != nil {
-			t.Fatalf("git %v: %v", args, err)
-		}
-		return out
+		return gitfixture.Git(t, source, args...)
 	}
 
 	writeFile("conflict.txt", "base\n")
@@ -52,10 +47,11 @@ func TestVerifyCommitRedundantStillRejectsEarlierDroppedNonConflictedChanges(t *
 	runGit("commit", "-m", "upstream conflict")
 	upstream := strings.TrimSpace(runGit("rev-parse", "HEAD"))
 
-	if err := verifyCommitRedundant(t.Context(), source, upstream, first); !errors.Is(err, model.ErrMergeResolutionInvalid) {
+	g := testGit()
+	if err := g.verifyCommitRedundant(t.Context(), source, upstream, first); !errors.Is(err, model.ErrMergeResolutionInvalid) {
 		t.Fatalf("verifyCommitRedundant() = %v, want ErrMergeResolutionInvalid", err)
 	}
-	if err := verifyActiveCommitCanSkipEmpty(t.Context(), source, upstream, first); err != nil {
+	if err := g.verifyActiveCommitCanSkipEmpty(t.Context(), source, upstream, first); err != nil {
 		t.Fatalf("verifyActiveCommitCanSkipEmpty() = %v, want nil", err)
 	}
 }

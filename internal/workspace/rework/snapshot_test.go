@@ -10,14 +10,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
 	"github.com/digitaldrywood/detent/internal/workspace/internal/gitfixture"
 	"github.com/digitaldrywood/detent/internal/workspace/internal/model"
 )
 
 func TestPausedRebaseSnapshotRejectsFIFO(t *testing.T) {
 	if wtPath := os.Getenv("DETENT_TEST_SNAPSHOT_FIFO_PATH"); wtPath != "" {
-		if _, err := pausedRebaseSnapshot(t.Context(), wtPath); !errors.Is(err, model.ErrMergeResolutionInvalid) {
+		if _, err := testGit().pausedRebaseSnapshot(t.Context(), wtPath); !errors.Is(err, model.ErrMergeResolutionInvalid) {
 			t.Fatalf("pausedRebaseSnapshot(fifo) err = %v, want ErrMergeResolutionInvalid", err)
 		}
 		return
@@ -28,11 +27,24 @@ func TestPausedRebaseSnapshotRejectsFIFO(t *testing.T) {
 		t.Skip("mkfifo unavailable")
 	}
 	repo := gitfixture.SourceRepo(t)
-	gitDirOut, err := gitexec.Run(t.Context(), repo, "rev-parse", "--path-format=absolute", "--git-dir")
+	wtPath := filepath.Join(t.TempDir(), "linked-worktree")
+	gitfixture.Git(t, repo, "worktree", "add", "-b", "feature", wtPath)
+	dotGitRaw, err := os.ReadFile(filepath.Join(wtPath, ".git"))
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("read linked worktree .git file: %v", err)
 	}
-	rebaseDir := filepath.Join(strings.TrimSpace(gitDirOut), "rebase-apply")
+	gitDir, ok := strings.CutPrefix(strings.TrimSpace(string(dotGitRaw)), "gitdir: ")
+	if !ok || strings.TrimSpace(gitDir) == "" {
+		t.Fatalf("linked worktree .git file = %q, want gitdir path", dotGitRaw)
+	}
+	if !filepath.IsAbs(gitDir) {
+		gitDir = filepath.Join(wtPath, gitDir)
+	}
+	gitDir, err = filepath.EvalSymlinks(gitDir)
+	if err != nil {
+		t.Fatalf("resolve linked worktree gitdir: %v", err)
+	}
+	rebaseDir := filepath.Join(gitDir, "rebase-apply")
 	if err := os.MkdirAll(rebaseDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -52,7 +64,7 @@ func TestPausedRebaseSnapshotRejectsFIFO(t *testing.T) {
 	cmd := exec.CommandContext(ctx, exe, "-test.run=^TestPausedRebaseSnapshotRejectsFIFO$")
 	cmd.WaitDelay = time.Second
 	cmd.Env = append(os.Environ(),
-		"DETENT_TEST_SNAPSHOT_FIFO_PATH="+repo,
+		"DETENT_TEST_SNAPSHOT_FIFO_PATH="+wtPath,
 		"GOCOVERDIR="+t.TempDir(),
 	)
 	if out, err := cmd.CombinedOutput(); err != nil {

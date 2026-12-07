@@ -11,7 +11,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
 	"github.com/digitaldrywood/detent/internal/workspace/internal/model"
 )
 
@@ -31,10 +30,11 @@ func (h *Host) VerifyPausedRebaseState(ctx context.Context, path string, issue I
 }
 
 func (h *Host) verifyPausedRebaseState(ctx context.Context, path string, issue Issue, opts Options) (pausedRebaseState, error) {
+	g := h.Git
 	var onto string
 	var rebaseKind string
 	for _, kind := range []string{"rebase-merge", "rebase-apply"} {
-		ontoPath, err := gitexec.PathFor(ctx, path, kind+"/onto")
+		ontoPath, err := g.PathFor(ctx, path, kind+"/onto")
 		if err != nil {
 			return pausedRebaseState{}, err
 		}
@@ -52,29 +52,28 @@ func (h *Host) verifyPausedRebaseState(ctx context.Context, path string, issue I
 	if onto == "" {
 		return pausedRebaseState{}, fmt.Errorf("%w: paused rebase integration base is unavailable", model.ErrMergeResolutionInvalid)
 	}
-	if !gitexec.ValidHead(onto) {
+	if !g.ValidHead(onto) {
 		return pausedRebaseState{}, fmt.Errorf("%w: paused rebase integration base is invalid", model.ErrMergeResolutionInvalid)
 	}
 	base, target, err := h.ResolveTargetBase(ctx, path, issue, opts)
 	if err != nil {
 		return pausedRebaseState{}, err
 	}
-	if err := gitexec.VerifyPublicationAncestry(ctx, path, onto, base); err != nil {
-		var commandErr *gitexec.CommandError
-		if errors.As(err, &commandErr) && commandErr.ExitCode == 1 {
+	if err := g.VerifyPublicationAncestry(ctx, path, onto, base); err != nil {
+		if exitCode, _, ok := g.commandError(err); ok && exitCode == 1 {
 			return pausedRebaseState{}, fmt.Errorf("%w: paused rebase target is not on the selected integration branch", model.ErrMergeResolutionInvalid)
 		}
 		return pausedRebaseState{}, fmt.Errorf("verify paused rebase integration base: %w", err)
 	}
-	head, err := gitexec.ReadPublicationSource(ctx, path, "rev-parse", "--verify", "HEAD^{commit}")
+	head, err := g.ReadPublicationSource(ctx, path, "rev-parse", "--verify", "HEAD^{commit}")
 	if err != nil {
 		return pausedRebaseState{}, err
 	}
 	head = strings.TrimSpace(head)
-	if !gitexec.ValidHead(head) {
+	if !g.ValidHead(head) {
 		return pausedRebaseState{}, fmt.Errorf("%w: paused rebase head is invalid", model.ErrMergeResolutionInvalid)
 	}
-	headNamePath, err := gitexec.PathFor(ctx, path, rebaseKind+"/head-name")
+	headNamePath, err := g.PathFor(ctx, path, rebaseKind+"/head-name")
 	if err != nil {
 		return pausedRebaseState{}, err
 	}
@@ -86,12 +85,12 @@ func (h *Host) verifyPausedRebaseState(ctx context.Context, path string, issue I
 	if !strings.HasPrefix(headName, "refs/heads/") {
 		return pausedRebaseState{}, fmt.Errorf("%w: paused rebase branch metadata is invalid", model.ErrMergeResolutionInvalid)
 	}
-	branchTip, err := gitexec.ReadPublicationSource(ctx, path, "rev-parse", "--verify", headName+"^{commit}")
+	branchTip, err := g.ReadPublicationSource(ctx, path, "rev-parse", "--verify", headName+"^{commit}")
 	if err != nil {
 		return pausedRebaseState{}, fmt.Errorf("%w: paused rebase branch tip is unavailable", model.ErrMergeResolutionInvalid)
 	}
 	branchTip = strings.TrimSpace(branchTip)
-	origHeadPath, err := gitexec.PathFor(ctx, path, rebaseKind+"/orig-head")
+	origHeadPath, err := g.PathFor(ctx, path, rebaseKind+"/orig-head")
 	if err != nil {
 		return pausedRebaseState{}, err
 	}
@@ -100,7 +99,7 @@ func (h *Host) verifyPausedRebaseState(ctx context.Context, path string, issue I
 		return pausedRebaseState{}, fmt.Errorf("%w: paused rebase original head is unavailable", model.ErrMergeResolutionInvalid)
 	}
 	origHead := strings.TrimSpace(string(rawOrigHead))
-	if !gitexec.ValidHead(origHead) || origHead != branchTip {
+	if !g.ValidHead(origHead) || origHead != branchTip {
 		return pausedRebaseState{}, fmt.Errorf("%w: paused rebase original head does not match assigned branch", model.ErrMergeResolutionInvalid)
 	}
 	expectedHead := onto
@@ -110,7 +109,7 @@ func (h *Host) verifyPausedRebaseState(ctx context.Context, path string, issue I
 	var rescheduledPick bool
 	var pendingCommits []string
 	if rebaseKind == "rebase-merge" {
-		rewrittenPath, err := gitexec.PathFor(ctx, path, "rebase-merge/rewritten-list")
+		rewrittenPath, err := g.PathFor(ctx, path, "rebase-merge/rewritten-list")
 		if err != nil {
 			return pausedRebaseState{}, err
 		}
@@ -124,34 +123,32 @@ func (h *Host) verifyPausedRebaseState(ctx context.Context, path string, issue I
 			if len(fields) == 0 {
 				continue
 			}
-			if len(fields) < 2 || !gitexec.ValidHead(fields[0]) || !gitexec.ValidHead(fields[1]) {
+			if len(fields) < 2 || !g.ValidHead(fields[0]) || !g.ValidHead(fields[1]) {
 				return pausedRebaseState{}, fmt.Errorf("%w: paused rebase rewritten commit list is invalid", model.ErrMergeResolutionInvalid)
 			}
 			if _, dup := rewritten[fields[0]]; dup {
 				return pausedRebaseState{}, fmt.Errorf("%w: paused rebase duplicates a rewritten commit", model.ErrMergeResolutionInvalid)
 			}
-			if err := gitexec.VerifyPublicationAncestry(ctx, path, fields[0], origHead); err != nil {
-				var commandErr *gitexec.CommandError
-				if errors.As(err, &commandErr) && commandErr.ExitCode == 1 {
+			if err := g.VerifyPublicationAncestry(ctx, path, fields[0], origHead); err != nil {
+				if exitCode, _, ok := g.commandError(err); ok && exitCode == 1 {
 					return pausedRebaseState{}, fmt.Errorf("%w: paused rebase replayed commit is not on the assigned branch", model.ErrMergeResolutionInvalid)
 				}
 				return pausedRebaseState{}, fmt.Errorf("verify paused rebase source commit: %w", err)
 			}
 			rewritten[fields[0]] = fields[1]
 		}
-		stoppedPath, err := gitexec.PathFor(ctx, path, "rebase-merge/stopped-sha")
+		stoppedPath, err := g.PathFor(ctx, path, "rebase-merge/stopped-sha")
 		if err != nil {
 			return pausedRebaseState{}, err
 		}
 		if rawStopped, sErr := readRegularGitFile(stoppedPath); sErr == nil {
 			stopped := strings.TrimSpace(string(rawStopped))
 			if stopped != "" {
-				if !gitexec.ValidHead(stopped) {
+				if !g.ValidHead(stopped) {
 					return pausedRebaseState{}, fmt.Errorf("%w: paused rebase stopped commit is invalid", model.ErrMergeResolutionInvalid)
 				}
-				if err := gitexec.VerifyPublicationAncestry(ctx, path, stopped, origHead); err != nil {
-					var commandErr *gitexec.CommandError
-					if errors.As(err, &commandErr) && commandErr.ExitCode == 1 {
+				if err := g.VerifyPublicationAncestry(ctx, path, stopped, origHead); err != nil {
+					if exitCode, _, ok := g.commandError(err); ok && exitCode == 1 {
 						return pausedRebaseState{}, fmt.Errorf("%w: paused rebase stopped commit is not on the assigned branch", model.ErrMergeResolutionInvalid)
 					}
 					return pausedRebaseState{}, fmt.Errorf("verify paused rebase stopped commit: %w", err)
@@ -161,7 +158,7 @@ func (h *Host) verifyPausedRebaseState(ctx context.Context, path string, issue I
 		} else if !errors.Is(sErr, os.ErrNotExist) {
 			return pausedRebaseState{}, sErr
 		}
-		donePath, err := gitexec.PathFor(ctx, path, "rebase-merge/done")
+		donePath, err := g.PathFor(ctx, path, "rebase-merge/done")
 		if err != nil {
 			return pausedRebaseState{}, err
 		}
@@ -182,14 +179,13 @@ func (h *Host) verifyPausedRebaseState(ctx context.Context, path string, issue I
 			if len(fields) < 2 || (fields[0] != "pick" && fields[0] != "p") {
 				return pausedRebaseState{}, fmt.Errorf("%w: paused rebase completed log contains operations outside source replay", model.ErrMergeResolutionInvalid)
 			}
-			pickSHA, err := gitexec.ReadPublicationSource(ctx, path, "rev-parse", "--verify", "--end-of-options", fields[1]+"^{commit}")
+			pickSHA, err := g.ReadPublicationSource(ctx, path, "rev-parse", "--verify", "--end-of-options", fields[1]+"^{commit}")
 			if err != nil {
 				return pausedRebaseState{}, fmt.Errorf("%w: paused rebase completed commit is invalid", model.ErrMergeResolutionInvalid)
 			}
 			pickSHA = strings.TrimSpace(pickSHA)
-			if err := gitexec.VerifyPublicationAncestry(ctx, path, pickSHA, origHead); err != nil {
-				var commandErr *gitexec.CommandError
-				if errors.As(err, &commandErr) && commandErr.ExitCode == 1 {
+			if err := g.VerifyPublicationAncestry(ctx, path, pickSHA, origHead); err != nil {
+				if exitCode, _, ok := g.commandError(err); ok && exitCode == 1 {
 					return pausedRebaseState{}, fmt.Errorf("%w: paused rebase completed commit is not on the assigned branch", model.ErrMergeResolutionInvalid)
 				}
 				return pausedRebaseState{}, fmt.Errorf("verify paused rebase completed commit: %w", err)
@@ -198,7 +194,7 @@ func (h *Host) verifyPausedRebaseState(ctx context.Context, path string, issue I
 				doneSources = append(doneSources, pickSHA)
 			}
 		}
-		todoPath, err := gitexec.PathFor(ctx, path, "rebase-merge/git-rebase-todo")
+		todoPath, err := g.PathFor(ctx, path, "rebase-merge/git-rebase-todo")
 		if err != nil {
 			return pausedRebaseState{}, err
 		}
@@ -216,7 +212,7 @@ func (h *Host) verifyPausedRebaseState(ctx context.Context, path string, issue I
 			if len(fields) < 2 || (fields[0] != "pick" && fields[0] != "p") {
 				return pausedRebaseState{}, fmt.Errorf("%w: paused rebase contains operations outside source replay", model.ErrMergeResolutionInvalid)
 			}
-			pickSHA, err := gitexec.ReadPublicationSource(ctx, path, "rev-parse", "--verify", "--end-of-options", fields[1]+"^{commit}")
+			pickSHA, err := g.ReadPublicationSource(ctx, path, "rev-parse", "--verify", "--end-of-options", fields[1]+"^{commit}")
 			if err != nil {
 				return pausedRebaseState{}, fmt.Errorf("%w: paused rebase pending commit is invalid", model.ErrMergeResolutionInvalid)
 			}
@@ -234,7 +230,7 @@ func (h *Host) verifyPausedRebaseState(ctx context.Context, path string, issue I
 		for _, src := range doneSources {
 			if dst, ok := rewritten[src]; ok {
 				consumedRewritten[src] = struct{}{}
-				if err := verifyReplayedCommit(ctx, path, expectedHead, src, dst); err != nil {
+				if err := g.verifyReplayedCommit(ctx, path, expectedHead, src, dst); err != nil {
 					return pausedRebaseState{}, err
 				}
 				expectedHead = dst
@@ -243,14 +239,13 @@ func (h *Host) verifyPausedRebaseState(ctx context.Context, path string, issue I
 				continue
 			}
 			fastForwarded := false
-			srcParent, pErr := gitexec.ReadPublicationSource(ctx, path, "rev-parse", "--verify", "--quiet", src+"^")
+			srcParent, pErr := g.ReadPublicationSource(ctx, path, "rev-parse", "--verify", "--quiet", src+"^")
 			if pErr != nil {
-				var commandErr *gitexec.CommandError
-				if !errors.As(pErr, &commandErr) || commandErr.ExitCode != 1 {
+				if exitCode, _, ok := g.commandError(pErr); !ok || exitCode != 1 {
 					return pausedRebaseState{}, pErr
 				}
 			} else if strings.TrimSpace(srcParent) == expectedHead {
-				isAnc, ancErr := gitexec.VerifyPublicationAncestryComplete(ctx, path, src, head)
+				isAnc, ancErr := g.VerifyPublicationAncestryComplete(ctx, path, src, head)
 				if ancErr != nil {
 					return pausedRebaseState{}, ancErr
 				}
@@ -261,7 +256,7 @@ func (h *Host) verifyPausedRebaseState(ctx context.Context, path string, issue I
 				}
 			}
 			if !fastForwarded {
-				if err := verifyCommitRedundant(ctx, path, expectedHead, src); err != nil {
+				if err := g.verifyCommitRedundant(ctx, path, expectedHead, src); err != nil {
 					return pausedRebaseState{}, err
 				}
 			}
@@ -275,14 +270,14 @@ func (h *Host) verifyPausedRebaseState(ctx context.Context, path string, issue I
 		}
 		accounted = append(accounted, todoSources...)
 		pendingCommits = todoSources
-		if err := verifyAssignedCommitsAccounted(ctx, path, onto, origHead, accounted); err != nil {
+		if err := g.verifyAssignedCommitsAccounted(ctx, path, onto, origHead, accounted); err != nil {
 			return pausedRebaseState{}, err
 		}
 		if rescheduledPick && stoppedCommit == "" {
 			stoppedCommit = rescheduledCommit
 		}
 	} else {
-		nextPath, err := gitexec.PathFor(ctx, path, "rebase-apply/next")
+		nextPath, err := g.PathFor(ctx, path, "rebase-apply/next")
 		if err != nil {
 			return pausedRebaseState{}, err
 		}
@@ -294,7 +289,7 @@ func (h *Host) verifyPausedRebaseState(ctx context.Context, path string, issue I
 		if err != nil || nextNum < 1 {
 			return pausedRebaseState{}, fmt.Errorf("%w: paused apply rebase patch index is invalid", model.ErrMergeResolutionInvalid)
 		}
-		lastPath, err := gitexec.PathFor(ctx, path, "rebase-apply/last")
+		lastPath, err := g.PathFor(ctx, path, "rebase-apply/last")
 		if err != nil {
 			return pausedRebaseState{}, err
 		}
@@ -310,7 +305,7 @@ func (h *Host) verifyPausedRebaseState(ctx context.Context, path string, issue I
 		var appliedSources []string
 		var activeSource string
 		for i := 1; i <= lastNum; i++ {
-			patchPath, err := gitexec.PathFor(ctx, path, fmt.Sprintf("rebase-apply/%04d", i))
+			patchPath, err := g.PathFor(ctx, path, fmt.Sprintf("rebase-apply/%04d", i))
 			if err != nil {
 				return pausedRebaseState{}, err
 			}
@@ -319,12 +314,11 @@ func (h *Host) verifyPausedRebaseState(ctx context.Context, path string, issue I
 				return pausedRebaseState{}, fmt.Errorf("%w: paused apply rebase patch metadata is unavailable", model.ErrMergeResolutionInvalid)
 			}
 			fields := strings.Fields(firstLine)
-			if len(fields) < 2 || fields[0] != "From" || !gitexec.ValidHead(fields[1]) {
+			if len(fields) < 2 || fields[0] != "From" || !g.ValidHead(fields[1]) {
 				return pausedRebaseState{}, fmt.Errorf("%w: paused apply rebase patch source is invalid", model.ErrMergeResolutionInvalid)
 			}
-			if err := gitexec.VerifyPublicationAncestry(ctx, path, fields[1], origHead); err != nil {
-				var commandErr *gitexec.CommandError
-				if errors.As(err, &commandErr) && commandErr.ExitCode == 1 {
+			if err := g.VerifyPublicationAncestry(ctx, path, fields[1], origHead); err != nil {
+				if exitCode, _, ok := g.commandError(err); ok && exitCode == 1 {
 					return pausedRebaseState{}, fmt.Errorf("%w: paused apply rebase patch is not on the assigned branch", model.ErrMergeResolutionInvalid)
 				}
 				return pausedRebaseState{}, fmt.Errorf("verify paused apply rebase source commit: %w", err)
@@ -333,7 +327,7 @@ func (h *Host) verifyPausedRebaseState(ctx context.Context, path string, issue I
 			if i < nextNum {
 				appliedSources = append(appliedSources, fields[1])
 			} else {
-				if err := verifyApplyPatchMatchesCommit(ctx, path, patchPath, fields[1], true); err != nil {
+				if err := g.verifyApplyPatchMatchesCommit(ctx, path, patchPath, fields[1], true); err != nil {
 					return pausedRebaseState{}, err
 				}
 				if i == nextNum {
@@ -341,26 +335,26 @@ func (h *Host) verifyPausedRebaseState(ctx context.Context, path string, issue I
 				}
 			}
 		}
-		if err := verifyAssignedCommitsAccounted(ctx, path, onto, origHead, accounted); err != nil {
+		if err := g.verifyAssignedCommitsAccounted(ctx, path, onto, origHead, accounted); err != nil {
 			return pausedRebaseState{}, err
 		}
 		if activeSource != "" {
-			activePatchPath, err := gitexec.PathFor(ctx, path, "rebase-apply/patch")
+			activePatchPath, err := g.PathFor(ctx, path, "rebase-apply/patch")
 			if err != nil {
 				return pausedRebaseState{}, err
 			}
-			if err := verifyActiveApplyPatchMatchesCommit(ctx, path, activePatchPath, activeSource); err != nil {
+			if err := g.verifyActiveApplyPatchMatchesCommit(ctx, path, activePatchPath, activeSource); err != nil {
 				return pausedRebaseState{}, err
 			}
 		}
-		abortSafetyPath, err := gitexec.PathFor(ctx, path, "rebase-apply/abort-safety")
+		abortSafetyPath, err := g.PathFor(ctx, path, "rebase-apply/abort-safety")
 		if err != nil {
 			return pausedRebaseState{}, err
 		}
 		rawSafety, err := readRegularGitFile(abortSafetyPath)
 		if err == nil {
 			safety := strings.TrimSpace(string(rawSafety))
-			if !gitexec.ValidHead(safety) {
+			if !g.ValidHead(safety) {
 				return pausedRebaseState{}, fmt.Errorf("%w: paused apply rebase safety head is invalid", model.ErrMergeResolutionInvalid)
 			}
 			expectedHead = safety
@@ -372,14 +366,13 @@ func (h *Host) verifyPausedRebaseState(ctx context.Context, path string, issue I
 		if head != expectedHead {
 			return pausedRebaseState{}, fmt.Errorf("%w: paused rebase head does not match active rebase state", model.ErrMergeResolutionInvalid)
 		}
-		if err := gitexec.VerifyPublicationAncestry(ctx, path, onto, head); err != nil {
-			var commandErr *gitexec.CommandError
-			if errors.As(err, &commandErr) && commandErr.ExitCode == 1 {
+		if err := g.VerifyPublicationAncestry(ctx, path, onto, head); err != nil {
+			if exitCode, _, ok := g.commandError(err); ok && exitCode == 1 {
 				return pausedRebaseState{}, fmt.Errorf("%w: paused rebase head does not descend from its target", model.ErrMergeResolutionInvalid)
 			}
 			return pausedRebaseState{}, fmt.Errorf("verify paused rebase head ancestry: %w", err)
 		}
-		rawReplayed, err := gitexec.ReadPublicationSource(ctx, path, "rev-list", "--reverse", onto+".."+head)
+		rawReplayed, err := g.ReadPublicationSource(ctx, path, "rev-list", "--reverse", onto+".."+head)
 		if err != nil {
 			return pausedRebaseState{}, err
 		}
@@ -394,7 +387,7 @@ func (h *Host) verifyPausedRebaseState(ctx context.Context, path string, issue I
 			for srcIdx < len(appliedSources) {
 				src := appliedSources[srcIdx]
 				srcIdx++
-				replayCheckErr := verifyReplayedCommit(ctx, path, prev, src, dst)
+				replayCheckErr := g.verifyReplayedCommit(ctx, path, prev, src, dst)
 				if replayCheckErr == nil {
 					matched = true
 					break
@@ -402,7 +395,7 @@ func (h *Host) verifyPausedRebaseState(ctx context.Context, path string, issue I
 				if !errors.Is(replayCheckErr, model.ErrMergeResolutionInvalid) {
 					return pausedRebaseState{}, replayCheckErr
 				}
-				if err := verifyActiveCommitCanSkipEmpty(ctx, path, prev, src); err != nil {
+				if err := g.verifyActiveCommitCanSkipEmpty(ctx, path, prev, src); err != nil {
 					return pausedRebaseState{}, err
 				}
 			}
@@ -412,14 +405,14 @@ func (h *Host) verifyPausedRebaseState(ctx context.Context, path string, issue I
 			prev = dst
 		}
 		for srcIdx < len(appliedSources) {
-			if err := verifyActiveCommitCanSkipEmpty(ctx, path, prev, appliedSources[srcIdx]); err != nil {
+			if err := g.verifyActiveCommitCanSkipEmpty(ctx, path, prev, appliedSources[srcIdx]); err != nil {
 				return pausedRebaseState{}, err
 			}
 			srcIdx++
 		}
 		var canSkipEmptyApply bool
 		if activeSource != "" {
-			skipErr := verifyActiveCommitCanSkipEmpty(ctx, path, head, activeSource)
+			skipErr := g.verifyActiveCommitCanSkipEmpty(ctx, path, head, activeSource)
 			if skipErr == nil {
 				canSkipEmptyApply = true
 			} else if !errors.Is(skipErr, model.ErrMergeResolutionInvalid) {
@@ -437,14 +430,13 @@ func (h *Host) verifyPausedRebaseState(ctx context.Context, path string, issue I
 	if head != expectedHead {
 		return pausedRebaseState{}, fmt.Errorf("%w: paused rebase head does not match active rebase state", model.ErrMergeResolutionInvalid)
 	}
-	if err := gitexec.VerifyPublicationAncestry(ctx, path, onto, head); err != nil {
-		var commandErr *gitexec.CommandError
-		if errors.As(err, &commandErr) && commandErr.ExitCode == 1 {
+	if err := g.VerifyPublicationAncestry(ctx, path, onto, head); err != nil {
+		if exitCode, _, ok := g.commandError(err); ok && exitCode == 1 {
 			return pausedRebaseState{}, fmt.Errorf("%w: paused rebase head does not descend from its target", model.ErrMergeResolutionInvalid)
 		}
 		return pausedRebaseState{}, fmt.Errorf("verify paused rebase head ancestry: %w", err)
 	}
-	rawCount, err := gitexec.ReadPublicationSource(ctx, path, "rev-list", "--count", onto+".."+head)
+	rawCount, err := g.ReadPublicationSource(ctx, path, "rev-list", "--count", onto+".."+head)
 	if err != nil {
 		return pausedRebaseState{}, err
 	}
@@ -454,7 +446,7 @@ func (h *Host) verifyPausedRebaseState(ctx context.Context, path string, issue I
 	}
 	var canDropEmptyActive bool
 	if stoppedCommit != "" && !rescheduledPick {
-		dropErr := verifyActiveCommitCanSkipEmpty(ctx, path, head, stoppedCommit)
+		dropErr := g.verifyActiveCommitCanSkipEmpty(ctx, path, head, stoppedCommit)
 		if dropErr == nil {
 			canDropEmptyActive = true
 		} else if !errors.Is(dropErr, model.ErrMergeResolutionInvalid) {
@@ -472,7 +464,7 @@ func (h *Host) verifyPausedRebaseState(ctx context.Context, path string, issue I
 	}, nil
 }
 
-func verifyActiveApplyPatchMatchesCommit(ctx context.Context, path, patchPath, commitSHA string) (err error) {
+func (g Git) verifyActiveApplyPatchMatchesCommit(ctx context.Context, path, patchPath, commitSHA string) (err error) {
 	file, _, err := openRegularGitFile(patchPath)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -494,10 +486,10 @@ func verifyActiveApplyPatchMatchesCommit(ctx context.Context, path, patchPath, c
 	if _, err := file.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
-	return verifyApplyPatchFileMatchesCommit(ctx, path, file, commitSHA, bytes.HasPrefix(prefix[:n], []byte("From ")))
+	return g.verifyApplyPatchFileMatchesCommit(ctx, path, file, commitSHA, bytes.HasPrefix(prefix[:n], []byte("From ")))
 }
 
-func verifyApplyPatchMatchesCommit(ctx context.Context, path, patchPath, commitSHA string, isMail bool) (err error) {
+func (g Git) verifyApplyPatchMatchesCommit(ctx context.Context, path, patchPath, commitSHA string, isMail bool) (err error) {
 	file, _, err := openRegularGitFile(patchPath)
 	if err != nil {
 		return err
@@ -505,22 +497,21 @@ func verifyApplyPatchMatchesCommit(ctx context.Context, path, patchPath, commitS
 	defer func() {
 		err = errors.Join(err, file.Close())
 	}()
-	return verifyApplyPatchFileMatchesCommit(ctx, path, file, commitSHA, isMail)
+	return g.verifyApplyPatchFileMatchesCommit(ctx, path, file, commitSHA, isMail)
 }
 
-func verifyApplyPatchFileMatchesCommit(ctx context.Context, path string, patchFile *os.File, commitSHA string, isMail bool) error {
-	srcParent, pErr := gitexec.ReadPublicationSource(ctx, path, "rev-parse", "--verify", "--quiet", commitSHA+"^")
+func (g Git) verifyApplyPatchFileMatchesCommit(ctx context.Context, path string, patchFile *os.File, commitSHA string, isMail bool) error {
+	srcParent, pErr := g.ReadPublicationSource(ctx, path, "rev-parse", "--verify", "--quiet", commitSHA+"^")
 	if pErr != nil {
 		return fmt.Errorf("%w: paused apply rebase patch parent is unavailable", model.ErrMergeResolutionInvalid)
 	}
-	wantTree, tErr := gitexec.ReadPublicationSource(ctx, path, "rev-parse", "--verify", commitSHA+"^{tree}")
+	wantTree, tErr := g.ReadPublicationSource(ctx, path, "rev-parse", "--verify", commitSHA+"^{tree}")
 	if tErr != nil {
 		return tErr
 	}
-	gotTree, applyErr := gitexec.IsolatedApplyTree(ctx, path, strings.TrimSpace(srcParent), patchFile, isMail)
+	gotTree, applyErr := g.IsolatedApplyTree(ctx, path, strings.TrimSpace(srcParent), patchFile, isMail)
 	if applyErr != nil {
-		var commandErr *gitexec.CommandError
-		if errors.As(applyErr, &commandErr) {
+		if _, _, ok := g.commandError(applyErr); ok {
 			return fmt.Errorf("%w: paused apply rebase patch does not apply cleanly to source parent", model.ErrMergeResolutionInvalid)
 		}
 		return applyErr
@@ -630,12 +621,12 @@ func hasUntrackedResetObstruction(root string, deletedPaths, addedPaths []string
 	return false
 }
 
-func verifyStagedExactReplayTree(ctx context.Context, path, prev, src string) error {
-	srcParent, pErr := gitexec.ReadPublicationSource(ctx, path, "rev-parse", "--verify", "--quiet", src+"^")
+func (g Git) verifyStagedExactReplayTree(ctx context.Context, path, prev, src string) error {
+	srcParent, pErr := g.ReadPublicationSource(ctx, path, "rev-parse", "--verify", "--quiet", src+"^")
 	if pErr != nil {
 		return fmt.Errorf("%w: paused rebase rescheduled commit parent is unavailable", model.ErrMergeResolutionInvalid)
 	}
-	return gitexec.IsolatedMergeTreeIndex(ctx, path, strings.TrimSpace(srcParent), prev, src, func(_ func(...string) (string, error), diffIndex func(tree string) (string, error), merged string, mErr error) error {
+	return g.IsolatedMergeTreeIndex(ctx, path, strings.TrimSpace(srcParent), prev, src, func(_ func(...string) (string, error), diffIndex func(tree string) (string, error), merged string, mErr error) error {
 		if mErr != nil {
 			return fmt.Errorf("%w: paused rebase rescheduled commit has unexpected merge state", model.ErrMergeResolutionInvalid)
 		}
@@ -651,12 +642,12 @@ func verifyStagedExactReplayTree(ctx context.Context, path, prev, src string) er
 	})
 }
 
-func verifyStagedConflictResolution(ctx context.Context, path, prev, src string) error {
-	srcParent, pErr := gitexec.ReadPublicationSource(ctx, path, "rev-parse", "--verify", "--quiet", src+"^")
+func (g Git) verifyStagedConflictResolution(ctx context.Context, path, prev, src string) error {
+	srcParent, pErr := g.ReadPublicationSource(ctx, path, "rev-parse", "--verify", "--quiet", src+"^")
 	if pErr != nil {
 		return fmt.Errorf("%w: paused rebase active commit parent is unavailable", model.ErrMergeResolutionInvalid)
 	}
-	return gitexec.IsolatedMergeTreeIndex(ctx, path, strings.TrimSpace(srcParent), prev, src, func(_ func(...string) (string, error), diffIndex func(tree string) (string, error), merged string, mErr error) error {
+	return g.IsolatedMergeTreeIndex(ctx, path, strings.TrimSpace(srcParent), prev, src, func(_ func(...string) (string, error), diffIndex func(tree string) (string, error), merged string, mErr error) error {
 		if mErr == nil {
 			mergedTree, _, _ := strings.Cut(merged, "\x00")
 			diffRaw, dErr := diffIndex(strings.TrimSpace(mergedTree))
@@ -668,16 +659,15 @@ func verifyStagedConflictResolution(ctx context.Context, path, prev, src string)
 			}
 			return nil
 		}
-		var commandErr *gitexec.CommandError
-		if !errors.As(mErr, &commandErr) || commandErr.ExitCode != 1 {
+		if exitCode, _, ok := g.commandError(mErr); !ok || exitCode != 1 {
 			return fmt.Errorf("verify paused rebase staged resolution: %w", mErr)
 		}
 		return nil
 	})
 }
 
-func verifyAssignedCommitsAccounted(ctx context.Context, path, onto, origHead string, accounted []string) error {
-	rawAllowed, err := gitexec.ReadPublicationSource(ctx, path, "rev-list", "--reverse", "--topo-order", "--no-merges", onto+".."+origHead)
+func (g Git) verifyAssignedCommitsAccounted(ctx context.Context, path, onto, origHead string, accounted []string) error {
+	rawAllowed, err := g.ReadPublicationSource(ctx, path, "rev-list", "--reverse", "--topo-order", "--no-merges", onto+".."+origHead)
 	if err != nil {
 		return err
 	}
@@ -701,7 +691,7 @@ func verifyAssignedCommitsAccounted(ctx context.Context, path, onto, origHead st
 		lastIdx = idx
 		seen[sha] = struct{}{}
 	}
-	rawExpected, err := gitexec.ReadPublicationSource(ctx, path, "rev-list", "--cherry-pick", "--right-only", "--no-merges", onto+"..."+origHead)
+	rawExpected, err := g.ReadPublicationSource(ctx, path, "rev-list", "--cherry-pick", "--right-only", "--no-merges", onto+"..."+origHead)
 	if err != nil {
 		return err
 	}
@@ -709,7 +699,7 @@ func verifyAssignedCommitsAccounted(ctx context.Context, path, onto, origHead st
 		if _, ok := seen[sha]; ok {
 			continue
 		}
-		empty, emptyErr := isEmptyCommit(ctx, path, sha)
+		empty, emptyErr := g.isEmptyCommit(ctx, path, sha)
 		if emptyErr != nil {
 			return emptyErr
 		}
@@ -721,40 +711,39 @@ func verifyAssignedCommitsAccounted(ctx context.Context, path, onto, origHead st
 	return nil
 }
 
-func isEmptyCommit(ctx context.Context, path, sha string) (bool, error) {
-	parent, err := gitexec.ReadPublicationSource(ctx, path, "rev-parse", "--verify", "--quiet", sha+"^")
+func (g Git) isEmptyCommit(ctx context.Context, path, sha string) (bool, error) {
+	parent, err := g.ReadPublicationSource(ctx, path, "rev-parse", "--verify", "--quiet", sha+"^")
 	if err != nil {
-		var commandErr *gitexec.CommandError
-		if errors.As(err, &commandErr) && commandErr.ExitCode == 1 {
+		if exitCode, _, ok := g.commandError(err); ok && exitCode == 1 {
 			return false, nil
 		}
 		return false, err
 	}
-	commitTree, err := gitexec.ReadPublicationSource(ctx, path, "rev-parse", "--verify", sha+"^{tree}")
+	commitTree, err := g.ReadPublicationSource(ctx, path, "rev-parse", "--verify", sha+"^{tree}")
 	if err != nil {
 		return false, err
 	}
-	parentTree, err := gitexec.ReadPublicationSource(ctx, path, "rev-parse", "--verify", strings.TrimSpace(parent)+"^{tree}")
+	parentTree, err := g.ReadPublicationSource(ctx, path, "rev-parse", "--verify", strings.TrimSpace(parent)+"^{tree}")
 	if err != nil {
 		return false, err
 	}
 	return strings.TrimSpace(commitTree) == strings.TrimSpace(parentTree), nil
 }
 
-func verifyCommitRedundant(ctx context.Context, path, prev, src string) error {
-	return verifyCommitRedundantWithMode(ctx, path, prev, src, false)
+func (g Git) verifyCommitRedundant(ctx context.Context, path, prev, src string) error {
+	return g.verifyCommitRedundantWithMode(ctx, path, prev, src, false)
 }
 
-func verifyActiveCommitCanSkipEmpty(ctx context.Context, path, prev, src string) error {
-	return verifyCommitRedundantWithMode(ctx, path, prev, src, true)
+func (g Git) verifyActiveCommitCanSkipEmpty(ctx context.Context, path, prev, src string) error {
+	return g.verifyCommitRedundantWithMode(ctx, path, prev, src, true)
 }
 
-func verifyCommitRedundantWithMode(ctx context.Context, path, prev, src string, allowConflicted bool) error {
-	srcParent, pErr := gitexec.ReadPublicationSource(ctx, path, "rev-parse", "--verify", "--quiet", src+"^")
+func (g Git) verifyCommitRedundantWithMode(ctx context.Context, path, prev, src string, allowConflicted bool) error {
+	srcParent, pErr := g.ReadPublicationSource(ctx, path, "rev-parse", "--verify", "--quiet", src+"^")
 	if pErr != nil {
 		return fmt.Errorf("%w: paused rebase dropped commit cannot be verified as redundant", model.ErrMergeResolutionInvalid)
 	}
-	return gitexec.IsolatedMergeTree(ctx, path, strings.TrimSpace(srcParent), prev, src, func(read func(...string) (string, error), merged string, mErr error) error {
+	return g.IsolatedMergeTree(ctx, path, strings.TrimSpace(srcParent), prev, src, func(read func(...string) (string, error), merged string, mErr error) error {
 		prevTree, tErr := read("rev-parse", "--verify", prev+"^{tree}")
 		if tErr != nil {
 			return tErr
@@ -766,16 +755,16 @@ func verifyCommitRedundantWithMode(ctx context.Context, path, prev, src string, 
 			}
 			return nil
 		}
-		var commandErr *gitexec.CommandError
-		if !errors.As(mErr, &commandErr) || commandErr.ExitCode != 1 {
+		exitCode, cmdOut, ok := g.commandError(mErr)
+		if !ok || exitCode != 1 {
 			return fmt.Errorf("verify paused rebase dropped commit: %w", mErr)
 		}
 		if allowConflicted {
 			return nil
 		}
-		header, _, _ := strings.Cut(commandErr.Output, "\x00\x00")
+		header, _, _ := strings.Cut(cmdOut, "\x00\x00")
 		parts := strings.Split(header, "\x00")
-		if len(parts) == 0 || !gitexec.ValidHead(strings.TrimSpace(parts[0])) {
+		if len(parts) == 0 || !g.ValidHead(strings.TrimSpace(parts[0])) {
 			return fmt.Errorf("%w: paused rebase dropped conflict merge tree is unavailable", model.ErrMergeResolutionInvalid)
 		}
 		mergedTree := strings.TrimSpace(parts[0])
@@ -801,19 +790,19 @@ func verifyCommitRedundantWithMode(ctx context.Context, path, prev, src string, 
 	})
 }
 
-func verifyReplayedCommit(ctx context.Context, path, prev, src, dst string) error {
+func (g Git) verifyReplayedCommit(ctx context.Context, path, prev, src, dst string) error {
 	if dst == prev {
-		return verifyActiveCommitCanSkipEmpty(ctx, path, prev, src)
+		return g.verifyActiveCommitCanSkipEmpty(ctx, path, prev, src)
 	}
-	parent, err := gitexec.ReadPublicationSource(ctx, path, "rev-parse", "--verify", dst+"^")
+	parent, err := g.ReadPublicationSource(ctx, path, "rev-parse", "--verify", dst+"^")
 	if err != nil || strings.TrimSpace(parent) != prev {
 		return fmt.Errorf("%w: paused rebase replayed commit parent does not match active target", model.ErrMergeResolutionInvalid)
 	}
-	srcParent, pErr := gitexec.ReadPublicationSource(ctx, path, "rev-parse", "--verify", "--quiet", src+"^")
+	srcParent, pErr := g.ReadPublicationSource(ctx, path, "rev-parse", "--verify", "--quiet", src+"^")
 	if pErr != nil {
 		return fmt.Errorf("%w: paused rebase source commit parent is unavailable", model.ErrMergeResolutionInvalid)
 	}
-	return gitexec.IsolatedMergeTree(ctx, path, strings.TrimSpace(srcParent), prev, src, func(read func(...string) (string, error), merged string, mErr error) error {
+	return g.IsolatedMergeTree(ctx, path, strings.TrimSpace(srcParent), prev, src, func(read func(...string) (string, error), merged string, mErr error) error {
 		srcMeta, err := read("show", "-s", "--format=%an%x00%ae%x00%at%x00%s", src)
 		if err != nil {
 			return err
@@ -836,8 +825,7 @@ func verifyReplayedCommit(ctx context.Context, path, prev, src, dst string) erro
 			}
 			return nil
 		}
-		var commandErr *gitexec.CommandError
-		if !errors.As(mErr, &commandErr) || commandErr.ExitCode != 1 {
+		if exitCode, _, ok := g.commandError(mErr); !ok || exitCode != 1 {
 			return fmt.Errorf("verify paused rebase replayed tree: %w", mErr)
 		}
 		prevTree, tErr := read("rev-parse", "--verify", prev+"^{tree}")
