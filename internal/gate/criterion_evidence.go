@@ -1,6 +1,7 @@
 package gate
 
 import (
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -82,17 +83,28 @@ func normalizeCriterionKey(s string) string {
 	return strings.TrimRight(strings.TrimSpace(b.String()), ".;:")
 }
 
-func NormalizeCriterionEvidence(result *ValidatorResult, criteria []string, tree string) {
-	canonicalByExact := make(map[string]string, len(criteria))
-	canonicalByNorm := make(map[string]string, len(criteria))
-	for _, criterion := range criteria {
-		canonicalByExact[criterion] = criterion
-		if norm := normalizeCriterionKey(criterion); norm != "" {
-			if _, exists := canonicalByNorm[norm]; !exists {
-				canonicalByNorm[norm] = criterion
-			}
+func criterionWords(s string) map[string]struct{} {
+	words := make(map[string]struct{})
+	for _, field := range strings.Fields(normalizeCriterionKey(s)) {
+		field = strings.Trim(field, ",.?!:;()[]{}\"'")
+		if len(field) >= 2 {
+			words[field] = struct{}{}
 		}
 	}
+	return words
+}
+
+func wordOverlap(a, b map[string]struct{}) int {
+	count := 0
+	for w := range a {
+		if _, ok := b[w]; ok {
+			count++
+		}
+	}
+	return count
+}
+
+func NormalizeCriterionEvidence(result *ValidatorResult, criteria []string, tree string) {
 	attachments := make(map[string]AttachmentRead, len(result.AttachmentReads))
 	for _, read := range result.AttachmentReads {
 		if read.ReceiptID != "" {
@@ -106,18 +118,9 @@ func NormalizeCriterionEvidence(result *ValidatorResult, criteria []string, tree
 		}
 	}
 
-	normalized := make([]CriterionEvidence, 0, len(result.CriteriaEvidence))
-	result.NotVerified = nil
-	for _, raw := range result.CriteriaEvidence {
+	resolveEntry := func(raw CriterionEvidence) CriterionEvidence {
 		entry := raw
 		entry.Criterion = strings.TrimSpace(entry.Criterion)
-		if c, ok := canonicalByExact[entry.Criterion]; ok {
-			entry.Criterion = c
-		} else if norm := normalizeCriterionKey(entry.Criterion); norm != "" {
-			if c, ok := canonicalByNorm[norm]; ok {
-				entry.Criterion = c
-			}
-		}
 		entry.Kind = strings.ToLower(strings.TrimSpace(entry.Kind))
 		entry.Reference = strings.TrimSpace(entry.Reference)
 		entry.Behavior = strings.TrimSpace(entry.Behavior)
@@ -130,18 +133,51 @@ func NormalizeCriterionEvidence(result *ValidatorResult, criteria []string, tree
 				}
 			}
 		}
-		if result.HeadSHA != "" && (entry.Kind == EvidenceAttachment || entry.Kind == EvidenceReceipt) {
-			for _, id := range entry.ReceiptIDs {
-				if read, ok := attachments[id]; ok && read.HeadSHA == result.HeadSHA && read.TreeSHA != "" && (tree == "" || read.TreeSHA == tree) {
-					entry.HeadSHA = result.HeadSHA
-					entry.TreeSHA = read.TreeSHA
-					break
+
+		switch entry.Kind {
+		case EvidenceAttachment:
+			if len(entry.ReceiptIDs) > 0 && result.HeadSHA != "" {
+				bound := false
+				for _, id := range entry.ReceiptIDs {
+					if read, ok := attachments[id]; ok && read.AttachmentID != "" && read.SHA256 != "" &&
+						read.HeadSHA == result.HeadSHA && read.TreeSHA != "" && (tree == "" || read.TreeSHA == tree) {
+						entry.HeadSHA = result.HeadSHA
+						entry.TreeSHA = read.TreeSHA
+						bound = true
+						break
+					}
 				}
-				if cmd, ok := commands[id]; ok && cmd.HeadSHA == result.HeadSHA && cmd.TreeSHA != "" && (tree == "" || cmd.TreeSHA == tree) {
-					entry.HeadSHA = cmd.HeadSHA
-					entry.TreeSHA = cmd.TreeSHA
-					break
+				if !bound {
+					entry.Kind = EvidenceNotVerified
+					if entry.Behavior == "" {
+						entry.Behavior = "Observed attachment and matching host read receipt required"
+					}
 				}
+			}
+		case EvidenceReceipt:
+			if len(entry.ReceiptIDs) > 0 && result.HeadSHA != "" {
+				bound := false
+				for _, id := range entry.ReceiptIDs {
+					if cmd, ok := commands[id]; ok && cmd.Command != "" && cmd.ExitCode == 0 && !cmd.InstanceFailure() &&
+						cmd.HeadSHA == result.HeadSHA && cmd.TreeSHA != "" && (tree == "" || cmd.TreeSHA == tree) {
+						entry.HeadSHA = cmd.HeadSHA
+						entry.TreeSHA = cmd.TreeSHA
+						bound = true
+						break
+					}
+				}
+				if !bound {
+					entry.Kind = EvidenceNotVerified
+					if entry.Behavior == "" {
+						entry.Behavior = "Missing, failed, or mismatched host command receipt"
+					}
+				}
+			}
+		case EvidenceTest, EvidenceNotVerified:
+		default:
+			entry.Kind = EvidenceNotVerified
+			if entry.Behavior == "" {
+				entry.Behavior = "Unsupported evidence kind"
 			}
 		}
 
@@ -151,15 +187,118 @@ func NormalizeCriterionEvidence(result *ValidatorResult, criteria []string, tree
 			} else {
 				entry.UnverifiedClass = CriterionReworkFixable
 			}
-			if entry.Criterion != "" {
-				result.NotVerified = append(result.NotVerified, entry.Criterion)
+			if entry.Reference == "" {
+				entry.Reference = "Evidence not supplied"
 			}
 		} else {
 			entry.UnverifiedClass = ""
 		}
-		normalized = append(normalized, entry)
+		return entry
 	}
-	result.CriteriaEvidence = normalized
+
+	resolved := make([]CriterionEvidence, len(result.CriteriaEvidence))
+	for i, raw := range result.CriteriaEvidence {
+		resolved[i] = resolveEntry(raw)
+	}
+
+	if len(criteria) == 0 {
+		result.CriteriaEvidence = resolved
+		result.NotVerified = nil
+		for _, entry := range resolved {
+			if entry.Kind == EvidenceNotVerified && entry.Criterion != "" {
+				result.NotVerified = append(result.NotVerified, entry.Criterion)
+			}
+		}
+		return
+	}
+
+	matched := make([]bool, len(criteria))
+	assigned := make([]CriterionEvidence, len(criteria))
+	usedEntry := make([]bool, len(resolved))
+
+	exactIndex := make(map[string]int, len(criteria))
+	normIndex := make(map[string]int, len(criteria))
+	for i, criterion := range criteria {
+		exactIndex[criterion] = i
+		if norm := normalizeCriterionKey(criterion); norm != "" {
+			if _, exists := normIndex[norm]; !exists {
+				normIndex[norm] = i
+			}
+		}
+	}
+
+	// Pass 1: exact or normalized key match.
+	for i, entry := range resolved {
+		if idx, ok := exactIndex[entry.Criterion]; ok && !matched[idx] {
+			entry.Criterion = criteria[idx]
+			assigned[idx] = entry
+			matched[idx] = true
+			usedEntry[i] = true
+		} else if norm := normalizeCriterionKey(entry.Criterion); norm != "" {
+			if idx, ok := normIndex[norm]; ok && !matched[idx] {
+				entry.Criterion = criteria[idx]
+				assigned[idx] = entry
+				matched[idx] = true
+				usedEntry[i] = true
+			}
+		}
+	}
+
+	// Pass 2: paraphrase match remaining supplied entries to unmatched criteria.
+	criteriaWordSets := make([]map[string]struct{}, len(criteria))
+	for i, criterion := range criteria {
+		if !matched[i] {
+			criteriaWordSets[i] = criterionWords(criterion)
+		}
+	}
+	for i, entry := range resolved {
+		if usedEntry[i] {
+			continue
+		}
+		bestIdx := -1
+		bestScore := -1
+		entryWords := criterionWords(entry.Criterion)
+		for j := range criteria {
+			if matched[j] {
+				continue
+			}
+			score := wordOverlap(entryWords, criteriaWordSets[j])
+			if score > bestScore {
+				bestScore = score
+				bestIdx = j
+			}
+		}
+		if bestIdx >= 0 {
+			entry.Criterion = criteria[bestIdx]
+			assigned[bestIdx] = entry
+			matched[bestIdx] = true
+			usedEntry[i] = true
+		}
+	}
+
+	result.CriteriaEvidence = make([]CriterionEvidence, 0, len(criteria))
+	result.NotVerified = nil
+	for i, criterion := range criteria {
+		entry := assigned[i]
+		if !matched[i] {
+			entry = CriterionEvidence{
+				Criterion:       criterion,
+				Kind:            EvidenceNotVerified,
+				UnverifiedClass: CriterionReworkFixable,
+				Reference:       "Evidence not supplied",
+			}
+		}
+		if entry.Kind == EvidenceNotVerified {
+			result.NotVerified = append(result.NotVerified, criterion)
+		}
+		result.CriteriaEvidence = append(result.CriteriaEvidence, entry)
+	}
+	for i, entry := range resolved {
+		if !usedEntry[i] && entry.Kind == EvidenceNotVerified && entry.Criterion != "" && !slices.Contains(result.NotVerified, entry.Criterion) {
+			result.NotVerified = append(result.NotVerified, entry.Criterion)
+			result.CriteriaEvidence = append(result.CriteriaEvidence, entry)
+		}
+	}
 }
 
 func (result ValidatorResult) UnsatisfiableCriteria() []string {
@@ -186,15 +325,15 @@ func (result ValidatorResult) UnsatisfiableCriteria() []string {
 }
 
 func ApplyCriterionPolicy(cfg ValidatorConfig, result *ValidatorResult) {
-	if len(result.UnsatisfiableCriteria()) > 0 {
+	unsatisfiable := len(result.UnsatisfiableCriteria()) > 0
+	if unsatisfiable || cfg.UnverifiedCriteria != UnverifiedCriteriaDisclose && len(result.NotVerified) > 0 {
 		if normalizeValidatorVerdict(result.Verdict) != ValidatorVerdictError {
 			verdict := normalizeValidatorVerdict(result.Verdict)
-			if effective := effectiveValidatorConfig(cfg); verdict != ValidatorVerdictRework && !validatorHasBlockedSeverity(effective, result.Findings) && result.Score >= effective.MinScore {
+			result.Verdict = ValidatorVerdictRework
+			if effective := effectiveValidatorConfig(cfg); unsatisfiable && verdict != ValidatorVerdictRework && !validatorHasBlockedSeverity(effective, result.Findings) && result.Score >= effective.MinScore {
 				result.Verdict = ValidatorVerdictWait
 			}
 		}
-	}
-	if len(result.NotVerified) > 0 {
 		disclosure := "Acceptance criteria not verified: " + strings.Join(result.NotVerified, "; ")
 		if !strings.Contains(result.Summary, disclosure) {
 			result.Summary = strings.TrimSpace(result.Summary + "\n" + disclosure)

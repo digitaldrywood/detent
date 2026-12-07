@@ -31,6 +31,7 @@ type RoundEvidence struct {
 	Issue, Findings, Feedback, Completion string
 	HumanDiscussion, AttemptHistory       string
 	Criteria                              []gate.CriterionEvidence
+	CriteriaRevision                      string
 	Previous                              *RoundVerdict
 	ProviderBoundary                      string
 	ProviderError                         error
@@ -126,7 +127,7 @@ func AssessRound(ctx context.Context, e RoundEvidence, fallback RoundAssessment,
 	input := RoundInput{
 		RoundID: uuid.NewString(), Phase: e.Phase, Action: assessment.Action, HeadSHA: e.Head, TreeSHA: e.Tree,
 		Reason: assessment.Reason, NextPhase: assessment.NextPhase, FailureSignature: e.Signature, HumanAction: assessment.HumanAction,
-		Criteria: e.Criteria[:min(len(e.Criteria), MaxReceipts)],
+		CriteriaRevision: e.CriteriaRevision, Criteria: e.Criteria[:min(len(e.Criteria), MaxReceipts)],
 	}
 	var providerTimeout *sessiontimeout.Error
 	if errors.As(e.ProviderError, &providerTimeout) && providerTimeout.Valid() {

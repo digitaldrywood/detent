@@ -339,9 +339,12 @@ func (o nativeRoundOwner) assess(ctx context.Context, input progresscheck.Public
 		return record, err
 	}
 	criteria := contract.AcceptanceCriteria(issue.Body)
-	record.CriteriaRevision, err = hubapi.CommandHash(criteria)
+	record.CriteriaRevision, err = progresscheck.CriteriaRevision(criteria)
 	if err != nil {
 		return record, err
+	}
+	if input.CriteriaRevision != "" && input.CriteriaRevision != record.CriteriaRevision {
+		return record, &hubapi.NativeError{Code: "criteria_revision_mismatch", Status: http.StatusConflict, Message: "The issue acceptance criteria changed during the round", PublicMessage: true}
 	}
 
 	attempt, err := o.service.readNativeAttemptTenant(ctx, o.scope, string(o.item), input.AttemptID)

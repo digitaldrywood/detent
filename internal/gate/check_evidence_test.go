@@ -71,11 +71,25 @@ func TestCheckEvidenceComparison(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := CheckObservations("2026-10-06T12:00:00Z " + CheckEvidencePrefix + string(encoded)); len(got) != 0 {
-		t.Fatalf("stdout check scraping was not stripped: %+v", got)
-	}
-	if got := CheckTimings("2026-10-06T12:00:00Z " + CheckEvidencePrefix + string(encoded)); len(got) != 0 {
-		t.Fatalf("stdout timing scraping was not stripped: %+v", got)
+	for _, test := range []struct {
+		name, raw string
+		want      int
+	}{
+		{"timestamped job log", "2026-10-06T12:00:00Z " + CheckEvidencePrefix + string(encoded), 1},
+		{"credential in environment", strings.Replace(string(encoded), "go1.26.6", "/private/token", 1), 0},
+		{"dirty tree", strings.Replace(string(encoded), failed.TreeSHA, "", 1), 0},
+		{"private command", strings.Replace(string(encoded), "make lint", "make lint TOKEN=secret", 1), 0},
+		{"malformed record", CheckEvidencePrefix + "{}", 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			raw := test.raw
+			if !strings.Contains(raw, CheckEvidencePrefix) {
+				raw = CheckEvidencePrefix + raw
+			}
+			if got := CheckObservations(raw); len(got) != test.want {
+				t.Fatalf("checks=%+v", got)
+			}
+		})
 	}
 	if got := ParseScheduledEvidence(scheduled.Stamp()); len(got) != 1 || got[0].RunAttempt != "2" || got[0].JobID != "456" {
 		t.Fatalf("scheduled=%+v", got)
