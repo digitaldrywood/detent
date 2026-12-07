@@ -834,8 +834,8 @@ func (s *Service) spriteCommandDeps() coordinator.SpriteCommandDeps {
 		Update: func(ctx context.Context, scope hubscope.NativeScope, command tracker.Mutation, change coordinator.SpriteChange, resolve func(sprites.PoolSettings) (sprites.PoolSettings, *string, error)) error {
 			return s.projectSpriteOps().ExecuteSpritePoolSettingsCommand(ctx, scope, command, change, resolve)
 		},
-		ScaleUp: func(ctx context.Context, scope hubscope.NativeScope, command tracker.Mutation, change coordinator.SpriteChange, validate func(sprites.PoolSettings) error) (bool, error) {
-			return s.projectSpriteOps().ExecuteSpritePoolScaleUpCommand(ctx, scope, command, change, change.Revision, validate)
+		ScaleUp: func(ctx context.Context, scope hubscope.NativeScope, command tracker.Mutation, change coordinator.SpriteChange, validate func(sprites.PoolSettings) error) error {
+			return s.projectSpriteOps().ExecuteSpritePoolScaleUpCommand(ctx, scope, command, change, change.Revision, validate, s.startSpritePoolForQueue)
 		},
 		RecheckMutation: s.RecheckProjectRecordMutation,
 		StartPool:       s.startSpritePoolForQueue,

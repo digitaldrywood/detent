@@ -22,6 +22,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
+	"github.com/digitaldrywood/detent/internal/hubserver/receiptstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/sprites"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
@@ -202,7 +203,7 @@ func (s *SpriteService) ExecuteSpritePoolSettingsCommand(ctx context.Context, sc
 		if err != nil {
 			return err
 		}
-		found, err := s.spritePoolCommandReceipt(ctx, scope, "set_sprite_pool", command.IdempotencyKey, hash)
+		_, found, err := s.spritePoolCommandReceipt(ctx, scope, "set_sprite_pool", command.IdempotencyKey, hash)
 		if err != nil || found {
 			return err
 		}
@@ -361,7 +362,7 @@ func (s *SpriteService) ExecuteSpritePoolSettingsCommand(ctx context.Context, sc
 		return err
 	}
 	if err != nil && keyed {
-		found, readErr := s.spritePoolCommandReceipt(ctx, scope, "set_sprite_pool", command.IdempotencyKey, hash)
+		_, found, readErr := s.spritePoolCommandReceipt(ctx, scope, "set_sprite_pool", command.IdempotencyKey, hash)
 		if readErr != nil {
 			return readErr
 		}
@@ -801,114 +802,169 @@ func (s *SpriteService) ReadSpritePoolSnapshot(ctx context.Context, scope hubsco
 	return view, row, nil
 }
 
-func (s *SpriteService) ExecuteSpritePoolScaleUpCommand(ctx context.Context, scope hubscope.NativeScope, command tracker.Mutation, input any, revision int64, validate func(sprites.PoolSettings) error) (bool, error) {
+func (s *SpriteService) ExecuteSpritePoolScaleUpCommand(ctx context.Context, scope hubscope.NativeScope, command tracker.Mutation, input any, revision int64, validate func(sprites.PoolSettings) error, dispatch func(context.Context, hubscope.NativeScope)) error {
 	scope.Project = ""
 	scope.RequireHostedAdmin = true
 	if s.deps.Repository == nil || s.deps.AccessRepository == nil {
-		return false, hubapi.NativeWorkItemStorageUnavailable()
+		return hubapi.NativeWorkItemStorageUnavailable()
 	}
 	if err := s.deps.Auth.RecheckProjectRecordMutation(ctx, scope); err != nil {
-		return false, err
+		return err
 	}
 	if strings.TrimSpace(command.IdempotencyKey) == "" || len(command.IdempotencyKey) > 128 {
-		return false, hubapi.NativePublicInvalid("An idempotency key of at most 128 bytes is required")
+		return hubapi.NativePublicInvalid("An idempotency key of at most 128 bytes is required")
 	}
 	hash, err := hubapi.CommandHash(input)
 	if err != nil {
-		return false, err
+		return err
 	}
-	found, err := s.spritePoolCommandReceipt(ctx, scope, "scale_up_sprite_pool", command.IdempotencyKey, hash)
-	if err != nil || found {
-		return found, err
-	}
-	current, _, err := s.readSpritePoolRecord(ctx, scope, false)
+	existing, found, err := s.spritePoolCommandReceipt(ctx, scope, "scale_up_sprite_pool", command.IdempotencyKey, hash)
 	if err != nil {
-		return false, err
+		return err
 	}
-	if current.Revision != revision {
-		return false, hubapi.NativeConflict(tracker.Revision(current.Revision))
+	if found && !existing.ResponsePending {
+		return nil
 	}
-	if validate != nil {
-		if err := validate(current.PoolSettings); err != nil {
-			return false, err
+	if !found {
+		current, _, err := s.readSpritePoolRecord(ctx, scope, false)
+		if err != nil {
+			return err
+		}
+		if current.Revision != revision {
+			return hubapi.NativeConflict(tracker.Revision(current.Revision))
+		}
+		if validate != nil {
+			if err := validate(current.PoolSettings); err != nil {
+				return err
+			}
+		}
+		var replay *eventstore.Receipt
+		err = s.deps.Repository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+			if err := w.LockAccessOrganization(ctx); err != nil {
+				return err
+			}
+			if err := s.deps.Auth.AuthorizeAccessScope(ctx, w, scope, true); err != nil {
+				return err
+			}
+			previous, err := w.Receipt(ctx, scope.Credential.ID, "scale_up_sprite_pool", command.IdempotencyKey)
+			if err == nil {
+				if previous.RequestHash != hash {
+					return hubapi.NativeConflict(0)
+				}
+				if !previous.ResponsePending {
+					replay = &previous
+				}
+				return nil
+			}
+			if !errors.Is(err, corestore.ErrNotFound) {
+				return err
+			}
+			owner, ok := w.(postgres.SpriteReader)
+			if !ok {
+				return hubapi.NativeWorkItemStorageUnavailable()
+			}
+			row, err := owner.SpritePool(ctx)
+			if err != nil {
+				return err
+			}
+			if row.Revision != revision {
+				return hubapi.NativeConflict(tracker.Revision(row.Revision))
+			}
+			if _, err := owner.SpritePoolAuthority(ctx, s.deps.Clock()); err != nil {
+				return err
+			}
+			receipts, ok := w.(receiptstore.Writer)
+			if !ok {
+				return hubapi.NativeWorkItemStorageUnavailable()
+			}
+			if scope.Credential.Hosted != nil {
+				audit := s.deps.Auth.ProjectRecordActor(scope).Audit
+				audit.Event, audit.Route, audit.Status = "action", "scale_up_sprite_pool", http.StatusOK
+				audit.RecordedAt = s.deps.Clock()
+				audit.RecordedAtNS = audit.RecordedAt.UnixNano()
+				if _, err := w.RecordAccessAudit(ctx, audit); err != nil {
+					return err
+				}
+			}
+			stored, _, err := receipts.ClaimReceipt(ctx, receiptstore.Record{
+				OrganizationID:  scope.Organization,
+				ActorID:         scope.Credential.ID,
+				Operation:       "scale_up_sprite_pool",
+				CommandKey:      command.IdempotencyKey,
+				RequestHash:     hash,
+				CreatedAt:       s.deps.Clock().UTC(),
+				ResponseClaimed: true,
+				ResponsePending: true,
+			})
+			if err != nil {
+				return err
+			}
+			if !stored.ResponsePending {
+				replay = &stored
+			}
+			return nil
+		})
+		if replay != nil && err == nil {
+			_, err = eventstore.NewContent(s.deps.Runtime.RunDetailStore()).Receipt(s.deps.Runtime.ContentContext(ctx), *replay)
+			return err
+		}
+		if err != nil {
+			checked, foundAfter, readErr := s.spritePoolCommandReceipt(ctx, scope, "scale_up_sprite_pool", command.IdempotencyKey, hash)
+			if readErr != nil {
+				return readErr
+			}
+			if !foundAfter {
+				return hubapi.ProjectRecordError(err)
+			}
+			if !checked.ResponsePending {
+				return nil
+			}
 		}
 	}
-	ctx = s.deps.Runtime.ContentContext(ctx)
-	receipt, err := eventstore.NewContent(s.deps.Runtime.RunDetailStore()).PrepareReceipt(ctx, eventstore.Receipt{
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if dispatch != nil {
+		dispatch(ctx, scope)
+	} else {
+		s.deps.Runtime.StartSpritePoolForQueue(ctx, scope)
+	}
+	completeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), hubapi.DefaultCleanupBudget)
+	defer cancel()
+	completeCtx = s.deps.Runtime.ContentContext(completeCtx)
+	receipt, err := eventstore.NewContent(s.deps.Runtime.RunDetailStore()).PrepareReceipt(completeCtx, eventstore.Receipt{
 		OrganizationID: scope.Organization,
 		ActorID:        scope.Credential.ID,
 		Operation:      "scale_up_sprite_pool",
 		CommandKey:     command.IdempotencyKey,
 		RequestHash:    hash,
+		CreatedAt:      s.deps.Clock().UTC(),
 	}, []byte("true"))
 	if err != nil {
-		return false, err
+		return err
 	}
-	var replay *eventstore.Receipt
-	err = s.deps.Repository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
-		if err := w.LockAccessOrganization(ctx); err != nil {
-			return err
-		}
-		if err := s.deps.Auth.AuthorizeAccessScope(ctx, w, scope, true); err != nil {
-			return err
-		}
-		previous, err := w.Receipt(ctx, scope.Credential.ID, "scale_up_sprite_pool", command.IdempotencyKey)
-		if err == nil {
-			if previous.RequestHash != hash {
-				return hubapi.NativeConflict(0)
-			}
-			replay = &previous
-			return nil
-		}
-		if !errors.Is(err, corestore.ErrNotFound) {
-			return err
-		}
-		owner, ok := w.(postgres.SpriteReader)
+	err = s.deps.Repository.WriteTenant(completeCtx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+		receipts, ok := w.(receiptstore.Writer)
 		if !ok {
 			return hubapi.NativeWorkItemStorageUnavailable()
 		}
-		row, err := owner.SpritePool(ctx)
-		if err != nil {
+		if err := w.LockArchiveAccounting(completeCtx); err != nil {
 			return err
 		}
-		if row.Revision != revision {
-			return hubapi.NativeConflict(tracker.Revision(row.Revision))
-		}
-		if _, err := owner.SpritePoolAuthority(ctx, s.deps.Clock()); err != nil {
-			return err
-		}
-		if err := w.LockArchiveAccounting(ctx); err != nil {
-			return err
-		}
-		if scope.Credential.Hosted != nil {
-			audit := s.deps.Auth.ProjectRecordActor(scope).Audit
-			audit.Event, audit.Route, audit.Status = "action", "scale_up_sprite_pool", http.StatusOK
-			audit.RecordedAt = s.deps.Clock()
-			audit.RecordedAtNS = audit.RecordedAt.UnixNano()
-			if _, err := w.RecordAccessAudit(ctx, audit); err != nil {
-				return err
-			}
-		}
-		_, err = w.PutReceipt(ctx, receipt)
+		_, err := receipts.CompleteReceipt(completeCtx, receipt)
 		return err
 	})
-	if replay != nil && err == nil {
-		_, err = eventstore.NewContent(s.deps.Runtime.RunDetailStore()).Receipt(ctx, *replay)
-		return true, err
-	}
 	if err != nil {
-		found, readErr := s.spritePoolCommandReceipt(ctx, scope, "scale_up_sprite_pool", command.IdempotencyKey, hash)
-		if readErr != nil {
-			return false, readErr
+		checked, foundAfter, readErr := s.spritePoolCommandReceipt(completeCtx, scope, "scale_up_sprite_pool", command.IdempotencyKey, hash)
+		if readErr == nil && foundAfter && !checked.ResponsePending {
+			return nil
 		}
-		if found {
-			return true, nil
-		}
+		return hubapi.ProjectRecordError(err)
 	}
-	return false, hubapi.ProjectRecordError(err)
+	return nil
 }
 
-func (s *SpriteService) spritePoolCommandReceipt(ctx context.Context, scope hubscope.NativeScope, operation, key, hash string) (bool, error) {
+func (s *SpriteService) spritePoolCommandReceipt(ctx context.Context, scope hubscope.NativeScope, operation, key, hash string) (eventstore.Receipt, bool, error) {
 	var receipt eventstore.Receipt
 	found := false
 	err := s.deps.Repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
@@ -924,13 +980,17 @@ func (s *SpriteService) spritePoolCommandReceipt(ctx context.Context, scope hubs
 		return err
 	})
 	if err != nil || !found {
-		return found, err
+		return eventstore.Receipt{}, found, err
 	}
 	if receipt.RequestHash != hash {
-		return false, hubapi.NativeConflict(0)
+		return eventstore.Receipt{}, false, hubapi.NativeConflict(0)
 	}
-	_, err = eventstore.NewContent(s.deps.Runtime.RunDetailStore()).Receipt(ctx, receipt)
-	return true, err
+	if !receipt.ResponsePending && !receipt.ResponseClaimed {
+		if _, err = eventstore.NewContent(s.deps.Runtime.RunDetailStore()).Receipt(s.deps.Runtime.ContentContext(ctx), receipt); err != nil {
+			return eventstore.Receipt{}, false, err
+		}
+	}
+	return receipt, true, nil
 }
 
 func (s *SpriteService) SpritePoolRecordAuthority(ctx context.Context, scope hubscope.NativeScope, revision *int64) (string, error) {

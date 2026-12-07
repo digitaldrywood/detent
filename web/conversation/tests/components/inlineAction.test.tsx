@@ -62,17 +62,69 @@ it.each(["edit_item", "update_project_integration", "approve_project_policy", "a
   expect(submit).toHaveBeenCalledTimes(1);
 });
 
-it.each([
-  { status: 409, message: "Project configuration changed; request a fresh proposal" },
-  { status: 403, message: "Project-management access is required" },
-])("shows the workflow refusal for HTTP $status", async ({ status, message }) => {
-  const submit = vi.fn().mockResolvedValue({ ok: false, status, json: async () => ({ message }) });
+it("shows the workflow refusal for HTTP 409", async () => {
+  const message = "Project configuration changed; request a fresh proposal";
+  const submit = vi.fn().mockResolvedValue({ ok: false, status: 409, json: async () => ({ message }) });
   vi.stubGlobal("fetch", submit);
   render(<InlineActionCard proposal={{ action: { kind: "approve_project_policy", request_id: "workflow", project_id: "prj_test" }, conversation_id: "conv_test" }} text="github_pull_request: false → true" />);
   expect(submit).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button", { name: "Approve" }));
-  expect((await screen.findByRole("alert")).textContent).toBe(`${message} (${status}).`);
+  expect((await screen.findByRole("alert")).textContent).toBe(`${message} (409).`);
   expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
+});
+
+it("keeps HTTP 403 refusal aligned with a reloaded second client when no Hub decision was recorded", async () => {
+  const message = "Project-management access is required";
+  const proposal = { id: "workflow_403", request_id: "workflow_403", kind: "approve_project_policy", project_id: "prj_test" };
+  const proposalMessage = assistantMessage({
+    id: "msg_prop_403",
+    seq: 1,
+    turn_id: "turn_1",
+    kind: "status",
+    text: "github_pull_request: false → true",
+    data: { operator_action: { action: proposal, conversation_id: "conv_test" } },
+  });
+  const submit = vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+    if (init?.method === "POST" && url === "/api/v2/projects/prj_test/conversations/conv_test/actions") {
+      return Promise.resolve({ ok: false, status: 403, json: async () => ({ message }) });
+    }
+    if (init?.method === "GET" && url === "/api/v2/projects/prj_test/conversations/conv_test") {
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({ messages: [proposalMessage] }) });
+    }
+    throw new Error(`unexpected fetch ${init?.method ?? "GET"} ${url}`);
+  });
+  vi.stubGlobal("fetch", submit);
+
+  render(
+    <div data-testid="client-1">
+      <Timeline detail={detail({ messages: [proposalMessage] })} onLoadOlder={vi.fn()} onRetry={vi.fn()} onDismiss={vi.fn()} />
+    </div>,
+  );
+  const card1 = within(screen.getByTestId("client-1")).getByTestId("operator-action-card");
+  expect(submit).not.toHaveBeenCalled();
+  fireEvent.click(within(card1).getByRole("button", { name: "Approve" }));
+  expect((await within(card1).findByRole("alert")).textContent).toBe(`${message} (403).`);
+  expect(within(card1).queryByText("Change failed. Request a fresh proposal.")).toBeNull();
+  expect(within(card1).queryByRole("status")).toBeNull();
+  expect(within(card1).getByRole("button", { name: "Approve" })).toBeTruthy();
+  expect(within(card1).getByRole("button", { name: "Cancel" })).toBeTruthy();
+
+  localStorage.clear();
+  const client2SnapshotResponse = await fetch("/api/v2/projects/prj_test/conversations/conv_test", {
+    method: "GET",
+    credentials: "same-origin",
+  });
+  const client2Snapshot = await client2SnapshotResponse.json() as { messages: (typeof proposalMessage)[] };
+  render(
+    <div data-testid="client-2">
+      <Timeline detail={detail({ messages: client2Snapshot.messages })} onLoadOlder={vi.fn()} onRetry={vi.fn()} onDismiss={vi.fn()} />
+    </div>,
+  );
+  const card2 = within(screen.getByTestId("client-2")).getByTestId("operator-action-card");
+  expect(within(card2).queryByText("Change failed. Request a fresh proposal.")).toBeNull();
+  expect(within(card2).queryByRole("status")).toBeNull();
+  expect(within(card2).getByRole("button", { name: "Approve" })).toBeTruthy();
+  expect(within(card2).getByRole("button", { name: "Cancel" })).toBeTruthy();
 });
 
 it("shows an error and does not mark cancelled when Hub cancellation fails", async () => {
@@ -415,21 +467,38 @@ it.each([
     name: "still open on Hub (manual Check status)",
     click: "Approve" as const,
     hubCommitted: false,
+    deliverPendingClaim: false,
     trigger: "button" as const,
   },
   {
     name: "still open on Hub (browser online event)",
     click: "Cancel" as const,
     hubCommitted: false,
+    deliverPendingClaim: false,
     trigger: "online" as const,
   },
   {
     name: "committed on Hub before disconnect",
     click: "Approve" as const,
     hubCommitted: true,
+    deliverPendingClaim: false,
     trigger: "button" as const,
   },
-])("keeps request error separate from durable decision when both POST and GET fail, then reconciles both clients when connectivity returns ($name)", async ({ click, hubCommitted, trigger }) => {
+  {
+    name: "committed on Hub after pending claim delivered (manual Check status)",
+    click: "Approve" as const,
+    hubCommitted: true,
+    deliverPendingClaim: true,
+    trigger: "button" as const,
+  },
+  {
+    name: "committed on Hub after pending claim delivered (browser online event)",
+    click: "Approve" as const,
+    hubCommitted: true,
+    deliverPendingClaim: true,
+    trigger: "online" as const,
+  },
+])("keeps request error separate from durable decision when both POST and GET fail, then reconciles both clients when connectivity returns ($name)", async ({ click, hubCommitted, deliverPendingClaim, trigger }) => {
   const proposal = { id: "req_double_fail", request_id: "req_double_fail", kind: "edit_item", project_id: "prj_test", title: "Edit issue" };
   const proposalMessage = assistantMessage({
     id: "msg_prop_double_fail",
@@ -438,6 +507,14 @@ it.each([
     kind: "status",
     text: "Edit issue proposal",
     data: { operator_action: { action: proposal, conversation_id: "conv_test" } },
+  });
+  const pendingMessage = assistantMessage({
+    id: "msg_pending_double_fail",
+    seq: 2,
+    kind: "status",
+    delivery: "sending",
+    text: "Edit issue: pending.",
+    data: { operator_action_result: "req_double_fail", operator_action_status: "pending" },
   });
   const committedMessage = assistantMessage({
     id: "msg_res_double_fail",
@@ -452,11 +529,15 @@ it.each([
   let postCount = 0;
   let getCount = 0;
   let hubMessages = [proposalMessage];
+  let deliverPending: (() => void) | undefined;
   const fetchMock = vi.fn().mockImplementation((url: string, init?: RequestInit) => {
     if (init?.method === "POST" && url === "/api/v2/projects/prj_test/conversations/conv_test/actions") {
       postCount++;
       if (hubCommitted) {
         hubMessages = [proposalMessage, committedMessage];
+      }
+      if (deliverPendingClaim) {
+        deliverPending?.();
       }
       return Promise.reject(new Error("network unreachable"));
     }
@@ -476,11 +557,18 @@ it.each([
   });
   vi.stubGlobal("fetch", fetchMock);
 
-  render(
+  const client1 = render(
     <div data-testid="client-1">
       <Timeline detail={detail({ messages: [proposalMessage] })} onLoadOlder={vi.fn()} onRetry={vi.fn()} onDismiss={vi.fn()} />
     </div>,
   );
+  deliverPending = () => {
+    client1.rerender(
+      <div data-testid="client-1">
+        <Timeline detail={detail({ messages: [proposalMessage, pendingMessage] })} onLoadOlder={vi.fn()} onRetry={vi.fn()} onDismiss={vi.fn()} />
+      </div>,
+    );
+  };
   const card1 = within(screen.getByTestId("client-1")).getByTestId("operator-action-card");
   fireEvent.click(within(card1).getByRole("button", { name: click }));
 

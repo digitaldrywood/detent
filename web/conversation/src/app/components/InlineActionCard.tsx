@@ -95,7 +95,9 @@ export function InlineActionCard({ proposal, text, durableStatus }: {
     ? resolvedDurable
     : isTerminalDurableStatus(reconciledDurable)
       ? reconciledDurable
-      : resolvedDurable ?? reconciledDurable ?? localStatus;
+      : localStatus === "uncertain" || localStatus === "checking" || localStatus === "completed" || localStatus === "cancelled"
+        ? localStatus
+        : resolvedDurable ?? reconciledDurable ?? localStatus;
   const refreshStatus = React.useCallback(async () => {
     if (submitting.current || status !== "uncertain") return;
     submitting.current = true;
@@ -197,7 +199,7 @@ export function InlineActionCard({ proposal, text, durableStatus }: {
         return;
       }
       setError(failureMessage);
-      setLocalStatus("failed");
+      setLocalStatus("proposed");
     } finally {
       if (abortRef.current === controller) {
         submitting.current = false;

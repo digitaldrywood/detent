@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/chat"
 	convpkg "github.com/digitaldrywood/detent/internal/conversation"
@@ -19,9 +20,14 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/conversations"
 	"github.com/digitaldrywood/detent/internal/hubserver/coordinator"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/integration/hubfixture"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
+	"github.com/digitaldrywood/detent/internal/hubserver/projectops"
+	"github.com/digitaldrywood/detent/internal/hubserver/receiptstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 type interruptibleDetails struct {
@@ -601,5 +607,250 @@ func TestConversationScaleUpSpritePoolInterruptedRecovery(t *testing.T) {
 	}
 	if got := lifecycleRequests.Load(); got != 1 {
 		t.Fatalf("lifecycle requests after scale_up_sprite_pool recovery = %d, want 1", got)
+	}
+}
+
+type scaleUpClaimBoundaryRepo struct {
+	tenantstore.Repository
+	onClaimCommit func() error
+}
+
+func (r *scaleUpClaimBoundaryRepo) ReadTenantSnapshot(ctx context.Context, organization tracker.OrganizationID, workload corestore.Workload, read func(tenantstore.Reader) error) error {
+	return r.Repository.(tenantstore.SnapshotRepository).ReadTenantSnapshot(ctx, organization, workload, read)
+}
+
+func (r *scaleUpClaimBoundaryRepo) WriteTenant(ctx context.Context, organization tracker.OrganizationID, workload corestore.Workload, write func(tenantstore.Writer) error) error {
+	claimed := false
+	err := r.Repository.WriteTenant(ctx, organization, workload, func(w tenantstore.Writer) error {
+		sprites, okSprites := w.(postgres.SpriteReader)
+		receipts, okReceipts := w.(receiptstore.Writer)
+		if !okSprites || !okReceipts {
+			return write(w)
+		}
+		return write(scaleUpClaimBoundaryWriter{
+			Writer:       w,
+			SpriteReader: sprites,
+			receipts:     receipts,
+			claimed:      &claimed,
+		})
+	})
+	if err == nil && claimed && r.onClaimCommit != nil {
+		return r.onClaimCommit()
+	}
+	return err
+}
+
+type scaleUpClaimBoundaryWriter struct {
+	tenantstore.Writer
+	postgres.SpriteReader
+	receipts receiptstore.Writer
+	claimed  *bool
+}
+
+func (w scaleUpClaimBoundaryWriter) ClaimReceipt(ctx context.Context, record receiptstore.Record) (receiptstore.Record, bool, error) {
+	stored, ok, err := w.receipts.ClaimReceipt(ctx, record)
+	if err == nil && ok && record.Operation == "scale_up_sprite_pool" {
+		*w.claimed = true
+	}
+	return stored, ok, err
+}
+
+func (w scaleUpClaimBoundaryWriter) CompleteReceipt(ctx context.Context, record receiptstore.Record) (receiptstore.Record, error) {
+	return w.receipts.CompleteReceipt(ctx, record)
+}
+
+func (w scaleUpClaimBoundaryWriter) AbandonReceipt(ctx context.Context, actor, operation, key, hash string) error {
+	return w.receipts.AbandonReceipt(ctx, actor, operation, key, hash)
+}
+
+func TestScaleUpSpritePoolCommitDispatchBoundary(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name      string
+		uncertain bool
+	}{
+		{name: "uncertain_claim_commit_error", uncertain: true},
+		{name: "interrupted_between_claim_commit_and_dispatch", uncertain: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h, project, _ := hubfixture.OpenHostedSecurity(t, func(cfg *hubfixture.Config) {
+				cfg.Version = "v0.117.99"
+				cfg.Hosted.PublicURL = "https://hub.example.test"
+				cfg.Conversation = &hubserver.ConversationConfig{
+					Enabled:         true,
+					Workspace:       t.TempDir(),
+					ArchiveContents: &contents{objects: map[string][]byte{}},
+				}
+				cfg.SpritesHTTPClient = &http.Client{
+					Transport: spriteLifecycleTransport(func(*http.Request) (*http.Response, error) {
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Body:       io.NopCloser(strings.NewReader(`{"sprites":[]}`)),
+							Header:     make(http.Header),
+						}, nil
+					}),
+				}
+			})
+			owner := h.User(t, "owner", "owner", "owner@example.test", "", "")
+
+			orgBase := hubfixture.OrganizationBase(h.Primary)
+			hubfixture.RequireStatus(t, h.Request(t, owner, http.MethodPut, orgBase+"/secrets/fly_sprites_token", map[string]any{
+				"idempotency_key": "scale-up-boundary-secret",
+				"token":           "detent-test/org/tok/SPRITES-SECRET",
+			}), http.StatusOK)
+
+			var actorID, membershipID, credHash string
+			if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+				member, err := w.AccessMember(t.Context(), owner.Identity.Subject)
+				if err != nil {
+					return err
+				}
+				cred, err := w.AccessCredential(t.Context(), member.PrincipalID)
+				if err != nil {
+					return err
+				}
+				actorID = member.PrincipalID
+				membershipID = member.MembershipID
+				credHash = cred.Hash
+				spriteWriter, ok := w.(postgres.SpriteWriter)
+				if !ok {
+					return errors.New("tenant writer does not implement SpriteWriter")
+				}
+				_, err = spriteWriter.PutSpritePool(t.Context(), postgres.SpritePool{
+					OrganizationID: h.Primary,
+					MinRunners:     1,
+					MaxRunners:     1,
+					IdleSeconds:    300,
+					IsolationTier:  "native-trusted",
+					PlacementMode:  "blended",
+					ConfiguredBy:   member.PrincipalID,
+				}, 0)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			var dispatches atomic.Int32
+			var injected atomic.Bool
+			reqCtx, cancelReq := context.WithCancel(t.Context())
+			defer cancelReq()
+
+			wrappedRepo := &scaleUpClaimBoundaryRepo{
+				Repository: h.Repository,
+				onClaimCommit: func() error {
+					if !injected.CompareAndSwap(false, true) {
+						return nil
+					}
+					if tc.uncertain {
+						return errors.New("simulated uncertain claim commit error")
+					}
+					cancelReq()
+					return nil
+				},
+			}
+			ops := projectops.NewSprites(projectops.SpriteDeps{
+				Repository:       wrappedRepo,
+				AccessRepository: h.Repository,
+				Clock:            h.Config.Clock,
+				Logger:           h.Config.Logger,
+				Version:          h.Config.Version,
+				HostedEnabled:    true,
+				HostedPublicURL:  h.Config.Hosted.PublicURL,
+				SecretKeys:       h.Config.SecretKeys,
+				API:              h.Service,
+				Auth:             h.Service,
+				Secrets:          h.Service,
+				Budget:           h.Service,
+				Placement:        h.Service,
+				Runtime:          h.Service,
+			})
+			scope := hubscope.NativeScope{
+				Organization:       h.Primary,
+				Project:            project,
+				RequireHostedAdmin: true,
+				Credential: hubapi.APICredential{
+					ID:               actorID,
+					Hash:             credHash,
+					Scope:            hubapi.APIScopeAdmin,
+					SessionHash:      apikey.HashToken(owner.Token),
+					Hosted:           owner.Identity.Hosted,
+					HostedRole:       "owner",
+					HostedMembership: membershipID,
+					HostedPrincipal:  actorID,
+				},
+			}
+			key := "req_scale_up_" + tc.name
+			command := tracker.Mutation{IdempotencyKey: key}
+			input := coordinator.SpriteChange{Revision: 1}
+			dispatch := func(context.Context, hubscope.NativeScope) {
+				dispatches.Add(1)
+			}
+
+			if tc.uncertain {
+				if err := ops.ExecuteSpritePoolScaleUpCommand(reqCtx, scope, command, input, 1, nil, dispatch); err != nil {
+					t.Fatalf("ExecuteSpritePoolScaleUpCommand with uncertain claim commit failed: %v", err)
+				}
+				if !injected.Load() {
+					t.Fatal("expected uncertain claim commit hook to trigger")
+				}
+				if got := dispatches.Load(); got != 1 {
+					t.Fatalf("dispatches after uncertain claim commit = %d, want 1", got)
+				}
+			} else {
+				err := ops.ExecuteSpritePoolScaleUpCommand(reqCtx, scope, command, input, 1, nil, dispatch)
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("ExecuteSpritePoolScaleUpCommand interrupted before dispatch = %v, want context.Canceled", err)
+				}
+				if !injected.Load() {
+					t.Fatal("expected pre-dispatch interruption hook to trigger")
+				}
+				if got := dispatches.Load(); got != 0 {
+					t.Fatalf("dispatches before recovery = %d, want 0", got)
+				}
+				// Verify receipt is durably pending (not falsely completed).
+				if err := h.Repository.ReadTenant(t.Context(), h.Primary, corestore.Serving, func(r tenantstore.Reader) error {
+					rec, err := r.Receipt(t.Context(), actorID, "scale_up_sprite_pool", key)
+					if err != nil {
+						return err
+					}
+					if !rec.ResponseClaimed || !rec.ResponsePending {
+						t.Fatalf("expected pending receipt before dispatch, got claimed=%v pending=%v", rec.ResponseClaimed, rec.ResponsePending)
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+
+				// Recover on a live context (simulating restart / retry after commit-dispatch interruption).
+				if err := ops.ExecuteSpritePoolScaleUpCommand(t.Context(), scope, command, input, 1, nil, dispatch); err != nil {
+					t.Fatalf("recovery ExecuteSpritePoolScaleUpCommand failed: %v", err)
+				}
+				if got := dispatches.Load(); got != 1 {
+					t.Fatalf("dispatches after recovery = %d, want 1", got)
+				}
+			}
+
+			// Verify receipt is now durably completed and replay does not dispatch a second time.
+			if err := h.Repository.ReadTenant(t.Context(), h.Primary, corestore.Serving, func(r tenantstore.Reader) error {
+				rec, err := r.Receipt(t.Context(), actorID, "scale_up_sprite_pool", key)
+				if err != nil {
+					return err
+				}
+				if rec.ResponseClaimed || rec.ResponsePending {
+					t.Fatalf("expected completed receipt after dispatch, got claimed=%v pending=%v", rec.ResponseClaimed, rec.ResponsePending)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := ops.ExecuteSpritePoolScaleUpCommand(t.Context(), scope, command, input, 1, nil, dispatch); err != nil {
+				t.Fatalf("replay ExecuteSpritePoolScaleUpCommand failed: %v", err)
+			}
+			if got := dispatches.Load(); got != 1 {
+				t.Fatalf("dispatches after replay = %d, want 1", got)
+			}
+		})
 	}
 }
