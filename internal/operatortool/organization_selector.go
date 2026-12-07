@@ -17,8 +17,10 @@ func WithOrganizationSelector(definition Definition) (Definition, error) {
 		return Definition{}, ErrInvalidArguments
 	}
 	var properties map[string]json.RawMessage
-	if err := json.Unmarshal(schema["properties"], &properties); err != nil {
-		return Definition{}, err
+	if len(schema["properties"]) > 0 {
+		if err := json.Unmarshal(schema["properties"], &properties); err != nil {
+			return Definition{}, err
+		}
 	}
 	if properties == nil {
 		properties = map[string]json.RawMessage{}
@@ -41,6 +43,9 @@ func WithOrganizationSelector(definition Definition) (Definition, error) {
 	schema["required"], err = json.Marshal(required)
 	if err != nil {
 		return Definition{}, err
+	}
+	if definition.Name == OrganizationSession {
+		definition.Description += " Stateless: each subsequent organization-scoped tool call still requires organization_id."
 	}
 	definition.InputSchema, err = json.Marshal(schema)
 	return definition, err
