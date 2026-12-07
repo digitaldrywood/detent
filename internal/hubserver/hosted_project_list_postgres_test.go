@@ -179,7 +179,7 @@ func TestPostgresHostedProjectListingUsesCurrentAccess(t *testing.T) {
 	projects := map[string]string{}
 	for _, project := range result {
 		projects[project.ID] = project.Name
-		if project.Onboarding.Ready != (project.ID == "prj_first") || len(project.Onboarding.Steps) != 4 {
+		if project.Onboarding.Ready != (project.ID == "prj_first") || len(project.Onboarding.Steps) != 3 {
 			t.Fatalf("project readiness omitted real runners/checks/policy selection: %+v", project)
 		}
 
