@@ -199,17 +199,19 @@ func requestRuntimeUpdateRestart(ctx context.Context, controller *ShutdownContro
 		}
 		return accepted, err
 	}
-	if reserveIdle == nil {
-		return false, nil
+	if reserveIdle != nil {
+		release, idle := reserveIdle(ctx)
+		if idle {
+			if release != nil {
+				defer release()
+			}
+			return controller.executeUpdateRestart(ctx, func(ctx context.Context) error { return restart.execute(ctx, binary) }, nil)
+		}
+		if release != nil {
+			release()
+		}
 	}
-	release, idle := reserveIdle(ctx)
-	if release != nil {
-		defer release()
-	}
-	if !idle {
-		return false, nil
-	}
-	return controller.executeUpdateRestart(ctx, func(ctx context.Context) error { return restart.execute(ctx, binary) }, nil)
+	return requestUpdateRestart(controller, restart, binary), nil
 }
 
 func runtimeUpdateIdle(ctx context.Context, registry *project.Registry) bool {
@@ -363,6 +365,7 @@ func requestUpdateRestart(controller *ShutdownController, restart *RestartReques
 	return controller.RequestDrainIfIdle(func() {
 		restart.set(binary)
 		controller.updateRestart.Store(true)
+		controller.clearUpdateRestart = func() { restart.set("") }
 	})
 }
 

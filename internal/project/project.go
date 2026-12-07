@@ -152,6 +152,7 @@ type Dependencies struct {
 	GitHubToken               string
 	RefreshGitHubToken        func(context.Context) (string, error)
 	CheckWorkerLoop           func(context.Context) error
+	CheckWorkerBeginDrain     func()
 }
 
 type Project struct {
@@ -172,6 +173,7 @@ type Project struct {
 	scheduler                 scheduler.Scheduler
 	schedulerFactory          schedulerFactory
 	checkWorkerLoop           func(context.Context) error
+	checkWorkerBeginDrain     func()
 	events                    *hub.Hub[Event]
 	logger                    *slog.Logger
 	watcher                   WorkflowWatcherFactory
@@ -344,6 +346,7 @@ func NewContext(ctx context.Context, cfg Config, deps Dependencies) (*Project, e
 		workflowActiveHours:       workflowActiveHours,
 		githubToken:               strings.TrimSpace(deps.GitHubToken),
 		checkWorkerLoop:           deps.CheckWorkerLoop,
+		checkWorkerBeginDrain:     deps.CheckWorkerBeginDrain,
 		connector:                 projectConnector,
 		connectorFactory:          connectorFactory,
 		orchestrator:              orch,
@@ -753,6 +756,39 @@ func (p *Project) provision(ctx context.Context) error {
 		return fmt.Errorf("provision project connector: %w", err)
 	}
 	return nil
+}
+
+func (p *Project) HasCheckWorker() bool {
+	return p != nil && p.checkWorkerLoop != nil
+}
+
+func (p *Project) BeginCheckWorkerDrain() {
+	if p == nil || p.checkWorkerBeginDrain == nil {
+		return
+	}
+	p.checkWorkerBeginDrain()
+}
+
+func (p *Project) DrainCheckWorker(ctx context.Context) error {
+	if p == nil || p.checkWorkerLoop == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	p.BeginCheckWorkerDrain()
+	p.mu.Lock()
+	done := p.done
+	p.mu.Unlock()
+	if done == nil {
+		return nil
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (p *Project) Stop(ctx context.Context) error {
