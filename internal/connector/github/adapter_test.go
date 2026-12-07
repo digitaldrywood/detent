@@ -23,7 +23,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/connector"
 )
 
-func TestPullRequestCodexReviewStateFromReviewsUsesExplicitBodySeverity(t *testing.T) {
+func TestPullRequestCodexReviewStateFromReviewsUsesAPIState(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
@@ -39,16 +39,16 @@ func TestPullRequestCodexReviewStateFromReviewsUsesExplicitBodySeverity(t *testi
 			want: "APPROVED",
 		},
 		{
-			name: "approved bracket p1 escalates",
+			name: "approved bracket p1 remains approved",
 			body: "[P1] Missing acceptance coverage.",
 			api:  "APPROVED",
-			want: "P1",
+			want: "APPROVED",
 		},
 		{
-			name: "commented line anchored p2 escalates",
+			name: "commented line anchored p2 remains commented",
 			body: "P2: Minor follow-up.",
 			api:  "COMMENTED",
-			want: "P2",
+			want: "COMMENTED",
 		},
 		{
 			name: "mid sentence p1 remains api state",
@@ -80,12 +80,12 @@ func TestPullRequestCodexReviewStateInputsFromReviews(t *testing.T) {
 		Body:  "[P1] Missing acceptance coverage.",
 		State: "APPROVED",
 	}})
-	if apiState != "APPROVED" || bodySeverity != "P1" {
-		t.Fatalf("state inputs = API %q body %q, want APPROVED/P1", apiState, bodySeverity)
+	if apiState != "APPROVED" || bodySeverity != "" {
+		t.Fatalf("state inputs = API %q body %q, want APPROVED/empty", apiState, bodySeverity)
 	}
 }
 
-func TestPullRequestCodexReviewFindingsUseExplicitBodySeverity(t *testing.T) {
+func TestPullRequestCodexReviewFindingsIgnoreMarkdownSeverity(t *testing.T) {
 	t.Parallel()
 
 	pullRequest := pullRequestNode{
@@ -102,8 +102,8 @@ func TestPullRequestCodexReviewFindingsUseExplicitBodySeverity(t *testing.T) {
 	}
 
 	got := pullRequestCodexReviewFindings(pullRequest)
-	if len(got) != 1 || got[0].Body != "[P1] Missing acceptance coverage." || got[0].URL != "https://github.test/review/finding" {
-		t.Fatalf("pullRequestCodexReviewFindings() = %#v, want only explicit P1 finding", got)
+	if len(got) != 0 {
+		t.Fatalf("pullRequestCodexReviewFindings() = %#v, want empty", got)
 	}
 }
 
@@ -168,9 +168,6 @@ func TestConnectorFetchPullRequestReviewsUsesTrustedCurrentHeadSummary(t *testin
 	if got := reviews.CurrentHead[0].Source; got != connector.PullRequestReviewSourceSummaryComment {
 		t.Fatalf("current-head source = %q, want %q", got, connector.PullRequestReviewSourceSummaryComment)
 	}
-	if got := reviewBodySeverity(reviews.CurrentHead[0].Body); got != "" {
-		t.Fatalf("current-head severity = %q, want clean", got)
-	}
 	wantSubmittedAt := time.Date(2026, 9, 2, 22, 35, 58, 561318000, time.UTC)
 	if got := reviews.CurrentHead[0].SubmittedAt; got == nil || !got.Equal(wantSubmittedAt) {
 		t.Fatalf("current-head submitted at = %v, want %v", got, wantSubmittedAt)
@@ -178,8 +175,8 @@ func TestConnectorFetchPullRequestReviewsUsesTrustedCurrentHeadSummary(t *testin
 	if len(reviews.Latest) != 1 || reviews.Latest[0].CommitID != "f236cc46fbb1a0e6821f16001e97ce07e0d483cd" {
 		t.Fatalf("Latest = %#v, want prior-head formal review preserved", reviews.Latest)
 	}
-	if got := pullRequestCodexReviewStateFromReviews(reviews.Latest); got != "P1" {
-		t.Fatalf("latest formal state = %q, want stale P1 to remain observable", got)
+	if got := pullRequestCodexReviewStateFromReviews(reviews.Latest); got != "COMMENTED" {
+		t.Fatalf("latest formal state = %q, want COMMENTED", got)
 	}
 }
 
