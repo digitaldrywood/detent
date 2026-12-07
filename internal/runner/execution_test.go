@@ -563,7 +563,11 @@ func TestNativeRetryResumesPersistedSessionAfterRunnerRestart(t *testing.T) {
 			if test.conversationEffort != "" {
 				wantEffort = test.conversationEffort
 			}
-			if !errors.Is(err, providerErr) || agent.calls != 1 || agent.request.Resume != wantResume || agent.verifiedResume != resume || agent.request.Model != wantModel || agent.request.ReasoningEffort != wantEffort {
+			wantVerified := wantResume
+			if test.rebase && test.status == "cancelled" {
+				wantVerified = resume
+			}
+			if !errors.Is(err, providerErr) || agent.calls != 1 || agent.request.Resume != wantResume || agent.verifiedResume != wantVerified || agent.request.Model != wantModel || agent.request.ReasoningEffort != wantEffort {
 				t.Fatalf("restart lost persisted provider session: error=%v calls=%d model=%q effort=%q resume=%+v verified=%+v", err, agent.calls, agent.request.Model, agent.request.ReasoningEffort, agent.request.Resume, agent.verifiedResume)
 			}
 			wantIdentity := tracker.NativeExecutionIdentity{Role: role, Backend: "codex", Model: wantModel, ReasoningEffort: wantEffort}
@@ -3565,4 +3569,8 @@ func TestRunnerWorkerGitHubBridgeWiring(t *testing.T) {
 			t.Fatalf("logs = %q, want containing %q", output, want)
 		}
 	}
+}
+
+func emptyProcessSource(context.Context, string) ([]int, error) {
+	return nil, nil
 }

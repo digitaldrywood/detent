@@ -28,11 +28,6 @@ type nativeCurrentClaimRunner struct {
 	checked bool
 }
 
-func (r *nativeCurrentClaimRunner) CheckProgress(context.Context, runner.RunRequest, progresscheck.Request) (progresscheck.Decision, error) {
-	r.checked = true
-	return progresscheck.Decision{}, errors.New("pre-dispatch progress should not run")
-}
-
 func (r *nativeCurrentClaimRunner) Run(ctx context.Context, req runner.RunRequest) (runner.RunResult, error) {
 	err := req.Execution.Start(ctx, tracker.NativeExecutionIdentity{Role: runner.RoleCode, Backend: "codex", Model: "test"})
 	r.started <- NativeCompletionRun{Request: req, Err: err}

@@ -139,37 +139,6 @@ func DeliverableCommandErrors(err error) ([]*DeliverableCommandError, bool) {
 	return result, visit(err)
 }
 
-func DeliverableRecoveryPrompt(branch string, repository string, deliverableErr *DeliverableCommandError) string {
-	branch = strings.TrimSpace(branch)
-	repository = strings.TrimSpace(repository)
-	operation := "pull request creation"
-	arguments := "{}"
-	if deliverableErr != nil {
-		if value := strings.TrimSpace(deliverableErr.Operation); value != "" {
-			operation = value
-		}
-		if value := strings.TrimSpace(deliverableErr.Arguments); value != "" {
-			arguments = value
-		}
-	}
-	var prompt strings.Builder
-	prompt.WriteString("The implementation is complete and the branch is already pushed. Recover only the pull request deliverable.\n\n")
-	prompt.WriteString("Search first for an existing open pull request whose head branch is exactly `")
-	prompt.WriteString(branch)
-	prompt.WriteString("`")
-	if repository != "" {
-		prompt.WriteString(" in `")
-		prompt.WriteString(repository)
-		prompt.WriteString("`")
-	}
-	prompt.WriteString(". Adopt it only after a tool result explicitly reports that exact head branch; if a search result omits the head, inspect the pull request before adopting it. If no exact-head pull request exists, retry `")
-	prompt.WriteString(operation)
-	prompt.WriteString("` with these attempted arguments:\n\n")
-	prompt.WriteString(arguments)
-	prompt.WriteString("\n\nDo not edit files, change commits, push the branch, rerun implementation, or perform unrelated work.")
-	return prompt.String()
-}
-
 type deliverableToolInvocation struct {
 	class          string
 	command        string

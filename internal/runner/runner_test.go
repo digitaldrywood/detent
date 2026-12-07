@@ -1907,7 +1907,7 @@ func TestRunnerValidateRejectsReviewWorkspaceMutation(t *testing.T) {
 		{name: "changed head before cleanup", heads: []string{"head", "other", "head"}},
 		{name: "dirty tree after successful review", heads: []string{"head", "head", "head"}, verifyErrAt: 2},
 		{name: "dirty tree with turn error", heads: []string{"head", "head", "head"}, verifyErrAt: 2, turnErr: errors.New("turn failed")},
-		{name: "changed head after cleanup with turn error", heads: []string{"head", "head", "other"}, turnErr: errors.New("turn failed")},
+		{name: "changed head after cleanup with turn error", heads: []string{"head", "other"}, turnErr: errors.New("turn failed")},
 		{name: "garbage output", heads: []string{"head", "head", "head"}, output: "not a verdict"},
 		{name: "malformed output", heads: []string{"head", "head", "head"}, output: `{broken} {"verdict":"pass","score":1}`},
 	} {
@@ -2772,15 +2772,6 @@ func (b *fakeResidualWorkspaceBackend) ReconcileResiduals(ctx context.Context, a
 	return b.result, b.err
 }
 
-type fakeDeliverableWorkspaceBackend struct {
-	*fakeWorkspaceBackend
-	deliverableState workspace.DeliverableState
-}
-
-func (b *fakeDeliverableWorkspaceBackend) DeliverableState(context.Context, workspace.Info, workspace.Issue) (workspace.DeliverableState, error) {
-	return b.deliverableState, nil
-}
-
 func (b *fakeWorkspaceBackend) RecoveryState(context.Context, workspace.Info, workspace.Issue) (workspace.RecoveryState, error) {
 	if b.recoveryErr != nil {
 		return workspace.RecoveryState{}, b.recoveryErr
@@ -2913,13 +2904,6 @@ type toolUpdateAgentBackend struct {
 	updates []AgentUpdate
 }
 
-type deliverableRecoveryAgentBackend struct {
-	turns        [][]AgentUpdate
-	errors       []error
-	requests     []AgentTurnRequest
-	failureCalls int
-}
-
 type scratchWritingAgentBackend struct {
 	runErr        error
 	tempDir       string
@@ -2991,33 +2975,6 @@ func (b *toolUpdateAgentBackend) RunTurn(_ context.Context, _ AgentTurnRequest, 
 		}
 	}
 	return AgentTurnResult{ThreadID: "thread-1211", TurnID: "turn-1211", SessionID: "thread-1211-turn-1211"}, nil
-}
-
-func (b *deliverableRecoveryAgentBackend) RunTurn(_ context.Context, req AgentTurnRequest, onUpdate AgentUpdateHandler) (AgentTurnResult, error) {
-	if strings.HasPrefix(req.Prompt, progresscheck.FailureInstructions) {
-		b.failureCalls++
-		return AgentTurnResult{}, onUpdate(AgentUpdate{Type: AgentUpdateMessageDelta, ItemID: "failure", Delta: `{"outcome":"unknown","reason":"fake failure decision"}`})
-	}
-	index := len(b.requests)
-	b.requests = append(b.requests, req)
-	if index >= len(b.turns) {
-		return AgentTurnResult{}, fmt.Errorf("unexpected turn %d", index+1)
-	}
-	for _, update := range b.turns[index] {
-		if err := onUpdate(update); err != nil {
-			return AgentTurnResult{}, err
-		}
-	}
-	turn := index + 1
-	var runErr error
-	if index < len(b.errors) {
-		runErr = b.errors[index]
-	}
-	return AgentTurnResult{
-		ThreadID:  "thread-" + strconv.Itoa(turn),
-		TurnID:    "turn-" + strconv.Itoa(turn),
-		SessionID: "session-" + strconv.Itoa(turn),
-	}, runErr
 }
 
 func (c *fakeCodexClient) RunTurn(_ context.Context, req AgentTurnRequest, onUpdate AgentUpdateHandler) (AgentTurnResult, error) {

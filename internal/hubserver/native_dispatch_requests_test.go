@@ -1229,47 +1229,35 @@ func hubOwnedRecoveryClaim(f dispatchGuardFixture, session string) tracker.Nativ
 }
 
 func TestHubOwnedBlockedRecoveryUsesDependencyPredicates(t *testing.T) {
-	for _, merged := range []bool{false, true} {
-		t.Run(fmt.Sprintf("requires merge=%t", merged), func(t *testing.T) {
-			f := newDispatchGuardFixture(t)
-			configureHubOwnedBlockedRecovery(t, f)
-			prerequisite := f.create(t, "Example prerequisite")
-			path := f.base + "/work-items/" + string(f.issue.WorkItemID)
-			response := performHubAPIRequest(t, f.service, http.MethodPost, path+"/dependencies", f.token, tracker.DependencyMutation{
-				Mutation: tracker.Mutation{IdempotencyKey: "record-prerequisite"}, ExpectedRevision: f.reload(t).Revision, RelatedWorkItemID: prerequisite.WorkItemID, Operation: "add",
-			})
-			requireNativeStatus(t, response, http.StatusOK)
-			ref := fmt.Sprintf("%s#%d", f.project.ID, prerequisite.Number)
-			predicate := &workpad.Predicate{Type: workpad.PredicateIssueState, Identifier: ref, States: []string{"open"}}
-			if merged {
-				predicate.Type, predicate.States = workpad.PredicatePullRequestState, []string{"open", "closed", "missing"}
-			}
-			f.succeed(t, &tracker.NativeDisposition{Status: workpad.StatusBlocked, Blockers: true, BlockerEvidence: []workpad.Blocker{{Ref: ref, Owner: workpad.BlockerOwnerOrchestrator, Predicate: predicate}}})
-			blocked := seedHubOwnedBlockedRecovery(t, f.nativeFixture, f.reload(t), tracker.Actor{Kind: "runner", PrincipalID: f.runner.binding.RunnerID})
-			claim := hubOwnedRecoveryClaim(f, "recover-dependency")
-			claim.WorkItemID = blocked.WorkItemID
-			assertHeld := func() {
-				t.Helper()
-				response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", f.worker, claim)
-				if response.Code == http.StatusOK || f.reload(t).Revision != blocked.Revision {
-					t.Fatalf("unresolved prerequisite released the hold: %s", response.Body.String())
-				}
-			}
-			assertHeld()
-			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+string(prerequisite.WorkItemID)+"/workflow", f.token, tracker.Transition{
-				Mutation: tracker.Mutation{IdempotencyKey: "cancel-prerequisite"}, ExpectedRevision: prerequisite.Revision, State: "Cancelled", Reason: "user_requested",
-			}), http.StatusOK)
-			if merged {
-				assertHeld()
-				seedAnalyticsTestChange(t, f.service, f.scope(), prerequisite.WorkItemID, "merged-prerequisite", f.now,
-					&tracker.ChangeLanding{MergeSHA: strings.Repeat("c", 40), BaseRef: "develop", Method: "merge", LandedAt: f.now})
-			}
-			response = performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", f.worker, claim)
-			requireNativeStatus(t, response, http.StatusOK)
-			if after := f.reload(t); after.State != "Todo" || after.Revision != blocked.Revision+1 {
-				t.Fatalf("resolved prerequisite left state=%q revision=%d", after.State, after.Revision)
-			}
-		})
+	f := newDispatchGuardFixture(t)
+	configureHubOwnedBlockedRecovery(t, f)
+	prerequisite := f.create(t, "Example prerequisite")
+	path := f.base + "/work-items/" + string(f.issue.WorkItemID)
+	response := performHubAPIRequest(t, f.service, http.MethodPost, path+"/dependencies", f.token, tracker.DependencyMutation{
+		Mutation: tracker.Mutation{IdempotencyKey: "record-prerequisite"}, ExpectedRevision: f.reload(t).Revision, RelatedWorkItemID: prerequisite.WorkItemID, Operation: "add",
+	})
+	requireNativeStatus(t, response, http.StatusOK)
+	ref := fmt.Sprintf("%s#%d", f.project.ID, prerequisite.Number)
+	predicate := &workpad.Predicate{Type: workpad.PredicateIssueState, Identifier: ref, States: []string{"open"}}
+	f.succeed(t, &tracker.NativeDisposition{Status: workpad.StatusBlocked, Blockers: true, BlockerEvidence: []workpad.Blocker{{Ref: ref, Owner: workpad.BlockerOwnerOrchestrator, Predicate: predicate}}})
+	blocked := seedHubOwnedBlockedRecovery(t, f.nativeFixture, f.reload(t), tracker.Actor{Kind: "runner", PrincipalID: f.runner.binding.RunnerID})
+	claim := hubOwnedRecoveryClaim(f, "recover-dependency")
+	claim.WorkItemID = blocked.WorkItemID
+	assertHeld := func() {
+		t.Helper()
+		response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", f.worker, claim)
+		if response.Code == http.StatusOK || f.reload(t).Revision != blocked.Revision {
+			t.Fatalf("unresolved prerequisite released the hold: %s", response.Body.String())
+		}
+	}
+	assertHeld()
+	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+string(prerequisite.WorkItemID)+"/workflow", f.token, tracker.Transition{
+		Mutation: tracker.Mutation{IdempotencyKey: "cancel-prerequisite"}, ExpectedRevision: prerequisite.Revision, State: "Cancelled", Reason: "user_requested",
+	}), http.StatusOK)
+	response = performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", f.worker, claim)
+	requireNativeStatus(t, response, http.StatusOK)
+	if after := f.reload(t); after.State != "Todo" || after.Revision != blocked.Revision+1 {
+		t.Fatalf("resolved prerequisite left state=%q revision=%d", after.State, after.Revision)
 	}
 }
 

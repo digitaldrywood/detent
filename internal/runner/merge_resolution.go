@@ -145,7 +145,7 @@ func (r *Runner) resolveNativeLanding(ctx context.Context, req RunRequest, sourc
 			processRSS:          r.processRSS,
 			workerGitHub:        policy,
 		}
-		execution := r.runAgentTurn(turnCtx, backend, request, req, turnInfo, issue, workflow.Config.Agent, "", nil, started, sessionID, identity, projection, 0, model, backendConfig.Kind)
+		execution := r.runAgentTurn(turnCtx, backend, request, req, turnInfo, issue, workflow.Config.Agent, started, sessionID, identity, projection, 0, model, backendConfig.Kind)
 		execution.err = classifyAgentCapacityError(backend, selection, backendConfig, execution.result.RuntimeIdentity, execution.err, execution.result.RateLimits, started)
 		result = execution.result
 		result.TokenUSD = r.usageCostUSD(agentselect.EffectiveModel(result.RuntimeIdentity.ResolvedModel.Value, result.Model, model), result.Tokens.InputTokens, result.Tokens.CachedInputTokens, result.Tokens.OutputTokens, backendConfig.Kind)

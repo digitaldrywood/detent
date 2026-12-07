@@ -35,11 +35,13 @@ func TestDispatchRecordedPullRequestBlocker(t *testing.T) {
 			issue.Identifier = "digitaldrywood/detent#2470"
 			issue.Fields = map[string]string{"Status": "Todo"}
 			issue.DependencySource = connector.BlockedRefSourceNative
-			if !tt.missing {
+			if tt.missing {
+				issue.DependencySource = connector.BlockedRefSourceProse
+			} else {
 				issue.BlockedBy = []connector.BlockedRef{{Identifier: "digitaldrywood/detent#2635", Source: connector.BlockedRefSourceNative}}
 			}
-			issue.WorkpadSignal = &workpad.Signal{Source: workpad.SourceStructured, Status: workpad.StatusBlocked, Blockers: []workpad.Blocker{typedTestBlocker(workpad.Predicate{Type: workpad.PredicatePullRequestState, Identifier: "digitaldrywood/detent#2635", States: []string{"open"}})}}
-			blocker := connector.Issue{ID: "2635", Identifier: "digitaldrywood/detent#2635", State: "Done", Closed: true, PullRequest: &connector.PullRequest{State: "open"}}
+			issue.WorkpadSignal = &workpad.Signal{Source: workpad.SourceStructured, Status: workpad.StatusBlocked, Blockers: []workpad.Blocker{typedTestBlocker(workpad.Predicate{Type: workpad.PredicateIssueState, Identifier: "digitaldrywood/detent#2635", States: []string{"open"}})}}
+			blocker := connector.Issue{ID: "2635", Identifier: "digitaldrywood/detent#2635", State: "Done", Closed: false}
 			tracker := &blockerEvidenceTestConnector{dependencyAutoUnblockConnector: &dependencyAutoUnblockConnector{hydratedIssues: []connector.Issue{issue}, blockers: []connector.Issue{blocker}}}
 			if tt.missing {
 				tracker.blockers = nil
@@ -107,11 +109,12 @@ func TestDispatchRecordedPullRequestBlocker(t *testing.T) {
 				if tt.retry && !reflect.DeepEqual(state.Retry[issue.ID], savedRetry) {
 					t.Fatalf("tick %d lost saved retry: %+v", tick, state.Retry)
 				}
-				if len(state.Blocked) != 0 {
+				if !tt.missing && len(state.Blocked) != 0 {
 					t.Fatal("dependency wait created a park")
 				}
 			}
-			blocker.PullRequest = &connector.PullRequest{State: "merged"}
+			blocker.State = "Done"
+			blocker.Closed = true
 			tracker.blockers = []connector.Issue{blocker}
 			orch.dispatchReadyIssues(t.Context(), &state, []connector.Issue{issue}, now.Add(11*time.Minute))
 			if len(state.Running) != 1 {
@@ -132,7 +135,8 @@ func (c *dispatchReferenceMutationConnector) UpdateIssueState(ctx context.Contex
 		return err
 	}
 	if id == c.writerID {
-		c.blockers[0].PullRequest = &connector.PullRequest{State: "merged"}
+		c.blockers[0].State = "Done"
+		c.blockers[0].Closed = true
 		if c.failAfterWrite {
 			return errors.New("lane written, response lost")
 		}
@@ -159,16 +163,17 @@ func (c *queuedRecordedBlockerConnector) FetchIssueStatesByIDs(context.Context, 
 }
 
 func TestQueuedDispatchRechecksRecordedBlockers(t *testing.T) {
-	for _, prState := range []string{"open", "merged"} {
-		t.Run(prState, func(t *testing.T) {
+	for _, issueState := range []string{"open", "closed"} {
+		t.Run(issueState, func(t *testing.T) {
 			now := time.Now()
 			cfg := normalizeConfig(Config{Project: scheduler.ProjectCandidate{ID: "project"}, MaxConcurrentAgents: 1, ActiveStates: []string{"Todo"}, TerminalStates: []string{"Done"}})
 			issue := dispatchTestIssue("2470", "Todo")
 			issue.Identifier = "digitaldrywood/detent#2470"
 			issue.DependencySource = connector.BlockedRefSourceNative
-			issue.WorkpadSignal = &workpad.Signal{Source: workpad.SourceStructured, Status: workpad.StatusBlocked, Blockers: []workpad.Blocker{typedTestBlocker(workpad.Predicate{Type: workpad.PredicatePullRequestState, Identifier: "digitaldrywood/detent#2635", States: []string{"open"}})}}
+			issue.BlockedBy = []connector.BlockedRef{{Identifier: "digitaldrywood/detent#2635", Source: connector.BlockedRefSourceNative}}
+			issue.WorkpadSignal = &workpad.Signal{Source: workpad.SourceStructured, Status: workpad.StatusBlocked, Blockers: []workpad.Blocker{typedTestBlocker(workpad.Predicate{Type: workpad.PredicateIssueState, Identifier: "digitaldrywood/detent#2635", States: []string{"open"}})}}
 			fresh := cloneIssue(issue)
-			blocker := connector.Issue{ID: "2635", Identifier: "digitaldrywood/detent#2635", PullRequest: &connector.PullRequest{State: "merged"}}
+			blocker := connector.Issue{ID: "2635", Identifier: "digitaldrywood/detent#2635", State: "Done", Closed: true}
 			tracker := &queuedRecordedBlockerConnector{blockerEvidenceTestConnector: &blockerEvidenceTestConnector{dependencyAutoUnblockConnector: &dependencyAutoUnblockConnector{hydratedIssues: []connector.Issue{issue}, blockers: []connector.Issue{blocker}}}, fresh: fresh}
 			gate := scheduler.NewGlobalDispatchGate(scheduler.NewStrictPriority(scheduler.Config{Capacity: 1}))
 			held, ok, err := gate.TryAcquire(t.Context(), scheduler.ProjectCandidate{ID: "holder"}, scheduler.SlotRequest{State: "Todo"}, now)
@@ -183,14 +188,17 @@ func TestQueuedDispatchRechecksRecordedBlockers(t *testing.T) {
 			if len(o.globalDispatchPending) != 1 {
 				t.Fatalf("not queued: %+v", state.SchedulerDecisions)
 			}
-			tracker.blockers[0].PullRequest = &connector.PullRequest{State: prState}
+			tracker.blockers[0].Closed = issueState == "closed"
+			if issueState == "open" {
+				tracker.blockers[0].State = "In Progress"
+			}
 			if err := gate.Release(held); err != nil {
 				t.Fatal(err)
 			}
 			o.dispatchGrantedRequests(t.Context(), &state, now.Add(time.Second))
-			wantRunning := prState == "merged"
+			wantRunning := issueState == "closed"
 			if (len(state.Running) == 1) != wantRunning {
-				t.Fatalf("running = %d for PR %s", len(state.Running), prState)
+				t.Fatalf("running = %d for issue %s", len(state.Running), issueState)
 			}
 			if !wantRunning && gate.PoolSnapshot().Used != 0 {
 				t.Fatal("blocked grant leaked capacity")
@@ -279,9 +287,9 @@ func TestDispatchLoadsRecordedBlockerComments(t *testing.T) {
 			issue := dispatchTestIssue("2470", "Todo")
 			issue.Identifier = "digitaldrywood/detent#2470"
 			issue.Fields = map[string]string{"Status": "Todo"}
-			issue.DependencySource = connector.BlockedRefSourceNative
-			blocker := connector.Issue{ID: "2635", Identifier: "digitaldrywood/detent#2635", PullRequest: &connector.PullRequest{State: "open"}}
-			tracker := &commentRecordedBlockerConnector{blockerEvidenceTestConnector: &blockerEvidenceTestConnector{dependencyAutoUnblockConnector: &dependencyAutoUnblockConnector{blockers: []connector.Issue{blocker}}}, comments: []connector.IssueComment{{Body: "## Codex Workpad\n\n```detent-status\nschema: 1\nstatus: blocked\nblockers:\n  - ref: digitaldrywood/detent#2635\n    reason: waiting for PR\n    owner: orchestrator\n    predicate:\n      type: pull_request_state\n      states: [open]\n    recheck_interval: tick\nhuman_action: null\n```"}}}
+			issue.DependencySource = connector.BlockedRefSourceProse
+			blocker := connector.Issue{ID: "2635", Identifier: "digitaldrywood/detent#2635", State: "In Progress", Closed: false}
+			tracker := &commentRecordedBlockerConnector{blockerEvidenceTestConnector: &blockerEvidenceTestConnector{dependencyAutoUnblockConnector: &dependencyAutoUnblockConnector{blockers: []connector.Issue{blocker}}}, comments: []connector.IssueComment{{Body: "## Codex Workpad\n\n```detent-status\nschema: 1\nstatus: blocked\nblockers:\n  - ref: digitaldrywood/detent#2635\n    reason: waiting for dependency\n    owner: orchestrator\n    predicate:\n      type: issue_state\n      states: [open]\n    recheck_interval: tick\nhuman_action: null\n```"}}}
 			if tt.readError {
 				tracker.commentErr = errors.New("comment service unavailable")
 			}
@@ -303,7 +311,8 @@ func TestDispatchLoadsRecordedBlockerComments(t *testing.T) {
 				}
 			}
 			tracker.commentErr = nil
-			tracker.blockers[0].PullRequest = &connector.PullRequest{State: "merged"}
+			tracker.blockers[0].State = "Done"
+			tracker.blockers[0].Closed = true
 			o.dispatchReadyIssues(t.Context(), &state, []connector.Issue{issue}, now.Add(time.Minute))
 			if len(state.Running) != 1 {
 				t.Fatal("cleared comments did not release dispatch")

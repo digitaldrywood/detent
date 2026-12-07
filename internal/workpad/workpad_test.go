@@ -528,40 +528,6 @@ func TestParseStatusBlockTypedBlockers(t *testing.T) {
 			wantRecheck:    "30s",
 		},
 		{
-			name:        "pull request state",
-			blocker:     "owner: orchestrator\n    predicate:\n      kind: pull-request-state\n      state: open",
-			wantType:    PredicatePullRequestState,
-			wantOwner:   BlockerOwnerOrchestrator,
-			wantState:   "open",
-			wantRecheck: "tick",
-		},
-		{
-			name:        "check presence",
-			blocker:     "owner: orchestrator\n    predicate:\n      type: check_presence\n      check: Test\n      present: false",
-			wantType:    PredicateCheckPresence,
-			wantOwner:   BlockerOwnerOrchestrator,
-			wantCheck:   "Test",
-			wantPresent: boolPointer(false),
-			wantRecheck: "tick",
-		},
-		{
-			name:        "budget capacity",
-			blocker:     "owner: orchestrator\n    predicate:\n      type: budget_capacity\n      scope: daily-budget\n      condition: exhausted",
-			wantType:    PredicateBudgetCapacity,
-			wantOwner:   BlockerOwnerOrchestrator,
-			wantScope:   "daily_budget",
-			wantRecheck: "tick",
-		},
-		{
-			name:            "config fingerprint",
-			blocker:         "owner: orchestrator\n    predicate:\n      type: config_fingerprint\n      fingerprint: config-a\n    expires_at: '2026-08-17T12:00:00Z'",
-			wantType:        PredicateConfigFingerprint,
-			wantOwner:       BlockerOwnerOrchestrator,
-			wantFingerprint: "config-a",
-			wantRecheck:     "tick",
-			wantExpiry:      "2026-08-17T12:00:00Z",
-		},
-		{
 			name:             "free text accepted and flagged",
 			blocker:          "reason: waiting for somebody to investigate",
 			wantOwner:        BlockerOwnerHuman,
@@ -570,7 +536,7 @@ func TestParseStatusBlockTypedBlockers(t *testing.T) {
 		{
 			name:               "typed predicate validation",
 			blocker:            "owner: orchestrator\n    predicate:\n      type: check_presence\n      check: Test",
-			wantErrorSubstring: "predicate.present is required",
+			wantErrorSubstring: "must be issue_state",
 		},
 	}
 
@@ -622,10 +588,6 @@ func TestParseStatusBlockTypedBlockers(t *testing.T) {
 	}
 }
 
-func boolPointer(value bool) *bool {
-	return &value
-}
-
 func TestSignalUnknownPredicateKeys(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct{ name, extra string }{
@@ -634,7 +596,7 @@ func TestSignalUnknownPredicateKeys(t *testing.T) {
 		{"mapping", "      checks: {CI: pending}\n"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			body := "```detent-status\nschema: 1\nstatus: complete\nblockers:\n  - reason: waiting for CI\n    predicate:\n      type: check_presence\n      check: CI\n      present: false\n" + tt.extra + "```"
+			body := "```detent-status\nschema: 1\nstatus: complete\nblockers:\n  - ref: '#42'\n    reason: waiting for dependency\n    predicate:\n      type: issue_state\n      states: [open]\n" + tt.extra + "```"
 			signal, ok := SignalFromComment(body, "", "digitaldrywood/detent")
 			if !ok || signal.Invalid != nil {
 				t.Fatalf("signal = %#v", signal)
@@ -652,7 +614,7 @@ func TestSignalUnknownPredicateKeys(t *testing.T) {
 				t.Fatal("clone shares unknown keys")
 			}
 			p := signal.Blockers[0].Predicate
-			if p.Type != PredicateCheckPresence || p.Check != "CI" || p.Present == nil || *p.Present {
+			if p.Type != PredicateIssueState || p.Identifier != "digitaldrywood/detent#42" {
 				t.Fatalf("predicate = %#v", p)
 			}
 		})
@@ -667,8 +629,6 @@ func TestMalformedRefPartialSignal(t *testing.T) {
 	}{
 		{"refs only", "blocked", "", true},
 		{"inherited issue ref", "blocked", "    predicate:\n      type: issue_state\n", true},
-		{"inherited PR ref", "blocked", "    predicate:\n      type: pull_request_state\n      state: open\n", true},
-		{"missing PR state", "blocked", "    predicate:\n      type: pull_request_state\n", false},
 		{"explicit invalid predicate ref", "blocked", "    predicate:\n      type: issue_state\n      ref: malformed other\n", false},
 		{"invalid predicate type", "blocked", "    predicate:\n      type: invalid\n", false},
 		{"invalid status", "human-review", "", false},

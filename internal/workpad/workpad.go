@@ -40,11 +40,7 @@ const (
 	BlockerOwnerHuman        = "human"
 	BlockerOwnerInstance     = "instance"
 
-	PredicateIssueState        = "issue_state"
-	PredicatePullRequestState  = "pull_request_state"
-	PredicateCheckPresence     = "check_presence"
-	PredicateBudgetCapacity    = "budget_capacity"
-	PredicateConfigFingerprint = "config_fingerprint"
+	PredicateIssueState = "issue_state"
 )
 
 var symbolicRefPattern = regexp.MustCompile(`^[a-z][a-z0-9+.-]*:[A-Za-z0-9][A-Za-z0-9._/-]*$`)
@@ -603,46 +599,8 @@ func normalizePredicate(raw *predicateYAML, blockerRef string, repo string) (*Pr
 				refProblems++
 			}
 		}
-	case PredicatePullRequestState:
-		if len(predicate.States) == 0 {
-			problems = append(problems, "predicate.state or predicate.states is required for pull_request_state")
-		}
-	case PredicateCheckPresence:
-		if predicate.Check == "" {
-			problems = append(problems, "predicate.check is required for check_presence")
-		}
-		if predicate.Present == nil {
-			problems = append(problems, "predicate.present is required for check_presence")
-		}
-	case PredicateBudgetCapacity:
-		switch predicate.Scope {
-		case "daily", "daily_budget":
-			predicate.Scope = "daily_budget"
-		case "issue", "issue_budget":
-			predicate.Scope = "issue_budget"
-		case "global", "global_capacity":
-			predicate.Scope = "global_capacity"
-		case "backend", "backend_capacity":
-			predicate.Scope = "backend_capacity"
-		default:
-			problems = append(problems, "predicate.scope must be daily_budget, issue_budget, global_capacity, or backend_capacity")
-		}
-		if predicate.Condition == "" {
-			predicate.Condition = "exhausted"
-		}
-		switch predicate.Condition {
-		case "exhausted", "full", "unavailable":
-			predicate.Condition = "exhausted"
-		case "available":
-		default:
-			problems = append(problems, "predicate.condition must be exhausted or available")
-		}
-	case PredicateConfigFingerprint:
-		if predicate.Fingerprint == "" {
-			problems = append(problems, "predicate.fingerprint is required for config_fingerprint")
-		}
 	default:
-		problems = append(problems, fmt.Sprintf("predicate.type %q must be issue_state, pull_request_state, check_presence, budget_capacity, or config_fingerprint", predicate.Type))
+		problems = append(problems, fmt.Sprintf("predicate.type %q must be issue_state", predicate.Type))
 	}
 	return predicate, problems, refProblems
 }
@@ -651,14 +609,6 @@ func normalizePredicateType(value string) string {
 	switch normalizeToken(value) {
 	case "issue_ref", "issue_ref_state":
 		return PredicateIssueState
-	case "pr_state":
-		return PredicatePullRequestState
-	case "check_present":
-		return PredicateCheckPresence
-	case "budget_condition", "capacity_condition":
-		return PredicateBudgetCapacity
-	case "config":
-		return PredicateConfigFingerprint
 	default:
 		return normalizeToken(value)
 	}

@@ -1,11 +1,6 @@
 package progresscheck
 
 import (
-	"encoding/json"
-	"errors"
-	"slices"
-	"strings"
-
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -41,44 +36,3 @@ const (
 	NoChangeDisposition = "accepted_no_change"
 	StoppedDisposition  = "stopped"
 )
-
-func (d Decision) ValidateTerminal(r Request) error {
-	if r.Terminal == nil || d.Succeeded == nil || strings.TrimSpace(d.Advancement) == "" || strings.TrimSpace(d.Reason) == "" || len(d.Reason) > 512 {
-		return errors.New("terminal decision requires success, advancement and reason")
-	}
-	raw, err := json.Marshal(d)
-	if err != nil || len(raw) > MaxOutputBytes {
-		return errors.New("terminal decision exceeds its detail bound")
-	}
-	if d.Outcome != Progressing && d.Outcome != Reroute && d.Outcome != SystemDefect {
-		return errors.New("unknown progress decision")
-	}
-	if d.Outcome == SystemDefect && (strings.TrimSpace(d.DefectKey) == "" || strings.TrimSpace(d.DefectTitle) == "" || strings.TrimSpace(d.DefectBody) == "") {
-		return errors.New("system defect decision requires filing evidence")
-	}
-	if len(d.RetrievedEvidence) != 0 || len(d.Evidence) == 0 || len(d.Evidence) > MaxReceipts {
-		return errors.New("terminal decision requires bounded citations to supplied evidence")
-	}
-	known := r.evidenceIDs()
-	for _, id := range d.Evidence {
-		if !known[id] {
-			return errors.New("terminal decision cites unknown evidence")
-		}
-	}
-	if d.Disposition != "" {
-		if d.Step != "" || d.Disposition != r.Terminal.Disposition {
-			return errors.New("terminal disposition has no matching authoritative evidence")
-		}
-	} else if !slices.Contains([]string{"implement", "project_gate", "implementation_review", "security_audit", "acceptance", "publication", "merge", CompleteStep}, d.Step) {
-		return errors.New("terminal decision requires a supported next step")
-	}
-	return nil
-}
-
-type TerminalView struct {
-	Request         Request  `json:"request"`
-	RequestID       string   `json:"request_id"`
-	Current         bool     `json:"current"`
-	Record          *Record  `json:"record,omitempty"`
-	RecordedRequest *Request `json:"recorded_request,omitempty"`
-}

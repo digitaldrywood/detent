@@ -270,7 +270,7 @@ func validateWorkItemRecordCreateInput(ctx context.Context, scope hubscope.Nativ
 	}
 	origin, machine := issueorigin.Parse(request.Body)
 	workerReport := machine && origin.Kind == "worker" && state == "Backlog" && scope.Credential.Runner.RunnerID != "" && request.LeaseID != ""
-	return validateNativeIssueState(scope, tracker.NativeProject{Profile: project.Core.Profile, States: project.States}, state, nativeProgressActor(scope) || workerReport)
+	return validateNativeIssueState(scope, tracker.NativeProject{Profile: project.Core.Profile, States: project.States}, state, workerReport)
 }
 
 func (s *Service) planWorkItemRecord(ctx context.Context, scope hubscope.NativeScope, plan hubrecords.WorkItemRecordPlan, input any) (hubrecords.WorkItemRecordPlan, error) {
@@ -630,7 +630,7 @@ func (s *Service) runWorkItemRecordMutation(ctx context.Context, scope hubscope.
 		request, defect := input.(tracker.CreateIssue)
 		origin, machine := issueorigin.Parse(request.Body)
 		workerReport := defect && machine && origin.Kind == "worker" && request.State == "Backlog"
-		if (!comment && !editComment && !edit && !workerReport && (!defect || !nativeProgressActor(scope) || scope.ProgressOrigin == nil)) || link != nil {
+		if (!comment && !editComment && !edit && !workerReport) || link != nil {
 			if defect && link == nil && s.config.TenantRepository != nil {
 				if err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 					if err := s.AuthorizeAccessScope(ctx, r, scope, true); err != nil {
@@ -1164,26 +1164,20 @@ func (s *Service) runWorkItemRecordMutation(ctx context.Context, scope hubscope.
 				}
 			}
 			if request, defect := input.(tracker.CreateIssue); defect && scope.Credential.Scope == hubapi.APIScopeWorker {
-				if nativeProgressActor(scope) && scope.ProgressOrigin != nil {
-					if err := scope.ProgressOrigin.AuthorizeProgressDefect(ctx, w, s, scope, command.LeaseID, command.FencingToken); err != nil {
-						return err
-					}
-				} else {
-					origin, machine := issueorigin.Parse(request.Body)
-					if !machine || origin.Kind != "worker" || request.State != "Backlog" {
-						return hubscope.RunnerUnauthorized()
-					}
-					lease, err := w.Lease(ctx, string(command.LeaseID))
-					if err != nil {
-						return err
-					}
-					item, err := w.WorkItemByID(ctx, scope.Project, lease.IssueID)
-					if err != nil {
-						return err
-					}
-					if err := s.AuthorizeAttachmentCommentLease(ctx, w, scope, item, command); err != nil {
-						return err
-					}
+				origin, machine := issueorigin.Parse(request.Body)
+				if !machine || origin.Kind != "worker" || request.State != "Backlog" {
+					return hubscope.RunnerUnauthorized()
+				}
+				lease, err := w.Lease(ctx, string(command.LeaseID))
+				if err != nil {
+					return err
+				}
+				item, err := w.WorkItemByID(ctx, scope.Project, lease.IssueID)
+				if err != nil {
+					return err
+				}
+				if err := s.AuthorizeAttachmentCommentLease(ctx, w, scope, item, command); err != nil {
+					return err
 				}
 			}
 			if _, edit := input.(tracker.UpdateIssue); edit && scope.Credential.Scope == hubapi.APIScopeWorker {
