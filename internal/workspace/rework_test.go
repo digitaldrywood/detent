@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -3804,6 +3805,59 @@ func TestFinalizeNativeWorkTwoConsecutiveConflictsWithFirstEmptySkip(t *testing.
 				t.Fatalf("c2.txt = (%q, %v), want upstream2+feat2", string(got), err)
 			}
 		})
+	}
+}
+
+func TestPrepareReworkPreservesConflictResultWhenRecordBaseFails(t *testing.T) {
+	t.Parallel()
+	source := initSourceRepo(t)
+	writeCheckpointFile(t, source, "conflict.txt", "base\n")
+	runGit(t, source, "add", "conflict.txt")
+	runGit(t, source, "commit", "-m", "base")
+	remote := initBareRemote(t)
+	runGit(t, source, "remote", "add", "origin", remote)
+	runGit(t, source, "push", "-u", "origin", "main")
+
+	owner, err := NewLocalGit(LocalGitOptions{Root: t.TempDir(), SourceRoot: source, AutoBranch: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	issue := Issue{Identifier: "example#record-base-fail", NativeRework: true, ProgressBaseRef: "main"}
+	info, err := owner.Create(t.Context(), issue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeCheckpointFile(t, info.Path, "conflict.txt", "feature\n")
+	runGit(t, info.Path, "add", "conflict.txt")
+	runGit(t, info.Path, "commit", "-m", "feature conflict")
+
+	writeCheckpointFile(t, source, "conflict.txt", "upstream\n")
+	runGit(t, source, "add", "conflict.txt")
+	runGit(t, source, "commit", "-m", "upstream conflict")
+	upstream := strings.TrimSpace(runGit(t, source, "rev-parse", "HEAD"))
+	runGit(t, source, "push", "origin", "main")
+
+	gitDir := strings.TrimSpace(runGit(t, info.Path, "rev-parse", "--path-format=absolute", "--git-dir"))
+	lockPath := filepath.Join(gitDir, filepath.FromSlash(worktreeReworkBranchRef("main"))+".lock")
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(lockPath, []byte("locked\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	prepared, err := owner.PrepareRework(t.Context(), info, issue, MergePrepareOptions{TargetBranch: "main"}, func(context.Context) error { return nil })
+	if err == nil {
+		t.Fatalf("PrepareRework() error = nil, want base-ref recording failure")
+	}
+	if prepared.Status != MergePrepareStatusConflict {
+		t.Fatalf("PrepareRework() status = %q, want %q (err=%v)", prepared.Status, MergePrepareStatusConflict, err)
+	}
+	if !slices.Equal(prepared.ConflictPaths, []string{"conflict.txt"}) {
+		t.Fatalf("PrepareRework() conflict paths = %v, want [conflict.txt]", prepared.ConflictPaths)
+	}
+	if prepared.BaseSHA != upstream {
+		t.Fatalf("PrepareRework() base SHA = %q, want %q", prepared.BaseSHA, upstream)
 	}
 }
 
