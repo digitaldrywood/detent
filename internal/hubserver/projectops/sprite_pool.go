@@ -732,7 +732,7 @@ func spriteLoginSteps(checks runnerauth.LocalChecks, observed bool, runner runne
 			}
 		}
 	}
-	if !observed || (checks.Checkout != "passed" && strings.Contains(checks.CheckoutFix, "gh auth")) {
+	if observed && checks.Checkout != "passed" && strings.Contains(checks.CheckoutFix, "gh auth") {
 		steps = append(steps, SpriteLoginStep{Check: "github", Command: spriteGitHubLoginCommand}, SpriteLoginStep{Check: "github", Command: "gh auth setup-git"})
 	}
 	return steps

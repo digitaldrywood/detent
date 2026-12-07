@@ -1541,7 +1541,7 @@ func TestProjectSpriteScaleSequence(t *testing.T) {
 		}
 		members := projectSpriteMembers(t, f, ops, scope)
 		for _, member := range members {
-			if member.State != "enrolled" || member.Status != "awaiting_login" {
+			if member.State != "enrolled" || member.Status != "awaiting_setup" {
 				t.Fatalf("desired %d left member %+v", step.desired, member)
 			}
 		}
@@ -1750,8 +1750,8 @@ func TestProjectSpriteLoginReadiness(t *testing.T) {
 		status             string
 		steps              []projectops.SpriteLoginStep
 	}{
-		{name: "no setup observation withholds unknown provider command", status: "awaiting_login", steps: []projectops.SpriteLoginStep{{Check: "github", Command: "gh auth login --hostname github.com --git-protocol https"}, {Check: "github", Command: "gh auth setup-git"}}},
-		{name: "unobserved isolation IDs cannot identify the provider kind", backendIDs: []string{"design", "codex"}, status: "awaiting_login", steps: []projectops.SpriteLoginStep{{Check: "github", Command: "gh auth login --hostname github.com --git-protocol https"}, {Check: "github", Command: "gh auth setup-git"}}},
+		{name: "no setup observation withholds unknown provider and GitHub commands", status: "awaiting_setup"},
+		{name: "unobserved isolation IDs cannot identify the provider kind", backendIDs: []string{"design", "codex"}, status: "awaiting_setup"},
 		{name: "missing Claude executable with failed sign-in", checks: &runnerauth.LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "failed", ProviderKinds: []string{"claude_code"}, BackendSignIn: []runnerauth.BackendSignIn{{ID: "design", Kind: "claude_code", Status: runnerauth.BackendSignInFailed}}}, problems: []runnerauth.Problem{{Code: "backend_missing", Subject: "design", Check: "claude --version", FixHint: "Install the Claude CLI.", Message: "A configured agent backend is unavailable.", FixCommand: "npm install -g @anthropic-ai/claude-code"}}, status: "awaiting_setup"},
 		{name: "legacy failed provider check with missing CLI cannot identify a login", checks: &runnerauth.LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "failed", ProviderKinds: []string{"claude_code"}}, problems: []runnerauth.Problem{{Code: "backend_missing", Subject: "design", Check: "claude --version", FixHint: "Install the Claude CLI.", Message: "A configured agent backend is unavailable."}}, status: "awaiting_setup"},
 		{name: "provider sign-in pending", checks: &runnerauth.LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "failed", ProviderKinds: []string{"claude_code"}}, status: "awaiting_login", steps: []projectops.SpriteLoginStep{{Check: "provider", Command: "claude auth login"}}},
@@ -1780,11 +1780,10 @@ func TestProjectSpriteLoginReadiness(t *testing.T) {
 			status:            "sleeping",
 		},
 		{
-			name:               "check-worker with instance-failed remote check job still awaits login",
+			name:               "check-worker with instance-failed remote check job still awaits setup",
 			remoteCheckStatus:  tracker.RemoteCheckJobStatusFailed,
 			remoteCheckFailure: tracker.RemoteCheckFailureInstance,
-			status:             "awaiting_login",
-			steps:              []projectops.SpriteLoginStep{{Check: "github", Command: "gh auth login --hostname github.com --git-protocol https"}, {Check: "github", Command: "gh auth setup-git"}},
+			status:             "awaiting_setup",
 		},
 		{
 			name:     "check-worker tagged remote_check without logins",
