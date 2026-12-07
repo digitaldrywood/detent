@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -775,12 +776,32 @@ func TestHookCancellationReapsDescendants(t *testing.T) {
 	}
 }
 
+type manualTimeoutContext struct {
+	context.Context
+	cancelCause context.CancelCauseFunc
+	timedOut    atomic.Bool
+}
+
+func (c *manualTimeoutContext) Err() error {
+	if c.timedOut.Load() {
+		return context.DeadlineExceeded
+	}
+	return c.Context.Err()
+}
+
+func (c *manualTimeoutContext) trigger() {
+	c.timedOut.Store(true)
+	c.cancelCause(context.DeadlineExceeded)
+}
+
 func TestHookWithExitedShell(t *testing.T) {
 	for _, kind := range []string{KindLocalGit, KindFilesystem} {
 		for _, mode := range []string{"success", "parent cancellation", "timeout"} {
 			t.Run(kind+"/"+mode, func(t *testing.T) {
 				root := t.TempDir()
+				shellPIDPath := filepath.Join(root, "shell.pid")
 				pidPath := filepath.Join(root, "descendant.pid")
+				releasePath := filepath.Join(root, "release")
 				previous := hookproc.ReapProcessScanner
 				t.Cleanup(func() { hookproc.ReapProcessScanner = previous })
 				hookproc.ReapProcessScanner = func(context.Context, string) ([]int, error) {
@@ -808,8 +829,17 @@ func TestHookWithExitedShell(t *testing.T) {
 					}
 				})
 				hooks := Hooks{Timeout: time.Minute}
+				timeoutReady := make(chan *manualTimeoutContext, 1)
 				if mode == "timeout" {
 					hooks.Timeout = 500 * time.Millisecond
+					previousTimeout := hookTimeoutContext
+					t.Cleanup(func() { hookTimeoutContext = previousTimeout })
+					hookTimeoutContext = func(parent context.Context, _ time.Duration) (context.Context, context.CancelFunc) {
+						ctx, cancelCause := context.WithCancelCause(parent)
+						mtc := &manualTimeoutContext{Context: ctx, cancelCause: cancelCause}
+						timeoutReady <- mtc
+						return mtc, func() { cancelCause(context.Canceled) }
+					}
 				}
 				logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 				run := (&LocalGit{root: root, hooks: hooks, logger: logger, uses: uses}).runHook
@@ -820,9 +850,24 @@ func TestHookWithExitedShell(t *testing.T) {
 				t.Cleanup(cancel)
 				done := make(chan error, 1)
 				go func() {
-					done <- run(ctx, "before_run", "mkfifo hold && { cat 0<>hold & echo $! > descendant.pid.tmp && mv descendant.pid.tmp descendant.pid; }", Info{Path: root, Key: "DD-HOOK"}, Issue{Identifier: "DD-HOOK"})
+					done <- run(ctx, "before_run", "mkfifo hold release && { echo $$ > shell.pid.tmp && mv shell.pid.tmp shell.pid; cat 0<>hold & echo $! > descendant.pid.tmp && mv descendant.pid.tmp descendant.pid; read _ < release; }", Info{Path: root, Key: "DD-HOOK"}, Issue{Identifier: "DD-HOOK"})
 				}()
-				waitForFile(t, pidPath, 10*time.Second)
+				testenv.WaitUntil(t, t.Context(), func() error {
+					select {
+					case err := <-done:
+						t.Fatalf("hook exited before writing pid files: %v", err)
+					default:
+					}
+					if _, err := os.Stat(shellPIDPath); err != nil {
+						return err
+					}
+					_, err := os.Stat(pidPath)
+					return err
+				})
+				shellPID, err := strconv.Atoi(strings.TrimSpace(readFile(t, shellPIDPath)))
+				if err != nil {
+					t.Fatal(err)
+				}
 				pid, err := strconv.Atoi(strings.TrimSpace(readFile(t, pidPath)))
 				if err != nil {
 					t.Fatal(err)
@@ -835,8 +880,20 @@ func TestHookWithExitedShell(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				if err := os.WriteFile(releasePath, []byte("\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				testenv.WaitUntil(t, t.Context(), func() error {
+					if err := syscall.Kill(shellPID, 0); !errors.Is(err, syscall.ESRCH) {
+						return fmt.Errorf("shell pid %d still present: %v", shellPID, err)
+					}
+					return nil
+				})
 				if mode == "parent cancellation" {
 					cancel()
+				}
+				if mode == "timeout" {
+					(<-timeoutReady).trigger()
 				}
 				err = <-done
 				if mode == "success" {

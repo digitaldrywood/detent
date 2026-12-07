@@ -2310,7 +2310,7 @@ func (l *LocalGit) executeHook(ctx context.Context, name string, command string,
 	hookCtx := ctx
 	cancel := func() {}
 	if timeout > 0 {
-		hookCtx, cancel = context.WithTimeout(ctx, timeout)
+		hookCtx, cancel = hookTimeoutContext(ctx, timeout)
 	}
 	defer cancel()
 

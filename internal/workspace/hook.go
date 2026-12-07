@@ -11,6 +11,8 @@ import (
 	commandshell "github.com/digitaldrywood/detent/internal/shell"
 )
 
+var hookTimeoutContext = context.WithTimeout
+
 func runHookCommand(ctx context.Context, command string, hooks Hooks, info Info, issue Issue) ([]byte, error) {
 	cmd := commandshell.Command(ctx, command, hooks.Shell)
 	cmd.Dir = info.Path

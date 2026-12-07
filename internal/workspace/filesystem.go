@@ -451,7 +451,7 @@ func (f *Filesystem) runHook(ctx context.Context, name string, command string, i
 	hookCtx := ctx
 	cancel := func() {}
 	if timeout > 0 {
-		hookCtx, cancel = context.WithTimeout(ctx, timeout)
+		hookCtx, cancel = hookTimeoutContext(ctx, timeout)
 	}
 	defer cancel()
 
