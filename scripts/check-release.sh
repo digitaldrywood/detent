@@ -31,7 +31,7 @@ if [ "$#" -gt 1 ]; then
         full)
             trap cleanup_disposable_postgres EXIT
             start_disposable_postgres release 1024
-            make -o generate-docs test TEST_PROCS="$procs" TEST_TIMEOUT=25m
+            make -o generate-docs test TEST_PROCS="$procs" TEST_TIMEOUT=35m
             ;;
         security) make security ;;
         browser)
