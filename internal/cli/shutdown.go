@@ -182,13 +182,13 @@ func (c *ShutdownController) RequestInterruptKind() (ShutdownRequest, bool) {
 	}
 	c.requestMu.Lock()
 	defer c.requestMu.Unlock()
+	c.clearUpdateRestartLocked()
 	if !c.Active() {
 		return 0, false
 	}
 	if c.updateCancel != nil {
 		c.updateCancel()
 	}
-	c.clearUpdateRestartLocked()
 	if c.shutdownRequested.CompareAndSwap(false, true) {
 		c.request(ShutdownRequestDrain)
 		return ShutdownRequestDrain, true
@@ -212,7 +212,6 @@ func (c *ShutdownController) activate() func() {
 	c.requestMu.Unlock()
 	return func() {
 		c.requestMu.Lock()
-		c.clearUpdateRestart = nil
 		c.active.Store(false)
 		c.shutdownRequested.Store(false)
 		c.forceRequested.Store(false)

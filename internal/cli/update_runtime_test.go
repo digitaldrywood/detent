@@ -367,6 +367,29 @@ func TestOperatorShutdownAfterUpdateDrainClearsRestartBinary(t *testing.T) {
 			})
 		})
 	}
+	for _, tc := range []struct {
+		name    string
+		trigger func(*ShutdownController)
+	}{
+		{name: "operator drain after deactivate clears restart binary", trigger: (*ShutdownController).RequestDrain},
+		{name: "operator force after deactivate clears restart binary", trigger: (*ShutdownController).RequestForce},
+		{name: "operator interrupt after deactivate clears restart binary", trigger: func(c *ShutdownController) { c.RequestInterrupt() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			controller := NewShutdownController()
+			deactivate := controller.activate()
+			restart := NewRestartRequest()
+			if !requestUpdateRestart(controller, restart, "verified-controller") || restart.Binary() != "verified-controller" {
+				t.Fatalf("requestUpdateRestart did not queue restart binary: %q", restart.Binary())
+			}
+			deactivate()
+			tc.trigger(controller)
+			if controller.updateRestart.Load() || restart.Binary() != "" {
+				t.Fatalf("operator signal after deactivate left restart queued: updateRestart=%t binary=%q", controller.updateRestart.Load(), restart.Binary())
+			}
+		})
+	}
 }
 
 func TestBusyCheckWorkerUpdateRestartDrainsBeforeReplacing(t *testing.T) {

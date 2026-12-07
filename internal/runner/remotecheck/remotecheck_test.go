@@ -615,3 +615,88 @@ func TestWorkerBeginDrainFinishesInFlightJobAndStopsClaiming(t *testing.T) {
 		t.Fatalf("completed = %+v, want single clean completion", hub.completed)
 	}
 }
+
+type blockingClaimHubClient struct {
+	fakeHubClient
+	claimEntered chan struct{}
+	claimRelease chan struct{}
+	claims       int
+}
+
+func (b *blockingClaimHubClient) ClaimNextRemoteCheckJob(ctx context.Context, req tracker.RemoteCheckJobClaimRequest) (tracker.RemoteCheckJob, bool, error) {
+	b.claims++
+	if b.claims == 1 {
+		close(b.claimEntered)
+		select {
+		case <-b.claimRelease:
+		case <-ctx.Done():
+			return tracker.RemoteCheckJob{}, false, ctx.Err()
+		}
+		return b.fakeHubClient.ClaimNextRemoteCheckJob(ctx, req)
+	}
+	return tracker.RemoteCheckJob{}, false, nil
+}
+
+func TestWorkerBeginDrainDoesNotCancelInFlightClaim(t *testing.T) {
+	t.Parallel()
+	bareDir, workDir := initTestRepo(t)
+	spriteDir := filepath.Join(t.TempDir(), "sprite-claim-drain")
+	if _, err := runGit(t.Context(), filepath.Dir(spriteDir), nil, "clone", bareDir, spriteDir); err != nil {
+		t.Fatal(err)
+	}
+	headSHA, err := runGit(t.Context(), workDir, nil, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := "refs/detent/checks/claim-drain-test"
+	if err := PushScratchRef(t.Context(), workDir, "origin", headSHA, ref); err != nil {
+		t.Fatal(err)
+	}
+
+	hub := &blockingClaimHubClient{
+		fakeHubClient: fakeHubClient{
+			job: tracker.RemoteCheckJob{
+				JobID:               "chk_claim_drain",
+				RequestedByRunnerID: "runner_req_1",
+				HeadSHA:             headSHA,
+				GitRef:              ref,
+				Command:             "go test ./...",
+				Status:              tracker.RemoteCheckJobStatusQueued,
+			},
+		},
+		claimEntered: make(chan struct{}),
+		claimRelease: make(chan struct{}),
+	}
+	var runs int
+	worker := &Worker{
+		Client:          hub,
+		Checkout:        &WarmCheckout{Dir: spriteDir},
+		RunnerID:        "runner_sprite_1",
+		RunnerOS:        "linux",
+		RunnerArch:      "amd64",
+		AllowedCommands: []string{"go test ./..."},
+		RunCommand: func(_ context.Context, _ string, _ []string, _ string) (int, string, error) {
+			runs++
+			return 0, "ok", nil
+		},
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- worker.RunLoop(t.Context(), time.Millisecond)
+	}()
+
+	<-hub.claimEntered
+	worker.BeginDrain()
+	close(hub.claimRelease)
+
+	if err := <-done; err != nil {
+		t.Fatalf("RunLoop() error = %v, want nil", err)
+	}
+	if hub.claims != 1 || runs != 1 {
+		t.Fatalf("claims=%d runs=%d, want 1/1", hub.claims, runs)
+	}
+	if len(hub.completed) != 1 || hub.completed[0].ExitCode != 0 || hub.completed[0].FailureAttribution != "" {
+		t.Fatalf("completed = %+v, want single clean completion", hub.completed)
+	}
+}

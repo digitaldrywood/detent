@@ -109,18 +109,7 @@ func (w *Worker) RunOnce(ctx context.Context) (bool, error) {
 		leaseSec = defaultWorkerLeaseSec
 	}
 
-	claimCtx, cancelClaim := context.WithCancel(ctx)
-	claimWatchDone := make(chan struct{})
-	drainCh := w.drainSignal()
-	go func() {
-		defer close(claimWatchDone)
-		select {
-		case <-drainCh:
-			cancelClaim()
-		case <-claimCtx.Done():
-		}
-	}()
-	job, claimed, err := w.Client.ClaimNextRemoteCheckJob(claimCtx, tracker.RemoteCheckJobClaimRequest{
+	job, claimed, err := w.Client.ClaimNextRemoteCheckJob(ctx, tracker.RemoteCheckJobClaimRequest{
 		RunnerID:            w.RunnerID,
 		RunnerOS:            runnerOS,
 		RunnerArch:          runnerArch,
@@ -128,16 +117,8 @@ func (w *Worker) RunOnce(ctx context.Context) (bool, error) {
 		LeaseDurationSecond: leaseSec,
 		MaxOrgRunning:       w.MaxOrgRunning,
 	})
-	cancelClaim()
-	<-claimWatchDone
-	if err != nil {
-		if ctx.Err() == nil && w.draining() {
-			return false, nil
-		}
+	if err != nil || !claimed {
 		return false, err
-	}
-	if !claimed {
-		return false, nil
 	}
 
 	runCtx, cancelRun := context.WithCancel(ctx)
