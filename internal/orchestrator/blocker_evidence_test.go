@@ -15,6 +15,8 @@ import (
 
 func TestRecordedBlockerPredicateRegistry(t *testing.T) {
 	now := time.Date(2026, 8, 16, 18, 0, 0, 0, time.UTC)
+	present := true
+	absent := false
 	tests := []struct {
 		name             string
 		blocker          workpad.Blocker
@@ -98,6 +100,64 @@ func TestRecordedBlockerPredicateRegistry(t *testing.T) {
 			wantOwner:  workpad.BlockerOwnerOrchestrator,
 		},
 		{
+			name: "check absence holds",
+			blocker: typedTestBlocker(workpad.Predicate{
+				Type:    workpad.PredicateCheckPresence,
+				Check:   "Test",
+				Present: &absent,
+			}),
+			prepare: func(_ *Orchestrator, _ *State, issue *connector.Issue, _ *blockerEvidenceTestConnector) {
+				issue.PullRequest = &connector.PullRequest{Number: 42, State: "OPEN"}
+			},
+			wantStatus: blockerEvidenceStatusHolds,
+			wantOwner:  workpad.BlockerOwnerOrchestrator,
+		},
+		{
+			name: "check appearance clears",
+			blocker: typedTestBlocker(workpad.Predicate{
+				Type:    workpad.PredicateCheckPresence,
+				Check:   "Test",
+				Present: &absent,
+			}),
+			prepare: func(_ *Orchestrator, _ *State, issue *connector.Issue, _ *blockerEvidenceTestConnector) {
+				issue.PullRequest = &connector.PullRequest{Number: 42, State: "OPEN", Checks: []connector.PullRequestCheck{{Name: "Test"}}}
+			},
+			wantStatus: blockerEvidenceStatusCleared,
+			wantOwner:  workpad.BlockerOwnerOrchestrator,
+		},
+		{
+			name: "check presence condition holds",
+			blocker: typedTestBlocker(workpad.Predicate{
+				Type:    workpad.PredicateCheckPresence,
+				Check:   "Test",
+				Present: &present,
+			}),
+			prepare: func(_ *Orchestrator, _ *State, issue *connector.Issue, _ *blockerEvidenceTestConnector) {
+				issue.PullRequest = &connector.PullRequest{Number: 42, State: "OPEN", Checks: []connector.PullRequestCheck{{Name: "Test"}}}
+			},
+			wantStatus: blockerEvidenceStatusHolds,
+			wantOwner:  workpad.BlockerOwnerOrchestrator,
+		},
+		{
+			name: "retired budget capacity predicate clears for recovery",
+			blocker: typedTestBlocker(workpad.Predicate{
+				Type:      workpad.PredicateBudgetCapacity,
+				Scope:     "daily_budget",
+				Condition: "exhausted",
+			}),
+			wantStatus: blockerEvidenceStatusCleared,
+			wantOwner:  workpad.BlockerOwnerOrchestrator,
+		},
+		{
+			name: "retired config fingerprint predicate clears for recovery",
+			blocker: typedTestBlocker(workpad.Predicate{
+				Type:        workpad.PredicateConfigFingerprint,
+				Fingerprint: "config-a",
+			}),
+			wantStatus: blockerEvidenceStatusCleared,
+			wantOwner:  workpad.BlockerOwnerOrchestrator,
+		},
+		{
 			name: "free text remains unverifiable",
 			blocker: workpad.Blocker{
 				Reason:       "waiting for an investigation",
@@ -156,6 +216,34 @@ func TestRecordedBlockerPredicateRegistry(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("base format check_presence workpad transition", func(t *testing.T) {
+		body := "## Codex Workpad\n```detent-status\nschema: 1\nstatus: blocked\nblockers:\n  - owner: orchestrator\n    reason: waiting for required CI check\n    predicate:\n      type: check_presence\n      check: Test\n      present: false\nhuman_action: null\n```"
+		signal, ok := workpad.SignalFromComment(body, "", "digitaldrywood/detent")
+		if !ok || signal == nil || signal.Invalid != nil {
+			t.Fatalf("SignalFromComment() = %#v, %t, want valid structured signal", signal, ok)
+		}
+
+		tracker := &blockerEvidenceTestConnector{dependencyAutoUnblockConnector: &dependencyAutoUnblockConnector{}}
+		orch := blockedCauseTestOrchestrator(tracker.dependencyAutoUnblockConnector)
+		orch.connector = tracker
+		issue := dependencyAutoUnblockIssue("issue-check-presence", blockedStatusState)
+		issue.Comments = []connector.IssueComment{{Body: body, AuthorAuthorized: true}}
+		issue.WorkpadSignal = signal
+		issue.PullRequest = &connector.PullRequest{Number: 42, State: "OPEN"}
+		state := newState(orch.cfg)
+
+		missing := orch.evaluateRecordedBlockers(t.Context(), &state, issue, nil, now)
+		if !missing.Found || !missing.Holds || missing.Unverifiable || len(missing.Evidence) != 1 || missing.Evidence[0].Status != blockerEvidenceStatusHolds {
+			t.Fatalf("missing-check evaluation = %#v, want holds", missing)
+		}
+
+		tracker.hydratedPullRequest = &connector.PullRequest{Number: 42, State: "OPEN", Checks: []connector.PullRequestCheck{{Name: "Test"}}}
+		present := orch.evaluateRecordedBlockers(t.Context(), &state, issue, nil, now.Add(time.Minute))
+		if !present.Found || present.Holds || present.Unverifiable || len(present.Evidence) != 1 || present.Evidence[0].Status != blockerEvidenceStatusCleared {
+			t.Fatalf("present-check evaluation = %#v, want cleared", present)
+		}
+	})
 }
 
 func TestRecordedBlockerRecoveryClearsWithinTick(t *testing.T) {

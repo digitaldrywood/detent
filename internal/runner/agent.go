@@ -4629,6 +4629,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		r.logWorkerEvent(req.Issue, "worker_check_finished", checkFinishedAttrs...)
 	}
 
+	treeErr := verifyValidationWorkspaceTree(ctx, runWorkspace, info, workspaceIssue, "before cleanup")
 	if afterRunPending {
 		r.afterRun(ctx, runWorkspace, info, workspaceIssue)
 		afterRunPending = false
@@ -4640,22 +4641,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 
 	finishedAt := r.now().UTC()
 	runResult.Tokens.RuntimeSeconds = runtimeSeconds(runStartedAt, finishedAt)
-	var treeErr error
-	if expected := strings.TrimSpace(workspaceIssue.PullRequestHeadSHA); expected != "" {
-		if provider, ok := runWorkspace.(workspace.HeadProvider); ok {
-			checkedOut, err := provider.Head(ctx, info, workspaceIssue)
-			if err != nil {
-				treeErr = fmt.Errorf("%w: read validation workspace head: %w", ErrValidatorInfrastructure, err)
-			} else if checkedOut = strings.TrimSpace(checkedOut); checkedOut != expected {
-				treeErr = fmt.Errorf("%w: validation head mismatch: workspace %s, PR evidence %s", ErrValidatorInfrastructure, checkedOut, expected)
-			}
-		}
-		if verifier, ok := runWorkspace.(workspace.ReviewTreeVerifier); ok {
-			if err := verifier.VerifyReviewTree(ctx, info, workspaceIssue); err != nil {
-				treeErr = errors.Join(treeErr, fmt.Errorf("%w: validation workspace changed during review: %w", ErrValidatorInfrastructure, err))
-			}
-		}
-	}
+	treeErr = errors.Join(treeErr, verifyValidationWorkspaceTree(ctx, runWorkspace, info, workspaceIssue, "after review"))
 	if turnErr != nil {
 		runResult.FinalState = finalStateForTurnError(turnErr)
 		return gate.ValidatorResult{}, errors.Join(
@@ -4741,6 +4727,28 @@ func verifyValidatorRequest(req ValidatorRequest) error {
 		return fmt.Errorf("%w: validator diff differs from immutable native version", ErrValidatorInfrastructure)
 	}
 	return nil
+}
+
+func verifyValidationWorkspaceTree(ctx context.Context, runWorkspace workspace.Backend, info workspace.Info, issue workspace.Issue, stage string) error {
+	expected := strings.TrimSpace(issue.PullRequestHeadSHA)
+	if expected == "" {
+		return nil
+	}
+	var treeErr error
+	if provider, ok := runWorkspace.(workspace.HeadProvider); ok {
+		checkedOut, err := provider.Head(ctx, info, issue)
+		if err != nil {
+			treeErr = fmt.Errorf("%w: read validation workspace head %s: %w", ErrValidatorInfrastructure, stage, err)
+		} else if checkedOut = strings.TrimSpace(checkedOut); checkedOut != expected {
+			treeErr = fmt.Errorf("%w: validation head mismatch %s: workspace %s, PR evidence %s", ErrValidatorInfrastructure, stage, checkedOut, expected)
+		}
+	}
+	if verifier, ok := runWorkspace.(workspace.ReviewTreeVerifier); ok {
+		if err := verifier.VerifyReviewTree(ctx, info, issue); err != nil {
+			treeErr = errors.Join(treeErr, fmt.Errorf("%w: validation workspace changed %s: %w", ErrValidatorInfrastructure, stage, err))
+		}
+	}
+	return treeErr
 }
 
 func verifyValidatorDiff(issue connector.Issue, diff *connector.ValidationDiff) error {

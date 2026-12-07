@@ -47,6 +47,7 @@ const (
 
 type Service struct {
 	archiveEncoder          attachment.ArchiveEncoder
+	changeColumnMu          sync.Mutex
 	changeColumnAfter       any
 	dashboard               *dashboardDelivery
 	releaseNotes            []releasenotes.Build
@@ -214,9 +215,15 @@ func openService(ctx context.Context, cfg Config, startup *startupHealth) (*Serv
 	var localOrganization tracker.OrganizationID
 	if database.postgres != nil {
 		database.logger = cfg.Logger
-		cfg.TenantRepository = database.postgres
-		cfg.AccessRepository = database.postgres
-		cfg.BillingRepository = database.postgres
+		if cfg.TenantRepository == nil {
+			cfg.TenantRepository = database.postgres
+		}
+		if cfg.AccessRepository == nil {
+			cfg.AccessRepository = database.postgres
+		}
+		if cfg.BillingRepository == nil {
+			cfg.BillingRepository = database.postgres
+		}
 		database.billingRepository = database.postgres
 		if cfg.Hosted != nil {
 			database.hostedOrganization = tracker.OrganizationID(cfg.Hosted.OrganizationID)

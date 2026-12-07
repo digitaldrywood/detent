@@ -536,6 +536,32 @@ func TestParseStatusBlockTypedBlockers(t *testing.T) {
 			wantRecheck: "tick",
 		},
 		{
+			name:        "check presence",
+			blocker:     "owner: orchestrator\n    predicate:\n      type: check_presence\n      check: Test\n      present: false",
+			wantType:    PredicateCheckPresence,
+			wantOwner:   BlockerOwnerOrchestrator,
+			wantCheck:   "Test",
+			wantPresent: boolPointer(false),
+			wantRecheck: "tick",
+		},
+		{
+			name:        "legacy budget capacity recovery",
+			blocker:     "owner: orchestrator\n    predicate:\n      type: budget_capacity\n      scope: daily-budget\n      condition: exhausted",
+			wantType:    PredicateBudgetCapacity,
+			wantOwner:   BlockerOwnerOrchestrator,
+			wantScope:   "daily_budget",
+			wantRecheck: "tick",
+		},
+		{
+			name:            "legacy config fingerprint recovery",
+			blocker:         "owner: orchestrator\n    predicate:\n      type: config_fingerprint\n      fingerprint: config-a\n    expires_at: '2026-08-17T12:00:00Z'",
+			wantType:        PredicateConfigFingerprint,
+			wantOwner:       BlockerOwnerOrchestrator,
+			wantFingerprint: "config-a",
+			wantRecheck:     "tick",
+			wantExpiry:      "2026-08-17T12:00:00Z",
+		},
+		{
 			name:             "free text accepted and flagged",
 			blocker:          "reason: waiting for somebody to investigate",
 			wantOwner:        BlockerOwnerHuman,
@@ -544,7 +570,7 @@ func TestParseStatusBlockTypedBlockers(t *testing.T) {
 		{
 			name:               "typed predicate validation",
 			blocker:            "owner: orchestrator\n    predicate:\n      type: check_presence\n      check: Test",
-			wantErrorSubstring: "must be issue_state or pull_request_state",
+			wantErrorSubstring: "predicate.present is required",
 		},
 	}
 
@@ -594,6 +620,10 @@ func TestParseStatusBlockTypedBlockers(t *testing.T) {
 			}
 		})
 	}
+}
+
+func boolPointer(value bool) *bool {
+	return &value
 }
 
 func TestSignalUnknownPredicateKeys(t *testing.T) {

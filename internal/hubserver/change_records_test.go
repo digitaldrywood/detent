@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -150,10 +151,66 @@ type changeLandingLockWriter struct {
 	repository *changeLandingLockRepository
 }
 
+type switchableTenantRepository struct {
+	*postgres.Repository
+	mu      sync.RWMutex
+	current tenantstore.Repository
+}
+
+func (r *switchableTenantRepository) set(next tenantstore.Repository) {
+	r.mu.Lock()
+	r.current = next
+	r.mu.Unlock()
+}
+
+func (r *switchableTenantRepository) get() tenantstore.Repository {
+	r.mu.RLock()
+	current := r.current
+	r.mu.RUnlock()
+	if current != nil {
+		return current
+	}
+	return r.Repository
+}
+
+func (r *switchableTenantRepository) ReadTenant(ctx context.Context, organization tracker.OrganizationID, workload corestore.Workload, read func(tenantstore.Reader) error) error {
+	return r.get().ReadTenant(ctx, organization, workload, read)
+}
+
+func (r *switchableTenantRepository) WriteTenant(ctx context.Context, organization tracker.OrganizationID, workload corestore.Workload, write func(tenantstore.Writer) error) error {
+	return r.get().WriteTenant(ctx, organization, workload, write)
+}
+
+type switchableDetailStore struct {
+	mu      sync.RWMutex
+	current attachment.DetailStore
+}
+
+func (s *switchableDetailStore) set(next attachment.DetailStore) {
+	s.mu.Lock()
+	s.current = next
+	s.mu.Unlock()
+}
+
+func (s *switchableDetailStore) get() attachment.DetailStore {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.current
+}
+
+func (s *switchableDetailStore) StoreDetail(ctx context.Context, organization string, raw []byte) (attachment.ArchiveReference, error) {
+	return s.get().StoreDetail(ctx, organization, raw)
+}
+
+func (s *switchableDetailStore) ReadDetail(ctx context.Context, organization string, ref attachment.ArchiveReference) ([]byte, error) {
+	return s.get().ReadDetail(ctx, organization, ref)
+}
+
+type reviewGuardContextKey struct{}
+
 type changeReviewLockRepository struct {
 	tenantstore.Repository
-	writing *bool
-	locked  bool
+	locked atomic.Bool
 }
 
 type changeReviewLockWriter struct {
@@ -163,8 +220,7 @@ type changeReviewLockWriter struct {
 
 type changeReviewDetailReadGuard struct {
 	attachment.DetailStore
-	writing    *bool
-	readInside bool
+	readInside atomic.Bool
 }
 
 func (r failingChangeEventRepository) WriteTenant(ctx context.Context, organization tracker.OrganizationID, workload corestore.Workload, write func(tenantstore.Writer) error) error {
@@ -247,9 +303,11 @@ func (w changeLandingLockWriter) AppendEvidence(ctx context.Context, evidence ev
 }
 
 func (r *changeReviewLockRepository) WriteTenant(ctx context.Context, organization tracker.OrganizationID, workload corestore.Workload, write func(tenantstore.Writer) error) error {
-	*r.writing = true
-	defer func() { *r.writing = false }()
-	r.locked = false
+	if workload != corestore.Serving {
+		return r.Repository.WriteTenant(ctx, organization, workload, write)
+	}
+	r.locked.Store(false)
+	ctx = context.WithValue(ctx, reviewGuardContextKey{}, true)
 	return r.Repository.WriteTenant(ctx, organization, workload, func(w tenantstore.Writer) error {
 		return write(changeReviewLockWriter{Writer: w, repository: r})
 	})
@@ -258,21 +316,21 @@ func (r *changeReviewLockRepository) WriteTenant(ctx context.Context, organizati
 func (w changeReviewLockWriter) LockChange(ctx context.Context, id string) (eventstore.Change, error) {
 	change, err := w.Writer.LockChange(ctx, id)
 	if err == nil {
-		w.repository.locked = true
+		w.repository.locked.Store(true)
 	}
 	return change, err
 }
 
 func (w changeReviewLockWriter) AppendEvidence(ctx context.Context, evidence eventstore.Evidence) (eventstore.Evidence, error) {
-	if !w.repository.locked {
+	if !w.repository.locked.Load() {
 		return eventstore.Evidence{}, errors.New("Change evidence appended without locking its sequence")
 	}
 	return w.Writer.AppendEvidence(ctx, evidence)
 }
 
 func (s *changeReviewDetailReadGuard) ReadDetail(ctx context.Context, organization string, ref attachment.ArchiveReference) ([]byte, error) {
-	if *s.writing {
-		s.readInside = true
+	if ctx.Value(reviewGuardContextKey{}) != nil {
+		s.readInside.Store(true)
 		return nil, errors.New("archive read while Change writer is held")
 	}
 	return s.DetailStore.ReadDetail(ctx, organization, ref)
@@ -466,10 +524,9 @@ func TestApprovedChangeReviewRejectsPolicyChangedAfterPreflight(t *testing.T) {
 		})
 	}
 	originalDetails := service.config.RunDetails
-	var writing bool
-	guardDetails := &changeReviewDetailReadGuard{DetailStore: originalDetails, writing: &writing}
+	guardDetails := &changeReviewDetailReadGuard{DetailStore: originalDetails}
 	service.config.RunDetails = guardDetails
-	service.config.TenantRepository = &changeReviewLockRepository{Repository: interleaved, writing: &writing}
+	service.config.TenantRepository = &changeReviewLockRepository{Repository: interleaved}
 	if err := service.config.TenantRepository.WriteTenant(t.Context(), organization, corestore.Background, func(tenantstore.Writer) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
@@ -477,7 +534,7 @@ func TestApprovedChangeReviewRejectsPolicyChangedAfterPreflight(t *testing.T) {
 	service.config.RunDetails = originalDetails
 	service.config.TenantRepository = repository
 	requireNativeStatus(t, response, http.StatusConflict)
-	if guardDetails.readInside {
+	if guardDetails.readInside.Load() {
 		t.Fatal("approval hydrated archived policy content while its writer transaction was held")
 	}
 	if err := repository.ReadTenant(t.Context(), organization, corestore.Serving, func(r tenantstore.Reader) error {
@@ -516,6 +573,12 @@ func newChangePolicyPostgresFixtureWithDetails(t *testing.T, maxConnections int,
 
 func newChangePolicyPostgresTenantFixture(t *testing.T, repository tenantstore.Repository, organization tracker.OrganizationID, details *memoryRunDetails) (hostedSecurityFixture, hostedSecurityUser) {
 	t.Helper()
+	f, owner, _, _ := newChangePolicyPostgresTenantFixtureWithProxies(t, repository, organization, details)
+	return f, owner
+}
+
+func newChangePolicyPostgresTenantFixtureWithProxies(t *testing.T, repository tenantstore.Repository, organization tracker.OrganizationID, details *memoryRunDetails) (hostedSecurityFixture, hostedSecurityUser, *switchableTenantRepository, *switchableDetailStore) {
+	t.Helper()
 	projectID := tracker.ProjectID("prj_security")
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	descriptor := hubTestPolicy()
@@ -552,11 +615,15 @@ func newChangePolicyPostgresTenantFixture(t *testing.T, repository tenantstore.R
 	}
 	provider := newHostedSecurityProvider()
 	plans := hostedplans.PilotPlans()
-	service := openTestService(t, Config{
+	pgRepo, _ := repository.(*postgres.Repository)
+	repoProxy := &switchableTenantRepository{Repository: pgRepo, current: repository}
+	detailProxy := &switchableDetailStore{current: details}
+	cfg := Config{
 		AccessRepository:  repository,
 		BillingRepository: repository,
-		TenantRepository:  repository,
-		RunDetails:        details,
+		TenantRepository:  repoProxy,
+		RunDetails:        detailProxy,
+		SecretKeys:        secretTestKeys(t, "1", "1"),
 		Hosted: &hostedplans.HostedConfig{
 			Plans:                &plans,
 			OrganizationID:       string(organization),
@@ -567,7 +634,15 @@ func newChangePolicyPostgresTenantFixture(t *testing.T, repository tenantstore.R
 			SupportActors:        []string{"support@example.test"},
 			Provider:             provider,
 		},
-	})
+	}
+	if pgRepo, ok := repository.(*postgres.Repository); ok {
+		if admin, ok := projectRecordDatabases.Load(pgRepo); ok {
+			defaults := startupConfig(startupConnection(t, admin.(*sql.DB), "detent_runtime_v2", ""))
+			cfg.DatabaseBackend = DatabasePostgres
+			cfg.Postgres = defaults.Postgres
+		}
+	}
+	service := openTestService(t, cfg)
 	f := hostedSecurityFixture{service: service, provider: provider, project: projectID, base: "/api/v2/organizations/" + string(organization) + "/projects/" + string(projectID)}
 	owner := f.user(t, "review_admin", "owner", "review-admin@example.test", "", "")
 	if err := repository.WriteTenant(t.Context(), organization, corestore.Serving, func(w tenantstore.Writer) error {
@@ -582,7 +657,7 @@ func newChangePolicyPostgresTenantFixture(t *testing.T, repository tenantstore.R
 	}); err != nil {
 		t.Fatal(err)
 	}
-	return f, owner
+	return f, owner, repoProxy, detailProxy
 }
 
 func TestChangeReviewPolicyRechecksDemotedAdminInTenantWriter(t *testing.T) {
@@ -631,7 +706,7 @@ func TestChangeVersionRecordPublishesImmutableSourceAndRevisionAtomically(t *tes
 	details := &memoryRunDetails{}
 	for _, organization := range []tracker.OrganizationID{"org_first", "org_second"} {
 		t.Run(string(organization), func(t *testing.T) {
-			f, owner := newChangePolicyPostgresTenantFixture(t, repository, organization, details)
+			f, owner, repoProxy, detailProxy := newChangePolicyPostgresTenantFixtureWithProxies(t, repository, organization, details)
 			if err := repository.WriteTenant(t.Context(), organization, corestore.Serving, func(w tenantstore.Writer) error {
 				project, err := w.ProjectRecord(t.Context(), f.project)
 				if err != nil {
@@ -648,7 +723,7 @@ func TestChangeVersionRecordPublishesImmutableSourceAndRevisionAtomically(t *tes
 			}); err != nil {
 				t.Fatal(err)
 			}
-			testChangeVersionRecordPublication(t, false, repository, f, owner, admin, details)
+			testChangeVersionRecordPublication(t, false, repository, repoProxy, detailProxy, f, owner, admin, details)
 		})
 	}
 }
@@ -661,27 +736,17 @@ func TestChangeVersionRecordPublishesRunningSource(t *testing.T) {
 			details := &memoryRunDetails{}
 			for _, organization := range []tracker.OrganizationID{"org_first", "org_second"} {
 				t.Run(string(organization), func(t *testing.T) {
-					f, owner := newChangePolicyPostgresTenantFixture(t, repository, organization, details)
-					testChangeVersionRecordPublication(t, true, repository, f, owner, admin, details, mode)
+					f, owner, repoProxy, detailProxy := newChangePolicyPostgresTenantFixtureWithProxies(t, repository, organization, details)
+					testChangeVersionRecordPublication(t, true, repository, repoProxy, detailProxy, f, owner, admin, details, mode)
 				})
 			}
 		})
 	}
 }
 
-func testChangeVersionRecordPublication(t *testing.T, running bool, repository tenantstore.Repository, f hostedSecurityFixture, owner hostedSecurityUser, admin *sql.DB, details *memoryRunDetails, reviewModes ...string) {
+func testChangeVersionRecordPublication(t *testing.T, running bool, repository tenantstore.Repository, repoProxy *switchableTenantRepository, detailProxy *switchableDetailStore, f hostedSecurityFixture, owner hostedSecurityUser, admin *sql.DB, details *memoryRunDetails, reviewModes ...string) {
 	service := f.service
-	originalPostgres, originalAccess, originalTenant := service.database.postgres, service.config.AccessRepository, service.config.TenantRepository
-	service.database.postgres = repository.(*postgres.Repository)
-	service.config.AccessRepository = repository
-	service.config.TenantRepository = repository
-	t.Cleanup(func() {
-		service.database.postgres, service.config.AccessRepository, service.config.TenantRepository = originalPostgres, originalAccess, originalTenant
-	})
 	orgID, projectID := tracker.OrganizationID(service.config.Hosted.OrganizationID), f.project
-	originalKeys := service.config.SecretKeys
-	service.config.SecretKeys = secretTestKeys(t, "1", "1")
-	t.Cleanup(func() { service.config.SecretKeys = originalKeys })
 	cursorEnvelope, err := service.config.SecretKeys.Seal(bytes.Repeat([]byte{0x35}, 32), accessstore.SecretAAD(orgID, "", accessstore.NativeCursorKeyKind))
 	if err != nil {
 		t.Fatal(err)
@@ -762,11 +827,11 @@ func testChangeVersionRecordPublication(t *testing.T, running bool, repository t
 				t.Fatal(err)
 			}
 		}
-		originalDetails := service.config.RunDetails
+		originalDetails := detailProxy.get()
 		var reviewRace *changeArchiveMutationStore
 		expectedReview := originalReview
 		if reviewMode == "atomic rollback" {
-			service.config.TenantRepository = failingReviewPolicyRepository{Repository: repository}
+			repoProxy.set(failingReviewPolicyRepository{Repository: repository})
 		}
 		if reviewMode == "concurrent pin" {
 			var principal string
@@ -788,12 +853,12 @@ func testChangeVersionRecordPublication(t *testing.T, running bool, repository t
 			reviewRace = &changeArchiveMutationStore{DetailStore: originalDetails, reviewPolicyID: defaultChangeReviewPolicy(next).ID, afterReviewPayload: func(ctx context.Context) error {
 				return repository.WriteTenant(ctx, orgID, corestore.Serving, func(w tenantstore.Writer) error { return w.SetReviewPolicy(ctx, row, originalReview.ReviewPolicyID) })
 			}}
-			service.config.RunDetails = reviewRace
+			detailProxy.set(reviewRace)
 		}
 		if reviewMode != "imported observation" {
 			approved := f.request(t, owner, http.MethodPut, f.base+"/policy", policy.Change{ExpectedID: descriptor.ID, Policy: next})
-			service.config.TenantRepository = repository
-			service.config.RunDetails = originalDetails
+			repoProxy.set(repository)
+			detailProxy.set(originalDetails)
 			if reviewRace != nil && reviewRace.afterReviewPayload != nil {
 				t.Fatal("approval did not reach prepared review content")
 			}
@@ -843,7 +908,6 @@ func testChangeVersionRecordPublication(t *testing.T, running bool, repository t
 		}
 		descriptor, reviewPolicy = next, defaultChangeReviewPolicy(next)
 	}
-	service.config.NativeRunEvents = tenantNativeRunEventParticipant{service: service}
 	attemptID, runID, leaseID := serverapi.NewID("attempt"), serverapi.NewID("run"), serverapi.NewID("lease")
 	var lease leasestore.Lease
 	workerToken, err := apikey.GenerateToken()
@@ -1051,10 +1115,10 @@ func testChangeVersionRecordPublication(t *testing.T, running bool, repository t
 		}
 		return
 	}
-	service.config.TenantRepository = failingChangeEventRepository{Repository: repository}
+	repoProxy.set(failingChangeEventRepository{Repository: repository})
 	failed := performHubAPIRequest(t, service, http.MethodPost, changePath+"/versions", workerToken, request)
 	requireNativeStatus(t, failed, http.StatusInternalServerError)
-	service.config.TenantRepository = repository
+	repoProxy.set(repository)
 	if err := repository.ReadTenant(t.Context(), orgID, corestore.Serving, func(r tenantstore.Reader) error {
 		versions, err := r.Versions(t.Context(), change.ID, 0, 10)
 		if err != nil || len(versions) != 0 {
@@ -1083,10 +1147,10 @@ func testChangeVersionRecordPublication(t *testing.T, running bool, repository t
 	}); err != nil {
 		t.Fatal(err)
 	}
-	service.config.TenantRepository = committedChangeWriteResponseLossRepository{Repository: repository}
+	repoProxy.set(committedChangeWriteResponseLossRepository{Repository: repository})
 	uncertain := performHubAPIRequest(t, service, http.MethodPost, changePath+"/versions", workerToken, request)
 	requireNativeStatus(t, uncertain, http.StatusInternalServerError)
-	service.config.TenantRepository = repository
+	repoProxy.set(repository)
 	if err := repository.ReadTenant(t.Context(), orgID, corestore.Serving, func(r tenantstore.Reader) error {
 		versions, err := r.Versions(t.Context(), change.ID, 0, 10)
 		if err != nil || len(versions) != 1 {
@@ -1398,20 +1462,19 @@ func testChangeVersionRecordPublication(t *testing.T, running bool, repository t
 	}
 	approve := tracker.ReviewChange{Mutation: tracker.Mutation{IdempotencyKey: "approve-version"}, ExpectedRevision: detail.Change.Revision, ExpectedVersionID: version.ID, Decision: "approved", Body: "Reviewed current source"}
 	reviewPath := changePath + "/versions/" + version.ID + "/reviews"
-	originalDetails := service.config.RunDetails
-	var writing bool
-	guardDetails := &changeReviewDetailReadGuard{DetailStore: originalDetails, writing: &writing}
-	lockRepository := &changeReviewLockRepository{Repository: repository, writing: &writing}
-	service.config.RunDetails = guardDetails
-	service.config.TenantRepository = lockRepository
+	originalDetails := detailProxy.get()
+	guardDetails := &changeReviewDetailReadGuard{DetailStore: originalDetails}
+	lockRepository := &changeReviewLockRepository{Repository: repository}
+	detailProxy.set(guardDetails)
+	repoProxy.set(lockRepository)
 	approved := f.request(t, owner, http.MethodPost, reviewPath, approve)
-	service.config.RunDetails = originalDetails
-	service.config.TenantRepository = repository
+	detailProxy.set(originalDetails)
+	repoProxy.set(repository)
 	requireNativeStatus(t, approved, http.StatusOK)
-	if !lockRepository.locked {
+	if !lockRepository.locked.Load() {
 		t.Fatal("approval appended Change evidence without locking its sequence")
 	}
-	if guardDetails.readInside {
+	if guardDetails.readInside.Load() {
 		t.Fatal("approval hydrated archived policy content while its writer transaction was held")
 	}
 	var approval tracker.ChangeReview
@@ -1552,7 +1615,7 @@ func testChangeVersionRecordPublication(t *testing.T, running bool, repository t
 	lateReview.Decision = "approved"
 	lateReview.Body = "Additional approval evidence"
 	var lateReviewID string
-	originalRunDetails := service.config.RunDetails
+	originalRunDetails := detailProxy.get()
 	raceStore := &changeArchiveMutationStore{DetailStore: originalRunDetails}
 	raceStore.afterLandingPayload = func(ctx context.Context) error {
 		lateReviewID = hubcontent.PayloadNativeID(ctx, "review")
@@ -1571,16 +1634,16 @@ func testChangeVersionRecordPublication(t *testing.T, running bool, repository t
 			return err
 		})
 	}
-	service.config.RunDetails = raceStore
+	detailProxy.set(raceStore)
 	staleLanding := landingRequest
 	staleLanding.IdempotencyKey = "land-after-review-evidence-change"
 	staleLandingResponse := performHubAPIRequest(t, service, http.MethodPost, landingPath, workerToken, staleLanding)
-	service.config.RunDetails = originalRunDetails
+	detailProxy.set(originalRunDetails)
 	if !raceStore.fired {
 		t.Fatal("landing payload preparation did not trigger the concurrent review evidence")
 	}
 	requireNativeStatus(t, staleLandingResponse, http.StatusConflict)
-	service.config.TenantRepository = repository
+	repoProxy.set(repository)
 	if err := repository.ReadTenant(t.Context(), orgID, corestore.Serving, func(r tenantstore.Reader) error {
 		current, err := r.Change(t.Context(), change.ID)
 		if err != nil {
@@ -1629,7 +1692,7 @@ func testChangeVersionRecordPublication(t *testing.T, running bool, repository t
 	landingResult := make(chan *httptest.ResponseRecorder, 1)
 	appendResult := make(chan error, 1)
 	appendFinished := make(chan struct{})
-	service.config.TenantRepository = barrier
+	repoProxy.set(barrier)
 	concurrentLanding := landingRequest
 	concurrentLanding.IdempotencyKey = "land-concurrent-evidence-lock"
 	go func() {
@@ -1702,7 +1765,7 @@ func testChangeVersionRecordPublication(t *testing.T, running bool, repository t
 		t.Fatalf("append review evidence after landing rollback: %v", err)
 	}
 	appendJoined = true
-	service.config.TenantRepository = repository
+	repoProxy.set(repository)
 	if err := repository.ReadTenant(t.Context(), orgID, corestore.Serving, func(r tenantstore.Reader) error {
 		current, err := r.Change(t.Context(), change.ID)
 		if err != nil {
@@ -1718,10 +1781,10 @@ func testChangeVersionRecordPublication(t *testing.T, running bool, repository t
 	}); err != nil {
 		t.Fatal(err)
 	}
-	service.config.TenantRepository = failingChangeEventRepository{Repository: repository}
+	repoProxy.set(failingChangeEventRepository{Repository: repository})
 	failedLanding := performHubAPIRequest(t, service, http.MethodPost, landingPath, workerToken, landingRequest)
 	requireNativeStatus(t, failedLanding, http.StatusInternalServerError)
-	service.config.TenantRepository = repository
+	repoProxy.set(repository)
 	if err := repository.ReadTenant(t.Context(), orgID, corestore.Serving, func(r tenantstore.Reader) error {
 		if _, err := r.LandingReceipt(t.Context(), landingStart.Data.AttemptID); !errors.Is(err, corestore.ErrNotFound) {
 			t.Fatalf("rolled-back landing receipt lookup error = %v, want not found", err)
@@ -1918,10 +1981,10 @@ func testChangeVersionRecordPublication(t *testing.T, running bool, repository t
 			})
 		},
 	}
-	service.config.RunDetails = movedStore
+	detailProxy.set(movedStore)
 	movedClaim := landingEvent("landing-moved-payload", 5, landedClaim)
 	movedResponse := performHubAPIRequest(t, service, http.MethodPost, eventsPath, workerToken, movedClaim)
-	service.config.RunDetails = originalRunDetails
+	detailProxy.set(originalRunDetails)
 	if movedStore.afterRead != nil {
 		t.Fatal("canonical Change payload did not move during the landed claim")
 	}

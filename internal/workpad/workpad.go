@@ -40,8 +40,11 @@ const (
 	BlockerOwnerHuman        = "human"
 	BlockerOwnerInstance     = "instance"
 
-	PredicateIssueState       = "issue_state"
-	PredicatePullRequestState = "pull_request_state"
+	PredicateIssueState        = "issue_state"
+	PredicatePullRequestState  = "pull_request_state"
+	PredicateCheckPresence     = "check_presence"
+	PredicateBudgetCapacity    = "budget_capacity"
+	PredicateConfigFingerprint = "config_fingerprint"
 )
 
 var symbolicRefPattern = regexp.MustCompile(`^[a-z][a-z0-9+.-]*:[A-Za-z0-9][A-Za-z0-9._/-]*$`)
@@ -604,8 +607,16 @@ func normalizePredicate(raw *predicateYAML, blockerRef string, repo string) (*Pr
 		if len(predicate.States) == 0 {
 			problems = append(problems, "predicate.state or predicate.states is required for pull_request_state")
 		}
+	case PredicateCheckPresence:
+		if predicate.Check == "" {
+			problems = append(problems, "predicate.check is required for check_presence")
+		}
+		if predicate.Present == nil {
+			problems = append(problems, "predicate.present is required for check_presence")
+		}
+	case PredicateBudgetCapacity, PredicateConfigFingerprint:
 	default:
-		problems = append(problems, fmt.Sprintf("predicate.type %q must be issue_state or pull_request_state", predicate.Type))
+		problems = append(problems, fmt.Sprintf("predicate.type %q must be issue_state, pull_request_state, or check_presence", predicate.Type))
 	}
 	return predicate, problems, refProblems
 }
@@ -616,6 +627,12 @@ func normalizePredicateType(value string) string {
 		return PredicateIssueState
 	case "pr_state":
 		return PredicatePullRequestState
+	case "check_present":
+		return PredicateCheckPresence
+	case "budget_condition", "capacity_condition":
+		return PredicateBudgetCapacity
+	case "config":
+		return PredicateConfigFingerprint
 	default:
 		return normalizeToken(value)
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -34,8 +35,11 @@ type blockerPredicateContext struct {
 type blockerPredicateEvaluator func(context.Context, *Orchestrator, *blockerPredicateContext, workpad.Predicate) (string, string)
 
 var blockerPredicateRegistry = map[string]blockerPredicateEvaluator{
-	workpad.PredicateIssueState:       evaluateIssueStatePredicate,
-	workpad.PredicatePullRequestState: evaluatePullRequestStatePredicate,
+	workpad.PredicateIssueState:        evaluateIssueStatePredicate,
+	workpad.PredicatePullRequestState:  evaluatePullRequestStatePredicate,
+	workpad.PredicateCheckPresence:     evaluateCheckPresencePredicate,
+	workpad.PredicateBudgetCapacity:    evaluateRetiredPredicate,
+	workpad.PredicateConfigFingerprint: evaluateRetiredPredicate,
 }
 
 type recordedBlockerEvaluation struct {
@@ -496,6 +500,54 @@ func observedPullRequestState(issue connector.Issue) (string, bool) {
 		return "", false
 	}
 	return state, true
+}
+
+func evaluateCheckPresencePredicate(
+	ctx context.Context,
+	o *Orchestrator,
+	predicateContext *blockerPredicateContext,
+	predicate workpad.Predicate,
+) (string, string) {
+	issue, ok := blockerPredicateIssue(predicateContext, predicate)
+	if !ok {
+		return blockerEvidenceStatusUnverifiable, "referenced issue could not be resolved"
+	}
+	issue, err := o.hydrateBlockerPredicatePullRequest(ctx, predicateContext, issue)
+	if err != nil {
+		return blockerEvidenceStatusUnverifiable, "pull request checks could not be refreshed"
+	}
+	if issue.PullRequest != nil && (pullRequestHydrationUnavailableReason(issue.PullRequest) != "" || pullRequestHydrationDegradedReason(issue.PullRequest) != "") {
+		return blockerEvidenceStatusUnverifiable, "pull request check hydration is unavailable"
+	}
+	present, verifiable := pullRequestCheckPresent(issue.PullRequest, predicate.Check)
+	if !verifiable {
+		return blockerEvidenceStatusUnverifiable, "pull request check inventory is unavailable"
+	}
+	wantPresent := predicate.Present != nil && *predicate.Present
+	if present == wantPresent {
+		return blockerEvidenceStatusHolds, fmt.Sprintf("check presence remains %t", present)
+	}
+	return blockerEvidenceStatusCleared, fmt.Sprintf("check presence changed to %t", present)
+}
+
+func pullRequestCheckPresent(pullRequest *connector.PullRequest, checkName string) (bool, bool) {
+	if pullRequest == nil {
+		return false, true
+	}
+	checkName = strings.TrimSpace(checkName)
+	for _, check := range pullRequest.Checks {
+		if strings.EqualFold(strings.TrimSpace(check.Name), checkName) {
+			return true, true
+		}
+	}
+	if len(pullRequest.Checks) == 0 && (pullRequest.CheckRunCount > 0 || pullRequest.StatusContextCount > 0) {
+		return false, false
+	}
+	return false, true
+}
+
+func evaluateRetiredPredicate(context.Context, *Orchestrator, *blockerPredicateContext, workpad.Predicate) (string, string) {
+	return blockerEvidenceStatusCleared, "retired predicate cleared for re-evaluation"
 }
 
 func (o *Orchestrator) hydrateBlockerPredicatePullRequest(

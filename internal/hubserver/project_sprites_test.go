@@ -851,9 +851,10 @@ func TestWakeSpriteRunnersForRemoteChecks(t *testing.T) {
 	var deleteCalls int
 	client := &http.Client{Transport: spritesTestTransport(func(request *http.Request) (*http.Response, error) {
 		mu.Lock()
-		if request.Method == http.MethodDelete {
+		switch request.Method {
+		case http.MethodDelete:
 			deleteCalls++
-		} else if request.Method == http.MethodPost {
+		case http.MethodPost:
 			wakePaths = append(wakePaths, request.URL.Path)
 		}
 		mu.Unlock()
