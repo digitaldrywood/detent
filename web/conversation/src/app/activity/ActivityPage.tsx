@@ -67,21 +67,19 @@ export function ActivityRoute() {
   const http = useWorkHttp();
   const [project, setProject] = useState("");
   const [live, setLive] = useState(false);
+  const projects = (bootstrap?.projects ?? [])
+    .filter((row) => !project || row.id === project)
+    .map((row) => row.id);
+  const key = activityKey(project, projects);
   const [state, setState] = useState<ActivityState & { readonly api?: object; readonly key?: string }>(
     () => {
-      const initialProjects = (bootstrap?.projects ?? []).map((row) => row.id);
-      const initialKey = activityKey("", initialProjects);
-      const cached = cachedActivity(api, initialKey);
+      const cached = cachedActivity(api, key);
       return cached === undefined
         ? { report: null, runners: [], pending: true, error: null }
-        : { ...cached, api, key: initialKey };
+        : { ...cached, api, key };
     },
   );
   useEffect(() => {
-    const projects = (bootstrap?.projects ?? [])
-      .filter((row) => !project || row.id === project)
-      .map((row) => row.id);
-    const key = activityKey(project, projects);
     setLive(false);
     const resource = observeActivity(
       api,
@@ -102,13 +100,17 @@ export function ActivityRoute() {
       setLive,
     );
     return () => resource.close();
-  }, [api, bootstrap?.projects, http, project]);
+  }, [api, bootstrap?.projects, http, key, project]);
+  const currentState: ActivityState =
+    state.api === api && state.key === key
+      ? state
+      : (cachedActivity(api, key) ?? { report: null, runners: [], pending: true, error: null });
   return (
     <ActivityView
-      report={state.report}
-      runners={state.runners}
-      pending={state.pending && state.report === null}
-      error={state.error}
+      report={currentState.report}
+      runners={currentState.runners}
+      pending={currentState.pending && currentState.report === null}
+      error={currentState.error}
       projects={bootstrap?.projects ?? []}
       organizationName={bootstrap?.organization?.name}
       project={project}

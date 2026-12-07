@@ -4,20 +4,15 @@ import { projectStreamCursor, subscribeProjectQuery } from "../work/lib/projectE
 import type { AccountApi } from "../account/api.ts";
 import type { FleetRunner } from "../../contracts/account.ts";
 import type { ActivityReport } from "../../contracts/activity.ts";
-import { abortQuery, fetchQuery, getQueryData, hasInFlightQuery, prefetchQuery, retainQuery, scopeOf } from "../lib/queryCache.ts";
+import { abortQuery, fetchQuery, getQueryData, hasInFlightQuery, prefetchQuery, retainQuery, scopeOf, setQueryData } from "../lib/queryCache.ts";
 
 export const ACTIVITY_PREFETCH_STALE_MS = 30_000;
-export const ACTIVITY_REFRESH_COALESCE_MS = 300;
 
 export interface ActivityState {
   report: ActivityReport | null;
   runners: readonly FleetRunner[];
   pending: boolean;
   error: string | null;
-}
-
-export interface ObserveActivityOptions {
-  readonly refreshDelayMs?: number;
 }
 
 interface ActivityData {
@@ -93,41 +88,26 @@ export function observeActivity(
   http: WorkHttp,
   projects: readonly string[],
   live: (value: boolean) => void,
-  options?: ObserveActivityOptions,
 ) {
   const entry = cacheKey(api, key);
   const release = retainQuery(entry);
-  const refreshDelayMs = options?.refreshDelayMs ?? ACTIVITY_REFRESH_COALESCE_MS;
   let current = true;
   let inFlight = false;
   let pendingRefresh = false;
   let scheduledMicrotask = false;
-  let trailingTimer: ReturnType<typeof setTimeout> | undefined;
   const connected = new Set<string>();
   const cached = getQueryData<ActivityData>(entry);
   let state: ActivityState = cached === undefined
     ? { report: null, runners: [], pending: true, error: null }
     : { report: cached.report, runners: cached.runners, pending: false, error: null };
   update(state);
-  const scheduleTrailingRefresh = () => {
-    if (!current || trailingTimer !== undefined) return;
-    trailingTimer = setTimeout(() => {
-      trailingTimer = undefined;
-      if (!current) return;
-      if (inFlight) {
-        pendingRefresh = true;
-        return;
-      }
-      void load();
-    }, refreshDelayMs);
-  };
   const refresh = () => {
     if (!current) return;
     if (inFlight) {
       pendingRefresh = true;
       return;
     }
-    if (trailingTimer !== undefined || scheduledMicrotask) return;
+    if (scheduledMicrotask) return;
     scheduledMicrotask = true;
     queueMicrotask(() => {
       scheduledMicrotask = false;
@@ -136,7 +116,6 @@ export function observeActivity(
         pendingRefresh = true;
         return;
       }
-      if (trailingTimer !== undefined) return;
       void load();
     });
   };
@@ -155,6 +134,7 @@ export function observeActivity(
     try {
       const snapshots = queries.map((query) => query.beginSnapshot());
       const adopted = hasInFlightQuery(entry);
+      const previousCached = getQueryData<ActivityData>(entry);
       const data = await fetchQuery(entry, readActivity(api, project), { force: true, join: true });
       if (!current) return;
       const invalidated = snapshots.some((snapshot) => !snapshot.current());
@@ -163,6 +143,8 @@ export function observeActivity(
         if (state.report === null && data !== undefined) {
           state = { report: data.report, runners: data.runners, pending: false, error: null };
           update(state);
+        } else if (previousCached !== undefined) {
+          setQueryData(entry, previousCached);
         }
       } else {
         state = data === undefined
@@ -173,9 +155,11 @@ export function observeActivity(
       snapshots.forEach((snapshot, index) => {
         const projectId = projects[index]!;
         const seq = data?.report.change_sequences?.[projectId];
-        const cursor = projectStreamCursor(http, projectId);
-        if (cursor !== null && (seq !== undefined ? BigInt(seq) < cursor : adopted)) {
-          pendingRefresh = true;
+        if (adopted) {
+          const cursor = projectStreamCursor(http, projectId);
+          if (cursor !== null && (seq === undefined || BigInt(seq) < cursor)) {
+            pendingRefresh = true;
+          }
         }
         if (snapshot.current()) snapshot.complete(seq);
       });
@@ -184,17 +168,13 @@ export function observeActivity(
       pendingRefresh = false;
       inFlight = false;
     }
-    if (shouldFollowUp && current) scheduleTrailingRefresh();
+    if (shouldFollowUp && current) refresh();
   };
   void load();
   return {
     refresh,
     close: () => {
       current = false;
-      if (trailingTimer !== undefined) {
-        clearTimeout(trailingTimer);
-        trailingTimer = undefined;
-      }
       release();
       if (inFlight) {
         inFlight = false;

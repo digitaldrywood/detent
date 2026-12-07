@@ -15,8 +15,8 @@ import {
 } from "../../src/app/activity/ActivityPage.tsx";
 import {
   ACTIVITY_PREFETCH_STALE_MS,
-  ACTIVITY_REFRESH_COALESCE_MS,
   activityKey,
+  cachedActivity,
   observeActivity,
   prefetchActivity,
   type ActivityState,
@@ -572,18 +572,14 @@ it("does not abort an in-flight initial load on SSE events and runs one coalesce
       resolveFirst(report({ running_issues: [attempt(30)], change_sequences: { detent: 1, other: 0 } }));
     });
     expect(screen.getByRole("link", { name: "#30 Job 30" })).toBeTruthy();
-    expect(mocks.api.activity).toHaveBeenCalledTimes(1);
+    expect(mocks.api.activity).toHaveBeenCalledTimes(2);
 
     await act(async () => {
       ProjectEvents.sources[0]!.dispatchEvent(new MessageEvent("activity", { data: "4", lastEventId: "4" }));
       ProjectEvents.sources[0]!.dispatchEvent(new MessageEvent("activity", { data: "5", lastEventId: "5" }));
     });
-    expect(mocks.api.activity).toHaveBeenCalledTimes(1);
-
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(ACTIVITY_REFRESH_COALESCE_MS);
-    });
     expect(mocks.api.activity).toHaveBeenCalledTimes(2);
+
     await act(async () => {
       resolveTrailing(report({ running_issues: [attempt(31)], change_sequences: { detent: 5, other: 10 } }));
     });
@@ -634,7 +630,7 @@ it("adopts an in-flight prefetchActivity read without duplicating requests and h
   }
 });
 
-it("paints cached data immediately on mount while background refresh is in flight and cancels trailing timer on unmount", async () => {
+it("paints cached data immediately on mount while background refresh is in flight and aborts cleanly on unmount", async () => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
   vi.stubGlobal("EventSource", ProjectEvents);
   vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
@@ -662,16 +658,16 @@ it("paints cached data immediately on mount while background refresh is in fligh
 
     await act(async () => {
       ProjectEvents.sources[2]!.dispatchEvent(new MessageEvent("activity", { data: "2", lastEventId: "2" }));
-      resolveBackground(report({ running_issues: [attempt(51)], change_sequences: { detent: 1, other: 1 } }));
     });
-    expect(screen.getByRole("link", { name: "#51 Job 51" })).toBeTruthy();
-    expect(vi.getTimerCount()).toBeGreaterThan(0);
+    const bgSignal = mocks.api.activity.mock.calls[1]![1] as AbortSignal;
+    expect(bgSignal.aborted).toBe(false);
 
     revisit.unmount();
-    expect(vi.getTimerCount()).toBe(0);
+    expect(bgSignal.aborted).toBe(true);
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(ACTIVITY_REFRESH_COALESCE_MS * 2);
+      resolveBackground(report({ running_issues: [attempt(51)], change_sequences: { detent: 1, other: 1 } }));
     });
+    expect(vi.getTimerCount()).toBe(0);
     expect(mocks.api.activity).toHaveBeenCalledTimes(2);
   } finally {
     resolveBackground(report({ running_issues: [] }));
@@ -765,16 +761,13 @@ it("triggers a trailing refresh when an adopted prefetch resolves behind a pre-m
       resolvePrefetch(report({ running_issues: [attempt(80)], change_sequences: { detent: 1, other: 0 } }));
     });
     expect(screen.getByRole("link", { name: "#80 Job 80" })).toBeTruthy();
-    expect(mocks.api.activity).toHaveBeenCalledTimes(1);
-
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(ACTIVITY_REFRESH_COALESCE_MS);
-    });
     expect(mocks.api.activity).toHaveBeenCalledTimes(2);
+
     await act(async () => {
       resolveFollowUp(report({ running_issues: [attempt(81)], change_sequences: { detent: 2, other: 0 } }));
     });
     expect(screen.getByRole("link", { name: "#81 Job 81" })).toBeTruthy();
+    expect(mocks.api.activity).toHaveBeenCalledTimes(2);
   } finally {
     resolvePrefetch(report({ running_issues: [] }));
     resolveFollowUp(report({ running_issues: [] }));
@@ -820,11 +813,14 @@ it("does not overwrite displayed data with a response invalidated by an SSE rese
     });
     expect(screen.getByRole("link", { name: "#60 Job 60" })).toBeTruthy();
     expect(screen.queryByRole("link", { name: "#59 Job 59" })).toBeNull();
-
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(ACTIVITY_REFRESH_COALESCE_MS);
-    });
+    expect(
+      cachedActivity(
+        mocks.api as unknown as AccountApi,
+        activityKey("", projects.map((row) => row.id)),
+      )?.report?.running_issues?.[0]?.number,
+    ).toBe(60);
     expect(mocks.api.activity).toHaveBeenCalledTimes(3);
+
     await act(async () => {
       resolveFresh(report({ running_issues: [attempt(61)], change_sequences: { detent: 10, other: 1 } }));
     });
