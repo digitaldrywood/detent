@@ -320,6 +320,10 @@ func (p *Tracker) recordDeliverableToolCompletion(update Update) {
 			if gitPushChanged(update, invocation.command, invocation.output) {
 				p.successfulPushes++
 			}
+		case "pull_request":
+			delete(p.deliverableFailures, "pull_request")
+			p.deliverableSuccesses["pull_request"] = true
+			p.deliverableSuccesses["forge_write"] = true
 		}
 		return
 	}

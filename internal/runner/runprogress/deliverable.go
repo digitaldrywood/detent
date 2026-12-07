@@ -209,10 +209,16 @@ func deliverableToolKey(update Update) string {
 	return strings.TrimSpace(update.TurnID) + "\x00" + strings.TrimSpace(update.Tool)
 }
 
-func deliverableOperationClass(_ string, command string, _ string) string {
+func deliverableOperationClass(tool string, command string, _ string) string {
+	lowerTool := strings.ToLower(strings.TrimSpace(tool))
 	lowerCommand := strings.ToLower(strings.TrimSpace(command))
 	if GitPushCommand(lowerCommand) {
 		return "push"
+	}
+	if pullRequestCommand(lowerCommand) ||
+		(strings.Contains(lowerTool, "pull_request") &&
+			(strings.Contains(lowerTool, "create") || strings.Contains(lowerTool, "update") || strings.Contains(lowerTool, "edit"))) {
+		return "pull_request"
 	}
 	return ""
 }
@@ -228,9 +234,15 @@ func newDeliverableToolInvocation(tool string, command string, deliverableRecove
 
 func deliverableInvocationOperation(invocation deliverableToolInvocation) string {
 	tool := strings.TrimSpace(invocation.tool)
+	lowerTool := strings.ToLower(tool)
+	if strings.Contains(lowerTool, "pull_request") {
+		return tool
+	}
 	lowerCommand := strings.ToLower(invocation.command)
-	if strings.Contains(lowerCommand, "git push") {
-		return "git push"
+	for _, operation := range []string{"gh pr create", "gh pr edit", "gh pr ready", "git push"} {
+		if strings.Contains(lowerCommand, operation) {
+			return operation
+		}
 	}
 	if tool != "" {
 		return tool
@@ -302,6 +314,18 @@ func gitPushCommandIndexes(command string) []int {
 		}
 	}
 	return indexes
+}
+
+func pullRequestCommand(command string) bool {
+	for _, operation := range []string{"gh pr create", "gh pr edit", "gh pr ready"} {
+		if strings.Contains(command, operation) {
+			return true
+		}
+	}
+	return strings.Contains(command, "gh api") &&
+		strings.Contains(command, "/pulls") &&
+		(strings.Contains(command, "--method post") || strings.Contains(command, "--method patch") ||
+			strings.Contains(command, "-x post") || strings.Contains(command, "-x patch"))
 }
 
 func deliverableToolStatusSucceeded(status string) bool {
