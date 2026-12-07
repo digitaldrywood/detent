@@ -258,6 +258,7 @@ func (s *Service) runnerDiffDeps() executionapi.DiffDeps {
 	return executionapi.DiffDeps{
 		Repository:     s.config.TenantRepository,
 		Now:            s.config.Clock,
+		Logger:         s.config.Logger,
 		HTTPError:      s.NativeAPIError,
 		InvalidRequest: s.InvalidAPIRequest,
 		Details:        s.RunDetailStore,

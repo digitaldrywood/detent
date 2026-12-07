@@ -2740,11 +2740,15 @@ func TestConversationAttachmentPostgresHostedEntryAuthorityHelper(t *testing.T) 
 
 type sharedRunEventArchiveStore struct {
 	conversationContentFixture
-	pauseMu    sync.Mutex
-	pauseKey   string
-	storeDone  chan struct{}
-	resume     chan struct{}
-	pausedOnce bool
+	pauseMu       sync.Mutex
+	pauseKey      string
+	storeDone     chan struct{}
+	resume        chan struct{}
+	pausedOnce    bool
+	pauseReadKey  string
+	readDone      chan struct{}
+	readResume    chan struct{}
+	readPaused    bool
 }
 
 func (s *sharedRunEventArchiveStore) armPause(key string) (<-chan struct{}, func()) {
@@ -2756,6 +2760,21 @@ func (s *sharedRunEventArchiveStore) armPause(key string) (<-chan struct{}, func
 	s.storeDone = done
 	s.resume = resume
 	s.pausedOnce = false
+	var once sync.Once
+	return done, func() {
+		once.Do(func() { close(resume) })
+	}
+}
+
+func (s *sharedRunEventArchiveStore) armReadPause(key string) (<-chan struct{}, func()) {
+	s.pauseMu.Lock()
+	defer s.pauseMu.Unlock()
+	done := make(chan struct{})
+	resume := make(chan struct{})
+	s.pauseReadKey = key
+	s.readDone = done
+	s.readResume = resume
+	s.readPaused = false
 	var once sync.Once
 	return done, func() {
 		once.Do(func() { close(resume) })
@@ -2787,7 +2806,27 @@ func (s *sharedRunEventArchiveStore) StoreDetail(ctx context.Context, organizati
 }
 
 func (s *sharedRunEventArchiveStore) ReadDetail(ctx context.Context, organization string, ref attachment.ArchiveReference) ([]byte, error) {
-	return s.ReadContent(ctx, organization, ref)
+	data, err := s.ReadContent(ctx, organization, ref)
+	if err != nil {
+		return nil, err
+	}
+	s.pauseMu.Lock()
+	shouldPause := !s.readPaused && s.pauseReadKey != "" && s.pauseReadKey == ref.Key
+	var done, resume chan struct{}
+	if shouldPause {
+		s.readPaused = true
+		done, resume = s.readDone, s.readResume
+	}
+	s.pauseMu.Unlock()
+	if shouldPause {
+		close(done)
+		select {
+		case <-resume:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return data, nil
 }
 
 func TestConversationAttachmentPostgresReclaimRunnerEventOverlap(t *testing.T) {
@@ -3060,6 +3099,135 @@ func TestConversationAttachmentPostgresReclaimRunnerEventOverlap(t *testing.T) {
 			gotB, err := shared.ReadDetail(t.Context(), string(org), refB)
 			if err != nil || !bytes.Equal(gotB, payloadB) {
 				t.Fatalf("retried event bytes through stored reference = %q, %v; want %q", gotB, err, payloadB)
+			}
+
+			diffPath := native.Base + "/attempts/" + dataA.AttemptID + "/diff"
+			diffFilesA := []tracker.AttemptDiffFile{{Path: fmt.Sprintf("overlap_%d_a.go", i), Status: tracker.DiffStatusModified, Additions: 1, Patch: "+overlap-a"}}
+			normalizedA, _ := tracker.NormalizeDiffFiles(diffFilesA)
+			diffPayloadA, err := json.Marshal(normalizedA)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, diffRefA := seedDeletedLegacyAttachment(t, diffPayloadA)
+
+			readDone, releaseReadPause := shared.armReadPause(diffRefA.Key)
+			diffReqA := tracker.AttemptDiffRequest{
+				Producer:   tracker.DiffProducer{Kind: tracker.DiffSourceAttempt, ID: dataA.AttemptID, RunnerID: dataA.RunnerID, LeaseID: dataA.LeaseID, FencingToken: dataA.FencingToken},
+				Generation: tracker.DiffGeneration{Source: tracker.DiffSourceAttempt, Seq: 1},
+				BaseSHA:    strings.Repeat("a", 40),
+				HeadSHA:    strings.Repeat("b", 40),
+				Files:      diffFilesA,
+			}
+			diffRespCh := make(chan *httptest.ResponseRecorder, 1)
+			var diffWG sync.WaitGroup
+			diffWG.Go(func() {
+				diffRespCh <- h.Request(t, http.MethodPost, diffPath, runner.Redemption.Credential, diffReqA)
+			})
+			t.Cleanup(func() {
+				releaseReadPause()
+				diffWG.Wait()
+			})
+
+			select {
+			case <-readDone:
+			case resp := <-diffRespCh:
+				t.Fatalf("attempt diff finished before read pause barrier: status=%d body=%s", resp.Code, resp.Body.String())
+			}
+
+			if swept, err := sweeper.SweepAttachments(t.Context()); err != nil || swept != 0 {
+				t.Fatalf("sweep during verified attempt diff = %d, %v; want 0", swept, err)
+			}
+
+			releaseReadPause()
+			diffRespA := <-diffRespCh
+			hubfixture.RequireStatus(t, diffRespA, http.StatusAccepted)
+			var diffReceiptA tracker.AttemptDiffReceipt
+			hubfixture.Decode(t, diffRespA, &diffReceiptA)
+			if !diffReceiptA.Accepted || diffReceiptA.FileCount != 1 {
+				t.Fatalf("attempt diff receipt = %+v; want accepted with 1 file", diffReceiptA)
+			}
+			diffReadA := h.Request(t, http.MethodGet, diffPath, runner.Redemption.Credential, nil)
+			hubfixture.RequireStatus(t, diffReadA, http.StatusOK)
+			var storedDiffA tracker.AttemptDiff
+			hubfixture.Decode(t, diffReadA, &storedDiffA)
+			if storedDiffA.ID != diffReceiptA.DiffID || len(storedDiffA.Files) != 1 || storedDiffA.Files[0].Patch != "+overlap-a" {
+				t.Fatalf("committed attempt diff read = %+v; want diff %s with +overlap-a", storedDiffA, diffReceiptA.DiffID)
+			}
+			var diffStagedLeft int
+			if err := admin.QueryRowContext(t.Context(), `SELECT count(*) FROM archive_object_owners WHERE organization_id=$1 AND owner_kind='conversation-publication'`, org).Scan(&diffStagedLeft); err != nil {
+				t.Fatal(err)
+			}
+			if diffStagedLeft != 0 {
+				t.Fatalf("conversation-publication owners remaining after attempt diff commit = %d; want 0", diffStagedLeft)
+			}
+			if swept, err := sweeper.SweepAttachments(t.Context()); err != nil || swept != 0 {
+				t.Fatalf("post-diff-commit sweep = %d, %v; want 0", swept, err)
+			}
+			diffReadAfterSweep := h.Request(t, http.MethodGet, diffPath, runner.Redemption.Credential, nil)
+			hubfixture.RequireStatus(t, diffReadAfterSweep, http.StatusOK)
+
+			diffFilesB := []tracker.AttemptDiffFile{{Path: fmt.Sprintf("overlap_%d_b.go", i), Status: tracker.DiffStatusModified, Additions: 2, Patch: "+overlap-b"}}
+			normalizedB, _ := tracker.NormalizeDiffFiles(diffFilesB)
+			diffPayloadB, err := json.Marshal(normalizedB)
+			if err != nil {
+				t.Fatal(err)
+			}
+			diffAttIDB, diffRefB := seedDeletedLegacyAttachment(t, diffPayloadB)
+
+			var diffPlanB conversationstore.AttachmentReclaimPlan
+			if err := repository.WriteTenant(t.Context(), org, corestore.Background, func(w tenantstore.Writer) error {
+				maintenance := w.(conversationstore.AttachmentMaintenanceWriter)
+				if _, err := maintenance.LockRetainedAttachmentConversation(t.Context(), native.Project.ID, convID); err != nil {
+					return err
+				}
+				var err error
+				diffPlanB, err = maintenance.PlanDeletedConversationAttachmentReclaim(t.Context(), native.Project.ID, convID, diffAttIDB, clock().UTC().Truncate(time.Microsecond))
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if diffPlanB.Delete == nil || diffPlanB.Delete.Key != diffRefB.Key {
+				t.Fatalf("diff reclaim plan delete = %+v; want %s", diffPlanB.Delete, diffRefB.Key)
+			}
+			if err := shared.DeleteContent(t.Context(), string(org), *diffPlanB.Delete); err != nil {
+				t.Fatal(err)
+			}
+
+			diffReqB := tracker.AttemptDiffRequest{
+				Producer:   tracker.DiffProducer{Kind: tracker.DiffSourceAttempt, ID: dataA.AttemptID, RunnerID: dataA.RunnerID, LeaseID: dataA.LeaseID, FencingToken: dataA.FencingToken},
+				Generation: tracker.DiffGeneration{Source: tracker.DiffSourceAttempt, Seq: 2},
+				BaseSHA:    strings.Repeat("b", 40),
+				HeadSHA:    strings.Repeat("c", 40),
+				Files:      diffFilesB,
+			}
+			diffDuringReclaim := h.Request(t, http.MethodPost, diffPath, runner.Redemption.Credential, diffReqB)
+			if diffDuringReclaim.Code == http.StatusAccepted {
+				t.Fatalf("attempt diff succeeded while reclaim lease was active: %s", diffDuringReclaim.Body.String())
+			}
+
+			var diffFinalized bool
+			if err := repository.WriteTenant(t.Context(), org, corestore.Background, func(w tenantstore.Writer) error {
+				maintenance := w.(conversationstore.AttachmentMaintenanceWriter)
+				if _, err := maintenance.LockRetainedAttachmentConversation(t.Context(), native.Project.ID, convID); err != nil {
+					return err
+				}
+				var err error
+				diffFinalized, err = maintenance.FinalizeDeletedConversationAttachmentReclaim(t.Context(), native.Project.ID, convID, diffAttIDB, diffPlanB.LeaseStartedAt)
+				return err
+			}); err != nil || !diffFinalized {
+				t.Fatalf("finalize diff reclaim = %v, %v; want true, nil", diffFinalized, err)
+			}
+
+			diffAfterReclaim := h.Request(t, http.MethodPost, diffPath, runner.Redemption.Credential, diffReqB)
+			hubfixture.RequireStatus(t, diffAfterReclaim, http.StatusAccepted)
+			var diffReceiptB tracker.AttemptDiffReceipt
+			hubfixture.Decode(t, diffAfterReclaim, &diffReceiptB)
+			diffReadB := h.Request(t, http.MethodGet, diffPath, runner.Redemption.Credential, nil)
+			hubfixture.RequireStatus(t, diffReadB, http.StatusOK)
+			var storedDiffB tracker.AttemptDiff
+			hubfixture.Decode(t, diffReadB, &storedDiffB)
+			if storedDiffB.ID != diffReceiptB.DiffID || len(storedDiffB.Files) != 1 || storedDiffB.Files[0].Patch != "+overlap-b" {
+				t.Fatalf("retried attempt diff read = %+v; want diff %s with +overlap-b", storedDiffB, diffReceiptB.DiffID)
 			}
 		})
 	}

@@ -68,9 +68,23 @@ func (d DiffDeps) PostAttemptDiffTenant(ctx context.Context, scope hubscope.Nati
 	if err != nil {
 		return receipt, err
 	}
-	if err := d.checkAttemptDiffStorageAdmission(ctx, scope, preparedRef); err != nil {
+	hasConversationContent, err := d.checkAttemptDiffStorageAdmission(ctx, scope, preparedRef)
+	if err != nil {
 		return receipt, err
 	}
+	var stage artifactstore.ArchiveOwner
+	if hasConversationContent {
+		stage, err = d.stageAttemptDiffArchive(ctx, scope.Organization, preparedRef)
+		if err != nil {
+			return receipt, err
+		}
+	}
+	committed := false
+	defer func() {
+		if !committed && stage.ArchiveID != "" {
+			d.releaseAttemptDiffArchiveStage(ctx, scope.Organization, stage)
+		}
+	}()
 	store := d.Details()
 	ref, err := store.StoreDetail(ctx, string(scope.Organization), data)
 	if err != nil {
@@ -121,6 +135,11 @@ func (d DiffDeps) PostAttemptDiffTenant(ctx context.Context, scope hubscope.Nati
 		if err := w.LockArchiveAccounting(ctx); err != nil {
 			return err
 		}
+		if stage.ArchiveID != "" {
+			if err := w.RequireConversationStagingOwner(ctx, stage); err != nil {
+				return err
+			}
+		}
 		object, err := w.RegisterArchiveObject(ctx, artifactstore.ArchiveObject{OrganizationID: scope.Organization, ID: archiveID, Reference: ref, CreatedAt: now})
 		if err != nil {
 			return err
@@ -157,16 +176,86 @@ func (d DiffDeps) PostAttemptDiffTenant(ctx context.Context, scope hubscope.Nati
 				keys = append(keys, file.PatchBody.Key)
 			}
 		}
-		return w.IndexAttemptDiffBodies(ctx, scope.Project, diffID, keys)
+		if err := w.IndexAttemptDiffBodies(ctx, scope.Project, diffID, keys); err != nil {
+			return err
+		}
+		if stage.ArchiveID != "" {
+			return w.ReleaseConversationPublicationOwner(ctx, stage)
+		}
+		return nil
 	})
 	if err != nil {
 		return receipt, err
 	}
+	committed = true
 	return tracker.AttemptDiffReceipt{Accepted: true, DiffID: diffID, Generation: request.Generation, FileCount: len(files), PatchBytes: patchBytes, Truncated: truncated}, nil
 }
 
-func (d DiffDeps) checkAttemptDiffStorageAdmission(ctx context.Context, scope hubscope.NativeScope, ref attachment.ArchiveReference) error {
-	return d.Repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+func attemptDiffContentArchiveID(organization string, ref attachment.ArchiveReference) string {
+	return "att_" + artifact.Digest([]byte(organization+"\n"+ref.Key))[:32]
+}
+
+func (d DiffDeps) stageAttemptDiffArchive(ctx context.Context, org tracker.OrganizationID, ref attachment.ArchiveReference) (artifactstore.ArchiveOwner, error) {
+	contentID := attemptDiffContentArchiveID(string(org), ref)
+	now := time.Now
+	if d.Now != nil {
+		now = d.Now
+	}
+	at := now().UTC().Truncate(time.Microsecond)
+	stageID := hubapi.NewID("pub")
+	var stage artifactstore.ArchiveOwner
+	err := d.Repository.WriteTenant(ctx, org, corestore.Serving, func(w tenantstore.Writer) error {
+		if err := w.LockArchiveAccounting(ctx); err != nil {
+			return err
+		}
+		obj, err := w.ConversationContent(ctx, contentID)
+		if errors.Is(err, corestore.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		archive, err := w.RegisterArchiveObject(ctx, artifactstore.ArchiveObject{
+			OrganizationID: org,
+			ID:             obj.ArchiveID,
+			Reference:      obj.Reference,
+			CreatedAt:      at,
+		})
+		if err != nil {
+			return err
+		}
+		candidate := artifactstore.ArchiveOwner{
+			OrganizationID: org,
+			ArchiveID:      archive.ID,
+			Kind:           "conversation-publication",
+			ID:             stageID + "/" + archive.ID,
+			CreatedAt:      at,
+		}
+		if err := w.AddArchiveOwner(ctx, candidate); err != nil {
+			return err
+		}
+		stage = candidate
+		return nil
+	})
+	return stage, err
+}
+
+func (d DiffDeps) releaseAttemptDiffArchiveStage(ctx context.Context, org tracker.OrganizationID, stage artifactstore.ArchiveOwner) {
+	if d.Repository == nil || stage.ArchiveID == "" {
+		return
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), hubapi.DefaultCleanupBudget)
+	defer cancel()
+	if err := d.Repository.WriteTenant(cleanupCtx, org, corestore.Serving, func(w tenantstore.Writer) error {
+		return w.ReleaseConversationPublicationOwner(cleanupCtx, stage)
+	}); err != nil && d.Logger != nil {
+		d.Logger.WarnContext(cleanupCtx, "release attempt diff publication stage", "organization_id", org, "archive_id", stage.ArchiveID, "error", err)
+	}
+}
+
+func (d DiffDeps) checkAttemptDiffStorageAdmission(ctx context.Context, scope hubscope.NativeScope, ref attachment.ArchiveReference) (bool, error) {
+	var hasConversationContent bool
+	err := d.Repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 		limit, err := d.QuotaLimit(ctx, r)
 		if err != nil {
 			return err
@@ -176,6 +265,11 @@ func (d DiffDeps) checkAttemptDiffStorageAdmission(ctx context.Context, scope hu
 			return hubapi.AttachmentAccountingUnavailable()
 		}
 		if err != nil {
+			return err
+		}
+		if _, err := r.ConversationContent(ctx, attemptDiffContentArchiveID(string(scope.Organization), ref)); err == nil {
+			hasConversationContent = true
+		} else if !errors.Is(err, corestore.ErrNotFound) && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
 		if _, err := r.ArchiveObjectByReference(ctx, ref); err == nil {
@@ -188,6 +282,7 @@ func (d DiffDeps) checkAttemptDiffStorageAdmission(ctx context.Context, scope hu
 		}
 		return nil
 	})
+	return hasConversationContent, err
 }
 
 func (d DiffDeps) validateAttemptDiffTenant(ctx context.Context, scope hubscope.NativeScope, attemptID string, request tracker.AttemptDiffRequest) error {
