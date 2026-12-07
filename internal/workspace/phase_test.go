@@ -124,6 +124,21 @@ func TestItemPhasePushOverwritesStaleDivergentRemote(t *testing.T) {
 	if head := strings.TrimSpace(runGit(t, f.remote, "rev-parse", ref)); head != pushedHead {
 		t.Fatalf("remote head = %s, want %s", head, pushedHead)
 	}
+
+	// When checkout explicitly observed an absent remote branch (*PhaseRemoteHead == ""),
+	// a concurrently created remote ref must refuse with head_moved.
+	absent := ""
+	fenced := f.info
+	fenced.PhaseRemoteHead = &absent
+	runGit(t, f.info.Path, "commit", "--allow-empty", "-m", "local work expecting absent remote")
+	_, _, _, err = f.backend.PushItemPhase(t.Context(), fenced, f.issue, func(context.Context) error { return nil })
+	var refusal *LandRefusal
+	if !errors.As(err, &refusal) || refusal.Kind != LandRefusalHeadMoved {
+		t.Fatalf("push with absent expected ref = %v, want head_moved", err)
+	}
+	if head := strings.TrimSpace(runGit(t, f.remote, "rev-parse", ref)); head != pushedHead {
+		t.Fatalf("remote head overwritten = %s, want %s", head, pushedHead)
+	}
 }
 
 func TestReplacementItemPhaseCheckout(t *testing.T) {
@@ -152,6 +167,7 @@ func TestReplacementItemPhaseCheckout(t *testing.T) {
 		{name: "recovered ref deleted before publication", receipted: true, advance: true, beforePush: "delete"},
 		{name: "intended commit published after recovery", receipted: true, advance: true, beforePush: "publish"},
 		{name: "latest receipt contains the older published Change", receipted: true, advance: true, published: "ancestor"},
+		{name: "unreceipted remote commit beyond published Change returns to rework", receipted: true, advance: true, published: "stale_intended", want: "published item branch differs from the published Change"},
 		{name: "matching Git tip with mismatched receipt tree", receipted: true, wrongTree: true, want: "tree differs from its latest phase receipt"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -178,7 +194,7 @@ func TestReplacementItemPhaseCheckout(t *testing.T) {
 				wantHead = remoteHead
 			}
 			published := receipt.HeadSHA
-			if tc.published != "" {
+			if tc.published != "" && tc.published != "stale_intended" {
 				receipt.HeadSHA = remoteHead
 				receipt.TreeSHA = strings.TrimSpace(runGit(t, f.info.Path, "rev-parse", "HEAD^{tree}"))
 				if tc.published == "side" {

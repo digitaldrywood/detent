@@ -151,8 +151,11 @@ func (l *LocalGit) recoverItemPhaseBranch(ctx context.Context, info *Info, issue
 		info.PhaseRemoteHead = &head
 		return nil
 	}
-	intendedMatch := issue.PublishedChangeHeadSHA != "" && head == issue.PublishedChangeHeadSHA
-	if !intendedMatch {
+	if issue.PublishedChangeHeadSHA != "" {
+		if head != issue.PublishedChangeHeadSHA {
+			return errors.Join(ErrItemPhaseSource, refuse(LandRefusalHeadMoved, "published item branch differs from the published Change"))
+		}
+	} else {
 		var ancestor string
 		if receipt != nil {
 			ancestor = receipt.HeadSHA
