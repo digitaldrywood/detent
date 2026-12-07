@@ -378,6 +378,7 @@ func TestServiceLogRetentionSkipsPathReplacedDuringSnapshot(t *testing.T) {
 		"backup 2 symlink",
 		"backup 2 hard link",
 		"backup 2 created",
+		"dense shift source replaced",
 	}
 	for _, scenario := range scenarios {
 		t.Run(scenario, func(t *testing.T) {
@@ -389,12 +390,22 @@ func TestServiceLogRetentionSkipsPathReplacedDuringSnapshot(t *testing.T) {
 			if _, err := stream.WriteString("diagnostic stderr"); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(rotatedLogPath(path, 1), []byte("newer"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			if scenario != "backup 2 created" {
-				if err := os.WriteFile(rotatedLogPath(path, 2), []byte("older"), 0o600); err != nil {
+			maxBackups := 2
+			if scenario == "dense shift source replaced" {
+				maxBackups = 33
+				for index := 1; index <= maxBackups; index++ {
+					if err := os.WriteFile(rotatedLogPath(path, index), []byte(fmt.Sprintf("b%02d", index)), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			} else {
+				if err := os.WriteFile(rotatedLogPath(path, 1), []byte("newer"), 0o600); err != nil {
 					t.Fatal(err)
+				}
+				if scenario != "backup 2 created" {
+					if err := os.WriteFile(rotatedLogPath(path, 2), []byte("older"), 0o600); err != nil {
+						t.Fatal(err)
+					}
 				}
 			}
 
@@ -468,6 +479,19 @@ func TestServiceLogRetentionSkipsPathReplacedDuringSnapshot(t *testing.T) {
 						}
 					}
 					return written, nil
+				case "dense shift source replaced":
+					written, err := io.Copy(writer, reader)
+					if err != nil {
+						return written, err
+					}
+					slot := rotatedLogPath(path, 32)
+					if err := os.Rename(slot, renamed); err != nil {
+						return written, err
+					}
+					if err := os.WriteFile(slot, []byte("replacement backup"), 0o600); err != nil {
+						return written, err
+					}
+					return written, nil
 				default:
 					written, err := io.Copy(writer, reader)
 					if err != nil {
@@ -495,7 +519,7 @@ func TestServiceLogRetentionSkipsPathReplacedDuringSnapshot(t *testing.T) {
 					t.Fatalf("close serviceLog: %v", err)
 				}
 			}()
-			err := log.retainWithCopy(logRotation{MaxSizeBytes: 4, MaxBackups: 2}, copySnapshot)
+			err := log.retainWithCopy(logRotation{MaxSizeBytes: 4, MaxBackups: maxBackups}, copySnapshot)
 			if scenario == "snapshot replaced on copy error" {
 				if !errors.Is(err, io.ErrShortWrite) {
 					t.Fatalf("retainWithCopy() error = %v, want %v", err, io.ErrShortWrite)
@@ -551,6 +575,15 @@ func TestServiceLogRetentionSkipsPathReplacedDuringSnapshot(t *testing.T) {
 				assertServiceLogText(t, rotatedLogPath(path, 1), "newer")
 				assertServiceLogText(t, rotatedLogPath(path, 2), "untouched")
 				assertServiceLogText(t, foreign, "untouched")
+			case "dense shift source replaced":
+				wantEntries = maxBackups + 2
+				assertServiceLogText(t, path, "diagnostic stderr")
+				assertServiceLogText(t, rotatedLogPath(path, 32), "replacement backup")
+				assertServiceLogText(t, renamed, "b32")
+				assertServiceLogText(t, rotatedLogPath(path, 33), "b33")
+				for index := 1; index < 32; index++ {
+					assertServiceLogText(t, rotatedLogPath(path, index), fmt.Sprintf("b%02d", index))
+				}
 			case "symlink":
 				assertServiceLogText(t, renamed, "diagnostic stderr")
 				assertServiceLogSymlink(t, path, renamed)
@@ -1898,5 +1931,132 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 				}
 			})
 		}
+	})
+
+	t.Run("dense multi-pass preserves intervening writes", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		configPath := filepath.Join(root, "global.yaml")
+		_, errPath := service.LogPaths(service.Config{ConfigPath: configPath})
+		stream := openServiceLogFixture(t, errPath)
+		defer stream.Close()
+
+		const maxBackups = 33
+		for i := 1; i <= maxBackups; i++ {
+			if err := os.WriteFile(rotatedLogPath(errPath, i), []byte(fmt.Sprintf("slot-%03d", i)), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := stream.WriteString(strings.Repeat("a", 32) + "PASS1-DIAG-00016"); err != nil {
+			t.Fatal(err)
+		}
+
+		log := serviceLog{path: errPath, stream: stream}
+		defer func() {
+			if err := log.close(); err != nil {
+				t.Fatalf("close serviceLog: %v", err)
+			}
+		}()
+
+		rotation := logRotation{MaxSizeBytes: 16, MaxBackups: maxBackups}
+		if err := log.retain(rotation); err != nil {
+			t.Fatalf("pass 1 retain() error = %v", err)
+		}
+		activeAfterPass1, err := os.ReadFile(errPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(activeAfterPass1) == 0 {
+			t.Fatal("expected pass 1 to return before truncating active log")
+		}
+
+		const marker = "BETWEEN-PASS-16!"
+		if _, err := stream.WriteString(marker); err != nil {
+			t.Fatal(err)
+		}
+		if err := log.retain(rotation); err != nil {
+			t.Fatalf("pass 2 retain() error = %v", err)
+		}
+
+		assertServiceLogText(t, errPath, "")
+		assertServiceLogText(t, rotatedLogPath(errPath, 1), marker)
+		for i := 2; i <= maxBackups; i++ {
+			assertServiceLogText(t, rotatedLogPath(errPath, i), fmt.Sprintf("slot-%03d", i-1))
+		}
+		entries, err := os.ReadDir(filepath.Dir(errPath))
+		if err != nil || len(entries) != maxBackups+1 {
+			t.Fatalf("files after multi-pass rotation = %v, %v; want %d files", entries, err, maxBackups+1)
+		}
+	})
+
+	t.Run("dense multi-pass shutdown and restart leaves no snapshot", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		configPath := filepath.Join(root, "global.yaml")
+		_, errPath := service.LogPaths(service.Config{ConfigPath: configPath})
+		stream := openServiceLogFixture(t, errPath)
+
+		const maxBackups = 33
+		for i := 1; i <= maxBackups; i++ {
+			if err := os.WriteFile(rotatedLogPath(errPath, i), []byte(fmt.Sprintf("slot-%03d", i)), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := stream.WriteString(strings.Repeat("a", 32) + "SHUTDOWN-TAIL-16"); err != nil {
+			t.Fatal(err)
+		}
+
+		rotation := logRotation{MaxSizeBytes: 16, MaxBackups: maxBackups}
+		log := serviceLog{path: errPath, stream: stream}
+		if err := log.retain(rotation); err != nil {
+			t.Fatalf("pass 1 retain() error = %v", err)
+		}
+		activeAfterPass1, err := os.ReadFile(errPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(activeAfterPass1) == 0 {
+			t.Fatal("expected pass 1 to return before truncating active log")
+		}
+		if err := log.close(); err != nil {
+			t.Fatalf("close() between passes error = %v", err)
+		}
+		if err := stream.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		restartedStream := openServiceLogFixture(t, errPath)
+		defer restartedStream.Close()
+		restartedLog := serviceLog{path: errPath, stream: restartedStream}
+		defer func() {
+			if err := restartedLog.close(); err != nil {
+				t.Fatalf("close restarted serviceLog: %v", err)
+			}
+		}()
+		if err := restartedLog.retain(rotation); err != nil {
+			t.Fatalf("restart retain() error = %v", err)
+		}
+
+		assertServiceLogText(t, errPath, "")
+		assertServiceLogText(t, rotatedLogPath(errPath, 1), "SHUTDOWN-TAIL-16")
+		for i := 2; i <= maxBackups; i++ {
+			assertServiceLogText(t, rotatedLogPath(errPath, i), fmt.Sprintf("slot-%03d", i-1))
+		}
+		entries, err := os.ReadDir(filepath.Dir(errPath))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), filepath.Base(errPath)+".snapshot-") {
+				t.Fatalf("abandoned snapshot left after shutdown and restart: %s", entry.Name())
+			}
+		}
+		if len(entries) != maxBackups+1 {
+			t.Fatalf("files after shutdown and restart = %v; want %d files", entries, maxBackups+1)
+		}
+		if _, err := restartedStream.WriteString("post-restart"); err != nil {
+			t.Fatal(err)
+		}
+		assertServiceLogText(t, errPath, "post-restart")
 	})
 }
