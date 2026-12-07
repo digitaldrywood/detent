@@ -27,6 +27,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/projectops"
 	"github.com/digitaldrywood/detent/internal/hubserver/receiptstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/mutation"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -511,6 +512,97 @@ func TestConversationActionDurableStateAcrossClients(t *testing.T) {
 		t.Fatalf("stored comments after add_comment recovery = %+v, want 1 comment with body %q", commentsPage.Items, commentBody)
 	}
 
+	// Interrupt BOTH completion publication AND fallback receipt persistence after a file_issue commits,
+	// then verify the very first reload reconciles from the issue-creation receipt and exactly one issue is created.
+	fileIssueTitle := "Provision nightly artifact cleanup"
+	fileIssueRaw, err := json.Marshal(operatortool.FileIssueArguments{
+		ProjectID:   string(f.Project.ID),
+		Title:       fileIssueTitle,
+		Description: "## Acceptance criteria\nExpire unreferenced nightly build tarballs after seven days.\n\n## Must not break\nPreserve pinned release bundles.\n\n## How we know it worked\nAutomated retention job prunes expired tarballs without touching release artifacts.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fileIssueAction := chat.Action{
+		Kind:      chat.ActionFileIssue,
+		ProjectID: string(f.Project.ID),
+		RequestID: "req_file_issue_interrupted",
+		Title:     "file issue",
+		Arguments: fileIssueRaw,
+		Status:    chat.ActionApproved,
+	}
+	archive.failedOnce.Store(false)
+	archive.failSubstring = []byte(`"operator_action_result":"req_file_issue_interrupted","operator_action_status":"succeeded"`)
+	details.failedOnce.Store(false)
+	details.failSubstring = []byte("Issue filed.")
+	fileIssueResp := f.Hub.Request(t, http.MethodPost, actionsPath, hubfixture.AdminToken, fileIssueAction)
+	if fileIssueResp.Code == http.StatusOK {
+		t.Fatalf("expected dual interruption to fail initial file_issue POST, got 200 (%s)", fileIssueResp.Body.String())
+	}
+	if !archive.failedOnce.Load() {
+		t.Fatal("expected file_issue completion publication interruption to trigger once")
+	}
+	if !details.failedOnce.Load() {
+		t.Fatal("expected file_issue fallback receipt interruption to trigger once")
+	}
+	if err := f.Hub.Repository.ReadTenant(t.Context(), f.Organization(), corestore.Serving, func(r tenantstore.Reader) error {
+		_, err := r.Receipt(t.Context(), conversations.ActionReceiptActor(conv.Conversation.ID), conversations.ActionReceiptOperation, fileIssueAction.RequestID)
+		if !errors.Is(err, corestore.ErrNotFound) {
+			t.Fatalf("expected no fallback conversation.action receipt for file_issue after dual interruption, got err=%v", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	snapshotResp = f.Hub.Request(t, http.MethodGet, conversationPath, hubfixture.AdminToken, nil)
+	hubfixture.RequireStatus(t, snapshotResp, http.StatusOK)
+	snapshot = conversations.ConversationSnapshot{}
+	hubfixture.Decode(t, snapshotResp, &snapshot)
+	foundFileIssueFirstReload := 0
+	for _, message := range snapshot.Messages {
+		data, _ := message.Data.(map[string]any)
+		if data["operator_action_result"] == fileIssueAction.RequestID {
+			foundFileIssueFirstReload++
+			if data["operator_action_status"] != string(chat.ActionSucceeded) || message.Delivery != convpkg.DeliveryCompleted {
+				t.Fatalf("unexpected first-reload message for file_issue after dual interruption: data=%#v delivery=%q", data, message.Delivery)
+			}
+		}
+	}
+	if foundFileIssueFirstReload != 1 {
+		t.Fatalf("found %d messages on first reload for file_issue after dual interruption, want 1", foundFileIssueFirstReload)
+	}
+
+	cancelFileIssue := fileIssueAction
+	cancelFileIssue.Status = chat.ActionRejected
+	hubfixture.RequireStatus(t, f.Hub.Request(t, http.MethodPost, actionsPath, hubfixture.AdminToken, cancelFileIssue), http.StatusConflict)
+	hubfixture.RequireStatus(t, f.Hub.Request(t, http.MethodPost, actionsPath, hubfixture.AdminToken, fileIssueAction), http.StatusOK)
+
+	var workItems []corestore.WorkItem
+	if err := f.Hub.Repository.ReadTenant(t.Context(), f.Organization(), corestore.Serving, func(r tenantstore.Reader) error {
+		var err error
+		workItems, err = r.WorkItems(t.Context(), f.Project.ID, 0, 20)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	createdCount := 0
+	for _, item := range workItems {
+		if item.NativeID == createdItem.WorkItemID {
+			continue
+		}
+		detailResp := f.Hub.Request(t, http.MethodGet, f.Base+"/work-items/"+string(item.NativeID), hubfixture.AdminToken, nil)
+		hubfixture.RequireStatus(t, detailResp, http.StatusOK)
+		var detail tracker.NativeIssue
+		hubfixture.Decode(t, detailResp, &detail)
+		if detail.Title == fileIssueTitle {
+			createdCount++
+		}
+	}
+	if len(workItems) != 2 || createdCount != 1 {
+		t.Fatalf("stored work items after file_issue recovery = %d (matching %q = %d), want 2 total and 1 created", len(workItems), fileIssueTitle, createdCount)
+	}
+
 	// A second conversation in the same project has independent action state.
 	otherCreated := f.Hub.Request(t, http.MethodPost, f.Base+"/conversations", hubfixture.AdminToken, map[string]any{"key": "other-action-chat"})
 	hubfixture.RequireStatus(t, otherCreated, http.StatusCreated)
@@ -851,6 +943,7 @@ func TestScaleUpSpritePoolCommitDispatchBoundary(t *testing.T) {
 		{name: "prepare_receipt_failed_before_dispatch", mode: "prepare_fail"},
 		{name: "uncertain_complete_commit_error", mode: "uncertain_complete"},
 		{name: "complete_receipt_failed_after_dispatch", mode: "complete_fail"},
+		{name: "concurrent_overlap_during_dispatch", mode: "concurrent_overlap"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1037,14 +1130,11 @@ func TestScaleUpSpritePoolCommitDispatchBoundary(t *testing.T) {
 				if got := dispatches.Load(); got != 0 {
 					t.Fatalf("dispatches before recovery = %d, want 0", got)
 				}
-				// Verify receipt is durably pending (not falsely completed).
+				// Verify pre-dispatch cancelled claim was abandoned (not falsely completed).
 				if err := h.Repository.ReadTenant(t.Context(), h.Primary, corestore.Serving, func(r tenantstore.Reader) error {
-					rec, err := r.Receipt(t.Context(), actorID, "scale_up_sprite_pool", key)
-					if err != nil {
-						return err
-					}
-					if !rec.ResponseClaimed || !rec.ResponsePending {
-						t.Fatalf("expected pending receipt before dispatch, got claimed=%v pending=%v", rec.ResponseClaimed, rec.ResponsePending)
+					_, err := r.Receipt(t.Context(), actorID, "scale_up_sprite_pool", key)
+					if !errors.Is(err, corestore.ErrNotFound) {
+						t.Fatalf("expected abandoned receipt after pre-dispatch cancellation, got err=%v", err)
 					}
 					return nil
 				}); err != nil {
@@ -1097,6 +1187,48 @@ func TestScaleUpSpritePoolCommitDispatchBoundary(t *testing.T) {
 				}
 				if got := dispatches.Load(); got != 1 {
 					t.Fatalf("dispatches after reconciling replay = %d, want 1", got)
+				}
+			case "concurrent_overlap":
+				dispatchStarted := make(chan struct{})
+				releaseDispatch := make(chan struct{})
+				var releaseOnce sync.Once
+				release := func() { releaseOnce.Do(func() { close(releaseDispatch) }) }
+				t.Cleanup(release)
+
+				blockingDispatch := func(context.Context, hubscope.NativeScope) {
+					if dispatches.Add(1) == 1 {
+						close(dispatchStarted)
+						<-releaseDispatch
+					}
+				}
+				firstDone := make(chan error, 1)
+				go func() {
+					firstDone <- ops.ExecuteSpritePoolScaleUpCommand(reqCtx, scope, command, input, 1, nil, blockingDispatch)
+				}()
+				select {
+				case <-dispatchStarted:
+				case err := <-firstDone:
+					t.Fatalf("first scale_up_sprite_pool exited before entering dispatch: %v", err)
+				case <-t.Context().Done():
+					t.Fatalf("timed out waiting for first dispatch to start: %v", t.Context().Err())
+				}
+
+				// While the first service is still inside dispatch, a second service submitting the same key
+				// reconciles the pending receipt as uncertain instead of dispatching a second time.
+				err := newSpriteOps().ExecuteSpritePoolScaleUpCommand(t.Context(), scope, command, input, 1, nil, blockingDispatch)
+				if !errors.Is(err, mutation.ErrUncertain) {
+					t.Fatalf("overlapping ExecuteSpritePoolScaleUpCommand = %v, want mutation.ErrUncertain", err)
+				}
+				if got := dispatches.Load(); got != 1 {
+					t.Fatalf("dispatches during overlapping scale-up = %d, want 1", got)
+				}
+
+				release()
+				if err := <-firstDone; err != nil {
+					t.Fatalf("first ExecuteSpritePoolScaleUpCommand failed after release: %v", err)
+				}
+				if got := dispatches.Load(); got != 1 {
+					t.Fatalf("dispatches after first ExecuteSpritePoolScaleUpCommand finished = %d, want 1", got)
 				}
 			}
 

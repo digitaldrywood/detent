@@ -943,7 +943,7 @@ func (s *Service) coordinatorActionOwnerReceipt(ctx context.Context, action chat
 	if scope.Organization == "" {
 		scope.Organization = tracker.OrganizationID(action.OrganizationID)
 	}
-	operation, key, requestHash := coordinatorActionOwnerOperation(scope, action)
+	operation, key, requestHash := s.coordinatorActionOwnerOperation(ctx, scope, action)
 	if operation == "" || key == "" || requestHash == "" {
 		return conversations.ActionReceiptRef{}
 	}
@@ -955,9 +955,48 @@ func (s *Service) coordinatorActionOwnerReceipt(ctx context.Context, action chat
 	}
 }
 
-func coordinatorActionOwnerOperation(scope hubscope.NativeScope, action chat.Action) (string, string, string) {
+func (s *Service) coordinatorActionOwnerOperation(ctx context.Context, scope hubscope.NativeScope, action chat.Action) (string, string, string) {
 	retryKey := cmp.Or(action.Mutation.RetryIdentity, action.RequestID)
 	switch string(action.Kind) {
+	case operatortool.FileIssue:
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(action.Arguments, &fields) != nil {
+			return "", "", ""
+		}
+		delete(fields, "request_id")
+		raw, err := json.Marshal(fields)
+		if err != nil {
+			return "", "", ""
+		}
+		request, err := operatortool.DecodeFileIssue(raw)
+		if err != nil || request.ProjectID != action.ProjectID {
+			return "", "", ""
+		}
+		var priority *int
+		if request.Priority != nil {
+			priority = new(*request.Priority - 1)
+		}
+		state := request.State
+		if state == "" {
+			project, err := s.ReadProjectRecord(ctx, scope)
+			if err != nil {
+				return "", "", ""
+			}
+			state = defaultNativeIssueState(project.States)
+		}
+		input := tracker.CreateIssue{
+			Mutation: tracker.Mutation{IdempotencyKey: retryKey},
+			Title:    request.Title,
+			Body:     request.Description,
+			State:    state,
+			Labels:   request.Labels,
+			Priority: priority,
+		}
+		hash, err := hubapi.CommandHash(input)
+		if err != nil {
+			return "", "", ""
+		}
+		return nativeIssueCreationOperation(scope), retryKey, hash
 	case "set_sprite_pool", "scale_up_sprite_pool":
 		var change coordinator.SpriteChange
 		if coordinator.DecodeArguments(action.Arguments, &change) != nil {
