@@ -19,20 +19,23 @@ import (
 	"github.com/digitaldrywood/detent/internal/telemetry"
 )
 
+var ErrInvalidModelCatalog = errors.New("provider model catalog invalid")
+
 type ProviderUsage struct {
-	mu               sync.Mutex
-	windows          map[string][]providercapacity.UsageWindow
-	availability     map[string]providerAvailabilityState
-	modelCatalogs    map[string]providerModelCatalog
-	billing          map[string]string
-	accountLabels    map[string]string
-	accountIDs       map[string]string
-	accountObserved  map[string]bool
-	capacityMu       sync.Mutex
-	capacity         map[capacityReadKey]*capacityRead
-	capacityAccounts map[capacityReadKey]capacityReadKey
-	accountReads     map[capacityReadKey]*accountRead
-	asyncWG          sync.WaitGroup
+	mu                sync.Mutex
+	windows           map[string][]providercapacity.UsageWindow
+	availability      map[string]providerAvailabilityState
+	modelCatalogs     map[modelCatalogKey]providerModelCatalog
+	billing           map[string]string
+	accountLabels     map[string]string
+	accountIDs        map[string]string
+	accountObserved   map[string]bool
+	accountObservedAt map[string]time.Time
+	capacityMu        sync.Mutex
+	capacity          map[capacityReadKey]*capacityRead
+	capacityAccounts  map[capacityReadKey]capacityReadKey
+	accountReads      map[capacityReadKey]*accountRead
+	asyncWG           sync.WaitGroup
 }
 
 type providerAvailabilityState struct {
@@ -41,10 +44,16 @@ type providerAvailabilityState struct {
 	observedAt   time.Time
 }
 
+type modelCatalogKey struct {
+	backend  string
+	identity string
+}
+
 type providerModelCatalog struct {
-	identity   string
 	models     []AgentModel
 	observedAt time.Time
+	hasCatalog bool
+	errClass   string
 }
 
 type ProviderUsageSnapshot struct {
@@ -247,14 +256,17 @@ func (u *ProviderUsage) PollProvider(ctx context.Context, cfg config.AgentBacken
 	}
 	var catalogErr error
 	if catalogProvider, ok := backend.(AgentModelCatalogProvider); ok {
+		identity := config.ProviderIdentity(cfg)
 		models, err := catalogProvider.ListModels(ctx, AgentProcessRequest{})
 		if err != nil {
+			u.ObserveModelCatalogError(cfg.ID, identity, err, now)
 			if isProviderAuthRequiredError(err) {
 				return err
 			}
 			catalogErr = err
-		} else {
-			u.ObserveModels(cfg.ID, config.ProviderIdentity(cfg), models, now)
+		} else if err := u.ObserveModels(cfg.ID, identity, models, now); err != nil {
+			u.ObserveModelCatalogError(cfg.ID, identity, err, now)
+			catalogErr = err
 		}
 	}
 	if supportsCapacityRead(cfg, backend) {
@@ -285,43 +297,104 @@ func (u *ProviderUsage) PollProvider(ctx context.Context, cfg config.AgentBacken
 	if err != nil {
 		return err
 	}
-	u.observeAccountAndBilling(cfg.ID, "", info.AccountLabel, info.AccountKnown, info.Billing)
+	u.observeAccountAndBilling(cfg.ID, "", info.AccountLabel, info.AccountKnown, info.Billing, now)
 	return catalogErr
 }
 
-func (u *ProviderUsage) ObserveModels(backend, identity string, models []AgentModel, observedAt time.Time) {
+func validateModelCatalog(models []AgentModel) error {
+	seen := make(map[string]struct{}, len(models)+1)
+	seen["provider_default"] = struct{}{}
+	for _, model := range models {
+		for _, id := range []string{model.ID, model.Model} {
+			if id == "" {
+				continue
+			}
+			if !providercapacity.ValidModelID(id) {
+				return ErrInvalidModelCatalog
+			}
+			seen[id] = struct{}{}
+			if len(seen) > providercapacity.MaxModels {
+				return ErrInvalidModelCatalog
+			}
+		}
+	}
+	return nil
+}
+
+func (u *ProviderUsage) ObserveModels(backend, identity string, models []AgentModel, observedAt time.Time) error {
 	if u == nil || backend == "" {
-		return
+		return nil
+	}
+	if err := validateModelCatalog(models); err != nil {
+		return err
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if u.modelCatalogs == nil {
-		u.modelCatalogs = make(map[string]providerModelCatalog)
+		u.modelCatalogs = make(map[modelCatalogKey]providerModelCatalog)
 	}
-	if _, exists := u.modelCatalogs[backend]; !exists && len(u.modelCatalogs) >= 32 {
+	key := modelCatalogKey{backend: backend, identity: identity}
+	if _, exists := u.modelCatalogs[key]; !exists && len(u.modelCatalogs) >= 64 {
+		return nil
+	}
+	if !observedAt.IsZero() {
+		observedAt = observedAt.UTC()
+	}
+	u.modelCatalogs[key] = providerModelCatalog{
+		models:     slices.Clone(models),
+		observedAt: observedAt,
+		hasCatalog: true,
+	}
+	return nil
+}
+
+func (u *ProviderUsage) ObserveModelCatalogError(backend, identity string, err error, observedAt time.Time) {
+	if u == nil || backend == "" || err == nil {
+		return
+	}
+	errClass := SafeProviderErrorClass(err)
+	if errClass == "" {
+		errClass = "provider_error"
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.modelCatalogs == nil {
+		u.modelCatalogs = make(map[modelCatalogKey]providerModelCatalog)
+	}
+	key := modelCatalogKey{backend: backend, identity: identity}
+	entry, exists := u.modelCatalogs[key]
+	if !exists && len(u.modelCatalogs) >= 64 {
 		return
 	}
 	if !observedAt.IsZero() {
 		observedAt = observedAt.UTC()
 	}
-	u.modelCatalogs[backend] = providerModelCatalog{
-		identity:   identity,
-		models:     slices.Clone(models),
-		observedAt: observedAt,
+	entry.errClass = errClass
+	if !entry.hasCatalog {
+		entry.observedAt = observedAt
 	}
+	u.modelCatalogs[key] = entry
 }
 
 func (u *ProviderUsage) ModelCatalog(backend, identity string) ([]AgentModel, bool) {
+	models, ok, _ := u.ModelCatalogStatus(backend, identity)
+	return models, ok
+}
+
+func (u *ProviderUsage) ModelCatalogStatus(backend, identity string) ([]AgentModel, bool, string) {
 	if u == nil || backend == "" {
-		return nil, false
+		return nil, false, ""
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	entry, ok := u.modelCatalogs[backend]
-	if !ok || entry.identity != identity {
-		return nil, false
+	entry, ok := u.modelCatalogs[modelCatalogKey{backend: backend, identity: identity}]
+	if !ok {
+		return nil, false, ""
 	}
-	return slices.Clone(entry.models), true
+	if !entry.hasCatalog {
+		return nil, false, entry.errClass
+	}
+	return slices.Clone(entry.models), true, entry.errClass
 }
 
 func isProviderAuthRequiredError(err error) bool {
@@ -355,6 +428,8 @@ func SafeProviderErrorClass(err error) string {
 		return "permission_denied"
 	case errors.Is(err, ErrCapacityReadUnsupported):
 		return "unsupported"
+	case errors.Is(err, ErrInvalidModelCatalog):
+		return "invalid_catalog"
 	}
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) {
@@ -411,7 +486,7 @@ func (u *ProviderUsage) RefreshAccountAsync(ctx context.Context, cfg config.Agen
 				info, readErr := read.info, read.err
 				u.capacityMu.Unlock()
 				if readErr == nil {
-					u.observeAccountAndBilling(cfg.ID, "", info.AccountLabel, info.AccountKnown, info.Billing)
+					u.observeAccountAndBilling(cfg.ID, "", info.AccountLabel, info.AccountKnown, info.Billing, read.at)
 				}
 				return false
 			}
@@ -449,7 +524,7 @@ func (u *ProviderUsage) RefreshAccountAsync(ctx context.Context, cfg config.Agen
 		u.capacityMu.Unlock()
 		if err == nil {
 			for _, id := range waiters {
-				u.observeAccountAndBilling(id, "", info.AccountLabel, info.AccountKnown, info.Billing)
+				u.observeAccountAndBilling(id, "", info.AccountLabel, info.AccountKnown, info.Billing, now)
 			}
 		} else if ctx.Err() == nil {
 			slog.Warn("provider account refresh failed", "backend", cfg.ID, "error", SafeProviderErrorClass(err))
@@ -465,6 +540,54 @@ func (u *ProviderUsage) Wait() {
 	u.asyncWG.Wait()
 }
 
+func (u *ProviderUsage) latestObservedAtLocked(backend string) time.Time {
+	var latest time.Time
+	if avail, ok := u.availability[backend]; ok && avail.observedAt.After(latest) {
+		latest = avail.observedAt
+	}
+	for _, window := range u.windows[backend] {
+		if window.ObservedAt.After(latest) {
+			latest = window.ObservedAt
+		}
+	}
+	if at, ok := u.accountObservedAt[backend]; ok && at.After(latest) {
+		latest = at
+	}
+	return latest
+}
+
+func (u *ProviderUsage) recordAccountObservedAtLocked(backend string, at time.Time) {
+	if backend == "" || at.IsZero() {
+		return
+	}
+	at = at.UTC()
+	if u.accountObservedAt == nil {
+		u.accountObservedAt = make(map[string]time.Time)
+	}
+	if prev, exists := u.accountObservedAt[backend]; exists {
+		if at.After(prev) {
+			u.accountObservedAt[backend] = at
+		}
+		return
+	}
+	if len(u.accountObservedAt) < 32 {
+		u.accountObservedAt[backend] = at
+	}
+}
+
+func (u *ProviderUsage) wouldSwitchAccountLocked(backend, accountID, label string) bool {
+	accountID = strings.TrimSpace(accountID)
+	label = strings.TrimSpace(label)
+	if !providercapacity.ValidAccountLabel(label) {
+		label = ""
+	}
+	prevID := u.accountIDs[backend]
+	prevLabel := u.accountLabels[backend]
+	return (prevID != "" && accountID != "" && prevID != accountID) ||
+		(prevLabel != "" && label != prevLabel) ||
+		(accountID == "" && label == "")
+}
+
 func (u *ProviderUsage) observeCapacity(backend string, observation CapacityObservation, observedAt time.Time, err error) {
 	if u == nil || backend == "" {
 		return
@@ -472,12 +595,29 @@ func (u *ProviderUsage) observeCapacity(backend string, observation CapacityObse
 	if err != nil && !errors.Is(err, ErrCapacityReadUnsupported) {
 		return
 	}
+	obsAt := observedAt
+	if _, _, limitAt := availabilityFromRateLimits(observation.RateLimits); !limitAt.IsZero() {
+		obsAt = limitAt
+	}
+	if !obsAt.IsZero() {
+		obsAt = obsAt.UTC()
+	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if observation.AccountKnown || observation.AccountID != "" || strings.TrimSpace(observation.AccountLabel) != "" {
-		u.observeAccountLocked(backend, observation.AccountID, observation.AccountLabel)
+	latest := u.latestObservedAtLocked(backend)
+	stale := !obsAt.IsZero() && !latest.IsZero() && obsAt.Before(latest)
+	hasAccount := observation.AccountKnown || observation.AccountID != "" || strings.TrimSpace(observation.AccountLabel) != ""
+	if stale {
+		if hasAccount && u.wouldSwitchAccountLocked(backend, observation.AccountID, observation.AccountLabel) {
+			return
+		}
+	} else {
+		if hasAccount {
+			u.observeAccountLocked(backend, observation.AccountID, observation.AccountLabel)
+			u.recordAccountObservedAtLocked(backend, obsAt)
+		}
+		u.observeBillingLocked(backend, observation.Billing)
 	}
-	u.observeBillingLocked(backend, observation.Billing)
 	if err == nil {
 		u.observeWindowsLocked(backend, observation.RateLimits)
 		availability, resetAt, at := u.availabilityFromCapacityLocked(backend, observation, observedAt)
@@ -487,14 +627,22 @@ func (u *ProviderUsage) observeCapacity(backend string, observation CapacityObse
 	}
 }
 
-func (u *ProviderUsage) observeAccountAndBilling(backend, accountID, label string, accountKnown bool, billing string) {
+func (u *ProviderUsage) observeAccountAndBilling(backend, accountID, label string, accountKnown bool, billing string, observedAt time.Time) {
 	if u == nil || backend == "" {
 		return
 	}
+	if !observedAt.IsZero() {
+		observedAt = observedAt.UTC()
+	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	latest := u.latestObservedAtLocked(backend)
+	if !observedAt.IsZero() && !latest.IsZero() && observedAt.Before(latest) {
+		return
+	}
 	if accountKnown || accountID != "" || strings.TrimSpace(label) != "" {
 		u.observeAccountLocked(backend, accountID, label)
+		u.recordAccountObservedAtLocked(backend, observedAt)
 	}
 	u.observeBillingLocked(backend, billing)
 }

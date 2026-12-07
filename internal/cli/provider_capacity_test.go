@@ -777,6 +777,46 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 			t.Fatalf("expired reset report = %+v, want unknown with cleared ResetAt", expiredReports[0])
 		}
 	})
+
+	t.Run("newer exhausted file-backed report survives older available poll", func(t *testing.T) {
+		t.Parallel()
+		heartbeatAt := time.Date(2026, 4, 10, 12, 0, 0, 0, time.UTC)
+		olderPollAt := heartbeatAt.Add(-5 * time.Minute)
+		newerFileAt := heartbeatAt.Add(-10 * time.Second)
+		fileResetAt := heartbeatAt.Add(30 * time.Minute)
+		pct := 15.0
+
+		usage := &runner.ProviderUsage{}
+		cfg := workflowconfig.AgentBackend{ID: "codex", Kind: workflowconfig.AgentBackendCodex}
+		if err := usage.PollProvider(t.Context(), cfg, fakeAntigravityCapacityBackend{
+			read: func(context.Context) (runner.CapacityObservation, error) {
+				return runner.CapacityObservation{
+					Billing: "subscription",
+					RateLimits: &telemetry.RateLimits{
+						Primary: &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: &pct, ObservedAt: &olderPollAt},
+					},
+				}, nil
+			},
+		}, olderPollAt); err != nil {
+			t.Fatal(err)
+		}
+
+		reports := withProviderUsageAt([]providercapacity.Report{{
+			Provider:     "openai",
+			Backend:      "codex",
+			AccountAlias: "runner-alias",
+			Models:       []string{"provider_default"},
+			Availability: "exhausted",
+			ObservedAt:   newerFileAt,
+			ResetAt:      fileResetAt,
+		}}, []*runner.ProviderUsage{usage}, heartbeatAt)
+		if err := providercapacity.Validate(reports); err != nil {
+			t.Fatalf("Validate() = %v", err)
+		}
+		if reports[0].Availability != "exhausted" || !reports[0].ResetAt.Equal(fileResetAt) || !reports[0].ObservedAt.Equal(newerFileAt) || reports[0].State(heartbeatAt) != "exhausted" {
+			t.Fatalf("newer file + older poll = %+v, state=%q, want exhausted with ResetAt=%v ObservedAt=%v", reports[0], reports[0].State(heartbeatAt), fileResetAt, newerFileAt)
+		}
+	})
 }
 
 type fakeAntigravityCapacityBackend struct {

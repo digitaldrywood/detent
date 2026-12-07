@@ -94,11 +94,30 @@ func runnerProviderReportsWithProbes(ctx context.Context, configuration func() g
 			if localIndex >= 0 {
 				local = report.LocalBackends[localIndex]
 			}
+			required := make(map[string]struct{}, len(report.Models)+len(routes)+1)
+			for _, id := range report.Models {
+				required[id] = struct{}{}
+			}
+			for _, route := range routes {
+				if route.BackendID == backend.ID && route.Identity == identity {
+					required[route.Model] = struct{}{}
+				}
+			}
+			required["provider_default"] = struct{}{}
+			discoveredBudget := providercapacity.MaxModels - len(required)
 			for _, model := range catalog {
 				for _, id := range []string{model.ID, model.Model} {
-					if id != "" && !slices.Contains(local.Models, id) {
-						local.Models = append(local.Models, id)
+					if id == "" || !providercapacity.ValidModelID(id) || slices.Contains(local.Models, id) {
+						continue
 					}
+					if _, isRequired := required[id]; !isRequired {
+						if discoveredBudget <= 0 {
+							continue
+						}
+						required[id] = struct{}{}
+						discoveredBudget--
+					}
+					local.Models = append(local.Models, id)
 				}
 			}
 			for _, route := range routes {
@@ -205,12 +224,19 @@ func runnerPublishesProviderReports(cfg globalconfig.Config) bool {
 
 func cachedProviderModels(usage *runner.ProviderUsage) func(context.Context, workflowconfig.AgentBackend) ([]runner.AgentModel, error) {
 	return func(_ context.Context, cfg workflowconfig.AgentBackend) ([]runner.AgentModel, error) {
-		models, ok := usage.ModelCatalog(cfg.ID, workflowconfig.ProviderIdentity(cfg))
-		if !ok {
-			return nil, nil
+		models, ok, errClass := usage.ModelCatalogStatus(cfg.ID, workflowconfig.ProviderIdentity(cfg))
+		if ok {
+			return models, nil
 		}
-		return models, nil
+		if errClass != "" && !hasLiveProviderUsage(usage.Snapshot(cfg.ID)) {
+			return nil, fmt.Errorf("provider model catalog unavailable (%s)", errClass)
+		}
+		return nil, nil
 	}
+}
+
+func hasLiveProviderUsage(snap runner.ProviderUsageSnapshot) bool {
+	return len(snap.Windows) > 0 || (snap.Availability != "" && snap.Availability != "unknown")
 }
 
 func runnerProviderModels(ctx context.Context, cfg workflowconfig.AgentBackend) ([]runner.AgentModel, error) {
@@ -254,24 +280,29 @@ func withProviderUsageAt(reports []providercapacity.Report, usage []*runner.Prov
 				reports[i].UsageWindows = mergeUsageWindows(reports[i].UsageWindows, snap.Windows)
 			}
 			if snap.Availability != "" {
-				refTime := observedAt
-				if refTime.IsZero() {
-					refTime = reports[i].ObservedAt
-				}
-				stale := !observedAt.IsZero() && !snap.StatusObservedAt.IsZero() && observedAt.Sub(snap.StatusObservedAt) > providerAvailabilityMaxAge
-				expiredReset := snap.Availability == "exhausted" && !snap.ResetAt.IsZero() && !snap.ResetAt.After(refTime)
-				if stale || expiredReset {
-					reports[i].Availability = "unknown"
-					reports[i].ResetAt = time.Time{}
-				} else {
-					reports[i].Availability = snap.Availability
-					if !observedAt.IsZero() && snap.StatusObservedAt.After(reports[i].ObservedAt) && observedAt.After(reports[i].ObservedAt) {
-						reports[i].ObservedAt = observedAt
+				fileNewer := reports[i].Availability != "" && reports[i].Availability != "unknown" &&
+					!reports[i].ObservedAt.IsZero() &&
+					(snap.StatusObservedAt.IsZero() || reports[i].ObservedAt.After(snap.StatusObservedAt))
+				if !fileNewer {
+					refTime := observedAt
+					if refTime.IsZero() {
+						refTime = reports[i].ObservedAt
 					}
-					if !snap.ResetAt.IsZero() && snap.ResetAt.After(reports[i].ObservedAt) {
-						reports[i].ResetAt = snap.ResetAt
-					} else {
+					stale := !observedAt.IsZero() && !snap.StatusObservedAt.IsZero() && observedAt.Sub(snap.StatusObservedAt) > providerAvailabilityMaxAge
+					expiredReset := snap.Availability == "exhausted" && !snap.ResetAt.IsZero() && !snap.ResetAt.After(refTime)
+					if stale || expiredReset {
+						reports[i].Availability = "unknown"
 						reports[i].ResetAt = time.Time{}
+					} else {
+						reports[i].Availability = snap.Availability
+						if !observedAt.IsZero() && snap.StatusObservedAt.After(reports[i].ObservedAt) && observedAt.After(reports[i].ObservedAt) {
+							reports[i].ObservedAt = observedAt
+						}
+						if !snap.ResetAt.IsZero() && snap.ResetAt.After(reports[i].ObservedAt) {
+							reports[i].ResetAt = snap.ResetAt
+						} else {
+							reports[i].ResetAt = time.Time{}
+						}
 					}
 				}
 			}

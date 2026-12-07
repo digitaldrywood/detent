@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -518,8 +519,11 @@ func TestProviderUsagePoller(t *testing.T) {
 				models: cachedProviderModels(usage),
 			}, usage)
 			reports, err := source()
-			if err != nil || len(reports) != 1 {
-				t.Fatalf("source() after ListModels ResponseError = (%+v, %v), want 1 non-failing report", reports, err)
+			if !errors.Is(err, providercapacity.ErrCatalogUnavailable) || len(reports) != 0 {
+				t.Fatalf("source() after ListModels ResponseError = (%+v, %v), want ErrCatalogUnavailable", reports, err)
+			}
+			if strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "Bearer") {
+				t.Fatalf("catalog error leaked provider payload: %v", err)
 			}
 
 			cancel()
@@ -636,6 +640,223 @@ func TestProviderUsagePoller(t *testing.T) {
 
 			cancel()
 			<-done
+		})
+	})
+
+	t.Run("distinct provider identities sharing one backend ID preserve both discovery catalogs across a poll round", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			writeWorkflow := func(name, provider, routeModel string) globalconfig.Project {
+				t.Helper()
+				path := filepath.Join(t.TempDir(), "WORKFLOW.md")
+				raw := fmt.Sprintf("---\nagents:\n  backends:\n    - id: codex-shared\n      kind: codex\n      provider: %s\n  routes:\n    - name: default\n      default: true\n      backend: codex-shared\n      model: %s\n---\nWork on the issue.\n", provider, routeModel)
+				if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				return globalconfig.Project{ID: name, Workflow: path}
+			}
+			cfg := globalconfig.Config{
+				Client: globalconfig.HubClient{IdentityFile: "enrolled"},
+				Projects: []globalconfig.Project{
+					writeWorkflow("proj-a", "provider-a", "route-a"),
+					writeWorkflow("proj-b", "provider-b", "route-b"),
+				},
+			}
+			usage := &runner.ProviderUsage{}
+			pollerCtx, cancel := context.WithCancel(t.Context())
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				runProviderUsagePoller(pollerCtx, providerUsagePoller{
+					configuration: func() globalconfig.Config { return cfg },
+					usage:         usage,
+					interval:      time.Hour,
+					jitter:        func(d time.Duration) time.Duration { return d },
+					buildBackend: func(backend workflowconfig.AgentBackend) (runner.AgentBackend, error) {
+						return fakePollerCatalogAndCapacityBackend{
+							account: backend.Provider + "-home",
+							list: func(context.Context, runner.AgentProcessRequest) ([]runner.AgentModel, error) {
+								if backend.Provider == "provider-a" {
+									return []runner.AgentModel{{ID: "discovered-a", Model: "discovered-a"}}, nil
+								}
+								return []runner.AgentModel{{ID: "discovered-b", Model: "discovered-b"}}, nil
+							},
+							read: func(context.Context) (runner.CapacityObservation, error) {
+								return runner.CapacityObservation{}, runner.ErrCapacityReadUnsupported
+							},
+						}, nil
+					},
+				})
+			}()
+
+			synctest.Wait()
+
+			source := runnerProviderReportsWithProbes(t.Context(), func() globalconfig.Config { return cfg }, "example-runner", time.Now, providerReportProbes{
+				models: cachedProviderModels(usage),
+			}, usage)
+			reports, err := source()
+			if err != nil || len(reports) != 1 {
+				t.Fatalf("source() = (%+v, %v), want 1 merged backend report", reports, err)
+			}
+			if err := providercapacity.Validate(reports); err != nil {
+				t.Fatalf("Validate() = %v", err)
+			}
+			if len(reports[0].LocalBackends) != 2 {
+				t.Fatalf("LocalBackends = %+v, want 2 distinct identities", reports[0].LocalBackends)
+			}
+			if !slices.Contains(reports[0].LocalBackends[0].Models, "discovered-a") || !slices.Contains(reports[0].LocalBackends[1].Models, "discovered-b") {
+				t.Fatalf("distinct identity discovery models lost: %+v", reports[0].LocalBackends)
+			}
+			if !slices.Contains(reports[0].Models, "discovered-a") || !slices.Contains(reports[0].Models, "discovered-b") {
+				t.Fatalf("merged report models missing discovery models: %+v", reports[0].Models)
+			}
+
+			cancel()
+			<-done
+		})
+	})
+
+	t.Run("oversized or failed catalog preserves prior valid catalog and isolates healthy peers", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			cfg := globalconfig.Config{
+				Global: globalconfig.Settings{
+					MaxConcurrentAgents: 2,
+					Agents: workflowconfig.Agents{
+						Backends: []workflowconfig.AgentBackend{
+							{ID: "codex", Kind: workflowconfig.AgentBackendCodex},
+							{ID: "claude", Kind: workflowconfig.AgentBackendClaudeCode},
+						},
+					},
+				},
+			}
+			oversized := make([]runner.AgentModel, providercapacity.MaxModels)
+			for i := range oversized {
+				id := fmt.Sprintf("oversized-%03d", i)
+				oversized[i] = runner.AgentModel{ID: id, Model: id}
+			}
+
+			// Case 1: valid catalog followed by oversized 128-model catalog keeps prior valid catalog and peer report.
+			usage := &runner.ProviderUsage{}
+			var returnOversized atomic.Bool
+			var logMu sync.Mutex
+			var logBuf bytes.Buffer
+			logger := slog.New(slog.NewTextHandler(&lockedWriter{mu: &logMu, w: &logBuf}, nil))
+
+			pollerCtx, cancel := context.WithCancel(t.Context())
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				runProviderUsagePoller(pollerCtx, providerUsagePoller{
+					configuration: func() globalconfig.Config { return cfg },
+					usage:         usage,
+					interval:      time.Hour,
+					jitter:        func(d time.Duration) time.Duration { return d },
+					logger:        logger,
+					buildBackend: func(backend workflowconfig.AgentBackend) (runner.AgentBackend, error) {
+						return fakePollerCatalogAndCapacityBackend{
+							account: backend.ID + "-home",
+							list: func(context.Context, runner.AgentProcessRequest) ([]runner.AgentModel, error) {
+								if backend.ID == "codex" && returnOversized.Load() {
+									return oversized, nil
+								}
+								return []runner.AgentModel{{ID: backend.ID + "-valid", Model: backend.ID + "-valid"}}, nil
+							},
+							read: func(context.Context) (runner.CapacityObservation, error) {
+								now := time.Now().UTC()
+								pct := 10.0
+								return runner.CapacityObservation{
+									Billing: "subscription",
+									RateLimits: &telemetry.RateLimits{
+										Primary: &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: &pct, ObservedAt: &now},
+									},
+								}, nil
+							},
+						}, nil
+					},
+				})
+			}()
+
+			synctest.Wait()
+			returnOversized.Store(true)
+			time.Sleep(time.Hour)
+			synctest.Wait()
+
+			source := runnerProviderReportsWithProbes(t.Context(), func() globalconfig.Config { return cfg }, "example-runner", time.Now, providerReportProbes{
+				models: cachedProviderModels(usage),
+			}, usage)
+			reports, err := source()
+			if err != nil || len(reports) != 2 {
+				t.Fatalf("after oversized catalog with prior valid catalog, source() = (%+v, %v), want 2 valid reports", reports, err)
+			}
+			if err := providercapacity.Validate(reports); err != nil {
+				t.Fatalf("Validate() = %v", err)
+			}
+			codexIdx := slices.IndexFunc(reports, func(r providercapacity.Report) bool { return r.Backend == "codex" })
+			if codexIdx < 0 || !slices.Contains(reports[codexIdx].Models, "codex-valid") {
+				t.Fatalf("codex prior valid catalog not preserved: %+v", reports)
+			}
+			cancel()
+			<-done
+
+			logMu.Lock()
+			logged := logBuf.String()
+			logMu.Unlock()
+			if !strings.Contains(logged, "backend=codex") || !strings.Contains(logged, "error=invalid_catalog") {
+				t.Fatalf("expected invalid_catalog warning for codex, got %q", logged)
+			}
+
+			// Case 2: failed backend without prior catalog or live usage is omitted while healthy peer still reports.
+			usage2 := &runner.ProviderUsage{}
+			pollerCtx2, cancel2 := context.WithCancel(t.Context())
+			done2 := make(chan struct{})
+			go func() {
+				defer close(done2)
+				runProviderUsagePoller(pollerCtx2, providerUsagePoller{
+					configuration: func() globalconfig.Config { return cfg },
+					usage:         usage2,
+					interval:      time.Hour,
+					jitter:        func(d time.Duration) time.Duration { return d },
+					buildBackend: func(backend workflowconfig.AgentBackend) (runner.AgentBackend, error) {
+						return fakePollerCatalogAndCapacityBackend{
+							account: backend.ID + "-home",
+							list: func(context.Context, runner.AgentProcessRequest) ([]runner.AgentModel, error) {
+								if backend.ID == "codex" {
+									return oversized, nil
+								}
+								return []runner.AgentModel{{ID: "claude-valid", Model: "claude-valid"}}, nil
+							},
+							read: func(context.Context) (runner.CapacityObservation, error) {
+								if backend.ID == "codex" {
+									return runner.CapacityObservation{}, runner.ErrCapacityReadUnsupported
+								}
+								now := time.Now().UTC()
+								pct := 22.0
+								return runner.CapacityObservation{
+									Billing: "subscription",
+									RateLimits: &telemetry.RateLimits{
+										Primary: &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: &pct, ObservedAt: &now},
+									},
+								}, nil
+							},
+						}, nil
+					},
+				})
+			}()
+
+			synctest.Wait()
+			source2 := runnerProviderReportsWithProbes(t.Context(), func() globalconfig.Config { return cfg }, "example-runner", time.Now, providerReportProbes{
+				models: cachedProviderModels(usage2),
+			}, usage2)
+			reports2, err := source2()
+			if err != nil || len(reports2) != 1 || reports2[0].Backend != "claude" {
+				t.Fatalf("with one failed backend and one healthy peer, source() = (%+v, %v), want only claude", reports2, err)
+			}
+			if err := providercapacity.Validate(reports2); err != nil {
+				t.Fatalf("Validate(reports2) = %v", err)
+			}
+			cancel2()
+			<-done2
 		})
 	})
 }
