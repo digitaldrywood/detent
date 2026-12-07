@@ -164,14 +164,7 @@ func (e *nativeExecution) PhaseReceipts(ctx context.Context, command string) (*t
 		e.phasePlanDigest = continuation.Plan.InputDigest
 	}
 	reviewState := e.stepReviewState() + e.phasePlanDigest
-	landing := e.pendingLandingResolution()
-	resumeLanding := landing != nil && e.executionRole() == runner.RoleMerge && pinned.AttemptID == e.data.AttemptID &&
-		pinned.HeadSHA == landing.HeadSHA && pinned.PolicyID == lease.PolicyID
 	e.mu.Unlock()
-	if resumeLanding {
-		continuation.LastPushed = &pinned
-		return &continuation, nil
-	}
 	if planPending {
 		continuation.LastPushed, continuation.NextPhase = &pinned, runner.RunModePlan
 		return &continuation, nil

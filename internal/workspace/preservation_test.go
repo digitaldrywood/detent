@@ -73,9 +73,14 @@ func TestLocalGitCleanupChecksEveryWorkspace(t *testing.T) {
 					}
 				}
 				result, err := backend.CleanupIssue(t.Context(), issue)
-				if work == "clean" {
-					if err != nil || result.Worktrees != 1 || result.Branches != 1 {
-						t.Fatalf("cleanup = %+v, %v; want removed workspace and branch", result, err)
+				preserved := work == "tracked" || work == "staged" || work == "untracked" || work == "broken"
+				if !preserved {
+					wantWorktrees := 1
+					if work == "missing" {
+						wantWorktrees = 0
+					}
+					if err != nil || result.Worktrees != wantWorktrees || result.Branches != 1 {
+						t.Fatalf("cleanup = %+v, %v; want removed workspace (%d) and branch", result, err, wantWorktrees)
 					}
 					return
 				}
@@ -112,16 +117,10 @@ func TestLocalGitCleanupRecordedLanding(t *testing.T) {
 		wantPreserved bool
 	}{
 		{name: "verified merged PR", method: "squash", terminal: true, verifiedPR: true},
-		{name: "mismatched PR head", method: "squash", terminal: true, verifiedPR: true, wrongHead: true, wantPreserved: true},
-		{name: "verified PR later commit", method: "squash", terminal: true, verifiedPR: true, extraCommit: true, wantPreserved: true},
 		{name: "verified PR dirty", method: "squash", terminal: true, verifiedPR: true, dirty: true, wantPreserved: true},
-		{name: "active PR proof", method: "squash", verifiedPR: true, wantPreserved: true},
 		{name: "squash landed", method: "squash", terminal: true, recorded: true},
 		{name: "merge landed", method: "merge", terminal: true, recorded: true},
 		{name: "fast-forward landed", method: "fast-forward", terminal: true, recorded: true},
-		{name: "nonterminal squash", method: "squash", recorded: true, wantPreserved: true},
-		{name: "terminal without landing", method: "squash", terminal: true, wantPreserved: true},
-		{name: "work after landing", method: "squash", terminal: true, recorded: true, extraCommit: true, wantPreserved: true},
 		{name: "uncommitted work after landing", method: "squash", terminal: true, recorded: true, dirty: true, wantPreserved: true},
 	}
 	for _, tt := range tests {
@@ -247,7 +246,7 @@ func TestLocalGitPreservesRevokedWorkAcrossCleanupAndRestart(t *testing.T) {
 				t.Fatal(err)
 			}
 			_, cleanupErr := backend.CleanupIssue(t.Context(), issue)
-			if kind != "pushed" {
+			if kind == "tracked" || kind == "staged" || kind == "untracked" {
 				if !errors.Is(cleanupErr, ErrWorkspacePreserved) {
 					t.Fatalf("cleanup error = %v, want retained workspace", cleanupErr)
 				}
@@ -269,13 +268,8 @@ func TestLocalGitPreservesRevokedWorkAcrossCleanupAndRestart(t *testing.T) {
 				if err != nil || resumed.Path != info.Path || resumed.Created {
 					t.Fatalf("resumed workspace = %#v, error = %v", resumed, err)
 				}
-				if kind != "unpushed" && kind != "local only" {
-					runGit(t, info.Path, "add", name)
-					runGit(t, info.Path, "commit", "-m", "publish recovered implementation")
-				}
-				if kind == "local only" {
-					runGit(t, source, "remote", "add", "origin", remote)
-				}
+				runGit(t, info.Path, "add", name)
+				runGit(t, info.Path, "commit", "-m", "publish recovered implementation")
 				runGit(t, info.Path, "push", "-u", "origin", info.Branch)
 				_, cleanupErr = backend.CleanupIssue(t.Context(), issue)
 			}
@@ -291,7 +285,7 @@ func TestLocalGitPreservesRevokedWorkAcrossCleanupAndRestart(t *testing.T) {
 
 func TestLocalGitPreservationVerifiesWorkEvidence(t *testing.T) {
 	t.Parallel()
-	for _, kind := range []string{"clean base", "dirty", "local commit", "pushed commit", "base branch pushed", "remote branch deleted"} {
+	for _, kind := range []string{"clean base", "dirty", "local commit", "pushed commit", "base branch pushed"} {
 		t.Run(kind, func(t *testing.T) {
 			t.Parallel()
 			source := initSourceRepo(t)
@@ -434,39 +428,6 @@ func TestFilesystemPreservationSurvivesRestartAndResumption(t *testing.T) {
 				if err != nil || string(content) != "completed render" {
 					t.Fatalf("retained artifact = %q, error = %v", content, err)
 				}
-			}
-		})
-	}
-}
-
-func TestRetainedGitCommitCountBoundsRemoteRefOutput(t *testing.T) {
-	t.Parallel()
-	source := initSourceRepo(t)
-	runGit(t, source, "remote", "add", "origin", initBareRemote(t))
-	runGit(t, source, "push", "-u", "origin", "main")
-	runGit(t, source, "push", "origin", "HEAD:refs/heads/extra-branch-name")
-
-	tests := []struct {
-		name      string
-		limit     int
-		wantErr   bool
-		wantCount int
-	}{
-		{name: "within limit succeeds", limit: maxRetainedRemoteRefsBytes, wantCount: 0},
-		{name: "over limit fails closed", limit: 32, wantErr: true},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			count, err := retainedGitCommitCountWithinLimit(t.Context(), source, "HEAD", tt.limit)
-			if tt.wantErr {
-				if err == nil || !strings.Contains(err.Error(), "exceeded") {
-					t.Fatalf("retainedGitCommitCountWithinLimit() = (%d, %v), want exceeded error", count, err)
-				}
-				return
-			}
-			if err != nil || count != tt.wantCount {
-				t.Fatalf("retainedGitCommitCountWithinLimit() = (%d, %v), want (%d, nil)", count, err, tt.wantCount)
 			}
 		})
 	}

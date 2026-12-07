@@ -227,7 +227,7 @@ func (l *LocalGit) prepareChangeSourceWorktree(ctx context.Context, info Info, i
 		}
 	}
 	if restore || state.HeadSHA != issue.Source.Version.BaseSHA {
-		if _, err := l.quarantineWorktree(ctx, info.Path); err != nil {
+		if err := l.removeWorktreeForce(ctx, info.Path); err != nil {
 			if issue.Source.Transferred {
 				return false, refuse(LandRefusalHeadMoved, fmt.Sprintf("transferred version %s has unresolved local source custody; reconcile the assigned worktree through source recovery before retrying transfer: %v", issue.Source.Version.ID, err))
 			}

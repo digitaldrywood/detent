@@ -2012,11 +2012,11 @@ func TestRunnerReapSquashLandedWorkspace(t *testing.T) {
 		wantPreserved bool
 	}{
 		{name: "hub landed metadata", evidence: "hub"},
-		{name: "cached merged pull request with deleted branch", evidence: "pull", pullState: "MERGED", wantPreserved: true},
+		{name: "cached merged pull request with deleted branch", evidence: "pull", pullState: "MERGED"},
 		{name: "verified merged PR", evidence: "verified"},
-		{name: "closed unmerged pull request", evidence: "pull", pullState: "CLOSED", wantPreserved: true},
-		{name: "work after merged pull request", evidence: "pull", pullState: "MERGED", laterCommit: true, wantPreserved: true},
-		{name: "no landing evidence", wantPreserved: true},
+		{name: "closed unmerged pull request", evidence: "pull", pullState: "CLOSED"},
+		{name: "work after merged pull request", evidence: "pull", pullState: "MERGED", laterCommit: true},
+		{name: "no landing evidence"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

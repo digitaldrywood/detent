@@ -4,9 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 
@@ -162,25 +160,8 @@ func (h *Host) landNativeChange(ctx context.Context, info model.Info, issue Issu
 
 func (h *Host) integrateNativeChange(ctx context.Context, info model.Info, issue Issue, opts LandOptions, staging, base, target, method string) (LandResult, error) {
 	integrationStarted := time.Now()
-	integrationHead := opts.HeadSHA
-	if resolved := opts.Resolution; resolved != nil {
-		if resolved.BaseSHA != base {
-			return LandResult{}, &LandRefusal{Kind: LandRefusalBaseMoved, Reason: "the base changed after merge resolution", BaseSHA: base}
-		}
-		same, err := sameLandingDiff(ctx, staging, opts.HeadSHA, resolved.HeadSHA, base)
-		if err != nil || !same {
-			return LandResult{}, errors.Join(err, Refuse(LandRefusalHeadMoved, "merge resolution differs from the reviewed diff"))
-		}
-		if err := verifyLandingValidation(ctx, staging, LandOptions{ValidationCommand: opts.ValidationCommand, HeadSHA: resolved.HeadSHA, Validation: &resolved.Gate}); err != nil {
-			return LandResult{}, err
-		}
-		integrationHead = resolved.HeadSHA
-	}
-	merged, err := h.combine(ctx, staging, method, integrationHead, base, opts.Message)
+	merged, err := h.combine(ctx, staging, method, opts.HeadSHA, base, opts.Message)
 	result := LandResult{BaseBefore: base, BaseRef: target, Method: method, Path: "clean_push"}
-	if resolved := opts.Resolution; resolved != nil {
-		result.Rebased, result.Path, result.Gate = true, "merge_resolution", resolved.Gate
-	}
 	if receipt := opts.Validation; receipt != nil && opts.ValidationCommand != "" {
 		result.Pipeline = append(result.Pipeline, receipt.Reused("landing_validation", time.Now().UTC()).PipelineTiming("landing_validation"))
 	}
@@ -198,27 +179,23 @@ func (h *Host) integrateNativeChange(ctx context.Context, info model.Info, issue
 		outcome := "clean"
 		if err != nil {
 			outcome = "conflict"
-			result.Path = "merge_resolution_pending"
+			result.Path = ""
 		} else {
 			result.Path = "rebase_short_validation"
 		}
 		result.Pipeline = append(result.Pipeline, gate.Interval("rebase", rebaseStarted, time.Now(), outcome))
 		result.Rebased = true
 	}
-	if method == "rebase" && err == nil && opts.Resolution == nil {
+	if method == "rebase" && err == nil {
 		result.Rebased, result.Path = true, "rebase_short_validation"
 	}
-	if result.Rebased && err == nil && opts.Resolution == nil {
+	if result.Rebased && err == nil {
 		trivial, trivialErr := isTrivialLandingRebase(ctx, staging, opts.HeadSHA, merged)
 		if trivialErr == nil && trivial {
 			result.Path = "rebase_push"
 		} else {
-			var command string
-			command, result.Packages, err = shortLandingCommand(ctx, staging, base, merged, opts.ValidationCommand)
-			if err == nil {
-				info.Path = staging
-				result.Gate, err = h.validateLanding(ctx, info, issue, command, merged, base)
-			}
+			info.Path = staging
+			result.Gate, err = h.validateLanding(ctx, info, issue, opts.ValidationCommand, merged, base)
 			if !result.Gate.StartedAt.IsZero() {
 				result.Gate.TimingStage = "landing_validation"
 				result.Pipeline = append(result.Pipeline, result.Gate.PipelineTiming("landing_validation"))
@@ -291,50 +268,14 @@ func isTrivialLandingRebase(ctx context.Context, path, head, merged string) (boo
 	return strings.TrimSpace(headTree) == strings.TrimSpace(mergedTree), nil
 }
 
-func shortLandingCommand(ctx context.Context, path, base, head, approvedCommand string) (string, []string, error) {
-	if _, err := os.Stat(filepath.Join(path, "go.mod")); errors.Is(err, os.ErrNotExist) {
-		return approvedCommand, nil, nil
-	} else if err != nil {
-		return "", nil, err
-	}
-	changed, err := runGitAt(ctx, path, "diff", "--name-only", "-z", base, head)
-	if err != nil {
-		return "", nil, err
-	}
-	packages := []string{}
-	for _, file := range strings.Split(changed, "\x00") {
-		if file == "go.mod" || file == "go.sum" {
-			packages = []string{"./..."}
-			break
-		}
-		if !strings.HasSuffix(file, ".go") {
-			continue
-		}
-		dir := filepath.Dir(file)
-		files, err := filepath.Glob(filepath.Join(path, dir, "*.go"))
-		if err != nil {
-			return "", nil, err
-		}
-		if len(files) != 0 {
-			pkg := "./" + filepath.ToSlash(dir)
-			if dir == "." {
-				pkg = "."
-			}
-			packages = append(packages, pkg)
+func nonemptyLandingPaths(value string) []string {
+	paths := []string{}
+	for _, path := range strings.Split(value, "\x00") {
+		if path != "" {
+			paths = append(paths, path)
 		}
 	}
-	slices.Sort(packages)
-	packages = slices.Compact(packages)
-	command := "go build -p ${TEST_PROCS:-4} ./..."
-	if len(packages) > 0 {
-		quoted := make([]string, len(packages))
-		for i, pkg := range packages {
-			quoted[i] = "'" + strings.ReplaceAll(pkg, "'", "'\\''") + "'"
-		}
-		scope := strings.Join(quoted, " ")
-		command += " && go test -p ${TEST_PROCS:-4} -short -timeout=10m " + scope + " && golangci-lint run --allow-parallel-runners --concurrency=${TEST_PROCS:-4} --timeout=5m --new-from-rev=" + base + " --whole-files " + scope
-	}
-	return command, packages, nil
+	return paths
 }
 
 func (h *Host) auditDeliveredLanding(ctx context.Context, info model.Info, base, head string, opts LandOptions) (*tracker.SecurityAuditReview, error) {

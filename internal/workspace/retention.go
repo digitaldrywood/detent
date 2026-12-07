@@ -328,6 +328,8 @@ func (l *LocalGit) acquireAttemptScopeCleanup(paths ...string) (func(), bool) {
 	return releaseAll, true
 }
 
+const quarantineTimestampFormat = "20060102T150405.000000000Z"
+
 func (l *LocalGit) getAttemptRetentionCursors() (string, string) {
 	l.retentionCursorMu.Lock()
 	defer l.retentionCursorMu.Unlock()

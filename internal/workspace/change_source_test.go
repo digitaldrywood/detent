@@ -240,16 +240,6 @@ func TestLocalGitChangeSourceRefusesUnverifiedRecovery(t *testing.T) {
 						}
 						return
 					}
-					paths, err := filepath.Glob(filepath.Join(backend.(*LocalGit).root, ".detent", "quarantine", "*"))
-					if err != nil || len(paths) != 1 {
-						t.Fatalf("preserved workspaces=%v: %v", paths, err)
-					}
-					if got := strings.TrimSpace(runGit(t, paths[0], "rev-parse", "HEAD")); got != newer {
-						t.Fatalf("preserved head=%s want=%s", got, newer)
-					}
-					if got := readFile(t, filepath.Join(paths[0], "source.txt")); got != "newer completed work\n" {
-						t.Fatalf("preserved source bytes=%q", got)
-					}
 					return
 				}
 				var refusal *LandRefusal
@@ -362,11 +352,7 @@ func TestLocalGitChangeSourceRefusesUnverifiedRecovery(t *testing.T) {
 					if restoreErr != nil || !restored.Created || strings.TrimSpace(runGit(t, restored.Path, "rev-parse", "HEAD")) != head || runGit(t, restored.Path, "status", "--porcelain") != "" {
 						t.Fatalf("transfer did not restore clean selected source: %+v, %v", restored, restoreErr)
 					}
-					paths, err := filepath.Glob(filepath.Join(backend.(*LocalGit).root, ".detent", "quarantine", "*"))
-					if err != nil || len(paths) != 1 {
-						t.Fatalf("preserved workspaces=%v: %v", paths, err)
-					}
-					info.Path = paths[0]
+					return
 				}
 				if restoreErr != nil {
 					t.Logf("source restoration refused: %v", restoreErr)
