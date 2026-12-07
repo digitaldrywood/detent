@@ -1933,6 +1933,119 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 		}
 	})
 
+	t.Run("dense shift slot replaced between passes", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name            string
+			maxBackups      int
+			replaceSlot     int
+			passesBefore    int
+			passesAfter     int
+			expectEmptySlot int
+		}{
+			{
+				name:            "final pass shift",
+				maxBackups:      33,
+				replaceSlot:     2,
+				passesBefore:    1,
+				passesAfter:     1,
+				expectEmptySlot: 3,
+			},
+			{
+				name:         "next pass pre-eviction shift slot",
+				maxBackups:   serviceLogExcessBackupPassLimit,
+				replaceSlot:  serviceLogExcessBackupPassLimit - 1,
+				passesBefore: 1,
+				passesAfter:  1,
+			},
+			{
+				name:            "mid-pass shift",
+				maxBackups:      130,
+				replaceSlot:     50,
+				passesBefore:    2,
+				passesAfter:     2,
+				expectEmptySlot: 51,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				root := t.TempDir()
+				configPath := filepath.Join(root, "global.yaml")
+				_, errPath := service.LogPaths(service.Config{ConfigPath: configPath})
+				stream := openServiceLogFixture(t, errPath)
+				defer stream.Close()
+
+				for i := 1; i <= tc.maxBackups; i++ {
+					if err := os.WriteFile(rotatedLogPath(errPath, i), []byte(fmt.Sprintf("slot-%03d", i)), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				activeBody := strings.Repeat("a", 32) + "ACTIVE-SHIFT-016"
+				if _, err := stream.WriteString(activeBody); err != nil {
+					t.Fatal(err)
+				}
+
+				log := serviceLog{path: errPath, stream: stream}
+				defer func() {
+					if err := log.close(); err != nil {
+						t.Fatalf("close serviceLog: %v", err)
+					}
+				}()
+
+				rotation := logRotation{MaxSizeBytes: 16, MaxBackups: tc.maxBackups}
+				for pass := 1; pass <= tc.passesBefore; pass++ {
+					if err := log.retain(rotation); err != nil {
+						t.Fatalf("pre-replace pass %d retain() error = %v", pass, err)
+					}
+					assertServiceLogText(t, errPath, activeBody)
+				}
+
+				targetSlot := rotatedLogPath(errPath, tc.replaceSlot)
+				renamed := filepath.Join(filepath.Dir(errPath), "renamed-shift-slot.log")
+				originalBody := fmt.Sprintf("slot-%03d", tc.replaceSlot)
+				replacementBody := "replacement-slot"
+				if err := os.Rename(targetSlot, renamed); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(targetSlot, []byte(replacementBody), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				for pass := 1; pass <= tc.passesAfter; pass++ {
+					if err := log.retain(rotation); err != nil {
+						t.Fatalf("post-replace pass %d retain() error = %v", pass, err)
+					}
+				}
+
+				assertServiceLogText(t, errPath, activeBody)
+				assertServiceLogText(t, targetSlot, replacementBody)
+				assertServiceLogText(t, renamed, originalBody)
+				for i := 1; i < tc.replaceSlot; i++ {
+					assertServiceLogText(t, rotatedLogPath(errPath, i), fmt.Sprintf("slot-%03d", i))
+				}
+				if tc.expectEmptySlot > 0 {
+					if _, err := os.Lstat(rotatedLogPath(errPath, tc.expectEmptySlot)); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("expected gap slot %d to remain empty, got %v", tc.expectEmptySlot, err)
+					}
+					for i := tc.expectEmptySlot + 1; i <= tc.maxBackups; i++ {
+						assertServiceLogText(t, rotatedLogPath(errPath, i), fmt.Sprintf("slot-%03d", i-1))
+					}
+				} else {
+					assertServiceLogText(t, rotatedLogPath(errPath, tc.maxBackups), fmt.Sprintf("slot-%03d", tc.maxBackups))
+				}
+				entries, err := os.ReadDir(filepath.Dir(errPath))
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, entry := range entries {
+					if strings.HasPrefix(entry.Name(), filepath.Base(errPath)+".snapshot-") {
+						t.Fatalf("abandoned snapshot left after replaced shift slot: %s", entry.Name())
+					}
+				}
+			})
+		}
+	})
+
 	t.Run("dense multi-pass preserves intervening writes", func(t *testing.T) {
 		t.Parallel()
 		root := t.TempDir()
