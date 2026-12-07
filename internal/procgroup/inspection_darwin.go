@@ -28,6 +28,15 @@ func inspectProcess(pid int) (Identity, error) {
 	return Identity{PID: pid, GroupID: int(info.Eproc.Pgid), StartedAt: time.Unix(info.Proc.P_starttime.Sec, int64(info.Proc.P_starttime.Usec)*int64(time.Microsecond)).UTC()}, nil
 }
 
+const (
+	darwinProcStatZombie = 5
+	darwinProcFlagWExit  = 0x00002000
+)
+
+func darwinProcessExited(stat int8, flag int32) bool {
+	return stat == darwinProcStatZombie || flag&darwinProcFlagWExit != 0
+}
+
 func inspectProcessGroup(group int) ([]processGroupMember, error) {
 	table, err := unix.SysctlKinfoProcSlice("kern.proc.all")
 	if err != nil {
@@ -39,7 +48,7 @@ func inspectProcessGroup(group int) ([]processGroupMember, error) {
 			continue
 		}
 		state := "alive"
-		if info.Proc.P_stat == 5 {
+		if darwinProcessExited(info.Proc.P_stat, info.Proc.P_flag) {
 			state = "Z"
 		}
 		members = append(members, processGroupMember{pid: strconv.Itoa(int(info.Proc.P_pid)), ppid: strconv.Itoa(int(info.Eproc.Ppid)), state: state, command: unix.ByteSliceToString(info.Proc.P_comm[:])})
