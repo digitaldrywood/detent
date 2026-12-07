@@ -1459,9 +1459,11 @@ describe("Sprite setup and attention commands", () => {
     hostname: "sprite-alpha",
     health: "needs_attention",
     sprite: { name: "sprite-alpha", organization: "example-org-one", status: "running", can_wake: true, wake_failed: false },
+    project_checkouts: {
+      prj_known: { status: "missing", message: "Cannot clone https://github.com/example-org/example-project.git", fix_command: "gh auth login" },
+    },
     problems: [
       { code: "backend_missing", subject: "codex", check: "provider sign-in", message: "not signed in", fix_command: "codex login --device-auth", fix_hint: "Sign in on this runner.", first_seen: "2026-10-31T20:00:00Z" },
-      { code: "checkout_missing", project_id: "prj_known", message: "Cannot clone repository", fix_command: "gh auth login --hostname github.com --git-protocol https", fix_hint: "Authenticate GitHub.", first_seen: "2026-10-31T20:00:00Z" },
       { code: "settings_invalid", check: "commit_signing", message: "Commit signing unavailable; runner commits are unsigned.", fix_hint: "Restore a signing key usable without pinentry; startup-unavailable signing requires a runner restart.", first_seen: "2026-10-31T20:00:00Z" },
     ],
   };
@@ -1516,26 +1518,31 @@ describe("Sprite setup and attention commands", () => {
     expect(freshActions.getByText("gh auth setup-git")).toBeTruthy();
     expect(freshActions.getByTestId("sprite-commit-signing-guidance")).toBeTruthy();
 
-    // Partial sign-in: GitHub cleared, Codex still pending.
-    const partial = { ...spriteAlpha, problems: [spriteAlpha.problems[0]!] };
+    const readyCheckouts = { prj_known: { status: "ready" as const } };
+
+    // Partial sign-in: GitHub checkout ready, Codex still pending.
+    const partial = { ...spriteAlpha, project_checkouts: readyCheckouts, problems: [spriteAlpha.problems[0]!] };
     rerender(<RunnerDetailPage runner={partial} projects={PROJECTS} editable={false} onClose={vi.fn()} />);
     const partialActions = within(screen.getByTestId("sprite-setup-actions"));
     expect(partialActions.getByText("codex login --device-auth")).toBeTruthy();
+    expect(partialActions.queryByText("gh auth login --hostname github.com --git-protocol https")).toBeNull();
     expect(partialActions.queryByText("gh auth setup-git")).toBeNull();
     expect(partialActions.queryByTestId("sprite-commit-signing-guidance")).toBeNull();
 
     // Signing-only failure: Codex & GitHub cleared, only commit_signing remains.
-    const signingOnly = { ...spriteAlpha, problems: [spriteAlpha.problems[2]!] };
+    const signingOnly = { ...spriteAlpha, project_checkouts: readyCheckouts, problems: [spriteAlpha.problems[1]!] };
     rerender(<RunnerDetailPage runner={signingOnly} projects={PROJECTS} editable={false} onClose={vi.fn()} />);
     const signingActions = within(screen.getByTestId("sprite-setup-actions"));
     expect(signingActions.getByText("sprite console -o example-org-one -s sprite-alpha")).toBeTruthy();
     expect(signingActions.queryByText("codex login --device-auth")).toBeNull();
+    expect(signingActions.queryByText("gh auth login --hostname github.com --git-protocol https")).toBeNull();
     expect(signingActions.queryByText("gh auth setup-git")).toBeNull();
     expect(signingActions.getByTestId("sprite-commit-signing-guidance")).toBeTruthy();
 
     // Missing executable vs missing credentials distinction.
     const missingCli = {
       ...spriteAlpha,
+      project_checkouts: readyCheckouts,
       problems: [{ code: "backend_missing", subject: "codex", check: "codex --version", message: "The backend prerequisite codex is missing from PATH.", fix_command: "npm install -g @openai/codex", fix_hint: "Install Codex CLI.", first_seen: "2026-10-31T20:00:00Z" }],
     };
     rerender(<RunnerDetailPage runner={missingCli} projects={PROJECTS} editable={false} onClose={vi.fn()} />);
@@ -1545,7 +1552,7 @@ describe("Sprite setup and attention commands", () => {
     expect(missingCliActions.getByText("npm install -g @openai/codex")).toBeTruthy();
 
     // All readiness checks cleared: setup commands disappear.
-    const ready = { ...spriteAlpha, health: "healthy", problems: [] };
+    const ready = { ...spriteAlpha, health: "healthy", project_checkouts: readyCheckouts, problems: [] };
     rerender(<RunnerDetailPage runner={ready} projects={PROJECTS} editable={false} onClose={vi.fn()} />);
     expect(screen.queryByTestId("sprite-setup-actions")).toBeNull();
     expect(screen.queryByText(/sprite console/)).toBeNull();

@@ -4,6 +4,10 @@ import (
 	"net/http"
 	"testing"
 	"time"
+
+	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 )
 
 func TestHostedFleetSprites(t *testing.T) {
@@ -103,8 +107,12 @@ func TestHostedFleetSprites(t *testing.T) {
 				if tt.wakeFailure && !candidate.Sprite.WakeFailed {
 					t.Fatal("failed provider wake was not preserved in the fleet read")
 				}
-				if tt.known && tt.token && !tt.hidden && candidate.Sprite.Organization != "detent-test" {
-					t.Fatalf("sprite organization = %q, want %q", candidate.Sprite.Organization, "detent-test")
+				wantOrg := ""
+				if tt.known && tt.token && !tt.hidden && tt.status != "missing" && tt.status != "redirect" && tt.organization == "" {
+					wantOrg = "detent-test"
+				}
+				if candidate.Sprite != nil && candidate.Sprite.Organization != wantOrg {
+					t.Fatalf("sprite organization = %q, want %q", candidate.Sprite.Organization, wantOrg)
 				}
 			}
 			if !listed {
@@ -116,6 +124,74 @@ func TestHostedFleetSprites(t *testing.T) {
 					t.Fatalf("provider reads were not attributed to the fleet reader: %d, %v", auditUses, err)
 				}
 			}
+		})
+	}
+}
+
+func TestHostedFleetSpriteOrganizationSelection(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name         string
+		managedOrg   string
+		secondOrg    string
+		wantOrg      string
+	}{
+		{name: "managed member prefers stored provider organization over conflicting project tokens", managedOrg: "managed-org", secondOrg: "other-org", wantOrg: "managed-org"},
+		{name: "online unmanaged Sprite omits organization when visible project tokens disagree", secondOrg: "other-org", wantOrg: ""},
+		{name: "online unmanaged Sprite publishes organization when visible project tokens agree", secondOrg: "detent-test", wantOrg: "detent-test"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			f, scope, runners := newSpriteWakeFixture(t, nil, true, 0, "customer-host")
+			second := newNativeFixture(t, f.service, f.project.OrganizationID, "second")
+			spriteFixtureExec(t, f, "UPDATE runner_identities SET scope='organization' WHERE organization_id=$1 AND runner_id=$2", scope.Organization, runners[0].binding.RunnerID)
+			spriteFixtureExec(t, f, "UPDATE machines SET sprite_name=$1 WHERE organization_id=$2 AND id=$3", "customer-host", scope.Organization, runners[0].binding.MachineID)
+			if tt.managedOrg != "" {
+				createSpriteMemberFixture(t, f, runnerstore.SpriteMembership{
+					Name:                 "customer-host",
+					ProviderOrganization: tt.managedOrg,
+					EnrollmentID:         runners[0].enrollment.ID,
+					State:                "enrolled",
+				})
+			}
+			envelope, err := f.service.config.SecretKeys.Seal([]byte(spritesSecretSentinel), secretAAD(string(scope.Organization), string(second.project.ID), flySpritesToken))
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := f.service.config.Clock()
+			placementFixtureWrite(t, f, func(w tenantstore.Writer) error {
+				return w.StoreAccessSecret(t.Context(), accessstore.Secret{
+					OrganizationID:   scope.Organization,
+					ProjectID:        second.project.ID,
+					Kind:             flySpritesToken,
+					OrganizationSlug: tt.secondOrg,
+					Envelope:         envelope,
+					UpdatedAt:        now,
+				}, accessstore.SecretAudit{
+					OrganizationID: scope.Organization,
+					ProjectID:      second.project.ID,
+					Kind:           flySpritesToken,
+					Actor:          "fixture",
+					Event:          "set",
+					KeyVersion:     envelope.Version,
+					RecordedAt:     now,
+				})
+			})
+			projects := []appBootstrapProject{{ID: string(scope.Project)}, {ID: string(second.project.ID)}}
+			fleet, _, err := f.service.readHostedFleetSnapshotTenant(t.Context(), scope.Credential, projects, "", now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, candidate := range fleet.Runners {
+				if candidate.ID != runners[0].binding.RunnerID {
+					continue
+				}
+				if candidate.Sprite == nil || candidate.Sprite.Organization != tt.wantOrg {
+					t.Fatalf("sprite=%+v, want organization %q", candidate.Sprite, tt.wantOrg)
+				}
+				return
+			}
+			t.Fatalf("runner %s missing from fleet snapshot", runners[0].binding.RunnerID)
 		})
 	}
 }
