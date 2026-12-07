@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -45,9 +46,52 @@ type Worker struct {
 	LeaseSeconds  int
 	RenewInterval time.Duration
 	RunCommand    CommandRunner
+
+	drainMu sync.Mutex
+	drainCh chan struct{}
+}
+
+func (w *Worker) drainSignal() chan struct{} {
+	w.drainMu.Lock()
+	defer w.drainMu.Unlock()
+	if w.drainCh == nil {
+		w.drainCh = make(chan struct{})
+	}
+	return w.drainCh
+}
+
+func (w *Worker) BeginDrain() {
+	if w == nil {
+		return
+	}
+	w.drainMu.Lock()
+	defer w.drainMu.Unlock()
+	if w.drainCh == nil {
+		w.drainCh = make(chan struct{})
+	}
+	select {
+	case <-w.drainCh:
+	default:
+		close(w.drainCh)
+	}
+}
+
+func (w *Worker) draining() bool {
+	if w == nil {
+		return false
+	}
+	select {
+	case <-w.drainSignal():
+		return true
+	default:
+		return false
+	}
 }
 
 func (w *Worker) RunOnce(ctx context.Context) (bool, error) {
+	if w.draining() {
+		return false, nil
+	}
 	runnerOS := strings.TrimSpace(w.RunnerOS)
 	if runnerOS == "" {
 		runnerOS = runtime.GOOS
@@ -65,7 +109,18 @@ func (w *Worker) RunOnce(ctx context.Context) (bool, error) {
 		leaseSec = defaultWorkerLeaseSec
 	}
 
-	job, claimed, err := w.Client.ClaimNextRemoteCheckJob(ctx, tracker.RemoteCheckJobClaimRequest{
+	claimCtx, cancelClaim := context.WithCancel(ctx)
+	claimWatchDone := make(chan struct{})
+	drainCh := w.drainSignal()
+	go func() {
+		defer close(claimWatchDone)
+		select {
+		case <-drainCh:
+			cancelClaim()
+		case <-claimCtx.Done():
+		}
+	}()
+	job, claimed, err := w.Client.ClaimNextRemoteCheckJob(claimCtx, tracker.RemoteCheckJobClaimRequest{
 		RunnerID:            w.RunnerID,
 		RunnerOS:            runnerOS,
 		RunnerArch:          runnerArch,
@@ -73,8 +128,16 @@ func (w *Worker) RunOnce(ctx context.Context) (bool, error) {
 		LeaseDurationSecond: leaseSec,
 		MaxOrgRunning:       w.MaxOrgRunning,
 	})
-	if err != nil || !claimed {
+	cancelClaim()
+	<-claimWatchDone
+	if err != nil {
+		if ctx.Err() == nil && w.draining() {
+			return false, nil
+		}
 		return false, err
+	}
+	if !claimed {
+		return false, nil
 	}
 
 	runCtx, cancelRun := context.WithCancel(ctx)
@@ -193,20 +256,34 @@ func (w *Worker) RunLoop(ctx context.Context, pollInterval time.Duration) error 
 	if pollInterval <= 0 {
 		pollInterval = 2 * time.Second
 	}
+	drainCh := w.drainSignal()
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if w.draining() {
+			return nil
 		}
 		handled, err := w.RunOnce(ctx)
 		if err != nil && ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if w.draining() {
+			return nil
+		}
 		if handled {
 			continue
 		}
 		jitter := cryptoJitter(pollInterval/4 + 1)
-		if err := sleepWithContext(ctx, pollInterval+jitter); err != nil {
-			return err
+		timer := time.NewTimer(pollInterval + jitter)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-drainCh:
+			timer.Stop()
+			return nil
+		case <-timer.C:
 		}
 	}
 }

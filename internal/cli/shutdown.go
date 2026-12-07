@@ -43,6 +43,7 @@ const (
 type ShutdownController struct {
 	requestMu               sync.Mutex
 	updateCancel            context.CancelFunc
+	clearUpdateRestart      func()
 	requests                chan ShutdownRequest
 	active                  atomic.Bool
 	shutdownRequested       atomic.Bool
@@ -56,6 +57,14 @@ func NewShutdownController() *ShutdownController {
 	return &ShutdownController{requests: make(chan ShutdownRequest, 4)}
 }
 
+func (c *ShutdownController) clearUpdateRestartLocked() {
+	c.updateRestart.Store(false)
+	if c.clearUpdateRestart != nil {
+		c.clearUpdateRestart()
+		c.clearUpdateRestart = nil
+	}
+}
+
 func (c *ShutdownController) RequestDrain() {
 	if c != nil {
 		c.requestMu.Lock()
@@ -63,7 +72,7 @@ func (c *ShutdownController) RequestDrain() {
 		if c.updateCancel != nil {
 			c.updateCancel()
 		}
-		c.updateRestart.Store(false)
+		c.clearUpdateRestartLocked()
 		c.shutdownRequested.Store(true)
 	}
 	c.request(ShutdownRequestDrain)
@@ -118,6 +127,7 @@ func (c *ShutdownController) RequestForce() {
 		if c.updateCancel != nil {
 			c.updateCancel()
 		}
+		c.clearUpdateRestartLocked()
 		c.shutdownRequested.Store(true)
 		c.forceRequested.Store(true)
 	}
@@ -178,6 +188,7 @@ func (c *ShutdownController) RequestInterruptKind() (ShutdownRequest, bool) {
 	if c.updateCancel != nil {
 		c.updateCancel()
 	}
+	c.clearUpdateRestartLocked()
 	if c.shutdownRequested.CompareAndSwap(false, true) {
 		c.request(ShutdownRequestDrain)
 		return ShutdownRequestDrain, true
@@ -191,16 +202,22 @@ func (c *ShutdownController) activate() func() {
 	if c == nil {
 		return func() {}
 	}
+	c.requestMu.Lock()
+	c.clearUpdateRestart = nil
 	c.shutdownRequested.Store(false)
 	c.forceRequested.Store(false)
 	c.updateRestart.Store(false)
 	c.shutdownStatus.Store(nil)
 	c.active.Store(true)
+	c.requestMu.Unlock()
 	return func() {
+		c.requestMu.Lock()
+		c.clearUpdateRestart = nil
 		c.active.Store(false)
 		c.shutdownRequested.Store(false)
 		c.forceRequested.Store(false)
 		c.shutdownStatus.Store(nil)
+		c.requestMu.Unlock()
 	}
 }
 
@@ -607,6 +624,14 @@ func drainProjects(ctx context.Context, registry *project.Registry, logger *slog
 		}
 		orch := trackedProject.Orchestrator()
 		if orch == nil {
+			if trackedProject.HasCheckWorker() {
+				operationStarted := logShutdownBoundaryBegin(logger, "check_worker_drain", "component", "check_worker", "project_id", trackedProject.ID())
+				err := trackedProject.DrainCheckWorker(ctx)
+				logShutdownBoundaryEnd(logger, "check_worker_drain", operationStarted, err, "component", "check_worker", "project_id", trackedProject.ID())
+				if err != nil {
+					return err
+				}
+			}
 			continue
 		}
 		operationStarted := logShutdownBoundaryBegin(logger, "orchestrator_drain", "component", "orchestrator", "project_id", trackedProject.ID())
@@ -634,6 +659,7 @@ func quiesceProjects(ctx context.Context, registry *project.Registry) error {
 		}
 		orch := trackedProject.Orchestrator()
 		if orch == nil {
+			trackedProject.BeginCheckWorkerDrain()
 			continue
 		}
 		orch.BeginDrain()

@@ -543,3 +543,75 @@ func TestWarmCheckoutFetchesRemoteDefaultBranchForMergeBase(t *testing.T) {
 		t.Fatalf("renamed merge-base = %s, want %s", gotRenamedBase, baseSHA)
 	}
 }
+
+func TestWorkerBeginDrainFinishesInFlightJobAndStopsClaiming(t *testing.T) {
+	t.Parallel()
+	bareDir, workDir := initTestRepo(t)
+	spriteDir := filepath.Join(t.TempDir(), "sprite-drain")
+	if _, err := runGit(t.Context(), filepath.Dir(spriteDir), nil, "clone", bareDir, spriteDir); err != nil {
+		t.Fatal(err)
+	}
+	headSHA, err := runGit(t.Context(), workDir, nil, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := "refs/detent/checks/drain-test"
+	if err := PushScratchRef(t.Context(), workDir, "origin", headSHA, ref); err != nil {
+		t.Fatal(err)
+	}
+
+	hub := &fakeHubClient{
+		job: tracker.RemoteCheckJob{
+			JobID:               "chk_drain_run",
+			RequestedByRunnerID: "runner_req_1",
+			HeadSHA:             headSHA,
+			GitRef:              ref,
+			Command:             "go test ./...",
+			Status:              tracker.RemoteCheckJobStatusQueued,
+		},
+	}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var runs int
+	worker := &Worker{
+		Client:          hub,
+		Checkout:        &WarmCheckout{Dir: spriteDir},
+		RunnerID:        "runner_sprite_1",
+		RunnerOS:        "linux",
+		RunnerArch:      "amd64",
+		AllowedCommands: []string{"go test ./..."},
+		RunCommand: func(ctx context.Context, _ string, _ []string, _ string) (int, string, error) {
+			runs++
+			close(started)
+			select {
+			case <-release:
+				return 0, "ok", nil
+			case <-ctx.Done():
+				return 137, "canceled", ctx.Err()
+			}
+		},
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- worker.RunLoop(t.Context(), time.Millisecond)
+	}()
+
+	<-started
+	worker.BeginDrain()
+	select {
+	case err := <-done:
+		t.Fatalf("RunLoop exited before in-flight job completed: %v", err)
+	default:
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("RunLoop() error = %v, want nil", err)
+	}
+	if runs != 1 {
+		t.Fatalf("runs = %d, want 1", runs)
+	}
+	if len(hub.completed) != 1 || hub.completed[0].ExitCode != 0 || hub.completed[0].FailureAttribution != "" {
+		t.Fatalf("completed = %+v, want single clean completion", hub.completed)
+	}
+}

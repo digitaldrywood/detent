@@ -365,6 +365,7 @@ func requestUpdateRestart(controller *ShutdownController, restart *RestartReques
 	return controller.RequestDrainIfIdle(func() {
 		restart.set(binary)
 		controller.updateRestart.Store(true)
+		controller.clearUpdateRestart = func() { restart.set("") }
 	})
 }
 
