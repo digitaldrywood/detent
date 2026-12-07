@@ -135,6 +135,7 @@ func (r *Runner) handleRequestReview(ctx context.Context, req *RunRequest, call 
 	// Antigravity cannot enforce ReadOnly mode; the standalone snapshot has no .git directory
 	// and is deleted immediately after the turn, protecting the caller's workspace and Git refs.
 	readOnly := agentselect.BackendSupportsReadOnly(backendCfg)
+	agentConfig := workflow.Config.EffectiveModelSelection().SessionAgent(workflow.Config.Agent, agentSel.Selection.Level)
 	reviewText, err := r.generateTextTurn(reviewCtx, backend, AgentTurnRequest{
 		Workspace:       snapshotDir,
 		TempDir:         os.TempDir(),
@@ -144,7 +145,7 @@ func (r *Runner) handleRequestReview(ctx context.Context, req *RunRequest, call 
 		ServiceTier:     serviceTier,
 		ReasoningEffort: effort,
 		ReadOnly:        readOnly,
-		MaxTurns:        1,
+		MaxTurns:        agentConfig.MaxTurns,
 		TurnTimeout:     reviewTimeout,
 		MaxDuration:     reviewTimeout,
 	}, req.Execution, backendCfg.Kind, requestReviewMaxDiffBytes, nil)

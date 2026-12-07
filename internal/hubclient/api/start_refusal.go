@@ -10,7 +10,7 @@ import (
 func PreStartRefusalForReason(reason string, at time.Time) *tracker.NativePreStartRefusal {
 	reason = strings.ToLower(strings.TrimSpace(reason))
 	switch reason {
-	case "", "completed", "cancelled", "failed", "interrupted", "operator_stopped", "released", "orchestrator_release", "waiting", "lost", "checkpointed":
+	case "", "completed", "cancelled", "failed", "interrupted", "operator_stopped", "released", "orchestrator_release", "waiting", "lost", "checkpointed", "global_slot_unavailable", "global_capacity_full":
 		return nil
 	}
 	stage := tracker.StartRefusalStageDispatch

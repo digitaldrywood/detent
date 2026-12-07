@@ -1020,6 +1020,10 @@ func TestNativeTerminalProgressPublication(t *testing.T) {
 				}
 			}
 			if tc.disposition == "landed" || tc.disposition == "accepted_no_change" {
+				criteriaRev, revErr := progresscheck.CriteriaRevision([]string{"Complete the requested work."})
+				if revErr != nil {
+					t.Fatal(revErr)
+				}
 				head := publishedHead
 				if head == "" {
 					head = strings.Repeat("a", 40)
@@ -1027,7 +1031,7 @@ func TestNativeTerminalProgressPublication(t *testing.T) {
 				round := progresscheck.Publication{
 					Mutation:  tracker.Mutation{IdempotencyKey: "verified-completion", LeaseID: lease.ID, FencingToken: lease.FencingToken},
 					AttemptID: attemptID, PolicyID: fixture.policy,
-					RoundInput: progresscheck.RoundInput{RoundID: "verified-completion", Phase: "merge", Action: progresscheck.RoundDone, HeadSHA: strings.Repeat("f", 40), TreeSHA: strings.Repeat("c", 40)},
+					RoundInput: progresscheck.RoundInput{RoundID: "verified-completion", Phase: "merge", Action: progresscheck.RoundDone, HeadSHA: strings.Repeat("f", 40), TreeSHA: strings.Repeat("c", 40), CriteriaRevision: criteriaRev},
 				}
 				requireNativeStatus(t, with(http.MethodPost, path+"/progress", fixture.worker, round), http.StatusUnprocessableEntity)
 				round.HeadSHA = head

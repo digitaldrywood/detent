@@ -1235,3 +1235,145 @@ func TestHealthMaintenanceSpriteStandbyAndRemoteCheckQueue(t *testing.T) {
 		t.Fatalf("cancelled remote check job did not resolve remote_check_queue_stalled: %+v", f)
 	}
 }
+
+func TestRunnerSetupFailuresResolvesWhenOnlyBaselineAttemptsArePartial(t *testing.T) {
+	t.Parallel()
+	clock := hubtest.NewClock(time.Date(2026, 12, 6, 15, 0, 0, 0, time.UTC))
+	details := newCountingDetails()
+	h := hubfixture.Open(t, hubfixture.Config{RunDetails: details, Clock: clock.Now})
+	fixture := hubfixture.NewNative(t, h, hubfixture.Primary, "Example stale setup resolution")
+	runner := hubfixture.PrepareRunner(t, fixture, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events)
+	runner.Enroll(t)
+	runner.ReportCapacity(t)
+
+	// Record one attempt with no event more than 1 hour before evaluation so baseline AttemptsKnown is false while the 1h setup window stays complete.
+	oldIssue := fixture.Create(t, "Example old partial attempt")
+	var item corestore.WorkItem
+	var lease leasestore.Lease
+	if err := h.Repository.WriteTenant(t.Context(), hubfixture.Primary, corestore.Serving, func(writer tenantstore.Writer) error {
+		var err error
+		item, err = writer.WorkItem(t.Context(), fixture.Project.ID, oldIssue.WorkItemID)
+		if err != nil {
+			return err
+		}
+		lease, err = writer.Claim(t.Context(), leasestore.Claim{
+			IssueID:          item.ID,
+			ExpectedRevision: item.Revision,
+			MachineID:        string(runner.Binding.MachineID),
+			SessionID:        "old_partial_session",
+			LeaseID:          "lease_old_partial",
+			TTL:              time.Hour,
+		})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(tracker.CollaborationEvent{
+		ID:                "old_partial_run_started",
+		OrganizationID:    hubfixture.Primary,
+		ProjectID:         fixture.Project.ID,
+		AggregateID:       oldIssue.WorkItemID,
+		AggregateSequence: item.EventSequence + 1,
+		Type:              "run.started",
+		SchemaVersion:     1,
+		Actor:             tracker.Actor{Kind: "runner", PrincipalID: runner.Binding.RunnerID},
+		RecordedAt:        clock.Now(),
+		Data: tracker.CollaborationData{
+			Revision: oldIssue.Revision,
+			Run: &tracker.NativeRunData{
+				AttemptID:    "att_old_partial",
+				RunID:        "run_old_partial",
+				LeaseID:      tracker.LeaseID(lease.LeaseID),
+				FencingToken: tracker.FencingToken(lease.FencingToken),
+				MachineID:    runner.Binding.MachineID,
+				SessionID:    lease.SessionID,
+				PolicyID:     hubfixture.Policy().ID,
+				Sequence:     1,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	event, err := eventstore.NewContent(details).PrepareEvent(t.Context(), hubfixture.Primary, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reference := eventstore.Reference(event.PayloadObjectKey, event.PayloadSHA256, event.PayloadBytes, event.PayloadContentBytes)
+	if err := h.Repository.WriteTenant(t.Context(), hubfixture.Primary, corestore.Serving, func(writer tenantstore.Writer) error {
+		if _, err := writer.RecordAttempt(t.Context(), leasestore.AttemptEvent{
+			ID:               "att_old_partial",
+			Fence:            leasestore.Fence{LeaseID: lease.LeaseID, FencingToken: lease.FencingToken},
+			RunID:            "run_old_partial",
+			Sequence:         1,
+			Status:           "failed",
+			StartedAt:        clock.Now(),
+			PayloadObjectKey: reference.Key,
+			PayloadReference: reference,
+		}); err != nil {
+			return err
+		}
+		_, err := writer.Release(t.Context(), leasestore.Fence{LeaseID: lease.LeaseID, FencingToken: lease.FencingToken}, "released")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	clock.Advance(2 * time.Hour)
+	runner.ReportCapacity(t)
+
+	// Publish an open runner_setup_failures finding (as if opened from earlier failures).
+	maintainer := testHealthMaintainer(h)
+	budget := hubmaintenance.Budget{Items: hubmaintenance.ItemLimit, Bytes: hubmaintenance.ByteLimit}
+	tenant := hubmaintenance.Tenant{Organization: string(hubfixture.Primary), Generation: 1}
+	staleFinding := healthsignals.NewFinding(
+		"runner_setup_failures",
+		"instance",
+		"runner",
+		runner.Binding.RunnerID,
+		"Workspace setup on this runner keeps failing before the provider starts.",
+		"The runner operator checks the workspace hook output and the runner's repository credential.",
+		[]string{string(fixture.Project.ID)},
+		healthsignals.Evidence{Reason: "dispatch", Signatures: []string{"global_slot_unavailable"}},
+	)
+	if err := maintainer.PublishEvaluationScope(
+		budget.Context(t.Context(), tenant),
+		hubfixture.Primary,
+		clock.Now().Add(-2*time.Hour),
+		[]healthsignals.Finding{staleFinding},
+		healthsignals.EvaluationScope{
+			Runners:      map[string]bool{runner.Binding.RunnerID: true},
+			Fingerprints: map[string]bool{staleFinding.Fingerprint: true},
+		},
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	source, err := maintainer.ReadProjectSource(budget.Context(t.Context(), tenant), hubfixture.Primary, fixture.Project.ID, runner.Binding.RunnerID, clock.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if source.AttemptsKnown {
+		t.Fatal("expected baseline AttemptsKnown=false with old missing-event attempt")
+	}
+	if !source.SetupAttemptsKnown {
+		t.Fatal("expected SetupAttemptsKnown=true when the 1h setup window has no partial attempts")
+	}
+
+	scheduler, err := hubmaintenance.New(maintenanceTenantRegistry{{Organization: string(hubfixture.Primary), Generation: 1}}, []hubmaintenance.Feature{h.Service.HealthPageMaintenanceFeature()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 12 {
+		if err := scheduler.Tick(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	page := readHealthFindingsHTTP(t, h.Handler(), fixture.Base, "open")
+	for _, item := range page.Items {
+		if item.Signal == "runner_setup_failures" {
+			t.Fatalf("stale runner_setup_failures did not resolve with partial baseline: %+v", item)
+		}
+	}
+}

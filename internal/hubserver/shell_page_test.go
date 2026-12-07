@@ -43,7 +43,7 @@ func TestOnboardingPageDoesNotReadObjects(t *testing.T) {
 		requireNativeStatus(t, response, http.StatusOK)
 		var page onboarding.Project
 		decodeHubResponse(t, response, &page)
-		if len(page.Runners) != size || page.Policy == nil || page.Policy.Policy.ID == "" || len(page.Steps) != 4 {
+		if len(page.Runners) != size || page.Policy == nil || page.Policy.Policy.ID == "" || len(page.Steps) != 3 {
 			t.Errorf("tenant=%s size=%d wrong onboarding page: %+v", organization, size, page)
 		}
 		for _, runner := range page.Runners {

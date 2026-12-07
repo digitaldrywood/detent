@@ -435,12 +435,13 @@ it.each([
   ["api_key", 95, 30_000, null],
   ["unknown", 95, 30_000, null],
   [undefined, 95, 30_000, null],
-] as const)("shows capacity billing and quota risk: %s %s %s", (billing, percent, age, status) => {
+] as const)("shows capacity billing and quota risk: %s %s %s", async (billing, percent, age, status) => {
   const now = Date.parse("2026-10-15T12:00:00Z");
   const capacity = { ...base.provider_capacity[0]!, billing, usage_windows: [{ kind: "weekly", percent_used: percent, observed_at: age === undefined ? undefined : new Date(now - age).toISOString(), reset_at: new Date(now + 3_600_000).toISOString() }] };
   render(<CapacityPanel runners={[{ ...base, provider_capacity: [capacity] }]} now={now} />);
   const panel = within(screen.getByRole("region", { name: "Capacity right now" }));
-  expect(panel.getByLabelText(`${capacity.backend} · ${billing === "subscription" ? "Subscription" : billing === "api_key" ? "API key" : "Billing unknown"}`)).toBeTruthy();
+  const trigger = panel.getByLabelText(`${capacity.backend} · ${billing === "subscription" ? "Subscription" : billing === "api_key" ? "API key" : "Billing unknown"}`);
+  expect(trigger).toBeTruthy();
   if (billing === "api_key") {
     expect(panel.getByRole("link", { name: "View runner-reported API spend in Usage" }).getAttribute("href")).toBe("/usage");
     expect(panel.queryByRole("meter")).toBeNull();
@@ -453,8 +454,9 @@ it.each([
       const meter = panel.getByRole("meter");
       expect(meter.getAttribute("aria-label")).toBe(expectedLabel);
     }
-    expect(panel.getByLabelText(/^Resets /)).toBeTruthy();
-    expect(panel.getByLabelText(age === undefined ? "Observation unknown" : status === "Stale" ? /^Stale · observed/ : /^Observed/)).toBeTruthy();
+    fireEvent.focus(trigger);
+    expect(await screen.findByText(/^Resets in /)).toBeTruthy();
+    expect(screen.getByText(age === undefined ? "Observation unknown" : status === "Stale" ? /^Stale · observed/ : /^Observed/)).toBeTruthy();
   }
 });
 
@@ -465,7 +467,7 @@ it("clears subscription risk at reset", () => {
   expect(panel.getByRole("meter").getAttribute("aria-label")).toBe("five hour · 85% used · Stale");
 });
 
-it("deduplicates aliased providers, displays account_label, and renders CI-only runners compactly", () => {
+it("deduplicates aliased providers into dynamic columns, exposes account_label on hover, and renders CI-only runners compactly", async () => {
   const now = Date.parse("2026-10-15T12:00:00Z");
   const observed = new Date(now - 30_000).toISOString();
   const reset = new Date(now + 3_600_000).toISOString();
@@ -492,13 +494,15 @@ it("deduplicates aliased providers, displays account_label, and renders CI-only 
     problems: [],
   };
   render(<CapacityPanel runners={[agentRunner, ciRunner, updatingRunner]} now={now} />);
+  expect(screen.getByRole("columnheader", { name: "claude" })).toBeTruthy();
+  expect(screen.queryByRole("columnheader", { name: "claude-alt" })).toBeNull();
   const rows = screen.getAllByTestId("runner-capacity");
   expect(rows).toHaveLength(3);
-  expect(within(rows[0]!).getAllByTestId("provider-capacity-item")).toHaveLength(1);
-  expect(within(rows[0]!).getByText("claude")).toBeTruthy();
-  expect(within(rows[0]!).getByText("operator@example.com")).toBeTruthy();
-  expect(within(rows[0]!).queryByText("claude-alt")).toBeNull();
-  expect(within(rows[0]!).getByLabelText("claude · Subscription · operator@example.com · Alias: claude-alt")).toBeTruthy();
+  const items = within(rows[0]!).getAllByTestId("provider-capacity-item");
+  expect(items).toHaveLength(1);
+  expect(items[0]!.getAttribute("aria-label")).toBe("claude · Subscription · operator@example.com · Alias: claude-alt");
+  fireEvent.focus(items[0]!);
+  expect(await screen.findByText("operator@example.com")).toBeTruthy();
   expect(within(rows[1]!).getByRole("img", { name: "Asleep" })).toBeTruthy();
   expect(within(rows[1]!).queryByRole("img", { name: "Offline" })).toBeNull();
   expect(within(rows[1]!).getByText("CI checks only")).toBeTruthy();

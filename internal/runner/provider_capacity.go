@@ -2,7 +2,6 @@ package runner
 
 import (
 	"context"
-	"errors"
 	"slices"
 
 	"github.com/digitaldrywood/detent/internal/config"
@@ -80,7 +79,7 @@ func (r *Runner) DispatchCapacity(_ context.Context, req RunRequest) (providerca
 		break
 	}
 	if !found {
-		return providercapacity.Requirement{}, errors.New("selected provider backend is absent from the current runner report")
+		return providercapacity.Requirement{}, providercapacity.ErrBackendAbsent
 	}
 	if !agentselect.HasResumeIdentity(req.RetryMode == RetryModeResume, req.ResumeState) {
 		_, hasCatalog := backend.(AgentModelCatalogProvider)

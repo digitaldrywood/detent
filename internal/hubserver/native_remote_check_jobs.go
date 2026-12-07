@@ -316,6 +316,11 @@ func (s *Service) completeRemoteCheckJob(c echo.Context) error {
 		}
 		return s.NativeAPIError(c, hubapi.ProjectRecordError(err))
 	}
+	if job.StartedAt != nil && job.FinishedAt != nil {
+		if costErr := s.costService().RecordSpriteCheckJobCost(ctx, scope.Organization, scope.Project, input.RunnerID, job.JobID, job.Attempt, *job.StartedAt, *job.FinishedAt, now); costErr != nil && s.config.Logger != nil {
+			s.config.Logger.Warn("record sprite remote check job cost", "job_id", job.JobID, "error", costErr)
+		}
+	}
 	return c.JSON(http.StatusOK, redactRemoteCheckLeaseToken(job))
 }
 
