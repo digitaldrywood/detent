@@ -35,20 +35,11 @@ export function cachedActivity(api: AccountApi, key: string): ActivityState | un
   return { report: cached.report, runners: cached.runners, pending: false, error: null };
 }
 
-function isBehind(
-  next: ActivityReport,
-  baseline: ActivityReport | null | undefined,
-  projects: readonly string[],
-): boolean {
-  const prev = baseline?.change_sequences;
-  const curr = next.change_sequences;
-  if (prev === undefined || curr === undefined) return false;
-  return projects.some((id) => {
-    const prevSeq = prev[id];
-    const currSeq = curr[id];
-    return prevSeq !== undefined && currSeq !== undefined && currSeq < prevSeq;
-  });
+interface InFlightToken {
+  invalidated: boolean;
 }
+
+const inFlightTokens = new Map<string, InFlightToken>();
 
 function readActivity(api: AccountApi, project: string) {
   return async (signal: AbortSignal): Promise<ActivityData> => {
@@ -105,11 +96,14 @@ export function observeActivity(
   live: (value: boolean) => void,
 ) {
   const entry = cacheKey(api, key);
+  const tokenKey = JSON.stringify(entry);
   const release = retainQuery(entry);
   let current = true;
   let inFlight = false;
   let pendingRefresh = false;
   let scheduledMicrotask = false;
+  let activeToken: InFlightToken | undefined;
+  let activeSnapshots: { current: () => boolean }[] = [];
   const connected = new Set<string>();
   const cached = getQueryData<ActivityData>(entry);
   let state: ActivityState = cached === undefined
@@ -134,8 +128,13 @@ export function observeActivity(
       void load();
     });
   };
+  const restart = () => {
+    const token = inFlightTokens.get(tokenKey);
+    if (token !== undefined) token.invalidated = true;
+    refresh();
+  };
   const queries = projects.map((id) => subscribeProjectQuery(http, id, {
-    topics: ["activity", "work_item", "board", "lane"], apply: refresh, refresh,
+    topics: ["activity", "work_item", "board", "lane"], apply: refresh, refresh, restart,
     connection: {
       open: () => { connected.add(id); live(connected.size === projects.length); },
       error: () => { connected.delete(id); live(false); },
@@ -146,20 +145,25 @@ export function observeActivity(
     inFlight = true;
     pendingRefresh = false;
     let shouldFollowUp = false;
+    let token: InFlightToken | undefined;
     try {
       const snapshots = queries.map((query) => query.beginSnapshot());
       const adopted = hasInFlightQuery(entry);
+      token = adopted ? inFlightTokens.get(tokenKey) : undefined;
+      if (token === undefined) {
+        token = { invalidated: false };
+        inFlightTokens.set(tokenKey, token);
+      }
+      activeToken = token;
+      activeSnapshots = snapshots;
       const previousCached = getQueryData<ActivityData>(entry);
       const data = await fetchQuery(entry, readActivity(api, project), { force: true, join: true });
       if (!current) return;
-      const regressed =
-        data !== undefined &&
-        (isBehind(data.report, state.report, projects) ||
-          isBehind(data.report, previousCached?.report, projects));
-      const invalidated = snapshots.some((snapshot) => !snapshot.current()) || regressed;
+      if (snapshots.some((snapshot) => !snapshot.current())) token.invalidated = true;
+      const invalidated = token.invalidated;
       if (invalidated) {
         pendingRefresh = true;
-        if (state.report === null && !regressed && data !== undefined) {
+        if (state.report === null && data !== undefined) {
           state = { report: data.report, runners: data.runners, pending: false, error: null };
           update(state);
         } else if (previousCached !== undefined) {
@@ -173,7 +177,7 @@ export function observeActivity(
       }
       snapshots.forEach((snapshot, index) => {
         const projectId = projects[index]!;
-        const seq = regressed ? undefined : data?.report.change_sequences?.[projectId];
+        const seq = invalidated ? undefined : data?.report.change_sequences?.[projectId];
         if (adopted) {
           const cursor = projectStreamCursor(http, projectId);
           if (cursor !== null && (seq === undefined || BigInt(seq) < cursor)) {
@@ -184,6 +188,11 @@ export function observeActivity(
       });
       shouldFollowUp = pendingRefresh;
     } finally {
+      if (token !== undefined && inFlightTokens.get(tokenKey) === token && !hasInFlightQuery(entry)) {
+        inFlightTokens.delete(tokenKey);
+      }
+      activeToken = undefined;
+      activeSnapshots = [];
       pendingRefresh = false;
       inFlight = false;
     }
@@ -194,10 +203,16 @@ export function observeActivity(
     refresh,
     close: () => {
       current = false;
+      if (activeToken !== undefined && activeSnapshots.some((snapshot) => !snapshot.current())) {
+        activeToken.invalidated = true;
+      }
+      activeToken = undefined;
+      activeSnapshots = [];
       release();
       if (inFlight) {
         inFlight = false;
         abortQuery(entry);
+        if (!hasInFlightQuery(entry)) inFlightTokens.delete(tokenKey);
       }
       queries.forEach((query) => query.close());
     },

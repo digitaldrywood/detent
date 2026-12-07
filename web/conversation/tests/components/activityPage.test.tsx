@@ -866,7 +866,7 @@ it("clears the previous scope report when switching to an uncached project scope
   }
 });
 
-it("preserves newer cached data and triggers catch-up when a second observer inherits a stale in-flight read", async () => {
+it("preserves newer cached data on reset-invalidated shared reads without looping on persistently lower sequences", async () => {
   vi.stubGlobal("EventSource", ProjectEvents);
   vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
   ProjectEvents.sources = [];
@@ -907,7 +907,7 @@ it("preserves newer cached data and triggers catch-up when a second observer inh
       ProjectEvents.sources[0]!.dispatchEvent(new MessageEvent("activity", { data: "3", lastEventId: "3" }));
     });
     expect(mocks.api.activity).toHaveBeenCalledTimes(2);
-    ProjectEvents.sources[0]!.dispatchEvent(new MessageEvent("reset", { data: "10", lastEventId: "10" }));
+    ProjectEvents.sources[0]!.dispatchEvent(new MessageEvent("reset", { data: "4", lastEventId: "4" }));
 
     second = observeActivity(
       mocks.api as unknown as AccountApi,
@@ -922,17 +922,18 @@ it("preserves newer cached data and triggers catch-up when a second observer inh
     first.close();
 
     await act(async () => {
-      resolveStale(report({ running_issues: [attempt(59)], change_sequences: { detent: 1, other: 1 } }));
+      resolveStale(report({ running_issues: [attempt(59)], change_sequences: undefined }));
     });
     expect(statesTwo.at(-1)?.report?.running_issues?.[0]?.number).toBe(60);
     expect(cachedActivity(mocks.api as unknown as AccountApi, key)?.report?.running_issues?.[0]?.number).toBe(60);
     expect(mocks.api.activity).toHaveBeenCalledTimes(3);
 
     await act(async () => {
-      resolveCatchUp(report({ running_issues: [attempt(61)], change_sequences: { detent: 10, other: 1 } }));
+      resolveCatchUp(report({ running_issues: [attempt(61)], change_sequences: { detent: 1, other: 1 } }));
     });
     expect(statesTwo.at(-1)?.report?.running_issues?.[0]?.number).toBe(61);
     expect(cachedActivity(mocks.api as unknown as AccountApi, key)?.report?.running_issues?.[0]?.number).toBe(61);
+    expect(mocks.api.activity).toHaveBeenCalledTimes(3);
   } finally {
     resolveStale(report({ running_issues: [] }));
     resolveCatchUp(report({ running_issues: [] }));
