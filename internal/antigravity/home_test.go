@@ -90,6 +90,174 @@ func TestEnsureDarwinKeychains(t *testing.T) {
 			},
 		},
 		{
+			name: "preserves symlink parent traversal in configured home",
+			goos: "darwin",
+			setup: func(t *testing.T) (string, func() (string, error), func(t *testing.T)) {
+				root := t.TempDir()
+				userHome := filepath.Join(root, "source")
+				src := filepath.Join(userHome, "Library", "Keychains")
+				for _, dir := range []string{
+					src,
+					filepath.Join(root, "actual", "child"),
+					filepath.Join(root, "actual", "agy"),
+					filepath.Join(root, "agy"),
+				} {
+					if err := os.MkdirAll(dir, 0o700); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.Symlink(filepath.Join(root, "actual", "child"), filepath.Join(root, "alias")); err != nil {
+					t.Fatal(err)
+				}
+				customHome := root + "/alias/../agy"
+				return customHome, func() (string, error) { return userHome, nil }, func(t *testing.T) {
+					dst := customHome + "/Library/Keychains"
+					info, err := os.Lstat(dst)
+					if err != nil {
+						t.Fatalf("Lstat(%q) error = %v", dst, err)
+					}
+					if info.Mode()&os.ModeSymlink == 0 {
+						t.Fatalf("%q mode = %v, want symlink", dst, info.Mode())
+					}
+					gotTarget, err := filepath.EvalSymlinks(dst)
+					if err != nil {
+						t.Fatalf("EvalSymlinks(%q) error = %v", dst, err)
+					}
+					wantTarget, err := filepath.EvalSymlinks(src)
+					if err != nil {
+						t.Fatalf("EvalSymlinks(%q) error = %v", src, err)
+					}
+					if gotTarget != wantTarget {
+						t.Fatalf("symlink target = %q, want %q", gotTarget, wantTarget)
+					}
+					if _, err := os.Lstat(filepath.Join(root, "agy", "Library")); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("sibling Library Lstat error = %v, want ErrNotExist", err)
+					}
+				}
+			},
+		},
+		{
+			name: "preserves symlink parent traversal when user home is lexical sibling",
+			goos: "darwin",
+			setup: func(t *testing.T) (string, func() (string, error), func(t *testing.T)) {
+				root := t.TempDir()
+				userHome := filepath.Join(root, "agy")
+				src := filepath.Join(userHome, "Library", "Keychains")
+				for _, dir := range []string{
+					src,
+					filepath.Join(root, "actual", "child"),
+					filepath.Join(root, "actual", "agy"),
+				} {
+					if err := os.MkdirAll(dir, 0o700); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.Symlink(filepath.Join(root, "actual", "child"), filepath.Join(root, "alias")); err != nil {
+					t.Fatal(err)
+				}
+				customHome := root + "/alias/../agy"
+				return customHome, func() (string, error) { return userHome, nil }, func(t *testing.T) {
+					dst := customHome + "/Library/Keychains"
+					info, err := os.Lstat(dst)
+					if err != nil {
+						t.Fatalf("Lstat(%q) error = %v", dst, err)
+					}
+					if info.Mode()&os.ModeSymlink == 0 {
+						t.Fatalf("%q mode = %v, want symlink", dst, info.Mode())
+					}
+					gotTarget, err := filepath.EvalSymlinks(dst)
+					if err != nil {
+						t.Fatalf("EvalSymlinks(%q) error = %v", dst, err)
+					}
+					wantTarget, err := filepath.EvalSymlinks(src)
+					if err != nil {
+						t.Fatalf("EvalSymlinks(%q) error = %v", src, err)
+					}
+					if gotTarget != wantTarget {
+						t.Fatalf("symlink target = %q, want %q", gotTarget, wantTarget)
+					}
+				}
+			},
+		},
+		{
+			name: "no-op when configured home through directory alias equals user home",
+			goos: "darwin",
+			setup: func(t *testing.T) (string, func() (string, error), func(t *testing.T)) {
+				root := t.TempDir()
+				userHome := filepath.Join(root, "actual", "user")
+				src := filepath.Join(userHome, "Library", "Keychains")
+				for _, dir := range []string{
+					src,
+					filepath.Join(root, "actual", "child"),
+					filepath.Join(root, "user"),
+				} {
+					if err := os.MkdirAll(dir, 0o700); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.Symlink(filepath.Join(root, "actual", "child"), filepath.Join(root, "alias")); err != nil {
+					t.Fatal(err)
+				}
+				customHome := root + "/alias/../user"
+				return customHome, func() (string, error) { return userHome, nil }, func(t *testing.T) {
+					info, err := os.Lstat(src)
+					if err != nil {
+						t.Fatalf("Lstat(%q) error = %v", src, err)
+					}
+					if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+						t.Fatalf("%q mode = %v, want original directory", src, info.Mode())
+					}
+					if _, err := os.Lstat(filepath.Join(root, "user", "Library")); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("sibling Library Lstat error = %v, want ErrNotExist", err)
+					}
+				}
+			},
+		},
+		{
+			name: "preserves symlink parent traversal in user home",
+			goos: "darwin",
+			setup: func(t *testing.T) (string, func() (string, error), func(t *testing.T)) {
+				root := t.TempDir()
+				realSrc := filepath.Join(root, "actual", "source", "Library", "Keychains")
+				customHome := filepath.Join(root, "custom")
+				for _, dir := range []string{
+					realSrc,
+					filepath.Join(root, "actual", "child"),
+					filepath.Join(root, "source"),
+					customHome,
+				} {
+					if err := os.MkdirAll(dir, 0o700); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.Symlink(filepath.Join(root, "actual", "child"), filepath.Join(root, "alias")); err != nil {
+					t.Fatal(err)
+				}
+				userHome := root + "/alias/../source"
+				return customHome, func() (string, error) { return userHome, nil }, func(t *testing.T) {
+					dst := filepath.Join(customHome, "Library", "Keychains")
+					info, err := os.Lstat(dst)
+					if err != nil {
+						t.Fatalf("Lstat(%q) error = %v", dst, err)
+					}
+					if info.Mode()&os.ModeSymlink == 0 {
+						t.Fatalf("%q mode = %v, want symlink", dst, info.Mode())
+					}
+					gotTarget, err := filepath.EvalSymlinks(dst)
+					if err != nil {
+						t.Fatalf("EvalSymlinks(%q) error = %v", dst, err)
+					}
+					wantTarget, err := filepath.EvalSymlinks(realSrc)
+					if err != nil {
+						t.Fatalf("EvalSymlinks(%q) error = %v", realSrc, err)
+					}
+					if gotTarget != wantTarget {
+						t.Fatalf("symlink target = %q, want %q", gotTarget, wantTarget)
+					}
+				}
+			},
+		},
+		{
 			name: "no-op when destination directory already exists",
 			goos: "darwin",
 			setup: func(t *testing.T) (string, func() (string, error), func(t *testing.T)) {

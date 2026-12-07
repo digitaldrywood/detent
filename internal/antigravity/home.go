@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 
 	"github.com/digitaldrywood/detent/internal/procgroup"
 )
@@ -36,17 +37,18 @@ func ensureDarwinKeychains(goos, customHome string, userHomeDir func() (string, 
 	if sameDirectory(customHome, userHome) {
 		return nil
 	}
-	src := filepath.Join(userHome, "Library", "Keychains")
+	src := joinSubpath(userHome, "Library", "Keychains")
 	if _, err := os.Stat(src); err != nil {
 		return nil
 	}
-	dst := filepath.Join(customHome, "Library", "Keychains")
+	dstLibrary := joinSubpath(customHome, "Library")
+	dst := joinSubpath(dstLibrary, "Keychains")
 	if _, err := os.Lstat(dst); err == nil {
 		return nil
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("inspect Antigravity keychains path: %w", err)
 	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+	if err := os.MkdirAll(dstLibrary, 0o700); err != nil {
 		return fmt.Errorf("create Antigravity Library directory: %w", err)
 	}
 	if err := os.Symlink(src, dst); err != nil && !errors.Is(err, os.ErrExist) {
@@ -55,18 +57,31 @@ func ensureDarwinKeychains(goos, customHome string, userHomeDir func() (string, 
 	return nil
 }
 
+func joinSubpath(base string, elems ...string) string {
+	sep := string(filepath.Separator)
+	trimmed := strings.TrimRight(base, sep)
+	if trimmed == "" && base != "" {
+		trimmed = sep
+	}
+	var b strings.Builder
+	b.WriteString(trimmed)
+	for _, elem := range elems {
+		if elem == "" {
+			continue
+		}
+		if b.Len() > 0 && !strings.HasSuffix(b.String(), sep) {
+			b.WriteString(sep)
+		}
+		b.WriteString(elem)
+	}
+	return b.String()
+}
+
 func sameDirectory(a, b string) bool {
-	aClean := filepath.Clean(a)
-	bClean := filepath.Clean(b)
-	if aClean == bClean {
+	if a == b {
 		return true
 	}
-	aEval, aErr := filepath.EvalSymlinks(aClean)
-	bEval, bErr := filepath.EvalSymlinks(bClean)
-	if aErr == nil && bErr == nil && aEval == bEval {
-		return true
-	}
-	aInfo, aStatErr := os.Stat(aClean)
-	bInfo, bStatErr := os.Stat(bClean)
+	aInfo, aStatErr := os.Stat(a)
+	bInfo, bStatErr := os.Stat(b)
 	return aStatErr == nil && bStatErr == nil && os.SameFile(aInfo, bInfo)
 }
