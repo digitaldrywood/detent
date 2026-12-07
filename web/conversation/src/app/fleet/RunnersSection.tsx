@@ -284,6 +284,17 @@ export function RunnersSettings({ runnerId, onNavigate, onRunnerName }: { readon
   }
 
   const selected = fleet.value?.runners.find((runner) => runner.id === runnerId);
+  const selectedSpriteMember = selected
+    ? spritePoolMembers.find((member) => member.state !== "deleted" && (member.runner_id === selected.id || (selected.sprite !== undefined && member.name === selected.sprite.name)))
+    : undefined;
+  React.useEffect(() => {
+    if (!runnerId || !selected?.sprite) return;
+    let active = true;
+    void api.spritePool().then((pool) => {
+      if (active) setSpritePoolMembers(pool.members.filter((member) => member.state !== "deleted"));
+    }, () => {});
+    return () => { active = false; };
+  }, [api, runnerId, selected?.id, selected?.sprite?.name, selected?.revision]);
   React.useEffect(() => { onRunnerName?.(selected?.display_name ?? "Runner"); }, [selected?.display_name, onRunnerName]);
   async function saveRouting(runner: FleetRunner, routing: RunnerRouting): Promise<void> {
     await api.setRunnerRouting({ runner: runner.id, revision: runner.revision ?? 0, displayName: routing.display_name,
@@ -333,6 +344,7 @@ export function RunnersSettings({ runnerId, onNavigate, onRunnerName }: { readon
         selected ? <RunnerDetailPage
           key={selected.id}
           runner={selected}
+          spriteMember={selectedSpriteMember}
           projects={bootstrap?.projects ?? []}
           editable={(selected.editable ?? fleet.value.editable) !== false && (canEnroll || selected.editable === true)}
           currentVersion={fleet.value.current}

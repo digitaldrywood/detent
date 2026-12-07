@@ -5,7 +5,12 @@ import { Badge } from "../../components/ui/badge.tsx";
 import { Popover, PopoverPopup, PopoverTrigger } from "../../components/ui/popover.tsx";
 import type { FleetRunner, SpritePool } from "../../contracts/account.ts";
 import { CopyableCommand, shellArgument } from "./EnrollRunner.tsx";
-import { isBackendPrerequisiteProblem, isProviderSignInProblem } from "./runnerPresentation.ts";
+import {
+  isBackendPrerequisiteProblem,
+  isProviderSignInProblem,
+  type SpritePoolMember,
+  type SpriteStatusBadgeVariant,
+} from "./runnerPresentation.ts";
 
 export const SPRITE_SIGNING_ISSUE_URL =
   "https://cloud.detent.build/drywood-creek-consulting/detent/issues/2001";
@@ -36,8 +41,12 @@ export function spriteConsoleCommand(name: string, organization?: string): strin
   return `sprite console -o ${shellArgument(trimmedOrganization)} -s ${shellArgument(name)}`;
 }
 
-export function spriteSetupPlanFromRunner(runner: FleetRunner): SpriteSetupPlan | null {
-  if (!runner.sprite) return null;
+export function spriteSetupPlanFromRunner(
+  runner: FleetRunner,
+  spriteMember?: SpritePoolMember,
+): SpriteSetupPlan | null {
+  const name = runner.sprite?.name || spriteMember?.name;
+  if (!name) return null;
   const commands: SpriteSetupCommand[] = [];
   const seen = new Set<string>();
   const addCommand = (entry: SpriteSetupCommand): void => {
@@ -107,12 +116,26 @@ export function spriteSetupPlanFromRunner(runner: FleetRunner): SpriteSetupPlan 
     });
   }
 
+  for (const step of spriteMember?.waiting_for ?? []) {
+    if (step.check === "commit_signing") {
+      needsCommitSigning = true;
+      continue;
+    }
+    addCommand({
+      id: `member:${step.check}:${step.command}`,
+      category: step.check === "github" ? "github" : "provider",
+      label: step.check === "github" ? "GitHub" : "Provider sign-in",
+      command: step.command,
+    });
+  }
+
   if (commands.length === 0 && !needsCommitSigning) return null;
 
-  const consoleCommand = spriteConsoleCommand(runner.sprite.name, runner.sprite.organization);
+  const organization = runner.sprite?.organization || spriteMember?.organization || undefined;
+  const consoleCommand = spriteConsoleCommand(name, organization);
   return {
-    name: runner.sprite.name,
-    ...(runner.sprite.organization ? { organization: runner.sprite.organization } : {}),
+    name,
+    ...(organization ? { organization } : {}),
     ...(consoleCommand ? { consoleCommand } : {}),
     insideSpriteCommands: commands,
     needsCommitSigning,
@@ -212,8 +235,18 @@ export function SpriteSetupActions({
   );
 }
 
-export function SpriteAttentionBadge({ runner }: { readonly runner: FleetRunner }): React.ReactElement | null {
-  const plan = spriteSetupPlanFromRunner(runner);
+export function SpriteAttentionBadge({
+  runner,
+  spriteMember,
+  label = "Needs attention",
+  variant = "warning",
+}: {
+  readonly runner: FleetRunner;
+  readonly spriteMember?: SpritePoolMember;
+  readonly label?: string;
+  readonly variant?: SpriteStatusBadgeVariant;
+}): React.ReactElement | null {
+  const plan = spriteSetupPlanFromRunner(runner, spriteMember);
   if (!plan) return null;
   return (
     <Popover>
@@ -224,8 +257,8 @@ export function SpriteAttentionBadge({ runner }: { readonly runner: FleetRunner 
             aria-label={`Needs attention commands for ${runner.display_name}`}
             className="inline-flex cursor-pointer items-center rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
-            <Badge variant="warning" size="sm">
-              Needs attention
+            <Badge variant={variant} size="sm">
+              {label}
               <ChevronDownIcon aria-hidden="true" className="size-3" />
             </Badge>
           </button>

@@ -1558,4 +1558,95 @@ describe("Sprite setup and attention commands", () => {
     expect(screen.queryByTestId("sprite-setup-actions")).toBeNull();
     expect(screen.queryByText(/sprite console/)).toBeNull();
   });
+
+  it("reuses authorized pool member waiting_for steps on HostCard and RunnerDetailPage when aggregate provider readiness fails without individual backend problems, then clears them when ready", async () => {
+    const aggregateClaudeRunner = {
+      ...RUNNER,
+      id: "runner_sprite_claude_aggregate",
+      display_name: "sprite-claude",
+      hostname: "sprite-claude",
+      health: "healthy",
+      connection_health: "online",
+      sprite: { name: "sprite-claude", organization: "example-org-two", status: "running", can_wake: true, wake_failed: false },
+      project_checkouts: { prj_known: { status: "ready" as const } },
+      problems: [],
+    };
+    const pendingMember: SpritePoolMember = {
+      name: "sprite-claude",
+      organization: "example-org-two",
+      allocation_project_id: "prj_known",
+      state: "enrolled",
+      bootstrap_log: "",
+      runner_id: aggregateClaudeRunner.id,
+      idle_since: "2026-10-31T20:00:00Z",
+      status: "awaiting_login",
+      waiting_for: [{ check: "provider", command: "claude auth login" }],
+    };
+    const readyMember: SpritePoolMember = {
+      ...pendingMember,
+      status: "ready",
+      waiting_for: [],
+    };
+
+    const listView = render(
+      <RunnersList
+        fleet={{ ...FLEET, runners: [aggregateClaudeRunner] }}
+        projects={PROJECTS}
+        spritePoolMembers={[pendingMember]}
+        onOpenRunner={vi.fn()}
+      />,
+    );
+    const card = screen.getByTestId("host-card");
+    const trigger = within(card).getByRole("button", { name: "Needs attention commands for sprite-claude" });
+    expect(trigger.textContent).toContain("Awaiting login");
+    fireEvent.click(trigger);
+    const listActions = await screen.findByTestId("sprite-setup-actions");
+    expect(within(listActions).getByText("Run on your Mac")).toBeTruthy();
+    expect(within(listActions).getByText("Run inside the Sprite")).toBeTruthy();
+    expect(within(listActions).getByText("sprite console -o example-org-two -s sprite-claude")).toBeTruthy();
+    expect(within(listActions).getByText("claude auth login")).toBeTruthy();
+    expect(within(listActions).queryByText("gh auth setup-git")).toBeNull();
+    expect(within(listActions).queryByTestId("sprite-commit-signing-guidance")).toBeNull();
+
+    listView.rerender(
+      <RunnersList
+        fleet={{ ...FLEET, runners: [aggregateClaudeRunner] }}
+        projects={PROJECTS}
+        spritePoolMembers={[readyMember]}
+        onOpenRunner={vi.fn()}
+      />,
+    );
+    expect(within(screen.getByTestId("host-card")).queryByRole("button", { name: "Needs attention commands for sprite-claude" })).toBeNull();
+    expect(screen.queryByTestId("sprite-setup-actions")).toBeNull();
+    listView.unmount();
+
+    const detailView = render(
+      <RunnerDetailPage
+        runner={aggregateClaudeRunner}
+        spriteMember={pendingMember}
+        projects={PROJECTS}
+        editable={false}
+        onClose={vi.fn()}
+      />,
+    );
+    const detailActions = within(screen.getByTestId("sprite-setup-actions"));
+    expect(detailActions.getByText("Run on your Mac")).toBeTruthy();
+    expect(detailActions.getByText("Run inside the Sprite")).toBeTruthy();
+    expect(detailActions.getByText("sprite console -o example-org-two -s sprite-claude")).toBeTruthy();
+    expect(detailActions.getByText("claude auth login")).toBeTruthy();
+    expect(detailActions.queryByText("gh auth setup-git")).toBeNull();
+    expect(detailActions.queryByTestId("sprite-commit-signing-guidance")).toBeNull();
+
+    detailView.rerender(
+      <RunnerDetailPage
+        runner={aggregateClaudeRunner}
+        spriteMember={readyMember}
+        projects={PROJECTS}
+        editable={false}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(screen.queryByTestId("sprite-setup-actions")).toBeNull();
+    expect(screen.queryByText(/sprite console/)).toBeNull();
+  });
 });
