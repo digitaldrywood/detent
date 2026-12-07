@@ -18,10 +18,12 @@ import (
 )
 
 const (
-	commandReceiptRetention  = receiptstore.ReplayRetention
-	commandReceiptPruneBatch = 5000
-	hostedAuditRetention     = 30 * 24 * time.Hour
-	nativeCleanupInterval    = time.Hour
+	commandReceiptRetention         = receiptstore.ReplayRetention
+	commandReceiptPruneBatch        = 5000
+	hostedAuditRetention            = 30 * 24 * time.Hour
+	hostValidationSessionRetention  = 7 * 24 * time.Hour
+	hostValidationSessionPruneBatch = 100
+	nativeCleanupInterval           = time.Hour
 )
 
 type nativeRetentionStage struct {
@@ -109,6 +111,9 @@ func (s *Service) expireNativeRecords(ctx context.Context, now time.Time) error 
 				if err := w.PruneRunnerHostMetrics(ctx, cutoff, runnerstore.MaxRunnerHostPruneBatch); err != nil {
 					return err
 				}
+				if _, err := w.PruneHostValidationSessions(ctx, now.Add(-hostValidationSessionRetention), hostValidationSessionPruneBatch); err != nil {
+					return err
+				}
 				if _, err := w.PruneExpiredArtifactReadGrants(ctx, now, artifactstore.MaxReadGrantPruneBatch); err != nil {
 					return err
 				}
@@ -134,5 +139,19 @@ func (s *Service) expireNativeRecords(ctx context.Context, now time.Time) error 
 			_, err := s.database.detailObjects.Reclaim(ctx, organization, now.Add(-attachment.OrphanTTL))
 			return err
 		}},
+	})
+}
+
+func (s *Service) expireHostValidationSessions(ctx context.Context, now time.Time) error {
+	if s.config.TenantRepository == nil {
+		return nil
+	}
+	organization := tracker.OrganizationID(s.appOrganizationID())
+	if organization == "" {
+		return nil
+	}
+	return s.config.TenantRepository.WriteTenant(ctx, organization, corestore.Background, func(w tenantstore.Writer) error {
+		_, err := w.PruneHostValidationSessions(ctx, now.Add(-hostValidationSessionRetention), hostValidationSessionPruneBatch)
+		return err
 	})
 }

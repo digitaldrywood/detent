@@ -3,6 +3,7 @@ package runnerfleet
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -10,6 +11,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgcore"
+	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/runnersession"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -143,4 +145,46 @@ func RunnerSessionHistory(ctx context.Context, tx pgcore.Transaction, project tr
 		result = append(result, entry)
 	}
 	return result, pgcore.MapError(ctx, rows.Err())
+}
+
+const PruneHostValidationSessionsSQL = `SELECT s.id, s.project_id FROM runner_sessions s WHERE s.organization_id=$1 AND s.role='host_validation' AND s.completed_at IS NOT NULL AND s.completed_at<$2 AND s.worker_reaped_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM runner_process_receipts p WHERE p.organization_id=s.organization_id AND p.project_id=s.project_id AND p.session_id=s.id AND (p.reap_class<>'committed' OR p.reaped_at IS NULL)) ORDER BY s.completed_at, s.id LIMIT $3 FOR UPDATE OF s SKIP LOCKED`
+
+func PruneHostValidationSessions(ctx context.Context, tx pgcore.Transaction, cutoff time.Time, limit int) (int, error) {
+	if cutoff.IsZero() || limit < 1 || limit > runnerstore.MaxHostValidationSessionPruneBatch {
+		return 0, corestore.ErrInvalidPage
+	}
+	rows, err := tx.DB.Query(ctx, PruneHostValidationSessionsSQL, tx.Organization, cutoff.UTC(), limit)
+	if err != nil {
+		return 0, pgcore.MapError(ctx, err)
+	}
+	var sessionIDs []int64
+	var projectIDs []string
+	for rows.Next() {
+		var id int64
+		var projectID string
+		if err := rows.Scan(&id, &projectID); err != nil {
+			rows.Close()
+			return 0, pgcore.MapError(ctx, err)
+		}
+		sessionIDs = append(sessionIDs, id)
+		projectIDs = append(projectIDs, projectID)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, pgcore.MapError(ctx, err)
+	}
+	if len(sessionIDs) == 0 {
+		return 0, nil
+	}
+	if _, err := tx.DB.Exec(ctx, `DELETE FROM runner_process_receipts p USING unnest($2::text[], $3::bigint[]) AS d(project_id, session_id) WHERE p.organization_id=$1 AND p.project_id=d.project_id AND p.session_id=d.session_id`, tx.Organization, projectIDs, sessionIDs); err != nil {
+		return 0, pgcore.MapError(ctx, err)
+	}
+	if _, err := tx.DB.Exec(ctx, `DELETE FROM runner_session_history WHERE organization_id=$1 AND session_id=ANY($2::bigint[])`, tx.Organization, sessionIDs); err != nil {
+		return 0, pgcore.MapError(ctx, err)
+	}
+	tag, err := tx.DB.Exec(ctx, `DELETE FROM runner_sessions WHERE organization_id=$1 AND id=ANY($2::bigint[])`, tx.Organization, sessionIDs)
+	if err != nil {
+		return 0, pgcore.MapError(ctx, err)
+	}
+	return int(tag.RowsAffected()), nil
 }
