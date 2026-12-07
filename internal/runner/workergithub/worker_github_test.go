@@ -377,6 +377,85 @@ func TestWorkerGitHubSentinelResolvesAndInjects(t *testing.T) {
 	}
 }
 
+func TestWorkerGitHubLaunchBudgetAdmission(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name         string
+		mode         CredentialMode
+		remaining    int64
+		reserve      int64
+		wantConsumer string
+		wantReserved bool
+	}{
+		{name: "distinct principal publishes worker budget", mode: CredentialDistinct, remaining: 4200, reserve: 1000, wantConsumer: telemetry.RESTConsumerWorker},
+		{name: "shared principal publishes shared pool budget", mode: CredentialShared, remaining: 4200, reserve: 1250, wantConsumer: telemetry.RESTConsumerSharedPool},
+		{name: "shared principal refuses launch at reserve", mode: CredentialShared, remaining: 1250, reserve: 1250, wantConsumer: telemetry.RESTConsumerSharedPool, wantReserved: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var rateLimitCalls atomic.Int64
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/graphql":
+					_, _ = w.Write([]byte(`{"data":{"viewer":{"databaseId":42,"login":"detent-worker[bot]","__typename":"Bot"}}}`))
+				case "/rate_limit":
+					rateLimitCalls.Add(1)
+					_, _ = fmt.Fprintf(w, `{"resources":{"core":{"limit":5000,"used":%d,"remaining":%d,"reset":%d}}}`, 5000-tt.remaining, tt.remaining, time.Now().Add(time.Hour).Unix())
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			t.Cleanup(server.Close)
+			var logs bytes.Buffer
+			policy := workerGitHubTestPolicy(server, &logs)
+			policy.CredentialMode = tt.mode
+			policy.MinRemaining = tt.reserve
+			var rateLimits *telemetry.RateLimits
+			err := CheckLaunchBudget(t.Context(), policy, func(got *telemetry.RateLimits) error {
+				rateLimits = got
+				return nil
+			})
+			if gotReserved := errors.Is(err, ErrRESTReserved); gotReserved != tt.wantReserved {
+				t.Fatalf("CheckLaunchBudget() error = %v, wantReserved=%t", err, tt.wantReserved)
+			}
+			if rateLimitCalls.Load() != 1 {
+				t.Fatalf("rateLimitCalls = %d, want exactly 1 pre-launch probe", rateLimitCalls.Load())
+			}
+			if rateLimits == nil || len(rateLimits.GitHubRESTBudgets) != 1 || rateLimits.GitHubRESTBudgets[0].Consumer != tt.wantConsumer {
+				t.Fatalf("RateLimits = %#v, want consumer %q", rateLimits, tt.wantConsumer)
+			}
+		})
+	}
+}
+
+func TestWorkerGitHubLaunchProbeFailureIsInstanceDiagnostic(t *testing.T) {
+	t.Parallel()
+	var logs bytes.Buffer
+	policy := Policy{
+		Enabled:            true,
+		CredentialMode:     CredentialDistinct,
+		Token:              "worker-token",
+		CredentialIdentity: "github-rest:worker",
+		RateLimitURL:       "https://api.github.test/rate_limit",
+		MinRemaining:       1000,
+		PrincipalID:        42,
+		Principal:          connector.IssueActor{Login: "detent-worker[bot]"},
+		HTTPClient: workerGitHubHTTPClientFunc(func(*http.Request) (*http.Response, error) {
+			return nil, context.DeadlineExceeded
+		}),
+		Logger: slog.New(slog.NewTextHandler(&logs, nil)),
+	}
+	if err := CheckLaunchBudget(t.Context(), policy, nil); err != nil {
+		t.Fatalf("CheckLaunchBudget() error = %v, want nil on probe outage", err)
+	}
+	if !strings.Contains(logs.String(), "scope=instance") || !strings.Contains(logs.String(), "operation=launch_probe") {
+		t.Fatalf("logs = %q, want instance launch_probe diagnostic", logs.String())
+	}
+}
+
 func TestWorkerGitHubCredentialPrincipalClassification(t *testing.T) {
 	t.Parallel()
 

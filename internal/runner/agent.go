@@ -940,6 +940,9 @@ func runAgentBackendTurnWithToolsUsingLimitPreservingScratch(
 				return nil
 			}
 		}
+		if err := checkWorkerGitHubLaunchBudget(turnCtx, request.workerGitHub, boundedUpdateHandler); err != nil {
+			return AgentTurnResult{}, err
+		}
 		runCtx := turnCtx
 		if request.acknowledgeProcess != nil {
 			launchCtx := runCtx
@@ -6647,4 +6650,17 @@ func prepareAgentProcessRequest(ctx context.Context, process AgentProcessRequest
 	process.TempDir = tempDir
 	process.Environment = env
 	return process, cleanup, nil
+}
+
+func checkWorkerGitHubLaunchBudget(ctx context.Context, policy workergithub.Policy, onUpdate AgentUpdateHandler) error {
+	var onRateLimits func(*telemetry.RateLimits) error
+	if onUpdate != nil {
+		onRateLimits = func(rateLimits *telemetry.RateLimits) error {
+			return onUpdate(AgentUpdate{
+				Type:       AgentUpdateRateLimits,
+				RateLimits: rateLimits,
+			})
+		}
+	}
+	return workergithub.CheckLaunchBudget(ctx, policy, onRateLimits)
 }
