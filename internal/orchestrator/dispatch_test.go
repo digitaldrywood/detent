@@ -24,7 +24,6 @@ import (
 	runpkg "github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/scheduler"
 	"github.com/digitaldrywood/detent/internal/selector"
-	"github.com/digitaldrywood/detent/internal/staleness"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/telemetry"
 	"github.com/digitaldrywood/detent/internal/testutil/fakehub"
@@ -1663,7 +1662,6 @@ func TestOwnershipAttentionEscalatesOnce(t *testing.T) {
 			OwnershipMode:    workflowconfig.IdentityOwnershipAssignee,
 			AssigneeRequired: true,
 		},
-		Staleness: staleness.Config{RepeatedDecisionCount: 3},
 	})
 	attempts := &recordingWorkAttemptStore{}
 	orch := Orchestrator{cfg: cfg, workAttempts: attempts}
@@ -1671,7 +1669,7 @@ func TestOwnershipAttentionEscalatesOnce(t *testing.T) {
 	issue := dispatchTestIssue("issue-unassigned", "Todo")
 	state.BoardIssues = []connector.Issue{issue}
 
-	for tick := range 10 {
+	for tick := range defaultCorrectableDispatchDecisionThreshold + 5 {
 		newDispatchPlanner(cfg).plan(&state, []connector.Issue{issue}, now.Add(time.Duration(tick)*time.Minute), dispatchPlanHooks{
 			decision: func(decision dispatchPlanDecision) {
 				orch.logDispatchPlanDecision(t.Context(), &state, now.Add(time.Duration(tick)*time.Minute), decision)
@@ -1679,8 +1677,8 @@ func TestOwnershipAttentionEscalatesOnce(t *testing.T) {
 		})
 	}
 
-	if len(attempts.decisions) != 3 {
-		t.Fatalf("recorded ownership decisions = %d, want threshold 3", len(attempts.decisions))
+	if len(attempts.decisions) != defaultCorrectableDispatchDecisionThreshold {
+		t.Fatalf("recorded ownership decisions = %d, want threshold %d", len(attempts.decisions), defaultCorrectableDispatchDecisionThreshold)
 	}
 	escalations := 0
 	for _, event := range state.RecentEvents {
@@ -1700,8 +1698,9 @@ func TestOwnershipAttentionEscalatesOnce(t *testing.T) {
 		t.Fatalf("dashboard lane counts = %#v, want one Blocked issue", counts)
 	}
 
+	secondIncidentStart := now.Add(time.Duration(defaultCorrectableDispatchDecisionThreshold+10) * time.Minute)
 	issue.Assignees = []string{"operator"}
-	plan := newDispatchPlanner(cfg).plan(&state, []connector.Issue{issue}, now.Add(11*time.Minute), dispatchPlanHooks{})
+	plan := newDispatchPlanner(cfg).plan(&state, []connector.Issue{issue}, secondIncidentStart.Add(-time.Minute), dispatchPlanHooks{})
 	if len(plan.Dispatches) != 1 {
 		t.Fatalf("dispatches after assignee remedy = %#v, want one", plan.Dispatches)
 	}
@@ -1709,18 +1708,18 @@ func TestOwnershipAttentionEscalatesOnce(t *testing.T) {
 	delete(state.Claimed, issue.ID)
 	delete(state.Running, issue.ID)
 	issue.Assignees = nil
-	for tick := range 3 {
-		newDispatchPlanner(cfg).plan(&state, []connector.Issue{issue}, now.Add(time.Duration(12+tick)*time.Minute), dispatchPlanHooks{
+	for tick := range defaultCorrectableDispatchDecisionThreshold {
+		newDispatchPlanner(cfg).plan(&state, []connector.Issue{issue}, secondIncidentStart.Add(time.Duration(tick)*time.Minute), dispatchPlanHooks{
 			decision: func(decision dispatchPlanDecision) {
-				orch.logDispatchPlanDecision(t.Context(), &state, now.Add(time.Duration(12+tick)*time.Minute), decision)
+				orch.logDispatchPlanDecision(t.Context(), &state, secondIncidentStart.Add(time.Duration(tick)*time.Minute), decision)
 			},
 		})
 		if tick == 0 && correctableDispatchEscalated(&state, issue.ID, dispatchSkipOwnershipAssigneeRequired) {
 			t.Fatal("new ownership incident escalated before reaching threshold")
 		}
 	}
-	if len(attempts.decisions) != 6 {
-		t.Fatalf("recorded ownership decisions across incidents = %d, want 6", len(attempts.decisions))
+	if len(attempts.decisions) != 2*defaultCorrectableDispatchDecisionThreshold {
+		t.Fatalf("recorded ownership decisions across incidents = %d, want %d", len(attempts.decisions), 2*defaultCorrectableDispatchDecisionThreshold)
 	}
 	escalations = 0
 	for _, event := range state.RecentEvents {

@@ -153,7 +153,7 @@ func TestPersistentlyMissingRequiredCheckParkRecovery(t *testing.T) {
 
 			issue := mergeRequiredCheckTestIssue(tt.recovery)
 			issue.State = blockedStatusState
-			if !orch.recoverCauseBlockedIssue(t.Context(), &state, issue, now.Add(time.Hour)) {
+			if !orch.recoverBlockedIssue(t.Context(), &state, issue, now.Add(time.Hour)) {
 				t.Fatal("historical machine hold was not recovered")
 			}
 			if len(state.Blocked) != 0 {

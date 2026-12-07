@@ -52,8 +52,7 @@ func (o *Orchestrator) finishObservedLaneRun(ctx context.Context, state *State, 
 		errorClass = "issue_configuration"
 	}
 	terminal := terminalStateForRun(event.Err, event.Result.FinalState)
-	cleanliness := o.evaluateCompletionCleanliness(ctx, running, running.Issue, running.DiffStats)
-	metadata := completionCleanlinessMetadata(cleanliness)
+	var metadata map[string]any
 	if event.Result.NativeChange != nil {
 		metadata = mergeWorkAttemptMetadata(metadata, nativeChangeMetadata(event.Result.NativeChange))
 	}

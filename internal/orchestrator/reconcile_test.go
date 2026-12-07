@@ -15,7 +15,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/provenance"
 	runpkg "github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/scheduler"
-	"github.com/digitaldrywood/detent/internal/staleness"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/workpad"
 )
@@ -241,10 +240,10 @@ func TestTrackBlockedStatusIssuesResolvesCauseByPrecedence(t *testing.T) {
 				Identifier: "digitaldrywood/detent#1996",
 				State:      blockedStatusState,
 			},
-			runtimeCause:   staleness.ReasonBlockedOutsideDetent,
+			runtimeCause:   reasonBlockedOutsideDetent,
 			recoveryAction: "hold",
 			recoveryReason: "no_recovery_predicate",
-			wantReason:     staleness.ReasonBlockedOutsideDetent,
+			wantReason:     reasonBlockedOutsideDetent,
 			wantOldAbsent:  true,
 		},
 		{

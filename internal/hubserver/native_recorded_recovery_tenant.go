@@ -105,7 +105,6 @@ func (s *Service) planRecordedRecoveryTenant(ctx context.Context, scope hubscope
 	if !valid || issueContractWorkerHumanAction(row, issue) != nil {
 		return nil, corestore.ErrRevisionConflict
 	}
-	var clearedQuestion recordedAuditQuestion
 	if audit == nil && typedWorkerHumanAction(transition.Data.ReasonDetail) {
 		audit, _, err = s.changeAuditEvidence().ClearedAuditHold(ctx, scope, row.NativeID, nil)
 		if err != nil {
@@ -119,7 +118,6 @@ func (s *Service) planRecordedRecoveryTenant(ctx context.Context, scope hubscope
 		if approved.PolicyID != audit.PolicyID || !recordedAuditHold(*audit, transition, attempt) {
 			return nil, corestore.ErrRevisionConflict
 		}
-		clearedQuestion = auditQuestion(*audit, transition.Actor.PrincipalID)
 	}
 	var bound policystore.LeasePolicy
 	if err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
@@ -138,13 +136,7 @@ func (s *Service) planRecordedRecoveryTenant(ctx context.Context, scope hubscope
 	if !ok || audit == nil && !machine && !staleBase && len(dependencies) == 0 {
 		return nil, corestore.ErrRevisionConflict
 	}
-	question, err := s.recordedWorkpadQuestion(ctx, scope, row, snapshot.Attempt, advance, clearedQuestion)
-	if err != nil {
-		return nil, err
-	}
-	if question {
-		return nil, corestore.ErrRevisionConflict
-	}
+	_ = advance
 	var source *tracker.NativeChangeReference
 	if audit != nil {
 		source = &audit.Source
@@ -219,10 +211,6 @@ func (s *Service) recordedWorkerMachineHold(ctx context.Context, scope hubscope.
 	dependencies, valid := claimapi.RecordedRecoveryDependencies(run.Disposition, string(scope.Project))
 	if !claimapi.RecordedMachineFailure(attempt.Status, run.TerminalFailure, run.Disposition) || !valid || len(dependencies) != 0 || run.Disposition != nil && run.Disposition.ReasonCode == "stale_base" {
 		return nil, false, nil
-	}
-	question, err := s.recordedWorkpadQuestion(ctx, scope, row, snapshot.Attempt, true, recordedAuditQuestion{})
-	if err != nil || question {
-		return nil, false, err
 	}
 	return &snapshot.Attempt, true, nil
 }
