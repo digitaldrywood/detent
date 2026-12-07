@@ -529,6 +529,13 @@ describe("Sprite pool setup and attention", () => {
       },
       {
         ...member,
+        name: "sprite-unresolved",
+        organization: "",
+        status: "awaiting_login",
+        waiting_for: [{ check: "provider", command: "claude auth login" }],
+      },
+      {
+        ...member,
         name: "sprite-ready",
         organization: "example-org-one",
         status: "ready",
@@ -544,6 +551,11 @@ describe("Sprite pool setup and attention", () => {
     expect(dialog.getByText("gh auth setup-git")).toBeDefined();
     expect(dialog.getByText("sprite console -o example-org-two -s sprite-beta")).toBeDefined();
     expect(dialog.getByTestId("sprite-commit-signing-guidance")).toBeDefined();
+    expect(dialog.getByRole("link", { name: "Commit signing setup guide" }).getAttribute("href")).toBe("https://github.com/digitaldrywood/detent/blob/main/docs/sprite-runners.md#commit-signing");
+    expect(dialog.getByTestId("sprite-console-org-unresolved")).toBeDefined();
+    expect(dialog.queryByRole("button", { name: /console command for sprite-unresolved/ })).toBeNull();
+    expect(dialog.getByText("claude auth login")).toBeDefined();
+    expect(dialog.queryByText(/SPRITE_ORG/)).toBeNull();
     expect(dialog.queryByText(/sprite-ready.*sprite console/)).toBeNull();
     expect(dialog.queryByText("sprite console -o example-org-one -s sprite-ready")).toBeNull();
   });

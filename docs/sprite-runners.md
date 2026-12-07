@@ -493,6 +493,22 @@ git config --global user.email 'YOUR_EMAIL'
 git ls-remote REPOSITORY_URL HEAD
 ```
 
+### Commit signing
+
+When a project requires signed commits (or the runner reports `commit_signing` unavailable), configure a dedicated non-interactive signing key inside this Sprite and keep one signing identity per runner. Never copy a host private key or share a signing key across Sprites.
+
+For SSH commit signing with GitHub, generate a passphrase-free key inside the Sprite, register its public key as a GitHub signing key, configure Git, and restart `detent-runner`:
+
+```sh
+ssh-keygen -t ed25519 -N '' -C 'detent-runner-SPRITE_NAME' -f ~/.ssh/id_ed25519_signing &&
+gh ssh-key add ~/.ssh/id_ed25519_signing.pub --type signing --title 'detent-runner-SPRITE_NAME' &&
+git config --global gpg.format ssh &&
+git config --global user.signingkey ~/.ssh/id_ed25519_signing.pub &&
+git config --global commit.gpgsign true
+```
+
+After updating Git author or signing settings, restart the `detent-runner` Service (step 8) so the runner re-probes commit signing and clears the attention state.
+
 Use the runner-managed checkout; do not make a second clone for dependency
 installation. On a fresh Sprite the runner clones each allowed repository into
 `workspace_root/PROJECT_ID`. The bootstrap prints the absolute root and exact

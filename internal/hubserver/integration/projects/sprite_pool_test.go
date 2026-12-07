@@ -1738,6 +1738,7 @@ func TestProjectSpriteLoginReadiness(t *testing.T) {
 	for _, test := range []struct {
 		name               string
 		checks             *runnerauth.LocalChecks
+		backendIsolation   map[string][]string
 		problems           []runnerauth.Problem
 		tags               []string
 		remoteCheckStatus  string
@@ -1749,10 +1750,12 @@ func TestProjectSpriteLoginReadiness(t *testing.T) {
 		status             string
 		steps              []projectops.SpriteLoginStep
 	}{
-		{name: "no setup observation", status: "awaiting_login", steps: []projectops.SpriteLoginStep{{Check: "provider", Command: "codex login --device-auth"}, {Check: "github", Command: "gh auth login --hostname github.com --git-protocol https"}, {Check: "github", Command: "gh auth setup-git"}}},
+		{name: "no setup observation withholds unknown provider command", status: "awaiting_login", steps: []projectops.SpriteLoginStep{{Check: "github", Command: "gh auth login --hostname github.com --git-protocol https"}, {Check: "github", Command: "gh auth setup-git"}}},
+		{name: "Claude-only member before first readiness report", backendIsolation: map[string][]string{"claude_code": {"native-trusted"}}, status: "awaiting_login", steps: []projectops.SpriteLoginStep{{Check: "provider", Command: "claude auth login"}, {Check: "github", Command: "gh auth login --hostname github.com --git-protocol https"}, {Check: "github", Command: "gh auth setup-git"}}},
 		{name: "provider sign-in pending", checks: &runnerauth.LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "failed", ProviderKinds: []string{"claude_code"}}, status: "awaiting_login", steps: []projectops.SpriteLoginStep{{Check: "provider", Command: "claude auth login"}}},
 		{name: "antigravity sign-in pending with configured home", checks: &runnerauth.LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "failed", ProviderKinds: []string{"antigravity"}, BackendSignIn: []runnerauth.BackendSignIn{{ID: "antigravity", Kind: "antigravity", Status: runnerauth.BackendSignInFailed, Home: "/var/tmp/detent-agy-home"}}}, status: "awaiting_login", steps: []projectops.SpriteLoginStep{{Check: "provider", Command: "HOME=/var/tmp/detent-agy-home agy"}}},
-		{name: "GitHub sign-in pending", checks: &runnerauth.LocalChecks{Checkout: "failed", Doctor: "pending", Provider: "passed", ProviderKinds: []string{"codex"}}, status: "awaiting_login", steps: []projectops.SpriteLoginStep{{Check: "github", Command: "gh auth login --hostname github.com --git-protocol https"}, {Check: "github", Command: "gh auth setup-git"}}},
+		{name: "GitHub sign-in pending", checks: &runnerauth.LocalChecks{Checkout: "failed", CheckoutMessage: "authentication failed", CheckoutFix: "gh auth login --hostname github.com --git-protocol https", Doctor: "pending", Provider: "passed", ProviderKinds: []string{"codex"}}, status: "awaiting_login", steps: []projectops.SpriteLoginStep{{Check: "github", Command: "gh auth login --hostname github.com --git-protocol https"}, {Check: "github", Command: "gh auth setup-git"}}},
+		{name: "GitHub clone timeout does not request sign-in", checks: &runnerauth.LocalChecks{Checkout: "failed", CheckoutMessage: "checkout timed out", CheckoutFix: "Repository checkout timed out; check repository size, network throughput and git server availability", Doctor: "pending", Provider: "passed", ProviderKinds: []string{"codex"}}, status: "awaiting_setup"},
 		{name: "doctor failure after logins", checks: &runnerauth.LocalChecks{Checkout: "passed", Doctor: "failed", Provider: "passed", ProviderKinds: []string{"codex"}}, status: "awaiting_setup"},
 		{name: "verified logins", checks: &spriteMemberReady, allowed: true, status: "ready"},
 		{name: "signing-only failure", checks: &spriteMemberReady, problems: []runnerauth.Problem{commitSigningProblem}, allowed: true, status: "ready", steps: []projectops.SpriteLoginStep{{Check: "commit_signing"}}},
@@ -1778,7 +1781,7 @@ func TestProjectSpriteLoginReadiness(t *testing.T) {
 			remoteCheckStatus:  tracker.RemoteCheckJobStatusFailed,
 			remoteCheckFailure: tracker.RemoteCheckFailureInstance,
 			status:             "awaiting_login",
-			steps:              []projectops.SpriteLoginStep{{Check: "provider", Command: "codex login --device-auth"}, {Check: "github", Command: "gh auth login --hostname github.com --git-protocol https"}, {Check: "github", Command: "gh auth setup-git"}},
+			steps:              []projectops.SpriteLoginStep{{Check: "github", Command: "gh auth login --hostname github.com --git-protocol https"}, {Check: "github", Command: "gh auth setup-git"}},
 		},
 		{
 			name:     "check-worker tagged remote_check without logins",
@@ -1801,10 +1804,13 @@ func TestProjectSpriteLoginReadiness(t *testing.T) {
 				t.Fatal(err)
 			}
 			runner := provider.runners[0]
-			if test.checks != nil || len(test.problems) > 0 {
+			if test.checks != nil || len(test.problems) > 0 || len(test.backendIsolation) > 0 {
 				body := map[string]any{"display_name": runner.DisplayName, "capacity": runner.Capacity, "version": runner.Version, "sprite_name": runner.SpriteName}
 				if test.checks != nil {
 					body["local_checks"] = test.checks
+				}
+				if len(test.backendIsolation) > 0 {
+					body["backend_isolation"] = test.backendIsolation
 				}
 				if len(test.problems) > 0 {
 					body["problems"] = test.problems
