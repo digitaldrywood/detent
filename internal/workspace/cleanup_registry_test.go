@@ -85,14 +85,6 @@ func TestLocalGitReviewWorkspaceCleanup(t *testing.T) {
 							if mode == "unpushed" {
 								runGit(t, info.Path, "add", "README.md")
 								runGit(t, info.Path, "commit", "-m", "unpublished source")
-							} else {
-								plan, err := backend.PrepareCheckpoint(t.Context(), info, candidate)
-								if err != nil {
-									t.Fatal(err)
-								}
-								if err := WriteCheckpointRecord(plan, CheckpointRecord{Status: "local_only", Published: false}); err != nil {
-									t.Fatal(err)
-								}
 							}
 						}
 					}
@@ -115,7 +107,7 @@ func TestLocalGitReviewWorkspaceCleanup(t *testing.T) {
 					}
 				}
 				if published {
-					if count, err := retainedGitCommitCount(t.Context(), infos[1].Path, "HEAD"); err != nil || count == 0 {
+					if count, err := retainedGitCommitCount(t.Context(), infos[1].Path, "HEAD", infos[1].PublishBranch()); err != nil || count == 0 {
 						t.Fatalf("fixture review must be absent from Git remotes: count=%d error=%v", count, err)
 					}
 				}

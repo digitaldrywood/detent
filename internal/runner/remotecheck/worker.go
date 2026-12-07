@@ -34,18 +34,18 @@ const (
 type CommandRunner func(ctx context.Context, dir string, env []string, command string) (exitCode int, output string, err error)
 
 type Worker struct {
-	Client        Client
-	Checkout      *WarmCheckout
-	RunnerID      string
-	RunnerOS      string
-	RunnerArch    string
+	Client          Client
+	Checkout        *WarmCheckout
+	RunnerID        string
+	RunnerOS        string
+	RunnerArch      string
 	GoVersion       string
 	Capabilities    []string
 	AllowedCommands []string
 	MaxOrgRunning   int
-	LeaseSeconds  int
-	RenewInterval time.Duration
-	RunCommand    CommandRunner
+	LeaseSeconds    int
+	RenewInterval   time.Duration
+	RunCommand      CommandRunner
 
 	drainMu sync.Mutex
 	drainCh chan struct{}
@@ -177,27 +177,30 @@ func (w *Worker) RunOnce(ctx context.Context) (bool, error) {
 		exitCode = 1
 		output = "refused untrusted remote check job requester or ref"
 		attribution = tracker.RemoteCheckFailureSource
-	} else if prep, prepErr := w.Checkout.Prepare(runCtx, job.HeadSHA, job.GitRef); prepErr != nil {
-		exitCode = 1
-		output = prepErr.Error()
-		attribution = tracker.RemoteCheckFailureInstance
 	} else {
-		execFn := w.RunCommand
-		if execFn == nil {
-			execFn = defaultShellCommandRunner
-		}
-		var execErr error
-		exitCode, output, execErr = execFn(runCtx, w.Checkout.Dir, prep.Env, job.Command)
-		if execErr != nil {
-			if output == "" {
-				output = execErr.Error()
+		defer w.Checkout.CleanScratch()
+		if prep, prepErr := w.Checkout.Prepare(runCtx, job.HeadSHA, job.GitRef); prepErr != nil {
+			exitCode = 1
+			output = prepErr.Error()
+			attribution = tracker.RemoteCheckFailureInstance
+		} else {
+			execFn := w.RunCommand
+			if execFn == nil {
+				execFn = defaultShellCommandRunner
 			}
-			if exitCode == 0 {
-				exitCode = 1
+			var execErr error
+			exitCode, output, execErr = execFn(runCtx, w.Checkout.Dir, prep.Env, job.Command)
+			if execErr != nil {
+				if output == "" {
+					output = execErr.Error()
+				}
+				if exitCode == 0 {
+					exitCode = 1
+				}
 			}
-		}
-		if exitCode != 0 {
-			attribution = classifyCheckFailure(output, execErr)
+			if exitCode != 0 {
+				attribution = classifyCheckFailure(output, execErr)
+			}
 		}
 	}
 

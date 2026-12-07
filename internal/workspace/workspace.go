@@ -45,9 +45,6 @@ const failedWorkspacePreservationTimeout = time.Minute
 
 const workerScratchRelativePath = workpath.LegacyScratchRelativePath
 
-const quarantineTimestampFormat = "20060102T150405.000000000Z"
-const quarantineAccumulationWarningThreshold = 5
-
 var (
 	ErrHookFailed         = errors.New("workspace hook failed")
 	ErrMissingWorkspace   = model.ErrMissingWorkspace
@@ -154,7 +151,6 @@ type DeliverableState = model.DeliverableState
 
 type ReworkPreparer interface {
 	PrepareRework(context.Context, Info, Issue, MergePrepareOptions, func(context.Context) error) (MergePrepareResult, error)
-	VerifyReworkRecovery(context.Context, Info, Issue, string, string, RecoveryState) (bool, error)
 }
 
 type NativeWorkFinalizer interface {
@@ -842,19 +838,20 @@ func (l *LocalGit) Create(ctx context.Context, issue Issue) (result Info, return
 			return Info{}, fmt.Errorf("%w: checkpoint belongs to another attempt", ErrCheckpointUnsafe)
 		}
 		if err := l.fetchCheckpointRef(ctx, &checkpoint); err != nil {
-			return Info{}, err
-		}
-		retainProgress := issue.Checkpoint == nil && checkpoint.Transaction == nil
-		if checkpoint.Transaction != nil && !issue.NativeRework && !issue.RequireCheckpoint && ownsCheckpointRef(issue, checkpoint.Ref) {
-			issue.Checkpoint, issue.FreshCheckout = nil, true
-		} else if err := l.bindCheckpointBranch(issue, info, &checkpoint); err != nil {
-			return Info{}, err
-		} else if _, isDir, err := pathExists(info.Path); err != nil {
-			return Info{}, err
-		} else if !issue.FreshCheckout && isDir && l.isSourceWorktree(ctx, info.Path) && (retainProgress || checkpointMatches(ctx, info.Path, &checkpoint)) {
-			issue.Checkpoint = nil
+			if errors.Is(err, errLegacyPausedRebaseCheckpoint) && !issue.RequireCheckpoint {
+				issue.Checkpoint, issue.FreshCheckout = nil, true
+			} else {
+				return Info{}, err
+			}
 		} else {
-			issue.Checkpoint, issue.FreshCheckout = &checkpoint, true
+			retainProgress := issue.Checkpoint == nil
+			if _, isDir, err := pathExists(info.Path); err != nil {
+				return Info{}, err
+			} else if !issue.FreshCheckout && isDir && l.isSourceWorktree(ctx, info.Path) && (retainProgress || checkpointMatches(ctx, info.Path, &checkpoint)) {
+				issue.Checkpoint = nil
+			} else {
+				issue.Checkpoint, issue.FreshCheckout = &checkpoint, true
+			}
 		}
 	}
 	if issue.NativeRework && !issue.FreshCheckout && issue.PhaseSource == nil {
@@ -1042,7 +1039,7 @@ func (l *LocalGit) createWorktree(ctx context.Context, info *Info, issue Issue, 
 			}
 		}
 		if exists {
-			if _, err := l.quarantineWorktree(ctx, path); err != nil {
+			if err := l.removeWorktreeForce(ctx, path); err != nil {
 				return false, err
 			}
 		}
@@ -1753,63 +1750,14 @@ func (l *LocalGit) workspaceOnExpectedBranch(ctx context.Context, path string, b
 }
 
 func (l *LocalGit) recoverStaleSourceWorktree(ctx context.Context, path string, currentBranch string, expectedBranch string) error {
-	dirty, err := l.worktreeHasChanges(ctx, path)
-	if err != nil {
-		return fmt.Errorf("inspect stale workspace changes for branch %q, want %q: %w", currentBranch, expectedBranch, err)
-	}
-	unreferencedDetachedHead, err := l.unreferencedDetachedHead(ctx, path, currentBranch)
-	if err != nil {
-		return fmt.Errorf("inspect detached workspace HEAD for branch %q, want %q: %w", currentBranch, expectedBranch, err)
-	}
-	if dirty || unreferencedDetachedHead {
-		quarantinePath, err := l.quarantineWorktree(ctx, path)
-		if err != nil {
-			reason := "has uncommitted changes"
-			if unreferencedDetachedHead {
-				reason = "has a detached HEAD commit that is not reachable from a ref"
-			}
-			return fmt.Errorf("workspace path is on branch %q, want %q and %s; preserve it by moving or cleaning %s: %w", currentBranch, expectedBranch, reason, path, err)
-		}
-		quarantineCount, countErr := l.quarantineWorkspaceCount(path)
-		if countErr != nil {
-			l.logger.Warn(
-				"workspace quarantine count failed",
-				slog.String("path", path),
-				slog.String("quarantine_path", quarantinePath),
-				slog.Any("error", countErr),
-			)
-		}
-		l.logger.Warn(
-			"quarantined stale workspace",
-			slog.String("path", path),
-			slog.String("quarantine_path", quarantinePath),
-			slog.Int("quarantine_count", quarantineCount),
-			slog.String("current_branch", currentBranch),
-			slog.String("expected_branch", expectedBranch),
-			slog.Bool("dirty", dirty),
-			slog.Bool("unreferenced_detached_head", unreferencedDetachedHead),
-		)
-		if quarantineCount > quarantineAccumulationWarningThreshold {
-			l.logger.Error(
-				"workspace quarantine accumulation exceeded threshold",
-				slog.String("path", path),
-				slog.String("quarantine_path", quarantinePath),
-				slog.Int("quarantine_count", quarantineCount),
-				slog.Int("threshold", quarantineAccumulationWarningThreshold),
-			)
-		}
-		return nil
-	}
-
-	if err := l.removeCleanWorktree(ctx, path); err != nil {
-		return fmt.Errorf("recover stale clean workspace on branch %q, want %q: %w", currentBranch, expectedBranch, err)
+	if err := l.removeWorktreeForce(ctx, path); err != nil {
+		return fmt.Errorf("recover stale workspace on branch %q, want %q: %w", currentBranch, expectedBranch, err)
 	}
 	l.logger.Info(
-		"removed stale clean workspace",
+		"removed stale workspace",
 		slog.String("path", path),
 		slog.String("current_branch", currentBranch),
 		slog.String("expected_branch", expectedBranch),
-		slog.Bool("dirty", false),
 	)
 	return nil
 }
@@ -1822,236 +1770,77 @@ func (l *LocalGit) worktreeHasChanges(ctx context.Context, path string) (bool, e
 	return strings.TrimSpace(output) != "", nil
 }
 
-func (l *LocalGit) unreferencedDetachedHead(ctx context.Context, path string, currentBranch string) (bool, error) {
-	if strings.TrimSpace(currentBranch) != "" {
-		return false, nil
-	}
-	output, err := runGitAt(ctx, path, "for-each-ref", "--contains", "HEAD", "--format=%(refname)")
+func (l *LocalGit) removeWorktreeForce(ctx context.Context, path string) error {
+	path, err := validateWorkspacePath(l.root, path)
 	if err != nil {
-		return false, fmt.Errorf("inspect refs containing HEAD: %w", err)
-	}
-	return strings.TrimSpace(output) == "", nil
-}
-
-func (l *LocalGit) removeCleanWorktree(ctx context.Context, path string) error {
-	if err := l.uses.CheckWorkspaceSetupRemoval(l.root, path); err != nil {
 		return err
 	}
-	if err := l.uses.Stop(ctx, path); err != nil {
+	if !contextHoldsWorkspaceUse(ctx, path) {
+		releaseUse, ok := l.uses.TryCleanup(filepath.Clean(path))
+		if !ok {
+			return fmt.Errorf("%w: workspace %s is in use", ErrWorkspacePreserved, path)
+		}
+		defer releaseUse()
+	}
+	releaseSession, ok := openSessions.TryCleanup(filepath.Clean(path))
+	if !ok {
+		return fmt.Errorf("%w: workspace %s has an open session", ErrWorkspacePreserved, path)
+	}
+	defer releaseSession()
+	exists, isDir, err := pathExists(path)
+	if err != nil {
 		return err
 	}
-	_, err := l.runGit(ctx, "worktree", "remove", path)
-	if err == nil {
+	if !exists {
+		if err := l.uses.StopBounded(ctx, path); err != nil {
+			return err
+		}
 		l.uses.SetSetupFailed(path, false)
 		return hookproc.ClearWorkspaceSetupPending(l.root, path)
 	}
-	removeErr := fmt.Errorf("remove stale clean worktree: %w", err)
-	if cleanupErr := removeWorkspacePath(l.root, path); cleanupErr != nil {
-		return errors.Join(removeErr, fmt.Errorf("remove partially recovered workspace: %w", cleanupErr))
+	if !isDir {
+		return fmt.Errorf("%w: refusing to remove non-directory path: %s", ErrWorkspacePreserved, path)
 	}
-	if _, pruneErr := l.runGit(ctx, "worktree", "prune"); pruneErr != nil {
-		return errors.Join(removeErr, fmt.Errorf("prune partially recovered workspace registration: %w", withCommandOutput(pruneErr)))
+	gitDir, linkedWorktree, err := readLinkedWorktreeGitDir(path)
+	if err != nil {
+		return fmt.Errorf("inspect worktree linkage: %w", err)
 	}
-	l.logger.Warn("removed partially recovered clean workspace", slog.String("path", path), slog.Any("git_remove_error", err))
+	if !linkedWorktree || !l.isSourceWorktree(ctx, path) {
+		return fmt.Errorf("%w: refusing to remove worktree not managed by source: %s", ErrWorkspacePreserved, path)
+	}
+	if err := l.uses.CheckWorkspaceSetupRemoval(l.root, path); err != nil {
+		return err
+	}
+	if err := l.uses.StopBounded(ctx, path); err != nil {
+		return err
+	}
+	if err := hookproc.MarkWorkspaceSetupRetired(l.root, path); err != nil {
+		return err
+	}
+	if _, err := l.runGit(ctx, "worktree", "remove", "--force", path); err != nil {
+		if _, lockErr := os.Stat(filepath.Join(gitDir, "locked")); lockErr == nil {
+			return fmt.Errorf("remove worktree: %w", err)
+		}
+		if cleanupErr := removeWorkspacePath(l.root, path); cleanupErr != nil {
+			return errors.Join(fmt.Errorf("remove worktree: %w", err), cleanupErr)
+		}
+		if _, pruneErr := l.runGit(ctx, "worktree", "prune"); pruneErr != nil {
+			return errors.Join(fmt.Errorf("remove worktree: %w", err), fmt.Errorf("prune worktree registration: %w", withCommandOutput(pruneErr)))
+		}
+	}
 	l.uses.SetSetupFailed(path, false)
 	return hookproc.ClearWorkspaceSetupPending(l.root, path)
 }
 
-func (l *LocalGit) quarantineWorktree(ctx context.Context, path string) (string, error) {
-	metadata, err := inspectGitMetadata(ctx, path)
-	if err != nil {
-		return "", fmt.Errorf("inspect stale worktree before quarantine: %w", err)
-	}
-	sourceCommon, err := gitCommonDir(ctx, l.sourceRoot)
-	if err != nil {
-		return "", fmt.Errorf("inspect source before quarantine: %w", err)
-	}
-	if metadata.commonDir != sourceCommon {
-		return "", fmt.Errorf("refusing to quarantine worktree not managed by source: %s", path)
-	}
-	if err := l.uses.CheckWorkspaceSetupRemoval(l.root, path); err != nil {
-		return "", err
-	}
-	if err := l.uses.StopBounded(ctx, path); err != nil {
-		return "", err
-	}
-	if err := hookproc.MarkWorkspaceSetupRetired(l.root, path); err != nil {
-		return "", err
-	}
-	quarantinePath, err := l.nextQuarantinePath(path)
-	if err != nil {
-		return "", err
-	}
-	if err := os.MkdirAll(filepath.Dir(quarantinePath), 0o700); err != nil {
-		return "", fmt.Errorf("create quarantine parent: %w", err)
-	}
-	if _, err := l.runGit(ctx, "worktree", "move", path, quarantinePath); err != nil {
-		return "", fmt.Errorf("move stale worktree to quarantine: %w", err)
-	}
-	if err := relocateWorktreeAdmin(metadata, quarantinePath); err != nil {
-		if _, rollbackErr := l.runGit(ctx, "worktree", "move", quarantinePath, path); rollbackErr != nil {
-			return "", errors.Join(fmt.Errorf("release quarantined worktree admin name: %w", err), fmt.Errorf("restore stale worktree path: %w", rollbackErr))
-		}
-		return "", fmt.Errorf("release quarantined worktree admin name: %w", err)
-	}
-	l.uses.SetSetupFailed(path, false)
-	clearErr := hookproc.ClearWorkspaceSetupPending(l.root, path)
-	if err := detachWorktreeHead(ctx, quarantinePath); err != nil {
-		return quarantinePath, errors.Join(fmt.Errorf("workspace quarantined at %q: %w", quarantinePath, err), clearErr)
-	}
-	return quarantinePath, clearErr
-}
-
 func (l *LocalGit) preserveFailedWorkspace(ctx context.Context, path string, cause error) error {
 	l.uses.SetSetupFailed(path, true)
-	preservationCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-
-	quarantinePath, preserved, err := l.quarantineFailedWorkspace(preservationCtx, path)
-	if err == nil || preserved {
-		l.uses.SetSetupFailed(path, false)
-		err = errors.Join(err, hookproc.ClearWorkspaceSetupPending(l.root, path))
+	if err := l.removeWorktreeForce(cleanupCtx, path); err != nil {
+		l.logger.Warn("failed to clean up failed workspace", slog.String("path", path), slog.Any("cause", cause), slog.Any("error", err))
+		return fmt.Errorf("%w; cleanup failed workspace %q: %s", cause, path, err.Error())
 	}
-	if err != nil {
-		l.logger.Warn(
-			"failed to quarantine workspace failure state",
-			slog.String("path", path),
-			slog.String("quarantine_path", quarantinePath),
-			slog.Bool("preserved", preserved),
-			slog.Any("cause", cause),
-			slog.Any("error", err),
-		)
-		if preserved {
-			return fmt.Errorf("%w; workspace quarantined at %q but failed to release its branch: %s", cause, quarantinePath, err.Error())
-		}
-		return fmt.Errorf("%w; quarantine failed workspace %q: %s", cause, path, err.Error())
-	}
-	if !preserved {
-		return cause
-	}
-
-	quarantineCount, countErr := l.quarantineWorkspaceCount(path)
-	if countErr != nil {
-		l.logger.Warn(
-			"workspace quarantine count failed",
-			slog.String("path", path),
-			slog.String("quarantine_path", quarantinePath),
-			slog.Any("error", countErr),
-		)
-	}
-	l.logger.Warn(
-		"quarantined failed workspace",
-		slog.String("path", path),
-		slog.String("quarantine_path", quarantinePath),
-		slog.Int("quarantine_count", quarantineCount),
-		slog.Any("cause", cause),
-	)
-	if quarantineCount > quarantineAccumulationWarningThreshold {
-		l.logger.Error(
-			"workspace quarantine accumulation exceeded threshold",
-			slog.String("path", path),
-			slog.String("quarantine_path", quarantinePath),
-			slog.Int("quarantine_count", quarantineCount),
-			slog.Int("threshold", quarantineAccumulationWarningThreshold),
-		)
-	}
-	return fmt.Errorf("%w; workspace quarantined at %q", cause, quarantinePath)
-}
-
-func (l *LocalGit) quarantineFailedWorkspace(ctx context.Context, path string) (string, bool, error) {
-	exists, isDir, err := pathExists(path)
-	if err != nil {
-		return "", false, err
-	}
-	if !exists {
-		return "", false, l.uses.StopBounded(ctx, path)
-	}
-	linkedWorktree := false
-	if isDir {
-		_, linkedWorktree, err = readLinkedWorktreeGitDir(path)
-		if err != nil {
-			return "", false, fmt.Errorf("inspect failed workspace linkage: %w", err)
-		}
-	}
-	if isDir && linkedWorktree {
-		quarantinePath, err := l.quarantineWorktree(ctx, path)
-		return quarantinePath, quarantinePath != "", err
-	}
-
-	path, err = validateWorkspacePath(l.root, path)
-	if err != nil {
-		return "", false, err
-	}
-	if err := l.uses.StopBounded(ctx, path); err != nil {
-		return "", false, err
-	}
-	quarantinePath, err := l.nextQuarantinePath(path)
-	if err != nil {
-		return "", false, err
-	}
-	if err := os.MkdirAll(filepath.Dir(quarantinePath), 0o700); err != nil {
-		return "", false, fmt.Errorf("create quarantine parent: %w", err)
-	}
-	if err := os.Rename(path, quarantinePath); err != nil {
-		return "", false, fmt.Errorf("move failed workspace to quarantine: %w", err)
-	}
-	return quarantinePath, true, nil
-}
-
-func detachWorktreeHead(ctx context.Context, path string) error {
-	// Quit operations rather than aborting them: quarantine must retain the
-	// working files and conflicted index, but rebase metadata holds the branch
-	// even when HEAD is detached.
-	rebasing, err := rebaseInProgress(ctx, path)
-	if err != nil {
-		return fmt.Errorf("inspect quarantined worktree rebase: %w", err)
-	}
-	if rebasing {
-		command := "rebase"
-		// git am shares rebase-apply, but requires its own quit command.
-		applying, err := gitPathFor(ctx, path, "rebase-apply/applying")
-		if err != nil {
-			return fmt.Errorf("inspect quarantined worktree am: %w", err)
-		}
-		if _, err := os.Stat(applying); err == nil {
-			command = "am"
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("inspect quarantined worktree am: %w", err)
-		}
-		if _, err := runGitAt(ctx, path, command, "--quit"); err != nil {
-			return fmt.Errorf("quit quarantined worktree %s: %w", command, withCommandOutput(err))
-		}
-	}
-	for _, operation := range []struct{ marker, command string }{
-		{"MERGE_HEAD", "merge"},
-		{"CHERRY_PICK_HEAD", "cherry-pick"},
-	} {
-		marker, err := gitPathFor(ctx, path, operation.marker)
-		if err != nil {
-			return fmt.Errorf("inspect quarantined worktree operation: %w", err)
-		}
-		if _, err := os.Stat(marker); errors.Is(err, os.ErrNotExist) {
-			continue
-		} else if err != nil {
-			return fmt.Errorf("inspect quarantined worktree operation: %w", err)
-		}
-		if _, err := runGitAt(ctx, path, operation.command, "--quit"); err != nil {
-			return fmt.Errorf("quit quarantined worktree %s: %w", operation.command, withCommandOutput(err))
-		}
-	}
-
-	output, err := runGitAt(ctx, path, "rev-parse", "--verify", "HEAD")
-	if err != nil {
-		return fmt.Errorf("resolve quarantined worktree HEAD: %w", withCommandOutput(err))
-	}
-	head := strings.TrimSpace(output)
-	if head == "" {
-		return errors.New("resolve quarantined worktree HEAD: empty revision")
-	}
-	if _, err := runGitAt(ctx, path, "update-ref", "--no-deref", "HEAD", head); err != nil {
-		return fmt.Errorf("detach quarantined worktree HEAD: %w", withCommandOutput(err))
-	}
-	return nil
+	return cause
 }
 
 func (l *LocalGit) checkDanglingSourceWorktree(ctx context.Context, path string) error {
@@ -2075,62 +1864,6 @@ func (l *LocalGit) checkDanglingSourceWorktree(ctx context.Context, path string)
 		return nil
 	}
 	return fmt.Errorf("%w at %s: linked worktree admin metadata is unavailable; surviving files retained, source and index cannot be verified", ErrWorkspacePreserved, path)
-}
-
-func relocateWorktreeAdmin(metadata gitMetadata, workspacePath string) error {
-	adminRoot := filepath.Join(metadata.commonDir, "worktrees")
-	if filepath.Dir(metadata.gitDir) != adminRoot {
-		return fmt.Errorf("worktree admin directory %s is not directly under %s", metadata.gitDir, adminRoot)
-	}
-	info, err := os.Lstat(metadata.gitDir)
-	if err != nil {
-		return fmt.Errorf("inspect worktree admin directory: %w", err)
-	}
-	if !info.IsDir() {
-		return fmt.Errorf("worktree admin path is not a directory: %s", metadata.gitDir)
-	}
-
-	newGitDir, err := nextWorktreeAdminPath(adminRoot, filepath.Base(workspacePath))
-	if err != nil {
-		return err
-	}
-	gitFilePath := filepath.Join(workspacePath, ".git")
-	linkedGitDir, ok, err := readLinkedWorktreeGitDir(workspacePath)
-	if err != nil {
-		return err
-	}
-	if !ok || linkedGitDir != metadata.gitDir {
-		return fmt.Errorf("worktree gitdir pointer changed during quarantine: got %s, want %s", linkedGitDir, metadata.gitDir)
-	}
-	if err := os.Rename(metadata.gitDir, newGitDir); err != nil {
-		return fmt.Errorf("rename worktree admin directory: %w", err)
-	}
-	if err := writeLinkedWorktreeGitDir(gitFilePath, newGitDir); err != nil {
-		if rollbackErr := os.Rename(newGitDir, metadata.gitDir); rollbackErr != nil {
-			return errors.Join(err, fmt.Errorf("restore worktree admin directory: %w", rollbackErr))
-		}
-		return err
-	}
-	return nil
-}
-
-func nextWorktreeAdminPath(adminRoot string, workspaceBase string) (string, error) {
-	base := SafeKey(workspaceBase)
-	for i := range 100 {
-		name := base
-		if i > 0 {
-			name += strconv.Itoa(i)
-		}
-		candidate := filepath.Join(adminRoot, name)
-		exists, _, err := pathExists(candidate)
-		if err != nil {
-			return "", err
-		}
-		if !exists {
-			return candidate, nil
-		}
-	}
-	return "", errors.New("exhausted worktree admin path attempts")
 }
 
 func readLinkedWorktreeGitDir(workspacePath string) (string, bool, error) {
@@ -2168,105 +1901,6 @@ func readLinkedWorktreeGitDir(workspacePath string) (string, bool, error) {
 		gitDir = filepath.Join(workspacePath, gitDir)
 	}
 	return filepath.Clean(gitDir), true, nil
-}
-
-func writeLinkedWorktreeGitDir(path string, gitDir string) (err error) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return fmt.Errorf("inspect linked worktree gitdir file: %w", err)
-	}
-	temp, err := os.CreateTemp(filepath.Dir(path), ".git.detent-*")
-	if err != nil {
-		return fmt.Errorf("create linked worktree gitdir file: %w", err)
-	}
-	tempPath := temp.Name()
-	closed := false
-	defer func() {
-		if !closed {
-			err = errors.Join(err, temp.Close())
-		}
-		if cleanupErr := os.Remove(tempPath); cleanupErr != nil && !errors.Is(cleanupErr, fs.ErrNotExist) {
-			err = errors.Join(err, cleanupErr)
-		}
-	}()
-	if err := temp.Chmod(info.Mode().Perm()); err != nil {
-		return fmt.Errorf("set linked worktree gitdir file mode: %w", err)
-	}
-	if _, err := fmt.Fprintf(temp, "gitdir: %s\n", gitDir); err != nil {
-		return fmt.Errorf("write linked worktree gitdir file: %w", err)
-	}
-	if err := temp.Close(); err != nil {
-		return fmt.Errorf("close linked worktree gitdir file: %w", err)
-	}
-	closed = true
-	if err := os.Rename(tempPath, path); err != nil {
-		return fmt.Errorf("replace linked worktree gitdir file: %w", err)
-	}
-	return nil
-}
-
-func (l *LocalGit) nextQuarantinePath(path string) (string, error) {
-	parent := filepath.Join(l.root, ".detent", "quarantine")
-	base := SafeKey(filepath.Base(path))
-	stamp := time.Now().UTC().Format(quarantineTimestampFormat)
-	for i := range 100 {
-		name := base + "-" + stamp
-		if i > 0 {
-			name += fmt.Sprintf("-%d", i)
-		}
-		candidate, err := validateWorkspacePath(l.root, filepath.Join(parent, name))
-		if err != nil {
-			return "", err
-		}
-		exists, _, err := pathExists(candidate)
-		if err != nil {
-			return "", err
-		}
-		if !exists {
-			return candidate, nil
-		}
-	}
-	return "", errors.New("exhausted quarantine workspace path attempts")
-}
-
-func (l *LocalGit) quarantineWorkspaceCount(path string) (int, error) {
-	parent := filepath.Join(l.root, ".detent", "quarantine")
-	entries, err := os.ReadDir(parent)
-	if errors.Is(err, fs.ErrNotExist) {
-		return 0, nil
-	}
-	if err != nil {
-		return 0, fmt.Errorf("read quarantine directory: %w", err)
-	}
-	base := SafeKey(filepath.Base(path))
-	count := 0
-	for _, entry := range entries {
-		if entry.IsDir() && quarantineEntryMatchesWorkspace(base, entry.Name()) {
-			count++
-		}
-	}
-	return count, nil
-}
-
-func quarantineEntryMatchesWorkspace(base string, name string) bool {
-	suffix, ok := strings.CutPrefix(name, base+"-")
-	if !ok {
-		return false
-	}
-	stampEnd := strings.IndexByte(suffix, 'Z')
-	if stampEnd < 0 {
-		return false
-	}
-	stampEnd++
-	if _, err := time.Parse(quarantineTimestampFormat, suffix[:stampEnd]); err != nil {
-		return false
-	}
-	collision := suffix[stampEnd:]
-	if collision == "" {
-		return true
-	}
-	value, err := strconv.Atoi(strings.TrimPrefix(collision, "-"))
-	return err == nil && strings.HasPrefix(collision, "-") && value > 0
 }
 
 func (l *LocalGit) branchExists(ctx context.Context, branch string) (bool, error) {
@@ -2640,13 +2274,10 @@ func makeWorkspaceTreeRemovable(path string) error {
 			return fmt.Errorf("inspect %s: %w", path, err)
 		}
 		mode := info.Mode().Perm()
-		switch {
-		case entry.IsDir():
+		if entry.IsDir() {
 			mode |= 0o700
-		case runtime.GOOS == "windows":
+		} else {
 			mode |= 0o600
-		default:
-			return nil
 		}
 		if err := os.Chmod(path, mode); err != nil { // #nosec G122 -- the path is confined by validateWorkspacePath and symlinks are skipped before chmod.
 			return fmt.Errorf("chmod %s: %w", path, err)

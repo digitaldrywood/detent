@@ -312,7 +312,6 @@ func NewContext(ctx context.Context, cfg Config, deps Dependencies) (*Project, e
 		WorkAttempts:       deps.WorkAttempts,
 		AgentResume:        deps.AgentResume,
 		ValidatorMemo:      deps.ValidatorMemo,
-		StalenessWarnings:  deps.StalenessWarnings,
 		Activity:           deps.Activity,
 		Release:            releaseCoordinator,
 		Logger:             logger,

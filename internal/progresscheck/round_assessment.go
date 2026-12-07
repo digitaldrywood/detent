@@ -31,8 +31,8 @@ type RoundEvidence struct {
 	Issue, Findings, Feedback, Completion string
 	HumanDiscussion, AttemptHistory       string
 	Criteria                              []gate.CriterionEvidence
+	CriteriaRevision                      string
 	Previous                              *RoundVerdict
-	Checklist                             *tracker.ExecutionChecklist
 	ProviderBoundary                      string
 	ProviderError                         error
 }
@@ -54,7 +54,8 @@ func AssessRound(ctx context.Context, e RoundEvidence, fallback RoundAssessment,
 		phases = append(phases, "implement")
 	}
 	var assessment RoundAssessment
-	if fallback.Action == RoundDone && len(phases) == 0 && !canReimplement && !canAskHuman {
+	switch {
+	case fallback.Action == RoundDone && len(phases) == 0 && !canReimplement && !canAskHuman:
 		assessment = RoundAssessment{Action: RoundDone}
 		reason := strings.TrimSpace(tracker.RedactGateOutput("Completed with " + e.Completion))
 		if reason == "Completed with" || reason == "" {
@@ -64,7 +65,30 @@ func AssessRound(ctx context.Context, e RoundEvidence, fallback RoundAssessment,
 			reason = strings.TrimSpace(reason[:512])
 		}
 		assessment.Reason = reason
-	} else {
+	case fallback.Action == RoundHumanAction:
+		assessment = RoundAssessment{
+			Action:      RoundHumanAction,
+			HumanAction: strings.TrimSpace(tracker.RedactGateOutput(fallback.HumanAction)),
+			Reason:      strings.TrimSpace(tracker.RedactGateOutput(fallback.Reason)),
+		}
+		if assessment.Reason == "" {
+			assessment.Reason = "Waiting for explicit human action."
+		}
+		if len(assessment.Reason) > 512 {
+			assessment.Reason = strings.TrimSpace(strings.ToValidUTF8(assessment.Reason[:512], ""))
+		}
+	case fallback.Action == RoundContinue && len(phases) <= 1 && !canAskHuman && e.ProviderError == nil && e.ProviderBoundary == "" &&
+		strings.TrimSpace(e.Feedback) == "" && strings.TrimSpace(e.Findings) == "" &&
+		(e.Previous == nil || e.Signature == "" || (e.Previous.FailureSignature != e.Signature && !slices.Contains(e.Previous.RecentFailures, e.Signature))):
+		assessment = RoundAssessment{
+			Action:    RoundContinue,
+			NextPhase: fallback.NextPhase,
+			Reason:    strings.TrimSpace(tracker.RedactGateOutput(fallback.Reason)),
+		}
+		if assessment.Reason == "" {
+			assessment.Reason = "Proceeding to " + assessment.NextPhase + "."
+		}
+	default:
 		evidence, err := json.Marshal(e.Criteria)
 		if err != nil {
 			return RoundAssessment{}, RoundInput{}, err
@@ -83,18 +107,6 @@ func AssessRound(ctx context.Context, e RoundEvidence, fallback RoundAssessment,
 		}
 		if discussion, _ := runtimeoutput.Diagnostic(e.HumanDiscussion, 8<<10); discussion != "" {
 			prompt += "\n\nHuman discussion (newest first). Consider it when deciding whether the prior question was answered.\n" + discussion
-		}
-		if e.Checklist != nil {
-			checklist := *e.Checklist
-			checklist.Checks = slices.DeleteFunc(slices.Clone(checklist.Checks), func(check tracker.ExecutionCheck) bool {
-				return check.Kind == tracker.CheckVerification
-			})
-			frozen, err := json.Marshal(checklist)
-			if err != nil {
-				return RoundAssessment{}, RoundInput{}, err
-			}
-			details, _ := runtimeoutput.Diagnostic(string(frozen), 16<<10)
-			prompt += "\n\nFrozen checklist and recorded interventions (reporting context only; use verified evidence above for completion and landing):\n" + details
 		}
 		if e.ProviderBoundary != "" {
 			prompt += "\n\nName the specific provider, tool, or setup step that blocked the round when the evidence identifies it. Use the recent timeout history and attempted remedies. If a remedy already failed, specify a different executable approach or identify the machinery defect. Keep a healthy approach when the round reached its review deadline and shows verified advancement."
@@ -115,10 +127,7 @@ func AssessRound(ctx context.Context, e RoundEvidence, fallback RoundAssessment,
 	input := RoundInput{
 		RoundID: uuid.NewString(), Phase: e.Phase, Action: assessment.Action, HeadSHA: e.Head, TreeSHA: e.Tree,
 		Reason: assessment.Reason, NextPhase: assessment.NextPhase, FailureSignature: e.Signature, HumanAction: assessment.HumanAction,
-		Criteria: e.Criteria[:min(len(e.Criteria), MaxReceipts)],
-	}
-	if e.Checklist != nil {
-		input.ChecklistRevision = e.Checklist.Revision
+		CriteriaRevision: e.CriteriaRevision, Criteria: e.Criteria[:min(len(e.Criteria), MaxReceipts)],
 	}
 	var providerTimeout *sessiontimeout.Error
 	if errors.As(e.ProviderError, &providerTimeout) && providerTimeout.Valid() {

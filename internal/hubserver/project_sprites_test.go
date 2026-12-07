@@ -1078,3 +1078,101 @@ func TestGetRemoteCheckJobKeepsPausedSpriteAwakeWhileRunning(t *testing.T) {
 		t.Fatalf("expected second keepalive wake after 45s cooldown, got %v", got)
 	}
 }
+
+func TestCompleteRemoteCheckJobRecordsSpriteCost(t *testing.T) {
+	t.Parallel()
+	client := &http.Client{Transport: spritesTestTransport(func(*http.Request) (*http.Response, error) {
+		return spritesTestResponse(`{"type":"complete"}`, http.StatusOK), nil
+	})}
+	f, scope, _ := newSpriteWakeFixture(t, client, true, time.Second)
+	spriteWorker := placementFixtureRunner(t, f, "sprite-cost-worker", "acct", true, 1, "gpt-5.4")
+	localWorker := placementFixtureRunner(t, f, "local-cost-worker", "acct", false, 4, "gpt-5.4")
+
+	submit := func(key string) tracker.RemoteCheckJob {
+		t.Helper()
+		resp := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/check-jobs", localWorker.redemption.Credential, map[string]any{
+			"idempotency_key": key,
+			"work_item_id":    "wi-cost",
+			"head_sha":        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			"git_ref":         "refs/detent/checks/wi-cost/" + key,
+			"command":         "make pr-gate",
+		})
+		requireNativeStatus(t, resp, http.StatusOK)
+		var job tracker.RemoteCheckJob
+		decodeHubResponse(t, resp, &job)
+		return job
+	}
+
+	// Complete a job on the Fly Sprite worker -> must record sprite_infrastructure cost.
+	_ = submit("cost-sprite-1")
+	claimResp := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/check-jobs/claim", spriteWorker.redemption.Credential, map[string]any{
+		"runner_os":   "linux",
+		"runner_arch": "amd64",
+	})
+	requireNativeStatus(t, claimResp, http.StatusOK)
+	var claimed tracker.RemoteCheckJob
+	decodeHubResponse(t, claimResp, &claimed)
+
+	// Ensure finished_at > started_at by advancing started_at 30 minutes into the past.
+	spriteFixtureExec(t, f, "UPDATE remote_check_jobs SET started_at = now() - interval '30 minutes' WHERE organization_id=$1 AND project_id=$2 AND job_id=$3", scope.Organization, scope.Project, claimed.JobID)
+
+	completeResp := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/check-jobs/"+claimed.JobID+"/complete", spriteWorker.redemption.Credential, map[string]any{
+		"lease_token": claimed.LeaseToken,
+		"exit_code":   0,
+		"runner_os":   "linux",
+		"runner_arch": "amd64",
+	})
+	requireNativeStatus(t, completeResp, http.StatusOK)
+
+	var spriteMicros int64
+	if err := f.service.config.TenantRepository.ReadTenant(t.Context(), scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+		now := f.service.config.Clock().UTC()
+		month := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+		totals, err := r.BillingMonthlySpend(t.Context(), scope.Project, month)
+		if err != nil {
+			return err
+		}
+		spriteMicros = totals.SpriteMicros
+		return nil
+	}); err != nil {
+		t.Fatalf("read BillingMonthlyTotals: %v", err)
+	}
+	if spriteMicros <= 0 {
+		t.Fatalf("SpriteMicros = %d, want > 0 after Sprite check job completion", spriteMicros)
+	}
+
+	// Complete a second job on a non-Sprite local runner -> SpriteMicros must not change.
+	_ = submit("cost-local-1")
+	localClaimResp := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/check-jobs/claim", localWorker.redemption.Credential, map[string]any{
+		"runner_os":   "linux",
+		"runner_arch": "amd64",
+	})
+	requireNativeStatus(t, localClaimResp, http.StatusOK)
+	var localClaimed tracker.RemoteCheckJob
+	decodeHubResponse(t, localClaimResp, &localClaimed)
+	spriteFixtureExec(t, f, "UPDATE remote_check_jobs SET started_at = now() - interval '30 minutes' WHERE organization_id=$1 AND project_id=$2 AND job_id=$3", scope.Organization, scope.Project, localClaimed.JobID)
+	localCompleteResp := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/check-jobs/"+localClaimed.JobID+"/complete", localWorker.redemption.Credential, map[string]any{
+		"lease_token": localClaimed.LeaseToken,
+		"exit_code":   0,
+		"runner_os":   "linux",
+		"runner_arch": "amd64",
+	})
+	requireNativeStatus(t, localCompleteResp, http.StatusOK)
+
+	var afterLocalMicros int64
+	if err := f.service.config.TenantRepository.ReadTenant(t.Context(), scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+		now := f.service.config.Clock().UTC()
+		month := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+		totals, err := r.BillingMonthlySpend(t.Context(), scope.Project, month)
+		if err != nil {
+			return err
+		}
+		afterLocalMicros = totals.SpriteMicros
+		return nil
+	}); err != nil {
+		t.Fatalf("read BillingMonthlyTotals after local job: %v", err)
+	}
+	if afterLocalMicros != spriteMicros {
+		t.Fatalf("SpriteMicros changed after local non-Sprite job: got %d, want %d", afterLocalMicros, spriteMicros)
+	}
+}

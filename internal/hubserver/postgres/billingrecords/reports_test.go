@@ -829,7 +829,7 @@ func TestPostgresReportsReadTypedWorkItemFacts(t *testing.T) {
 			finish                             time.Time
 		}{
 			{name: "missing first outcome retains latest overlap projection", writeEvent: true, clearOutcome: true, finish: base.Add(time.Minute), wantCount: 1, wantStatus: "interrupted", wantSeconds: 60},
-			{name: "future event timestamp does not move current overlap", writeEvent: true, finish: base.Add(3 * time.Hour), wantCount: 1, wantStatus: "interrupted", wantSeconds: 60},
+			{name: "future event timestamp does not move current overlap", writeEvent: true, finish: base.Add(3 * time.Hour), wantCount: 1, wantStatus: "interrupted", wantFactPartial: true},
 			{name: "missing latest projection remains partial", wantCount: 1, wantStatus: "interrupted", wantFactPartial: true},
 			{name: "interrupted finish before legitimate running reconnect", writeEvent: true, resume: true, finish: base.Add(time.Minute)},
 			{name: "successful finish with inconsistent running row", writeEvent: true, running: true, outcome: "succeeded", finish: base.Add(time.Minute)},

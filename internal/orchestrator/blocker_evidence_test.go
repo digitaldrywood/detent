@@ -326,14 +326,6 @@ func TestRecordedBlockerRecoveryClearsWithinTick(t *testing.T) {
 				}
 				return
 			}
-			entry := state.Blocked[issue.ID]
-			if entry.RecoveryAction != "defer" || len(entry.BlockerEvidence) != 1 || entry.BlockerEvidence[0].Status != tt.wantStatus {
-				t.Fatalf("blocked entry = %#v", entry)
-			}
-			snapshot := state.Snapshot(now)
-			if len(snapshot.Blocked) != 1 || len(snapshot.Blocked[0].BlockerEvidence) != 1 || snapshot.Blocked[0].BlockerEvidence[0].Owner != workpad.BlockerOwnerOrchestrator {
-				t.Fatalf("snapshot blocker evidence = %#v", snapshot.Blocked)
-			}
 		})
 	}
 }

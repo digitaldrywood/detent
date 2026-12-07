@@ -168,7 +168,9 @@ func RefreshReportUsage(ctx context.Context, tx pgcore.Transaction, records []bi
 	}
 	_, err := tx.DB.Exec(ctx, b.Source()+`INSERT INTO report_usage_current(organization_id,source_key,revision,project_id,attempt_id,period,provider,model,input,cached_input,output,cost_estimate,complete,currency,usage_kind)
  SELECT $1,s.source_key,s.revision,s.project_id,s.attempt_id,s.period,s.provider,s.model,s.input,s.cached_input,s.output,s.cost_estimate,s.complete,s.currency,s.usage_kind FROM source s JOIN cost_sources c ON c.organization_id=$1 AND c.source_key=s.source_key AND c.revision=s.revision ORDER BY s.source_key
- ON CONFLICT(organization_id,source_key) DO UPDATE SET revision=EXCLUDED.revision,input=EXCLUDED.input,cached_input=EXCLUDED.cached_input,output=EXCLUDED.output,cost_estimate=EXCLUDED.cost_estimate,complete=EXCLUDED.complete,currency=EXCLUDED.currency,usage_kind=EXCLUDED.usage_kind WHERE report_usage_current.revision<=EXCLUDED.revision`, b.args...)
+ ON CONFLICT(organization_id,source_key) DO UPDATE SET revision=EXCLUDED.revision,input=EXCLUDED.input,cached_input=EXCLUDED.cached_input,output=EXCLUDED.output,cost_estimate=EXCLUDED.cost_estimate,complete=EXCLUDED.complete,currency=EXCLUDED.currency,usage_kind=EXCLUDED.usage_kind
+ WHERE report_usage_current.revision<EXCLUDED.revision
+  OR (report_usage_current.revision=EXCLUDED.revision AND (report_usage_current.input,report_usage_current.cached_input,report_usage_current.output,report_usage_current.cost_estimate,report_usage_current.complete,report_usage_current.currency,report_usage_current.usage_kind) IS DISTINCT FROM (EXCLUDED.input,EXCLUDED.cached_input,EXCLUDED.output,EXCLUDED.cost_estimate,EXCLUDED.complete,EXCLUDED.currency,EXCLUDED.usage_kind))`, b.args...)
 	return pgcore.MapError(ctx, err)
 }
 
@@ -566,7 +568,7 @@ SELECT EXISTS(SELECT 1 FROM authority),(SELECT count(*) FROM written)`
  updated_at=excluded.updated_at,usage_input_total=excluded.usage_input_total,usage_cached_input_total=excluded.usage_cached_input_total,usage_output_total=excluded.usage_output_total,usage_cost_total=excluded.usage_cost_total,usage_sequence=greatest(attempt_usage.usage_sequence,excluded.usage_sequence)
  RETURNING attempt_id
 ), unavailable AS (
- UPDATE report_usage_current u SET complete=false WHERE u.organization_id=$1 AND u.source_key=(SELECT chosen.source_key FROM report_usage_current chosen WHERE chosen.organization_id=$1 AND chosen.attempt_id=$4 AND chosen.provider=$10 AND chosen.model=$11 ORDER BY chosen.usage_kind NULLS FIRST,chosen.source_key LIMIT 1) AND EXISTS(SELECT 1 FROM owner) AND (SELECT history_unknown FROM delta) RETURNING u.source_key
+ UPDATE report_usage_current u SET complete=false WHERE u.organization_id=$1 AND u.source_key=(SELECT chosen.source_key FROM report_usage_current chosen WHERE chosen.organization_id=$1 AND chosen.attempt_id=$4 AND chosen.provider=$10 AND chosen.model=$11 ORDER BY chosen.usage_kind NULLS FIRST,chosen.source_key LIMIT 1) AND u.complete AND EXISTS(SELECT 1 FROM owner) AND (SELECT history_unknown FROM delta) RETURNING u.source_key
 )
  , pending AS (
  UPDATE native_attempts a SET usage_pending_sequence=CASE WHEN $20::text='' THEN CASE WHEN a.usage_pending_sequence=0 THEN $7 ELSE a.usage_pending_sequence END ELSE a.usage_pending_sequence END,usage_projected_sequence=CASE WHEN $20::text='' AND a.usage_pending_sequence=0 THEN greatest($22::bigint-1,0) ELSE a.usage_projected_sequence END

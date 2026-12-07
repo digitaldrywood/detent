@@ -524,13 +524,6 @@ func runDoctor(ctx context.Context, cfg doctorConfig, opts options, deps doctorD
 				return checkDoctorMeteredBillingAuth(jobCtx, globalConfig, deps, binaryEnvironment)
 			},
 		})
-		jobs = append(jobs, doctorCheckJob{
-			Name: "Lessons",
-			Run: func(jobCtx context.Context) []doctorCheck {
-				return checkDoctorLessonCaptures(jobCtx, globalConfig, deps)
-			},
-		})
-
 	}
 	jobs = append(jobs,
 		doctorCheckJob{
@@ -561,12 +554,6 @@ func runDoctor(ctx context.Context, cfg doctorConfig, opts options, deps doctorD
 			Name: "Ignored lane signals",
 			Run: func(jobCtx context.Context) []doctorCheck {
 				return []doctorCheck{checkDoctorLaneSignals(jobCtx, boot, cfg.ProjectID, deps)}
-			},
-		},
-		doctorCheckJob{
-			Name: "Fleet staleness",
-			Run: func(jobCtx context.Context) []doctorCheck {
-				return []doctorCheck{checkDoctorFleetStaleness(jobCtx, boot, cfg.ProjectID, deps)}
 			},
 		},
 		doctorCheckJob{

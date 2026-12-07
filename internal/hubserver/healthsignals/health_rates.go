@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
@@ -448,6 +449,15 @@ func buildSetupFailureEvidence(entries []setupEntry, extraCounts map[string]int)
 	return evidence
 }
 
+func isCapacityContentionStartRefusal(signature string) bool {
+	switch strings.ToLower(strings.TrimSpace(signature)) {
+	case "global_slot_unavailable", "global_capacity_full":
+		return true
+	default:
+		return false
+	}
+}
+
 func projectSetupEntries(p RateProject, windowFrom, now time.Time) ([]setupEntry, time.Time) {
 	var recovery time.Time
 	var entries []setupEntry
@@ -475,7 +485,7 @@ func projectSetupEntries(p RateProject, windowFrom, now time.Time) ([]setupEntry
 		}
 	}
 	for _, r := range p.StartRefusals {
-		if r.Runner == "" || !healthInWindow(r.At, windowFrom, now) {
+		if r.Runner == "" || !healthInWindow(r.At, windowFrom, now) || isCapacityContentionStartRefusal(r.Signature) {
 			continue
 		}
 		entries = append(entries, setupEntry{
@@ -573,7 +583,7 @@ func RunnerSetupFindings(now time.Time, projects []RateProject) []Finding {
 			})
 		}
 		for _, r := range p.StartRefusals {
-			if r.Runner == "" || !healthInWindow(r.At, windowFrom, now) {
+			if r.Runner == "" || !healthInWindow(r.At, windowFrom, now) || isCapacityContentionStartRefusal(r.Signature) {
 				continue
 			}
 			addRunnerEntry(setupEntry{

@@ -5,9 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"io"
 	"log/slog"
-	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -16,8 +14,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/digitaldrywood/detent/internal/activity"
-	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -25,10 +21,8 @@ import (
 )
 
 const (
-	activitySpanLimit     = 1024
-	activityActionLimit   = 32
-	activitySourceLimit   = 64
-	activitySnapshotLimit = 64
+	activitySpanLimit   = 1024
+	activityActionLimit = 32
 )
 
 // Keep queued observations small: Update also contains runtime identity,
@@ -45,12 +39,10 @@ type activityUpdate struct {
 }
 
 type activityObservation struct {
-	update         activityUpdate
-	at             time.Time
-	head           string
-	headAt         time.Time
-	nativeSources  map[int]workflowmetrics.InstructionRef
-	sourceCoverage map[int]string
+	update activityUpdate
+	at     time.Time
+	head   string
+	headAt time.Time
 }
 
 type activityRecorder struct {
@@ -101,21 +93,8 @@ func (r *activityRecorder) observe(update Update, at time.Time, head string, hea
 		r.mu.Unlock()
 	case UpdateToolOutput:
 		checks = r.checkObservations(update)
-		if update.Tool != "tool_result" {
-			text := update.Delta
-			if len(text) > 1024 {
-				text = text[len(text)-1024:]
-			}
-			switch activity.ValidationPhase(text) {
-			case "waiting_validation":
-				delta = "validation_lock"
-			case "validating":
-				delta = "validation_acquired"
-			default:
-				if len(checks) == 0 {
-					return
-				}
-			}
+		if update.Tool != "tool_result" && len(checks) == 0 {
+			return
 		}
 	default:
 		return
@@ -193,8 +172,6 @@ func Start(ctx context.Context, params StartParams) *Recorder {
 		logger = slog.Default()
 	}
 	sessionID := params.SessionID
-	workspace := params.Workspace
-	workflow := params.Workflow
 	stage := params.Stage
 	recorder := &activityRecorder{queue: make(chan activityObservation, 256), wake: make(chan struct{}, 1), done: make(chan struct{})}
 	started := nowFn()
@@ -210,10 +187,7 @@ func Start(ctx context.Context, params StartParams) *Recorder {
 			CoverageNotes: []string{
 				"native_actions_have_no_individual_timing_or_outcomes",
 				"provider_instruction_origin_unavailable",
-				"read_requests_are_not_causal_proof",
-				"instruction_versions_are_recorder_snapshots_not_provider_read_bytes",
-				"instruction_snapshots_limited_to_workspace_regular_files_64_reads_64_sources_256KiB_each",
-				"native_actions_limited_to_32_and_8KiB_per_event_4_inferred_candidates_per_action",
+				"native_actions_limited_to_32_and_8KiB_per_event",
 				"repeat_counts_limited_to_bounded_fingerprints",
 			},
 			Spans: make([]workflowmetrics.ActivitySpan, 0, 64),
@@ -222,11 +196,6 @@ func Start(ctx context.Context, params StartParams) *Recorder {
 		if params.WorkAttemptID == 0 {
 			profile.AttemptRef = "session:" + strconv.FormatInt(sessionID, 10)
 		}
-		instructions := loadActivityInstructions(workspace, workflow, started)
-		for _, source := range instructions {
-			profile.Sources = append(profile.Sources, source.ref)
-		}
-		snapshots := 0
 		event := store.WorkflowPhaseEvent{ProjectID: params.ProjectID, SessionID: sessionID, IssueID: params.IssueID, Identifier: params.Identifier, IssueURL: params.IssueURL, PRNumber: params.PRNumber, PhaseType: workflowmetrics.PhaseTypeAgentActivity, PhaseName: "instruction_activity", StartedAt: started}
 		var id int64
 		var savedProfile [32]byte
@@ -319,18 +288,7 @@ func Start(ctx context.Context, params StartParams) *Recorder {
 					if observation.update.Type == UpdateToolStarted && len(profile.Spans) >= activitySpanLimit {
 						compactActivitySpans(&profile, open)
 					}
-					snapshotReads := observation.update.Type == UpdateToolStarted && len(profile.Spans) < activitySpanLimit
-					if observation.update.Type == UpdateToolCompleted {
-						u := observation.update
-						key := activityHash(u.ThreadID + "\x00" + u.TurnID + "\x00" + u.ItemID)
-						if index, ok := open[key]; ok && len(profile.Spans[index].Actions) == 0 {
-							snapshotReads = true
-						}
-					}
-					if snapshotReads {
-						snapshotActivityReads(&profile, &instructions, &snapshots, workspace, &observation)
-					}
-					applyActivityObservation(&profile, open, repeats, instructions, observation)
+					applyActivityObservation(&profile, open, repeats, observation)
 				default:
 					draining = false
 				}
@@ -344,38 +302,12 @@ func Start(ctx context.Context, params StartParams) *Recorder {
 	return recorder
 }
 
-type activityInstruction struct {
-	ref  workflowmetrics.InstructionRef
-	text string
-	path string
-}
-
 func activityHash(value string) string {
 	sum := sha256.Sum256([]byte(value))
 	return hex.EncodeToString(sum[:])
 }
 
-func loadActivityInstructions(workspace string, workflow config.Workflow, at time.Time) []activityInstruction {
-	sources := []activityInstruction{{ref: workflowmetrics.InstructionRef{Name: "WORKFLOW.md (effective)", Hash: activityHash(workflow.Prompt + workflow.SharedPrompt), Version: workflow.SourceHash, ObservedAt: at}, text: workflow.Prompt + workflow.SharedPrompt}}
-	if workflow.AgentsPrompt != "" {
-		sources = append(sources, activityInstruction{ref: workflowmetrics.InstructionRef{Name: "AGENTS.md (effective)", Hash: activityHash(workflow.AgentsPrompt), Version: workflow.SourceHash, ObservedAt: at}, text: workflow.AgentsPrompt})
-	}
-	for _, name := range []string{"WORKFLOW.md", "AGENTS.md", "CLAUDE.md"} {
-		file, err := os.Open(filepath.Join(workspace, name))
-		if err != nil {
-			continue
-		}
-		data, err := io.ReadAll(io.LimitReader(file, 256*1024+1))
-		_ = file.Close() //nolint:errcheck // Best effort cleanup of a read-only instruction file.
-		if err != nil || len(data) > 256*1024 {
-			continue
-		}
-		sources = append(sources, activityInstruction{ref: workflowmetrics.InstructionRef{Name: name, PathRef: activityHash(name), Evidence: "startup_snapshot", Hash: activityHash(string(data)), ObservedAt: time.Now().UTC()}, text: string(data), path: filepath.Join(workspace, name)})
-	}
-	return sources
-}
-
-func applyActivityObservation(profile *workflowmetrics.ActivityProfile, open map[string]int, repeats map[string]int, sources []activityInstruction, observation activityObservation) {
+func applyActivityObservation(profile *workflowmetrics.ActivityProfile, open map[string]int, repeats map[string]int, observation activityObservation) {
 	u := observation.update
 	if u.ThreadID != "" {
 		profile.ProviderThreadRef = activityHash(u.ThreadID)
@@ -422,22 +354,7 @@ func applyActivityObservation(profile *workflowmetrics.ActivityProfile, open map
 		if span.Head != "" {
 			span.HeadAttribution = "last_observed_workspace_snapshot"
 		}
-		for _, source := range sources {
-			if len(u.NativeActions) > 0 || u.ActionsDropped > 0 {
-				break
-			}
-			if kind == "context_read" && activityReadsSource(activityCommand, source) {
-				span.Sources = append(span.Sources, source.ref)
-				span.Attribution = "observed_read_request"
-			}
-			if kind != "context_read" && activityCommand != "" && kind != "unclassified" && kind != "tool_execution" && strings.Contains(source.text, activityCommand) {
-				ref := source.ref
-				ref.MatchedLine = 1 + strings.Count(source.text[:strings.Index(source.text, activityCommand)], "\n")
-				span.Sources = append(span.Sources, ref)
-				span.Attribution = "inferred_text_match"
-			}
-		}
-		applyActivityActions(&span, repeats, sources, observation)
+		applyActivityActions(&span, repeats, observation)
 		repeatKey := span.Head + "\x00" + span.Fingerprint
 		span.Repeat = activityRepeat(repeats, repeatKey)
 		open[key] = len(profile.Spans)
@@ -450,32 +367,11 @@ func applyActivityObservation(profile *workflowmetrics.ActivityProfile, open map
 		return
 	}
 	if u.Type == UpdateToolOutput && u.Tool != "tool_result" {
-		// A validation lock is a child interval, not the entire command.
-		switch u.Delta {
-		case "validation_lock":
-			if len(profile.Spans) >= activitySpanLimit {
-				compactActivitySpans(profile, open)
-			}
-			waitKey := key + "/wait"
-			if _, exists := open[waitKey]; !exists && len(profile.Spans) < activitySpanLimit {
-				open[waitKey] = len(profile.Spans)
-				profile.Spans = append(profile.Spans, workflowmetrics.ActivitySpan{ID: waitKey, ParentID: key, Kind: "waiting", Evidence: "validation_lock_marker", StartedAt: observation.at, Outcome: "running", Attribution: "observed", WaitReason: "validation_lock", Repeat: 1})
-			}
-		case "validation_acquired":
-			finishActivityWait(profile, open, key, observation.at)
-		}
 		return
-	}
-	if waitIndex, exists := open[key+"/wait"]; exists {
-		// Completion bounds the command, but does not reveal when its lock
-		// wait ended if the acquired marker was lost.
-		profile.Spans[waitIndex].Outcome = "unobserved"
-		profile.Unpaired++
-		delete(open, key+"/wait")
 	}
 	span := &profile.Spans[index]
 	if len(span.Actions) == 0 {
-		applyActivityActions(span, repeats, sources, observation)
+		applyActivityActions(span, repeats, observation)
 	}
 	span.FinishedAt = observation.at
 	span.Outcome = activityOutcome(u.Status, u.ExitCode)
@@ -485,25 +381,17 @@ func applyActivityObservation(profile *workflowmetrics.ActivityProfile, open map
 
 // The first available native list describes the interval; repeated completion
 // metadata must not count the same actions again or invent new timed spans.
-func applyActivityActions(span *workflowmetrics.ActivitySpan, repeats map[string]int, sources []activityInstruction, observation activityObservation) {
+func applyActivityActions(span *workflowmetrics.ActivitySpan, repeats map[string]int, observation activityObservation) {
 	u := observation.update
 	if len(u.NativeActions) > 0 || u.ActionsDropped > 0 {
 		span.Sources = nil
 		span.Attribution = "unattributed"
 		span.ActionsDropped = u.ActionsDropped
 		for i, action := range u.NativeActions {
-			record := activityAction(action, i, sources, observation)
+			record := activityAction(action, i, observation)
 			repeatKey := "action\x00" + span.Head + "\x00" + record.Fingerprint
 			record.Repeat = activityRepeat(repeats, repeatKey)
 			span.Actions = append(span.Actions, record)
-			span.Sources = append(span.Sources, record.Sources...)
-			if len(record.Sources) > 0 {
-				if span.Attribution == "unattributed" {
-					span.Attribution = record.Attribution
-				} else if span.Attribution != record.Attribution {
-					span.Attribution = "mixed_evidence"
-				}
-			}
 			if i == 0 {
 				span.Kind, span.Evidence = record.Kind, record.Evidence
 			} else if span.Kind != record.Kind {
@@ -569,15 +457,6 @@ func compactActivitySpans(profile *workflowmetrics.ActivityProfile, open map[str
 	}
 	clear(profile.Spans[len(kept):])
 	profile.Spans = kept
-}
-
-func finishActivityWait(profile *workflowmetrics.ActivityProfile, open map[string]int, key string, at time.Time) {
-	waitKey := key + "/wait"
-	if index, ok := open[waitKey]; ok {
-		profile.Spans[index].FinishedAt = at
-		profile.Spans[index].Outcome = "completed"
-		delete(open, waitKey)
-	}
 }
 
 func activityOutcome(status string, exit *int) string {
@@ -731,19 +610,9 @@ func activityInputCommand(input string) string {
 	return args.Path
 }
 
-func activityReadsSource(command string, source activityInstruction) bool {
-	for _, field := range strings.Fields(command) {
-		path := strings.Trim(field, "\"'")
-		if path == source.ref.Name || path == "./"+source.ref.Name || (source.path != "" && path == source.path) {
-			return true
-		}
-	}
-	return false
-}
-
 // Native action type/name/path values may contain private provider data. Only
 // known types and content-free hashes leave the recorder.
-func activityAction(action NativeCommandAction, index int, sources []activityInstruction, observation activityObservation) workflowmetrics.ActivityAction {
+func activityAction(action NativeCommandAction, index int, observation activityObservation) workflowmetrics.ActivityAction {
 	record := workflowmetrics.ActivityAction{Index: index, Type: "unknown", TypeRef: activityHash(action.Type), Fingerprint: activityHash(observation.update.CWD + "\x00" + action.Type + "\x00" + action.Command + "\x00" + action.Name + "\x00" + action.Path), Attribution: "unattributed", CausalAttribution: "unknown_provider_origin"}
 	switch action.Type {
 	case "read", "search", "listFiles", "unknown":
@@ -766,119 +635,7 @@ func activityAction(action NativeCommandAction, index int, sources []activityIns
 	case "search", "listFiles":
 		record.Kind, record.Evidence = "context_read", "native_search"
 	}
-	if ref, ok := observation.nativeSources[index]; ok {
-		record.Sources = append(record.Sources, ref)
-		record.Attribution = "observed_read_request"
-	}
-	record.SourceCoverage = observation.sourceCoverage[index]
-	if record.Kind != "context_read" && record.Kind != "unclassified" && record.Kind != "tool_execution" && action.Command != "" {
-		for _, source := range sources {
-			if line := strings.Index(source.text, action.Command); line >= 0 {
-				ref := source.ref
-				ref.MatchedLine = 1 + strings.Count(source.text[:line], "\n")
-				if len(record.Sources) >= 4 {
-					record.SourceCoverage = "inferred_candidates_limited"
-					break
-				}
-				record.Sources = append(record.Sources, ref)
-				record.Attribution = "inferred_text_match"
-			}
-		}
-	}
 	return record
-}
-
-// This runs only on the existing recorder goroutine. A request identifies a
-// source candidate; the later local snapshot cannot prove provider read bytes.
-func snapshotActivityReads(profile *workflowmetrics.ActivityProfile, sources *[]activityInstruction, snapshots *int, workspace string, observation *activityObservation) {
-	for i, action := range observation.update.NativeActions {
-		if action.Type != "read" {
-			continue
-		}
-		if observation.sourceCoverage == nil {
-			observation.sourceCoverage = make(map[int]string)
-		}
-		observation.sourceCoverage[i] = "instruction_path_unavailable"
-		if action.Path == "" {
-			continue
-		}
-		name := filepath.Base(action.Path)
-		if name != "AGENTS.md" && name != "WORKFLOW.md" && name != "CLAUDE.md" {
-			observation.sourceCoverage[i] = "not_instruction_file"
-			continue
-		}
-		cwd := observation.update.CWD
-		if cwd == "" {
-			cwd = workspace
-		} else if !filepath.IsAbs(cwd) {
-			cwd = filepath.Join(workspace, cwd)
-		}
-		path := action.Path
-		if !filepath.IsAbs(path) {
-			path = filepath.Join(cwd, path)
-		}
-		relative, err := filepath.Rel(workspace, path)
-		if err != nil || !filepath.IsLocal(relative) {
-			observation.sourceCoverage[i] = "outside_workspace"
-			continue
-		}
-		observation.sourceCoverage[i] = "snapshot_limit"
-		if *snapshots >= activitySnapshotLimit || len(profile.Sources) >= activitySourceLimit {
-			continue
-		}
-		*snapshots++
-		root, err := os.OpenRoot(workspace)
-		if err != nil {
-			observation.sourceCoverage[i] = "snapshot_unavailable"
-			continue
-		}
-		// Exclude directories and special files; Root also refuses symlink escapes.
-		info, err := root.Stat(relative)
-		var data []byte
-		if err == nil && info.Mode().IsRegular() {
-			var file *os.File
-			file, err = root.Open(relative)
-			if err == nil {
-				data, err = io.ReadAll(io.LimitReader(file, 256*1024+1))
-				_ = file.Close() //nolint:errcheck // Read-only telemetry cleanup.
-			}
-		} else if err == nil {
-			err = os.ErrInvalid
-		}
-		_ = root.Close() //nolint:errcheck // Read-only telemetry cleanup.
-		if err != nil || len(data) > 256*1024 {
-			observation.sourceCoverage[i] = "snapshot_unavailable"
-			continue
-		}
-		ref := workflowmetrics.InstructionRef{Name: name, PathRef: activityHash(filepath.Clean(relative)), Hash: activityHash(string(data)), ObservedAt: time.Now().UTC(), Evidence: "recorder_snapshot_after_native_read"}
-		if observation.nativeSources == nil {
-			observation.nativeSources = make(map[int]workflowmetrics.InstructionRef)
-		}
-		observation.nativeSources[i] = ref
-		observation.sourceCoverage[i] = "recorder_snapshot"
-		exists := false
-		for _, prior := range profile.Sources {
-			if prior.PathRef == ref.PathRef && prior.Hash == ref.Hash {
-				exists = true
-				break
-			}
-		}
-		if !exists {
-			profile.Sources = append(profile.Sources, ref)
-		}
-		next := activityInstruction{ref: ref, text: string(data), path: path}
-		replaced := false
-		for j, prior := range *sources {
-			if prior.path == path {
-				(*sources)[j] = next
-				replaced = true
-				break
-			}
-		}
-		if !replaced {
-			*sources = append(*sources, next)
-		}
-	}
 }
 
 func (r *activityRecorder) checkObservations(update Update) []gate.CheckObservation {

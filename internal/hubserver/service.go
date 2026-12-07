@@ -745,6 +745,11 @@ func (s *Service) runPostgresMaintenanceTick(ctx, retentionCtx context.Context, 
 	if err := s.expireRequestMetrics(ctx, now); err != nil && !errors.Is(err, context.Canceled) {
 		s.config.Logger.Warn("expire PostgreSQL request metrics", "error", err)
 	}
+	if s.database != nil && s.database.postgres != nil {
+		if err := s.expireHostValidationSessions(ctx, now); err != nil && !errors.Is(err, context.Canceled) {
+			s.config.Logger.WarnContext(ctx, "expire PostgreSQL host validation sessions", "error", err)
+		}
+	}
 	if s.requestMetrics != nil {
 		if err := s.requestMetrics.Flush(ctx, s.config.Clock()); err != nil && !errors.Is(err, context.Canceled) {
 			s.config.Logger.WarnContext(ctx, "flush tenant request metrics", "error", err)

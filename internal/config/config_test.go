@@ -3497,7 +3497,6 @@ Prompt
 			want: []string{
 				"tracker.priority_map option names must not be blank",
 				"tracker.priority_map ranks must be integers 1 through 4 or null",
-				"agent.lessons.path must be a relative path inside the workspace",
 				"agent.knowledge.sources[0].path must not be blank",
 				"agent.skills.path must be a relative path inside the workspace",
 			},

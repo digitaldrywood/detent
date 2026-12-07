@@ -31,22 +31,12 @@ func (l *LocalGit) PushItemPhase(ctx context.Context, info Info, issue Issue, au
 	if paused {
 		return "", "", "", refuse(LandRefusalHeadMoved, "cannot publish an item phase while a rebase is in progress")
 	}
-	if !issue.NoChangeNeeded && issue.Source != nil {
-		headNow, headErr := gitexec.ReadPublicationSource(ctx, info.Path, "rev-parse", "--verify", "HEAD^{commit}")
-		if headErr != nil {
-			return "", "", "", headErr
-		}
-		headNow = strings.TrimSpace(headNow)
-		if headNow != issue.Source.Version.HeadSHA {
-			for _, recordedRef := range []string{worktreeReworkBranchRef(issue.ProgressBaseRef), worktreeReworkPendingRef} {
-				if rawBase, recErr := gitexec.ReadPublicationSource(ctx, info.Path, "rev-parse", "--verify", "--quiet", recordedRef+"^{commit}"); recErr == nil && strings.TrimSpace(rawBase) == headNow {
-					return "", "", "", refuse(LandRefusalHeadMoved, "reconciled item branch requires a reconciliation commit before publication")
-				}
-			}
-		}
-	}
 	repository := gitexec.PublicationRepository(ctx, "", issue.PublicationRepository)
-	return phasegit.Push(ctx, info.Path, l.sourceRoot, info.PublishBranch(), repository, authorize, func(ctx context.Context) error {
+	expected := info.PhaseRemoteHead
+	if issue.ExpectedPhaseRemoteHead != "" {
+		expected = &issue.ExpectedPhaseRemoteHead
+	}
+	return phasegit.Push(ctx, info.Path, l.sourceRoot, info.PublishBranch(), repository, expected, authorize, func(ctx context.Context) error {
 		if err := verifyPublicationRemote(ctx, info.Path, defaultGitRemote, repository); err != nil {
 			return phasePublicationDestinationError{err}
 		}
@@ -54,24 +44,6 @@ func (l *LocalGit) PushItemPhase(ctx context.Context, info Info, issue Issue, au
 	}, func() error {
 		return refuse(LandRefusalHeadMoved, "the item branch changed during phase publication")
 	})
-}
-
-func (l *LocalGit) PreserveItemPhaseHistory(ctx context.Context, info Info, issue Issue, previous PhaseSource, authorize func(context.Context) error) (string, error) {
-	info, err := l.normalizeInfo(info, issue)
-	if err != nil {
-		return "", err
-	}
-	releaseWorktree, err := acquireWorktreeOperation(ctx, info.Path)
-	if err != nil {
-		return "", err
-	}
-	defer releaseWorktree()
-	ctx = withHeldWorktreeOperation(ctx, info.Path)
-	return phasegit.PreserveHistory(ctx, info.Path, issue.Identifier, previous, func(ctx context.Context) error {
-		return l.fetchItemPhase(ctx, info, issue, previous)
-	}, authorize, func(ctx context.Context, args ...string) (string, error) {
-		return l.runCommit(ctx, info.Path, nil, args...)
-	}, remoteBranchHead, refuse(LandRefusalHeadMoved, "the item branch advanced beyond its recorded phase"))
 }
 
 func (l *LocalGit) ItemPhaseHead(ctx context.Context, info Info, issue Issue) (string, string, error) {
@@ -126,14 +98,8 @@ func itemPhaseCheckoutSource(info Info, receipt *tracker.NativePhaseReceipt) Pha
 }
 
 func (l *LocalGit) verifyRetainedItemPhaseCheckout(ctx context.Context, info Info, issue Issue) error {
-	paused, err := l.verifyReworkBranch(ctx, info, issue)
-	if err != nil {
+	if _, err := l.verifyReworkBranch(ctx, info, issue); err != nil {
 		return err
-	}
-	if paused {
-		if _, err := l.verifyPausedRebaseState(ctx, info.Path, issue, MergePrepareOptions{TargetBranch: issue.ProgressBaseRef}); err != nil {
-			return err
-		}
 	}
 	if issue.PublishedChangeHeadSHA == "" {
 		return nil
@@ -145,10 +111,6 @@ func (l *LocalGit) verifyRetainedItemPhaseCheckout(ctx context.Context, info Inf
 	return verifyPublishedChangeAncestry(ctx, info.Path, issue.PublishedChangeHeadSHA, strings.TrimSpace(head))
 }
 
-func validItemPhaseReceipt(info Info, receipt *tracker.NativePhaseReceipt) bool {
-	return receipt.Branch == info.PublishBranch() && gitexec.ValidHead(receipt.HeadSHA) && gitexec.ValidHead(receipt.TreeSHA)
-}
-
 func verifyPublishedChangeAncestry(ctx context.Context, path, published, head string) error {
 	if published == "" || published == head {
 		return nil
@@ -157,6 +119,10 @@ func verifyPublishedChangeAncestry(ctx context.Context, path, published, head st
 		return errors.Join(ErrItemPhaseSource, refuse(LandRefusalHeadMoved, "selected item history does not contain the published Change"), err)
 	}
 	return nil
+}
+
+func validItemPhaseReceipt(info Info, receipt *tracker.NativePhaseReceipt) bool {
+	return receipt.Branch == info.PublishBranch() && gitexec.ValidHead(receipt.HeadSHA) && gitexec.ValidHead(receipt.TreeSHA)
 }
 
 func (l *LocalGit) recoverItemPhaseBranch(ctx context.Context, info *Info, issue Issue) error {
@@ -196,48 +162,57 @@ func (l *LocalGit) recoverItemPhaseBranch(ctx context.Context, info *Info, issue
 	if strings.TrimSpace(fetched) != head {
 		return fmt.Errorf("%w: published item branch changed during fetch", ErrItemPhaseSource)
 	}
-	var ancestor string
-	if receipt != nil {
-		ancestor = receipt.HeadSHA
+	if receipt != nil && head == receipt.HeadSHA {
+		tree, err := l.itemPhaseTree(ctx, head)
+		if err != nil || tree != receipt.TreeSHA {
+			return errors.Join(fmt.Errorf("%w: published item tree differs from its latest phase receipt", ErrItemPhaseSource), err)
+		}
+		info.PhaseRemoteHead = &head
+		return nil
+	}
+	if issue.PublishedChangeHeadSHA != "" {
+		if head != issue.PublishedChangeHeadSHA {
+			return errors.Join(ErrItemPhaseSource, refuse(LandRefusalHeadMoved, "published item branch differs from the published Change"))
+		}
 	} else {
-		base := issue.BaseRef
-		if base == "" {
-			base, err = l.newBranchBaseRef(ctx)
+		var ancestor string
+		if receipt != nil {
+			ancestor = receipt.HeadSHA
+		} else {
+			base := issue.BaseRef
+			if base == "" {
+				base, err = l.newBranchBaseRef(ctx)
+				if err != nil {
+					return err
+				}
+			}
+			ancestor, err = l.resolveWorktreeStartHead(ctx, base)
 			if err != nil {
 				return err
 			}
 		}
-		ancestor, err = l.resolveWorktreeStartHead(ctx, base)
-		if err != nil {
-			return err
-		}
-	}
-	if head != ancestor {
-		if err := gitexec.VerifyPublicationAncestry(ctx, l.sourceRoot, ancestor, head); err != nil {
-			reason := "published item branch does not descend from its latest phase receipt"
-			if receipt == nil {
-				reason = "published item branch does not descend from the item base"
+		if head != ancestor {
+			if err := gitexec.VerifyPublicationAncestry(ctx, l.sourceRoot, ancestor, head); err != nil {
+				reason := "published item branch diverged from its latest phase receipt"
+				if receipt == nil {
+					reason = "published item branch does not match the item base or recorded phase"
+				}
+				return errors.Join(ErrItemPhaseSource, refuse(LandRefusalHeadMoved, reason), err)
 			}
-			return errors.Join(ErrItemPhaseSource, refuse(LandRefusalHeadMoved, reason), err)
 		}
-	}
-	if receipt != nil {
-		tree, err := l.itemPhaseTree(ctx, ancestor)
-		if err != nil || tree != receipt.TreeSHA {
-			return errors.Join(fmt.Errorf("%w: published item tree differs from its latest phase receipt", ErrItemPhaseSource), err)
+		if receipt != nil {
+			tree, err := l.itemPhaseTree(ctx, ancestor)
+			if err != nil || tree != receipt.TreeSHA {
+				return errors.Join(fmt.Errorf("%w: published item tree differs from its latest phase receipt", ErrItemPhaseSource), err)
+			}
 		}
-	}
-	if err := verifyPublishedChangeAncestry(ctx, l.sourceRoot, issue.PublishedChangeHeadSHA, head); err != nil {
-		return err
 	}
 	info.PhaseRemoteHead = &head
-	if receipt == nil || head != receipt.HeadSHA {
-		tree, err := l.itemPhaseTree(ctx, head)
-		if err != nil {
-			return err
-		}
-		info.RecoveredPhase = PhaseSource{Branch: branch, HeadSHA: head, TreeSHA: tree}
+	tree, err := l.itemPhaseTree(ctx, head)
+	if err != nil {
+		return err
 	}
+	info.RecoveredPhase = PhaseSource{Branch: branch, HeadSHA: head, TreeSHA: tree}
 	return nil
 }
 

@@ -16,8 +16,8 @@ const RetrievedEvidenceCapability = "progress_retrieved_evidence"
 type Publication struct {
 	tracker.Mutation
 	RoundInput
-	Checklist        *tracker.ExecutionChecklist `json:"checklist,omitempty"`
-	AttemptID        string                      `json:"attempt_id,omitempty"`
+	Checklist        json.RawMessage  `json:"checklist,omitempty"`
+	AttemptID        string           `json:"attempt_id,omitempty"`
 	EvidenceRevision string                      `json:"evidence_revision,omitempty"`
 	ExpectedRevision tracker.Revision            `json:"expected_revision,string,omitempty"`
 	RequestID        string                      `json:"request_id"`

@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"slices"
 	"strings"
 	"time"
 
@@ -42,6 +43,44 @@ func NewBoardIdentityResolver(cfg config.Config, ctx selector.Context) (*BoardId
 		configsByID[backendConfig.ID] = backendConfig
 		backends[backendConfig.ID] = struct{}{}
 	}
+	modelSelection := cfg.EffectiveModelSelection()
+	if len(cfg.Agents.Backends) == 0 && len(modelSelection.Stages) > 0 {
+		stageNames := make([]string, 0, len(modelSelection.Stages))
+		for name := range modelSelection.Stages {
+			stageNames = append(stageNames, name)
+		}
+		slices.Sort(stageNames)
+		for _, name := range stageNames {
+			stage := modelSelection.Stages[name]
+			if stage.Backend == nil {
+				continue
+			}
+			target := strings.TrimSpace(*stage.Backend)
+			if target == "" {
+				continue
+			}
+			if _, seen := configsByID[target]; seen {
+				continue
+			}
+			matchedKind := false
+			for _, existing := range configsByID {
+				if strings.EqualFold(strings.TrimSpace(existing.Kind), target) {
+					matchedKind = true
+					break
+				}
+			}
+			if matchedKind {
+				continue
+			}
+			kind := target
+			if target == "claude" {
+				kind = config.AgentBackendClaudeCode
+			}
+			backendOrder = append(backendOrder, target)
+			configsByID[target] = config.AgentBackend{ID: target, Kind: kind}
+			backends[target] = struct{}{}
+		}
+	}
 	return &BoardIdentityResolver{
 		cfg:    cfg,
 		router: router,
@@ -50,7 +89,7 @@ func NewBoardIdentityResolver(cfg config.Config, ctx selector.Context) (*BoardId
 			BackendConfigs: configsByID,
 			BackendOrder:   backendOrder,
 			Router:         agentSelectRouter{router},
-			ModelSelection: cfg.EffectiveModelSelection(),
+			ModelSelection: modelSelection,
 		},
 		ctx: runworkspace.SelectorContext(ctx, config.Workflow{Config: cfg}),
 	}, nil

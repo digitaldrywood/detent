@@ -175,34 +175,26 @@ func TestRequestIDRejectsInvalidEvidence(t *testing.T) {
 	}
 }
 
-func TestRoundPublicationReassessesDefiniteRejection(t *testing.T) {
-	var assessed int
-	var published []string
-	_, err := RunRound(t.Context(), func(error) error { return nil },
+func TestRunRoundExecutesSingleAttemptWithoutRetryLoop(t *testing.T) {
+	t.Parallel()
+	var assessed, published int
+	pubErr := errors.New("reply unavailable")
+	_, err := RunRound(t.Context(),
 		func(context.Context) error { return nil },
-		func(_ context.Context, input RoundInput) error {
-			published = append(published, input.RoundID)
-			switch len(published) {
-			case 1:
-				return errors.New("reply unavailable")
-			case 2:
-				return ErrRoundVerdictRejected
-			default:
-				return nil
-			}
+		func(_ context.Context, _ RoundInput) error {
+			published++
+			return pubErr
 		},
 		func(ctx context.Context) (RoundAssessment, RoundInput, error) {
 			assessed++
-			return AssessRound(ctx, RoundEvidence{Phase: "implement", Criteria: []gate.CriterionEvidence{
-				{Criterion: "Small criterion"},
-				{Criterion: strings.Repeat("large", MaxOutputBytes)},
-			}}, RoundAssessment{Action: RoundContinue, NextPhase: "implement"}, false, false,
+			return AssessRound(ctx, RoundEvidence{Phase: "implement"}, RoundAssessment{Action: RoundContinue, NextPhase: "merge"}, false, false,
 				func(context.Context, string) (string, error) {
-					return `{"action":"continue","next_phase":"implement","reason":"continue"}`, nil
+					t.Fatal("deterministic continue should not invoke LLM generator")
+					return "", nil
 				})
 		})
-	if err != nil || assessed != 2 || len(published) != 3 || published[0] != published[1] || published[1] == published[2] {
-		t.Fatalf("assessment calls=%d publication IDs=%v error=%v", assessed, published, err)
+	if !errors.Is(err, pubErr) || assessed != 1 || published != 1 {
+		t.Fatalf("assessed=%d published=%d err=%v", assessed, published, err)
 	}
 }
 
@@ -334,32 +326,36 @@ func TestAssessRoundBlockedAndAttemptHistory(t *testing.T) {
 			wantPhasesLine: "New human question allowed: true\n",
 		},
 		{
-			name: "explicit human question without machine failure stays human_action",
+			name: "explicit human question without machine failure stays human_action without llm",
 			evidence: RoundEvidence{
 				Phase: "implement",
 				Head:  "abc123",
 				Tree:  "tree123",
 			},
-			fallback:       RoundAssessment{Action: RoundHumanAction, HumanAction: "Which endpoint should we use?"},
-			canAskHuman:    true,
-			llmResponse:    `{"action":"human_action","next_phase":"","reason":"Needs human choice.","human_action":"Which endpoint should we use?"}`,
-			wantAction:     RoundHumanAction,
-			wantNextPhase:  "",
-			wantPhasesLine: "Available phases: \nNew human question allowed: true\n",
+			fallback:      RoundAssessment{Action: RoundHumanAction, HumanAction: "Which endpoint should we use?"},
+			canAskHuman:   true,
+			wantAction:    RoundHumanAction,
+			wantNextPhase: "",
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			var capturedPrompt string
+			called := false
 			assessment, input, err := AssessRound(t.Context(), tc.evidence, tc.fallback, false, tc.canAskHuman, func(_ context.Context, prompt string) (string, error) {
+				called = true
 				capturedPrompt = prompt
 				return tc.llmResponse, nil
 			})
 			if err != nil {
 				t.Fatalf("AssessRound() error = %v", err)
 			}
-			if !strings.Contains(capturedPrompt, tc.wantPhasesLine) {
+			if tc.wantPhasesLine == "" {
+				if called {
+					t.Fatalf("AssessRound() unexpectedly invoked LLM generator")
+				}
+			} else if !strings.Contains(capturedPrompt, tc.wantPhasesLine) {
 				t.Fatalf("prompt missing %q:\n%s", tc.wantPhasesLine, capturedPrompt)
 			}
 			if assessment.Action != tc.wantAction || assessment.NextPhase != tc.wantNextPhase || input.Action != tc.wantAction || input.NextPhase != tc.wantNextPhase {
@@ -369,13 +365,12 @@ func TestAssessRoundBlockedAndAttemptHistory(t *testing.T) {
 	}
 }
 
-func TestRunRoundBoundsPersistentAssessmentFailure(t *testing.T) {
+func TestRunRoundReturnsAssessmentErrorImmediately(t *testing.T) {
 	t.Parallel()
 	attempts := 0
 	oversized := errors.New("round verdict response exceeded 8192 bytes")
 	_, err := RunRound(
 		t.Context(),
-		func(error) error { return nil },
 		func(context.Context) error { return nil },
 		func(context.Context, RoundInput) error { return nil },
 		func(context.Context) (RoundAssessment, RoundInput, error) {
@@ -386,15 +381,15 @@ func TestRunRoundBoundsPersistentAssessmentFailure(t *testing.T) {
 	if !errors.Is(err, oversized) {
 		t.Fatalf("RunRound() err = %v, want %v", err, oversized)
 	}
-	if attempts != MaxRoundAttempts {
-		t.Fatalf("RunRound() attempts = %d, want %d", attempts, MaxRoundAttempts)
+	if attempts != 1 {
+		t.Fatalf("RunRound() attempts = %d, want 1", attempts)
 	}
 }
 
 func TestAssessRoundParsesFencedJSON(t *testing.T) {
 	t.Parallel()
 	fallback := RoundAssessment{Action: RoundContinue, NextPhase: "rework", Reason: "fallback"}
-	evidence := RoundEvidence{Phase: "review", Head: "abc123", Tree: "tree123"}
+	evidence := RoundEvidence{Phase: "review", Head: "abc123", Tree: "tree123", Findings: "repeated conflict"}
 	cases := []struct {
 		name       string
 		response   string

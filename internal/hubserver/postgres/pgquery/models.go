@@ -4426,6 +4426,7 @@ type ProjectOnboardingPage struct {
 	PageRunnersItemLocalChecksValueBackendSignInItemKind      []string
 	PageRunnersItemLocalChecksValueBackendS605ef26c606d9b86   []string
 	PageRunnersItemLocalChecksValueBackendSignIn              []int64
+	PageRunnersItemRunnerCheckOnly                            []bool
 }
 
 type ProjectOnboardingPageAccess struct {
@@ -5472,6 +5473,14 @@ type RunnerProjectSkill struct {
 	UserInvocable  bool
 	Invocation     string
 	ReportedAt     time.Time
+}
+
+type RunnerProjectSkillReport struct {
+	OrganizationID tracker.OrganizationID
+	ProjectID      tracker.ProjectID
+	RunnerID       string
+	ReportedAt     time.Time
+	HasSkills      bool
 }
 
 type RunnerProviderModelEffort struct {

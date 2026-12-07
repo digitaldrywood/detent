@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net/http"
 	"slices"
 	"strconv"
@@ -298,52 +297,6 @@ func (o *Orchestrator) handleRunResult(ctx context.Context, state *State, event 
 	if !credentialForgeWait && o.handleForgeUnavailableCompletion(ctx, state, event, running) {
 		return
 	}
-	deliverableLookup := deliverableRecoveryLookupResult{}
-	var deliverableRecoveryErr *runpkg.DeliverableRecoveryError
-	if commandErr, deliveryFailure := runpkg.PullRequestDeliverableFailure(event.Err); deliveryFailure && commandErr != nil && errors.As(event.Err, &deliverableRecoveryErr) && deliverableRecoveryErr != nil {
-		if diffStatsPresent(event.Result.DiffStats) {
-			running.DiffStats = event.Result.DiffStats
-		}
-		deliverableLookup = o.lookupDeliverableRecovery(ctx, running, deliverableRecoveryErr)
-		deliverableLookup = o.createDeliverableRecoveryPullRequest(ctx, running, deliverableLookup)
-		if infrastructureErr, ok := o.deliverableRecoveryInfrastructureError(running, deliverableLookup.CreateError); ok {
-			infrastructureEvent := event
-			infrastructureEvent.Err = infrastructureErr
-			if o.handleForgeUnavailableCompletion(ctx, state, infrastructureEvent, running) {
-				return
-			}
-			if o.handleTrackerUnavailableCompletion(ctx, state, infrastructureEvent, running) {
-				return
-			}
-			if o.handleGitHubRESTCapacityCompletion(ctx, state, infrastructureEvent, running) {
-				return
-			}
-			o.deferTrackerUnavailableCompletion(ctx, state, event, running, infrastructureErr)
-			return
-		}
-		if deliverableLookup.reconciles() {
-			running.Issue = deliverableRecoveryIssue(running, deliverableLookup)
-			event.Err = nil
-			if deliverableLookup.CreatedPullRequest {
-				event.Result.FinalState = running.Issue.State
-			} else {
-				event.Result.FinalState = FinalStateCompleted
-			}
-			event.Result.PullRequestUpdated = true
-			recordStateEvent(state, telemetry.ActivityEvent{
-				At:      event.CompletedAt,
-				Event:   "deliverable_recovery_reconciled",
-				Message: deliverableLookup.LookupResult + " for " + issueLabel(running.Issue),
-			})
-			telemetry.LogLifecycle(o.logger, slog.LevelInfo, telemetry.LifecycleWorkAttempt, "deliverable_recovery_reconciled", o.runningLifecycleCorrelation(running.Issue, running),
-				"workspace_branch", deliverableLookup.Branch,
-				"workspace_head_sha", deliverableLookup.HeadSHA,
-				"hydration_state", deliverableLookup.HydrationState,
-				"lookup_result", deliverableLookup.LookupResult,
-				"pull_request_number", deliverableLookup.PullRequest.Number,
-			)
-		}
-	}
 	if credentialForgeWait && event.Err != nil && o.handleForgeUnavailableCompletion(ctx, state, event, running) {
 		return
 	}
@@ -393,7 +346,7 @@ func (o *Orchestrator) handleRunResult(ctx context.Context, state *State, event 
 		o.deferBackendCapacityProbe(state, running, event.CompletedAt, event.Err)
 	}
 
-	if running.Mode != runpkg.RunModeTriage && !deliverableLookup.reconciles() && workspaceIssueTerminal(running.Issue, o.cfg.TerminalStates) {
+	if running.Mode != runpkg.RunModeTriage && workspaceIssueTerminal(running.Issue, o.cfg.TerminalStates) {
 		if mergeControl && o.completeLatestTerminalMergeWorkerResult(ctx, state, event, running) {
 			return
 		}
@@ -483,11 +436,7 @@ func (o *Orchestrator) handleRunResult(ctx context.Context, state *State, event 
 		}
 		var projectionErr *runpkg.SessionBudgetProjectionError
 		projectionFailure := errors.As(event.Err, &projectionErr) && projectionErr != nil
-		if deliverableRecoveryErr != nil && !deliverableRecoveryMachineOwned(deliverableLookup) {
-			errorClass = deliverableRecoveryReasonCode(deliverableLookup)
-			phase = "blocked"
-			statusMessage = "branch " + deliverableRecoveryBranch(deliverableRecoveryErr, running) + " needs delivery recovery"
-		} else if projectionFailure {
+		if projectionFailure {
 			errorClass = budgetProjectionCeilingFailureCause
 			phase = "blocked"
 			statusMessage = "session stopped at its projected budget ceiling"
@@ -503,11 +452,6 @@ func (o *Orchestrator) handleRunResult(ctx context.Context, state *State, event 
 			attempt = nextAttempt(running.Attempt)
 		}
 		if !interrupted {
-			if deliverableRecoveryMachineOwned(deliverableLookup) {
-				running.Issue = o.returnMissingDeliverableBranchToRework(ctx, state, running.Issue, deliverableLookup, event.CompletedAt)
-			} else if o.blockDeliverableRecoveryFailure(ctx, state, event, running, deliverableLookup, deliverableRecoveryErr) {
-				return
-			}
 			if projectionFailure && o.blockHumanOwnedWorkerFailure(
 				ctx,
 				state,
@@ -622,12 +566,6 @@ func (o *Orchestrator) handleRunResult(ctx context.Context, state *State, event 
 	}
 	progress, gateWaitReason := completedReworkGateWaitProgress(running, progress, o.cfg, finalState)
 	running.Issue = progress.Issue
-	completionEvidence := progress.WorkspaceDiffStats
-	if !diffStatsPresent(completionEvidence) {
-		completionEvidence = running.DiffStats
-	}
-	completionCleanliness := o.evaluateCompletionCleanliness(ctx, running, running.Issue, completionEvidence)
-	completionRejected := completionCleanliness.Attempted && completionCleanliness.Outcome != completionCleanlinessAccepted
 	o.commentObservedLaneTransition(ctx, dispatchedIssue, running.Issue, event.CompletedAt)
 	if terminalState != store.WorkAttemptTerminalSuccess {
 		progress.Outcome = terminalState
@@ -647,20 +585,8 @@ func (o *Orchestrator) handleRunResult(ctx context.Context, state *State, event 
 		phase = "blocked"
 		statusMessage = "artifact gate convergence breaker tripped"
 	}
-	if completionRejected {
-		phase = "completion_rejected"
-		statusMessage = "completion rejected because workspace is not clean"
-	}
-	if completionCleanliness.Block {
-		terminalState = store.WorkAttemptTerminalNoProgress
-		phase = "blocked"
-		statusMessage = "dirty completion requires human resolution"
-		errorClass = dirtyCompletionEscalationReason
-		errorMessage = dirtyCompletionEscalationReason
-	}
 	attemptCompleted := o.completeDurableWorkAttemptWithMetadata(ctx, state, running, event.CompletedAt, terminalState, errorClass, errorMessage, phase, statusMessage, mergeWorkAttemptMetadata(
 		implementCompletionProgressMetadata(progress),
-		completionCleanlinessMetadata(completionCleanliness),
 		artifactGateConvergenceMetadata(artifactConvergence),
 		deliverableCommandEvidenceMetadata(event.Result),
 		completionGateWaitMetadata(gateWaitReason, progress.Issue),
@@ -688,38 +614,12 @@ func (o *Orchestrator) handleRunResult(ctx context.Context, state *State, event 
 		o.parkArtifactGateConvergence(ctx, state, event, running)
 		return
 	}
-	if completionCleanliness.Block {
-		if attemptCompleted && o.blockCompletionCleanliness(ctx, state, event, running, completionCleanliness) {
-			return
-		}
-		if !attemptCompleted {
-			recordStateEvent(state, telemetry.ActivityEvent{
-				At:      event.CompletedAt,
-				Event:   "dirty_completion_persist_failed",
-				Message: "retained claim for " + issueLabel(running.Issue) + " after dirty completion persistence failed",
-			})
-			return
-		}
-	}
-	if completionRejected {
-		if !attemptCompleted {
-			recordStateEvent(state, telemetry.ActivityEvent{
-				At:      event.CompletedAt,
-				Event:   "dirty_completion_persist_failed",
-				Message: "retained claim for " + issueLabel(running.Issue) + " after dirty completion persistence failed",
-			})
-			return
-		}
-		o.commentCompletionCleanlinessRejection(ctx, running.Issue, completionCleanliness)
-		o.retryMachineCompletion(ctx, state, event, running, nextAttempt(running.Attempt), completionCleanlinessRejectionComment(completionCleanliness))
-		return
-	}
 
 	if state.Draining {
 		o.cleanupDrainedRun(ctx, state, event.IssueID)
 		return
 	}
-	if repairRun && mergeFastPathResult(event, running) && terminalState == store.WorkAttemptTerminalSuccess && !completionRejected && !progress.DependencyDeferral {
+	if repairRun && mergeFastPathResult(event, running) && terminalState == store.WorkAttemptTerminalSuccess && !progress.DependencyDeferral {
 		o.releaseCompletedAttemptClaim(ctx, state, running.Issue)
 		return
 	}
@@ -1587,7 +1487,7 @@ func sourceContinuationAttempt(running Running, issue connector.Issue, result ru
 		running.DiffStats = result.DiffStats
 	}
 	evidence := implementProgressReconcilePullRequestEvidence(running.DiffStats, issue.PullRequest)
-	if completionCleanlinessDirty(evidence) || evidence.RecoveryStateExpected && !evidence.RecoveryStateAvailable {
+	if evidence.RecoveryStateExpected && !evidence.RecoveryStateAvailable {
 		return attempt
 	}
 	if stranded, unavailable := implementProgressUnpushedClassification(evidence, issue.PullRequest); stranded || unavailable != "" {

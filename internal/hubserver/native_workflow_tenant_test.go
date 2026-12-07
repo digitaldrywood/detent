@@ -71,10 +71,14 @@ func TestWorkerBlockedMoveRecordsCurrentContractHumanAction(t *testing.T) {
 					finish.Type, finish.IdempotencyKey, finish.Data.Sequence, finish.Data.Outcome = "run.finished", "finish", 2, "succeeded"
 					switch test.evidence {
 					case progresscheck.RoundBlocked, progresscheck.RoundHumanAction:
+						criteriaRev, revErr := progresscheck.CriteriaRevision([]string{"Complete the requested work."})
+						if revErr != nil {
+							t.Fatal(revErr)
+						}
 						round := progresscheck.Publication{
 							Mutation:  tracker.Mutation{IdempotencyKey: "session-ceiling", LeaseID: lease.ID, FencingToken: lease.FencingToken},
 							AttemptID: start.Data.AttemptID, PolicyID: lease.PolicyID,
-							RoundInput: progresscheck.RoundInput{RoundID: "session-ceiling", Phase: "implement", Action: test.evidence, Reason: action},
+							RoundInput: progresscheck.RoundInput{RoundID: "session-ceiling", Phase: "implement", Action: test.evidence, Reason: action, CriteriaRevision: criteriaRev},
 						}
 						if test.evidence == progresscheck.RoundHumanAction {
 							round.HumanAction = action

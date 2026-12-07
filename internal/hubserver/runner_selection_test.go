@@ -217,6 +217,17 @@ func TestRunnerAllowedProviderEligibility(t *testing.T) {
 			for _, f := range []nativeFixture{preferred, general} {
 				approveHubTestPolicy(t, preferred.service, f.base+"/policy", hubTestPolicy())
 			}
+			if scenario.contract == "" && !scenario.ready {
+				requireNativeStatus(t, performHubAPIRequest(t, preferred.service, http.MethodPut, preferred.base+"/model-selection", testHubAdminToken, map[string]any{
+					"idempotency_key":   "preferred-unavailable-backend",
+					"expected_revision": "1",
+					"selection": map[string]any{
+						"stages": map[string]any{
+							"code": map[string]any{"backend": "claude", "model": "claude-sonnet-4-6"},
+						},
+					},
+				}), http.StatusOK)
+			}
 			signedOutProject := scenario.contract == "sign in"
 			var providerCandidates []tracker.NativeCapacityCandidate
 			var rejected tracker.NativeIssue

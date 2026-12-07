@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
-import { deduplicateProviderCapacities, ProviderUsage, UsageWindowCell } from "../src/app/fleet/ProviderUsage";
+import { deduplicateProviderCapacities, ProviderUsage, usageBarTone, UsageWindowCell } from "../src/app/fleet/ProviderUsage";
 import type { ProviderCapacity } from "../src/contracts/account";
 
 afterEach(() => {
@@ -13,7 +13,7 @@ const now = Date.parse("2026-12-04T21:00:00Z");
 function makeCapacity(percentUsed: number | undefined, overrides: Partial<ProviderCapacity> = {}): ProviderCapacity {
   return {
     provider: "anthropic",
-    backend: "claude-design",
+    backend: "claude",
     account_alias: "example-account",
     billing: "subscription",
     availability: "unknown",
@@ -79,7 +79,7 @@ describe("deduplicateProviderCapacities", () => {
       usage_windows: [{ kind: "five_hour", percent_used: 90, observed_at: "2026-12-04T20:55:00.123100Z", reset_at: "2026-12-04T21:00:00Z" }],
     });
     const newerUnknown = makeCapacity(undefined, {
-      backend: "claude-design",
+      backend: "claude-alt",
       account_alias: "default",
       usage_windows: [{ kind: "five_hour", percent_used: undefined, observed_at: "2026-12-04T20:55:00.123900Z", reset_at: "2026-12-05T01:00:00Z" }],
     });
@@ -88,5 +88,21 @@ describe("deduplicateProviderCapacities", () => {
     expect(result[0]!.capacity.backend).toBe("claude");
     expect(result[0]!.capacity.usage_windows?.[0]?.percent_used).toBeUndefined();
     expect(result[0]!.capacity.usage_windows?.[0]?.observed_at).toBe("2026-12-04T20:55:00.123900Z");
+  });
+});
+
+describe("usageBarTone", () => {
+  it.each([
+    [0, false, "green"],
+    [59.9, false, "green"],
+    [60, false, "yellow"],
+    [84.9, false, "yellow"],
+    [85, false, "red"],
+    [100, false, "red"],
+    [40, true, "muted"],
+    [95, true, "muted"],
+    [undefined, false, "muted"],
+  ] as const)("maps percent=%s dimmed=%s to %s", (percent, dimmed, expected) => {
+    expect(usageBarTone(percent, dimmed)).toBe(expected);
   });
 });

@@ -2154,7 +2154,6 @@ func (a *Agent) validate(prefix string, problems *[]string) {
 	a.AutoPromote.validate(prefix+".auto_promote", problems)
 	a.OutputTruncation.validate(prefix+".output_truncation", problems)
 	a.Budget.validate(prefix+".budget", problems)
-	a.Lessons.validate(prefix+".lessons", problems)
 	a.Knowledge.validate(prefix+".knowledge", problems)
 	a.Skills.validate(prefix+".skills", problems)
 }
@@ -2650,15 +2649,6 @@ func (o OutputTruncation) validate(prefix string, problems *[]string) {
 	if o.MaxBytes < 0 {
 		*problems = append(*problems, prefix+".max_bytes must be greater than or equal to 0")
 	}
-}
-
-func (l *Lessons) validate(prefix string, problems *[]string) {
-	validateWorkspaceRelativePath(prefix+".path", l.Path, problems)
-	validatePositive(prefix+".max_entries", l.MaxEntries, problems)
-	if l.RecallN < 0 {
-		*problems = append(*problems, prefix+".recall_n must be greater than or equal to 0")
-	}
-	validatePositive(prefix+".postmortem_max_tokens", l.PostmortemMaxTokens, problems)
 }
 
 func (k *Knowledge) Normalize() {

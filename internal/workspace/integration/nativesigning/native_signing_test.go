@@ -15,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/workspace"
 	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
@@ -69,7 +68,6 @@ func TestLocalGitNativeWorkDisablesTrackedHooks(t *testing.T) {
 		{name: "working OpenPGP", signed: true, gpg: "working"},
 		{name: "OpenPGP unavailable after startup finalization", signed: true, gpg: "warm", signerLost: true},
 		{name: "OpenPGP unavailable after startup checkpoint", signed: true, gpg: "warm", signerLost: true, lossAt: "checkpoint"},
-		{name: "OpenPGP unavailable after startup paused rework", signed: true, rework: true, paused: true, gpg: "warm", signerLost: true},
 		{name: "required signing refuses unsigned landing", signed: true, gpg: "warm", signerLost: true, requireSigned: true},
 		{name: "index storage failure retains signed policy", signed: true, gpg: "working", indexLocked: true},
 		{name: "working OpenPGP uppercase boolean", signed: true, gpg: "working", gpgsign: "TRUE"},
@@ -77,9 +75,6 @@ func TestLocalGitNativeWorkDisablesTrackedHooks(t *testing.T) {
 		{name: "unusable OpenPGP key", gpg: "missing"},
 		{name: "locked OpenPGP key never prompts", gpg: "locked"},
 		{name: "unresponsive signer is bounded", gpg: "stalled"},
-		{name: "signed paused Rework", signed: true, rework: true, gpg: "working", paused: true},
-		{name: "unusable key paused Rework", rework: true, gpg: "missing", paused: true},
-		{name: "no identity paused Rework", rework: true, noIdentity: true, paused: true},
 		{name: "signed merge landing", signed: true, gpg: "working", landingMethod: "merge"},
 		{name: "signed replay landing", signed: true, gpg: "working", landingMethod: "rebase"},
 	} {
@@ -327,24 +322,6 @@ func TestLocalGitNativeWorkDisablesTrackedHooks(t *testing.T) {
 				return
 			}
 			owned := func(ctx context.Context) error { return ctx.Err() }
-			gitfixture.WriteFile(t, info.Path, "checkpoint.md", "checkpoint work\n")
-			if test.signerLost {
-				gitfixture.Git(t, info.Path, "add", "checkpoint.md")
-				intendedTree = strings.TrimSpace(gitfixture.Git(t, info.Path, "write-tree"))
-			}
-
-			plan, err := owner.PrepareCheckpoint(t.Context(), info, issue)
-			if err != nil {
-				t.Fatal(err)
-			}
-			checkpoint, err := owner.Checkpoint(t.Context(), plan, workspace.CheckpointSelection{HeadSHA: head, Paths: []string{"checkpoint.md", "repair.md", "README.md", ".githooks/pre-commit", ".githooks/prepare-commit-msg", ".githooks/commit-msg", ".githooks/post-commit"}, Reviewed: true}, owned, procgroup.Environment{Variables: map[string]string{"GIT_COMMITTER_NAME": "inherited worker", "GIT_COMMITTER_EMAIL": "inherited@example.com", "GNUPGHOME": filepath.Join(home, "unavailable-worker-keys"), "HOME": filepath.Join(home, "worker-home")}})
-			if err != nil {
-				t.Fatal(err)
-			}
-			assertRunnerCommitPolicy(t, info.Path, checkpoint, expected, test.signed)
-			if test.signerLost && (strings.TrimSpace(gitfixture.Git(t, info.Path, "rev-parse", checkpoint+"^{tree}")) != intendedTree || strings.TrimSpace(gitfixture.Git(t, info.Path, "show", "-s", "--format=%P", checkpoint)) != head) {
-				t.Fatal("signer loss changed checkpoint tree or parent")
-			}
 			if test.requireSigned {
 				hook := "#!/bin/sh\nwhile read old new ref; do\n git verify-commit \"$new\" || exit 1\ndone\n"
 				if err := os.WriteFile(filepath.Join(remote, "hooks", "pre-receive"), []byte(hook), 0o700); err != nil {
@@ -355,10 +332,10 @@ func TestLocalGitNativeWorkDisablesTrackedHooks(t *testing.T) {
 			if method == "" {
 				method = "squash"
 			}
-			result, err := owner.LandChange(t.Context(), info, issue, workspace.LandOptions{HeadSHA: checkpoint, Method: method, Message: "Land fixture", TargetBranch: "main", Authorize: owned})
+			result, err := owner.LandChange(t.Context(), info, issue, workspace.LandOptions{HeadSHA: head, Method: method, Message: "Land fixture", TargetBranch: "main", Authorize: owned})
 			if test.requireSigned {
 				var refusal *workspace.LandRefusal
-				if !errors.As(err, &refusal) || strings.TrimSpace(gitfixture.Git(t, remote, "rev-parse", "main")) != strings.TrimSpace(gitfixture.Git(t, source, "rev-parse", "main")) || strings.TrimSpace(gitfixture.Git(t, info.Path, "rev-parse", "HEAD")) != checkpoint {
+				if !errors.As(err, &refusal) || strings.TrimSpace(gitfixture.Git(t, remote, "rev-parse", "main")) != strings.TrimSpace(gitfixture.Git(t, source, "rev-parse", "main")) || strings.TrimSpace(gitfixture.Git(t, info.Path, "rev-parse", "HEAD")) != head {
 					t.Fatalf("required signing did not refuse landing with retained source: %v", err)
 				}
 				return

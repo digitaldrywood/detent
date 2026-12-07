@@ -1308,7 +1308,7 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 							t.Fatalf("empty differing-head checkpoint did not enter corrective landing: integrations=%d change=%+v", integrations, change)
 						}
 						refusal := change.Landing
-						if refusal.ChangeID != change.ChangeID || refusal.VersionID != change.VersionID || refusal.HeadSHA != head || refusal.Landed || refusal.RefusalKind != workspace.LandRefusalConflict || refusal.Path != "merge_resolution_pending" || !strings.Contains(refusal.Refusal, "not proven incorporated") {
+						if refusal.ChangeID != change.ChangeID || refusal.VersionID != change.VersionID || refusal.HeadSHA != head || refusal.Landed || refusal.RefusalKind != workspace.LandRefusalConflict || refusal.Path != "" || refusal.Waiting || !strings.Contains(refusal.Refusal, "not proven incorporated") {
 							t.Fatalf("corrective landing lost the typed refusal or source: %+v", refusal)
 						}
 						release()
@@ -1359,8 +1359,8 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 							t.Fatalf("corrective attempt did not recover published source: source=%+v error=%v", source.Version, err)
 						}
 						target, err := next.LandingTarget(t.Context())
-						if err != nil || !target.MergeResolution || !target.RebaseRequired || target.HeadSHA != head || target.VersionID != change.VersionID {
-							t.Fatalf("corrective attempt did not enter bounded merge resolution: target=%+v error=%v", target, err)
+						if err != nil || target.MergeResolution || !target.RebaseRequired || target.HeadSHA != head || target.VersionID != change.VersionID {
+							t.Fatalf("corrective attempt lost conflict rework target: target=%+v error=%v", target, err)
 						}
 						return
 					}
