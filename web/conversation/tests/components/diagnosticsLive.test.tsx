@@ -473,7 +473,7 @@ it("deduplicates aliased providers, displays account_label, and renders CI-only 
     ...runners[0]!,
     provider_capacity: [
       { ...base.provider_capacity[0]!, provider: "anthropic", backend: "claude", account_alias: "default", account_label: "operator@example.com", billing: "subscription" as const, usage_windows: [{ kind: "five_hour", percent_used: 40, observed_at: observed, reset_at: reset }] },
-      { ...base.provider_capacity[0]!, provider: "anthropic", backend: "claude-design", account_alias: "default", account_label: "operator@example.com", billing: "subscription" as const, usage_windows: [{ kind: "weekly", percent_used: 60, observed_at: observed, reset_at: reset }] },
+      { ...base.provider_capacity[0]!, provider: "anthropic", backend: "claude-alt", account_alias: "default", account_label: "operator@example.com", billing: "subscription" as const, usage_windows: [{ kind: "weekly", percent_used: 60, observed_at: observed, reset_at: reset }] },
     ],
   };
   const ciRunner = {
@@ -497,8 +497,8 @@ it("deduplicates aliased providers, displays account_label, and renders CI-only 
   expect(within(rows[0]!).getAllByTestId("provider-capacity-item")).toHaveLength(1);
   expect(within(rows[0]!).getByText("claude")).toBeTruthy();
   expect(within(rows[0]!).getByText("operator@example.com")).toBeTruthy();
-  expect(within(rows[0]!).queryByText("claude-design")).toBeNull();
-  expect(within(rows[0]!).getByLabelText("claude · Subscription · operator@example.com · Alias: claude-design")).toBeTruthy();
+  expect(within(rows[0]!).queryByText("claude-alt")).toBeNull();
+  expect(within(rows[0]!).getByLabelText("claude · Subscription · operator@example.com · Alias: claude-alt")).toBeTruthy();
   expect(within(rows[1]!).getByRole("img", { name: "Asleep" })).toBeTruthy();
   expect(within(rows[1]!).queryByRole("img", { name: "Offline" })).toBeNull();
   expect(within(rows[1]!).getByText("CI checks only")).toBeTruthy();

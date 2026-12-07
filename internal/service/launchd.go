@@ -171,6 +171,8 @@ func launchdPlist(cfg Config) string {
 		`  <string>`+escape(stderr)+`</string>`,
 		`  <key>ThrottleInterval</key>`,
 		`  <integer>60</integer>`,
+		`  <key>LimitLoadToSessionType</key>`,
+		`  <string>Aqua</string>`,
 		`  <key>RunAtLoad</key>`,
 		`  <true/>`,
 		`  <key>KeepAlive</key>`,

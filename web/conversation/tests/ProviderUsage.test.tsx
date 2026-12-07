@@ -13,7 +13,7 @@ const now = Date.parse("2026-12-04T21:00:00Z");
 function makeCapacity(percentUsed: number | undefined, overrides: Partial<ProviderCapacity> = {}): ProviderCapacity {
   return {
     provider: "anthropic",
-    backend: "claude-design",
+    backend: "claude",
     account_alias: "example-account",
     billing: "subscription",
     availability: "unknown",
@@ -79,7 +79,7 @@ describe("deduplicateProviderCapacities", () => {
       usage_windows: [{ kind: "five_hour", percent_used: 90, observed_at: "2026-12-04T20:55:00.123100Z", reset_at: "2026-12-04T21:00:00Z" }],
     });
     const newerUnknown = makeCapacity(undefined, {
-      backend: "claude-design",
+      backend: "claude-alt",
       account_alias: "default",
       usage_windows: [{ kind: "five_hour", percent_used: undefined, observed_at: "2026-12-04T20:55:00.123900Z", reset_at: "2026-12-05T01:00:00Z" }],
     });

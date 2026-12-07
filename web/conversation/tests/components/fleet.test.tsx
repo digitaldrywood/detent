@@ -879,7 +879,7 @@ describe("shared host capacity", () => {
         {
           ...FLEET.runners[0]!.provider_capacity[0]!,
           provider: "anthropic",
-          backend: "claude-design",
+          backend: "claude-alt",
           account_alias: "default",
           account_label: "owner@example.com",
           billing: "subscription" as const,
@@ -912,8 +912,8 @@ describe("shared host capacity", () => {
     const items = screen.getAllByTestId("provider-capacity-item");
     expect(items).toHaveLength(2);
     expect(within(items[0]!).getByText("claude")).toBeTruthy();
-    expect(within(items[0]!).queryByText("claude-design")).toBeNull();
-    expect(within(items[0]!).getByLabelText("claude · Subscription · owner@example.com · Alias: claude-design")).toBeTruthy();
+    expect(within(items[0]!).queryByText("claude-alt")).toBeNull();
+    expect(within(items[0]!).getByLabelText("claude · Subscription · owner@example.com · Alias: claude-alt")).toBeTruthy();
     expect(within(items[0]!).getByLabelText("Signed in as owner@example.com")).toBeTruthy();
     expect(within(items[0]!).getByText("20%")).toBeTruthy();
     expect(within(items[0]!).getByText("35%")).toBeTruthy();

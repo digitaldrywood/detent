@@ -104,9 +104,6 @@ func (b *AgentBackend) argv(ctx context.Context, req runner.AgentTurnRequest) ([
 	if req.SupplementalTools && b.toolDirectory == "" {
 		return nil, &infrastructureError{err: errors.New("antigravity dynamic tools require RunTurnWithTools")}
 	}
-	if len(runner.AttachmentImages(req.Attachments)) > 0 {
-		return nil, errors.New("antigravity backend does not support image attachments")
-	}
 	args := []string{"--input-format", "stream-json", "--output-format", "stream-json", "--dangerously-skip-permissions", "--disable-slash-commands"}
 	if req.Model != "" {
 		args = append(args, "--model", req.Model)

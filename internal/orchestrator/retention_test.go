@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -254,5 +255,48 @@ func TestRetentionNativeScopeAndActivePaths(t *testing.T) {
 	}
 	if !slices.Contains(reaper.request.ActivePaths, activePath) {
 		t.Fatalf("ActivePaths=%v, want %q", reaper.request.ActivePaths, activePath)
+	}
+}
+
+func TestRetentionSweepsSupersededAttemptForOpenIssue(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 11, 27, 15, 0, 0, 0, time.UTC)
+	root := t.TempDir()
+	backend, err := workspace.NewLocalGit(workspace.LocalGitOptions{Root: root, SourceRoot: e2eInitSourceRepo(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	superseded := workspace.AttemptWorkspace{Organization: "org_example", Project: "prj_example", Attempt: "attempt_11111111111111111111111111111111"}
+	active := workspace.AttemptWorkspace{Organization: "org_example", Project: "prj_example", Attempt: "attempt_22222222222222222222222222222222"}
+	oldInfo, err := backend.Create(t.Context(), workspace.Issue{ProjectID: "prj_example", ID: "wi_open", Identifier: "prj_example#1", AttemptWorkspace: superseded})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldExec := filepath.Join(root, superseded.Key()+"-execution")
+	if err := os.MkdirAll(oldExec, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	activeInfo, err := backend.Create(t.Context(), workspace.Issue{ProjectID: "prj_example", ID: "wi_open", Identifier: "prj_example#1", AttemptWorkspace: active})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tracker := &scopedRetentionConnector{rateLimitConnector: &rateLimitConnector{}, org: "org_example", project: "prj_example"}
+	cfg := normalizeConfig(Config{ActiveStates: []string{"Todo", "Rework", "In Progress"}, TerminalStates: []string{"Done"}})
+	cfg.Project.ID = "prj_example"
+	o := newRateLimitTestOrchestrator(cfg, tracker)
+	o.reaper = &localRetentionReaper{LocalGit: backend}
+	state := newState(cfg)
+	state.Running["wi_open"] = Running{Issue: connector.Issue{ID: "wi_open", Identifier: "prj_example#1", State: "Rework"}, WorkspacePath: activeInfo.Path}
+
+	o.sweepRetention(t.Context(), &state, now)
+
+	if _, err := os.Stat(oldInfo.Path); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("superseded attempt workspace still exists: %v", err)
+	}
+	if _, err := os.Stat(oldExec); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("superseded execution dir still exists: %v", err)
+	}
+	if _, err := os.Stat(activeInfo.Path); err != nil {
+		t.Fatalf("active attempt workspace was removed: %v", err)
 	}
 }

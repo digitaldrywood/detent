@@ -19,41 +19,50 @@ func (l *LocalGit) removeExpiredWorkspace(ctx context.Context, root *os.Root, re
 		return false, nil
 	}
 	defer release()
-	return l.removeExpiredWorkspaceLocked(ctx, root, record, total, ownership)
+	return l.removeExpiredWorkspaceLocked(ctx, root, record.Path, false, total, ownership)
 }
 
-func (l *LocalGit) removeExpiredWorkspaceLocked(ctx context.Context, root *os.Root, record cleanupOwnershipRecord, total, ownership *RemovalTotal) (bool, error) {
+func (l *LocalGit) removeExpiredWorkspaceLocked(ctx context.Context, root *os.Root, fullPath string, attempt bool, total, ownership *RemovalTotal) (bool, error) {
 	if !takeCleanupSlot(ctx) {
 		return false, nil
 	}
-	relativePath, err := filepath.Rel(l.root, record.Path)
+	relativePath, err := filepath.Rel(l.root, fullPath)
 	if err != nil {
 		return false, err
 	}
-	size, err := retentionBytes(root, relativePath)
-	if err != nil {
+	if err := cleanupRetentionScratchVolumes(ctx, root, relativePath, fullPath); err != nil {
 		return false, err
 	}
-	if !l.isSourceWorktree(ctx, record.Path) {
-		entries, err := fs.ReadDir(root.FS(), filepath.ToSlash(relativePath))
+	if attempt && !l.isSourceWorktree(ctx, fullPath) {
+		if err := l.uses.Stop(ctx, fullPath); err != nil {
+			return false, err
+		}
+		if err := removeRetentionPath(root, relativePath, total); err != nil {
+			return false, err
+		}
+	} else {
+		size, err := retentionBytesWritable(root, relativePath)
 		if err != nil {
 			return false, err
 		}
-		if l.isGitWorkspace(ctx, record.Path) || len(entries) != 1 || entries[0].Name() != ".detent" || !entries[0].IsDir() {
-			return false, fmt.Errorf("cannot remove unmanaged workspace %s", record.Path)
+		if !l.isSourceWorktree(ctx, fullPath) {
+			entries, err := fs.ReadDir(root.FS(), filepath.ToSlash(relativePath))
+			if err != nil {
+				return false, err
+			}
+			if l.isGitWorkspace(ctx, fullPath) || len(entries) != 1 || entries[0].Name() != ".detent" || !entries[0].IsDir() {
+				return false, fmt.Errorf("cannot remove unmanaged workspace %s", fullPath)
+			}
 		}
+		if err := l.removePath(ctx, fullPath); err != nil {
+			return false, err
+		}
+		total.Count++
+		total.Bytes += size
 	}
-	if err := l.uses.CheckWorkspaceSetupRemoval(l.root, record.Path); err != nil {
-		return false, err
-	}
-	if err := l.removePath(ctx, record.Path); err != nil {
-		return false, err
-	}
-	l.uses.SetSetupFailed(record.Path, false)
-	total.Count++
-	total.Bytes += size
+	l.uses.SetSetupFailed(fullPath, false)
 	return true, errors.Join(
-		removeRetentionPath(root, cleanupOwnershipRecordRelativePath(record.Path), ownership),
-		hookproc.ClearWorkspaceSetupPending(l.root, record.Path),
+		removeRetentionPath(root, cleanupOwnershipRecordRelativePath(fullPath), ownership),
+		hookproc.ClearWorkspaceSetupPending(l.root, fullPath),
 	)
 }

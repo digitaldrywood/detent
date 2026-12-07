@@ -33,6 +33,21 @@ type ImageContent struct {
 	MIMEType string
 }
 
+func ParseDataImageURL(raw string) (ImageContent, error) {
+	rest, ok := strings.CutPrefix(raw, "data:")
+	if !ok {
+		return ImageContent{}, errors.New("unsupported image attachment encoding")
+	}
+	mimeType, data, ok := strings.Cut(rest, ";base64,")
+	if !ok || data == "" || (mimeType != "image/png" && mimeType != "image/jpeg") {
+		return ImageContent{}, errors.New("unsupported image attachment MIME type")
+	}
+	if len(data) > MaxImageResultBytes {
+		return ImageContent{}, errors.New("image attachment exceeds size limit")
+	}
+	return ImageContent{Data: data, MIMEType: mimeType}, nil
+}
+
 type Result struct {
 	Content json.RawMessage
 	Images  []ImageContent

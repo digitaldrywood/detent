@@ -1,7 +1,9 @@
 package claudecode
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -85,6 +87,12 @@ func (b *AgentBackend) runTurn(ctx context.Context, lifetime *sessiontimeout.Ses
 			}
 		}()
 		procgroup.SetEnvironment(cmd, procgroup.Environment{Variables: map[string]string{"CLAUDE_CODE_TMPDIR": req.TempDir}})
+	} else if len(runner.AttachmentImages(req.Attachments)) > 0 {
+		encoded, err := json.Marshal(userMessagePayload(req.Prompt, req.Attachments))
+		if err != nil {
+			return runner.AgentTurnResult{}, fmt.Errorf("encode claude multimodal prompt: %w", err)
+		}
+		cmd.Stdin = bytes.NewReader(append(encoded, '\n'))
 	} else {
 		cmd.Stdin = strings.NewReader(req.Prompt)
 	}
@@ -167,7 +175,7 @@ func (b *AgentBackend) runTurn(ctx context.Context, lifetime *sessiontimeout.Ses
 	if sandboxInput != nil {
 		reader, verifyErr := verifySandboxProcess(ctx, sandboxInput, stdout, sandboxSettings)
 		if verifyErr == nil {
-			verifyErr = json.NewEncoder(sandboxInput).Encode(map[string]any{"type": "user", "session_id": "", "parent_tool_use_id": nil, "message": map[string]any{"role": "user", "content": req.Prompt}})
+			verifyErr = json.NewEncoder(sandboxInput).Encode(userMessagePayload(req.Prompt, req.Attachments))
 		}
 		if err := sandboxInput.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
 			verifyErr = errors.Join(verifyErr, err)
@@ -207,6 +215,7 @@ func (b *AgentBackend) runTurn(ctx context.Context, lifetime *sessiontimeout.Ses
 	if !finalizing && req.ToolBudget.Exhausted() && !json.Valid([]byte(state.resultText)) && state.sessionID != "" && ctx.Err() == nil && (finalErr == nil || errors.Is(finalErr, runner.ErrSessionTurnLimitExceeded)) {
 		req.Resume = runner.AgentResume{SessionID: state.sessionID}
 		req.Prompt = req.ToolBudget.FinalPrompt(ctx)
+		req.Attachments = nil
 		req.MaxTurns = 1
 		lifetime.Activity()
 		return b.runTurn(ctx, lifetime, req, onUpdate, true)
@@ -237,7 +246,7 @@ func (b *AgentBackend) command(ctx context.Context, req runner.AgentTurnRequest)
 }
 
 func (b *AgentBackend) commandWithIsolation(ctx context.Context, req runner.AgentTurnRequest) (*exec.Cmd, map[string]any, error) {
-	return b.commandWithStreamInput(ctx, req, false)
+	return b.commandWithStreamInput(ctx, req, len(runner.AttachmentImages(req.Attachments)) > 0)
 }
 
 func (b *AgentBackend) commandWithStreamInput(ctx context.Context, req runner.AgentTurnRequest, streamInput bool) (*exec.Cmd, map[string]any, error) {
@@ -585,6 +594,26 @@ func emitUpdate(onUpdate runner.AgentUpdateHandler, update runner.AgentUpdate) e
 		return fmt.Errorf("%w: %w", ErrUpdateRejected, err)
 	}
 	return nil
+}
+
+func userMessagePayload(prompt string, attachments []runner.AgentAttachment) map[string]any {
+	images := runner.AttachmentImages(attachments)
+	if len(images) == 0 {
+		return map[string]any{"type": "user", "session_id": "", "parent_tool_use_id": nil, "message": map[string]any{"role": "user", "content": prompt}}
+	}
+	content := make([]map[string]any, 0, 1+len(images))
+	content = append(content, map[string]any{"type": "text", "text": prompt})
+	for _, image := range images {
+		content = append(content, map[string]any{
+			"type": "image",
+			"source": map[string]any{
+				"type":       "base64",
+				"media_type": image.MIME,
+				"data":       base64.StdEncoding.EncodeToString(image.Content),
+			},
+		})
+	}
+	return map[string]any{"type": "user", "session_id": "", "parent_tool_use_id": nil, "message": map[string]any{"role": "user", "content": content}}
 }
 
 func nonEmptyStrings(values []string) []string {
