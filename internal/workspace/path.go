@@ -3,94 +3,17 @@ package workspace
 import (
 	"context"
 	"errors"
-	"fmt"
-	"log/slog"
 	"os"
 	"path/filepath"
-	"runtime"
-	"strings"
-	"sync"
-	"syscall"
 
 	"github.com/digitaldrywood/detent/internal/toolcache"
 	"github.com/digitaldrywood/detent/internal/workspace/internal/workpath"
+	"github.com/digitaldrywood/detent/internal/workspace/scratch"
 )
 
-type pathLeaseRegistry struct {
-	mu       sync.Mutex
-	holders  map[string]int
-	cleaning map[string]chan struct{}
-	onWait   func(string)
-}
+type pathLeaseRegistry = scratch.LeaseRegistry
 
-func (r *pathLeaseRegistry) Use(ctx context.Context, path string) (func(), error) {
-	clean := filepath.Clean(path)
-	for {
-		r.mu.Lock()
-		ch := r.cleaning[clean]
-		if ch == nil {
-			if r.holders == nil {
-				r.holders = make(map[string]int)
-			}
-			r.holders[clean]++
-			r.mu.Unlock()
-			var once sync.Once
-			return func() {
-				once.Do(func() {
-					r.mu.Lock()
-					if r.holders[clean] <= 1 {
-						delete(r.holders, clean)
-					} else {
-						r.holders[clean]--
-					}
-					r.mu.Unlock()
-				})
-			}, nil
-		}
-		onWait := r.onWait
-		r.mu.Unlock()
-		if onWait != nil {
-			onWait(clean)
-		}
-		select {
-		case <-ch:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
-}
-
-func (r *pathLeaseRegistry) Held(path string) bool {
-	clean := filepath.Clean(path)
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.holders[clean] > 0
-}
-
-func (r *pathLeaseRegistry) TryCleanup(path string) (func(), bool) {
-	clean := filepath.Clean(path)
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.holders[clean] > 0 || r.cleaning[clean] != nil {
-		return nil, false
-	}
-	if r.cleaning == nil {
-		r.cleaning = make(map[string]chan struct{})
-	}
-	ch := make(chan struct{})
-	r.cleaning[clean] = ch
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			r.mu.Lock()
-			delete(r.cleaning, clean)
-			close(ch)
-			r.mu.Unlock()
-		})
-	}, true
-}
-
-var executionUses pathLeaseRegistry
+var executionUses = &scratch.ExecutionUses
 
 const workerScratchBaseName = workpath.WorkerScratchBaseName
 
@@ -199,88 +122,19 @@ func (a AttemptWorkspace) RetireReleasedScratchBatch(ctx context.Context, root s
 }
 
 func (a AttemptWorkspace) retireReleasedScratch(ctx context.Context, root string, reclaimer *toolcache.ReleasedScratchReclaimer) (bool, error) {
-	if !filepath.IsAbs(root) {
-		return false, errors.New("released execution scratch requires an absolute root")
-	}
-	root, err := canonicalExistingPath(root)
-	if errors.Is(err, os.ErrNotExist) {
-		return true, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	path, err := a.executionScratch(root)
-	if err != nil {
-		return false, err
-	}
-	release, ok := executionUses.TryCleanup(path)
-	if !ok {
-		return false, nil
-	}
-	defer release()
-	info, err := os.Lstat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return true, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	if !info.IsDir() {
-		return false, errors.New("released execution scratch must be a directory")
-	}
-	pids, err := scanOwnedWorkspaceProcessIDs(ctx, path, workspaceProcessIDs)
-	if err != nil || len(pids) != 0 {
-		return false, err
-	}
-	if reclaimer != nil {
-		path, err = validateWorkspacePath(root, path)
-		if err != nil {
-			return false, err
-		}
-		if err := detachScratchVolumes(ctx, path); err != nil {
-			return false, err
-		}
-		if done, err := reclaimer.Reclaim(ctx, path); err != nil || !done {
-			return false, err
-		}
-		err = os.Remove(path)
-	} else {
-		err = removeReleasedScratch(ctx, root, path)
-	}
-	if err == nil || errors.Is(err, os.ErrNotExist) {
-		return true, nil
-	}
-	if runtime.GOOS != "darwin" || !errors.Is(err, syscall.ENOTEMPTY) {
-		return false, err
-	}
-	if err := quarantineReleasedScratch(root, filepath.Base(path), info); err != nil {
-		return false, fmt.Errorf("quarantine released scratch: %w", err)
-	}
-	slog.WarnContext(ctx, "released execution scratch quarantined", "attempt_id", a.Attempt)
-	return true, nil
-}
-
-func quarantineReleasedScratch(root, name string, expected os.FileInfo) (err error) {
-	directory, err := os.OpenRoot(root)
-	if err != nil {
-		return err
-	}
-	defer func() { err = errors.Join(err, directory.Close()) }()
-	current, err := directory.Lstat(name)
-	if err != nil {
-		return err
-	}
-	if !os.SameFile(expected, current) {
-		return errors.New("released scratch directory changed")
-	}
-	target := strings.TrimSuffix(name, "-execution") + retiredExecutionScratchSuffix
-	if _, err := directory.Lstat(target); !errors.Is(err, os.ErrNotExist) {
-		if err != nil {
-			return err
-		}
-		return os.ErrExist
-	}
-	return directory.Rename(name, target)
+	return scratch.RetireReleased(ctx, scratch.RetireOptions{
+		Root:                 root,
+		AttemptID:            a.Attempt,
+		ExecutionScratchPath: a.executionScratch,
+		Canonicalize:         canonicalExistingPath,
+		ValidatePath:         validateWorkspacePath,
+		ScanProcesses: func(ctx context.Context, path string) ([]int, error) {
+			return scanOwnedWorkspaceProcessIDs(ctx, path, workspaceProcessIDs)
+		},
+		Reclaimer:      reclaimer,
+		Remediation:    workspaceRemovalRemediation,
+		ReclaimTimeout: failedWorkspacePreservationTimeout,
+	})
 }
 
 func (a AttemptWorkspace) executionScratch(root string) (string, error) {

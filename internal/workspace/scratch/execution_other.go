@@ -1,13 +1,13 @@
 //go:build !unix
 
-package workspace
+package scratch
 
 import "github.com/digitaldrywood/detent/internal/isolation"
 
-func PrepareExecutionScratchRoot() (string, error) {
+func PrepareExecutionRoot(func(string) (string, error)) (string, error) {
 	return "", isolation.ErrSandboxUnavailable
 }
 
-func ExistingExecutionScratchRoot() (string, error) {
+func ExistingExecutionRoot(func(string) (string, error)) (string, error) {
 	return "", isolation.ErrSandboxUnavailable
 }

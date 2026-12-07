@@ -1,6 +1,6 @@
 //go:build unix
 
-package workspace
+package scratch
 
 import (
 	"errors"
@@ -12,20 +12,20 @@ import (
 	"github.com/digitaldrywood/detent/internal/toolcache"
 )
 
-func PrepareExecutionScratchRoot() (string, error) {
-	return executionScratchRoot(true)
+func PrepareExecutionRoot(canonicalize func(string) (string, error)) (string, error) {
+	return executionScratchRoot(true, canonicalize)
 }
 
-func ExistingExecutionScratchRoot() (string, error) {
-	return executionScratchRoot(false)
+func ExistingExecutionRoot(canonicalize func(string) (string, error)) (string, error) {
+	return executionScratchRoot(false, canonicalize)
 }
 
-func executionScratchRoot(create bool) (string, error) {
+func executionScratchRoot(create bool, canonicalize func(string) (string, error)) (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", fmt.Errorf("resolve runner home: %w", err)
 	}
-	home, err = canonicalExistingPath(home)
+	home, err = canonicalize(home)
 	if err != nil {
 		return "", fmt.Errorf("resolve runner home path: %w", err)
 	}

@@ -1111,20 +1111,16 @@ func TestAttemptWorkspaceRetention(t *testing.T) {
 		proceed := make(chan struct{})
 		sessionWaiting := make(chan struct{}, 1)
 		targetPath := filepath.Clean(info.Path)
-		openSessions.mu.Lock()
-		openSessions.onWait = func(path string) {
+		openSessions.SetOnWait(func(path string) {
 			if path == targetPath {
 				select {
 				case sessionWaiting <- struct{}{}:
 				default:
 				}
 			}
-		}
-		openSessions.mu.Unlock()
+		})
 		t.Cleanup(func() {
-			openSessions.mu.Lock()
-			openSessions.onWait = nil
-			openSessions.mu.Unlock()
+			openSessions.SetOnWait(nil)
 			select {
 			case <-proceed:
 			default:

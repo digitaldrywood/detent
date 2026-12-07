@@ -1,4 +1,4 @@
-package workspace
+package scratch
 
 import (
 	"context"
@@ -13,15 +13,15 @@ import (
 	"github.com/digitaldrywood/detent/internal/toolcache"
 )
 
-const retiredExecutionScratchSuffix = "-execution-retired"
+const RetiredExecutionSuffix = "-execution-retired"
 
-type RetiredScratchReclaimer struct {
+type RetiredReclaimer struct {
 	entries *os.File
 	current string
 	scan    toolcache.ReleasedScratchReclaimer
 }
 
-func (r *RetiredScratchReclaimer) Reclaim(ctx context.Context, root string) error {
+func (r *RetiredReclaimer) Reclaim(ctx context.Context, root string, scanProcesses func(context.Context, string) ([]int, error)) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -62,7 +62,7 @@ func (r *RetiredScratchReclaimer) Reclaim(ctx context.Context, root string) erro
 		}
 	}
 	path := filepath.Join(root, r.current)
-	release, ok := executionUses.TryCleanup(path)
+	release, ok := ExecutionUses.TryCleanup(path)
 	if !ok {
 		return r.next()
 	}
@@ -74,7 +74,7 @@ func (r *RetiredScratchReclaimer) Reclaim(ctx context.Context, root string) erro
 	if err != nil {
 		return errors.Join(err, r.next())
 	}
-	pids, err := scanOwnedWorkspaceProcessIDs(ctx, path, workspaceProcessIDs)
+	pids, err := scanProcesses(ctx, path)
 	if err != nil || len(pids) != 0 {
 		return errors.Join(err, r.next())
 	}
@@ -99,12 +99,12 @@ func (r *RetiredScratchReclaimer) Reclaim(ctx context.Context, root string) erro
 	return errors.Join(err, r.next())
 }
 
-func (r *RetiredScratchReclaimer) next() error {
+func (r *RetiredReclaimer) next() error {
 	r.current = ""
 	return r.scan.Close()
 }
 
-func (r *RetiredScratchReclaimer) Close() error {
+func (r *RetiredReclaimer) Close() error {
 	err := r.next()
 	if r.entries != nil {
 		err = errors.Join(err, r.entries.Close())
@@ -118,7 +118,7 @@ func retiredScratchName(name string) bool {
 	if !ok {
 		return false
 	}
-	key, ok = strings.CutSuffix(key, retiredExecutionScratchSuffix)
+	key, ok = strings.CutSuffix(key, RetiredExecutionSuffix)
 	if !ok {
 		return false
 	}

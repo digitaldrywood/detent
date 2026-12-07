@@ -110,29 +110,26 @@ func (l *LocalGit) prepareRework(ctx context.Context, info Info, issue Issue, op
 		return MergePrepareResult{}, err
 	}
 	if paused {
+		if err := recordWorktreeReworkBase(ctx, info.Path, opts.TargetBranch, targetBranch, base); err != nil {
+			return MergePrepareResult{}, err
+		}
 		conflicts, cErr := reworkConflictPaths(ctx, info.Path)
 		if cErr != nil {
 			return MergePrepareResult{}, cErr
 		}
-		var result MergePrepareResult
 		if len(conflicts) != 0 {
-			result = MergePrepareResult{
+			return MergePrepareResult{
 				Status:        MergePrepareStatusConflict,
 				BaseSHA:       base,
 				ConflictPaths: conflicts,
 				Message:       "Resolve the rebase conflicts and complete or abort the rebase: " + strings.Join(conflicts, ", "),
-			}
-		} else {
-			result = MergePrepareResult{
-				Status:  MergePrepareStatusDirty,
-				BaseSHA: base,
-				Message: "A rebase is in progress in this worktree. Complete or abort the rebase before finishing.",
-			}
+			}, nil
 		}
-		if err := recordWorktreeReworkBase(ctx, info.Path, opts.TargetBranch, targetBranch, base); err != nil {
-			return result, err
-		}
-		return result, nil
+		return MergePrepareResult{
+			Status:  MergePrepareStatusDirty,
+			BaseSHA: base,
+			Message: "A rebase is in progress in this worktree. Complete or abort the rebase before finishing.",
+		}, nil
 	}
 	dirty, err := reworkWorktreeDirty(ctx, info.Path)
 	if err != nil {

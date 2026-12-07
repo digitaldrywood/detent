@@ -15,7 +15,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -33,6 +32,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
 	"github.com/digitaldrywood/detent/internal/workspace/phasegit"
+	"github.com/digitaldrywood/detent/internal/workspace/scratch"
 )
 
 const (
@@ -342,11 +342,7 @@ func (e *HookError) Is(target error) bool {
 	return target == ErrHookFailed
 }
 
-type workspaceRemovalError struct {
-	path        string
-	remediation string
-	err         error
-}
+type workspaceRemovalError = scratch.RemovalError
 
 type worktreeCreationError struct {
 	err error
@@ -370,22 +366,6 @@ func (e *worktreeCreationError) Error() string {
 
 func (e *worktreeCreationError) Unwrap() error {
 	return e.err
-}
-
-func (e *workspaceRemovalError) Error() string {
-	return fmt.Sprintf("remove workspace path %q: %v; remediation: %s", e.path, e.err, e.remediation)
-}
-
-func (e *workspaceRemovalError) Unwrap() error {
-	return e.err
-}
-
-func (e *workspaceRemovalError) WorkspacePath() string {
-	return e.path
-}
-
-func (e *workspaceRemovalError) Remediation() string {
-	return e.remediation
 }
 
 func IsMissingWorkspaceError(err error) bool {
@@ -1978,7 +1958,7 @@ func (l *LocalGit) removePath(ctx context.Context, path string) error {
 			return fmt.Errorf("refusing to remove unregistered workspace without Detent ownership evidence: %s", path)
 		}
 		if err := l.removeOwnedPath(l.root, path); err != nil {
-			return &workspaceRemovalError{path: path, remediation: workspaceRemovalRemediation, err: err}
+			return &workspaceRemovalError{Path: path, RemediationText: workspaceRemovalRemediation, Err: err}
 		}
 		return nil
 	}
@@ -1989,7 +1969,7 @@ func (l *LocalGit) removePath(ctx context.Context, path string) error {
 			return fmt.Errorf("refusing to remove residual workspace without pre-removal source ownership: %s", path)
 		}
 		if err := l.removeOwnedPath(l.root, path); err != nil {
-			return &workspaceRemovalError{path: path, remediation: workspaceRemovalRemediation, err: err}
+			return &workspaceRemovalError{Path: path, RemediationText: workspaceRemovalRemediation, Err: err}
 		}
 	}
 	return nil
@@ -2001,68 +1981,40 @@ func (l *LocalGit) retrySourceWorktreeRemoveAfterPermissionRemediation(ctx conte
 	path, chmodErr := remediateWorkspacePathPermissions(l.root, path)
 	if chmodErr != nil {
 		return &workspaceRemovalError{
-			path:        path,
-			remediation: workspaceRemovalRemediation,
-			err:         errors.Join(removeErr, fmt.Errorf("remediate workspace permissions: %w", chmodErr)),
+			Path:            path,
+			RemediationText: workspaceRemovalRemediation,
+			Err:             errors.Join(removeErr, fmt.Errorf("remediate workspace permissions: %w", chmodErr)),
 		}
 	}
 	if !l.isSourceWorktree(ctx, path) {
 		if retryErr := l.removeOwnedPath(l.root, path); retryErr != nil {
 			return &workspaceRemovalError{
-				path:        path,
-				remediation: workspaceRemovalRemediation,
-				err:         errors.Join(removeErr, retryErr),
+				Path:            path,
+				RemediationText: workspaceRemovalRemediation,
+				Err:             errors.Join(removeErr, retryErr),
 			}
 		}
 		return nil
 	}
 	if _, retryErr := l.runGit(ctx, "worktree", "remove", "--force", path); retryErr != nil {
 		return &workspaceRemovalError{
-			path:        path,
-			remediation: workspaceRemovalRemediation,
-			err:         retryErr,
+			Path:            path,
+			RemediationText: workspaceRemovalRemediation,
+			Err:             retryErr,
 		}
 	}
 	if exists, _, retryErr := pathExists(path); retryErr != nil {
-		return &workspaceRemovalError{path: path, remediation: workspaceRemovalRemediation, err: retryErr}
+		return &workspaceRemovalError{Path: path, RemediationText: workspaceRemovalRemediation, Err: retryErr}
 	} else if exists {
 		if retryErr := l.removeOwnedPath(l.root, path); retryErr != nil {
-			return &workspaceRemovalError{path: path, remediation: workspaceRemovalRemediation, err: retryErr}
+			return &workspaceRemovalError{Path: path, RemediationText: workspaceRemovalRemediation, Err: retryErr}
 		}
 	}
 	return nil
 }
 
 func removeWorkspacePath(root string, path string) error {
-	path, err := validateWorkspacePath(root, path)
-	if err != nil {
-		return err
-	}
-	if err := os.RemoveAll(path); err != nil {
-		if !errors.Is(err, fs.ErrPermission) {
-			return err
-		}
-		if chmodErr := makeWorkspaceTreeRemovable(path); chmodErr != nil {
-			return &workspaceRemovalError{
-				path:        path,
-				remediation: workspaceRemovalRemediation,
-				err:         errors.Join(err, fmt.Errorf("remediate workspace permissions: %w", chmodErr)),
-			}
-		}
-		if retryErr := os.RemoveAll(path); retryErr != nil {
-			return &workspaceRemovalError{
-				path:        path,
-				remediation: workspaceRemovalRemediation,
-				err:         retryErr,
-			}
-		}
-	}
-	if exists, _, err := pathExists(path); err != nil {
-		return err
-	} else if exists {
-		return fmt.Errorf("workspace path still exists after removal: %s", path)
-	}
-	return nil
+	return scratch.RemovePath(root, path, validateWorkspacePath, workspaceRemovalRemediation)
 }
 
 func PrepareWorkerScratch(ctx context.Context, workspacePath string) (scratchPath string, err error) {
@@ -2184,29 +2136,7 @@ func CleanupOwnedPath(ctx context.Context, root, path string) error {
 }
 
 func removeReleasedScratch(ctx context.Context, root, path string) error {
-	if runtime.GOOS == "darwin" {
-		checked, err := validateWorkspacePath(root, path)
-		if err != nil {
-			return err
-		}
-		if err := detachScratchVolumes(ctx, checked); err != nil {
-			return err
-		}
-	}
-	err := removeWorkspacePath(root, path)
-	if !errors.Is(err, fs.ErrPermission) || runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
-		return err
-	}
-	path, checkErr := validateWorkspacePath(root, path)
-	if checkErr != nil {
-		return errors.Join(err, checkErr)
-	}
-	ctx, cancel := context.WithTimeout(ctx, failedWorkspacePreservationTimeout)
-	defer cancel()
-	if reclaimErr := toolcache.ReclaimReleasedScratch(ctx, path); reclaimErr != nil {
-		return errors.Join(err, reclaimErr)
-	}
-	return removeWorkspacePath(root, path)
+	return scratch.RemoveReleased(ctx, root, path, validateWorkspacePath, canonicalExistingPath, workspaceRemovalRemediation, failedWorkspacePreservationTimeout)
 }
 
 func ReapWorkerArtifactPathProcesses(ctx context.Context, root string, path string, grace time.Duration) (int, error) {
@@ -2254,36 +2184,7 @@ func ReapWorkerArtifactProcesses(ctx context.Context, root string, path string, 
 }
 
 func remediateWorkspacePathPermissions(root string, path string) (string, error) {
-	validated, err := validateWorkspacePath(root, path)
-	if err != nil {
-		return path, err
-	}
-	return validated, makeWorkspaceTreeRemovable(validated)
-}
-
-func makeWorkspaceTreeRemovable(path string) error {
-	return filepath.WalkDir(path, func(path string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if entry.Type()&os.ModeSymlink != 0 {
-			return nil
-		}
-		info, err := entry.Info()
-		if err != nil {
-			return fmt.Errorf("inspect %s: %w", path, err)
-		}
-		mode := info.Mode().Perm()
-		if entry.IsDir() {
-			mode |= 0o700
-		} else {
-			mode |= 0o600
-		}
-		if err := os.Chmod(path, mode); err != nil { // #nosec G122 -- the path is confined by validateWorkspacePath and symlinks are skipped before chmod.
-			return fmt.Errorf("chmod %s: %w", path, err)
-		}
-		return nil
-	})
+	return scratch.RemediatePermissions(root, path, validateWorkspacePath)
 }
 
 func (l *LocalGit) runHook(ctx context.Context, name string, command string, info Info, issue Issue) error {

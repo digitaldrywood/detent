@@ -1,4 +1,4 @@
-package workspace
+package scratch
 
 import (
 	"bytes"
@@ -23,16 +23,16 @@ import (
 	"github.com/digitaldrywood/detent/internal/toolcache"
 )
 
-const scratchVolumeImage = ".detent-scratch.dmg"
-const scratchVolumeMount = "v"
-const scratchVolumeBytes = 4 << 30
+const VolumeImage = ".detent-scratch.dmg"
+const VolumeMount = "v"
+const VolumeBytes = 4 << 30
 
-func PrepareIsolatedScratchVolume(ctx context.Context, root, scratch string) (string, error) {
-	return prepareIsolatedScratchVolume(ctx, root, scratch, scratchVolumeBytes)
+func PrepareIsolatedVolume(ctx context.Context, root, scratch string, validatePath func(root, path string) (string, error), canonicalize func(string) (string, error)) (string, error) {
+	return PrepareIsolatedVolumeSized(ctx, root, scratch, VolumeBytes, validatePath, canonicalize)
 }
 
-func prepareIsolatedScratchVolume(ctx context.Context, root, scratch string, size uint64) (_ string, err error) {
-	scratch, err = validateWorkspacePath(root, scratch)
+func PrepareIsolatedVolumeSized(ctx context.Context, root, scratch string, size uint64, validatePath func(root, path string) (string, error), canonicalize func(string) (string, error)) (_ string, err error) {
+	scratch, err = validatePath(root, scratch)
 	if err != nil {
 		return "", err
 	}
@@ -42,7 +42,7 @@ func prepareIsolatedScratchVolume(ctx context.Context, root, scratch string, siz
 		}
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
-		err = errors.Join(err, CleanupScratchVolumes(cleanupCtx, scratch))
+		err = errors.Join(err, CleanupVolumes(cleanupCtx, scratch, canonicalize))
 	}()
 	lockFD, err := unix.Open(filepath.Join(root, ".detent-volume-allocation"), unix.O_CREAT|unix.O_RDWR|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0o600)
 	if err != nil {
@@ -66,14 +66,14 @@ func prepareIsolatedScratchVolume(ctx context.Context, root, scratch string, siz
 	if err != nil {
 		return "", err
 	}
-	mount := filepath.Join(scratch, scratchVolumeMount)
+	mount := filepath.Join(scratch, VolumeMount)
 	if err := os.Mkdir(mount, 0o700); err != nil {
 		return "", fmt.Errorf("prepare scratch volume mountpoint: %w", err)
 	}
 	attachCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 45*time.Second)
 	defer cancel()
 	if _, err := scratchImageCommand(attachCtx, nil, "attach", "-quiet", "-nobrowse", "-noautoopen", "-noautofsck",
-		"-mount", "required", "-mountpoint", mount, filepath.Join(scratch, scratchVolumeImage)); err != nil {
+		"-mount", "required", "-mountpoint", mount, filepath.Join(scratch, VolumeImage)); err != nil {
 		return "", fmt.Errorf("mount validation scratch volume: %w", err)
 	}
 	if err := ctx.Err(); err != nil {
@@ -106,7 +106,7 @@ func lockScratchAllocation(ctx context.Context, fd int) error {
 
 func allocateScratchVolume(ctx context.Context, scratch string, size uint64) error {
 	const sectorBytes = 512
-	if size == 0 || size%sectorBytes != 0 || size > scratchVolumeBytes {
+	if size == 0 || size%sectorBytes != 0 || size > VolumeBytes {
 		return errors.New("invalid scratch volume size")
 	}
 	free, err := toolcache.FreeBytes(scratch)
@@ -121,7 +121,7 @@ func allocateScratchVolume(ctx context.Context, scratch string, size uint64) err
 	if free < reserve || (free-reserve)/2 < size {
 		return errors.New("insufficient storage above the runner reserve for a scratch volume")
 	}
-	image := filepath.Join(scratch, scratchVolumeImage)
+	image := filepath.Join(scratch, VolumeImage)
 	if _, err := scratchImageCommand(ctx, nil, "create", "-quiet", "-sectors", strconv.FormatUint(size/sectorBytes, 10),
 		"-type", "UDIF", "-fs", "Case-sensitive APFS", "-nospotlight", "-volname", "Detent Scratch", image); err != nil {
 		return fmt.Errorf("allocate validation scratch volume: %w", err)
@@ -137,11 +137,11 @@ func allocateScratchVolume(ctx context.Context, scratch string, size uint64) err
 	return nil
 }
 
-func CleanupScratchVolumes(ctx context.Context, root string) (err error) {
+func CleanupVolumes(ctx context.Context, root string, canonicalize func(string) (string, error)) (err error) {
 	if strings.TrimSpace(root) == "" {
 		return nil
 	}
-	root, err = canonicalExistingPath(root)
+	root, err = canonicalize(root)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -149,7 +149,7 @@ func CleanupScratchVolumes(ctx context.Context, root string) (err error) {
 		return err
 	}
 	failed := make(map[string]struct{})
-	cleanupErr := detachScratchVolumesWithFailures(ctx, root, failed)
+	cleanupErr := detachScratchVolumesWithFailures(ctx, root, canonicalize, failed)
 	if cleanupErr != nil && len(failed) == 0 {
 		return cleanupErr
 	}
@@ -168,7 +168,7 @@ func CleanupScratchVolumes(ctx context.Context, root string) (err error) {
 		if walkErr != nil {
 			return walkErr
 		}
-		if entry.IsDir() || entry.Name() != scratchVolumeImage {
+		if entry.IsDir() || entry.Name() != VolumeImage {
 			return nil
 		}
 		if _, skip := failed[filepath.Join(root, filepath.FromSlash(rel))]; skip {
@@ -188,7 +188,7 @@ func CleanupScratchVolumes(ctx context.Context, root string) (err error) {
 		if removeErr := dir.Remove(rel); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
 			cleanupErr = errors.Join(cleanupErr, removeErr)
 		}
-		mount := path.Join(path.Dir(rel), scratchVolumeMount)
+		mount := path.Join(path.Dir(rel), VolumeMount)
 		if removeErr := dir.Remove(mount); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) && !errors.Is(removeErr, syscall.ENOTEMPTY) {
 			cleanupErr = errors.Join(cleanupErr, removeErr)
 		}
@@ -197,19 +197,19 @@ func CleanupScratchVolumes(ctx context.Context, root string) (err error) {
 	return errors.Join(cleanupErr, walkErr)
 }
 
-func detachScratchVolumes(ctx context.Context, root string) error {
-	return detachScratchVolumesWithFailures(ctx, root, nil)
+func DetachVolumes(ctx context.Context, root string, canonicalize func(string) (string, error)) error {
+	return detachScratchVolumesWithFailures(ctx, root, canonicalize, nil)
 }
 
-func detachScratchVolumesWithFailures(ctx context.Context, root string, failed map[string]struct{}) error {
-	root, err := canonicalExistingPath(root)
+func detachScratchVolumesWithFailures(ctx context.Context, root string, canonicalize func(string) (string, error), failed map[string]struct{}) error {
+	root, err := canonicalize(root)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	inspect, err := hasScratchVolume(root)
+	inspect, err := HasVolume(root)
 	if err != nil || !inspect {
 		return err
 	}
@@ -240,7 +240,7 @@ func detachScratchVolumesWithFailures(ctx context.Context, root string, failed m
 	}
 	var detachErrors error
 	for _, image := range result.Images {
-		if filepath.Base(image.Path) != scratchVolumeImage || !pathWithin(root, image.Path) {
+		if filepath.Base(image.Path) != VolumeImage || !pathWithin(root, image.Path) {
 			continue
 		}
 		parent := filepath.Dir(image.Path)
@@ -263,7 +263,7 @@ func detachScratchVolumesWithFailures(ctx context.Context, root string, failed m
 		}
 		outsideMount := false
 		for _, entity := range image.Entities {
-			if entity.Mount != "" && entity.Mount != filepath.Join(parent, scratchVolumeMount) {
+			if entity.Mount != "" && entity.Mount != filepath.Join(parent, VolumeMount) {
 				markFailed(image.Path)
 				detachErrors = errors.Join(detachErrors, errors.New("attached scratch image mounted outside its owned directory"))
 				outsideMount = true
@@ -291,8 +291,8 @@ func detachScratchVolumesWithFailures(ctx context.Context, root string, failed m
 	return detachErrors
 }
 
-func hasScratchVolume(root string) (bool, error) {
-	if _, err := os.Lstat(filepath.Join(root, scratchVolumeImage)); !errors.Is(err, os.ErrNotExist) {
+func HasVolume(root string) (bool, error) {
+	if _, err := os.Lstat(filepath.Join(root, VolumeImage)); !errors.Is(err, os.ErrNotExist) {
 		return err == nil, err
 	}
 	if strings.HasSuffix(filepath.Base(root), "-execution") {
@@ -314,12 +314,20 @@ func hasScratchVolume(root string) (bool, error) {
 		return true, nil
 	}
 	for _, mount := range mounts[:listed] {
-		path := unix.ByteSliceToString(mount.Mntonname[:])
-		if filepath.Base(path) == scratchVolumeMount && pathWithin(root, path) {
+		mountPath := unix.ByteSliceToString(mount.Mntonname[:])
+		if filepath.Base(mountPath) == VolumeMount && pathWithin(root, mountPath) {
 			return true, nil
 		}
 	}
 	return false, nil
+}
+
+func pathWithin(root, target string) bool {
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel))
 }
 
 func validScratchDisk(device string) bool {
