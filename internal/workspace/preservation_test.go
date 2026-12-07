@@ -73,14 +73,9 @@ func TestLocalGitCleanupChecksEveryWorkspace(t *testing.T) {
 					}
 				}
 				result, err := backend.CleanupIssue(t.Context(), issue)
-				preserved := work == "tracked" || work == "staged" || work == "untracked" || work == "broken"
-				if !preserved {
-					wantWorktrees := 1
-					if work == "missing" {
-						wantWorktrees = 0
-					}
-					if err != nil || result.Worktrees != wantWorktrees || result.Branches != 1 {
-						t.Fatalf("cleanup = %+v, %v; want removed workspace (%d) and branch", result, err, wantWorktrees)
+				if work == "clean" {
+					if err != nil || result.Worktrees != 1 || result.Branches != 1 {
+						t.Fatalf("cleanup = %+v, %v; want removed workspace and branch", result, err)
 					}
 					return
 				}
@@ -117,10 +112,16 @@ func TestLocalGitCleanupRecordedLanding(t *testing.T) {
 		wantPreserved bool
 	}{
 		{name: "verified merged PR", method: "squash", terminal: true, verifiedPR: true},
+		{name: "mismatched PR head", method: "squash", terminal: true, verifiedPR: true, wrongHead: true, wantPreserved: true},
+		{name: "verified PR later commit", method: "squash", terminal: true, verifiedPR: true, extraCommit: true, wantPreserved: true},
 		{name: "verified PR dirty", method: "squash", terminal: true, verifiedPR: true, dirty: true, wantPreserved: true},
+		{name: "active PR proof", method: "squash", verifiedPR: true, wantPreserved: true},
 		{name: "squash landed", method: "squash", terminal: true, recorded: true},
 		{name: "merge landed", method: "merge", terminal: true, recorded: true},
 		{name: "fast-forward landed", method: "fast-forward", terminal: true, recorded: true},
+		{name: "nonterminal squash", method: "squash", recorded: true, wantPreserved: true},
+		{name: "terminal without landing", method: "squash", terminal: true, wantPreserved: true},
+		{name: "work after landing", method: "squash", terminal: true, recorded: true, extraCommit: true, wantPreserved: true},
 		{name: "uncommitted work after landing", method: "squash", terminal: true, recorded: true, dirty: true, wantPreserved: true},
 	}
 	for _, tt := range tests {
@@ -246,7 +247,7 @@ func TestLocalGitPreservesRevokedWorkAcrossCleanupAndRestart(t *testing.T) {
 				t.Fatal(err)
 			}
 			_, cleanupErr := backend.CleanupIssue(t.Context(), issue)
-			if kind == "tracked" || kind == "staged" || kind == "untracked" {
+			if kind != "pushed" {
 				if !errors.Is(cleanupErr, ErrWorkspacePreserved) {
 					t.Fatalf("cleanup error = %v, want retained workspace", cleanupErr)
 				}
@@ -268,8 +269,13 @@ func TestLocalGitPreservesRevokedWorkAcrossCleanupAndRestart(t *testing.T) {
 				if err != nil || resumed.Path != info.Path || resumed.Created {
 					t.Fatalf("resumed workspace = %#v, error = %v", resumed, err)
 				}
-				runGit(t, info.Path, "add", name)
-				runGit(t, info.Path, "commit", "-m", "publish recovered implementation")
+				if kind != "unpushed" && kind != "local only" {
+					runGit(t, info.Path, "add", name)
+					runGit(t, info.Path, "commit", "-m", "publish recovered implementation")
+				}
+				if kind == "local only" {
+					runGit(t, source, "remote", "add", "origin", remote)
+				}
 				runGit(t, info.Path, "push", "-u", "origin", info.Branch)
 				_, cleanupErr = backend.CleanupIssue(t.Context(), issue)
 			}

@@ -118,6 +118,22 @@ func (l *LocalGit) checkWorkspaceCleanup(ctx context.Context, info Info, issue I
 	if changed {
 		return fmt.Errorf("%w at %s: uncommitted files remain", ErrWorkspacePreserved, info.Path)
 	}
+	if deliveredCleanupHead(issue) != "" {
+		head, err := runGitAt(ctx, info.Path, "rev-parse", "HEAD")
+		if err != nil {
+			return fmt.Errorf("%w at %s: inspect landed workspace head: %w", ErrWorkspacePreserved, info.Path, err)
+		}
+		if strings.TrimSpace(head) == deliveredCleanupHead(issue) {
+			return nil
+		}
+	}
+	unpushed, err := retainedGitCommitCount(ctx, info.Path, "HEAD")
+	if err != nil {
+		return fmt.Errorf("%w at %s: %w", ErrWorkspacePreserved, info.Path, err)
+	}
+	if unpushed > 0 {
+		return fmt.Errorf("%w at %s: unpushed commits remain", ErrWorkspacePreserved, info.Path)
+	}
 	return nil
 }
 
@@ -190,6 +206,22 @@ func (l *LocalGit) checkCleanupBranch(ctx context.Context, branch string, sessio
 			return fmt.Errorf("%w: workspace session branch %s contains commits held by no other ref", ErrWorkspacePreserved, branch)
 		}
 		return nil
+	}
+	if deliveredCleanupHead(issue) != "" {
+		head, err := l.runGit(ctx, "rev-parse", "refs/heads/"+branch)
+		if err != nil {
+			return fmt.Errorf("inspect landed cleanup branch: %w", err)
+		}
+		if strings.TrimSpace(head) == deliveredCleanupHead(issue) {
+			return nil
+		}
+	}
+	count, err := retainedGitCommitCount(ctx, l.sourceRoot, "refs/heads/"+branch)
+	if err != nil {
+		return fmt.Errorf("inspect cleanup branch: %w", err)
+	}
+	if count != 0 {
+		return fmt.Errorf("%w: branch %s contains commits absent from remote refs", ErrWorkspacePreserved, branch)
 	}
 	return nil
 }

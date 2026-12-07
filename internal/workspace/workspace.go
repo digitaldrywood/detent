@@ -1775,6 +1775,74 @@ func (l *LocalGit) removeWorktreeForce(ctx context.Context, path string) error {
 	if err != nil {
 		return err
 	}
+	release, ok := l.acquireAttemptScopeCleanup(path)
+	if !ok {
+		return fmt.Errorf("%w: workspace %s is in use", ErrWorkspacePreserved, path)
+	}
+	defer release()
+	exists, isDir, err := pathExists(path)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		if err := l.uses.StopBounded(ctx, path); err != nil {
+			return err
+		}
+		l.uses.SetSetupFailed(path, false)
+		return hookproc.ClearWorkspaceSetupPending(l.root, path)
+	}
+	if !isDir {
+		return fmt.Errorf("%w: refusing to remove non-directory path: %s", ErrWorkspacePreserved, path)
+	}
+	gitDir, linkedWorktree, err := readLinkedWorktreeGitDir(path)
+	if err != nil {
+		return fmt.Errorf("inspect worktree linkage: %w", err)
+	}
+	if !linkedWorktree || !l.isSourceWorktree(ctx, path) {
+		return fmt.Errorf("%w: refusing to remove worktree not managed by source: %s", ErrWorkspacePreserved, path)
+	}
+	if err := l.uses.CheckWorkspaceSetupRemoval(l.root, path); err != nil {
+		return err
+	}
+	if err := l.uses.StopBounded(ctx, path); err != nil {
+		return err
+	}
+	if _, err := l.runGit(ctx, "worktree", "remove", "--force", path); err != nil {
+		if _, lockErr := os.Stat(filepath.Join(gitDir, "locked")); lockErr == nil {
+			return fmt.Errorf("remove worktree: %w", err)
+		}
+		if cleanupErr := removeWorkspacePath(l.root, path); cleanupErr != nil {
+			return errors.Join(fmt.Errorf("remove worktree: %w", err), cleanupErr)
+		}
+		if _, pruneErr := l.runGit(ctx, "worktree", "prune"); pruneErr != nil {
+			return errors.Join(fmt.Errorf("remove worktree: %w", err), fmt.Errorf("prune worktree registration: %w", withCommandOutput(pruneErr)))
+		}
+	}
+	l.uses.SetSetupFailed(path, false)
+	return hookproc.ClearWorkspaceSetupPending(l.root, path)
+}
+
+func (l *LocalGit) preserveFailedWorkspace(ctx context.Context, path string, cause error) error {
+	l.uses.SetSetupFailed(path, true)
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	if err := l.cleanupFailedWorkspace(cleanupCtx, path); err != nil {
+		l.logger.Warn("failed to clean up failed workspace", slog.String("path", path), slog.Any("cause", cause), slog.Any("error", err))
+		return fmt.Errorf("%w; cleanup failed workspace %q: %s", cause, path, err.Error())
+	}
+	return cause
+}
+
+func (l *LocalGit) cleanupFailedWorkspace(ctx context.Context, path string) error {
+	path, err := validateWorkspacePath(l.root, path)
+	if err != nil {
+		return err
+	}
+	release, ok := l.acquireAttemptScopeCleanup(path)
+	if !ok {
+		return fmt.Errorf("%w: workspace %s is in use", ErrWorkspacePreserved, path)
+	}
+	defer release()
 	exists, isDir, err := pathExists(path)
 	if err != nil {
 		return err
@@ -1796,10 +1864,10 @@ func (l *LocalGit) removeWorktreeForce(ctx context.Context, path string) error {
 	if isDir {
 		_, linkedWorktree, err = readLinkedWorktreeGitDir(path)
 		if err != nil {
-			return fmt.Errorf("inspect worktree linkage: %w", err)
+			return fmt.Errorf("inspect failed workspace linkage: %w", err)
 		}
 	}
-	if isDir && linkedWorktree {
+	if isDir && linkedWorktree && l.isSourceWorktree(ctx, path) {
 		if _, err := l.runGit(ctx, "worktree", "remove", "--force", path); err != nil {
 			return fmt.Errorf("remove worktree: %w", err)
 		}
@@ -1813,17 +1881,6 @@ func (l *LocalGit) removeWorktreeForce(ctx context.Context, path string) error {
 	}
 	l.uses.SetSetupFailed(path, false)
 	return hookproc.ClearWorkspaceSetupPending(l.root, path)
-}
-
-func (l *LocalGit) preserveFailedWorkspace(ctx context.Context, path string, cause error) error {
-	l.uses.SetSetupFailed(path, true)
-	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-	defer cancel()
-	if err := l.removeWorktreeForce(cleanupCtx, path); err != nil {
-		l.logger.Warn("failed to clean up failed workspace", slog.String("path", path), slog.Any("cause", cause), slog.Any("error", err))
-		return fmt.Errorf("%w; cleanup failed workspace %q: %s", cause, path, err.Error())
-	}
-	return cause
 }
 
 func (l *LocalGit) checkDanglingSourceWorktree(ctx context.Context, path string) error {
