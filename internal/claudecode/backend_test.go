@@ -550,6 +550,108 @@ func TestAgentBackendTextOnlyTurnDisablesTools(t *testing.T) {
 	}
 }
 
+func TestAgentBackendReadOnlyExtraArgsAndTurnBudgets(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name      string
+		extraArgs []string
+		req       runner.AgentTurnRequest
+		want      []string
+	}{
+		{
+			name: "plan or review read-only turn honors configured max turns",
+			req:  runner.AgentTurnRequest{ReadOnly: true, MaxTurns: 20},
+			want: []string{
+				"-p", "--output-format", "stream-json", "--verbose",
+				"--max-turns", "20",
+				"--permission-mode", "plan",
+				"--safe-mode", "--strict-mcp-config", "--disable-slash-commands", "--no-chrome",
+				"--tools", "Read", "Glob", "Grep",
+			},
+		},
+		{
+			name:      "read-only turn applies safe extra_args and deduplicates max-turns",
+			extraArgs: []string{"--max-turns", "35", "--max-budget-usd", "4.50", "--fallback-model", "sonnet"},
+			req:       runner.AgentTurnRequest{ReadOnly: true, MaxTurns: 20},
+			want: []string{
+				"-p", "--output-format", "stream-json", "--verbose",
+				"--max-turns", "35",
+				"--permission-mode", "plan",
+				"--safe-mode", "--strict-mcp-config", "--disable-slash-commands", "--no-chrome",
+				"--tools", "Read", "Glob", "Grep",
+				"--max-budget-usd", "4.50",
+				"--fallback-model", "sonnet",
+			},
+		},
+		{
+			name:      "read-only turn supports equals form for safe extra_args",
+			extraArgs: []string{"--max-turns=25", "--max-budget-usd=2.5", "--fallback-model=haiku"},
+			req:       runner.AgentTurnRequest{ReadOnly: true, MaxTurns: 20},
+			want: []string{
+				"-p", "--output-format", "stream-json", "--verbose",
+				"--max-turns", "25",
+				"--permission-mode", "plan",
+				"--safe-mode", "--strict-mcp-config", "--disable-slash-commands", "--no-chrome",
+				"--tools", "Read", "Glob", "Grep",
+				"--max-budget-usd", "2.5",
+				"--fallback-model", "haiku",
+			},
+		},
+		{
+			name:      "read-only turn strips permission tool sandbox and invalid flags while keeping safe max-turns",
+			extraArgs: []string{"--dangerously-skip-permissions", "--permission-mode", "bypassPermissions", "--allowedTools", "Bash", "--disallowedTools", "Read", "--tools", "Bash", "--add-dir", "/tmp/escape", "--settings", `{"sandbox":{"enabled":false}}`, "--setting-sources", "user", "--mcp-config", "/tmp/mcp.json", "--max-turns", "0", "--max-turns", "-5", "--max-turns", "--dangerously-skip-permissions", "--max-turns", "28"},
+			req:       runner.AgentTurnRequest{ReadOnly: true, MaxTurns: 20},
+			want: []string{
+				"-p", "--output-format", "stream-json", "--verbose",
+				"--max-turns", "28",
+				"--permission-mode", "plan",
+				"--safe-mode", "--strict-mcp-config", "--disable-slash-commands", "--no-chrome",
+				"--tools", "Read", "Glob", "Grep",
+			},
+		},
+		{
+			name:      "text-only triage turn keeps single turn and disables tools despite extra max-turns",
+			extraArgs: []string{"--max-turns", "30", "--dangerously-skip-permissions"},
+			req:       runner.AgentTurnRequest{ReadOnly: true, TextOnly: true, MaxTurns: 1},
+			want: []string{
+				"-p", "--output-format", "stream-json", "--verbose",
+				"--max-turns", "1",
+				"--permission-mode", "plan",
+				"--safe-mode", "--strict-mcp-config", "--disable-slash-commands", "--no-chrome",
+				"--tools", "", "--mcp-config", `{"mcpServers":{}}`,
+			},
+		},
+		{
+			name:      "writable merge or implement turn deduplicates extra max-turns",
+			extraArgs: []string{"--max-turns", "40", "--custom", "value"},
+			req:       runner.AgentTurnRequest{MaxTurns: 20},
+			want: []string{
+				"-p", "--output-format", "stream-json", "--verbose",
+				"--max-turns", "40",
+				"--permission-mode", "bypassPermissions",
+				"--allowedTools", "Bash", "Edit", "Write",
+				"--disallowedTools", "Read",
+				"--custom", "value",
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			backend := &AgentBackend{options: Options{
+				PermissionMode:  "bypassPermissions",
+				AllowedTools:    []string{"Bash", "Edit", "Write"},
+				DisallowedTools: []string{"Read"},
+				ExtraArgs:       tt.extraArgs,
+			}}
+			got := backend.argv(tt.req)
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("argv() = %#v, want %#v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestAgentBackendAddsResumeSessionArgument(t *testing.T) {
 	t.Parallel()
 
