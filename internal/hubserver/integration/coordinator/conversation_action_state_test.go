@@ -27,6 +27,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/projectops"
 	"github.com/digitaldrywood/detent/internal/hubserver/receiptstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -423,6 +424,91 @@ func TestConversationActionDurableStateAcrossClients(t *testing.T) {
 	hubfixture.Decode(t, f.Hub.Request(t, http.MethodGet, f.Base+"/sprite-pool", hubfixture.AdminToken, nil), &pool)
 	if pool.Revision != wantRevision+2 || pool.ShareIdleCapacity != wantShared {
 		t.Fatalf("sprite pool after dual-interruption recovery = %+v, want revision=%d share_idle_capacity=%t (exactly one mutation)", pool, wantRevision+2, wantShared)
+	}
+
+	// Interrupt BOTH completion publication AND fallback receipt persistence after an add_comment commits,
+	// then verify the very first reload reconciles from the work-item owner and exactly one comment is stored.
+	createdItemResp := f.Hub.Request(t, http.MethodPost, f.Base+"/work-items", hubfixture.AdminToken, tracker.CreateIssue{
+		Mutation: tracker.Mutation{IdempotencyKey: "req_create_comment_target"},
+		Title:    "Durable comment target",
+		Body:     "## Acceptance criteria\nRecord one comment durably.\n\n## Must not break\nKeep comment scoping.\n\n## How we know it worked\nReload shows completion and one comment.",
+		State:    "Todo",
+	})
+	hubfixture.RequireStatus(t, createdItemResp, http.StatusOK)
+	var createdItem tracker.NativeIssue
+	hubfixture.Decode(t, createdItemResp, &createdItem)
+	commentItemID := string(createdItem.WorkItemID)
+	commentBody := "Durable comment after interrupted publication"
+	commentRaw, err := json.Marshal(operatortool.WorkArguments{
+		ProjectID:  string(f.Project.ID),
+		Identifier: commentItemID,
+		Body:       &commentBody,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	commentAction := chat.Action{
+		Kind:      chat.ActionKind(operatortool.AddComment),
+		ProjectID: string(f.Project.ID),
+		IssueID:   commentItemID,
+		RequestID: "req_add_comment_interrupted",
+		Title:     "add comment",
+		Arguments: commentRaw,
+		Status:    chat.ActionApproved,
+	}
+	archive.failedOnce.Store(false)
+	archive.failSubstring = []byte(`"operator_action_result":"req_add_comment_interrupted","operator_action_status":"succeeded"`)
+	details.failedOnce.Store(false)
+	details.failSubstring = []byte("Comment added.")
+	commentResp := f.Hub.Request(t, http.MethodPost, actionsPath, hubfixture.AdminToken, commentAction)
+	if commentResp.Code == http.StatusOK {
+		t.Fatalf("expected dual interruption to fail initial add_comment POST, got 200 (%s)", commentResp.Body.String())
+	}
+	if !archive.failedOnce.Load() {
+		t.Fatal("expected add_comment completion publication interruption to trigger once")
+	}
+	if !details.failedOnce.Load() {
+		t.Fatal("expected add_comment fallback receipt interruption to trigger once")
+	}
+	if err := f.Hub.Repository.ReadTenant(t.Context(), f.Organization(), corestore.Serving, func(r tenantstore.Reader) error {
+		_, err := r.Receipt(t.Context(), conversations.ActionReceiptActor(conv.Conversation.ID), conversations.ActionReceiptOperation, commentAction.RequestID)
+		if !errors.Is(err, corestore.ErrNotFound) {
+			t.Fatalf("expected no fallback conversation.action receipt for add_comment after dual interruption, got err=%v", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	snapshotResp = f.Hub.Request(t, http.MethodGet, conversationPath, hubfixture.AdminToken, nil)
+	hubfixture.RequireStatus(t, snapshotResp, http.StatusOK)
+	snapshot = conversations.ConversationSnapshot{}
+	hubfixture.Decode(t, snapshotResp, &snapshot)
+	foundCommentFirstReload := 0
+	for _, message := range snapshot.Messages {
+		data, _ := message.Data.(map[string]any)
+		if data["operator_action_result"] == commentAction.RequestID {
+			foundCommentFirstReload++
+			if data["operator_action_status"] != string(chat.ActionSucceeded) || message.Delivery != convpkg.DeliveryCompleted {
+				t.Fatalf("unexpected first-reload message for add_comment after dual interruption: data=%#v delivery=%q", data, message.Delivery)
+			}
+		}
+	}
+	if foundCommentFirstReload != 1 {
+		t.Fatalf("found %d messages on first reload for add_comment after dual interruption, want 1", foundCommentFirstReload)
+	}
+
+	cancelComment := commentAction
+	cancelComment.Status = chat.ActionRejected
+	hubfixture.RequireStatus(t, f.Hub.Request(t, http.MethodPost, actionsPath, hubfixture.AdminToken, cancelComment), http.StatusConflict)
+	hubfixture.RequireStatus(t, f.Hub.Request(t, http.MethodPost, actionsPath, hubfixture.AdminToken, commentAction), http.StatusOK)
+
+	commentsResp := f.Hub.Request(t, http.MethodGet, f.Base+"/work-items/"+commentItemID+"/comments", hubfixture.AdminToken, nil)
+	hubfixture.RequireStatus(t, commentsResp, http.StatusOK)
+	var commentsPage tracker.Page[tracker.NativeComment]
+	hubfixture.Decode(t, commentsResp, &commentsPage)
+	if len(commentsPage.Items) != 1 || commentsPage.Items[0].Body != commentBody {
+		t.Fatalf("stored comments after add_comment recovery = %+v, want 1 comment with body %q", commentsPage.Items, commentBody)
 	}
 
 	// A second conversation in the same project has independent action state.
@@ -867,22 +953,25 @@ func TestScaleUpSpritePoolCommitDispatchBoundary(t *testing.T) {
 					return errors.New("simulated uncertain complete commit error")
 				},
 			}
-			ops := projectops.NewSprites(projectops.SpriteDeps{
-				Repository:       wrappedRepo,
-				AccessRepository: h.Repository,
-				Clock:            h.Config.Clock,
-				Logger:           h.Config.Logger,
-				Version:          h.Config.Version,
-				HostedEnabled:    true,
-				HostedPublicURL:  h.Config.Hosted.PublicURL,
-				SecretKeys:       h.Config.SecretKeys,
-				API:              h.Service,
-				Auth:             h.Service,
-				Secrets:          h.Service,
-				Budget:           h.Service,
-				Placement:        h.Service,
-				Runtime:          h.Service,
-			})
+			newSpriteOps := func() *projectops.SpriteService {
+				return projectops.NewSprites(projectops.SpriteDeps{
+					Repository:       wrappedRepo,
+					AccessRepository: h.Repository,
+					Clock:            h.Config.Clock,
+					Logger:           h.Config.Logger,
+					Version:          h.Config.Version,
+					HostedEnabled:    true,
+					HostedPublicURL:  h.Config.Hosted.PublicURL,
+					SecretKeys:       h.Config.SecretKeys,
+					API:              h.Service,
+					Auth:             h.Service,
+					Secrets:          h.Service,
+					Budget:           h.Service,
+					Placement:        h.Service,
+					Runtime:          h.Service,
+				})
+			}
+			ops := newSpriteOps()
 			scope := hubscope.NativeScope{
 				Organization:       h.Primary,
 				Project:            project,
@@ -962,8 +1051,8 @@ func TestScaleUpSpritePoolCommitDispatchBoundary(t *testing.T) {
 					t.Fatal(err)
 				}
 
-				// Recover on a live context (simulating restart / retry after commit-dispatch interruption).
-				if err := ops.ExecuteSpritePoolScaleUpCommand(t.Context(), scope, command, input, 1, nil, dispatch); err != nil {
+				// Recover through a newly constructed SpriteService over the same database (matching projectSpriteOps()).
+				if err := newSpriteOps().ExecuteSpritePoolScaleUpCommand(t.Context(), scope, command, input, 1, nil, dispatch); err != nil {
 					t.Fatalf("recovery ExecuteSpritePoolScaleUpCommand failed: %v", err)
 				}
 				if got := dispatches.Load(); got != 1 {
@@ -1001,8 +1090,9 @@ func TestScaleUpSpritePoolCommitDispatchBoundary(t *testing.T) {
 				}); err != nil {
 					t.Fatal(err)
 				}
-				// Replaying the command reconciles the already-dispatched outcome without a second dispatch.
-				if err := ops.ExecuteSpritePoolScaleUpCommand(t.Context(), scope, command, input, 1, nil, dispatch); err != nil {
+				// Replaying the command through a newly constructed SpriteService over the same database
+				// reconciles the already-dispatched outcome durably without a second dispatch.
+				if err := newSpriteOps().ExecuteSpritePoolScaleUpCommand(t.Context(), scope, command, input, 1, nil, dispatch); err != nil {
 					t.Fatalf("reconciling replay ExecuteSpritePoolScaleUpCommand failed: %v", err)
 				}
 				if got := dispatches.Load(); got != 1 {
@@ -1023,7 +1113,7 @@ func TestScaleUpSpritePoolCommitDispatchBoundary(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if err := ops.ExecuteSpritePoolScaleUpCommand(t.Context(), scope, command, input, 1, nil, dispatch); err != nil {
+			if err := newSpriteOps().ExecuteSpritePoolScaleUpCommand(t.Context(), scope, command, input, 1, nil, dispatch); err != nil {
 				t.Fatalf("replay ExecuteSpritePoolScaleUpCommand failed: %v", err)
 			}
 			if got := dispatches.Load(); got != 1 {

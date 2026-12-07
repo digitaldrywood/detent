@@ -1045,6 +1045,72 @@ func coordinatorActionOwnerOperation(scope hubscope.NativeScope, action chat.Act
 			operation = http.MethodPut + " /api/v2/organizations/" + string(scope.Organization) + "/model-selection"
 		}
 		return operation, input.RequestID, hash
+	case operatortool.AddComment:
+		var request struct {
+			operatortool.WorkArguments
+			ReasonDetail string `json:"reason_detail,omitempty"`
+		}
+		if operatortool.DecodeArguments(action.Arguments, &request) != nil || request.Identifier == "" || request.Body == nil {
+			return "", "", ""
+		}
+		input := tracker.CreateComment{
+			Mutation: tracker.Mutation{IdempotencyKey: retryKey},
+			Body:     *request.Body,
+		}
+		hash, err := hubapi.CommandHash(input)
+		if err != nil {
+			return "", "", ""
+		}
+		return projectOperationID(scope, http.MethodPost, "/work-items/"+request.Identifier+"/comments"), retryKey, hash
+	case operatortool.EditItem:
+		var request struct {
+			operatortool.WorkArguments
+			ReasonDetail string `json:"reason_detail,omitempty"`
+		}
+		if operatortool.DecodeArguments(action.Arguments, &request) != nil || request.Identifier == "" {
+			return "", "", ""
+		}
+		input := tracker.UpdateIssue{
+			Mutation:         tracker.Mutation{IdempotencyKey: retryKey},
+			ExpectedRevision: tracker.Revision(request.ExpectedRevision),
+			Type:             request.Type,
+			Title:            request.Title,
+			Body:             request.Body,
+			Labels:           request.Labels,
+			Priority:         tracker.SetPriority(request.Priority),
+		}
+		hash, err := hubapi.CommandHash(input)
+		if err != nil {
+			return "", "", ""
+		}
+		return projectOperationID(scope, http.MethodPatch, "/work-items/"+request.Identifier), retryKey, hash
+	case operatortool.MoveItem:
+		var request struct {
+			operatortool.WorkArguments
+			ReasonDetail string `json:"reason_detail,omitempty"`
+		}
+		if operatortool.DecodeArguments(action.Arguments, &request) != nil || request.Identifier == "" {
+			return "", "", ""
+		}
+		payload := struct {
+			tracker.Transition
+			ConversationID string                       `json:"conversation_id,omitempty"`
+			Stop           *coordinatorStopRunArguments `json:"stop,omitempty"`
+		}{
+			Transition: tracker.Transition{
+				Mutation:         tracker.Mutation{IdempotencyKey: retryKey},
+				ExpectedRevision: tracker.Revision(request.ExpectedRevision),
+				State:            request.State,
+				Reason:           "user_requested",
+				ReasonDetail:     request.ReasonDetail,
+			},
+			ConversationID: action.ConversationID,
+		}
+		hash, err := hubapi.CommandHash(payload)
+		if err != nil {
+			return "", "", ""
+		}
+		return nativeOperation(scope, http.MethodPost, "/work-items/"+request.Identifier+"/workflow"), retryKey, hash
 	default:
 		return "", "", ""
 	}

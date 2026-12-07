@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
-	"sync"
 	"time"
 
 	"github.com/labstack/echo/v4"
@@ -15,7 +14,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubsecrets"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
-	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
@@ -93,17 +91,8 @@ type SpriteDeps struct {
 	Runtime           SpriteRuntime
 }
 
-type scaleUpReceiptKey struct {
-	organization tracker.OrganizationID
-	actor        string
-	commandKey   string
-	requestHash  string
-}
-
 type SpriteService struct {
-	deps               SpriteDeps
-	mu                 sync.Mutex
-	dispatchedScaleUps map[scaleUpReceiptKey]eventstore.Receipt
+	deps SpriteDeps
 }
 
 func NewSprites(deps SpriteDeps) *SpriteService {
