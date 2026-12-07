@@ -750,7 +750,7 @@ it("triggers a trailing refresh when an adopted prefetch resolves behind a pre-m
 
   const projectIds = projects.map((row) => row.id);
   prefetchActivity(mocks.api as unknown as AccountApi, projectIds);
-  ProjectEvents.sources[0]!.dispatchEvent(new MessageEvent("activity", { data: "2", lastEventId: "2" }));
+  ProjectEvents.sources[0]!.dispatchEvent(new MessageEvent("reset", { data: "4", lastEventId: "4" }));
 
   const view = render(<ActivityRoute />);
   try {
@@ -764,7 +764,7 @@ it("triggers a trailing refresh when an adopted prefetch resolves behind a pre-m
     expect(mocks.api.activity).toHaveBeenCalledTimes(2);
 
     await act(async () => {
-      resolveFollowUp(report({ running_issues: [attempt(81)], change_sequences: { detent: 2, other: 0 } }));
+      resolveFollowUp(report({ running_issues: [attempt(81)], change_sequences: { detent: 4, other: 0 } }));
     });
     expect(screen.getByRole("link", { name: "#81 Job 81" })).toBeTruthy();
     expect(mocks.api.activity).toHaveBeenCalledTimes(2);
@@ -931,8 +931,8 @@ it("preserves newer cached data on reset-invalidated shared reads without loopin
     await act(async () => {
       resolveCatchUp(report({ running_issues: [attempt(61)], change_sequences: { detent: 1, other: 1 } }));
     });
-    expect(statesTwo.at(-1)?.report?.running_issues?.[0]?.number).toBe(61);
-    expect(cachedActivity(mocks.api as unknown as AccountApi, key)?.report?.running_issues?.[0]?.number).toBe(61);
+    expect(statesTwo.at(-1)?.report?.running_issues?.[0]?.number).toBe(60);
+    expect(cachedActivity(mocks.api as unknown as AccountApi, key)?.report?.running_issues?.[0]?.number).toBe(60);
     expect(mocks.api.activity).toHaveBeenCalledTimes(3);
   } finally {
     resolveStale(report({ running_issues: [] }));

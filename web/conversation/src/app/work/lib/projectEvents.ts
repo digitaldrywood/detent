@@ -32,7 +32,8 @@ function notifyStatus(http: EventHttp): void {
 }
 
 export function projectStreamCursor(http: EventHttp, projectId: string): bigint | null {
-  return streams.get(http)?.get(projectId)?.cursor ?? null;
+  const stream = streams.get(http)?.get(projectId);
+  return stream === undefined ? null : (stream.cursor ?? stream.resetCursor);
 }
 
 export function projectStreamStatus(http: EventHttp): ProjectStreamStatus {

@@ -41,6 +41,21 @@ interface InFlightToken {
 
 const inFlightTokens = new Map<string, InFlightToken>();
 
+function isBehind(
+  next: ActivityReport,
+  baseline: ActivityReport | null | undefined,
+  projects: readonly string[],
+): boolean {
+  const prev = baseline?.change_sequences;
+  const curr = next.change_sequences;
+  if (prev === undefined || curr === undefined) return false;
+  return projects.some((id) => {
+    const prevSeq = prev[id];
+    const currSeq = curr[id];
+    return prevSeq !== undefined && currSeq !== undefined && currSeq < prevSeq;
+  });
+}
+
 function readActivity(api: AccountApi, project: string) {
   return async (signal: AbortSignal): Promise<ActivityData> => {
     const controller = new AbortController();
@@ -161,14 +176,20 @@ export function observeActivity(
       if (!current) return;
       if (snapshots.some((snapshot) => !snapshot.current())) token.invalidated = true;
       const invalidated = token.invalidated;
+      const regressed =
+        data !== undefined &&
+        (isBehind(data.report, state.report, projects) ||
+          isBehind(data.report, previousCached?.report, projects));
       if (invalidated) {
         pendingRefresh = true;
-        if (state.report === null && data !== undefined) {
+        if (state.report === null && !regressed && data !== undefined) {
           state = { report: data.report, runners: data.runners, pending: false, error: null };
           update(state);
         } else if (previousCached !== undefined) {
           setQueryData(entry, previousCached);
         }
+      } else if (regressed) {
+        if (previousCached !== undefined) setQueryData(entry, previousCached);
       } else {
         state = data === undefined
           ? { ...state, pending: false, error: "Activity is temporarily unavailable." }
@@ -177,7 +198,7 @@ export function observeActivity(
       }
       snapshots.forEach((snapshot, index) => {
         const projectId = projects[index]!;
-        const seq = invalidated ? undefined : data?.report.change_sequences?.[projectId];
+        const seq = invalidated || regressed ? undefined : data?.report.change_sequences?.[projectId];
         if (adopted) {
           const cursor = projectStreamCursor(http, projectId);
           if (cursor !== null && (seq === undefined || BigInt(seq) < cursor)) {
