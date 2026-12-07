@@ -15,7 +15,7 @@ func LiveGroupSnapshot(groups map[int]struct{}) (map[int][]GroupMember, error) {
 	result := make(map[int][]GroupMember)
 	for _, info := range table {
 		group := int(info.Eproc.Pgid)
-		if _, ok := groups[group]; !ok || darwinProcessExited(info.Proc.P_stat, info.Proc.P_flag) {
+		if _, ok := groups[group]; !ok || info.Proc.P_stat == 5 {
 			continue
 		}
 		start := info.Proc.P_starttime
