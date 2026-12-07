@@ -45,7 +45,7 @@ func AdministrationCatalog() []Definition {
 	scopes := `{"type":"array","minItems":1,"maxItems":3,"items":{"type":"string","enum":["read","write","admin"]}}`
 	return []Definition{
 		adminDefinition(SessionLogout, "End the current account session and provider sessions with current authority. Later calls and retries are denied; sign in and reconnect for new access.", "", "", false, true),
-		adminDefinition(OrganizationSession, "Read fresh organization/session authority without credentials.", "", "", true, false),
+		adminDefinition(OrganizationSession, "Read fresh organization/session authority without credentials. Read-only; does not persist a selected organization for later calls.", "", "", true, false),
 		adminDefinition(OrganizationList, "List owned or joined organization contexts with fresh destinations.", `"offset":{"type":"integer","minimum":0,"maximum":100000},"limit":{"type":"integer","minimum":1,"maximum":200}`, "", true, false),
 		adminDefinition(OrganizationProjectRank, "Read the organization project scheduling order and its current revision.", "", "", true, false),
 		adminDefinition(OrganizationProjectRankUpdate, "Reorder every readable organization project exactly once, preserving hidden project positions and using the current revision.", `"expected_revision":{"type":"integer","minimum":1},"project_ids":`+projects, `"expected_revision","project_ids"`, false, false),
