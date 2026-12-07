@@ -2,9 +2,11 @@ package workspace
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 
+	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
 	"github.com/digitaldrywood/detent/internal/workspace/rework"
 )
 
@@ -23,24 +25,56 @@ const (
 	ReworkPreparationGitFailed        = rework.PreparationGitFailed
 )
 
+func reworkGit() rework.Git {
+	return rework.Git{
+		DefaultRemote: gitexec.DefaultRemote,
+		CommandError: func(err error) (int, string, bool) {
+			var commandErr *gitexec.CommandError
+			if !errors.As(err, &commandErr) {
+				return 0, "", false
+			}
+			return commandErr.ExitCode, commandErr.Output, true
+		},
+		ValidHead:                         gitexec.ValidHead,
+		Run:                               gitexec.Run,
+		WithEnv:                           gitexec.WithEnv,
+		RunRemoteFetch:                    gitexec.RunRemoteFetch,
+		ReadPublicationSource:             gitexec.ReadPublicationSource,
+		PathFor:                           gitexec.PathFor,
+		RebaseInProgress:                  gitexec.RebaseInProgress,
+		VerifyPublicationAncestry:         gitexec.VerifyPublicationAncestry,
+		VerifyPublicationAncestryComplete: gitexec.VerifyPublicationAncestryComplete,
+		PublicationRepository:             gitexec.PublicationRepository,
+		VerifyPublicationRemoteFetchURL:   gitexec.VerifyPublicationRemoteFetchURL,
+		VerifyRemoteFetchDestination:      gitexec.VerifyRemoteFetchDestination,
+		ReadRemoteRefs:                    gitexec.ReadRemoteRefs,
+		IsolatedRemoteDefaultBranch:       gitexec.IsolatedRemoteDefaultBranch,
+		FetchRemoteBranch:                 gitexec.FetchRemoteBranch,
+		IsolatedReplayWritePaths:          gitexec.IsolatedReplayWritePaths,
+		IsolatedApplyTree:                 gitexec.IsolatedApplyTree,
+		IsolatedMergeTree:                 gitexec.IsolatedMergeTree,
+		IsolatedMergeTreeIndex:            gitexec.IsolatedMergeTreeIndex,
+	}
+}
+
 func reworkPreparationError(err error) error {
-	return rework.ClassifyPreparationError(err, commitSigningFailureMarker)
+	return reworkGit().ClassifyPreparationError(err, commitSigningFailureMarker)
 }
 
 func recordWorktreeReworkBase(ctx context.Context, path, requestedTarget, resolvedTarget, base string) error {
-	return rework.RecordBase(ctx, path, requestedTarget, resolvedTarget, base)
+	return reworkGit().RecordBase(ctx, path, requestedTarget, resolvedTarget, base)
 }
 
 func gitIndexChecksum(ctx context.Context, path string) (string, error) {
-	return rework.IndexChecksum(ctx, path)
+	return reworkGit().IndexChecksum(ctx, path)
 }
 
 func reworkConflictPaths(ctx context.Context, path string) ([]string, error) {
-	return rework.ConflictPaths(ctx, path)
+	return reworkGit().ConflictPaths(ctx, path)
 }
 
 func reworkWorktreeDirty(ctx context.Context, path string) (bool, error) {
-	return rework.WorktreeDirty(ctx, path)
+	return reworkGit().WorktreeDirty(ctx, path)
 }
 
 func issueForRework(issue Issue) rework.Issue {
@@ -66,6 +100,7 @@ func issueForRework(issue Issue) rework.Issue {
 
 func (l *LocalGit) reworkHost(issue Issue, capturedDiff *DiffStat) *rework.Host {
 	return &rework.Host{
+		Git:                  reworkGit(),
 		SigningFailureMarker: commitSigningFailureMarker,
 		NormalizeInfo: func(info Info) (Info, error) {
 			return l.normalizeInfo(info, issue)

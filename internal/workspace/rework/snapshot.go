@@ -13,7 +13,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
 	"github.com/digitaldrywood/detent/internal/workspace/internal/model"
 )
 
@@ -88,8 +87,8 @@ func readRegularGitFirstLine(path string) (firstLine string, err error) {
 	return strings.TrimRight(line, "\r\n"), nil
 }
 
-func IndexChecksum(ctx context.Context, path string) (checksum string, err error) {
-	indexPath, err := gitexec.PathFor(ctx, path, "index")
+func (g Git) IndexChecksum(ctx context.Context, path string) (checksum string, err error) {
+	indexPath, err := g.PathFor(ctx, path, "index")
 	if err != nil {
 		return "", err
 	}
@@ -115,17 +114,17 @@ type rebaseSnapshot struct {
 	index string
 }
 
-func pausedRebaseSnapshot(ctx context.Context, path string) (rebaseSnapshot, error) {
-	head, err := gitexec.ReadPublicationSource(ctx, path, "rev-parse", "--verify", "HEAD^{commit}")
+func (g Git) pausedRebaseSnapshot(ctx context.Context, path string) (rebaseSnapshot, error) {
+	head, err := g.ReadPublicationSource(ctx, path, "rev-parse", "--verify", "HEAD^{commit}")
 	if err != nil {
 		return rebaseSnapshot{}, err
 	}
-	gitDir, err := gitexec.ReadPublicationSource(ctx, path, "rev-parse", "--path-format=absolute", "--git-dir")
+	gitDir, err := g.ReadPublicationSource(ctx, path, "rev-parse", "--path-format=absolute", "--git-dir")
 	if err != nil {
 		return rebaseSnapshot{}, err
 	}
 	gitDir = strings.TrimSpace(gitDir)
-	indexSum, err := IndexChecksum(ctx, path)
+	indexSum, err := g.IndexChecksum(ctx, path)
 	if err != nil {
 		return rebaseSnapshot{}, err
 	}
@@ -196,10 +195,9 @@ func pausedRebaseSnapshot(ctx context.Context, path string) (rebaseSnapshot, err
 		if headName == "" {
 			continue
 		}
-		tip, tipErr := gitexec.ReadPublicationSource(ctx, path, "rev-parse", "--verify", "--quiet", headName+"^{commit}")
+		tip, tipErr := g.ReadPublicationSource(ctx, path, "rev-parse", "--verify", "--quiet", headName+"^{commit}")
 		if tipErr != nil {
-			var commandErr *gitexec.CommandError
-			if !errors.As(tipErr, &commandErr) || commandErr.ExitCode != 1 {
+			if exitCode, _, ok := g.commandError(tipErr); !ok || exitCode != 1 {
 				return rebaseSnapshot{}, tipErr
 			}
 			tip = ""

@@ -7,7 +7,6 @@ import (
 	"os"
 	"strings"
 
-	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
 	"github.com/digitaldrywood/detent/internal/workspace/internal/model"
 )
 
@@ -80,7 +79,39 @@ type Issue struct {
 	HasCheckpoint          bool
 }
 
+type Git struct {
+	DefaultRemote                     string
+	CommandError                      func(err error) (exitCode int, output string, ok bool)
+	ValidHead                         func(sha string) bool
+	Run                               func(ctx context.Context, dir string, args ...string) (string, error)
+	WithEnv                           func(ctx context.Context, dir string, env []string, args ...string) (string, error)
+	RunRemoteFetch                    func(ctx context.Context, dir string, args ...string) (string, error)
+	ReadPublicationSource             func(ctx context.Context, dir string, args ...string) (string, error)
+	PathFor                           func(ctx context.Context, dir, rel string) (string, error)
+	RebaseInProgress                  func(ctx context.Context, dir string) (bool, error)
+	VerifyPublicationAncestry         func(ctx context.Context, dir, ancestor, descendant string) error
+	VerifyPublicationAncestryComplete func(ctx context.Context, dir, ancestor, descendant string) (bool, error)
+	PublicationRepository             func(ctx context.Context, dir, configured string) string
+	VerifyPublicationRemoteFetchURL   func(ctx context.Context, dir, remote, repository string) (string, error)
+	VerifyRemoteFetchDestination      func(ctx context.Context, dir, fetchRepo string) error
+	ReadRemoteRefs                    func(ctx context.Context, dir, repo string, symref bool, patterns ...string) (string, error)
+	IsolatedRemoteDefaultBranch       func(ctx context.Context, dir, fetchRepo string) (string, error)
+	FetchRemoteBranch                 func(ctx context.Context, dir, remote, fetchRepo, target string) (string, error)
+	IsolatedReplayWritePaths          func(ctx context.Context, dir, head string, commits []string) ([]string, error)
+	IsolatedApplyTree                 func(ctx context.Context, dir, parent string, patchFile *os.File, isMail bool) (string, error)
+	IsolatedMergeTree                 func(ctx context.Context, dir, base, current, other string, fn func(read func(...string) (string, error), merged string, mErr error) error) error
+	IsolatedMergeTreeIndex            func(ctx context.Context, dir, base, current, other string, fn func(read func(...string) (string, error), diffIndex func(tree string) (string, error), merged string, mErr error) error) error
+}
+
+func (g Git) commandError(err error) (exitCode int, output string, ok bool) {
+	if g.CommandError == nil {
+		return 0, "", false
+	}
+	return g.CommandError(err)
+}
+
 type Host struct {
+	Git                  Git
 	SigningFailureMarker string
 
 	NormalizeInfo                func(info model.Info) (model.Info, error)
@@ -97,7 +128,7 @@ type Host struct {
 	FetchCheckpointForRestore    func(ctx context.Context) (treeSHA string, isTransaction bool, matches func(context.Context, string) bool, err error)
 }
 
-func ClassifyPreparationError(err error, signingFailureMarker string) error {
+func (g Git) ClassifyPreparationError(err error, signingFailureMarker string) error {
 	if err == nil {
 		return nil
 	}
@@ -106,10 +137,8 @@ func ClassifyPreparationError(err error, signingFailureMarker string) error {
 		return err
 	}
 	reason := PreparationFailed
-	var commandErr *gitexec.CommandError
-	if errors.As(err, &commandErr) {
+	if _, output, ok := g.commandError(err); ok {
 		reason = PreparationGitFailed
-		output := commandErr.Output
 		switch {
 		case strings.Contains(output, "cannot rebase: You have unstaged changes"), strings.Contains(output, "Your index contains uncommitted changes"), strings.Contains(output, "you have staged changes in your working tree"):
 			reason = PreparationDirtyWorktree
@@ -122,30 +151,30 @@ func ClassifyPreparationError(err error, signingFailureMarker string) error {
 	return &PreparationError{Reason: reason, Err: err}
 }
 
-func WorktreeDirty(ctx context.Context, path string) (bool, error) {
-	status, err := gitexec.WithEnv(ctx, path, []string{"GIT_OPTIONAL_LOCKS=0"}, "status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignore-submodules=none")
+func (g Git) WorktreeDirty(ctx context.Context, path string) (bool, error) {
+	status, err := g.WithEnv(ctx, path, []string{"GIT_OPTIONAL_LOCKS=0"}, "status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignore-submodules=none")
 	return status != "", err
 }
 
-func reworkHasUnstagedChanges(ctx context.Context, path string) (bool, error) {
-	unstaged, err := gitexec.WithEnv(ctx, path, []string{"GIT_OPTIONAL_LOCKS=0"}, "diff", "--ignore-submodules=none", "--name-only", "-z")
+func (g Git) hasUnstagedChanges(ctx context.Context, path string) (bool, error) {
+	unstaged, err := g.WithEnv(ctx, path, []string{"GIT_OPTIONAL_LOCKS=0"}, "diff", "--ignore-submodules=none", "--name-only", "-z")
 	if err != nil || unstaged != "" {
 		return unstaged != "", err
 	}
-	untracked, err := gitexec.WithEnv(ctx, path, []string{"GIT_OPTIONAL_LOCKS=0"}, "ls-files", "--others", "--exclude-standard", "-z")
+	untracked, err := g.WithEnv(ctx, path, []string{"GIT_OPTIONAL_LOCKS=0"}, "ls-files", "--others", "--exclude-standard", "-z")
 	return untracked != "", err
 }
 
-func RecordBase(ctx context.Context, path, requestedTarget, resolvedTarget, base string) error {
-	if !gitexec.ValidHead(base) {
+func (g Git) RecordBase(ctx context.Context, path, requestedTarget, resolvedTarget, base string) error {
+	if !g.ValidHead(base) {
 		return nil
 	}
 	targetRef := model.WorktreeReworkBranchRef(resolvedTarget)
-	if _, err := gitexec.Run(ctx, path, "-c", "core.hooksPath="+os.DevNull, "update-ref", "--no-deref", targetRef, base); err != nil {
+	if _, err := g.Run(ctx, path, "-c", "core.hooksPath="+os.DevNull, "update-ref", "--no-deref", targetRef, base); err != nil {
 		return fmt.Errorf("record verified rework base: %w", err)
 	}
 	if strings.TrimSpace(requestedTarget) == "" && targetRef != model.WorktreeReworkDefaultRef {
-		if _, err := gitexec.Run(ctx, path, "-c", "core.hooksPath="+os.DevNull, "symbolic-ref", model.WorktreeReworkDefaultRef, targetRef); err != nil {
+		if _, err := g.Run(ctx, path, "-c", "core.hooksPath="+os.DevNull, "symbolic-ref", model.WorktreeReworkDefaultRef, targetRef); err != nil {
 			return fmt.Errorf("record verified rework target: %w", err)
 		}
 	}
@@ -154,22 +183,22 @@ func RecordBase(ctx context.Context, path, requestedTarget, resolvedTarget, base
 
 func (h *Host) resolveFetchRepository(ctx context.Context, path, remote string, issue Issue) (string, error) {
 	if configured := strings.TrimSpace(issue.PublicationRepository); configured != "" {
-		repository := gitexec.PublicationRepository(ctx, "", configured)
+		repository := h.Git.PublicationRepository(ctx, "", configured)
 		if repository == "" {
 			return "", h.RefuseProtected("the configured project publication repository cannot be resolved")
 		}
-		verifiedURL, err := gitexec.VerifyPublicationRemoteFetchURL(ctx, path, remote, repository)
+		verifiedURL, err := h.Git.VerifyPublicationRemoteFetchURL(ctx, path, remote, repository)
 		if err != nil {
 			return "", h.RefuseProtected(err.Error())
 		}
 		return verifiedURL, nil
 	}
-	rawURL, err := gitexec.RunRemoteFetch(ctx, path, "remote", "get-url", remote)
+	rawURL, err := h.Git.RunRemoteFetch(ctx, path, "remote", "get-url", remote)
 	if err != nil {
 		return "", &PreparationError{Reason: PreparationFetchFailed, Err: err}
 	}
 	fetchRepo := strings.TrimSuffix(rawURL, "\n")
-	if err := gitexec.VerifyRemoteFetchDestination(ctx, path, fetchRepo); err != nil {
+	if err := h.Git.VerifyRemoteFetchDestination(ctx, path, fetchRepo); err != nil {
 		return "", h.RefuseProtected(err.Error())
 	}
 	return fetchRepo, nil
@@ -177,13 +206,13 @@ func (h *Host) resolveFetchRepository(ctx context.Context, path, remote string, 
 
 func (h *Host) ResolveRemoteHeadTarget(ctx context.Context, path, remote string, issue Issue) (string, string, error) {
 	if remote == "" {
-		remote = gitexec.DefaultRemote
+		remote = h.Git.DefaultRemote
 	}
 	fetchRepo, err := h.resolveFetchRepository(ctx, path, remote, issue)
 	if err != nil {
 		return "", "", err
 	}
-	output, err := gitexec.ReadRemoteRefs(ctx, path, fetchRepo, true, "HEAD")
+	output, err := h.Git.ReadRemoteRefs(ctx, path, fetchRepo, true, "HEAD")
 	if err != nil {
 		return "", "", err
 	}
@@ -195,7 +224,7 @@ func (h *Host) ResolveRemoteHeadTarget(ctx context.Context, path, remote string,
 			branch = strings.TrimPrefix(fields[1], "refs/heads/")
 			continue
 		}
-		if len(fields) >= 2 && fields[1] == "HEAD" && gitexec.ValidHead(fields[0]) {
+		if len(fields) >= 2 && fields[1] == "HEAD" && h.Git.ValidHead(fields[0]) {
 			headSHA = fields[0]
 		}
 	}
@@ -208,7 +237,7 @@ func (h *Host) ResolveTargetBase(ctx context.Context, path string, issue Issue, 
 	}
 	remote := strings.TrimSpace(opts.Remote)
 	if remote == "" {
-		remote = gitexec.DefaultRemote
+		remote = h.Git.DefaultRemote
 	}
 	fetchRepo, err := h.resolveFetchRepository(ctx, path, remote, issue)
 	if err != nil {
@@ -216,20 +245,20 @@ func (h *Host) ResolveTargetBase(ctx context.Context, path string, issue Issue, 
 	}
 	target := strings.TrimSpace(opts.TargetBranch)
 	if target == "" {
-		target, err = gitexec.IsolatedRemoteDefaultBranch(ctx, path, fetchRepo)
+		target, err = h.Git.IsolatedRemoteDefaultBranch(ctx, path, fetchRepo)
 		if err != nil {
 			return "", "", err
 		}
 	}
-	base, err := gitexec.FetchRemoteBranch(ctx, path, remote, fetchRepo, target)
+	base, err := h.Git.FetchRemoteBranch(ctx, path, remote, fetchRepo, target)
 	if err != nil {
 		return "", "", &PreparationError{Reason: PreparationFetchFailed, Err: err}
 	}
 	return base, target, nil
 }
 
-func verifyFinalizedWorktree(ctx context.Context, path string) error {
-	dirty, err := WorktreeDirty(ctx, path)
+func (g Git) verifyFinalizedWorktree(ctx context.Context, path string) error {
+	dirty, err := g.WorktreeDirty(ctx, path)
 	if err != nil {
 		return err
 	}
@@ -239,8 +268,8 @@ func verifyFinalizedWorktree(ctx context.Context, path string) error {
 	return nil
 }
 
-func ConflictPaths(ctx context.Context, path string) ([]string, error) {
-	output, err := gitexec.WithEnv(ctx, path, []string{"GIT_OPTIONAL_LOCKS=0"}, "diff", "--name-only", "--diff-filter=U", "-z")
+func (g Git) ConflictPaths(ctx context.Context, path string) ([]string, error) {
+	output, err := g.WithEnv(ctx, path, []string{"GIT_OPTIONAL_LOCKS=0"}, "diff", "--name-only", "--diff-filter=U", "-z")
 	if err != nil {
 		return nil, err
 	}
@@ -251,7 +280,7 @@ func ConflictPaths(ctx context.Context, path string) ([]string, error) {
 }
 
 func (h *Host) reworkRebaseResult(ctx context.Context, path string, rebaseErr error) (Result, error) {
-	conflicts, err := ConflictPaths(ctx, path)
+	conflicts, err := h.Git.ConflictPaths(ctx, path)
 	if err != nil {
 		return Result{}, errors.Join(rebaseErr, err)
 	}
@@ -259,14 +288,14 @@ func (h *Host) reworkRebaseResult(ctx context.Context, path string, rebaseErr er
 		return Result{Status: model.MergePrepareStatusConflict, ConflictPaths: conflicts, Message: "Resolve and stage the paused rebase source conflicts: " + strings.Join(conflicts, ", ")}, nil
 	}
 	if rebaseErr != nil {
-		classified := ClassifyPreparationError(rebaseErr, h.SigningFailureMarker)
+		classified := h.Git.ClassifyPreparationError(rebaseErr, h.SigningFailureMarker)
 		var preparationErr *PreparationError
 		if errors.As(classified, &preparationErr) && preparationErr.Reason == PreparationDirtyWorktree {
 			return Result{Status: model.MergePrepareStatusDirty, Message: "Preserve the retained source changes and finish the rebase."}, nil
 		}
 		return Result{}, classified
 	}
-	head, err := gitexec.Run(ctx, path, "rev-parse", "HEAD")
+	head, err := h.Git.Run(ctx, path, "rev-parse", "HEAD")
 	if err != nil {
 		return Result{}, err
 	}

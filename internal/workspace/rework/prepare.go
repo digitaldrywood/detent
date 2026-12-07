@@ -9,12 +9,11 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
 	"github.com/digitaldrywood/detent/internal/workspace/internal/model"
 )
 
 func (h *Host) Prepare(ctx context.Context, info model.Info, issue Issue, opts Options, validate func(context.Context) error) (result Result, err error) {
-	defer func() { err = ClassifyPreparationError(err, h.SigningFailureMarker) }()
+	defer func() { err = h.Git.ClassifyPreparationError(err, h.SigningFailureMarker) }()
 	info, err = h.NormalizeInfo(info)
 	if err != nil {
 		return Result{}, err
@@ -38,7 +37,7 @@ func (h *Host) VerifyRecovery(ctx context.Context, info model.Info, issue Issue,
 	}
 	var onto string
 	for _, kind := range []string{"rebase-merge", "rebase-apply"} {
-		ontoPath, pathErr := gitexec.PathFor(ctx, info.Path, kind+"/onto")
+		ontoPath, pathErr := h.Git.PathFor(ctx, info.Path, kind+"/onto")
 		if pathErr != nil {
 			return false, pathErr
 		}
@@ -52,16 +51,15 @@ func (h *Host) VerifyRecovery(ctx context.Context, info model.Info, issue Issue,
 		onto = strings.TrimSpace(string(raw))
 		break
 	}
-	if onto == "" || !gitexec.ValidHead(onto) {
+	if onto == "" || !h.Git.ValidHead(onto) {
 		return false, nil
 	}
 	remoteBase, _, fetchErr := h.ResolveTargetBase(ctx, info.Path, issue, Options{TargetBranch: issue.ProgressBaseRef})
 	if fetchErr != nil {
 		return false, fetchErr
 	}
-	if ancErr := gitexec.VerifyPublicationAncestry(ctx, info.Path, onto, remoteBase); ancErr != nil {
-		var ancCmdErr *gitexec.CommandError
-		if errors.As(ancErr, &ancCmdErr) && ancCmdErr.ExitCode == 1 {
+	if ancErr := h.Git.VerifyPublicationAncestry(ctx, info.Path, onto, remoteBase); ancErr != nil {
+		if exitCode, _, ok := h.Git.commandError(ancErr); ok && exitCode == 1 {
 			return false, nil
 		}
 		return false, ancErr
@@ -83,14 +81,14 @@ func (h *Host) VerifyRecovery(ctx context.Context, info model.Info, issue Issue,
 	if sourceHead == "" || sourceDigest != h.WorkspaceRecoveryFingerprint(sourceHead, "") {
 		return false, nil
 	}
-	branchHead, err := gitexec.Run(ctx, info.Path, "rev-parse", "refs/heads/"+info.Branch)
+	branchHead, err := h.Git.Run(ctx, info.Path, "rev-parse", "refs/heads/"+info.Branch)
 	if err != nil {
 		return false, err
 	}
 	if strings.TrimSpace(branchHead) != sourceHead {
 		return false, nil
 	}
-	dir, err := gitexec.PathFor(ctx, info.Path, "rebase-merge")
+	dir, err := h.Git.PathFor(ctx, info.Path, "rebase-merge")
 	if err != nil {
 		return false, err
 	}
@@ -105,10 +103,10 @@ func (h *Host) VerifyRecovery(ctx context.Context, info model.Info, issue Issue,
 	}
 	defer func() { err = errors.Join(err, os.RemoveAll(scratch)) }()
 	replay := filepath.Join(scratch, "source")
-	if _, err := gitexec.Run(ctx, info.Path, "-c", "core.hooksPath="+os.DevNull, "clone", "--shared", "--no-checkout", "--", info.Path, replay); err != nil {
+	if _, err := h.Git.Run(ctx, info.Path, "-c", "core.hooksPath="+os.DevNull, "clone", "--shared", "--no-checkout", "--", info.Path, replay); err != nil {
 		return false, err
 	}
-	if _, err := gitexec.Run(ctx, replay, "-c", "core.hooksPath="+os.DevNull, "checkout", "-B", info.Branch, sourceHead); err != nil {
+	if _, err := h.Git.Run(ctx, replay, "-c", "core.hooksPath="+os.DevNull, "checkout", "-B", info.Branch, sourceHead); err != nil {
 		return false, err
 	}
 	fingerprint, err := h.CaptureDiffStat(ctx, replay, true)
@@ -123,7 +121,7 @@ func (h *Host) VerifyRecovery(ctx context.Context, info model.Info, issue Issue,
 	if err != nil || prepared.Status != model.MergePrepareStatusConflict {
 		return false, err
 	}
-	head, err := gitexec.Run(ctx, replay, "rev-parse", "HEAD")
+	head, err := h.Git.Run(ctx, replay, "rev-parse", "HEAD")
 	if err != nil {
 		return false, err
 	}
@@ -134,7 +132,7 @@ func (h *Host) VerifyRecovery(ctx context.Context, info model.Info, issue Issue,
 	if strings.TrimSpace(head) != observed.HeadSHA || h.WorkspaceRecoveryFingerprint(strings.TrimSpace(head), fingerprint) != observed.WorkspaceFingerprint {
 		return false, nil
 	}
-	replayDir, err := gitexec.PathFor(ctx, replay, "rebase-merge")
+	replayDir, err := h.Git.PathFor(ctx, replay, "rebase-merge")
 	if err != nil {
 		return false, err
 	}
@@ -151,11 +149,11 @@ func (h *Host) VerifyRecovery(ctx context.Context, info model.Info, issue Issue,
 			return false, nil
 		}
 	}
-	actualIndex, err := gitexec.Run(ctx, info.Path, "ls-files", "--stage", "-v", "-z")
+	actualIndex, err := h.Git.Run(ctx, info.Path, "ls-files", "--stage", "-v", "-z")
 	if err != nil {
 		return false, err
 	}
-	expectedIndex, err := gitexec.Run(ctx, replay, "ls-files", "--stage", "-v", "-z")
+	expectedIndex, err := h.Git.Run(ctx, replay, "ls-files", "--stage", "-v", "-z")
 	if err != nil {
 		return false, err
 	}
@@ -175,8 +173,8 @@ func (h *Host) VerifyRecovery(ctx context.Context, info model.Info, issue Issue,
 
 func (h *Host) prepare(ctx context.Context, info model.Info, issue Issue, opts Options, validate func(context.Context) error) (Result, error) {
 	var rebaseSnapshotBefore rebaseSnapshot
-	if active, activeErr := gitexec.RebaseInProgress(ctx, info.Path); activeErr == nil && active {
-		snap, snapErr := pausedRebaseSnapshot(ctx, info.Path)
+	if active, activeErr := h.Git.RebaseInProgress(ctx, info.Path); activeErr == nil && active {
+		snap, snapErr := h.Git.pausedRebaseSnapshot(ctx, info.Path)
 		if snapErr != nil {
 			return Result{}, snapErr
 		}
@@ -184,7 +182,7 @@ func (h *Host) prepare(ctx context.Context, info model.Info, issue Issue, opts O
 	}
 	paused, err := h.VerifyBranch(ctx, info)
 	if err != nil {
-		if active, stateErr := gitexec.RebaseInProgress(ctx, info.Path); stateErr == nil && active {
+		if active, stateErr := h.Git.RebaseInProgress(ctx, info.Path); stateErr == nil && active {
 			return Result{}, &PreparationError{Reason: PreparationRebaseInProgress, Err: err}
 		}
 		return Result{}, err
@@ -194,7 +192,7 @@ func (h *Host) prepare(ctx context.Context, info model.Info, issue Issue, opts O
 	}
 	var expectedHead string
 	if !paused {
-		headInit, headInitErr := gitexec.ReadPublicationSource(ctx, info.Path, "rev-parse", "--verify", "HEAD^{commit}")
+		headInit, headInitErr := h.Git.ReadPublicationSource(ctx, info.Path, "rev-parse", "--verify", "HEAD^{commit}")
 		if headInitErr != nil {
 			return Result{}, headInitErr
 		}
@@ -227,33 +225,33 @@ func (h *Host) prepare(ctx context.Context, info model.Info, issue Issue, opts O
 			if err := validate(ctx); err != nil {
 				return Result{}, err
 			}
-			stillPaused, pausedErr := gitexec.RebaseInProgress(ctx, info.Path)
+			stillPaused, pausedErr := h.Git.RebaseInProgress(ctx, info.Path)
 			if pausedErr != nil {
 				return Result{}, pausedErr
 			}
 			if !stillPaused {
 				return Result{}, fmt.Errorf("%w: paused rebase ended before base recording", model.ErrMergeResolutionInvalid)
 			}
-			snapAfter, snapAfterErr := pausedRebaseSnapshot(ctx, info.Path)
+			snapAfter, snapAfterErr := h.Git.pausedRebaseSnapshot(ctx, info.Path)
 			if snapAfterErr != nil {
 				return Result{}, snapAfterErr
 			}
 			if snapAfter != rebaseSnapshotBefore {
 				return Result{}, fmt.Errorf("%w: paused rebase state changed before base recording", model.ErrMergeResolutionInvalid)
 			}
-			conflictsAfter, cAfterErr := ConflictPaths(ctx, info.Path)
+			conflictsAfter, cAfterErr := h.Git.ConflictPaths(ctx, info.Path)
 			if cAfterErr != nil {
 				return Result{}, cAfterErr
 			}
 			if !slices.Equal(conflictsAfter, prepared.ConflictPaths) {
 				return Result{}, fmt.Errorf("%w: paused rebase conflict paths changed before base recording", model.ErrMergeResolutionInvalid)
 			}
-			if refErr := RecordBase(ctx, info.Path, opts.TargetBranch, resolvedTarget, onto); refErr != nil {
+			if refErr := h.Git.RecordBase(ctx, info.Path, opts.TargetBranch, resolvedTarget, onto); refErr != nil {
 				return Result{}, refErr
 			}
 			return prepared, nil
 		}
-		unstaged, err := reworkHasUnstagedChanges(ctx, info.Path)
+		unstaged, err := h.Git.hasUnstagedChanges(ctx, info.Path)
 		if err != nil {
 			return Result{}, err
 		}
@@ -261,58 +259,58 @@ func (h *Host) prepare(ctx context.Context, info model.Info, issue Issue, opts O
 			if err := validate(ctx); err != nil {
 				return Result{}, err
 			}
-			stillPaused, pausedErr := gitexec.RebaseInProgress(ctx, info.Path)
+			stillPaused, pausedErr := h.Git.RebaseInProgress(ctx, info.Path)
 			if pausedErr != nil {
 				return Result{}, pausedErr
 			}
 			if !stillPaused {
 				return Result{}, fmt.Errorf("%w: paused rebase ended before base recording", model.ErrMergeResolutionInvalid)
 			}
-			snapAfter, snapAfterErr := pausedRebaseSnapshot(ctx, info.Path)
+			snapAfter, snapAfterErr := h.Git.pausedRebaseSnapshot(ctx, info.Path)
 			if snapAfterErr != nil {
 				return Result{}, snapAfterErr
 			}
 			if snapAfter != rebaseSnapshotBefore {
 				return Result{}, fmt.Errorf("%w: paused rebase state changed before base recording", model.ErrMergeResolutionInvalid)
 			}
-			unstagedAfter, uAfterErr := reworkHasUnstagedChanges(ctx, info.Path)
+			unstagedAfter, uAfterErr := h.Git.hasUnstagedChanges(ctx, info.Path)
 			if uAfterErr != nil {
 				return Result{}, uAfterErr
 			}
 			if !unstagedAfter {
 				return Result{}, fmt.Errorf("%w: paused rebase dirty state changed before base recording", model.ErrMergeResolutionInvalid)
 			}
-			if refErr := RecordBase(ctx, info.Path, opts.TargetBranch, resolvedTarget, onto); refErr != nil {
+			if refErr := h.Git.RecordBase(ctx, info.Path, opts.TargetBranch, resolvedTarget, onto); refErr != nil {
 				return Result{}, refErr
 			}
 			prepared.Status = model.MergePrepareStatusDirty
 			return prepared, nil
 		}
-		stagedBeforeCheck, sBeforeErr := gitexec.Run(ctx, info.Path, "diff", "--cached", "--ignore-submodules=none", "--name-only", "-z")
+		stagedBeforeCheck, sBeforeErr := h.Git.Run(ctx, info.Path, "diff", "--cached", "--ignore-submodules=none", "--name-only", "-z")
 		if sBeforeErr != nil {
 			return Result{}, sBeforeErr
 		}
 		if activeCommit != "" && (!rescheduledPick || stagedBeforeCheck != "") {
-			headNow, headErr := gitexec.ReadPublicationSource(ctx, info.Path, "rev-parse", "--verify", "HEAD^{commit}")
+			headNow, headErr := h.Git.ReadPublicationSource(ctx, info.Path, "rev-parse", "--verify", "HEAD^{commit}")
 			if headErr != nil {
 				return Result{}, headErr
 			}
 			if rescheduledPick {
-				if err := verifyStagedExactReplayTree(ctx, info.Path, strings.TrimSpace(headNow), activeCommit); err != nil {
+				if err := h.Git.verifyStagedExactReplayTree(ctx, info.Path, strings.TrimSpace(headNow), activeCommit); err != nil {
 					return Result{}, err
 				}
-			} else if err := verifyStagedConflictResolution(ctx, info.Path, strings.TrimSpace(headNow), activeCommit); err != nil {
+			} else if err := h.Git.verifyStagedConflictResolution(ctx, info.Path, strings.TrimSpace(headNow), activeCommit); err != nil {
 				return Result{}, err
 			}
 		}
-		rebaseSnapshotNow, snapErr := pausedRebaseSnapshot(ctx, info.Path)
+		rebaseSnapshotNow, snapErr := h.Git.pausedRebaseSnapshot(ctx, info.Path)
 		if snapErr != nil {
 			return Result{}, snapErr
 		}
 		if rebaseSnapshotNow != rebaseSnapshotBefore {
 			return Result{}, fmt.Errorf("%w: paused rebase state changed before continuation", model.ErrMergeResolutionInvalid)
 		}
-		stagedNow, sErr := gitexec.Run(ctx, info.Path, "diff", "--cached", "--ignore-submodules=none", "--name-only", "-z")
+		stagedNow, sErr := h.Git.Run(ctx, info.Path, "diff", "--cached", "--ignore-submodules=none", "--name-only", "-z")
 		if sErr != nil {
 			return Result{}, sErr
 		}
@@ -322,27 +320,27 @@ func (h *Host) prepare(ctx context.Context, info model.Info, issue Issue, opts O
 		if err := validate(ctx); err != nil {
 			return Result{}, err
 		}
-		rebaseSnapshotAfterValidate, snapAfterErr := pausedRebaseSnapshot(ctx, info.Path)
+		rebaseSnapshotAfterValidate, snapAfterErr := h.Git.pausedRebaseSnapshot(ctx, info.Path)
 		if snapAfterErr != nil {
 			return Result{}, snapAfterErr
 		}
 		if rebaseSnapshotAfterValidate != rebaseSnapshotBefore {
 			return Result{}, fmt.Errorf("%w: paused rebase state changed before continuation", model.ErrMergeResolutionInvalid)
 		}
-		unstagedBeforeContinue, uBeforeErr := reworkHasUnstagedChanges(ctx, info.Path)
+		unstagedBeforeContinue, uBeforeErr := h.Git.hasUnstagedChanges(ctx, info.Path)
 		if uBeforeErr != nil {
 			return Result{}, uBeforeErr
 		}
 		if unstagedBeforeContinue {
 			return Result{}, fmt.Errorf("%w: paused rebase working tree changed before continuation", model.ErrMergeResolutionInvalid)
 		}
-		if refErr := RecordBase(ctx, info.Path, opts.TargetBranch, resolvedTarget, onto); refErr != nil {
+		if refErr := h.Git.RecordBase(ctx, info.Path, opts.TargetBranch, resolvedTarget, onto); refErr != nil {
 			return Result{}, refErr
 		}
 		if rescheduledPick {
 			var stagedAddedPaths []string
 			if stagedNow != "" {
-				deletedRaw, delErr := gitexec.Run(ctx, info.Path, "diff", "--cached", "--no-renames", "--diff-filter=D", "--ignore-submodules=none", "--name-only", "-z")
+				deletedRaw, delErr := h.Git.Run(ctx, info.Path, "diff", "--cached", "--no-renames", "--diff-filter=D", "--ignore-submodules=none", "--name-only", "-z")
 				if delErr != nil {
 					return Result{}, delErr
 				}
@@ -352,7 +350,7 @@ func (h *Host) prepare(ctx context.Context, info model.Info, issue Issue, opts O
 						deletedPaths = append(deletedPaths, name)
 					}
 				}
-				addedRaw, addErr := gitexec.Run(ctx, info.Path, "diff", "--cached", "--no-renames", "--diff-filter=A", "--ignore-submodules=none", "--name-only", "-z")
+				addedRaw, addErr := h.Git.Run(ctx, info.Path, "diff", "--cached", "--no-renames", "--diff-filter=A", "--ignore-submodules=none", "--name-only", "-z")
 				if addErr != nil {
 					return Result{}, addErr
 				}
@@ -367,12 +365,12 @@ func (h *Host) prepare(ctx context.Context, info model.Info, issue Issue, opts O
 			}
 			var pendingAddedPaths []string
 			if len(pendingCommits) > 0 {
-				headForReplay, hReplayErr := gitexec.ReadPublicationSource(ctx, info.Path, "rev-parse", "--verify", "HEAD^{commit}")
+				headForReplay, hReplayErr := h.Git.ReadPublicationSource(ctx, info.Path, "rev-parse", "--verify", "HEAD^{commit}")
 				if hReplayErr != nil {
 					return Result{}, hReplayErr
 				}
 				var replayErr error
-				pendingAddedPaths, replayErr = gitexec.IsolatedReplayWritePaths(ctx, info.Path, strings.TrimSpace(headForReplay), pendingCommits)
+				pendingAddedPaths, replayErr = h.Git.IsolatedReplayWritePaths(ctx, info.Path, strings.TrimSpace(headForReplay), pendingCommits)
 				if replayErr != nil {
 					return Result{}, replayErr
 				}
@@ -399,7 +397,7 @@ func (h *Host) prepare(ctx context.Context, info model.Info, issue Issue, opts O
 					}
 				}
 				lsArgs := append([]string{"--literal-pathspecs", "ls-tree", "-r", "-z", "--name-only", "HEAD", "--"}, lookupPaths...)
-				headTrackedRaw, hErr := gitexec.ReadPublicationSource(ctx, info.Path, lsArgs...)
+				headTrackedRaw, hErr := h.Git.ReadPublicationSource(ctx, info.Path, lsArgs...)
 				if hErr != nil {
 					return Result{}, hErr
 				}
@@ -414,7 +412,7 @@ func (h *Host) prepare(ctx context.Context, info model.Info, issue Issue, opts O
 				}
 			}
 			if stagedNow != "" {
-				if _, resetErr := gitexec.Run(ctx, info.Path, "reset", "--hard", "HEAD"); resetErr != nil {
+				if _, resetErr := h.Git.Run(ctx, info.Path, "reset", "--hard", "HEAD"); resetErr != nil {
 					return Result{}, resetErr
 				}
 			}
@@ -431,38 +429,37 @@ func (h *Host) prepare(ctx context.Context, info model.Info, issue Issue, opts O
 		}
 		continueArgs = append(continueArgs, "rebase", "--continue")
 		replayOut, replayErr := h.RunCommit(ctx, info.Path, []string{"LC_ALL=C"}, continueArgs...)
-		var commandErr *gitexec.CommandError
-		if errors.As(replayErr, &commandErr) && (strings.Contains(replayOut, "No changes - did you forget to use 'git add'?") || strings.Contains(commandErr.Output, "No changes - did you forget to use 'git add'?") || strings.Contains(commandErr.Output, `run "git rebase --skip"`)) {
-			if conflicts, cErr := ConflictPaths(ctx, info.Path); cErr == nil && len(conflicts) == 0 {
-				if staged, sErr := gitexec.Run(ctx, info.Path, "diff", "--cached", "--ignore-submodules=none", "--name-only", "-z"); sErr == nil && staged == "" {
+		if _, replayCmdOut, ok := h.Git.commandError(replayErr); ok && (strings.Contains(replayOut, "No changes - did you forget to use 'git add'?") || strings.Contains(replayCmdOut, "No changes - did you forget to use 'git add'?") || strings.Contains(replayCmdOut, `run "git rebase --skip"`)) {
+			if conflicts, cErr := h.Git.ConflictPaths(ctx, info.Path); cErr == nil && len(conflicts) == 0 {
+				if staged, sErr := h.Git.Run(ctx, info.Path, "diff", "--cached", "--ignore-submodules=none", "--name-only", "-z"); sErr == nil && staged == "" {
 					if !canSkipEmptyApply {
 						return Result{}, fmt.Errorf("%w: paused apply rebase active commit has non-conflicted changes", model.ErrMergeResolutionInvalid)
 					}
 					if err := validate(ctx); err != nil {
 						return Result{}, err
 					}
-					skipSnapAfter, snapSkipAfterErr := pausedRebaseSnapshot(ctx, info.Path)
+					skipSnapAfter, snapSkipAfterErr := h.Git.pausedRebaseSnapshot(ctx, info.Path)
 					if snapSkipAfterErr != nil {
 						return Result{}, snapSkipAfterErr
 					}
 					if skipSnapAfter.meta != rebaseSnapshotBefore.meta {
 						return Result{}, fmt.Errorf("%w: paused rebase state changed before skip", model.ErrMergeResolutionInvalid)
 					}
-					conflictsAfter, cAfterErr := ConflictPaths(ctx, info.Path)
+					conflictsAfter, cAfterErr := h.Git.ConflictPaths(ctx, info.Path)
 					if cAfterErr != nil {
 						return Result{}, cAfterErr
 					}
 					if len(conflictsAfter) > 0 {
 						return Result{}, fmt.Errorf("%w: paused rebase conflicts changed before skip", model.ErrMergeResolutionInvalid)
 					}
-					stagedAfter, sAfterErr := gitexec.Run(ctx, info.Path, "diff", "--cached", "--ignore-submodules=none", "--name-only", "-z")
+					stagedAfter, sAfterErr := h.Git.Run(ctx, info.Path, "diff", "--cached", "--ignore-submodules=none", "--name-only", "-z")
 					if sAfterErr != nil {
 						return Result{}, sAfterErr
 					}
 					if stagedAfter != "" {
 						return Result{}, fmt.Errorf("%w: paused rebase staged changes changed before skip", model.ErrMergeResolutionInvalid)
 					}
-					unstagedAfter, uAfterErr := reworkHasUnstagedChanges(ctx, info.Path)
+					unstagedAfter, uAfterErr := h.Git.hasUnstagedChanges(ctx, info.Path)
 					if uAfterErr != nil {
 						return Result{}, uAfterErr
 					}
@@ -477,7 +474,7 @@ func (h *Host) prepare(ctx context.Context, info model.Info, issue Issue, opts O
 		if err != nil {
 			return Result{}, err
 		}
-		if replayed.Status == model.MergePrepareStatusDirty && errors.As(replayErr, &commandErr) && strings.Contains(commandErr.Output, "you have staged changes in your working tree") {
+		if _, replayCmdOut, ok := h.Git.commandError(replayErr); replayed.Status == model.MergePrepareStatusDirty && ok && strings.Contains(replayCmdOut, "you have staged changes in your working tree") {
 			if err := validate(ctx); err != nil {
 				return Result{}, err
 			}
@@ -510,7 +507,7 @@ func (h *Host) prepare(ctx context.Context, info model.Info, issue Issue, opts O
 	if err := h.EnsureHeadRefDirs(ctx, info.Path); err != nil {
 		return Result{}, err
 	}
-	dirty, err := WorktreeDirty(ctx, info.Path)
+	dirty, err := h.Git.WorktreeDirty(ctx, info.Path)
 	if err != nil {
 		return Result{}, err
 	}
@@ -525,24 +522,24 @@ func (h *Host) prepare(ctx context.Context, info model.Info, issue Issue, opts O
 		if err != nil {
 			return Result{}, err
 		}
-		headBefore, err := gitexec.Run(ctx, info.Path, "rev-parse", "--verify", "HEAD")
+		headBefore, err := h.Git.Run(ctx, info.Path, "rev-parse", "--verify", "HEAD")
 		if err != nil {
 			return Result{}, err
 		}
 		headBefore = strings.TrimSpace(headBefore)
-		indexBefore, err := IndexChecksum(ctx, info.Path)
+		indexBefore, err := h.Git.IndexChecksum(ctx, info.Path)
 		if err != nil {
 			return Result{}, err
 		}
 		if isTransaction || !matches(ctx, info.Path) {
 			return Result{Status: model.MergePrepareStatusDirty}, nil
 		}
-		staged, err := gitexec.Run(ctx, info.Path, "diff", "--cached", "--raw", "HEAD")
+		staged, err := h.Git.Run(ctx, info.Path, "diff", "--cached", "--raw", "HEAD")
 		if err != nil {
 			return Result{}, err
 		}
 		if staged != "" {
-			staged, err = gitexec.Run(ctx, info.Path, "diff", "--cached", "--raw", treeSHA)
+			staged, err = h.Git.Run(ctx, info.Path, "diff", "--cached", "--raw", treeSHA)
 			if err != nil {
 				return Result{}, err
 			}
@@ -553,33 +550,33 @@ func (h *Host) prepare(ctx context.Context, info model.Info, issue Issue, opts O
 		if err := validate(ctx); err != nil {
 			return Result{}, err
 		}
-		branchNow, branchErr := gitexec.Run(ctx, info.Path, "symbolic-ref", "HEAD")
+		branchNow, branchErr := h.Git.Run(ctx, info.Path, "symbolic-ref", "HEAD")
 		if branchErr != nil || strings.TrimSpace(branchNow) != "refs/heads/"+info.Branch {
 			return Result{}, fmt.Errorf("%w: rework branch changed", model.ErrMergeResolutionInvalid)
 		}
-		headNow, err := gitexec.Run(ctx, info.Path, "rev-parse", "--verify", "HEAD")
+		headNow, err := h.Git.Run(ctx, info.Path, "rev-parse", "--verify", "HEAD")
 		if err != nil {
 			return Result{}, err
 		}
-		indexNow, err := IndexChecksum(ctx, info.Path)
+		indexNow, err := h.Git.IndexChecksum(ctx, info.Path)
 		if err != nil {
 			return Result{}, err
 		}
 		if strings.TrimSpace(headNow) != headBefore || indexNow != indexBefore {
 			return Result{Status: model.MergePrepareStatusDirty}, nil
 		}
-		if _, err := gitexec.Run(ctx, info.Path, "read-tree", treeSHA); err != nil {
+		if _, err := h.Git.Run(ctx, info.Path, "read-tree", treeSHA); err != nil {
 			return Result{}, fmt.Errorf("stage restored rework checkpoint: %w", err)
 		}
 		if _, err := h.RunCommit(ctx, info.Path, nil, "-c", "core.hooksPath="+os.DevNull, "commit", "-m", "fix: restore "+issue.Identifier+" checkpoint"); err != nil {
 			return Result{}, fmt.Errorf("commit restored rework checkpoint: %w", err)
 		}
-		restoredHead, restoredHeadErr := gitexec.ReadPublicationSource(ctx, info.Path, "rev-parse", "--verify", "HEAD^{commit}")
+		restoredHead, restoredHeadErr := h.Git.ReadPublicationSource(ctx, info.Path, "rev-parse", "--verify", "HEAD^{commit}")
 		if restoredHeadErr != nil {
 			return Result{}, restoredHeadErr
 		}
 		expectedHead = strings.TrimSpace(restoredHead)
-		dirty, err := WorktreeDirty(ctx, info.Path)
+		dirty, err := h.Git.WorktreeDirty(ctx, info.Path)
 		if err != nil {
 			return Result{}, err
 		}
@@ -597,7 +594,7 @@ func (h *Host) prepare(ctx context.Context, info model.Info, issue Issue, opts O
 		return Result{}, err
 	}
 	if issue.HasSource {
-		head, err := gitexec.Run(ctx, info.Path, "rev-parse", "HEAD")
+		head, err := h.Git.Run(ctx, info.Path, "rev-parse", "HEAD")
 		if err != nil {
 			return Result{}, err
 		}
@@ -605,31 +602,29 @@ func (h *Host) prepare(ctx context.Context, info model.Info, issue Issue, opts O
 		if expectedHead != "" && head != expectedHead {
 			return Result{}, fmt.Errorf("%w: rework head changed during verification", model.ErrMergeResolutionInvalid)
 		}
-		_, sourceErr := gitexec.Run(ctx, info.Path, "merge-base", "--is-ancestor", issue.SourceVersionHeadSHA, head)
+		_, sourceErr := h.Git.Run(ctx, info.Path, "merge-base", "--is-ancestor", issue.SourceVersionHeadSHA, head)
 		if sourceErr != nil {
-			var commandErr *gitexec.CommandError
-			if !errors.As(sourceErr, &commandErr) || commandErr.ExitCode != 1 {
+			if exitCode, _, ok := h.Git.commandError(sourceErr); !ok || exitCode != 1 {
 				return Result{}, fmt.Errorf("verify retained rework ancestry: %w", sourceErr)
 			}
 		}
 		alreadyRebasedToBase := false
 		if head != issue.SourceVersionHeadSHA {
 			for _, ref := range []string{model.WorktreeReworkBranchRef(opts.TargetBranch), model.WorktreeReworkBranchRef(targetBranch), model.WorktreeReworkPendingRef} {
-				if rawBase, recErr := gitexec.ReadPublicationSource(ctx, info.Path, "rev-parse", "--verify", "--quiet", ref+"^{commit}"); recErr == nil && strings.TrimSpace(rawBase) == head {
+				if rawBase, recErr := h.Git.ReadPublicationSource(ctx, info.Path, "rev-parse", "--verify", "--quiet", ref+"^{commit}"); recErr == nil && strings.TrimSpace(rawBase) == head {
 					alreadyRebasedToBase = true
 					break
 				}
 			}
 		}
 		if sourceErr == nil && !alreadyRebasedToBase {
-			merged, err := gitexec.Run(ctx, info.Path, "merge-tree", "--write-tree", "--merge-base="+issue.SourceVersionBaseSHA, base, head)
+			merged, err := h.Git.Run(ctx, info.Path, "merge-tree", "--write-tree", "--merge-base="+issue.SourceVersionBaseSHA, base, head)
 			if err != nil {
-				var commandErr *gitexec.CommandError
-				if !errors.As(err, &commandErr) || commandErr.ExitCode != 1 {
+				if exitCode, _, ok := h.Git.commandError(err); !ok || exitCode != 1 {
 					return Result{}, fmt.Errorf("compare retained rework source: %w", err)
 				}
 			} else {
-				tree, err := gitexec.Run(ctx, info.Path, "rev-parse", base+"^{tree}")
+				tree, err := h.Git.Run(ctx, info.Path, "rev-parse", base+"^{tree}")
 				if err != nil {
 					return Result{}, err
 				}
@@ -637,11 +632,11 @@ func (h *Host) prepare(ctx context.Context, info model.Info, issue Issue, opts O
 					if err := validate(ctx); err != nil {
 						return Result{}, err
 					}
-					branchNow, branchErr := gitexec.Run(ctx, info.Path, "symbolic-ref", "HEAD")
+					branchNow, branchErr := h.Git.Run(ctx, info.Path, "symbolic-ref", "HEAD")
 					if branchErr != nil || strings.TrimSpace(branchNow) != "refs/heads/"+info.Branch {
 						return Result{}, fmt.Errorf("%w: rework branch changed", model.ErrMergeResolutionInvalid)
 					}
-					headNow, headErr := gitexec.Run(ctx, info.Path, "rev-parse", "--verify", "HEAD")
+					headNow, headErr := h.Git.Run(ctx, info.Path, "rev-parse", "--verify", "HEAD")
 					if headErr != nil {
 						return Result{}, headErr
 					}
@@ -649,11 +644,11 @@ func (h *Host) prepare(ctx context.Context, info model.Info, issue Issue, opts O
 						return Result{}, fmt.Errorf("%w: rework head changed during verification", model.ErrMergeResolutionInvalid)
 					}
 					if base != head {
-						if refErr := RecordBase(ctx, info.Path, opts.TargetBranch, targetBranch, base); refErr != nil {
+						if refErr := h.Git.RecordBase(ctx, info.Path, opts.TargetBranch, targetBranch, base); refErr != nil {
 							return Result{}, refErr
 						}
 					}
-					dirtyNow, dirtyErr := WorktreeDirty(ctx, info.Path)
+					dirtyNow, dirtyErr := h.Git.WorktreeDirty(ctx, info.Path)
 					if dirtyErr != nil {
 						return Result{}, dirtyErr
 					}
@@ -671,26 +666,26 @@ func (h *Host) prepare(ctx context.Context, info model.Info, issue Issue, opts O
 	if err := validate(ctx); err != nil {
 		return Result{}, err
 	}
-	branchNow, branchErr := gitexec.Run(ctx, info.Path, "symbolic-ref", "HEAD")
+	branchNow, branchErr := h.Git.Run(ctx, info.Path, "symbolic-ref", "HEAD")
 	if branchErr != nil || strings.TrimSpace(branchNow) != "refs/heads/"+info.Branch {
 		return Result{}, fmt.Errorf("%w: rework branch changed", model.ErrMergeResolutionInvalid)
 	}
-	headBeforeStart, headBeforeStartErr := gitexec.ReadPublicationSource(ctx, info.Path, "rev-parse", "--verify", "HEAD^{commit}")
+	headBeforeStart, headBeforeStartErr := h.Git.ReadPublicationSource(ctx, info.Path, "rev-parse", "--verify", "HEAD^{commit}")
 	if headBeforeStartErr != nil {
 		return Result{}, headBeforeStartErr
 	}
 	if expectedHead != "" && strings.TrimSpace(headBeforeStart) != expectedHead {
 		return Result{}, fmt.Errorf("%w: rework head changed before rebase", model.ErrMergeResolutionInvalid)
 	}
-	if gitexec.ValidHead(base) {
-		if prevPending, pErr := gitexec.ReadPublicationSource(ctx, info.Path, "rev-parse", "--verify", "--quiet", model.WorktreeReworkPendingRef+"^{commit}"); pErr == nil {
+	if h.Git.ValidHead(base) {
+		if prevPending, pErr := h.Git.ReadPublicationSource(ctx, info.Path, "rev-parse", "--verify", "--quiet", model.WorktreeReworkPendingRef+"^{commit}"); pErr == nil {
 			if prev := strings.TrimSpace(prevPending); prev != "" && prev == strings.TrimSpace(headBeforeStart) {
-				if refErr := RecordBase(ctx, info.Path, opts.TargetBranch, targetBranch, prev); refErr != nil {
+				if refErr := h.Git.RecordBase(ctx, info.Path, opts.TargetBranch, targetBranch, prev); refErr != nil {
 					return Result{}, refErr
 				}
 			}
 		}
-		if _, refErr := gitexec.Run(ctx, info.Path, "-c", "core.hooksPath="+os.DevNull, "update-ref", "--no-deref", model.WorktreeReworkPendingRef, base); refErr != nil {
+		if _, refErr := h.Git.Run(ctx, info.Path, "-c", "core.hooksPath="+os.DevNull, "update-ref", "--no-deref", model.WorktreeReworkPendingRef, base); refErr != nil {
 			return Result{}, fmt.Errorf("record pending rework base: %w", refErr)
 		}
 	}
@@ -699,7 +694,7 @@ func (h *Host) prepare(ctx context.Context, info model.Info, issue Issue, opts O
 	if err == nil && (prepared.Status == model.MergePrepareStatusClean || prepared.Status == model.MergePrepareStatusConflict) {
 		var conflictSnapBefore rebaseSnapshot
 		if prepared.Status == model.MergePrepareStatusConflict {
-			snap, snapErr := pausedRebaseSnapshot(ctx, info.Path)
+			snap, snapErr := h.Git.pausedRebaseSnapshot(ctx, info.Path)
 			if snapErr != nil {
 				return Result{}, snapErr
 			}
@@ -709,11 +704,11 @@ func (h *Host) prepare(ctx context.Context, info model.Info, issue Issue, opts O
 			return Result{}, valErr
 		}
 		if prepared.Status == model.MergePrepareStatusClean {
-			branchAfter, branchAfterErr := gitexec.Run(ctx, info.Path, "symbolic-ref", "HEAD")
+			branchAfter, branchAfterErr := h.Git.Run(ctx, info.Path, "symbolic-ref", "HEAD")
 			if branchAfterErr != nil || strings.TrimSpace(branchAfter) != "refs/heads/"+info.Branch {
 				return Result{}, fmt.Errorf("%w: rework branch changed after rebase", model.ErrMergeResolutionInvalid)
 			}
-			headAfter, headAfterErr := gitexec.ReadPublicationSource(ctx, info.Path, "rev-parse", "--verify", "HEAD^{commit}")
+			headAfter, headAfterErr := h.Git.ReadPublicationSource(ctx, info.Path, "rev-parse", "--verify", "HEAD^{commit}")
 			if headAfterErr != nil {
 				return Result{}, headAfterErr
 			}
@@ -722,21 +717,21 @@ func (h *Host) prepare(ctx context.Context, info model.Info, issue Issue, opts O
 			}
 		}
 		if prepared.Status == model.MergePrepareStatusConflict {
-			stillPaused, pausedErr := gitexec.RebaseInProgress(ctx, info.Path)
+			stillPaused, pausedErr := h.Git.RebaseInProgress(ctx, info.Path)
 			if pausedErr != nil {
 				return Result{}, pausedErr
 			}
 			if !stillPaused {
 				return Result{}, fmt.Errorf("%w: paused rebase ended before base recording", model.ErrMergeResolutionInvalid)
 			}
-			conflictSnapAfter, snapAfterErr := pausedRebaseSnapshot(ctx, info.Path)
+			conflictSnapAfter, snapAfterErr := h.Git.pausedRebaseSnapshot(ctx, info.Path)
 			if snapAfterErr != nil {
 				return Result{}, snapAfterErr
 			}
 			if conflictSnapAfter != conflictSnapBefore {
 				return Result{}, fmt.Errorf("%w: paused rebase state changed after rebase", model.ErrMergeResolutionInvalid)
 			}
-			conflictsAfter, cAfterErr := ConflictPaths(ctx, info.Path)
+			conflictsAfter, cAfterErr := h.Git.ConflictPaths(ctx, info.Path)
 			if cAfterErr != nil {
 				return Result{}, cAfterErr
 			}
@@ -744,12 +739,12 @@ func (h *Host) prepare(ctx context.Context, info model.Info, issue Issue, opts O
 				return Result{}, fmt.Errorf("%w: paused rebase conflict paths changed after rebase", model.ErrMergeResolutionInvalid)
 			}
 		}
-		if refErr := RecordBase(ctx, info.Path, opts.TargetBranch, targetBranch, base); refErr != nil {
+		if refErr := h.Git.RecordBase(ctx, info.Path, opts.TargetBranch, targetBranch, base); refErr != nil {
 			err = refErr
 		}
 	}
 	if err == nil && prepared.Status == model.MergePrepareStatusClean {
-		dirtyNow, dirtyErr := WorktreeDirty(ctx, info.Path)
+		dirtyNow, dirtyErr := h.Git.WorktreeDirty(ctx, info.Path)
 		if dirtyErr != nil {
 			return Result{}, dirtyErr
 		}
@@ -785,23 +780,23 @@ func (h *Host) FinalizeNativeWork(ctx context.Context, info model.Info, issue Is
 		return "", err
 	}
 	if !paused {
-		headBefore, err := gitexec.Run(ctx, info.Path, "rev-parse", "--verify", "HEAD")
+		headBefore, err := h.Git.Run(ctx, info.Path, "rev-parse", "--verify", "HEAD")
 		if err != nil {
 			return "", err
 		}
 		headBefore = strings.TrimSpace(headBefore)
-		indexBefore, err := IndexChecksum(ctx, info.Path)
+		indexBefore, err := h.Git.IndexChecksum(ctx, info.Path)
 		if err != nil {
 			return "", err
 		}
-		unstaged, err := reworkHasUnstagedChanges(ctx, info.Path)
+		unstaged, err := h.Git.hasUnstagedChanges(ctx, info.Path)
 		if err != nil {
 			return "", err
 		}
 		if unstaged {
 			return "", &SourceFinalizationIncomplete{Status: model.MergePrepareStatusDirty}
 		}
-		staged, err := gitexec.Run(ctx, info.Path, "diff", "--cached", "--ignore-submodules=none", "--name-only", "-z")
+		staged, err := h.Git.Run(ctx, info.Path, "diff", "--cached", "--ignore-submodules=none", "--name-only", "-z")
 		if err != nil {
 			return "", err
 		}
@@ -812,22 +807,22 @@ func (h *Host) FinalizeNativeWork(ctx context.Context, info model.Info, issue Is
 			if err := validate(ctx); err != nil {
 				return "", err
 			}
-			branchNow, branchErr := gitexec.Run(ctx, info.Path, "symbolic-ref", "HEAD")
+			branchNow, branchErr := h.Git.Run(ctx, info.Path, "symbolic-ref", "HEAD")
 			if branchErr != nil || strings.TrimSpace(branchNow) != "refs/heads/"+info.Branch {
 				return "", fmt.Errorf("%w: finalized branch changed before commit", model.ErrMergeResolutionInvalid)
 			}
-			headNow, headErr := gitexec.Run(ctx, info.Path, "rev-parse", "--verify", "HEAD")
+			headNow, headErr := h.Git.Run(ctx, info.Path, "rev-parse", "--verify", "HEAD")
 			if headErr != nil {
 				return "", headErr
 			}
-			indexNow, indexErr := IndexChecksum(ctx, info.Path)
+			indexNow, indexErr := h.Git.IndexChecksum(ctx, info.Path)
 			if indexErr != nil {
 				return "", indexErr
 			}
 			if strings.TrimSpace(headNow) != headBefore || indexNow != indexBefore {
 				return "", fmt.Errorf("%w: finalized checkout changed before commit", model.ErrMergeResolutionInvalid)
 			}
-			unstagedNow, unstagedErr := reworkHasUnstagedChanges(ctx, info.Path)
+			unstagedNow, unstagedErr := h.Git.hasUnstagedChanges(ctx, info.Path)
 			if unstagedErr != nil {
 				return "", unstagedErr
 			}
@@ -841,7 +836,7 @@ func (h *Host) FinalizeNativeWork(ctx context.Context, info model.Info, issue Is
 		}
 	}
 	if !issue.NativeRework && !issue.NoChangeNeeded && !paused {
-		return "", verifyFinalizedWorktree(ctx, info.Path)
+		return "", h.Git.verifyFinalizedWorktree(ctx, info.Path)
 	}
 	if err := validate(ctx); err != nil {
 		return "", err
@@ -857,18 +852,18 @@ func (h *Host) FinalizeNativeWork(ctx context.Context, info model.Info, issue Is
 		if err := validate(ctx); err != nil {
 			return "", err
 		}
-		branchNow, branchErr := gitexec.Run(ctx, info.Path, "symbolic-ref", "HEAD")
+		branchNow, branchErr := h.Git.Run(ctx, info.Path, "symbolic-ref", "HEAD")
 		if branchErr != nil || strings.TrimSpace(branchNow) != "refs/heads/"+info.Branch {
 			return "", fmt.Errorf("%w: finalized branch changed before reconciliation commit", model.ErrMergeResolutionInvalid)
 		}
-		headNow, headErr := gitexec.Run(ctx, info.Path, "rev-parse", "--verify", "HEAD")
+		headNow, headErr := h.Git.Run(ctx, info.Path, "rev-parse", "--verify", "HEAD")
 		if headErr != nil {
 			return "", headErr
 		}
 		if strings.TrimSpace(headNow) != prepared.HeadSHA {
 			return "", fmt.Errorf("%w: finalized head changed before reconciliation commit", model.ErrMergeResolutionInvalid)
 		}
-		if err := verifyFinalizedWorktree(ctx, info.Path); err != nil {
+		if err := h.Git.verifyFinalizedWorktree(ctx, info.Path); err != nil {
 			return "", err
 		}
 		_, commitErr := h.RunCommit(ctx, info.Path, nil, "-c", "core.hooksPath="+os.DevNull, "commit", "--allow-empty", "-m", "fix: reconcile "+issue.Identifier)
@@ -876,7 +871,7 @@ func (h *Host) FinalizeNativeWork(ctx context.Context, info model.Info, issue Is
 			return "", commitErr
 		}
 	}
-	return prepared.BaseSHA, verifyFinalizedWorktree(ctx, info.Path)
+	return prepared.BaseSHA, h.Git.verifyFinalizedWorktree(ctx, info.Path)
 }
 
 func (h *Host) VerifyBranch(ctx context.Context, info model.Info) (bool, error) {
@@ -890,12 +885,12 @@ func (h *Host) VerifyBranch(ctx context.Context, info model.Info) (bool, error) 
 	if err := h.ValidateCreatedWorktree(ctx, info.Path); err != nil {
 		return false, err
 	}
-	paused, err := gitexec.RebaseInProgress(ctx, info.Path)
+	paused, err := h.Git.RebaseInProgress(ctx, info.Path)
 	if err != nil {
 		return false, err
 	}
 	if !paused {
-		branch, err := gitexec.Run(ctx, info.Path, "symbolic-ref", "HEAD")
+		branch, err := h.Git.Run(ctx, info.Path, "symbolic-ref", "HEAD")
 		if err != nil {
 			return false, err
 		}
@@ -904,16 +899,15 @@ func (h *Host) VerifyBranch(ctx context.Context, info model.Info) (bool, error) 
 		}
 		return false, nil
 	}
-	if ref, err := gitexec.ReadPublicationSource(ctx, info.Path, "symbolic-ref", "--quiet", "HEAD"); err == nil && strings.TrimSpace(ref) != "" {
+	if ref, err := h.Git.ReadPublicationSource(ctx, info.Path, "symbolic-ref", "--quiet", "HEAD"); err == nil && strings.TrimSpace(ref) != "" {
 		return false, fmt.Errorf("%w: paused rebase HEAD must be detached", model.ErrMergeResolutionInvalid)
 	} else if err != nil {
-		var commandErr *gitexec.CommandError
-		if !errors.As(err, &commandErr) || commandErr.ExitCode != 1 {
+		if exitCode, _, ok := h.Git.commandError(err); !ok || exitCode != 1 {
 			return false, err
 		}
 	}
 	for _, kind := range []string{"rebase-merge", "rebase-apply"} {
-		dir, err := gitexec.PathFor(ctx, info.Path, kind)
+		dir, err := h.Git.PathFor(ctx, info.Path, kind)
 		if err != nil {
 			return false, err
 		}
@@ -933,7 +927,7 @@ func (h *Host) VerifyBranch(ctx context.Context, info model.Info) (bool, error) 
 		if err != nil {
 			return false, err
 		}
-		branchHead, err := gitexec.Run(ctx, info.Path, "rev-parse", "refs/heads/"+info.Branch)
+		branchHead, err := h.Git.Run(ctx, info.Path, "rev-parse", "refs/heads/"+info.Branch)
 		if err != nil {
 			return false, err
 		}
