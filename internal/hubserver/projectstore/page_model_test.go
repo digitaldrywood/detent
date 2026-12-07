@@ -135,4 +135,18 @@ func TestModelPartsRoundTripStageBackend(t *testing.T) {
 	if flatOut.Stages["code"].Model == nil || *flatOut.Stages["code"].Model != "normal" {
 		t.Fatalf("flat literal model = %+v, want literal normal", flatOut.Stages["code"])
 	}
+
+	clearedBackendKindsOut, err := ModelFromParts([]ModelPart{
+		{Kind: "model", Enabled: new(true), BackendKinds: []string{}, StagesPresent: true},
+		{Kind: "stage", Name: "code", Model: new("gpt-6.1-sol"), Effort: new("high")},
+	})
+	if err != nil {
+		t.Fatalf("ModelFromParts(cleared backend_kinds) error = %v", err)
+	}
+	if clearedBackendKindsOut.Active() {
+		t.Fatalf("cleared backend_kinds page unexpectedly active: %+v", clearedBackendKindsOut)
+	}
+	if problems := clearedBackendKindsOut.Validate(); len(problems) > 0 {
+		t.Fatalf("cleared backend_kinds page invalid: %v", problems)
+	}
 }

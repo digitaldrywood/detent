@@ -557,6 +557,76 @@ func TestModelSelectionLegacyJSONDecoding(t *testing.T) {
 		t.Fatalf("re-enabled effective code effort = %q, want %q", got, "high")
 	}
 
+	// Legacy project override clearing backend_kinds disables selection when no stage pins a backend.
+	orgNoStageBackendsRaw := []byte(`{"enabled":true,"normal_model":"gpt-6.1-sol","complex_model":"gpt-6-astra","backend_kinds":["codex"],"default_level":"normal","levels":{"normal":{"model":"normal","effort":"high"}},"stages":{"plan":{"model":"complex","effort":"low","issue_complexity":false},"code":{"issue_complexity":true}}}`)
+	orgNoStageBackends, err := UnmarshalStoredModelSelection(orgNoStageBackendsRaw)
+	if err != nil {
+		t.Fatalf("UnmarshalStoredModelSelection(orgNoStageBackends) error = %v", err)
+	}
+	clearedBackendsOverride, err := UnmarshalStoredModelSelectionWithBase([]byte(`{"backend_kinds":[]}`), orgNoStageBackendsRaw)
+	if err != nil {
+		t.Fatalf("UnmarshalStoredModelSelectionWithBase(clearedBackends) error = %v", err)
+	}
+	clearedBackendsEffective := ResolveCloudModelSelection(orgNoStageBackends, clearedBackendsOverride)
+	if problems := clearedBackendsEffective.Validate(); len(problems) > 0 {
+		t.Fatalf("cleared backend_kinds effective invalid: %v", problems)
+	}
+	if clearedBackendsEffective.Active() {
+		t.Fatalf("cleared backend_kinds effective unexpectedly active: %+v", clearedBackendsEffective)
+	}
+
+	// Legacy project override clearing backend_kinds preserves stages with explicit backends and clears others.
+	clearedWithReviewBackendOverride, err := UnmarshalStoredModelSelectionWithBase([]byte(`{"backend_kinds":[]}`), []byte(legacyPayload))
+	if err != nil {
+		t.Fatalf("UnmarshalStoredModelSelectionWithBase(clearedWithReviewBackend) error = %v", err)
+	}
+	clearedWithReviewBackendEffective := ResolveCloudModelSelection(decoded, clearedWithReviewBackendOverride)
+	if problems := clearedWithReviewBackendEffective.Validate(); len(problems) > 0 {
+		t.Fatalf("cleared backend_kinds with review backend effective invalid: %v", problems)
+	}
+	if !clearedWithReviewBackendEffective.Active() {
+		t.Fatalf("cleared backend_kinds with review backend should stay active: %+v", clearedWithReviewBackendEffective)
+	}
+	if got := selectionString(clearedWithReviewBackendEffective.Stages["code"].Model); got != "" {
+		t.Fatalf("cleared backend_kinds code model = %q, want empty", got)
+	}
+	if got := selectionString(clearedWithReviewBackendEffective.Stages["code"].Effort); got != "" {
+		t.Fatalf("cleared backend_kinds code effort = %q, want empty", got)
+	}
+	if got := selectionString(clearedWithReviewBackendEffective.Stages["review"].Backend); got != "claude_code" {
+		t.Fatalf("cleared backend_kinds review backend = %q, want %q", got, "claude_code")
+	}
+	if got := selectionString(clearedWithReviewBackendEffective.Stages["review"].Model); got != "claude-fable-5-2" {
+		t.Fatalf("cleared backend_kinds review model = %q, want %q", got, "claude-fable-5-2")
+	}
+
+	// Legacy org with cleared backend_kinds can be re-enabled by a project restoring backend_kinds.
+	orgClearedBackendsRaw := []byte(`{"enabled":true,"normal_model":"gpt-6.1-sol","backend_kinds":[],"default_level":"normal","levels":{"normal":{"model":"normal","effort":"high"}},"stages":{"code":{"issue_complexity":true}}}`)
+	orgClearedBackends, err := UnmarshalStoredModelSelection(orgClearedBackendsRaw)
+	if err != nil {
+		t.Fatalf("UnmarshalStoredModelSelection(orgClearedBackends) error = %v", err)
+	}
+	if orgClearedBackends.Active() {
+		t.Fatalf("org cleared backend_kinds unexpectedly active: %+v", orgClearedBackends)
+	}
+	projectRestoredBackends, err := UnmarshalStoredModelSelectionWithBase([]byte(`{"backend_kinds":["codex"]}`), orgClearedBackendsRaw)
+	if err != nil {
+		t.Fatalf("UnmarshalStoredModelSelectionWithBase(projectRestoredBackends) error = %v", err)
+	}
+	restoredBackendsEffective := ResolveCloudModelSelection(orgClearedBackends, projectRestoredBackends)
+	if problems := restoredBackendsEffective.Validate(); len(problems) > 0 {
+		t.Fatalf("restored backend_kinds effective invalid: %v", problems)
+	}
+	if !restoredBackendsEffective.Active() {
+		t.Fatalf("restored backend_kinds effective should be active: %+v", restoredBackendsEffective)
+	}
+	if got := selectionString(restoredBackendsEffective.Stages["code"].Model); got != "gpt-6.1-sol" {
+		t.Fatalf("restored backend_kinds code model = %q, want %q", got, "gpt-6.1-sol")
+	}
+	if got := selectionString(restoredBackendsEffective.Stages["code"].Effort); got != "high" {
+		t.Fatalf("restored backend_kinds code effort = %q, want %q", got, "high")
+	}
+
 	// Current format_version rejects unknown versions, legacy fields, and trailing JSON data.
 	for _, bad := range []string{
 		`{"format_version":99,"enabled":true}`,

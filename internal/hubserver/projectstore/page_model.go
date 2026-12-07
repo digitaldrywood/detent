@@ -28,6 +28,7 @@ type legacyModelPartPayload struct {
 	Preset       *string                            `json:"preset,omitempty"`
 	NormalModel  *string                            `json:"normal_model,omitempty"`
 	ComplexModel *string                            `json:"complex_model,omitempty"`
+	BackendKinds *[]string                          `json:"backend_kinds,omitempty"`
 	DefaultLevel *string                            `json:"default_level,omitempty"`
 	Unavailable  *string                            `json:"unavailable,omitempty"`
 	Levels       map[string]legacyModelPartDefaults `json:"levels,omitempty"`
@@ -71,7 +72,7 @@ func ModelFromParts(parts []ModelPart) (config.ModelSelection, error) {
 	top := parts[0]
 	hasLegacy := top.Preset != nil || top.NormalModel != nil || top.ComplexModel != nil ||
 		top.DefaultLevel != nil || top.Unavailable != nil || top.LevelsPresent || top.RulesPresent ||
-		len(top.BackendKinds) > 0 || len(top.FallbackOrder) > 0
+		top.BackendKinds != nil || top.FallbackOrder != nil
 
 	var sources map[string]string
 	var levels map[string]legacyModelPartDefaults
@@ -148,6 +149,9 @@ func ModelFromParts(parts []ModelPart) (config.ModelSelection, error) {
 		Unavailable:  top.Unavailable,
 		Levels:       levels,
 		Sources:      sources,
+	}
+	if top.BackendKinds != nil {
+		payload.BackendKinds = &top.BackendKinds
 	}
 	if top.StagesPresent {
 		payload.Stages = &stages

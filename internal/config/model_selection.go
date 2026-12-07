@@ -218,6 +218,9 @@ func mergeLegacyModelSelection(base, overlay legacyModelSelection) legacyModelSe
 	if overlay.ComplexModel != nil {
 		merged.ComplexModel = overlay.ComplexModel
 	}
+	if overlay.BackendKinds != nil {
+		merged.BackendKinds = overlay.BackendKinds
+	}
 	if overlay.DefaultLevel != nil {
 		merged.DefaultLevel = overlay.DefaultLevel
 	}
@@ -354,6 +357,16 @@ func flattenLegacyModelSelection(raw legacyModelSelection, base *legacyModelSele
 	}
 
 	rawHasLegacyLadder := rawPresetSolFirst || raw.NormalModel != nil || raw.ComplexModel != nil || raw.DefaultLevel != nil || len(raw.Levels) > 0
+	rawClearedBackendKinds := raw.BackendKinds != nil && len(*raw.BackendKinds) == 0
+	baseClearedBackendKinds := base != nil && base.BackendKinds != nil && len(*base.BackendKinds) == 0
+	rawRestoredBackendKinds := baseClearedBackendKinds && raw.BackendKinds != nil && len(*raw.BackendKinds) > 0
+	effectiveClearedBackendKinds := rawClearedBackendKinds || (baseClearedBackendKinds && raw.BackendKinds == nil)
+	if rawRestoredBackendKinds {
+		if p.Enabled == nil && base.Enabled != nil && *base.Enabled {
+			p.Enabled = new(true)
+		}
+		rawHasLegacyLadder = true
+	}
 
 	flattenStage := func(name string, st legacyModelSelectionStage) ModelSelectionStage {
 		stage := ModelSelectionStage{
@@ -413,6 +426,53 @@ func flattenLegacyModelSelection(raw legacyModelSelection, base *legacyModelSele
 			stage.Effort = new(lvlEffort)
 		}
 		return stage
+	}
+
+	if effectiveClearedBackendKinds {
+		var effectiveStages map[string]legacyModelSelectionStage
+		if base != nil {
+			effectiveStages = mergeLegacyStages(base.Stages, raw.Stages)
+		} else {
+			effectiveStages = raw.Stages
+		}
+		stages := map[string]ModelSelectionStage{}
+		hasExplicitBackendStage := false
+		for name, st := range effectiveStages {
+			if selectionString(st.Backend) != "" {
+				hasExplicitBackendStage = true
+				stages[name] = flattenStage(name, st)
+			}
+		}
+		if !hasExplicitBackendStage {
+			p.Enabled = new(false)
+			return p
+		}
+		if p.Enabled == nil && base != nil && base.Enabled != nil && *base.Enabled {
+			p.Enabled = new(true)
+		}
+		if base != nil {
+			clearStage := func(name string, baseStage legacyModelSelectionStage) {
+				if _, kept := stages[name]; kept {
+					return
+				}
+				cleared := ModelSelectionStage{
+					Model:  new(""),
+					Effort: new(""),
+				}
+				if selectionString(baseStage.Backend) != "" {
+					cleared.Backend = new("")
+				}
+				stages[name] = cleared
+			}
+			for name, baseStage := range base.Stages {
+				clearStage(name, baseStage)
+			}
+			for _, name := range []string{"plan", "code", "rework", "review", "merge", "validator", "routine", "security_audit"} {
+				clearStage(name, base.Stages[name])
+			}
+		}
+		p.Stages = stages
+		return p
 	}
 
 	if raw.Stages != nil && len(raw.Stages) == 0 {

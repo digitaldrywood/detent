@@ -332,6 +332,48 @@ func TestCloudModelSelectionLegacyReadAndStrictMutation(t *testing.T) {
 		}
 	})
 
+	t.Run("project cleared backend_kinds override disables automatic selection for code", func(t *testing.T) {
+		defaultHub := hubfixture.NewHostedSecurity(t)
+		defaultOwner := defaultHub.User(t, "owner", "owner", "owner@example.test", "", "")
+		defaultContent := eventstore.NewContent(defaultHub.Config.RunDetails)
+		receipt, err := defaultContent.PrepareReceipt(t.Context(), eventstore.Receipt{OrganizationID: defaultHub.Primary}, []byte(`{"backend_kinds":[]}`))
+		if err != nil {
+			t.Fatalf("PrepareReceipt(cleared-backend-kinds project) error = %v", err)
+		}
+		if err := defaultHub.Repository.WriteTenant(t.Context(), defaultHub.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+			rec, err := w.ProjectRecord(t.Context(), defaultHub.Project)
+			if err != nil {
+				return err
+			}
+			rec.Settings.ModelKey = receipt.PayloadObjectKey
+			rec.Settings.ModelSHA256 = receipt.PayloadSHA256
+			rec.Settings.ModelBytes = receipt.PayloadBytes
+			rec.Settings.ModelContentBytes = receipt.PayloadContentBytes
+			return w.UpdateProjectModel(t.Context(), rec.Settings)
+		}); err != nil {
+			t.Fatalf("seed project cleared backend_kinds override: %v", err)
+		}
+		var delivered struct {
+			ModelSelection config.ModelSelection `json:"model_selection"`
+		}
+		res := defaultHub.Request(t, defaultOwner, http.MethodGet, defaultHub.Base, nil)
+		hubfixture.RequireStatus(t, res, http.StatusOK)
+		hubfixture.Decode(t, res, &delivered)
+
+		resolved := loadRunnerWorkflow(t, delivered.ModelSelection)
+		sel := agentselect.Resolve(t.Context(), agentselect.ResolveRequest[struct{}]{
+			Role:          "code",
+			Config:        resolved.Config,
+			BackendConfig: resolved.Config.Agents.Backends[0],
+		})
+		if sel.Err != nil {
+			t.Fatalf("agentselect.Resolve(code) error = %v", sel.Err)
+		}
+		if sel.Model != "" || sel.Effort != "" {
+			t.Fatalf("cleared backend_kinds Code selection = %q/%q, want empty model and effort", sel.Model, sel.Effort)
+		}
+	})
+
 	for _, tc := range []struct {
 		name         string
 		seedCodeRow  bool
