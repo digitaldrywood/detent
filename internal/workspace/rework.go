@@ -429,6 +429,13 @@ func (l *LocalGit) FinalizeNativeWork(ctx context.Context, info Info, issue Issu
 			if _, ffErr := runGitAt(ctx, info.Path, "merge", "--ff-only", base); ffErr != nil {
 				return "", fmt.Errorf("fast-forward no-change branch to current base: %w", withCommandOutput(ffErr))
 			}
+			afterHead, afterErr := runGitAt(ctx, info.Path, "rev-parse", "--verify", "HEAD")
+			if afterErr != nil {
+				return "", afterErr
+			}
+			if strings.TrimSpace(afterHead) != base {
+				return "", fmt.Errorf("%w: no-change completion has commits ahead of base", ErrMergeResolutionInvalid)
+			}
 		}
 	}
 	if !issue.NoChangeNeeded && gitexec.ValidHead(base) {

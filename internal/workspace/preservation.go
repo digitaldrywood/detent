@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -244,6 +245,22 @@ func (l *LocalGit) beginWorkspaceCleanup(ctx context.Context, info Info, issue I
 func retainedGitCommitCount(ctx context.Context, path, revision, branch string) (int, error) {
 	ctx, cancel := context.WithTimeout(ctx, failedWorkspacePreservationTimeout)
 	defer cancel()
+	remotesOut, err := runGitAt(ctx, path, "remote")
+	if err != nil {
+		return 0, fmt.Errorf("list git remotes: %w", err)
+	}
+	remotes := make([]string, 0)
+	for _, line := range strings.Split(remotesOut, "\n") {
+		if r := strings.TrimSpace(line); r != "" {
+			remotes = append(remotes, r)
+		}
+	}
+	slices.SortFunc(remotes, func(a, b string) int {
+		if len(a) != len(b) {
+			return len(b) - len(a)
+		}
+		return strings.Compare(a, b)
+	})
 	refsOut, err := runGitAt(ctx, path, "for-each-ref", "--format=%(refname) %(objectname)", "refs/remotes/")
 	if err != nil {
 		return 0, fmt.Errorf("inspect remote tracking refs: %w", err)
@@ -264,8 +281,14 @@ func retainedGitCommitCount(ctx context.Context, path, revision, branch string) 
 		if !ok {
 			continue
 		}
-		remote, remoteBranch, ok := strings.Cut(rest, "/")
-		if !ok || remote == "" || remoteBranch == "" || remoteBranch == "HEAD" {
+		remote, remoteBranch := "", ""
+		for _, candidate := range remotes {
+			if b, matched := strings.CutPrefix(rest, candidate+"/"); matched {
+				remote, remoteBranch = candidate, b
+				break
+			}
+		}
+		if remote == "" || remoteBranch == "" || remoteBranch == "HEAD" {
 			continue
 		}
 		if _, seen := byRemote[remote]; !seen {
