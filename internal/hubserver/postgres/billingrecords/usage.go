@@ -115,9 +115,21 @@ func PruneRequestBillingUsage(ctx context.Context, tx pgcore.Transaction, cutoff
 	if cutoff.IsZero() || limit < 1 || limit > 128 {
 		return corestore.ErrInvalidPage
 	}
-	if _, err := tx.DB.Exec(ctx, `DELETE FROM hosted_usage_receipts WHERE organization_id=$1 AND receipt_id IN (SELECT receipt_id FROM hosted_usage_receipts WHERE organization_id=$1 AND window_start <= $2 AND metric IN ('http_requests','http_duration_microseconds','http_response_bytes','http_request_bytes','http_request_bytes_known','api_mutations','heartbeats','ingested_events') ORDER BY window_start,receipt_id LIMIT $3)`, tx.Organization, cutoff, limit); err != nil {
+	if _, err := tx.DB.Exec(ctx, `DELETE FROM hosted_usage_receipts WHERE organization_id=$1 AND receipt_id IN (
+		SELECT receipt_id FROM (
+			(SELECT window_start,receipt_id FROM hosted_usage_receipts WHERE organization_id=$1 AND window_start <= $2 AND metric IN ('http_requests','http_duration_microseconds','http_response_bytes','http_request_bytes','http_request_bytes_known') ORDER BY window_start,receipt_id LIMIT $3)
+			UNION ALL
+			(SELECT window_start,receipt_id FROM hosted_usage_receipts WHERE organization_id=$1 AND window_start <= $2 AND metric IN ('api_mutations','heartbeats','ingested_events') ORDER BY window_start,receipt_id LIMIT $3)
+		) candidates ORDER BY window_start,receipt_id LIMIT $3
+	)`, tx.Organization, cutoff, limit); err != nil {
 		return pgcore.MapError(ctx, err)
 	}
-	_, err := tx.DB.Exec(ctx, `DELETE FROM hosted_usage_windows WHERE organization_id=$1 AND (window_start,metric) IN (SELECT window_start,metric FROM hosted_usage_windows WHERE organization_id=$1 AND window_start <= $2 AND metric IN ('http_requests','http_duration_microseconds','http_response_bytes','http_request_bytes','http_request_bytes_known','api_mutations','heartbeats','ingested_events') ORDER BY window_start,metric LIMIT $3)`, tx.Organization, cutoff, limit)
+	_, err := tx.DB.Exec(ctx, `DELETE FROM hosted_usage_windows WHERE organization_id=$1 AND (window_start,metric) IN (
+		SELECT window_start,metric FROM (
+			(SELECT window_start,metric FROM hosted_usage_windows WHERE organization_id=$1 AND window_start <= $2 AND metric IN ('http_requests','http_duration_microseconds','http_response_bytes','http_request_bytes','http_request_bytes_known') ORDER BY window_start,metric LIMIT $3)
+			UNION ALL
+			(SELECT window_start,metric FROM hosted_usage_windows WHERE organization_id=$1 AND window_start <= $2 AND metric IN ('api_mutations','heartbeats','ingested_events') ORDER BY window_start,metric LIMIT $3)
+		) candidates ORDER BY window_start,metric LIMIT $3
+	)`, tx.Organization, cutoff, limit)
 	return pgcore.MapError(ctx, err)
 }

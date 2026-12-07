@@ -82,12 +82,14 @@ func ReplaceRunnerProjectSkills(ctx context.Context, tx pgcore.Transaction, runn
 		return err
 	}
 	rows := make([][]any, 0, len(report))
+	semanticRows := make([][]any, 0, len(report))
 	for position, skill := range report {
 		record := runnerstore.ProjectSkill{OrganizationID: tx.Organization, RunnerID: runnerID, ProjectID: project, Position: position, Skill: skill, ReportedAt: receivedAt}
 		if err := record.Validate(); err != nil {
 			return err
 		}
 		rows = append(rows, []any{tx.Organization, runnerID, project, position, skill.Name, skill.Description, skill.Path, skill.Scope, skill.Enabled, skill.UserInvocable, skill.Invocation, receivedAt})
+		semanticRows = append(semanticRows, []any{tx.Organization, runnerID, project, position, skill.Name, skill.Description, skill.Path, skill.Scope, skill.Enabled, skill.UserInvocable, skill.Invocation})
 	}
 	table := ReportRows{Name: "runner_project_skills", Columns: "organization_id,runner_id,project_id,position,name,description,path,scope,enabled,user_invocable,invocation,reported_at", Types: "text,text,text,integer,text,text,text,text,boolean,boolean,text,timestamptz", Rows: rows}
 	equal, err := ReportRowsMatch(ctx, tx, runnerID, project, []ReportRows{table})
@@ -96,6 +98,17 @@ func ReplaceRunnerProjectSkills(ctx context.Context, tx pgcore.Transaction, runn
 	}
 	if equal {
 		return nil
+	}
+	if len(rows) > 0 {
+		semantic := ReportRows{Name: "runner_project_skills", Columns: "organization_id,runner_id,project_id,position,name,description,path,scope,enabled,user_invocable,invocation", Types: "text,text,text,integer,text,text,text,text,boolean,boolean,text", Rows: semanticRows}
+		semanticEqual, err := ReportRowsMatch(ctx, tx, runnerID, project, []ReportRows{semantic})
+		if err != nil {
+			return err
+		}
+		if semanticEqual {
+			_, err := tx.DB.Exec(ctx, `UPDATE runner_project_skills SET reported_at=$4 WHERE organization_id=$1 AND runner_id=$2 AND project_id=$3 AND reported_at IS DISTINCT FROM $4`, tx.Organization, runnerID, project, receivedAt)
+			return pgcore.MapError(ctx, err)
+		}
 	}
 	if _, err := tx.DB.Exec(ctx, `DELETE FROM runner_project_skills WHERE organization_id=$1 AND runner_id=$2 AND project_id=$3`, tx.Organization, runnerID, project); err != nil {
 		return pgcore.MapError(ctx, err)
