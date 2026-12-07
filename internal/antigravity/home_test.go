@@ -1,0 +1,338 @@
+package antigravity
+
+import (
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"testing"
+)
+
+func TestEnsureDarwinKeychains(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		goos  string
+		setup func(t *testing.T) (customHome string, userHomeDir func() (string, error), check func(t *testing.T))
+	}{
+		{
+			name: "creates symlink when absent on darwin",
+			goos: "darwin",
+			setup: func(t *testing.T) (string, func() (string, error), func(t *testing.T)) {
+				userHome := t.TempDir()
+				src := filepath.Join(userHome, "Library", "Keychains")
+				if err := os.MkdirAll(src, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				customHome := t.TempDir()
+				return customHome, func() (string, error) { return userHome, nil }, func(t *testing.T) {
+					dst := filepath.Join(customHome, "Library", "Keychains")
+					info, err := os.Lstat(dst)
+					if err != nil {
+						t.Fatalf("Lstat(%q) error = %v", dst, err)
+					}
+					if info.Mode()&os.ModeSymlink == 0 {
+						t.Fatalf("%q mode = %v, want symlink", dst, info.Mode())
+					}
+					gotTarget, err := filepath.EvalSymlinks(dst)
+					if err != nil {
+						t.Fatalf("EvalSymlinks(%q) error = %v", dst, err)
+					}
+					wantTarget, err := filepath.EvalSymlinks(src)
+					if err != nil {
+						t.Fatalf("EvalSymlinks(%q) error = %v", src, err)
+					}
+					if gotTarget != wantTarget {
+						t.Fatalf("symlink target = %q, want %q", gotTarget, wantTarget)
+					}
+				}
+			},
+		},
+		{
+			name: "no-op when destination directory already exists",
+			goos: "darwin",
+			setup: func(t *testing.T) (string, func() (string, error), func(t *testing.T)) {
+				userHome := t.TempDir()
+				if err := os.MkdirAll(filepath.Join(userHome, "Library", "Keychains"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				customHome := t.TempDir()
+				dst := filepath.Join(customHome, "Library", "Keychains")
+				if err := os.MkdirAll(dst, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				marker := filepath.Join(dst, "existing.keychain-db")
+				if err := os.WriteFile(marker, []byte("keep"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				return customHome, func() (string, error) { return userHome, nil }, func(t *testing.T) {
+					info, err := os.Lstat(dst)
+					if err != nil {
+						t.Fatalf("Lstat(%q) error = %v", dst, err)
+					}
+					if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+						t.Fatalf("%q mode = %v, want existing directory", dst, info.Mode())
+					}
+					got, err := os.ReadFile(marker)
+					if err != nil || string(got) != "keep" {
+						t.Fatalf("marker = (%q, %v), want keep", string(got), err)
+					}
+				}
+			},
+		},
+		{
+			name: "no-op when destination regular file already exists",
+			goos: "darwin",
+			setup: func(t *testing.T) (string, func() (string, error), func(t *testing.T)) {
+				userHome := t.TempDir()
+				if err := os.MkdirAll(filepath.Join(userHome, "Library", "Keychains"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				customHome := t.TempDir()
+				dst := filepath.Join(customHome, "Library", "Keychains")
+				if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(dst, []byte("existing-file"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				return customHome, func() (string, error) { return userHome, nil }, func(t *testing.T) {
+					info, err := os.Lstat(dst)
+					if err != nil {
+						t.Fatalf("Lstat(%q) error = %v", dst, err)
+					}
+					if !info.Mode().IsRegular() {
+						t.Fatalf("%q mode = %v, want regular file", dst, info.Mode())
+					}
+					got, err := os.ReadFile(dst)
+					if err != nil || string(got) != "existing-file" {
+						t.Fatalf("content = (%q, %v), want existing-file", string(got), err)
+					}
+				}
+			},
+		},
+		{
+			name: "no-op when destination symlink already exists",
+			goos: "darwin",
+			setup: func(t *testing.T) (string, func() (string, error), func(t *testing.T)) {
+				userHome := t.TempDir()
+				if err := os.MkdirAll(filepath.Join(userHome, "Library", "Keychains"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				otherTarget := filepath.Join(t.TempDir(), "custom-keychains")
+				if err := os.MkdirAll(otherTarget, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				customHome := t.TempDir()
+				dst := filepath.Join(customHome, "Library", "Keychains")
+				if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(otherTarget, dst); err != nil {
+					t.Fatal(err)
+				}
+				return customHome, func() (string, error) { return userHome, nil }, func(t *testing.T) {
+					gotTarget, err := os.Readlink(dst)
+					if err != nil {
+						t.Fatalf("Readlink(%q) error = %v", dst, err)
+					}
+					if gotTarget != otherTarget {
+						t.Fatalf("symlink target = %q, want %q", gotTarget, otherTarget)
+					}
+				}
+			},
+		},
+		{
+			name: "no-op when destination dangling symlink already exists",
+			goos: "darwin",
+			setup: func(t *testing.T) (string, func() (string, error), func(t *testing.T)) {
+				userHome := t.TempDir()
+				if err := os.MkdirAll(filepath.Join(userHome, "Library", "Keychains"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				missingTarget := filepath.Join(t.TempDir(), "missing-keychains")
+				customHome := t.TempDir()
+				dst := filepath.Join(customHome, "Library", "Keychains")
+				if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(missingTarget, dst); err != nil {
+					t.Fatal(err)
+				}
+				return customHome, func() (string, error) { return userHome, nil }, func(t *testing.T) {
+					gotTarget, err := os.Readlink(dst)
+					if err != nil {
+						t.Fatalf("Readlink(%q) error = %v", dst, err)
+					}
+					if gotTarget != missingTarget {
+						t.Fatalf("symlink target = %q, want %q", gotTarget, missingTarget)
+					}
+				}
+			},
+		},
+		{
+			name: "no-op when custom home equals user home",
+			goos: "darwin",
+			setup: func(t *testing.T) (string, func() (string, error), func(t *testing.T)) {
+				userHome := t.TempDir()
+				src := filepath.Join(userHome, "Library", "Keychains")
+				if err := os.MkdirAll(src, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				return userHome, func() (string, error) { return userHome, nil }, func(t *testing.T) {
+					info, err := os.Lstat(src)
+					if err != nil {
+						t.Fatalf("Lstat(%q) error = %v", src, err)
+					}
+					if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+						t.Fatalf("%q mode = %v, want original directory", src, info.Mode())
+					}
+				}
+			},
+		},
+		{
+			name: "no-op when custom home is a symlink to user home",
+			goos: "darwin",
+			setup: func(t *testing.T) (string, func() (string, error), func(t *testing.T)) {
+				userHome := t.TempDir()
+				src := filepath.Join(userHome, "Library", "Keychains")
+				if err := os.MkdirAll(src, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				aliasHome := filepath.Join(t.TempDir(), "home-alias")
+				if err := os.Symlink(userHome, aliasHome); err != nil {
+					t.Fatal(err)
+				}
+				return aliasHome, func() (string, error) { return userHome, nil }, func(t *testing.T) {
+					info, err := os.Lstat(src)
+					if err != nil {
+						t.Fatalf("Lstat(%q) error = %v", src, err)
+					}
+					if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+						t.Fatalf("%q mode = %v, want original directory", src, info.Mode())
+					}
+				}
+			},
+		},
+		{
+			name: "no-op when source keychains directory does not exist",
+			goos: "darwin",
+			setup: func(t *testing.T) (string, func() (string, error), func(t *testing.T)) {
+				userHome := t.TempDir()
+				customHome := t.TempDir()
+				return customHome, func() (string, error) { return userHome, nil }, func(t *testing.T) {
+					if _, err := os.Lstat(filepath.Join(customHome, "Library")); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("Lstat(Library) error = %v, want ErrNotExist", err)
+					}
+				}
+			},
+		},
+		{
+			name: "no-op when user home lookup fails",
+			goos: "darwin",
+			setup: func(t *testing.T) (string, func() (string, error), func(t *testing.T)) {
+				customHome := t.TempDir()
+				return customHome, func() (string, error) { return "", errors.New("home unavailable") }, func(t *testing.T) {
+					if _, err := os.Lstat(filepath.Join(customHome, "Library")); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("Lstat(Library) error = %v, want ErrNotExist", err)
+					}
+				}
+			},
+		},
+		{
+			name: "no-op on linux",
+			goos: "linux",
+			setup: func(t *testing.T) (string, func() (string, error), func(t *testing.T)) {
+				userHome := t.TempDir()
+				if err := os.MkdirAll(filepath.Join(userHome, "Library", "Keychains"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				customHome := t.TempDir()
+				return customHome, func() (string, error) { return userHome, nil }, func(t *testing.T) {
+					if _, err := os.Lstat(filepath.Join(customHome, "Library")); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("Lstat(Library) error = %v, want ErrNotExist", err)
+					}
+				}
+			},
+		},
+		{
+			name: "no-op on windows",
+			goos: "windows",
+			setup: func(t *testing.T) (string, func() (string, error), func(t *testing.T)) {
+				userHome := t.TempDir()
+				if err := os.MkdirAll(filepath.Join(userHome, "Library", "Keychains"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				customHome := t.TempDir()
+				return customHome, func() (string, error) { return userHome, nil }, func(t *testing.T) {
+					if _, err := os.Lstat(filepath.Join(customHome, "Library")); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("Lstat(Library) error = %v, want ErrNotExist", err)
+					}
+				}
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			customHome, userHomeDir, check := tt.setup(t)
+			if err := ensureDarwinKeychains(tt.goos, customHome, userHomeDir); err != nil {
+				t.Fatalf("ensureDarwinKeychains() error = %v", err)
+			}
+			check(t)
+		})
+	}
+}
+
+func TestReadCapacityPreservesDarwinKeychains(t *testing.T) {
+	t.Parallel()
+	customHome := t.TempDir()
+	usagePath := filepath.Join(t.TempDir(), "usage.json")
+	if err := os.WriteFile(usagePath, []byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.5}]}]}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var gotHome string
+	backend, err := NewAgentBackend(Options{
+		BackendID: "antigravity",
+		Home:      customHome,
+		CommandFactory: func(ctx context.Context, _ []string) *exec.Cmd {
+			return exec.CommandContext(ctx, "cat", usagePath)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := backend.ReadCapacity(t.Context()); err != nil {
+		t.Fatalf("ReadCapacity() error = %v", err)
+	}
+	if runtime.GOOS != "darwin" {
+		if _, err := os.Lstat(filepath.Join(customHome, "Library")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("non-darwin Lstat(Library) error = %v, want ErrNotExist", err)
+		}
+		return
+	}
+	userHome, err := os.UserHomeDir()
+	if err != nil {
+		return
+	}
+	src := filepath.Join(userHome, "Library", "Keychains")
+	if _, err := os.Stat(src); err != nil {
+		return
+	}
+	dst := filepath.Join(customHome, "Library", "Keychains")
+	gotHome, err = filepath.EvalSymlinks(dst)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(%q) error = %v", dst, err)
+	}
+	wantHome, err := filepath.EvalSymlinks(src)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(%q) error = %v", src, err)
+	}
+	if gotHome != wantHome {
+		t.Fatalf("keychains target = %q, want %q", gotHome, wantHome)
+	}
+}

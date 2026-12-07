@@ -80,8 +80,8 @@ func (b *AgentBackend) RunTurn(ctx context.Context, req runner.AgentTurnRequest,
 	}
 	cmd.Dir = req.Workspace
 	procgroup.SetEnvironment(cmd, req.Environment)
-	if b.options.Home != "" {
-		procgroup.SetEnvironment(cmd, procgroup.Environment{Variables: map[string]string{"HOME": b.options.Home}})
+	if err := b.applyHomeEnvironment(cmd); err != nil {
+		return result, &infrastructureError{err: err, startup: true}
 	}
 	procgroup.SetTempDir(cmd, req.TempDir)
 
