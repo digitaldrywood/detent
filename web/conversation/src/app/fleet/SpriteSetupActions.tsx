@@ -5,6 +5,7 @@ import { Badge } from "../../components/ui/badge.tsx";
 import { Popover, PopoverPopup, PopoverTrigger } from "../../components/ui/popover.tsx";
 import type { FleetRunner, SpritePool } from "../../contracts/account.ts";
 import { CopyableCommand, shellArgument } from "./EnrollRunner.tsx";
+import { isBackendPrerequisiteProblem, isProviderSignInProblem } from "./runnerPresentation.ts";
 
 export const SPRITE_SIGNING_ISSUE_URL =
   "https://cloud.detent.build/drywood-creek-consulting/detent/issues/2001";
@@ -35,12 +36,6 @@ export function spriteConsoleCommand(name: string, organization?: string): strin
   return `sprite console -o ${shellArgument(trimmedOrganization)} -s ${shellArgument(name)}`;
 }
 
-function isProviderSignInProblem(problem: NonNullable<FleetRunner["problems"]>[number]): boolean {
-  return problem.code === "backend_missing" && (
-    problem.check === "provider sign-in" || problem.message === "not signed in"
-  );
-}
-
 export function spriteSetupPlanFromRunner(runner: FleetRunner): SpriteSetupPlan | null {
   if (!runner.sprite) return null;
   const commands: SpriteSetupCommand[] = [];
@@ -62,6 +57,16 @@ export function spriteSetupPlanFromRunner(runner: FleetRunner): SpriteSetupPlan 
         category: "provider",
         label: problem.subject ? `Provider sign-in (${problem.subject})` : "Provider sign-in",
         command: problem.fix_command,
+      });
+      continue;
+    }
+    if (isBackendPrerequisiteProblem(problem) && problem.fix_command) {
+      addCommand({
+        id: `prerequisite:${problem.subject ?? ""}:${problem.fix_command}`,
+        category: "provider",
+        label: problem.subject ? `Backend prerequisite missing (${problem.subject})` : "Backend prerequisite missing",
+        command: problem.fix_command,
+        detail: problem.message,
       });
       continue;
     }

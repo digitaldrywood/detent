@@ -798,12 +798,10 @@ func spriteLoginSteps(checks runnerauth.LocalChecks, observed bool, runner runne
 					}
 					appendProviderCommand(spriteProviderLoginCommand(result.Kind))
 				}
-			} else if checks.Provider == "failed" && !slices.ContainsFunc(runner.Problems, func(problem runnerauth.Problem) bool {
+			} else if checks.Provider == "failed" && len(checks.ProviderKinds) == 1 && !slices.ContainsFunc(runner.Problems, func(problem runnerauth.Problem) bool {
 				return problem.IsBackendExecutableMissing() && (problem.ProjectID == "" || problem.ProjectID == string(project))
 			}) {
-				for _, kind := range checks.ProviderKinds {
-					appendProviderCommand(spriteProviderLoginCommand(kind))
-				}
+				appendProviderCommand(spriteProviderLoginCommand(checks.ProviderKinds[0]))
 			}
 		}
 	}
