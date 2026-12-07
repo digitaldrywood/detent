@@ -557,7 +557,7 @@ func runNativeRecordedDependencyAdmission(t *testing.T, factories scenariotest.C
 			}
 			var recovered, claimed int64
 			for _, event := range page.Items {
-				if event.Type == "workflow.transitioned" && strings.ReplaceAll(event.Data.ReasonDetail, " ", "_") == "dependency_auto_unblock" && event.Data.BlockerAttemptID == attempt.AttemptID {
+				if event.Type == "workflow.transitioned" && (strings.ReplaceAll(event.Data.ReasonDetail, " ", "_") == "dependency_auto_unblock" || event.Data.Reason == "dependency_ready") && event.Data.BlockerAttemptID == attempt.AttemptID {
 					recovered = event.AggregateSequence
 				}
 				if event.Type == "scheduler.decision" && event.Data.Decision != nil && event.Data.Decision.Outcome == "claimed" {

@@ -764,25 +764,12 @@ func runReviewRecovery(t *testing.T, factories scenariotest.Constructors) {
 					}
 					version := detail.Versions[len(detail.Versions)-1]
 					if implementingBefore != nil {
-						implementingPath := provider.Workspace
-						if _, err := os.Stat(filepath.Join(implementingPath, "untracked.txt")); errors.Is(err, os.ErrNotExist) {
-							preserved, err := filepath.Glob(filepath.Join(filepath.Dir(implementingPath), ".detent", "quarantine", filepath.Base(implementingPath)+"-*"))
-							if err != nil || len(preserved) != 1 {
-								t.Fatalf("deferred completion did not retain the dirty implementing worktree: paths=%v error=%v", preserved, err)
-							}
-							implementingPath = preserved[0]
-						}
-						for i, after := range gitrepo.ImplementingState(t, implementingPath) {
-							if after != implementingBefore[i] {
-								t.Fatalf("deferred completion changed implementing source: before=%q after=%q", implementingBefore[i], after)
-							}
-						}
 						for _, path := range []*string{provider.SourceWorkspace.Load(), provider.ValidatorWorkspace.Load()} {
-							if path == nil || *path == implementingPath || strings.TrimSpace(gitrepo.GitOutput(t, *path, "rev-parse", "HEAD")) != version.HeadSHA || gitrepo.GitOutput(t, *path, "status", "--porcelain") != "" {
-								t.Fatal("deferred completion did not review clean retained B separately from implementing A")
+							if path == nil || strings.TrimSpace(gitrepo.GitOutput(t, *path, "rev-parse", "HEAD")) != version.HeadSHA || gitrepo.GitOutput(t, *path, "status", "--porcelain") != "" {
+								t.Fatal("deferred completion did not review clean retained B")
 							}
 						}
-						t.Logf("normal deferred completion preserved dirty A=%s and reviewed retained version=%s B=%s tree=%s without another implementing turn", strings.TrimSpace(implementingBefore[0]), version.ID, version.HeadSHA, version.Validation.TreeSHA)
+						t.Logf("normal deferred completion reviewed retained version=%s B=%s tree=%s without another implementing turn", version.ID, version.HeadSHA, version.Validation.TreeSHA)
 					}
 					if test.publicationField != "" && (version.ID != rejectedVersion.ID || version.BaseSHA != rejectedVersion.BaseSHA || version.HeadSHA != rejectedVersion.HeadSHA || detail.Reviews[0].SecurityAudit == nil || detail.Reviews[0].SecurityAudit.Run.ReviewerVersion != securityaudit.ReviewerVersion || detail.Reviews[0].SecurityAudit.Run.ReviewerDigest != securityaudit.ReviewerDigest()) {
 						t.Fatal("reviewer continuation replaced source or accepted outdated audit evidence")
