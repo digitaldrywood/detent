@@ -2626,17 +2626,6 @@ func (s *runnerRun) finishNativeExecutionSetup(ctx context.Context) error {
 		}
 	}
 	s.afterRunPending = true
-	if freezer, ok := s.req.Execution.(interface {
-		FreezeExecutionChecklist(context.Context, tracker.ExecutionChecklist) error
-	}); ok && s.mode == RunModeImplement && s.req.phaseReceipts {
-		list, err := progresscheck.FreezeChecklist(s.req.Issue.Description, s.workflow.Config)
-		if err == nil {
-			err = freezer.FreezeExecutionChecklist(ctx, list)
-		}
-		if err != nil {
-			s.r.logger.WarnContext(ctx, "freeze execution checklist", "error", err, "issue_id", s.req.Issue.ID)
-		}
-	}
 	if artifacts, ok := s.req.Execution.(ArtifactExecution); ok {
 		if err := artifacts.PrepareArtifacts(ctx, s.info.Path); err != nil {
 			return err

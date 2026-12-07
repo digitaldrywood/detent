@@ -36,7 +36,6 @@ type nativeExecution struct {
 	phasePlanDigest   string
 	phaseReservation  atomic.Pointer[providercapacity.Reservation]
 	preStartRefusal   atomic.Pointer[tracker.NativePreStartRefusal]
-	frozenChecklist   atomic.Pointer[tracker.ExecutionChecklist]
 	completionOwner   atomic.Bool
 	preparedPublisher atomic.Bool
 	recovery          atomic.Pointer[tracker.NativeRecovery]

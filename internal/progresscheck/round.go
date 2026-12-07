@@ -16,7 +16,6 @@ const (
 )
 
 type RoundInput struct {
-	ChecklistRevision string                   `json:"checklist_revision,omitempty"`
 	RoundID           string                   `json:"round_id,omitempty"`
 	Phase             string                   `json:"phase,omitempty"`
 	HeadSHA           string                   `json:"head_sha,omitempty"`
@@ -32,7 +31,6 @@ type RoundInput struct {
 
 type RoundVerdict struct {
 	RoundInput
-	ChecklistChanges  []tracker.ExecutionCheckUpdate `json:"checklist_changes,omitempty"`
 	LeaseID           tracker.LeaseID                `json:"lease_id"`
 	FencingToken      tracker.FencingToken           `json:"fencing_token,string"`
 	AttemptID         string                         `json:"attempt_id"`
