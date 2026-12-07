@@ -5,6 +5,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/hubclient/api"
 	"github.com/digitaldrywood/detent/internal/hubclient/api/conversationclient"
+	"github.com/digitaldrywood/detent/internal/hubclient/api/operatorclient"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -27,7 +28,7 @@ var ErrNoClaimableWork = api.ErrNoClaimableWork
 
 var ErrUnavailable = api.ErrUnavailable
 
-type FleetClient = api.FleetClient
+type FleetClient = operatorclient.FleetClient
 
 type Machine = api.Machine
 
@@ -39,7 +40,7 @@ func NativeItemPath(id tracker.NativeWorkItemID) (string, error) { return api.Na
 func New(config Config) (*Client, error) { return api.New(config) }
 
 func NewFleetClient(client *Client, organization tracker.OrganizationID, projects map[string]tracker.ProjectID) (*FleetClient, error) {
-	return api.NewFleetClient(client, organization, projects)
+	return operatorclient.NewFleetClient(client, organization, projects)
 }
 func NewNativeConnector(client *NativeClient) (*NativeConnector, error) {
 	return api.NewNativeConnector(client)

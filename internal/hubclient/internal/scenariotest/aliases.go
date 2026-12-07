@@ -2,11 +2,12 @@ package scenariotest
 
 import (
 	"github.com/digitaldrywood/detent/internal/hubclient/api"
+	"github.com/digitaldrywood/detent/internal/hubclient/api/operatorclient"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 func NewFleetClient(client *Client, organization tracker.OrganizationID, projects map[string]tracker.ProjectID) (*FleetClient, error) {
-	return api.NewFleetClient(client, organization, projects)
+	return operatorclient.NewFleetClient(client, organization, projects)
 }
 
 var ErrUnavailable = api.ErrUnavailable
@@ -21,7 +22,7 @@ type NativeClient = api.NativeClient
 
 type Config = api.Config
 
-type FleetClient = api.FleetClient
+type FleetClient = operatorclient.FleetClient
 
 type NativeConnector = api.NativeConnector
 

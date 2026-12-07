@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/hubclient/api"
+	"github.com/digitaldrywood/detent/internal/hubclient/api/operatorclient"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 )
 
@@ -14,16 +15,17 @@ type UpdateReceipts struct {
 }
 
 func NewUpdateReceipts(ctx context.Context, client *api.Client, running runnerauth.BuildEvidence) *UpdateReceipts {
+	ops := operatorclient.New(client)
 	return &UpdateReceipts{
 		load: func() (*runnerauth.UpdateReceipt, error) {
 			loadCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			defer cancel()
-			return client.RunnerUpdateReceipt(loadCtx)
+			return ops.RunnerUpdateReceipt(loadCtx)
 		},
 		save: func(receipt *runnerauth.UpdateReceipt) error {
 			saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 			defer cancel()
-			return client.StoreRunnerUpdateReceipt(saveCtx, receipt, running)
+			return ops.StoreRunnerUpdateReceipt(saveCtx, receipt, running)
 		},
 	}
 }

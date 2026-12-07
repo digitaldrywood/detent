@@ -1,4 +1,4 @@
-package api
+package operatorclient
 
 import (
 	"context"
@@ -8,21 +8,30 @@ import (
 	"net/url"
 	"strconv"
 
+	"github.com/digitaldrywood/detent/internal/hubclient/api"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
+type Client struct {
+	client *api.Client
+}
+
+func New(client *api.Client) *Client {
+	return &Client{client: client}
+}
+
 type FleetClient struct {
-	client       *Client
+	client       *api.Client
 	organization tracker.OrganizationID
 	projects     map[string]tracker.ProjectID
 }
 
-func NewFleetClient(client *Client, organization tracker.OrganizationID, projects map[string]tracker.ProjectID) (*FleetClient, error) {
+func NewFleetClient(client *api.Client, organization tracker.OrganizationID, projects map[string]tracker.ProjectID) (*FleetClient, error) {
 	if client == nil {
 		return nil, errors.New("hub client is required")
 	}
-	if _, err := RunnerOrganizationPath(organization); err != nil {
+	if _, err := api.RunnerOrganizationPath(organization); err != nil {
 		return nil, err
 	}
 	return &FleetClient{client: client, organization: organization, projects: maps.Clone(projects)}, nil
@@ -34,13 +43,13 @@ func (f *FleetClient) base() string {
 
 func (f *FleetClient) Fleet(ctx context.Context) (runnerauth.Fleet, error) {
 	result := runnerauth.Fleet{Runners: []runnerauth.Runner{}, Projects: maps.Clone(f.projects)}
-	if f.client.runner != nil {
-		file, err := runnerauth.Load(f.client.runner.path)
+	if f.client.Enrolled() {
+		file, err := runnerauth.Load(f.client.IdentityFile())
 		if err != nil {
 			return result, err
 		}
 		var runner runnerauth.Runner
-		if err := f.client.request(ctx, http.MethodGet, f.base()+"/runners/"+url.PathEscape(file.Identity.RunnerID)+"/routing", nil, &runner); err != nil {
+		if err := f.client.Request(ctx, http.MethodGet, f.base()+"/runners/"+url.PathEscape(file.Identity.RunnerID)+"/routing", nil, &runner); err != nil {
 			return result, err
 		}
 		result.Runners = append(result.Runners, runner)
@@ -48,15 +57,15 @@ func (f *FleetClient) Fleet(ctx context.Context) (runnerauth.Fleet, error) {
 	}
 	for offset := 0; ; {
 		var page []runnerauth.Runner
-		response := responseWithHeaders{value: &page}
-		if err := f.client.request(ctx, http.MethodGet, f.base()+"/runners?limit=50&offset="+strconv.Itoa(offset), nil, &response); err != nil {
+		header, err := f.client.RequestWithResponseHeaders(ctx, http.MethodGet, f.base()+"/runners?limit=50&offset="+strconv.Itoa(offset), nil, &page)
+		if err != nil {
 			return runnerauth.Fleet{}, err
 		}
 		if len(page) > 50 {
 			return runnerauth.Fleet{}, errors.New("hub fleet page exceeds requested limit")
 		}
 		result.Runners = append(result.Runners, page...)
-		next := response.header.Get("X-Next-Offset")
+		next := header.Get("X-Next-Offset")
 		if next == "" {
 			result.Editable = true
 			return result, nil
@@ -70,17 +79,17 @@ func (f *FleetClient) Fleet(ctx context.Context) (runnerauth.Fleet, error) {
 }
 
 func (f *FleetClient) UpdateRunner(ctx context.Context, id string, change runnerauth.RoutingChange) error {
-	if f.client.runner != nil {
+	if f.client.Enrolled() {
 		return errors.New("runner routing edits require administrator credentials")
 	}
-	return f.client.request(ctx, http.MethodPut, f.base()+"/runners/"+url.PathEscape(id)+"/routing", change, nil)
+	return f.client.Request(ctx, http.MethodPut, f.base()+"/runners/"+url.PathEscape(id)+"/routing", change, nil)
 }
 
 func (f *FleetClient) UpdateHost(ctx context.Context, id tracker.MachineID, change runnerauth.HostChange) error {
-	if f.client.runner != nil {
+	if f.client.Enrolled() {
 		return errors.New("host edits require administrator credentials")
 	}
-	return f.client.request(ctx, http.MethodPut, f.base()+"/machines/"+url.PathEscape(string(id))+"/routing", change, nil)
+	return f.client.Request(ctx, http.MethodPut, f.base()+"/machines/"+url.PathEscape(string(id))+"/routing", change, nil)
 }
 
 func (f *FleetClient) ProjectEligibility(ctx context.Context, project string) (runnerauth.ProjectEligibility, error) {

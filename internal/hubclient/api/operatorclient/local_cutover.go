@@ -1,4 +1,4 @@
-package api
+package operatorclient
 
 import (
 	"context"
@@ -33,7 +33,7 @@ func (f *FleetClient) VerifyProjectCutover(ctx context.Context, local, repositor
 			Intake     string `json:"intake"`
 		} `json:"integration"`
 	}
-	if err := f.client.request(ctx, http.MethodGet, native.Scope()+"/integration/cutover", nil, &receipt); err != nil {
+	if err := f.client.Request(ctx, http.MethodGet, native.Scope()+"/integration/cutover", nil, &receipt); err != nil {
 		return err
 	}
 	if !receipt.Applied || receipt.Checkpoint != checkpoint || len(receipt.Blockers) != 0 || receipt.Integration.Profile != "native" || receipt.Integration.Intake != "disabled" || repository == "" || !strings.EqualFold(receipt.Integration.Repository, repository) {

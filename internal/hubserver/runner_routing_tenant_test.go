@@ -22,6 +22,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/auth"
 	hubapi "github.com/digitaldrywood/detent/internal/hubclient/api"
+	"github.com/digitaldrywood/detent/internal/hubclient/api/operatorclient"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/claimstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
@@ -406,7 +407,7 @@ func TestPostgresRunnerRoutingHTTPWithoutLegacyDatabase(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			adapter, err := hubapi.NewFleetClient(client, tracker.OrganizationID(org), nil)
+			adapter, err := operatorclient.NewFleetClient(client, tracker.OrganizationID(org), nil)
 			if err != nil {
 				t.Fatal(err)
 			}
