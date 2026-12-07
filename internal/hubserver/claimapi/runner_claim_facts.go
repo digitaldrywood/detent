@@ -135,9 +135,20 @@ func RecordedRecoveryDependencies(disposition *tracker.NativeDisposition, projec
 		if blocker.Owner != workpad.BlockerOwnerOrchestrator || blocker.Unverifiable || predicate == nil {
 			return nil, false
 		}
-		if predicate.Type != workpad.PredicateIssueState || slices.ContainsFunc(predicate.States, func(state string) bool {
+		merged := predicate.Type == workpad.PredicatePullRequestState
+		if !merged && (predicate.Type != workpad.PredicateIssueState || slices.ContainsFunc(predicate.States, func(state string) bool {
 			return !strings.EqualFold(state, "open")
-		}) {
+		})) {
+			return nil, false
+		}
+		if merged && (len(predicate.States) == 0 || slices.ContainsFunc(predicate.States, func(state string) bool {
+			switch strings.ToLower(state) {
+			case "open", "closed", "missing":
+				return false
+			default:
+				return true
+			}
+		})) {
 			return nil, false
 		}
 		reference := predicate.Identifier
@@ -152,7 +163,7 @@ func RecordedRecoveryDependencies(disposition *tracker.NativeDisposition, projec
 		if err != nil || number <= 0 {
 			return nil, false
 		}
-		dependencies[number] = false
+		dependencies[number] = merged || dependencies[number]
 	}
 	return dependencies, len(dependencies) <= corestore.MaxPageSize
 }

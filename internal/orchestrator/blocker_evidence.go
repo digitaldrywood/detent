@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
 	"time"
@@ -22,16 +23,19 @@ const (
 )
 
 type blockerPredicateContext struct {
-	issue      connector.Issue
-	state      *State
-	now        time.Time
-	references map[string]connector.Issue
+	issue           connector.Issue
+	state           *State
+	now             time.Time
+	references      map[string]connector.Issue
+	hydrated        map[string]connector.Issue
+	hydrationErrors map[string]error
 }
 
 type blockerPredicateEvaluator func(context.Context, *Orchestrator, *blockerPredicateContext, workpad.Predicate) (string, string)
 
 var blockerPredicateRegistry = map[string]blockerPredicateEvaluator{
-	workpad.PredicateIssueState: evaluateIssueStatePredicate,
+	workpad.PredicateIssueState:       evaluateIssueStatePredicate,
+	workpad.PredicatePullRequestState: evaluatePullRequestStatePredicate,
 }
 
 type recordedBlockerEvaluation struct {
@@ -92,10 +96,12 @@ func (o *Orchestrator) evaluateRecordedBlockerSignal(
 
 	issue.WorkpadSignal = signal
 	predicateContext := &blockerPredicateContext{
-		issue:      issue,
-		state:      state,
-		now:        now,
-		references: o.resolveBlockerPredicateReferences(ctx, issue, issue.WithNativeWorkpadAuthority().WorkpadSignal.Blockers, resolvedReferences, len(referencesAttempted) > 0 && referencesAttempted[0]),
+		issue:           issue,
+		state:           state,
+		now:             now,
+		references:      o.resolveBlockerPredicateReferences(ctx, issue, issue.WithNativeWorkpadAuthority().WorkpadSignal.Blockers, resolvedReferences, len(referencesAttempted) > 0 && referencesAttempted[0]),
+		hydrated:        map[string]connector.Issue{},
+		hydrationErrors: map[string]error{},
 	}
 	for _, blocker := range signal.Blockers {
 		if identifier := issue.IgnoredNativeWorkpadDependency(blocker); identifier != "" {
@@ -448,6 +454,85 @@ func issueStateMatches(issue connector.Issue, states []string) bool {
 	}
 	for _, state := range states {
 		if _, ok := observed[normalizeState(state)]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func evaluatePullRequestStatePredicate(
+	ctx context.Context,
+	o *Orchestrator,
+	predicateContext *blockerPredicateContext,
+	predicate workpad.Predicate,
+) (string, string) {
+	issue, ok := blockerPredicateIssue(predicateContext, predicate)
+	if !ok {
+		return blockerEvidenceStatusUnverifiable, "referenced issue could not be resolved"
+	}
+	issue, err := o.hydrateBlockerPredicatePullRequest(ctx, predicateContext, issue)
+	if err != nil {
+		return blockerEvidenceStatusUnverifiable, "pull request state could not be refreshed"
+	}
+	state, verifiable := observedPullRequestState(issue)
+	if !verifiable {
+		return blockerEvidenceStatusUnverifiable, "pull request hydration is unavailable"
+	}
+	if tokenInList(state, predicate.States) {
+		return blockerEvidenceStatusHolds, "pull request state matches the blocking states"
+	}
+	return blockerEvidenceStatusCleared, "pull request state no longer matches the blocking states"
+}
+
+func observedPullRequestState(issue connector.Issue) (string, bool) {
+	if issue.PullRequest == nil {
+		return "missing", true
+	}
+	if pullRequestHydrationUnavailableReason(issue.PullRequest) != "" || pullRequestHydrationDegradedReason(issue.PullRequest) != "" {
+		return "", false
+	}
+	state := normalizePullRequestState(issue.PullRequest.State)
+	if state == "" {
+		return "", false
+	}
+	return state, true
+}
+
+func (o *Orchestrator) hydrateBlockerPredicatePullRequest(
+	ctx context.Context,
+	predicateContext *blockerPredicateContext,
+	issue connector.Issue,
+) (connector.Issue, error) {
+	key := normalizedIssueIdentifier(issue.Identifier)
+	if hydrated, ok := predicateContext.hydrated[key]; ok {
+		return hydrated, nil
+	}
+	if err, ok := predicateContext.hydrationErrors[key]; ok {
+		return issue, err
+	}
+	if issue.PullRequest == nil && issue.PRNumber == nil {
+		predicateContext.hydrated[key] = issue
+		return issue, nil
+	}
+	hydrator, ok := o.connector.(connector.PullRequestHydrator)
+	if !ok {
+		err := errors.New("connector does not support pull request hydration")
+		predicateContext.hydrationErrors[key] = err
+		return issue, err
+	}
+	hydrated, err := hydrator.HydratePullRequest(ctx, issue)
+	if err != nil {
+		predicateContext.hydrationErrors[key] = err
+		return issue, err
+	}
+	predicateContext.hydrated[key] = hydrated
+	return hydrated, nil
+}
+
+func tokenInList(value string, values []string) bool {
+	value = strings.ToLower(strings.TrimSpace(value))
+	for _, candidate := range values {
+		if value == strings.ToLower(strings.TrimSpace(candidate)) {
 			return true
 		}
 	}

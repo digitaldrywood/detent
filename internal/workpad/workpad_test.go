@@ -528,6 +528,14 @@ func TestParseStatusBlockTypedBlockers(t *testing.T) {
 			wantRecheck:    "30s",
 		},
 		{
+			name:        "pull request state",
+			blocker:     "owner: orchestrator\n    predicate:\n      kind: pull-request-state\n      state: open",
+			wantType:    PredicatePullRequestState,
+			wantOwner:   BlockerOwnerOrchestrator,
+			wantState:   "open",
+			wantRecheck: "tick",
+		},
+		{
 			name:             "free text accepted and flagged",
 			blocker:          "reason: waiting for somebody to investigate",
 			wantOwner:        BlockerOwnerHuman,
@@ -536,7 +544,7 @@ func TestParseStatusBlockTypedBlockers(t *testing.T) {
 		{
 			name:               "typed predicate validation",
 			blocker:            "owner: orchestrator\n    predicate:\n      type: check_presence\n      check: Test",
-			wantErrorSubstring: "must be issue_state",
+			wantErrorSubstring: "must be issue_state or pull_request_state",
 		},
 	}
 
@@ -629,6 +637,8 @@ func TestMalformedRefPartialSignal(t *testing.T) {
 	}{
 		{"refs only", "blocked", "", true},
 		{"inherited issue ref", "blocked", "    predicate:\n      type: issue_state\n", true},
+		{"inherited PR ref", "blocked", "    predicate:\n      type: pull_request_state\n      state: open\n", true},
+		{"missing PR state", "blocked", "    predicate:\n      type: pull_request_state\n", false},
 		{"explicit invalid predicate ref", "blocked", "    predicate:\n      type: issue_state\n      ref: malformed other\n", false},
 		{"invalid predicate type", "blocked", "    predicate:\n      type: invalid\n", false},
 		{"invalid status", "human-review", "", false},

@@ -1239,6 +1239,11 @@ func (r *Runner) runAgentTurn(
 			}
 		}
 		progress.apply(update, eventAt)
+		if runRequest.targetRefObserver != nil && update.Type == AgentUpdateToolCompleted && failedAgentToolStatus(update.Status) {
+			if deliverableErr := progress.DeliverableFailure(update.ItemID, "push"); deliverableErr != nil {
+				deliverableErr.TargetRef = runprogress.CloneTargetRefEvidence(runRequest.targetRefObserver(updateCtx))
+			}
+		}
 		activity := providerUpdateIsActivity(update)
 		if observe != nil && activity {
 			if runtime, ok := runRequest.Execution.(RuntimeExecution); ok {
@@ -1714,7 +1719,9 @@ type runnerRun struct {
 	mergeFallback bool
 
 	recoveryState           *workspace.RecoveryState
+	initialDeliverableState workspaceDeliverableStateObservation
 	initialArtifactEvidence workspaceArtifactEvidenceObservation
+	targetRefObserver       func(context.Context) *DeliverableTargetRefEvidence
 	promptOptions           PromptOptions
 
 	selection       agentselect.RouteSelection
@@ -2355,6 +2362,7 @@ func (s *runnerRun) prepareInitialEvidence(ctx context.Context) error {
 	var promptRecoveryState *workspace.RecoveryState
 	if s.mode == RunModeImplement {
 		promptRecoveryState = s.recoveryState
+		s.initialDeliverableState = s.r.observeWorkspaceDeliverableState(s.runWorkspace, ctx, s.info, s.workspaceIssue, "initial")
 		if s.workflow.Config.Deliverable.Kind == config.DeliverableArtifact {
 			s.initialArtifactEvidence = s.r.observeWorkspaceArtifactEvidence(s.runWorkspace, ctx, s.info, s.workspaceIssue, "initial")
 		}
@@ -2364,6 +2372,10 @@ func (s *runnerRun) prepareInitialEvidence(ctx context.Context) error {
 			s.req.validationEvidenceSource = s.r.attemptDiffSource(ctx, s.info, evidenceIssue)
 		}
 		s.r.publishCompletionSourceStart(s.req, s.recoveryState)
+		s.targetRefObserver = func(observerCtx context.Context) *DeliverableTargetRefEvidence {
+			postCommand := s.r.observeWorkspaceDeliverableState(s.runWorkspace, observerCtx, s.info, s.workspaceIssue, "post_command")
+			return deliverableTargetRefEvidence(s.info.PublishBranch(), s.initialDeliverableState, postCommand)
+		}
 	}
 	s.promptOptions = PromptOptions{
 		Attempt:                   &attempt,
@@ -3024,6 +3036,7 @@ func (s *runnerRun) runWithCheckpoint(_ context.Context, sessionCtx context.Cont
 	s.sessionUsageTurn++
 	runReq.sessionUsageTurn = s.sessionUsageTurn
 	runReq.sessionPriorTokens = s.sessionPriorTokens
+	runReq.targetRefObserver = s.targetRefObserver
 	runReq.resumedThreadBaseline = nil
 	if !agentResumeEmpty(request.Resume) {
 		if prior, ok := s.threadTokens[resumeThreadKey(request.Resume)]; ok {
@@ -3094,6 +3107,9 @@ func (s *runnerRun) runTurnLoop(ctx context.Context, sessionCtx context.Context,
 		}
 		if s.req.ForgeRetry != nil && s.req.ForgeRetry.WorkProductPushed {
 			execution.result.PullRequestHeadPushed = true
+		}
+		if s.mode == RunModeImplement {
+			execution = s.r.reconcileFailedPushPublication(sessionCtx, s.runWorkspace, s.info, s.workspaceIssue, s.initialDeliverableState, execution, s.req)
 		}
 
 		turns := int64(execution.turnCount)
@@ -3247,6 +3263,9 @@ func (s *runnerRun) retryAfterResumeFailure(ctx context.Context, sessionCtx cont
 		s.r.logger.Warn("clear agent session resume state failed", "detent_session_id", s.sessionID, "issue_id", s.req.Issue.ID, "error", updateErr)
 	}
 	s.resumeState = store.AgentResumeState{}
+	if s.targetRefObserver != nil {
+		s.initialDeliverableState = s.r.observeWorkspaceDeliverableState(s.runWorkspace, sessionCtx, s.info, s.workspaceIssue, "resume_fallback_initial")
+	}
 	resumeRefused := execution.result.TurnStartRefused
 	resumeCompute := execution.result.Compute
 	*execution = s.runWithCheckpoint(ctx, sessionCtx, s.turnRequest, s.req, s.runtimeIdentity, 0)
@@ -3597,6 +3616,104 @@ func (s *runnerRun) finishRunResult(ctx context.Context, result RunResult, turnE
 	return result, nil
 }
 
+func (r *Runner) reconcileFailedPushPublication(
+	ctx context.Context,
+	backend workspace.Backend,
+	info workspace.Info,
+	issue workspace.Issue,
+	initial workspaceDeliverableStateObservation,
+	execution agentTurnExecution,
+	req RunRequest,
+) agentTurnExecution {
+	errorsFound, onlyDeliverableErrors := deliverableCommandErrors(execution.err)
+	var pushErrors []*DeliverableCommandError
+	for _, deliverableErr := range errorsFound {
+		if deliverableErr != nil && deliverableErr.OperationClass == "push" {
+			pushErrors = append(pushErrors, deliverableErr)
+		}
+	}
+	if len(pushErrors) == 0 {
+		return execution
+	}
+
+	targetRef := runprogress.CloneTargetRefEvidence(pushErrors[0].TargetRef)
+	if targetRef == nil {
+		targetRef = deliverableTargetRefEvidence(info.PublishBranch(), initial, workspaceDeliverableStateObservation{})
+	}
+	finalState := r.observeWorkspaceDeliverableState(backend, ctx, info, issue, "final_command_reconciliation")
+	targetRef = runprogress.FinalizeTargetRefEvidence(targetRef, targetRefObservation(finalState))
+	if len(execution.result.DeliverableCommands) == 0 {
+		execution.result.DeliverableCommands = deliverableCommandEvidenceFromError(execution.err)
+	}
+	for index := range execution.result.DeliverableCommands {
+		if execution.result.DeliverableCommands[index].OperationClass == "push" {
+			execution.result.DeliverableCommands[index].TargetRef = runprogress.CloneTargetRefEvidence(targetRef)
+		}
+	}
+	if !targetRef.AdvancedToLocalHead || !onlyDeliverableErrors {
+		return execution
+	}
+
+	reconciled := make([]error, 0, len(errorsFound))
+	reconciliationOutcome := "published"
+	for _, deliverableErr := range errorsFound {
+		if deliverableErr == nil {
+			continue
+		}
+		if deliverableErr.OperationClass != "push" {
+			reconciled = append(reconciled, deliverableErr)
+			continue
+		}
+		laterCommand := commandAfterLastGitPush(deliverableErr.Command)
+		outcome := "published"
+		if laterCommand != "" && (deliverableErr.ExitCode == nil || *deliverableErr.ExitCode != 0) {
+			postPushErr := *deliverableErr
+			postPushErr.OperationClass = "post_push"
+			postPushErr.Operation = "post-push command"
+			postPushErr.Arguments = summarizeDeliverableCommand(laterCommand)
+			reconciled = append(reconciled, &postPushErr)
+			outcome = "published_post_push_failed"
+			reconciliationOutcome = outcome
+		}
+		for index := range execution.result.DeliverableCommands {
+			evidence := &execution.result.DeliverableCommands[index]
+			if evidence.ItemID != deliverableErr.ItemID || evidence.OperationClass != "push" {
+				continue
+			}
+			evidence.Outcome = outcome
+			if outcome == "published_post_push_failed" {
+				evidence.OperationClass = "post_push"
+				evidence.Operation = "post-push command"
+			}
+		}
+	}
+
+	execution.err = errors.Join(reconciled...)
+	execution.result.PullRequestHeadPushed = true
+	execution.result.ForgeWriteCompleted = true
+	if execution.err == nil {
+		execution.result.FinalState = FinalStateCompleted
+	} else {
+		execution.result.FinalState = finalStateForTurnError(execution.err)
+	}
+	attrs := []any{
+		telemetry.WorkAttemptIDKey, req.WorkAttemptID,
+		"workspace_branch", strings.TrimSpace(info.Branch),
+		"remote", targetRef.Remote,
+		"target_ref", targetRef.Ref,
+		"initial_remote_head_sha", targetRef.InitialRemoteHeadSHA,
+		"post_command_remote_head_sha", targetRef.PostCommandRemoteHeadSHA,
+		"post_command_local_head_sha", targetRef.PostCommandLocalHeadSHA,
+		"command_item_id", strings.TrimSpace(pushErrors[0].ItemID),
+		"outcome", reconciliationOutcome,
+	}
+	if pushErrors[0].ExitCode != nil {
+		attrs = append(attrs, "exit_code", *pushErrors[0].ExitCode)
+	}
+	r.logWorkerEventLevel(slog.LevelInfo, req.Issue, "worker_push_publication_reconciled", attrs...)
+	return execution
+}
+
 func classifyForgeDeliverableError(err error, fallbackHost string, workProductPushed bool) error {
 	if err == nil {
 		return nil
@@ -3720,6 +3837,7 @@ func deliverableCommandEvidenceFromError(err error) []DeliverableCommandEvidence
 			ExitCode:       cloneIntPointer(deliverableErr.ExitCode),
 			Outcome:        "failed",
 			ApprovalDenied: deliverableErr.ApprovalDenied,
+			TargetRef:      runprogress.CloneTargetRefEvidence(deliverableErr.TargetRef),
 		})
 	}
 	return evidence
@@ -3984,6 +4102,33 @@ func (r *Runner) observeWorkspaceDeliverableState(
 		slog.String("error", err.Error()),
 	)
 	return workspaceDeliverableStateObservation{supported: true, err: err.Error()}
+}
+
+func targetRefObservation(obs workspaceDeliverableStateObservation) runprogress.TargetRefObservation {
+	return runprogress.TargetRefObservation{
+		Remote: obs.state.Remote, RemoteRef: obs.state.RemoteRef,
+		LocalHeadSHA: obs.state.LocalHeadSHA, RemoteHeadSHA: obs.state.RemoteHeadSHA,
+		RemoteBranchExists: obs.state.RemoteBranchExists,
+		Supported:          obs.supported, Observed: obs.observed, Err: obs.err,
+	}
+}
+
+func deliverableTargetRefEvidence(branch string, initial workspaceDeliverableStateObservation, postCommand workspaceDeliverableStateObservation) *DeliverableTargetRefEvidence {
+	return runprogress.BuildTargetRefEvidence(branch, targetRefObservation(initial), targetRefObservation(postCommand))
+}
+
+func commandAfterLastGitPush(command string) string {
+	segments := shellCommandSegments(command)
+	lastPush := -1
+	for index, segment := range segments {
+		if runprogress.GitPushCommand(segment) {
+			lastPush = index
+		}
+	}
+	if lastPush < 0 || lastPush == len(segments)-1 {
+		return ""
+	}
+	return strings.Join(segments[lastPush+1:], " && ")
 }
 
 func applyDeliverableState(diffStats *DiffStats, state *workspace.DeliverableState) {

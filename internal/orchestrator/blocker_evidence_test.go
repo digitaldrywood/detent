@@ -61,6 +61,43 @@ func TestRecordedBlockerPredicateRegistry(t *testing.T) {
 			wantOwner:        workpad.BlockerOwnerOrchestrator,
 		},
 		{
+			name: "pull request state holds",
+			blocker: typedTestBlocker(workpad.Predicate{
+				Type:   workpad.PredicatePullRequestState,
+				States: []string{"open"},
+			}),
+			prepare: func(_ *Orchestrator, _ *State, issue *connector.Issue, _ *blockerEvidenceTestConnector) {
+				issue.PullRequest = &connector.PullRequest{Number: 42, State: "OPEN"}
+			},
+			wantStatus: blockerEvidenceStatusHolds,
+			wantOwner:  workpad.BlockerOwnerOrchestrator,
+		},
+		{
+			name: "pull request state clears",
+			blocker: typedTestBlocker(workpad.Predicate{
+				Type:   workpad.PredicatePullRequestState,
+				States: []string{"open"},
+			}),
+			prepare: func(_ *Orchestrator, _ *State, issue *connector.Issue, _ *blockerEvidenceTestConnector) {
+				issue.PullRequest = &connector.PullRequest{Number: 42, State: "MERGED"}
+			},
+			wantStatus: blockerEvidenceStatusCleared,
+			wantOwner:  workpad.BlockerOwnerOrchestrator,
+		},
+		{
+			name: "pull request state refresh clears stale state",
+			blocker: typedTestBlocker(workpad.Predicate{
+				Type:   workpad.PredicatePullRequestState,
+				States: []string{"open"},
+			}),
+			prepare: func(_ *Orchestrator, _ *State, issue *connector.Issue, tracker *blockerEvidenceTestConnector) {
+				issue.PullRequest = &connector.PullRequest{Number: 42, State: "OPEN"}
+				tracker.hydratedPullRequest = &connector.PullRequest{Number: 42, State: "MERGED"}
+			},
+			wantStatus: blockerEvidenceStatusCleared,
+			wantOwner:  workpad.BlockerOwnerOrchestrator,
+		},
+		{
 			name: "free text remains unverifiable",
 			blocker: workpad.Blocker{
 				Reason:       "waiting for an investigation",

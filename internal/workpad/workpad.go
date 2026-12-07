@@ -40,7 +40,8 @@ const (
 	BlockerOwnerHuman        = "human"
 	BlockerOwnerInstance     = "instance"
 
-	PredicateIssueState = "issue_state"
+	PredicateIssueState       = "issue_state"
+	PredicatePullRequestState = "pull_request_state"
 )
 
 var symbolicRefPattern = regexp.MustCompile(`^[a-z][a-z0-9+.-]*:[A-Za-z0-9][A-Za-z0-9._/-]*$`)
@@ -599,8 +600,12 @@ func normalizePredicate(raw *predicateYAML, blockerRef string, repo string) (*Pr
 				refProblems++
 			}
 		}
+	case PredicatePullRequestState:
+		if len(predicate.States) == 0 {
+			problems = append(problems, "predicate.state or predicate.states is required for pull_request_state")
+		}
 	default:
-		problems = append(problems, fmt.Sprintf("predicate.type %q must be issue_state", predicate.Type))
+		problems = append(problems, fmt.Sprintf("predicate.type %q must be issue_state or pull_request_state", predicate.Type))
 	}
 	return predicate, problems, refProblems
 }
@@ -609,6 +614,8 @@ func normalizePredicateType(value string) string {
 	switch normalizeToken(value) {
 	case "issue_ref", "issue_ref_state":
 		return PredicateIssueState
+	case "pr_state":
+		return PredicatePullRequestState
 	default:
 		return normalizeToken(value)
 	}
