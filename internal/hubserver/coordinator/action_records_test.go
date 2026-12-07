@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -696,6 +697,114 @@ func TestActionHTTPPostOverlappingDecisions(t *testing.T) {
 			mu.Unlock()
 			if finalDecision != chat.ActionSucceeded {
 				t.Fatalf("final durable decision = %q, want %q", finalDecision, chat.ActionSucceeded)
+			}
+			if calls := executeCalls.Load(); calls != 1 {
+				t.Fatalf("executeCalls = %d, want 1", calls)
+			}
+		})
+
+		t.Run("interrupted failure publication records receipt and recovers terminal failure", func(t *testing.T) {
+			t.Parallel()
+			var mu sync.Mutex
+			var decision chat.ActionStatus
+			var recoveredDecision chat.ActionStatus
+			var decisionHash string
+			var claimRecord ActionClaim
+			var executeCalls atomic.Int32
+			var publishCalls atomic.Int32
+			action := chat.Action{
+				Kind:      operatortool.EditItem,
+				ProjectID: "prj_example",
+				RequestID: "req_failed_publish_recover",
+				Arguments: json.RawMessage(`{"work_item_id":"wi_1","title":"Refused"}`),
+				Status:    chat.ActionApproved,
+			}
+			cancelAction := action
+			cancelAction.Status = chat.ActionRejected
+
+			deps := newActionTestDeps(
+				nil,
+				func(context.Context, chat.Action) (ActionState, error) {
+					mu.Lock()
+					defer mu.Unlock()
+					return ActionState{
+						Decision:          decision,
+						RecoveredDecision: recoveredDecision,
+						InputHash:         decisionHash,
+						Claim:             claimRecord,
+					}, nil
+				},
+				func(_ context.Context, a chat.Action) (ActionClaim, error) {
+					mu.Lock()
+					defer mu.Unlock()
+					if decision != "" {
+						return ActionClaim{}, conflictForApprove(decision)
+					}
+					decision = chat.ActionPending
+					decisionHash = a.Mutation.InputHash
+					claimRecord = ActionClaim{MessageID: "msg_failed_recover", Sequence: 1, CreatedAt: time.Unix(1, 0).UTC(), InputHash: a.Mutation.InputHash}
+					return claimRecord, nil
+				},
+				func(context.Context, chat.Action) (chat.ActionExecution, error) {
+					executeCalls.Add(1)
+					return chat.ActionExecution{}, actionConflict("mutation refused")
+				},
+				func(_ context.Context, a chat.Action, claim ActionClaim) error {
+					if publishCalls.Add(1) == 1 {
+						return errors.New("interrupted failure publication")
+					}
+					mu.Lock()
+					defer mu.Unlock()
+					if claim.MessageID != claimRecord.MessageID {
+						return errors.New("missing claim message id on failure recovery")
+					}
+					decision = a.Status
+					return nil
+				},
+			)
+			deps.RecordCompletion = func(_ context.Context, a chat.Action, _ chat.ActionExecution) error {
+				mu.Lock()
+				defer mu.Unlock()
+				recoveredDecision = a.Status
+				decisionHash = a.Mutation.InputHash
+				return nil
+			}
+
+			firstCtx, firstRec := newActionTestContext(t, action)
+			if err := deps.Post(firstCtx); err != nil {
+				t.Fatalf("first Post() error = %v", err)
+			}
+			if firstRec.Code != http.StatusConflict {
+				t.Fatalf("first status = %d (%s), want %d", firstRec.Code, firstRec.Body.String(), http.StatusConflict)
+			}
+			mu.Lock()
+			gotRecovered := recoveredDecision
+			mu.Unlock()
+			if gotRecovered != chat.ActionFailed {
+				t.Fatalf("recorded fallback decision = %q, want %q", gotRecovered, chat.ActionFailed)
+			}
+
+			retryCtx, retryRec := newActionTestContext(t, action)
+			if err := deps.Post(retryCtx); err != nil {
+				t.Fatalf("retry Post() error = %v", err)
+			}
+			if retryRec.Code != http.StatusConflict || !strings.Contains(retryRec.Body.String(), "already failed") {
+				t.Fatalf("retry response = %d (%s), want 409 already failed", retryRec.Code, retryRec.Body.String())
+			}
+
+			cancelCtx, cancelRec := newActionTestContext(t, cancelAction)
+			if err := deps.Post(cancelCtx); err != nil {
+				t.Fatalf("cancel Post() error = %v", err)
+			}
+			if cancelRec.Code != http.StatusConflict || !strings.Contains(cancelRec.Body.String(), "already failed") {
+				t.Fatalf("cancel response = %d (%s), want 409 already failed", cancelRec.Code, cancelRec.Body.String())
+			}
+
+			mu.Lock()
+			finalDecision := decision
+			mu.Unlock()
+			if finalDecision != chat.ActionFailed {
+				t.Fatalf("final durable decision = %q, want %q", finalDecision, chat.ActionFailed)
 			}
 			if calls := executeCalls.Load(); calls != 1 {
 				t.Fatalf("executeCalls = %d, want 1", calls)

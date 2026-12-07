@@ -441,7 +441,8 @@ func TestConversationActionDurableStateAcrossClients(t *testing.T) {
 	hubfixture.RequireStatus(t, f.Hub.Request(t, http.MethodPost, f.Base+"/conversations/"+otherConv.Conversation.ID+"/actions", hubfixture.AdminToken, otherCancel), http.StatusOK)
 
 	// Reusing a request ID with differing inputs in a second conversation for the same actor and project
-	// never recovers completion from the first conversation's owner receipt on either transcript GET or action POST.
+	// never recovers completion from the first conversation's owner receipt on either transcript GET or action POST,
+	// and recovers the terminal failure even when failure publication is interrupted.
 	otherDiffChange := coordinator.SpriteChange{Revision: wantRevision + 2, Input: coordinator.SpriteArguments{MinRunners: new(0), MaxRunners: new(0), ShareIdleCapacity: new(!wantShared)}}
 	otherDiffRaw, err := json.Marshal(otherDiffChange)
 	if err != nil {
@@ -468,20 +469,48 @@ func TestConversationActionDurableStateAcrossClients(t *testing.T) {
 	hubfixture.RequireStatus(t, otherSnapshotResp, http.StatusOK)
 	var otherSnapshot conversations.ConversationSnapshot
 	hubfixture.Decode(t, otherSnapshotResp, &otherSnapshot)
-	foundOtherPending := 0
+	foundOtherFailed := 0
 	for _, message := range otherSnapshot.Messages {
 		data, _ := message.Data.(map[string]any)
 		if data["operator_action_result"] == otherDiffAction.RequestID {
-			foundOtherPending++
-			if data["operator_action_status"] != string(chat.ActionPending) || message.Delivery != convpkg.DeliverySending {
-				t.Fatalf("second conversation with differing inputs must not report completion from first receipt: data=%#v delivery=%q", data, message.Delivery)
+			foundOtherFailed++
+			if data["operator_action_status"] != string(chat.ActionFailed) || message.Delivery != convpkg.DeliveryFailed {
+				t.Fatalf("interrupted failed decision must recover to failed without borrowing first receipt: data=%#v delivery=%q", data, message.Delivery)
 			}
 		}
 	}
-	if foundOtherPending != 1 {
-		t.Fatalf("found %d messages for shared request ID in second conversation, want 1", foundOtherPending)
+	if foundOtherFailed != 1 {
+		t.Fatalf("found %d messages for shared request ID in second conversation, want 1", foundOtherFailed)
 	}
-	hubfixture.RequireStatus(t, f.Hub.Request(t, http.MethodPost, otherDiffPath+"/actions", hubfixture.AdminToken, otherDiffAction), http.StatusConflict)
+	retryFailedResp := f.Hub.Request(t, http.MethodPost, otherDiffPath+"/actions", hubfixture.AdminToken, otherDiffAction)
+	hubfixture.RequireStatus(t, retryFailedResp, http.StatusConflict)
+	if !strings.Contains(retryFailedResp.Body.String(), "already failed") {
+		t.Fatalf("repeat approval after interrupted failure publication = %q, want already failed conflict", retryFailedResp.Body.String())
+	}
+	cancelFailed := otherDiffAction
+	cancelFailed.Status = chat.ActionRejected
+	cancelFailedResp := f.Hub.Request(t, http.MethodPost, otherDiffPath+"/actions", hubfixture.AdminToken, cancelFailed)
+	hubfixture.RequireStatus(t, cancelFailedResp, http.StatusConflict)
+	if !strings.Contains(cancelFailedResp.Body.String(), "already failed") {
+		t.Fatalf("cancel after interrupted failure publication = %q, want already failed conflict", cancelFailedResp.Body.String())
+	}
+	otherSnapshotResp = f.Hub.Request(t, http.MethodGet, otherDiffPath, hubfixture.AdminToken, nil)
+	hubfixture.RequireStatus(t, otherSnapshotResp, http.StatusOK)
+	otherSnapshot = conversations.ConversationSnapshot{}
+	hubfixture.Decode(t, otherSnapshotResp, &otherSnapshot)
+	foundHealedFailed := 0
+	for _, message := range otherSnapshot.Messages {
+		data, _ := message.Data.(map[string]any)
+		if data["operator_action_result"] == otherDiffAction.RequestID {
+			foundHealedFailed++
+			if data["operator_action_status"] != string(chat.ActionFailed) || message.Delivery != convpkg.DeliveryFailed {
+				t.Fatalf("healed failed decision mismatch: data=%#v delivery=%q", data, message.Delivery)
+			}
+		}
+	}
+	if foundHealedFailed != 1 {
+		t.Fatalf("found %d healed failed messages in second conversation, want 1", foundHealedFailed)
+	}
 
 	// Unauthenticated caller cannot cancel an action.
 	hubfixture.RequireStatus(t, f.Hub.Request(t, http.MethodPost, actionsPath, "invalid-token", chat.Action{

@@ -92,10 +92,15 @@ type Deps struct {
 	ResolveWorkItems               func(context.Context, Queryer, []*ConversationRecord) error
 	APIError                       func(echo.Context, error) error
 	InvalidRequest                 func(echo.Context, error) error
-	ReadActionCompletion           func(context.Context, eventstore.Receipt) (string, error)
+	ReadActionOutcome              func(context.Context, eventstore.Receipt) (ActionReceiptOutcome, error)
 }
 
 const ActionReceiptOperation = "conversation.action"
+
+type ActionReceiptOutcome struct {
+	Status  string `json:"status,omitempty"`
+	Message string `json:"message,omitempty"`
+}
 
 type ActionReceiptRef struct {
 	Actor       string `json:"actor,omitempty"`

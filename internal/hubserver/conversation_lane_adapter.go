@@ -1072,23 +1072,30 @@ func (s *Service) moveAnswerDeps() coordinator.MoveAnswerDeps {
 	return coordinator.MoveAnswerDeps{ReadTenant: s.readConversationTenant, ReadAttempt: s.readNativeAttemptTenant}
 }
 
-func (s *Service) readCoordinatorActionCompletion(ctx context.Context, receipt eventstore.Receipt) (string, error) {
+func (s *Service) readCoordinatorActionOutcome(ctx context.Context, receipt eventstore.Receipt) (conversations.ActionReceiptOutcome, error) {
 	raw, err := eventstore.NewContent(s.RunDetailStore()).Receipt(ctx, receipt)
 	if err != nil {
-		return "", err
+		return conversations.ActionReceiptOutcome{}, err
 	}
-	var execution chat.ActionExecution
-	if err := json.Unmarshal(raw, &execution); err != nil {
-		return "", err
+	var outcome conversations.ActionReceiptOutcome
+	if err := json.Unmarshal(raw, &outcome); err != nil {
+		return conversations.ActionReceiptOutcome{}, err
 	}
-	return execution.Message, nil
+	return outcome, nil
 }
 
 func (s *Service) recordCoordinatorActionCompletion(ctx context.Context, action chat.Action, result chat.ActionExecution) error {
 	if action.ConversationID == "" || action.Mutation.Source != "chat" || action.Mutation.InputHash == "" {
 		return nil
 	}
-	raw, err := json.Marshal(result)
+	status := action.Status
+	if status == "" {
+		status = chat.ActionSucceeded
+	}
+	raw, err := json.Marshal(conversations.ActionReceiptOutcome{
+		Status:  string(status),
+		Message: result.Message,
+	})
 	if err != nil {
 		return err
 	}
@@ -1181,18 +1188,18 @@ func (s *Service) readCoordinatorActionState(ctx context.Context, action chat.Ac
 	state.InputHash = coordinator.DecodeDecisionInputHash(decisionData)
 	state.Claim.InputHash = state.InputHash
 	if hasCompletedReceipt {
-		raw, err := eventstore.NewContent(s.RunDetailStore()).Receipt(ctx, completedReceipt)
+		outcome, err := s.readCoordinatorActionOutcome(ctx, completedReceipt)
 		if err != nil {
 			return coordinator.ActionState{}, err
 		}
-		var execution chat.ActionExecution
-		if err := json.Unmarshal(raw, &execution); err != nil {
-			return coordinator.ActionState{}, err
-		}
-		state.CompletedResult = &execution
 		if state.InputHash == "" {
 			state.InputHash = completedReceipt.RequestHash
 			state.Claim.InputHash = completedReceipt.RequestHash
+		}
+		if chat.ActionStatus(outcome.Status) == chat.ActionFailed {
+			state.RecoveredDecision = chat.ActionFailed
+		} else {
+			state.CompletedResult = &chat.ActionExecution{Message: outcome.Message}
 		}
 	} else if state.Decision == chat.ActionPending {
 		ownerRef, ok := conversations.DecodeActionReceiptRef(decisionData)

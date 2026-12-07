@@ -189,8 +189,8 @@ func (s *Service) conversationDeps() conversations.Deps {
 		APIError: func(c echo.Context, err error) error {
 			return s.NativeAPIError(c, err)
 		},
-		InvalidRequest:       s.InvalidAPIRequest,
-		ReadActionCompletion: s.readCoordinatorActionCompletion,
+		InvalidRequest:    s.InvalidAPIRequest,
+		ReadActionOutcome: s.readCoordinatorActionOutcome,
 	}
 	if s.notifications != nil {
 		deps.Broker = s.notifications.Broker

@@ -678,7 +678,7 @@ func (s *Server) ReadPGConversationPage(ctx context.Context, scope hubauth.Input
 	for index := range page.Messages {
 		message := &page.Messages[index]
 		if receipt, ok := actionReceipts[message.ID]; ok {
-			if err := s.applyCompletedActionReceipt(ctx, message, receipt); err != nil {
+			if err := s.applyActionReceipt(ctx, message, receipt); err != nil {
 				return ConversationPageRead{}, err
 			}
 			continue
@@ -718,16 +718,51 @@ func (s *Server) ReadPGConversationPage(ctx context.Context, scope hubauth.Input
 	return page, nil
 }
 
-func (s *Server) applyCompletedActionReceipt(ctx context.Context, message *ConversationMessageRecord, receipt eventstore.Receipt) error {
-	resultMessage := ""
-	if s.deps.ReadActionCompletion != nil {
+func (s *Server) applyActionReceipt(ctx context.Context, message *ConversationMessageRecord, receipt eventstore.Receipt) error {
+	var outcome ActionReceiptOutcome
+	if s.deps.ReadActionOutcome != nil {
 		var err error
-		resultMessage, err = s.deps.ReadActionCompletion(ctx, receipt)
+		outcome, err = s.deps.ReadActionOutcome(ctx, receipt)
 		if err != nil {
 			return err
 		}
 	}
-	return applyCompletedActionMessage(message, receipt.CommandKey, receipt.RequestHash, resultMessage)
+	if outcome.Status == "failed" {
+		return applyFailedActionMessage(message, receipt.CommandKey, receipt.RequestHash)
+	}
+	return applyCompletedActionMessage(message, receipt.CommandKey, receipt.RequestHash, outcome.Message)
+}
+
+func applyFailedActionMessage(message *ConversationMessageRecord, actionID, inputHash string) error {
+	payload := map[string]any{}
+	if len(message.Data) > 0 {
+		if err := json.Unmarshal(message.Data, &payload); err != nil {
+			return fmt.Errorf("decode action message data: %w", err)
+		}
+		if payload == nil {
+			payload = map[string]any{}
+		}
+	}
+	if actionID != "" {
+		payload["operator_action_result"] = actionID
+	}
+	payload["operator_action_status"] = "failed"
+	if inputHash != "" {
+		if _, ok := payload["operator_action_input_hash"]; !ok {
+			payload["operator_action_input_hash"] = inputHash
+		}
+	}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	message.Delivery = conversation.DeliveryFailed
+	message.Kind = conversation.MessageStatus
+	message.Data = data
+	if prefix, ok := strings.CutSuffix(message.Text, ": pending."); ok {
+		message.Text = prefix + ": failed."
+	}
+	return nil
 }
 
 func applyCompletedActionMessage(message *ConversationMessageRecord, actionID, inputHash, resultMessage string) error {

@@ -316,6 +316,10 @@ func (s ActionHTTPDeps) Post(c echo.Context) error {
 		if state.Decision == chat.ActionPending && state.CompletedResult != nil {
 			return s.APIError(c, conflictForCancel(chat.ActionSucceeded))
 		}
+		if state.Decision == chat.ActionPending && state.RecoveredDecision == chat.ActionFailed {
+			s.healFailedDecision(ctx, action, state.Claim)
+			return s.APIError(c, conflictForCancel(chat.ActionFailed))
+		}
 		if err := conflictForCancel(state.Decision); err != nil {
 			return s.APIError(c, err)
 		}
@@ -330,6 +334,10 @@ func (s ActionHTTPDeps) Post(c echo.Context) error {
 			return s.APIError(c, err)
 		}
 		return c.JSON(http.StatusOK, chat.ActionExecution{Message: action.Result})
+	}
+	if state.Decision == chat.ActionPending && state.RecoveredDecision == chat.ActionFailed {
+		s.healFailedDecision(ctx, action, state.Claim)
+		return s.APIError(c, conflictForApprove(chat.ActionFailed))
 	}
 	if state.Decision == chat.ActionPending && state.CompletedResult != nil {
 		if state.InputHash != "" && state.InputHash != action.Mutation.InputHash {
@@ -386,10 +394,18 @@ func (s ActionHTTPDeps) Post(c echo.Context) error {
 			failed := action
 			failed.Status = chat.ActionFailed
 			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			if publishErr := s.Publish(cleanupCtx, failed, claim); publishErr != nil {
-				slog.WarnContext(cleanupCtx, "publish failed action decision", "action_id", action.ID, "conversation_id", action.ConversationID, "error", publishErr)
-			}
+			publishErr := s.Publish(cleanupCtx, failed, claim)
 			cancel()
+			if publishErr != nil {
+				slog.WarnContext(ctx, "publish failed action decision", "action_id", action.ID, "conversation_id", action.ConversationID, "error", publishErr)
+				if s.RecordCompletion != nil {
+					recordCtx, recordCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+					if recordErr := s.RecordCompletion(recordCtx, failed, chat.ActionExecution{}); recordErr != nil {
+						slog.WarnContext(recordCtx, "record failed action decision receipt", "action_id", action.ID, "conversation_id", action.ConversationID, "error", recordErr)
+					}
+					recordCancel()
+				}
+			}
 		}
 		return s.APIError(c, err)
 	}
@@ -408,6 +424,25 @@ func (s ActionHTTPDeps) Post(c echo.Context) error {
 		return s.APIError(c, publishErr)
 	}
 	return c.JSON(http.StatusOK, result)
+}
+
+func (s ActionHTTPDeps) healFailedDecision(ctx context.Context, action chat.Action, claim ActionClaim) {
+	if claim.MessageID == "" {
+		return
+	}
+	failed := action
+	if failed.Title == "" {
+		failed.Title = strings.ReplaceAll(string(failed.Kind), "_", " ")
+	}
+	if claim.InputHash != "" {
+		failed.Mutation.InputHash = claim.InputHash
+	}
+	failed.Status = chat.ActionFailed
+	publishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	if publishErr := s.Publish(publishCtx, failed, claim); publishErr != nil {
+		slog.WarnContext(publishCtx, "heal failed action decision", "action_id", action.ID, "conversation_id", action.ConversationID, "error", publishErr)
+	}
+	cancel()
 }
 
 func ActionTools() []runner.AgentTool {
