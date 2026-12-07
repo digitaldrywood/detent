@@ -302,3 +302,13 @@ func (s *NativeCompletionScheduling) ReleaseClaim(ctx context.Context, id, reaso
 	}
 	return err
 }
+
+func TestDeadlineFinalizationContext(t *testing.T) func(context.Context, time.Duration, error) (context.Context, context.CancelFunc) {
+	t.Helper()
+	return func(ctx context.Context, _ time.Duration, cause error) (context.Context, context.CancelFunc) {
+		if deadline, ok := t.Deadline(); ok {
+			return context.WithDeadlineCause(ctx, deadline, cause)
+		}
+		return context.WithCancel(ctx)
+	}
+}

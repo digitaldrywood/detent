@@ -393,7 +393,7 @@ func runNativeReworkRecoversReviewedSourceAcrossMachines(t *testing.T, factories
 						t.Errorf("provider source head=%s want=%s error=%v", got, sourceHead, err)
 					}
 				}
-				agent, err := runner.NewRunner(runner.Dependencies{ProcessSource: scenariotest.EmptyProcessSource, Store: api.NewRunnerSessions(h.Native), ProjectID: "local", Workflow: config.Workflow{Config: config.Config{Gate: gate.Config{Run: "test -f CHANGE.md", Validator: gate.ValidatorConfig{Enabled: true}}}, Prompt: "Complete the issue"}, Workspace: destination, AgentBackend: provider, AfterRunTimeout: 2 * time.Minute, FinalizationContext: testDeadlineFinalizationContext(t)})
+				agent, err := runner.NewRunner(runner.Dependencies{ProcessSource: scenariotest.EmptyProcessSource, Store: api.NewRunnerSessions(h.Native), ProjectID: "local", Workflow: config.Workflow{Config: config.Config{Gate: gate.Config{Run: "test -f CHANGE.md", Validator: gate.ValidatorConfig{Enabled: true}}}, Prompt: "Complete the issue"}, Workspace: destination, AgentBackend: provider, FinalizationContext: scenariotest.TestDeadlineFinalizationContext(t)})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -449,7 +449,7 @@ func runNativeReworkRecoversReviewedSourceAcrossMachines(t *testing.T, factories
 						}
 					}
 				}
-				agent, err := runner.NewRunner(runner.Dependencies{ProcessSource: scenariotest.EmptyProcessSource, Store: api.NewRunnerSessions(h.Native), ProjectID: "local", Workflow: config.Workflow{Config: config.Config{Plan: plan, Gate: gate.Config{Run: "test -f CHANGE.md", Validator: gate.ValidatorConfig{Enabled: true}}}, Prompt: "Complete the issue"}, Workspace: backend, AgentBackend: provider, AfterRunTimeout: 2 * time.Minute, FinalizationContext: testDeadlineFinalizationContext(t)})
+				agent, err := runner.NewRunner(runner.Dependencies{ProcessSource: scenariotest.EmptyProcessSource, Store: api.NewRunnerSessions(h.Native), ProjectID: "local", Workflow: config.Workflow{Config: config.Config{Plan: plan, Gate: gate.Config{Run: "test -f CHANGE.md", Validator: gate.ValidatorConfig{Enabled: true}}}, Prompt: "Complete the issue"}, Workspace: backend, AgentBackend: provider, FinalizationContext: scenariotest.TestDeadlineFinalizationContext(t)})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1116,14 +1116,4 @@ func runNativeSourceResumesWithoutPreviousRuntime(t *testing.T, factories scenar
 
 func requireClaimSourceRefusal(t *testing.T, h *scenariotest.NativeChangeHub, issueID, runnerID, reason string) {
 	testsupport.RequireClaimSourceRefusal(t, h.Candidates(t), h.Admin, issueID, runnerID, reason)
-}
-
-func testDeadlineFinalizationContext(t *testing.T) func(context.Context, time.Duration, error) (context.Context, context.CancelFunc) {
-	t.Helper()
-	return func(ctx context.Context, _ time.Duration, cause error) (context.Context, context.CancelFunc) {
-		if deadline, ok := t.Deadline(); ok {
-			return context.WithDeadlineCause(ctx, deadline, cause)
-		}
-		return context.WithCancel(ctx)
-	}
 }

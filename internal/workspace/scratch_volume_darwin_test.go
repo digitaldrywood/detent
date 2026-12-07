@@ -9,10 +9,10 @@ import (
 	"slices"
 	"syscall"
 	"testing"
-	"time"
 
 	"golang.org/x/sys/unix"
 
+	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/toolcache"
 	"github.com/digitaldrywood/detent/internal/workspace/internal/scratchvol"
 )
@@ -51,8 +51,7 @@ func isMountedDirectory(parent, mount string) bool {
 func registerScratchVolumeCleanup(t testing.TB, root string) {
 	t.Helper()
 	t.Cleanup(func() {
-		cleanup, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), time.Minute)
-		defer cancel()
+		cleanup := testenv.WaitContext(t, context.WithoutCancel(t.Context()))
 		if err := CleanupScratchVolumes(cleanup, root); err != nil {
 			t.Error(err)
 		}
@@ -267,8 +266,7 @@ func TestScratchVolumeLifecycleCleanup(t *testing.T) {
 				}
 			}
 
-			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
-			defer cancel()
+			cleanupCtx := testenv.WaitContext(t, context.WithoutCancel(ctx))
 			if err := CleanupScratchVolumes(cleanupCtx, cleanupRoot); err != nil {
 				t.Fatalf("CleanupScratchVolumes(%s) error = %v", cleanupRoot, err)
 			}
@@ -416,8 +414,7 @@ func TestCleanupScratchVolumesOmittedMounts(t *testing.T) {
 				return origRun(cmdCtx, plist, args...)
 			}
 
-			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
-			defer cancel()
+			cleanupCtx := testenv.WaitContext(t, context.WithoutCancel(ctx))
 			err = CleanupScratchVolumes(cleanupCtx, root)
 			if tc.wantErr && err == nil {
 				t.Fatal("CleanupScratchVolumes() = nil, want error")

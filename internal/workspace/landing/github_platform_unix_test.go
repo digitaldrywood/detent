@@ -1377,6 +1377,10 @@ func TestLocalGitLandChangeViaGitHub(t *testing.T) {
 				}
 			}
 			if err != nil {
+				var hookErr *workspace.HookError
+				if errors.As(err, &hookErr) && hookErr.Err != nil {
+					t.Fatalf("%v: %v", err, hookErr.Err)
+				}
 				t.Fatal(err)
 			}
 			if result.Gate.Command != opts.ValidationCommand || result.Gate.ExitCode != 0 || result.Gate.DurationNS <= 0 || !validLandingHead(result.Gate.HeadSHA) || !validLandingHead(result.Gate.TreeSHA) {

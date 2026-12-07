@@ -459,8 +459,11 @@ type DeviceImageRegistry struct {
 }
 
 func lookupDeviceImages(ctx context.Context) (DeviceImageRegistry, error) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+	}
 	cmd := exec.CommandContext(ctx, "/usr/sbin/ioreg", "-r", "-c", "IOHDIXHDDrive", "-l", "-a")
 	cmd.Stderr = io.Discard
 	output := commandOutput{limit: 8 << 20}
