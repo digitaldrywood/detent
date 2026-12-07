@@ -2,6 +2,7 @@ package hubserver
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"slices"
@@ -173,6 +174,9 @@ func (s *Service) getNativeProgress(c echo.Context) error {
 	if round := c.QueryParam("round"); round != "" {
 		return s.getNativeRoundVerdict(c, scope, round)
 	}
+	if c.QueryParam("checklist_attempt") != "" {
+		return c.JSON(http.StatusOK, nil)
+	}
 	if attempt := c.QueryParam("attempt"); attempt != "" {
 		ctx := s.runDetailContext(s.ContentContext(c.Request().Context()))
 		owner := terminalProgressOwner{service: s, scope: scope, item: tracker.NativeWorkItemID(c.Param("item")), attempt: attempt}
@@ -210,7 +214,14 @@ func (s *Service) publishNativeProgress(c echo.Context) error {
 	}
 	scope := hubscope.NativeRequestScope(c)
 	if len(input.Checklist) > 0 && input.RoundID == "" {
-		return c.JSON(http.StatusOK, tracker.ExecutionChecklist{})
+		var list tracker.ExecutionChecklist
+		_ = json.Unmarshal(input.Checklist, &list)
+		list.AttemptID = input.AttemptID
+		list.PolicyID = input.PolicyID
+		if list.FrozenAt.IsZero() {
+			list.FrozenAt = s.config.Clock().UTC()
+		}
+		return c.JSON(http.StatusOK, list)
 	}
 	if input.RoundID != "" {
 		return s.publishNativeRoundVerdict(c, scope, input)

@@ -136,8 +136,8 @@ func NormalizeCriterionEvidence(result *ValidatorResult, criteria []string, tree
 
 		switch entry.Kind {
 		case EvidenceAttachment:
+			bound := false
 			if len(entry.ReceiptIDs) > 0 && result.HeadSHA != "" {
-				bound := false
 				for _, id := range entry.ReceiptIDs {
 					if read, ok := attachments[id]; ok && read.AttachmentID != "" && read.SHA256 != "" &&
 						read.HeadSHA == result.HeadSHA && read.TreeSHA != "" && (tree == "" || read.TreeSHA == tree) {
@@ -147,16 +147,16 @@ func NormalizeCriterionEvidence(result *ValidatorResult, criteria []string, tree
 						break
 					}
 				}
-				if !bound {
-					entry.Kind = EvidenceNotVerified
-					if entry.Behavior == "" {
-						entry.Behavior = "Observed attachment and matching host read receipt required"
-					}
+			}
+			if !bound {
+				entry.Kind = EvidenceNotVerified
+				if entry.Behavior == "" {
+					entry.Behavior = "Observed attachment and matching host read receipt required"
 				}
 			}
 		case EvidenceReceipt:
+			bound := false
 			if len(entry.ReceiptIDs) > 0 && result.HeadSHA != "" {
-				bound := false
 				for _, id := range entry.ReceiptIDs {
 					if cmd, ok := commands[id]; ok && cmd.Command != "" && cmd.ExitCode == 0 && !cmd.InstanceFailure() &&
 						cmd.HeadSHA == result.HeadSHA && cmd.TreeSHA != "" && (tree == "" || cmd.TreeSHA == tree) {
@@ -166,11 +166,11 @@ func NormalizeCriterionEvidence(result *ValidatorResult, criteria []string, tree
 						break
 					}
 				}
-				if !bound {
-					entry.Kind = EvidenceNotVerified
-					if entry.Behavior == "" {
-						entry.Behavior = "Missing, failed, or mismatched host command receipt"
-					}
+			}
+			if !bound {
+				entry.Kind = EvidenceNotVerified
+				if entry.Behavior == "" {
+					entry.Behavior = "Missing, failed, or mismatched host command receipt"
 				}
 			}
 		case EvidenceTest, EvidenceNotVerified:
@@ -256,7 +256,7 @@ func NormalizeCriterionEvidence(result *ValidatorResult, criteria []string, tree
 			continue
 		}
 		bestIdx := -1
-		bestScore := -1
+		bestScore := 0
 		entryWords := criterionWords(entry.Criterion)
 		for j := range criteria {
 			if matched[j] {
