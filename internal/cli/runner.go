@@ -665,6 +665,7 @@ func buildAgentBackendWithIsolation(backend workflowconfig.AgentBackend, policie
 		cfg := backend.OpenCodeOptions()
 		return opencode.NewAgentBackend(opencode.Options{
 			BackendID:       backend.ID,
+			Provider:        backend.Provider,
 			IsolationPolicy: firstIsolationPolicy(policies),
 			CommandFactory: func(ctx context.Context, args []string) *exec.Cmd {
 				return buildClaudeCommandFromConfig(ctx, backend.Command, cfg.Shell, args)

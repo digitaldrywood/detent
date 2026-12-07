@@ -16,6 +16,7 @@ import (
 
 type Options struct {
 	BackendID       string
+	Provider        string
 	CommandFactory  func(context.Context, []string) *exec.Cmd
 	IsolationPolicy func() (isolation.Policy, error)
 	TurnTimeout     time.Duration

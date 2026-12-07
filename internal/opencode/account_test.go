@@ -14,6 +14,7 @@ func TestAgentBackendAccountInfo(t *testing.T) {
 
 	tests := []struct {
 		name        string
+		provider    string
 		script      string
 		nilCmd      bool
 		wantErr     bool
@@ -42,6 +43,37 @@ func TestAgentBackendAccountInfo(t *testing.T) {
 			wantKnown:   true,
 		},
 		{
+			name:        "two-provider map selects configured oauth provider without mixing api key entry",
+			provider:    "anthropic",
+			script:      `printf '{"openai":{"type":"api"},"anthropic":{"type":"oauth","email":"opencode@example.com"}}\n'`,
+			wantBilling: "subscription",
+			wantLabel:   "opencode@example.com",
+			wantKnown:   true,
+		},
+		{
+			name:        "two-provider map selects configured api key provider without borrowing oauth label",
+			provider:    "openai",
+			script:      `printf '{"openai":{"type":"api"},"anthropic":{"type":"oauth","email":"opencode@example.com"}}\n'`,
+			wantBilling: "api_key",
+			wantLabel:   "",
+			wantKnown:   true,
+		},
+		{
+			name:        "two-provider map with unset provider records deterministic ambiguous result",
+			script:      `printf '{"openai":{"type":"api"},"anthropic":{"type":"oauth","email":"opencode@example.com"}}\n'`,
+			wantBilling: "unknown",
+			wantLabel:   "",
+			wantKnown:   true,
+		},
+		{
+			name:        "two-provider map with unmatched configured provider treats backend as unauthenticated",
+			provider:    "google",
+			script:      `printf '{"openai":{"type":"api"},"anthropic":{"type":"oauth","email":"opencode@example.com"}}\n'`,
+			wantBilling: "unknown",
+			wantLabel:   "",
+			wantKnown:   true,
+		},
+		{
 			name:        "invalid json fails cleanly",
 			script:      `printf 'not-json\n'`,
 			wantErr:     true,
@@ -67,6 +99,7 @@ func TestAgentBackendAccountInfo(t *testing.T) {
 			var gotArgs []string
 			backend, err := NewAgentBackend(Options{
 				BackendID: "opencode",
+				Provider:  tt.provider,
 				CommandFactory: func(ctx context.Context, args []string) *exec.Cmd {
 					gotArgs = slices.Clone(args)
 					if tt.nilCmd {
