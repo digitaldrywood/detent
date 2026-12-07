@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 
 	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
+	"github.com/digitaldrywood/detent/internal/workspace/internal/model"
 	"github.com/digitaldrywood/detent/internal/workspace/rework"
 )
 
@@ -121,7 +122,10 @@ func (l *LocalGit) reworkHost(issue Issue) *rework.Host {
 				WorkspaceFingerprint: state.WorkspaceFingerprint,
 			}, nil
 		},
-		CaptureDiffStat:              gitDiffStat,
+		CaptureDiffStat: func(ctx context.Context, path string, includeIndex bool) (model.DiffStat, error) {
+			stat, err := gitDiffStat(ctx, path, includeIndex)
+			return model.DiffStat(stat), err
+		},
 		WorkspaceRecoveryFingerprint: workspaceRecoveryFingerprint,
 		EnsureHeadRefDirs: func(ctx context.Context, path string) error {
 			metadata, err := inspectGitMetadata(ctx, path)
@@ -174,7 +178,7 @@ func (l *LocalGit) PrepareRework(ctx context.Context, info Info, issue Issue, op
 		HeadSHA:       res.HeadSHA,
 		Status:        res.Status,
 		Message:       res.Message,
-		DiffStat:      res.DiffStat,
+		DiffStat:      DiffStat(res.DiffStat),
 	}, err
 }
 
