@@ -109,10 +109,10 @@ func (l *LocalGit) prepareRework(ctx context.Context, info Info, issue Issue, op
 	if err != nil {
 		return MergePrepareResult{}, err
 	}
-	if err := recordWorktreeReworkBase(ctx, info.Path, opts.TargetBranch, targetBranch, base); err != nil {
-		return MergePrepareResult{}, err
-	}
 	if paused {
+		if err := recordWorktreeReworkBase(ctx, info.Path, opts.TargetBranch, targetBranch, base); err != nil {
+			return MergePrepareResult{}, err
+		}
 		conflicts, cErr := reworkConflictPaths(ctx, info.Path)
 		if cErr != nil {
 			return MergePrepareResult{}, cErr
@@ -136,17 +136,41 @@ func (l *LocalGit) prepareRework(ctx context.Context, info Info, issue Issue, op
 		return MergePrepareResult{}, err
 	}
 	if dirty {
+		if err := recordWorktreeReworkBase(ctx, info.Path, opts.TargetBranch, targetBranch, base); err != nil {
+			return MergePrepareResult{}, err
+		}
 		diff, diffErr := gitDiffStat(ctx, info.Path, true)
 		if diffErr != nil {
 			return MergePrepareResult{}, diffErr
 		}
 		return MergePrepareResult{Status: MergePrepareStatusDirty, BaseSHA: base, DiffStat: diff}, nil
 	}
-	head, err := runGitAt(ctx, info.Path, "rev-parse", "HEAD")
+	headOut, err := runGitAt(ctx, info.Path, "rev-parse", "HEAD")
 	if err != nil {
 		return MergePrepareResult{}, err
 	}
-	return MergePrepareResult{Status: MergePrepareStatusClean, BaseSHA: base, HeadSHA: strings.TrimSpace(head)}, nil
+	head := strings.TrimSpace(headOut)
+	if !issue.NoChangeNeeded && gitexec.ValidHead(base) {
+		delivered := head == base
+		if !delivered {
+			_, ancErr := runGitAt(ctx, info.Path, "merge-base", "--is-ancestor", head, base)
+			delivered = ancErr == nil
+		}
+		if delivered {
+			preservedBase := ""
+			if issue.Source != nil && gitexec.ValidHead(issue.Source.Version.BaseSHA) {
+				preservedBase = issue.Source.Version.BaseSHA
+				if err := recordWorktreeReworkBase(ctx, info.Path, opts.TargetBranch, targetBranch, preservedBase); err != nil {
+					return MergePrepareResult{}, err
+				}
+			}
+			return MergePrepareResult{Status: MergePrepareStatusClean, BaseSHA: preservedBase, HeadSHA: head}, nil
+		}
+	}
+	if err := recordWorktreeReworkBase(ctx, info.Path, opts.TargetBranch, targetBranch, base); err != nil {
+		return MergePrepareResult{}, err
+	}
+	return MergePrepareResult{Status: MergePrepareStatusClean, BaseSHA: base, HeadSHA: head}, nil
 }
 
 func recordWorktreeReworkBase(ctx context.Context, path, requestedTarget, resolvedTarget, base string) error {
@@ -414,42 +438,65 @@ func (l *LocalGit) FinalizeNativeWork(ctx context.Context, info Info, issue Issu
 	if err != nil {
 		return "", err
 	}
-	if err := recordWorktreeReworkBase(ctx, info.Path, issue.ProgressBaseRef, targetBranch, base); err != nil {
-		return "", err
-	}
 	if err := verifyFinalizedWorktree(ctx, info.Path); err != nil {
 		return "", err
 	}
-	if issue.NoChangeNeeded && gitexec.ValidHead(base) {
+	if gitexec.ValidHead(base) {
 		headNow, headErr := runGitAt(ctx, info.Path, "rev-parse", "--verify", "HEAD")
 		if headErr != nil {
 			return "", headErr
 		}
-		if strings.TrimSpace(headNow) != base {
-			if _, ffErr := runGitAt(ctx, info.Path, "merge", "--ff-only", base); ffErr != nil {
-				return "", fmt.Errorf("fast-forward no-change branch to current base: %w", withCommandOutput(ffErr))
+		headSHA := strings.TrimSpace(headNow)
+		if issue.NoChangeNeeded {
+			if headSHA != base {
+				if _, ffAncErr := runGitAt(ctx, info.Path, "merge-base", "--is-ancestor", headSHA, base); ffAncErr == nil {
+					if _, ffErr := runGitAt(ctx, info.Path, "merge", "--ff-only", base); ffErr != nil {
+						return "", fmt.Errorf("fast-forward finalized branch to current base: %w", withCommandOutput(ffErr))
+					}
+				} else {
+					return "", fmt.Errorf("%w: no-change completion has commits ahead of base", ErrMergeResolutionInvalid)
+				}
 			}
-			afterHead, afterErr := runGitAt(ctx, info.Path, "rev-parse", "--verify", "HEAD")
-			if afterErr != nil {
-				return "", afterErr
+			if err := recordWorktreeReworkBase(ctx, info.Path, issue.ProgressBaseRef, targetBranch, base); err != nil {
+				return "", err
 			}
-			if strings.TrimSpace(afterHead) != base {
-				return "", fmt.Errorf("%w: no-change completion has commits ahead of base", ErrMergeResolutionInvalid)
-			}
+			return base, nil
 		}
-	}
-	if !issue.NoChangeNeeded && gitexec.ValidHead(base) {
-		headNow, headErr := runGitAt(ctx, info.Path, "rev-parse", "--verify", "HEAD")
-		if headErr != nil {
-			return "", headErr
+		delivered := headSHA == base
+		if !delivered {
+			_, ffAncErr := runGitAt(ctx, info.Path, "merge-base", "--is-ancestor", headSHA, base)
+			delivered = ffAncErr == nil
 		}
-		if _, ancErr := runGitAt(ctx, info.Path, "merge-base", "--is-ancestor", base, strings.TrimSpace(headNow)); ancErr != nil {
+		if delivered {
+			if issue.Source != nil && gitexec.ValidHead(issue.Source.Version.BaseSHA) {
+				preservedBase := issue.Source.Version.BaseSHA
+				if err := recordWorktreeReworkBase(ctx, info.Path, issue.ProgressBaseRef, targetBranch, preservedBase); err != nil {
+					return "", err
+				}
+				return preservedBase, nil
+			}
+			return "", nil
+		}
+		if _, ancErr := runGitAt(ctx, info.Path, "merge-base", "--is-ancestor", base, headSHA); ancErr != nil {
 			var commandErr *CommandError
 			if errors.As(ancErr, &commandErr) && commandErr.ExitCode == 1 {
+				mergeBase, mbErr := runGitAt(ctx, info.Path, "merge-base", base, headSHA)
+				if mbErr != nil {
+					return "", fmt.Errorf("resolve finalized merge base: %w", mbErr)
+				}
+				if actualBase := strings.TrimSpace(mergeBase); gitexec.ValidHead(actualBase) {
+					if err := recordWorktreeReworkBase(ctx, info.Path, issue.ProgressBaseRef, targetBranch, actualBase); err != nil {
+						return "", err
+					}
+					return actualBase, nil
+				}
 				return "", &SourceFinalizationIncomplete{Status: MergePrepareStatusConflict}
 			}
 			return "", fmt.Errorf("verify finalized base ancestry: %w", ancErr)
 		}
+	}
+	if err := recordWorktreeReworkBase(ctx, info.Path, issue.ProgressBaseRef, targetBranch, base); err != nil {
+		return "", err
 	}
 	return base, nil
 }
