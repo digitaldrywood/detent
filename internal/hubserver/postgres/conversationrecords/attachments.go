@@ -142,24 +142,34 @@ func conversationAttachmentCharge(ctx context.Context, tx pgcore.Transaction, pr
 	return a, charged, pgcore.MapError(ctx, err)
 }
 
-func conversationBlobReferencedOutside(ctx context.Context, tx pgcore.Transaction, host AttachmentHost, archiveID, contentID, attachmentID, objectKey string) (bool, error) {
+func ConversationContentReferenced(ctx context.Context, tx pgcore.Transaction, contentID, excludeAttachmentID string) (bool, error) {
 	var referenced bool
 	err := tx.DB.QueryRow(ctx, `SELECT
-		EXISTS(SELECT 1 FROM archive_object_owners WHERE organization_id=$1 AND archive_id=$2 AND NOT (owner_kind IN ('conversation-attachment','conversation-attachment-reclaim') AND owner_id=$3)) OR
-		EXISTS(SELECT 1 FROM conversation_attachments WHERE organization_id=$1 AND content_attachment_id=$4 AND id<>$3) OR
-		EXISTS(SELECT 1 FROM conversations WHERE organization_id=$1 AND content_attachment_id=$4) OR
-		EXISTS(SELECT 1 FROM conversation_messages WHERE organization_id=$1 AND content_attachment_id=$4) OR
-		EXISTS(SELECT 1 FROM conversation_questions WHERE organization_id=$1 AND content_attachment_id=$4) OR
-		EXISTS(SELECT 1 FROM conversation_commands WHERE organization_id=$1 AND content_attachment_id=$4) OR
-		EXISTS(SELECT 1 FROM conversation_events WHERE organization_id=$1 AND content_attachment_id=$4) OR
-		EXISTS(SELECT 1 FROM conversation_tool_revisions WHERE organization_id=$1 AND content_attachment_id=$4) OR
-		EXISTS(SELECT 1 FROM issue_archive_message_payloads WHERE organization_id=$1 AND content_id=$4)`,
-		tx.Organization, archiveID, attachmentID, contentID).Scan(&referenced)
+		EXISTS(SELECT 1 FROM conversation_attachments WHERE organization_id=$1 AND content_attachment_id=$2 AND id<>$3) OR
+		EXISTS(SELECT 1 FROM conversations WHERE organization_id=$1 AND content_attachment_id=$2) OR
+		EXISTS(SELECT 1 FROM conversation_messages WHERE organization_id=$1 AND content_attachment_id=$2) OR
+		EXISTS(SELECT 1 FROM conversation_questions WHERE organization_id=$1 AND content_attachment_id=$2) OR
+		EXISTS(SELECT 1 FROM conversation_commands WHERE organization_id=$1 AND content_attachment_id=$2) OR
+		EXISTS(SELECT 1 FROM conversation_events WHERE organization_id=$1 AND content_attachment_id=$2) OR
+		EXISTS(SELECT 1 FROM conversation_tool_revisions WHERE organization_id=$1 AND content_attachment_id=$2) OR
+		EXISTS(SELECT 1 FROM issue_archive_message_payloads WHERE organization_id=$1 AND content_id=$2)`,
+		tx.Organization, contentID, excludeAttachmentID).Scan(&referenced)
+	return referenced, pgcore.MapError(ctx, err)
+}
+
+func conversationBlobReferencedOutside(ctx context.Context, tx pgcore.Transaction, host AttachmentHost, archiveID, contentID, attachmentID, objectKey string) (bool, error) {
+	var ownedOutside bool
+	err := tx.DB.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM archive_object_owners WHERE organization_id=$1 AND archive_id=$2 AND NOT (owner_kind IN ('conversation-attachment','conversation-attachment-reclaim') AND owner_id=$3))`,
+		tx.Organization, archiveID, attachmentID).Scan(&ownedOutside)
 	if err != nil {
 		return false, pgcore.MapError(ctx, err)
 	}
-	if referenced {
+	if ownedOutside {
 		return true, nil
+	}
+	referenced, err := ConversationContentReferenced(ctx, tx, contentID, attachmentID)
+	if err != nil || referenced {
+		return referenced, err
 	}
 	return host.ExternalAttachmentObjectReferenced(ctx, objectKey)
 }

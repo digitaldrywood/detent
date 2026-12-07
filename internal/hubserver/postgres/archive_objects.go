@@ -220,6 +220,14 @@ func (s *session) RemoveArchiveOwner(ctx context.Context, owner artifactstore.Ar
 			return fmt.Errorf("archive byte counter underflow: %w", corestore.ErrInvalidPage)
 		}
 	}
+	contentID := conversationrecords.ContentID(string(s.organization), object.Reference)
+	referenced, err := conversationrecords.ConversationContentReferenced(ctx, s.transactionHandle(), contentID, "")
+	if err != nil {
+		return err
+	}
+	if referenced {
+		return nil
+	}
 	if object.CollaborationBytes != 0 {
 		if !s.archiveBillingPresent {
 			return corestore.ErrNotFound
@@ -228,7 +236,6 @@ func (s *session) RemoveArchiveOwner(ctx context.Context, owner artifactstore.Ar
 			return err
 		}
 	}
-	contentID := conversationrecords.ContentID(string(s.organization), object.Reference)
 	if _, err := s.db.Exec(ctx, `DELETE FROM conversation_content_objects WHERE organization_id=$1 AND id=$2 AND archive_id=$3`, s.organization, contentID, owner.ArchiveID); err != nil {
 		return mapError(ctx, err)
 	}

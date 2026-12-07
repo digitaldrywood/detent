@@ -1816,6 +1816,130 @@ func TestConversationAttachmentPostgresReclaim(t *testing.T) {
 		t.Fatalf("resumed unique expired publication err = %v; want ErrRevisionConflict", err)
 	}
 
+	// Releasing or expiring the sole staging owner on an archive referenced only by an ownerless live typed conversation message preserves its metadata and readability.
+	for _, mode := range []string{"released", "expired"} {
+		liveNow := clock()
+		liveMsg := conversations.ConversationMessageRecord{
+			ID:             conversation.NewMessageID(),
+			ConversationID: fixtures[1].id,
+			Role:           conversation.RoleUser,
+			Kind:           conversation.MessageText,
+			Text:           "ownerless live message surviving stage " + mode,
+			Delivery:       conversation.DeliverySaved,
+			Actor:          conversation.Actor{Kind: "human", PrincipalID: hubfixture.AdminCredentialID},
+			CreatedAt:      liveNow,
+			UpdatedAt:      liveNow,
+		}
+		liveBytes, err := conversations.MessageContent(liveMsg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		livePlan := &conversations.ConversationPublicationPlan{
+			Service:  sweeper1,
+			Record:   conversations.ConversationRecord{OrganizationID: fixtures[1].org, ProjectID: fixtures[1].project, ID: fixtures[1].id},
+			Now:      liveNow,
+			Prepared: conversations.PreparedConversationContents{},
+			Reads:    &conversations.ConversationArchiveReads{Content: map[string][]byte{}},
+		}
+		preparedLive, err := livePlan.Message(t.Context(), liveMsg)
+		if err != nil {
+			t.Fatalf("prepare ownerless live message (%s): %v", mode, err)
+		}
+		if err := repository.WriteTenant(t.Context(), fixtures[1].org, corestore.Serving, func(w tenantstore.Writer) error {
+			if err := livePlan.RegisterPrepared(t.Context(), w, fixtures[1].org, liveNow); err != nil {
+				return err
+			}
+			_, err := w.CreateMessage(t.Context(), conversations.ConversationMessageToStore(fixtures[1].org, preparedLive))
+			return err
+		}); err != nil {
+			t.Fatalf("commit ownerless live message (%s): %v", mode, err)
+		}
+		livePlan.MarkCommitted()
+		liveContentID := preparedLive.ContentID
+		var liveArchiveID string
+		var liveCompressedSize int64
+		if err := admin.QueryRowContext(t.Context(), `SELECT archive_id,compressed_size FROM conversation_content_objects WHERE organization_id=$1 AND id=$2`, fixtures[1].org, liveContentID).Scan(&liveArchiveID, &liveCompressedSize); err != nil {
+			t.Fatalf("lookup live content object (%s): %v", mode, err)
+		}
+		if _, err := admin.ExecContext(t.Context(), `DELETE FROM archive_object_owners WHERE organization_id=$1 AND archive_id=$2`, fixtures[1].org, liveArchiveID); err != nil {
+			t.Fatalf("strip archive owners for ownerless live message (%s): %v", mode, err)
+		}
+		if _, err := admin.ExecContext(t.Context(), `UPDATE archive_usage_counters SET compressed_bytes=compressed_bytes-$2 WHERE organization_id=$1`, fixtures[1].org, liveCompressedSize); err != nil {
+			t.Fatalf("rebalance archive usage for ownerless live message (%s): %v", mode, err)
+		}
+		var liveOwnersBefore int
+		if err := admin.QueryRowContext(t.Context(), `SELECT count(*) FROM archive_object_owners WHERE organization_id=$1 AND archive_id=$2`, fixtures[1].org, liveArchiveID).Scan(&liveOwnersBefore); err != nil {
+			t.Fatal(err)
+		}
+		if liveOwnersBefore != 0 {
+			t.Fatalf("live message archive owners before restage (%s) = %d; want 0", mode, liveOwnersBefore)
+		}
+		liveCollabBefore, liveArchiveBefore := readCharges(t, fixtures[1].org)
+		dupPlan := &conversations.ConversationPublicationPlan{
+			Service:  sweeper1,
+			Record:   conversations.ConversationRecord{OrganizationID: fixtures[1].org, ProjectID: fixtures[1].project, ID: fixtures[1].id},
+			Now:      clock(),
+			Prepared: conversations.PreparedConversationContents{},
+			Reads:    &conversations.ConversationArchiveReads{Content: map[string][]byte{}},
+		}
+		dupRef, err := dupPlan.Prepare(t.Context(), liveBytes)
+		if err != nil {
+			t.Fatalf("stage duplicate content (%s): %v", mode, err)
+		}
+		if gotID := conversations.ContentArchiveID(string(fixtures[1].org), dupRef); gotID != liveContentID {
+			t.Fatalf("duplicate stage content id (%s) = %s; want %s", mode, gotID, liveContentID)
+		}
+		var soleOwners int
+		if err := admin.QueryRowContext(t.Context(), `SELECT count(*) FROM archive_object_owners WHERE organization_id=$1 AND archive_id=$2`, fixtures[1].org, liveArchiveID).Scan(&soleOwners); err != nil {
+			t.Fatal(err)
+		}
+		if soleOwners != 1 {
+			t.Fatalf("staging archive owners (%s) = %d; want 1", mode, soleOwners)
+		}
+		if mode == "released" {
+			dupPlan.ReleaseStaged(t.Context())
+		} else {
+			advanceClock(conversationstore.AttachmentReclaimLease)
+			if swept, err := sweeper1.SweepAttachments(t.Context()); err != nil || swept != 0 {
+				t.Fatalf("sweep expiring sole staging owner (%s) = %d, %v; want 0", mode, swept, err)
+			}
+		}
+		if swept, err := sweeper1.SweepAttachments(t.Context()); err != nil || swept != 0 {
+			t.Fatalf("replayed sweep after sole staging owner cleanup (%s) = %d, %v; want 0", mode, swept, err)
+		}
+		var ownersAfter, archivesAfter, contentsAfter int
+		if err := admin.QueryRowContext(t.Context(), `SELECT
+			(SELECT count(*) FROM archive_object_owners WHERE organization_id=$1 AND archive_id=$2),
+			(SELECT count(*) FROM archive_objects WHERE organization_id=$1 AND id=$2),
+			(SELECT count(*) FROM conversation_content_objects WHERE organization_id=$1 AND id=$3)`,
+			fixtures[1].org, liveArchiveID, liveContentID).Scan(&ownersAfter, &archivesAfter, &contentsAfter); err != nil {
+			t.Fatal(err)
+		}
+		if ownersAfter != 0 || archivesAfter != 1 || contentsAfter != 1 {
+			t.Fatalf("live message archive state after %s cleanup = (owners=%d, archives=%d, contents=%d); want (0, 1, 1)", mode, ownersAfter, archivesAfter, contentsAfter)
+		}
+		if stored, err := objects.ReadContent(t.Context(), string(fixtures[1].org), dupRef); err != nil || !bytes.Equal(stored, liveBytes) {
+			t.Fatalf("live message blob unreadable after %s cleanup: %q, %v", mode, stored, err)
+		}
+		if collabAfter, archiveAfter := readCharges(t, fixtures[1].org); collabAfter != liveCollabBefore || archiveAfter != liveArchiveBefore {
+			t.Fatalf("charges after %s sole-stage cleanup = (%d, %d); want (%d, %d)", mode, collabAfter, archiveAfter, liveCollabBefore, liveArchiveBefore)
+		}
+		liveResp := h.Request(t, http.MethodGet, fixtures[1].base+"/conversations/"+fixtures[1].id, h.AdminToken(), nil)
+		hubfixture.RequireStatus(t, liveResp, http.StatusOK)
+		var liveSnapshot conversations.ConversationSnapshot
+		hubfixture.Decode(t, liveResp, &liveSnapshot)
+		foundLive := false
+		for _, m := range liveSnapshot.Messages {
+			if m.ID == liveMsg.ID && m.Text == liveMsg.Text {
+				foundLive = true
+				break
+			}
+		}
+		if !foundLive {
+			t.Fatalf("live message %s unreadable in snapshot after %s cleanup", liveMsg.ID, mode)
+		}
+	}
+
 	// Cancelled in-flight delete preserves the reclaim fence so an identical upload is rejected until the delayed delete finishes and the lease expires.
 	cancelledCollabBefore, _ := readCharges(t, fixtures[1].org)
 	cancelledPayload := []byte("cancelled inflight delete payload")
