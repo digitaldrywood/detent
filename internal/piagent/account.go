@@ -138,10 +138,9 @@ func readPiAuthFile(path, configuredProvider string) (runner.AgentAccountInfo, b
 		}
 		return runner.AgentAccountInfo{Billing: "unknown"}, false, errors.New("pi authentication observation unavailable")
 	}
-	defer func() { _ = file.Close() }()
-
-	raw, err := io.ReadAll(io.LimitReader(file, authFileMaxBytes+1))
-	if err != nil {
+	raw, readErr := io.ReadAll(io.LimitReader(file, authFileMaxBytes+1))
+	closeErr := file.Close()
+	if readErr != nil || closeErr != nil {
 		return runner.AgentAccountInfo{Billing: "unknown"}, false, errors.New("pi authentication observation unavailable")
 	}
 	if len(raw) > authFileMaxBytes {
