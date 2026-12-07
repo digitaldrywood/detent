@@ -55,7 +55,10 @@ func (l *LocalGit) deleteCheckpointRef(ctx context.Context, issue Issue) {
 	}
 }
 
-var ErrLocalCheckpointChanged = errors.New("local_checkpoint_changed")
+var (
+	ErrLocalCheckpointChanged       = errors.New("local_checkpoint_changed")
+	errLegacyPausedRebaseCheckpoint = errors.New("legacy paused-rebase checkpoints are no longer supported")
+)
 
 func (l *LocalGit) verifiedLocalCheckpointHead(ctx context.Context, target Info, issue Issue) (string, error) {
 	checkpoint := issue.LocalCheckpoint
@@ -119,7 +122,7 @@ func (l *LocalGit) fetchCheckpointRef(ctx context.Context, ref *CheckpointRef) e
 		return err
 	}
 	if strings.TrimSpace(kind) == "blob" {
-		return fmt.Errorf("%w: legacy paused-rebase checkpoints are no longer supported", ErrCheckpointUnsafe)
+		return fmt.Errorf("%w: %w", ErrCheckpointUnsafe, errLegacyPausedRebaseCheckpoint)
 	}
 	tree, err := l.runGit(ctx, "rev-parse", ref.CommitSHA+"^{tree}")
 	if err != nil || strings.TrimSpace(tree) != ref.TreeSHA {

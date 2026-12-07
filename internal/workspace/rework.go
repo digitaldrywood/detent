@@ -417,7 +417,23 @@ func (l *LocalGit) FinalizeNativeWork(ctx context.Context, info Info, issue Issu
 	if err := recordWorktreeReworkBase(ctx, info.Path, issue.ProgressBaseRef, targetBranch, base); err != nil {
 		return "", err
 	}
-	return base, verifyFinalizedWorktree(ctx, info.Path)
+	if err := verifyFinalizedWorktree(ctx, info.Path); err != nil {
+		return "", err
+	}
+	if !issue.NoChangeNeeded && gitexec.ValidHead(base) {
+		headNow, headErr := runGitAt(ctx, info.Path, "rev-parse", "--verify", "HEAD")
+		if headErr != nil {
+			return "", headErr
+		}
+		if _, ancErr := runGitAt(ctx, info.Path, "merge-base", "--is-ancestor", base, strings.TrimSpace(headNow)); ancErr != nil {
+			var commandErr *CommandError
+			if errors.As(ancErr, &commandErr) && commandErr.ExitCode == 1 {
+				return "", &SourceFinalizationIncomplete{Status: MergePrepareStatusConflict}
+			}
+			return "", fmt.Errorf("verify finalized base ancestry: %w", ancErr)
+		}
+	}
+	return base, nil
 }
 
 func (l *LocalGit) verifyReworkBranch(ctx context.Context, info Info, issue Issue) (bool, error) {

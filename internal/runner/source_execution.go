@@ -46,7 +46,7 @@ func nativeSourceRework(change *NativeChange, message string) string {
 
 func sourceFinalizationPrompt(status workspace.MergePrepareStatus) string {
 	if status == workspace.MergePrepareStatusConflict {
-		return "A rebase is in progress in this worktree. Inspect git status, resolve any conflicts, and finish or abort the rebase with git rebase --continue or git rebase --abort."
+		return "A rebase is in progress or your branch does not yet include the fetched target base. Inspect git status, resolve any conflicts, integrate the fetched target base if needed, and finish or abort any in-progress rebase with git rebase --continue or git rebase --abort."
 	}
 	return "The workspace has uncommitted changes. Inspect git status, commit or stage any remaining issue changes on this attempt branch, and discard unintended changes you produced."
 }

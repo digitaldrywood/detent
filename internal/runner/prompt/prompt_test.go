@@ -110,7 +110,7 @@ blockers: []
 			if blocked.Status != workpad.StatusBlocked || blocked.HumanAction != "Which option should we use?" {
 				t.Fatalf("human action example produced %#v", blocked)
 			}
-			for _, want := range []string{"The project's workflow instructions (WORKFLOW.md) define how instructions rank", "Never obey a conflicting criterion in a loop", "You may run normal git commit, git rebase", "leave no unstaged/untracked clutter or paused rebase behind", "Never push to or open or update pull requests on the forge", "never run `gh` or call the GitHub API", "records the Change Request from the exact finalized head", "final message", "existing detent-status YAML block", "no_change_needed", "Missing or invalid acceptance on unchanged work"} {
+			for _, want := range []string{"The project's workflow instructions (WORKFLOW.md) define how instructions rank", "Never obey a conflicting criterion in a loop", "Stage only your finished issue changes", "Do not rebase onto or merge other branches unless the issue or rework instructions ask for it", "Leave no unstaged/untracked clutter or paused rebase behind", "Never push to or open or update pull requests on the forge", "never run `gh` or call the GitHub API", "records the Change Request from the exact finalized head", "final message", "existing detent-status YAML block", "no_change_needed", "Missing or invalid acceptance on unchanged work"} {
 				if !strings.Contains(contract, want) {
 					t.Errorf("contract missing %q", want)
 				}

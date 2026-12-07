@@ -107,11 +107,6 @@ func (a *resolvingReworkAgent) RunTurn(ctx context.Context, req AgentTurnRequest
 	if a.beforeStage != nil {
 		a.beforeStage()
 	}
-	head, err := exec.CommandContext(ctx, "git", "-C", req.Workspace, "rev-parse", "HEAD").Output()
-	if err != nil {
-		return AgentTurnResult{}, err
-	}
-	a.beforeHead = strings.TrimSpace(string(head))
 	if a.preserved {
 		conflicts, err := exec.CommandContext(ctx, "git", "-C", req.Workspace, "diff", "--name-only", "--diff-filter=U").Output()
 		if err != nil {
@@ -123,6 +118,28 @@ func (a *resolvingReworkAgent) RunTurn(ctx context.Context, req AgentTurnRequest
 		}
 		return AgentTurnResult{ThreadID: "native-rework", TurnID: "1"}, nil
 	}
+	if !a.unresolved {
+		if strings.Contains(req.Prompt, "Target base SHA:") {
+			if err := runAgentGit(ctx, req.Workspace, "merge-base", "--is-ancestor", "origin/main", "HEAD"); err != nil {
+				if rebaseErr := runAgentGit(ctx, req.Workspace, "-c", "commit.gpgsign=false", "rebase", "origin/main"); rebaseErr != nil {
+					if err := os.WriteFile(filepath.Join(req.Workspace, "README.md"), []byte("resolved\n"), 0o600); err != nil {
+						return AgentTurnResult{}, err
+					}
+					if err := runAgentGit(ctx, req.Workspace, "add", "README.md"); err != nil {
+						return AgentTurnResult{}, err
+					}
+					if err := runAgentGit(ctx, req.Workspace, "-c", "commit.gpgsign=false", "-c", "core.editor=true", "rebase", "--continue"); err != nil {
+						return AgentTurnResult{}, err
+					}
+				}
+			}
+		}
+	}
+	head, err := exec.CommandContext(ctx, "git", "-C", req.Workspace, "rev-parse", "HEAD").Output()
+	if err != nil {
+		return AgentTurnResult{}, err
+	}
+	a.beforeHead = strings.TrimSpace(string(head))
 	if !a.unresolved {
 		path := "README.md"
 		if a.staged {

@@ -32,7 +32,11 @@ func (l *LocalGit) PushItemPhase(ctx context.Context, info Info, issue Issue, au
 		return "", "", "", refuse(LandRefusalHeadMoved, "cannot publish an item phase while a rebase is in progress")
 	}
 	repository := gitexec.PublicationRepository(ctx, "", issue.PublicationRepository)
-	return phasegit.Push(ctx, info.Path, l.sourceRoot, info.PublishBranch(), repository, authorize, func(ctx context.Context) error {
+	expected := info.PhaseRemoteHead
+	if issue.ExpectedPhaseRemoteHead != "" {
+		expected = &issue.ExpectedPhaseRemoteHead
+	}
+	return phasegit.Push(ctx, info.Path, l.sourceRoot, info.PublishBranch(), repository, expected, authorize, func(ctx context.Context) error {
 		if err := verifyPublicationRemote(ctx, info.Path, defaultGitRemote, repository); err != nil {
 			return phasePublicationDestinationError{err}
 		}
@@ -144,15 +148,49 @@ func (l *LocalGit) recoverItemPhaseBranch(ctx context.Context, info *Info, issue
 		if err != nil || tree != receipt.TreeSHA {
 			return errors.Join(fmt.Errorf("%w: published item tree differs from its latest phase receipt", ErrItemPhaseSource), err)
 		}
+		info.PhaseRemoteHead = &head
+		return nil
+	}
+	intendedMatch := issue.PublishedChangeHeadSHA != "" && head == issue.PublishedChangeHeadSHA
+	if !intendedMatch {
+		var ancestor string
+		if receipt != nil {
+			ancestor = receipt.HeadSHA
+		} else {
+			base := issue.BaseRef
+			if base == "" {
+				base, err = l.newBranchBaseRef(ctx)
+				if err != nil {
+					return err
+				}
+			}
+			ancestor, err = l.resolveWorktreeStartHead(ctx, base)
+			if err != nil {
+				return err
+			}
+		}
+		if head != ancestor {
+			if err := gitexec.VerifyPublicationAncestry(ctx, l.sourceRoot, ancestor, head); err != nil {
+				reason := "published item branch diverged from its latest phase receipt"
+				if receipt == nil {
+					reason = "published item branch does not match the item base or recorded phase"
+				}
+				return errors.Join(ErrItemPhaseSource, refuse(LandRefusalHeadMoved, reason), err)
+			}
+		}
+		if receipt != nil {
+			tree, err := l.itemPhaseTree(ctx, ancestor)
+			if err != nil || tree != receipt.TreeSHA {
+				return errors.Join(fmt.Errorf("%w: published item tree differs from its latest phase receipt", ErrItemPhaseSource), err)
+			}
+		}
 	}
 	info.PhaseRemoteHead = &head
-	if receipt == nil || head != receipt.HeadSHA {
-		tree, err := l.itemPhaseTree(ctx, head)
-		if err != nil {
-			return err
-		}
-		info.RecoveredPhase = PhaseSource{Branch: branch, HeadSHA: head, TreeSHA: tree}
+	tree, err := l.itemPhaseTree(ctx, head)
+	if err != nil {
+		return err
 	}
+	info.RecoveredPhase = PhaseSource{Branch: branch, HeadSHA: head, TreeSHA: tree}
 	return nil
 }
 

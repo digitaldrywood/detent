@@ -841,15 +841,20 @@ func (l *LocalGit) Create(ctx context.Context, issue Issue) (result Info, return
 			return Info{}, fmt.Errorf("%w: checkpoint belongs to another attempt", ErrCheckpointUnsafe)
 		}
 		if err := l.fetchCheckpointRef(ctx, &checkpoint); err != nil {
-			return Info{}, err
-		}
-		retainProgress := issue.Checkpoint == nil
-		if _, isDir, err := pathExists(info.Path); err != nil {
-			return Info{}, err
-		} else if !issue.FreshCheckout && isDir && l.isSourceWorktree(ctx, info.Path) && (retainProgress || checkpointMatches(ctx, info.Path, &checkpoint)) {
-			issue.Checkpoint = nil
+			if errors.Is(err, errLegacyPausedRebaseCheckpoint) && !issue.RequireCheckpoint {
+				issue.Checkpoint, issue.FreshCheckout = nil, true
+			} else {
+				return Info{}, err
+			}
 		} else {
-			issue.Checkpoint, issue.FreshCheckout = &checkpoint, true
+			retainProgress := issue.Checkpoint == nil
+			if _, isDir, err := pathExists(info.Path); err != nil {
+				return Info{}, err
+			} else if !issue.FreshCheckout && isDir && l.isSourceWorktree(ctx, info.Path) && (retainProgress || checkpointMatches(ctx, info.Path, &checkpoint)) {
+				issue.Checkpoint = nil
+			} else {
+				issue.Checkpoint, issue.FreshCheckout = &checkpoint, true
+			}
 		}
 	}
 	if issue.NativeRework && !issue.FreshCheckout && issue.PhaseSource == nil {

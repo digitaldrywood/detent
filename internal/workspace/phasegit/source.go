@@ -54,7 +54,7 @@ func verifyCheckout(read func(...string) (string, error), expectedHead, expected
 	return nil
 }
 
-func Push(ctx context.Context, path, owner, branch, repository string, authorize, verifyDestination func(context.Context) error, moved func() error) (string, string, string, error) {
+func Push(ctx context.Context, path, owner, branch, repository string, expectedRemoteHead *string, authorize, verifyDestination func(context.Context) error, moved func() error) (string, string, string, error) {
 	if branch == "" {
 		return "", "", "", errors.New("phase publication requires an item branch")
 	}
@@ -85,7 +85,14 @@ func Push(ctx context.Context, path, owner, branch, repository string, authorize
 		if previous == head {
 			return authorize(ctx)
 		}
-		refspec, lease := head+":"+ref, "--force-with-lease="+ref+":"+previous
+		expected := previous
+		if expectedRemoteHead != nil && *expectedRemoteHead != "" {
+			expected = *expectedRemoteHead
+			if previous != expected {
+				return moved()
+			}
+		}
+		refspec, lease := head+":"+ref, "--force-with-lease="+ref+":"+expected
 		var pushErr error
 		for range 2 {
 			if err := authorize(ctx); err != nil {
@@ -102,7 +109,7 @@ func Push(ctx context.Context, path, owner, branch, repository string, authorize
 			if current == head {
 				return nil
 			}
-			if current != previous {
+			if current != expected {
 				return errors.Join(moved(), pushErr)
 			}
 		}

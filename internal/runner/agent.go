@@ -1538,7 +1538,11 @@ func buildRunPrompt(workflow config.Workflow, req *RunRequest, mode string, prom
 
 func appendReworkPreparation(prompt string, preparation workspace.MergePrepareResult) string {
 	if preparation.Status != "" {
-		prompt += "\n\nThe target base has been fetched into this worktree. You may run normal git rebase, git merge, git rebase --continue/--abort, and git commit on this disposable attempt branch to integrate the target base and resolve conflicts.\n" + preparation.Message
+		target := ""
+		if strings.TrimSpace(preparation.BaseSHA) != "" {
+			target = " Target base SHA: " + strings.TrimSpace(preparation.BaseSHA) + "."
+		}
+		prompt += "\n\nThe target base has been fetched into this worktree." + target + " If your branch does not yet include this target base or has conflicts, run normal git rebase, git merge, git rebase --continue/--abort, and git commit on this disposable attempt branch to integrate it and resolve conflicts.\n" + preparation.Message
 	}
 	return prompt
 }
