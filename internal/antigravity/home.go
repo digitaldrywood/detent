@@ -7,7 +7,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strings"
 
 	"github.com/digitaldrywood/detent/internal/procgroup"
 )
@@ -27,12 +26,11 @@ func ensureDarwinKeychains(goos, customHome string, userHomeDir func() (string, 
 	if goos != "darwin" {
 		return nil
 	}
-	customHome = strings.TrimSpace(customHome)
 	if customHome == "" || userHomeDir == nil {
 		return nil
 	}
 	userHome, err := userHomeDir()
-	if err != nil || strings.TrimSpace(userHome) == "" {
+	if err != nil || userHome == "" {
 		return nil
 	}
 	if sameDirectory(customHome, userHome) {

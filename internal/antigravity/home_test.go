@@ -52,6 +52,44 @@ func TestEnsureDarwinKeychains(t *testing.T) {
 			},
 		},
 		{
+			name: "uses configured home verbatim with trailing space",
+			goos: "darwin",
+			setup: func(t *testing.T) (string, func() (string, error), func(t *testing.T)) {
+				userHome := t.TempDir()
+				src := filepath.Join(userHome, "Library", "Keychains")
+				if err := os.MkdirAll(src, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				parent := t.TempDir()
+				siblingHome := filepath.Join(parent, "agy")
+				customHome := siblingHome + " "
+				return customHome, func() (string, error) { return userHome, nil }, func(t *testing.T) {
+					dst := filepath.Join(customHome, "Library", "Keychains")
+					info, err := os.Lstat(dst)
+					if err != nil {
+						t.Fatalf("Lstat(%q) error = %v", dst, err)
+					}
+					if info.Mode()&os.ModeSymlink == 0 {
+						t.Fatalf("%q mode = %v, want symlink", dst, info.Mode())
+					}
+					gotTarget, err := filepath.EvalSymlinks(dst)
+					if err != nil {
+						t.Fatalf("EvalSymlinks(%q) error = %v", dst, err)
+					}
+					wantTarget, err := filepath.EvalSymlinks(src)
+					if err != nil {
+						t.Fatalf("EvalSymlinks(%q) error = %v", src, err)
+					}
+					if gotTarget != wantTarget {
+						t.Fatalf("symlink target = %q, want %q", gotTarget, wantTarget)
+					}
+					if _, err := os.Lstat(siblingHome); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("Lstat(%q) error = %v, want ErrNotExist", siblingHome, err)
+					}
+				}
+			},
+		},
+		{
 			name: "no-op when destination directory already exists",
 			goos: "darwin",
 			setup: func(t *testing.T) (string, func() (string, error), func(t *testing.T)) {
@@ -289,13 +327,18 @@ func TestEnsureDarwinKeychains(t *testing.T) {
 }
 
 func TestReadCapacityPreservesDarwinKeychains(t *testing.T) {
-	t.Parallel()
+	sourceHome := t.TempDir()
+	src := filepath.Join(sourceHome, "Library", "Keychains")
+	if err := os.MkdirAll(src, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", sourceHome)
+
 	customHome := t.TempDir()
 	usagePath := filepath.Join(t.TempDir(), "usage.json")
 	if err := os.WriteFile(usagePath, []byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.5}]}]}}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	var gotHome string
 	backend, err := NewAgentBackend(Options{
 		BackendID: "antigravity",
 		Home:      customHome,
@@ -315,16 +358,15 @@ func TestReadCapacityPreservesDarwinKeychains(t *testing.T) {
 		}
 		return
 	}
-	userHome, err := os.UserHomeDir()
-	if err != nil {
-		return
-	}
-	src := filepath.Join(userHome, "Library", "Keychains")
-	if _, err := os.Stat(src); err != nil {
-		return
-	}
 	dst := filepath.Join(customHome, "Library", "Keychains")
-	gotHome, err = filepath.EvalSymlinks(dst)
+	info, err := os.Lstat(dst)
+	if err != nil {
+		t.Fatalf("Lstat(%q) error = %v", dst, err)
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("%q mode = %v, want symlink", dst, info.Mode())
+	}
+	gotHome, err := filepath.EvalSymlinks(dst)
 	if err != nil {
 		t.Fatalf("EvalSymlinks(%q) error = %v", dst, err)
 	}
