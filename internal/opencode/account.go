@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -49,18 +50,40 @@ func (b *AgentBackend) AccountInfo(ctx context.Context, process runner.AgentProc
 	if err := commandshell.RunCommand(probeCtx, cmd); err != nil {
 		return runner.AgentAccountInfo{Billing: "unknown"}, errors.New("opencode authentication observation unavailable")
 	}
-	return parseOpenCodeAuthList(output.Bytes())
+	return parseOpenCodeAuthList(output.Bytes(), b.options.Provider)
 }
 
 type openCodeAuthEntry struct {
-	Type     string `json:"type"`
-	AuthType string `json:"authType"`
-	Method   string `json:"method"`
-	Email    string `json:"email"`
-	Account  string `json:"account"`
+	Provider   string `json:"provider"`
+	ProviderID string `json:"providerID"`
+	ID         string `json:"id"`
+	Type       string `json:"type"`
+	AuthType   string `json:"authType"`
+	Method     string `json:"method"`
+	Email      string `json:"email"`
+	Account    string `json:"account"`
 }
 
-func parseOpenCodeAuthList(raw []byte) (runner.AgentAccountInfo, error) {
+func (e openCodeAuthEntry) providerKey() string {
+	for _, raw := range []string{e.Provider, e.ProviderID, e.ID} {
+		if normalized := strings.ToLower(strings.TrimSpace(raw)); normalized != "" {
+			return normalized
+		}
+	}
+	return ""
+}
+
+func (e openCodeAuthEntry) accountLabel() string {
+	for _, candidate := range []string{e.Email, e.Account} {
+		candidate = strings.TrimSpace(candidate)
+		if candidate != "" && providercapacity.ValidAccountLabel(candidate) {
+			return candidate
+		}
+	}
+	return ""
+}
+
+func parseOpenCodeAuthList(raw []byte, configuredProvider string) (runner.AgentAccountInfo, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
 		return runner.AgentAccountInfo{Billing: "unknown"}, errors.New("opencode authentication observation invalid")
@@ -76,8 +99,17 @@ func parseOpenCodeAuthList(raw []byte) (runner.AgentAccountInfo, error) {
 		if err := json.Unmarshal(trimmed, &mapped); err != nil {
 			return runner.AgentAccountInfo{Billing: "unknown"}, errors.New("opencode authentication observation invalid")
 		}
-		entries = make([]openCodeAuthEntry, 0, len(mapped))
-		for _, entry := range mapped {
+		keys := make([]string, 0, len(mapped))
+		for key := range mapped {
+			keys = append(keys, key)
+		}
+		slices.Sort(keys)
+		entries = make([]openCodeAuthEntry, 0, len(keys))
+		for _, key := range keys {
+			entry := mapped[key]
+			if entry.providerKey() == "" {
+				entry.Provider = key
+			}
 			entries = append(entries, entry)
 		}
 	default:
@@ -86,25 +118,27 @@ func parseOpenCodeAuthList(raw []byte) (runner.AgentAccountInfo, error) {
 	if len(entries) == 0 {
 		return runner.AgentAccountInfo{Billing: "unknown", AccountKnown: true}, nil
 	}
-	billing := "unknown"
-	var label string
-	for _, entry := range entries {
-		if billing == "unknown" {
-			billing = openCodeEntryBilling(entry)
-		}
-		if label == "" {
-			for _, candidate := range []string{entry.Email, entry.Account} {
-				candidate = strings.TrimSpace(candidate)
-				if candidate != "" && providercapacity.ValidAccountLabel(candidate) {
-					label = candidate
-					break
-				}
+	targetProvider := strings.ToLower(strings.TrimSpace(configuredProvider))
+	var matched []openCodeAuthEntry
+	if targetProvider != "" {
+		for _, entry := range entries {
+			if entry.providerKey() == targetProvider {
+				matched = append(matched, entry)
 			}
 		}
+	} else {
+		matched = entries
 	}
+	if len(matched) != 1 {
+		return runner.AgentAccountInfo{
+			Billing:      "unknown",
+			AccountKnown: true,
+		}, nil
+	}
+	selected := matched[0]
 	return runner.AgentAccountInfo{
-		Billing:      billing,
-		AccountLabel: label,
+		Billing:      openCodeEntryBilling(selected),
+		AccountLabel: selected.accountLabel(),
 		AccountKnown: true,
 	}, nil
 }

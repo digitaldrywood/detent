@@ -99,7 +99,7 @@ func runnerProviderReportsWithProbes(ctx context.Context, configuration func() g
 				required[id] = struct{}{}
 			}
 			for _, route := range routes {
-				if route.BackendID == backend.ID && route.Identity == identity {
+				if route.BackendID == backend.ID {
 					required[route.Model] = struct{}{}
 				}
 			}

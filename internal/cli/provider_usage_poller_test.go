@@ -74,12 +74,13 @@ func TestProviderUsagePoller(t *testing.T) {
 							{ID: "codex", Kind: workflowconfig.AgentBackendCodex},
 							{ID: "claude", Kind: workflowconfig.AgentBackendClaudeCode},
 							{ID: "opencode", Kind: workflowconfig.AgentBackendOpenCode},
+							{ID: "pi", Kind: workflowconfig.AgentBackendPiAgent, Provider: "anthropic"},
 						},
 					},
 				},
 			}
 			usage := &runner.ProviderUsage{}
-			var agyCalls, codexCalls, claudeCalls, opencodeCalls atomic.Int32
+			var agyCalls, codexCalls, claudeCalls, opencodeCalls, piCalls atomic.Int32
 			jitterDelay := 57 * time.Minute
 
 			pollerCtx, cancel := context.WithCancel(t.Context())
@@ -156,6 +157,13 @@ func TestProviderUsagePoller(t *testing.T) {
 									return runner.AgentAccountInfo{Billing: "subscription", AccountLabel: "opencode@example.com", AccountKnown: true}, nil
 								},
 							}, nil
+						case "pi":
+							return fakePollerAccountBackend{
+								info: func(context.Context, runner.AgentProcessRequest) (runner.AgentAccountInfo, error) {
+									piCalls.Add(1)
+									return runner.AgentAccountInfo{Billing: "subscription", AccountLabel: "pi@example.com", AccountKnown: true}, nil
+								},
+							}, nil
 						default:
 							return nil, errors.New("unexpected backend")
 						}
@@ -164,14 +172,15 @@ func TestProviderUsagePoller(t *testing.T) {
 			}()
 
 			synctest.Wait()
-			if agyCalls.Load() != 1 || codexCalls.Load() != 1 || claudeCalls.Load() != 1 || opencodeCalls.Load() != 1 {
-				t.Fatalf("startup calls = agy:%d codex:%d claude:%d opencode:%d, want 1 each", agyCalls.Load(), codexCalls.Load(), claudeCalls.Load(), opencodeCalls.Load())
+			if agyCalls.Load() != 1 || codexCalls.Load() != 1 || claudeCalls.Load() != 1 || opencodeCalls.Load() != 1 || piCalls.Load() != 1 {
+				t.Fatalf("startup calls = agy:%d codex:%d claude:%d opencode:%d pi:%d, want 1 each", agyCalls.Load(), codexCalls.Load(), claudeCalls.Load(), opencodeCalls.Load(), piCalls.Load())
 			}
-			for _, id := range []string{"claude", "opencode"} {
+			for _, id := range []string{"claude", "opencode", "pi"} {
 				if snap := usage.Snapshot(id); snap.Availability != "unknown" || snap.StatusObservedAt.IsZero() {
 					t.Fatalf("%s startup snapshot = %+v, want unknown availability with non-zero StatusObservedAt", id, snap)
 				}
 			}
+			piStartupObservedAt := usage.Snapshot("pi").StatusObservedAt
 
 			source := runnerProviderReportsWithProbes(t.Context(), func() globalconfig.Config { return cfg }, "example-runner", time.Now, providerReportProbes{
 				models: func(_ context.Context, backend workflowconfig.AgentBackend) ([]runner.AgentModel, error) {
@@ -180,8 +189,8 @@ func TestProviderUsagePoller(t *testing.T) {
 			}, usage)
 
 			reports, err := source()
-			if err != nil || len(reports) != 4 {
-				t.Fatalf("startup reports = (%+v, %v), want 4 reports", reports, err)
+			if err != nil || len(reports) != 5 {
+				t.Fatalf("startup reports = (%+v, %v), want 5 reports", reports, err)
 			}
 			byID := make(map[string]providercapacityReportView, len(reports))
 			for _, r := range reports {
@@ -206,6 +215,9 @@ func TestProviderUsagePoller(t *testing.T) {
 			if byID["opencode"].availability != "unknown" || byID["opencode"].billing != "subscription" || byID["opencode"].label != "opencode@example.com" {
 				t.Fatalf("opencode startup report = %+v", byID["opencode"])
 			}
+			if byID["pi"].availability != "unknown" || byID["pi"].billing != "subscription" || byID["pi"].label != "pi@example.com" {
+				t.Fatalf("pi startup report = %+v", byID["pi"])
+			}
 
 			// Active turn supersedes startup poll immediately.
 			activeAt := time.Now().UTC().Add(10 * time.Minute)
@@ -229,8 +241,11 @@ func TestProviderUsagePoller(t *testing.T) {
 			// Advance past jittered hourly delay to trigger second poll.
 			time.Sleep(jitterDelay)
 			synctest.Wait()
-			if agyCalls.Load() != 2 || codexCalls.Load() != 2 || claudeCalls.Load() != 2 || opencodeCalls.Load() != 2 {
-				t.Fatalf("hourly calls = agy:%d codex:%d claude:%d opencode:%d, want 2 each", agyCalls.Load(), codexCalls.Load(), claudeCalls.Load(), opencodeCalls.Load())
+			if agyCalls.Load() != 2 || codexCalls.Load() != 2 || claudeCalls.Load() != 2 || opencodeCalls.Load() != 2 || piCalls.Load() != 2 {
+				t.Fatalf("hourly calls = agy:%d codex:%d claude:%d opencode:%d pi:%d, want 2 each", agyCalls.Load(), codexCalls.Load(), claudeCalls.Load(), opencodeCalls.Load(), piCalls.Load())
+			}
+			if piSnap := usage.Snapshot("pi"); piSnap.Availability != "unknown" || !piSnap.StatusObservedAt.After(piStartupObservedAt) {
+				t.Fatalf("pi hourly snapshot = %+v, want refreshed unknown observation after %v", piSnap, piStartupObservedAt)
 			}
 			reports, err = source()
 			if err != nil {
@@ -729,6 +744,98 @@ func TestProviderUsagePoller(t *testing.T) {
 
 			cancel()
 			<-done
+
+			// Boundary: first identity's catalog fills 126 discovered IDs while a second identity sharing
+			// the same backend ID requires a distinct route; both routes and a healthy peer must survive
+			// within MaxModels without failing heartbeat validation.
+			peerPath := filepath.Join(t.TempDir(), "WORKFLOW.md")
+			peerRaw := "---\nagents:\n  backends:\n    - id: claude-peer\n      kind: claude_code\n  routes:\n    - name: default\n      default: true\n      backend: claude-peer\n      model: claude-sonnet-4-5\n---\nWork on the issue.\n"
+			if err := os.WriteFile(peerPath, []byte(peerRaw), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			boundaryCfg := globalconfig.Config{
+				Client: globalconfig.HubClient{IdentityFile: "enrolled"},
+				Projects: []globalconfig.Project{
+					writeWorkflow("proj-a-max", "provider-a", "route-a"),
+					writeWorkflow("proj-b-max", "provider-b", "route-b"),
+					{ID: "proj-peer", Workflow: peerPath},
+				},
+			}
+			firstCatalog := make([]runner.AgentModel, providercapacity.MaxModels-2)
+			for i := range firstCatalog {
+				id := fmt.Sprintf("discovered-a-%03d", i)
+				firstCatalog[i] = runner.AgentModel{ID: id, Model: id}
+			}
+			boundaryUsage := &runner.ProviderUsage{}
+			boundaryCtx, boundaryCancel := context.WithCancel(t.Context())
+			boundaryDone := make(chan struct{})
+			go func() {
+				defer close(boundaryDone)
+				runProviderUsagePoller(boundaryCtx, providerUsagePoller{
+					configuration: func() globalconfig.Config { return boundaryCfg },
+					usage:         boundaryUsage,
+					interval:      time.Hour,
+					jitter:        func(d time.Duration) time.Duration { return d },
+					buildBackend: func(backend workflowconfig.AgentBackend) (runner.AgentBackend, error) {
+						if backend.ID == "claude-peer" {
+							return fakePollerAccountBackend{
+								info: func(context.Context, runner.AgentProcessRequest) (runner.AgentAccountInfo, error) {
+									return runner.AgentAccountInfo{Billing: "subscription", AccountLabel: "peer@example.com", AccountKnown: true}, nil
+								},
+							}, nil
+						}
+						return fakePollerCatalogAndCapacityBackend{
+							account: backend.Provider + "-home",
+							list: func(context.Context, runner.AgentProcessRequest) ([]runner.AgentModel, error) {
+								if backend.Provider == "provider-a" {
+									return firstCatalog, nil
+								}
+								return []runner.AgentModel{{ID: "discovered-b-000", Model: "discovered-b-000"}}, nil
+							},
+							read: func(context.Context) (runner.CapacityObservation, error) {
+								return runner.CapacityObservation{}, runner.ErrCapacityReadUnsupported
+							},
+						}, nil
+					},
+				})
+			}()
+
+			synctest.Wait()
+
+			boundarySource := runnerProviderReportsWithProbes(t.Context(), func() globalconfig.Config { return boundaryCfg }, "example-runner", time.Now, providerReportProbes{
+				models: cachedProviderModels(boundaryUsage),
+			}, boundaryUsage)
+			boundaryReports, err := boundarySource()
+			if err != nil {
+				t.Fatalf("boundary source() error = %v", err)
+			}
+			if len(boundaryReports) != 2 {
+				t.Fatalf("boundaryReports = %d, want 2 (codex-shared + claude-peer)", len(boundaryReports))
+			}
+			if err := providercapacity.Validate(boundaryReports); err != nil {
+				t.Fatalf("boundary Validate() = %v", err)
+			}
+			sharedIdx := slices.IndexFunc(boundaryReports, func(r providercapacity.Report) bool { return r.Backend == "codex-shared" })
+			if sharedIdx < 0 {
+				t.Fatalf("codex-shared report missing: %+v", boundaryReports)
+			}
+			sharedReport := boundaryReports[sharedIdx]
+			if len(sharedReport.Models) > providercapacity.MaxModels {
+				t.Fatalf("codex-shared models len = %d, want <= %d", len(sharedReport.Models), providercapacity.MaxModels)
+			}
+			if !slices.Contains(sharedReport.Models, "route-a") || !slices.Contains(sharedReport.Models, "route-b") || !slices.Contains(sharedReport.Models, "provider_default") {
+				t.Fatalf("codex-shared models missing required routes: %+v", sharedReport.Models)
+			}
+			if len(sharedReport.LocalBackends) != 2 || !slices.Contains(sharedReport.LocalBackends[0].Models, "route-a") || !slices.Contains(sharedReport.LocalBackends[1].Models, "route-b") {
+				t.Fatalf("codex-shared LocalBackends missing identity routes: %+v", sharedReport.LocalBackends)
+			}
+			peerIdx := slices.IndexFunc(boundaryReports, func(r providercapacity.Report) bool { return r.Backend == "claude-peer" })
+			if peerIdx < 0 || boundaryReports[peerIdx].AccountLabel != "peer@example.com" {
+				t.Fatalf("healthy peer report lost or corrupted: %+v", boundaryReports)
+			}
+
+			boundaryCancel()
+			<-boundaryDone
 		})
 	})
 
