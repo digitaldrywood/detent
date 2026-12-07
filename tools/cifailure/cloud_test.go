@@ -546,8 +546,8 @@ func TestCloudReport(t *testing.T) {
 				}
 				if tt.log == evidenceLog {
 					records := gate.ParseScheduledEvidence(body)
-					if len(records) != 1 || records[0].RunAttempt != "1" || records[0].HeadSHA != check.HeadSHA || records[0].OccurrenceKey == "" {
-						t.Fatalf("lost scheduled evidence: %+v", records)
+					if len(records) != 1 || len(records[0].Checks) != 1 || records[0].RunAttempt != "1" || records[0].HeadSHA != check.HeadSHA || records[0].Checks[0] != check || records[0].OccurrenceKey == "" {
+						t.Fatalf("lost check evidence: %+v", records)
 					}
 				}
 				if !utf8.ValidString(body) {

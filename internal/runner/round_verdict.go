@@ -222,10 +222,16 @@ func (r *Runner) assessRound(ctx context.Context, execution RoundVerdictExecutio
 			attemptHistory = fmt.Sprintf("Repeated failure signature detected on unchanged source tree %s. Choose continue for transient provider/transport outages, or blocked if the failure is stuck/non-converging.\n%s", tree, attemptHistory)
 		}
 	}
+	var criteriaRevision string
+	if contract, contractErr := workflow.Config.PolicyIssueContract(); contractErr == nil {
+		if rev, revErr := progresscheck.CriteriaRevision(contract.AcceptanceCriteria(req.Issue.Description)); revErr == nil {
+			criteriaRevision = rev
+		}
+	}
 	return progresscheck.AssessRound(ctx, progresscheck.RoundEvidence{
 		Phase: phase, Head: head, Tree: tree, Signature: signature,
 		Issue: req.Issue.Description, Findings: findings, Feedback: feedback, Completion: completion,
-		HumanDiscussion: discussion.String(), AttemptHistory: attemptHistory, Criteria: criteria, Previous: previous, ProviderBoundary: providerBoundary, ProviderError: runErr,
+		HumanDiscussion: discussion.String(), AttemptHistory: attemptHistory, Criteria: criteria, CriteriaRevision: criteriaRevision, Previous: previous, ProviderBoundary: providerBoundary, ProviderError: runErr,
 	}, fallback, canReimplement, canAskHuman, generate)
 }
 

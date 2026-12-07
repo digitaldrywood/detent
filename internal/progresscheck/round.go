@@ -1,6 +1,9 @@
 package progresscheck
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/gate"
@@ -15,7 +18,18 @@ const (
 	RoundBlocked     = "blocked"
 )
 
+func CriteriaRevision(criteria []string) (string, error) {
+	encoded, err := json.Marshal(criteria)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(encoded)
+	return hex.EncodeToString(sum[:]), nil
+}
+
 type RoundInput struct {
+	ChecklistRevision string                   `json:"checklist_revision,omitempty"`
+	CriteriaRevision  string                   `json:"criteria_revision,omitempty"`
 	RoundID           string                   `json:"round_id,omitempty"`
 	Phase             string                   `json:"phase,omitempty"`
 	HeadSHA           string                   `json:"head_sha,omitempty"`
@@ -31,20 +45,19 @@ type RoundInput struct {
 
 type RoundVerdict struct {
 	RoundInput
-	LeaseID           tracker.LeaseID                `json:"lease_id"`
-	FencingToken      tracker.FencingToken           `json:"fencing_token,string"`
-	AttemptID         string                         `json:"attempt_id"`
-	PolicyID          string                         `json:"policy_id"`
-	PreviousRoundID   string                         `json:"previous_round_id,omitempty"`
-	CriteriaRevision  string                         `json:"criteria_revision"`
-	FailedCriteria    []string                       `json:"failed_criteria,omitempty"`
-	VerifiedCriteria  []string                       `json:"verified_criteria,omitempty"`
-	Regressed         bool                           `json:"regressed"`
-	Advanced          bool                           `json:"advanced"`
-	ObservedAt        time.Time                      `json:"observed_at,omitzero"`
-	RecentFailures    []string                       `json:"recent_failures,omitempty"`
-	CirclingCandidate bool                           `json:"circling_candidate,omitempty"`
-	DiagnosticReceipt string                         `json:"diagnostic_receipt_id,omitempty"`
-	RecentDiagnostics []string                       `json:"recent_diagnostics,omitempty"`
-	Disposition       string                         `json:"disposition,omitempty"`
+	LeaseID           tracker.LeaseID      `json:"lease_id"`
+	FencingToken      tracker.FencingToken `json:"fencing_token,string"`
+	AttemptID         string               `json:"attempt_id"`
+	PolicyID          string               `json:"policy_id"`
+	PreviousRoundID   string               `json:"previous_round_id,omitempty"`
+	FailedCriteria    []string             `json:"failed_criteria,omitempty"`
+	VerifiedCriteria  []string             `json:"verified_criteria,omitempty"`
+	Regressed         bool                 `json:"regressed"`
+	Advanced          bool                 `json:"advanced"`
+	ObservedAt        time.Time            `json:"observed_at,omitzero"`
+	RecentFailures    []string             `json:"recent_failures,omitempty"`
+	CirclingCandidate bool                 `json:"circling_candidate,omitempty"`
+	DiagnosticReceipt string               `json:"diagnostic_receipt_id,omitempty"`
+	RecentDiagnostics []string             `json:"recent_diagnostics,omitempty"`
+	Disposition       string               `json:"disposition,omitempty"`
 }

@@ -209,6 +209,9 @@ func (s *Service) publishNativeProgress(c echo.Context) error {
 		return s.InvalidAPIRequest(c, err)
 	}
 	scope := hubscope.NativeRequestScope(c)
+	if len(input.Checklist) > 0 && input.RoundID == "" {
+		return c.JSON(http.StatusOK, tracker.ExecutionChecklist{})
+	}
 	if input.RoundID != "" {
 		return s.publishNativeRoundVerdict(c, scope, input)
 	}

@@ -6,14 +6,16 @@ import (
 	"testing"
 )
 
-func TestCriterionEvidencePreservesPassingVerdicts(t *testing.T) {
+func TestCriterionEvidencePolicyAndParaphraseTolerance(t *testing.T) {
 	t.Parallel()
 	head, tree := "head123", "tree123"
 	passedCommand := CommandResult{ReceiptID: "rcpt-1", Command: "go test ./...", HeadSHA: head, TreeSHA: tree, ExitCode: 0}
+	failedCommand := CommandResult{ReceiptID: "rcpt-fail", Command: "go test ./...", HeadSHA: head, TreeSHA: tree, ExitCode: 1}
 	attachmentRead := AttachmentRead{ReceiptID: "att-1", AttachmentID: "asset-1", SHA256: "abc", HeadSHA: head, TreeSHA: tree}
 
 	for _, tc := range []struct {
 		name            string
+		policy          string
 		entries         []CriterionEvidence
 		criteria        []string
 		wantVerdict     string
@@ -21,25 +23,56 @@ func TestCriterionEvidencePreservesPassingVerdicts(t *testing.T) {
 		wantDecision    bool
 	}{
 		{
-			name:        "paraphrased criterion does not override passing verdict",
+			name:        "paraphrased criteria do not override passing verdict",
+			policy:      UnverifiedCriteriaRework,
 			criteria:    []string{"Reject invalid input", "Return valid input"},
-			entries:     []CriterionEvidence{{Criterion: "Invalid payloads are rejected cleanly", Kind: EvidenceTest, Reference: "TestReject"}},
+			entries:     []CriterionEvidence{{Criterion: "Invalid payloads are rejected cleanly", Kind: EvidenceTest, Reference: "TestReject"}, {Criterion: "Valid payloads are returned", Kind: EvidenceTest}},
 			wantVerdict: ValidatorVerdictPass,
 		},
 		{
-			name:        "missing reference and behavior do not downgrade test or receipt",
-			criteria:    []string{"Reject invalid input"},
+			name:        "missing reference and behavior do not downgrade test or passing receipt",
+			policy:      UnverifiedCriteriaRework,
+			criteria:    []string{"Reject invalid input", "Return valid input"},
 			entries:     []CriterionEvidence{{Criterion: "Reject invalid input", Kind: EvidenceTest}, {Criterion: "Return valid input", Kind: EvidenceReceipt, ReceiptIDs: []string{"rcpt-1"}}},
 			wantVerdict: ValidatorVerdictPass,
 		},
 		{
 			name:        "attachment receipt promotes kind and binds head/tree",
+			policy:      UnverifiedCriteriaRework,
 			criteria:    []string{"Inspect attachment"},
 			entries:     []CriterionEvidence{{Criterion: "Inspect attachment", Kind: EvidenceReceipt, ReceiptIDs: []string{"att-1"}}},
 			wantVerdict: ValidatorVerdictPass,
 		},
 		{
-			name:            "explicit rework_fixable not_verified discloses without overriding pass",
+			name:            "failed command receipt cannot verify criterion and triggers rework",
+			policy:          UnverifiedCriteriaRework,
+			criteria:        []string{"Tests pass"},
+			entries:         []CriterionEvidence{{Criterion: "Tests pass", Kind: EvidenceReceipt, ReceiptIDs: []string{"rcpt-fail"}}},
+			wantVerdict:     ValidatorVerdictRework,
+			wantNotVerified: []string{"Tests pass"},
+			wantDecision:    true,
+		},
+		{
+			name:            "omitted criterion is accounted for and triggers rework",
+			policy:          UnverifiedCriteriaRework,
+			criteria:        []string{"Reject invalid input", "Return valid input"},
+			entries:         []CriterionEvidence{{Criterion: "Reject invalid input", Kind: EvidenceTest}},
+			wantVerdict:     ValidatorVerdictRework,
+			wantNotVerified: []string{"Return valid input"},
+			wantDecision:    true,
+		},
+		{
+			name:            "explicit rework_fixable triggers rework under rework policy",
+			policy:          UnverifiedCriteriaRework,
+			criteria:        []string{"Reject invalid input"},
+			entries:         []CriterionEvidence{{Criterion: "Reject invalid input", Kind: EvidenceNotVerified, UnverifiedClass: CriterionReworkFixable}},
+			wantVerdict:     ValidatorVerdictRework,
+			wantNotVerified: []string{"Reject invalid input"},
+			wantDecision:    true,
+		},
+		{
+			name:            "explicit rework_fixable passes with disclosure under disclose policy",
+			policy:          UnverifiedCriteriaDisclose,
 			criteria:        []string{"Reject invalid input"},
 			entries:         []CriterionEvidence{{Criterion: "Reject invalid input", Kind: EvidenceNotVerified, UnverifiedClass: CriterionReworkFixable}},
 			wantVerdict:     ValidatorVerdictPass,
@@ -47,6 +80,7 @@ func TestCriterionEvidencePreservesPassingVerdicts(t *testing.T) {
 		},
 		{
 			name:            "explicit unsatisfiable escalates to wait",
+			policy:          UnverifiedCriteriaDisclose,
 			criteria:        []string{"Production client signs in"},
 			entries:         []CriterionEvidence{{Criterion: "Production client signs in", Kind: EvidenceNotVerified, UnverifiedClass: CriterionUnsatisfiable, Reference: "Needs production"}},
 			wantVerdict:     ValidatorVerdictWait,
@@ -61,12 +95,12 @@ func TestCriterionEvidencePreservesPassingVerdicts(t *testing.T) {
 				Score:            0.95,
 				HeadSHA:          head,
 				VersionID:        "ver-1",
-				Commands:         []CommandResult{passedCommand},
+				Commands:         []CommandResult{passedCommand, failedCommand},
 				AttachmentReads:  []AttachmentRead{attachmentRead},
 				CriteriaEvidence: tc.entries,
 			}
 			NormalizeCriterionEvidence(&result, tc.criteria, tree)
-			cfg := ValidatorConfig{Enabled: true, MinScore: 0.8, BlockOn: []string{"p1"}, UnverifiedCriteria: UnverifiedCriteriaRework}
+			cfg := ValidatorConfig{Enabled: true, MinScore: 0.8, BlockOn: []string{"p1"}, UnverifiedCriteria: tc.policy}
 			ApplyCriterionPolicy(cfg, &result)
 			if result.Verdict != tc.wantVerdict {
 				t.Fatalf("verdict = %q, want %q (notVerified=%v)", result.Verdict, tc.wantVerdict, result.NotVerified)
@@ -74,7 +108,7 @@ func TestCriterionEvidencePreservesPassingVerdicts(t *testing.T) {
 			if !slices.Equal(result.NotVerified, tc.wantNotVerified) {
 				t.Fatalf("notVerified = %v, want %v", result.NotVerified, tc.wantNotVerified)
 			}
-			if len(tc.wantNotVerified) > 0 && !strings.Contains(result.Summary, "Acceptance criteria not verified:") {
+			if len(tc.wantNotVerified) > 0 && tc.policy != UnverifiedCriteriaDisclose && !strings.Contains(result.Summary, "Acceptance criteria not verified:") {
 				t.Fatalf("summary missing disclosure: %q", result.Summary)
 			}
 			decision, stopped := EvaluateValidator(cfg, result)
