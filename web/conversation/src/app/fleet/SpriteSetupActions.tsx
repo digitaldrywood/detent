@@ -77,10 +77,6 @@ export function spriteSetupPlanFromRunner(runner: FleetRunner): SpriteSetupPlan 
       });
       continue;
     }
-    if (problem.code === "checkout_missing") {
-      needsGitHub = true;
-      continue;
-    }
     if (problem.code === "settings_invalid" && problem.check === "commit_signing") {
       needsCommitSigning = true;
       commitSigningHint = problem.fix_hint || commitSigningHint;

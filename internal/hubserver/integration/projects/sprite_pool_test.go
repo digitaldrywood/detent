@@ -1729,6 +1729,12 @@ func TestProjectSpriteProvisioningRecovery(t *testing.T) {
 
 func TestProjectSpriteLoginReadiness(t *testing.T) {
 	t.Parallel()
+	commitSigningProblem := runnerauth.Problem{
+		Code:    "settings_invalid",
+		Check:   "commit_signing",
+		Message: "Commit signing unavailable; runner commits are unsigned.",
+		FixHint: "Restore a signing key usable without pinentry; startup-unavailable signing requires a runner restart.",
+	}
 	for _, test := range []struct {
 		name               string
 		checks             *runnerauth.LocalChecks
@@ -1736,18 +1742,22 @@ func TestProjectSpriteLoginReadiness(t *testing.T) {
 		tags               []string
 		remoteCheckStatus  string
 		remoteCheckFailure string
+		unallocated        bool
 		heartbeatAgo       time.Duration
 		wakeFailed         bool
 		allowed            bool
 		status             string
-		commands           []string
+		steps              []projectops.SpriteLoginStep
 	}{
-		{name: "no setup observation", status: "awaiting_login", commands: []string{"codex login --device-auth", "gh auth login --hostname github.com --git-protocol https", "gh auth setup-git"}},
-		{name: "provider sign-in pending", checks: &runnerauth.LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "failed", ProviderKinds: []string{"claude_code"}}, status: "awaiting_login", commands: []string{"claude auth login"}},
-		{name: "antigravity sign-in pending with configured home", checks: &runnerauth.LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "failed", ProviderKinds: []string{"antigravity"}, BackendSignIn: []runnerauth.BackendSignIn{{ID: "antigravity", Kind: "antigravity", Status: runnerauth.BackendSignInFailed, Home: "/var/tmp/detent-agy-home"}}}, status: "awaiting_login", commands: []string{"HOME=/var/tmp/detent-agy-home agy"}},
-		{name: "GitHub sign-in pending", checks: &runnerauth.LocalChecks{Checkout: "failed", Doctor: "pending", Provider: "passed", ProviderKinds: []string{"codex"}}, status: "awaiting_login", commands: []string{"gh auth login --hostname github.com --git-protocol https", "gh auth setup-git"}},
+		{name: "no setup observation", status: "awaiting_login", steps: []projectops.SpriteLoginStep{{Check: "provider", Command: "codex login --device-auth"}, {Check: "github", Command: "gh auth login --hostname github.com --git-protocol https"}, {Check: "github", Command: "gh auth setup-git"}}},
+		{name: "provider sign-in pending", checks: &runnerauth.LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "failed", ProviderKinds: []string{"claude_code"}}, status: "awaiting_login", steps: []projectops.SpriteLoginStep{{Check: "provider", Command: "claude auth login"}}},
+		{name: "antigravity sign-in pending with configured home", checks: &runnerauth.LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "failed", ProviderKinds: []string{"antigravity"}, BackendSignIn: []runnerauth.BackendSignIn{{ID: "antigravity", Kind: "antigravity", Status: runnerauth.BackendSignInFailed, Home: "/var/tmp/detent-agy-home"}}}, status: "awaiting_login", steps: []projectops.SpriteLoginStep{{Check: "provider", Command: "HOME=/var/tmp/detent-agy-home agy"}}},
+		{name: "GitHub sign-in pending", checks: &runnerauth.LocalChecks{Checkout: "failed", Doctor: "pending", Provider: "passed", ProviderKinds: []string{"codex"}}, status: "awaiting_login", steps: []projectops.SpriteLoginStep{{Check: "github", Command: "gh auth login --hostname github.com --git-protocol https"}, {Check: "github", Command: "gh auth setup-git"}}},
 		{name: "doctor failure after logins", checks: &runnerauth.LocalChecks{Checkout: "passed", Doctor: "failed", Provider: "passed", ProviderKinds: []string{"codex"}}, status: "awaiting_setup"},
 		{name: "verified logins", checks: &spriteMemberReady, allowed: true, status: "ready"},
+		{name: "signing-only failure", checks: &spriteMemberReady, problems: []runnerauth.Problem{commitSigningProblem}, allowed: true, status: "ready", steps: []projectops.SpriteLoginStep{{Check: "commit_signing"}}},
+		{name: "login and signing both pending", checks: &runnerauth.LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "failed", ProviderKinds: []string{"claude_code"}}, problems: []runnerauth.Problem{commitSigningProblem}, status: "awaiting_login", steps: []projectops.SpriteLoginStep{{Check: "provider", Command: "claude auth login"}, {Check: "commit_signing"}}},
+		{name: "unallocated member with provider sign-in problem", unallocated: true, checks: &runnerauth.LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "failed", ProviderKinds: []string{"codex"}, BackendSignIn: []runnerauth.BackendSignIn{{ID: "codex", Kind: "codex", Status: runnerauth.BackendSignInFailed}}}, status: "awaiting_login", steps: []projectops.SpriteLoginStep{{Check: "provider", Command: "codex login --device-auth"}}},
 		{name: "Pi backend without authentication status", checks: &runnerauth.LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "pending", ProviderKinds: []string{"pi_agent"}}, allowed: true, status: "ready"},
 		{name: "verified sleeping member", checks: &spriteMemberReady, heartbeatAgo: time.Minute, allowed: true, status: "sleeping"},
 		{name: "failed wake is unreachable", checks: &spriteMemberReady, heartbeatAgo: time.Minute, wakeFailed: true, allowed: true, status: "unreachable"},
@@ -1768,7 +1778,7 @@ func TestProjectSpriteLoginReadiness(t *testing.T) {
 			remoteCheckStatus:  tracker.RemoteCheckJobStatusFailed,
 			remoteCheckFailure: tracker.RemoteCheckFailureInstance,
 			status:             "awaiting_login",
-			commands:           []string{"codex login --device-auth", "gh auth login", "gh auth setup-git"},
+			steps:              []projectops.SpriteLoginStep{{Check: "provider", Command: "codex login --device-auth"}, {Check: "github", Command: "gh auth login --hostname github.com --git-protocol https"}, {Check: "github", Command: "gh auth setup-git"}},
 		},
 		{
 			name:     "check-worker tagged remote_check without logins",
@@ -1822,23 +1832,32 @@ func TestProjectSpriteLoginReadiness(t *testing.T) {
 			if test.wakeFailed {
 				spriteFixtureExec(t, f, `UPDATE machines SET sprite_wake_failed_at=$1 WHERE organization_id=$2 AND id=$3`, heartbeat.Add(time.Second), scope.Organization, runner.MachineID)
 			}
-			allowed, err := ops.SpriteAllocationRunnerAllowed(t.Context(), scope, runner.RunnerID)
-			if err != nil || allowed != test.allowed {
-				t.Fatalf("allowed=%t err=%v, want %t", allowed, err, test.allowed)
+			if test.unallocated {
+				spriteFixtureExec(t, f, `UPDATE runner_sprite_memberships SET allocation_project_id='' WHERE organization_id=$1 AND name=$2`, scope.Organization, runner.SpriteName)
+			} else {
+				allowed, err := ops.SpriteAllocationRunnerAllowed(t.Context(), scope, runner.RunnerID)
+				if err != nil || allowed != test.allowed {
+					t.Fatalf("allowed=%t err=%v, want %t", allowed, err, test.allowed)
+				}
 			}
-			response := hubfixture.Request(t, f.Hub.Handler(), http.MethodGet, f.Base+"/sprite-pool", hubfixture.AdminToken, nil)
+			poolPath := f.Base + "/sprite-pool"
+			if test.unallocated {
+				poolPath = "/api/v2/organizations/" + string(scope.Organization) + "/sprite-pool"
+			}
+			response := hubfixture.Request(t, f.Hub.Handler(), http.MethodGet, poolPath, hubfixture.AdminToken, nil)
 			hubfixture.RequireStatus(t, response, http.StatusOK)
 			var view projectops.SpritePoolView
 			hubfixture.Decode(t, response, &view)
 			if len(view.Members) != 1 || view.Members[0].Status != test.status {
 				t.Fatalf("members=%+v, want status %s", view.Members, test.status)
 			}
-			var commands []string
-			for _, step := range view.Members[0].WaitingFor {
-				commands = append(commands, step.Command)
+			if len(view.Members[0].WaitingFor) != len(test.steps) {
+				t.Fatalf("waiting for %+v, want %+v", view.Members[0].WaitingFor, test.steps)
 			}
-			if strings.Join(commands, "\n") != strings.Join(test.commands, "\n") {
-				t.Fatalf("waiting for %q, want %q", commands, test.commands)
+			for i, step := range view.Members[0].WaitingFor {
+				if step != test.steps[i] {
+					t.Fatalf("waiting_for[%d]=%+v, want %+v", i, step, test.steps[i])
+				}
 			}
 		})
 	}

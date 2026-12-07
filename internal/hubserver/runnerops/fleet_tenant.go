@@ -99,8 +99,9 @@ func (s *Service) ReadHostedFleetSnapshotTenant(ctx context.Context, credential 
 	}
 	reservations := []runnerfleet.ProviderAccount{}
 	type fleetSpriteSource struct {
-		runner runnerauth.Runner
-		facts  runnerfleet.MachineSpriteFacts
+		runner      runnerauth.Runner
+		facts       runnerfleet.MachineSpriteFacts
+		providerOrg string
 	}
 	sprites := []fleetSpriteSource{}
 	result := HostedFleetResponse{Runners: []HostedFleetRunner{}, RunnerNames: map[string]HostedRunnerName{}, Current: s.deps.DetentVersion(s.deps.Version), MinimumRunnerVersion: runnerupdate.MinimumVersion(s.deps.Version)}
@@ -341,7 +342,17 @@ func (s *Service) ReadHostedFleetSnapshotTenant(ctx context.Context, credential 
 				view.ProjectCheckouts[project] = HostedRunnerCheckout{Status: status, Message: checks.CheckoutMessage, FixCommand: checks.CheckoutFix}
 			}
 			result.Runners = append(result.Runners, view)
-			sprites = append(sprites, fleetSpriteSource{runner: runner, facts: projectops.SpriteFactsForMachine(machine)})
+			facts := projectops.SpriteFactsForMachine(machine)
+			providerOrg := ""
+			if facts.Name != nil && *facts.Name != "" && identity.EnrollmentID != "" {
+				member, err := r.RunnerSpriteMembershipByEnrollment(ctx, identity.EnrollmentID)
+				if err == nil && member.Name == *facts.Name && member.State != "deleted" {
+					providerOrg = member.ProviderOrganization
+				} else if err != nil && !errors.Is(err, corestore.ErrNotFound) {
+					return err
+				}
+			}
+			sprites = append(sprites, fleetSpriteSource{runner: runner, facts: facts, providerOrg: providerOrg})
 		}
 		return nil
 	}
@@ -360,7 +371,7 @@ func (s *Service) ReadHostedFleetSnapshotTenant(ctx context.Context, credential 
 	spriteContext, cancelSprites := context.WithTimeout(ctx, 5*time.Second)
 	defer cancelSprites()
 	for index, source := range sprites {
-		if err := s.hostedFleetSprite(ctx, spriteContext, credential, &result.Runners[index], source.runner, source.facts, visible); err != nil {
+		if err := s.hostedFleetSprite(ctx, spriteContext, credential, &result.Runners[index], source.runner, source.facts, source.providerOrg, visible); err != nil {
 			return HostedFleetResponse{}, nil, fmt.Errorf("read runner sprite: %w", err)
 		}
 	}
