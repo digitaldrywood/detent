@@ -87,6 +87,9 @@ func (s *Service) Read(ctx context.Context, caller Caller, request operatortool.
 	typical := map[string][]activityDurationSample{}
 	timingPartial := map[string]bool{}
 	for _, fact := range snapshot.Durations {
+		if fact.Status != "succeeded" && fact.Status != "failed" {
+			continue
+		}
 		project := string(fact.ProjectID)
 		typical[project] = append(typical[project], activityDurationSample{ID: fact.AttemptID, Status: fact.Status, Role: fact.Role, Seconds: fact.Seconds, Partial: fact.Partial})
 		timingPartial[project] = timingPartial[project] || fact.Partial
@@ -94,10 +97,14 @@ func (s *Service) Read(ctx context.Context, caller Caller, request operatortool.
 	}
 	for _, fact := range snapshot.Attempts {
 		run, hydrated := runs[fact.ID]
-		missingAttemptTiming[fact.IssueID] = missingAttemptTiming[fact.IssueID] || !hydrated
+		dbTimed := !hydrated && !fact.Live && fact.DurationComplete && fact.Event == nil
+		missingAttemptTiming[fact.IssueID] = missingAttemptTiming[fact.IssueID] || (!hydrated && !dbTimed)
 		role := fact.Role
 		if role == "" {
 			role = RunRole(run)
+		}
+		if role == "" {
+			role = fact.DurationRole
 		}
 		runner, session := fact.RunnerID, fact.SessionID
 		if runner == "" {
@@ -110,12 +117,12 @@ func (s *Service) Read(ctx context.Context, caller Caller, request operatortool.
 		if fact.Live {
 			end = now
 		}
-		attempt := activityIssueAttempt{run: run, started: fact.StartedAt, ended: end, role: role, runner: runner, session: session, live: fact.Live}
+		attempt := activityIssueAttempt{run: run, started: fact.StartedAt, ended: end, role: role, runner: runner, session: session, live: fact.Live, durationSeconds: fact.DurationSeconds, durationComplete: dbTimed}
 		attemptsByIssue[fact.IssueID] = append(attemptsByIssue[fact.IssueID], attempt)
 		if !fact.Selected {
 			continue
 		}
-		row := operatortool.ActivityAttempt{WorkItemID: string(fact.WorkItemID), Number: fact.Number, Title: fact.Title, ProjectID: string(fact.ProjectID), ProjectName: fact.ProjectName, RunnerID: runner, AttemptID: fact.ID, Stage: role, StartedAt: fact.StartedAt, SessionID: session, WorkspaceIDs: append([]string{}, factsByIssue[fact.IssueID].WorkspaceIDs...), Partial: !hydrated}
+		row := operatortool.ActivityAttempt{WorkItemID: string(fact.WorkItemID), Number: fact.Number, Title: fact.Title, ProjectID: string(fact.ProjectID), ProjectName: fact.ProjectName, RunnerID: runner, AttemptID: fact.ID, Stage: role, StartedAt: fact.StartedAt, SessionID: session, WorkspaceIDs: append([]string{}, factsByIssue[fact.IssueID].WorkspaceIDs...), Partial: !hydrated && !dbTimed}
 		if run.Runtime != nil {
 			row.Phase = run.Runtime.Phase
 		}
@@ -135,23 +142,36 @@ func (s *Service) Read(ctx context.Context, caller Caller, request operatortool.
 		if row.PullRequestURL == "" && row.ChangeID == issue.ChangeID {
 			row.PullRequestURL = issue.PublicationURL
 		}
-		phases, dropped := activityRunPhases(run)
-		row.Partial = row.Partial || dropped > 0
-		activityStageTiming(&row, phases, now, fact.Live)
+		if dbTimed {
+			start := fact.StartedAt
+			if !start.IsZero() && !start.After(now) {
+				row.StageStartedAt = &start
+			}
+			if fact.DurationSeconds > 0 {
+				seconds := fact.DurationSeconds
+				row.StageDurationSeconds = &seconds
+			}
+			if row.Stage == "" || row.StageStartedAt == nil || row.StageDurationSeconds == nil {
+				row.Partial = true
+			}
+		} else {
+			phases, dropped := activityRunPhases(run)
+			row.Partial = row.Partial || dropped > 0
+			activityStageTiming(&row, phases, now, fact.Live)
+		}
 		if fact.Live {
 			out.Running = append(out.Running, row)
-		} else {
-			if !fact.FinishedAt.Before(window.From) && fact.FinishedAt.Before(window.To) {
-				row.Outcome = fact.Status
-				if row.Outcome == "running" {
-					row.Outcome = "interrupted"
-				}
-				finished := fact.FinishedAt
-				row.FinishedAt = &finished
-				out.Finished = append(out.Finished, row)
+			out.Partial = out.Partial || row.Partial
+		} else if !fact.FinishedAt.Before(window.From) && fact.FinishedAt.Before(window.To) {
+			row.Outcome = fact.Status
+			if row.Outcome == "running" {
+				row.Outcome = "interrupted"
 			}
+			finished := fact.FinishedAt
+			row.FinishedAt = &finished
+			out.Finished = append(out.Finished, row)
+			out.Partial = out.Partial || row.Partial
 		}
-		out.Partial = out.Partial || row.Partial
 	}
 	transitions := map[int64][]activitystore.Transition{}
 	for _, transition := range snapshot.Transitions {

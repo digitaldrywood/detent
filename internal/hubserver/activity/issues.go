@@ -18,6 +18,8 @@ type activityIssueAttempt struct {
 	started, ended        time.Time
 	role, runner, session string
 	live                  bool
+	durationSeconds       float64
+	durationComplete      bool
 }
 
 func activityLaneRole(lane tracker.NativeState) string {
@@ -180,6 +182,17 @@ func activityIssueWork(issue *operatortool.ActivityIssue, attempts []activityIss
 		roles[attempt.role] = role
 		runtime := attempt.run.Runtime
 		if runtime == nil || len(runtime.Phases) == 0 {
+			if attempt.durationComplete && !attempt.started.Before(issue.ClockStartedAt) && !attempt.ended.After(end) {
+				if attempt.durationSeconds > 0 {
+					to := hubapi.MinTime(attempt.started.Add(time.Duration(attempt.durationSeconds*float64(time.Second))), attempt.ended)
+					if to.After(attempt.started) {
+						interval := activityWorkInterval{attempt.started, to}
+						all = append(all, interval)
+						byRole[attempt.role] = append(byRole[attempt.role], interval)
+					}
+				}
+				continue
+			}
 			issue.Partial = true
 			continue
 		}
