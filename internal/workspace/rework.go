@@ -178,9 +178,6 @@ func (l *LocalGit) PrepareRework(ctx context.Context, info Info, issue Issue, op
 		Remote:       opts.Remote,
 		TargetBranch: opts.TargetBranch,
 	}, validate)
-	if err != nil {
-		return MergePrepareResult{}, err
-	}
 	out := MergePrepareResult{
 		ConflictPaths: res.ConflictPaths,
 		BaseSHA:       res.BaseSHA,
@@ -191,7 +188,7 @@ func (l *LocalGit) PrepareRework(ctx context.Context, info Info, issue Issue, op
 	if res.Status == MergePrepareStatusDirty {
 		out.DiffStat = dirtyDiff
 	}
-	return out, nil
+	return out, err
 }
 
 func (l *LocalGit) VerifyReworkRecovery(ctx context.Context, info Info, issue Issue, sourceHead, sourceDigest string, observed RecoveryState) (bool, error) {
