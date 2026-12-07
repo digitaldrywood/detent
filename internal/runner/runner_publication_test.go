@@ -791,6 +791,87 @@ func TestAgentRunProgressRetainsLastCommand(t *testing.T) {
 	}
 }
 
+type fakeDeliverableWorkspaceBackend struct {
+	*fakeWorkspaceBackend
+	deliverableState workspace.DeliverableState
+}
+
+func (w *fakeDeliverableWorkspaceBackend) DeliverableState(context.Context, workspace.Info, workspace.Issue) (workspace.DeliverableState, error) {
+	return w.deliverableState, nil
+}
+
+func TestRunnerRunEmitsDeliverableRecoveryAfterPushAndPRCreateFailure(t *testing.T) {
+	t.Parallel()
+
+	const branch = "detent/acme_widgets_18"
+	const arguments = `{"head":"detent/acme_widgets_18","repository_full_name":"acme/widgets"}`
+	tests := []struct {
+		name         string
+		pushed       bool
+		wantRecovery bool
+	}{
+		{name: "pushed branch emits recovery error with workspace evidence", pushed: true, wantRecovery: true},
+		{name: "unpushed branch returns plain deliverable error", pushed: false, wantRecovery: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			updates := make([]AgentUpdate, 0, 5)
+			if tt.pushed {
+				updates = append(updates,
+					AgentUpdate{Type: AgentUpdateToolStarted, ItemID: "push", Tool: "commandExecution", Delta: "git push -u origin HEAD"},
+					AgentUpdate{Type: AgentUpdateToolCompleted, ItemID: "push", Tool: "commandExecution", Status: "completed", Delta: "branch pushed"},
+				)
+			}
+			updates = append(updates,
+				AgentUpdate{Type: AgentUpdateToolStarted, ItemID: "create", Tool: "codex_apps/github.create_pull_request", Delta: arguments},
+				AgentUpdate{Type: AgentUpdateToolCompleted, ItemID: "create", Tool: "codex_apps/github.create_pull_request", Status: "failed", BackendErrorMessage: "a pull request for branch \"detent/acme_widgets_18\" already exists"},
+				AgentUpdate{Type: AgentUpdateTurnCompleted, TurnID: "turn-1", Status: "completed"},
+			)
+
+			workspaceBackend := &fakeDeliverableWorkspaceBackend{
+				fakeWorkspaceBackend: &fakeWorkspaceBackend{
+					info: workspace.Info{Path: t.TempDir(), Branch: branch},
+					recoveryStates: []workspace.RecoveryState{
+						{HeadSHA: "dispatch-head"},
+						{HeadSHA: "current-head"},
+					},
+				},
+				deliverableState: workspace.DeliverableState{CommitsAhead: 1, RemoteBranchExists: true},
+			}
+			runner, err := NewRunner(Dependencies{
+				ProcessSource: emptyProcessSource,
+				Workflow:      config.Workflow{Config: config.Config{}, Prompt: "Work on {{ issue.identifier }}"},
+				Workspace:     workspaceBackend,
+				AgentBackend:  &toolUpdateAgentBackend{updates: updates},
+			})
+			if err != nil {
+				t.Fatalf("NewRunner() error = %v", err)
+			}
+
+			result, runErr := runner.Run(t.Context(), RunRequest{Issue: connector.Issue{
+				ID: "issue-18", Identifier: "acme/widgets#18", Title: "Recover delivery", State: "In Progress",
+				BranchName: branch, PRRepository: "acme/widgets",
+			}})
+			var recoveryErr *DeliverableRecoveryError
+			if got := errors.As(runErr, &recoveryErr); got != tt.wantRecovery {
+				t.Fatalf("errors.As(DeliverableRecoveryError) = %v, want %v (err=%v)", got, tt.wantRecovery, runErr)
+			}
+			if !tt.wantRecovery {
+				return
+			}
+			if recoveryErr.Branch != branch || result.FinalState != FinalStateNeedsHumanAttention || !result.PullRequestHeadPushed {
+				t.Fatalf("recovery result = %#v / %#v, want branch %q, needs-human, pushed", recoveryErr, result, branch)
+			}
+			if result.DiffStats.HeadSHA != "current-head" || !result.DiffStats.DeliveryStateChecked || result.DiffStats.CommitsAhead != 1 || !result.DiffStats.RemoteBranchExists {
+				t.Fatalf("DiffStats = %#v, want current-head and checked pushed delivery state", result.DiffStats)
+			}
+		})
+	}
+}
+
 func TestWorkspaceIssuePullRequestComparison(t *testing.T) {
 	t.Parallel()
 	for _, state := range []string{"OPEN", "CLOSED", "MERGED", " closed "} {

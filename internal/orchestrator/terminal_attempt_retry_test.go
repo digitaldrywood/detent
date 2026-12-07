@@ -432,6 +432,18 @@ func TestHandleRunResultReconcilesDeliverableRecoveryExactHead(t *testing.T) {
 			remoteBranch:    true,
 		},
 		{
+			name: "pull request already exists adopts exact-head PR without create",
+			lookup: &connector.PullRequest{
+				Number: 18, BranchName: branch, State: "OPEN", HeadSHA: headSHA,
+			},
+			errorMessage:    `a pull request for branch "detent/1432" into branch "main" already exists`,
+			wantLookupCalls: 1,
+			wantCreateCalls: 0,
+			wantPRNumber:    18,
+			commitsAhead:    1,
+			remoteBranch:    true,
+		},
+		{
 			name:            "zero commits ahead parks without pull request lookup",
 			wantBlocked:     true,
 			wantReason:      "no_commits_to_deliver",

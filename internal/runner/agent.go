@@ -3305,6 +3305,19 @@ func (s *runnerRun) finalizeTurnExecution(ctx context.Context, cancelSession con
 			result.FinalState = finalStateForTurnError(turnErr)
 		}
 	}
+	if s.mode == RunModeImplement && result.PullRequestHeadPushed {
+		if deliverableErr, ok := PullRequestDeliverableFailure(turnErr); ok && deliverableErr != nil {
+			var existing *DeliverableRecoveryError
+			if !errors.As(turnErr, &existing) {
+				branch := strings.TrimSpace(s.info.PublishBranch())
+				if branch == "" {
+					branch = strings.TrimSpace(s.req.Issue.BranchName)
+				}
+				turnErr = &DeliverableRecoveryError{Branch: branch, Err: turnErr}
+			}
+			result.FinalState = FinalStateNeedsHumanAttention
+		}
+	}
 	turnErr = classifyForgeDeliverableError(turnErr, s.forgeHost, result.PullRequestHeadPushed)
 	result.budgetProjection = s.budgetProjection
 	if errors.Is(turnErr, ErrSessionDurationExceeded) && ctx.Err() == nil {
