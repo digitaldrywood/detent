@@ -621,7 +621,7 @@ func TestActivityObjectLimitUsesProjectedTiming(t *testing.T) {
 		requireNativeStatus(t, resp, http.StatusOK)
 		var got operatortool.ActivityReport
 		decodeHubResponse(t, resp, &got)
-		if len(got.Finished) != 1 || !got.Finished[0].Partial || !got.Partial {
+		if len(got.Finished) != 1 || !got.Finished[0].Partial || !got.Partial || len(got.TypicalDurations) != 0 {
 			t.Fatalf("future-dated run event treated as complete via DB projection: %+v", got)
 		}
 	})
@@ -690,6 +690,9 @@ func TestActivityObjectLimitUsesProjectedTiming(t *testing.T) {
 		}
 		if !found {
 			t.Fatal("future_beyond_limit_attempt missing from finished attempts")
+		}
+		if len(got.TypicalDurations) != 1 || got.TypicalDurations[0].Count != activitystore.ObjectLimit {
+			t.Fatalf("future-dated sample leaked into TypicalDurations: %+v", got.TypicalDurations)
 		}
 	})
 }
