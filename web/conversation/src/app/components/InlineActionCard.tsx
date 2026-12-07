@@ -120,8 +120,9 @@ export function InlineActionCard({ proposal, text, durableStatus }: {
       : localStatus === "uncertain" || localStatus === "checking" || localStatus === "completed" || localStatus === "cancelled"
         ? localStatus
         : resolvedDurable ?? reconciledDurable ?? localStatus;
+  const canCheckStatus = status === "uncertain" || (status === "running" && localStatus !== "running");
   const refreshStatus = React.useCallback(async () => {
-    if (submitting.current || status !== "uncertain") return;
+    if (submitting.current || !canCheckStatus) return;
     submitting.current = true;
     abortRef.current?.abort();
     const controller = new AbortController();
@@ -139,6 +140,7 @@ export function InlineActionCard({ proposal, text, durableStatus }: {
           if (matchedDecision) setError("");
           return;
         }
+        setReconciled(null);
         setLocalStatus(lastFailureStatusRef.current === 409 ? "uncertain" : "proposed");
         return;
       }
@@ -148,10 +150,10 @@ export function InlineActionCard({ proposal, text, durableStatus }: {
         submitting.current = false;
       }
     }
-  }, [actionId, conversationPath, reconcileKey, status]);
+  }, [actionId, canCheckStatus, conversationPath, reconcileKey]);
 
   React.useEffect(() => {
-    if (status !== "uncertain") return;
+    if (!canCheckStatus) return;
     const handleOnline = () => {
       void refreshStatus();
     };
@@ -159,7 +161,7 @@ export function InlineActionCard({ proposal, text, durableStatus }: {
     return () => {
       window.removeEventListener("online", handleOnline);
     };
-  }, [refreshStatus, status]);
+  }, [canCheckStatus, refreshStatus]);
 
   const submitDecision = React.useCallback(async (decision: "approve" | "cancel") => {
     if (submitting.current || status !== "proposed") return;
@@ -243,8 +245,8 @@ export function InlineActionCard({ proposal, text, durableStatus }: {
     {status === "proposed" ? <div className="flex justify-end gap-2">
       <Button variant="outline" size="sm" onClick={() => { void submitDecision("cancel"); }}>Cancel</Button>
       <Button size="sm" onClick={() => { void submitDecision("approve"); }}>Approve</Button>
-    </div> : status === "uncertain" ? <div className="flex items-center justify-between gap-2">
-      <p role="status" className="text-xs">Status could not be confirmed.</p>
+    </div> : canCheckStatus ? <div className="flex items-center justify-between gap-2">
+      <p role="status" className="text-xs">{status === "running" ? "Applying change…" : "Status could not be confirmed."}</p>
       <Button variant="outline" size="sm" onClick={() => { void refreshStatus(); }}>Check status</Button>
     </div> : <p role="status" className="text-xs">{status === "running" ? "Applying change…" : status === "cancelling" ? "Cancelling…" : status === "checking" ? "Checking status…" : status === "completed" ? "Change completed." : status === "cancelled" ? "Cancelled." : "Change failed. Request a fresh proposal."}</p>}
   </section>;

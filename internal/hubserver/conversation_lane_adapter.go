@@ -44,6 +44,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/threads"
 	"github.com/digitaldrywood/detent/internal/operatortool"
+	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -942,67 +943,110 @@ func (s *Service) coordinatorActionOwnerReceipt(ctx context.Context, action chat
 	if scope.Organization == "" {
 		scope.Organization = tracker.OrganizationID(action.OrganizationID)
 	}
-	operation, key := coordinatorActionOwnerOperation(scope, action)
-	if operation == "" || key == "" {
+	operation, key, requestHash := coordinatorActionOwnerOperation(scope, action)
+	if operation == "" || key == "" || requestHash == "" {
 		return conversations.ActionReceiptRef{}
 	}
 	return conversations.ActionReceiptRef{
-		Actor:     scope.Credential.ID,
-		Operation: operation,
-		Key:       key,
+		Actor:       scope.Credential.ID,
+		Operation:   operation,
+		Key:         key,
+		RequestHash: requestHash,
 	}
 }
 
-func coordinatorActionOwnerOperation(scope hubscope.NativeScope, action chat.Action) (string, string) {
-	itemID := action.IssueID
-	if itemID == "" && len(action.Arguments) > 0 {
-		var args struct {
-			Identifier string `json:"identifier"`
-			WorkItemID string `json:"work_item_id"`
-			ParentID   string `json:"parent_work_item_id"`
-		}
-		if json.Unmarshal(action.Arguments, &args) == nil {
-			itemID = cmp.Or(args.Identifier, args.WorkItemID, args.ParentID)
-		}
-	}
+func coordinatorActionOwnerOperation(scope hubscope.NativeScope, action chat.Action) (string, string, string) {
 	retryKey := cmp.Or(action.Mutation.RetryIdentity, action.RequestID)
 	switch string(action.Kind) {
-	case "set_sprite_pool":
-		return "set_sprite_pool", retryKey
-	case "scale_up_sprite_pool":
-		return "scale_up_sprite_pool", retryKey
-	case string(chat.ActionFileIssue):
-		return projectOperationID(scope, http.MethodPost, "/work-items"), retryKey
-	case string(chat.ActionMoveItem), string(chat.ActionStopRun):
-		if itemID == "" {
-			return "", ""
+	case "set_sprite_pool", "scale_up_sprite_pool":
+		var change coordinator.SpriteChange
+		if coordinator.DecodeArguments(action.Arguments, &change) != nil {
+			return "", "", ""
 		}
-		return projectOperationID(scope, http.MethodPost, "/work-items/"+itemID+"/workflow"), retryKey
-	case operatortool.EditItem:
-		if itemID == "" {
-			return "", ""
+		hash, err := hubapi.CommandHash(change)
+		if err != nil {
+			return "", "", ""
 		}
-		return projectOperationID(scope, http.MethodPatch, "/work-items/"+itemID), retryKey
-	case operatortool.AddComment:
-		if itemID == "" {
-			return "", ""
-		}
-		return projectOperationID(scope, http.MethodPost, "/work-items/"+itemID+"/comments"), retryKey
+		return string(action.Kind), retryKey, hash
 	case string(chat.ActionArchiveItems):
-		return "work_item.archive " + string(scope.Project), retryKey
-	case string(chat.ActionIssueSplit):
-		if itemID == "" {
-			return "", ""
+		var archive chat.IssueArchive
+		if coordinator.DecodeArguments(action.Arguments, &archive) != nil {
+			return "", "", ""
 		}
-		return projectOperationID(scope, http.MethodPost, "/work-items/"+itemID+"/split"), retryKey
+		hash, err := hubapi.CommandHash(archive)
+		if err != nil {
+			return "", "", ""
+		}
+		return projectOperationID(scope, http.MethodPost, "/work-items/archive"), retryKey, hash
+	case string(chat.ActionIssueSplit):
+		var split chat.IssueSplit
+		if coordinator.DecodeArguments(action.Arguments, &split) != nil || split.ParentID == "" {
+			return "", "", ""
+		}
+		hash, err := hubapi.CommandHash(split)
+		if err != nil {
+			return "", "", ""
+		}
+		return projectOperationID(scope, http.MethodPost, "/work-items/"+split.ParentID+"/split"), retryKey, hash
 	case "update_project_integration":
-		return projectOperationID(scope, http.MethodPut, "/integration"), action.RequestID
+		r, err := projectCommandInput[operatortool.IntegrationInput](action.Arguments)
+		if err != nil {
+			return "", "", ""
+		}
+		request := updateProjectIntegrationRequest{
+			Mutation:           tracker.Mutation{IdempotencyKey: r.RequestID},
+			ExpectedRevision:   r.Input.ExpectedRevision,
+			Intake:             r.Input.Intake,
+			Projection:         r.Input.Projection,
+			RepositoryEnabled:  r.Input.RepositoryEnabled,
+			DuplicateChallenge: r.Input.DuplicateChallenge,
+			States:             r.Input.States,
+			WorkflowMarkdown:   r.Input.WorkflowMarkdown,
+		}
+		hash, err := hubapi.CommandHash(request)
+		if err != nil {
+			return "", "", ""
+		}
+		return projectOperationID(scope, http.MethodPut, "/integration"), r.RequestID, hash
 	case "approve_project_policy":
-		return projectOperationID(scope, http.MethodPut, "/policy"), action.RequestID
+		var request operatortool.ProjectRequest[operatortool.PolicyApprovalInput]
+		if operatortool.DecodeProjectArguments(action.Arguments, &request) != nil {
+			return "", "", ""
+		}
+		change := policy.Change{
+			ExpectedID:       request.Input.ExpectedID,
+			ObservedPolicyID: request.Input.ObservedPolicyID,
+			Policy:           request.Input.Policy,
+		}
+		hash, err := hubapi.CommandHash(struct {
+			Change           policy.Change
+			RepositoryPolicy bool
+		}{change, request.Input.RepositoryPolicy})
+		if err != nil {
+			return "", "", ""
+		}
+		return projectOperationID(scope, http.MethodPut, "/policy"), request.RequestID, hash
 	case "set_model_selection":
-		return projectOperationID(scope, http.MethodPut, "/model-selection"), action.RequestID
+		var input operatortool.ProjectRequest[operatortool.ModelSelectionInput]
+		if operatortool.DecodeModelSelectionArguments(operatortool.Call{Name: string(action.Kind), Arguments: action.Arguments}, &input) != nil {
+			return "", "", ""
+		}
+		request := cloudModelSelectionRequest{
+			Mutation:         tracker.Mutation{IdempotencyKey: input.RequestID},
+			ExpectedRevision: input.Input.ExpectedRevision,
+			Selection:        input.Input.Selection,
+		}
+		hash, err := hubapi.CommandHash(request)
+		if err != nil {
+			return "", "", ""
+		}
+		operation := projectOperationID(scope, http.MethodPut, "/model-selection")
+		if scope.Project == "" {
+			operation = http.MethodPut + " /api/v2/organizations/" + string(scope.Organization) + "/model-selection"
+		}
+		return operation, input.RequestID, hash
 	default:
-		return "", ""
+		return "", "", ""
 	}
 }
 
@@ -1160,7 +1204,7 @@ func (s *Service) readCoordinatorActionState(ctx context.Context, action chat.Ac
 			err := s.readConversationTenant(ctx, tracker.OrganizationID(action.OrganizationID), func(r tenantstore.Reader) error {
 				receipt, err := r.Receipt(ctx, ownerRef.Actor, ownerRef.Operation, ownerRef.Key)
 				if err == nil {
-					ownerCompleted = !receipt.ResponsePending
+					ownerCompleted = !receipt.ResponsePending && receipt.RequestHash != "" && receipt.RequestHash == ownerRef.RequestHash
 					return nil
 				}
 				if errors.Is(err, corestore.ErrNotFound) {

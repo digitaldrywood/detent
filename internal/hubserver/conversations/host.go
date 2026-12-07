@@ -98,13 +98,14 @@ type Deps struct {
 const ActionReceiptOperation = "conversation.action"
 
 type ActionReceiptRef struct {
-	Actor     string `json:"actor,omitempty"`
-	Operation string `json:"operation,omitempty"`
-	Key       string `json:"key,omitempty"`
+	Actor       string `json:"actor,omitempty"`
+	Operation   string `json:"operation,omitempty"`
+	Key         string `json:"key,omitempty"`
+	RequestHash string `json:"request_hash,omitempty"`
 }
 
 func (r ActionReceiptRef) Valid() bool {
-	return r.Actor != "" && r.Operation != "" && r.Key != ""
+	return r.Actor != "" && r.Operation != "" && r.Key != "" && r.RequestHash != ""
 }
 
 func DecodeActionReceiptRef(data []byte) (ActionReceiptRef, bool) {

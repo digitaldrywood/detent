@@ -440,6 +440,49 @@ func TestConversationActionDurableStateAcrossClients(t *testing.T) {
 	}
 	hubfixture.RequireStatus(t, f.Hub.Request(t, http.MethodPost, f.Base+"/conversations/"+otherConv.Conversation.ID+"/actions", hubfixture.AdminToken, otherCancel), http.StatusOK)
 
+	// Reusing a request ID with differing inputs in a second conversation for the same actor and project
+	// never recovers completion from the first conversation's owner receipt on either transcript GET or action POST.
+	otherDiffChange := coordinator.SpriteChange{Revision: wantRevision + 2, Input: coordinator.SpriteArguments{MinRunners: new(0), MaxRunners: new(0), ShareIdleCapacity: new(!wantShared)}}
+	otherDiffRaw, err := json.Marshal(otherDiffChange)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherDiffAction := chat.Action{
+		Kind:      "set_sprite_pool",
+		ProjectID: string(f.Project.ID),
+		RequestID: bothInterruptedAction.RequestID,
+		Title:     "set sprite pool",
+		Arguments: otherDiffRaw,
+		Status:    chat.ActionApproved,
+	}
+	archive.failedOnce.Store(false)
+	archive.failSubstring = []byte(`"operator_action_result":"req_interrupted_both","operator_action_status":"failed"`)
+	otherDiffPath := f.Base + "/conversations/" + otherConv.Conversation.ID
+	if otherDiffResp := f.Hub.Request(t, http.MethodPost, otherDiffPath+"/actions", hubfixture.AdminToken, otherDiffAction); otherDiffResp.Code == http.StatusOK {
+		t.Fatalf("expected second conversation with differing inputs to fail execution, got 200 (%s)", otherDiffResp.Body.String())
+	}
+	if !archive.failedOnce.Load() {
+		t.Fatal("expected failed-decision publication interruption in second conversation to trigger once")
+	}
+	otherSnapshotResp := f.Hub.Request(t, http.MethodGet, otherDiffPath, hubfixture.AdminToken, nil)
+	hubfixture.RequireStatus(t, otherSnapshotResp, http.StatusOK)
+	var otherSnapshot conversations.ConversationSnapshot
+	hubfixture.Decode(t, otherSnapshotResp, &otherSnapshot)
+	foundOtherPending := 0
+	for _, message := range otherSnapshot.Messages {
+		data, _ := message.Data.(map[string]any)
+		if data["operator_action_result"] == otherDiffAction.RequestID {
+			foundOtherPending++
+			if data["operator_action_status"] != string(chat.ActionPending) || message.Delivery != convpkg.DeliverySending {
+				t.Fatalf("second conversation with differing inputs must not report completion from first receipt: data=%#v delivery=%q", data, message.Delivery)
+			}
+		}
+	}
+	if foundOtherPending != 1 {
+		t.Fatalf("found %d messages for shared request ID in second conversation, want 1", foundOtherPending)
+	}
+	hubfixture.RequireStatus(t, f.Hub.Request(t, http.MethodPost, otherDiffPath+"/actions", hubfixture.AdminToken, otherDiffAction), http.StatusConflict)
+
 	// Unauthenticated caller cannot cancel an action.
 	hubfixture.RequireStatus(t, f.Hub.Request(t, http.MethodPost, actionsPath, "invalid-token", chat.Action{
 		Kind:      "set_sprite_pool",
@@ -929,7 +972,13 @@ func TestScaleUpSpritePoolCommitDispatchBoundary(t *testing.T) {
 				}); err != nil {
 					t.Fatal(err)
 				}
-				return
+				// Replaying the command reconciles the already-dispatched outcome without a second dispatch.
+				if err := ops.ExecuteSpritePoolScaleUpCommand(t.Context(), scope, command, input, 1, nil, dispatch); err != nil {
+					t.Fatalf("reconciling replay ExecuteSpritePoolScaleUpCommand failed: %v", err)
+				}
+				if got := dispatches.Load(); got != 1 {
+					t.Fatalf("dispatches after reconciling replay = %d, want 1", got)
+				}
 			}
 
 			// Verify receipt is now durably completed and replay does not dispatch a second time.

@@ -695,7 +695,7 @@ func (s *Server) ReadPGConversationPage(ctx context.Context, scope hubauth.Input
 			for _, lookup := range ownerLookups {
 				receipt, err := reader.Receipt(ctx, lookup.ref.Actor, lookup.ref.Operation, lookup.ref.Key)
 				if err == nil {
-					if !receipt.ResponsePending {
+					if !receipt.ResponsePending && receipt.RequestHash != "" && receipt.RequestHash == lookup.ref.RequestHash {
 						completed[lookup.index] = struct{}{}
 					}
 					continue

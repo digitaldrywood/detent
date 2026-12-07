@@ -231,9 +231,11 @@ it.each([
 });
 
 it.each([
-  { mode: "publication_error_after_pending_claim" as const, deliverPendingBeforeFailure: true },
-  { mode: "network_error_after_commit" as const, deliverPendingBeforeFailure: false },
-])("reconciles a still-mounted card and a second empty-storage client to completion after $mode with one mutation and no second approval POST", async ({ mode, deliverPendingBeforeFailure }) => {
+  { mode: "publication_error_after_pending_claim" as const, deliverPendingBeforeFailure: true, firstReadPending: false, trigger: "none" as const },
+  { mode: "network_error_after_commit" as const, deliverPendingBeforeFailure: false, firstReadPending: false, trigger: "none" as const },
+  { mode: "delayed_fallback_receipt_after_pending_read_button" as const, deliverPendingBeforeFailure: true, firstReadPending: true, trigger: "button" as const },
+  { mode: "delayed_fallback_receipt_after_pending_read_online" as const, deliverPendingBeforeFailure: true, firstReadPending: true, trigger: "online" as const },
+])("reconciles a still-mounted card and a second empty-storage client to completion after $mode with one mutation and no second approval POST", async ({ mode, deliverPendingBeforeFailure, firstReadPending, trigger }) => {
   const proposal = { id: "req_interrupted", request_id: "req_interrupted", kind: "set_sprite_pool", project_id: "prj_test", title: "Set sprite pool" };
   const proposalMessage = assistantMessage({
     id: "msg_prop_interrupted",
@@ -270,8 +272,8 @@ it.each([
     if (init?.method === "POST" && url === "/api/v2/projects/prj_test/conversations/conv_test/actions") {
       approvalPosts++;
       mutations++;
-      hubMessages = [proposalMessage, completedMessage];
-      if (mode === "publication_error_after_pending_claim") {
+      hubMessages = firstReadPending ? [proposalMessage, pendingClaimMessage] : [proposalMessage, completedMessage];
+      if (mode !== "network_error_after_commit") {
         return new Promise((resolve) => {
           resolveInterruptedPost = () => {
             resolve({
@@ -318,11 +320,33 @@ it.each([
       resolveInterruptedPost?.();
     }
 
-    await within(card1).findByText("Change completed.");
-    expect(within(card1).queryByRole("alert")).toBeNull();
-    expect(within(card1).queryByRole("button", { name: "Approve" })).toBeNull();
-    expect(within(card1).queryByRole("button", { name: "Cancel" })).toBeNull();
-    expect(conversationReads).toBe(1);
+    if (firstReadPending) {
+      // First reconciliation GET returns pending: card keeps read-only recovery available.
+      expect((await within(card1).findByRole("alert")).textContent).toBe("Completion publication interrupted (500).");
+      expect(within(card1).getByRole("status").textContent).toBe("Applying change…");
+      expect(within(card1).getByRole("button", { name: "Check status" })).toBeTruthy();
+      expect(within(card1).queryByRole("button", { name: "Approve" })).toBeNull();
+      expect(within(card1).queryByRole("button", { name: "Cancel" })).toBeNull();
+      expect(conversationReads).toBe(1);
+
+      // Fallback receipt becomes durable on the Hub afterward without emitting a terminal SSE message.
+      hubMessages = [proposalMessage, completedMessage];
+      if (trigger === "button") {
+        fireEvent.click(within(card1).getByRole("button", { name: "Check status" }));
+      } else {
+        window.dispatchEvent(new Event("online"));
+      }
+      await within(card1).findByText("Change completed.");
+      expect(within(card1).queryByRole("alert")).toBeNull();
+      expect(within(card1).queryByRole("button", { name: "Check status" })).toBeNull();
+      expect(conversationReads).toBe(2);
+    } else {
+      await within(card1).findByText("Change completed.");
+      expect(within(card1).queryByRole("alert")).toBeNull();
+      expect(within(card1).queryByRole("button", { name: "Approve" })).toBeNull();
+      expect(within(card1).queryByRole("button", { name: "Cancel" })).toBeNull();
+      expect(conversationReads).toBe(1);
+    }
 
     // Client 2 reloads with empty storage from the same authenticated Hub conversation read while Client 1 stays mounted.
     localStorage.clear();

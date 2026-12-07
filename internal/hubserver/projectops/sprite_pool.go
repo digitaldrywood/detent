@@ -818,12 +818,24 @@ func (s *SpriteService) ExecuteSpritePoolScaleUpCommand(ctx context.Context, sco
 	if err != nil {
 		return err
 	}
+	receiptKey := scaleUpReceiptKey{
+		organization: scope.Organization,
+		actor:        scope.Credential.ID,
+		commandKey:   command.IdempotencyKey,
+		requestHash:  hash,
+	}
 	existing, found, err := s.spritePoolCommandReceipt(ctx, scope, "scale_up_sprite_pool", command.IdempotencyKey, hash)
 	if err != nil {
 		return err
 	}
 	if found && !existing.ResponsePending {
+		s.clearDispatchedScaleUpReceipt(receiptKey)
 		return nil
+	}
+	if found && existing.ResponsePending {
+		if dispatchedReceipt, ok := s.dispatchedScaleUpReceipt(receiptKey); ok {
+			return s.completeScaleUpReceipt(ctx, scope, receiptKey, dispatchedReceipt)
+		}
 	}
 	var receipt eventstore.Receipt
 	prepareReceipt := func(prepareCtx context.Context) (eventstore.Receipt, error) {
@@ -950,10 +962,14 @@ func (s *SpriteService) ExecuteSpritePoolScaleUpCommand(ctx context.Context, sco
 	} else {
 		s.deps.Runtime.StartSpritePoolForQueue(ctx, scope)
 	}
+	return s.completeScaleUpReceipt(ctx, scope, receiptKey, receipt)
+}
+
+func (s *SpriteService) completeScaleUpReceipt(ctx context.Context, scope hubscope.NativeScope, receiptKey scaleUpReceiptKey, receipt eventstore.Receipt) error {
 	completeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), hubapi.DefaultCleanupBudget)
 	defer cancel()
 	completeCtx = s.deps.Runtime.ContentContext(completeCtx)
-	err = s.deps.Repository.WriteTenant(completeCtx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+	err := s.deps.Repository.WriteTenant(completeCtx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
 		receipts, ok := w.(receiptstore.Writer)
 		if !ok {
 			return hubapi.NativeWorkItemStorageUnavailable()
@@ -965,16 +981,47 @@ func (s *SpriteService) ExecuteSpritePoolScaleUpCommand(ctx context.Context, sco
 		return err
 	})
 	if err != nil {
-		checked, foundAfter, readErr := s.spritePoolCommandReceipt(completeCtx, scope, "scale_up_sprite_pool", command.IdempotencyKey, hash)
+		checked, foundAfter, readErr := s.spritePoolCommandReceipt(completeCtx, scope, "scale_up_sprite_pool", receiptKey.commandKey, receiptKey.requestHash)
 		if readErr == nil && foundAfter && !checked.ResponsePending {
+			s.clearDispatchedScaleUpReceipt(receiptKey)
 			return nil
 		}
+		s.recordDispatchedScaleUpReceipt(receiptKey, receipt)
 		if s.deps.Logger != nil {
-			s.deps.Logger.WarnContext(completeCtx, "complete scale_up_sprite_pool receipt after dispatch", "organization_id", string(scope.Organization), "command_key", command.IdempotencyKey, "error", err)
+			s.deps.Logger.WarnContext(completeCtx, "complete scale_up_sprite_pool receipt after dispatch", "organization_id", string(scope.Organization), "command_key", receiptKey.commandKey, "error", err)
 		}
 		return nil
 	}
+	s.clearDispatchedScaleUpReceipt(receiptKey)
 	return nil
+}
+
+func (s *SpriteService) dispatchedScaleUpReceipt(key scaleUpReceiptKey) (eventstore.Receipt, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	receipt, ok := s.dispatchedScaleUps[key]
+	return receipt, ok
+}
+
+func (s *SpriteService) recordDispatchedScaleUpReceipt(key scaleUpReceiptKey, receipt eventstore.Receipt) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.dispatchedScaleUps == nil {
+		s.dispatchedScaleUps = make(map[scaleUpReceiptKey]eventstore.Receipt)
+	}
+	if len(s.dispatchedScaleUps) >= 1024 {
+		for k := range s.dispatchedScaleUps {
+			delete(s.dispatchedScaleUps, k)
+			break
+		}
+	}
+	s.dispatchedScaleUps[key] = receipt
+}
+
+func (s *SpriteService) clearDispatchedScaleUpReceipt(key scaleUpReceiptKey) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.dispatchedScaleUps, key)
 }
 
 func (s *SpriteService) spritePoolCommandReceipt(ctx context.Context, scope hubscope.NativeScope, operation, key, hash string) (eventstore.Receipt, bool, error) {
