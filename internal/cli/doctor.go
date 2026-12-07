@@ -524,13 +524,6 @@ func runDoctor(ctx context.Context, cfg doctorConfig, opts options, deps doctorD
 				return checkDoctorMeteredBillingAuth(jobCtx, globalConfig, deps, binaryEnvironment)
 			},
 		})
-		jobs = append(jobs, doctorCheckJob{
-			Name: "Lessons",
-			Run: func(jobCtx context.Context) []doctorCheck {
-				return checkDoctorLessonCaptures(jobCtx, globalConfig, deps)
-			},
-		})
-
 	}
 	jobs = append(jobs,
 		doctorCheckJob{

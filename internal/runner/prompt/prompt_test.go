@@ -12,7 +12,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gate"
-	"github.com/digitaldrywood/detent/internal/lessons"
 	"github.com/digitaldrywood/detent/internal/workpad"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
@@ -250,22 +249,10 @@ func TestSourcePromptHandsOffReadyHeadBeforeCI(t *testing.T) {
 	}
 }
 
-func TestBuildPromptRendersAssignsLessonsAndSkills(t *testing.T) {
+func TestBuildPromptRendersAssignsAndIgnoresLessonsAndSkills(t *testing.T) {
 	t.Parallel()
 
 	workspace := t.TempDir()
-	lessonsPath := filepath.Join(workspace, ".detent", "lessons.md")
-	if err := lessons.Append(lessonsPath, lessons.Entry{
-		IssueNumber: "21",
-		Title:       "Previous failure",
-		FailureKind: "workspace HEAD did not advance",
-		Symptom:     "Codex produced no diff",
-		Hypothesis:  "The command failed before writing files.",
-		Hint:        "Check generator aliases before editing.",
-	}, lessons.AppendOptions{Date: time.Date(2026, 5, 30, 0, 0, 0, 0, time.UTC)}); err != nil {
-		t.Fatalf("append lesson: %v", err)
-	}
-
 	attempt := 2
 	autoBranch := true
 	prompt, err := BuildPrompt(config.Workflow{
@@ -310,8 +297,6 @@ func TestBuildPromptRendersAssignsLessonsAndSkills(t *testing.T) {
 	for _, want := range []string{
 		"Prompt for digitaldrywood/detent#21 via github attempt=2 auto=true",
 		"metadata=author-1 reviewer-1, reviewer-2 map[Status:Todo]",
-		"## Lessons from prior runs",
-		"Check generator aliases before editing.",
 		"## Blocked handoff",
 		"`in_progress`, `blocked`, or `complete`",
 		"dependencies/blocked_by",
@@ -330,7 +315,7 @@ func TestBuildPromptRendersAssignsLessonsAndSkills(t *testing.T) {
 			t.Fatalf("prompt missing %q:\n%s", want, prompt)
 		}
 	}
-	for _, unwanted := range []string{"## Available skills", "## Skill creation loop", "Skill draft:"} {
+	for _, unwanted := range []string{"## Lessons from prior runs", "## Available skills", "## Skill creation loop", "Skill draft:"} {
 		if strings.Contains(prompt, unwanted) {
 			t.Fatalf("prompt contains removed skill section %q:\n%s", unwanted, prompt)
 		}
@@ -1332,34 +1317,6 @@ func TestBuildPromptRendersNestedConditionals(t *testing.T) {
 	}
 	if strings.Contains(prompt, "{% endif %}") {
 		t.Fatalf("prompt left template delimiter: %q", prompt)
-	}
-}
-
-func TestBuildPromptIgnoresUnreadableLessons(t *testing.T) {
-	t.Parallel()
-
-	workspace := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(workspace, ".detent", "lessons.md"), 0o755); err != nil {
-		t.Fatalf("mkdir lessons path: %v", err)
-	}
-
-	prompt, err := BuildPrompt(config.Workflow{
-		Config: config.Config{
-			Agent: config.Agent{
-				Lessons: config.Lessons{
-					Enabled: true,
-					Path:    ".detent/lessons.md",
-					RecallN: 2,
-				},
-			},
-		},
-		Prompt: "Base prompt",
-	}, connector.Issue{Identifier: "MT-1"}, PromptOptions{WorkspacePath: workspace})
-	if err != nil {
-		t.Fatalf("BuildPrompt() error = %v", err)
-	}
-	if strings.Contains(prompt, "## Lessons from prior runs") {
-		t.Fatalf("prompt included unreadable lessons:\n%s", prompt)
 	}
 }
 
