@@ -996,27 +996,6 @@ func installGitCreationWrapper(t *testing.T, mode string, source string, target 
 	t.Setenv("PATH", wrapperDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
 
-func installGitUpdateRefFailureWrapper(t *testing.T) {
-	t.Helper()
-
-	realGit, err := exec.LookPath("git")
-	if err != nil {
-		t.Fatalf("locate git: %v", err)
-	}
-	wrapperDir := t.TempDir()
-	wrapperPath := filepath.Join(wrapperDir, "git")
-	script := "#!/bin/sh\n" +
-		"if [ \"$1\" = \"-C\" ] && [ \"$3\" = \"update-ref\" ] && [ \"$4\" = \"--no-deref\" ] && [ \"$5\" = \"HEAD\" ]; then\n" +
-		"printf 'synthetic update-ref failure\\n' >&2\n" +
-		"exit 29\n" +
-		"fi\n" +
-		"exec " + shellQuote(realGit) + " \"$@\"\n"
-	if err := os.WriteFile(wrapperPath, []byte(script), 0o700); err != nil {
-		t.Fatalf("write git wrapper: %v", err)
-	}
-	t.Setenv("PATH", wrapperDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-}
-
 func restoreWritableTree(t *testing.T, path string) {
 	t.Helper()
 

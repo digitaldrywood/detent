@@ -135,16 +135,16 @@ func (s *Service) prepareNativeLandingAuthority(ctx context.Context, scope hubsc
 }
 
 type preparedNativeRunEvent struct {
-	dependencies      *preparedRunnerDependencies
-	independent       *preparedIndependentRepairs
-	claimDisposition  string
-	completion        *hubrecords.AttachmentEvidencePublication
-	authority         NativeRunEventAuthority
-	attempt           leasestore.AttemptEvent
-	history           eventstore.Event
-	artifactList      attachment.ArchiveReference
-	previousAttempt   leasestore.Attempt
-	previousEvent     eventstore.Event
+	dependencies     *preparedRunnerDependencies
+	independent      *preparedIndependentRepairs
+	claimDisposition string
+	completion       *hubrecords.AttachmentEvidencePublication
+	authority        NativeRunEventAuthority
+	attempt          leasestore.AttemptEvent
+	history          eventstore.Event
+	artifactList     attachment.ArchiveReference
+	previousAttempt  leasestore.Attempt
+	previousEvent    eventstore.Event
 }
 
 func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope.NativeScope, item string, request tracker.NativeRunEvent) (result json.RawMessage, resultErr error) {

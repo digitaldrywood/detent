@@ -102,10 +102,6 @@ type workflowLaneBlockedRecoveryMetadata struct {
 	StaleRework *staleReworkEvidence `json:"stale_rework,omitempty"`
 }
 
-func (m workflowLaneBlockedRecoveryMetadata) intentResumable() bool {
-	return m.IntentResumable || m.Resumable
-}
-
 type workflowLaneActionSignatureMetadata struct {
 	Action    string `json:"action,omitempty"`
 	Signature string `json:"signature,omitempty"`

@@ -215,7 +215,9 @@ func (s *Service) publishNativeProgress(c echo.Context) error {
 	scope := hubscope.NativeRequestScope(c)
 	if len(input.Checklist) > 0 && input.RoundID == "" {
 		var list tracker.ExecutionChecklist
-		_ = json.Unmarshal(input.Checklist, &list)
+		if err := json.Unmarshal(input.Checklist, &list); err != nil {
+			return s.InvalidAPIRequest(c, err)
+		}
 		list.AttemptID = input.AttemptID
 		list.PolicyID = input.PolicyID
 		if list.FrozenAt.IsZero() {

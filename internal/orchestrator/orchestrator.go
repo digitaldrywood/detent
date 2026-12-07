@@ -199,33 +199,33 @@ type candidateChangeWaiter interface {
 }
 
 type Dependencies struct {
-	TrimHostCache        func(context.Context, toolcache.Policy, time.Time) error
-	Connector            connector.Connector
-	Scheduling           SchedulingSource
-	Runner               Runner
-	WorkspaceReaper      WorkspaceReaper
-	WorkflowMetrics      WorkflowMetricsRecorder
-	LaneLedger           store.LaneLedgerStore
-	Efficiency           efficiency.Recorder
-	LifecycleExporter    efficiency.LifecycleExporter
-	WorkAttempts         store.WorkAttemptStore
-	MergeRequiredChecks  store.MergeRequiredCheckStore
-	AgentResume          store.AgentResumeStore
-	OrphanSessions       store.OrphanSessionStore
-	ValidatorMemo        store.ValidatorMemoStore
-	SecurityAudits       store.SecurityAuditStore
-	Activity             *activity.Broker
-	Release              releasepkg.Coordinator
-	GlobalDispatchGate   scheduler.ProjectDispatchGate
-	DispatchPacer        runpkg.DispatchPacer
-	ReadMemoryPressure   func(context.Context) (hostpressure.Sample, error)
-	ReadIOPressure       func(context.Context) (hostpressure.Sample, error)
-	ReadCPUPressure      func(context.Context) (hostpressure.Sample, error)
-	Now                  func() time.Time
-	Logger               *slog.Logger
-	WorkerProcesses      WorkerProcessStore
-	ReapWorkerProcess    WorkerProcessReapFunc
-	WorkerReapGrace      time.Duration
+	TrimHostCache       func(context.Context, toolcache.Policy, time.Time) error
+	Connector           connector.Connector
+	Scheduling          SchedulingSource
+	Runner              Runner
+	WorkspaceReaper     WorkspaceReaper
+	WorkflowMetrics     WorkflowMetricsRecorder
+	LaneLedger          store.LaneLedgerStore
+	Efficiency          efficiency.Recorder
+	LifecycleExporter   efficiency.LifecycleExporter
+	WorkAttempts        store.WorkAttemptStore
+	MergeRequiredChecks store.MergeRequiredCheckStore
+	AgentResume         store.AgentResumeStore
+	OrphanSessions      store.OrphanSessionStore
+	ValidatorMemo       store.ValidatorMemoStore
+	SecurityAudits      store.SecurityAuditStore
+	Activity            *activity.Broker
+	Release             releasepkg.Coordinator
+	GlobalDispatchGate  scheduler.ProjectDispatchGate
+	DispatchPacer       runpkg.DispatchPacer
+	ReadMemoryPressure  func(context.Context) (hostpressure.Sample, error)
+	ReadIOPressure      func(context.Context) (hostpressure.Sample, error)
+	ReadCPUPressure     func(context.Context) (hostpressure.Sample, error)
+	Now                 func() time.Time
+	Logger              *slog.Logger
+	WorkerProcesses     WorkerProcessStore
+	ReapWorkerProcess   WorkerProcessReapFunc
+	WorkerReapGrace     time.Duration
 }
 
 type WorkerProcessStore interface {

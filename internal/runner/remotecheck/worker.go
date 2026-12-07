@@ -34,18 +34,18 @@ const (
 type CommandRunner func(ctx context.Context, dir string, env []string, command string) (exitCode int, output string, err error)
 
 type Worker struct {
-	Client        Client
-	Checkout      *WarmCheckout
-	RunnerID      string
-	RunnerOS      string
-	RunnerArch    string
+	Client          Client
+	Checkout        *WarmCheckout
+	RunnerID        string
+	RunnerOS        string
+	RunnerArch      string
 	GoVersion       string
 	Capabilities    []string
 	AllowedCommands []string
 	MaxOrgRunning   int
-	LeaseSeconds  int
-	RenewInterval time.Duration
-	RunCommand    CommandRunner
+	LeaseSeconds    int
+	RenewInterval   time.Duration
+	RunCommand      CommandRunner
 
 	drainMu sync.Mutex
 	drainCh chan struct{}

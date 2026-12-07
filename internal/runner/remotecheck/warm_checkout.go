@@ -106,7 +106,9 @@ func (w *WarmCheckout) Prepare(ctx context.Context, headSHA, gitRef string) (Pre
 	if !validFetchTarget(fetchTarget) || !validFetchTarget(strings.TrimSpace(headSHA)) {
 		return PrepareResult{}, fmt.Errorf("invalid fetch target %q or head %q", fetchTarget, headSHA)
 	}
-	_ = os.RemoveAll(filepath.Join(w.Dir, ".git", "hooks"))
+	if err := os.RemoveAll(filepath.Join(w.Dir, ".git", "hooks")); err != nil {
+		return PrepareResult{}, fmt.Errorf("remove warm checkout hooks: %w", err)
+	}
 	fetchArgs := []string{"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "fetch", "--no-tags", "--", remote, fetchTarget}
 	if defaultBranch := w.resolveDefaultBranch(ctx, remote); defaultBranch != "" {
 		fetchArgs = append(fetchArgs, "+refs/heads/"+defaultBranch+":refs/remotes/"+remote+"/"+defaultBranch)

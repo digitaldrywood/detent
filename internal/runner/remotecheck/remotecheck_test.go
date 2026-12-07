@@ -306,7 +306,7 @@ func TestWorkerDoesNotCompleteCancelledJobAsSourceFailure(t *testing.T) {
 		RunnerOS:        "linux",
 		RunnerArch:      "amd64",
 		AllowedCommands: []string{"go test ./..."},
-		RenewInterval: 5 * time.Millisecond,
+		RenewInterval:   5 * time.Millisecond,
 		RunCommand: func(ctx context.Context, _ string, _ []string, _ string) (int, string, error) {
 			<-ctx.Done()
 			return 137, "killed", ctx.Err()
