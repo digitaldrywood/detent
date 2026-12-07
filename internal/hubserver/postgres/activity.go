@@ -160,12 +160,12 @@ func (s *session) ActivitySnapshot(ctx context.Context, filter activitystore.Fil
 	for i, a := range out.Attempts {
 		known[a.ID] = i
 	}
-	rows, err = s.db.Query(ctx, `SELECT a.id,a.issue_id,coalesce(r.runner_id,''),l.session_id,coalesce(pr.requirement_role,''),a.status,a.started_at,CASE WHEN a.status='running' THEN least(coalesce(l.released_at,l.expires_at),l.expires_at) ELSE a.updated_at END,a.status='running' AND l.released_at IS NULL AND l.renewed_at<=$3 AND l.expires_at>$3,coalesce(f.role,''),coalesce(f.duration_seconds,0),a.status<>'running' AND coalesce(f.phase_timing_status,'')='complete'
+	rows, err = s.db.Query(ctx, `SELECT a.id,a.issue_id,coalesce(r.runner_id,''),l.session_id,coalesce(pr.requirement_role,''),a.status,a.started_at,CASE WHEN a.status='running' THEN least(coalesce(l.released_at,l.expires_at),l.expires_at) ELSE a.updated_at END,a.status='running' AND l.released_at IS NULL AND l.renewed_at<=$3 AND l.expires_at>$3,coalesce(f.role,''),coalesce(f.duration_seconds,0),a.status<>'running' AND coalesce(f.phase_timing_status,'')='complete' AND f.recorded_at IS NOT NULL AND f.recorded_at<=$3
  FROM (SELECT id FROM unnest($2::bigint[]) AS items(id) LIMIT $5)i
  CROSS JOIN LATERAL(SELECT organization_id,id,issue_id,lease_id,status,started_at,updated_at,fencing_token FROM native_attempts a WHERE a.organization_id=$1 AND a.issue_id=i.id ORDER BY a.fencing_token DESC LIMIT $4)a
  JOIN leases l ON l.organization_id=a.organization_id AND l.lease_id=a.lease_id LEFT JOIN runner_lease_assignments r ON r.organization_id=a.organization_id AND r.lease_id=a.lease_id LEFT JOIN provider_reservations pr ON pr.organization_id=a.organization_id AND pr.lease_id=a.lease_id
  LEFT JOIN LATERAL (SELECT latest_event_id FROM report_attempt_facts af WHERE af.organization_id=$1 AND af.attempt_id=a.id AND a.status<>'running' LIMIT 1) af ON true
- LEFT JOIN LATERAL (SELECT f.role,f.duration_seconds,f.phase_timing_status FROM report_event_facts f WHERE f.organization_id=$1 AND f.event_id=af.latest_event_id LIMIT 1) f ON true
+ LEFT JOIN LATERAL (SELECT f.role,f.duration_seconds,f.phase_timing_status,e.recorded_at FROM report_event_facts f JOIN collaboration_events e ON e.organization_id=f.organization_id AND e.id=f.event_id WHERE f.organization_id=$1 AND f.event_id=af.latest_event_id LIMIT 1) f ON true
  ORDER BY i.id,a.fencing_token DESC`, s.organization, ids, filter.Now, activitystore.HistoryLimit+1, len(ids))
 	if err != nil {
 		return out, mapError(ctx, err)
@@ -320,13 +320,13 @@ func (s *session) activityAttempts(ctx context.Context, f activitystore.Filter, 
 ) SELECT a.id,a.issue_id,a.project_id,a.native_id,a.number,a.title,p.name,coalesce(r.runner_id,''),l.session_id,coalesce(pr.requirement_role,''),a.status,a.started_at,
  CASE WHEN a.status='running' THEN least(coalesce(l.released_at,l.expires_at),l.expires_at) ELSE a.updated_at END AS finished_at,
  a.status='running' AND l.released_at IS NULL AND l.renewed_at<=$4 AND l.expires_at>$4,
- coalesce(f.role,''),coalesce(f.duration_seconds,0),coalesce(f.phase_timing_status,'')<>'complete'
+ coalesce(f.role,''),coalesce(f.duration_seconds,0),coalesce(f.phase_timing_status,'')<>'complete',a.status<>'running' AND coalesce(f.phase_timing_status,'')='complete' AND f.recorded_at IS NOT NULL AND f.recorded_at<=$4
  FROM attempt_items a CROSS JOIN LATERAL (SELECT p.name FROM projects p WHERE p.organization_id=$1 AND p.id=a.project_id AND p.deleted_at IS NULL LIMIT 1) p
  CROSS JOIN LATERAL (SELECT l.session_id,l.released_at,l.renewed_at,l.expires_at FROM leases l WHERE l.organization_id=$1 AND l.lease_id=a.lease_id LIMIT 1) l
  LEFT JOIN LATERAL (SELECT r.runner_id FROM runner_lease_assignments r WHERE r.organization_id=$1 AND r.lease_id=a.lease_id LIMIT 1) r ON true
  LEFT JOIN LATERAL (SELECT pr.requirement_role FROM provider_reservations pr WHERE pr.organization_id=$1 AND pr.lease_id=a.lease_id LIMIT 1) pr ON true
  LEFT JOIN LATERAL (SELECT latest_event_id FROM report_attempt_facts af WHERE af.organization_id=$1 AND af.attempt_id=a.id AND a.status<>'running' LIMIT 1) af ON true
- LEFT JOIN LATERAL (SELECT f.role,f.duration_seconds,f.phase_timing_status FROM report_event_facts f WHERE f.organization_id=$1 AND f.event_id=af.latest_event_id LIMIT 1) f ON true
+ LEFT JOIN LATERAL (SELECT f.role,f.duration_seconds,f.phase_timing_status,e.recorded_at FROM report_event_facts f JOIN collaboration_events e ON e.organization_id=f.organization_id AND e.id=f.event_id WHERE f.organization_id=$1 AND f.event_id=af.latest_event_id LIMIT 1) f ON true
  WHERE ($6='' OR r.runner_id=$6)
  ORDER BY finished_at DESC,a.id DESC`, s.organization, ids, projects, f.Now, f.Principal, f.RunnerID, len(ids))
 	if err != nil {
@@ -337,12 +337,11 @@ func (s *session) activityAttempts(ctx context.Context, f activitystore.Filter, 
 	for rows.Next() {
 		var a activitystore.Attempt
 		var d activitystore.Duration
-		if err := rows.Scan(&a.ID, &a.IssueID, &a.ProjectID, &a.WorkItemID, &a.Number, &a.Title, &a.ProjectName, &a.RunnerID, &a.SessionID, &a.Role, &a.Status, &a.StartedAt, &a.FinishedAt, &a.Live, &d.Role, &d.Seconds, &d.Partial); err != nil {
+		if err := rows.Scan(&a.ID, &a.IssueID, &a.ProjectID, &a.WorkItemID, &a.Number, &a.Title, &a.ProjectName, &a.RunnerID, &a.SessionID, &a.Role, &a.Status, &a.StartedAt, &a.FinishedAt, &a.Live, &d.Role, &d.Seconds, &d.Partial, &a.DurationComplete); err != nil {
 			return mapError(ctx, err)
 		}
 		a.DurationRole = d.Role
 		a.DurationSeconds = d.Seconds
-		a.DurationComplete = a.Status != "running" && !d.Partial
 		if durationIDs[a.ID] && a.StartedAt.Before(f.To) {
 			d.ProjectID, d.AttemptID, d.Status = a.ProjectID, a.ID, a.Status
 			out.Durations = append(out.Durations, d)

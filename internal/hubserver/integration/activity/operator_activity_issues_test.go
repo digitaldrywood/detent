@@ -625,4 +625,71 @@ func TestActivityObjectLimitUsesProjectedTiming(t *testing.T) {
 			t.Fatalf("future-dated run event treated as complete via DB projection: %+v", got)
 		}
 	})
+
+	t.Run("future-dated run event beyond ObjectLimit does not return complete projected timing", func(t *testing.T) {
+		isolated := newActivityPostgresFixture(t, "org_future_event_beyond_limit")
+		futureIssue := isolated.issue(t, isolated.project, "Older future-event item")
+		olderFinishedAt := isolated.now.Add(-time.Duration(activitystore.ObjectLimit+5) * time.Minute)
+		olderStartedAt := olderFinishedAt.Add(-time.Minute)
+		olderRuntime := &tracker.NativeRuntimeObservation{
+			Phase:    "implement",
+			Identity: agentidentity.Configured("codex", "codex", "", "code", "a", "openai", "high", "", olderStartedAt),
+			Phases:   []tracker.NativePhase{{Name: "implement", StartedAt: olderStartedAt, FinishedAt: olderFinishedAt}},
+		}
+		stored := isolated.storeAttempt(t, futureIssue, "future_beyond_limit_attempt", "succeeded", olderStartedAt, olderFinishedAt, olderRuntime, false)
+		raw, err := json.Marshal(tracker.CollaborationEvent{
+			ID:             "event_future_beyond_limit_attempt",
+			OrganizationID: isolated.organization,
+			ProjectID:      futureIssue.ProjectID,
+			AggregateID:    futureIssue.NativeID,
+			Type:           "run.finished",
+			SchemaVersion:  1,
+			Actor:          tracker.Actor{Kind: "machine", PrincipalID: "machine_browser_preview"},
+			RecordedAt:     isolated.now.Add(time.Hour),
+			Data:           tracker.CollaborationData{Run: &stored.data},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		futureEvent, err := eventstore.NewContent(isolated.service.runDetailStore()).PrepareEvent(t.Context(), isolated.organization, raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := isolated.repository.WriteTenant(t.Context(), isolated.organization, corestore.Serving, func(w tenantstore.Writer) error {
+			_, err := w.AppendEvent(t.Context(), futureEvent)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		for i := range activitystore.ObjectLimit {
+			issue := isolated.issue(t, isolated.project, fmt.Sprintf("Newer item %d", i))
+			finishedAt := isolated.now.Add(-time.Duration(activitystore.ObjectLimit-i) * time.Minute)
+			startedAt := finishedAt.Add(-time.Minute)
+			runtime := &tracker.NativeRuntimeObservation{
+				Phase:    "implement",
+				Identity: agentidentity.Configured("codex", "codex", "", "code", "a", "openai", "high", "", startedAt),
+				Phases:   []tracker.NativePhase{{Name: "implement", StartedAt: startedAt, FinishedAt: finishedAt}},
+			}
+			isolated.storeAttempt(t, issue, fmt.Sprintf("newer_attempt_%02d", i), "succeeded", startedAt, finishedAt, runtime, true)
+		}
+		resp := isolated.page(t, "owner", "/api/v2/organizations/"+string(isolated.organization)+"/activity?limit=100")
+		requireNativeStatus(t, resp, http.StatusOK)
+		var got operatortool.ActivityReport
+		decodeHubResponse(t, resp, &got)
+		if len(got.Finished) != activitystore.ObjectLimit+1 || !got.Partial {
+			t.Fatalf("expected %d finished attempts with report.Partial=true, got len=%d partial=%t", activitystore.ObjectLimit+1, len(got.Finished), got.Partial)
+		}
+		found := false
+		for _, attempt := range got.Finished {
+			if attempt.AttemptID == "future_beyond_limit_attempt" {
+				found = true
+				if !attempt.Partial {
+					t.Fatalf("future-dated attempt beyond ObjectLimit marked complete: %+v", attempt)
+				}
+			}
+		}
+		if !found {
+			t.Fatal("future_beyond_limit_attempt missing from finished attempts")
+		}
+	})
 }
