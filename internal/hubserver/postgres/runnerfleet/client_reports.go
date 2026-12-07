@@ -16,11 +16,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-func RunnerProjectSkills(ctx context.Context, tx pgcore.Transaction, project tracker.ProjectID, runnerID string, now time.Time, limit int) ([]runnerstore.ProjectSkill, bool, error) {
-	if project == "" || now.IsZero() || limit < 1 || limit > runnerstore.MaxProjectSkills {
-		return nil, false, corestore.ErrInvalidPage
-	}
-	rows, err := tx.DB.Query(ctx, `WITH headers AS (
+const RunnerProjectSkillsSQL = `WITH headers AS (
 			SELECT h.runner_id,h.reported_at
 			FROM runner_project_skill_reports h
 			JOIN runner_identities r ON r.organization_id=h.organization_id AND r.runner_id=h.runner_id
@@ -33,7 +29,13 @@ func RunnerProjectSkills(ctx context.Context, tx pgcore.Transaction, project tra
 		SELECT s.runner_id,s.position,s.name,s.description,s.path,s.scope,s.enabled,s.user_invocable,s.invocation,h.reported_at
 		FROM headers h
 		JOIN runner_project_skills s ON s.organization_id=$1 AND s.project_id=$2 AND s.runner_id=h.runner_id
-		ORDER BY h.reported_at DESC,s.runner_id,s.position LIMIT $5`, tx.Organization, project, runnerID, now, limit+1)
+		ORDER BY h.reported_at DESC,s.runner_id,s.position LIMIT $5`
+
+func RunnerProjectSkills(ctx context.Context, tx pgcore.Transaction, project tracker.ProjectID, runnerID string, now time.Time, limit int) ([]runnerstore.ProjectSkill, bool, error) {
+	if project == "" || now.IsZero() || limit < 1 || limit > runnerstore.MaxProjectSkills {
+		return nil, false, corestore.ErrInvalidPage
+	}
+	rows, err := tx.DB.Query(ctx, RunnerProjectSkillsSQL, tx.Organization, project, runnerID, now, limit+1)
 	if err != nil {
 		return nil, false, pgcore.MapError(ctx, err)
 	}

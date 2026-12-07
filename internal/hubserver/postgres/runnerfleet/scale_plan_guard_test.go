@@ -1,19 +1,46 @@
 package runnerfleet_test
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/billingrecords"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgquery"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgstoretest"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/runnerfleet"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
+
+type captureQueryRow struct {
+	query string
+	args  []any
+}
+
+func (c *captureQueryRow) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
+	return pgconn.CommandTag{}, nil
+}
+
+func (c *captureQueryRow) Query(context.Context, string, ...any) (pgx.Rows, error) {
+	return nil, nil
+}
+
+func (c *captureQueryRow) QueryRow(_ context.Context, query string, args ...any) pgx.Row {
+	c.query, c.args = query, args
+	return noopRow{}
+}
+
+type noopRow struct{}
+
+func (noopRow) Scan(...any) error { return nil }
 
 func TestPostgresHotRetentionAndSessionPlans(t *testing.T) {
 	t.Parallel()
@@ -59,7 +86,32 @@ func TestPostgresHotRetentionAndSessionPlans(t *testing.T) {
 		FROM generate_series(1,20000) n`, org, now); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := admin.ExecContext(ctx, `ANALYZE runner_sessions, hosted_usage_receipts, hosted_usage_windows`); err != nil {
+	if _, err := admin.ExecContext(ctx, `INSERT INTO api_tokens(organization_id,id,name,token_hash,token_fingerprint,scope,native_only,created_at,updated_at,expires_at,operator_project_access,key_kind)
+		SELECT $1,'runner_'||n,'runner_'||n,lpad(to_hex(n),64,'0'),'fp_'||n,'worker',true,$2,$2,$2::timestamptz + interval '1 day','all','service'
+		FROM generate_series(1,2000) n`, org, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.ExecContext(ctx, `INSERT INTO runner_enrollments(organization_id,id,runner_id,machine_id,token_hash,scope,operations,created_at,expires_at,created_by,redeemed_at)
+		SELECT $1,'enr_'||n,'runner_'||n,$2,lpad(to_hex(n+100000),64,'0'),'organization',ARRAY['read','claim'],$3,$3::timestamptz + interval '1 day','admin',$3
+		FROM generate_series(1,2000) n`, org, lease.MachineID, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.ExecContext(ctx, `INSERT INTO runner_identities(organization_id,runner_id,machine_id,token_id,enrollment_id,scope,operations,capacity_limit,reported_capacity,created_at,expires_at,last_heartbeat_at)
+		SELECT $1,'runner_'||n,$2,'runner_'||n,'enr_'||n,'organization',ARRAY['read','claim'],1,1,$3,$3::timestamptz + interval '1 day',$3
+		FROM generate_series(1,2000) n`, org, lease.MachineID, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.ExecContext(ctx, `INSERT INTO runner_project_skill_reports(organization_id,project_id,runner_id,reported_at,has_skills)
+		SELECT $1,$2,'runner_'||n,$3::timestamptz - (n || ' seconds')::interval,n<=20
+		FROM generate_series(1,2000) n`, org, lease.ProjectID, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.ExecContext(ctx, `INSERT INTO request_minutes(organization_id,minute,route,caller_kind,caller_id,status_class,count,sum_ms,max_ms,histogram)
+		SELECT $1,$2::timestamptz - (n || ' minutes')::interval,'GET /api/v1/work','runner','runner_1',2,1,5,5,array_fill(0::bigint,ARRAY[64])
+		FROM generate_series(1,20000) n`, org, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.ExecContext(ctx, `ANALYZE runner_sessions, hosted_usage_receipts, hosted_usage_windows, api_tokens, runner_identities, runner_project_skill_reports, request_minutes`); err != nil {
 		t.Fatal(err)
 	}
 
@@ -118,5 +170,20 @@ func TestPostgresHotRetentionAndSessionPlans(t *testing.T) {
 	t.Run("billing_windows_retention", func(t *testing.T) {
 		assertNoSeqScan(t, "hosted_usage_windows", "hosted_http_usage_windows_retention_idx",
 			billingrecords.PruneHostedUsageWindowsSQL, org, now.Add(-10*time.Hour), 64)
+	})
+	t.Run("runner_project_skills", func(t *testing.T) {
+		assertNoSeqScan(t, "runner_project_skill_reports", "runner_project_skill_reports_freshness_idx",
+			runnerfleet.RunnerProjectSkillsSQL, org, lease.ProjectID, "", now, 100)
+	})
+	t.Run("request_minutes_expiry", func(t *testing.T) {
+		var capture captureQueryRow
+		if _, err := pgquery.New(&capture).ExpireAndRollupRequestMinutes(ctx, pgquery.ExpireAndRollupRequestMinutesParams{
+			OrganizationID: org,
+			MinuteCutoff:   now.Add(-10 * time.Hour),
+			DayCutoff:      now.Add(-48 * time.Hour),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		assertNoSeqScan(t, "request_minutes", "request_minutes_pkey", capture.query, capture.args...)
 	})
 }

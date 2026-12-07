@@ -262,11 +262,23 @@ func TestStoredUsageArchivesRevalidateWithoutRecompression(t *testing.T) {
 						t.Fatalf("refresh cursor=%q count=%d error=%v", after, count, err)
 					}
 					var input, revision int64
-					if err := admin.QueryRowContext(ctx, `SELECT input,revision FROM report_usage_current WHERE organization_id=$1 AND source_key=$2`, org, sourceKey).Scan(&input, &revision); err != nil {
+					var ctidBefore string
+					if err := admin.QueryRowContext(ctx, `SELECT input,revision,ctid::text FROM report_usage_current WHERE organization_id=$1 AND source_key=$2`, org, sourceKey).Scan(&input, &revision, &ctidBefore); err != nil {
 						t.Fatal(err)
 					}
 					if input != 100 || revision != 1 {
 						t.Fatalf("refreshed usage input=%d revision=%d", input, revision)
+					}
+					after, count, err = repository.RefreshReportUsagePage(ctx, org, objects, "", 100)
+					if err != nil || count != 1 || after != sourceKey {
+						t.Fatalf("idempotent refresh cursor=%q count=%d error=%v", after, count, err)
+					}
+					var ctidAfter string
+					if err := admin.QueryRowContext(ctx, `SELECT ctid::text FROM report_usage_current WHERE organization_id=$1 AND source_key=$2`, org, sourceKey).Scan(&ctidAfter); err != nil {
+						t.Fatal(err)
+					}
+					if ctidAfter != ctidBefore {
+						t.Fatalf("equal-revision unchanged report_usage_current replay updated row: ctid %s -> %s", ctidBefore, ctidAfter)
 					}
 				})
 			}
