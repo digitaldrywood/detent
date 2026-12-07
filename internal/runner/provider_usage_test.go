@@ -1,15 +1,11 @@
 package runner
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"strconv"
-	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -296,149 +292,6 @@ func TestProviderBillingObservations(t *testing.T) {
 	}
 }
 
-func TestProviderUsageRefreshCapacityAsync(t *testing.T) {
-	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		usage := &ProviderUsage{}
-		now := time.Date(2026, 12, 6, 17, 45, 0, 0, time.UTC)
-		cfg := config.AgentBackend{ID: "antigravity", Kind: config.AgentBackendAntigravity}
-		started := make(chan struct{})
-		release := make(chan struct{})
-		var calls atomic.Int32
-		percent := 25.0
-		backend := capacityReadBackend{
-			account: "agy-home",
-			read: func(ctx context.Context) (CapacityObservation, error) {
-				if calls.Add(1) == 1 {
-					close(started)
-				}
-				select {
-				case <-release:
-					return CapacityObservation{
-						AccountLabel: "operator@example.com",
-						Billing:      "subscription",
-						Status:       CapacityStatus{Available: true},
-						RateLimits: &telemetry.RateLimits{
-							Primary: &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: &percent, ObservedAt: &now},
-						},
-					}, nil
-				case <-ctx.Done():
-					return CapacityObservation{}, ctx.Err()
-				}
-			},
-		}
-		if !usage.RefreshCapacityAsync(t.Context(), cfg, backend, now) {
-			t.Fatal("first RefreshCapacityAsync() = false, want true")
-		}
-		<-started
-		if usage.RefreshCapacityAsync(t.Context(), cfg, backend, now) {
-			t.Fatal("in-flight RefreshCapacityAsync() = true, want false")
-		}
-		close(release)
-		usage.Wait()
-		if got := calls.Load(); got != 1 {
-			t.Fatalf("calls = %d, want 1", got)
-		}
-		if got := usage.Billing("antigravity"); got != "subscription" {
-			t.Fatalf("Billing = %q, want subscription", got)
-		}
-		if got := usage.AccountLabel("antigravity"); got != "operator@example.com" {
-			t.Fatalf("AccountLabel = %q, want operator@example.com", got)
-		}
-		windows := usage.Windows("antigravity")
-		if len(windows) != 1 || windows[0].Kind != "five_hour" || windows[0].PercentUsed == nil || *windows[0].PercentUsed != 25 {
-			t.Fatalf("Windows = %+v, want five_hour 25%%", windows)
-		}
-		if usage.RefreshCapacityAsync(t.Context(), cfg, backend, now.Add(30*time.Second)) {
-			t.Fatal("fresh cache RefreshCapacityAsync() = true, want false")
-		}
-		if !usage.RefreshCapacityAsync(t.Context(), cfg, backend, now.Add(time.Minute)) {
-			t.Fatal("expired cache RefreshCapacityAsync() = false, want true")
-		}
-		usage.Wait()
-		if got := calls.Load(); got != 2 {
-			t.Fatalf("calls after expiry = %d, want 2", got)
-		}
-
-		apiCfg := config.CodexAgentBackend(config.Codex{Command: "codex app-server"})
-		apiBackend := capacityReadBackend{
-			account: "codex-api",
-			read: func(context.Context) (CapacityObservation, error) {
-				return CapacityObservation{AccountLabel: "api-user@example.com", Billing: "api_key"}, ErrCapacityReadUnsupported
-			},
-		}
-		if !usage.RefreshCapacityAsync(t.Context(), apiCfg, apiBackend, now) {
-			t.Fatal("api RefreshCapacityAsync() = false, want true")
-		}
-		usage.Wait()
-		if usage.Billing(apiCfg.ID) != "api_key" || usage.AccountLabel(apiCfg.ID) != "api-user@example.com" {
-			t.Fatalf("api observation = (%q, %q), want (api_key, api-user@example.com)", usage.Billing(apiCfg.ID), usage.AccountLabel(apiCfg.ID))
-		}
-	})
-}
-
-func TestProviderUsageAsyncCoalescesAcrossBackendIDs(t *testing.T) {
-	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		usage := &ProviderUsage{}
-		now := time.Date(2026, 12, 6, 18, 0, 0, 0, time.UTC)
-		cfgA := config.AgentBackend{ID: "codex-a", Kind: config.AgentBackendCodex}
-		cfgB := config.AgentBackend{ID: "codex-b", Kind: config.AgentBackendCodex}
-		cfgC := config.AgentBackend{ID: "codex-c", Kind: config.AgentBackendCodex}
-		started := make(chan struct{})
-		release := make(chan struct{})
-		var calls atomic.Int32
-		percent := 33.0
-		backend := capacityReadBackend{
-			account: "shared-profile",
-			read: func(ctx context.Context) (CapacityObservation, error) {
-				if calls.Add(1) == 1 {
-					close(started)
-				}
-				select {
-				case <-release:
-					return CapacityObservation{
-						AccountID:    "acct-1",
-						AccountLabel: "shared@example.com",
-						Billing:      "subscription",
-						Status:       CapacityStatus{Available: true},
-						RateLimits: &telemetry.RateLimits{
-							Primary: &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: &percent, ObservedAt: &now},
-						},
-					}, nil
-				case <-ctx.Done():
-					return CapacityObservation{}, ctx.Err()
-				}
-			},
-		}
-		if !usage.RefreshCapacityAsync(t.Context(), cfgA, backend, now) {
-			t.Fatal("cfgA RefreshCapacityAsync() = false, want true")
-		}
-		<-started
-		if usage.RefreshCapacityAsync(t.Context(), cfgB, backend, now) {
-			t.Fatal("in-flight cfgB RefreshCapacityAsync() = true, want false")
-		}
-		close(release)
-		usage.Wait()
-		if got := calls.Load(); got != 1 {
-			t.Fatalf("calls = %d, want 1", got)
-		}
-		// Cache hit for a third backend ID sharing the same profile.
-		if usage.RefreshCapacityAsync(t.Context(), cfgC, backend, now.Add(10*time.Second)) {
-			t.Fatal("cache-hit cfgC RefreshCapacityAsync() = true, want false")
-		}
-		for _, id := range []string{"codex-a", "codex-b", "codex-c"} {
-			if usage.AccountLabel(id) != "shared@example.com" || usage.Billing(id) != "subscription" {
-				t.Fatalf("%s label/billing = (%q, %q)", id, usage.AccountLabel(id), usage.Billing(id))
-			}
-			windows := usage.Windows(id)
-			if len(windows) != 1 || windows[0].Kind != "five_hour" || windows[0].PercentUsed == nil || *windows[0].PercentUsed != 33 {
-				t.Fatalf("%s windows = %+v, want five_hour 33%%", id, windows)
-			}
-		}
-	})
-}
-
 func TestProviderUsageSignOutAndAccountSwitchClearStaleState(t *testing.T) {
 	t.Parallel()
 	usage := &ProviderUsage{}
@@ -498,93 +351,6 @@ func (b accountOnlyBackend) AccountInfo(ctx context.Context, req AgentProcessReq
 	return b.info(ctx, req)
 }
 
-func TestProviderUsageRefreshProviderAsyncAccountOnly(t *testing.T) {
-	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		usage := &ProviderUsage{}
-		now := time.Date(2026, 12, 6, 18, 0, 0, 0, time.UTC)
-		cfg := config.AgentBackend{ID: "claude", Kind: config.AgentBackendClaudeCode}
-		var calls atomic.Int32
-		backend := accountOnlyBackend{
-			info: func(context.Context, AgentProcessRequest) (AgentAccountInfo, error) {
-				calls.Add(1)
-				return AgentAccountInfo{Billing: "subscription", AccountLabel: "claude-user@example.com"}, nil
-			},
-		}
-		if !usage.RefreshProviderAsync(t.Context(), cfg, backend, now) {
-			t.Fatal("first RefreshProviderAsync() = false, want true")
-		}
-		usage.Wait()
-		if usage.Billing("claude") != "subscription" || usage.AccountLabel("claude") != "claude-user@example.com" {
-			t.Fatalf("claude account = (%q, %q)", usage.Billing("claude"), usage.AccountLabel("claude"))
-		}
-		if usage.RefreshProviderAsync(t.Context(), cfg, backend, now.Add(30*time.Second)) {
-			t.Fatal("cached RefreshProviderAsync() = true, want false")
-		}
-		if got := calls.Load(); got != 1 {
-			t.Fatalf("calls = %d, want 1", got)
-		}
-	})
-}
-
-func TestProviderUsageSyncInitiatorPublishesToAsyncWaiter(t *testing.T) {
-	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		usage := &ProviderUsage{}
-		now := time.Date(2026, 12, 6, 18, 5, 0, 0, time.UTC)
-		cfgSync := config.AgentBackend{ID: "codex-sync", Kind: config.AgentBackendCodex}
-		cfgAsync := config.AgentBackend{ID: "codex-async", Kind: config.AgentBackendCodex}
-		started := make(chan struct{})
-		release := make(chan struct{})
-		var calls atomic.Int32
-		percent := 48.0
-		backend := capacityReadBackend{
-			account: "shared-profile",
-			read: func(ctx context.Context) (CapacityObservation, error) {
-				if calls.Add(1) == 1 {
-					close(started)
-				}
-				select {
-				case <-release:
-					return CapacityObservation{
-						AccountID:    "acct-sync",
-						AccountLabel: "sync@example.com",
-						Billing:      "subscription",
-						Status:       CapacityStatus{Available: true},
-						RateLimits: &telemetry.RateLimits{
-							Primary: &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: &percent, ObservedAt: &now},
-						},
-					}, nil
-				case <-ctx.Done():
-					return CapacityObservation{}, ctx.Err()
-				}
-			},
-		}
-		done := make(chan error, 1)
-		go func() {
-			_, err := usage.RefreshCapacity(t.Context(), cfgSync, backend, now)
-			done <- err
-		}()
-		<-started
-		if usage.RefreshCapacityAsync(t.Context(), cfgAsync, backend, now) {
-			t.Fatal("async waiter started duplicate read")
-		}
-		close(release)
-		if err := <-done; err != nil {
-			t.Fatal(err)
-		}
-		if got := calls.Load(); got != 1 {
-			t.Fatalf("calls = %d, want 1", got)
-		}
-		for _, id := range []string{"codex-sync", "codex-async"} {
-			snap := usage.Snapshot(id)
-			if !snap.AccountObserved || snap.AccountLabel != "sync@example.com" || snap.Billing != "subscription" || len(snap.Windows) != 1 || *snap.Windows[0].PercentUsed != 48 {
-				t.Fatalf("%s snapshot = %+v", id, snap)
-			}
-		}
-	})
-}
-
 type capacityAndAccountBackend struct {
 	capacityReadBackend
 	info func(context.Context, AgentProcessRequest) (AgentAccountInfo, error)
@@ -596,36 +362,33 @@ func (b capacityAndAccountBackend) AccountInfo(ctx context.Context, req AgentPro
 
 func TestProviderUsageNonOpenAICodexFallsBackToAccountProbe(t *testing.T) {
 	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		usage := &ProviderUsage{}
-		now := time.Date(2026, 12, 6, 18, 5, 0, 0, time.UTC)
-		cfg := config.AgentBackend{ID: "codex-local", Kind: config.AgentBackendCodex, Provider: "local_ollama"}
-		var capacityCalls, accountCalls atomic.Int32
-		backend := capacityAndAccountBackend{
-			capacityReadBackend: capacityReadBackend{
-				account: "local-profile",
-				read: func(context.Context) (CapacityObservation, error) {
-					capacityCalls.Add(1)
-					return CapacityObservation{}, nil
-				},
+	usage := &ProviderUsage{}
+	now := time.Date(2026, 12, 6, 18, 5, 0, 0, time.UTC)
+	cfg := config.AgentBackend{ID: "codex-local", Kind: config.AgentBackendCodex, Provider: "local_ollama"}
+	var capacityCalls, accountCalls atomic.Int32
+	backend := capacityAndAccountBackend{
+		capacityReadBackend: capacityReadBackend{
+			account: "local-profile",
+			read: func(context.Context) (CapacityObservation, error) {
+				capacityCalls.Add(1)
+				return CapacityObservation{}, nil
 			},
-			info: func(context.Context, AgentProcessRequest) (AgentAccountInfo, error) {
-				accountCalls.Add(1)
-				return AgentAccountInfo{Billing: "api_key", AccountLabel: "local@example.com"}, nil
-			},
-		}
-		if !usage.RefreshProviderAsync(t.Context(), cfg, backend, now) {
-			t.Fatal("RefreshProviderAsync() = false, want true")
-		}
-		usage.Wait()
-		if capacityCalls.Load() != 0 || accountCalls.Load() != 1 {
-			t.Fatalf("capacityCalls=%d accountCalls=%d, want 0, 1", capacityCalls.Load(), accountCalls.Load())
-		}
-		snap := usage.Snapshot("codex-local")
-		if !snap.AccountObserved || snap.Billing != "api_key" || snap.AccountLabel != "local@example.com" {
-			t.Fatalf("snapshot = %+v", snap)
-		}
-	})
+		},
+		info: func(context.Context, AgentProcessRequest) (AgentAccountInfo, error) {
+			accountCalls.Add(1)
+			return AgentAccountInfo{Billing: "api_key", AccountLabel: "local@example.com", AccountKnown: true}, nil
+		},
+	}
+	if err := usage.PollProvider(t.Context(), cfg, backend, now); err != nil {
+		t.Fatalf("PollProvider() = %v", err)
+	}
+	if capacityCalls.Load() != 0 || accountCalls.Load() != 1 {
+		t.Fatalf("capacityCalls=%d accountCalls=%d, want 0, 1", capacityCalls.Load(), accountCalls.Load())
+	}
+	snap := usage.Snapshot("codex-local")
+	if !snap.AccountObserved || snap.Billing != "api_key" || snap.AccountLabel != "local@example.com" || snap.Availability != "unknown" || !snap.StatusObservedAt.Equal(now) {
+		t.Fatalf("snapshot = %+v", snap)
+	}
 }
 
 type noopPollBackend struct{}
@@ -643,15 +406,16 @@ func TestProviderUsagePollProviderAndAvailabilityPrecedence(t *testing.T) {
 	p40 := 40.0
 
 	tests := []struct {
-		name             string
-		cfg              config.AgentBackend
-		backend          AgentBackend
-		wantErr          bool
-		wantAvailability string
-		wantResetAt      time.Time
-		wantBilling      string
-		wantLabel        string
-		wantWindows      int
+		name                 string
+		cfg                  config.AgentBackend
+		backend              AgentBackend
+		wantErr              bool
+		wantAvailability     string
+		wantStatusObservedAt time.Time
+		wantResetAt          time.Time
+		wantBilling          string
+		wantLabel            string
+		wantWindows          int
 	}{
 		{
 			name: "available capacity backend",
@@ -668,9 +432,10 @@ func TestProviderUsagePollProviderAndAvailabilityPrecedence(t *testing.T) {
 					}, nil
 				},
 			},
-			wantAvailability: "available",
-			wantBilling:      "subscription",
-			wantWindows:      1,
+			wantAvailability:     "available",
+			wantStatusObservedAt: base,
+			wantBilling:          "subscription",
+			wantWindows:          1,
 		},
 		{
 			name: "exhausted capacity backend with reset hint",
@@ -696,26 +461,52 @@ func TestProviderUsagePollProviderAndAvailabilityPrecedence(t *testing.T) {
 					}, nil
 				},
 			},
-			wantAvailability: "exhausted",
-			wantResetAt:      resetAt,
-			wantBilling:      "subscription",
-			wantLabel:        "user@example.com",
-			wantWindows:      1,
+			wantAvailability:     "exhausted",
+			wantStatusObservedAt: base,
+			wantResetAt:          resetAt,
+			wantBilling:          "subscription",
+			wantLabel:            "user@example.com",
+			wantWindows:          1,
 		},
 		{
-			name: "account-only backend records billing without usage availability",
+			name: "authenticated account-only claude records unknown availability and observation time",
 			cfg:  config.AgentBackend{ID: "claude", Kind: config.AgentBackendClaudeCode},
 			backend: accountOnlyBackend{
 				info: func(context.Context, AgentProcessRequest) (AgentAccountInfo, error) {
 					return AgentAccountInfo{Billing: "subscription", AccountLabel: "claude@example.com", AccountKnown: true}, nil
 				},
 			},
-			wantAvailability: "",
-			wantBilling:      "subscription",
-			wantLabel:        "claude@example.com",
+			wantAvailability:     "unknown",
+			wantStatusObservedAt: base,
+			wantBilling:          "subscription",
+			wantLabel:            "claude@example.com",
 		},
 		{
-			name: "unsupported capacity read is skipped cleanly",
+			name: "authenticated account-only opencode records unknown availability and observation time",
+			cfg:  config.AgentBackend{ID: "opencode", Kind: config.AgentBackendOpenCode},
+			backend: accountOnlyBackend{
+				info: func(context.Context, AgentProcessRequest) (AgentAccountInfo, error) {
+					return AgentAccountInfo{Billing: "subscription", AccountLabel: "opencode@example.com", AccountKnown: true}, nil
+				},
+			},
+			wantAvailability:     "unknown",
+			wantStatusObservedAt: base,
+			wantBilling:          "subscription",
+			wantLabel:            "opencode@example.com",
+		},
+		{
+			name: "unauthenticated opencode skips availability recording",
+			cfg:  config.AgentBackend{ID: "opencode-unauth", Kind: config.AgentBackendOpenCode},
+			backend: accountOnlyBackend{
+				info: func(context.Context, AgentProcessRequest) (AgentAccountInfo, error) {
+					return AgentAccountInfo{Billing: "unknown", AccountKnown: true}, nil
+				},
+			},
+			wantAvailability: "",
+			wantBilling:      "unknown",
+		},
+		{
+			name: "unsupported capacity read with api key records unknown availability",
 			cfg:  config.AgentBackend{ID: "codex-api", Kind: config.AgentBackendCodex},
 			backend: capacityReadBackend{
 				account: "codex-api",
@@ -723,13 +514,14 @@ func TestProviderUsagePollProviderAndAvailabilityPrecedence(t *testing.T) {
 					return CapacityObservation{Billing: "api_key", AccountLabel: "api@example.com", AccountKnown: true}, ErrCapacityReadUnsupported
 				},
 			},
-			wantAvailability: "",
-			wantBilling:      "api_key",
-			wantLabel:        "api@example.com",
+			wantAvailability:     "unknown",
+			wantStatusObservedAt: base,
+			wantBilling:          "api_key",
+			wantLabel:            "api@example.com",
 		},
 		{
 			name:        "backend without capacity or account probes is skipped cleanly",
-			cfg:         config.AgentBackend{ID: "opencode", Kind: config.AgentBackendOpenCode},
+			cfg:         config.AgentBackend{ID: "custom", Kind: config.AgentBackendPiAgent},
 			backend:     noopPollBackend{},
 			wantBilling: "unknown",
 		},
@@ -745,9 +537,10 @@ func TestProviderUsagePollProviderAndAvailabilityPrecedence(t *testing.T) {
 					}, nil
 				},
 			},
-			wantAvailability: "unknown",
-			wantBilling:      "subscription",
-			wantWindows:      0,
+			wantAvailability:     "unknown",
+			wantStatusObservedAt: base,
+			wantBilling:          "subscription",
+			wantWindows:          0,
 		},
 		{
 			name: "failing probe returns error",
@@ -772,7 +565,7 @@ func TestProviderUsagePollProviderAndAvailabilityPrecedence(t *testing.T) {
 				t.Fatalf("PollProvider() err = %v, wantErr = %v", err, tt.wantErr)
 			}
 			snap := usage.Snapshot(tt.cfg.ID)
-			if snap.Availability != tt.wantAvailability || !snap.ResetAt.Equal(tt.wantResetAt) || snap.Billing != tt.wantBilling || snap.AccountLabel != tt.wantLabel || len(snap.Windows) != tt.wantWindows {
+			if snap.Availability != tt.wantAvailability || !snap.StatusObservedAt.Equal(tt.wantStatusObservedAt) || !snap.ResetAt.Equal(tt.wantResetAt) || snap.Billing != tt.wantBilling || snap.AccountLabel != tt.wantLabel || len(snap.Windows) != tt.wantWindows {
 				t.Fatalf("Snapshot(%q) = %+v", tt.cfg.ID, snap)
 			}
 		})
@@ -1083,41 +876,6 @@ func TestProviderUsagePollProviderAndAvailabilityPrecedence(t *testing.T) {
 	})
 }
 
-func TestProviderUsageAsyncRefreshRedactsProviderErrors(t *testing.T) {
-	var mu sync.Mutex
-	var buf bytes.Buffer
-	prev := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&lockedLogWriter{mu: &mu, buf: &buf}, nil)))
-	t.Cleanup(func() { slog.SetDefault(prev) })
-
-	const secret = "sentinel-provider-secret-998877"
-	usage := &ProviderUsage{}
-	defer usage.Wait()
-
-	usage.RefreshCapacityAsync(t.Context(), config.AgentBackend{ID: "codex", Kind: config.AgentBackendCodex}, capacityReadBackend{
-		account: "codex-home",
-		read: func(context.Context) (CapacityObservation, error) {
-			return CapacityObservation{}, errors.New("rpc body: Bearer " + secret)
-		},
-	}, time.Now().UTC())
-	usage.RefreshAccountAsync(t.Context(), config.AgentBackend{ID: "claude", Kind: config.AgentBackendClaudeCode}, accountOnlyBackend{
-		info: func(context.Context, AgentProcessRequest) (AgentAccountInfo, error) {
-			return AgentAccountInfo{}, errors.New("account body: Bearer " + secret)
-		},
-	}, time.Now().UTC())
-	usage.Wait()
-
-	mu.Lock()
-	logged := buf.String()
-	mu.Unlock()
-	if strings.Contains(logged, secret) {
-		t.Fatalf("async refresh warning leaked secret: %q", logged)
-	}
-	if !strings.Contains(logged, "backend=codex") || !strings.Contains(logged, "backend=claude") || !strings.Contains(logged, "error=provider_error") {
-		t.Fatalf("async refresh warnings missing safe classification: %q", logged)
-	}
-}
-
 type pollCatalogCapacityBackend struct {
 	account string
 	list    func(context.Context, AgentProcessRequest) ([]AgentModel, error)
@@ -1136,15 +894,4 @@ func (b pollCatalogCapacityBackend) CapacityAccount() string { return b.account 
 
 func (b pollCatalogCapacityBackend) ReadCapacity(ctx context.Context) (CapacityObservation, error) {
 	return b.read(ctx)
-}
-
-type lockedLogWriter struct {
-	mu  *sync.Mutex
-	buf *bytes.Buffer
-}
-
-func (w *lockedLogWriter) Write(p []byte) (int, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.buf.Write(p)
 }

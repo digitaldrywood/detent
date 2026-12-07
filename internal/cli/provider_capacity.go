@@ -224,19 +224,9 @@ func runnerPublishesProviderReports(cfg globalconfig.Config) bool {
 
 func cachedProviderModels(usage *runner.ProviderUsage) func(context.Context, workflowconfig.AgentBackend) ([]runner.AgentModel, error) {
 	return func(_ context.Context, cfg workflowconfig.AgentBackend) ([]runner.AgentModel, error) {
-		models, ok, errClass := usage.ModelCatalogStatus(cfg.ID, workflowconfig.ProviderIdentity(cfg))
-		if ok {
-			return models, nil
-		}
-		if errClass != "" && !hasLiveProviderUsage(usage.Snapshot(cfg.ID)) {
-			return nil, fmt.Errorf("provider model catalog unavailable (%s)", errClass)
-		}
-		return nil, nil
+		models, _ := usage.ModelCatalog(cfg.ID, workflowconfig.ProviderIdentity(cfg))
+		return models, nil
 	}
-}
-
-func hasLiveProviderUsage(snap runner.ProviderUsageSnapshot) bool {
-	return len(snap.Windows) > 0 || (snap.Availability != "" && snap.Availability != "unknown")
 }
 
 func runnerProviderModels(ctx context.Context, cfg workflowconfig.AgentBackend) ([]runner.AgentModel, error) {
@@ -279,7 +269,7 @@ func withProviderUsageAt(reports []providercapacity.Report, usage []*runner.Prov
 			if len(snap.Windows) > 0 {
 				reports[i].UsageWindows = mergeUsageWindows(reports[i].UsageWindows, snap.Windows)
 			}
-			if snap.Availability != "" {
+			if snap.Availability != "" && (snap.Availability != "unknown" || reports[i].Availability == "" || reports[i].Availability == "unknown") {
 				fileNewer := reports[i].Availability != "" && reports[i].Availability != "unknown" &&
 					!reports[i].ObservedAt.IsZero() &&
 					(snap.StatusObservedAt.IsZero() || reports[i].ObservedAt.After(snap.StatusObservedAt))

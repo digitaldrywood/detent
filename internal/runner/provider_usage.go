@@ -3,7 +3,6 @@ package runner
 import (
 	"context"
 	"errors"
-	"log/slog"
 	"net"
 	"os"
 	"os/exec"
@@ -34,8 +33,6 @@ type ProviderUsage struct {
 	capacityMu        sync.Mutex
 	capacity          map[capacityReadKey]*capacityRead
 	capacityAccounts  map[capacityReadKey]capacityReadKey
-	accountReads      map[capacityReadKey]*accountRead
-	asyncWG           sync.WaitGroup
 }
 
 type providerAvailabilityState struct {
@@ -52,8 +49,6 @@ type modelCatalogKey struct {
 type providerModelCatalog struct {
 	models     []AgentModel
 	observedAt time.Time
-	hasCatalog bool
-	errClass   string
 }
 
 type ProviderUsageSnapshot struct {
@@ -78,14 +73,6 @@ type capacityRead struct {
 	observation CapacityObservation
 	err         error
 	waiters     []string
-}
-
-type accountRead struct {
-	done    chan struct{}
-	at      time.Time
-	info    AgentAccountInfo
-	err     error
-	waiters []string
 }
 
 func (u *ProviderUsage) RefreshCapacity(ctx context.Context, cfg config.AgentBackend, backend AgentBackend, now time.Time) (CapacityObservation, error) {
@@ -168,88 +155,6 @@ func (u *ProviderUsage) RefreshCapacity(ctx context.Context, cfg config.AgentBac
 	return read.observation, read.err
 }
 
-func (u *ProviderUsage) RefreshCapacityAsync(ctx context.Context, cfg config.AgentBackend, backend AgentBackend, now time.Time) bool {
-	if u == nil || cfg.Disabled || backend == nil {
-		return false
-	}
-	reader, ok := backend.(AgentCapacityReader)
-	if !ok {
-		return false
-	}
-	provider := configuredCapacityScope(agentselect.RouteSelection{BackendID: cfg.ID}, cfg, agentidentity.Identity{}).Provider
-	if cfg.Kind == config.AgentBackendCodex && provider != "" && provider != "openai" {
-		return false
-	}
-	if provider == "" && cfg.Kind == config.AgentBackendCodex {
-		provider = "openai"
-	}
-	account := strings.TrimSpace(reader.CapacityAccount())
-	if account == "" {
-		account = "backend:" + cfg.ID
-	}
-	owner := capacityReadKey{backendKind: cfg.Kind, provider: provider, account: "profile:" + account}
-	key := owner
-	u.capacityMu.Lock()
-	if err := ctx.Err(); err != nil {
-		u.capacityMu.Unlock()
-		return false
-	}
-	if resolved, ok := u.capacityAccounts[owner]; ok {
-		key = resolved
-	}
-	if read := u.capacity[key]; read != nil {
-		select {
-		case <-read.done:
-			if now.Before(read.at.Add(time.Minute)) {
-				obs, readErr := read.observation, read.err
-				u.capacityMu.Unlock()
-				u.observeCapacity(cfg.ID, obs, read.at, readErr)
-				return false
-			}
-		default:
-			if !slices.Contains(read.waiters, cfg.ID) {
-				read.waiters = append(read.waiters, cfg.ID)
-			}
-			u.capacityMu.Unlock()
-			return false
-		}
-	}
-	read := &capacityRead{done: make(chan struct{}), at: now, waiters: []string{cfg.ID}}
-	if u.capacity == nil {
-		u.capacity = make(map[capacityReadKey]*capacityRead)
-	}
-	u.capacity[key] = read
-	u.asyncWG.Add(1)
-	u.capacityMu.Unlock()
-	go func() {
-		defer u.asyncWG.Done()
-		readCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		defer cancel()
-		observation, err := reader.ReadCapacity(readCtx)
-		u.capacityMu.Lock()
-		read.observation, read.err = observation, err
-		if read.err == nil && read.observation.AccountID != "" {
-			delete(u.capacity, key)
-			key.account = "account:" + read.observation.AccountID
-			if u.capacityAccounts == nil {
-				u.capacityAccounts = make(map[capacityReadKey]capacityReadKey)
-			}
-			u.capacityAccounts[owner] = key
-		}
-		u.capacity[key] = read
-		waiters := slices.Clone(read.waiters)
-		close(read.done)
-		u.capacityMu.Unlock()
-		for _, id := range waiters {
-			u.observeCapacity(id, observation, now, err)
-		}
-		if err != nil && !errors.Is(err, ErrCapacityReadUnsupported) && ctx.Err() == nil {
-			slog.Warn("provider capacity refresh failed", "backend", cfg.ID, "error", SafeProviderErrorClass(err))
-		}
-	}()
-	return true
-}
-
 func (u *ProviderUsage) PollProvider(ctx context.Context, cfg config.AgentBackend, backend AgentBackend, now time.Time) error {
 	if u == nil || cfg.Disabled || backend == nil {
 		return nil
@@ -259,13 +164,11 @@ func (u *ProviderUsage) PollProvider(ctx context.Context, cfg config.AgentBacken
 		identity := config.ProviderIdentity(cfg)
 		models, err := catalogProvider.ListModels(ctx, AgentProcessRequest{})
 		if err != nil {
-			u.ObserveModelCatalogError(cfg.ID, identity, err, now)
 			if isProviderAuthRequiredError(err) {
 				return err
 			}
 			catalogErr = err
 		} else if err := u.ObserveModels(cfg.ID, identity, models, now); err != nil {
-			u.ObserveModelCatalogError(cfg.ID, identity, err, now)
 			catalogErr = err
 		}
 	}
@@ -343,58 +246,21 @@ func (u *ProviderUsage) ObserveModels(backend, identity string, models []AgentMo
 	u.modelCatalogs[key] = providerModelCatalog{
 		models:     slices.Clone(models),
 		observedAt: observedAt,
-		hasCatalog: true,
 	}
 	return nil
 }
 
-func (u *ProviderUsage) ObserveModelCatalogError(backend, identity string, err error, observedAt time.Time) {
-	if u == nil || backend == "" || err == nil {
-		return
-	}
-	errClass := SafeProviderErrorClass(err)
-	if errClass == "" {
-		errClass = "provider_error"
-	}
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	if u.modelCatalogs == nil {
-		u.modelCatalogs = make(map[modelCatalogKey]providerModelCatalog)
-	}
-	key := modelCatalogKey{backend: backend, identity: identity}
-	entry, exists := u.modelCatalogs[key]
-	if !exists && len(u.modelCatalogs) >= 64 {
-		return
-	}
-	if !observedAt.IsZero() {
-		observedAt = observedAt.UTC()
-	}
-	entry.errClass = errClass
-	if !entry.hasCatalog {
-		entry.observedAt = observedAt
-	}
-	u.modelCatalogs[key] = entry
-}
-
 func (u *ProviderUsage) ModelCatalog(backend, identity string) ([]AgentModel, bool) {
-	models, ok, _ := u.ModelCatalogStatus(backend, identity)
-	return models, ok
-}
-
-func (u *ProviderUsage) ModelCatalogStatus(backend, identity string) ([]AgentModel, bool, string) {
 	if u == nil || backend == "" {
-		return nil, false, ""
+		return nil, false
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	entry, ok := u.modelCatalogs[modelCatalogKey{backend: backend, identity: identity}]
 	if !ok {
-		return nil, false, ""
+		return nil, false
 	}
-	if !entry.hasCatalog {
-		return nil, false, entry.errClass
-	}
-	return slices.Clone(entry.models), true, entry.errClass
+	return slices.Clone(entry.models), true
 }
 
 func isProviderAuthRequiredError(err error) bool {
@@ -453,91 +319,12 @@ func supportsCapacityRead(cfg config.AgentBackend, backend AgentBackend) bool {
 	return cfg.Kind != config.AgentBackendCodex || provider == "" || provider == "openai"
 }
 
-func (u *ProviderUsage) RefreshProviderAsync(ctx context.Context, cfg config.AgentBackend, backend AgentBackend, now time.Time) bool {
-	if u == nil || cfg.Disabled || backend == nil {
-		return false
+func isAuthenticatedAccount(accountID, label, billing string) bool {
+	if strings.TrimSpace(accountID) != "" || strings.TrimSpace(label) != "" {
+		return true
 	}
-	if supportsCapacityRead(cfg, backend) {
-		return u.RefreshCapacityAsync(ctx, cfg, backend, now)
-	}
-	return u.RefreshAccountAsync(ctx, cfg, backend, now)
-}
-
-func (u *ProviderUsage) RefreshAccountAsync(ctx context.Context, cfg config.AgentBackend, backend AgentBackend, now time.Time) bool {
-	if u == nil || cfg.Disabled || backend == nil {
-		return false
-	}
-	accountProvider, hasAccount := backend.(AgentAccountProvider)
-	billingProvider, hasBilling := backend.(AgentBillingProvider)
-	if !hasAccount && !hasBilling {
-		return false
-	}
-	provider := configuredCapacityScope(agentselect.RouteSelection{BackendID: cfg.ID}, cfg, agentidentity.Identity{}).Provider
-	key := capacityReadKey{backendKind: cfg.Kind, provider: provider, account: "backend:" + cfg.ID}
-	u.capacityMu.Lock()
-	if err := ctx.Err(); err != nil {
-		u.capacityMu.Unlock()
-		return false
-	}
-	if read := u.accountReads[key]; read != nil {
-		select {
-		case <-read.done:
-			if now.Before(read.at.Add(time.Minute)) {
-				info, readErr := read.info, read.err
-				u.capacityMu.Unlock()
-				if readErr == nil {
-					u.observeAccountAndBilling(cfg.ID, "", info.AccountLabel, info.AccountKnown, info.Billing, read.at)
-				}
-				return false
-			}
-		default:
-			if !slices.Contains(read.waiters, cfg.ID) {
-				read.waiters = append(read.waiters, cfg.ID)
-			}
-			u.capacityMu.Unlock()
-			return false
-		}
-	}
-	read := &accountRead{done: make(chan struct{}), at: now, waiters: []string{cfg.ID}}
-	if u.accountReads == nil {
-		u.accountReads = make(map[capacityReadKey]*accountRead)
-	}
-	u.accountReads[key] = read
-	u.asyncWG.Add(1)
-	u.capacityMu.Unlock()
-	go func() {
-		defer u.asyncWG.Done()
-		readCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		defer cancel()
-		var info AgentAccountInfo
-		var err error
-		if hasAccount {
-			info, err = accountProvider.AccountInfo(readCtx, AgentProcessRequest{})
-		} else {
-			billing, billingErr := billingProvider.BillingBasis(readCtx, AgentProcessRequest{})
-			info, err = AgentAccountInfo{Billing: billing}, billingErr
-		}
-		u.capacityMu.Lock()
-		read.info, read.err = info, err
-		waiters := slices.Clone(read.waiters)
-		close(read.done)
-		u.capacityMu.Unlock()
-		if err == nil {
-			for _, id := range waiters {
-				u.observeAccountAndBilling(id, "", info.AccountLabel, info.AccountKnown, info.Billing, now)
-			}
-		} else if ctx.Err() == nil {
-			slog.Warn("provider account refresh failed", "backend", cfg.ID, "error", SafeProviderErrorClass(err))
-		}
-	}()
-	return true
-}
-
-func (u *ProviderUsage) Wait() {
-	if u == nil {
-		return
-	}
-	u.asyncWG.Wait()
+	normalized := (providercapacity.Report{Billing: billing}).BillingBasis()
+	return normalized != "unknown"
 }
 
 func (u *ProviderUsage) latestObservedAtLocked(backend string) time.Time {
@@ -624,6 +411,8 @@ func (u *ProviderUsage) observeCapacity(backend string, observation CapacityObse
 		if availability != "" {
 			u.observeAvailabilityLocked(backend, availability, resetAt, at)
 		}
+	} else if !stale && isAuthenticatedAccount(observation.AccountID, observation.AccountLabel, observation.Billing) {
+		u.observeAvailabilityLocked(backend, "unknown", time.Time{}, obsAt)
 	}
 }
 
@@ -645,6 +434,9 @@ func (u *ProviderUsage) observeAccountAndBilling(backend, accountID, label strin
 		u.recordAccountObservedAtLocked(backend, observedAt)
 	}
 	u.observeBillingLocked(backend, billing)
+	if isAuthenticatedAccount(accountID, label, billing) {
+		u.observeAvailabilityLocked(backend, "unknown", time.Time{}, observedAt)
+	}
 }
 
 func (u *ProviderUsage) Observe(backend string, limits *telemetry.RateLimits) {
