@@ -1508,7 +1508,7 @@ describe("Sprite setup and attention commands", () => {
     expect(within(alphaActions).getByText("gh auth login --hostname github.com --git-protocol https")).toBeTruthy();
     expect(within(alphaActions).getByText("gh auth setup-git")).toBeTruthy();
     expect(within(alphaActions).getByTestId("sprite-commit-signing-guidance")).toBeTruthy();
-    expect(within(alphaActions).getByRole("link", { name: "Commit signing setup (#2001)" }).getAttribute("href")).toBe("https://github.com/digitaldrywood/detent/blob/main/docs/sprite-runners.md#commit-signing");
+    expect(within(alphaActions).getByRole("link", { name: "Track signing setup (#2001)" }).getAttribute("href")).toBe("https://cloud.detent.build/drywood-creek-consulting/detent/issues/2001");
     expect(alphaActions.textContent).not.toContain("SPRITE_ORG");
 
     fireEvent.click(within(cards[1]!).getByRole("button", { name: "Needs attention commands for sprite-beta" }));
@@ -1562,7 +1562,7 @@ describe("Sprite setup and attention commands", () => {
     expect(signingGuidance.textContent).toContain("not yet available");
     expect(signingGuidance.textContent).not.toContain("ssh-keygen");
     expect(signingGuidance.textContent).not.toContain("gh ssh-key add");
-    expect(signingActions.getByRole("link", { name: "Commit signing setup (#2001)" }).getAttribute("href")).toBe("https://github.com/digitaldrywood/detent/blob/main/docs/sprite-runners.md#commit-signing");
+    expect(signingActions.getByRole("link", { name: "Track signing setup (#2001)" }).getAttribute("href")).toBe("https://cloud.detent.build/drywood-creek-consulting/detent/issues/2001");
 
     // Missing executable vs missing credentials distinction.
     const missingCli = {

@@ -31,6 +31,22 @@ func (p Problem) IsProviderSignInFailure() bool {
 	return p.Code == "backend_missing" && p.Check == ProviderSignInCheck
 }
 
+func (p Problem) IsBackendExecutableMissing() bool {
+	return p.Code == "backend_missing" && !p.IsProviderSignInFailure() && p.Message != "not signed in" && !strings.HasPrefix(p.Message, "The backend prerequisite ")
+}
+
+func BackendExecutableMissing(problems []Problem, project, id string) bool {
+	return slices.ContainsFunc(problems, func(p Problem) bool {
+		if !p.IsBackendExecutableMissing() {
+			return false
+		}
+		if p.ProjectID != "" && p.ProjectID != project {
+			return false
+		}
+		return p.Subject == id || p.Subject == project+"/"+id
+	})
+}
+
 func (p Problem) IsLLMProviderProblem() bool {
 	if p.Code == "tier_unavailable" {
 		return strings.Contains(p.Message, "no backend has reported isolation support")

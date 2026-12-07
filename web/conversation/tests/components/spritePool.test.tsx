@@ -553,7 +553,7 @@ describe("Sprite pool setup and attention", () => {
     const signingGuidance = dialog.getByTestId("sprite-commit-signing-guidance");
     expect(signingGuidance.textContent).toContain("#2001");
     expect(signingGuidance.textContent).toContain("not yet available");
-    expect(dialog.getByRole("link", { name: "Commit signing setup (#2001)" }).getAttribute("href")).toBe("https://github.com/digitaldrywood/detent/blob/main/docs/sprite-runners.md#commit-signing");
+    expect(dialog.getByRole("link", { name: "Track signing setup (#2001)" }).getAttribute("href")).toBe("https://cloud.detent.build/drywood-creek-consulting/detent/issues/2001");
     expect(dialog.getByTestId("sprite-console-org-unresolved")).toBeDefined();
     expect(dialog.queryByRole("button", { name: /console command for sprite-unresolved/ })).toBeNull();
     expect(dialog.getByText("claude auth login")).toBeDefined();

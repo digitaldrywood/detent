@@ -498,7 +498,7 @@ git ls-remote REPOSITORY_URL HEAD
 Managed per-Sprite commit signing setup — including generating a dedicated
 signing key inside the Sprite, registering its public key with GitHub,
 configuring Git signing, and removing the registered GitHub signing key when
-the Sprite is retired — is owned by **Detent issue #2001** and is not yet
+the Sprite is retired — is owned by [Detent issue #2001](https://cloud.detent.build/drywood-creek-consulting/detent/issues/2001) and is not yet
 available as a managed setup entry point.
 
 Do not register an unmanaged signing key manually outside the pool lifecycle,
