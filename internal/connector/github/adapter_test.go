@@ -813,26 +813,6 @@ func TestCheckRunTelemetryExcludesSupersededFailures(t *testing.T) {
 	}
 }
 
-func TestTransientCheckRunFailuresExcludeSupersededFailures(t *testing.T) {
-	t.Parallel()
-
-	older := time.Date(2026, 7, 16, 18, 0, 0, 0, time.UTC)
-	newer := older.Add(time.Minute)
-	checkRuns := []restCheckRun{
-		{ID: 1, Name: "Checks", Status: "completed", Conclusion: "failure", StartedAt: &older, Output: checkRunOutput{Text: "signal: killed"}},
-		{ID: 2, Name: "Checks", Status: "completed", Conclusion: "success", StartedAt: &newer},
-	}
-	c := &Connector{}
-
-	got, err := c.transientCheckRunFailures(context.Background(), pullRequestRepo{}, checkRuns)
-	if err != nil {
-		t.Fatalf("transientCheckRunFailures() error = %v", err)
-	}
-	if len(got) != 0 {
-		t.Fatalf("transientCheckRunFailures() = %#v, want none", got)
-	}
-}
-
 func TestCheckRunTelemetryUsesWorkflowRunTimingForQueue(t *testing.T) {
 	t.Parallel()
 
@@ -2273,7 +2253,7 @@ func TestConnectorHydratePullRequestBlocksMissingRequiredStatusCheck(t *testing.
 	}
 }
 
-func TestConnectorHydratePullRequestDetectsTransientKilledCheck(t *testing.T) {
+func TestConnectorHydratePullRequestIncludesWorkflowInRESTFanoutCap(t *testing.T) {
 	t.Parallel()
 
 	server := newGraphQLTestServer(t, []graphqlTestResponse{
@@ -2295,71 +2275,6 @@ func TestConnectorHydratePullRequestDetectsTransientKilledCheck(t *testing.T) {
 		{
 			method: http.MethodGet,
 			path:   "/repos/example/repo/commits/head-sha/statuses?per_page=100",
-			body:   `[]`,
-		},
-		{
-			method: http.MethodGet,
-			path:   "/repos/example/repo/check-runs/9001/annotations?per_page=100",
-			body:   `[{"path":"internal/web/page_templ.go","annotation_level":"failure","message":"compile: signal: killed (typecheck)"}]`,
-		},
-		{
-			method: http.MethodGet,
-			path:   "/repos/example/repo/pulls/42/reviews?per_page=100",
-			body:   `[]`,
-		},
-		emptyPullRequestCommentsResponse("example/repo", 42),
-	})
-	c := newGitHubTestConnector(t, server, Config{})
-	prNumber := 42
-	issue := connector.Issue{
-		ID:         "I_kw42",
-		Identifier: "example/repo#1",
-		PRNumber:   &prNumber,
-	}
-
-	got, err := c.HydratePullRequest(context.Background(), issue)
-	if err != nil {
-		t.Fatalf("HydratePullRequest() error = %v", err)
-	}
-	if got.PullRequest == nil {
-		t.Fatal("PullRequest = nil, want hydrated pull request")
-	}
-	checks := got.PullRequest.TransientFailedChecks
-	if len(checks) != 1 {
-		t.Fatalf("TransientFailedChecks = %#v, want one killed check", checks)
-	}
-	if checks[0].ID != 9001 || checks[0].WorkflowRunID != 8001 || checks[0].Name != "Checks" {
-		t.Fatalf("TransientFailedChecks[0] = %#v, want check and workflow run IDs", checks[0])
-	}
-}
-
-func TestConnectorHydratePullRequestIncludesWorkflowAndAnnotationsInRESTFanoutCap(t *testing.T) {
-	t.Parallel()
-
-	server := newGraphQLTestServer(t, []graphqlTestResponse{
-		{
-			method: http.MethodGet,
-			path:   "/repos/example/repo/pulls/42",
-			body:   `{"number":42,"html_url":"https://github.com/example/repo/pull/42","state":"open","mergeable_state":"clean","head":{"ref":"detent/example","sha":"head-sha"},"base":{"sha":"base-sha"}}`,
-		},
-		{
-			method: http.MethodGet,
-			path:   "/repos/example/repo/commits/head-sha/check-runs?per_page=100",
-			body:   `{"check_runs":[{"id":9001,"name":"Checks","status":"completed","conclusion":"failure","details_url":"https://github.com/example/repo/actions/runs/8001/job/9001"}]}`,
-		},
-		{
-			method: http.MethodGet,
-			path:   "/repos/example/repo/actions/runs/8001",
-			body:   `{"id":8001}`,
-		},
-		{
-			method: http.MethodGet,
-			path:   "/repos/example/repo/commits/head-sha/statuses?per_page=100",
-			body:   `[]`,
-		},
-		{
-			method: http.MethodGet,
-			path:   "/repos/example/repo/check-runs/9001/annotations?per_page=100",
 			body:   `[]`,
 		},
 		{
@@ -2397,9 +2312,6 @@ func TestConnectorHydratePullRequestIncludesWorkflowAndAnnotationsInRESTFanoutCa
 	}
 	if got := restEndpointUsageCount(usage.Requests, "workflow runs"); got != 1 {
 		t.Fatalf("workflow runs usage count = %d, want 1; usage = %#v", got, usage.Requests)
-	}
-	if got := restEndpointUsageCount(usage.Requests, "check run annotations"); got != 1 {
-		t.Fatalf("check run annotations usage count = %d, want throttled synthetic request; usage = %#v", got, usage.Requests)
 	}
 }
 
@@ -2442,21 +2354,9 @@ func TestConnectorHydratePullRequestPropagatesCIDetailThrottles(t *testing.T) {
 				{method: http.MethodGet, path: "/repos/example/repo/commits/head-sha/check-runs?per_page=100", body: `{"check_runs":[{"id":9001,"name":"Checks","status":"completed","conclusion":"failure","details_url":"https://github.com/example/repo/actions/runs/8001/job/9001"}]}`},
 				throttleResponse("/repos/example/repo/actions/runs/8001"),
 				{method: http.MethodGet, path: "/repos/example/repo/commits/head-sha/statuses?per_page=100", body: `[]`},
-				{method: http.MethodGet, path: "/repos/example/repo/check-runs/9001/annotations?per_page=100", body: `[]`},
 				{method: http.MethodGet, path: "/repos/example/repo/pulls/42/reviews?per_page=100", body: `[]`},
 			},
 			wantRequests: 3,
-		},
-		{
-			name: "check run annotations",
-			responses: []graphqlTestResponse{
-				{method: http.MethodGet, path: "/repos/example/repo/pulls/42", body: `{"number":42,"html_url":"https://github.com/example/repo/pull/42","state":"open","head":{"ref":"detent/example","sha":"head-sha"}}`},
-				{method: http.MethodGet, path: "/repos/example/repo/commits/head-sha/check-runs?per_page=100", body: `{"check_runs":[{"id":9001,"name":"Checks","status":"completed","conclusion":"failure"}]}`},
-				{method: http.MethodGet, path: "/repos/example/repo/commits/head-sha/statuses?per_page=100", body: `[]`},
-				throttleResponse("/repos/example/repo/check-runs/9001/annotations?per_page=100"),
-				{method: http.MethodGet, path: "/repos/example/repo/pulls/42/reviews?per_page=100", body: `[]`},
-			},
-			wantRequests: 4,
 		},
 	}
 
@@ -2688,29 +2588,6 @@ func TestPullRequestCheckInventoryRetainsIgnoredNames(t *testing.T) {
 			)
 			if len(checks) != 1 || checks[0].Name != "Optional" || checks[0].Conclusion != conclusion {
 				t.Fatalf("checks = %#v, want ignored check name retained", checks)
-			}
-		})
-	}
-}
-
-func TestCheckRunFailureEvidence(t *testing.T) {
-	for _, tt := range []struct {
-		name, annotations, text, want string
-	}{
-		{name: "first assertion", annotations: `[{"annotation_level":"warning","message":"not a failure"},{"annotation_level":"failure","path":"worker_test.go","message":"want released slot"},{"annotation_level":"failure","message":"later assertion"}]`, want: "worker_test.go: want released slot"},
-		{name: "output fallback", annotations: `[]`, text: "Run make check: TestWorker failed", want: "Run make check: TestWorker failed"},
-		{name: "no evidence", annotations: `[]`},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			server := newGraphQLTestServer(t, []graphqlTestResponse{{method: http.MethodGet, path: "/repos/example/repo/check-runs/1/annotations?per_page=100", body: tt.annotations}})
-			c := newGitHubTestConnector(t, server, Config{})
-			runs := []restCheckRun{{ID: 1, Name: "test", Status: "completed", Conclusion: "failure", Output: checkRunOutput{Text: tt.text}}}
-			if _, err := c.transientCheckRunFailures(t.Context(), pullRequestRepo{Owner: "example", Name: "repo"}, runs); err != nil {
-				t.Fatal(err)
-			}
-			inventory := pullRequestCheckInventory(runs, nil)
-			if len(inventory) != 1 || inventory[0].FailureDetail != tt.want {
-				t.Fatalf("failure evidence = %#v, want %q", inventory, tt.want)
 			}
 		})
 	}
