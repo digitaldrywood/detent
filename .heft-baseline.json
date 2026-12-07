@@ -15,10 +15,10 @@
       "files": 48
     },
     "github.com/digitaldrywood/detent/internal/hubserver": {
-      "files": 247,
-      "loc": 48568,
-      "test-files": 357,
-      "test-funcs": 912
+      "files": 246,
+      "loc": 47722,
+      "test-files": 355,
+      "test-funcs": 909
     },
     "github.com/digitaldrywood/detent/internal/hubserver/postgres": {
       "files": 146,
@@ -26,15 +26,15 @@
     },
     "github.com/digitaldrywood/detent/internal/orchestrator": {
       "files": 103,
-      "loc": 41078,
+      "loc": 40853,
       "test-files": 148,
       "test-funcs": 971
     },
     "github.com/digitaldrywood/detent/internal/runner": {
-      "files": 55,
-      "loc": 17301,
-      "test-files": 72,
-      "test-funcs": 382
+      "files": 54,
+      "loc": 17080,
+      "test-files": 71,
+      "test-funcs": 375
     },
     "github.com/digitaldrywood/detent/internal/workspace": {
       "loc": 10819

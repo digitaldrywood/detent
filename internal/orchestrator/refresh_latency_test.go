@@ -353,7 +353,7 @@ func TestRetiredParkReferenceCohort(t *testing.T) {
 				expired := time.Now().Add(-time.Hour)
 				roots[0].WorkpadSignal.Blockers[0].ExpiresAt = &expired
 			}
-			roots[2].WorkpadSignal = &workpad.Signal{Source: workpad.SourceStructured, Status: workpad.StatusBlocked, Blockers: []workpad.Blocker{{Identifier: "owner/repo#2", Owner: workpad.BlockerOwnerOrchestrator, Predicate: &workpad.Predicate{Type: workpad.PredicatePullRequestState, Identifier: "owner/repo#2", States: []string{"missing"}}}}}
+			roots[2].WorkpadSignal = &workpad.Signal{Source: workpad.SourceStructured, Status: workpad.StatusBlocked, Blockers: []workpad.Blocker{{Identifier: "owner/repo#2", Owner: workpad.BlockerOwnerOrchestrator, Predicate: &workpad.Predicate{Type: workpad.PredicateIssueState, Identifier: "owner/repo#2", States: []string{"open"}}}}}
 			ctx := t.Context()
 			if mode == "cancelled" {
 				var cancel context.CancelFunc

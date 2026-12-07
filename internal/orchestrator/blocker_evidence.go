@@ -3,13 +3,10 @@ package orchestrator
 import (
 	"context"
 	"encoding/json"
-	"errors"
-	"fmt"
 	"slices"
 	"strings"
 	"time"
 
-	"github.com/digitaldrywood/detent/internal/backendcapacity"
 	"github.com/digitaldrywood/detent/internal/connector"
 	runpkg "github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/store"
@@ -25,22 +22,16 @@ const (
 )
 
 type blockerPredicateContext struct {
-	issue           connector.Issue
-	state           *State
-	now             time.Time
-	references      map[string]connector.Issue
-	hydrated        map[string]connector.Issue
-	hydrationErrors map[string]error
+	issue      connector.Issue
+	state      *State
+	now        time.Time
+	references map[string]connector.Issue
 }
 
 type blockerPredicateEvaluator func(context.Context, *Orchestrator, *blockerPredicateContext, workpad.Predicate) (string, string)
 
 var blockerPredicateRegistry = map[string]blockerPredicateEvaluator{
-	workpad.PredicateIssueState:        evaluateIssueStatePredicate,
-	workpad.PredicatePullRequestState:  evaluatePullRequestStatePredicate,
-	workpad.PredicateCheckPresence:     evaluateCheckPresencePredicate,
-	workpad.PredicateBudgetCapacity:    evaluateBudgetCapacityPredicate,
-	workpad.PredicateConfigFingerprint: evaluateConfigFingerprintPredicate,
+	workpad.PredicateIssueState: evaluateIssueStatePredicate,
 }
 
 type recordedBlockerEvaluation struct {
@@ -101,12 +92,10 @@ func (o *Orchestrator) evaluateRecordedBlockerSignal(
 
 	issue.WorkpadSignal = signal
 	predicateContext := &blockerPredicateContext{
-		issue:           issue,
-		state:           state,
-		now:             now,
-		references:      o.resolveBlockerPredicateReferences(ctx, issue, issue.WithNativeWorkpadAuthority().WorkpadSignal.Blockers, resolvedReferences, len(referencesAttempted) > 0 && referencesAttempted[0]),
-		hydrated:        map[string]connector.Issue{},
-		hydrationErrors: map[string]error{},
+		issue:      issue,
+		state:      state,
+		now:        now,
+		references: o.resolveBlockerPredicateReferences(ctx, issue, issue.WithNativeWorkpadAuthority().WorkpadSignal.Blockers, resolvedReferences, len(referencesAttempted) > 0 && referencesAttempted[0]),
 	}
 	for _, blocker := range signal.Blockers {
 		if identifier := issue.IgnoredNativeWorkpadDependency(blocker); identifier != "" {
@@ -459,231 +448,6 @@ func issueStateMatches(issue connector.Issue, states []string) bool {
 	}
 	for _, state := range states {
 		if _, ok := observed[normalizeState(state)]; ok {
-			return true
-		}
-	}
-	return false
-}
-
-func evaluatePullRequestStatePredicate(
-	ctx context.Context,
-	o *Orchestrator,
-	predicateContext *blockerPredicateContext,
-	predicate workpad.Predicate,
-) (string, string) {
-	issue, ok := blockerPredicateIssue(predicateContext, predicate)
-	if !ok {
-		return blockerEvidenceStatusUnverifiable, "referenced issue could not be resolved"
-	}
-	issue, err := o.hydrateBlockerPredicatePullRequest(ctx, predicateContext, issue)
-	if err != nil {
-		return blockerEvidenceStatusUnverifiable, "pull request state could not be refreshed"
-	}
-	state, verifiable := observedPullRequestState(issue)
-	if !verifiable {
-		return blockerEvidenceStatusUnverifiable, "pull request hydration is unavailable"
-	}
-	if tokenInList(state, predicate.States) {
-		return blockerEvidenceStatusHolds, "pull request state matches the blocking states"
-	}
-	return blockerEvidenceStatusCleared, "pull request state no longer matches the blocking states"
-}
-
-func observedPullRequestState(issue connector.Issue) (string, bool) {
-	if issue.PullRequest == nil {
-		return "missing", true
-	}
-	if pullRequestHydrationUnavailableReason(issue.PullRequest) != "" || pullRequestHydrationDegradedReason(issue.PullRequest) != "" {
-		return "", false
-	}
-	state := normalizePullRequestState(issue.PullRequest.State)
-	if state == "" {
-		return "", false
-	}
-	return state, true
-}
-
-func evaluateCheckPresencePredicate(
-	ctx context.Context,
-	o *Orchestrator,
-	predicateContext *blockerPredicateContext,
-	predicate workpad.Predicate,
-) (string, string) {
-	issue, ok := blockerPredicateIssue(predicateContext, predicate)
-	if !ok {
-		return blockerEvidenceStatusUnverifiable, "referenced issue could not be resolved"
-	}
-	issue, err := o.hydrateBlockerPredicatePullRequest(ctx, predicateContext, issue)
-	if err != nil {
-		return blockerEvidenceStatusUnverifiable, "pull request checks could not be refreshed"
-	}
-	if issue.PullRequest != nil && (pullRequestHydrationUnavailableReason(issue.PullRequest) != "" || pullRequestHydrationDegradedReason(issue.PullRequest) != "") {
-		return blockerEvidenceStatusUnverifiable, "pull request check hydration is unavailable"
-	}
-	present, verifiable := pullRequestCheckPresent(issue.PullRequest, predicate.Check)
-	if !verifiable {
-		return blockerEvidenceStatusUnverifiable, "pull request check inventory is unavailable"
-	}
-	wantPresent := predicate.Present != nil && *predicate.Present
-	if present == wantPresent {
-		return blockerEvidenceStatusHolds, fmt.Sprintf("check presence remains %t", present)
-	}
-	return blockerEvidenceStatusCleared, fmt.Sprintf("check presence changed to %t", present)
-}
-
-func (o *Orchestrator) hydrateBlockerPredicatePullRequest(
-	ctx context.Context,
-	predicateContext *blockerPredicateContext,
-	issue connector.Issue,
-) (connector.Issue, error) {
-	key := normalizedIssueIdentifier(issue.Identifier)
-	if hydrated, ok := predicateContext.hydrated[key]; ok {
-		return hydrated, nil
-	}
-	if err, ok := predicateContext.hydrationErrors[key]; ok {
-		return issue, err
-	}
-	if issue.PullRequest == nil && issue.PRNumber == nil {
-		predicateContext.hydrated[key] = issue
-		return issue, nil
-	}
-	hydrator, ok := o.connector.(connector.PullRequestHydrator)
-	if !ok {
-		err := errors.New("connector does not support pull request hydration")
-		predicateContext.hydrationErrors[key] = err
-		return issue, err
-	}
-	hydrated, err := hydrator.HydratePullRequest(ctx, issue)
-	if err != nil {
-		predicateContext.hydrationErrors[key] = err
-		return issue, err
-	}
-	predicateContext.hydrated[key] = hydrated
-	return hydrated, nil
-}
-
-func pullRequestCheckPresent(pullRequest *connector.PullRequest, checkName string) (bool, bool) {
-	if pullRequest == nil {
-		return false, true
-	}
-	checkName = strings.TrimSpace(checkName)
-	for _, check := range pullRequest.Checks {
-		if strings.EqualFold(strings.TrimSpace(check.Name), checkName) {
-			return true, true
-		}
-	}
-	if len(pullRequest.Checks) == 0 && (pullRequest.CheckRunCount > 0 || pullRequest.StatusContextCount > 0) {
-		return false, false
-	}
-	return false, true
-}
-
-func evaluateBudgetCapacityPredicate(
-	ctx context.Context,
-	o *Orchestrator,
-	predicateContext *blockerPredicateContext,
-	predicate workpad.Predicate,
-) (string, string) {
-	switch predicate.Scope {
-	case "daily", "daily_budget":
-		if o.dailyBudgetStatus == nil {
-			return blockerEvidenceStatusUnverifiable, "daily budget status provider is unavailable"
-		}
-		status, known, err := o.dailyBudgetStatus.DailyBudgetStatus(ctx, predicateContext.now)
-		if err != nil || !known {
-			return blockerEvidenceStatusUnverifiable, "daily budget status could not be refreshed"
-		}
-		return capacityConditionStatus(status.Active && status.MaxUSD > 0 && status.CurrentSpendUSD >= status.MaxUSD, predicate.Condition, "daily budget")
-	case "issue", "issue_budget":
-		if o.issueBudgetStatus == nil {
-			return blockerEvidenceStatusUnverifiable, "issue budget status provider is unavailable"
-		}
-		status, known, err := o.issueBudgetStatus.IssueBudgetStatus(ctx, predicateContext.issue)
-		if err != nil || !known {
-			return blockerEvidenceStatusUnverifiable, "issue budget status could not be refreshed"
-		}
-		return capacityConditionStatus(status.Active && status.MaxUSD > 0 && status.CurrentSpendUSD >= status.MaxUSD, predicate.Condition, "issue budget")
-	case "global", "global_capacity":
-		if predicateContext.state == nil || predicateContext.state.MaxConcurrentAgents <= 0 {
-			return blockerEvidenceStatusUnverifiable, "global capacity limit is unavailable"
-		}
-		exhausted := activeAgentClaims(predicateContext.state) >= predicateContext.state.MaxConcurrentAgents
-		return capacityConditionStatus(exhausted, predicate.Condition, "global capacity")
-	case "backend", "backend_capacity":
-		if predicateContext.state == nil {
-			return blockerEvidenceStatusUnverifiable, "backend capacity state is unavailable"
-		}
-		exhausted := backendCapacityOutageMatches(predicateContext.state.BackendOutages, predicate.Resource)
-		return capacityConditionStatus(exhausted, predicate.Condition, "backend capacity")
-	default:
-		return blockerEvidenceStatusUnverifiable, "budget or capacity scope is not registered"
-	}
-}
-
-func capacityConditionStatus(exhausted bool, condition string, label string) (string, string) {
-	condition = strings.ToLower(strings.TrimSpace(condition))
-	holds := exhausted
-	if condition == "available" {
-		holds = !exhausted
-	}
-	if holds {
-		return blockerEvidenceStatusHolds, label + " condition still holds"
-	}
-	return blockerEvidenceStatusCleared, label + " condition no longer holds"
-}
-
-func activeAgentClaims(state *State) int {
-	if state == nil {
-		return 0
-	}
-	active := map[string]struct{}{}
-	for issueID := range state.Running {
-		active[issueID] = struct{}{}
-	}
-	for issueID := range state.Claimed {
-		active[issueID] = struct{}{}
-	}
-	return len(active)
-}
-
-func backendCapacityOutageMatches(outages map[string]BackendOutage, resource string) bool {
-	resource = strings.ToLower(strings.TrimSpace(resource))
-	for _, outage := range outages {
-		scope := (backendcapacity.Scope{
-			BackendID:   outage.Scope.BackendID,
-			BackendKind: outage.Scope.BackendKind,
-			Provider:    outage.Scope.Provider,
-		}).Normalize()
-		if resource == "" || strings.EqualFold(scope.BackendID, resource) || strings.EqualFold(scope.BackendKind, resource) || strings.EqualFold(scope.Provider, resource) {
-			return true
-		}
-	}
-	return false
-}
-
-func evaluateConfigFingerprintPredicate(
-	_ context.Context,
-	o *Orchestrator,
-	_ *blockerPredicateContext,
-	predicate workpad.Predicate,
-) (string, string) {
-	if o.recoveryInspector == nil {
-		return blockerEvidenceStatusUnverifiable, "live config fingerprint is unavailable"
-	}
-	fingerprint := strings.TrimSpace(o.recoveryInspector.BlockedRecoveryConfigFingerprint())
-	if fingerprint == "" {
-		return blockerEvidenceStatusUnverifiable, "live config fingerprint is unavailable"
-	}
-	if fingerprint == strings.TrimSpace(predicate.Fingerprint) {
-		return blockerEvidenceStatusHolds, "config fingerprint is unchanged"
-	}
-	return blockerEvidenceStatusCleared, "config fingerprint changed"
-}
-
-func tokenInList(value string, values []string) bool {
-	value = strings.ToLower(strings.TrimSpace(value))
-	for _, candidate := range values {
-		if value == strings.ToLower(strings.TrimSpace(candidate)) {
 			return true
 		}
 	}

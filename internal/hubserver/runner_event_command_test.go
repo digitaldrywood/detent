@@ -241,6 +241,12 @@ func newRunnerEventFixtures(t *testing.T) (runnerPGFixture, runnerPGFixture, *po
 	return first, second, repository, apiLog
 }
 
+type runnerEventRoundTripper func(*http.Request) (*http.Response, error)
+
+func (fn runnerEventRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	return fn(req)
+}
+
 func TestRunnerSessionMetadataReplaysSafely(t *testing.T) {
 	t.Parallel()
 	first, second, _, _ := newRunnerEventFixtures(t)
@@ -250,7 +256,7 @@ func TestRunnerSessionMetadataReplaysSafely(t *testing.T) {
 			requests := 0
 			rejectNext := false
 			loseNext := false
-			client, err := api.New(api.Config{URL: "http://hub.test", TokenSource: func() string { return fixture.tokens[0] }, HTTPClient: &http.Client{Transport: progressPublicationTransport(func(request *http.Request) (*http.Response, error) {
+			client, err := api.New(api.Config{URL: "http://hub.test", TokenSource: func() string { return fixture.tokens[0] }, HTTPClient: &http.Client{Transport: runnerEventRoundTripper(func(request *http.Request) (*http.Response, error) {
 				requests++
 				response := httptest.NewRecorder()
 				if rejectNext && request.Method == http.MethodPost {

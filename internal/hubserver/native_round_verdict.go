@@ -284,7 +284,7 @@ func (o nativeRoundOwner) commit(ctx context.Context, input progresscheck.Public
 		if current.attempt.Sequence != facts.attempt.Sequence || current.attempt.Status != facts.attempt.Status ||
 			current.itemRevision != facts.itemRevision || current.evidenceSequence != facts.evidenceSequence ||
 			current.previousRound != facts.previousRound || current.landing != facts.landing {
-			return terminalProgressConflict()
+			return &hubapi.NativeError{Code: "revision_conflict", Status: http.StatusConflict}
 		}
 		owner, ok := w.(leasestore.ProgressVerdictWriter)
 		if !ok {
