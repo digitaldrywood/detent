@@ -86,7 +86,7 @@ func Push(ctx context.Context, path, owner, branch, repository string, expectedR
 			return authorize(ctx)
 		}
 		expected := previous
-		if expectedRemoteHead != nil && *expectedRemoteHead != "" {
+		if expectedRemoteHead != nil {
 			expected = *expectedRemoteHead
 			if previous != expected {
 				return moved()
