@@ -1,6 +1,7 @@
 package projectops
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -395,7 +396,7 @@ func (p *PlacementService) readPlacementSnapshotWithCapacity(ctx context.Context
 		if err != nil {
 			continue
 		}
-		requirement := providercapacity.Requirement{Role: identity.Role, Backend: identity.BackendKind, Model: identity.RequestedModel.Value}
+		requirement := providercapacity.Requirement{Role: identity.Role, Backend: cmp.Or(identity.BackendID, identity.BackendKind), Model: cmp.Or(identity.RequestedModel.Value, "provider_default")}
 		for _, candidate := range overrides {
 			if candidate.WorkItemID == issue.WorkItemID && candidate.Revision == issue.Revision {
 				requirement = candidate.Requirement
@@ -609,7 +610,7 @@ func (p *PlacementService) ClaimPlacementAllowed(ctx context.Context, r tenantst
 		if err != nil {
 			return false, "Configured provider requirement is unavailable", nil
 		}
-		requirement := providercapacity.Requirement{Role: identity.Role, Backend: identity.BackendKind, Model: identity.RequestedModel.Value}
+		requirement := providercapacity.Requirement{Role: identity.Role, Backend: cmp.Or(identity.BackendID, identity.BackendKind), Model: cmp.Or(identity.RequestedModel.Value, "provider_default")}
 		for _, candidate := range overrides {
 			if candidate.WorkItemID == plan.Item.NativeID && int64(candidate.Revision) == plan.Item.Revision {
 				requirement = candidate.Requirement

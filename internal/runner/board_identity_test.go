@@ -337,4 +337,36 @@ func TestBoardIdentityDispatchParity(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("hub preview resolves stage backend without local backend list", func(t *testing.T) {
+		t.Parallel()
+		for _, tt := range []struct {
+			name, stageBackend, stageModel, wantID, wantKind string
+		}{
+			{name: "claude stage backend", stageBackend: "claude", stageModel: "claude-sonnet-4-6", wantID: "claude", wantKind: config.AgentBackendClaudeCode},
+			{name: "antigravity stage backend", stageBackend: "antigravity", stageModel: "gemini-4-neon-medium", wantID: "antigravity", wantKind: config.AgentBackendAntigravity},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				t.Parallel()
+				cfg := config.Default()
+				cfg.Agents.ModelSelection = config.ModelSelection{
+					Enabled: new(true),
+					Stages: map[string]config.ModelSelectionStage{
+						RoleCode: {Backend: new(tt.stageBackend), Model: new(tt.stageModel)},
+					},
+				}
+				resolver, err := NewBoardIdentityResolver(cfg, selector.Context{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, err := resolver.Identity(connector.Issue{State: "Todo"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got.BackendID != tt.wantID || got.BackendKind != tt.wantKind || got.Model() != tt.stageModel {
+					t.Fatalf("identity = %+v, want %s (%s) / %s", got, tt.wantID, tt.wantKind, tt.stageModel)
+				}
+			})
+		}
+	})
 }
