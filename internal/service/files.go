@@ -50,43 +50,101 @@ func writeDefinition(definition Definition) error {
 }
 
 func ensureRegularServiceLog(path string) error {
-	dir := filepath.Dir(path)
-	dirBefore, err := ensureRegularLogDir(dir)
+	file, err := OpenRegularServiceLog(path)
 	if err != nil {
 		return err
 	}
-	before, err := os.Lstat(path)
+	if err := file.Close(); err != nil {
+		return fmt.Errorf("close service log: %w", err)
+	}
+	return nil
+}
+
+func OpenRegularServiceLog(path string) (*os.File, error) {
+	return openRegularServiceLogWithHooks(path, nil, nil)
+}
+
+func openRegularServiceLogWithHooks(path string, beforeOpenRoot, beforeOpenFile func()) (retFile *os.File, retErr error) {
+	dir := filepath.Dir(path)
+	base := filepath.Base(path)
+	dirBefore, err := ensureRegularLogDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	if beforeOpenRoot != nil {
+		beforeOpenRoot()
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, fmt.Errorf("open service log directory: %w", err)
+	}
+	defer func() {
+		if closeErr := root.Close(); closeErr != nil {
+			if retFile != nil {
+				closeErr = errors.Join(closeErr, retFile.Close())
+				retFile = nil
+			}
+			retErr = errors.Join(retErr, closeErr)
+		}
+	}()
+	openedDir, statErr := root.Stat(".")
+	afterDir, lstatErr := os.Lstat(dir)
+	if err := errors.Join(statErr, lstatErr); err != nil {
+		return nil, fmt.Errorf("verify service log directory: %w", err)
+	}
+	if !openedDir.IsDir() || !afterDir.IsDir() || !os.SameFile(dirBefore, openedDir) || !os.SameFile(openedDir, afterDir) {
+		return nil, fmt.Errorf("create service log directory: %s changed during open", filepath.Base(dir))
+	}
+	before, err := root.Lstat(base)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("inspect service log: %w", err)
+		return nil, fmt.Errorf("inspect service log: %w", err)
 	}
 	if before != nil && !before.Mode().IsRegular() {
-		return fmt.Errorf("create service log: %s is not a regular file", filepath.Base(path))
+		return nil, fmt.Errorf("create service log: %s is not a regular file", base)
 	}
-	if before != nil && !SingleLinkFileInfo(before) {
-		return fmt.Errorf("create service log: %s has multiple links", filepath.Base(path))
+	if before != nil && !SingleLinkInRoot(root, base, before) {
+		return nil, fmt.Errorf("create service log: %s has multiple links", base)
 	}
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
-	if err != nil {
-		return fmt.Errorf("create service log: %w", err)
+	if beforeOpenFile != nil {
+		beforeOpenFile()
+	}
+	if !sameRegularLogDir(dir, dirBefore) {
+		return nil, fmt.Errorf("create service log directory: %s changed during open", filepath.Base(dir))
+	}
+	var file *os.File
+	if before == nil {
+		file, err = root.OpenFile(base, os.O_WRONLY|os.O_CREATE|os.O_EXCL|os.O_APPEND, 0o600)
+		if err != nil {
+			return nil, fmt.Errorf("create service log: %w", err)
+		}
+	} else {
+		file, err = root.OpenFile(base, os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			return nil, fmt.Errorf("open service log: %w", err)
+		}
 	}
 	opened, statErr := file.Stat()
 	singleLink := statErr == nil && SingleLinkFile(file, opened)
-	after, lstatErr := os.Lstat(path)
+	after, lstatErr := root.Lstat(base)
 	dirAfter, dirLstatErr := os.Lstat(dir)
-	closeErr := file.Close()
-	if err := errors.Join(statErr, lstatErr, dirLstatErr, closeErr); err != nil {
-		return fmt.Errorf("verify service log: %w", err)
+	if err := errors.Join(statErr, lstatErr, dirLstatErr); err != nil {
+		return nil, errors.Join(fmt.Errorf("verify service log: %w", err), file.Close())
 	}
 	if !dirAfter.IsDir() || !os.SameFile(dirBefore, dirAfter) {
-		return fmt.Errorf("create service log directory: %s changed during open", filepath.Base(dir))
+		return nil, errors.Join(fmt.Errorf("create service log directory: %s changed during open", filepath.Base(dir)), file.Close())
 	}
 	if !opened.Mode().IsRegular() || !after.Mode().IsRegular() || !os.SameFile(opened, after) || (before != nil && !os.SameFile(before, opened)) {
-		return fmt.Errorf("create service log: %s changed during open", filepath.Base(path))
+		return nil, errors.Join(fmt.Errorf("create service log: %s changed during open", base), file.Close())
 	}
 	if !singleLink || !SingleLinkFileInfo(after) {
-		return fmt.Errorf("create service log: %s has multiple links", filepath.Base(path))
+		return nil, errors.Join(fmt.Errorf("create service log: %s has multiple links", base), file.Close())
 	}
-	return nil
+	return file, nil
+}
+
+func sameRegularLogDir(dir string, expected os.FileInfo) bool {
+	info, err := os.Lstat(dir)
+	return err == nil && info.IsDir() && os.SameFile(expected, info)
 }
 
 func ensureRegularLogDir(dir string) (os.FileInfo, error) {
