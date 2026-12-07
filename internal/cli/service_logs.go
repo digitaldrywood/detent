@@ -583,6 +583,9 @@ func (log *serviceLog) trimOversizedLogBackupsInRoot(
 		if !sameOwnedRegularFileInRoot(dir, dirInfo, dirRoot, base, streamInfo) {
 			return errors.Join(trimErr, log.close())
 		}
+		if probed := log.probedSlotInfo(candidate.index); probed != nil && !os.SameFile(probed, candidate.info) {
+			return errors.Join(trimErr, log.close())
+		}
 		name := rotatedLogPath(base, candidate.index)
 		if log.onBackupProbe != nil {
 			log.onBackupProbe(name)

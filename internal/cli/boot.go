@@ -841,6 +841,11 @@ func (w *rotatingLogWriter) Close() error {
 }
 
 func (w *rotatingLogWriter) rotateLocked() error {
+	if w.cfg.MaxBackups > 0 {
+		if err := verifyRegularLogBackups(w.path, w.cfg.MaxBackups); err != nil {
+			return err
+		}
+	}
 	if w.file != nil {
 		if err := w.file.Close(); err != nil {
 			return err
@@ -848,6 +853,10 @@ func (w *rotatingLogWriter) rotateLocked() error {
 		w.file = nil
 	}
 	if err := rotateLogFiles(w.path, w.cfg.MaxBackups); err != nil {
+		if file, size, reopenErr := openRotatingLogFile(w.path); reopenErr == nil {
+			w.file = file
+			w.size = size
+		}
 		return err
 	}
 	file, size, err := openRotatingLogFile(w.path)

@@ -2172,4 +2172,145 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 		}
 		assertServiceLogText(t, errPath, "post-restart")
 	})
+
+	t.Run("dense oversized replacement preserves bytes and identity", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		configPath := filepath.Join(root, "global.yaml")
+		_, errPath := service.LogPaths(service.Config{ConfigPath: configPath})
+		stream := openServiceLogFixture(t, errPath)
+		defer stream.Close()
+
+		const maxBackups = 2*serviceLogExcessBackupPassLimit + 1
+		for i := 1; i <= maxBackups; i++ {
+			if err := os.WriteFile(rotatedLogPath(errPath, i), []byte(fmt.Sprintf("slot-%03d", i)), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		activeBody := strings.Repeat("a", 32) + "ACTIVE-DENSE-016"
+		if _, err := stream.WriteString(activeBody); err != nil {
+			t.Fatal(err)
+		}
+
+		base := filepath.Base(errPath)
+		pass1Scanned := map[int]bool{}
+		probeCount := 0
+		log := serviceLog{
+			path:   errPath,
+			stream: stream,
+			onBackupProbe: func(name string) {
+				probeCount++
+				if probeCount <= serviceLogExcessBackupPassLimit {
+					if idx, ok := parseRotatedLogIndex(base, name); ok {
+						pass1Scanned[idx] = true
+					}
+				}
+			},
+		}
+		defer func() {
+			if err := log.close(); err != nil {
+				t.Fatalf("close serviceLog: %v", err)
+			}
+		}()
+
+		rotation := logRotation{MaxSizeBytes: 16, MaxBackups: maxBackups}
+		if err := log.retain(rotation); err != nil {
+			t.Fatalf("pass 1 retain() error = %v", err)
+		}
+		assertServiceLogText(t, errPath, activeBody)
+		if len(log.rotateProbedSlots) != serviceLogExcessBackupPassLimit {
+			t.Fatalf("probed slots after pass 1 = %d, want %d", len(log.rotateProbedSlots), serviceLogExcessBackupPassLimit)
+		}
+
+		replaceSlot := 1
+		for idx := 1; idx <= serviceLogExcessBackupPassLimit; idx++ {
+			if !pass1Scanned[idx] {
+				replaceSlot = idx
+				break
+			}
+		}
+		targetSlot := rotatedLogPath(errPath, replaceSlot)
+		targetBase := filepath.Base(targetSlot)
+		renamed := filepath.Join(filepath.Dir(errPath), "renamed-oversized-slot.log")
+		originalBody := fmt.Sprintf("slot-%03d", replaceSlot)
+		replacementBody := strings.Repeat("R", 32) + "-KEEP-FULL-BYTES"
+		if err := os.Rename(targetSlot, renamed); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(targetSlot, []byte(replacementBody), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		replacementInfo, err := os.Lstat(targetSlot)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		seenInScan := false
+		log.onBackupProbe = func(name string) {
+			if name == targetBase {
+				seenInScan = true
+			}
+		}
+		for pass := 2; pass <= 4 && !seenInScan; pass++ {
+			if err := log.retain(rotation); err != nil {
+				t.Fatalf("pass %d retain() error = %v", pass, err)
+			}
+		}
+		if !seenInScan {
+			t.Fatalf("expected directory scan to observe replaced slot %s", targetBase)
+		}
+
+		assertServiceLogText(t, targetSlot, replacementBody)
+		gotInfo, err := os.Lstat(targetSlot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !os.SameFile(gotInfo, replacementInfo) {
+			t.Fatalf("replaced slot %s identity changed after maintenance pass", targetBase)
+		}
+		assertServiceLogText(t, renamed, originalBody)
+		assertServiceLogText(t, errPath, activeBody)
+	})
+}
+
+func TestRotatingLogWriterRemainsUsableAfterSymlinkBackupRefusal(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "detent.log")
+	foreign := filepath.Join(t.TempDir(), "foreign.txt")
+	if err := os.WriteFile(foreign, []byte("untouched"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	writer, err := newRotatingLogWriter(path, logRotation{MaxSizeBytes: 8, MaxBackups: 2})
+	if err != nil {
+		t.Fatalf("newRotatingLogWriter() error = %v", err)
+	}
+	defer func() {
+		if closeErr := writer.Close(); closeErr != nil {
+			t.Errorf("writer.Close() error = %v", closeErr)
+		}
+	}()
+
+	if _, err := writer.Write([]byte("first123")); err != nil {
+		t.Fatalf("initial Write() error = %v", err)
+	}
+	symlinkBackup := rotatedLogPath(path, 1)
+	if err := os.Symlink(foreign, symlinkBackup); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.Write([]byte("second12")); err == nil {
+		t.Fatal("Write() with symlink backup succeeded, want error")
+	}
+	assertServiceLogText(t, foreign, "untouched")
+	assertServiceLogText(t, path, "first123")
+
+	if err := os.Remove(symlinkBackup); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.Write([]byte("second12")); err != nil {
+		t.Fatalf("Write() after clearing symlink backup error = %v", err)
+	}
+	assertServiceLogText(t, symlinkBackup, "first123")
+	assertServiceLogText(t, path, "second12")
 }
