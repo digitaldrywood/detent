@@ -199,15 +199,6 @@ type resumedExecutionWorkspace struct {
 	afterRun          bool
 	prepared          bool
 	beforePreparation func()
-	afterVerification func()
-}
-
-func (w *resumedExecutionWorkspace) VerifyReworkRecovery(ctx context.Context, info workspace.Info, issue workspace.Issue, head, digest string, observed workspace.RecoveryState) (bool, error) {
-	verified, err := w.LocalGit.VerifyReworkRecovery(ctx, info, issue, head, digest, observed)
-	if w.afterVerification != nil {
-		w.afterVerification()
-	}
-	return verified, err
 }
 
 func (w *resumedExecutionWorkspace) PrepareRework(ctx context.Context, info workspace.Info, issue workspace.Issue, opts workspace.MergePrepareOptions, validate func(context.Context) error) (workspace.MergePrepareResult, error) {
@@ -372,10 +363,6 @@ func TestNativeRetryResumesPersistedSessionAfterRunnerRestart(t *testing.T) {
 		{name: "legacy effort resumes with matching persisted session", status: "failed", gitRef: true, priorEffort: "low", legacyEffort: true, configuredEffort: "low"},
 		{name: "cancelled retry preserves divergent tracked and untracked work", status: "cancelled", gitRef: true, dirty: true},
 		{name: "failed retry preserves divergent tracked and untracked work", status: "failed", gitRef: true, dirty: true},
-		{name: "cancelled retry rebases current Change", status: "cancelled", gitRef: true, rebase: true},
-		{name: "failed retry rebases current Change", status: "failed", rebase: true, recoveryReason: "verified_hub_source"},
-		{name: "rework conflict reaches fresh agent", status: "failed", rebase: true, conflict: true, recoveryReason: "verified_hub_source"},
-		{name: "cached rework conflict reaches fresh agent", status: "failed", rebase: true, conflict: true, cachedResolution: true, recoveryReason: "verified_hub_source"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -563,7 +550,7 @@ func TestNativeRetryResumesPersistedSessionAfterRunnerRestart(t *testing.T) {
 			if test.conversationEffort != "" {
 				wantEffort = test.conversationEffort
 			}
-			if !errors.Is(err, providerErr) || agent.calls != 1 || agent.request.Resume != wantResume || agent.verifiedResume != resume || agent.request.Model != wantModel || agent.request.ReasoningEffort != wantEffort {
+			if !errors.Is(err, providerErr) || agent.calls != 1 || agent.request.Resume != wantResume || agent.verifiedResume != wantResume || agent.request.Model != wantModel || agent.request.ReasoningEffort != wantEffort {
 				t.Fatalf("restart lost persisted provider session: error=%v calls=%d model=%q effort=%q resume=%+v verified=%+v", err, agent.calls, agent.request.Model, agent.request.ReasoningEffort, agent.request.Resume, agent.verifiedResume)
 			}
 			wantIdentity := tracker.NativeExecutionIdentity{Role: role, Backend: "codex", Model: wantModel, ReasoningEffort: wantEffort}
@@ -882,9 +869,6 @@ func TestNativeInterruptedCodeRecoversPersistedSession(t *testing.T) {
 			execution := &testExecution{recovery: tracker.NativeRecovery{Lease: tracker.NativeLease{MachineID: "host", PolicyID: approved.ID}, Attempts: []tracker.NativeAttempt{{Status: "interrupted", NativeRunData: tracker.NativeRunData{AttemptID: "attempt_previous", MachineID: "host", PolicyID: approved.ID, Identity: &nativeIdentity, Runtime: &tracker.NativeRuntimeObservation{Identity: identity}}, Checkpoint: &sourceCheckpoint}}}}
 			if test.edit != nil {
 				test.edit(execution, agent)
-			}
-			if test.revokeAfterVerification {
-				backend.afterVerification = func() { execution.validateErr = ErrExecutionAuthorityUnavailable }
 			}
 			if test.foreign == "digest" {
 				contents = []byte("foreign source\n")
@@ -1340,51 +1324,6 @@ func TestNativeStartupRecoveryTracksActualProviderTurn(t *testing.T) {
 			// Approved hold redesign Step 4: prior activity alone is not a recovery hold.
 			if !errors.Is(secondErr, overload) || agent.calls != 2 || first.checkpoint.Resume != "fresh_checkout" {
 				t.Fatalf("verified source did not retry: calls=%d checkpoint=%+v error=%v", agent.calls, first.checkpoint, secondErr)
-			}
-		})
-	}
-}
-
-func TestNativeReworkRefusesSourceLostDuringValidation(t *testing.T) {
-	t.Parallel()
-	for _, test := range []struct {
-		name string
-		lose func(*tracker.NativeRecovery)
-	}{
-		{"attempt removed", func(r *tracker.NativeRecovery) { r.Attempts = nil }},
-		{"declared attempt unavailable", func(r *tracker.NativeRecovery) { r.SourceAttemptID = "missing" }},
-		{"checkpoint removed", func(r *tracker.NativeRecovery) { r.Attempts[0].Checkpoint = nil }},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			identity := tracker.NativeExecutionIdentity{Role: "rework", Backend: "codex", Model: "test"}
-			execution := &testExecution{recovery: tracker.NativeRecovery{
-				Lease: tracker.NativeLease{MachineID: "owner", PolicyID: "policy"},
-				Attempts: []tracker.NativeAttempt{{
-					NativeRunData: tracker.NativeRunData{AttemptID: "source", MachineID: "owner", PolicyID: "policy", Identity: &identity},
-					Checkpoint:    &tracker.NativeCheckpoint{Resume: "resume_session", WorktreeState: "unpushed", HeadSHA: "recorded-head", WorkspaceDigest: "recorded-digest", ExternalEffect: "none", EffectState: "none"},
-				}},
-			}}
-			local := workspace.RecoveryState{HeadSHA: "published-head", WorkspaceFingerprint: "published-digest"}
-			if _, reason := nativeRecoveryAction(execution.recovery, &local, false, store.AgentResumeState{}, identity, false, nil, "", ""); reason != "local_checkpoint_changed" {
-				t.Fatalf("fixture did not require rework verification: %s", reason)
-			}
-			validated := false
-			execution.onValidate = func() {
-				validated = true
-				test.lose(&execution.recovery)
-			}
-			verified := false
-			source := &resumedExecutionWorkspace{afterVerification: func() { verified = true }}
-			r := &Runner{}
-			state, err := r.nativeResume(t.Context(), &RunRequest{Execution: execution}, nil, AgentProcessRequest{}, &local, store.AgentResumeState{}, identity, true, source, workspace.Info{}, workspace.Issue{NativeRework: true})
-			if !errors.Is(err, ErrNativeRecoveryRequired) {
-				t.Fatalf("missing refreshed source was not refused: %v", err)
-			}
-			if !validated || verified || execution.started || execution.checkpoint != nil || state != (store.AgentResumeState{}) {
-				t.Fatalf("missing source changed execution: validated=%t verified=%t started=%t checkpoint=%+v state=%+v", validated, verified, execution.started, execution.checkpoint, state)
-			}
-			if local.HeadSHA != "published-head" || local.WorkspaceFingerprint != "published-digest" {
-				t.Fatalf("missing source changed local recovery state: %+v", local)
 			}
 		})
 	}

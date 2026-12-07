@@ -6,11 +6,9 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"regexp"
 	"strings"
 	"time"
 
-	"github.com/digitaldrywood/detent/internal/workspace/checkpoint"
 	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
 )
 
@@ -107,37 +105,6 @@ func (l *LocalGit) verifyLocalCheckpoint(ctx context.Context, info Info, issue I
 	return nil
 }
 
-func (l *LocalGit) bindCheckpointBranch(issue Issue, info Info, checkpoint *CheckpointRef) error {
-	if checkpoint.Transaction == nil {
-		return nil
-	}
-	if !issue.NativeRework || !ownsCheckpointRef(issue, checkpoint.Ref) {
-		return fmt.Errorf("%w: checkpoint belongs to another rework branch", ErrCheckpointUnsafe)
-	}
-	if checkpoint.Transaction.Branch != info.Branch {
-		pattern := `^detent/[a-z0-9_.-]+-` + regexp.QuoteMeta(strings.ToLower(SafeKey(issue.Identifier))) + `-[a-f0-9]{12}$`
-		source := issue
-		source.AttemptWorkspace = issue.RecoveryAttemptWorkspace
-		sourceInfo, err := l.infoForIssue(source)
-		if err != nil {
-			return err
-		}
-		legacy := nativeProjectID(issue) != "" && regexp.MustCompile(pattern).MatchString(checkpoint.Transaction.Branch)
-		if issue.AttemptWorkspace.Key() != "" && info.PublicationBranch != "" {
-			legacy = info.PublicationBranch == checkpoint.Transaction.Branch
-		}
-		canonical := source.AttemptWorkspace.Key() != "" && sourceInfo.Branch == checkpoint.Transaction.Branch
-		if !l.autoBranch || issue.WorkspaceSession || issue.Landing != nil ||
-			issue.AttemptWorkspace.Key() == "" && strings.TrimSpace(issue.BranchName) != "" || !legacy && !canonical {
-			return fmt.Errorf("%w: checkpoint belongs to another rework branch", ErrCheckpointUnsafe)
-		}
-	}
-	transaction := *checkpoint.Transaction
-	transaction.Branch = info.Branch
-	checkpoint.Transaction = &transaction
-	return nil
-}
-
 func (l *LocalGit) fetchCheckpointRef(ctx context.Context, ref *CheckpointRef) error {
 	if !validLandingHead(ref.CommitSHA) || !validLandingHead(ref.TreeSHA) || !strings.HasPrefix(ref.Ref, CheckpointRefPrefix) {
 		return errors.New("checkpoint reference is incomplete")
@@ -152,13 +119,7 @@ func (l *LocalGit) fetchCheckpointRef(ctx context.Context, ref *CheckpointRef) e
 		return err
 	}
 	if strings.TrimSpace(kind) == "blob" {
-		transaction, err := checkpoint.ReadTransaction(ctx, checkpointRefGit(l.sourceRoot), ref)
-		if err != nil {
-			return err
-		}
-		ref.Transaction = transaction
-		ref.HeadSHA, ref.BaseSHA = transaction.Head, transaction.Onto
-		return nil
+		return fmt.Errorf("%w: legacy paused-rebase checkpoints are no longer supported", ErrCheckpointUnsafe)
 	}
 	tree, err := l.runGit(ctx, "rev-parse", ref.CommitSHA+"^{tree}")
 	if err != nil || strings.TrimSpace(tree) != ref.TreeSHA {

@@ -1538,7 +1538,7 @@ func buildRunPrompt(workflow config.Workflow, req *RunRequest, mode string, prom
 
 func appendReworkPreparation(prompt string, preparation workspace.MergePrepareResult) string {
 	if preparation.Status != "" {
-		prompt += "\n\nThe runner owns native rebase preparation and finalization. Resolve source conflicts in this worktree and stage the resolved files with git add. Do not run rebase, rebase --continue, branch/ref updates, or signing workarounds. During a paused rebase, leave the resolved index for the runner to finalize; leave additional changes staged for the runner when no rebase is paused.\n" + preparation.Message
+		prompt += "\n\nThe target base has been fetched into this worktree. You may run normal git rebase, git merge, git rebase --continue/--abort, and git commit on this disposable attempt branch to integrate the target base and resolve conflicts.\n" + preparation.Message
 	}
 	return prompt
 }

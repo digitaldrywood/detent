@@ -69,7 +69,6 @@ func TestLocalGitNativeWorkDisablesTrackedHooks(t *testing.T) {
 		{name: "working OpenPGP", signed: true, gpg: "working"},
 		{name: "OpenPGP unavailable after startup finalization", signed: true, gpg: "warm", signerLost: true},
 		{name: "OpenPGP unavailable after startup checkpoint", signed: true, gpg: "warm", signerLost: true, lossAt: "checkpoint"},
-		{name: "OpenPGP unavailable after startup paused rework", signed: true, rework: true, paused: true, gpg: "warm", signerLost: true},
 		{name: "required signing refuses unsigned landing", signed: true, gpg: "warm", signerLost: true, requireSigned: true},
 		{name: "index storage failure retains signed policy", signed: true, gpg: "working", indexLocked: true},
 		{name: "working OpenPGP uppercase boolean", signed: true, gpg: "working", gpgsign: "TRUE"},
@@ -77,9 +76,6 @@ func TestLocalGitNativeWorkDisablesTrackedHooks(t *testing.T) {
 		{name: "unusable OpenPGP key", gpg: "missing"},
 		{name: "locked OpenPGP key never prompts", gpg: "locked"},
 		{name: "unresponsive signer is bounded", gpg: "stalled"},
-		{name: "signed paused Rework", signed: true, rework: true, gpg: "working", paused: true},
-		{name: "unusable key paused Rework", rework: true, gpg: "missing", paused: true},
-		{name: "no identity paused Rework", rework: true, noIdentity: true, paused: true},
 		{name: "signed merge landing", signed: true, gpg: "working", landingMethod: "merge"},
 		{name: "signed replay landing", signed: true, gpg: "working", landingMethod: "rebase"},
 	} {
