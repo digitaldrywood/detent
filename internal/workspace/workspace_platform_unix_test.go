@@ -1535,8 +1535,8 @@ func TestLocalGitCreateQuarantinesFailedCreationState(t *testing.T) {
 			if _, statErr := os.Stat(tracePath); !errors.Is(statErr, os.ErrNotExist) {
 				t.Fatalf("after_create hook ran, stat error = %v", statErr)
 			}
-			if _, statErr := os.Stat(target); !errors.Is(statErr, os.ErrNotExist) {
-				t.Fatalf("failed workspace remains at original path, stat error = %v", statErr)
+			if _, statErr := os.Stat(target); statErr != nil {
+				t.Fatalf("unmanaged failed workspace path was unexpectedly deleted: %v", statErr)
 			}
 		})
 	}

@@ -157,7 +157,7 @@ func TestLocalGitCleanupRecordedLanding(t *testing.T) {
 			runGit(t, source, "push", "origin", "main")
 			runGit(t, source, "push", "origin", "--delete", info.Branch)
 			if tt.method == "squash" {
-				count, err := retainedGitCommitCount(t.Context(), info.Path, "HEAD")
+				count, err := retainedGitCommitCount(t.Context(), info.Path, "HEAD", info.PublishBranch())
 				if err != nil || count == 0 {
 					t.Fatalf("original head should fail live branch proof: count %d, %v", count, err)
 				}
@@ -291,7 +291,7 @@ func TestLocalGitPreservesRevokedWorkAcrossCleanupAndRestart(t *testing.T) {
 
 func TestLocalGitPreservationVerifiesWorkEvidence(t *testing.T) {
 	t.Parallel()
-	for _, kind := range []string{"clean base", "dirty", "local commit", "pushed commit", "base branch pushed"} {
+	for _, kind := range []string{"clean base", "dirty", "local commit", "pushed commit", "base branch pushed", "remote branch deleted"} {
 		t.Run(kind, func(t *testing.T) {
 			t.Parallel()
 			source := initSourceRepo(t)
