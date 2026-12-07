@@ -131,10 +131,10 @@ func TestHostedFleetSprites(t *testing.T) {
 func TestHostedFleetSpriteOrganizationSelection(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct {
-		name         string
-		managedOrg   string
-		secondOrg    string
-		wantOrg      string
+		name       string
+		managedOrg string
+		secondOrg  string
+		wantOrg    string
 	}{
 		{name: "managed member prefers stored provider organization over conflicting project tokens", managedOrg: "managed-org", secondOrg: "other-org", wantOrg: "managed-org"},
 		{name: "online unmanaged Sprite omits organization when visible project tokens disagree", secondOrg: "other-org", wantOrg: ""},
