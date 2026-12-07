@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -19,11 +20,13 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/antigravity"
 	"github.com/digitaldrywood/detent/internal/codex"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
+	"github.com/digitaldrywood/detent/internal/piagent"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/telemetry"
@@ -492,6 +495,159 @@ func TestProviderUsagePoller(t *testing.T) {
 			cancel()
 			<-done
 		})
+	})
+
+	t.Run("two-provider pi without pinned provider polls on startup and refresh without borrowing labels", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		authJSON := `{"openai":{"type":"api_key","key":"sk-test"},"anthropic":{"type":"oauth","access":"tok","email":"pi@example.com"}}`
+		if err := os.WriteFile(filepath.Join(dir, "auth.json"), []byte(authJSON), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg := globalconfig.Config{
+			Global: globalconfig.Settings{
+				MaxConcurrentAgents: 2,
+				Agents: workflowconfig.Agents{
+					Backends: []workflowconfig.AgentBackend{
+						{ID: "pi", Kind: workflowconfig.AgentBackendPiAgent},
+					},
+				},
+			},
+		}
+		usage := &runner.ProviderUsage{}
+		var piCalls atomic.Int32
+		current := time.Date(2026, time.December, 7, 19, 0, 0, 0, time.UTC)
+		poller := providerUsagePoller{
+			configuration: func() globalconfig.Config { return cfg },
+			usage:         usage,
+			timeout:       5 * time.Second,
+			now:           func() time.Time { return current },
+			logger:        slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)),
+			buildBackend: func(backend workflowconfig.AgentBackend) (runner.AgentBackend, error) {
+				if backend.ID != "pi" {
+					return fakePollerNoopBackend{}, nil
+				}
+				return piagent.NewAgentBackend(piagent.Options{
+					BackendID: backend.ID,
+					Provider:  backend.Provider,
+					AuthDir:   dir,
+					CommandFactory: func(ctx context.Context, _ []string) *exec.Cmd {
+						piCalls.Add(1)
+						return exec.CommandContext(ctx, "sh", "-c", "printf 'pi 1.0.0\n'")
+					},
+				})
+			},
+		}
+
+		poller.pollOnce(t.Context())
+		if got := piCalls.Load(); got != 1 {
+			t.Fatalf("startup piCalls = %d, want 1", got)
+		}
+		snap := usage.Snapshot("pi")
+		if snap.Availability != "unknown" || !snap.StatusObservedAt.Equal(current) || snap.AccountLabel != "" || snap.Billing != "unknown" {
+			t.Fatalf("startup pi snapshot = %+v, want unknown at %v with empty label", snap, current)
+		}
+
+		source := runnerProviderReportsWithProbes(t.Context(), func() globalconfig.Config { return cfg }, "example-runner", func() time.Time { return current }, providerReportProbes{
+			models: func(_ context.Context, _ workflowconfig.AgentBackend) ([]runner.AgentModel, error) {
+				return []runner.AgentModel{{ID: "pi-model", Model: "pi-model"}}, nil
+			},
+		}, usage)
+		reports, err := source()
+		if err != nil {
+			t.Fatalf("startup source() err = %v", err)
+		}
+		gotReport := findReportByBackend(t, reports, "pi")
+		if gotReport.Availability != "unknown" || gotReport.AccountLabel != "" || gotReport.Billing != "unknown" {
+			t.Fatalf("startup pi report = %+v, want unknown with empty label", gotReport)
+		}
+
+		refreshAt := current.Add(57 * time.Minute)
+		current = refreshAt
+		poller.pollOnce(t.Context())
+		if got := piCalls.Load(); got != 2 {
+			t.Fatalf("refresh piCalls = %d, want 2", got)
+		}
+		snap = usage.Snapshot("pi")
+		if snap.Availability != "unknown" || !snap.StatusObservedAt.Equal(refreshAt) || snap.AccountLabel != "" || snap.Billing != "unknown" {
+			t.Fatalf("refresh pi snapshot = %+v, want unknown at %v with empty label", snap, refreshAt)
+		}
+	})
+
+	t.Run("antigravity small positive balance stays available while zero balance reports exhausted through heartbeat", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		smallBalancePath := filepath.Join(dir, "small-balance.json")
+		zeroBalancePath := filepath.Join(dir, "zero-balance.json")
+		smallReset := time.Date(2026, time.December, 7, 23, 0, 0, 0, time.UTC)
+		zeroReset := time.Date(2026, time.December, 8, 1, 0, 0, 0, time.UTC)
+		if err := os.WriteFile(smallBalancePath, []byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.004,"reset_time":"2026-12-07T23:00:00Z"},{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.5,"reset_time":"2026-12-12T21:51:29Z"}]}]}}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(zeroBalancePath, []byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0,"reset_time":"2026-12-08T01:00:00Z"},{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.5,"reset_time":"2026-12-12T21:51:29Z"}]}]}}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg := globalconfig.Config{
+			Global: globalconfig.Settings{
+				MaxConcurrentAgents: 2,
+				Agents: workflowconfig.Agents{
+					Backends: []workflowconfig.AgentBackend{
+						{ID: "antigravity", Kind: workflowconfig.AgentBackendAntigravity},
+					},
+				},
+			},
+		}
+		usage := &runner.ProviderUsage{}
+		current := time.Date(2026, time.December, 7, 19, 0, 0, 0, time.UTC)
+		var callCount atomic.Int32
+		poller := providerUsagePoller{
+			configuration: func() globalconfig.Config { return cfg },
+			usage:         usage,
+			timeout:       5 * time.Second,
+			now:           func() time.Time { return current },
+			logger:        slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)),
+			buildBackend: func(backend workflowconfig.AgentBackend) (runner.AgentBackend, error) {
+				if backend.ID != "antigravity" {
+					return fakePollerNoopBackend{}, nil
+				}
+				return antigravity.NewAgentBackend(antigravity.Options{
+					BackendID: backend.ID,
+					Now:       func() time.Time { return current },
+					CommandFactory: func(ctx context.Context, _ []string) *exec.Cmd {
+						if callCount.Add(1) == 1 {
+							return exec.CommandContext(ctx, "cat", smallBalancePath)
+						}
+						return exec.CommandContext(ctx, "cat", zeroBalancePath)
+					},
+				})
+			},
+		}
+		source := runnerProviderReportsWithProbes(t.Context(), func() globalconfig.Config { return cfg }, "example-runner", func() time.Time { return current }, providerReportProbes{
+			models: func(_ context.Context, _ workflowconfig.AgentBackend) ([]runner.AgentModel, error) {
+				return []runner.AgentModel{{ID: "gemini-model", Model: "gemini-model"}}, nil
+			},
+		}, usage)
+
+		poller.pollOnce(t.Context())
+		reports, err := source()
+		if err != nil {
+			t.Fatalf("small balance source() err = %v", err)
+		}
+		got := findReportByBackend(t, reports, "antigravity")
+		if got.Availability != "available" || !got.ResetAt.IsZero() || firstPercent(got.UsageWindows) != 100 {
+			t.Fatalf("small positive balance report = %+v (reset=%v), want available with rounded 100%% and zero ResetAt (bucket reset %v)", got, got.ResetAt, smallReset)
+		}
+
+		current = current.Add(time.Hour)
+		poller.pollOnce(t.Context())
+		reports, err = source()
+		if err != nil {
+			t.Fatalf("zero balance source() err = %v", err)
+		}
+		got = findReportByBackend(t, reports, "antigravity")
+		if got.Availability != "exhausted" || !got.ResetAt.Equal(zeroReset) || firstPercent(got.UsageWindows) != 100 {
+			t.Fatalf("zero balance report = %+v, want exhausted with ResetAt=%v and 100%%", got, zeroReset)
+		}
 	})
 
 	t.Run("provider rpc error logs safe classification without leaking response body secrets", func(t *testing.T) {

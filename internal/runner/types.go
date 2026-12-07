@@ -277,9 +277,10 @@ type AgentBillingProvider interface {
 }
 
 type AgentAccountInfo struct {
-	Billing      string
-	AccountLabel string
-	AccountKnown bool
+	Billing       string
+	AccountLabel  string
+	AccountKnown  bool
+	Authenticated bool
 }
 
 type AgentAccountProvider interface {

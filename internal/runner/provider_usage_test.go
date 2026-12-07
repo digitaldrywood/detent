@@ -526,6 +526,78 @@ func TestProviderUsagePollProviderAndAvailabilityPrecedence(t *testing.T) {
 			wantBilling: "unknown",
 		},
 		{
+			name: "antigravity small positive balance rounded to 100 percent stays available",
+			cfg:  config.AgentBackend{ID: "antigravity", Kind: config.AgentBackendAntigravity},
+			backend: capacityReadBackend{
+				account: "agy",
+				read: func(context.Context) (CapacityObservation, error) {
+					return CapacityObservation{
+						Billing: "subscription",
+						Status:  CapacityStatus{Available: true, Exhausted: false, Detail: "Provider usage is diagnostic only"},
+						RateLimits: &telemetry.RateLimits{
+							Primary: &telemetry.RateLimitBucket{
+								WindowKind:  "five_hour",
+								PercentUsed: &p100,
+								Status:      telemetry.RateLimitStatusAvailable,
+								ResetAt:     &resetAt,
+								ObservedAt:  &base,
+							},
+							Secondary: &telemetry.RateLimitBucket{
+								WindowKind:  "weekly",
+								PercentUsed: &p40,
+								Status:      telemetry.RateLimitStatusAvailable,
+								ResetAt:     &resetAt,
+								ObservedAt:  &base,
+							},
+						},
+					}, nil
+				},
+			},
+			wantAvailability:     "available",
+			wantStatusObservedAt: base,
+			wantBilling:          "subscription",
+			wantWindows:          2,
+		},
+		{
+			name: "antigravity zero balance reports exhausted with reset timestamp",
+			cfg:  config.AgentBackend{ID: "antigravity", Kind: config.AgentBackendAntigravity},
+			backend: capacityReadBackend{
+				account: "agy",
+				read: func(context.Context) (CapacityObservation, error) {
+					return CapacityObservation{
+						Billing: "subscription",
+						Status:  CapacityStatus{Available: false, Exhausted: true, Detail: "Provider usage is diagnostic only"},
+						RateLimits: &telemetry.RateLimits{
+							Primary: &telemetry.RateLimitBucket{
+								WindowKind:  "five_hour",
+								PercentUsed: &p100,
+								Status:      telemetry.RateLimitStatusExhausted,
+								ResetAt:     &resetAt,
+								ObservedAt:  &base,
+							},
+						},
+					}, nil
+				},
+			},
+			wantAvailability:     "exhausted",
+			wantResetAt:          resetAt,
+			wantStatusObservedAt: base,
+			wantBilling:          "subscription",
+			wantWindows:          1,
+		},
+		{
+			name: "authenticated multi-provider account with ambiguous attribution records timestamped unknown",
+			cfg:  config.AgentBackend{ID: "pi", Kind: config.AgentBackendPiAgent},
+			backend: accountOnlyBackend{
+				info: func(context.Context, AgentProcessRequest) (AgentAccountInfo, error) {
+					return AgentAccountInfo{Billing: "unknown", AccountKnown: true, Authenticated: true}, nil
+				},
+			},
+			wantAvailability:     "unknown",
+			wantStatusObservedAt: base,
+			wantBilling:          "unknown",
+		},
+		{
 			name: "antigravity diagnostic-only available with no usage group stays unknown",
 			cfg:  config.AgentBackend{ID: "antigravity", Kind: config.AgentBackendAntigravity},
 			backend: capacityReadBackend{

@@ -129,17 +129,25 @@ func parseOpenCodeAuthList(raw []byte, configuredProvider string) (runner.AgentA
 	} else {
 		matched = entries
 	}
-	if len(matched) != 1 {
+	if len(matched) == 0 {
 		return runner.AgentAccountInfo{
 			Billing:      "unknown",
 			AccountKnown: true,
 		}, nil
 	}
+	if len(matched) > 1 {
+		return runner.AgentAccountInfo{
+			Billing:       "unknown",
+			AccountKnown:  true,
+			Authenticated: true,
+		}, nil
+	}
 	selected := matched[0]
 	return runner.AgentAccountInfo{
-		Billing:      openCodeEntryBilling(selected),
-		AccountLabel: selected.accountLabel(),
-		AccountKnown: true,
+		Billing:       openCodeEntryBilling(selected),
+		AccountLabel:  selected.accountLabel(),
+		AccountKnown:  true,
+		Authenticated: true,
 	}, nil
 }
 

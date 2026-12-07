@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/runner"
+	"github.com/digitaldrywood/detent/internal/telemetry"
 )
 
 func TestReadCapacityAndBilling(t *testing.T) {
@@ -132,6 +133,13 @@ func TestReadCapacityAndBilling(t *testing.T) {
 			}
 			if got := obs.RateLimits.Primary; got.WindowKind != "five_hour" || got.PercentUsed == nil || *got.PercentUsed != *tt.want5h {
 				t.Fatalf("Primary = %#v, want five_hour %.0f%%", got, *tt.want5h)
+			}
+			wantPrimaryStatus := telemetry.RateLimitStatusAvailable
+			if tt.wantExhausted {
+				wantPrimaryStatus = telemetry.RateLimitStatusExhausted
+			}
+			if obs.RateLimits.Primary.Status != wantPrimaryStatus {
+				t.Fatalf("Primary.Status = %q, want %q", obs.RateLimits.Primary.Status, wantPrimaryStatus)
 			}
 			if tt.want5hReset.IsZero() {
 				if obs.RateLimits.Primary.ResetAt != nil {

@@ -38,20 +38,22 @@ func (b *AgentBackend) AccountInfo(ctx context.Context, process runner.AgentProc
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	probeCtx, cancel := context.WithTimeout(ctx, accountProbeTimeout)
+	defer cancel()
+	if err := probeCtx.Err(); err != nil {
+		return runner.AgentAccountInfo{Billing: "unknown"}, err
+	}
 	authPath, err := b.resolveAuthPath(process)
 	if err != nil {
 		return runner.AgentAccountInfo{Billing: "unknown", AccountKnown: true}, nil
 	}
-	info, authenticated, err := readPiAuthFile(authPath, b.options.Provider)
+	info, authenticated, err := readPiAuthFile(probeCtx, authPath, b.options.Provider)
 	if err != nil {
 		return runner.AgentAccountInfo{Billing: "unknown"}, err
 	}
 	if !authenticated {
 		return runner.AgentAccountInfo{Billing: "unknown", AccountKnown: true}, nil
 	}
-
-	probeCtx, cancel := context.WithTimeout(ctx, accountProbeTimeout)
-	defer cancel()
 
 	cmd := b.options.CommandFactory(probeCtx, []string{"--version"})
 	if cmd == nil {
@@ -130,8 +132,11 @@ func (e piAuthEntry) accountLabel() string {
 	return ""
 }
 
-func readPiAuthFile(path, configuredProvider string) (runner.AgentAccountInfo, bool, error) {
-	file, err := os.Open(path) // #nosec G304 -- path is resolved from Pi's configured agent directory or HOME.
+func readPiAuthFile(ctx context.Context, path, configuredProvider string) (runner.AgentAccountInfo, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return runner.AgentAccountInfo{Billing: "unknown"}, false, err
+	}
+	file, err := openRegularAuthFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return runner.AgentAccountInfo{Billing: "unknown", AccountKnown: true}, false, nil
@@ -140,6 +145,9 @@ func readPiAuthFile(path, configuredProvider string) (runner.AgentAccountInfo, b
 	}
 	raw, readErr := io.ReadAll(io.LimitReader(file, authFileMaxBytes+1))
 	closeErr := file.Close()
+	if err := ctx.Err(); err != nil {
+		return runner.AgentAccountInfo{Billing: "unknown"}, false, err
+	}
 	if readErr != nil || closeErr != nil {
 		return runner.AgentAccountInfo{Billing: "unknown"}, false, errors.New("pi authentication observation unavailable")
 	}
@@ -172,25 +180,35 @@ func parsePiAuthJSON(raw []byte, configuredProvider string) (runner.AgentAccount
 	if targetProvider != "" {
 		for _, key := range keys {
 			if strings.ToLower(strings.TrimSpace(key)) == targetProvider {
-				matched = append(matched, mapped[key])
+				entry := mapped[key]
+				if entry.billingBasis() != "unknown" {
+					matched = append(matched, entry)
+				}
 			}
 		}
 	} else {
 		for _, key := range keys {
-			matched = append(matched, mapped[key])
+			entry := mapped[key]
+			if entry.billingBasis() != "unknown" {
+				matched = append(matched, entry)
+			}
 		}
 	}
-	if len(matched) != 1 {
+	if len(matched) == 0 {
 		return runner.AgentAccountInfo{Billing: "unknown", AccountKnown: true}, false, nil
+	}
+	if len(matched) > 1 {
+		return runner.AgentAccountInfo{
+			Billing:       "unknown",
+			AccountKnown:  true,
+			Authenticated: true,
+		}, true, nil
 	}
 	selected := matched[0]
-	billing := selected.billingBasis()
-	if billing == "unknown" {
-		return runner.AgentAccountInfo{Billing: "unknown", AccountKnown: true}, false, nil
-	}
 	return runner.AgentAccountInfo{
-		Billing:      billing,
-		AccountLabel: selected.accountLabel(),
-		AccountKnown: true,
+		Billing:       selected.billingBasis(),
+		AccountLabel:  selected.accountLabel(),
+		AccountKnown:  true,
+		Authenticated: true,
 	}, true, nil
 }

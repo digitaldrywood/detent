@@ -22,7 +22,7 @@ var ErrInvalidModelCatalog = errors.New("provider model catalog invalid")
 
 type ProviderUsage struct {
 	mu                sync.Mutex
-	windows           map[string][]providercapacity.UsageWindow
+	windows           map[string][]observedUsageWindow
 	availability      map[string]providerAvailabilityState
 	modelCatalogs     map[modelCatalogKey]providerModelCatalog
 	billing           map[string]string
@@ -33,6 +33,11 @@ type ProviderUsage struct {
 	capacityMu        sync.Mutex
 	capacity          map[capacityReadKey]*capacityRead
 	capacityAccounts  map[capacityReadKey]capacityReadKey
+}
+
+type observedUsageWindow struct {
+	window    providercapacity.UsageWindow
+	exhausted bool
 }
 
 type providerAvailabilityState struct {
@@ -200,7 +205,7 @@ func (u *ProviderUsage) PollProvider(ctx context.Context, cfg config.AgentBacken
 	if err != nil {
 		return err
 	}
-	u.observeAccountAndBilling(cfg.ID, "", info.AccountLabel, info.AccountKnown, info.Billing, now)
+	u.observeAccountAndBilling(cfg.ID, "", info.AccountLabel, info.AccountKnown, info.Authenticated, info.Billing, now)
 	return catalogErr
 }
 
@@ -332,9 +337,9 @@ func (u *ProviderUsage) latestObservedAtLocked(backend string) time.Time {
 	if avail, ok := u.availability[backend]; ok && avail.observedAt.After(latest) {
 		latest = avail.observedAt
 	}
-	for _, window := range u.windows[backend] {
-		if window.ObservedAt.After(latest) {
-			latest = window.ObservedAt
+	for _, entry := range u.windows[backend] {
+		if entry.window.ObservedAt.After(latest) {
+			latest = entry.window.ObservedAt
 		}
 	}
 	if at, ok := u.accountObservedAt[backend]; ok && at.After(latest) {
@@ -416,7 +421,7 @@ func (u *ProviderUsage) observeCapacity(backend string, observation CapacityObse
 	}
 }
 
-func (u *ProviderUsage) observeAccountAndBilling(backend, accountID, label string, accountKnown bool, billing string, observedAt time.Time) {
+func (u *ProviderUsage) observeAccountAndBilling(backend, accountID, label string, accountKnown, authenticated bool, billing string, observedAt time.Time) {
 	if u == nil || backend == "" {
 		return
 	}
@@ -434,7 +439,7 @@ func (u *ProviderUsage) observeAccountAndBilling(backend, accountID, label strin
 		u.recordAccountObservedAtLocked(backend, observedAt)
 	}
 	u.observeBillingLocked(backend, billing)
-	if isAuthenticatedAccount(accountID, label, billing) {
+	if authenticated || isAuthenticatedAccount(accountID, label, billing) {
 		u.observeAvailabilityLocked(backend, "unknown", time.Time{}, observedAt)
 	}
 }
@@ -456,7 +461,7 @@ func (u *ProviderUsage) observeWindowsLocked(backend string, limits *telemetry.R
 		return
 	}
 	if u.windows == nil {
-		u.windows = make(map[string][]providercapacity.UsageWindow)
+		u.windows = make(map[string][]observedUsageWindow)
 	}
 	if _, exists := u.windows[backend]; !exists && len(u.windows) >= 32 {
 		return
@@ -473,20 +478,24 @@ func (u *ProviderUsage) observeWindowsLocked(backend string, limits *telemetry.R
 		if bucket.ResetAt != nil && bucket.ResetAt.After(window.ObservedAt) {
 			window.ResetAt = bucket.ResetAt.UTC()
 		}
+		observed := observedUsageWindow{
+			window:    window,
+			exhausted: bucketIsExhausted(bucket),
+		}
 		windows := u.windows[backend]
 		found := false
 		for index, prior := range windows {
-			if prior.Kind != window.Kind {
+			if prior.window.Kind != window.Kind {
 				continue
 			}
 			found = true
-			if !prior.ObservedAt.After(window.ObservedAt) {
-				windows[index] = window
+			if !prior.window.ObservedAt.After(window.ObservedAt) {
+				windows[index] = observed
 			}
 			break
 		}
 		if !found && len(windows) < providercapacity.MaxUsageWindows {
-			windows = append(windows, window)
+			windows = append(windows, observed)
 		}
 		u.windows[backend] = windows
 	}
@@ -502,11 +511,17 @@ func (u *ProviderUsage) Snapshot(backend string) ProviderUsageSnapshot {
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	windows := slices.Clone(u.windows[backend])
-	for i, window := range windows {
-		if window.PercentUsed != nil {
-			percent := *window.PercentUsed
-			windows[i].PercentUsed = &percent
+	stored := u.windows[backend]
+	var windows []providercapacity.UsageWindow
+	if len(stored) > 0 {
+		windows = make([]providercapacity.UsageWindow, len(stored))
+		for i, entry := range stored {
+			window := entry.window
+			if window.PercentUsed != nil {
+				percent := *window.PercentUsed
+				window.PercentUsed = &percent
+			}
+			windows[i] = window
 		}
 	}
 	avail := u.availability[backend]
@@ -605,13 +620,27 @@ func (u *ProviderUsage) availabilityFromRateLimitsLocked(backend string, limits 
 	return incomingAvail, incomingReset, incomingAt
 }
 
-func availabilityFromWindows(windows []providercapacity.UsageWindow, at time.Time) (string, time.Time, time.Time) {
+func bucketIsExhausted(bucket *telemetry.RateLimitBucket) bool {
+	if bucket == nil {
+		return false
+	}
+	if bucket.Status == telemetry.RateLimitStatusExhausted {
+		return true
+	}
+	if bucket.Status == telemetry.RateLimitStatusAvailable {
+		return false
+	}
+	return bucket.PercentUsed != nil && *bucket.PercentUsed >= 100
+}
+
+func availabilityFromWindows(windows []observedUsageWindow, at time.Time) (string, time.Time, time.Time) {
 	var newestObserved time.Time
 	var hasUsage bool
 	var exhausted bool
 	var exhaustedReset time.Time
 	var fallbackReset time.Time
-	for _, window := range windows {
+	for _, entry := range windows {
+		window := entry.window
 		if window.ObservedAt.IsZero() {
 			continue
 		}
@@ -619,12 +648,12 @@ func availabilityFromWindows(windows []providercapacity.UsageWindow, at time.Tim
 		if obs.After(newestObserved) {
 			newestObserved = obs
 		}
-		if window.PercentUsed == nil {
+		if window.PercentUsed == nil && !entry.exhausted {
 			continue
 		}
 		hasUsage = true
 		resetActive := window.ResetAt.IsZero() || window.ResetAt.After(at)
-		if *window.PercentUsed >= 100 && resetActive {
+		if entry.exhausted && resetActive {
 			exhausted = true
 			if !window.ResetAt.IsZero() && window.ResetAt.After(exhaustedReset) {
 				exhaustedReset = window.ResetAt.UTC()
@@ -664,7 +693,7 @@ func availabilityFromRateLimits(limits *telemetry.RateLimits) (string, time.Time
 		if obs.After(newestObserved) {
 			newestObserved = obs
 		}
-		bucketExhausted := bucket.Status == telemetry.RateLimitStatusExhausted || (bucket.PercentUsed != nil && *bucket.PercentUsed >= 100)
+		bucketExhausted := bucketIsExhausted(bucket)
 		if bucketExhausted {
 			exhausted = true
 			hasUsage = true
