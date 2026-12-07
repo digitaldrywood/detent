@@ -143,7 +143,8 @@ func TestReplacementItemPhaseCheckout(t *testing.T) {
 		{name: "remote matches the receipt", receipted: true},
 		{name: "replacement runner discards work from a lease lost mid-implement", receipted: true, dirty: true},
 		{name: "lease lost after first push before receipt"},
-		{name: "rebased divergent Git tip recovers remote head", receipted: true, diverges: true},
+		{name: "unrelated divergent Git tip returns to rework", receipted: true, diverges: true, want: "diverged from its latest phase receipt"},
+		{name: "rebased intended published Change recovers remote head", receipted: true, diverges: true, published: "intended"},
 		{name: "lease lost after a later push before receipt", receipted: true, advance: true},
 		{name: "overwrite a stale remote tip on replay", receipted: true, advance: true, beforePush: "diverge"},
 		{name: "merge-advanced head preserves the receipted tree", receipted: true, advance: true, sameTree: true},
@@ -198,6 +199,9 @@ func TestReplacementItemPhaseCheckout(t *testing.T) {
 				}
 				runGit(t, f.remote, "update-ref", ref, remoteHead, receipt.HeadSHA)
 				wantHead = remoteHead
+			}
+			if tc.published == "intended" {
+				published = remoteHead
 			}
 			if tc.wrongTree {
 				receipt.TreeSHA = strings.TrimSpace(runGit(t, f.info.Path, "rev-parse", base+"^{tree}"))
@@ -271,6 +275,22 @@ func TestReplacementItemPhaseCheckout(t *testing.T) {
 				runGit(t, info.Path, "update-ref", "HEAD", newHead)
 			}
 			_, head, _, err := replacement.PushItemPhase(t.Context(), info, issue, func(context.Context) error { return nil })
+			if tc.beforePush == "rewind" || tc.beforePush == "delete" {
+				var refusal *LandRefusal
+				if !errors.As(err, &refusal) || refusal.Kind != LandRefusalHeadMoved {
+					t.Errorf("push head = %s, error = %v, want head_moved", head, err)
+				}
+				remote, exists, readErr := gitexec.PublicationBranchHead(t.Context(), f.remote, branch)
+				wantRemote := remoteHead
+				if tc.beforePush == "rewind" {
+					wantRemote = receipt.HeadSHA
+				}
+				wantExists := tc.beforePush != "delete"
+				if readErr != nil || exists != wantExists || wantExists && remote != wantRemote {
+					t.Fatalf("remote head = %s, exists = %t, error = %v after %s", remote, exists, readErr, tc.beforePush)
+				}
+				return
+			}
 			if remote := strings.TrimSpace(runGit(t, f.remote, "rev-parse", ref)); err != nil || remote != head {
 				t.Fatalf("push head = %s, remote = %s, error = %v", head, remote, err)
 			}
@@ -338,12 +358,22 @@ func TestLivePhaseRetryKeepsCheckoutAndPublicationFence(t *testing.T) {
 				runGit(t, f.remote, "update-ref", ref, base, f.head)
 			}
 			_, _, _, err = f.backend.PushItemPhase(t.Context(), info, issue, func(ctx context.Context) error { return ctx.Err() })
-			if err != nil {
+			wantRemote := intended
+			if tc.move != "" {
+				var refusal *LandRefusal
+				if !errors.As(err, &refusal) || refusal.Kind != LandRefusalHeadMoved {
+					t.Fatalf("push after remote %s = %v, want head_moved", tc.move, err)
+				}
+				wantRemote = ""
+				if tc.move == "rewind" {
+					wantRemote = base
+				}
+			} else if err != nil {
 				t.Fatal(err)
 			}
 			actual, _, err := gitexec.PublicationBranchHead(t.Context(), f.remote, branch)
-			if err != nil || actual != intended {
-				t.Fatalf("remote after retry push = %q, error = %v, want %q", actual, err, intended)
+			if err != nil || actual != wantRemote {
+				t.Fatalf("remote after retry push = %q, error = %v, want %q", actual, err, wantRemote)
 			}
 		})
 	}
