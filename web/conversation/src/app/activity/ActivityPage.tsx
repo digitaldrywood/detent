@@ -67,32 +67,35 @@ export function ActivityRoute() {
   const http = useWorkHttp();
   const [project, setProject] = useState("");
   const [live, setLive] = useState(false);
-  const [state, setState] = useState<ActivityState & { readonly api?: object }>(
+  const [state, setState] = useState<ActivityState & { readonly api?: object; readonly key?: string }>(
     () => {
-      const projects = (bootstrap?.projects ?? []).map((row) => row.id);
-      const cached = cachedActivity(api, activityKey("", projects));
+      const initialProjects = (bootstrap?.projects ?? []).map((row) => row.id);
+      const initialKey = activityKey("", initialProjects);
+      const cached = cachedActivity(api, initialKey);
       return cached === undefined
         ? { report: null, runners: [], pending: true, error: null }
-        : { ...cached, api };
+        : { ...cached, api, key: initialKey };
     },
   );
   useEffect(() => {
     const projects = (bootstrap?.projects ?? [])
       .filter((row) => !project || row.id === project)
       .map((row) => row.id);
+    const key = activityKey(project, projects);
     setLive(false);
     const resource = observeActivity(
       api,
-      activityKey(project, projects),
+      key,
       project,
       (next) =>
         setState((previous) =>
           next.report === null &&
           next.pending &&
           previous.api === api &&
+          previous.key === key &&
           previous.report !== null
             ? { ...previous, pending: true, error: null }
-            : { ...next, api },
+            : { ...next, api, key },
         ),
       http,
       projects,

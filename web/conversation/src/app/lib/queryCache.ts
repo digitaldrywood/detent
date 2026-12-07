@@ -251,6 +251,23 @@ export function getQueryData<T>(key: QueryKey): T | undefined {
   return getQuerySnapshot<T>(key).data;
 }
 
+export function hasInFlightQuery(key: QueryKey): boolean {
+  return entries.get(hash(key))?.promise !== null && entries.get(hash(key))?.promise !== undefined;
+}
+
+/** Retains `key` for an active observer and returns a release callback. */
+export function retainQuery(key: QueryKey): () => void {
+  const entry = entryFor(key);
+  entry.observers++;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    entry.observers--;
+    prune(classOf(entry.key));
+  };
+}
+
 /** Cancels an in-flight read for `key` when no other observer is attached. */
 export function abortQuery(key: QueryKey): void {
   const entry = entries.get(hash(key));

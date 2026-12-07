@@ -31,6 +31,10 @@ function notifyStatus(http: EventHttp): void {
   for (const listener of [...(statusListeners.get(http) ?? [])]) listener();
 }
 
+export function projectStreamCursor(http: EventHttp, projectId: string): bigint | null {
+  return streams.get(http)?.get(projectId)?.cursor ?? null;
+}
+
 export function projectStreamStatus(http: EventHttp): ProjectStreamStatus {
   const projects = streams.get(http);
   if (projects === undefined || projects.size === 0) return null;

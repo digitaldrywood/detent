@@ -16,8 +16,12 @@ import {
 import {
   ACTIVITY_PREFETCH_STALE_MS,
   ACTIVITY_REFRESH_COALESCE_MS,
+  activityKey,
+  observeActivity,
   prefetchActivity,
+  type ActivityState,
 } from "../../src/app/activity/activityResource.ts";
+import type { WorkHttp } from "../../src/app/work/lib/workHttp.ts";
 import type { AccountApi } from "../../src/app/account/api.ts";
 import {
   activityGroups,
@@ -654,9 +658,10 @@ it("paints cached data immediately on mount while background refresh is in fligh
     revisit = render(<ActivityRoute />);
     expect(screen.queryByLabelText("Loading activity")).toBeNull();
     expect(screen.getByRole("link", { name: "#50 Job 50" })).toBeTruthy();
+    expect(ProjectEvents.sources).toHaveLength(4);
 
     await act(async () => {
-      ProjectEvents.sources[0]!.dispatchEvent(new MessageEvent("activity", { data: "2", lastEventId: "2" }));
+      ProjectEvents.sources[2]!.dispatchEvent(new MessageEvent("activity", { data: "2", lastEventId: "2" }));
       resolveBackground(report({ running_issues: [attempt(51)], change_sequences: { detent: 1, other: 1 } }));
     });
     expect(screen.getByRole("link", { name: "#51 Job 51" })).toBeTruthy();
@@ -672,5 +677,195 @@ it("paints cached data immediately on mount while background refresh is in fligh
     resolveBackground(report({ running_issues: [] }));
     first.unmount();
     revisit?.unmount();
+  }
+});
+
+it("keeps a shared in-flight read alive when one of two observers closes", async () => {
+  vi.stubGlobal("EventSource", ProjectEvents);
+  vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  ProjectEvents.sources = [];
+
+  let resolveShared!: (value: ActivityReport) => void;
+  const shared = new Promise<ActivityReport>((resolve) => {
+    resolveShared = resolve;
+  });
+  mocks.api.activity.mockImplementationOnce(() => shared);
+  mocks.api.fleet.mockResolvedValue({ runners });
+
+  const projectIds = projects.map((row) => row.id);
+  const key = activityKey("", projectIds);
+  const statesOne: ActivityState[] = [];
+  const statesTwo: ActivityState[] = [];
+  const first = observeActivity(
+    mocks.api as unknown as AccountApi,
+    key,
+    "",
+    (next) => statesOne.push(next),
+    mocks.http as unknown as WorkHttp,
+    projectIds,
+    () => {},
+  );
+  const second = observeActivity(
+    mocks.api as unknown as AccountApi,
+    key,
+    "",
+    (next) => statesTwo.push(next),
+    mocks.http as unknown as WorkHttp,
+    projectIds,
+    () => {},
+  );
+  try {
+    expect(mocks.api.activity).toHaveBeenCalledTimes(1);
+    const signal = mocks.api.activity.mock.calls[0]![1] as AbortSignal;
+    first.close();
+    expect(signal.aborted).toBe(false);
+
+    await act(async () => {
+      resolveShared(report({ running_issues: [attempt(70)] }));
+    });
+    expect(statesTwo.at(-1)?.report?.running_issues?.[0]?.number).toBe(70);
+    expect(statesOne.at(-1)?.report).toBeNull();
+  } finally {
+    resolveShared(report({ running_issues: [] }));
+    first.close();
+    second.close();
+  }
+});
+
+it("triggers a trailing refresh when an adopted prefetch resolves behind a pre-mount SSE sequence", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  vi.stubGlobal("EventSource", ProjectEvents);
+  vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  ProjectEvents.sources = [];
+
+  const retained = subscribeProjectEvents(mocks.http, "detent", {});
+  let resolvePrefetch!: (value: ActivityReport) => void;
+  const prefetched = new Promise<ActivityReport>((resolve) => {
+    resolvePrefetch = resolve;
+  });
+  let resolveFollowUp!: (value: ActivityReport) => void;
+  const followUp = new Promise<ActivityReport>((resolve) => {
+    resolveFollowUp = resolve;
+  });
+  mocks.api.activity
+    .mockImplementationOnce(() => prefetched)
+    .mockImplementationOnce(() => followUp);
+  mocks.api.fleet.mockResolvedValue({ runners });
+
+  const projectIds = projects.map((row) => row.id);
+  prefetchActivity(mocks.api as unknown as AccountApi, projectIds);
+  ProjectEvents.sources[0]!.dispatchEvent(new MessageEvent("activity", { data: "2", lastEventId: "2" }));
+
+  const view = render(<ActivityRoute />);
+  try {
+    await act(async () => {});
+    expect(mocks.api.activity).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolvePrefetch(report({ running_issues: [attempt(80)], change_sequences: { detent: 1, other: 0 } }));
+    });
+    expect(screen.getByRole("link", { name: "#80 Job 80" })).toBeTruthy();
+    expect(mocks.api.activity).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ACTIVITY_REFRESH_COALESCE_MS);
+    });
+    expect(mocks.api.activity).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      resolveFollowUp(report({ running_issues: [attempt(81)], change_sequences: { detent: 2, other: 0 } }));
+    });
+    expect(screen.getByRole("link", { name: "#81 Job 81" })).toBeTruthy();
+  } finally {
+    resolvePrefetch(report({ running_issues: [] }));
+    resolveFollowUp(report({ running_issues: [] }));
+    view.unmount();
+    retained();
+  }
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("does not overwrite displayed data with a response invalidated by an SSE reset during background refresh", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  vi.stubGlobal("EventSource", ProjectEvents);
+  vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  ProjectEvents.sources = [];
+
+  let resolveInvalidated!: (value: ActivityReport) => void;
+  const invalidated = new Promise<ActivityReport>((resolve) => {
+    resolveInvalidated = resolve;
+  });
+  let resolveFresh!: (value: ActivityReport) => void;
+  const fresh = new Promise<ActivityReport>((resolve) => {
+    resolveFresh = resolve;
+  });
+  mocks.api.activity
+    .mockResolvedValueOnce(report({ running_issues: [attempt(60)], change_sequences: { detent: 1, other: 1 } }))
+    .mockImplementationOnce(() => invalidated)
+    .mockImplementationOnce(() => fresh);
+  mocks.api.fleet.mockResolvedValue({ runners });
+
+  const view = render(<ActivityRoute />);
+  try {
+    await act(async () => {});
+    expect(screen.getByRole("link", { name: "#60 Job 60" })).toBeTruthy();
+
+    await act(async () => {
+      ProjectEvents.sources[0]!.dispatchEvent(new MessageEvent("activity", { data: "2", lastEventId: "2" }));
+    });
+    expect(mocks.api.activity).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      ProjectEvents.sources[0]!.dispatchEvent(new MessageEvent("reset", { data: "10", lastEventId: "10" }));
+      resolveInvalidated(report({ running_issues: [attempt(59)], change_sequences: { detent: 1, other: 1 } }));
+    });
+    expect(screen.getByRole("link", { name: "#60 Job 60" })).toBeTruthy();
+    expect(screen.queryByRole("link", { name: "#59 Job 59" })).toBeNull();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ACTIVITY_REFRESH_COALESCE_MS);
+    });
+    expect(mocks.api.activity).toHaveBeenCalledTimes(3);
+    await act(async () => {
+      resolveFresh(report({ running_issues: [attempt(61)], change_sequences: { detent: 10, other: 1 } }));
+    });
+    expect(screen.getByRole("link", { name: "#61 Job 61" })).toBeTruthy();
+  } finally {
+    resolveInvalidated(report({ running_issues: [] }));
+    resolveFresh(report({ running_issues: [] }));
+    view.unmount();
+  }
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("clears the previous scope report when switching to an uncached project scope", async () => {
+  vi.stubGlobal("EventSource", ProjectEvents);
+  vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  ProjectEvents.sources = [];
+
+  let resolveScoped!: (value: ActivityReport) => void;
+  const scoped = new Promise<ActivityReport>((resolve) => {
+    resolveScoped = resolve;
+  });
+  mocks.api.activity
+    .mockResolvedValueOnce(report({ running_issues: [attempt(90, { project_id: "other", project_name: "other" })] }))
+    .mockImplementationOnce(() => scoped);
+  mocks.api.fleet.mockResolvedValue({ runners });
+
+  const view = render(<ActivityRoute />);
+  try {
+    await act(async () => {});
+    expect(screen.getByRole("link", { name: "#90 Job 90" })).toBeTruthy();
+
+    await choose("Project", "detent");
+    expect(screen.getByLabelText("Loading activity")).toBeTruthy();
+    expect(screen.queryByRole("link", { name: "#90 Job 90" })).toBeNull();
+
+    await act(async () => {
+      resolveScoped(report({ running_issues: [attempt(91, { project_id: "detent", project_name: "detent" })] }));
+    });
+    expect(screen.getByRole("link", { name: "#91 Job 91" })).toBeTruthy();
+  } finally {
+    resolveScoped(report({ running_issues: [] }));
+    view.unmount();
   }
 });

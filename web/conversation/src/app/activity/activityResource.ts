@@ -1,10 +1,10 @@
 import type { WorkHttp } from "../work/lib/workHttp.ts";
-import { subscribeProjectQuery } from "../work/lib/projectEvents.ts";
+import { projectStreamCursor, subscribeProjectQuery } from "../work/lib/projectEvents.ts";
 
 import type { AccountApi } from "../account/api.ts";
 import type { FleetRunner } from "../../contracts/account.ts";
 import type { ActivityReport } from "../../contracts/activity.ts";
-import { abortQuery, fetchQuery, getQueryData, prefetchQuery, scopeOf } from "../lib/queryCache.ts";
+import { abortQuery, fetchQuery, getQueryData, hasInFlightQuery, prefetchQuery, retainQuery, scopeOf } from "../lib/queryCache.ts";
 
 export const ACTIVITY_PREFETCH_STALE_MS = 30_000;
 export const ACTIVITY_REFRESH_COALESCE_MS = 300;
@@ -96,6 +96,7 @@ export function observeActivity(
   options?: ObserveActivityOptions,
 ) {
   const entry = cacheKey(api, key);
+  const release = retainQuery(entry);
   const refreshDelayMs = options?.refreshDelayMs ?? ACTIVITY_REFRESH_COALESCE_MS;
   let current = true;
   let inFlight = false;
@@ -153,15 +154,30 @@ export function observeActivity(
     let shouldFollowUp = false;
     try {
       const snapshots = queries.map((query) => query.beginSnapshot());
+      const adopted = hasInFlightQuery(entry);
       const data = await fetchQuery(entry, readActivity(api, project), { force: true, join: true });
       if (!current) return;
-      if (snapshots.some((snapshot) => !snapshot.current())) pendingRefresh = true;
-      state = data === undefined
-        ? { ...state, pending: false, error: "Activity is temporarily unavailable." }
-        : { report: data.report, runners: data.runners, pending: false, error: null };
-      update(state);
+      const invalidated = snapshots.some((snapshot) => !snapshot.current());
+      if (invalidated) {
+        pendingRefresh = true;
+        if (state.report === null && data !== undefined) {
+          state = { report: data.report, runners: data.runners, pending: false, error: null };
+          update(state);
+        }
+      } else {
+        state = data === undefined
+          ? { ...state, pending: false, error: "Activity is temporarily unavailable." }
+          : { report: data.report, runners: data.runners, pending: false, error: null };
+        update(state);
+      }
       snapshots.forEach((snapshot, index) => {
-        if (snapshot.current()) snapshot.complete(data?.report.change_sequences?.[projects[index]!]);
+        const projectId = projects[index]!;
+        const seq = data?.report.change_sequences?.[projectId];
+        const cursor = projectStreamCursor(http, projectId);
+        if (cursor !== null && (seq !== undefined ? BigInt(seq) < cursor : adopted)) {
+          pendingRefresh = true;
+        }
+        if (snapshot.current()) snapshot.complete(seq);
       });
       shouldFollowUp = pendingRefresh;
     } finally {
@@ -179,6 +195,7 @@ export function observeActivity(
         clearTimeout(trailingTimer);
         trailingTimer = undefined;
       }
+      release();
       if (inFlight) {
         inFlight = false;
         abortQuery(entry);
