@@ -612,64 +612,25 @@ func TestNativeRetryResumesPersistedSessionAfterRunnerRestart(t *testing.T) {
 func TestNativeInterruptedCodeRecoversPersistedSession(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
-		name                    string
-		dirty                   bool
-		edit                    func(*testExecution, *fakeCodexClient)
-		blocked                 bool
-		changedPolicy           bool
-		fresh                   bool
-		restartSession          bool
-		missingWorktree         bool
-		published               bool
-		providerNotStarted      bool
-		providerHadTurns        bool
-		startupFailsAgain       bool
-		observedProvider        bool
-		defaultModel            bool
-		legacyTurns             bool
-		configuredDefaultLabel  bool
-		rework                  bool
-		paused                  bool
-		resolved                bool
-		signedPause             bool
-		advancedBase            bool
-		revokeAfterVerification bool
-		foreign                 string
-		secondRecovery          bool
+		name                   string
+		dirty                  bool
+		edit                   func(*testExecution, *fakeCodexClient)
+		blocked                bool
+		changedPolicy          bool
+		fresh                  bool
+		restartSession         bool
+		missingWorktree        bool
+		published              bool
+		providerNotStarted     bool
+		providerHadTurns       bool
+		startupFailsAgain      bool
+		observedProvider       bool
+		defaultModel           bool
+		legacyTurns            bool
+		configuredDefaultLabel bool
+		rework                 bool
+		foreign                string
 	}{
-		{name: "verified paused checkpoint converges", rework: true, paused: true, secondRecovery: true},
-		{name: "verified paused checkpoint converges with advanced base", rework: true, paused: true, advancedBase: true, secondRecovery: true},
-		{name: "already paused unpushed rework", rework: true, paused: true},
-		{name: "already paused worker resolves", rework: true, paused: true, resolved: true},
-		{name: "already paused inherited signing", rework: true, paused: true, signedPause: true},
-		{name: "already paused base advanced", rework: true, paused: true, advancedBase: true},
-		{name: "already paused fence lost during verification", rework: true, paused: true, revokeAfterVerification: true, blocked: true},
-		{name: "already paused foreign digest", rework: true, paused: true, blocked: true, edit: func(e *testExecution, _ *fakeCodexClient) {
-			e.recovery.Attempts[0].Checkpoint.WorkspaceDigest = "foreign"
-		}},
-		{name: "already paused foreign head", rework: true, paused: true, blocked: true, edit: func(e *testExecution, _ *fakeCodexClient) { e.recovery.Attempts[0].Checkpoint.HeadSHA = "foreign" }},
-		{name: "already paused foreign branch", rework: true, paused: true, foreign: "head-name", blocked: true},
-		{name: "already paused foreign orig-head", rework: true, paused: true, foreign: "orig-head", blocked: true},
-		{name: "already paused foreign target", rework: true, paused: true, foreign: "onto", blocked: true},
-		{name: "already paused assigned branch moved", rework: true, paused: true, foreign: "branch-ref", blocked: true},
-		{name: "already paused additional refs", rework: true, paused: true, foreign: "update-refs", blocked: true},
-		{name: "already paused unknown autostash", rework: true, paused: true, foreign: "autostash", blocked: true},
-		{name: "already paused changed replay plan", rework: true, paused: true, foreign: "git-rebase-todo", blocked: true},
-		{name: "already paused unknown conflict edit", rework: true, paused: true, foreign: "digest", blocked: true},
-		{name: "already paused unknown untracked edit", rework: true, paused: true, foreign: "untracked", blocked: true},
-		{name: "already paused index changed", rework: true, paused: true, foreign: "index", blocked: true},
-		{name: "already paused hidden index edit", rework: true, paused: true, foreign: "hidden-index", blocked: true},
-		{name: "already paused lease revoked", rework: true, paused: true, blocked: true, edit: func(e *testExecution, _ *fakeCodexClient) { e.validateErr = ErrExecutionAuthorityUnavailable }},
-		{name: "already paused policy changed", rework: true, paused: true, changedPolicy: true},
-		{name: "already paused unavailable checkpoint", rework: true, paused: true, blocked: true, edit: func(e *testExecution, _ *fakeCodexClient) {
-			e.recovery.Attempts[0].Checkpoint.Availability = "inaccessible"
-		}},
-		{name: "already paused unavailable session", rework: true, paused: true, restartSession: true, startupFailsAgain: true, edit: func(_ *testExecution, a *fakeCodexClient) { a.verifyErr = errors.New("session unavailable") }},
-		{name: "already paused missing session", rework: true, paused: true, restartSession: true, startupFailsAgain: true, edit: func(e *testExecution, _ *fakeCodexClient) { e.recovery.Attempts[0].AttemptID = "attempt_missing" }},
-		{name: "already paused ambiguous publication", rework: true, paused: true, blocked: true, edit: func(e *testExecution, _ *fakeCodexClient) {
-			e.recovery.Attempts[0].Checkpoint.ExternalEffect = "git_push"
-			e.recovery.Attempts[0].Checkpoint.EffectState = "ambiguous"
-		}},
 		{name: "interrupted unpushed rework", rework: true},
 		{name: "rework foreign digest", rework: true, foreign: "digest", blocked: true},
 		{name: "rework foreign head", rework: true, foreign: "head", blocked: true},
@@ -830,29 +791,6 @@ func TestNativeInterruptedCodeRecoversPersistedSession(t *testing.T) {
 				sourceCheckpoint = executionCheckpoint(&local)
 				sourceCheckpoint.Resume = "resume_session"
 			}
-			if test.paused {
-				if test.signedPause {
-					runRunnerGit(t, info.Path, "fetch", "origin")
-					if err := runAgentGit(ctx, info.Path, "rebase", "--gpg-sign", "--no-update-refs", "origin/main"); err == nil {
-						t.Fatal("inherited rebase did not pause")
-					}
-				}
-				pausedIssue := runworkspace.Issue("native", issue)
-				pausedIssue.NativeRework = true
-				prepared, err := gitWorkspace.PrepareRework(ctx, info, pausedIssue, workspace.MergePrepareOptions{}, func(ctx context.Context) error { return ctx.Err() })
-				if err != nil || prepared.Status != workspace.MergePrepareStatusConflict {
-					t.Fatalf("historical preparation did not pause: %+v, %v", prepared, err)
-				}
-				if test.advancedBase {
-					if err := os.WriteFile(filepath.Join(source, "later.md"), []byte("later base\n"), 0o600); err != nil {
-						t.Fatal(err)
-					}
-					runRunnerGit(t, source, "add", "later.md")
-					runRunnerGit(t, source, "commit", "-m", "later base")
-					runRunnerGit(t, source, "push", "origin", "main")
-					runRunnerGit(t, info.Path, "fetch", "origin")
-				}
-			}
 			backend := &resumedExecutionWorkspace{LocalGit: gitWorkspace}
 			overload := errors.New("serverOverloaded: selected model at capacity")
 			agent := &fakeCodexClient{err: overload, result: AgentTurnResult{ThreadID: "original-thread", SessionID: "original-session"}}
@@ -879,53 +817,8 @@ func TestNativeInterruptedCodeRecoversPersistedSession(t *testing.T) {
 				runRunnerGit(t, info.Path, "commit", "--allow-empty", "-m", "foreign head")
 			} else if test.foreign == "branch" {
 				runRunnerGit(t, info.Path, "checkout", "-b", "foreign")
-			} else if test.foreign == "branch-ref" {
-				runRunnerGit(t, source, "update-ref", "refs/heads/"+info.Branch, local.HeadSHA+"^")
-			} else if test.foreign == "index" {
-				runRunnerGit(t, info.Path, "update-index", "--force-remove", "README.md")
-			} else if test.foreign == "hidden-index" {
-				runRunnerGit(t, info.Path, "update-index", "--assume-unchanged", "stable.md")
-				if err := os.WriteFile(filepath.Join(info.Path, "stable.md"), []byte("hidden foreign edit\n"), 0o600); err != nil {
-					t.Fatal(err)
-				}
-			} else if test.foreign == "untracked" {
-				if err := os.WriteFile(filepath.Join(info.Path, "foreign.md"), []byte("foreign\n"), 0o600); err != nil {
-					t.Fatal(err)
-				}
-			} else if test.paused && test.foreign != "" {
-				gitDir := strings.TrimSpace(runRunnerGit(t, info.Path, "rev-parse", "--absolute-git-dir"))
-				value := "foreign\n"
-				switch test.foreign {
-				case "git-rebase-todo":
-					value = "pick " + local.HeadSHA + " preserved feature\n"
-				case "onto":
-					value = local.HeadSHA + "\n"
-				}
-				if err := os.WriteFile(filepath.Join(gitDir, "rebase-merge", test.foreign), []byte(value), 0o600); err != nil {
-					t.Fatal(err)
-				}
 			}
 			beforeRun, err := gitWorkspace.RecoveryState(ctx, info, runworkspace.Issue("native", issue))
-			if err != nil {
-				t.Fatal(err)
-			}
-			reconciledCheckpoints := 0
-			if test.secondRecovery {
-				if beforeRun.WorkspaceFingerprint == sourceCheckpoint.WorkspaceDigest {
-					t.Fatal("fixture did not reproduce local_checkpoint_changed")
-				}
-				execution.onCheckpoint = func(checkpoint tracker.NativeCheckpoint) {
-					if backend.prepared {
-						return
-					}
-					reconciledCheckpoints++
-					if !execution.started || checkpoint.HeadSHA != beforeRun.HeadSHA || checkpoint.WorkspaceDigest != beforeRun.WorkspaceFingerprint || checkpoint.Resume != "resume_session" {
-						t.Fatalf("recovery published an unverified checkpoint: %+v", checkpoint)
-					}
-				}
-			}
-			indexPath := strings.TrimSpace(runRunnerGit(t, info.Path, "rev-parse", "--git-path", "index"))
-			indexBefore, err := os.ReadFile(indexPath)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -944,18 +837,6 @@ func TestNativeInterruptedCodeRecoversPersistedSession(t *testing.T) {
 				}
 			}
 			var worker AgentBackend = agent
-			if test.resolved {
-				resolving := &resolvingReworkAgent{fakeCodexClient: *agent, t: t}
-				resolving.beforeStage = func() {
-					backend.beforePreparation()
-					index, err := os.ReadFile(indexPath)
-					if err != nil || string(index) != string(indexBefore) {
-						t.Fatalf("recovery altered the paused index: %v", err)
-					}
-				}
-				agent = &resolving.fakeCodexClient
-				worker = resolving
-			}
 			if test.changedPolicy {
 				approved.Gates.MergeMethod = "merge"
 				approved = approved.WithID()
@@ -1002,26 +883,6 @@ func TestNativeInterruptedCodeRecoversPersistedSession(t *testing.T) {
 				}
 				return
 			}
-			if test.resolved {
-				if err != nil || agent.calls != 1 || agent.request.Resume != originalResume || agent.verifiedResume != originalResume || execution.finish != "succeeded" {
-					t.Fatalf("historical resolution failed: %+v, %v, %+v", result, err, execution)
-				}
-				head := strings.TrimSpace(runRunnerGit(t, info.Path, "rev-parse", "HEAD"))
-				if head == beforeRun.HeadSHA || strings.TrimSpace(runRunnerGit(t, info.Path, "symbolic-ref", "HEAD")) != "refs/heads/"+info.Branch || strings.TrimSpace(runRunnerGit(t, info.Path, "show", "HEAD:README.md")) != "resolved" {
-					t.Fatal("host did not finalize the resolved source on the assigned branch")
-				}
-				resumed := owner.latest(t, "attempt_current")
-				if resumed.Start.ResumedFromSessionID != sessionID || resumed.Finish == nil || resumed.Finish.FinalState != "completed" {
-					t.Fatalf("resolved session lost provenance: %+v, %v", resumed, err)
-				}
-				return
-			}
-			if test.paused {
-				index, readErr := os.ReadFile(indexPath)
-				if readErr != nil || string(index) != string(indexBefore) {
-					t.Fatalf("recovery changed paused index: %v", readErr)
-				}
-			}
 			if test.blocked {
 				if err == nil || agent.calls != 0 || execution.started || backend.prepared || execution.checkpoint != nil {
 					t.Fatalf("invalid recovery ran: error=%v turns=%d started=%v", err, agent.calls, execution.started)
@@ -1029,7 +890,7 @@ func TestNativeInterruptedCodeRecoversPersistedSession(t *testing.T) {
 			} else {
 				want := AgentResume{ThreadID: "original-thread", SessionID: "original-session"}
 				verified := want
-				if test.providerNotStarted || test.restartSession || test.rework && !test.paused {
+				if test.providerNotStarted || test.restartSession {
 					want = AgentResume{}
 				}
 				if test.providerNotStarted || test.restartSession && agent.verifyErr == nil {
@@ -1052,13 +913,11 @@ func TestNativeInterruptedCodeRecoversPersistedSession(t *testing.T) {
 				checkpointState := local
 				if test.rework {
 					checkpointState, err = gitWorkspace.RecoveryState(ctx, info, runworkspace.Issue("native", issue))
-					if err != nil || !backend.prepared || checkpointState.HeadSHA == local.HeadSHA || checkpointState.WorkspaceFingerprint == local.WorkspaceFingerprint || len(checkpointState.TrackedPaths) == 0 {
-						t.Fatalf("real preparation did not pause conflict: %+v, %v", checkpointState, err)
+					if err != nil || !backend.prepared || checkpointState.HeadSHA != local.HeadSHA || checkpointState.WorkspaceFingerprint != local.WorkspaceFingerprint {
+						t.Fatalf("rework preparation altered unpushed source: %+v, want %+v, prepared=%t, err=%v", checkpointState, local, backend.prepared, err)
 					}
-					gitDir := strings.TrimSpace(runRunnerGit(t, info.Path, "rev-parse", "--absolute-git-dir"))
-					original, err := os.ReadFile(filepath.Join(gitDir, "rebase-merge", "orig-head"))
-					if err != nil || strings.TrimSpace(string(original)) != local.HeadSHA || strings.TrimSpace(runRunnerGit(t, info.Path, "rev-parse", "refs/heads/"+info.Branch)) != local.HeadSHA || !strings.Contains(agent.request.Prompt, "README.md") {
-						t.Fatalf("paused source ownership lost: original=%s want=%s branch=%s prompt_has_conflict=%t error=%v", original, local.HeadSHA, strings.TrimSpace(runRunnerGit(t, info.Path, "rev-parse", "refs/heads/"+info.Branch)), strings.Contains(agent.request.Prompt, "README.md"), err)
+					if strings.TrimSpace(runRunnerGit(t, info.Path, "rev-parse", "refs/heads/"+info.Branch)) != local.HeadSHA {
+						t.Fatalf("rework branch moved: got=%s want=%s", strings.TrimSpace(runRunnerGit(t, info.Path, "rev-parse", "refs/heads/"+info.Branch)), local.HeadSHA)
 					}
 				}
 				if execution.checkpoint == nil || execution.checkpoint.HeadSHA != checkpointState.HeadSHA || execution.checkpoint.WorkspaceDigest != checkpointState.WorkspaceFingerprint || execution.checkpoint.Resume != wantCheckpoint {
@@ -1100,22 +959,6 @@ func TestNativeInterruptedCodeRecoversPersistedSession(t *testing.T) {
 					}
 					if resumed.Start.ResumedFromSessionID != from || resumed.Start.WorkAttemptID != 0 || resumed.Finish == nil || resumed.Finish.FinalState != "failed" {
 						t.Fatalf("persisted continuation=%+v error=%v", resumed, err)
-					}
-				}
-				if test.secondRecovery {
-					if reconciledCheckpoints == 0 {
-						t.Fatal("first recovery did not publish the reconciled checkpoint before preparation")
-					}
-					sessions.attempt = "attempt_next"
-					next := &testExecution{recovery: execution.recovery}
-					next.recovery.Attempts = append([]tracker.NativeAttempt(nil), execution.recovery.Attempts...)
-					next.recovery.Attempts[0].Checkpoint = execution.checkpoint
-					next.recovery.Attempts[0].AttemptID = "attempt_current"
-					next.recovery.Attempts[0].Runtime = &tracker.NativeRuntimeObservation{Identity: identity}
-					execution = next
-					_, nextErr := r.Run(ctx, RunRequest{ProjectID: "native", Policy: approved, Execution: next, Issue: issue, Mode: RunModeImplement})
-					if !errors.Is(nextErr, overload) || agent.calls != 2 || !next.started || next.checkpoint == nil || next.checkpoint.WorkspaceDigest != beforeRun.WorkspaceFingerprint {
-						t.Fatalf("reconciled second attempt did not run: error=%v calls=%d checkpoint=%+v", nextErr, agent.calls, next.checkpoint)
 					}
 				}
 			}

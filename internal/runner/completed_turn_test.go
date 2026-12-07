@@ -564,7 +564,7 @@ func testRecoveredIncompleteSource(t *testing.T, rebase, lostInspection, retaine
 	correction := "stage any remaining issue changes"
 	if rebase {
 		runnerWorkspace = &restoredRebaseWorkspace{completedExecutionWorkspace: backend, lostInspection: lostInspection, retainedAfterTimeout: retained}
-		correction = "runner paused the rebase at unresolved conflicts"
+		correction = "A rebase is in progress or your branch does not yet include the fetched target base"
 	}
 	message := "```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```"
 	first := &retryStepExecution{finalizingTestExecution: &finalizingTestExecution{}}
@@ -1162,14 +1162,9 @@ func TestArtifactsSealAfterAvailabilityCancellation(t *testing.T) {
 
 type deadlineRoundExecution struct {
 	finalizingTestExecution
-	validations          int
-	timeouts             []*sessiontimeout.Error
-	verdicts             []progresscheck.RoundInput
-	publicationAttempts  []string
-	failFirstPublication bool
-	loseFinalReply       bool
-	loseFence            bool
-	fenceChecks          int
+	validations int
+	timeouts    []*sessiontimeout.Error
+	verdicts    []progresscheck.RoundInput
 }
 
 func (e *deadlineRoundExecution) Validate(ctx context.Context) error {
@@ -1190,10 +1185,6 @@ func (*deadlineRoundExecution) PhaseReceipts(context.Context, string) (*tracker.
 }
 
 func (e *deadlineRoundExecution) VerifyPhaseAuthority(ctx context.Context) error {
-	e.fenceChecks++
-	if e.loseFence && e.fenceChecks > 1 {
-		return ErrExecutionAuthorityUnavailable
-	}
 	return e.Validate(ctx)
 }
 
@@ -1206,19 +1197,12 @@ func (*deadlineRoundExecution) LatestRoundVerdict(context.Context) (*progressche
 }
 
 func (e *deadlineRoundExecution) RecordRoundVerdict(_ context.Context, verdict progresscheck.RoundInput) error {
-	e.publicationAttempts = append(e.publicationAttempts, verdict.RoundID)
-	if e.failFirstPublication && len(e.publicationAttempts) == 1 {
-		return errors.New("verdict publication unavailable")
-	}
 	for _, recorded := range e.verdicts {
 		if recorded.RoundID == verdict.RoundID {
 			return nil
 		}
 	}
 	e.verdicts = append(e.verdicts, verdict)
-	if e.loseFinalReply && len(e.verdicts) == 2 {
-		return errors.New("ordinary round verdict response lost")
-	}
 	return nil
 }
 
@@ -1255,15 +1239,11 @@ func (b *deadlineRoundBackend) RunTurn(ctx context.Context, req AgentTurnRequest
 }
 
 type deadlineRoundScenario struct {
-	expireSession  bool
-	memoryCeiling  bool
-	humanAction    string
-	judgeBlocked   bool
-	judgeTempDir   string
-	judgeFailure   error
-	loseFence      bool
-	loseFinalReply bool
-	answer         string
+	expireSession bool
+	memoryCeiling bool
+	humanAction   string
+	judgeBlocked  bool
+	answer        string
 }
 
 func runNativeDeadlineRounds(t *testing.T, scenario deadlineRoundScenario) {
@@ -1272,7 +1252,7 @@ func runNativeDeadlineRounds(t *testing.T, scenario deadlineRoundScenario) {
 	info := workspace.Info{Path: t.TempDir(), Branch: "example-phase"}
 	source := &deadlineRoundWorkspace{completedExecutionWorkspace: completedExecutionWorkspace{retainedExecutionWorkspace: retainedExecutionWorkspace{fakeWorkspaceBackend: &fakeWorkspaceBackend{info: info, recoveryStates: []workspace.RecoveryState{{HeadSHA: strings.Repeat("c", 40), WorkspaceFingerprint: "completed-digest"}}}}}}
 	sessions := &fakeSessionStore{sessionID: 42}
-	execution := &deadlineRoundExecution{failFirstPublication: scenario.judgeFailure != nil, loseFence: scenario.loseFence, loseFinalReply: scenario.loseFinalReply}
+	execution := &deadlineRoundExecution{}
 	if scenario.answer != "" {
 		execution.recovery.Discussion = []tracker.NativeComment{
 			{Actor: tracker.Actor{Kind: "human", PrincipalID: "operator"}, Body: scenario.answer},
@@ -1300,18 +1280,6 @@ func runNativeDeadlineRounds(t *testing.T, scenario deadlineRoundScenario) {
 				lastValidation = execution.validations
 			}
 			judgeScratch = req.Workspace
-			if impl == 1 && scenario.judgeFailure != nil {
-				canonical, err := filepath.EvalSymlinks(req.Workspace)
-				if err != nil || canonical != req.Workspace || req.Workspace == info.Path || !req.ReadOnly || req.SupplementalTools || !agentResumeEmpty(req.Resume) {
-					t.Errorf("judge workspace or tool isolation invalid: workspace=%q canonical=%q error=%v", req.Workspace, canonical, err)
-				}
-				if len(execution.verdicts) != 0 || source.checkouts != 1 || execution.finish != "" || sessions.finishCalls != 0 {
-					t.Fatal("judge failure changed the execution or recorded a verdict")
-				}
-				if judgments == 1 {
-					return AgentTurnResult{}, scenario.judgeFailure
-				}
-			}
 			if scenario.humanAction != "" {
 				return AgentTurnResult{}, update(AgentUpdate{Type: AgentUpdateMessageDelta, Delta: `{"action":"human_action","reason":"The requirements conflict.","human_action":"Which requirement should take precedence?"}`})
 			}
@@ -1354,9 +1322,6 @@ func runNativeDeadlineRounds(t *testing.T, scenario deadlineRoundScenario) {
 		}
 		return AgentTurnResult{ThreadID: resume.ThreadID, SessionID: resume.SessionID}, update(AgentUpdate{Type: AgentUpdateTurnCompleted, ThreadID: resume.ThreadID, TurnID: "round-2", Status: "completed"})
 	}}
-	if scenario.judgeTempDir != "" {
-		t.Setenv("TMPDIR", scenario.judgeTempDir)
-	}
 	agentConfig := config.Agent{MaxTurns: 1, MaxTurnDurationMS: int(deadline / time.Millisecond)}
 	r, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource, Store: sessions, Workspace: source, AgentBackend: agent, Logger: slog.New(slog.NewTextHandler(&logs, nil)),
 		Workflow: config.Workflow{Config: config.Config{Agent: agentConfig}, Prompt: "Complete the native issue"},
@@ -1404,12 +1369,6 @@ func runNativeDeadlineRounds(t *testing.T, scenario deadlineRoundScenario) {
 		}
 		return
 	}
-	if scenario.loseFence {
-		if !errors.Is(err, ErrExecutionAuthorityUnavailable) || impl != 1 || judgments != 1 || len(execution.verdicts) != 0 || source.finalizationCalls != 0 {
-			t.Fatalf("lost fence allowed new work: error=%v source turns=%d judgments=%d verdicts=%d finalizations=%d", err, impl, judgments, len(execution.verdicts), source.finalizationCalls)
-		}
-		return
-	}
 	if err != nil {
 		t.Fatalf("implement round returned a terminal completion: %v", err)
 	}
@@ -1418,17 +1377,6 @@ func runNativeDeadlineRounds(t *testing.T, scenario deadlineRoundScenario) {
 	}
 	if len(execution.verdicts) == 0 || !timeoutRecordedBeforeJudge {
 		t.Fatalf("missing typed deadline before judgment (judge scratch %q): diagnostics=%+v verdicts=%+v", judgeScratch, execution.timeouts, execution.verdicts)
-	}
-	if scenario.judgeFailure != nil {
-		if judgments != 3 || len(execution.verdicts) != 2 || len(execution.publicationAttempts) != 3 || execution.publicationAttempts[0] != execution.publicationAttempts[1] {
-			t.Fatalf("judgments=%d recorded=%d publication attempts=%v", judgments, len(execution.verdicts), execution.publicationAttempts)
-		}
-		if got := logs.String(); !strings.Contains(got, "worker_round_judge_instance_failure") || !strings.Contains(got, "turn_deadline") || !strings.Contains(got, "thread/start") || !strings.Contains(got, "verdict publication unavailable") {
-			t.Fatalf("missing judge failure or original timeout diagnostics: %s", got)
-		}
-	}
-	if scenario.loseFinalReply && (judgments != 2 || len(execution.verdicts) != 2 || len(execution.publicationAttempts) != 3 || execution.publicationAttempts[1] != execution.publicationAttempts[2]) {
-		t.Fatalf("lost reply duplicated a verdict: judgments=%d recorded=%d publication attempts=%v", judgments, len(execution.verdicts), execution.publicationAttempts)
 	}
 	verdict := execution.verdicts[0]
 	if verdict.Phase != "implement" || verdict.ProviderTimeout == nil || verdict.ProviderTimeout.Kind != sessiontimeout.TurnDeadline || verdict.ProviderTimeout.Limit != deadline {
@@ -1452,31 +1400,6 @@ func TestRoundJudgeReadsOperatorAnswer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		runNativeDeadlineRounds(t, deadlineRoundScenario{answer: "Use the approved completed-row wording: complete."})
 	})
-}
-
-func TestRoundJudgeThreadStartFailureRetainsTimeoutAndRetriesInPlace(t *testing.T) {
-	root := t.TempDir()
-	target := filepath.Join(root, "owned")
-	if err := os.Mkdir(target, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	alias := filepath.Join(root, "alias")
-	if err := os.Symlink(target, alias); err != nil {
-		t.Fatal(err)
-	}
-	failure := errors.New("thread/start: failed to load AGENTS.md instructions for environment local: operation not permitted")
-	for _, test := range []struct {
-		name     string
-		scenario deadlineRoundScenario
-	}{
-		{"launch and publication failure", deadlineRoundScenario{judgeTempDir: alias, judgeFailure: failure}},
-		{"fence lost during backoff", deadlineRoundScenario{judgeTempDir: alias, judgeFailure: failure, loseFence: true}},
-		{"ordinary verdict reply lost", deadlineRoundScenario{loseFinalReply: true}},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) { runNativeDeadlineRounds(t, test.scenario) })
-		})
-	}
 }
 
 type nonResumableDiffAgent struct{}

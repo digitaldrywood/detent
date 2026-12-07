@@ -98,8 +98,27 @@ func itemPhaseCheckoutSource(info Info, receipt *tracker.NativePhaseReceipt) Pha
 }
 
 func (l *LocalGit) verifyRetainedItemPhaseCheckout(ctx context.Context, info Info, issue Issue) error {
-	_, err := l.verifyReworkBranch(ctx, info, issue)
-	return err
+	if _, err := l.verifyReworkBranch(ctx, info, issue); err != nil {
+		return err
+	}
+	if issue.PublishedChangeHeadSHA == "" {
+		return nil
+	}
+	head, err := gitexec.ReadPublicationSource(ctx, info.Path, "rev-parse", "--verify", "refs/heads/"+info.Branch+"^{commit}")
+	if err != nil {
+		return err
+	}
+	return verifyPublishedChangeAncestry(ctx, info.Path, issue.PublishedChangeHeadSHA, strings.TrimSpace(head))
+}
+
+func verifyPublishedChangeAncestry(ctx context.Context, path, published, head string) error {
+	if published == "" || published == head {
+		return nil
+	}
+	if err := gitexec.VerifyPublicationAncestry(ctx, path, published, head); err != nil {
+		return errors.Join(ErrItemPhaseSource, refuse(LandRefusalHeadMoved, "selected item history does not contain the published Change"), err)
+	}
+	return nil
 }
 
 func validItemPhaseReceipt(info Info, receipt *tracker.NativePhaseReceipt) bool {
