@@ -66,7 +66,7 @@ func TestRunnerTriageIsReadOnly(t *testing.T) {
 			}
 
 			request := backend.request
-			if !request.ReadOnly || request.SupplementalTools || len(request.ExtraWritableRoots) != 0 || request.Resume != (AgentResume{}) {
+			if !request.ReadOnly || !request.TextOnly || request.SupplementalTools || len(request.ExtraWritableRoots) != 0 || request.Resume != (AgentResume{}) {
 				t.Fatalf("triage restrictions = %#v", request)
 			}
 			if !strings.Contains(request.Prompt, "https://example.com/review") || request.MaxTurns != 1 {

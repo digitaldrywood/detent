@@ -208,3 +208,34 @@ func TestPlanPhaseAgentAdmitsTheSelectedPlanner(t *testing.T) {
 		t.Fatalf("planner admission = %v, checked model %q, estimated model %q, provider %v", err, checker.model, estimator.model, execution.requirement)
 	}
 }
+
+func TestPlanPhaseAgentHonorsConfiguredMaxTurns(t *testing.T) {
+	dir := t.TempDir()
+	var captured AgentTurnRequest
+	backend := &sessionLimitsBackend{duringTurn: func(req AgentTurnRequest, emit AgentUpdateHandler) error {
+		captured = req
+		return emit(AgentUpdate{Type: AgentUpdateMessageDelta, Delta: "plan draft"})
+	}}
+	workflow := config.Workflow{Config: config.Config{Agent: config.Agent{MaxTurns: 20}}}
+	r, err := NewRunner(Dependencies{
+		ProcessSource: emptyProcessSource,
+		Workflow:      workflow,
+		Workspace:     &fakeWorkspaceBackend{info: workspace.Info{Path: dir}},
+		AgentBackend:  backend,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	execution := &planLimitsExecution{}
+	_, runtime, _, _ := r.runtimeSnapshot()
+	generate, _, err := r.planPhaseAgent(t.Context(), RunRequest{Execution: execution}, workflow, runtime, workspace.Info{Path: dir}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := generate(t.Context(), "Draft the plan."); err != nil {
+		t.Fatal(err)
+	}
+	if !captured.ReadOnly || captured.TextOnly || captured.MaxTurns != 20 {
+		t.Fatalf("plan turn request = %+v, want ReadOnly=true TextOnly=false MaxTurns=20", captured)
+	}
+}

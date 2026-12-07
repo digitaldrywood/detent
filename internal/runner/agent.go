@@ -3001,7 +3001,7 @@ func (s *runnerRun) prepareTurnRequest(sessionCtx context.Context) {
 		processRSS:            s.r.processRSS,
 	}
 	if s.mode == RunModePlan {
-		s.turnRequest.MaxTurns = 1
+		s.turnRequest.MaxTurns = s.workflow.Config.Agent.MaxTurns
 	}
 	if s.nativeImplement {
 		s.turnRequest.TurnTimeout = s.turnRequest.MaxDuration

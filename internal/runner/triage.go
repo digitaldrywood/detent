@@ -119,7 +119,7 @@ func (r *Runner) runTriage(ctx context.Context, req RunRequest) (result RunResul
 		acknowledgeProcess: r.acknowledgeProviderProcess(sessionCtx, worker, path),
 		reserveScratch:     r.reserveSessionWorkerScratch(sessionID, r.securityAuditRoot, path),
 		Workspace:          path, Prompt: triageInstructions + "\n\nEvidence:\n" + req.TriageContext,
-		ToolInstructions: triageInstructions, ReadOnly: true, Model: model, ModelProvider: provider,
+		ToolInstructions: triageInstructions, ReadOnly: true, TextOnly: true, Model: model, ModelProvider: provider,
 		ServiceTier: tier, ReasoningEffort: effort, MaxTurns: 1, TurnTimeout: 2 * time.Minute, MaxDuration: 2 * time.Minute,
 		Environment: environment, MaxRSSBytes: r.maxAgentRSSBytes, RSSPollInterval: r.rssPollInterval,
 		processRSS: r.processRSS,
