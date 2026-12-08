@@ -49,7 +49,11 @@ fail_setup() {
 gopath="$(go env GOPATH)" || fail_setup "Local validation could not read the Go environment on $host"
 gomodcache="$(go env GOMODCACHE)" || fail_setup "Local validation could not read the Go environment on $host"
 npm_cache="${npm_config_cache:-$HOME/.npm}"
-browsers="${PLAYWRIGHT_BROWSERS_PATH:-$HOME/Library/Caches/ms-playwright}"
+default_browsers="$HOME/.cache/ms-playwright"
+if [ "$(uname -s)" = Darwin ]; then
+  default_browsers="$HOME/Library/Caches/ms-playwright"
+fi
+browsers="${PLAYWRIGHT_BROWSERS_PATH:-$default_browsers}"
 [ -n "${DETENT_VALIDATE_CONFIG:-}" ] || fail_setup "Local validation needs DETENT_VALIDATE_CONFIG on $host"
 validator_dir="$(mktemp -d "$root/tmp/release-validator.XXXXXX")"
 chmod 700 "$validator_dir"
