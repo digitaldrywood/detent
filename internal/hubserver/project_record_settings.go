@@ -164,16 +164,19 @@ func (s *Service) planProjectRecordModel(ctx context.Context, record projectstor
 		return record, nil, err
 	}
 	var override workflowconfig.ModelSelection
+	var sanitized *workflowconfig.ModelSelection
 	if request.Selection != nil {
 		override = *request.Selection
+		override.Sources = nil
+		sanitized = &override
 	}
 	effective := workflowconfig.ResolveCloudModelSelection(inherited.Effective, override)
 	if problems := effective.Validate(); len(problems) > 0 {
 		return record, nil, hubapi.NativePublicInvalid(strings.Join(problems, "; "))
 	}
 	record.Settings.ModelKey, record.Settings.ModelSHA256, record.Settings.ModelBytes, record.Settings.ModelContentBytes = "", "", 0, 0
-	if request.Selection != nil {
-		raw, err := workflowconfig.MarshalStoredModelSelection(*request.Selection)
+	if sanitized != nil {
+		raw, err := workflowconfig.MarshalStoredModelSelection(*sanitized)
 		if err != nil {
 			return record, nil, err
 		}
@@ -183,7 +186,7 @@ func (s *Service) planProjectRecordModel(ctx context.Context, record projectstor
 		}
 		record.Settings.ModelKey, record.Settings.ModelSHA256, record.Settings.ModelBytes, record.Settings.ModelContentBytes = ref.PayloadObjectKey, ref.PayloadSHA256, ref.PayloadBytes, ref.PayloadContentBytes
 	}
-	return record, cloudModelSelection{Revision: request.ExpectedRevision + 1, Selection: request.Selection, Effective: effective}, nil
+	return record, cloudModelSelection{Revision: request.ExpectedRevision + 1, Selection: sanitized, Effective: effective}, nil
 }
 
 func (s *Service) projectRecordSlugSettings(c echo.Context, scope hubscope.NativeScope) error {

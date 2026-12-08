@@ -64,7 +64,7 @@ func (s *Service) ModelsFromRecordRaw(ctx context.Context, organization tracker.
 }
 
 func LegacyModelDefaultsRaw() []byte {
-	return []byte(`{"enabled":true,"normal_model":"gpt-6.1-sol","complex_model":"gpt-6-astra","default_level":"normal","levels":{"normal":{"model":"normal","effort":"high"},"complex":{"model":"normal","effort":"high"},"very_complex":{"model":"complex","effort":"medium"}},"stages":{"plan":{"model":"complex","effort":"low","issue_complexity":false},"code":{"issue_complexity":true},"rework":{"issue_complexity":true},"merge":{"issue_complexity":false},"review":{"issue_complexity":false},"validator":{"model":"complex","effort":"medium","issue_complexity":false},"routine":{"issue_complexity":false},"security_audit":{"issue_complexity":false}}}`)
+	return []byte(`{"enabled":true,"normal_model":"gpt-6.1-sol","complex_model":"gpt-6-astra","backend_kinds":["codex"],"default_level":"normal","levels":{"normal":{"model":"normal","effort":"high"},"complex":{"model":"normal","effort":"high"},"very_complex":{"model":"complex","effort":"medium"}},"stages":{"plan":{"model":"complex","effort":"low","issue_complexity":false},"code":{"issue_complexity":true},"rework":{"issue_complexity":true},"merge":{"issue_complexity":false},"review":{"issue_complexity":false},"validator":{"model":"complex","effort":"medium","issue_complexity":false},"routine":{"issue_complexity":false},"security_audit":{"issue_complexity":false}}}`)
 }
 
 func ModelDefaults() config.ModelSelection {
@@ -100,20 +100,22 @@ func (s *Service) UpdateModels(ctx context.Context, scope hubapi.Scope, operatio
 	if replay, found, err := s.deps.Receipt(ctx, operation, request.IdempotencyKey, hash); found || err != nil {
 		return replay, err
 	}
-	effective := config.ResolveCloudModelSelection(*request.Selection, config.ModelSelection{})
+	sanitized := *request.Selection
+	sanitized.Sources = nil
+	effective := config.ResolveCloudModelSelection(sanitized, config.ModelSelection{})
 	if len(effective.Validate()) > 0 {
 		return nil, hubapi.PublicInvalid("Model selection is invalid")
 	}
-	effective = config.ResolveCloudModelSelection(config.ResolveModelSelection(ModelDefaults(), *request.Selection), config.ModelSelection{})
+	effective = config.ResolveCloudModelSelection(config.ResolveModelSelection(ModelDefaults(), sanitized), config.ModelSelection{})
 	if len(effective.Validate()) > 0 {
 		return nil, hubapi.PublicInvalid("Model selection is invalid")
 	}
-	value := projectsettings.ModelSelection{Revision: request.ExpectedRevision + 1, Selection: request.Selection, Effective: effective}
+	value := projectsettings.ModelSelection{Revision: request.ExpectedRevision + 1, Selection: &sanitized, Effective: effective}
 	raw, err := json.Marshal(value)
 	if err != nil {
 		return nil, err
 	}
-	selection, err := config.MarshalStoredModelSelection(*request.Selection)
+	selection, err := config.MarshalStoredModelSelection(sanitized)
 	if err != nil {
 		return nil, err
 	}

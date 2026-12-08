@@ -374,6 +374,140 @@ func TestCloudModelSelectionLegacyReadAndStrictMutation(t *testing.T) {
 		}
 	})
 
+	t.Run("legacy org cleared backend_kinds with project pinned code backend preserves org level model and effort", func(t *testing.T) {
+		clearedHub := hubfixture.NewHostedSecurity(t)
+		clearedOwner := clearedHub.User(t, "owner", "owner", "owner@example.test", "", "")
+		clearedContent := eventstore.NewContent(clearedHub.Config.RunDetails)
+		orgReceipt, err := clearedContent.PrepareReceipt(t.Context(), eventstore.Receipt{OrganizationID: clearedHub.Primary}, []byte(`{"enabled":true,"backend_kinds":[],"levels":{"normal":{"model":"gpt-6-astra","effort":"medium"}}}`))
+		if err != nil {
+			t.Fatalf("PrepareReceipt(org cleared backend_kinds) error = %v", err)
+		}
+		projReceipt, err := clearedContent.PrepareReceipt(t.Context(), eventstore.Receipt{OrganizationID: clearedHub.Primary}, []byte(`{"stages":{"code":{"backend":"codex"}}}`))
+		if err != nil {
+			t.Fatalf("PrepareReceipt(project pinned code backend) error = %v", err)
+		}
+		if err := clearedHub.Repository.WriteTenant(t.Context(), clearedHub.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+			if err := w.SetOrganizationModels(t.Context(), policystore.OrganizationModels{
+				OrganizationID: clearedHub.Primary,
+				Revision:       1,
+				Payload:        eventstore.Reference(orgReceipt.PayloadObjectKey, orgReceipt.PayloadSHA256, orgReceipt.PayloadBytes, orgReceipt.PayloadContentBytes),
+			}, 0); err != nil {
+				return err
+			}
+			rec, err := w.ProjectRecord(t.Context(), clearedHub.Project)
+			if err != nil {
+				return err
+			}
+			rec.Settings.ModelKey = projReceipt.PayloadObjectKey
+			rec.Settings.ModelSHA256 = projReceipt.PayloadSHA256
+			rec.Settings.ModelBytes = projReceipt.PayloadBytes
+			rec.Settings.ModelContentBytes = projReceipt.PayloadContentBytes
+			return w.UpdateProjectModel(t.Context(), rec.Settings)
+		}); err != nil {
+			t.Fatalf("seed org/project legacy cleared backend_kinds: %v", err)
+		}
+
+		var orgResp projectsettings.ModelSelection
+		orgRes := clearedHub.Request(t, clearedOwner, http.MethodGet, hubfixture.OrganizationBase(clearedHub.Primary)+"/model-selection", nil)
+		hubfixture.RequireStatus(t, orgRes, http.StatusOK)
+		hubfixture.Decode(t, orgRes, &orgResp)
+		if orgResp.Effective.Active() {
+			t.Fatalf("org effective should be inactive without pinned stages: %+v", orgResp.Effective)
+		}
+
+		var projResp projectsettings.ModelSelection
+		projRes := clearedHub.Request(t, clearedOwner, http.MethodGet, clearedHub.Base+"/model-selection", nil)
+		hubfixture.RequireStatus(t, projRes, http.StatusOK)
+		hubfixture.Decode(t, projRes, &projResp)
+		if !projResp.Effective.Active() {
+			t.Fatalf("project effective should be active when code pins codex: %+v", projResp.Effective)
+		}
+
+		var delivered struct {
+			ModelSelection config.ModelSelection `json:"model_selection"`
+		}
+		projectRes := clearedHub.Request(t, clearedOwner, http.MethodGet, clearedHub.Base, nil)
+		hubfixture.RequireStatus(t, projectRes, http.StatusOK)
+		hubfixture.Decode(t, projectRes, &delivered)
+
+		resolved := loadRunnerWorkflow(t, delivered.ModelSelection)
+		codeSel := agentselect.Resolve(t.Context(), agentselect.ResolveRequest[struct{}]{
+			Role:          "code",
+			Config:        resolved.Config,
+			BackendConfig: resolved.Config.Agents.Backends[0],
+		})
+		if codeSel.Err != nil {
+			t.Fatalf("agentselect.Resolve(code) error = %v", codeSel.Err)
+		}
+		if codeSel.Model != "gpt-6-astra" || codeSel.Effort != "medium" {
+			t.Fatalf("pinned Code selection = %q/%q, want gpt-6-astra/medium", codeSel.Model, codeSel.Effort)
+		}
+		for _, role := range []string{"plan", "rework", "merge", "review", "validator", "routine", "security_audit"} {
+			sel := agentselect.Resolve(t.Context(), agentselect.ResolveRequest[struct{}]{
+				Role:          role,
+				Config:        resolved.Config,
+				BackendConfig: resolved.Config.Agents.Backends[0],
+			})
+			if sel.Err != nil {
+				t.Fatalf("agentselect.Resolve(%s) error = %v", role, sel.Err)
+			}
+			if sel.Model != "" || sel.Effort != "" {
+				t.Fatalf("unpinned %s selection = %q/%q, want inactive (empty)", role, sel.Model, sel.Effort)
+			}
+		}
+	})
+
+	t.Run("legacy codex-only policy applies to codex and leaves claude_code route to choose its own model", func(t *testing.T) {
+		codexHub := hubfixture.NewHostedSecurity(t)
+		codexOwner := codexHub.User(t, "owner", "owner", "owner@example.test", "", "")
+		codexContent := eventstore.NewContent(codexHub.Config.RunDetails)
+		orgReceipt, err := codexContent.PrepareReceipt(t.Context(), eventstore.Receipt{OrganizationID: codexHub.Primary}, []byte(`{"enabled":true,"normal_model":"gpt-6.1-sol","complex_model":"gpt-6-astra","backend_kinds":["codex"],"default_level":"normal","levels":{"normal":{"model":"normal","effort":"high"}},"stages":{"code":{"issue_complexity":true}}}`))
+		if err != nil {
+			t.Fatalf("PrepareReceipt(codex-only org) error = %v", err)
+		}
+		if err := codexHub.Repository.WriteTenant(t.Context(), codexHub.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+			return w.SetOrganizationModels(t.Context(), policystore.OrganizationModels{
+				OrganizationID: codexHub.Primary,
+				Revision:       1,
+				Payload:        eventstore.Reference(orgReceipt.PayloadObjectKey, orgReceipt.PayloadSHA256, orgReceipt.PayloadBytes, orgReceipt.PayloadContentBytes),
+			}, 0)
+		}); err != nil {
+			t.Fatalf("seed codex-only org: %v", err)
+		}
+
+		var delivered struct {
+			ModelSelection config.ModelSelection `json:"model_selection"`
+		}
+		projectRes := codexHub.Request(t, codexOwner, http.MethodGet, codexHub.Base, nil)
+		hubfixture.RequireStatus(t, projectRes, http.StatusOK)
+		hubfixture.Decode(t, projectRes, &delivered)
+
+		resolved := loadRunnerWorkflow(t, delivered.ModelSelection)
+		codexSel := agentselect.Resolve(t.Context(), agentselect.ResolveRequest[struct{}]{
+			Role:          "code",
+			Config:        resolved.Config,
+			BackendConfig: config.AgentBackend{ID: "codex-main", Kind: config.AgentBackendCodex},
+		})
+		if codexSel.Err != nil {
+			t.Fatalf("agentselect.Resolve(codex, code) error = %v", codexSel.Err)
+		}
+		if codexSel.Model != "gpt-6.1-sol" || codexSel.Effort != "high" {
+			t.Fatalf("codex Code selection = %q/%q, want gpt-6.1-sol/high", codexSel.Model, codexSel.Effort)
+		}
+
+		claudeSel := agentselect.Resolve(t.Context(), agentselect.ResolveRequest[struct{}]{
+			Role:          "code",
+			Config:        resolved.Config,
+			BackendConfig: config.AgentBackend{ID: "claude-main", Kind: config.AgentBackendClaudeCode},
+		})
+		if claudeSel.Err != nil {
+			t.Fatalf("agentselect.Resolve(claude_code, code) error = %v", claudeSel.Err)
+		}
+		if claudeSel.Model != "" || claudeSel.Effort != "" {
+			t.Fatalf("claude_code Code selection = %q/%q, want empty (route chooses own model)", claudeSel.Model, claudeSel.Effort)
+		}
+	})
+
 	for _, tc := range []struct {
 		name         string
 		seedCodeRow  bool
