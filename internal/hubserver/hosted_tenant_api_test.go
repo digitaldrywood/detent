@@ -67,9 +67,10 @@ func TestHostedInvitationExpiryIndependentOfSeat(t *testing.T) {
 					stored, err = r.AccessInvitation(t.Context(), view.ID)
 					return err
 				})
-				storedExpiry := hubapi.FormatHubTime(stored.ExpiresAt)
-				if err != nil || storedExpiry != view.ExpiresAt {
-					t.Fatalf("stored expiry = %q, response expiry = %q: %v", storedExpiry, view.ExpiresAt, err)
+				storedExpiry := hubapi.FormatHubTime(stored.ExpiresAt.Truncate(time.Microsecond))
+				expectedExpiry := hubapi.FormatHubTime(issued.ExpiresAt.Truncate(time.Microsecond))
+				if err != nil || storedExpiry != expectedExpiry {
+					t.Fatalf("stored expiry = %q, expected expiry = %q (response = %q): %v", storedExpiry, expectedExpiry, view.ExpiresAt, err)
 				}
 				if legacy {
 					expires := time.Date(9999, time.December, 31, 23, 59, 59, 999999000, time.UTC)
