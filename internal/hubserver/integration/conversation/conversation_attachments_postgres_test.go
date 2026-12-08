@@ -44,6 +44,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/orgsettings"
 	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -3997,6 +3998,121 @@ func TestConversationAttachmentPostgresReclaimRunnerEventOverlap(t *testing.T) {
 			gotAnswerRaw, err := shared.ReadDetail(t.Context(), string(org), answerRef)
 			if err != nil || !bytes.Equal(gotAnswerRaw, answerRaw) {
 				t.Fatalf("committed answer comment body after sweep = %q, %v; want %q", gotAnswerRaw, err, answerRaw)
+			}
+
+			// Pending runner_project_configurations.request_payload_object_key protects its shared blob and archive charge from conversation attachment sweep and replay.
+			cfgPolicy := hubfixture.Policy()
+			cfgView := runnerauth.ProjectConfiguration{
+				ProjectID:         string(native.Project.ID),
+				Authority:         "hub_configuration",
+				ConfigRevision:    strings.Repeat("a", 64),
+				Registered:        true,
+				RuntimeRegistered: true,
+				Source:            "configured_committed_workflow",
+				SelectedPolicy:    &cfgPolicy,
+				EffectivePolicy:   &cfgPolicy,
+				ObservedAt:        now,
+			}
+			hubfixture.RequireStatus(t, h.Request(t, http.MethodPost, native.Base+"/machines/"+string(runner.Binding.MachineID)+"/heartbeat", runner.Redemption.Credential, map[string]any{
+				"display_name":          "runner",
+				"capacity":              2,
+				"version":               "test",
+				"protocol_major":        2,
+				"backend_isolation":     runner.Redemption.BackendIsolation,
+				"project_configuration": cfgView,
+			}), http.StatusOK)
+			operator := hubfixture.MCP(t, h.Handler(), hubfixture.MCPPath(org), h.AdminToken())
+			var currentCfg runnerauth.ProjectConfiguration
+			if err := json.Unmarshal(hubfixture.MCPData(t, operator("tools/call", operatortool.LocalProjectConfiguration, operatortool.LocalProjectArguments{
+				ProjectID: string(native.Project.ID),
+				RunnerID:  runner.Binding.RunnerID,
+			}), false), &currentCfg); err != nil {
+				t.Fatalf("read initial runner configuration: %v", err)
+			}
+			if currentCfg.EffectivePolicy == nil {
+				t.Fatalf("initial runner configuration missing effective policy: %+v", currentCfg)
+			}
+			cfgRequestID := fmt.Sprintf("cfg-overlap-%d", i)
+			var queuedCfg runnerauth.ProjectConfiguration
+			if err := json.Unmarshal(hubfixture.MCPData(t, operator("tools/call", "drain_local_project", operatortool.LocalProjectArguments{
+				ProjectID:              string(native.Project.ID),
+				RunnerID:               runner.Binding.RunnerID,
+				ExpectedRunnerRevision: currentCfg.RunnerRevision,
+				RequestID:              cfgRequestID,
+				ExpectedConfigRevision: currentCfg.ConfigRevision,
+				ExpectedPolicyID:       currentCfg.EffectivePolicy.ID,
+			}), false), &queuedCfg); err != nil {
+				t.Fatalf("queue pending runner configuration command: %v", err)
+			}
+			if !queuedCfg.Pending || queuedCfg.RequestID != cfgRequestID {
+				t.Fatalf("queued runner configuration = %+v; want pending request %q", queuedCfg, cfgRequestID)
+			}
+			var intentKey, intentSHA string
+			var intentBytes, intentContentBytes int64
+			if err := admin.QueryRowContext(t.Context(), `SELECT request_payload_object_key, request_payload_sha256, request_payload_bytes, request_payload_content_bytes FROM runner_project_configurations WHERE organization_id=$1 AND runner_id=$2 AND project_id=$3`, org, runner.Binding.RunnerID, native.Project.ID).Scan(&intentKey, &intentSHA, &intentBytes, &intentContentBytes); err != nil {
+				t.Fatalf("query pending runner configuration payload: %v", err)
+			}
+			intentRef := attachment.ArchiveReference{
+				Key:              intentKey,
+				SHA256:           intentSHA,
+				CompressedSize:   intentBytes,
+				UncompressedSize: intentContentBytes,
+				Codec:            "gzip",
+				SchemaVersion:    1,
+				Kind:             "archive",
+				Retention:        attachment.ArchiveRetention,
+			}
+			intentRaw, err := shared.ReadDetail(t.Context(), string(org), intentRef)
+			if err != nil {
+				t.Fatalf("read pending runner configuration intent bytes: %v", err)
+			}
+			var cfgArchiveID string
+			var cfgArchiveChargeBefore int64
+			if err := admin.QueryRowContext(t.Context(), `SELECT id, collaboration_bytes FROM archive_objects WHERE organization_id=$1 AND object_key=$2 AND sha256=$3`, org, intentRef.Key, intentRef.SHA256).Scan(&cfgArchiveID, &cfgArchiveChargeBefore); err != nil {
+				t.Fatalf("query pending runner configuration archive charge: %v", err)
+			}
+			if cfgArchiveChargeBefore != intentRef.CompressedSize {
+				t.Fatalf("pending runner configuration archive charge before = %d; want %d", cfgArchiveChargeBefore, intentRef.CompressedSize)
+			}
+			var cfgCollabChargeBefore int64
+			if err := admin.QueryRowContext(t.Context(), `SELECT value FROM hosted_usage_counters WHERE organization_id=$1 AND name='collaboration_bytes'`, org).Scan(&cfgCollabChargeBefore); err != nil {
+				t.Fatalf("query collaboration_bytes before shared config attachment: %v", err)
+			}
+			cfgAtt := uploadConversationAttachmentHTTP(t, h.Handler(), native.Base, h.AdminToken(), convID, "pending-config-intent.json", "application/json", intentRaw)
+			hubfixture.RequireStatus(t, h.Request(t, http.MethodDelete, cfgAtt.URL, h.AdminToken(), nil), http.StatusNoContent)
+			if swept, err := sweeper.SweepAttachments(t.Context()); err != nil || swept != 0 {
+				t.Fatalf("sweep with pending runner configuration request_payload_object_key = %d, %v; want 0, nil", swept, err)
+			}
+			if swept, err := sweeper.SweepAttachments(t.Context()); err != nil || swept != 0 {
+				t.Fatalf("replayed sweep with pending runner configuration request_payload_object_key = %d, %v; want 0, nil", swept, err)
+			}
+			gotIntentRaw, err := shared.ReadDetail(t.Context(), string(org), intentRef)
+			if err != nil || !bytes.Equal(gotIntentRaw, intentRaw) {
+				t.Fatalf("pending runner configuration intent blob after sweep = %q, %v; want %q", gotIntentRaw, err, intentRaw)
+			}
+			var reloadedCfg runnerauth.ProjectConfiguration
+			if err := json.Unmarshal(hubfixture.MCPData(t, operator("tools/call", operatortool.LocalProjectConfiguration, operatortool.LocalProjectArguments{
+				ProjectID: string(native.Project.ID),
+				RunnerID:  runner.Binding.RunnerID,
+			}), false), &reloadedCfg); err != nil {
+				t.Fatalf("reload pending runner configuration after sweep: %v", err)
+			}
+			if !reloadedCfg.Pending || reloadedCfg.RequestID != cfgRequestID {
+				t.Fatalf("reloaded runner configuration after sweep = %+v; want pending request %q", reloadedCfg, cfgRequestID)
+			}
+			var cfgArchiveChargeAfter int64
+			if err := admin.QueryRowContext(t.Context(), `SELECT collaboration_bytes FROM archive_objects WHERE organization_id=$1 AND id=$2`, org, cfgArchiveID).Scan(&cfgArchiveChargeAfter); err != nil {
+				t.Fatalf("query pending runner configuration archive charge after sweep: %v", err)
+			}
+			if cfgArchiveChargeAfter != cfgArchiveChargeBefore {
+				t.Fatalf("pending runner configuration archive charge after sweep = %d; want %d", cfgArchiveChargeAfter, cfgArchiveChargeBefore)
+			}
+			var cfgCollabChargeAfter int64
+			if err := admin.QueryRowContext(t.Context(), `SELECT value FROM hosted_usage_counters WHERE organization_id=$1 AND name='collaboration_bytes'`, org).Scan(&cfgCollabChargeAfter); err != nil {
+				t.Fatalf("query collaboration_bytes after sweep: %v", err)
+			}
+			if cfgCollabChargeAfter < cfgCollabChargeBefore {
+				t.Fatalf("collaboration_bytes after sweep = %d; want >= %d (pending configuration charge retained)", cfgCollabChargeAfter, cfgCollabChargeBefore)
 			}
 		})
 	}
