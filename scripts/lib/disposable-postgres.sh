@@ -139,7 +139,7 @@ postgres \
     -c synchronous_commit=off \
     -c full_page_writes=off \
     -c autovacuum=off \
-    -c shared_buffers=256MB \
+    -c shared_buffers=512MB \
     -c max_locks_per_transaction=256 \
     -c checkpoint_timeout=1h \
     -c max_wal_size=4GB \

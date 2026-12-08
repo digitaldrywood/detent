@@ -40,7 +40,8 @@ GOMAXPROCS ?= $(TEST_PROCS)
 export GOMAXPROCS
 TEST_TIMEOUT ?= 10m
 RACE_TEST_TIMEOUT ?= 30m
-GO_TEST := env -u DETENT_API_TOKEN go test -p $(TEST_PROCS) -timeout=$(TEST_TIMEOUT)
+TEST_PARALLEL ?= $(TEST_PROCS)
+GO_TEST := env -u DETENT_API_TOKEN go test -p $(TEST_PROCS) -parallel $(TEST_PARALLEL) -timeout=$(TEST_TIMEOUT)
 GOLANGCI_LINT_VERSION_FILE := .golangci-version
 GOLANGCI_LINT_VERSION := $(shell cat $(GOLANGCI_LINT_VERSION_FILE))
 GOLANGCI_LINT_TOOLCHAIN := $(shell awk '/^toolchain / { print $$2 }' go.mod)
@@ -176,8 +177,9 @@ build: assets generate-docs
 	@mkdir -p tmp
 	go build -ldflags "$(LDFLAGS)" -o $(BINARY_PATH) $(CMD_PACKAGE)
 
+TEST_PKGS ?= ./...
 test: generate-docs
-	$(GO_TEST) ./...
+	$(GO_TEST) $(TEST_PKGS)
 
 test-fast: generate-docs
 	$(GO_TEST) -short -timeout=10m ./...

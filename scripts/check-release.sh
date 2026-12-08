@@ -30,19 +30,25 @@ if [ "$#" -gt 1 ]; then
         lint) make lint TEST_PROCS="$procs" ;;
         race)
             trap cleanup_disposable_postgres EXIT
-            start_disposable_postgres release 2048
-            make -o generate-docs test-race TEST_PROCS="$procs" RACE_TEST_TIMEOUT=15m
+            start_disposable_postgres race 1024
+            make -o generate-docs test-race TEST_PROCS="$procs" TEST_PARALLEL="${TEST_PARALLEL:-$procs}" RACE_TEST_TIMEOUT=15m
             ;;
         subprocess-lifecycle) env -u DETENT_API_TOKEN go test -race ./internal/claudecode ./internal/codex -run '^(TestRunTurnCancellationKillsChildProcessGroup|TestRunTurnDetectsExitedParentWithInheritedStdout|TestLocalTransportCloseKillsChildProcessGroup|TestLocalTransportReapsChildAfterParentExits)$' -count=20 -timeout=5m ;;
         full)
             trap cleanup_disposable_postgres EXIT
             start_disposable_postgres release 2048
-            make -o generate-docs test TEST_PROCS="$procs" TEST_TIMEOUT=35m
+            pkgs=()
+            if ordered=$(python3 scripts/check-release.py full-packages) && [ -n "$ordered" ]; then
+                while IFS= read -r pkg; do pkgs+=("$pkg"); done <<< "$ordered"
+            else
+                pkgs=(./...)
+            fi
+            make -o generate-docs test TEST_PROCS="$procs" TEST_PARALLEL="${TEST_PARALLEL:-$procs}" TEST_TIMEOUT=35m TEST_PKGS="${pkgs[*]}"
             ;;
         security) make security ;;
         browser)
             trap cleanup_disposable_postgres EXIT
-            start_disposable_postgres release 2048
+            start_disposable_postgres browser 1024
             specs=()
             if selection=$(python3 scripts/check-release.py browser-specs) && [ -n "$selection" ]; then
                 while IFS= read -r spec; do specs+=("$spec"); done <<< "$selection"
@@ -59,9 +65,7 @@ fi
 started=$SECONDS
 finish_release() {
     local result=$1
-    cleanup_disposable_postgres
     printf 'check-release finished: exit=%s wall=%ss\n' "$result" "$((SECONDS - started))"
 }
 trap 'finish_release "$?"' EXIT
-start_disposable_postgres release 2048
 python3 scripts/check-release.py "$procs"
