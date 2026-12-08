@@ -274,17 +274,34 @@ func (s *session) diagnosticAttempts(ctx context.Context, projects []string, fro
 	return nil
 }
 
+const diagnosticsUsageQuery = `WITH req AS MATERIALIZED (
+ SELECT r.attempt_id,r.project_id FROM unnest($2::text[],$3::text[]) r(attempt_id,project_id) ORDER BY r.attempt_id LIMIT $4
+), current_rows AS MATERIALIZED (
+ SELECT u.attempt_id,u.period,u.provider,u.model,u.cost_estimate AS cost,u.input+u.output AS tokens,u.complete,u.project_id=r.project_id AS owned
+ FROM req r
+ JOIN report_usage_current u ON u.organization_id=$1 AND u.attempt_id=r.attempt_id
+), combined AS (
+ SELECT attempt_id,period,provider,model,cost,tokens,complete,owned FROM current_rows
+ UNION ALL
+ SELECT u.attempt_id,u.period,u.provider,u.model,u.cost_estimate AS cost,u.input+u.output AS tokens,true AS complete,u.project_id=r.project_id AND upper(u.currency)='USD' AS owned
+ FROM req r
+ JOIN attempt_usage u ON u.organization_id=$1 AND u.attempt_id=r.attempt_id
+ WHERE NOT EXISTS (SELECT 1 FROM current_rows c WHERE c.attempt_id=r.attempt_id)
+)
+SELECT u.attempt_id,u.period,u.cost,u.tokens,u.complete,u.owned
+FROM combined u
+ORDER BY u.attempt_id,u.period,u.provider,u.model
+LIMIT $5`
+
 func (s *session) diagnosticUsage(ctx context.Context, out *diagnosticstore.Snapshot) error {
+	if len(out.AttemptRecords) == 0 {
+		return nil
+	}
 	ids, owners := make([]string, len(out.AttemptRecords)), make([]string, len(out.AttemptRecords))
 	for index, attempt := range out.AttemptRecords {
 		ids[index], owners[index] = attempt.ID, string(attempt.ProjectID)
 	}
-	rows, err := s.db.Query(ctx, `SELECT u.attempt_id,u.period,u.cost,u.tokens,u.complete,u.owned FROM (SELECT u.attempt_id,u.period,u.provider,u.model,u.cost,u.tokens,u.complete,u.project_id=r.project_id AND upper(u.currency)='USD' AS owned
- FROM (SELECT r.attempt_id,r.project_id FROM unnest($2::text[],$3::text[]) r(attempt_id,project_id) ORDER BY r.attempt_id LIMIT $4) r
- LEFT JOIN LATERAL (SELECT true AS present FROM report_usage_current c WHERE c.organization_id=$1 AND c.attempt_id=r.attempt_id LIMIT 1) c ON true
- CROSS JOIN LATERAL (SELECT u.attempt_id,u.project_id,u.period,u.provider,u.model,u.input+u.output AS tokens,u.cost_estimate AS cost,u.complete,'USD' AS currency FROM report_usage_current u WHERE c.present AND u.organization_id=$1 AND u.attempt_id=r.attempt_id
- UNION ALL SELECT u.attempt_id,u.project_id,u.period,u.provider,u.model,u.input+u.output,u.cost_estimate,true,u.currency FROM attempt_usage u WHERE c.present IS NULL AND u.organization_id=$1 AND u.attempt_id=r.attempt_id) u LIMIT $5
-) u ORDER BY u.attempt_id,u.period,u.provider,u.model`, s.organization, ids, owners, len(ids), diagnosticstore.Limit+1)
+	rows, err := s.db.Query(ctx, diagnosticsUsageQuery, s.organization, ids, owners, len(ids), diagnosticstore.Limit+1)
 	if err != nil {
 		return mapError(ctx, err)
 	}
