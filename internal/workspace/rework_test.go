@@ -620,6 +620,9 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 		requireCurrentBase bool
 		advanceBase        bool
 		itemCommit         bool
+		dirtyStaged        bool
+		dirtyUnstaged      bool
+		dirtyConflict      bool
 		conflict           bool
 		staleFence         bool
 		wantStatus         MergePrepareStatus
@@ -646,6 +649,32 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 			advanceBase:        true,
 			wantStatus:         MergePrepareStatusClean,
 			wantFastForwarded:  true,
+		},
+		{
+			name:               "stale base with nonconflicting uncommitted edit fast-forwards and preserves edit",
+			requireCurrentBase: true,
+			advanceBase:        true,
+			dirtyUnstaged:      true,
+			wantStatus:         MergePrepareStatusDirty,
+			wantFastForwarded:  true,
+		},
+		{
+			name:               "stale base with item commit and staged+unstaged edits rebases and preserves edits",
+			requireCurrentBase: true,
+			advanceBase:        true,
+			itemCommit:         true,
+			dirtyStaged:        true,
+			dirtyUnstaged:      true,
+			wantStatus:         MergePrepareStatusDirty,
+			wantRebased:        true,
+		},
+		{
+			name:               "stale base with conflicting uncommitted edit restores edit and reports conflict",
+			requireCurrentBase: true,
+			advanceBase:        true,
+			dirtyConflict:      true,
+			conflict:           true,
+			wantStatus:         MergePrepareStatusConflict,
 		},
 		{
 			name:               "stale base with conflict aborts cleanly and reports conflict",
@@ -683,10 +712,24 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 				runGit(t, f.info.Path, "reset", "--hard", oldBase)
 			}
 			headBefore := strings.TrimSpace(runGit(t, f.info.Path, "rev-parse", "HEAD"))
+			if tc.dirtyStaged {
+				writeCheckpointFile(t, f.info.Path, "staged-pending.txt", "pending staged edit\n")
+				runGit(t, f.info.Path, "add", "staged-pending.txt")
+			}
+			if tc.dirtyUnstaged {
+				writeCheckpointFile(t, f.info.Path, "README.md", "pending unstaged edit\n")
+			}
+			if tc.dirtyConflict {
+				writeCheckpointFile(t, f.info.Path, "README.md", "conflicting local edit\n")
+			}
 
 			currentBase := oldBase
 			if tc.advanceBase {
-				if tc.conflict {
+				if tc.dirtyConflict {
+					writeCheckpointFile(t, f.source, "README.md", "upstream conflicting readme\n")
+					runGit(t, f.source, "add", "README.md")
+					runGit(t, f.source, "commit", "-m", "upstream conflict readme")
+				} else if tc.conflict {
 					writeCheckpointFile(t, f.source, "feature.txt", "upstream conflict\n")
 					runGit(t, f.source, "add", "feature.txt")
 					runGit(t, f.source, "commit", "-m", "upstream conflict")
@@ -734,11 +777,21 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 				if paused, pErr := rebaseInProgress(t.Context(), f.info.Path); pErr != nil || paused {
 					t.Fatalf("conflict left paused rebase: paused=%t err=%v", paused, pErr)
 				}
-				if len(result.ConflictPaths) == 0 || result.ConflictPaths[0] != "feature.txt" {
-					t.Fatalf("ConflictPaths = %v, want [feature.txt]", result.ConflictPaths)
+				wantConflictPath := "feature.txt"
+				if tc.dirtyConflict {
+					wantConflictPath = "README.md"
+				}
+				if len(result.ConflictPaths) == 0 || result.ConflictPaths[0] != wantConflictPath {
+					t.Fatalf("ConflictPaths = %v, want [%s]", result.ConflictPaths, wantConflictPath)
 				}
 				if headAfter != headBefore {
 					t.Fatalf("conflict changed HEAD from %s to %s", headBefore, headAfter)
+				}
+				if tc.dirtyConflict {
+					if got := readFile(t, filepath.Join(f.info.Path, "README.md")); got != "conflicting local edit\n" {
+						t.Fatalf("dirty conflict lost pending edit: %q", got)
+					}
+					return
 				}
 				_, finalizeErr := f.backend.FinalizeNativeWork(t.Context(), f.info, issue, validate)
 				var incomplete *SourceFinalizationIncomplete
@@ -761,12 +814,30 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 				if got := readFile(t, filepath.Join(f.info.Path, "gate-update.txt")); got != "new gate script\n" {
 					t.Fatalf("rebased worktree missing current base update: %q", got)
 				}
+				if tc.dirtyStaged {
+					if got := runGit(t, f.info.Path, "show", ":staged-pending.txt"); got != "pending staged edit\n" {
+						t.Fatalf("rebased index lost staged edit: %q", got)
+					}
+				}
+				if tc.dirtyUnstaged {
+					if got := readFile(t, filepath.Join(f.info.Path, "README.md")); got != "pending unstaged edit\n" {
+						t.Fatalf("rebased worktree lost unstaged edit: %q", got)
+					}
+				}
 				return
 			}
 
 			if tc.wantFastForwarded {
 				if headAfter != currentBase {
 					t.Fatalf("fast-forwarded HEAD = %s, want %s", headAfter, currentBase)
+				}
+				if got := readFile(t, filepath.Join(f.info.Path, "gate-update.txt")); got != "new gate script\n" {
+					t.Fatalf("fast-forwarded worktree missing current base update: %q", got)
+				}
+				if tc.dirtyUnstaged {
+					if got := readFile(t, filepath.Join(f.info.Path, "README.md")); got != "pending unstaged edit\n" {
+						t.Fatalf("fast-forwarded worktree lost unstaged edit: %q", got)
+					}
 				}
 				return
 			}

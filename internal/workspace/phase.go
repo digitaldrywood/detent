@@ -101,14 +101,30 @@ func (l *LocalGit) verifyRetainedItemPhaseCheckout(ctx context.Context, info Inf
 	if _, err := l.verifyReworkBranch(ctx, info, issue); err != nil {
 		return err
 	}
-	if issue.PublishedChangeHeadSHA == "" || issue.RequireCurrentBase {
+	published := issue.PublishedChangeHeadSHA
+	receiptHead := ""
+	if issue.PhaseSource != nil {
+		receiptHead = issue.PhaseSource.HeadSHA
+	}
+	if published == "" && receiptHead == "" {
 		return nil
 	}
-	head, err := gitexec.ReadPublicationSource(ctx, info.Path, "rev-parse", "--verify", "refs/heads/"+info.Branch+"^{commit}")
+	headOut, err := gitexec.ReadPublicationSource(ctx, info.Path, "rev-parse", "--verify", "refs/heads/"+info.Branch+"^{commit}")
 	if err != nil {
 		return err
 	}
-	return verifyPublishedChangeAncestry(ctx, info.Path, issue.PublishedChangeHeadSHA, strings.TrimSpace(head))
+	head := strings.TrimSpace(headOut)
+	if receiptHead != "" {
+		if err := verifyPublishedChangeAncestry(ctx, info.Path, receiptHead, head); err != nil {
+			return err
+		}
+	}
+	if published != "" && published != receiptHead && (!issue.RequireCurrentBase || receiptHead == "") {
+		if err := verifyPublishedChangeAncestry(ctx, info.Path, published, head); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func verifyPublishedChangeAncestry(ctx context.Context, path, published, head string) error {
