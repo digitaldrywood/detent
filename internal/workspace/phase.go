@@ -4,11 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
 	"github.com/digitaldrywood/detent/internal/workspace/phasegit"
+)
+
+const (
+	worktreePhaseRebaseFromRef = "refs/worktree/detent-phase-rebase/from"
+	worktreePhaseRebaseToRef   = "refs/worktree/detent-phase-rebase/to"
 )
 
 var ErrItemPhaseSource = errors.New("item phase source requires recovery")
@@ -115,16 +121,97 @@ func (l *LocalGit) verifyRetainedItemPhaseCheckout(ctx context.Context, info Inf
 	}
 	head := strings.TrimSpace(headOut)
 	if receiptHead != "" {
-		if err := verifyPublishedChangeAncestry(ctx, info.Path, receiptHead, head); err != nil {
+		if err := verifyRetainedPhaseAncestry(ctx, info.Path, receiptHead, head, issue.RequireCurrentBase); err != nil {
 			return err
 		}
 	}
 	if published != "" && published != receiptHead && (!issue.RequireCurrentBase || receiptHead == "") {
-		if err := verifyPublishedChangeAncestry(ctx, info.Path, published, head); err != nil {
+		if err := verifyRetainedPhaseAncestry(ctx, info.Path, published, head, issue.RequireCurrentBase); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func verifyRetainedPhaseAncestry(ctx context.Context, path, target, head string, requireCurrentBase bool) error {
+	err := verifyPublishedChangeAncestry(ctx, path, target, head)
+	if err == nil || !requireCurrentBase {
+		return err
+	}
+	if from, to, ok := readWorktreePhaseRebase(ctx, path); ok {
+		if verifyPublishedChangeAncestry(ctx, path, target, from) == nil &&
+			verifyPublishedChangeAncestry(ctx, path, to, head) == nil {
+			return nil
+		}
+	}
+	if rebasedCommitsPreserved(ctx, path, target, head) {
+		return nil
+	}
+	return err
+}
+
+func recordWorktreePhaseRebase(ctx context.Context, path, origHead, rebasedHead string, issue Issue) error {
+	if !gitexec.ValidHead(origHead) || !gitexec.ValidHead(rebasedHead) || origHead == rebasedHead {
+		return nil
+	}
+	from := origHead
+	if existingFrom, existingTo, ok := readWorktreePhaseRebase(ctx, path); ok {
+		target := ""
+		if issue.PhaseSource != nil {
+			target = issue.PhaseSource.HeadSHA
+		}
+		if target == "" {
+			target = issue.PublishedChangeHeadSHA
+		}
+		if (target == "" || verifyPublishedChangeAncestry(ctx, path, target, origHead) != nil) &&
+			verifyPublishedChangeAncestry(ctx, path, existingTo, origHead) == nil {
+			from = existingFrom
+		}
+	}
+	if _, err := runGitAt(ctx, path, "-c", "core.hooksPath="+os.DevNull, "update-ref", "--no-deref", worktreePhaseRebaseFromRef, from); err != nil {
+		return fmt.Errorf("record phase rebase source: %w", err)
+	}
+	if _, err := runGitAt(ctx, path, "-c", "core.hooksPath="+os.DevNull, "update-ref", "--no-deref", worktreePhaseRebaseToRef, rebasedHead); err != nil {
+		return fmt.Errorf("record phase rebase head: %w", err)
+	}
+	return nil
+}
+
+func readWorktreePhaseRebase(ctx context.Context, path string) (string, string, bool) {
+	fromOut, err := gitexec.ReadPublicationSource(ctx, path, "rev-parse", "--verify", "--quiet", worktreePhaseRebaseFromRef+"^{commit}")
+	if err != nil {
+		return "", "", false
+	}
+	toOut, err := gitexec.ReadPublicationSource(ctx, path, "rev-parse", "--verify", "--quiet", worktreePhaseRebaseToRef+"^{commit}")
+	if err != nil {
+		return "", "", false
+	}
+	from, to := strings.TrimSpace(fromOut), strings.TrimSpace(toOut)
+	if !gitexec.ValidHead(from) || !gitexec.ValidHead(to) {
+		return "", "", false
+	}
+	return from, to, true
+}
+
+func rebasedCommitsPreserved(ctx context.Context, path, target, head string) bool {
+	if !gitexec.ValidHead(target) || !gitexec.ValidHead(head) {
+		return false
+	}
+	output, err := gitexec.ReadPublicationSource(ctx, path, "cherry", head, target)
+	if err != nil {
+		return false
+	}
+	sawEquivalent := false
+	for line := range strings.SplitSeq(output, "\n") {
+		if line == "" {
+			continue
+		}
+		if !strings.HasPrefix(line, "- ") {
+			return false
+		}
+		sawEquivalent = true
+	}
+	return sawEquivalent
 }
 
 func verifyPublishedChangeAncestry(ctx context.Context, path, published, head string) error {

@@ -620,9 +620,10 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 		requireCurrentBase bool
 		advanceBase        bool
 		itemCommit         bool
-		dirtyStaged        bool
-		dirtyUnstaged      bool
-		dirtyConflict      bool
+		dirtyStaged               bool
+		dirtyUnstaged             bool
+		dirtyStagedDeleteReplaced bool
+		dirtyConflict             bool
 		conflict           bool
 		staleFence         bool
 		wantStatus         MergePrepareStatus
@@ -667,6 +668,15 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 			dirtyUnstaged:      true,
 			wantStatus:         MergePrepareStatusDirty,
 			wantRebased:        true,
+		},
+		{
+			name:                      "stale base with staged deletion and untracked replacement preserves both index deletion and working-tree bytes",
+			requireCurrentBase:        true,
+			advanceBase:               true,
+			itemCommit:                true,
+			dirtyStagedDeleteReplaced: true,
+			wantStatus:                MergePrepareStatusDirty,
+			wantRebased:               true,
 		},
 		{
 			name:               "stale base with conflicting uncommitted edit restores edit and reports conflict",
@@ -718,6 +728,10 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 			}
 			if tc.dirtyUnstaged {
 				writeCheckpointFile(t, f.info.Path, "README.md", "pending unstaged edit\n")
+			}
+			if tc.dirtyStagedDeleteReplaced {
+				runGit(t, f.info.Path, "rm", "--cached", "README.md")
+				writeCheckpointFile(t, f.info.Path, "README.md", "untracked replacement bytes\n")
 			}
 			if tc.dirtyConflict {
 				writeCheckpointFile(t, f.info.Path, "README.md", "conflicting local edit\n")
@@ -822,6 +836,18 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 				if tc.dirtyUnstaged {
 					if got := readFile(t, filepath.Join(f.info.Path, "README.md")); got != "pending unstaged edit\n" {
 						t.Fatalf("rebased worktree lost unstaged edit: %q", got)
+					}
+				}
+				if tc.dirtyStagedDeleteReplaced {
+					if got := strings.TrimSpace(runGit(t, f.info.Path, "diff", "--cached", "--name-status", "--", "README.md")); got != "D\tREADME.md" {
+						t.Fatalf("rebased index lost staged deletion: %q", got)
+					}
+					if got := readFile(t, filepath.Join(f.info.Path, "README.md")); got != "untracked replacement bytes\n" {
+						t.Fatalf("rebased worktree lost replacement bytes: %q", got)
+					}
+					status := runGit(t, f.info.Path, "status", "--porcelain=v1", "--", "README.md")
+					if !strings.Contains(status, "D  README.md\n") || !strings.Contains(status, "?? README.md\n") {
+						t.Fatalf("rebased status = %q, want both staged deletion and untracked replacement", status)
 					}
 				}
 				return
