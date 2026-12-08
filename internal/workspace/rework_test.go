@@ -612,6 +612,172 @@ func TestGitIndexChecksumDetectsChangeUnderSkipHash(t *testing.T) {
 	}
 }
 
+func TestPrepareReworkRequireCurrentBase(t *testing.T) {
+	t.Parallel()
+	staleFenceErr := errors.New("stale fencing token")
+	for _, tc := range []struct {
+		name               string
+		requireCurrentBase bool
+		advanceBase        bool
+		itemCommit         bool
+		conflict           bool
+		staleFence         bool
+		wantStatus         MergePrepareStatus
+		wantRebased        bool
+		wantFastForwarded  bool
+	}{
+		{
+			name:               "checkpoint on current base stays unchanged",
+			requireCurrentBase: true,
+			itemCommit:         true,
+			wantStatus:         MergePrepareStatusClean,
+		},
+		{
+			name:               "stale base with item commit rebases onto current base",
+			requireCurrentBase: true,
+			advanceBase:        true,
+			itemCommit:         true,
+			wantStatus:         MergePrepareStatusClean,
+			wantRebased:        true,
+		},
+		{
+			name:               "stale base without item commits fast-forwards to current base",
+			requireCurrentBase: true,
+			advanceBase:        true,
+			wantStatus:         MergePrepareStatusClean,
+			wantFastForwarded:  true,
+		},
+		{
+			name:               "stale base with conflict aborts cleanly and reports conflict",
+			requireCurrentBase: true,
+			advanceBase:        true,
+			itemCommit:         true,
+			conflict:           true,
+			wantStatus:         MergePrepareStatusConflict,
+		},
+		{
+			name:               "stale base without current-base intent preserves existing head",
+			requireCurrentBase: false,
+			advanceBase:        true,
+			itemCommit:         true,
+			wantStatus:         MergePrepareStatusClean,
+		},
+		{
+			name:               "stale fence refuses before modifying checkout",
+			requireCurrentBase: true,
+			advanceBase:        true,
+			itemCommit:         true,
+			staleFence:         true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newLandingFixture(t)
+			oldBase := strings.TrimSpace(runGit(t, f.remote, "rev-parse", "refs/heads/main"))
+
+			if tc.itemCommit {
+				writeCheckpointFile(t, f.info.Path, "feature.txt", "item work\n")
+				runGit(t, f.info.Path, "add", "feature.txt")
+				runGit(t, f.info.Path, "commit", "-m", "item work")
+			} else {
+				runGit(t, f.info.Path, "reset", "--hard", oldBase)
+			}
+			headBefore := strings.TrimSpace(runGit(t, f.info.Path, "rev-parse", "HEAD"))
+
+			currentBase := oldBase
+			if tc.advanceBase {
+				if tc.conflict {
+					writeCheckpointFile(t, f.source, "feature.txt", "upstream conflict\n")
+					runGit(t, f.source, "add", "feature.txt")
+					runGit(t, f.source, "commit", "-m", "upstream conflict")
+				} else {
+					writeCheckpointFile(t, f.source, "gate-update.txt", "new gate script\n")
+					runGit(t, f.source, "add", "gate-update.txt")
+					runGit(t, f.source, "commit", "-m", "advance target branch")
+				}
+				runGit(t, f.source, "push", "origin", "main")
+				currentBase = strings.TrimSpace(runGit(t, f.remote, "rev-parse", "refs/heads/main"))
+			}
+
+			issue := f.issue
+			issue.NativeRework = true
+			issue.RequireCurrentBase = tc.requireCurrentBase
+			validate := func(ctx context.Context) error {
+				if tc.staleFence {
+					return staleFenceErr
+				}
+				return ctx.Err()
+			}
+
+			result, err := f.backend.PrepareRework(t.Context(), f.info, issue, MergePrepareOptions{TargetBranch: "main"}, validate)
+			if tc.staleFence {
+				if !errors.Is(err, staleFenceErr) {
+					t.Fatalf("PrepareRework() err = %v, want %v", err, staleFenceErr)
+				}
+				if got := strings.TrimSpace(runGit(t, f.info.Path, "rev-parse", "HEAD")); got != headBefore {
+					t.Fatalf("stale fence mutated HEAD from %s to %s", headBefore, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("PrepareRework() error = %v", err)
+			}
+			if result.Status != tc.wantStatus {
+				t.Fatalf("PrepareRework() status = %q, want %q (result=%+v)", result.Status, tc.wantStatus, result)
+			}
+			if result.BaseSHA != currentBase {
+				t.Fatalf("PrepareRework() base = %q, want %q", result.BaseSHA, currentBase)
+			}
+
+			headAfter := strings.TrimSpace(runGit(t, f.info.Path, "rev-parse", "HEAD"))
+			if tc.conflict {
+				if paused, pErr := rebaseInProgress(t.Context(), f.info.Path); pErr != nil || paused {
+					t.Fatalf("conflict left paused rebase: paused=%t err=%v", paused, pErr)
+				}
+				if len(result.ConflictPaths) == 0 || result.ConflictPaths[0] != "feature.txt" {
+					t.Fatalf("ConflictPaths = %v, want [feature.txt]", result.ConflictPaths)
+				}
+				if headAfter != headBefore {
+					t.Fatalf("conflict changed HEAD from %s to %s", headBefore, headAfter)
+				}
+				_, finalizeErr := f.backend.FinalizeNativeWork(t.Context(), f.info, issue, validate)
+				var incomplete *SourceFinalizationIncomplete
+				if !errors.As(finalizeErr, &incomplete) || incomplete.Status != MergePrepareStatusConflict {
+					t.Fatalf("FinalizeNativeWork() on stale required base err = %v, want conflict incomplete", finalizeErr)
+				}
+				return
+			}
+
+			if tc.wantRebased {
+				if headAfter == headBefore {
+					t.Fatalf("expected rebase to advance HEAD beyond %s", headBefore)
+				}
+				if _, ancErr := runGitAt(t.Context(), f.info.Path, "merge-base", "--is-ancestor", currentBase, headAfter); ancErr != nil {
+					t.Fatalf("rebased HEAD %s does not descend from current base %s: %v", headAfter, currentBase, ancErr)
+				}
+				if got := readFile(t, filepath.Join(f.info.Path, "feature.txt")); got != "item work\n" {
+					t.Fatalf("rebased worktree lost item work: %q", got)
+				}
+				if got := readFile(t, filepath.Join(f.info.Path, "gate-update.txt")); got != "new gate script\n" {
+					t.Fatalf("rebased worktree missing current base update: %q", got)
+				}
+				return
+			}
+
+			if tc.wantFastForwarded {
+				if headAfter != currentBase {
+					t.Fatalf("fast-forwarded HEAD = %s, want %s", headAfter, currentBase)
+				}
+				return
+			}
+
+			if headAfter != headBefore {
+				t.Fatalf("unexpected HEAD change: got %s, want %s", headAfter, headBefore)
+			}
+		})
+	}
+}
+
 func waitForWorktreeLockWaiter(ctx context.Context, path string, want int, early func() error) error {
 	ticker := time.NewTicker(time.Millisecond)
 	defer ticker.Stop()

@@ -101,7 +101,7 @@ func (l *LocalGit) verifyRetainedItemPhaseCheckout(ctx context.Context, info Inf
 	if _, err := l.verifyReworkBranch(ctx, info, issue); err != nil {
 		return err
 	}
-	if issue.PublishedChangeHeadSHA == "" {
+	if issue.PublishedChangeHeadSHA == "" || issue.RequireCurrentBase {
 		return nil
 	}
 	head, err := gitexec.ReadPublicationSource(ctx, info.Path, "rev-parse", "--verify", "refs/heads/"+info.Branch+"^{commit}")
