@@ -726,14 +726,20 @@ func TestModelSelectionLegacyJSONDecoding(t *testing.T) {
 		t.Fatalf("v2 unpinned plan model = %q, want empty", got)
 	}
 
-	// Non-empty legacy backend_kinds membership is preserved on read and stripped on v2 writes.
+	// Non-empty legacy backend_kinds membership is preserved on read and across v2 writes while provenance sources are stripped.
 	if !orgNoStageBackends.AppliesToBackendKind(AgentBackendCodex) {
 		t.Fatalf("codex-only legacy policy should apply to codex")
 	}
 	if orgNoStageBackends.AppliesToBackendKind(AgentBackendClaudeCode) {
 		t.Fatalf("codex-only legacy policy must not apply to claude_code")
 	}
-	marshaledV2, err := MarshalStoredModelSelection(orgNoStageBackends)
+	withProvenance := orgNoStageBackends
+	withProvenance.Sources = map[string]string{
+		"allowed_backends": "codex, claude_code, codex, invalid_backend",
+		"authority":        "cloud",
+		"enabled":          "organization",
+	}
+	marshaledV2, err := MarshalStoredModelSelection(withProvenance)
 	if err != nil {
 		t.Fatalf("MarshalStoredModelSelection() error = %v", err)
 	}
@@ -741,8 +747,29 @@ func TestModelSelectionLegacyJSONDecoding(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UnmarshalStoredModelSelection(roundTrippedV2) error = %v", err)
 	}
-	if !roundTrippedV2.AppliesToBackendKind(AgentBackendClaudeCode) {
-		t.Fatalf("v2 stored policy must not persist legacy allowed_backends restriction")
+	if !roundTrippedV2.AppliesToBackendKind(AgentBackendCodex) || !roundTrippedV2.AppliesToBackendKind(AgentBackendClaudeCode) {
+		t.Fatalf("v2 stored policy must preserve normalized allowed_backends membership: %+v", roundTrippedV2.Sources)
+	}
+	if roundTrippedV2.AppliesToBackendKind(AgentBackendAntigravity) {
+		t.Fatalf("v2 stored policy must exclude unlisted backend kind: %+v", roundTrippedV2.Sources)
+	}
+	if _, hasAuthority := roundTrippedV2.Sources["authority"]; hasAuthority {
+		t.Fatalf("v2 stored policy must strip provenance sources: %+v", roundTrippedV2.Sources)
+	}
+	plainV2, err := MarshalStoredModelSelection(ModelSelection{
+		Enabled: new(true),
+		Stages:  map[string]ModelSelectionStage{"code": {Model: new("gpt-6.1-sol")}},
+		Sources: map[string]string{"authority": "cloud"},
+	})
+	if err != nil {
+		t.Fatalf("MarshalStoredModelSelection(plainV2) error = %v", err)
+	}
+	decodedPlainV2, err := UnmarshalStoredModelSelection(plainV2)
+	if err != nil {
+		t.Fatalf("UnmarshalStoredModelSelection(plainV2) error = %v", err)
+	}
+	if !decodedPlainV2.AppliesToBackendKind(AgentBackendAntigravity) || len(decodedPlainV2.Sources) != 0 {
+		t.Fatalf("plain v2 stored policy should have no restriction or sources: %+v", decodedPlainV2.Sources)
 	}
 
 	// Current format_version rejects unknown versions, legacy fields, and trailing JSON data.

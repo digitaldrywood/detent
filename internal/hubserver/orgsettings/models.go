@@ -113,7 +113,7 @@ func (s *Service) UpdateModels(ctx context.Context, scope hubapi.Scope, operatio
 		return nil, err
 	}
 	if current.Revision == request.ExpectedRevision {
-		preserveRecoveredAllowedBackend(&cleaned, current.Effective)
+		preserveRecoveredAllowedBackends(&cleaned, current.Effective)
 	}
 	effective := config.ResolveCloudModelSelection(cleaned, config.ModelSelection{})
 	if len(effective.Validate()) > 0 {
@@ -196,36 +196,28 @@ func stageString(value *string) string {
 	return strings.TrimSpace(*value)
 }
 
-func preserveRecoveredAllowedBackend(cleaned *config.ModelSelection, previous config.ModelSelection) {
-	allowed := strings.TrimSpace(previous.Sources["allowed_backends"])
-	if allowed == "" || strings.Contains(allowed, ",") || !config.ValidModelSelectionBackend(allowed) {
+func preserveRecoveredAllowedBackends(cleaned *config.ModelSelection, previous config.ModelSelection) {
+	allowed := config.NormalizeAllowedBackends(previous.Sources["allowed_backends"])
+	if allowed == "" {
 		return
 	}
 	active := (cleaned.Enabled != nil && *cleaned.Enabled) || (cleaned.Enabled == nil && previous.Active())
-	if !active || len(cleaned.Stages) == 0 {
+	if !active {
 		return
 	}
-	for name, prevStage := range previous.Stages {
-		prevBackend := stageString(prevStage.Backend)
-		prevModel := stageString(prevStage.Model)
-		if prevBackend != "" || prevModel == "" {
-			continue
-		}
-		prevEffort := stageString(prevStage.Effort)
-		nextStage, exists := cleaned.Stages[name]
-		if !exists {
-			cleaned.Stages[name] = config.ModelSelectionStage{
-				Backend: new(allowed),
-				Model:   prevStage.Model,
-				Effort:  prevStage.Effort,
-			}
-			continue
-		}
-		if stageString(nextStage.Backend) == "" &&
-			stageString(nextStage.Model) == prevModel &&
-			stageString(nextStage.Effort) == prevEffort {
-			nextStage.Backend = new(allowed)
-			cleaned.Stages[name] = nextStage
+	effective := config.ResolveModelSelection(ModelDefaults(), *cleaned)
+	hasUnpinnedStage := false
+	for _, stage := range effective.Stages {
+		if stageString(stage.Backend) == "" && (stageString(stage.Model) != "" || stageString(stage.Effort) != "") {
+			hasUnpinnedStage = true
+			break
 		}
 	}
+	if !hasUnpinnedStage {
+		return
+	}
+	if cleaned.Sources == nil {
+		cleaned.Sources = map[string]string{}
+	}
+	cleaned.Sources["allowed_backends"] = allowed
 }

@@ -169,6 +169,39 @@ func (s *Service) planProjectRecordModel(ctx context.Context, record projectstor
 	if request.Selection != nil {
 		cleaned := *request.Selection
 		cleaned.Sources = nil
+		if record.Settings.ModelKey != "" {
+			prevRaw, err := eventstore.NewContent(s.RunDetailStore()).Receipt(ctx, eventstore.Receipt{OrganizationID: record.Core.OrganizationID, PayloadObjectKey: record.Settings.ModelKey, PayloadSHA256: record.Settings.ModelSHA256, PayloadBytes: record.Settings.ModelBytes, PayloadContentBytes: record.Settings.ModelContentBytes})
+			if err != nil {
+				return record, nil, err
+			}
+			prevOverride, err := workflowconfig.UnmarshalStoredModelSelectionWithBases(prevRaw, orgsettings.LegacyModelDefaultsRaw(), orgRaw)
+			if err != nil {
+				return record, nil, err
+			}
+			if allowed := workflowconfig.NormalizeAllowedBackends(prevOverride.Sources["allowed_backends"]); allowed != "" {
+				candidateEffective := workflowconfig.ResolveCloudModelSelection(inherited.Effective, cleaned)
+				if candidateEffective.Active() {
+					for _, stage := range candidateEffective.Stages {
+						backend := ""
+						if stage.Backend != nil {
+							backend = strings.TrimSpace(*stage.Backend)
+						}
+						model := ""
+						if stage.Model != nil {
+							model = strings.TrimSpace(*stage.Model)
+						}
+						effort := ""
+						if stage.Effort != nil {
+							effort = strings.TrimSpace(*stage.Effort)
+						}
+						if backend == "" && (model != "" || effort != "") {
+							cleaned.Sources = map[string]string{"allowed_backends": allowed}
+							break
+						}
+					}
+				}
+			}
+		}
 		raw, err = workflowconfig.MarshalStoredModelSelection(cleaned)
 		if err != nil {
 			return record, nil, err

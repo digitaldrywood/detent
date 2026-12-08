@@ -73,9 +73,27 @@ func (raw legacyModelSelection) hasLegacyFields() bool {
 	return false
 }
 
+func NormalizeAllowedBackends(value string) string {
+	if strings.TrimSpace(value) == "" {
+		return ""
+	}
+	var allowed []string
+	for candidate := range strings.SplitSeq(value, ",") {
+		kind := strings.TrimSpace(candidate)
+		if kind == "" || !ValidModelSelectionBackend(kind) || slices.Contains(allowed, kind) {
+			continue
+		}
+		allowed = append(allowed, kind)
+	}
+	return strings.Join(allowed, ",")
+}
+
 func (raw legacyModelSelection) toCurrentModelSelection() ModelSelection {
 	p := ModelSelection{
 		Enabled: raw.Enabled,
+	}
+	if allowed := NormalizeAllowedBackends(raw.Sources["allowed_backends"]); allowed != "" {
+		p.Sources = map[string]string{"allowed_backends": allowed}
 	}
 	if raw.Stages != nil {
 		p.Stages = make(map[string]ModelSelectionStage, len(raw.Stages))
@@ -91,7 +109,11 @@ func (raw legacyModelSelection) toCurrentModelSelection() ModelSelection {
 }
 
 func MarshalStoredModelSelection(p ModelSelection) ([]byte, error) {
-	p.Sources = nil
+	if allowed := NormalizeAllowedBackends(p.Sources["allowed_backends"]); allowed != "" {
+		p.Sources = map[string]string{"allowed_backends": allowed}
+	} else {
+		p.Sources = nil
+	}
 	raw, err := json.Marshal(p)
 	if err != nil {
 		return nil, err
@@ -254,7 +276,12 @@ func mergeLegacyModelSelection(base, overlay legacyModelSelection) legacyModelSe
 	}
 	merged.Stages = mergeLegacyStages(base.Stages, overlay.Stages)
 	if overlay.FormatVersion == storedModelSelectionFormatVersion {
-		merged.BackendKinds = nil
+		if allowed := NormalizeAllowedBackends(overlay.Sources["allowed_backends"]); allowed != "" {
+			kinds := strings.Split(allowed, ",")
+			merged.BackendKinds = &kinds
+		} else {
+			merged.BackendKinds = nil
+		}
 		if st, ok := overlay.Stages["code"]; ok {
 			if candidate := selectionString(st.Model); candidate != "" {
 				merged.NormalModel = new(candidate)

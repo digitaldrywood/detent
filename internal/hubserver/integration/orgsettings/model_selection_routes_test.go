@@ -534,6 +534,24 @@ func TestCloudModelSelectionLegacyReadAndStrictMutation(t *testing.T) {
 			t.Fatalf("seed org codex-only policy: %v", err)
 		}
 
+		codexBackend := config.AgentBackend{ID: "codex-main", Kind: config.AgentBackendCodex}
+		claudeBackend := config.AgentBackend{ID: "claude-main", Kind: config.AgentBackendClaudeCode}
+		claudeRoute := staticRoleRouter{selection: agentselect.RouteSelection{BackendID: claudeBackend.ID, RouteName: "code-claude"}}
+		selectCodeBackend := func(t *testing.T, modelSelection config.ModelSelection) (agentselect.RouteSelection, config.AgentBackend) {
+			t.Helper()
+			routeSel, _, selectedBackend, err := agentselect.SelectBackendForRole(agentselect.BackendSet[string]{
+				Backends:       map[string]string{codexBackend.ID: "codex", claudeBackend.ID: "claude"},
+				BackendConfigs: map[string]config.AgentBackend{codexBackend.ID: codexBackend, claudeBackend.ID: claudeBackend},
+				BackendOrder:   []string{codexBackend.ID, claudeBackend.ID},
+				Router:         claudeRoute,
+				ModelSelection: modelSelection,
+			}, connector.Issue{}, selector.Context{}, "code")
+			if err != nil {
+				t.Fatalf("agentselect.SelectBackendForRole(code) error = %v", err)
+			}
+			return routeSel, selectedBackend
+		}
+
 		var delivered struct {
 			ModelSelection config.ModelSelection `json:"model_selection"`
 		}
@@ -542,10 +560,14 @@ func TestCloudModelSelectionLegacyReadAndStrictMutation(t *testing.T) {
 		hubfixture.Decode(t, res, &delivered)
 
 		resolved := loadRunnerWorkflow(t, delivered.ModelSelection)
+		beforeRouteSel, beforeBackend := selectCodeBackend(t, resolved.Config.EffectiveModelSelection())
+		if beforeRouteSel.BackendID != claudeBackend.ID || beforeBackend.Kind != config.AgentBackendClaudeCode {
+			t.Fatalf("before plan edit SelectBackendForRole(code) = %q (%q), want %q (%q)", beforeRouteSel.BackendID, beforeBackend.Kind, claudeBackend.ID, config.AgentBackendClaudeCode)
+		}
 		codexSel := agentselect.Resolve(t.Context(), agentselect.ResolveRequest[struct{}]{
 			Role:          "code",
 			Config:        resolved.Config,
-			BackendConfig: config.AgentBackend{ID: "codex-main", Kind: config.AgentBackendCodex},
+			BackendConfig: codexBackend,
 		})
 		if codexSel.Err != nil {
 			t.Fatalf("agentselect.Resolve(code, codex) error = %v", codexSel.Err)
@@ -556,7 +578,7 @@ func TestCloudModelSelectionLegacyReadAndStrictMutation(t *testing.T) {
 		claudeSel := agentselect.Resolve(t.Context(), agentselect.ResolveRequest[struct{}]{
 			Role:          "code",
 			Config:        resolved.Config,
-			BackendConfig: config.AgentBackend{ID: "claude-main", Kind: config.AgentBackendClaudeCode},
+			BackendConfig: claudeBackend,
 		})
 		if claudeSel.Err != nil {
 			t.Fatalf("agentselect.Resolve(code, claude_code) error = %v", claudeSel.Err)
@@ -591,10 +613,14 @@ func TestCloudModelSelectionLegacyReadAndStrictMutation(t *testing.T) {
 		hubfixture.Decode(t, afterRes, &afterDelivered)
 
 		afterResolved := loadRunnerWorkflow(t, afterDelivered.ModelSelection)
+		afterRouteSel, afterBackend := selectCodeBackend(t, afterResolved.Config.EffectiveModelSelection())
+		if afterRouteSel.BackendID != claudeBackend.ID || afterBackend.Kind != config.AgentBackendClaudeCode {
+			t.Fatalf("after plan edit SelectBackendForRole(code) = %q (%q), want %q (%q)", afterRouteSel.BackendID, afterBackend.Kind, claudeBackend.ID, config.AgentBackendClaudeCode)
+		}
 		afterCodexSel := agentselect.Resolve(t.Context(), agentselect.ResolveRequest[struct{}]{
 			Role:          "code",
 			Config:        afterResolved.Config,
-			BackendConfig: config.AgentBackend{ID: "codex-main", Kind: config.AgentBackendCodex},
+			BackendConfig: codexBackend,
 		})
 		if afterCodexSel.Err != nil {
 			t.Fatalf("after plan edit agentselect.Resolve(code, codex) error = %v", afterCodexSel.Err)
@@ -605,7 +631,7 @@ func TestCloudModelSelectionLegacyReadAndStrictMutation(t *testing.T) {
 		afterClaudeSel := agentselect.Resolve(t.Context(), agentselect.ResolveRequest[struct{}]{
 			Role:          "code",
 			Config:        afterResolved.Config,
-			BackendConfig: config.AgentBackend{ID: "claude-main", Kind: config.AgentBackendClaudeCode},
+			BackendConfig: claudeBackend,
 		})
 		if afterClaudeSel.Err != nil {
 			t.Fatalf("after plan edit agentselect.Resolve(code, claude_code) error = %v", afterClaudeSel.Err)
@@ -613,6 +639,90 @@ func TestCloudModelSelectionLegacyReadAndStrictMutation(t *testing.T) {
 		if afterClaudeSel.Model != "" || afterClaudeSel.Effort != "" {
 			t.Fatalf("after plan edit Code on Claude Code = %q/%q, want empty model and effort", afterClaudeSel.Model, afterClaudeSel.Effort)
 		}
+	})
+
+	t.Run("legacy multi-backend org policy preserves excluded provider restriction across flat plan edit", func(t *testing.T) {
+		multiHub := hubfixture.NewHostedSecurity(t)
+		multiOwner := multiHub.User(t, "owner", "owner", "owner@example.test", "", "")
+		multiContent := eventstore.NewContent(multiHub.Config.RunDetails)
+		orgMultiReceipt, err := multiContent.PrepareReceipt(t.Context(), eventstore.Receipt{OrganizationID: multiHub.Primary}, []byte(`{"enabled":true,"normal_model":"gpt-6.1-sol","backend_kinds":["codex","claude_code"],"default_level":"normal","levels":{"normal":{"model":"normal","effort":"high"}},"stages":{"code":{"issue_complexity":true}}}`))
+		if err != nil {
+			t.Fatalf("PrepareReceipt(org multi-backend) error = %v", err)
+		}
+		if err := multiHub.Repository.WriteTenant(t.Context(), multiHub.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+			return w.SetOrganizationModels(t.Context(), policystore.OrganizationModels{
+				OrganizationID: multiHub.Primary,
+				Revision:       1,
+				Payload:        eventstore.Reference(orgMultiReceipt.PayloadObjectKey, orgMultiReceipt.PayloadSHA256, orgMultiReceipt.PayloadBytes, orgMultiReceipt.PayloadContentBytes),
+			}, 0)
+		}); err != nil {
+			t.Fatalf("seed org multi-backend policy: %v", err)
+		}
+
+		codexBackend := config.AgentBackend{ID: "codex-main", Kind: config.AgentBackendCodex}
+		claudeBackend := config.AgentBackend{ID: "claude-main", Kind: config.AgentBackendClaudeCode}
+		agyBackend := config.AgentBackend{ID: "agy-main", Kind: config.AgentBackendAntigravity}
+
+		assertCodeResolution := func(t *testing.T, label string, cfg config.Config) {
+			t.Helper()
+			for _, allowedBackend := range []config.AgentBackend{codexBackend, claudeBackend} {
+				sel := agentselect.Resolve(t.Context(), agentselect.ResolveRequest[struct{}]{
+					Role:          "code",
+					Config:        cfg,
+					BackendConfig: allowedBackend,
+				})
+				if sel.Err != nil {
+					t.Fatalf("%s agentselect.Resolve(code, %s) error = %v", label, allowedBackend.Kind, sel.Err)
+				}
+				if sel.Model != "gpt-6.1-sol" || sel.Effort != "high" {
+					t.Fatalf("%s Code on %s = %q/%q, want gpt-6.1-sol/high", label, allowedBackend.Kind, sel.Model, sel.Effort)
+				}
+			}
+			agySel := agentselect.Resolve(t.Context(), agentselect.ResolveRequest[struct{}]{
+				Role:          "code",
+				Config:        cfg,
+				BackendConfig: agyBackend,
+			})
+			if agySel.Err != nil {
+				t.Fatalf("%s agentselect.Resolve(code, antigravity) error = %v", label, agySel.Err)
+			}
+			if agySel.Model != "" || agySel.Effort != "" {
+				t.Fatalf("%s Code on Antigravity = %q/%q, want empty model and effort", label, agySel.Model, agySel.Effort)
+			}
+		}
+
+		var delivered struct {
+			ModelSelection config.ModelSelection `json:"model_selection"`
+		}
+		res := multiHub.Request(t, multiOwner, http.MethodGet, multiHub.Base, nil)
+		hubfixture.RequireStatus(t, res, http.StatusOK)
+		hubfixture.Decode(t, res, &delivered)
+		assertCodeResolution(t, "before plan edit", loadRunnerWorkflow(t, delivered.ModelSelection).Config)
+
+		orgModelPath := hubfixture.OrganizationBase(multiHub.Primary) + "/model-selection"
+		var orgCurrent projectsettings.ModelSelection
+		orgGetRes := multiHub.Request(t, multiOwner, http.MethodGet, orgModelPath, nil)
+		hubfixture.RequireStatus(t, orgGetRes, http.StatusOK)
+		hubfixture.Decode(t, orgGetRes, &orgCurrent)
+
+		draft := orgCurrent.Effective
+		draft.Stages = maps.Clone(orgCurrent.Effective.Stages)
+		draft.Stages["plan"] = config.ModelSelectionStage{Model: new("gpt-6.2-astra"), Effort: new("medium")}
+		orgPutReq := orgsettings.ModelRequest{
+			Mutation:         tracker.Mutation{IdempotencyKey: "multi-backend-edit-plan"},
+			ExpectedRevision: orgCurrent.Revision,
+			Selection:        &draft,
+		}
+		orgPutRes := multiHub.Request(t, multiOwner, http.MethodPut, orgModelPath, orgPutReq)
+		hubfixture.RequireStatus(t, orgPutRes, http.StatusOK)
+
+		var afterDelivered struct {
+			ModelSelection config.ModelSelection `json:"model_selection"`
+		}
+		afterRes := multiHub.Request(t, multiOwner, http.MethodGet, multiHub.Base, nil)
+		hubfixture.RequireStatus(t, afterRes, http.StatusOK)
+		hubfixture.Decode(t, afterRes, &afterDelivered)
+		assertCodeResolution(t, "after plan edit", loadRunnerWorkflow(t, afterDelivered.ModelSelection).Config)
 	})
 
 	t.Run("revision-zero organization defaults apply to codex and leave claude_code route to choose its own model", func(t *testing.T) {
@@ -1342,6 +1452,16 @@ func TestCloudModelSelectionLegacyReadAndStrictMutation(t *testing.T) {
 			t.Fatalf("runner Code selection = %q/%q, want complex/high", sel.Model, sel.Effort)
 		}
 	})
+}
+
+type staticRoleRouter struct {
+	selection agentselect.RouteSelection
+}
+
+func (r staticRoleRouter) HasRole(string) bool { return false }
+
+func (r staticRoleRouter) RouteForRole(connector.Issue, selector.Context, string) (agentselect.RouteSelection, error) {
+	return r.selection, nil
 }
 
 func modelSelectionTestCredential(t *testing.T, h *hubfixture.Hub, organization tracker.OrganizationID, scope string) string {
