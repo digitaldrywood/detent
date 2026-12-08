@@ -230,11 +230,15 @@ func (d HTTPDeps) RegisterNativeMachine(c echo.Context) error {
 				return err
 			}
 		}
+		combinedReports, err := runnerfleet.ApplyTenantProviderDeclarations(ctx, w, request.ProviderReports)
+		if err != nil {
+			return err
+		}
 		previous, err := w.RunnerProviderReports(ctx, identity.RunnerID)
 		if err != nil {
 			return err
 		}
-		if err := w.ReplaceRunnerProviderReports(ctx, identity.RunnerID, runnerfleet.MergeRunnerProviderReports(previous, request.ProviderReports, now)); err != nil {
+		if err := w.ReplaceRunnerProviderReports(ctx, identity.RunnerID, runnerfleet.MergeRunnerProviderReports(previous, combinedReports, now)); err != nil {
 			return err
 		}
 		snapshot.RunnerID = identity.RunnerID

@@ -1436,14 +1436,20 @@ func SelectTenantProviderRequirement(ctx context.Context, w tenantstore.Writer, 
 	if checks.BackendSignedOut(requirement.Backend) {
 		return providercapacity.Reservation{}, ProviderWait("provider_incompatible", "Runner reported that the selected backend is not signed in")
 	}
-	reports, err := w.RunnerProviderReports(ctx, runnerID)
+	rawReports, err := w.RunnerProviderReports(ctx, runnerID)
+	if err != nil {
+		return providercapacity.Reservation{}, err
+	}
+	reports, err := runnerfleet.ApplyTenantProviderDeclarations(ctx, w, rawReports)
 	if err != nil {
 		return providercapacity.Reservation{}, err
 	}
 	var selected *providercapacity.Report
+	var rawSelected *providercapacity.Report
 	for index := range reports {
 		if reports[index].Supports(requirement) {
 			selected = &reports[index]
+			rawSelected = &rawReports[index]
 			break
 		}
 	}
@@ -1454,14 +1460,25 @@ func SelectTenantProviderRequirement(ctx context.Context, w tenantstore.Writer, 
 	if err != nil {
 		return providercapacity.Reservation{}, err
 	}
+	declarationAdjusted := rawSelected.AccountAlias != selected.AccountAlias || rawSelected.SharedAccountAlias != selected.SharedAccountAlias
 	if !capacity.SelectedReport {
-		return providercapacity.Reservation{}, ProviderWait("provider_incompatible", "Runner no longer advertises the selected backend")
+		if !declarationAdjusted {
+			return providercapacity.Reservation{}, ProviderWait("provider_incompatible", "Runner no longer advertises the selected backend")
+		}
+		currentReports, err := w.RunnerProviderReports(ctx, runnerID)
+		if err != nil {
+			return providercapacity.Reservation{}, err
+		}
+		if !slices.ContainsFunc(currentReports, func(r providercapacity.Report) bool { return r.Supports(requirement) && r.Provider == selected.Provider }) {
+			return providercapacity.Reservation{}, ProviderWait("provider_incompatible", "Runner no longer advertises the selected backend")
+		}
 	}
 	used, err := w.ProviderReservationUsage(ctx, *selected, runnerID, "", now)
 	if err != nil {
 		return providercapacity.Reservation{}, err
 	}
-	if capacity.MaxConcurrent > 0 && used >= capacity.MaxConcurrent {
+	maxConcurrent := runnerfleet.ProviderConcurrencyLimit(selected.MaxConcurrent, capacity.MaxConcurrent)
+	if maxConcurrent > 0 && used >= maxConcurrent {
 		return providercapacity.Reservation{}, ProviderWait("provider_capacity", "Shared provider concurrency is fully reserved")
 	}
 	return providercapacity.Reservation{Requirement: requirement, Report: *selected, Reason: "Current provider account capacity is available"}, nil

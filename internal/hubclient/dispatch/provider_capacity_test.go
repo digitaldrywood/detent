@@ -1115,3 +1115,113 @@ func TestExecutionClaimHandoff(t *testing.T) {
 		})
 	}
 }
+
+func TestHeartbeatProviderObservationFailureAndHubDeclarations(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 9, 5, 12, 0, 0, 0, time.UTC)
+	var receivedProblems []runnerauth.Problem
+	hubDeclarations := []providercapacity.Declaration{{
+		Provider:           "openai",
+		Backend:            "codex",
+		AccountAlias:       "hub-codex",
+		SharedAccountAlias: "shared-team",
+		MaxConcurrent:      2,
+	}}
+	identityPath := filepath.Join(t.TempDir(), "runner", "identity.json")
+	file, err := runnerauth.Initialize(identityPath, "https://hub.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	file.Identity.OrganizationID = "org_test"
+	file.Identity.Scope = "organization"
+	file.Identity.Operations = []string{runnerauth.Heartbeat, runnerauth.Read, runnerauth.Claim}
+	file.Identity.ExpiresAt = time.Now().Add(24 * time.Hour).UTC()
+	if err := runnerauth.Save(identityPath, file); err != nil {
+		t.Fatal(err)
+	}
+	machineID := file.Identity.MachineID
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v2/capabilities":
+			_ = json.NewEncoder(w).Encode(map[string]any{"protocol_majors": []int{2}, "event_schema_versions": []int{1}, "features": []string{"native_issues", "scoped_collaboration", "repository_policy", tracker.NativeProviderCapacityCapability}})
+		case "/api/v2/organizations/org_test/projects/prj_test":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "prj_test", "organization_id": "org_test", "profile": "native"})
+		case "/api/v2/organizations/org_test/projects/prj_test/machines/" + string(machineID) + "/heartbeat":
+			var payload struct {
+				Problems []runnerauth.Problem `json:"problems"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Errorf("decode heartbeat: %v", err)
+			}
+			receivedProblems = payload.Problems
+			_ = json.NewEncoder(w).Encode(runnerauth.RoutingSnapshot{
+				RunnerID:                     file.Identity.RunnerID,
+				Revision:                     1,
+				Routing:                      runnerauth.Routing{DisplayName: "Runner", State: "active", CapacityLimit: 2}.Normalized(),
+				ProviderCapacityDeclarations: hubDeclarations,
+			})
+		default:
+			t.Errorf("unexpected request: %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	client, err := newTestClient(t, Config{URL: "https://hub.test", IdentityFile: identityPath, HTTPClient: providerHandlerClient(handler)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	native, err := client.Native("org_test", "prj_test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := NewNativeConnector(native)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Unavailable live provider surfaces a provider_capacity backend_probe_failed problem on heartbeat.
+	failScheduler := &Scheduler{
+		client:            client,
+		now:               func() time.Time { return now },
+		heartbeatInterval: time.Minute,
+		nativeHeartbeats:  map[tracker.ProjectID]time.Time{"prj_test": now.Add(-2 * time.Minute)},
+		machine:           Machine{BackendIsolation: isolation.Report{"codex": {isolation.Sandbox}}, ID: machineID, Hostname: "host-1", DisplayName: "host-1", Capacity: 2, Version: "test"},
+		providerReports: func() ([]providercapacity.Report, error) {
+			return nil, fmt.Errorf("%w: dial failed", providercapacity.ErrCatalogUnavailable)
+		},
+	}
+	if err := failScheduler.heartbeatNativeMachine(t.Context(), source, nil); !errors.Is(err, providercapacity.ErrCatalogUnavailable) {
+		t.Fatalf("heartbeat err = %v, want ErrCatalogUnavailable", err)
+	}
+	if len(receivedProblems) != 1 || receivedProblems[0].Code != "backend_probe_failed" || receivedProblems[0].Subject != "provider_capacity" || !strings.Contains(receivedProblems[0].ErrorOutput, "model catalog unavailable") {
+		t.Fatalf("heartbeat problems = %+v", receivedProblems)
+	}
+
+	// 2. Live observation succeeds and merges Hub declarations returned in the heartbeat snapshot.
+	okScheduler := &Scheduler{
+		client:            client,
+		now:               func() time.Time { return now },
+		heartbeatInterval: time.Minute,
+		nativeHeartbeats:  map[tracker.ProjectID]time.Time{"prj_test": now.Add(-2 * time.Minute)},
+		machine:           Machine{BackendIsolation: isolation.Report{"codex": {isolation.Sandbox}}, ID: machineID, Hostname: "host-1", DisplayName: "host-1", Capacity: 2, Version: "test"},
+		providerReports: func() ([]providercapacity.Report, error) {
+			return []providercapacity.Report{{
+				Provider:     "openai",
+				Backend:      "codex",
+				AccountAlias: "local-runner",
+				Models:       []string{"sol", "provider_default"},
+				Availability: "unknown",
+				ObservedAt:   now,
+			}}, nil
+		},
+	}
+	if err := okScheduler.heartbeatNativeMachine(t.Context(), source, nil); err != nil {
+		t.Fatalf("healthy heartbeat err = %v", err)
+	}
+	if len(receivedProblems) != 0 {
+		t.Fatalf("healthy heartbeat problems = %+v, want empty", receivedProblems)
+	}
+	if len(okScheduler.machine.ProviderReports) != 1 || okScheduler.machine.ProviderReports[0].AccountAlias != "hub-codex" || okScheduler.machine.ProviderReports[0].SharedAccountAlias != "shared-team" || okScheduler.machine.ProviderReports[0].MaxConcurrent != 2 {
+		t.Fatalf("scheduler provider reports did not apply Hub declarations: %+v", okScheduler.machine.ProviderReports)
+	}
+}

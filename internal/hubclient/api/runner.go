@@ -616,6 +616,7 @@ func (c *NativeClient) heartbeatMachine(ctx context.Context, machine Machine, ca
 }
 
 func (r *RunnerState) ApplyRouting(snapshot runnerauth.RoutingSnapshot) {
+	snapshot.ProviderCapacityDeclarations = slices.Clone(snapshot.ProviderCapacityDeclarations)
 	snapshot.Routing.Availability.Windows = slices.Clone(snapshot.Routing.Availability.Windows)
 	snapshot.Routing.Availability.WindowSlots = maps.Clone(snapshot.Routing.Availability.WindowSlots)
 	r.routingMu.Lock()

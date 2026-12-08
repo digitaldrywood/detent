@@ -18,7 +18,9 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -31,8 +33,13 @@ type CapacityDeps struct {
 	Details           func() attachment.DetailStore
 	ReadRouting       func(context.Context, hubscope.NativeScope, string) (runnerauth.Runner, error)
 	AuthorizeCapacity func(context.Context, tenantstore.Reader, hubscope.NativeScope) error
+	NotifyDispatch    func(tracker.OrganizationID)
 	PlansEnabled      func() bool
 	Entitlement       func(context.Context, hubapi.NativeQueryer, time.Time) (hostedplans.HostedEntitlement, error)
+}
+
+type ProviderCapacityDeclarationSet struct {
+	Declarations []providercapacity.Declaration `json:"declarations"`
 }
 
 type RunnerCapacityChange struct {
@@ -146,6 +153,103 @@ func (d CapacityDeps) UpdateRunnerCapacity(c echo.Context) error {
 		return d.HTTPError(c, hubapi.NativeNotFound())
 	}
 	value, err := d.PersistRunnerCapacityCommand(c.Request().Context(), hubscope.NativeScope{Organization: tracker.OrganizationID(c.Param("organization")), Credential: credential}, c.Param("runner"), request)
+	if err != nil {
+		return d.HTTPError(c, err)
+	}
+	c.Response().Header().Set("Cache-Control", "no-store")
+	return c.JSON(http.StatusOK, value)
+}
+
+func (d CapacityDeps) ReadProviderCapacityDeclarations(ctx context.Context, scope hubscope.NativeScope) (ProviderCapacityDeclarationSet, error) {
+	if scope.Credential.Runner.RunnerID != "" {
+		return ProviderCapacityDeclarationSet{}, accessstore.ErrDenied
+	}
+	if d.Repository == nil {
+		return ProviderCapacityDeclarationSet{}, hubapi.NativeRunEventStorageUnavailable()
+	}
+	var declarations []providercapacity.Declaration
+	err := d.Repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(reader tenantstore.Reader) error {
+		if err := d.AuthorizeCapacity(ctx, reader, scope); err != nil {
+			return err
+		}
+		store, ok := reader.(runnerstore.ProviderDeclarationReader)
+		if !ok {
+			return hubapi.NativeRunEventStorageUnavailable()
+		}
+		var err error
+		declarations, err = store.ProviderCapacityDeclarations(ctx)
+		return err
+	})
+	if err != nil {
+		return ProviderCapacityDeclarationSet{}, hubapi.ProjectRecordError(err)
+	}
+	if declarations == nil {
+		declarations = []providercapacity.Declaration{}
+	}
+	return ProviderCapacityDeclarationSet{Declarations: declarations}, nil
+}
+
+func (d CapacityDeps) ReplaceProviderCapacityDeclarations(ctx context.Context, scope hubscope.NativeScope, declarations []providercapacity.Declaration) (ProviderCapacityDeclarationSet, error) {
+	if scope.Credential.Runner.RunnerID != "" {
+		return ProviderCapacityDeclarationSet{}, accessstore.ErrDenied
+	}
+	if err := providercapacity.ValidateDeclarations(declarations); err != nil {
+		return ProviderCapacityDeclarationSet{}, hubapi.NativeInvalid(err.Error())
+	}
+	if d.Repository == nil {
+		return ProviderCapacityDeclarationSet{}, hubapi.NativeRunEventStorageUnavailable()
+	}
+	var saved []providercapacity.Declaration
+	err := d.Repository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(writer tenantstore.Writer) error {
+		if err := d.AuthorizeCapacity(ctx, writer, scope); err != nil {
+			return err
+		}
+		store, ok := writer.(runnerstore.ProviderDeclarationWriter)
+		if !ok {
+			return hubapi.NativeRunEventStorageUnavailable()
+		}
+		if err := store.ReplaceProviderCapacityDeclarations(ctx, declarations, d.Now().UTC()); err != nil {
+			return err
+		}
+		var err error
+		saved, err = store.ProviderCapacityDeclarations(ctx)
+		return err
+	})
+	if err != nil {
+		return ProviderCapacityDeclarationSet{}, hubapi.ProjectRecordError(err)
+	}
+	if d.NotifyDispatch != nil {
+		d.NotifyDispatch(scope.Organization)
+	}
+	if saved == nil {
+		saved = []providercapacity.Declaration{}
+	}
+	return ProviderCapacityDeclarationSet{Declarations: saved}, nil
+}
+
+func (d CapacityDeps) GetProviderCapacityDeclarations(c echo.Context) error {
+	credential, ok := c.Get("hub_api_credential").(hubapi.APICredential)
+	if !ok {
+		return d.HTTPError(c, hubapi.NativeNotFound())
+	}
+	value, err := d.ReadProviderCapacityDeclarations(c.Request().Context(), hubscope.NativeScope{Organization: tracker.OrganizationID(c.Param("organization")), Credential: credential})
+	if err != nil {
+		return d.HTTPError(c, err)
+	}
+	c.Response().Header().Set("Cache-Control", "no-store")
+	return c.JSON(http.StatusOK, value)
+}
+
+func (d CapacityDeps) PutProviderCapacityDeclarations(c echo.Context) error {
+	var request ProviderCapacityDeclarationSet
+	if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
+		return d.InvalidRequest(c, err)
+	}
+	credential, ok := c.Get("hub_api_credential").(hubapi.APICredential)
+	if !ok {
+		return d.HTTPError(c, hubapi.NativeNotFound())
+	}
+	value, err := d.ReplaceProviderCapacityDeclarations(c.Request().Context(), hubscope.NativeScope{Organization: tracker.OrganizationID(c.Param("organization")), Credential: credential}, request.Declarations)
 	if err != nil {
 		return d.HTTPError(c, err)
 	}
