@@ -489,7 +489,7 @@ func runWorkflowGit(ctx context.Context, dir string, args ...string) ([]byte, er
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		var bounded runnerSetupOutput
-		_, _ = bounded.Write(output)
+		bounded.append(output)
 		if detail := sanitizeRunnerSetupOutput(bounded.String()); detail != "" {
 			return nil, fmt.Errorf("git -C %s %s: %w\n%s", dir, strings.Join(args, " "), errors.Join(err, ctx.Err()), detail)
 		}
