@@ -72,6 +72,8 @@ func (s *Store) RunnerLifecycleReceipt(ctx context.Context, id string, r runnera
 	err := s.db.QueryRow(ctx, `SELECT COALESCE(
  (SELECT '' FROM runner_lifecycle
   WHERE organization_id=$1 AND runner_id=$2 AND process_id=$3 AND sequence=$4 AND last_report_digest=$5 AND last_report_digest<>''),
+ (SELECT '' FROM runner_lifecycle_receipts
+  WHERE organization_id=$1 AND runner_id=$2 AND receipt_slot=($4::bigint % 64)::smallint AND process_id=$3 AND sequence=$4 AND report_digest=$5),
  (SELECT refusal FROM runner_lifecycle_transitions
   WHERE organization_id=$1 AND runner_id=$2 AND process_id=$3 AND sequence=$4 AND report_digest=$5 AND report_digest<>''),
  (SELECT refusal FROM runner_lifecycle_transitions
@@ -127,7 +129,10 @@ func (s *Store) ReportRunnerLifecycle(ctx context.Context, id string, r runnerau
 		next.refusedThroughSequence = old.refusedThroughSequence
 		if r.State == runnerauth.LifecycleShuttingDown && r.Reason == "update" &&
 			(old.rollout.RequestID == "" || r.TargetVersion != old.rollout.Version ||
-				old.State != runnerauth.LifecycleUpdating && (old.State != runnerauth.LifecycleShuttingDown || old.Reason != "update")) {
+				old.State != runnerauth.LifecycleUpdating &&
+					old.State != runnerauth.LifecycleReady &&
+					old.State != runnerauth.LifecycleDraining &&
+					(old.State != runnerauth.LifecycleShuttingDown || old.Reason != "update")) {
 			return corestore.ErrRevisionConflict
 		}
 		switch {
@@ -136,6 +141,9 @@ func (s *Store) ReportRunnerLifecycle(ctx context.Context, id string, r runnerau
 			next.rolloutRestarting = false
 		case r.State == runnerauth.LifecycleShuttingDown && r.Reason == "update":
 			next.rolloutRestarting = true
+		case r.State == runnerauth.LifecycleReady && old.State == runnerauth.LifecycleUpdating:
+			next.rollout = runnerstore.Rollout{}
+			next.rolloutRestarting = false
 		case r.State == runnerauth.LifecycleReady && old.State == runnerauth.LifecycleShuttingDown && old.Reason == "update":
 			next.rolloutRestarting = false
 		}
@@ -186,6 +194,14 @@ func (s *Store) ReportRunnerLifecycle(ctx context.Context, id string, r runnerau
 		prior.Sequence = next.Sequence
 		if prior == next.LifecycleReport && old.rollout == next.rollout && old.rolloutRestarting == next.rolloutRestarting &&
 			old.ConsecutiveFailedStarts == next.ConsecutiveFailedStarts {
+			if digest != "" {
+				if _, err := s.db.Exec(ctx, `INSERT INTO runner_lifecycle_receipts(organization_id,runner_id,receipt_slot,process_id,sequence,report_digest)
+ VALUES($1,$2,($4::bigint % 64)::smallint,$3,$4,$5)
+ ON CONFLICT(organization_id,runner_id,receipt_slot) DO UPDATE SET
+ process_id=EXCLUDED.process_id,sequence=EXCLUDED.sequence,report_digest=EXCLUDED.report_digest`, s.organization, id, r.ProcessID, r.Sequence, digest); err != nil {
+					return s.mapError(ctx, err)
+				}
+			}
 			_, err := s.db.Exec(ctx, `UPDATE runner_lifecycle SET sequence=$3,last_report_digest=$4 WHERE organization_id=$1 AND runner_id=$2`, s.organization, id, r.Sequence, digest)
 			return s.mapError(ctx, err)
 		}

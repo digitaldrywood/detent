@@ -5239,6 +5239,15 @@ type RunnerLifecycle struct {
 	RolloutRestarting       bool
 }
 
+type RunnerLifecycleReceipt struct {
+	OrganizationID tracker.OrganizationID
+	RunnerID       string
+	ReceiptSlot    int16
+	ProcessID      string
+	Sequence       int64
+	ReportDigest   string
+}
+
 type RunnerLifecycleTransition struct {
 	OrganizationID          tracker.OrganizationID
 	RunnerID                string

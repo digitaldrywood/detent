@@ -217,7 +217,16 @@ func TestPostgresRunnerLifecycleHistoryIsBounded(t *testing.T) {
 		report.Sequence, report.State = 2, runnerauth.LifecycleReady
 		post(report, http.StatusNoContent)
 		ready := read(2)
-		for n := int64(3); n <= 70; n++ {
+		report.Sequence = 3
+		delayedReplay := report
+		post(delayedReplay, http.StatusNoContent)
+		report.Sequence = 4
+		post(report, http.StatusNoContent)
+		post(delayedReplay, http.StatusNoContent)
+		if current := read(2); current.ProcessID != "first-process" || current.Sequence != 4 || current.State != runnerauth.LifecycleReady || !current.LastTransitionAt.Equal(ready.LastTransitionAt) {
+			t.Fatalf("delayed coalesced replay changed owner or history: %+v", current)
+		}
+		for n := int64(5); n <= 70; n++ {
 			report.Sequence = n
 			post(report, http.StatusNoContent)
 		}
@@ -691,8 +700,9 @@ func TestPostgresRunnerStartDeadline(t *testing.T) {
 	f := newReceiptFixture(t)
 	service := New(Deps{Repository: f.service.Repository, Now: time.Now})
 	var deadline time.Time
+	buildRevision := strings.Repeat("a", 40)
 	for index, binding := range f.bindings {
-		report := runnerauth.LifecycleReport{ProcessID: fmt.Sprintf("deadline-%d", index), Sequence: 1, State: runnerauth.LifecycleStarting, Version: "1.2.3", BuildRevision: "revision"}
+		report := runnerauth.LifecycleReport{ProcessID: fmt.Sprintf("deadline-%d", index), Sequence: 1, State: runnerauth.LifecycleStarting, Version: "1.2.3", BuildRevision: buildRevision}
 		path := "/api/v2/organizations/org_startup/runners/" + binding.RunnerID + "/lifecycle"
 		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[index], report), http.StatusNoContent)
 		report.Sequence++
@@ -743,6 +753,41 @@ func TestPostgresRunnerStartDeadline(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	report := runnerauth.LifecycleReport{ProcessID: "deadline-0", Sequence: 3, State: runnerauth.LifecycleReady, Version: "1.2.3", BuildRevision: "revision"}
-	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, "/api/v2/organizations/org_startup/runners/"+f.bindings[0].RunnerID+"/lifecycle", f.tokens[0], report), http.StatusNoContent)
+	report := runnerauth.LifecycleReport{ProcessID: "deadline-0", Sequence: 3, State: runnerauth.LifecycleReady, Version: "1.2.3", BuildRevision: buildRevision}
+	path0 := "/api/v2/organizations/org_startup/runners/" + f.bindings[0].RunnerID + "/lifecycle"
+	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path0, f.tokens[0], report), http.StatusNoContent)
+
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	build := runnerauth.BuildEvidence{Version: report.Version, Commit: report.BuildRevision, SHA256: strings.Repeat("b", 64), Source: "release", VerifiedRelease: true, OS: "linux", Architecture: "amd64", ObservedAt: now}
+	observation := runnerauth.UpdateObservation{Protocol: 1, Service: "detent", Discovery: "unknown", Running: build, ObservedAt: now, ReceivedAt: now}
+	observation.Revision = observation.BuildRevision()
+	if err := f.service.Repository.WriteTenant(t.Context(), "org_startup", corestore.Serving, func(w tenantstore.Writer) error {
+		return w.ReplaceRunnerUpdateObservation(t.Context(), f.bindings[0].RunnerID, &observation)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	seedMonotonicRequest(t, f, 0, runnerauth.UpdateRequest{ID: "deferred_update", RequestedAt: now, Service: "detent", Version: "1.2.4", Release: true, ExpectedBuildRevision: observation.Revision})
+	report.Sequence, report.State, report.TargetVersion = 4, runnerauth.LifecycleUpdating, "1.2.4"
+	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path0, f.tokens[0], lifecycleUpdateCommand{report, "deferred_update"}), http.StatusNoContent)
+	report.Sequence, report.State, report.Reason = 5, runnerauth.LifecycleShuttingDown, "update"
+	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path0, f.tokens[0], report), http.StatusNoContent)
+	report.Sequence, report.State, report.Reason, report.TargetVersion = 6, runnerauth.LifecycleReady, "", ""
+	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path0, f.tokens[0], report), http.StatusNoContent)
+	if used, err := service.ExpireStarts(t.Context(), "org_startup", time.Now().UTC().Add(2*runnerauth.RunnerReadyTimeout), 10); err != nil {
+		t.Fatalf("expire after deferred restart: used=%d error=%v", used, err)
+	}
+	if err := f.service.Repository.ReadTenant(t.Context(), "org_startup", corestore.Serving, func(r tenantstore.Reader) error {
+		current, err := r.(runnerstore.LifecycleReader).RunnerLifecycle(t.Context(), f.bindings[0].RunnerID)
+		if err != nil {
+			return err
+		}
+		if current.State != runnerauth.LifecycleReady {
+			t.Fatalf("deferred restart expired to %s instead of staying ready", current.State)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	report.Sequence, report.State, report.Reason, report.TargetVersion = 7, runnerauth.LifecycleShuttingDown, "update", "1.2.4"
+	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path0, f.tokens[0], report), http.StatusNoContent)
 }

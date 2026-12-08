@@ -940,11 +940,20 @@ func (s *Scheduler) requestRestart(ctx context.Context, installed Status) bool {
 	if report == nil {
 		return s.cfg.RequestRestart(installed.Binary)
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-	defer cancel()
-	if err := report(ctx, runnerauth.LifecycleShuttingDown, "update", installed.LatestVersion, ""); err != nil {
+	reportCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	err := report(reportCtx, runnerauth.LifecycleShuttingDown, "update", installed.LatestVersion, "")
+	cancel()
+	if err != nil {
 		s.cfg.Logger.Warn("report update shutdown", "error", err)
 		return false
 	}
-	return s.cfg.RequestRestart(installed.Binary)
+	if s.cfg.RequestRestart(installed.Binary) {
+		return true
+	}
+	revertCtx, revertCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer revertCancel()
+	if err := report(revertCtx, runnerauth.LifecycleReady, "", "", ""); err != nil {
+		s.cfg.Logger.Warn("report deferred update restart", "error", err)
+	}
+	return false
 }

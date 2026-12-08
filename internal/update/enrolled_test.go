@@ -694,11 +694,24 @@ func TestSchedulerDeferredRestartReportsInstalledVersion(t *testing.T) {
 				t.Fatal(err)
 			}
 			var shutdownTargets []string
-			scheduler.SetLifecycleReporter(func(_ context.Context, state runnerauth.LifecycleState, _, target, _ string) error {
-				if state != runnerauth.LifecycleShuttingDown {
-					return nil
+			hubState := runnerauth.LifecycleReady
+			hubTransitionAt := now
+			expireHub := func(at time.Time) {
+				if hubState == runnerauth.LifecycleShuttingDown && !at.Before(hubTransitionAt.Add(runnerauth.RunnerReadyTimeout)) {
+					hubState = runnerauth.LifecycleStopped
+					hubTransitionAt = at
 				}
-				shutdownTargets = append(shutdownTargets, target)
+			}
+			scheduler.SetLifecycleReporter(func(_ context.Context, state runnerauth.LifecycleState, _, target, _ string) error {
+				expireHub(now)
+				if hubState == runnerauth.LifecycleStopped {
+					return errors.New("lifecycle transition refused: stopped")
+				}
+				hubState = state
+				hubTransitionAt = now
+				if state == runnerauth.LifecycleShuttingDown {
+					shutdownTargets = append(shutdownTargets, target)
+				}
 				return nil
 			})
 			observation := scheduler.EnrolledUpdate(t.Context(), running, nil)
@@ -707,11 +720,22 @@ func TestSchedulerDeferredRestartReportsInstalledVersion(t *testing.T) {
 			if status := scheduler.Status(); status.State != "applied_restart_deferred" {
 				t.Fatalf("expected installed release with deferred restart, got %+v", status)
 			}
+			if hubState != runnerauth.LifecycleReady {
+				t.Fatalf("hub state after declined restart = %s, want %s", hubState, runnerauth.LifecycleReady)
+			}
+			now = now.Add(runnerauth.RunnerReadyTimeout + time.Second)
+			expireHub(now)
+			if hubState != runnerauth.LifecycleReady {
+				t.Fatalf("hub state after ready timeout = %s, want %s", hubState, runnerauth.LifecycleReady)
+			}
 			updater.applyStatus = Status{}
 			updater.applyErr = errors.New("release unavailable")
 			request.ID, request.Version = "next", offer
 			restartAvailable = true
 			scheduler.EnrolledUpdate(t.Context(), running, &request)
+			if hubState != runnerauth.LifecycleShuttingDown {
+				t.Fatalf("hub state after retry restart = %s, want %s", hubState, runnerauth.LifecycleShuttingDown)
+			}
 			if !slices.Equal(shutdownTargets, []string{"1.2.4", "1.2.4"}) {
 				t.Errorf("shutdown targets = %v, want the installed version on both attempts", shutdownTargets)
 			}
