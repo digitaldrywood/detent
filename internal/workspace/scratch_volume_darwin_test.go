@@ -283,3 +283,161 @@ func TestScratchVolumeLifecycleCleanup(t *testing.T) {
 		})
 	}
 }
+
+func TestDetachScratchImageReconciliation(t *testing.T) {
+	t.Parallel()
+
+	type detachCall struct {
+		force  bool
+		device string
+	}
+
+	makeImage := func(path, device string) attachedScratchImage {
+		var img attachedScratchImage
+		img.Path = path
+		img.Entities = []struct {
+			Device string `json:"dev-entry"`
+			Mount  string `json:"mount-point"`
+		}{
+			{Device: device, Mount: filepath.Join(filepath.Dir(path), scratchVolumeMount)},
+		}
+		return img
+	}
+
+	errTerminated := errors.New("signal: terminated")
+	errForceExit3 := errors.New("exit status 3")
+
+	tests := []struct {
+		name           string
+		cancelCtx      bool
+		gracefulErr    error
+		forceErr       error
+		inspectResults []struct {
+			device   string
+			attached bool
+			err      error
+		}
+		wantErr   bool
+		wantCalls []detachCall
+	}{
+		{
+			name:        "graceful timeout reconciled as already detached skips force detach",
+			gracefulErr: errTerminated,
+			inspectResults: []struct {
+				device   string
+				attached bool
+				err      error
+			}{
+				{attached: false},
+			},
+			wantErr:   false,
+			wantCalls: []detachCall{{force: false, device: "/dev/disk7"}},
+		},
+		{
+			name:        "force detach uses refreshed device and succeeds when post-check confirms detached",
+			gracefulErr: errTerminated,
+			forceErr:    errForceExit3,
+			inspectResults: []struct {
+				device   string
+				attached bool
+				err      error
+			}{
+				{device: "/dev/disk9", attached: true},
+				{attached: false},
+			},
+			wantErr: false,
+			wantCalls: []detachCall{
+				{force: false, device: "/dev/disk7"},
+				{force: true, device: "/dev/disk9"},
+			},
+		},
+		{
+			name:        "still attached after force detach failure returns error",
+			gracefulErr: errTerminated,
+			forceErr:    errForceExit3,
+			inspectResults: []struct {
+				device   string
+				attached bool
+				err      error
+			}{
+				{device: "/dev/disk7", attached: true},
+				{device: "/dev/disk7", attached: true},
+			},
+			wantErr: true,
+			wantCalls: []detachCall{
+				{force: false, device: "/dev/disk7"},
+				{force: true, device: "/dev/disk7"},
+			},
+		},
+		{
+			name:        "canceled caller context does not inspect or force detach",
+			cancelCtx:   true,
+			gracefulErr: context.Canceled,
+			wantErr:     true,
+			wantCalls:   []detachCall{{force: false, device: "/dev/disk7"}},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			imagePath := filepath.Join(dir, scratchVolumeImage)
+			if err := os.WriteFile(imagePath, []byte("dmg"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			ctx := t.Context()
+			if tc.cancelCtx {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(ctx)
+				cancel()
+			}
+
+			var calls []detachCall
+			inspectIdx := 0
+			err = detachScratchImageWithOps(
+				ctx,
+				makeImage(imagePath, "/dev/disk7"),
+				func(_ context.Context, force bool, device string) error {
+					calls = append(calls, detachCall{force: force, device: device})
+					if force {
+						return tc.forceErr
+					}
+					return tc.gracefulErr
+				},
+				func(_ context.Context, gotPath string) (attachedScratchImage, bool, error) {
+					if gotPath != imagePath {
+						t.Fatalf("findAttached path = %q, want %q", gotPath, imagePath)
+					}
+					if inspectIdx >= len(tc.inspectResults) {
+						t.Fatalf("unexpected findAttached call #%d", inspectIdx+1)
+					}
+					res := tc.inspectResults[inspectIdx]
+					inspectIdx++
+					if !res.attached || res.err != nil {
+						return attachedScratchImage{}, res.attached, res.err
+					}
+					return makeImage(imagePath, res.device), true, nil
+				},
+			)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("detachScratchImageWithOps() error = %v, wantErr %t", err, tc.wantErr)
+			}
+			if len(calls) != len(tc.wantCalls) {
+				t.Fatalf("detach calls = %+v, want %+v", calls, tc.wantCalls)
+			}
+			for i := range calls {
+				if calls[i] != tc.wantCalls[i] {
+					t.Fatalf("detach call[%d] = %+v, want %+v", i, calls[i], tc.wantCalls[i])
+				}
+			}
+			if inspectIdx != len(tc.inspectResults) {
+				t.Fatalf("findAttached calls = %d, want %d", inspectIdx, len(tc.inspectResults))
+			}
+		})
+	}
+}
