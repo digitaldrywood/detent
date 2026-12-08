@@ -191,8 +191,11 @@ func removePathBestEffort(path string) {
 			return nil
 		}
 		if d.IsDir() {
-			if chmodErr := os.Chmod(p, 0o700); chmodErr != nil {
-				return nil
+			info, infoErr := d.Info()
+			if infoErr == nil {
+				if chmodErr := os.Chmod(p, info.Mode().Perm()|0o700); chmodErr != nil {
+					return nil
+				}
 			}
 		}
 		return nil
