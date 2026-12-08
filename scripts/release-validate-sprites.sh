@@ -8,9 +8,28 @@ if [ "$#" -ne 1 ] || { [ "$branch" != develop ] && [[ ! "$branch" =~ ^release/v(
 fi
 
 org="${DETENT_SPRITE_ORG:-detent-admin-sprites-2}"
-sprite_phase1="${DETENT_RELEASE_SPRITE_1:-detent-release-ci}"
-sprite_full1="${DETENT_RELEASE_SPRITE_2:-detent-release-ci-2}"
-sprite_full2="${DETENT_RELEASE_SPRITE_3:-detent-release-ci-3}"
+sprites=(
+  "${DETENT_RELEASE_SPRITE_1:-detent-release-ci}"
+  "${DETENT_RELEASE_SPRITE_2:-detent-release-ci-2}"
+  "${DETENT_RELEASE_SPRITE_3:-detent-release-ci-3}"
+  "${DETENT_RELEASE_SPRITE_4:-detent-release-ci-4}"
+  "${DETENT_RELEASE_SPRITE_5:-detent-release-ci-5}"
+  "${DETENT_RELEASE_SPRITE_6:-detent-release-ci-6}"
+  "${DETENT_RELEASE_SPRITE_7:-detent-release-ci-7}"
+  "${DETENT_RELEASE_SPRITE_8:-detent-release-ci-8}"
+  "${DETENT_RELEASE_SPRITE_9:-detent-release-ci-9}"
+)
+modes=(
+  "lint-build"
+  "app-browser"
+  "race-1"
+  "race-2"
+  "hubserver-1"
+  "hubserver-2"
+  "hubserver-3"
+  "full-1"
+  "full-2"
+)
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 root="$(cd "$script_dir/.." && git rev-parse --show-toplevel)"
@@ -23,10 +42,13 @@ context=scheduled-full-ci
 if [ "$branch" = develop ]; then context=develop-full-ci; fi
 
 log_dir="$(mktemp -d "${TMPDIR:-/tmp}/detent-sprite-fanout.XXXXXX")"
-echo "Fan-out validating $branch @ $sha across 3 Sprites ($sprite_phase1, $sprite_full1, $sprite_full2)"
+echo "Fan-out validating $branch @ $sha across 9 Sprites:"
+for idx in "${!sprites[@]}"; do
+  echo "  ${sprites[$idx]} -> ${modes[$idx]}"
+done
 echo "Logs: $log_dir"
 
-gh api -X POST "repos/$repository/statuses/$sha" -f context="$context" -f state=pending -f description="Sprite 3-way fan-out validation running" >/dev/null
+gh api -X POST "repos/$repository/statuses/$sha" -f context="$context" -f state=pending -f description="Sprite 9-way fan-out validation running" >/dev/null
 
 run_on_sprite() {
   local sprite="$1" mode="$2" log_file="$3"
@@ -62,6 +84,10 @@ export GOCACHE=/home/sprite/.cache/detent-validate/go-build
 export GOLANGCI_LINT_CACHE=/home/sprite/.cache/detent-validate/golangci-lint
 export DETENT_TOOLS_CACHE=/home/sprite/.cache/detent-validate/tools
 export XDG_CACHE_HOME=/home/sprite/.cache/detent-validate/xdg
+disk_pct=$(df --output=pcent / | tail -n 1 | tr -dc "0-9")
+if [ "${disk_pct:-0}" -gt 75 ]; then
+  rm -rf "$GOCACHE" "$GOLANGCI_LINT_CACHE" /home/sprite/detent/tmp/fanout.*
+fi
 mkdir -p -m 700 "$GOCACHE" "$GOLANGCI_LINT_CACHE" "$DETENT_TOOLS_CACHE" "$XDG_CACHE_HOME" /home/sprite/detent/tmp
 cd /home/sprite/detent
 git fetch origin "+refs/heads/$DETENT_BRANCH:refs/remotes/origin/$DETENT_BRANCH"
@@ -78,15 +104,34 @@ trap cleanup EXIT
 git worktree add --detach "$wt" "$DETENT_SHA"
 cd "$wt"
 case "$DETENT_MODE" in
-  phase1)
+  lint-build)
     make build TEST_PROCS=12
-    DETENT_SKIP_FULL=true make check-release TEST_PROCS=12 ASSETS_PREPARED=true
+    DETENT_ONLY_STEPS=assets,generated,migrations,build,vet,lint,windows-build-amd64,windows-build-arm64,windows-vet make check-release TEST_PROCS=12 ASSETS_PREPARED=true
+    ;;
+  app-browser)
+    make assets
+    DETENT_ONLY_STEPS=assets,app,browser,subprocess-lifecycle make check-release TEST_PROCS=12 ASSETS_PREPARED=true
+    ;;
+  race-1)
+    DETENT_RACE_SHARD=1/2 TEST_PARALLEL=4 bash scripts/check-release.sh 8 race
+    ;;
+  race-2)
+    DETENT_RACE_SHARD=2/2 TEST_PARALLEL=4 bash scripts/check-release.sh 8 race
+    ;;
+  hubserver-1)
+    DETENT_HUBSERVER_SHARD=1/3 TEST_PARALLEL=12 bash scripts/check-release.sh 12 hubserver-shard
+    ;;
+  hubserver-2)
+    DETENT_HUBSERVER_SHARD=2/3 TEST_PARALLEL=12 bash scripts/check-release.sh 12 hubserver-shard
+    ;;
+  hubserver-3)
+    DETENT_HUBSERVER_SHARD=3/3 TEST_PARALLEL=12 bash scripts/check-release.sh 12 hubserver-shard
     ;;
   full-1)
-    DETENT_FULL_SHARD=1/2 TEST_PARALLEL=4 bash scripts/check-release.sh 8 full
+    DETENT_FULL_EXCLUDE_HUBSERVER=true DETENT_FULL_SHARD=1/2 TEST_PARALLEL=4 bash scripts/check-release.sh 8 full
     ;;
   full-2)
-    DETENT_FULL_SHARD=2/2 TEST_PARALLEL=4 bash scripts/check-release.sh 8 full
+    DETENT_FULL_EXCLUDE_HUBSERVER=true DETENT_FULL_SHARD=2/2 TEST_PARALLEL=4 bash scripts/check-release.sh 8 full
     ;;
 esac
 if [ "$(git rev-parse HEAD)" != "$DETENT_SHA" ] || [ -n "$(git status --porcelain)" ]; then
@@ -101,37 +146,45 @@ EOF
 }
 
 started=$SECONDS
-run_on_sprite "$sprite_phase1" phase1 "$log_dir/phase1.log" &
-pid_p1=$!
-run_on_sprite "$sprite_full1" full-1 "$log_dir/full-1.log" &
-pid_f1=$!
-run_on_sprite "$sprite_full2" full-2 "$log_dir/full-2.log" &
-pid_f2=$!
+pids=()
+logs=()
+for idx in "${!sprites[@]}"; do
+  log_file="$log_dir/${modes[$idx]}.log"
+  logs+=("$log_file")
+  run_on_sprite "${sprites[$idx]}" "${modes[$idx]}" "$log_file" &
+  pids+=($!)
+done
 
-rc_p1=0; wait "$pid_p1" || rc_p1=$?
-echo "[$sprite_phase1 phase1] exit=$rc_p1 elapsed=$((SECONDS - started))s (log: $log_dir/phase1.log)"
-rc_f1=0; wait "$pid_f1" || rc_f1=$?
-echo "[$sprite_full1 full-1/2] exit=$rc_f1 elapsed=$((SECONDS - started))s (log: $log_dir/full-1.log)"
-rc_f2=0; wait "$pid_f2" || rc_f2=$?
-echo "[$sprite_full2 full-2/2] exit=$rc_f2 elapsed=$((SECONDS - started))s (log: $log_dir/full-2.log)"
+failed=0
+summary=()
+for idx in "${!sprites[@]}"; do
+  rc=0
+  wait "${pids[$idx]}" || rc=$?
+  echo "[${sprites[$idx]} ${modes[$idx]}] exit=$rc elapsed=$((SECONDS - started))s (log: ${logs[$idx]})"
+  if [ "$rc" -ne 0 ]; then
+    failed=1
+    summary+=("${modes[$idx]}=$rc")
+  fi
+done
 
-minutes=$(((SECONDS - started + 59) / 60))
+elapsed=$((SECONDS - started))
+minutes=$(((elapsed + 59) / 60))
 state=success
-if [ "$rc_p1" -ne 0 ] || [ "$rc_f1" -ne 0 ] || [ "$rc_f2" -ne 0 ]; then
+description="Sprite 9-way fan-out on $org in ${minutes}m (${elapsed}s)"
+if [ "$failed" -ne 0 ]; then
   state=failure
-fi
-
-description="Sprite 3-way fan-out on $org in ${minutes}m"
-if [ "$state" = failure ]; then
-  description="Sprite 3-way fan-out failed after ${minutes}m (p1=$rc_p1 f1=$rc_f1 f2=$rc_f2)"
+  description="Sprite 9-way fan-out failed after ${minutes}m (${summary[*]})"
 fi
 gh api -X POST "repos/$repository/statuses/$sha" -f context="$context" -f state="$state" -f description="${description:0:140}" >/dev/null
-echo "Posted $context=$state on $sha in ${minutes}m. Logs: $log_dir"
+echo "Posted $context=$state on $sha in ${minutes}m (${elapsed}s). Logs: $log_dir"
 
 if [ "$state" = failure ]; then
-  for f in "$log_dir/phase1.log" "$log_dir/full-1.log" "$log_dir/full-2.log"; do
-    echo "=== tail $f ===" >&2
-    grep -E '^--- FAIL|^FAIL[[:space:]]|Finished .*: exit=[1-9]' "$f" | tail -15 >&2 || true
+  for idx in "${!logs[@]}"; do
+    f="${logs[$idx]}"
+    if grep -qE '^--- FAIL|^FAIL[[:space:]]|Finished .*: exit=[1-9]' "$f" 2>/dev/null; then
+      echo "=== tail $f ===" >&2
+      grep -E '^--- FAIL|^FAIL[[:space:]]|Finished .*: exit=[1-9]' "$f" | tail -15 >&2 || true
+    fi
   done
   exit 1
 fi
