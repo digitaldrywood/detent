@@ -94,16 +94,14 @@ export function RunnersSectionView({
   const [attentionOnly, setAttentionOnly] = React.useState(() => new URLSearchParams(window.location.search).get("health") === "needs_attention");
   const activePoolMembers = spritePoolMembers.filter((member) => member.state !== "deleted");
   const memberByRunnerId = new Map<string, SpritePoolMember>();
-  const memberByName = new Map<string, SpritePoolMember>();
   for (const member of activePoolMembers) {
     if (member.runner_id) memberByRunnerId.set(member.runner_id, member);
-    memberByName.set(member.name, member);
   }
   const matchedPoolMembers = new Set<SpritePoolMember>();
   const localRunners: FleetRunner[] = [];
   const spriteEntries: { readonly runner: FleetRunner; readonly member: SpritePoolMember | undefined }[] = [];
   for (const runner of fleet.runners) {
-    const member = memberByRunnerId.get(runner.id) ?? (runner.sprite ? memberByName.get(runner.sprite.name) : undefined);
+    const member = memberByRunnerId.get(runner.id);
     if (member) {
       matchedPoolMembers.add(member);
       spriteEntries.push({ runner, member });
@@ -285,7 +283,7 @@ export function RunnersSettings({ runnerId, onNavigate, onRunnerName }: { readon
 
   const selected = fleet.value?.runners.find((runner) => runner.id === runnerId);
   const selectedSpriteMember = selected
-    ? spritePoolMembers.find((member) => member.state !== "deleted" && (member.runner_id === selected.id || (selected.sprite !== undefined && member.name === selected.sprite.name)))
+    ? spritePoolMembers.find((member) => member.state !== "deleted" && member.runner_id !== "" && member.runner_id === selected.id)
     : undefined;
   React.useEffect(() => {
     if (!runnerId || !selected?.sprite) return;
@@ -369,7 +367,7 @@ export function RunnersSettings({ runnerId, onNavigate, onRunnerName }: { readon
           onOpenSpritesToken={() => {
             void navigate({ to: "/settings/integrations", hash: "sprites" });
           }}
-          spritePools={(attentionOnly) => bootstrap ? <SpritePoolCard compact projectId="" canManage={bootstrap.actor.can_manage} attentionOnly={attentionOnly} onAttentionChange={onPoolAttentionChange} onMembersChange={setSpritePoolMembers} /> : null}
+          spritePools={(attentionOnly) => bootstrap ? <SpritePoolCard compact projectId="" canManage={bootstrap.actor.can_manage} attentionOnly={attentionOnly} onAttentionChange={onPoolAttentionChange} onMembersChange={setSpritePoolMembers} onReload={fleet.refresh} /> : null}
           {...(canEnroll ? { onAssist: () => {
             setAssistProject("");
             setAssistOpen(true);
