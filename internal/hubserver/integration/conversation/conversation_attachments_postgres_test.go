@@ -4055,7 +4055,7 @@ func TestConversationAttachmentPostgresReclaimRunnerEventOverlap(t *testing.T) {
 				t.Fatalf("read pending configuration intent payload: %v", err)
 			}
 			intentUpload := uploadConversationAttachmentHTTP(t, h.Handler(), native.Base, h.AdminToken(), convID, "drain-intent.json", "application/json", intentRaw)
-			delIntentPath := fmt.Sprintf("%s/conversations/%s/attachments/%s", native.Base, convID, intentUpload.Attachment.ID)
+			delIntentPath := fmt.Sprintf("%s/conversations/%s/attachments/%s", native.Base, convID, intentUpload.ID)
 			hubfixture.RequireStatus(t, h.Request(t, http.MethodDelete, delIntentPath, h.AdminToken(), nil), http.StatusNoContent)
 
 			var intentArchiveChargeBefore, tenantChargeBefore int64
