@@ -539,8 +539,26 @@ func (p *Template) closeDatabases(ctx context.Context) error {
 		}
 	}
 	p.server.mu.Unlock()
-	for _, name := range names {
-		err = errors.Join(err, p.server.drop(ctx, name))
+	if len(names) > 0 {
+		workers := min(adminConnectionLimit, len(names))
+		work := make(chan string, len(names))
+		for _, name := range names {
+			work <- name
+		}
+		close(work)
+		errs := make([]error, workers)
+		var wg sync.WaitGroup
+		for i := range workers {
+			wg.Go(func() {
+				var workerErr error
+				for name := range work {
+					workerErr = errors.Join(workerErr, p.server.drop(ctx, name))
+				}
+				errs[i] = workerErr
+			})
+		}
+		wg.Wait()
+		err = errors.Join(errs...)
 	}
 	if p.name != "" {
 		err = errors.Join(err, p.server.drop(ctx, p.name))
