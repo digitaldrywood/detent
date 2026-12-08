@@ -321,9 +321,18 @@ func TestServiceLogRetentionSnapshotFailurePreservesOutput(t *testing.T) {
 				}
 			}
 			isDenseCopy := scenario == "copy dense slots" || scenario == "copy dense slots second copy" || scenario == "copy 65 slots" || scenario == "copy 65 slots second copy"
+			is65SlotCopy := scenario == "copy 65 slots" || scenario == "copy 65 slots second copy"
 			isSecondCopy := scenario == "copy dense slots second copy" || scenario == "copy 65 slots second copy"
-			for range 3 {
-				if isDenseCopy {
+			for attempt := range 3 {
+				if is65SlotCopy {
+					if attempt == 0 {
+						for pass := 1; pass <= 2; pass++ {
+							if err := log.retainWithCopy(rotation, copySnapshot); err != nil {
+								t.Fatalf("pre-finish pass %d retainWithCopy() error = %v", pass, err)
+							}
+						}
+					}
+				} else if isDenseCopy {
 					if err := log.retainWithCopy(rotation, copySnapshot); err != nil {
 						t.Fatalf("probe pass retainWithCopy() error = %v", err)
 					}
@@ -332,6 +341,7 @@ func TestServiceLogRetentionSnapshotFailurePreservesOutput(t *testing.T) {
 					t.Fatal("retention succeeded with a snapshot failure")
 				}
 				assertServiceLogText(t, path, "diagnostic stderr")
+				wantEntries := rotation.MaxBackups + 1
 				switch scenario {
 				case "backup path":
 					assertServiceLogText(t, filepath.Join(path+".1", "unrelated"), "untouched")
@@ -351,21 +361,40 @@ func TestServiceLogRetentionSnapshotFailurePreservesOutput(t *testing.T) {
 					assertServiceLogText(t, rotatedLogPath(path, 1), "newer")
 					assertServiceLogText(t, rotatedLogPath(path, 2), "untouched")
 					assertServiceLogText(t, foreign, "untouched")
-				case "copy dense slots", "copy 65 slots":
+				case "copy dense slots":
 					for index := 1; index <= rotation.MaxBackups; index++ {
 						assertServiceLogText(t, rotatedLogPath(path, index), fmt.Sprintf("b%02d", index))
 					}
-				case "copy dense slots second copy", "copy 65 slots second copy":
+				case "copy 65 slots":
+					wantEntries = rotation.MaxBackups
+					assertServiceLogText(t, rotatedLogPath(path, 1), "b01")
+					assertServiceLogText(t, rotatedLogPath(path, 2), "b02")
+					if _, err := os.Lstat(rotatedLogPath(path, 3)); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("expected gap at slot 3 after multi-pass shift, got %v", err)
+					}
+					for index := 4; index <= rotation.MaxBackups; index++ {
+						assertServiceLogText(t, rotatedLogPath(path, index), fmt.Sprintf("b%02d", index-1))
+					}
+				case "copy dense slots second copy":
 					assertServiceLogText(t, rotatedLogPath(path, 1), "derr")
 					for index := 2; index <= rotation.MaxBackups; index++ {
 						assertServiceLogText(t, rotatedLogPath(path, index), fmt.Sprintf("b%02d", index-1))
+					}
+				case "copy 65 slots second copy":
+					wantEntries = rotation.MaxBackups
+					assertServiceLogText(t, rotatedLogPath(path, 1), "derr")
+					assertServiceLogText(t, rotatedLogPath(path, 2), "b01")
+					if _, err := os.Lstat(rotatedLogPath(path, 3)); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("expected gap at slot 3 after multi-pass shift, got %v", err)
+					}
+					for index := 4; index <= rotation.MaxBackups; index++ {
+						assertServiceLogText(t, rotatedLogPath(path, index), fmt.Sprintf("b%02d", index-2))
 					}
 				default:
 					assertServiceLogText(t, path+".1", "newer")
 					assertServiceLogText(t, path+".2", "older")
 				}
 				entries, err := os.ReadDir(filepath.Dir(path))
-				wantEntries := rotation.MaxBackups + 1
 				if err != nil || len(entries) != wantEntries {
 					t.Fatalf("files after failed retention = %v, %v; want %d files", entries, err, wantEntries)
 				}
@@ -2190,6 +2219,94 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 		}
 	})
 
+	t.Run("preserves write appended during final snapshot copy", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name       string
+			maxBackups int
+		}{
+			{name: "single pass", maxBackups: 2},
+			{name: "65 occupied slots", maxBackups: serviceLogExcessBackupPassLimit + 1},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				root := t.TempDir()
+				configPath := filepath.Join(root, "global.yaml")
+				_, errPath := service.LogPaths(service.Config{ConfigPath: configPath})
+				stream := openServiceLogFixture(t, errPath)
+				defer stream.Close()
+
+				for i := 1; i <= tc.maxBackups; i++ {
+					if err := os.WriteFile(rotatedLogPath(errPath, i), []byte(fmt.Sprintf("slot-%03d", i)), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if _, err := stream.WriteString(strings.Repeat("a", 32) + "BEFORE-COPY-0016"); err != nil {
+					t.Fatal(err)
+				}
+
+				log := serviceLog{path: errPath, stream: stream}
+				defer func() {
+					if err := log.close(); err != nil {
+						t.Fatalf("close serviceLog: %v", err)
+					}
+				}()
+
+				const marker = "DURING-COPY-16!!"
+				appended := false
+				copySnapshot := func(writer io.Writer, reader io.Reader) (int64, error) {
+					n, err := io.Copy(writer, reader)
+					if err == nil && !appended {
+						appended = true
+						if _, writeErr := stream.WriteString(marker); writeErr != nil {
+							return n, writeErr
+						}
+					}
+					return n, err
+				}
+
+				rotation := logRotation{MaxSizeBytes: 16, MaxBackups: tc.maxBackups}
+				for range 4 {
+					if err := log.retainWithCopy(rotation, copySnapshot); err != nil {
+						t.Fatalf("retainWithCopy() error = %v", err)
+					}
+					if appended {
+						break
+					}
+				}
+				if !appended {
+					t.Fatal("expected copySnapshot callback to append marker during final copy")
+				}
+
+				active, err := os.ReadFile(errPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				backup1, err := os.ReadFile(rotatedLogPath(errPath, 1))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !strings.Contains(string(active), marker) && !strings.Contains(string(backup1), marker) {
+					t.Fatalf("marker %q lost during final snapshot copy: active=%q backup1=%q", marker, string(active), string(backup1))
+				}
+				if int64(len(active)) > rotation.MaxSizeBytes {
+					t.Fatalf("active log size = %d, want <= %d", len(active), rotation.MaxSizeBytes)
+				}
+				if int64(len(backup1)) > rotation.MaxSizeBytes {
+					t.Fatalf("backup .1 size = %d, want <= %d", len(backup1), rotation.MaxSizeBytes)
+				}
+				for i := 2; i <= tc.maxBackups; i++ {
+					assertServiceLogText(t, rotatedLogPath(errPath, i), fmt.Sprintf("slot-%03d", i-1))
+				}
+				const followUp = "after-rotate"
+				if _, err := stream.WriteString(followUp); err != nil {
+					t.Fatalf("write after rotation failed: %v", err)
+				}
+				assertServiceLogText(t, errPath, string(active)+followUp)
+			})
+		}
+	})
+
 	t.Run("dense multi-pass shutdown and restart leaves no snapshot", func(t *testing.T) {
 		t.Parallel()
 		root := t.TempDir()
@@ -2543,6 +2660,10 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 					t.Fatal(err)
 				}
 			}
+			unrelatedPath := filepath.Join(filepath.Dir(errPath), "unrelated.log")
+			if err := os.WriteFile(unrelatedPath, []byte("keep-unrelated"), 0o600); err != nil {
+				t.Fatal(err)
+			}
 			if _, err := stream.WriteString(strings.Repeat("a", 32) + "MIDSHIFT-TAIL-16"); err != nil {
 				t.Fatal(err)
 			}
@@ -2556,9 +2677,6 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 			}
 			if _, err := os.Lstat(rotatedLogPath(errPath, 3)); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("expected mid-shift gap at slot 3 before restart, got %v", err)
-			}
-			if err := log.close(); err != nil {
-				t.Fatalf("close() at shift boundary error = %v", err)
 			}
 			if err := stream.Close(); err != nil {
 				t.Fatal(err)
@@ -2580,6 +2698,7 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 			for i := 2; i <= maxBackups; i++ {
 				assertServiceLogText(t, rotatedLogPath(errPath, i), fmt.Sprintf("slot-%03d", i-1))
 			}
+			assertServiceLogText(t, unrelatedPath, "keep-unrelated")
 			entries, err := os.ReadDir(filepath.Dir(errPath))
 			if err != nil {
 				t.Fatal(err)
@@ -2589,8 +2708,8 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 					t.Fatalf("abandoned snapshot left after mid-shift restart: %s", entry.Name())
 				}
 			}
-			if len(entries) != maxBackups+1 {
-				t.Fatalf("files after mid-shift restart = %d, want %d", len(entries), maxBackups+1)
+			if len(entries) != maxBackups+2 {
+				t.Fatalf("files after mid-shift restart = %d, want %d", len(entries), maxBackups+2)
 			}
 			if _, err := restartedStream.WriteString("post-restart-append"); err != nil {
 				t.Fatal(err)
