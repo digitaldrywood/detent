@@ -182,7 +182,7 @@ AND (r.scope='organization' OR EXISTS (SELECT 1 FROM token_grants g WHERE g.orga
 		}
 		return err
 	})
-const snapshotEventsByIDsSQL = `SELECT e.* FROM (SELECT DISTINCT req.id FROM unnest($4::text[]) AS req(id)) req CROSS JOIN LATERAL (SELECT * FROM collaboration_events e WHERE e.organization_id=$1 AND e.id=req.id LIMIT 1) e WHERE e.project_id=$2 AND e.work_item_id=$3`
+	const snapshotEventsByIDsSQL = `SELECT e.* FROM (SELECT DISTINCT req.id FROM unnest($4::text[]) AS req(id)) req CROSS JOIN LATERAL (SELECT * FROM collaboration_events e WHERE e.organization_id=$1 AND e.id=req.id LIMIT 1) e WHERE e.project_id=$2 AND e.work_item_id=$3`
 
 	if len(c.EventIDs) > 0 {
 		b.Queue(snapshotEventsByIDsSQL, org, c.Project, c.WorkItem, c.EventIDs).Query(func(rows pgx.Rows) error {

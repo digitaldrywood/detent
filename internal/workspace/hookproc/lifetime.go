@@ -33,6 +33,7 @@ func (l *Lifetime) Close() error {
 	if err := os.Remove(l.dir); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	l.instances.close()
 	return l.reader.Close()
 }
 
