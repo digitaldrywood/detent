@@ -44,7 +44,7 @@ func (e nativeOperatorExecutor) ListTools(ctx context.Context) ([]operatortool.D
 		}
 		definition, _ := operatortool.Lookup(operatortool.ExplainItem)
 		definitions = append(definitions, definition)
-		for _, name := range []string{operatortool.BoardState, operatortool.Dashboard, operatortool.WorkBoard} {
+		for _, name := range []string{operatortool.BoardState, operatortool.Dashboard, operatortool.WorkBoard, operatortool.WaitForChanges} {
 			definition, _ := operatortool.Lookup(name)
 			definitions = append(definitions, definition)
 		}
@@ -81,6 +81,9 @@ func (e nativeOperatorExecutor) Execute(ctx context.Context, call operatortool.C
 	}
 	if call.Name == operatortool.WorkBoard {
 		return e.service.executeWorkBoard(ctx, call)
+	}
+	if call.Name == operatortool.WaitForChanges {
+		return e.service.executeWaitForChanges(ctx, call)
 	}
 	if operatortool.IsAttachmentTool(call.Name) && call.Name != operatortool.UploadAttachment {
 		return e.attachmentOperation(ctx, call)

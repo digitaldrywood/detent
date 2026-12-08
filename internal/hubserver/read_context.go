@@ -15,7 +15,8 @@ func (s *Service) requestDeadline(next echo.HandlerFunc) echo.HandlerFunc {
 	return func(c echo.Context) error {
 		budget := s.config.RequestBudget
 		switch c.Path() {
-		case hubapi.NativeBase + "/claims/wait", hubapi.NativeBase + "/conversations/:conversation/controls":
+		case hubapi.NativeBase + "/claims/wait", hubapi.NativeBase + "/conversations/:conversation/controls",
+			"/api/v2/organizations/:organization/mcp", "/mcp":
 			budget = max(budget, tracker.NativeLongPollRequestBudget)
 		}
 		request := c.Request()

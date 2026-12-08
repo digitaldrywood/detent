@@ -61,6 +61,7 @@ type dashboardSubscription struct {
 	closed       atomic.Bool
 	closeOnce    sync.Once
 	element      *list.Element
+	waiter       *boardWaiter
 }
 
 func (s *dashboardSubscription) close() {
@@ -183,7 +184,9 @@ func (d *dashboardDelivery) add(sub *dashboardSubscription) bool {
 	}
 	sub.frames = make(chan dashboardFrame, d.config.QueueSize)
 	sub.done = make(chan struct{})
-	sub.more = true
+	if sub.waiter == nil {
+		sub.more = true
+	}
 	sub.element = d.subs.PushBack(sub)
 	key := sub.projectKey()
 	if d.projects[key] == nil {
@@ -384,6 +387,11 @@ func (d *dashboardDelivery) deliver(ctx context.Context) {
 		now := d.service.config.Clock()
 		state := d.projectState(ctx, sub.projectKey(), now)
 		access, observed := state.access[sub]
+		if !observed && state.err == nil && sub.waiter != nil {
+			delete(d.states, sub.projectKey())
+			state = d.projectState(ctx, sub.projectKey(), now)
+			access, observed = state.access[sub]
+		}
 		if state.err == nil && observed && !sub.more && !sub.initial && state.live &&
 			sub.sequence == state.head.Sequence && sub.sequence >= state.head.ReplayFloor &&
 			access.Live && access == sub.access && (access.ExpiresAt.IsZero() || now.Before(access.ExpiresAt)) &&
@@ -393,7 +401,11 @@ func (d *dashboardDelivery) deliver(ctx context.Context) {
 		}
 		more, err := false, state.err
 		if err == nil {
-			more, err = d.service.dashboardPage(ctx, d, sub)
+			if sub.waiter != nil {
+				more, err = d.service.deliverBoardWaiter(ctx, d, sub)
+			} else {
+				more, err = d.service.dashboardPage(ctx, d, sub)
+			}
 			if err == nil && observed {
 				if !now.Before(sub.authAt) || access != sub.access {
 					sub.authAt = now.Add(20 * time.Second)
@@ -408,10 +420,15 @@ func (d *dashboardDelivery) deliver(ctx context.Context) {
 				d.mu.Unlock()
 				return
 			}
-			if !errors.Is(err, context.Canceled) {
-				d.service.config.Logger.ErrorContext(ctx, "deliver dashboard page", "error", err)
+			if sub.waiter != nil {
+				sub.terminal = true
+				sub.waiter.deliver(boardWaitOutcome{err: err})
+			} else {
+				if !errors.Is(err, context.Canceled) {
+					d.service.config.Logger.ErrorContext(ctx, "deliver dashboard page", "error", err)
+				}
+				sub.reset(sub.sequence)
 			}
-			sub.reset(sub.sequence)
 			more = false
 		}
 		sub.epoch, sub.more = d.epoch, more
