@@ -171,9 +171,9 @@ func (r *RetiredScratchReclaimer) orphanGroupIdle(path string, info os.FileInfo)
 	if err != nil {
 		return false, err
 	}
-	defer func() { _ = root.Close() }()
 	remaining := orphanScratchScanBudget
-	return scratchTreeIdleBefore(root, ".", cutoff, orphanScratchScanDepth, &remaining)
+	idle, scanErr := scratchTreeIdleBefore(root, ".", cutoff, orphanScratchScanDepth, &remaining)
+	return idle, errors.Join(scanErr, root.Close())
 }
 
 func scratchTreeIdleBefore(root *os.Root, rel string, cutoff time.Time, depth int, remaining *int) (bool, error) {

@@ -782,7 +782,7 @@ func TestWarmCheckoutPrunesCachesAndScratch(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(goTmp, "after.tmp"), []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	wc.CleanScratch()
+	wc.CleanScratch(t.Context())
 	if _, err := os.Stat(goTmp); !os.IsNotExist(err) {
 		t.Fatalf("CleanScratch should remove gotmp: %v", err)
 	}

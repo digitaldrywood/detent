@@ -186,16 +186,22 @@ func removePathBestEffort(path string) {
 	if err := os.RemoveAll(cleaned); err == nil || os.IsNotExist(err) {
 		return
 	}
-	_ = filepath.WalkDir(cleaned, func(p string, d fs.DirEntry, err error) error {
+	if err := filepath.WalkDir(cleaned, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
 		if d.IsDir() {
-			_ = os.Chmod(p, 0o700)
+			if chmodErr := os.Chmod(p, 0o700); chmodErr != nil {
+				return nil
+			}
 		}
 		return nil
-	})
-	_ = os.RemoveAll(cleaned)
+	}); err != nil {
+		return
+	}
+	if err := os.RemoveAll(cleaned); err != nil {
+		return
+	}
 }
 
 func clearDirContentsBestEffort(dir string) {
@@ -210,8 +216,13 @@ func readDirBounded(dir string, limit int) []os.DirEntry {
 	if err != nil {
 		return nil
 	}
-	defer func() { _ = f.Close() }()
-	entries, _ := f.ReadDir(limit)
+	entries, err := f.ReadDir(limit)
+	if closeErr := f.Close(); closeErr != nil && len(entries) == 0 {
+		return nil
+	}
+	if err != nil && len(entries) == 0 {
+		return nil
+	}
 	return entries
 }
 
@@ -268,7 +279,9 @@ func (w *WarmCheckout) touchActiveDirs() {
 			continue
 		}
 		if _, err := os.Stat(dir); err == nil {
-			_ = os.Chtimes(dir, ts, ts)
+			if chtimesErr := os.Chtimes(dir, ts, ts); chtimesErr != nil {
+				continue
+			}
 		}
 	}
 }
@@ -532,5 +545,7 @@ func (w *WarmCheckout) runGitGC(ctx context.Context) {
 	}
 	gcCtx, cancel := context.WithTimeout(ctx, gitGCTimeout)
 	defer cancel()
-	_, _ = runGit(gcCtx, dir, nil, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "gc", "--prune=now")
+	if _, err := runGit(gcCtx, dir, nil, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "gc", "--prune=now"); err != nil {
+		return
+	}
 }

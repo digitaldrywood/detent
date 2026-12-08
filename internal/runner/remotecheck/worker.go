@@ -180,7 +180,7 @@ func (w *Worker) RunOnce(ctx context.Context) (bool, error) {
 	} else {
 		releaseActive := w.Checkout.AcquireActive()
 		defer releaseActive()
-		defer w.Checkout.CleanScratch()
+		defer w.Checkout.CleanScratch(context.WithoutCancel(runCtx))
 		if prep, prepErr := w.Checkout.Prepare(runCtx, job.HeadSHA, job.GitRef); prepErr != nil {
 			exitCode = 1
 			output = prepErr.Error()

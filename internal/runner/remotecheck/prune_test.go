@@ -282,7 +282,7 @@ func TestWarmCheckoutPruneDiskScenarios(t *testing.T) {
 			Now:            func() time.Time { return now },
 			FreeBytes:      func(string) (uint64, error) { return 512, nil },
 		}
-		wc.CleanScratch()
+		wc.CleanScratch(t.Context())
 
 		for _, removed := range []string{
 			filepath.Join(ownCheckout, ".cache"),
@@ -306,7 +306,7 @@ func TestWarmCheckoutPruneDiskScenarios(t *testing.T) {
 		}
 
 		releaseOther()
-		wc.CleanScratch()
+		wc.CleanScratch(t.Context())
 		if _, err := os.Stat(filepath.Join(sharedCache, "go-build", "y")); !os.IsNotExist(err) {
 			t.Fatalf("expected shared cache entry to be cleared once no other checkout is active, err=%v", err)
 		}
