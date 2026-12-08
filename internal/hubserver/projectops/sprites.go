@@ -1,8 +1,10 @@
 package projectops
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -232,6 +234,9 @@ func (s *SpriteService) SpriteWakeSecret(ctx context.Context, _ hubapi.NativeQue
 }
 
 func (s *SpriteService) wakeSpriteRunnerWithSecret(ctx context.Context, scope, secretScope hubscope.NativeScope, client *http.Client, name string, envelope hubsecrets.Envelope) (bool, error) {
+	if !sprites.ValidSlug(name) {
+		return false, nil
+	}
 	allowed, err := s.deps.Budget.MonthlySpriteAllowed(ctx, scope, s.deps.Clock())
 	if err != nil || !allowed {
 		return false, err
@@ -244,19 +249,74 @@ func (s *SpriteService) wakeSpriteRunnerWithSecret(ctx context.Context, scope, s
 		return false, err
 	}
 	defer clear(token)
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.sprites.dev/v1/sprites/"+name+"/services/detent-runner/start?duration=30s", nil)
+	startURL := "https://api.sprites.dev/v1/sprites/" + name + "/services/detent-runner/start?duration=30s"
+	status, body, ok := doSpriteWakePost(ctx, client, token, startURL)
+	if !ok || status < 200 || status > 299 {
+		return false, nil
+	}
+	started, notRunning := parseSpriteServiceStartResult(body)
+	if started {
+		return true, nil
+	}
+	if !notRunning {
+		return false, nil
+	}
+	execURL := "https://api.sprites.dev/v1/sprites/" + name + "/exec?cmd=true"
+	execStatus, _, execOK := doSpriteWakePost(ctx, client, token, execURL)
+	if !execOK || execStatus < 200 || execStatus > 299 {
+		return false, nil
+	}
+	retryStatus, retryBody, retryOK := doSpriteWakePost(ctx, client, token, startURL)
+	if !retryOK || retryStatus < 200 || retryStatus > 299 {
+		return false, nil
+	}
+	retryStarted, _ := parseSpriteServiceStartResult(retryBody)
+	return retryStarted, nil
+}
+
+func doSpriteWakePost(ctx context.Context, client *http.Client, token []byte, endpoint string) (int, []byte, bool) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, nil)
 	if err != nil {
-		return false, err
+		return 0, nil, false
 	}
 	request.Header.Set("Authorization", "Bearer "+string(token))
 	response, err := client.Do(request)
 	request.Header.Del("Authorization")
 	if err != nil {
-		return false, nil
+		return 0, nil, false
 	}
-	_, readErr := io.Copy(io.Discard, io.LimitReader(response.Body, 1<<20))
+	body, readErr := io.ReadAll(io.LimitReader(response.Body, 1<<20))
 	_ = response.Body.Close()
-	return readErr == nil && response.StatusCode >= 200 && response.StatusCode <= 299, nil
+	if readErr != nil {
+		return response.StatusCode, nil, false
+	}
+	return response.StatusCode, body, true
+}
+
+func parseSpriteServiceStartResult(body []byte) (started, notRunning bool) {
+	for line := range bytes.SplitSeq(body, []byte("\n")) {
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 {
+			continue
+		}
+		var event struct {
+			Type  string          `json:"type"`
+			Error json.RawMessage `json:"error"`
+		}
+		if json.Unmarshal(trimmed, &event) != nil {
+			continue
+		}
+		if event.Type == "error" {
+			var detail struct {
+				Code string `json:"code"`
+			}
+			if json.Unmarshal(event.Error, &detail) == nil && detail.Code == "sprite_not_running" {
+				return false, true
+			}
+			return false, false
+		}
+	}
+	return true, false
 }
 
 func (s *SpriteService) WakeSpriteRunnersForRemoteChecks(ctx context.Context, scope hubscope.NativeScope) (int, error) {

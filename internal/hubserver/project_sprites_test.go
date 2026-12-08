@@ -1395,3 +1395,74 @@ func TestCompleteRemoteCheckJobRecordsSpriteCost(t *testing.T) {
 		t.Fatalf("SpriteMicros changed after local non-Sprite job: got %d, want %d", afterLocalMicros, spriteMicros)
 	}
 }
+
+func TestWakeSpriteRunnersSpritesV2ColdFallback(t *testing.T) {
+	t.Parallel()
+	t.Run("wakes cold Sprites 2 VM via exec then starts service", func(t *testing.T) {
+		t.Parallel()
+		var mu sync.Mutex
+		var endpoints []string
+		wokenVM := false
+		client := &http.Client{Transport: spritesTestTransport(func(request *http.Request) (*http.Response, error) {
+			mu.Lock()
+			endpoints = append(endpoints, request.URL.Path+"?"+request.URL.RawQuery)
+			isAwake := wokenVM
+			if request.URL.Path == "/v1/sprites/sprite-v2/exec" {
+				wokenVM = true
+			}
+			mu.Unlock()
+			if request.URL.Path == "/v1/sprites/sprite-v2/exec" {
+				return spritesTestResponse("", http.StatusOK), nil
+			}
+			if !isAwake {
+				return spritesTestResponse(`{"error":{"code":"sprite_not_running","message":"Sprite not running."},"type":"error"}`+"\n", http.StatusOK), nil
+			}
+			return spritesTestResponse(`{"action":"start","name":"detent-runner","type":"service"}`+"\n", http.StatusOK), nil
+		})}
+		f, scope, _ := newSpriteWakeFixture(t, client, true, time.Minute, "sprite-v2")
+		woken, err := f.service.projectSpriteOps().WakeSpriteRunners(t.Context(), scope, "Todo")
+		if err != nil {
+			t.Fatalf("WakeSpriteRunners error = %v", err)
+		}
+		if woken != 1 {
+			t.Fatalf("woken = %d, want 1", woken)
+		}
+		mu.Lock()
+		got := append([]string(nil), endpoints...)
+		mu.Unlock()
+		want := []string{
+			"/v1/sprites/sprite-v2/services/detent-runner/start?duration=30s",
+			"/v1/sprites/sprite-v2/exec?cmd=true",
+			"/v1/sprites/sprite-v2/services/detent-runner/start?duration=30s",
+		}
+		if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
+			t.Fatalf("wake endpoints = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("non-not-running NDJSON error marks wake failed without calling exec", func(t *testing.T) {
+		t.Parallel()
+		var mu sync.Mutex
+		var endpoints []string
+		client := &http.Client{Transport: spritesTestTransport(func(request *http.Request) (*http.Response, error) {
+			mu.Lock()
+			endpoints = append(endpoints, request.URL.Path)
+			mu.Unlock()
+			return spritesTestResponse(`{"error":{"code":"service_not_found","message":"missing"},"type":"error"}`+"\n", http.StatusOK), nil
+		})}
+		f, scope, _ := newSpriteWakeFixture(t, client, true, time.Minute, "sprite-v2-err")
+		woken, err := f.service.projectSpriteOps().WakeSpriteRunners(t.Context(), scope, "Todo")
+		if err != nil {
+			t.Fatalf("WakeSpriteRunners error = %v", err)
+		}
+		if woken != 0 {
+			t.Fatalf("woken = %d, want 0", woken)
+		}
+		mu.Lock()
+		got := append([]string(nil), endpoints...)
+		mu.Unlock()
+		if len(got) != 1 || got[0] != "/v1/sprites/sprite-v2-err/services/detent-runner/start" {
+			t.Fatalf("endpoints = %v, want single start attempt", got)
+		}
+	})
+}
