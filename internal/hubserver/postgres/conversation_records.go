@@ -306,6 +306,18 @@ func (s *session) ReleaseConversationPublicationOwner(ctx context.Context, owner
 	return conversationrecords.ReleaseConversationPublicationOwner(ctx, s.transactionHandle(), owner)
 }
 
+func (s *session) ReleaseConversationStagingOwner(ctx context.Context, owner artifactstore.ArchiveOwner, now time.Time) error {
+	return conversationrecords.ReleaseConversationStagingOwner(ctx, s.transactionHandle(), s, owner, now)
+}
+
+func (s *session) PlanExpiredConversationStagingOwnerReclaim(ctx context.Context, owner artifactstore.ArchiveOwner, now time.Time, canDelete bool) (conversationstore.AttachmentReclaimPlan, error) {
+	return conversationrecords.PlanExpiredConversationStagingOwnerReclaim(ctx, s.transactionHandle(), s, owner, now, canDelete)
+}
+
+func (s *session) FinalizeExpiredConversationStagingOwnerReclaim(ctx context.Context, owner artifactstore.ArchiveOwner, leaseStartedAt time.Time) (bool, error) {
+	return conversationrecords.FinalizeExpiredConversationStagingOwnerReclaim(ctx, s.transactionHandle(), s, owner, leaseStartedAt)
+}
+
 func (s *session) FinalizeDeletedConversationAttachmentReclaim(ctx context.Context, project tracker.ProjectID, conversationID, id string, leaseStartedAt time.Time) (bool, error) {
 	return conversationrecords.FinalizeDeletedConversationAttachmentReclaim(ctx, s.transactionHandle(), s, project, conversationID, id, leaseStartedAt)
 }

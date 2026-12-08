@@ -219,6 +219,9 @@ func (s *Server) commandUploadAttachmentPG(ctx context.Context, scope hubauth.In
 		existing, err = owner.ConversationAttachmentByRef(ctx, scope.Project, id, ref)
 		if err == nil {
 			replay = true
+			if maintenance, ok := w.(conversationstore.AttachmentMaintenanceWriter); ok {
+				return maintenance.ReleaseConversationStagingOwner(ctx, stage, s.config().Now().UTC())
+			}
 			return w.RemoveArchiveOwner(ctx, stage)
 		}
 		if !errors.Is(err, corestore.ErrNotFound) {
@@ -272,7 +275,11 @@ func (s *Server) releaseConversationUploadStagePG(ctx context.Context, stage art
 	}
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), hubapi.DefaultCleanupBudget)
 	defer cancel()
+	now := s.config().Now().UTC()
 	if err := repo.WriteTenant(cleanupCtx, stage.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+		if maintenance, ok := w.(conversationstore.AttachmentMaintenanceWriter); ok {
+			return maintenance.ReleaseConversationStagingOwner(cleanupCtx, stage, now)
+		}
 		return w.RemoveArchiveOwner(cleanupCtx, stage)
 	}); err != nil && s.conversations() != nil && s.conversations().Logger != nil {
 		s.conversations().Logger.Warn("conversation.upload_stage_release_failed", "organization_id", stage.OrganizationID, "archive_id", stage.ArchiveID, "error", err)
@@ -487,14 +494,16 @@ func (c *ConversationService) sweepAttachmentsPG(ctx context.Context) (int, erro
 			expiredIDs[candidate.ID] = struct{}{}
 		}
 	}
-	if err := c.sweepExpiredPublicationOwnersPG(ctx, organization, now); err != nil {
-		return swept, err
+	stagedReclaimed, err := c.sweepExpiredPublicationOwnersPG(ctx, organization, now)
+	if err != nil {
+		return swept + stagedReclaimed, err
 	}
 	reclaimed, err := c.reclaimDeletedAttachmentsPG(ctx, organization, expiredIDs)
-	return swept + reclaimed, err
+	return swept + stagedReclaimed + reclaimed, err
 }
 
-func (c *ConversationService) sweepExpiredPublicationOwnersPG(ctx context.Context, organization tracker.OrganizationID, now time.Time) error {
+func (c *ConversationService) sweepExpiredPublicationOwnersPG(ctx context.Context, organization tracker.OrganizationID, now time.Time) (int, error) {
+	now = now.UTC().Truncate(time.Microsecond)
 	cutoff := now.Add(-conversationstore.AttachmentReclaimLease)
 	var expired []artifactstore.ArchiveOwner
 	if err := c.Server.config().TenantRepository.ReadTenant(ctx, organization, corestore.Background, func(r tenantstore.Reader) error {
@@ -506,16 +515,96 @@ func (c *ConversationService) sweepExpiredPublicationOwnersPG(ctx context.Contex
 		expired, err = owner.ExpiredConversationPublicationOwners(ctx, cutoff, conversationAttachmentSweepBatch)
 		return err
 	}); err != nil {
-		return err
+		return 0, err
 	}
+	var deleter attachment.ArchiveContentDeleter
+	canDelete := false
+	if c.Store != nil && c.Store.Contents != nil {
+		deleter, canDelete = c.Store.Contents.(attachment.ArchiveContentDeleter)
+	}
+	reclaimed := 0
 	for _, stage := range expired {
+		planNow := c.Server.config().Now().UTC().Truncate(time.Microsecond)
+		var plan conversationstore.AttachmentReclaimPlan
 		if err := c.Server.config().TenantRepository.WriteTenant(ctx, organization, corestore.Background, func(w tenantstore.Writer) error {
-			return w.RemoveArchiveOwner(ctx, stage)
-		}); err != nil {
+			maintenance, ok := w.(conversationstore.AttachmentMaintenanceWriter)
+			if !ok {
+				return ConversationContentUnavailable()
+			}
+			var err error
+			plan, err = maintenance.PlanExpiredConversationStagingOwnerReclaim(ctx, stage, planNow, canDelete)
 			return err
+		}); err != nil {
+			return reclaimed, err
+		}
+		if plan.Delete == nil {
+			continue
+		}
+		reclaimID := conversationstore.ConversationStagingReclaimID(stage)
+		deleted, err := c.deletePlannedAttachmentBlobPG(ctx, organization, deleter, reclaimID, plan)
+		if err != nil {
+			return reclaimed, err
+		}
+		if !deleted {
+			continue
+		}
+		done := false
+		if err := c.Server.config().TenantRepository.WriteTenant(ctx, organization, corestore.Background, func(w tenantstore.Writer) error {
+			maintenance, ok := w.(conversationstore.AttachmentMaintenanceWriter)
+			if !ok {
+				return ConversationContentUnavailable()
+			}
+			var err error
+			done, err = maintenance.FinalizeExpiredConversationStagingOwnerReclaim(ctx, stage, plan.LeaseStartedAt)
+			return err
+		}); err != nil {
+			return reclaimed, err
+		}
+		if done {
+			reclaimed++
 		}
 	}
-	return nil
+	return reclaimed, nil
+}
+
+func (c *ConversationService) deletePlannedAttachmentBlobPG(ctx context.Context, organization tracker.OrganizationID, deleter attachment.ArchiveContentDeleter, reclaimID string, plan conversationstore.AttachmentReclaimPlan) (bool, error) {
+	remaining := plan.LeaseExpiresAt.Sub(c.Server.config().Now())
+	if remaining <= 0 {
+		return false, nil
+	}
+	deleteTimeout := min(conversationAttachmentDeleteTimeout, remaining)
+	deleteCtx, cancel := context.WithTimeout(ctx, deleteTimeout)
+	defer cancel()
+	guardedCtx := attachment.WithDeleteGuard(deleteCtx, func(checkCtx context.Context) error {
+		if !c.Server.config().Now().Before(plan.LeaseExpiresAt) {
+			return attachment.ErrDeleteFenced
+		}
+		var held bool
+		err := c.Server.config().TenantRepository.ReadTenant(checkCtx, organization, corestore.Background, func(r tenantstore.Reader) error {
+			owner, ok := r.(conversationstore.AttachmentReader)
+			if !ok {
+				return ConversationContentUnavailable()
+			}
+			var err error
+			held, err = owner.HasConversationAttachmentReclaimLease(checkCtx, plan.ArchiveID, reclaimID, plan.LeaseStartedAt)
+			return err
+		})
+		if err != nil {
+			return err
+		}
+		if !held {
+			return attachment.ErrDeleteFenced
+		}
+		return nil
+	})
+	deleteErr := deleter.DeleteContent(guardedCtx, string(organization), *plan.Delete)
+	if errors.Is(deleteErr, attachment.ErrDeleteFenced) {
+		return false, nil
+	}
+	if deleteErr != nil {
+		return false, deleteErr
+	}
+	return true, nil
 }
 
 func (c *ConversationService) getAttachmentReclaimCursor() conversationstore.AttachmentReclaimCursor {
@@ -590,47 +679,15 @@ func (c *ConversationService) reclaimDeletedAttachmentsPG(ctx context.Context, o
 		}
 		done := plan.Reclaimed
 		if plan.Delete != nil {
-			remaining := plan.LeaseExpiresAt.Sub(c.Server.config().Now())
-			if remaining <= 0 {
-				if candidate.DeletedAt != nil {
-					lastCursor = conversationstore.AttachmentReclaimCursor{DeletedAt: *candidate.DeletedAt, ID: candidate.ID}
-				}
-				continue
-			}
-			deleteTimeout := min(conversationAttachmentDeleteTimeout, remaining)
-			deleteCtx, cancel := context.WithTimeout(ctx, deleteTimeout)
-			guardedCtx := attachment.WithDeleteGuard(deleteCtx, func(checkCtx context.Context) error {
-				if !c.Server.config().Now().Before(plan.LeaseExpiresAt) {
-					return attachment.ErrDeleteFenced
-				}
-				var held bool
-				err := c.Server.config().TenantRepository.ReadTenant(checkCtx, organization, corestore.Background, func(r tenantstore.Reader) error {
-					owner, ok := r.(conversationstore.AttachmentReader)
-					if !ok {
-						return ConversationContentUnavailable()
-					}
-					var err error
-					held, err = owner.HasConversationAttachmentReclaimLease(checkCtx, plan.ArchiveID, candidate.ID, plan.LeaseStartedAt)
-					return err
-				})
-				if err != nil {
-					return err
-				}
-				if !held {
-					return attachment.ErrDeleteFenced
-				}
-				return nil
-			})
-			deleteErr := deleter.DeleteContent(guardedCtx, string(organization), *plan.Delete)
-			cancel()
-			if errors.Is(deleteErr, attachment.ErrDeleteFenced) {
-				if candidate.DeletedAt != nil {
-					lastCursor = conversationstore.AttachmentReclaimCursor{DeletedAt: *candidate.DeletedAt, ID: candidate.ID}
-				}
-				continue
-			}
+			deletedBlob, deleteErr := c.deletePlannedAttachmentBlobPG(ctx, organization, deleter, candidate.ID, plan)
 			if deleteErr != nil {
 				return reclaimed, deleteErr
+			}
+			if !deletedBlob {
+				if candidate.DeletedAt != nil {
+					lastCursor = conversationstore.AttachmentReclaimCursor{DeletedAt: *candidate.DeletedAt, ID: candidate.ID}
+				}
+				continue
 			}
 			if err := c.Server.config().TenantRepository.WriteTenant(ctx, organization, corestore.Background, func(w tenantstore.Writer) error {
 				maintenance, ok := w.(conversationstore.AttachmentMaintenanceWriter)

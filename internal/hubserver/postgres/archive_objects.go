@@ -166,7 +166,11 @@ func (s *session) AddArchiveOwner(ctx context.Context, owner artifactstore.Archi
 	if err := s.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM archive_object_owners WHERE organization_id=$1 AND archive_id=$2)`, s.organization, owner.ArchiveID).Scan(&alreadyOwned); err != nil {
 		return mapError(ctx, err)
 	}
-	result, err := s.db.Exec(ctx, `INSERT INTO archive_object_owners(organization_id,archive_id,owner_kind,owner_id,created_at) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`, owner.OrganizationID, owner.ArchiveID, owner.Kind, owner.ID, owner.CreatedAt)
+	query := `INSERT INTO archive_object_owners(organization_id,archive_id,owner_kind,owner_id,created_at) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`
+	if owner.Kind == "conversation-upload" {
+		query = `INSERT INTO archive_object_owners(organization_id,archive_id,owner_kind,owner_id,created_at) VALUES($1,$2,$3,$4,$5) ON CONFLICT (organization_id,archive_id,owner_kind,owner_id) DO UPDATE SET created_at=GREATEST(archive_object_owners.created_at,EXCLUDED.created_at)`
+	}
+	result, err := s.db.Exec(ctx, query, owner.OrganizationID, owner.ArchiveID, owner.Kind, owner.ID, owner.CreatedAt)
 	if err != nil {
 		return mapError(ctx, err)
 	}

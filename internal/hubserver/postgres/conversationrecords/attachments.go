@@ -288,6 +288,182 @@ func ReleaseConversationPublicationOwner(ctx context.Context, tx pgcore.Transact
 	return pgcore.MapError(ctx, err)
 }
 
+func isConversationStagingOwnerKind(kind string) bool {
+	return kind == "conversation-publication" || kind == "conversation-upload"
+}
+
+func stagingBlobReferencedOutside(ctx context.Context, tx pgcore.Transaction, host AttachmentHost, archiveID, contentID string, stage artifactstore.ArchiveOwner, reclaimID, objectKey string) (bool, error) {
+	var ownedOutside bool
+	err := tx.DB.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM archive_object_owners WHERE organization_id=$1 AND archive_id=$2 AND NOT ((owner_kind=$3 AND owner_id=$4) OR (owner_kind=$5 AND owner_id=$6)))`,
+		tx.Organization, archiveID, stage.Kind, stage.ID, conversationAttachmentReclaimOwnerKind, reclaimID).Scan(&ownedOutside)
+	if err != nil {
+		return false, pgcore.MapError(ctx, err)
+	}
+	if ownedOutside {
+		return true, nil
+	}
+	referenced, err := ConversationContentReferenced(ctx, tx, contentID, "")
+	if err != nil || referenced {
+		return referenced, err
+	}
+	return host.ExternalAttachmentObjectReferenced(ctx, objectKey)
+}
+
+func ReleaseConversationStagingOwner(ctx context.Context, tx pgcore.Transaction, host AttachmentHost, owner artifactstore.ArchiveOwner, now time.Time) error {
+	if err := tx.CheckOrganization(owner.OrganizationID); err != nil {
+		return err
+	}
+	if owner.ArchiveID == "" || !isConversationStagingOwnerKind(owner.Kind) || owner.ID == "" || now.IsZero() {
+		return corestore.ErrInvalidPage
+	}
+	if err := host.LockArchiveAccounting(ctx); err != nil {
+		return err
+	}
+	var archiveID string
+	err := tx.DB.QueryRow(ctx, `SELECT id FROM archive_objects WHERE organization_id=$1 AND id=$2 FOR UPDATE`, tx.Organization, owner.ArchiveID).Scan(&archiveID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return pgcore.MapError(ctx, err)
+	}
+	var held bool
+	err = tx.DB.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM archive_object_owners WHERE organization_id=$1 AND archive_id=$2 AND owner_kind=$3 AND owner_id=$4)`, tx.Organization, owner.ArchiveID, owner.Kind, owner.ID).Scan(&held)
+	if err != nil {
+		return pgcore.MapError(ctx, err)
+	}
+	if !held {
+		return nil
+	}
+	var otherOwner bool
+	err = tx.DB.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM archive_object_owners WHERE organization_id=$1 AND archive_id=$2 AND NOT (owner_kind=$3 AND owner_id=$4))`, tx.Organization, owner.ArchiveID, owner.Kind, owner.ID).Scan(&otherOwner)
+	if err != nil {
+		return pgcore.MapError(ctx, err)
+	}
+	if otherOwner {
+		return host.RemoveArchiveOwner(ctx, owner)
+	}
+	expiredAt := now.UTC().Truncate(time.Microsecond).Add(-conversationstore.AttachmentReclaimLease)
+	_, err = tx.DB.Exec(ctx, `UPDATE archive_object_owners SET created_at=LEAST(created_at,$5) WHERE organization_id=$1 AND archive_id=$2 AND owner_kind=$3 AND owner_id=$4`, tx.Organization, owner.ArchiveID, owner.Kind, owner.ID, expiredAt)
+	return pgcore.MapError(ctx, err)
+}
+
+func PlanExpiredConversationStagingOwnerReclaim(ctx context.Context, tx pgcore.Transaction, host AttachmentHost, owner artifactstore.ArchiveOwner, now time.Time, canDelete bool) (conversationstore.AttachmentReclaimPlan, error) {
+	if err := tx.CheckOrganization(owner.OrganizationID); err != nil {
+		return conversationstore.AttachmentReclaimPlan{}, err
+	}
+	if owner.ArchiveID == "" || !isConversationStagingOwnerKind(owner.Kind) || owner.ID == "" || now.IsZero() {
+		return conversationstore.AttachmentReclaimPlan{}, corestore.ErrInvalidPage
+	}
+	now = now.UTC().Truncate(time.Microsecond)
+	if err := host.LockArchiveAccounting(ctx); err != nil {
+		return conversationstore.AttachmentReclaimPlan{}, err
+	}
+	var ref attachment.ArchiveReference
+	var collaborationBytes int64
+	err := tx.DB.QueryRow(ctx, `SELECT object_key,sha256,compressed_size,uncompressed_size,codec,schema_version,kind,retention,binding_id,customer_owned,collaboration_bytes FROM archive_objects WHERE organization_id=$1 AND id=$2 FOR UPDATE`, tx.Organization, owner.ArchiveID).Scan(
+		&ref.Key, &ref.SHA256, &ref.CompressedSize, &ref.UncompressedSize, &ref.Codec, &ref.SchemaVersion, &ref.Kind, &ref.Retention, &ref.BindingID, &ref.CustomerOwned, &collaborationBytes)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return conversationstore.AttachmentReclaimPlan{}, nil
+	}
+	if err != nil {
+		return conversationstore.AttachmentReclaimPlan{}, pgcore.MapError(ctx, err)
+	}
+	var stageCreatedAt time.Time
+	err = tx.DB.QueryRow(ctx, `SELECT created_at FROM archive_object_owners WHERE organization_id=$1 AND archive_id=$2 AND owner_kind=$3 AND owner_id=$4`, tx.Organization, owner.ArchiveID, owner.Kind, owner.ID).Scan(&stageCreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return conversationstore.AttachmentReclaimPlan{}, nil
+	}
+	if err != nil {
+		return conversationstore.AttachmentReclaimPlan{}, pgcore.MapError(ctx, err)
+	}
+	if stageCreatedAt.After(now.Add(-conversationstore.AttachmentReclaimLease)) {
+		return conversationstore.AttachmentReclaimPlan{}, nil
+	}
+	reclaimID := conversationstore.ConversationStagingReclaimID(owner)
+	contentID := ContentID(string(tx.Organization), ref)
+	referenced, err := stagingBlobReferencedOutside(ctx, tx, host, owner.ArchiveID, contentID, owner, reclaimID, ref.Key)
+	if err != nil {
+		return conversationstore.AttachmentReclaimPlan{}, err
+	}
+	if referenced {
+		if err := host.RemoveArchiveOwner(ctx, artifactstore.ArchiveOwner{OrganizationID: tx.Organization, ArchiveID: owner.ArchiveID, Kind: conversationAttachmentReclaimOwnerKind, ID: reclaimID}); err != nil {
+			return conversationstore.AttachmentReclaimPlan{}, err
+		}
+		if err := host.RemoveArchiveOwner(ctx, owner); err != nil {
+			return conversationstore.AttachmentReclaimPlan{}, err
+		}
+		return conversationstore.AttachmentReclaimPlan{}, nil
+	}
+	if !canDelete || (collaborationBytes > 0 && !host.ArchiveBillingPresent()) {
+		return conversationstore.AttachmentReclaimPlan{}, nil
+	}
+	var existingReclaim time.Time
+	err = tx.DB.QueryRow(ctx, `SELECT created_at FROM archive_object_owners WHERE organization_id=$1 AND archive_id=$2 AND owner_kind=$3 AND owner_id=$4`, tx.Organization, owner.ArchiveID, conversationAttachmentReclaimOwnerKind, reclaimID).Scan(&existingReclaim)
+	if err == nil {
+		if now.Before(existingReclaim.Add(conversationstore.AttachmentReclaimLease)) {
+			return conversationstore.AttachmentReclaimPlan{}, nil
+		}
+		if _, err := tx.DB.Exec(ctx, `UPDATE archive_object_owners SET created_at=$5 WHERE organization_id=$1 AND archive_id=$2 AND owner_kind=$3 AND owner_id=$4`, tx.Organization, owner.ArchiveID, conversationAttachmentReclaimOwnerKind, reclaimID, now); err != nil {
+			return conversationstore.AttachmentReclaimPlan{}, pgcore.MapError(ctx, err)
+		}
+	} else if errors.Is(err, pgx.ErrNoRows) {
+		if err := host.AddArchiveOwner(ctx, artifactstore.ArchiveOwner{OrganizationID: tx.Organization, ArchiveID: owner.ArchiveID, Kind: conversationAttachmentReclaimOwnerKind, ID: reclaimID, CreatedAt: now}); err != nil {
+			return conversationstore.AttachmentReclaimPlan{}, err
+		}
+	} else {
+		return conversationstore.AttachmentReclaimPlan{}, pgcore.MapError(ctx, err)
+	}
+	return conversationstore.AttachmentReclaimPlan{ArchiveID: owner.ArchiveID, LeaseStartedAt: now, LeaseExpiresAt: now.Add(conversationstore.AttachmentReclaimLease), Delete: &ref}, nil
+}
+
+func FinalizeExpiredConversationStagingOwnerReclaim(ctx context.Context, tx pgcore.Transaction, host AttachmentHost, owner artifactstore.ArchiveOwner, leaseStartedAt time.Time) (bool, error) {
+	if err := tx.CheckOrganization(owner.OrganizationID); err != nil {
+		return false, err
+	}
+	if owner.ArchiveID == "" || !isConversationStagingOwnerKind(owner.Kind) || owner.ID == "" || leaseStartedAt.IsZero() {
+		return false, corestore.ErrInvalidPage
+	}
+	if err := host.LockArchiveAccounting(ctx); err != nil {
+		return false, err
+	}
+	var ref attachment.ArchiveReference
+	var collaborationBytes int64
+	err := tx.DB.QueryRow(ctx, `SELECT object_key,sha256,compressed_size,uncompressed_size,codec,schema_version,kind,retention,binding_id,customer_owned,collaboration_bytes FROM archive_objects WHERE organization_id=$1 AND id=$2 FOR UPDATE`, tx.Organization, owner.ArchiveID).Scan(
+		&ref.Key, &ref.SHA256, &ref.CompressedSize, &ref.UncompressedSize, &ref.Codec, &ref.SchemaVersion, &ref.Kind, &ref.Retention, &ref.BindingID, &ref.CustomerOwned, &collaborationBytes)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, pgcore.MapError(ctx, err)
+	}
+	reclaimID := conversationstore.ConversationStagingReclaimID(owner)
+	held, err := HasConversationAttachmentReclaimLease(ctx, tx, owner.ArchiveID, reclaimID, leaseStartedAt)
+	if err != nil || !held {
+		return false, err
+	}
+	var stageExists bool
+	err = tx.DB.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM archive_object_owners WHERE organization_id=$1 AND archive_id=$2 AND owner_kind=$3 AND owner_id=$4)`, tx.Organization, owner.ArchiveID, owner.Kind, owner.ID).Scan(&stageExists)
+	if err != nil || !stageExists {
+		return false, pgcore.MapError(ctx, err)
+	}
+	if collaborationBytes > 0 && !host.ArchiveBillingPresent() {
+		return false, nil
+	}
+	contentID := ContentID(string(tx.Organization), ref)
+	referenced, err := stagingBlobReferencedOutside(ctx, tx, host, owner.ArchiveID, contentID, owner, reclaimID, ref.Key)
+	if err != nil || referenced {
+		return false, err
+	}
+	if err := host.RemoveArchiveOwner(ctx, artifactstore.ArchiveOwner{OrganizationID: tx.Organization, ArchiveID: owner.ArchiveID, Kind: conversationAttachmentReclaimOwnerKind, ID: reclaimID}); err != nil {
+		return false, err
+	}
+	if err := host.RemoveArchiveOwner(ctx, owner); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func FindConversationAttachmentArchive(ctx context.Context, tx pgcore.Transaction, ref attachment.ArchiveReference) (attachment.ArchiveReference, bool, error) {
 	var found attachment.ArchiveReference
 	err := tx.DB.QueryRow(ctx, `SELECT object_key,sha256,compressed_size,uncompressed_size,codec,schema_version,kind,retention,binding_id,customer_owned FROM archive_objects WHERE organization_id=$1 AND sha256=$2 AND compressed_size=$3 AND uncompressed_size=$4 AND codec=$5 AND schema_version=$6 AND kind=$7 AND retention=$8 AND binding_id=$9 AND customer_owned=$10 ORDER BY created_at,id LIMIT 1`,

@@ -214,8 +214,15 @@ func (p *ConversationPublicationPlan) ReleaseStaged(ctx context.Context) {
 	}
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), hubapi.DefaultCleanupBudget)
 	defer cancel()
+	now := p.Service.Server.config().Now().UTC()
 	if err := repo.WriteTenant(cleanupCtx, stages[0].OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
 		for _, stage := range stages {
+			if maintenance, ok := w.(conversationstore.AttachmentMaintenanceWriter); ok {
+				if err := maintenance.ReleaseConversationStagingOwner(cleanupCtx, stage, now); err != nil {
+					return err
+				}
+				continue
+			}
 			if err := w.RemoveArchiveOwner(cleanupCtx, stage); err != nil {
 				return err
 			}
@@ -236,7 +243,11 @@ func (p *ConversationPublicationPlan) releaseStagedOwner(ctx context.Context, st
 	}
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), hubapi.DefaultCleanupBudget)
 	defer cancel()
+	now := p.Service.Server.config().Now().UTC()
 	if err := repo.WriteTenant(cleanupCtx, stage.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+		if maintenance, ok := w.(conversationstore.AttachmentMaintenanceWriter); ok {
+			return maintenance.ReleaseConversationStagingOwner(cleanupCtx, stage, now)
+		}
 		return w.RemoveArchiveOwner(cleanupCtx, stage)
 	}); err != nil && p.Service.Logger != nil {
 		p.Service.Logger.Warn("conversation.publication_stage_release_failed", "organization_id", stage.OrganizationID, "archive_id", stage.ArchiveID, "error", err)
