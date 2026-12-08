@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
 )
@@ -157,6 +158,22 @@ func (l *LocalGit) prepareRework(ctx context.Context, info Info, issue Issue, op
 			delivered = ancErr == nil
 		}
 		if delivered {
+			if issue.RequireCurrentBase {
+				if head != base {
+					if _, ffErr := runGitAt(ctx, info.Path, "-c", "core.hooksPath="+os.DevNull, "merge", "--ff-only", base); ffErr != nil {
+						return MergePrepareResult{}, fmt.Errorf("fast-forward rework branch to current base: %w", withCommandOutput(ffErr))
+					}
+					headOut, err := runGitAt(ctx, info.Path, "rev-parse", "HEAD")
+					if err != nil {
+						return MergePrepareResult{}, err
+					}
+					head = strings.TrimSpace(headOut)
+				}
+				if err := recordWorktreeReworkBase(ctx, info.Path, opts.TargetBranch, targetBranch, base); err != nil {
+					return MergePrepareResult{}, err
+				}
+				return MergePrepareResult{Status: MergePrepareStatusClean, BaseSHA: base, HeadSHA: head}, nil
+			}
 			preservedBase := ""
 			if issue.Source != nil && gitexec.ValidHead(issue.Source.Version.BaseSHA) {
 				preservedBase = issue.Source.Version.BaseSHA
@@ -165,6 +182,52 @@ func (l *LocalGit) prepareRework(ctx context.Context, info Info, issue Issue, op
 				}
 			}
 			return MergePrepareResult{Status: MergePrepareStatusClean, BaseSHA: preservedBase, HeadSHA: head}, nil
+		}
+		if issue.RequireCurrentBase {
+			if _, baseAncErr := runGitAt(ctx, info.Path, "merge-base", "--is-ancestor", base, head); baseAncErr != nil {
+				var commandErr *CommandError
+				if !errors.As(baseAncErr, &commandErr) || commandErr.ExitCode != 1 {
+					return MergePrepareResult{}, fmt.Errorf("verify rework base ancestry: %w", baseAncErr)
+				}
+				if _, rebaseErr := l.runCommit(ctx, info.Path, nil, "-c", "core.hooksPath="+os.DevNull, "rebase", base); rebaseErr != nil {
+					active, stateErr := rebaseInProgress(ctx, info.Path)
+					if stateErr != nil {
+						return MergePrepareResult{}, errors.Join(rebaseErr, stateErr)
+					}
+					if !active {
+						return MergePrepareResult{}, rebaseErr
+					}
+					conflicts, cErr := reworkConflictPaths(ctx, info.Path)
+					abortCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+					_, abortErr := runGitAt(abortCtx, info.Path, "rebase", "--abort")
+					cancel()
+					if abortErr != nil {
+						return MergePrepareResult{}, errors.Join(rebaseErr, abortErr)
+					}
+					if cErr != nil {
+						return MergePrepareResult{}, errors.Join(rebaseErr, cErr)
+					}
+					if err := recordWorktreeReworkBase(ctx, info.Path, opts.TargetBranch, targetBranch, base); err != nil {
+						return MergePrepareResult{}, err
+					}
+					msg := "Rebasing onto the required current target base conflicts; integrate the fetched target base and resolve conflicts."
+					if len(conflicts) != 0 {
+						msg = "Rebasing onto the required current target base conflicts: " + strings.Join(conflicts, ", ")
+					}
+					return MergePrepareResult{
+						Status:        MergePrepareStatusConflict,
+						BaseSHA:       base,
+						HeadSHA:       head,
+						ConflictPaths: conflicts,
+						Message:       msg,
+					}, nil
+				}
+				rebasedOut, err := runGitAt(ctx, info.Path, "rev-parse", "HEAD")
+				if err != nil {
+					return MergePrepareResult{}, err
+				}
+				head = strings.TrimSpace(rebasedOut)
+			}
 		}
 	}
 	if err := recordWorktreeReworkBase(ctx, info.Path, opts.TargetBranch, targetBranch, base); err != nil {
@@ -468,6 +531,9 @@ func (l *LocalGit) FinalizeNativeWork(ctx context.Context, info Info, issue Issu
 			delivered = ffAncErr == nil
 		}
 		if delivered {
+			if issue.RequireCurrentBase && headSHA != base {
+				return "", &SourceFinalizationIncomplete{Status: MergePrepareStatusConflict}
+			}
 			if issue.Source != nil && gitexec.ValidHead(issue.Source.Version.BaseSHA) {
 				preservedBase := issue.Source.Version.BaseSHA
 				if err := recordWorktreeReworkBase(ctx, info.Path, issue.ProgressBaseRef, targetBranch, preservedBase); err != nil {
@@ -480,6 +546,9 @@ func (l *LocalGit) FinalizeNativeWork(ctx context.Context, info Info, issue Issu
 		if _, ancErr := runGitAt(ctx, info.Path, "merge-base", "--is-ancestor", base, headSHA); ancErr != nil {
 			var commandErr *CommandError
 			if errors.As(ancErr, &commandErr) && commandErr.ExitCode == 1 {
+				if issue.RequireCurrentBase {
+					return "", &SourceFinalizationIncomplete{Status: MergePrepareStatusConflict}
+				}
 				if _, mtErr := runGitAt(ctx, info.Path, "merge-tree", "--write-tree", base, headSHA); mtErr != nil {
 					var mtCommandErr *CommandError
 					if errors.As(mtErr, &mtCommandErr) && mtCommandErr.ExitCode == 1 {

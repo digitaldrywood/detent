@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/digitaldrywood/detent/internal/changerequest"
+	"github.com/digitaldrywood/detent/internal/failureattribution"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/runner/prompt"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -229,7 +230,55 @@ func ReworkFindings(version, head string, audit *tracker.SecurityAuditReview, re
 
 func LandingNeedsRework(recovery tracker.NativeRecovery) bool {
 	landing := Landing(recovery)
-	return landing != nil && !landing.Landed && (landing.RefusalKind == workspace.LandRefusalConflict || landing.RefusalKind == workspace.LandRefusalBaseMoved && landing.BaseSHA != "")
+	return landing != nil && !landing.Landed && (landing.RefusalKind == workspace.LandRefusalConflict ||
+		landing.RefusalKind == workspace.LandRefusalBaseMoved && landing.BaseSHA != "" ||
+		landingGateAttributedToBase(landing))
+}
+
+func CurrentBaseRework(recovery tracker.NativeRecovery) bool {
+	if LandingNeedsRework(recovery) {
+		return true
+	}
+	for i := len(recovery.Attempts) - 1; i >= 0; i-- {
+		attempt := recovery.Attempts[i]
+		if attempt.Status == "running" {
+			continue
+		}
+		if attempt.Finalization != nil && attempt.Finalization.VersionCode == workspace.LandRefusalBaseMoved {
+			return true
+		}
+		if attempt.Runtime != nil && attempt.Runtime.Validation != nil && len(attempt.Runtime.RepairDependencies) == 0 && commandAttributedToBase(*attempt.Runtime.Validation) {
+			return true
+		}
+		return false
+	}
+	return false
+}
+
+func landingGateAttributedToBase(landing *tracker.NativeLandingReceipt) bool {
+	if landing == nil || !landing.GateFailed || landing.Gate == nil {
+		return false
+	}
+	return commandAttributedToBase(*landing.Gate)
+}
+
+func commandAttributedToBase(command gate.CommandResult) bool {
+	if command.ExitCode == 0 {
+		return false
+	}
+	if command.Attribution == failureattribution.Independent {
+		return true
+	}
+	for _, finding := range command.Findings {
+		if finding.Attribution == failureattribution.Independent {
+			return true
+		}
+	}
+	if command.BaseReproduction != nil {
+		gate.NormalizeCommandAttribution(command.BaseReproduction.HeadSHA, command.HeadSHA, &command)
+		return command.Attribution == failureattribution.Independent
+	}
+	return false
 }
 
 func NativeReviewConversationRefusal(recovery tracker.NativeRecovery) string {

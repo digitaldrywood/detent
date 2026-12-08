@@ -253,6 +253,7 @@ type Issue struct {
 	Landing                 *LandOptions
 	NoChangeNeeded          bool
 	NativeRework            bool
+	RequireCurrentBase      bool
 	FreshCheckout           bool
 	ProjectID               string
 	ID                      string

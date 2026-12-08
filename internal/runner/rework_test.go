@@ -25,6 +25,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/procgroup"
+	"github.com/digitaldrywood/detent/internal/progresscheck"
 	"github.com/digitaldrywood/detent/internal/runner/internal/gitfixture"
 	"github.com/digitaldrywood/detent/internal/runner/runnertest"
 	"github.com/digitaldrywood/detent/internal/store"
@@ -1214,4 +1215,437 @@ func TestNativeReworkFinalizesBeforeImmutableEvidence(t *testing.T) {
 			}
 		})
 	}
+}
+
+type phaseReworkExecution struct {
+	phaseCompletionExecution
+	recordedPhases []string
+}
+
+func (e *phaseReworkExecution) RecordPhaseReceipt(ctx context.Context, phase, branch, head, tree, input string) error {
+	e.recordedPhases = append(e.recordedPhases, phase)
+	return e.phaseCompletionExecution.RecordPhaseReceipt(ctx, phase, branch, head, tree, input)
+}
+
+func (e *phaseReworkExecution) LatestRoundVerdict(context.Context) (*progresscheck.RoundVerdict, error) {
+	return nil, nil
+}
+
+func (e *phaseReworkExecution) RecordRoundVerdict(context.Context, progresscheck.RoundInput) error {
+	return nil
+}
+
+type completingReworkAgent struct {
+	*resolvingReworkAgent
+	complete string
+}
+
+func (a *completingReworkAgent) RunTurn(ctx context.Context, req AgentTurnRequest, update AgentUpdateHandler) (AgentTurnResult, error) {
+	res, err := a.resolvingReworkAgent.RunTurn(ctx, req, update)
+	if err != nil {
+		return res, err
+	}
+	if err := update(AgentUpdate{Type: AgentUpdateMessageDelta, Delta: a.complete}); err != nil {
+		return res, err
+	}
+	return res, nil
+}
+
+func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
+	t.Parallel()
+	t.Run("checkpoint_resume_selection", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name        string
+			advanceBase bool
+			intent      string
+			wantRebased bool
+		}{
+			{
+				name:   "checkpoint on current base is restored unchanged",
+				intent: "landing_gate_base",
+			},
+			{
+				name:        "recorded loop: base-attributed landing gate refusal rebases checkpoint onto current base",
+				advanceBase: true,
+				intent:      "landing_gate_base",
+				wantRebased: true,
+			},
+			{
+				name:        "typed base_moved outcome rebases checkpoint onto current base",
+				advanceBase: true,
+				intent:      "base_moved",
+				wantRebased: true,
+			},
+			{
+				name:        "stale base without current-base intent preserves existing checkpoint head",
+				advanceBase: true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				source := initRunnerSourceRepo(t)
+				remote := gitfixture.AddOrigin(t, source, runRunnerGit)
+				backend := newReworkWorkspace(t, source, filepath.Join(t.TempDir(), "workspaces"))
+				issue := connector.Issue{ID: "wi_loop", Identifier: "example#2217", State: "Rework"}
+				ownedIssue := runworkspace.Issue("default", issue)
+				info, err := backend.Create(t.Context(), ownedIssue)
+				if err != nil {
+					t.Fatal(err)
+				}
+				oldBase := strings.TrimSpace(runRunnerGit(t, info.Path, "rev-parse", "HEAD"))
+				writeLocalProgressFile(t, info.Path, "checkpoint-work.txt", "preserved work\n")
+				runRunnerGit(t, info.Path, "add", "checkpoint-work.txt")
+				runRunnerGit(t, info.Path, "commit", "-m", "checkpoint work")
+				checkpointHead := strings.TrimSpace(runRunnerGit(t, info.Path, "rev-parse", "HEAD"))
+				checkpoint := publishReworkCheckpoint(t, backend, info, ownedIssue)
+
+				currentBase := oldBase
+				if tc.advanceBase {
+					writeLocalProgressFile(t, source, "gate-script.sh", "echo updated-gate\n")
+					runRunnerGit(t, source, "add", "gate-script.sh")
+					runRunnerGit(t, source, "commit", "-m", "update gate script on target branch")
+					runRunnerGit(t, source, "push", "origin", "main")
+					currentBase = strings.TrimSpace(runRunnerGit(t, remote, "rev-parse", "refs/heads/main"))
+				}
+
+				priorAttempt := tracker.NativeAttempt{
+					Status: "succeeded",
+					NativeRunData: tracker.NativeRunData{
+						AttemptID: "attempt_prior",
+						MachineID: "machine",
+						Identity:  &tracker.NativeExecutionIdentity{Role: RoleRework},
+					},
+					Checkpoint: &checkpoint,
+				}
+				switch tc.intent {
+				case "landing_gate_base":
+					priorAttempt.Runtime = &tracker.NativeRuntimeObservation{
+						Landing: &tracker.NativeLandingReceipt{
+							GateFailed: true,
+							Gate: &gate.CommandResult{
+								Command:     "make check-landing",
+								HeadSHA:     checkpointHead,
+								ExitCode:    1,
+								Attribution: failureattribution.Independent,
+							},
+						},
+					}
+				case "base_moved":
+					priorAttempt.Runtime = &tracker.NativeRuntimeObservation{
+						Landing: &tracker.NativeLandingReceipt{
+							RefusalKind: workspace.LandRefusalBaseMoved,
+							BaseSHA:     currentBase,
+						},
+					}
+				}
+
+				execution := &reworkArtifactsExecution{
+					base: oldBase,
+					testExecution: testExecution{
+						recovery: tracker.NativeRecovery{
+							Lease:    tracker.NativeLease{ID: "lease_rework", MachineID: "machine", FencingToken: 2},
+							Attempts: []tracker.NativeAttempt{priorAttempt},
+						},
+					},
+				}
+
+				var observedHead, observedBase string
+				agent := &resolvingReworkAgent{staged: true, t: t}
+				agent.beforeStage = func() {
+					observedHead = strings.TrimSpace(runRunnerGit(t, agent.request.Workspace, "rev-parse", "HEAD"))
+					observedBase = strings.TrimSpace(runRunnerGit(t, agent.request.Workspace, "merge-base", "HEAD", currentBase))
+					if got := gitfixture.ReadFile(t, filepath.Join(agent.request.Workspace, "checkpoint-work.txt")); got != "preserved work\n" {
+						t.Fatalf("checkpoint work lost: %q", got)
+					}
+					if tc.wantRebased {
+						if got := gitfixture.ReadFile(t, filepath.Join(agent.request.Workspace, "gate-script.sh")); got != "echo updated-gate\n" {
+							t.Fatalf("current base update missing: %q", got)
+						}
+					}
+				}
+
+				r, err := NewRunner(Dependencies{
+					ProcessSource: emptyProcessSource,
+					Workflow:      config.Workflow{Config: config.Config{Tracker: config.Tracker{Kind: config.TrackerHubNative}}, Prompt: "Apply rework"},
+					Workspace:     backend,
+					AgentBackend:  agent,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				result, err := r.Run(t.Context(), RunRequest{Mode: RunModeImplement, Issue: issue, Execution: execution})
+				if err != nil || result.FinalState != FinalStateCompleted || agent.calls != 1 {
+					t.Fatalf("Run() result=%+v err=%v calls=%d", result, err, agent.calls)
+				}
+				if tc.wantRebased {
+					if observedHead == checkpointHead {
+						t.Fatalf("attempt stayed on stale checkpoint head %s instead of rebasing onto %s", checkpointHead, currentBase)
+					}
+					if observedBase != currentBase {
+						t.Fatalf("selected base = %s, want current base %s", observedBase, currentBase)
+					}
+				} else {
+					if observedHead != checkpointHead {
+						t.Fatalf("observed head = %s, want preserved checkpoint head %s", observedHead, checkpointHead)
+					}
+					if observedBase != oldBase {
+						t.Fatalf("selected base = %s, want %s", observedBase, oldBase)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("phase_receipt_retained_lease_and_replacement_runner", func(t *testing.T) {
+		t.Parallel()
+		complete := "```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```"
+		for _, tc := range []struct {
+			name            string
+			retainedLease   bool
+			currentBaseWork bool
+			staleFence      bool
+			wantAgentCalls  int
+			wantNextPhase   string
+			wantOnNewBase   bool
+		}{
+			{
+				name:           "ordinary resume with retained lease preserves phase commit and next phase",
+				retainedLease:  true,
+				wantAgentCalls: 0,
+				wantNextPhase:  "project_gate",
+			},
+			{
+				name:           "ordinary resume with replacement runner restores last pushed phase commit and next phase",
+				retainedLease:  false,
+				wantAgentCalls: 0,
+				wantNextPhase:  "project_gate",
+			},
+			{
+				name:            "current-base rework with retained lease rebases onto current base and enters implement",
+				retainedLease:   true,
+				currentBaseWork: true,
+				wantAgentCalls:  1,
+				wantNextPhase:   "implement",
+				wantOnNewBase:   true,
+			},
+			{
+				name:            "current-base rework with replacement runner restores phase commit, rebases onto current base, and enters implement",
+				retainedLease:   false,
+				currentBaseWork: true,
+				wantAgentCalls:  1,
+				wantNextPhase:   "implement",
+				wantOnNewBase:   true,
+			},
+			{
+				name:            "current-base rework with stale fence refuses before modifying checkout",
+				retainedLease:   true,
+				currentBaseWork: true,
+				staleFence:      true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				source := initRunnerSourceRepo(t)
+				remote := gitfixture.AddOrigin(t, source, runRunnerGit)
+				backend := newReworkWorkspace(t, source, filepath.Join(t.TempDir(), "workspaces"))
+
+				priorScope := workspace.AttemptWorkspace{Organization: "org_example", Project: "prj_example", Attempt: "attempt_11111111111111111111111111111111"}
+				runScope := priorScope
+				if !tc.retainedLease {
+					runScope.Attempt = "attempt_22222222222222222222222222222222"
+				}
+				issue := connector.Issue{ID: "wi_phase", Identifier: "prj_example#2217", State: "In Progress"}
+				if tc.currentBaseWork {
+					issue.State = "Rework"
+				}
+				seedIssue := runworkspace.Issue(priorScope.Project, issue)
+				seedIssue.AttemptWorkspace = priorScope
+				seedInfo, err := backend.Create(t.Context(), seedIssue)
+				if err != nil {
+					t.Fatal(err)
+				}
+				oldBase := strings.TrimSpace(runRunnerGit(t, seedInfo.Path, "rev-parse", "HEAD"))
+				writeLocalProgressFile(t, seedInfo.Path, "phase-work.txt", "pushed phase commit\n")
+				runRunnerGit(t, seedInfo.Path, "add", "phase-work.txt")
+				runRunnerGit(t, seedInfo.Path, "commit", "-m", "pushed phase work")
+				phaseHead := strings.TrimSpace(runRunnerGit(t, seedInfo.Path, "rev-parse", "HEAD"))
+				phaseTree := strings.TrimSpace(runRunnerGit(t, seedInfo.Path, "rev-parse", "HEAD^{tree}"))
+				publishBranch := seedInfo.PublishBranch()
+				runRunnerGit(t, seedInfo.Path, "push", "origin", "HEAD:refs/heads/"+publishBranch)
+				recoveryState, err := backend.RecoveryState(t.Context(), seedInfo, seedIssue)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				writeLocalProgressFile(t, source, "develop-gate.sh", "echo current-base\n")
+				runRunnerGit(t, source, "add", "develop-gate.sh")
+				runRunnerGit(t, source, "commit", "-m", "advance develop")
+				runRunnerGit(t, source, "push", "origin", "main")
+				newBase := strings.TrimSpace(runRunnerGit(t, remote, "rev-parse", "refs/heads/main"))
+
+				lease := tracker.NativeLease{ID: "lease_phase", MachineID: "runner_a", FencingToken: 10, PolicyID: "policy_phase"}
+				priorAttempt := tracker.NativeAttempt{
+					Status: "interrupted",
+					NativeRunData: tracker.NativeRunData{
+						AttemptID:    priorScope.Attempt,
+						LeaseID:      lease.ID,
+						MachineID:    lease.MachineID,
+						FencingToken: lease.FencingToken,
+						PolicyID:     lease.PolicyID,
+						Steps: []tracker.NativeStepReceipt{{
+							Step:           "agent_turn",
+							PolicyID:       lease.PolicyID,
+							ReviewState:    tracker.NativeStepReviewState(tracker.NativeRecovery{}),
+							CompletionBody: complete,
+							Source: tracker.NativeCheckpoint{
+								HeadSHA:         phaseHead,
+								WorkspaceDigest: recoveryState.WorkspaceFingerprint,
+							},
+						}},
+					},
+				}
+				if !tc.retainedLease {
+					lease.ID = "lease_replacement"
+					lease.MachineID = "runner_b"
+					lease.FencingToken = 11
+				}
+				if tc.currentBaseWork {
+					priorAttempt.Status = "succeeded"
+					priorAttempt.Runtime = &tracker.NativeRuntimeObservation{
+						Landing: &tracker.NativeLandingReceipt{
+							ChangeID:   "change_1",
+							VersionID:  "version_1",
+							HeadSHA:    phaseHead,
+							GateFailed: true,
+							Gate: &gate.CommandResult{
+								Command:     "make check-landing",
+								HeadSHA:     phaseHead,
+								ExitCode:    1,
+								Attribution: failureattribution.Independent,
+							},
+						},
+					}
+				}
+
+				recovery := tracker.NativeRecovery{
+					Lease:    lease,
+					Attempts: []tracker.NativeAttempt{priorAttempt},
+				}
+				if tc.currentBaseWork {
+					recovery.Change = &tracker.NativeChangeReference{ChangeID: "change_1", VersionID: "version_1", HeadSHA: phaseHead}
+				}
+				receipt := tracker.NativePhaseReceipt{
+					Phase:     "implement",
+					AttemptID: priorScope.Attempt,
+					PolicyID:  lease.PolicyID,
+					Mutation:  tracker.Mutation{LeaseID: priorAttempt.LeaseID, FencingToken: priorAttempt.FencingToken},
+					Branch:    publishBranch,
+					HeadSHA:   phaseHead,
+					TreeSHA:   phaseTree,
+				}
+				exec := &phaseReworkExecution{
+					phaseCompletionExecution: phaseCompletionExecution{
+						phaseCheckoutExecution: phaseCheckoutExecution{
+							testExecution: &testExecution{recovery: recovery},
+							continuation: tracker.NativePhaseContinuation{
+								RepositoryURL:          remote,
+								NextPhase:              "project_gate",
+								LastPushed:             &receipt,
+								PublishedChangeReceipt: &receipt,
+							},
+						},
+					},
+				}
+				if tc.retainedLease {
+					exec.continuation.ActiveAttemptID = priorScope.Attempt
+				}
+				if tc.staleFence {
+					exec.validateErr = ErrExecutionAuthorityUnavailable
+				}
+
+				var agentObservedHead, agentObservedBase string
+				baseAgent := &resolvingReworkAgent{staged: true, t: t}
+				baseAgent.beforeStage = func() {
+					agentObservedHead = strings.TrimSpace(runRunnerGit(t, baseAgent.request.Workspace, "rev-parse", "HEAD"))
+					agentObservedBase = strings.TrimSpace(runRunnerGit(t, baseAgent.request.Workspace, "merge-base", "HEAD", newBase))
+					if got := gitfixture.ReadFile(t, filepath.Join(baseAgent.request.Workspace, "phase-work.txt")); got != "pushed phase commit\n" {
+						t.Fatalf("phase commit work lost after rebase: %q", got)
+					}
+					if got := gitfixture.ReadFile(t, filepath.Join(baseAgent.request.Workspace, "develop-gate.sh")); got != "echo current-base\n" {
+						t.Fatalf("current base update missing after rebase: %q", got)
+					}
+				}
+				agent := &completingReworkAgent{resolvingReworkAgent: baseAgent, complete: complete}
+
+				cfg := config.Default()
+				cfg.Tracker.Kind = config.TrackerHubNative
+				r, err := NewRunner(Dependencies{
+					ProcessSource: emptyProcessSource,
+					ProjectID:     priorScope.Project,
+					Workflow:      config.Workflow{Config: cfg, Prompt: "Complete the issue"},
+					Workspace:     backend,
+					AgentBackend:  agent,
+					Store:         newNativeSessionOwner(policy.Descriptor{}).client(runScope.Attempt),
+					Logger:        slog.New(slog.DiscardHandler),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				result, err := r.Run(t.Context(), RunRequest{
+					ProjectID:        priorScope.Project,
+					Mode:             RunModeImplement,
+					Issue:            issue,
+					Execution:        exec,
+					AttemptWorkspace: runScope,
+				})
+				if tc.staleFence {
+					if !errors.Is(err, ErrExecutionAuthorityUnavailable) || agent.calls != 0 {
+						t.Fatalf("stale fence err=%v calls=%d, want ErrExecutionAuthorityUnavailable and 0 calls", err, agent.calls)
+					}
+					if got := strings.TrimSpace(runRunnerGit(t, seedInfo.Path, "rev-parse", "HEAD")); got != phaseHead {
+						t.Fatalf("stale fence mutated checkout HEAD from %s to %s", phaseHead, got)
+					}
+					return
+				}
+				if err != nil || result.FinalState != FinalStateCompleted {
+					t.Fatalf("Run() result=%+v err=%v", result, err)
+				}
+				if agent.calls != tc.wantAgentCalls {
+					t.Fatalf("agent calls = %d, want %d (next phase %s)", agent.calls, tc.wantAgentCalls, tc.wantNextPhase)
+				}
+				checkIssue := runworkspace.Issue(priorScope.Project, issue)
+				checkIssue.AttemptWorkspace = runScope
+				finalInfo, err := backend.Existing(checkIssue)
+				if err != nil {
+					t.Fatal(err)
+				}
+				finalHead := strings.TrimSpace(runRunnerGit(t, finalInfo.Path, "rev-parse", "HEAD"))
+				if tc.wantOnNewBase {
+					if agentObservedBase != newBase {
+						t.Fatalf("selected base = %s, want current base %s", agentObservedBase, newBase)
+					}
+					if agentObservedHead == phaseHead {
+						t.Fatalf("rework started on stale phase commit %s instead of rebasing onto %s", phaseHead, newBase)
+					}
+					if got := strings.TrimSpace(runRunnerGit(t, finalInfo.Path, "merge-base", "HEAD", newBase)); got != newBase {
+						t.Fatalf("final head %s does not descend from current base %s (merge-base=%s)", finalHead, newBase, got)
+					}
+					if got := runRunnerGit(t, finalInfo.Path, "show", finalHead+":repair.md"); got != "resolved\n" {
+						t.Fatalf("implement rework output missing from final head %s: %q", finalHead, got)
+					}
+				} else {
+					if finalHead != phaseHead {
+						t.Fatalf("ordinary resume changed restored phase head from %s to %s", phaseHead, finalHead)
+					}
+					if got := strings.TrimSpace(runRunnerGit(t, finalInfo.Path, "merge-base", "HEAD", oldBase)); got != oldBase {
+						t.Fatalf("ordinary resume lost original base %s (got %s)", oldBase, got)
+					}
+					if exec.publication.HeadSHA != phaseHead {
+						t.Fatalf("ordinary resume publication head = %q, want restored phase commit %q", exec.publication.HeadSHA, phaseHead)
+					}
+				}
+			})
+		}
+	})
 }
