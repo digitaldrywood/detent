@@ -75,6 +75,61 @@ type LocalBackend struct {
 	Models   []string
 }
 
+type Declaration struct {
+	Provider           string `json:"provider"`
+	Backend            string `json:"backend"`
+	AccountAlias       string `json:"account_alias,omitempty"`
+	SharedAccountAlias string `json:"shared_account_alias,omitempty"`
+	MaxConcurrent      int    `json:"max_concurrent,omitempty"`
+}
+
+func ValidateDeclarations(declarations []Declaration) error {
+	if len(declarations) > 32 {
+		return errors.New("provider capacity declarations are limited to 32 backends")
+	}
+	seen := make(map[string]bool, len(declarations))
+	for _, d := range declarations {
+		if !token.MatchString(d.Provider) || !token.MatchString(d.Backend) || d.AccountAlias != "" && !alias.MatchString(d.AccountAlias) || d.SharedAccountAlias != "" && !alias.MatchString(d.SharedAccountAlias) {
+			return errors.New("provider capacity declarations need bounded provider/backend identifiers and opaque account aliases")
+		}
+		if seen[d.Backend] {
+			return errors.New("each backend may carry at most one provider capacity declaration")
+		}
+		seen[d.Backend] = true
+		if d.MaxConcurrent < 0 || d.MaxConcurrent > 10000 {
+			return errors.New("provider capacity declarations need a concurrency limit between 0 and 10000")
+		}
+	}
+	return nil
+}
+
+func ApplyDeclarations(reports []Report, declarations []Declaration) []Report {
+	if len(reports) == 0 || len(declarations) == 0 {
+		return reports
+	}
+	byBackend := make(map[string]Declaration, len(declarations))
+	for _, d := range declarations {
+		byBackend[d.Backend] = d
+	}
+	combined := slices.Clone(reports)
+	for i := range combined {
+		decl, ok := byBackend[combined[i].Backend]
+		if !ok || decl.Provider != combined[i].Provider {
+			continue
+		}
+		if decl.AccountAlias != "" {
+			combined[i].AccountAlias = decl.AccountAlias
+		}
+		if decl.SharedAccountAlias != "" {
+			combined[i].SharedAccountAlias = decl.SharedAccountAlias
+		}
+		if decl.MaxConcurrent > 0 {
+			combined[i].MaxConcurrent = decl.MaxConcurrent
+		}
+	}
+	return combined
+}
+
 type Report struct {
 	LocalBackends      []LocalBackend `json:"-"`
 	Billing            string         `json:"billing,omitempty"`
@@ -210,6 +265,9 @@ func (r Report) Detail(model string) (ModelDetail, bool) {
 func Load(path string) (reports []Report, resultErr error) {
 	file, err := os.Open(path)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("provider capacity report file is unavailable: %w", os.ErrNotExist)
+		}
 		return nil, errors.New("provider capacity report file is unavailable")
 	}
 	defer func() { resultErr = errors.Join(resultErr, file.Close()) }()

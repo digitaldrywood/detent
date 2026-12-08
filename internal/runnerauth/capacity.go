@@ -136,6 +136,18 @@ func (r Runner) CapacityView(backend string, now time.Time) CapacityView {
 		}
 	}
 	if !knownProvider || matchingProviders > 1 {
+		if !knownProvider {
+			for _, problem := range r.Problems {
+				if problem.Code == "backend_probe_failed" && problem.Subject == "provider_capacity" {
+					constraint := problem.Message
+					if problem.ErrorOutput != "" {
+						constraint = problem.Message + " " + problem.ErrorOutput
+					}
+					add("provider", nil, constraint, problem.ReportedAt)
+					return view
+				}
+			}
+		}
 		add("provider", nil, "Select a backend with a single provider report; a combined account or provider ceiling is unknown.", time.Time{})
 		return view
 	}

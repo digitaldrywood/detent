@@ -350,3 +350,61 @@ func lockRunnerProviderSharedAccount(ctx context.Context, tx pgcore.Transaction,
 	var acquired any
 	return pgcore.MapError(ctx, tx.DB.QueryRow(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, key).Scan(&acquired))
 }
+
+func ProviderCapacityDeclarations(ctx context.Context, tx pgcore.Transaction) ([]providercapacity.Declaration, error) {
+	rows, err := tx.DB.Query(ctx, `SELECT backend,provider,account_alias,shared_account_alias,max_concurrent FROM provider_capacity_declarations WHERE organization_id=$1 ORDER BY backend`, tx.Organization)
+	if err != nil {
+		return nil, pgcore.MapError(ctx, err)
+	}
+	defer rows.Close()
+	declarations := []providercapacity.Declaration{}
+	for rows.Next() {
+		var d providercapacity.Declaration
+		if err := rows.Scan(&d.Backend, &d.Provider, &d.AccountAlias, &d.SharedAccountAlias, &d.MaxConcurrent); err != nil {
+			return nil, pgcore.MapError(ctx, err)
+		}
+		declarations = append(declarations, d)
+	}
+	if err := pgcore.MapError(ctx, rows.Err()); err != nil {
+		return nil, err
+	}
+	if providercapacity.ValidateDeclarations(declarations) != nil {
+		return nil, corestore.ErrInvalidPage
+	}
+	return declarations, nil
+}
+
+func ReplaceProviderCapacityDeclarations(ctx context.Context, tx pgcore.Transaction, declarations []providercapacity.Declaration, now time.Time) error {
+	if now.IsZero() || providercapacity.ValidateDeclarations(declarations) != nil {
+		return runnerstore.ErrInvalidRecord
+	}
+	if len(declarations) == 0 {
+		if _, err := tx.DB.Exec(ctx, `DELETE FROM provider_capacity_declarations WHERE organization_id=$1`, tx.Organization); err != nil {
+			return pgcore.MapError(ctx, err)
+		}
+		return nil
+	}
+	backends := make([]string, 0, len(declarations))
+	for _, d := range declarations {
+		backends = append(backends, d.Backend)
+	}
+	if _, err := tx.DB.Exec(ctx, `DELETE FROM provider_capacity_declarations WHERE organization_id=$1 AND NOT (backend = ANY($2::text[]))`, tx.Organization, backends); err != nil {
+		return pgcore.MapError(ctx, err)
+	}
+	for _, d := range declarations {
+		if _, err := tx.DB.Exec(ctx, `INSERT INTO provider_capacity_declarations (organization_id,backend,provider,account_alias,shared_account_alias,max_concurrent,updated_at)
+			VALUES ($1,$2,$3,$4,$5,$6,$7)
+			ON CONFLICT (organization_id,backend) DO UPDATE SET
+				provider=EXCLUDED.provider,
+				account_alias=EXCLUDED.account_alias,
+				shared_account_alias=EXCLUDED.shared_account_alias,
+				max_concurrent=EXCLUDED.max_concurrent,
+				updated_at=EXCLUDED.updated_at
+			WHERE (provider_capacity_declarations.provider,provider_capacity_declarations.account_alias,provider_capacity_declarations.shared_account_alias,provider_capacity_declarations.max_concurrent)
+				IS DISTINCT FROM (EXCLUDED.provider,EXCLUDED.account_alias,EXCLUDED.shared_account_alias,EXCLUDED.max_concurrent)`,
+			tx.Organization, d.Backend, d.Provider, d.AccountAlias, d.SharedAccountAlias, d.MaxConcurrent, now.UTC()); err != nil {
+			return pgcore.MapError(ctx, err)
+		}
+	}
+	return nil
+}
