@@ -616,19 +616,19 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 	t.Parallel()
 	staleFenceErr := errors.New("stale fencing token")
 	for _, tc := range []struct {
-		name               string
-		requireCurrentBase bool
-		advanceBase        bool
-		itemCommit         bool
+		name                      string
+		requireCurrentBase        bool
+		advanceBase               bool
+		itemCommit                bool
 		dirtyStaged               bool
 		dirtyUnstaged             bool
 		dirtyStagedDeleteReplaced bool
 		dirtyConflict             bool
-		conflict           bool
-		staleFence         bool
-		wantStatus         MergePrepareStatus
-		wantRebased        bool
-		wantFastForwarded  bool
+		conflict                  bool
+		staleFence                bool
+		wantStatus                MergePrepareStatus
+		wantRebased               bool
+		wantFastForwarded         bool
 	}{
 		{
 			name:               "checkpoint on current base stays unchanged",
