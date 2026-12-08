@@ -312,6 +312,9 @@ func (e *nativeExecution) publishChangeVersion(ctx context.Context, changeID str
 		}
 		var previousEvidence []string
 		if e.ownsIssueCompletion() {
+			if outcome == "" {
+				outcome = version.Outcome
+			}
 			captured := make(map[string]bool, len(version.EvidenceCaptures))
 			for _, capture := range version.EvidenceCaptures {
 				previousEvidence = append(previousEvidence, capture.AttachmentID)
