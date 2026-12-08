@@ -400,7 +400,7 @@ func (s *Service) approveTenantProjectPolicyWithReceipt(ctx context.Context, sco
 		}
 		revision.Compatibility = policystore.CompatibilityOf(canonical)
 	}
-	now := s.config.Clock().UTC()
+	now := s.config.Clock().UTC().Truncate(time.Microsecond)
 	if !revisionFound {
 		raw, err := json.Marshal(resolved)
 		if err != nil {
@@ -814,7 +814,7 @@ func (s *Service) observeTenantProjectPolicy(ctx context.Context, scope hubscope
 	if err != nil {
 		return err
 	}
-	now := s.config.Clock().UTC()
+	now := s.config.Clock().UTC().Truncate(time.Microsecond)
 	record := policystore.Observation{
 		OrganizationID: scope.Organization,
 		ProjectID:      scope.Project,
