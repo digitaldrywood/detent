@@ -411,8 +411,14 @@ func flattenLegacyModelSelection(raw legacyModelSelection, base *legacyModelSele
 		if st.Backend == nil {
 			effectiveReviewBackend = selectionString(baseStage.Backend)
 		}
+		effectiveReviewLevel := explicitLevel
+		if st.Level == nil {
+			effectiveReviewLevel = selectionString(baseStage.Level)
+		}
+		baseReviewConfigured := name == "review" && (selectionString(baseStage.Backend) != "" || selectionString(baseStage.Level) != "")
+		reviewConfigured := name != "review" || effectiveReviewBackend != "" || effectiveReviewLevel != ""
 		reviewActivatedBackend := name == "review" && selectionString(st.Backend) != "" && selectionString(baseStage.Backend) == "" && !baseHasModel
-		reviewDeactivatedBackend := name == "review" && st.Backend != nil && selectionString(st.Backend) == "" && selectionString(baseStage.Backend) != "" && !baseHasModel
+		reviewDeactivated := name == "review" && baseReviewConfigured && !reviewConfigured && !baseHasModel
 		inheritLevelDefaults := base == nil || explicitLevel != "" || explicitLevelEmpty || rawHasLegacyLadder || effectiveClearedBackendKinds
 		lvl := explicitLevel
 		if lvl == "" && (inheritLevelDefaults || explicitModelEmpty || explicitEffortEmpty || reviewActivatedBackend) {
@@ -435,10 +441,10 @@ func flattenLegacyModelSelection(raw legacyModelSelection, base *legacyModelSele
 				stage.Model = &resolved
 			}
 		} else {
-			if explicitModelEmpty || reviewDeactivatedBackend {
+			if explicitModelEmpty || reviewDeactivated {
 				stage.Model = new("")
 			}
-			if (explicitModelEmpty || reviewActivatedBackend || (inheritLevelDefaults && !baseHasModel)) && (name != "review" || effectiveReviewBackend != "") && lvlModel != "" {
+			if (explicitModelEmpty || reviewActivatedBackend || (inheritLevelDefaults && !baseHasModel)) && reviewConfigured && lvlModel != "" {
 				stage.Model = new(lvlModel)
 			}
 		}
@@ -529,7 +535,7 @@ func flattenLegacyModelSelection(raw legacyModelSelection, base *legacyModelSele
 					reviewStage.Backend = new("")
 					reviewStage.Model = new("")
 				}
-				if selectionString(baseStage.Model) != "" {
+				if selectionString(baseStage.Model) != "" || selectionString(baseStage.Level) != "" {
 					reviewStage.Model = new("")
 				}
 			}

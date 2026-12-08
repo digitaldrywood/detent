@@ -48,7 +48,9 @@ func (s *Service) ModelsFromRecord(ctx context.Context, organization tracker.Org
 func (s *Service) ModelsFromRecordRaw(ctx context.Context, organization tracker.OrganizationID, row policystore.OrganizationModels) (projectsettings.ModelSelection, []byte, error) {
 	selection := ModelDefaults()
 	raw := LegacyModelDefaultsRaw()
-	if row.Revision > 0 {
+	if row.Revision == 0 {
+		selection.Sources = map[string]string{"allowed_backends": config.AgentBackendCodex}
+	} else {
 		var err error
 		raw, err = eventstore.NewContent(s.deps.Details).Receipt(ctx, eventstore.Receipt{OrganizationID: organization, PayloadObjectKey: row.Payload.Key, PayloadSHA256: row.Payload.SHA256, PayloadBytes: row.Payload.CompressedSize, PayloadContentBytes: row.Payload.UncompressedSize})
 		if err != nil {

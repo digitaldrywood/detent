@@ -478,6 +478,39 @@ func TestModelSelectionLegacyJSONDecoding(t *testing.T) {
 		t.Fatalf("cleared review backend with explicit org model effective model = %q, want %q", got, "claude-fable-5-2")
 	}
 
+	// Saved legacy review stage with explicit level and inherited backend retains the level model and effort.
+	orgReviewExplicitLevelRaw := []byte(`{"stages":{"review":{"level":"very_complex"}}}`)
+	legacyReviewUnsetBaseRaw := []byte(`{"enabled":true,"normal_model":"gpt-6.1-sol","complex_model":"gpt-6-astra","backend_kinds":["codex"],"default_level":"normal","levels":{"normal":{"model":"normal","effort":"high"},"very_complex":{"model":"complex","effort":"medium"}},"stages":{"review":{"issue_complexity":false}}}`)
+	legacyReviewUnsetBase, err := UnmarshalStoredModelSelection(legacyReviewUnsetBaseRaw)
+	if err != nil {
+		t.Fatalf("UnmarshalStoredModelSelection(legacyReviewUnsetBase) error = %v", err)
+	}
+	orgReviewLevelOnly, err := UnmarshalStoredModelSelectionWithBase(orgReviewExplicitLevelRaw, legacyReviewUnsetBaseRaw)
+	if err != nil {
+		t.Fatalf("UnmarshalStoredModelSelectionWithBase(orgReviewLevelOnly) error = %v", err)
+	}
+	orgReviewLevelOnlyEffective := ResolveCloudModelSelection(legacyReviewUnsetBase, orgReviewLevelOnly)
+	if got := selectionString(orgReviewLevelOnlyEffective.Stages["review"].Backend); got != "" {
+		t.Fatalf("review level-only inherited backend = %q, want empty", got)
+	}
+	if got := selectionString(orgReviewLevelOnlyEffective.Stages["review"].Model); got != "gpt-6-astra" {
+		t.Fatalf("review level-only inherited backend model = %q, want %q", got, "gpt-6-astra")
+	}
+	if got := selectionString(orgReviewLevelOnlyEffective.Stages["review"].Effort); got != "medium" {
+		t.Fatalf("review level-only inherited backend effort = %q, want %q", got, "medium")
+	}
+	projectClearedReviewLevel, err := UnmarshalStoredModelSelectionWithBases([]byte(`{"stages":{"review":{"level":""}}}`), legacyReviewUnsetBaseRaw, orgReviewExplicitLevelRaw)
+	if err != nil {
+		t.Fatalf("UnmarshalStoredModelSelectionWithBases(projectClearedReviewLevel) error = %v", err)
+	}
+	clearedReviewLevelEffective := ResolveCloudModelSelection(orgReviewLevelOnlyEffective, projectClearedReviewLevel)
+	if got := selectionString(clearedReviewLevelEffective.Stages["review"].Model); got != "" {
+		t.Fatalf("cleared review explicit level model = %q, want empty", got)
+	}
+	if got := selectionString(clearedReviewLevelEffective.Stages["review"].Effort); got != "high" {
+		t.Fatalf("cleared review explicit level effort = %q, want %q", got, "high")
+	}
+
 	// Current stored writes preserve literal model IDs like "normal" and "complex" even against a base.
 	currentStored, err := MarshalStoredModelSelection(ModelSelection{
 		Stages: map[string]ModelSelectionStage{

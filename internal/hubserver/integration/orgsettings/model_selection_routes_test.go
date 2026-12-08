@@ -491,6 +491,96 @@ func TestCloudModelSelectionLegacyReadAndStrictMutation(t *testing.T) {
 		}
 	})
 
+	t.Run("revision-zero organization defaults apply to codex and leave claude_code route to choose its own model", func(t *testing.T) {
+		defaultHub := hubfixture.NewHostedSecurity(t)
+		defaultOwner := defaultHub.User(t, "owner", "owner", "owner@example.test", "", "")
+
+		var delivered struct {
+			ModelSelection config.ModelSelection `json:"model_selection"`
+		}
+		res := defaultHub.Request(t, defaultOwner, http.MethodGet, defaultHub.Base, nil)
+		hubfixture.RequireStatus(t, res, http.StatusOK)
+		hubfixture.Decode(t, res, &delivered)
+
+		resolved := loadRunnerWorkflow(t, delivered.ModelSelection)
+		codexSel := agentselect.Resolve(t.Context(), agentselect.ResolveRequest[struct{}]{
+			Role:          "code",
+			Config:        resolved.Config,
+			BackendConfig: config.AgentBackend{ID: "codex-main", Kind: config.AgentBackendCodex},
+		})
+		if codexSel.Err != nil {
+			t.Fatalf("agentselect.Resolve(code, codex) error = %v", codexSel.Err)
+		}
+		if codexSel.Model != "gpt-6.1-sol" || codexSel.Effort != "high" {
+			t.Fatalf("revision-zero Code on Codex = %q/%q, want gpt-6.1-sol/high", codexSel.Model, codexSel.Effort)
+		}
+		claudeSel := agentselect.Resolve(t.Context(), agentselect.ResolveRequest[struct{}]{
+			Role:          "code",
+			Config:        resolved.Config,
+			BackendConfig: config.AgentBackend{ID: "claude-main", Kind: config.AgentBackendClaudeCode},
+		})
+		if claudeSel.Err != nil {
+			t.Fatalf("agentselect.Resolve(code, claude_code) error = %v", claudeSel.Err)
+		}
+		if claudeSel.Model != "" || claudeSel.Effort != "" {
+			t.Fatalf("revision-zero Code on Claude Code = %q/%q, want empty model and effort", claudeSel.Model, claudeSel.Effort)
+		}
+	})
+
+	t.Run("saved legacy review stage with explicit level and inherited backend retains level model on codex", func(t *testing.T) {
+		reviewLevelHub := hubfixture.NewHostedSecurity(t)
+		reviewLevelOwner := reviewLevelHub.User(t, "owner", "owner", "owner@example.test", "", "")
+		reviewLevelContent := eventstore.NewContent(reviewLevelHub.Config.RunDetails)
+		receipt, err := reviewLevelContent.PrepareReceipt(t.Context(), eventstore.Receipt{OrganizationID: reviewLevelHub.Primary}, []byte(`{"stages":{"review":{"level":"very_complex"}}}`))
+		if err != nil {
+			t.Fatalf("PrepareReceipt(review explicit level) error = %v", err)
+		}
+		if err := reviewLevelHub.Repository.WriteTenant(t.Context(), reviewLevelHub.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+			rec, err := w.ProjectRecord(t.Context(), reviewLevelHub.Project)
+			if err != nil {
+				return err
+			}
+			rec.Settings.ModelKey = receipt.PayloadObjectKey
+			rec.Settings.ModelSHA256 = receipt.PayloadSHA256
+			rec.Settings.ModelBytes = receipt.PayloadBytes
+			rec.Settings.ModelContentBytes = receipt.PayloadContentBytes
+			return w.UpdateProjectModel(t.Context(), rec.Settings)
+		}); err != nil {
+			t.Fatalf("seed project review explicit level override: %v", err)
+		}
+
+		var delivered struct {
+			ModelSelection config.ModelSelection `json:"model_selection"`
+		}
+		res := reviewLevelHub.Request(t, reviewLevelOwner, http.MethodGet, reviewLevelHub.Base, nil)
+		hubfixture.RequireStatus(t, res, http.StatusOK)
+		hubfixture.Decode(t, res, &delivered)
+
+		resolved := loadRunnerWorkflow(t, delivered.ModelSelection)
+		codexSel := agentselect.Resolve(t.Context(), agentselect.ResolveRequest[struct{}]{
+			Role:          "review",
+			Config:        resolved.Config,
+			BackendConfig: config.AgentBackend{ID: "codex-main", Kind: config.AgentBackendCodex},
+		})
+		if codexSel.Err != nil {
+			t.Fatalf("agentselect.Resolve(review, codex) error = %v", codexSel.Err)
+		}
+		if codexSel.Model != "gpt-6-astra" || codexSel.Effort != "medium" {
+			t.Fatalf("saved legacy review level on Codex = %q/%q, want gpt-6-astra/medium", codexSel.Model, codexSel.Effort)
+		}
+		claudeSel := agentselect.Resolve(t.Context(), agentselect.ResolveRequest[struct{}]{
+			Role:          "review",
+			Config:        resolved.Config,
+			BackendConfig: config.AgentBackend{ID: "claude-main", Kind: config.AgentBackendClaudeCode},
+		})
+		if claudeSel.Err != nil {
+			t.Fatalf("agentselect.Resolve(review, claude_code) error = %v", claudeSel.Err)
+		}
+		if claudeSel.Model != "" || claudeSel.Effort != "" {
+			t.Fatalf("saved legacy review level on Claude Code = %q/%q, want empty model and effort", claudeSel.Model, claudeSel.Effort)
+		}
+	})
+
 	for _, tc := range []struct {
 		name         string
 		seedCodeRow  bool
