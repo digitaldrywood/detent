@@ -1424,18 +1424,19 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 		t.Parallel()
 		complete := "```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```"
 		for _, tc := range []struct {
-			name                   string
-			retainedLease          bool
-			currentBaseWork        bool
-			interruptAfterRebase   bool
-			retainedLostLocal      bool
-			retainedMismatchedRefs bool
-			mergeOnlyFile          bool
-			dirtyPendingEdit       bool
-			staleFence             bool
-			wantAgentCalls         int
-			wantNextPhase          string
-			wantOnNewBase          bool
+			name                    string
+			retainedLease           bool
+			currentBaseWork         bool
+			interruptAfterRebase    bool
+			retainedLostLocal       bool
+			retainedMismatchedRefs  bool
+			retainedPatchIDMismatch bool
+			mergeOnlyFile           bool
+			dirtyPendingEdit        bool
+			staleFence              bool
+			wantAgentCalls          int
+			wantNextPhase           string
+			wantOnNewBase           bool
 		}{
 			{
 				name:           "ordinary resume with retained lease preserves phase commit and next phase",
@@ -1499,6 +1500,12 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 				retainedMismatchedRefs: true,
 			},
 			{
+				name:                    "current-base rework with retained checkout matching patch ID but different content refuses before agent",
+				retainedLease:           true,
+				currentBaseWork:         true,
+				retainedPatchIDMismatch: true,
+			},
+			{
 				name:            "current-base rework with replacement runner restores phase commit, rebases onto current base, and enters implement",
 				retainedLease:   false,
 				currentBaseWork: true,
@@ -1544,7 +1551,11 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 					t.Fatal(err)
 				}
 				oldBase := strings.TrimSpace(runRunnerGit(t, seedInfo.Path, "rev-parse", "HEAD"))
-				writeLocalProgressFile(t, seedInfo.Path, "phase-work.txt", "pushed phase commit\n")
+				phaseContent := "pushed phase commit\n"
+				if tc.retainedPatchIDMismatch {
+					phaseContent = "return \"two words\"\n"
+				}
+				writeLocalProgressFile(t, seedInfo.Path, "phase-work.txt", phaseContent)
 				runRunnerGit(t, seedInfo.Path, "add", "phase-work.txt")
 				runRunnerGit(t, seedInfo.Path, "commit", "-m", "pushed phase work")
 				if tc.mergeOnlyFile {
@@ -1585,6 +1596,19 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 				runRunnerGit(t, source, "commit", "-m", "advance develop")
 				runRunnerGit(t, source, "push", "origin", "main")
 				newBase := strings.TrimSpace(runRunnerGit(t, remote, "rev-parse", "refs/heads/main"))
+
+				var divergentHead string
+				if tc.retainedPatchIDMismatch {
+					runRunnerGit(t, seedInfo.Path, "fetch", "origin", "main")
+					runRunnerGit(t, seedInfo.Path, "reset", "--hard", newBase)
+					writeLocalProgressFile(t, seedInfo.Path, "phase-work.txt", "return \"twowords\"\n")
+					runRunnerGit(t, seedInfo.Path, "add", "phase-work.txt")
+					runRunnerGit(t, seedInfo.Path, "commit", "-m", "divergent whitespace-only string literal")
+					divergentHead = strings.TrimSpace(runRunnerGit(t, seedInfo.Path, "rev-parse", "HEAD"))
+					if cherry := strings.TrimSpace(runRunnerGit(t, seedInfo.Path, "cherry", divergentHead, phaseHead)); !strings.HasPrefix(cherry, "- ") {
+						t.Fatalf("expected matching patch ID in fixture, got git cherry = %q", cherry)
+					}
+				}
 
 				lease := tracker.NativeLease{ID: "lease_phase", MachineID: "runner_a", FencingToken: 10, PolicyID: "policy_phase"}
 				priorAttempt := tracker.NativeAttempt{
@@ -1737,12 +1761,16 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 					}
 				}
 				result, err := r.Run(t.Context(), runReq)
-				if tc.retainedLostLocal {
+				if tc.retainedLostLocal || tc.retainedPatchIDMismatch {
 					if !errors.Is(err, workspace.ErrItemPhaseSource) || agent.calls != 0 {
-						t.Fatalf("retained lost local commit err=%v calls=%d, want ErrItemPhaseSource and 0 calls", err, agent.calls)
+						t.Fatalf("retained divergent checkout err=%v calls=%d, want ErrItemPhaseSource and 0 calls", err, agent.calls)
 					}
-					if got := strings.TrimSpace(runRunnerGit(t, seedInfo.Path, "rev-parse", "HEAD")); got != oldBase {
-						t.Fatalf("retained lost local commit mutated HEAD from %s to %s", oldBase, got)
+					wantHead := oldBase
+					if tc.retainedPatchIDMismatch {
+						wantHead = divergentHead
+					}
+					if got := strings.TrimSpace(runRunnerGit(t, seedInfo.Path, "rev-parse", "HEAD")); got != wantHead {
+						t.Fatalf("retained divergent checkout mutated HEAD from %s to %s", wantHead, got)
 					}
 					return
 				}

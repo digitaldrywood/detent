@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -137,9 +138,6 @@ func verifyRetainedPhaseAncestry(ctx context.Context, path, target, head string,
 	if err == nil || !requireCurrentBase {
 		return err
 	}
-	if rebasedCommitsPreserved(ctx, path, target, head) {
-		return nil
-	}
 	if rebasedTreePreserved(ctx, path, target, head) {
 		return nil
 	}
@@ -166,39 +164,6 @@ func readWorktreePhaseRebaseTo(ctx context.Context, path string) (string, bool) 
 		return "", false
 	}
 	return to, true
-}
-
-func rebasedCommitsPreserved(ctx context.Context, path, target, head string) bool {
-	if !gitexec.ValidHead(target) || !gitexec.ValidHead(head) {
-		return false
-	}
-	mergeBaseOut, err := gitexec.ReadPublicationSource(ctx, path, "merge-base", target, head)
-	if err != nil {
-		return false
-	}
-	mergeBase := strings.TrimSpace(mergeBaseOut)
-	if !gitexec.ValidHead(mergeBase) {
-		return false
-	}
-	mergesOut, err := gitexec.ReadPublicationSource(ctx, path, "rev-list", "--merges", "--max-count=1", mergeBase+".."+target)
-	if err != nil || strings.TrimSpace(mergesOut) != "" {
-		return false
-	}
-	output, err := gitexec.ReadPublicationSource(ctx, path, "cherry", head, target)
-	if err != nil {
-		return false
-	}
-	sawEquivalent := false
-	for line := range strings.SplitSeq(output, "\n") {
-		if line == "" {
-			continue
-		}
-		if !strings.HasPrefix(line, "- ") {
-			return false
-		}
-		sawEquivalent = true
-	}
-	return sawEquivalent
 }
 
 func rebasedTreePreserved(ctx context.Context, path, target, head string) bool {
@@ -236,6 +201,18 @@ func rebasedTreePreserved(ctx context.Context, path, target, head string) bool {
 		}
 		if parentOut, err := gitexec.ReadPublicationSource(ctx, path, "rev-parse", "--verify", "--quiet", rebased+"^^{commit}"); err == nil {
 			addBase(strings.TrimSpace(parentOut))
+		}
+		if mergeBaseOut, err := gitexec.ReadPublicationSource(ctx, path, "merge-base", target, rebased); err == nil {
+			mergeBase := strings.TrimSpace(mergeBaseOut)
+			if gitexec.ValidHead(mergeBase) {
+				if countOut, err := gitexec.ReadPublicationSource(ctx, path, "rev-list", "--count", mergeBase+".."+target); err == nil {
+					if count, err := strconv.Atoi(strings.TrimSpace(countOut)); err == nil && count > 1 {
+						if ancestorOut, err := gitexec.ReadPublicationSource(ctx, path, "rev-parse", "--verify", "--quiet", fmt.Sprintf("%s~%d^{commit}", rebased, count)); err == nil {
+							addBase(strings.TrimSpace(ancestorOut))
+						}
+					}
+				}
+			}
 		}
 		for _, base := range bases {
 			if verifyPublishedChangeAncestry(ctx, path, base, rebased) != nil {
