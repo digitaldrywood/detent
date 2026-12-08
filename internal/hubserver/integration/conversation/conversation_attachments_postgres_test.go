@@ -1807,6 +1807,9 @@ func TestConversationAttachmentPostgresReclaim(t *testing.T) {
 	if uniqueOwnersAfter != 0 || uniqueArchivesAfter != 0 {
 		t.Fatalf("expired unique publication remaining = (owners=%d, archives=%d); want (0,0)", uniqueOwnersAfter, uniqueArchivesAfter)
 	}
+	if _, err := objects.ReadContent(t.Context(), string(fixtures[1].org), uniqueRef); err == nil {
+		t.Fatal("expired unique publication blob remained readable")
+	}
 	if collabAfter, archiveAfter := readCharges(t, fixtures[1].org); collabAfter != uniqueCollabBefore || archiveAfter != uniqueArchiveBefore {
 		t.Fatalf("charges after unique publication expiry = (%d, %d); want (%d, %d)", collabAfter, archiveAfter, uniqueCollabBefore, uniqueArchiveBefore)
 	}
@@ -2267,6 +2270,152 @@ func TestConversationAttachmentPostgresReclaim(t *testing.T) {
 	}
 	if att, own, cnt, arc := countRefs(t, fixtures[1].org, revConflictObj.ID, revConflictObj.ArchiveID); att != 0 || own != 0 || cnt != 0 || arc != 0 {
 		t.Fatalf("refs after rejected duplicate upload reclaim = (%d,%d,%d,%d); want (0,0,0,0)", att, own, cnt, arc)
+	}
+
+	// Previously unseen upload rejected on revision conflict after PublishPayloadReference keeps its archive row and staging owner discoverable until blob deletion succeeds, survives a failed delete attempt, and reclaims key, references, and charges on retry and replay without affecting the second tenant.
+	unseenCollabBefore, unseenArchiveBefore := readCharges(t, fixtures[1].org)
+	otherTenantCollabBefore, otherTenantArchiveBefore := readCharges(t, fixtures[0].org)
+	unseenPayload := []byte("revision conflict unseen upload payload")
+	unseenPrepared, _, err := attachment.PrepareArchive(string(fixtures[1].org), 1, bytes.NewReader(unseenPayload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var unseenKey string
+	var unseenBumpOnce sync.Once
+	var unseenBumpErr error
+	objects.setAfterPublish(func(key string) {
+		if !strings.HasSuffix(key, "/"+unseenPrepared.SHA256) {
+			return
+		}
+		unseenBumpOnce.Do(func() {
+			unseenKey = key
+			_, unseenBumpErr = admin.ExecContext(t.Context(), `UPDATE conversations SET revision=revision+1 WHERE organization_id=$1 AND project_id=$2 AND id=$3`, fixtures[1].org, fixtures[1].project, fixtures[1].id)
+		})
+	})
+	unseenConflictResp := postConversationAttachment(t, h.Handler(), fixtures[1].base, h.AdminToken(), fixtures[1].id, "rev-unseen.txt", "text/plain", unseenPayload, hubapi.NewID("idem"))
+	objects.setAfterPublish(nil)
+	if unseenBumpErr != nil {
+		t.Fatal(unseenBumpErr)
+	}
+	hubfixture.RequireStatus(t, unseenConflictResp, http.StatusConflict)
+	if unseenKey == "" {
+		t.Fatal("unseen upload did not publish payload before revision conflict")
+	}
+	unseenRef := unseenPrepared
+	unseenRef.Key = unseenKey
+	unseenArchiveID := conversations.ContentArchiveID(string(fixtures[1].org), unseenRef)
+	if stored, err := objects.ReadContent(t.Context(), string(fixtures[1].org), unseenRef); err != nil || !bytes.Equal(stored, unseenPayload) {
+		t.Fatalf("unseen published blob unreadable after conflict: %q, %v", stored, err)
+	}
+	if att, own, cnt, arc := countRefs(t, fixtures[1].org, unseenArchiveID, unseenArchiveID); att != 0 || own != 1 || cnt != 0 || arc != 1 {
+		t.Fatalf("unseen conflict refs before sweep = (%d,%d,%d,%d); want (0,1,0,1)", att, own, cnt, arc)
+	}
+	if collab, arch := readCharges(t, fixtures[1].org); collab != unseenCollabBefore || arch != unseenArchiveBefore+unseenRef.CompressedSize {
+		t.Fatalf("unseen conflict charges before sweep = (%d, %d); want (%d, %d)", collab, arch, unseenCollabBefore, unseenArchiveBefore+unseenRef.CompressedSize)
+	}
+	stagingDeleteErr := errors.New("transient staging delete failure")
+	objects.setOnDelete(func(key string) error {
+		if key == unseenRef.Key {
+			return stagingDeleteErr
+		}
+		return nil
+	})
+	if _, err := sweeper1.SweepAttachments(t.Context()); !errors.Is(err, stagingDeleteErr) {
+		t.Fatalf("sweep with failing staging delete err = %v; want %v", err, stagingDeleteErr)
+	}
+	objects.setOnDelete(nil)
+	if stored, err := objects.ReadContent(t.Context(), string(fixtures[1].org), unseenRef); err != nil || !bytes.Equal(stored, unseenPayload) {
+		t.Fatalf("unseen blob missing after failed delete: %q, %v", stored, err)
+	}
+	if collab, arch := readCharges(t, fixtures[1].org); collab != unseenCollabBefore || arch != unseenArchiveBefore+unseenRef.CompressedSize {
+		t.Fatalf("unseen conflict charges after failed delete = (%d, %d); want (%d, %d)", collab, arch, unseenCollabBefore, unseenArchiveBefore+unseenRef.CompressedSize)
+	}
+	advanceClock(conversationstore.AttachmentReclaimLease)
+	if swept, err := sweeper1.SweepAttachments(t.Context()); err != nil || swept != 0 {
+		t.Fatalf("retry sweep after unseen conflict delete failure = %d, %v; want 0", swept, err)
+	}
+	if swept, err := sweeper1.SweepAttachments(t.Context()); err != nil || swept != 0 {
+		t.Fatalf("replayed sweep after unseen conflict reclaim = %d, %v; want 0", swept, err)
+	}
+	if _, err := objects.ReadContent(t.Context(), string(fixtures[1].org), unseenRef); err == nil {
+		t.Fatal("unseen blob remained readable after staging reclaim")
+	}
+	if att, own, cnt, arc := countRefs(t, fixtures[1].org, unseenArchiveID, unseenArchiveID); att != 0 || own != 0 || cnt != 0 || arc != 0 {
+		t.Fatalf("unseen conflict refs after reclaim = (%d,%d,%d,%d); want (0,0,0,0)", att, own, cnt, arc)
+	}
+	if collab, arch := readCharges(t, fixtures[1].org); collab != unseenCollabBefore || arch != unseenArchiveBefore {
+		t.Fatalf("unseen conflict charges after reclaim = (%d, %d); want (%d, %d)", collab, arch, unseenCollabBefore, unseenArchiveBefore)
+	}
+	if collab, arch := readCharges(t, fixtures[0].org); collab != otherTenantCollabBefore || arch != otherTenantArchiveBefore {
+		t.Fatalf("other tenant charges after unseen conflict reclaim = (%d, %d); want (%d, %d)", collab, arch, otherTenantCollabBefore, otherTenantArchiveBefore)
+	}
+
+	// Retrying a previously unseen payload with the same idempotency key after a revision conflict reuses the original key without stranding a second blob, survives sweep while live, and reclaims cleanly after deletion and replay.
+	unseenRetryCollabBefore, unseenRetryArchiveBefore := readCharges(t, fixtures[1].org)
+	unseenRetryPayload := []byte("revision conflict unseen retry payload")
+	unseenRetryIdemKey := hubapi.NewID("idem")
+	unseenRetryPrepared, _, err := attachment.PrepareArchive(string(fixtures[1].org), 1, bytes.NewReader(unseenRetryPayload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var unseenRetryFirstKey string
+	var unseenRetryBumpOnce sync.Once
+	var unseenRetryBumpErr error
+	objects.setAfterPublish(func(key string) {
+		if !strings.HasSuffix(key, "/"+unseenRetryPrepared.SHA256) {
+			return
+		}
+		unseenRetryBumpOnce.Do(func() {
+			unseenRetryFirstKey = key
+			_, unseenRetryBumpErr = admin.ExecContext(t.Context(), `UPDATE conversations SET revision=revision+1 WHERE organization_id=$1 AND project_id=$2 AND id=$3`, fixtures[1].org, fixtures[1].project, fixtures[1].id)
+		})
+	})
+	unseenRetryFirstResp := postConversationAttachment(t, h.Handler(), fixtures[1].base, h.AdminToken(), fixtures[1].id, "rev-retry.txt", "text/plain", unseenRetryPayload, unseenRetryIdemKey)
+	objects.setAfterPublish(nil)
+	if unseenRetryBumpErr != nil {
+		t.Fatal(unseenRetryBumpErr)
+	}
+	hubfixture.RequireStatus(t, unseenRetryFirstResp, http.StatusConflict)
+	if unseenRetryFirstKey == "" {
+		t.Fatal("unseen retry upload did not publish payload before revision conflict")
+	}
+	unseenRetrySecondResp := postConversationAttachment(t, h.Handler(), fixtures[1].base, h.AdminToken(), fixtures[1].id, "rev-retry.txt", "text/plain", unseenRetryPayload, unseenRetryIdemKey)
+	hubfixture.RequireStatus(t, unseenRetrySecondResp, http.StatusCreated)
+	var unseenRetryUpload conversation.AttachmentUpload
+	hubfixture.Decode(t, unseenRetrySecondResp, &unseenRetryUpload)
+	unseenRetryObj := readContentObject(t, fixtures[1], fixtures[1].id, unseenRetryUpload.ID)
+	if unseenRetryObj.Reference.Key != unseenRetryFirstKey {
+		t.Fatalf("retried unseen upload key = %s; want original key %s", unseenRetryObj.Reference.Key, unseenRetryFirstKey)
+	}
+	if swept, err := sweeper1.SweepAttachments(t.Context()); err != nil || swept != 0 {
+		t.Fatalf("sweep with live retried attachment = %d, %v; want 0", swept, err)
+	}
+	unseenRetryRead := h.Request(t, http.MethodGet, unseenRetryUpload.URL, h.AdminToken(), nil)
+	hubfixture.RequireStatus(t, unseenRetryRead, http.StatusOK)
+	if !bytes.Equal(unseenRetryRead.Body.Bytes(), unseenRetryPayload) {
+		t.Fatalf("live retried attachment bytes = %q; want %q", unseenRetryRead.Body.Bytes(), unseenRetryPayload)
+	}
+	if collab, arch := readCharges(t, fixtures[1].org); collab != unseenRetryCollabBefore+int64(len(unseenRetryPayload)) || arch != unseenRetryArchiveBefore+unseenRetryObj.Reference.CompressedSize {
+		t.Fatalf("charges while retried attachment live = (%d, %d); want (%d, %d)", collab, arch, unseenRetryCollabBefore+int64(len(unseenRetryPayload)), unseenRetryArchiveBefore+unseenRetryObj.Reference.CompressedSize)
+	}
+	hubfixture.RequireStatus(t, h.Request(t, http.MethodDelete, unseenRetryUpload.URL, h.AdminToken(), nil), http.StatusNoContent)
+	if swept, err := sweeper1.SweepAttachments(t.Context()); err != nil || swept != 1 {
+		t.Fatalf("sweep after deleting retried attachment = %d, %v; want 1", swept, err)
+	}
+	if swept, err := sweeper1.SweepAttachments(t.Context()); err != nil || swept != 0 {
+		t.Fatalf("replayed sweep after deleting retried attachment = %d, %v; want 0", swept, err)
+	}
+	if _, err := objects.ReadContent(t.Context(), string(fixtures[1].org), unseenRetryObj.Reference); err == nil {
+		t.Fatal("retried attachment blob remained readable after reclaim")
+	}
+	if att, own, cnt, arc := countRefs(t, fixtures[1].org, unseenRetryObj.ID, unseenRetryObj.ArchiveID); att != 0 || own != 0 || cnt != 0 || arc != 0 {
+		t.Fatalf("refs after retried attachment reclaim = (%d,%d,%d,%d); want (0,0,0,0)", att, own, cnt, arc)
+	}
+	if collab, arch := readCharges(t, fixtures[1].org); collab != unseenRetryCollabBefore || arch != unseenRetryArchiveBefore {
+		t.Fatalf("charges after retried attachment reclaim = (%d, %d); want (%d, %d)", collab, arch, unseenRetryCollabBefore, unseenRetryArchiveBefore)
+	}
+	if collab, arch := readCharges(t, fixtures[0].org); collab != otherTenantCollabBefore || arch != otherTenantArchiveBefore {
+		t.Fatalf("other tenant charges after retried attachment reclaim = (%d, %d); want (%d, %d)", collab, arch, otherTenantCollabBefore, otherTenantArchiveBefore)
 	}
 
 	// Overlapping retries with identical bytes and the same idempotency key: if the second commit pauses across deletion and maintenance of the first attachment, it must not recreate metadata or charge for a reclaimed blob.

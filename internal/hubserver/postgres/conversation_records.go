@@ -310,6 +310,18 @@ func (s *session) FinalizeDeletedConversationAttachmentReclaim(ctx context.Conte
 	return conversationrecords.FinalizeDeletedConversationAttachmentReclaim(ctx, s.transactionHandle(), s, project, conversationID, id, leaseStartedAt)
 }
 
+func (s *session) ReleaseConversationStagingOwner(ctx context.Context, owner artifactstore.ArchiveOwner, now time.Time) error {
+	return conversationrecords.ReleaseConversationStagingOwner(ctx, s.transactionHandle(), s, owner, now)
+}
+
+func (s *session) PlanExpiredConversationStagingOwnerReclaim(ctx context.Context, owner artifactstore.ArchiveOwner, now time.Time, allowDelete bool) (conversationstore.AttachmentReclaimPlan, error) {
+	return conversationrecords.PlanExpiredConversationStagingOwnerReclaim(ctx, s.transactionHandle(), s, owner, now, allowDelete)
+}
+
+func (s *session) FinalizeExpiredConversationStagingOwnerReclaim(ctx context.Context, owner artifactstore.ArchiveOwner, leaseStartedAt time.Time) (bool, error) {
+	return conversationrecords.FinalizeExpiredConversationStagingOwnerReclaim(ctx, s.transactionHandle(), s, owner, leaseStartedAt)
+}
+
 func (s *session) CompactionCandidates(ctx context.Context, cursor string, before, now time.Time, limit int) (conversationstore.CompactionPage, error) {
 	return conversationrecords.CompactionCandidates(ctx, s.transactionHandle(), cursor, before, now, limit)
 }

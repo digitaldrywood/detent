@@ -236,7 +236,7 @@ func PlanDeletedConversationAttachmentReclaim(ctx context.Context, tx pgcore.Tra
 		return conversationstore.AttachmentReclaimPlan{}, pgcore.MapError(ctx, err)
 	}
 	ref := object.Reference
-	return conversationstore.AttachmentReclaimPlan{ArchiveID: object.ArchiveID, LeaseStartedAt: now, LeaseExpiresAt: now.Add(conversationstore.AttachmentReclaimLease), Delete: &ref}, nil
+	return conversationstore.AttachmentReclaimPlan{ArchiveID: object.ArchiveID, LeaseOwnerID: id, LeaseStartedAt: now, LeaseExpiresAt: now.Add(conversationstore.AttachmentReclaimLease), Delete: &ref}, nil
 }
 
 func HasConversationAttachmentReclaimLease(ctx context.Context, tx pgcore.Transaction, archiveID, id string, leaseStartedAt time.Time) (bool, error) {
@@ -286,6 +286,188 @@ func ReleaseConversationPublicationOwner(ctx context.Context, tx pgcore.Transact
 	}
 	_, err := tx.DB.Exec(ctx, `DELETE FROM archive_object_owners WHERE organization_id=$1 AND archive_id=$2 AND owner_kind='conversation-publication' AND owner_id=$3`, tx.Organization, owner.ArchiveID, owner.ID)
 	return pgcore.MapError(ctx, err)
+}
+
+func conversationStagingReclaimLeaseID(owner artifactstore.ArchiveOwner) string {
+	return owner.Kind + ":" + owner.ID
+}
+
+func isConversationStagingOwnerKind(kind string) bool {
+	return kind == "conversation-publication" || kind == "conversation-upload"
+}
+
+func lockArchiveObjectReference(ctx context.Context, tx pgcore.Transaction, archiveID string) (attachment.ArchiveReference, error) {
+	var ref attachment.ArchiveReference
+	err := tx.DB.QueryRow(ctx, `SELECT object_key,sha256,compressed_size,uncompressed_size,codec,schema_version,kind,retention,binding_id,customer_owned FROM archive_objects WHERE organization_id=$1 AND id=$2 FOR UPDATE`, tx.Organization, archiveID).Scan(
+		&ref.Key, &ref.SHA256, &ref.CompressedSize, &ref.UncompressedSize, &ref.Codec, &ref.SchemaVersion, &ref.Kind, &ref.Retention, &ref.BindingID, &ref.CustomerOwned)
+	return ref, pgcore.MapError(ctx, err)
+}
+
+func conversationStagingBlobReferencedOutside(ctx context.Context, tx pgcore.Transaction, host AttachmentHost, owner artifactstore.ArchiveOwner, ref attachment.ArchiveReference) (bool, error) {
+	leaseOwnerID := conversationStagingReclaimLeaseID(owner)
+	var ownedOutside bool
+	err := tx.DB.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM archive_object_owners WHERE organization_id=$1 AND archive_id=$2 AND NOT (owner_kind=$3 AND owner_id=$4) AND NOT (owner_kind=$5 AND owner_id=$6))`,
+		tx.Organization, owner.ArchiveID, owner.Kind, owner.ID, conversationAttachmentReclaimOwnerKind, leaseOwnerID).Scan(&ownedOutside)
+	if err != nil {
+		return false, pgcore.MapError(ctx, err)
+	}
+	if ownedOutside {
+		return true, nil
+	}
+	contentID := ContentID(string(tx.Organization), ref)
+	referenced, err := ConversationContentReferenced(ctx, tx, contentID, "")
+	if err != nil || referenced {
+		return referenced, err
+	}
+	return host.ExternalAttachmentObjectReferenced(ctx, ref.Key)
+}
+
+func ReleaseConversationStagingOwner(ctx context.Context, tx pgcore.Transaction, host AttachmentHost, owner artifactstore.ArchiveOwner, now time.Time) error {
+	if err := tx.CheckOrganization(owner.OrganizationID); err != nil {
+		return err
+	}
+	if owner.ArchiveID == "" || !isConversationStagingOwnerKind(owner.Kind) || owner.ID == "" || now.IsZero() {
+		return corestore.ErrInvalidPage
+	}
+	if err := host.LockArchiveAccounting(ctx); err != nil {
+		return err
+	}
+	ref, err := lockArchiveObjectReference(ctx, tx, owner.ArchiveID)
+	if errors.Is(err, corestore.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var exists bool
+	if err := tx.DB.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM archive_object_owners WHERE organization_id=$1 AND archive_id=$2 AND owner_kind=$3 AND owner_id=$4)`, tx.Organization, owner.ArchiveID, owner.Kind, owner.ID).Scan(&exists); err != nil {
+		return pgcore.MapError(ctx, err)
+	}
+	if !exists {
+		return nil
+	}
+	referenced, err := conversationStagingBlobReferencedOutside(ctx, tx, host, owner, ref)
+	if err != nil {
+		return err
+	}
+	if referenced {
+		return host.RemoveArchiveOwner(ctx, owner)
+	}
+	expiredAt := now.UTC().Truncate(time.Microsecond).Add(-conversationstore.AttachmentReclaimLease)
+	_, err = tx.DB.Exec(ctx, `UPDATE archive_object_owners SET created_at=LEAST(created_at,$5) WHERE organization_id=$1 AND archive_id=$2 AND owner_kind=$3 AND owner_id=$4`, tx.Organization, owner.ArchiveID, owner.Kind, owner.ID, expiredAt)
+	return pgcore.MapError(ctx, err)
+}
+
+func PlanExpiredConversationStagingOwnerReclaim(ctx context.Context, tx pgcore.Transaction, host AttachmentHost, owner artifactstore.ArchiveOwner, now time.Time, allowDelete bool) (conversationstore.AttachmentReclaimPlan, error) {
+	if err := tx.CheckOrganization(owner.OrganizationID); err != nil {
+		return conversationstore.AttachmentReclaimPlan{}, err
+	}
+	if owner.ArchiveID == "" || !isConversationStagingOwnerKind(owner.Kind) || owner.ID == "" || now.IsZero() {
+		return conversationstore.AttachmentReclaimPlan{}, corestore.ErrInvalidPage
+	}
+	if err := host.LockArchiveAccounting(ctx); err != nil {
+		return conversationstore.AttachmentReclaimPlan{}, err
+	}
+	ref, err := lockArchiveObjectReference(ctx, tx, owner.ArchiveID)
+	if errors.Is(err, corestore.ErrNotFound) {
+		return conversationstore.AttachmentReclaimPlan{}, nil
+	}
+	if err != nil {
+		return conversationstore.AttachmentReclaimPlan{}, err
+	}
+	var stageCreatedAt time.Time
+	err = tx.DB.QueryRow(ctx, `SELECT created_at FROM archive_object_owners WHERE organization_id=$1 AND archive_id=$2 AND owner_kind=$3 AND owner_id=$4`, tx.Organization, owner.ArchiveID, owner.Kind, owner.ID).Scan(&stageCreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return conversationstore.AttachmentReclaimPlan{}, nil
+	}
+	if err != nil {
+		return conversationstore.AttachmentReclaimPlan{}, pgcore.MapError(ctx, err)
+	}
+	if stageCreatedAt.After(now.Add(-conversationstore.AttachmentReclaimLease)) {
+		return conversationstore.AttachmentReclaimPlan{}, nil
+	}
+	leaseOwnerID := conversationStagingReclaimLeaseID(owner)
+	referenced, err := conversationStagingBlobReferencedOutside(ctx, tx, host, owner, ref)
+	if err != nil {
+		return conversationstore.AttachmentReclaimPlan{}, err
+	}
+	if referenced {
+		if err := host.RemoveArchiveOwner(ctx, artifactstore.ArchiveOwner{OrganizationID: tx.Organization, ArchiveID: owner.ArchiveID, Kind: conversationAttachmentReclaimOwnerKind, ID: leaseOwnerID}); err != nil {
+			return conversationstore.AttachmentReclaimPlan{}, err
+		}
+		if err := host.RemoveArchiveOwner(ctx, owner); err != nil {
+			return conversationstore.AttachmentReclaimPlan{}, err
+		}
+		return conversationstore.AttachmentReclaimPlan{Reclaimed: true}, nil
+	}
+	if !allowDelete {
+		return conversationstore.AttachmentReclaimPlan{}, nil
+	}
+	var existingReclaim time.Time
+	err = tx.DB.QueryRow(ctx, `SELECT created_at FROM archive_object_owners WHERE organization_id=$1 AND archive_id=$2 AND owner_kind=$3 AND owner_id=$4`, tx.Organization, owner.ArchiveID, conversationAttachmentReclaimOwnerKind, leaseOwnerID).Scan(&existingReclaim)
+	if err == nil {
+		if now.Before(existingReclaim.Add(conversationstore.AttachmentReclaimLease)) {
+			return conversationstore.AttachmentReclaimPlan{}, nil
+		}
+		if _, err := tx.DB.Exec(ctx, `UPDATE archive_object_owners SET created_at=$5 WHERE organization_id=$1 AND archive_id=$2 AND owner_kind=$3 AND owner_id=$4`, tx.Organization, owner.ArchiveID, conversationAttachmentReclaimOwnerKind, leaseOwnerID, now); err != nil {
+			return conversationstore.AttachmentReclaimPlan{}, pgcore.MapError(ctx, err)
+		}
+	} else if errors.Is(err, pgx.ErrNoRows) {
+		if err := host.AddArchiveOwner(ctx, artifactstore.ArchiveOwner{OrganizationID: tx.Organization, ArchiveID: owner.ArchiveID, Kind: conversationAttachmentReclaimOwnerKind, ID: leaseOwnerID, CreatedAt: now}); err != nil {
+			return conversationstore.AttachmentReclaimPlan{}, err
+		}
+	} else {
+		return conversationstore.AttachmentReclaimPlan{}, pgcore.MapError(ctx, err)
+	}
+	return conversationstore.AttachmentReclaimPlan{
+		ArchiveID:      owner.ArchiveID,
+		LeaseOwnerID:   leaseOwnerID,
+		LeaseStartedAt: now,
+		LeaseExpiresAt: now.Add(conversationstore.AttachmentReclaimLease),
+		Delete:         &ref,
+	}, nil
+}
+
+func FinalizeExpiredConversationStagingOwnerReclaim(ctx context.Context, tx pgcore.Transaction, host AttachmentHost, owner artifactstore.ArchiveOwner, leaseStartedAt time.Time) (bool, error) {
+	if err := tx.CheckOrganization(owner.OrganizationID); err != nil {
+		return false, err
+	}
+	if owner.ArchiveID == "" || !isConversationStagingOwnerKind(owner.Kind) || owner.ID == "" || leaseStartedAt.IsZero() {
+		return false, nil
+	}
+	if err := host.LockArchiveAccounting(ctx); err != nil {
+		return false, err
+	}
+	ref, err := lockArchiveObjectReference(ctx, tx, owner.ArchiveID)
+	if errors.Is(err, corestore.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	leaseOwnerID := conversationStagingReclaimLeaseID(owner)
+	held, err := HasConversationAttachmentReclaimLease(ctx, tx, owner.ArchiveID, leaseOwnerID, leaseStartedAt)
+	if err != nil || !held {
+		return false, err
+	}
+	var exists bool
+	if err := tx.DB.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM archive_object_owners WHERE organization_id=$1 AND archive_id=$2 AND owner_kind=$3 AND owner_id=$4)`, tx.Organization, owner.ArchiveID, owner.Kind, owner.ID).Scan(&exists); err != nil {
+		return false, pgcore.MapError(ctx, err)
+	}
+	if !exists {
+		return false, nil
+	}
+	referenced, err := conversationStagingBlobReferencedOutside(ctx, tx, host, owner, ref)
+	if err != nil || referenced {
+		return false, err
+	}
+	if err := host.RemoveArchiveOwner(ctx, artifactstore.ArchiveOwner{OrganizationID: tx.Organization, ArchiveID: owner.ArchiveID, Kind: conversationAttachmentReclaimOwnerKind, ID: leaseOwnerID}); err != nil {
+		return false, err
+	}
+	if err := host.RemoveArchiveOwner(ctx, owner); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func FindConversationAttachmentArchive(ctx context.Context, tx pgcore.Transaction, ref attachment.ArchiveReference) (attachment.ArchiveReference, bool, error) {
