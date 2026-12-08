@@ -27,20 +27,26 @@ import (
 )
 
 const (
-	runnerSetupOutputLimit    = 1500
-	runnerSetupCleanupTimeout = 15 * time.Second
-	runnerSetupMaxSymlinkHops = 40
+	runnerSetupOutputLimit       = 1500
+	runnerSetupOutputChunkSize   = 4096
+	runnerSetupPEMHoldbackMaxLen = 128
+	runnerSetupCleanupTimeout    = 15 * time.Second
+	runnerSetupMaxSymlinkHops    = 40
 )
 
 var (
 	runnerSetupURLCredentials = regexp.MustCompile(`https?://[^\s/@]+@`)
+	runnerSetupPEMBegin       = regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----`)
+	runnerSetupPEMEnd         = regexp.MustCompile(`-----END [A-Z ]*PRIVATE KEY-----`)
 	runnerSetupSourceLock     = workspace.AcquireSourceOperation
 )
 
 type runnerSetupOutput struct {
-	mu        sync.Mutex
-	data      []byte
-	truncated bool
+	mu           sync.Mutex
+	data         []byte
+	pending      []byte
+	truncated    bool
+	inPrivateKey bool
 }
 
 func (b *runnerSetupOutput) Write(p []byte) (int, error) {
@@ -51,33 +57,108 @@ func (b *runnerSetupOutput) Write(p []byte) (int, error) {
 func (b *runnerSetupOutput) append(p []byte) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if len(p) == 0 {
+	for len(p) > 0 {
+		chunkLen := min(len(p), runnerSetupOutputChunkSize)
+		b.pending = append(b.pending, p[:chunkLen]...)
+		p = p[chunkLen:]
+		b.drainPendingLocked()
+	}
+}
+
+func (b *runnerSetupOutput) drainPendingLocked() {
+	for len(b.pending) > 0 {
+		if !b.inPrivateKey {
+			if loc := runnerSetupPEMBegin.FindIndex(b.pending); loc != nil {
+				b.data, b.truncated = appendBoundedTail(b.data, b.pending[:loc[0]], b.truncated)
+				b.data, b.truncated = appendBoundedTail(b.data, []byte("[redacted]"), b.truncated)
+				b.inPrivateKey = true
+				b.pending = append(b.pending[:0], b.pending[loc[1]:]...)
+				continue
+			}
+			holdback := pemBeginHoldback(b.pending)
+			flush := len(b.pending) - holdback
+			if flush > 0 {
+				b.data, b.truncated = appendBoundedTail(b.data, b.pending[:flush], b.truncated)
+				b.pending = append(b.pending[:0], b.pending[flush:]...)
+			}
+			return
+		}
+		if loc := runnerSetupPEMEnd.FindIndex(b.pending); loc != nil {
+			b.inPrivateKey = false
+			b.pending = append(b.pending[:0], b.pending[loc[1]:]...)
+			continue
+		}
+		if len(b.pending) > runnerSetupPEMHoldbackMaxLen {
+			keep := b.pending[len(b.pending)-runnerSetupPEMHoldbackMaxLen:]
+			b.pending = append(b.pending[:0], keep...)
+		}
 		return
+	}
+}
+
+func appendBoundedTail(dst, p []byte, truncated bool) ([]byte, bool) {
+	if len(p) == 0 {
+		return dst, truncated
 	}
 	if len(p) > runnerSetupOutputLimit {
-		b.data = append(b.data[:0], p[len(p)-runnerSetupOutputLimit:]...)
-		b.truncated = true
-		return
+		return append(dst[:0], p[len(p)-runnerSetupOutputLimit:]...), true
 	}
-	if overflow := len(b.data) + len(p) - runnerSetupOutputLimit; overflow > 0 {
-		copy(b.data, b.data[overflow:])
-		b.data = b.data[:len(b.data)-overflow]
-		b.truncated = true
+	if overflow := len(dst) + len(p) - runnerSetupOutputLimit; overflow > 0 {
+		copy(dst, dst[overflow:])
+		dst = dst[:len(dst)-overflow]
+		truncated = true
 	}
-	b.data = append(b.data, p...)
+	return append(dst, p...), truncated
+}
+
+func pemBeginHoldback(buf []byte) int {
+	const prefix = "-----BEGIN "
+	start := max(0, len(buf)-runnerSetupPEMHoldbackMaxLen)
+	for i := start; i < len(buf); i++ {
+		if buf[i] != '-' {
+			continue
+		}
+		tail := buf[i:]
+		if len(tail) <= len(prefix) {
+			if strings.HasPrefix(prefix, string(tail)) {
+				return len(tail)
+			}
+			continue
+		}
+		if !bytes.HasPrefix(tail, []byte(prefix)) {
+			continue
+		}
+		valid := true
+		for _, c := range tail[len(prefix):] {
+			if (c < 'A' || c > 'Z') && c != ' ' && c != '-' {
+				valid = false
+				break
+			}
+		}
+		if valid {
+			return len(tail)
+		}
+	}
+	return 0
 }
 
 func (b *runnerSetupOutput) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if len(b.data) == 0 {
-		if b.truncated {
+	raw := b.data
+	truncated := b.truncated
+	if !b.inPrivateKey && len(b.pending) > 0 {
+		combined := make([]byte, len(b.data))
+		copy(combined, b.data)
+		raw, truncated = appendBoundedTail(combined, b.pending, truncated)
+	}
+	if len(raw) == 0 {
+		if truncated {
 			return "[output truncated]"
 		}
 		return ""
 	}
-	raw := b.data
-	if b.truncated {
+	if truncated {
 		if idx := bytes.IndexByte(raw, '\n'); idx >= 0 {
 			raw = raw[idx+1:]
 		} else {
@@ -322,6 +403,10 @@ func runnerSetupGitToplevel(ctx context.Context, dir string) (string, error) {
 	return strings.TrimSpace(string(output)), nil
 }
 
+func runnerSetupPathIgnored(ctx context.Context, dir, name string) bool {
+	return runRunnerSetupGit(ctx, dir, "check-ignore", "-q", "--", name) == nil
+}
+
 type runnerSetupTreeEntry struct {
 	mode string
 	kind string
@@ -507,11 +592,14 @@ func runnerSetupLocalSourceDir(ctx context.Context, cfg globalconfig.Project, wo
 	}
 	if workflowPath, err := plainWorkflowPath(cfg.Workflow); err == nil {
 		workflowDir := filepath.Dir(workflowPath)
-		if runnerSetupPathExists(filepath.Join(workflowDir, ".git")) || runnerSetupPathExists(filepath.Join(workflowDir, script)) {
+		if runnerSetupPathExists(filepath.Join(workflowDir, ".git")) {
 			return workflowDir, nil
 		}
-		if toplevel, err := runnerSetupGitToplevel(ctx, workflowDir); err == nil && toplevel != "" && runnerSetupPathExists(filepath.Join(toplevel, script)) {
+		if toplevel, err := runnerSetupGitToplevel(ctx, workflowDir); err == nil && toplevel != "" && !runnerSetupPathIgnored(ctx, workflowDir, filepath.Base(workflowPath)) {
 			return toplevel, nil
+		}
+		if runnerSetupPathExists(filepath.Join(workflowDir, script)) {
+			return workflowDir, nil
 		}
 		if workdir != "" && runnerSetupPathExists(filepath.Join(workdir, script)) {
 			return workdir, nil
