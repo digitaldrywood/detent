@@ -117,7 +117,7 @@ func (s *Service) PrepareLinkedIssueComment(ctx context.Context, scope hubscope.
 	if err != nil {
 		return hubrecords.LinkedIssueCommentPlan{}, err
 	}
-	bodyKey, err := s.prepareWorkItemField(ctx, scope.Organization, bodyRaw)
+	bodyKey, err := s.prepareScopedWorkItemField(ctx, scope.Organization, bodyRaw)
 	if err != nil {
 		return hubrecords.LinkedIssueCommentPlan{}, err
 	}

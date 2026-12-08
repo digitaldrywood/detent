@@ -1,6 +1,7 @@
 package hubserver
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/artifact"
+	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/auth"
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
@@ -19,6 +21,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/githubcontract"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubcontent"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
@@ -542,6 +545,31 @@ func (s *Service) prepareWorkItemField(ctx context.Context, organization tracker
 	return ref.PayloadObjectKey, err
 }
 
+func (s *Service) prepareScopedWorkItemField(ctx context.Context, organization tracker.OrganizationID, raw []byte) (string, error) {
+	store := s.RunDetailStore()
+	if publisher := resolveDetailReferencePublisher(store); publisher != nil {
+		expected, _, err := attachment.PrepareArchive(string(organization), 1, bytes.NewReader(raw))
+		if err != nil {
+			return "", err
+		}
+		scoped, err := attachment.ScopedArchiveReference(string(organization), expected, hubapi.NewID("blob"))
+		if err != nil {
+			return "", err
+		}
+		if writeErr := publisher.PublishContentReference(ctx, string(organization), scoped, raw); writeErr != nil {
+			published, readErr := store.ReadDetail(ctx, string(organization), scoped)
+			if readErr != nil {
+				return "", hubcontent.ImmutableContentStorageError(fmt.Errorf("reconcile work item field upload: %w", errors.Join(writeErr, readErr)))
+			}
+			if !bytes.Equal(published, raw) {
+				return "", artifact.ErrIntegrity
+			}
+		}
+		return scoped.Key, nil
+	}
+	return s.prepareWorkItemField(ctx, organization, raw)
+}
+
 func (s *Service) PrepareWorkItemFields(ctx context.Context, organization tracker.OrganizationID, plan hubrecords.WorkItemRecordPlan) (hubrecords.WorkItemRecordFields, error) {
 	var fields hubrecords.WorkItemRecordFields
 	body := plan.Issue.Body
@@ -553,7 +581,11 @@ func (s *Service) PrepareWorkItemFields(ctx context.Context, organization tracke
 	if err != nil {
 		return fields, err
 	}
-	fields.Body, err = s.prepareWorkItemField(ctx, organization, rawBody)
+	if plan.Comment.ID != "" {
+		fields.Body, err = s.prepareScopedWorkItemField(ctx, organization, rawBody)
+	} else {
+		fields.Body, err = s.prepareWorkItemField(ctx, organization, rawBody)
+	}
 	if err != nil {
 		return fields, err
 	}
