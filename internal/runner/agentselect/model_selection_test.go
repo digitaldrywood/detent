@@ -50,6 +50,27 @@ func TestCustomSelectionSettings(t *testing.T) {
 		{name: "stage defaults", mutate: func(p *config.ModelSelection) {
 			p.Stages["merge"] = config.ModelSelectionStage{Model: new("gpt-6-astra"), Effort: new("high")}
 		}, role: "merge", model: "gpt-6-astra", effort: "high"},
+		{name: "legacy codex-only applies to codex", mutate: func(p *config.ModelSelection) {
+			decoded, err := config.UnmarshalStoredModelSelection([]byte(`{"enabled":true,"normal_model":"gpt-5.6-sol","backend_kinds":["codex"],"default_level":"normal","levels":{"normal":{"model":"normal","effort":"medium"}},"stages":{"code":{"issue_complexity":true}}}`))
+			if err != nil {
+				t.Fatalf("UnmarshalStoredModelSelection() error = %v", err)
+			}
+			*p = decoded
+		}, kind: config.AgentBackendCodex, role: roleCode, model: "gpt-5.6-sol", effort: "medium"},
+		{name: "legacy codex-only skips claude_code without pinned backend", mutate: func(p *config.ModelSelection) {
+			decoded, err := config.UnmarshalStoredModelSelection([]byte(`{"enabled":true,"normal_model":"gpt-5.6-sol","backend_kinds":["codex"],"default_level":"normal","levels":{"normal":{"model":"normal","effort":"medium"}},"stages":{"code":{"issue_complexity":true}}}`))
+			if err != nil {
+				t.Fatalf("UnmarshalStoredModelSelection() error = %v", err)
+			}
+			*p = decoded
+		}, kind: config.AgentBackendClaudeCode, role: roleCode, model: "", effort: ""},
+		{name: "legacy codex-only honors explicit claude_code stage backend", mutate: func(p *config.ModelSelection) {
+			decoded, err := config.UnmarshalStoredModelSelection([]byte(`{"enabled":true,"normal_model":"gpt-5.6-sol","backend_kinds":["codex"],"default_level":"normal","levels":{"normal":{"model":"normal","effort":"medium"}},"stages":{"review":{"backend":"claude_code","model":"gpt-6-astra","effort":"low"}}}`))
+			if err != nil {
+				t.Fatalf("UnmarshalStoredModelSelection() error = %v", err)
+			}
+			*p = decoded
+		}, kind: config.AgentBackendClaudeCode, role: roleReview, model: "gpt-6-astra", effort: "low"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := config.Default()
